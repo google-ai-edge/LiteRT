@@ -250,6 +250,12 @@ class HtpBackendPerfBaseTest : public testing::TestWithParam<HtpPerfParams> {
         ResolveQnnApi(handle_.get(), HtpBackend::GetExpectedBackendVersion());
     ASSERT_TRUE(qnn_api);
 
+    const char* build_id = nullptr;
+    ASSERT_EQ(qnn_api->backendGetBuildId(&build_id), QNN_SUCCESS);
+    const auto sdk_version = ParseSdkVersion(build_id);
+    ASSERT_TRUE(sdk_version.has_value());
+    sdk_version_ = *sdk_version;
+
     qnn_api_copy_ = *qnn_api;
 
     real_device_get_infrastructure = qnn_api_copy_.deviceGetInfrastructure;
@@ -273,6 +279,7 @@ class HtpBackendPerfBaseTest : public testing::TestWithParam<HtpPerfParams> {
  protected:
   DLHandle handle_;
   QNN_INTERFACE_VER_TYPE qnn_api_copy_{};
+  SdkVersion sdk_version_{};
 };
 
 class HtpBackendRPCPollingPerfParamTest : public HtpBackendPerfBaseTest {};
@@ -282,7 +289,7 @@ TEST_P(HtpBackendRPCPollingPerfParamTest, InitWithPerfMode) {
 
   Options options;
   options.SetHtpPerformanceMode(params.mode);
-  HtpBackend backend(&qnn_api_copy_);
+  HtpBackend backend(&qnn_api_copy_, sdk_version_);
 
 #if defined(__x86_64__) || defined(_M_X64)
   EXPECT_TRUE(backend.Init(options, kFp16SocInfo));
@@ -344,7 +351,7 @@ TEST_P(HtpBackendRPCControlPerfParamTest, InitWithPerfMode) {
 
   Options options;
   options.SetHtpPerformanceMode(params.mode);
-  HtpBackend backend(&qnn_api_copy_);
+  HtpBackend backend(&qnn_api_copy_, sdk_version_);
 
 #if defined(__x86_64__) || defined(_M_X64)
   EXPECT_TRUE(backend.Init(options, kFp16SocInfo));
@@ -423,7 +430,11 @@ class HtpBackendTest : public testing::Test {
     auto* qnn_api =
         ResolveQnnApi(handle_.get(), HtpBackend::GetExpectedBackendVersion());
     ASSERT_TRUE(qnn_api);
-    backend_ = std::make_unique<HtpBackend>(qnn_api);
+    const char* build_id = nullptr;
+    ASSERT_EQ(qnn_api->backendGetBuildId(&build_id), QNN_SUCCESS);
+    const auto sdk_version = ParseSdkVersion(build_id);
+    ASSERT_TRUE(sdk_version.has_value());
+    backend_ = std::make_unique<HtpBackend>(qnn_api, *sdk_version);
   }
 
   DLHandle handle_;
@@ -475,7 +486,7 @@ TEST(HtpBackendInitTest, CreatesBackendAndDevice) {
 
   Options options;
   options.SetLogLevel(LogLevel::kOff);
-  HtpBackend backend(&api);
+  HtpBackend backend(&api, SdkVersion{});
 
 #if defined(__x86_64__) || defined(_M_X64)
   ASSERT_TRUE(backend.Init(options, kFp16SocInfo));
@@ -506,7 +517,7 @@ TEST_F(HtpBackendPerfBaseTest,
   options.SetEnableJustInTime(true);
   options.SetHtpDeviceId(2);  // Mock platform info exposes IDs 0 and 2.
   options.SetHtpPerformanceMode(HtpPerformanceMode::kBurst);
-  HtpBackend backend(&qnn_api_copy_);
+  HtpBackend backend(&qnn_api_copy_, sdk_version_);
 
 #if defined(__x86_64__) || defined(_M_X64)
   ASSERT_TRUE(backend.Init(options, kFp16SocInfo));
@@ -525,7 +536,7 @@ TEST_F(HtpBackendPerfBaseTest, SignedPdUsesSelectedHtpDeviceId) {
   options.SetEnableJustInTime(true);
   options.SetHtpDeviceId(2);  // Mock platform info exposes IDs 0 and 2.
   options.SetHtpPdSession(HtpPdSession::kSigned);
-  HtpBackend backend(&qnn_api_copy_);
+  HtpBackend backend(&qnn_api_copy_, sdk_version_);
 
 #if defined(__x86_64__) || defined(_M_X64)
   ASSERT_TRUE(backend.Init(options, kFp16SocInfo));
@@ -554,7 +565,7 @@ TEST(HtpBackendInitTest, AdaptivePdUsesUnsignedWhenSupported) {
   Options options;
   options.SetLogLevel(LogLevel::kOff);
   options.SetHtpPdSession(HtpPdSession::kAdaptive);
-  HtpBackend backend(&api);
+  HtpBackend backend(&api, SdkVersion{});
 
 #if defined(__x86_64__) || defined(_M_X64)
   ASSERT_TRUE(backend.Init(options, kFp16SocInfo));
@@ -584,7 +595,7 @@ TEST(HtpBackendInitTest, AdaptivePdUsesSignedWhenUnsignedUnsupported) {
   Options options;
   options.SetLogLevel(LogLevel::kOff);
   options.SetHtpPdSession(HtpPdSession::kAdaptive);
-  HtpBackend backend(&api);
+  HtpBackend backend(&api, SdkVersion{});
 
 #if defined(__x86_64__) || defined(_M_X64)
   ASSERT_TRUE(backend.Init(options, kFp16SocInfo));
@@ -614,7 +625,7 @@ TEST(HtpBackendInitTest, AdaptivePdUsesSignedWithoutCapabilityQuery) {
   Options options;
   options.SetLogLevel(LogLevel::kOff);
   options.SetHtpPdSession(HtpPdSession::kAdaptive);
-  HtpBackend backend(&api);
+  HtpBackend backend(&api, SdkVersion{});
 
 #if defined(__x86_64__) || defined(_M_X64)
   ASSERT_TRUE(backend.Init(options, kFp16SocInfo));
@@ -634,7 +645,7 @@ TEST_F(HtpBackendPerfBaseTest, UnknownHtpDeviceIdFailsInit) {
   Options options;
   options.SetEnableJustInTime(true);
   options.SetHtpDeviceId(1);  // Mock platform info exposes IDs 0 and 2.
-  HtpBackend backend(&qnn_api_copy_);
+  HtpBackend backend(&qnn_api_copy_, sdk_version_);
 
 #if defined(__x86_64__) || defined(_M_X64)
   EXPECT_FALSE(backend.Init(options, kFp16SocInfo));
@@ -649,7 +660,7 @@ TEST_F(HtpBackendPerfBaseTest, NonzeroHtpDeviceIdRequiresPlatformInfo) {
   Options options;
   options.SetEnableJustInTime(true);
   options.SetHtpDeviceId(2);
-  HtpBackend backend(&qnn_api_copy_);
+  HtpBackend backend(&qnn_api_copy_, sdk_version_);
 
 #if defined(__x86_64__) || defined(_M_X64)
   EXPECT_FALSE(backend.Init(options, kFp16SocInfo));
@@ -664,7 +675,7 @@ TEST_F(HtpBackendPerfBaseTest, NullHardwareDeviceArrayFailsSelection) {
   Options options;
   options.SetEnableJustInTime(true);
   options.SetHtpDeviceId(2);
-  HtpBackend backend(&qnn_api_copy_);
+  HtpBackend backend(&qnn_api_copy_, sdk_version_);
 
 #if defined(__x86_64__) || defined(_M_X64)
   EXPECT_FALSE(backend.Init(options, kFp16SocInfo));
@@ -679,7 +690,7 @@ TEST_F(HtpBackendPerfBaseTest,
   Options options;
   options.SetHtpDeviceId(2);
   options.SetHtpPerformanceMode(HtpPerformanceMode::kBurst);
-  HtpBackend backend(&qnn_api_copy_);
+  HtpBackend backend(&qnn_api_copy_, sdk_version_);
 
 #if defined(__x86_64__) || defined(_M_X64)
   ASSERT_TRUE(backend.Init(options, kFp16SocInfo));
@@ -699,7 +710,7 @@ TEST_P(HtpBackendRPCPollingPerfParamTest, ManualSameModeSkipsRevote) {
   Options options;
   options.SetHtpPerformanceMode(params.mode);
   options.SetHtpPerfCtrlMode(HtpPerfCtrlMode::kManual);
-  HtpBackend backend(&qnn_api_copy_);
+  HtpBackend backend(&qnn_api_copy_, sdk_version_);
 
 #if defined(__x86_64__) || defined(_M_X64)
   ASSERT_TRUE(backend.Init(options, kSocInfos[8]));
@@ -718,7 +729,7 @@ TEST_P(HtpBackendRPCPollingPerfParamTest, AutoSchedulesVotePerInference) {
   Options options;
   options.SetHtpPerformanceMode(params.mode);
   options.SetHtpPerfCtrlMode(HtpPerfCtrlMode::kAuto);
-  HtpBackend backend(&qnn_api_copy_);
+  HtpBackend backend(&qnn_api_copy_, sdk_version_);
 
 #if defined(__x86_64__) || defined(_M_X64)
   ASSERT_TRUE(backend.Init(options, kSocInfos[8]));
@@ -743,7 +754,7 @@ TEST_P(HtpBackendRPCPollingPerfParamTest,
   Options options;
   options.SetHtpPerformanceMode(params.mode);
   options.SetHtpPerfCtrlMode(HtpPerfCtrlMode::kAuto);
-  HtpBackend backend(&qnn_api_copy_);
+  HtpBackend backend(&qnn_api_copy_, sdk_version_);
 
 #if defined(__x86_64__) || defined(_M_X64)
   ASSERT_TRUE(backend.Init(options, kFp16SocInfo));
@@ -762,7 +773,7 @@ TEST_F(HtpBackendPerfBaseTest, ManualModeChangeRevotes) {
   Options options;
   options.SetHtpPerformanceMode(HtpPerformanceMode::kPowerSaver);
   options.SetHtpPerfCtrlMode(HtpPerfCtrlMode::kManual);
-  HtpBackend backend(&qnn_api_copy_);
+  HtpBackend backend(&qnn_api_copy_, sdk_version_);
 
 #if defined(__x86_64__) || defined(_M_X64)
   ASSERT_TRUE(backend.Init(options, kSocInfos[8]));
@@ -781,7 +792,7 @@ TEST_F(HtpBackendPerfBaseTest, DefaultModeSchedulesDownvote) {
   Options options;
   options.SetHtpPerformanceMode(HtpPerformanceMode::kBurst);
   options.SetHtpPerfCtrlMode(HtpPerfCtrlMode::kManual);
-  HtpBackend backend(&qnn_api_copy_);
+  HtpBackend backend(&qnn_api_copy_, sdk_version_);
 
 #if defined(__x86_64__) || defined(_M_X64)
   ASSERT_TRUE(backend.Init(options, kSocInfos[8]));
@@ -800,7 +811,7 @@ TEST_F(HtpBackendPerfBaseTest, AutoDefaultModeSchedulesDownvote) {
   Options options;
   options.SetHtpPerformanceMode(HtpPerformanceMode::kBurst);
   options.SetHtpPerfCtrlMode(HtpPerfCtrlMode::kAuto);
-  HtpBackend backend(&qnn_api_copy_);
+  HtpBackend backend(&qnn_api_copy_, sdk_version_);
 
 #if defined(__x86_64__) || defined(_M_X64)
   ASSERT_TRUE(backend.Init(options, kSocInfos[8]));
@@ -823,7 +834,7 @@ TEST_F(HtpBackendPerfBaseTest, ManualBurstDefaultBurstRevotes) {
   Options options;
   options.SetHtpPerformanceMode(HtpPerformanceMode::kBurst);
   options.SetHtpPerfCtrlMode(HtpPerfCtrlMode::kManual);
-  HtpBackend backend(&qnn_api_copy_);
+  HtpBackend backend(&qnn_api_copy_, sdk_version_);
 
 #if defined(__x86_64__) || defined(_M_X64)
   ASSERT_TRUE(backend.Init(options, kSocInfos[8]));
@@ -846,7 +857,7 @@ TEST_F(HtpBackendPerfBaseTest, AutoSchedulesUpAndDownVotes) {
   Options options;
   options.SetHtpPerformanceMode(HtpPerformanceMode::kPowerSaver);
   options.SetHtpPerfCtrlMode(HtpPerfCtrlMode::kAuto);
-  HtpBackend backend(&qnn_api_copy_);
+  HtpBackend backend(&qnn_api_copy_, sdk_version_);
 
 #if defined(__x86_64__) || defined(_M_X64)
   ASSERT_TRUE(backend.Init(options, kSocInfos[8]));
@@ -934,7 +945,7 @@ const QnnGraph_Config_t* FindPriority(const ExtractedConfigs& ext) {
 
 TEST(HtpBackendGraphConfigTest, DefaultConfigsIncludePrecisionAndPriority) {
   QNN_INTERFACE_VER_TYPE api{};
-  HtpBackend backend(&api);
+  HtpBackend backend(&api, SdkVersion{2, 50, 0});
 
   Options options;
 
@@ -950,11 +961,53 @@ TEST(HtpBackendGraphConfigTest, DefaultConfigsIncludePrecisionAndPriority) {
   ASSERT_NE(priority, nullptr);
 }
 
+struct HtpSchematicDirTestCase {
+  SdkVersion sdk_version;
+  const char* schematic_dir;
+  bool expect_output_dir;
+};
+
+class HtpBackendSchematicDirTest
+    : public testing::TestWithParam<HtpSchematicDirTestCase> {};
+
+TEST_P(HtpBackendSchematicDirTest, BuildsCompatibleOutputDirectoryConfig) {
+  const auto& test_case = GetParam();
+  QNN_INTERFACE_VER_TYPE api{};
+  HtpBackend backend(&api, test_case.sdk_version);
+  Options options;
+  options.SetSchematicDir(test_case.schematic_dir);
+
+  auto config_builder = backend.BuildGraphConfigs(options, "graph");
+  auto configs = config_builder.GetNullTerminatedConfigs();
+  ASSERT_EQ(configs.back(), nullptr);
+
+  const auto ext = ExtractConfigs(configs);
+  const auto* output_dir = FindFinalizeConfig(ext, "optrace_output_dir");
+  if (!test_case.expect_output_dir) {
+    EXPECT_EQ(output_dir, nullptr);
+    return;
+  }
+
+  ASSERT_NE(output_dir, nullptr);
+  EXPECT_EQ(output_dir->finalizeConfig.value.dataType, QNN_DATATYPE_STRING);
+  EXPECT_STREQ(output_dir->finalizeConfig.value.stringValue,
+               test_case.schematic_dir);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SdkVersions, HtpBackendSchematicDirTest,
+    testing::Values(
+        HtpSchematicDirTestCase{{2, 49, 99}, "/tmp/schematic", false},
+        HtpSchematicDirTestCase{{2, 50, 0}, "/tmp/schematic", true},
+        HtpSchematicDirTestCase{{2, 51, 0}, "/tmp/schematic", true},
+        HtpSchematicDirTestCase{{2, 50, 0}, "", false},
+        HtpSchematicDirTestCase{{0, 0, 0}, "/tmp/schematic", false}));
+
 // --- Default path (fp16 supported) ---
 class HtpBackendDefaultGraphConfigTest : public testing::Test {
  protected:
   QNN_INTERFACE_VER_TYPE api_{};
-  HtpBackend backend_{&api_};
+  HtpBackend backend_{&api_, SdkVersion{2, 50, 0}};
 };
 
 TEST_F(HtpBackendDefaultGraphConfigTest, DefaultOptionsProduceExpectedKinds) {

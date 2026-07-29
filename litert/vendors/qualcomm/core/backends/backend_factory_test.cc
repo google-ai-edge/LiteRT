@@ -62,6 +62,10 @@ void TestCreateBackend(BackendType backend_type,
   const auto* real =
       ResolveQnnApi(handle.get(), BackendT::GetExpectedBackendVersion());
   ASSERT_TRUE(real);
+  const char* build_id = nullptr;
+  ASSERT_EQ(real->backendGetBuildId(&build_id), QNN_SUCCESS);
+  const auto sdk_version = ParseSdkVersion(build_id);
+  ASSERT_TRUE(sdk_version.has_value());
   auto api = *real;
   api.backendRegisterOpPackage = MockRegisterOpPackage;
 
@@ -73,7 +77,7 @@ void TestCreateBackend(BackendType backend_type,
     Options options;
     options.SetBackendType(backend_type);
     auto backend = CreateBackend(&api, options, soc_info,
-                                 /*is_compiler=*/true);
+                                 /*is_compiler=*/true, *sdk_version);
     EXPECT_NE(backend.get(), nullptr);
     EXPECT_EQ(LastRegisterCall().backend, nullptr);
   }
@@ -89,7 +93,7 @@ void TestCreateBackend(BackendType backend_type,
   {
     LastRegisterCall() = {};
     auto backend = CreateBackend(&api, options, soc_info,
-                                 /*is_compiler=*/true);
+                                 /*is_compiler=*/true, *sdk_version);
     ASSERT_NE(backend.get(), nullptr);
     const auto& call = LastRegisterCall();
     if (is_custom_op_supported) {
@@ -106,7 +110,7 @@ void TestCreateBackend(BackendType backend_type,
   {
     LastRegisterCall() = {};
     auto backend = CreateBackend(&api, options, soc_info,
-                                 /*is_compiler=*/false);
+                                 /*is_compiler=*/false, *sdk_version);
     ASSERT_NE(backend.get(), nullptr);
     const auto& call = LastRegisterCall();
     if (is_custom_op_supported) {
@@ -124,7 +128,7 @@ void TestCreateBackend(BackendType backend_type,
     LastRegisterCall() = {};
     api.backendRegisterOpPackage = MockRegisterOpPackageFail;
     auto backend = CreateBackend(&api, options, soc_info,
-                                 /*is_compiler=*/true);
+                                 /*is_compiler=*/true, *sdk_version);
     EXPECT_EQ(backend.get(), nullptr);
     EXPECT_EQ(LastRegisterCall().backend, nullptr);
   }
@@ -135,7 +139,7 @@ TEST(CreateBackendTest, CreateReturnsNullForUnsupportedBackend) {
   options.SetBackendType(BackendType::kUndefinedBackend);
 
   auto backend = CreateBackend(nullptr, options, kDefaultSocInfo,
-                               /*is_compiler=*/true);
+                               /*is_compiler=*/true, SdkVersion{});
   EXPECT_EQ(backend.get(), nullptr);
 }
 

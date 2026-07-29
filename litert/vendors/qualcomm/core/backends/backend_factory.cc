@@ -29,7 +29,8 @@ namespace qnn {
 std::unique_ptr<QnnBackend> CreateBackend(const QnnApi* api,
                                           const Options& options,
                                           std::optional<SocInfo> soc_info,
-                                          bool is_compiler) {
+                                          bool is_compiler,
+                                          SdkVersion sdk_version) {
   std::unique_ptr<QnnBackend> backend;
   switch (options.GetBackendType()) {
     case BackendType::kGpuBackend: {
@@ -37,7 +38,7 @@ std::unique_ptr<QnnBackend> CreateBackend(const QnnApi* api,
       break;
     }
     case BackendType::kHtpBackend: {
-      backend = std::make_unique<HtpBackend>(api);
+      backend = std::make_unique<HtpBackend>(api, sdk_version);
       break;
     }
     case BackendType::kIrBackend: {
