@@ -115,6 +115,8 @@
 #include "litert/vendors/qualcomm/core/common.h"
 #include "litert/vendors/qualcomm/core/dump/dump_graph.h"
 #include "litert/vendors/qualcomm/core/transformation/graph_to_graph.h"
+#include "litert/vendors/qualcomm/compiler/quant_apply.h"
+#include "litert/vendors/qualcomm/compiler/quant_override_loader.h"
 #include "litert/vendors/qualcomm/core/utils/flexbuffer_helpers.h"
 #include "litert/vendors/qualcomm/core/utils/log.h"
 #include "litert/vendors/qualcomm/core/utils/miscs.h"
@@ -1915,6 +1917,13 @@ LiteRtStatus MapGraph(const LiteRtCompilerContext* ctx, QnnManager& qnn,
   auto dump_ids = options.GetDumpTensorIds();
   absl::flat_hash_set<std::int32_t> ids_to_dump(dump_ids.begin(),
                                                 dump_ids.end());
+
+  // Load quant overrides once before the traversal so each ConvertTensor result
+  // has the correct dtype/quant before ConvertOp inspects it.
+  const auto quant_enc_map =
+      LoadQuantOverrides(options.GetQualcommQuantOverrides());
+  int quant_applied = 0;
+
   const auto subgraph_inputs = graph_mapper.Graph().Inputs();
   for (const auto& subgraph_input : subgraph_inputs) {
     ::qnn::TensorWrapper* tensor_wrapper{nullptr};
@@ -1926,6 +1935,10 @@ LiteRtStatus MapGraph(const LiteRtCompilerContext* ctx, QnnManager& qnn,
         tensor_wrapper->SetMemHandle(nullptr);
       }
     }
+
+    if (ApplyQuantOverride(quant_enc_map, subgraph_input.Name(),
+                             tensor_wrapper))
+        ++quant_applied;
     litert_tensor_to_wrapper.emplace(subgraph_input.Get(), tensor_wrapper);
   }
 
@@ -1951,6 +1964,8 @@ LiteRtStatus MapGraph(const LiteRtCompilerContext* ctx, QnnManager& qnn,
             ConvertTensor(input, tensor_pool, tensor_wrapper, ids_to_dump));
         // add into map to capture re-used static tensor
         litert_tensor_to_wrapper.emplace(input.Get(), tensor_wrapper);
+        if (ApplyQuantOverride(quant_enc_map, input.Name(), tensor_wrapper))
+          ++quant_applied;
         input_tensors.emplace_back(*tensor_wrapper);
       } else {
         input_tensors.emplace_back(*(it->second));
@@ -1968,10 +1983,26 @@ LiteRtStatus MapGraph(const LiteRtCompilerContext* ctx, QnnManager& qnn,
         tensor_wrapper->SetMemHandle(nullptr);
       }
       litert_tensor_to_wrapper.emplace(output.Get(), tensor_wrapper);
+      if (ApplyQuantOverride(quant_enc_map, output.Name(), tensor_wrapper))
+        ++quant_applied;
       output_tensors.emplace_back(*tensor_wrapper);
     }
 
     std::vector<::qnn::OpWrapper> op_wrappers;
+
+    // For ops that have a bias, derive bias_scale = act_scale * weight_scale
+    // when the bias tensor was not in the user's quant override map. This
+    // matches the IrQuantizer float-fallback behavior.
+    if (!quant_enc_map.empty()) {
+      for (const auto& bop : kBiasOps) {
+        if (op.Code() == bop.op_code) {
+          DeriveAndApplyBiasQuant(input_tensors, bop.act_idx, bop.weight_idx,
+                                  bop.bias_idx);
+          break;
+        }
+      }
+    }
+
     LITERT_RETURN_IF_ERROR(ConvertOp(options, op, tensor_pool, input_tensors,
                                      output_tensors, op_wrappers, id,
                                      qnn.GetSdkVersion()));
@@ -1982,6 +2013,19 @@ LiteRtStatus MapGraph(const LiteRtCompilerContext* ctx, QnnManager& qnn,
     std::move(op_wrappers.begin(), op_wrappers.end(),
               std::back_inserter(graph_op_wrappers));
   }
+
+  if (!quant_enc_map.empty()) {
+    if (quant_applied == 0) {
+      LITERT_LOG(LITERT_WARNING,
+                 "quantization_overrides: no tensor names matched tensors in "
+                 "the graph");
+    } else {
+      LITERT_LOG(LITERT_INFO,
+                 "quantization_overrides: applied overrides to %d tensors",
+                 quant_applied);
+    }
+  }
+
   // TODO (jiunkaiy): Set this graph-to-graph transformation as a compile flag.
   const ::qnn::G2GConfig g2g_option = ::qnn::G2GConfig::kMHAOptPrefill;
   GraphToGraphTransform(g2g_option, graph_op_wrappers, tensor_pool,
