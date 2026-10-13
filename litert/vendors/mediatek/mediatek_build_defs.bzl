@@ -38,6 +38,7 @@ def _litert_with_mtk_base(
         data = select({
             "//litert:linux_x86_64": [
                 "@neuro_pilot//:common_host_libs",
+                "@neuro_pilot//:v10_host_libs",
                 "@neuro_pilot//:v9_host_libs",
                 "@neuro_pilot//:v8_host_libs",
                 "@neuro_pilot//:v7_host_libs",

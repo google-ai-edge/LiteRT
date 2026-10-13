@@ -171,6 +171,12 @@ Options BenchmarkLiteRtModel::CreateCompiledModelOptions(
           compilation_options.GetOptions<litert::mediatek::MediatekOptions>());
       mtk_opts.SetNeronSDKVersionType(
           litert::mediatek::MediatekOptions::NeronSDKVersion::kVersion9);
+    } else if (mediatek_nerun_pilot_version == "version10") {
+      LITERT_ASSIGN_OR_ABORT(
+          auto& mtk_opts,
+          compilation_options.GetOptions<litert::mediatek::MediatekOptions>());
+      mtk_opts.SetNeronSDKVersionType(
+          litert::mediatek::MediatekOptions::NeronSDKVersion::kVersion10);
     }
   }
 
