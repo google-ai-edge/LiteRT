@@ -189,6 +189,7 @@ litert_bin(
             "@qairt//:libQnnIr.so",
             "@qairt//:libQnnSaver.so",
             "@qairt//:libQnnSystem.so",
+            "@neuro_pilot//:v10_libneuron_adapter_so",
             "@neuro_pilot//:v9_libneuron_adapter_so",
             "@neuro_pilot//:v8_libneuron_adapter_so",
             "@neuro_pilot//:v7_libneuron_adapter_so",
@@ -257,6 +258,7 @@ litert_bin(
         "//conditions:default": [
             "//litert/vendors/mediatek/compiler:compiler_plugin_so",
             "@neuro_pilot//:common_host_libs",
+            "@neuro_pilot//:v10_host_libs",
             "@neuro_pilot//:v7_host_libs",
             "@neuro_pilot//:v8_host_libs",
             "@neuro_pilot//:v9_host_libs",
