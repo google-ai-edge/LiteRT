@@ -84,6 +84,7 @@ litert_cc_lib_with_qnn(
         "//litert/core:dynamic_loading",
         "//litert/core:filesystem",
         "//litert/vendors/qualcomm/core:common",
+        "//litert/vendors/qualcomm/core:context_config_builder",
         "//litert/vendors/qualcomm/core:op_code",
         "//litert/vendors/qualcomm/core/backends:backend_utils",
         "//litert/vendors/qualcomm/core/backends:dsp_backend",
