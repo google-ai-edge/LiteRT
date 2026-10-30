@@ -19,6 +19,7 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+#include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/c/litert_common.h"
 #include "litert/c/options/litert_compiler_options.h"
@@ -84,6 +85,8 @@ TEST(LiteRtCompilerOptionsTest, ParseLiteRtCompilerOptionsDefaults) {
   EXPECT_FALSE(options.dummy_option);
   EXPECT_EQ(options.max_partitions, 0);
   EXPECT_FALSE(options.reject_partial_compilation);
+  EXPECT_EQ(options.split_cache_attention,
+            kLiteRtCompilerOptionsSplitCacheAttentionStandard);
   EXPECT_FALSE(options.HasInputShapes());
 }
 
@@ -105,6 +108,26 @@ TEST(LiteRtCompilerOptionsTest, ParseRejectsInvalidRejectPartialCompilation) {
                                        &options),
             kLiteRtStatusOk);
   EXPECT_FALSE(options.reject_partial_compilation);
+}
+
+TEST(LiteRtCompilerOptionsTest, ParseSplitCacheAttention) {
+  for (auto mode : {kLiteRtCompilerOptionsSplitCacheAttentionStandard,
+                    kLiteRtCompilerOptionsSplitCacheAttentionTransposed,
+                    kLiteRtCompilerOptionsSplitCacheAttentionAdaptive}) {
+    const std::string toml =
+        absl::StrCat("split_cache_attention = ", static_cast<int>(mode));
+    LiteRtCompilerOptionsT options;
+    ASSERT_EQ(ParseLiteRtCompilerOptions(toml.data(), toml.size(), &options),
+              kLiteRtStatusOk);
+    EXPECT_EQ(options.split_cache_attention, mode);
+  }
+}
+
+TEST(LiteRtCompilerOptionsTest, ParseRejectsUnknownSplitCacheAttention) {
+  const std::string toml = "split_cache_attention = 42";
+  LiteRtCompilerOptionsT options;
+  EXPECT_EQ(ParseLiteRtCompilerOptions(toml.data(), toml.size(), &options),
+            kLiteRtStatusErrorInvalidArgument);
 }
 
 TEST(LiteRtCompilerOptionsTest, ParseInputShapesFromToml) {
