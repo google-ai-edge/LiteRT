@@ -14,6 +14,7 @@
 #include "litert/tools/flags/apply_plugin_flags.h"
 
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -86,6 +87,33 @@ TEST(ApplyPluginFlagsTest, ParseFlagsAndGetPartitionStrategySuccess) {
   LITERT_ASSIGN_OR_ABORT(auto acyclic_strategy,
                          acyclic_options.Value().GetPartitionStrategy());
   EXPECT_EQ(acyclic_strategy, kLiteRtCompilerOptionsPartitionStrategyAcyclic);
+}
+
+TEST(ApplyPluginFlagsTest, ParseAndUnparseSplitCacheAttention) {
+  std::string error;
+  LiteRtCompilerOptionsSplitCacheAttention mode;
+  for (const auto& [text, expected] :
+       {std::pair{"standard",
+                  kLiteRtCompilerOptionsSplitCacheAttentionStandard},
+        std::pair{"transposed",
+                  kLiteRtCompilerOptionsSplitCacheAttentionTransposed},
+        std::pair{"adaptive",
+                  kLiteRtCompilerOptionsSplitCacheAttentionAdaptive}}) {
+    ASSERT_TRUE(AbslParseFlag(text, &mode, &error)) << text;
+    EXPECT_EQ(mode, expected);
+    EXPECT_EQ(AbslUnparseFlag(mode), text);
+  }
+  EXPECT_FALSE(AbslParseFlag("force_all", &mode, &error));
+}
+
+TEST(ApplyPluginFlagsTest, ParseFlagsAndGetSplitCacheAttentionSuccess) {
+  absl::SetFlag(&FLAGS_split_cache_attention,
+                kLiteRtCompilerOptionsSplitCacheAttentionAdaptive);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto options, CompilerOptions::Create());
+  LITERT_ASSERT_OK(UpdateCompilerOptionsFromFlags(options));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto mode, options.GetSplitCacheAttention());
+  EXPECT_EQ(mode, kLiteRtCompilerOptionsSplitCacheAttentionAdaptive);
 }
 
 // Serializes CompilerOptions to its TOML payload.

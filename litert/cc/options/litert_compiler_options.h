@@ -109,6 +109,25 @@ class CompilerOptions : public ConcreteOptionsBase {
     return reject_partial_compilation;
   }
 
+  /// @brief Sets the form of split-cache attention handed to the vendor
+  /// compiler plugin. See `LiteRtCompilerOptionsSplitCacheAttention`.
+  Expected<void> SetSplitCacheAttention(
+      LiteRtCompilerOptionsSplitCacheAttention split_cache_attention) {
+    LITERT_RETURN_IF_ERROR(LrtSetCompilerOptionsSplitCacheAttention(
+        options_.get(), split_cache_attention));
+    return {};
+  }
+
+  /// @brief Gets the form of split-cache attention handed to the vendor
+  /// compiler plugin.
+  Expected<LiteRtCompilerOptionsSplitCacheAttention> GetSplitCacheAttention()
+      const {
+    LiteRtCompilerOptionsSplitCacheAttention split_cache_attention;
+    LITERT_RETURN_IF_ERROR(LrtGetCompilerOptionsSplitCacheAttention(
+        options_.get(), &split_cache_attention));
+    return split_cache_attention;
+  }
+
   /// @name Input shape refinement
   /// Each override targets the subgraph of `signature_key`. An empty
   /// `signature_key` targets the default (first) signature, or the main

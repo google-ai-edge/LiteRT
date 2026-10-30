@@ -168,7 +168,9 @@ class CompilerPlugin {
   Expected<CompiledResult> Compile(LiteRtModel partitions,
                                    absl::string_view soc_model = "");
 
-  // Register all transformations to the builder object owned by this plugin.
+  // Registers the transformations applied in the transformation phase: those
+  // provided by the vendor plugin, plus native LiteRT transformations selected
+  // by the compiler options (see `GetNativeTransformations`).
   Expected<void> RegisterAllTransformations();
 
   Expected<void> GreedyPatternMatchAndRewrite(LiteRtModelT& model);
@@ -209,6 +211,10 @@ class CompilerPlugin {
   ~CompilerPlugin();
 
  private:
+  // Appends the transformations provided by the vendor plugin to `out`.
+  Expected<void> RegisterVendorTransformations(
+      std::vector<LiteRtTransformation>& out);
+
   static Expected<CompilerPlugin> LoadPlugin(absl::string_view lib_path,
                                              LiteRtEnvironmentOptions env,
                                              LiteRtOptions options);

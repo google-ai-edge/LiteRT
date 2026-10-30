@@ -21,6 +21,8 @@ add_library(litert_compiler_plugin STATIC
     plugin/algo.cc
     plugin/compiler_plugin.cc
     plugin/litert_compiler_options.cc
+    plugin/transformations/native_transformations.cc
+    plugin/transformations/split_cache_attention_transformation.cc
 )
 
 target_include_directories(litert_compiler_plugin
