@@ -369,6 +369,86 @@ class HistogramRangeUtilsTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, regex):
       fn(counts, 0.0, 1.0, **kwargs)
 
+  @parameterized.named_parameters(
+      dict(testcase_name='asymmetric_signed', symmetric=False, signed=True),
+      dict(testcase_name='symmetric_signed', symmetric=True, signed=True),
+      dict(testcase_name='symmetric_unsigned', symmetric=True, signed=False),
+  )
+  def test_weighted_mse_prefers_tighter_clip_over_outlier(
+      self, symmetric, signed
+  ):
+    mids = np.array([-10.0, -1.0, 0.0, 1.0, 10.0], dtype=np.float64)
+    freq = np.array([1.0, 500.0, 1000.0, 500.0, 1.0], dtype=np.float64)
+    mse_full = histogram_range_utils.weighted_mse(
+        mids, freq, -10.0, 10.0, num_bits=4, symmetric=symmetric, signed=signed
+    )
+    mse_clipped = histogram_range_utils.weighted_mse(
+        mids, freq, -2.0, 2.0, num_bits=4, symmetric=symmetric, signed=signed
+    )
+    self.assertGreater(mse_full, 0.0)
+    self.assertGreater(mse_clipped, 0.0)
+    self.assertLess(mse_clipped, mse_full)
+
+  def test_weighted_mse_exact_value_and_validation(self):
+    empty = np.array([], dtype=np.float64)
+    self.assertEqual(
+        histogram_range_utils.weighted_mse(
+            empty, empty, -1.0, 1.0, num_bits=8, symmetric=False, signed=True
+        ),
+        0.0,
+    )
+    # Single in-range bin at 0.0 with freq=12, range [-1.5, 1.5], asymmetric
+    # 2-bit (3 steps -> scale=1.0): gran_err = (1.0^2 / 12) * 12 = 1.0.
+    exact = histogram_range_utils.weighted_mse(
+        np.array([0.0], dtype=np.float64),
+        np.array([12.0], dtype=np.float64),
+        -1.5,
+        1.5,
+        num_bits=2,
+        symmetric=False,
+        signed=True,
+    )
+    self.assertAlmostEqual(exact, 1.0, places=6)
+
+    # Degenerate positive range (quant_min == quant_max == 10.0) clamps scale to
+    # 1e-9 and zero_point to -9e9 (preserving sign), so dequant_max ~= 9.0 and
+    # right-clipping error for mid=10.0, freq=1.0 is (10.0 - 9.0)^2 = 1.0.
+    clamped_pos = histogram_range_utils.weighted_mse(
+        np.array([10.0], dtype=np.float64),
+        np.array([1.0], dtype=np.float64),
+        10.0,
+        10.0,
+        num_bits=8,
+        symmetric=False,
+        signed=True,
+    )
+    self.assertAlmostEqual(clamped_pos, 1.0, places=5)
+
+    mids = np.array([-1.0, 1.0], dtype=np.float64)
+    freq = np.array([1.0, 1.0], dtype=np.float64)
+    with self.assertRaisesRegex(ValueError, 'num_bits must be >= 1'):
+      histogram_range_utils.weighted_mse(
+          mids, freq, -1.0, 1.0, num_bits=0, symmetric=False, signed=True
+      )
+    with self.assertRaisesRegex(ValueError, 'num_bits must be >= 2'):
+      histogram_range_utils.weighted_mse(
+          mids, freq, -1.0, 1.0, num_bits=1, symmetric=True, signed=True
+      )
+    with self.assertRaisesRegex(ValueError, 'quant_min must be <= quant_max'):
+      histogram_range_utils.weighted_mse(
+          mids, freq, 2.0, -1.0, num_bits=8, symmetric=False, signed=True
+      )
+    with self.assertRaisesRegex(ValueError, 'shapes must match'):
+      histogram_range_utils.weighted_mse(
+          mids,
+          np.array([1.0], dtype=np.float64),
+          -1.0,
+          1.0,
+          num_bits=8,
+          symmetric=False,
+          signed=True,
+      )
+
 
 if __name__ == '__main__':
   absltest.main()
