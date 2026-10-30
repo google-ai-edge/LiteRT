@@ -186,14 +186,21 @@ Expected<NeuronTensorType> GetNeuronTensorType(
 
 Expected<uint32_t> GetNeuronDataSize(NeuronTensorType type) {
   switch (type) {
+    case NEURON_EXT_TENSOR_INT64:
+    case NEURON_EXT_TENSOR_UINT64:
+      return 8;
     case NEURON_FLOAT32:
     case NEURON_TENSOR_FLOAT32:
     case NEURON_INT32:
     case NEURON_TENSOR_INT32:
+    case NEURON_UINT32:
+    case NEURON_EXT_TENSOR_UINT32:
     case NEURON_EXT_TENSOR_INT32_SYMM_PER_CHANNEL:
       return 4;
     case NEURON_FLOAT16:
     case NEURON_TENSOR_FLOAT16:
+    case NEURON_TENSOR_QUANT16_SYMM:
+    case NEURON_TENSOR_QUANT16_ASYMM:
     case NEURON_EXT_TENSOR_QUANT16_ASYMM_SIGNED:
       return 2;
     case NEURON_BOOL:
@@ -219,7 +226,6 @@ Expected<uint32_t> GetNeuronDataSize(NeuronTensorType type) {
       return Error(kLiteRtStatusErrorRuntimeFailure,
                    "Get Data Size fail for Neuron Type");
   }
-  return Error(kLiteRtStatusErrorRuntimeFailure, "Unexpected neuron type");
 }
 
 Expected<bool> IsQuantizedType(NeuronTensorType type) {
@@ -257,6 +263,8 @@ bool IsPerChannelQuantizedType(NeuronTensorType type) {
     case NEURON_EXT_TENSOR_QUANT4_SYMM_PER_CHANNEL:
     case NEURON_EXT_TENSOR_QUANT4_ASYMM_PER_CHANNEL:
     case NEURON_TENSOR_QUANT4_ASYMM_SIGNED_PER_CHANNEL:
+    case NEURON_EXT_TENSOR_QUANT2_SYMM_PER_CHANNEL:
+    case NEURON_EXT_TENSOR_QUANT2_ASYMM_SIGNED_PER_CHANNEL:
     case NEURON_EXT_TENSOR_INT32_SYMM_PER_CHANNEL:
       return true;
     default:

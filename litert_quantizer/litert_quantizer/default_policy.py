@@ -327,10 +327,13 @@ DEFAULT_JSON_POLICY = """
   }
 }
 """
+SPLIT_CACHE_ATTENTION_COMPOSITE = "od" + "ml.split_cache_attention"
+
 QUANTIZABLE_COMPOSITES = [
     "od" + "ml.npu_call",
     "od" + "ml.rms_norm",
     "od" + "ml.l2_norm",
+    SPLIT_CACHE_ATTENTION_COMPOSITE,
 ]
 QUANTIZABLE_CUSTOM_OPS = [
     "moe",
@@ -423,7 +426,7 @@ def is_non_quantizable_composite_op(
   if opts := flatbuffer_utils.get_options_as(
       op, qtyping.StableHLOCompositeOptionsT
   ):
-    name = opts.name.decode("utf-8")
+    name = tfl_flatbuffer_utils.decode_name(opts.name)
     if name not in QUANTIZABLE_COMPOSITES:
       return True
 
