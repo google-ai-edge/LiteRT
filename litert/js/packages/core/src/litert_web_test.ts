@@ -4925,7 +4925,6 @@ describe('LiteRt', () => {
           t.delete();
           model.delete();
         });
-
         it(`validates dtype compatibility in updateData on ${accelerator}`, async () => {
           const baseF32 = Tensor.fromTypedArray(
             new Float32Array([1, 2, 3, 4]),
@@ -5203,6 +5202,446 @@ describe('LiteRt', () => {
           expect(dataSpy).not.toHaveBeenCalled();
           invalid.delete();
         });
+
+        if (accelerator === 'webgpu') {
+          it('re-inserts evicted output buffer pool buckets and resets transfer canvas on upload error', async () => {
+            const makeCanvas = (w: number, h: number) => {
+              const c = document.createElement('canvas');
+              c.width = w;
+              c.height = h;
+              const ctx = c.getContext('2d')!;
+              ctx.fillStyle = 'rgb(12, 34, 56)';
+              ctx.fillRect(0, 0, w, h);
+              return c;
+            };
+
+            const device = liteRt.getDefaultEnvironment().webGpuDevice!;
+            const createBufferSpy = spyOn(
+              device,
+              'createBuffer',
+            ).and.callThrough();
+
+            // Fill outputBufferPool to capacity (8) with non-colliding widths
+            // (w=101..108) so bucket S1 (w=101) sits in the oldest slot while
+            // keeping tA (also size S1) alive without escaping its buffer via
+            // toGpuBuffer(). When tA is deleted, S1's old bucket (tB) must be
+            // evicted and deleted from the pool map, and tA's buffer must still
+            // be re-inserted under S1 and reused.
+            const cS1 = makeCanvas(101, 2);
+            const tA = fromPixels(cS1, {
+              numChannels: 3,
+              dtype: 'float32',
+              accelerator: 'webgpu',
+            });
+            const tABuf = createBufferSpy.calls.mostRecent()
+              .returnValue as GPUBuffer;
+            const tB = fromPixels(cS1, {
+              numChannels: 3,
+              dtype: 'float32',
+              accelerator: 'webgpu',
+            });
+            const tBBuf = createBufferSpy.calls.mostRecent()
+              .returnValue as GPUBuffer;
+            const tBDestroySpy = spyOn(tBBuf, 'destroy').and.callThrough();
+            tB.delete();
+            for (let w = 102; w <= 108; w++) {
+              const tmp = fromPixels(makeCanvas(w, 2), {
+                numChannels: 3,
+                dtype: 'float32',
+                accelerator: 'webgpu',
+              });
+              tmp.delete();
+            }
+            expect(tBDestroySpy).not.toHaveBeenCalled();
+            tA.delete();
+            expect(tBDestroySpy).toHaveBeenCalledTimes(1);
+
+            createBufferSpy.calls.reset();
+            const tReused = fromPixels(cS1, {
+              numChannels: 3,
+              dtype: 'float32',
+              accelerator: 'webgpu',
+            });
+            expect(createBufferSpy).not.toHaveBeenCalled();
+            expect(tReused.toGpuBuffer()).toBe(tABuf);
+            tReused.delete();
+
+            // Simulate a cross-origin SecurityError during HTMLImageElement
+            // transfer canvas upload and verify the next clean image recovers
+            // with a brand-new transfer canvas.
+            const cImg = makeCanvas(2, 2);
+            const badImg = new Image();
+            badImg.src = cImg.toDataURL('image/png');
+            await badImg.decode();
+            const copySpy = spyOn(
+              device.queue,
+              'copyExternalImageToTexture',
+            ).and.throwError('simulated SecurityError');
+            expect(() =>
+              fromPixels(badImg, {
+                numChannels: 3,
+                dtype: 'float32',
+                accelerator: 'webgpu',
+              }),
+            ).toThrowError(/simulated SecurityError/);
+            copySpy.and.callThrough();
+
+            const goodImg = new Image();
+            goodImg.src = cImg.toDataURL('image/png');
+            await goodImg.decode();
+            const tRecovered = fromPixels(goodImg, {
+              numChannels: 3,
+              dtype: 'float32',
+              accelerator: 'webgpu',
+            });
+            expect(copySpy).toHaveBeenCalledTimes(2);
+            expect(copySpy.calls.argsFor(1)[0].source).not.toBe(
+              copySpy.calls.argsFor(0)[0].source,
+            );
+            expect(Array.from(await tRecovered.data()).slice(0, 3)).toEqual([
+              12, 34, 56,
+            ]);
+            tRecovered.delete();
+          });
+
+          it('reuses size-keyed source textures, evicts the oldest, and draws loaded images through the transfer canvas', async () => {
+            const makeCanvas = (w: number, h: number) => {
+              const c = document.createElement('canvas');
+              c.width = w;
+              c.height = h;
+              const ctx = c.getContext('2d')!;
+              ctx.fillStyle = 'rgb(12, 34, 56)';
+              ctx.fillRect(0, 0, w, h);
+              return c;
+            };
+            const device = liteRt.getDefaultEnvironment().webGpuDevice!;
+            const opts = {
+              numChannels: 3 as const,
+              dtype: 'float32' as const,
+              accelerator: 'webgpu' as const,
+            };
+
+            // Unique source sizes so earlier specs' cached textures can't
+            // satisfy these lookups.
+            const createTexSpy = spyOn(device, 'createTexture').and.callThrough();
+            const first = makeCanvas(37, 29);
+            fromPixels(first, opts).delete();
+            fromPixels(makeCanvas(37, 29), opts).delete();
+            // Same size: the cached source texture is reused.
+            expect(createTexSpy).toHaveBeenCalledTimes(1);
+            const firstTex = createTexSpy.calls.mostRecent().returnValue;
+            const destroySpy = spyOn(firstTex, 'destroy').and.callThrough();
+
+            // Four more distinct sizes push the cache past its 4-entry cap and
+            // evict (and destroy) the oldest texture.
+            for (let i = 0; i < 4; i++) {
+              fromPixels(makeCanvas(38 + i, 29), opts).delete();
+            }
+            expect(createTexSpy).toHaveBeenCalledTimes(5);
+            expect(destroySpy).toHaveBeenCalledTimes(1);
+            fromPixels(first, opts).delete();
+            expect(createTexSpy).toHaveBeenCalledTimes(6);
+
+            // A loaded HTMLImageElement is drawn through the 2D transfer
+            // canvas, so the GPU copy source is a canvas, not the image.
+            const img = new Image();
+            img.src = makeCanvas(3, 2).toDataURL('image/png');
+            await img.decode();
+            const copySpy = spyOn(
+              device.queue,
+              'copyExternalImageToTexture',
+            ).and.callThrough();
+            const t = fromPixels(img, opts);
+            expect(copySpy).toHaveBeenCalledTimes(1);
+            const source = copySpy.calls.argsFor(0)[0].source;
+            expect(source).not.toBe(img);
+            expect(
+              source instanceof HTMLCanvasElement ||
+                (typeof OffscreenCanvas !== 'undefined' &&
+                  source instanceof OffscreenCanvas),
+            ).toBeTrue();
+            expect(Array.from(await t.data()).slice(0, 3)).toEqual([12, 34, 56]);
+            t.delete();
+          });
+
+          it('enforces output buffer pool byte caps, LRU order, and destroys escaped buffers', () => {
+            const makeCanvas = (w: number, h: number) => {
+              const c = document.createElement('canvas');
+              c.width = w;
+              c.height = h;
+              const ctx = c.getContext('2d')!;
+              ctx.fillStyle = 'rgb(12, 34, 56)';
+              ctx.fillRect(0, 0, w, h);
+              return c;
+            };
+
+            const device = liteRt.getDefaultEnvironment().webGpuDevice!;
+            const createBufferSpy = spyOn(
+              device,
+              'createBuffer',
+            ).and.callThrough();
+
+            // Per-buffer pooling cap (16 MiB): a >16 MiB buffer is destroyed on
+            // delete() rather than pooled.
+            const tinyCanvas = makeCanvas(2, 2);
+            const tOversized = fromPixels(tinyCanvas, {
+              resizeTo: [1400, 1000],
+              numChannels: 3,
+              dtype: 'float32',
+              accelerator: 'webgpu',
+            });
+            const oversizedBuf = createBufferSpy.calls.mostRecent()
+              .returnValue as GPUBuffer;
+            const oversizedDestroySpy = spyOn(
+              oversizedBuf,
+              'destroy',
+            ).and.callThrough();
+            tOversized.delete();
+            expect(oversizedDestroySpy).toHaveBeenCalledTimes(1);
+
+            // Per-device byte budget (64 MiB): 4 buffers of ~16.4 MiB fit
+            // (~65.6 MiB <= 64 MiB = 67,108,864 B), and releasing a 5th (~82 MB
+            // total, count 5 < 8) evicts and destroys the oldest buffer.
+            let firstLargeDestroySpy: jasmine.Spy | undefined;
+            for (let i = 0; i < 4; i++) {
+              const tLarge = fromPixels(tinyCanvas, {
+                resizeTo: [1024, 1000 + i],
+                numChannels: 4,
+                dtype: 'float32',
+                accelerator: 'webgpu',
+              });
+              if (i === 0) {
+                const firstBuf = createBufferSpy.calls.mostRecent()
+                  .returnValue as GPUBuffer;
+                firstLargeDestroySpy = spyOn(
+                  firstBuf,
+                  'destroy',
+                ).and.callThrough();
+              }
+              tLarge.delete();
+            }
+            expect(firstLargeDestroySpy!).not.toHaveBeenCalled();
+            const tFifthLarge = fromPixels(tinyCanvas, {
+              resizeTo: [1024, 1004],
+              numChannels: 4,
+              dtype: 'float32',
+              accelerator: 'webgpu',
+            });
+            tFifthLarge.delete();
+            expect(firstLargeDestroySpy!).toHaveBeenCalledTimes(1);
+
+            // Flush the large buffers from the pool with 8 tiny unique sizes.
+            for (let w = 141; w <= 148; w++) {
+              fromPixels(makeCanvas(w, 2), {
+                numChannels: 3,
+                dtype: 'float32',
+                accelerator: 'webgpu',
+              }).delete();
+            }
+
+            // LRU refresh on releaseOutputBuffer: releasing a second buffer
+            // into the oldest bucket (w=150) moves it to MRU so the next
+            // eviction destroys the second-oldest bucket (w=151) instead.
+            const c150 = makeCanvas(150, 2);
+            const tLruA = fromPixels(c150, {
+              numChannels: 3,
+              dtype: 'float32',
+              accelerator: 'webgpu',
+            });
+            const buf150A = createBufferSpy.calls.mostRecent()
+              .returnValue as GPUBuffer;
+            const buf150ADestroySpy = spyOn(
+              buf150A,
+              'destroy',
+            ).and.callThrough();
+            const tLruB = fromPixels(c150, {
+              numChannels: 3,
+              dtype: 'float32',
+              accelerator: 'webgpu',
+            });
+            tLruA.delete();
+
+            const t151 = fromPixels(makeCanvas(151, 2), {
+              numChannels: 3,
+              dtype: 'float32',
+              accelerator: 'webgpu',
+            });
+            const buf151 = createBufferSpy.calls.mostRecent()
+              .returnValue as GPUBuffer;
+            const buf151DestroySpy = spyOn(
+              buf151,
+              'destroy',
+            ).and.callThrough();
+            t151.delete();
+            for (let w = 152; w <= 157; w++) {
+              fromPixels(makeCanvas(w, 2), {
+                numChannels: 3,
+                dtype: 'float32',
+                accelerator: 'webgpu',
+              }).delete();
+            }
+            // Pool now has [150(bufA), 151, 152, 153, 154, 155, 156, 157].
+            // Acquire 157 so count is 7, then release tLruB (150) to refresh
+            // bucket 150 to MRU without evicting.
+            const t157 = fromPixels(makeCanvas(157, 2), {
+              numChannels: 3,
+              dtype: 'float32',
+              accelerator: 'webgpu',
+            });
+            tLruB.delete();
+            expect(buf150ADestroySpy).not.toHaveBeenCalled();
+            expect(buf151DestroySpy).not.toHaveBeenCalled();
+            // Releasing t157 triggers eviction of the LRU bucket (151, not 150).
+            t157.delete();
+            expect(buf151DestroySpy).toHaveBeenCalledTimes(1);
+            expect(buf150ADestroySpy).not.toHaveBeenCalled();
+
+            // Escaped buffers (handed out via toGpuBuffer()) must be destroyed
+            // on delete() instead of returning to outputBufferPool.
+            const cEsc = makeCanvas(160, 2);
+            const tEsc = fromPixels(cEsc, {
+              numChannels: 3,
+              dtype: 'float32',
+              accelerator: 'webgpu',
+            });
+            const escBuf = tEsc.toGpuBuffer();
+            const escDestroySpy = spyOn(escBuf, 'destroy').and.callThrough();
+            tEsc.delete();
+            expect(escDestroySpy).toHaveBeenCalledTimes(1);
+
+            createBufferSpy.calls.reset();
+            const tAfterEsc = fromPixels(cEsc, {
+              numChannels: 3,
+              dtype: 'float32',
+              accelerator: 'webgpu',
+            });
+            expect(createBufferSpy).toHaveBeenCalledTimes(1);
+            expect(tAfterEsc.toGpuBuffer()).not.toBe(escBuf);
+            tAfterEsc.delete();
+          });
+
+          it('guards unloaded HTMLImageElement and cleans up output buffers on error paths', () => {
+            const makeCanvas = (w: number, h: number) => {
+              const c = document.createElement('canvas');
+              c.width = w;
+              c.height = h;
+              const ctx = c.getContext('2d')!;
+              ctx.fillStyle = 'rgb(12, 34, 56)';
+              ctx.fillRect(0, 0, w, h);
+              return c;
+            };
+
+            const device = liteRt.getDefaultEnvironment().webGpuDevice!;
+            const createBufferSpy = spyOn(
+              device,
+              'createBuffer',
+            ).and.callThrough();
+
+            // Pre-pool a unique 163x2 float32 RGB buffer; a failing
+            // device.limits check must throw synchronously without consuming
+            // the pooled buffer.
+            const c163 = makeCanvas(163, 2);
+            fromPixels(c163, {
+              numChannels: 3,
+              dtype: 'float32',
+              accelerator: 'webgpu',
+            }).delete();
+            createBufferSpy.calls.reset();
+
+            const overMaxTex = device.limits.maxTextureDimension2D + 1;
+            expect(() =>
+              fromPixels(
+                {
+                  data: new Uint8Array(overMaxTex * 4),
+                  width: overMaxTex,
+                  height: 1,
+                  channels: 4,
+                },
+                {
+                  resizeTo: [2, 163],
+                  numChannels: 3,
+                  dtype: 'float32',
+                  accelerator: 'webgpu',
+                },
+              ),
+            ).toThrowError(/maxTextureDimension2D/);
+            const tStillPooled = fromPixels(c163, {
+              numChannels: 3,
+              dtype: 'float32',
+              accelerator: 'webgpu',
+            });
+            expect(createBufferSpy).not.toHaveBeenCalled();
+            tStillPooled.delete();
+
+            // Synchronous WebGPU error after acquireOutputBuffer destroys
+            // outBuffer instead of leaking or re-pooling it.
+            const destroySpy = spyOn(
+              GPUBuffer.prototype,
+              'destroy',
+            ).and.callThrough();
+            const bindGroupSpy = spyOn(device, 'createBindGroup').and.throwError(
+              'simulated createBindGroup error',
+            );
+            const c161 = makeCanvas(161, 2);
+            expect(() =>
+              fromPixels(c161, {
+                numChannels: 3,
+                dtype: 'float32',
+                accelerator: 'webgpu',
+              }),
+            ).toThrowError(/simulated createBindGroup error/);
+            expect(destroySpy).toHaveBeenCalledTimes(1);
+            bindGroupSpy.and.callThrough();
+
+            createBufferSpy.calls.reset();
+            const tAfterBindErr = fromPixels(c161, {
+              numChannels: 3,
+              dtype: 'float32',
+              accelerator: 'webgpu',
+            });
+            expect(createBufferSpy).toHaveBeenCalledTimes(1);
+            tAfterBindErr.delete();
+
+            // new Tensor(...) error path in fromPixels destroys res.gpuBuffer
+            // directly instead of returning it to outputBufferPool.
+            destroySpy.calls.reset();
+            const importSpy = spyOn(
+              liteRt.liteRtWasm.WebGPU,
+              'importJsBuffer',
+            ).and.throwError('simulated importJsBuffer error');
+            const c162 = makeCanvas(162, 2);
+            expect(() =>
+              fromPixels(c162, {
+                numChannels: 3,
+                dtype: 'float32',
+                accelerator: 'webgpu',
+              }),
+            ).toThrowError(/simulated importJsBuffer error/);
+            expect(destroySpy).toHaveBeenCalledTimes(1);
+            importSpy.and.callThrough();
+
+            createBufferSpy.calls.reset();
+            const tAfterTensorErr = fromPixels(c162, {
+              numChannels: 3,
+              dtype: 'float32',
+              accelerator: 'webgpu',
+            });
+            expect(createBufferSpy).toHaveBeenCalledTimes(1);
+            tAfterTensorErr.delete();
+
+            // Unloaded HTMLImageElement with explicit width/height must bypass
+            // the 2D transfer-canvas fast path and fail via direct
+            // copyExternalImageToTexture instead of producing all zeros.
+            const unloadedImg = new Image(4, 4);
+            expect(() =>
+              fromPixels(unloadedImg, {
+                numChannels: 3,
+                dtype: 'float32',
+                accelerator: 'webgpu',
+              }),
+            ).toThrow();
+          });
+        }
       }
 
       it('alignTo4 uses safe integer math above 2 GiB', () => {

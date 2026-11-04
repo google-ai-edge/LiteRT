@@ -91,7 +91,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 51;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 52;
 
 enum class PartitionPolicy {
   kDefault,
@@ -650,6 +650,7 @@ std::string BuildCompilerSdkVersion() {
       "CUDA_VISIBLE_DEVICES",
       // How the mixture-of-experts plugins of an engine take prefill's rows,
       // and with it the workspace they ask for (moe_plugin.h).
+      "LITERT_NVIDIA_MOE_POST_ARENA_HINT_NARROW",
       "LITERT_NVIDIA_MOE_PREFILL_UNIQUE_ROWS",
       "LITERT_NVIDIA_TENSORRT_ALLOW_TF32",
       "LITERT_NVIDIA_TENSORRT_AOT_CACHE_DIR",
@@ -671,6 +672,7 @@ std::string BuildCompilerSdkVersion() {
       "LITERT_NVIDIA_TENSORRT_FOLD_INPUT_SCALE",
       "LITERT_NVIDIA_TENSORRT_FP16",
       "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS",
+      "LITERT_NVIDIA_TENSORRT_FUSE_ATTENTION_TOKENS",
       "LITERT_NVIDIA_TENSORRT_FUSE_GEMV_GROUPS",
       "LITERT_NVIDIA_TENSORRT_FUSE_MOE_ROUTER",
       "LITERT_NVIDIA_TENSORRT_FUSE_MOE_BLOCK",
@@ -684,6 +686,7 @@ std::string BuildCompilerSdkVersion() {
       "LITERT_NVIDIA_TENSORRT_FUSE_NORM_GEMV",
       "LITERT_NVIDIA_TENSORRT_FUSE_SWIGLU",
       "LITERT_NVIDIA_TENSORRT_GLOBAL_ATTENTION_PLUGIN",
+      "LITERT_NVIDIA_TENSORRT_GLOBAL_DECODE_TOKENS",
       "LITERT_NVIDIA_TENSORRT_INT8_BLOCKWISE_GEMM",
       "LITERT_NVIDIA_TENSORRT_INT8_CUDA_GEMM",
       "LITERT_NVIDIA_TENSORRT_JIT_HANDLE",

@@ -270,15 +270,39 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `;
 
+interface CachedTextureEntry {
+  texture: GPUTexture;
+  view: GPUTextureView;
+}
+
 interface GpuImageIngestCache {
   pipeline: GPUComputePipeline;
+  bindGroupLayout: GPUBindGroupLayout;
   paramBuffer: GPUBuffer;
-  textures: Map<string, GPUTexture>;
+  paramScratch: Uint32Array;
+  textures: Map<string, CachedTextureEntry>;
+  outputBufferPool: Map<number, GPUBuffer[]>;
+  totalPooledBuffers: number;
+  totalPooledBytes: number;
 }
 
 const MAX_CACHED_TEXTURES_PER_DEVICE = 4;
 const MAX_U32 = 0xffffffff;
+const MAX_POOLED_BUFFERS_PER_SIZE = 4;
+const MAX_TOTAL_POOLED_BUFFERS_PER_DEVICE = 8;
+const MAX_POOLED_BUFFER_BYTES = 16 * 1024 * 1024;
+const MAX_TOTAL_POOLED_BYTES_PER_DEVICE = 64 * 1024 * 1024;
 const gpuIngestCacheByDevice = new WeakMap<GPUDevice, GpuImageIngestCache>();
+const escapedOutputBuffers = new WeakSet<GPUBuffer>();
+
+/**
+ * Marks a `GPUBuffer` as exposed to external callers (e.g., via
+ * `Tensor.toGpuBuffer()`), so `fromPixels` destroys it on `delete()` instead of
+ * returning it to `outputBufferPool`.
+ */
+export function markEscapedGpuBuffer(buffer: GPUBuffer): void {
+  escapedOutputBuffers.add(buffer);
+}
 
 /**
  * Rounds a non-negative byte length up to a multiple of 4 (minimum 4 bytes)
@@ -299,6 +323,41 @@ export function alignTo4(byteLength: number): number {
   return aligned;
 }
 
+let cachedGpuTransferCanvas: OffscreenCanvas | HTMLCanvasElement | null = null;
+let cachedGpuTransferCtx:
+  | OffscreenCanvasRenderingContext2D
+  | CanvasRenderingContext2D
+  | null = null;
+
+function getGpuTransferCanvas2D(
+  width: number,
+  height: number,
+): {
+  canvas: OffscreenCanvas | HTMLCanvasElement;
+  ctx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D;
+} | null {
+  if (!cachedGpuTransferCanvas || !cachedGpuTransferCtx) {
+    if (typeof OffscreenCanvas !== 'undefined') {
+      cachedGpuTransferCanvas = new OffscreenCanvas(width, height);
+      cachedGpuTransferCtx = cachedGpuTransferCanvas.getContext(
+        '2d',
+      ) as OffscreenCanvasRenderingContext2D | null;
+    } else if (typeof document !== 'undefined') {
+      cachedGpuTransferCanvas = document.createElement('canvas');
+      cachedGpuTransferCtx = cachedGpuTransferCanvas.getContext('2d');
+    }
+    if (!cachedGpuTransferCanvas || !cachedGpuTransferCtx) {
+      return null;
+    }
+  }
+  if (cachedGpuTransferCanvas.width !== width) {
+    cachedGpuTransferCanvas.width = width;
+  }
+  if (cachedGpuTransferCanvas.height !== height) {
+    cachedGpuTransferCanvas.height = height;
+  }
+  return {canvas: cachedGpuTransferCanvas, ctx: cachedGpuTransferCtx};
+}
 function getOrCreateGpuIngestCache(device: GPUDevice): GpuImageIngestCache {
   let cache = gpuIngestCacheByDevice.get(device);
   if (cache) {
@@ -314,14 +373,20 @@ function getOrCreateGpuIngestCache(device: GPUDevice): GpuImageIngestCache {
       entryPoint: 'main',
     },
   });
+  const bindGroupLayout = pipeline.getBindGroupLayout(0);
   const paramBuffer = device.createBuffer({
     size: 48,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
   cache = {
     pipeline,
+    bindGroupLayout,
     paramBuffer,
-    textures: new Map<string, GPUTexture>(),
+    paramScratch: new Uint32Array(12),
+    textures: new Map<string, CachedTextureEntry>(),
+    outputBufferPool: new Map<number, GPUBuffer[]>(),
+    totalPooledBuffers: 0,
+    totalPooledBytes: 0,
   };
   gpuIngestCacheByDevice.set(device, cache);
   return cache;
@@ -332,7 +397,7 @@ function getOrCreateSrcTexture(
   cache: GpuImageIngestCache,
   width: number,
   height: number,
-): GPUTexture {
+): CachedTextureEntry {
   const key = `${width}x${height}`;
   const existing = cache.textures.get(key);
   if (existing) {
@@ -343,8 +408,8 @@ function getOrCreateSrcTexture(
   if (cache.textures.size >= MAX_CACHED_TEXTURES_PER_DEVICE) {
     const oldestKey = cache.textures.keys().next().value;
     if (oldestKey !== undefined) {
-      const oldestTex = cache.textures.get(oldestKey);
-      oldestTex?.destroy();
+      const oldestEntry = cache.textures.get(oldestKey);
+      oldestEntry?.texture.destroy();
       cache.textures.delete(oldestKey);
     }
   }
@@ -356,8 +421,90 @@ function getOrCreateSrcTexture(
       GPUTextureUsage.COPY_DST |
       GPUTextureUsage.RENDER_ATTACHMENT,
   });
-  cache.textures.set(key, texture);
-  return texture;
+  const entry: CachedTextureEntry = {
+    texture,
+    view: texture.createView(),
+  };
+  cache.textures.set(key, entry);
+  return entry;
+}
+
+function acquireOutputBuffer(
+  device: GPUDevice,
+  cache: GpuImageIngestCache,
+  paddedByteLength: number,
+): GPUBuffer {
+  const bucket = cache.outputBufferPool.get(paddedByteLength);
+  if (bucket && bucket.length > 0) {
+    const buffer = bucket.pop()!;
+    cache.totalPooledBuffers--;
+    cache.totalPooledBytes -= paddedByteLength;
+    cache.outputBufferPool.delete(paddedByteLength);
+    if (bucket.length > 0) {
+      cache.outputBufferPool.set(paddedByteLength, bucket);
+    }
+    return buffer;
+  }
+  return device.createBuffer({
+    size: paddedByteLength,
+    usage:
+      GPUBufferUsage.STORAGE |
+      GPUBufferUsage.COPY_SRC |
+      GPUBufferUsage.COPY_DST,
+  });
+}
+
+function releaseOutputBuffer(
+  cache: GpuImageIngestCache,
+  paddedByteLength: number,
+  buffer: GPUBuffer,
+): void {
+  if (
+    escapedOutputBuffers.has(buffer) ||
+    paddedByteLength > MAX_POOLED_BUFFER_BYTES
+  ) {
+    buffer.destroy();
+    return;
+  }
+  let bucket = cache.outputBufferPool.get(paddedByteLength);
+  if (bucket && bucket.length >= MAX_POOLED_BUFFERS_PER_SIZE) {
+    buffer.destroy();
+    return;
+  }
+  while (
+    cache.totalPooledBuffers >= MAX_TOTAL_POOLED_BUFFERS_PER_DEVICE ||
+    cache.totalPooledBytes + paddedByteLength >
+      MAX_TOTAL_POOLED_BYTES_PER_DEVICE
+  ) {
+    let evicted = false;
+    for (const [sizeKey, list] of cache.outputBufferPool.entries()) {
+      if (list.length > 0) {
+        const oldBuf = list.shift()!;
+        oldBuf.destroy();
+        cache.totalPooledBuffers--;
+        cache.totalPooledBytes -= sizeKey;
+        if (list.length === 0) {
+          cache.outputBufferPool.delete(sizeKey);
+        }
+        evicted = true;
+        break;
+      }
+    }
+    if (!evicted) {
+      break;
+    }
+  }
+  bucket = cache.outputBufferPool.get(paddedByteLength);
+  if (bucket) {
+    // Refresh Map insertion order so recently released sizes are evicted last.
+    cache.outputBufferPool.delete(paddedByteLength);
+  } else {
+    bucket = [];
+  }
+  bucket.push(buffer);
+  cache.outputBufferPool.set(paddedByteLength, bucket);
+  cache.totalPooledBuffers++;
+  cache.totalPooledBytes += paddedByteLength;
 }
 
 function isRawPixelData(source: PixelInput): source is RawPixelData {
@@ -825,6 +972,40 @@ function uploadSourceToGpuTexture(
     return;
   }
 
+  // Chromium Blink's GPUQueue::copyExternalImageToTexture({source: HTMLImageElement})
+  // bypasses cc::ImageDecodeCache and re-decodes compressed image bytes on the CPU
+  // on every call (~21 ms on an 820x1024 JPEG), whereas 2D Canvas drawImage(img)
+  // hits cc::ImageDecodeCache (~0.2 ms when already decoded).
+  // Note: routing through a 2D canvas premultiplies alpha during drawImage and
+  // un-premultiplies on copyExternalImageToTexture(premultipliedAlpha: false),
+  // which can cause small rounding differences on semi-transparent pixels;
+  // opaque images (e.g., JPEG) are unaffected.
+  if (
+    typeof HTMLImageElement !== 'undefined' &&
+    source instanceof HTMLImageElement &&
+    source.complete &&
+    source.naturalWidth > 0 &&
+    source.naturalHeight > 0
+  ) {
+    const transfer = getGpuTransferCanvas2D(srcWidth, srcHeight);
+    if (transfer) {
+      try {
+        transfer.ctx.clearRect(0, 0, srcWidth, srcHeight);
+        transfer.ctx.drawImage(source, 0, 0, srcWidth, srcHeight);
+        device.queue.copyExternalImageToTexture(
+          {source: transfer.canvas as GPUCopyExternalImageSource, flipY: false},
+          {texture: srcTex, premultipliedAlpha: false},
+          [srcWidth, srcHeight],
+        );
+      } catch (err) {
+        cachedGpuTransferCanvas = null;
+        cachedGpuTransferCtx = null;
+        throw err;
+      }
+      return;
+    }
+  }
+
   device.queue.copyExternalImageToTexture(
     {source: source as GPUCopyExternalImageSource, flipY: false},
     {texture: srcTex, premultipliedAlpha: false},
@@ -851,10 +1032,13 @@ function ingestOnWebGpu(
     environment,
   } = opts;
 
+  const shape = expandBatch
+    ? [1, dstHeight, dstWidth, numChannels]
+    : [dstHeight, dstWidth, numChannels];
+
   if (isRawPixelData(source)) {
     resolveAndValidateRawPixelChannels(source, srcWidth, srcHeight);
   }
-
   const numPixels = dstHeight * dstWidth;
   const numElements = numPixels * numChannels;
   const byteLength = dtype === 'float32' ? numElements * 4 : numElements;
@@ -916,38 +1100,47 @@ function ingestOnWebGpu(
   }
 
   const cache = getOrCreateGpuIngestCache(device);
-  const srcTex = getOrCreateSrcTexture(device, cache, srcWidth, srcHeight);
-  uploadSourceToGpuTexture(device, srcTex, source, srcWidth, srcHeight);
+  const srcTexEntry = getOrCreateSrcTexture(
+    device,
+    cache,
+    srcWidth,
+    srcHeight,
+  );
+  uploadSourceToGpuTexture(
+    device,
+    srcTexEntry.texture,
+    source,
+    srcWidth,
+    srcHeight,
+  );
+  const srcTexView = srcTexEntry.view;
 
-  const outBuffer = device.createBuffer({
-    size: paddedByteLength,
-    usage:
-      GPUBufferUsage.STORAGE |
-      GPUBufferUsage.COPY_SRC |
-      GPUBufferUsage.COPY_DST,
-  });
+  const outBuffer = acquireOutputBuffer(device, cache, paddedByteLength);
 
   try {
-    const params = new Uint32Array([
-      srcWidth,
-      srcHeight,
-      dstWidth,
-      dstHeight,
-      numChannels,
-      isFloat,
-      interpolation === 'nearest' ? 1 : 0,
-      flipY ? 1 : 0,
-      strideX,
-      normalize ? 1 : 0,
+    const params = cache.paramScratch;
+    params[0] = srcWidth;
+    params[1] = srcHeight;
+    params[2] = dstWidth;
+    params[3] = dstHeight;
+    params[4] = numChannels;
+    params[5] = isFloat;
+    params[6] = interpolation === 'nearest' ? 1 : 0;
+    params[7] = flipY ? 1 : 0;
+    params[8] = strideX;
+    params[9] = normalize ? 1 : 0;
+    params[10] = 0;
+    params[11] = 0;
+    device.queue.writeBuffer(
+      cache.paramBuffer,
       0,
-      0,
-    ]);
-    device.queue.writeBuffer(cache.paramBuffer, 0, params);
+      params as Uint32Array<ArrayBuffer>,
+    );
 
     const bindGroup = device.createBindGroup({
-      layout: cache.pipeline.getBindGroupLayout(0),
+      layout: cache.bindGroupLayout,
       entries: [
-        {binding: 0, resource: srcTex.createView()},
+        {binding: 0, resource: srcTexView},
         {binding: 1, resource: {buffer: outBuffer}},
         {binding: 2, resource: {buffer: cache.paramBuffer}},
       ],
@@ -965,17 +1158,17 @@ function ingestOnWebGpu(
     throw err;
   }
 
-  const shape = expandBatch
-    ? [1, dstHeight, dstWidth, numChannels]
-    : [dstHeight, dstWidth, numChannels];
-
+  let released = false;
   return {
     gpuBuffer: outBuffer,
     shape,
     dtype,
     environment,
     onDelete: () => {
-      outBuffer.destroy();
+      if (!released) {
+        released = true;
+        releaseOutputBuffer(cache, paddedByteLength, outBuffer);
+      }
     },
   };
 }

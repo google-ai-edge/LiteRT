@@ -70,6 +70,7 @@ limitations under the License.
 #include "tensor/backends/ml_drift/hoisted_quantized_fc.h"
 #include "tensor/backends/ml_drift/metal_decode_quantized_fc.h"
 #include "tensor/backends/ml_drift/ml_drift_helpers.h"
+#include "tensor/backends/ml_drift/prefill_tiled_quantized_fc.h"
 #include "tensor/buffer.h"
 #include "tensor/datatypes.h"
 #include "tensor/internal/graph.h"
@@ -1286,6 +1287,11 @@ ml_drift::GpuModelBuilder::TensorHandle AddDequantizedQuantizedFullyConnected(
               /*scale_is_f32_in_f16=*/false);
           apple_inline.has_value()) {
         out = *apple_inline;
+      } else if (auto prefill_tiled = TryAddPrefillTiledQuantizedFullyConnected(
+                     ctx.gpu_model_builder, input, rescaled_weights,
+                     /*biases=*/nullptr, op_name);
+                 prefill_tiled.has_value()) {
+        out = *prefill_tiled;
       } else {
         out = litert::ml_drift::AddQuantizedFullyConnected(
             ctx.gpu_model_builder, input, rescaled_weights,
@@ -1299,6 +1305,11 @@ ml_drift::GpuModelBuilder::TensorHandle AddDequantizedQuantizedFullyConnected(
           ctx, input, external_weights, bias_ptr, scale_is_f32_in_f16);
       apple_inline.has_value()) {
     return *apple_inline;
+  }
+  if (auto prefill_tiled = TryAddPrefillTiledQuantizedFullyConnected(
+          ctx.gpu_model_builder, input, external_weights, bias_ptr, op_name);
+      prefill_tiled.has_value()) {
+    return *prefill_tiled;
   }
   if (auto hoisted = TryAddHoistedQuantizedFullyConnected(
           ctx.gpu_model_builder, input, external_weights, bias_ptr, op_name,
