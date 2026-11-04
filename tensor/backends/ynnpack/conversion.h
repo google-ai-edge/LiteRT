@@ -127,11 +127,13 @@ class YnnpackBuildContext : public NnpackBuildContext {
   // Returns the quantized dimension, or -1 for per-tensor quantization.
   static int GetQuantizedDimension(const Quantization& quantization);
 
-  // Returns the scales of `quantization`.
+  // Returns a copy of the scales of `quantization`, or an error if lazy
+  // blockwise quantization parameters cannot be materialized.
   //
   // For blockwise quantization they are [channels, num_blocks] row-major,
   // whatever the dimension of the channels.
-  static absl::Span<const float> GetScales(const Quantization& quantization);
+  static absl::StatusOr<std::vector<float>> GetScales(
+      const Quantization& quantization);
 
   // Returns one zero point per scale, or an error if the zero points are
   // invalid or cannot be represented as `int32_t`.
