@@ -54,17 +54,14 @@ export async function cpuTensorToGpuTensor(
   //      that can hold the data.
   //   2. Bitwise AND with 0b1...100 to 'floor' the value to the nearest
   //      multiple of 4.
-  const paddedByteLength = (byteLength + 3) & ~0b11;
+  const paddedByteLength = Math.max(4, (byteLength + 3) & ~0b11);
 
-  // Create a staging buffer we can write to.
-  const stagingBuffer = device.createBuffer({
+  const buffer = device.createBuffer({
     size: paddedByteLength,
-    usage: GPUBufferUsage.MAP_WRITE | GPUBufferUsage.COPY_SRC,
-    mappedAtCreation: true,
+    usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST |
+        GPUBufferUsage.STORAGE,
   });
-  const mappedBuffer = await stagingBuffer.getMappedRange();
 
-  const mappedArray = new Uint8Array(mappedBuffer);
   const cpuMemoryPtr = unwrapWasmResult(cpuTensor.liteRtTensorHandle.lock(
       liteRtWasm.LiteRtTensorBufferLockMode.READ,
       ));
@@ -72,27 +69,20 @@ export async function cpuTensorToGpuTensor(
     const cpuMemoryView = new Uint8Array(
         liteRtWasm.HEAPU8.buffer,
         cpuMemoryPtr,
-        unwrapWasmResult(cpuTensor.liteRtTensorHandle.size()),
+        byteLength,
     );
-    mappedArray.set(cpuMemoryView);
+    if (byteLength === paddedByteLength) {
+      device.queue.writeBuffer(
+          buffer, 0, cpuMemoryView as unknown as BufferSource);
+    } else {
+      const padded = new Uint8Array(paddedByteLength);
+      padded.set(cpuMemoryView);
+      device.queue.writeBuffer(
+          buffer, 0, padded as unknown as BufferSource);
+    }
   } finally {
     unwrapWasmResult(cpuTensor.liteRtTensorHandle.unlock());
   }
-
-  stagingBuffer.unmap();
-
-  // Copy the staging buffer to a buffer that MLDrift can read from.
-  // Is this necessary?
-  const buffer = device.createBuffer({
-    size: paddedByteLength,
-    usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST |
-        GPUBufferUsage.STORAGE,
-  });
-  const commandEncoder = device.createCommandEncoder();
-  commandEncoder.copyBufferToBuffer(
-      stagingBuffer, 0, buffer, 0, paddedByteLength);
-  device.queue.submit([commandEncoder.finish()]);
-  stagingBuffer.destroy();
 
   return new Tensor(
       buffer,
