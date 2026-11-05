@@ -28,6 +28,7 @@ limitations under the License.
 #include "ynnpack/include/ynnpack.h"  // from @XNNPACK
 #include "absl/base/thread_annotations.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/functional/function_ref.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/synchronization/mutex.h"  // from @com_google_absl
@@ -43,20 +44,37 @@ limitations under the License.
 
 namespace litert::tensor {
 
+namespace internal {
+
+// Runs `fn` on a worker thread with a custom stack size (`stack_bytes == 0`
+// selects 64 MB on 64-bit targets and 16 MB on 32-bit targets) so recursive
+// Slinky AST simplification inside `ynn_create_runtime` cannot overflow
+// constrained caller stacks.
+absl::Status RunWithStackSize(absl::FunctionRef<absl::Status()> fn,
+                              size_t stack_bytes = 0);
+
+}  // namespace internal
+
 // Adapts a spin-before-sleep FIFO worker pool to the `ynn_scheduler` interface
 // YNNPACK expects.
 //
 // YNNPACK doesn't own threads: it asks a scheduler to run tasks and joins the
 // work itself from the invoking thread. As a result the scheduler only needs to
-// provide `num_threads - 1` background threads. Workers briefly spin-poll
-// (`spin_duration`, 1 ms by default) before sleeping on a condition variable so
-// consecutive short parallel loops during token decoding avoid futex wakeups.
+// provide `num_threads - 1` background threads.
+//
+// YNNPACK schedules one task per idle thread whenever it starts a parallel
+// loop, and small inferences such as LLM decoding run many short loops. Waking
+// a sleeping thread can take longer than such a loop, so idle threads poll for
+// new tasks for `spin_duration` (1 ms by default) before they sleep.
 class YnnpackScheduler {
  public:
+  static constexpr absl::Duration kDefaultSpinDuration = absl::Milliseconds(1);
+
   explicit YnnpackScheduler(
       int num_background_threads,
-      absl::Duration spin_duration = absl::Milliseconds(1));
+      absl::Duration spin_duration = kDefaultSpinDuration);
 
+  // Runs the remaining queued tasks before joining the threads.
   ~YnnpackScheduler();
 
   YnnpackScheduler(const YnnpackScheduler&) = delete;
@@ -72,23 +90,26 @@ class YnnpackScheduler {
 
  private:
   struct Task {
-    void (*fn)(void*) = nullptr;
+    void (*fn)(void* context) = nullptr;
     void* context = nullptr;
   };
 
   void WorkerLoop();
-  void Enqueue(void (*fn)(void*), void* context);
+  void Enqueue(void (*fn)(void* context), void* context);
 
   static int NumThreads(void* self);
   static void Schedule(void* self, void* context, void (*task)(void* context));
 
-  absl::Duration spin_duration_;
+  const absl::Duration spin_duration_;
   absl::Mutex mutex_;
   absl::CondVar cv_;
   std::deque<Task> queue_ ABSL_GUARDED_BY(mutex_);
+  int sleeping_workers_ ABSL_GUARDED_BY(mutex_) = 0;
+  bool stop_ ABSL_GUARDED_BY(mutex_) = false;
+  // Mirrors `queue_.size()` and `stop_` so spinning threads can poll without
+  // taking `mutex_`.
   std::atomic<size_t> pending_tasks_{0};
-  std::atomic<int> sleeping_workers_{0};
-  std::atomic<bool> stop_{false};
+  std::atomic<bool> stopping_{false};
   std::vector<std::thread> workers_;
 };
 
@@ -114,9 +135,10 @@ class YnnpackRunner : public NnpackRunner {
   using ThreadpoolPtr = std::unique_ptr<::ynn_threadpool, ThreadpoolDeleter>;
 
   static absl::StatusOr<YnnpackRunner> Create(
-      std::vector<TensorHandle> outputs) {
+      std::vector<TensorHandle> outputs,
+      const YnnpackGraphOptions& options = {}) {
     LRT_TENSOR_ASSIGN_OR_RETURN(std::unique_ptr<YnnpackGraph> graph,
-                                BuildYnnpackGraph(std::move(outputs)));
+                                BuildYnnpackGraph(std::move(outputs), options));
     return YnnpackRunner(std::move(graph));
   }
 
@@ -148,7 +170,18 @@ class YnnpackRunner : public NnpackRunner {
     return *this;
   }
 
+  // Sets the private worker thread count and clears any previously bound
+  // external or owned threadpool so `CreateRuntime()` rebuilds it cleanly.
+  absl::Status SetNumThreads(size_t num_threads) override {
+    LRT_TENSOR_RETURN_IF_ERROR(NnpackRunner::SetNumThreads(num_threads));
+    external_threadpool_ = nullptr;
+    threadpool_.reset();
+    scheduler_.reset();
+    return absl::OkStatus();
+  }
+
   // Binds an externally owned `ynn_threadpool_t` (must outlive this runner).
+  // Passing `nullptr` resets to single-threaded execution (`num_threads_ = 1`).
   // Must be called before `PrepareRuntime()` / `Run()`.
   absl::Status SetThreadpool(ynn_threadpool_t threadpool) {
     if (runtime_prepared_) {
@@ -156,6 +189,11 @@ class YnnpackRunner : public NnpackRunner {
           "SetThreadpool must be called before the runtime is prepared.");
     }
     external_threadpool_ = threadpool;
+    threadpool_.reset();
+    scheduler_.reset();
+    if (threadpool == nullptr) {
+      num_threads_ = 1;
+    }
     return absl::OkStatus();
   }
 

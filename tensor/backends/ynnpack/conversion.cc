@@ -26,6 +26,7 @@ limitations under the License.
 
 #include "ynnpack/include/ynnpack.h"  // from @XNNPACK
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
@@ -53,6 +54,22 @@ const void* KeepAlive(NnpackGraph& graph, absl::Span<const T> values) {
   graph.constant_buffers().emplace_back(begin,
                                         begin + values.size() * sizeof(T));
   return graph.constant_buffers().back().data();
+}
+
+graph::Tensor UnwrapViewInput(graph::Tensor t) {
+  while (true) {
+    absl::StatusOr<std::shared_ptr<graph::Operation>> prod =
+        graph::GetProducer(t);
+    if (!prod.ok() || *prod == nullptr || (*prod)->inputs.empty()) {
+      break;
+    }
+    const absl::string_view name = (*prod)->GetName();
+    if (name != "Reshape" && name != "Squeeze" && name != "ExpandDims") {
+      break;
+    }
+    t = (*prod)->inputs[0];
+  }
+  return t;
 }
 
 }  // namespace
@@ -368,14 +385,30 @@ absl::Status YnnpackBuildContext::DefineTensorValue(const graph::Tensor& tensor,
     ynn_flags &= ~FlagExternalOutput();
   }
 
-  // An extent declared here is static for the lifetime of the subgraph, so
-  // every dimension of an external input is declared dynamic (0) to let the
-  // runner reshape it. Operations that broadcast one of those dimensions mark
-  // it as a broadcast dimension explicitly (see `DefineBroadcastOperand` in
-  // arithmetic.cc). The extents of every other value are inferred from the
-  // nodes producing them.
-  const std::vector<size_t> external_input_dims(dims.size(), 0);
+  // An extent declared here is static for the lifetime of the subgraph. By
+  // default every dimension of an external input is declared dynamic (0) to let
+  // the runner reshape it; when `options_.static_external_inputs` is enabled,
+  // external input dimensions use `info.shape` except for axes explicitly
+  // listed in `options_.dynamic_external_input_axes`.
+  std::vector<size_t> external_input_dims;
   if (is_external_input) {
+    if (options_.static_external_inputs) {
+      external_input_dims = dims;
+      if (auto it = options_.dynamic_external_input_axes.find(tensor);
+          it != options_.dynamic_external_input_axes.end()) {
+        for (int32_t axis : it->second) {
+          if (axis < 0 ||
+              static_cast<size_t>(axis) >= external_input_dims.size()) {
+            return absl::InvalidArgumentError(absl::StrCat(
+                info.name, ": dynamic_external_input_axes entry ", axis,
+                " is out of range for rank ", external_input_dims.size()));
+          }
+          external_input_dims[axis] = 0;
+        }
+      }
+    } else {
+      external_input_dims.assign(dims.size(), 0);
+    }
     dims_ptr =
         external_input_dims.empty() ? nullptr : external_input_dims.data();
   }
@@ -670,8 +703,28 @@ absl::Status YnnpackBuildContext::LowerOp(const graph::Operation& op) {
   return op_ext->ToYnnpack(op, *this);
 }
 
+bool YnnpackBuildContext::ShouldCanonicalizeToBlock16(
+    const graph::Tensor& input) const {
+  const auto it = input_block_sizes_.find(UnwrapViewInput(input));
+  return it != input_block_sizes_.end() && it->second == 0;
+}
+
+bool YnnpackBuildContext::HasStaticShape(const graph::Tensor& tensor) const {
+  if (static_shape_tensors_.contains(tensor)) {
+    return true;
+  }
+  absl::StatusOr<graph::TensorInformation> info = graph::GetInfo(tensor);
+  return info.ok() && info->buffer != nullptr;
+}
+
 absl::StatusOr<std::unique_ptr<YnnpackGraph>> BuildYnnpackGraph(
-    std::vector<TensorHandle> outputs) {
+    std::vector<TensorHandle> outputs, const YnnpackGraphOptions& options) {
+  if (!options.static_external_inputs &&
+      !options.dynamic_external_input_axes.empty()) {
+    return absl::InvalidArgumentError(
+        "YnnpackGraphOptions::dynamic_external_input_axes requires "
+        "static_external_inputs to be true.");
+  }
   uint32_t next_id = 0;
   absl::flat_hash_map<graph::Tensor, uint32_t> external_ids;
   for (const TensorHandle& out : outputs) {
@@ -681,23 +734,74 @@ absl::StatusOr<std::unique_ptr<YnnpackGraph>> BuildYnnpackGraph(
 
   LRT_TENSOR_ASSIGN_OR_RETURN(std::vector<const graph::Operation*> plan,
                               GetExecutionPlan(outputs));
+  absl::flat_hash_map<graph::Tensor, size_t> input_block_sizes;
+  absl::flat_hash_set<graph::Tensor> static_shape_tensors;
   for (const graph::Operation* op : plan) {
+    const absl::string_view op_name = op->GetName();
+    if ((op_name == "FullyConnected" || op_name == "BatchMatMul") &&
+        op->inputs.size() >= 2) {
+      if (absl::StatusOr<graph::TensorInformation> w_info =
+              graph::GetInfo(op->inputs[1]);
+          w_info.ok() && w_info->quantization != nullptr) {
+        const size_t bs =
+            YnnpackBuildContext::GetBlockSize(*w_info->quantization);
+        if (bs > 0 && bs % 16 == 0) {
+          const graph::Tensor root = UnwrapViewInput(op->inputs[0]);
+          auto [it, inserted] = input_block_sizes.insert({root, bs});
+          if (!inserted && it->second != bs) {
+            it->second = 0;
+          }
+        }
+      }
+    }
+    bool all_inputs_static = options.static_external_inputs;
     for (const graph::Tensor& t : op->inputs) {
-      if (absl::StatusOr<graph::TensorInformation> info_or = graph::GetInfo(t);
-          !info_or.ok() || info_or->buffer != nullptr) {
+      if (!graph::GetStatus(t).ok()) {
+        continue;
+      }
+      absl::StatusOr<graph::TensorInformation> info = graph::GetInfo(t);
+      if (!info.ok()) {
+        all_inputs_static = false;
+        continue;
+      }
+      if (info->buffer != nullptr) {
         continue;
       }
       if (absl::StatusOr<std::shared_ptr<graph::Operation>> producer_or =
               graph::GetProducer(t);
           producer_or.ok() && *producer_or != nullptr) {
+        if (!static_shape_tensors.contains(t)) {
+          all_inputs_static = false;
+        }
         continue;
       }
       auto [it, inserted] = external_ids.insert({t, next_id});
       next_id += inserted;
+      if (options.static_external_inputs) {
+        const auto dyn_it = options.dynamic_external_input_axes.find(t);
+        if (dyn_it == options.dynamic_external_input_axes.end() ||
+            dyn_it->second.empty()) {
+          static_shape_tensors.insert(t);
+        } else {
+          all_inputs_static = false;
+        }
+      }
+    }
+    if (all_inputs_static) {
+      if (absl::StatusOr<std::vector<graph::Tensor>> op_outputs =
+              graph::GetOutputs(*op);
+          op_outputs.ok()) {
+        for (const graph::Tensor& out_t : *op_outputs) {
+          static_shape_tensors.insert(out_t);
+        }
+      }
     }
   }
 
   YnnpackBuildContext ctx(std::move(outputs), std::move(external_ids));
+  ctx.SetInputBlockSizes(std::move(input_block_sizes));
+  ctx.SetGraphOptions(options);
+  ctx.SetStaticShapeTensors(std::move(static_shape_tensors));
   LRT_TENSOR_RETURN_IF_ERROR(BuildNnpackGraph(ctx));
   LRT_TENSOR_ASSIGN_OR_RETURN(std::unique_ptr<NnpackGraph> graph,
                               ctx.Finalize());
