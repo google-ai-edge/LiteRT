@@ -43,10 +43,11 @@ struct YnnpackTestTraits {
   static constexpr uint32_t kFlagExternalOutput =
       YNN_VALUE_FLAG_EXTERNAL_OUTPUT;
 
-  // YNNPACK has no convolution, pooling or resize primitives. These would have
-  // to be composed out of stencil copies and dots, which isn't implemented.
-  static constexpr bool kSupportsConv2D = false;
-  static constexpr bool kSupportsDepthwiseConv2D = false;
+  // YNNPACK composes 2D convolutions and pooling out of stencil copies,
+  // transposes, dots, and reductions; transpose-conv and resize remain
+  // unimplemented.
+  static constexpr bool kSupportsConv2D = true;
+  static constexpr bool kSupportsDepthwiseConv2D = true;
   static constexpr bool kSupportsTransposeConv2D = false;
   static constexpr bool kSupportsResize = false;
   static constexpr bool kSupportsSoftmaxBeta = true;
@@ -131,6 +132,46 @@ TEST(YnnpackRunnerTest, SharesNonOwningThreadpoolAcrossRunners) {
   EXPECT_FLOAT_EQ(out2.data()[1], 1.0f);
   EXPECT_THAT(r2.SetThreadpool(pool.get()),
               StatusIs(absl::StatusCode::kFailedPrecondition));
+}
+
+TEST(YnnpackRunnerTest, SetThreadpoolNullptrAndSetNumThreadsResetState) {
+  YnnpackScheduler scheduler(/*num_background_threads=*/2);
+  ynn_threadpool_t raw_pool = nullptr;
+  ASSERT_EQ(ynn_create_threadpool(YnnpackScheduler::Vtable(), &scheduler,
+                                  /*flags=*/0, &raw_pool),
+            ynn_status_success);
+  YnnpackRunner::ThreadpoolPtr pool(raw_pool);
+
+  const std::vector<float> weights = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+  YnnTensor w(
+      {.name = "w", .type = Type::kFP32, .shape = {2, 3}, .buffer = weights});
+  YnnTensor x({.name = "x", .type = Type::kFP32, .shape = {1, 3}});
+  YnnTensor y = FullyConnected(x, w);
+
+  // `SetThreadpool(nullptr)` after `SetNumThreads(> 1)` resets to
+  // single-threaded execution rather than spawning a private thread pool.
+  ASSERT_OK_AND_ASSIGN(YnnpackRunner r1, YnnpackRunner::Create({y}));
+  ASSERT_OK(r1.SetNumThreads(2));
+  ASSERT_OK(r1.SetThreadpool(nullptr));
+  const std::vector<float> in = {1.0f, 0.0f, 2.0f};
+  ASSERT_OK(r1.SetInput(x, in));
+  ASSERT_OK(r1.Run());
+  EXPECT_EQ(r1.threadpool(), nullptr);
+  ASSERT_OK_AND_ASSIGN(LockedBufferSpan<const float> out1,
+                       r1.ReadOutputAs<float>(y));
+  EXPECT_FLOAT_EQ(out1.data()[0], 7.0f);
+  EXPECT_FLOAT_EQ(out1.data()[1], 16.0f);
+
+  // `SetNumThreads(> 1)` after `SetThreadpool(pool)` clears the external pool
+  // and creates a private thread pool.
+  ASSERT_OK_AND_ASSIGN(YnnpackRunner r2, YnnpackRunner::Create({y}));
+  ASSERT_OK(r2.SetThreadpool(pool.get()));
+  ASSERT_OK(r2.SetNumThreads(2));
+  EXPECT_EQ(r2.threadpool(), nullptr);
+  ASSERT_OK(r2.SetInput(x, in));
+  ASSERT_OK(r2.Run());
+  EXPECT_NE(r2.threadpool(), nullptr);
+  EXPECT_NE(r2.threadpool(), pool.get());
 }
 
 }  // namespace
