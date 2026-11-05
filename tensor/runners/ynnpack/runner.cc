@@ -15,10 +15,27 @@ limitations under the License.
 
 #include "tensor/runners/ynnpack/runner.h"
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <process.h>
+#include <windows.h>
+#elif defined(__unix__) || defined(__APPLE__)
+#include <limits.h>
+#include <pthread.h>
+#include <unistd.h>
+#endif
+
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <thread>  // NOLINT(build/c++11): std::thread for OSS portability.
 #include <utility>
@@ -31,6 +48,7 @@ limitations under the License.
 
 #include "ynnpack/include/ynnpack.h"  // from @XNNPACK
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/functional/function_ref.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/strings/str_format.h"  // from @com_google_absl
 #include "absl/synchronization/mutex.h"  // from @com_google_absl
@@ -165,6 +183,97 @@ void YnnpackScheduler::Enqueue(void (*fn)(void*), void* context) {
   }
 }
 
+namespace internal {
+
+absl::Status RunWithStackSize(absl::FunctionRef<absl::Status()> fn,
+                              [[maybe_unused]] size_t stack_bytes) {
+#if defined(_WIN32) || defined(__unix__) || defined(__APPLE__)
+  constexpr size_t kDefaultCompilerStackBytes =
+      sizeof(void*) >= 8 ? (size_t{64} << 20) : (size_t{16} << 20);
+  size_t target_stack_bytes =
+      stack_bytes > 0 ? stack_bytes : kDefaultCompilerStackBytes;
+  struct ThreadContext {
+    absl::FunctionRef<absl::Status()> fn;
+    absl::Status status;
+  } ctx{fn, absl::OkStatus()};
+#if defined(_WIN32)
+  // The main thread of a Windows process only has a 1 MiB stack.
+  const unsigned int win_stack_bytes =
+      static_cast<unsigned int>(std::min<size_t>(
+          target_stack_bytes, std::numeric_limits<unsigned int>::max()));
+  const uintptr_t thread = _beginthreadex(
+      /*security=*/nullptr, win_stack_bytes,
+      [](void* raw) -> unsigned int {
+        auto* c = static_cast<ThreadContext*>(raw);
+        c->status = c->fn();
+        return 0;
+      },
+      &ctx, STACK_SIZE_PARAM_IS_A_RESERVATION, /*thrdaddr=*/nullptr);
+  if (thread != 0) {
+    HANDLE handle = reinterpret_cast<HANDLE>(thread);
+    WaitForSingleObject(handle, INFINITE);
+    CloseHandle(handle);
+    return ctx.status;
+  }
+  return fn();
+#else
+#ifdef PTHREAD_STACK_MIN
+  const int64_t min_stack = PTHREAD_STACK_MIN;
+  if (min_stack > 0) {
+    target_stack_bytes =
+        std::max<size_t>(target_stack_bytes, static_cast<size_t>(min_stack));
+  }
+#endif
+  const int64_t raw_page_size = sysconf(_SC_PAGESIZE);
+  const size_t page_size =
+      raw_page_size > 0 ? static_cast<size_t>(raw_page_size) : 4096;
+  const size_t rem = target_stack_bytes % page_size;
+  if (rem != 0 && target_stack_bytes <=
+                      std::numeric_limits<size_t>::max() - (page_size - rem)) {
+    target_stack_bytes += page_size - rem;
+  }
+
+  struct PthreadAttrGuard {
+    pthread_attr_t attr;
+    bool initialized = false;
+    PthreadAttrGuard() { initialized = (pthread_attr_init(&attr) == 0); }
+    ~PthreadAttrGuard() {
+      if (initialized) {
+        pthread_attr_destroy(&attr);
+      }
+    }
+    PthreadAttrGuard(const PthreadAttrGuard&) = delete;
+    PthreadAttrGuard& operator=(const PthreadAttrGuard&) = delete;
+  } attr_guard;
+
+  if (!attr_guard.initialized) {
+    return fn();
+  }
+  if (pthread_attr_setstacksize(&attr_guard.attr, target_stack_bytes) != 0) {
+    return fn();
+  }
+  pthread_t thread;
+  const int rc = pthread_create(
+      &thread, &attr_guard.attr,
+      +[](void* arg) -> void* {
+        auto* c = static_cast<ThreadContext*>(arg);
+        c->status = c->fn();
+        return nullptr;
+      },
+      &ctx);
+  if (rc != 0) {
+    return fn();
+  }
+  pthread_join(thread, nullptr);
+  return ctx.status;
+#endif
+#else
+  return fn();
+#endif
+}
+
+}  // namespace internal
+
 int YnnpackScheduler::NumThreads(void* self) {
   return reinterpret_cast<YnnpackScheduler*>(self)->num_background_threads();
 }
@@ -201,16 +310,17 @@ absl::Status YnnpackRunner::CreateRuntime() {
   }
 
   ynn_subgraph_t sg = static_cast<YnnpackGraph&>(*graph_).GetSubgraph();
-  LRT_TENSOR_RETURN_IF_ERROR(YnnStatusToAbsl(
-      ynn_optimize_subgraph(
-          sg, optimize_without_threadpool_ ? nullptr : active_pool,
-          /*flags=*/0),
-      "ynn_optimize_subgraph"));
-
   ynn_runtime* raw_runtime = nullptr;
-  LRT_TENSOR_RETURN_IF_ERROR(YnnStatusToAbsl(
-      ynn_create_runtime(sg, active_pool, /*flags=*/0, &raw_runtime),
-      "ynn_create_runtime"));
+  LRT_TENSOR_RETURN_IF_ERROR(internal::RunWithStackSize([&]() -> absl::Status {
+    LRT_TENSOR_RETURN_IF_ERROR(YnnStatusToAbsl(
+        ynn_optimize_subgraph(
+            sg, optimize_without_threadpool_ ? nullptr : active_pool,
+            /*flags=*/0),
+        "ynn_optimize_subgraph"));
+    return YnnStatusToAbsl(
+        ynn_create_runtime(sg, active_pool, /*flags=*/0, &raw_runtime),
+        "ynn_create_runtime");
+  }));
   runtime_.reset(raw_runtime);
   return absl::OkStatus();
 }
