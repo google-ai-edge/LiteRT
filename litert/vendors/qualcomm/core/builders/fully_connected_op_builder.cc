@@ -9,6 +9,7 @@
 #include <iterator>
 #include <numeric>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "QnnOpDef.h"  // from @qairt
@@ -43,8 +44,9 @@ std::vector<OpWrapper> BuildFullyConnectedOpImp(
 
   if (keep_num_dims) {
     auto& input_dims = input_tensor.GetDimensions();
-    std::uint32_t input_size = std::accumulate(
-        input_dims.begin(), input_dims.end(), 1, std::multiplies<>());
+    std::uint32_t input_size =
+        std::accumulate(input_dims.begin(), input_dims.end(), std::uint32_t{1},
+                        std::multiplies<>());
     const std::uint32_t num_units = weight_tensor.GetDimension(0);
     const std::uint32_t num_input_elem = weight_tensor.GetDimension(1);
 
@@ -81,10 +83,13 @@ std::vector<OpWrapper> BuildFp16FullyConnectedOp(
         kWeightChannelAxis, weight_tensor.GetDimension(kWeightChannelAxis),
         weight_quant.GetScale(), weight_quant.GetZeroPoint()};
     weight_tensor.SetQuantParams(per_channel_quant);
-  } else if (!weight_tensor.IsPerChannelQuant()) {
+  } else if (!weight_tensor.IsPerChannelQuant() ||
+             (std::holds_alternative<BwAxisScaleOffsetQuantizeParamsWrapper>(
+                  weight_tensor.GetQuantParams()) &&
+              !weight_tensor.IsQuantBitwidth(kQuantBitWidth4))) {
     QNN_LOG_ERROR(
-        "FP16 FullyConnected with int8 weight only supports per-channel "
-        "quantized weight.");
+        "FP16 FullyConnected with quantized weights only supports per-channel "
+        "int8 or int4 weights.");
     return {};
   }
 
