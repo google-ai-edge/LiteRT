@@ -29,6 +29,14 @@ import {
 import {Environment, WithEnvironment} from './environment';
 import {getGlobalLiteRt} from './global_litert';
 import {
+  type ImageToTensorOptions,
+  ingestPixelsRaw,
+  invalidateCachedGpuBuffer,
+  type PixelInput,
+  rawDataToImageData,
+  type TensorToImageOptions,
+} from './image_utils';
+import {
   Deletable,
   ElementTypeName,
   LiteRtTensorBuffer,
@@ -82,6 +90,17 @@ type TensorCopyFunctions = Map<
  * The dimensions or shape of a Tensor.
  */
 export type Dimensions = Int32Array | number[];
+
+/**
+ * A scalar JavaScript primitive that can be auto-materialized into a constant
+ * Tensor matching the companion Tensor's dtype and environment.
+ */
+export type ScalarValue = number | boolean;
+
+/**
+ * Either a Tensor or a scalar JavaScript number/boolean.
+ */
+export type TensorOrScalar = Tensor | ScalarValue;
 
 /**
  * Metadata about a Tensor including its type and layout.
@@ -318,6 +337,34 @@ export class Tensor implements Deletable, WithEnvironment {
     return new Tensor(data, shape, environment);
   }
 
+  /**
+   * Ingests an image, video frame, canvas, or `ImageData` into a `Tensor`.
+   */
+  static fromPixels(
+    source: PixelInput,
+    optionsOrNumChannels?: number | ImageToTensorOptions,
+  ): Tensor {
+    return fromPixels(source, optionsOrNumChannels);
+  }
+
+  /**
+   * Alias for `Tensor.fromPixels`.
+   */
+  static fromImage(
+    source: PixelInput,
+    optionsOrNumChannels?: number | ImageToTensorOptions,
+  ): Tensor {
+    return fromPixels(source, optionsOrNumChannels);
+  }
+
+  /**
+   * Reads multiple Tensors to CPU `TypedArray`s in a single batched WebGPU
+   * staging buffer copy and `mapAsync` call.
+   */
+  static readAll(tensors: readonly Tensor[]): Promise<TypedArray[]> {
+    return readAll(tensors);
+  }
+
   static placeholderCounter = 0;
 
   /**
@@ -361,71 +408,79 @@ export class Tensor implements Deletable, WithEnvironment {
     }
   }
 
-  add(other: Tensor): Tensor {
+  add(other: TensorOrScalar): Tensor {
     return add(this, other);
   }
 
-  mul(other: Tensor): Tensor {
+  mul(other: TensorOrScalar): Tensor {
     return mul(this, other);
   }
 
-  sub(other: Tensor): Tensor {
+  sub(other: TensorOrScalar): Tensor {
     return sub(this, other);
   }
 
-  div(other: Tensor): Tensor {
+  div(other: TensorOrScalar): Tensor {
     return div(this, other);
   }
 
-  pow(other: Tensor): Tensor {
+  pow(other: TensorOrScalar): Tensor {
     return pow(this, other);
   }
 
-  minimum(other: Tensor): Tensor {
+  minimum(other: TensorOrScalar): Tensor {
     return minimum(this, other);
   }
 
-  maximum(other: Tensor): Tensor {
+  maximum(other: TensorOrScalar): Tensor {
     return maximum(this, other);
   }
 
-  floorDiv(other: Tensor): Tensor {
+  clip(minVal: TensorOrScalar, maxVal: TensorOrScalar): Tensor {
+    return clip(this, minVal, maxVal);
+  }
+
+  clipByValue(minVal: TensorOrScalar, maxVal: TensorOrScalar): Tensor {
+    return clipByValue(this, minVal, maxVal);
+  }
+
+  floorDiv(other: TensorOrScalar): Tensor {
     return floorDiv(this, other);
   }
 
-  floorMod(other: Tensor): Tensor {
+  floorMod(other: TensorOrScalar): Tensor {
     return floorMod(this, other);
   }
 
-  equal(other: Tensor): Tensor {
+  equal(other: TensorOrScalar): Tensor {
     return equal(this, other);
   }
 
-  notEqual(other: Tensor): Tensor {
+  notEqual(other: TensorOrScalar): Tensor {
     return notEqual(this, other);
   }
 
-  less(other: Tensor): Tensor {
+  less(other: TensorOrScalar): Tensor {
     return less(this, other);
   }
 
-  greater(other: Tensor): Tensor {
+  greater(other: TensorOrScalar): Tensor {
     return greater(this, other);
   }
 
-  lessEqual(other: Tensor): Tensor {
+  lessEqual(other: TensorOrScalar): Tensor {
     return lessEqual(this, other);
   }
 
-  greaterEqual(other: Tensor): Tensor {
+  greaterEqual(other: TensorOrScalar): Tensor {
     return greaterEqual(this, other);
   }
 
-  logicalAnd(other: Tensor): Tensor {
+  logicalAnd(other: TensorOrScalar): Tensor {
     return logicalAnd(this, other);
   }
 
-  logicalOr(other: Tensor): Tensor {
+  logicalOr(other: TensorOrScalar): Tensor {
     return logicalOr(this, other);
   }
 
@@ -433,7 +488,7 @@ export class Tensor implements Deletable, WithEnvironment {
     return logicalNot(this);
   }
 
-  select(trueVal: Tensor, falseVal: Tensor): Tensor {
+  select(trueVal: TensorOrScalar, falseVal: TensorOrScalar): Tensor {
     return select(this, trueVal, falseVal);
   }
 
@@ -521,6 +576,13 @@ export class Tensor implements Deletable, WithEnvironment {
     return pad(this, paddings);
   }
 
+  mirrorPad(
+    paddings: number[][],
+    mode: 'reflect' | 'symmetric' = 'reflect',
+  ): Tensor {
+    return mirrorPad(this, paddings, mode);
+  }
+
   expandDims(axis: number): Tensor {
     return expandDims(this, axis);
   }
@@ -555,6 +617,18 @@ export class Tensor implements Deletable, WithEnvironment {
 
   argMax(axis = 0, outputType: 'int32' | 'int64' = 'int32'): Tensor {
     return argMax(this, axis, outputType);
+  }
+
+  argMin(axis = 0, outputType: 'int32' | 'int64' = 'int32'): Tensor {
+    return argMin(this, axis, outputType);
+  }
+
+  cast(dtype: DType): Tensor {
+    return cast(this, dtype);
+  }
+
+  identity(): Tensor {
+    return identity(this);
   }
 
   resizeBilinear(
@@ -677,6 +751,10 @@ export class Tensor implements Deletable, WithEnvironment {
 
   rsqrt(): Tensor {
     return rsqrt(this);
+  }
+
+  square(): Tensor {
+    return square(this);
   }
 
   exp(): Tensor {
@@ -850,6 +928,101 @@ export class Tensor implements Deletable, WithEnvironment {
     return liteRtWasm.WebGPU.getJsObject(gpuBufferId);
   }
 
+  /**
+   * Converts this 3D `[H, W, C]` or 4D `[1, H, W, C]` Tensor into an
+   * `ImageData` object.
+   */
+  toImageData(options?: TensorToImageOptions): Promise<ImageData> {
+    return tensorToImageData(this, options);
+  }
+
+  /**
+   * Renders this 3D `[H, W, C]` or 4D `[1, H, W, C]` Tensor onto a target
+   * `HTMLCanvasElement` or `OffscreenCanvas`.
+   */
+  renderToCanvas(
+    canvas: HTMLCanvasElement | OffscreenCanvas,
+    options?: TensorToImageOptions,
+  ): Promise<void> {
+    return renderTensorToCanvas(this, canvas, options);
+  }
+
+  /**
+   * Updates the underlying buffer of this Tensor in-place from a CPU
+   * `TypedArray` without allocating a new `GPUBuffer` or `LiteRtTensorHandle`.
+   *
+   * On WebGPU, uses `device.queue.writeBuffer` synchronously.
+   */
+  updateData(data: TypedArray | Uint8ClampedArray): this {
+    this.ensureNotDeleted();
+    const expectedCtor = getDataType(this.dtype).typedArrayConstructor;
+    const isCompatible =
+      (expectedCtor !== undefined && data instanceof expectedCtor) ||
+      ((this.dtype === 'uint8' || this.dtype === 'bool') &&
+        data instanceof Uint8ClampedArray);
+    if (!isCompatible) {
+      throw new Error(
+        `updateData: data type ${data.constructor.name} is not compatible with tensor dtype '${this.dtype}'.`,
+      );
+    }
+    const expectedBytes = unwrapWasmResult(
+      this.liteRtTensorHandle.packedSize(),
+    );
+    if (data.byteLength !== expectedBytes) {
+      throw new Error(
+        `updateData: data byteLength (${data.byteLength}) does not match tensor packed byte size (${expectedBytes}).`,
+      );
+    }
+    const liteRtWasm = getGlobalLiteRt().liteRtWasm;
+    if (unwrapWasmResult(this.liteRtTensorHandle.isWebGpuMemory())) {
+      const device = this.environment.webGpuDevice;
+      if (!device) {
+        throw new Error(
+          'updateData: Tensor is in WebGPU memory, but environment has no WebGPU device.',
+        );
+      }
+      const gpuBuffer = this.toGpuBuffer();
+      invalidateCachedGpuBuffer(gpuBuffer);
+      const byteOffset = unwrapWasmResult(this.liteRtTensorHandle.offset());
+      const paddedByteLength = Math.max(4, (expectedBytes + 3) & ~0b11);
+      const srcBytes = new Uint8Array(
+        data.buffer,
+        data.byteOffset,
+        data.byteLength,
+      );
+      if (expectedBytes === paddedByteLength) {
+        device.queue.writeBuffer(
+          gpuBuffer,
+          byteOffset,
+          srcBytes as unknown as BufferSource,
+        );
+      } else {
+        const padded = new Uint8Array(paddedByteLength);
+        padded.set(srcBytes);
+        device.queue.writeBuffer(
+          gpuBuffer,
+          byteOffset,
+          padded as unknown as BufferSource,
+        );
+      }
+      return this;
+    }
+    const dataPtr = unwrapWasmResult(
+      this.liteRtTensorHandle.lock(liteRtWasm.LiteRtTensorBufferLockMode.WRITE),
+    );
+    try {
+      const srcBytes = new Uint8Array(
+        data.buffer,
+        data.byteOffset,
+        data.byteLength,
+      );
+      liteRtWasm.HEAPU8.set(srcBytes, dataPtr);
+    } finally {
+      unwrapWasmResult(this.liteRtTensorHandle.unlock());
+    }
+    return this;
+  }
+
   private getCopyFunctionSet(
     destination: Accelerator | TensorBufferType,
   ): [CopyFunctionSet, TensorBufferType] {
@@ -953,6 +1126,17 @@ export class Tensor implements Deletable, WithEnvironment {
 
   get deleted(): boolean {
     return this.deletedInternal;
+  }
+
+  get name(): string {
+    this.ensureNotDeleted();
+    return this.liteRtTensorHandle.name();
+  }
+
+  setName(name: string): this {
+    this.ensureNotDeleted();
+    this.liteRtTensorHandle.setName(name);
+    return this;
   }
 
   delete() {
@@ -1131,27 +1315,209 @@ function typedArrayToLiteRtTensorHandle(
   return liteRtTensorHandle;
 }
 
+function scalarToTensor(
+  value: ScalarValue,
+  dtype: DType,
+  environment: Environment,
+): Tensor {
+  const numVal = typeof value === 'boolean' ? (value ? 1 : 0) : value;
+  switch (dtype) {
+    case 'float32':
+      return new Tensor(
+        new Float32Array([numVal]),
+        [],
+        'float32',
+        environment,
+      );
+    case 'int32':
+      return new Tensor(
+        new Int32Array([Math.trunc(numVal)]),
+        [],
+        'int32',
+        environment,
+      );
+    case 'uint8':
+      return new Tensor(
+        new Uint8Array([Math.trunc(numVal)]),
+        [],
+        'uint8',
+        environment,
+      );
+    case 'int8':
+      return new Tensor(
+        new Int8Array([Math.trunc(numVal)]),
+        [],
+        'int8',
+        environment,
+      );
+    case 'bool':
+      return new Tensor(
+        new Uint8Array([value ? 1 : 0]),
+        [],
+        'bool',
+        environment,
+      );
+    case 'uint16':
+      return new Tensor(
+        new Uint16Array([Math.trunc(numVal)]),
+        [],
+        'uint16',
+        environment,
+      );
+    case 'int16':
+      return new Tensor(
+        new Int16Array([Math.trunc(numVal)]),
+        [],
+        'int16',
+        environment,
+      );
+    case 'float64':
+      return new Tensor(
+        new Float64Array([numVal]),
+        [],
+        'float64',
+        environment,
+      );
+    case 'int64':
+      return new Tensor(
+        new BigInt64Array([BigInt(Math.trunc(numVal))]),
+        [],
+        'int64',
+        environment,
+      );
+    case 'uint64':
+      return new Tensor(
+        new BigUint64Array([BigInt(Math.trunc(numVal))]),
+        [],
+        'uint64',
+        environment,
+      );
+    case 'float16': {
+      if (typeof Float16Array !== 'undefined') {
+        return new Tensor(
+          new Float16Array([numVal]),
+          [],
+          'float16',
+          environment,
+        );
+      }
+      const f32 = new Tensor(
+        new Float32Array([numVal]),
+        [],
+        'float32',
+        environment,
+      );
+      try {
+        return cast(f32, 'float16');
+      } finally {
+        f32.delete();
+      }
+    }
+    default: {
+      const exhaustiveCheck: never = dtype;
+      throw new Error(`Unsupported scalar DType: ${exhaustiveCheck}`);
+    }
+  }
+}
+
+/**
+ * Converts JS scalars in `inputs` to rank-0 tensors matching the
+ * dtype/environment of the tensor inputs. `context` (e.g. select's condition)
+ * supplies the environment and `fallbackDtype` supplies the dtype when every
+ * input is a scalar. Throws if environments disagree, any tensor is deleted, or
+ * no tensor/context is available.
+ */
+function toTensors(
+  inputs: TensorOrScalar[],
+  opts: {context?: Tensor; fallbackDtype?: DType} = {},
+): Tensor[] {
+  const participating: Tensor[] = [];
+  if (opts.context) {
+    participating.push(opts.context);
+  }
+  for (const input of inputs) {
+    if (input instanceof Tensor) {
+      participating.push(input);
+    }
+  }
+  if (participating.length === 0) {
+    throw new Error(
+      'At least one operand to a tensor operation must be a Tensor.',
+    );
+  }
+  const environment = participating[0].environment;
+  for (const t of participating) {
+    t.ensureNotDeleted();
+    if (t.environment !== environment) {
+      throw new Error(
+        'Cannot perform arithmetic operations on tensors from different environments.',
+      );
+    }
+  }
+  if (inputs.every((input) => input instanceof Tensor)) {
+    return inputs as Tensor[];
+  }
+  const firstTensor = inputs.find(
+    (input): input is Tensor => input instanceof Tensor,
+  );
+  const dtype = firstTensor?.type.dtype ?? opts.fallbackDtype;
+  if (dtype === undefined) {
+    throw new Error(
+      'Cannot infer the dtype of a scalar operand without a Tensor operand.',
+    );
+  }
+  const created: Tensor[] = [];
+  try {
+    return inputs.map((input) => {
+      if (input instanceof Tensor) {
+        return input;
+      }
+      const t = scalarToTensor(input, dtype, environment);
+      created.push(t);
+      return t;
+    });
+  } catch (e) {
+    for (const t of created) {
+      t.delete();
+    }
+    throw e;
+  }
+}
+
+/** Deletes only the tensors that toTensors created (t !== inputs[i]). */
+function deleteCreated(inputs: TensorOrScalar[], tensors: Tensor[]): void {
+  for (let i = 0; i < tensors.length; i++) {
+    if (tensors[i] !== inputs[i]) {
+      tensors[i].delete();
+    }
+  }
+}
+
 function makeBinOp(
   op: (
     wasm: LiteRtWasm,
     a: LiteRtTensorHandle,
     b: LiteRtTensorHandle,
   ) => LiteRtTensorHandle,
-): (a: Tensor, b: Tensor) => Tensor {
-  return (a: Tensor, b: Tensor) => {
-    if (a.environment !== b.environment) {
+): (a: TensorOrScalar, b: TensorOrScalar) => Tensor {
+  return (a: TensorOrScalar, b: TensorOrScalar) => {
+    if (!(a instanceof Tensor) && !(b instanceof Tensor)) {
       throw new Error(
-        'Cannot perform arithmetic operations on tensors from different environments.',
+        'At least one operand to a binary tensor operation must be a Tensor.',
       );
     }
-    a.ensureNotDeleted();
-    b.ensureNotDeleted();
-    const resultHandle = op(
-      getGlobalLiteRt().liteRtWasm,
-      a.liteRtTensorHandle,
-      b.liteRtTensorHandle,
-    );
-    return new Tensor(resultHandle, a.environment);
+    const inputs = [a, b];
+    const [aTensor, bTensor] = toTensors(inputs);
+    try {
+      const resultHandle = op(
+        getGlobalLiteRt().liteRtWasm,
+        aTensor.liteRtTensorHandle,
+        bTensor.liteRtTensorHandle,
+      );
+      return new Tensor(resultHandle, aTensor.environment);
+    } finally {
+      deleteCreated(inputs, [aTensor, bTensor]);
+    }
   };
 }
 
@@ -1166,122 +1532,136 @@ function makeUnaryOp(
 }
 
 /**
- * Adds two tensors element-wise.
+ * Adds two tensors (or a tensor and a scalar) element-wise.
  */
-export const add: (a: Tensor, b: Tensor) => Tensor = makeBinOp((wasm, a, b) =>
-  wasm.add(a, b),
+export const add: (a: TensorOrScalar, b: TensorOrScalar) => Tensor = makeBinOp(
+  (wasm, a, b) => wasm.add(a, b),
 );
 
 /**
- * Multiplies two tensors element-wise.
+ * Multiplies two tensors (or a tensor and a scalar) element-wise.
  */
-export const mul: (a: Tensor, b: Tensor) => Tensor = makeBinOp((wasm, a, b) =>
-  wasm.mul(a, b),
+export const mul: (a: TensorOrScalar, b: TensorOrScalar) => Tensor = makeBinOp(
+  (wasm, a, b) => wasm.mul(a, b),
 );
 
 /**
- * Subtracts tensor b from tensor a element-wise.
+ * Subtracts tensor/scalar b from tensor/scalar a element-wise.
  */
-export const sub: (a: Tensor, b: Tensor) => Tensor = makeBinOp((wasm, a, b) =>
-  wasm.sub(a, b),
+export const sub: (a: TensorOrScalar, b: TensorOrScalar) => Tensor = makeBinOp(
+  (wasm, a, b) => wasm.sub(a, b),
 );
 
 /**
- * Divides tensor a by tensor b element-wise.
+ * Divides tensor/scalar a by tensor/scalar b element-wise.
  */
-export const div: (a: Tensor, b: Tensor) => Tensor = makeBinOp((wasm, a, b) =>
-  wasm.div(a, b),
+export const div: (a: TensorOrScalar, b: TensorOrScalar) => Tensor = makeBinOp(
+  (wasm, a, b) => wasm.div(a, b),
 );
 
 /**
- * Computes the power of one tensor to another (a^b) element-wise.
+ * Computes the power of one tensor/scalar to another (a^b) element-wise.
  */
-export const pow: (a: Tensor, b: Tensor) => Tensor = makeBinOp((wasm, a, b) =>
-  wasm.pow(a, b),
+export const pow: (a: TensorOrScalar, b: TensorOrScalar) => Tensor = makeBinOp(
+  (wasm, a, b) => wasm.pow(a, b),
 );
 
 /**
- * Computes the element-wise minimum of two tensors.
+ * Computes the element-wise minimum of two tensors (or a tensor and a scalar).
  */
-export const minimum: (a: Tensor, b: Tensor) => Tensor = makeBinOp(
-  (wasm, a, b) => wasm.minimum(a, b),
-);
+export const minimum: (a: TensorOrScalar, b: TensorOrScalar) => Tensor =
+  makeBinOp((wasm, a, b) => wasm.minimum(a, b));
 
 /**
- * Computes the element-wise maximum of two tensors.
+ * Computes the element-wise maximum of two tensors (or a tensor and a scalar).
  */
-export const maximum: (a: Tensor, b: Tensor) => Tensor = makeBinOp(
-  (wasm, a, b) => wasm.maximum(a, b),
-);
+export const maximum: (a: TensorOrScalar, b: TensorOrScalar) => Tensor =
+  makeBinOp((wasm, a, b) => wasm.maximum(a, b));
+
+/**
+ * Clips tensor values to `[minVal, maxVal]` element-wise.
+ */
+export function clipByValue(
+  x: Tensor,
+  minVal: TensorOrScalar,
+  maxVal: TensorOrScalar,
+): Tensor {
+  x.ensureNotDeleted();
+  const low = maximum(x, minVal);
+  try {
+    return minimum(low, maxVal);
+  } finally {
+    low.delete();
+  }
+}
+
+/**
+ * Alias for `clipByValue`.
+ */
+export const clip = clipByValue;
 
 /**
  * Computes the element-wise floor division (floor(a / b)).
  */
-export const floorDiv: (a: Tensor, b: Tensor) => Tensor = makeBinOp(
-  (wasm, a, b) => wasm.floorDiv(a, b),
-);
+export const floorDiv: (a: TensorOrScalar, b: TensorOrScalar) => Tensor =
+  makeBinOp((wasm, a, b) => wasm.floorDiv(a, b));
 
 /**
  * Computes the element-wise floor division remainder (floorMod(a, b)).
  */
-export const floorMod: (a: Tensor, b: Tensor) => Tensor = makeBinOp(
-  (wasm, a, b) => wasm.floorMod(a, b),
-);
+export const floorMod: (a: TensorOrScalar, b: TensorOrScalar) => Tensor =
+  makeBinOp((wasm, a, b) => wasm.floorMod(a, b));
 
 /**
  * Returns the truth value of (a == b) element-wise.
  */
-export const equal: (a: Tensor, b: Tensor) => Tensor = makeBinOp(
-  (wasm, a, b) => wasm.equal(a, b),
-);
+export const equal: (a: TensorOrScalar, b: TensorOrScalar) => Tensor =
+  makeBinOp((wasm, a, b) => wasm.equal(a, b));
 
 /**
  * Returns the truth value of (a != b) element-wise.
  */
-export const notEqual: (a: Tensor, b: Tensor) => Tensor = makeBinOp(
-  (wasm, a, b) => wasm.notEqual(a, b),
-);
+export const notEqual: (a: TensorOrScalar, b: TensorOrScalar) => Tensor =
+  makeBinOp((wasm, a, b) => wasm.notEqual(a, b));
 
 /**
  * Returns the truth value of (a < b) element-wise.
  */
-export const less: (a: Tensor, b: Tensor) => Tensor = makeBinOp((wasm, a, b) =>
-  wasm.less(a, b),
+export const less: (a: TensorOrScalar, b: TensorOrScalar) => Tensor = makeBinOp(
+  (wasm, a, b) => wasm.less(a, b),
 );
 
 /**
  * Returns the truth value of (a > b) element-wise.
  */
-export const greater: (a: Tensor, b: Tensor) => Tensor = makeBinOp(
-  (wasm, a, b) => wasm.greater(a, b),
-);
+export const greater: (a: TensorOrScalar, b: TensorOrScalar) => Tensor =
+  makeBinOp((wasm, a, b) => wasm.greater(a, b));
 
 /**
  * Returns the truth value of (a >= b) element-wise.
  */
-export const greaterEqual: (a: Tensor, b: Tensor) => Tensor = makeBinOp(
-  (wasm, a, b) => wasm.greaterEqual(a, b),
-);
+export const greaterEqual: (a: TensorOrScalar, b: TensorOrScalar) => Tensor =
+  makeBinOp((wasm, a, b) => wasm.greaterEqual(a, b));
 
 /**
  * Returns the truth value of (a <= b) element-wise.
  */
-export const lessEqual: (a: Tensor, b: Tensor) => Tensor = (a, b) =>
-  greaterEqual(b, a);
+export const lessEqual: (a: TensorOrScalar, b: TensorOrScalar) => Tensor = (
+  a,
+  b,
+) => greaterEqual(b, a);
 
 /**
  * Computes logical AND element-wise.
  */
-export const logicalAnd: (a: Tensor, b: Tensor) => Tensor = makeBinOp(
-  (wasm, a, b) => wasm.logicalAnd(a, b),
-);
+export const logicalAnd: (a: TensorOrScalar, b: TensorOrScalar) => Tensor =
+  makeBinOp((wasm, a, b) => wasm.logicalAnd(a, b));
 
 /**
  * Computes logical OR element-wise.
  */
-export const logicalOr: (a: Tensor, b: Tensor) => Tensor = makeBinOp(
-  (wasm, a, b) => wasm.logicalOr(a, b),
-);
+export const logicalOr: (a: TensorOrScalar, b: TensorOrScalar) => Tensor =
+  makeBinOp((wasm, a, b) => wasm.logicalOr(a, b));
 
 /**
  * Computes logical NOT element-wise.
@@ -1295,17 +1675,29 @@ export const logicalNot: (a: Tensor) => Tensor = makeUnaryOp((wasm, a) =>
  */
 export function select(
   condition: Tensor,
-  trueVal: Tensor,
-  falseVal: Tensor,
+  trueVal: TensorOrScalar,
+  falseVal: TensorOrScalar,
 ): Tensor {
-  ensureTensorsOk([condition, trueVal, falseVal]);
-  const wasm = getGlobalLiteRt().liteRtWasm;
-  const resultHandle = wasm.select(
-    condition.liteRtTensorHandle,
-    trueVal.liteRtTensorHandle,
-    falseVal.liteRtTensorHandle,
-  );
-  return new Tensor(resultHandle, condition.environment);
+  const inputs = [trueVal, falseVal];
+  const fallbackDtype: DType =
+    typeof trueVal === 'boolean' && typeof falseVal === 'boolean'
+      ? 'bool'
+      : 'float32';
+  const [trueTensor, falseTensor] = toTensors(inputs, {
+    context: condition,
+    fallbackDtype,
+  });
+  try {
+    const wasm = getGlobalLiteRt().liteRtWasm;
+    const resultHandle = wasm.select(
+      condition.liteRtTensorHandle,
+      trueTensor.liteRtTensorHandle,
+      falseTensor.liteRtTensorHandle,
+    );
+    return new Tensor(resultHandle, condition.environment);
+  } finally {
+    deleteCreated(inputs, [trueTensor, falseTensor]);
+  }
 }
 
 /**
@@ -1767,7 +2159,97 @@ export function pad(input: Tensor, paddings: Tensor | number[][]): Tensor {
 }
 
 /**
+ * Pads a tensor using mirror reflection (`'reflect'` or `'symmetric'`),
+ * matching `tf.mirrorPad` semantics on both Wasm and WebGPU.
+ *
+ * - `'reflect'`: Does not repeat the border value (e.g. `[a, b, c]` padded by 2
+ *   becomes `[c, b, a, b, c, b, a]`). Requires `pad <= dim - 1`.
+ * - `'symmetric'`: Repeats the border value (e.g. `[a, b, c]` padded by 2
+ *   becomes `[b, a, a, b, c, c, b]`). Requires `pad <= dim`.
+ *
+ * @param input The input tensor.
+ * @param paddings Array of `[before, after]` padding amounts for each dimension.
+ * @param mode Reflection mode (`'reflect'` or `'symmetric'`, default `'reflect'`).
+ * @returns The mirror-padded tensor.
+ */
+export function mirrorPad(
+  input: Tensor,
+  paddings: number[][],
+  mode: 'reflect' | 'symmetric' = 'reflect',
+): Tensor {
+  input.ensureNotDeleted();
+  const dims = Array.from(input.type.layout.dimensions);
+  const rank = dims.length;
+  if (paddings.length !== rank || paddings.some((p) => p.length !== 2)) {
+    throw new Error(
+      `mirrorPad requires paddings of shape [${rank}, 2], got [${paddings.length}, ...].`,
+    );
+  }
+  const offset = mode === 'reflect' ? 1 : 0;
+  let current = input;
+  let ownsCurrent = false;
+
+  for (let axis = 0; axis < rank; axis++) {
+    const [before, after] = paddings[axis];
+    if (before < 0 || after < 0) {
+      if (ownsCurrent) current.delete();
+      throw new Error('mirrorPad paddings must be non-negative.');
+    }
+    if (before === 0 && after === 0) {
+      continue;
+    }
+    const dim = dims[axis];
+    const maxPad = dim - offset;
+    if (before > maxPad || after > maxPad) {
+      if (ownsCurrent) current.delete();
+      throw new Error(
+        `mirrorPad (${mode}) padding [${before}, ${after}] on axis ${axis} exceeds maximum allowed ${maxPad} for dimension size ${dim}.`,
+      );
+    }
+    const total = before + dim + after;
+    const indices = new Int32Array(total);
+    for (let i = 0; i < before; i++) {
+      indices[i] = before - 1 - i + offset;
+    }
+    for (let i = 0; i < dim; i++) {
+      indices[before + i] = i;
+    }
+    for (let i = 0; i < after; i++) {
+      indices[before + dim + i] = dim - 1 - offset - i;
+    }
+    const idxTensor = Tensor.fromTypedArray(
+      indices,
+      [total],
+      input.environment,
+    );
+    try {
+      const next = gather(current, idxTensor, axis, 0);
+      if (ownsCurrent) {
+        current.delete();
+      }
+      current = next;
+      ownsCurrent = true;
+    } catch (err) {
+      if (ownsCurrent) {
+        current.delete();
+      }
+      throw err;
+    } finally {
+      idxTensor.delete();
+    }
+  }
+
+  if (!ownsCurrent) {
+    return identity(current);
+  }
+  return current;
+}
+
+/**
  * Inserts a dimension of 1 into a tensor's shape.
+ *
+ * Lowered directly to `reshape` because shapes are static in LiteRT graphs and
+ * TFLite `EXPAND_DIMS` is not delegated on ML Drift WebGPU.
  *
  * @param input The input tensor.
  * @param axis The dimension index at which to expand the shape.
@@ -1775,20 +2257,27 @@ export function pad(input: Tensor, paddings: Tensor | number[][]): Tensor {
  */
 export function expandDims(input: Tensor, axis: number): Tensor {
   input.ensureNotDeleted();
-  const rank = input.type.layout.dimensions.length;
+  const dims = Array.from(input.type.layout.dimensions);
+  const rank = dims.length;
   const normalizedAxis = axis < 0 ? axis + rank + 1 : axis;
   if (normalizedAxis < 0 || normalizedAxis > rank) {
     throw new Error(
       `expandDims axis ${axis} is out of bounds for tensor of rank ${rank}.`,
     );
   }
-  const wasm = getGlobalLiteRt().liteRtWasm;
-  const resultHandle = wasm.expandDims(input.liteRtTensorHandle, normalizedAxis);
-  return new Tensor(resultHandle, input.environment);
+  const newShape = [
+    ...dims.slice(0, normalizedAxis),
+    1,
+    ...dims.slice(normalizedAxis),
+  ];
+  return reshape(input, newShape);
 }
 
 /**
  * Removes dimensions of size 1 from the shape of a tensor.
+ *
+ * Lowered directly to `reshape` because shapes are static in LiteRT graphs and
+ * TFLite `SQUEEZE` is not delegated on ML Drift WebGPU.
  *
  * @param input The input tensor.
  * @param squeezeDims Optional list of dimensions to squeeze. If empty, squeezes all dimensions of size 1.
@@ -1796,9 +2285,33 @@ export function expandDims(input: Tensor, axis: number): Tensor {
  */
 export function squeeze(input: Tensor, squeezeDims?: number[]): Tensor {
   input.ensureNotDeleted();
-  const wasm = getGlobalLiteRt().liteRtWasm;
-  const resultHandle = wasm.squeeze(input.liteRtTensorHandle, squeezeDims);
-  return new Tensor(resultHandle, input.environment);
+  const dims = Array.from(input.type.layout.dimensions);
+  const rank = dims.length;
+  if (squeezeDims === undefined || squeezeDims.length === 0) {
+    return reshape(
+      input,
+      dims.filter((d) => d !== 1),
+    );
+  }
+  const squeezeSet = new Set<number>();
+  for (const rawAxis of squeezeDims) {
+    const normalizedAxis = rawAxis < 0 ? rawAxis + rank : rawAxis;
+    if (normalizedAxis < 0 || normalizedAxis >= rank) {
+      throw new Error(
+        `squeeze axis ${rawAxis} is out of bounds for tensor of rank ${rank}.`,
+      );
+    }
+    if (dims[normalizedAxis] !== 1) {
+      throw new Error(
+        `Cannot squeeze dimension ${rawAxis} (size ${dims[normalizedAxis]}) because its size is not 1.`,
+      );
+    }
+    squeezeSet.add(normalizedAxis);
+  }
+  return reshape(
+    input,
+    dims.filter((_, idx) => !squeezeSet.has(idx)),
+  );
 }
 
 /**
@@ -1993,6 +2506,93 @@ export function argMax(
   const resultHandle = wasm.argMax(a.liteRtTensorHandle, axis, outputType);
   return new Tensor(resultHandle, a.environment);
 }
+
+/**
+ * Returns the index with the smallest value across an axis of a tensor.
+ *
+ * Lowered via `argMax` on an order-reversed tensor so it runs natively on both
+ * Wasm and WebGPU (where `ARG_MIN` is not supported in ML Drift's WebGPU
+ * converter, while `ARG_MAX` is fully delegated):
+ * - Floating-point dtypes use `neg(a)`.
+ * - Signed `int32`/`int64` use `sub(-1, a)` (two's-complement bitwise NOT),
+ *   which strictly reverses order across the full range including
+ *   `INT32_MIN`/`INT64_MIN` without overflow.
+ * - Narrow/unsigned integer dtypes (`uint8`, `uint16`, `int8`, `int16`, `bool`)
+ *   widen to `int32` before `sub(-1, x)`.
+ * - `uint64` is not supported and throws an error.
+ *
+ * @param a The input tensor.
+ * @param axis The dimension to reduce across (default: 0).
+ * @param outputType The output integer data type ('int32' or 'int64', default: 'int32').
+ * @returns The tensor containing the argmin indices.
+ */
+export function argMin(
+  a: Tensor,
+  axis = 0,
+  outputType: 'int32' | 'int64' = 'int32',
+): Tensor {
+  a.ensureNotDeleted();
+  const dtype = a.dtype;
+  if (dtype === 'uint64') {
+    throw new Error(
+      `argMin does not support unsigned 64-bit integer dtype '${dtype}'.`,
+    );
+  }
+  let inverted: Tensor;
+  if (dtype === 'float32' || dtype === 'float16' || dtype === 'float64') {
+    inverted = neg(a);
+  } else if (dtype === 'int32') {
+    inverted = sub(-1, a);
+  } else if (dtype === 'int64') {
+    const minusOne = Tensor.fromTypedArray(
+      new BigInt64Array([-1n]),
+      [],
+      a.environment,
+    );
+    try {
+      inverted = sub(minusOne, a);
+    } finally {
+      minusOne.delete();
+    }
+  } else {
+    const widened = cast(a, 'int32');
+    try {
+      inverted = sub(-1, widened);
+    } finally {
+      widened.delete();
+    }
+  }
+  try {
+    return argMax(inverted, axis, outputType);
+  } finally {
+    inverted.delete();
+  }
+}
+
+/**
+ * Casts a tensor to a new data type.
+ *
+ * @param a The input tensor.
+ * @param dtype The target data type.
+ * @returns The cast tensor.
+ */
+export function cast(a: Tensor, dtype: DType): Tensor {
+  a.ensureNotDeleted();
+  const wasm = getGlobalLiteRt().liteRtWasm;
+  const resultHandle = unwrapWasmResult(
+    wasm.cast(a.liteRtTensorHandle, {
+      value: getDataType(dtype).elementType,
+    }),
+  );
+  return new Tensor(resultHandle, a.environment);
+}
+
+/**
+ * Returns a distinct tensor with the same shape, dtype, and values as `a`.
+ */
+export const identity: (a: Tensor) => Tensor = makeUnaryOp((wasm, a) =>
+  wasm.identity(a),
+);
 
 /**
  * Resizes 4D images using bilinear interpolation.
@@ -2512,6 +3112,13 @@ export const rsqrt: (a: Tensor) => Tensor = makeUnaryOp((wasm, a) =>
 );
 
 /**
+ * Computes square (x * x) element-wise.
+ */
+export const square: (a: Tensor) => Tensor = makeUnaryOp((wasm, a) =>
+  wasm.square(a),
+);
+
+/**
  * Computes exponential (e^x) element-wise.
  */
 export const exp: (a: Tensor) => Tensor = makeUnaryOp((wasm, a) =>
@@ -2559,3 +3166,256 @@ export const floor: (a: Tensor) => Tensor = makeUnaryOp((wasm, a) =>
 export const round: (a: Tensor) => Tensor = makeUnaryOp((wasm, a) =>
   wasm.round(a),
 );
+
+/**
+ * Ingests an image, video frame, canvas, or `ImageData` into a LiteRT `Tensor`
+ * of shape `[H, W, C]` (or `[1, H, W, C]` when `expandBatch: true`).
+ *
+ * When `accelerator` is `'webgpu'` (the default if a WebGPU device is
+ * configured on the environment), uses `queue.copyExternalImageToTexture` + a
+ * cached WGSL compute shader to produce a GPU-resident `Tensor` synchronously
+ * without any CPU readback or `getImageData()` roundtrip.
+ */
+export function fromPixels(
+  source: PixelInput,
+  optionsOrNumChannels?: number | ImageToTensorOptions,
+): Tensor {
+  const res = ingestPixelsRaw(source, optionsOrNumChannels);
+  if (res.gpuBuffer) {
+    try {
+      return new Tensor(
+        res.gpuBuffer,
+        res.shape,
+        res.dtype,
+        res.environment,
+        res.onDelete,
+      );
+    } catch (err) {
+      res.onDelete?.();
+      throw err;
+    }
+  }
+  return new Tensor(res.typedArray!, res.shape, res.dtype, res.environment);
+}
+
+/**
+ * Alias for `fromPixels`.
+ */
+export const imageToTensor = fromPixels;
+
+/**
+ * Converts a 3D `[H, W, C]` or 4D `[1, H, W, C]` (`C` in `{1, 3, 4}`) `Tensor`
+ * into an `ImageData` object.
+ *
+ * The input `tensor` is not deleted or modified.
+ */
+export async function tensorToImageData(
+  tensor: Tensor,
+  options: TensorToImageOptions = {},
+): Promise<ImageData> {
+  tensor.ensureNotDeleted();
+  const data = await tensor.data();
+  return rawDataToImageData(data, tensor.shape, tensor.dtype, options);
+}
+
+/**
+ * Renders a 3D `[H, W, C]` or 4D `[1, H, W, C]` (`C` in `{1, 3, 4}`) `Tensor`
+ * onto a target `HTMLCanvasElement` or `OffscreenCanvas`.
+ */
+export async function renderTensorToCanvas(
+  tensor: Tensor,
+  canvas: HTMLCanvasElement | OffscreenCanvas,
+  options: TensorToImageOptions = {},
+): Promise<void> {
+  const imageData = await tensorToImageData(tensor, options);
+  if (canvas.width !== imageData.width) {
+    canvas.width = imageData.width;
+  }
+  if (canvas.height !== imageData.height) {
+    canvas.height = imageData.height;
+  }
+  const ctx = canvas.getContext('2d') as
+    | CanvasRenderingContext2D
+    | OffscreenCanvasRenderingContext2D
+    | null;
+  if (!ctx) {
+    throw new Error('renderTensorToCanvas: failed to get 2D canvas context.');
+  }
+  ctx.putImageData(imageData, 0, 0);
+}
+
+interface ReadAllStagingCache {
+  buffer: GPUBuffer;
+  size: number;
+  inUse: boolean;
+}
+
+const readAllStagingByDevice = new WeakMap<GPUDevice, ReadAllStagingCache>();
+
+/**
+ * Reads multiple `Tensor`s back to CPU `TypedArray`s in a single batched
+ * WebGPU staging buffer copy and `mapAsync` call.
+ *
+ * When reading `N` WebGPU output tensors from one or more model runs, calling
+ * `await readAll([t0, t1, ...])` performs only a single GPU->CPU sync instead
+ * of `N` separate `mapAsync` round-trips.
+ */
+export async function readAll(
+  tensors: readonly Tensor[],
+): Promise<TypedArray[]> {
+  if (tensors.length === 0) {
+    return [];
+  }
+  const results = new Array<TypedArray>(tensors.length);
+  const liteRtWasm = getGlobalLiteRt().liteRtWasm;
+
+  interface GpuReadEntry {
+    index: number;
+    gpuBuffer: GPUBuffer;
+    srcOffset: number;
+    dstOffset: number;
+    copySize: number;
+    numElements: number;
+    arrayConstructor: TypedArrayConstructor;
+  }
+
+  const byDevice = new Map<GPUDevice, {entries: GpuReadEntry[]; totalSize: number}>();
+
+  for (let i = 0; i < tensors.length; ++i) {
+    const t = tensors[i];
+    t.ensureNotDeleted();
+    const handle = t.liteRtTensorHandle;
+    if (!unwrapWasmResult(handle.isWebGpuMemory())) {
+      results[i] = t.toTypedArray();
+      continue;
+    }
+    const device = t.environment.webGpuDevice;
+    if (!device) {
+      throw new Error(
+        `readAll: Tensor at index ${i} is on WebGPU, but its environment has no WebGPU device.`,
+      );
+    }
+    const gpuBuffer = liteRtWasm.WebGPU.getJsObject(
+      unwrapWasmResult(handle.getWebGpuBuffer()),
+    );
+    const srcOffset = unwrapWasmResult(handle.offset());
+    const tensorType = unwrapWasmResult(handle.tensorType());
+    const layout = tensorType.layout();
+    let numElements: number;
+    let elementTypeVal: ReturnType<typeof tensorType.elementType>['value'];
+    let arrayConstructor: ReturnType<
+      typeof getDataType
+    >['typedArrayConstructor'];
+    try {
+      numElements = unwrapWasmResult(layout.numElements());
+      elementTypeVal = tensorType.elementType().value;
+      arrayConstructor = getDataType(elementTypeVal).typedArrayConstructor;
+    } finally {
+      layout.delete();
+      tensorType.delete();
+    }
+
+    if (arrayConstructor === undefined) {
+      throw new Error(
+        `readAll: DType ${ElementTypeName[elementTypeVal]} is not supported.`,
+      );
+    }
+    const byteLength = numElements * arrayConstructor.BYTES_PER_ELEMENT;
+    const copySize = Math.max(4, (byteLength + 3) & ~0b11);
+
+    let group = byDevice.get(device);
+    if (!group) {
+      group = {entries: [], totalSize: 0};
+      byDevice.set(device, group);
+    }
+    group.entries.push({
+      index: i,
+      gpuBuffer,
+      srcOffset,
+      dstOffset: group.totalSize,
+      copySize,
+      numElements,
+      arrayConstructor,
+    });
+    group.totalSize += copySize;
+  }
+
+  for (const [device, group] of byDevice.entries()) {
+    let stagingBuffer: GPUBuffer;
+    let releaseStaging: () => void;
+
+    const cached = readAllStagingByDevice.get(device);
+    if (cached && !cached.inUse && cached.size >= group.totalSize) {
+      cached.inUse = true;
+      stagingBuffer = cached.buffer;
+      releaseStaging = () => {
+        cached.inUse = false;
+      };
+    } else if (!cached || !cached.inUse) {
+      cached?.buffer.destroy();
+      const allocSize = Math.max(group.totalSize, 4096);
+      const buffer = device.createBuffer({
+        size: allocSize,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      });
+      const newCache: ReadAllStagingCache = {
+        buffer,
+        size: allocSize,
+        inUse: true,
+      };
+      readAllStagingByDevice.set(device, newCache);
+      stagingBuffer = buffer;
+      releaseStaging = () => {
+        newCache.inUse = false;
+      };
+    } else {
+      const tempBuffer = device.createBuffer({
+        size: group.totalSize,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      });
+      stagingBuffer = tempBuffer;
+      releaseStaging = () => {
+        tempBuffer.destroy();
+      };
+    }
+
+    const commandEncoder = device.createCommandEncoder();
+    for (const entry of group.entries) {
+      commandEncoder.copyBufferToBuffer(
+        entry.gpuBuffer,
+        entry.srcOffset,
+        stagingBuffer,
+        entry.dstOffset,
+        entry.copySize,
+      );
+    }
+    device.queue.submit([commandEncoder.finish()]);
+
+    let isMapped = false;
+    try {
+      await stagingBuffer.mapAsync(GPUMapMode.READ, 0, group.totalSize);
+      isMapped = true;
+      const mapped = stagingBuffer.getMappedRange(0, group.totalSize);
+      for (const entry of group.entries) {
+        const byteLen =
+          entry.numElements * entry.arrayConstructor.BYTES_PER_ELEMENT;
+        const copyBytes = mapped.slice(
+          entry.dstOffset,
+          entry.dstOffset + byteLen,
+        );
+        results[entry.index] = new entry.arrayConstructor(
+          copyBytes,
+          0,
+          entry.numElements,
+        );
+      }
+    } finally {
+      if (isMapped) {
+        stagingBuffer.unmap();
+      }
+      releaseStaging();
+    }
+  }
+
+  return results;
+}
