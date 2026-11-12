@@ -79,7 +79,6 @@ cc_library(
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Support",
         "@llvm-project//mlir:TransformUtils",
-        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow",
         "@stablehlo//:stablehlo_ops",
     ],
 )
@@ -167,7 +166,6 @@ cc_library(
         "@llvm-project//mlir:ArithDialect",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Support",
-        "@org_tensorflow//tensorflow/core/lib/math:math_util",
         "@stablehlo//:stablehlo_ops",
     ],
 )
@@ -320,7 +318,6 @@ cc_library(
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Support",
         "@llvm-project//mlir:TransformUtils",
-        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow",
         "@stablehlo//:stablehlo_ops",
     ],
 )
@@ -377,13 +374,13 @@ cc_library(
     srcs = ["fft.cc"],
     hdrs = ["fft.h"],
     deps = [
+        "//tflite/converter:shape_and_size_utils",
         "//tflite/converter:tensorflow_lite",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:ArithDialect",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Support",
         "@llvm-project//mlir:TransformUtils",
-        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:dynamic_shape_utils",
         "@stablehlo//:stablehlo_ops",
     ],
 )

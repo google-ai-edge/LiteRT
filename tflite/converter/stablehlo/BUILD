@@ -290,6 +290,21 @@ gentbl_cc_library(
 )
 
 cc_library(
+    name = "quant_attrs_and_constraints",
+    srcs = ["transforms/quant_attrs_and_constraints.cc"],
+    hdrs = ["transforms/quant_attrs_and_constraints.h"],
+    deps = [
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Support",
+        "@stablehlo//:stablehlo_ops",
+    ],
+)
+
+cc_library(
     name = "compose_uniform_quantized_type_pass",
     srcs = ["transforms/compose_uniform_quantized_type_pass.cc"],
     hdrs = ["transforms/stablehlo_passes.h"],
@@ -297,6 +312,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":passes_inc_gen",
+        ":quant_attrs_and_constraints",
         "@com_google_absl//absl/algorithm:container",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:FuncDialect",
@@ -305,7 +321,6 @@ cc_library(
         "@llvm-project//mlir:QuantOps",
         "@llvm-project//mlir:Support",
         "@llvm-project//mlir:TransformUtils",
-        "@org_tensorflow//tensorflow/compiler/mlir/quantization/common:attrs_and_constraints",
         "@org_tensorflow//tensorflow/compiler/mlir/quantization/common:uniform_quantized_types",
         "@stablehlo//:stablehlo_ops",
     ],
@@ -351,6 +366,7 @@ cc_library(
     ],
     deps = [
         ":passes_inc_gen",
+        ":quant_attrs_and_constraints",
         "//tflite/converter:validators",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:Dialect",
@@ -360,7 +376,6 @@ cc_library(
         "@llvm-project//mlir:ShapeDialect",
         "@llvm-project//mlir:Support",
         "@llvm-project//mlir:TransformUtils",
-        "@org_tensorflow//tensorflow/compiler/mlir/quantization/common:attrs_and_constraints",
         "@stablehlo//:stablehlo_ops",
     ],
     alwayslink = 1,
@@ -576,6 +591,7 @@ cc_library(
     copts = ["-Ithird_party"],
     deps = [
         ":passes_inc_gen",
+        ":quant_attrs_and_constraints",
         "//tflite/converter:tensorflow_lite",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/log:check",
@@ -587,7 +603,6 @@ cc_library(
         "@llvm-project//mlir:QuantOps",
         "@llvm-project//mlir:Support",
         "@llvm-project//mlir:TransformUtils",
-        "@org_tensorflow//tensorflow/compiler/mlir/quantization/common:attrs_and_constraints",
         "@org_tensorflow//tensorflow/compiler/mlir/quantization/common:uniform_quantized_types",
         "@stablehlo//:base",
         "@stablehlo//:stablehlo_ops",

@@ -91,7 +91,6 @@ cc_library(
         "@llvm-project//mlir:Support",
         "@org_tensorflow//tensorflow/compiler/mlir/quantization/common/ir:QuantOps",
         "@org_tensorflow//tensorflow/compiler/mlir/tools/optimize:quantization_utils",
-        "@org_tensorflow//tensorflow/core:lib_proto_parsing",
         "@org_tensorflow//tensorflow/core:protos_all_cc",
     ],
 )

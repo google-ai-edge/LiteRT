@@ -572,13 +572,10 @@ cc_library(
         "@llvm-project//mlir:Support",
         "@llvm-project//mlir:TransformUtils",
         "@org_tensorflow//tensorflow/compiler/mlir/tensorflow",
-        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:dynamic_shape_utils",
         "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:tensorflow_op_interfaces",
         "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:tensorflow_ops",
         "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:tensorflow_traits",
         "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:tensorflow_types",
-        "@org_tensorflow//tensorflow/core:framework",
-        "@org_tensorflow//tensorflow/core/platform:status",
     ],
 )
 
@@ -713,12 +710,10 @@ cc_library(
         "@llvm-project//mlir:TransformUtils",
         "@org_tensorflow//tensorflow/compiler/mlir:op_or_arg_name_mapper",
         "@org_tensorflow//tensorflow/compiler/mlir/tensorflow",
-        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:dynamic_shape_utils",
         "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:tensorflow_op_interfaces",
         "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:tensorflow_ops",
         "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:tensorflow_traits",
         "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:tensorflow_types",
-        "@org_tensorflow//tensorflow/core:framework",
         "@stablehlo//:stablehlo_ops",
     ],
 )
@@ -751,6 +746,8 @@ cc_library(
     deps = [
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@llvm-project//llvm:Support",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Support",
     ],
@@ -1256,6 +1253,7 @@ cc_library(
     ],
     deps = [
         ":pass",
+        ":shape_and_size_utils",
         ":tensorflow_lite_ops",
         "@llvm-project//mlir:ArithDialect",
         "@llvm-project//mlir:FuncDialect",
@@ -1263,9 +1261,6 @@ cc_library(
         "@llvm-project//mlir:Pass",
         "@llvm-project//mlir:Support",
         "@llvm-project//mlir:TransformUtils",
-        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow",
-        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:dynamic_shape_utils",
-        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:tensorflow_ops",
     ],
 )
 
@@ -1436,11 +1431,11 @@ cc_library(
     ],
     deps = [
         ":attribute_utils",
-        ":constant_utils",
         ":convert_type",
         ":optimize_pass_options",
         ":pass",
         ":resource_constant_fold_utils",
+        ":shape_and_size_utils",
         ":tensorflow_lite_ops",
         ":tensorflow_lite_optimize_inc_gen",
         ":utils",
@@ -1458,8 +1453,6 @@ cc_library(
         "@llvm-project//mlir:Support",
         "@llvm-project//mlir:TransformUtils",
         "@org_tensorflow//tensorflow/compiler/mlir/tensorflow",
-        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:dynamic_shape_utils",
-        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:verification_utils",
     ],
 )
 
@@ -1515,10 +1508,6 @@ cc_library(
         "@llvm-project//mlir:QuantOps",
         "@llvm-project//mlir:Support",
         "@llvm-project//mlir:TransformUtils",
-        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow",
-        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:dynamic_shape_utils",
-        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:tensorflow_types",
-        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:verification_utils",
     ],
 )
 
@@ -1650,7 +1639,6 @@ cc_library(
         "@org_tensorflow//tensorflow/compiler/mlir/quantization/common:uniform_quantized_types",
         "@org_tensorflow//tensorflow/compiler/mlir/quantization/common/ir:QuantOps",
         "@org_tensorflow//tensorflow/compiler/mlir/tensorflow",
-        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:dynamic_shape_utils",
         "@stablehlo//:stablehlo_ops",
     ],
 )
@@ -1719,7 +1707,6 @@ cc_library(
         "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:tensorflow_types",
         "@org_tensorflow//tensorflow/core:lib",
         "@org_tensorflow//tensorflow/core:protos_all_cc",
-        "@org_tensorflow//tensorflow/core/platform:logging",
         "@stablehlo//:stablehlo_ops",
     ],
 )
@@ -1846,6 +1833,7 @@ cc_library(
     deps = [
         ":convert_type",
         ":converter_inc",
+        ":shape_and_size_utils",
         ":tensorflow_lite",
         "//tflite/converter/core/c:tflite_common",
         "//tflite/converter/schema:schema_fbs",
@@ -1861,11 +1849,6 @@ cc_library(
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Support",
         "@llvm-project//mlir:TransformUtils",
-        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:dynamic_shape_utils",
-        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:tensorflow_types",
-        "@org_tensorflow//tensorflow/core/platform:errors",
-        "@org_tensorflow//tensorflow/core/platform:status",
-        "@org_tensorflow//tensorflow/core/platform:statusor",
         "@stablehlo//:stablehlo_ops",
         "@stablehlo//:vhlo_ops",
         "@stablehlo//:vhlo_types",
@@ -2038,7 +2021,6 @@ cc_library(
         "@llvm-project//mlir:Support",
         "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:tensorflow_types",
         "@org_tensorflow//tensorflow/core:protos_all_cc",
-        "@org_tensorflow//tensorflow/core/platform:errors",
     ],
 )
 
@@ -2362,6 +2344,7 @@ cc_library(
     deps = [
         ":convert_type",
         ":low_bit_utils",
+        ":shape_and_size_utils",
         ":string_utils",
         ":tensorflow_lite_ops",
         "//tflite/converter/schema:schema_fbs",
@@ -2377,7 +2360,6 @@ cc_library(
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:QuantOps",
         "@llvm-project//mlir:Support",
-        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:dynamic_shape_utils",
         "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:tensorflow_types",
         "@org_tensorflow//tensorflow/core:protos_all_cc",
         "@tsl//tsl/platform:statusor",
