@@ -54,8 +54,8 @@ limitations under the License.
 #include "tflite/converter/quantization/common/quantization_lib/quantization_traits.h"
 #include "tflite/converter/quantization/common/quantization_lib/quantization_utils.h"
 #include "tflite/converter/transforms/lower_quant_annotations_helper.h"
-#include "tflite/converter/transforms/passes.h"  // IWYU pragma: keep
 #include "tflite/converter/transforms/quantization/quant_utils.h"
+#include "tflite/converter/transforms/tfl_passes.h"  // IWYU pragma: keep
 
 namespace mlir {
 namespace TFL {

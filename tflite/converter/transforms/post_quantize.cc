@@ -52,7 +52,7 @@ limitations under the License.
 #include "tflite/converter/ir/tfl_ops_in_place_transpose.h"
 #include "tflite/converter/quantization/common/quantization_lib/quantization_config.h"
 #include "tflite/converter/quantization/common/quantization_lib/quantization_utils.h"
-#include "tflite/converter/transforms/passes.h"
+#include "tflite/converter/transforms/tfl_passes.h"
 #include "tflite/converter/utils/shape_and_size_utils.h"
 #include "tflite/converter/utils/utils.h"
 

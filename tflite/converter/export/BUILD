@@ -36,7 +36,7 @@ cc_library(
         ":vhlo_operators",
         "//tflite/converter:flatbuffer_tflite_operator_lib",
         "//tflite/converter:lite_version",
-        "//tflite/converter:tensorflow_lite",
+        "//tflite/converter:tensorflow_lite_ops",
         "//tflite/converter/core:macros",
         "//tflite/converter/schema:schema_conversion_utils",
         "//tflite/converter/schema:schema_fbs_with_mutable",
@@ -63,7 +63,7 @@ cc_library(
     deps = [
         ":payloads",
         "//tflite/converter:low_bit_utils",
-        "//tflite/converter:tensorflow_lite",
+        "//tflite/converter:tensorflow_lite_ops",
         "//tflite/converter/schema:schema_fbs_with_mutable",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
@@ -100,7 +100,7 @@ cc_library(
     hdrs = ["tensor_names.h"],
     visibility = ["//visibility:private"],
     deps = [
-        "//tflite/converter:tensorflow_lite",
+        "//tflite/converter:tensorflow_lite_ops",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
@@ -117,7 +117,7 @@ cc_library(
     hdrs = ["types.h"],
     visibility = ["//visibility:private"],
     deps = [
-        "//tflite/converter:tensorflow_lite",
+        "//tflite/converter:tensorflow_lite_ops",
         "//tflite/converter/schema:schema_fbs_with_mutable",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",

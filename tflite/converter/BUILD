@@ -623,6 +623,29 @@ cc_library(
 )
 
 cc_library(
+    name = "tfl_passes",
+    hdrs = ["transforms/tfl_passes.h"],
+    deps = [
+        ":cast_bf16_ops_to_f32",
+        ":cleanup_optimization_barrier",
+        ":downcast_x64",
+        ":large_constant_fold",
+        ":optimize_broadcast_like_pass",
+        ":optimize_broadcast_like_pass_options",
+        ":pass_registry_utils",
+        ":tensorflow_lite_optimize",
+        ":tensorflow_lite_optimize_batch_matmul",
+        ":tensorflow_lite_passes_inc_gen",
+        ":tensorflow_lite_push_transpose_through_ewise_pass",
+        ":tensorflow_lite_split_merged_operands",
+        ":tensorflow_lite_unfold_large_splat_constants",
+        "//tflite/converter/quantization/common/quantization_lib:quantization_config",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@llvm-project//mlir:Pass",
+    ],
+)
+
+cc_library(
     name = "tensorflow_lite",
     srcs = [
         "ir/tfl_canonicalize.inc",
@@ -681,6 +704,7 @@ cc_library(
         ":tensorflow_lite_split_merged_operands",
         ":tensorflow_lite_tf_unfreeze_global_tensors",
         ":tensorflow_lite_unfold_large_splat_constants",
+        ":tfl_passes",
         "//tflite/converter/quantization/common/quantization_lib",
         "//tflite/converter/quantization/common/quantization_lib:quantization_config",
         "//tflite/converter/quantization/ir:QuantOps",
@@ -1285,8 +1309,9 @@ cc_library(
     name = "legalize_jax_random",
     srcs = ["transforms/legalize_jax_random.cc"],
     deps = [
-        ":tensorflow_lite",
+        ":tensorflow_lite_ops",
         ":tensorflow_lite_passes_inc_gen",
+        ":tfl_passes",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:FuncDialect",
         "@llvm-project//mlir:IR",
@@ -1356,6 +1381,7 @@ cc_library(
         ":tensorflow_lite_passes_inc_gen",
         ":tensorflow_lite_prepare_tf_inc_gen",
         ":tensorflow_lite_tf_unfreeze_global_tensors",
+        ":tfl_passes",
         ":tftext_utils",
         ":validators",
         ":variables_utils",
@@ -1609,11 +1635,12 @@ cc_library(
     deps = [
         ":resource_constant_fold_utils",
         ":shape_and_size_utils",
-        ":tensorflow_lite",
         ":tensorflow_lite_ops",
         ":tensorflow_lite_passes_inc_gen",
         ":tensorflow_lite_post_quantize_inc_gen",
         ":tensorflow_lite_strict_quantize_inc_gen",
+        ":tfl_passes",
+        ":utils",
         "//tflite/converter/quantization/common/quantization_lib",
         "//tflite/converter/quantization/common/quantization_lib:quantization_config",
         "//tflite/converter/quantization/ir:QuantOps",
@@ -1671,6 +1698,7 @@ cc_library(
         ":tensorflow_lite_passes_inc_gen",
         ":tensorflow_lite_quantize_by_converter_inc_gen",
         ":tensorflow_lite_quantize_inc_gen",
+        ":tfl_passes",
         ":validators",
         "//tflite/converter/quantization/common/quantization_lib",
         "//tflite/converter/quantization/common/quantization_lib:quantization_config",
@@ -1828,7 +1856,7 @@ cc_library(
         ":convert_type",
         ":converter_inc",
         ":shape_and_size_utils",
-        ":tensorflow_lite",
+        ":tensorflow_lite_ops",
         "//tflite/converter/core/c:tflite_common",
         "//tflite/converter/schema:schema_fbs",
         "//tflite/converter/schema:schema_fbs_with_mutable",

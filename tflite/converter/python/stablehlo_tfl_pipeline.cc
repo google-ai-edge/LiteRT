@@ -67,7 +67,7 @@ limitations under the License.
 #include "tflite/converter/transforms/optimize_broadcast_like_pass.h"
 #include "tflite/converter/transforms/optimize_broadcast_like_pass_options.h"
 #include "tflite/converter/transforms/pass_registry_utils.h"
-#include "tflite/converter/transforms/passes.h"
+#include "tflite/converter/transforms/tfl_passes.h"
 #include "xla/mlir/utils/error_util.h"
 #include "xla/mlir_hlo/mhlo/IR/hlo_ops.h"
 #include "xla/mlir_hlo/mhlo/transforms/passes.h"

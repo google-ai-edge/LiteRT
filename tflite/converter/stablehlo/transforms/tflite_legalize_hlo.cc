@@ -60,7 +60,7 @@ limitations under the License.
 #include "tflite/converter/stablehlo/transforms/legalize_hlo_conversions/util.h"  // IWYU pragma: keep
 #include "tflite/converter/stablehlo/transforms/legalize_hlo_conversions/while.h"
 #include "tflite/converter/stablehlo/transforms/stablehlo_passes.h"
-#include "tflite/converter/transforms/passes.h"  // IWYU pragma: keep
+#include "tflite/converter/transforms/tfl_passes.h"  // IWYU pragma: keep
 
 namespace mlir {
 namespace odml {

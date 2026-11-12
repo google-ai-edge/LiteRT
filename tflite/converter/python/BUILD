@@ -98,7 +98,7 @@ cc_library(
     srcs = ["preserve_regions.cc"],
     hdrs = ["preserve_regions.h"],
     deps = [
-        "//tflite/converter:tensorflow_lite",
+        "//tflite/converter:tensorflow_lite_ops",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:FuncDialect",
         "@llvm-project//mlir:IR",
@@ -139,20 +139,21 @@ cc_library(
         ":conversion_failure_reporter",
         ":preserve_regions",
         "//tflite/converter:cast_bf16_ops_to_f32",
-        "//tflite/converter:cleanup_optimization_barrier",  # build_cleaner: keep (pass declared in passes.h)
+        "//tflite/converter:cleanup_optimization_barrier",  # build_cleaner: keep (pass declared in tfl_passes.h)
         "//tflite/converter:common",
         "//tflite/converter:converter_flags_proto_cc",
         "//tflite/converter:downcast_x64",
         "//tflite/converter:large_constant_fold",
-        "//tflite/converter:legalize_jax_random",  # build_cleaner: keep (pass declared in passes.h)
+        "//tflite/converter:legalize_jax_random",  # build_cleaner: keep (pass declared in tfl_passes.h)
         "//tflite/converter:optimize_broadcast_like_pass",
         "//tflite/converter:optimize_broadcast_like_pass_options",
         "//tflite/converter:pass_registry_utils",
-        "//tflite/converter:strict_qdq_quantize_passes",  # build_cleaner: keep (pass declared in passes.h)
-        "//tflite/converter:tensorflow_lite",
-        "//tflite/converter:tensorflow_lite_optimize",  # build_cleaner: keep (pass declared in passes.h)
-        "//tflite/converter:tensorflow_lite_optimize_batch_matmul",  # build_cleaner: keep (pass declared in passes.h)
-        "//tflite/converter:tensorflow_lite_push_transpose_through_ewise_pass",  # build_cleaner: keep (pass declared in passes.h)
+        "//tflite/converter:strict_qdq_quantize_passes",  # build_cleaner: keep (pass declared in tfl_passes.h)
+        "//tflite/converter:tensorflow_lite_ops",
+        "//tflite/converter:tensorflow_lite_optimize",  # build_cleaner: keep (pass declared in tfl_passes.h)
+        "//tflite/converter:tensorflow_lite_optimize_batch_matmul",  # build_cleaner: keep (pass declared in tfl_passes.h)
+        "//tflite/converter:tensorflow_lite_push_transpose_through_ewise_pass",  # build_cleaner: keep (pass declared in tfl_passes.h)
+        "//tflite/converter:tfl_passes",
         "//tflite/converter/core:macros",
         "//tflite/converter/debug",
         "//tflite/converter/export",
@@ -207,7 +208,7 @@ cc_library(
         ":stablehlo_tfl_pipeline",
         "//tflite/converter:common",
         "//tflite/converter:converter_flags_proto_cc",
-        "//tflite/converter:tensorflow_lite",
+        "//tflite/converter:tensorflow_lite_ops",
         "//tflite/converter/quantization/common/quantization_lib:quantization_config",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
