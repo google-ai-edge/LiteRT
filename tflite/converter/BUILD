@@ -1909,7 +1909,6 @@ cc_library(
     deps = [
         ":const_tensor_utils",
         ":control_edges",
-        ":convert_type",
         ":converter_flags_proto_cc",
         ":flatbuffer_tflite_operator_lib",
         ":lite_version",
@@ -1920,6 +1919,7 @@ cc_library(
         ":stateful_ops_utils",
         ":string_utils",
         ":tensorflow_lite",
+        ":tf_convert_type",
         "//tflite/converter/core:macros",
         "//tflite/converter/core/c:tflite_common",
         "//tflite/converter/delegates/flex:allowlisted_flex_ops_lib",
@@ -2037,11 +2037,26 @@ cc_library(
     deps = [
         ":tensorflow_lite_ops",
         "//tflite/converter/schema:schema_fbs",
-        "@com_google_absl//absl/status:statusor",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Support",
         "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:tensorflow_types",
+    ],
+)
+
+cc_library(
+    name = "tf_convert_type",
+    srcs = [
+        "utils/tf_convert_type.cc",
+    ],
+    hdrs = [
+        "utils/tf_convert_type.h",
+    ],
+    deps = [
+        "//tflite/converter/schema:schema_fbs",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
         "@org_tensorflow//tensorflow/core:protos_all_cc",
     ],
 )
@@ -2369,6 +2384,7 @@ cc_library(
         ":shape_and_size_utils",
         ":string_utils",
         ":tensorflow_lite_ops",
+        ":tf_convert_type",
         "//tflite/converter/schema:schema_fbs",
         "@com_google_absl//absl/base",
         "@com_google_absl//absl/base:core_headers",
