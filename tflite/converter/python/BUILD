@@ -104,6 +104,40 @@ cc_library(
 )
 
 cc_library(
+    name = "preserve_regions",
+    srcs = ["preserve_regions.cc"],
+    hdrs = ["preserve_regions.h"],
+    deps = [
+        "//tflite/converter:tensorflow_lite",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:FuncDialect",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:SideEffectInterfaces",
+        "@llvm-project//mlir:Support",
+        "@stablehlo//:stablehlo_ops",
+    ],
+)
+
+tf_cc_test(
+    name = "preserve_regions_test",
+    srcs = ["preserve_regions_test.cc"],
+    deps = [
+        ":preserve_regions",
+        "//tflite/converter:tensorflow_lite",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:ArithDialect",
+        "@llvm-project//mlir:FuncDialect",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Parser",
+        "@llvm-project//mlir:Pass",
+        "@llvm-project//mlir:Support",
+        "@llvm-project//mlir:Transforms",
+        "@stablehlo//:stablehlo_ops",
+    ],
+)
+
+cc_library(
     name = "stablehlo_tfl_pipeline",
     srcs = [
         "stablehlo_tfl_pipeline.cc",
@@ -113,6 +147,7 @@ cc_library(
     ],
     deps = [
         ":conversion_failure_reporter",
+        ":preserve_regions",
         "//tflite/converter:common",
         "//tflite/converter:converter_flags_proto_cc",
         "//tflite/converter:downcast_x64",
@@ -132,11 +167,16 @@ cc_library(
         "//tflite/converter/stablehlo:legalize_stablehlo_composite_to_tfl_custom",
         "//tflite/converter/stablehlo:legalize_stablehlo_to_vhlo_pass",
         "//tflite/converter/stablehlo:legalize_vhlo_quant_custom_calls",
+        "//tflite/converter/stablehlo:optimize",
+        "//tflite/converter/stablehlo:optimize_layout",
         "//tflite/converter/stablehlo:prepare_hlo",
+        "//tflite/converter/stablehlo:stablehlo_fuse_convolution_pass",
+        "//tflite/converter/stablehlo:stablehlo_unfuse_batch_norm_pass",
         "//tflite/converter/stablehlo:tfl_legalize_chlo",
         "//tflite/converter/stablehlo:tfl_legalize_hlo",
         "//tflite/converter/stablehlo:transforms",
         "//tflite/converter/stablehlo:unfold_splat_constant_pass",
+        "@com_google_absl//absl/functional:function_ref",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
         "@llvm-project//llvm:Support",
@@ -157,6 +197,7 @@ cc_library(
         "@xla//xla/mlir_hlo:mhlo_passes",
         "@xla//xla/mlir_hlo:stablehlo_extension_passes",
         "@xla//xla/tsl/platform:env",
+        "@xla//xla/tsl/platform:errors",
     ],
 )
 
@@ -170,6 +211,7 @@ tf_cc_test(
         "//tflite/converter:tensorflow_lite",
         "//tflite/converter/quantization/common/quantization_lib:quantization_config",
         "//tflite/converter/schema:schema_fbs",
+        "//tflite/converter/schema:schema_utils",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
