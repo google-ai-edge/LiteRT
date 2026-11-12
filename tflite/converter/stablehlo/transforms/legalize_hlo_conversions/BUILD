@@ -111,8 +111,8 @@ cc_library(
         "custom_call.h",
     ],
     deps = [
+        "//tflite/converter:strict_qdq_quantize_passes",
         "//tflite/converter:tensorflow_lite",
-        "//tflite/converter:tensorflow_lite_quantize",
         "//tflite/converter:tfl_carrier",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:ArithDialect",
