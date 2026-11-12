@@ -571,9 +571,7 @@ cc_library(
         "@llvm-project//mlir:SideEffectInterfaces",
         "@llvm-project//mlir:Support",
         "@llvm-project//mlir:TransformUtils",
-        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow",
         "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:tensorflow_op_interfaces",
-        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:tensorflow_ops",
         "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:tensorflow_traits",
         "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:tensorflow_types",
     ],
@@ -1084,7 +1082,6 @@ cc_library(
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Support",
         "@llvm-project//mlir:TransformUtils",
-        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:tensorflow_types",
         "@stablehlo//:stablehlo_ops",
     ],
 )
@@ -1638,7 +1635,6 @@ cc_library(
         "@llvm-project//mlir:TransformUtils",
         "@org_tensorflow//tensorflow/compiler/mlir/quantization/common:uniform_quantized_types",
         "@org_tensorflow//tensorflow/compiler/mlir/quantization/common/ir:QuantOps",
-        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow",
         "@stablehlo//:stablehlo_ops",
     ],
 )

@@ -38,7 +38,6 @@ cc_library(
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Support",
         "@llvm-project//mlir:TransformUtils",
-        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow",
         "@stablehlo//:stablehlo_ops",
     ],
 )

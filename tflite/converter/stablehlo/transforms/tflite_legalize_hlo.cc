@@ -61,7 +61,6 @@ limitations under the License.
 #include "tflite/converter/stablehlo/transforms/legalize_hlo_conversions/while.h"
 #include "tflite/converter/stablehlo/transforms/stablehlo_passes.h"
 #include "tflite/converter/transforms/passes.h"  // IWYU pragma: keep
-#include "tensorflow/compiler/mlir/tensorflow/ir/tf_ops.h"  // IWYU pragma: keep
 
 namespace mlir {
 namespace odml {
