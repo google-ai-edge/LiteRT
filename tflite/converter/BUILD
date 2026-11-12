@@ -535,6 +535,7 @@ cc_library(
     hdrs = [
         "ir/tfl_ops.h",
         "ir/tfl_ops_in_place_transpose.h",
+        "ir/tfl_traits.h",
     ],
     deps = [
         ":attribute_utils",
@@ -571,8 +572,6 @@ cc_library(
         "@llvm-project//mlir:SideEffectInterfaces",
         "@llvm-project//mlir:Support",
         "@llvm-project//mlir:TransformUtils",
-        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:tensorflow_op_interfaces",
-        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:tensorflow_traits",
         "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:tensorflow_types",
     ],
 )
