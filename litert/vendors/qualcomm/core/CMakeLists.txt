@@ -18,6 +18,7 @@ target_include_directories(qnn_common
 
 target_link_libraries(qnn_common
     PUBLIC
+        absl::flat_hash_set
         absl::string_view
         absl::strings
         absl::str_format

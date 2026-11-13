@@ -752,6 +752,16 @@ const CustomOpPackage& Options::GetCustomOpPackage() const {
   return custom_op_package_;
 }
 
+void Options::SetCustomOpOverrideOpTypes(
+    absl::flat_hash_set<std::string> op_types) {
+  custom_op_override_op_types_ = std::move(op_types);
+}
+
+const absl::flat_hash_set<std::string>&
+Options::GetCustomOpOverrideOpTypes() const {
+  return custom_op_override_op_types_;
+}
+
 void Options::SetLpaiTarget(LpaiTarget lpai_target) {
   lpai_target_ = lpai_target;
 }
@@ -850,6 +860,8 @@ std::string Options::Dump() const {
   field(4, "compile_package_path", custom_op_package_.compile_package_path);
   field(4, "dispatch_package_path", custom_op_package_.dispatch_package_path);
   field(4, "target", custom_op_package_.target);
+  field(2, "CustomOpOverrideOpTypes",
+        absl::StrJoin(custom_op_override_op_types_, ","));
   field(4, "GraphTransform", graph_transform_);
 
   // --- HTP ---
