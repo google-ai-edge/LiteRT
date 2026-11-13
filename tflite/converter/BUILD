@@ -1658,8 +1658,6 @@ cc_library(
         "@llvm-project//mlir:Rewrite",
         "@llvm-project//mlir:Support",
         "@llvm-project//mlir:TransformUtils",
-        "@org_tensorflow//tensorflow/compiler/mlir/quantization/common:uniform_quantized_types",
-        "@org_tensorflow//tensorflow/compiler/mlir/quantization/common/ir:QuantOps",
         "@stablehlo//:stablehlo_ops",
     ],
 )
