@@ -72,6 +72,7 @@
 #include "ml_drift_delegate/delegate/composite/litert_op_selector.h"
 #include "ml_drift_delegate/delegate/gpu_backend.h"
 #include "ml_drift_delegate/delegate/incrementable_blocking_counter.h"
+#include "ml_drift_delegate/delegate/ml_drift_custom_op_registry_bridge.h"
 #include "ml_drift_delegate/delegate/shared_memory_manager/gf32_graph_adapter.h"
 #include "ml_drift_delegate/delegate/shared_memory_manager/graph_adapter.h"
 #include "ml_drift_delegate/delegate/shared_memory_manager/ir_graph_adapter.h"
@@ -1218,6 +1219,8 @@ absl::Status DelegateKernel::InitializeIrModel(
   };
 
   auto custom_parsers = ::litert::ml_drift::ir::GetCustomParsers();
+  AddMlDriftCustomOpParsers(delegate_data_->options->custom_op_registry,
+                        &custom_parsers);
 
   // Constant tensor sharing: derive the shared/external buffer-id maps from the
   // TFLite subgraph so BuildIrModel can mark shared constants and populate
