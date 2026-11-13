@@ -718,19 +718,24 @@ class QualcommOptions : public ConcreteOptionsBase {
     const char* compile_package_path = "";
     const char* dispatch_package_path = "";
     const char* target = "";
-    auto status = LrtQualcommOptionsGetCustomOpPackage(
-        options_, &name, &interface_provider, &compile_package_path,
-        &dispatch_package_path, &target);
-    if (status != kLiteRtStatusOk) {
+    if (LrtQualcommOptionsGetCustomOpPackage(options_, &name, &interface_provider,
+                                             &compile_package_path,
+                                             &dispatch_package_path,
+                                             &target) != kLiteRtStatusOk) {
       return {};
     }
-    CustomOpPackage custom_op_package;
-    custom_op_package.name = name;
-    custom_op_package.interface_provider = interface_provider;
-    custom_op_package.compile_package_path = compile_package_path;
-    custom_op_package.dispatch_package_path = dispatch_package_path;
-    custom_op_package.target = target;
-    return custom_op_package;
+    return {name, interface_provider, compile_package_path,
+            dispatch_package_path, target};
+  }
+
+  LiteRtStatus SetCustomOpOverrideOps(const std::string& op_types) {
+    return LrtQualcommOptionsSetCustomOpOverrideOps(options_, op_types.c_str());
+  }
+
+  absl::string_view GetCustomOpOverrideOps() const {
+    const char* op_types = "";
+    LrtQualcommOptionsGetCustomOpOverrideOps(options_, &op_types);
+    return op_types;
   }
 
   // LPAI options.
