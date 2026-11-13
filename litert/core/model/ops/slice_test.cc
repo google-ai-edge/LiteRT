@@ -14,11 +14,13 @@
 
 #include "litert/core/model/ops/slice.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -34,12 +36,18 @@
 #include "litert/core/model/model.h"
 #include "litert/core/model/shape_inference_types.h"
 #include "litert/core/util/flatbuffer_tools.h"
+#include "litert/test/matchers.h"
 #include "tflite/schema/schema_generated.h"
 
 namespace litert::internal {
 namespace {
 
+using ::testing::Each;
 using ::testing::ElementsAre;
+using ::testing::ElementsAreArray;
+using ::testing::IsEmpty;
+using ::testing::litert::IsError;
+using ::testing::litert::IsOk;
 
 TEST(SliceOpTest, DynamicUpdateSlice) {
   LiteRtOpT op;
@@ -673,6 +681,457 @@ TEST(SliceOpTest, StridedSlice1DConstantPropagationSkipsShortAndNarrowBuffers) {
       EXPECT_TRUE(result.propagated_data.empty());
     }
   }
+}
+
+struct ReferenceStridedSliceValidCase {
+  std::string test_name;
+  std::vector<int32_t> input;
+  std::vector<int32_t> dims;
+  std::vector<int32_t> begin;
+  std::vector<int32_t> end;
+  std::vector<int32_t> strides;
+  int32_t begin_mask = 0;
+  int32_t end_mask = 0;
+  int32_t shrink_axis_mask = 0;
+  std::vector<int32_t> expected;
+};
+
+using ReferenceStridedSliceValidTest =
+    ::testing::TestWithParam<ReferenceStridedSliceValidCase>;
+
+TEST_P(ReferenceStridedSliceValidTest, ExtractsSliceForValidParams) {
+  const ReferenceStridedSliceValidCase& test_case = GetParam();
+  std::vector<int32_t> out(test_case.expected.size(), -1);
+
+  EXPECT_THAT(
+      ReferenceStridedSlice<int32_t>(
+          test_case.input.data(), test_case.dims.data(),
+          static_cast<int>(test_case.dims.size()), test_case.begin.data(),
+          test_case.end.data(), test_case.strides.data(), test_case.begin_mask,
+          test_case.end_mask, /*ellipsis_mask=*/0, /*new_axis_mask=*/0,
+          test_case.shrink_axis_mask, out.data()),
+      IsOk());
+  EXPECT_THAT(out, ElementsAreArray(test_case.expected));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ReferenceStridedSliceValidTests, ReferenceStridedSliceValidTest,
+    ::testing::Values(
+        ReferenceStridedSliceValidCase{
+            .test_name = "PositiveMasksSelectFullAxis0",
+            .input = {0, 1, 2, 3, 4, 5},
+            .dims = {2, 3},
+            .begin = {0, 1},
+            .end = {0, 3},
+            .strides = {1, 1},
+            .begin_mask = 1,
+            .end_mask = 1,
+            .expected = {1, 2, 4, 5}},
+        ReferenceStridedSliceValidCase{.test_name = "ShrinkAxisMaskSelectsRow1",
+                                       .input = {0, 1, 2, 3, 4, 5},
+                                       .dims = {2, 3},
+                                       .begin = {1, 0},
+                                       .end = {2, 3},
+                                       .strides = {1, 1},
+                                       .shrink_axis_mask = 1,
+                                       .expected = {3, 4, 5}},
+        ReferenceStridedSliceValidCase{
+            .test_name = "ShrinkAxisMaskNegativeIndexSelectsLastRow",
+            .input = {0, 1, 2, 3, 4, 5},
+            .dims = {2, 3},
+            .begin = {-1, 0},
+            .end = {0, 3},
+            .strides = {1, 1},
+            .shrink_axis_mask = 1,
+            .expected = {3, 4, 5}},
+        ReferenceStridedSliceValidCase{
+            .test_name = "BeginMaskOverridesBeginOnShrunkAxisPositiveStride",
+            .input = {0, 1, 2, 3, 4, 5},
+            .dims = {2, 3},
+            .begin = {1, 0},
+            .end = {2, 3},
+            .strides = {1, 1},
+            .begin_mask = 1,
+            .shrink_axis_mask = 1,
+            .expected = {0, 1, 2}},
+        ReferenceStridedSliceValidCase{
+            .test_name = "BeginMaskOverridesBeginOnShrunkAxisNegativeStride",
+            .input = {0, 1, 2, 3, 4, 5},
+            .dims = {2, 3},
+            .begin = {0, 0},
+            .end = {0, 3},
+            .strides = {-1, 1},
+            .begin_mask = 1,
+            .shrink_axis_mask = 1,
+            .expected = {3, 4, 5}},
+        ReferenceStridedSliceValidCase{
+            .test_name = "ShrinkAllAxesProducesScalarValue",
+            .input = {0, 1, 2, 3, 4, 5},
+            .dims = {2, 3},
+            .begin = {1, 2},
+            .end = {2, 3},
+            .strides = {1, 1},
+            .shrink_axis_mask = 3,
+            .expected = {5}},
+        ReferenceStridedSliceValidCase{
+            .test_name = "NegativeStrideReversesRows",
+            .input = {0, 1, 2, 3, 4, 5},
+            .dims = {2, 3},
+            .begin = {0, 0},
+            .end = {2, 0},
+            .strides = {1, -1},
+            .begin_mask = 2,
+            .end_mask = 2,
+            .expected = {2, 1, 0, 5, 4, 3}},
+        ReferenceStridedSliceValidCase{
+            .test_name = "PositiveStrideStepTwoSelectsAlternatingElements",
+            .input = {0, 1, 2, 3, 4, 5},
+            .dims = {6},
+            .begin = {1},
+            .end = {6},
+            .strides = {2},
+            .expected = {1, 3, 5}},
+        ReferenceStridedSliceValidCase{
+            .test_name = "NegativeStrideStepTwoWithUnmaskedBounds",
+            .input = {0, 1, 2, 3, 4, 5},
+            .dims = {6},
+            .begin = {5},
+            .end = {0},
+            .strides = {-2},
+            .expected = {5, 3, 1}},
+        ReferenceStridedSliceValidCase{
+            .test_name = "NegativeBeginAndEndNormalizedToMiddleSlice",
+            .input = {10, 20, 30, 40, 50},
+            .dims = {5},
+            .begin = {-4},
+            .end = {-1},
+            .strides = {1},
+            .expected = {20, 30, 40}},
+        ReferenceStridedSliceValidCase{
+            .test_name = "OutOfBoundsBeginAndEndClampedToTensorBounds",
+            .input = {10, 20, 30, 40},
+            .dims = {4},
+            .begin = {-10},
+            .end = {10},
+            .strides = {1},
+            .expected = {10, 20, 30, 40}},
+        ReferenceStridedSliceValidCase{
+            .test_name = "MaxInt32PositiveStrideSelectsFirstElement",
+            .input = {10, 20, 30, 40},
+            .dims = {4},
+            .begin = {0},
+            .end = {4},
+            .strides = {std::numeric_limits<int32_t>::max()},
+            .expected = {10}},
+        ReferenceStridedSliceValidCase{
+            .test_name = "MinInt32NegativeStrideSelectsLastElement",
+            .input = {10, 20, 30, 40},
+            .dims = {4},
+            .begin = {0},
+            .end = {4},
+            .strides = {std::numeric_limits<int32_t>::min()},
+            .begin_mask = 1,
+            .end_mask = 1,
+            .expected = {40}},
+        ReferenceStridedSliceValidCase{
+            .test_name = "NegMaxInt32StrideSelectsLastElement",
+            .input = {10, 20, 30, 40},
+            .dims = {4},
+            .begin = {0},
+            .end = {4},
+            .strides = {-std::numeric_limits<int32_t>::max()},
+            .begin_mask = 1,
+            .end_mask = 1,
+            .expected = {40}}),
+    [](const ::testing::TestParamInfo<ReferenceStridedSliceValidCase>& info) {
+      return info.param.test_name;
+    });
+
+TEST(SliceOpTest, ReferenceStridedSliceRankZeroCopiesScalar) {
+  static constexpr int32_t kInput = 123;
+  int32_t out = -1;
+
+  EXPECT_THAT(
+      ReferenceStridedSlice<int32_t>(
+          &kInput, /*input_dims=*/nullptr, /*rank=*/0, /*begin=*/nullptr,
+          /*end=*/nullptr, /*strides=*/nullptr, /*begin_mask=*/0,
+          /*end_mask=*/0, /*ellipsis_mask=*/0, /*new_axis_mask=*/0,
+          /*shrink_axis_mask=*/0, &out),
+      IsOk());
+  EXPECT_EQ(out, 123);
+}
+
+struct ReferenceStridedSliceEmptyOutputCase {
+  std::string test_name;
+  std::vector<int32_t> dims;
+  std::vector<int32_t> begin;
+  std::vector<int32_t> end;
+  std::vector<int32_t> strides;
+};
+
+using ReferenceStridedSliceEmptyOutputTest =
+    ::testing::TestWithParam<ReferenceStridedSliceEmptyOutputCase>;
+
+TEST_P(ReferenceStridedSliceEmptyOutputTest, SucceedsWithNullDataPointers) {
+  const ReferenceStridedSliceEmptyOutputCase& test_case = GetParam();
+
+  EXPECT_THAT(ReferenceStridedSlice<int32_t>(
+                  /*input_data=*/nullptr, test_case.dims.data(),
+                  static_cast<int>(test_case.dims.size()),
+                  test_case.begin.data(), test_case.end.data(),
+                  test_case.strides.data(), /*begin_mask=*/0, /*end_mask=*/0,
+                  /*ellipsis_mask=*/0, /*new_axis_mask=*/0,
+                  /*shrink_axis_mask=*/0, /*output_data=*/nullptr),
+              IsOk());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ReferenceStridedSliceEmptyOutputTests, ReferenceStridedSliceEmptyOutputTest,
+    ::testing::Values(
+        ReferenceStridedSliceEmptyOutputCase{.test_name = "ZeroSizedInputDim",
+                                             .dims = {0, 3},
+                                             .begin = {0, 0},
+                                             .end = {0, 3},
+                                             .strides = {1, 1}},
+        ReferenceStridedSliceEmptyOutputCase{.test_name = "PositiveStrideEmpty",
+                                             .dims = {4},
+                                             .begin = {3},
+                                             .end = {1},
+                                             .strides = {1}},
+        ReferenceStridedSliceEmptyOutputCase{.test_name = "NegativeStrideEmpty",
+                                             .dims = {4},
+                                             .begin = {1},
+                                             .end = {3},
+                                             .strides = {-1}}),
+    [](const ::testing::TestParamInfo<ReferenceStridedSliceEmptyOutputCase>&
+           info) { return info.param.test_name; });
+
+TEST(SliceOpTest,
+     PrepareStridedSlicePlanNegativeStrideVeryNegativeBeginIsEmpty) {
+  // Matches Python [10, 20, 30, 40][-10::-1] == [] and TFLite StartForAxis
+  // clamping negative-stride start to [-1, dim - 1].
+  static constexpr std::array<int32_t, 1> kDims = {4};
+  static constexpr std::array<int32_t, 1> kBegin = {-10};
+  static constexpr std::array<int32_t, 1> kEnd = {0};
+  static constexpr std::array<int32_t, 1> kStrides = {-1};
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      StridedSlicePlan plan,
+      PrepareStridedSlicePlan(kDims, kBegin, kEnd, kStrides, /*begin_mask=*/0,
+                              /*end_mask=*/1, /*ellipsis_mask=*/0,
+                              /*new_axis_mask=*/0, /*shrink_axis_mask=*/0,
+                              sizeof(int32_t)));
+  EXPECT_THAT(plan.output_dims, ElementsAre(0));
+  EXPECT_TRUE(plan.output_layout.IsEmpty());
+}
+
+TEST(
+    SliceOpTest,
+    ReferenceStridedSliceNegativeStrideVeryNegativeBeginLeavesOutputUntouched) {
+  static constexpr std::array<int32_t, 4> kInput = {10, 20, 30, 40};
+  static constexpr std::array<int32_t, 1> kDims = {4};
+  static constexpr std::array<int32_t, 1> kBegin = {-10};
+  static constexpr std::array<int32_t, 1> kEnd = {0};
+  static constexpr std::array<int32_t, 1> kStrides = {-1};
+  std::array<int32_t, 1> out = {-99};
+
+  EXPECT_THAT(ReferenceStridedSlice<int32_t>(
+                  kInput.data(), kDims.data(), /*rank=*/1, kBegin.data(),
+                  kEnd.data(), kStrides.data(), /*begin_mask=*/0,
+                  /*end_mask=*/1, /*ellipsis_mask=*/0, /*new_axis_mask=*/0,
+                  /*shrink_axis_mask=*/0, out.data()),
+              IsOk());
+  EXPECT_THAT(out, ElementsAre(-99));
+}
+
+TEST(SliceOpTest, PrepareStridedSlicePlanComputesReverseSliceOutputDims) {
+  static constexpr std::array<int32_t, 1> kDims = {4};
+  static constexpr std::array<int32_t, 1> kBegin = {3};
+  static constexpr std::array<int32_t, 1> kEnd = {0};
+  static constexpr std::array<int32_t, 1> kStrides = {-1};
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      StridedSlicePlan plan,
+      PrepareStridedSlicePlan(kDims, kBegin, kEnd, kStrides, /*begin_mask=*/0,
+                              /*end_mask=*/0, /*ellipsis_mask=*/0,
+                              /*new_axis_mask=*/0, /*shrink_axis_mask=*/0,
+                              sizeof(int32_t)));
+  EXPECT_THAT(plan.output_dims, ElementsAre(3));
+  EXPECT_EQ(plan.output_layout.num_elements, 3);
+}
+
+TEST(SliceOpTest,
+     PrepareStridedSlicePlanShrinkAllAxesProducesScalarOutputDims) {
+  static constexpr std::array<int32_t, 2> kDims = {2, 3};
+  static constexpr std::array<int32_t, 2> kBegin = {1, 2};
+  static constexpr std::array<int32_t, 2> kEnd = {2, 3};
+  static constexpr std::array<int32_t, 2> kStrides = {1, 1};
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      StridedSlicePlan plan,
+      PrepareStridedSlicePlan(kDims, kBegin, kEnd, kStrides, /*begin_mask=*/0,
+                              /*end_mask=*/0, /*ellipsis_mask=*/0,
+                              /*new_axis_mask=*/0, /*shrink_axis_mask=*/3,
+                              sizeof(int32_t)));
+  EXPECT_THAT(plan.output_dims, IsEmpty());
+  EXPECT_EQ(plan.output_layout.num_elements, 1);
+}
+
+TEST(SliceOpTest, PrepareStridedSlicePlanRejectsMismatchedParamLengths) {
+  static constexpr std::array<int32_t, 2> kDims = {2, 3};
+  static constexpr std::array<int32_t, 1> kShort = {1};
+  static constexpr std::array<int32_t, 2> kTwo = {1, 1};
+
+  EXPECT_THAT(PrepareStridedSlicePlan(kDims, kShort, kTwo, kTwo, 0, 0, 0, 0, 0),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(PrepareStridedSlicePlan(kDims, kTwo, kShort, kTwo, 0, 0, 0, 0, 0),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(PrepareStridedSlicePlan(kDims, kTwo, kTwo, kShort, 0, 0, 0, 0, 0),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+}
+
+struct ReferenceStridedSliceErrorCase {
+  std::string test_name;
+  std::optional<std::vector<int32_t>> dims = std::vector<int32_t>{2, 3};
+  int rank = 2;
+  std::optional<std::vector<int32_t>> begin = std::vector<int32_t>{0, 1};
+  std::optional<std::vector<int32_t>> end = std::vector<int32_t>{2, 3};
+  std::optional<std::vector<int32_t>> strides = std::vector<int32_t>{1, 1};
+  int32_t ellipsis_mask = 0;
+  int32_t new_axis_mask = 0;
+  int32_t shrink_axis_mask = 0;
+  LiteRtStatus expected_status = kLiteRtStatusErrorInvalidArgument;
+};
+
+using ReferenceStridedSliceErrorTest =
+    ::testing::TestWithParam<ReferenceStridedSliceErrorCase>;
+
+const int32_t* DataOrNull(const std::optional<std::vector<int32_t>>& values) {
+  return values ? values->data() : nullptr;
+}
+
+TEST_P(ReferenceStridedSliceErrorTest, RejectsInvalidOrUnsupportedArgs) {
+  const ReferenceStridedSliceErrorCase& test_case = GetParam();
+  static constexpr std::array<int32_t, 6> kInput = {0, 1, 2, 3, 4, 5};
+  std::array<int32_t, 4> out = {-99, -99, -99, -99};
+
+  EXPECT_THAT(
+      ReferenceStridedSlice<int32_t>(
+          kInput.data(), DataOrNull(test_case.dims), test_case.rank,
+          DataOrNull(test_case.begin), DataOrNull(test_case.end),
+          DataOrNull(test_case.strides), /*begin_mask=*/0, /*end_mask=*/0,
+          test_case.ellipsis_mask, test_case.new_axis_mask,
+          test_case.shrink_axis_mask, out.data()),
+      IsError(test_case.expected_status));
+  EXPECT_THAT(out, Each(-99));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ReferenceStridedSliceErrorTests, ReferenceStridedSliceErrorTest,
+    ::testing::Values(
+        ReferenceStridedSliceErrorCase{
+            .test_name = "EllipsisMaskUnsupported",
+            .ellipsis_mask = 1,
+            .expected_status = kLiteRtStatusErrorUnsupported},
+        ReferenceStridedSliceErrorCase{
+            .test_name = "NewAxisMaskUnsupported",
+            .new_axis_mask = 1,
+            .expected_status = kLiteRtStatusErrorUnsupported},
+        ReferenceStridedSliceErrorCase{.test_name = "ZeroStride",
+                                       .strides = std::vector<int32_t>{0, 1}},
+        ReferenceStridedSliceErrorCase{.test_name = "NegativeInputDim",
+                                       .dims = std::vector<int32_t>{-1, 3}},
+        ReferenceStridedSliceErrorCase{.test_name = "NegativeRank", .rank = -1},
+        ReferenceStridedSliceErrorCase{.test_name = "Rank31MaskShiftOverflow",
+                                       .dims = std::vector<int32_t>(31, 1),
+                                       .rank = 31,
+                                       .begin = std::vector<int32_t>(31, 0),
+                                       .end = std::vector<int32_t>(31, 1),
+                                       .strides = std::vector<int32_t>(31, 1)},
+        ReferenceStridedSliceErrorCase{.test_name = "NullInputDims",
+                                       .dims = std::nullopt},
+        ReferenceStridedSliceErrorCase{.test_name = "NullBegin",
+                                       .begin = std::nullopt},
+        ReferenceStridedSliceErrorCase{.test_name = "NullEnd",
+                                       .end = std::nullopt},
+        ReferenceStridedSliceErrorCase{.test_name = "NullStrides",
+                                       .strides = std::nullopt},
+        ReferenceStridedSliceErrorCase{.test_name = "ZeroDimWithShrinkAxisMask",
+                                       .dims = std::vector<int32_t>{0, 3},
+                                       .begin = std::vector<int32_t>{0, 0},
+                                       .end = std::vector<int32_t>{0, 3},
+                                       .shrink_axis_mask = 1},
+        ReferenceStridedSliceErrorCase{
+            .test_name = "InputElementCountOverflow",
+            .dims = std::vector<int32_t>{65536, 65536, 65536, 65536},
+            .rank = 4,
+            .begin = std::vector<int32_t>{0, 0, 0, 0},
+            .end = std::vector<int32_t>{65536, 65536, 65536, 65536},
+            .strides = std::vector<int32_t>{1, 1, 1, 1}},
+        ReferenceStridedSliceErrorCase{
+            .test_name = "InputStridesOverflow",
+            .dims = std::vector<int32_t>{1, 65536, 65536, 65536, 65536},
+            .rank = 5,
+            .begin = std::vector<int32_t>{0, 0, 0, 0, 0},
+            .end = std::vector<int32_t>{1, 1, 1, 1, 1},
+            .strides = std::vector<int32_t>{1, 1, 1, 1, 1}}),
+    [](const ::testing::TestParamInfo<ReferenceStridedSliceErrorCase>& info) {
+      return info.param.test_name;
+    });
+
+TEST(SliceOpTest, ReferenceStridedSliceScalarNullInputReturnsInvalidArgument) {
+  int32_t out = -99;
+
+  EXPECT_THAT(ReferenceStridedSlice<int32_t>(
+                  /*input_data=*/nullptr, /*input_dims=*/nullptr, /*rank=*/0,
+                  /*begin=*/nullptr, /*end=*/nullptr, /*strides=*/nullptr,
+                  /*begin_mask=*/0, /*end_mask=*/0, /*ellipsis_mask=*/0,
+                  /*new_axis_mask=*/0, /*shrink_axis_mask=*/0, &out),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_EQ(out, -99);
+}
+
+TEST(SliceOpTest, ReferenceStridedSliceScalarNullOutputReturnsInvalidArgument) {
+  static constexpr int32_t kInput = 123;
+
+  EXPECT_THAT(
+      ReferenceStridedSlice<int32_t>(
+          &kInput, /*input_dims=*/nullptr, /*rank=*/0, /*begin=*/nullptr,
+          /*end=*/nullptr, /*strides=*/nullptr, /*begin_mask=*/0,
+          /*end_mask=*/0, /*ellipsis_mask=*/0, /*new_axis_mask=*/0,
+          /*shrink_axis_mask=*/0, /*output_data=*/nullptr),
+      IsError(kLiteRtStatusErrorInvalidArgument));
+}
+
+TEST(SliceOpTest, ReferenceStridedSliceNullInputDataReturnsInvalidArgument) {
+  static constexpr std::array<int32_t, 1> kDims = {4};
+  static constexpr std::array<int32_t, 1> kBegin = {0};
+  static constexpr std::array<int32_t, 1> kEnd = {4};
+  static constexpr std::array<int32_t, 1> kStrides = {1};
+  std::array<int32_t, 4> out = {-99, -99, -99, -99};
+
+  EXPECT_THAT(ReferenceStridedSlice<int32_t>(
+                  /*input_data=*/nullptr, kDims.data(), /*rank=*/1,
+                  kBegin.data(), kEnd.data(), kStrides.data(), /*begin_mask=*/0,
+                  /*end_mask=*/0, /*ellipsis_mask=*/0, /*new_axis_mask=*/0,
+                  /*shrink_axis_mask=*/0, out.data()),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(out, Each(-99));
+}
+
+TEST(SliceOpTest, ReferenceStridedSliceNullOutputDataReturnsInvalidArgument) {
+  static constexpr std::array<int32_t, 4> kInput = {0, 1, 2, 3};
+  static constexpr std::array<int32_t, 1> kDims = {4};
+  static constexpr std::array<int32_t, 1> kBegin = {0};
+  static constexpr std::array<int32_t, 1> kEnd = {4};
+  static constexpr std::array<int32_t, 1> kStrides = {1};
+
+  EXPECT_THAT(ReferenceStridedSlice<int32_t>(
+                  kInput.data(), kDims.data(), /*rank=*/1, kBegin.data(),
+                  kEnd.data(), kStrides.data(), /*begin_mask=*/0,
+                  /*end_mask=*/0, /*ellipsis_mask=*/0, /*new_axis_mask=*/0,
+                  /*shrink_axis_mask=*/0, /*output_data=*/nullptr),
+              IsError(kLiteRtStatusErrorInvalidArgument));
 }
 
 }  // namespace

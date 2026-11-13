@@ -272,6 +272,19 @@ void NotifyXnnWeightsCacheConstantFingerprints(
     xnn_weights_cache_t cache,
     absl::Span<const XnnConstantFingerprint> fingerprints);
 
+// Callback invoked by `XnnpackRunner::CreateRuntime()` to register a refcounted
+// derived-buffer alias (paired with `NotifyXnnWeightsCacheReleaseAliases`),
+// kept separate from XNNPACK's internal `xnn_weights_cache_provider::alias_data`
+// calls (e.g. `cvt_to_fp32`), which do not call release on teardown.
+using XnnAliasAcquireSink = xnn_status (*)(void* cache_context, void* alias,
+                                           void* original);
+
+void RegisterXnnWeightsCacheAliasAcquireSink(xnn_weights_cache_t cache,
+                                             XnnAliasAcquireSink sink);
+void UnregisterXnnWeightsCacheAliasAcquireSink(xnn_weights_cache_t cache);
+xnn_status NotifyXnnWeightsCacheAcquireAlias(xnn_weights_cache_t cache,
+                                             void* alias, void* original);
+
 // Callback invoked when an `XnnpackGraph` finishes runtime creation and is
 // about to release transient aliased weight buffers (e.g. biased QB4W copies)
 // so the cache implementation can drop stale alias entries.
