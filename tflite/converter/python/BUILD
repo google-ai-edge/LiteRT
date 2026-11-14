@@ -140,8 +140,7 @@ cc_library(
         ":preserve_regions",
         "//tflite/converter:cast_bf16_ops_to_f32",
         "//tflite/converter:cleanup_optimization_barrier",  # build_cleaner: keep (pass declared in tfl_passes.h)
-        "//tflite/converter:common",
-        "//tflite/converter:converter_flags_proto_cc",
+        "//tflite/converter:converter_v2_options_proto_cc",
         "//tflite/converter:downcast_x64",
         "//tflite/converter:large_constant_fold",
         "//tflite/converter:legalize_jax_random",  # build_cleaner: keep (pass declared in tfl_passes.h)
@@ -156,6 +155,7 @@ cc_library(
         "//tflite/converter:tfl_passes",
         "//tflite/converter/core:macros",
         "//tflite/converter/debug",
+        "//tflite/converter/debug:debug_options_proto_cc",
         "//tflite/converter/export",
         "//tflite/converter/metrics:error_collector_inst",
         "//tflite/converter/quantization/ir:QuantOps",
@@ -204,10 +204,8 @@ cc_library(
     deps = [
         ":slim_model_importer",
         ":stablehlo_tfl_pipeline",
-        "//tflite/converter:common",
-        "//tflite/converter:converter_flags_proto_cc",
+        "//tflite/converter:converter_v2_options_proto_cc",
         "//tflite/converter:tensorflow_lite_ops",
-        "//tflite/converter/quantization/common/quantization_lib:quantization_config",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
         "@llvm-project//llvm:Support",
@@ -220,15 +218,36 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "converter_flags_to_v2_options",
+    srcs = ["converter_flags_to_v2_options.cc"],
+    hdrs = ["converter_flags_to_v2_options.h"],
+    deps = [
+        "//tflite/converter:converter_flags_proto_cc",
+        "//tflite/converter:converter_v2_options_proto_cc",
+        "//tflite/converter/debug:debug_options_proto_cc",
+    ],
+)
+
+tf_cc_test(
+    name = "converter_flags_to_v2_options_test",
+    srcs = ["converter_flags_to_v2_options_test.cc"],
+    deps = [
+        ":converter_flags_to_v2_options",
+        "//tflite/converter:converter_flags_proto_cc",
+        "//tflite/converter:converter_v2_options_proto_cc",
+        "//tflite/converter/debug:debug_options_proto_cc",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 tf_cc_test(
     name = "stablehlo_tfl_pipeline_test",
     srcs = ["stablehlo_tfl_pipeline_test.cc"],
     deps = [
         ":stablehlo_tfl_pipeline",
-        "//tflite/converter:common",
-        "//tflite/converter:converter_flags_proto_cc",
+        "//tflite/converter:converter_v2_options_proto_cc",
         "//tflite/converter:tensorflow_lite",
-        "//tflite/converter/quantization/common/quantization_lib:quantization_config",
         "//tflite/converter/schema:schema_fbs",
         "//tflite/converter/schema:schema_utils",
         "@com_google_absl//absl/status",
@@ -463,6 +482,7 @@ cc_library(
         "//visibility:public",
     ],
     deps = [
+        ":converter_flags_to_v2_options",
         ":flatbuffer_to_mlir",
         ":graphdef_to_tfl_flatbuffer",
         ":jax_to_tfl_flatbuffer",
