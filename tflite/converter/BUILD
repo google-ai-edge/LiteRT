@@ -2240,6 +2240,7 @@ tf_cc_binary(
         "@stablehlo//:stablehlo_ops",
         "@xla//xla/hlo/translate/hlo_to_mhlo:translate",
         "@xla//xla/mlir_hlo",
+        "@xla//xla/mlir_hlo:mhlo_passes",
     ],
 )
 
@@ -2292,7 +2293,6 @@ cc_library(
         "@org_tensorflow//tensorflow/compiler/mlir/tensorflow/transforms:tf_saved_model_passes",
         "@org_tensorflow//tensorflow/core:core_cpu_base",
         "@stablehlo//:stablehlo_passes",
-        "@xla//xla/mlir_hlo:mhlo_passes",
         "@xla//xla/mlir_hlo:stablehlo_extension_passes",
     ],
 )
