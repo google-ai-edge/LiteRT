@@ -79,6 +79,7 @@ cc_library(
         "pass_debug_instrumentation.h",
     ],
     deps = [
+        "//tflite/converter:file_utils",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
@@ -88,8 +89,6 @@ cc_library(
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Pass",
         "@llvm-project//mlir:Support",
-        "@xla//xla/mlir/utils:error_util",
-        "@xla//xla/tsl/platform:env",
     ],
 )
 
@@ -141,7 +140,9 @@ cc_library(
         "//tflite/converter:cast_bf16_ops_to_f32",
         "//tflite/converter:cleanup_optimization_barrier",  # build_cleaner: keep (pass declared in tfl_passes.h)
         "//tflite/converter:converter_v2_options_proto_cc",
+        "//tflite/converter:diagnostic_status_handler",
         "//tflite/converter:downcast_x64",
+        "//tflite/converter:file_utils",
         "//tflite/converter:large_constant_fold",
         "//tflite/converter:legalize_jax_random",  # build_cleaner: keep (pass declared in tfl_passes.h)
         "//tflite/converter:optimize_broadcast_like_pass",
@@ -154,8 +155,8 @@ cc_library(
         "//tflite/converter:tensorflow_lite_push_transpose_through_ewise_pass",  # build_cleaner: keep (pass declared in tfl_passes.h)
         "//tflite/converter:tfl_passes",
         "//tflite/converter/core:macros",
-        "//tflite/converter/debug",
         "//tflite/converter/debug:debug_options_proto_cc",
+        "//tflite/converter/debug:pass_manager_debug",
         "//tflite/converter/export",
         "//tflite/converter/metrics:error_collector_inst",
         "//tflite/converter/quantization/ir:QuantOps",
@@ -190,10 +191,7 @@ cc_library(
         "@stablehlo//:stablehlo_ops",
         "@stablehlo//:stablehlo_passes",
         "@stablehlo//:vhlo_ops",
-        "@xla//xla/mlir/utils:error_util",
         "@xla//xla/mlir_hlo:stablehlo_extension_passes",
-        "@xla//xla/tsl/platform:env",
-        "@xla//xla/tsl/platform:errors",
     ],
 )
 
