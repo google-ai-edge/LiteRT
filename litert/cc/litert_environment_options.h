@@ -74,6 +74,8 @@ class EnvironmentOptions {
     kVulkanQueue = kLiteRtEnvOptionTagVulkanQueue,
     /// Vulkan compute queue family index (experimental).
     kVulkanQueueFamilyIndex = kLiteRtEnvOptionTagVulkanQueueFamilyIndex,
+    /// Pointer to a `litert::ml_drift::MlDriftCustomOpRegistry` (experimental).
+    kMlDriftCustomOpRegistry = kLiteRtEnvOptionTagMlDriftCustomOpRegistry,
     /// Callback to be invoked on GPU environment destruction.
     kCallbackOnGpuEnvDestroy = kLiteRtEnvOptionTagCallbackOnGpuEnvDestroy,
     /// User data for the GPU environment destruction callback.

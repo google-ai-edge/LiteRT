@@ -91,6 +91,12 @@ typedef enum {
   kLiteRtEnvOptionTagVulkanDevice = 34,
   kLiteRtEnvOptionTagVulkanQueue = 35,
   kLiteRtEnvOptionTagVulkanQueueFamilyIndex = 36,
+  // Pointer to a litert::ml_drift::MlDriftCustomOpRegistry that adds custom
+  // operators to the GPU accelerator (WARNING: experimental). The registry is
+  // a C++ object, so the application and the GPU accelerator must be built
+  // together from source. It must outlive the environment and every model
+  // created from it.
+  kLiteRtEnvOptionTagMlDriftCustomOpRegistry = 37,
   // Internal use only. Virtual null tag for option that is not defined.
   kLiteRtEnvOptionTagNull = 255,
 } LiteRtEnvOptionTag;
