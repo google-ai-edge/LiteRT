@@ -120,6 +120,31 @@ LITERT_NO_CFI_CHECK Expected<void> CustomBuffer::Clear() {
   return {};
 }
 
+LITERT_NO_CFI_CHECK Expected<void> CustomBuffer::CopyFrom(CustomBuffer& src) {
+  if (buffer_type_ != src.buffer_type_ || env_ != src.env_) {
+    return Unexpected(
+        kLiteRtStatusErrorUnsupported,
+        "Cross-device or cross-environment custom buffer copy is unsupported.");
+  }
+  if (hw_memory_info_ == src.hw_memory_info_) {
+    return {};
+  }
+  LITERT_ASSIGN_OR_RETURN(auto registry, GetTensorBufferRegistry(env_));
+  LITERT_ASSIGN_OR_RETURN(auto custom_buffer_handlers,
+                          registry->GetCustomHandlers(buffer_type_));
+  if (custom_buffer_handlers.copy_func == nullptr) {
+    return Unexpected(
+        kLiteRtStatusErrorUnsupported,
+        "This buffer type does not support device-to-device copy.");
+  }
+  auto status =
+      custom_buffer_handlers.copy_func(hw_memory_info_, src.hw_memory_info_);
+  if (status != kLiteRtStatusOk) {
+    return Unexpected(status, "Failed to copy custom tensor buffer.");
+  }
+  return {};
+}
+
 LITERT_NO_CFI_CHECK Expected<CustomBuffer> CustomBuffer::Alloc(
     LiteRtEnvironment env, const LiteRtRankedTensorType& tensor_type,
     LiteRtTensorBufferType buffer_type, size_t buffer_size,

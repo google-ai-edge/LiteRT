@@ -263,6 +263,125 @@ LiteRtStatus LiteRtClearWebGpuMemory(HwMemoryInfoPtr hw_memory_info) {
   return kLiteRtStatusOk;
 }
 
+LiteRtStatus LiteRtCopyWebGpuMemory(HwMemoryInfoPtr dst_memory_info,
+                                    HwMemoryInfoPtr src_memory_info) {
+  if (dst_memory_info == nullptr || src_memory_info == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+
+  auto* dst_info = static_cast<WebGpuMemoryInfo*>(dst_memory_info);
+  auto* src_info = static_cast<WebGpuMemoryInfo*>(src_memory_info);
+
+  if (dst_info->lock_state != LockState::kUnlocked ||
+      src_info->lock_state != LockState::kUnlocked) {
+    return kLiteRtStatusErrorRuntimeFailure;
+  }
+
+  if (dst_info->buffer_type != src_info->buffer_type ||
+      dst_info->device != src_info->device) {
+    return kLiteRtStatusErrorUnsupported;
+  }
+
+  if (dst_info == src_info) {
+    return kLiteRtStatusOk;
+  }
+
+  WGPUQueue queue_handle =
+      dst_info->queue != nullptr ? dst_info->queue : src_info->queue;
+  if (dst_info->device == nullptr || queue_handle == nullptr) {
+    return kLiteRtStatusErrorRuntimeFailure;
+  }
+
+  wgpu::Device device(dst_info->device);
+  wgpu::Queue queue(queue_handle);
+
+  if (auto dst_buffer = dst_info->wgpu_tensor.GetBufferHandle(); dst_buffer) {
+    auto src_buffer = src_info->wgpu_tensor.GetBufferHandle();
+    if (!src_buffer) {
+      return kLiteRtStatusErrorInvalidArgument;
+    }
+
+    size_t copy_bytes = 0;
+    if (dst_info->buffer_type == kLiteRtTensorBufferTypeWebGpuBufferPacked) {
+      if (dst_info->packed_bytes != src_info->packed_bytes) {
+        return kLiteRtStatusErrorInvalidArgument;
+      }
+      copy_bytes = ml_drift::AlignByN(dst_info->packed_bytes, 4);
+    } else {
+      if (dst_info->wgpu_tensor.GetMemorySizeInBytes() !=
+          src_info->wgpu_tensor.GetMemorySizeInBytes()) {
+        return kLiteRtStatusErrorInvalidArgument;
+      }
+      copy_bytes =
+          ml_drift::AlignByN(dst_info->wgpu_tensor.GetMemorySizeInBytes(), 4);
+    }
+
+    const uint64_t src_offset = src_info->wgpu_tensor.offset();
+    const uint64_t dst_offset = dst_info->wgpu_tensor.offset();
+    if (copy_bytes == 0 ||
+        (src_buffer.Get() == dst_buffer.Get() && src_offset == dst_offset)) {
+      return kLiteRtStatusOk;
+    }
+
+    if (src_buffer.Get() == dst_buffer.Get() || src_offset % 4 != 0 ||
+        dst_offset % 4 != 0 ||
+        !(src_buffer.GetUsage() & wgpu::BufferUsage::CopySrc) ||
+        !(dst_buffer.GetUsage() & wgpu::BufferUsage::CopyDst) ||
+        src_offset > src_buffer.GetSize() ||
+        copy_bytes > src_buffer.GetSize() - src_offset ||
+        dst_offset > dst_buffer.GetSize() ||
+        copy_bytes > dst_buffer.GetSize() - dst_offset) {
+      return kLiteRtStatusErrorUnsupported;
+    }
+
+    auto command_encoder = device.CreateCommandEncoder();
+    command_encoder.CopyBufferToBuffer(src_buffer,
+                                       src_info->wgpu_tensor.offset(),
+                                       dst_buffer,
+                                       dst_info->wgpu_tensor.offset(),
+                                       copy_bytes);
+    auto command_buffer = command_encoder.Finish();
+    queue.Submit(1, &command_buffer);
+    return kLiteRtStatusOk;
+  }
+
+  if (auto dst_texture = dst_info->wgpu_tensor.GetTextureHandle();
+      dst_texture) {
+    auto src_texture = src_info->wgpu_tensor.GetTextureHandle();
+    if (!src_texture || dst_texture.GetWidth() != src_texture.GetWidth() ||
+        dst_texture.GetHeight() != src_texture.GetHeight() ||
+        dst_texture.GetDepthOrArrayLayers() !=
+            src_texture.GetDepthOrArrayLayers()) {
+      return kLiteRtStatusErrorInvalidArgument;
+    }
+
+    if (src_texture.Get() == dst_texture.Get() || dst_texture.GetWidth() == 0 ||
+        dst_texture.GetHeight() == 0 ||
+        dst_texture.GetDepthOrArrayLayers() == 0) {
+      return kLiteRtStatusOk;
+    }
+
+    if (!(src_texture.GetUsage() & wgpu::TextureUsage::CopySrc) ||
+        !(dst_texture.GetUsage() & wgpu::TextureUsage::CopyDst)) {
+      return kLiteRtStatusErrorUnsupported;
+    }
+
+    auto command_encoder = device.CreateCommandEncoder();
+    wgpu::TexelCopyTextureInfo src_copy{.texture = src_texture};
+    wgpu::TexelCopyTextureInfo dst_copy{.texture = dst_texture};
+    wgpu::Extent3D copy_size{
+        .width = dst_texture.GetWidth(),
+        .height = dst_texture.GetHeight(),
+        .depthOrArrayLayers = dst_texture.GetDepthOrArrayLayers()};
+    command_encoder.CopyTextureToTexture(&src_copy, &dst_copy, &copy_size);
+    auto command_buffer = command_encoder.Finish();
+    queue.Submit(1, &command_buffer);
+    return kLiteRtStatusOk;
+  }
+
+  return kLiteRtStatusErrorUnsupported;
+}
+
 LiteRtStatus LiteRtImportWebGpuMemory(LiteRtGpuDeviceId device_id,
                                       LiteRtGpuQueueId queue_id,
                                       const LiteRtRankedTensorType* tensor_type,

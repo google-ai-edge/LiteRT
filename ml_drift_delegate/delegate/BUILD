@@ -1541,8 +1541,10 @@ cc_library(
 #     deps = [
 #         ":buffer_handler_utils",
 #         ":shared_vulkan_env",
+#         "@com_google_absl//absl/base:core_headers",
 #         "@com_google_absl//absl/cleanup",
 #         "@com_google_absl//absl/log:absl_log",
+#         "@ml_drift//ml_drift/common/task:tensor_desc",
 #         "@ml_drift//ml_drift/syrtis:buffer",
 #         "@ml_drift//ml_drift/syrtis:environment",
 #         "@ml_drift//ml_drift/syrtis:memory",
@@ -1637,6 +1639,7 @@ cc_library(
         "@ml_drift//ml_drift/cl:opencl_wrapper",
         "@ml_drift//ml_drift/cl:tensor",
         "@ml_drift//ml_drift/common:access_type",
+        "@ml_drift//ml_drift/common/task:tensor_desc",
         "@opencl_headers",
     ] + select({
         "@org_tensorflow//tensorflow:android": [
