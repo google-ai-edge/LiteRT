@@ -161,6 +161,7 @@ cc_library(
         "//tflite/converter/metrics:error_collector_inst",
         "//tflite/converter/quantization/ir:QuantOps",
         "//tflite/converter/stablehlo:build_stablehlo_composite",
+        "//tflite/converter/stablehlo:chlo_recompose_ops",
         "//tflite/converter/stablehlo:compose_uniform_quantized_type_pass",
         "//tflite/converter/stablehlo:composite_lowering",
         "//tflite/converter/stablehlo:drop_shape_assertions",
@@ -191,7 +192,6 @@ cc_library(
         "@stablehlo//:stablehlo_ops",
         "@stablehlo//:stablehlo_passes",
         "@stablehlo//:vhlo_ops",
-        "@xla//xla/mlir_hlo:stablehlo_extension_passes",
     ],
 )
 
