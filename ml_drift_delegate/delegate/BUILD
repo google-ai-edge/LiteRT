@@ -549,6 +549,37 @@ objc_library(
 # copybara:uncomment_end
 
 cc_library(
+    name = "ml_drift_custom_op_registry",
+    hdrs = ["ml_drift_custom_op_registry.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "@com_google_absl//absl/container:node_hash_map",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+        "@ml_drift//ml_drift/common:op_attrs",
+        "@ml_drift//ml_drift/common:op_base",
+    ],
+)
+
+cc_test(
+    name = "ml_drift_custom_op_registry_test",
+    srcs = ["ml_drift_custom_op_registry_test.cc"],
+    deps = [
+        ":ml_drift_custom_op_registry",
+        "//litert/cc:litert_environment",
+        "//litert/cc:litert_environment_options",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+        "@ml_drift//ml_drift/common:op_api",
+        "@ml_drift//ml_drift/common:tensor_handle",
+    ],
+)
+
+cc_library(
     name = "delegate_options",
     hdrs = ["delegate_options.h"],
     deps = [
