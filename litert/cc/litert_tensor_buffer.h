@@ -15,6 +15,7 @@
 #ifndef ODML_LITERT_LITERT_CC_LITERT_TENSOR_BUFFER_H_
 #define ODML_LITERT_LITERT_CC_LITERT_TENSOR_BUFFER_H_
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 #include <string>
@@ -803,6 +804,83 @@ class TensorBuffer : public internal::BaseHandle<LiteRtTensorBuffer> {
     auto unlock = internal::MakeCleanup([this] { Unlock(); });
     LITERT_ASSIGN_OR_RETURN(size_t size, PackedSize());
     std::memset(host_mem_addr, 0, size);
+    return {};
+  }
+
+  /// @brief Copies data from `src` into this tensor buffer.
+  ///
+  /// Performs a direct device-to-device copy when `src` has the same buffer
+  /// type and the backend supports it; otherwise falls back to a synchronous
+  /// host-staged copy via `Lock()` and `Unlock()` for unstrided tensors with
+  /// matching `RankedTensorType`.
+  Expected<void> CopyFrom(const TensorBuffer& src) {
+    if (Get() == nullptr || src.Get() == nullptr) {
+      return Unexpected(Status::kErrorInvalidArgument,
+                        "Cannot copy null TensorBuffer");
+    }
+    if (Get() == src.Get()) {
+      return {};
+    }
+    LiteRtStatus status = kLiteRtStatusErrorUnsupported;
+    if (env_.runtime->UsesSameRuntime(*src.env_.runtime)) {
+      status = env_.runtime->CopyTensorBuffer(Get(), src.Get());
+    }
+    if (status == kLiteRtStatusOk) {
+      return {};
+    }
+    if (status != kLiteRtStatusErrorUnsupported) {
+      return Unexpected(status, "Failed to copy tensor buffer");
+    }
+
+    // Fall back to synchronous host-staged copy for unstrided buffers.
+    LITERT_ASSIGN_OR_RETURN(RankedTensorType dst_type, TensorType());
+    LITERT_ASSIGN_OR_RETURN(RankedTensorType src_type, src.TensorType());
+    const auto dst_dims = dst_type.Layout().Dimensions();
+    const auto src_dims = src_type.Layout().Dimensions();
+    if (dst_type.ElementType() != src_type.ElementType() ||
+        dst_dims.size() != src_dims.size() ||
+        !std::equal(dst_dims.begin(), dst_dims.end(), src_dims.begin())) {
+      return Unexpected(
+          Status::kErrorInvalidArgument,
+          "Cannot copy TensorBuffer with mismatched tensor types");
+    }
+    if (dst_type.Layout().HasStrides() || src_type.Layout().HasStrides()) {
+      return Unexpected(
+          Status::kErrorUnsupported,
+          "Host-staged CopyFrom fallback does not support strided layouts");
+    }
+    LITERT_ASSIGN_OR_RETURN(size_t size, PackedSize());
+    LITERT_ASSIGN_OR_RETURN(size_t src_size, src.PackedSize());
+    if (size != src_size) {
+      return Unexpected(
+          Status::kErrorInvalidArgument,
+          "Cannot copy TensorBuffer with mismatched packed sizes");
+    }
+    if (size == 0) {
+      return {};
+    }
+    void* src_addr = nullptr;
+    LITERT_RETURN_IF_ERROR(src.env_.runtime->LockTensorBuffer(
+        src.Get(), &src_addr, ToLiteRtLockMode(LockMode::kRead)));
+    bool src_locked = true;
+    auto unlock_src = internal::MakeCleanup([&src, &src_locked] {
+      if (src_locked) {
+        src.env_.runtime->UnlockTensorBuffer(src.Get());
+      }
+    });
+    LITERT_ASSIGN_OR_RETURN(void* dst_addr, Lock(LockMode::kWrite));
+    if (dst_addr != src_addr) {
+      std::memmove(dst_addr, src_addr, size);
+    }
+    Expected<void> dst_unlock = Unlock();
+    src_locked = false;
+    LiteRtStatus src_unlock = src.env_.runtime->UnlockTensorBuffer(src.Get());
+    if (!dst_unlock.HasValue()) {
+      return dst_unlock;
+    }
+    if (src_unlock != kLiteRtStatusOk) {
+      return Unexpected(src_unlock, "Failed to unlock source tensor buffer");
+    }
     return {};
   }
 

@@ -35,6 +35,8 @@ struct CustomTensorBufferHandlers {
   // Optional function to import an existing buffer.
   // TODO(b/446717438): Merge this with the create function.
   ::ImportCustomTensorBuffer import_func;
+  // Optional function to copy between two buffers of the same type on device.
+  ::CopyCustomTensorBuffer copy_func = nullptr;
 
   // The tag of the environment option that holds the GPU device.
   LiteRtEnvOptionTag device_tag;

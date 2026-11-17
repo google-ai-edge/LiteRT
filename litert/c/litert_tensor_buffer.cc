@@ -651,6 +651,15 @@ LiteRtStatus LiteRtClearTensorBuffer(LiteRtTensorBuffer tensor_buffer) {
   return kLiteRtStatusOk;
 }
 
+LiteRtStatus LiteRtCopyTensorBuffer(LiteRtTensorBuffer dst,
+                                    LiteRtTensorBuffer src) {
+  if (!dst || !src) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  LITERT_RETURN_IF_ERROR(dst->CopyFrom(*src));
+  return kLiteRtStatusOk;
+}
+
 void LiteRtDestroyTensorBuffer(LiteRtTensorBuffer tensor_buffer) {
   LITERT_PERFETTO_TRACE_EVENT("LiteRT TensorBuffer Destruction");
   if (!tensor_buffer) {
