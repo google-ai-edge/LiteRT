@@ -62,7 +62,7 @@ limitations under the License.
 #include "tflite/converter/export/tensor_names.h"
 #include "tflite/converter/export/types.h"
 #include "tflite/converter/export/vhlo_operators.h"
-#include "tflite/converter/flatbuffer_operator.h"
+#include "tflite/converter/flatbuffer_operator_writers.h"
 #include "tflite/converter/ir/tfl_ops.h"
 #include "tflite/converter/schema/mutable/schema_generated.h"
 #include "tflite/converter/schema/schema_conversion_utils.h"

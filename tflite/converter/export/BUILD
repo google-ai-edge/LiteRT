@@ -34,7 +34,7 @@ cc_library(
         ":tensor_names",
         ":types",
         ":vhlo_operators",
-        "//tflite/converter:flatbuffer_tflite_operator_lib",
+        "//tflite/converter:flatbuffer_tflite_operator_writers",
         "//tflite/converter:lite_version",
         "//tflite/converter:tensorflow_lite_ops",
         "//tflite/converter/core:macros",
