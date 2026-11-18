@@ -43,11 +43,11 @@ limitations under the License.
 #include "tflite/converter/ir/tfl_ops_dialect.h.inc"
 #include "tflite/converter/ir/tfl_ops_enums.h.inc"
 #include "tflite/converter/ir/tfl_traits.h"
+#include "tflite/converter/ir/tfl_types.h"  // IWYU pragma: export
 #include "tflite/converter/quantization/common/quantization_lib/quantization_utils.h"  // IWYU pragma: keep
 #include "tflite/converter/quantization/ir/QuantOps.h"
 #include "tflite/converter/schema/schema_generated.h"
 #include "tflite/converter/utils/utils.h"
-#include "tensorflow/compiler/mlir/tensorflow/ir/tf_types.h"
 #define GET_ATTRDEF_CLASSES
 #include "tflite/converter/ir/tfl_ops_attrdefs.h.inc"
 
