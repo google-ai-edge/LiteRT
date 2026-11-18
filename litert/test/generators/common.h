@@ -281,7 +281,15 @@ using FbOpTypes =
         std::bool_constant<OpCode == kLiteRtOpCodeTflPad>,
             FbOpTraits<tflite::PadOptionsT,
                        tflite::BuiltinOperator_PAD,
-                       tflite::BuiltinOptions_PadOptions>
+                       tflite::BuiltinOptions_PadOptions>,
+        std::bool_constant<OpCode == kLiteRtOpCodeTflAddN>,
+            FbOpTraitsNoOptions<tflite::BuiltinOperator_ADD_N>,
+        std::bool_constant<OpCode == kLiteRtOpCodeTflArgMin>,
+            FbOpTraits<tflite::ArgMinOptionsT,
+                       tflite::BuiltinOperator_ARG_MIN,
+                       tflite::BuiltinOptions_ArgMinOptions>,
+        std::bool_constant<OpCode == kLiteRtOpCodeTflBroadcastTo>,
+            FbOpTraitsNoOptions<tflite::BuiltinOperator_BROADCAST_TO>
     >;
 // clang-format on
 static_assert(FbOpTypes<kLiteRtOpCodeTflAdd>::kHasOptions);
