@@ -65,7 +65,6 @@ cc_library(
         "@org_tensorflow//tensorflow/core:framework",
         "@org_tensorflow//tensorflow/core:lib",
         "@org_tensorflow//tensorflow/core:protos_all_cc",
-        "@xla//xla/mlir_hlo:hlo_dialect_registration",
     ],
 )
 
