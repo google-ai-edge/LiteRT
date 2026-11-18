@@ -1918,6 +1918,7 @@ cc_library(
         ":flatbuffer_tflite_operator_writers",
         ":shape_and_size_utils",
         ":tensorflow_lite_ops",
+        ":tf_convert_type",
         "//tflite/converter/core/c:tflite_common",
         "//tflite/converter/schema:schema_fbs_with_mutable",
         "@com_google_absl//absl/status",
@@ -1973,6 +1974,7 @@ cc_library(
         ":stateful_ops_utils",
         ":string_utils",
         ":tensorflow_lite",
+        ":tensorflow_lite_ops",
         ":tf_convert_type",
         "//tflite/converter/core:macros",
         "//tflite/converter/core/c:tflite_common",
@@ -2094,7 +2096,21 @@ cc_library(
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Support",
-        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:tensorflow_types",
+    ],
+)
+
+tf_cc_test(
+    name = "convert_type_test",
+    srcs = ["utils/convert_type_test.cc"],
+    deps = [
+        ":convert_type",
+        ":tensorflow_lite_ops",
+        ":tf_convert_type",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//mlir:IR",
+        "//tflite/converter/schema:schema_fbs",
+        # Only to check the tf_type conversions.
+        "@org_tensorflow//tensorflow/core/ir/types:Dialect",
     ],
 )
 
@@ -2107,10 +2123,13 @@ cc_library(
         "utils/tf_convert_type.h",
     ],
     deps = [
+        ":convert_type",
         "//tflite/converter/schema:schema_fbs",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@llvm-project//mlir:IR",
+        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:tensorflow_types",
         "@org_tensorflow//tensorflow/core:protos_all_cc",
     ],
 )
