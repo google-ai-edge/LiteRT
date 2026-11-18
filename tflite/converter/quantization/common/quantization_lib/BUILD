@@ -99,6 +99,7 @@ tf_cc_test(
     srcs = ["quantization_driver_test.cc"],
     deps = [
         ":quantization_lib",
+        ":tfl_quantization_driver",
         "//tflite/converter/quantization/common:test_base",
         "//tflite/converter/quantization/ir:QuantOps",
         "@com_google_absl//absl/strings:string_view",
