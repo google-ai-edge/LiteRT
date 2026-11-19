@@ -13,7 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
-load("@org_tensorflow//tensorflow:tensorflow.bzl", "tf_cc_test")
+load("@org_tensorflow//tensorflow:tensorflow.bzl", "check_deps", "tf_cc_test")
 load("@org_tensorflow//tensorflow:tensorflow.default.bzl", "tf_python_pybind_extension")
 load("@org_tensorflow//tensorflow/core/platform:rules_cc.bzl", "cc_library")
 load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
@@ -214,6 +214,38 @@ cc_library(
         "@stablehlo//:stablehlo_ops",
         "@stablehlo//:vhlo_ops",
     ],
+)
+
+# The StableHLO -> TFLite (use_v2) converter must not pull in TensorFlow (the TF
+# dialect and core libraries, the TF quantizer, MHLO, TSL file I/O). check_deps
+# only matches the exact labels listed below.
+check_deps(
+    name = "mlir_bytecode_to_tflite_check_deps",
+    disallowed_deps = [
+        "@org_tensorflow//tensorflow/compiler/mlir/quantization/common:uniform_quantized_types",
+        "@org_tensorflow//tensorflow/compiler/mlir/quantization/common/ir:QuantOps",
+        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow",
+        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:convert_tensor",
+        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:dynamic_shape_utils",
+        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:error_util",
+        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:mangling_util",
+        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:tensorflow_attributes",
+        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:tensorflow_ops_td_files",
+        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:tensorflow_types",
+        "@org_tensorflow//tensorflow/compiler/mlir/tools/optimize:quantization_utils",
+        "@xla//xla/mlir_hlo",
+        "@xla//xla/mlir_hlo:mhlo_passes",
+        "@xla//xla/mlir_hlo:stablehlo_extension_passes",
+        "@xla//xla/tsl/lib/io:buffered_file",
+        "@xla//xla/tsl/platform:env",
+        "@xla//xla/tsl/platform:errors",
+        "@org_tensorflow//tensorflow/core:framework",
+        "@org_tensorflow//tensorflow/core:framework_lite",
+        "@org_tensorflow//tensorflow/core:lib",
+        "@org_tensorflow//tensorflow/core:protos_all_cc",
+        "@org_tensorflow//tensorflow/core/ir/types:Dialect",
+    ],
+    deps = [":mlir_bytecode_to_tflite"],
 )
 
 cc_library(
