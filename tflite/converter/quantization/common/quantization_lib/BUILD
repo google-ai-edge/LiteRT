@@ -79,6 +79,7 @@ cc_library(
         ":quantization_interfaces_inc_gen",
         "//tflite/converter/quantization/ir:QuantOps",
         "//tflite/converter/quantization/lite/toco_legacy:portable_tensor_utils",
+        "//tflite/converter/tools/optimize:quantization_utils",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/memory",
@@ -89,7 +90,6 @@ cc_library(
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:QuantOps",
         "@llvm-project//mlir:Support",
-        "@org_tensorflow//tensorflow/compiler/mlir/tools/optimize:quantization_utils",
     ],
 )
 
