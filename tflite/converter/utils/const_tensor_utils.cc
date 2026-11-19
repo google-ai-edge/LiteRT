@@ -47,9 +47,10 @@ limitations under the License.
 #include "tflite/converter/schema/schema_generated.h"
 #include "tflite/converter/utils/convert_type.h"
 #include "tflite/converter/utils/low_bit_utils.h"
+#include "tflite/converter/utils/shape_and_size_utils.h"
 #include "tflite/converter/utils/string_utils.h"
+#include "tflite/converter/utils/tf_convert_type.h"
 #include "tensorflow/compiler/mlir/tensorflow/ir/tf_types.h"
-#include "tensorflow/compiler/mlir/tensorflow/utils/dynamic_shape_utils.h"
 #include "tensorflow/core/framework/tensor.pb.h"
 #include "tensorflow/core/framework/tensor_shape.pb.h"
 #include "tsl/platform/statusor.h"
@@ -143,7 +144,8 @@ StatusOr<QuantizedType> GetQuantizedType(const TensorT& tensor, Builder builder,
   }
 
   if (!storage_type) {
-    const mlir::Type raw_elem_type = ConvertElementType(tensor.type, builder);
+    const mlir::Type raw_elem_type =
+        ConvertElementTypeToTfType(tensor.type, builder);
     if (!mlir::isa<mlir::IntegerType>(raw_elem_type)) {
       return absl::InvalidArgumentError(
           "Quantized tensors must be stored as integers");
@@ -194,7 +196,7 @@ StatusOr<QuantizedType> GetCalibratedQuantizedType(const TensorT& tensor,
   if (tensor.quantization == nullptr) {
     return absl::InvalidArgumentError("The tensor is not quantized.");
   }
-  mlir::Type raw_elem_type = ConvertElementType(tensor.type, builder);
+  mlir::Type raw_elem_type = ConvertElementTypeToTfType(tensor.type, builder);
   float min = tensor.quantization->min[0];
   float max = tensor.quantization->max[0];
   return mlir::quant::CalibratedQuantizedType::get(raw_elem_type, min, max);
@@ -203,7 +205,7 @@ StatusOr<QuantizedType> GetCalibratedQuantizedType(const TensorT& tensor,
 StatusOr<mlir::TensorType> GetTensorType(const TensorT& tensor, Builder builder,
                                          bool is_constant, bool is_intermediate,
                                          bool get_storage) {
-  mlir::Type elem_type = ConvertElementType(tensor.type, builder);
+  mlir::Type elem_type = ConvertElementTypeToTfType(tensor.type, builder);
   if (tensor.type == tflite::TensorType_VARIANT) {
     llvm::SmallVector<mlir::TensorType> tensor_types;
     if (tensor.variant_tensors.size() > 1) {
@@ -212,12 +214,12 @@ StatusOr<mlir::TensorType> GetTensorType(const TensorT& tensor, Builder builder,
     }
     for (const auto& nested_tensor : tensor.variant_tensors) {
       mlir::Type nested_elem_type =
-          ConvertElementType(nested_tensor->type, builder);
+          ConvertElementTypeToTfType(nested_tensor->type, builder);
       if (nested_tensor->has_rank) {
         llvm::SmallVector<int64_t> shape(nested_tensor->shape.begin(),
                                          nested_tensor->shape.end());
         tensor_types.push_back(
-            tensorflow::GetTypeFromTFTensorShape(shape, nested_elem_type));
+            mlir::TFL::GetTypeFromTFLiteShape(shape, nested_elem_type));
       } else {
         tensor_types.push_back(UnrankedTensorType::get(nested_elem_type));
       }
@@ -247,13 +249,13 @@ StatusOr<mlir::TensorType> GetTensorType(const TensorT& tensor, Builder builder,
   if (!tensor.shape_signature.empty()) {
     llvm::SmallVector<int64_t, 4> shape(tensor.shape_signature.begin(),
                                         tensor.shape_signature.end());
-    return tensorflow::GetTypeFromTFTensorShape(shape, elem_type);
+    return mlir::TFL::GetTypeFromTFLiteShape(shape, elem_type);
   }
 
   if (!tensor.shape.empty()) {
     llvm::SmallVector<int64_t, 4> shape(tensor.shape.begin(),
                                         tensor.shape.end());
-    return tensorflow::GetTypeFromTFTensorShape(shape, elem_type);
+    return mlir::TFL::GetTypeFromTFLiteShape(shape, elem_type);
   }
 
   return UnrankedTensorType::get(elem_type);
@@ -346,7 +348,7 @@ mlir::ElementsAttr GetSplat(RankedTensorType type, int unique_index,
         type, builder.getFloatAttr(element_ty, unique_index));
 
   if (auto qtype = mlir::dyn_cast<QuantizedType>(element_ty)) {
-    mlir::RankedTensorType new_type = tensorflow::GetTypeFromTFTensorShape(
+    mlir::RankedTensorType new_type = mlir::TFL::GetTypeFromTFLiteShape(
         type.getShape(), qtype.getStorageType());
     return DenseElementsAttr::get(
         new_type, builder.getIntegerAttr(qtype.getStorageType(), unique_index));
@@ -367,8 +369,8 @@ StatusOr<mlir::ElementsAttr> ConvertIntBuffer(
                  mlir::dyn_cast<mlir::quant::QuantizedType>(elem_type)) {
     bit_width = qtype.getStorageTypeIntegralWidth();
     is_signed = qtype.isSigned();
-    shaped_type = tensorflow::GetTypeFromTFTensorShape(shaped_type.getShape(),
-                                                       qtype.getStorageType());
+    shaped_type = mlir::TFL::GetTypeFromTFLiteShape(shaped_type.getShape(),
+                                                    qtype.getStorageType());
   } else {
     return absl::InvalidArgumentError("unsupported integer constant type");
   }
@@ -437,7 +439,7 @@ StatusOr<mlir::ElementsAttr> ConvertIntBuffer(
     auto ety = mlir::IntegerType::get(shaped_type.getContext(),
                                       values[0].getBitWidth(), sign);
     shaped_type =
-        tensorflow::GetTypeFromTFTensorShape(shaped_type.getShape(), ety);
+        mlir::TFL::GetTypeFromTFLiteShape(shaped_type.getShape(), ety);
   }
 
   return mlir::ElementsAttr(DenseElementsAttr::get(shaped_type, values));
