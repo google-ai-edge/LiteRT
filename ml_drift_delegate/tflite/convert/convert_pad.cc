@@ -94,18 +94,30 @@ void ConvertPad(
     }
   }
 
-  if (paddings.shape.h == 4 && paddings.shape.w == 2) {
-    // 4x2 tensor with paddings.
-    attr.prepended = ::ml_drift::BHWC(paddings.data[0], paddings.data[2],
-                                      paddings.data[4], paddings.data[6]);
-    attr.appended = ::ml_drift::BHWC(paddings.data[1], paddings.data[3],
-                                     paddings.data[5], paddings.data[7]);
-  } else if (paddings.shape.h == 3 && paddings.shape.w == 2) {
-    // 3x2 tensor with paddings.
-    attr.prepended = ::ml_drift::BHWC(1, paddings.data[0], paddings.data[2],
-                                      paddings.data[4]);
-    attr.appended = ::ml_drift::BHWC(1, paddings.data[1], paddings.data[3],
-                                     paddings.data[5]);
+  if (paddings.shape.w == 2) {
+    if (paddings.shape.h == 4) {
+      // 4x2 tensor matching ExtractTensorShape: [B, H, W, C].
+      attr.prepended = ::ml_drift::BHWC(paddings.data[0], paddings.data[2],
+                                        paddings.data[4], paddings.data[6]);
+      attr.appended = ::ml_drift::BHWC(paddings.data[1], paddings.data[3],
+                                       paddings.data[5], paddings.data[7]);
+    } else if (paddings.shape.h == 3) {
+      // 3x2 tensor matching ExtractTensorShape: [B, W, C] -> (B, 1, W, C).
+      attr.prepended = ::ml_drift::BHWC(paddings.data[0], 0, paddings.data[2],
+                                        paddings.data[4]);
+      attr.appended = ::ml_drift::BHWC(paddings.data[1], 0, paddings.data[3],
+                                       paddings.data[5]);
+    } else if (paddings.shape.h == 2) {
+      // 2x2 tensor matching ExtractTensorShape: [B, C] -> (B, 1, 1, C).
+      attr.prepended =
+          ::ml_drift::BHWC(paddings.data[0], 0, 0, paddings.data[2]);
+      attr.appended =
+          ::ml_drift::BHWC(paddings.data[1], 0, 0, paddings.data[3]);
+    } else if (paddings.shape.h == 1) {
+      // 1x2 tensor matching ExtractTensorShape: [B] -> (B, 1, 1, 1).
+      attr.prepended = ::ml_drift::BHWC(paddings.data[0], 0, 0, 0);
+      attr.appended = ::ml_drift::BHWC(paddings.data[1], 0, 0, 0);
+    }
   }
   pad_op->attr = std::move(attr);
 }
