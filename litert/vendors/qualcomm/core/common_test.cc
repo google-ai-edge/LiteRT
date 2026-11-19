@@ -593,5 +593,12 @@ TEST(QnnOptionTest, DspSkelDir) {
   EXPECT_EQ(options.GetDspSkelDir(), "/path/to/dsp/skel");
 }
 
+TEST(QnnOptionTest, GraphNameBase) {
+  Options options;
+  EXPECT_EQ(options.GetGraphNameBase(), "");
+  options.SetGraphNameBase("my_model");
+  EXPECT_EQ(options.GetGraphNameBase(), "my_model");
+}
+
 }  // namespace
 }  // namespace qnn
