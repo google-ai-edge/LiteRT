@@ -704,7 +704,7 @@ TEST(MoeExpertsKernelTest,
                                      "moe_scale_with_batch_ids_from_packed"));
   }
 
-  // 4. Int4 blockwise SwiGLU (activation = silu) decode and prefill.
+  // 4. Int4 blockwise SwiGLU (activation = silu, no softcap) decode & prefill.
   for (int seq_len : {1, 8}) {
     ::ml_drift::GpuModel gpu_model;
     BuildAndVerifyMoeGpuModel(
@@ -712,6 +712,16 @@ TEST(MoeExpertsKernelTest,
         /*model_dim=*/16, /*hidden_dim=*/32,
         ir::MoeExpertsAttributes::WeightType::kInt4, /*num_blocks=*/2,
         &gpu_model, gpu_info, ir::MoeExpertsAttributes::Activation::kSilu);
+    // Gate activation and multiply must link into the projection epilogues
+    // (no standalone activation node).
+    bool saw_linked_gate_act = false;
+    for (const auto& gpu_node : gpu_model.nodes) {
+      EXPECT_NE(gpu_node.name, "moe_gate_activation");
+      if (absl::StrContains(gpu_node.name, "moe_gate_activation")) {
+        saw_linked_gate_act = true;
+      }
+    }
+    EXPECT_TRUE(saw_linked_gate_act);
     if (seq_len == 1) {
       EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "moe_scale_with_batch_ids"));
       EXPECT_FALSE(HasNodeWithSubstring(
@@ -720,6 +730,7 @@ TEST(MoeExpertsKernelTest,
       EXPECT_TRUE(HasNodeWithSubstring(gpu_model,
                                        "moe_scale_with_batch_ids_from_packed"));
     }
+    EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "transpose"));
   }
 }
 
@@ -733,6 +744,25 @@ TEST(MoeExpertsKernelTest, SoftcappedSwiGLUBuildsAndAssemblesGpuModel) {
         ir::MoeExpertsAttributes::WeightType::kInt4, /*num_blocks=*/2,
         &gpu_model, gpu_info, ir::MoeExpertsAttributes::Activation::kSilu,
         /*gate_softcap=*/4.0f, /*up_softcap=*/25.0f);
+    bool saw_linked_gate_act = false;
+    bool saw_linked_up_mul = false;
+    for (const auto& gpu_node : gpu_model.nodes) {
+      // Neither op should remain standalone after MergeNodes/LinkNodes.
+      EXPECT_NE(gpu_node.name, "moe_gate_activation");
+      EXPECT_NE(gpu_node.name, "moe_up_mul");
+      if (absl::StrContains(gpu_node.name, "moe_gate_activation")) {
+        saw_linked_gate_act = true;
+        ASSERT_NE(gpu_node.gpu_operation, nullptr);
+        EXPECT_TRUE(absl::StrContains(gpu_node.gpu_operation->code_, "g_tanh"));
+      }
+      if (absl::StrContains(gpu_node.name, "moe_up_mul")) {
+        saw_linked_up_mul = true;
+        ASSERT_NE(gpu_node.gpu_operation, nullptr);
+        EXPECT_TRUE(absl::StrContains(gpu_node.gpu_operation->code_, "u_tanh"));
+      }
+    }
+    EXPECT_TRUE(saw_linked_gate_act);
+    EXPECT_TRUE(saw_linked_up_mul);
     if (seq_len == 1) {
       EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "moe_scale_with_batch_ids"));
       EXPECT_FALSE(HasNodeWithSubstring(
