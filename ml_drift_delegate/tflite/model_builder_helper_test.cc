@@ -18,13 +18,17 @@
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
+#include <memory>
+#include <utility>
 #include <vector>
 
 #include "testing/base/public/gmock.h"
 #include "testing/base/public/gunit.h"
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "ml_drift/common/shape.h"  // from @ml_drift
+#include "tflite/builtin_ops.h"
 #include "tflite/core/c/common.h"
 #include "tflite/testing/matchers.h"
 
@@ -719,6 +723,190 @@ TEST(ModelBuilderHelperTest, BlockwiseV2WeightsInfoValidationErrors) {
     BlockwiseV2WeightsInfo info;
     EXPECT_THAT(GetBlockwiseV2WeightsInfo(w, params, &info),
                 StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+}
+
+struct MiniGraphFixture {
+  struct NodeEntry {
+    TfLiteNode node = {};
+    TfLiteRegistration reg = {};
+    TfLiteIntArray* inputs = nullptr;
+    TfLiteIntArray* outputs = nullptr;
+  };
+  struct QuantOwner {
+    TfLiteAffineQuantization quant = {};
+    TfLiteFloatArray* scale = nullptr;
+    TfLiteIntArray* zp = nullptr;
+  };
+
+  std::vector<TfLiteTensor> tensors;
+  std::vector<NodeEntry> nodes;
+  std::vector<std::unique_ptr<QuantOwner>> quants;
+  TfLiteContext context = {};
+
+  ~MiniGraphFixture() {
+    for (auto& entry : nodes) {
+      TfLiteIntArrayFree(entry.inputs);
+      TfLiteIntArrayFree(entry.outputs);
+    }
+    for (auto& q : quants) {
+      TfLiteFloatArrayFree(q->scale);
+      TfLiteIntArrayFree(q->zp);
+    }
+  }
+
+  int AddTensor(TfLiteType type, TfLiteAllocationType alloc = kTfLiteArenaRw,
+                float scale = 0.0f, int zero_point = 0,
+                bool is_variable = false) {
+    TfLiteTensor t = {};
+    t.type = type;
+    t.allocation_type = alloc;
+    t.is_variable = is_variable;
+    if (scale > 0.0f) {
+      auto owner = std::make_unique<QuantOwner>();
+      owner->scale = TfLiteFloatArrayCreate(1);
+      owner->scale->data[0] = scale;
+      owner->zp = TfLiteIntArrayCreate(1);
+      owner->zp->data[0] = zero_point;
+      owner->quant.scale = owner->scale;
+      owner->quant.zero_point = owner->zp;
+      t.quantization = {kTfLiteAffineQuantization, &owner->quant};
+      quants.push_back(std::move(owner));
+    }
+    tensors.push_back(t);
+    return static_cast<int>(tensors.size()) - 1;
+  }
+
+  int AddNode(int32_t builtin_code, std::initializer_list<int> in_ids,
+              std::initializer_list<int> out_ids) {
+    NodeEntry entry;
+    entry.reg.builtin_code = builtin_code;
+    entry.inputs = TfLiteIntArrayCreate(in_ids.size());
+    int idx = 0;
+    for (int id : in_ids) entry.inputs->data[idx++] = id;
+    entry.outputs = TfLiteIntArrayCreate(out_ids.size());
+    idx = 0;
+    for (int id : out_ids) entry.outputs->data[idx++] = id;
+    entry.node.inputs = entry.inputs;
+    entry.node.outputs = entry.outputs;
+    nodes.push_back(entry);
+    return static_cast<int>(nodes.size()) - 1;
+  }
+
+  absl::flat_hash_set<int> RunFind(
+      std::initializer_list<int> graph_inputs,
+      std::initializer_list<int> graph_outputs,
+      const absl::flat_hash_set<int>& shared_tensor_ids = {}) {
+    context.tensors = tensors.data();
+    context.tensors_size = tensors.size();
+    context.impl_ = this;
+    context.GetNodeAndRegistration = [](TfLiteContext* ctx, int node_index,
+                                        TfLiteNode** node,
+                                        TfLiteRegistration** reg) {
+      auto* self = static_cast<MiniGraphFixture*>(ctx->impl_);
+      *node = &self->nodes[node_index].node;
+      *reg = &self->nodes[node_index].reg;
+      return kTfLiteOk;
+    };
+    TfLiteIntArray* replace = TfLiteIntArrayCreate(nodes.size());
+    for (size_t i = 0; i < nodes.size(); ++i) {
+      replace->data[i] = static_cast<int>(i);
+    }
+    TfLiteDelegateParams params = {};
+    params.nodes_to_replace = replace;
+    std::vector<int> ins(graph_inputs);
+    std::vector<int> outs(graph_outputs);
+    absl::flat_hash_set<int> result = FindFp16QuantizedTensorIds(
+        context, params, ins, outs,
+        [&](int id) { return shared_tensor_ids.contains(id); });
+    TfLiteIntArrayFree(replace);
+    return result;
+  }
+};
+
+TEST(ModelBuilderHelperTest, FindFp16QuantizedTensorIdsPropagatesInFp16Region) {
+  using ::testing::UnorderedElementsAre;
+
+  MiniGraphFixture g;
+  const int f16_in = g.AddTensor(kTfLiteFloat16);
+  const int q_in = g.AddTensor(kTfLiteInt8, kTfLiteArenaRw, /*scale=*/0.05f);
+  const int w_const = g.AddTensor(kTfLiteInt4, kTfLiteMmapRo, /*scale=*/0.02f);
+  const int w_external =
+      g.AddTensor(kTfLiteInt4, kTfLiteArenaRw, /*scale=*/0.02f);
+  const int q_fc = g.AddTensor(kTfLiteInt8, kTfLiteArenaRw, /*scale=*/0.04f);
+  const int q_fc2 = g.AddTensor(kTfLiteInt8, kTfLiteArenaRw, /*scale=*/0.04f);
+  const int q_reshaped =
+      g.AddTensor(kTfLiteInt8, kTfLiteArenaRw, /*scale=*/0.04f);
+  const int f16_out = g.AddTensor(kTfLiteFloat16);
+
+  g.AddNode(kTfLiteBuiltinQuantize, {f16_in}, {q_in});
+  g.AddNode(kTfLiteBuiltinFullyConnected, {q_in, w_const}, {q_fc});
+  g.AddNode(kTfLiteBuiltinFullyConnected, {q_fc, w_external}, {q_fc2});
+  g.AddNode(kTfLiteBuiltinReshape, {q_fc2}, {q_reshaped});
+  g.AddNode(kTfLiteBuiltinDequantize, {q_reshaped}, {f16_out});
+
+  EXPECT_THAT(
+      g.RunFind({f16_in}, {f16_out}, /*shared_tensor_ids=*/{w_external}),
+      UnorderedElementsAre(q_in, q_fc, q_fc2, q_reshaped));
+}
+
+TEST(ModelBuilderHelperTest, FindFp16QuantizedTensorIdsRespectsSafetyGuards) {
+  using ::testing::IsEmpty;
+  using ::testing::UnorderedElementsAre;
+
+  // Pure FP32 boundaries stay FP32.
+  {
+    MiniGraphFixture g;
+    const int f32_in = g.AddTensor(kTfLiteFloat32);
+    const int q_mid = g.AddTensor(kTfLiteInt8, kTfLiteArenaRw, /*scale=*/0.05f);
+    const int f32_out = g.AddTensor(kTfLiteFloat32);
+    g.AddNode(kTfLiteBuiltinQuantize, {f32_in}, {q_mid});
+    g.AddNode(kTfLiteBuiltinDequantize, {q_mid}, {f32_out});
+    EXPECT_THAT(g.RunFind({f32_in}, {f32_out}), IsEmpty());
+  }
+
+  // Scale below ML Drift's FP16 QDQ scale floor (0.000062f) poisons the whole
+  // connected component to FP32.
+  {
+    MiniGraphFixture g;
+    const int f16_in = g.AddTensor(kTfLiteFloat16);
+    const int q_ok = g.AddTensor(kTfLiteInt8, kTfLiteArenaRw, /*scale=*/0.05f);
+    const int q_tiny =
+        g.AddTensor(kTfLiteInt8, kTfLiteArenaRw, /*scale=*/0.0000615f);
+    const int f16_out = g.AddTensor(kTfLiteFloat16);
+    g.AddNode(kTfLiteBuiltinQuantize, {f16_in}, {q_ok});
+    g.AddNode(kTfLiteBuiltinReshape, {q_ok}, {q_tiny});
+    g.AddNode(kTfLiteBuiltinDequantize, {q_tiny}, {f16_out});
+    EXPECT_THAT(g.RunFind({f16_in}, {f16_out}), IsEmpty());
+  }
+
+  // Variable quantized tensors stay FP32.
+  {
+    MiniGraphFixture g;
+    const int f16_in = g.AddTensor(kTfLiteFloat16);
+    const int q_var = g.AddTensor(kTfLiteInt8, kTfLiteArenaRw, /*scale=*/0.05f,
+                                  /*zero_point=*/0, /*is_variable=*/true);
+    const int f16_out = g.AddTensor(kTfLiteFloat16);
+    g.AddNode(kTfLiteBuiltinQuantize, {f16_in}, {q_var});
+    g.AddNode(kTfLiteBuiltinDequantize, {q_var}, {f16_out});
+    EXPECT_THAT(g.RunFind({f16_in}, {f16_out}), IsEmpty());
+  }
+
+  // Graph I/O quantized tensors stay FP32, while StableHLO composites do not
+  // let graph-I/O KV caches poison an FP16-quantized query tensor.
+  {
+    MiniGraphFixture g;
+    const int f16_in = g.AddTensor(kTfLiteFloat16);
+    const int q_query =
+        g.AddTensor(kTfLiteInt8, kTfLiteArenaRw, /*scale=*/0.05f);
+    const int kv_cache_io =
+        g.AddTensor(kTfLiteInt8, kTfLiteArenaRw, /*scale=*/0.05f);
+    const int f16_out = g.AddTensor(kTfLiteFloat16);
+    g.AddNode(kTfLiteBuiltinQuantize, {f16_in}, {q_query});
+    g.AddNode(kTfLiteBuiltinStablehloComposite, {q_query, kv_cache_io},
+              {f16_out});
+    EXPECT_THAT(g.RunFind({f16_in, kv_cache_io}, {f16_out}),
+                UnorderedElementsAre(q_query));
   }
 }
 

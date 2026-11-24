@@ -15,6 +15,7 @@
 #include "ml_drift_delegate/tflite/model_builder_helper.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -23,6 +24,9 @@
 #include <vector>
 
 #include "fp16.h"  // from @FP16
+#include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
+#include "absl/functional/function_ref.h"  // from @com_google_absl
 #include "absl/log/absl_check.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
@@ -30,11 +34,13 @@
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/str_join.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
 #include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
 #include "ml_drift/common/operations.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
 #include "ml_drift/common/tensor.h"  // from @ml_drift
+#include "tflite/builtin_ops.h"
 #include "tflite/c/builtin_op_data.h"
 #include "tflite/c/common.h"
 #include "tflite/context_util.h"
@@ -726,6 +732,217 @@ std::vector<float> ReadBlockwiseV2WeightsParam(
     }
   }
   return values;
+}
+
+namespace {
+
+bool IsAffineQuantized8BitType(TfLiteType type) {
+  return type == kTfLiteInt8 || type == kTfLiteUInt8;
+}
+
+bool IsFp16SafeInternalQuantizedTensor(const TfLiteTensor& tensor) {
+  // Match ML Drift's FP16 QuantizeAndDequantize scale floor (0.000062f > 2^-14)
+  // so FP16 quantization neither triggers scale clamping nor overflows
+  // `1 / scale` (<= 16130 < kMaxFiniteFp16).
+  constexpr float kMinFp16Scale = 0.000062f;
+  constexpr float kMaxFiniteFp16 = 65504.0f;
+
+  if (tflite::IsConstantOrPersistentTensor(&tensor) || tensor.is_variable ||
+      !IsAffineQuantized8BitType(tensor.type) ||
+      tensor.quantization.type != kTfLiteAffineQuantization ||
+      tensor.quantization.params == nullptr) {
+    return false;
+  }
+  const auto* params =
+      static_cast<const TfLiteAffineQuantization*>(tensor.quantization.params);
+  if (params->scale == nullptr || params->scale->size != 1 ||
+      params->zero_point == nullptr || params->zero_point->size < 1) {
+    return false;
+  }
+  const float scale = params->scale->data[0];
+  if (!std::isfinite(scale) || scale < kMinFp16Scale) {
+    return false;
+  }
+  const float zero_point = static_cast<float>(params->zero_point->data[0]);
+  const float qmin = tensor.type == kTfLiteUInt8 ? 0.0f : -128.0f;
+  const float qmax = tensor.type == kTfLiteUInt8 ? 255.0f : 127.0f;
+  const float min_val = scale * (qmin - zero_point);
+  const float max_val = scale * (qmax - zero_point);
+  return std::isfinite(min_val) && std::isfinite(max_val) &&
+         min_val >= -kMaxFiniteFp16 && max_val <= kMaxFiniteFp16;
+}
+
+}  // namespace
+
+absl::flat_hash_set<int> FindFp16QuantizedTensorIds(
+    const TfLiteContext& context, const TfLiteDelegateParams& delegate_params,
+    absl::Span<const int> graph_input_ids,
+    absl::Span<const int> graph_output_ids,
+    absl::FunctionRef<bool(int)> is_shared_tensor) {
+  if (delegate_params.nodes_to_replace == nullptr ||
+      context.tensors == nullptr) {
+    return {};
+  }
+
+  absl::flat_hash_set<int> io_tensor_ids;
+  io_tensor_ids.reserve(graph_input_ids.size() + graph_output_ids.size());
+  io_tensor_ids.insert(graph_input_ids.begin(), graph_input_ids.end());
+  io_tensor_ids.insert(graph_output_ids.begin(), graph_output_ids.end());
+
+  auto is_valid_tensor_id = [&](int id) {
+    return id >= 0 && static_cast<size_t>(id) < context.tensors_size;
+  };
+  auto is_constant_or_shared = [&](int id) {
+    return tflite::IsConstantOrPersistentTensor(&context.tensors[id]) ||
+           is_shared_tensor(id);
+  };
+  auto is_eligible = [&](int id) {
+    return is_valid_tensor_id(id) && !is_constant_or_shared(id) &&
+           !io_tensor_ids.contains(id) &&
+           IsFp16SafeInternalQuantizedTensor(context.tensors[id]);
+  };
+
+  absl::flat_hash_set<int> eligible_tensors;
+  absl::flat_hash_map<int, std::vector<int>> adjacency;
+  absl::flat_hash_set<int> has_fp16_boundary;
+  absl::flat_hash_set<int> has_fp32_boundary;
+
+  // TfLiteContext::GetNodeAndRegistration is a C callback lacking const; it
+  // only reads node metadata.
+  auto* mutable_context = const_cast<TfLiteContext*>(&context);
+  for (int i = 0; i < delegate_params.nodes_to_replace->size; ++i) {
+    TfLiteNode* node = nullptr;
+    TfLiteRegistration* registration = nullptr;
+    if (!GetNodeAndRegistration(mutable_context,
+                                delegate_params.nodes_to_replace->data[i],
+                                &node, &registration)
+             .ok() ||
+        node == nullptr || registration == nullptr) {
+      continue;
+    }
+
+    const int32_t builtin_code = registration->builtin_code;
+    // Composite parsers handle quantized KV caches and float/int8 boundaries
+    // independently, so do not propagate dtype constraints across them.
+    if (builtin_code == kTfLiteBuiltinStablehloComposite) {
+      continue;
+    }
+
+    if (builtin_code == kTfLiteBuiltinQuantize) {
+      if (node->inputs == nullptr || node->inputs->size < 1 ||
+          node->outputs == nullptr || node->outputs->size < 1) {
+        continue;
+      }
+      const int in_id = node->inputs->data[0];
+      const int out_id = node->outputs->data[0];
+      if (!is_valid_tensor_id(in_id) || !is_eligible(out_id)) {
+        continue;
+      }
+      eligible_tensors.insert(out_id);
+      const TfLiteType in_type = context.tensors[in_id].type;
+      if (in_type == kTfLiteFloat16) {
+        has_fp16_boundary.insert(out_id);
+      } else if (is_eligible(in_id)) {
+        eligible_tensors.insert(in_id);
+        adjacency[in_id].push_back(out_id);
+        adjacency[out_id].push_back(in_id);
+      } else {
+        has_fp32_boundary.insert(out_id);
+      }
+      continue;
+    }
+
+    if (builtin_code == kTfLiteBuiltinDequantize) {
+      if (node->inputs == nullptr || node->inputs->size < 1 ||
+          node->outputs == nullptr || node->outputs->size < 1) {
+        continue;
+      }
+      const int in_id = node->inputs->data[0];
+      const int out_id = node->outputs->data[0];
+      if (!is_eligible(in_id) || !is_valid_tensor_id(out_id)) {
+        continue;
+      }
+      eligible_tensors.insert(in_id);
+      if (context.tensors[out_id].type == kTfLiteFloat16) {
+        has_fp16_boundary.insert(in_id);
+      } else {
+        has_fp32_boundary.insert(in_id);
+      }
+      continue;
+    }
+
+    std::vector<int> node_eligible;
+    bool node_has_fp32_or_ineligible_quant = false;
+    auto inspect_tensors = [&](const TfLiteIntArray* tensor_ids) {
+      if (tensor_ids == nullptr) return;
+      for (int j = 0; j < tensor_ids->size; ++j) {
+        const int id = tensor_ids->data[j];
+        if (!is_valid_tensor_id(id) || is_constant_or_shared(id)) continue;
+        if (is_eligible(id)) {
+          eligible_tensors.insert(id);
+          node_eligible.push_back(id);
+          continue;
+        }
+        const TfLiteTensor& tensor = context.tensors[id];
+        if (tensor.type == kTfLiteFloat32 ||
+            (IsAffineQuantized8BitType(tensor.type) &&
+             tensor.quantization.type == kTfLiteAffineQuantization)) {
+          node_has_fp32_or_ineligible_quant = true;
+        }
+      }
+    };
+    inspect_tensors(node->inputs);
+    inspect_tensors(node->outputs);
+
+    if (node_eligible.empty()) {
+      continue;
+    }
+    const int root = node_eligible[0];
+    for (size_t k = 1; k < node_eligible.size(); ++k) {
+      adjacency[root].push_back(node_eligible[k]);
+      adjacency[node_eligible[k]].push_back(root);
+    }
+    if (node_has_fp32_or_ineligible_quant) {
+      has_fp32_boundary.insert(root);
+    }
+  }
+
+  absl::flat_hash_set<int> fp16_tensor_ids;
+  absl::flat_hash_set<int> visited;
+  std::vector<int> stack;
+  std::vector<int> component;
+  for (int start_id : eligible_tensors) {
+    if (!visited.insert(start_id).second) {
+      continue;
+    }
+    stack.clear();
+    component.clear();
+    stack.push_back(start_id);
+    bool component_has_fp16 = false;
+    bool component_has_fp32 = false;
+    while (!stack.empty()) {
+      const int cur = stack.back();
+      stack.pop_back();
+      component.push_back(cur);
+      if (has_fp16_boundary.contains(cur)) {
+        component_has_fp16 = true;
+      }
+      if (has_fp32_boundary.contains(cur)) {
+        component_has_fp32 = true;
+      }
+      if (auto it = adjacency.find(cur); it != adjacency.end()) {
+        for (int neighbor : it->second) {
+          if (visited.insert(neighbor).second) {
+            stack.push_back(neighbor);
+          }
+        }
+      }
+    }
+    if (component_has_fp16 && !component_has_fp32) {
+      fp16_tensor_ids.insert(component.begin(), component.end());
+    }
+  }
+  return fp16_tensor_ids;
 }
 
 }  // namespace litert::ml_drift

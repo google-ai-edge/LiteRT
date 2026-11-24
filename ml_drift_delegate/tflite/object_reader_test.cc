@@ -24,6 +24,7 @@
 #include "testing/base/public/gmock.h"
 #include "testing/base/public/gunit.h"
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "ml_drift/common/data_type.h"  // from @ml_drift
@@ -520,6 +521,68 @@ TEST(TfLiteTensorToTensorTest, Int4QuantizedPerChannel) {
   TfLiteFloatArrayFree(quant_params->scale);
   TfLiteIntArrayFree(quant_params->zero_point);
   free(quant_params);
+}
+
+TEST(ObjectReaderQuantizedDtypeTest, UsesFp16WhenTensorIsInFp16Set) {
+  auto stub = std::make_unique<StubTfLiteContext>(
+      kTfLiteBuiltinAdd, /*op_version=*/3, /*num_inputs=*/2,
+      /*shape=*/std::vector<int>({1, 1, 1, 4}));
+  stub->QuantizeTensor(/*tensor_id=*/0, kTfLiteInt8);
+  stub->QuantizeTensor(/*tensor_id=*/1, kTfLiteInt8);
+
+  struct TensorBank {
+    std::vector<TfLiteTensor> tensors;
+    ~TensorBank() {
+      // Only free dims allocated for appended dequantized tensors (indices >=
+      // initial_count); StubTfLiteContext frees its own tensors.
+      for (size_t i = initial_count; i < tensors.size(); ++i) {
+        TfLiteIntArrayFree(tensors[i].dims);
+      }
+    }
+    size_t initial_count = 0;
+  };
+  TensorBank bank;
+  bank.initial_count = stub->tensors_size;
+  bank.tensors.assign(stub->tensors, stub->tensors + stub->tensors_size);
+
+  TfLiteContext ctx = *static_cast<TfLiteContext*>(stub.get());
+  ctx.impl_ = &bank;
+  ctx.tensors = bank.tensors.data();
+  ctx.tensors_size = bank.tensors.size();
+  ctx.AddTensors = [](TfLiteContext* c, int tensors_to_add,
+                      int* first_new_tensor_index) -> TfLiteStatus {
+    auto* b = static_cast<TensorBank*>(c->impl_);
+    *first_new_tensor_index = static_cast<int>(b->tensors.size());
+    b->tensors.resize(b->tensors.size() + tensors_to_add, TfLiteTensor{});
+    c->tensors = b->tensors.data();
+    c->tensors_size = b->tensors.size();
+    return kTfLiteOk;
+  };
+  ctx.ResizeTensor = [](TfLiteContext*, TfLiteTensor* tensor,
+                        TfLiteIntArray* new_size) -> TfLiteStatus {
+    tensor->dims = new_size;
+    return kTfLiteOk;
+  };
+
+  ::ml_drift::GraphFloat32 graph;
+  absl::flat_hash_map<int, ::ml_drift::Value*> tensor_to_value;
+  absl::flat_hash_map<int, int> quant_conversion_map;
+  const absl::flat_hash_set<int> fp16_ids = {0};
+
+  ObjectReader reader(&graph, &ctx, stub->node(), &tensor_to_value,
+                      &quant_conversion_map,
+                      /*tensor_to_buffer_id_map=*/nullptr,
+                      /*tensor_to_external_buffer_id_map=*/nullptr,
+                      /*shared_tensor_map=*/nullptr, &fp16_ids);
+
+  const ::ml_drift::Value* v0 = reader.ReadValueByTensorIdx(0);
+  const ::ml_drift::Value* v1 = reader.ReadValueByTensorIdx(1);
+  ASSERT_NE(v0, nullptr);
+  ASSERT_NE(v1, nullptr);
+  EXPECT_EQ(v0->tensor.type, ::ml_drift::DataType::kFloat16);
+  EXPECT_EQ(v1->tensor.type, ::ml_drift::DataType::kFloat32);
+  EXPECT_TRUE(v0->quant_params.has_value());
+  EXPECT_TRUE(v1->quant_params.has_value());
 }
 
 }  // namespace
