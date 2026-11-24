@@ -92,6 +92,21 @@ LiteRtStatus LrtQualcommOptionsGetGraphPriority(
     LrtQualcommOptions options,
     LrtQualcommOptionsGraphPriority* graph_priority);
 
+// IR export format (IR backend only). StripQuant exports a float DLC without
+// quantization encodings, e.g. for running on QNN CPU.
+typedef enum LrtQualcommOptionsIrExportFormat {
+  kLiteRtQualcommIrExportFormatDefault = 0,
+  kLiteRtQualcommIrExportFormatStripQuant,
+} LrtQualcommOptionsIrExportFormat;
+
+LiteRtStatus LrtQualcommOptionsSetIrExportFormat(
+    LrtQualcommOptions options,
+    LrtQualcommOptionsIrExportFormat ir_export_format);
+
+LiteRtStatus LrtQualcommOptionsGetIrExportFormat(
+    LrtQualcommOptions options,
+    LrtQualcommOptionsIrExportFormat* ir_export_format);
+
 // profiling
 
 // This option controls the profiling level. A higher level results in a more
