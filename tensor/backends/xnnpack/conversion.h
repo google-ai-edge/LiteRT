@@ -115,6 +115,18 @@ void NotifyXnnWeightsCacheConstantFingerprints(
     xnn_weights_cache_t cache,
     absl::Span<const XnnConstantFingerprint> fingerprints);
 
+// Callback invoked when an `XnnpackGraph` finishes runtime creation and is
+// about to release transient aliased weight buffers (e.g. biased QB4W copies)
+// so the cache implementation can drop stale alias entries.
+using XnnAliasReleaseSink = void (*)(void* cache_context,
+                                     absl::Span<const void* const> aliases);
+
+void RegisterXnnWeightsCacheAliasReleaseSink(xnn_weights_cache_t cache,
+                                             XnnAliasReleaseSink sink);
+void UnregisterXnnWeightsCacheAliasReleaseSink(xnn_weights_cache_t cache);
+void NotifyXnnWeightsCacheReleaseAliases(
+    xnn_weights_cache_t cache, absl::Span<const void* const> aliases);
+
 }  // namespace litert::tensor
 
 #endif  // THIRD_PARTY_ODML_LITERT_TENSOR_BACKENDS_XNNPACK_CONVERSION_H_

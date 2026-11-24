@@ -83,8 +83,9 @@ bool CanLowerBatchMatMulToFullyConnected(const graph::TensorInformation& rhs,
   if (!pcq.ok() || pcq->quantized_dimension != 0) {
     return false;
   }
-  // Int2 values are always channelwise quantized, with their zero points.
-  if (rhs.type == Type::kI2) {
+  // Int2 values are always channelwise quantized with their zero points;
+  // unsigned 4-bit weights use zero_point == 8 (validated in conversion.cc).
+  if (rhs.type == Type::kI2 || rhs.type == Type::kU4) {
     return true;
   }
   // Int8 values with a single scale are quantized per tensor.
@@ -715,12 +716,13 @@ absl::Status OpMixin<FullyConnectedOperation, XnnpackMixinTag>::ToXnnpack(
   bool weights_are_quantized = false;
   if (weights_info.ok() && weights_info->quantization &&
       (weights_info->type == Type::kI8 || weights_info->type == Type::kI4 ||
-       weights_info->type == Type::kI2)) {
+       weights_info->type == Type::kU4 || weights_info->type == Type::kI2)) {
     if (auto pcq =
             weights_info->quantization->As<PerChannelAffineQuantization>();
         pcq.ok()) {
-      weights_are_quantized =
-          weights_info->type == Type::kI2 || pcq->zero_points.IsSymmetric();
+      weights_are_quantized = weights_info->type == Type::kI2 ||
+                              weights_info->type == Type::kU4 ||
+                              pcq->zero_points.IsSymmetric();
     } else {
       weights_are_quantized = true;
     }

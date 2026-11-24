@@ -18,11 +18,17 @@ limitations under the License.
 #include <cstdint>
 #include <vector>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "ynnpack/include/ynnpack.h"  // from @XNNPACK
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/status_matchers.h"  // from @com_google_absl
+#include "absl/synchronization/blocking_counter.h"  // from @com_google_absl
+#include "absl/time/clock.h"  // from @com_google_absl
+#include "absl/time/time.h"  // from @com_google_absl
 #include "tensor/arithmetic.h"
 #include "tensor/backends/ynnpack/arithmetic.h"
+#include "tensor/buffer.h"
 #include "tensor/datatypes.h"
 #include "tensor/runners/common_nnpack/runner_test_suite.h"
 #include "tensor/tensor.h"
@@ -52,6 +58,7 @@ INSTANTIATE_TYPED_TEST_SUITE_P(Ynnpack, NnpackRunnerTest, YnnpackTestTraits);
 
 namespace {
 
+using ::absl_testing::StatusIs;
 using YnnTensor = Tensor<YnnpackMixinTag>;
 
 TEST(YnnpackRunnerTest, RejectsConstantWithTooSmallBuffer) {
@@ -62,6 +69,68 @@ TEST(YnnpackRunnerTest, RejectsConstantWithTooSmallBuffer) {
   YnnTensor output = Add(x, x);
   EXPECT_EQ(YnnpackRunner::Create({output}).status().code(),
             absl::StatusCode::kInvalidArgument);
+}
+
+TEST(YnnpackSchedulerTest, WakesSleepingWorkers) {
+  // A zero spin duration sends idle workers straight to the condition
+  // variable, so each wave below must be woken by `Enqueue()`.
+  YnnpackScheduler scheduler(/*num_background_threads=*/2,
+                             /*spin_duration=*/absl::ZeroDuration());
+  const ynn_scheduler* vtable = YnnpackScheduler::Vtable();
+  EXPECT_EQ(vtable->num_threads(&scheduler), 2);
+
+  constexpr int kNumTasks = 16;
+  for (int wave = 0; wave < 2; ++wave) {
+    absl::SleepFor(absl::Milliseconds(10));
+    absl::BlockingCounter done(kNumTasks);
+    for (int i = 0; i < kNumTasks; ++i) {
+      vtable->schedule(&scheduler, &done, [](void* context) {
+        static_cast<absl::BlockingCounter*>(context)->DecrementCount();
+      });
+    }
+    done.Wait();
+  }
+}
+
+TEST(YnnpackRunnerTest, SharesNonOwningThreadpoolAcrossRunners) {
+  YnnpackScheduler scheduler(/*num_background_threads=*/2);
+  ynn_threadpool_t raw_pool = nullptr;
+  ASSERT_EQ(ynn_create_threadpool(YnnpackScheduler::Vtable(), &scheduler,
+                                  /*flags=*/0, &raw_pool),
+            ynn_status_success);
+  YnnpackRunner::ThreadpoolPtr pool(raw_pool);
+
+  const std::vector<float> weights = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+  YnnTensor w(
+      {.name = "w", .type = Type::kFP32, .shape = {2, 3}, .buffer = weights});
+  YnnTensor x({.name = "x", .type = Type::kFP32, .shape = {1, 3}});
+  YnnTensor y = FullyConnected(x, w);
+
+  ASSERT_OK_AND_ASSIGN(YnnpackRunner r1, YnnpackRunner::Create({y}));
+  ASSERT_OK(r1.SetThreadpool(pool.get()));
+  EXPECT_EQ(r1.threadpool(), pool.get());
+
+  ASSERT_OK_AND_ASSIGN(YnnpackRunner r2, YnnpackRunner::Create({y}));
+  ASSERT_OK(r2.SetThreadpool(pool.get()));
+  EXPECT_EQ(r2.threadpool(), pool.get());
+
+  const std::vector<float> in1 = {1.0f, 0.0f, 2.0f};
+  ASSERT_OK(r1.SetInput(x, in1));
+  ASSERT_OK(r1.Run());
+  ASSERT_OK_AND_ASSIGN(LockedBufferSpan<const float> out1,
+                       r1.ReadOutputAs<float>(y));
+  EXPECT_FLOAT_EQ(out1.data()[0], 7.0f);
+  EXPECT_FLOAT_EQ(out1.data()[1], 16.0f);
+
+  const std::vector<float> in2 = {0.5f, 1.0f, -1.0f};
+  ASSERT_OK(r2.SetInput(x, in2));
+  ASSERT_OK(r2.Run());
+  ASSERT_OK_AND_ASSIGN(LockedBufferSpan<const float> out2,
+                       r2.ReadOutputAs<float>(y));
+  EXPECT_FLOAT_EQ(out2.data()[0], -0.5f);
+  EXPECT_FLOAT_EQ(out2.data()[1], 1.0f);
+  EXPECT_THAT(r2.SetThreadpool(pool.get()),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
 }
 
 }  // namespace
