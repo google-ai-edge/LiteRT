@@ -14,8 +14,8 @@
 """Checks that every native binary in a Windows archive targets one architecture.
 
 Cross-compiled binaries (e.g. win_arm64 built on an x86_64 host) cannot run on
-the build host, so this inspects the PE/COFF header of every .dll/.pyd/.exe in
-the given wheels (.whl, whose platform tag is also checked) or zip archives.
+the build host, so this inspects the PE/COFF header of every .dll/.pyd/.exe/.so
+in the given wheels (.whl, whose platform tag is also checked) or zip archives.
 
 Usage:
   python check_windows_wheel_arch.py --arch arm64 dist/*.whl
@@ -35,7 +35,8 @@ _WHEEL_PLATFORM_TAGS = {
     "x86_64": "win_amd64",
     "arm64": "win_arm64",
 }
-_NATIVE_EXTENSIONS = (".dll", ".pyd", ".exe")
+# The NVIDIA libraries keep their .so file names on Windows.
+_NATIVE_EXTENSIONS = (".dll", ".pyd", ".exe", ".so")
 
 
 def _pe_machine(data: bytes) -> int | None:

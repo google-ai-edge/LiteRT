@@ -56,10 +56,9 @@ profile=$model_arg; [[ $profile =~ ^(e2b|e4b|12b|26b)$ ]] || profile=$(basename 
 draft=; [[ $mtp == false ]] || draft=$(lb_draft_file "$profile")
 sampling=${sampling:-$(lb_sampling "$profile")}
 [[ -x $LLAMA_BIN/llama-bench && -x $LLAMA_BIN/llama-server ]] || lb_die "llama.cpp binaries missing in $LLAMA_BIN"
-[[ -x /usr/bin/time ]] || lb_die "GNU time is required at /usr/bin/time"
+gnu_time=$(lb_gnu_time)
 export LD_LIBRARY_PATH="$LLAMA_BIN${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 lb_runtime_env
-smi=$(lb_smi)
 
 # The workload presets of the LiteRT benchmark: prompt/decode tokens and server
 # context. llama-bench instead sizes each phase from prompt + generation + depth.
@@ -77,9 +76,9 @@ label=${label:-${profile}_${workload}_${mode}_${metric}}
 run=$out/$label
 mkdir -p "$run"
 mapfile -t model_args < <(lb_model_args "$profile")
-busy=$("$smi" --query-compute-apps=pid --format=csv,noheader | wc -l)
+busy=$(nb_gpu_compute_apps)
 [[ $busy == 0 ]] || lb_die "Another GPU compute process is running"
-baseline=$("$smi" --query-gpu=memory.used --format=csv,noheader,nounits | head -1 | tr -d ' ')
+baseline=$(nb_gpu_used_mib)
 # Synthetic runs execute llama-bench. Bind its executable and adjacent libraries
 # before running; a rebuild during capture invalidates that measurement.
 bench_binary_hashes() {
@@ -124,11 +123,11 @@ llama_bench() {
   echo "$label ($name): ${args[*]}" | cut -c1-240
   local sampler=
   if [[ $sample == 1 ]]; then
-    ( while :; do printf '%s\t%s\n' "$(date +%s.%N)" "$("$smi" --query-gpu=memory.used --format=csv,noheader,nounits | tr -d ' ')"; sleep 0.1; done ) > "$run/gpu.tsv" 2>/dev/null &
+    lb_gpu_sampler "$run/gpu.tsv"
     sampler=$!
   fi
   local status=0
-  /usr/bin/time -v -o "$run/time.$name.txt" "${args[@]}" > "$run/$name.json" 2> "$run/$name.log" || status=$?
+  "$gnu_time" -v -o "$run/time.$name.txt" "${args[@]}" > "$run/$name.json" 2> "$run/$name.log" || status=$?
   [[ -z $sampler ]] || { kill "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null || true; }
   return $status
 }

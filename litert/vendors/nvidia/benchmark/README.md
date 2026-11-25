@@ -42,12 +42,24 @@ Two parts, kept apart:
 | `5080` | RTX 5080, native Windows x64 (cuda-wsl's host) | `windows/*.tool` | peak working set |
 | `5080_wsl` | RTX 5080, WSL2 Linux on the same host | `bench.sh`, `llama/*.sh` | GNU time's peak RSS |
 | `rtx_spark` | RTX Spark N1X, native Windows ARM64 | `windows/*.tool` | peak working set |
+| `m3_ultra` | Apple M3 Ultra, macOS (Metal) | `bench.sh --backend gpu`, `llama/*.sh` | GNU time's peak RSS |
 
 ## Setup
 
 **Linux (WSL).** LiteRT's `benchmark/env.local.sh` names the machine's paths (`env.local.sh.example`
 lists them, the `LLAMA_*` ones included). Build with LiteRT's `build.sh`; the llama.cpp
 binaries come from a checkout at `LLAMA_CPP_DIR`.
+
+**macOS (Apple silicon).** There is no NVIDIA device: `bench.sh` runs LiteRT-LM's GPU backend
+(ML Drift on Metal, `--backend gpu`, the default there) and `llama/` runs llama.cpp's Metal
+backend (a checkout built with `-DGGML_METAL=ON`), with the same models, workloads and flags.
+The scripts need Homebrew's `bash`, `coreutils` and `gnu-time`. `build.sh` builds the CLI with
+`--//runtime/executor:gpu_accelerator=metal` (`LITERT_BENCH_GPU_ACCELERATOR=webgpu` for
+LiteRT-LM's default accelerator on macOS) against this LiteRT tree and, with `ML_DRIFT_DIR`
+set, that ML Drift checkout, whose commit joins the build id. `LITERT_BENCH_MODEL_26B` (and
+`_E2B`, `_E4B`, `_12B`) names a profile's litertlm file where it is not under
+`LITERT_BENCH_MODELS`. Memory is unified, so there is no device memory column: the process's
+peak RSS is the figure, and `gpu.tsv` is not written.
 
 **Windows.** Copy `windows/config.example.json` to `windows/config.json` (not tracked) and set
 the runtime directory (the CLI and the two NVIDIA plugin libraries, `.dll` or `.so` names; a
@@ -248,6 +260,16 @@ each, the weights held once; `EVAL_BATCH=1` (or `--env LITERT_NVIDIA_DISPATCH_SL
 their concurrent decode and MTP verify steps as batched launches, each answer the same as alone.
 `EVAL_ORDER_FROM` / `--order-from` takes the problems longest first by an earlier run's lengths,
 so that several engines do not end on one long answer.
+
+LiteRT-LM of 2026-11-20 or later (d7ed592) sets LiteRT's compiler plugin directory only when it
+is asked to (`--litert_compiler_lib_dir`); without it the model is not compiled for the backend
+and runs on the CPU, with no error (E2B decodes at 15-20 tokens/s, the 26B near 1). The CLI
+runners (`bench.sh`, `windows/bench.tool`, `eval/lcb/run.sh`, `teacher_forced.sh`, nvguard) pass
+the flag when the CLI binary knows it, so both older and newer CLIs work (`nb_cli_lib_args` in
+`env.sh`). LiteRT-LM's C API has no setter for that directory at 097bd757, so the one-process
+runner, which goes through the C API, cannot reach the backend with such a LiteRT-LM until it
+has one: `engine_runner.tool` calls `litert_lm_engine_settings_set_litert_compiler_lib_dir` when
+the library exports it.
 
 The Windows path needs, and does not have yet: (1) LiteRT-LM's C API library built as a DLL with
 MSVC (at LiteRT-LM 42531a01 `c/engine.cc` puts an `#if` inside `LITERT_LM_C_ASSIGN_OR_RETURN`'s

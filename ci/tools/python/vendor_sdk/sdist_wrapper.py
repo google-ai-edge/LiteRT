@@ -350,10 +350,15 @@ _PREBUILTS_HELPER_IMPORTS = (
     "import contextlib\n"
     "import hashlib\n"
     "import io\n"
+    "import os\n"
     "import re\n"
     "import shutil\n"
+    "import sys\n"
+    "import tempfile\n"
     "import urllib.error\n"
     "import urllib.parse\n"
+    "import urllib.request\n"
+    "import zipfile\n"
     "\n"
 )
 # Archive entries that are LiteRT vendor compiler plugins / dispatch libraries

@@ -269,7 +269,7 @@ Expected<Tensor> MegakernelAttention(MegakernelBuild& build, const Op& update,
     return MegakernelUnsupported("a cache update that is not one decode row");
   }
   CompositeOptions options;
-  if (options.InitFromOp(update.Get()) != kLiteRtStatusOk ||
+  if (options.InitFromOp(update.ctx(), update.Get()) != kLiteRtStatusOk ||
       !options.attributes_map.has_value()) {
     return MegakernelUnsupported("a cache update without attributes");
   }
@@ -434,7 +434,7 @@ Expected<Tensor> MegakernelGlobalHeads(MegakernelBuild& build, const Op& update,
     CompositeOptions options;
     if (rope.Code() != kLiteRtOpCodeShloComposite ||
         CompositeOpName(rope) != "odml.rope" || rope.Inputs().size() != 2 ||
-        options.InitFromOp(rope.Get()) != kLiteRtStatusOk ||
+        options.InitFromOp(rope.ctx(), rope.Get()) != kLiteRtStatusOk ||
         !options.attributes_map.has_value() ||
         !IsMegakernelPositions(build, rope.Inputs()[1])) {
       return MegakernelUnsupported("a rope that is not the step's");

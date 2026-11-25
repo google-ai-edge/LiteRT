@@ -31,6 +31,9 @@ class Timex(ctypes.Structure):
 def kernel_clock():
   t = Timex()
   libc = ctypes.CDLL(ctypes.util.find_library('c'), use_errno=True)
+  if not hasattr(libc, 'adjtimex'):
+    # macOS: no adjtimex; the rates below are the check.
+    return {'tick_us': None, 'freq_ppm': None, 'status': None, 'state': -1, 'esterror_us': None}
   state = libc.adjtimex(ctypes.byref(t))
   return {'tick_us': t.tick, 'freq_ppm': round(t.freq / 65536, 3), 'status': t.status,
           'state': state, 'esterror_us': t.esterror}

@@ -9,6 +9,10 @@
 # Q2_0 for the CUDA backend (llama/repack_mobile_qat.tool writes the -cuda-Q2_0-repacked file
 # beside the download); for the larger models unsloth's QAT UD-Q4_K_XL files; each with its MTP
 # drafter GGUF (llama.cpp's --spec-type draft-mtp).
+#
+# macOS: the same scripts measure llama.cpp's Metal backend (a checkout built with GGML_METAL;
+# ../env.sh lists what the host needs). There is no device memory counter, so gpu.tsv is not
+# written and the memory columns hold the process's peak RSS alone.
 source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../env.sh"
 export LLAMA_CPP_DIR=${LLAMA_CPP_DIR:-$HOME/odml/llama.cpp}
 export LLAMA_BIN=${LLAMA_BIN:-$LLAMA_CPP_DIR/build/bin}
@@ -91,4 +95,25 @@ lb_evict() {
   for f in "$@"; do dd if="$f" iflag=nocache count=0 status=none 2>/dev/null || true; done
 }
 
-lb_smi() { command -v nvidia-smi 2>/dev/null || echo /usr/lib/wsl/lib/nvidia-smi; }
+# lb_gnu_time -> GNU time's path, or the script ends (../env.sh's nb_gnu_time).
+lb_gnu_time() {
+  local gnu_time
+  gnu_time=$(nb_gnu_time)
+  [[ -n $gnu_time ]] || lb_die "GNU time is required (/usr/bin/time on Linux, Homebrew's gtime on macOS)"
+  echo "$gnu_time"
+}
+
+# lb_gpu_sampler FILE: samples the device memory in use into FILE every 100 ms, in the
+# background (kill $!); nothing on macOS, which has no such counter.
+lb_gpu_sampler() {
+  if nb_darwin; then
+    ( sleep 2147483647 ) &
+  else
+    ( while :; do printf '%s\t%s\n' "$(date +%s.%N)" "$(nb_gpu_used_mib)"; sleep 0.1; done ) > "$1" 2>/dev/null &
+  fi
+}
+
+# lb_port_in_use PORT: something listens on the TCP port.
+lb_port_in_use() {
+  if nb_darwin; then lsof -nP -iTCP:"$1" -sTCP:LISTEN > /dev/null 2>&1; else ss -ltn 2>/dev/null | rg -q ":$1 "; fi
+}

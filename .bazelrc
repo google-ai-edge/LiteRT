@@ -357,6 +357,7 @@ build:cross_compile_windows_arm64 --cpu=arm64_windows
 build:cross_compile_windows_arm64 --host_cpu=x64_windows
 build:cross_compile_windows_arm64 --platforms=//platforms:windows_arm64
 build:cross_compile_windows_arm64 --extra_toolchains=@local_config_cc//:cc-toolchain-arm64_windows
+build:cross_compile_windows_arm64 --repo_env=LITERT_NVIDIA_SDK_PLATFORM=windows_arm64
 build:cross_compile_windows_arm64 --define=xnn_enable_arm_fp16_vector=false
 build:cross_compile_windows_arm64 --define=xnn_enable_arm_i8mm=false
 build:cross_compile_windows_arm64 --define=xnn_enable_arm_sme=false

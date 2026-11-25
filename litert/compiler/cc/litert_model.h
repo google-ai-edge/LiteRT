@@ -430,6 +430,16 @@ class Subgraph {
   const LiteRtCompilerContext* ctx() const { return ctx_; }
   const LiteRtCompilerContext* Context() const { return ctx_; }
 
+  /// @brief Returns the subgraph's name. Returns an empty string if the
+  /// subgraph has no name or the compiler context cannot report it.
+  absl::string_view Name() const {
+    const char* name = "";
+    if (LITERT_ABI_HAS_API(ctx_, /*req_major=*/1, get_subgraph_name)) {
+      internal::AssertOk(ctx_->get_subgraph_name, subgraph_, &name);
+    }
+    return absl::string_view(name);
+  }
+
   std::vector<Tensor> Inputs() const {
     LiteRtParamIndex num_inputs = 0;
     if (ctx_ && ctx_->get_num_subgraph_inputs) {

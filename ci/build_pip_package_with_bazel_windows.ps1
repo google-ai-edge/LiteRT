@@ -21,13 +21,16 @@
 # -Mode wheel (default) builds the ai-edge-litert wheel into dist/.
 # -Mode prebuilts builds prebuilt binaries into dist/prebuilts/windows_<arch>/
 #   and dist/litert_prebuilts_windows_<arch>.zip.
+# -PrebuiltFilter <regex> limits -Mode prebuilts to the binaries whose file name
+#   in the archive matches, for example '_Nvidia\.so$'.
 # The target and mode can also be selected with the LITERT_TARGET_ARCH and
 # LITERT_BUILD_MODE env variables.
 param (
   [ValidateSet('x86_64', 'arm64')]
   [string]$TargetArch = $(if ($env:LITERT_TARGET_ARCH) { $env:LITERT_TARGET_ARCH } else { 'x86_64' }),
   [ValidateSet('wheel', 'prebuilts')]
-  [string]$Mode = $(if ($env:LITERT_BUILD_MODE) { $env:LITERT_BUILD_MODE } else { 'wheel' })
+  [string]$Mode = $(if ($env:LITERT_BUILD_MODE) { $env:LITERT_BUILD_MODE } else { 'wheel' }),
+  [string]$PrebuiltFilter = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -84,6 +87,24 @@ else {
   $PrebuiltTargets['//litert/vendors/intel_openvino/compiler:LiteRtCompilerPlugin_IntelOpenvino'] = 'LiteRtCompilerPlugin_IntelOpenvino.dll'
   $PrebuiltTargets['//litert/vendors/intel_openvino/dispatch:LiteRtDispatch_IntelOpenvino'] = 'LiteRtDispatch_IntelOpenvino.dll'
 }
+# The NVIDIA TensorRT-RTX libraries. Bazel downloads the CUDA toolkit and the
+# TensorRT-RTX SDK that they build against (see third_party/nvidia_sdk), and
+# names the libraries .so on Windows too.
+$PrebuiltTargets['//litert/vendors/nvidia/compiler:compiler_plugin_so'] = 'libLiteRtCompilerPlugin_Nvidia.so'
+$PrebuiltTargets['//litert/vendors/nvidia/dispatch:dispatch_api_so'] = 'libLiteRtDispatch_Nvidia.so'
+if ($PrebuiltFilter) {
+  foreach ($Target in @($PrebuiltTargets.Keys)) {
+    if ($PrebuiltTargets[$Target] -notmatch $PrebuiltFilter) {
+      $PrebuiltTargets.Remove($Target)
+    }
+  }
+  if ($PrebuiltTargets.Count -eq 0) {
+    throw "-PrebuiltFilter '$PrebuiltFilter' matches no prebuilt binary."
+  }
+}
+# The wheel has the Qualcomm plugins, and so do the prebuilts unless the filter
+# leaves them out.
+$BuildsQualcomm = $Mode -ne 'prebuilts' -or [bool](@($PrebuiltTargets.Keys) -match '/qualcomm/')
 $PrebuiltsPlatform = "windows_$TargetArch"
 [string[]]$BuildTargets = if ($Mode -eq 'prebuilts') { @($PrebuiltTargets.Keys) } else { @('//ci/tools/python/wheel:litert_wheel') }
 
@@ -253,7 +274,7 @@ $env:TEMP = $ShortTemp
 
 # The Qualcomm plugins only need the QNN headers: extract just those from the
 # QAIRT SDK archive (CI caches C:\t\qairt_sdk) and point @qairt at them.
-if ($TargetArch -eq 'arm64' -and -not $env:LITERT_QAIRT_SDK) {
+if ($TargetArch -eq 'arm64' -and $BuildsQualcomm -and -not $env:LITERT_QAIRT_SDK) {
   $QairtRoot = 'C:\t\qairt_sdk'
   $QairtOutDir = Join-Path $QairtRoot 'include\QNN'
   if (-not (Test-Path -LiteralPath (Join-Path $QairtOutDir 'QnnCommon.h'))) {
@@ -596,9 +617,9 @@ if ($Mode -eq 'prebuilts') {
     if ($LASTEXITCODE -ne 0) {
       throw "bazel cquery failed for $Target with exit code $LASTEXITCODE"
     }
-    $Output = $Outputs | Where-Object { $_ -match '\.(dll|exe)$' } | Select-Object -First 1
+    $Output = $Outputs | Where-Object { $_ -match '\.(dll|exe|so)$' } | Select-Object -First 1
     if (-not $Output) {
-      throw "No .dll/.exe output found for $Target"
+      throw "No .dll/.exe/.so output found for $Target"
     }
     Copy-Item -Path (Join-Path $RepoRoot $Output) -Destination (Join-Path $PlatformDir $FileName) -Force
     Write-Host "Staged $Target -> $PrebuiltsPlatform\$FileName"
@@ -653,7 +674,8 @@ if ($env:CUSTOM_BAZEL_FLAGS) { $SdkArgs += $env:CUSTOM_BAZEL_FLAGS.Split(' ') }
 $SdkTargets = @(
   @{ Name = 'Qualcomm'; Target = '//ci/tools/python/vendor_sdk/qualcomm:ai_edge_litert_sdk_qualcomm_sdist'; Glob = 'qualcomm' },
   @{ Name = 'MediaTek'; Target = '//ci/tools/python/vendor_sdk/mediatek:ai_edge_litert_sdk_mediatek_sdist'; Glob = 'mediatek' },
-  @{ Name = 'Intel';    Target = '//ci/tools/python/vendor_sdk/intel:ai_edge_litert_sdk_intel_sdist';       Glob = 'intel' }
+  @{ Name = 'Intel';    Target = '//ci/tools/python/vendor_sdk/intel:ai_edge_litert_sdk_intel_sdist';       Glob = 'intel' },
+  @{ Name = 'NVIDIA';   Target = '//ci/tools/python/vendor_sdk/nvidia:ai_edge_litert_sdk_nvidia_sdist';     Glob = 'nvidia' }
   # Samsung is intentionally not built: ai-edge-litert-sdk-samsung is not
   # published to PyPI.
 )

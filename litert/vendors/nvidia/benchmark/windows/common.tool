@@ -226,6 +226,22 @@ def runtime_stamp(config, cli, libs):
   return 'bin-' + digest
 
 
+def library_dir_args(config):
+  """The CLI arguments that name the directory of the NVIDIA libraries (env.sh's nb_cli_lib_args).
+
+  A LiteRT-LM of 2026-11-20 or later sets LiteRT's compiler plugin directory only from
+  --litert_compiler_lib_dir; without it the model runs on the CPU, with no error. An older CLI
+  takes the dispatch directory for both and rejects the flag, so the flag is passed when the CLI
+  binary knows it.
+  """
+  runtime = pathlib.Path(config['runtime_dir'])
+  args = [f"--litert_dispatch_lib_dir={config['runtime_dir']}"]
+  cli = runtime / config.get('cli', 'litert_lm_advanced_main.exe')
+  if b'litert_compiler_lib_dir' in cli.read_bytes():
+    args.append(f"--litert_compiler_lib_dir={config['runtime_dir']}")
+  return args
+
+
 def runtime_files(config):
   """The CLI and the two NVIDIA plugin libraries in the runtime directory (.dll or .so names)."""
   runtime = pathlib.Path(config['runtime_dir'])

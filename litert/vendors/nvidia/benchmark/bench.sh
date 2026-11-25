@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Copyright 2026 The ODML Authors. Licensed under the Apache License, Version 2.0.
 # One measurement = one run of the LiteRT-LM advanced CLI in benchmark mode on the
-# NVIDIA (TensorRT-RTX) backend. The CLI's own benchmark report is the data; this script only
-# chooses the flags of a workload, keeps the run's files together and samples the GPU memory
-# with nvidia-smi for the memory metric. report.py turns run directories into tables.
+# NVIDIA (TensorRT-RTX) backend, or with --backend gpu on LiteRT-LM's GPU backend (ML Drift;
+# on macOS, where it is the default, Metal). The CLI's own benchmark report is the data; this
+# script only chooses the flags of a workload, keeps the run's files together and samples the
+# GPU memory with nvidia-smi for the memory metric. report.py turns run directories into tables.
 #
 # usage: bench.sh --model e2b|e4b|12b|26b|FILE --out DIR [options]
 #   --workload short|8k|16k|30k|32k|128k|256k  prefill tokens / decode tokens / context (default short;
@@ -13,6 +14,9 @@
 #                                         verify: the Paris answer check on the NPU and the CPU;
 #                                         cold: one iteration on an empty cache (compiles AOT),
 #                                         sampled like memory (the profiler logs the compile phases)
+#   --backend npu|gpu                     npu: the NVIDIA dispatch (default); gpu: LiteRT-LM's GPU
+#                                         backend (the default on macOS); verify compares it
+#                                         with the CPU
 #   --mtp                                 speculative decoding with the model's MTP drafter
 #   --prompt-file FILE                    prefill the file's text instead of synthetic tokens
 #                                         and decode the model's answer, at most the workload's
@@ -29,10 +33,12 @@ set -euo pipefail
 source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/env.sh"
 nb_resolve_paths
 
-model_arg= out= workload=short metric=latency mtp=false prompt_file= iterations= context_override= label= pool= extra=() env_extra=()
+model_arg= out= workload=short metric=latency backend=npu mtp=false prompt_file= iterations= context_override= label= pool= extra=() env_extra=()
+! nb_darwin || backend=gpu
 while (($#)); do
   case "$1" in
     --model) model_arg=$2; shift 2 ;;
+    --backend) backend=$2; shift 2 ;;
     --out) out=$2; shift 2 ;;
     --workload) workload=$2; shift 2 ;;
     --metric) metric=$2; shift 2 ;;
@@ -48,7 +54,7 @@ while (($#)); do
     # them for values that start with a dash).
     --cli-arg=*) extra+=("${1#--cli-arg=}"); shift ;;
     --env=*) env_extra+=("${1#--env=}"); shift ;;
-    -h|--help) sed -n '3,27p' "$0"; exit 0 ;;
+    -h|--help) sed -n '3,31p' "$0"; exit 0 ;;
     *) nb_die "Unknown option $1" ;;
   esac
 done
@@ -58,20 +64,21 @@ if [[ -n $prompt_file ]]; then
 fi
 [[ $workload =~ ^(short|8k|16k|30k|32k|128k|256k)$ ]] || nb_die "Invalid workload"
 [[ $metric =~ ^(latency|memory|verify|cold)$ ]] || nb_die "Invalid metric"
+[[ $backend =~ ^(npu|gpu)$ ]] || nb_die "Invalid backend"
 model=$(nb_model_file "$model_arg")
 profile=$model_arg; [[ $profile =~ ^(e2b|e4b|12b|26b)$ ]] || profile=$(basename "${model%.litertlm}")
 engine=$NB_RUNTIME_LIBS/$NB_CLI
-[[ -x $engine && -f $NB_RUNTIME_LIBS/$NB_DISPATCH_LIB ]] || nb_die "Run build.sh first ($NB_RUNTIME_LIBS)"
+[[ -x $engine && ( $backend == gpu || -f $NB_RUNTIME_LIBS/$NB_DISPATCH_LIB ) ]] || nb_die "Run build.sh first ($NB_RUNTIME_LIBS)"
 here=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
 # The CLI's accounting (its peak RSS, the wall time): GNU time, or on Windows process_time.tool,
 # which writes the same lines from the process's peak working set.
 if nb_windows; then
   timer=("$NB_PYTHON" "$here/process_time.tool" -o)
 else
-  [[ -x /usr/bin/time ]] || nb_die "GNU time is required at /usr/bin/time"
-  timer=(/usr/bin/time -v -o)
+  gnu_time=$(nb_gnu_time)
+  [[ -n $gnu_time ]] || nb_die "GNU time is required (/usr/bin/time on Linux, Homebrew's gtime on macOS)"
+  timer=("$gnu_time" -v -o)
 fi
-smi=$(command -v nvidia-smi || echo /usr/lib/wsl/lib/nvidia-smi)
 
 # Workload presets: prefill tokens, decode tokens, context, iterations, warm-ups, prefill batch.
 case "$workload" in
@@ -129,11 +136,14 @@ for assignment in "${env_extra[@]}"; do export "$assignment"; done
 # Plain runs of the larger models compile only the signatures they run. An MTP run compiles
 # every signature: a selection would also apply to the drafter model, which has none of them.
 selected=()
-if [[ $mtp == false && ( $profile == 12b || $profile == 26b || $prefill == 128 ) ]]; then
+if [[ $backend == npu && $mtp == false && ( $profile == 12b || $profile == 26b || $prefill == 128 ) ]]; then
   selected=("--selected_signatures=prefill_$prefill,decode")
 fi
-base_args=("--model_path=$model" "--prefill_batch_sizes=$prefill" "--litert_dispatch_lib_dir=$NB_RUNTIME_LIBS"
-  --min_log_severity=0)
+base_args=("--model_path=$model" "--prefill_batch_sizes=$prefill" --min_log_severity=0)
+if [[ $backend == npu ]]; then
+  mapfile -t lib_args < <(nb_cli_lib_args)
+  base_args+=("${lib_args[@]}")
+fi
 benchmark_args() {  # ITERATIONS
   local args=(--benchmark=true "--num_iterations=$1" "--max_output_tokens=$output")
   if [[ -n $prompt_file ]]; then
@@ -155,19 +165,19 @@ invoke() {
   [[ $backend == cpu ]] || args+=("${selected[@]}" "--enable_speculative_decoding=$mtp")
   args+=("$@" "${extra[@]}")  # --cli-arg flags last, so they override the workload's
   export LITERT_NVIDIA_MEMORY_PROFILE=$([[ $sample == 1 ]] && echo 1 || echo 0)
-  local baseline; baseline=$("$smi" --query-gpu=memory.used --format=csv,noheader,nounits | head -1 | tr -d ' ')
+  local baseline; baseline=$(nb_gpu_used_mib)
   local busy
   if nb_windows; then
     # nvidia-smi lists every process with a context on the GPU here, the desktop's included:
     # another instance of the CLI is what counts.
-    busy=$("$smi" --query-compute-apps=pid,process_name --format=csv,noheader | grep -c "$NB_CLI" || true)
+    busy=$(nb_gpu_compute_apps "$NB_CLI")
   else
-    busy=$("$smi" --query-compute-apps=pid --format=csv,noheader | wc -l)
+    busy=$(nb_gpu_compute_apps)
   fi
   [[ $busy == 0 ]] || nb_die "Another GPU compute process is running"
   local sampler=
-  if [[ $sample == 1 ]]; then
-    ( while :; do printf '%s\t%s\n' "$(date +%s.%N)" "$("$smi" --query-gpu=memory.used --format=csv,noheader,nounits | tr -d ' ')"; sleep 0.1; done ) > "${prefix}gpu.tsv" 2>/dev/null &
+  if [[ $sample == 1 ]] && ! nb_darwin; then
+    ( while :; do printf '%s\t%s\n' "$(date +%s.%N)" "$(nb_gpu_used_mib)"; sleep 0.1; done ) > "${prefix}gpu.tsv" 2>/dev/null &
     sampler=$!
   fi
   local start end rc=0
@@ -196,10 +206,12 @@ meta = {
   'host_clock': json.loads(os.environ['NB_HOST_CLOCK']) if os.environ.get('NB_HOST_CLOCK') else None,
   'start': start, 'end': end, 'gpu_baseline_mib': int(baseline),
   'environment': {k: v for k, v in os.environ.items() if k.startswith('LITERT_NVIDIA_')},
-  'binaries': {n: sha(os.path.realpath(os.path.join(libs, n))) for n in (os.environ['NB_COMPILER_LIB'], os.environ['NB_DISPATCH_LIB'], os.environ['NB_CLI'])},
+  'backend': os.environ['NB_BACKEND'],
+  'binaries': {n: sha(os.path.realpath(os.path.join(libs, n))) for n in (os.environ['NB_COMPILER_LIB'], os.environ['NB_DISPATCH_LIB'], os.environ['NB_CLI'])
+               if os.path.exists(os.path.join(libs, n))},
   # The build the binaries came from (build.sh's stamp), beside the checkout's build_id.
   'binaries_build_id': open(os.path.join(libs, 'BUILD_ID')).read().strip() if os.path.exists(os.path.join(libs, 'BUILD_ID')) else None,
-  'sources': {k: os.environ[k] for k in ('NB_RT', 'NB_LM')},
+  'sources': {k: os.environ[k] for k in ('NB_RT', 'NB_LM', 'NB_MLD') if os.environ.get(k)},
 }
 json.dump(meta, open(meta_path, 'w'), indent=1)
 PY
@@ -207,7 +219,7 @@ PY
 }
 export NB_LABEL=$label NB_PROFILE=$profile NB_MODEL=$model NB_WORKLOAD=$workload NB_METRIC=$metric NB_MTP=$mtp
 export NB_PROMPT_FILE=$prompt_file NB_INPUT=$input NB_OUTPUT=$output NB_CONTEXT=$context NB_ITERATIONS=$iterations
-export NB_WARMUPS=$warmups NB_BUILD_ID=$build_id NB_POOL=$pool
+export NB_WARMUPS=$warmups NB_BUILD_ID=$build_id NB_POOL=$pool NB_BACKEND=$backend
 
 # A pool compiles a configuration's engines in the first run that asks for them (the context
 # capacity, the prefill sizes and signatures, speculative decoding, extra flags and overrides shape
@@ -220,29 +232,30 @@ for arg in "${extra[@]}"; do
   [[ $arg == --sampler_* || $arg == --max_output_tokens=* ]] || shaping+=("$arg")
 done
 shape="$context|$prefill|${selected[*]}|$mtp|${shaping[*]}|${env_extra[*]}"
+[[ $backend == npu ]] || shape+="|$backend"
 prepared=$pool/prepared/$(printf '%s' "$shape" | sha256sum | cut -c1-16)
 if [[ $metric != cold && ! -e $prepared ]]; then
   mapfile -t prep < <(benchmark_args 1)
-  invoke prepare npu 0 "${prep[@]}" || nb_die "Preparation failed; see $run/prepare.cli.log"
+  invoke prepare "$backend" 0 "${prep[@]}" || nb_die "Preparation failed; see $run/prepare.cli.log"
   mkdir -p "$pool/prepared" && printf '%s\n' "$shape" > "$prepared"
 fi
 rc=0
 case "$metric" in
   latency)
     mapfile -t args < <(benchmark_args "$iterations")
-    invoke "" npu 0 "${args[@]}" || rc=$? ;;
+    invoke "" "$backend" 0 "${args[@]}" || rc=$? ;;
   cold)
     # Sampled like the memory metric: the memory profiler also logs the compiler's phases.
     mapfile -t args < <(benchmark_args 1)
-    invoke "" npu 1 "${args[@]}" || rc=$? ;;
+    invoke "" "$backend" 1 "${args[@]}" || rc=$? ;;
   memory)
     mapfile -t args < <(benchmark_args 1)
-    invoke "" npu 1 "${args[@]}" --report_peak_memory_footprint=true || rc=$? ;;
+    invoke "" "$backend" 1 "${args[@]}" --report_peak_memory_footprint=true || rc=$? ;;
   verify)
     # A model that reasons before it answers needs room for it (models.json: verify_output_tokens).
     verify_tokens=$("$NB_PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1])).get(sys.argv[2], {}).get("verify_output_tokens", 16))' "$here/models.json" "$profile" 2>/dev/null) || verify_tokens=16
     answer=(--benchmark=false "--max_output_tokens=${verify_tokens:-16}" '--input_prompt=Answer with only the capital city: What is the capital of France?' --expected_output=Paris)
-    invoke npu npu 0 "${answer[@]}" || rc=$?
+    invoke npu "$backend" 0 "${answer[@]}" || rc=$?
     invoke cpu cpu 0 "${answer[@]}" --enable_speculative_decoding=false || rc=$? ;;
 esac
 echo "Run: $run (exit $rc)"

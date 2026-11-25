@@ -74,6 +74,7 @@ nb_runtime_env "$pool" "$model"
 for kv in ${EVAL_ENV:-}; do export "$kv"; done
 runs=${EVAL_RUNS:-$NB_ROOT/eval/lcb/runs}/$label; mkdir -p "$runs"
 engine=$NB_RUNTIME_LIBS/litert_lm_advanced_main
+mapfile -t lib_args < <(nb_cli_lib_args)
 selected=()  # plain runs of the larger models compile only the signatures they run
 if [[ -n ${EVAL_SIGNATURES:-} ]]; then
   [[ $EVAL_SIGNATURES =~ ^[A-Za-z0-9_]+(,[A-Za-z0-9_]+)*$ ]] || nb_die "EVAL_SIGNATURES is a comma-separated list of signatures"
@@ -176,7 +177,7 @@ PY
   rc=0
   (cd "$NB_LM" && /usr/bin/time -v -o "$runs/$qid.time" "$engine" "--model_path=$model" --backend=npu \
      --prefill_batch_sizes=1024 "--max_num_tokens=$context" "${context_args[@]}" "${sampler_args[@]}" "--cache_dir=$pool/compiler" \
-     "--litert_dispatch_lib_dir=$NB_RUNTIME_LIBS" --min_log_severity=0 "${selected[@]}" \
+     "${lib_args[@]}" --min_log_severity=0 "${selected[@]}" \
      "--enable_speculative_decoding=$spec" --benchmark=true --benchmark_prefill_tokens=0 \
      --benchmark_decode_tokens=0 --num_iterations=1 "--max_output_tokens=$max_tokens" \
      "--input_prompt_file=$prompt" > "$runs/$qid.out" 2> "$runs/$qid.log") || rc=$?

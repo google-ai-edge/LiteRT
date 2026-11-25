@@ -46,15 +46,12 @@
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_model_types.h"
 #include "litert/c/litert_op_code.h"
-#include "litert/c/litert_op_options.h"
 #include "litert/cc/internal/litert_c_types_printing.h"
 #include "litert/cc/litert_element_type.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/compiler/cc/litert_model.h"
-#include "litert/compiler/plugin/algo.h"
 #include "litert/core/filesystem.h"
-#include "litert/core/model/model.h"
 #include "litert/vendors/c/litert_compiler_plugin.h"
 #include "litert/vendors/c/litert_compiler_plugin_api.h"
 #include "litert/vendors/nvidia/bytecode.h"
@@ -84,6 +81,9 @@ namespace {
 
 using litert::Error;
 using litert::Expected;
+
+// An op that the plugin selects, with the index of its partition.
+using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
@@ -1566,7 +1566,7 @@ bool ContainsCacheUpdate(const LiteRtCompilerContext* ctx,
     }
     const char* name = nullptr;
     if (op.Code() == kLiteRtOpCodeShloComposite &&
-        LiteRtGetSHLOCompositeOpName(raw_op, &name) == kLiteRtStatusOk &&
+        ctx->get_shlo_composite_op_name(raw_op, &name) == kLiteRtStatusOk &&
         name != nullptr &&
         (std::strcmp(name, "odml.cache_update") == 0 ||
          std::strcmp(name, "odml.fused_sdpa_cache_update") == 0)) {
@@ -1595,11 +1595,51 @@ bool ShouldKeepPartition(const LiteRtCompilerContext* ctx,
          output_bytes >= MinPartitionOutputBytes(policy);
 }
 
-std::vector<LiteRtOpWithPartitionIndex> FilterSmallPartitions(
+// The islands of `selected_ops`: each run of selected ops that are consecutive
+// in the subgraph's op order and share a partition index. This is how the
+// LiteRT runtime groups the ops that the plugin selects (GroupPartitionsV2).
+// The plugin reads the subgraph through the compiler context only, because the
+// LiteRT runtime that loads it may come from another toolchain.
+std::vector<std::vector<LiteRtOp>> GroupIslands(
+    const std::vector<OpWithPartitionIndex>& selected_ops,
+    const litert::compiler::Subgraph& graph) {
+  absl::flat_hash_map<LiteRtOp, LiteRtParamIndex> partition_of;
+  for (const auto& [op, partition] : selected_ops) {
+    partition_of[op] = partition;
+  }
+  std::vector<std::vector<LiteRtOp>> islands;
+  std::vector<LiteRtOp> island;
+  // The partition of the island being collected. Empty while the walk is on
+  // ops that are not selected.
+  std::optional<LiteRtParamIndex> island_partition;
+  for (const auto& op : graph.Ops()) {
+    std::optional<LiteRtParamIndex> partition;
+    if (const auto it = partition_of.find(op.Get()); it != partition_of.end()) {
+      partition = it->second;
+    }
+    if (partition != island_partition) {
+      if (!island.empty()) {
+        islands.push_back(std::move(island));
+        island.clear();
+      }
+      island_partition = partition;
+    }
+    if (partition) {
+      island.push_back(op.Get());
+    }
+  }
+  if (!island.empty()) {
+    islands.push_back(std::move(island));
+  }
+  return islands;
+}
+
+std::vector<OpWithPartitionIndex> FilterSmallPartitions(
     const LiteRtCompilerContext* ctx,
-    const std::vector<LiteRtOpWithPartitionIndex>& selected_ops,
+    const std::vector<OpWithPartitionIndex>& selected_ops,
     LiteRtSubgraph subgraph, PartitionPolicy policy) {
-  auto islands = litert::internal::GroupPartitionsV2(selected_ops, subgraph);
+  auto islands =
+      GroupIslands(selected_ops, litert::compiler::Subgraph(ctx, subgraph));
   struct IslandInfo {
     size_t index;
     size_t ops;
@@ -1654,7 +1694,7 @@ std::vector<LiteRtOpWithPartitionIndex> FilterSmallPartitions(
     kept_ops.insert(island.begin(), island.end());
   }
 
-  std::vector<LiteRtOpWithPartitionIndex> filtered;
+  std::vector<OpWithPartitionIndex> filtered;
   filtered.reserve(kept_ops.size());
   for (const auto& selected_op : selected_ops) {
     if (kept_ops.find(selected_op.first) != kept_ops.end()) {
@@ -1683,9 +1723,9 @@ std::vector<LiteRtOpWithPartitionIndex> FilterSmallPartitions(
 // engines of their own (GPU -> CPU -> GPU): an integer op all of whose
 // results go only to ops on the CPU stays on the CPU, repeated up the chain.
 // Only in subgraphs with a BITWISE_XOR (no other model has one).
-std::vector<LiteRtOpWithPartitionIndex> KeepIntegerChainsOnCpu(
+std::vector<OpWithPartitionIndex> KeepIntegerChainsOnCpu(
     const litert::compiler::Subgraph& graph,
-    const std::vector<LiteRtOpWithPartitionIndex>& candidate_ops) {
+    const std::vector<OpWithPartitionIndex>& candidate_ops) {
   const auto ops = graph.Ops();
   const bool has_hash = std::any_of(ops.begin(), ops.end(), [](const auto& op) {
     return op.Code() == kLiteRtOpCodeTflBitwiseXor;
@@ -1734,7 +1774,7 @@ std::vector<LiteRtOpWithPartitionIndex> KeepIntegerChainsOnCpu(
              "NVIDIA TensorRT-RTX n-gram hash: %zu integer ops stay on the "
              "CPU with it",
              moved);
-  std::vector<LiteRtOpWithPartitionIndex> kept;
+  std::vector<OpWithPartitionIndex> kept;
   for (const auto& op : candidate_ops) {
     if (selected.find(op.first) != selected.end()) kept.push_back(op);
   }
@@ -1942,7 +1982,7 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
   // engines embed their own weight copies, so skipping rarely-used signatures
   // (e.g. "verify", "prefill_1024") cuts device memory roughly per signature.
   {
-    const std::string subgraph_name(subgraph->Name());
+    const std::string subgraph_name(graph.Name());
     if (!subgraph_name.empty() &&
         EnvNameListContains("LITERT_NVIDIA_TENSORRT_SKIP_SUBGRAPHS",
                             subgraph_name.c_str())) {
@@ -1972,7 +2012,7 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
   // signature of a Gemma 4 mixture-of-experts export whole, as one partition
   // that compiles to one megakernel program (experimental/megakernel).
   if (litert::nvidia::MegakernelRequested() &&
-      litert::nvidia::IsMegakernelBody(graph, std::string(subgraph->Name()))) {
+      litert::nvidia::IsMegakernelBody(graph, std::string(graph.Name()))) {
     for (const auto& op : graph.Ops()) {
       LITERT_RETURN_IF_ERROR(
           compiler_plugin->ctx->push_op(selected_ops, op.Get(), 0));
@@ -1992,7 +2032,7 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
   std::map<LiteRtOpCode, int> unsupported_counts;
   std::map<LiteRtOpCode, int> policy_rejected_counts;
   std::map<LiteRtOpCode, int> cap_rejected_counts;
-  std::vector<LiteRtOpWithPartitionIndex> candidate_ops;
+  std::vector<OpWithPartitionIndex> candidate_ops;
   const size_t max_selected_ops = MaxSelectedOpsPerSubgraph(policy);
   // Qwen 4's n-gram hash (a BITWISE_XOR, which no other model has): with
   // LITERT_NVIDIA_TENSORRT_ENGINE_NGRAM_HASH=1 its ops and its table lookups

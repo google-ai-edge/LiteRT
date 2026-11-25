@@ -63,6 +63,7 @@ for candidate in "$set/tokenizer.json" "$set/tokenizer.spm"; do
 done
 [[ -n $tokenizer ]] || nb_die "No tokenizer.json or tokenizer.spm in $set"
 engine=$NB_RUNTIME_LIBS/$NB_CLI
+mapfile -t lib_args < <(nb_cli_lib_args)
 [[ -x $engine ]] || nb_die "Run build.sh first ($NB_RUNTIME_LIBS)"
 context=2048 prefill=1024
 mapfile -t names < <(cd "$set/inputs" && ls -- *.txt | sed 's/\.txt$//' | sort)
@@ -80,7 +81,7 @@ scoring_prompt() {  # NAME -> path
 cli() {
   local cache=$1 log=$2; shift 2
   (cd "$NB_LM" && "${lock[@]}" "$engine" "--model_path=$model" "--prefill_batch_sizes=$prefill" \
-    "--litert_dispatch_lib_dir=$NB_RUNTIME_LIBS" --min_log_severity=0 "--max_num_tokens=$context" \
+    "${lib_args[@]}" --min_log_severity=0 "--max_num_tokens=$context" \
     "--cache_dir=$cache" --benchmark=false "$@" > "$log" 2>&1)
 }
 

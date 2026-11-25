@@ -120,9 +120,9 @@ pub fn run_numerics_probe(env: &BenchEnv, probe: &NumericsProbe) -> Result<Numer
         "--prefill_batch_sizes=1024".into(),
         format!("--max_num_tokens={}", probe.prompt.context),
         format!("--cache_dir={}", pool.join("compiler").display()),
-        format!("--litert_dispatch_lib_dir={}", env.runtime_libs.display()),
-        "--min_log_severity=0".into(),
     ];
+    args.extend(env.lib_dir_args());
+    args.push("--min_log_severity=0".into());
     if let Some(selected) = selected_signatures(probe.model, probe.mtp) {
         args.push(selected.into());
     }
@@ -404,7 +404,9 @@ pub fn run_text_probe(env: &BenchEnv, probe: &TextProbe) -> Result<TextRun> {
         "--prefill_batch_sizes=1024".into(),
         format!("--max_num_tokens={}", probe.context),
         format!("--cache_dir={}", pool.join("compiler").display()),
-        format!("--litert_dispatch_lib_dir={}", env.runtime_libs.display()),
+    ];
+    args.extend(env.lib_dir_args());
+    args.extend([
         "--min_log_severity=0".into(),
         "--enable_speculative_decoding=true".into(),
         "--benchmark=false".into(),
@@ -416,7 +418,7 @@ pub fn run_text_probe(env: &BenchEnv, probe: &TextProbe) -> Result<TextRun> {
         format!("--sampler_top_p={}", probe.top_p),
         format!("--sampler_temperature={}", probe.temperature),
         format!("--sampler_seed={}", probe.seed),
-    ];
+    ]);
     if let Some(regex) = probe.regex {
         args.push(format!("--constraint_regex={regex}"));
     }
@@ -664,9 +666,9 @@ pub fn run_conversation_probe(
         "--prefill_batch_sizes=1024".into(),
         format!("--max_num_tokens={}", probe.prompt.context),
         format!("--cache_dir={}", pool.join("compiler").display()),
-        format!("--litert_dispatch_lib_dir={}", env.runtime_libs.display()),
-        "--min_log_severity=0".into(),
     ];
+    args.extend(env.lib_dir_args());
+    args.push("--min_log_severity=0".into());
     if let Some(selected) = selected_signatures(probe.model, probe.mtp) {
         args.push(selected.into());
     }
