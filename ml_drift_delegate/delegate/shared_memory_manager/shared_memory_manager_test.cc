@@ -32,6 +32,7 @@
 #include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/gpu_info.h"  // from @ml_drift
 #include "ml_drift/common/gpu_model.h"  // from @ml_drift
+#include "ml_drift/common/gpu_model_builder.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
 #include "ml_drift/common/operations.h"  // from @ml_drift
 #include "ml_drift/common/precision.h"  // from @ml_drift
@@ -798,6 +799,159 @@ TEST(SharedMemoryManagerHostTest, IncompatibleLayoutsDoNotAlias) {
       Layout::kLinear);
   EXPECT_EQ(weights_map.at(id_hwc.value).weights->GetDescriptor().GetLayout(),
             Layout::kHWC);
+}
+
+TEST(SharedMemoryManagerTest, DefersExternalFloatTensorWithoutDereferencing) {
+  GpuInfo gpu_info = MakeDefaultGpuInfo();
+  gpu_info.gpu_api = GpuApi::kWebGpu;
+  CreateGpuModelInfo create_info;
+  create_info.precision = CalculationsPrecision::kF16;
+  create_info.storage_type = TensorStorageType::kBuffer;
+
+  int create_tensor_calls = 0;
+  auto create_fn =
+      [&](TensorDescriptor& desc, size_t,
+          ::litert::ml_drift::ReleaseDataCallback,
+          std::unique_ptr<GpuSpatialTensor>& out) -> absl::Status {
+    ++create_tensor_calls;
+    out = std::make_unique<FakeGpuSpatialTensor>(desc);
+    return absl::OkStatus();
+  };
+
+  constexpr uint32_t kExternalBufferId = 0x8000010EU;
+  IntArrayGuard dims({4, 6});
+  // Intentionally invalid pointer derived from external_buffer_id, mirroring
+  // maybe_bind_data for streamed WebGPU weights. Dereferencing it would fault.
+  void* dummy_ptr = reinterpret_cast<void*>(
+      static_cast<uintptr_t>(kExternalBufferId));
+  TfLiteTensor tflite_tensor =
+      MakeConstTensor(kTfLiteFloat32, dims.array, dummy_ptr, 4 * 6 * 4);
+  TfLiteContext context = {};
+  context.tensors = &tflite_tensor;
+  context.tensors_size = 1;
+
+  GraphFloat32 graph;
+  Node* fc = graph.NewNode();
+  fc->operation.type = ToString(OperationType::kFullyConnected);
+  Value* src = graph.NewValue();
+  src->tensor.shape = BHWC(1, 1, 1, 6);
+  src->tensor.type = DataType::kFloat16;
+  Value* weights = graph.NewValue();
+  weights->tensor.shape = BHWC(4, 1, 1, 6);
+  weights->tensor.type = DataType::kFloat32;
+  Value* dst = graph.NewValue();
+  dst->tensor.shape = BHWC(1, 1, 1, 4);
+  graph.AddConsumer(fc->id, src->id);
+  graph.AddConsumer(fc->id, weights->id);
+  graph.SetProducer(fc->id, dst->id);
+
+  ValueIdToSharedTensorMap weights_map;
+  ValueIdToSharedTensorMap params_map;
+  SharedMemoryManager mgr(
+      gpu_info, create_info, std::make_unique<GraphFloat32Adapter>(graph),
+      create_fn, &context, weights_map, params_map,
+      /*has_prepacked_tflite_tensors=*/false, /*serialization_cache=*/nullptr,
+      /*madvise_original_tensors=*/false,
+      /*experimental_int4_unpacking=*/false,
+      /*experimental_int2_unpacking=*/false,
+      /*create_tensor_from_device_buffer_func=*/nullptr,
+      /*maybe_bind_tensor_data_func=*/nullptr,
+      /*packing_lookup_func=*/nullptr,
+      /*maybe_get_external_buffer_id_func=*/
+      [kExternalBufferId](int) -> absl::StatusOr<uint32_t> {
+        return kExternalBufferId;
+      });
+  mgr.SetWeightsManager(std::make_shared<WeightsManager>());
+  mgr.EnableDeferredExternalFloatTensors();
+
+  ::litert::ml_drift::SharedTfliteTensor shared_info;
+  shared_info.tflite_tensor_id = 0;
+  shared_info.global_id = kExternalBufferId;
+
+  absl::flat_hash_map<ValueId, SharedMemoryManager::GlobalId> local_to_global;
+  ASSERT_OK(mgr.RegisterExternalConstantTensors(weights->id, shared_info,
+                                                local_to_global));
+
+  EXPECT_EQ(create_tensor_calls, 0);
+  EXPECT_EQ(weights->tensor.type, DataType::kFloat16);
+  ASSERT_EQ(mgr.GetDeferredFloatTensorConversions().size(), 1);
+  EXPECT_EQ(mgr.GetWeightIdToExternalBufferIdMap().at(weights->id),
+            kExternalBufferId);
+
+  // Seed gpu_model with an existing tensor id 5 to verify appended ids do not
+  // collide.
+  GpuModel gpu_model;
+  gpu_model.tensors.emplace(
+      5, TensorDescriptor(DataType::kFloat32, TensorStorageType::kBuffer,
+                          Layout::kLinear));
+  absl::flat_hash_map<ValueId, ValueId> io_mapping;
+  std::vector<WeightsManager::UploadWeightsInfo> upload_infos;
+  ASSERT_OK(mgr.AppendDeferredFloatTensorConversions(&gpu_model, &io_mapping,
+                                                     &upload_infos));
+
+  ASSERT_EQ(gpu_model.nodes.size(), 1);
+  ASSERT_EQ(upload_infos.size(), 1);
+  EXPECT_EQ(upload_infos[0].input_id, 6);
+  EXPECT_EQ(upload_infos[0].data, dummy_ptr);
+  EXPECT_EQ(upload_infos[0].size, 4 * 6 * sizeof(float));
+  EXPECT_EQ(io_mapping.at(7), weights->id);
+  EXPECT_EQ(gpu_model.tensors.at(6).GetDataType(), DataType::kFloat32);
+  EXPECT_EQ(gpu_model.tensors.at(6).GetLayout(), Layout::kLinear);
+  EXPECT_EQ(gpu_model.tensors.at(7).GetDataType(), DataType::kFloat16);
+  EXPECT_EQ(gpu_model.tensors.at(7).GetLayout(), Layout::kBHWC);
+  EXPECT_EQ(gpu_model.tensors.at(7).GetBHWCShape(), BHWC(4, 1, 1, 6));
+}
+
+TEST(SharedMemoryManagerTest, DeferredExternalFloatWithoutWeightsManagerFails) {
+  GpuInfo gpu_info = MakeDefaultGpuInfo();
+  gpu_info.gpu_api = GpuApi::kWebGpu;
+  CreateGpuModelInfo create_info;
+  create_info.precision = CalculationsPrecision::kF16;
+  create_info.storage_type = TensorStorageType::kBuffer;
+
+  auto create_fn =
+      [](TensorDescriptor& desc, size_t,
+         ::litert::ml_drift::ReleaseDataCallback,
+         std::unique_ptr<GpuSpatialTensor>& out) -> absl::Status {
+    out = std::make_unique<FakeGpuSpatialTensor>(desc);
+    return absl::OkStatus();
+  };
+
+  IntArrayGuard dims({2, 4});
+  TfLiteTensor tflite_tensor =
+      MakeConstTensor(kTfLiteFloat32, dims.array, nullptr, 2 * 4 * 4);
+  TfLiteContext context = {};
+  context.tensors = &tflite_tensor;
+  context.tensors_size = 1;
+
+  GraphFloat32 graph;
+  Value* weights = graph.NewValue();
+  weights->tensor.shape = BHWC(2, 1, 1, 4);
+  weights->tensor.type = DataType::kFloat32;
+
+  ValueIdToSharedTensorMap weights_map;
+  ValueIdToSharedTensorMap params_map;
+  SharedMemoryManager mgr(
+      gpu_info, create_info, std::make_unique<GraphFloat32Adapter>(graph),
+      create_fn, &context, weights_map, params_map,
+      /*has_prepacked_tflite_tensors=*/false, /*serialization_cache=*/nullptr,
+      /*madvise_original_tensors=*/false,
+      /*experimental_int4_unpacking=*/false,
+      /*experimental_int2_unpacking=*/false,
+      /*create_tensor_from_device_buffer_func=*/nullptr,
+      /*maybe_bind_tensor_data_func=*/nullptr,
+      /*packing_lookup_func=*/nullptr,
+      /*maybe_get_external_buffer_id_func=*/
+      [](int) -> absl::StatusOr<uint32_t> { return 42U; });
+  mgr.EnableDeferredExternalFloatTensors();
+
+  ::litert::ml_drift::SharedTfliteTensor shared_info;
+  shared_info.tflite_tensor_id = 0;
+  shared_info.global_id = 42;
+  absl::flat_hash_map<ValueId, SharedMemoryManager::GlobalId> local_to_global;
+  EXPECT_THAT(mgr.RegisterExternalConstantTensors(weights->id, shared_info,
+                                                  local_to_global),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
 }
 
 }  // namespace
