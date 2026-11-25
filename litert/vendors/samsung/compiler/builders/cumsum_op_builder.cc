@@ -20,12 +20,15 @@
 #include "litert/c/internal/litert_compiler_context.h"
 #include "litert/c/litert_common.h"
 #include "litert/cc/litert_expected.h"
+#include "litert/cc/litert_macros.h"
 #include "litert/compiler/cc/litert_model.h"
 #include "litert/vendors/samsung/compiler/builders/op_wrapper.h"
+#include "litert/vendors/samsung/compiler/builders/utils.h"
 
 namespace litert::samsung {
 
 constexpr int32_t kInputIndex = 0;
+constexpr int32_t kAxisIndex = 1;
 constexpr int32_t kOutputIndex = 0;
 
 Expected<OpWrapper> BuildCumsumOp(const LiteRtCompilerContext* ctx,
@@ -37,7 +40,14 @@ Expected<OpWrapper> BuildCumsumOp(const LiteRtCompilerContext* ctx,
 
   bool exclusive{};
   bool reverse{};
-  int32_t axis = 0;
+
+  LITERT_ASSIGN_OR_RETURN(auto axis,
+                          GetWeightDataAs<int32_t>(op.Inputs()[kAxisIndex]));
+  if (axis.size() != 1) {
+    return Error(kLiteRtStatusErrorUnsupported,
+                 "Cumsum axis must be a single value.");
+  }
+
   if (auto status = ctx->get_cumsum_exclusive_option(op.Get(), &exclusive);
       status != kLiteRtStatusOk) {
     return Error(status, "Fail to get exclusive.");
@@ -49,7 +59,7 @@ Expected<OpWrapper> BuildCumsumOp(const LiteRtCompilerContext* ctx,
 
   op_wrapper.AddParam("exclusive", static_cast<int32_t>(exclusive));
   op_wrapper.AddParam("reverse", static_cast<int32_t>(reverse));
-  op_wrapper.AddParam("axis", axis);
+  op_wrapper.AddParam("axis", axis[0]);
 
   return op_wrapper;
 }
