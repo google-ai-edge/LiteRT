@@ -15,7 +15,10 @@ limitations under the License.
 
 #include "tensor/runners/ml_drift/ml_drift_cl_model_runner.h"
 
+#include <stdlib.h>
+
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -25,8 +28,15 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/algorithm/container.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/status_matchers.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "ml_drift/cl/environment.h"  // from @ml_drift
+#include "ml_drift/cl/tensor.h"  // from @ml_drift
+#include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/precision.h"  // from @ml_drift
+#include "ml_drift/common/shape.h"  // from @ml_drift
+#include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "tensor/arithmetic.h"
 #include "tensor/backends/ml_drift/arithmetic_ml_drift.h"
 #include "tensor/datatypes.h"
@@ -36,6 +46,7 @@ limitations under the License.
 namespace litert::tensor {
 namespace {
 
+using ::absl_testing::StatusIs;
 using ::testing::FloatNear;
 using ::testing::Pointwise;
 
@@ -293,6 +304,59 @@ TEST(MlDriftModelRunnerTest, MlDriftBufferIO) {
   // Verify result.
   EXPECT_THAT(output_buf->Lock().As<const float>(),
               Pointwise(FloatNear(1e-6), {2.0f, 4.0f, 6.0f, 8.0f}));
+}
+
+TEST(MlDriftClBackendTest, StagingUploadThresholdStorageAndOverride) {
+  ml_drift::cl::Environment env;
+  ASSERT_OK(MlDriftClBackend::InitEnvironment(&env));
+  const bool is_mali = env.device().GetInfo().IsMali();
+  ml_drift::TensorDescriptor buffer_desc(ml_drift::DataType::kFloat32,
+                                         ml_drift::TensorStorageType::kBuffer,
+                                         ml_drift::Layout::kLinear);
+  constexpr size_t kLargeBytes = 128 * 1024;
+  EXPECT_FALSE(MlDriftClBackend::UseStagingUploadForConstTensor(
+      &env, buffer_desc, /*data_size=*/1024));
+  EXPECT_EQ(MlDriftClBackend::UseStagingUploadForConstTensor(
+                &env, buffer_desc, kLargeBytes),
+            !is_mali);
+  ml_drift::TensorDescriptor texture_desc(
+      ml_drift::DataType::kFloat32, ml_drift::TensorStorageType::kTexture2D,
+      ml_drift::Layout::kHWC);
+  EXPECT_FALSE(MlDriftClBackend::UseStagingUploadForConstTensor(
+      &env, texture_desc, kLargeBytes));
+  setenv("LRT_CL_STAGING_UPLOAD", "0", /*overwrite=*/1);
+  EXPECT_FALSE(MlDriftClBackend::UseStagingUploadForConstTensor(
+      &env, buffer_desc, kLargeBytes));
+  unsetenv("LRT_CL_STAGING_UPLOAD");
+}
+
+TEST(MlDriftClBackendTest, CreateConstTensorUploadsLargeBuffers) {
+  ml_drift::cl::Environment env;
+  ASSERT_OK(MlDriftClBackend::InitEnvironment(&env));
+  constexpr int kElements = 32 * 1024;
+  std::vector<float> values(kElements);
+  for (int i = 0; i < kElements; ++i) values[i] = static_cast<float>(i);
+  ml_drift::TensorDescriptor desc(ml_drift::DataType::kFloat32,
+                                  ml_drift::TensorStorageType::kBuffer,
+                                  ml_drift::Layout::kLinear);
+  desc.SetBHWDCShape(ml_drift::BHWDC(1, 1, 1, 1, kElements));
+  desc.UploadDataRaw(absl::MakeConstSpan(values));
+
+  ml_drift::cl::Tensor tensor;
+  ASSERT_OK(MlDriftClBackend::CreateConstTensor(&env, desc, &tensor));
+  ml_drift::TensorDescriptor read_back;
+  ASSERT_OK(tensor.ToDescriptor(&read_back, env.queue()));
+  const absl::Span<const uint8_t> bytes = read_back.GetData();
+  const absl::Span<const uint8_t> expected_bytes(
+      reinterpret_cast<const uint8_t*>(values.data()),
+      values.size() * sizeof(float));
+  EXPECT_EQ(bytes, expected_bytes);
+
+  // Data that doesn't cover the tensor is rejected.
+  const std::vector<uint8_t> short_data(16);
+  EXPECT_THAT(
+      MlDriftClBackend::WriteConstDataViaStaging(&env, short_data, &tensor),
+      StatusIs(absl::StatusCode::kInvalidArgument));
 }
 }  // namespace
 

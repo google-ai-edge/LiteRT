@@ -416,6 +416,7 @@ absl::StatusOr<ScaleZpInfo> CreateScaleAndZeroPointToFCTensor(
   ml_drift::OHWI scale_zp_shape;
   const PerChannelAffineQuantization* pcq_ptr = nullptr;
   const BlockwiseQuantization* bwq_ptr = nullptr;
+  bool is_bufferless_blockwise_stub = false;
   if (auto pcq =
           out_info.quantization->As<const PerChannelAffineQuantization>();
       pcq.ok()) {
@@ -464,12 +465,17 @@ absl::StatusOr<ScaleZpInfo> CreateScaleAndZeroPointToFCTensor(
           "num_blocks > 1."));
     }
     scale_zp_shape = ml_drift::OHWI(ohwi.o, 1, 1, num_blocks);
-    if (bwq_ptr->NumBlocks() !=
-        static_cast<size_t>(scale_zp_shape.DimensionsProduct())) {
-      return absl::InvalidArgumentError(
-          absl::StrCat("Weights tensor (", out_info.name, ") has ",
-                       bwq_ptr->NumBlocks(), " blockwise scales, expected ",
-                       scale_zp_shape.DimensionsProduct(), "."));
+    // Bufferless blockwise stubs carry no scales; their scale / zero-point
+    // descriptors come from the shared weights cache below.
+    is_bufferless_blockwise_stub = out_info.buffer == nullptr &&
+                                   bwq_ptr->IsMaterialized() &&
+                                   bwq_ptr->scales.empty();
+    const size_t num_scales =
+        static_cast<size_t>(scale_zp_shape.DimensionsProduct());
+    if (!is_bufferless_blockwise_stub && bwq_ptr->NumBlocks() != num_scales) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Weights tensor (", out_info.name, ") has ", bwq_ptr->NumBlocks(),
+          " blockwise scales, expected ", num_scales, "."));
     }
   } else {
     return absl::InvalidArgumentError("Unsupported quantization type");
@@ -511,6 +517,11 @@ absl::StatusOr<ScaleZpInfo> CreateScaleAndZeroPointToFCTensor(
         return ScaleZpInfo{scale_handle, zero_point_handle, scale_zp_shape};
       }
     }
+  }
+  if (is_bufferless_blockwise_stub) {
+    return absl::FailedPreconditionError(absl::StrCat(
+        "Bufferless blockwise weight stub '", out_info.name,
+        "' is missing cached scale/zero-point descriptors in shared weights"));
   }
 
   if (bwq_ptr != nullptr) {
