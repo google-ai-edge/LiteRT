@@ -47,9 +47,12 @@ limitations under the License.
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/crc/crc32c.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
+#include "absl/random/distributions.h"  // from @com_google_absl
+#include "absl/random/random.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/str_split.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "ml_drift/common/data_type.h"  // from @ml_drift
@@ -79,7 +82,7 @@ int64_t Seek(int fd, int64_t offset, int whence) {
 #else
 // `O_NONBLOCK` keeps `open()` from blocking on a FIFO at the cache path (which
 // is then rejected as not a regular file); it doesn't affect regular files.
-constexpr int kOpenFlags = O_CLOEXEC | O_NONBLOCK;
+constexpr int kOpenFlags = O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW;
 int64_t Seek(int fd, int64_t offset, int whence) {
   return lseek(fd, offset, whence);
 }
@@ -198,6 +201,36 @@ absl::StatusOr<Index> ParseIndex(absl::Span<const uint8_t> data) {
   if (pos != data.size()) {
     return absl::DataLossError("Trailing bytes in weight cache index");
   }
+  // Every weight is one region with a unique id and name, and the regions
+  // don't overlap, so a crafted index can't make one region load (or be
+  // copied by `Append()`) many times.
+  absl::flat_hash_set<uint32_t> ids;
+  absl::flat_hash_set<absl::string_view> names;
+  ids.reserve(index.entries.size());
+  names.reserve(index.entries.size());
+  // (offset, size) of every entry.
+  std::vector<std::pair<uint64_t, uint64_t>> ranges;
+  ranges.reserve(index.entries.size());
+  for (const IndexEntry& e : index.entries) {
+    if (e.value.id >= kFirstPaddingId || !ids.insert(e.value.id).second ||
+        !names.insert(e.name).second) {
+      return absl::DataLossError("Invalid weight cache index entry");
+    }
+    ranges.emplace_back(e.value.offset, e.value.size);
+  }
+  // Entries are non-empty, start at `kEntryAlignment` (as `InsertRaw()` writes
+  // them), and don't overlap, so `Append()` writes at most about the size of
+  // the input file.
+  std::sort(ranges.begin(), ranges.end());
+  uint64_t prev_end = 0;
+  for (const auto& [offset, size] : ranges) {
+    if (size == 0 || offset % PersistentWeightCache::kEntryAlignment != 0 ||
+        offset < prev_end || offset > index.data_end ||
+        size > index.data_end - offset) {
+      return absl::DataLossError("Invalid weight cache index entry");
+    }
+    prev_end = offset + size;
+  }
   return index;
 }
 
@@ -241,15 +274,256 @@ struct Mapping {
   ::ml_drift::ReleaseDataCallback release;
 };
 
-absl::Status OpenValidatedCache(
-    const std::string& path, uint64_t identifier,
-    std::unique_ptr<::ml_drift::SerializationWeightCache>* out_cache,
-    Index* out_index) {
+#if !defined(_WIN32)
+// The validated parent directory of a cache path, and the cache file name in
+// it.
+struct ValidatedParentDir {
+  int fd = -1;
+  std::string file_name;
+};
+
+// Flags to open a directory only to resolve paths relative to it, so that it
+// needs search (`x`) permission rather than read permission (e.g. Android's
+// `/data` and iOS container ancestors aren't readable by apps).
+#if defined(O_PATH)
+constexpr int kSearchDirFlags = O_PATH | O_DIRECTORY | O_CLOEXEC;
+#elif defined(O_SEARCH)
+constexpr int kSearchDirFlags = O_SEARCH | O_DIRECTORY | O_CLOEXEC;
+#else
+constexpr int kSearchDirFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+#endif
+
+#if defined(__ANDROID__)
+// Android IDs (`android_filesystem_config.h`) of the system user and group,
+// which own `/data`, `/data/data` and `/data/user`.
+constexpr uid_t kAndroidSystemId = 1000;
+
+// The group of the current app's cache directories (e.g. `u0_a123_cache`),
+// which only that app belongs to, or `getegid()` outside an app.
+gid_t AndroidAppCacheGid() {
+  constexpr uid_t kUserOffset = 100000;
+  constexpr uid_t kAppStart = 10000;
+  constexpr uid_t kAppEnd = 19999;
+  constexpr uid_t kCacheGidStart = 20000;
+  const uid_t uid = geteuid();
+  const uid_t app_id = uid % kUserOffset;
+  if (app_id < kAppStart || app_id > kAppEnd) return getegid();
+  return uid / kUserOffset * kUserOffset + kCacheGidStart +
+         (app_id - kAppStart);
+}
+#endif
+
+// Whether a directory owned by `uid` can be trusted: the current user, root,
+// or (for Android's system directories on the way to the app's data) the
+// system user.
+bool IsTrustedOwner(uid_t uid, bool is_ancestor) {
+  if (uid == geteuid() || uid == 0) return true;
+#if defined(__ANDROID__)
+  if (is_ancestor && uid == kAndroidSystemId) return true;
+#else
+  (void)is_ancestor;
+#endif
+  return false;
+}
+
+// Whether other users may add, remove or replace entries of the directory
+// `st`. A sticky directory (like `/tmp`) only lets them change their own
+// entries. A group-writable directory is only trusted for the root group, the
+// current user's private groups on Android (per-app, never shared), or
+// Android's system group on ancestors.
+bool IsWritableByOtherUsers(const struct stat& st, bool is_ancestor) {
+  if ((st.st_mode & S_ISVTX) != 0) return false;
+  if ((st.st_mode & S_IWOTH) != 0) return true;
+  if ((st.st_mode & S_IWGRP) == 0) return false;
+  if (is_ancestor && st.st_gid == 0) return false;
+#if defined(__ANDROID__)
+  if (st.st_gid == getegid() || st.st_gid == AndroidAppCacheGid()) {
+    return false;
+  }
+  if (is_ancestor && st.st_gid == kAndroidSystemId) return false;
+#endif
+  // Even the user's primary group may be shared (e.g. `staff` on macOS).
+  return true;
+}
+
+absl::Status ParentDirError(absl::string_view dir, int err) {
+  if (err == ENOENT) {
+    return absl::NotFoundError(absl::StrCat("No weight cache directory ", dir));
+  }
+  if (err == EACCES || err == EPERM || err == ENOTDIR || err == ELOOP) {
+    return absl::PermissionDeniedError(
+        absl::StrCat("Can't open the weight cache directory ", dir, ": ",
+                     std::strerror(err)));
+  }
+  return absl::UnavailableError(absl::StrCat(
+      "Can't open the weight cache directory ", dir, ": ", std::strerror(err)));
+}
+
+// Opens and validates the parent directory of `path`. The cache file, its
+// temporary files and the final rename are resolved relative to the returned
+// descriptor, so swapping a path component after validation can't redirect
+// them. The directory is resolved one component at a time with `O_NOFOLLOW`,
+// and every directory on the way must be owned by a trusted user and not be
+// writable by other users (unless sticky). A symlink is only followed if it is
+// owned by root or the current user, by walking its target through the same
+// checks (at most 40 symlinks, like the kernel). The parent itself must be
+// owned by the current user or root.
+absl::StatusOr<ValidatedParentDir> OpenValidatedParentDir(
+    absl::string_view path) {
+  constexpr int kMaxSymlinks = 40;
+  const size_t slash = path.find_last_of('/');
+  ValidatedParentDir result;
+  result.file_name = std::string(
+      slash == absl::string_view::npos ? path : path.substr(slash + 1));
+  if (result.file_name.empty() || result.file_name == "." ||
+      result.file_name == "..") {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Invalid weight cache path ", path));
+  }
+  const absl::string_view dir = slash == absl::string_view::npos
+                                    ? absl::string_view(".")
+                                : slash == 0 ? absl::string_view("/")
+                                             : path.substr(0, slash);
+  // A relative path is resolved from `/` through the working directory too, so
+  // that the working directory's ancestors are validated as well.
+  std::string absolute_dir(dir);
+  if (absolute_dir[0] != '/') {
+    std::string cwd(PATH_MAX, '\0');
+    if (getcwd(cwd.data(), cwd.size()) == nullptr) {
+      return ParentDirError(dir, errno);
+    }
+    cwd.resize(std::strlen(cwd.c_str()));
+    absolute_dir = absl::StrCat(cwd, "/", absolute_dir);
+  }
+  int fd = open("/", kSearchDirFlags);
+  if (fd < 0) return ParentDirError(dir, errno);
+  // Path components left to resolve, the next one at the back.
+  std::vector<std::string> parts;
+  for (absl::string_view part :
+       absl::StrSplit(absolute_dir, '/', absl::SkipEmpty())) {
+    parts.emplace(parts.begin(), part);
+  }
+  int symlinks = 0;
+  struct stat st;
+  while (!parts.empty()) {
+    if (fstat(fd, &st) != 0 ||
+        !IsTrustedOwner(st.st_uid, /*is_ancestor=*/true) ||
+        IsWritableByOtherUsers(st, /*is_ancestor=*/true)) {
+      close(fd);
+      return absl::PermissionDeniedError(
+          absl::StrCat("A directory on the weight cache path ", dir,
+                       " is not owned by the current user or root, or is "
+                       "writable by other users"));
+    }
+    const std::string name = std::move(parts.back());
+    parts.pop_back();
+    if (name == ".") continue;
+    const int next = openat(fd, name.c_str(), kSearchDirFlags | O_NOFOLLOW);
+    if (next >= 0) {
+      close(fd);
+      fd = next;
+      continue;
+    }
+    const int err = errno;
+    struct stat link_st;
+    if ((err != ELOOP && err != ENOTDIR) ||
+        fstatat(fd, name.c_str(), &link_st, AT_SYMLINK_NOFOLLOW) != 0 ||
+        !S_ISLNK(link_st.st_mode)) {
+      close(fd);
+      return ParentDirError(dir, err);
+    }
+    if (link_st.st_uid != 0 && link_st.st_uid != geteuid()) {
+      close(fd);
+      return absl::PermissionDeniedError(
+          absl::StrCat("Weight cache directory ", dir,
+                       " goes through a symlink owned by another user"));
+    }
+    std::string target(PATH_MAX, '\0');
+    const ssize_t len =
+        readlinkat(fd, name.c_str(), target.data(), target.size());
+    if (++symlinks > kMaxSymlinks || len <= 0 ||
+        static_cast<size_t>(len) >= target.size()) {
+      close(fd);
+      return ParentDirError(dir, len <= 0 ? errno : ELOOP);
+    }
+    target.resize(static_cast<size_t>(len));
+    if (target[0] == '/') {
+      const int root = open("/", kSearchDirFlags);
+      close(fd);
+      if (root < 0) return ParentDirError(dir, errno);
+      fd = root;
+    }
+    std::vector<std::string> target_parts;
+    for (absl::string_view part :
+         absl::StrSplit(target, '/', absl::SkipEmpty())) {
+      target_parts.emplace_back(part);
+    }
+    parts.insert(parts.end(), target_parts.rbegin(), target_parts.rend());
+  }
+  absl::Status status = absl::OkStatus();
+  if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
+    status = absl::PermissionDeniedError(
+        absl::StrCat("Weight cache directory ", dir, " is not a directory"));
+  } else if (!IsTrustedOwner(st.st_uid, /*is_ancestor=*/false)) {
+    status = absl::PermissionDeniedError(absl::StrCat(
+        "Weight cache directory ", dir, " is not owned by the current user"));
+  } else if (IsWritableByOtherUsers(st, /*is_ancestor=*/false)) {
+    status = absl::PermissionDeniedError(absl::StrCat(
+        "Weight cache directory ", dir, " is writable by other users"));
+  }
+  if (!status.ok()) {
+    close(fd);
+    return status;
+  }
+  result.fd = fd;
+  return result;
+}
+
+// A random 128-bit hex suffix for temporary file names, so other users of a
+// sticky directory can't pre-create them.
+std::string RandomTempSuffix() {
+  absl::BitGen gen;
+  return absl::StrCat(
+      absl::Hex(absl::Uniform<uint64_t>(gen), absl::kZeroPad16),
+      absl::Hex(absl::Uniform<uint64_t>(gen), absl::kZeroPad16));
+}
+#endif
+
+// Opens the cache file `path`; on POSIX, as `name` relative to the validated
+// parent directory `dir_fd` (see `OpenValidatedParentDir`).
+absl::StatusOr<int> OpenValidatedCacheFd(const std::string& path, int dir_fd,
+                                         const std::string& name) {
+#if defined(_WIN32)
+  (void)dir_fd;
+  (void)name;
   const int fd = open(path.c_str(), O_RDONLY | kOpenFlags);
+#else
+  const int fd = openat(dir_fd, name.c_str(), O_RDONLY | kOpenFlags);
+#endif
   if (fd < 0) {
     // Only a missing file is `NotFound` (built without a warning).
     if (errno == ENOENT) {
       return absl::NotFoundError(absl::StrCat("No weight cache at ", path));
+    }
+    if (errno == ELOOP) {
+      return absl::PermissionDeniedError(
+          absl::StrCat("Weight cache ", path, " must not be a symlink"));
+    }
+    // An existing file we may not read (e.g. another user's) or an unopenable
+    // special file (socket, device node) must not be replaced by a rebuild.
+    if (errno == EACCES || errno == EPERM
+#if defined(EOPNOTSUPP)
+        || errno == EOPNOTSUPP
+#endif
+#if defined(ENXIO)
+        || errno == ENXIO
+#endif
+#if defined(ENODEV)
+        || errno == ENODEV
+#endif
+    ) {
+      return absl::PermissionDeniedError(absl::StrCat(
+          "Can't open the weight cache ", path, ": ", std::strerror(errno)));
     }
     return absl::UnavailableError(absl::StrCat(
         "Can't open the weight cache ", path, ": ", std::strerror(errno)));
@@ -258,15 +532,37 @@ absl::Status OpenValidatedCache(
   struct stat st;
   if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
     close(fd);
-    return absl::FailedPreconditionError(
+    return absl::PermissionDeniedError(
         absl::StrCat("Weight cache ", path, " is not a regular file"));
   }
+  if (st.st_uid != geteuid()) {
+    close(fd);
+    return absl::PermissionDeniedError(absl::StrCat(
+        "Weight cache ", path, " is not owned by the current user"));
+  }
+  // Other users could modify (or truncate) a group- or world-writable file
+  // while it is mapped.
+  if ((st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+    close(fd);
+    return absl::PermissionDeniedError(
+        absl::StrCat("Weight cache ", path, " is writable by other users"));
+  }
 #endif
-  const int64_t file_size = Seek(fd, 0, SEEK_END);
-  Seek(fd, 0, SEEK_SET);
+  return fd;
+}
+
+absl::Status OpenValidatedCache(
+    const std::string& path, int dir_fd, const std::string& name,
+    uint64_t identifier,
+    std::unique_ptr<::ml_drift::SerializationWeightCache>* out_cache,
+    Index* out_index) {
+  const absl::StatusOr<int> fd = OpenValidatedCacheFd(path, dir_fd, name);
+  if (!fd.ok()) return fd.status();
+  const int64_t file_size = Seek(*fd, 0, SEEK_END);
+  Seek(*fd, 0, SEEK_SET);
   auto cache = std::make_unique<::ml_drift::SerializationWeightCache>();
-  // Owns `fd` from here.
-  if (absl::Status status = cache->Load(fd, identifier); !status.ok()) {
+  // Owns `*fd` from here.
+  if (absl::Status status = cache->Load(*fd, identifier); !status.ok()) {
     // `NotFound` here means the file is for another identifier.
     if (absl::IsNotFound(status)) {
       return absl::FailedPreconditionError(
@@ -295,8 +591,31 @@ PersistentWeightCache::PersistentWeightCache() = default;
 PersistentWeightCache::~PersistentWeightCache() {
   if (building_) {
     cache_.reset();
-    if (!tmp_path_.empty()) std::remove(tmp_path_.c_str());
+    RemoveTmpFile();
   }
+#if !defined(_WIN32)
+  if (dir_fd_ >= 0) close(dir_fd_);
+#endif
+}
+
+absl::Status PersistentWeightCache::OpenParentDir() {
+#if !defined(_WIN32)
+  if (dir_fd_ >= 0) return absl::OkStatus();
+  absl::StatusOr<ValidatedParentDir> dir = OpenValidatedParentDir(path_);
+  if (!dir.ok()) return dir.status();
+  dir_fd_ = dir->fd;
+  file_name_ = std::move(dir->file_name);
+#endif
+  return absl::OkStatus();
+}
+
+void PersistentWeightCache::RemoveTmpFile() {
+  if (tmp_path_.empty()) return;
+#if defined(_WIN32)
+  std::remove(tmp_path_.c_str());
+#else
+  unlinkat(dir_fd_, tmp_name_.c_str(), 0);
+#endif
 }
 
 absl::StatusOr<std::unique_ptr<PersistentWeightCache>>
@@ -304,11 +623,33 @@ PersistentWeightCache::Open(absl::string_view path, uint64_t identifier,
                             const Options& options) {
   std::unique_ptr<PersistentWeightCache> cache(new PersistentWeightCache());
   cache->path_ = std::string(path);
-  const absl::Status load_status = cache->Load(identifier, options);
-  if (load_status.ok()) return cache;
-  if (!absl::IsNotFound(load_status)) {
-    ABSL_LOG(WARNING) << "Rebuilding the GPU weight cache '" << path
-                      << "': " << load_status.message();
+  if (!options.force_rebuild) {
+    const absl::Status load_status = cache->Load(identifier, options);
+    if (load_status.ok()) return cache;
+    if (absl::IsPermissionDenied(load_status) || options.load_only) {
+      return load_status;
+    }
+    if (!absl::IsNotFound(load_status)) {
+      ABSL_LOG(WARNING) << "Rebuilding the GPU weight cache '" << path
+                        << "': " << load_status.message();
+    }
+  }
+  // Validate any pre-existing target before `StartBuild()` + `Finish()` can
+  // rename over it (also after a failed load, which may have failed to open
+  // it), refusing symlinks, special files, files owned or writable by other
+  // users, and any target that can't be opened for another reason.
+  const absl::Status dir_status = cache->OpenParentDir();
+  const absl::StatusOr<int> fd =
+      dir_status.ok() ? OpenValidatedCacheFd(cache->path_, cache->dir_fd_,
+                                             cache->file_name_)
+                      : absl::StatusOr<int>(dir_status);
+  if (fd.ok()) {
+    close(*fd);
+  } else if (!absl::IsNotFound(fd.status())) {
+    if (absl::IsPermissionDenied(fd.status())) {
+      return fd.status();
+    }
+    return absl::PermissionDeniedError(fd.status().message());
   }
   cache->descriptors_.clear();
   cache->mapped_.clear();
@@ -323,8 +664,9 @@ PersistentWeightCache::Open(absl::string_view path, uint64_t identifier,
 absl::Status PersistentWeightCache::Load(uint64_t identifier,
                                          const Options& options) {
   Index index;
-  if (absl::Status status =
-          OpenValidatedCache(path_, identifier, &cache_, &index);
+  if (absl::Status status = OpenParentDir(); !status.ok()) return status;
+  if (absl::Status status = OpenValidatedCache(path_, dir_fd_, file_name_,
+                                               identifier, &cache_, &index);
       !status.ok()) {
     return status;
   }
@@ -400,15 +742,28 @@ absl::Status PersistentWeightCache::StartBuild(uint64_t identifier) {
     if (fd < 0 && errno != EEXIST) break;
   }
 #else
-  std::string tmpl = absl::StrCat(path_, ".tmp.XXXXXX");
-  fd = mkstemp(tmpl.data());
+  if (absl::Status status = OpenParentDir(); !status.ok()) {
+    if (absl::IsPermissionDenied(status)) return status;
+    return absl::UnavailableError(
+        absl::StrCat("Can't create a temporary weight cache file for ", path_,
+                     ": ", status.message()));
+  }
+  // Created with `O_EXCL` relative to the validated parent directory, under
+  // a random name that other users of a sticky directory can't pre-create.
+  for (int attempt = 0; attempt < 16 && fd < 0; ++attempt) {
+    tmp_name_ = absl::StrCat(file_name_, ".tmp.", RandomTempSuffix());
+    fd = openat(dir_fd_, tmp_name_.c_str(),
+                O_RDWR | O_CREAT | O_EXCL | kOpenFlags, 0600);
+    if (fd < 0 && errno != EEXIST) break;
+  }
   if (fd >= 0) {
-    fcntl(fd, F_SETFD, FD_CLOEXEC);
-    tmp_path_ = std::move(tmpl);
+    tmp_path_ = absl::StrCat(path_.substr(0, path_.size() - file_name_.size()),
+                             tmp_name_);
   }
 #endif
   if (fd < 0) {
     tmp_path_.clear();
+    tmp_name_.clear();
     return absl::UnavailableError(
         absl::StrCat("Can't create a temporary weight cache file for ", path_,
                      ": ", std::strerror(errno)));
@@ -417,8 +772,9 @@ absl::Status PersistentWeightCache::StartBuild(uint64_t identifier) {
   // Owns `fd` from here.
   if (absl::Status status = cache_->StartBuild(fd, identifier); !status.ok()) {
     cache_.reset();
-    std::remove(tmp_path_.c_str());
+    RemoveTmpFile();
     tmp_path_.clear();
+    tmp_name_.clear();
     return status;
   }
   build_fd_ = fd;
@@ -519,10 +875,14 @@ absl::Status PersistentWeightCache::Append(
         extra_entries,
     bool verify_all_bytes) {
   if (extra_entries.empty()) return absl::OkStatus();
+  PersistentWeightCache next;
+  next.path_ = std::string(path);
+  if (absl::Status status = next.OpenParentDir(); !status.ok()) return status;
   std::unique_ptr<::ml_drift::SerializationWeightCache> old_cache;
   Index old_index;
-  if (absl::Status status = OpenValidatedCache(std::string(path), identifier,
-                                               &old_cache, &old_index);
+  if (absl::Status status =
+          OpenValidatedCache(next.path_, next.dir_fd_, next.file_name_,
+                             identifier, &old_cache, &old_index);
       !status.ok()) {
     return status;
   }
@@ -541,8 +901,6 @@ absl::Status PersistentWeightCache::Append(
   }
   if (to_add.empty()) return absl::OkStatus();
 
-  PersistentWeightCache next;
-  next.path_ = std::string(path);
   if (absl::Status status = next.StartBuild(identifier); !status.ok()) {
     return status;
   }
@@ -628,15 +986,17 @@ absl::Status PersistentWeightCache::Finish() {
           "Can't move ", tmp_path_, " to ", path_, ": error ", GetLastError()));
     }
 #else
-    if (std::rename(tmp_path_.c_str(), path_.c_str()) != 0) {
+    if (renameat(dir_fd_, tmp_name_.c_str(), dir_fd_, file_name_.c_str()) !=
+        0) {
       status = absl::UnavailableError(absl::StrCat("Can't rename ", tmp_path_,
                                                    " to ", path_, ": ",
                                                    std::strerror(errno)));
     }
 #endif
   }
-  if (!status.ok() && !tmp_path_.empty()) std::remove(tmp_path_.c_str());
+  if (!status.ok()) RemoveTmpFile();
   tmp_path_.clear();
+  tmp_name_.clear();
   return status;
 }
 

@@ -47,6 +47,14 @@ struct PersistentWeightCacheOptions {
   // byte would page in the whole file when mapping); the index and the file
   // size are always checked.
   bool verify_all_bytes = true;
+  // Only loads an existing valid cache: on a miss, `Open` returns the load
+  // error instead of starting a new build (no rebuild warning, no temporary
+  // file).
+  bool load_only = false;
+  // Skips loading and starts a new build, which atomically replaces the file
+  // at the path when the build finishes (e.g. after its contents were
+  // rejected).
+  bool force_rebuild = false;
 };
 
 // A file of packed constant weight descriptors (the GPU-layout weights of
@@ -147,6 +155,11 @@ class PersistentWeightCache {
  private:
   PersistentWeightCache();
 
+  // POSIX: opens and validates the parent directory of `path_` once; every
+  // later file operation is relative to it. No-op on Windows.
+  absl::Status OpenParentDir();
+  // Removes the temporary file being built, if any.
+  void RemoveTmpFile();
   absl::Status Load(uint64_t identifier, const Options& options);
   absl::Status StartBuild(uint64_t identifier);
   absl::Status InsertRaw(const std::string& name,
@@ -159,6 +172,11 @@ class PersistentWeightCache {
 
   std::string path_;
   std::string tmp_path_;
+  // POSIX: the validated parent directory of `path_`, and the names of the
+  // cache and temporary files in it.
+  int dir_fd_ = -1;
+  std::string file_name_;
+  std::string tmp_name_;
   std::unique_ptr<::ml_drift::SerializationWeightCache> cache_;
   bool loaded_ = false;
   bool building_ = false;
