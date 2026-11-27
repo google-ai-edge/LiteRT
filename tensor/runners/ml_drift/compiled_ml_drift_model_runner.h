@@ -17,10 +17,12 @@ limitations under the License.
 #define THIRD_PARTY_ODML_LITERT_TENSOR_RUNNERS_COMPILED_ML_DRIFT_MODEL_RUNNER_H_
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -516,6 +518,9 @@ inline ml_drift::TensorDescriptor BuildBlockwiseScaleOrZpDescriptor(
     td.UpdateToSupportedStorageType(gpu_info, td.GetBHWDCShape()).IgnoreError();
     return td;
   }
+  ABSL_DCHECK_GT(shape.o, 0);
+  ABSL_DCHECK_GT(shape.i, 0);
+  ABSL_DCHECK_GE(raw_values.size(), static_cast<size_t>(shape.o) * shape.i);
   const int o_ch = shape.o;
   const int num_blocks = shape.i;
   const int o_slices = ml_drift::DivideRoundUp(o_ch, 4);
@@ -1647,7 +1652,8 @@ class CompiledMlDriftModelRunner {
     }
     if (auto bq = info.quantization->As<const graph::BlockwiseQuantization>();
         bq.ok() && info.shape.size() == 2 && bq->quantized_dimension == 0 &&
-        bq->block_size == info.shape[1] && bq->zero_points.IsSymmetric()) {
+        bq->block_size == info.shape[1] && bq->zero_points.IsSymmetric() &&
+        !bq->MayHaveFloatZeroPoints()) {
       return true;
     }
     return false;
@@ -1934,6 +1940,10 @@ class CompiledMlDriftModelRunner {
     std::vector<PackedWeightJob> jobs = CollectPackedWeightJobs(execution_plan);
     if (jobs.empty()) return absl::OkStatus();
     const size_t max_threads = GetWeightPrepThreads();
+    const ml_drift::GpuInfo& gpu_info = model_builder_->gpu_info();
+    const ml_drift::DataType float_type = conversion_ctx_.default_float_type;
+    const ml_drift::TensorStorageType default_2d_storage =
+        DefaultBlockwiseScaleStorageType(gpu_info, float_type);
 
     absl::Duration int4_time = absl::ZeroDuration();
     absl::Duration int2_time = absl::ZeroDuration();
@@ -1983,7 +1993,92 @@ class CompiledMlDriftModelRunner {
       if (!info.name.empty()) {
         conversion_ctx_.weight_name_to_handle.insert({info.name, gpu_handle});
       }
-      MaybeReleaseFusedHostBuffer(job.tensor, info);
+      // Stream blockwise scales and zero-points in the same unpack pass as the
+      // weights so lazy weights only unpack once and release before the next
+      // batch.
+      bool blockwise_params_ready = true;
+      if (info.quantization != nullptr) {
+        auto bwq = info.quantization->As<const BlockwiseQuantization>();
+        if (bwq.ok()) {
+          blockwise_params_ready = false;
+          if (conversion_ctx_.shared_weight_descriptors != nullptr &&
+              !info.name.empty() && bwq->quantized_dimension == 0 &&
+              bwq->block_size > 0 && job.ohwi.o > 1 &&
+              job.ohwi.i % bwq->block_size == 0) {
+            const int num_blocks = job.ohwi.i / bwq->block_size;
+            if (num_blocks >= 1 && bwq->block_size % 4 == 0) {
+              const ml_drift::OHWI scale_shape(job.ohwi.o, 1, 1, num_blocks);
+              if (bwq->NumBlocks() ==
+                  static_cast<size_t>(scale_shape.DimensionsProduct())) {
+                const std::string scale_key = absl::StrCat(
+                    info.name, ":scale:", static_cast<int>(float_type));
+                const std::string f32_scale_key = absl::StrCat(
+                    info.name, ":scale:",
+                    static_cast<int>(ml_drift::DataType::kFloat32));
+                const std::string zp_key = absl::StrCat(
+                    info.name, ":zp:", static_cast<int>(float_type));
+                bwq->EnsureMaterialized();
+                const bool need_scale =
+                    !conversion_ctx_.shared_weight_descriptors->contains(
+                        scale_key) &&
+                    !(job.has_fc && !job.is_embedding &&
+                      float_type == ml_drift::DataType::kFloat16 &&
+                      conversion_ctx_.shared_weight_descriptors->contains(
+                          f32_scale_key));
+                const bool need_zp =
+                    !bwq->zero_points.IsSymmetric() &&
+                    !conversion_ctx_.shared_weight_descriptors->contains(
+                        zp_key);
+                if (need_scale || need_zp) {
+                  const ml_drift::TensorStorageType f32_2d_storage =
+                      float_type == ml_drift::DataType::kFloat32
+                          ? default_2d_storage
+                          : DefaultBlockwiseScaleStorageType(
+                                gpu_info, ml_drift::DataType::kFloat32);
+                  PreparedBlockwiseScale prepared_scale =
+                      BuildPreparedBlockwiseScale(
+                          gpu_info, *bwq, scale_shape, info.type, float_type,
+                          default_2d_storage, f32_2d_storage, job.has_fc,
+                          job.is_embedding);
+                  LRT_TENSOR_RETURN_IF_ERROR(StorePreparedBlockwiseScale(
+                      info.name, float_type, prepared_scale));
+                }
+                const bool has_scale =
+                    conversion_ctx_.shared_weight_descriptors->contains(
+                        scale_key) ||
+                    (job.has_fc && !job.is_embedding &&
+                     float_type == ml_drift::DataType::kFloat16 &&
+                     conversion_ctx_.shared_weight_descriptors->contains(
+                         f32_scale_key));
+                const bool has_zp =
+                    bwq->zero_points.IsSymmetric() ||
+                    conversion_ctx_.shared_weight_descriptors->contains(zp_key);
+                blockwise_params_ready = has_scale && has_zp;
+              }
+            }
+          }
+        }
+      }
+      bool only_fc_consumers = !job.is_embedding;
+      if (only_fc_consumers) {
+        for (const std::weak_ptr<graph::Operation>& weak_op : info.consumers) {
+          if (std::shared_ptr<graph::Operation> consumer = weak_op.lock();
+              consumer != nullptr && consumer->GetName() != "FullyConnected") {
+            only_fc_consumers = false;
+            break;
+          }
+        }
+      }
+      // Evict lazy payloads (and recursively any fused part buffers) before
+      // `MaybeReleaseFusedHostBuffer` clears `info.buffer`.
+      if (blockwise_params_ready) {
+        if (only_fc_consumers && info.buffer != nullptr && !info.name.empty() &&
+            conversion_ctx_.shared_weight_descriptors != nullptr &&
+            conversion_ctx_.shared_weight_descriptors->contains(info.name)) {
+          info.buffer->ReleaseMaterializedData();
+        }
+        MaybeReleaseFusedHostBuffer(job.tensor, info);
+      }
       return absl::OkStatus();
     };
 
@@ -2153,6 +2248,145 @@ class CompiledMlDriftModelRunner {
     return absl::OkStatus();
   }
 
+  struct PreparedBlockwiseScale {
+    std::optional<ml_drift::TensorDescriptor> scale_td;
+    std::optional<ml_drift::TensorDescriptor> promoted_scale_td;
+    int pow2_shift = 0;
+    std::optional<ml_drift::TensorDescriptor> pow2_scale_td;
+    std::optional<ml_drift::TensorDescriptor> zp_td;
+    absl::Status status;
+  };
+
+  static ml_drift::TensorStorageType DefaultBlockwiseScaleStorageType(
+      const ml_drift::GpuInfo& gpu_info, ml_drift::DataType float_type) {
+    float probe_vals[8] = {};
+    ml_drift::Tensor<ml_drift::OHWI, ml_drift::DataType::kFloat32> probe;
+    probe.shape = ml_drift::OHWI(4, 1, 1, 2);
+    probe.spanned_data = absl::MakeSpan(probe_vals, 8);
+    return ml_drift::ScaleOrZeroPointToTensorDesc(gpu_info, probe, float_type)
+        .GetStorageType();
+  }
+
+  static PreparedBlockwiseScale BuildPreparedBlockwiseScale(
+      const ml_drift::GpuInfo& gpu_info, const BlockwiseQuantization& bwq,
+      const ml_drift::OHWI& scale_shape, Type weight_type,
+      ml_drift::DataType float_type,
+      ml_drift::TensorStorageType default_2d_storage,
+      ml_drift::TensorStorageType f32_2d_storage, bool has_fc,
+      bool is_embedding) {
+    PreparedBlockwiseScale result;
+    const size_t expected_blocks =
+        static_cast<size_t>(scale_shape.DimensionsProduct());
+    if (bwq.scales.size() != expected_blocks) {
+      result.status = absl::InternalError(
+          absl::StrCat("Expected ", expected_blocks, " blockwise scales, got ",
+                       bwq.scales.size()));
+      return result;
+    }
+    // Match `CreateScaleAndZeroPointToFCTensor` / `BuildPow2RescaledFp16Scale`:
+    // promote FC blockwise scales with FP16 subnormals to kFloat32 and cache
+    // the power-of-two rescaled FP16 descriptor for multi-token prefill.
+    constexpr float kMinNormalFp16Scale = 1.220703125e-4f;
+    constexpr int kMaxFp16ScalePow2Shift = 4;
+    float min_abs = std::numeric_limits<float>::infinity();
+    float max_abs = 0.0f;
+    if (has_fc && float_type == ml_drift::DataType::kFloat16) {
+      for (const float v : bwq.scales) {
+        const float abs_v = std::fabs(v);
+        if (abs_v > 0.0f) {
+          min_abs = std::min(min_abs, abs_v);
+          max_abs = std::max(max_abs, abs_v);
+        }
+      }
+    }
+    const bool promote_to_f32 = has_fc &&
+                                float_type == ml_drift::DataType::kFloat16 &&
+                                min_abs < kMinNormalFp16Scale;
+    if (!promote_to_f32 || is_embedding) {
+      result.scale_td =
+          ml_drift_runner_internal::BuildBlockwiseScaleOrZpDescriptor(
+              gpu_info, bwq.scales, scale_shape, float_type,
+              default_2d_storage);
+    }
+    if (promote_to_f32) {
+      result.promoted_scale_td =
+          ml_drift_runner_internal::BuildBlockwiseScaleOrZpDescriptor(
+              gpu_info, bwq.scales, scale_shape, ml_drift::DataType::kFloat32,
+              f32_2d_storage);
+      const float max_q = weight_type == Type::kI2
+                              ? 2.0f
+                              : (weight_type == Type::kI4
+                                     ? 8.0f
+                                     : (weight_type == Type::kI8 ? 128.0f
+                                                                 : 0.0f));
+      if (max_q > 0.0f) {
+        int shift = 0;
+        while (shift < kMaxFp16ScalePow2Shift &&
+               std::ldexp(min_abs, shift) < kMinNormalFp16Scale) {
+          ++shift;
+        }
+        if (shift > 0 && std::ldexp(min_abs, shift) >= kMinNormalFp16Scale &&
+            std::ldexp(max_abs, shift) * max_q <= 1.0f) {
+          std::vector<float> rescaled(bwq.scales.size());
+          for (size_t i = 0; i < bwq.scales.size(); ++i) {
+            rescaled[i] = std::ldexp(bwq.scales[i], shift);
+          }
+          result.pow2_shift = shift;
+          result.pow2_scale_td =
+              ml_drift_runner_internal::BuildBlockwiseScaleOrZpDescriptor(
+                  gpu_info, rescaled, scale_shape, ml_drift::DataType::kFloat16,
+                  default_2d_storage);
+        }
+      }
+    }
+    if (!bwq.zero_points.IsSymmetric()) {
+      absl::StatusOr<std::vector<float>> zp_floats =
+          bwq.zero_points.template CopyAs<float>(bwq.scales.size());
+      if (!zp_floats.ok()) {
+        result.status = zp_floats.status();
+        return result;
+      }
+      result.zp_td =
+          ml_drift_runner_internal::BuildBlockwiseScaleOrZpDescriptor(
+              gpu_info, *zp_floats, scale_shape, float_type,
+              default_2d_storage);
+    }
+    return result;
+  }
+
+  absl::Status StorePreparedBlockwiseScale(absl::string_view tensor_name,
+                                           ml_drift::DataType float_type,
+                                           PreparedBlockwiseScale& prepared,
+                                           size_t* scale_bytes = nullptr) {
+    LRT_TENSOR_RETURN_IF_ERROR(prepared.status);
+    auto store_one = [&](const std::string& key,
+                         std::optional<ml_drift::TensorDescriptor>& td) {
+      if (!td.has_value() ||
+          conversion_ctx_.shared_weight_descriptors->contains(key)) {
+        return;
+      }
+      if (scale_bytes != nullptr) {
+        *scale_bytes += td->GetData().size();
+      }
+      StoreSharedWeightDescriptor(key, std::move(*td));
+    };
+    store_one(
+        absl::StrCat(tensor_name, ":scale:", static_cast<int>(float_type)),
+        prepared.scale_td);
+    store_one(absl::StrCat(tensor_name, ":scale:",
+                           static_cast<int>(ml_drift::DataType::kFloat32)),
+              prepared.promoted_scale_td);
+    if (prepared.pow2_shift > 0) {
+      store_one(absl::StrCat(tensor_name, ":scale_p2_", prepared.pow2_shift,
+                             ":",
+                             static_cast<int>(ml_drift::DataType::kFloat16)),
+                prepared.pow2_scale_td);
+    }
+    store_one(absl::StrCat(tensor_name, ":zp:", static_cast<int>(float_type)),
+              prepared.zp_td);
+    return absl::OkStatus();
+  }
+
   // Pre-packs blockwise quantization scale and zero-point descriptors in
   // parallel into `shared_weight_descriptors` (streaming straight to `.mdwc`
   // when `shared_weights_->on_pack` is active) so `AppendGpuModelBuilder`
@@ -2163,27 +2397,39 @@ class CompiledMlDriftModelRunner {
       return absl::OkStatus();
     }
     const ml_drift::DataType float_type = conversion_ctx_.default_float_type;
+    const bool streaming = HasOnPack();
+    // When streaming INT4/INT2 packing without GPU weight conversion, defer
+    // those tensors' scales to `StreamPrepareInt4Weights` so lazy GGUF buffers
+    // unpack once per batch and release immediately.
+    const bool defer_packed_weights =
+        streaming && !GpuWeightConversionEnabled();
     struct ScaleJob {
-      std::string scale_key;
-      std::string zp_key;
+      std::string tensor_name;
+      Type weight_type = Type::kFP32;
       ml_drift::OHWI shape;
       const BlockwiseQuantization* bwq = nullptr;
-      bool has_zp = false;
+      bool has_fc = false;
+      bool is_embedding = false;
     };
     std::vector<ScaleJob> jobs;
-    absl::flat_hash_set<std::string> seen_keys;
+    absl::flat_hash_map<std::string, size_t> job_index;
     for (const graph::Operation* op : execution_plan) {
-      if (op->GetName() != "FullyConnected" &&
-          op->GetName() != "EmbeddingLookup") {
+      const bool is_fc = op->GetName() == "FullyConnected";
+      const bool is_emb = op->GetName() == "EmbeddingLookup";
+      if (!is_fc && !is_emb) {
         continue;
       }
       const auto info = graph::GetInfo(op->inputs[1]);
       if (!info.ok() || info->name.empty() || info->quantization == nullptr) {
         continue;
       }
+      if (auto it = job_index.find(info->name); it != job_index.end()) {
+        if (is_fc) jobs[it->second].has_fc = true;
+        if (is_emb) jobs[it->second].is_embedding = true;
+        continue;
+      }
       auto bwq = info->quantization->As<const BlockwiseQuantization>();
-      if (!bwq.ok() || bwq->scales.empty() || bwq->quantized_dimension != 0 ||
-          bwq->block_size <= 0) {
+      if (!bwq.ok() || bwq->quantized_dimension != 0 || bwq->block_size <= 0) {
         continue;
       }
       auto bhwc = ShapeToBHWC(info->shape);
@@ -2193,70 +2439,66 @@ class CompiledMlDriftModelRunner {
       const int num_blocks = ohwi.i / bwq->block_size;
       if (num_blocks <= 1 || bwq->block_size % 4 != 0) continue;
       const ml_drift::OHWI scale_shape(ohwi.o, 1, 1, num_blocks);
-      if (bwq->scales.size() !=
-          static_cast<size_t>(scale_shape.DimensionsProduct())) {
+      const size_t expected_blocks =
+          static_cast<size_t>(scale_shape.DimensionsProduct());
+      if (bwq->NumBlocks() != expected_blocks) {
         continue;
       }
-      // `CreateScaleAndZeroPointToFCTensor` promotes FP16 FullyConnected scales
-      // with FP16-subnormal values to FP32 (or rescales them by a power of
-      // two). Leave those to that path instead of caching lossy FP16 scales
-      // here, which it would pick up before trying the promotion.
-      if (float_type == ml_drift::DataType::kFloat16 &&
-          op->GetName() == "FullyConnected" &&
-          std::any_of(bwq->scales.begin(), bwq->scales.end(), [](float v) {
-            // Same threshold as `kMinNormalFp16Scale` in
-            // arithmetic_ml_drift.cc.
-            constexpr float kMinNormalFp16Scale = 1.220703125e-4f;
-            return (v > 0.0f && v < kMinNormalFp16Scale) ||
-                   (v < 0.0f && v > -kMinNormalFp16Scale);
-          })) {
+      if (bwq->scales.empty() &&
+          (bwq->IsMaterialized() || info->buffer == nullptr)) {
         continue;
       }
-      std::string scale_key =
+      if (defer_packed_weights &&
+          (info->type == Type::kI4 || info->type == Type::kI2) &&
+          info->buffer != nullptr &&
+          !conversion_ctx_.external_weight_names.contains(info->name) &&
+          !conversion_ctx_.shared_weight_descriptors->contains(info->name)) {
+        continue;
+      }
+      const std::string scale_key =
           absl::StrCat(info->name, ":scale:", static_cast<int>(float_type));
-      if (!seen_keys.insert(scale_key).second) continue;
-      const bool has_zp = !bwq->zero_points.IsSymmetric();
-      std::string zp_key =
-          has_zp
-              ? absl::StrCat(info->name, ":zp:", static_cast<int>(float_type))
-              : std::string();
+      const std::string f32_scale_key = absl::StrCat(
+          info->name, ":scale:",
+          static_cast<int>(ml_drift::DataType::kFloat32));
+      const bool may_have_zp =
+          !bwq->zero_points.IsSymmetric() || bwq->MayHaveFloatZeroPoints();
+      const std::string zp_key =
+          absl::StrCat(info->name, ":zp:", static_cast<int>(float_type));
       const bool scale_cached =
-          conversion_ctx_.shared_weight_descriptors->contains(scale_key);
+          conversion_ctx_.shared_weight_descriptors->contains(scale_key) ||
+          (is_fc && float_type == ml_drift::DataType::kFloat16 &&
+           conversion_ctx_.shared_weight_descriptors->contains(f32_scale_key));
       const bool zp_cached =
-          !has_zp ||
+          !may_have_zp ||
           conversion_ctx_.shared_weight_descriptors->contains(zp_key);
       if (scale_cached && zp_cached) continue;
-      jobs.push_back(ScaleJob{.scale_key = std::move(scale_key),
-                              .zp_key = std::move(zp_key),
+      job_index[info->name] = jobs.size();
+      jobs.push_back(ScaleJob{.tensor_name = info->name,
+                              .weight_type = info->type,
                               .shape = scale_shape,
                               .bwq = &(*bwq),
-                              .has_zp = has_zp});
+                              .has_fc = is_fc,
+                              .is_embedding = is_emb});
     }
     if (jobs.empty()) return absl::OkStatus();
 
     const ml_drift::GpuInfo& gpu_info = model_builder_->gpu_info();
-    float probe_vals[8] = {};
-    ml_drift::Tensor<ml_drift::OHWI, ml_drift::DataType::kFloat32> probe;
-    probe.shape = ml_drift::OHWI(4, 1, 1, 2);
-    probe.spanned_data = absl::MakeSpan(probe_vals, 8);
     const ml_drift::TensorStorageType default_2d_storage =
-        ml_drift::ScaleOrZeroPointToTensorDesc(gpu_info, probe, float_type)
-            .GetStorageType();
+        DefaultBlockwiseScaleStorageType(gpu_info, float_type);
+    const ml_drift::TensorStorageType f32_2d_storage =
+        float_type == ml_drift::DataType::kFloat32
+            ? default_2d_storage
+            : DefaultBlockwiseScaleStorageType(gpu_info,
+                                               ml_drift::DataType::kFloat32);
 
     const size_t max_threads = GetWeightPrepThreads();
-    const bool streaming = HasOnPack();
     const size_t batch_cap = streaming ? 32 : jobs.size();
     const absl::Time scale_start = absl::Now();
     size_t scale_bytes = 0;
-    struct PreparedScale {
-      ml_drift::TensorDescriptor scale_td;
-      std::optional<ml_drift::TensorDescriptor> zp_td;
-      absl::Status status;
-    };
     for (size_t begin = 0; begin < jobs.size();) {
       const size_t end = std::min(begin + batch_cap, jobs.size());
       const size_t batch_len = end - begin;
-      std::vector<PreparedScale> out(batch_len);
+      std::vector<PreparedBlockwiseScale> out(batch_len);
       const size_t num_workers = std::min(max_threads, batch_len);
       ParallelFor(
           num_workers, /*min_grain=*/1,
@@ -2264,41 +2506,19 @@ class CompiledMlDriftModelRunner {
             for (size_t w = w_begin; w < w_end; ++w) {
               for (size_t i = w; i < batch_len; i += num_workers) {
                 const ScaleJob& job = jobs[begin + i];
-                out[i].scale_td =
-                    ml_drift_runner_internal::BuildBlockwiseScaleOrZpDescriptor(
-                        gpu_info, job.bwq->scales, job.shape, float_type,
-                        default_2d_storage);
-                if (job.has_zp) {
-                  absl::StatusOr<std::vector<float>> zp_floats =
-                      job.bwq->zero_points.template CopyAs<float>(
-                          job.bwq->scales.size());
-                  if (!zp_floats.ok()) {
-                    out[i].status = zp_floats.status();
-                    continue;
-                  }
-                  out[i].zp_td = ml_drift_runner_internal::
-                      BuildBlockwiseScaleOrZpDescriptor(gpu_info, *zp_floats,
-                                                        job.shape, float_type,
-                                                        default_2d_storage);
-                }
+                job.bwq->EnsureMaterialized();
+                out[i] = BuildPreparedBlockwiseScale(
+                    gpu_info, *job.bwq, job.shape, job.weight_type, float_type,
+                    default_2d_storage, f32_2d_storage, job.has_fc,
+                    job.is_embedding);
               }
             }
           },
           num_workers);
       for (size_t i = 0; i < batch_len; ++i) {
         const ScaleJob& job = jobs[begin + i];
-        if (!out[i].status.ok()) return out[i].status;
-        if (!conversion_ctx_.shared_weight_descriptors->contains(
-                job.scale_key)) {
-          scale_bytes += out[i].scale_td.GetData().size();
-          StoreSharedWeightDescriptor(job.scale_key,
-                                      std::move(out[i].scale_td));
-        }
-        if (job.has_zp && out[i].zp_td.has_value() &&
-            !conversion_ctx_.shared_weight_descriptors->contains(job.zp_key)) {
-          scale_bytes += out[i].zp_td->GetData().size();
-          StoreSharedWeightDescriptor(job.zp_key, std::move(*out[i].zp_td));
-        }
+        LRT_TENSOR_RETURN_IF_ERROR(StorePreparedBlockwiseScale(
+            job.tensor_name, float_type, out[i], &scale_bytes));
       }
       begin = end;
     }

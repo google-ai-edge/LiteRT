@@ -670,6 +670,69 @@ absl::StatusOr<ScaleZpInfo> CreateScaleAndZeroPointToFCTensor(
           "num_blocks > 1."));
     }
     scale_zp_shape = ml_drift::OHWI(ohwi.o, 1, 1, num_blocks);
+    const std::string precheck_zp_key =
+        !out_info.name.empty()
+            ? absl::StrCat(out_info.name, ":zp:", static_cast<int>(float_type))
+            : std::string();
+    if (bwq_ptr->scales.empty() && !bwq_ptr->IsMaterialized()) {
+      // Unmaterialized or evicted lazy blockwise weights can reuse cached
+      // descriptors directly without rematerializing host scales or payloads.
+      if (!out_info.name.empty()) {
+        const bool weight_is_cached =
+            ctx.shared_weight_descriptors != nullptr &&
+            ctx.shared_weight_descriptors->contains(out_info.name);
+        const bool needs_zp =
+            weight_is_cached
+                ? ctx.shared_weight_descriptors->contains(precheck_zp_key)
+                : (!bwq_ptr->zero_points.IsSymmetric() ||
+                   bwq_ptr->MayHaveFloatZeroPoints());
+        const auto try_precheck_scale = [&](ml_drift::DataType cand_type)
+            -> std::optional<ScaleZpInfo> {
+          const std::string cand_key = absl::StrCat(
+              out_info.name, ":scale:", static_cast<int>(cand_type));
+          auto scale_it = ctx.weight_name_to_handle.find(cand_key);
+          auto zp_it = ctx.weight_name_to_handle.find(precheck_zp_key);
+          if (scale_it != ctx.weight_name_to_handle.end() &&
+              (!needs_zp || zp_it != ctx.weight_name_to_handle.end())) {
+            std::optional<ml_drift::GpuModelBuilder::TensorHandle> cached_zp =
+                needs_zp ? std::make_optional(zp_it->second) : std::nullopt;
+            return ScaleZpInfo{scale_it->second, cached_zp, scale_zp_shape};
+          }
+          if (ctx.shared_weight_descriptors != nullptr) {
+            auto shared_scale_it =
+                ctx.shared_weight_descriptors->find(cand_key);
+            auto shared_zp_it =
+                ctx.shared_weight_descriptors->find(precheck_zp_key);
+            if (shared_scale_it != ctx.shared_weight_descriptors->end() &&
+                (!needs_zp ||
+                 shared_zp_it != ctx.shared_weight_descriptors->end())) {
+              auto scale_handle = ctx.gpu_model_builder->AddConstantTensor(
+                  CopyDescriptorWithoutData(shared_scale_it->second));
+              ctx.weight_name_to_handle.insert({cand_key, scale_handle});
+              std::optional<ml_drift::GpuModelBuilder::TensorHandle> cached_zp;
+              if (needs_zp) {
+                cached_zp = ctx.gpu_model_builder->AddConstantTensor(
+                    CopyDescriptorWithoutData(shared_zp_it->second));
+                ctx.weight_name_to_handle.insert({precheck_zp_key, *cached_zp});
+              }
+              return ScaleZpInfo{scale_handle, cached_zp, scale_zp_shape};
+            }
+          }
+          return std::nullopt;
+        };
+        if (allow_f32_scale_promotion &&
+            float_type == ml_drift::DataType::kFloat16) {
+          if (auto cached = try_precheck_scale(ml_drift::DataType::kFloat32);
+              cached.has_value()) {
+            return *cached;
+          }
+        }
+        if (auto cached = try_precheck_scale(float_type); cached.has_value()) {
+          return *cached;
+        }
+      }
+      bwq_ptr->EnsureMaterialized();
+    }
     // Bufferless blockwise stubs carry no scales; their scale / zero-point
     // descriptors come from the shared weights cache below.
     is_bufferless_blockwise_stub = out_info.buffer == nullptr &&
