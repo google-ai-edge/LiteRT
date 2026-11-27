@@ -43,6 +43,7 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>  // NOLINT(build/c++11)
 #include <utility>
 #include <vector>
 
@@ -105,8 +106,46 @@ uint64_t AlignUp(uint64_t value, uint64_t alignment) {
 }
 
 uint32_t Crc32c(absl::Span<const uint8_t> data) {
-  return static_cast<uint32_t>(absl::ComputeCrc32c(absl::string_view(
-      reinterpret_cast<const char*>(data.data()), data.size())));
+  constexpr size_t kParallelThreshold = 8ULL << 20;
+  if (data.size() < kParallelThreshold) {
+    return static_cast<uint32_t>(absl::ComputeCrc32c(absl::string_view(
+        reinterpret_cast<const char*>(data.data()), data.size())));
+  }
+  const size_t max_threads =
+      std::max<size_t>(1, std::thread::hardware_concurrency());
+  const size_t num_chunks = std::min<size_t>(
+      {4, max_threads,
+       (data.size() + (kParallelThreshold / 2) - 1) / (kParallelThreshold / 2)});
+  const size_t chunk_size = (data.size() + num_chunks - 1) / num_chunks;
+  std::vector<absl::crc32c_t> crcs(num_chunks);
+  std::vector<size_t> lens(num_chunks, 0);
+  auto run_chunk = [&](size_t idx) {
+    const size_t off = idx * chunk_size;
+    if (off >= data.size()) return;
+    const size_t len = std::min(chunk_size, data.size() - off);
+    lens[idx] = len;
+    crcs[idx] = absl::ComputeCrc32c(absl::string_view(
+        reinterpret_cast<const char*>(data.data() + off), len));
+  };
+  {
+    std::vector<std::thread> workers;
+    workers.reserve(num_chunks - 1);
+    // Joins every started worker even if starting a later one fails.
+    const absl::Cleanup join_workers = [&workers] {
+      for (std::thread& t : workers) t.join();
+    };
+    for (size_t i = 1; i < num_chunks; ++i) {
+      workers.emplace_back(run_chunk, i);
+    }
+    run_chunk(0);
+  }
+  absl::crc32c_t combined = crcs[0];
+  for (size_t i = 1; i < num_chunks; ++i) {
+    if (lens[i] > 0) {
+      combined = absl::ConcatCrc32c(combined, crcs[i], lens[i]);
+    }
+  }
+  return static_cast<uint32_t>(combined);
 }
 
 // CRC32C of the first and last `kSampleBytes` of `data` (all of it if small).
@@ -1160,28 +1199,44 @@ absl::Status PersistentWeightCache::InsertRaw(
     return next.status();
   }
   const uint32_t id = static_cast<uint32_t>(index_.size());
-  if (absl::Status status = cache_->InsertWithWriter(
-          id, /*is_quantization_param_tensor=*/false, desc, data.size(),
-          [data](absl::Span<uint8_t> staging) {
-            if (!data.empty()) {
-              absl::c_copy(data, staging.begin());
-            }
-            return absl::OkStatus();
-          });
-      !status.ok()) {
-    return status;
+  uint32_t crc = 0;
+  std::thread crc_thread;
+  // Joins `crc_thread` (which references `crc`) on every exit path.
+  const absl::Cleanup join_crc_thread = [&crc_thread] {
+    if (crc_thread.joinable()) crc_thread.join();
+  };
+  const bool async_crc =
+      !expected_crc.has_value() && data.size() >= (1ULL << 20);
+  if (expected_crc.has_value()) {
+    crc = *expected_crc;
+  } else if (async_crc) {
+    crc_thread = std::thread([&crc, data]() { crc = Crc32c(data); });
+  }
+  absl::Status write_status = cache_->InsertWithWriter(
+      id, /*is_quantization_param_tensor=*/false, desc, data.size(),
+      [data](absl::Span<uint8_t> staging) {
+        if (!data.empty()) {
+          absl::c_copy(data, staging.begin());
+        }
+        return absl::OkStatus();
+      });
+  if (crc_thread.joinable()) crc_thread.join();
+  if (!write_status.ok()) {
+    return write_status;
+  }
+  if (!expected_crc.has_value() && !async_crc) {
+    crc = Crc32c(data);
   }
   // The entry's data ends at the file position.
   const int64_t end = Seek(build_fd_, 0, SEEK_CUR);
   if (end < 0 || static_cast<uint64_t>(end) < data.size()) {
     return absl::InternalError("Can't get the weight cache file position");
   }
-  index_[name] =
-      IndexValue{.id = id,
-                 .crc = expected_crc.has_value() ? *expected_crc : Crc32c(data),
-                 .sample_crc = SampleCrc32c(data),
-                 .offset = static_cast<uint64_t>(end) - data.size(),
-                 .size = data.size()};
+  index_[name] = IndexValue{.id = id,
+                            .crc = crc,
+                            .sample_crc = SampleCrc32c(data),
+                            .offset = static_cast<uint64_t>(end) - data.size(),
+                            .size = data.size()};
   ++num_entries_;
   data_bytes_ += data.size();
   return absl::OkStatus();
