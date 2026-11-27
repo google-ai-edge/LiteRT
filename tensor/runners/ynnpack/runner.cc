@@ -201,9 +201,11 @@ absl::Status YnnpackRunner::CreateRuntime() {
   }
 
   ynn_subgraph_t sg = static_cast<YnnpackGraph&>(*graph_).GetSubgraph();
-  LRT_TENSOR_RETURN_IF_ERROR(
-      YnnStatusToAbsl(ynn_optimize_subgraph(sg, active_pool, /*flags=*/0),
-                      "ynn_optimize_subgraph"));
+  LRT_TENSOR_RETURN_IF_ERROR(YnnStatusToAbsl(
+      ynn_optimize_subgraph(
+          sg, optimize_without_threadpool_ ? nullptr : active_pool,
+          /*flags=*/0),
+      "ynn_optimize_subgraph"));
 
   ynn_runtime* raw_runtime = nullptr;
   LRT_TENSOR_RETURN_IF_ERROR(YnnStatusToAbsl(
