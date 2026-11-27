@@ -1,6 +1,7 @@
 // Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string_view>
@@ -46,11 +47,12 @@ std::vector<::qnn::OpWrapper> BuildFloatPadOp(::qnn::TensorPool& tensor_pool) {
       QNN_DATATYPE_UINT_32, {}, pad_dims,
       pad_data.size() * sizeof(std::uint32_t), pad_data.data());
 
-  return ::qnn::BuildConstantPadOp(tensor_pool, {input, pad_tensor}, {output});
+  return ::qnn::BuildConstantPadOp(tensor_pool, {input, pad_tensor}, {output},
+                                   ::qnn::BackendType::kHtpBackend);
 }
 
 std::vector<::qnn::OpWrapper> BuildQuantizedPadDefaultOp(
-    ::qnn::TensorPool& tensor_pool) {
+    ::qnn::TensorPool& tensor_pool, ::qnn::BackendType backend_type) {
   const std::vector<std::uint32_t> input_dims{1, kInputHeight, kInputWidth, 1};
   const std::vector<std::uint32_t> output_dims{1, kOutputHeight, kOutputWidth,
                                                1};
@@ -68,7 +70,8 @@ std::vector<::qnn::OpWrapper> BuildQuantizedPadDefaultOp(
       QNN_DATATYPE_UINT_32, {}, pad_dims,
       pad_data.size() * sizeof(std::uint32_t), pad_data.data());
 
-  return ::qnn::BuildConstantPadOp(tensor_pool, {input, pad_tensor}, {output});
+  return ::qnn::BuildConstantPadOp(tensor_pool, {input, pad_tensor}, {output},
+                                   backend_type);
 }
 
 template <typename T>
@@ -94,7 +97,8 @@ std::vector<::qnn::OpWrapper> BuildQuantizedPadV2Op(
       data_type, quant_params, {1}, sizeof(T), &const_value);
 
   return ::qnn::BuildConstantPadOp(tensor_pool,
-                                   {input, pad_tensor, const_tensor}, {output});
+                                   {input, pad_tensor, const_tensor}, {output},
+                                   ::qnn::BackendType::kHtpBackend);
 }
 
 std::vector<::qnn::OpWrapper> BuildQuantizedPadV2MismatchedInt32ConstOp(
@@ -119,7 +123,8 @@ std::vector<::qnn::OpWrapper> BuildQuantizedPadV2MismatchedInt32ConstOp(
       QNN_DATATYPE_INT_32, {}, {1}, sizeof(std::int32_t), &const_value);
 
   return ::qnn::BuildConstantPadOp(tensor_pool,
-                                   {input, pad_tensor, const_tensor}, {output});
+                                   {input, pad_tensor, const_tensor}, {output},
+                                   ::qnn::BackendType::kHtpBackend);
 }
 
 ::testing::AssertionResult ValidateQnnPadModel(
@@ -179,8 +184,48 @@ TEST_P(PadOpBuilderQnnModelTest, FloatPadValidatesWithQnn) {
 
 TEST_P(PadOpBuilderQnnModelTest,
        QuantizedPadDefaultConstValueValidatesWithQnn) {
-  EXPECT_TRUE(ValidateQnnPadModel(qnn_model_,
-                                  BuildQuantizedPadDefaultOp(tensor_pool_)));
+  EXPECT_TRUE(ValidateQnnPadModel(
+      qnn_model_, BuildQuantizedPadDefaultOp(tensor_pool_,
+                                             ::qnn::BackendType::kHtpBackend)));
+}
+
+TEST_P(PadOpBuilderQnnModelTest, QuantizedPadDefaultZeroAccuracy) {
+  constexpr float kInputScale = 1.0f;
+  const ::qnn::QuantizeParamsWrapperVariant quant_params{
+      std::in_place_type<::qnn::ScaleOffsetQuantizeParamsWrapper>, kInputScale,
+      -1};
+  auto& input = tensor_pool_.CreateInputTensorWithName(
+      "in", QNN_DATATYPE_SFIXED_POINT_8, quant_params, {1, 1, 1, 1});
+  auto& output = tensor_pool_.CreateOutputTensorWithName(
+      "out", QNN_DATATYPE_SFIXED_POINT_8, quant_params, {1, 3, 3, 1});
+  static constexpr std::array<std::uint32_t, 8> pad_data{0, 0, 1, 1,
+                                                         1, 1, 0, 0};
+  auto& pad_tensor = tensor_pool_.CreateStaticTensor(
+      QNN_DATATYPE_UINT_32, {}, {4, 2}, sizeof(pad_data), pad_data.data());
+  auto pad_ops =
+      ::qnn::BuildConstantPadOp(tensor_pool_, {input, pad_tensor}, {output},
+                                ::qnn::BackendType::kHtpBackend);
+  ASSERT_EQ(pad_ops.size(), 1);
+  qnn_model_.MoveOpsToGraph(std::move(pad_ops));
+  ASSERT_TRUE(qnn_model_.ValidateOpConfig());
+  ASSERT_TRUE(qnn_model_.Finalize());
+
+  const auto input_idx = qnn_model_.AddInputTensor(input);
+  const auto output_idx = qnn_model_.AddOutputTensor(output);
+  const std::vector<std::int8_t> input_data(1, 0);
+  ASSERT_TRUE(qnn_model_.SetInputData<std::int8_t>(input_idx, input_data));
+  ASSERT_TRUE(qnn_model_.Execute());
+
+  const auto output_data = qnn_model_.GetOutputData<std::int8_t>(output_idx);
+  ASSERT_TRUE(output_data.has_value());
+  ASSERT_EQ(output_data->size(), 3 * 3);
+  for (std::uint32_t y = 0; y < 3; ++y) {
+    for (std::uint32_t x = 0; x < 3; ++x) {
+      const std::int8_t expected = y == 1 && x == 1 ? 0 : -1;
+      ASSERT_EQ((*output_data)[y * 3 + x], expected)
+          << "Mismatch at [" << y << ", " << x << "]";
+    }
+  }
 }
 
 TEST_P(PadOpBuilderQnnModelTest, QuantizedPadV2Int8ConstValueValidatesWithQnn) {
@@ -203,13 +248,30 @@ TEST(PadOpBuilderTest, QuantizedPadV2ReadsPadConstTensorDataType) {
                                                  13);
 }
 
-TEST(PadOpBuilderTest, QuantizedPadWithNoConstTensorOmitsPadConstantValue) {
+TEST(PadOpBuilderTest,
+     QuantizedPadWithNoConstTensorUsesZeroPointForHtpBackend) {
   ::qnn::TensorPool tensor_pool;
-  auto ops = BuildQuantizedPadDefaultOp(tensor_pool);
+  auto ops =
+      BuildQuantizedPadDefaultOp(tensor_pool, ::qnn::BackendType::kHtpBackend);
 
   ASSERT_EQ(ops.size(), 1);
   const auto pad_constant_value = GetPadConstantValue(ops.front());
-  EXPECT_FALSE(pad_constant_value.has_value());
+  ASSERT_TRUE(pad_constant_value.has_value());
+  EXPECT_EQ(*pad_constant_value, 10);
+}
+
+TEST(PadOpBuilderTest,
+     QuantizedPadWithNoConstTensorOmitsPadConstantValueForNonHtpBackend) {
+  for (const auto backend_type :
+       {::qnn::BackendType::kGpuBackend, ::qnn::BackendType::kDspBackend,
+        ::qnn::BackendType::kIrBackend, ::qnn::BackendType::kLpaiBackend}) {
+    ::qnn::TensorPool tensor_pool;
+    auto ops = BuildQuantizedPadDefaultOp(tensor_pool, backend_type);
+
+    ASSERT_EQ(ops.size(), 1);
+    const auto pad_constant_value = GetPadConstantValue(ops.front());
+    EXPECT_FALSE(pad_constant_value.has_value());
+  }
 }
 
 TEST(PadOpBuilderTest, QuantizedPadV2RejectsMismatchedPadConstTensorType) {
