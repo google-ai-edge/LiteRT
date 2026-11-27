@@ -35,6 +35,7 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
@@ -1008,6 +1009,208 @@ INSTANTIATE_TEST_SUITE_P(
       return std::string(std::get<0>(info.param) ? "ZeroCopy" : "Copy") +
              (std::get<1>(info.param) ? "Misaligned" : "Aligned");
     });
+
+// Per-channel INT4 weights `name` of shape `[rows, cols]` with deterministic
+// values in [-5, 5] and scales `scale * (row + 1)`.
+TensorMLD MakeInt4Weights(const std::string& name, int rows, int cols, int seed,
+                          float scale) {
+  std::shared_ptr<OwningCpuBuffer> buffer =
+      OwningCpuBuffer::Allocate<Type::kI4>(rows * cols);
+  absl::Span<int4_t> packed = buffer->Span<int4_t>();
+  for (int i = 0; i < (rows * cols) / 2; ++i) {
+    packed[i].a = ((i + seed) % 11) - 5;
+    packed[i].b = ((i * 3 + seed + 2) % 11) - 5;
+  }
+  std::vector<float> scales(rows);
+  for (int r = 0; r < rows; ++r) {
+    scales[r] = scale * static_cast<float>(r + 1);
+  }
+  return TensorMLD(
+      {.name = name,
+       .type = Type::kI4,
+       .shape = {rows, cols},
+       .buffer = std::move(buffer),
+       .quantization = std::make_shared<PerChannelAffineQuantization>(
+           std::move(scales), std::vector<int64_t>(rows, 0),
+           /*quantized_dimension=*/0)});
+}
+
+// `logits = FullyConnected(EmbeddingLookup(ids, tied), tied)` with INT4 weights
+// "tied" shared by the embedding and the fully connected op (which adds
+// "tied.sum_i").
+struct TiedInt4Graph {
+  static constexpr int kTokens = 2;
+  static constexpr int kVocab = 8;
+  static constexpr int kDim = 32;
+  TensorMLD ids;
+  TensorMLD logits;
+};
+
+TiedInt4Graph MakeTiedInt4Graph() {
+  TiedInt4Graph g;
+  g.ids = TensorMLD({.name = "ids",
+                     .type = Type::kI32,
+                     .shape = {1, TiedInt4Graph::kTokens}});
+  const TensorMLD tied =
+      MakeInt4Weights("tied", TiedInt4Graph::kVocab, TiedInt4Graph::kDim,
+                      /*seed=*/0, /*scale=*/0.01f);
+  g.logits = FullyConnected(EmbeddingLookup(g.ids, tied), tied);
+  g.logits.SetName("logits");
+  return g;
+}
+
+absl::StatusOr<std::vector<float>> ComputeTiedInt4Logits(Runner& runner) {
+  TensorMLD fed({.name = "ids",
+                 .type = Type::kI32,
+                 .shape = {1, TiedInt4Graph::kTokens},
+                 .buffer = std::vector<int32_t>{1, 6}});
+  LRT_TENSOR_RETURN_IF_ERROR(runner.SetInput("ids", fed));
+  LRT_TENSOR_RETURN_IF_ERROR(runner.Run());
+  return runner.GetFloatOutput("logits");
+}
+
+// Moves the packed bytes in `packed` to `shared_weights.host_data`, like a
+// weight cache mapped before `BuildModel()`.
+void AddPackedHostData(
+    absl::flat_hash_map<std::string, std::vector<uint8_t>>& packed,
+    Runner::SharedWeightsCache& shared_weights) {
+  for (auto& [name, bytes] : packed) {
+    auto memory = std::make_shared<std::vector<uint8_t>>(std::move(bytes));
+    shared_weights.host_data.emplace(
+        name, Runner::SharedWeightsCache::HostData{
+                  .data = absl::MakeConstSpan(*memory), .owner = memory});
+  }
+  packed.clear();
+}
+
+// When `on_pack` takes the packed weights, `Prepare()` streams the INT4 weights
+// (including the tied "tied.sum_i") to it and drops their bytes from
+// `descriptors`; built from those bytes as `host_data`, the model computes the
+// same logits.
+TEST(CompiledMlDriftModelRunnerTest, OnPackStreamsTiedInt4WeightsAndSumI) {
+  MlDriftClBackend::Environment env;
+  ASSERT_THAT(MlDriftClBackend::InitEnvironment(&env), IsOk());
+  Runner::SharedWeightsCache reference_weights;
+  TiedInt4Graph g1 = MakeTiedInt4Graph();
+  Runner reference({g1.ids}, {g1.logits}, ml_drift::CalculationsPrecision::kF32,
+                   &env, &reference_weights, /*allow_8bit_convs=*/true);
+  ASSERT_THAT(reference.BuildModel(), IsOk());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const std::vector<float> expected,
+                                  ComputeTiedInt4Logits(reference));
+
+  Runner::SharedWeightsCache shared_weights;
+  absl::flat_hash_map<std::string, std::vector<uint8_t>> packed;
+  shared_weights.on_pack = [&](const std::string& name,
+                               const ml_drift::TensorDescriptor& desc) {
+    const absl::Span<const uint8_t> data = desc.GetData();
+    packed.insert_or_assign(name,
+                            std::vector<uint8_t>(data.begin(), data.end()));
+    return true;
+  };
+  TiedInt4Graph g2 = MakeTiedInt4Graph();
+  Runner runner({g2.ids}, {g2.logits}, ml_drift::CalculationsPrecision::kF32,
+                &env, &shared_weights, /*allow_8bit_convs=*/true);
+  ASSERT_THAT(runner.Prepare(), IsOk());
+  for (const std::string name : {"tied", "tied.sum_i"}) {
+    ASSERT_TRUE(packed.contains(name)) << name;
+    EXPECT_FALSE(packed.at(name).empty()) << name;
+    ASSERT_TRUE(shared_weights.descriptors.contains(name)) << name;
+    EXPECT_TRUE(shared_weights.descriptors.at(name).GetData().empty()) << name;
+  }
+  AddPackedHostData(packed, shared_weights);
+  ASSERT_THAT(runner.BuildModel(), IsOk());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const std::vector<float> actual,
+                                  ComputeTiedInt4Logits(runner));
+  EXPECT_THAT(actual, testing::Pointwise(testing::FloatNear(1e-5f), expected));
+}
+
+// When `on_pack` doesn't take the packed weights, `descriptors` keeps them.
+TEST(CompiledMlDriftModelRunnerTest, OnPackReturningFalseKeepsDescriptorData) {
+  MlDriftClBackend::Environment env;
+  ASSERT_THAT(MlDriftClBackend::InitEnvironment(&env), IsOk());
+  Runner::SharedWeightsCache shared_weights;
+  absl::flat_hash_map<std::string, size_t> packed_sizes;
+  shared_weights.on_pack = [&](const std::string& name,
+                               const ml_drift::TensorDescriptor& desc) {
+    packed_sizes[name] = desc.GetData().size();
+    return false;
+  };
+  TiedInt4Graph g = MakeTiedInt4Graph();
+  Runner runner({g.ids}, {g.logits}, ml_drift::CalculationsPrecision::kF32,
+                &env, &shared_weights, /*allow_8bit_convs=*/true);
+  ASSERT_THAT(runner.Prepare(), IsOk());
+  for (const std::string name : {"tied", "tied.sum_i"}) {
+    ASSERT_TRUE(packed_sizes.contains(name)) << name;
+    ASSERT_TRUE(shared_weights.descriptors.contains(name)) << name;
+    EXPECT_EQ(shared_weights.descriptors.at(name).GetData().size(),
+              packed_sizes.at(name))
+        << name;
+  }
+  EXPECT_THAT(runner.BuildModel(), IsOk());
+}
+
+// `StreamPrepareInt4Weights` packs more INT4 weights than fit in one streaming
+// batch (8 tensors) over several batches, with the same output.
+TEST(CompiledMlDriftModelRunnerTest, OnPackStreamsInt4WeightsInSeveralBatches) {
+  constexpr int kLayers = 9;
+  constexpr int kDim = 32;
+  constexpr int kTokens = 2;
+  auto make_graph = [] {
+    TensorMLD x(
+        {.name = "x", .type = Type::kFP32, .shape = {1, kTokens, kDim}});
+    TensorMLD y = x;
+    for (int l = 0; l < kLayers; ++l) {
+      y = FullyConnected(y, MakeInt4Weights(absl::StrCat("w", l), kDim, kDim,
+                                            /*seed=*/l, /*scale=*/0.02f));
+    }
+    y.SetName("y");
+    return std::pair<TensorMLD, TensorMLD>(x, y);
+  };
+  auto compute = [](Runner& runner) -> absl::StatusOr<std::vector<float>> {
+    std::vector<float> x_data(kTokens * kDim);
+    for (int i = 0; i < x_data.size(); ++i) {
+      x_data[i] = 0.25f * static_cast<float>(i % 7 - 3);
+    }
+    TensorMLD fed({.name = "x",
+                   .type = Type::kFP32,
+                   .shape = {1, kTokens, kDim},
+                   .buffer = x_data});
+    LRT_TENSOR_RETURN_IF_ERROR(runner.SetInput("x", fed));
+    LRT_TENSOR_RETURN_IF_ERROR(runner.Run());
+    return runner.GetFloatOutput("y");
+  };
+  MlDriftClBackend::Environment env;
+  ASSERT_THAT(MlDriftClBackend::InitEnvironment(&env), IsOk());
+  Runner::SharedWeightsCache reference_weights;
+  auto [x1, y1] = make_graph();
+  Runner reference({x1}, {y1}, ml_drift::CalculationsPrecision::kF32, &env,
+                   &reference_weights);
+  ASSERT_THAT(reference.BuildModel(), IsOk());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const std::vector<float> expected,
+                                  compute(reference));
+
+  Runner::SharedWeightsCache shared_weights;
+  absl::flat_hash_map<std::string, std::vector<uint8_t>> packed;
+  shared_weights.on_pack = [&](const std::string& name,
+                               const ml_drift::TensorDescriptor& desc) {
+    const absl::Span<const uint8_t> data = desc.GetData();
+    packed.insert_or_assign(name,
+                            std::vector<uint8_t>(data.begin(), data.end()));
+    return true;
+  };
+  auto [x2, y2] = make_graph();
+  Runner runner({x2}, {y2}, ml_drift::CalculationsPrecision::kF32, &env,
+                &shared_weights);
+  ASSERT_THAT(runner.Prepare(), IsOk());
+  for (int l = 0; l < kLayers; ++l) {
+    EXPECT_TRUE(packed.contains(absl::StrCat("w", l))) << l;
+  }
+  AddPackedHostData(packed, shared_weights);
+  ASSERT_THAT(runner.BuildModel(), IsOk());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const std::vector<float> actual,
+                                  compute(runner));
+  EXPECT_THAT(actual, testing::Pointwise(testing::FloatNear(1e-4f), expected));
+}
 
 // After `BuildModel()` frees the model builder, the metadata queries use what
 // `CaptureCompiledHandlesAndReleaseBuilder()` kept, and `BuildModel()` can't
