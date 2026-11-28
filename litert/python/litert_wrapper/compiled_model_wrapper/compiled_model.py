@@ -475,6 +475,10 @@ class CompiledModel:
   ) -> None:
     """Runs inference using the named signature and tensor maps.
 
+    The GIL is released while the model runs, so other Python threads can run.
+    Do not use this model or the given buffers from another thread until the
+    call returns.
+
     Args:
       signature_key: Name of the signature to execute.
       input_map: Dictionary mapping input names to TensorBuffer objects.
@@ -492,6 +496,10 @@ class CompiledModel:
       output_buffers: List[TensorBuffer],
   ) -> None:
     """Runs inference using the indexed signature and tensor lists.
+
+    The GIL is released while the model runs, so other Python threads can run.
+    Do not use this model or the given buffers from another thread until the
+    call returns.
 
     Args:
       signature_index: Index of the signature to execute.

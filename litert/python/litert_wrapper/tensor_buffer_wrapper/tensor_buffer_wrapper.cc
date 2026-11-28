@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <string>
 #include <utility>
 #include <vector>
@@ -431,6 +432,23 @@ PyObject* TensorBufferWrapper::CreateFromHostMemory(PyObject* py_data,
   dummy_type.layout.rank = 1;
   dummy_type.layout.dimensions[0] = static_cast<int32_t>(num_elements);
   dummy_type.layout.has_strides = false;
+
+  // Use the shape of the Python buffer when it holds exactly `num_elements`
+  // elements, so that the tensor buffer matches a model tensor of that shape.
+  if (py_buf.shape != nullptr && py_buf.ndim >= 1 &&
+      static_cast<size_t>(py_buf.ndim) <=
+          std::size(dummy_type.layout.dimensions)) {
+    Py_ssize_t shape_num_elements = 1;
+    for (int i = 0; i < py_buf.ndim; ++i) {
+      shape_num_elements *= py_buf.shape[i];
+    }
+    if (shape_num_elements == num_elements) {
+      dummy_type.layout.rank = py_buf.ndim;
+      for (int i = 0; i < py_buf.ndim; ++i) {
+        dummy_type.layout.dimensions[i] = static_cast<int32_t>(py_buf.shape[i]);
+      }
+    }
+  }
 
   // Set the element type based on the dtype string
   if (dtype == "float32") {
