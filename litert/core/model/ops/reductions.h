@@ -16,18 +16,24 @@
 #define ODML_LITERT_LITERT_CORE_MODEL_OPS_REDUCTIONS_H_
 
 #include <cassert>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <set>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
+#include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_model_types.h"
+#include "litert/cc/litert_expected.h"
 #include "litert/core/model/model.h"
+#include "litert/core/model/ops/reference_numeric_utils.h"
 #include "litert/core/model/shape_inference_types.h"
+#include "litert/core/util/tensor_layout_util.h"
 #include "tflite/kernels/internal/reference/reduce.h"
 #include "tflite/kernels/internal/runtime_shape.h"
 
@@ -201,8 +207,8 @@ inline bool ReferenceReduction(const T* input_data, const int* input_dims,
 
   return tflite::reference_ops::ReduceGeneric<T>(
       input_data, input_dims, input_num_dims, output_data, output_dims,
-      output_num_dims, axis, num_axis, keep_dims, temp_index,
-      resolved_axis, init_value, reducer);
+      output_num_dims, axis, num_axis, keep_dims, temp_index, resolved_axis,
+      init_value, reducer);
 }
 
 inline bool ReferenceMean(const float* input_data, const int* input_dims,
@@ -224,6 +230,79 @@ inline bool ReferenceMean(const float* input_data, const int* input_dims,
       input_data, input_dims, input_num_dims, output_data, output_dims,
       output_num_dims, axis, num_axis, keep_dims, temp_index, resolved_axis,
       temp_sum.data());
+}
+
+// Computes the first index of the maximum (`is_arg_max == true`) or minimum
+// (`is_arg_max == false`) element along `axis` in
+// `[-input_rank, input_rank - 1]`. Ties break toward the smallest index. For
+// floating-point `T` (including custom `kIsFloatingPoint<T>` storage types),
+// matches TFLite `arg_min_max.h`: NaN values never replace a non-NaN value, and
+// the first non-NaN value replaces a NaN accumulator. Rejects zero-sized
+// reduction axes (`axis_size == 0`) with `kLiteRtStatusErrorInvalidArgument`;
+// empty outer/inner dimensions return `kLiteRtStatusOk` without dereferencing
+// data pointers.
+template <typename T>
+inline LiteRtStatus ReferenceArgMinMax(const T* absl_nullable input_data,
+                                       const int32_t* absl_nonnull input_dims,
+                                       int input_rank, int32_t axis,
+                                       bool is_arg_max,
+                                       int32_t* absl_nullable output_data) {
+  if (input_rank <= 0) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  Expected<AxisLayout> layout = PrepareAxisLayout(
+      absl::MakeConstSpan(input_dims, input_rank), axis, sizeof(T));
+  if (!layout) {
+    return layout.Error().Status();
+  }
+  if (layout->axis_size == 0) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (layout->IsEmpty()) {
+    return kLiteRtStatusOk;
+  }
+  if (!CheckedByteCount(layout->outer_size * layout->inner_size,
+                        sizeof(int32_t))) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (input_data == nullptr || output_data == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  for (size_t outer = 0; outer < layout->outer_size; ++outer) {
+    for (size_t inner = 0; inner < layout->inner_size; ++inner) {
+      const size_t base =
+          outer * layout->axis_size * layout->inner_size + inner;
+      if constexpr (kIsFloatingPoint<T>) {
+        using CompareT =
+            std::conditional_t<std::is_floating_point_v<T>, T, float>;
+        CompareT best_val = static_cast<CompareT>(input_data[base]);
+        int32_t best_idx = 0;
+        for (size_t i = 1; i < layout->axis_size; ++i) {
+          const CompareT cur =
+              static_cast<CompareT>(input_data[base + i * layout->inner_size]);
+          if (!std::isnan(cur) &&
+              (std::isnan(best_val) ||
+               (is_arg_max ? (cur > best_val) : (cur < best_val)))) {
+            best_val = cur;
+            best_idx = static_cast<int32_t>(i);
+          }
+        }
+        output_data[outer * layout->inner_size + inner] = best_idx;
+      } else {
+        T best_val = input_data[base];
+        int32_t best_idx = 0;
+        for (size_t i = 1; i < layout->axis_size; ++i) {
+          const T cur = input_data[base + i * layout->inner_size];
+          if (is_arg_max ? (cur > best_val) : (cur < best_val)) {
+            best_val = cur;
+            best_idx = static_cast<int32_t>(i);
+          }
+        }
+        output_data[outer * layout->inner_size + inner] = best_idx;
+      }
+    }
+  }
+  return kLiteRtStatusOk;
 }
 
 }  // namespace litert::internal

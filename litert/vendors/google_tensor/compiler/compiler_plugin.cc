@@ -1041,7 +1041,20 @@ absl::flat_hash_map<int, bool> ValidateCompositeOpsBatch(
     absl::string_view serialized_options) {
   absl::flat_hash_map<int, bool> composite_support_map;
   std::vector<int> composite_op_indices;
-  std::vector<std::string> composite_names;
+  std::vector<litert::google_tensor::CompositeOpDescriptor> composite_ops;
+
+  const auto populate_tensor_types =
+      [](absl::Span<const litert::compiler::Tensor> tensors,
+         std::vector<LiteRtElementType>& element_types,
+         std::vector<LiteRtQuantizationTypeId>& quantization_types) {
+        element_types.reserve(tensors.size());
+        quantization_types.reserve(tensors.size());
+        for (const litert::compiler::Tensor& tensor : tensors) {
+          element_types.push_back(
+              static_cast<LiteRtElementType>(tensor.ElementType()));
+          quantization_types.push_back(tensor.QTypeId());
+        }
+      };
 
   for (int i = 0; i < ops.size(); ++i) {
     const litert::compiler::Op& op = ops[i];
@@ -1053,20 +1066,26 @@ absl::flat_hash_map<int, bool> ValidateCompositeOpsBatch(
               kLiteRtStatusOk &&
           custom_op_name != nullptr) {
         composite_op_indices.push_back(i);
-        composite_names.emplace_back(custom_op_name);
+        litert::google_tensor::CompositeOpDescriptor descriptor;
+        descriptor.name = custom_op_name;
+        populate_tensor_types(op.Inputs(), descriptor.operand_types,
+                              descriptor.operand_quantization_types);
+        populate_tensor_types(op.Outputs(), descriptor.result_types,
+                              descriptor.result_quantization_types);
+        composite_ops.push_back(std::move(descriptor));
       } else {
         composite_support_map[i] = false;
       }
     }
   }
 
-  if (composite_names.empty()) {
+  if (composite_ops.empty()) {
     return composite_support_map;
   }
 
   litert::Expected<std::vector<bool>> are_supported =
       adapter != nullptr ? adapter->AreCompositesSupported(
-                               composite_names, serialized_options.data(),
+                               composite_ops, serialized_options.data(),
                                serialized_options.size())
                          : litert::Unexpected(kLiteRtStatusErrorNotFound);
 

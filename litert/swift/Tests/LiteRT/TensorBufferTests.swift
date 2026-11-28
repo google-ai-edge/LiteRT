@@ -165,6 +165,28 @@ final class TensorBufferTests: XCTestCase {
     }
   }
 
+  func testKeepsEnvironmentAlive() throws {
+    weak var weakEnvironment: Environment?
+    do {
+      let buffer: TensorBuffer
+      do {
+        let environment = try Environment()
+        weakEnvironment = environment
+        buffer = try TensorBuffer(
+          environment: environment,
+          bufferType: .hostMemory,
+          tensorType: TensorType(elementType: .float32, layout: Layout(dimensions: [2])),
+          size: 8
+        )
+      }
+      // Only the buffer refers to the environment now.
+      withExtendedLifetime(buffer) {
+        XCTAssertNotNil(weakEnvironment)
+      }
+    }
+    XCTAssertNil(weakEnvironment)
+  }
+
 #if canImport(Metal)
   func testMetalBuffer() throws {
     guard let device = MTLCreateSystemDefaultDevice() else {

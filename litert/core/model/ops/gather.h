@@ -15,18 +15,26 @@
 #ifndef ODML_LITERT_LITERT_CORE_MODEL_OPS_GATHER_H_
 #define ODML_LITERT_LITERT_CORE_MODEL_OPS_GATHER_H_
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "SafeInt.hpp"  // from @SafeInt
+#include "absl/base/nullability.h"  // from @com_google_absl
+#include "absl/container/inlined_vector.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_model_types.h"
+#include "litert/cc/internal/litert_consts.h"
+#include "litert/cc/litert_expected.h"
 #include "litert/core/model/model.h"
 #include "litert/core/model/shape_inference_types.h"
+#include "litert/core/util/tensor_layout_util.h"
+#include "litert/core/util/tensor_type_util.h"
 
 namespace litert::internal {
 
@@ -276,6 +284,99 @@ inline void ReferenceGather(const T* input_data, const int32_t* input_dims,
       }
     }
   }
+}
+
+// Gathers slices from `params_data` indexed by `indices_data` where
+// `index_depth = indices_dims[indices_rank - 1]` must lie in
+// `[1, params_rank]`. Out-of-bounds index coordinates zero-fill (`T{}`) the
+// corresponding output slice. Valid empty outputs return `kLiteRtStatusOk`
+// without dereferencing data pointers; invalid ranks, dimensions, overflow, or
+// null pointers on non-empty tensors return `kLiteRtStatusErrorInvalidArgument`
+// without modifying `output_data`.
+template <typename T, typename IndexT = int32_t>
+inline LiteRtStatus ReferenceGatherNd(const T* absl_nullable params_data,
+                                      const int32_t* absl_nonnull params_dims,
+                                      int params_rank,
+                                      const IndexT* absl_nullable indices_data,
+                                      const int32_t* absl_nonnull indices_dims,
+                                      int indices_rank,
+                                      T* absl_nullable output_data) {
+  static_assert(std::is_integral_v<IndexT> && !std::is_same_v<IndexT, bool>,
+                "ReferenceGatherNd requires a non-bool integer IndexT.");
+  if (indices_rank <= 0 || params_rank <= 0) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  const int index_depth = indices_dims[indices_rank - 1];
+  if (index_depth <= 0 || index_depth > params_rank) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  const absl::Span<const int32_t> params_span =
+      absl::MakeConstSpan(params_dims, params_rank);
+  const absl::Span<const int32_t> indices_span =
+      absl::MakeConstSpan(indices_dims, indices_rank);
+  Expected<ContiguousLayout> params_layout =
+      PrepareContiguousLayout(params_span, sizeof(T));
+  if (!params_layout) {
+    return params_layout.Error().Status();
+  }
+  Expected<ContiguousLayout> indices_layout =
+      PrepareContiguousLayout(indices_span, sizeof(IndexT));
+  if (!indices_layout) {
+    return indices_layout.Error().Status();
+  }
+  absl::InlinedVector<int32_t, kExpectedMaxTensorRank> out_dims;
+  out_dims.reserve(static_cast<size_t>(indices_rank - 1) +
+                   static_cast<size_t>(params_rank - index_depth));
+  out_dims.insert(out_dims.end(), indices_span.begin(),
+                  indices_span.begin() + (indices_rank - 1));
+  out_dims.insert(out_dims.end(), params_span.begin() + index_depth,
+                  params_span.end());
+  Expected<ContiguousLayout> out_layout =
+      PrepareContiguousLayout(out_dims, sizeof(T));
+  if (!out_layout) {
+    return out_layout.Error().Status();
+  }
+  if (out_layout->IsEmpty()) {
+    return kLiteRtStatusOk;
+  }
+  if ((!params_layout->IsEmpty() && params_data == nullptr) ||
+      indices_data == nullptr || output_data == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  Expected<size_t> num_slices =
+      GetNumElements(indices_span.subspan(0, indices_rank - 1));
+  Expected<size_t> slice_size =
+      GetNumElements(params_span.subspan(index_depth));
+  if (!num_slices || !slice_size) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  for (size_t s = 0; s < *num_slices; ++s) {
+    const IndexT* idx_ptr = indices_data + s * index_depth;
+    bool in_bounds = true;
+    size_t offset = 0;
+    for (int d = 0; d < index_depth; ++d) {
+      const IndexT coord = idx_ptr[d];
+      if constexpr (std::is_signed_v<IndexT>) {
+        if (coord < 0) {
+          in_bounds = false;
+          break;
+        }
+      }
+      if (static_cast<uint64_t>(coord) >=
+          static_cast<uint64_t>(params_dims[d])) {
+        in_bounds = false;
+        break;
+      }
+      offset += static_cast<size_t>(coord) * params_layout->strides[d];
+    }
+    if (in_bounds) {
+      std::copy_n(params_data + offset, *slice_size,
+                  output_data + s * *slice_size);
+    } else {
+      std::fill_n(output_data + s * *slice_size, *slice_size, T{});
+    }
+  }
+  return kLiteRtStatusOk;
 }
 
 }  // namespace litert::internal

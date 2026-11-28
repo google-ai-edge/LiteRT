@@ -25,9 +25,11 @@
 #include <gtest/gtest.h>
 #include "absl/cleanup/cleanup.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_model.h"
+#include "litert/c/litert_model_types.h"
 #include "litert/cc/litert_buffer_ref.h"
 #include "litert/core/model/model_serialize.h"
 #include "litert/test/common.h"
@@ -141,9 +143,125 @@ TEST(AdapterTest, AreCompositesSupported) {
   EXPECT_THAT(mixed_results, ElementsAre(true, false, true, false));
 
   // Empty list
-  LITERT_ASSERT_OK_AND_ASSIGN(const std::vector<bool> empty_results,
-                              adapter->AreCompositesSupported({}));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<bool> empty_results,
+      adapter->AreCompositesSupported(absl::Span<const std::string>{}));
   EXPECT_TRUE(empty_results.empty());
+
+  // Composite op descriptors with operand and result data types
+  const std::vector<CompositeOpDescriptor> typed_ops = {
+      CompositeOpDescriptor{
+          .name = "odml.rms_norm",
+          .operand_types = {kLiteRtElementTypeFloat32,
+                            kLiteRtElementTypeFloat32},
+          .result_types = {kLiteRtElementTypeFloat32},
+      },
+      CompositeOpDescriptor{
+          .name = "odml.group_norm",
+          .operand_types = {kLiteRtElementTypeFloat32,
+                            kLiteRtElementTypeFloat32,
+                            kLiteRtElementTypeFloat32},
+          .result_types = {kLiteRtElementTypeFloat32},
+      },
+      CompositeOpDescriptor{
+          .name = "odml.group_norm",
+          .operand_types = {kLiteRtElementTypeInt32, kLiteRtElementTypeFloat32,
+                            kLiteRtElementTypeFloat32},
+          .result_types = {kLiteRtElementTypeInt32},
+      },
+      CompositeOpDescriptor{
+          .name = "odml.rms_norm",
+          .operand_types = {kLiteRtElementTypeFloat16,
+                            kLiteRtElementTypeFloat16},
+          .result_types = {kLiteRtElementTypeFloat32},
+      },
+      // Unquantized UInt8 (`ui8`) is rejected on `odml.rms_norm`, whereas
+      // quantized UInt8 (`qui8`) is supported.
+      CompositeOpDescriptor{
+          .name = "odml.rms_norm",
+          .operand_types = {kLiteRtElementTypeUInt8, kLiteRtElementTypeUInt8},
+          .result_types = {kLiteRtElementTypeUInt8},
+      },
+      CompositeOpDescriptor{
+          .name = "odml.rms_norm",
+          .operand_types = {kLiteRtElementTypeUInt8, kLiteRtElementTypeUInt8},
+          .result_types = {kLiteRtElementTypeUInt8},
+          .operand_quantization_types = {kLiteRtQuantizationPerTensor,
+                                         kLiteRtQuantizationPerTensor},
+          .result_quantization_types = {kLiteRtQuantizationPerTensor},
+      },
+  };
+  LITERT_ASSERT_OK_AND_ASSIGN(const std::vector<bool> typed_results,
+                              adapter->AreCompositesSupported(typed_ops));
+  EXPECT_THAT(typed_results,
+              ElementsAre(true, true, false, false, false, true));
+
+  // Partial (shorter, padded with `kLiteRtQuantizationNone`), one-sided
+  // (operand-only or result-only), and overlong (clamped via `std::min`)
+  // quantization-type vectors.
+  const std::vector<CompositeOpDescriptor> partial_qtype_ops = {
+      // Shorter operand_quantization_types pads operand 1 with None (`ui8`),
+      // while result_quantization_types is empty (`f32`): `[qui8, ui8] ->
+      // [f32]` is rejected because `f32` output on `odml.rms_norm` is only
+      // supported for `[qi8, qi8]`.
+      CompositeOpDescriptor{
+          .name = "odml.rms_norm",
+          .operand_types = {kLiteRtElementTypeUInt8, kLiteRtElementTypeUInt8},
+          .result_types = {kLiteRtElementTypeFloat32},
+          .operand_quantization_types = {kLiteRtQuantizationPerTensor},
+      },
+      // Shorter operand_quantization_types pads operand 1 with None (`ui8`),
+      // while result_quantization_types is empty (`i8`): `[i8, ui8] -> [i8]`
+      // is supported (whereas quantized `qui8` scale would be rejected).
+      CompositeOpDescriptor{
+          .name = "odml.rms_norm",
+          .operand_types = {kLiteRtElementTypeInt8, kLiteRtElementTypeUInt8},
+          .result_types = {kLiteRtElementTypeInt8},
+          .operand_quantization_types = {kLiteRtQuantizationNone},
+      },
+      // Shorter operand_quantization_types pads Int4 scale with None (`i4`),
+      // which is rejected whereas quantized `qi4` scale would be supported.
+      CompositeOpDescriptor{
+          .name = "odml.rms_norm",
+          .operand_types = {kLiteRtElementTypeFloat32, kLiteRtElementTypeInt4},
+          .result_types = {kLiteRtElementTypeFloat32},
+          .operand_quantization_types = {kLiteRtQuantizationNone},
+      },
+      // One-sided operand quantization only: output remains unquantized `ui8`,
+      // which fails `SAME_AS_OPERAND_0` against quantized `qui8` input.
+      CompositeOpDescriptor{
+          .name = "odml.rms_norm",
+          .operand_types = {kLiteRtElementTypeUInt8, kLiteRtElementTypeUInt8},
+          .result_types = {kLiteRtElementTypeUInt8},
+          .operand_quantization_types = {kLiteRtQuantizationPerTensor,
+                                         kLiteRtQuantizationPerTensor},
+      },
+      // One-sided result quantization only: operands remain unquantized `ui8`,
+      // which is rejected on `odml.rms_norm`.
+      CompositeOpDescriptor{
+          .name = "odml.rms_norm",
+          .operand_types = {kLiteRtElementTypeUInt8, kLiteRtElementTypeUInt8},
+          .result_types = {kLiteRtElementTypeUInt8},
+          .result_quantization_types = {kLiteRtQuantizationPerTensor},
+      },
+      // Overlong quantization-type vectors are clamped to operand/result
+      // counts (ignoring trailing unsupported `kLiteRtQuantizationBlockWise`).
+      CompositeOpDescriptor{
+          .name = "odml.rms_norm",
+          .operand_types = {kLiteRtElementTypeUInt8, kLiteRtElementTypeUInt8},
+          .result_types = {kLiteRtElementTypeUInt8},
+          .operand_quantization_types = {kLiteRtQuantizationPerTensor,
+                                         kLiteRtQuantizationPerTensor,
+                                         kLiteRtQuantizationBlockWise},
+          .result_quantization_types = {kLiteRtQuantizationPerTensor,
+                                        kLiteRtQuantizationBlockWise},
+      },
+  };
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<bool> partial_qtype_results,
+      adapter->AreCompositesSupported(partial_qtype_ops));
+  EXPECT_THAT(partial_qtype_results,
+              ElementsAre(false, true, false, false, false, true));
 }
 
 TEST(AdapterTest, GetUnsupportedOpsSuccess) {
