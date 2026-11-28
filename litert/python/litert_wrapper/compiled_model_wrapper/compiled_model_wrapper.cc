@@ -1071,8 +1071,11 @@ PyObject* CompiledModelWrapper::RunByName(const char* signature_key,
         static_cast<LiteRtTensorBuffer>(ptr), OwnHandle::kNo);
   }
 
-  if (auto run_or = compiled_model_->Run(signature_key, in_map, out_map);
-      !run_or) {
+  // Release the GIL so that other Python threads can run during inference.
+  PyThreadState* thread_state = PyEval_SaveThread();
+  auto run_or = compiled_model_->Run(signature_key, in_map, out_map);
+  PyEval_RestoreThread(thread_state);
+  if (!run_or) {
     return ConvertErrorToPyExc(run_or.Error());
   }
   Py_RETURN_NONE;
@@ -1122,9 +1125,12 @@ PyObject* CompiledModelWrapper::RunByIndex(int signature_index,
         static_cast<LiteRtTensorBuffer>(ptr), OwnHandle::kNo));
   }
 
-  if (auto run_or = compiled_model_->Run(static_cast<size_t>(signature_index),
-                                         inputs, outputs);
-      !run_or) {
+  // Release the GIL so that other Python threads can run during inference.
+  PyThreadState* thread_state = PyEval_SaveThread();
+  auto run_or = compiled_model_->Run(static_cast<size_t>(signature_index),
+                                     inputs, outputs);
+  PyEval_RestoreThread(thread_state);
+  if (!run_or) {
     return ConvertErrorToPyExc(run_or.Error());
   }
   Py_RETURN_NONE;

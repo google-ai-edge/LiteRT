@@ -14,10 +14,13 @@
 
 #include "litert/c/internal/litert_logging.h"
 
+#include <atomic>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdio>
+#include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #if defined(__ANDROID__)
@@ -171,12 +174,12 @@ class LiteRtSinkLoggerT final : public LiteRtLoggerT {
     min_severity_ = severity;
   }
 
+  // Thread safe: the message is formatted before the lock is taken.
   void Log(LiteRtLogSeverity severity, const char* format,
            va_list args) override {
     va_list args2;
     va_copy(args2, args);
-    logs_.emplace_back(LiteRtGetLogSeverityName(severity));
-    std::string& log = logs_.back();
+    std::string log(LiteRtGetLogSeverityName(severity));
     const int print_start = log.size();
     const int len = vsnprintf(nullptr, 0, format, args);
     if (len > 0) {
@@ -187,14 +190,35 @@ class LiteRtSinkLoggerT final : public LiteRtLoggerT {
       vsnprintf(log.data() + print_start + 2, len + 1, format, args2);
     }
     va_end(args2);
+    std::lock_guard<std::mutex> lock(mutex_);
+    logs_.push_back(std::move(log));
   }
 
   const char* GetIdentifier() const override { return kIdentifier.data(); }
 
-  std::vector<std::string>& Logs() { return logs_; }
+  size_t Size() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return logs_.size();
+  }
+
+  // Copies the idx_th log to `log`. Returns false if there is no such log.
+  bool CopyLog(size_t idx, std::string& log) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (idx >= logs_.size()) {
+      return false;
+    }
+    log = logs_[idx];
+    return true;
+  }
+
+  void Clear() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    logs_.clear();
+  }
 
  private:
-  LiteRtLogSeverity min_severity_ = kLiteRtLogSeverityInfo;
+  std::atomic<LiteRtLogSeverity> min_severity_ = kLiteRtLogSeverityInfo;
+  std::mutex mutex_;
   std::vector<std::string> logs_;
 };
 
@@ -296,7 +320,7 @@ LiteRtStatus LiteRtGetSinkLoggerSize(LiteRtLogger logger, size_t* size) {
   if (!sink || !size) {
     return kLiteRtStatusErrorInvalidArgument;
   }
-  *size = sink->Logs().size();
+  *size = sink->Size();
   return kLiteRtStatusOk;
 }
 
@@ -307,10 +331,13 @@ LiteRtStatus LiteRtGetSinkLoggerMessage(LiteRtLogger logger, size_t idx,
   if (!sink || !message) {
     return kLiteRtStatusErrorInvalidArgument;
   }
-  if (idx >= sink->Logs().size()) {
+  // Another thread may clear the sink at any time, so the caller gets a copy
+  // that belongs to the calling thread.
+  thread_local std::string message_copy;
+  if (!sink->CopyLog(idx, message_copy)) {
     return kLiteRtStatusErrorNotFound;
   }
-  *message = sink->Logs()[idx].c_str();
+  *message = message_copy.c_str();
   return kLiteRtStatusOk;
 }
 
@@ -320,7 +347,7 @@ LiteRtStatus LiteRtClearSinkLogger(LiteRtLogger logger) {
   if (!sink) {
     return kLiteRtStatusErrorInvalidArgument;
   }
-  sink->Logs().clear();
+  sink->Clear();
   return kLiteRtStatusOk;
 }
 
@@ -346,8 +373,8 @@ LiteRtLogger GetStaticSinkLogger() {
   return static_logger;
 }
 
-LiteRtLogger& GetDefaultLogger() {
-  static LiteRtLogger default_logger = GetStaticStandardLogger();
+std::atomic<LiteRtLogger>& GetDefaultLogger() {
+  static std::atomic<LiteRtLogger> default_logger = GetStaticStandardLogger();
   return default_logger;
 }
 
