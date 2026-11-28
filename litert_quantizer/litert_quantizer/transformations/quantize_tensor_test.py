@@ -294,8 +294,22 @@ class QuantizeTensorTest(parameterized.TestCase):
     self.assertSequenceEqual(list(details.blockShape), expected_block_shape)
     self.assertEqual(details.blockSize, expected_block_size)
 
-  def test_quantize_tensor_with_multi_axis_quantization_writes_scales(self):
-    scale = np.random.uniform(size=(2, 3, 2))
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="float32",
+          scale_dtype=np.float32,
+          expected_tensor_type=qtyping.TensorType.FLOAT32,
+      ),
+      dict(
+          testcase_name="float16",
+          scale_dtype=np.float16,
+          expected_tensor_type=qtyping.TensorType.FLOAT16,
+      ),
+  )
+  def test_quantize_tensor_with_multi_axis_quantization_writes_scales(
+      self, scale_dtype, expected_tensor_type
+  ):
+    scale = np.random.uniform(size=(2, 3, 2)).astype(scale_dtype)
     quant_param = self._quantize_multi_axis_tensor(
         tensor_shape=[2, 3, 64],
         quantized_dimensions=(0, 1),
@@ -308,12 +322,12 @@ class QuantizeTensorTest(parameterized.TestCase):
     )
     self.assertEqual(quant_param.details.zeroPoints, -1)
     scales_tensor = self._model.subgraphs[0].tensors[quant_param.details.scales]
-    self.assertEqual(scales_tensor.type, qtyping.TensorType.FLOAT32)
+    self.assertEqual(scales_tensor.type, expected_tensor_type)
     np.testing.assert_array_equal(
         tfl_flatbuffer_utils.get_tensor_data(
             scales_tensor, self._model.buffers
         ),
-        scale.astype(np.float32),
+        scale,
     )
 
   def test_quantize_tensor_with_multi_axis_quantization_bad_scale_shape_fails(

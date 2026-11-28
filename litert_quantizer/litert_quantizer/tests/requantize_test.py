@@ -182,10 +182,34 @@ class RequantizeTest(parameterized.TestCase):
     )
 
   @parameterized.named_parameters(
-      ('channelwise', 'CHANNELWISE'),
-      ('blockwise_32', 'BLOCKWISE_32'),
+      dict(
+          testcase_name='channelwise_fp32',
+          granularity='CHANNELWISE',
+          scale_dtype=None,
+          expected_scale_type=qtyping.TensorType.FLOAT32,
+      ),
+      dict(
+          testcase_name='blockwise_32_fp32',
+          granularity='BLOCKWISE_32',
+          scale_dtype=None,
+          expected_scale_type=qtyping.TensorType.FLOAT32,
+      ),
+      dict(
+          testcase_name='channelwise_fp16',
+          granularity='CHANNELWISE',
+          scale_dtype='float16',
+          expected_scale_type=qtyping.TensorType.FLOAT16,
+      ),
+      dict(
+          testcase_name='blockwise_32_fp16',
+          granularity='BLOCKWISE_32',
+          scale_dtype='float16',
+          expected_scale_type=qtyping.TensorType.FLOAT16,
+      ),
   )
-  def test_requantize_moe_keeps_fp32_scales(self, granularity):
+  def test_requantize_moe_keeps_scales(
+      self, granularity, scale_dtype, expected_scale_type
+  ):
     float_model = tfl_flatbuffer_utils.get_model_content(
         pathlib.Path(
             test_utils.get_path_to_datafile(
@@ -194,7 +218,16 @@ class RequantizeTest(parameterized.TestCase):
         )
     )
     # First pass: quantize the MoE custom op to INT4, which expands the op from
-    # 7 inputs to 10 inputs with fp32 weight-scale tensors at 4, 6, 8.
+    # 7 inputs to 10 inputs with weight-scale tensors at 4, 6, 8.
+    weight_tensor_config = {
+        'num_bits': 4,
+        'symmetric': True,
+        'granularity': granularity,
+        'dtype': 'INT',
+        'quantized_dimensions': [0, 1],
+    }
+    if scale_dtype is not None:
+      weight_tensor_config['algorithm_params'] = {'scale_dtype': scale_dtype}
     qt = quantizer.Quantizer(bytes(float_model))
     qt.load_quantization_recipe([
         {
@@ -202,13 +235,7 @@ class RequantizeTest(parameterized.TestCase):
             'operation': 'CUSTOM_OP',
             'algorithm_key': 'OCTAV',
             'op_config': {
-                'weight_tensor_config': {
-                    'num_bits': 4,
-                    'symmetric': True,
-                    'granularity': granularity,
-                    'dtype': 'INT',
-                    'quantized_dimensions': [0, 1],
-                },
+                'weight_tensor_config': weight_tensor_config,
                 'compute_precision': 'INTEGER',
                 'explicit_dequantize': False,
                 'skip_checks': False,
@@ -233,7 +260,7 @@ class RequantizeTest(parameterized.TestCase):
         flatbuffer_utils.convert_object_to_bytearray(first_pass_model)
     )
     # Second pass: dynamic_wi8_afp32 must leave the interleaved INT4 weights
-    # (3, 5, 7) and fp32 weight/per-expert scales (4, 6, 8, 9) untouched.
+    # (3, 5, 7) and weight/per-expert scales (4, 6, 8, 9) untouched.
     qt2 = quantizer.Quantizer(first_pass_bytes, _DYNAMIC_WI8_AFP32_RECIPE)
     second_pass_model = tfl_flatbuffer_utils.read_model(
         qt2.quantize().quantized_model
@@ -245,10 +272,13 @@ class RequantizeTest(parameterized.TestCase):
       self.assertEqual(
           sg.tensors[moe_op.inputs[weight_idx]].type, qtyping.TensorType.INT4
       )
-    for scale_idx in (4, 6, 8, 9):
+    for scale_idx in (4, 6, 8):
       self.assertEqual(
-          sg.tensors[moe_op.inputs[scale_idx]].type, qtyping.TensorType.FLOAT32
+          sg.tensors[moe_op.inputs[scale_idx]].type, expected_scale_type
       )
+    self.assertEqual(
+        sg.tensors[moe_op.inputs[9]].type, qtyping.TensorType.FLOAT32
+    )
     for idx, expected_bytes in first_buffers.items():
       actual_bytes = bytes(
           second_pass_model.buffers[sg.tensors[moe_op.inputs[idx]].buffer].data
