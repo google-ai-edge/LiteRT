@@ -45,9 +45,10 @@ EXECUTABLE_FILENAMES = [
 
 
 # This extension does the following:
-# 1. Update import statements in .py files to replace 'from litert.python' with
+# 1. Add the py.typed marker file to the package.
+# 2. Update import statements in .py files to replace 'from litert.python' with
 # 'from ai_edge_litert'.
-# 2. Set execute permission for executable files.
+# 3. Set execute permission for executable files.
 class CustomBuildPy(_build_py):
   """Command to replace import statements."""
 
@@ -59,6 +60,12 @@ class CustomBuildPy(_build_py):
       return
 
     target_dir = self.build_lib
+
+    # Mark the package as typed (PEP 561) so that type checkers use its type
+    # hints.
+    with open(os.path.join(target_dir, 'ai_edge_litert', 'py.typed'), 'w'):
+      pass
+
     self.announce(
         f"Scanning for .py files in {target_dir} to replace 'from"
         " litert.python' with 'from ai_edge_litert'.",
@@ -234,7 +241,8 @@ setuptools.setup(
         ],
         'model-utils': [
             'lark',
-            'xdsl==0.28.0',
+            # xdsl 0.37.0 and later reject names that model_utils defines.
+            'xdsl>=0.28.0,<0.37.0',
         ],
     },
     entry_points={

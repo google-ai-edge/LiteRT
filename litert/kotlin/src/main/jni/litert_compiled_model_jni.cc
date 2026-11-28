@@ -1051,6 +1051,32 @@ Java_com_google_ai_edge_litert_CompiledModel_nativeGetLastInferenceDurationNanos
   return *duration;
 }
 
+JNIEXPORT jboolean JNICALL
+Java_com_google_ai_edge_litert_CompiledModel_nativeIsFullyAccelerated(
+    JNIEnv* env, jclass clazz, jlong compiled_model_handle) {
+  auto& compiled_model = GetCompiledModel(compiled_model_handle);
+  auto fully_accelerated = compiled_model.IsFullyAccelerated();
+  if (!fully_accelerated) {
+    ThrowLiteRtException(env, fully_accelerated.Error().Status(),
+                         fully_accelerated.Error().Message());
+    return JNI_FALSE;
+  }
+  return *fully_accelerated ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_google_ai_edge_litert_CompiledModel_nativeIsNonCpuFullyAccelerated(
+    JNIEnv* env, jclass clazz, jlong compiled_model_handle) {
+  auto& compiled_model = GetCompiledModel(compiled_model_handle);
+  auto fully_accelerated = compiled_model.IsNonCpuFullyAccelerated();
+  if (!fully_accelerated) {
+    ThrowLiteRtException(env, fully_accelerated.Error().Status(),
+                         fully_accelerated.Error().Message());
+    return JNI_FALSE;
+  }
+  return *fully_accelerated ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT void JNICALL
 Java_com_google_ai_edge_litert_CompiledModel_nativeDestroy(JNIEnv* env,
                                                            jclass clazz,

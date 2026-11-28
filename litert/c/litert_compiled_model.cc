@@ -57,10 +57,16 @@ LiteRtStatus LiteRtCreateCompiledModel(LiteRtEnvironment environment,
   // multi-threading.
   absl::MutexLock lock(compiled_model_create_mutex);
 
-  LITERT_ASSIGN_OR_RETURN(auto created_compiled_model,
-                          LiteRtCompiledModelT::Create(
-                              environment, model, jit_compilation_options));
-  *compiled_model = created_compiled_model.release();
+  auto created_compiled_model = LiteRtCompiledModelT::Create(
+      environment, model, jit_compilation_options);
+  if (!created_compiled_model) {
+    // The error message does not cross the C API. Log it here so that the
+    // reason for the failure is also visible in optimized builds.
+    LITERT_LOG(LITERT_ERROR, "Failed to create compiled model: %s",
+               created_compiled_model.Error().Message().c_str());
+    return litert::ToLiteRtStatus(created_compiled_model.Error().StatusCC());
+  }
+  *compiled_model = created_compiled_model->release();
   return kLiteRtStatusOk;
 }
 
