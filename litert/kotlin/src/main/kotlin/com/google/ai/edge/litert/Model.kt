@@ -509,6 +509,28 @@ private constructor(
       return nativeGetLastInferenceDurationNanoseconds(handle)
     }
 
+  /**
+   * Returns true if every op of the model runs on one of the accelerators the model was compiled
+   * for. The CPU counts when it is one of them, which is the case for `Options(Accelerator.NPU)`
+   * because it also allows the CPU. Use [isNonCpuFullyAccelerated] to find out whether the whole
+   * model runs on the NPU or the GPU.
+   */
+  @Throws(LiteRtException::class)
+  fun isFullyAccelerated(): Boolean {
+    assertNotDestroyed()
+    return nativeIsFullyAccelerated(handle)
+  }
+
+  /**
+   * Returns true if every op of the model runs on the NPU or the GPU. Returns false if any op runs
+   * on the CPU, for example when the NPU could not be used and the model fell back to the CPU.
+   */
+  @Throws(LiteRtException::class)
+  fun isNonCpuFullyAccelerated(): Boolean {
+    assertNotDestroyed()
+    return nativeIsNonCpuFullyAccelerated(handle)
+  }
+
   @Throws(LiteRtException::class)
   fun createInputBuffer(inputName: String, signature: String = ""): TensorBuffer {
     assertNotDestroyed()
@@ -901,6 +923,11 @@ private constructor(
 
     @JvmStatic
     private external fun nativeGetLastInferenceDurationNanoseconds(compiledModelHandle: Long): Long
+
+    @JvmStatic private external fun nativeIsFullyAccelerated(compiledModelHandle: Long): Boolean
+
+    @JvmStatic
+    private external fun nativeIsNonCpuFullyAccelerated(compiledModelHandle: Long): Boolean
 
     @JvmStatic private external fun nativeDestroy(handle: Long)
   }

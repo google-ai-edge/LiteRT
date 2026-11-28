@@ -34,6 +34,7 @@
 #include "absl/types/span.h"  // from @com_google_absl
 #include "flatbuffers/detached_buffer.h"  // from @flatbuffers
 #include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
+#include "litert/c/internal/litert_logging.h"
 #include "litert/c/internal/litert_scheduling_info.h"
 #include "litert/c/litert_any.h"
 #include "litert/c/litert_common.h"
@@ -79,11 +80,15 @@
 #include "tflite/interpreter.h"
 #include "tflite/schema/schema_generated.h"
 
+using ::testing::AllOf;
+using ::testing::Contains;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::FloatNear;
+using ::testing::HasSubstr;
 using ::testing::Pointwise;
 using ::testing::SizeIs;
+using ::testing::litert::IsError;
 using ::testing::litert::IsOkAndHolds;
 
 namespace litert {
@@ -369,6 +374,34 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest, Basic) {
       compiled_model.LastInferenceDurationNanoseconds();
   ASSERT_TRUE(duration_after_failed);
   EXPECT_EQ(*duration_after_failed, -1);
+}
+
+// The reason for a compilation failure does not cross the C API, so the C API
+// must log it.
+TEST_F(CompiledModelWithDefaultEnvironmentTest,
+       CompilationFailureReasonIsLogged) {
+  LITERT_ASSERT_OK(LiteRtUseSinkLogger());
+  LITERT_ASSERT_OK(LiteRtClearSinkLogger(LiteRtGetDefaultLogger()));
+  // No accelerator can run the model on the GPU in this test, and the CPU is
+  // not requested.
+  auto compiled_model = CompiledModel::Create(
+      *env_, testing::GetTestFilePath(kModelFileName), HwAccelerators::kGpu);
+  std::vector<std::string> logs;
+  size_t num_logs = 0;
+  LITERT_EXPECT_OK(
+      LiteRtGetSinkLoggerSize(LiteRtGetDefaultLogger(), &num_logs));
+  for (size_t i = 0; i < num_logs; ++i) {
+    const char* message = nullptr;
+    LITERT_EXPECT_OK(
+        LiteRtGetSinkLoggerMessage(LiteRtGetDefaultLogger(), i, &message));
+    logs.push_back(message);
+  }
+  LITERT_ASSERT_OK(LiteRtUseStandardLogger());
+
+  EXPECT_THAT(compiled_model, IsError(kLiteRtStatusErrorCompilation));
+  EXPECT_THAT(
+      logs, Contains(AllOf(HasSubstr("Failed to create compiled model: "),
+                           HasSubstr("Add kLiteRtHwAcceleratorCpu"))));
 }
 
 TEST_F(CompiledModelWithDefaultEnvironmentTest,

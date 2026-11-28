@@ -26,6 +26,7 @@ package(
 #     srcs = ["litert_wrapper_test.py"],
 #     data = [
 #         "testdata/simple_model_float.tflite",
+#         "testdata/simple_model_float_2d.tflite",
 #         "testdata/simple_model_int.tflite",
 #     ],
 #     tags = [

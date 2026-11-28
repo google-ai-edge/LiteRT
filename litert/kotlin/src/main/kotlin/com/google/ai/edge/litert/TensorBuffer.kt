@@ -16,6 +16,8 @@
 
 package com.google.ai.edge.litert
 
+import java.nio.ByteBuffer
+
 /** TensorBuffer represents the raw memory where tensor data is stored. */
 class TensorBuffer internal constructor(handle: Long) : JniHandle(handle) {
   // TODO(niuchl): Add support for different types of tensor buffers.
@@ -61,6 +63,42 @@ class TensorBuffer internal constructor(handle: Long) : JniHandle(handle) {
     assertNotDestroyed()
 
     nativeWriteLong(handle, data)
+  }
+
+  /**
+   * Writes the remaining bytes of a direct [ByteBuffer] to the tensor buffer.
+   *
+   * The bytes are copied as they are, so [data] must hold the elements in the native byte order
+   * (see [java.nio.ByteOrder.nativeOrder]). Unlike the array based write functions, no JVM array is
+   * needed. The position and the limit of [data] are not changed.
+   *
+   * @throws IllegalArgumentException if [data] is not a direct buffer.
+   * @throws LiteRtException if [data] has more remaining bytes than the tensor buffer holds.
+   */
+  @Throws(LiteRtException::class)
+  fun write(data: ByteBuffer) {
+    assertNotDestroyed()
+    require(data.isDirect) { "The ByteBuffer must be a direct buffer." }
+
+    nativeWriteByteBuffer(handle, data, data.position(), data.remaining())
+  }
+
+  /**
+   * Reads the tensor buffer into the remaining bytes of a direct [ByteBuffer].
+   *
+   * The bytes are copied as they are, so [data] holds the elements in the native byte order (see
+   * [java.nio.ByteOrder.nativeOrder]). The position and the limit of [data] are not changed.
+   *
+   * @throws IllegalArgumentException if [data] is not a direct buffer or is read-only.
+   * @throws LiteRtException if [data] has more remaining bytes than the tensor buffer holds.
+   */
+  @Throws(LiteRtException::class)
+  fun read(data: ByteBuffer) {
+    assertNotDestroyed()
+    require(data.isDirect) { "The ByteBuffer must be a direct buffer." }
+    require(!data.isReadOnly) { "The ByteBuffer must not be read-only." }
+
+    nativeReadByteBuffer(handle, data, data.position(), data.remaining())
   }
 
   @Throws(LiteRtException::class)
@@ -125,6 +163,22 @@ class TensorBuffer internal constructor(handle: Long) : JniHandle(handle) {
     @JvmStatic private external fun nativeWriteBoolean(handle: Long, data: BooleanArray)
 
     @JvmStatic private external fun nativeWriteLong(handle: Long, data: LongArray)
+
+    @JvmStatic
+    private external fun nativeWriteByteBuffer(
+      handle: Long,
+      data: ByteBuffer,
+      position: Int,
+      numBytes: Int,
+    )
+
+    @JvmStatic
+    private external fun nativeReadByteBuffer(
+      handle: Long,
+      data: ByteBuffer,
+      position: Int,
+      numBytes: Int,
+    )
 
     @JvmStatic private external fun nativeReadInt(handle: Long): IntArray
 
