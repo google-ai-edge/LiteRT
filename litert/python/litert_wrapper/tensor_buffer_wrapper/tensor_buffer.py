@@ -156,10 +156,12 @@ class TensorBuffer:
 
     Args:
       data_array: A C-contiguous NumPy array (e.g., np.array([[1.0, 2.0, 3.0,
-        4.0]], dtype=np.float32)). The dtype of the array is used. Inputs that
+        4.0]], dtype=np.float32)). The dtype and the shape of the array are
+        used, so the shape must be the shape of the model tensor. Inputs that
         are not C-contiguous are rejected. If the array memory address is not
         aligned to 64 bytes as required by the native runtime, an aligned copy
-        is created automatically.
+        is created automatically. The TensorBuffer then refers to the copy, and
+        later changes to `data_array` do not reach it.
 
     Returns:
       A new TensorBuffer instance.
