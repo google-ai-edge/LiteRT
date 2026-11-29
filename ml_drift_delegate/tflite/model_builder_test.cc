@@ -3256,6 +3256,97 @@ TEST(ArithmeticBinaryElementwiseOperationParserTest,
           .ok());
 }
 
+class ElementwiseWithConstOperandParserTest : public testing::Test {
+ protected:
+  void Init(const std::vector<int>& runtime_shape,
+            const std::vector<int>& const_shape,
+            const std::vector<int>& output_shape) {
+    context_ = std::make_unique<StubTfLiteContext>(
+        kTfLiteBuiltinMul,
+        /*op_version=*/2,
+        /*num_inputs=*/2,
+        /*shape=*/std::vector<int>({1, 1, 1, 1}));
+    context_->ChangeTensorShape(1, runtime_shape);
+    context_->ChangeTensorShape(2, const_shape);
+    context_->ChangeTensorShape(3, output_shape);
+    context_->SetTensorType(2, kTfLiteFloat32, kTfLiteMmapRo);
+    parser_ = NewOperationParser(context_->node(), context_->registration());
+    auto status = parser_->IsSupported(context_.get(), context_->node(),
+                                       context_->registration());
+    ASSERT_TRUE(status.ok()) << status;
+  }
+
+  void Parse() {
+    ObjectReader reader(&graph_, context_.get(), context_->node(),
+                        &tensor_to_value_,
+                        /*quant_conversion_map=*/nullptr,
+                        /*tensor_to_buffer_id_map=*/nullptr,
+                        /*shared_tensor_map=*/nullptr);
+    parser_->Parse(context_->node(), context_->registration(), &graph_,
+                   &reader);
+  }
+
+  std::unique_ptr<StubTfLiteContext> context_;
+  ::ml_drift::GraphFloat32 graph_;
+  std::unique_ptr<TFLiteOperationParser> parser_;
+  absl::flat_hash_map<int, ::ml_drift::Value*> tensor_to_value_;
+};
+
+// Regression test: MUL of a rank-2 runtime tensor (e.g. the output of a
+// FULLY_CONNECTED with keep_num_dims=false) with a rank-3 constant produces a
+// rank-3 output. The runtime tensor maps to BHWC(128, 1, 1, C) and the output
+// to BHWC(1, 1, 128, C). A node with different input and output shapes is
+// treated by ML Drift as a broadcast, which yields the first row repeated, so
+// the parser must reshape the input to the output shape.
+TEST_F(ElementwiseWithConstOperandParserTest, ParseRank2RuntimeRank3Output) {
+  Init({128, 1024}, {1, 1, 1024}, {1, 128, 1024});
+  Parse();
+
+  ASSERT_EQ(graph_.nodes().size(), 2);  // added reshape node for the input
+  ASSERT_EQ(
+      ::ml_drift::OperationTypeFromString(graph_.nodes()[0]->operation.type),
+      ::ml_drift::OperationType::kMul);
+  ASSERT_EQ(
+      ::ml_drift::OperationTypeFromString(graph_.nodes()[1]->operation.type),
+      ::ml_drift::OperationType::kReshape);
+  const auto reshape_input = graph_.FindInputs(graph_.nodes()[1]->id)[0];
+  ASSERT_EQ(reshape_input->tensor.shape, ::ml_drift::BHWC(128, 1, 1, 1024));
+  const auto mul_input = graph_.FindInputs(graph_.nodes()[0]->id)[0];
+  ASSERT_EQ(mul_input->tensor.shape, ::ml_drift::BHWC(1, 1, 128, 1024));
+  const auto mul_output = graph_.FindOutputs(graph_.nodes()[0]->id)[0];
+  ASSERT_EQ(mul_output->tensor.shape, mul_input->tensor.shape);
+  ASSERT_EQ(graph_.inputs()[0]->tensor.shape,
+            ::ml_drift::BHWC(128, 1, 1, 1024));
+  ASSERT_EQ(graph_.outputs()[0]->tensor.shape,
+            ::ml_drift::BHWC(1, 1, 128, 1024));
+}
+
+// Control: when the runtime operand and the output have the same shape, no
+// reshape is added.
+TEST_F(ElementwiseWithConstOperandParserTest, ParseSameRankNoReshape) {
+  Init({1, 128, 1024}, {1, 1, 1024}, {1, 128, 1024});
+  Parse();
+
+  ASSERT_EQ(graph_.nodes().size(), 1);
+  ASSERT_EQ(
+      ::ml_drift::OperationTypeFromString(graph_.nodes()[0]->operation.type),
+      ::ml_drift::OperationType::kMul);
+  ASSERT_EQ(graph_.inputs()[0]->tensor.shape,
+            ::ml_drift::BHWC(1, 1, 128, 1024));
+}
+
+// Control: a runtime operand that is broadcast by the constant (different
+// element counts) is left to ML Drift's broadcast and is not reshaped.
+TEST_F(ElementwiseWithConstOperandParserTest, ParseBroadcastRuntimeNoReshape) {
+  Init({1, 1, 1024}, {128, 1024}, {1, 128, 1024});
+  Parse();
+
+  ASSERT_EQ(graph_.nodes().size(), 1);
+  ASSERT_EQ(
+      ::ml_drift::OperationTypeFromString(graph_.nodes()[0]->operation.type),
+      ::ml_drift::OperationType::kMul);
+}
+
 class FullyConnectedOperationParserTest : public testing::Test {
   void SetUp() override {
     context_ = std::make_unique<StubTfLiteContext>(
