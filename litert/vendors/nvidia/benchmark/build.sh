@@ -8,6 +8,26 @@ set -euo pipefail
 source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/env.sh"
 nb_resolve_paths
 what=${1:-all}
+if nb_darwin; then
+  # macOS: the CLI with LiteRT-LM's GPU backend linked in (ML Drift on Metal; on WebGPU with
+  # LITERT_BENCH_GPU_ACCELERATOR=webgpu), built against this LiteRT tree and, with ML_DRIFT_DIR
+  # set, that ML Drift checkout. Bazel keeps its default output base; the CLI and LiteRT-LM's
+  # prebuilt dylibs are copied into the runtime directory, so a later build of another
+  # configuration leaves a staged one as it was.
+  for command in bazel git realpath; do command -v "$command" >/dev/null || nb_die "Missing prerequisite: $command"; done
+  [[ -f $NB_LM/runtime/engine/litert_lm_advanced_main.cc ]] || nb_die "LiteRT-LM checkout missing: $NB_LM (set LITERT_LM_DIR)"
+  accelerator=${LITERT_BENCH_GPU_ACCELERATOR:-metal}
+  echo "Building the LiteRT-LM advanced CLI ($NB_LM) with the $accelerator GPU accelerator of $NB_RT${NB_MLD:+ and $NB_MLD}"
+  (cd "$NB_LM" && bazel build -c opt "--override_repository=litert=$NB_RT" \
+    ${NB_MLD:+"--override_repository=ml_drift=$NB_MLD"} \
+    "--//runtime/executor:gpu_accelerator=$accelerator" //runtime/engine:litert_lm_advanced_main)
+  mkdir -p "$NB_RUNTIME_LIBS"
+  cp -f "$NB_LM/bazel-bin/runtime/engine/litert_lm_advanced_main" "$NB_LM"/prebuilt/macos_arm64/*.dylib "$NB_RUNTIME_LIBS/"
+  nb_build_id > "$NB_RUNTIME_LIBS/BUILD_ID"
+  echo "Build id: $(cat "$NB_RUNTIME_LIBS/BUILD_ID") ($accelerator)"
+  echo "Runtime directory: $NB_RUNTIME_LIBS"
+  exit 0
+fi
 echo "TensorRT-RTX SDK: $NB_SDK; CUDA: $NB_CUDA"
 for command in bazel git realpath flock; do command -v "$command" >/dev/null || nb_die "Missing prerequisite: $command"; done
 # The system clang, not the caller's CC/CXX: toolchain managers (swiftly) export proxies named

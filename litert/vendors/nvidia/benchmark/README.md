@@ -42,12 +42,24 @@ Two parts, kept apart:
 | `5080` | RTX 5080, native Windows x64 (cuda-wsl's host) | `windows/*.tool` | peak working set |
 | `5080_wsl` | RTX 5080, WSL2 Linux on the same host | `bench.sh`, `llama/*.sh` | GNU time's peak RSS |
 | `rtx_spark` | RTX Spark N1X, native Windows ARM64 | `windows/*.tool` | peak working set |
+| `m3_ultra` | Apple M3 Ultra, macOS (Metal) | `bench.sh --backend gpu`, `llama/*.sh` | GNU time's peak RSS |
 
 ## Setup
 
 **Linux (WSL).** LiteRT's `benchmark/env.local.sh` names the machine's paths (`env.local.sh.example`
 lists them, the `LLAMA_*` ones included). Build with LiteRT's `build.sh`; the llama.cpp
 binaries come from a checkout at `LLAMA_CPP_DIR`.
+
+**macOS (Apple silicon).** There is no NVIDIA device: `bench.sh` runs LiteRT-LM's GPU backend
+(ML Drift on Metal, `--backend gpu`, the default there) and `llama/` runs llama.cpp's Metal
+backend (a checkout built with `-DGGML_METAL=ON`), with the same models, workloads and flags.
+The scripts need Homebrew's `bash`, `coreutils` and `gnu-time`. `build.sh` builds the CLI with
+`--//runtime/executor:gpu_accelerator=metal` (`LITERT_BENCH_GPU_ACCELERATOR=webgpu` for
+LiteRT-LM's default accelerator on macOS) against this LiteRT tree and, with `ML_DRIFT_DIR`
+set, that ML Drift checkout, whose commit joins the build id. `LITERT_BENCH_MODEL_26B` (and
+`_E2B`, `_E4B`, `_12B`) names a profile's litertlm file where it is not under
+`LITERT_BENCH_MODELS`. Memory is unified, so there is no device memory column: the process's
+peak RSS is the figure, and `gpu.tsv` is not written.
 
 **Windows.** Copy `windows/config.example.json` to `windows/config.json` (not tracked) and set
 the runtime directory (the CLI and the two NVIDIA plugin libraries, `.dll` or `.so` names; a

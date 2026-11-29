@@ -53,17 +53,17 @@ if [[ $mtp == true ]]; then
 fi
 args+=("${extra[@]}")
 mkdir -p "$handle"
-! ss -ltn 2>/dev/null | rg -q ":$port " || lb_die "Port $port is in use"
+! lb_port_in_use "$port" || lb_die "Port $port is in use"
 lb_runtime_env
-smi=$(lb_smi)
+gnu_time=$(lb_gnu_time)
 if [[ $sample == true ]]; then
-  ( while :; do printf '%s\t%s\n' "$(date +%s.%N)" "$("$smi" --query-gpu=memory.used --format=csv,noheader,nounits | tr -d ' ')"; sleep 0.1; done ) > "$handle/gpu.tsv" 2>/dev/null &
+  lb_gpu_sampler "$handle/gpu.tsv"
   echo $! > "$handle/sampler.pid"
 fi
 export LD_LIBRARY_PATH="$LLAMA_BIN${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 start=$(date +%s.%N)
 start_monotonic=$(python3 -c 'import time; print(time.monotonic())')
-/usr/bin/time -v -o "$handle/time.txt" "${args[@]}" > "$handle/server.log" 2>&1 &
+"$gnu_time" -v -o "$handle/time.txt" "${args[@]}" > "$handle/server.log" 2>&1 &
 pid=$!
 echo "$pid" > "$handle/server.pid"
 ready= ready_monotonic=
