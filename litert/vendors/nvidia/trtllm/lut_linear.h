@@ -94,6 +94,22 @@ extern "C" cudaError_t LiteRtNvidiaLaunchLutLinear(
     const LiteRtNvidiaLutLinearArgs* args, const LiteRtNvidiaLutTables* tables,
     cudaStream_t stream);
 
+// One copy of a LiteRtNvidiaLaunchCopies batch.
+struct LiteRtNvidiaCopy {
+  void* dst;
+  const void* src;
+  uint64_t bytes;
+};
+constexpr int kLiteRtNvidiaMaxCopies = 64;
+
+// `count` (at most kLiteRtNvidiaMaxCopies) device-to-device copies in one
+// kernel launch, in stream order as a whole: the NVIDIA dispatch's staged
+// outputs after each step, which as separate copies cost far more than
+// their bytes (23 Mamba2 convolution states of 72 KB took 0.9 ms).
+extern "C" cudaError_t LiteRtNvidiaLaunchCopies(const LiteRtNvidiaCopy* copies,
+                                                int32_t count,
+                                                cudaStream_t stream);
+
 // Rows of an FP32 table [table_rows, columns] by index (EMBEDDING_LOOKUP):
 // output[i] = table[ids[i]], zeros for an index outside the table. columns a
 // multiple of 4.

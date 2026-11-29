@@ -109,6 +109,7 @@
 #include "NvInferVersion.h"
 #include "litert/vendors/nvidia/trtllm/head_kernels.h"
 #include "litert/vendors/nvidia/trtllm/int2_gemv.h"
+#include "litert/vendors/nvidia/trtllm/lut_linear.h"
 #include "litert/vendors/nvidia/windows_compat.h"
 
 #ifdef _WIN32
@@ -7880,15 +7881,28 @@ class LiteRtDispatchInvocationContextT {
     return staged.device.get();
   }
 
+  // The staged outputs' copies, up to kLiteRtNvidiaMaxCopies per kernel
+  // launch: a decode step of Nemotron 3.5 stages 23 convolution states of
+  // 72 KB, which as copies of their own cost it 0.9 ms.
   Expected<void> CopyBackStagedOutputs() {
+    LiteRtNvidiaCopy copies[kLiteRtNvidiaMaxCopies];
+    int count = 0;
     for (const auto& staged : staged_outputs_) {
       if (staged.target == nullptr) {
         continue;
       }
-      LITERT_RETURN_IF_ERROR(CudaOk(
-          cudaMemcpyAsync(staged.target, staged.device.get(), staged.bytes,
-                          cudaMemcpyDeviceToDevice, stream_),
-          "cudaMemcpyAsync staged output"));
+      copies[count++] = {staged.target, staged.device.get(), staged.bytes};
+      if (count == kLiteRtNvidiaMaxCopies) {
+        LITERT_RETURN_IF_ERROR(
+            CudaOk(LiteRtNvidiaLaunchCopies(copies, count, stream_),
+                   "LiteRtNvidiaLaunchCopies staged outputs"));
+        count = 0;
+      }
+    }
+    if (count > 0) {
+      LITERT_RETURN_IF_ERROR(
+          CudaOk(LiteRtNvidiaLaunchCopies(copies, count, stream_),
+                 "LiteRtNvidiaLaunchCopies staged outputs"));
     }
     return {};
   }

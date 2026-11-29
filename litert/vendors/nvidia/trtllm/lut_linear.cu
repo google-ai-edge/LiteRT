@@ -236,9 +236,58 @@ __global__ void RowGatherKernel(const float4* __restrict__ table,
 }
 
 }  // namespace
+// LiteRtNvidiaLaunchCopies: CTA (x, y) copies 16-byte words (bytes when
+// the copy is not 16-byte aligned) x * 256 + thread, then every gridDim.x *
+// 256 on, of copy y.
+struct CopyBatch {
+  LiteRtNvidiaCopy copies[kLiteRtNvidiaMaxCopies];
+};
+
+__global__ void __launch_bounds__(256) CopiesKernel(CopyBatch batch) {
+  const LiteRtNvidiaCopy c = batch.copies[blockIdx.y];
+  const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+  const uint64_t first =
+      static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  uint64_t done = 0;
+  if (((reinterpret_cast<uintptr_t>(c.dst) |
+        reinterpret_cast<uintptr_t>(c.src)) & 15) == 0) {
+    const uint64_t words = c.bytes / 16;
+    auto* dst = static_cast<uint4*>(c.dst);
+    const auto* src = static_cast<const uint4*>(c.src);
+    for (uint64_t i = first; i < words; i += stride) dst[i] = src[i];
+    done = words * 16;
+  }
+  auto* dst = static_cast<uint8_t*>(c.dst);
+  const auto* src = static_cast<const uint8_t*>(c.src);
+  for (uint64_t i = done + first; i < c.bytes; i += stride) dst[i] = src[i];
+}
+
 }  // namespace litert::nvidia::lut
 
 using litert::nvidia::lut::LutParams;
+
+extern "C" cudaError_t LiteRtNvidiaLaunchCopies(const LiteRtNvidiaCopy* copies,
+                                                int32_t count,
+                                                cudaStream_t stream) {
+  if (count < 0 || count > kLiteRtNvidiaMaxCopies ||
+      (count > 0 && copies == nullptr)) {
+    return cudaErrorInvalidValue;
+  }
+  if (count == 0) return cudaSuccess;
+  litert::nvidia::lut::CopyBatch batch{};
+  uint64_t largest = 0;
+  for (int i = 0; i < count; ++i) {
+    batch.copies[i] = copies[i];
+    largest = copies[i].bytes > largest ? copies[i].bytes : largest;
+  }
+  // Enough CTAs for the largest copy's 16-byte words, at most 1024.
+  const uint64_t blocks = (largest / 16 + 255) / 256;
+  const dim3 grid(static_cast<unsigned>(blocks < 1 ? 1 : (blocks > 1024 ? 1024
+                                                                     : blocks)),
+                  static_cast<unsigned>(count));
+  litert::nvidia::lut::CopiesKernel<<<grid, 256, 0, stream>>>(batch);
+  return cudaGetLastError();
+}
 
 extern "C" cudaError_t LiteRtNvidiaLaunchRowGather(
     const float* table, int32_t table_rows, int32_t columns,
