@@ -4525,11 +4525,13 @@ class LiteRtDispatchInvocationContextT {
     DispatchCpuTimer input_setup_timer(profile);
     DispatchProfileMetrics profile_metrics;
 
+    input_ranges_.assign(input_handles_.size(), {nullptr, 0});
     for (int i = 0; i < static_cast<int>(input_handles_.size()); ++i) {
       LITERT_ASSIGN_OR_RETURN(auto* record,
                               device_context_->GetRecord(input_handles_[i]));
       LITERT_RETURN_IF_ERROR(device_context_->EnsureDevicePtr(record));
       transient_device_ptrs.Add(record);
+      input_ranges_[i] = {record->device_ptr, record->size};
       if (!record->direct_cuda_buffer) {
         ++profile_metrics.host_inputs;
         profile_metrics.h2d_bytes += record->size;
@@ -4603,9 +4605,15 @@ class LiteRtDispatchInvocationContextT {
                   : ++profile_metrics.set_address_skips;
         }
       }
+      void* engine_output = record->device_ptr;
+      if (aliased_input_of_output_[i] < 0) {
+        LITERT_ASSIGN_OR_RETURN(
+            engine_output,
+            StageOutputSharedWithInput(i, record->device_ptr, record->size));
+      }
       LITERT_ASSIGN_OR_RETURN(const bool did_bind,
                               BindTensorAddressIfNeeded(
-                                  bytecode_.output_names[i], record->device_ptr,
+                                  bytecode_.output_names[i], engine_output,
                                   &bound_output_ptrs_[i]));
       did_bind ? ++profile_metrics.set_address_calls
                : ++profile_metrics.set_address_skips;
@@ -7794,12 +7802,15 @@ class LiteRtDispatchInvocationContextT {
     void* arena = nullptr;
     cudaGraphExec_t exec = nullptr;
     int64_t replays = 0;
+    // Where the step's staged outputs are copied (StagedTargets).
+    std::vector<void*> staged_targets;
   };
 
   bool SameBindings(const OwnGraph& graph) const {
     return graph.inputs == bound_input_ptrs_ &&
            graph.outputs == bound_output_ptrs_ &&
-           graph.arena == bound_arena_ptr_;
+           graph.arena == bound_arena_ptr_ &&
+           graph.staged_targets == StagedTargets();
   }
 
   void DestroyOwnGraphs() {
@@ -7817,7 +7828,78 @@ class LiteRtDispatchInvocationContextT {
       return Error(kLiteRtStatusErrorRuntimeFailure,
                    "TensorRT enqueueV3 failed");
     }
+    LITERT_RETURN_IF_ERROR(CopyBackStagedOutputs());
     return LaunchExternalHead();
+  }
+
+  // An output bound to memory that one of the step's inputs uses, without
+  // the engine declaring it an in-place alias of that input: LiteRT-LM
+  // passes one buffer as a state's input and output (the Mamba2 SSM and
+  // convolution states). TensorRT takes an engine's inputs and outputs not
+  // to overlap: a kernel writing such an output may overwrite input values
+  // another has yet to read (Nemotron 3.5's prefill writes its SSM states
+  // transposed while reading the old ones, and read a few new values: up to
+  // 2% off at the next layers). Such an output goes to a buffer of its own,
+  // copied into LiteRT's buffer after the engine (CopyBackStagedOutputs).
+  // Returns the address to bind the output to.
+  Expected<void*> StageOutputSharedWithInput(int index, void* device_ptr,
+                                             size_t size) {
+    if (staged_outputs_.size() < bytecode_.output_names.size()) {
+      staged_outputs_.resize(bytecode_.output_names.size());
+    }
+    StagedOutput& staged = staged_outputs_[index];
+    staged.target = nullptr;
+    const auto* begin = static_cast<const char*>(device_ptr);
+    bool shared = false;
+    for (const auto& [input_ptr, input_size] : input_ranges_) {
+      const auto* input_begin = static_cast<const char*>(input_ptr);
+      if (input_begin != nullptr && input_begin < begin + size &&
+          begin < input_begin + input_size) {
+        shared = true;
+        break;
+      }
+    }
+    if (!shared || size == 0) {
+      return device_ptr;
+    }
+    if (staged.capacity < size) {
+      void* buffer = nullptr;
+      LITERT_RETURN_IF_ERROR(
+          CudaOk(cudaMalloc(&buffer, size), "cudaMalloc staged output"));
+      staged.device = std::shared_ptr<void>(buffer, cudaFree);
+      staged.capacity = size;
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA dispatch %s: output %s shares an input's memory "
+                 "without an engine alias; the engine writes it to a buffer "
+                 "of its own (%zu bytes) copied back after each step",
+                 bytecode_.function_name.c_str(),
+                 bytecode_.output_names[index].c_str(), size);
+    }
+    staged.target = device_ptr;
+    staged.bytes = size;
+    return staged.device.get();
+  }
+
+  Expected<void> CopyBackStagedOutputs() {
+    for (const auto& staged : staged_outputs_) {
+      if (staged.target == nullptr) {
+        continue;
+      }
+      LITERT_RETURN_IF_ERROR(CudaOk(
+          cudaMemcpyAsync(staged.target, staged.device.get(), staged.bytes,
+                          cudaMemcpyDeviceToDevice, stream_),
+          "cudaMemcpyAsync staged output"));
+    }
+    return {};
+  }
+
+  std::vector<void*> StagedTargets() const {
+    std::vector<void*> targets;
+    targets.reserve(staged_outputs_.size());
+    for (const auto& staged : staged_outputs_) {
+      targets.push_back(staged.target);
+    }
+    return targets;
   }
 
   // The step's work: enqueued directly, or (OwnCudaGraph) replayed from the
@@ -7848,7 +7930,8 @@ class LiteRtDispatchInvocationContextT {
       own_graphs_.erase(own_graphs_.begin());
     }
     own_graphs_.push_back(OwnGraph{bound_input_ptrs_, bound_output_ptrs_,
-                                   bound_arena_ptr_, nullptr, 0});
+                                   bound_arena_ptr_, nullptr, 0,
+                                   StagedTargets()});
     ++own_graph_direct_;
     return EnqueueDirect();
   }
@@ -8979,6 +9062,18 @@ class LiteRtDispatchInvocationContextT {
   std::vector<LiteRtTensorBufferHandle> output_handles_;
   std::vector<void*> bound_input_ptrs_;
   std::vector<void*> bound_output_ptrs_;
+  // This step's input memory, [address, bytes) per input.
+  std::vector<std::pair<void*, size_t>> input_ranges_;
+  // Outputs that share an input's memory without an engine alias
+  // (StageOutputSharedWithInput): the engine's buffer of each and where it
+  // is copied after the engine (target null when the output is not staged).
+  struct StagedOutput {
+    std::shared_ptr<void> device;
+    size_t capacity = 0;
+    void* target = nullptr;
+    size_t bytes = 0;
+  };
+  std::vector<StagedOutput> staged_outputs_;
   std::vector<int> aliased_input_of_output_;
   void* head_weights_ = nullptr;
   void* head_scales_ = nullptr;
