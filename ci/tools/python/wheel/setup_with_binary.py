@@ -234,7 +234,8 @@ setuptools.setup(
         ],
         'model-utils': [
             'lark',
-            'xdsl==0.28.0',
+            # xdsl 0.37.0 and later reject names that model_utils defines.
+            'xdsl>=0.28.0,<0.37.0',
         ],
     },
     entry_points={
