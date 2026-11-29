@@ -42,8 +42,14 @@ namespace {
 
 constexpr uint64_t kGranule = 1 << 16;
 constexpr uint64_t kFileBytes = 1 << 20;
+#ifdef _WIN32
+// The builder takes the views LiteRT makes there, of whole files (a view
+// starts at a multiple of the 64 KiB allocation granularity in any case).
+constexpr uint64_t kMapOffset = 0;
+#else
 // The file is mapped from this offset, as a model inside a container is.
 constexpr uint64_t kMapOffset = 1 << 14;
+#endif
 
 // A file of known bytes with a private writable mapping of part of it.
 class WeightStoreBuilderTest : public ::testing::Test {
@@ -289,12 +295,15 @@ TEST(WeightStoreWindowsTest, TakesPagesThatHaveNoPageTableWithoutReadingThem) {
       kTableSpan;
   const auto* untouched =
       reinterpret_cast<const uint8_t*>(span + kTableSpan / 2);
-  ASSERT_EQ(flags(untouched), 0u) << "the page has a page table already";
+  // Such a page comes without any information, or (Windows 11 24H2) as a page
+  // of the file that is not in the working set: not resident (bit 0) either
+  // way, and it must stay so.
+  ASSERT_EQ(flags(untouched) & 1, 0u) << "the page is resident already";
   auto offset = (*builder)->SourceOffset({untouched, 64 << 10});
   ASSERT_TRUE(offset.HasValue()) << offset.Error().Message();
   EXPECT_EQ(*offset, static_cast<uint64_t>(untouched - view));
   for (uint64_t at = 0; at < (64 << 10); at += 4096) {
-    EXPECT_EQ(flags(untouched + at), 0u) << "read at " << at;
+    EXPECT_EQ(flags(untouched + at) & 1, 0u) << "read at " << at;
   }
   // A page written in another span, then moved out of the working set.
   volatile uint8_t* written =
