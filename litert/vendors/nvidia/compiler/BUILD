@@ -261,6 +261,32 @@ cc_library(
 )
 
 cc_library(
+    name = "lut_linear_plugin",
+    srcs = ["lut_linear_plugin.cc"],
+    hdrs = ["lut_linear_plugin.h"],
+    tags = ["manual"],
+    deps = [
+        "//litert/vendors/nvidia/trtllm:lut_kernels",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
+cc_library(
+    name = "lut_moe_plugin",
+    srcs = ["lut_moe_plugin.cc"],
+    hdrs = ["lut_moe_plugin.h"],
+    tags = ["manual"],
+    deps = [
+        "//litert/vendors/nvidia/trtllm:lut_kernels",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
+cc_library(
     name = "moe_plugin",
     srcs = ["moe_plugin.cc"],
     hdrs = ["moe_plugin.h"],

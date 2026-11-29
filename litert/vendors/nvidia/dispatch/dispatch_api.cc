@@ -77,6 +77,8 @@
 #include "litert/vendors/nvidia/compiler/gated_delta_plugin.h"
 #include "litert/vendors/nvidia/compiler/hyper_connection_plugin.h"
 #include "litert/vendors/nvidia/compiler/int8_cache_write_plugin.h"
+#include "litert/vendors/nvidia/compiler/lut_linear_plugin.h"
+#include "litert/vendors/nvidia/compiler/lut_moe_plugin.h"
 #include "litert/vendors/nvidia/compiler/moe_plugin.h"
 #include "litert/vendors/nvidia/compiler/ple_tail_plugin.h"
 #include "litert/vendors/nvidia/compiler/qkv_norm_rope_plugin.h"
@@ -5064,6 +5066,8 @@ class LiteRtDispatchInvocationContextT {
     litert::nvidia::EnsurePleTailPluginRegistered();
     litert::nvidia::EnsureInt8CacheWritePluginRegistered();
     litert::nvidia::EnsureMoePluginRegistered();
+    litert::nvidia::EnsureLutLinearPluginRegistered();
+    litert::nvidia::EnsureLutMoePluginRegistered();
     litert::nvidia::EnsureQkvNormRopePluginRegistered();
     litert::nvidia::EnsureQsaPluginsRegistered();
     litert::nvidia::EnsureQuantAttentionPluginRegistered();

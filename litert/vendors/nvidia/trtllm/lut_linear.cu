@@ -323,10 +323,39 @@ cudaError_t LaunchGemm(const LiteRtNvidiaLutLinearArgs& a,
   return cudaGetLastError();
 }
 
+// One CTA per gathered row, float4 per thread.
+__global__ void RowGatherKernel(const float4* __restrict__ table,
+                                int table_rows, int columns4,
+                                const int32_t* __restrict__ ids,
+                                float4* __restrict__ output) {
+  const int i = blockIdx.x;
+  const int id = ids[i];
+  const bool valid = id >= 0 && id < table_rows;
+  for (int c = threadIdx.x; c < columns4; c += blockDim.x) {
+    output[static_cast<size_t>(i) * columns4 + c] =
+        valid ? __ldg(table + static_cast<size_t>(id) * columns4 + c)
+              : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  }
+}
+
 }  // namespace
 }  // namespace litert::nvidia::lut
 
 using litert::nvidia::lut::LutParams;
+
+extern "C" cudaError_t LiteRtNvidiaLaunchRowGather(
+    const float* table, int32_t table_rows, int32_t columns,
+    const int32_t* ids, int32_t count, float* output, cudaStream_t stream) {
+  if (table == nullptr || ids == nullptr || output == nullptr ||
+      table_rows <= 0 || columns <= 0 || columns % 4 != 0 || count < 0) {
+    return cudaErrorInvalidValue;
+  }
+  if (count == 0) return cudaSuccess;
+  litert::nvidia::lut::RowGatherKernel<<<count, 256, 0, stream>>>(
+      reinterpret_cast<const float4*>(table), table_rows, columns / 4, ids,
+      reinterpret_cast<float4*>(output));
+  return cudaGetLastError();
+}
 
 extern "C" bool LiteRtNvidiaLutLinearSupports(int32_t code_bits, int32_t block,
                                              int32_t input_size,

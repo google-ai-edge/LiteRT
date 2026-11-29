@@ -396,6 +396,8 @@ litert_dispatch_api(
         "//litert/vendors/nvidia/compiler:gated_delta_plugin",
         "//litert/vendors/nvidia/compiler:hyper_connection_plugin",
         "//litert/vendors/nvidia/compiler:int8_cache_write_plugin",
+        "//litert/vendors/nvidia/compiler:lut_linear_plugin",
+        "//litert/vendors/nvidia/compiler:lut_moe_plugin",
         "//litert/vendors/nvidia/compiler:moe_plugin",
         "//litert/vendors/nvidia/compiler:ple_tail_plugin",
         "//litert/vendors/nvidia/compiler:qkv_norm_rope_plugin",
