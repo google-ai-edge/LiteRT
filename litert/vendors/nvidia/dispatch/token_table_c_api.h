@@ -24,6 +24,11 @@
 extern "C" {
 #endif
 
+// Runtimes built from another LiteRT version look these functions up by name
+// in the dispatch library and skip the ones they do not find. So a change that
+// breaks a function's arguments or a struct's layout gives the function a new
+// name.
+
 // The text embedder's token table, for a decode step that feeds itself
 // (bytecode.h, TensorRtStepFeed) when the step's bytecode carries no table of
 // its own. The host's embedding of a token is the token's INT4 row times its

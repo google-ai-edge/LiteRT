@@ -23,6 +23,11 @@
 extern "C" {
 #endif
 
+// Runtimes built from another LiteRT version look these functions up by name
+// in the dispatch library and skip the ones they do not find. So a change that
+// breaks a function's arguments or a struct's layout gives the function a new
+// name.
+
 // The session's sampler tells the decode step that feeds itself (bytecode.h,
 // TensorRtStepFeed) how the host samples, so that a step run ahead samples
 // its logits on the device the way the host will: the k largest logits in

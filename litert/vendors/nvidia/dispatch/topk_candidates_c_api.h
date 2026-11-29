@@ -20,6 +20,11 @@
 extern "C" {
 #endif
 
+// Runtimes built from another LiteRT version look these functions up by name
+// in the dispatch library and skip the ones they do not find. So a change that
+// breaks a function's arguments or a struct's layout gives the function a new
+// name.
+
 // Opaque state. A selector is bound to its first CUDA device and is not
 // thread-safe.
 typedef void* LiteRtDispatchNvidiaTopKCandidates;
