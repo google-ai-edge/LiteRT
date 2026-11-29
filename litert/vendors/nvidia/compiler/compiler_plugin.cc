@@ -87,7 +87,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 30;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 31;
 
 enum class PartitionPolicy {
   kDefault,
