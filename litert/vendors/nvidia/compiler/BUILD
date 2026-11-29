@@ -508,6 +508,7 @@ cc_library(
         ":gated_delta_plugin",
         ":hyper_connection_plugin",
         ":int8_cache_write_plugin",
+        ":lut_linear_plugin",
         ":moe_plugin",
         ":ple_tail_plugin",
         ":qkv_norm_rope_plugin",
