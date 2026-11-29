@@ -2986,14 +2986,17 @@ int64_t DispatchSlotsWaitUs() {
   return wait;
 }
 
-// The same for a verify step (speculative decoding's): the engines reach
-// their verifies at different times (each drafts as many steps as it
-// accepted), so a verify waits briefly and otherwise runs alone.
+// The longest a verify step (speculative decoding's) waits, with the device
+// free, for the contexts that are due, when set (microseconds; 0: it launches
+// with the steps that are there); -1, the default: until each one's time
+// (DecodeSlotGroup::VerifyLaunchTime).
 int64_t DispatchSlotsVerifyWaitUs() {
   static const int64_t wait = [] {
     const char* value =
         std::getenv("LITERT_NVIDIA_DISPATCH_SLOTS_VERIFY_WAIT_US");
-    return value != nullptr && value[0] != '\0' ? std::atoll(value) : 1000;
+    return value != nullptr && value[0] != '\0'
+               ? std::max<int64_t>(std::atoll(value), 0)
+               : -1;
   }();
   return wait;
 }
@@ -3255,6 +3258,7 @@ class SlotEngine {
       }
     }
     rebinds_ += rebound ? 1 : 0;
+    if (rebound) launches_as_bound_ = 0;
     if (!aux_streams_.empty() && !aux_streams_set_) {
       context_->setAuxStreams(aux_streams_.data(),
                               static_cast<int32_t>(aux_streams_.size()));
@@ -3269,6 +3273,7 @@ class SlotEngine {
         CudaOk(cudaEventRecord(done_, stream_), "cudaEventRecord slots"));
     if (Profiled()) cudaEventRecord(profile_end_, stream_);
     ++launches_;
+    ++launches_as_bound_;
     return done_;
   }
 
@@ -3309,6 +3314,11 @@ class SlotEngine {
   // The launches that bound an address anew (the first one included): each
   // costs a capture of the engine's CUDA graph.
   uint64_t rebinds() const { return rebinds_; }
+  // Whether the last launch was one of the first with its addresses: those
+  // take several times a launch's time (TensorRT-RTX prepares the context
+  // at its first execution and captures its CUDA graph at the next one with
+  // the same addresses).
+  bool last_launch_cold() const { return launches_as_bound_ <= 3; }
 
  private:
   SlotEngine() = default;
@@ -3316,6 +3326,7 @@ class SlotEngine {
   int slots_ = 0;
   uint64_t launches_ = 0;
   uint64_t rebinds_ = 0;
+  uint64_t launches_as_bound_ = 0;
   // The tensors' names and the addresses bound to them, slot by slot.
   std::vector<std::string> names_;
   std::vector<void*> bound_;
@@ -3347,6 +3358,8 @@ class SlotEngine {
 
 // The decode contexts of one decode artifact, and where their steps meet.
 class DecodeSlotGroup {
+  using Clock = std::chrono::steady_clock;
+
  public:
   // One step of a context: the device addresses of its inputs and outputs,
   // and an event recorded on its stream after its inputs.
@@ -3359,6 +3372,8 @@ class DecodeSlotGroup {
     // (wait for `done`), 2 alone.
     int outcome = 0;
     cudaEvent_t done = nullptr;
+    // When the step arrived (Step sets it).
+    std::chrono::steady_clock::time_point arrived;
   };
 
   static std::shared_ptr<DecodeSlotGroup> Join(
@@ -3379,16 +3394,33 @@ class DecodeSlotGroup {
       (*groups)[artifact] = group;
     }
     std::lock_guard<std::mutex> group_lock(group->mutex_);
-    group->last_seen_[participant] = Clock::time_point{};
+    group->members_[participant] = Member{};
     return group;
+  }
+
+  // A context that can take part in the group of `artifact` was made
+  // (`change` 1) or is gone (-1): how many there are.
+  static int Contexts(const std::string& artifact, int change) {
+    static std::mutex mutex;
+    static auto* counts = new std::unordered_map<std::string, int>();
+    std::lock_guard<std::mutex> lock(mutex);
+    return (*counts)[artifact] += change;
+  }
+
+  // Loads now, before the contexts' first steps, the batched engines that
+  // `contexts` contexts can fill.
+  void Preload(int contexts) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Load(contexts);
   }
 
   // Whether no other context of the group stepped lately.
   bool Alone(const void* participant) {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto now = Clock::now();
-    for (const auto& [other, seen] : last_seen_) {
-      if (other != participant && now - seen < std::chrono::milliseconds(50)) {
+    for (const auto& [other, member] : members_) {
+      if (other != participant &&
+          now - member.seen < std::chrono::milliseconds(50)) {
         return false;
       }
     }
@@ -3397,12 +3429,26 @@ class DecodeSlotGroup {
 
   void Leave(const void* participant) {
     std::lock_guard<std::mutex> lock(mutex_);
-    last_seen_.erase(participant);
-    interval_.erase(participant);
+    EndFlight(participant, Clock::now(), /*learn=*/false);
+    members_.erase(participant);
     cv_.notify_all();
   }
 
+  // The context's step ended (its stream is synchronized). A verify group
+  // learns from it how long a launch of that many steps takes and, at the
+  // context's next step, how long the context takes to come back.
+  void Completed(const void* participant) {
+    if (decode_) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    EndFlight(participant, Clock::now(), /*learn=*/true);
+  }
+
   ~DecodeSlotGroup() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stopping_ = true;
+    }
+    cv_.notify_all();
     if (loader_.joinable()) loader_.join();
     if (decisions_ > 0) {
       LITERT_LOG(LITERT_INFO,
@@ -3431,14 +3477,35 @@ class DecodeSlotGroup {
       LITERT_LOG(LITERT_INFO,
                  "NVIDIA dispatch slots profile: %s group of %s: %llu steps, "
                  "%llu alone by the measurement, %llu alone while the batched "
-                 "engines loaded, %llu measurements started; launches by "
-                 "steps gathered:%s",
+                 "engines loaded, %llu measurements started, %llu of them "
+                 "given up; launches by steps gathered:%s",
                  decode_ ? "decode" : "verify", artifact_.c_str(),
                  static_cast<unsigned long long>(profile_steps_),
                  static_cast<unsigned long long>(profile_alone_measured_),
                  static_cast<unsigned long long>(profile_alone_loading_),
                  static_cast<unsigned long long>(profile_measurements_),
+                 static_cast<unsigned long long>(profile_measurements_void_),
                  sizes.c_str());
+      std::string times;
+      for (size_t n = 1; n < flight_time_.size(); ++n) {
+        if (flight_time_[n] == Clock::duration::zero()) continue;
+        char text[64];
+        std::snprintf(text, sizeof(text), " %zu: %.3f ms", n,
+                      Milliseconds(flight_time_[n]));
+        times += text;
+      }
+      if (!times.empty() || profile_thinks_ > 0) {
+        LITERT_LOG(LITERT_INFO,
+                   "NVIDIA dispatch slots profile: a launch takes, by its "
+                   "steps:%s; a context came back %.3f ms after its step "
+                   "ended with the device free, on average of %llu steps; "
+                   "%llu times a context did not come when it was due",
+                   times.c_str(),
+                   profile_thinks_ > 0 ? profile_think_ms_ / profile_thinks_
+                                       : 0.0,
+                   static_cast<unsigned long long>(profile_thinks_),
+                   static_cast<unsigned long long>(profile_absences_));
+      }
     }
     for (auto& [slots, engine] : engines_) {
       if (engine) {
@@ -3457,43 +3524,80 @@ class DecodeSlotGroup {
   // arrival.done); false when the step is to run alone.
   Expected<bool> Step(Arrival& arrival) {
     std::unique_lock<std::mutex> lock(mutex_);
-    const auto now = Clock::now();
-    if (auto seen = last_seen_.find(arrival.participant);
-        seen != last_seen_.end() && seen->second != Clock::time_point{}) {
+    auto now = Clock::now();
+    Member& member = members_[arrival.participant];
+    // A step whose end was not reported (an error on its way) ends here.
+    EndFlight(arrival.participant, now, /*learn=*/false);
+    if (member.seen != Clock::time_point{}) {
       // The context's time from one step of this group to the next.
-      const auto gap = now - seen->second;
-      auto& interval = interval_[arrival.participant];
-      interval = gap < std::chrono::milliseconds(100) &&
-                         interval != Clock::duration::zero()
-                     ? (interval + gap) / 2
-                     : gap;
+      const auto gap = now - member.seen;
+      member.interval = gap < std::chrono::milliseconds(100) &&
+                                member.interval != Clock::duration::zero()
+                            ? (member.interval + gap) / 2
+                            : gap;
     }
-    last_seen_[arrival.participant] = now;
+    if (member.done != Clock::time_point{} && now - member.done < kAway &&
+        member.done_idle && member.done_launches == launches_) {
+      // Its time from a step's end to its next step, with no launch of the
+      // group on the device meanwhile: its drafting slows down several times
+      // beside another context's verify. Not after it was away, or took
+      // several times its usual time (a new conversation's prefill): that
+      // says nothing about a round.
+      const auto think = now - member.done;
+      if (member.think == Clock::duration::zero() || think < 4 * member.think) {
+        member.think = member.think == Clock::duration::zero()
+                           ? think
+                           : (3 * member.think + think) / 4;
+        group_think_ = group_think_ == Clock::duration::zero()
+                           ? think
+                           : (7 * group_think_ + think) / 8;
+        profile_think_ms_ += Milliseconds(think);
+        ++profile_thinks_;
+      }
+    }
+    member.seen = now;
+    member.absent = false;
+    arrival.arrived = now;
     ++profile_steps_;
+    // A verify group's batched engines load once two of its contexts step,
+    // when they did not as the contexts were made (a decode group's at the
+    // first steps that arrive together: an engine that decodes with a
+    // drafter steps here once per conversation).
+    if (!decode_ && ActiveParticipants(now) >= 2) {
+      Load(static_cast<int>(ActiveParticipants(now)));
+    }
     if (!Batching(now)) {
       ++profile_alone_measured_;
+      Launched({arrival.participant}, now);
       return false;
     }
     pending_.push_back(&arrival);
-    if (pending_.size() == 1) first_arrival_ = now;
     cv_.notify_all();
-    const auto deadline =
-        first_arrival_ +
-        std::chrono::microseconds(decode_ ? DispatchSlotsWaitUs()
-                                          : DispatchSlotsVerifyWaitUs());
-    while (arrival.outcome == 0 &&
-           pending_.size() < ExpectedParticipants(Clock::now()) &&
-           static_cast<int>(pending_.size()) < DispatchSlots()) {
-      if (cv_.wait_until(lock, deadline) == std::cv_status::timeout) break;
+    if (decode_) {
+      const auto deadline = pending_.front()->arrived +
+                            std::chrono::microseconds(DispatchSlotsWaitUs());
+      while (arrival.outcome == 0 &&
+             pending_.size() < ExpectedParticipants(Clock::now()) &&
+             static_cast<int>(pending_.size()) < DispatchSlots()) {
+        if (cv_.wait_until(lock, deadline) == std::cv_status::timeout) break;
+      }
+    } else {
+      while (arrival.outcome == 0) {
+        now = Clock::now();
+        const auto launch = VerifyLaunchTime(now);
+        if (launch <= now) break;
+        cv_.wait_until(lock, launch);
+      }
     }
     if (arrival.outcome != 0) return arrival.outcome == 1;
     // This step runs the batch of the steps that arrived.
+    now = Clock::now();
     std::vector<Arrival*> batch;
     batch.swap(pending_);
     if (SlotEngine::Profiled()) {
-      const double waited = std::chrono::duration<double, std::milli>(
-                                Clock::now() - first_arrival_)
-                                .count();
+      Clock::time_point first = batch.front()->arrived;
+      for (Arrival* other : batch) first = std::min(first, other->arrived);
+      const double waited = Milliseconds(now - first);
       wait_ms_ += waited;
       ++waits_;
       const size_t size = std::min(batch.size(), profile_batches_.size() - 1);
@@ -3505,162 +3609,404 @@ class DecodeSlotGroup {
     });
     SlotEngine* engine = nullptr;
     if (batch.size() >= 2) engine = EngineFor(static_cast<int>(batch.size()));
-    if (engine == nullptr) {
-      if (batch.size() >= 2) profile_alone_loading_ += batch.size();
-      for (Arrival* other : batch) other->outcome = 2;
-      cv_.notify_all();
-      return false;
+    cudaEvent_t batch_done = nullptr;
+    bool batched = false;
+    if (engine != nullptr) {
+      std::vector<const std::vector<void*>*> inputs, outputs;
+      std::vector<cudaEvent_t> ready;
+      std::vector<const void*> participants;
+      for (Arrival* other : batch) {
+        inputs.push_back(other->inputs);
+        outputs.push_back(other->outputs);
+        ready.push_back(other->ready);
+        participants.push_back(other->participant);
+      }
+      auto done =
+          engine->Run(input_names_, output_names_, inputs, outputs, ready);
+      if (done) {
+        batched = true;
+        batch_done = *done;
+        Launched(participants, now);
+        if (engine->last_launch_cold() && !flights_.empty()) {
+          flights_.back().cold = true;
+        }
+      } else {
+        LITERT_LOG(LITERT_WARNING,
+                   "NVIDIA dispatch: a batched decode step failed (%s); the "
+                   "steps run alone",
+                   done.Error().Message().c_str());
+      }
+    } else if (batch.size() >= 2) {
+      profile_alone_loading_ += batch.size();
     }
-    std::vector<const std::vector<void*>*> inputs, outputs;
-    std::vector<cudaEvent_t> ready;
     for (Arrival* other : batch) {
-      inputs.push_back(other->inputs);
-      outputs.push_back(other->outputs);
-      ready.push_back(other->ready);
-    }
-    auto done =
-        engine->Run(input_names_, output_names_, inputs, outputs, ready);
-    for (Arrival* other : batch) {
-      other->outcome = done ? 1 : 2;
-      other->done = done ? *done : nullptr;
+      other->outcome = batched ? 1 : 2;
+      other->done = batch_done;
+      if (!batched) Launched({other->participant}, now);
     }
     cv_.notify_all();
-    if (!done) {
-      LITERT_LOG(LITERT_WARNING,
-                 "NVIDIA dispatch: a batched decode step failed (%s); the "
-                 "steps run alone",
-                 done.Error().Message().c_str());
-      return false;
-    }
-    return true;
+    return batched;
   }
 
  private:
-  using Clock = std::chrono::steady_clock;
+  // A context of the group.
+  struct Member {
+    Clock::time_point seen;      // its last step's arrival
+    Clock::duration interval{};  // its time from one step to the next
+    // In a verify group: when its last step ended, whether the device was
+    // then free of the group's launches and how many launches there had
+    // been, how long it takes from a step's end to its next step when the
+    // device stays free (the round's drafting), and whether it did not come
+    // when it was due (it is waited for again once it has come).
+    Clock::time_point done;
+    bool done_idle = false;
+    uint64_t done_launches = 0;
+    Clock::duration think{};
+    bool in_flight = false;
+    bool absent = false;
+  };
+
+  // The steps of one launch of a verify group, on the device: a batched
+  // launch or one step alone.
+  struct Flight {
+    std::vector<const void*> members;
+    Clock::time_point launched;
+    // No other launch of the group overlapped it: its time is its own.
+    bool exclusive = true;
+    // One of an execution context's first launches: many times a launch's
+    // time, and not part of the group's batched rate.
+    bool cold = false;
+  };
+
+  // A context that takes longer than this to come back was away.
+  static constexpr std::chrono::milliseconds kAway{250};
+  // How long a context is waited for before any context's time from a
+  // step's end to its next step is known.
+  static constexpr std::chrono::milliseconds kFirstThink{2};
+  // The contexts that stepped within this are the group's active ones.
+  static constexpr std::chrono::milliseconds kActive{2000};
+  // No step waits longer than this for the others, whatever was learned.
+  static constexpr std::chrono::milliseconds kLongestWait{100};
+
+  static double Milliseconds(Clock::duration time) {
+    return std::chrono::duration<double, std::milli>(time).count();
+  }
+
+  // Under the lock, in a verify group: the steps of `members` are launched.
+  void Launched(std::vector<const void*> members, Clock::time_point now) {
+    if (decode_) return;
+    Flight flight;
+    flight.launched = now;
+    flight.exclusive = flights_.empty();
+    for (Flight& other : flights_) other.exclusive = false;
+    ++launches_;
+    for (const void* participant : members) {
+      auto member = members_.find(participant);
+      if (member != members_.end()) member->second.in_flight = true;
+    }
+    flight.members = std::move(members);
+    flights_.push_back(std::move(flight));
+  }
+
+  // Under the lock: the launch `participant` is part of ended (the first of
+  // its contexts to say so ends it for all of them).
+  void EndFlight(const void* participant, Clock::time_point now, bool learn) {
+    for (auto flight = flights_.begin(); flight != flights_.end(); ++flight) {
+      if (std::find(flight->members.begin(), flight->members.end(),
+                    participant) == flight->members.end()) {
+        continue;
+      }
+      const size_t steps = flight->members.size();
+      if (flight->cold) {
+        // What it took beyond a launch's time does not count against the
+        // batched rate being measured.
+        const auto usual = steps < flight_time_.size()
+                               ? flight_time_[steps]
+                               : Clock::duration::zero();
+        if (phase_ == Phase::kMeasureBatched &&
+            flight->launched > phase_start_) {
+          phase_start_ += std::max(now - flight->launched - usual,
+                                   Clock::duration::zero());
+        }
+      } else if (learn && flight->exclusive && steps < flight_time_.size()) {
+        // For the profile. The shortest time seen, rising slowly: a launch
+        // that shared the device with another engine's prefill took longer
+        // than its own.
+        const auto time = now - flight->launched;
+        auto& learned = flight_time_[steps];
+        learned = learned == Clock::duration::zero() || time < learned
+                      ? time
+                      : learned + (time - learned) / 16;
+      }
+      const std::vector<const void*> members = std::move(flight->members);
+      flights_.erase(flight);
+      if (flights_.empty()) free_since_ = now;
+      for (const void* other : members) {
+        auto member = members_.find(other);
+        if (member == members_.end()) continue;
+        member->second.in_flight = false;
+        member->second.done = learn ? now : Clock::time_point{};
+        member->second.done_idle = flights_.empty();
+        member->second.done_launches = launches_;
+      }
+      cv_.notify_all();
+      return;
+    }
+  }
+
+  // Under the lock, in a verify group: when the pending steps launch.
+  //
+  // The engines of a process reach their verifies when their rounds'
+  // drafting is done, each at its own time, and the device runs one launch
+  // after the other: launched as they come, the verifies queue, every one
+  // reads all the weights, and a context's drafting steps wait behind the
+  // other contexts' verifies, one verify per step. So the group keeps its
+  // contexts in step:
+  //  - While a launch of the group is on the device, the steps that arrive
+  //    gather (they would only queue behind it), and launch together when it
+  //    ends.
+  //  - With the device free, the launch waits for the contexts that are due:
+  //    those whose step ended lately come back after their drafting, which
+  //    takes about as long every round (Member::think, learned from the
+  //    rounds with the device free). Their drafting runs unhindered
+  //    meanwhile, and the next launch takes every context's step.
+  // A context that does not come by its time, and what coming late may
+  // cost, is not waited for until it has come again (its conversation ended,
+  // or it is in a prefill): a step never waits for a context that is not
+  // coming more than once. Where the contexts' own work between two verifies
+  // outweighs the verify, waiting for the slowest costs more than the
+  // launches save: Batching() measures that and runs the steps alone.
+  Clock::time_point VerifyLaunchTime(Clock::time_point now) {
+    // No more steps than the largest batched engine loaded takes.
+    if (pending_.size() >= static_cast<size_t>(loaded_slots_)) return now;
+    Clock::time_point first = pending_.front()->arrived;
+    for (const Arrival* other : pending_) {
+      first = std::min(first, other->arrived);
+    }
+    // A launch's end wakes the steps; the limit is for an end that is never
+    // reported.
+    if (!flights_.empty()) return first + kLongestWait;
+    // How late a context may come: half the time of the launch without it
+    // (half its own time again at least). That launch binds the batched
+    // engine of one slot less to another set of contexts nearly every time
+    // (its CUDA graph is captured again, about as long as the launch takes),
+    // and the context left behind loses most of a round.
+    const size_t steps = std::min(pending_.size(), flight_time_.size() - 1);
+    const Clock::duration late = std::max<Clock::duration>(
+        flight_time_[steps] / 2, std::chrono::milliseconds(1));
+    Clock::time_point launch = now;
+    for (auto& [participant, member] : members_) {
+      if (member.absent || member.done == Clock::time_point{} ||
+          now - member.done >= kAway ||
+          std::find_if(pending_.begin(), pending_.end(),
+                       [participant = participant](const Arrival* other) {
+                         return other->participant == participant;
+                       }) != pending_.end()) {
+        continue;
+      }
+      // A context that has no time of its own yet takes the others'.
+      const auto think = member.think != Clock::duration::zero()
+                             ? member.think
+                             : group_think_ != Clock::duration::zero()
+                                   ? group_think_
+                                   : Clock::duration(kFirstThink);
+      auto until = member.done + think + std::max(late, think / 2);
+      if (DispatchSlotsVerifyWaitUs() >= 0) {
+        until = std::min(until, std::max(first, free_since_) +
+                                    std::chrono::microseconds(
+                                        DispatchSlotsVerifyWaitUs()));
+      }
+      if (until <= now) {
+        member.absent = true;
+        ++profile_absences_;
+        continue;
+      }
+      launch = std::max(launch, until);
+    }
+    return std::min(launch, first + kLongestWait);
+  }
 
   // Whether this arrival is batched (under the lock). Batched steps win
   // where the device bounds the step; where each context's host work does
   // (E2B: a step's device time is below the host's work per token), the
   // contexts wait for the slowest one and their own steps, overlapping on the
   // device, go faster. So the group measures: the steps per second of all
-  // its contexts batched, then alone, each over a second after 0.3 s to
-  // settle, keeps the faster (batched unless alone is 3% faster) for 30 s,
-  // and measures again (and at once when the number of contexts stepping
-  // changes). Either way every step's outputs are the same.
+  // its contexts alone, then batched, each over 1.5 s after 0.5 s to settle
+  // (the contexts fall in step, or out of it), and batches when that is
+  // faster: by 2% to start batching, by anything to go on. Alone comes first
+  // because it is what the engines do without the group, so the measurement
+  // costs nothing where batching wins; where it loses by 15% and more, the
+  // batched part ends after 1 s. The decision is kept per number of active
+  // contexts (the ones that stepped in the last 2 s: a context between two
+  // conversations comes and goes, and the count of a moment changes every
+  // few milliseconds), for 30 s at first and twice as long each time a
+  // measurement confirms it, up to 8 minutes.
+  // A measurement during which the count changes is given up, and what the
+  // first launches of an execution context take beyond a launch's time is
+  // left out of one. Either way every step's outputs are the same.
   bool Batching(Clock::time_point now) {
     // Once the batched engines are loaded (they load in the background and
     // the steps run alone meanwhile).
-    if (!DispatchSlotsProbe() || !loaded_) return true;
-    const size_t active = ActiveParticipants(now);
+    if (!DispatchSlotsProbe() || loaded_slots_ < 2) return true;
+    const size_t active =
+        std::min(ActiveParticipants(now), decisions_by_active_.size() - 1);
     if (active < 2) return true;
-    if (active != probe_active_) {
-      probe_active_ = active;
-      StartPhase(Phase::kMeasureBatched, now);
+    Decision& decision = decisions_by_active_[active];
+    if (phase_ != Phase::kHold && active != measured_active_) {
+      phase_ = Phase::kHold;
+      ++profile_measurements_void_;
     }
-    constexpr auto kSettle = std::chrono::milliseconds(300);
-    constexpr auto kMeasure = std::chrono::milliseconds(1300);
+    constexpr auto kSettle = std::chrono::milliseconds(500);
+    constexpr auto kMeasure = std::chrono::milliseconds(2000);
+    constexpr auto kEarly = std::chrono::milliseconds(1500);
     constexpr auto kHold = std::chrono::seconds(30);
+    constexpr auto kLongestHold = std::chrono::seconds(480);
+    if (phase_ == Phase::kHold) {
+      if (decision.known && now < decision.until) return !decision.alone;
+      measured_active_ = active;
+      StartPhase(Phase::kMeasureAlone, now);
+      return false;
+    }
     const auto elapsed = now - phase_start_;
-    if (phase_ != Phase::kHold && elapsed >= kSettle) ++phase_steps_;
+    if (elapsed >= kSettle) ++phase_steps_;
     const double rate =
         elapsed > kSettle
             ? phase_steps_ /
                   std::chrono::duration<double>(elapsed - kSettle).count()
             : 0.0;
-    switch (phase_) {
-      case Phase::kMeasureBatched:
-        if (elapsed < kMeasure) return true;
-        batched_rate_ = rate;
-        StartPhase(Phase::kMeasureAlone, now);
-        return false;
-      case Phase::kMeasureAlone:
-        if (elapsed < kMeasure) return false;
-        alone_ = rate > batched_rate_ * 1.03;
-        LITERT_LOG(LITERT_INFO,
-                   "NVIDIA dispatch: %zu contexts step %.0f times per second "
-                   "batched, %.0f alone: %s",
-                   active, batched_rate_, rate, alone_ ? "alone" : "batched");
-        ++decisions_;
-        alone_decisions_ += alone_ ? 1 : 0;
-        StartPhase(Phase::kHold, now);
-        return !alone_;
-      case Phase::kHold:
-        if (elapsed < kHold) return !alone_;
-        StartPhase(Phase::kMeasureBatched, now);
-        return true;
+    if (phase_ == Phase::kMeasureAlone) {
+      if (elapsed < kMeasure) return false;
+      alone_rate_ = rate;
+      StartPhase(Phase::kMeasureBatched, now);
+      return true;
     }
-    return true;
+    if (elapsed < kMeasure &&
+        !(elapsed >= kEarly && rate < alone_rate_ * 0.85)) {
+      return true;
+    }
+    const bool was_batched = decision.known && !decision.alone;
+    const bool alone = !(rate > alone_rate_ * (was_batched ? 1.0 : 1.02));
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA dispatch: %zu contexts step %.0f times per second "
+               "batched, %.0f alone: %s",
+               active, rate, alone_rate_, alone ? "alone" : "batched");
+    ++decisions_;
+    alone_decisions_ += alone ? 1 : 0;
+    decision.hold = decision.known && decision.alone == alone
+                        ? std::min<Clock::duration>(2 * decision.hold,
+                                                    kLongestHold)
+                        : Clock::duration(kHold);
+    decision.known = true;
+    decision.alone = alone;
+    decision.until = now + decision.hold;
+    phase_ = Phase::kHold;
+    return !alone;
   }
 
-  enum class Phase { kMeasureBatched, kMeasureAlone, kHold };
+  // kHold: no measurement under way (the decisions kept are followed).
+  enum class Phase { kMeasureAlone, kMeasureBatched, kHold };
+
+  // What a measurement decided for a number of active contexts, and until
+  // when it holds.
+  struct Decision {
+    bool known = false;
+    bool alone = false;
+    Clock::duration hold{};
+    Clock::time_point until;
+  };
 
   void StartPhase(Phase phase, Clock::time_point now) {
     phase_ = phase;
     phase_start_ = now;
     phase_steps_ = 0;
-    if (phase == Phase::kMeasureBatched) ++profile_measurements_;
+    if (phase == Phase::kMeasureAlone) ++profile_measurements_;
   }
 
-  // The contexts that stepped in the last 50 ms: the ones a batch waits for.
-  // The contexts a batch waits for: those whose next step of this group is
-  // due, by their time from step to step (within twice it since their last
-  // one). A context that steps here now and then (speculative decoding's
-  // plain steps between its rounds, or one prefilling) is not waited for.
+  // The contexts a batch of decode steps waits for: those whose next step of
+  // this group is due, by their time from step to step (within twice it
+  // since their last one). A context that steps here now and then
+  // (speculative decoding's plain steps between its rounds, or one
+  // prefilling) is not waited for.
   size_t ExpectedParticipants(Clock::time_point now) const {
     size_t expected = 0;
-    for (const auto& [participant, seen] : last_seen_) {
-      const auto it = interval_.find(participant);
-      if (it == interval_.end()) continue;
-      const auto since = now - seen;
-      if (since < std::chrono::milliseconds(50) && since < 2 * it->second) {
+    for (const auto& [participant, member] : members_) {
+      if (member.interval == Clock::duration::zero()) continue;
+      const auto since = now - member.seen;
+      if (since < std::chrono::milliseconds(50) &&
+          since < 2 * member.interval) {
         ++expected;
       }
     }
     return expected;
   }
 
+  // The contexts that stepped in the last 2 s.
   size_t ActiveParticipants(Clock::time_point now) const {
     size_t active = 0;
-    for (const auto& [participant, seen] : last_seen_) {
-      if (now - seen < std::chrono::milliseconds(50)) ++active;
+    for (const auto& [participant, member] : members_) {
+      if (member.seen != Clock::time_point{} && now - member.seen < kActive) {
+        ++active;
+      }
     }
     return active;
   }
 
-  // The batched engine of `slots` slots, under the lock; null while the
-  // engines load (the steps run alone meanwhile). The first call starts a
-  // thread that loads the engines of every count, 2 to DispatchSlots(), so
-  // that no step waits for one to load and the measurements (Batching) see
-  // them all loaded.
-  SlotEngine* EngineFor(int slots) {
+  // Under the lock: has the loader thread load the batched engines of 2 to
+  // `contexts` slots (DispatchSlots() at most), so that no step waits for
+  // one to load. The steps run alone meanwhile, and the measurements
+  // (Batching) start with the first engine loaded.
+  void Load(int contexts) {
+    contexts = std::min(contexts, DispatchSlots());
+    if (contexts <= wanted_slots_) return;
+    wanted_slots_ = contexts;
     if (!loader_.joinable()) {
       int device = 0;
       cudaGetDevice(&device);
       loader_ = std::thread([this, device] { LoadEngines(device); });
     }
-    if (!loaded_) return nullptr;
+    cv_.notify_all();
+  }
+
+  // The batched engine of `slots` slots, under the lock; null while it
+  // loads (the steps run alone meanwhile).
+  SlotEngine* EngineFor(int slots) {
+    Load(decode_ ? DispatchSlots() : slots);
+    if (slots > loaded_slots_) return nullptr;
     auto it = engines_.find(slots);
     return it == engines_.end() ? nullptr : it->second.get();
   }
 
+  // The loader thread: the engines asked for (Load), opened without the
+  // lock and put in place under it.
   void LoadEngines(int device) {
     cudaSetDevice(device);
-    std::map<int, std::unique_ptr<SlotEngine>> engines;
-    for (int slots = 2; slots <= DispatchSlots(); ++slots) {
-      auto opened = SlotEngine::Open(
-          litert::nvidia::SlotArtifactPath(artifact_, slots), slots);
-      if (opened) {
-        engines[slots] = std::move(*opened);
-      } else {
-        LITERT_LOG(LITERT_WARNING,
-                   "NVIDIA dispatch: no batched engine of %d slots: %s", slots,
-                   opened.Error().Message().c_str());
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (!stopping_) {
+      if (wanted_slots_ <= built_slots_) {
+        cv_.wait(lock);
+        continue;
       }
+      const int contexts = wanted_slots_;
+      for (int slots = 2; slots <= contexts && !stopping_; ++slots) {
+        if (engines_.find(slots) == engines_.end()) {
+          lock.unlock();
+          auto opened = SlotEngine::Open(
+              litert::nvidia::SlotArtifactPath(artifact_, slots), slots);
+          lock.lock();
+          if (opened) {
+            engines_[slots] = std::move(*opened);
+          } else {
+            LITERT_LOG(LITERT_WARNING,
+                       "NVIDIA dispatch: no batched engine of %d slots: %s",
+                       slots, opened.Error().Message().c_str());
+            engines_[slots] = nullptr;
+          }
+        }
+        // Usable from here on, the larger ones as they come.
+        loaded_slots_ = std::max(loaded_slots_, slots);
+      }
+      built_slots_ = std::max(built_slots_, contexts);
     }
-    std::lock_guard<std::mutex> lock(mutex_);
-    engines_ = std::move(engines);
-    loaded_ = true;
-    StartPhase(Phase::kMeasureBatched, Clock::now());
   }
 
   std::mutex mutex_;
@@ -3668,13 +4014,24 @@ class DecodeSlotGroup {
   std::string artifact_;
   std::vector<std::string> input_names_;
   std::vector<std::string> output_names_;
-  std::unordered_map<const void*, Clock::time_point> last_seen_;
-  std::unordered_map<const void*, Clock::duration> interval_;
+  std::unordered_map<const void*, Member> members_;
   std::vector<Arrival*> pending_;
-  Clock::time_point first_arrival_;
+  // A verify group's launches on the device, the time of a launch by its
+  // steps, and its contexts' time from a step's end to their next step.
+  std::vector<Flight> flights_;
+  std::array<Clock::duration, 9> flight_time_ = {};
+  Clock::duration group_think_{};
+  uint64_t launches_ = 0;
+  // Since when the device is free of the group's launches.
+  Clock::time_point free_since_;
   std::map<int, std::unique_ptr<SlotEngine>> engines_;
   std::thread loader_;
-  bool loaded_ = false;  // under mutex_
+  // Under mutex_: the engines (2 to that many slots) asked for, the ones
+  // the loader is done with, and the ones the steps can use.
+  int wanted_slots_ = 0;
+  int built_slots_ = 0;
+  int loaded_slots_ = 0;
+  bool stopping_ = false;
   double wait_ms_ = 0.0;
   uint64_t waits_ = 0;
   // LITERT_NVIDIA_DISPATCH_SLOTS_PROFILE: the steps that arrived, the ones
@@ -3684,16 +4041,21 @@ class DecodeSlotGroup {
   uint64_t profile_alone_measured_ = 0;
   uint64_t profile_alone_loading_ = 0;
   uint64_t profile_measurements_ = 0;
+  uint64_t profile_measurements_void_ = 0;
+  uint64_t profile_absences_ = 0;
+  double profile_think_ms_ = 0.0;
+  uint64_t profile_thinks_ = 0;
   std::array<uint64_t, 9> profile_batches_ = {};
   std::array<double, 9> profile_wait_ms_ = {};
   bool decode_ = true;
-  // Batching(): the measurements.
-  Phase phase_ = Phase::kMeasureBatched;
+  // Batching(): the measurement under way and the decisions kept, by the
+  // number of active contexts.
+  Phase phase_ = Phase::kHold;
   Clock::time_point phase_start_;
   uint64_t phase_steps_ = 0;
-  size_t probe_active_ = 0;
-  double batched_rate_ = 0.0;
-  bool alone_ = false;
+  size_t measured_active_ = 0;
+  double alone_rate_ = 0.0;
+  std::array<Decision, 9> decisions_by_active_ = {};
   uint64_t decisions_ = 0;
   uint64_t alone_decisions_ = 0;
 };
@@ -3848,6 +4210,7 @@ class LiteRtDispatchInvocationContextT {
       slot_group_->Leave(this);
       slot_group_.reset();
     }
+    if (slot_context_counted_) DecodeSlotGroup::Contexts(aot_path_, -1);
     if (slot_ready_ != nullptr) cudaEventDestroy(slot_ready_);
     if (aot_residency_) {
       std::lock_guard<std::mutex> lock(aot_residency_->mutex);
@@ -4375,6 +4738,7 @@ class LiteRtDispatchInvocationContextT {
             : "cudaStreamSynchronize";
     LITERT_RETURN_IF_ERROR(
         CudaOk(cudaStreamSynchronize(stream_), sync_context));
+    if (slot_group_) slot_group_->Completed(this);
     for (const void* logits : fused_logits) {
       FusedGreedyRegistry::Get().SetFresh(logits, true);
     }
@@ -4808,8 +5172,62 @@ class LiteRtDispatchInvocationContextT {
                  bytecode_.function_name.c_str());
     }
     LITERT_RETURN_IF_ERROR(InitializeExternalHead());
+    if (SlotGroupCandidate() && !bytecode_.step_feed.has_value()) {
+      // An MTP verify's batched engines load while the process's engines
+      // do, from the second engine on, so that the engines' first rounds are
+      // batched: loading them beside the rounds takes several seconds (the
+      // device runs one launch after the other) and slows the rounds
+      // meanwhile. Only once the process has a drafter: without one its
+      // engines never verify, and the batched engines would be loaded for
+      // nothing (they load at the first verify steps otherwise).
+      slot_context_counted_ = true;
+      if (const int contexts = DecodeSlotGroup::Contexts(aot_path_, 1);
+          contexts >= 2 && DrafterMade().load()) {
+        LITERT_RETURN_IF_ERROR(JoinSlotGroup());
+        slot_group_->Preload(contexts);
+      }
+    } else if (DispatchSlots() >= 2 && !SlotGroupCandidate() &&
+               bytecode_.output_names.size() == 2 &&
+               bytecode_.input_names.size() <= 16) {
+      // A drafter's step: its logits and its projected activations from a
+      // handful of inputs (a prefill's, the other step without batched
+      // engines, has the model's caches as inputs and outputs).
+      DrafterMade().store(true);
+    }
     memory_profiler_.Log("context_initialize_end",
                          bytecode_.function_name.c_str());
+    return {};
+  }
+
+  // Whether an MTP drafter's context was made in this process.
+  static std::atomic<bool>& DrafterMade() {
+    static std::atomic<bool> made{false};
+    return made;
+  }
+
+  // Whether the step can be a slot of a batched step: a decode step, or
+  // another step the compiler built batched engines for (an MTP verify).
+  bool SlotGroupCandidate() const {
+    std::error_code exists_error;
+    return DispatchSlots() >= 2 && !bytecode_.trtllm_head.has_value() &&
+           !aot_path_.empty() && !own_graph_enabled_ &&
+           (bytecode_.step_feed.has_value() ||
+            std::filesystem::exists(
+                litert::nvidia::SlotArtifactPath(aot_path_, 2), exists_error));
+  }
+
+  Expected<void> JoinSlotGroup() {
+    slot_group_tried_ = true;
+    slot_group_ = DecodeSlotGroup::Join(
+        aot_path_, bytecode_.input_names, bytecode_.output_names,
+        bytecode_.step_feed.has_value(), this);
+    LITERT_RETURN_IF_ERROR(
+        CudaOk(cudaEventCreateWithFlags(&slot_ready_, cudaEventDisableTiming),
+               "cudaEventCreate slot ready"));
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA dispatch %s takes part in batched decode steps of up "
+               "to %d slots",
+               bytecode_.function_name.c_str(), DispatchSlots());
     return {};
   }
 
@@ -4853,25 +5271,7 @@ class LiteRtDispatchInvocationContextT {
   Expected<bool> StepWithSlots() {
     if (!slot_group_ && !slot_group_tried_) {
       slot_group_tried_ = true;
-      // A decode step, or another step the compiler built batched engines
-      // for (an MTP verify).
-      std::error_code exists_error;
-      if (DispatchSlots() >= 2 && !bytecode_.trtllm_head.has_value() &&
-          !aot_path_.empty() && !own_graph_enabled_ &&
-          (bytecode_.step_feed.has_value() ||
-           std::filesystem::exists(
-               litert::nvidia::SlotArtifactPath(aot_path_, 2), exists_error))) {
-        slot_group_ = DecodeSlotGroup::Join(
-            aot_path_, bytecode_.input_names, bytecode_.output_names,
-            bytecode_.step_feed.has_value(), this);
-        LITERT_RETURN_IF_ERROR(CudaOk(
-            cudaEventCreateWithFlags(&slot_ready_, cudaEventDisableTiming),
-            "cudaEventCreate slot ready"));
-        LITERT_LOG(LITERT_INFO,
-                   "NVIDIA dispatch %s takes part in batched decode steps of "
-                   "up to %d slots",
-                   bytecode_.function_name.c_str(), DispatchSlots());
-      }
+      if (SlotGroupCandidate()) LITERT_RETURN_IF_ERROR(JoinSlotGroup());
     }
     if (!slot_group_) return false;
     LITERT_RETURN_IF_ERROR(CudaOk(cudaEventRecord(slot_ready_, stream_),
@@ -8486,6 +8886,7 @@ class LiteRtDispatchInvocationContextT {
   std::string aot_path_;
   std::shared_ptr<DecodeSlotGroup> slot_group_;
   bool slot_group_tried_ = false;
+  bool slot_context_counted_ = false;
   cudaEvent_t slot_ready_ = nullptr;
   // UpdatesStateInPlace: decided, and the states it found.
   bool states_in_place_known_ = false;
