@@ -581,6 +581,200 @@ TEST(DelegateOpenClTest, BatchMatMulAdjXAndAdjYConst2dRhsMatchesCpu) {
   }
 }
 
+// Builds DEQUANTIZE(constant INT8 weights [output_channels, input_channels]) ->
+// FULLY_CONNECTED on a float input of shape [1, tokens, input_channels]. This
+// is the weight-only quantized form with an explicit DEQUANTIZE. The weights
+// have one scale per output channel when `per_channel` is set and a single
+// scale otherwise.
+std::vector<uint8_t> BuildDequantizedWeightsFullyConnectedModelBuffer(
+    int tokens, int input_channels, int output_channels, bool per_channel) {
+  flatbuffers::FlatBufferBuilder builder;
+
+  auto opcodes_vec = builder.CreateVector(
+      std::vector<flatbuffers::Offset<tflite::OperatorCode>>{
+          tflite::CreateOperatorCode(
+              builder,
+              /*deprecated_builtin_code=*/tflite::BuiltinOperator_DEQUANTIZE,
+              /*custom_code=*/0, /*version=*/per_channel ? 5 : 2,
+              /*builtin_code=*/tflite::BuiltinOperator_DEQUANTIZE),
+          tflite::CreateOperatorCode(
+              builder,
+              /*deprecated_builtin_code=*/
+              tflite::BuiltinOperator_FULLY_CONNECTED,
+              /*custom_code=*/0, /*version=*/5,
+              /*builtin_code=*/tflite::BuiltinOperator_FULLY_CONNECTED)});
+
+  std::vector<int8_t> weights(output_channels * input_channels);
+  for (size_t i = 0; i < weights.size(); ++i) {
+    weights[i] =
+        static_cast<int8_t>((static_cast<int>(i) * 37 + 11) % 255 - 127);
+  }
+  std::vector<flatbuffers::Offset<tflite::Buffer>> buffers;
+  buffers.push_back(tflite::CreateBuffer(builder));
+  buffers.push_back(tflite::CreateBuffer(
+      builder,
+      builder.CreateVector(reinterpret_cast<const uint8_t*>(weights.data()),
+                           weights.size())));
+
+  std::vector<float> scales(per_channel ? output_channels : 1);
+  for (size_t i = 0; i < scales.size(); ++i) {
+    scales[i] = 0.01f + 0.002f * static_cast<float>(i % 8);
+  }
+  auto weights_quantization = tflite::CreateQuantizationParameters(
+      builder, /*min=*/0, /*max=*/0, builder.CreateVector(scales),
+      builder.CreateVector(std::vector<int64_t>(scales.size(), 0)),
+      tflite::QuantizationDetails_NONE, /*details=*/0,
+      /*quantized_dimension=*/0);
+
+  std::vector<flatbuffers::Offset<tflite::Tensor>> tensors;
+  tensors.push_back(tflite::CreateTensor(
+      builder,
+      builder.CreateVector(std::vector<int32_t>{1, tokens, input_channels}),
+      tflite::TensorType_FLOAT32, /*buffer=*/0,
+      builder.CreateString("input")));
+  tensors.push_back(tflite::CreateTensor(
+      builder,
+      builder.CreateVector(
+          std::vector<int32_t>{output_channels, input_channels}),
+      tflite::TensorType_INT8, /*buffer=*/1,
+      builder.CreateString("weights_int8"), weights_quantization));
+  tensors.push_back(tflite::CreateTensor(
+      builder,
+      builder.CreateVector(
+          std::vector<int32_t>{output_channels, input_channels}),
+      tflite::TensorType_FLOAT32, /*buffer=*/0,
+      builder.CreateString("weights")));
+  tensors.push_back(tflite::CreateTensor(
+      builder,
+      builder.CreateVector(std::vector<int32_t>{1, tokens, output_channels}),
+      tflite::TensorType_FLOAT32, /*buffer=*/0,
+      builder.CreateString("output")));
+
+  std::vector<flatbuffers::Offset<tflite::Operator>> ops;
+  ops.push_back(tflite::CreateOperator(
+      builder, /*opcode_index=*/0,
+      builder.CreateVector(std::vector<int32_t>{1}),
+      builder.CreateVector(std::vector<int32_t>{2}),
+      tflite::BuiltinOptions_DequantizeOptions,
+      tflite::CreateDequantizeOptions(builder).Union()));
+  ops.push_back(tflite::CreateOperator(
+      builder, /*opcode_index=*/1,
+      builder.CreateVector(std::vector<int32_t>{0, 2, -1}),
+      builder.CreateVector(std::vector<int32_t>{3}),
+      tflite::BuiltinOptions_FullyConnectedOptions,
+      tflite::CreateFullyConnectedOptions(
+          builder, tflite::ActivationFunctionType_NONE,
+          tflite::FullyConnectedOptionsWeightsFormat_DEFAULT,
+          /*keep_num_dims=*/true)
+          .Union()));
+
+  auto subgraph = tflite::CreateSubGraph(
+      builder, builder.CreateVector(tensors),
+      builder.CreateVector(std::vector<int32_t>{0}),
+      builder.CreateVector(std::vector<int32_t>{3}), builder.CreateVector(ops),
+      builder.CreateString("main"));
+  auto model = tflite::CreateModel(
+      builder, TFLITE_SCHEMA_VERSION, opcodes_vec,
+      builder.CreateVector(
+          std::vector<flatbuffers::Offset<tflite::SubGraph>>{subgraph}),
+      builder.CreateString("Dequantized weights FC test"),
+      builder.CreateVector(buffers));
+  builder.Finish(model, tflite::ModelIdentifier());
+  return std::vector<uint8_t>(builder.GetBufferPointer(),
+                              builder.GetBufferPointer() + builder.GetSize());
+}
+
+TEST(DelegateOpenClTest, FullyConnectedWithDequantizedInt8WeightsMatchesCpu) {
+#if defined(MEMORY_SANITIZER) || defined(THREAD_SANITIZER)
+  GTEST_SKIP() << "GPU tests are not supported in MSAN";
+#endif
+  if (!IsOpenClSupported()) {
+    GTEST_SKIP() << "OpenCL is not supported on this platform";
+  }
+
+  auto env = litert::Environment::Create({});
+  ASSERT_TRUE(env);
+
+  struct TestCase {
+    int tokens;
+    int input_channels;
+    int output_channels;
+    bool per_channel;
+  };
+  // The last case has the shapes of a 1024 -> 4096 linear layer.
+  const TestCase cases[] = {
+      {4, 6, 8, false}, {4, 6, 8, true}, {64, 1024, 4096, true}};
+  for (const TestCase& tc : cases) {
+    SCOPED_TRACE(absl::StrCat("tokens=", tc.tokens, " input_channels=",
+                              tc.input_channels, " output_channels=",
+                              tc.output_channels, " per_channel=",
+                              tc.per_channel));
+    const std::vector<uint8_t> model_buf =
+        BuildDequantizedWeightsFullyConnectedModelBuffer(
+            tc.tokens, tc.input_channels, tc.output_channels, tc.per_channel);
+    auto model = tflite::FlatBufferModel::BuildFromBuffer(
+        reinterpret_cast<const char*>(model_buf.data()), model_buf.size());
+    ASSERT_NE(model, nullptr);
+    const std::vector<float> input_data = MakeDeterministicValues(
+        /*count=*/tc.tokens * tc.input_channels, /*offset=*/0.25f);
+    const size_t output_count = tc.tokens * tc.output_channels;
+
+    // 1. CPU reference execution.
+    std::unique_ptr<tflite::Interpreter> cpu_interp;
+    ASSERT_EQ(
+        tflite::InterpreterBuilder(
+            *model, tflite::ops::builtin::BuiltinOpResolver())(&cpu_interp),
+        kTfLiteOk);
+    ASSERT_NE(cpu_interp, nullptr);
+    ASSERT_EQ(cpu_interp->AllocateTensors(), kTfLiteOk);
+    std::memcpy(cpu_interp->typed_input_tensor<float>(0), input_data.data(),
+                input_data.size() * sizeof(float));
+    ASSERT_EQ(cpu_interp->Invoke(), kTfLiteOk);
+    const float* cpu_out_ptr = cpu_interp->typed_output_tensor<float>(0);
+    ASSERT_NE(cpu_out_ptr, nullptr);
+    const std::vector<float> cpu_out(cpu_out_ptr, cpu_out_ptr + output_count);
+
+    // 2. OpenCL delegated execution via CompiledModel.
+    auto litert_options = litert::Options::Create();
+    ASSERT_TRUE(litert_options);
+    ASSERT_TRUE(
+        litert_options->SetHardwareAccelerators(litert::HwAccelerators::kGpu));
+    auto gpu_options = litert_options->GetOptions<litert::GpuOptions>();
+    ASSERT_TRUE(gpu_options);
+    ASSERT_TRUE(gpu_options->SetBackend(litert::GpuOptions::Backend::kOpenCl));
+    ASSERT_TRUE(
+        gpu_options->SetPrecision(litert::GpuOptions::Precision::kFp32));
+    ASSERT_EQ(gpu_options->SetSerializeProgramCache(false), kLiteRtStatusOk);
+
+    auto compiled_model = litert::CompiledModel::Create(
+        *env, litert::BufferRef<uint8_t>(model_buf.data(), model_buf.size()),
+        *litert_options);
+    ASSERT_TRUE(compiled_model) << compiled_model.Error().Message();
+    auto fully_accelerated = compiled_model->IsFullyAccelerated();
+    ASSERT_TRUE(fully_accelerated);
+    EXPECT_TRUE(*fully_accelerated);
+
+    auto input_buffers = compiled_model->CreateInputBuffers();
+    ASSERT_TRUE(input_buffers);
+    ASSERT_EQ(input_buffers->size(), 1);
+    ASSERT_TRUE(
+        (*input_buffers)[0].Write<float>(absl::MakeConstSpan(input_data)));
+    auto output_buffers = compiled_model->CreateOutputBuffers();
+    ASSERT_TRUE(output_buffers);
+    ASSERT_EQ(output_buffers->size(), 1);
+
+    ASSERT_TRUE(compiled_model->Run(*input_buffers, *output_buffers));
+
+    std::vector<float> gpu_out(output_count);
+    ASSERT_TRUE((*output_buffers)[0].Read<float>(absl::MakeSpan(gpu_out)));
+    for (size_t i = 0; i < output_count; ++i) {
+      ASSERT_NEAR(gpu_out[i], cpu_out[i],
+                  1e-4f * (1.0f + std::abs(cpu_out[i])))
+          << "at index " << i;
+    }
+  }
+}
+
 std::vector<uint8_t> BuildInt4CacheUpdateModelBuffer(int batch_heads,
                                                      int tokens, int cache_size,
                                                      int head_size,
