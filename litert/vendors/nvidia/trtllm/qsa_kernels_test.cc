@@ -1008,7 +1008,9 @@ std::vector<float> RunAttention(const AttentionCase& c,
   const size_t out_count = static_cast<size_t>(s.rows) * s.q_heads * s.head_dim;
   const size_t width = c.q_type == kLiteRtNvidiaQsaFloat32 ? 4 : 2;
   Device out_d = Allocate(out_count * width);
-  Device work_d = Allocate(LiteRtNvidiaQsaAttentionWorkspaceBytes(&params));
+  // No workspace when the launch needs none (as TensorRT passes it).
+  const size_t work_bytes = LiteRtNvidiaQsaAttentionWorkspaceBytes(&params);
+  Device work_d = work_bytes != 0 ? Allocate(work_bytes) : nullptr;
   EXPECT_EQ(LiteRtNvidiaLaunchQsaAttention(
                 &params, q_d.get(), k_d.get(), v_d.get(),
                 static_cast<const int32_t*>(topk_d.get()), mask_d.get(), rows,
@@ -1168,6 +1170,57 @@ TEST(QsaAttentionTest, RandomCasesMatchTheReference) {
       SelectRandomBlocks(c, pos0, seed);
       CheckAttention(
           c, "dim " + std::to_string(dim) + " group " + std::to_string(group));
+    }
+  }
+}
+
+// One row over FP16 caches (a decode step) takes its selection in chunks
+// and finds the partly seen blocks itself. Selections in ascending order, as
+// the indexer writes them (the others are checked entry against entry), of
+// fewer and more blocks than a pass over a chunk holds; a mask that leaves
+// many blocks partly seen (several passes folded together); a cache past a
+// multiple of 4; more query heads per KV head than a CTA takes.
+TEST(QsaAttentionTest, OneRowChunksPassesAndPartlySeenBlocks) {
+  int seed = 300;
+  for (int dim : {64, 128, 256}) {
+    for (int topk : {1, 14, 15, 64, 512, 1000}) {
+      for (int holes : {0, 5}) {
+        ++seed;
+        ref::AttentionShape shape;
+        shape.rows = 1;
+        shape.kv_heads = std::vector<int>{1, 2, 4}[seed % 3];
+        shape.q_heads = shape.kv_heads * std::vector<int>{1, 6, 12}[seed % 3];
+        shape.head_dim = dim;
+        shape.cache_len = std::vector<int>{4096, 4099, 8192}[seed % 3];
+        shape.block_topk = topk;
+        shape.scale = 1.0f / std::sqrt(static_cast<float>(dim));
+        AttentionCase c = MakeAttentionCase(shape, seed);
+        c.q_type = (seed % 3 == 0)   ? kLiteRtNvidiaQsaFloat32
+                   : (seed % 3 == 1) ? kLiteRtNvidiaQsaFloat16
+                                     : kLiteRtNvidiaQsaBFloat16;
+        c.cache_type = kLiteRtNvidiaQsaFloat16;
+        c.bool_mask = seed % 4 < 2;
+        const int pos0 = shape.cache_len - 1 - seed % 7;
+        c.mask.Causal(pos0, 1, seed % 5 == 0 ? 2001 : 0);
+        // A hidden key in every `holes`-th block: partly seen blocks all
+        // over the row, selected or not.
+        if (holes != 0) {
+          for (int b = 3; 4 * b + 2 < pos0; b += holes) {
+            c.mask.Set(0, 4 * b + 2, false);
+          }
+        }
+        SelectRandomBlocks(c, pos0, seed);
+        const auto end = std::find(c.topk.begin(), c.topk.end(), -1);
+        std::sort(c.topk.begin(), end);
+        if (seed % 4 == 3 && topk >= 14) {
+          // Out of order after all, with a repeated entry in another chunk.
+          std::swap(c.topk[1], c.topk[topk - 2]);
+          c.topk[topk - 1] = c.topk[0];
+        }
+        CheckAttention(c, "dim " + std::to_string(dim) + " topk " +
+                              std::to_string(topk) + " holes " +
+                              std::to_string(holes));
+      }
     }
   }
 }

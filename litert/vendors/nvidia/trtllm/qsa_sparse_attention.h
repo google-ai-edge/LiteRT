@@ -38,19 +38,27 @@ inline constexpr int32_t kLiteRtNvidiaQsaMaskRows = 2;
 // [kv_heads, head_dim, cache_len] with value_columns, in cache_type; query
 // head h reads KV head h / (q_heads / kv_heads). The keys a row sees come
 // from mask [rows, cache_len] (bool true, or float exactly 0) or, with
-// mask_type kLiteRtNvidiaQsaMaskRows, from `row_model`. At most 64 blocks
-// beyond the selected ones are taken per row (causal and sliding-window
-// masks have one or two).
+// mask_type kLiteRtNvidiaQsaMaskRows, from `row_model`.
 //
-// One launch lists each row's blocks in ascending order (a pass over its
-// mask row), one attends over them split into chunks, and with more than one
-// chunk a third combines them. A single row runs on CUDA cores in FP32, the
-// query heads of a KV head sharing each key and value load. Several rows
-// over FP16 caches holding values as rows run on tensor cores: tiles of up to
-// 16 rows (with the row model, consecutive rows of one slot, each slot's
-// rows consecutive) walk the union of their blocks, each key and value
-// loaded once for all of them, with the queries and the probabilities in
-// FP16 and FP32 accumulation. The result does not depend on the device.
+// A single row over FP16 caches holding values as rows (a decode step) is
+// one launch, and a second that combines its chunks: each CTA takes a chunk
+// of the row's selection and finds the partly seen blocks of a chunk of the
+// mask row itself, copies its keys and values into shared memory as fast as
+// memory delivers them and attends on CUDA cores in FP32, the query heads of
+// a KV head sharing each key and value. (Selections of more than 1,024
+// blocks, and a single row over other caches: as below, without tiles.)
+//
+// Otherwise one launch lists each row's blocks in ascending order (a pass
+// over its mask row; at most 64 blocks beyond the selected ones are taken
+// per row: causal and sliding-window masks have one or two), one attends
+// over them split into chunks, and with more than one chunk a third combines
+// them. Several rows over FP16 caches
+// holding values as rows run on tensor cores: tiles of up to 16 rows (with
+// the row model, consecutive rows of one slot, each slot's rows consecutive)
+// walk the union of their blocks, each key and value loaded once for all of
+// them, with the queries and the probabilities in FP16 and FP32
+// accumulation; other steps on CUDA cores in FP32. The result does not
+// depend on the device.
 struct LiteRtNvidiaQsaAttentionParams {
   int32_t rows;
   int32_t q_heads;
