@@ -680,6 +680,14 @@ cc_test(
     env = {
         "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "1",
     },
+    # The test declares the plugin's entry point as an import on Windows
+    # (LITERT_CAPI_EXPORT outside the library), and an import alone does not
+    # make the linker load the plugin's object from its static library:
+    # naming the symbol does, and the import then resolves to it.
+    linkopts = select({
+        "//litert:windows": ["/INCLUDE:LiteRtCompilerPluginQueryInterface"],
+        "//conditions:default": [],
+    }),
     tags = [
         "exclusive",
         "manual",
