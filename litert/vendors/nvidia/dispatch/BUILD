@@ -186,6 +186,7 @@ cc_test(
     deps = [
         ":runtime_cache",
         "//litert/c:litert_common",
+        "//litert/vendors/nvidia:windows_compat",
         "@com_google_googletest//:gtest_main",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",

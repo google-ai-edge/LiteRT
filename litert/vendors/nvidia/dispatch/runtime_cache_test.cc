@@ -14,8 +14,9 @@
 
 #include "litert/vendors/nvidia/dispatch/runtime_cache.h"
 
-#include <sys/stat.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -34,6 +35,7 @@
 #include "cuda_runtime_api.h"
 #include "litert/c/litert_common.h"
 #include "NvInfer.h"
+#include "litert/vendors/nvidia/windows_compat.h"
 
 namespace litert::nvidia {
 namespace {
@@ -55,8 +57,9 @@ class TestLogger final : public nvinfer1::ILogger {
 class RuntimeCacheTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    char directory_template[] = "/tmp/litert_nvidia_runtime_cache_XXXXXX";
-    char* directory = mkdtemp(directory_template);
+    std::string directory_template =
+        ::testing::TempDir() + "/litert_nvidia_runtime_cache_XXXXXX";
+    char* directory = mkdtemp(directory_template.data());
     ASSERT_NE(directory, nullptr);
     directory_ = directory;
     path_ = directory_ + "/cache.bin";
@@ -226,8 +229,8 @@ TEST_F(RuntimeCacheTest, PersistsOriginalValidCandidate) {
 TEST_F(RuntimeCacheTest, RejectedCandidatesPreservePreviousBytesAndInode) {
   Persist(candidate_);
   ASSERT_FALSE(HasFatalFailure());
-  struct stat before{};
-  ASSERT_EQ(stat(path_.c_str(), &before), 0);
+  NvidiaFileStat before{};
+  ASSERT_EQ(NvidiaStat(path_.c_str(), &before), 0);
   auto corrupt = candidate_;
   std::fill(corrupt.begin(), corrupt.end(), 0);
   auto truncated = candidate_;
@@ -239,8 +242,8 @@ TEST_F(RuntimeCacheTest, RejectedCandidatesPreservePreviousBytesAndInode) {
     EXPECT_EQ(static_cast<LiteRtStatus>(saved.Error().StatusValue()),
               kLiteRtStatusErrorInvalidArgument);
     EXPECT_EQ(Read(path_), candidate_);
-    struct stat after{};
-    ASSERT_EQ(stat(path_.c_str(), &after), 0);
+    NvidiaFileStat after{};
+    ASSERT_EQ(NvidiaStat(path_.c_str(), &after), 0);
     EXPECT_EQ(after.st_ino, before.st_ino);
     ExpectNoTemporaryFiles();
   }
@@ -260,8 +263,8 @@ TEST_F(RuntimeCacheTest, RejectsEmptyAndInvalidCandidatesWithoutCreatingFile) {
 TEST_F(RuntimeCacheTest, PersistsValidReplacementAfterAnotherInputShape) {
   Persist(candidate_);
   ASSERT_FALSE(HasFatalFailure());
-  struct stat before{};
-  ASSERT_EQ(stat(path_.c_str(), &before), 0);
+  NvidiaFileStat before{};
+  ASSERT_EQ(NvidiaStat(path_.c_str(), &before), 0);
   RunShape(kMaxRows);
   ASSERT_FALSE(HasFatalFailure());
   const auto next = Serialize();
@@ -271,8 +274,8 @@ TEST_F(RuntimeCacheTest, PersistsValidReplacementAfterAnotherInputShape) {
   ASSERT_FALSE(HasFatalFailure());
   EXPECT_EQ(Read(path_), next);
   EXPECT_TRUE(Accepts(Read(path_)));
-  struct stat after{};
-  ASSERT_EQ(stat(path_.c_str(), &after), 0);
+  NvidiaFileStat after{};
+  ASSERT_EQ(NvidiaStat(path_.c_str(), &after), 0);
   EXPECT_NE(after.st_ino, before.st_ino);
   // SDK serialization may canonicalize or reuse generic kernels. Neither byte
   // inequality nor growth is required for a valid replacement to be written.
