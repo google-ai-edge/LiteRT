@@ -1,0 +1,97 @@
+// Copyright 2026 Google LLC.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#ifndef THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_LUT_LINEAR_H_
+#define THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_LUT_LINEAR_H_
+
+#include <cstddef>
+#include <cstdint>
+
+#include "cuda_runtime_api.h"  // from @local_cuda
+
+// Products over weights whose values are codes into a lookup table, the
+// TFLite blockwise quantization V3 form (BlockwiseQuantization.aux LUTs) of
+// NVIDIA Model Optimizer checkpoints:
+//   NVFP4: 4-bit E2M1 codes, one 8-bit E4M3 scale code per block of 16 input
+//          dims, and one float32 scale per tensor;
+//   FP8:   8-bit E4M3 codes and one float32 scale per tensor.
+// The weight of output channel n and input dim k is
+//   w[n][k] = tensor_scale * scale_lut[scales[n][k / block]] * code_lut[c]
+// with c = codes[n][k] (block 0: no block scales, the factor is 1). The codes
+// are the model file's bytes: row-major [output_size, input_size] codes, two
+// 4-bit codes per byte with the even element in the low nibble; the scale
+// codes row-major [output_size, input_size / block] bytes.
+//
+// The kernels convert a weight to a float as code_lut[c] * scale_lut[s] and
+// multiply the sums by tensor_scale once: for NVFP4 and FP8 that product is
+// exact in BF16 (at most 6 significant bits, 2^-10 to 2688), so the tensor
+// core path multiplies the exact weights.
+struct LiteRtNvidiaLutTables {
+  float code[256];   // 16 entries for 4-bit codes, 256 for 8-bit ones
+  float scale[256];  // the block scale codes' table
+};
+
+struct LiteRtNvidiaLutWeights {
+  const uint8_t* codes;
+  const uint8_t* scales;  // nullptr when block == 0
+  float tensor_scale;
+  int32_t code_bits;  // 4 or 8
+  int32_t block;      // 16 or 32 input dims per scale code; 0: none
+};
+
+enum LiteRtNvidiaLutActivation : int32_t {
+  kLiteRtNvidiaLutActivationNone = 0,
+  kLiteRtNvidiaLutActivationRelu = 1,
+  // relu(y)^2: NemotronH's experts (relu(u) * u).
+  kLiteRtNvidiaLutActivationReluSquare = 2,
+};
+
+// Data types of activations and outputs.
+enum LiteRtNvidiaLutDataType : int32_t {
+  kLiteRtNvidiaLutFloat32 = 0,
+  kLiteRtNvidiaLutBf16 = 1,
+};
+
+constexpr int kLiteRtNvidiaLutGemvMaxRows = 8;
+
+struct LiteRtNvidiaLutLinearArgs {
+  const void* activation;  // [rows, input_size]
+  int32_t activation_type;  // LiteRtNvidiaLutDataType
+  void* output;            // [rows, output_size]
+  int32_t output_type;     // LiteRtNvidiaLutDataType
+  int32_t rows;
+  int32_t input_size;   // a multiple of 32
+  int32_t output_size;
+  int32_t activation_fn;  // LiteRtNvidiaLutActivation
+  LiteRtNvidiaLutWeights weights;
+};
+
+// Whether the launches take these weights: 4-bit codes with blocks of 16 or
+// 32, or 8-bit codes with blocks of 16, 32 or none; input_size a multiple of
+// 32 (64 for the tensor-core GEMM) and the code and scale rows 16-byte
+// aligned.
+extern "C" bool LiteRtNvidiaLutLinearSupports(int32_t code_bits, int32_t block,
+                                             int32_t input_size,
+                                             int32_t output_size);
+
+// rows <= kLiteRtNvidiaLutGemvMaxRows: a GEMV on the CUDA cores (FP32
+// products and sums, the activations read as they are); more rows: a GEMM on
+// the tensor cores (the exact BF16 weights times BF16 activations, FP32
+// activations split into a BF16 high and low part, FP32 sums).
+// `tables` is host memory, passed by value to the kernels.
+extern "C" cudaError_t LiteRtNvidiaLaunchLutLinear(
+    const LiteRtNvidiaLutLinearArgs* args, const LiteRtNvidiaLutTables* tables,
+    cudaStream_t stream);
+
+#endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_LUT_LINEAR_H_

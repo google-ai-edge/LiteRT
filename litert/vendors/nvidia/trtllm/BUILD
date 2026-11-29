@@ -117,6 +117,75 @@ cc_library(
     ],
 )
 
+# Products over LUT-coded weights (TFLite blockwise quantization V3: NVIDIA
+# Model Optimizer NVFP4 and FP8), dense and mixture-of-experts.
+cuda_library(
+    name = "lut_kernels_cuda",
+    srcs = [
+        "lut_linear.cu",
+        "lut_moe.cu",
+    ],
+    hdrs = [
+        "lut_linear.cuh",
+        "lut_linear.h",
+        "lut_moe.h",
+    ],
+    # copybara:uncomment_begin(google-only)
+    # copts = [
+    # "--no-cuda-gpu-arch=sm_60",
+    # "--no-cuda-gpu-arch=sm_70",
+    # "--cuda-gpu-arch=sm_120",
+    # ],
+    # copybara:uncomment_end
+    linkstatic = 1,
+    tags = ["manual"],
+    deps = [
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
+cc_import(
+    name = "lut_kernels_archive",
+    static_library = ":lut_kernels_cuda",
+    tags = ["manual"],
+    alwayslink = 1,
+)
+
+cc_library(
+    name = "lut_kernels",
+    hdrs = [
+        "lut_linear.h",
+        "lut_moe.h",
+    ],
+    tags = ["manual"],
+    deps = [
+        ":lut_kernels_archive",
+        "@local_cuda//:cuda_headers",
+    ],
+)
+
+cc_test(
+    name = "lut_kernels_test",
+    srcs = ["lut_kernels_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":lut_kernels",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
 # Host references of the quant_linear kernels, for tests.
 cc_library(
     name = "quant_linear_reference",
