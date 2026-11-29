@@ -84,5 +84,43 @@ TEST(ModelTest, BlockWiseQuantizationSkipsFunctionOutsideContext) {
   EXPECT_EQ(quantization.block_size, 0);
 }
 
+TEST(ModelTest, SubgraphName) {
+  auto cc_model = litert::testing::LoadTestFileModel("simple_multi_op.tflite");
+
+  litert::compiler::Model model(LrtGetCompilerContext(), cc_model.Get());
+  auto subgraph = model.Subgraph(0);
+  ASSERT_TRUE(subgraph.HasValue());
+
+  EXPECT_EQ(subgraph->Name(), "main");
+}
+
+bool subgraph_name_called = false;
+
+LiteRtStatus RecordSubgraphNameCall(LiteRtSubgraph subgraph,
+                                    const char** name) {
+  subgraph_name_called = true;
+  return kLiteRtStatusOk;
+}
+
+TEST(ModelTest, SubgraphNameSkipsFunctionOutsideContext) {
+  auto cc_model = litert::testing::LoadTestFileModel("simple_multi_op.tflite");
+
+  // Simulates an older compiler host whose context ends before
+  // `get_subgraph_name` (added in 1.7.0). The slot is still populated in
+  // memory and must not be called.
+  LiteRtCompilerContext ctx = *LrtGetCompilerContext();
+  ctx.get_subgraph_name = RecordSubgraphNameCall;
+  ctx.abi_header.struct_size =
+      static_cast<uint16_t>(offsetof(LiteRtCompilerContext, get_subgraph_name));
+
+  litert::compiler::Model model(&ctx, cc_model.Get());
+  auto subgraph = model.Subgraph(0);
+  ASSERT_TRUE(subgraph.HasValue());
+
+  subgraph_name_called = false;
+  EXPECT_TRUE(subgraph->Name().empty());
+  EXPECT_FALSE(subgraph_name_called);
+}
+
 }  // namespace
 }  // namespace litert
