@@ -2175,5 +2175,153 @@ TEST(DelegateOpenClTest,
   }
 }
 
+// Builds a model with one RESIZE_NEAREST_NEIGHBOR that scales a UINT8 NHWC
+// tensor of shape [1, 2, 2, 3] to [1, 8, 8, 3]. Input and output are quantized
+// with scale 1/255 and zero point 0.
+std::vector<uint8_t> BuildUint8ResizeNearestModelBuffer() {
+  flatbuffers::FlatBufferBuilder builder;
+
+  auto opcodes_vec = builder.CreateVector(
+      std::vector<flatbuffers::Offset<tflite::OperatorCode>>{
+          tflite::CreateOperatorCode(
+              builder,
+              /*deprecated_builtin_code=*/
+              tflite::BuiltinOperator_RESIZE_NEAREST_NEIGHBOR,
+              /*custom_code=*/0, /*version=*/1,
+              /*builtin_code=*/
+              tflite::BuiltinOperator_RESIZE_NEAREST_NEIGHBOR)});
+
+  const std::vector<int32_t> new_size = {8, 8};
+  std::vector<flatbuffers::Offset<tflite::Buffer>> buffers;
+  buffers.push_back(tflite::CreateBuffer(builder));
+  buffers.push_back(tflite::CreateBuffer(
+      builder,
+      builder.CreateVector(reinterpret_cast<const uint8_t*>(new_size.data()),
+                           new_size.size() * sizeof(int32_t))));
+
+  auto add_quantization = [&]() {
+    return tflite::CreateQuantizationParameters(
+        builder, /*min=*/0, /*max=*/0,
+        builder.CreateVector(std::vector<float>{1.0f / 255.0f}),
+        builder.CreateVector(std::vector<int64_t>{0}));
+  };
+  std::vector<flatbuffers::Offset<tflite::Tensor>> tensors;
+  tensors.push_back(tflite::CreateTensor(
+      builder, builder.CreateVector(std::vector<int32_t>{1, 2, 2, 3}),
+      tflite::TensorType_UINT8, /*buffer=*/0, builder.CreateString("input"),
+      add_quantization()));
+  tensors.push_back(tflite::CreateTensor(
+      builder, builder.CreateVector(std::vector<int32_t>{2}),
+      tflite::TensorType_INT32, /*buffer=*/1, builder.CreateString("size")));
+  tensors.push_back(tflite::CreateTensor(
+      builder, builder.CreateVector(std::vector<int32_t>{1, 8, 8, 3}),
+      tflite::TensorType_UINT8, /*buffer=*/0, builder.CreateString("output"),
+      add_quantization()));
+
+  auto resize_options = tflite::CreateResizeNearestNeighborOptions(
+                            builder, /*align_corners=*/false,
+                            /*half_pixel_centers=*/false)
+                            .Union();
+  auto operators_vec = builder.CreateVector(
+      std::vector<flatbuffers::Offset<tflite::Operator>>{tflite::CreateOperator(
+          builder, /*opcode_index=*/0,
+          builder.CreateVector(std::vector<int32_t>{0, 1}),
+          builder.CreateVector(std::vector<int32_t>{2}),
+          tflite::BuiltinOptions_ResizeNearestNeighborOptions,
+          resize_options)});
+
+  auto subgraph = tflite::CreateSubGraph(
+      builder, builder.CreateVector(tensors),
+      builder.CreateVector(std::vector<int32_t>{0}),
+      builder.CreateVector(std::vector<int32_t>{2}), operators_vec,
+      builder.CreateString("main"));
+  auto model = tflite::CreateModel(
+      builder, TFLITE_SCHEMA_VERSION, opcodes_vec,
+      builder.CreateVector(
+          std::vector<flatbuffers::Offset<tflite::SubGraph>>{subgraph}),
+      builder.CreateString("UINT8 resize test"), builder.CreateVector(buffers));
+  builder.Finish(model, tflite::ModelIdentifier());
+  return std::vector<uint8_t>(builder.GetBufferPointer(),
+                              builder.GetBufferPointer() + builder.GetSize());
+}
+
+// A model with quantized inputs and outputs has to dequantize the inputs before
+// the GPU runs and quantize the outputs after it.
+TEST(DelegateOpenClTest, Uint8InputAndOutputAreConverted) {
+#if defined(MEMORY_SANITIZER) || defined(THREAD_SANITIZER)
+  GTEST_SKIP() << "GPU tests are not supported in MSAN";
+#endif
+  if (!IsOpenClSupported()) {
+    GTEST_SKIP() << "OpenCL is not supported on this platform";
+  }
+
+  auto env = litert::Environment::Create({});
+  ASSERT_TRUE(env);
+
+  const std::vector<uint8_t> model_buf = BuildUint8ResizeNearestModelBuffer();
+
+  auto litert_options = litert::Options::Create();
+  ASSERT_TRUE(litert_options);
+  ASSERT_TRUE(
+      litert_options->SetHardwareAccelerators(litert::HwAccelerators::kGpu));
+  auto gpu_options = litert_options->GetOptions<litert::GpuOptions>();
+  ASSERT_TRUE(gpu_options);
+  ASSERT_TRUE(gpu_options->SetBackend(litert::GpuOptions::Backend::kOpenCl));
+  ASSERT_TRUE(
+      gpu_options->SetPrecision(litert::GpuOptions::Precision::kFp32));
+  ASSERT_EQ(gpu_options->SetSerializeProgramCache(false), kLiteRtStatusOk);
+
+  auto compiled_model = litert::CompiledModel::Create(
+      *env, litert::BufferRef<uint8_t>(model_buf.data(), model_buf.size()),
+      *litert_options);
+  ASSERT_TRUE(compiled_model) << compiled_model.Error().Message();
+  auto fully_accelerated = compiled_model->IsFullyAccelerated();
+  ASSERT_TRUE(fully_accelerated);
+  EXPECT_TRUE(*fully_accelerated);
+
+  auto input_buffers = compiled_model->CreateInputBuffers();
+  ASSERT_TRUE(input_buffers);
+  ASSERT_EQ(input_buffers->size(), 1);
+  auto output_buffers = compiled_model->CreateOutputBuffers();
+  ASSERT_TRUE(output_buffers);
+  ASSERT_EQ(output_buffers->size(), 1);
+
+  constexpr int kInputSize = 2;
+  constexpr int kOutputSize = 8;
+  constexpr int kChannels = 3;
+  // Runs twice with different inputs to see that every run updates the output.
+  for (const bool inverted : {false, true}) {
+    SCOPED_TRACE(absl::StrCat("inverted=", inverted));
+    std::vector<uint8_t> input(kInputSize * kInputSize * kChannels);
+    for (size_t i = 0; i < input.size(); ++i) {
+      const uint8_t value = static_cast<uint8_t>(20 + 17 * i);
+      input[i] = inverted ? 255 - value : value;
+    }
+    ASSERT_TRUE(
+        (*input_buffers)[0].Write<uint8_t>(absl::MakeConstSpan(input)));
+    // The value 85 is not in either input.
+    const std::vector<uint8_t> prefill(kOutputSize * kOutputSize * kChannels,
+                                       85);
+    ASSERT_TRUE(
+        (*output_buffers)[0].Write<uint8_t>(absl::MakeConstSpan(prefill)));
+
+    ASSERT_TRUE(compiled_model->Run(*input_buffers, *output_buffers));
+
+    std::vector<uint8_t> output(prefill.size());
+    ASSERT_TRUE((*output_buffers)[0].Read<uint8_t>(absl::MakeSpan(output)));
+    for (int y = 0; y < kOutputSize; ++y) {
+      for (int x = 0; x < kOutputSize; ++x) {
+        for (int c = 0; c < kChannels; ++c) {
+          const int scale = kOutputSize / kInputSize;
+          const uint8_t expected =
+              input[((y / scale) * kInputSize + x / scale) * kChannels + c];
+          EXPECT_EQ(output[(y * kOutputSize + x) * kChannels + c], expected)
+              << "at y=" << y << " x=" << x << " c=" << c;
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 }  // namespace litert::ml_drift
