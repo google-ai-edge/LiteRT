@@ -10,6 +10,7 @@
 /opensource_only/ci/tools/python/vendor_sdk/google_tensor/BUILD:
 /opensource_only/ci/tools/python/vendor_sdk/intel/BUILD:
 /opensource_only/ci/tools/python/vendor_sdk/mediatek/BUILD:
+/opensource_only/ci/tools/python/vendor_sdk/nvidia/BUILD:
 /opensource_only/ci/tools/python/vendor_sdk/qualcomm/BUILD:
 /opensource_only/ci/tools/python/vendor_sdk/samsung/BUILD:
 /opensource_only/ci/tools/python/wheel/BUILD:

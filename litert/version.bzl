@@ -35,6 +35,10 @@ LITERT_SDK_SAMSUNG_FULL_VERSION = "2.5.0"
 # The next version of LiteRT SDK for Intel version.
 LITERT_SDK_INTEL_FULL_VERSION = LITERT_EXPERIMENTAL_VERSION
 
+# The next version of LiteRT SDK for NVIDIA.
+# It requires TensorRT-RTX 1.7.1.116 with CUDA 12.9 or CUDA 13.4.
+LITERT_SDK_NVIDIA_FULL_VERSION = LITERT_EXPERIMENTAL_VERSION
+
 # The next version of LiteRT Converter version.
 # The minor version code should be bumped after every release.
 LITERT_CONVERTER_VERSION = "0.6.0"
