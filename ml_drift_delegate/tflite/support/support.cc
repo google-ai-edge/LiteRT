@@ -390,6 +390,7 @@ bool IsNodeSupported(const TfLiteContext* absl_nonnull context,
     case kTfLiteBuiltinReduceMax:               return reduce();
     case kTfLiteBuiltinReduceMin:               return reduce();
     case kTfLiteBuiltinReduceProd:              return reduce();
+    case kTfLiteBuiltinRelu0To1:                return relu(1);
     case kTfLiteBuiltinRelu6:                   return relu(2);
     case kTfLiteBuiltinRelu:                    return relu(2);
     case kTfLiteBuiltinReluN1To1:               return relu(2);

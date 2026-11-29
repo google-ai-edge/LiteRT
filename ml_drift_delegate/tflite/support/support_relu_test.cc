@@ -83,6 +83,16 @@ TEST_F(ReluOpTest, SupportsLeakyRelu) {
   EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), ElementsAre(0));
 }
 
+TEST_F(ReluOpTest, SupportsRelu0To1) {
+  StubContextBuilder context_builder;
+  const int in = context_builder.AddTensor(kDefaultDtype, kDefaultInputDims);
+  const int out = context_builder.AddTensor(kDefaultDtype, kDefaultOutputDims);
+  context_builder.SetOp(kTfLiteBuiltinRelu0To1, 1, nullptr, {in}, {out});
+  TfLiteContext* context = context_builder.Build();
+  ASSERT_THAT(context, NotNull());
+  EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), ElementsAre(0));
+}
+
 TEST_F(ReluOpTest, RejectsWrongNumberOfInputs) {
   StubContextBuilder context_builder;
   const int in0 = context_builder.AddTensor(kDefaultDtype, kDefaultInputDims);

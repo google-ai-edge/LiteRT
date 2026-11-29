@@ -2712,6 +2712,17 @@ TEST(ClampOperationsParserTest, TestIsSupported) {
       parser
           ->IsSupported(context.get(), context->node(), context->registration())
           .ok());
+
+  context = std::make_unique<StubTfLiteContext>(
+      kTfLiteBuiltinRelu0To1,
+      /*op_version=*/1,
+      /*num_inputs=*/1,
+      /*shape=*/std::vector<int>({1, 1, 1, 1}));
+  parser = NewOperationParser(context->node(), context->registration());
+  EXPECT_TRUE(
+      parser
+          ->IsSupported(context.get(), context->node(), context->registration())
+          .ok());
 }
 
 TEST(ConcatenationOperationParserTest, TestIsSupported) {
