@@ -28,11 +28,16 @@ namespace {
 
 using litert::nvidia::qsa::BlockReduceMax;
 using litert::nvidia::qsa::BlockReduceSum;
+using litert::nvidia::qsa::CommitAsync;
+using litert::nvidia::qsa::CopyAsync16;
+using litert::nvidia::qsa::CopyAsync4;
 using litert::nvidia::qsa::kBlock;
 using litert::nvidia::qsa::LoadAsFloat;
 using litert::nvidia::qsa::LoadEightAsFloat;
 using litert::nvidia::qsa::StoreFromFloat;
 using litert::nvidia::qsa::ToFloat;
+using litert::nvidia::qsa::WaitAsync;
+using litert::nvidia::qsa::WaitAsyncButOne;
 using litert::nvidia::qsa::WarpSum;
 
 constexpr int kMaxIndexDim = 256;
@@ -96,24 +101,24 @@ __device__ __forceinline__ bool FirstOfSlot(const LiteRtNvidiaQsaRows& model,
   return r == 0 || (model.slot != nullptr && model.slot[r - 1] != model.slot[r]);
 }
 
-// One CTA per block the step can complete, starting with the block of
-// start_pos, which alone reads the incoming ring and writes the new one.
-// With the row model (model.context_len set), the same per slot: the CTAs
-// of row blockIdx.y write the rows of its slot when it is the slot's first,
-// a linear chain from the slot's context_len.
+// A CTA's part of the ring and pool update: candidate block `candidate` of
+// the step (the block of start_pos first, which alone reads the incoming
+// ring and writes the new one). With the row model (model.context_len set),
+// the same for the slot of row first_row when that is the slot's first: a
+// linear chain from the slot's context_len. Every thread of the CTA calls
+// it; old_ring [4][kMaxIndexDim], pooled [kMaxIndexDim] and scratch [32] are
+// the CTA's shared memory.
 template <typename State>
-__global__ void __launch_bounds__(kBlock) QsaPoolUpdateKernel(
-    LiteRtNvidiaQsaIndexerParams p, const void* __restrict__ k_new,
+__device__ void UpdateRingAndPool(
+    const LiteRtNvidiaQsaIndexerParams& p, const void* __restrict__ k_new,
     State* ring, State* pool, const float* __restrict__ norm_weight,
     const float* __restrict__ cos, const float* __restrict__ sin,
     const int32_t* __restrict__ start_pos, const void* __restrict__ mask,
-    LiteRtNvidiaQsaRows model, int64_t ring_stride, int64_t pool_stride) {
-  __shared__ float old_ring[kLiteRtNvidiaQsaBlockTokens][kMaxIndexDim];
-  __shared__ float pooled[kMaxIndexDim];
-  __shared__ float scratch[32];
+    const LiteRtNvidiaQsaRows& model, int64_t ring_stride,
+    int64_t pool_stride, int32_t candidate, int32_t first_row,
+    float (*old_ring)[kMaxIndexDim], float* pooled, float* scratch) {
   const int32_t dim = p.index_dim;
   const bool row_model = model.context_len != nullptr;
-  const int32_t first_row = static_cast<int32_t>(blockIdx.y);
   if (row_model && !FirstOfSlot(model, first_row)) return;
   if (row_model) {
     const int32_t slot = SlotOf(model, first_row);
@@ -123,8 +128,8 @@ __global__ void __launch_bounds__(kBlock) QsaPoolUpdateKernel(
   const int32_t pos0 =
       max(row_model ? model.context_len[first_row] : start_pos[0], 0);
   const int32_t start_blk = pos0 / kLiteRtNvidiaQsaBlockTokens;
-  const int32_t block = start_blk + static_cast<int32_t>(blockIdx.x);
-  const bool owns_ring = blockIdx.x == 0;
+  const int32_t block = start_blk + candidate;
+  const bool owns_ring = candidate == 0;
 
   if (owns_ring) {
     for (int32_t i = threadIdx.x; i < kLiteRtNvidiaQsaBlockTokens * dim;
@@ -200,6 +205,25 @@ __global__ void __launch_bounds__(kBlock) QsaPoolUpdateKernel(
       StoreFromFloat(value, ring + i);
     }
   }
+}
+
+// One CTA per block the step can complete (UpdateRingAndPool), and with the
+// row model per row.
+template <typename State>
+__global__ void __launch_bounds__(kBlock) QsaPoolUpdateKernel(
+    LiteRtNvidiaQsaIndexerParams p, const void* __restrict__ k_new,
+    State* ring, State* pool, const float* __restrict__ norm_weight,
+    const float* __restrict__ cos, const float* __restrict__ sin,
+    const int32_t* __restrict__ start_pos, const void* __restrict__ mask,
+    LiteRtNvidiaQsaRows model, int64_t ring_stride, int64_t pool_stride) {
+  __shared__ float old_ring[kLiteRtNvidiaQsaBlockTokens][kMaxIndexDim];
+  __shared__ float pooled[kMaxIndexDim];
+  __shared__ float scratch[32];
+  UpdateRingAndPool(p, k_new, ring, pool, norm_weight, cos, sin, start_pos,
+                    mask, model, ring_stride, pool_stride,
+                    static_cast<int32_t>(blockIdx.x),
+                    static_cast<int32_t>(blockIdx.y), old_ring, pooled,
+                    scratch);
 }
 
 template <typename State>
@@ -543,6 +567,248 @@ __global__ void __launch_bounds__(kBlock) QsaScoreKernel(
   }
 }
 
+// Four consecutive pool values from pool[index] (index a multiple of 4) as
+// FP32, in one load.
+__device__ __forceinline__ float4 LoadFour(const float* pool, int64_t index) {
+  return *reinterpret_cast<const float4*>(pool + index);
+}
+__device__ __forceinline__ float4 LoadFour(const __half* pool, int64_t index) {
+  const uint2 raw = *reinterpret_cast<const uint2*>(pool + index);
+  const __half2* pairs = reinterpret_cast<const __half2*>(&raw);
+  const float2 a = __half22float2(pairs[0]);
+  const float2 b = __half22float2(pairs[1]);
+  return make_float4(a.x, a.y, b.x, b.y);
+}
+
+// An order-preserving key of a score: larger scores have larger keys, -0
+// and +0 the same one.
+__device__ __forceinline__ uint32_t ScoreKey(float score) {
+  const uint32_t bits = __float_as_uint(score + 0.0f);
+  return (bits & 0x80000000u) != 0 ? ~bits : (bits | 0x80000000u);
+}
+
+// A step of one row (decode) scores and selects through groups of blocks:
+// group t of kGroups holds the blocks t, t + kGroups, ... (`slots` of them, a
+// power of two from 4 to 32: its blocks sample the whole row), and the score
+// kernel leaves each group's keys (ScoreKey, 0 for a block that is no
+// candidate) in descending order, a tie's lower block first, with the slot
+// each came from. The selection then reads the head of each group, as far as
+// the group's keys matter.
+constexpr int kGroups = 1024;
+constexpr int kMaxGroupSlots = 32;
+// What the one-row score kernel takes: the heads it holds accumulators for,
+// the pool rows a CTA scores at a time (a warp's lanes) and their width.
+constexpr int kRowScoreHeads = 8;
+constexpr int kRowScoreRows = 32;
+constexpr int kRowScoreDim = 128;
+
+// Bytes of a group's slot record: 16-byte loads read it.
+__host__ __device__ constexpr int32_t GroupOrderStride(int32_t slots) {
+  return slots < 16 ? 16 : slots;
+}
+
+// Clang may retain loops despite the kernel's best-effort unroll hints, and
+// reports the failed transformation at the kernel's declaration.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wpass-failed"
+// QsaScoreKernel for a step of one row. A CTA takes kRowScoreRows pool rows
+// at a time, the slots [32 * round, 32 * round + 32) of the groups (round
+// blockIdx.x, then every gridDim.x-th): its threads copy the rows into
+// shared memory without waiting on them (a second buffer takes the next
+// round's during the products); a warp per head, a lane per row, accumulates
+// the head's products in the tiled product's order (the same scores to the
+// bit), and the first warp sums the heads, sorts each group's keys across
+// its lanes and writes them. Against the tiled kernel for eight query
+// vectors: no thread idles through four staged barriers per tile, and the
+// rows arrive at the rate memory delivers them. One of the CTAs also makes
+// the step's ring and pool update (no launch of its own).
+template <typename State>
+__global__ void __launch_bounds__(kBlock) QsaRowScoreKernel(
+    LiteRtNvidiaQsaIndexerParams p, int32_t slots, const void* __restrict__ q,
+    const void* __restrict__ k_new, State* ring, State* pool,
+    const float* __restrict__ norm_weight, const float* __restrict__ cos,
+    const float* __restrict__ sin, const int32_t* __restrict__ start_pos,
+    const void* __restrict__ mask, uint32_t* __restrict__ keys,
+    uint8_t* __restrict__ order) {
+  // Elements of a 16-byte copy; a row's stride keeps the lanes' reads of
+  // their rows on different banks.
+  constexpr int kChunk = 16 / sizeof(State);
+  constexpr int kStride = kRowScoreDim + kChunk;
+  constexpr int kThreadsPerRow = kBlock / kRowScoreRows;
+  __shared__ __align__(16) State rows_s[2][kRowScoreRows * kStride];
+  __shared__ __align__(16) float q_s[kRowScoreHeads * kRowScoreDim];
+  __shared__ __align__(16) uint32_t mask_s[2][kRowScoreRows * 4];
+  __shared__ float relu_s[kBlock];
+  __shared__ float old_ring[kLiteRtNvidiaQsaBlockTokens][kMaxIndexDim];
+  __shared__ float pooled[kMaxIndexDim];
+  __shared__ float scratch[32];
+  static_assert(kRowScoreHeads * 32 == kBlock && kRowScoreRows == 32,
+                "a warp per head, a lane per row");
+  const int tid = threadIdx.x;
+  const int lane = tid % 32;
+  const int32_t heads = p.index_heads;
+  const int32_t dim = p.index_dim;
+  const int32_t pos0 = max(start_pos[0], 0);
+  const int32_t bound = min(
+      max((pos0 + p.rows) / kLiteRtNvidiaQsaBlockTokens, 0), p.max_blocks);
+  const bool dense = bound <= p.block_topk;
+  const int32_t rounds = kGroups * slots / kRowScoreRows;
+  int32_t round = static_cast<int32_t>(blockIdx.x);
+  if (round >= rounds) return;
+
+  if (!dense) {
+    if (dim % 8 == 0) {
+      for (int32_t i = tid * 8; i < kRowScoreHeads * dim; i += kBlock * 8) {
+        float eight[8] = {};
+        if (i < heads * dim) LoadEightAsFloat(q, p.q_type, i, eight);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          q_s[(i / dim) * kRowScoreDim + i % dim + j] = eight[j];
+        }
+      }
+    } else {
+      for (int32_t i = tid; i < kRowScoreHeads * dim; i += kBlock) {
+        q_s[(i / dim) * kRowScoreDim + i % dim] =
+            i < heads * dim ? LoadAsFloat(q, p.q_type, i) : 0.0f;
+      }
+    }
+  }
+
+  // The block of row `row` of a round, and its slot in its group.
+  const auto block_of = [&](int32_t at_round, int row) {
+    const int32_t s = at_round * kRowScoreRows + row;
+    return (s % slots) * kGroups + s / slots;
+  };
+  // Starts the copies of a round's rows and of their mask entries.
+  const auto fetch = [&](int32_t at_round, int buffer) {
+    const int row = tid / kThreadsPerRow;
+    const int part = tid % kThreadsPerRow;
+    const int32_t block = block_of(at_round, row);
+    if (block < bound) {
+      if (!dense) {
+        const State* from = pool + int64_t{block} * dim;
+        State* to = &rows_s[buffer][row * kStride];
+        for (int32_t c = part * kChunk; c < dim; c += kThreadsPerRow * kChunk) {
+          CopyAsync16(to + c, from + c);
+        }
+      }
+      if (part == 0) {
+        if (p.mask_type == kLiteRtNvidiaQsaMaskBool) {
+          CopyAsync4(&mask_s[buffer][row * 4],
+                     static_cast<const uint8_t*>(mask) + int64_t{4} * block);
+        } else {
+          CopyAsync16(&mask_s[buffer][row * 4],
+                      static_cast<const float*>(mask) + int64_t{4} * block);
+        }
+      }
+    }
+    CommitAsync();
+  };
+
+  // The step's ring and pool update, by the CTA that scores the block the
+  // step may complete: before it copies that block's row, and when that is
+  // not in its first round, behind the first round's copies (the update
+  // then runs while they arrive).
+  const int32_t completing =
+      min(pos0 / kLiteRtNvidiaQsaBlockTokens, p.max_blocks - 1);
+  const int32_t completing_round =
+      ((completing % kGroups) * slots + completing / kGroups) / kRowScoreRows;
+  const bool updates =
+      completing_round % static_cast<int32_t>(gridDim.x) == round;
+  const auto update = [&]() {
+    UpdateRingAndPool(p, k_new, ring, pool, norm_weight, cos, sin, start_pos,
+                      mask, LiteRtNvidiaQsaRows{}, 0, 0, 0, 0, old_ring, pooled,
+                      scratch);
+    __syncthreads();
+  };
+  if (updates && completing_round == round) update();
+  fetch(round, 0);
+  if (updates && completing_round != round) update();
+  for (int buffer = 0;; buffer ^= 1) {
+    const int32_t next = round + static_cast<int32_t>(gridDim.x);
+    if (next < rounds) {
+      fetch(next, buffer ^ 1);
+      WaitAsyncButOne();
+    } else {
+      WaitAsync();
+    }
+    __syncthreads();
+    // Warp h, a lane per row: head h's product with the row, in the tiled
+    // product's order.
+    if (!dense && tid / 32 < heads) {
+      const State* row = &rows_s[buffer][lane * kStride];
+      const float* q_head = &q_s[(tid / 32) * kRowScoreDim];
+      float acc = 0.0f;
+#pragma unroll 4
+      for (int32_t d = 0; d < dim; d += 4) {
+        const float4 k = LoadFour(row, d);
+        const float4 qv = *reinterpret_cast<const float4*>(q_head + d);
+        acc = fmaf(k.x, qv.x, acc);
+        acc = fmaf(k.y, qv.y, acc);
+        acc = fmaf(k.z, qv.z, acc);
+        acc = fmaf(k.w, qv.w, acc);
+      }
+      relu_s[tid] = fmaxf(acc, 0.0f);
+    }
+    __syncthreads();
+    if (tid < kRowScoreRows) {
+      const int32_t s = round * kRowScoreRows + lane;
+      const int32_t slot = s % slots;
+      const int32_t block = slot * kGroups + s / slots;
+      float sum = 0.0f;
+      if (!dense) {
+        for (int32_t h = 0; h < heads; ++h) sum += relu_s[h * 32 + lane];
+      }
+      const float score = sum * p.scale;
+      const uint32_t* m = &mask_s[buffer][lane * 4];
+      bool complete = false;
+      if (block < bound) {
+        if (p.mask_type == kLiteRtNvidiaQsaMaskBool) {
+          const uint32_t bytes = m[0];
+          complete = (bytes & 0xFFu) != 0 && (bytes & 0xFF00u) != 0 &&
+                     (bytes & 0xFF0000u) != 0 && (bytes & 0xFF000000u) != 0;
+        } else {
+          complete = (m[0] << 1) == 0 && (m[1] << 1) == 0 &&
+                     (m[2] << 1) == 0 && (m[3] << 1) == 0;
+        }
+      }
+      // Each group's keys in descending order over its lanes, a tie's lower
+      // slot first (a bitonic network of `slots` lanes).
+      uint32_t key = complete && score > kHiddenBelow ? ScoreKey(score) : 0u;
+      uint32_t from_slot = static_cast<uint32_t>(slot);
+#pragma unroll
+      for (int size = 2; size <= kMaxGroupSlots; size <<= 1) {
+        if (size > slots) break;
+#pragma unroll
+        for (int step = size / 2; step > 0; step >>= 1) {
+          const int partner =
+              step == size / 2 ? lane ^ (size - 1) : lane ^ step;
+          const uint32_t other_key = __shfl_sync(0xffffffffu, key, partner);
+          const uint32_t other_slot =
+              __shfl_sync(0xffffffffu, from_slot, partner);
+          const bool mine_first =
+              key > other_key || (key == other_key && from_slot < other_slot);
+          if ((lane < partner) != mine_first) {
+            key = other_key;
+            from_slot = other_slot;
+          }
+        }
+      }
+      keys[s] = key;
+      order[int64_t{s / slots} * GroupOrderStride(slots) + slot] =
+          static_cast<uint8_t>(from_slot);
+    }
+    if (next >= rounds) break;
+    __syncthreads();  // the buffer is free for the round after the next
+    round = next;
+  }
+}
+#pragma clang diagnostic pop
+
+// CTAs of the one-row score kernel: two per multiprocessor of a desktop GPU
+// (their buffers fill a multiprocessor's shared memory two at a time).
+constexpr int32_t kRowScoreCtas = 168;
+
 // ---------------------------------------------------------------------------
 // The row model (LiteRtNvidiaLaunchQsaIndexerRows)
 // ---------------------------------------------------------------------------
@@ -747,24 +1013,18 @@ __global__ void __launch_bounds__(kBlock) QsaRowsScoreKernel(
   }
 }
 
-// An order-preserving key of a score: larger scores have larger keys, -0
-// and +0 the same one.
-__device__ __forceinline__ uint32_t ScoreKey(float score) {
-  const uint32_t bits = __float_as_uint(score + 0.0f);
-  return (bits & 0x80000000u) != 0 ? ~bits : (bits | 0x80000000u);
-}
-
 constexpr int kSelectThreads = 1024;
 
 // Exclusive prefix sum over the CTA, in thread order; `total` gets the sum.
-__device__ int32_t BlockExclusiveScan(int32_t value, int32_t* warp_sums,
-                                      int32_t* total) {
+// Int is int32_t or uint32_t (counts packed into the halves of a word).
+template <typename Int>
+__device__ Int BlockExclusiveScan(Int value, Int* warp_sums, Int* total) {
   const int lane = threadIdx.x % 32;
   const int warp = threadIdx.x / 32;
-  int32_t inclusive = value;
+  Int inclusive = value;
 #pragma unroll
   for (int offset = 1; offset < 32; offset <<= 1) {
-    const int32_t other = __shfl_up_sync(0xffffffffu, inclusive, offset);
+    const Int other = __shfl_up_sync(0xffffffffu, inclusive, offset);
     if (lane >= offset) inclusive += other;
   }
   __syncthreads();
@@ -772,16 +1032,16 @@ __device__ int32_t BlockExclusiveScan(int32_t value, int32_t* warp_sums,
   __syncthreads();
   if (warp == 0) {
     const int warps = blockDim.x / 32;
-    int32_t sum = lane < warps ? warp_sums[lane] : 0;
+    Int sum = lane < warps ? warp_sums[lane] : 0;
 #pragma unroll
     for (int offset = 1; offset < 32; offset <<= 1) {
-      const int32_t other = __shfl_up_sync(0xffffffffu, sum, offset);
+      const Int other = __shfl_up_sync(0xffffffffu, sum, offset);
       if (lane >= offset) sum += other;
     }
     if (lane < warps) warp_sums[lane] = sum;  // inclusive over warps
   }
   __syncthreads();
-  const int32_t before = warp == 0 ? 0 : warp_sums[warp - 1];
+  const Int before = warp == 0 ? 0 : warp_sums[warp - 1];
   *total = warp_sums[blockDim.x / 32 - 1];
   return before + inclusive - value;
 }
@@ -1081,6 +1341,502 @@ __global__ void __launch_bounds__(kSelectThreads) QsaSelectInRegistersKernel(
   }
 }
 
+// Candidates the row selection gathers for its counting passes, and how many
+// of them a thread then holds.
+constexpr int kCompactKeys = 2048;
+constexpr int kWorkerKeys = 8;
+
+// A row's top blocks in one CTA, for rows of at most kKeys blocks per
+// thread. Thread t holds the keys of the blocks j * threads + t, so that a
+// thread's keys sample the whole row and a warp's ballot over key j is a
+// word of the row's bitmap. Three steps, each cheap in the usual case:
+//  1. A lower bound of the k-th largest key without counting passes: the
+//     warps' r-th largest thread maximum, r * warps >= k (at least k keys
+//     reach the smallest of them). The keys above it are few.
+//  2. The k-th largest key among those: none to find when they are at most
+//     k (ties at the bound fill the rest); else they are gathered in shared
+//     memory, a few warps count them two bits a pass from the first bit the
+//     bound and the largest key differ in, and the passes stop once a
+//     threshold has exactly k keys at or above it. (More candidates than
+//     kCompactKeys: the passes count every thread's keys.)
+//  3. The bitmaps of the keys above and at the threshold, a ballot a word;
+//     one scan over their counts places every block in ascending order, the
+//     lowest blocks of those at the threshold first.
+template <int kKeys>
+__global__ void __launch_bounds__(kSelectThreads) QsaSelectRowKernel(
+    LiteRtNvidiaQsaIndexerParams p, int32_t row0,
+    const int32_t* __restrict__ start_pos, const int32_t* __restrict__ bounds,
+    const float* __restrict__ scores, int32_t* __restrict__ topk) {
+  static_assert(kKeys * kSelectThreads <= 32768, "counts share a word");
+  constexpr int kWordsPerThread = (kKeys + 31) / 32;
+  __shared__ uint32_t above_map[kKeys * (kSelectThreads / 32)];
+  __shared__ uint32_t equal_map[kKeys * (kSelectThreads / 32)];
+  __shared__ uint32_t compact[kCompactKeys];
+  __shared__ uint32_t warp_low[32];
+  __shared__ uint32_t warp_high[32];
+  __shared__ uint32_t warp_least[32];
+  __shared__ int32_t sums[128];
+  __shared__ uint32_t warp_sums[32];
+  const int tid = threadIdx.x;
+  const int lane = tid % 32;
+  const int warp = tid / 32;
+  const int threads = blockDim.x;
+  const int warps = threads / 32;
+  const int32_t row = row0 + static_cast<int32_t>(blockIdx.x);
+  // The row model's rows have bounds of their own.
+  const int32_t bound =
+      bounds != nullptr
+          ? bounds[row]
+          : min(max((max(start_pos[0], 0) + p.rows) /
+                        kLiteRtNvidiaQsaBlockTokens,
+                    0),
+                p.max_blocks);
+  const float* s = scores + int64_t{blockIdx.x} * p.max_blocks;
+  int32_t* out = topk + int64_t{row} * p.block_topk;
+
+  // Key 0 marks a block that is no candidate (every candidate's key is
+  // above it).
+  uint32_t key[kKeys];
+  uint32_t most = 0;
+  uint32_t least = 0xFFFFFFFFu;
+  int32_t valid = 0;
+  // Every load before the first use: a warp runs in order, and a load
+  // between uses would be waited for.
+  float held[kKeys];
+#pragma unroll
+  for (int j = 0; j < kKeys; ++j) {
+    held[j] = s[min(j * threads + tid, p.max_blocks - 1)];
+  }
+#pragma unroll
+  for (int j = 0; j < kKeys; ++j) {
+    const float score = j * threads + tid < bound ? held[j] : kHiddenScore;
+    const bool candidate = score > kHiddenBelow;
+    key[j] = candidate ? ScoreKey(score) : 0u;
+    most = max(most, key[j]);
+    if (candidate) least = min(least, key[j]);
+    valid += candidate ? 1 : 0;
+  }
+
+  // The warp's thread maxima in descending lane order (a bitonic network).
+  uint32_t sorted = most;
+#pragma unroll
+  for (int size = 2; size <= 32; size <<= 1) {
+#pragma unroll
+    for (int step = size / 2; step > 0; step >>= 1) {
+      const int partner = step == size / 2 ? lane ^ (size - 1) : lane ^ step;
+      const uint32_t other = __shfl_sync(0xffffffffu, sorted, partner);
+      sorted = lane < partner ? max(sorted, other) : min(sorted, other);
+    }
+  }
+  const int32_t rank = (p.block_topk + warps - 1) / warps;
+  {
+    const uint32_t warp_bound =
+        rank <= 32 ? __shfl_sync(0xffffffffu, sorted, rank - 1) : 0u;
+    const uint32_t warp_most = __shfl_sync(0xffffffffu, sorted, 0);
+    const uint32_t warp_min = __reduce_min_sync(0xffffffffu, least);
+    if (lane == 0) {
+      warp_low[warp] = warp_bound;
+      warp_high[warp] = warp_most;
+      warp_least[warp] = warp_min;
+    }
+  }
+  __syncthreads();
+  const bool has_warp = lane < warps;
+  const uint32_t low = __reduce_min_sync(
+      0xffffffffu, has_warp ? warp_low[lane] : 0xFFFFFFFFu);
+  const uint32_t high =
+      __reduce_max_sync(0xffffffffu, has_warp ? warp_high[lane] : 0u);
+  least = __reduce_min_sync(0xffffffffu,
+                            has_warp ? warp_least[lane] : 0xFFFFFFFFu);
+
+  int32_t above_local = 0;
+  int32_t above = 0;
+  int32_t equal = 0;
+#pragma unroll
+  for (int j = 0; j < kKeys; ++j) {
+    above_local += key[j] > low ? 1 : 0;
+    equal += key[j] == low ? 1 : 0;
+  }
+  above = above_local;
+  BlockSumThreeAlternating(&above, &equal, &valid, sums, 0);
+  const int32_t target = min(valid, p.block_topk);
+
+  // At most `target` keys above the bound: the bound is the threshold.
+  uint32_t threshold = low;
+  if (above > target) {
+    const bool compacted =
+        above <= min(kCompactKeys, threads * kWorkerKeys / 2);
+    uint32_t gathered[kWorkerKeys];
+    if (compacted) {
+      uint32_t unused = 0;
+      uint32_t at = BlockExclusiveScan(static_cast<uint32_t>(above_local),
+                                       warp_sums, &unused);
+#pragma unroll
+      for (int j = 0; j < kKeys; ++j) {
+        if (key[j] > low) compact[at++] = key[j];
+      }
+      __syncthreads();
+      // Candidate i * workers + t to thread t: a warp's loads fall on
+      // different banks.
+      const int32_t workers = (above + kWorkerKeys - 1) / kWorkerKeys;
+#pragma unroll
+      for (int i = 0; i < kWorkerKeys; ++i) {
+        const int32_t index = i * workers + tid;
+        gathered[i] = tid < workers && index < above ? compact[index] : 0u;
+      }
+    }
+    // The threshold lies in [floor, high]: their common leading bits stay.
+    const uint32_t floor = max(low + 1u, least);
+    const uint32_t differ = floor ^ high;
+    threshold = high;
+    if (differ != 0) {
+      int bit = (31 - __clz(static_cast<int>(differ))) & ~1;
+      threshold = high & ~((uint32_t{4} << bit) - 1u);
+      int parity = 1;
+      for (; bit >= 0; bit -= 2) {
+        // count(key >= threshold | d << bit) for d = 1, 2, 3.
+        const uint32_t c1 = threshold | (1u << bit);
+        const uint32_t c2 = threshold | (2u << bit);
+        const uint32_t c3 = threshold | (3u << bit);
+        int32_t n1 = 0;
+        int32_t n2 = 0;
+        int32_t n3 = 0;
+        if (compacted) {
+#pragma unroll
+          for (int i = 0; i < kWorkerKeys; ++i) {
+            n1 += gathered[i] >= c1 ? 1 : 0;
+            n2 += gathered[i] >= c2 ? 1 : 0;
+            n3 += gathered[i] >= c3 ? 1 : 0;
+          }
+        } else {
+#pragma unroll
+          for (int j = 0; j < kKeys; ++j) {
+            n1 += key[j] >= c1 ? 1 : 0;
+            n2 += key[j] >= c2 ? 1 : 0;
+            n3 += key[j] >= c3 ? 1 : 0;
+          }
+        }
+        BlockSumThreeAlternating(&n1, &n2, &n3, sums, parity);
+        parity ^= 1;
+        int32_t reached = -1;
+        if (n3 >= target) {
+          threshold = c3;
+          reached = n3;
+        } else if (n2 >= target) {
+          threshold = c2;
+          reached = n2;
+        } else if (n1 >= target) {
+          threshold = c1;
+          reached = n1;
+        }
+        // Exactly the keys to take are at or above the threshold.
+        if (reached == target) break;
+      }
+    }
+  }
+
+  // Block j * threads + t is bit `lane` of word j * warps + warp.
+#pragma unroll
+  for (int j = 0; j < kKeys; ++j) {
+    const uint32_t above_bits =
+        __ballot_sync(0xffffffffu, key[j] > threshold);
+    const uint32_t equal_bits =
+        __ballot_sync(0xffffffffu, key[j] == threshold && key[j] != 0u);
+    if (lane == 0) {
+      above_map[j * warps + warp] = above_bits;
+      equal_map[j * warps + warp] = equal_bits;
+    }
+  }
+  __syncthreads();
+  const int32_t words = kKeys * warps;
+  uint32_t above_bits[kWordsPerThread];
+  uint32_t equal_bits[kWordsPerThread];
+  uint32_t counts = 0;  // above in the low half, equal in the high half
+#pragma unroll
+  for (int i = 0; i < kWordsPerThread; ++i) {
+    const int32_t w = tid * kWordsPerThread + i;
+    above_bits[i] = w < words ? above_map[w] : 0u;
+    equal_bits[i] = w < words ? equal_map[w] : 0u;
+    counts += static_cast<uint32_t>(__popc(above_bits[i])) +
+              (static_cast<uint32_t>(__popc(equal_bits[i])) << 16);
+  }
+  uint32_t totals = 0;
+  const uint32_t before = BlockExclusiveScan(counts, warp_sums, &totals);
+  // The keys at the threshold fill what those above it leave, lowest blocks
+  // first.
+  const int32_t remaining = target - static_cast<int32_t>(totals & 0xFFFFu);
+  const int32_t equal_before = static_cast<int32_t>(before >> 16);
+  int32_t offset =
+      static_cast<int32_t>(before & 0xFFFFu) + min(equal_before, remaining);
+  int32_t equal_left = max(remaining - equal_before, 0);
+#pragma unroll
+  for (int i = 0; i < kWordsPerThread; ++i) {
+    const int32_t w = tid * kWordsPerThread + i;
+    uint32_t bits = above_bits[i] | equal_bits[i];
+    while (bits != 0) {
+      const int bit = __ffs(static_cast<int>(bits)) - 1;
+      bits &= bits - 1;
+      if (((above_bits[i] >> bit) & 1u) != 0 || equal_left-- > 0) {
+        out[offset++] = w * 32 + bit;
+      }
+    }
+  }
+  for (int32_t i = target + tid; i < p.block_topk; i += threads) {
+    out[i] = -1;
+  }
+}
+
+// The selection of a step of one row from its groups' sorted keys
+// (QsaRowScoreKernel), in one CTA of a thread per group. One multiprocessor
+// runs all of it, so what counts is the instructions a thread executes, and
+// its registers (64 at this CTA size):
+//  1. A thread's largest key is its group's first. The warps' rank-th
+//     largest thread maximum, rank * warps >= block_topk, is a lower bound
+//     of the k-th largest key (at least block_topk keys reach the smallest
+//     of them); the keys above it are the head of each group, about one a
+//     group: a thread reads on only while its warp has a group whose key
+//     last read is above the bound.
+//  2. With at most k keys above the bound it is the threshold. Else the
+//     k-th largest: a histogram of the keys above the bound over 1,024 bins
+//     of their range, a scan from the top to the bin that holds it, and the
+//     same again within that bin until the bin is one key or exactly the
+//     keys to take are at or above its lower edge (four rounds at most).
+//  3. The bitmaps of the keys above and at the threshold, and one scan over
+//     their counts that places every block in ascending order, the lowest
+//     blocks of those at the threshold first.
+__global__ void __launch_bounds__(kSelectThreads) QsaSelectGroupsKernel(
+    LiteRtNvidiaQsaIndexerParams p, int32_t slots,
+    const uint32_t* __restrict__ keys, const uint8_t* __restrict__ order,
+    int32_t* __restrict__ topk) {
+  static_assert(kGroups == kSelectThreads, "a thread per group");
+  constexpr int kWarps = kSelectThreads / 32;
+  constexpr int kHeld = 8;  // keys of the group in registers
+  __shared__ uint32_t above_map[kGroups];  // also the histogram
+  __shared__ uint32_t equal_map[kGroups];
+  __shared__ uint32_t warp_low[32];
+  __shared__ uint32_t warp_high[32];
+  __shared__ int32_t sums[128];
+  __shared__ uint32_t warp_sums[32];
+  __shared__ uint32_t found[3];  // the bin, the keys above it, its keys
+  const int tid = threadIdx.x;
+  const int lane = tid % 32;
+  const int warp = tid / 32;
+  const uint32_t* group = keys + int64_t{tid} * slots;
+  const uint8_t* group_order = order + int64_t{tid} * GroupOrderStride(slots);
+
+  // The group's first keys, in descending order (0: no candidate), and the
+  // slots of its first 16.
+  uint32_t key[kHeld];
+  int loaded = 4;  // the same over a warp
+  const uint4 first = *reinterpret_cast<const uint4*>(group);
+  const uint4 first_slots = *reinterpret_cast<const uint4*>(group_order);
+  key[0] = first.x;
+  key[1] = first.y;
+  key[2] = first.z;
+  key[3] = first.w;
+#pragma unroll
+  for (int i = 4; i < kHeld; ++i) key[i] = 0u;
+  // fn(key, index) for the group's keys from its first, as far as `more`
+  // holds of the last key passed for some group of the warp: the keys held,
+  // then (rarely) the rest of the group from memory.
+  const auto for_keys = [&](const auto& more, const auto& fn) {
+    if (loaded == 4 && slots > 4 && __any_sync(0xffffffffu, more(key[3]))) {
+      const uint4 next = *reinterpret_cast<const uint4*>(group + 4);
+      key[4] = next.x;
+      key[5] = next.y;
+      key[6] = next.z;
+      key[7] = next.w;
+      loaded = kHeld;
+    }
+#pragma unroll
+    for (int i = 0; i < kHeld; ++i) {
+      if (i >= loaded) break;
+      fn(key[i], i);
+    }
+    if (loaded < kHeld) return;
+    uint32_t last = key[kHeld - 1];
+    for (int32_t at = kHeld; at < slots; at += 4) {
+      if (!__any_sync(0xffffffffu, more(last))) break;
+      const uint4 next = *reinterpret_cast<const uint4*>(group + at);
+      fn(next.x, at);
+      fn(next.y, at + 1);
+      fn(next.z, at + 2);
+      fn(next.w, at + 3);
+      last = next.w;
+    }
+  };
+
+  // The warp's thread maxima in descending lane order (a bitonic network).
+  uint32_t sorted = key[0];
+#pragma unroll
+  for (int size = 2; size <= 32; size <<= 1) {
+#pragma unroll
+    for (int step = size / 2; step > 0; step >>= 1) {
+      const int partner = step == size / 2 ? lane ^ (size - 1) : lane ^ step;
+      const uint32_t other = __shfl_sync(0xffffffffu, sorted, partner);
+      sorted = lane < partner ? max(sorted, other) : min(sorted, other);
+    }
+  }
+  const int32_t rank = (p.block_topk + kWarps - 1) / kWarps;
+  {
+    const uint32_t warp_bound =
+        rank <= 32 ? __shfl_sync(0xffffffffu, sorted, rank - 1) : 0u;
+    const uint32_t warp_most = __shfl_sync(0xffffffffu, sorted, 0);
+    if (lane == 0) {
+      warp_low[warp] = warp_bound;
+      warp_high[warp] = warp_most;
+    }
+  }
+  __syncthreads();
+  const uint32_t low = __reduce_min_sync(0xffffffffu, warp_low[lane]);
+  const uint32_t high = __reduce_max_sync(0xffffffffu, warp_high[lane]);
+
+  int32_t above = 0;
+  int32_t valid = 0;
+  for_keys([&](uint32_t last) { return last > low; },
+           [&](uint32_t value, int) {
+             above += value > low ? 1 : 0;
+             valid += value != 0u ? 1 : 0;
+           });
+  int32_t unused_count = 0;
+  BlockSumThreeAlternating(&above, &valid, &unused_count, sums, 0);
+  // A bound above 0 has block_topk keys at or above it; with none, every
+  // candidate was read and counted.
+  const int32_t target = low != 0u ? p.block_topk : min(valid, p.block_topk);
+
+  // At most `target` keys above the bound: the bound is the threshold.
+  uint32_t threshold = low;
+  if (above > target) {
+    // The `wanted`-th largest of the keys in [floor, ceiling].
+    uint32_t floor = low + 1u;
+    uint32_t ceiling = high;
+    int32_t wanted = target;
+    for (;;) {
+      const uint32_t span = ceiling - floor;
+      const int shift = max(0, 22 - __clz(static_cast<int>(span | 1u)));
+      above_map[tid] = 0u;
+      __syncthreads();
+      for_keys([&](uint32_t last) { return last >= floor; },
+               [&](uint32_t value, int) {
+                 if (value >= floor && value <= ceiling) {
+                   atomicAdd(&above_map[(value - floor) >> shift], 1u);
+                 }
+               });
+      __syncthreads();
+      // Thread t takes bin 1023 - t: the keys above its bin come before it.
+      const uint32_t in_bin = above_map[kGroups - 1 - tid];
+      uint32_t all = 0;
+      const uint32_t before = BlockExclusiveScan(in_bin, warp_sums, &all);
+      if (static_cast<int32_t>(before) < wanted &&
+          static_cast<int32_t>(before + in_bin) >= wanted) {
+        found[0] = static_cast<uint32_t>(kGroups - 1 - tid);
+        found[1] = before;
+        found[2] = in_bin;
+      }
+      __syncthreads();
+      const uint32_t edge = floor + (found[0] << shift);
+      threshold = edge;
+      // The bin is one key, or exactly the keys to take are at or above its
+      // lower edge.
+      if (shift == 0 ||
+          static_cast<int32_t>(found[1] + found[2]) == wanted) {
+        break;
+      }
+      wanted -= static_cast<int32_t>(found[1]);
+      floor = edge;
+      const uint32_t bin_top = edge + ((1u << shift) - 1u);
+      if (bin_top >= edge) ceiling = min(ceiling, bin_top);
+    }
+  }
+
+  above_map[tid] = 0u;
+  equal_map[tid] = 0u;
+  __syncthreads();
+  // Block slot * kGroups + t is bit `lane` of word slot * 32 + warp. The
+  // keys at the threshold may go on past those above the bound.
+  uint4 more_slots = make_uint4(0, 0, 0, 0);
+  for_keys(
+      [&](uint32_t last) { return last != 0u && last >= threshold; },
+      [&](uint32_t value, int index) {
+        if (value == 0u || value < threshold) return;
+        if (index == 16) {
+          more_slots = *reinterpret_cast<const uint4*>(group_order + 16);
+        }
+        const uint4& bytes = index < 16 ? first_slots : more_slots;
+        const uint32_t word = (index / 4) % 4 == 0   ? bytes.x
+                              : (index / 4) % 4 == 1 ? bytes.y
+                              : (index / 4) % 4 == 2 ? bytes.z
+                                                     : bytes.w;
+        const uint32_t slot = (word >> (8 * (index % 4))) & 0xFFu;
+        atomicOr(value > threshold ? &above_map[slot * kWarps + warp]
+                                   : &equal_map[slot * kWarps + warp],
+                 1u << lane);
+      });
+  __syncthreads();
+  const uint32_t above_bits = above_map[tid];
+  const uint32_t equal_bits = equal_map[tid];
+  // Above in the low half, equal in the high half.
+  const uint32_t counts =
+      static_cast<uint32_t>(__popc(above_bits)) +
+      (static_cast<uint32_t>(__popc(equal_bits)) << 16);
+  uint32_t totals = 0;
+  const uint32_t before = BlockExclusiveScan(counts, warp_sums, &totals);
+  // The keys at the threshold fill what those above it leave, lowest blocks
+  // first.
+  const int32_t remaining = target - static_cast<int32_t>(totals & 0xFFFFu);
+  const int32_t equal_before = static_cast<int32_t>(before >> 16);
+  int32_t offset =
+      static_cast<int32_t>(before & 0xFFFFu) + min(equal_before, remaining);
+  int32_t equal_left = max(remaining - equal_before, 0);
+  uint32_t bits = above_bits | equal_bits;
+  while (bits != 0) {
+    const int bit = __ffs(static_cast<int>(bits)) - 1;
+    bits &= bits - 1;
+    if (((above_bits >> bit) & 1u) != 0 || equal_left-- > 0) {
+      topk[offset++] = tid * 32 + bit;
+    }
+  }
+  for (int32_t i = target + tid; i < p.block_topk; i += kSelectThreads) {
+    topk[i] = -1;
+  }
+}
+
+// Slots of a group of the one-row step (QsaRowScoreKernel) for rows of
+// max_blocks blocks, or 0 when the step does not take that path: more
+// blocks than its groups hold, or a shape its score kernel does not copy in
+// 16-byte pieces.
+template <typename State>
+int32_t GroupSlots(const LiteRtNvidiaQsaIndexerParams& p) {
+  if (p.rows != 1 || p.index_heads > kRowScoreHeads ||
+      p.index_dim > kRowScoreDim ||
+      (p.index_dim * sizeof(State)) % 16 != 0 ||
+      p.max_blocks > kGroups * kMaxGroupSlots) {
+    return 0;
+  }
+  int32_t slots = 4;
+  while (slots * kGroups < p.max_blocks) slots *= 2;
+  return slots;
+}
+
+// The groups' keys and slot records of the one-row step, 256-byte aligned.
+size_t GroupBytes(int32_t slots) {
+  return static_cast<size_t>(kGroups) * slots * sizeof(uint32_t) +
+         (static_cast<size_t>(kGroups) * GroupOrderStride(slots) + 255) / 256 *
+             256;
+}
+
+// Whether rows of max_blocks blocks select with QsaSelectRowKernel: the
+// longest that its 32 keys a thread hold (at 128k tokens a verify of 4 or 8
+// rows takes 44-45 us against 49-52 with the two-stage selection, a
+// 1,024-row chunk 1.9 ms against 2.4; at 64k a verify of 8 rows 34 us
+// against 33). Shorter rows stay with the selection in registers, whose
+// small CTAs run many rows a multiprocessor.
+constexpr int kRowSelectKeys = 32;
+bool SelectsByRow(const LiteRtNvidiaQsaIndexerParams& p) {
+  return p.max_blocks > kRowSelectKeys * kSelectThreads / 2 &&
+         p.max_blocks <= kRowSelectKeys * kSelectThreads;
+}
+
 // Threads of the register selection: enough warps for runs of at most
 // `keys` blocks.
 int32_t SelectThreads(int32_t count, int32_t keys) {
@@ -1114,6 +1870,11 @@ void LaunchSelect(const LiteRtNvidiaQsaIndexerParams& p, int32_t row0,
                   int32_t rows, const int32_t* start_pos,
                   const int32_t* bounds, const float* scores, int32_t* list,
                   int32_t* topk, cudaStream_t stream) {
+  if (SelectsByRow(p)) {
+    QsaSelectRowKernel<kRowSelectKeys><<<rows, kSelectThreads, 0, stream>>>(
+        p, row0, start_pos, bounds, scores, topk);
+    return;
+  }
   const int32_t chunks = SelectChunks(p);
   if (chunks > 0) {
     QsaSelectInRegistersKernel<kStageKeys, false>
@@ -1174,6 +1935,20 @@ cudaError_t Launch(const LiteRtNvidiaQsaIndexerParams& p, const void* q,
                    const float* norm_weight, const float* cos, const float* sin,
                    const int32_t* start_pos, const void* mask, int32_t* topk,
                    float* scores, int32_t* list, cudaStream_t stream) {
+  if (const int32_t slots = GroupSlots<State>(p); slots != 0) {
+    // One row: the update and the groups' sorted keys, then the selection
+    // from them.
+    uint32_t* keys = reinterpret_cast<uint32_t*>(scores);
+    uint8_t* order = reinterpret_cast<uint8_t*>(keys + kGroups * slots);
+    const int32_t rounds = kGroups * slots / kRowScoreRows;
+    QsaRowScoreKernel<State>
+        <<<std::min(kRowScoreCtas, rounds), kBlock, 0, stream>>>(
+            p, slots, q, k_new, ring, pool, norm_weight, cos, sin, start_pos,
+            mask, keys, order);
+    QsaSelectGroupsKernel<<<1, kSelectThreads, 0, stream>>>(p, slots, keys,
+                                                            order, topk);
+    return cudaPeekAtLastError();
+  }
   const int32_t candidates = std::max(
       1, std::min(p.max_blocks, p.rows / kLiteRtNvidiaQsaBlockTokens + 2));
   QsaPoolUpdateKernel<State><<<candidates, kBlock, 0, stream>>>(
@@ -1252,9 +2027,20 @@ extern "C" bool LiteRtNvidiaQsaIndexerSupports(
 extern "C" size_t LiteRtNvidiaQsaIndexerWorkspaceBytes(
     const LiteRtNvidiaQsaIndexerParams* params) {
   if (!LiteRtNvidiaQsaIndexerSupports(params)) return 0;
-  return ScoreBytes(*params, ChunkRows(*params)) +
-         static_cast<size_t>(ChunkRows(*params)) *
-             SelectCandidates(*params) * sizeof(int32_t);
+  // Enough for a step of fewer rows too (a caller may size the workspace
+  // for its longest step): a single row keeps its groups' keys instead of
+  // scores.
+  LiteRtNvidiaQsaIndexerParams one_row = *params;
+  one_row.rows = 1;
+  const int32_t slots = params->state_type == kLiteRtNvidiaQsaFloat16
+                            ? GroupSlots<__half>(one_row)
+                            : GroupSlots<float>(one_row);
+  const size_t group_bytes = slots != 0 ? GroupBytes(slots) : 0;
+  if (params->rows == 1 && slots != 0) return group_bytes;
+  return std::max(group_bytes,
+                  ScoreBytes(*params, ChunkRows(*params)) +
+                      static_cast<size_t>(ChunkRows(*params)) *
+                          SelectCandidates(*params) * sizeof(int32_t));
 }
 
 extern "C" cudaError_t LiteRtNvidiaLaunchQsaIndexerUpdate(

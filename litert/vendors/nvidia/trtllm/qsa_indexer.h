@@ -98,7 +98,8 @@ struct LiteRtNvidiaQsaIndexerParams {
 extern "C" bool LiteRtNvidiaQsaIndexerSupports(
     const LiteRtNvidiaQsaIndexerParams* params);
 
-// The scratch the launch needs: the scores of a chunk of rows.
+// The scratch the launch needs: the scores of a chunk of rows, or for a step
+// of one row the sorted keys of its groups of blocks.
 extern "C" size_t LiteRtNvidiaQsaIndexerWorkspaceBytes(
     const LiteRtNvidiaQsaIndexerParams* params);
 

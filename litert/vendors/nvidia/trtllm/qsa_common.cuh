@@ -131,6 +131,44 @@ __device__ __forceinline__ float BlockReduceMax(float value, float* scratch) {
   return total;
 }
 
+// Copies of 16 or 4 bytes from global to shared memory that the thread does
+// not wait for (compute capability 8.0; both addresses aligned to the size).
+// A warp waits for each global load it issues that misses its cache, so what
+// a CTA reads in bulk it copies: a group's copies are there after the wait
+// for it.
+__device__ __forceinline__ void CopyAsync16(void* shared_pointer,
+                                            const void* global_pointer) {
+  const uint32_t address =
+      static_cast<uint32_t>(__cvta_generic_to_shared(shared_pointer));
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+               :
+               : "r"(address), "l"(global_pointer)
+               : "memory");
+}
+
+__device__ __forceinline__ void CopyAsync4(void* shared_pointer,
+                                           const void* global_pointer) {
+  const uint32_t address =
+      static_cast<uint32_t>(__cvta_generic_to_shared(shared_pointer));
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n"
+               :
+               : "r"(address), "l"(global_pointer)
+               : "memory");
+}
+
+__device__ __forceinline__ void CommitAsync() {
+  asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+// Waits for every group of copies, or for all but the most recent one.
+__device__ __forceinline__ void WaitAsync() {
+  asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+}
+
+__device__ __forceinline__ void WaitAsyncButOne() {
+  asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+}
+
 }  // namespace litert::nvidia::qsa
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_QSA_COMMON_CUH_
