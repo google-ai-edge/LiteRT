@@ -249,6 +249,16 @@ their concurrent decode and MTP verify steps as batched launches, each answer th
 `EVAL_ORDER_FROM` / `--order-from` takes the problems longest first by an earlier run's lengths,
 so that several engines do not end on one long answer.
 
+LiteRT-LM of 2026-11-20 or later (d7ed592) sets LiteRT's compiler plugin directory only when it
+is asked to (`--litert_compiler_lib_dir`); without it the model is not compiled for the backend
+and runs on the CPU, with no error (E2B decodes at 15-20 tokens/s, the 26B near 1). The CLI
+runners (`bench.sh`, `windows/bench.tool`, `eval/lcb/run.sh`, `teacher_forced.sh`, nvguard) pass
+the flag when the CLI binary knows it, so both older and newer CLIs work (`nb_cli_lib_args` in
+`env.sh`). LiteRT-LM's C API has no setter for that directory at 097bd757, so the one-process
+runner, which goes through the C API, cannot reach the backend with such a LiteRT-LM until it
+has one: `engine_runner.tool` calls `litert_lm_engine_settings_set_litert_compiler_lib_dir` when
+the library exports it.
+
 The Windows path needs, and does not have yet: (1) LiteRT-LM's C API library built as a DLL with
 MSVC (at LiteRT-LM 42531a01 `c/engine.cc` puts an `#if` inside `LITERT_LM_C_ASSIGN_OR_RETURN`'s
 arguments, which MSVC rejects; a 12-line fix hoists the `ScopedFile` into a variable first, not

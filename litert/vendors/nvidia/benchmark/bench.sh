@@ -132,8 +132,8 @@ selected=()
 if [[ $mtp == false && ( $profile == 12b || $profile == 26b || $prefill == 128 ) ]]; then
   selected=("--selected_signatures=prefill_$prefill,decode")
 fi
-base_args=("--model_path=$model" "--prefill_batch_sizes=$prefill" "--litert_dispatch_lib_dir=$NB_RUNTIME_LIBS"
-  --min_log_severity=0)
+mapfile -t lib_args < <(nb_cli_lib_args)
+base_args=("--model_path=$model" "--prefill_batch_sizes=$prefill" "${lib_args[@]}" --min_log_severity=0)
 benchmark_args() {  # ITERATIONS
   local args=(--benchmark=true "--num_iterations=$1" "--max_output_tokens=$output")
   if [[ -n $prompt_file ]]; then

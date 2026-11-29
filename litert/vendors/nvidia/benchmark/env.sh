@@ -69,6 +69,18 @@ nb_resolve_paths() {
   export LITERT_BENCH_ROOT=$NB_ROOT
 }
 
+# nb_cli_lib_args: the CLI arguments that name the directory of the NVIDIA libraries, one a line. A
+# LiteRT-LM of 2026-11-20 or later sets LiteRT's compiler plugin directory only from
+# --litert_compiler_lib_dir; without it the model is not compiled for the backend and runs on the CPU,
+# with no error. An older CLI takes the dispatch directory for both and rejects the flag, so the flag
+# is passed when the CLI binary knows it.
+nb_cli_lib_args() {
+  echo "--litert_dispatch_lib_dir=$NB_RUNTIME_LIBS"
+  if grep -q -a -F litert_compiler_lib_dir "$NB_RUNTIME_LIBS/$NB_CLI"; then
+    echo "--litert_compiler_lib_dir=$NB_RUNTIME_LIBS"
+  fi
+}
+
 # nb_model_file NAME -> the litertlm path of a profile name (e2b, e4b, 12b, 26b), or NAME itself
 # when it is a file.
 nb_model_file() {

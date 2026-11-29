@@ -110,6 +110,24 @@ printf 'NB_RT=%s\nNB_LM=%s\nNB_ROOT=%s\nNB_RUNTIME_LIBS=%s\nNB_MODELS=%s\nBUILD_
         self.runtime_libs.join(&self.cli_name)
     }
 
+    /// The CLI arguments that name the directory of the NVIDIA libraries
+    /// (env.sh's nb_cli_lib_args). A LiteRT-LM of 2026-11-20 or later sets
+    /// LiteRT's compiler plugin directory only from
+    /// --litert_compiler_lib_dir; without it the model runs on the CPU, with
+    /// no error. An older CLI takes the dispatch directory for both and
+    /// rejects the flag, so the flag is passed when the CLI binary knows it.
+    pub fn lib_dir_args(&self) -> Vec<String> {
+        let dir = self.runtime_libs.display();
+        let mut args = vec![format!("--litert_dispatch_lib_dir={dir}")];
+        let flag = b"litert_compiler_lib_dir";
+        let known = std::fs::read(self.cli())
+            .is_ok_and(|bytes| bytes.windows(flag.len()).any(|window| window == flag));
+        if known {
+            args.push(format!("--litert_compiler_lib_dir={dir}"));
+        }
+        args
+    }
+
     pub fn built(&self) -> bool {
         self.cli().is_file() && self.runtime_libs.join(&self.dispatch_lib).is_file()
     }

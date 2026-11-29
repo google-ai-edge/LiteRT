@@ -125,7 +125,7 @@ def main():
   if not args.mtp and (spec.get('plain_selected_signatures') or prefill == 128):
     selected = [f'--selected_signatures=prefill_{prefill},decode']
   base = [str(cli), f'--model_path={model}', f'--prefill_batch_sizes={prefill}',
-          f"--litert_dispatch_lib_dir={config['runtime_dir']}", '--min_log_severity=0']
+          *common.library_dir_args(config), '--min_log_severity=0']
 
   def benchmark_args(n):
     out = ['--benchmark=true', f'--num_iterations={n}', f'--max_output_tokens={output}']

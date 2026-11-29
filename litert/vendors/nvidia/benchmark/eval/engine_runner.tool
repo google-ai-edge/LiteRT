@@ -158,6 +158,11 @@ class Engine:
       call('litert_lm_engine_settings_enable_benchmark')
       call('litert_lm_engine_settings_set_single_threaded_execution', True)
       call('litert_lm_engine_settings_set_litert_dispatch_lib_dir', spec['dispatch_lib_dir'])
+      # A LiteRT-LM of 2026-11-20 or later compiles the model for the backend only when the
+      # compiler plugin directory is set as well; its C API gets the setter separately.
+      compiler_dir = 'litert_lm_engine_settings_set_litert_compiler_lib_dir'
+      if hasattr(lib, compiler_dir):
+        call(compiler_dir, spec['dispatch_lib_dir'])
       call('litert_lm_engine_settings_set_cache_dir', spec['cache_dir'])
       call('litert_lm_engine_settings_set_max_num_tokens', int(spec['max_num_tokens']))
       signatures = spec.get('selected_signatures')
