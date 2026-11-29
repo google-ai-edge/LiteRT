@@ -21,6 +21,8 @@ limitations under the License.
 //    "tfl_wrapped_jax_random_normal" with tfl.CustomOp("RandomUniform") and
 //     tfl.CustomOp("RandomStandardNormal"), respectively.
 
+#include <cstdint>
+#include <memory>
 #include <string>
 
 #include "llvm/ADT/ArrayRef.h"
@@ -49,8 +51,7 @@ limitations under the License.
 #include "mlir/Transforms/DialectConversion.h"  // from @llvm-project
 #include "stablehlo/dialect/StablehloOps.h"  // from @stablehlo
 #include "tflite/converter/ir/tfl_ops.h"
-#include "tensorflow/compiler/mlir/tensorflow/ir/tf_dialect.h"
-#include "tensorflow/compiler/mlir/tensorflow/ir/tf_ops.h"
+#include "tflite/converter/transforms/tfl_passes.h"
 
 namespace mlir {
 namespace TFL {
