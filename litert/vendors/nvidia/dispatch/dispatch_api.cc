@@ -21,6 +21,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -3237,6 +3238,7 @@ class SlotEngine {
         }
       }
     }
+    bool rebound = false;
     for (int s = 0; s < slots_; ++s) {
       for (size_t i = 0; i < per_slot; ++i) {
         const size_t at = s * per_slot + i;
@@ -3249,8 +3251,10 @@ class SlotEngine {
                        "Batched decode engine: a tensor address");
         }
         bound_[at] = address;
+        rebound = true;
       }
     }
+    rebinds_ += rebound ? 1 : 0;
     if (!aux_streams_.empty() && !aux_streams_set_) {
       context_->setAuxStreams(aux_streams_.data(),
                               static_cast<int32_t>(aux_streams_.size()));
@@ -3302,12 +3306,16 @@ class SlotEngine {
 
   int slots() const { return slots_; }
   uint64_t launches() const { return launches_; }
+  // The launches that bound an address anew (the first one included): each
+  // costs a capture of the engine's CUDA graph.
+  uint64_t rebinds() const { return rebinds_; }
 
  private:
   SlotEngine() = default;
 
   int slots_ = 0;
   uint64_t launches_ = 0;
+  uint64_t rebinds_ = 0;
   // The tensors' names and the addresses bound to them, slot by slot.
   std::vector<std::string> names_;
   std::vector<void*> bound_;
@@ -3410,11 +3418,36 @@ class DecodeSlotGroup {
                  "on average from the first step's arrival to the launch",
                  static_cast<unsigned long long>(waits_), wait_ms_ / waits_);
     }
+    if (SlotEngine::Profiled() && profile_steps_ > 0) {
+      std::string sizes;
+      for (size_t n = 1; n < profile_batches_.size(); ++n) {
+        if (profile_batches_[n] == 0) continue;
+        char text[96];
+        std::snprintf(text, sizeof(text), " %zu: %llu (waited %.3f ms)", n,
+                      static_cast<unsigned long long>(profile_batches_[n]),
+                      profile_wait_ms_[n] / profile_batches_[n]);
+        sizes += text;
+      }
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA dispatch slots profile: %s group of %s: %llu steps, "
+                 "%llu alone by the measurement, %llu alone while the batched "
+                 "engines loaded, %llu measurements started; launches by "
+                 "steps gathered:%s",
+                 decode_ ? "decode" : "verify", artifact_.c_str(),
+                 static_cast<unsigned long long>(profile_steps_),
+                 static_cast<unsigned long long>(profile_alone_measured_),
+                 static_cast<unsigned long long>(profile_alone_loading_),
+                 static_cast<unsigned long long>(profile_measurements_),
+                 sizes.c_str());
+    }
     for (auto& [slots, engine] : engines_) {
       if (engine) {
         LITERT_LOG(LITERT_INFO,
-                   "NVIDIA dispatch: %llu batched decode steps of %d slots",
-                   static_cast<unsigned long long>(engine->launches()), slots);
+                   "NVIDIA dispatch: %llu batched %s steps of %d slots, %llu "
+                   "of them with new addresses",
+                   static_cast<unsigned long long>(engine->launches()),
+                   decode_ ? "decode" : "verify", slots,
+                   static_cast<unsigned long long>(engine->rebinds()));
       }
     }
   }
@@ -3436,7 +3469,11 @@ class DecodeSlotGroup {
                      : gap;
     }
     last_seen_[arrival.participant] = now;
-    if (!Batching(now)) return false;
+    ++profile_steps_;
+    if (!Batching(now)) {
+      ++profile_alone_measured_;
+      return false;
+    }
     pending_.push_back(&arrival);
     if (pending_.size() == 1) first_arrival_ = now;
     cv_.notify_all();
@@ -3451,20 +3488,25 @@ class DecodeSlotGroup {
     }
     if (arrival.outcome != 0) return arrival.outcome == 1;
     // This step runs the batch of the steps that arrived.
-    if (SlotEngine::Profiled()) {
-      wait_ms_ += std::chrono::duration<double, std::milli>(Clock::now() -
-                                                            first_arrival_)
-                      .count();
-      ++waits_;
-    }
     std::vector<Arrival*> batch;
     batch.swap(pending_);
+    if (SlotEngine::Profiled()) {
+      const double waited = std::chrono::duration<double, std::milli>(
+                                Clock::now() - first_arrival_)
+                                .count();
+      wait_ms_ += waited;
+      ++waits_;
+      const size_t size = std::min(batch.size(), profile_batches_.size() - 1);
+      ++profile_batches_[size];
+      profile_wait_ms_[size] += waited;
+    }
     std::sort(batch.begin(), batch.end(), [](Arrival* a, Arrival* b) {
       return a->participant < b->participant;
     });
     SlotEngine* engine = nullptr;
     if (batch.size() >= 2) engine = EngineFor(static_cast<int>(batch.size()));
     if (engine == nullptr) {
+      if (batch.size() >= 2) profile_alone_loading_ += batch.size();
       for (Arrival* other : batch) other->outcome = 2;
       cv_.notify_all();
       return false;
@@ -3556,6 +3598,7 @@ class DecodeSlotGroup {
     phase_ = phase;
     phase_start_ = now;
     phase_steps_ = 0;
+    if (phase == Phase::kMeasureBatched) ++profile_measurements_;
   }
 
   // The contexts that stepped in the last 50 ms: the ones a batch waits for.
@@ -3634,6 +3677,15 @@ class DecodeSlotGroup {
   bool loaded_ = false;  // under mutex_
   double wait_ms_ = 0.0;
   uint64_t waits_ = 0;
+  // LITERT_NVIDIA_DISPATCH_SLOTS_PROFILE: the steps that arrived, the ones
+  // that ran alone and why, the launches by the steps they gathered (one: a
+  // step no other joined in time) with their waits.
+  uint64_t profile_steps_ = 0;
+  uint64_t profile_alone_measured_ = 0;
+  uint64_t profile_alone_loading_ = 0;
+  uint64_t profile_measurements_ = 0;
+  std::array<uint64_t, 9> profile_batches_ = {};
+  std::array<double, 9> profile_wait_ms_ = {};
   bool decode_ = true;
   // Batching(): the measurements.
   Phase phase_ = Phase::kMeasureBatched;
