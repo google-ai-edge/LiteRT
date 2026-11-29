@@ -72,10 +72,13 @@ class CpuAccelerator final
     LiteRtOpaqueOptions opaque_options;
     LITERT_RETURN_IF_ERROR(
         runtime_context->get_opaque_options(options, &opaque_options));
-    const void* cpu_options_data = nullptr;
-    const auto options_data_status = runtime_context->find_opaque_options_data(
-        opaque_options, LrtGetCpuOptionsIdentifier(),
-        const_cast<void**>(&cpu_options_data));
+    void* cpu_options_data = nullptr;
+    const auto options_data_status = litert::internal::FindCpuOptionsData(
+        [&](const char* identifier, void** payload_data) {
+          return runtime_context->find_opaque_options_data(
+              opaque_options, identifier, payload_data);
+        },
+        &cpu_options_data);
 
     LiteRtCpuOptionsT parsed_options;
     switch (options_data_status) {

@@ -469,10 +469,23 @@ Expected<void> LiteRtCompiledModelT::InitializeRuntime(
       (hardware_accelerators & kLiteRtHwAcceleratorCpu)) {
     auto opaque_options = litert::OpaqueOptions::WrapCObject(
         jit_compilation_options->options, litert::OwnHandle::kNo);
-    if (auto cpu_options_data = litert::FindOpaqueData<const char>(
-            opaque_options, LiteRtCpuOptionsT::Identifier());
-        cpu_options_data) {
-      absl::string_view data_str(*cpu_options_data);
+    void* raw_cpu_options_data = nullptr;
+    const LiteRtStatus cpu_options_status =
+        litert::internal::FindCpuOptionsData(
+            [&opaque_options](const char* identifier, void** payload_data) {
+              auto result = litert::FindOpaqueData<const char>(opaque_options,
+                                                               identifier);
+              if (!result) {
+                return static_cast<LiteRtStatus>(result.Error().Status());
+              }
+              *payload_data = const_cast<char*>(*result);
+              return kLiteRtStatusOk;
+            },
+            &raw_cpu_options_data);
+    if (cpu_options_status == kLiteRtStatusOk &&
+        raw_cpu_options_data != nullptr) {
+      absl::string_view data_str(
+          static_cast<const char*>(raw_cpu_options_data));
       if (litert::internal::ParseLiteRtCpuOptions(
               data_str.data(), data_str.size(), &cpu_options) !=
           kLiteRtStatusOk) {
