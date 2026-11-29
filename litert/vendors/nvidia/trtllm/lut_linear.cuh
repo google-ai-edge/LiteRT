@@ -159,6 +159,140 @@ __device__ __forceinline__ void StoreOutput(void* base, int type, size_t index,
   }
 }
 
+// --- GEMM tiles on the tensor cores -----------------------------------------
+//
+// A CTA multiplies kBm activation rows by kBn weight rows, kBk input dims at
+// a time: the activations (FP32 split into BF16 high and low parts, or BF16)
+// and the weights, converted from their codes to exact BF16 values, are
+// staged in shared memory, and 8 warps (2 x 4) each multiply a 32 x 32 block
+// of the output with mma.sync m16n8k16 (A = activations row-major, B =
+// weights, whose row-major [n][k] is B's column-major K x N).
+constexpr int kBm = 64;
+constexpr int kBn = 128;
+constexpr int kBk = 32;
+constexpr int kGemmThreads = 256;
+constexpr int kPad = 8;  // BF16 elements of padding per shared row
+constexpr int kRowStride = kBk + kPad;
+
+__device__ __forceinline__ void Mma(float d[4], const uint32_t a[4],
+                                    const uint32_t b[2]) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+// A CTA's tile: acc (zeroed by the caller) += its kBm activation rows times
+// the weight rows [n0, n0 + kBn) of `w`. Thread x stages tile row x / 4,
+// whose activations start `stage_row_offset` elements into `activation`
+// (negative: a row past the tile's rows, zeros). Thread (g, t) of warp
+// (wm, wn) = (warp / 4, warp % 4) ends with acc[mi][ni][2 h + j] = the
+// output at tile row wm * 32 + mi * 16 + g + 8 h, column n0 + wn * 32 +
+// ni * 8 + 2 t + j. The CTA's tables must be loaded and synchronized; the
+// shared buffers are a_hi [kBm * kRowStride], a_lo (the same with kSplit)
+// and b_s [kBn * kRowStride].
+template <int Bits, bool kSplit>
+__device__ __forceinline__ void GemmTile(
+    const void* __restrict__ activation, int activation_type,
+    const LiteRtNvidiaLutWeights& w, const float* code_lut,
+    const float* scale_lut, __nv_bfloat16* a_hi, __nv_bfloat16* a_lo,
+    __nv_bfloat16* b_s, int64_t stage_row_offset, int n0, int input_size,
+    int output_size, float acc[2][4][4]) {
+  const int warp = threadIdx.x / kWarpSize;
+  const int lane = threadIdx.x % kWarpSize;
+  const int wm = warp / 4;  // 0..1: rows wm * 32
+  const int wn = warp % 4;  // 0..3: cols wn * 32
+  const int g = lane / 4;
+  const int t = lane % 4;
+  const size_t code_row = static_cast<size_t>(input_size) * Bits / 8;
+  const int scale_row = w.block != 0 ? input_size / w.block : 0;
+  for (int k0 = 0; k0 < input_size; k0 += kBk) {
+    // Stage the activations: kBm x kBk, 8 values per thread.
+    {
+      const int r = threadIdx.x / 4;        // 0..63
+      const int kk = (threadIdx.x % 4) * 8;  // 0, 8, 16, 24
+      float x[8];
+      if (stage_row_offset >= 0) {
+        LoadEight(activation, activation_type,
+                  static_cast<size_t>(stage_row_offset) + k0 + kk, x);
+      } else {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) x[j] = 0.0f;
+      }
+#pragma unroll
+      for (int j = 0; j < 8; j += 2) {
+        const __nv_bfloat162 hi = __floats2bfloat162_rn(x[j], x[j + 1]);
+        *reinterpret_cast<__nv_bfloat162*>(&a_hi[r * kRowStride + kk + j]) =
+            hi;
+        if constexpr (kSplit) {
+          const float2 back = __bfloat1622float2(hi);
+          *reinterpret_cast<__nv_bfloat162*>(&a_lo[r * kRowStride + kk + j]) =
+              __floats2bfloat162_rn(x[j] - back.x, x[j + 1] - back.y);
+        }
+      }
+    }
+    // Stage the weights: kBn x kBk, 16 values per thread, decoded exactly.
+    {
+      const int r = threadIdx.x / 2;          // 0..127
+      const int kk = (threadIdx.x % 2) * 16;  // 0, 16
+      const int n = n0 + r;
+      float wv[16];
+      if (n < output_size) {
+        DecodeSixteen<Bits>(w, code_row, scale_row, n, k0 + kk, code_lut,
+                            scale_lut, wv);
+      } else {
+#pragma unroll
+        for (int j = 0; j < 16; ++j) wv[j] = 0.0f;
+      }
+#pragma unroll
+      for (int j = 0; j < 16; j += 2) {
+        *reinterpret_cast<__nv_bfloat162*>(&b_s[r * kRowStride + kk + j]) =
+            __floats2bfloat162_rn(wv[j], wv[j + 1]);
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int ks = 0; ks < kBk; ks += 16) {
+      uint32_t a_frag[2][4];
+      uint32_t a_lo_frag[2][4];
+#pragma unroll
+      for (int mi = 0; mi < 2; ++mi) {
+        const int row = wm * 32 + mi * 16 + g;
+        const __nv_bfloat16* base = &a_hi[row * kRowStride + ks + 2 * t];
+        a_frag[mi][0] = *reinterpret_cast<const uint32_t*>(base);
+        a_frag[mi][1] = *reinterpret_cast<const uint32_t*>(base + 8 * kRowStride);
+        a_frag[mi][2] = *reinterpret_cast<const uint32_t*>(base + 8);
+        a_frag[mi][3] =
+            *reinterpret_cast<const uint32_t*>(base + 8 * kRowStride + 8);
+        if constexpr (kSplit) {
+          const __nv_bfloat16* lo = &a_lo[row * kRowStride + ks + 2 * t];
+          a_lo_frag[mi][0] = *reinterpret_cast<const uint32_t*>(lo);
+          a_lo_frag[mi][1] =
+              *reinterpret_cast<const uint32_t*>(lo + 8 * kRowStride);
+          a_lo_frag[mi][2] = *reinterpret_cast<const uint32_t*>(lo + 8);
+          a_lo_frag[mi][3] =
+              *reinterpret_cast<const uint32_t*>(lo + 8 * kRowStride + 8);
+        }
+      }
+#pragma unroll
+      for (int ni = 0; ni < 4; ++ni) {
+        const int col = wn * 32 + ni * 8 + g;
+        const __nv_bfloat16* base = &b_s[col * kRowStride + ks + 2 * t];
+        uint32_t b_frag[2];
+        b_frag[0] = *reinterpret_cast<const uint32_t*>(base);
+        b_frag[1] = *reinterpret_cast<const uint32_t*>(base + 8);
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+          Mma(acc[mi][ni], a_frag[mi], b_frag);
+          if constexpr (kSplit) Mma(acc[mi][ni], a_lo_frag[mi], b_frag);
+        }
+      }
+    }
+    __syncthreads();
+  }
+}
+
 }  // namespace litert::nvidia::lut
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_LUT_LINEAR_CUH_

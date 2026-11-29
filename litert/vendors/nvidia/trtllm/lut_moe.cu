@@ -26,6 +26,9 @@ namespace litert::nvidia::lut {
 namespace {
 
 constexpr int kGroupRows = 8;   // routed pairs an expert's weight tile serves
+// From this many rows on, the experts run on the tensor cores
+// (LaunchAllGemm).
+constexpr int kGemmMinRows = 8;
 constexpr int kMaxExperts = 1024;
 constexpr int kMaxTopK = 32;
 
@@ -45,8 +48,8 @@ struct Layout {
 
 size_t Align(size_t v) { return (v + 255) & ~size_t{255}; }
 
-int MaxGroups(int pairs, int experts) {
-  return std::min(pairs, experts) + pairs / kGroupRows + 1;
+int MaxGroups(int pairs, int experts, int group_rows = kGroupRows) {
+  return std::min(pairs, experts) + pairs / group_rows + 1;
 }
 
 Layout MakeLayout(const LiteRtNvidiaLutMoeShape& s) {
@@ -67,11 +70,12 @@ Layout MakeLayout(const LiteRtNvidiaLutMoeShape& s) {
 
 // One CTA: the pairs (row r, slot j) = pair r * top_k + j grouped by their
 // expert in increasing pair order, then cut into groups of at most
-// kGroupRows pairs of one expert. Pairs whose expert is out of range are
+// group_rows pairs of one expert. Pairs whose expert is out of range are
 // left out (their partial outputs are zeroed by the combine).
 __global__ void __launch_bounds__(kMaxExperts)
     RouteKernel(const int32_t* __restrict__ top_indices, int pairs,
-                int experts, int max_groups, int32_t* __restrict__ sorted,
+                int experts, int max_groups, int group_rows,
+                int32_t* __restrict__ sorted,
                 int32_t* __restrict__ group_expert,
                 int32_t* __restrict__ group_start,
                 int32_t* __restrict__ group_count,
@@ -93,7 +97,7 @@ __global__ void __launch_bounds__(kMaxExperts)
       offsets[x] = at;
       group_offsets[x] = g;
       at += counts[x];
-      g += (counts[x] + kGroupRows - 1) / kGroupRows;
+      g += (counts[x] + group_rows - 1) / group_rows;
     }
     offsets[experts] = at;
     group_offsets[experts] = min(g, max_groups);
@@ -105,12 +109,12 @@ __global__ void __launch_bounds__(kMaxExperts)
     for (int p = 0; p < pairs; ++p) {
       if (__ldg(top_indices + p) == e) sorted[at++] = p;
     }
-    for (int i = 0; i * kGroupRows < count; ++i) {
+    for (int i = 0; i * group_rows < count; ++i) {
       const int g = group_offsets[e] + i;
       if (g >= max_groups) break;
       group_expert[g] = e;
-      group_start[g] = offsets[e] + i * kGroupRows;
-      group_count[g] = min(kGroupRows, count - i * kGroupRows);
+      group_start[g] = offsets[e] + i * group_rows;
+      group_count[g] = min(group_rows, count - i * group_rows);
     }
   }
 }
@@ -226,6 +230,94 @@ __global__ void __launch_bounds__(Threads)
 }
 #pragma clang diagnostic pop
 
+// The pairs of one group (up to kBm pairs of one expert) times a kBn-channel
+// tile of the expert's projection on the tensor cores (GemmTile): CTA (x, y)
+// computes output channels [kBn x, kBn x + kBn) of group y. A pair's
+// activation row is `act_base` row (kUp ? pair / top_k : pair); its result
+// goes to row `pair` of `out`. kUp: the up projection (activation fn, hidden
+// rows out); otherwise the down projection (times the pair's routing weight,
+// partial rows out). For many rows (a prefill chunk): an expert's weights
+// are decoded once for all its pairs, not once per kGroupRows of them.
+template <int Bits, bool kSplit, bool kUp>
+__global__ void __launch_bounds__(kGemmThreads)
+    ExpertGemmKernel(const void* __restrict__ act_base, int act_type,
+                     LiteRtNvidiaLutMoeWeights w, LutParams tables,
+                     const int32_t* __restrict__ sorted,
+                     const int32_t* __restrict__ group_expert,
+                     const int32_t* __restrict__ group_start,
+                     const int32_t* __restrict__ group_count,
+                     const int32_t* __restrict__ num_groups,
+                     const float* __restrict__ top_weights, int top_k,
+                     float* __restrict__ out, int input_size, int output_size,
+                     int activation_fn) {
+  __shared__ float code_lut[Bits == 4 ? 16 : 256];
+  __shared__ float scale_lut[256];
+  __shared__ __align__(16) __nv_bfloat16 a_hi[kBm * kRowStride];
+  __shared__ __align__(16) __nv_bfloat16 a_lo[kSplit ? kBm * kRowStride : 8];
+  __shared__ __align__(16) __nv_bfloat16 b_s[kBn * kRowStride];
+  __shared__ int32_t pairs[kBm];
+  const int group = blockIdx.y;
+  if (group >= *num_groups) return;
+  const int n0 = blockIdx.x * kBn;
+  if (n0 >= output_size) return;
+  const int expert = group_expert[group];
+  const int start = group_start[group];
+  const int count = min(group_count[group], kBm);
+  LoadTables<Bits>(tables, true, code_lut, scale_lut);
+  for (int r = threadIdx.x; r < kBm; r += blockDim.x) {
+    pairs[r] = r < count ? sorted[start + r] : -1;
+  }
+  __syncthreads();
+  LiteRtNvidiaLutWeights ew;
+  const uint64_t base = static_cast<uint64_t>(expert) * w.expert_stride;
+  ew.codes = (kUp ? w.up_codes : w.down_codes) + base;
+  ew.scales = (kUp ? w.up_scales : w.down_scales) + base;
+  ew.tensor_scale =
+      kUp ? w.up_tensor_scale[expert] : w.down_tensor_scale[expert];
+  ew.code_bits = Bits;
+  ew.block = w.block;
+  const int stage_pair = pairs[threadIdx.x / 4];
+  const int64_t stage_offset =
+      stage_pair < 0
+          ? -1
+          : static_cast<int64_t>(kUp ? stage_pair / top_k : stage_pair) *
+                input_size;
+  float acc[2][4][4] = {};
+  GemmTile<Bits, kSplit>(act_base, act_type, ew, code_lut, scale_lut, a_hi,
+                         a_lo, b_s, stage_offset, n0, input_size, output_size,
+                         acc);
+  const int warp = threadIdx.x / kWarpSize;
+  const int lane = threadIdx.x % kWarpSize;
+  const int wm = warp / 4;
+  const int wn = warp % 4;
+  const int g = lane / 4;
+  const int t = lane % 4;
+#pragma unroll
+  for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int row = wm * 32 + mi * 16 + g + 8 * h;
+        if (row >= count) continue;
+        const int pair = pairs[row];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          const int n = n0 + wn * 32 + ni * 8 + 2 * t + j;
+          if (n >= output_size) continue;
+          float v = acc[mi][ni][2 * h + j] * ew.tensor_scale;
+          if constexpr (kUp) {
+            v = Activate(v, activation_fn);
+          } else {
+            v *= top_weights[pair];
+          }
+          out[static_cast<size_t>(pair) * output_size + n] = v;
+        }
+      }
+    }
+  }
+}
+
 // out[r][n] = sum over j of partial[r * top_k + j][n], j in order, for the
 // pairs whose expert is in range.
 __global__ void CombineKernel(const float* __restrict__ partial,
@@ -272,6 +364,72 @@ cudaError_t LaunchExperts(const void* act, int act_type,
   return cudaGetLastError();
 }
 
+template <int Bits, bool kUp>
+void LaunchExpertGemm(const void* act, int act_type,
+                      const LiteRtNvidiaLutMoeWeights& w,
+                      const LutParams& tables, const Layout& l, uint8_t* ws,
+                      int groups, const float* top_weights, int top_k,
+                      float* out, int input_size, int output_size,
+                      int activation_fn, cudaStream_t stream) {
+  const dim3 grid((output_size + kBn - 1) / kBn, groups);
+  const auto* sorted = reinterpret_cast<const int32_t*>(ws + l.sorted);
+  const auto* ge = reinterpret_cast<const int32_t*>(ws + l.group_expert);
+  const auto* gs = reinterpret_cast<const int32_t*>(ws + l.group_start);
+  const auto* gc = reinterpret_cast<const int32_t*>(ws + l.group_count);
+  const auto* ng = reinterpret_cast<const int32_t*>(ws + l.num_groups);
+  if (act_type == kLiteRtNvidiaLutFloat32) {
+    ExpertGemmKernel<Bits, true, kUp><<<grid, kGemmThreads, 0, stream>>>(
+        act, act_type, w, tables, sorted, ge, gs, gc, ng, top_weights, top_k,
+        out, input_size, output_size, activation_fn);
+  } else {
+    ExpertGemmKernel<Bits, false, kUp><<<grid, kGemmThreads, 0, stream>>>(
+        act, act_type, w, tables, sorted, ge, gs, gc, ng, top_weights, top_k,
+        out, input_size, output_size, activation_fn);
+  }
+}
+
+// LaunchAll on the tensor cores (ExpertGemmKernel), groups of up to kBm
+// pairs.
+template <int Bits>
+cudaError_t LaunchAllGemm(const LiteRtNvidiaLutMoeShape& s,
+                          const LiteRtNvidiaLutMoeWeights& w,
+                          const LutParams& tables, const void* activation,
+                          int activation_type, const int32_t* top_indices,
+                          const float* top_weights, void* output,
+                          int output_type, uint8_t* ws, cudaStream_t stream) {
+  const Layout l = MakeLayout(s);  // sized for kGroupRows: enough groups
+  const int pairs = s.rows * s.top_k;
+  const int groups = MaxGroups(pairs, s.experts, kBm);
+  RouteKernel<<<1, kMaxExperts, 0, stream>>>(
+      top_indices, pairs, s.experts, groups, kBm,
+      reinterpret_cast<int32_t*>(ws + l.sorted),
+      reinterpret_cast<int32_t*>(ws + l.group_expert),
+      reinterpret_cast<int32_t*>(ws + l.group_start),
+      reinterpret_cast<int32_t*>(ws + l.group_count),
+      reinterpret_cast<int32_t*>(ws + l.num_groups));
+  cudaError_t status = cudaGetLastError();
+  if (status != cudaSuccess) return status;
+  float* hidden = reinterpret_cast<float*>(ws + l.hidden);
+  float* partial = reinterpret_cast<float*>(ws + l.partial);
+  LaunchExpertGemm<Bits, true>(activation, activation_type, w, tables, l, ws,
+                               groups, top_weights, s.top_k, hidden,
+                               s.model_dim, s.hidden_dim, s.activation_fn,
+                               stream);
+  status = cudaGetLastError();
+  if (status != cudaSuccess) return status;
+  LaunchExpertGemm<Bits, false>(hidden, kLiteRtNvidiaLutFloat32, w, tables, l,
+                                ws, groups, top_weights, s.top_k, partial,
+                                s.hidden_dim, s.model_dim, s.activation_fn,
+                                stream);
+  status = cudaGetLastError();
+  if (status != cudaSuccess) return status;
+  const dim3 grid((s.model_dim + 255) / 256, s.rows);
+  CombineKernel<<<grid, 256, 0, stream>>>(partial, top_indices, s.top_k,
+                                          s.experts, s.model_dim, output,
+                                          output_type);
+  return cudaGetLastError();
+}
+
 template <int MaxRows, int Bits>
 cudaError_t LaunchAll(const LiteRtNvidiaLutMoeShape& s,
                       const LiteRtNvidiaLutMoeWeights& w,
@@ -283,7 +441,7 @@ cudaError_t LaunchAll(const LiteRtNvidiaLutMoeShape& s,
   const int pairs = s.rows * s.top_k;
   const int groups = MaxGroups(pairs, s.experts);
   RouteKernel<<<1, kMaxExperts, 0, stream>>>(
-      top_indices, pairs, s.experts, groups,
+      top_indices, pairs, s.experts, groups, kGroupRows,
       reinterpret_cast<int32_t*>(ws + l.sorted),
       reinterpret_cast<int32_t*>(ws + l.group_expert),
       reinterpret_cast<int32_t*>(ws + l.group_start),
@@ -348,6 +506,17 @@ extern "C" cudaError_t LiteRtNvidiaLaunchLutMoe(
     params.scale[i] = tables->scale[i];
   }
   auto* ws = static_cast<uint8_t*>(workspace);
+  // Many rows (a prefill chunk): the tensor cores, an expert's weights
+  // decoded once for up to kBm of its pairs.
+  if (s->rows >= kGemmMinRows) {
+    return w->code_bits == 4
+               ? LaunchAllGemm<4>(*s, *w, params, activation, activation_type,
+                                  top_indices, top_weights, output,
+                                  output_type, ws, stream)
+               : LaunchAllGemm<8>(*s, *w, params, activation, activation_type,
+                                  top_indices, top_weights, output,
+                                  output_type, ws, stream);
+  }
   // One row (decode): each expert serves one pair.
   if (s->rows == 1) {
     return w->code_bits == 4
