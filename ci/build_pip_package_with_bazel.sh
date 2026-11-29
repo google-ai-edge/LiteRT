@@ -137,6 +137,17 @@ if [[ "${LITERT_PACKAGE_MODE:-wheel}" == "prebuilts" ]]; then
   # <site-packages>/ai_edge_litert_sdk_intel/vendors/intel_openvino/{compiler,dispatch}/.
   patchelf --set-rpath '$ORIGIN:$ORIGIN/../../../../openvino/libs' "${PREBUILTS_X86_DIR}"/*IntelOpenvino.so
 
+  # The NVIDIA TensorRT-RTX libraries. Bazel downloads the CUDA toolkit and the
+  # TensorRT-RTX SDK that they build against (see third_party/nvidia_sdk).
+  bazel ${BAZEL_STARTUP_OPTIONS} build -c opt --cxxopt=-std=gnu++17 \
+    ${BAZEL_FLAGS} ${CUSTOM_BAZEL_FLAGS} \
+    //litert/vendors/nvidia/compiler:compiler_plugin_so \
+    //litert/vendors/nvidia/dispatch:dispatch_api_so
+  install -m 0755 \
+    bazel-bin/litert/vendors/nvidia/compiler/libLiteRtCompilerPlugin_Nvidia.so \
+    bazel-bin/litert/vendors/nvidia/dispatch/libLiteRtDispatch_Nvidia.so \
+    "${PREBUILTS_X86_DIR}/"
+
   bazel ${BAZEL_STARTUP_OPTIONS} build -c opt --cxxopt=-std=gnu++17 \
     ${BAZEL_FLAGS} --config=cross_compile_linux_arm64 \
     ${CUSTOM_BAZEL_FLAGS} \
@@ -260,6 +271,24 @@ bazel ${BAZEL_STARTUP_OPTIONS} build -c opt \
     //ci/tools/python/vendor_sdk/intel:ai_edge_litert_sdk_intel_sdist
 
 mv bazel-bin/ci/tools/python/vendor_sdk/intel/ai_edge_litert_sdk_intel*.tar.gz dist/
+
+## NVIDIA SDK. A pinned sdist needs LiteRT's NVIDIA libraries for every host it
+## supports, so it is skipped while the pinned archive lacks one of them.
+BUILD_NVIDIA_SDK_SDIST=true
+if [[ -s "${PREBUILTS_PIN_FILE}" ]]; then
+  for entry in {linux_x86_64,windows_x86_64,windows_arm64}/libLiteRt{CompilerPlugin,Dispatch}_Nvidia.so; do
+    grep -q "\"${entry}\"" "${PREBUILTS_PIN_FILE}" || BUILD_NVIDIA_SDK_SDIST=false
+  done
+fi
+if [[ "${BUILD_NVIDIA_SDK_SDIST}" == "true" ]]; then
+  bazel ${BAZEL_STARTUP_OPTIONS} build -c opt \
+    ${BAZEL_FLAGS} ${CUSTOM_BAZEL_FLAGS} "${SDK_PIN_FLAGS[@]}" \
+      //ci/tools/python/vendor_sdk/nvidia:ai_edge_litert_sdk_nvidia_sdist
+
+  mv bazel-bin/ci/tools/python/vendor_sdk/nvidia/ai_edge_litert_sdk_nvidia*.tar.gz dist/
+else
+  echo "Skipping the NVIDIA SDK sdist: the pinned archive lacks LiteRT's NVIDIA libraries."
+fi
 
 fi  # BUILD_SDK_SDISTS
 
