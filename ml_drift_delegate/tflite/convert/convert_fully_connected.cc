@@ -288,10 +288,13 @@ void ConvertFullyConnected(
     const bool configured_quantized =
         weights_ir_tensor->buffer_source.is_shared && weights_are_quantized;
     if (configured_quantized) {
+      // The weights and scale shapes describe the weights tensor ([O, I]), not
+      // the activations. The two differ when the input is flattened or 1-D
+      // (parity with GraphFloat32 and the reduced pointwise conv).
       // Consumes (moves from) `bias`.
       ConfigSharedQuantizedFullyConnected(
           *weights_tensor,
-          ::ml_drift::OHWI(output_shape.c, 1, 1, input_shape.c),
+          ::ml_drift::OHWI(current_shape.b, 1, 1, current_shape.c),
           std::move(bias), fc_op, &context);
     } else {
       // Plain float fully-connected: embed the (possibly empty) const bias.

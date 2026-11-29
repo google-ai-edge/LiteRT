@@ -159,14 +159,16 @@ class IrModelBuilderTest : public ::testing::Test {
   void BuildFullyConnectedInterpreter(
       TfLiteType weights_type = kTfLiteFloat32,
       std::vector<uint8_t> weights_data =
-          std::vector<uint8_t>(8 * 4 * sizeof(float), 0)) {
+          std::vector<uint8_t>(8 * 4 * sizeof(float), 0),
+      const std::vector<int>& input_shape = {1, 1, 1, 4},
+      const std::vector<int>& weights_shape = {8, 4}) {
     model_ = std::make_unique<SingleOpInterpreterBuilder>(
         kTfLiteBuiltinFullyConnected);
-    model_->AddInput(kTfLiteFloat32, {1, 1, 1, 4});
+    model_->AddInput(kTfLiteFloat32, input_shape);
     // AddConstInput stores a pointer to the data rather than copying it, so the
     // buffers must outlive the interpreter. Hold them in fixture members.
     weights_data_ = std::move(weights_data);
-    model_->AddConstInput(weights_type, {8, 4}, weights_data_);
+    model_->AddConstInput(weights_type, weights_shape, weights_data_);
     bias_data_.assign(8 * sizeof(float), 0);
     model_->AddConstInput(kTfLiteFloat32, {8}, bias_data_);
     model_->AddOutput(kTfLiteFloat32, {1, 8});
@@ -523,6 +525,39 @@ TEST_F(IrModelBuilderTest, ConfiguresSharedQuantizedFullyConnected) {
     }
   }
   EXPECT_TRUE(weights_kept_quantized);
+}
+
+TEST_F(IrModelBuilderTest,
+       SharedQuantizedFullyConnectedShapesComeFromWeightsTensor) {
+  constexpr int kWeightsIndex = 1;
+  constexpr int kGlobalId = 17;
+  // FULLY_CONNECTED flattens the [1, 2, 2, 4] input into 16 features, so the
+  // input channel count (4) differs from the input dimension of the [8, 16]
+  // weights. The weights and scale shapes must follow the weights tensor
+  // (parity with GraphFloat32).
+  BuildFullyConnectedInterpreter(kTfLiteInt8, std::vector<uint8_t>(8 * 16, 0),
+                                 /*input_shape=*/{1, 2, 2, 4},
+                                 /*weights_shape=*/{8, 16});
+  test_data_.internal_buffer_map[kWeightsIndex] = kGlobalId;
+
+  ASSERT_EQ(interpreter_->ModifyGraphWithDelegate(&delegate_), kTfLiteOk);
+  EXPECT_TRUE(test_data_.status.ok());
+
+  const ::ml_drift::ir::IrOp* fc_op = nullptr;
+  for (const auto& op : test_data_.ir_model.ops()) {
+    if (op->name == ToString(::ml_drift::OperationType::kFullyConnectedInt8)) {
+      fc_op = op.get();
+    }
+  }
+  ASSERT_NE(fc_op, nullptr);
+
+  const auto& fc_attr =
+      std::any_cast<const ::ml_drift::FullyConnectedInt8Attributes&>(
+          fc_op->attr);
+  EXPECT_EQ(fc_attr.weights.shape.o, 8);
+  EXPECT_EQ(fc_attr.weights.shape.i, 16);
+  EXPECT_EQ(fc_attr.scale.shape.o, 8);
+  EXPECT_EQ(fc_attr.scale.shape.i, 1);
 }
 
 TEST_F(IrModelBuilderTest, ConfiguresSharedQuantizedEmbeddingLookup) {
