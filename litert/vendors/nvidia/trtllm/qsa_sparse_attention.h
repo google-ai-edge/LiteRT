@@ -52,12 +52,14 @@ inline constexpr int32_t kLiteRtNvidiaQsaMaskRows = 2;
 // over its mask row; at most 64 blocks beyond the selected ones are taken
 // per row: causal and sliding-window masks have one or two), one attends
 // over them split into chunks, and with more than one chunk a third combines
-// them. Several rows over FP16 caches
-// holding values as rows run on tensor cores: tiles of up to 16 rows (with
-// the row model, consecutive rows of one slot, each slot's rows consecutive)
-// walk the union of their blocks, each key and value loaded once for all of
-// them, with the queries and the probabilities in FP16 and FP32
-// accumulation; other steps on CUDA cores in FP32. The result does not
+// them. Several rows over FP16 caches holding values as rows (verify,
+// prefill chunks) run on tensor cores: one launch writes each row's blocks
+// as bitmaps (the only pass over its mask row, a slice of the row per CTA),
+// and tiles of up to 16 rows and 64 query vectors (with the row model,
+// consecutive rows of one slot, each slot's rows consecutive) walk the union
+// of their blocks in one pass, each key and value read once for all of
+// them, with the queries and the weights in FP16, FP32 accumulation and an
+// online softmax; other steps on CUDA cores in FP32. The result does not
 // depend on the device.
 struct LiteRtNvidiaQsaAttentionParams {
   int32_t rows;

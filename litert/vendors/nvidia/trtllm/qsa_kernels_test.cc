@@ -1256,6 +1256,61 @@ TEST(QsaAttentionTest, ModelShapesMatchTheReference) {
   }
 }
 
+// Several rows over FP16 caches (verify, prefill chunks) run in tiles of
+// rows on tensor cores, in one pass over the union of their blocks: one
+// tile and several with a short last one, 1 to 12 query heads per KV head,
+// rows that select different blocks, caches of more than one slice of the
+// rows' bitmaps (16,384 keys) and past a multiple of 4 and of 16, masks that
+// leave blocks partly seen all over each row (other blocks for each row),
+// and not-a-number in the keys and values no row sees.
+TEST(QsaAttentionTest, SeveralRowsTilesSlicesAndPartlySeenBlocks) {
+  int seed = 500;
+  for (int dim : {64, 128, 256}) {
+    for (int rows : {2, 9, 23, 40}) {
+      for (int holes : {0, 3}) {
+        ++seed;
+        ref::AttentionShape shape;
+        shape.rows = rows;
+        shape.kv_heads = std::vector<int>{1, 2, 4}[seed % 3];
+        shape.q_heads = shape.kv_heads * std::vector<int>{1, 6, 12}[seed % 3];
+        shape.head_dim = dim;
+        shape.cache_len = std::vector<int>{20480, 20483, 17000}[seed % 3];
+        shape.block_topk = std::vector<int>{8, 64, 300}[seed % 3];
+        shape.scale = 1.0f / std::sqrt(static_cast<float>(dim));
+        AttentionCase c = MakeAttentionCase(shape, seed);
+        c.q_type = (seed % 3 == 0)   ? kLiteRtNvidiaQsaFloat32
+                   : (seed % 3 == 1) ? kLiteRtNvidiaQsaFloat16
+                                     : kLiteRtNvidiaQsaBFloat16;
+        c.cache_type = kLiteRtNvidiaQsaFloat16;
+        c.bool_mask = seed % 4 < 2;
+        const int pos0 = shape.cache_len - rows - seed % 7;
+        c.mask.Causal(pos0, rows, seed % 5 == 0 ? 3001 : 0);
+        if (holes != 0) {
+          for (int r = 0; r < rows; ++r) {
+            for (int b = 3 + r; 4 * b + 2 < pos0 + r; b += 97 * holes) {
+              c.mask.Set(r, 4 * b + 2, false);
+            }
+          }
+        }
+        for (int kv = 0; kv < shape.kv_heads; ++kv) {
+          for (int t = pos0 + rows; t < shape.cache_len; ++t) {
+            for (int d = 0; d < dim; ++d) {
+              const size_t at =
+                  (static_cast<size_t>(kv) * shape.cache_len + t) * dim + d;
+              c.k[at] = NAN;
+              c.v[at] = NAN;
+            }
+          }
+        }
+        SelectRandomBlocks(c, pos0, seed);
+        CheckAttention(c, "dim " + std::to_string(dim) + " rows " +
+                              std::to_string(rows) + " holes " +
+                              std::to_string(holes));
+      }
+    }
+  }
+}
+
 // The row model: a linear chain gives what the mask gives; a tree's rows see
 // their ancestors' keys at their scratch indices; two slots in one buffer.
 // The row model on the CUDA-core path (FP32 caches) and on the tensor-core
