@@ -4630,6 +4630,7 @@ class TensorRtGraphBuilder {
     }
     LITERT_RETURN_IF_ERROR(AddUnjoinedQuantCacheUpdates());
     LITERT_RETURN_IF_ERROR(MarkOutputs(subgraph, trtllm_head));
+    LITERT_RETURN_IF_ERROR(MarkDebugTensors(subgraph));
     memory_profiler_.Log("graph_lowered");
 
     LITERT_RETURN_IF_ERROR(AddWeightHolders());
@@ -5330,6 +5331,73 @@ class TensorRtGraphBuilder {
       }
       tensor_map_[input.Get()] = value;
       input_names_.push_back(name);
+    }
+    return {};
+  }
+
+  // LITERT_NVIDIA_TENSORRT_DEBUG_TENSORS lists LiteRT tensors, each by its
+  // name or the end of it, separated by '|'. Each one the lowering mapped to
+  // an internal TensorRT tensor becomes an extra engine output
+  // "litert_debug_<entry>" ("_<match>" appended when an entry matches more
+  // than one), which the dispatch binds and writes out
+  // (LITERT_NVIDIA_DISPATCH_DEBUG_TENSORS_DIR). TensorRT-RTX takes
+  // markDebug but never calls a debug listener, hence outputs. For comparing
+  // a lowering with a reference: an output is not fused away, so such an
+  // engine is not the production one.
+  Expected<void> MarkDebugTensors(const Subgraph& subgraph) {
+    const char* value = std::getenv("LITERT_NVIDIA_TENSORRT_DEBUG_TENSORS");
+    if (value == nullptr || value[0] == '\0') {
+      return {};
+    }
+    std::vector<std::string> entries;
+    const std::string list = value;
+    for (size_t start = 0; start <= list.size();) {
+      const size_t bar = std::min(list.find('|', start), list.size());
+      if (bar > start) {
+        entries.push_back(list.substr(start, bar - start));
+      }
+      start = bar + 1;
+    }
+    for (size_t e = 0; e < entries.size(); ++e) {
+      const std::string& entry = entries[e];
+      std::vector<std::pair<std::string, nvinfer1::ITensor*>> found;
+      for (const auto& op : subgraph.Ops()) {
+        for (const auto& output : op.Outputs()) {
+          const absl::string_view name = output.Name();
+          if (name.size() < entry.size() ||
+              name.substr(name.size() - entry.size()) != entry) {
+            continue;
+          }
+          auto it = tensor_map_.find(output.Get());
+          if (it == tensor_map_.end() || it->second == nullptr ||
+              it->second->isNetworkInput() || it->second->isNetworkOutput()) {
+            LITERT_LOG(LITERT_WARNING,
+                       "NVIDIA TensorRT-RTX debug tensor %zu (%s): tensor %u "
+                       "has no internal TensorRT tensor",
+                       e, entry.c_str(), output.TensorIndex());
+            continue;
+          }
+          found.emplace_back(std::string(name), it->second);
+        }
+      }
+      for (size_t k = 0; k < found.size(); ++k) {
+        std::string debug_name = "litert_debug_" + std::to_string(e);
+        if (found.size() > 1) {
+          debug_name += "_" + std::to_string(k);
+        }
+        nvinfer1::ITensor* tensor = found[k].second;
+        tensor->setName(KeepName(debug_name));
+        network_->markOutput(*tensor);
+        LITERT_LOG(LITERT_INFO,
+                   "NVIDIA TensorRT-RTX debug output %s: %s (type %d)",
+                   debug_name.c_str(), found[k].first.c_str(),
+                   static_cast<int>(tensor->getType()));
+      }
+      if (found.empty()) {
+        LITERT_LOG(LITERT_WARNING,
+                   "NVIDIA TensorRT-RTX debug tensor %zu (%s) matched nothing",
+                   e, entry.c_str());
+      }
     }
     return {};
   }

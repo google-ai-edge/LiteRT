@@ -4772,6 +4772,9 @@ class LiteRtDispatchInvocationContextT {
         DumpDeviceBufferToFile("output", i, record->device_ptr, record->size);
       }
     }
+    if (!debug_outputs_.empty()) {
+      WriteDebugOutputs();
+    }
     if (DumpOutputsSpec() != nullptr) {
       // The KV caches are state: LiteRT-LM attaches one buffer as the cache
       // input and the cache output of a step (in place, whether or not the
@@ -5175,6 +5178,11 @@ class LiteRtDispatchInvocationContextT {
       LITERT_LOG(LITERT_INFO, "NVIDIA layer profiling enabled for %s",
                  bytecode_.function_name.c_str());
     }
+    if (const char* debug_dir =
+            std::getenv("LITERT_NVIDIA_DISPATCH_DEBUG_TENSORS_DIR");
+        debug_dir != nullptr && debug_dir[0] != '\0') {
+      LITERT_RETURN_IF_ERROR(BindDebugOutputs(debug_dir));
+    }
     LITERT_RETURN_IF_ERROR(InitializeExternalHead());
     if (SlotGroupCandidate() && !bytecode_.step_feed.has_value()) {
       // An MTP verify's batched engines load while the process's engines
@@ -5233,6 +5241,99 @@ class LiteRtDispatchInvocationContextT {
                "to %d slots",
                bytecode_.function_name.c_str(), DispatchSlots());
     return {};
+  }
+
+  // LITERT_NVIDIA_DISPATCH_DEBUG_TENSORS_DIR=<dir>: the extra outputs of an
+  // engine built with LITERT_NVIDIA_TENSORRT_DEBUG_TENSORS
+  // ("litert_debug_<entry>[_<match>]"), each bound to a buffer of its own and
+  // written after every invocation as <dir>/<function>/step<N>/<name>.raw
+  // and <name>.txt (TensorRT data type, dimensions).
+  Expected<void> BindDebugOutputs(const char* dir) {
+    debug_dir_ =
+        JoinPath(dir, SanitizeCacheComponent(bytecode_.function_name));
+    for (int e = 0; e < 256; ++e) {
+      for (int k = -1; k < 16; ++k) {
+        std::string name = "litert_debug_" + std::to_string(e);
+        if (k >= 0) {
+          name += "_" + std::to_string(k);
+        }
+        if (engine_->getTensorIOMode(name.c_str()) !=
+            nvinfer1::TensorIOMode::kOUTPUT) {
+          continue;
+        }
+        const nvinfer1::Dims dims = engine_->getTensorShape(name.c_str());
+        const nvinfer1::DataType type =
+            engine_->getTensorDataType(name.c_str());
+        size_t count = 1;
+        std::string shape;
+        for (int i = 0; i < dims.nbDims; ++i) {
+          count *= static_cast<size_t>(std::max<int64_t>(dims.d[i], 0));
+          shape += (i > 0 ? "," : "") + std::to_string(dims.d[i]);
+        }
+        size_t element_bytes = 4;
+        switch (type) {
+          case nvinfer1::DataType::kHALF:
+          case nvinfer1::DataType::kBF16:
+            element_bytes = 2;
+            break;
+          case nvinfer1::DataType::kINT8:
+          case nvinfer1::DataType::kUINT8:
+          case nvinfer1::DataType::kBOOL:
+          case nvinfer1::DataType::kFP8:
+            element_bytes = 1;
+            break;
+          case nvinfer1::DataType::kINT64:
+            element_bytes = 8;
+            break;
+          default:
+            break;
+        }
+        DebugOutput output;
+        output.name = name;
+        output.bytes = count * element_bytes;
+        output.meta = "type=" + std::to_string(static_cast<int>(type)) +
+                      " shape=" + shape + "\n";
+        void* device = nullptr;
+        LITERT_RETURN_IF_ERROR(CudaOk(
+            cudaMalloc(&device, std::max<size_t>(output.bytes, 1)),
+            "debug output buffer"));
+        output.device = std::shared_ptr<void>(device, cudaFree);
+        if (!execution_context_->setTensorAddress(name.c_str(), device)) {
+          return Error(kLiteRtStatusErrorRuntimeFailure,
+                       "Could not bind debug output " + name);
+        }
+        debug_outputs_.push_back(std::move(output));
+      }
+    }
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA dispatch %s writes its %zu debug outputs to %s",
+               bytecode_.function_name.c_str(), debug_outputs_.size(),
+               debug_dir_.c_str());
+    return {};
+  }
+
+  void WriteDebugOutputs() {
+    ++debug_step_;
+    const std::string step_dir =
+        JoinPath(debug_dir_, "step" + std::to_string(debug_step_));
+    std::error_code directory_error;
+    std::filesystem::create_directories(step_dir, directory_error);
+    cudaStreamSynchronize(stream_);
+    for (const auto& output : debug_outputs_) {
+      std::vector<unsigned char> host(output.bytes);
+      if (cudaMemcpy(host.data(), output.device.get(), host.size(),
+                     cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void)cudaGetLastError();
+        continue;
+      }
+      const std::string base = JoinPath(step_dir, output.name);
+      if (!WriteBinaryFile(base + ".raw", host.data(), host.size()) ||
+          !WriteBinaryFile(base + ".txt", output.meta.data(),
+                           output.meta.size())) {
+        LITERT_LOG(LITERT_WARNING, "NVIDIA dispatch could not write %s",
+                   base.c_str());
+      }
+    }
   }
 
   // Outputs of in-place KV cache updates alias a network input; the engine
@@ -8851,6 +8952,17 @@ class LiteRtDispatchInvocationContextT {
   TrtPtr<nvinfer1::IRuntimeConfig> runtime_config_;
   TrtPtr<nvinfer1::IExecutionContext> execution_context_;
   std::unique_ptr<litert::nvidia::TensorRtLayerProfiler> layer_profiler_;
+  // The engine's debug outputs (BindDebugOutputs), where they go, and this
+  // context's invocation count for their step directories.
+  struct DebugOutput {
+    std::string name;
+    std::shared_ptr<void> device;
+    size_t bytes = 0;
+    std::string meta;
+  };
+  std::vector<DebugOutput> debug_outputs_;
+  std::string debug_dir_;
+  int debug_step_ = 0;
   litert::nvidia::DispatchInvocationProfiler invocation_profiler_;
   cudaStream_t stream_ = nullptr;
   std::vector<cudaStream_t> aux_streams_;
