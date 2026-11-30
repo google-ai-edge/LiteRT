@@ -3,10 +3,16 @@
 
 #include "litert/vendors/qualcomm/core/context_config_builder.h"
 
+#include <cerrno>
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <utility>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#endif
 
 #include <gtest/gtest.h>
 #include "QnnContext.h"  // from @qairt
@@ -161,6 +167,47 @@ TEST_P(HtpInitAccelerationConfigTest, SetsEnabledFlag) {
 
 INSTANTIATE_TEST_SUITE_P(EnabledAndDisabled, HtpInitAccelerationConfigTest,
                          ::testing::Bool());
+
+#if !defined(_WIN32)
+TEST(ContextConfigBuilderTest, HtpConcurrentDeserializationPatchConfig) {
+  const std::filesystem::path patch_path =
+      std::filesystem::path(::testing::TempDir()) / "qnn_partition_0.patch";
+  std::filesystem::remove(patch_path);
+  int patch_fd = -1;
+  {
+    HtpConcurrentDeserializationPatchConfig patch_config(patch_path.string());
+    ASSERT_TRUE(patch_config.IsOpen());
+    EXPECT_TRUE(std::filesystem::exists(patch_path));
+
+    ContextConfigsBuilder builder;
+    builder.Emplace<HtpConcurrentDeserializationPatchConfig>(
+        std::move(patch_config));
+    const auto configs = std::move(builder).Build();
+
+    const auto span = configs.NullTerminatedConfigs();
+    ASSERT_EQ(span.size(), 2);
+    EXPECT_EQ(span[1], nullptr);
+    EXPECT_EQ(span[0]->option, QNN_CONTEXT_CONFIG_OPTION_CUSTOM);
+    const auto* htp = AsHtpConfig(span[0]);
+    ASSERT_NE(htp, nullptr);
+    EXPECT_EQ(htp->option,
+              QNN_HTP_CONTEXT_CONFIG_OPTION_CONCURRENT_DESERIALIZATION_PATCH);
+    patch_fd = htp->concurrentDeserializationPatchFd;
+    EXPECT_NE(fcntl(patch_fd, F_GETFD), -1);
+  }
+  EXPECT_EQ(fcntl(patch_fd, F_GETFD), -1);
+  EXPECT_EQ(errno, EBADF);
+}
+
+TEST(ContextConfigBuilderTest,
+     HtpConcurrentDeserializationPatchConfigOpenFailure) {
+  const std::filesystem::path patch_path =
+      std::filesystem::path(::testing::TempDir()) / "missing_dir" /
+      "qnn_partition_0.patch";
+  HtpConcurrentDeserializationPatchConfig patch_config(patch_path.string());
+  EXPECT_FALSE(patch_config.IsOpen());
+}
+#endif
 
 // Many entries make the builder's vector grow and the entries move. The
 // pointers handed to QNN must still reference the final storage.

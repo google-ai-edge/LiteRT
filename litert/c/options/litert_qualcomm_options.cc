@@ -119,6 +119,7 @@ struct LrtQualcommOptionsT {
   std::optional<std::uint32_t> vtcm_size;
   std::optional<std::uint32_t> htp_device_id;
   std::optional<bool> htp_context_init_acceleration;
+  std::optional<std::string> htp_concurrent_deserialization_patch_dir;
   std::optional<std::uint32_t> num_hvx_threads;
   std::optional<std::uint32_t> htp_file_read_memory_budget_mb;
   std::optional<LrtQualcommOptionsOptimizationLevel> optimization_level;
@@ -300,6 +301,9 @@ LiteRtStatus LrtCreateQualcommOptionsFromToml(const char* toml_payload,
           if (!v) return litert::ToLiteRtStatus(v.Error().StatusCC());
           status = LrtQualcommOptionsSetHtpContextInitAcceleration(
               parsed_options, *v);
+        } else if (key == "htp_concurrent_deserialization_patch_dir") {
+          status = LrtQualcommOptionsSetHtpConcurrentDeserializationPatchDir(
+              parsed_options, std::string(value).c_str());
         } else if (key == "num_hvx_threads") {
           auto v = litert::internal::ParseTomlInt(value);
           if (!v) return litert::ToLiteRtStatus(v.Error().StatusCC());
@@ -536,6 +540,11 @@ LiteRtStatus LrtGetOpaqueQualcommOptionsData(LrtQualcommOptions options,
     LITERT_RETURN_IF_ERROR(
         encoder.EncodeBool("htp_context_init_acceleration",
                            *options->htp_context_init_acceleration));
+  }
+  if (options->htp_concurrent_deserialization_patch_dir.has_value()) {
+    LITERT_RETURN_IF_ERROR(encoder.EncodeString(
+        "htp_concurrent_deserialization_patch_dir",
+        *options->htp_concurrent_deserialization_patch_dir));
   }
   if (options->num_hvx_threads.has_value()) {
     LITERT_RETURN_IF_ERROR(
@@ -1434,6 +1443,26 @@ LiteRtStatus LrtQualcommOptionsGetHtpContextInitAcceleration(
   }
   *htp_context_init_acceleration =
       options->htp_context_init_acceleration.value_or(false);
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtQualcommOptionsSetHtpConcurrentDeserializationPatchDir(
+    LrtQualcommOptions options, const char* patch_dir) {
+  if (options == nullptr || patch_dir == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  options->htp_concurrent_deserialization_patch_dir = patch_dir;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtQualcommOptionsGetHtpConcurrentDeserializationPatchDir(
+    LrtQualcommOptions options, const char** patch_dir) {
+  if (options == nullptr || patch_dir == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  *patch_dir = options->htp_concurrent_deserialization_patch_dir.has_value()
+                   ? options->htp_concurrent_deserialization_patch_dir->c_str()
+                   : "";
   return kLiteRtStatusOk;
 }
 

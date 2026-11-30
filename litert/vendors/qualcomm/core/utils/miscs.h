@@ -71,6 +71,10 @@ std::vector<std::int8_t> UnpackInt4Data(const void* src, size_t src_bytes);
 
 bool CreateDirectoryRecursive(const std::filesystem::path& dir_name);
 
+// Returns a CRC32C of `data` that only reads 64 evenly spaced 4 KB chunks plus
+// the size, so it stays cheap for large context binaries.
+std::uint32_t HashContextBinary(absl::Span<const std::uint8_t> data);
+
 #if !defined(_WIN32)
 struct DlCloser {
   void operator()(void* handle) const;

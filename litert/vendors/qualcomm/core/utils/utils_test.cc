@@ -168,6 +168,34 @@ TEST(MiscTests, IsTestLpaiBackendTest) {
   EXPECT_TRUE(qnn::IsTestLpaiBackend());
 }
 
+TEST(MiscTests, HashContextBinaryOfSmallData) {
+  // Standard CRC32C check value of "123456789".
+  constexpr std::array<std::uint8_t, 9> kData = {'1', '2', '3', '4', '5',
+                                                 '6', '7', '8', '9'};
+  EXPECT_EQ(HashContextBinary(kData), 0xE3069283u);
+  EXPECT_EQ(HashContextBinary({}), 0u);
+}
+
+TEST(MiscTests, HashContextBinaryOfLargeData) {
+  std::vector<std::uint8_t> data(8 * 1024 * 1024);
+  for (size_t i = 0; i < data.size(); ++i) {
+    data[i] = static_cast<std::uint8_t>(i * 31);
+  }
+  const std::uint32_t crc = HashContextBinary(data);
+  EXPECT_EQ(HashContextBinary(data), crc);
+
+  // The first and last bytes are always sampled.
+  data.front() ^= 1;
+  EXPECT_NE(HashContextBinary(data), crc);
+  data.front() ^= 1;
+  data.back() ^= 1;
+  EXPECT_NE(HashContextBinary(data), crc);
+  data.back() ^= 1;
+
+  data.push_back(0);
+  EXPECT_NE(HashContextBinary(data), crc);
+}
+
 TEST(MiscTests, UnpackInt2Data) {
   // Single byte: 0xE4 (binary: 11 10 01 00), LSB-first unpacking.
   // bits 0-1: 00 -> 0

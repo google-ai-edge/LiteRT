@@ -349,6 +349,13 @@ TEST(QnnOptionTest, HtpContextInitAcceleration) {
   EXPECT_TRUE(options.GetHtpContextInitAcceleration());
 }
 
+TEST(QnnOptionTest, HtpConcurrentDeserializationPatchDir) {
+  Options options;
+  EXPECT_TRUE(options.GetHtpConcurrentDeserializationPatchDir().empty());
+  options.SetHtpConcurrentDeserializationPatchDir("context.patch");
+  EXPECT_EQ(options.GetHtpConcurrentDeserializationPatchDir(), "context.patch");
+}
+
 TEST(QnnOptionTest, SetHvxThread) {
   Options options;
   options.SetNumHvxThreads(4);
@@ -466,6 +473,7 @@ TEST(QnnOptionTest, Default) {
   EXPECT_EQ(options.GetVtcmSize(), 0);
   EXPECT_EQ(options.GetHtpDeviceId(), 0);
   EXPECT_FALSE(options.GetHtpContextInitAcceleration());
+  EXPECT_TRUE(options.GetHtpConcurrentDeserializationPatchDir().empty());
   EXPECT_EQ(options.GetNumHvxThreads(), 0);
   EXPECT_EQ(options.GetHtpFileReadMemoryBudgetMB(), 0);
   EXPECT_EQ(options.GetOptimizationLevel(),

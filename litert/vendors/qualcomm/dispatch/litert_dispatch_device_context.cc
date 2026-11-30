@@ -17,6 +17,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <utility>
@@ -46,6 +47,7 @@
 #include "litert/vendors/qualcomm/core/backends/qnn_backend.h"
 #include "litert/vendors/qualcomm/core/common.h"
 #include "litert/vendors/qualcomm/core/context_config_builder.h"
+#include "litert/vendors/qualcomm/core/utils/miscs.h"
 #include "litert/vendors/qualcomm/qnn_manager.h"
 
 using litert::Expected;
@@ -54,8 +56,29 @@ using litert::qnn::QnnManager;
 
 namespace {
 
+Expected<std::string> ConcurrentDeserializationPatchPath(
+    const ::qnn::Options& options, const ::qnn::SdkVersion& sdk_version,
+    absl::Span<const uint8_t> bytecode, absl::string_view graph_name) {
+  const absl::string_view patch_dir =
+      options.GetHtpConcurrentDeserializationPatchDir();
+  if (patch_dir.empty()) {
+    return std::string();
+  }
+  if (!options.GetHtpContextInitAcceleration()) {
+    return Unexpected(kLiteRtStatusErrorInvalidArgument,
+                      "qualcomm_htp_concurrent_deserialization_patch_dir "
+                      "requires qualcomm_htp_context_init_acceleration=true");
+  }
+  return (std::filesystem::path(std::string(patch_dir)) /
+          absl::StrFormat("qairt_%d.%d.%d_%08x_%s.patch", sdk_version.major,
+                          sdk_version.minor, sdk_version.patch,
+                          ::qnn::HashContextBinary(bytecode), graph_name))
+      .string();
+}
+
 ::qnn::ContextConfigs BuildDispatchContextConfigs(
-    const ::qnn::Options& options, std::vector<std::string> enable_graphs) {
+    const ::qnn::Options& options, std::vector<std::string> enable_graphs,
+    absl::string_view patch_path) {
   ::qnn::ContextConfigsBuilder builder;
   if (!enable_graphs.empty()) {
     builder.Emplace<::qnn::EnableGraphsConfig>(std::move(enable_graphs));
@@ -73,6 +96,13 @@ namespace {
   }
   if (options.GetHtpContextInitAcceleration()) {
     builder.Emplace<::qnn::HtpInitAccelerationConfig>(true);
+  }
+  if (!patch_path.empty()) {
+    ::qnn::HtpConcurrentDeserializationPatchConfig patch_config(patch_path);
+    if (patch_config.IsOpen()) {
+      builder.Emplace<::qnn::HtpConcurrentDeserializationPatchConfig>(
+          std::move(patch_config));
+    }
   }
   return std::move(builder).Build();
 }
@@ -315,6 +345,11 @@ LiteRtDispatchDeviceContextT::GetOrCreateContext(
 
   const auto bytecode =
       absl::MakeSpan(static_cast<const uint8_t*>(bytecode_ptr), bytecode_size);
+  LITERT_ASSIGN_OR_RETURN(
+      const std::string patch_path,
+      ConcurrentDeserializationPatchPath(qnn_manager_.GetOptions(),
+                                         qnn_manager_.GetSdkVersion(), bytecode,
+                                         required_graph));
   if (!graphs_to_enable.empty() &&
       graphs_to_enable.size() < available_graph_count) {
     LITERT_LOG(LITERT_INFO,
@@ -324,7 +359,7 @@ LiteRtDispatchDeviceContextT::GetOrCreateContext(
                available_graph_count,
                absl::StrJoin(graphs_to_enable, ", ").c_str());
     const auto context_configs = BuildDispatchContextConfigs(
-        qnn_manager_.GetOptions(), graphs_to_enable);
+        qnn_manager_.GetOptions(), graphs_to_enable, patch_path);
     if (auto handle = qnn_manager_.CreateContextHandle(
             qnn_backend_,
             context_configs.NullTerminatedConfigs(), bytecode, profile_handle);
@@ -343,7 +378,7 @@ LiteRtDispatchDeviceContextT::GetOrCreateContext(
   LITERT_LOG(LITERT_INFO, "Creating new QNN context for bytecode %p (size %zu)",
              bytecode_ptr, bytecode_size);
   const auto context_configs = BuildDispatchContextConfigs(
-      qnn_manager_.GetOptions(), /*enable_graphs=*/{});
+      qnn_manager_.GetOptions(), /*enable_graphs=*/{}, patch_path);
   LITERT_ASSIGN_OR_RETURN(
       auto handle,
       qnn_manager_.CreateContextHandle(

@@ -15,10 +15,13 @@
 #include <system_error>
 #include <vector>
 
-#include "litert/vendors/qualcomm/core/utils/log.h"
 #include "QnnCommon.h"  // from @qairt
 #include "QnnInterface.h"  // from @qairt
 #include "QnnTypes.h"  // from @qairt
+#include "absl/crc/crc32c.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
+#include "litert/vendors/qualcomm/core/utils/log.h"
 namespace qnn {
 namespace {
 static constexpr int kRequiredNumProviders{1};
@@ -48,6 +51,31 @@ void ConvertDataFromInt8ToInt2(const std::vector<std::int8_t>& src,
     std::int8_t byte = num1 | (num2 << 2) | (num3 << 4) | (num4 << 6);
     dst.emplace_back(byte);
   }
+}
+
+std::uint32_t HashContextBinary(absl::Span<const std::uint8_t> data) {
+  constexpr size_t kChunkSize = 4096;
+  constexpr size_t kNumChunks = 64;
+  const auto bytes = [&data](size_t offset, size_t size) {
+    return absl::string_view(
+        reinterpret_cast<const char*>(data.data()) + offset, size);
+  };
+  if (data.size() <= kChunkSize * kNumChunks) {
+    return static_cast<std::uint32_t>(
+        absl::ComputeCrc32c(bytes(0, data.size())));
+  }
+  absl::crc32c_t crc{0};
+  const size_t last_offset = data.size() - kChunkSize;
+  const size_t stride = last_offset / (kNumChunks - 1);
+  for (size_t i = 0; i + 1 < kNumChunks; ++i) {
+    crc = absl::ExtendCrc32c(crc, bytes(i * stride, kChunkSize));
+  }
+  crc = absl::ExtendCrc32c(crc, bytes(last_offset, kChunkSize));
+  const std::uint64_t size = data.size();
+  crc = absl::ExtendCrc32c(
+      crc,
+      absl::string_view(reinterpret_cast<const char*>(&size), sizeof(size)));
+  return static_cast<std::uint32_t>(crc);
 }
 
 bool CreateDirectoryRecursive(const std::filesystem::path& dir_name) {
