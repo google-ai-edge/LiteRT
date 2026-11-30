@@ -25,6 +25,7 @@
 #include "testing/base/public/gmock.h"
 #include "testing/base/public/gunit.h"
 #include "flatbuffers/flexbuffers.h"  // from @flatbuffers
+#include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/ir_model.h"  // from @ml_drift
 #include "ml_drift_delegate/delegate/composite/ir/add_values_to_cache_parser.h"
 #include "ml_drift_delegate/delegate/composite/ir/qsa_indexer_update_parser.h"
@@ -43,7 +44,25 @@ namespace litert::ml_drift::ir {
 namespace {
 
 using ::testing::Eq;
+using ::testing::FloatEq;
+using ::testing::Optional;
 using ::testing::SizeIs;
+
+void SetQuantizationScale(TfLiteTensor* tensor, float scale) {
+  ASSERT_EQ(tensor->quantization.type, kTfLiteAffineQuantization);
+  auto* quantization =
+      static_cast<TfLiteAffineQuantization*>(tensor->quantization.params);
+  ASSERT_EQ(quantization->scale->size, 1);
+  quantization->scale->data[0] = scale;
+}
+
+void SetQuantizationZeroPoint(TfLiteTensor* tensor, int32_t zero_point) {
+  ASSERT_EQ(tensor->quantization.type, kTfLiteAffineQuantization);
+  auto* quantization =
+      static_cast<TfLiteAffineQuantization*>(tensor->quantization.params);
+  ASSERT_EQ(quantization->zero_point->size, 1);
+  quantization->zero_point->data[0] = zero_point;
+}
 
 std::vector<uint8_t> MakeConstFloatBytes(int count, float val = 1.0f) {
   std::vector<float> vals(count, val);
@@ -486,6 +505,351 @@ TEST_F(ConvertQsaCompositesTest, RejectsNullOutputTensorDims) {
   ASSERT_EQ(status, kTfLiteOk);
   const ::ml_drift::ir::IrModel* ir_model = GetIrModel(delegate_);
   EXPECT_TRUE(ir_model == nullptr || ir_model->ops().empty());
+}
+
+TEST_F(ConvertQsaCompositesTest,
+       SparseSdpaTransposedAcceptsSymmetricInt8KvCachePartitionInputs) {
+  SingleOpInterpreterBuilder builder(kTfLiteBuiltinStablehloComposite);
+  builder.AddInput(kTfLiteFloat32, {1, 4, 1, 16});
+  builder.AddInput(kTfLiteInt8, {1, 2, 32, 16});
+  builder.AddInput(kTfLiteInt8, {1, 2, 16, 32});
+  builder.AddInput(kTfLiteInt32, {1, 1, 2});
+  builder.AddInput(kTfLiteBool, {1, 1, 1, 32});
+  builder.AddOutput(kTfLiteFloat32, {1, 1, 4, 16});
+  builder.SetParameters(CreateSparseSdpaTransposedParams(4, 2));
+
+  auto interpreter = builder.Build();
+  ASSERT_NE(interpreter, nullptr);
+  SetQuantizationScale(interpreter->tensor(1), 0.05f);
+  SetQuantizationScale(interpreter->tensor(2), 0.025f);
+  ASSERT_EQ(interpreter->ModifyGraphWithDelegate(delegate_), kTfLiteOk);
+
+  const ::ml_drift::ir::IrModel* ir_model = GetIrModel(delegate_);
+  ASSERT_TRUE(ir_model);
+  ASSERT_THAT(ir_model->ops(), SizeIs(1));
+  const auto& op = ir_model->ops()[0];
+  EXPECT_THAT(op->name, Eq("sparse_sdpa_transposed"));
+  ASSERT_THAT(op->inputs, SizeIs(5));
+  for (int input_idx : {1, 2}) {
+    const ::ml_drift::ir::IrTensor* cache =
+        ir_model->tensor(op->inputs[input_idx]);
+    ASSERT_NE(cache, nullptr);
+    EXPECT_EQ(cache->desc.GetDataType(), ::ml_drift::DataType::kUint8);
+    EXPECT_FALSE(cache->quant_params.has_value());
+  }
+  const auto* attr =
+      std::any_cast<::litert::ml_drift::SparseSdpaTransposedAttributes>(
+          &op->attr);
+  ASSERT_NE(attr, nullptr);
+  EXPECT_TRUE(attr->from_cache_update);
+  EXPECT_EQ(attr->kv_cache_dtype, ::ml_drift::DataType::kInt8);
+  EXPECT_THAT(attr->scale_k, Optional(FloatEq(0.05f)));
+  EXPECT_THAT(attr->scale_v, Optional(FloatEq(0.025f)));
+}
+
+TEST_F(ConvertQsaCompositesTest,
+       SparseSdpaTransposedInt8KvCacheFedByCacheUpdate) {
+  auto interpreter = std::make_unique<::tflite::Interpreter>();
+  const int H_q = 4, H_kv = 2, S = 1, D = 16, cache_len = 32, block_topk = 2;
+  int base_idx = 0;
+  ASSERT_EQ(interpreter->AddTensors(9, &base_idx), kTfLiteOk);
+  TfLiteQuantizationParams no_quant{};
+  TfLiteQuantizationParams quant_k{.scale = 0.04f, .zero_point = 0};
+  TfLiteQuantizationParams quant_v{.scale = 0.08f, .zero_point = 0};
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                0, kTfLiteFloat32, "k_up", {1, H_kv, S, D}, no_quant),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                1, kTfLiteFloat32, "v_up", {1, H_kv, S, D}, no_quant),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(2, kTfLiteInt32, "params",
+                                                      {1, 1, 1, 4}, no_quant),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                3, kTfLiteInt8, "kc", {1, H_kv, cache_len, D}, quant_k),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                4, kTfLiteInt8, "vc", {1, H_kv, D, cache_len}, quant_v),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                5, kTfLiteFloat32, "q", {1, H_q, S, D}, no_quant),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                6, kTfLiteInt32, "topk", {1, S, block_topk}, no_quant),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                7, kTfLiteBool, "mask", {1, 1, S, cache_len}, no_quant),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                8, kTfLiteFloat32, "out", {1, S, H_q, D}, no_quant),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetInputs({0, 1, 2, 5, 6, 7}), kTfLiteOk);
+  ASSERT_EQ(interpreter->SetOutputs({8}), kTfLiteOk);
+
+  TfLiteRegistration reg{};
+  reg.builtin_code = kTfLiteBuiltinStablehloComposite;
+  reg.version = 1;
+  reg.invoke = [](TfLiteContext*, TfLiteNode*) { return kTfLiteOk; };
+  int node0 = -1, node1 = -1;
+  ASSERT_EQ(interpreter->AddNodeWithParameters(
+                {0, 1, 2}, {3, 4}, nullptr, 0,
+                CreateCacheUpdateParams(H_kv, cache_len, D), &reg, &node0),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->AddNodeWithParameters(
+                {5, 3, 4, 6, 7}, {8}, nullptr, 0,
+                CreateSparseSdpaTransposedParams(4, block_topk), &reg, &node1),
+            kTfLiteOk);
+
+  ASSERT_EQ(interpreter->ModifyGraphWithDelegate(delegate_), kTfLiteOk);
+  const ::ml_drift::ir::IrModel* ir_model = GetIrModel(delegate_);
+  ASSERT_TRUE(ir_model);
+  ASSERT_THAT(ir_model->ops(), SizeIs(2));
+  const auto& sdpa_op = ir_model->ops()[1];
+  EXPECT_THAT(sdpa_op->name, Eq("sparse_sdpa_transposed"));
+  for (int input_idx : {1, 2}) {
+    const ::ml_drift::ir::IrTensor* cache =
+        ir_model->tensor(sdpa_op->inputs[input_idx]);
+    ASSERT_NE(cache, nullptr);
+    EXPECT_EQ(cache->desc.GetDataType(), ::ml_drift::DataType::kUint8);
+    EXPECT_FALSE(cache->quant_params.has_value());
+  }
+  const auto* attr =
+      std::any_cast<::litert::ml_drift::SparseSdpaTransposedAttributes>(
+          &sdpa_op->attr);
+  ASSERT_NE(attr, nullptr);
+  EXPECT_TRUE(attr->from_cache_update);
+  EXPECT_EQ(attr->kv_cache_dtype, ::ml_drift::DataType::kInt8);
+  EXPECT_THAT(attr->scale_k, Optional(FloatEq(0.04f)));
+  EXPECT_THAT(attr->scale_v, Optional(FloatEq(0.08f)));
+}
+
+TEST_F(ConvertQsaCompositesTest,
+       SparseSdpaTransposedRejectsMismatchedKvCacheTypes) {
+  SingleOpInterpreterBuilder builder(kTfLiteBuiltinStablehloComposite);
+  builder.AddInput(kTfLiteFloat32, {1, 4, 1, 16});
+  builder.AddInput(kTfLiteInt8, {1, 2, 32, 16});
+  builder.AddInput(kTfLiteFloat32, {1, 2, 16, 32});
+  builder.AddInput(kTfLiteInt32, {1, 1, 2});
+  builder.AddInput(kTfLiteBool, {1, 1, 1, 32});
+  builder.AddOutput(kTfLiteFloat32, {1, 1, 4, 16});
+  builder.SetParameters(CreateSparseSdpaTransposedParams(4, 2));
+  ExpectRejected(builder.Build());
+}
+
+TEST_F(ConvertQsaCompositesTest,
+       SparseSdpaTransposedRejectsNonZeroZeroPointInt8KvCache) {
+  SingleOpInterpreterBuilder builder(kTfLiteBuiltinStablehloComposite);
+  builder.AddInput(kTfLiteFloat32, {1, 4, 1, 16});
+  builder.AddInput(kTfLiteInt8, {1, 2, 32, 16});
+  builder.AddInput(kTfLiteInt8, {1, 2, 16, 32});
+  builder.AddInput(kTfLiteInt32, {1, 1, 2});
+  builder.AddInput(kTfLiteBool, {1, 1, 1, 32});
+  builder.AddOutput(kTfLiteFloat32, {1, 1, 4, 16});
+  builder.SetParameters(CreateSparseSdpaTransposedParams(4, 2));
+
+  auto interpreter = builder.Build();
+  ASSERT_NE(interpreter, nullptr);
+  SetQuantizationScale(interpreter->tensor(1), 0.05f);
+  SetQuantizationScale(interpreter->tensor(2), 0.05f);
+  SetQuantizationZeroPoint(interpreter->tensor(1), 1);
+  ExpectRejected(std::move(interpreter));
+}
+
+TEST_F(ConvertQsaCompositesTest,
+       SparseSdpaTransposedRejectsNonPositiveScaleInt8KvCache) {
+  SingleOpInterpreterBuilder builder(kTfLiteBuiltinStablehloComposite);
+  builder.AddInput(kTfLiteFloat32, {1, 4, 1, 16});
+  builder.AddInput(kTfLiteInt8, {1, 2, 32, 16});
+  builder.AddInput(kTfLiteInt8, {1, 2, 16, 32});
+  builder.AddInput(kTfLiteInt32, {1, 1, 2});
+  builder.AddInput(kTfLiteBool, {1, 1, 1, 32});
+  builder.AddOutput(kTfLiteFloat32, {1, 1, 4, 16});
+  builder.SetParameters(CreateSparseSdpaTransposedParams(4, 2));
+
+  auto interpreter = builder.Build();
+  ASSERT_NE(interpreter, nullptr);
+  SetQuantizationScale(interpreter->tensor(1), 0.0f);
+  SetQuantizationScale(interpreter->tensor(2), 0.05f);
+  ExpectRejected(std::move(interpreter));
+}
+
+TEST_F(ConvertQsaCompositesTest,
+       SparseSdpaTransposedRejectsSharedInt8KvCacheConsumer) {
+  auto interpreter = std::make_unique<::tflite::Interpreter>();
+  const int H_q = 4, H_kv = 2, S = 1, D = 16, cache_len = 32, block_topk = 2;
+  int base_idx = 0;
+  ASSERT_EQ(interpreter->AddTensors(7, &base_idx), kTfLiteOk);
+  TfLiteQuantizationParams no_quant{};
+  TfLiteQuantizationParams quant_k{.scale = 0.05f, .zero_point = 0};
+  TfLiteQuantizationParams quant_v{.scale = 0.025f, .zero_point = 0};
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                0, kTfLiteFloat32, "q", {1, H_q, S, D}, no_quant),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                1, kTfLiteInt8, "kc", {1, H_kv, cache_len, D}, quant_k),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                2, kTfLiteInt8, "vc", {1, H_kv, D, cache_len}, quant_v),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                3, kTfLiteInt32, "topk", {1, S, block_topk}, no_quant),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                4, kTfLiteBool, "mask", {1, 1, S, cache_len}, no_quant),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                5, kTfLiteFloat32, "out", {1, S, H_q, D}, no_quant),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                6, kTfLiteFloat32, "dequant_k", {1, H_kv, cache_len, D},
+                no_quant),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetInputs({0, 1, 2, 3, 4}), kTfLiteOk);
+  ASSERT_EQ(interpreter->SetOutputs({5, 6}), kTfLiteOk);
+
+  TfLiteRegistration comp_reg{};
+  comp_reg.builtin_code = kTfLiteBuiltinStablehloComposite;
+  comp_reg.version = 1;
+  comp_reg.invoke = [](TfLiteContext*, TfLiteNode*) { return kTfLiteOk; };
+  TfLiteRegistration custom_reg{};
+  custom_reg.builtin_code = kTfLiteBuiltinCustom;
+  custom_reg.custom_name = "dummy_consumer";
+  custom_reg.version = 1;
+  custom_reg.invoke = [](TfLiteContext*, TfLiteNode*) { return kTfLiteOk; };
+  int node0 = -1, node1 = -1;
+  ASSERT_EQ(interpreter->AddNodeWithParameters(
+                {0, 1, 2, 3, 4}, {5}, nullptr, 0,
+                CreateSparseSdpaTransposedParams(4, block_topk), &comp_reg,
+                &node0),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->AddNodeWithParameters({1}, {6}, nullptr, 0, nullptr,
+                                               &custom_reg, &node1),
+            kTfLiteOk);
+  ExpectRejected(std::move(interpreter));
+}
+
+TEST_F(ConvertQsaCompositesTest,
+       SparseSdpaTransposedRejectsMismatchedKvCacheProvenance) {
+  auto interpreter = std::make_unique<::tflite::Interpreter>();
+  const int H_q = 4, H_kv = 2, S = 1, D = 16, cache_len = 32, block_topk = 2;
+  int base_idx = 0;
+  ASSERT_EQ(interpreter->AddTensors(10, &base_idx), kTfLiteOk);
+  TfLiteQuantizationParams no_quant{};
+  TfLiteQuantizationParams quant_k{.scale = 0.04f, .zero_point = 0};
+  TfLiteQuantizationParams quant_v{.scale = 0.08f, .zero_point = 0};
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                0, kTfLiteFloat32, "k_up", {1, H_kv, S, D}, no_quant),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                1, kTfLiteFloat32, "v_up", {1, H_kv, S, D}, no_quant),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(2, kTfLiteInt32, "params",
+                                                      {1, 1, 1, 4}, no_quant),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                3, kTfLiteInt8, "kc", {1, H_kv, cache_len, D}, quant_k),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                4, kTfLiteInt8, "vc_unused", {1, H_kv, D, cache_len}, quant_v),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                5, kTfLiteInt8, "vc_ext", {1, H_kv, D, cache_len}, quant_v),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                6, kTfLiteFloat32, "q", {1, H_q, S, D}, no_quant),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                7, kTfLiteInt32, "topk", {1, S, block_topk}, no_quant),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                8, kTfLiteBool, "mask", {1, 1, S, cache_len}, no_quant),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                9, kTfLiteFloat32, "out", {1, S, H_q, D}, no_quant),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetInputs({0, 1, 2, 5, 6, 7, 8}), kTfLiteOk);
+  ASSERT_EQ(interpreter->SetOutputs({4, 9}), kTfLiteOk);
+
+  TfLiteRegistration reg{};
+  reg.builtin_code = kTfLiteBuiltinStablehloComposite;
+  reg.version = 1;
+  reg.invoke = [](TfLiteContext*, TfLiteNode*) { return kTfLiteOk; };
+  int node0 = -1, node1 = -1;
+  ASSERT_EQ(interpreter->AddNodeWithParameters(
+                {0, 1, 2}, {3, 4}, nullptr, 0,
+                CreateCacheUpdateParams(H_kv, cache_len, D), &reg, &node0),
+            kTfLiteOk);
+  // key_cache (3) comes from odml.cache_update, value_cache (5) is graph input.
+  ASSERT_EQ(interpreter->AddNodeWithParameters(
+                {6, 3, 5, 7, 8}, {9}, nullptr, 0,
+                CreateSparseSdpaTransposedParams(4, block_topk), &reg, &node1),
+            kTfLiteOk);
+
+  ASSERT_EQ(interpreter->ModifyGraphWithDelegate(delegate_), kTfLiteOk);
+  const ::ml_drift::ir::IrModel* ir_model = GetIrModel(delegate_);
+  // Only odml.cache_update may delegate; sparse_sdpa_transposed must not.
+  if (ir_model != nullptr) {
+    for (const auto& op : ir_model->ops()) {
+      EXPECT_NE(op->name, "sparse_sdpa_transposed");
+    }
+  }
+}
+
+TEST_F(ConvertQsaCompositesTest,
+       SparseSdpaTransposedRejectsUnsupportedCacheUpdateProducer) {
+  auto interpreter = std::make_unique<::tflite::Interpreter>();
+  const int H_q = 4, H_kv = 2, S = 1, D = 16, cache_len = 32, block_topk = 2;
+  int base_idx = 0;
+  ASSERT_EQ(interpreter->AddTensors(9, &base_idx), kTfLiteOk);
+  TfLiteQuantizationParams no_quant{};
+  TfLiteQuantizationParams quant_k{.scale = 0.04f, .zero_point = 0};
+  TfLiteQuantizationParams quant_v{.scale = 0.08f, .zero_point = 0};
+  // Invalid k_up rank (3D instead of 4D) forces odml.cache_update to fail
+  // IsSupported() and fall back to CPU.
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                0, kTfLiteFloat32, "k_up", {H_kv, S, D}, no_quant),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                1, kTfLiteFloat32, "v_up", {1, H_kv, S, D}, no_quant),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(2, kTfLiteInt32, "params",
+                                                      {1, 1, 1, 4}, no_quant),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                3, kTfLiteInt8, "kc", {1, H_kv, cache_len, D}, quant_k),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                4, kTfLiteInt8, "vc", {1, H_kv, D, cache_len}, quant_v),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                5, kTfLiteFloat32, "q", {1, H_q, S, D}, no_quant),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                6, kTfLiteInt32, "topk", {1, S, block_topk}, no_quant),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                7, kTfLiteBool, "mask", {1, 1, S, cache_len}, no_quant),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                8, kTfLiteFloat32, "out", {1, S, H_q, D}, no_quant),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->SetInputs({0, 1, 2, 5, 6, 7}), kTfLiteOk);
+  ASSERT_EQ(interpreter->SetOutputs({8}), kTfLiteOk);
+
+  TfLiteRegistration reg{};
+  reg.builtin_code = kTfLiteBuiltinStablehloComposite;
+  reg.version = 1;
+  reg.invoke = [](TfLiteContext*, TfLiteNode*) { return kTfLiteOk; };
+  int node0 = -1, node1 = -1;
+  ASSERT_EQ(interpreter->AddNodeWithParameters(
+                {0, 1, 2}, {3, 4}, nullptr, 0,
+                CreateCacheUpdateParams(H_kv, cache_len, D), &reg, &node0),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->AddNodeWithParameters(
+                {5, 3, 4, 6, 7}, {8}, nullptr, 0,
+                CreateSparseSdpaTransposedParams(4, block_topk), &reg, &node1),
+            kTfLiteOk);
+  ExpectRejected(std::move(interpreter));
 }
 
 }  // namespace

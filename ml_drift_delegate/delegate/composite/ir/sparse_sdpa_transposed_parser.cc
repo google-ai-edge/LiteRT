@@ -14,10 +14,12 @@
 
 #include "ml_drift_delegate/delegate/composite/ir/sparse_sdpa_transposed_parser.h"
 
+#include <any>
 #include <utility>
 
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
+#include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/ir_model.h"  // from @ml_drift
 #include "ml_drift_delegate/delegate/composite/add_values_to_cache_parser.h"
 #include "ml_drift_delegate/delegate/composite/sparse_sdpa_transposed_parser.h"
@@ -28,6 +30,16 @@
 
 namespace litert::ml_drift::ir {
 namespace {
+
+void RetagQuantizedCacheTensor(::ml_drift::ir::IrModel& ir_model,
+                               ::ml_drift::ir::IrTensorId tensor_id) {
+  ::ml_drift::ir::IrTensor* tensor = ir_model.GetMutableTensor(tensor_id);
+  if (tensor->desc.GetDataType() == ::ml_drift::DataType::kUint8) {
+    return;
+  }
+  ir_model.ResetQuantParams(tensor_id);
+  tensor->desc.SetDataType(::ml_drift::DataType::kUint8);
+}
 
 absl::Status SparseSdpaTransposedIsSupported(
     const TfLiteContext* context, const TfLiteNode* tflite_node,
@@ -42,6 +54,38 @@ void SparseSdpaTransposedConvert(
     absl::flat_hash_map<int, ::ml_drift::ir::IrTensorId>& tensor_map,
     const IrModelBuilderOptions& /*options*/,
     ::ml_drift::ir::IrModel& ir_model) {
+  const TfLiteTensor& k_tensor = context.tensors[tflite_node.inputs->data[1]];
+  const TfLiteTensor& v_tensor = context.tensors[tflite_node.inputs->data[2]];
+  const ::ml_drift::ir::IrTensorId key_cache_id =
+      tensor_map[tflite_node.inputs->data[1]];
+  const ::ml_drift::ir::IrTensorId value_cache_id =
+      tensor_map[tflite_node.inputs->data[2]];
+
+  ::ml_drift::ir::IrOp* key_producer = ir_model.FindProducer(key_cache_id);
+  const AddValuesToCacheAttributes* k_cache_update_attr = nullptr;
+  if (key_producer != nullptr && key_producer->name == kAddValuesToCacheType) {
+    k_cache_update_attr =
+        &std::any_cast<const AddValuesToCacheAttributes&>(key_producer->attr);
+  }
+  ::ml_drift::ir::IrOp* value_producer = ir_model.FindProducer(value_cache_id);
+  const AddValuesToCacheAttributes* v_cache_update_attr = nullptr;
+  if (value_producer != nullptr &&
+      value_producer->name == kAddValuesToCacheType) {
+    v_cache_update_attr =
+        &std::any_cast<const AddValuesToCacheAttributes&>(value_producer->attr);
+  }
+
+  const bool quant_kv = k_tensor.type == kTfLiteInt8;
+  // Quantized caches entering the GPU partition directly (IsSupported() checked
+  // that they are single-consumer graph inputs or GPU-supported
+  // odml.cache_update outputs).
+  if (quant_kv && key_producer == nullptr) {
+    RetagQuantizedCacheTensor(ir_model, key_cache_id);
+  }
+  if (quant_kv && value_producer == nullptr) {
+    RetagQuantizedCacheTensor(ir_model, value_cache_id);
+  }
+
   ::ml_drift::ir::IrOp* op = ir_model.add_op();
   op->name = kSparseSdpaTransposedType;
 
@@ -53,12 +97,12 @@ void SparseSdpaTransposedConvert(
   ::litert::ml_drift::SparseSdpaTransposedAttributes attr =
       ::litert::ml_drift::ParseSparseSdpaTransposedAttributes(tflite_node)
           .value_or(::litert::ml_drift::SparseSdpaTransposedAttributes{});
-  if (op->inputs.size() > 1) {
-    ::ml_drift::ir::IrOp* key_producer = ir_model.FindProducer(op->inputs[1]);
-    if (key_producer != nullptr &&
-        key_producer->name == kAddValuesToCacheType) {
-      attr.from_cache_update = true;
-    }
+  if (k_cache_update_attr != nullptr && v_cache_update_attr != nullptr) {
+    attr.from_cache_update = true;
+  }
+  if (quant_kv) {
+    ::litert::ml_drift::PopulateSparseSdpaTransposedQuantAttributes(
+        k_tensor, v_tensor, k_cache_update_attr, v_cache_update_attr, attr);
   }
   op->attr = std::move(attr);
 }

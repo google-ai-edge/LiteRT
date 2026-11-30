@@ -27,12 +27,16 @@
 #include "ml_drift/common/gpu_info.h"  // from @ml_drift
 #include "ml_drift/common/gpu_model.h"  // from @ml_drift
 #include "ml_drift/common/gpu_model_builder.h"  // from @ml_drift
+#include "ml_drift/common/ir_model.h"  // from @ml_drift
 #include "ml_drift/common/kernels/tests/kernel_test.h"  // from @ml_drift
 #include "ml_drift/common/precision.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
+#include "ml_drift/common/task/gpu_operation.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "ml_drift/common/task/testing_util.h"  // from @ml_drift
 #include "ml_drift/common/tensor.h"  // from @ml_drift
+#include "ml_drift_delegate/delegate/composite/add_values_to_cache_kernel.h"
+#include "ml_drift_delegate/delegate/composite/add_values_to_cache_parser.h"
 #include "ml_drift_delegate/delegate/composite/qsa_indexer_update_kernel.h"
 #include "ml_drift_delegate/delegate/composite/qsa_indexer_update_parser.h"
 #include "ml_drift_delegate/delegate/composite/sparse_sdpa_transposed_kernel.h"
@@ -1243,6 +1247,313 @@ TEST_F(QsaCompositesKernelTest,
     ASSERT_TRUE(exec_status.ok()) << exec_status;
     EXPECT_THAT(out_attn.data, Pointwise(FloatNear(1e-4f), expected_attn));
   }
+}
+
+TEST(QsaCompositesCodegenTest,
+     SparseSdpaInt8KvCacheAssemblesAcrossAllFiveApis) {
+  for (const ::ml_drift::GpuInfo& gpu_info : MakeAllFiveGpuApiInfos()) {
+    for (auto [precision, dtype] :
+         std::vector<std::pair<::ml_drift::CalculationsPrecision,
+                               ::ml_drift::DataType>>{
+             {::ml_drift::CalculationsPrecision::kF32,
+              ::ml_drift::DataType::kFloat32},
+             {::ml_drift::CalculationsPrecision::kF16,
+              ::ml_drift::DataType::kFloat16}}) {
+      for (bool bool_mask : {false, true}) {
+        for (int seq_len : {1, 16}) {
+          ::ml_drift::GpuModelBuilder builder(
+              gpu_info, /*hints=*/{}, precision,
+              ::ml_drift::TensorStorageType::kBuffer);
+          auto q =
+              builder.AddTensor(::ml_drift::BHWC(1, 8, seq_len, 256), dtype);
+          auto kc = builder.AddTensor(1, 2, 1024, 256,
+                                      ::ml_drift::TensorStorageType::kBuffer,
+                                      ::ml_drift::DataType::kUint8);
+          auto vc = builder.AddTensor(1, 2, 256, 1024,
+                                      ::ml_drift::TensorStorageType::kBuffer,
+                                      ::ml_drift::DataType::kUint8);
+          auto topk = builder.AddTensor(::ml_drift::BHWC(1, 1, seq_len, 16),
+                                        ::ml_drift::DataType::kInt32);
+          auto mask = builder.AddTensor(
+              ::ml_drift::BHWC(1, 1, seq_len, 1024),
+              bool_mask ? ::ml_drift::DataType::kBool : dtype);
+          auto out =
+              builder.AddTensor(::ml_drift::BHWC(1, seq_len, 8, 256), dtype);
+
+          SparseSdpaTransposedAttributes attr{
+              .compress_ratio = 4,
+              .block_topk = 16,
+              .scale = 0.0625f,
+              .k_ts_idx = 2,
+              .v_ts_idx = 3,
+              .from_cache_update = true,
+              .kv_cache_dtype = ::ml_drift::DataType::kInt8,
+              .scale_k = 0.02f,
+              .scale_v = 0.03f,
+          };
+          ASSERT_TRUE(BuildSparseSdpaTransposedGpuGraph(
+                          {q.id, kc.id, vc.id, topk.id, mask.id}, {out.id},
+                          attr, &builder)
+                          .ok());
+          ::ml_drift::GpuModel gpu_model;
+          const absl::Status status = builder.GetGpuModel(
+              std::vector<std::pair<uint32_t, uint32_t>>{{q.id, 0},
+                                                         {kc.id, 1},
+                                                         {vc.id, 2},
+                                                         {topk.id, 3},
+                                                         {mask.id, 4}},
+              std::vector<std::pair<uint32_t, uint32_t>>{{out.id, 0}},
+              &gpu_model);
+          ASSERT_TRUE(status.ok()) << status;
+        }
+      }
+    }
+  }
+}
+
+TEST(QsaCompositesCodegenTest, SparseSdpaInt8KvCacheValidatesAttributes) {
+  const ::ml_drift::GpuInfo gpu_info = MakeAllFiveGpuApiInfos()[0];
+  auto build_with = [&](::ml_drift::DataType k_type,
+                        ::ml_drift::DataType v_type,
+                        const SparseSdpaTransposedAttributes& attr,
+                        ::ml_drift::TensorStorageType k_storage =
+                            ::ml_drift::TensorStorageType::kBuffer,
+                        ::ml_drift::TensorStorageType v_storage =
+                            ::ml_drift::TensorStorageType::kBuffer) {
+    ::ml_drift::GpuModelBuilder builder(
+        gpu_info, /*hints=*/{}, ::ml_drift::CalculationsPrecision::kF32,
+        ::ml_drift::TensorStorageType::kBuffer);
+    auto q = builder.AddTensor(::ml_drift::BHWC(1, 4, 1, 16),
+                               ::ml_drift::DataType::kFloat32);
+    auto kc = builder.AddTensor(::ml_drift::CreateBhwcTensorDescriptor(
+        k_type, k_storage, ::ml_drift::BHWC(1, 2, 16, 16)));
+    auto vc = builder.AddTensor(::ml_drift::CreateBhwcTensorDescriptor(
+        v_type, v_storage, ::ml_drift::BHWC(1, 2, 16, 16)));
+    auto topk = builder.AddTensor(::ml_drift::BHWC(1, 1, 1, 2),
+                                  ::ml_drift::DataType::kInt32);
+    auto mask = builder.AddTensor(::ml_drift::BHWC(1, 1, 1, 16),
+                                  ::ml_drift::DataType::kBool);
+    auto out = builder.AddTensor(::ml_drift::BHWC(1, 1, 4, 16),
+                                 ::ml_drift::DataType::kFloat32);
+    return BuildSparseSdpaTransposedGpuGraph(
+        {q.id, kc.id, vc.id, topk.id, mask.id}, {out.id}, attr, &builder);
+  };
+
+  SparseSdpaTransposedAttributes valid_int8{
+      .compress_ratio = 4,
+      .block_topk = 2,
+      .scale = 0.25f,
+      .from_cache_update = true,
+      .kv_cache_dtype = ::ml_drift::DataType::kInt8,
+      .scale_k = 0.02f,
+      .scale_v = 0.03f,
+  };
+  EXPECT_TRUE(absl::IsInvalidArgument(build_with(
+      ::ml_drift::DataType::kUint8, ::ml_drift::DataType::kFloat32,
+      valid_int8)));
+
+  SparseSdpaTransposedAttributes no_cache_update = valid_int8;
+  no_cache_update.from_cache_update = false;
+  EXPECT_TRUE(absl::IsInvalidArgument(build_with(
+      ::ml_drift::DataType::kUint8, ::ml_drift::DataType::kUint8,
+      no_cache_update)));
+
+  EXPECT_TRUE(absl::IsInvalidArgument(build_with(
+      ::ml_drift::DataType::kUint8, ::ml_drift::DataType::kUint8, valid_int8,
+      ::ml_drift::TensorStorageType::kTexture2D,
+      ::ml_drift::TensorStorageType::kBuffer)));
+  EXPECT_TRUE(absl::IsInvalidArgument(build_with(
+      ::ml_drift::DataType::kUint8, ::ml_drift::DataType::kUint8, valid_int8,
+      ::ml_drift::TensorStorageType::kBuffer,
+      ::ml_drift::TensorStorageType::kTexture2D)));
+
+  SparseSdpaTransposedAttributes missing_scale = valid_int8;
+  missing_scale.scale_k.reset();
+  EXPECT_TRUE(absl::IsInvalidArgument(build_with(
+      ::ml_drift::DataType::kUint8, ::ml_drift::DataType::kUint8,
+      missing_scale)));
+
+  SparseSdpaTransposedAttributes bad_scale = valid_int8;
+  bad_scale.scale_v = 0.0f;
+  EXPECT_TRUE(absl::IsInvalidArgument(build_with(
+      ::ml_drift::DataType::kUint8, ::ml_drift::DataType::kUint8, bad_scale)));
+
+  EXPECT_TRUE(absl::IsInvalidArgument(build_with(
+      ::ml_drift::DataType::kFloat32, ::ml_drift::DataType::kFloat32,
+      valid_int8)));
+}
+
+void RunSparseSdpaInt8KvCacheAccuracyTest(
+    ::ml_drift::TestExecutionEnvironment* exec_env, int H_q, int H_kv, int S,
+    int D, int cache_len, int block_topk,
+    const std::vector<int>& selected_blocks, int visible_tokens, float scale_k,
+    float scale_v) {
+  const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+  const auto storage = ::ml_drift::TensorStorageType::kBuffer;
+
+  ::ml_drift::GpuModelBuilder builder(exec_env->GetGpuInfo(), /*hints=*/{},
+                                      ::ml_drift::CalculationsPrecision::kF32,
+                                      storage);
+  auto q = builder.AddTensor(::ml_drift::BHWC(1, H_q, S, D),
+                             ::ml_drift::DataType::kFloat32);
+  auto src_k = builder.AddTensor(::ml_drift::BHWC(1, H_kv, cache_len, D),
+                                 ::ml_drift::DataType::kFloat32);
+  auto src_v = builder.AddTensor(::ml_drift::BHWC(1, H_kv, cache_len, D),
+                                 ::ml_drift::DataType::kFloat32);
+  auto kc = builder.AddTensor(1, H_kv, cache_len, D, storage,
+                              ::ml_drift::DataType::kUint8);
+  auto vc = builder.AddTensor(1, H_kv, D, cache_len, storage,
+                              ::ml_drift::DataType::kUint8);
+  auto out = builder.AddTensor(::ml_drift::BHWC(1, S, H_q, D),
+                               ::ml_drift::DataType::kFloat32);
+
+  ::ml_drift::Tensor<::ml_drift::StrongShape<::ml_drift::Layout::kBHWC>,
+                     ::ml_drift::DataType::kInt32>
+      param_cpu;
+  param_cpu.shape = ::ml_drift::BHWC(1, 1, 1, 4);
+  param_cpu.data = {0, cache_len, cache_len, 0};
+  ::ml_drift::TensorDescriptor param_desc(::ml_drift::DataType::kInt32, storage,
+                                          ::ml_drift::Layout::kBHWC);
+  param_desc.UploadData(param_cpu);
+  auto param_tensor = builder.AddConstantTensor(std::move(param_desc));
+
+  ::ml_drift::OperationDef cache_op_def;
+  cache_op_def.src_tensors = {src_k.tensor_desc, src_v.tensor_desc,
+                              param_tensor.tensor_desc};
+  cache_op_def.dst_tensors = {kc.tensor_desc, vc.tensor_desc};
+  AddValuesToCacheAttributes cache_attr;
+  cache_attr.kv_cache_batch_size = H_kv;
+  cache_attr.cache_size = cache_len;
+  cache_attr.head_size = D;
+  cache_attr.kv_cache_dtype = ::ml_drift::DataType::kInt8;
+  cache_attr.scale_k = scale_k;
+  cache_attr.scale_v = scale_v;
+  ::ml_drift::ir::IrOp cache_ir_op(::ml_drift::ir::IrOpId{0});
+  cache_ir_op.name = kAddValuesToCacheType;
+  cache_ir_op.attr = cache_attr;
+  auto cache_op = CreateAddValuesToCacheFromNode(cache_op_def, cache_ir_op);
+  ASSERT_TRUE(cache_op.ok()) << cache_op.status();
+  builder.AddGpuOperation({src_k, src_v, param_tensor}, {kc, vc},
+                          std::move(*cache_op), kAddValuesToCacheType);
+
+  ::ml_drift::Tensor<::ml_drift::StrongShape<::ml_drift::Layout::kBHWC>,
+                     ::ml_drift::DataType::kInt32>
+      topk_cpu;
+  topk_cpu.shape = ::ml_drift::BHWC(1, 1, S, block_topk);
+  topk_cpu.data = selected_blocks;
+  ::ml_drift::TensorDescriptor topk_desc(::ml_drift::DataType::kInt32, storage,
+                                         ::ml_drift::Layout::kBHWC);
+  topk_desc.UploadData(topk_cpu);
+  auto topk = builder.AddConstantTensor(std::move(topk_desc));
+
+  std::vector<uint8_t> bool_mask_vec(S * cache_len, 0);
+  std::vector<float> float_mask_ref(S * cache_len, -10000.0f);
+  for (int qp = 0; qp < S; ++qp) {
+    const int vis = std::min(cache_len, visible_tokens + qp);
+    for (int t = 0; t < vis; ++t) {
+      bool_mask_vec[qp * cache_len + t] = 1;
+      float_mask_ref[qp * cache_len + t] = 0.0f;
+    }
+  }
+  ::ml_drift::Tensor<::ml_drift::StrongShape<::ml_drift::Layout::kBHWC>,
+                     ::ml_drift::DataType::kBool>
+      mask_cpu;
+  mask_cpu.shape = ::ml_drift::BHWC(1, 1, S, cache_len);
+  mask_cpu.data = bool_mask_vec;
+  ::ml_drift::TensorDescriptor mask_desc(::ml_drift::DataType::kBool, storage,
+                                         ::ml_drift::Layout::kBHWC);
+  mask_desc.UploadData(mask_cpu);
+  auto mask = builder.AddConstantTensor(std::move(mask_desc));
+
+  SparseSdpaTransposedAttributes sdpa_attr{
+      .compress_ratio = 4,
+      .block_topk = block_topk,
+      .scale = scale,
+      .k_ts_idx = 2,
+      .v_ts_idx = 3,
+      .from_cache_update = true,
+      .kv_cache_dtype = ::ml_drift::DataType::kInt8,
+      .scale_k = scale_k,
+      .scale_v = scale_v,
+  };
+  ASSERT_TRUE(BuildSparseSdpaTransposedGpuGraph(
+                  {q.id, kc.id, vc.id, topk.id, mask.id}, {out.id}, sdpa_attr,
+                  &builder)
+                  .ok());
+
+  ::ml_drift::GpuModel gpu_model;
+  ASSERT_TRUE(
+      builder
+          .GetGpuModel(std::vector<std::pair<uint32_t, uint32_t>>{
+                           {q.id, 0}, {src_k.id, 1}, {src_v.id, 2}},
+                       std::vector<std::pair<uint32_t, uint32_t>>{{out.id, 0}},
+                       &gpu_model)
+          .ok());
+
+  std::vector<float> q_data = MakePatternData(H_q * S * D, 3);
+  // Populate exact INT8-grid multiples of `scale_k` / `scale_v` so quantization
+  // is exact and GPU output matches the FP32 CPU reference directly.
+  std::vector<float> k_data(H_kv * cache_len * D, 0.0f);
+  std::vector<float> src_v_data(H_kv * cache_len * D, 0.0f);
+  std::vector<float> v_ref_data(H_kv * D * cache_len, 0.0f);
+  for (int kvh = 0; kvh < H_kv; ++kvh) {
+    for (int t = 0; t < cache_len; ++t) {
+      for (int d = 0; d < D; ++d) {
+        const int qk = ((kvh * 37 + t * 13 + d * 7) % 199) - 99;
+        const int qv = ((kvh * 29 + t * 17 + d * 11) % 199) - 99;
+        const float kf = static_cast<float>(qk) * scale_k;
+        const float vf = static_cast<float>(qv) * scale_v;
+        k_data[(kvh * cache_len + t) * D + d] = kf;
+        src_v_data[(kvh * cache_len + t) * D + d] = vf;
+        v_ref_data[(kvh * D + d) * cache_len + t] = vf;
+      }
+    }
+  }
+
+  std::vector<float> expected = ReferenceSparseGqa(
+      q_data, k_data, v_ref_data, selected_blocks, float_mask_ref, H_q, H_kv, S,
+      D, cache_len, block_topk, scale);
+
+  auto make_tf32 = [](::ml_drift::BHWC shape, std::vector<float> data) {
+    ::ml_drift::TensorFloat32 t;
+    t.shape = shape;
+    t.data = std::move(data);
+    return t;
+  };
+  std::vector<::ml_drift::TensorFloat32> src_cpu = {
+      make_tf32(::ml_drift::BHWC(1, H_q, S, D), q_data),
+      make_tf32(::ml_drift::BHWC(1, H_kv, cache_len, D), k_data),
+      make_tf32(::ml_drift::BHWC(1, H_kv, cache_len, D), src_v_data),
+  };
+  ::ml_drift::TensorFloat32 out_cpu =
+      make_tf32(::ml_drift::BHWC(1, S, H_q, D), {});
+  std::vector<::ml_drift::TensorFloat32*> dst_cpu = {&out_cpu};
+  const absl::Status exec_status =
+      exec_env->ExecuteGpuModel(src_cpu, dst_cpu, &gpu_model);
+  ASSERT_TRUE(exec_status.ok()) << exec_status;
+  EXPECT_THAT(out_cpu.data, Pointwise(FloatNear(1e-4f), expected));
+}
+
+TEST_F(QsaCompositesKernelTest,
+       SparseSdpaTransposedInt8KvCacheMatchesCpuSinglePassLargeHeadDim) {
+  // D = 160 (> 128 -> exercises second slice) and `prep_slices = 3` (`splits =
+  // 1`), covering inline INT8 dequantization + `scale_v` in `SparseSdpaOp`.
+  RunSparseSdpaInt8KvCacheAccuracyTest(
+      exec_env, /*H_q=*/4, /*H_kv=*/2, /*S=*/2, /*D=*/160, /*cache_len=*/16,
+      /*block_topk=*/2, /*selected_blocks=*/{0, 2, 1, 2}, /*visible_tokens=*/13,
+      /*scale_k=*/0.01f, /*scale_v=*/0.02f);
+}
+
+TEST_F(QsaCompositesKernelTest,
+       SparseSdpaTransposedInt8KvCacheMatchesCpuSplitKv) {
+  // S = 1 and block_topk = 12 (`prep_slices = 5 >= 4` -> `splits > 1`),
+  // covering `SparseSdpaOp` split accumulation + `SparseFlashDecodeCombineOp`
+  // `scale_v` folding.
+  RunSparseSdpaInt8KvCacheAccuracyTest(
+      exec_env, /*H_q=*/4, /*H_kv=*/2, /*S=*/1, /*D=*/32, /*cache_len=*/64,
+      /*block_topk=*/12,
+      /*selected_blocks=*/{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11},
+      /*visible_tokens=*/51, /*scale_k=*/0.015f, /*scale_v=*/0.03f);
 }
 
 }  // namespace

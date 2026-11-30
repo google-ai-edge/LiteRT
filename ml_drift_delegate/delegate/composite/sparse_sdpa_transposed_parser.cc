@@ -14,14 +14,18 @@
 
 #include "ml_drift_delegate/delegate/composite/sparse_sdpa_transposed_parser.h"
 
+#include <any>
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <utility>
 
+#include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "flatbuffers/flexbuffers.h"  // from @flatbuffers
+#include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
 #include "ml_drift_delegate/delegate/composite/add_values_to_cache_parser.h"
 #include "ml_drift_delegate/delegate/composite/qsa_parser_utils.h"
@@ -39,7 +43,79 @@ constexpr int kAttentionMask = 4;
 constexpr int kNumInputs = 5;
 constexpr int kNumOutputs = 1;
 
+std::optional<float> GetSymmetricPerTensorQuantScale(
+    const TfLiteTensor& tensor) {
+  if (tensor.quantization.type != kTfLiteAffineQuantization ||
+      tensor.quantization.params == nullptr) {
+    return std::nullopt;
+  }
+  const auto* affine_quant =
+      static_cast<const TfLiteAffineQuantization*>(tensor.quantization.params);
+  if (affine_quant->scale == nullptr || affine_quant->scale->size != 1 ||
+      !std::isfinite(affine_quant->scale->data[0]) ||
+      affine_quant->scale->data[0] <= 0.0f) {
+    return std::nullopt;
+  }
+  if (affine_quant->zero_point != nullptr &&
+      affine_quant->zero_point->size > 0 &&
+      (affine_quant->zero_point->size != 1 ||
+       affine_quant->zero_point->data[0] != 0)) {
+    return std::nullopt;
+  }
+  return affine_quant->scale->data[0];
+}
+
+float GetQuantizedCacheScale(const TfLiteTensor& tensor,
+                             const std::optional<float>& cache_update_scale,
+                             bool from_cache_update_producer) {
+  const std::optional<float> tensor_scale =
+      GetSymmetricPerTensorQuantScale(tensor);
+  if (!from_cache_update_producer) {
+    return tensor_scale.value_or(1.0f);
+  }
+  const float scale = cache_update_scale.value_or(1.0f);
+  if (tensor_scale.has_value() && scale != *tensor_scale) {
+    ABSL_LOG(WARNING) << "odml.sparse_sdpa_transposed: quantized cache '"
+                      << (tensor.name ? tensor.name : "")
+                      << "' is quantized by odml.cache_update with scale "
+                      << scale << " but carries quantization scale "
+                      << *tensor_scale << "; using " << scale << ".";
+  }
+  return scale;
+}
+
+void RetagQuantizedCacheValue(::ml_drift::Value* value, int tflite_tensor_idx) {
+  if (value->tensor.type == ::ml_drift::DataType::kUint8) {
+    return;
+  }
+  value->tensor.ref = tflite_tensor_idx;
+  value->quant_params.reset();
+  value->tensor.type = ::ml_drift::DataType::kUint8;
+}
+
 }  // namespace
+
+void PopulateSparseSdpaTransposedQuantAttributes(
+    const TfLiteTensor& k_tensor, const TfLiteTensor& v_tensor,
+    const AddValuesToCacheAttributes* k_cache_update_attr,
+    const AddValuesToCacheAttributes* v_cache_update_attr,
+    SparseSdpaTransposedAttributes& attr) {
+  if (k_tensor.type != kTfLiteInt8) {
+    return;
+  }
+  attr.kv_cache_dtype = ::ml_drift::DataType::kInt8;
+  // Quantized cache bytes are stored in the packed layout written by
+  // `odml.cache_update`.
+  attr.from_cache_update = true;
+  const bool k_from_producer = k_cache_update_attr != nullptr;
+  const bool v_from_producer = v_cache_update_attr != nullptr;
+  attr.scale_k = GetQuantizedCacheScale(
+      k_tensor, k_from_producer ? k_cache_update_attr->scale_k : std::nullopt,
+      k_from_producer);
+  attr.scale_v = GetQuantizedCacheScale(
+      v_tensor, v_from_producer ? v_cache_update_attr->scale_v : std::nullopt,
+      v_from_producer);
+}
 
 absl::StatusOr<SparseSdpaTransposedAttributes>
 ParseSparseSdpaTransposedAttributes(const TfLiteNode& tflite_node) {
@@ -121,11 +197,27 @@ absl::Status SparseSdpaTransposedOperationParser::IsSupported(
   ABSL_RETURN_IF_ERROR(CheckQsaTensorRank(
       output(0), 4, kSparseSdpaTransposedCompositeName, "attn_out"));
 
-  for (int i : {kQuery, kKeyCache, kValueCache}) {
-    if (!IsQsaFloatType(input(i).type)) {
-      return absl::UnimplementedError(
-          "odml.sparse_sdpa_transposed expects float Q/K/V tensors.");
-    }
+  if (!IsQsaFloatType(input(kQuery).type)) {
+    return absl::UnimplementedError(
+        "odml.sparse_sdpa_transposed expects a float query tensor.");
+  }
+  const TfLiteTensor& kc_tensor = input(kKeyCache);
+  const TfLiteTensor& vc_tensor = input(kValueCache);
+  if (kc_tensor.type != vc_tensor.type) {
+    return absl::UnimplementedError(
+        "odml.sparse_sdpa_transposed expects matching K and V cache types.");
+  }
+  const bool quant_kv = kc_tensor.type == kTfLiteInt8;
+  if (!IsQsaFloatType(kc_tensor.type) && !quant_kv) {
+    return absl::UnimplementedError(
+        "odml.sparse_sdpa_transposed supports only float or symmetric "
+        "per-tensor INT8 KV caches.");
+  }
+  if (quant_kv && (!GetSymmetricPerTensorQuantScale(kc_tensor).has_value() ||
+                   !GetSymmetricPerTensorQuantScale(vc_tensor).has_value())) {
+    return absl::UnimplementedError(
+        "odml.sparse_sdpa_transposed expects symmetric per-tensor "
+        "quantization on INT8 KV caches.");
   }
   if (!IsQsaFloatType(output(0).type)) {
     return absl::UnimplementedError(
@@ -194,28 +286,109 @@ absl::Status SparseSdpaTransposedOperationParser::IsSupported(
     return absl::InvalidArgumentError(
         "odml.sparse_sdpa_transposed output must have shape [1, S, H_q, D].");
   }
+  ABSL_ASSIGN_OR_RETURN(
+      const TfLiteTensorUsage k_usage,
+      GetTfLiteTensorUsage(context, tflite_node->inputs->data[kKeyCache]));
+  ABSL_ASSIGN_OR_RETURN(
+      const TfLiteTensorUsage v_usage,
+      GetTfLiteTensorUsage(context, tflite_node->inputs->data[kValueCache]));
+  const bool k_from_cache_update =
+      k_usage.producer != nullptr &&
+      IsStablehloComposite(k_usage.producer, k_usage.producer_registration,
+                           "odml.cache_update");
+  const bool v_from_cache_update =
+      v_usage.producer != nullptr &&
+      IsStablehloComposite(v_usage.producer, v_usage.producer_registration,
+                           "odml.cache_update");
+  if (k_from_cache_update != v_from_cache_update) {
+    return absl::UnimplementedError(
+        "odml.sparse_sdpa_transposed expects K and V caches to have matching "
+        "odml.cache_update provenance.");
+  }
+  // Quantized caches are read in the packed layout written by
+  // `odml.cache_update`, so they must be graph inputs (external GPU cache
+  // buffers) or GPU-supported `odml.cache_update` outputs, and must have a
+  // single consumer so in-place kUint8 retagging cannot affect other ops.
+  if (quant_kv) {
+    AddValuesToCacheOperationParser cache_update_parser;
+    for (const TfLiteTensorUsage& usage : {k_usage, v_usage}) {
+      if (usage.num_consumers != 1) {
+        return absl::UnimplementedError(
+            "odml.sparse_sdpa_transposed expects quantized KV caches to be "
+            "consumed only by this node.");
+      }
+      if (usage.producer != nullptr) {
+        if (!IsStablehloComposite(usage.producer, usage.producer_registration,
+                                  "odml.cache_update")) {
+          return absl::UnimplementedError(
+              "odml.sparse_sdpa_transposed expects quantized KV caches to be "
+              "graph inputs or odml.cache_update outputs.");
+        }
+        if (!cache_update_parser
+                 .IsSupported(context, usage.producer,
+                              usage.producer_registration)
+                 .ok()) {
+          return absl::UnimplementedError(
+              "odml.sparse_sdpa_transposed expects producing "
+              "odml.cache_update to be GPU-supported.");
+        }
+      }
+    }
+  }
   return absl::OkStatus();
 }
 
 void SparseSdpaTransposedOperationParser::Parse(
     const TfLiteNode* tflite_node, const TfLiteRegistration*,
     ::ml_drift::GraphFloat32* graph, ObjectReader* reader) {
-  ::ml_drift::Node* node = graph->NewNode();
-  node->operation.type = kSparseSdpaTransposedType;
-  AddQsaRuntimeOrConstInputs(*tflite_node, node, graph, reader);
-  reader->AddOutputs(node);
+  ::ml_drift::Value* key_cache_val = reader->ReadValue(kKeyCache);
+  ::ml_drift::Value* value_cache_val = reader->ReadValue(kValueCache);
+  const TfLiteTensor* k_tensor = reader->GetInputTensor(kKeyCache);
+  const TfLiteTensor* v_tensor = reader->GetInputTensor(kValueCache);
+
+  ::ml_drift::Node* key_producer = graph->FindProducer(key_cache_val->id);
+  const AddValuesToCacheAttributes* k_cache_update_attr = nullptr;
+  if (key_producer != nullptr &&
+      key_producer->operation.type == kAddValuesToCacheType) {
+    k_cache_update_attr = &std::any_cast<const AddValuesToCacheAttributes&>(
+        key_producer->operation.attributes);
+  }
+  ::ml_drift::Node* value_producer = graph->FindProducer(value_cache_val->id);
+  const AddValuesToCacheAttributes* v_cache_update_attr = nullptr;
+  if (value_producer != nullptr &&
+      value_producer->operation.type == kAddValuesToCacheType) {
+    v_cache_update_attr = &std::any_cast<const AddValuesToCacheAttributes&>(
+        value_producer->operation.attributes);
+  }
+
+  const bool quant_kv = k_tensor != nullptr && k_tensor->type == kTfLiteInt8;
+  // Quantized caches entering the GPU partition directly (IsSupported() checked
+  // that they are single-consumer graph inputs or GPU-supported
+  // odml.cache_update outputs).
+  if (quant_kv && key_producer == nullptr) {
+    RetagQuantizedCacheValue(key_cache_val,
+                             tflite_node->inputs->data[kKeyCache]);
+  }
+  if (quant_kv && value_producer == nullptr) {
+    RetagQuantizedCacheValue(value_cache_val,
+                             tflite_node->inputs->data[kValueCache]);
+  }
 
   SparseSdpaTransposedAttributes attr =
       ParseSparseSdpaTransposedAttributes(*tflite_node)
           .value_or(SparseSdpaTransposedAttributes{});
-  const auto inputs = graph->FindInputs(node->id);
-  if (inputs.size() > kKeyCache) {
-    ::ml_drift::Node* key_producer = graph->FindProducer(inputs[kKeyCache]->id);
-    if (key_producer != nullptr &&
-        key_producer->operation.type == kAddValuesToCacheType) {
-      attr.from_cache_update = true;
-    }
+  if (k_cache_update_attr != nullptr && v_cache_update_attr != nullptr) {
+    attr.from_cache_update = true;
   }
+  if (quant_kv) {
+    PopulateSparseSdpaTransposedQuantAttributes(
+        *k_tensor, *v_tensor, k_cache_update_attr, v_cache_update_attr, attr);
+  }
+
+  ::ml_drift::Node* node = graph->NewNode();
+  node->operation.type = kSparseSdpaTransposedType;
+  AddQsaRuntimeOrConstInputs(*tflite_node, node, graph, reader);
+  reader->AddOutputs(node);
   node->operation.attributes = std::move(attr);
 }
 

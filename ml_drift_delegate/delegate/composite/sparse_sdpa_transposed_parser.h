@@ -15,9 +15,13 @@
 #ifndef THIRD_PARTY_ODML_LITERT_ML_DRIFT_DELEGATE_COMPOSITE_SPARSE_SDPA_TRANSPOSED_PARSER_H_
 #define THIRD_PARTY_ODML_LITERT_ML_DRIFT_DELEGATE_COMPOSITE_SPARSE_SDPA_TRANSPOSED_PARSER_H_
 
+#include <optional>
+
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
+#include "ml_drift_delegate/delegate/composite/add_values_to_cache_parser.h"
 #include "ml_drift_delegate/tflite/object_reader.h"
 #include "ml_drift_delegate/tflite/operation_parser.h"
 #include "tflite/c/common.h"
@@ -47,7 +51,24 @@ struct SparseSdpaTransposedAttributes {
   int k_ts_idx = 2;
   int v_ts_idx = 3;
   bool from_cache_update = false;
+  // Element type of quantized K/V caches written by `odml.cache_update`:
+  // kInt8 (stored as unsigned bytes with offset +128). kUnknown for float.
+  ::ml_drift::DataType kv_cache_dtype = ::ml_drift::DataType::kUnknown;
+  // Dequantization scales of symmetric per-tensor INT8 K and V caches; absent
+  // for float caches.
+  std::optional<float> scale_k;
+  std::optional<float> scale_v;
 };
+
+// Populates `kv_cache_dtype`, `scale_k`, `scale_v`, and `from_cache_update`
+// when `k_tensor` and `v_tensor` are symmetric per-tensor INT8 KV caches.
+// Prefers the scale recorded on the producing `odml.cache_update` op when
+// present, falling back to each tensor's affine quantization scale.
+void PopulateSparseSdpaTransposedQuantAttributes(
+    const TfLiteTensor& k_tensor, const TfLiteTensor& v_tensor,
+    const AddValuesToCacheAttributes* k_cache_update_attr,
+    const AddValuesToCacheAttributes* v_cache_update_attr,
+    SparseSdpaTransposedAttributes& attr);
 
 // Parses composite attributes, returning defaults when attributes are absent
 // and `InvalidArgumentError` if the FlexBuffers buffer is malformed or does not
