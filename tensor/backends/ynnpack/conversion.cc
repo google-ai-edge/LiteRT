@@ -26,6 +26,7 @@ limitations under the License.
 
 #include "ynnpack/include/ynnpack.h"  // from @XNNPACK
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
@@ -681,8 +682,18 @@ absl::StatusOr<std::unique_ptr<YnnpackGraph>> BuildYnnpackGraph(
 
   LRT_TENSOR_ASSIGN_OR_RETURN(std::vector<const graph::Operation*> plan,
                               GetExecutionPlan(outputs));
+  absl::flat_hash_set<graph::Tensor> non_fc_filter_uses;
+  for (const TensorHandle& out : outputs) {
+    non_fc_filter_uses.insert(out.GetRaw());
+  }
   for (const graph::Operation* op : plan) {
-    for (const graph::Tensor& t : op->inputs) {
+    const bool is_fc =
+        op->GetName() == "FullyConnected" && op->inputs.size() >= 2;
+    for (size_t i = 0; i < op->inputs.size(); ++i) {
+      const graph::Tensor& t = op->inputs[i];
+      if (!is_fc || i != 1) {
+        non_fc_filter_uses.insert(t);
+      }
       if (absl::StatusOr<graph::TensorInformation> info_or = graph::GetInfo(t);
           !info_or.ok() || info_or->buffer != nullptr) {
         continue;
@@ -701,6 +712,20 @@ absl::StatusOr<std::unique_ptr<YnnpackGraph>> BuildYnnpackGraph(
   LRT_TENSOR_RETURN_IF_ERROR(BuildNnpackGraph(ctx));
   LRT_TENSOR_ASSIGN_OR_RETURN(std::unique_ptr<NnpackGraph> graph,
                               ctx.Finalize());
+  for (const graph::Tensor& filter : ctx.packed_weight_candidates()) {
+    if (non_fc_filter_uses.contains(filter) ||
+        ctx.non_packed_weight_uses().contains(filter)) {
+      continue;
+    }
+    auto it = graph->tensor_index().find(filter);
+    if (it != graph->tensor_index().end() &&
+        it->second < graph->mutable_values().size()) {
+      NnpackValue& val = graph->mutable_values()[it->second];
+      if (val.flags == 0) {
+        val.packed_only = true;
+      }
+    }
+  }
   return std::unique_ptr<YnnpackGraph>(
       static_cast<YnnpackGraph*>(graph.release()));
 }
