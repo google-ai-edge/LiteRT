@@ -47,6 +47,14 @@ extern "C" {
 // caller.  The model is loaded into memory and the caller takes ownership of
 // the returned object.
 //
+// Thread safety:
+// - GPU creation is serialized internally and is mutually exclusive with
+//   concurrent CPU creation.
+// - CPU creation may run concurrently, provided each call uses its own
+//   `LiteRtModel` and `LiteRtOptions` (`LiteRtCreateCompiledModel` mutates
+//   options in place during compilation).
+// - Concurrent NPU creation is not verified; callers must serialize it.
+//
 // Caller owns the returned LiteRtCompiledModel. The owner is responsible for
 // calling LiteRtDestroyCompiledModel() to release the object.
 LiteRtStatus LiteRtCreateCompiledModel(LiteRtEnvironment environment,

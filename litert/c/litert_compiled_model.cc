@@ -21,7 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <memory>
+#include <optional>
 #include <string>
 
 #include "absl/base/attributes.h"  // from @com_google_absl
@@ -32,6 +32,7 @@
 #include "litert/c/internal/litert_scheduling_info.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_layout.h"
+#include "litert/c/litert_options.h"
 #include "litert/cc/litert_common.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/core/util/perfetto_profiling.h"
@@ -53,9 +54,24 @@ LiteRtStatus LiteRtCreateCompiledModel(LiteRtEnvironment environment,
       absl::kConstInit);
   // TODO b/491180241 - Experimental multi-threading support for CompiledModel
   // creation.
-  // Note: The entire CompiledModel APIs are not verified to support
-  // multi-threading.
-  absl::MutexLock lock(compiled_model_create_mutex);
+  // Serialize GPU CompiledModel creation with an exclusive lock to avoid GPU
+  // resource management collisions and races with concurrent environment/logger
+  // mutations. Non-GPU creation acquires a shared reader lock so CPU creations
+  // run concurrently with each other while staying mutually exclusive with GPU
+  // creation (callers must pass distinct LiteRtModel and LiteRtOptions per
+  // call). Concurrent NPU creation is not verified; callers must serialize it
+  // themselves.
+  LiteRtHwAcceleratorSet hw = kLiteRtHwAcceleratorNone;
+  if (jit_compilation_options) {
+    LiteRtGetOptionsHardwareAccelerators(jit_compilation_options, &hw);
+  }
+  std::optional<absl::MutexLock> exclusive_lock;
+  std::optional<absl::ReaderMutexLock> shared_lock;
+  if (hw & kLiteRtHwAcceleratorGpu) {
+    exclusive_lock.emplace(compiled_model_create_mutex);
+  } else {
+    shared_lock.emplace(compiled_model_create_mutex);
+  }
 
   auto created_compiled_model = LiteRtCompiledModelT::Create(
       environment, model, jit_compilation_options);
