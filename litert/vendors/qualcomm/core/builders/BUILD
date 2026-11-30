@@ -457,7 +457,9 @@ cc_library(
     srcs = ["pack_op_builder.cc"],
     hdrs = ["pack_op_builder.h"],
     deps = [
+        ":concatenation_op_builder",
         ":op_builder",
+        ":reshape_op_builder",
         "//litert/vendors/qualcomm/core:op_code",
         "//litert/vendors/qualcomm/core:tensor_pool",
         "//litert/vendors/qualcomm/core/wrappers:op_wrapper",

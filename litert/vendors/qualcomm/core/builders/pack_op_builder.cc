@@ -6,7 +6,9 @@
 #include <cstdint>
 #include <vector>
 
+#include "litert/vendors/qualcomm/core/builders/concatenation_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/op_builder.h"
+#include "litert/vendors/qualcomm/core/builders/reshape_op_builder.h"
 #include "litert/vendors/qualcomm/core/op_code.h"
 #include "litert/vendors/qualcomm/core/tensor_pool.h"
 #include "litert/vendors/qualcomm/core/wrappers/op_wrapper.h"
@@ -24,9 +26,7 @@ std::vector<OpWrapper> BuildPackOp(TensorPool& tensor_pool,
   // pack op with only one input would violate op definition of qnn
   // we'll replace it with reshape op
   if (inputs.size() == 1) {
-    auto& op = CreateOpWrapper(res, QNN_OP_RESHAPE);
-    op.AddInputTensor(inputs[0]);
-    op.AddOutputTensor(outputs[0]);
+    res.emplace_back(CreateReshapeOp(inputs[0], outputs[0]));
     return res;
   }
 
@@ -43,9 +43,22 @@ std::vector<OpWrapper> BuildPackOp(TensorPool& tensor_pool,
     // = -2+4=2, which made QNN report "Expected 2 but got 32" on output[2].
     std::uint32_t adjusted_axis =
         axis < 0 ? axis + outputs[0].get().GetRank() : axis;
-    res.emplace_back(CreatePackOp(
-        std::vector<ConstTensorWrapperRef>(inputs.begin(), inputs.end()),
-        outputs[0], adjusted_axis));
+    // Match QTLD's workaround for high-rank Pack on HTP.
+    if (inputs[0].get().GetRank() > 3 &&
+        adjusted_axis < inputs[0].get().GetRank()) {
+      auto concat_dims = inputs[0].get().GetDimensions();
+      concat_dims[adjusted_axis] *= inputs.size();
+      auto& concat_output =
+          tensor_pool.CloneNativeTensorFrom(outputs[0], concat_dims);
+      res.emplace_back(CreateConcatenationOp(
+          std::vector<ConstTensorWrapperRef>(inputs.begin(), inputs.end()),
+          concat_output, adjusted_axis));
+      res.emplace_back(CreateReshapeOp(concat_output, outputs[0]));
+    } else {
+      res.emplace_back(CreatePackOp(
+          std::vector<ConstTensorWrapperRef>(inputs.begin(), inputs.end()),
+          outputs[0], adjusted_axis));
+    }
   }
 
   return res;
