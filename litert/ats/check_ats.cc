@@ -15,9 +15,11 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <initializer_list>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -124,6 +126,146 @@ Expected<AtsConf> CompileOptions(absl::string_view models_out) {
   return AtsConf::ParseFlagsAndDoSetup();
 }
 
+Expected<AtsConf> DumpModelsOnlyOptions(absl::string_view models_out) {
+  absl::FlagSaver saver;
+  absl::SetFlag(&FLAGS_dispatch_dir, "");
+  absl::SetFlag(&FLAGS_plugin_dir, "");
+  absl::SetFlag(&FLAGS_compile_mode, true);
+  absl::SetFlag(&FLAGS_dump_models_only, true);
+  absl::SetFlag(&FLAGS_backend, "npu");
+  absl::SetFlag(&FLAGS_models_out, std::string(models_out));
+  return AtsConf::ParseFlagsAndDoSetup();
+}
+
+class ScopedEnvVar {
+ public:
+  explicit ScopedEnvVar(std::string name) : name_(std::move(name)) {
+    if (const char* prev = std::getenv(name_.c_str())) {
+      prev_ = std::string(prev);
+    }
+  }
+  ~ScopedEnvVar() {
+    if (prev_.has_value()) {
+      setenv(name_.c_str(), prev_->c_str(), /*overwrite=*/1);
+    } else {
+      unsetenv(name_.c_str());
+    }
+  }
+  void Set(const char* value) const {
+    if (value == nullptr) {
+      unsetenv(name_.c_str());
+    } else {
+      setenv(name_.c_str(), value, /*overwrite=*/1);
+    }
+  }
+
+ private:
+  std::string name_;
+  std::optional<std::string> prev_;
+};
+
+Expected<void> CheckNpuDispatchEnvAndDumpFlags() {
+  ScopedEnvVar runtime_dir("LITERT_RUNTIME_LIB_DIR");
+  ScopedEnvVar dyld_dir("DYLD_LIBRARY_PATH");
+
+  // 1. LITERT_RUNTIME_LIB_DIR takes precedence and skips leading/empty entries.
+  {
+    absl::FlagSaver saver;
+    runtime_dir.Set(":/runtime_dir1:/runtime_dir2");
+    dyld_dir.Set("/dyld_dir");
+    absl::SetFlag(&FLAGS_backend, "npu");
+    absl::SetFlag(&FLAGS_dispatch_dir, "");
+    LITERT_ASSIGN_OR_RETURN(auto conf, AtsConf::ParseFlagsAndDoSetup());
+    LITERT_ENSURE(conf.DispatchDir() == "/runtime_dir1",
+                  Error(kLiteRtStatusErrorRuntimeFailure),
+                  "Expected first non-empty LITERT_RUNTIME_LIB_DIR entry.");
+  }
+
+  // 2. Empty LITERT_RUNTIME_LIB_DIR falls back to DYLD_LIBRARY_PATH.
+  {
+    absl::FlagSaver saver;
+    runtime_dir.Set("");
+    dyld_dir.Set(":/dyld_dir:/other_dir");
+    absl::SetFlag(&FLAGS_backend, "npu");
+    absl::SetFlag(&FLAGS_dispatch_dir, "");
+    LITERT_ASSIGN_OR_RETURN(auto conf, AtsConf::ParseFlagsAndDoSetup());
+    LITERT_ENSURE(conf.DispatchDir() == "/dyld_dir",
+                  Error(kLiteRtStatusErrorRuntimeFailure),
+                  "Expected fallback to first non-empty DYLD_LIBRARY_PATH.");
+  }
+
+  // 3. Explicit --dispatch_dir overrides env vars.
+  {
+    absl::FlagSaver saver;
+    runtime_dir.Set("/runtime_dir");
+    dyld_dir.Set("/dyld_dir");
+    absl::SetFlag(&FLAGS_backend, "npu");
+    absl::SetFlag(&FLAGS_dispatch_dir, "/explicit_dir");
+    LITERT_ASSIGN_OR_RETURN(auto conf, AtsConf::ParseFlagsAndDoSetup());
+    LITERT_ENSURE(conf.DispatchDir() == "/explicit_dir",
+                  Error(kLiteRtStatusErrorRuntimeFailure),
+                  "Expected explicit --dispatch_dir to override env vars.");
+  }
+
+  // 4. Env fallback is skipped in --compile_mode.
+  {
+    absl::FlagSaver saver;
+    runtime_dir.Set("/runtime_dir");
+    dyld_dir.Set("/dyld_dir");
+    absl::SetFlag(&FLAGS_backend, "npu");
+    absl::SetFlag(&FLAGS_dispatch_dir, "");
+    absl::SetFlag(&FLAGS_plugin_dir, GetLiteRtPath("vendors/examples/"));
+    absl::SetFlag(&FLAGS_soc_manufacturer, "ExampleSocManufacturer");
+    absl::SetFlag(&FLAGS_compile_mode, true);
+    LITERT_ASSIGN_OR_RETURN(auto conf, AtsConf::ParseFlagsAndDoSetup());
+    LITERT_ENSURE(conf.DispatchDir().empty(),
+                  Error(kLiteRtStatusErrorRuntimeFailure),
+                  "Expected --compile_mode to skip NPU env dispatch fallback.");
+  }
+
+  // 5. Standalone --dump_models_only (without --compile_mode) enables
+  // CompileMode(), skips plugin loading & env fallback, and skips CSV output.
+  {
+    LITERT_ASSIGN_OR_RETURN(auto tmp_dir, UniqueTestDirectory::Create());
+    const std::string csv_path = internal::Join({tmp_dir.Str(), "unused.csv"});
+    absl::FlagSaver saver;
+    runtime_dir.Set("/runtime_dir");
+    dyld_dir.Set("/dyld_dir");
+    absl::SetFlag(&FLAGS_backend, "npu");
+    absl::SetFlag(&FLAGS_dispatch_dir, "");
+    absl::SetFlag(&FLAGS_plugin_dir, "");
+    absl::SetFlag(&FLAGS_compile_mode, false);
+    absl::SetFlag(&FLAGS_dump_models_only, true);
+    absl::SetFlag(&FLAGS_models_out, tmp_dir.Str());
+    absl::SetFlag(&FLAGS_csv, csv_path);
+    LITERT_ASSIGN_OR_RETURN(auto conf, AtsConf::ParseFlagsAndDoSetup());
+    LITERT_ENSURE(conf.CompileMode() && conf.DumpModelsOnly() &&
+                      !conf.Plugin().has_value() && conf.DispatchDir().empty(),
+                  Error(kLiteRtStatusErrorRuntimeFailure),
+                  "Unexpected standalone --dump_models_only configuration.");
+    AtsCompileTest::Capture empty_cap;
+    conf.Csv(empty_cap);
+    LITERT_ENSURE(!internal::Exists(csv_path),
+                  Error(kLiteRtStatusErrorRuntimeFailure),
+                  "Expected --dump_models_only to skip CSV output.");
+  }
+
+  // 6. --dump_models_only requires --models_out.
+  {
+    absl::FlagSaver saver;
+    absl::SetFlag(&FLAGS_backend, "npu");
+    absl::SetFlag(&FLAGS_dump_models_only, true);
+    absl::SetFlag(&FLAGS_models_out, "");
+    auto conf = AtsConf::ParseFlagsAndDoSetup();
+    LITERT_ENSURE(!conf.HasValue() && conf.Error().Status() ==
+                                          kLiteRtStatusErrorInvalidArgument,
+                  Error(kLiteRtStatusErrorRuntimeFailure),
+                  "Expected --dump_models_only without --models_out to fail.");
+  }
+
+  return {};
+}
+
 Expected<AtsConf> AotNpuInferenceOptions(absl::string_view aot_models_dir) {
   absl::FlagSaver saver;
   absl::SetFlag(&FLAGS_dispatch_dir, GetLiteRtPath("vendors/examples/"));
@@ -204,11 +346,13 @@ Expected<void> CheckExtraModelBoundedInputs() {
 
 Expected<void> CheckAts() {
   LITERT_RETURN_IF_ERROR(CheckGpuInferenceOptions());
+  LITERT_RETURN_IF_ERROR(CheckNpuDispatchEnvAndDumpFlags());
   LITERT_RETURN_IF_ERROR(CheckExtraModelBoundedInputs());
 
   absl::SetFlag(&FLAGS_extra_models, {GetLiteRtPath("test/testdata/")});
 
   LITERT_ASSIGN_OR_RETURN(auto dir, UniqueTestDirectory::Create());
+  LITERT_ASSIGN_OR_RETURN(auto dump_dir, UniqueTestDirectory::Create());
 
   size_t test_id = 0;
 
@@ -217,6 +361,12 @@ Expected<void> CheckAts() {
 
   LITERT_ASSIGN_OR_RETURN(auto cpu_inference_options, CpuInferenceOptions());
   LITERT_ASSIGN_OR_RETURN(auto compile_options, CompileOptions(dir.Str()));
+  LITERT_ASSIGN_OR_RETURN(auto dump_options,
+                          DumpModelsOnlyOptions(dump_dir.Str()));
+  LITERT_ENSURE(dump_options.CompileMode() && dump_options.DumpModelsOnly() &&
+                    !dump_options.Plugin().has_value(),
+                Error(kLiteRtStatusErrorRuntimeFailure),
+                "Expected dump_models_only to skip C++ compiler plugin load.");
   LITERT_ASSIGN_OR_RETURN(auto npu_inference_options, NpuInferenceOptions());
   LITERT_ASSIGN_OR_RETURN(auto aot_npu_inference_options,
                           AotNpuInferenceOptions(dir.Str()));
@@ -228,6 +378,12 @@ Expected<void> CheckAts() {
     RegisterCombinations<AtsCompileTest, BinaryNoBroadcast, SizeListC<1>,
                          TypeList<float>, OpCodeListC<kLiteRtOpCodeTflSub>>(
         /*iters=*/1, test_id, compile_options, c_cap);
+  }
+  {
+    size_t dump_test_id = compile_test_id;
+    RegisterCombinations<AtsCompileTest, BinaryNoBroadcast, SizeListC<1>,
+                         TypeList<float>, OpCodeListC<kLiteRtOpCodeTflSub>>(
+        /*iters=*/1, dump_test_id, dump_options, c_cap);
   }
 
   // CPU
@@ -259,10 +415,9 @@ Expected<void> CheckAts() {
   }
 
   const auto* ut = ::testing::UnitTest::GetInstance();
-  // Note: the Mode 3 AOT inference test shares the same (suite, test) GTest
-  // name as the NPU JIT test only if they share the same AtsConf pointer; since
-  // it uses aot_npu_inference_options, it registers a distinct TestGroup.
-  LITERT_ENSURE((ut->total_test_count() == test_id + 1),
+  // Note: the dump_models_only and Mode 3 AOT inference tests each use a
+  // distinct AtsConf pointer, so they register distinct TestGroups (+2).
+  LITERT_ENSURE((ut->total_test_count() == test_id + 2),
                 Error(kLiteRtStatusErrorRuntimeFailure),
                 "Unexpected number of tests.");
 
@@ -293,14 +448,45 @@ Expected<void> CheckAts() {
 
   // Check compile capture.
   {
-    const auto c_cap_ok = std::all_of(
+    const auto num_compiled = std::count_if(
         c_cap.Rows().begin(), c_cap.Rows().end(), [](const auto& row) {
-          return row.compilation_detail.status != CompilationStatus::kError;
+          return row.compilation_detail.status ==
+                 CompilationStatus::kFullyCompiled;
+        });
+    const auto num_not_requested = std::count_if(
+        c_cap.Rows().begin(), c_cap.Rows().end(), [](const auto& row) {
+          return row.compilation_detail.status ==
+                 CompilationStatus::kNotRequested;
         });
 
-    LITERT_ENSURE(c_cap_ok && c_cap.Rows().size() == 1,
+    LITERT_ENSURE(
+        c_cap.Rows().size() == 2 && num_compiled == 1 && num_not_requested == 1,
+        Error(kLiteRtStatusErrorRuntimeFailure),
+        "Unexpected compile capture statuses.");
+  }
+
+  // Check dump_models_only emitted an uncompiled .tflite without a plugin.
+  {
+    LITERT_ASSIGN_OR_RETURN(auto dumped_files,
+                            internal::ListDir(dump_dir.Str()));
+    LITERT_ENSURE(
+        dumped_files.size() == 1 && EndsWith(dumped_files.front(), ".tflite"),
+        Error(kLiteRtStatusErrorRuntimeFailure),
+        "Expected one dumped .tflite file from dump_models_only.");
+    LITERT_ASSIGN_OR_RETURN(auto out_files, internal::ListDir(dir.Str()));
+    auto basename = [](absl::string_view path) {
+      const size_t pos = path.rfind('/');
+      return pos == absl::string_view::npos ? path : path.substr(pos + 1);
+    };
+    LITERT_ENSURE(out_files.size() == 1 && basename(dumped_files.front()) ==
+                                               basename(out_files.front()),
                   Error(kLiteRtStatusErrorRuntimeFailure),
-                  "Status capture contains errors.");
+                  "Expected dumped filename to match compiled report_id.");
+    LITERT_ASSIGN_OR_RETURN(auto dumped_model,
+                            internal::LoadModelFromFile(dumped_files.front()));
+    LITERT_ENSURE(!internal::HasAnyCompiled(*dumped_model),
+                  Error(kLiteRtStatusErrorRuntimeFailure),
+                  "Expected dumped model to remain uncompiled.");
   }
 
   i_cap.Print(std::cerr);

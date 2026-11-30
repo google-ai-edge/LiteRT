@@ -17,7 +17,6 @@
 
 #include <functional>
 #include <memory>
-#include <string>
 #include <utility>
 
 #include <gtest/gtest.h>
@@ -69,6 +68,9 @@ class AtsCompileTest : public ::testing::Test {
   }
 
   void TestBody() override {
+    if (conf_.DumpModelsOnly()) {
+      return;
+    }
     auto start = cap_.compilation_time.Start();
     ApplyPluginsResult result;
     auto stat = ApplyPlugin(conf_.Plugin()->get(), graph_->Graph(),

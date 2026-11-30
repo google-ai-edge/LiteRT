@@ -333,6 +333,7 @@ package_group(
 package_group(
     name = "litert_python_internal_users",
     packages = [
+        # copybara:uncomment "//litert/ats/google/...",
         "//litert/python/...",
         "//ci/tools/...",
         # copybara:uncomment "//third_party/py/litert_torch/...",
