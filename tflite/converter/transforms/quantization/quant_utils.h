@@ -33,7 +33,7 @@ limitations under the License.
 #include "mlir/Transforms/DialectConversion.h"  // from @llvm-project
 #include "tflite/converter/ir/tfl_ops.h"
 #include "tflite/converter/quantization/common/quantization_lib/quantization_traits.h"
-#include "tflite/converter/transforms/passes.h"  // IWYU pragma: keep
+#include "tflite/converter/transforms/tfl_passes.h"  // IWYU pragma: keep
 
 namespace mlir::TFL {
 

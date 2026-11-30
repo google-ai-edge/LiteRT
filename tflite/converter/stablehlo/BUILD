@@ -17,6 +17,7 @@ load("@llvm-project//mlir:tblgen.bzl", "gentbl_cc_library", "td_library")
 load("@org_tensorflow//tensorflow:tensorflow.bzl", "tf_cc_binary")
 load("@org_tensorflow//tensorflow:tensorflow.default.bzl", "get_compatible_with_portable")
 load("@org_tensorflow//tensorflow/core/platform:rules_cc.bzl", "cc_library")
+load("@xla//xla/tsl:tsl.bzl", "check_deps")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["@org_tensorflow//tensorflow:license"],
@@ -208,17 +209,20 @@ cc_library(
     deps = [
         ":drop_savedmodel_semantics",
         ":drop_shape_assertions",
+        ":legalize_einsum_to_dot_general",
         ":legalize_stablehlo_custom_call_to_composite",
         ":legalize_tf_xla_call_module_to_stablehlo_pass",
+        ":legalize_torch_index_select_to_gather",
         ":optimize",
+        ":prepare_hlo",
         ":smuggle_disallowed_ops",
+        ":stablehlo_fold_broadcast",
         ":stablehlo_fuse_convolution_pass",
         ":stablehlo_unfuse_batch_norm_pass",
         ":unfold_splat_constant_pass",
         "@llvm-project//mlir:Pass",
         "@llvm-project//mlir:Transforms",
         "@org_tensorflow//tensorflow/compiler/mlir/quantization/stablehlo:bridge_passes",
-        "@org_tensorflow//tensorflow/compiler/mlir/stablehlo:fold_broadcast_pass",
         "@org_tensorflow//tensorflow/compiler/mlir/stablehlo:fuse_convolution_pass",
         "@org_tensorflow//tensorflow/compiler/mlir/stablehlo:rename_entrypoint_to_main",
         "@org_tensorflow//tensorflow/compiler/mlir/stablehlo:tf_stablehlo",
@@ -226,7 +230,6 @@ cc_library(
         "@org_tensorflow//tensorflow/compiler/mlir/tensorflow/transforms:tensorflow_passes",
         "@org_tensorflow//tensorflow/compiler/mlir/tensorflow/transforms:tf_saved_model_passes",
         "@org_tensorflow//tensorflow/compiler/mlir/tf2xla/transforms:tf_xla_passes",
-        "@xla//xla/mlir_hlo:mhlo_passes",
     ],
 )
 
@@ -290,6 +293,21 @@ gentbl_cc_library(
 )
 
 cc_library(
+    name = "quant_attrs_and_constraints",
+    srcs = ["transforms/quant_attrs_and_constraints.cc"],
+    hdrs = ["transforms/quant_attrs_and_constraints.h"],
+    deps = [
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Support",
+        "@stablehlo//:stablehlo_ops",
+    ],
+)
+
+cc_library(
     name = "compose_uniform_quantized_type_pass",
     srcs = ["transforms/compose_uniform_quantized_type_pass.cc"],
     hdrs = ["transforms/stablehlo_passes.h"],
@@ -297,6 +315,8 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":passes_inc_gen",
+        ":quant_attrs_and_constraints",
+        "//tflite/converter/quantization/common:uniform_quantized_types",
         "@com_google_absl//absl/algorithm:container",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:FuncDialect",
@@ -305,8 +325,6 @@ cc_library(
         "@llvm-project//mlir:QuantOps",
         "@llvm-project//mlir:Support",
         "@llvm-project//mlir:TransformUtils",
-        "@org_tensorflow//tensorflow/compiler/mlir/quantization/common:attrs_and_constraints",
-        "@org_tensorflow//tensorflow/compiler/mlir/quantization/common:uniform_quantized_types",
         "@stablehlo//:stablehlo_ops",
     ],
     alwayslink = 1,
@@ -331,8 +349,6 @@ cc_library(
         "@llvm-project//mlir:ShapeDialect",
         "@llvm-project//mlir:Support",
         "@llvm-project//mlir:TransformUtils",
-        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow",
-        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow:tensorflow_ops",
         "@stablehlo//:stablehlo_ops",
     ],
     alwayslink = 1,
@@ -351,6 +367,7 @@ cc_library(
     ],
     deps = [
         ":passes_inc_gen",
+        ":quant_attrs_and_constraints",
         "//tflite/converter:validators",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:Dialect",
@@ -360,7 +377,6 @@ cc_library(
         "@llvm-project//mlir:ShapeDialect",
         "@llvm-project//mlir:Support",
         "@llvm-project//mlir:TransformUtils",
-        "@org_tensorflow//tensorflow/compiler/mlir/quantization/common:attrs_and_constraints",
         "@stablehlo//:stablehlo_ops",
     ],
     alwayslink = 1,
@@ -380,6 +396,54 @@ cc_library(
     deps = [
         ":passes_inc_gen",
         "@com_google_absl//absl/algorithm:container",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:FuncDialect",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Pass",
+        "@llvm-project//mlir:Support",
+        "@llvm-project//mlir:TransformUtils",
+        "@stablehlo//:stablehlo_ops",
+    ],
+    alwayslink = 1,
+)
+
+cc_library(
+    name = "legalize_torch_index_select_to_gather",
+    srcs = [
+        "transforms/legalize_torch_index_select_to_gather.cc",
+    ],
+    hdrs = [
+        "transforms/stablehlo_passes.h",
+    ],
+    copts = [
+        "-Ithird_party",
+    ],
+    deps = [
+        ":passes_inc_gen",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:FuncDialect",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Pass",
+        "@llvm-project//mlir:Support",
+        "@llvm-project//mlir:TransformUtils",
+        "@stablehlo//:stablehlo_ops",
+    ],
+    alwayslink = 1,
+)
+
+cc_library(
+    name = "stablehlo_fold_broadcast",
+    srcs = [
+        "transforms/stablehlo_fold_broadcast.cc",
+    ],
+    hdrs = [
+        "transforms/stablehlo_passes.h",
+    ],
+    copts = [
+        "-Ithird_party",
+    ],
+    deps = [
+        ":passes_inc_gen",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:FuncDialect",
         "@llvm-project//mlir:IR",
@@ -461,7 +525,7 @@ cc_library(
     ],
     deps = [
         ":legalize_stablehlo_custom_call_to_composite",
-        "//tflite/converter:tensorflow_lite",
+        "//tflite/converter:tensorflow_lite_ops",
         "@flatbuffers",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:FuncDialect",
@@ -488,7 +552,7 @@ cc_library(
     ],
     deps = [
         ":uniform_quantized_stablehlo_to_tfl_pass",
-        "//tflite/converter:tensorflow_lite",
+        "//tflite/converter:tensorflow_lite_ops",
         "//tflite/converter/core:macros",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:ArithDialect",
@@ -561,7 +625,7 @@ cc_library(
         "@llvm-project//mlir:Pass",
         "@llvm-project//mlir:Support",
         "@llvm-project//mlir:TransformUtils",
-        "@xla//xla/mlir_hlo",
+        "@stablehlo//:stablehlo_ops",
     ],
     alwayslink = 1,
 )
@@ -576,7 +640,9 @@ cc_library(
     copts = ["-Ithird_party"],
     deps = [
         ":passes_inc_gen",
-        "//tflite/converter:tensorflow_lite",
+        ":quant_attrs_and_constraints",
+        "//tflite/converter:tensorflow_lite_ops",
+        "//tflite/converter/quantization/common:uniform_quantized_types",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/log:check",
         "@llvm-project//llvm:Support",
@@ -587,8 +653,6 @@ cc_library(
         "@llvm-project//mlir:QuantOps",
         "@llvm-project//mlir:Support",
         "@llvm-project//mlir:TransformUtils",
-        "@org_tensorflow//tensorflow/compiler/mlir/quantization/common:attrs_and_constraints",
-        "@org_tensorflow//tensorflow/compiler/mlir/quantization/common:uniform_quantized_types",
         "@stablehlo//:base",
         "@stablehlo//:stablehlo_ops",
     ],
@@ -643,7 +707,8 @@ cc_library(
         ":hlo_legalize_tflite_inc_gen",
         ":passes_inc_gen",
         ":unfold_splat_constant_pass",
-        "//tflite/converter:tensorflow_lite",
+        "//tflite/converter:tensorflow_lite_ops",
+        "//tflite/converter:tfl_passes",
         "//tflite/converter/stablehlo/transforms/legalize_hlo_conversions:case",
         "//tflite/converter/stablehlo/transforms/legalize_hlo_conversions:conv",
         "//tflite/converter/stablehlo/transforms/legalize_hlo_conversions:custom_call",
@@ -667,7 +732,6 @@ cc_library(
         "@llvm-project//mlir:Pass",
         "@llvm-project//mlir:Support",
         "@llvm-project//mlir:TransformUtils",
-        "@org_tensorflow//tensorflow/compiler/mlir/tensorflow",
         "@stablehlo//:stablehlo_ops",
     ],
     alwayslink = True,
@@ -725,6 +789,30 @@ cc_library(
 )
 
 cc_library(
+    name = "chlo_recompose_ops",
+    srcs = [
+        "transforms/chlo_recompose_ops.cc",
+    ],
+    hdrs = ["transforms/stablehlo_passes.h"],
+    compatible_with = get_compatible_with_portable(),
+    copts = [
+        "-Ithird_party",
+    ],
+    deps = [
+        ":passes_inc_gen",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:FuncDialect",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Pass",
+        "@llvm-project//mlir:Support",
+        "@llvm-project//mlir:TransformUtils",
+        "@stablehlo//:chlo_ops",
+        "@stablehlo//:stablehlo_ops",
+    ],
+    alwayslink = 1,
+)
+
+cc_library(
     name = "tfl_legalize_chlo",
     srcs = [
         "transforms/tfl_legalize_chlo.cc",
@@ -736,7 +824,8 @@ cc_library(
     ],
     deps = [
         ":passes_inc_gen",
-        "//tflite/converter:tensorflow_lite",
+        "//tflite/converter:tensorflow_lite_ops",
+        "//tflite/converter:tfl_passes",
         "//tflite/converter/stablehlo/transforms/legalize_hlo_conversions:gelu",
         "@llvm-project//mlir:FuncDialect",
         "@llvm-project//mlir:IR",
@@ -834,8 +923,9 @@ td_library(
     ],
     deps = [
         "//tflite/converter:tensorflow_lite_ops_td_files",
+        "@llvm-project//mlir:ArithOpsTdFiles",
         "@llvm-project//mlir:FuncTdFiles",
-        "@xla//xla/mlir_hlo:hlo_ops_td_files",
+        "@stablehlo//:stablehlo_ops_td_files",
     ],
 )
 
@@ -844,12 +934,13 @@ cc_library(
     srcs = ["transforms/composite_utils.cc"],
     hdrs = ["transforms/composite_utils.h"],
     deps = [
-        "//tflite/converter:tensorflow_lite",
+        "//tflite/converter:tensorflow_lite_ops",
+        "//tflite/converter:tfl_passes",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Support",
         "@llvm-project//mlir:TransformUtils",
-        "@xla//xla/mlir_hlo",
+        "@stablehlo//:stablehlo_ops",
     ],
 )
 
@@ -924,7 +1015,8 @@ cc_library(
         ":composite_lowering_inc_gen",
         ":composite_utils",
         ":passes_inc_gen",
-        "//tflite/converter:tensorflow_lite",
+        "//tflite/converter:tensorflow_lite_ops",
+        "//tflite/converter:tfl_passes",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:ArithDialect",
         "@llvm-project//mlir:FuncDialect",
@@ -932,7 +1024,7 @@ cc_library(
         "@llvm-project//mlir:Pass",
         "@llvm-project//mlir:Support",
         "@llvm-project//mlir:TransformUtils",
-        "@xla//xla/mlir_hlo",
+        "@stablehlo//:stablehlo_ops",
     ],
     alwayslink = True,
 )
@@ -969,8 +1061,9 @@ gentbl_cc_library(
         ":composite_utils",
         "//tflite/converter:tensorflow_lite_ops_td_files",
         "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:ArithOpsTdFiles",
         "@llvm-project//mlir:FuncTdFiles",
-        "@xla//xla/mlir_hlo:hlo_ops_td_files",
+        "@stablehlo//:stablehlo_ops_td_files",
     ],
 )
 
@@ -1030,6 +1123,7 @@ tf_cc_binary(
     testonly = True,
     tags = ["hostonly"],
     deps = [
+        ":chlo_recompose_ops",
         ":compose_uniform_quantized_type_pass",
         ":drop_shape_assertions",
         ":legalize_einsum_to_dot_general",
@@ -1037,10 +1131,12 @@ tf_cc_binary(
         ":legalize_stablehlo_custom_call_to_composite",
         ":legalize_stablehlo_to_vhlo_pass",
         ":legalize_tf_xla_call_module_to_stablehlo_pass",
+        ":legalize_torch_index_select_to_gather",
         ":legalize_vhlo_quant_custom_calls",
         ":optimize",
         ":passes_inc_gen",
         ":prepare_hlo",
+        ":stablehlo_fold_broadcast",
         ":stablehlo_fuse_convolution_pass",
         ":stablehlo_unfuse_batch_norm_pass",
         ":tf_legalize_hlo",
@@ -1060,3 +1156,25 @@ tf_cc_binary(
 exports_files([
     "run_lit.sh",
 ])
+
+# The LiteRT StableHLO legalization / optimization passes used by the v2
+# converter pipeline must not depend on the MHLO dialect or MHLO passes.
+# (tf_legalize_hlo, the HLO->TF legalization used by the v1 converter's
+# prepare_tf and by DarwiNN, intentionally still uses MHLO.)
+check_deps(
+    name = "no_mhlo_check_deps",
+    disallowed_deps = [
+        "@xla//xla/mlir_hlo",
+        "@xla//xla/mlir_hlo:mhlo_passes",
+    ],
+    deps = [
+        ":composite_lowering",
+        ":legalize_einsum_to_dot_general",
+        ":legalize_torch_index_select_to_gather",
+        ":optimize",
+        ":prepare_hlo",
+        ":stablehlo_fold_broadcast",
+        ":tfl_legalize_hlo",
+        ":unfold_splat_constant_pass",
+    ],
+)
