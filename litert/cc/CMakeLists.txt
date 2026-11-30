@@ -116,7 +116,9 @@ set(LITERT_CC_HEADERS
 )
 
 # Core C++ API library
-# TODO (b/507233667): Convert this to an INTERFACE library.
+# Kept as a STATIC library over an empty source file: the LiteRT-LM CMake build
+# links cc/liblitert_cc_api.a by path. Header-only consumers can use
+# litert_cc_api_headers.
 add_library(litert_cc_api STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/../c/empty.cc
 )
