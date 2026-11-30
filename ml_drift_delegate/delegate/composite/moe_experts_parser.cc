@@ -14,6 +14,7 @@
 
 #include "ml_drift_delegate/delegate/composite/moe_experts_parser.h"
 
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -292,6 +293,22 @@ absl::StatusOr<MoeExpertsAttributes> ReadAttributes(
   attr.num_active_experts = map["num_active_experts"].AsInt32();
   attr.model_dim = map["model_dim"].AsInt32();
   attr.hidden_dim = map["hidden_dim"].AsInt32();
+  if (!IsMissing(map, "gate_softcap")) {
+    attr.gate_softcap = map["gate_softcap"].AsFloat();
+  }
+  if (!IsMissing(map, "up_softcap")) {
+    attr.up_softcap = map["up_softcap"].AsFloat();
+  }
+  if (!std::isfinite(attr.gate_softcap) || attr.gate_softcap < 0.0f ||
+      !std::isfinite(attr.up_softcap) || attr.up_softcap < 0.0f) {
+    return absl::InvalidArgumentError(
+        "moe gate_softcap and up_softcap must be finite and non-negative.");
+  }
+  if ((attr.gate_softcap > 0.0f || attr.up_softcap > 0.0f) &&
+      attr.activation != MoeExpertsAttributes::Activation::kSilu) {
+    return absl::InvalidArgumentError(
+        "moe gate_softcap and up_softcap require silu activation.");
+  }
   const std::string weight_type = map["weight_type"].AsString().str();
   if (weight_type == "fp32") {
     attr.weight_type = MoeExpertsAttributes::WeightType::kFp32;

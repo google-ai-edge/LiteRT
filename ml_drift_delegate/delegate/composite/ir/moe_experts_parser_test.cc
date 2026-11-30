@@ -926,5 +926,42 @@ TEST_F(ConvertMoeExpertsTest,
               Eq(ToString(::ml_drift::OperationType::kConstant)));
 }
 
+TEST_F(ConvertMoeExpertsTest, ParsesGateAndUpSoftcaps) {
+  SingleOpInterpreterBuilder builder(kTfLiteBuiltinCustom);
+  builder.SetCustomName("moe");
+  AddInt8MoeInputs(builder, /*gate_blocks=*/1, /*ff1_blocks=*/1,
+                   /*linear_blocks=*/1);
+
+  flexbuffers::Builder fbb;
+  fbb.Map([&]() {
+    fbb.Int("num_experts", kNumExperts);
+    fbb.Int("num_active_experts", kNumActiveExperts);
+    fbb.Int("model_dim", kModelDim);
+    fbb.Int("hidden_dim", kHiddenDim);
+    fbb.String("weight_type", "int8");
+    fbb.String("activation", "silu");
+    fbb.Bool("renormalized_top_weights", true);
+    fbb.Float("gate_softcap", 4.0f);
+    fbb.Float("up_softcap", 25.0f);
+  });
+  fbb.Finish();
+  auto buffer = fbb.GetBuffer();
+  void* block = calloc(1, buffer.size());
+  memcpy(block, buffer.data(), buffer.size());
+  builder.SetCustomData(block, buffer.size());
+
+  auto interpreter = builder.Build();
+  ASSERT_NE(interpreter, nullptr);
+  ASSERT_EQ(interpreter->ModifyGraphWithDelegate(delegate_), kTfLiteOk);
+
+  const ::ml_drift::ir::IrModel* ir_model = GetIrModel(delegate_);
+  ASSERT_NE(ir_model, nullptr);
+  const auto* attr =
+      std::any_cast<MoeExpertsAttributes>(&ir_model->ops()[0]->attr);
+  ASSERT_NE(attr, nullptr);
+  EXPECT_FLOAT_EQ(attr->gate_softcap, 4.0f);
+  EXPECT_FLOAT_EQ(attr->up_softcap, 25.0f);
+}
+
 }  // namespace
 }  // namespace litert::ml_drift::ir
