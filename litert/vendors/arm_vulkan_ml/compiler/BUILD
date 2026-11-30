@@ -387,6 +387,7 @@ cc_test(
         ":decomposition",
         ":operation",
         ":partition",
+        ":quantization",
         ":softmax",
         "//litert/c:litert_model_types",
         "//litert/c:litert_op_code",
