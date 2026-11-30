@@ -5,7 +5,9 @@
 #define ODML_LITERT_LITERT_VENDORS_QUALCOMM_CORE_CONTEXT_CONFIG_BUILDER_H_
 
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -154,10 +156,43 @@ class HtpInitAccelerationConfig {
   QnnHtpContext_CustomConfig_t config_;
 };
 
+class HtpConcurrentDeserializationPatchConfig {
+ public:
+  // Returns nullopt if the file cannot be opened or locked.
+  static std::optional<HtpConcurrentDeserializationPatchConfig> Open(
+      std::string_view patch_path);
+  HtpConcurrentDeserializationPatchConfig(
+      HtpConcurrentDeserializationPatchConfig&& other) noexcept
+      : config_(other.config_) {
+    other.config_.concurrentDeserializationPatchFd = -1;
+  }
+  HtpConcurrentDeserializationPatchConfig& operator=(
+      HtpConcurrentDeserializationPatchConfig&&) = delete;
+  ~HtpConcurrentDeserializationPatchConfig();
+
+  QnnContext_Config_t BuildQnnConfig() {
+    QnnContext_Config_t config = QNN_CONTEXT_CONFIG_INIT;
+    config.option = QNN_CONTEXT_CONFIG_OPTION_CUSTOM;
+    config.customConfig = &config_;
+    return config;
+  }
+
+ private:
+  explicit HtpConcurrentDeserializationPatchConfig(int patch_fd)
+      : config_(QNN_HTP_CONTEXT_CUSTOM_CONFIG_INIT) {
+    config_.option =
+        QNN_HTP_CONTEXT_CONFIG_OPTION_CONCURRENT_DESERIALIZATION_PATCH;
+    config_.concurrentDeserializationPatchFd = patch_fd;
+  }
+
+  QnnHtpContext_CustomConfig_t config_;
+};
+
 using ContextConfigVariant =
     std::variant<PriorityConfig, EnableGraphsConfig, GpuPerformanceConfig,
                  HtpWeightSharingConfig, HtpFileReadMemoryBudgetConfig,
-                 HtpInitAccelerationConfig>;
+                 HtpInitAccelerationConfig,
+                 HtpConcurrentDeserializationPatchConfig>;
 
 class ContextConfigsBuilder;
 
