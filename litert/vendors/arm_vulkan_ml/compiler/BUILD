@@ -8,6 +8,7 @@ load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//litert/build_common:litert_build_defs.bzl", "litert_dynamic_lib")
+load("//litert/build_common:special_rule.bzl", "litert_linkopts_no_undefined")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["@org_tensorflow//tensorflow:license"],
@@ -246,8 +247,7 @@ litert_dynamic_lib(
     export_litert_only = True,
     linkopts = [
         "-Wl,-rpath,$$ORIGIN/../../..",
-        "-Wl,--no-undefined",
-    ],
+    ] + litert_linkopts_no_undefined(),
     linkstatic = 1,
     shared_lib_name = "compiler_plugin_so",
     so_name = "libLiteRtCompilerPlugin_ArmVulkanML.so",
