@@ -166,6 +166,12 @@ class MlDriftWebGpuEnvironment
     // (`ml_drift::webgpu::GetFastestStorageType`), e.g. for callers that
     // only handle linear buffers.
     bool force_buffer_storage = false;
+    // Threads compiling the compute pipelines (WGSL -> DXIL / SPIR-V) in the
+    // background while the model is built and its weights are uploaded
+    // (`ml_drift::webgpu::ComputePipelineCache::set_executor`); pipelines are
+    // awaited when first encoded. 0 compiles on the calling thread; negative
+    // picks a default from the number of CPU cores.
+    int compile_threads = -1;
   };
 
   MlDriftWebGpuEnvironment();
@@ -196,6 +202,9 @@ class MlDriftWebGpuEnvironment
   // releases their staging memory (bounds the peak host memory of large
   // weight uploads).
   absl::Status NoteQueuedUploadBytes(size_t bytes);
+  // `WaitForCompletion()`, then lets Dawn free the staging memory of the
+  // completed uploads.
+  absl::Status WaitForUploads();
   static size_t max_pending_upload_bytes() { return 64u << 20; }
 
   // Writes the pipeline cache file if new pipelines were compiled.
@@ -244,6 +253,16 @@ absl::Status WriteWebGpuTensorBytes(MlDriftWebGpuEnvironment& env,
 absl::StatusOr<wgpu::Buffer> GetLitertWebGpuBuffer(Buffer& buffer,
                                                    uint64_t min_size);
 
+// Uploads the constant (weight) bytes of `tensor` like
+// `WriteWebGpuTensorBytes`, through explicitly created and destroyed staging
+// buffers (up to 16 MB each) for large linear buffers. Dawn's
+// `queue.WriteBuffer` keeps the staging memory of large uploads resident
+// (about the size of the weights on D3D12), while destroyed staging buffers
+// are released once their copy completed.
+absl::Status UploadWebGpuConstTensorBytes(
+    MlDriftWebGpuEnvironment& env, ml_drift::webgpu::SpatialTensor& tensor,
+    const void* data, size_t size);
+
 struct MlDriftWebGpuBackend {
   using Environment = MlDriftWebGpuEnvironment;
   using InferenceContext = MlDriftWebGpuInferenceContext;
@@ -289,29 +308,29 @@ struct MlDriftWebGpuBackend {
   }
 
   // Bounds the Dawn staging memory of the constant uploads of one model
-  // compilation: `queue.WriteBuffer` copies the host bytes before returning,
-  // so the host owners can be released right away, and the batch waits for
-  // the GPU every `MlDriftWebGpuEnvironment::max_pending_upload_bytes()`.
+  // compilation: `UploadWebGpuConstTensorBytes` copies the host bytes before
+  // returning, so the host owners can be released right away, and the batch
+  // waits for the GPU every
+  // `MlDriftWebGpuEnvironment::max_pending_upload_bytes()`.
   class ConstTensorUploadBatch {
    public:
     explicit ConstTensorUploadBatch(Environment* env) : env_(env) {}
     ConstTensorUploadBatch(const ConstTensorUploadBatch&) = delete;
     ConstTensorUploadBatch& operator=(const ConstTensorUploadBatch&) = delete;
 
-    // The host bytes are copied by `WriteBuffer`; nothing to drain for them.
+    // The host bytes are copied into staging buffers; nothing to drain for
+    // them.
     bool ShouldDrainPendingHostBytes(size_t pending_bytes,
                                      bool all_host_data) const {
       return !all_host_data &&
              pending_bytes >= Environment::max_pending_upload_bytes();
     }
     absl::Status Write(Tensor* tensor, const uint8_t* data, size_t size) {
-      LRT_TENSOR_RETURN_IF_ERROR(
-          WriteWebGpuTensorBytes(*env_, *tensor, data, size));
-      return env_->NoteQueuedUploadBytes(size);
+      return UploadWebGpuConstTensorBytes(*env_, *tensor, data, size);
     }
     // Uploads are ordered before any later submission on the same queue.
     absl::Status Flush() { return absl::OkStatus(); }
-    absl::Status Drain() { return env_->WaitForCompletion(); }
+    absl::Status Drain() { return env_->WaitForUploads(); }
     absl::Status Finish() { return Drain(); }
 
    private:
