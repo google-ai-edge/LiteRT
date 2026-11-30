@@ -16,14 +16,18 @@ limitations under the License.
 #include "webgpu/webgpu.h"  // from @dawn
 #include "tensor/runners/ml_drift/ml_drift_webgpu_model_runner.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <functional>
 #include <memory>
 #include <span>  // NOLINT(build/c++20)
 #include <string>
+#include <thread>  // NOLINT(build/c++11)
 #include <utility>
 #include <vector>
 
@@ -52,6 +56,7 @@ limitations under the License.
 #endif
 
 #include "absl/algorithm/container.h"  // from @com_google_absl
+#include "absl/base/thread_annotations.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/crc/crc32c.h"  // from @com_google_absl
@@ -60,12 +65,14 @@ limitations under the License.
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/match.h"  // from @com_google_absl
+#include "absl/strings/numbers.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "ml_drift/common/data_type.h"  // from @ml_drift
+#include "ml_drift/common/executor.h"  // from @ml_drift
 #include "ml_drift/common/gpu_info.h"  // from @ml_drift
 #include "ml_drift/common/gpu_model.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
@@ -73,6 +80,7 @@ limitations under the License.
 #include "ml_drift/common/task/gpu_operation.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "ml_drift/common/tensor.h"  // from @ml_drift
+#include "ml_drift/webgpu/compute_pipeline_cache.h"  // from @ml_drift
 #include "ml_drift/webgpu/environment.h"  // from @ml_drift
 #include "ml_drift/webgpu/spatial_tensor.h"  // from @ml_drift
 #include "ml_drift/webgpu/webgpu_api_util.h"  // from @ml_drift
@@ -83,6 +91,7 @@ limitations under the License.
 #include "tensor/runners/litert/litert_buffer.h"
 #include "tensor/runners/ml_drift/cache_file_util.h"
 #include "tensor/utils/macros.h"
+#include "tensor/utils/parallel.h"
 
 namespace litert::tensor {
 namespace {
@@ -163,6 +172,97 @@ void DawnCacheStore(std::span<const std::byte> key,
                           key.size()),
       absl::MakeConstSpan(reinterpret_cast<const uint8_t*>(value.data()),
                           value.size()));
+}
+
+// Removes the whole pages inside `[data, data + size)` from the process
+// working set once they were copied into staging memory. Host weights (e.g.
+// memory-mapped from the persistent weight cache) are otherwise all resident
+// at the end of the upload: unlike the OpenCL driver, which DMAs from the
+// pinned host pages, the WebGPU uploads copy them on the CPU.
+// `VirtualUnlock` on pages that are not locked only trims them from the
+// working set (clean file pages go to the standby list); the memory stays
+// valid. No-op on other platforms (`MADV_DONTNEED` would zero private pages).
+void TrimFromWorkingSet(const void* data, size_t size) {
+#if defined(_WIN32)
+  static const size_t kPageSize = [] {
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    return static_cast<size_t>(info.dwPageSize);
+  }();
+  const uintptr_t begin = reinterpret_cast<uintptr_t>(data);
+  const uintptr_t start = (begin + kPageSize - 1) & ~(kPageSize - 1);
+  const uintptr_t end = (begin + size) & ~(kPageSize - 1);
+  if (end <= start) return;
+  (void)VirtualUnlock(reinterpret_cast<void*>(start), end - start);
+#else
+  (void)data;
+  (void)size;
+#endif
+}
+
+// Runs the compute pipeline compilations of `ml_drift::webgpu` on a pool of
+// threads (the Dawn device is created with implicit device synchronization).
+// The destructor drains remaining queued tasks so all scheduled pipelines
+// finish while `Environment` members are alive and before `SavePipelineCache()`
+// writes the disk cache.
+class WebGpuCompileExecutor : public ml_drift::Executor {
+ public:
+  explicit WebGpuCompileExecutor(int num_threads) {
+    threads_.reserve(num_threads);
+    for (int i = 0; i < num_threads; ++i) {
+      threads_.emplace_back([this] { WorkerLoop(); });
+    }
+  }
+  ~WebGpuCompileExecutor() override {
+    {
+      absl::MutexLock lock(mutex_);
+      stop_ = true;
+    }
+    for (std::thread& thread : threads_) thread.join();
+  }
+
+  void Schedule(std::function<void()> fn) override {
+    absl::MutexLock lock(mutex_);
+    tasks_.push_back(std::move(fn));
+  }
+
+ private:
+  void WorkerLoop() {
+    while (true) {
+      std::function<void()> fn;
+      {
+        absl::MutexLock lock(mutex_);
+        mutex_.Await(absl::Condition(
+            +[](WebGpuCompileExecutor* self) {
+              self->mutex_.AssertHeld();
+              return self->stop_ || !self->tasks_.empty();
+            },
+            this));
+        if (stop_ && tasks_.empty()) return;
+        fn = std::move(tasks_.front());
+        tasks_.pop_front();
+      }
+      fn();
+    }
+  }
+
+  absl::Mutex mutex_;
+  std::deque<std::function<void()>> tasks_ ABSL_GUARDED_BY(mutex_);
+  bool stop_ ABSL_GUARDED_BY(mutex_) = false;
+  std::vector<std::thread> threads_;
+};
+
+// `MlDriftWebGpuEnvironment::Options::compile_threads`, overridable with
+// `LRT_WEBGPU_COMPILE_THREADS`.
+int ResolveCompileThreads(int requested) {
+  if (const char* env = std::getenv("LRT_WEBGPU_COMPILE_THREADS");
+      env != nullptr && env[0] != '\0') {
+    int parsed = 0;
+    if (absl::SimpleAtoi(env, &parsed)) requested = parsed;
+  }
+  if (requested >= 0) return std::min(requested, 64);
+  const int cores = static_cast<int>(std::thread::hardware_concurrency());
+  return std::clamp(cores / 2, 1, 8);
 }
 
 }  // namespace
@@ -418,6 +518,9 @@ MlDriftWebGpuEnvironment::MlDriftWebGpuEnvironment() = default;
 
 MlDriftWebGpuEnvironment::~MlDriftWebGpuEnvironment() {
   if (initialized_) {
+    // Joins the compile threads (pipelines they did not start are compiled on
+    // demand, see `WebGpuCompileExecutor`) before saving their cache entries.
+    GetComputePipelineCache()->set_executor(nullptr);
     WaitForCompletion().IgnoreError();
     SavePipelineCache();
   }
@@ -444,6 +547,11 @@ absl::Status MlDriftWebGpuEnvironment::Init() {
   }
   LRT_TENSOR_RETURN_IF_ERROR(Initialize(params));
   initialized_ = true;
+  const int compile_threads = ResolveCompileThreads(options_.compile_threads);
+  if (compile_threads > 0) {
+    GetComputePipelineCache()->set_executor(
+        std::make_unique<WebGpuCompileExecutor>(compile_threads));
+  }
   const ml_drift::GpuInfo& info = GetInfo();
   ABSL_LOG(INFO) << "Initialized ML Drift WebGPU device: '"
                  << GetPlatformDescription()
@@ -458,7 +566,7 @@ absl::Status MlDriftWebGpuEnvironment::Init() {
                  << ", max_storage_buffer_binding_size="
                  << info.webgpu_info.max_storage_buffer_binding_size
                  << ", pipeline_cache='" << options_.pipeline_cache_path
-                 << "')";
+                 << "', compile_threads=" << compile_threads << ")";
   return absl::OkStatus();
 }
 
@@ -474,7 +582,15 @@ absl::Status MlDriftWebGpuEnvironment::NoteQueuedUploadBytes(size_t bytes) {
     return absl::OkStatus();
   }
   pending_upload_bytes_ = 0;
-  return WaitForCompletion();
+  return WaitForUploads();
+}
+
+absl::Status MlDriftWebGpuEnvironment::WaitForUploads() {
+  if (!initialized_) return absl::OkStatus();
+  LRT_TENSOR_RETURN_IF_ERROR(WaitForCompletion());
+  // Lets Dawn release the destroyed staging buffers of the completed uploads.
+  device().Tick();
+  return absl::OkStatus();
 }
 
 void MlDriftWebGpuEnvironment::SavePipelineCache() {
@@ -994,6 +1110,65 @@ absl::Status WriteWebGpuTensorBytes(MlDriftWebGpuEnvironment& env,
   return absl::OkStatus();
 }
 
+absl::Status UploadWebGpuConstTensorBytes(
+    MlDriftWebGpuEnvironment& env, ml_drift::webgpu::SpatialTensor& tensor,
+    const void* data, size_t size) {
+  constexpr size_t kMinStagingBytes = size_t{64} << 10;
+  constexpr size_t kMaxChunkBytes = size_t{16} << 20;
+  constexpr size_t kCopyGrainBytes = size_t{1} << 20;
+  if (!IsWebGpuLinearBufferTensor(tensor) || size < kMinStagingBytes ||
+      size > tensor.GetMemorySizeInBytes() || tensor.offset() % 4 != 0) {
+    LRT_TENSOR_RETURN_IF_ERROR(WriteWebGpuTensorBytes(env, tensor, data, size));
+    return env.NoteQueuedUploadBytes(size);
+  }
+  const wgpu::Device& device = env.device();
+  const size_t aligned = size & ~size_t{3};
+  const auto* src = static_cast<const uint8_t*>(data);
+  for (size_t pos = 0; pos < aligned;) {
+    const size_t chunk = std::min(kMaxChunkBytes, aligned - pos);
+    wgpu::BufferDescriptor staging_desc = {
+        .usage = wgpu::BufferUsage::MapWrite | wgpu::BufferUsage::CopySrc,
+        .size = chunk,
+        .mappedAtCreation = true,
+    };
+    wgpu::Buffer staging = device.CreateBuffer(&staging_desc);
+    void* mapped = staging ? staging.GetMappedRange(0, chunk) : nullptr;
+    if (mapped == nullptr) {
+      return absl::ResourceExhaustedError(absl::StrCat(
+          "Failed to create a mapped WebGPU staging buffer of ", chunk,
+          " bytes"));
+    }
+    // Several threads fault in and copy the (often memory-mapped) source
+    // pages: a single thread copies about 1.5 GB/s into write-combined
+    // staging memory.
+    ParallelFor(
+        chunk, kCopyGrainBytes,
+        [&](size_t begin, size_t end) {
+          std::memcpy(static_cast<uint8_t*>(mapped) + begin,
+                      src + pos + begin, end - begin);
+        },
+        /*max_threads=*/8);
+    staging.Unmap();
+    wgpu::CommandEncoder encoder = device.CreateCommandEncoder();
+    encoder.CopyBufferToBuffer(staging, 0, tensor.GetBufferHandle(),
+                               tensor.offset() + pos, chunk);
+    wgpu::CommandBuffer commands = encoder.Finish();
+    env.queue().Submit(1, &commands);
+    // Released by Dawn once the copy completed.
+    staging.Destroy();
+    LRT_TENSOR_RETURN_IF_ERROR(env.NoteQueuedUploadBytes(chunk));
+    pos += chunk;
+  }
+  if (aligned < size) {
+    uint8_t tail[4] = {0, 0, 0, 0};
+    std::memcpy(tail, src + aligned, size - aligned);
+    env.queue().WriteBuffer(tensor.GetBufferHandle(), tensor.offset() + aligned,
+                            tail, sizeof(tail));
+    LRT_TENSOR_RETURN_IF_ERROR(env.NoteQueuedUploadBytes(sizeof(tail)));
+  }
+  return absl::OkStatus();
+}
+
 ml_drift::TensorStorageType MlDriftWebGpuBackend::GetStorageTypeForBuilder(
     const Environment& env, bool env_initialized) {
   if (!env_initialized || !env.initialized() ||
@@ -1074,6 +1249,12 @@ absl::Status MlDriftWebGpuBackend::InitInferenceContext(
     info.external_mutable_tensors[id] = desc;
   }
   LRT_TENSOR_RETURN_IF_ERROR(ctx->InitFromGpuModel(*env, info, model));
+  // Drain compute pipelines scheduled on `WebGpuCompileExecutor` before
+  // checking unhandled device errors or returning to callers (which may save
+  // the Dawn pipeline cache immediately after `BuildModel()`).
+  LRT_TENSOR_RETURN_IF_ERROR(
+      ctx->CreateCommandBuffers(*env, /*num_nodes_per_encoder=*/1 << 20)
+          .status());
   const int new_errors =
       env->GetDeviceUnhandledErrorsTotalCount() - errors_before;
   if (new_errors > 0) {
@@ -1170,9 +1351,7 @@ absl::Status MlDriftWebGpuBackend::CreateConstTensor(
   if (upload_batch != nullptr) {
     return upload_batch->Write(tensor, data.data(), size);
   }
-  LRT_TENSOR_RETURN_IF_ERROR(
-      WriteWebGpuTensorBytes(*env, *tensor, data.data(), size));
-  return env->NoteQueuedUploadBytes(size);
+  return UploadWebGpuConstTensorBytes(*env, *tensor, data.data(), size);
 }
 
 absl::Status MlDriftWebGpuBackend::CreateConstTensorFromHostData(
@@ -1194,11 +1373,14 @@ absl::Status MlDriftWebGpuBackend::CreateConstTensorFromHostData(
       tensor->CreateFromDescriptor(env->device(), desc_without_data));
   const size_t size = static_cast<size_t>(expected_size);
   if (upload_batch != nullptr) {
-    return upload_batch->Write(tensor, data.data(), size);
+    LRT_TENSOR_RETURN_IF_ERROR(upload_batch->Write(tensor, data.data(), size));
+    TrimFromWorkingSet(data.data(), size);
+    return absl::OkStatus();
   }
   LRT_TENSOR_RETURN_IF_ERROR(
-      WriteWebGpuTensorBytes(*env, *tensor, data.data(), size));
-  return env->NoteQueuedUploadBytes(size);
+      UploadWebGpuConstTensorBytes(*env, *tensor, data.data(), size));
+  TrimFromWorkingSet(data.data(), size);
+  return absl::OkStatus();
 }
 
 absl::Status MlDriftWebGpuBackend::UploadTensorDescriptorData(
