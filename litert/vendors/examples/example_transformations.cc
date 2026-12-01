@@ -30,7 +30,6 @@ using litert::compiler::BatchMatmulOptions;
 using litert::compiler::Builder;
 using litert::compiler::Op;
 using litert::compiler::OpInputs;
-using litert::compiler::OpOutputs;
 using litert::compiler::Tensor;
 
 extern "C" {

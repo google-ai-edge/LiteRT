@@ -29,7 +29,6 @@ namespace litert {
 namespace {
 
 using ::testing::ContainerEq;
-using ::testing::Eq;
 
 TEST(TypesTest, TestSymTensorTypeGetShape) {
   mlir::DialectRegistry registry;
