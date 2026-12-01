@@ -48,6 +48,7 @@
 #include "litert/vendors/arm_vulkan_ml/compiler/conv2d.h"
 #include "litert/vendors/arm_vulkan_ml/compiler/operation.h"
 #include "litert/vendors/arm_vulkan_ml/compiler/partition.h"
+#include "litert/vendors/arm_vulkan_ml/compiler/quantization.h"
 #include "spirv/unified1/spirv.hpp"  // from @arm_vulkan_ml_dep_spirv_headers
 #include "tflite/schema/schema_generated.h"
 
@@ -137,7 +138,7 @@ struct Fixture {
 void ExpectQuantizedLowering(
     Fixture& fixture,
     const std::vector<std::pair<int32_t, int>>& expected_scales,
-    size_t rescale_count) {
+    size_t rescale_count, int rescale_multiplier_bits = 32) {
   auto model = fixture.Load();
   ASSERT_TRUE(model);
   auto subgraph = FirstSubgraph(model);
@@ -149,7 +150,9 @@ void ExpectQuantizedLowering(
     scales.emplace_back(scale.multiplier, scale.shift);
   }
   EXPECT_EQ(scales, expected_scales);
-  auto compiled = CompilePartition(subgraph, reason);
+  auto compiled =
+      CompilePartition(subgraph, reason, nullptr, nullptr,
+                       SoftmaxLutType::kAuto, rescale_multiplier_bits);
   ASSERT_TRUE(compiled) << reason;
   EXPECT_THAT(
       compiled->metrics.operators,
@@ -182,12 +185,13 @@ TEST(DecompositionTest, Int8SquaredDifferenceDoubleRoundsOutputNearTie) {
     // At 1.5 + epsilon the first rounding makes (3, 0) an exact tie.
     const float output_scale = 1.5f + (double_round ? kEpsilon : -kEpsilon);
     f.op->outputs = f.graph->outputs = {f.Tensor(kInt8, {1}, output_scale)};
-    ExpectQuantizedLowering(f,
-                            {{1073741824, 23},
-                             {1073741824, 31},
-                             {1073741824, 31},
-                             {double_round ? 1431654855 : 1431656676, 45}},
-                            double_round ? 6 : 5);
+    const std::vector<std::pair<int32_t, int>> scales = {
+        {1073741824, 23},
+        {1073741824, 31},
+        {1073741824, 31},
+        {double_round ? 1431654855 : 1431656676, 45}};
+    ExpectQuantizedLowering(f, scales, double_round ? 6 : 5);
+    ExpectQuantizedLowering(f, scales, double_round ? 6 : 5, 16);
   }
 }
 
@@ -200,10 +204,10 @@ TEST(DecompositionTest, Int8SquaredDifferenceDoubleRoundsSignedInputTies) {
   const int rhs = f.Tensor(kInt8, {2}, kRhsScale);
   f.op->inputs = f.graph->inputs = {lhs, rhs};
   f.op->outputs = f.graph->outputs = {f.Tensor(kInt8, {2}, 1.0f)};
-  ExpectQuantizedLowering(
-      f,
-      {{1073741824, 23}, {1073741824, 31}, {2147467264, 39}, {1073741824, 44}},
-      6);
+  const std::vector<std::pair<int32_t, int>> scales = {
+      {1073741824, 23}, {1073741824, 31}, {2147467264, 39}, {1073741824, 44}};
+  ExpectQuantizedLowering(f, scales, 6);
+  ExpectQuantizedLowering(f, scales, 6, 16);
 }
 
 TEST(DecompositionTest, Int8SquaredDifferenceFitsOneRescaleForSignedTie) {
@@ -252,6 +256,27 @@ TEST(DecompositionTest, Int8SubSharesRequantizationForScalarBroadcast) {
   }
 }
 
+TEST(DecompositionTest, Int8SubPreservesRuntimeScalarLhs) {
+  constexpr auto kInt8 = tflite::TensorType_INT8;
+  Fixture f(tflite::BuiltinOperator_SUB);
+  const int lhs = f.Tensor(kInt8, {}, .25f, -3);
+  const int rhs = f.Tensor(kInt8, {2, 3}, .5f, 5);
+  f.op->inputs = f.graph->inputs = {lhs, rhs};
+  f.op->outputs = f.graph->outputs = {f.Tensor(kInt8, {2, 3}, 1.0f)};
+  f.op->builtin_options.Set(tflite::SubOptionsT());
+
+  auto model = f.Load();
+  ASSERT_TRUE(model);
+  std::string reason;
+  auto compiled = CompilePartition(FirstSubgraph(model), reason);
+  ASSERT_TRUE(compiled) << reason;
+  ASSERT_EQ(compiled->inputs.size(), 2);
+  EXPECT_TRUE(compiled->inputs[0].logical_scalar);
+  EXPECT_THAT(compiled->inputs[0].shape, ElementsAre(1));
+  EXPECT_FALSE(compiled->inputs[1].logical_scalar);
+  EXPECT_THAT(compiled->inputs[1].shape, ElementsAre(2, 3));
+}
+
 TEST(DecompositionTest, Int8SumRequantizationIsIndependentOfKeepDims) {
   constexpr auto kInt8 = tflite::TensorType_INT8;
   // A centered sum of 1 must round to 0 for a scale just below 0.5.
@@ -270,6 +295,57 @@ TEST(DecompositionTest, Int8SumRequantizationIsIndependentOfKeepDims) {
     f.op->builtin_options.Set(options);
     ExpectQuantizedLowering(f, {{2147467264, 32}}, 2);
   }
+}
+
+TEST(DecompositionTest, Int8TransposeSumEmitsOnlyTheRemappedReduction) {
+  constexpr auto kInt8 = tflite::TensorType_INT8;
+  Fixture f(tflite::BuiltinOperator_TRANSPOSE);
+  const int input = f.Tensor(kInt8, {2, 3, 4});
+  const int transposed = f.Tensor(kInt8, {2, 4, 3});
+  f.graph->inputs = {input};
+  f.op->inputs = {input, f.Control({3}, {0, 2, 1})};
+  f.op->outputs = {transposed};
+
+  auto sum_code = std::make_unique<tflite::OperatorCodeT>();
+  sum_code->builtin_code = tflite::BuiltinOperator_SUM;
+  f.model.operator_codes.push_back(std::move(sum_code));
+  auto sum = std::make_unique<tflite::OperatorT>();
+  sum->opcode_index = 1;
+  sum->inputs = {transposed, f.Control({1}, {2})};
+  sum->outputs = f.graph->outputs = {f.Tensor(kInt8, {2, 4}, .25f)};
+  sum->builtin_options.Set(tflite::ReducerOptionsT());
+  f.graph->operators.push_back(std::move(sum));
+
+  auto model = f.Load();
+  ASSERT_TRUE(model);
+  std::string reason;
+  auto compiled = CompilePartition(FirstSubgraph(model), reason);
+  ASSERT_TRUE(compiled) << reason;
+  EXPECT_EQ(compiled->metrics.operators.count(
+                static_cast<uint32_t>(OperatorEnum::Transpose)),
+            0);
+  EXPECT_THAT(compiled->metrics.operators,
+              ::testing::Contains(::testing::Pair(
+                  static_cast<uint32_t>(OperatorEnum::ReduceSum), 1)));
+}
+
+TEST(DecompositionTest, Int8SumAmplifiesWithinBoundsWith16BitRescale) {
+  constexpr auto kInt8 = tflite::TensorType_INT8;
+  Fixture f(tflite::BuiltinOperator_SUM);
+  const int input = f.Tensor(kInt8, {2, 2}, 10000.0f);
+  f.op->inputs = {input, f.Control({1}, {1})};
+  f.graph->inputs = {input};
+  f.op->outputs = f.graph->outputs = {f.Tensor(kInt8, {2}, 1.0f)};
+  f.op->builtin_options.Set(tflite::ReducerOptionsT());
+
+  auto model = f.Load();
+  ASSERT_TRUE(model);
+  auto graph = FirstSubgraph(model);
+  std::string reason;
+  ASSERT_TRUE(AnalyzeOperation(graph.Ops()[0], reason)) << reason;
+  EXPECT_TRUE(CompilePartition(graph, reason, nullptr, nullptr,
+                               SoftmaxLutType::kAuto, 16))
+      << reason;
 }
 
 TEST(DecompositionTest, Int8SumRescaleMatchesOptimizedBuiltinNearTie) {

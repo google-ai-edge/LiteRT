@@ -136,7 +136,8 @@ ResId EmitProFpSoftmax(tfsc::tosa::Graph& graph, ResId input,
   ResId sum = graph.AddReduceSumOperator(exp_val, axis, row);
   ResId recip = graph.AddReciprocalOperator(sum, row);
   if (plan.channels > 1) {
-    // Broadcast the row reciprocal explicitly across the last axis.
+    // Materialize the reciprocal broadcast to avoid backend accuracy issues
+    // observed with implicit broadcasting in the normalization multiply.
     std::vector<uint32_t> multiples(shape.size(), 1);
     multiples.back() = plan.channels;
     recip = graph.AddTileOperator(

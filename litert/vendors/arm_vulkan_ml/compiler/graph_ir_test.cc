@@ -440,8 +440,10 @@ TEST(GraphOptimizer, TransposeCompositionAndUnitAxesUseMetadataReshapes) {
 }
 
 TEST(GraphOptimizer, FoldsTransposeIntoInt8SumWhenOutputOrderIsPreserved) {
-  for (const bool reorder_output : {false, true}) {
-    SCOPED_TRACE(reorder_output);
+  enum class Case { kFold, kReorder, kVisible, kQuantization, kSumAxis, kPerm };
+  for (auto test : {Case::kFold, Case::kReorder, Case::kVisible,
+                    Case::kQuantization, Case::kSumAxis, Case::kPerm}) {
+    SCOPED_TRACE(static_cast<int>(test));
     CompilerGraph graph;
     graph.values = {Value({2, 3, 2}), Value({2, 2, 3}), Value({2, 2})};
     graph.values[0].graph_input = true;
@@ -449,21 +451,41 @@ TEST(GraphOptimizer, FoldsTransposeIntoInt8SumWhenOutputOrderIsPreserved) {
     graph.inputs = {0};
     graph.outputs = {2};
     graph.original_operator_count = 2;
+    if (test == Case::kVisible) {
+      graph.values[1].graph_output = true;
+      graph.outputs.push_back(1);
+    }
+    if (test == Case::kQuantization) graph.values[0].scales = {0.5};
     graph.nodes = {
         Shape(0, 1, 0, graph.values[0], graph.values[1],
-              reorder_output ? std::vector<int32_t>{2, 0, 1}
-                             : std::vector<int32_t>{0, 2, 1}),
+              test == Case::kReorder ? std::vector<int32_t>{2, 0, 1}
+                                     : std::vector<int32_t>{0, 2, 1}),
         Shape(1, 2, 1, graph.values[1], graph.values[2], {})};
+    if (test == Case::kPerm) graph.nodes[0].body.parameters[1] = 3;
     auto& plan = graph.nodes[1].body;
     plan.code = kLiteRtOpCodeTflSum;
     plan.parameters = {2};
+    if (test == Case::kSumAxis) plan.parameters.push_back(3);
 
     std::string reason;
+    if (test == Case::kSumAxis) {
+      EXPECT_FALSE(OptimizeGraph(graph, nullptr, reason));
+      EXPECT_EQ(reason, "Invalid IR SUM axis");
+      continue;
+    }
+    if (test == Case::kPerm) {
+      EXPECT_FALSE(OptimizeGraph(graph, nullptr, reason));
+      EXPECT_EQ(reason, "Invalid IR transpose permutation");
+      continue;
+    }
     ASSERT_TRUE(OptimizeGraph(graph, nullptr, reason)) << reason;
-    EXPECT_EQ(graph.nodes[0].removed, !reorder_output);
-    EXPECT_EQ(graph.nodes[1].inputs[0], reorder_output ? 1 : 0);
-    EXPECT_EQ(plan.parameters, std::vector<int32_t>{reorder_output ? 2 : 1});
-    EXPECT_EQ(plan.inputs[0].shape, graph.values[reorder_output ? 1 : 0].shape);
+    const bool folded = test == Case::kFold;
+    EXPECT_EQ(graph.nodes[0].removed, folded);
+    EXPECT_EQ(graph.nodes[1].inputs[0], folded ? 0 : 1);
+    EXPECT_EQ(graph.nodes[1].source_operators,
+              folded ? (std::vector<size_t>{0, 1}) : std::vector<size_t>{1});
+    EXPECT_EQ(plan.parameters, std::vector<int32_t>{folded ? 1 : 2});
+    EXPECT_EQ(plan.inputs[0].shape, graph.values[folded ? 0 : 1].shape);
   }
 }
 

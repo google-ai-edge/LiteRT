@@ -233,7 +233,7 @@ bool FoldTransposeIntoSum(CompilerGraph& graph, GraphNode& sum,
                           const Uses& uses, OptimizationReport* report) {
   if (sum.body.code != kLiteRtOpCodeTflSum ||
       sum.body.output_type != DataType::int8_t || sum.body.typed ||
-      sum.body.portable || sum.inputs.size() != 1 ||
+      sum.body.portable || sum.transform_only || sum.inputs.size() != 1 ||
       sum.body.output.shape.size() == sum.body.inputs[0].shape.size()) {
     return false;
   }
@@ -244,11 +244,16 @@ bool FoldTransposeIntoSum(CompilerGraph& graph, GraphNode& sum,
   }
   GraphNode& transpose = graph.nodes[producer];
   if (transpose.removed || !IsShape(transpose) ||
-      transpose.body.code != kLiteRtOpCodeTflTranspose) {
+      transpose.body.code != kLiteRtOpCodeTflTranspose ||
+      !SameQuantization(graph.values[transpose.inputs[0]],
+                        graph.values[input])) {
     return false;
   }
   const auto& permutation = transpose.body.parameters;
   auto& axes = sum.body.parameters;
+  if (permutation.size() != sum.body.inputs[0].shape.size()) {
+    return false;
+  }
   // The unreduced axes must already be in output order after remapping.
   int32_t previous = -1;
   for (int32_t axis = 0; axis < permutation.size(); ++axis) {
@@ -1096,6 +1101,31 @@ bool ValidateGraph(const CompilerGraph& graph, std::string& reason) {
       }
       if (node.outputs.size() != 1 || node.body.inputs.empty()) {
         return reject("Invalid analyzed IR expansion");
+      }
+      if (!node.transform_only && node.body.code == kLiteRtOpCodeTflSum) {
+        const size_t rank = node.body.inputs[0].shape.size();
+        for (int32_t axis : node.body.parameters) {
+          if (axis < 0 || static_cast<size_t>(axis) >= rank) {
+            return reject("Invalid IR SUM axis");
+          }
+        }
+      }
+      if (IsShape(node) && node.body.code == kLiteRtOpCodeTflTranspose) {
+        const auto& input_shape = graph.values[node.inputs[0]].shape;
+        const auto& output_shape = graph.values[node.outputs[0]].shape;
+        const auto& permutation = node.body.parameters;
+        if (permutation.size() != input_shape.size() ||
+            permutation.size() != output_shape.size()) {
+          return reject("IR transpose permutation rank mismatch");
+        }
+        std::vector<bool> seen(permutation.size());
+        for (int32_t axis : permutation) {
+          if (axis < 0 || static_cast<size_t>(axis) >= seen.size() ||
+              seen[axis]) {
+            return reject("Invalid IR transpose permutation");
+          }
+          seen[axis] = true;
+        }
       }
       auto same = [](const QuantizedTensor& a, const QuantizedTensor& b) {
         return a.shape == b.shape && a.floating == b.floating &&

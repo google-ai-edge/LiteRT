@@ -1745,6 +1745,8 @@ ResId EmitOperation(Graph& g, const std::vector<ResId>& inputs,
           g.AddTensorConstant(Attribute(p.pad_value, p.output_type)), out);
     case kLiteRtOpCodeTflSquaredDifference: {
       const auto& output_shape = p.output.shape;
+      // The intermediate rounding and signed tie correction still affect
+      // results when native rescale encodes the multipliers in 16 bits.
       auto align = [&](size_t i) {
         const auto& operand = p.inputs[i];
         auto shape = operand.shape;
@@ -1924,9 +1926,9 @@ ResId EmitOperation(Graph& g, const std::vector<ResId>& inputs,
       const Scale32 scale = constants.rescale_multiplier_bits == 32
                                 ? FitInt8SumScale(p, element_count)
                                 : p.scales[0];
-      return Rescale(g, value, p.output.shape, DataType::int32_t,
-                     DataType::int8_t, 0, p.output.zero_point, {scale},
-                     constants);
+      return EmitNativeRescale(g, value, DataType::int32_t, DataType::int8_t,
+                               p.output.shape, 0, p.output.zero_point, {scale},
+                               constants, p.min64, p.max64);
     }
     default:
       return nullptr;
