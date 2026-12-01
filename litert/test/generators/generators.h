@@ -18,6 +18,7 @@
 
 // clang-format off
 #include "litert/test/generators/binary_no_bcast.h"  // IWYU pragma: export
+#include "litert/test/generators/buffer_aliasing.h"  // IWYU pragma: export
 #include "litert/test/generators/common.h"  // IWYU pragma: export
 #include "litert/test/generators/conv_2d.h"  // IWYU pragma: export
 #include "litert/test/generators/depthwise_conv_2d.h"  // IWYU pragma: export

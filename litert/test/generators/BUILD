@@ -1033,6 +1033,30 @@ cc_library(
 )
 
 cc_library(
+    name = "buffer_aliasing",
+    testonly = True,
+    hdrs = ["buffer_aliasing.h"],
+    deps = [
+        ":common",
+        ":graph_helpers",
+        ":reference_evaluator",
+        "//litert/c:litert_common",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_layout",
+        "//litert/cc:litert_macros",
+        "//litert/cc/internal:litert_detail",
+        "//litert/cc/internal:litert_rng",
+        "//litert/core/model",
+        "//litert/test:simple_buffer",
+        "//tensor",
+        "//tensor:arithmetic",
+        "//tensor:datatypes",
+        "//tensor/backends/tflite:arithmetic_tflite",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_library(
     name = "dequantize",
     testonly = True,
     hdrs = ["dequantize.h"],
@@ -1068,6 +1092,7 @@ cc_library(
         ":batch_matmul",
         ":binary_broadcast",
         ":binary_no_bcast",
+        ":buffer_aliasing",
         ":cache_update_sdpa_transposed",
         ":common",
         ":comparison",

@@ -1545,6 +1545,7 @@ litert_test(
         ":configure",
         ":inference_fixture",
         ":register",
+        ":register_buffer_aliasing",
         ":register_composite_ops",
         ":register_single_ops",
         ":register_transformer_layer",
@@ -1590,6 +1591,7 @@ litert_test(
         ":configure",
         ":inference_fixture",
         ":register",
+        ":register_buffer_aliasing",
         ":register_composite_ops",
         ":register_single_ops",
         ":register_transformer_layer",
@@ -1625,6 +1627,7 @@ litert_test(
         ":configure",
         ":inference_fixture",
         ":register",
+        ":register_buffer_aliasing",
         ":register_composite_ops",
         ":register_single_ops",
         ":register_transformer_layer",
@@ -2242,6 +2245,23 @@ cc_library(
 )
 
 cc_library(
+    name = "register_buffer_aliasing",
+    testonly = True,
+    srcs = ["register_buffer_aliasing.cc"],
+    hdrs = ["register_buffer_aliasing.h"],
+    copts = commandline_flag_copts(),
+    deps = [
+        ":compile_fixture",
+        ":configure",
+        ":inference_fixture",
+        ":register",
+        "//litert/cc/internal:litert_detail",
+        "//litert/test/generators:buffer_aliasing",
+        "//litert/test/generators:common",
+    ],
+)
+
+cc_library(
     name = "register_transformer_layer",
     testonly = True,
     srcs = ["register_transformer_layer.cc"],
@@ -2627,6 +2647,7 @@ cc_test(
         ":compile_fixture",
         ":configure",
         ":inference_fixture",
+        ":register_buffer_aliasing",
         ":register_composite_ops",
         ":register_single_ops",
         "//litert/c:litert_op_code",

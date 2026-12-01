@@ -26,6 +26,7 @@
 #include "litert/ats/configure.h"
 #include "litert/ats/inference_fixture.h"
 #include "litert/ats/register.h"
+#include "litert/ats/register_buffer_aliasing.h"
 #include "litert/ats/register_composite_ops.h"
 #include "litert/ats/register_single_ops.h"
 #include "litert/ats/register_transformer_layer.h"
@@ -51,6 +52,7 @@ void RegisterAll(const AtsConf& options, size_t& test_id,
   RegisterSingleOps(options, test_id, cap);
   RegisterCompositeOps(options, test_id, cap);
   RegisterTransformerLayer(options, test_id, /*iters=*/2, cap);
+  RegisterBufferAliasing(options, test_id, /*iters=*/5, cap);
 }
 
 int Ats() {

@@ -27,6 +27,7 @@
 #include "litert/ats/compile_fixture.h"
 #include "litert/ats/configure.h"
 #include "litert/ats/inference_fixture.h"
+#include "litert/ats/register_buffer_aliasing.h"
 #include "litert/ats/register_composite_ops.h"
 #include "litert/ats/register_single_ops.h"
 #include "litert/c/litert_op_code.h"
@@ -45,6 +46,11 @@ std::vector<const ::testing::TestSuite*>& SingleOpSuites() {
 }
 
 std::vector<const ::testing::TestSuite*>& CompositeOpSuites() {
+  static auto* suites = new std::vector<const ::testing::TestSuite*>();
+  return *suites;
+}
+
+std::vector<const ::testing::TestSuite*>& SubgraphSuites() {
   static auto* suites = new std::vector<const ::testing::TestSuite*>();
   return *suites;
 }
@@ -139,12 +145,22 @@ TEST(RegisterOpsContractTest, CompositeOpsUseCompositeOpPrefix) {
   }
 }
 
+TEST(RegisterOpsContractTest, SubgraphSuitesUseSubgraphPrefix) {
+  EXPECT_FALSE(SubgraphSuites().empty());
+  for (const auto* suite : SubgraphSuites()) {
+    EXPECT_THAT(suite->name(), StartsWith("Subgraph_"));
+  }
+}
+
 TEST(RegisterOpsContractTest,
      TestMethodNamesAreNormalizedAndDeduplicatedForTestGrid) {
   for (const auto* suite : SingleOpSuites()) {
     VerifySuiteTestsNormalizedAndDeduplicated(suite);
   }
   for (const auto* suite : CompositeOpSuites()) {
+    VerifySuiteTestsNormalizedAndDeduplicated(suite);
+  }
+  for (const auto* suite : SubgraphSuites()) {
     VerifySuiteTestsNormalizedAndDeduplicated(suite);
   }
 }
@@ -173,6 +189,13 @@ int main(int argc, char** argv) {
   litert::testing::RegisterCompositeOps(*options, test_id, i_cap);
   litert::testing::RegisterCompositeOps(*options, test_id, c_cap);
   litert::testing::CompositeOpSuites() =
+      litert::testing::CollectNewSuites(next_suite_idx);
+
+  litert::testing::RegisterBufferAliasing(*options, test_id, /*iters=*/5,
+                                          i_cap);
+  litert::testing::RegisterBufferAliasing(*options, test_id, /*iters=*/5,
+                                          c_cap);
+  litert::testing::SubgraphSuites() =
       litert::testing::CollectNewSuites(next_suite_idx);
 
   // Filter GoogleTest execution to ONLY run the contract validation tests.
