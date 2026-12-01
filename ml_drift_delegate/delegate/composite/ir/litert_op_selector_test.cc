@@ -472,6 +472,53 @@ TEST_F(LiteRtOpSelectorIrTest,
   EXPECT_TRUE(found_ring_update);
 }
 
+TEST_F(LiteRtOpSelectorIrTest,
+       SparseSdpaTransposedBoundsMaskScanWithCacheUpdateParams) {
+  const IrTensor* src_k = AddTensor(BHWC(1, 1, 32, 64));
+  const IrTensor* src_v = AddTensor(BHWC(1, 1, 32, 64));
+  // `param` starts as kTexture2D and must be promoted to kBuffer for both
+  // consumers.
+  const IrTensor* param = AddTensor(BHWC(1, 1, 1, 7), DataType::kInt32);
+  const IrTensor* cache_k = AddTensor(BHWC(1, 1, 32, 64));
+  const IrTensor* cache_v = AddTensor(BHWC(1, 1, 64, 32));
+  AddValuesToCacheAttributes cache_attr{
+      .kv_cache_batch_size = 1, .cache_size = 32, .head_size = 64};
+  ASSERT_OK(SelectOp(kAddValuesToCacheType, cache_attr, {src_k, src_v, param},
+                     {cache_k, cache_v}));
+
+  const IrTensor* q_main = AddTensor(BHWC(1, 4, 1, 64));
+  const IrTensor* topk = AddTensor(BHWC(1, 1, 1, 2), DataType::kInt32);
+  const IrTensor* mask = AddTensor(BHWC(1, 1, 1, 32));
+  const IrTensor* sdpa_out = AddTensor(BHWC(1, 1, 4, 64));
+  SparseSdpaTransposedAttributes sdpa_attr{
+      .compress_ratio = 4,
+      .block_topk = 2,
+      .scale = 0.125f,
+      .k_ts_idx = 2,
+      .v_ts_idx = 3,
+      .from_cache_update = true,
+  };
+  ASSERT_OK(SelectOp(kSparseSdpaTransposedType, sdpa_attr,
+                     {q_main, cache_k, cache_v, topk, mask, param},
+                     {sdpa_out}));
+
+  GpuModel gpu_model;
+  ASSERT_OK(BuildModel({src_k, src_v, param, q_main, topk, mask}, {sdpa_out},
+                       &gpu_model));
+
+  bool found_prepare = false;
+  for (const auto& node : gpu_model.nodes) {
+    if (node.name == "sparse_prepare_blocks") {
+      found_prepare = true;
+      // Sources: topk, mask, params.
+      ASSERT_EQ(node.inputs.size(), 3);
+      EXPECT_EQ(gpu_model.tensors.at(node.inputs[2]).GetStorageType(),
+                TensorStorageType::kBuffer);
+    }
+  }
+  EXPECT_TRUE(found_prepare);
+}
+
 TEST_F(LiteRtOpSelectorIrTest, BlockFfwInternalOpsLowerCleanly) {
   const IrTensor* x = AddTensor(BHWC(1, 1, 4, 16));
   const IrTensor* part0 = AddTensor(BHWC(1, 1, 4, 8));

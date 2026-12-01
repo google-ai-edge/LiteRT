@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
@@ -27,6 +28,7 @@
 #include "flatbuffers/flexbuffers.h"  // from @flatbuffers
 #include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
+#include "ml_drift/common/shape.h"  // from @ml_drift
 #include "ml_drift_delegate/delegate/composite/add_values_to_cache_parser.h"
 #include "ml_drift_delegate/delegate/composite/qsa_parser_utils.h"
 #include "ml_drift_delegate/tflite/object_reader.h"
@@ -95,6 +97,30 @@ void RetagQuantizedCacheValue(::ml_drift::Value* value, int tflite_tensor_idx) {
 
 }  // namespace
 
+bool CanBindSparseSdpaCacheUpdateParams(
+    const SparseSdpaTransposedAttributes& attr,
+    const AddValuesToCacheAttributes* k_cache_update_attr,
+    const AddValuesToCacheAttributes* v_cache_update_attr,
+    const ::ml_drift::BHWC& query_shape, const ::ml_drift::BHWC& k_update_shape,
+    bool same_params_tensor) {
+  if (!attr.is_causal || k_cache_update_attr == nullptr ||
+      v_cache_update_attr == nullptr || !same_params_tensor) {
+    return false;
+  }
+  if (k_cache_update_attr->is_ring_buffer.value_or(false) ||
+      v_cache_update_attr->is_ring_buffer.value_or(false)) {
+    return false;
+  }
+  if (k_cache_update_attr->token_index_offset_param_idx !=
+      v_cache_update_attr->token_index_offset_param_idx) {
+    return false;
+  }
+  const int k_update_seq_len = k_cache_update_attr->k_update_ts_idx == 3
+                                   ? k_update_shape.c
+                                   : k_update_shape.w;
+  return query_shape.w > 0 && k_update_seq_len == query_shape.w;
+}
+
 void PopulateSparseSdpaTransposedQuantAttributes(
     const TfLiteTensor& k_tensor, const TfLiteTensor& v_tensor,
     const AddValuesToCacheAttributes* k_cache_update_attr,
@@ -141,6 +167,9 @@ ParseSparseSdpaTransposedAttributes(const TfLiteNode& tflite_node) {
     }
     if (!attr_map["from_cache_update"].IsNull()) {
       attr.from_cache_update = attr_map["from_cache_update"].AsBool();
+    }
+    if (!attr_map["is_causal"].IsNull()) {
+      attr.is_causal = attr_map["is_causal"].AsBool();
     }
   }
   return attr;
@@ -388,6 +417,30 @@ void SparseSdpaTransposedOperationParser::Parse(
   ::ml_drift::Node* node = graph->NewNode();
   node->operation.type = kSparseSdpaTransposedType;
   AddQsaRuntimeOrConstInputs(*tflite_node, node, graph, reader);
+  // Append the runtime params of the producing linear `odml.cache_update` so
+  // the GPU kernel can bound its mask scan to the tokens written by this step.
+  const std::vector<::ml_drift::Value*> node_inputs =
+      graph->FindInputs(node->id);
+  if (k_cache_update_attr != nullptr && v_cache_update_attr != nullptr &&
+      node_inputs.size() == kSparseSdpaParamsGpuInput) {
+    const std::vector<::ml_drift::Value*> k_producer_inputs =
+        graph->FindInputs(key_producer->id);
+    const std::vector<::ml_drift::Value*> v_producer_inputs =
+        graph->FindInputs(value_producer->id);
+    if (k_producer_inputs.size() > kCacheUpdateParamsGpuInput &&
+        v_producer_inputs.size() > kCacheUpdateParamsGpuInput &&
+        CanBindSparseSdpaCacheUpdateParams(
+            attr, k_cache_update_attr, v_cache_update_attr,
+            node_inputs[kQuery]->tensor.shape,
+            k_producer_inputs[0]->tensor.shape,
+            k_producer_inputs[kCacheUpdateParamsGpuInput]->id ==
+                v_producer_inputs[kCacheUpdateParamsGpuInput]->id)) {
+      graph->AddConsumer(node->id,
+                         k_producer_inputs[kCacheUpdateParamsGpuInput]->id);
+      attr.query_start_param_idx =
+          k_cache_update_attr->token_index_offset_param_idx;
+    }
+  }
   reader->AddOutputs(node);
   node->operation.attributes = std::move(attr);
 }

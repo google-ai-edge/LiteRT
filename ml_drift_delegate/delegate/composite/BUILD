@@ -1153,6 +1153,24 @@ cc_library(
         "@flatbuffers",
         "@ml_drift//ml_drift/common:data_type",
         "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common:shape",
+    ],
+)
+
+cc_test(
+    name = "sparse_sdpa_transposed_parser_test",
+    srcs = ["sparse_sdpa_transposed_parser_test.cc"],
+    deps = [
+        ":add_values_to_cache_parser",
+        ":sparse_sdpa_transposed_parser",
+        "//ml_drift_delegate/tflite:object_reader",
+        "//tflite:array",
+        "//tflite/c:common",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers//include/flatbuffers:flexbuffers",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:model",
     ],
 )
 
@@ -1806,6 +1824,7 @@ cc_test(
         ":litert_op_selector",
         ":sdpa_transposed_parser",
         ":short_conv_step_parser",
+        ":sparse_sdpa_transposed_parser",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",

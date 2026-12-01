@@ -279,8 +279,11 @@ absl::Status LiteRtOpSelector::GPUOperationFromNode(
                                           model_builder);
   }
   if (node.operation.type == kSparseSdpaTransposedType) {
+    const int param_index = inputs.size() > kSparseSdpaParamsGpuInput
+                                ? kSparseSdpaParamsGpuInput
+                                : -1;
     std::vector<::ml_drift::Value*> sdpa_inputs =
-        ResolveInputsWithBufferParam(/*param_index=*/-1, inputs, model_builder);
+        ResolveInputsWithBufferParam(param_index, inputs, model_builder);
     return CreateSparseSdpaTransposedFromNode(sdpa_inputs, outputs, node,
                                               model_builder);
   }
