@@ -117,6 +117,19 @@ inline void* DlOpen(const char* filename, int flags) {
       last_error += " or fallback '" + fallback_name + "'";
     }
     last_error += ": " + GetWindowsErrorString(error);
+  } else if (flags & RTLD_NODELETE) {
+    // Pin the module so subsequent DlClose/FreeLibrary calls keep it mapped,
+    // matching POSIX RTLD_NODELETE semantics.
+    HMODULE pinned = nullptr;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_PIN,
+                            reinterpret_cast<LPCSTR>(handle), &pinned)) {
+      DWORD error = GetLastError();
+      FreeLibrary(handle);
+      handle = nullptr;
+      last_error = "Failed to pin library '" + requested_name +
+                   "': " + GetWindowsErrorString(error);
+    }
   }
 
   return handle;
