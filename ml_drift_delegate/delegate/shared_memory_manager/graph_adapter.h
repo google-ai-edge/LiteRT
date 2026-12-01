@@ -101,6 +101,12 @@ class GraphAdapter {
   virtual uint32_t AddConstantInput(uint32_t global_tensor_id,
                                     const BHWC& shape, DataType type,
                                     uint32_t consumer_op_id) = 0;
+
+  // Sets the multipliers of the output channels of the quantized FullyConnected
+  // op `op_id` (`FullyConnectedInt{2,4,8}Attributes::output_multipliers`).
+  // Returns false and leaves the op unchanged if `op_id` is not such an op.
+  virtual bool SetFullyConnectedOutputMultipliers(
+      uint32_t op_id, const std::vector<float>& multipliers) = 0;
 };
 
 }  // namespace ml_drift

@@ -133,6 +133,11 @@ absl::Status CreateIfSymmetric(
         "Not an external-weight FullyConnected with 3 or 4 inputs.");
   }
   if (attr->zero_point.shape.o == 0) {
+    if (!attr->output_multipliers.data.empty()) {
+      return absl::InternalError(
+          "Output multipliers are not supported for a symmetric quantized "
+          "FullyConnected op.");
+    }
     return CreateFullyConnected(gpu_info, create_info, op_type, *attr, inputs,
                                 output, model_builder);
   } else if (inputs.size() == 3) {

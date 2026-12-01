@@ -14,12 +14,14 @@
 
 #include "ml_drift_delegate/delegate/shared_memory_manager/ir_graph_adapter.h"
 
+#include <any>
 #include <cstdint>
 
 #include "testing/base/public/gmock.h"
 #include "testing/base/public/gunit.h"
 #include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/ir_model.h"  // from @ml_drift
+#include "ml_drift/common/operations.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "tflite/core/c/common.h"
@@ -63,6 +65,24 @@ struct TestGraph {
     model.SetProducer(output_id, op_id);
   }
 };
+
+TEST(IrModelAdapterTest, SetFullyConnectedOutputMultipliers) {
+  TestGraph g;
+  IrModelAdapter adapter(g.model);
+
+  // The op has no attributes of a quantized FullyConnected op yet.
+  EXPECT_FALSE(
+      adapter.SetFullyConnectedOutputMultipliers(g.op_id, {0.5f, 1.0f}));
+
+  g.model.ops()[g.op_id]->attr = FullyConnectedInt4Attributes{};
+  EXPECT_TRUE(
+      adapter.SetFullyConnectedOutputMultipliers(g.op_id, {0.5f, 1.0f}));
+  const auto* attr =
+      std::any_cast<FullyConnectedInt4Attributes>(&g.model.op(g.op_id)->attr);
+  ASSERT_NE(attr, nullptr);
+  EXPECT_EQ(attr->output_multipliers.shape, Linear(2));
+  EXPECT_THAT(attr->output_multipliers.data, ElementsAre(0.5f, 1.0f));
+}
 
 TEST(IrModelAdapterTest, GetValueShape) {
   TestGraph g;

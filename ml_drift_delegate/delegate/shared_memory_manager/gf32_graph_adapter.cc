@@ -20,6 +20,7 @@
 
 #include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
+#include "ml_drift/common/operations.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "ml_drift/common/types.h"  // from @ml_drift
@@ -126,6 +127,12 @@ uint32_t GraphFloat32Adapter::AddConstantInput(uint32_t global_tensor_id,
   value->tensor.is_variable_input = false;
   graph_.AddConsumer(consumer_op_id, value->id);
   return value->id;
+}
+
+bool GraphFloat32Adapter::SetFullyConnectedOutputMultipliers(
+    uint32_t op_id, const std::vector<float>& multipliers) {
+  return ::ml_drift::SetFullyConnectedOutputMultipliers(
+      graph_.GetNode(op_id)->operation.attributes, multipliers);
 }
 
 }  // namespace ml_drift

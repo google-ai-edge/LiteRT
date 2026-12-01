@@ -14,6 +14,8 @@
 
 #include "ml_drift_delegate/delegate/shared_memory_manager/shared_memory_manager.h"
 
+#include <algorithm>
+#include <any>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -38,6 +40,7 @@
 #include "ml_drift/common/shape.h"  // from @ml_drift
 #include "ml_drift/common/task/gpu_tensor.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
+#include "ml_drift/common/types.h"  // from @ml_drift
 #include "ml_drift_delegate/delegate/shared_memory_manager/gf32_graph_adapter.h"
 #include "ml_drift_delegate/delegate/unowned_tensor_desc.h"
 #include "ml_drift_delegate/tflite/shared_const_tensor_map.h"
@@ -798,6 +801,307 @@ TEST(SharedMemoryManagerHostTest, IncompatibleLayoutsDoNotAlias) {
       Layout::kLinear);
   EXPECT_EQ(weights_map.at(id_hwc.value).weights->GetDescriptor().GetLayout(),
             Layout::kHWC);
+}
+
+// A model with int8 FullyConnected weights of shape [output_channels,
+// input_channels] that are quantized with `scales`: one scale for each output
+// channel, or a single scale for all of them.
+class AffineInt8WeightsModel {
+ public:
+  AffineInt8WeightsModel(const std::vector<float>& scales, int input_channels)
+      : AffineInt8WeightsModel(scales, scales.size(), input_channels) {}
+  AffineInt8WeightsModel(const std::vector<float>& scales, int output_channels,
+                         int input_channels)
+      : weights_data_(output_channels * input_channels, 1),
+        dims_{output_channels, input_channels} {
+    quantization_.scale = TfLiteFloatArrayCreate(scales.size());
+    std::copy(scales.begin(), scales.end(), quantization_.scale->data);
+    quantization_.zero_point = TfLiteIntArrayCreate(scales.size());
+    std::fill_n(quantization_.zero_point->data, scales.size(), 0);
+    quantization_.quantized_dimension = 0;
+    tensor_ = MakeConstTensor(kTfLiteInt8, dims_.array, weights_data_.data(),
+                              weights_data_.size());
+    tensor_.quantization = {kTfLiteAffineQuantization, &quantization_};
+    context_.tensors = &tensor_;
+    context_.tensors_size = 1;
+  }
+  AffineInt8WeightsModel(const AffineInt8WeightsModel&) = delete;
+  AffineInt8WeightsModel& operator=(const AffineInt8WeightsModel&) = delete;
+  ~AffineInt8WeightsModel() {
+    TfLiteFloatArrayFree(quantization_.scale);
+    TfLiteIntArrayFree(quantization_.zero_point);
+  }
+
+  TfLiteContext* context() { return &context_; }
+
+ private:
+  std::vector<int8_t> weights_data_;
+  IntArrayGuard dims_;
+  TfLiteAffineQuantization quantization_ = {};
+  TfLiteTensor tensor_ = {};
+  TfLiteContext context_ = {};
+};
+
+// Returns a GpuInfo of an OpenCL device that flushes FLOAT16 denormals to zero
+// (the default of GpuInfo), and can allocate the tensors of the tests.
+GpuInfo MakeOpenClGpuInfo() {
+  GpuInfo gpu_info = MakeDefaultGpuInfo();
+  gpu_info.opencl_info.buffer_max_size = 1024 * 1024;
+  gpu_info.opencl_info.max_allocation_size = 1024 * 1024;
+  return gpu_info;
+}
+
+// Returns the first `count` values of a FLOAT16 tensor.
+std::vector<float> ReadFp16Values(const GpuSpatialTensor& tensor, int count) {
+  const std::vector<uint8_t> data = CopyTensorData(tensor);
+  std::vector<float> values(count);
+  for (int i = 0; i < count; ++i) {
+    half value;
+    std::memcpy(&value, data.data() + i * sizeof(half), sizeof(half));
+    values[i] = static_cast<float>(value);
+  }
+  return values;
+}
+
+float RoundToFp16(float value) { return static_cast<float>(half(value)); }
+
+// Builds a graph with an int8 FullyConnected op with 4 input and 4 output
+// channels.
+BatchedFcGraph BuildAffineFcGraph() {
+  BatchedFcGraph fc_graph =
+      BuildBatchedFcGraph(OHWI(4, 1, 1, 4), OperationType::kFullyConnectedInt8);
+  fc_graph.fc_node->operation.attributes = FullyConnectedInt8Attributes{};
+  return fc_graph;
+}
+
+// Returns the output multipliers of an int8 FullyConnected op.
+std::vector<float> GetOutputMultipliers(const Node& fc_node) {
+  const auto* attributes = std::any_cast<FullyConnectedInt8Attributes>(
+      &fc_node.operation.attributes);
+  if (attributes == nullptr) {
+    ADD_FAILURE() << "The op has no FullyConnectedInt8Attributes.";
+    return {};
+  }
+  return attributes->output_multipliers.data;
+}
+
+// Registers the weights of `model` for the ops of `fc_graph` that consume them
+// and returns the values of their scales. `scale_input_index` is the index of
+// the scales in the inputs of the FullyConnected op of `fc_graph`.
+absl::StatusOr<std::vector<float>> RegisterWeightsAndReadScales(
+    const GpuInfo& gpu_info, AffineInt8WeightsModel& model,
+    BatchedFcGraph& fc_graph, int scale_input_index,
+    ValueIdToSharedTensorMap& weights_map,
+    ValueIdToSharedTensorMap& params_map) {
+  auto create_fn = [](TensorDescriptor& td, size_t,
+                      ::litert::ml_drift::ReleaseDataCallback,
+                      std::unique_ptr<GpuSpatialTensor>& out) {
+    out = std::make_unique<FakeGpuSpatialTensor>(td);
+    return absl::OkStatus();
+  };
+  ::litert::ml_drift::SharedTfliteTensor shared_info;
+  shared_info.tflite_tensor_id = 0;
+  shared_info.global_id = 77;
+  shared_info.oi_transposed = false;
+  CreateGpuModelInfo create_info = MakeCreateInfo();
+  create_info.precision = CalculationsPrecision::kF16;
+
+  SharedMemoryManager manager(
+      gpu_info, create_info,
+      std::make_unique<GraphFloat32Adapter>(fc_graph.graph), create_fn,
+      model.context(), weights_map, params_map,
+      /*has_prepacked_tflite_tensors=*/false,
+      /*serialization_cache=*/nullptr, /*madvise_original_tensors=*/false);
+  absl::flat_hash_map<ValueId, SharedMemoryManager::GlobalId> external_tensors;
+  const absl::Status status = manager.RegisterExternalConstantTensors(
+      fc_graph.weights->id, shared_info, external_tensors);
+  if (!status.ok()) {
+    return status;
+  }
+
+  const std::vector<Value*> fc_inputs =
+      fc_graph.graph.FindInputs(fc_graph.fc_node->id);
+  if (scale_input_index >= fc_inputs.size()) {
+    return absl::InternalError("The op has too few inputs.");
+  }
+  const uint32_t scale_global_id =
+      external_tensors.at(fc_inputs[scale_input_index]->id).value;
+  const GpuSpatialTensor& scales = *params_map.at(scale_global_id).weights;
+  return ReadFp16Values(scales, scales.GetDescriptor().GetBHWCShape().c);
+}
+
+TEST(SharedMemoryManagerHostTest,
+     AffineDenormalFp16ScalesAreNormalizedWithOutputMultipliers) {
+  // The first two scales are denormal in FLOAT16: 2^-17 <= 1e-5 < 2^-16 and
+  // 2^-15 <= 5e-5 < 2^-14.
+  AffineInt8WeightsModel model({1.0e-5f, 5.0e-5f, 1.0e-3f, 0.5f},
+                               /*input_channels=*/4);
+  ValueIdToSharedTensorMap weights_map;
+  ValueIdToSharedTensorMap params_map;
+
+  // The first signature creates the scales, the second one reuses them.
+  for (int signature = 0; signature < 2; ++signature) {
+    SCOPED_TRACE(signature);
+    BatchedFcGraph fc_graph = BuildAffineFcGraph();
+    const absl::StatusOr<std::vector<float>> scales =
+        RegisterWeightsAndReadScales(MakeOpenClGpuInfo(), model, fc_graph,
+                                     /*scale_input_index=*/2, weights_map,
+                                     params_map);
+
+    ASSERT_OK(scales);
+    EXPECT_THAT(*scales,
+                testing::ElementsAre(RoundToFp16(8.0e-5f), RoundToFp16(1.0e-4f),
+                                     RoundToFp16(1.0e-3f), 0.5f));
+    EXPECT_THAT(GetOutputMultipliers(*fc_graph.fc_node),
+                testing::ElementsAre(0.125f, 0.5f, 1.0f, 1.0f));
+  }
+}
+
+TEST(SharedMemoryManagerHostTest,
+     AffineDenormalFp16ScalesSetOutputMultipliersOfAllConsumers) {
+  AffineInt8WeightsModel model({1.0e-5f, 5.0e-5f, 1.0e-3f, 0.5f},
+                               /*input_channels=*/4);
+  ValueIdToSharedTensorMap weights_map;
+  ValueIdToSharedTensorMap params_map;
+  BatchedFcGraph fc_graph = BuildAffineFcGraph();
+  // A second op of the graph consumes the same weights.
+  Node* second_fc_node = fc_graph.graph.NewNode();
+  second_fc_node->operation.type = ToString(OperationType::kFullyConnectedInt8);
+  second_fc_node->operation.attributes = FullyConnectedInt8Attributes{};
+  Value* second_input = fc_graph.graph.NewValue();
+  second_input->tensor.shape = fc_graph.input->tensor.shape;
+  second_input->tensor.type = DataType::kFloat32;
+  Value* second_output = fc_graph.graph.NewValue();
+  second_output->tensor.shape = fc_graph.output->tensor.shape;
+  second_output->tensor.type = DataType::kFloat32;
+  fc_graph.graph.AddConsumer(second_fc_node->id, second_input->id);
+  fc_graph.graph.AddConsumer(second_fc_node->id, fc_graph.weights->id);
+  fc_graph.graph.SetProducer(second_fc_node->id, second_output->id);
+
+  const absl::StatusOr<std::vector<float>> scales =
+      RegisterWeightsAndReadScales(MakeOpenClGpuInfo(), model, fc_graph,
+                                   /*scale_input_index=*/2, weights_map,
+                                   params_map);
+
+  ASSERT_OK(scales);
+  EXPECT_THAT(*scales,
+              testing::ElementsAre(RoundToFp16(8.0e-5f), RoundToFp16(1.0e-4f),
+                                   RoundToFp16(1.0e-3f), 0.5f));
+  EXPECT_THAT(GetOutputMultipliers(*fc_graph.fc_node),
+              testing::ElementsAre(0.125f, 0.5f, 1.0f, 1.0f));
+  EXPECT_THAT(GetOutputMultipliers(*second_fc_node),
+              testing::ElementsAre(0.125f, 0.5f, 1.0f, 1.0f));
+}
+
+TEST(SharedMemoryManagerHostTest,
+     AffineDenormalFp16ScaleOfAllChannelsIsNormalized) {
+  // All 4 output channels share a single scale, which is denormal in FLOAT16.
+  AffineInt8WeightsModel model({1.0e-5f}, /*output_channels=*/4,
+                               /*input_channels=*/4);
+  ValueIdToSharedTensorMap weights_map;
+  ValueIdToSharedTensorMap params_map;
+  BatchedFcGraph fc_graph = BuildAffineFcGraph();
+
+  const absl::StatusOr<std::vector<float>> scales =
+      RegisterWeightsAndReadScales(MakeOpenClGpuInfo(), model, fc_graph,
+                                   /*scale_input_index=*/2, weights_map,
+                                   params_map);
+
+  // The op still gets a multiplier for each output channel.
+  ASSERT_OK(scales);
+  EXPECT_THAT(*scales, testing::ElementsAre(RoundToFp16(8.0e-5f)));
+  EXPECT_THAT(GetOutputMultipliers(*fc_graph.fc_node),
+              testing::ElementsAre(0.125f, 0.125f, 0.125f, 0.125f));
+}
+
+TEST(SharedMemoryManagerHostTest,
+     AffineDenormalFp16ScalesAreNormalizedForOpWithBias) {
+  AffineInt8WeightsModel model({1.0e-5f, 5.0e-5f, 1.0e-3f, 0.5f},
+                               /*input_channels=*/4);
+  ValueIdToSharedTensorMap weights_map;
+  ValueIdToSharedTensorMap params_map;
+  BatchedFcGraph fc_graph = BuildAffineFcGraph();
+  Value* bias = fc_graph.graph.NewValue();
+  bias->tensor.shape = BHWC(1, 1, 1, 4);
+  bias->tensor.type = DataType::kFloat32;
+  fc_graph.graph.AddConsumer(fc_graph.fc_node->id, bias->id);
+
+  const absl::StatusOr<std::vector<float>> scales =
+      RegisterWeightsAndReadScales(MakeOpenClGpuInfo(), model, fc_graph,
+                                   /*scale_input_index=*/3, weights_map,
+                                   params_map);
+
+  ASSERT_OK(scales);
+  EXPECT_THAT(*scales,
+              testing::ElementsAre(RoundToFp16(8.0e-5f), RoundToFp16(1.0e-4f),
+                                   RoundToFp16(1.0e-3f), 0.5f));
+  EXPECT_THAT(GetOutputMultipliers(*fc_graph.fc_node),
+              testing::ElementsAre(0.125f, 0.5f, 1.0f, 1.0f));
+}
+
+TEST(SharedMemoryManagerHostTest,
+     AffineDenormalFp16ScalesAreRewrittenForOtherConsumers) {
+  AffineInt8WeightsModel model({1.0e-5f, 5.0e-5f, 1.0e-3f, 0.5f},
+                               /*input_channels=*/4);
+  ValueIdToSharedTensorMap weights_map;
+  ValueIdToSharedTensorMap params_map;
+  // The op that consumes the weights doesn't apply output multipliers.
+  BatchedFcGraph fc_graph =
+      BuildBatchedFcGraph(OHWI(4, 1, 1, 4), OperationType::kBatchedMatmul);
+
+  const absl::StatusOr<std::vector<float>> scales =
+      RegisterWeightsAndReadScales(MakeOpenClGpuInfo(), model, fc_graph,
+                                   /*scale_input_index=*/2, weights_map,
+                                   params_map);
+
+  // The denormal scales are the smallest normal FLOAT16 value instead.
+  ASSERT_OK(scales);
+  EXPECT_THAT(*scales, testing::ElementsAre(RoundToFp16(6.1035e-5f),
+                                            RoundToFp16(6.1035e-5f),
+                                            RoundToFp16(1.0e-3f), 0.5f));
+}
+
+TEST(SharedMemoryManagerHostTest,
+     NormalizedScalesCannotBeSharedWithOtherConsumers) {
+  AffineInt8WeightsModel model({1.0e-5f, 5.0e-5f, 1.0e-3f, 0.5f},
+                               /*input_channels=*/4);
+  ValueIdToSharedTensorMap weights_map;
+  ValueIdToSharedTensorMap params_map;
+  BatchedFcGraph fc_graph = BuildAffineFcGraph();
+  ASSERT_OK(RegisterWeightsAndReadScales(MakeOpenClGpuInfo(), model, fc_graph,
+                                         /*scale_input_index=*/2, weights_map,
+                                         params_map));
+
+  // An op of a later signature that doesn't apply output multipliers can't
+  // use the normalized scales.
+  BatchedFcGraph other_graph =
+      BuildBatchedFcGraph(OHWI(4, 1, 1, 4), OperationType::kBatchedMatmul);
+  EXPECT_THAT(RegisterWeightsAndReadScales(
+                  MakeOpenClGpuInfo(), model, other_graph,
+                  /*scale_input_index=*/2, weights_map, params_map),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+}
+
+TEST(SharedMemoryManagerHostTest,
+     AffineDenormalFp16ScalesAreKeptIfDenormalsAreSupported) {
+  AffineInt8WeightsModel model({1.0e-5f, 5.0e-5f, 1.0e-3f, 0.5f},
+                               /*input_channels=*/4);
+  ValueIdToSharedTensorMap weights_map;
+  ValueIdToSharedTensorMap params_map;
+  BatchedFcGraph fc_graph = BuildAffineFcGraph();
+  GpuInfo gpu_info = MakeOpenClGpuInfo();
+  gpu_info.opencl_info.is_fp16_ftz_hardware_forced = false;
+
+  const absl::StatusOr<std::vector<float>> scales =
+      RegisterWeightsAndReadScales(gpu_info, model, fc_graph,
+                                   /*scale_input_index=*/2, weights_map,
+                                   params_map);
+
+  ASSERT_OK(scales);
+  EXPECT_THAT(*scales,
+              testing::ElementsAre(RoundToFp16(1.0e-5f), RoundToFp16(5.0e-5f),
+                                   RoundToFp16(1.0e-3f), 0.5f));
+  EXPECT_THAT(GetOutputMultipliers(*fc_graph.fc_node), testing::IsEmpty());
 }
 
 }  // namespace

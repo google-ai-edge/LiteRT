@@ -51,6 +51,8 @@ class GraphFloat32Adapter : public GraphAdapter {
 
   uint32_t AddConstantInput(uint32_t global_tensor_id, const BHWC& shape,
                             DataType type, uint32_t consumer_op_id) override;
+  bool SetFullyConnectedOutputMultipliers(
+      uint32_t op_id, const std::vector<float>& multipliers) override;
 
  private:
   GraphFloat32& graph_;

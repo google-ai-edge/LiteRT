@@ -20,6 +20,7 @@
 
 #include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/ir_model.h"  // from @ml_drift
+#include "ml_drift/common/operations.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "ml_drift/common/types.h"  // from @ml_drift
@@ -154,6 +155,15 @@ uint32_t IrModelAdapter::AddConstantInput(uint32_t global_tensor_id,
   };
   graph_.AddConsumer(value->id, consumer_op_id);
   return static_cast<uint32_t>(value->id);
+}
+
+bool IrModelAdapter::SetFullyConnectedOutputMultipliers(
+    uint32_t op_id, const std::vector<float>& multipliers) {
+  if (op_id >= graph_.ops().size() || graph_.ops()[op_id] == nullptr) {
+    return false;
+  }
+  return ::ml_drift::SetFullyConnectedOutputMultipliers(
+      graph_.ops()[op_id]->attr, multipliers);
 }
 
 }  // namespace ml_drift
