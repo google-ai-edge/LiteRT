@@ -231,6 +231,40 @@ selects.config_setting_group(
     ],
 )
 
+# Enables OpenGL tensor buffers on desktop Linux, for builds that link an
+# EGL/GLES implementation. Sets LITERT_ENABLE_LINUX_OPENGL_SUPPORT through
+# `:build_config` (see LITERT_HAS_OPENGL_SUPPORT in litert/c/litert_common.h) and
+# adds the GL dependencies. No effect on other platforms or on CPU-only builds.
+bool_flag(
+    name = "enable_linux_opengl",
+    build_setting_default = False,
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "linux_opengl_flag",
+    flag_values = {":enable_linux_opengl": "true"},
+)
+
+selects.config_setting_group(
+    name = "linux_opengl_enabled",
+    match_all = [
+        ":linux_opengl_flag",
+        ":linux_gpu_enabled",
+    ],
+    visibility = ["//third_party/odml/litert:__subpackages__"],
+)
+
+# Matches builds where LITERT_HAS_OPENGL_SUPPORT is 1.
+selects.config_setting_group(
+    name = "opengl_enabled",
+    match_any = [
+        ":android_gpu_enabled",
+        ":linux_opengl_enabled",
+    ],
+    visibility = ["//third_party/odml/litert:__subpackages__"],
+)
+
 selects.config_setting_group(
     name = "android_gpu_mldrift_compatibility_check_enabled",
     match_all = [
@@ -315,7 +349,10 @@ cc_library(
     name = "build_config",
     hdrs = [":build_config_header"],
     compatible_with = get_compatible_with_portable(),
-    defines = litert_platform_defines(),
+    defines = litert_platform_defines() + select({
+        ":linux_opengl_enabled": ["LITERT_ENABLE_LINUX_OPENGL_SUPPORT"],
+        "//conditions:default": [],
+    }),
     include_prefix = "third_party/odml/litert/litert/build_common",
     strip_include_prefix = "",
     visibility = ["//visibility:public"],

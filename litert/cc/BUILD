@@ -438,6 +438,14 @@ litert_device_test(
 #             "@ml_drift//ml_drift/gl:portable",
 #             "//litert/runtime/accelerators/gpu:ml_drift_cl_gl_accelerator",  # buildcleaner: keep
 #         ],
+#         "//litert/build_common:linux_opengl_enabled": [
+#             "@ml_drift//ml_drift/cl:cl_device",
+#             "@ml_drift//ml_drift/cl:gl_interop",
+#             "@ml_drift//ml_drift/cl:opencl_wrapper",
+#             "@ml_drift//ml_drift/gl:egl_environment",
+#             "@ml_drift//ml_drift/gl:portable",
+#             "//litert/runtime/accelerators/gpu:ml_drift_cl_gl_accelerator",  # buildcleaner: keep
+#         ],
 #         "//conditions:default": [
 #             "//litert/runtime/accelerators/gpu:ml_drift_cl_accelerator",  # buildcleaner: keep
 #         ],
@@ -1243,6 +1251,10 @@ cc_test(
 #         "@opencl_headers",
 #     ] + select({
 #         "//litert:android": [
+#             "@ml_drift//ml_drift/cl:gl_interop",
+#             "@ml_drift//ml_drift/gl:egl_environment",
+#         ],
+#         "//litert/build_common:linux_opengl_enabled": [
 #             "@ml_drift//ml_drift/cl:gl_interop",
 #             "@ml_drift//ml_drift/gl:egl_environment",
 #         ],

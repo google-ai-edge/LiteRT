@@ -90,7 +90,7 @@ cc_library(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/synchronization",
     ] + gles_deps() + select({
-        "//litert/build_common:android_gpu_enabled": [
+        "//litert/build_common:opengl_enabled": [
             "@ml_drift//ml_drift/gl:egl_environment",
             "@ml_drift//ml_drift/gl:gl_call",
             "@ml_drift//ml_drift/gl:gl_errors",
@@ -185,7 +185,7 @@ cc_library(
         "//litert/c/internal:litert_logging",
         "@com_google_absl//absl/synchronization",
     ] + select({
-        "//litert/build_common:android_gpu_enabled": [
+        "//litert/build_common:opengl_enabled": [
             "@ml_drift//ml_drift/gl:gl_call",
             "@ml_drift//ml_drift/gl:portable",
         ],
@@ -274,7 +274,7 @@ RUNTIME_TENSOR_BUFFER_HEADER_DEPS = [
     "//litert/cc:litert_macros",
     "@opencl_headers",
 ] + select({
-    "//litert/build_common:android_gpu_enabled": [
+    "//litert/build_common:opengl_enabled": [
         ":gl_buffer",
         ":gl_texture",
         "@ml_drift//ml_drift/gl:egl_environment",
@@ -470,6 +470,10 @@ GPU_ENVIRONMENT_DEPS = [
     "@opencl_headers",
 ] + select({
     "//litert:android": [
+        "@ml_drift//ml_drift/cl:gl_interop",
+        "@ml_drift//ml_drift/gl:egl_environment",
+    ],
+    "//litert/build_common:linux_opengl_enabled": [
         "@ml_drift//ml_drift/cl:gl_interop",
         "@ml_drift//ml_drift/gl:egl_environment",
     ],
@@ -993,6 +997,10 @@ cc_test(
         "@com_google_absl//absl/types:span",
     ] + gtest_main_no_heapcheck_deps() + select({
         "//litert:android": [
+            "@ml_drift//ml_drift/gl:egl_environment",
+            "@ml_drift//ml_drift/gl:portable",
+        ],
+        "//litert/build_common:linux_opengl_enabled": [
             "@ml_drift//ml_drift/gl:egl_environment",
             "@ml_drift//ml_drift/gl:portable",
         ],

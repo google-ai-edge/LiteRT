@@ -146,6 +146,18 @@ LITERT_DEFINE_HANDLE(LiteRtExternalLiteRtBufferContext);
 #define LITERT_HAS_SYNC_FENCE_SUPPORT 0
 #endif
 
+// Desktop Linux has no OpenGL ES by default. Builds that link an EGL/GLES
+// implementation opt in by defining LITERT_ENABLE_LINUX_OPENGL_SUPPORT for the
+// runtime, the GPU accelerator and the application alike. Bazel builds set the
+// `enable_linux_opengl` flag of litert/build_common, which adds the define and
+// the GL dependencies; other build systems define the macro directly.
+#if defined(__linux__) && !defined(__ANDROID__) && \
+    defined(LITERT_ENABLE_LINUX_OPENGL_SUPPORT)
+#define LITERT_LINUX_OPENGL_DEFAULT 1
+#else
+#define LITERT_LINUX_OPENGL_DEFAULT 0
+#endif
+
 #if defined(__ANDROID__)
 #define LITERT_HAS_AHWB_SUPPORT_DEFAULT 1
 #define LITERT_HAS_OPENGL_SUPPORT_DEFAULT 1
@@ -154,7 +166,7 @@ LITERT_DEFINE_HANDLE(LiteRtExternalLiteRtBufferContext);
 #define LITERT_HAS_FASTRPC_SUPPORT_DEFAULT 1
 #elif defined(__linux__) && defined(__aarch64__)
 #define LITERT_HAS_AHWB_SUPPORT_DEFAULT 0
-#define LITERT_HAS_OPENGL_SUPPORT_DEFAULT 0
+#define LITERT_HAS_OPENGL_SUPPORT_DEFAULT LITERT_LINUX_OPENGL_DEFAULT
 #define LITERT_HAS_ION_SUPPORT_DEFAULT 1
 #define LITERT_HAS_DMABUF_SUPPORT_DEFAULT 0
 #define LITERT_HAS_FASTRPC_SUPPORT_DEFAULT 1
@@ -167,7 +179,7 @@ LITERT_DEFINE_HANDLE(LiteRtExternalLiteRtBufferContext);
 // copybara:uncomment_end
 #else
 #define LITERT_HAS_AHWB_SUPPORT_DEFAULT 0
-#define LITERT_HAS_OPENGL_SUPPORT_DEFAULT 0
+#define LITERT_HAS_OPENGL_SUPPORT_DEFAULT LITERT_LINUX_OPENGL_DEFAULT
 #define LITERT_HAS_ION_SUPPORT_DEFAULT 0
 #define LITERT_HAS_DMABUF_SUPPORT_DEFAULT 0
 #define LITERT_HAS_FASTRPC_SUPPORT_DEFAULT 0

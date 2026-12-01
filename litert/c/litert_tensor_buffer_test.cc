@@ -674,12 +674,14 @@ TEST(TensorBuffer, GlBuffer) {
   ASSERT_EQ(offset, 0);
 
   void* host_mem_addr;
-  ASSERT_EQ(LiteRtLockTensorBuffer(tensor_buffer, &host_mem_addr),
+  ASSERT_EQ(LiteRtLockTensorBuffer(tensor_buffer, &host_mem_addr,
+                                   kLiteRtTensorBufferLockModeWrite),
             kLiteRtStatusOk);
   std::memcpy(host_mem_addr, kTensorData, sizeof(kTensorData));
   ASSERT_EQ(LiteRtUnlockTensorBuffer(tensor_buffer), kLiteRtStatusOk);
 
-  ASSERT_EQ(LiteRtLockTensorBuffer(tensor_buffer, &host_mem_addr),
+  ASSERT_EQ(LiteRtLockTensorBuffer(tensor_buffer, &host_mem_addr,
+                                   kLiteRtTensorBufferLockModeRead),
             kLiteRtStatusOk);
   ASSERT_EQ(std::memcmp(host_mem_addr, kTensorData, sizeof(kTensorData)), 0);
   ASSERT_EQ(LiteRtUnlockTensorBuffer(tensor_buffer), kLiteRtStatusOk);
