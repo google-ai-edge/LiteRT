@@ -60,8 +60,12 @@ std::optional<ProfileStepRange> ParseProfileStepRange(absl::string_view spec);
 // Profiling: set `LRT_XNN_PROFILE=1` to log a per-operator time summary of
 // `Run()`. By default only each runner's first invocation (the cold run) is
 // logged; set `LRT_XNN_PROFILE_STEP` to `N`, `N-M`, `N-`, or `all` to log warm
-// invocations instead (for a decode pass, invocation N is decode step N). Both
-// variables are read once per process.
+// invocations instead (for a decode pass, invocation N is decode step N). The
+// summary aggregates by operator type; set `LRT_XNN_PROFILE_TOP_NODES=N` to
+// also log the N slowest individual operators of each logged invocation. Only
+// the operator's index (position in XNNPACK's profiling order), name, and time
+// are logged: `xnn_get_runtime_profiling_info` does not expose operator shapes
+// or value dimensions. All variables are read once per process.
 class XnnpackRunner : public NnpackRunner {
  public:
   struct RuntimeDeleter {

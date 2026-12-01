@@ -111,3 +111,25 @@ cc_test(
         "@com_google_googletest//:gtest_main",
     ],
 )
+
+cc_test(
+    name = "runner_profiling_top_nodes_test",
+    srcs = ["runner_profiling_test.cc"],
+    env = {
+        "LRT_XNN_PROFILE": "1",
+        "LRT_XNN_PROFILE_TOP_NODES": "2",
+    },
+    deps = [
+        ":runner",
+        "//tensor",
+        "//tensor:arithmetic",
+        "//tensor:buffer",
+        "//tensor:datatypes",
+        "//tensor/backends/xnnpack:arithmetic",
+        "//tensor/utils:matchers",
+        "@com_google_absl//absl/base:log_severity",
+        "@com_google_absl//absl/log:scoped_mock_log",
+        "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest_main",
+    ],
+)

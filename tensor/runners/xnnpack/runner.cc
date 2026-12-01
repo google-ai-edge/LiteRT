@@ -83,7 +83,7 @@ using ::litert::tensor::xnnpack_runner_internal::ProfileStepRange;
 
 // `LRT_XNN_PROFILE=1` logs a per-operator time summary of the runtime
 // invocations selected by `LRT_XNN_PROFILE_STEP` (default: the first one only).
-// Both variables are read once.
+// All `LRT_XNN_PROFILE*` variables are read once.
 bool IsXnnProfilingEnabled() {
   static const bool enabled = [] {
     const char* env = std::getenv("LRT_XNN_PROFILE");
@@ -106,6 +106,25 @@ const ProfileStepRange& XnnProfileSteps() {
     return *parsed;
   }();
   return steps;
+}
+
+// `LRT_XNN_PROFILE_TOP_NODES=N` additionally logs the N slowest individual
+// operators of each profiled invocation (default 0: off). Read once.
+size_t XnnProfileTopNodes() {
+  static const size_t top_nodes = [] {
+    const char* env = std::getenv("LRT_XNN_PROFILE_TOP_NODES");
+    if (env == nullptr || env[0] == '\0') return size_t{0};
+    size_t parsed = 0;
+    if (!absl::SimpleAtoi(env, &parsed)) {
+      ABSL_LOG(WARNING) << "Ignoring malformed LRT_XNN_PROFILE_TOP_NODES='"
+                        << env
+                        << "' (expected a non-negative integer); not logging "
+                           "per-operator timings.";
+      return size_t{0};
+    }
+    return parsed;
+  }();
+  return top_nodes;
 }
 
 void PrintXnnProfileSummary(xnn_runtime_t rt, size_t invocation) {
@@ -137,13 +156,16 @@ void PrintXnnProfileSummary(xnn_runtime_t rt, size_t invocation) {
     size_t count = 0;
     uint64_t total_us = 0;
   };
-  // The names point into `names_buf`, which outlives both containers.
+  // The names point into `names_buf`, which outlives all containers below.
+  std::vector<absl::string_view> names;
+  names.reserve(num_ops);
   absl::flat_hash_map<absl::string_view, OperatorStats> by_name;
   uint64_t total_us = 0;
   const char* name_ptr = names_buf.data();
   for (size_t i = 0; i < num_ops; ++i) {
     const absl::string_view name(name_ptr);
     name_ptr += name.size() + 1;
+    names.push_back(name);
     OperatorStats& stats = by_name[name];
     stats.count += 1;
     stats.total_us += timings[i];
@@ -166,6 +188,30 @@ void PrintXnnProfileSummary(xnn_runtime_t rt, size_t invocation) {
         static_cast<double>(stats.total_us) / stats.count);
   }
   ABSL_LOG(INFO) << summary;
+
+  const size_t top_nodes = std::min(XnnProfileTopNodes(), num_ops);
+  if (top_nodes == 0) return;
+  // Per-operator breakdown: the per-type totals above cannot tell which of
+  // many same-typed nodes (e.g. fully connected layers of different shapes)
+  // dominate. The index is the operator's position in XNNPACK's profiling
+  // order, which matches the runtime's execution order.
+  std::vector<size_t> order(num_ops);
+  for (size_t i = 0; i < num_ops; ++i) order[i] = i;
+  absl::c_partial_sort(order, order.begin() + top_nodes,
+                       [&timings](size_t a, size_t b) {
+                         return timings[a] > timings[b];
+                       });
+  std::string top = absl::StrFormat(
+      "XNNPACK profile top nodes (invocation %zu, %zu slowest of %zu ops):",
+      invocation, top_nodes, num_ops);
+  for (size_t rank = 0; rank < top_nodes; ++rank) {
+    const size_t i = order[rank];
+    absl::StrAppendFormat(
+        &top, "\n  #%-5zu %-52s %8.3f ms (%5.1f%%)", i, names[i],
+        timings[i] / 1000.0,
+        total_us > 0 ? (100.0 * timings[i] / total_us) : 0.0);
+  }
+  ABSL_LOG(INFO) << top;
 }
 
 }  // namespace
