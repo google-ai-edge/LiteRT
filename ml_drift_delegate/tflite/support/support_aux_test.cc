@@ -53,6 +53,7 @@ TEST(SupportAuxTest, CheckFusedActivation) {
 class CheckPopulateTensorTest : public ::testing::Test {
  protected:
   void SetUp() override {
+    tensor_.type = kTfLiteInt8;
     tensor_.quantization.type = kTfLiteAffineQuantization;
     quant_params_.quantized_dimension = 0;
     scale_arr_ = TfLiteFloatArrayCreate(1);
@@ -76,11 +77,11 @@ class CheckPopulateTensorTest : public ::testing::Test {
     TfLiteIntArrayFree(dims_);
   }
 
-  TfLiteTensor tensor_;
-  TfLiteAffineQuantization quant_params_;
-  TfLiteFloatArray* scale_arr_;
-  TfLiteIntArray* zp_arr_;
-  TfLiteIntArray* dims_;
+  TfLiteTensor tensor_{};
+  TfLiteAffineQuantization quant_params_{};
+  TfLiteFloatArray* scale_arr_ = nullptr;
+  TfLiteIntArray* zp_arr_ = nullptr;
+  TfLiteIntArray* dims_ = nullptr;
 };
 
 TEST_F(CheckPopulateTensorTest, ValidTensors) {
@@ -119,6 +120,31 @@ TEST_F(CheckPopulateTensorTest, InvalidQuantizationType) {
       StatusIs(absl::StatusCode::kInvalidArgument,
                HasSubstr("quantization.type must be "
                          "kTfLiteAffineQuantization")));
+}
+
+TEST_F(CheckPopulateTensorTest, Float32ConstantQuantizationChecks) {
+  // Unquantized int32 is allowed (plain element-wise cast).
+  tensor_.type = kTfLiteInt32;
+  tensor_.quantization = {kTfLiteNoQuantization, nullptr};
+  EXPECT_OK(
+      (CheckPopulateTensor<::ml_drift::Scalar, ::ml_drift::DataType::kFloat32>(
+          &tensor_)));
+
+  // Non-affine quantized int8 is rejected.
+  tensor_.type = kTfLiteInt8;
+  TfLiteBlockwiseQuantizationV2 bw = {};
+  tensor_.quantization = {kTfLiteBlockwiseQuantizationV2, &bw};
+  EXPECT_THAT(
+      (CheckPopulateTensor<::ml_drift::Scalar, ::ml_drift::DataType::kFloat32>(
+          &tensor_)),
+      StatusIs(absl::StatusCode::kUnimplemented));
+
+  // Malformed affine quantized int8 (null params) is rejected.
+  tensor_.quantization = {kTfLiteAffineQuantization, nullptr};
+  EXPECT_THAT(
+      (CheckPopulateTensor<::ml_drift::Scalar, ::ml_drift::DataType::kFloat32>(
+          &tensor_)),
+      StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 TEST_F(CheckPopulateTensorTest, InvalidQuantizedDimension) {

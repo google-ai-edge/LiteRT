@@ -3453,6 +3453,38 @@ TEST(ArithmeticBinaryElementwiseOperationParserTest,
           .ok());
 }
 
+TEST(ArithmeticBinaryElementwiseOperationParserTest,
+     RejectsNonAffineAndMalformedConstInput) {
+  for (const std::vector<int>& shape :
+       {std::vector<int>{1, 1, 1, 1}, std::vector<int>{1, 2, 2, 2}}) {
+    auto context = std::make_unique<StubTfLiteContext>(
+        kTfLiteBuiltinAdd, /*op_version=*/2, /*num_inputs=*/2, shape);
+    context->QuantizeTensor(1, kTfLiteInt8);
+    context->QuantizeTensor(3, kTfLiteInt8);
+    context->SetTensorType(2, kTfLiteInt8, kTfLiteMmapRo);
+    auto parser = NewOperationParser(context->node(), context->registration(),
+                                     /*allow_quant_ops=*/true);
+
+    // Blockwise quantized constant input must be rejected.
+    TfLiteBlockwiseQuantizationV2 bw = {};
+    context->tensor(2)->quantization = {kTfLiteBlockwiseQuantizationV2, &bw};
+    EXPECT_FALSE(
+        parser
+            ->IsSupported(context.get(), context->node(),
+                          context->registration())
+            .ok());
+
+    // Malformed affine quantized constant input (null params) must be rejected.
+    context->tensor(2)->quantization = {kTfLiteAffineQuantization, nullptr};
+    EXPECT_FALSE(
+        parser
+            ->IsSupported(context.get(), context->node(),
+                          context->registration())
+            .ok());
+    context->tensor(2)->quantization = {kTfLiteNoQuantization, nullptr};
+  }
+}
+
 class FullyConnectedOperationParserTest : public testing::Test {
   void SetUp() override {
     context_ = std::make_unique<StubTfLiteContext>(

@@ -26,6 +26,7 @@
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "ml_drift/common/data_type.h"  // from @ml_drift
+#include "ml_drift_delegate/tflite/ir_model_builder_helper.h"
 #include "ml_drift_delegate/tflite/operation_parser.h"
 #include "tflite/c/builtin_op_data.h"
 #include "tflite/c/common.h"
@@ -111,7 +112,15 @@ inline absl::Status CheckPopulateTensor(
       return absl::InvalidArgumentError(
           "quant_params->zero_point must not be null for quantized tensors.");
     }
-  } else if constexpr (Type != ::ml_drift::DataType::kFloat32) {
+  } else if constexpr (Type == ::ml_drift::DataType::kFloat32) {
+    if (tflite_tensor->type == kTfLiteInt4 ||
+        tflite_tensor->type == kTfLiteInt8 ||
+        tflite_tensor->type == kTfLiteUInt8 ||
+        tflite_tensor->type == kTfLiteInt32) {
+      ABSL_RETURN_IF_ERROR(
+          ValidateFloat32ConvertibleQuantization(*tflite_tensor));
+    }
+  } else {
     ABSL_RETURN_IF_ERROR(CheckAllDimensions<ShapeT>(tflite_tensor->dims));
     if (enable_spanned_weights) {
       return absl::InvalidArgumentError(

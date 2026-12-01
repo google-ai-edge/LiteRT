@@ -400,6 +400,7 @@ void ParseInputsWithConstTensor(
       constant_tensor->type == kTfLiteFloat16 ||
       (constant_tensor->quantization.type ==
            TfLiteQuantizationType::kTfLiteAffineQuantization &&
+       ValidateFloat32ConvertibleQuantization(*constant_tensor).ok() &&
        (constant_tensor->type == kTfLiteInt8 ||
         constant_tensor->type == kTfLiteUInt8 ||
         constant_tensor->type == kTfLiteInt4 ||

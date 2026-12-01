@@ -152,7 +152,8 @@ void CopyData<float>(const TfLiteTensor& src, float* dst) {
       dtype == kTfLiteInt4 ||     //
       dtype == kTfLiteInt8 ||     //
       dtype == kTfLiteUInt8 ||    //
-      dtype == kTfLiteInt32) {
+      dtype == kTfLiteInt32 ||    //
+      dtype == kTfLiteBool) {
     CopyFloat32Data(&src, dst);
     return;
   }

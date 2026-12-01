@@ -3035,6 +3035,18 @@ class ElementwiseOperationParser : public TFLiteOperationParser {
       return false;
     }
 
+    if (constant_tensor->type == kTfLiteInt4 ||
+        constant_tensor->type == kTfLiteInt8 ||
+        constant_tensor->type == kTfLiteUInt8) {
+      if (const absl::Status status =
+              ValidateFloat32ConvertibleQuantization(*constant_tensor);
+          !status.ok()) {
+        ABSL_LOG(ERROR) << GetTensorDebugString(constant_tensor) << ": "
+                        << status.message();
+        return false;
+      }
+    }
+
     const TfLiteIntArray* constant_dims = constant_tensor->dims;
     const bool convertible_to_f32 =
         constant_tensor->type == kTfLiteFloat32 ||
@@ -3158,6 +3170,7 @@ class ElementwiseOperationParser : public TFLiteOperationParser {
         constant_tensor->type == kTfLiteFloat16 ||
         (constant_tensor->quantization.type ==
              TfLiteQuantizationType::kTfLiteAffineQuantization &&
+         ValidateFloat32ConvertibleQuantization(*constant_tensor).ok() &&
          (constant_tensor->type == kTfLiteInt8 ||
           constant_tensor->type == kTfLiteUInt8 ||
           constant_tensor->type == kTfLiteInt4));

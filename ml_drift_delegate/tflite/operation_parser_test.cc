@@ -300,6 +300,34 @@ TEST(OperationParserTest, PreCheckCopyDataFloatSrc) {
     float dst;
     EXPECT_OK(PreCheckCopyData(src, &dst));
   }
+  {  // Succeeds with bool src.
+    bool data = true;
+    SimpleConstTensor src(kTfLiteBool, {1}, absl::MakeSpan(&data, 1));
+    float dst;
+    EXPECT_OK(PreCheckCopyData(src, &dst));
+  }
+  {  // Succeeds with unquantized int32 src.
+    int32_t data = 42;
+    SimpleConstTensor src(kTfLiteInt32, {1}, absl::MakeSpan(&data, 1));
+    src.quantization = {kTfLiteNoQuantization, nullptr};
+    float dst;
+    EXPECT_OK(PreCheckCopyData(src, &dst));
+  }
+  {  // Rejects non-affine quantized int8 src.
+    int8_t data = 1;
+    SimpleConstTensor src(kTfLiteInt8, {1}, absl::MakeSpan(&data, 1));
+    TfLiteBlockwiseQuantizationV2 bw = {};
+    src.quantization = {kTfLiteBlockwiseQuantizationV2, &bw};
+    float dst;
+    EXPECT_THAT(PreCheckCopyData(src, &dst), Not(IsOk()));
+  }
+  {  // Rejects malformed affine quantized int8 src.
+    int8_t data = 1;
+    SimpleConstTensor src(kTfLiteInt8, {1}, absl::MakeSpan(&data, 1));
+    src.quantization = {kTfLiteAffineQuantization, nullptr};
+    float dst;
+    EXPECT_THAT(PreCheckCopyData(src, &dst), Not(IsOk()));
+  }
 }
 
 TEST(OperationParserTest, PreCheckTensorToTensorWrongShape) {

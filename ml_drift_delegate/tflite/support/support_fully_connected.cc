@@ -115,7 +115,9 @@ bool IsFullyConnectedSupported(
                         *error)) {
     return false;
   }
-  if (IsConstantTensor(&weights)) {
+  if (IsConstantTensor(&weights) &&
+      weights.quantization.type != kTfLiteBlockwiseQuantization &&
+      weights.quantization.type != kTfLiteBlockwiseQuantizationV2) {
     const absl::Status status =
         CheckPopulateTensor<::ml_drift::OHWI, ::ml_drift::DataType::kFloat32>(
             &weights);

@@ -121,6 +121,7 @@ cc_library(
     srcs = ["support_aux.cc"],
     hdrs = ["support_aux.h"],
     deps = [
+        "//ml_drift_delegate/tflite:ir_model_builder_helper",
         "//ml_drift_delegate/tflite:operation_parser",
         "//tflite/c:common",
         "//tflite/kernels:kernel_util",
@@ -359,6 +360,7 @@ cc_library(
         "//tflite/kernels:kernel_util",
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
     ],
 )
