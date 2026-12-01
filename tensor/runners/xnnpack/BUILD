@@ -39,6 +39,7 @@ cc_library(
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
@@ -62,6 +63,8 @@ cc_test(
     ],
 )
 
+# `runner_profiling_test.cc` reads `LRT_XNN_PROFILE*` once per process, so each
+# environment gets its own target.
 cc_test(
     name = "runner_profiling_test",
     srcs = ["runner_profiling_test.cc"],
@@ -76,6 +79,29 @@ cc_test(
         "//tensor/utils:matchers",
         "@com_google_absl//absl/base:log_severity",
         "@com_google_absl//absl/log:scoped_mock_log",
+        "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "runner_profiling_step_test",
+    srcs = ["runner_profiling_test.cc"],
+    env = {
+        "LRT_XNN_PROFILE": "1",
+        "LRT_XNN_PROFILE_STEP": "2-3",
+    },
+    deps = [
+        ":runner",
+        "//tensor",
+        "//tensor:arithmetic",
+        "//tensor:buffer",
+        "//tensor:datatypes",
+        "//tensor/backends/xnnpack:arithmetic",
+        "//tensor/utils:matchers",
+        "@com_google_absl//absl/base:log_severity",
+        "@com_google_absl//absl/log:scoped_mock_log",
+        "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest_main",
     ],
 )

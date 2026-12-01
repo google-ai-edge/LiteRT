@@ -19,6 +19,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -26,6 +27,7 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "tensor/backends/common_nnpack/graph.h"
 #include "tensor/backends/xnnpack/conversion.h"
@@ -37,7 +39,29 @@ limitations under the License.
 
 namespace litert::tensor {
 
+namespace xnnpack_runner_internal {
+
+// Inclusive, 1-based range of `Run()` invocations of a single runner whose
+// per-operator XNNPACK timings are logged when `LRT_XNN_PROFILE=1`.
+struct ProfileStepRange {
+  size_t first = 1;
+  size_t last = 1;
+};
+
+// Parses the `LRT_XNN_PROFILE_STEP` specification: `N` (invocation N only),
+// `N-M` (N through M), `N-` (N onward), or `all`. Returns `std::nullopt` when
+// `spec` is malformed (empty, non-numeric, zero, or `M < N`).
+std::optional<ProfileStepRange> ParseProfileStepRange(absl::string_view spec);
+
+}  // namespace xnnpack_runner_internal
+
 // XnnpackRunner is a class that runs an XNNPACK graph.
+//
+// Profiling: set `LRT_XNN_PROFILE=1` to log a per-operator time summary of
+// `Run()`. By default only each runner's first invocation (the cold run) is
+// logged; set `LRT_XNN_PROFILE_STEP` to `N`, `N-M`, `N-`, or `all` to log warm
+// invocations instead (for a decode pass, invocation N is decode step N). Both
+// variables are read once per process.
 class XnnpackRunner : public NnpackRunner {
  public:
   struct RuntimeDeleter {
@@ -75,7 +99,7 @@ class XnnpackRunner : public NnpackRunner {
         workspace_(other.workspace_),
         threadpool_(std::exchange(other.threadpool_, nullptr)),
         owns_threadpool_(std::exchange(other.owns_threadpool_, false)),
-        profile_logged_(other.profile_logged_) {}
+        num_invocations_(other.num_invocations_) {}
 
   XnnpackRunner& operator=(XnnpackRunner&& other) noexcept {
     if (this != &other) {
@@ -90,7 +114,7 @@ class XnnpackRunner : public NnpackRunner {
       workspace_ = other.workspace_;
       threadpool_ = std::exchange(other.threadpool_, nullptr);
       owns_threadpool_ = std::exchange(other.owns_threadpool_, false);
-      profile_logged_ = other.profile_logged_;
+      num_invocations_ = other.num_invocations_;
     }
     return *this;
   }
@@ -164,7 +188,9 @@ class XnnpackRunner : public NnpackRunner {
   xnn_workspace_t workspace_ = nullptr;
   pthreadpool_t threadpool_ = nullptr;
   bool owns_threadpool_ = false;
-  bool profile_logged_ = false;
+  // Number of completed `InvokeRuntime()` calls, used to select which
+  // invocations `LRT_XNN_PROFILE_STEP` logs.
+  size_t num_invocations_ = 0;
 };
 
 }  // namespace litert::tensor

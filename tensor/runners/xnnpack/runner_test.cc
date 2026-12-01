@@ -15,10 +15,14 @@ limitations under the License.
 
 #include "tensor/runners/xnnpack/runner.h"
 
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <vector>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "xnnpack.h"  // from @XNNPACK
 #include "absl/status/status.h"  // from @com_google_absl
@@ -124,6 +128,35 @@ TEST(XnnpackRunnerTest, SharesWeightsCacheAndWorkspaceAcrossRunners) {
   ASSERT_EQ(decode_out->size(), 2u);
   EXPECT_FLOAT_EQ(decode_out->data()[0], -0.5f);
   EXPECT_FLOAT_EQ(decode_out->data()[1], 1.0f);
+}
+
+TEST(XnnpackRunnerTest, ParseProfileStepRange) {
+  using ::litert::tensor::xnnpack_runner_internal::ParseProfileStepRange;
+  using ::litert::tensor::xnnpack_runner_internal::ProfileStepRange;
+  constexpr size_t kMax = std::numeric_limits<size_t>::max();
+
+  auto range_is = [](size_t first, size_t last) {
+    return ::testing::Optional(::testing::AllOf(
+        ::testing::Field(&ProfileStepRange::first, first),
+        ::testing::Field(&ProfileStepRange::last, last)));
+  };
+
+  EXPECT_THAT(ParseProfileStepRange("1"), range_is(1, 1));
+  EXPECT_THAT(ParseProfileStepRange("7"), range_is(7, 7));
+  EXPECT_THAT(ParseProfileStepRange(" 2-5 "), range_is(2, 5));
+  EXPECT_THAT(ParseProfileStepRange("3-3"), range_is(3, 3));
+  EXPECT_THAT(ParseProfileStepRange("10-"), range_is(10, kMax));
+  EXPECT_THAT(ParseProfileStepRange("all"), range_is(1, kMax));
+  EXPECT_THAT(ParseProfileStepRange("ALL"), range_is(1, kMax));
+
+  EXPECT_EQ(ParseProfileStepRange(""), std::nullopt);
+  EXPECT_EQ(ParseProfileStepRange("0"), std::nullopt);
+  EXPECT_EQ(ParseProfileStepRange("0-4"), std::nullopt);
+  EXPECT_EQ(ParseProfileStepRange("5-2"), std::nullopt);
+  EXPECT_EQ(ParseProfileStepRange("-3"), std::nullopt);
+  EXPECT_EQ(ParseProfileStepRange("abc"), std::nullopt);
+  EXPECT_EQ(ParseProfileStepRange("2-x"), std::nullopt);
+  EXPECT_EQ(ParseProfileStepRange("1-2-3"), std::nullopt);
 }
 
 }  // namespace litert::tensor
