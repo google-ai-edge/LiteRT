@@ -300,10 +300,7 @@ bool CulpritFinder::CulpritSearchMatchCondition(
       overall_stat.total_error >= params_.Get<float>(kMinNumericErrorFlag)) {
     return true;
   }
-  if (overall_stat.is_crash) {
-    return true;
-  }
-  return false;
+  return overall_stat.is_crash;
 }
 
 TfLiteStatus CulpritFinder::RunCulpritFinderBinarySearch() {

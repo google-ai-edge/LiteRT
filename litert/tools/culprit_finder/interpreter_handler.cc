@@ -93,7 +93,7 @@ InterpreterHandler::PrepareInterpreter(
     interpreter->SetOutputs(outputs);
   }
 
-  if (delegate.get() != nullptr) {
+  if (delegate != nullptr) {
     interpreter->ModifyGraphWithDelegate(delegate.get());
     owned_delegates_.push_back(std::move(delegate));
   }

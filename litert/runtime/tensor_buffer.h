@@ -199,10 +199,7 @@ class LiteRtTensorBufferT {
   // positive, returns false.  When the count reaches zero, returns
   // true.
   bool Unref() const {
-    if (ref_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-      return true;
-    }
-    return false;
+    return ref_.fetch_sub(1, std::memory_order_acq_rel) == 1;
   }
 
   // Gets the current reference count.
