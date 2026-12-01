@@ -76,21 +76,21 @@ void PurgeNativeHeap() {
 #endif
 }
 
-static std::unique_ptr<QnnManager>& QnnManagerStorage() {
+std::unique_ptr<QnnManager>& QnnManagerStorage() {
   static absl::NoDestructor<std::unique_ptr<QnnManager>> storage;
   return *storage;
 }
 
 QnnManager& Qnn() { return *QnnManagerStorage(); }
 
-static std::unique_ptr<::qnn::QnnBackend>& QnnBackendStorage() {
+std::unique_ptr<::qnn::QnnBackend>& QnnBackendStorage() {
   static absl::NoDestructor<std::unique_ptr<::qnn::QnnBackend>> storage;
   return *storage;
 }
 
 ::qnn::QnnBackend& QnnBackend() { return *QnnBackendStorage(); }
 
-static std::mutex& InitMutex() {  // NOLINT(build/c++11)
+std::mutex& InitMutex() {  // NOLINT(build/c++11)
   static absl::NoDestructor<std::mutex> mutex;  // NOLINT(build/c++11)
   return *mutex;
 }
@@ -474,7 +474,7 @@ LiteRtStatus CheckRuntimeCompatibility(LiteRtApiVersion api_version,
 
 // /////////////////////////////////////////////////////////////////////////////
 
-static const LiteRtDispatchInterface_V1 TheInterface = {
+const LiteRtDispatchInterface_V1 TheInterface = {
     /*.abi_header=*/{
         .struct_size = sizeof(LiteRtDispatchInterface_V1),
         .major_version = 1,
