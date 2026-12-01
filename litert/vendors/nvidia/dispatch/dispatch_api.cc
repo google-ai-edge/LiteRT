@@ -6422,6 +6422,17 @@ class LiteRtDispatchInvocationContextT {
     if (!PrefetchOutputsEnabled()) return {};
     constexpr size_t kMaxPrefetchBytes = 8u << 20;
     for (size_t i = 0; i < output_handles_.size(); ++i) {
+      // Never prefetch state outputs (in-place aliased KV caches and outputs
+      // staged because they share an input's memory): a one-time host read
+      // such as SaveContext gives them a pinned host cache, and prefetching
+      // would copy every small ring or recurrent state back to the host on
+      // every decode and verify step.
+      if ((i < aliased_input_of_output_.size() &&
+           aliased_input_of_output_[i] >= 0) ||
+          (i < staged_outputs_.size() &&
+           staged_outputs_[i].target != nullptr)) {
+        continue;
+      }
       const auto handle = output_handles_[i];
       if (handle == 0) continue;
       LITERT_ASSIGN_OR_RETURN(auto* record, device_context_->GetRecord(handle));
