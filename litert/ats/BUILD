@@ -157,6 +157,7 @@ XNNPACK_DONT_REGISTER = [
     "tfl\\.tile",  # XNNPACK does not support Tile
     # TODO(b/595281016): Re-enable once XNNPACK supports Unpack.
     "tfl\\.unpack",
+    "MaxPoolUnpool2d.*f16",  # XNNPACK MediaPipe MaxPoolingWithArgmax2D/MaxUnpooling2D supports FP32 only
 ]
 
 YNNPACK_MODELS_DONT_REGISTER = [
@@ -250,6 +251,7 @@ YNNPACK_DONT_REGISTER = [
     "tfl\\.strided_slice.*(_i16|shrink_axis_mask=1)",
     # TODO(b/595281267): Re-enable once YNNPACK supports Unpack.
     "tfl\\.unpack",
+    "MaxPoolUnpool2d",  # YNNPACK does not support MediaPipe custom MaxPoolingWithArgmax2D/MaxUnpooling2D ops
 ]
 
 BUILTIN_MODELS_DONT_REGISTER = [
@@ -354,6 +356,7 @@ BUILTIN_DONT_REGISTER = [
     "wf=SHUFFLED4x16INT8",  # Built-in FC needs a 2nd workspace output for this format
     "TflMoe",  # TFLite built-in CPU kernels do not support ML Drift GPU custom "moe" op
     "tfl\\.arg_min.*_i16",  # TFLite built-in ArgMin does not support INT16
+    "MaxPoolUnpool2d",  # TFLite built-in CPU kernels do not register MediaPipe custom MaxPoolingWithArgmax2D/MaxUnpooling2D ops
 ]
 
 BUILTIN_EXTRA_FLAGS = [
@@ -593,6 +596,7 @@ QUALCOMM_DONT_REGISTER = [
     "tfl[.]pad_v2.*_i16<",  # Qualcomm QNN Padv2 does not support INT16
     "tfl[.]squeeze.*_i16<",  # Qualcomm QNN Squeeze does not support INT16
     "tfl[.]tile.*_i16<",  # Qualcomm QNN Tile does not support INT16
+    "MaxPoolUnpool2d",  # Qualcomm QNN does not support MediaPipe custom MaxPoolingWithArgmax2D/MaxUnpooling2D ops
 ]
 
 QUALCOMM_RUN_DONT_REGISTER = [
@@ -776,6 +780,7 @@ litert_define_ats(
 #     "Transpose.*[(][1-8]d_(i1|i4|i64|u64)<",  # Google Tensor Transpose does not support i1, i4, i64, or u64 types
 #     "Dequantize.*i4",  # Google Tensor compiler does not support INT4 Dequantize
 #     "DequantizePerChannel",  # Google Tensor compiler does not support per-channel Dequantize
+#     "MaxPoolUnpool2d",  # Google Tensor compiler does not support MediaPipe custom MaxPoolingWithArgmax2D/MaxUnpooling2D ops
 # ]
 #
 # GOOGLE_TENSOR_RUN_DONT_REGISTER = [
@@ -1024,6 +1029,7 @@ MEDIATEK_DONT_REGISTER = [
     "Pooling.*(filter_width=(10|14)|filter_height=(12|14)|stride_h=3,filter_width=2)",  # MediaTek NeuroPilot pooling kernel size/stride hardware limits
     "average_pool_2d.*(filter_width=12|fa=RELU,padding=SAME,stride_w=3,stride_h=2)",  # MediaTek NeuroPilot AveragePool2d kernel size/fused activation limits
     "Dequantize.*i4",  # MediaTek NeuroPilot does not support INT4 Dequantize
+    "MaxPoolUnpool2d",  # MediaTek NeuroPilot does not support MediaPipe custom MaxPoolingWithArgmax2D/MaxUnpooling2D ops
     "whisper_tiny_decoder",
     "whisper_tiny_encoder",
     "hf_all_minilm_l6_v2",
@@ -1320,6 +1326,7 @@ INTEL_OPENVINO_DONT_REGISTER = [
     "CompositeOp",
     "Transformer",
     "TflMoe",  # OpenVINO plugin does not support TflMoe custom op
+    "MaxPoolUnpool2d",  # OpenVINO plugin does not support MediaPipe custom MaxPoolingWithArgmax2D/MaxUnpooling2D ops
     "5d",
     "6d",
     "7d",
@@ -1504,6 +1511,7 @@ litert_define_ats(
 #     "Dequantize.*i4",  # CoreAI dispatch runtime cannot bind INT4 runtime ports
 #     "FullyConnected.*SHUFFLED",  # Apple CoreAI compiler only supports DEFAULT weights_format (not SHUFFLED4x16INT8)
 #     "LogSoftmax",  # Apple CoreAI compiler does not support LOG_SOFTMAX
+#     "MaxPoolUnpool2d",  # Apple CoreAI compiler does not support MediaPipe custom MaxPoolingWithArgmax2D/MaxUnpooling2D ops
 #     "MoeExperts",  # Apple CoreAI compiler does not support GATHER inside odml.moe_experts
 #     "RightShift",  # LiteRT shape inferer does not support RIGHT_SHIFT
 #     "RuntimeBmm.*i4",  # CoreAI dispatch runtime cannot bind INT4 runtime ports
@@ -1586,6 +1594,7 @@ SAMSUNG_DONT_REGISTER = [
     # TODO(b/595280241): Re-enable once Samsung Exynos plugin supports Pack and SplitV.
     "tfl[.]pack[{]",
     "tfl[.]split_v",
+    "MaxPoolUnpool2d",  # Samsung Exynos NPU does not support MediaPipe custom MaxPoolingWithArgmax2D/MaxUnpooling2D ops
 ]
 
 SAMSUNG_SOC_MODELS = {
@@ -2107,6 +2116,7 @@ cc_library(
         ":register_fully_connected",
         ":register_indexing",
         ":register_logical_bitwise",
+        ":register_max_pool_unpool_2d",
         ":register_mean",
         ":register_one_hot",
         ":register_pack_split",
@@ -2146,6 +2156,24 @@ cc_library(
         ":register_sdpa_transposed",
         ":register_swiglu",
         ":register_tfl_moe",
+    ],
+)
+
+cc_library(
+    name = "register_max_pool_unpool_2d",
+    testonly = True,
+    srcs = ["register_max_pool_unpool_2d.cc"],
+    hdrs = ["register_max_pool_unpool_2d.h"],
+    copts = commandline_flag_copts(),
+    deps = [
+        ":compile_fixture",
+        ":configure",
+        ":inference_fixture",
+        ":register",
+        "//litert/cc/internal:litert_detail",
+        "//litert/test/generators:common",
+        "//litert/test/generators:max_pool_unpool_2d",
+        "//tflite/types:half",
     ],
 )
 

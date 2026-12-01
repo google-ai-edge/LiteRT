@@ -170,7 +170,7 @@ bool IsCustomNodeSupported(const TfLiteContext* absl_nonnull context,
   } else if (custom_name == "custom_call.rotary_positional_embedding") {
     return IsRotaryPositionalEmbeddingSupported(context, node, registration,
                                                 error);
-  } else if (custom_name == "custom_call.MaxUnpooling2D") {
+  } else if (custom_name == "MaxUnpooling2D") {
     return IsUnpooling2dSupported(context, node, registration, error);
   } else if (custom_name == "MaxPoolingWithArgmax2D") {
     return IsPooling2dSupported(context, node, registration, error);
