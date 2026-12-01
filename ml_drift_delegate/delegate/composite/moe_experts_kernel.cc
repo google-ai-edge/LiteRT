@@ -761,7 +761,11 @@ absl::Status CreateMoeExpertsFromIrOp(
     ::ml_drift::GpuModelBuilder* model_builder) {
   const ir::MoeExpertsAttributes& attr =
       std::any_cast<const ir::MoeExpertsAttributes&>(node.attr);
-  if (inputs.size() != 7 || outputs.size() != 1) {
+  const bool is_quantized =
+      attr.weight_type == ir::MoeExpertsAttributes::WeightType::kInt8 ||
+      attr.weight_type == ir::MoeExpertsAttributes::WeightType::kInt4;
+  const bool has_shared_scales = is_quantized && inputs.size() == 10;
+  if ((inputs.size() != 7 && !has_shared_scales) || outputs.size() != 1) {
     return absl::InvalidArgumentError(
         "MoE experts operation received an unexpected input/output count.");
   }
@@ -779,15 +783,33 @@ absl::Status CreateMoeExpertsFromIrOp(
   const MoeScaleTensor* gate_scale_ptr = nullptr;
   const MoeScaleTensor* ff1_scale_ptr = nullptr;
   const MoeScaleTensor* linear_scale_ptr = nullptr;
+  ::ml_drift::GpuModelBuilder::TensorHandle gate_shared_scale;
+  ::ml_drift::GpuModelBuilder::TensorHandle ff1_shared_scale;
+  ::ml_drift::GpuModelBuilder::TensorHandle linear_shared_scale;
+  const ::ml_drift::GpuModelBuilder::TensorHandle* gate_shared_scale_ptr =
+      nullptr;
+  const ::ml_drift::GpuModelBuilder::TensorHandle* ff1_shared_scale_ptr =
+      nullptr;
+  const ::ml_drift::GpuModelBuilder::TensorHandle* linear_shared_scale_ptr =
+      nullptr;
 
-  ABSL_ASSIGN_OR_RETURN(gate_weight, model_builder->GetTensor(inputs[3]->id));
-  ABSL_ASSIGN_OR_RETURN(ff1_weight, model_builder->GetTensor(inputs[4]->id));
-  ABSL_ASSIGN_OR_RETURN(linear_weight, model_builder->GetTensor(inputs[5]->id));
-  ABSL_ASSIGN_OR_RETURN(per_expert_scale,
-                        model_builder->GetTensor(inputs[6]->id));
+  if (has_shared_scales) {
+    ABSL_ASSIGN_OR_RETURN(gate_weight, model_builder->GetTensor(inputs[3]->id));
+    ABSL_ASSIGN_OR_RETURN(ff1_weight, model_builder->GetTensor(inputs[5]->id));
+    ABSL_ASSIGN_OR_RETURN(linear_weight,
+                          model_builder->GetTensor(inputs[7]->id));
+    ABSL_ASSIGN_OR_RETURN(per_expert_scale,
+                          model_builder->GetTensor(inputs[9]->id));
+  } else {
+    ABSL_ASSIGN_OR_RETURN(gate_weight, model_builder->GetTensor(inputs[3]->id));
+    ABSL_ASSIGN_OR_RETURN(ff1_weight, model_builder->GetTensor(inputs[4]->id));
+    ABSL_ASSIGN_OR_RETURN(linear_weight,
+                          model_builder->GetTensor(inputs[5]->id));
+    ABSL_ASSIGN_OR_RETURN(per_expert_scale,
+                          model_builder->GetTensor(inputs[6]->id));
+  }
 
-  if (attr.weight_type == ir::MoeExpertsAttributes::WeightType::kInt8 ||
-      attr.weight_type == ir::MoeExpertsAttributes::WeightType::kInt4) {
+  if (is_quantized) {
     if (!attr.ff_gate_scale.has_value() || !attr.ff1_scale.has_value() ||
         !attr.linear_scale.has_value()) {
       return absl::InvalidArgumentError(
@@ -796,6 +818,23 @@ absl::Status CreateMoeExpertsFromIrOp(
     gate_scale_ptr = &attr.ff_gate_scale.value();
     ff1_scale_ptr = &attr.ff1_scale.value();
     linear_scale_ptr = &attr.linear_scale.value();
+    if (has_shared_scales) {
+      if (gate_scale_ptr->empty()) {
+        ABSL_ASSIGN_OR_RETURN(gate_shared_scale,
+                              model_builder->GetTensor(inputs[4]->id));
+        gate_shared_scale_ptr = &gate_shared_scale;
+      }
+      if (ff1_scale_ptr->empty()) {
+        ABSL_ASSIGN_OR_RETURN(ff1_shared_scale,
+                              model_builder->GetTensor(inputs[6]->id));
+        ff1_shared_scale_ptr = &ff1_shared_scale;
+      }
+      if (linear_scale_ptr->empty()) {
+        ABSL_ASSIGN_OR_RETURN(linear_shared_scale,
+                              model_builder->GetTensor(inputs[8]->id));
+        linear_shared_scale_ptr = &linear_shared_scale;
+      }
+    }
   }
 
   auto legacy_weight_type =
@@ -812,11 +851,10 @@ absl::Status CreateMoeExpertsFromIrOp(
   return BuildMoeExpertsGpuGraph(
       model_builder, src, top_weights, top_indices, gate_weight, ff1_weight,
       linear_weight, per_expert_scale, gate_scale_ptr, ff1_scale_ptr,
-      linear_scale_ptr, /*gate_shared_scale=*/nullptr,
-      /*ff1_shared_scale=*/nullptr, /*linear_shared_scale=*/nullptr,
-      attr.model_dim, attr.hidden_dim, attr.num_experts,
-      attr.num_active_experts, legacy_weight_type, legacy_activation,
-      attr.gate_softcap, attr.up_softcap, outputs[0]->id,
+      linear_scale_ptr, gate_shared_scale_ptr, ff1_shared_scale_ptr,
+      linear_shared_scale_ptr, attr.model_dim, attr.hidden_dim,
+      attr.num_experts, attr.num_active_experts, legacy_weight_type,
+      legacy_activation, attr.gate_softcap, attr.up_softcap, outputs[0]->id,
       outputs[0]->desc.GetBHWCShape());
 }
 

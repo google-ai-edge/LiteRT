@@ -22,6 +22,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/container/node_hash_map.h"  // from @com_google_absl
@@ -84,6 +85,21 @@ struct SharedConstTensor {
   std::optional<uint32_t> scale_global_tensor_id;
   std::optional<uint32_t> zero_point_global_tensor_id;
   std::optional<uint32_t> weights_sum_i_global_tensor_id;
+
+  // Consumer representation mode recorded on first registration so a later
+  // consumer requesting an incompatible representation (e.g., `dequant_forced`,
+  // explicit `layout`, `oi_transposed`, or `moe_experts` block-scale packing)
+  // never aliases this entry.
+  struct RepresentationKey {
+    bool dequant_forced = false;
+    std::optional<Layout> layout;
+    bool oi_transposed = true;
+    bool is_moe_block_scales = false;
+
+    bool operator==(const RepresentationKey& other) const = default;
+  };
+  uint32_t base_global_id = 0;
+  RepresentationKey representation;
 
   GpuSpatialTensor* GetWeights() const {
     if (external_weights) {
@@ -240,8 +256,18 @@ class SharedMemoryManager {
   }
 
  private:
+  // Resolves a collision-free global tensor ID for `(base_global_id,
+  // representation)`. Default representations (`!dequant_forced &&
+  // !layout.has_value()`) keep `base_global_id` directly when unoccupied or
+  // matching, preserving SerializationWeightCache keys. Non-default or
+  // conflicting representations receive a deterministic high-bit ID in
+  // `[0x80000000, 0xFFFFFFFF]` so incompatible consumers never alias.
+  uint32_t ResolveEffectiveGlobalId(
+      uint32_t base_global_id,
+      const SharedConstTensor::RepresentationKey& representation) const;
+
   absl::Status CreateSharedTensor(
-      const ValueId& shared_tensor_id,
+      const ValueId& shared_tensor_id, uint32_t global_tensor_id,
       const ::litert::ml_drift::SharedTfliteTensor& shared_tflite_tensor,
       std::unique_ptr<GpuSpatialTensor>& gpu_spatial_tensor,
       absl::flat_hash_map<ValueId, GlobalId>* external_tensors);
@@ -332,7 +358,8 @@ class SharedMemoryManager {
       const ValueId& shared_tensor_id, uint32_t global_tensor_id,
       const TfLiteTensor& tflite_tensor,
       absl::flat_hash_map<ValueId, GlobalId>* external_tensors,
-      bool is_weight_sum_i_required, uint32_t fc_op_id, DataType data_type,
+      const std::vector<uint32_t>& weight_consumers,
+      const std::vector<bool>& consumer_needs_weight_sum_i, DataType data_type,
       const OHWI& weights_shape);
 
   // Creates scale and zero point tensors for blockwise quantized weights.
@@ -340,7 +367,7 @@ class SharedMemoryManager {
       const ValueId& shared_tensor_id, uint32_t global_tensor_id,
       const TfLiteTensor& tflite_tensor,
       absl::flat_hash_map<ValueId, GlobalId>* external_tensors,
-      uint32_t fc_op_id, DataType data_type);
+      const std::vector<uint32_t>& weight_consumers, DataType data_type);
 
   // Creates the weights tensor for N-D blockwise quantized batched weights
   // ([H, I, O] / [1, H, I, O] when `oi_transposed` is true, or
@@ -353,11 +380,11 @@ class SharedMemoryManager {
 
   // Converts a blockwise v2 scale or zero point `param` tensor to the layout
   // expected by quantized FullyConnected kernels, uploads it, and adds it as an
-  // input of `fc_op_id`.
+  // input of every consumer in `weight_consumers`.
   absl::Status AddBlockwiseV2QuantizationParam(
       const TfLiteTensor& tflite_tensor, const TfLiteTensor& param,
       const ::litert::ml_drift::BlockwiseV2WeightsInfo& info, bool is_scale,
-      uint32_t fc_op_id, DataType data_type,
+      const std::vector<uint32_t>& weight_consumers, DataType data_type,
       absl::flat_hash_map<ValueId, GlobalId>* external_tensors,
       std::optional<uint32_t>& param_global_id);
 
@@ -366,7 +393,8 @@ class SharedMemoryManager {
   absl::Status CreateBlockwiseV2QuantizationParams(
       uint32_t global_tensor_id, const TfLiteTensor& tflite_tensor,
       absl::flat_hash_map<ValueId, GlobalId>* external_tensors,
-      uint32_t fc_op_id, DataType data_type, bool oi_transposed = true);
+      const std::vector<uint32_t>& weight_consumers, DataType data_type,
+      bool oi_transposed = true);
 
   // Creates a linear tensor with a given shape, adds it to the graph and sets
   // the memory provided by the data pointer.
