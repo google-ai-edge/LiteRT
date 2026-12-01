@@ -38,6 +38,21 @@ struct AffineQuantSpec {
   int64_t zero_point = 0;
 };
 
+// Trait identifying floating-point scalar types (built-in `float`/`double` by
+// default). To avoid duplicate-specialization errors or silent ODR violations,
+// any specialization for a custom floating-point type (such as `tflite::half`
+// or `litert::tensor::bf16_t`) MUST live in a single canonical traits header
+// (for example, alongside `NumericLimits` and `GetElementType` in
+// `litert/test/tflite_half_traits.h`) included by every translation unit that
+// passes that type to `reference_numeric_utils.h`. Specialized types must be
+// convertible to and from `float` via `static_cast`.
+template <typename T>
+struct IsFloatingPoint : std::is_floating_point<T> {};
+
+template <typename T>
+inline constexpr bool kIsFloatingPoint =
+    IsFloatingPoint<std::remove_cv_t<T>>::value;
+
 template <typename T>
 inline constexpr bool kIsSupportedQuantizedInt =
     std::is_same_v<T, int8_t> || std::is_same_v<T, uint8_t> ||
@@ -46,7 +61,7 @@ inline constexpr bool kIsSupportedQuantizedInt =
 
 template <typename T>
 inline constexpr bool kIsSupportedNumericType =
-    std::is_floating_point_v<T> || kIsSupportedQuantizedInt<T>;
+    kIsFloatingPoint<T> || kIsSupportedQuantizedInt<T>;
 
 // Dequantizes a single value to `float` using `(val - zero_point) * scale` in
 // `double` intermediate precision. Floating-point inputs pass through unchanged
@@ -56,7 +71,7 @@ inline float DequantizeValue(T val, float scale, int64_t zero_point) {
   static_assert(kIsSupportedNumericType<T>,
                 "DequantizeValue supports floating-point and <=32-bit integer "
                 "types.");
-  if constexpr (std::is_floating_point_v<T>) {
+  if constexpr (kIsFloatingPoint<T>) {
     return static_cast<float>(val);
   } else {
     return static_cast<float>(
@@ -143,8 +158,15 @@ inline Expected<T> QuantizeValueFromDouble(double val, float scale,
   static_assert(kIsSupportedNumericType<T>,
                 "QuantizeValueFromDouble supports floating-point and <=32-bit "
                 "integer types.");
-  if constexpr (std::is_floating_point_v<T>) {
-    return static_cast<T>(val);
+  if constexpr (kIsFloatingPoint<T>) {
+    if constexpr (std::is_floating_point_v<T>) {
+      return static_cast<T>(val);
+    } else {
+      // Custom 16-bit float types (such as `tflite::half` and `bf16_t`) define
+      // `float` constructors rather than `double` constructors (which can be
+      // ambiguous with `int` overloads).
+      return static_cast<T>(static_cast<float>(val));
+    }
   } else {
     if (Expected<void> valid = ValidateQuantization<T>(scale, zero_point);
         !valid) {
@@ -182,7 +204,7 @@ inline Expected<T> QuantizeValue(float val, const AffineQuantSpec& spec) {
 }
 
 // Applies a fused activation function in-place in unquantized floating-point
-// value space (`T` must be floating-point).
+// value space (`kIsFloatingPoint<T>` must be true).
 //
 // Only `ActivationFunctionType_NONE`, `ActivationFunctionType_RELU`, and
 // `ActivationFunctionType_RELU6` are handled; unsupported activation enum
@@ -192,22 +214,24 @@ template <typename T>
 inline void ApplyActivation(T* absl_nullable output_data, size_t num_elements,
                             tflite::ActivationFunctionType faf) {
   static_assert(
-      std::is_floating_point_v<T>,
+      kIsFloatingPoint<T>,
       "ApplyActivation operates in unquantized floating-point value space.");
   if (num_elements == 0 || output_data == nullptr) {
     return;
   }
+  using CompareT = std::conditional_t<std::is_floating_point_v<T>, T, float>;
   if (faf == tflite::ActivationFunctionType_RELU) {
     for (size_t i = 0; i < num_elements; ++i) {
-      if (output_data[i] < static_cast<T>(0.0f)) {
+      if (static_cast<CompareT>(output_data[i]) < CompareT{0}) {
         output_data[i] = static_cast<T>(0.0f);
       }
     }
   } else if (faf == tflite::ActivationFunctionType_RELU6) {
     for (size_t i = 0; i < num_elements; ++i) {
-      if (output_data[i] < static_cast<T>(0.0f)) {
+      const CompareT val = static_cast<CompareT>(output_data[i]);
+      if (val < CompareT{0}) {
         output_data[i] = static_cast<T>(0.0f);
-      } else if (output_data[i] > static_cast<T>(6.0f)) {
+      } else if (val > CompareT{6}) {
         output_data[i] = static_cast<T>(6.0f);
       }
     }
@@ -224,7 +248,7 @@ inline void ApplyActivation(T* absl_nullable output_data,
                             const int32_t* absl_nullable output_dims, int rank,
                             tflite::ActivationFunctionType faf) {
   static_assert(
-      std::is_floating_point_v<T>,
+      kIsFloatingPoint<T>,
       "ApplyActivation operates in unquantized floating-point value space.");
   if (faf == tflite::ActivationFunctionType_NONE || rank < 0 ||
       (rank > 0 && output_dims == nullptr)) {

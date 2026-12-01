@@ -20,6 +20,7 @@
 #include <iterator>
 #include <limits>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -1373,6 +1374,318 @@ TEST(BroadcastPlanTest, BroadcastCursorDirectOperationsAndIteratorTraits) {
   EXPECT_EQ(mutated.NumSpans(), 0u);
   EXPECT_TRUE(BroadcastCursor<1>(mutated).Done());
   EXPECT_EQ(mutated.Spans().begin(), mutated.Spans().end());
+}
+
+template <typename T>
+size_t DeduceConstTensorViewRank(ConstTensorView<T> view) {
+  return view.rank();
+}
+
+TEST(TensorLayoutUtilTest, TensorViewCtadAndMakeTensorView) {
+  static constexpr std::array<int32_t, 2> kDims = {2, 2};
+  std::array<int32_t, 4> data = {1, 2, 3, 4};
+
+  TensorView mutable_view(absl::MakeSpan(data), kDims);
+  static_assert(std::is_same_v<decltype(mutable_view), TensorView<int32_t>>);
+  static_assert(std::is_same_v<TensorView<int32_t>::value_type, int32_t>);
+  static_assert(std::is_same_v<ConstTensorView<int32_t>::value_type, int32_t>);
+  EXPECT_EQ(mutable_view.rank(), 2u);
+
+  TensorView const_view(absl::MakeConstSpan(data), kDims);
+  static_assert(std::is_same_v<decltype(const_view), ConstTensorView<int32_t>>);
+  EXPECT_EQ(const_view.rank(), 2u);
+
+  // `AsConst()` enables template argument deduction for `ConstTensorView<T>`
+  // parameters when given a mutable `TensorView<T>`.
+  static_assert(std::is_same_v<decltype(mutable_view.AsConst()),
+                               ConstTensorView<int32_t>>);
+  EXPECT_EQ(DeduceConstTensorViewRank(mutable_view.AsConst()), 2u);
+  EXPECT_EQ(DeduceConstTensorViewRank(const_view.AsConst()), 2u);
+
+  // Implicit conversion from temporary mutable view to const view compiles
+  // cleanly with lifetime attributes.
+  const auto make_mutable_view = [&]() -> TensorView<int32_t> {
+    return TensorView(absl::MakeSpan(data), kDims);
+  };
+  ConstTensorView<int32_t> converted = make_mutable_view();
+  EXPECT_THAT(converted.data, ElementsAre(1, 2, 3, 4));
+  EXPECT_THAT(converted.dims, ElementsAre(2, 2));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorView<int32_t> made_mut,
+      MakeTensorView(data.data(), data.size(), kDims.data(),
+                     static_cast<int>(kDims.size())));
+  EXPECT_THAT(made_mut.data, ElementsAre(1, 2, 3, 4));
+  EXPECT_THAT(made_mut.dims, ElementsAre(2, 2));
+
+  const std::array<int32_t, 4>& const_data = data;
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      ConstTensorView<int32_t> made_const,
+      MakeTensorView(const_data.data(), const_data.size(), kDims.data(),
+                     static_cast<int>(kDims.size())));
+  EXPECT_THAT(made_const.data, ElementsAre(1, 2, 3, 4));
+
+  // Scalar (rank 0, null dims) and empty buffer (null data, size 0) succeed.
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      ConstTensorView<int32_t> scalar_view,
+      MakeTensorView(const_data.data(), 1, /*dims=*/nullptr, /*rank=*/0));
+  EXPECT_THAT(scalar_view.data, ElementsAre(1));
+  EXPECT_TRUE(scalar_view.dims.empty());
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      ConstTensorView<int32_t> empty_view,
+      MakeTensorView<const int32_t>(/*data=*/nullptr, /*size=*/0, kDims.data(),
+                                    static_cast<int>(kDims.size())));
+  EXPECT_TRUE(empty_view.data.empty());
+  EXPECT_EQ(empty_view.data.data(), nullptr);
+
+  // Invalid rank, null dims with positive rank, and null data with size > 0.
+  EXPECT_THAT(MakeTensorView(data.data(), data.size(), kDims.data(), -1),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(MakeTensorView(data.data(), data.size(), /*dims=*/nullptr, 2),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(MakeTensorView<int32_t>(/*data=*/nullptr, 1, kDims.data(), 2),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+}
+
+TEST(TensorLayoutUtilTest,
+     ValidateTensorViewSlicesActiveExtentAndChecksErrors) {
+  static constexpr std::array<int32_t, 2> kDims = {2, 2};
+  std::array<int32_t, 6> oversized_buf = {10, 20, 30, 40, 999, 999};
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      ValidatedTensorView<int32_t> validated,
+      ValidateTensorView(TensorView(absl::MakeSpan(oversized_buf), kDims)));
+  EXPECT_FALSE(validated.IsEmpty());
+  EXPECT_EQ(validated.layout.num_elements, 4u);
+  EXPECT_EQ(validated.layout.num_bytes, 4u * sizeof(int32_t));
+  EXPECT_THAT(validated.layout.strides, ElementsAre(2u, 1u));
+  // Active subspan excludes trailing storage capacity elements.
+  EXPECT_THAT(validated.active_data, ElementsAre(10, 20, 30, 40));
+
+  // Valid empty shape returns an empty active_data span even with
+  // null/oversized backing spans.
+  static constexpr std::array<int32_t, 2> kEmptyDims = {0, 3};
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      ValidatedTensorView<const int32_t> empty_validated,
+      ValidateTensorView(ConstTensorView<int32_t>{
+          absl::Span<const int32_t>(/*array=*/nullptr, /*length=*/4),
+          kEmptyDims}));
+  EXPECT_TRUE(empty_validated.IsEmpty());
+  EXPECT_TRUE(empty_validated.active_data.empty());
+  EXPECT_EQ(empty_validated.active_data.data(), nullptr);
+
+  // Convenience ValidateBufferCapacity(TensorView<T>, size_t).
+  EXPECT_THAT(ValidateBufferCapacity(
+                  TensorView(absl::MakeSpan(oversized_buf), kDims), 4),
+              IsOk());
+  EXPECT_THAT(ValidateBufferCapacity(
+                  TensorView(absl::MakeSpan(oversized_buf), kDims), 7),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+
+  // Undersized buffer, null buffer for non-empty shape, and negative dim fail.
+  EXPECT_THAT(ValidateTensorView(
+                  TensorView(absl::MakeSpan(oversized_buf).first(3), kDims)),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(
+      ValidateTensorView(ConstTensorView<int32_t>{
+          absl::Span<const int32_t>(/*array=*/nullptr, /*length=*/4), kDims}),
+      IsError(kLiteRtStatusErrorInvalidArgument));
+  static constexpr std::array<int32_t, 2> kNegDims = {-1, 2};
+  EXPECT_THAT(
+      ValidateTensorView(TensorView(absl::MakeSpan(oversized_buf), kNegDims)),
+      IsError(kLiteRtStatusErrorInvalidArgument));
+}
+
+TEST(TensorLayoutUtilTest, TensorViewLayoutOverloadsValidateShapeAndCapacity) {
+  static constexpr std::array<int32_t, 3> kDims = {2, 3, 4};
+  std::array<int16_t, 24> data = {};
+  TensorView<int16_t> view(absl::MakeSpan(data), kDims);
+  ConstTensorView<int16_t> undersized(absl::MakeConstSpan(data).first(23),
+                                      kDims);
+
+  // PrepareContiguousLayout(TensorView)
+  LITERT_ASSERT_OK_AND_ASSIGN(ContiguousLayout contig,
+                              PrepareContiguousLayout(view));
+  EXPECT_EQ(contig.num_elements, 24u);
+  EXPECT_EQ(contig.num_bytes, 24u * sizeof(int16_t));
+  EXPECT_THAT(contig.strides, ElementsAre(12u, 4u, 1u));
+  EXPECT_THAT(PrepareContiguousLayout(undersized),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+
+  // PrepareAxisLayout(TensorView, axis)
+  LITERT_ASSERT_OK_AND_ASSIGN(AxisLayout axis_layout,
+                              PrepareAxisLayout(view, /*axis=*/-2));
+  EXPECT_EQ(axis_layout.outer_size, 2u);
+  EXPECT_EQ(axis_layout.axis_size, 3u);
+  EXPECT_EQ(axis_layout.inner_size, 4u);
+  EXPECT_EQ(axis_layout.num_bytes, 24u * sizeof(int16_t));
+  EXPECT_THAT(PrepareAxisLayout(undersized, /*axis=*/1),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(PrepareAxisLayout(view, /*axis=*/3),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+
+  // PrepareInsertAxisLayout(TensorView, axis)
+  LITERT_ASSERT_OK_AND_ASSIGN(InsertAxisLayout insert_layout,
+                              PrepareInsertAxisLayout(view, /*axis=*/1));
+  EXPECT_EQ(insert_layout.outer_size, 2u);
+  EXPECT_EQ(insert_layout.inner_size, 12u);
+  EXPECT_EQ(insert_layout.num_bytes, 24u * sizeof(int16_t));
+  EXPECT_THAT(PrepareInsertAxisLayout(undersized, /*axis=*/1),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(PrepareInsertAxisLayout(view, /*axis=*/4),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+
+  // PrepareBroadcastLayout(TensorView<InT>, TensorView<OutT>)
+  static constexpr std::array<int32_t, 2> kInDims = {1, 4};
+  static constexpr std::array<int32_t, 3> kOutDims = {2, 3, 4};
+  static constexpr std::array<int16_t, 4> kInData = {1, 2, 3, 4};
+  std::array<float, 24> out_data = {};
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      BroadcastLayout bcast_layout,
+      PrepareBroadcastLayout(ConstTensorView<int16_t>{kInData, kInDims},
+                             TensorView(absl::MakeSpan(out_data), kOutDims)));
+  EXPECT_EQ(bcast_layout.num_elements, 24u);
+  EXPECT_EQ(bcast_layout.num_bytes, 24u * sizeof(float));
+  EXPECT_THAT(bcast_layout.strides, ElementsAre(0u, 0u, 1u));
+
+  // Undersized input or output buffer is rejected.
+  EXPECT_THAT(PrepareBroadcastLayout(
+                  ConstTensorView<int16_t>{
+                      absl::MakeConstSpan(kInData).first(3), kInDims},
+                  TensorView(absl::MakeSpan(out_data), kOutDims)),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(PrepareBroadcastLayout(
+                  ConstTensorView<int16_t>{kInData, kInDims},
+                  TensorView(absl::MakeSpan(out_data).first(23), kOutDims)),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  // Input-only byte overflow when sizeof(InT) > sizeof(OutT) is rejected with
+  // an overflow error (not merely undersized buffer capacity).
+  static constexpr std::array<int32_t, 3> kHugeBytes = {1 << 30, 1 << 30, 4};
+  Expected<BroadcastLayout> input_overflow = PrepareBroadcastLayout(
+      ConstTensorView<double>{absl::Span<const double>(), kHugeBytes},
+      TensorView<uint8_t>{absl::Span<uint8_t>(), kHugeBytes});
+  ASSERT_THAT(input_overflow, IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(input_overflow.Error().Message(), HasSubstr("overflows"));
+
+  // Output-only byte overflow when sizeof(OutT) > sizeof(InT) is also rejected.
+  Expected<BroadcastLayout> output_overflow = PrepareBroadcastLayout(
+      ConstTensorView<uint8_t>{absl::Span<const uint8_t>(), kHugeBytes},
+      TensorView<double>{absl::Span<double>(), kHugeBytes});
+  ASSERT_THAT(output_overflow, IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(output_overflow.Error().Message(), HasSubstr("overflows"));
+}
+
+TEST(BroadcastPlanTest, TensorViewOverloadsValidateShapesAndCapacities) {
+  static constexpr std::array<int32_t, 1> kDims1 = {1};
+  static constexpr std::array<int32_t, 2> kDims2x1 = {2, 1};
+  static constexpr std::array<int32_t, 2> kDims1x3 = {1, 3};
+  static constexpr std::array<int32_t, 2> kDims2x3 = {2, 3};
+
+  static constexpr std::array<bool, 2> kCond = {true, false};
+  static constexpr std::array<int16_t, 3> kA = {1, 2, 3};
+  static constexpr std::array<int32_t, 2> kB = {10, 20};
+  static constexpr std::array<uint8_t, 1> kD = {5};
+  std::array<float, 6> out = {};
+
+  // 1-input kTargetShape overload.
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      BroadcastPlan<1> plan1,
+      PrepareBroadcastPlan(ConstTensorView<uint8_t>{kD, kDims1},
+                           TensorView(absl::MakeSpan(out), kDims2x3),
+                           BroadcastOutputMode::kTargetShape));
+  EXPECT_EQ(plan1.output_num_elements, 6u);
+  EXPECT_THAT(plan1.input_num_bytes, ElementsAre(sizeof(uint8_t)));
+  EXPECT_EQ(plan1.output_num_bytes, 6u * sizeof(float));
+
+  // 2-input heterogeneous overload.
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      BroadcastPlan<2> plan2,
+      PrepareBroadcastPlan(ConstTensorView<int16_t>{kA, kDims1x3},
+                           ConstTensorView<int32_t>{kB, kDims2x1},
+                           TensorView(absl::MakeSpan(out), kDims2x3)));
+  EXPECT_EQ(plan2.output_num_elements, 6u);
+  EXPECT_THAT(plan2.input_num_bytes,
+              ElementsAre(3u * sizeof(int16_t), 2u * sizeof(int32_t)));
+  EXPECT_EQ(plan2.output_num_bytes, 6u * sizeof(float));
+
+  // 3-input heterogeneous overload.
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      BroadcastPlan<3> plan3,
+      PrepareBroadcastPlan(ConstTensorView<bool>{kCond, kDims2x1},
+                           ConstTensorView<int16_t>{kA, kDims1x3},
+                           ConstTensorView<int32_t>{kB, kDims2x1},
+                           TensorView(absl::MakeSpan(out), kDims2x3)));
+  EXPECT_EQ(plan3.output_num_elements, 6u);
+  EXPECT_THAT(plan3.input_num_bytes,
+              ElementsAre(2u * sizeof(bool), 3u * sizeof(int16_t),
+                          2u * sizeof(int32_t)));
+
+  // General N-ary tuple overload (4 inputs).
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      BroadcastPlan<4> plan4,
+      PrepareBroadcastPlan(std::tuple{ConstTensorView<bool>{kCond, kDims2x1},
+                                      ConstTensorView<int16_t>{kA, kDims1x3},
+                                      ConstTensorView<int32_t>{kB, kDims2x1},
+                                      ConstTensorView<uint8_t>{kD, kDims1}},
+                           TensorView(absl::MakeSpan(out), kDims2x3)));
+  EXPECT_EQ(plan4.output_num_elements, 6u);
+
+  // Undersized input 0, input 1, input 2, and output buffers are each rejected.
+  EXPECT_THAT(
+      PrepareBroadcastPlan(
+          ConstTensorView<bool>{absl::MakeConstSpan(kCond).first(1), kDims2x1},
+          ConstTensorView<int16_t>{kA, kDims1x3},
+          ConstTensorView<int32_t>{kB, kDims2x1},
+          TensorView(absl::MakeSpan(out), kDims2x3)),
+      IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(
+      PrepareBroadcastPlan(
+          ConstTensorView<bool>{kCond, kDims2x1},
+          ConstTensorView<int16_t>{absl::MakeConstSpan(kA).first(2), kDims1x3},
+          ConstTensorView<int32_t>{kB, kDims2x1},
+          TensorView(absl::MakeSpan(out), kDims2x3)),
+      IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(
+      PrepareBroadcastPlan(
+          ConstTensorView<bool>{kCond, kDims2x1},
+          ConstTensorView<int16_t>{kA, kDims1x3},
+          ConstTensorView<int32_t>{absl::MakeConstSpan(kB).first(1), kDims2x1},
+          TensorView(absl::MakeSpan(out), kDims2x3)),
+      IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(
+      PrepareBroadcastPlan(ConstTensorView<bool>{kCond, kDims2x1},
+                           ConstTensorView<int16_t>{kA, kDims1x3},
+                           ConstTensorView<int32_t>{kB, kDims2x1},
+                           TensorView(absl::MakeSpan(out).first(5), kDims2x3)),
+      IsError(kLiteRtStatusErrorInvalidArgument));
+
+  // Empty output with empty spans succeeds.
+  static constexpr std::array<int32_t, 2> kEmptyDims = {0, 3};
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      BroadcastPlan<2> empty_plan,
+      PrepareBroadcastPlan(
+          ConstTensorView<int16_t>{absl::Span<const int16_t>(), kEmptyDims},
+          ConstTensorView<int32_t>{absl::Span<const int32_t>(), kEmptyDims},
+          TensorView<float>{absl::Span<float>(), kEmptyDims}));
+  EXPECT_TRUE(empty_plan.IsEmpty());
+
+  // Mixed empty-output / non-empty-input broadcast ({3} + {0, 3} -> {0, 3})
+  // still validates the non-empty input's buffer capacity.
+  static constexpr std::array<int32_t, 1> kDims3 = {3};
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      BroadcastPlan<2> mixed_empty_plan,
+      PrepareBroadcastPlan(
+          ConstTensorView<int16_t>{kA, kDims3},
+          ConstTensorView<int32_t>{absl::Span<const int32_t>(), kEmptyDims},
+          TensorView<float>{absl::Span<float>(), kEmptyDims}));
+  EXPECT_TRUE(mixed_empty_plan.IsEmpty());
+  EXPECT_THAT(
+      PrepareBroadcastPlan(
+          ConstTensorView<int16_t>{absl::MakeConstSpan(kA).first(2), kDims3},
+          ConstTensorView<int32_t>{absl::Span<const int32_t>(), kEmptyDims},
+          TensorView<float>{absl::Span<float>(), kEmptyDims}),
+      IsError(kLiteRtStatusErrorInvalidArgument));
 }
 
 }  // namespace

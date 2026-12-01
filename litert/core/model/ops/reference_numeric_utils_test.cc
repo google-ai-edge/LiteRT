@@ -14,11 +14,14 @@
 
 #include "litert/core/model/ops/reference_numeric_utils.h"
 
+#include <array>
 #include <cfenv>  // NOLINT(build/c++11): FPU rounding-mode invariance test.
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -30,6 +33,45 @@
 #include "tflite/schema/schema_generated.h"
 
 namespace litert::internal {
+namespace {
+
+// Synthetic custom 16-bit floating-point storage type mimicking `tflite::half`
+// and `litert::tensor::bf16_t`: defines `float` and `int` constructors (no
+// `double` constructor) and `operator float()`, with no relational operators.
+struct FakeHalf {
+  uint16_t bits = 0;
+
+  constexpr FakeHalf() = default;
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  FakeHalf(float value) : bits(Encode(value)) {}
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  FakeHalf(int value) : bits(Encode(static_cast<float>(value))) {}
+
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  operator float() const { return Decode(bits); }
+
+  // Uses bfloat16-style top-16-bit truncation of IEEE-754 float32 for simple
+  // lossless round-tripping of small exact values and NaN.
+  static uint16_t Encode(float value) {
+    uint32_t raw = 0;
+    static_assert(sizeof(raw) == sizeof(value));
+    std::memcpy(&raw, &value, sizeof(raw));
+    return static_cast<uint16_t>(raw >> 16);
+  }
+
+  static float Decode(uint16_t encoded) {
+    const uint32_t raw = static_cast<uint32_t>(encoded) << 16;
+    float value = 0.0f;
+    std::memcpy(&value, &raw, sizeof(value));
+    return value;
+  }
+};
+
+}  // namespace
+
+template <>
+struct IsFloatingPoint<FakeHalf> : std::true_type {};
+
 namespace {
 
 using ::testing::DoubleEq;
@@ -467,6 +509,56 @@ TEST(ReferenceNumericUtilsTest,
   ApplyActivation(vals.data(), empty_dims, /*rank=*/2,
                   tflite::ActivationFunctionType_RELU);
   EXPECT_THAT(vals, ElementsAre(-2.0f, 0.5f, 8.0f));
+}
+
+TEST(ReferenceNumericUtilsTest, CustomFloatingPointTraitWorksEndToEnd) {
+  static_assert(kIsFloatingPoint<float>);
+  static_assert(kIsFloatingPoint<double>);
+  static_assert(kIsFloatingPoint<FakeHalf>);
+  static_assert(kIsFloatingPoint<const FakeHalf>);
+  static_assert(kIsSupportedNumericType<FakeHalf>);
+  static_assert(!kIsFloatingPoint<int16_t>);
+
+  const FakeHalf input(1.75f);
+  EXPECT_THAT(DequantizeValue<FakeHalf>(input, AffineQuantSpec{0.05f, 10}),
+              FloatEq(1.75f));
+
+  // Double and float inputs convert cleanly without ambiguous constructor
+  // calls.
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      FakeHalf quantized_from_double,
+      QuantizeValueFromDouble<FakeHalf>(3.5, AffineQuantSpec{-1.0f, 999}));
+  EXPECT_THAT(static_cast<float>(quantized_from_double), FloatEq(3.5f));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      FakeHalf quantized_from_float,
+      QuantizeValue<FakeHalf>(-2.5f, AffineQuantSpec{0.0f, 42}));
+  EXPECT_THAT(static_cast<float>(quantized_from_float), FloatEq(-2.5f));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      FakeHalf quantized_nan,
+      QuantizeValueFromDouble<FakeHalf>(
+          std::numeric_limits<double>::quiet_NaN(), AffineQuantSpec{0.0f, 0}));
+  EXPECT_TRUE(std::isnan(static_cast<float>(quantized_nan)));
+
+  std::array<FakeHalf, 4> relu_vals = {FakeHalf(-2.0f), FakeHalf(0.0f),
+                                       FakeHalf(3.0f), FakeHalf(8.0f)};
+  ApplyActivation(relu_vals.data(), relu_vals.size(),
+                  tflite::ActivationFunctionType_RELU);
+  EXPECT_THAT(static_cast<float>(relu_vals[0]), FloatEq(0.0f));
+  EXPECT_THAT(static_cast<float>(relu_vals[1]), FloatEq(0.0f));
+  EXPECT_THAT(static_cast<float>(relu_vals[2]), FloatEq(3.0f));
+  EXPECT_THAT(static_cast<float>(relu_vals[3]), FloatEq(8.0f));
+
+  std::array<FakeHalf, 3> relu6_vals = {FakeHalf(-2.0f), FakeHalf(3.0f),
+                                        FakeHalf(8.0f)};
+  static constexpr std::array<int32_t, 1> kDims = {3};
+  ApplyActivation(relu6_vals.data(), kDims.data(),
+                  static_cast<int>(kDims.size()),
+                  tflite::ActivationFunctionType_RELU6);
+  EXPECT_THAT(static_cast<float>(relu6_vals[0]), FloatEq(0.0f));
+  EXPECT_THAT(static_cast<float>(relu6_vals[1]), FloatEq(3.0f));
+  EXPECT_THAT(static_cast<float>(relu6_vals[2]), FloatEq(6.0f));
 }
 
 }  // namespace

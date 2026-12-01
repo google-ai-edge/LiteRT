@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <utility>
 #include <vector>
 
 #include "absl/base/attributes.h"  // from @com_google_absl
@@ -77,9 +78,11 @@ Expected<ContiguousLayout> PrepareContiguousLayout(
   return layout;
 }
 
-Expected<BroadcastLayout> PrepareBroadcastLayout(
-    absl::Span<const int32_t> input_dims, absl::Span<const int32_t> output_dims,
-    size_t elem_size) {
+namespace detail {
+
+Expected<BroadcastLayoutWithInputCount> PrepareBroadcastLayoutWithInputCount(
+    absl::Span<const int32_t> input_dims, size_t input_elem_size,
+    absl::Span<const int32_t> output_dims, size_t output_elem_size) {
   if (input_dims.size() > output_dims.size()) {
     return Unexpected(kLiteRtStatusErrorInvalidArgument,
                       "Input rank exceeds output rank in broadcast");
@@ -88,7 +91,7 @@ Expected<BroadcastLayout> PrepareBroadcastLayout(
   if (!in_elems) {
     return in_elems.Error();
   }
-  Expected<size_t> in_bytes = CheckedByteCount(*in_elems, elem_size);
+  Expected<size_t> in_bytes = CheckedByteCount(*in_elems, input_elem_size);
   if (!in_bytes) {
     return in_bytes.Error();
   }
@@ -96,7 +99,7 @@ Expected<BroadcastLayout> PrepareBroadcastLayout(
   if (!out_elems) {
     return out_elems.Error();
   }
-  Expected<size_t> out_bytes = CheckedByteCount(*out_elems, elem_size);
+  Expected<size_t> out_bytes = CheckedByteCount(*out_elems, output_elem_size);
   if (!out_bytes) {
     return out_bytes.Error();
   }
@@ -114,7 +117,7 @@ Expected<BroadcastLayout> PrepareBroadcastLayout(
   layout.num_bytes = *out_bytes;
   layout.strides.assign(output_dims.size(), 0);
   if (layout.IsEmpty() || output_dims.empty()) {
-    return layout;
+    return BroadcastLayoutWithInputCount{std::move(layout), *in_elems};
   }
   // Because `num_elements > 0` and every aligned input dimension is either 1 or
   // `out_dim`, every input dimension is strictly positive and `*in_elems`
@@ -126,7 +129,21 @@ Expected<BroadcastLayout> PrepareBroadcastLayout(
     layout.strides[out_d] = (input_dims[d] == 1) ? 0 : current_stride;
     current_stride *= static_cast<size_t>(input_dims[d]);
   }
-  return layout;
+  return BroadcastLayoutWithInputCount{std::move(layout), *in_elems};
+}
+
+}  // namespace detail
+
+Expected<BroadcastLayout> PrepareBroadcastLayout(
+    absl::Span<const int32_t> input_dims, absl::Span<const int32_t> output_dims,
+    size_t elem_size) {
+  Expected<detail::BroadcastLayoutWithInputCount> result =
+      detail::PrepareBroadcastLayoutWithInputCount(input_dims, elem_size,
+                                                   output_dims, elem_size);
+  if (!result) {
+    return result.Error();
+  }
+  return std::move(result->layout);
 }
 
 Expected<std::vector<int32_t>> ComputeConcreteBroadcastShape(

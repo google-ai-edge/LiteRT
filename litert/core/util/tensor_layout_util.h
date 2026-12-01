@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -34,16 +35,28 @@
 namespace litert::internal {
 
 // Lightweight non-owning core tensor view combining a typed data span with
-// concrete dimensions. Backing storage for both `data` and `dims` must outlive
-// the view. Core reference kernels validate buffer capacities against checked
-// layout element counts without depending on `litert/test`.
+// concrete dimensions.
+//
+// Contract:
+//   - Unvalidated view over contiguous row-major, byte-addressable storage
+//     (`1 element == sizeof(T)`). Sub-byte packed storage structs (such as
+//     `int4_t` or `int2_t`) must not be passed to `ValidateTensorView` or
+//     `Prepare*` helpers.
+//   - `data.size()` represents available buffer capacity (`>=` logical element
+//     count); use `ValidateTensorView` when an exact active subspan is needed.
+//   - Backing storage for both `data` and `dims` must outlive the view.
 template <typename T>
-struct TensorView {
+struct ABSL_ATTRIBUTE_VIEW TensorView {
+  using element_type = T;
+  using value_type = std::remove_cv_t<T>;
+
   absl::Span<T> data;
   absl::Span<const int32_t> dims;
 
   constexpr TensorView() = default;
-  constexpr TensorView(absl::Span<T> data, absl::Span<const int32_t> dims)
+  constexpr TensorView(absl::Span<T> data ABSL_ATTRIBUTE_LIFETIME_BOUND,
+                       absl::Span<const int32_t> dims
+                           ABSL_ATTRIBUTE_LIFETIME_BOUND)
       : data(data), dims(dims) {}
 
   // Allows implicit conversion from `TensorView<U>` to `TensorView<const U>`
@@ -51,9 +64,19 @@ struct TensorView {
   template <typename U, typename = std::enable_if_t<!std::is_const_v<U> &&
                                                     std::is_same_v<T, const U>>>
   // NOLINTNEXTLINE(google-explicit-constructor)
-  constexpr TensorView(const TensorView<U>& other)
+  constexpr TensorView(TensorView<U> other ABSL_ATTRIBUTE_LIFETIME_BOUND)
       : data(other.data), dims(other.dims) {}
+
+  constexpr size_t rank() const { return dims.size(); }
+
+  // Returns a `ConstTensorView<value_type>` view over the same data and dims.
+  // Helpful when calling template functions taking `ConstTensorView<T>`, where
+  // C++ template argument deduction does not consider user-defined conversions.
+  constexpr TensorView<const value_type> AsConst() const { return *this; }
 };
+
+template <typename T>
+TensorView(absl::Span<T>, absl::Span<const int32_t>) -> TensorView<T>;
 
 template <typename T>
 using ConstTensorView = TensorView<const T>;
@@ -64,6 +87,26 @@ using ConstTensorView = TensorView<const T>;
 // return `kLiteRtStatusErrorInvalidArgument`.
 Expected<absl::Span<const int32_t>> MakeDimsSpan(
     const int32_t* absl_nullable dims ABSL_ATTRIBUTE_LIFETIME_BOUND, int rank);
+
+// Validates raw `(data, size, dims, rank)` arguments and returns a non-owning
+// `TensorView<T>` (or `ConstTensorView<T>` when `data` is `const T*`). Backing
+// storage for both `data` and `dims` must outlive the returned view. `data` may
+// be null only when `size == 0`, and `dims` may be null only when `rank == 0`.
+template <typename T>
+inline Expected<TensorView<T>> MakeTensorView(
+    T* absl_nullable data ABSL_ATTRIBUTE_LIFETIME_BOUND, size_t size,
+    const int32_t* absl_nullable dims ABSL_ATTRIBUTE_LIFETIME_BOUND, int rank) {
+  Expected<absl::Span<const int32_t>> dims_span = MakeDimsSpan(dims, rank);
+  if (!dims_span) {
+    return dims_span.Error();
+  }
+  if (size > 0 && data == nullptr) {
+    return Unexpected(kLiteRtStatusErrorInvalidArgument,
+                      "Tensor data pointer is null with non-zero size");
+  }
+  return TensorView<T>(size == 0 ? absl::Span<T>() : absl::Span<T>(data, size),
+                       *dims_span);
+}
 
 // Validated contiguous row-major tensor layout for concrete nonnegative shapes.
 // Valid empty tensors (`num_elements == 0`) are represented with zeroed strides
@@ -486,6 +529,181 @@ inline Expected<void> ValidateBufferCapacity(absl::Span<T> buffer,
   return {};
 }
 
+// Convenience overload of `ValidateBufferCapacity` for `TensorView<T>`.
+template <typename T>
+inline Expected<void> ValidateBufferCapacity(TensorView<T> view,
+                                             size_t required_elements) {
+  return ValidateBufferCapacity(view.data, required_elements);
+}
+
+// Result of validating a `TensorView<T>` against its contiguous layout.
+// `active_data` is sliced to the exact logical element count
+// (`view.data.first(layout.num_elements)`), preventing callers from touching
+// trailing storage capacity when `view.data.size() > layout.num_elements`.
+template <typename T>
+struct ValidatedTensorView {
+  ContiguousLayout layout;
+  absl::Span<T> active_data;
+
+  bool IsEmpty() const { return layout.IsEmpty(); }
+};
+
+// Validates `view.dims` (concrete nonnegative shape, element and byte count
+// overflow for `sizeof(T)`) and `view.data` capacity/non-nullness in one call,
+// returning the checked layout together with the exact active data subspan.
+//
+// Note: Because `TensorView` bundles `data` and `dims` into one
+// `ABSL_ATTRIBUTE_VIEW`, Clang conservatively binds the returned
+// `ValidatedTensorView` to both `data` and `dims` (even though `layout` owns
+// copied strides and only `active_data` borrows `data`), so `dims` should also
+// outlive a stored `ValidatedTensorView`.
+template <typename T>
+inline Expected<ValidatedTensorView<T>> ValidateTensorView(
+    TensorView<T> view ABSL_ATTRIBUTE_LIFETIME_BOUND) {
+  Expected<ContiguousLayout> layout =
+      PrepareContiguousLayout(view.dims, sizeof(T));
+  if (!layout) {
+    return layout.Error();
+  }
+  if (Expected<void> valid =
+          ValidateBufferCapacity(view.data, layout->num_elements);
+      !valid) {
+    return valid.Error();
+  }
+  absl::Span<T> active_data = layout->IsEmpty()
+                                  ? absl::Span<T>()
+                                  : view.data.first(layout->num_elements);
+  return ValidatedTensorView<T>{std::move(*layout), active_data};
+}
+
+// `TensorView` overload of `PrepareContiguousLayout`: validates shape, element
+// and byte counts for `sizeof(T)`, and `view.data` buffer capacity.
+template <typename T>
+inline Expected<ContiguousLayout> PrepareContiguousLayout(TensorView<T> view) {
+  Expected<ValidatedTensorView<T>> validated = ValidateTensorView(view);
+  if (!validated) {
+    return validated.Error();
+  }
+  return std::move(validated->layout);
+}
+
+namespace detail {
+
+struct BroadcastLayoutWithInputCount {
+  BroadcastLayout layout;
+  size_t input_num_elements = 0;
+};
+
+Expected<BroadcastLayoutWithInputCount> PrepareBroadcastLayoutWithInputCount(
+    absl::Span<const int32_t> input_dims, size_t input_elem_size,
+    absl::Span<const int32_t> output_dims, size_t output_elem_size);
+
+}  // namespace detail
+
+// `TensorView` overload of `PrepareBroadcastLayout`: validates `input`
+// broadcasting into `output`, checked element/byte counts for `sizeof(InT)`
+// and `sizeof(OutT)`, and buffer capacities for both views.
+template <typename InT, typename OutT>
+inline Expected<BroadcastLayout> PrepareBroadcastLayout(
+    TensorView<InT> input, TensorView<OutT> output) {
+  Expected<detail::BroadcastLayoutWithInputCount> result =
+      detail::PrepareBroadcastLayoutWithInputCount(input.dims, sizeof(InT),
+                                                   output.dims, sizeof(OutT));
+  if (!result) {
+    return result.Error();
+  }
+  if (Expected<void> valid =
+          ValidateBufferCapacity(input.data, result->input_num_elements);
+      !valid) {
+    return valid.Error();
+  }
+  if (Expected<void> valid =
+          ValidateBufferCapacity(output.data, result->layout.num_elements);
+      !valid) {
+    return valid.Error();
+  }
+  return std::move(result->layout);
+}
+
+namespace detail {
+
+template <typename OutT, typename... InTs, size_t... Is>
+inline Expected<BroadcastPlan<sizeof...(InTs)>>
+PrepareBroadcastPlanForViewsImpl(const std::tuple<TensorView<InTs>...>& inputs,
+                                 TensorView<OutT> output,
+                                 BroadcastOutputMode output_mode,
+                                 std::index_sequence<Is...>) {
+  constexpr size_t kNumInputs = sizeof...(InTs);
+  static_assert(kNumInputs >= 1,
+                "PrepareBroadcastPlan requires at least one input.");
+  Expected<BroadcastPlan<kNumInputs>> plan = PrepareBroadcastPlan<kNumInputs>(
+      {std::get<Is>(inputs).dims...}, {sizeof(InTs)...}, output.dims,
+      sizeof(OutT), output_mode);
+  if (!plan) {
+    return plan.Error();
+  }
+  Expected<void> capacity_status;
+  const auto check_input = [&](size_t idx, auto data_span) -> bool {
+    Expected<void> valid =
+        ValidateBufferCapacity(data_span, plan->input_num_elements[idx]);
+    if (!valid) {
+      capacity_status = valid.Error();
+      return false;
+    }
+    return true;
+  };
+  if (!(check_input(Is, std::get<Is>(inputs).data) && ...)) {
+    return capacity_status.Error();
+  }
+  if (Expected<void> valid =
+          ValidateBufferCapacity(output.data, plan->output_num_elements);
+      !valid) {
+    return valid.Error();
+  }
+  return plan;
+}
+
+}  // namespace detail
+
+// `TensorView` overloads of `PrepareBroadcastPlan`: validate shapes, checked
+// element/byte counts for each operand's element type, broadcast compatibility,
+// and buffer capacities for all inputs and `output` together.
+template <typename OutT, typename... InTs>
+inline Expected<BroadcastPlan<sizeof...(InTs)>> PrepareBroadcastPlan(
+    const std::tuple<TensorView<InTs>...>& inputs, TensorView<OutT> output,
+    BroadcastOutputMode output_mode = BroadcastOutputMode::kInferredExact) {
+  return detail::PrepareBroadcastPlanForViewsImpl(
+      inputs, output, output_mode, std::index_sequence_for<InTs...>{});
+}
+
+template <typename InT, typename OutT>
+inline Expected<BroadcastPlan<1>> PrepareBroadcastPlan(
+    TensorView<InT> input, TensorView<OutT> output,
+    BroadcastOutputMode output_mode = BroadcastOutputMode::kInferredExact) {
+  return PrepareBroadcastPlan(std::tuple<TensorView<InT>>(input), output,
+                              output_mode);
+}
+
+template <typename In1T, typename In2T, typename OutT>
+inline Expected<BroadcastPlan<2>> PrepareBroadcastPlan(
+    TensorView<In1T> input1, TensorView<In2T> input2, TensorView<OutT> output,
+    BroadcastOutputMode output_mode = BroadcastOutputMode::kInferredExact) {
+  return PrepareBroadcastPlan(
+      std::tuple<TensorView<In1T>, TensorView<In2T>>(input1, input2), output,
+      output_mode);
+}
+
+template <typename In1T, typename In2T, typename In3T, typename OutT>
+inline Expected<BroadcastPlan<3>> PrepareBroadcastPlan(
+    TensorView<In1T> input1, TensorView<In2T> input2, TensorView<In3T> input3,
+    TensorView<OutT> output,
+    BroadcastOutputMode output_mode = BroadcastOutputMode::kInferredExact) {
+  return PrepareBroadcastPlan(
+      std::tuple<TensorView<In1T>, TensorView<In2T>, TensorView<In3T>>(
+          input1, input2, input3),
+      output, output_mode);
+}
+
 // Computes checked outer/axis/inner element counts and byte count around `axis`
 // in `[-rank, rank - 1]` for a concrete nonnegative tensor shape `dims`.
 // `outer_size` and `inner_size` are always exact checked sub-shape products on
@@ -493,12 +711,47 @@ inline Expected<void> ValidateBufferCapacity(absl::Span<T> buffer,
 Expected<AxisLayout> PrepareAxisLayout(absl::Span<const int32_t> dims,
                                        int32_t axis, size_t elem_size = 1);
 
+// `TensorView` overload of `PrepareAxisLayout`: validates axis, shape, checked
+// element/byte counts for `sizeof(T)`, and `view.data` buffer capacity.
+template <typename T>
+inline Expected<AxisLayout> PrepareAxisLayout(TensorView<T> view,
+                                              int32_t axis) {
+  Expected<AxisLayout> layout = PrepareAxisLayout(view.dims, axis, sizeof(T));
+  if (!layout) {
+    return layout.Error();
+  }
+  if (Expected<void> valid =
+          ValidateBufferCapacity(view.data, layout->num_elements);
+      !valid) {
+    return valid.Error();
+  }
+  return layout;
+}
+
 // Computes checked outer/inner element counts and byte count when inserting a
 // new axis at `axis` in `[-(rank + 1), rank]` (e.g., Pack). `outer_size` and
 // `inner_size` are always exact checked sub-shape products before and from the
 // insertion position, even when `IsEmpty()` is true.
 Expected<InsertAxisLayout> PrepareInsertAxisLayout(
     absl::Span<const int32_t> dims, int32_t axis, size_t elem_size = 1);
+
+// `TensorView` overload of `PrepareInsertAxisLayout`: validates insertion axis,
+// shape, checked element/byte counts for `sizeof(T)`, and `view.data` capacity.
+template <typename T>
+inline Expected<InsertAxisLayout> PrepareInsertAxisLayout(TensorView<T> view,
+                                                          int32_t axis) {
+  Expected<InsertAxisLayout> layout =
+      PrepareInsertAxisLayout(view.dims, axis, sizeof(T));
+  if (!layout) {
+    return layout.Error();
+  }
+  if (Expected<void> valid =
+          ValidateBufferCapacity(view.data, layout->num_elements);
+      !valid) {
+    return valid.Error();
+  }
+  return layout;
+}
 
 }  // namespace litert::internal
 
