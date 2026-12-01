@@ -6686,6 +6686,237 @@ TEST(EmbeddingLookupOperationParserTest,
   }
 }
 
+class InterpreterEmbeddingLookupInt2BlockwiseV2 : public DelegatedInterpreter {
+ public:
+  explicit InterpreterEmbeddingLookupInt2BlockwiseV2(
+      size_t buffer_identifier = kTfLiteNoBufferIdentifier,
+      size_t external_buffer_id = kTfLiteNoBufferIdentifier,
+      int embedding_dim = 64, int block_cols = 32)
+      : DelegatedInterpreter(1),
+        weights_data_((100 * embedding_dim + 3) / 4, 0),
+        scale_data_(100 * ((embedding_dim + block_cols - 1) / block_cols),
+                    0.5f),
+        zp_data_(100 * ((embedding_dim + block_cols - 1) / block_cols), -0.5f) {
+    const int num_blocks = (embedding_dim + block_cols - 1) / block_cols;
+    EXPECT_EQ(interpreter_.AddTensors(5), kTfLiteOk);
+    EXPECT_EQ(interpreter_.SetInputs({0}), kTfLiteOk);
+    EXPECT_EQ(interpreter_.SetOutputs({4}), kTfLiteOk);
+
+    TfLiteRegistration reg_op{};
+    reg_op.builtin_code = kTfLiteBuiltinEmbeddingLookup;
+    reg_op.version = 6;
+    EXPECT_EQ(interpreter_.AddNodeWithParameters(
+                  /*inputs=*/{0, 1}, /*outputs=*/{4}, /*init_data=*/nullptr,
+                  /*init_data_size=*/0, /*builtin_data=*/nullptr,
+                  /*registration=*/&reg_op),
+              kTfLiteOk);
+
+    const std::vector<int> indices_dims = {10};
+    const std::vector<int> weights_dims = {100, embedding_dim};
+    const std::vector<int> scale_dims = {100, num_blocks};
+    const std::vector<int> output_dims = {10, embedding_dim};
+
+    TfLiteQuantization no_quantization{};
+    no_quantization.type = kTfLiteNoQuantization;
+
+    EXPECT_EQ(interpreter_.SetTensorParametersReadWrite(
+                  0, TfLiteType::kTfLiteInt32, "indices", indices_dims,
+                  no_quantization, false),
+              kTfLiteOk);
+
+    EXPECT_EQ(
+        interpreter_.primary_subgraph().SetTensorParametersReadOnly(
+            2, TfLiteType::kTfLiteFloat32, "scale", scale_dims, no_quantization,
+            reinterpret_cast<const char*>(scale_data_.data()),
+            scale_data_.size() * sizeof(float)),
+        kTfLiteOk);
+
+    EXPECT_EQ(
+        interpreter_.primary_subgraph().SetTensorParametersReadOnly(
+            3, TfLiteType::kTfLiteFloat32, "zero_point", scale_dims,
+            no_quantization, reinterpret_cast<const char*>(zp_data_.data()),
+            zp_data_.size() * sizeof(float)),
+        kTfLiteOk);
+
+    TfLiteQuantization blockwise_quantization{};
+    blockwise_quantization.type = kTfLiteBlockwiseQuantizationV2;
+    auto* blockwise_params = static_cast<TfLiteBlockwiseQuantizationV2*>(
+        malloc(sizeof(TfLiteBlockwiseQuantizationV2)));
+    blockwise_params->scale = 2;
+    blockwise_params->zero_point = 3;
+    blockwise_params->block_shape = TfLiteIntArrayCreate(2);
+    blockwise_params->block_shape->data[0] = 1;
+    blockwise_params->block_shape->data[1] = block_cols;
+    blockwise_quantization.params = blockwise_params;
+
+    EXPECT_EQ(interpreter_.primary_subgraph().SetTensorParametersReadOnly(
+                  1, TfLiteType::kTfLiteInt2, "weights", weights_dims,
+                  blockwise_quantization, weights_data_.data(),
+                  weights_data_.size(), /*allocation=*/nullptr,
+                  /*sparsity=*/nullptr, buffer_identifier, external_buffer_id),
+              kTfLiteOk);
+
+    EXPECT_EQ(interpreter_.SetTensorParametersReadWrite(
+                  4, TfLiteType::kTfLiteFloat32, "output", output_dims,
+                  no_quantization, false),
+              kTfLiteOk);
+
+    exec_plan()->data[0] = 0;
+  }
+
+ private:
+  std::vector<char> weights_data_;
+  std::vector<float> scale_data_;
+  std::vector<float> zp_data_;
+};
+
+TEST(EmbeddingLookupOperationParserTest,
+     TestIsSupportedAndGetOpsToReplaceBlockwiseV2QuantizedSubgraphSharing) {
+  // 1. Non-shared blockwise-v2 int2 EMBEDDING_LOOKUP: IsSupported rejects and
+  // GetOpsToReplace excludes it.
+  {
+    auto interpreter_holder =
+        std::make_unique<InterpreterEmbeddingLookupInt2BlockwiseV2>();
+    static InterpreterEmbeddingLookupInt2BlockwiseV2* non_shared_interpreter =
+        nullptr;
+    non_shared_interpreter = interpreter_holder.get();
+    TfLiteContext* context = non_shared_interpreter->context();
+    context->GetExecutionPlan = [](struct TfLiteContext*,
+                                   TfLiteIntArray** execution_plan) {
+      *execution_plan = non_shared_interpreter->exec_plan();
+      return kTfLiteOk;
+    };
+    context->GetNodeAndRegistration = [](struct TfLiteContext*, int node_index,
+                                         TfLiteNode** node,
+                                         TfLiteRegistration** registration) {
+      *node = non_shared_interpreter->node(node_index);
+      *registration = non_shared_interpreter->registration(node_index);
+      return kTfLiteOk;
+    };
+
+    auto parser = NewOperationParser(non_shared_interpreter->node(0),
+                                     non_shared_interpreter->registration(0));
+    EXPECT_THAT(
+        parser->IsSupported(context, non_shared_interpreter->node(0),
+                            non_shared_interpreter->registration(0)),
+        StatusIs(absl::StatusCode::kInvalidArgument,
+                 HasSubstr("Use external weights for blockwise quantization")));
+
+    TfLiteIntArray* ops_to_replace = GetOpsToReplace(context);
+    ASSERT_NE(ops_to_replace, nullptr);
+    EXPECT_EQ(ops_to_replace->size, 0);
+    TfLiteIntArrayFree(ops_to_replace);
+
+    non_shared_interpreter = nullptr;
+  }
+
+  // 2. Shared buffer_identifier: IsSupported accepts the op.
+  {
+    InterpreterEmbeddingLookupInt2BlockwiseV2 shared_interpreter(
+        /*buffer_identifier=*/100,
+        /*external_buffer_id=*/kTfLiteNoBufferIdentifier,
+        /*embedding_dim=*/64, /*block_cols=*/64);
+    auto parser = NewOperationParser(shared_interpreter.node(0),
+                                     shared_interpreter.registration(0));
+    EXPECT_OK(parser->IsSupported(shared_interpreter.context(),
+                                  shared_interpreter.node(0),
+                                  shared_interpreter.registration(0)));
+  }
+
+  // 3. External buffer ID: IsSupported accepts the op.
+  {
+    InterpreterEmbeddingLookupInt2BlockwiseV2 external_interpreter(
+        /*buffer_identifier=*/kTfLiteNoBufferIdentifier,
+        /*external_buffer_id=*/200);
+    auto parser = NewOperationParser(external_interpreter.node(0),
+                                     external_interpreter.registration(0));
+    EXPECT_OK(parser->IsSupported(external_interpreter.context(),
+                                  external_interpreter.node(0),
+                                  external_interpreter.registration(0)));
+  }
+
+  // 4. Uneven blocks even when shared: IsSupported rejects.
+  {
+    InterpreterEmbeddingLookupInt2BlockwiseV2 uneven_interpreter(
+        /*buffer_identifier=*/100,
+        /*external_buffer_id=*/kTfLiteNoBufferIdentifier,
+        /*embedding_dim=*/65, /*block_cols=*/32);
+    auto parser = NewOperationParser(uneven_interpreter.node(0),
+                                     uneven_interpreter.registration(0));
+    EXPECT_THAT(parser->IsSupported(uneven_interpreter.context(),
+                                    uneven_interpreter.node(0),
+                                    uneven_interpreter.registration(0)),
+                StatusIs(absl::StatusCode::kUnimplemented));
+  }
+}
+
+TEST(ModelBuilderTest, BuildModel_EmbeddingLookupBlockwiseV2Quantized) {
+  for (int block_cols : {32, 64}) {
+    auto interpreter_holder =
+        std::make_unique<InterpreterEmbeddingLookupInt2BlockwiseV2>(
+            /*buffer_identifier=*/100,
+            /*external_buffer_id=*/kTfLiteNoBufferIdentifier,
+            /*embedding_dim=*/64, block_cols);
+    static InterpreterEmbeddingLookupInt2BlockwiseV2* interpreter = nullptr;
+    interpreter = interpreter_holder.get();
+    TfLiteContext* context = interpreter->context();
+
+    ::ml_drift::GraphFloat32 graph;
+    TfLiteDelegateParams params;
+    params.nodes_to_replace = TfLiteIntArrayCreate(1);
+    params.nodes_to_replace->data[0] = 0;
+    params.input_tensors = TfLiteIntArrayCreate(1);
+    params.input_tensors->data[0] = 0;
+    params.output_tensors = TfLiteIntArrayCreate(1);
+    params.output_tensors->data[0] = 4;
+
+    context->GetExecutionPlan = [](struct TfLiteContext*,
+                                   TfLiteIntArray** execution_plan) {
+      *execution_plan = interpreter->exec_plan();
+      return kTfLiteOk;
+    };
+    context->GetNodeAndRegistration = [](struct TfLiteContext*, int node_index,
+                                         TfLiteNode** node,
+                                         TfLiteRegistration** registration) {
+      *node = interpreter->node(node_index);
+      *registration = interpreter->registration(node_index);
+      return kTfLiteOk;
+    };
+
+    SharedConstTensorsMap shared_tensors;
+    TensorIndexToBufferIdMap tensor_to_buffer_id_map;
+    tensor_to_buffer_id_map[1] = 100;
+
+    EXPECT_OK(BuildFinalModel(context, &params, /*options=*/{}, &graph,
+                              /*quant_conversion_map=*/nullptr, &shared_tensors,
+                              &tensor_to_buffer_id_map,
+                              /*tensor_to_external_buffer_id_map=*/nullptr));
+
+    ASSERT_EQ(graph.nodes().size(), 1);
+    EXPECT_EQ(
+        ::ml_drift::OperationTypeFromString(graph.nodes()[0]->operation.type),
+        ::ml_drift::OperationType::kEmbeddingLookup);
+
+    const auto attr = std::any_cast<::ml_drift::EmbeddingLookupAttributes>(
+        graph.nodes()[0]->operation.attributes);
+    EXPECT_EQ(attr.weights_type,
+              ::ml_drift::EmbeddingLookupAttributes::WeightsType::kInt2);
+    EXPECT_EQ(attr.original_weights_shape, ::ml_drift::OHWI(100, 1, 1, 64));
+    EXPECT_EQ(attr.scale_zp_shape,
+              ::ml_drift::OHWI(100, 1, 1, 64 / block_cols));
+
+    ASSERT_EQ(shared_tensors.size(), 1);
+    const auto shared_tensor_info = shared_tensors.begin()->second;
+    EXPECT_EQ(shared_tensor_info.tflite_tensor_id, 1);
+    EXPECT_EQ(shared_tensor_info.global_id, 100);
+
+    TfLiteIntArrayFree(params.nodes_to_replace);
+    TfLiteIntArrayFree(params.input_tensors);
+    TfLiteIntArrayFree(params.output_tensors);
+    interpreter = nullptr;
+  }
+}
+
 enum class NormType { kGroupNorm, kLayerNorm };
 
 struct CompositeLayerOrGroupNormParserInput {

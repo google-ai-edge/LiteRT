@@ -18,7 +18,10 @@
 
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
+#include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "ml_drift_delegate/tflite/model_builder_helper.h"
 #include "ml_drift_delegate/tflite/support/support_aux.h"
 #include "tflite/c/common.h"
 #include "tflite/kernels/kernel_util.h"
@@ -33,7 +36,7 @@ bool IsEmbeddingLookupSupported(
     const TfLiteRegistration* absl_nonnull registration,
     std::string* absl_nonnull error) {
   // Check version.
-  if (registration->version < 1 || registration->version > 5) {
+  if (registration->version < 1 || registration->version > 6) {
     *error = absl::StrCat("Unsupported version: ", registration->version);
     return false;
   }
@@ -94,10 +97,32 @@ bool IsEmbeddingLookupSupported(
         return false;
       }
       if (weights.quantization.type != kTfLiteAffineQuantization &&
-          weights.quantization.type != kTfLiteBlockwiseQuantization) {
+          weights.quantization.type != kTfLiteBlockwiseQuantization &&
+          weights.quantization.type != kTfLiteBlockwiseQuantizationV2) {
         *error = "Unsupported quantization type for weights: " +
                  std::to_string(weights.quantization.type);
         return false;
+      }
+      if (weights.quantization.type == kTfLiteBlockwiseQuantizationV2) {
+        if (weights.dims == nullptr || weights.dims->size != 2) {
+          *error = "Expected 2D weights for N-D blockwise quantization.";
+          return false;
+        }
+        const absl::StatusOr<::litert::ml_drift::BlockwiseV2Params>
+            blockwise_params = ::litert::ml_drift::GetBlockwiseV2Params(
+                context->tensors, context->tensors_size, weights);
+        if (!blockwise_params.ok()) {
+          *error = blockwise_params.status().message();
+          return false;
+        }
+        ::litert::ml_drift::BlockwiseV2WeightsInfo blockwise_info;
+        const absl::Status info_status =
+            ::litert::ml_drift::GetBlockwiseV2WeightsInfo(
+                weights, *blockwise_params, &blockwise_info);
+        if (!info_status.ok()) {
+          *error = info_status.message();
+          return false;
+        }
       }
       if (weights.dims->size == 4) {
         if (weights.dims->data[1] != 1 || weights.dims->data[2] != 1) {

@@ -19,7 +19,9 @@
 #include <variant>
 
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/log/absl_check.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
+#include "absl/status/statusor.h"  // from @com_google_absl
 #include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/ir_model.h"  // from @ml_drift
 #include "ml_drift/common/operations.h"  // from @ml_drift
@@ -27,6 +29,7 @@
 #include "ml_drift/common/tensor.h"  // from @ml_drift
 #include "ml_drift_delegate/tflite/convert/convert_aux.h"
 #include "ml_drift_delegate/tflite/ir_model_builder_helper.h"
+#include "ml_drift_delegate/tflite/model_builder_helper.h"
 #include "tflite/c/common.h"
 #include "tflite/kernels/kernel_util.h"
 
@@ -171,6 +174,16 @@ void ConvertEmbeddingLookup(
           reinterpret_cast<const TfLiteBlockwiseQuantization*>(
               weights_tensor->quantization.params);
       attr.scale_zp_shape.i = cols / qparams->blocksize;
+    } else if (weights_tensor->quantization.type ==
+               kTfLiteBlockwiseQuantizationV2) {
+      const absl::StatusOr<::litert::ml_drift::BlockwiseV2Params> params =
+          ::litert::ml_drift::GetBlockwiseV2Params(
+              context.tensors, context.tensors_size, *weights_tensor);
+      ABSL_QCHECK_OK(params.status());
+      ::litert::ml_drift::BlockwiseV2WeightsInfo info;
+      ABSL_QCHECK_OK(::litert::ml_drift::GetBlockwiseV2WeightsInfo(
+          *weights_tensor, *params, &info));
+      attr.scale_zp_shape = info.scale_shape;
     }
     weights_are_shared = true;
   } else {

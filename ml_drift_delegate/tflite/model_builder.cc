@@ -3469,7 +3469,24 @@ class EmbeddingLookupOperationParser : public TFLiteOperationParser {
           GetTensorId(context, node, kInputWeightsId, &weights_tensor_idx));
       ABSL_RETURN_IF_ERROR(
           PreCheckReadQuantizedValueByTensorIdx(context, weights_tensor_idx));
-      if (weights_tensor->quantization.type == kTfLiteBlockwiseQuantization) {
+      if (weights_tensor->quantization.type == kTfLiteBlockwiseQuantization ||
+          weights_tensor->quantization.type == kTfLiteBlockwiseQuantizationV2) {
+        if (weights_tensor->quantization.type ==
+            kTfLiteBlockwiseQuantizationV2) {
+          if (weights_tensor->dims == nullptr ||
+              weights_tensor->dims->size != 2) {
+            return absl::InvalidArgumentError(
+                "EMBEDDING_LOOKUP: Expected 2D weights for N-D blockwise "
+                "quantization.");
+          }
+          ABSL_ASSIGN_OR_RETURN(
+              const BlockwiseV2Params blockwise_params,
+              GetBlockwiseV2Params(context->tensors, context->tensors_size,
+                                   *weights_tensor));
+          BlockwiseV2WeightsInfo blockwise_info;
+          ABSL_RETURN_IF_ERROR(GetBlockwiseV2WeightsInfo(
+              *weights_tensor, blockwise_params, &blockwise_info));
+        }
         const auto* subgraph =
             static_cast<const ::tflite::Subgraph*>(context->impl_);
         const bool is_shared =
@@ -3547,6 +3564,16 @@ class EmbeddingLookupOperationParser : public TFLiteOperationParser {
                 weights_tensor.quantization.params);
         attr.scale_zp_shape.i =
             attr.original_weights_shape.i / qparams->blocksize;
+      } else if (weights_tensor.quantization.type ==
+                 kTfLiteBlockwiseQuantizationV2) {
+        const absl::StatusOr<BlockwiseV2Params> params = GetBlockwiseV2Params(
+            reader->GetTensors().data(), reader->GetTensors().size(),
+            weights_tensor);
+        ABSL_QCHECK_OK(params.status());
+        BlockwiseV2WeightsInfo info;
+        ABSL_QCHECK_OK(
+            GetBlockwiseV2WeightsInfo(weights_tensor, *params, &info));
+        attr.scale_zp_shape = info.scale_shape;
       }
 
       graph->AddConsumer(node->id, weights_val->id);
@@ -3561,7 +3588,9 @@ class EmbeddingLookupOperationParser : public TFLiteOperationParser {
         quantization_data = reinterpret_cast<TfLiteAffineQuantization*>(
             weights_tensor.quantization.params);
       } else if (weights_tensor.quantization.type ==
-                 kTfLiteBlockwiseQuantization) {
+                     kTfLiteBlockwiseQuantization ||
+                 weights_tensor.quantization.type ==
+                     kTfLiteBlockwiseQuantizationV2) {
         ABSL_LOG(FATAL) << "EMBEDDING_LOOKUP: Use external weights for "
                            "blockwise quantization.";
       }
