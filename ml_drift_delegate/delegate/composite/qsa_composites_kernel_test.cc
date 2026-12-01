@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -46,6 +47,7 @@ namespace litert::ml_drift {
 namespace {
 
 using ::testing::FloatNear;
+using ::testing::Not;
 using ::testing::Pointwise;
 
 std::vector<float> MakePatternData(int n, int seed) {
@@ -1261,50 +1263,65 @@ TEST(QsaCompositesCodegenTest,
               ::ml_drift::DataType::kFloat16}}) {
       for (bool bool_mask : {false, true}) {
         for (int seq_len : {1, 16}) {
-          ::ml_drift::GpuModelBuilder builder(
-              gpu_info, /*hints=*/{}, precision,
-              ::ml_drift::TensorStorageType::kBuffer);
-          auto q =
-              builder.AddTensor(::ml_drift::BHWC(1, 8, seq_len, 256), dtype);
-          auto kc = builder.AddTensor(1, 2, 1024, 256,
-                                      ::ml_drift::TensorStorageType::kBuffer,
-                                      ::ml_drift::DataType::kUint8);
-          auto vc = builder.AddTensor(1, 2, 256, 1024,
-                                      ::ml_drift::TensorStorageType::kBuffer,
-                                      ::ml_drift::DataType::kUint8);
-          auto topk = builder.AddTensor(::ml_drift::BHWC(1, 1, seq_len, 16),
-                                        ::ml_drift::DataType::kInt32);
-          auto mask = builder.AddTensor(
-              ::ml_drift::BHWC(1, 1, seq_len, 1024),
-              bool_mask ? ::ml_drift::DataType::kBool : dtype);
-          auto out =
-              builder.AddTensor(::ml_drift::BHWC(1, seq_len, 8, 256), dtype);
+          for (bool with_params : {false, true}) {
+            ::ml_drift::GpuModelBuilder builder(
+                gpu_info, /*hints=*/{}, precision,
+                ::ml_drift::TensorStorageType::kBuffer);
+            auto q =
+                builder.AddTensor(::ml_drift::BHWC(1, 8, seq_len, 256), dtype);
+            auto kc = builder.AddTensor(1, 2, 1024, 256,
+                                        ::ml_drift::TensorStorageType::kBuffer,
+                                        ::ml_drift::DataType::kUint8);
+            auto vc = builder.AddTensor(1, 2, 256, 1024,
+                                        ::ml_drift::TensorStorageType::kBuffer,
+                                        ::ml_drift::DataType::kUint8);
+            auto topk = builder.AddTensor(::ml_drift::BHWC(1, 1, seq_len, 16),
+                                          ::ml_drift::DataType::kInt32);
+            auto mask = builder.AddTensor(
+                ::ml_drift::BHWC(1, 1, seq_len, 1024),
+                bool_mask ? ::ml_drift::DataType::kBool : dtype);
+            auto params = builder.AddTensor(::ml_drift::BHWC(1, 1, 1, 7),
+                                            ::ml_drift::DataType::kInt32);
+            auto out =
+                builder.AddTensor(::ml_drift::BHWC(1, seq_len, 8, 256), dtype);
 
-          SparseSdpaTransposedAttributes attr{
-              .compress_ratio = 4,
-              .block_topk = 16,
-              .scale = 0.0625f,
-              .k_ts_idx = 2,
-              .v_ts_idx = 3,
-              .from_cache_update = true,
-              .kv_cache_dtype = ::ml_drift::DataType::kInt8,
-              .scale_k = 0.02f,
-              .scale_v = 0.03f,
-          };
-          ASSERT_TRUE(BuildSparseSdpaTransposedGpuGraph(
-                          {q.id, kc.id, vc.id, topk.id, mask.id}, {out.id},
-                          attr, &builder)
-                          .ok());
-          ::ml_drift::GpuModel gpu_model;
-          const absl::Status status = builder.GetGpuModel(
-              std::vector<std::pair<uint32_t, uint32_t>>{{q.id, 0},
-                                                         {kc.id, 1},
-                                                         {vc.id, 2},
-                                                         {topk.id, 3},
-                                                         {mask.id, 4}},
-              std::vector<std::pair<uint32_t, uint32_t>>{{out.id, 0}},
-              &gpu_model);
-          ASSERT_TRUE(status.ok()) << status;
+            SparseSdpaTransposedAttributes attr{
+                .compress_ratio = 4,
+                .block_topk = 16,
+                .scale = 0.0625f,
+                .k_ts_idx = 2,
+                .v_ts_idx = 3,
+                .from_cache_update = true,
+                .kv_cache_dtype = ::ml_drift::DataType::kInt8,
+                .scale_k = 0.02f,
+                .scale_v = 0.03f,
+            };
+            std::vector<uint32_t> input_ids = {q.id, kc.id, vc.id, topk.id,
+                                               mask.id};
+            std::vector<std::pair<uint32_t, uint32_t>> graph_inputs = {
+                {q.id, 0}, {kc.id, 1}, {vc.id, 2}, {topk.id, 3}, {mask.id, 4}};
+            if (with_params) {
+              input_ids.push_back(params.id);
+              graph_inputs.push_back({params.id, 5});
+            }
+            ASSERT_TRUE(BuildSparseSdpaTransposedGpuGraph(input_ids, {out.id},
+                                                          attr, &builder)
+                            .ok());
+            ::ml_drift::GpuModel gpu_model;
+            const absl::Status status = builder.GetGpuModel(
+                graph_inputs,
+                std::vector<std::pair<uint32_t, uint32_t>>{{out.id, 0}},
+                &gpu_model);
+            ASSERT_TRUE(status.ok()) << status;
+            bool found_prepare = false;
+            for (const auto& node : gpu_model.nodes) {
+              if (node.name == "sparse_prepare_blocks") {
+                found_prepare = true;
+                EXPECT_EQ(node.inputs.size(), with_params ? 3 : 2);
+              }
+            }
+            EXPECT_TRUE(found_prepare);
+          }
         }
       }
     }
@@ -1383,11 +1400,54 @@ TEST(QsaCompositesCodegenTest, SparseSdpaInt8KvCacheValidatesAttributes) {
       valid_int8)));
 }
 
+TEST(QsaCompositesCodegenTest, SparseSdpaTransposedValidatesParamsInput) {
+  const ::ml_drift::GpuInfo gpu_info = MakeAllFiveGpuApiInfos()[0];
+  auto build_with_params = [&](::ml_drift::DataType params_dtype,
+                               int num_params, int query_start_param_idx) {
+    ::ml_drift::GpuModelBuilder builder(gpu_info, /*hints=*/{},
+                                        ::ml_drift::CalculationsPrecision::kF32,
+                                        ::ml_drift::TensorStorageType::kBuffer);
+    auto q = builder.AddTensor(::ml_drift::BHWC(1, 4, 1, 16),
+                               ::ml_drift::DataType::kFloat32);
+    auto kc = builder.AddTensor(::ml_drift::BHWC(1, 2, 16, 16),
+                                ::ml_drift::DataType::kFloat32);
+    auto vc = builder.AddTensor(::ml_drift::BHWC(1, 2, 16, 16),
+                                ::ml_drift::DataType::kFloat32);
+    auto topk = builder.AddTensor(::ml_drift::BHWC(1, 1, 1, 2),
+                                  ::ml_drift::DataType::kInt32);
+    auto mask = builder.AddTensor(::ml_drift::BHWC(1, 1, 1, 16),
+                                  ::ml_drift::DataType::kBool);
+    auto params =
+        builder.AddTensor(::ml_drift::BHWC(1, 1, 1, num_params), params_dtype);
+    auto out = builder.AddTensor(::ml_drift::BHWC(1, 1, 4, 16),
+                                 ::ml_drift::DataType::kFloat32);
+    SparseSdpaTransposedAttributes attr{
+        .compress_ratio = 4,
+        .block_topk = 2,
+        .scale = 0.25f,
+        .k_ts_idx = 2,
+        .v_ts_idx = 3,
+        .query_start_param_idx = query_start_param_idx,
+    };
+    return BuildSparseSdpaTransposedGpuGraph(
+        {q.id, kc.id, vc.id, topk.id, mask.id, params.id}, {out.id}, attr,
+        &builder);
+  };
+
+  EXPECT_TRUE(absl::IsInvalidArgument(
+      build_with_params(::ml_drift::DataType::kFloat32, 4, 0)));
+  EXPECT_TRUE(absl::IsInvalidArgument(
+      build_with_params(::ml_drift::DataType::kInt32, 4, -1)));
+  EXPECT_TRUE(absl::IsInvalidArgument(
+      build_with_params(::ml_drift::DataType::kInt32, 4, 4)));
+}
+
 void RunSparseSdpaInt8KvCacheAccuracyTest(
     ::ml_drift::TestExecutionEnvironment* exec_env, int H_q, int H_kv, int S,
     int D, int cache_len, int block_topk,
     const std::vector<int>& selected_blocks, int visible_tokens, float scale_k,
-    float scale_v) {
+    float scale_v, std::optional<int> query_start = std::nullopt,
+    bool expect_match = true, bool bidirectional_prefix = false) {
   const float scale = 1.0f / std::sqrt(static_cast<float>(D));
   const auto storage = ::ml_drift::TensorStorageType::kBuffer;
 
@@ -1449,7 +1509,9 @@ void RunSparseSdpaInt8KvCacheAccuracyTest(
   std::vector<uint8_t> bool_mask_vec(S * cache_len, 0);
   std::vector<float> float_mask_ref(S * cache_len, -10000.0f);
   for (int qp = 0; qp < S; ++qp) {
-    const int vis = std::min(cache_len, visible_tokens + qp);
+    const int vis =
+        std::min(cache_len, bidirectional_prefix ? (visible_tokens + S - 1)
+                                                 : (visible_tokens + qp));
     for (int t = 0; t < vis; ++t) {
       bool_mask_vec[qp * cache_len + t] = 1;
       float_mask_ref[qp * cache_len + t] = 0.0f;
@@ -1476,9 +1538,23 @@ void RunSparseSdpaInt8KvCacheAccuracyTest(
       .scale_k = scale_k,
       .scale_v = scale_v,
   };
-  ASSERT_TRUE(BuildSparseSdpaTransposedGpuGraph(
-                  {q.id, kc.id, vc.id, topk.id, mask.id}, {out.id}, sdpa_attr,
-                  &builder)
+  std::vector<uint32_t> sdpa_input_ids = {q.id, kc.id, vc.id, topk.id, mask.id};
+  if (query_start.has_value()) {
+    // Runtime params as `odml.cache_update` receives them for the step that
+    // holds the query rows: {write offset, active tokens, ...}.
+    ::ml_drift::Tensor<::ml_drift::StrongShape<::ml_drift::Layout::kBHWC>,
+                       ::ml_drift::DataType::kInt32>
+        sdpa_param_cpu;
+    sdpa_param_cpu.shape = ::ml_drift::BHWC(1, 1, 1, 4);
+    sdpa_param_cpu.data = {*query_start, *query_start + S, *query_start + S, 0};
+    ::ml_drift::TensorDescriptor sdpa_param_desc(
+        ::ml_drift::DataType::kInt32, storage, ::ml_drift::Layout::kBHWC);
+    sdpa_param_desc.UploadData(sdpa_param_cpu);
+    auto sdpa_params = builder.AddConstantTensor(std::move(sdpa_param_desc));
+    sdpa_input_ids.push_back(sdpa_params.id);
+  }
+  ASSERT_TRUE(BuildSparseSdpaTransposedGpuGraph(sdpa_input_ids, {out.id},
+                                                sdpa_attr, &builder)
                   .ok());
 
   ::ml_drift::GpuModel gpu_model;
@@ -1531,7 +1607,11 @@ void RunSparseSdpaInt8KvCacheAccuracyTest(
   const absl::Status exec_status =
       exec_env->ExecuteGpuModel(src_cpu, dst_cpu, &gpu_model);
   ASSERT_TRUE(exec_status.ok()) << exec_status;
-  EXPECT_THAT(out_cpu.data, Pointwise(FloatNear(1e-4f), expected));
+  if (expect_match) {
+    EXPECT_THAT(out_cpu.data, Pointwise(FloatNear(1e-4f), expected));
+  } else {
+    EXPECT_THAT(out_cpu.data, Not(Pointwise(FloatNear(1e-4f), expected)));
+  }
 }
 
 TEST_F(QsaCompositesKernelTest,
@@ -1554,6 +1634,96 @@ TEST_F(QsaCompositesKernelTest,
       /*block_topk=*/12,
       /*selected_blocks=*/{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11},
       /*visible_tokens=*/51, /*scale_k=*/0.015f, /*scale_v=*/0.03f);
+}
+
+// The tests below pass the optional `params` input, which bounds the scan for
+// partially visible slices to the tokens `[query_start, query_start + S]`. Row
+// `r` of the causal mask shows `visible_tokens + r` tokens, so query row 0 is
+// at cache position `visible_tokens - 1`.
+
+TEST_F(QsaCompositesKernelTest,
+       SparseSdpaTransposedWithParamsMatchesCpuOnDecode) {
+  // The partially visible slice 12 (tokens 48..50) is not in `topk`, so it
+  // only contributes when the bounded scan finds it. `splits > 1`.
+  RunSparseSdpaInt8KvCacheAccuracyTest(
+      exec_env, /*H_q=*/4, /*H_kv=*/2, /*S=*/1, /*D=*/32, /*cache_len=*/64,
+      /*block_topk=*/12,
+      /*selected_blocks=*/{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11},
+      /*visible_tokens=*/51, /*scale_k=*/0.015f, /*scale_v=*/0.03f,
+      /*query_start=*/50);
+}
+
+TEST_F(QsaCompositesKernelTest,
+       SparseSdpaTransposedWithParamsMatchesCpuOnDecodeAtSliceBoundary) {
+  // 52 visible tokens end exactly on a slice boundary, so no slice is
+  // partially visible and slice 12 is dropped because it is not in `topk`.
+  RunSparseSdpaInt8KvCacheAccuracyTest(
+      exec_env, /*H_q=*/4, /*H_kv=*/2, /*S=*/1, /*D=*/32, /*cache_len=*/64,
+      /*block_topk=*/12,
+      /*selected_blocks=*/{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11},
+      /*visible_tokens=*/52, /*scale_k=*/0.015f, /*scale_v=*/0.03f,
+      /*query_start=*/51);
+}
+
+TEST_F(QsaCompositesKernelTest,
+       SparseSdpaTransposedWithParamsMatchesCpuOnPrefillInLongCache) {
+  // 256 cache slices (more than the 64 threads of the scan work group) and 8
+  // query rows at cache positions 517..524, whose partially visible slices are
+  // 129, 129, none, 130, 130, 130, none, 131. Rows 1 and 4 also select their
+  // partially visible slice in `topk`, which must not be attended twice.
+  RunSparseSdpaInt8KvCacheAccuracyTest(
+      exec_env, /*H_q=*/4, /*H_kv=*/2, /*S=*/8, /*D=*/32, /*cache_len=*/1024,
+      /*block_topk=*/4,
+      /*selected_blocks=*/{0,   7,   100, 128, 3,   129, 64, -1, 1,  50, 127,
+                           128, 2,   9,   77,  129, 130, 5,  6,  7,  11, 12,
+                           13,  129, 0,   60,  120, 130, 4,  8,  16, 32},
+      /*visible_tokens=*/518, /*scale_k=*/0.015f, /*scale_v=*/0.03f,
+      /*query_start=*/517);
+}
+
+TEST_F(QsaCompositesKernelTest,
+       SparseSdpaTransposedWithParamsMatchesCpuOnBidirectionalPrefix) {
+  // All 5 rows share prefix visibility [0, 522) (e.g., bidirectional vision
+  // chunk at positions 517..521): partially visible slice 130 is still within
+  // `[query_start / 4, (query_start + S) / 4]`.
+  RunSparseSdpaInt8KvCacheAccuracyTest(
+      exec_env, /*H_q=*/4, /*H_kv=*/2, /*S=*/5, /*D=*/32, /*cache_len=*/1024,
+      /*block_topk=*/4,
+      /*selected_blocks=*/{0,  7,   100, 128, 1,  50, 127, 128, 2,  9,
+                           77, 129, 3,   11,  12, 13, 4,   8,   16, 32},
+      /*visible_tokens=*/518, /*scale_k=*/0.015f, /*scale_v=*/0.03f,
+      /*query_start=*/517, /*expect_match=*/true,
+      /*bidirectional_prefix=*/true);
+}
+
+TEST_F(QsaCompositesKernelTest,
+       SparseSdpaTransposedWithParamsMatchesCpuAtCacheStartAndEnd) {
+  // Query rows at cache positions 0..1: the scan starts at slice 0.
+  RunSparseSdpaInt8KvCacheAccuracyTest(
+      exec_env, /*H_q=*/4, /*H_kv=*/2, /*S=*/2, /*D=*/32, /*cache_len=*/64,
+      /*block_topk=*/2, /*selected_blocks=*/{-1, -1, 3, -1},
+      /*visible_tokens=*/1, /*scale_k=*/0.015f, /*scale_v=*/0.03f,
+      /*query_start=*/0);
+  // Query rows at cache positions 60..63: the scan is clamped to the last
+  // slice, and the last row sees the whole cache.
+  RunSparseSdpaInt8KvCacheAccuracyTest(
+      exec_env, /*H_q=*/4, /*H_kv=*/2, /*S=*/4, /*D=*/32, /*cache_len=*/64,
+      /*block_topk=*/2, /*selected_blocks=*/{0, 14, 1, 13, 2, 15, 3, 9},
+      /*visible_tokens=*/61, /*scale_k=*/0.015f, /*scale_v=*/0.03f,
+      /*query_start=*/60);
+}
+
+TEST_F(QsaCompositesKernelTest,
+       SparseSdpaTransposedParamsBoundTheScanForPartiallyVisibleSlices) {
+  // Same inputs as `...WithParamsMatchesCpuOnDecode`, but `params` places the
+  // query at cache position 8: the scan covers slice 2 only and misses the
+  // partially visible slice 12, so the output differs from the reference.
+  RunSparseSdpaInt8KvCacheAccuracyTest(
+      exec_env, /*H_q=*/4, /*H_kv=*/2, /*S=*/1, /*D=*/32, /*cache_len=*/64,
+      /*block_topk=*/12,
+      /*selected_blocks=*/{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11},
+      /*visible_tokens=*/51, /*scale_k=*/0.015f, /*scale_v=*/0.03f,
+      /*query_start=*/8, /*expect_match=*/false);
 }
 
 }  // namespace

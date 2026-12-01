@@ -44,6 +44,7 @@
 #include "ml_drift_delegate/delegate/composite/fused_sdpa_cache_update_parser.h"
 #include "ml_drift_delegate/delegate/composite/sdpa_transposed_parser.h"
 #include "ml_drift_delegate/delegate/composite/short_conv_step_parser.h"
+#include "ml_drift_delegate/delegate/composite/sparse_sdpa_transposed_parser.h"
 
 namespace litert::ml_drift {
 namespace {
@@ -469,6 +470,99 @@ TEST(LiteRtOpSelectorTest,
     }
   }
   EXPECT_TRUE(found_cache_node);
+}
+
+TEST(LiteRtOpSelectorTest,
+     SparseSdpaTransposedBoundsMaskScanWithCacheUpdateParams) {
+  const GpuInfo gpu_info = GetTestGpuInfo();
+  CreateGpuModelInfo create_info;
+  create_info.precision = CalculationsPrecision::kF32;
+  create_info.storage_type = TensorStorageType::kTexture2D;
+
+  GpuModelBuilderOptions options;
+  options.storage = TensorStorageType::kTexture2D;
+  GpuModelBuilder builder(gpu_info, options);
+
+  auto add_tensor = [&](DataType dtype, const BHWC& shape) {
+    TensorDescriptor desc(dtype, TensorStorageType::kTexture2D, Layout::kHWC);
+    desc.SetBHWCShape(shape);
+    return builder.AddTensor(desc);
+  };
+  auto q = add_tensor(DataType::kFloat32, BHWC(1, 4, 1, 64));
+  auto src_k = add_tensor(DataType::kFloat32, BHWC(1, 1, 32, 64));
+  auto src_v = add_tensor(DataType::kFloat32, BHWC(1, 1, 32, 64));
+  // `param` starts as kTexture2D and is promoted to kBuffer for both consumers.
+  auto param = add_tensor(DataType::kInt32, BHWC(1, 1, 1, 7));
+  auto cache_k = add_tensor(DataType::kFloat32, BHWC(1, 1, 32, 64));
+  auto cache_v = add_tensor(DataType::kFloat32, BHWC(1, 1, 64, 32));
+  auto topk = add_tensor(DataType::kInt32, BHWC(1, 1, 1, 2));
+  auto mask = add_tensor(DataType::kFloat32, BHWC(1, 1, 1, 32));
+  auto sdpa_out = add_tensor(DataType::kFloat32, BHWC(1, 1, 4, 64));
+
+  Value v_q{q.id, {DataType::kFloat32, BHWC(1, 4, 1, 64)}};
+  Value v_src_k{src_k.id, {DataType::kFloat32, BHWC(1, 1, 32, 64)}};
+  Value v_src_v{src_v.id, {DataType::kFloat32, BHWC(1, 1, 32, 64)}};
+  Value v_param{param.id, {DataType::kInt32, BHWC(1, 1, 1, 7)}};
+  Value v_cache_k{cache_k.id, {DataType::kFloat32, BHWC(1, 1, 32, 64)}};
+  Value v_cache_v{cache_v.id, {DataType::kFloat32, BHWC(1, 1, 64, 32)}};
+  Value v_topk{topk.id, {DataType::kInt32, BHWC(1, 1, 1, 2)}};
+  Value v_mask{mask.id, {DataType::kFloat32, BHWC(1, 1, 1, 32)}};
+  Value v_sdpa_out{sdpa_out.id, {DataType::kFloat32, BHWC(1, 1, 4, 64)}};
+
+  OperationDef cache_op_def;
+  cache_op_def.src_tensors = {src_k.tensor_desc, src_v.tensor_desc,
+                              param.tensor_desc};
+  cache_op_def.dst_tensors = {cache_k.tensor_desc, cache_v.tensor_desc};
+
+  GraphFloat32 graph;
+  Node* cache_node = graph.NewNode();
+  cache_node->operation.type = kAddValuesToCacheType;
+  AddValuesToCacheAttributes cache_attr;
+  cache_attr.kv_cache_batch_size = 1;
+  cache_attr.cache_size = 32;
+  cache_attr.head_size = 64;
+  cache_node->operation.attributes = cache_attr;
+
+  LiteRtOpSelector selector(&create_info, &gpu_info);
+  ASSERT_OK(selector.GPUOperationFromNode(
+      cache_op_def, {&v_src_k, &v_src_v, &v_param}, {&v_cache_k, &v_cache_v},
+      *cache_node, &builder));
+
+  Node* sdpa_node = graph.NewNode();
+  sdpa_node->operation.type = kSparseSdpaTransposedType;
+  sdpa_node->operation.attributes = SparseSdpaTransposedAttributes{
+      .compress_ratio = 4,
+      .block_topk = 2,
+      .scale = 0.125f,
+      .k_ts_idx = 2,
+      .v_ts_idx = 3,
+      .from_cache_update = true,
+  };
+  OperationDef sdpa_op_def;
+  sdpa_op_def.src_tensors = {q.tensor_desc,       cache_k.tensor_desc,
+                             cache_v.tensor_desc, topk.tensor_desc,
+                             mask.tensor_desc,    param.tensor_desc};
+  sdpa_op_def.dst_tensors = {sdpa_out.tensor_desc};
+  ASSERT_OK(selector.GPUOperationFromNode(
+      sdpa_op_def, {&v_q, &v_cache_k, &v_cache_v, &v_topk, &v_mask, &v_param},
+      {&v_sdpa_out}, *sdpa_node, &builder));
+
+  GpuModel gpu_model;
+  ASSERT_OK(builder.GetGpuModel(
+      {q.id, src_k.id, src_v.id, param.id, topk.id, mask.id}, {sdpa_out.id},
+      &gpu_model));
+
+  bool found_prepare = false;
+  for (const auto& node : gpu_model.nodes) {
+    if (node.name == "sparse_prepare_blocks") {
+      found_prepare = true;
+      // Sources: topk, mask, params.
+      ASSERT_EQ(node.inputs.size(), 3);
+      EXPECT_EQ(gpu_model.tensors.at(node.inputs[2]).GetStorageType(),
+                TensorStorageType::kBuffer);
+    }
+  }
+  EXPECT_TRUE(found_prepare);
 }
 
 TEST(LiteRtOpSelectorTest, ShortConvStepAllOptionCombinationsAndConvLengths) {

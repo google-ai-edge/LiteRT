@@ -53,10 +53,17 @@ using TensorHandle = ::ml_drift::GpuModelBuilder::TensorHandle;
 //   4-token slices (`any_vis && !all_vis`) deduplicated against `topk`.
 // Running this once per `q_pos` removes `num_q_heads * splits` redundant mask
 // scans and deduplication loops from the attention kernels.
+//
+// Without `params` (`query_start_param_idx < 0`) every query row scans all
+// `cache_len / 4` mask slices. With `params`, whose element
+// `query_start_param_idx` is the cache position of query row 0, the mask rows
+// are prefix masks ending within `[query_start, query_start + seq_len]`, so
+// the only partially visible slices are the ones covering those tokens and the
+// scan covers just those `seq_len / 4 + 2` slices.
 class SparsePrepareBlocksOp : public ::ml_drift::GPUOperation {
  public:
   SparsePrepareBlocksOp(int seq_len, int cache_len, int block_topk,
-                        bool bool_mask)
+                        bool bool_mask, int query_start_param_idx)
       : seq_len_(seq_len) {
     work_group_size_ = ::ml_drift::int3(64, 1, 1);
     const int block_topk_slices = (block_topk + 3) / 4;
@@ -66,6 +73,21 @@ class SparsePrepareBlocksOp : public ::ml_drift::GPUOperation {
     args_.AddInt("cache_slices", cache_len / 4);
     args_.AddInt("block_topk", block_topk);
     args_.AddInt("block_topk_slices", block_topk_slices);
+
+    std::string scan_range_code = R"(
+  int scan_begin = 0;
+  int scan_end = args.cache_slices;
+)";
+    if (query_start_param_idx >= 0) {
+      const char* comps[4] = {"x", "y", "z", "w"};
+      scan_range_code = absl::StrCat(
+          "\n  int query_start = clamp(args.params.Read<int>(0, 0, ",
+          query_start_param_idx / 4, ", 0).", comps[query_start_param_idx % 4],
+          R"(, 0, args.cache_slices * 4);
+  int scan_begin = min(query_start / 4, args.cache_slices);
+  int scan_end = min((query_start + args.seq_len) / 4 + 1, args.cache_slices);
+)");
+    }
 
     const std::string mask_s_code = bool_mask ? R"(
       bool4 m4 = args.mask.Read<bool>(q_pos, 0, s, 0);
@@ -130,10 +152,11 @@ MAIN_FUNCTION($0) {
     args.prep_blocks.Write(blk4, q_pos, 0, bs, 0);
 )",
                          smem_topk_store, R"(  }
-
+)",
+                         scan_range_code, R"(
   int tail0 = -1;
   int tail1 = -1;
-  for (int s = tid; s < args.cache_slices; s += 64) {
+  for (int s = scan_begin + tid; s < scan_end; s += 64) {
 )",
                          mask_s_code, R"(
     bool any_vis = v0 || v1 || v2 || v3;
@@ -749,9 +772,11 @@ absl::Status BuildSparseSdpaTransposedGpuGraph(
     const std::vector<uint32_t>& output_ids,
     const SparseSdpaTransposedAttributes& attr,
     ::ml_drift::GpuModelBuilder* model_builder) {
-  if (input_ids.size() != 5 || output_ids.size() != 1) {
+  const bool has_params = input_ids.size() == kSparseSdpaParamsGpuInput + 1;
+  if ((input_ids.size() != kSparseSdpaParamsGpuInput && !has_params) ||
+      output_ids.size() != 1) {
     return absl::InvalidArgumentError(
-        "odml.sparse_sdpa_transposed expects 5 inputs and 1 output.");
+        "odml.sparse_sdpa_transposed expects 5 or 6 inputs and 1 output.");
   }
   if (attr.compress_ratio != 4 || attr.block_topk <= 0 || attr.k_ts_idx != 2 ||
       attr.v_ts_idx != 3) {
@@ -850,13 +875,37 @@ absl::Status BuildSparseSdpaTransposedGpuGraph(
           ::ml_drift::DataType::kInt32, ::ml_drift::TensorStorageType::kBuffer,
           ::ml_drift::BHWC(1, 1, seq_len, prep_slices * 4));
   TensorHandle prep_blocks = model_builder->AddTensor(prep_desc);
-  auto prep_op = std::make_unique<SparsePrepareBlocksOp>(
-      seq_len, cache_len, attr.block_topk, bool_mask);
-  prep_op->AddSrcTensor("topk", topk.tensor_desc);
-  prep_op->AddSrcTensor("mask", mask.tensor_desc);
-  prep_op->AddDstTensor("prep_blocks", prep_blocks.tensor_desc);
-  model_builder->AddGpuOperation({topk, mask}, {prep_blocks},
-                                 std::move(prep_op), "sparse_prepare_blocks");
+  if (has_params) {
+    ABSL_ASSIGN_OR_RETURN(
+        TensorHandle params,
+        model_builder->GetTensor(input_ids[kSparseSdpaParamsGpuInput]));
+    const int num_params = params.tensor_desc.GetBHWCShape().c;
+    if (params.tensor_desc.GetDataType() != ::ml_drift::DataType::kInt32 ||
+        attr.query_start_param_idx < 0 ||
+        attr.query_start_param_idx >= num_params) {
+      return absl::InvalidArgumentError(
+          "odml.sparse_sdpa_transposed expects int32 params that hold "
+          "query_start_param_idx.");
+    }
+    auto prep_op = std::make_unique<SparsePrepareBlocksOp>(
+        seq_len, cache_len, attr.block_topk, bool_mask,
+        attr.query_start_param_idx);
+    prep_op->AddSrcTensor("topk", topk.tensor_desc);
+    prep_op->AddSrcTensor("mask", mask.tensor_desc);
+    prep_op->AddSrcTensor("params", params.tensor_desc);
+    prep_op->AddDstTensor("prep_blocks", prep_blocks.tensor_desc);
+    model_builder->AddGpuOperation({topk, mask, params}, {prep_blocks},
+                                   std::move(prep_op), "sparse_prepare_blocks");
+  } else {
+    auto prep_op = std::make_unique<SparsePrepareBlocksOp>(
+        seq_len, cache_len, attr.block_topk, bool_mask,
+        /*query_start_param_idx=*/-1);
+    prep_op->AddSrcTensor("topk", topk.tensor_desc);
+    prep_op->AddSrcTensor("mask", mask.tensor_desc);
+    prep_op->AddDstTensor("prep_blocks", prep_blocks.tensor_desc);
+    model_builder->AddGpuOperation({topk, mask}, {prep_blocks},
+                                   std::move(prep_op), "sparse_prepare_blocks");
+  }
 
   // When `from_cache_update` is true, `odml.cache_update` wrote K and V via
   // `WriteLinear(..., idx)`, addressing `(idx)` on BUFFER / IMAGE_BUFFER and

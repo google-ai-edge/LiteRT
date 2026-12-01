@@ -1271,4 +1271,122 @@
     }
   }
 }
+
+- (void)testDirectSharedBufferZeroCopyAndTiledTransposeParity {
+  if (!_device) return;
+
+  // 1. Direct shared mapping for [1, 1, 1, 7] int32 (non-multiple-of-4 channels).
+  {
+    LiteRtRankedTensorType tensorType;
+    tensorType.element_type = kLiteRtElementTypeInt32;
+    tensorType.layout.rank = 4;
+    tensorType.layout.dimensions[0] = 1;
+    tensorType.layout.dimensions[1] = 1;
+    tensorType.layout.dimensions[2] = 1;
+    tensorType.layout.dimensions[3] = 7;
+    tensorType.layout.has_strides = false;
+    const size_t packedBytes = 7 * sizeof(int32_t);
+    const size_t alignedBytes = 8 * sizeof(int32_t);
+
+    HwMemoryInfoPtr memoryInfo = nullptr;
+    XCTAssertEqual(LiteRtCreateMetalMemory((__bridge void*)_device, (__bridge void*)_commandQueue,
+                                           &tensorType, kLiteRtTensorBufferTypeMetalBuffer,
+                                           alignedBytes, packedBytes, &memoryInfo),
+                   kLiteRtStatusOk);
+    id<MTLBuffer> rawBuffer = (__bridge id<MTLBuffer>)memoryInfo->raw_handle;
+    XCTAssertNotNil(rawBuffer);
+
+    // Pre-pollute the trailing padding slot and verify Unlock zeroes it.
+    static_cast<int32_t*>([rawBuffer contents])[7] = 12345;
+
+    void* hostMemory = nullptr;
+    XCTAssertEqual(LiteRtLockMetalMemory(memoryInfo, kLiteRtTensorBufferLockModeWrite, &hostMemory),
+                   kLiteRtStatusOk);
+    XCTAssertEqual(hostMemory, [rawBuffer contents]);
+    for (int i = 0; i < 7; ++i) {
+      static_cast<int32_t*>(hostMemory)[i] = 100 + i;
+    }
+    XCTAssertEqual(LiteRtUnlockMetalMemory(memoryInfo), kLiteRtStatusOk);
+    XCTAssertEqual(static_cast<int32_t*>([rawBuffer contents])[7], 0);
+
+    // Partial write preserves untouched elements.
+    hostMemory = nullptr;
+    XCTAssertEqual(LiteRtLockMetalMemory(memoryInfo, kLiteRtTensorBufferLockModeWrite, &hostMemory),
+                   kLiteRtStatusOk);
+    static_cast<int32_t*>(hostMemory)[3] = 999;
+    XCTAssertEqual(LiteRtUnlockMetalMemory(memoryInfo), kLiteRtStatusOk);
+
+    hostMemory = nullptr;
+    XCTAssertEqual(LiteRtLockMetalMemory(memoryInfo, kLiteRtTensorBufferLockModeRead, &hostMemory),
+                   kLiteRtStatusOk);
+    for (int i = 0; i < 7; ++i) {
+      XCTAssertEqual(static_cast<const int32_t*>(hostMemory)[i], i == 3 ? 999 : (100 + i));
+    }
+    XCTAssertEqual(LiteRtUnlockMetalMemory(memoryInfo), kLiteRtStatusOk);
+    XCTAssertEqual(LiteRtDestroyMetalMemory(memoryInfo), kLiteRtStatusOk);
+  }
+
+  // 2. Direct tiled transpose for bool [1, 1, 37, 256] (non-multiple-of-32 W).
+  {
+    constexpr int kW = 37;
+    constexpr int kC = 256;
+    constexpr int kS = kC / 4;
+    LiteRtRankedTensorType tensorType;
+    tensorType.element_type = kLiteRtElementTypeBool;
+    tensorType.layout.rank = 4;
+    tensorType.layout.dimensions[0] = 1;
+    tensorType.layout.dimensions[1] = 1;
+    tensorType.layout.dimensions[2] = kW;
+    tensorType.layout.dimensions[3] = kC;
+    tensorType.layout.has_strides = false;
+    const size_t bytes = kW * kC * sizeof(bool);
+
+    HwMemoryInfoPtr memoryInfo = nullptr;
+    XCTAssertEqual(
+        LiteRtCreateMetalMemory((__bridge void*)_device, (__bridge void*)_commandQueue, &tensorType,
+                                kLiteRtTensorBufferTypeMetalBuffer, bytes, bytes, &memoryInfo),
+        kLiteRtStatusOk);
+    id<MTLBuffer> rawBuffer = (__bridge id<MTLBuffer>)memoryInfo->raw_handle;
+
+    std::vector<uint8_t> expected(kW * kC);
+    for (int w = 0; w < kW; ++w) {
+      for (int c = 0; c < kC; ++c) {
+        expected[w * kC + c] = static_cast<uint8_t>((w * 13 + c * 7) % 3 == 0 ? 1 : 0);
+      }
+    }
+
+    void* hostMemory = nullptr;
+    XCTAssertEqual(LiteRtLockMetalMemory(memoryInfo, kLiteRtTensorBufferLockModeWrite, &hostMemory),
+                   kLiteRtStatusOk);
+    std::memcpy(hostMemory, expected.data(), bytes);
+    XCTAssertEqual(LiteRtUnlockMetalMemory(memoryInfo), kLiteRtStatusOk);
+
+    // Verify exact kDCHWBC4 physical layout in the Metal shared buffer.
+    const uint8_t* gpuBytes = static_cast<const uint8_t*>([rawBuffer contents]);
+    for (int s = 0; s < kS; ++s) {
+      for (int w = 0; w < kW; ++w) {
+        for (int sub = 0; sub < 4; ++sub) {
+          const uint8_t got = gpuBytes[(s * kW + w) * 4 + sub];
+          const uint8_t want = expected[w * kC + s * 4 + sub];
+          XCTAssertEqual(got, want);
+        }
+      }
+    }
+
+    // Verify partial update + readback round-trip through tiled download/upload.
+    hostMemory = nullptr;
+    XCTAssertEqual(LiteRtLockMetalMemory(memoryInfo, kLiteRtTensorBufferLockModeWrite, &hostMemory),
+                   kLiteRtStatusOk);
+    static_cast<uint8_t*>(hostMemory)[19 * kC + 137] = expected[19 * kC + 137] ? 0 : 1;
+    expected[19 * kC + 137] = expected[19 * kC + 137] ? 0 : 1;
+    XCTAssertEqual(LiteRtUnlockMetalMemory(memoryInfo), kLiteRtStatusOk);
+
+    hostMemory = nullptr;
+    XCTAssertEqual(LiteRtLockMetalMemory(memoryInfo, kLiteRtTensorBufferLockModeRead, &hostMemory),
+                   kLiteRtStatusOk);
+    XCTAssertEqual(std::memcmp(hostMemory, expected.data(), bytes), 0);
+    XCTAssertEqual(LiteRtUnlockMetalMemory(memoryInfo), kLiteRtStatusOk);
+    XCTAssertEqual(LiteRtDestroyMetalMemory(memoryInfo), kLiteRtStatusOk);
+  }
+}
 @end

@@ -21,6 +21,7 @@
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
+#include "ml_drift/common/shape.h"  // from @ml_drift
 #include "ml_drift_delegate/delegate/composite/add_values_to_cache_parser.h"
 #include "ml_drift_delegate/tflite/object_reader.h"
 #include "ml_drift_delegate/tflite/operation_parser.h"
@@ -42,8 +43,20 @@ constexpr const char kSparseSdpaTransposedType[] = "sparse_sdpa_transposed";
 //   2 value_cache         [B, H_kv, D, cache_len] (or seq at v_ts_idx)
 //   3 topk_block_indices  [B, S, block_topk] (int32)
 //   4 attention_mask      [B_m, 1, S, cache_len] (bool or float)
+//   5 params              (optional, GPU graph only) int32 runtime params of
+//                         the linear `odml.cache_update` that produced the KV
+//                         caches. `params[query_start_param_idx]` is the cache
+//                         position of query row 0.
 // Outputs:
 //   0 attn_out            [B, S, H_q, D]
+//
+// When `params` is present, `SparsePrepareBlocksOp` restricts its scan for
+// partially visible 4-token slices to tokens `[query_start, query_start + S]`
+// instead of scanning all `cache_len` mask entries of every query row. This
+// requires every query row's visible range to start at token 0 and end at or
+// before `query_start + S` (global causal, vision-bidirectional, or padded
+// prefix masks); models using non-prefix masks can set `is_causal = false` to
+// keep the full scan.
 struct SparseSdpaTransposedAttributes {
   int compress_ratio = 4;
   int block_topk = 512;
@@ -51,6 +64,10 @@ struct SparseSdpaTransposedAttributes {
   int k_ts_idx = 2;
   int v_ts_idx = 3;
   bool from_cache_update = false;
+  // Whether the attention mask has prefix visibility ending within the current
+  // step's cache write range. Defaults to true to match existing exports;
+  // explicit `is_causal = false` keeps the full-cache boundary scan.
+  bool is_causal = true;
   // Element type of quantized K/V caches written by `odml.cache_update`:
   // kInt8 (stored as unsigned bytes with offset +128). kUnknown for float.
   ::ml_drift::DataType kv_cache_dtype = ::ml_drift::DataType::kUnknown;
@@ -58,7 +75,26 @@ struct SparseSdpaTransposedAttributes {
   // for float caches.
   std::optional<float> scale_k;
   std::optional<float> scale_v;
+  // Index into the optional `params` input of the cache position of query row
+  // 0 (the write offset of the producing `odml.cache_update`).
+  int query_start_param_idx = 0;
 };
+
+// Index of the runtime params tensor among the GPU inputs of
+// `odml.cache_update`, and of the optional params input of
+// `odml.sparse_sdpa_transposed`.
+inline constexpr int kCacheUpdateParamsGpuInput = 2;
+inline constexpr int kSparseSdpaParamsGpuInput = 5;
+
+// Returns whether the producing `odml.cache_update` ops provide a valid linear
+// runtime params tensor whose write offset matches the query rows of
+// `odml.sparse_sdpa_transposed`.
+bool CanBindSparseSdpaCacheUpdateParams(
+    const SparseSdpaTransposedAttributes& attr,
+    const AddValuesToCacheAttributes* k_cache_update_attr,
+    const AddValuesToCacheAttributes* v_cache_update_attr,
+    const ::ml_drift::BHWC& query_shape, const ::ml_drift::BHWC& k_update_shape,
+    bool same_params_tensor);
 
 // Populates `kv_cache_dtype`, `scale_k`, `scale_v`, and `from_cache_update`
 // when `k_tensor` and `v_tensor` are symmetric per-tensor INT8 KV caches.

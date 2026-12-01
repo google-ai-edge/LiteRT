@@ -59,6 +59,7 @@ struct MetalMemoryInfo : public HwMemoryInfo {
   LiteRtTensorBufferType buffer_type;
   size_t packed_bytes;
   void* host_memory;
+  bool host_memory_is_direct;
   LockState lock_state;
   // Managed through ARC. ARC retains the underlying Objective-C objects during assignment
   // to these strong members, ensuring they remain alive as long as this struct is alive.
@@ -66,7 +67,179 @@ struct MetalMemoryInfo : public HwMemoryInfo {
   id<MTLCommandQueue> command_queue;
 };
 
+struct Bytes16 {
+  uint64_t lo;
+  uint64_t hi;
+};
 
+// Returns element size in bytes if host and GPU element representations match
+// identically (no dtype conversion or sub-byte packing needed), else 0.
+size_t MatchingElementSize(LiteRtElementType host_type, ::ml_drift::DataType gpu_type) {
+  switch (host_type) {
+    case kLiteRtElementTypeBool:
+      return gpu_type == ::ml_drift::DataType::kBool ? 1 : 0;
+    case kLiteRtElementTypeInt8:
+      return gpu_type == ::ml_drift::DataType::kInt8 ? 1 : 0;
+    case kLiteRtElementTypeUInt8:
+      return gpu_type == ::ml_drift::DataType::kUint8 ? 1 : 0;
+    case kLiteRtElementTypeFloat16:
+      return gpu_type == ::ml_drift::DataType::kFloat16 ? 2 : 0;
+    case kLiteRtElementTypeInt16:
+      return gpu_type == ::ml_drift::DataType::kInt16 ? 2 : 0;
+    case kLiteRtElementTypeUInt16:
+      return gpu_type == ::ml_drift::DataType::kUint16 ? 2 : 0;
+    case kLiteRtElementTypeFloat32:
+      return gpu_type == ::ml_drift::DataType::kFloat32 ? 4 : 0;
+    case kLiteRtElementTypeInt32:
+      return gpu_type == ::ml_drift::DataType::kInt32 ? 4 : 0;
+    case kLiteRtElementTypeUInt32:
+      return gpu_type == ::ml_drift::DataType::kUint32 ? 4 : 0;
+    case kLiteRtElementTypeInt64:
+      return gpu_type == ::ml_drift::DataType::kInt64 ? 8 : 0;
+    case kLiteRtElementTypeUInt64:
+      return gpu_type == ::ml_drift::DataType::kUint64 ? 8 : 0;
+    default:
+      return 0;
+  }
+}
+
+bool IsSharedBufferStorage(const ::ml_drift::metal::MetalSpatialTensor& gpu_tensor) {
+  id<MTLBuffer> buffer = gpu_tensor.GetBufferHandle();
+  if (buffer == nil || buffer.storageMode != MTLStorageModeShared) {
+    return false;
+  }
+  const ::ml_drift::TensorStorageType storage_type = gpu_tensor.GetStorageType();
+  return storage_type == ::ml_drift::TensorStorageType::kBuffer ||
+         storage_type == ::ml_drift::TensorStorageType::kImageBuffer;
+}
+
+// Returns true when `gpu_tensor`'s shared MTLBuffer has the exact same element
+// layout as packed linear host memory and can be mapped directly without a
+// shadow allocation or copy.
+bool CanUseDirectSharedBuffer(const MetalMemoryInfo& memory_info) {
+  if (memory_info.packed_bytes == 0) {
+    return false;
+  }
+  const ::ml_drift::metal::MetalSpatialTensor& gpu_tensor = memory_info.metal_tensor;
+  if (gpu_tensor.GetMemorySizeInBytes() < memory_info.packed_bytes) {
+    return false;
+  }
+  id<MTLBuffer> buffer = gpu_tensor.GetBufferHandle();
+  if (buffer == nil || buffer.storageMode != MTLStorageModeShared ||
+      gpu_tensor.GetBufferPointer() == nullptr) {
+    return false;
+  }
+  if (memory_info.buffer_type == kLiteRtTensorBufferTypeMetalBufferPacked) {
+    return true;
+  }
+  if (!IsSharedBufferStorage(gpu_tensor)) {
+    return false;
+  }
+  const ::ml_drift::TensorDescriptor& desc = gpu_tensor.GetDescriptor();
+  if (MatchingElementSize(memory_info.tensor_type.element_type, desc.GetDataType()) == 0) {
+    return false;
+  }
+  const ::ml_drift::BHWDC shape = desc.GetBHWDCShape();
+  if (shape.b != 1 || shape.d != 1) {
+    return false;
+  }
+  if (desc.IsCC4Layout()) {
+    return shape.c % 4 == 0;
+  }
+  // In kDCHWBC4 (`((s * H + y) * W + x) * 4 + sub_c`), layout matches linear
+  // HWC when H == 1 && W == 1 (all 1-token decode tensors) or when C == 4
+  // (single channel slice S == 1, no padding).
+  return (shape.h == 1 && shape.w == 1) || shape.c == 4;
+}
+
+// Cache-tiled out-of-place transpose of a [rows, cols] matrix of `Vec4` into
+// [cols, rows]. Padding the stack tile by +1 column avoids L1 set conflicts on
+// power-of-two strides while keeping both global reads and writes sequential.
+template <typename Vec4>
+void TransposeTiled(const Vec4* src, Vec4* dst, int rows, int cols) {
+  constexpr int kTile = 32;
+  Vec4 tile[kTile][kTile + 1];
+  for (int r0 = 0; r0 < rows; r0 += kTile) {
+    const int r_cnt = std::min(kTile, rows - r0);
+    for (int c0 = 0; c0 < cols; c0 += kTile) {
+      const int c_cnt = std::min(kTile, cols - c0);
+      for (int dr = 0; dr < r_cnt; ++dr) {
+        const Vec4* src_row = src + static_cast<size_t>(r0 + dr) * cols + c0;
+        for (int dc = 0; dc < c_cnt; ++dc) {
+          tile[dr][dc] = src_row[dc];
+        }
+      }
+      for (int dc = 0; dc < c_cnt; ++dc) {
+        Vec4* dst_row = dst + static_cast<size_t>(c0 + dc) * rows + r0;
+        for (int dr = 0; dr < r_cnt; ++dr) {
+          dst_row[dr] = tile[dr][dc];
+        }
+      }
+    }
+  }
+}
+
+// Fast direct tiled pack/unpack between linear host memory and a shared
+// kDCHWBC4 MTLBuffer when B == 1, D == 1, C % 4 == 0, and element types match.
+// Avoids allocating an intermediate TensorDescriptor buffer and eliminates
+// cache/TLB-thrashing strided loops.
+bool TryDirectTiledSharedTransfer(const MetalMemoryInfo& memory_info, bool host_to_gpu) {
+  if (memory_info.buffer_type == kLiteRtTensorBufferTypeMetalBufferPacked) {
+    return false;
+  }
+  const ::ml_drift::metal::MetalSpatialTensor& gpu_tensor = memory_info.metal_tensor;
+  if (!IsSharedBufferStorage(gpu_tensor) || gpu_tensor.GetBufferPointer() == nullptr) {
+    return false;
+  }
+  const ::ml_drift::TensorDescriptor& desc = gpu_tensor.GetDescriptor();
+  if (desc.IsCC4Layout()) {
+    return false;
+  }
+  const size_t elem_size =
+      MatchingElementSize(memory_info.tensor_type.element_type, desc.GetDataType());
+  if (elem_size != 1 && elem_size != 2 && elem_size != 4) {
+    return false;
+  }
+  const ::ml_drift::BHWDC shape = desc.GetBHWDCShape();
+  if (shape.b != 1 || shape.d != 1 || shape.c <= 0 || shape.c % 4 != 0) {
+    return false;
+  }
+  const int rows = shape.h * shape.w;
+  const int slices = shape.c / 4;
+  const size_t total_bytes =
+      static_cast<size_t>(rows) * static_cast<size_t>(slices) * 4 * elem_size;
+  if (total_bytes != memory_info.packed_bytes || total_bytes > gpu_tensor.GetMemorySizeInBytes()) {
+    return false;
+  }
+  void* host_ptr = memory_info.host_memory;
+  void* gpu_ptr = gpu_tensor.GetBufferPointer();
+  if (elem_size == 1) {
+    if (host_to_gpu) {
+      TransposeTiled(static_cast<const uint32_t*>(host_ptr), static_cast<uint32_t*>(gpu_ptr), rows,
+                     slices);
+    } else {
+      TransposeTiled(static_cast<const uint32_t*>(gpu_ptr), static_cast<uint32_t*>(host_ptr),
+                     slices, rows);
+    }
+  } else if (elem_size == 2) {
+    if (host_to_gpu) {
+      TransposeTiled(static_cast<const uint64_t*>(host_ptr), static_cast<uint64_t*>(gpu_ptr), rows,
+                     slices);
+    } else {
+      TransposeTiled(static_cast<const uint64_t*>(gpu_ptr), static_cast<uint64_t*>(host_ptr),
+                     slices, rows);
+    }
+  } else {
+    if (host_to_gpu) {
+      TransposeTiled(static_cast<const Bytes16*>(host_ptr), static_cast<Bytes16*>(gpu_ptr), rows,
+                     slices);
+    } else {
+      TransposeTiled(static_cast<const Bytes16*>(gpu_ptr), static_cast<Bytes16*>(host_ptr), slices,
+                     rows);
+    }
+  }
+  return true;
+}
 
 void UpdateRawHandle(MetalMemoryInfo* memory_info) {
   if (memory_info->metal_tensor.GetBufferHandle() != nil) {
@@ -176,6 +349,9 @@ absl::Status DownloadToHostMemory(MetalMemoryInfo& memory_info) {
                        memory_info.packed_bytes);
     return absl::OkStatus();
   }
+  if (TryDirectTiledSharedTransfer(memory_info, /*host_to_gpu=*/false)) {
+    return absl::OkStatus();
+  }
 
   // TODO: b/413431454 - Use Tensor Converter for better performance.
   ::ml_drift::TensorDescriptor descriptor_with_data = gpu_tensor.GetDescriptor();
@@ -235,6 +411,7 @@ LiteRtStatus LiteRtCreateMetalMemory(LiteRtGpuDeviceId device_id, LiteRtGpuQueue
                                                           .buffer_type = buffer_type,
                                                           .packed_bytes = packed_bytes,
                                                           .host_memory = nullptr,
+                                                          .host_memory_is_direct = false,
                                                           .lock_state = LockState::kUnlocked,
                                                           .metal_device = metal_device,
                                                           .command_queue = command_queue});
@@ -280,6 +457,7 @@ LiteRtStatus LiteRtImportMetalMemory(LiteRtGpuDeviceId device_id, LiteRtGpuQueue
                                                           .buffer_type = buffer_type,
                                                           .packed_bytes = packed_bytes,
                                                           .host_memory = nullptr,
+                                                          .host_memory_is_direct = false,
                                                           .lock_state = LockState::kUnlocked,
                                                           .metal_device = metal_device,
                                                           .command_queue = command_queue});
@@ -331,7 +509,7 @@ LiteRtStatus LiteRtDestroyMetalMemory(HwMemoryInfoPtr hw_memory_info) {
 
   @autoreleasepool {
     MetalMemoryInfo* memory_info = static_cast<MetalMemoryInfo*>(hw_memory_info);
-    if (memory_info->host_memory != nullptr) {
+    if (memory_info->host_memory != nullptr && !memory_info->host_memory_is_direct) {
       litert_aligned_free(memory_info->host_memory);
     }
     delete memory_info;
@@ -350,15 +528,39 @@ LiteRtStatus LiteRtUnlockMetalMemory(HwMemoryInfoPtr hw_memory_info) {
                            litert::ErrorStatusBuilder(kLiteRtStatusErrorRuntimeFailure)
                                << "The Metal memory is already unlocked.");
     absl::Cleanup unlock = [&memory_info] {
-      if (memory_info->host_memory != nullptr) {
+      if (memory_info->host_memory != nullptr && !memory_info->host_memory_is_direct) {
         litert_aligned_free(memory_info->host_memory);
-        memory_info->host_memory = nullptr;
       }
+      memory_info->host_memory = nullptr;
+      memory_info->host_memory_is_direct = false;
       memory_info->lock_state = LockState::kUnlocked;
     };
 
     // Don't upload data if read only.
     if (memory_info->lock_state == LockState::kReadLocked) {
+      return kLiteRtStatusOk;
+    }
+
+    // Direct zero-copy mapping: writes went straight into `[buffer contents]`.
+    if (memory_info->host_memory_is_direct) {
+      if (memory_info->buffer_type != kLiteRtTensorBufferTypeMetalBufferPacked) {
+        const ::ml_drift::metal::MetalSpatialTensor& gpu_tensor = memory_info->metal_tensor;
+        const ::ml_drift::TensorDescriptor& desc = gpu_tensor.GetDescriptor();
+        const ::ml_drift::BHWDC shape = desc.GetBHWDCShape();
+        const size_t elem_size =
+            MatchingElementSize(memory_info->tensor_type.element_type, desc.GetDataType());
+        if (shape.h == 1 && shape.w == 1 && shape.c % 4 != 0 && elem_size > 0 &&
+            gpu_tensor.GetBufferPointer() != nullptr) {
+          const size_t pad_bytes = (4 - (shape.c % 4)) * elem_size;
+          const size_t gpu_bytes = gpu_tensor.GetMemorySizeInBytes();
+          if (memory_info->packed_bytes < gpu_bytes) {
+            const size_t to_zero = std::min(pad_bytes, gpu_bytes - memory_info->packed_bytes);
+            std::memset(
+                static_cast<uint8_t*>(gpu_tensor.GetBufferPointer()) + memory_info->packed_bytes, 0,
+                to_zero);
+          }
+        }
+      }
       return kLiteRtStatusOk;
     }
 
@@ -371,6 +573,8 @@ LiteRtStatus LiteRtUnlockMetalMemory(HwMemoryInfoPtr hw_memory_info) {
     if (memory_info->buffer_type == kLiteRtTensorBufferTypeMetalBufferPacked) {
       WriteDataToBuffer(gpu_tensor.GetBufferHandle(), 0, command_queue, memory_info->host_memory,
                         memory_info->packed_bytes, false);
+    } else if (TryDirectTiledSharedTransfer(*memory_info, /*host_to_gpu=*/true)) {
+      return kLiteRtStatusOk;
     } else {
       // TODO: b/413431454 - Use Tensor Converter for better performance.
       ::ml_drift::TensorDescriptor desc_with_data = gpu_tensor.GetDescriptor();
@@ -413,6 +617,14 @@ LiteRtStatus LiteRtLockMetalMemory(HwMemoryInfoPtr hw_memory_info, LiteRtTensorB
                                << "The Metal memory is already locked.");
 
     LockState new_lock_state = litert::internal::ToLockState(mode);
+
+    if (CanUseDirectSharedBuffer(*memory_info)) {
+      memory_info->host_memory = memory_info->metal_tensor.GetBufferPointer();
+      memory_info->host_memory_is_direct = true;
+      *host_memory_ptr = memory_info->host_memory;
+      memory_info->lock_state = new_lock_state;
+      return kLiteRtStatusOk;
+    }
 
     const bool allocated_new_shadow = memory_info->host_memory == nullptr;
     if (allocated_new_shadow) {

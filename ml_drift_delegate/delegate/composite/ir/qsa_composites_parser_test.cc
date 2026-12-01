@@ -19,6 +19,7 @@
 #include <cstring>
 #include <deque>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -102,7 +103,8 @@ TfLiteStablehloCompositeParams* CreateQsaIndexerUpdateParams(
 }
 
 TfLiteStablehloCompositeParams* CreateSparseSdpaTransposedParams(
-    int compress_ratio = 4, int block_topk = 2) {
+    int compress_ratio = 4, int block_topk = 2,
+    std::optional<bool> is_causal = std::nullopt) {
   flexbuffers::Builder fbb;
   fbb.Map([&]() {
     fbb.Int("compress_ratio", compress_ratio);
@@ -110,15 +112,18 @@ TfLiteStablehloCompositeParams* CreateSparseSdpaTransposedParams(
     fbb.Float("scale", 0.088388f);
     fbb.Int("k_ts_idx", 2);
     fbb.Int("v_ts_idx", 3);
+    if (is_causal.has_value()) {
+      fbb.Bool("is_causal", *is_causal);
+    }
   });
   fbb.Finish();
   return CreateRawCompositeParams(kSparseSdpaTransposedCompositeName,
                                   fbb.GetBuffer());
 }
 
-TfLiteStablehloCompositeParams* CreateCacheUpdateParams(int num_kv_heads,
-                                                        int cache_len,
-                                                        int head_dim) {
+TfLiteStablehloCompositeParams* CreateCacheUpdateParams(
+    int num_kv_heads, int cache_len, int head_dim,
+    std::optional<bool> is_ring_buffer = std::nullopt) {
   flexbuffers::Builder fbb;
   fbb.Map([&]() {
     fbb.Int("kv_cache_batch_size", num_kv_heads);
@@ -128,6 +133,9 @@ TfLiteStablehloCompositeParams* CreateCacheUpdateParams(int num_kv_heads,
     fbb.Int("v_cache_ts_idx", 3);
     fbb.Int("k_update_ts_idx", 2);
     fbb.Int("v_update_ts_idx", 2);
+    if (is_ring_buffer.has_value()) {
+      fbb.Bool("is_ring_buffer", *is_ring_buffer);
+    }
   });
   fbb.Finish();
   return CreateRawCompositeParams("odml.cache_update", fbb.GetBuffer());
@@ -347,6 +355,80 @@ TEST_F(ConvertQsaCompositesTest,
           &sdpa_op->attr);
   ASSERT_NE(attr, nullptr);
   EXPECT_TRUE(attr->from_cache_update);
+  // The runtime params of the producing linear odml.cache_update become input
+  // 5.
+  const auto& cache_op = ir_model->ops()[0];
+  ASSERT_THAT(cache_op->inputs, SizeIs(3));
+  ASSERT_THAT(sdpa_op->inputs, SizeIs(6));
+  EXPECT_TRUE(sdpa_op->inputs[5] == cache_op->inputs[2]);
+  EXPECT_EQ(attr->query_start_param_idx, 0);
+}
+
+TEST_F(ConvertQsaCompositesTest,
+       SparseSdpaTransposedKeepsFiveInputsForRingBufferOrNonCausal) {
+  for (const auto& [is_ring_buffer, is_causal] :
+       std::vector<std::pair<std::optional<bool>, std::optional<bool>>>{
+           {true, std::nullopt},
+           {std::nullopt, false},
+       }) {
+    auto interpreter = std::make_unique<::tflite::Interpreter>();
+    const int H_q = 4, H_kv = 2, S = 1, D = 16, cache_len = 32, block_topk = 2;
+    int base_idx = 0;
+    ASSERT_EQ(interpreter->AddTensors(9, &base_idx), kTfLiteOk);
+    TfLiteQuantizationParams no_quant{};
+    ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                  0, kTfLiteFloat32, "k_up", {1, H_kv, S, D}, no_quant),
+              kTfLiteOk);
+    ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                  1, kTfLiteFloat32, "v_up", {1, H_kv, S, D}, no_quant),
+              kTfLiteOk);
+    ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                  2, kTfLiteInt32, "params", {1, 1, 1, 4}, no_quant),
+              kTfLiteOk);
+    ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                  3, kTfLiteFloat32, "kc", {1, H_kv, cache_len, D}, no_quant),
+              kTfLiteOk);
+    ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                  4, kTfLiteFloat32, "vc", {1, H_kv, D, cache_len}, no_quant),
+              kTfLiteOk);
+    ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                  5, kTfLiteFloat32, "q", {1, H_q, S, D}, no_quant),
+              kTfLiteOk);
+    ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                  6, kTfLiteInt32, "topk", {1, S, block_topk}, no_quant),
+              kTfLiteOk);
+    ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                  7, kTfLiteBool, "mask", {1, 1, S, cache_len}, no_quant),
+              kTfLiteOk);
+    ASSERT_EQ(interpreter->SetTensorParametersReadWrite(
+                  8, kTfLiteFloat32, "out", {1, S, H_q, D}, no_quant),
+              kTfLiteOk);
+    ASSERT_EQ(interpreter->SetInputs({0, 1, 2, 5, 6, 7}), kTfLiteOk);
+    ASSERT_EQ(interpreter->SetOutputs({8}), kTfLiteOk);
+
+    TfLiteRegistration reg{};
+    reg.builtin_code = kTfLiteBuiltinStablehloComposite;
+    reg.version = 1;
+    reg.invoke = [](TfLiteContext*, TfLiteNode*) { return kTfLiteOk; };
+    int node0 = -1, node1 = -1;
+    ASSERT_EQ(interpreter->AddNodeWithParameters(
+                  {0, 1, 2}, {3, 4}, nullptr, 0,
+                  CreateCacheUpdateParams(H_kv, cache_len, D, is_ring_buffer),
+                  &reg, &node0),
+              kTfLiteOk);
+    ASSERT_EQ(interpreter->AddNodeWithParameters(
+                  {5, 3, 4, 6, 7}, {8}, nullptr, 0,
+                  CreateSparseSdpaTransposedParams(4, block_topk, is_causal),
+                  &reg, &node1),
+              kTfLiteOk);
+
+    ASSERT_EQ(interpreter->ModifyGraphWithDelegate(delegate_), kTfLiteOk);
+    const ::ml_drift::ir::IrModel* ir_model = GetIrModel(delegate_);
+    ASSERT_TRUE(ir_model);
+    ASSERT_THAT(ir_model->ops(), SizeIs(2));
+    const auto& sdpa_op = ir_model->ops()[1];
+    EXPECT_THAT(sdpa_op->inputs, SizeIs(5));
+  }
 }
 
 TEST_F(ConvertQsaCompositesTest, RejectsUnsupportedCompressRatio) {
@@ -621,6 +703,12 @@ TEST_F(ConvertQsaCompositesTest,
   EXPECT_EQ(attr->kv_cache_dtype, ::ml_drift::DataType::kInt8);
   EXPECT_THAT(attr->scale_k, Optional(FloatEq(0.04f)));
   EXPECT_THAT(attr->scale_v, Optional(FloatEq(0.08f)));
+  // The runtime params of the producing linear odml.cache_update become input
+  // 5.
+  const auto& cache_op = ir_model->ops()[0];
+  ASSERT_THAT(cache_op->inputs, SizeIs(3));
+  ASSERT_THAT(sdpa_op->inputs, SizeIs(6));
+  EXPECT_TRUE(sdpa_op->inputs[5] == cache_op->inputs[2]);
 }
 
 TEST_F(ConvertQsaCompositesTest,
