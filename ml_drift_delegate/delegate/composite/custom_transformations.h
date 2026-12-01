@@ -15,24 +15,40 @@
 #ifndef THIRD_PARTY_ODML_LITERT_ML_DRIFT_DELEGATE_COMPOSITE_CUSTOM_TRANSFORMATIONS_H_
 #define THIRD_PARTY_ODML_LITERT_ML_DRIFT_DELEGATE_COMPOSITE_CUSTOM_TRANSFORMATIONS_H_
 
+#include <functional>
+
 #include "absl/status/status.h"  // from @com_google_absl
+#include "ml_drift/common/gpu_info.h"  // from @ml_drift
 #include "ml_drift/common/ir_model.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
 #include "ml_drift_delegate/delegate/delegate_options.h"
 
 namespace litert::ml_drift {
 
-// Applies custom graph transformations and fusions for the LiteRT delegate,
-// controlled by delegate options.
-absl::Status ApplyCustomTransformations(
-    ::ml_drift::GraphFloat32* graph,
-    const MlDriftDelegateOptions& options);
+// Optional target-device and tensor-storage context passed to
+// `ApplyCustomTransformations` so backend- and storage-sensitive fusions only
+// fire when supported.
+struct CustomTransformationsContext {
+  // Target GPU device info. When null, backend-specific guards are skipped.
+  const ::ml_drift::GpuInfo* gpu_info = nullptr;
+  // Reports whether the TFLite tensor at `tflite_tensor_idx` will be allocated
+  // with `TensorStorageType::kBuffer`. When null, buffer-storage guards are
+  // skipped.
+  std::function<bool(int tflite_tensor_idx)> is_buffer_storage_tensor = nullptr;
+};
 
-// Applies custom graph transformations and fusions for the LiteRT delegate (IrModel path),
-// controlled by delegate options.
+// Applies custom graph transformations and fusions for the LiteRT delegate,
+// controlled by delegate options and target backend/storage context.
 absl::Status ApplyCustomTransformations(
-    ::ml_drift::ir::IrModel* ir_model,
-    const MlDriftDelegateOptions& options);
+    ::ml_drift::GraphFloat32* graph, const MlDriftDelegateOptions& options,
+    const CustomTransformationsContext& context = {});
+
+// Applies custom graph transformations and fusions for the LiteRT delegate
+// (`IrModel` path), controlled by delegate options and target backend/storage
+// context.
+absl::Status ApplyCustomTransformations(
+    ::ml_drift::ir::IrModel* ir_model, const MlDriftDelegateOptions& options,
+    const CustomTransformationsContext& context = {});
 
 }  // namespace litert::ml_drift
 

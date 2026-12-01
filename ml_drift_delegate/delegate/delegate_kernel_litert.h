@@ -171,6 +171,14 @@ class DelegateKernelLiteRt : public DelegateKernel {
     return DelegateKernel::GetStorageType();
   }
 
+  ::ml_drift::TensorStorageType GetEffectiveStorageType(
+      const TfLiteTensor& tensor) const override {
+    if (NoExternalTensorsMode() && !IsExternalTensorName(tensor.name)) {
+      return DelegateKernel::GetStorageType();
+    }
+    return GetStorageType(tensor.name);
+  }
+
  private:
   const LiteRtRuntimeContext* runtime_context_;
   LiteRtExternalLiteRtBufferContext buffer_context_ = nullptr;

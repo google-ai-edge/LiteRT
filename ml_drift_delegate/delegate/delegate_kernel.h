@@ -15,6 +15,7 @@
 #ifndef THIRD_PARTY_ODML_LITERT_ML_DRIFT_DELEGATE_DELEGATE_KERNEL_H_
 #define THIRD_PARTY_ODML_LITERT_ML_DRIFT_DELEGATE_DELEGATE_KERNEL_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <set>
@@ -121,6 +122,32 @@ class DelegateKernel {
     return type.ok() ? *type : ::ml_drift::TensorStorageType::kBuffer;
   }
 
+  // Returns the effective storage type that will be used for `tensor`.
+  // Checks registered external GPU tensors via `tensor.buffer_handle` (used by
+  // TfLite delegate subclasses); subclasses may override for per-tensor name
+  // pattern rules.
+  virtual ::ml_drift::TensorStorageType GetEffectiveStorageType(
+      const TfLiteTensor& tensor) const {
+    if (delegate_data_ != nullptr &&
+        tensor.buffer_handle != kTfLiteNullBufferHandle &&
+        tensor.buffer_handle >= 0) {
+      const auto handle = static_cast<size_t>(tensor.buffer_handle);
+      if (handle < delegate_data_->external_mutable_tensors.size() &&
+          delegate_data_->external_mutable_tensors[handle] != nullptr) {
+        return delegate_data_->external_mutable_tensors[handle]
+            ->GetDescriptor()
+            .GetStorageType();
+      }
+      if (handle < delegate_data_->external_immutable_tensors.size() &&
+          delegate_data_->external_immutable_tensors[handle] != nullptr) {
+        return delegate_data_->external_immutable_tensors[handle]
+            ->GetDescriptor()
+            .GetStorageType();
+      }
+    }
+    return GetStorageType();
+  }
+
   // Checks that an inference context just restored from a program-cache entry
   // actually describes the model that was parsed in this process.
   //
@@ -141,6 +168,11 @@ class DelegateKernel {
   // (the default, non-IrModel path). Called by Initialize().
   absl::Status InitializeGraphFloat32(
       TfLiteContext* context, const TfLiteDelegateParams* delegate_params);
+
+  // Returns true iff `tflite_tensor_idx` is a valid tensor in `context` whose
+  // effective GPU storage type is `kBuffer`.
+  bool IsBufferStorageTensor(const TfLiteContext* context,
+                             int tflite_tensor_idx) const;
 
   // Initializes external shared constant tensors.
   // Note: This is only called when `enable_constant_tensors_sharing` is true.

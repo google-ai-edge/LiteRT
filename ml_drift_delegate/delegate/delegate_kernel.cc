@@ -286,7 +286,14 @@ absl::Status DelegateKernel::InitializeGraphFloat32(
       tensor_to_external_buffer_id_map, &custom_parser_factory));
 
   ABSL_RETURN_IF_ERROR(::litert::ml_drift::ApplyCustomTransformations(
-      &graph, *delegate_data_->options));
+      &graph, *delegate_data_->options,
+      CustomTransformationsContext{
+          .gpu_info = &gpu_info,
+          .is_buffer_storage_tensor =
+              [this, context](int tflite_tensor_idx) {
+                return IsBufferStorageTensor(context, tflite_tensor_idx);
+              },
+      }));
 
   const TfLiteIntArray* input_tensors = delegate_params->input_tensors;
   const std::vector<::ml_drift::Value*> inputs =
@@ -870,10 +877,26 @@ std::string DelegateKernel::ComputeOptionsFingerprint() const {
        delegate_data_->options->litert_external_tensor_patterns) {
     absl::StrAppend(&options_fingerprint, "|", pattern);
   }
+  // Buffer-storage patterns determine which tensors use kBuffer storage and
+  // gate custom graph transformations (e.g. FuseSplitSdpaCacheUpdate).
+  for (const auto& pattern :
+       delegate_data_->options->litert_buffer_storage_tensor_patterns) {
+    absl::StrAppend(&options_fingerprint, "|buf:", pattern);
+  }
   // Keeps entries built for one backend from being restored by another; the
   // program cache file itself is keyed only by the model token.
   absl::StrAppend(&options_fingerprint, backend_->GetBackendName());
   return options_fingerprint;
+}
+
+bool DelegateKernel::IsBufferStorageTensor(const TfLiteContext* context,
+                                           int tflite_tensor_idx) const {
+  if (context == nullptr || tflite_tensor_idx < 0 ||
+      static_cast<size_t>(tflite_tensor_idx) >= context->tensors_size) {
+    return false;
+  }
+  return GetEffectiveStorageType(context->tensors[tflite_tensor_idx]) ==
+         ::ml_drift::TensorStorageType::kBuffer;
 }
 
 // Restores inference context from the serialized data.
@@ -1236,7 +1259,14 @@ absl::Status DelegateKernel::InitializeIrModel(
   }
 
   ABSL_RETURN_IF_ERROR(::litert::ml_drift::ApplyCustomTransformations(
-      ir_model.get(), *delegate_data_->options));
+      ir_model.get(), *delegate_data_->options,
+      CustomTransformationsContext{
+          .gpu_info = &gpu_info,
+          .is_buffer_storage_tensor =
+              [this, context](int tflite_tensor_idx) {
+                return IsBufferStorageTensor(context, tflite_tensor_idx);
+              },
+      }));
 
   input_indices_.reserve(input_tensors->size);
   for (auto tensor_id : ir_model->inputs()) {

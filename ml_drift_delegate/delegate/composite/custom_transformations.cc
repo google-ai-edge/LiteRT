@@ -16,20 +16,35 @@
 
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
+#include "ml_drift/common/gpu_info.h"  // from @ml_drift
 #include "ml_drift/common/ir_model.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
 #include "ml_drift_delegate/delegate/composite/fuse_qkv_norm_rope.h"
 #include "ml_drift_delegate/delegate/composite/fuse_sdpa_transposed_reshape.h"
 #include "ml_drift_delegate/delegate/composite/fuse_short_conv_step.h"
+#include "ml_drift_delegate/delegate/composite/fuse_split_sdpa_cache_update.h"
 #include "ml_drift_delegate/delegate/delegate_options.h"
 
 namespace litert::ml_drift {
+namespace {
+
+// `fused_sdpa_cache_update_kernel` is verified on Metal, OpenCL, and WebGPU;
+// skip rewriting on Vulkan/OpenGL until kernel coverage is established there.
+bool SupportsSplitSdpaCacheUpdateFusion(const ::ml_drift::GpuInfo* gpu_info) {
+  if (gpu_info == nullptr) {
+    return true;
+  }
+  return gpu_info->IsApiMetal() || gpu_info->IsApiOpenCl() ||
+         gpu_info->IsApiWebGpu();
+}
+
+}  // namespace
 
 absl::Status ApplyCustomTransformations(
-    ::ml_drift::GraphFloat32* graph,
-    const MlDriftDelegateOptions& options) {
-  // Sequentially apply independent graph fusions. Both passes can run on
-  // hybrid models containing both attention and convolution blocks.
+    ::ml_drift::GraphFloat32* graph, const MlDriftDelegateOptions& options,
+    const CustomTransformationsContext& context) {
+  // Sequentially apply independent custom graph fusions across attention and
+  // convolution blocks.
   if (options.enable_qkv_norm_rope_fusion) {
     ABSL_RETURN_IF_ERROR(FuseQkvNormRoPE(graph));
   }
@@ -37,16 +52,24 @@ absl::Status ApplyCustomTransformations(
     ABSL_RETURN_IF_ERROR(FuseShortConvStep(graph));
   }
   ABSL_RETURN_IF_ERROR(FuseSdpaTransposedReshape(graph));
+  if (SupportsSplitSdpaCacheUpdateFusion(context.gpu_info)) {
+    ABSL_RETURN_IF_ERROR(
+        FuseSplitSdpaCacheUpdate(graph, context.is_buffer_storage_tensor));
+  }
   return absl::OkStatus();
 }
 
 absl::Status ApplyCustomTransformations(
-    ::ml_drift::ir::IrModel* ir_model,
-    const MlDriftDelegateOptions& options) {
+    ::ml_drift::ir::IrModel* ir_model, const MlDriftDelegateOptions& options,
+    const CustomTransformationsContext& context) {
   if (options.enable_short_conv_step_fusion) {
     ABSL_RETURN_IF_ERROR(ir::FuseShortConvStep(ir_model));
   }
   ABSL_RETURN_IF_ERROR(ir::FuseSdpaTransposedReshape(ir_model));
+  if (SupportsSplitSdpaCacheUpdateFusion(context.gpu_info)) {
+    ABSL_RETURN_IF_ERROR(ir::FuseSplitSdpaCacheUpdate(
+        ir_model, context.is_buffer_storage_tensor));
+  }
   return absl::OkStatus();
 }
 
