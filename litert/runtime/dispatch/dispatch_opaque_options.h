@@ -81,6 +81,17 @@ class DispatchDelegateOptions : public OpaqueOptions {
   // Get alloc base fd.
   Expected<int> GetAllocBaseFd();
 
+  // alloc_base_os_file_handle -------------------------------------------------
+
+  // Windows only: OS file HANDLE of the file backing alloc base, used instead
+  // of alloc_base_fd. A C runtime descriptor is only valid in modules sharing
+  // the CRT that issued it, so it cannot be handed to a Dispatch library; the
+  // HANDLE can. Owned by the model allocation; null if unavailable.
+  Expected<void> SetAllocBaseOsFileHandle(void* alloc_base_os_file_handle);
+
+  // Get alloc base OS file handle.
+  Expected<void*> GetAllocBaseOsFileHandle();
+
   // Add an opaque executable handle for JIT
   Expected<void> AddExecHandle(absl::string_view name,
                                LiteRtJitExecutable handle);

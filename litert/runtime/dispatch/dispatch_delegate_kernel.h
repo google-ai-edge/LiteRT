@@ -46,7 +46,7 @@ namespace litert::internal {
 Expected<LiteRtMemBuffer> BuildExecutableBytecodeBuffer(
     const DispatchOpOptions& dispatch_options, const void* alloc_base,
     int alloc_base_fd, size_t alloc_base_file_offset, size_t alloc_base_size,
-    bool has_alloc_base_file_region);
+    bool has_alloc_base_file_region, void* alloc_base_os_file_handle = nullptr);
 
 // A TFL kernel that the interpreter calls to dispatch execution through the
 // Dispatch API.
@@ -164,6 +164,8 @@ class DispatchDelegateKernel : public DispatchKernelInterface {
   Expected<const void*> FindAllocBase() const;
   // Retrieves the allocation base file descriptor from the options.
   Expected<int> FindAllocBaseFd() const;
+  // Retrieves the allocation base OS file handle (Windows) from the options.
+  Expected<void*> FindAllocBaseOsFileHandle() const;
   // Retrieves the allocation base file offset from the options.
   Expected<size_t> FindAllocBaseFileOffset() const;
   // Retrieves the allocation base size from the options.

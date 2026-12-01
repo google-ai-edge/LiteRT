@@ -69,13 +69,27 @@ typedef enum LiteRtDispatchExecutableType {
 } LiteRtDispatchExecutableType;
 
 typedef struct LiteRtMemBuffer {
-  int fd;  // File descriptor for an mmapped buffer, -1 if unused.
+  // File descriptor for an mmapped buffer, -1 if unused. Always -1 on Windows:
+  // a C runtime descriptor indexes the table of one CRT instance and is
+  // meaningless (or refers to an unrelated file) in a module linked against a
+  // different CRT. Windows passes os_file_handle instead.
+  int fd;
   const void* base_addr;  // Base address of the buffer.
   size_t offset;          // Offset of the buffer from the base address.
   size_t size;            // Buffer size.
-  // Offset of base_addr in fd. Use alloc_base_file_offset + offset for the
-  // absolute fd offset when fd-backed loading is used.
+  // Offset of base_addr in fd (or in os_file_handle). Use
+  // alloc_base_file_offset + offset for the absolute file offset when
+  // file-backed loading is used.
   size_t alloc_base_file_offset;
+  // Windows only: OS file HANDLE of the file backing base_addr, or NULL. Owned
+  // by the runtime and valid for the duration of the call that receives this
+  // buffer; a consumer that keeps using the file must reopen or duplicate it,
+  // and must never close it. NULL on other platforms. Present only when the
+  // runtime's Dispatch ABI version (passed to LiteRtDispatchQueryInterface) is
+  // at least LITERT_DISPATCH_ABI_VERSION_MAJOR.
+  // LITERT_DISPATCH_ABI_MINOR_MEM_BUFFER_OS_FILE_HANDLE; older runtimes pass a
+  // LiteRtMemBuffer without this member, so it must not be read.
+  void* os_file_handle;
 } LiteRtMemBuffer;
 
 // Initialize the Dispatch API runtime.

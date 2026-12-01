@@ -65,7 +65,7 @@ namespace litert::internal {
 Expected<LiteRtMemBuffer> BuildExecutableBytecodeBuffer(
     const DispatchOpOptions& dispatch_options, const void* alloc_base,
     int alloc_base_fd, size_t alloc_base_file_offset, size_t alloc_base_size,
-    bool has_alloc_base_file_region) {
+    bool has_alloc_base_file_region, void* alloc_base_os_file_handle) {
   if (dispatch_options.bytecode_offset == 0) {
     return Unexpected(kLiteRtStatusErrorRuntimeFailure,
                       "Found dispatch op with missing bytecode offset");
@@ -78,9 +78,12 @@ Expected<LiteRtMemBuffer> BuildExecutableBytecodeBuffer(
           kLiteRtStatusErrorRuntimeFailure,
           "Dispatch bytecode range exceeds the model file region bounds");
     }
-    if (alloc_base_fd < 0) {
+    // The file region is addressed through the fd, or on Windows through the
+    // OS file handle that replaces it.
+    if (alloc_base_fd < 0 && alloc_base_os_file_handle == nullptr) {
       return Unexpected(kLiteRtStatusErrorRuntimeFailure,
-                        "alloc_base_fd should be provided");
+                        "alloc_base_fd or alloc_base_os_file_handle should be "
+                        "provided");
     }
   }
 
@@ -91,6 +94,7 @@ Expected<LiteRtMemBuffer> BuildExecutableBytecodeBuffer(
       /*.size=*/dispatch_options.bytecode_size,
       /*.alloc_base_file_offset=*/
       has_alloc_base_file_region ? alloc_base_file_offset : 0,
+      /*.os_file_handle=*/alloc_base_os_file_handle,
   };
 }
 
@@ -214,6 +218,15 @@ Expected<int> DispatchDelegateKernel::FindAllocBaseFd() const {
       auto dispatch_options,
       FindOpaqueOptions<DispatchDelegateOptions>(opaque_options));
   return dispatch_options.GetAllocBaseFd();
+}
+
+Expected<void*> DispatchDelegateKernel::FindAllocBaseOsFileHandle() const {
+  auto opaque_options =
+      OpaqueOptions::WrapCObject(options_->options, OwnHandle::kNo);
+  LITERT_ASSIGN_OR_RETURN(
+      auto dispatch_options,
+      FindOpaqueOptions<DispatchDelegateOptions>(opaque_options));
+  return dispatch_options.GetAllocBaseOsFileHandle();
 }
 
 Expected<size_t> DispatchDelegateKernel::FindAllocBaseFileOffset() const {
@@ -680,6 +693,8 @@ DispatchDelegateKernel::CreateNodeInvocationContext(
     // Find pointer to the start of the loaded model buffer.
     LITERT_ASSIGN_OR_RETURN(const void* alloc_base, FindAllocBase());
     LITERT_ASSIGN_OR_RETURN(const int alloc_fd, FindAllocBaseFd());
+    LITERT_ASSIGN_OR_RETURN(void* const alloc_os_file_handle,
+                            FindAllocBaseOsFileHandle());
     LITERT_ASSIGN_OR_RETURN(const size_t alloc_base_file_offset,
                             FindAllocBaseFileOffset());
     LITERT_ASSIGN_OR_RETURN(const size_t alloc_base_size, FindAllocBaseSize());
@@ -691,7 +706,8 @@ DispatchDelegateKernel::CreateNodeInvocationContext(
         LiteRtMemBuffer exec_bytecode_buffer,
         BuildExecutableBytecodeBuffer(dispatch_opts, alloc_base, alloc_fd,
                                       alloc_base_file_offset, alloc_base_size,
-                                      has_alloc_base_file_region));
+                                      has_alloc_base_file_region,
+                                      alloc_os_file_handle));
     const auto& function_name = dispatch_opts.name;
 
     auto num_node_inputs = TfLiteOpaqueNodeNumberOfInputs(node);

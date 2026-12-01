@@ -95,5 +95,45 @@ TEST(DispatchDelegateKernelTest, BuildExecutableBytecodeBufferRejectsMissingFd) 
   ASSERT_FALSE(bytecode_buffer);
 }
 
+// Windows passes the model file as an OS handle instead of a C runtime fd.
+TEST(DispatchDelegateKernelTest, BuildExecutableBytecodeBufferWithOsFileHandle) {
+  const DispatchOpOptions dispatch_options = {
+      .bytecode_size = 64,
+      .bytecode_offset = 128,
+      .name = "main",
+  };
+  void* const os_file_handle = reinterpret_cast<void*>(0x1234);
+
+  auto bytecode_buffer = BuildExecutableBytecodeBuffer(
+      dispatch_options, /*alloc_base=*/nullptr,
+      /*alloc_base_fd=*/-1,
+      /*alloc_base_file_offset=*/4096,
+      /*alloc_base_size=*/8192,
+      /*has_alloc_base_file_region=*/true, os_file_handle);
+  ASSERT_TRUE(bytecode_buffer);
+  EXPECT_EQ(bytecode_buffer->fd, -1);
+  EXPECT_EQ(bytecode_buffer->os_file_handle, os_file_handle);
+  EXPECT_EQ(bytecode_buffer->alloc_base_file_offset, 4096u);
+  EXPECT_EQ(bytecode_buffer->offset, dispatch_options.bytecode_offset);
+}
+
+TEST(DispatchDelegateKernelTest,
+     BuildExecutableBytecodeBufferDefaultsToNoOsFileHandle) {
+  const DispatchOpOptions dispatch_options = {
+      .bytecode_size = 64,
+      .bytecode_offset = 128,
+      .name = "main",
+  };
+
+  auto bytecode_buffer =
+      BuildExecutableBytecodeBuffer(dispatch_options, /*alloc_base=*/nullptr,
+                                    /*alloc_base_fd=*/17,
+                                    /*alloc_base_file_offset=*/4096,
+                                    /*alloc_base_size=*/8192,
+                                    /*has_alloc_base_file_region=*/true);
+  ASSERT_TRUE(bytecode_buffer);
+  EXPECT_EQ(bytecode_buffer->os_file_handle, nullptr);
+}
+
 }  // namespace
 }  // namespace litert::internal
