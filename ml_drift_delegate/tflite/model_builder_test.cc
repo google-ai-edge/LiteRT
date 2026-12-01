@@ -2768,6 +2768,109 @@ TEST(ConcatenationOperationParserTest, TestIsSupported) {
   context->node()->builtin_data = builtin_data;
 }
 
+TEST(ConcatenationOperationParserTest, RejectsUnquantizedIntegerConstInput) {
+  for (TfLiteType type : {kTfLiteUInt8, kTfLiteInt8, kTfLiteUInt32}) {
+    auto context = std::make_unique<StubTfLiteContext>(
+        kTfLiteBuiltinConcatenation,
+        /*op_version=*/2,
+        /*num_inputs=*/2,
+        /*shape=*/std::vector<int>({1, 1, 2, 2}));
+    context->ChangeTensorShape(3, {1, 1, 2, 4});
+    context->SetTensorType(1, type, kTfLiteArenaRw);
+    context->SetTensorType(2, type, kTfLiteMmapRo);
+    context->SetTensorType(3, type, kTfLiteArenaRw);
+    auto parser = NewOperationParser(context->node(), context->registration());
+    EXPECT_FALSE(parser
+                     ->IsSupported(context.get(), context->node(),
+                                   context->registration())
+                     .ok())
+        << "Expected rejection for unquantized constant type "
+        << TfLiteTypeGetName(type);
+  }
+}
+
+TEST(ConcatenationOperationParserTest, RejectsMalformedQuantizedConstInput) {
+  auto context = std::make_unique<StubTfLiteContext>(
+      kTfLiteBuiltinConcatenation,
+      /*op_version=*/2,
+      /*num_inputs=*/2,
+      /*shape=*/std::vector<int>({1, 1, 2, 2}));
+  context->ChangeTensorShape(3, {1, 1, 2, 4});
+  context->QuantizeTensor(1, kTfLiteUInt8);
+  context->SetTensorType(2, kTfLiteUInt8, kTfLiteMmapRo);
+  context->tensors[2].quantization.type = kTfLiteAffineQuantization;
+  context->tensors[2].quantization.params = nullptr;
+  context->QuantizeTensor(3, kTfLiteUInt8);
+  auto parser = NewOperationParser(context->node(), context->registration());
+  EXPECT_FALSE(
+      parser
+          ->IsSupported(context.get(), context->node(), context->registration())
+          .ok());
+}
+
+TEST(ConcatenationOperationParserTest,
+     RejectsEmptyPerChannelQuantizedConstInput) {
+  auto context =
+      std::make_unique<StubTfLiteContext>(kTfLiteBuiltinConcatenation,
+                                          /*op_version=*/2,
+                                          /*num_inputs=*/2,
+                                          /*shape=*/std::vector<int>({2, 4}));
+  context->ChangeTensorShape(2, {0, 4});
+  context->ChangeTensorShape(3, {2, 4});
+  context->QuantizeTensor(1, kTfLiteUInt8);
+  context->SetTensorType(2, kTfLiteUInt8, kTfLiteMmapRo);
+  context->QuantizeTensor(2, kTfLiteUInt8);
+  auto* quant_params = static_cast<TfLiteAffineQuantization*>(
+      context->tensors[2].quantization.params);
+  TfLiteFloatArrayFree(quant_params->scale);
+  TfLiteIntArrayFree(quant_params->zero_point);
+  quant_params->scale = TfLiteFloatArrayCreate(4);
+  quant_params->zero_point = TfLiteIntArrayCreate(4);
+  for (int i = 0; i < 4; ++i) {
+    quant_params->scale->data[i] = 1.0f;
+    quant_params->zero_point->data[i] = 0;
+  }
+  quant_params->quantized_dimension = 1;
+  context->QuantizeTensor(3, kTfLiteUInt8);
+  auto parser = NewOperationParser(context->node(), context->registration());
+  EXPECT_FALSE(
+      parser
+          ->IsSupported(context.get(), context->node(), context->registration())
+          .ok());
+}
+
+TEST(ConcatenationOperationParserTest, AcceptsQuantizedAndInt32ConstInputs) {
+  {  // Quantized uint8 runtime + quantized uint8 constant -> quantized uint8.
+    auto context = std::make_unique<StubTfLiteContext>(
+        kTfLiteBuiltinConcatenation,
+        /*op_version=*/2,
+        /*num_inputs=*/2,
+        /*shape=*/std::vector<int>({1, 1, 2, 2}));
+    context->ChangeTensorShape(3, {1, 1, 2, 4});
+    context->QuantizeTensor(1, kTfLiteUInt8);
+    context->SetTensorType(2, kTfLiteUInt8, kTfLiteMmapRo);
+    context->QuantizeTensor(2, kTfLiteUInt8);
+    context->QuantizeTensor(3, kTfLiteUInt8);
+    auto parser = NewOperationParser(context->node(), context->registration());
+    EXPECT_OK(parser->IsSupported(context.get(), context->node(),
+                                  context->registration()));
+  }
+  {  // Int32 runtime + int32 constant -> int32.
+    auto context = std::make_unique<StubTfLiteContext>(
+        kTfLiteBuiltinConcatenation,
+        /*op_version=*/2,
+        /*num_inputs=*/2,
+        /*shape=*/std::vector<int>({1, 1, 2, 2}));
+    context->ChangeTensorShape(3, {1, 1, 2, 4});
+    context->SetTensorType(1, kTfLiteInt32, kTfLiteArenaRw);
+    context->SetTensorType(2, kTfLiteInt32, kTfLiteMmapRo);
+    context->SetTensorType(3, kTfLiteInt32, kTfLiteArenaRw);
+    auto parser = NewOperationParser(context->node(), context->registration());
+    EXPECT_OK(parser->IsSupported(context.get(), context->node(),
+                                  context->registration()));
+  }
+}
+
 class Conv2DOperationParserTest : public testing::Test {
  public:
   void SetUp() override {

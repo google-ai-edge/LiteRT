@@ -90,6 +90,56 @@ inline std::string GetTensorDebugString(const TfLiteTensor* tensor) {
                       tflite::GetShapeDebugString(tensor->dims), "\n}");
 }
 
+// Checks that a constant tensor can be added to the graph as a CONSTANT
+// node by ObjectReader::AddConstInput (which hard-checks the tensor type).
+absl::Status PreCheckConstInputForGraph(const TfLiteTensor* tensor,
+                                        absl::string_view opname) {
+  if (tensor == nullptr || tensor->dims == nullptr) {
+    return absl::InvalidArgumentError(
+        absl::StrCat(opname, ": constant tensor is missing dimensions."));
+  }
+  if (tensor->sparsity != nullptr) {
+    return absl::UnimplementedError(absl::StrCat(
+        opname, ": sparse constant tensor ", GetTensorDebugString(tensor)));
+  }
+  if (tensor->dims->size < 0 || tensor->dims->size > 4) {
+    return absl::UnimplementedError(
+        absl::StrCat(opname, ": constant tensor with unsupported rank: ",
+                     GetTensorDebugString(tensor)));
+  }
+  for (int i = 0; i < tensor->dims->size; ++i) {
+    if (tensor->dims->data[i] <= 0) {
+      return absl::UnimplementedError(absl::StrCat(
+          opname, ": constant tensor with non-positive dimension: ",
+          GetTensorDebugString(tensor)));
+    }
+  }
+  const auto* quant_params =
+      static_cast<const TfLiteAffineQuantization*>(tensor->quantization.params);
+  const bool quantized =
+      tensor->quantization.type == kTfLiteAffineQuantization &&
+      quant_params != nullptr && quant_params->scale != nullptr &&
+      quant_params->scale->size >= 1 && quant_params->zero_point != nullptr &&
+      quant_params->zero_point->size >= 1 &&
+      (quant_params->scale->size == 1 ||
+       (quant_params->quantized_dimension >= 0 &&
+        quant_params->quantized_dimension < tensor->dims->size &&
+        tensor->dims->data[quant_params->quantized_dimension] ==
+            quant_params->scale->size));
+  const bool supported_type =
+      tensor->type == kTfLiteFloat32 || tensor->type == kTfLiteFloat16 ||
+      tensor->type == kTfLiteInt32 || tensor->type == kTfLiteBool ||
+      (quantized &&
+       (tensor->type == kTfLiteInt8 || tensor->type == kTfLiteUInt8 ||
+        tensor->type == kTfLiteInt4));
+  if (!supported_type) {
+    return absl::UnimplementedError(absl::StrCat(
+        opname, ": unsupported constant tensor type: ",
+        TfLiteTypeGetName(tensor->type), " ", GetTensorDebugString(tensor)));
+  }
+  return absl::OkStatus();
+}
+
 ::ml_drift::FullyConnectedAttributes GetFullyConnectedAttributes(
     int weights_node_input_index, int bias_node_input_index,
     ObjectReader* reader) {
@@ -1371,7 +1421,12 @@ class ConcatenationOperationParser : public TFLiteOperationParser {
       const TfLiteTensor* input = nullptr;
       ABSL_RETURN_IF_ERROR(
           PreGetInputTensor(context, tflite_node, idx, &input));
-      ABSL_RETURN_IF_ERROR(PreCheckReadValue(context, tflite_node, idx));
+      if (tflite::IsConstantTensor(input)) {
+        ABSL_RETURN_IF_ERROR(
+            PreCheckConstInputForGraph(input, "CONCATENATION"));
+      } else {
+        ABSL_RETURN_IF_ERROR(PreCheckReadValue(context, tflite_node, idx));
+      }
       input_shapes.push_back(ExtractTensorShape(input));
     }
 
@@ -2468,39 +2523,6 @@ class DynamicUpdateSliceOperationParser : public TFLiteOperationParser {
                : ::ml_drift::BHWC(data[0], data[1], data[2], data[3]);
   }
 };
-
-// Checks that a constant tensor can be added to the graph as a CONSTANT
-// node by ObjectReader::AddConstInput (which hard-checks the tensor type).
-absl::Status PreCheckConstInputForGraph(const TfLiteTensor* tensor,
-                                        const std::string& opname) {
-  if (tensor->sparsity != nullptr) {
-    return absl::UnimplementedError(absl::StrCat(
-        opname, ": sparse constant tensor ", GetTensorDebugString(tensor)));
-  }
-  if (tensor->dims->size > 4) {
-    return absl::UnimplementedError(absl::StrCat(
-        opname,
-        ": constant tensor with rank > 4: ", GetTensorDebugString(tensor)));
-  }
-  const auto* quant_params =
-      static_cast<const TfLiteAffineQuantization*>(tensor->quantization.params);
-  const bool quantized =
-      tensor->quantization.type == kTfLiteAffineQuantization &&
-      quant_params != nullptr && quant_params->scale != nullptr &&
-      quant_params->zero_point != nullptr;
-  const bool supported_type =
-      tensor->type == kTfLiteFloat32 || tensor->type == kTfLiteFloat16 ||
-      tensor->type == kTfLiteInt32 || tensor->type == kTfLiteBool ||
-      (quantized &&
-       (tensor->type == kTfLiteInt8 || tensor->type == kTfLiteUInt8 ||
-        tensor->type == kTfLiteInt4));
-  if (!supported_type) {
-    return absl::UnimplementedError(absl::StrCat(
-        opname, ": unsupported constant tensor type: ",
-        TfLiteTypeGetName(tensor->type), " ", GetTensorDebugString(tensor)));
-  }
-  return absl::OkStatus();
-}
 
 class ElementwiseOperationParser : public TFLiteOperationParser {
  public:
