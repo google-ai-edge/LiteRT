@@ -81,8 +81,7 @@ XnnConstantFingerprintSink LookupFingerprintSink(xnn_weights_cache_t cache) {
 
 bool IsSentinelEligibleActivation(const XnnFcWeightContext& fc_ctx) {
   return !fc_ctx.input_is_quantized && !fc_ctx.output_is_quantized &&
-         fc_ctx.input_type == Type::kFP32 &&
-         fc_ctx.output_type == Type::kFP32;
+         fc_ctx.input_type == Type::kFP32 && fc_ctx.output_type == Type::kFP32;
 }
 
 size_t NextPow2AtLeast64(size_t n) {
@@ -200,6 +199,58 @@ absl::Status XnnpackBuildContext::CreateSubgraph(size_t external_value_ids,
 namespace {
 
 thread_local bool g_force_bias_qb4w_for_testing = false;
+
+// True when `value` is backed by a tiny sentinel buffer (e.g. the 1-byte
+// stubs attached by `SharedXnnpackState::AttachSentinelsForCachedWeights`)
+// standing in for a constant weight whose packed data is already cached in the
+// XNNPACK weights cache, so the full payload must never be read.
+bool IsCachedWeightSentinelStub(const NnpackValue& value,
+                                absl::Span<const size_t> dims) {
+  if (value.data.data() == nullptr) return false;
+  size_t bits = 0;
+  switch (value.info.type) {
+    case Type::kI2:
+    case Type::kU2:
+      bits = 2;
+      break;
+    case Type::kI4:
+    case Type::kU4:
+      bits = 4;
+      break;
+    case Type::kI8:
+    case Type::kU8:
+      bits = 8;
+      break;
+    case Type::kFP16:
+    case Type::kBF16:
+      bits = 16;
+      break;
+    case Type::kFP32:
+    case Type::kI32:
+      bits = 32;
+      break;
+    default:
+      return false;
+  }
+  // Saturating byte count: a payload whose size overflows `size_t` cannot
+  // exist, so saturating keeps any short buffer classified as a stub.
+  constexpr size_t kMax = std::numeric_limits<size_t>::max();
+  size_t num_elements = 1;
+  for (size_t d : dims) {
+    if (d != 0 && num_elements > kMax / d) return true;
+    num_elements *= d;
+  }
+  size_t expected_bytes = 0;
+  if (bits < 8) {
+    const size_t per_byte = 8 / bits;
+    expected_bytes = num_elements / per_byte + (num_elements % per_byte != 0);
+  } else {
+    const size_t bytes_per_element = bits / 8;
+    if (num_elements > kMax / bytes_per_element) return true;
+    expected_bytes = num_elements * bytes_per_element;
+  }
+  return value.data.size() < expected_bytes;
+}
 
 }  // namespace
 
@@ -342,21 +393,20 @@ XnnpackBuildContext::TryDefinePrepackedFcSentinel(
     bool quant_matches = false;
     if (info.type == Type::kI4 && info.quantization != nullptr) {
       if (auto bwq = info.quantization->As<BlockwiseQuantization>(); bwq.ok()) {
-        quant_matches = bwq->quantized_dimension == 0 && bwq->block_size > 0 &&
-                        static_cast<size_t>(bwq->block_size) ==
-                            prepacked.block_size;
+        quant_matches =
+            bwq->quantized_dimension == 0 && bwq->block_size > 0 &&
+            static_cast<size_t>(bwq->block_size) == prepacked.block_size;
       }
     }
     if (quant_matches && prepacked.quantized_dimension == 0 &&
         prepacked.block_size > 0 && dims[1] % prepacked.block_size == 0) {
       const size_t block_count = dims[0] * (dims[1] / prepacked.block_size);
       const bf16_t* dummy_scales = GetDummyBf16Scales(block_count);
-      LRT_TENSOR_RETURN_IF_ERROR(
-          xnn_define_blockwise_quantized_tensor_value_v2(
-              sg, xnn_datatype_qbint4, prepacked.zero_point, dummy_scales,
-              /*num_dims=*/2, prepacked.quantized_dimension,
-              prepacked.block_size, dims, sentinel_ptr, XNN_INVALID_VALUE_ID,
-              /*flags=*/0, xnn_datatype_bf16, &value.id))
+      LRT_TENSOR_RETURN_IF_ERROR(xnn_define_blockwise_quantized_tensor_value_v2(
+          sg, xnn_datatype_qbint4, prepacked.zero_point, dummy_scales,
+          /*num_dims=*/2, prepacked.quantized_dimension, prepacked.block_size,
+          dims, sentinel_ptr, XNN_INVALID_VALUE_ID,
+          /*flags=*/0, xnn_datatype_bf16, &value.id))
           << "Could not define prepacked blockwise tensor value.";
       defined = true;
     }
@@ -544,9 +594,8 @@ absl::Status XnnpackBuildContext::DefineTensorValue(const graph::Tensor& tensor,
 
   const void* data_ptr = value.data.data();
   xnn_datatype defined_dtype = GetXnnpackType(value);
-  const bool is_non_scalar_2d =
-      dims.size() == 2 && dims[0] > 0 && dims[1] > 0 &&
-      (dims[0] > 1 || dims[1] > 1);
+  const bool is_non_scalar_2d = dims.size() == 2 && dims[0] > 0 &&
+                                dims[1] > 0 && (dims[0] > 1 || dims[1] > 1);
   bool record_prepack_meta = false;
   int32_t fp_zero_point = 0;
   int fp_quantized_dim = 0;
@@ -643,6 +692,12 @@ absl::Status XnnpackBuildContext::DefineTensorValue(const graph::Tensor& tensor,
               info.name, info.name.empty() ? "" : ": ",
               "XNNPACK only supports per-channel zero points of constants"));
         }
+        if (IsCachedWeightSentinelStub(value, dims)) {
+          // Dequantizing reads the full payload, which a cached-weight stub
+          // doesn't have; fail so the pass is rebuilt with real weights.
+          return absl::FailedPreconditionError(absl::StrCat(
+              info.name, ": cannot dequantize a cached weight stub"));
+        }
         LRT_TENSOR_ASSIGN_OR_RETURN(
             std::vector<float> f32_data,
             DequantizeConstantTensor(
@@ -664,9 +719,8 @@ absl::Status XnnpackBuildContext::DefineTensorValue(const graph::Tensor& tensor,
                 data_ptr, external_id, value.flags, &value.id,
                 /*channelwise_zero_point=*/nullptr))
             << "Could not define a new channelwise quantized tensor value.";
-        if (is_non_scalar_2d &&
-            (defined_dtype == xnn_datatype_qcint8 ||
-             defined_dtype == xnn_datatype_qcint4)) {
+        if (is_non_scalar_2d && (defined_dtype == xnn_datatype_qcint8 ||
+                                 defined_dtype == xnn_datatype_qcint4)) {
           record_prepack_meta = true;
           fp_zero_point = 0;
           fp_quantized_dim = pcq.quantized_dimension;
@@ -799,7 +853,14 @@ absl::Status XnnpackBuildContext::DefineTensorValue(const graph::Tensor& tensor,
       int32_t xnn_zero_point = zero_point;
       XnnpackGraph::BiasedQb4wBuffer* biased_entry = nullptr;
       if (ShouldBiasSignedQb4wToZeroPoint8() && info.type == Type::kI4 &&
-          zero_point == 0 && data_ptr != nullptr && !is_external) {
+          zero_point == 0 && data_ptr != nullptr && !is_external &&
+          IsCachedWeightSentinelStub(value, dims)) {
+        // Cached weight sentinel stub: skip allocating and biasing the full
+        // weight buffer while preserving `zero_point == 8` so XNNPACK computes
+        // the exact same cache key and resolves the packed entry via `LookUp`.
+        xnn_zero_point = 8;
+      } else if (ShouldBiasSignedQb4wToZeroPoint8() && info.type == Type::kI4 &&
+                 zero_point == 0 && data_ptr != nullptr && !is_external) {
         // Convert signed 4-bit nibbles `[-8, 7]` (`zero_point = 0`) to unsigned
         // `[0, 15]` (`zero_point = 8`) via `byte ^ 0x88` so XNNPACK can
         // dispatch Arm64 KleidiAI `qp8_f32_qb4w` kernels (which require
@@ -843,7 +904,11 @@ absl::Status XnnpackBuildContext::DefineTensorValue(const graph::Tensor& tensor,
     return absl::UnimplementedError("Unsupported quantization type.");
   }
 
-  if (!is_external && data_ptr != nullptr) {
+  // Sentinel stubs carry no weight content, so they must not register content
+  // fingerprints (which would clobber the real weight's fingerprint); they
+  // resolve their packed entry by name via weight aliases instead.
+  if (!is_external && data_ptr != nullptr &&
+      !IsCachedWeightSentinelStub(value, dims)) {
     auto& fps =
         static_cast<XnnpackGraph*>(graph_.get())->constant_fingerprints();
     tensor_fingerprint_index_[tensor] = fps.size();
@@ -919,7 +984,10 @@ XnnpackBuildContext::DefinePerTensorQuantizedWeightsAsChannelwise(
       /*flags=*/0, &value.id, /*channelwise_zero_point=*/nullptr))
       << "Could not define per-tensor quantized weights as channelwise "
          "quantized weights.";
-  if (value.data.data() != nullptr) {
+  // As in `DefineTensorValue`, cached-weight sentinel stubs have no content to
+  // fingerprint; they resolve their packed entry by name.
+  if (value.data.data() != nullptr &&
+      !IsCachedWeightSentinelStub(value, dims)) {
     XnnConstantFingerprint fp;
     fp.data_ptr = value.data.data();
     fp.source_buffer_id =

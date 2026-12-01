@@ -264,7 +264,52 @@ void CopyData<float>(const TfLiteTensor& src, float* dst) {
                                   " has unsupported dtype.");
 }
 
+absl::Status ValidateFloat32ConvertibleQuantization(
+    const TfLiteTensor& tensor) {
+  if (tensor.dims == nullptr) {
+    return absl::InvalidArgumentError("Tensor dims must not be null.");
+  }
+  if (tensor.quantization.type == kTfLiteNoQuantization) {
+    return absl::OkStatus();
+  }
+  if (tensor.quantization.type != kTfLiteAffineQuantization) {
+    return absl::UnimplementedError(absl::StrCat(
+        "Unsupported quantization type for float32 constant conversion: ",
+        tensor.quantization.type));
+  }
+  const auto* quant_params =
+      static_cast<const TfLiteAffineQuantization*>(tensor.quantization.params);
+  if (quant_params == nullptr || quant_params->scale == nullptr ||
+      quant_params->scale->size <= 0 || quant_params->zero_point == nullptr ||
+      quant_params->zero_point->size <= 0) {
+    return absl::InvalidArgumentError(
+        "Affine quantized tensor has missing or empty scale/zero_point.");
+  }
+  if (quant_params->scale->size > 1) {
+    if (quant_params->quantized_dimension < 0 ||
+        quant_params->quantized_dimension >= tensor.dims->size ||
+        tensor.dims->data[quant_params->quantized_dimension] < 0 ||
+        quant_params->scale->size <
+            tensor.dims->data[quant_params->quantized_dimension]) {
+      return absl::InvalidArgumentError(
+          "Per-channel affine quantized tensor has invalid quantized_dimension "
+          "or scale size.");
+    }
+  }
+  return absl::OkStatus();
+}
+
 void CopyFloat32Data(const TfLiteTensor* tfl_tensor, float* dst) {
+  auto dequantize_or_zero = [&](const auto* source_data) {
+    if (absl::Status status =
+            DequantizeConstantTensor(*tfl_tensor, source_data, dst);
+        !status.ok()) {
+      ABSL_LOG(ERROR) << "Failed to dequantize constant tensor: " << status;
+      if (tfl_tensor->dims != nullptr) {
+        std::fill_n(dst, tflite::NumElements(tfl_tensor), 0.0f);
+      }
+    }
+  };
   const TfLiteType dtype = tfl_tensor->type;
   if (dtype == kTfLiteFloat32) {
     std::memcpy(dst, tfl_tensor->data.f, tfl_tensor->bytes);
@@ -282,14 +327,13 @@ void CopyFloat32Data(const TfLiteTensor* tfl_tensor, float* dst) {
     tflite::tensor_utils::UnpackPackedIntToInt8(tfl_tensor->data.int8,
                                                 bytes_unpacked, /*bit_width=*/4,
                                                 unpacked_input_data.get());
-    const int8_t* input_data = unpacked_input_data.get();
-    DequantizeConstantTensor(*tfl_tensor, input_data, dst);
+    dequantize_or_zero(unpacked_input_data.get());
   } else if (dtype == kTfLiteInt8) {
-    DequantizeConstantTensor(*tfl_tensor, tfl_tensor->data.int8, dst);
+    dequantize_or_zero(tfl_tensor->data.int8);
   } else if (dtype == kTfLiteUInt8) {
-    DequantizeConstantTensor(*tfl_tensor, tfl_tensor->data.uint8, dst);
+    dequantize_or_zero(tfl_tensor->data.uint8);
   } else if (dtype == kTfLiteInt32) {
-    DequantizeConstantTensor(*tfl_tensor, tfl_tensor->data.i32, dst);
+    dequantize_or_zero(tfl_tensor->data.i32);
   } else if (dtype == kTfLiteBool) {
     const int num_elements = tflite::NumElements(tfl_tensor);
     for (int i = 0; i < num_elements; ++i) {

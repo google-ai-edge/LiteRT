@@ -27,6 +27,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/status_macros.h"  // from @com_google_absl
 #include "ml_drift/common/gpu_info.h"  // from @ml_drift
 #include "ml_drift/common/ir_model.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
@@ -35,6 +37,7 @@
 #include "tflite/kernels/internal/reference/dequantize.h"
 #include "tflite/kernels/internal/tensor_ctypes.h"
 #include "tflite/kernels/internal/types.h"
+#include "tflite/kernels/kernel_util.h"
 
 namespace litert::ml_drift::ir {
 
@@ -122,12 +125,27 @@ void CopyFloat32Data(const TfLiteTensor* tfl_tensor, float* dst);
 void PopulateQuantParams(const TfLiteTensor& tensor,
                          ::ml_drift::ir::IrQuantParams* quant_params);
 
+// Validates that `tensor` has either no quantization or valid affine
+// quantization parameters for DequantizeConstantTensor / CopyFloat32Data.
+absl::Status ValidateFloat32ConvertibleQuantization(const TfLiteTensor& tensor);
+
 template <typename T>
-inline void DequantizeConstantTensor(const TfLiteTensor& tensor,
-                                     const T* source_data,
-                                     float* dequantized_data) {
-  TfLiteAffineQuantization* quant_params =
-      static_cast<TfLiteAffineQuantization*>(tensor.quantization.params);
+inline absl::Status DequantizeConstantTensor(const TfLiteTensor& tensor,
+                                             const T* source_data,
+                                             float* dequantized_data) {
+  ABSL_RETURN_IF_ERROR(ValidateFloat32ConvertibleQuantization(tensor));
+  const int num_elements = ::tflite::NumElements(&tensor);
+  if (tensor.quantization.type == kTfLiteNoQuantization) {
+    for (int i = 0; i < num_elements; ++i) {
+      dequantized_data[i] = static_cast<float>(source_data[i]);
+    }
+    return absl::OkStatus();
+  }
+  if (num_elements == 0) {
+    return absl::OkStatus();
+  }
+  const auto* quant_params =
+      static_cast<const TfLiteAffineQuantization*>(tensor.quantization.params);
   if (quant_params->scale->size > 1) {
     // Tensor is per-channel quantized.
     ::tflite::PerChannelDequantizationParams op_params;
@@ -155,6 +173,7 @@ inline void DequantizeConstantTensor(const TfLiteTensor& tensor,
         op_params, ::tflite::GetTensorShape(&tensor), source_data,
         ::tflite::GetTensorShape(&tensor), dequantized_data);
   }
+  return absl::OkStatus();
 }
 
 bool IsLinearConvertible(const TfLiteIntArray* dims);
