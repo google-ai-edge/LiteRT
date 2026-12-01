@@ -104,6 +104,32 @@ void SparseSdpaTransposedConvert(
     ::litert::ml_drift::PopulateSparseSdpaTransposedQuantAttributes(
         k_tensor, v_tensor, k_cache_update_attr, v_cache_update_attr, attr);
   }
+  // Append the runtime params of the producing linear `odml.cache_update` so
+  // the GPU kernel can bound its mask scan to the tokens written by this step.
+  if (k_cache_update_attr != nullptr && v_cache_update_attr != nullptr &&
+      op->inputs.size() == ::litert::ml_drift::kSparseSdpaParamsGpuInput &&
+      key_producer->inputs.size() >
+          ::litert::ml_drift::kCacheUpdateParamsGpuInput &&
+      value_producer->inputs.size() >
+          ::litert::ml_drift::kCacheUpdateParamsGpuInput) {
+    const ::ml_drift::ir::IrTensor* query_tensor =
+        ir_model.tensor(op->inputs[0]);
+    const ::ml_drift::ir::IrTensor* k_update_tensor =
+        ir_model.tensor(key_producer->inputs[0]);
+    const ::ml_drift::ir::IrTensorId k_params_id =
+        key_producer->inputs[::litert::ml_drift::kCacheUpdateParamsGpuInput];
+    const ::ml_drift::ir::IrTensorId v_params_id =
+        value_producer->inputs[::litert::ml_drift::kCacheUpdateParamsGpuInput];
+    if (query_tensor != nullptr && k_update_tensor != nullptr &&
+        ::litert::ml_drift::CanBindSparseSdpaCacheUpdateParams(
+            attr, k_cache_update_attr, v_cache_update_attr,
+            query_tensor->desc.GetBHWCShape(),
+            k_update_tensor->desc.GetBHWCShape(), k_params_id == v_params_id)) {
+      ir_model.AddConsumer(k_params_id, op->id);
+      attr.query_start_param_idx =
+          k_cache_update_attr->token_index_offset_param_idx;
+    }
+  }
   op->attr = std::move(attr);
 }
 

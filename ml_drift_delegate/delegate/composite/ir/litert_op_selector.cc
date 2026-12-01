@@ -49,6 +49,7 @@
 #include "ml_drift_delegate/delegate/composite/sdpa_transposed_kernel.h"
 #include "ml_drift_delegate/delegate/composite/short_conv_step_kernel.h"
 #include "ml_drift_delegate/delegate/composite/sparse_sdpa_transposed_kernel.h"
+#include "ml_drift_delegate/delegate/composite/sparse_sdpa_transposed_parser.h"
 #include "ml_drift_delegate/delegate/composite/symmetric_quantized_fully_connected.h"
 
 namespace litert::ml_drift::ir {
@@ -219,8 +220,11 @@ absl::Status LiteRtOpSelector::GPUOperationFromNode(
     return CreateQsaIndexerUpdateFromIrOp(qsa_inputs, outputs, op,
                                           model_builder);
   } else if (op.name == "sparse_sdpa_transposed") {
+    const int param_index = inputs.size() > kSparseSdpaParamsGpuInput
+                                ? kSparseSdpaParamsGpuInput
+                                : -1;
     std::vector<const ::ml_drift::ir::IrTensor*> sdpa_inputs =
-        ResolveInputsWithBufferParam(/*param_index=*/-1, inputs, model_builder);
+        ResolveInputsWithBufferParam(param_index, inputs, model_builder);
     return CreateSparseSdpaTransposedFromIrOp(sdpa_inputs, outputs, op,
                                               model_builder);
   } else if (op.name ==
