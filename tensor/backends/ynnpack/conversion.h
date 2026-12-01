@@ -23,6 +23,7 @@ limitations under the License.
 
 #include "ynnpack/include/ynnpack.h"  // from @XNNPACK
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
@@ -147,6 +148,26 @@ class YnnpackBuildContext : public NnpackBuildContext {
   // `type` isn't an integer type the quantized lowerings support.
   static size_t ElementsPerByte(ynn_type type);
 
+  // Records a constant filter tensor lowered through a dot op that folds and
+  // packs it into YNNPACK-owned storage, so `BuildYnnpackGraph` can mark it
+  // `packed_only` when no other op in the subgraph reads the raw tensor.
+  void MarkPackedWeightCandidate(const graph::Tensor& tensor) {
+    packed_weight_candidates_.insert(tensor);
+  }
+  const absl::flat_hash_set<graph::Tensor>& packed_weight_candidates() const {
+    return packed_weight_candidates_;
+  }
+
+  // Records a `FullyConnected` filter use that still reads the unfolded weight
+  // at runtime (for example an FP16/BF16 fallback dot or small block size),
+  // disqualifying `tensor` from `packed_only`.
+  void MarkNonPackedWeightUse(const graph::Tensor& tensor) {
+    non_packed_weight_uses_.insert(tensor);
+  }
+  const absl::flat_hash_set<graph::Tensor>& non_packed_weight_uses() const {
+    return non_packed_weight_uses_;
+  }
+
  protected:
   absl::Status EnsureInitialized() override;
   std::unique_ptr<NnpackGraph> CreateEmptyGraph() override;
@@ -183,6 +204,8 @@ class YnnpackBuildContext : public NnpackBuildContext {
 
   // The integer data of quantized tensors, see `FindQuantizedDataId`.
   absl::flat_hash_map<graph::Tensor, uint32_t> quantized_data_ids_;
+  absl::flat_hash_set<graph::Tensor> packed_weight_candidates_;
+  absl::flat_hash_set<graph::Tensor> non_packed_weight_uses_;
 };
 
 // Builds a YNNPACK graph from the given outputs.
