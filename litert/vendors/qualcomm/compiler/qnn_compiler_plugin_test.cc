@@ -189,7 +189,11 @@ const auto kSupportedSocModels = Values(
     "SM8650",
     "SM8750",
     "SM8850",
-    "SW6100"
+    "SW6100",
+    "QCM8550",
+    "QCS6690",
+    "SM8950",
+    "SM8975"
 );
 // clang-format on
 #if defined(__x86_64__) || defined(_M_X64)
@@ -476,9 +480,15 @@ TEST(TestQnnPlugin, LpaiCompatibilityResolvesHardwareVersionTarget) {
       kApiVersion, plugin.Get(), nullptr, nullptr, "v5"));
   LITERT_EXPECT_OK(plugin.Api()->check_compiler_compatibility(
       kApiVersion, plugin.Get(), nullptr, nullptr, "v6"));
+  LITERT_EXPECT_OK(plugin.Api()->check_compiler_compatibility(
+      kApiVersion, plugin.Get(), nullptr, nullptr, "v7"));
 
   LITERT_EXPECT_OK(plugin.Api()->check_compiler_compatibility(
       kApiVersion, plugin.Get(), nullptr, nullptr, "SM8850"));
+  LITERT_EXPECT_OK(plugin.Api()->check_compiler_compatibility(
+      kApiVersion, plugin.Get(), nullptr, nullptr, "SM8950"));
+  LITERT_EXPECT_OK(plugin.Api()->check_compiler_compatibility(
+      kApiVersion, plugin.Get(), nullptr, nullptr, "SM8975"));
 
   EXPECT_EQ(kLiteRtStatusErrorInvalidArgument,
             plugin.Api()->check_compiler_compatibility(
@@ -494,7 +504,7 @@ TEST(TestQnnPlugin, LpaiCompatibilityResolvesHardwareVersionTarget) {
                 kApiVersion, plugin.Get(), nullptr, nullptr, "87"));
   EXPECT_EQ(kLiteRtStatusErrorInvalidArgument,
             plugin.Api()->check_compiler_compatibility(
-                kApiVersion, plugin.Get(), nullptr, nullptr, "v7"));
+                kApiVersion, plugin.Get(), nullptr, nullptr, "v8x"));
 }
 
 class QnnPlyginSupportedSocCompilationTest

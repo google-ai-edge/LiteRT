@@ -53,16 +53,19 @@ Variable         | Description
 `${TEST_FOLDER}` | Test folder on device (e.g. `/data/local/tmp/lpai_run`)
 
 When supplying an LPAI target to the LiteRT Qualcomm compiler plugin,
-`${SOC_MODEL}` accepts `v5` or `v6` directly. It also accepts a Snapdragon SoC
-name with an LPAI entry in the LiteRT SoC table. For example, `SM8850` resolves
-to `v6`. With `apply_plugin_main`, pass it using these flags:
+`${SOC_MODEL}` accepts hardware versions such as `v5`, `v6`, or `v7` directly.
+It also accepts a Snapdragon SoC name with an LPAI entry in the LiteRT SoC
+table. For example, `SM8850` resolves to `v6`, while `SM8950` and `SM8975`
+resolve to `v7`. With `apply_plugin_main`, pass it using these flags:
 
 ```bash
 --qualcomm_backend=lpai \
 --soc_model=v6
 ```
 
-Only LPAI versions `v5` and `v6` are currently supported.
+Current SoC mappings cover `v5`, `v6`, and `v7`. Other numeric `vN` targets
+can pass target parsing, but the installed QAIRT SDK must support the requested
+version for compilation to succeed. The compiler plugin rejects `v0`.
 
 ## Signing Libraries for Production Devices
 
@@ -114,12 +117,13 @@ and `{M}` throughout the rest of this guide (e.g. `lpai-v6`, `hexagon-v81`).
 
 | SoC family | LPAI hw version (`{N}`) | Hexagon arch (`{M}`) | SDK lib paths |
 | ---------- | :---------------------: | :------------------: | --------------------------------- |
+| SM8975     | v7                      | v85                  | `lib/lpai-v7`, `lib/hexagon-v85`   |
+| SM8950     | v7                      | v85                  | `lib/lpai-v7`, `lib/hexagon-v85`   |
 | SM8850     | v6                      | v81                  | `lib/lpai-v6`, `lib/hexagon-v81`   |
 | SM8750     | v5                      | v79                  | `lib/lpai-v5`, `lib/hexagon-v79`   |
-| SM8650     | v5                      | v75                  | `lib/lpai-v5`, `lib/hexagon-v75`   |
 
 For the full SoC-to-version mapping, see
-`${QAIRT}/docs/QAIRT-Docs/QNN/general/lpai/lpai_backend.html`.
+`${QAIRT}/docs/QAIRT-Docs/QNN/general/overview.html#supported-snapdragon-devices`.
 
 **Hexagon arch to required Hexagon SDK version (for signing):**
 
@@ -207,7 +211,8 @@ Create the following two configuration files before running
 }
 ```
 
-Replace `v6` with the LPAI hardware version for your SoC (e.g. `v5` for SM8650).
+Replace `v6` with the LPAI hardware version for your SoC (e.g. `v5` for SM8750
+or `v7` for SM8950).
 
 **`${WORK_DIR}/lpai_config.json`** — points to the backend extension library:
 

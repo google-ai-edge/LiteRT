@@ -3,6 +3,7 @@
 
 #include "litert/vendors/qualcomm/core/backends/lpai_backend.h"
 
+#include <cstdint>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -28,16 +29,11 @@ namespace {
 // high-level config for it.
 constexpr char kDefaultCoreSelection[] = "0,1";
 
-QnnLpaiBackend_HwVersion_t ToQnnHwVersion(LpaiHardwareVersion version) {
-  switch (version) {
-    case LpaiHardwareVersion::kV5:
-      return QNN_LPAI_BACKEND_HW_VERSION_V5;
-    case LpaiHardwareVersion::kV6:
-      return QNN_LPAI_BACKEND_HW_VERSION_V6;
-    case LpaiHardwareVersion::kUnknown:
-      return QNN_LPAI_BACKEND_HW_VERSION_UNKNOWN;
+QnnLpaiBackend_HwVersion_t ToQnnHwVersion(uint32_t version) {
+  if (version > static_cast<uint32_t>(QNN_LPAI_BACKEND_HW_VERSION_UNKNOWN)) {
+    return QNN_LPAI_BACKEND_HW_VERSION_UNKNOWN;
   }
-  return QNN_LPAI_BACKEND_HW_VERSION_UNKNOWN;
+  return static_cast<QnnLpaiBackend_HwVersion_t>(version);
 }
 
 QnnLpaiBackend_Target_t ToQnnTarget(LpaiTarget target_env) {
@@ -106,19 +102,12 @@ bool LpaiBackend::Init(const Options& options,
       "SoC hw_version; the LPAI driver uses the silicon it runs on.",
       static_cast<int>(options.GetLpaiTarget()));
 #else
-  LpaiHardwareVersion hw_version = LpaiHardwareVersion::kUnknown;
-  if (soc_info.has_value()) {
-    soc_info_ = *soc_info;
-    hw_version = soc_info_.lpai_hw_version;
-  }
-  if (hw_version == LpaiHardwareVersion::kUnknown) {
-    QNN_LOG_ERROR(
-        "No LPAI hardware version could be resolved for SoC \"%.*s\" "
-        "(soc_model %u); cannot initialize the LPAI backend.",
-        static_cast<int>(soc_info_.soc_name.size()), soc_info_.soc_name.data(),
-        soc_info_.soc_model);
+  if (!soc_info.has_value()) {
+    QNN_LOG_ERROR("No LPAI hardware version could be resolved");
     return false;
   }
+  soc_info_ = *soc_info;
+  uint32_t hw_version = soc_info_.lpai_hw_version;
 
   // Backend HW-info custom config.
   auto& hw_info = lpai_hw_infos_.emplace_back();
@@ -140,7 +129,7 @@ bool LpaiBackend::Init(const Options& options,
   auto local_backend_handle = CreateBackendHandle(
       local_log_handle.get(), absl::MakeSpan(backend_configs));
   if (!local_backend_handle) {
-    QNN_LOG_ERROR("Failed to create backend handle.");
+    QNN_LOG_ERROR("Failed to create LPAI backend handle.");
     return false;
   }
 
