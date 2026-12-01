@@ -277,22 +277,27 @@ MAIN_FUNCTION($0) {
   int cand_blocks_;
 };
 
-// Scores `q_idx` against `new_block_k_pool` into `scores_tmp [1, S, max_blocks,
-// 4]`. Bounds active blocks to `end_blk_bound = clamp((pos0 + seq_len) / R, 0,
-// max_blocks)`, skips dot-products completely when `end_blk_bound <=
-// block_topk` (writing `0.0f` for complete blocks and `-1.0e4f` otherwise), and
-// preloads `q_idx` into `__local` memory with a single coalesced pass over
-// `block_k_pool` when `end_blk_bound > block_topk`.
+// Scores `q_idx[q_offset .. q_offset + tile_seq_len)` against
+// `new_block_k_pool` into packed `scores_tmp [1, tile_seq_len, score_slices,
+// 4]`, where each `float4` holds 4 consecutive block scores (`b = bs * 4 +
+// {0, 1, 2, 3}`). Bounds active blocks to `end_blk_bound = clamp((pos0 +
+// seq_len) / R, 0, max_blocks)`, skips dot-products completely when
+// `end_blk_bound <= block_topk` (writing `0.0f` for complete blocks and
+// `-1.0e4f` otherwise), and preloads `q_idx` into `__local` memory with a
+// single coalesced pass over `block_k_pool` when `end_blk_bound > block_topk`.
 class QsaScoreOp : public ::ml_drift::GPUOperation {
  public:
-  QsaScoreOp(int seq_len, int index_n_heads, int idx_dim, int max_blocks,
-             int compress_ratio, int block_topk, float scale, bool bool_mask)
-      : seq_len_(seq_len), max_blocks_(max_blocks) {
+  QsaScoreOp(int seq_len, int q_offset, int tile_seq_len, int index_n_heads,
+             int idx_dim, int max_blocks, int compress_ratio, int block_topk,
+             float scale, bool bool_mask)
+      : tile_seq_len_(tile_seq_len), score_slices_((max_blocks + 3) / 4) {
     work_group_size_ = ::ml_drift::int3(64, 1, 1);
     const int idx_slices = idx_dim / 4;
     const int q_vec_cnt = index_n_heads * idx_slices;
     const bool use_smem_q = (q_vec_cnt > 0 && q_vec_cnt <= 512);
     args_.AddInt("seq_len", seq_len);
+    args_.AddInt("q_offset", q_offset);
+    args_.AddInt("tile_seq_len", tile_seq_len);
     args_.AddInt("index_n_heads", index_n_heads);
     args_.AddInt("idx_slices", idx_slices);
     args_.AddInt("q_vec_cnt", q_vec_cnt);
@@ -302,95 +307,99 @@ class QsaScoreOp : public ::ml_drift::GPUOperation {
     args_.AddFloat("scale", scale);
 
     const std::string mask_complete = bool_mask ? R"(
-  bool4 m4 = args.mask.Read<bool>(q_pos, 0, b, 0);
-  bool complete = m4.x && m4.y && m4.z && m4.w;
-)" : R"(
-  float4 m4 = args.mask.Read<float>(q_pos, 0, b, 0);
-  bool complete = (m4.x == 0.0f) && (m4.y == 0.0f) &&
-                  (m4.z == 0.0f) && (m4.w == 0.0f);
+      bool4 m4 = args.mask.Read<bool>(q_pos, 0, b, 0);
+      bool complete = m4.x && m4.y && m4.z && m4.w;
+)"
+                                                : R"(
+      float4 m4 = args.mask.Read<float>(q_pos, 0, b, 0);
+      bool complete = (m4.x == 0.0f) && (m4.y == 0.0f) &&
+                      (m4.z == 0.0f) && (m4.w == 0.0f);
 )";
 
     std::string dot_body;
     if (use_smem_q && index_n_heads <= 16) {
       for (int h = 0; h < index_n_heads; ++h) {
-        absl::StrAppend(&dot_body, "      float dot_", h, " = 0.0f;\n");
+        absl::StrAppend(&dot_body, "          float dot_", h, " = 0.0f;\n");
       }
       absl::StrAppend(&dot_body,
-                      "      for (int ds = 0; ds < args.idx_slices; ++ds) {\n"
-                      "        float4 kv = args.block_k_pool.Read<float>(b, "
-                      "0, ds, 0);\n");
+                      "          for (int ds = 0; ds < args.idx_slices; "
+                      "++ds) {\n"
+                      "            float4 kv = args.block_k_pool.Read<float>("
+                      "b, 0, ds, 0);\n");
       for (int h = 0; h < index_n_heads; ++h) {
-        absl::StrAppend(&dot_body, "        dot_", h, " += dot(smem_q[",
+        absl::StrAppend(&dot_body, "            dot_", h, " += dot(smem_q[",
                         h * idx_slices, " + ds], kv);\n");
       }
-      absl::StrAppend(&dot_body, "      }\n      float sum_h = 0.0f;\n");
+      absl::StrAppend(&dot_body,
+                      "          }\n          float sum_h = 0.0f;\n");
       for (int h = 0; h < index_n_heads; ++h) {
-        absl::StrAppend(&dot_body, "      sum_h += max(dot_", h, ", 0.0f);\n");
+        absl::StrAppend(&dot_body, "          sum_h += max(dot_", h,
+                        ", 0.0f);\n");
       }
-      absl::StrAppend(&dot_body, "      score = sum_h * args.scale;\n");
+      absl::StrAppend(&dot_body, "          score = sum_h * args.scale;\n");
     } else if (use_smem_q) {
       dot_body = R"(
-      float sum_h = 0.0f;
-      int h = 0;
-      for (; h + 3 < args.index_n_heads; h += 4) {
-        float dot0 = 0.0f;
-        float dot1 = 0.0f;
-        float dot2 = 0.0f;
-        float dot3 = 0.0f;
-        int base0 = (h + 0) * args.idx_slices;
-        int base1 = (h + 1) * args.idx_slices;
-        int base2 = (h + 2) * args.idx_slices;
-        int base3 = (h + 3) * args.idx_slices;
-        for (int ds = 0; ds < args.idx_slices; ++ds) {
-          float4 kv = args.block_k_pool.Read<float>(b, 0, ds, 0);
-          dot0 += dot(smem_q[base0 + ds], kv);
-          dot1 += dot(smem_q[base1 + ds], kv);
-          dot2 += dot(smem_q[base2 + ds], kv);
-          dot3 += dot(smem_q[base3 + ds], kv);
-        }
-        sum_h += max(dot0, 0.0f) + max(dot1, 0.0f) +
-                 max(dot2, 0.0f) + max(dot3, 0.0f);
-      }
-      for (; h < args.index_n_heads; ++h) {
-        float dot_qk = 0.0f;
-        int base_h = h * args.idx_slices;
-        for (int ds = 0; ds < args.idx_slices; ++ds) {
-          float4 kv = args.block_k_pool.Read<float>(b, 0, ds, 0);
-          dot_qk += dot(smem_q[base_h + ds], kv);
-        }
-        sum_h += max(dot_qk, 0.0f);
-      }
-      score = sum_h * args.scale;
+          float sum_h = 0.0f;
+          int h = 0;
+          for (; h + 3 < args.index_n_heads; h += 4) {
+            float dot0 = 0.0f;
+            float dot1 = 0.0f;
+            float dot2 = 0.0f;
+            float dot3 = 0.0f;
+            int base0 = (h + 0) * args.idx_slices;
+            int base1 = (h + 1) * args.idx_slices;
+            int base2 = (h + 2) * args.idx_slices;
+            int base3 = (h + 3) * args.idx_slices;
+            for (int ds = 0; ds < args.idx_slices; ++ds) {
+              float4 kv = args.block_k_pool.Read<float>(b, 0, ds, 0);
+              dot0 += dot(smem_q[base0 + ds], kv);
+              dot1 += dot(smem_q[base1 + ds], kv);
+              dot2 += dot(smem_q[base2 + ds], kv);
+              dot3 += dot(smem_q[base3 + ds], kv);
+            }
+            sum_h += max(dot0, 0.0f) + max(dot1, 0.0f) +
+                     max(dot2, 0.0f) + max(dot3, 0.0f);
+          }
+          for (; h < args.index_n_heads; ++h) {
+            float dot_qk = 0.0f;
+            int base_h = h * args.idx_slices;
+            for (int ds = 0; ds < args.idx_slices; ++ds) {
+              float4 kv = args.block_k_pool.Read<float>(b, 0, ds, 0);
+              dot_qk += dot(smem_q[base_h + ds], kv);
+            }
+            sum_h += max(dot_qk, 0.0f);
+          }
+          score = sum_h * args.scale;
 )";
     } else {
       dot_body = R"(
-      float sum_h = 0.0f;
-      int h = 0;
-      for (; h + 3 < args.index_n_heads; h += 4) {
-        float dot0 = 0.0f;
-        float dot1 = 0.0f;
-        float dot2 = 0.0f;
-        float dot3 = 0.0f;
-        for (int ds = 0; ds < args.idx_slices; ++ds) {
-          float4 kv = args.block_k_pool.Read<float>(b, 0, ds, 0);
-          dot0 += dot(args.q_idx.Read<float>(h + 0, q_pos, ds, 0), kv);
-          dot1 += dot(args.q_idx.Read<float>(h + 1, q_pos, ds, 0), kv);
-          dot2 += dot(args.q_idx.Read<float>(h + 2, q_pos, ds, 0), kv);
-          dot3 += dot(args.q_idx.Read<float>(h + 3, q_pos, ds, 0), kv);
-        }
-        sum_h += max(dot0, 0.0f) + max(dot1, 0.0f) +
-                 max(dot2, 0.0f) + max(dot3, 0.0f);
-      }
-      for (; h < args.index_n_heads; ++h) {
-        float dot_qk = 0.0f;
-        for (int ds = 0; ds < args.idx_slices; ++ds) {
-          float4 qv = args.q_idx.Read<float>(h, q_pos, ds, 0);
-          float4 kv = args.block_k_pool.Read<float>(b, 0, ds, 0);
-          dot_qk += dot(qv, kv);
-        }
-        sum_h += max(dot_qk, 0.0f);
-      }
-      score = sum_h * args.scale;
+          float sum_h = 0.0f;
+          int h = 0;
+          for (; h + 3 < args.index_n_heads; h += 4) {
+            float dot0 = 0.0f;
+            float dot1 = 0.0f;
+            float dot2 = 0.0f;
+            float dot3 = 0.0f;
+            for (int ds = 0; ds < args.idx_slices; ++ds) {
+              float4 kv = args.block_k_pool.Read<float>(b, 0, ds, 0);
+              dot0 += dot(args.q_idx.Read<float>(h + 0, q_pos, ds, 0), kv);
+              dot1 += dot(args.q_idx.Read<float>(h + 1, q_pos, ds, 0), kv);
+              dot2 += dot(args.q_idx.Read<float>(h + 2, q_pos, ds, 0), kv);
+              dot3 += dot(args.q_idx.Read<float>(h + 3, q_pos, ds, 0), kv);
+            }
+            sum_h += max(dot0, 0.0f) + max(dot1, 0.0f) +
+                     max(dot2, 0.0f) + max(dot3, 0.0f);
+          }
+          for (; h < args.index_n_heads; ++h) {
+            float dot_qk = 0.0f;
+            for (int ds = 0; ds < args.idx_slices; ++ds) {
+              float4 qv = args.q_idx.Read<float>(h, q_pos, ds, 0);
+              float4 kv = args.block_k_pool.Read<float>(b, 0, ds, 0);
+              dot_qk += dot(qv, kv);
+            }
+            sum_h += max(dot_qk, 0.0f);
+          }
+          score = sum_h * args.scale;
 )";
     }
 
@@ -399,8 +408,8 @@ class QsaScoreOp : public ::ml_drift::GPUOperation {
       smem_preload =
           absl::StrCat("  __local float4 smem_q[", std::max(1, q_vec_cnt), R"(];
   int tid = ucl::GetLocalId<0>();
-  int group_b0 = ucl::GetGroupId<0>() * 64;
-  if (q_pos < args.seq_len && group_b0 < end_blk_bound &&
+  int group_bs0 = ucl::GetGroupId<0>() * 64;
+  if (local_q < args.tile_seq_len && group_bs0 < end_slices &&
       end_blk_bound > args.block_topk) {
     for (int idx = tid; idx < args.q_vec_cnt; idx += 64) {
       int h = idx / args.idx_slices;
@@ -414,39 +423,47 @@ class QsaScoreOp : public ::ml_drift::GPUOperation {
 
     code_ = absl::StrCat(R"(
 MAIN_FUNCTION($0) {
-  int b = ucl::GetGlobalId<0>();
-  int q_pos = ucl::GetGlobalId<1>();
+  int bs = ucl::GetGlobalId<0>();
+  int local_q = ucl::GetGlobalId<1>();
+  int q_pos = args.q_offset + local_q;
   int pos0 = max(args.start_pos.Read<int>(0, 0, 0, 0).x, 0);
   int end_blk_bound =
       clamp((pos0 + args.seq_len) / args.compress_ratio, 0, args.max_blocks);
+  int end_slices = (end_blk_bound + 3) / 4;
 )",
                          smem_preload, R"(
-  if (b >= end_blk_bound || q_pos >= args.seq_len) {
+  if (bs >= end_slices || local_q >= args.tile_seq_len) {
     return;
   }
+  float s_arr[4];
+  for (int lane = 0; lane < 4; ++lane) {
+    int b = bs * 4 + lane;
+    float score = -1.0e4f;
+    if (b < end_blk_bound) {
 )",
                          mask_complete, R"(
-  float score = -1.0e4f;
-  if (complete) {
-    if (end_blk_bound <= args.block_topk) {
-      score = 0.0f;
-    } else {
+      if (complete) {
+        if (end_blk_bound <= args.block_topk) {
+          score = 0.0f;
+        } else {
 )",
-                         dot_body, R"(    }
+                         dot_body, R"(        }
+      }
+    }
+    s_arr[lane] = score;
   }
-  float4 score_out = ucl::Init<float4>(0.0f);
-  score_out.x = score;
-  args.scores_tmp.Write(score_out, b, q_pos, 0, 0);
+  float4 score_out = ucl::Init<float4>(s_arr[0], s_arr[1], s_arr[2], s_arr[3]);
+  args.scores_tmp.Write(score_out, bs, local_q, 0, 0);
 }
 )");
     // `index_n_heads` dot products of length `idx_dim` plus ReLU and accumulate
-    // per (query token, block) pair.
-    flops_ = static_cast<uint64_t>(seq_len) * max_blocks * index_n_heads *
+    // per (query token, block) pair in this tile.
+    flops_ = static_cast<uint64_t>(tile_seq_len) * max_blocks * index_n_heads *
              (2ULL * idx_dim + 2);
   }
 
   ::ml_drift::int3 GetGridSize() const override {
-    return ::ml_drift::int3(max_blocks_, seq_len_, 1);
+    return ::ml_drift::int3(score_slices_, tile_seq_len_, 1);
   }
 
   std::vector<::ml_drift::int3> GetPossibleKernelWorkGroups(
@@ -456,26 +473,30 @@ MAIN_FUNCTION($0) {
   }
 
  private:
-  int seq_len_;
-  int max_blocks_;
+  int tile_seq_len_;
+  int score_slices_;
 };
 
-// Selects top-K complete blocks per query row `q_pos` using a 256-thread (or
-// 64-thread on OpenGL ES devices with <256 max invocations) workgroup with
-// exact IEEE-754 order-preserving `int` threshold binary search, `__local`
-// ordinal caching (`smem_buf[2560]`), 2-barrier `R x R` reductions, and
-// atomic-free deterministic prefix compaction (`block_topk <= 2048`).
+// Selects top-K complete blocks per query row `local_q` in `[0, tile_seq_len)`
+// from packed `scores_tmp [1, tile_seq_len, score_slices, 4]` using a
+// 256-thread (or 64-thread on OpenGL ES devices with <256 max invocations)
+// workgroup with exact IEEE-754 order-preserving `int` threshold binary search,
+// `__local` ordinal caching (`smem_buf[2560]`), 2-barrier `R x R` reductions,
+// and atomic-free deterministic prefix compaction (`block_topk <= 2048`).
 class QsaSelectTopkOp : public ::ml_drift::GPUOperation {
  public:
   QsaSelectTopkOp(const ::ml_drift::GpuInfo& gpu_info, int seq_len,
-                  int max_blocks, int compress_ratio, int block_topk)
-      : seq_len_(seq_len) {
+                  int tile_seq_len, int max_blocks, int compress_ratio,
+                  int block_topk)
+      : tile_seq_len_(tile_seq_len) {
     const int max_wg_x = gpu_info.GetMaxWorkGroupSizeForX();
     const bool allow_256 =
         (max_wg_x == 0) ? !gpu_info.IsApiOpenGl() : (max_wg_x >= 256);
     wg_size_ = allow_256 ? 256 : 64;
     const int wg_radix = allow_256 ? 16 : 8;
-    const int cached_ords = std::min(max_blocks, 2560);
+    const int score_slices = (max_blocks + 3) / 4;
+    const int cached_slices = std::min(score_slices, 640);
+    const int cached_ords = cached_slices * 4;
     const int smem_buf_len =
         std::max({4, cached_ords, ((block_topk + 3) / 4) * 4});
 
@@ -502,28 +523,40 @@ MAIN_FUNCTION($0) {
   int pos0 = max(args.start_pos.Read<int>(0, 0, 0, 0).x, 0);
   int end_blk_bound =
       clamp((pos0 + args.seq_len) / args.compress_ratio, 0, args.max_blocks);
-  int cached_end = min(end_blk_bound, CACHED_ORDS);
+  int end_slices = (end_blk_bound + 3) / 4;
+  int cached_end = min(end_slices * 4, CACHED_ORDS);
 
   int local_cnt = 0;
   int local_lo = 2147483647;
   int local_hi = -2147483647;
-  for (int b = tid; b < end_blk_bound; b += WG_SIZE) {
-    float s = args.scores_tmp.Read<float>(b, q_pos, 0, 0).x;
-    int ord = -2147483647;
-    if (s > -9999.0f) {
-      if (s >= 0.0f) {
-        float sp = s + 0.0f;
-        ord = ucl::Reinterpret<float, int>(sp);
-      } else {
-        float sn = -s;
-        ord = -ucl::Reinterpret<float, int>(sn);
+  for (int bs = tid; bs < end_slices; bs += WG_SIZE) {
+    float4 s4 = args.scores_tmp.Read<float>(bs, q_pos, 0, 0);
+    float s_arr[4];
+    s_arr[0] = s4.x;
+    s_arr[1] = s4.y;
+    s_arr[2] = s4.z;
+    s_arr[3] = s4.w;
+    for (int lane = 0; lane < 4; ++lane) {
+      int b = bs * 4 + lane;
+      int ord = -2147483647;
+      if (b < end_blk_bound) {
+        float s = s_arr[lane];
+        if (s > -9999.0f) {
+          if (s >= 0.0f) {
+            float sp = s + 0.0f;
+            ord = ucl::Reinterpret<float, int>(sp);
+          } else {
+            float sn = -s;
+            ord = -ucl::Reinterpret<float, int>(sn);
+          }
+          local_cnt += 1;
+          local_lo = min(local_lo, ord);
+          local_hi = max(local_hi, ord);
+        }
       }
-      local_cnt += 1;
-      local_lo = min(local_lo, ord);
-      local_hi = max(local_hi, ord);
-    }
-    if (b < CACHED_ORDS) {
-      smem_buf[b] = ord;
+      if (bs < CACHED_SLICES) {
+        smem_buf[b] = ord;
+      }
     }
   }
   smem_cnt[tid] = local_cnt;
@@ -582,19 +615,30 @@ MAIN_FUNCTION($0) {
             gt_local += 1;
           }
         }
-        for (int b = CACHED_ORDS + tid; b < end_blk_bound; b += WG_SIZE) {
-          float s = args.scores_tmp.Read<float>(b, q_pos, 0, 0).x;
-          if (s > -9999.0f) {
-            int ord = 0;
-            if (s >= 0.0f) {
-              float sp = s + 0.0f;
-              ord = ucl::Reinterpret<float, int>(sp);
-            } else {
-              float sn = -s;
-              ord = -ucl::Reinterpret<float, int>(sn);
-            }
-            if (ord > mid_ord) {
-              gt_local += 1;
+        for (int bs = CACHED_SLICES + tid; bs < end_slices; bs += WG_SIZE) {
+          float4 s4 = args.scores_tmp.Read<float>(bs, q_pos, 0, 0);
+          float s_arr[4];
+          s_arr[0] = s4.x;
+          s_arr[1] = s4.y;
+          s_arr[2] = s4.z;
+          s_arr[3] = s4.w;
+          for (int lane = 0; lane < 4; ++lane) {
+            int b = bs * 4 + lane;
+            if (b < end_blk_bound) {
+              float s = s_arr[lane];
+              if (s > -9999.0f) {
+                int ord = 0;
+                if (s >= 0.0f) {
+                  float sp = s + 0.0f;
+                  ord = ucl::Reinterpret<float, int>(sp);
+                } else {
+                  float sn = -s;
+                  ord = -ucl::Reinterpret<float, int>(sn);
+                }
+                if (ord > mid_ord) {
+                  gt_local += 1;
+                }
+              }
             }
           }
         }
@@ -625,28 +669,39 @@ MAIN_FUNCTION($0) {
   }
 
   int thresh_ord = lo_ord;
-  int chunk_sz = (end_blk_bound + WG_SIZE - 1) / WG_SIZE;
-  int b_start = tid * chunk_sz;
-  int b_end = min(end_blk_bound, b_start + chunk_sz);
+  int chunk_slices = (end_slices + WG_SIZE - 1) / WG_SIZE;
+  int bs_start = tid * chunk_slices;
+  int bs_end = min(end_slices, bs_start + chunk_slices);
 
   int my_gt = 0;
   int my_eq = 0;
   if (valid_cnt > 0) {
-    for (int b = b_start; b < b_end; ++b) {
-      float s = args.scores_tmp.Read<float>(b, q_pos, 0, 0).x;
-      if (s > -9999.0f) {
-        int ord = 0;
-        if (s >= 0.0f) {
-          float sp = s + 0.0f;
-          ord = ucl::Reinterpret<float, int>(sp);
-        } else {
-          float sn = -s;
-          ord = -ucl::Reinterpret<float, int>(sn);
-        }
-        if (ord > thresh_ord) {
-          my_gt += 1;
-        } else if (ord == thresh_ord) {
-          my_eq += 1;
+    for (int bs = bs_start; bs < bs_end; ++bs) {
+      float4 s4 = args.scores_tmp.Read<float>(bs, q_pos, 0, 0);
+      float s_arr[4];
+      s_arr[0] = s4.x;
+      s_arr[1] = s4.y;
+      s_arr[2] = s4.z;
+      s_arr[3] = s4.w;
+      for (int lane = 0; lane < 4; ++lane) {
+        int b = bs * 4 + lane;
+        if (b < end_blk_bound) {
+          float s = s_arr[lane];
+          if (s > -9999.0f) {
+            int ord = 0;
+            if (s >= 0.0f) {
+              float sp = s + 0.0f;
+              ord = ucl::Reinterpret<float, int>(sp);
+            } else {
+              float sn = -s;
+              ord = -ucl::Reinterpret<float, int>(sn);
+            }
+            if (ord > thresh_ord) {
+              my_gt += 1;
+            } else if (ord == thresh_ord) {
+              my_eq += 1;
+            }
+          }
         }
       }
     }
@@ -680,24 +735,35 @@ MAIN_FUNCTION($0) {
   if (valid_cnt > 0) {
     int wr = smem_cnt[tid];
     int eq_left = smem_eq[tid];
-    for (int b = b_start; b < b_end; ++b) {
-      float s = args.scores_tmp.Read<float>(b, q_pos, 0, 0).x;
-      if (s > -9999.0f) {
-        int ord = 0;
-        if (s >= 0.0f) {
-          float sp = s + 0.0f;
-          ord = ucl::Reinterpret<float, int>(sp);
-        } else {
-          float sn = -s;
-          ord = -ucl::Reinterpret<float, int>(sn);
-        }
-        if (ord > thresh_ord) {
-          smem_buf[wr] = b;
-          wr += 1;
-        } else if (ord == thresh_ord && eq_left > 0) {
-          smem_buf[wr] = b;
-          wr += 1;
-          eq_left -= 1;
+    for (int bs = bs_start; bs < bs_end; ++bs) {
+      float4 s4 = args.scores_tmp.Read<float>(bs, q_pos, 0, 0);
+      float s_arr[4];
+      s_arr[0] = s4.x;
+      s_arr[1] = s4.y;
+      s_arr[2] = s4.z;
+      s_arr[3] = s4.w;
+      for (int lane = 0; lane < 4; ++lane) {
+        int b = bs * 4 + lane;
+        if (b < end_blk_bound) {
+          float s = s_arr[lane];
+          if (s > -9999.0f) {
+            int ord = 0;
+            if (s >= 0.0f) {
+              float sp = s + 0.0f;
+              ord = ucl::Reinterpret<float, int>(sp);
+            } else {
+              float sn = -s;
+              ord = -ucl::Reinterpret<float, int>(sn);
+            }
+            if (ord > thresh_ord) {
+              smem_buf[wr] = b;
+              wr += 1;
+            } else if (ord == thresh_ord && eq_left > 0) {
+              smem_buf[wr] = b;
+              wr += 1;
+              eq_left -= 1;
+            }
+          }
         }
       }
     }
@@ -713,6 +779,7 @@ MAIN_FUNCTION($0) {
 }
 )";
     absl::StrReplaceAll({{"SMEM_BUF_LEN", absl::StrCat(smem_buf_len)},
+                         {"CACHED_SLICES", absl::StrCat(cached_slices)},
                          {"CACHED_ORDS", absl::StrCat(cached_ords)},
                          {"WG_SIZE", absl::StrCat(wg_size_)},
                          {"WG_RADIX", absl::StrCat(wg_radix)}},
@@ -721,7 +788,7 @@ MAIN_FUNCTION($0) {
   }
 
   ::ml_drift::int3 GetGridSize() const override {
-    return ::ml_drift::int3(wg_size_, seq_len_, 1);
+    return ::ml_drift::int3(wg_size_, tile_seq_len_, 1);
   }
 
   std::vector<::ml_drift::int3> GetPossibleKernelWorkGroups(
@@ -731,7 +798,7 @@ MAIN_FUNCTION($0) {
   }
 
  private:
-  int seq_len_;
+  int tile_seq_len_;
   int wg_size_;
 };
 
@@ -741,7 +808,7 @@ absl::Status BuildQsaIndexerUpdateGpuGraph(
     const std::vector<uint32_t>& input_ids,
     const std::vector<uint32_t>& output_ids,
     const QsaIndexerUpdateAttributes& attr,
-    ::ml_drift::GpuModelBuilder* model_builder) {
+    ::ml_drift::GpuModelBuilder* model_builder, uint64_t max_scores_tmp_bytes) {
   if (input_ids.size() != 7 || output_ids.size() != 3) {
     return absl::InvalidArgumentError(
         "odml.qsa_indexer_update expects 7 GPU inputs and 3 outputs.");
@@ -824,33 +891,94 @@ absl::Status BuildQsaIndexerUpdateGpuGraph(
       {new_ring_k, new_block_k_pool}, std::move(update_op),
       "qsa_ring_and_pool_update");
 
-  ::ml_drift::TensorDescriptor scores_desc =
-      ::ml_drift::CreateBhwcTensorDescriptor(
-          ::ml_drift::DataType::kFloat32,
-          ::ml_drift::TensorStorageType::kBuffer,
-          ::ml_drift::BHWC(1, seq_len, max_blocks, 4));
-  TensorHandle scores_tmp = model_builder->AddTensor(scores_desc);
-  auto score_op = std::make_unique<QsaScoreOp>(
-      seq_len, index_n_heads, idx_dim, max_blocks, attr.compress_ratio,
-      attr.block_topk, attr.scale, bool_mask);
-  score_op->AddSrcTensor("q_idx", q_idx.tensor_desc);
-  score_op->AddSrcTensor("block_k_pool", new_block_k_pool.tensor_desc);
-  score_op->AddSrcTensor("start_pos", start_pos.tensor_desc);
-  score_op->AddSrcTensor("mask", mask.tensor_desc);
-  score_op->AddDstTensor("scores_tmp", scores_tmp.tensor_desc);
-  model_builder->AddGpuOperation({q_idx, new_block_k_pool, start_pos, mask},
-                                 {scores_tmp}, std::move(score_op),
-                                 "qsa_score");
+  // Pack 4 consecutive block scores into each `float4` of `scores_tmp` and
+  // tile `seq_len` so `scores_tmp` stays within a 64 MiB budget (and well
+  // below D3D12's 2 GiB single-buffer cap and WebGPU's 128 MiB minimum
+  // maxStorageBufferBindingSize even at 1M context, where `max_blocks =
+  // 262,144` previously required a 4 GiB intermediate buffer).
+  const int score_slices = (max_blocks + 3) / 4;
+  uint64_t scores_budget =
+      max_scores_tmp_bytes > 0 ? max_scores_tmp_bytes : (uint64_t{64} << 20);
+  const uint64_t max_buf = model_builder->gpu_info().GetMaxBufferSize();
+  if (max_buf > 0) {
+    scores_budget = std::min(scores_budget, max_buf / 2);
+  }
+  const uint64_t row_bytes = static_cast<uint64_t>(score_slices) * 16ULL;
+  const int tile_seq_len = std::min(
+      seq_len,
+      std::max(1, static_cast<int>(scores_budget /
+                                   std::max<uint64_t>(row_bytes, 1ULL))));
 
-  auto topk_op = std::make_unique<QsaSelectTopkOp>(
-      model_builder->gpu_info(), seq_len, max_blocks, attr.compress_ratio,
-      attr.block_topk);
-  topk_op->AddSrcTensor("scores_tmp", scores_tmp.tensor_desc);
-  topk_op->AddSrcTensor("start_pos", start_pos.tensor_desc);
-  topk_op->AddDstTensor("topk", topk_out.tensor_desc);
-  model_builder->AddGpuOperation({scores_tmp, start_pos}, {topk_out},
-                                 std::move(topk_op), "qsa_select_topk");
-  return absl::OkStatus();
+  if (tile_seq_len >= seq_len) {
+    ::ml_drift::TensorDescriptor scores_desc =
+        ::ml_drift::CreateBhwcTensorDescriptor(
+            ::ml_drift::DataType::kFloat32,
+            ::ml_drift::TensorStorageType::kBuffer,
+            ::ml_drift::BHWC(1, seq_len, score_slices, 4));
+    TensorHandle scores_tmp = model_builder->AddTensor(scores_desc);
+    auto score_op = std::make_unique<QsaScoreOp>(
+        seq_len, /*q_offset=*/0, seq_len, index_n_heads, idx_dim, max_blocks,
+        attr.compress_ratio, attr.block_topk, attr.scale, bool_mask);
+    score_op->AddSrcTensor("q_idx", q_idx.tensor_desc);
+    score_op->AddSrcTensor("block_k_pool", new_block_k_pool.tensor_desc);
+    score_op->AddSrcTensor("start_pos", start_pos.tensor_desc);
+    score_op->AddSrcTensor("mask", mask.tensor_desc);
+    score_op->AddDstTensor("scores_tmp", scores_tmp.tensor_desc);
+    model_builder->AddGpuOperation({q_idx, new_block_k_pool, start_pos, mask},
+                                   {scores_tmp}, std::move(score_op),
+                                   "qsa_score");
+
+    auto topk_op = std::make_unique<QsaSelectTopkOp>(
+        model_builder->gpu_info(), seq_len, seq_len, max_blocks,
+        attr.compress_ratio, attr.block_topk);
+    topk_op->AddSrcTensor("scores_tmp", scores_tmp.tensor_desc);
+    topk_op->AddSrcTensor("start_pos", start_pos.tensor_desc);
+    topk_op->AddDstTensor("topk", topk_out.tensor_desc);
+    model_builder->AddGpuOperation({scores_tmp, start_pos}, {topk_out},
+                                   std::move(topk_op), "qsa_select_topk");
+    return absl::OkStatus();
+  }
+
+  const ::ml_drift::BHWC topk_shape = topk_out.tensor_desc.GetBHWCShape();
+  std::vector<TensorHandle> tile_topks;
+  tile_topks.reserve((seq_len + tile_seq_len - 1) / tile_seq_len);
+  for (int q_offset = 0; q_offset < seq_len; q_offset += tile_seq_len) {
+    const int cur_tile_len = std::min(tile_seq_len, seq_len - q_offset);
+    ::ml_drift::TensorDescriptor scores_desc =
+        ::ml_drift::CreateBhwcTensorDescriptor(
+            ::ml_drift::DataType::kFloat32,
+            ::ml_drift::TensorStorageType::kBuffer,
+            ::ml_drift::BHWC(1, cur_tile_len, score_slices, 4));
+    TensorHandle scores_tmp = model_builder->AddTensor(scores_desc);
+    auto score_op = std::make_unique<QsaScoreOp>(
+        seq_len, q_offset, cur_tile_len, index_n_heads, idx_dim, max_blocks,
+        attr.compress_ratio, attr.block_topk, attr.scale, bool_mask);
+    score_op->AddSrcTensor("q_idx", q_idx.tensor_desc);
+    score_op->AddSrcTensor("block_k_pool", new_block_k_pool.tensor_desc);
+    score_op->AddSrcTensor("start_pos", start_pos.tensor_desc);
+    score_op->AddSrcTensor("mask", mask.tensor_desc);
+    score_op->AddDstTensor("scores_tmp", scores_tmp.tensor_desc);
+    model_builder->AddGpuOperation({q_idx, new_block_k_pool, start_pos, mask},
+                                   {scores_tmp}, std::move(score_op),
+                                   "qsa_score");
+
+    ::ml_drift::TensorDescriptor tile_topk_desc;
+    topk_out.tensor_desc.CopyWithoutData(&tile_topk_desc);
+    tile_topk_desc.SetBHWCShape(::ml_drift::BHWC(topk_shape.b, topk_shape.h,
+                                                 cur_tile_len, topk_shape.c));
+    TensorHandle tile_topk = model_builder->AddTensor(tile_topk_desc);
+    auto topk_op = std::make_unique<QsaSelectTopkOp>(
+        model_builder->gpu_info(), seq_len, cur_tile_len, max_blocks,
+        attr.compress_ratio, attr.block_topk);
+    topk_op->AddSrcTensor("scores_tmp", scores_tmp.tensor_desc);
+    topk_op->AddSrcTensor("start_pos", start_pos.tensor_desc);
+    topk_op->AddDstTensor("topk", tile_topk.tensor_desc);
+    model_builder->AddGpuOperation({scores_tmp, start_pos}, {tile_topk},
+                                   std::move(topk_op), "qsa_select_topk");
+    tile_topks.push_back(tile_topk);
+  }
+  return model_builder->UpdateOutputTensor(
+      model_builder->Concat(tile_topks, ::ml_drift::Axis::kWidth), topk_out.id);
 }
 
 absl::Status CreateQsaIndexerUpdateFromNode(

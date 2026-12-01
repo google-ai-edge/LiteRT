@@ -30,7 +30,8 @@ absl::Status BuildQsaIndexerUpdateGpuGraph(
     const std::vector<uint32_t>& input_ids,
     const std::vector<uint32_t>& output_ids,
     const QsaIndexerUpdateAttributes& attr,
-    ::ml_drift::GpuModelBuilder* model_builder);
+    ::ml_drift::GpuModelBuilder* model_builder,
+    uint64_t max_scores_tmp_bytes = uint64_t{64} << 20);
 
 absl::Status CreateQsaIndexerUpdateFromNode(
     const std::vector<::ml_drift::Value*>& inputs,

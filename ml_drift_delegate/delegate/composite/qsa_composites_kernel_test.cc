@@ -324,6 +324,95 @@ TEST(QsaCompositesCodegenTest,
       {topk.id, new_ring.id, new_pool.id}, attr, &builder)));
 }
 
+TEST(QsaCompositesCodegenTest,
+     OneMillionContextScoresTmpFitsD3D12AndWebGpuLimits) {
+  // 1M context (`max_blocks = 262,144`, `seq_len = 1024`): previously
+  // `scores_tmp` was `BHWC(1, 1024, 262144, 4)` float32 = 4 GiB, exceeding
+  // D3D12's 2 GiB single-buffer cap. Packing 4 blocks per `float4` and tiling
+  // `seq_len` must keep every intermediate tensor <= 64 MiB across all 5 GPU
+  // APIs.
+  constexpr int kSeqLen = 1024;
+  constexpr int kMaxBlocks = 262144;
+  constexpr int kCacheLen = kMaxBlocks * 4;
+  constexpr int kBlockTopk = 512;
+  constexpr uint64_t kMaxExpectedIntermediateBytes = uint64_t{64} << 20;
+
+  for (::ml_drift::GpuInfo gpu_info : MakeAllFiveGpuApiInfos()) {
+    if (gpu_info.IsApiWebGpu()) {
+      gpu_info.webgpu_info.max_buffer_size = uint64_t{2} << 30;
+      gpu_info.webgpu_info.max_storage_buffer_binding_size = uint64_t{2} << 30;
+    }
+    ::ml_drift::GpuModelBuilder builder(gpu_info, /*hints=*/{},
+                                        ::ml_drift::CalculationsPrecision::kF16,
+                                        ::ml_drift::TensorStorageType::kBuffer);
+    auto q_idx = builder.AddTensor(::ml_drift::BHWC(1, kSeqLen, 4, 128),
+                                   ::ml_drift::DataType::kFloat16);
+    auto k_idx_new = builder.AddTensor(::ml_drift::BHWC(1, 1, kSeqLen, 128),
+                                       ::ml_drift::DataType::kFloat16);
+    auto k_norm_w = builder.AddTensor(::ml_drift::BHWC(128, 1, 1, 1),
+                                      ::ml_drift::DataType::kFloat16);
+    auto b_cos = builder.AddTensor(::ml_drift::BHWC(1, 1, kMaxBlocks, 64),
+                                   ::ml_drift::DataType::kFloat16);
+    auto b_sin = builder.AddTensor(::ml_drift::BHWC(1, 1, kMaxBlocks, 64),
+                                   ::ml_drift::DataType::kFloat16);
+    auto start_pos = builder.AddTensor(::ml_drift::BHWC(1, 1, 1, 1),
+                                       ::ml_drift::DataType::kInt32);
+    auto mask = builder.AddTensor(::ml_drift::BHWC(1, 1, kSeqLen, kCacheLen),
+                                  ::ml_drift::DataType::kBool);
+    auto topk = builder.AddTensor(::ml_drift::BHWC(1, 1, kSeqLen, kBlockTopk),
+                                  ::ml_drift::DataType::kInt32);
+    ::ml_drift::TensorDescriptor ring_desc(
+        ::ml_drift::DataType::kFloat16, ::ml_drift::TensorStorageType::kBuffer,
+        ::ml_drift::Layout::kBHWC);
+    ring_desc.SetBHWCShape(::ml_drift::BHWC(1, 1, 4, 128));
+    auto new_ring = builder.AddTensor(ring_desc);
+    ::ml_drift::TensorDescriptor pool_desc(
+        ::ml_drift::DataType::kFloat16, ::ml_drift::TensorStorageType::kBuffer,
+        ::ml_drift::Layout::kBHWC);
+    pool_desc.SetBHWCShape(::ml_drift::BHWC(1, 1, kMaxBlocks, 128));
+    auto new_pool = builder.AddTensor(pool_desc);
+
+    QsaIndexerUpdateAttributes attr{
+        .compress_ratio = 4,
+        .block_topk = kBlockTopk,
+        .rms_norm_eps = 1e-6f,
+        .scale = 0.088388f,
+    };
+    ASSERT_TRUE(BuildQsaIndexerUpdateGpuGraph(
+                    {q_idx.id, k_idx_new.id, k_norm_w.id, b_cos.id, b_sin.id,
+                     start_pos.id, mask.id},
+                    {topk.id, new_ring.id, new_pool.id}, attr, &builder)
+                    .ok());
+
+    ::ml_drift::GpuModel gpu_model;
+    const absl::Status status = builder.GetGpuModel(
+        std::vector<std::pair<uint32_t, uint32_t>>{{q_idx.id, 0},
+                                                   {k_idx_new.id, 1},
+                                                   {k_norm_w.id, 2},
+                                                   {b_cos.id, 3},
+                                                   {b_sin.id, 4},
+                                                   {start_pos.id, 5},
+                                                   {mask.id, 6}},
+        std::vector<std::pair<uint32_t, uint32_t>>{
+            {topk.id, 0}, {new_ring.id, 1}, {new_pool.id, 2}},
+        &gpu_model);
+    ASSERT_TRUE(status.ok()) << status;
+
+    int qsa_score_nodes = 0;
+    for (const auto& node : gpu_model.nodes) {
+      if (node.name == "qsa_score") {
+        ++qsa_score_nodes;
+        ASSERT_EQ(node.outputs.size(), 1);
+        const uint64_t bytes =
+            gpu_model.tensors.at(node.outputs[0]).GetMemorySizeInBytes();
+        EXPECT_LE(bytes, kMaxExpectedIntermediateBytes)
+            << "scores_tmp exceeded 64 MiB: " << bytes;
+      }
+    }
+    EXPECT_EQ(qsa_score_nodes, 16);
+  }
+}
+
 class QsaCompositesKernelTest : public ::testing::Test {
  public:
   void SetUp() override {
@@ -1724,6 +1813,169 @@ TEST_F(QsaCompositesKernelTest,
       /*selected_blocks=*/{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11},
       /*visible_tokens=*/51, /*scale_k=*/0.015f, /*scale_v=*/0.03f,
       /*query_start=*/8, /*expect_match=*/false);
+}
+
+TEST_F(QsaCompositesKernelTest,
+       IndexerUpdateTiledPrefillAndNonMultipleOf4BlocksMatchesSingleTile) {
+  // Exercises both non-multiple-of-4 `max_blocks = 13` (`score_slices = 4`,
+  // trailing padding lanes in packed `scores_tmp`) and multi-tile `seq_len`
+  // (`S = 6`, forced into 3 tiles of 2 via `max_buffer_size` cap + `Concat`).
+  const int S = 6, H_idx = 4, D_idx = 16, R = 4, max_blocks = 13;
+  const int cache_len = max_blocks * R;
+  const int rotary_dim = 8, block_topk = 3;
+  const int H_q = 4, H_kv = 2, D = 16;
+  const float idx_scale = 1.0f / std::sqrt(static_cast<float>(D_idx));
+  const float attn_scale = 1.0f / std::sqrt(static_cast<float>(D));
+  const auto storage = ::ml_drift::TensorStorageType::kBuffer;
+
+  auto run_model = [&](bool force_tiling) -> std::vector<float> {
+    ::ml_drift::GpuModelBuilder builder(exec_env->GetGpuInfo(), /*hints=*/{},
+                                        ::ml_drift::CalculationsPrecision::kF32,
+                                        storage);
+    auto q_idx = builder.AddTensor(::ml_drift::BHWC(1, S, H_idx, D_idx),
+                                   ::ml_drift::DataType::kFloat32);
+    auto k_idx_new = builder.AddTensor(::ml_drift::BHWC(1, 1, S, D_idx),
+                                       ::ml_drift::DataType::kFloat32);
+    auto ring_init = builder.AddTensor(::ml_drift::BHWC(1, 1, R, D_idx),
+                                       ::ml_drift::DataType::kFloat32);
+    auto pool_init =
+        builder.AddTensor(::ml_drift::BHWC(1, 1, max_blocks, D_idx),
+                          ::ml_drift::DataType::kFloat32);
+    auto ring_k = builder.AddTensor(::ml_drift::BHWC(1, 1, R, D_idx),
+                                    ::ml_drift::DataType::kFloat32);
+    auto block_k_pool =
+        builder.AddTensor(::ml_drift::BHWC(1, 1, max_blocks, D_idx),
+                          ::ml_drift::DataType::kFloat32);
+    builder.Copy(ring_init, ring_k);
+    builder.Copy(pool_init, block_k_pool);
+    auto k_norm_w = builder.AddTensor(::ml_drift::BHWC(D_idx, 1, 1, 1),
+                                      ::ml_drift::DataType::kFloat32);
+    auto b_cos =
+        builder.AddTensor(::ml_drift::BHWC(1, 1, max_blocks, rotary_dim),
+                          ::ml_drift::DataType::kFloat32);
+    auto b_sin =
+        builder.AddTensor(::ml_drift::BHWC(1, 1, max_blocks, rotary_dim),
+                          ::ml_drift::DataType::kFloat32);
+    ::ml_drift::Tensor<::ml_drift::StrongShape<::ml_drift::Layout::kBHWC>,
+                       ::ml_drift::DataType::kInt32>
+        start_pos_cpu;
+    start_pos_cpu.shape = ::ml_drift::BHWC(1, 1, 1, 1);
+    start_pos_cpu.data = {40};
+    ::ml_drift::TensorDescriptor start_pos_desc(
+        ::ml_drift::DataType::kInt32, storage, ::ml_drift::Layout::kBHWC);
+    start_pos_desc.UploadData(start_pos_cpu);
+    auto start_pos = builder.AddConstantTensor(std::move(start_pos_desc));
+    auto mask = builder.AddTensor(::ml_drift::BHWC(1, 1, S, cache_len),
+                                  ::ml_drift::DataType::kFloat32);
+    auto topk = builder.AddTensor(::ml_drift::BHWC(1, 1, S, block_topk),
+                                  ::ml_drift::DataType::kInt32);
+    auto q_main = builder.AddTensor(::ml_drift::BHWC(1, H_q, S, D),
+                                    ::ml_drift::DataType::kFloat32);
+    auto kc = builder.AddTensor(::ml_drift::BHWC(1, H_kv, cache_len, D),
+                                ::ml_drift::DataType::kFloat32);
+    auto vc = builder.AddTensor(::ml_drift::BHWC(1, H_kv, D, cache_len),
+                                ::ml_drift::DataType::kFloat32);
+    auto attn_out = builder.AddTensor(::ml_drift::BHWC(1, S, H_q, D),
+                                      ::ml_drift::DataType::kFloat32);
+
+    QsaIndexerUpdateAttributes idx_attr{
+        .compress_ratio = R,
+        .block_topk = block_topk,
+        .rms_norm_eps = 1e-6f,
+        .scale = idx_scale,
+    };
+    // `score_slices = 4` -> `row_bytes = 64`; budget `128` -> `tile_seq_len =
+    // 2` (3 tiles for `S = 6`).
+    const uint64_t scores_budget = force_tiling ? 128 : (uint64_t{64} << 20);
+    EXPECT_TRUE(BuildQsaIndexerUpdateGpuGraph(
+                    {q_idx.id, k_idx_new.id, k_norm_w.id, b_cos.id, b_sin.id,
+                     start_pos.id, mask.id},
+                    {topk.id, ring_k.id, block_k_pool.id}, idx_attr, &builder,
+                    scores_budget)
+                    .ok());
+
+    SparseSdpaTransposedAttributes sdpa_attr{
+        .compress_ratio = R,
+        .block_topk = block_topk,
+        .scale = attn_scale,
+        .k_ts_idx = 2,
+        .v_ts_idx = 3,
+        .from_cache_update = false,
+    };
+    EXPECT_TRUE(BuildSparseSdpaTransposedGpuGraph(
+                    {q_main.id, kc.id, vc.id, topk.id, mask.id}, {attn_out.id},
+                    sdpa_attr, &builder)
+                    .ok());
+
+    ::ml_drift::GpuModel gpu_model;
+    EXPECT_TRUE(
+        builder
+            .GetGpuModel(
+                std::vector<std::pair<uint32_t, uint32_t>>{{q_idx.id, 0},
+                                                           {k_idx_new.id, 1},
+                                                           {ring_init.id, 2},
+                                                           {pool_init.id, 3},
+                                                           {k_norm_w.id, 4},
+                                                           {b_cos.id, 5},
+                                                           {b_sin.id, 6},
+                                                           {mask.id, 7},
+                                                           {q_main.id, 8},
+                                                           {kc.id, 9},
+                                                           {vc.id, 10}},
+                std::vector<std::pair<uint32_t, uint32_t>>{{attn_out.id, 0}},
+                &gpu_model)
+            .ok());
+
+    int score_nodes = 0;
+    for (const auto& node : gpu_model.nodes) {
+      if (node.name == "qsa_score") ++score_nodes;
+    }
+    EXPECT_EQ(score_nodes, force_tiling ? 3 : 1);
+
+    std::vector<float> mask_data(S * cache_len, -10000.0f);
+    for (int qp = 0; qp < S; ++qp) {
+      for (int t = 0; t <= 40 + qp; ++t) {
+        mask_data[qp * cache_len + t] = 0.0f;
+      }
+    }
+    auto make_tf32 = [](::ml_drift::BHWC shape, std::vector<float> data) {
+      ::ml_drift::TensorFloat32 t;
+      t.shape = shape;
+      t.data = std::move(data);
+      return t;
+    };
+    std::vector<::ml_drift::TensorFloat32> src_cpu = {
+        make_tf32(::ml_drift::BHWC(1, S, H_idx, D_idx),
+                  MakePatternData(S * H_idx * D_idx, 1)),
+        make_tf32(::ml_drift::BHWC(1, 1, S, D_idx),
+                  MakePatternData(S * D_idx, 3)),
+        make_tf32(::ml_drift::BHWC(1, 1, R, D_idx),
+                  MakePatternData(R * D_idx, 5)),
+        make_tf32(::ml_drift::BHWC(1, 1, max_blocks, D_idx),
+                  MakePatternData(max_blocks * D_idx, 7)),
+        make_tf32(::ml_drift::BHWC(D_idx, 1, 1, 1), MakePatternData(D_idx, 9)),
+        make_tf32(::ml_drift::BHWC(1, 1, max_blocks, rotary_dim),
+                  std::vector<float>(max_blocks * rotary_dim, 1.0f)),
+        make_tf32(::ml_drift::BHWC(1, 1, max_blocks, rotary_dim),
+                  std::vector<float>(max_blocks * rotary_dim, 0.0f)),
+        make_tf32(::ml_drift::BHWC(1, 1, S, cache_len), mask_data),
+        make_tf32(::ml_drift::BHWC(1, H_q, S, D),
+                  MakePatternData(H_q * S * D, 13)),
+        make_tf32(::ml_drift::BHWC(1, H_kv, cache_len, D),
+                  MakePatternData(H_kv * cache_len * D, 17)),
+        make_tf32(::ml_drift::BHWC(1, H_kv, D, cache_len),
+                  MakePatternData(H_kv * D * cache_len, 19)),
+    };
+    ::ml_drift::TensorFloat32 out_attn =
+        make_tf32(::ml_drift::BHWC(1, S, H_q, D), {});
+    std::vector<::ml_drift::TensorFloat32*> dst_cpu = {&out_attn};
+    EXPECT_TRUE(exec_env->ExecuteGpuModel(src_cpu, dst_cpu, &gpu_model).ok());
+    return out_attn.data;
+  };
+
+  std::vector<float> single_tile = run_model(/*force_tiling=*/false);
+  std::vector<float> multi_tile = run_model(/*force_tiling=*/true);
+  EXPECT_THAT(multi_tile, Pointwise(FloatNear(1e-5f), single_tile));
 }
 
 }  // namespace
