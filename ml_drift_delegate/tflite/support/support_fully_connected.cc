@@ -28,6 +28,7 @@
 #include "ml_drift_delegate/tflite/support/support_aux.h"
 #include "tflite/c/common.h"
 #include "tflite/core/c/builtin_op_data.h"
+#include "tflite/core/subgraph.h"
 #include "tflite/kernels/kernel_util.h"
 
 using ::tflite::IsConstantTensor;
@@ -179,7 +180,12 @@ bool IsFullyConnectedSupported(
   } else if (weights.quantization.type == kTfLiteBlockwiseQuantizationV2) {
     // N-D blockwise quantization (FULLY_CONNECTED versions 16 and 17): the
     // scales and zero points are separate tensors, e.g. centered int2.
-    if (!IsConstantTensor(&weights)) {
+    const auto* subgraph =
+        static_cast<const ::tflite::Subgraph*>(context->impl_);
+    const bool is_external_weight =
+        subgraph != nullptr &&
+        subgraph->GetExternalTensorBufferIdentifiers().count(weights_id) > 0;
+    if (!IsConstantTensor(&weights) && !is_external_weight) {
       *error = "Expected constant weights for N-D blockwise quantization.";
       return false;
     }

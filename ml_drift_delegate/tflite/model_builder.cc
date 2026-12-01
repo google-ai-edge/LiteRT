@@ -3672,7 +3672,16 @@ class FullyConnectedOperationParser : public TFLiteOperationParser {
                kTfLiteBlockwiseQuantizationV2) {
       // N-D blockwise quantization (FULLY_CONNECTED versions 16 and 17): the
       // scales and zero points are separate tensors, e.g. centered int2.
-      if (!tflite::IsConstantTensor(weights_tensor)) {
+      int weights_tensor_idx = 0;
+      ABSL_RETURN_IF_ERROR(GetTensorId(context, tflite_node, kInputWeightsId,
+                                       &weights_tensor_idx));
+      const auto* subgraph =
+          static_cast<const ::tflite::Subgraph*>(context->impl_);
+      const bool is_external_weight =
+          subgraph != nullptr &&
+          subgraph->GetExternalTensorBufferIdentifiers().count(
+              weights_tensor_idx) > 0;
+      if (!tflite::IsConstantTensor(weights_tensor) && !is_external_weight) {
         return absl::UnimplementedError(
             "Expected constant weights for N-D blockwise quantization.");
       }

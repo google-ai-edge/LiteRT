@@ -385,6 +385,7 @@ cc_library(
     deps = [
         ":support_aux",
         "//ml_drift_delegate/tflite:model_builder_helper",
+        "//tflite:framework",
         "//tflite/c:common",
         "//tflite/core/c:private_common",
         "//tflite/kernels:kernel_util",
