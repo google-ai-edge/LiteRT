@@ -76,7 +76,6 @@ namespace {
 using ::ml_drift::DataType;
 using ::ml_drift::Layout;
 using ::ml_drift::TensorStorageType;
-using ::mldrift::testing_util::TempFileDesc;
 using ::testing::AllOf;
 using ::testing::ElementsAreArray;
 using ::testing::Eq;
