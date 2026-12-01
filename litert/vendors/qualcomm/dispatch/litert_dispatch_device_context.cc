@@ -42,13 +42,42 @@
 #include "litert/cc/litert_macros.h"
 #include "litert/vendors/c/litert_dispatch.h"
 #include "litert/vendors/qualcomm/common.h"
+#include "litert/vendors/qualcomm/core/backends/backend_utils.h"
 #include "litert/vendors/qualcomm/core/backends/qnn_backend.h"
 #include "litert/vendors/qualcomm/core/common.h"
+#include "litert/vendors/qualcomm/core/context_config_builder.h"
 #include "litert/vendors/qualcomm/qnn_manager.h"
 
 using litert::Expected;
 using litert::Unexpected;
 using litert::qnn::QnnManager;
+
+namespace {
+
+::qnn::ContextConfigs BuildDispatchContextConfigs(
+    const ::qnn::Options& options, std::vector<std::string> enable_graphs) {
+  ::qnn::ContextConfigsBuilder builder;
+  if (!enable_graphs.empty()) {
+    builder.Emplace<::qnn::EnableGraphsConfig>(std::move(enable_graphs));
+  }
+  if (options.GetBackendType() != ::qnn::BackendType::kHtpBackend) {
+    return std::move(builder).Build();
+  }
+  if (options.GetGraphPriority() != ::qnn::GraphPriority::kDefault) {
+    builder.Emplace<::qnn::PriorityConfig>(
+        ::qnn::GetGraphPriorityValue(options.GetGraphPriority()));
+  }
+  if (const uint32_t budget_mb = options.GetHtpFileReadMemoryBudgetMB();
+      budget_mb > 0) {
+    builder.Emplace<::qnn::HtpFileReadMemoryBudgetConfig>(budget_mb);
+  }
+  if (options.GetHtpContextInitAcceleration()) {
+    builder.Emplace<::qnn::HtpInitAccelerationConfig>(true);
+  }
+  return std::move(builder).Build();
+}
+
+}  // namespace
 
 Expected<LiteRtDispatchDeviceContextT::Ptr>
 LiteRtDispatchDeviceContextT::Create(
@@ -294,19 +323,11 @@ LiteRtDispatchDeviceContextT::GetOrCreateContext(
                bytecode_ptr, bytecode_size, graphs_to_enable.size(),
                available_graph_count,
                absl::StrJoin(graphs_to_enable, ", ").c_str());
-    std::vector<const char*> graph_names;
-    graph_names.reserve(graphs_to_enable.size() + 1);
-    for (const std::string& name : graphs_to_enable) {
-      graph_names.emplace_back(name.c_str());
-    }
-    graph_names.emplace_back(nullptr);
-    QnnContext_Config_t enable_graphs_config = QNN_CONTEXT_CONFIG_INIT;
-    enable_graphs_config.option = QNN_CONTEXT_CONFIG_ENABLE_GRAPHS;
-    enable_graphs_config.enableGraphs = graph_names.data();
-    std::array<const QnnContext_Config_t*, 2> configs = {&enable_graphs_config,
-                                                         nullptr};
+    const auto context_configs = BuildDispatchContextConfigs(
+        qnn_manager_.GetOptions(), graphs_to_enable);
     if (auto handle = qnn_manager_.CreateContextHandle(
-            qnn_backend_, absl::MakeSpan(configs), bytecode, profile_handle);
+            qnn_backend_,
+            context_configs.NullTerminatedConfigs(), bytecode, profile_handle);
         handle) {
       return registry.RegisterContext(
           std::make_unique<QnnManager::ContextHandle>(std::move(*handle)),
@@ -321,10 +342,13 @@ LiteRtDispatchDeviceContextT::GetOrCreateContext(
 
   LITERT_LOG(LITERT_INFO, "Creating new QNN context for bytecode %p (size %zu)",
              bytecode_ptr, bytecode_size);
-  LITERT_ASSIGN_OR_RETURN(auto handle,
-                          qnn_manager_.CreateContextHandle(
-                              qnn_backend_, QnnManager::DefaultContextConfigs(),
-                              bytecode, profile_handle));
+  const auto context_configs = BuildDispatchContextConfigs(
+      qnn_manager_.GetOptions(), /*enable_graphs=*/{});
+  LITERT_ASSIGN_OR_RETURN(
+      auto handle,
+      qnn_manager_.CreateContextHandle(
+          qnn_backend_,
+          context_configs.NullTerminatedConfigs(), bytecode, profile_handle));
   return registry.RegisterContextWithAllAvailableGraphs(
       std::make_unique<QnnManager::ContextHandle>(std::move(handle)));
 }

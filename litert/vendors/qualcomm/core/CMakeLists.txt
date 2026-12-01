@@ -23,6 +23,17 @@ target_link_libraries(qnn_common
         absl::str_format
 )
 
+# context config builder
+add_library(qnn_context_config_builder STATIC)
+
+target_sources(qnn_context_config_builder PRIVATE context_config_builder.cc)
+
+target_link_libraries(qnn_context_config_builder
+    PUBLIC
+        qnn_common
+        absl::span
+)
+
 # tensor pool
 add_library(qnn_tensor_pool STATIC)
 

@@ -88,6 +88,43 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "context_config_builder",
+    srcs = ["context_config_builder.cc"],
+    hdrs = ["context_config_builder.h"],
+    deps = [
+        ":common",
+        "@com_google_absl//absl/types:span",
+        "@qairt//:qnn_lib_headers",
+    ],
+)
+
+litert_test(
+    name = "context_config_builder_test",
+    srcs = [
+        "context_config_builder_test.cc",
+    ],
+    no_main = True,
+    tags = [
+        "noasan",
+        "nomsan",
+        "nosan",
+        "notsan",
+    ],
+    # This test can be run only on Android and Linux.
+    target_compatible_with = select({
+        "@platforms//os:android": [],
+        "@platforms//os:linux": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    ungrte = True,
+    use_sys_malloc = True,
+    deps = [
+        ":context_config_builder",
+        "@qairt//:qnn_lib_headers",
+    ] + gtest_main_no_heapcheck_deps(),
+)
+
 litert_test(
     name = "common_test",
     srcs = [
