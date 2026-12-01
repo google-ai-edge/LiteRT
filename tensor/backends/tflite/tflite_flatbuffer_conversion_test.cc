@@ -2456,6 +2456,54 @@ TEST(SerializationTest, CanSerializeCustom) {
               ElementsAre(1, 2, 3));
 }
 
+TEST(SerializationTest, CanSerializeMultipleDistinctCustomOps) {
+  const std::string model_path =
+      testing::TempDir() + "/multi_custom_ops.tflite";
+  TensorTf a({.type = Type::kFP32, .shape = {2, 5}});
+  std::vector<TensorTf> mid =
+      Custom({a}, "FirstCustomOp", {1, 2}, {{2, 5}}, {Type::kFP32});
+  std::vector<TensorTf> mid2 =
+      Custom({mid[0]}, "SecondCustomOp", {3, 4, 5}, {{2, 5}}, {Type::kFP32});
+  std::vector<TensorTf> out =
+      Custom({mid2[0]}, "FirstCustomOp", {6, 7}, {{2, 5}}, {Type::kFP32});
+  ASSERT_THAT(Save(out, model_path), IsOk());
+
+  auto model = tflite::FlatBufferModel::BuildFromFile(model_path.c_str());
+  ASSERT_NE(model, nullptr);
+  ASSERT_NE(model->GetModel(), nullptr);
+  ASSERT_NE(model->GetModel()->operator_codes(), nullptr);
+  EXPECT_EQ(model->GetModel()->operator_codes()->size(), 2);
+
+  std::unique_ptr<tflite::Interpreter> interpreter;
+  tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates resolver;
+  ASSERT_EQ(tflite::InterpreterBuilder(*model, resolver)(&interpreter),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->AllocateTensors(), kTfLiteUnresolvedOps);
+
+  ASSERT_EQ(interpreter->nodes_size(), 3);
+  const auto* first = interpreter->node_and_registration(0);
+  const auto* second = interpreter->node_and_registration(1);
+  const auto* third = interpreter->node_and_registration(2);
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  ASSERT_NE(third, nullptr);
+  EXPECT_EQ(first->second.builtin_code, tflite::BuiltinOperator_CUSTOM);
+  EXPECT_THAT(first->second.custom_name, StrEq("FirstCustomOp"));
+  EXPECT_THAT(absl::MakeSpan((const uint8_t*)first->first.custom_initial_data,
+                             first->first.custom_initial_data_size),
+              ElementsAre(1, 2));
+  EXPECT_EQ(second->second.builtin_code, tflite::BuiltinOperator_CUSTOM);
+  EXPECT_THAT(second->second.custom_name, StrEq("SecondCustomOp"));
+  EXPECT_THAT(absl::MakeSpan((const uint8_t*)second->first.custom_initial_data,
+                             second->first.custom_initial_data_size),
+              ElementsAre(3, 4, 5));
+  EXPECT_EQ(third->second.builtin_code, tflite::BuiltinOperator_CUSTOM);
+  EXPECT_THAT(third->second.custom_name, StrEq("FirstCustomOp"));
+  EXPECT_THAT(absl::MakeSpan((const uint8_t*)third->first.custom_initial_data,
+                             third->first.custom_initial_data_size),
+              ElementsAre(6, 7));
+}
+
 TEST(SerializationTest, CanSerializeTile) {
   const std::string model_path = testing::TempDir() + "/tile.tflite";
   TensorTf a({.type = Type::kFP32, .shape = {2, 3}});
