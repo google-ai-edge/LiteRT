@@ -975,6 +975,19 @@ struct DecodeCacheUpdateLayout {
   int32_t depth = 0;
 };
 
+// Whether an odml.cache_update composite writes a ring buffer (the
+// is_ring_buffer attribute): its write slot is the position modulo the ring,
+// and a write of several rows may wrap around the end of the ring.
+bool CompositeIsRingBuffer(const Op& op) {
+  CompositeOptions options;
+  if (options.InitFromOp(op.ctx(), op.Get()) != kLiteRtStatusOk ||
+      !options.attributes_map.has_value()) {
+    return false;
+  }
+  const auto ring = options.attributes_map.value()["is_ring_buffer"];
+  return ring.IsBool() && ring.AsBool();
+}
+
 std::optional<DecodeCacheUpdateLayout> DecodeCacheUpdateMode(const Op& op) {
   if (!NativeKvCacheUpdateEnabled() || op.Inputs().size() != 7 ||
       op.Outputs().size() != 2 || op.Outputs()[0].Uses().empty() ||
@@ -11711,7 +11724,25 @@ class TensorRtGraphBuilder {
   }
 
   Expected<void> LowerCompositeCacheUpdate(const Op& op) {
-    if (const auto ring = PrefillCacheUpdateRingMode(op); ring.has_value()) {
+    std::optional<bool> ring = PrefillCacheUpdateRingMode(op);
+    // An MTP verify pass writes W > 1 rows into a sliding-window ring at the
+    // slot the graph reduced from the position. The native linear write
+    // cannot wrap: CacheWriteOffset clamps a start past S - W, which lands
+    // the rows that belong at the start of the ring in its last slots
+    // instead, and the next decode steps read a corrupted window (replayed
+    // tokens at every 1024th position). Such passes take the ring plugin's
+    // full patch, like a prefill ring update, whose readers are the attention
+    // over the updated ring. One-row decode steps never wrap.
+    if (!ring.has_value()) {
+      const auto layout = DecodeCacheUpdateMode(op);
+      const auto info = in_place_caches_.find(op.Inputs()[4].Get());
+      if (layout.has_value() && layout->rows > 1 &&
+          layout->rows < layout->seq && CompositeIsRingBuffer(op) &&
+          info != in_place_caches_.end() && info->second.op == op.Get()) {
+        ring = true;
+      }
+    }
+    if (ring.has_value()) {
       LITERT_ASSIGN_OR_RETURN(auto* update_k, GetTensor(op.Inputs()[0]));
       LITERT_ASSIGN_OR_RETURN(auto* update_v, GetTensor(op.Inputs()[1]));
       LITERT_ASSIGN_OR_RETURN(auto* params, GetTensor(op.Inputs()[2]));

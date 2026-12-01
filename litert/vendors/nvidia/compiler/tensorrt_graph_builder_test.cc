@@ -4507,7 +4507,11 @@ TEST(TensorRtGraphBuilderTest, SdpaTransposedRowsOfAFewTokens) {
   // reads the caches once for two of them, a last partial chunk as a launch of
   // its own. The result matches an FP32 host reference. The same without a
   // mask: ML Drift's form with the params tensor alone and is_causal, whose
-  // mask the lowering builds from the params (MaskFromSdpaParams).
+  // mask the lowering builds from the params (MaskFromSdpaParams). In a ring
+  // buffer (is_ring_buffer, the sliding-window layers) the rows start two
+  // slots before the end of the ring, so three tokens and more wrap around to
+  // its first slots: the write must wrap too, which the native linear cache
+  // update cannot do.
   constexpr int kKvHeads = 2;
   constexpr int kGroup = 8;
   constexpr int kDepth = 512;
@@ -4518,14 +4522,21 @@ TEST(TensorRtGraphBuilderTest, SdpaTransposedRowsOfAFewTokens) {
   };
   // How often the engine's layer list names one launch (the first case's).
   int names_per_launch = 0;
-  for (const bool from_params : {false, true})
+  // The params tensor's causal mask takes linear positions, not a ring's.
+  const std::pair<bool, bool> forms[] = {
+      {false, false}, {true, false}, {false, true}};
+  for (const auto& [from_params, ring] : forms)
     for (const Case test_case :
          {Case{1, 1}, Case{2, 1}, Case{3, 2}, Case{4, 1}, Case{5, 2}}) {
       const int tokens = test_case.tokens;
-      // The tokens' keys cross a 64-key tile of the tensor-core kernel.
-      const int position = kSeq / 2 + 81;
+      // The tokens' keys cross a 64-key tile of the tensor-core kernel; in a
+      // ring they cross its end.
+      const int position = ring ? kSeq - 2 : kSeq / 2 + 81;
+      // The slot of token t.
+      const auto slot = [&](int t) { return (position + t) % kSeq; };
       SCOPED_TRACE(::testing::Message()
-                   << "tokens=" << tokens << " from_params=" << from_params);
+                   << "tokens=" << tokens << " from_params=" << from_params
+                   << " ring=" << ring);
       uint32_t state = 4711u + tokens;
       const auto next = [&]() -> float {
         state = state * 1664525u + 1013904223u;
@@ -4556,7 +4567,7 @@ TEST(TensorRtGraphBuilderTest, SdpaTransposedRowsOfAFewTokens) {
         for (int t = 0; t < tokens; ++t) {
           for (int d = 0; d < kDepth; ++d) {
             const size_t to =
-                (static_cast<size_t>(h) * kSeq + position + t) * kDepth + d;
+                (static_cast<size_t>(h) * kSeq + slot(t)) * kDepth + d;
             const size_t from =
                 (static_cast<size_t>(h) * tokens + t) * kDepth + d;
             k_ref[to] = Fp16ToFloat(k_update[from]);
@@ -4576,8 +4587,18 @@ TEST(TensorRtGraphBuilderTest, SdpaTransposedRowsOfAFewTokens) {
       std::vector<uint8_t> mask_host(static_cast<size_t>(tokens) * kSeq);
       for (int t = 0; t < tokens; ++t) {
         for (int j = 0; j < kSeq; ++j) {
+          // Token t sees the slots of the positions up to its own: in a
+          // ring, every slot but those of the step's later tokens (the other
+          // slots hold the positions a ring size earlier).
+          bool visible = j <= position + t;
+          if (ring) {
+            visible = true;
+            for (int later = t + 1; later < tokens; ++later) {
+              if (j == slot(later)) visible = false;
+            }
+          }
           mask_host[static_cast<size_t>(t) * kSeq + j] =
-              (j <= position + t && (from_params || j % 7 != 3)) ? 1 : 0;
+              (visible && (from_params || j % 7 != 3)) ? 1 : 0;
         }
       }
       const float fill = -10000.0f;  // the composite's
@@ -4670,7 +4691,7 @@ TEST(TensorRtGraphBuilderTest, SdpaTransposedRowsOfAFewTokens) {
       };
       flexbuffers::Builder attributes;
       const auto map = attributes.StartMap();
-      attributes.Bool("is_ring_buffer", false);
+      attributes.Bool("is_ring_buffer", ring);
       attributes.Int("cache_size", kSeq);
       attributes.Int("head_size", kDepth);
       attributes.EndMap(map);
@@ -4733,8 +4754,13 @@ TEST(TensorRtGraphBuilderTest, SdpaTransposedRowsOfAFewTokens) {
 
       const std::array<int32_t, 4> k_start_host = {0, 0, position, 0};
       const std::array<int32_t, 4> v_start_host = {0, 0, 0, position};
-      const std::array<int32_t, 7> params_host = {
-          position, position + tokens, position + tokens, 0, 0, 0, 0};
+      // A ring step's params as the graph reduces them: the write slot, the
+      // active length clamped to the ring, and the tokens to write.
+      const std::array<int32_t, 7> params_host =
+          ring
+              ? std::array<int32_t, 7>{position, kSeq, kSeq, tokens, 0, 0, 0}
+              : std::array<int32_t, 7>{
+                    position, position + tokens, position + tokens, 0, 0, 0, 0};
       // The value cache buffer holds [B, H, S, D] (the engine's layout), and
       // the composite reads the value update as rows.
       std::vector<std::pair<const void*, size_t>> inputs = {
@@ -4782,6 +4808,22 @@ TEST(TensorRtGraphBuilderTest, SdpaTransposedRowsOfAFewTokens) {
             std::max(max_error, std::abs(Fp16ToFloat(actual[i]) - expected[i]));
       }
       EXPECT_LT(max_error, 0.03f);
+      // The caches hold the step's rows at their slots, the other slots as
+      // they were (a wrapped write that lands elsewhere barely moves the
+      // attention result over 600 slots, so the caches are checked as well).
+      for (int cache = 0; cache < 2; ++cache) {
+        std::vector<uint16_t> cache_actual(cache_elements);
+        ASSERT_EQ(cudaMemcpy(cache_actual.data(), device[cache],
+                             cache_elements * 2, cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        const std::vector<float>& reference = cache == 0 ? k_ref : v_ref;
+        size_t mismatches = 0;
+        for (size_t i = 0; i < cache_elements; ++i) {
+          if (Fp16ToFloat(cache_actual[i]) != reference[i]) ++mismatches;
+        }
+        EXPECT_EQ(mismatches, 0u) << (cache == 0 ? "key" : "value")
+                                  << " cache elements";
+      }
       EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
       EXPECT_EQ(cudaFree(d_out), cudaSuccess);
       for (void* pointer : device) {
