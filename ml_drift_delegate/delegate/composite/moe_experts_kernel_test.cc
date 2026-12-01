@@ -14,14 +14,17 @@
 
 #include "ml_drift_delegate/delegate/composite/moe_experts_kernel.h"
 
+#include <algorithm>
 #include <any>
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "testing/base/public/gmock.h"
 #include "testing/base/public/gunit.h"
+#include "absl/status/status.h"  // from @com_google_absl
 #include "absl/strings/match.h"  // from @com_google_absl
 #include "flatbuffers/buffer.h"  // from @flatbuffers
 #include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
@@ -32,12 +35,15 @@
 #include "ml_drift/common/gpu_model_builder.h"  // from @ml_drift
 #include "ml_drift/common/gpu_model_generated.h"  // from @ml_drift
 #include "ml_drift/common/ir_model.h"  // from @ml_drift
+#include "ml_drift/common/kernel_info.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
 #include "ml_drift/common/precision.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
 #include "ml_drift/common/task/gpu_operation.h"  // from @ml_drift
 #include "ml_drift/common/task/gpu_tensor.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
+#include "ml_drift/common/task/tuning_type.h"  // from @ml_drift
+#include "ml_drift/common/types.h"  // from @ml_drift
 #include "ml_drift/common/util.h"  // from @ml_drift
 #include "ml_drift_delegate/delegate/composite/ir/moe_experts_parser.h"
 #include "ml_drift_delegate/delegate/composite/moe_experts_parser.h"
@@ -76,10 +82,14 @@ void BuildAndVerifyMoeGpuModel(
     const ::ml_drift::GpuInfo& gpu_info,
     ir::MoeExpertsAttributes::Activation activation =
         ir::MoeExpertsAttributes::Activation::kGeluTanh,
-    float gate_softcap = 0.0f, float up_softcap = 0.0f) {
+    float gate_softcap = 0.0f, float up_softcap = 0.0f,
+    ::ml_drift::TensorStorageType default_storage =
+        ::ml_drift::TensorStorageType::kBuffer) {
   ::ml_drift::CreateGpuModelInfo create_info;
   create_info.precision = ::ml_drift::CalculationsPrecision::kF32;
-  ::ml_drift::GpuModelBuilder model_builder(gpu_info, {});
+  ::ml_drift::GpuModelBuilderOptions builder_options;
+  builder_options.storage = default_storage;
+  ::ml_drift::GpuModelBuilder model_builder(gpu_info, builder_options);
 
   auto src =
       model_builder.AddTensor(::ml_drift::BHWC(1, 1, sequence_size, model_dim),
@@ -163,10 +173,11 @@ void BuildAndVerifyMoeGpuModel(
        linear_weight.id, per_expert_scale.id},
       {dst.id}, gpu_model));
 
-  for (auto& gpu_node : gpu_model->nodes) {
+  // `GetGpuModel` already invokes `AssembleCode(gpu_info)` on every node.
+  for (const auto& gpu_node : gpu_model->nodes) {
     ASSERT_NE(gpu_node.gpu_operation, nullptr);
-    EXPECT_OK(gpu_node.gpu_operation->AssembleCode(gpu_info))
-        << "Failed to assemble shader code for node: " << gpu_node.name;
+    EXPECT_FALSE(gpu_node.gpu_operation->code_.empty())
+        << "Empty assembled shader code for node: " << gpu_node.name;
   }
 }
 
@@ -204,6 +215,10 @@ TEST(MoeExpertsKernelTest, DecodeSingleTokenSkipsGatherAndFusesScaleReduction) {
   EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "gather"));
   EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "batched_matmul"));
   EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "moe_scale_with_batch_ids"));
+  EXPECT_FALSE(
+      HasNodeWithSubstring(gpu_model, "moe_scale_with_batch_ids_from_packed"));
+  EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "init_inverse_experts_remap"));
+  EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "build_inverse_experts_remap"));
 }
 
 TEST(MoeExpertsKernelTest,
@@ -221,6 +236,8 @@ TEST(MoeExpertsKernelTest,
   EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "gather"));
   EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "batched_matmul"));
   EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "moe_scale_with_batch_ids"));
+  EXPECT_FALSE(
+      HasNodeWithSubstring(gpu_model, "moe_scale_with_batch_ids_from_packed"));
 }
 
 TEST(MoeExpertsKernelTest,
@@ -236,9 +253,53 @@ TEST(MoeExpertsKernelTest,
       gpu_info);
 
   EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "experts_remap"));
+  EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "experts_remap_from"));
+  EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "transpose"));
   EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "gather"));
   EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "batched_matmul"));
-  EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "moe_scale_with_batch_ids"));
+  EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "init_inverse_experts_remap"));
+  EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "build_inverse_experts_remap"));
+  EXPECT_TRUE(
+      HasNodeWithSubstring(gpu_model, "moe_scale_with_batch_ids_from_packed"));
+
+  int build_idx = -1;
+  int combine_idx = -1;
+  for (int i = 0; i < static_cast<int>(gpu_model.nodes.size()); ++i) {
+    const ::ml_drift::GpuNode& node = gpu_model.nodes[i];
+    if (absl::StrContains(node.name, "build_inverse_experts_remap")) {
+      build_idx = i;
+      ASSERT_EQ(node.inputs.size(), 2);
+      ASSERT_EQ(node.outputs.size(), 1);
+      EXPECT_TRUE(absl::StrContains(node.gpu_operation->code_, "total_valid"));
+      EXPECT_TRUE(absl::StrContains(node.gpu_operation->code_, "dst_idx"));
+    } else if (absl::StrContains(node.name,
+                                 "moe_scale_with_batch_ids_from_packed")) {
+      combine_idx = i;
+      ASSERT_EQ(node.inputs.size(), 7);
+      EXPECT_TRUE(absl::StrContains(node.gpu_operation->code_, "total_valid"));
+      EXPECT_TRUE(absl::StrContains(node.gpu_operation->code_, "inv_idx < 0"));
+      EXPECT_TRUE(
+          absl::StrContains(node.gpu_operation->code_, "packed_idx < 0"));
+      EXPECT_TRUE(
+          absl::StrContains(node.gpu_operation->code_, "coords.x != ae_id"));
+      EXPECT_TRUE(
+          absl::StrContains(node.gpu_operation->code_, "expert_id < 0"));
+    }
+  }
+  ASSERT_GE(build_idx, 0);
+  ASSERT_GT(combine_idx, build_idx);
+  const ::ml_drift::ValueId inv_remap_id =
+      gpu_model.nodes[build_idx].outputs[0];
+  EXPECT_EQ(inv_remap_id, gpu_model.nodes[combine_idx].inputs[1]);
+  int inv_remap_writers = 0;
+  for (const auto& node : gpu_model.nodes) {
+    for (::ml_drift::ValueId out_id : node.outputs) {
+      if (out_id == inv_remap_id) {
+        ++inv_remap_writers;
+      }
+    }
+  }
+  EXPECT_EQ(inv_remap_writers, 1);
 }
 
 TEST(MoeExpertsKernelTest,
@@ -247,8 +308,8 @@ TEST(MoeExpertsKernelTest,
   ::ml_drift::GpuModel gpu_model;
 
   // sequence_size = 8, num_active_experts = 2, num_experts = 4 (8 * 2 > 4)
-  // exercises the packed-groups path including `experts_remap_from` (where
-  // `src[0]` has shape [1, 1, 16, 16] and `dst[0]` has shape [1, 2, 8, 16]).
+  // exercises the packed-groups path including custom-grid inverse remap and
+  // packed scale-combine ops.
   BuildAndVerifyMoeGpuModel(
       /*sequence_size=*/8, /*num_experts=*/4, /*num_active_experts=*/2,
       /*model_dim=*/16, /*hidden_dim=*/32,
@@ -273,7 +334,8 @@ TEST(MoeExpertsKernelTest,
                                &restored_model));
   ASSERT_EQ(restored_model.nodes.size(), gpu_model.nodes.size());
 
-  bool saw_remap_from = false;
+  bool saw_inv_remap = false;
+  bool saw_packed_combine = false;
   for (size_t i = 0; i < gpu_model.nodes.size(); ++i) {
     const ::ml_drift::GpuNode& orig_node = gpu_model.nodes[i];
     const ::ml_drift::GpuNode& rest_node = restored_model.nodes[i];
@@ -303,17 +365,298 @@ TEST(MoeExpertsKernelTest,
     bind_and_recalculate(gpu_model, orig_node);
     bind_and_recalculate(restored_model, rest_node);
 
-    EXPECT_EQ(rest_node.gpu_operation->GetWorkGroupsCount(),
-              orig_node.gpu_operation->GetWorkGroupsCount())
+    const ::ml_drift::int3 orig_wg =
+        orig_node.gpu_operation->GetWorkGroupsCount();
+    EXPECT_GT(orig_wg.x, 0) << "Non-positive X work-group count on node " << i
+                            << " (" << orig_node.name << ")";
+    EXPECT_GT(orig_wg.y, 0) << "Non-positive Y work-group count on node " << i
+                            << " (" << orig_node.name << ")";
+    EXPECT_GT(orig_wg.z, 0) << "Non-positive Z work-group count on node " << i
+                            << " (" << orig_node.name << ")";
+    EXPECT_EQ(rest_node.gpu_operation->GetWorkGroupsCount(), orig_wg)
         << "Deserialized work-group count mismatch on node " << i << " ("
         << orig_node.name << ")";
-    if (absl::StrContains(orig_node.name, "experts_remap_from")) {
-      saw_remap_from = true;
+    if (absl::StrContains(orig_node.name, "build_inverse_experts_remap")) {
+      saw_inv_remap = true;
+      EXPECT_EQ(rest_node.gpu_operation->tensor_to_grid_,
+                ::ml_drift::TensorToGrid::kCustom);
+    }
+    if (absl::StrContains(orig_node.name,
+                          "moe_scale_with_batch_ids_from_packed")) {
+      saw_packed_combine = true;
       EXPECT_EQ(rest_node.gpu_operation->tensor_to_grid_,
                 ::ml_drift::TensorToGrid::kCustom);
     }
   }
-  EXPECT_TRUE(saw_remap_from);
+  EXPECT_TRUE(saw_inv_remap);
+  EXPECT_TRUE(saw_packed_combine);
+}
+
+TEST(MoeExpertsKernelTest, PrefillPackedGroupsAssemblesForAppleMetal) {
+  ::ml_drift::GpuInfo gpu_info;
+  ::ml_drift::GetGpuInfoFromDeviceDescription(
+      "Apple M5 Max", ::ml_drift::GpuApi::kMetal, &gpu_info);
+  gpu_info.apple_info.gpu_family = ::ml_drift::AppleInfo::Family::kApple10;
+  gpu_info.metal_info.language_version =
+      ::ml_drift::MetalLanguageVersion::kMetal4_0;
+  gpu_info.metal_info.supports_mpp_cooperative_tensor_inputs = true;
+  gpu_info.metal_info.max_work_group_size_x = 1024;
+  gpu_info.metal_info.max_work_group_size_y = 1024;
+  gpu_info.metal_info.max_work_group_size_z = 1024;
+  gpu_info.metal_info.buffer_max_size = 256 * 1024 * 1024;
+
+  ::ml_drift::GpuModelBuilder model_builder(
+      gpu_info, {}, ::ml_drift::CalculationsPrecision::kF16,
+      ::ml_drift::TensorStorageType::kTexture2D);
+
+  constexpr int kSeq = 64;
+  constexpr int kExperts = 4;
+  constexpr int kActive = 2;
+  constexpr int kModelDim = 64;
+  constexpr int kHiddenDim = 64;
+
+  auto src = model_builder.AddTensor(::ml_drift::BHWC(1, 1, kSeq, kModelDim),
+                                     ::ml_drift::DataType::kFloat16);
+  auto top_weights = model_builder.AddTensor(
+      ::ml_drift::BHWC(1, 1, kSeq, kActive), ::ml_drift::DataType::kFloat16);
+  auto top_indices = model_builder.AddTensor(
+      ::ml_drift::BHWC(1, 1, kSeq, kActive), ::ml_drift::DataType::kInt32);
+  auto add_int4_weights = [&](int out_ch, int in_ch) {
+    ::ml_drift::TensorDescriptor desc(::ml_drift::DataType::kInt4,
+                                      ::ml_drift::TensorStorageType::kBuffer,
+                                      ::ml_drift::Layout::kLinear);
+    desc.SetBHWCShape(::ml_drift::BHWC(out_ch, kExperts, 1, in_ch));
+    return model_builder.AddTensor(desc);
+  };
+  auto gate_w = add_int4_weights(kHiddenDim, kModelDim);
+  auto ff1_w = add_int4_weights(kHiddenDim, kModelDim);
+  auto linear_w = add_int4_weights(kModelDim, kHiddenDim);
+  auto expert_scale = model_builder.AddTensor(
+      ::ml_drift::BHWC(1, 1, 1, kExperts), ::ml_drift::DataType::kFloat16);
+  auto dst = model_builder.AddTensor(::ml_drift::BHWC(1, 1, kSeq, kModelDim),
+                                     ::ml_drift::DataType::kFloat16);
+
+  ir::MoeExpertsAttributes attr;
+  attr.num_experts = kExperts;
+  attr.num_active_experts = kActive;
+  attr.model_dim = kModelDim;
+  attr.hidden_dim = kHiddenDim;
+  attr.weight_type = ir::MoeExpertsAttributes::WeightType::kInt4;
+  attr.activation = ir::MoeExpertsAttributes::Activation::kGeluTanh;
+  attr.ff_gate_scale = MakeMoeScale(kHiddenDim, kExperts, 2);
+  attr.ff1_scale = MakeMoeScale(kHiddenDim, kExperts, 2);
+  attr.linear_scale = MakeMoeScale(kModelDim, kExperts, 2);
+
+  auto make_ir_tensor =
+      [](const ::ml_drift::GpuModelBuilder::TensorHandle& handle) {
+        ::ml_drift::ir::IrTensor tensor(handle.id);
+        tensor.desc = handle.tensor_desc;
+        return tensor;
+      };
+  ::ml_drift::ir::IrTensor t_src = make_ir_tensor(src);
+  ::ml_drift::ir::IrTensor t_top_weights = make_ir_tensor(top_weights);
+  ::ml_drift::ir::IrTensor t_top_indices = make_ir_tensor(top_indices);
+  ::ml_drift::ir::IrTensor t_gate = make_ir_tensor(gate_w);
+  ::ml_drift::ir::IrTensor t_ff1 = make_ir_tensor(ff1_w);
+  ::ml_drift::ir::IrTensor t_linear = make_ir_tensor(linear_w);
+  ::ml_drift::ir::IrTensor t_expert_scale = make_ir_tensor(expert_scale);
+  ::ml_drift::ir::IrTensor t_dst = make_ir_tensor(dst);
+
+  ::ml_drift::ir::IrOp node(0);
+  node.attr = std::move(attr);
+  ::ml_drift::CreateGpuModelInfo create_info;
+  create_info.precision = ::ml_drift::CalculationsPrecision::kF16;
+  ASSERT_OK(
+      CreateMoeExpertsFromIrOp(create_info,
+                               {&t_src, &t_top_weights, &t_top_indices, &t_gate,
+                                &t_ff1, &t_linear, &t_expert_scale},
+                               {&t_dst}, node, &model_builder));
+
+  ::ml_drift::GpuModel gpu_model;
+  ASSERT_OK(model_builder.GetGpuModel(
+      {src.id, top_weights.id, top_indices.id, gate_w.id, ff1_w.id, linear_w.id,
+       expert_scale.id},
+      {dst.id}, &gpu_model));
+
+  int packed_convs = 0;
+  bool saw_build_inv_remap = false;
+  bool saw_fused_reduction = false;
+  ::ml_drift::KernelInfo kernel_info;
+  kernel_info.private_memory_size = 0;
+  kernel_info.max_work_group_size = 1024;
+  for (const auto& gpu_node : gpu_model.nodes) {
+    ASSERT_NE(gpu_node.gpu_operation, nullptr);
+    EXPECT_FALSE(gpu_node.gpu_operation->code_.empty())
+        << "Empty assembled shader code for node: " << gpu_node.name;
+    if (absl::StrContains(gpu_node.name, "conv_packed_groups_uint4")) {
+      ++packed_convs;
+    }
+    if (absl::StrContains(gpu_node.name, "build_inverse_experts_remap")) {
+      saw_build_inv_remap = true;
+      std::vector<::ml_drift::GPUOperation::DispatchInfo> dispatches;
+      gpu_node.gpu_operation->GetPossibleDispatches(
+          ::ml_drift::TuningType::kFast, gpu_info, kernel_info, &dispatches);
+      ASSERT_EQ(dispatches.size(), 1);
+      EXPECT_EQ(dispatches[0].work_group_size, ::ml_drift::int3(32, 1, 1));
+    }
+    if (absl::StrContains(gpu_node.name,
+                          "moe_scale_with_batch_ids_from_packed")) {
+      saw_fused_reduction = true;
+      std::vector<::ml_drift::GPUOperation::DispatchInfo> dispatches;
+      gpu_node.gpu_operation->GetPossibleDispatches(
+          ::ml_drift::TuningType::kFast, gpu_info, kernel_info, &dispatches);
+      ASSERT_EQ(dispatches.size(), 1);
+      EXPECT_EQ(dispatches[0].work_group_size, ::ml_drift::int3(32, 1, 1));
+      ASSERT_FALSE(gpu_node.inputs.empty());
+      const ::ml_drift::TensorDescriptor& packed_in_desc =
+          gpu_model.tensors.at(gpu_node.inputs[0]);
+      EXPECT_EQ(packed_in_desc.GetStorageType(),
+                ::ml_drift::TensorStorageType::kBuffer);
+      EXPECT_TRUE(packed_in_desc.IsCC4Layout());
+      EXPECT_EQ(packed_in_desc.GetBHWCShape(),
+                ::ml_drift::BHWC(1, 1, kSeq * kActive, kModelDim));
+    }
+  }
+  EXPECT_EQ(packed_convs, 3);
+  EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "init_inverse_experts_remap"));
+  EXPECT_TRUE(saw_build_inv_remap);
+  EXPECT_TRUE(saw_fused_reduction);
+  EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "experts_remap_from"));
+  EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "transpose"));
+  EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "reshape"));
+}
+
+TEST(MoeExpertsKernelTest, PrefillPackedGroupsAssemblesForWebGpu) {
+  ::ml_drift::GpuInfo gpu_info;
+  gpu_info.gpu_api = ::ml_drift::GpuApi::kWebGpu;
+  ::ml_drift::GpuModel gpu_model;
+
+  BuildAndVerifyMoeGpuModel(
+      /*sequence_size=*/8, /*num_experts=*/4, /*num_active_experts=*/2,
+      /*model_dim=*/16, /*hidden_dim=*/32,
+      ir::MoeExpertsAttributes::WeightType::kInt4, /*num_blocks=*/2, &gpu_model,
+      gpu_info);
+
+  EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "init_inverse_experts_remap"));
+  EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "build_inverse_experts_remap"));
+  EXPECT_TRUE(
+      HasNodeWithSubstring(gpu_model, "moe_scale_with_batch_ids_from_packed"));
+  EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "experts_remap_from"));
+  EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "transpose"));
+}
+
+::ml_drift::GpuInfo MakeVulkanTestGpuInfo(uint32_t max_storage_buffers = 0) {
+  ::ml_drift::GpuInfo gpu_info;
+  gpu_info.gpu_api = ::ml_drift::GpuApi::kVulkan;
+  gpu_info.vulkan_info.max_compute_work_group_size_x = 256;
+  gpu_info.vulkan_info.max_compute_work_group_size_y = 256;
+  gpu_info.vulkan_info.max_compute_work_group_size_z = 64;
+  gpu_info.vulkan_info.max_compute_work_group_invocations = 256;
+  gpu_info.vulkan_info.max_per_stage_descriptor_storage_buffers =
+      max_storage_buffers;
+  return gpu_info;
+}
+
+TEST(MoeExpertsKernelTest,
+     PrefillPackedGroupsAssemblesForVulkanWithSingleWriterInvRemap) {
+  const ::ml_drift::GpuInfo gpu_info = MakeVulkanTestGpuInfo();
+  ::ml_drift::GpuModel gpu_model;
+
+  BuildAndVerifyMoeGpuModel(
+      /*sequence_size=*/8, /*num_experts=*/4, /*num_active_experts=*/2,
+      /*model_dim=*/16, /*hidden_dim=*/32,
+      ir::MoeExpertsAttributes::WeightType::kFp32, /*num_blocks=*/1, &gpu_model,
+      gpu_info);
+
+  EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "init_inverse_experts_remap"));
+  EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "build_inverse_experts_remap"));
+  EXPECT_TRUE(
+      HasNodeWithSubstring(gpu_model, "moe_scale_with_batch_ids_from_packed"));
+  EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "experts_remap_from"));
+  EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "transpose"));
+}
+
+TEST(MoeExpertsKernelTest,
+     PrefillPackedGroupsFallsBackWhenStorageBufferLimitTooSmall) {
+  const ::ml_drift::GpuInfo gpu_info =
+      MakeVulkanTestGpuInfo(/*max_storage_buffers=*/7);
+  ::ml_drift::GpuModel gpu_model;
+
+  BuildAndVerifyMoeGpuModel(
+      /*sequence_size=*/8, /*num_experts=*/4, /*num_active_experts=*/2,
+      /*model_dim=*/16, /*hidden_dim=*/32,
+      ir::MoeExpertsAttributes::WeightType::kFp32, /*num_blocks=*/1, &gpu_model,
+      gpu_info);
+
+  EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "build_inverse_experts_remap"));
+  EXPECT_FALSE(
+      HasNodeWithSubstring(gpu_model, "moe_scale_with_batch_ids_from_packed"));
+  EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "experts_remap_from"));
+  EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "transpose"));
+  EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "moe_scale_with_batch_ids"));
+}
+
+TEST(MoeExpertsKernelTest,
+     PrefillPackedGroupsSkipsDhwbcc4WhenBufferLimitExceeded) {
+  ::ml_drift::GpuInfo gpu_info;
+  gpu_info.gpu_api = ::ml_drift::GpuApi::kWebGpu;
+  gpu_info.webgpu_info.max_texture_dimension_2d = 8192;
+  // inv_remap is 16 * 4 = 64 bytes (fits), while expert_outputs [1, 1, 16, 16]
+  // fp32 is 1024 bytes (exceeds max_storage_buffer_binding_size = 512).
+  gpu_info.webgpu_info.max_buffer_size = 64 * 1024;
+  gpu_info.webgpu_info.max_storage_buffer_binding_size = 512;
+  ::ml_drift::GpuModel gpu_model;
+
+  BuildAndVerifyMoeGpuModel(
+      /*sequence_size=*/8, /*num_experts=*/4, /*num_active_experts=*/2,
+      /*model_dim=*/16, /*hidden_dim=*/32,
+      ir::MoeExpertsAttributes::WeightType::kFp32, /*num_blocks=*/1, &gpu_model,
+      gpu_info, ir::MoeExpertsAttributes::Activation::kGeluTanh,
+      /*gate_softcap=*/0.0f, /*up_softcap=*/0.0f,
+      ::ml_drift::TensorStorageType::kTexture2D);
+
+  EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "init_inverse_experts_remap"));
+  EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "build_inverse_experts_remap"));
+  EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "to_dhwbcc4"));
+  bool saw_fused_reduction = false;
+  for (const auto& gpu_node : gpu_model.nodes) {
+    if (absl::StrContains(gpu_node.name,
+                          "moe_scale_with_batch_ids_from_packed")) {
+      saw_fused_reduction = true;
+      ASSERT_FALSE(gpu_node.inputs.empty());
+      EXPECT_EQ(gpu_model.tensors.at(gpu_node.inputs[0]).GetStorageType(),
+                ::ml_drift::TensorStorageType::kTexture2D);
+    }
+  }
+  EXPECT_TRUE(saw_fused_reduction);
+}
+
+TEST(MoeExpertsKernelTest,
+     PrefillPackedGroupsFallsBackWhenInvRemapExceedsBufferLimit) {
+  ::ml_drift::GpuInfo gpu_info;
+  gpu_info.gpu_api = ::ml_drift::GpuApi::kWebGpu;
+  gpu_info.webgpu_info.max_texture_dimension_2d = 8192;
+  // expert_params [1, 1, 1, 8] int32 is 32 bytes (fits), while inv_remap
+  // [1, 1, 1, 16] int32 is 64 bytes (exceeds 32 bytes).
+  gpu_info.webgpu_info.max_buffer_size = 64 * 1024;
+  gpu_info.webgpu_info.max_storage_buffer_binding_size = 32;
+  ::ml_drift::GpuModel gpu_model;
+
+  BuildAndVerifyMoeGpuModel(
+      /*sequence_size=*/8, /*num_experts=*/4, /*num_active_experts=*/2,
+      /*model_dim=*/16, /*hidden_dim=*/32,
+      ir::MoeExpertsAttributes::WeightType::kFp32, /*num_blocks=*/1, &gpu_model,
+      gpu_info, ir::MoeExpertsAttributes::Activation::kGeluTanh,
+      /*gate_softcap=*/0.0f, /*up_softcap=*/0.0f,
+      ::ml_drift::TensorStorageType::kTexture2D);
+
+  EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "init_inverse_experts_remap"));
+  EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "build_inverse_experts_remap"));
+  EXPECT_FALSE(
+      HasNodeWithSubstring(gpu_model, "moe_scale_with_batch_ids_from_packed"));
+  EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "experts_remap_from"));
+  EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "transpose"));
+  EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "moe_scale_with_batch_ids"));
 }
 
 TEST(MoeExpertsKernelTest,
@@ -330,6 +673,8 @@ TEST(MoeExpertsKernelTest,
         &gpu_model, gpu_info);
     EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "gather"));
     EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "moe_scale_with_batch_ids"));
+    EXPECT_FALSE(HasNodeWithSubstring(gpu_model,
+                                      "moe_scale_with_batch_ids_from_packed"));
   }
 
   // 2. Int8 blockwise (num_blocks = 2) decode.
@@ -342,6 +687,8 @@ TEST(MoeExpertsKernelTest,
         &gpu_model, gpu_info);
     EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "gather"));
     EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "moe_scale_with_batch_ids"));
+    EXPECT_FALSE(HasNodeWithSubstring(gpu_model,
+                                      "moe_scale_with_batch_ids_from_packed"));
   }
 
   // 3. Int4 blockwise (num_blocks = 2) prefill (packed groups).
@@ -353,7 +700,8 @@ TEST(MoeExpertsKernelTest,
         ir::MoeExpertsAttributes::WeightType::kInt4, /*num_blocks=*/2,
         &gpu_model, gpu_info);
     EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "experts_remap"));
-    EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "moe_scale_with_batch_ids"));
+    EXPECT_TRUE(HasNodeWithSubstring(gpu_model,
+                                     "moe_scale_with_batch_ids_from_packed"));
   }
 
   // 4. Int4 blockwise SwiGLU (activation = silu) decode and prefill.
@@ -364,7 +712,14 @@ TEST(MoeExpertsKernelTest,
         /*model_dim=*/16, /*hidden_dim=*/32,
         ir::MoeExpertsAttributes::WeightType::kInt4, /*num_blocks=*/2,
         &gpu_model, gpu_info, ir::MoeExpertsAttributes::Activation::kSilu);
-    EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "moe_scale_with_batch_ids"));
+    if (seq_len == 1) {
+      EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "moe_scale_with_batch_ids"));
+      EXPECT_FALSE(HasNodeWithSubstring(
+          gpu_model, "moe_scale_with_batch_ids_from_packed"));
+    } else {
+      EXPECT_TRUE(HasNodeWithSubstring(gpu_model,
+                                       "moe_scale_with_batch_ids_from_packed"));
+    }
   }
 }
 
@@ -378,8 +733,228 @@ TEST(MoeExpertsKernelTest, SoftcappedSwiGLUBuildsAndAssemblesGpuModel) {
         ir::MoeExpertsAttributes::WeightType::kInt4, /*num_blocks=*/2,
         &gpu_model, gpu_info, ir::MoeExpertsAttributes::Activation::kSilu,
         /*gate_softcap=*/4.0f, /*up_softcap=*/25.0f);
-    EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "moe_scale_with_batch_ids"));
+    if (seq_len == 1) {
+      EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "moe_scale_with_batch_ids"));
+      EXPECT_FALSE(HasNodeWithSubstring(
+          gpu_model, "moe_scale_with_batch_ids_from_packed"));
+    } else {
+      EXPECT_TRUE(HasNodeWithSubstring(gpu_model,
+                                       "moe_scale_with_batch_ids_from_packed"));
+    }
   }
+}
+
+TEST(MoeExpertsKernelTest, MaybeReshapeEmitsReshapeWhenLayoutDiffers) {
+  const ::ml_drift::GpuInfo gpu_info = MakeTestGpuInfo();
+  ::ml_drift::CreateGpuModelInfo create_info;
+  create_info.precision = ::ml_drift::CalculationsPrecision::kF32;
+  ::ml_drift::GpuModelBuilder model_builder(gpu_info, {});
+
+  constexpr int kSeq = 8;
+  constexpr int kExperts = 4;
+  constexpr int kActive = 2;
+  constexpr int kModelDim = 16;
+  constexpr int kHiddenDim = 32;
+
+  auto src = model_builder.AddTensor(::ml_drift::BHWC(1, 1, kSeq, kModelDim),
+                                     ::ml_drift::DataType::kFloat32);
+  auto top_weights = model_builder.AddTensor(
+      ::ml_drift::BHWC(1, 1, kSeq, kActive), ::ml_drift::DataType::kFloat32);
+  auto top_indices = model_builder.AddTensor(
+      ::ml_drift::BHWC(1, 1, kSeq, kActive), ::ml_drift::DataType::kInt32);
+  auto gate_w = model_builder.AddTensor(
+      ::ml_drift::BHWC(kHiddenDim, kExperts, 1, kModelDim),
+      ::ml_drift::DataType::kFloat32);
+  auto ff1_w = model_builder.AddTensor(
+      ::ml_drift::BHWC(kHiddenDim, kExperts, 1, kModelDim),
+      ::ml_drift::DataType::kFloat32);
+  auto linear_w = model_builder.AddTensor(
+      ::ml_drift::BHWC(kModelDim, kExperts, 1, kHiddenDim),
+      ::ml_drift::DataType::kFloat32);
+  // Provide per_expert_scale with matching BHWC shape [1, 1, 1, kExperts] but
+  // kBHWC layout instead of kHWC; MaybeReshape must not skip Reshape.
+  ::ml_drift::TensorDescriptor scale_desc(
+      ::ml_drift::DataType::kFloat32, ::ml_drift::TensorStorageType::kBuffer,
+      ::ml_drift::Layout::kBHWC);
+  scale_desc.SetBHWCShape(::ml_drift::BHWC(1, 1, 1, kExperts));
+  auto per_expert_scale = model_builder.AddTensor(scale_desc);
+  auto dst = model_builder.AddTensor(::ml_drift::BHWC(1, 1, kSeq, kModelDim),
+                                     ::ml_drift::DataType::kFloat32);
+
+  ir::MoeExpertsAttributes attr;
+  attr.num_experts = kExperts;
+  attr.num_active_experts = kActive;
+  attr.model_dim = kModelDim;
+  attr.hidden_dim = kHiddenDim;
+  attr.weight_type = ir::MoeExpertsAttributes::WeightType::kFp32;
+  attr.activation = ir::MoeExpertsAttributes::Activation::kGeluTanh;
+
+  auto make_ir_tensor =
+      [](const ::ml_drift::GpuModelBuilder::TensorHandle& handle) {
+        ::ml_drift::ir::IrTensor tensor(handle.id);
+        tensor.desc = handle.tensor_desc;
+        return tensor;
+      };
+  ::ml_drift::ir::IrTensor t_src = make_ir_tensor(src);
+  ::ml_drift::ir::IrTensor t_top_weights = make_ir_tensor(top_weights);
+  ::ml_drift::ir::IrTensor t_top_indices = make_ir_tensor(top_indices);
+  ::ml_drift::ir::IrTensor t_gate = make_ir_tensor(gate_w);
+  ::ml_drift::ir::IrTensor t_ff1 = make_ir_tensor(ff1_w);
+  ::ml_drift::ir::IrTensor t_linear = make_ir_tensor(linear_w);
+  ::ml_drift::ir::IrTensor t_expert_scale = make_ir_tensor(per_expert_scale);
+  ::ml_drift::ir::IrTensor t_dst = make_ir_tensor(dst);
+
+  ::ml_drift::ir::IrOp node(0);
+  node.attr = std::move(attr);
+  ASSERT_OK(CreateMoeExpertsFromIrOp(
+      create_info,
+      {&t_src, &t_top_weights, &t_top_indices, &t_gate, &t_ff1, &t_linear,
+       &t_expert_scale},
+      {&t_dst}, node, &model_builder));
+
+  ::ml_drift::GpuModel gpu_model;
+  ASSERT_OK(model_builder.GetGpuModel(
+      {src.id, top_weights.id, top_indices.id, gate_w.id, ff1_w.id, linear_w.id,
+       per_expert_scale.id},
+      {dst.id}, &gpu_model));
+  EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "reshape"));
+}
+
+TEST(MoeExpertsKernelTest, RejectsBatchSizeGreaterThanOne) {
+  const ::ml_drift::GpuInfo gpu_info = MakeTestGpuInfo();
+  ::ml_drift::CreateGpuModelInfo create_info;
+  create_info.precision = ::ml_drift::CalculationsPrecision::kF32;
+  ::ml_drift::GpuModelBuilder model_builder(gpu_info, {});
+
+  auto src = model_builder.AddTensor(::ml_drift::BHWC(2, 1, 8, 16),
+                                     ::ml_drift::DataType::kFloat32);
+  auto top_weights = model_builder.AddTensor(::ml_drift::BHWC(2, 1, 8, 2),
+                                             ::ml_drift::DataType::kFloat32);
+  auto top_indices = model_builder.AddTensor(::ml_drift::BHWC(2, 1, 8, 2),
+                                             ::ml_drift::DataType::kInt32);
+  auto gate_w = model_builder.AddTensor(::ml_drift::BHWC(32, 4, 1, 16),
+                                        ::ml_drift::DataType::kFloat32);
+  auto ff1_w = model_builder.AddTensor(::ml_drift::BHWC(32, 4, 1, 16),
+                                       ::ml_drift::DataType::kFloat32);
+  auto linear_w = model_builder.AddTensor(::ml_drift::BHWC(16, 4, 1, 32),
+                                          ::ml_drift::DataType::kFloat32);
+  auto per_expert_scale = model_builder.AddTensor(
+      ::ml_drift::BHWC(1, 1, 1, 4), ::ml_drift::DataType::kFloat32);
+  auto dst = model_builder.AddTensor(::ml_drift::BHWC(2, 1, 8, 16),
+                                     ::ml_drift::DataType::kFloat32);
+
+  ir::MoeExpertsAttributes attr;
+  attr.num_experts = 4;
+  attr.num_active_experts = 2;
+  attr.model_dim = 16;
+  attr.hidden_dim = 32;
+  attr.weight_type = ir::MoeExpertsAttributes::WeightType::kFp32;
+  attr.activation = ir::MoeExpertsAttributes::Activation::kGeluTanh;
+
+  auto make_ir_tensor =
+      [](const ::ml_drift::GpuModelBuilder::TensorHandle& handle) {
+        ::ml_drift::ir::IrTensor tensor(handle.id);
+        tensor.desc = handle.tensor_desc;
+        return tensor;
+      };
+  ::ml_drift::ir::IrTensor t_src = make_ir_tensor(src);
+  ::ml_drift::ir::IrTensor t_top_weights = make_ir_tensor(top_weights);
+  ::ml_drift::ir::IrTensor t_top_indices = make_ir_tensor(top_indices);
+  ::ml_drift::ir::IrTensor t_gate = make_ir_tensor(gate_w);
+  ::ml_drift::ir::IrTensor t_ff1 = make_ir_tensor(ff1_w);
+  ::ml_drift::ir::IrTensor t_linear = make_ir_tensor(linear_w);
+  ::ml_drift::ir::IrTensor t_expert_scale = make_ir_tensor(per_expert_scale);
+  ::ml_drift::ir::IrTensor t_dst = make_ir_tensor(dst);
+
+  ::ml_drift::ir::IrOp node(0);
+  node.attr = std::move(attr);
+  EXPECT_THAT(
+      CreateMoeExpertsFromIrOp(
+          create_info,
+          {&t_src, &t_top_weights, &t_top_indices, &t_gate, &t_ff1, &t_linear,
+           &t_expert_scale},
+          {&t_dst}, node, &model_builder),
+      ::testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(MoeExpertsKernelTest, RejectsInvalidDimensionsAndDispatchCountOverflow) {
+  auto run_with_dims = [](int sequence_size, int num_experts,
+                          int num_active_experts) {
+    const ::ml_drift::GpuInfo gpu_info = MakeTestGpuInfo();
+    ::ml_drift::CreateGpuModelInfo create_info;
+    create_info.precision = ::ml_drift::CalculationsPrecision::kF32;
+    ::ml_drift::GpuModelBuilder model_builder(gpu_info, {});
+
+    auto src =
+        model_builder.AddTensor(::ml_drift::BHWC(1, 1, sequence_size, 16),
+                                ::ml_drift::DataType::kFloat32);
+    auto top_weights = model_builder.AddTensor(
+        ::ml_drift::BHWC(1, 1, sequence_size, num_active_experts),
+        ::ml_drift::DataType::kFloat32);
+    auto top_indices = model_builder.AddTensor(
+        ::ml_drift::BHWC(1, 1, sequence_size, num_active_experts),
+        ::ml_drift::DataType::kInt32);
+    auto gate_w = model_builder.AddTensor(
+        ::ml_drift::BHWC(32, std::max(1, num_experts), 1, 16),
+        ::ml_drift::DataType::kFloat32);
+    auto ff1_w = model_builder.AddTensor(
+        ::ml_drift::BHWC(32, std::max(1, num_experts), 1, 16),
+        ::ml_drift::DataType::kFloat32);
+    auto linear_w = model_builder.AddTensor(
+        ::ml_drift::BHWC(16, std::max(1, num_experts), 1, 32),
+        ::ml_drift::DataType::kFloat32);
+    auto per_expert_scale = model_builder.AddTensor(
+        ::ml_drift::BHWC(1, 1, 1, std::max(1, num_experts)),
+        ::ml_drift::DataType::kFloat32);
+    auto dst =
+        model_builder.AddTensor(::ml_drift::BHWC(1, 1, sequence_size, 16),
+                                ::ml_drift::DataType::kFloat32);
+
+    ir::MoeExpertsAttributes attr;
+    attr.num_experts = num_experts;
+    attr.num_active_experts = num_active_experts;
+    attr.model_dim = 16;
+    attr.hidden_dim = 32;
+    attr.weight_type = ir::MoeExpertsAttributes::WeightType::kFp32;
+    attr.activation = ir::MoeExpertsAttributes::Activation::kGeluTanh;
+
+    auto make_ir_tensor =
+        [](const ::ml_drift::GpuModelBuilder::TensorHandle& handle) {
+          ::ml_drift::ir::IrTensor tensor(handle.id);
+          tensor.desc = handle.tensor_desc;
+          return tensor;
+        };
+    ::ml_drift::ir::IrTensor t_src = make_ir_tensor(src);
+    ::ml_drift::ir::IrTensor t_top_weights = make_ir_tensor(top_weights);
+    ::ml_drift::ir::IrTensor t_top_indices = make_ir_tensor(top_indices);
+    ::ml_drift::ir::IrTensor t_gate = make_ir_tensor(gate_w);
+    ::ml_drift::ir::IrTensor t_ff1 = make_ir_tensor(ff1_w);
+    ::ml_drift::ir::IrTensor t_linear = make_ir_tensor(linear_w);
+    ::ml_drift::ir::IrTensor t_expert_scale = make_ir_tensor(per_expert_scale);
+    ::ml_drift::ir::IrTensor t_dst = make_ir_tensor(dst);
+
+    ::ml_drift::ir::IrOp node(0);
+    node.attr = std::move(attr);
+    return CreateMoeExpertsFromIrOp(
+        create_info,
+        {&t_src, &t_top_weights, &t_top_indices, &t_gate, &t_ff1, &t_linear,
+         &t_expert_scale},
+        {&t_dst}, node, &model_builder);
+  };
+
+  EXPECT_THAT(run_with_dims(/*sequence_size=*/0, /*num_experts=*/4,
+                            /*num_active_experts=*/2),
+              ::testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(run_with_dims(/*sequence_size=*/8, /*num_experts=*/0,
+                            /*num_active_experts=*/2),
+              ::testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(run_with_dims(/*sequence_size=*/8, /*num_experts=*/4,
+                            /*num_active_experts=*/0),
+              ::testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
+  // 429496729 * 5 = 2147483645 = INT_MAX - 2 (> INT_MAX - 3).
+  EXPECT_THAT(run_with_dims(/*sequence_size=*/429496729, /*num_experts=*/4,
+                            /*num_active_experts=*/5),
+              ::testing::status::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 }  // namespace
