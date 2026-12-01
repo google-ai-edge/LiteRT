@@ -18,6 +18,7 @@
 #include <utility>
 
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/log/absl_check.h"  // from @com_google_absl
 #include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/ir_model.h"  // from @ml_drift
 #include "ml_drift/common/operations.h"  // from @ml_drift
@@ -57,11 +58,24 @@ void ConvertDequantize(
       tensor_map[node.inputs->data[0]];
   const ::ml_drift::ir::IrTensorId output_ir_id =
       tensor_map[node.outputs->data[0]];
+
+  // IsDequantizeSupported only accepts runtime kTfLiteFloat16 when output is
+  // kTfLiteFloat32 and input has no quantization params.
+  if (input_tensor->type == kTfLiteFloat16) {
+    ABSL_QCHECK_EQ(context.tensors[node.outputs->data[0]].type,
+                   kTfLiteFloat32);
+    ABSL_QCHECK_EQ(input_tensor->quantization.type, kTfLiteNoQuantization);
+    ::ml_drift::ir::IrOp* op = ir_model.add_op();
+    op->name = ToString(::ml_drift::OperationType::kCast);
+    ir_model.AddConsumer(input_ir_id, op->id);
+    ir_model.SetProducer(output_ir_id, op->id);
+    return;
+  }
+
   const ::ml_drift::DataType input_dtype =
       ir_model.tensor(input_ir_id)->desc.GetDataType();
   const ::ml_drift::DataType output_dtype =
       ir_model.tensor(output_ir_id)->desc.GetDataType();
-
   ::ml_drift::ir::IrOp* op = ir_model.add_op();
   op->name = ToString(::ml_drift::OperationType::kQuantizeAndDequantize);
 

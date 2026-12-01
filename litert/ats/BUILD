@@ -336,8 +336,6 @@ WEBGPU_BASE_DONT_REGISTER = [
     "MoeExperts",  # ML Drift WebGPU delegate expects tfl.custom "moe" with 4D OHWI weights rather than shlo.composite "odml.moe_experts"
     "scaled_dot_product_attention",
     "Dequantize.*(i8|u8|i4)",  # ML Drift WebGPU does not support per-channel Dequantize, lacks INT4 Buffer2TensorConverter, and does not apply affine dequantization on quantized graph inputs
-    # TODO(b/481055324): Re-enable once IrModel supports runtime FP16 -> FP32 Dequantize without SIGABRT.
-    "Dequantize.*_f16",
 ]
 
 WEBGPU_MACOS_OVERRIDES = [
@@ -1072,8 +1070,6 @@ litert_define_ats(
         "RuntimeBmm.*(i4|i8)",  # GPU odml.runtime_bmm quantized external_weights expects RHS pre-swizzled by odml.cache_update
         "MoeExperts",  # ML Drift GPU delegate expects tfl.custom "moe" with 4D OHWI weights rather than shlo.composite "odml.moe_experts"
         "Dequantize.*(i8|u8|i4)",  # ML Drift OpenCL does not support per-channel Dequantize, lacks INT4 Buffer2TensorConverter, and does not apply affine dequantization on quantized graph inputs
-        # TODO(b/481055324): Re-enable once IrModel supports runtime FP16 -> FP32 Dequantize without SIGABRT.
-        "Dequantize.*_f16",
         # TODO(b/576190160): Investigate GroupNorm numerical mismatch and SIGKILL on Qualcomm S26 (Adreno 840).
         "GroupNorm",
         "hf_all_minilm_l6_v2",
@@ -1347,8 +1343,6 @@ litert_define_ats(
         "MoeExperts",  # ML Drift Metal delegate expects tfl.custom "moe" with 4D OHWI weights rather than shlo.composite "odml.moe_experts"
         "scaled_dot_product_attention",
         "Dequantize.*(i8|u8|i4)",  # ML Drift Metal does not support per-channel Dequantize, lacks INT4 Buffer2TensorConverter, and does not apply affine dequantization on quantized graph inputs
-        # TODO(b/481055324): Re-enable once IrModel supports runtime FP16 -> FP32 Dequantize without SIGABRT.
-        "Dequantize.*_f16",
     ],
     extra_flags = [
         "--data_seed=42",

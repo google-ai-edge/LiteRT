@@ -344,6 +344,144 @@ TEST_P(DimsTest, Supports4dOutput) {
   EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), ElementsAre(0));
 }
 
+TEST_P(DimsTest, RejectsRuntime5dInput) {
+  const TfLiteBuiltinOperator op = GetParam();
+  StubContextBuilder context_builder;
+  const int a =
+      context_builder.AddQuantizedTensor(kTfLiteInt8, {1, 1, 2, 3, 4});
+  const int b = context_builder.AddTensor(kDefaultDtype, {1, 1, 2, 3, 4});
+  context_builder.SetOp(op, /*version=*/1, /*params=*/nullptr,
+                        /*inputs=*/{a}, /*outputs=*/{b});
+  TfLiteContext* context = context_builder.Build();
+  ASSERT_TRUE(context != nullptr);
+  EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+}
+
+TEST_P(DimsTest, RejectsRuntimeNullDims) {
+  const TfLiteBuiltinOperator op = GetParam();
+  StubContextBuilder context_builder;
+  const int a =
+      context_builder.AddQuantizedTensor(kTfLiteInt8, kDefaultInputDims);
+  const int b = context_builder.AddTensor(kDefaultDtype, kDefaultOutputDims);
+  context_builder.SetOp(op, /*version=*/1, /*params=*/nullptr,
+                        /*inputs=*/{a}, /*outputs=*/{b});
+  TfLiteContext* context = context_builder.Build();
+  ASSERT_TRUE(context != nullptr);
+  TfLiteIntArray* saved_dims = context->tensors[a].dims;
+  context->tensors[a].dims = nullptr;
+  EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+  context->tensors[a].dims = saved_dims;
+}
+
+TEST_P(DimsTest, RejectsRuntimeFloat165dInput) {
+  const TfLiteBuiltinOperator op = GetParam();
+  StubContextBuilder context_builder;
+  const int a = context_builder.AddTensor(kTfLiteFloat16, {1, 1, 2, 3, 4});
+  const int b = context_builder.AddTensor(kDefaultDtype, {1, 1, 2, 3, 4});
+  context_builder.SetOp(op, /*version=*/1, /*params=*/nullptr,
+                        /*inputs=*/{a}, /*outputs=*/{b});
+  TfLiteContext* context = context_builder.Build();
+  ASSERT_TRUE(context != nullptr);
+  EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+}
+
+TEST_P(DimsTest, RejectsMismatchedInputOutputShapes) {
+  const TfLiteBuiltinOperator op = GetParam();
+  const std::vector<std::vector<int>> mismatched_output_dims = {
+      {2, 3, 5},        // extent mismatch
+      {2, 3},           // lower rank mismatch
+      {1, 1, 2, 3, 4},  // 5D output vs 3D input
+  };
+  for (const auto& out_dims : mismatched_output_dims) {
+    // Runtime unquantized FLOAT16 -> FLOAT32.
+    {
+      StubContextBuilder context_builder;
+      const int a =
+          context_builder.AddTensor(kTfLiteFloat16, kDefaultInputDims);
+      const int b = context_builder.AddTensor(kTfLiteFloat32, out_dims);
+      context_builder.SetOp(op, /*version=*/1, /*params=*/nullptr,
+                            /*inputs=*/{a}, /*outputs=*/{b});
+      TfLiteContext* context = context_builder.Build();
+      ASSERT_TRUE(context != nullptr);
+      EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+    }
+    // Runtime quantized INT8 -> FLOAT32.
+    {
+      StubContextBuilder context_builder;
+      const int a =
+          context_builder.AddQuantizedTensor(kTfLiteInt8, kDefaultInputDims);
+      const int b = context_builder.AddTensor(kTfLiteFloat32, out_dims);
+      context_builder.SetOp(op, /*version=*/1, /*params=*/nullptr,
+                            /*inputs=*/{a}, /*outputs=*/{b});
+      TfLiteContext* context = context_builder.Build();
+      ASSERT_TRUE(context != nullptr);
+      EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+    }
+    // Constant INT8 -> FLOAT32.
+    {
+      StubContextBuilder context_builder;
+      const int a =
+          context_builder.AddQuantizedTensor(kTfLiteInt8, kDefaultInputDims);
+      context_builder.SetConst(a);
+      const int b = context_builder.AddTensor(kTfLiteFloat32, out_dims);
+      context_builder.SetOp(op, /*version=*/1, /*params=*/nullptr,
+                            /*inputs=*/{a}, /*outputs=*/{b});
+      TfLiteContext* context = context_builder.Build();
+      ASSERT_TRUE(context != nullptr);
+      EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+    }
+  }
+}
+
+TEST_P(DimsTest, RejectsNullOutputDims) {
+  const TfLiteBuiltinOperator op = GetParam();
+  // Runtime quantized input with null output dims.
+  {
+    StubContextBuilder context_builder;
+    const int a =
+        context_builder.AddQuantizedTensor(kTfLiteInt8, kDefaultInputDims);
+    const int b = context_builder.AddTensor(kDefaultDtype, kDefaultOutputDims);
+    context_builder.SetOp(op, /*version=*/1, /*params=*/nullptr,
+                          /*inputs=*/{a}, /*outputs=*/{b});
+    TfLiteContext* context = context_builder.Build();
+    ASSERT_TRUE(context != nullptr);
+    TfLiteIntArray* saved_dims = context->tensors[b].dims;
+    context->tensors[b].dims = nullptr;
+    EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+    context->tensors[b].dims = saved_dims;
+  }
+  // Runtime unquantized FLOAT16 input with null output dims.
+  {
+    StubContextBuilder context_builder;
+    const int a = context_builder.AddTensor(kTfLiteFloat16, kDefaultInputDims);
+    const int b = context_builder.AddTensor(kDefaultDtype, kDefaultOutputDims);
+    context_builder.SetOp(op, /*version=*/1, /*params=*/nullptr,
+                          /*inputs=*/{a}, /*outputs=*/{b});
+    TfLiteContext* context = context_builder.Build();
+    ASSERT_TRUE(context != nullptr);
+    TfLiteIntArray* saved_dims = context->tensors[b].dims;
+    context->tensors[b].dims = nullptr;
+    EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+    context->tensors[b].dims = saved_dims;
+  }
+  // Constant input with null output dims.
+  {
+    StubContextBuilder context_builder;
+    const int a =
+        context_builder.AddQuantizedTensor(kTfLiteInt8, kDefaultInputDims);
+    context_builder.SetConst(a);
+    const int b = context_builder.AddTensor(kDefaultDtype, kDefaultOutputDims);
+    context_builder.SetOp(op, /*version=*/1, /*params=*/nullptr,
+                          /*inputs=*/{a}, /*outputs=*/{b});
+    TfLiteContext* context = context_builder.Build();
+    ASSERT_TRUE(context != nullptr);
+    TfLiteIntArray* saved_dims = context->tensors[b].dims;
+    context->tensors[b].dims = nullptr;
+    EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+    context->tensors[b].dims = saved_dims;
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(
     DequantizeOps, DimsTest,
     ValuesIn<TfLiteBuiltinOperator>({
@@ -447,7 +585,7 @@ TEST_P(QuantizationParamsTest, RejectsRuntimeInputWithEmptyScaleOrZeroPoint) {
 
 TEST_P(QuantizationParamsTest, RejectsUnsupportedRuntimeDtypes) {
   const TfLiteBuiltinOperator op = GetParam();
-  // Unsupported runtime input dtype (FLOAT16).
+  // Unsupported quantized runtime input dtype (FLOAT16).
   {
     StubContextBuilder context_builder;
     const int a =
@@ -610,6 +748,114 @@ TEST_P(QuantizationParamsTest, ValidatesPerChannelConstQuantizationParams) {
     EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
     q->zero_point = saved_zp;
     TfLiteIntArrayFree(bad_zp);
+  }
+}
+
+TEST_P(QuantizationParamsTest,
+       SupportsRuntimeFloat16ToFloat32WithoutQuantizationParams) {
+  const TfLiteBuiltinOperator op = GetParam();
+  const std::vector<std::vector<int>> supported_shapes = {
+      {},
+      {4},
+      {2, 4},
+      {2, 3, 4},
+      {1, 2, 3, 4},
+  };
+  for (const auto& shape : supported_shapes) {
+    StubContextBuilder context_builder;
+    const int a = context_builder.AddTensor(kTfLiteFloat16, shape);
+    const int b = context_builder.AddTensor(kTfLiteFloat32, shape);
+    context_builder.SetOp(op, /*version=*/1, /*params=*/nullptr,
+                          /*inputs=*/{a}, /*outputs=*/{b});
+    TfLiteContext* context = context_builder.Build();
+    ASSERT_TRUE(context != nullptr);
+    EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), ElementsAre(0));
+  }
+}
+
+TEST_P(QuantizationParamsTest,
+       RejectsRuntimeFloat16ToFloat16WithoutQuantizationParams) {
+  const TfLiteBuiltinOperator op = GetParam();
+  StubContextBuilder context_builder;
+  const int a = context_builder.AddTensor(kTfLiteFloat16, kDefaultInputDims);
+  const int b = context_builder.AddTensor(kTfLiteFloat16, kDefaultOutputDims);
+  context_builder.SetOp(op, /*version=*/1, /*params=*/nullptr,
+                        /*inputs=*/{a}, /*outputs=*/{b});
+  TfLiteContext* context = context_builder.Build();
+  ASSERT_TRUE(context != nullptr);
+  EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+}
+
+TEST_P(QuantizationParamsTest, RejectsRuntimeFloat32WithoutQuantizationParams) {
+  const TfLiteBuiltinOperator op = GetParam();
+  StubContextBuilder context_builder;
+  const int a = context_builder.AddTensor(kTfLiteFloat32, kDefaultInputDims);
+  const int b = context_builder.AddTensor(kTfLiteFloat32, kDefaultOutputDims);
+  context_builder.SetOp(op, /*version=*/1, /*params=*/nullptr,
+                        /*inputs=*/{a}, /*outputs=*/{b});
+  TfLiteContext* context = context_builder.Build();
+  ASSERT_TRUE(context != nullptr);
+  EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+}
+
+TEST_P(QuantizationParamsTest, RejectsRuntimeInputWithInvalidScaleOrZeroPoint) {
+  const TfLiteBuiltinOperator op = GetParam();
+  // Null scale with valid zero_point.
+  {
+    StubContextBuilder context_builder;
+    const int a =
+        context_builder.AddQuantizedTensor(kTfLiteInt8, kDefaultInputDims);
+    const int b = context_builder.AddTensor(kDefaultDtype, kDefaultOutputDims);
+    context_builder.SetOp(op, /*version=*/6, /*params=*/nullptr,
+                          /*inputs=*/{a}, /*outputs=*/{b});
+    TfLiteContext* context = context_builder.Build();
+    ASSERT_TRUE(context != nullptr);
+    auto* q = static_cast<TfLiteAffineQuantization*>(
+        context->tensors[a].quantization.params);
+    TfLiteFloatArray* saved_scale = q->scale;
+    q->scale = nullptr;
+    EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+    q->scale = saved_scale;
+  }
+  // Empty zero_point (size 0) with valid scale (size 1).
+  {
+    StubContextBuilder context_builder;
+    const int a =
+        context_builder.AddQuantizedTensor(kTfLiteInt8, kDefaultInputDims);
+    const int b = context_builder.AddTensor(kDefaultDtype, kDefaultOutputDims);
+    context_builder.SetOp(op, /*version=*/6, /*params=*/nullptr,
+                          /*inputs=*/{a}, /*outputs=*/{b});
+    TfLiteContext* context = context_builder.Build();
+    ASSERT_TRUE(context != nullptr);
+    auto* q = static_cast<TfLiteAffineQuantization*>(
+        context->tensors[a].quantization.params);
+    TfLiteIntArray* saved_zp = q->zero_point;
+    TfLiteIntArray* empty_zp = TfLiteIntArrayCreate(0);
+    q->zero_point = empty_zp;
+    EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+    q->zero_point = saved_zp;
+    TfLiteIntArrayFree(empty_zp);
+  }
+  // Multiple zero_points (size 2) with valid scale (size 1).
+  {
+    StubContextBuilder context_builder;
+    const int a =
+        context_builder.AddQuantizedTensor(kTfLiteInt8, kDefaultInputDims);
+    const int b = context_builder.AddTensor(kDefaultDtype, kDefaultOutputDims);
+    context_builder.SetOp(op, /*version=*/6, /*params=*/nullptr,
+                          /*inputs=*/{a}, /*outputs=*/{b});
+    TfLiteContext* context = context_builder.Build();
+    ASSERT_TRUE(context != nullptr);
+    auto* q = static_cast<TfLiteAffineQuantization*>(
+        context->tensors[a].quantization.params);
+    TfLiteIntArray* saved_zp = q->zero_point;
+    TfLiteIntArray* multi_zp = TfLiteIntArrayCreate(2);
+    multi_zp->data[0] = 0;
+    multi_zp->data[1] = 0;
+    q->zero_point = multi_zp;
+    EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+    q->zero_point = saved_zp;
+    TfLiteIntArrayFree(multi_zp);
   }
 }
 

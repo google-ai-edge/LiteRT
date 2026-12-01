@@ -63,11 +63,16 @@ bool IsDequantizeSupported(const TfLiteContext* absl_nonnull context,
     return false;
   }
 
+  const int min_dims = ::tflite::IsConstantTensor(input) ? 2 : 0;
+  if (!CheckTensorDims(*input, min_dims, /*max_dims=*/4, "input", *error)) {
+    return false;
+  }
+  if (!TfLiteIntArrayEqual(input->dims, output->dims)) {
+    *error = "Input and output shapes must match for Dequantize.";
+    return false;
+  }
+
   if (::tflite::IsConstantTensor(input)) {
-    if (!CheckTensorDims(*input, /*min_dims=*/2, /*max_dims=*/4, "input",
-                         *error)) {
-      return false;
-    }
     const absl::flat_hash_set<TfLiteType> supported_input_dtypes = {
         kTfLiteFloat32, kTfLiteFloat16, kTfLiteInt4,
         kTfLiteInt8,    kTfLiteUInt8,   kTfLiteInt32};
@@ -136,6 +141,12 @@ bool IsDequantizeSupported(const TfLiteContext* absl_nonnull context,
     return true;
   }
 
+  // Unquantized runtime FP16 -> FP32 is lowered to kCast in ConvertDequantize.
+  if (input->type == kTfLiteFloat16 && output->type == kTfLiteFloat32 &&
+      input->quantization.type == kTfLiteNoQuantization) {
+    return true;
+  }
+
   if (!CheckTensorDtype(
           *input,
           {kTfLiteInt8, kTfLiteUInt8, kTfLiteInt4, kTfLiteUInt4, kTfLiteInt2},
@@ -156,8 +167,8 @@ bool IsDequantizeSupported(const TfLiteContext* absl_nonnull context,
   if (quantization_data->scale == nullptr ||
       quantization_data->scale->size != 1 ||
       quantization_data->zero_point == nullptr ||
-      quantization_data->zero_point->size < 1) {
-    *error = "Unsupported quantization scale size";
+      quantization_data->zero_point->size != 1) {
+    *error = "Unsupported quantization scale or zero_point size";
     return false;
   }
 
