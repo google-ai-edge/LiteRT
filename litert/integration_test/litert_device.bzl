@@ -81,6 +81,9 @@ def hidden_test_tags():
 #             target = target,
 #         )
 #         mac_files = {
+#             "client_plugin_jar": [
+#                 "//litert/integration_test/google:extra_options_client_plugin_host_deploy.jar",
+#             ],
 #             "mac_bin": [":" + mac_bin_name],
 #         }
 #         mac_exec_args = list(exec_args)
@@ -136,6 +139,9 @@ def hidden_test_tags():
 #             src = ":" + windows_bin_name + "_platform",
 #         )
 #         windows_files = {
+#             "client_plugin_jar": [
+#                 "//litert/integration_test/google:extra_options_client_plugin_host_deploy.jar",
+#             ],
 #             "windows_bin": [":" + windows_bin_name],
 #         }
 #         if libs:
