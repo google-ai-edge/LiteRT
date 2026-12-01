@@ -92,12 +92,14 @@
 #include "litert/core/error_reporter.h"
 #include "litert/core/model/buffer_manager.h"
 #include "litert/core/model/model.h"
+#include "litert/core/model/subgraph_call_graph.h"
 #include "litert/core/util/perfetto_profiling.h"
 #include "tflite/model_builder.h"
 #if !defined(LITERT_DISABLE_NPU)
 #include "litert/cc/internal/litert_dispatch_delegate_vendor_options.h"
 #include "litert/compiler/plugin/compiler_plugin.h"
 #include "litert/core/cache/compilation_cache.h"
+#include "litert/core/model/model_load.h"
 #include "litert/core/model/model_serialize.h"
 #endif  // !defined(LITERT_DISABLE_NPU)
 #include "litert/core/options.h"
@@ -169,13 +171,23 @@ std::optional<std::string> ExtractDirectory(absl::string_view path) {
   return std::string(path.substr(0, last_sep));
 }
 
-// Returns the function names of the dispatch ops in the active subgraphs.
-// Note: `active_subgraph_indices` currently only includes the root subgraphs
-// for the selected signatures (see `InitializeActiveSubgraphs`). Until
-// transitive callee discovery is implemented, any `DISPATCH_OP` inside a
-// child subgraph invoked via control flow ops (e.g., `IF`/`WHILE`/`CALL_ONCE`)
-// will not be collected here and will rely on the vendor dispatch fallback
-// for unreported functions.
+// Whether `subgraph` executes an NPU dispatch op.
+bool HasDispatchOp(const tflite::Subgraph& subgraph) {
+  const auto& nodes_and_registration = subgraph.nodes_and_registration();
+  for (int node_index : subgraph.execution_plan()) {
+    const TfLiteRegistration& reg = nodes_and_registration[node_index].second;
+    if (reg.builtin_code == kTfLiteBuiltinCustom && reg.custom_name &&
+        absl::StrContains(reg.custom_name,
+                          litert::internal::kLiteRtDispatchOpCustomName)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Returns the function names of the dispatch ops in the active subgraphs (see
+// `InitializeActiveSubgraphs`). A `DISPATCH_OP` in any other subgraph relies on
+// the vendor dispatch fallback for unreported functions.
 std::vector<std::string> GetExpectedDispatchFunctionNames(
     const tflite::Interpreter& interp,
     absl::Span<const int> active_subgraph_indices) {
@@ -1120,6 +1132,13 @@ Expected<void> LiteRtCompiledModelT::InitializeModel(
     model_directory_.reset();
   }
 
+  // Recorded before plugins run, for when `fb_model_` is built from the
+  // original FlatBuffer; the other paths record the model they build from.
+  record_call_graph_ = (hw_accelerators & kLiteRtHwAcceleratorNpu) &&
+                       options != nullptr &&
+                       !options->selected_signature_keys.empty();
+  RecordSubgraphCallGraph(model);
+
   // A compiler plugin is applied only if its supported hardware overlaps the
   // requested accelerators (see LiteRtGetCompilerPluginSupportedHardware): NPU
   // for all plugins, and GPU for some (e.g. NVIDIA). A CPU-only request can
@@ -1298,26 +1317,30 @@ LiteRtCompiledModelT::Create(LiteRtEnvironmentT* env, LiteRtModel model,
           dispatch_options.SetAllocBaseSize(compiled_model->fb_model_size_));
     }
 #if !defined(LITERT_DISABLE_NPU)
-    // Only needed when delegating to NPU.
-    LITERT_ASSIGN_OR_RETURN(
-        litert::internal::DispatchDelegateVendorOptions vendor_options,
-        litert::internal::BuildDispatchDelegateVendorOptions(*model));
-    if (!vendor_options.FunctionMappings().empty()) {
-      const char* identifier = nullptr;
-      void* payload = nullptr;
-      void (*payload_deleter)(void*) = nullptr;
-      LITERT_RETURN_IF_ERROR(vendor_options.GetOpaqueOptionsData(
-          &identifier, &payload, &payload_deleter));
-      auto cleaner = absl::MakeCleanup([&] {
-        if (payload_deleter != nullptr && payload != nullptr) {
-          payload_deleter(payload);
-        }
-      });
+    // Only needed when delegating to NPU. Skip when a failed JIT plugin
+    // invalidated `*model` and we fell back to the original FlatBuffer.
+    if (!compiled_model->jit_model_invalidated_) {
       LITERT_ASSIGN_OR_RETURN(
-          litert::OpaqueOptions vendor_node,
-          litert::OpaqueOptions::Create(identifier, payload, payload_deleter));
-      std::move(cleaner).Cancel();
-      LITERT_RETURN_IF_ERROR(scoped_modifier.Append(std::move(vendor_node)));
+          litert::internal::DispatchDelegateVendorOptions vendor_options,
+          litert::internal::BuildDispatchDelegateVendorOptions(*model));
+      if (!vendor_options.FunctionMappings().empty()) {
+        const char* identifier = nullptr;
+        void* payload = nullptr;
+        void (*payload_deleter)(void*) = nullptr;
+        LITERT_RETURN_IF_ERROR(vendor_options.GetOpaqueOptionsData(
+            &identifier, &payload, &payload_deleter));
+        auto cleaner = absl::MakeCleanup([&] {
+          if (payload_deleter != nullptr && payload != nullptr) {
+            payload_deleter(payload);
+          }
+        });
+        LITERT_ASSIGN_OR_RETURN(
+            litert::OpaqueOptions vendor_node,
+            litert::OpaqueOptions::Create(identifier, payload,
+                                          payload_deleter));
+        std::move(cleaner).Cancel();
+        LITERT_RETURN_IF_ERROR(scoped_modifier.Append(std::move(vendor_node)));
+      }
     }
 #endif  // !defined(LITERT_DISABLE_NPU)
     // When only a subset of signatures is selected, tell the dispatch delegate
@@ -1548,6 +1571,8 @@ LiteRtCompiledModelT::Create(LiteRtEnvironmentT* env, LiteRtModel model,
 
 Expected<void> LiteRtCompiledModelT::InitializeActiveSubgraphs(
     LiteRtOptions options) {
+  auto release_call_graph =
+      absl::MakeCleanup([this] { fb_call_graph_.reset(); });
   active_subgraph_indices_.clear();
   selected_signature_keys_.clear();
 
@@ -1595,16 +1620,64 @@ Expected<void> LiteRtCompiledModelT::InitializeActiveSubgraphs(
     root_subgraph_indices.insert(subgraph_index);
   }
 
-  // The active set is intentionally equal to the deduplicated root set in the
-  // initial implementation. Transitive callee discovery is a follow-up.
-  active_subgraph_indices_.reserve(root_subgraph_indices.size());
-  for (int subgraph_index = 0; subgraph_index < interp_->subgraphs_size();
-       ++subgraph_index) {
-    if (root_subgraph_indices.contains(subgraph_index)) {
-      active_subgraph_indices_.push_back(subgraph_index);
+  // The call graph is only recorded for NPU (see `record_call_graph_`).
+  absl::flat_hash_set<int> dispatch_subgraphs;
+  if (fb_call_graph_.has_value()) {
+    for (int i = 0; i < interp_->subgraphs_size(); ++i) {
+      if (HasDispatchOp(*interp_->subgraph(i))) {
+        dispatch_subgraphs.insert(i);
+      }
     }
   }
+  active_subgraph_indices_ = litert::internal::ActiveSubgraphIndices(
+      fb_call_graph_, root_subgraph_indices, dispatch_subgraphs,
+      interp_->subgraphs_size());
   return {};
+}
+
+namespace litert::internal {
+
+std::vector<int> ActiveSubgraphIndices(
+    const std::optional<SubgraphCallGraph>& call_graph,
+    const absl::flat_hash_set<int>& roots,
+    const absl::flat_hash_set<int>& dispatch_subgraphs, int num_subgraphs) {
+  absl::flat_hash_set<int> active = roots;
+  if (!dispatch_subgraphs.empty() && call_graph.has_value()) {
+    if (call_graph->callees.size() == static_cast<size_t>(num_subgraphs)) {
+      const std::vector<int32_t> root_indices(roots.begin(), roots.end());
+      const auto closure = SubgraphClosure(*call_graph, root_indices);
+      if (absl::c_any_of(closure, [&](int32_t index) {
+            return !roots.contains(index) && dispatch_subgraphs.contains(index);
+          })) {
+        active.insert(closure.begin(), closure.end());
+      }
+    } else {
+      LITERT_LOG(LITERT_WARNING,
+                 "Subgraph call graph has %zu subgraphs but the interpreter "
+                 "has %d; only the selected signatures' own subgraphs are "
+                 "active.",
+                 call_graph->callees.size(), num_subgraphs);
+    }
+  }
+  std::vector<int> indices(active.begin(), active.end());
+  absl::c_sort(indices);
+  return indices;
+}
+
+}  // namespace litert::internal
+
+void LiteRtCompiledModelT::RecordSubgraphCallGraph(const LiteRtModelT& model) {
+  if (!record_call_graph_) {
+    return;
+  }
+  auto graph = litert::internal::BuildSubgraphCallGraph(model);
+  if (!graph) {
+    LITERT_LOG(LITERT_WARNING, "Failed to build subgraph call graph: %s",
+               graph.Error().Message().c_str());
+    fb_call_graph_.reset();
+    return;
+  }
+  fb_call_graph_ = std::move(*graph);
 }
 
 Expected<void> LiteRtCompiledModelT::ValidateSignatureIsActive(
@@ -1714,18 +1787,8 @@ bool LiteRtCompiledModelT::HasNpuOps() const {
 #endif  // !defined(LITERT_DISABLE_NPU)
   for (int subgraph_no : active_subgraph_indices_) {
     const auto* const subgraph = interp_->subgraph(subgraph_no);
-    if (subgraph->IsDelegationSkippable()) {
-      continue;
-    }
-    const auto& execution_plan = subgraph->execution_plan();
-    const auto& nodes_and_registration = subgraph->nodes_and_registration();
-    for (int node_index : execution_plan) {
-      const TfLiteRegistration& reg = nodes_and_registration[node_index].second;
-      if (reg.builtin_code == kTfLiteBuiltinCustom && reg.custom_name &&
-          absl::StrContains(reg.custom_name,
-                            litert::internal::kLiteRtDispatchOpCustomName)) {
-        return true;
-      }
+    if (!subgraph->IsDelegationSkippable() && HasDispatchOp(*subgraph)) {
+      return true;
     }
   }
   return false;
@@ -1968,6 +2031,8 @@ Expected<bool> LiteRtCompiledModelT::ApplyPluginsWithCaching(
     LiteRtOptionsT& options, LiteRtEnvironmentT& env) {
   LITERT_PERFETTO_TRACE_EVENT("CompiledModel Graph Conversion");
   bool need_reserialization = false;
+  // Whether `model` was pruned to `options.selected_signature_keys`.
+  bool pruned_to_signatures = false;
   compilation_cache_ = MaybeCreateCompilationCache(env);
   std::optional<litert::internal::CompilationCache::CacheKey> cache_key =
       std::nullopt;
@@ -1993,6 +2058,7 @@ Expected<bool> LiteRtCompiledModelT::ApplyPluginsWithCaching(
       // Even if a plugin selects no operations, the pruned graph must be
       // reserialized instead of falling back to the original FlatBuffer.
       need_reserialization = true;
+      pruned_to_signatures = true;
     } else if (pruned.Error().Status() == kLiteRtStatusErrorUnsupported) {
       // Pruning validates references before mutating. If they are invalid or
       // cyclic, compile the unpruned graph.
@@ -2021,6 +2087,14 @@ Expected<bool> LiteRtCompiledModelT::ApplyPluginsWithCaching(
   std::unique_ptr<weight_loader::WeightLoader> jit_weight_loader_owned;
   std::vector<litert::internal::BufferManager::BufferId> jit_bound_buffer_ids;
   std::vector<uint32_t> jit_prepared_ext_buffer_ids;
+  auto unbind_jit_weights = absl::MakeCleanup([&]() {
+    if (jit_weight_loader_owned != nullptr) {
+      for (const auto buf_id : jit_bound_buffer_ids) {
+        (void)model.Buffers()->SetNonOwnedBuffer(
+            buf_id, litert::BufferRef<uint8_t>());
+      }
+    }
+  });
 #endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
   // Cache miss, we need to continue with JIT compilation.
   if (maybe_compiled_plugins.HasValue()) {
@@ -2047,25 +2121,41 @@ Expected<bool> LiteRtCompiledModelT::ApplyPluginsWithCaching(
         LITERT_LOG(LITERT_ERROR, "Plugin errs: %s",
                    jit_result->error_message.c_str());
       }
-      apply_plugins_result_ = std::move(*jit_result);
+      jit_model_invalidated_ = jit_result->model_invalidated;
+      if (!jit_model_invalidated_) {
+        apply_plugins_result_ = std::move(*jit_result);
+      }
     }
     // Store the compiler plugins to a member variable to postpone its
     // destruction and reduce initialization time.
     maybe_compiled_plugins_ = std::move(maybe_compiled_plugins.Value());
   }
-  if (!need_reserialization) {
-#if !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
-    if (jit_weight_loader_owned != nullptr) {
-      for (const auto buf_id : jit_bound_buffer_ids) {
-        (void)model.Buffers()->SetNonOwnedBuffer(buf_id,
-                                                 litert::BufferRef<uint8_t>());
-      }
+  if (jit_model_invalidated_) {
+    // `model` may hold dispatch ops without byte code.
+    LITERT_LOG(LITERT_ERROR,
+               "A compiler plugin failed after modifying the model; the "
+               "remaining plugins were skipped and the original model is used "
+               "without compiler plugins.");
+    if (!pruned_to_signatures) {
+      // InitializeModel() builds the compiled model from the original
+      // FlatBuffer.
+      return false;
     }
-#endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
+    LITERT_RETURN_IF_ERROR(InitializeFromPrunedOriginalModel(
+        model, options.selected_signature_keys));
+    return true;
+  }
+  if (!need_reserialization) {
     return false;
   }
   LITERT_LOG(LITERT_INFO, "JIT compilation changed model, reserializing...");
 
+  // Serialization keeps subgraph order, so the graph of `model` (before it is
+  // consumed below) describes the reserialized flatbuffer.
+  RecordSubgraphCallGraph(model);
+#if !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
+  std::move(unbind_jit_weights).Cancel();
+#endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
   LITERT_ASSIGN_OR_RETURN(auto serialized, SerializeModel(std::move(model)));
 
   bool has_jit_handles = apply_plugins_result_.has_value() &&
@@ -2080,14 +2170,7 @@ Expected<bool> LiteRtCompiledModelT::ApplyPluginsWithCaching(
         serialized, cache_key.value(), model_name));
   }
 
-  model_buf_ = std::move(serialized);
-  fb_model_ = tflite::FlatBufferModel::BuildFromBuffer(
-      reinterpret_cast<const char*>(model_buf_.Data()), model_buf_.Size(),
-      error_reporter_.get());
-  if (fb_model_ == nullptr) {
-    return Unexpected(kLiteRtStatusErrorFileIO,
-                      "Failed to build flatbuffer from buffer");
-  }
+  LITERT_RETURN_IF_ERROR(SetSerializedModel(std::move(serialized)));
 #if !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
   if (options.weight_loader != nullptr &&
       !jit_prepared_ext_buffer_ids.empty()) {
@@ -2113,9 +2196,47 @@ Expected<bool> LiteRtCompiledModelT::ApplyPluginsWithCaching(
   LITERT_LOG(LITERT_DEBUG,
              "Plugins applied, flatbuffer model initialized from  JIT compiled "
              "model.");
+  return true;
+}
+
+Expected<void> LiteRtCompiledModelT::SetSerializedModel(
+    litert::OwningBufferRef<uint8_t> serialized) {
+  model_buf_ = std::move(serialized);
+  fb_model_ = tflite::FlatBufferModel::BuildFromBuffer(
+      reinterpret_cast<const char*>(model_buf_.Data()), model_buf_.Size(),
+      error_reporter_.get());
+  if (fb_model_ == nullptr) {
+    return Unexpected(kLiteRtStatusErrorFileIO,
+                      "Failed to build flatbuffer from buffer");
+  }
   SetModelSourceInfoFromAllocation(fb_model_->allocation(), fb_model_fd_,
                                    fb_model_file_offset_, fb_model_size_);
-  return true;
+  return {};
+}
+
+// TODO(b/585196531): Move JIT model preparation into a helper that sets
+// `fb_model_` and `fb_call_graph_` together.
+Expected<void> LiteRtCompiledModelT::InitializeFromPrunedOriginalModel(
+    LiteRtModelT& model,
+    const std::vector<std::string>& selected_signature_keys) {
+  // InitializeModel() replaced the magic numbers in the original FlatBuffer in
+  // place, so the fresh copy already has the target numbers.
+  const auto& tfl_wrapper = litert::internal::GetTflFlatbuffer(model);
+  const auto original = tfl_wrapper.Buf();
+  if (original.Data() == nullptr) {
+    return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                      "The original FlatBuffer of the model is not available");
+  }
+  LITERT_ASSIGN_OR_RETURN(
+      auto fresh,
+      litert::internal::LoadModelFromBuffer(
+          litert::BufferRef<uint8_t>(original.Data(), original.Size())));
+  std::vector<absl::string_view> retained(selected_signature_keys.begin(),
+                                          selected_signature_keys.end());
+  LITERT_RETURN_IF_ERROR(PruneModelToSignatures(*fresh, retained));
+  RecordSubgraphCallGraph(*fresh);
+  LITERT_ASSIGN_OR_RETURN(auto serialized, SerializeModel(std::move(*fresh)));
+  return SetSerializedModel(std::move(serialized));
 }
 
 bool LiteRtCompiledModelT::TryLoadingFromCache(
@@ -2154,6 +2275,7 @@ bool LiteRtCompiledModelT::TryLoadingFromCache(
   SetModelSourceInfoFromAllocation(
       tfl_wrapper_from_cached_model.FlatbufferModel().allocation(),
       fb_model_fd_, fb_model_file_offset_, fb_model_size_);
+  RecordSubgraphCallGraph(*cached_model.value());
   cached_model_ = std::move(cached_model.value());
   return true;
 }

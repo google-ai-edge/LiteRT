@@ -1148,11 +1148,14 @@ Expected<bool> ApplyCompilerOptionsInputShapes(
   return true;
 }
 
+// Applies `compiler_plugin` to `model`. Sets `*model_modified` (if given) to
+// true once `model` may have been changed: transformation, partitioning and
+// compilation modify it in place and are not undone on failure.
 Expected<void> ApplySinglePlugin(
     CompilerPlugin& compiler_plugin, LiteRtModelT& model,
     absl::string_view soc_model,
     const absl::flat_hash_set<uint32_t>& subgraphs_to_partition,
-    ApplyPluginsResult& result) {
+    ApplyPluginsResult& result, bool* model_modified = nullptr) {
   if (auto sdk_version = compiler_plugin.SdkVersion(); sdk_version.HasValue()) {
     if (!sdk_version->empty()) {
       LITERT_LOG(LITERT_INFO, "Applying plugin with SDK version: %s",
@@ -1179,7 +1182,8 @@ Expected<void> ApplySinglePlugin(
   }
 
   // Compiler Plugin: Transformation, apply transformations to model.
-  auto status = TransformModel(compiler_plugin, model, soc_model);
+  auto status =
+      TransformModel(compiler_plugin, model, soc_model, model_modified);
   if (!status) {
     return status.Error();
   }
@@ -1212,14 +1216,17 @@ Expected<bool> ApplyCompilerOptionsInputShapes(
 }
 
 Expected<void> TransformModel(CompilerPlugin& compiler_plugin,
-                              LiteRtModelT& model,
-                              absl::string_view soc_model) {
+                              LiteRtModelT& model, absl::string_view soc_model,
+                              bool* model_modified) {
   auto status = compiler_plugin.RegisterAllTransformations();
   if (!status) {
     return status;
   }
   LITERT_LOG(LITERT_INFO, "Registered %d transformations.",
              compiler_plugin.GetNumTransformations());
+  if (model_modified != nullptr) {
+    *model_modified = true;
+  }
 
   status = compiler_plugin.GreedyPatternMatchAndRewrite(model);
 
@@ -1308,11 +1315,20 @@ Expected<ApplyPluginsResult> ApplyPlugins(
     }
 
     if (*plugin_supported_hardware & selected_hw_accelerators) {
-      auto status = ApplySinglePlugin(compiler_plugin, *model, "", {}, result);
+      bool model_modified = false;
+      auto status = ApplySinglePlugin(compiler_plugin, *model, "", {}, result,
+                                      &model_modified);
 
       if (!status) {
         error_messages.push_back(
             absl::StrCat(plugin_name, " ", status.Error().Message()));
+        if (model_modified) {
+          // The model may be half partitioned (e.g. dispatch ops without
+          // byte code). Applying further plugins to it is pointless; the
+          // caller must not use it.
+          result.model_invalidated = true;
+          break;
+        }
         continue;
       }
 

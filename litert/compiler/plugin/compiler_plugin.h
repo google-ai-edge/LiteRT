@@ -245,6 +245,10 @@ struct ApplyPluginsResult {
   std::string success_message;
   std::string error_message;
 
+  // Set by ApplyPlugins() if a plugin failed after it started modifying the
+  // model in place. The model must then not be used; fall back to the original.
+  bool model_invalidated = false;
+
   // Keep the compiler plugins (and their loaded DLLs) alive.
   // MUST be declared before compiled_results so it is destroyed
   // AFTER compiled_results!
@@ -272,10 +276,12 @@ Expected<void> ApplyPluginWithPartition(CompilerPlugin& compiler_plugin,
                                         absl::string_view soc_model,
                                         ApplyPluginsResult& result);
 
-// Applies the transformation registered by vendor plugin to the model.
+// Applies the transformation registered by vendor plugin to the model. Sets
+// `*model_modified` (if given) once the model may have been changed.
 Expected<void> TransformModel(CompilerPlugin& compiler_plugin,
                               LiteRtModelT& model,
-                              absl::string_view soc_model = "");
+                              absl::string_view soc_model = "",
+                              bool* model_modified = nullptr);
 
 // Refines input shapes on `model` according to the `CompilerOptions` configured
 // on `compiler_plugin` and propagates shapes through all affected subgraphs.
