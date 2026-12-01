@@ -1244,6 +1244,7 @@ cc_test(
         "//tflite/c:common",
         "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest_main",
+        "@ml_drift//ml_drift/common:data_type",
         "@ml_drift//ml_drift/common:ir_model",
         "@ml_drift//ml_drift/common:operations",
     ],

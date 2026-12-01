@@ -1040,5 +1040,45 @@ TEST_F(IrModelBuilderTest, InfersOiTransposedForSharedBlockwiseV2) {
            /*expected_oi_transposed=*/true);
 }
 
+TEST_F(IrModelBuilderTest, ForcesDequantForSharedQuantizedConstReduceInput) {
+  constexpr int kInputIndex = 0;
+  constexpr int kGlobalId = 55;
+  model_ = std::make_unique<SingleOpInterpreterBuilder>(kTfLiteBuiltinReduceMax,
+                                                        /*version=*/1);
+  weights_data_.assign(1 * 4 * 1 * 32, 1);
+  model_->AddConstInput(kTfLiteInt8, {1, 4, 1, 32}, weights_data_);
+  const int32_t axis = 2;
+  bias_data_.assign(reinterpret_cast<const uint8_t*>(&axis),
+                    reinterpret_cast<const uint8_t*>(&axis + 1));
+  model_->AddConstInput(kTfLiteInt32, {1}, bias_data_);
+  model_->AddOutput(kTfLiteInt8, {1, 4, 32});
+
+  auto* params = reinterpret_cast<TfLiteReducerParams*>(
+      calloc(1, sizeof(TfLiteReducerParams)));
+  params->keep_dims = false;
+  model_->SetParameters(params);
+
+  interpreter_ = model_->Build();
+  ASSERT_NE(interpreter_, nullptr);
+  test_data_.options.apply_model_transformations = false;
+  test_data_.internal_buffer_map[kInputIndex] = kGlobalId;
+
+  ASSERT_EQ(interpreter_->ModifyGraphWithDelegate(&delegate_), kTfLiteOk);
+  EXPECT_TRUE(test_data_.status.ok()) << test_data_.status;
+  ASSERT_EQ(test_data_.shared_tensors.size(), 1);
+  EXPECT_TRUE(test_data_.shared_tensors.begin()->second.dequant_forced);
+
+  ASSERT_EQ(test_data_.ir_model.ops().size(), 2);
+  const ::ml_drift::ir::IrOp* reduce_op = test_data_.ir_model.op(0);
+  const ::ml_drift::ir::IrOp* reshape_op = test_data_.ir_model.op(1);
+  EXPECT_EQ(reduce_op->name,
+            ToString(::ml_drift::OperationType::kReduceMaximum));
+  EXPECT_EQ(reshape_op->name, ToString(::ml_drift::OperationType::kReshape));
+  ASSERT_EQ(reduce_op->outputs.size(), 1);
+  EXPECT_EQ(
+      test_data_.ir_model.tensor(reduce_op->outputs[0])->desc.GetDataType(),
+      ::ml_drift::DataType::kFloat32);
+}
+
 }  // namespace
 }  // namespace litert::ml_drift::ir

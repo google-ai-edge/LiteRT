@@ -488,8 +488,9 @@ class IrModelBuilder {
     auto quantize =
         absl::bind_front(ConvertQuantize, context_, node, registration,
                          std::ref(tensor_map), std::ref(ir_model));
-    auto reduce = absl::bind_front(ConvertReduce, context_, node, registration,
-                                   std::ref(tensor_map), std::ref(ir_model));
+    auto reduce =
+        absl::bind_front(ConvertReduce, context_, node, registration,
+                         std::ref(tensor_map), options_, std::ref(ir_model));
     auto relu = absl::bind_front(ConvertRelu, node, registration,
                                  std::ref(tensor_map), std::ref(ir_model));
     auto reshape =

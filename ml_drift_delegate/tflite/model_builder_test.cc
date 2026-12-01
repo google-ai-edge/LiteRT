@@ -252,7 +252,11 @@ class InterpreterFp16 : public DelegatedInterpreter {
       auto* tensor0 = interpreter_.tensor(0);
       auto* tensor2 = interpreter_.tensor(2);
       tensor0->allocation_type = kTfLiteMmapRo;
+      tensor0->data.raw_const = reinterpret_cast<const char*>(&fp16_const_);
+      tensor0->bytes = sizeof(fp16_const_);
       tensor2->allocation_type = kTfLiteMmapRo;
+      tensor2->data.raw_const = reinterpret_cast<const char*>(&fp16_const_);
+      tensor2->bytes = sizeof(fp16_const_);
     }
     EXPECT_EQ(
         interpreter_.SetTensorParametersReadWrite(
@@ -272,6 +276,9 @@ class InterpreterFp16 : public DelegatedInterpreter {
     exec_plan()->data[1] = 1;
     exec_plan()->data[2] = 2;
   }
+
+ private:
+  uint16_t fp16_const_ = 0;
 };
 
 // **NOTE**: we have several interpreter instances created at global scope to
@@ -885,8 +892,14 @@ class InterpreterMultiNode : public DelegatedInterpreter {
     auto* tensor1 = interpreter_.tensor(1);
     auto* tensor2 = interpreter_.tensor(2);
     tensor0->allocation_type = kTfLiteMmapRo;
+    tensor0->data.raw_const = reinterpret_cast<const char*>(&fp16_const_);
+    tensor0->bytes = sizeof(fp16_const_);
     tensor1->allocation_type = kTfLiteMmapRo;
+    tensor1->data.raw_const = reinterpret_cast<const char*>(&fp16_const_);
+    tensor1->bytes = sizeof(fp16_const_);
     tensor2->allocation_type = kTfLiteMmapRo;
+    tensor2->data.raw_const = reinterpret_cast<const char*>(&fp16_const_);
+    tensor2->bytes = sizeof(fp16_const_);
     EXPECT_EQ(
         interpreter_.SetTensorParametersReadWrite(
             3, TfLiteType::kTfLiteFloat32, "t3", dims, quantization, false),
@@ -914,6 +927,9 @@ class InterpreterMultiNode : public DelegatedInterpreter {
     exec_plan()->data[3] = 3;
     exec_plan()->data[4] = 4;
   }
+
+ private:
+  uint16_t fp16_const_ = 0;
 };
 
 InterpreterMultiNode* interpreter_mn =
@@ -3374,6 +3390,31 @@ TEST(ArithmeticBinaryElementwiseOperationParserTest, TestIsSupported) {
       parser
           ->IsSupported(context.get(), context->node(), context->registration())
           .ok());
+
+  // Identical runtime inputs: DIV(x, x) -> kCopy + kDiv.
+  context = std::make_unique<StubTfLiteContext>(
+      kTfLiteBuiltinDiv,
+      /*op_version=*/2,
+      /*num_inputs=*/2,
+      /*shape=*/std::vector<int>({1, 4, 1, 32}));
+  context->node()->inputs->data[1] = context->node()->inputs->data[0];
+  EXPECT_OK(parser->IsSupported(context.get(), context->node(),
+                                context->registration()));
+
+  ::ml_drift::GraphFloat32 graph;
+  absl::flat_hash_map<int, ::ml_drift::Value*> tensor_to_value;
+  ObjectReader reader(&graph, context.get(), context->node(), &tensor_to_value,
+                      /*quant_conversion_map=*/nullptr,
+                      /*tensor_to_buffer_id_map=*/nullptr,
+                      /*shared_tensor_map=*/nullptr);
+  parser->Parse(context->node(), context->registration(), &graph, &reader);
+  ASSERT_EQ(graph.nodes().size(), 2);
+  EXPECT_EQ(graph.nodes()[0]->operation.type,
+            ToString(::ml_drift::OperationType::kCopy));
+  EXPECT_EQ(graph.nodes()[1]->operation.type,
+            ToString(::ml_drift::OperationType::kDiv));
+  EXPECT_EQ(graph.FindInputs(graph.nodes()[1]->id).size(), 2);
+  EXPECT_EQ(graph.FindOutputs(graph.nodes()[1]->id).size(), 1);
 }
 
 TEST(ArithmeticBinaryElementwiseOperationParserTest,
@@ -3933,11 +3974,14 @@ TEST(PadOperationParserTest, TestIsSupported) {
 
   // Valid with FP16 constant input[0] and FP32 output[0] (from DEQUANTIZE
   // remapping).
+  const size_t saved_fp32_bytes = context->tensor(1)->bytes;
   context->SetTensorType(1, kTfLiteFloat16, kTfLiteMmapRo);
+  context->tensor(1)->bytes = 4 * 2 * sizeof(uint16_t);
   EXPECT_TRUE(
       parser
           ->IsSupported(context.get(), context->node(), context->registration())
           .ok());
+  context->tensor(1)->bytes = saved_fp32_bytes;
 
   // Mismatched non-FP16 constant input[0] type and FP32 output[0] is rejected.
   context->SetTensorType(1, kTfLiteInt32, kTfLiteMmapRo);
@@ -4017,6 +4061,7 @@ TEST(PadOperationParserTest, ParseWithFp16ConstInputAsFloat32) {
       /*num_inputs=*/2,
       /*shape=*/std::vector<int>({1, 2, 2, 1}));
   context->SetTensorType(1, kTfLiteFloat16, kTfLiteMmapRo);
+  context->tensor(1)->bytes = 1 * 2 * 2 * 1 * sizeof(uint16_t);
   context->ChangeTensorShape(2, {4, 2});
   context->SetTensorType(2, kTfLiteInt32, kTfLiteMmapRo);
   context->ChangeTensorShape(3, {1, 4, 4, 1});
@@ -4367,6 +4412,277 @@ TEST(ReduceMaxOperationParserTest, TestIsSupported) {
       parser
           ->IsSupported(context.get(), context->node(), context->registration())
           .ok());
+
+  // Both input and axes constant (e.g. softmax over constant latent buffer).
+  context = std::make_unique<StubTfLiteContext>(
+      kTfLiteBuiltinReduceMax,
+      /*op_version=*/1,
+      /*num_inputs=*/2,
+      /*shape=*/std::vector<int>({1, 4, 1, 32}));
+  context->ChangeTensorShape(2, {1});
+  context->tensor(2)->data.i32[0] = 2;
+  context->SetTensorType(1, kTfLiteFloat32, kTfLiteMmapRo);
+  context->SetTensorType(2, kTfLiteInt32, kTfLiteMmapRo);
+  static_cast<TfLiteReducerParams*>(context->node()->builtin_data)->keep_dims =
+      true;
+  ASSERT_OK(parser->IsSupported(context.get(), context->node(),
+                                context->registration()));
+
+  ::ml_drift::GraphFloat32 graph;
+  absl::flat_hash_map<int, ::ml_drift::Value*> tensor_to_value;
+  ObjectReader reader(&graph, context.get(), context->node(), &tensor_to_value,
+                      /*quant_conversion_map=*/nullptr,
+                      /*tensor_to_buffer_id_map=*/nullptr,
+                      /*shared_tensor_map=*/nullptr);
+  parser->Parse(context->node(), context->registration(), &graph, &reader);
+  ASSERT_EQ(graph.nodes().size(), 2);
+  EXPECT_EQ(graph.nodes()[0]->operation.type,
+            ToString(::ml_drift::OperationType::kReduceMaximum));
+  EXPECT_EQ(graph.nodes()[1]->operation.type,
+            ToString(::ml_drift::OperationType::kConstant));
+  const std::vector<::ml_drift::Value*> reduce_inputs =
+      graph.FindInputs(graph.nodes()[0]->id);
+  ASSERT_EQ(reduce_inputs.size(), 1);
+  EXPECT_EQ(reduce_inputs[0]->tensor.shape, ::ml_drift::BHWC(1, 4, 1, 32));
+}
+
+std::unique_ptr<StubTfLiteContext> CreateConstReduceContext(
+    TfLiteBuiltinOperator op = kTfLiteBuiltinReduceMax, bool keep_dims = true) {
+  auto context = std::make_unique<StubTfLiteContext>(
+      op,
+      /*op_version=*/1,
+      /*num_inputs=*/2,
+      /*shape=*/std::vector<int>({1, 4, 1, 32}));
+  context->ChangeTensorShape(2, {1});
+  context->tensor(2)->data.i32[0] = 2;
+  context->SetTensorType(1, kTfLiteFloat32, kTfLiteMmapRo);
+  context->SetTensorType(2, kTfLiteInt32, kTfLiteMmapRo);
+  static_cast<TfLiteReducerParams*>(context->node()->builtin_data)->keep_dims =
+      keep_dims;
+  return context;
+}
+
+TEST(ReduceMaxOperationParserTest, ConstInputRejectsMismatchedTypes) {
+  std::unique_ptr<StubTfLiteContext> context = CreateConstReduceContext();
+  std::unique_ptr<TFLiteOperationParser> parser =
+      NewOperationParser(context->node(), context->registration());
+
+  // Invalid axes type when both inputs are constant.
+  context->SetTensorType(2, kTfLiteFloat32, kTfLiteMmapRo);
+  EXPECT_FALSE(
+      parser
+          ->IsSupported(context.get(), context->node(), context->registration())
+          .ok());
+
+  // Mismatched constant input/output types are rejected (except FP16 -> FP32).
+  context = CreateConstReduceContext();
+  context->SetTensorType(1, kTfLiteInt32, kTfLiteMmapRo);
+  context->SetTensorType(3, kTfLiteFloat32, kTfLiteArenaRw);
+  EXPECT_FALSE(
+      parser
+          ->IsSupported(context.get(), context->node(), context->registration())
+          .ok());
+}
+
+TEST(ReduceMaxOperationParserTest, ConstInputQuantizedValidation) {
+  // Quantized int8 constant requires per-tensor affine-quantized output and
+  // allow_quant_ops = true.
+  std::unique_ptr<StubTfLiteContext> context = CreateConstReduceContext();
+  context->SetTensorType(1, kTfLiteInt8, kTfLiteMmapRo);
+  context->QuantizeTensor(1, kTfLiteInt8);
+  context->SetTensorType(3, kTfLiteInt8, kTfLiteArenaRw);
+  std::unique_ptr<TFLiteOperationParser> parser =
+      NewOperationParser(context->node(), context->registration());
+  std::unique_ptr<TFLiteOperationParser> quant_parser =
+      NewOperationParser(context->node(), context->registration(),
+                         /*allow_quant_ops=*/true);
+  EXPECT_FALSE(
+      quant_parser
+          ->IsSupported(context.get(), context->node(), context->registration())
+          .ok());
+
+  context->QuantizeTensor(3, kTfLiteInt8);
+  EXPECT_FALSE(
+      parser
+          ->IsSupported(context.get(), context->node(), context->registration())
+          .ok());
+  EXPECT_OK(quant_parser->IsSupported(context.get(), context->node(),
+                                      context->registration()));
+
+  // Empty affine quantization params are rejected.
+  auto* in_quant_params = static_cast<TfLiteAffineQuantization*>(
+      context->tensor(1)->quantization.params);
+  in_quant_params->scale->size = 0;
+  EXPECT_FALSE(
+      quant_parser
+          ->IsSupported(context.get(), context->node(), context->registration())
+          .ok());
+
+  // Int4 constants are rejected.
+  context = CreateConstReduceContext();
+  context->SetTensorType(1, kTfLiteInt4, kTfLiteMmapRo);
+  context->QuantizeTensor(1, kTfLiteInt4);
+  context->SetTensorType(3, kTfLiteInt4, kTfLiteArenaRw);
+  context->QuantizeTensor(3, kTfLiteInt4);
+  EXPECT_FALSE(
+      quant_parser
+          ->IsSupported(context.get(), context->node(), context->registration())
+          .ok());
+}
+
+TEST(ReduceMaxOperationParserTest, ConstInputRejectsMalformedDataAndShape) {
+  // Misaligned / truncated constant bytes.
+  {
+    std::unique_ptr<StubTfLiteContext> context = CreateConstReduceContext();
+    std::unique_ptr<TFLiteOperationParser> parser =
+        NewOperationParser(context->node(), context->registration());
+    context->tensor(1)->bytes -= 1;
+    EXPECT_FALSE(parser
+                     ->IsSupported(context.get(), context->node(),
+                                   context->registration())
+                     .ok());
+  }
+  // Null constant data pointer.
+  {
+    std::unique_ptr<StubTfLiteContext> context = CreateConstReduceContext();
+    std::unique_ptr<TFLiteOperationParser> parser =
+        NewOperationParser(context->node(), context->registration());
+    float* saved_ptr = context->tensor(1)->data.f;
+    context->tensor(1)->data.f = nullptr;
+    EXPECT_FALSE(parser
+                     ->IsSupported(context.get(), context->node(),
+                                   context->registration())
+                     .ok());
+    context->tensor(1)->data.f = saved_ptr;
+  }
+  // Zero dimension.
+  {
+    std::unique_ptr<StubTfLiteContext> context = CreateConstReduceContext();
+    std::unique_ptr<TFLiteOperationParser> parser =
+        NewOperationParser(context->node(), context->registration());
+    context->tensor(1)->dims->data[2] = 0;
+    EXPECT_FALSE(parser
+                     ->IsSupported(context.get(), context->node(),
+                                   context->registration())
+                     .ok());
+  }
+  // Dimensions whose product exceeds INT_MAX (and wraps mod 2^32).
+  {
+    std::unique_ptr<StubTfLiteContext> context = CreateConstReduceContext();
+    std::unique_ptr<TFLiteOperationParser> parser =
+        NewOperationParser(context->node(), context->registration());
+    context->tensor(1)->dims->data[0] = 65537;
+    context->tensor(1)->dims->data[1] = 65536;
+    context->tensor(1)->dims->data[3] = 1;
+    context->tensor(1)->bytes = 65536 * sizeof(float);
+    EXPECT_FALSE(parser
+                     ->IsSupported(context.get(), context->node(),
+                                   context->registration())
+                     .ok());
+  }
+}
+
+TEST(ReduceMaxOperationParserTest, ConstInputRejectsInvalidAxes) {
+  // Null axes data pointer.
+  {
+    std::unique_ptr<StubTfLiteContext> context = CreateConstReduceContext();
+    std::unique_ptr<TFLiteOperationParser> parser =
+        NewOperationParser(context->node(), context->registration());
+    int32_t* saved_axes_ptr = context->tensor(2)->data.i32;
+    context->tensor(2)->data.i32 = nullptr;
+    EXPECT_FALSE(parser
+                     ->IsSupported(context.get(), context->node(),
+                                   context->registration())
+                     .ok());
+    context->tensor(2)->data.i32 = saved_axes_ptr;
+  }
+  // Negative axes dimension.
+  {
+    std::unique_ptr<StubTfLiteContext> context = CreateConstReduceContext();
+    std::unique_ptr<TFLiteOperationParser> parser =
+        NewOperationParser(context->node(), context->registration());
+    context->tensor(2)->dims->data[0] = -1;
+    EXPECT_FALSE(parser
+                     ->IsSupported(context.get(), context->node(),
+                                   context->registration())
+                     .ok());
+  }
+  // Truncated axes bytes.
+  {
+    std::unique_ptr<StubTfLiteContext> context = CreateConstReduceContext();
+    std::unique_ptr<TFLiteOperationParser> parser =
+        NewOperationParser(context->node(), context->registration());
+    context->tensor(2)->bytes = sizeof(int32_t) - 1;
+    EXPECT_FALSE(parser
+                     ->IsSupported(context.get(), context->node(),
+                                   context->registration())
+                     .ok());
+  }
+}
+
+TEST(ReduceMaxOperationParserTest, ConstFp16InputValidationAndFp32Promotion) {
+  // FP16 constant with FP16 output requires exact FP16 byte size.
+  {
+    std::unique_ptr<StubTfLiteContext> context = CreateConstReduceContext();
+    std::unique_ptr<TFLiteOperationParser> parser =
+        NewOperationParser(context->node(), context->registration());
+    context->SetTensorType(1, kTfLiteFloat16, kTfLiteMmapRo);
+    context->SetTensorType(3, kTfLiteFloat16, kTfLiteArenaRw);
+    EXPECT_FALSE(parser
+                     ->IsSupported(context.get(), context->node(),
+                                   context->registration())
+                     .ok());
+    context->tensor(1)->bytes = 1 * 4 * 1 * 32 * sizeof(uint16_t);
+    EXPECT_OK(parser->IsSupported(context.get(), context->node(),
+                                  context->registration()));
+  }
+  // FP16 constant feeding FP32 output under FP32 precision emits kFloat32
+  // constant and intermediate reshape tensor when keep_dims is false.
+  {
+    std::unique_ptr<StubTfLiteContext> context =
+        CreateConstReduceContext(kTfLiteBuiltinReduceMax, /*keep_dims=*/false);
+    context->SetTensorType(1, kTfLiteFloat16, kTfLiteMmapRo);
+    context->tensor(1)->bytes = 1 * 4 * 1 * 32 * sizeof(uint16_t);
+    context->SetTensorType(3, kTfLiteFloat32, kTfLiteArenaRw);
+    context->ChangeTensorShape(3, {1, 4, 32});
+    std::unique_ptr<TFLiteOperationParser> fp32_parser =
+        NewOperationParser(context->node(), context->registration());
+    ASSERT_OK(fp32_parser->IsSupported(context.get(), context->node(),
+                                       context->registration()));
+    ::ml_drift::GraphFloat32 fp32_graph;
+    absl::flat_hash_map<int, ::ml_drift::Value*> fp32_tensor_to_value;
+    ObjectReader fp32_reader(&fp32_graph, context.get(), context->node(),
+                             &fp32_tensor_to_value,
+                             /*quant_conversion_map=*/nullptr,
+                             /*tensor_to_buffer_id_map=*/nullptr,
+                             /*shared_tensor_map=*/nullptr);
+    fp32_parser->Parse(context->node(), context->registration(), &fp32_graph,
+                       &fp32_reader);
+    ASSERT_EQ(fp32_graph.nodes().size(), 3);
+    const std::vector<::ml_drift::Value*> fp32_reduce_inputs =
+        fp32_graph.FindInputs(fp32_graph.nodes()[0]->id);
+    ASSERT_EQ(fp32_reduce_inputs.size(), 1);
+    EXPECT_EQ(fp32_reduce_inputs[0]->tensor.type,
+              ::ml_drift::DataType::kFloat32);
+    const std::vector<::ml_drift::Value*> fp32_reduce_outputs =
+        fp32_graph.FindOutputs(fp32_graph.nodes()[0]->id);
+    ASSERT_EQ(fp32_reduce_outputs.size(), 1);
+    EXPECT_EQ(fp32_reduce_outputs[0]->tensor.type,
+              ::ml_drift::DataType::kFloat32);
+  }
+}
+
+TEST(MeanOperationParserTest, RejectsInt32ConstInput) {
+  std::unique_ptr<StubTfLiteContext> mean_context =
+      CreateConstReduceContext(kTfLiteBuiltinMean, /*keep_dims=*/true);
+  mean_context->SetTensorType(1, kTfLiteInt32, kTfLiteMmapRo);
+  mean_context->SetTensorType(3, kTfLiteInt32, kTfLiteArenaRw);
+  std::unique_ptr<TFLiteOperationParser> mean_parser =
+      NewOperationParser(mean_context->node(), mean_context->registration());
+  EXPECT_FALSE(mean_parser
+                   ->IsSupported(mean_context.get(), mean_context->node(),
+                                 mean_context->registration())
+                   .ok());
 }
 
 TEST(ReduceMinOperationParserTest, TestIsSupported) {

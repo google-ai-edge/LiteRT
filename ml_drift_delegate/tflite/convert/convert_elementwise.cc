@@ -585,6 +585,24 @@ void ConvertElementwise(
           attr.param = 2.0f;
           op->attr = std::move(attr);
           ir_model.AddConsumer(tensor_map[tflite_node.inputs->data[0]], op->id);
+        } else {
+          // Lower OP(A, A) to kCopy(A) + OP(A, copy(A)) so the IR graph
+          // maintains distinct input edges per consumer.
+          const ::ml_drift::ir::IrTensorId input_ir_id =
+              tensor_map[tflite_node.inputs->data[0]];
+          op->name = ToString(::ml_drift::OperationType::kCopy);
+          ir_model.AddConsumer(input_ir_id, op->id);
+          const ::ml_drift::TensorDescriptor input_desc =
+              ir_model.tensor(input_ir_id)->desc;
+          ::ml_drift::ir::IrTensor* copy_tensor =
+              ir_model.add_tensor(input_desc);
+          ir_model.SetProducer(copy_tensor->id, op->id);
+
+          ::ml_drift::ir::IrOp* binary_op = ir_model.add_op();
+          binary_op->name = ToString(op_type);
+          ir_model.AddConsumer(input_ir_id, binary_op->id);
+          ir_model.AddConsumer(copy_tensor->id, binary_op->id);
+          op = binary_op;
         }
       } else {
         int input_tensor0 = 0;

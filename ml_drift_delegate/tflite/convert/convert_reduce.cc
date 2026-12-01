@@ -65,7 +65,7 @@ void ConvertReduce(
     const TfLiteContext& context, const TfLiteNode& node,
     const TfLiteRegistration& registration,
     absl::flat_hash_map<int, ::ml_drift::ir::IrTensorId>& tensor_map,
-    ::ml_drift::ir::IrModel& ir_model) {
+    const IrModelBuilderOptions& options, ::ml_drift::ir::IrModel& ir_model) {
   const int input_id = node.inputs->data[0];
   const int axes_id = node.inputs->data[1];
   const int output_id = node.outputs->data[0];
@@ -86,11 +86,30 @@ void ConvertReduce(
     attr.dims.insert(ExtractAxisFromIndex(input_tensor, axes_data[i]));
   }
 
+  ::ml_drift::ir::IrTensorId input_ir_id = tensor_map[input_id];
+  if (::tflite::IsConstantTensor(&input_tensor)) {
+    const bool read_float16_const_as_float32 =
+        !options.enable_reduced_precision &&
+        output_tensor.type == kTfLiteFloat32 &&
+        input_tensor.type == kTfLiteFloat16;
+    if (read_float16_const_as_float32) {
+      input_ir_id = AddFloat16ConstAsFloat32Input(context, input_id, ir_model,
+                                                  /*layout=*/{})
+                        ->id;
+    } else if (ir_model.tensor(input_ir_id)->buffer_source.is_shared) {
+      ir_model.GetMutableTensor(input_ir_id)->buffer_source.dequant_forced =
+          input_tensor.quantization.type == kTfLiteAffineQuantization;
+    } else {
+      input_ir_id =
+          AddConstInput(context, input_id, ir_model, /*layout=*/{})->id;
+    }
+  }
+
   ::ml_drift::ir::IrOp* reduce_op = ir_model.add_op();
   reduce_op->name = ToString(GetReduceOperationType(registration.builtin_code));
   reduce_op->attr = attr;
 
-  ir_model.AddConsumer(tensor_map[input_id], reduce_op->id);
+  ir_model.AddConsumer(input_ir_id, reduce_op->id);
 
   if (keep_dims) {
     ir_model.SetProducer(tensor_map[output_id], reduce_op->id);
@@ -99,8 +118,9 @@ void ConvertReduce(
     // because ml_drift's REDUCE operations often preserve the rank
     // (with dimensions of size 1) depending on the backend.
     const ::ml_drift::TensorDescriptor& input_desc =
-        ir_model.tensor(tensor_map[input_id])->desc;
-    const ::ml_drift::DataType dtype = input_desc.GetDataType();
+        ir_model.tensor(input_ir_id)->desc;
+    const ::ml_drift::DataType dtype =
+        ir_model.tensor(tensor_map[output_id])->desc.GetDataType();
     ::ml_drift::BHWDC reduce_shape = input_desc.GetBHWDCShape();
     // Update reduce_output shape to have 1s in reduced dimensions.
     for (const auto& axis : attr.dims) {

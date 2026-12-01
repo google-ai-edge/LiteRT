@@ -700,5 +700,67 @@ TEST_F(ConvertElementwiseTest, ConstantInput3D) {
   EXPECT_EQ(t->shape, ::ml_drift::BHWC(1, 4, 4, 3));
 }
 
+TEST_F(ConvertElementwiseTest, DivIdenticalInputs) {
+  SingleOpInterpreterBuilder model(kTfLiteBuiltinDiv, /*version=*/2);
+  model.AddInput(kTfLiteFloat32, {1, 4, 1, 32});
+  model.AddInputWithId(0);
+  model.AddOutput(kTfLiteFloat32, {1, 4, 1, 32});
+  model.SetParameters(calloc(1, sizeof(TfLiteDivParams)));
+
+  const ::ml_drift::ir::IrModel* ir_model = GetIrModelFromBuilder(model);
+  ASSERT_TRUE(ir_model);
+  ASSERT_EQ(ir_model->ops().size(), 2);
+
+  const ::ml_drift::ir::IrOp* copy_op = ir_model->op(0);
+  const ::ml_drift::ir::IrOp* div_op = ir_model->op(1);
+  ASSERT_TRUE(copy_op);
+  ASSERT_TRUE(div_op);
+  EXPECT_EQ(copy_op->name, ToString(::ml_drift::OperationType::kCopy));
+  EXPECT_EQ(div_op->name, ToString(::ml_drift::OperationType::kDiv));
+  ASSERT_EQ(copy_op->inputs.size(), 1);
+  ASSERT_EQ(copy_op->outputs.size(), 1);
+  ASSERT_EQ(div_op->inputs.size(), 2);
+  ASSERT_EQ(div_op->outputs.size(), 1);
+  EXPECT_EQ(div_op->inputs[0], copy_op->inputs[0]);
+  EXPECT_EQ(div_op->inputs[1], copy_op->outputs[0]);
+  EXPECT_NE(div_op->inputs[0], div_op->inputs[1]);
+}
+
+TEST_F(ConvertElementwiseTest, DivIdenticalInputsWithFusedActivation) {
+  SingleOpInterpreterBuilder model(kTfLiteBuiltinDiv, /*version=*/2);
+  model.AddInput(kTfLiteFloat32, {1, 4, 1, 32});
+  model.AddInputWithId(0);
+  model.AddOutput(kTfLiteFloat32, {1, 4, 1, 32});
+  TfLiteDivParams* params =
+      reinterpret_cast<TfLiteDivParams*>(calloc(1, sizeof(TfLiteDivParams)));
+  params->activation = kTfLiteActRelu;
+  model.SetParameters(params);
+
+  const ::ml_drift::ir::IrModel* ir_model = GetIrModelFromBuilder(model);
+  ASSERT_TRUE(ir_model);
+  ASSERT_EQ(ir_model->ops().size(), 3);
+  EXPECT_EQ(ir_model->op(0)->name, ToString(::ml_drift::OperationType::kCopy));
+  EXPECT_EQ(ir_model->op(1)->name, ToString(::ml_drift::OperationType::kDiv));
+  EXPECT_EQ(ir_model->op(2)->name, ToString(::ml_drift::OperationType::kRelu));
+  ASSERT_EQ(ir_model->op(1)->inputs.size(), 2);
+  EXPECT_NE(ir_model->op(1)->inputs[0], ir_model->op(1)->inputs[1]);
+}
+
+TEST_F(ConvertElementwiseTest, SubIdenticalInputs) {
+  SingleOpInterpreterBuilder model(kTfLiteBuiltinSub, /*version=*/2);
+  model.AddInput(kTfLiteFloat32, {1, 4, 1, 32});
+  model.AddInputWithId(0);
+  model.AddOutput(kTfLiteFloat32, {1, 4, 1, 32});
+  model.SetParameters(calloc(1, sizeof(TfLiteSubParams)));
+
+  const ::ml_drift::ir::IrModel* ir_model = GetIrModelFromBuilder(model);
+  ASSERT_TRUE(ir_model);
+  ASSERT_EQ(ir_model->ops().size(), 2);
+  EXPECT_EQ(ir_model->op(0)->name, ToString(::ml_drift::OperationType::kCopy));
+  EXPECT_EQ(ir_model->op(1)->name, ToString(::ml_drift::OperationType::kSub));
+  ASSERT_EQ(ir_model->op(1)->inputs.size(), 2);
+  EXPECT_NE(ir_model->op(1)->inputs[0], ir_model->op(1)->inputs[1]);
+}
+
 }  // namespace
 }  // namespace litert::ml_drift::ir

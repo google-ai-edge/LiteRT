@@ -90,6 +90,46 @@ inline std::string GetTensorDebugString(const TfLiteTensor* tensor) {
                       tflite::GetShapeDebugString(tensor->dims), "\n}");
 }
 
+// Computes the element count of `dims` without signed integer overflow or
+// narrowing truncation, returning std::nullopt if `dims` is invalid or the
+// product exceeds INT_MAX.
+std::optional<int> ComputeSafeNumElements(const TfLiteIntArray* dims,
+                                          bool allow_zero_dim) {
+  if (dims == nullptr) return std::nullopt;
+  int64_t num_elements = 1;
+  for (int i = 0; i < dims->size; ++i) {
+    const int dim = dims->data[i];
+    if (dim < 0 || (!allow_zero_dim && dim == 0)) {
+      return std::nullopt;
+    }
+    if (dim == 0) {
+      num_elements = 0;
+      continue;
+    }
+    if (num_elements > std::numeric_limits<int>::max() / dim) {
+      return std::nullopt;
+    }
+    num_elements *= dim;
+  }
+  return static_cast<int>(num_elements);
+}
+
+// Checks that `actual_bytes` is large enough to hold `elements` items of
+// `elem_size` bytes without `size_t` multiplication overflow. When `exact` is
+// true, requires `actual_bytes == elements * elem_size`; otherwise requires
+// `actual_bytes >= elements * elem_size` and alignment to `elem_size`.
+bool HasExpectedByteSize(size_t actual_bytes, size_t elements, size_t elem_size,
+                         bool exact) {
+  if (elements > std::numeric_limits<size_t>::max() / elem_size) {
+    return false;
+  }
+  const size_t expected_bytes = elements * elem_size;
+  if (exact) {
+    return actual_bytes == expected_bytes;
+  }
+  return actual_bytes % elem_size == 0 && actual_bytes >= expected_bytes;
+}
+
 // Checks that a constant tensor can be added to the graph as a CONSTANT
 // node by ObjectReader::AddConstInput (which hard-checks the tensor type).
 absl::Status PreCheckConstInputForGraph(const TfLiteTensor* tensor,
@@ -107,12 +147,17 @@ absl::Status PreCheckConstInputForGraph(const TfLiteTensor* tensor,
         absl::StrCat(opname, ": constant tensor with unsupported rank: ",
                      GetTensorDebugString(tensor)));
   }
-  for (int i = 0; i < tensor->dims->size; ++i) {
-    if (tensor->dims->data[i] <= 0) {
-      return absl::UnimplementedError(absl::StrCat(
-          opname, ": constant tensor with non-positive dimension: ",
-          GetTensorDebugString(tensor)));
-    }
+  if (tensor->data.raw_const == nullptr) {
+    return absl::InvalidArgumentError(
+        absl::StrCat(opname, ": constant tensor has null data ",
+                     GetTensorDebugString(tensor)));
+  }
+  const std::optional<int> num_elements =
+      ComputeSafeNumElements(tensor->dims, /*allow_zero_dim=*/false);
+  if (!num_elements.has_value() || *num_elements <= 0) {
+    return absl::InvalidArgumentError(
+        absl::StrCat(opname, ": constant tensor has invalid element count ",
+                     GetTensorDebugString(tensor)));
   }
   const auto* quant_params =
       static_cast<const TfLiteAffineQuantization*>(tensor->quantization.params);
@@ -136,6 +181,40 @@ absl::Status PreCheckConstInputForGraph(const TfLiteTensor* tensor,
     return absl::UnimplementedError(absl::StrCat(
         opname, ": unsupported constant tensor type: ",
         TfLiteTypeGetName(tensor->type), " ", GetTensorDebugString(tensor)));
+  }
+  const size_t elements = static_cast<size_t>(*num_elements);
+  bool valid_bytes = false;
+  switch (tensor->type) {
+    case kTfLiteFloat32:
+      valid_bytes = HasExpectedByteSize(tensor->bytes, elements, sizeof(float),
+                                        /*exact=*/true);
+      break;
+    case kTfLiteFloat16:
+      valid_bytes = HasExpectedByteSize(tensor->bytes, elements,
+                                        sizeof(uint16_t), /*exact=*/true);
+      break;
+    case kTfLiteInt32:
+      valid_bytes = HasExpectedByteSize(tensor->bytes, elements,
+                                        sizeof(int32_t), /*exact=*/false);
+      break;
+    case kTfLiteBool:
+      valid_bytes = HasExpectedByteSize(tensor->bytes, elements, sizeof(bool),
+                                        /*exact=*/false);
+      break;
+    case kTfLiteInt8:
+    case kTfLiteUInt8:
+      valid_bytes = tensor->bytes >= elements;
+      break;
+    case kTfLiteInt4:
+      valid_bytes = tensor->bytes >= (elements / 2) + (elements % 2);
+      break;
+    default:
+      break;
+  }
+  if (!valid_bytes) {
+    return absl::InvalidArgumentError(
+        absl::StrCat(opname, ": constant tensor has invalid byte size ",
+                     tensor->bytes, " for ", GetTensorDebugString(tensor)));
   }
   return absl::OkStatus();
 }
@@ -2582,7 +2661,8 @@ class ElementwiseOperationParser : public TFLiteOperationParser {
       ABSL_RETURN_IF_ERROR(PreGetInputTensor(context, tflite_node, 1, &input1));
       if (input0 == input1) {
         if (operation_type_ != ::ml_drift::OperationType::kMul &&
-            operation_type_ != ::ml_drift::OperationType::kAdd) {
+            operation_type_ != ::ml_drift::OperationType::kAdd &&
+            operation_type_ != ::ml_drift::OperationType::kDiv) {
           return absl::UnimplementedError(
               "No support of few identical inputs in the same operation.");
         }
@@ -2697,6 +2777,20 @@ class ElementwiseOperationParser : public TFLiteOperationParser {
           attr.param = 2.0f;
           node->operation.attributes = std::move(attr);
           reader->AddInput(node, 0);
+        } else if (operation_type_ == ::ml_drift::OperationType::kDiv) {
+          ::ml_drift::Value* in_val = reader->ReadValue(0);
+          node->operation.type = ToString(::ml_drift::OperationType::kCopy);
+          ::ml_drift::Value* copy_val = graph->NewValue();
+          copy_val->tensor.type = in_val->tensor.type;
+          copy_val->tensor.shape = in_val->tensor.shape;
+          graph->AddConsumer(node->id, in_val->id);
+          graph->SetProducer(node->id, copy_val->id);
+
+          ::ml_drift::Node* div_node = graph->NewNode();
+          div_node->operation.type = ToString(::ml_drift::OperationType::kDiv);
+          graph->AddConsumer(div_node->id, in_val->id);
+          graph->AddConsumer(div_node->id, copy_val->id);
+          node = div_node;
         }
       } else {
         int input_tensor0 = 0;
@@ -4822,16 +4916,26 @@ class Pooling2DOperationParser : public TFLiteOperationParser {
 
 class ReduceOperationParser : public TFLiteOperationParser {
  public:
-  explicit ReduceOperationParser(::ml_drift::OperationType operation_type)
-      : operation_type_(operation_type) {}
+  ReduceOperationParser(::ml_drift::OperationType operation_type,
+                        bool allow_quant_ops,
+                        const ModelBuilderOptions& options)
+      : operation_type_(operation_type),
+        allow_quant_ops_(allow_quant_ops),
+        options_(options) {}
 
   absl::Status IsSupported(const TfLiteContext* context,
                            const TfLiteNode* tflite_node,
                            const TfLiteRegistration* registration) final {
-    ABSL_RETURN_IF_ERROR(tflite::CheckGpuDelegateCompatibility(
-        context, tflite_node, registration));
-
-    ABSL_RETURN_IF_ERROR(PreCheckReadValue(context, tflite_node, 0));
+    const bool has_two_const_inputs =
+        CheckInputsConstsOutputs(context, tflite_node,
+                                 /*runtime_inputs=*/0, /*const_inputs=*/2,
+                                 /*outputs=*/1)
+            .ok();
+    if (!has_two_const_inputs) {
+      ABSL_RETURN_IF_ERROR(tflite::CheckGpuDelegateCompatibility(
+          context, tflite_node, registration));
+      ABSL_RETURN_IF_ERROR(PreCheckReadValue(context, tflite_node, 0));
+    }
 
     const auto* params =
         static_cast<const TfLiteReducerParams*>(tflite_node->builtin_data);
@@ -4842,13 +4946,16 @@ class ReduceOperationParser : public TFLiteOperationParser {
     const TfLiteTensor* axes = nullptr;
     ABSL_RETURN_IF_ERROR(PreGetInputTensor(context, tflite_node, 0, &input));
     ABSL_RETURN_IF_ERROR(PreGetInputTensor(context, tflite_node, 1, &axes));
+    TfLiteTensor* output = nullptr;
+    ABSL_RETURN_IF_ERROR(PreGetOutputTensor(context, tflite_node, 0, &output));
+    if (has_two_const_inputs) {
+      ABSL_RETURN_IF_ERROR(
+          PreCheckConstInputs(tflite_node, input, axes, output));
+    }
     for (int i = 0; i < tflite::NumElements(axes->dims); i++) {
       ABSL_RETURN_IF_ERROR(PreCheckAxisFromIndex(*input, axes->data.i32[i]));
     }
     if (!params->keep_dims) {
-      TfLiteTensor* output = nullptr;  // reader->GetOutputTensor(0);
-      ABSL_RETURN_IF_ERROR(
-          PreGetOutputTensor(context, tflite_node, 0, &output));
       ABSL_RETURN_IF_ERROR(PreCheckTensorShape(*output));
     }
     ABSL_RETURN_IF_ERROR(PreCheckOutputs(context, tflite_node));
@@ -4861,7 +4968,19 @@ class ReduceOperationParser : public TFLiteOperationParser {
              ::ml_drift::GraphFloat32* graph, ObjectReader* reader) final {
     ::ml_drift::Node* node = graph->NewNode();
     node->operation.type = ToString(operation_type_);
-    reader->AddInput(node, 0);
+    if (reader->IsConstantTensor(0)) {
+      const bool read_float16_constants_as_float32 =
+          !options_.enable_reduced_precision &&
+          reader->GetOutputTensor(0)->type == kTfLiteFloat32 &&
+          reader->GetInputTensor(0)->type == kTfLiteFloat16;
+      const ::ml_drift::Value* input0 =
+          read_float16_constants_as_float32
+              ? reader->AddFloat16ConstAsFloat32Input(0, /*layout=*/{})
+              : reader->AddConstInput(0, /*layout=*/{});
+      graph->AddConsumer(node->id, input0->id);
+    } else {
+      reader->AddInput(node, 0);
+    }
 
     ::ml_drift::ReduceAttributes attr;
     const TfLiteTensor* input = reader->GetInputTensor(0);
@@ -4902,7 +5021,80 @@ class ReduceOperationParser : public TFLiteOperationParser {
   }
 
  private:
+  absl::Status PreCheckConstInputs(const TfLiteNode* tflite_node,
+                                   const TfLiteTensor* input,
+                                   const TfLiteTensor* axes,
+                                   const TfLiteTensor* output) const {
+    if (tflite_node->inputs->size != 2) {
+      return absl::InvalidArgumentError("Applies only two input tensors.");
+    }
+    ABSL_RETURN_IF_ERROR(
+        PreCheckConstInputForGraph(input, ToString(operation_type_)));
+    const bool is_bool_reduce =
+        operation_type_ == ::ml_drift::OperationType::kReduceAll ||
+        operation_type_ == ::ml_drift::OperationType::kReduceAny;
+    if (is_bool_reduce != (input->type == kTfLiteBool)) {
+      return absl::UnimplementedError(absl::StrCat(
+          ToString(operation_type_), ": unsupported constant input type: ",
+          TfLiteTypeGetName(input->type)));
+    }
+    if (operation_type_ == ::ml_drift::OperationType::kMean &&
+        input->type == kTfLiteInt32) {
+      return absl::UnimplementedError(
+          "mean: int32 constant input is not supported.");
+    }
+    const bool is_quantized_const = input->type == kTfLiteInt8 ||
+                                    input->type == kTfLiteUInt8 ||
+                                    input->type == kTfLiteInt4;
+    if (is_quantized_const) {
+      const auto* out_quant_params =
+          static_cast<const TfLiteAffineQuantization*>(
+              output->quantization.params);
+      const bool valid_quant_output =
+          output->quantization.type == kTfLiteAffineQuantization &&
+          out_quant_params != nullptr && out_quant_params->scale != nullptr &&
+          out_quant_params->scale->size == 1 &&
+          out_quant_params->zero_point != nullptr &&
+          out_quant_params->zero_point->size > 0;
+      if (!allow_quant_ops_ || input->type == kTfLiteInt4 ||
+          !valid_quant_output) {
+        return absl::UnimplementedError(absl::StrCat(
+            ToString(operation_type_),
+            ": quantized constant input requires allow_quant_ops and "
+            "per-tensor affine-quantized output."));
+      }
+    }
+    if (input->type != output->type &&
+        !(input->type == kTfLiteFloat16 && output->type == kTfLiteFloat32)) {
+      return absl::InvalidArgumentError(
+          absl::StrCat(ToString(operation_type_),
+                       ": input and output types must match, got ",
+                       TfLiteTypeGetName(input->type), " and ",
+                       TfLiteTypeGetName(output->type)));
+    }
+    if (axes->type != kTfLiteInt32) {
+      return absl::UnimplementedError(absl::StrCat(
+          ToString(operation_type_), " supports int32 tensor for axes, got ",
+          TfLiteTypeGetName(axes->type)));
+    }
+    if (axes->dims == nullptr || axes->data.i32 == nullptr) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          ToString(operation_type_), ": invalid axes constant tensor."));
+    }
+    const std::optional<int> num_axes =
+        ComputeSafeNumElements(axes->dims, /*allow_zero_dim=*/true);
+    if (!num_axes.has_value() ||
+        !HasExpectedByteSize(axes->bytes, static_cast<size_t>(*num_axes),
+                             sizeof(int32_t), /*exact=*/false)) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          ToString(operation_type_), ": invalid axes constant tensor size."));
+    }
+    return absl::OkStatus();
+  }
+
   const ::ml_drift::OperationType operation_type_;
+  const bool allow_quant_ops_;
+  const ModelBuilderOptions options_;
 };
 
 class QuantizeOperationParser : public TFLiteOperationParser {
@@ -7523,7 +7715,7 @@ std::unique_ptr<TFLiteOperationParser> NewOperationParser(
           ::ml_drift::PoolingType::kMax);
     case kTfLiteBuiltinMean:
       return std::make_unique<ReduceOperationParser>(
-          ::ml_drift::OperationType::kMean);
+          ::ml_drift::OperationType::kMean, allow_quant_ops, options);
     case kTfLiteBuiltinMinimum:
       return std::make_unique<ElementwiseOperationParser>(
           ::ml_drift::OperationType::kMinimum);
@@ -7551,19 +7743,19 @@ std::unique_ptr<TFLiteOperationParser> NewOperationParser(
           ::ml_drift::OperationType::kPow);
     case kTfLiteBuiltinReduceAll:
       return std::make_unique<ReduceOperationParser>(
-          ::ml_drift::OperationType::kReduceAll);
+          ::ml_drift::OperationType::kReduceAll, allow_quant_ops, options);
     case kTfLiteBuiltinReduceAny:
       return std::make_unique<ReduceOperationParser>(
-          ::ml_drift::OperationType::kReduceAny);
+          ::ml_drift::OperationType::kReduceAny, allow_quant_ops, options);
     case kTfLiteBuiltinReduceMax:
       return std::make_unique<ReduceOperationParser>(
-          ::ml_drift::OperationType::kReduceMaximum);
+          ::ml_drift::OperationType::kReduceMaximum, allow_quant_ops, options);
     case kTfLiteBuiltinReduceMin:
       return std::make_unique<ReduceOperationParser>(
-          ::ml_drift::OperationType::kReduceMinimum);
+          ::ml_drift::OperationType::kReduceMinimum, allow_quant_ops, options);
     case kTfLiteBuiltinReduceProd:
       return std::make_unique<ReduceOperationParser>(
-          ::ml_drift::OperationType::kReduceProduct);
+          ::ml_drift::OperationType::kReduceProduct, allow_quant_ops, options);
     case kTfLiteBuiltinQuantize:
       if (allow_quant_ops) {
         return std::make_unique<QuantizeOperationParser>();
@@ -7640,7 +7832,7 @@ std::unique_ptr<TFLiteOperationParser> NewOperationParser(
           ::ml_drift::OperationType::kSub);
     case kTfLiteBuiltinSum:
       return std::make_unique<ReduceOperationParser>(
-          ::ml_drift::OperationType::kReduceSum);
+          ::ml_drift::OperationType::kReduceSum, allow_quant_ops, options);
     case kTfLiteBuiltinTanh:
       return std::make_unique<ElementwiseOperationParser>(
           ::ml_drift::OperationType::kTanh);

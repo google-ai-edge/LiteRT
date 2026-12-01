@@ -22,6 +22,7 @@
 
 #include "testing/base/public/gunit.h"
 #include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/ir_model.h"  // from @ml_drift
 #include "ml_drift/common/operations.h"  // from @ml_drift
 #include "ml_drift_delegate/tflite/convert/convert_testing_utils.h"
@@ -185,6 +186,140 @@ INSTANTIATE_TEST_SUITE_P(
       return absl::StrCat(info.param.expected_op_name,
                           info.param.keep_dims ? "KeepDims" : "NoKeepDims");
     });
+
+template <typename T>
+std::vector<uint8_t> ToBytes(const std::vector<T>& values) {
+  return std::vector<uint8_t>(
+      reinterpret_cast<const uint8_t*>(values.data()),
+      reinterpret_cast<const uint8_t*>(values.data() + values.size()));
+}
+
+class ConvertReduceConstInputTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    delegate_ = std::unique_ptr<TfLiteDelegate, void (*)(TfLiteDelegate*)>(
+        CreateStubDelegate({.apply_model_transformations = false}),
+        DeleteStubDelegate);
+  }
+
+  const ::ml_drift::ir::IrModel* GetIrModelFromBuilder(
+      SingleOpInterpreterBuilder& model_builder) {
+    interpreter_ = model_builder.Build();
+    if (!interpreter_) return nullptr;
+    if (interpreter_->ModifyGraphWithDelegate(delegate_.get()) != kTfLiteOk) {
+      return nullptr;
+    }
+    return GetIrModel(delegate_.get());
+  }
+
+  std::unique_ptr<TfLiteDelegate, void (*)(TfLiteDelegate*)> delegate_ = {
+      nullptr, [](TfLiteDelegate*) {}};
+  std::unique_ptr<::tflite::Interpreter> interpreter_;
+};
+
+TEST_F(ConvertReduceConstInputTest, ConstInputKeepDims) {
+  SingleOpInterpreterBuilder model(kTfLiteBuiltinReduceMax);
+  const std::vector<float> input_data(4 * 32, 1.0f);
+  const std::vector<uint8_t> input_bytes = ToBytes(input_data);
+  model.AddConstInput(kTfLiteFloat32, {1, 4, 1, 32}, input_bytes);
+
+  const std::vector<int32_t> axes = {2};
+  const std::vector<uint8_t> axes_bytes = ToBytes(axes);
+  model.AddConstInput(kTfLiteInt32, {1}, axes_bytes);
+
+  model.AddOutput(kTfLiteFloat32, {1, 4, 1, 32});
+  TfLiteReducerParams* params = reinterpret_cast<TfLiteReducerParams*>(
+      calloc(1, sizeof(TfLiteReducerParams)));
+  params->keep_dims = true;
+  model.SetParameters(params);
+
+  const ::ml_drift::ir::IrModel* ir_model = GetIrModelFromBuilder(model);
+  ASSERT_TRUE(ir_model);
+  ASSERT_EQ(ir_model->ops().size(), 2);
+  const ::ml_drift::ir::IrOp* const_op = ir_model->op(0);
+  const ::ml_drift::ir::IrOp* reduce_op = ir_model->op(1);
+  ASSERT_TRUE(const_op);
+  ASSERT_TRUE(reduce_op);
+  EXPECT_EQ(const_op->name, ToString(::ml_drift::OperationType::kConstant));
+  EXPECT_EQ(reduce_op->name,
+            ToString(::ml_drift::OperationType::kReduceMaximum));
+  ASSERT_EQ(const_op->outputs.size(), 1);
+  ASSERT_EQ(reduce_op->inputs.size(), 1);
+  EXPECT_EQ(reduce_op->inputs[0], const_op->outputs[0]);
+}
+
+TEST_F(ConvertReduceConstInputTest, ConstInputNoKeepDims) {
+  SingleOpInterpreterBuilder model(kTfLiteBuiltinReduceMax);
+  const std::vector<float> input_data(4 * 32, 1.0f);
+  const std::vector<uint8_t> input_bytes = ToBytes(input_data);
+  model.AddConstInput(kTfLiteFloat32, {1, 4, 1, 32}, input_bytes);
+
+  const std::vector<int32_t> axes = {2};
+  const std::vector<uint8_t> axes_bytes = ToBytes(axes);
+  model.AddConstInput(kTfLiteInt32, {1}, axes_bytes);
+
+  model.AddOutput(kTfLiteFloat32, {1, 4, 32});
+  TfLiteReducerParams* params = reinterpret_cast<TfLiteReducerParams*>(
+      calloc(1, sizeof(TfLiteReducerParams)));
+  params->keep_dims = false;
+  model.SetParameters(params);
+
+  const ::ml_drift::ir::IrModel* ir_model = GetIrModelFromBuilder(model);
+  ASSERT_TRUE(ir_model);
+  ASSERT_EQ(ir_model->ops().size(), 3);
+  EXPECT_EQ(ir_model->op(0)->name,
+            ToString(::ml_drift::OperationType::kConstant));
+  EXPECT_EQ(ir_model->op(1)->name,
+            ToString(::ml_drift::OperationType::kReduceMaximum));
+  EXPECT_EQ(ir_model->op(2)->name,
+            ToString(::ml_drift::OperationType::kReshape));
+  ASSERT_EQ(ir_model->op(0)->outputs.size(), 1);
+  ASSERT_EQ(ir_model->op(1)->inputs.size(), 1);
+  EXPECT_EQ(ir_model->op(1)->inputs[0], ir_model->op(0)->outputs[0]);
+}
+
+TEST_F(ConvertReduceConstInputTest, Fp16ConstInputAsFloat32NoKeepDims) {
+  SingleOpInterpreterBuilder model(kTfLiteBuiltinReduceMax);
+  const std::vector<uint16_t> input_data(4 * 32, 0x3C00);  // 1.0 in fp16
+  const std::vector<uint8_t> input_bytes = ToBytes(input_data);
+  model.AddConstInput(kTfLiteFloat16, {1, 4, 1, 32}, input_bytes);
+
+  const std::vector<int32_t> axes = {2};
+  const std::vector<uint8_t> axes_bytes = ToBytes(axes);
+  model.AddConstInput(kTfLiteInt32, {1}, axes_bytes);
+
+  model.AddOutput(kTfLiteFloat32, {1, 4, 32});
+  TfLiteReducerParams* params = reinterpret_cast<TfLiteReducerParams*>(
+      calloc(1, sizeof(TfLiteReducerParams)));
+  params->keep_dims = false;
+  model.SetParameters(params);
+
+  auto fp32_delegate =
+      std::unique_ptr<TfLiteDelegate, void (*)(TfLiteDelegate*)>(
+          CreateStubDelegate({.enable_reduced_precision = false,
+                              .apply_model_transformations = false}),
+          DeleteStubDelegate);
+  interpreter_ = model.Build();
+  ASSERT_TRUE(interpreter_);
+  ASSERT_EQ(interpreter_->ModifyGraphWithDelegate(fp32_delegate.get()),
+            kTfLiteOk);
+
+  const ::ml_drift::ir::IrModel* ir_model = GetIrModel(fp32_delegate.get());
+  ASSERT_TRUE(ir_model);
+  ASSERT_EQ(ir_model->ops().size(), 3);
+  EXPECT_EQ(ir_model->op(0)->name,
+            ToString(::ml_drift::OperationType::kConstant));
+  EXPECT_EQ(ir_model->op(1)->name,
+            ToString(::ml_drift::OperationType::kReduceMaximum));
+  EXPECT_EQ(ir_model->op(2)->name,
+            ToString(::ml_drift::OperationType::kReshape));
+  ASSERT_EQ(ir_model->op(0)->outputs.size(), 1);
+  EXPECT_EQ(ir_model->tensor(ir_model->op(0)->outputs[0])->desc.GetDataType(),
+            ::ml_drift::DataType::kFloat32);
+  ASSERT_EQ(ir_model->op(1)->outputs.size(), 1);
+  EXPECT_EQ(ir_model->tensor(ir_model->op(1)->outputs[0])->desc.GetDataType(),
+            ::ml_drift::DataType::kFloat32);
+}
 
 }  // namespace
 }  // namespace litert::ml_drift::ir
