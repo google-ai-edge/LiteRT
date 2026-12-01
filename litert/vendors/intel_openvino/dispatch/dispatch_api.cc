@@ -42,6 +42,7 @@
 #include "litert/vendors/intel_openvino/dispatch/invocation_context.h"
 #include "absl/strings/str_format.h"  // from @com_google_absl
 #include "litert/vendors/intel_openvino/dispatch/openvino_tensor_buffer.h"
+#include "litert/vendors/intel_openvino/dispatch/weight_bank_runtime.h"
 #include "litert/vendors/intel_openvino/openvino_version_info.h"
 
 namespace litert {
@@ -559,6 +560,9 @@ extern "C" LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchQueryInterface(
   }
   if (litert_runtime_version.major >= 1) {
     if (interface_id == kLiteRtInterfaceBasic) {
+      // The runtime's Dispatch ABI version tells which LiteRtMemBuffer layout
+      // it passes (os_file_handle since 1.1).
+      litert::openvino::SetRuntimeDispatchAbiVersion(litert_runtime_version);
       *out_interface = &TheInterface;
       return kLiteRtStatusOk;
     } else if (interface_id == kLiteRtInterfaceCustomTensorBufferHandlers) {
