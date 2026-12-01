@@ -14,6 +14,7 @@
 
 #include "litert/core/model/ops/select.h"
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -23,11 +24,16 @@
 #include "litert/c/litert_common.h"
 #include "litert/core/model/model.h"
 #include "litert/core/model/shape_inference_types.h"
+#include "litert/core/util/tensor_layout_util.h"
+#include "litert/test/matchers.h"
 
 namespace litert::internal {
 namespace {
 
+using ::testing::Each;
 using ::testing::ElementsAre;
+using ::testing::litert::IsError;
+using ::testing::litert::IsOk;
 
 TEST(SelectOpTest, SimpleSelectSameShape) {
   LiteRtOpT op;
@@ -126,29 +132,33 @@ TEST(SelectOpTest, SelectWithIncompatible) {
 }
 
 TEST(SelectOpTest, ReferenceSelectSameShape) {
-  const bool cond[] = {true, false, true, false};
-  std::vector<float> a = {1.0f, 2.0f, 3.0f, 4.0f};
-  std::vector<float> b = {10.0f, 20.0f, 30.0f, 40.0f};
-  std::vector<float> out(4);
-  int32_t dims[] = {4};
+  static constexpr std::array<bool, 4> kCond = {true, false, true, false};
+  static constexpr std::array<float, 4> kA = {1.0f, 2.0f, 3.0f, 4.0f};
+  static constexpr std::array<float, 4> kB = {10.0f, 20.0f, 30.0f, 40.0f};
+  static constexpr std::array<int32_t, 1> kDims = {4};
+  std::array<float, 4> out = {};
 
-  ReferenceSelect(cond, dims, 1, a.data(), dims, 1, b.data(), dims, 1,
-                  out.data(), dims, 1);
+  EXPECT_THAT(
+      ReferenceSelect(kCond.data(), kDims.data(), 1, kA.data(), kDims.data(), 1,
+                      kB.data(), kDims.data(), 1, out.data(), kDims.data(), 1),
+      IsOk());
 
   EXPECT_THAT(out, ElementsAre(1.0f, 20.0f, 3.0f, 40.0f));
 }
 
 TEST(SelectOpTest, ReferenceSelectBroadcastCondition) {
-  const bool cond[] = {true, false};
-  std::vector<float> a = {1.0f, 2.0f, 3.0f, 4.0f};
-  std::vector<float> b = {10.0f, 20.0f, 30.0f, 40.0f};
-  std::vector<float> out(4);
-  int32_t cond_dims[] = {2, 1};
-  int32_t data_dims[] = {2, 2};
-  int32_t out_dims[] = {2, 2};
+  static constexpr std::array<bool, 2> kCond = {true, false};
+  static constexpr std::array<float, 4> kA = {1.0f, 2.0f, 3.0f, 4.0f};
+  static constexpr std::array<float, 4> kB = {10.0f, 20.0f, 30.0f, 40.0f};
+  static constexpr std::array<int32_t, 2> kCondDims = {2, 1};
+  static constexpr std::array<int32_t, 2> kDataDims = {2, 2};
+  static constexpr std::array<int32_t, 2> kOutDims = {2, 2};
+  std::array<float, 4> out = {};
 
-  ReferenceSelect(cond, cond_dims, 2, a.data(), data_dims, 2,
-                  b.data(), data_dims, 2, out.data(), out_dims, 2);
+  EXPECT_THAT(ReferenceSelect(kCond.data(), kCondDims.data(), 2, kA.data(),
+                              kDataDims.data(), 2, kB.data(), kDataDims.data(),
+                              2, out.data(), kOutDims.data(), 2),
+              IsOk());
 
   EXPECT_THAT(out, ElementsAre(1.0f, 2.0f, 30.0f, 40.0f));
 }
@@ -164,6 +174,208 @@ TEST(SelectOpTest, RejectsInvalidOutputShapesCount) {
   std::vector<Dims> two_outputs(2);
   EXPECT_EQ(InferSelect(op, absl::MakeSpan(input_shapes), two_outputs),
             kLiteRtStatusErrorInvalidArgument);
+}
+
+TEST(SelectOpTest, ReferenceSelectEmptyShapesWithNullBuffersSucceeds) {
+  static constexpr std::array<int32_t, 1> kEmpty1D = {0};
+
+  EXPECT_THAT(
+      ReferenceSelect<float>(/*cond_data=*/nullptr, kEmpty1D.data(), 1,
+                             /*a_data=*/nullptr, kEmpty1D.data(), 1,
+                             /*b_data=*/nullptr, kEmpty1D.data(), 1,
+                             /*output_data=*/nullptr, kEmpty1D.data(), 1),
+      IsOk());
+  EXPECT_THAT(ReferenceSelect<float>(ConstTensorView<bool>{{}, kEmpty1D},
+                                     ConstTensorView<float>{{}, kEmpty1D},
+                                     ConstTensorView<float>{{}, kEmpty1D},
+                                     TensorView<float>{{}, kEmpty1D}),
+              IsOk());
+}
+
+TEST(SelectOpTest, ReferenceSelectRejectsIncompatibleOutputShape) {
+  static constexpr std::array<bool, 2> kCond = {true, false};
+  static constexpr std::array<float, 2> kA = {1.0f, 2.0f};
+  static constexpr std::array<float, 1> kB = {3.0f};
+  static constexpr std::array<int32_t, 1> kDims1 = {1};
+  static constexpr std::array<int32_t, 1> kDims2 = {2};
+  static constexpr std::array<int32_t, 1> kDims3 = {3};
+  std::array<float, 3> out = {-5.0f, -5.0f, -5.0f};
+
+  EXPECT_THAT(ReferenceSelect<float>(kCond.data(), kDims2.data(), 1, kA.data(),
+                                     kDims2.data(), 1, kB.data(), kDims1.data(),
+                                     1, out.data(), kDims3.data(), 1),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(out, Each(-5.0f));
+}
+
+TEST(SelectOpTest, ReferenceSelectRejectsIncompatibleInputShapes) {
+  static constexpr std::array<bool, 2> kCond = {true, false};
+  static constexpr std::array<float, 2> kA = {1.0f, 2.0f};
+  static constexpr std::array<float, 3> kB = {3.0f, 4.0f, 5.0f};
+  static constexpr std::array<int32_t, 1> kDims2 = {2};
+  static constexpr std::array<int32_t, 1> kDims3 = {3};
+  std::array<float, 2> out = {-5.0f, -5.0f};
+
+  EXPECT_THAT(ReferenceSelect<float>(kCond.data(), kDims2.data(), 1, kA.data(),
+                                     kDims2.data(), 1, kB.data(), kDims3.data(),
+                                     1, out.data(), kDims2.data(), 1),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(out, Each(-5.0f));
+}
+
+TEST(SelectOpTest, ReferenceSelectSupportsRankAboveEight) {
+  static constexpr std::array<int32_t, 9> kDims = {1, 1, 1, 1, 1, 1, 1, 1, 2};
+  static constexpr std::array<bool, 2> kCond = {true, false};
+  static constexpr std::array<float, 2> kA = {1.0f, 2.0f};
+  static constexpr std::array<float, 2> kB = {10.0f, 20.0f};
+  std::array<float, 2> out = {};
+
+  EXPECT_THAT(ReferenceSelect<float>(kCond.data(), kDims.data(), 9, kA.data(),
+                                     kDims.data(), 9, kB.data(), kDims.data(),
+                                     9, out.data(), kDims.data(), 9),
+              IsOk());
+  EXPECT_THAT(out, ElementsAre(1.0f, 20.0f));
+}
+
+TEST(SelectOpTest, ReferenceSelectSupportsRankZeroScalar) {
+  static constexpr std::array<bool, 1> kCond = {false};
+  static constexpr std::array<float, 1> kA = {1.0f};
+  static constexpr std::array<float, 1> kB = {2.0f};
+  std::array<float, 1> out = {};
+
+  EXPECT_THAT(ReferenceSelect<float>(
+                  kCond.data(), /*cond_dims=*/nullptr, /*cond_rank=*/0,
+                  kA.data(), /*a_dims=*/nullptr, /*a_rank=*/0, kB.data(),
+                  /*b_dims=*/nullptr, /*b_rank=*/0, out.data(),
+                  /*output_dims=*/nullptr, /*rank=*/0),
+              IsOk());
+  EXPECT_THAT(out, ElementsAre(2.0f));
+
+  out = {};
+  static constexpr std::array<bool, 1> kTrueCond = {true};
+  EXPECT_THAT(ReferenceSelect<float>(
+                  ConstTensorView<bool>{kTrueCond, /*dims=*/{}},
+                  ConstTensorView<float>{kA, /*dims=*/{}},
+                  ConstTensorView<float>{kB, /*dims=*/{}},
+                  TensorView<float>{absl::MakeSpan(out), /*dims=*/{}}),
+              IsOk());
+  EXPECT_THAT(out, ElementsAre(1.0f));
+}
+
+TEST(SelectOpTest, ReferenceSelectBroadcastsAllThreeOperandsInOnePass) {
+  static constexpr std::array<int32_t, 3> kCondDims = {2, 1, 1};
+  static constexpr std::array<int32_t, 3> kADims = {1, 2, 1};
+  static constexpr std::array<int32_t, 3> kBDims = {1, 1, 2};
+  static constexpr std::array<int32_t, 3> kOutDims = {2, 2, 2};
+  static constexpr std::array<bool, 2> kCond = {true, false};
+  static constexpr std::array<int32_t, 2> kA = {10, 20};
+  static constexpr std::array<int32_t, 2> kB = {100, 200};
+  std::array<int32_t, 8> out;
+  out.fill(-1);
+
+  EXPECT_THAT(ReferenceSelect<int32_t>(
+                  ConstTensorView<bool>{kCond, kCondDims},
+                  ConstTensorView<int32_t>{kA, kADims},
+                  ConstTensorView<int32_t>{kB, kBDims},
+                  TensorView<int32_t>{absl::MakeSpan(out), kOutDims}),
+              IsOk());
+  EXPECT_THAT(out, ElementsAre(10, 10, 20, 20, 100, 200, 100, 200));
+}
+
+TEST(SelectOpTest, ReferenceSelectRejectsOverExpandedOutputAndSmallBuffers) {
+  static constexpr std::array<int32_t, 1> kOneDim = {1};
+  static constexpr std::array<int32_t, 2> kExpandedDims = {2, 3};
+  static constexpr std::array<bool, 1> kCond = {true};
+  static constexpr std::array<float, 1> kA = {1.0f};
+  static constexpr std::array<float, 1> kB = {2.0f};
+  std::array<float, 6> out;
+  out.fill(-5.0f);
+
+  EXPECT_THAT(ReferenceSelect<float>(
+                  ConstTensorView<bool>{kCond, kOneDim},
+                  ConstTensorView<float>{kA, kOneDim},
+                  ConstTensorView<float>{kB, kOneDim},
+                  TensorView<float>{absl::MakeSpan(out), kExpandedDims}),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(ReferenceSelect<float>(
+                  ConstTensorView<bool>{absl::Span<const bool>(), kOneDim},
+                  ConstTensorView<float>{kA, kOneDim},
+                  ConstTensorView<float>{kB, kOneDim},
+                  TensorView<float>{absl::MakeSpan(out), kOneDim}),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(ReferenceSelect<float>(
+                  ConstTensorView<bool>{kCond, kOneDim},
+                  ConstTensorView<float>{absl::Span<const float>(), kOneDim},
+                  ConstTensorView<float>{kB, kOneDim},
+                  TensorView<float>{absl::MakeSpan(out), kOneDim}),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(ReferenceSelect<float>(
+                  ConstTensorView<bool>{kCond, kOneDim},
+                  ConstTensorView<float>{kA, kOneDim},
+                  ConstTensorView<float>{absl::Span<const float>(), kOneDim},
+                  TensorView<float>{absl::MakeSpan(out), kOneDim}),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(
+      ReferenceSelect<float>(ConstTensorView<bool>{kCond, kOneDim},
+                             ConstTensorView<float>{kA, kOneDim},
+                             ConstTensorView<float>{kB, kOneDim},
+                             TensorView<float>{absl::Span<float>(), kOneDim}),
+      IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(out, Each(-5.0f));
+}
+
+TEST(SelectOpTest, ReferenceSelectRawPointersRejectInvalidRankAndNullBuffers) {
+  static constexpr std::array<bool, 1> kCond = {true};
+  static constexpr std::array<float, 1> kA = {1.0f};
+  static constexpr std::array<float, 1> kB = {2.0f};
+  static constexpr std::array<int32_t, 1> kDims = {1};
+  std::array<float, 1> out = {-5.0f};
+
+  EXPECT_THAT(
+      ReferenceSelect<float>(kCond.data(), kDims.data(), /*cond_rank=*/-1,
+                             kA.data(), kDims.data(), 1, kB.data(),
+                             kDims.data(), 1, out.data(), kDims.data(), 1),
+      IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(
+      ReferenceSelect<float>(kCond.data(), kDims.data(), 1, kA.data(),
+                             kDims.data(), /*a_rank=*/-1, kB.data(),
+                             kDims.data(), 1, out.data(), kDims.data(), 1),
+      IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(
+      ReferenceSelect<float>(kCond.data(), kDims.data(), 1, kA.data(),
+                             kDims.data(), 1, kB.data(), kDims.data(),
+                             /*b_rank=*/-1, out.data(), kDims.data(), 1),
+      IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(ReferenceSelect<float>(kCond.data(), kDims.data(), 1, kA.data(),
+                                     kDims.data(), 1, kB.data(), kDims.data(),
+                                     1, out.data(), kDims.data(), /*rank=*/-1),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(
+      ReferenceSelect<float>(kCond.data(), /*cond_dims=*/nullptr, 1, kA.data(),
+                             kDims.data(), 1, kB.data(), kDims.data(), 1,
+                             out.data(), kDims.data(), 1),
+      IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(
+      ReferenceSelect<float>(
+          /*cond_data=*/nullptr, kDims.data(), 1, kA.data(), kDims.data(), 1,
+          kB.data(), kDims.data(), 1, out.data(), kDims.data(), 1),
+      IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(
+      ReferenceSelect<float>(kCond.data(), kDims.data(), 1, /*a_data=*/nullptr,
+                             kDims.data(), 1, kB.data(), kDims.data(), 1,
+                             out.data(), kDims.data(), 1),
+      IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(
+      ReferenceSelect<float>(kCond.data(), kDims.data(), 1, kA.data(),
+                             kDims.data(), 1, /*b_data=*/nullptr, kDims.data(),
+                             1, out.data(), kDims.data(), 1),
+      IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(
+      ReferenceSelect<float>(kCond.data(), kDims.data(), 1, kA.data(),
+                             kDims.data(), 1, kB.data(), kDims.data(), 1,
+                             /*output_data=*/nullptr, kDims.data(), 1),
+      IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(out, ElementsAre(-5.0f));
 }
 
 }  // namespace
