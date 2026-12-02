@@ -24,6 +24,7 @@
 #include "absl/log/absl_check.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
@@ -73,12 +74,27 @@ absl::Status CheckInputsConstsOutputs(const TfLiteContext* context,
 void ConvertFloat16ToFloat32(size_t num_elements, const uint16_t* src,
                              float* dst);
 
+// Validates that `tensor` has either no quantization or valid affine
+// quantization parameters for DequantizeConstantTensor / CopyFloat32Data.
+absl::Status ValidateFloat32ConvertibleQuantization(const TfLiteTensor& tensor);
+
 template <typename T>
-inline void DequantizeConstantTensor(const TfLiteTensor& tensor,
-                                     const T* source_data,
-                                     float* dequantized_data) {
-  TfLiteAffineQuantization* quant_params =
-      static_cast<TfLiteAffineQuantization*>(tensor.quantization.params);
+inline absl::Status DequantizeConstantTensor(const TfLiteTensor& tensor,
+                                             const T* source_data,
+                                             float* dequantized_data) {
+  ABSL_RETURN_IF_ERROR(ValidateFloat32ConvertibleQuantization(tensor));
+  const int num_elements = ::tflite::NumElements(&tensor);
+  if (tensor.quantization.type == kTfLiteNoQuantization) {
+    for (int i = 0; i < num_elements; ++i) {
+      dequantized_data[i] = static_cast<float>(source_data[i]);
+    }
+    return absl::OkStatus();
+  }
+  if (num_elements == 0) {
+    return absl::OkStatus();
+  }
+  const auto* quant_params =
+      static_cast<const TfLiteAffineQuantization*>(tensor.quantization.params);
   if (quant_params->scale->size > 1) {
     // Tensor is per-channel quantized.
     ::tflite::PerChannelDequantizationParams op_params;
@@ -106,6 +122,7 @@ inline void DequantizeConstantTensor(const TfLiteTensor& tensor,
         op_params, ::tflite::GetTensorShape(&tensor), source_data,
         ::tflite::GetTensorShape(&tensor), dequantized_data);
   }
+  return absl::OkStatus();
 }
 
 template <typename T>

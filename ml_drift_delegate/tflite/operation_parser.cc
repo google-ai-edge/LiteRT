@@ -217,11 +217,13 @@ absl::Status PreCheckCopyData(const TfLiteTensor& src, float* dst) {
   switch (src.type) {
     case kTfLiteFloat32:
     case kTfLiteFloat16:
+    case kTfLiteBool:
+      return absl::OkStatus();
     case kTfLiteInt4:
     case kTfLiteInt8:
     case kTfLiteUInt8:
     case kTfLiteInt32:
-      return absl::OkStatus();
+      return ValidateFloat32ConvertibleQuantization(src);
     default:
       return absl::InvalidArgumentError(
           "Unsupported data type for float32 tensor");

@@ -18,6 +18,7 @@
 
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
+#include "absl/status/status.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "ml_drift_delegate/tflite/ir_model_builder_helper.h"
 #include "ml_drift_delegate/tflite/support/support_aux.h"
@@ -98,6 +99,19 @@ bool IsBinaryOpSupported(
     absl::StrAppend(error, "Invalid 2 constant inputs: ", input0_id, " & ",
                     input1_id);
     return false;
+  }
+  if (IsConstantTensor(&input0) || IsConstantTensor(&input1)) {
+    const TfLiteTensor& const_input =
+        IsConstantTensor(&input0) ? input0 : input1;
+    if (const_input.type == kTfLiteInt4 || const_input.type == kTfLiteInt8 ||
+        const_input.type == kTfLiteUInt8) {
+      if (const absl::Status status =
+              ValidateFloat32ConvertibleQuantization(const_input);
+          !status.ok()) {
+        *error = std::string(status.message());
+        return false;
+      }
+    }
   }
   // Check fused activation.
   TfLiteFusedActivation activation;

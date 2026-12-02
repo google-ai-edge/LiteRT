@@ -611,5 +611,39 @@ INSTANTIATE_TEST_SUITE_P(
           TfLiteTypeGetName(std::get<1>(info.param)));
     });
 
+TEST(BinaryArithmeticSupportTest, RejectsNonAffineAndMalformedConstInput) {
+  OpParams params;
+  // Blockwise quantized constant input must be rejected.
+  {
+    StubContextBuilder context_builder;
+    const int a = context_builder.AddTensor(kTfLiteInt8, kDefaultDims);
+    const int b = context_builder.AddConstTensor(kTfLiteInt8, kDefaultDims);
+    const int c = context_builder.AddTensor(kTfLiteInt8, kDefaultDims);
+    context_builder.SetOp(kTfLiteBuiltinAdd, /*version=*/2,
+                          params.Get(kTfLiteBuiltinAdd),
+                          /*inputs=*/{a, b}, /*outputs=*/{c});
+    TfLiteContext* context = context_builder.Build();
+    ASSERT_TRUE(context != nullptr);
+    TfLiteBlockwiseQuantizationV2 bw = {};
+    context->tensors[b].quantization = {kTfLiteBlockwiseQuantizationV2, &bw};
+    EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+    context->tensors[b].quantization = {kTfLiteNoQuantization, nullptr};
+  }
+  // Malformed affine quantized constant input (null params) must be rejected.
+  {
+    StubContextBuilder context_builder;
+    const int a = context_builder.AddTensor(kTfLiteInt8, kDefaultDims);
+    const int b = context_builder.AddConstTensor(kTfLiteInt8, kDefaultDims);
+    const int c = context_builder.AddTensor(kTfLiteInt8, kDefaultDims);
+    context_builder.SetOp(kTfLiteBuiltinAdd, /*version=*/2,
+                          params.Get(kTfLiteBuiltinAdd),
+                          /*inputs=*/{a, b}, /*outputs=*/{c});
+    TfLiteContext* context = context_builder.Build();
+    ASSERT_TRUE(context != nullptr);
+    context->tensors[b].quantization = {kTfLiteAffineQuantization, nullptr};
+    EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+  }
+}
+
 }  // namespace
 }  // namespace litert::ml_drift::ir
