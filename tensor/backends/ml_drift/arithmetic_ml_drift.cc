@@ -475,12 +475,16 @@ absl::StatusOr<ScaleZpInfo> CreateScaleAndZeroPointToFCTensor(
     return absl::InvalidArgumentError("Unsupported quantization type");
   }
 
-  std::string scale_key;
-  std::string zp_key;
+  const std::string scale_key =
+      out_info.name.empty()
+          ? std::string()
+          : absl::StrCat(out_info.name, ":scale:",
+                         static_cast<int>(float_type));
+  const std::string zp_key =
+      out_info.name.empty()
+          ? std::string()
+          : absl::StrCat(out_info.name, ":zp:", static_cast<int>(float_type));
   if (!out_info.name.empty()) {
-    scale_key =
-        absl::StrCat(out_info.name, ":scale:", static_cast<int>(float_type));
-    zp_key = absl::StrCat(out_info.name, ":zp:", static_cast<int>(float_type));
     auto scale_it = ctx.weight_name_to_handle.find(scale_key);
     if (scale_it != ctx.weight_name_to_handle.end()) {
       auto zp_it = ctx.weight_name_to_handle.find(zp_key);
@@ -648,6 +652,11 @@ CreateAdditiveZeroPointTensor(MlDriftBuildContext& ctx,
         return handle;
       }
     }
+  }
+  if (info.buffer == nullptr) {
+    return absl::FailedPreconditionError(absl::StrCat(
+        "Bufferless weight stub '", info.name,
+        "' is missing a cached additive zero-point descriptor."));
   }
   ml_drift::Tensor<ml_drift::OHWI, ml_drift::DataType::kFloat32> values;
   values.shape = scale_zp_shape;
@@ -1302,6 +1311,15 @@ absl::Status OpMixin<FullyConnectedOperation, MlDriftMixinTag>::ToMlDrift(
                               ShapeToOHWI(weights_info.shape));
   const ml_drift::GpuModelBuilder::TensorHandle* bias_ptr =
       bias.has_value() ? &bias.value() : nullptr;
+  const auto has_additive_zp = [&](bool has_zero_point) {
+    if (!has_zero_point || weights_info.buffer != nullptr) return true;
+    if (weights_info.name.empty()) return false;
+    const std::string key = absl::StrCat(weights_info.name, ":zp_add:",
+                                         static_cast<int>(float_type));
+    return ctx.weight_name_to_handle.contains(key) ||
+           (ctx.shared_weight_descriptors != nullptr &&
+            ctx.shared_weight_descriptors->contains(key));
+  };
   ml_drift::GpuModelBuilder::TensorHandle out;
   if (weights_info.type == Type::kFP32) {
     auto actual_input = input;
@@ -1356,6 +1374,7 @@ absl::Status OpMixin<FullyConnectedOperation, MlDriftMixinTag>::ToMlDrift(
     const bool int8_activations =
         ctx.allow_8bit_convs && sum_i_it != ctx.weight_sum_i.end() &&
         scale_zp_shape.i == 1 &&
+        has_additive_zp(zero_point_handle.has_value()) &&
         total_spatial >=
             Int8ActivationFcMinTokens(gpu_info, src_shape, weights_info.type) &&
         fc_spatial_size > max_fc_spatial &&
@@ -1421,6 +1440,7 @@ absl::Status OpMixin<FullyConnectedOperation, MlDriftMixinTag>::ToMlDrift(
     const bool int8_activations =
         ctx.allow_8bit_convs && sum_i_it != ctx.weight_sum_i.end() &&
         scale_zp_shape.i == 1 &&
+        has_additive_zp(zero_point_handle.has_value()) &&
         total_spatial >=
             Int8ActivationFcMinTokens(gpu_info, src_shape, weights_info.type) &&
         fc_spatial_size > max_fc_spatial &&
@@ -1478,6 +1498,7 @@ absl::Status OpMixin<FullyConnectedOperation, MlDriftMixinTag>::ToMlDrift(
     const bool int8_activations =
         ctx.allow_8bit_convs && sum_i_it != ctx.weight_sum_i.end() &&
         scale_zp_shape.i == 1 &&
+        has_additive_zp(zero_point_handle.has_value()) &&
         total_spatial >=
             Int8ActivationFcMinTokens(gpu_info, src_shape, weights_info.type) &&
         fc_spatial_size > max_fc_spatial &&

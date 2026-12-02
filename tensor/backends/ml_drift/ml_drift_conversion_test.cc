@@ -545,6 +545,52 @@ TEST_F(MlDriftConversionTest, FullyConnectedOp) {
               })));
 }
 
+TEST_F(MlDriftConversionTest, BufferlessWeightStubTakesZeroPointsFromCache) {
+  // The `:scale:` descriptor a cold start persisted for "stub.weight".
+  ml_drift::Tensor<ml_drift::OHWI, ml_drift::DataType::kFloat32> scales;
+  scales.shape = ml_drift::OHWI(4, 1, 1, 2);
+  scales.data.assign(8, 0.25f);
+  ml_drift::TensorDescriptor scale_desc;
+  ml_drift::ScaleOrZeroPointToTensorDesc(model_builder_->gpu_info(), scales,
+                                         ml_drift::DataType::kFloat32)
+      .CopyWithoutData(&scale_desc);
+  const int dt = static_cast<int>(ml_drift::DataType::kFloat32);
+  const std::string scale_key = absl::StrCat("stub.weight:scale:", dt);
+  const std::string zp_key = absl::StrCat("stub.weight:zp:", dt);
+  {
+    absl::flat_hash_map<std::string, ml_drift::TensorDescriptor> shared;
+    // The packed weight: bufferless stubs are only bound when it is cached.
+    shared.emplace("stub.weight", ml_drift::TensorDescriptor());
+    shared.emplace(scale_key, scale_desc);
+    ml_drift::GpuModelBuilder builder(model_builder_->gpu_info(), {},
+                                      ml_drift::CalculationsPrecision::kF32,
+                                      ml_drift::TensorStorageType::kBuffer);
+    MlDriftBuildContext ctx;
+    ctx.gpu_model_builder = &builder;
+    ctx.default_float_type = ml_drift::DataType::kFloat32;
+    ctx.shared_weight_descriptors = &shared;
+    // A warm-cache stub of an affine (e.g. `Q4_K`) weight whose float zero
+    // points were all 0 on cold start, so that no `:zp:` was cached: no
+    // buffer, placeholder scales and non-zero placeholder zero points.
+    TensorMLD x({.type = Type::kFP32, .shape = {1, 2, 64}});
+    TensorMLD w({.name = "stub.weight",
+                 .type = Type::kI4,
+                 .shape = {4, 64},
+                 .quantization = std::make_shared<BlockwiseQuantization>(
+                     std::vector<float>(8, 1.0f),
+                     ZeroPoints::Float(std::vector<float>(8, 1.0f)),
+                     /*block_size=*/32, /*quantized_dimension=*/0)});
+    ctx.graph_tensor_to_handle[w.GetRaw()] = builder.AddTensor(
+        ml_drift::BHWC(1, 1, 1, 128), ml_drift::DataType::kUint8);
+    TensorMLD out = FullyConnected(x, w);
+    // The cached `:scale:` is bound and, since no `:zp:` was cached, the
+    // placeholder zero points don't make the kernel affine.
+    ASSERT_OK(AppendGpuModelBuilder(ctx, {out}));
+    EXPECT_TRUE(ctx.weight_name_to_handle.contains(scale_key));
+    EXPECT_FALSE(ctx.weight_name_to_handle.contains(zp_key));
+  }
+}
+
 TEST_F(MlDriftConversionTest, ReshapeOp) {
   TensorMLD input({.type = Type::kFP32, .shape = {1, 2, 2, 1}});
   TensorMLD output = Reshape(input, {1, 4});
