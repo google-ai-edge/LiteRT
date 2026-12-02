@@ -179,6 +179,9 @@ class XnnpackRunner : public NnpackRunner {
     return XNN_VALUE_FLAG_EXTERNAL_OUTPUT;
   }
 
+  void OnShapesChanged() override { setup_dirty_ = true; }
+  void OnExternalBuffersMutated() override { setup_dirty_ = true; }
+
   absl::Status CreateRuntime() override;
   absl::Status SetExternalValueShape(uint32_t id,
                                      absl::Span<const size_t> dims) override;

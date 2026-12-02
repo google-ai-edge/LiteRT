@@ -568,6 +568,28 @@ TEST(ArithmeticXnnpackTest, SliceWorks) {
               IsOkAndHolds(Pointwise(FloatEq(), expected_output)));
 }
 
+TEST(ArithmeticXnnpackTest, SliceWithNegativeBeginToTheEndWorks) {
+  XnnTensor input({.name = "input", .type = Type::kFP32, .shape = {1, 2, 4}});
+  XnnTensor output = Slice(input, {0, 0, -2}, {1, 2, 2});
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(auto runner, XnnpackRunner::Create({output}));
+  ASSERT_THAT(
+      runner.SetInputAsCopy(input, to_array<float>(1, 2, 3, 4, 5, 6, 7, 8)),
+      IsOk());
+  ASSERT_THAT(runner.Run(), IsOk());
+  EXPECT_THAT(runner.ReadOutputAs<float>(output),
+              IsOkAndHolds(Pointwise(FloatEq(), {3.0f, 4.0f, 7.0f, 8.0f})));
+}
+
+TEST(ArithmeticXnnpackTest, SliceRejectsNegativeBeginPastTheEnd) {
+  XnnTensor input({.name = "input", .type = Type::kFP32, .shape = {1, 2, 4}});
+  // `begin = -2` leaves 2 elements, so `size = 3` runs past the end.
+  XnnTensor output = Slice(input, {0, 0, -2}, {1, 2, 3});
+
+  EXPECT_EQ(XnnpackRunner::Create({output}).status().code(),
+            absl::StatusCode::kInvalidArgument);
+}
+
 TEST(ArithmeticXnnpackTest, CastI32ToF32Works) {
   XnnTensor input({.name = "input", .type = Type::kI32, .shape = {3}});
   XnnTensor output = Cast(input, Type::kFP32);

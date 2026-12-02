@@ -63,9 +63,21 @@ class LockedBufferSpan {
   LockedBufferSpan(std::unique_ptr<Y, Deleter> data, size_t count)
       : data_(data.release(), data.get_deleter()), bytes_(count * sizeof(T)) {}
 
-  static LockedBufferSpan Empty() {
-    return LockedBufferSpan(nullptr, [](T*) {}, 0);
+  // Returns a span over `count` elements at `data` that doesn't own or keep
+  // alive the data; the caller must keep `data` valid while the span is used.
+  static LockedBufferSpan Unowned(T* data, size_t count) noexcept {
+    return LockedBufferSpan(std::shared_ptr<T>(), data, count);
   }
+
+  // Returns a span over `count` elements at `data` that keeps `owner` (which
+  // must own `data`) alive, without allocating a control block.
+  template <class U>
+  static LockedBufferSpan Aliasing(const std::shared_ptr<U>& owner, T* data,
+                                   size_t count) noexcept {
+    return LockedBufferSpan(owner, data, count);
+  }
+
+  static LockedBufferSpan Empty() noexcept { return Unowned(nullptr, 0); }
 
   // Casts the span to a specific type.
   template <class U>
@@ -293,7 +305,13 @@ class SpanCpuBuffer : public Buffer {
   //
   // Note: For CPU buffers, (un)locking is a no-op.
   LockedBufferSpan<const std::byte> Lock() override {
-    return {data_, [](const std::byte*) {}, bytes_};
+    return LockedBufferSpan<const std::byte>::Unowned(data_, bytes_);
+  }
+
+  // Rebinds this view to `bytes` bytes at `data` without reallocating.
+  void ResetSpan(const std::byte* data, size_t bytes) noexcept {
+    data_ = const_cast<std::byte*>(data);
+    bytes_ = bytes;
   }
 
   // Because we know that a CPU buffer is always accessible, we can provide
@@ -335,6 +353,10 @@ class MutableSpanCpuBuffer : public SpanCpuBuffer {
   template <class T, size_t N>
   explicit MutableSpanCpuBuffer(const T (&arr)[N]) = delete;
 
+  // Don't rebind a mutable span buffer to constant data either; use
+  // `ResetMutableSpan()`.
+  void ResetSpan(const std::byte* data, size_t bytes) = delete;
+
   // Returns the type id for this class.
   static internal::TypeId TypeId() {
     return internal::TypeId::Get<MutableSpanCpuBuffer>();
@@ -353,7 +375,13 @@ class MutableSpanCpuBuffer : public SpanCpuBuffer {
   //
   // Note: For CPU buffers, (un)locking is a no-op.
   LockedBufferSpan<std::byte> LockMutable() override {
-    return {data_, [](std::byte*) {}, bytes_};
+    return LockedBufferSpan<std::byte>::Unowned(data_, bytes_);
+  }
+
+  // Rebinds this view to `bytes` mutable bytes at `data` without reallocating.
+  void ResetMutableSpan(std::byte* data, size_t bytes) noexcept {
+    data_ = data;
+    bytes_ = bytes;
   }
 
   // Because we know that a CPU buffer is always accessible, we can provide
@@ -440,14 +468,13 @@ class OwningCpuBuffer : public Buffer {
   // Locks the buffer so that it's accessible from the CPU and returns an RAII
   // object that allows reading the data.
   LockedBufferSpan<const std::byte> Lock() override {
-    return {data(), [d = data_](const std::byte*) mutable { d.reset(); },
-            size()};
+    return LockedBufferSpan<const std::byte>::Aliasing(data_, data(), size());
   }
 
   // Locks the buffer so that it's accessible from the CPU and returns an RAII
   // object that allows reading and writing the data.
   LockedBufferSpan<std::byte> LockMutable() override {
-    return {data(), [d = data_](std::byte*) mutable { d.reset(); }, size()};
+    return LockedBufferSpan<std::byte>::Aliasing(data_, data(), size());
   }
 
   // Owning buffers hold dedicated, stable storage whose lifetime is tied to

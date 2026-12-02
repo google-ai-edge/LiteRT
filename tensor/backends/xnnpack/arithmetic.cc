@@ -55,6 +55,10 @@ struct UnaryIOIds {
 absl::StatusOr<uint32_t> DynamicallyQuantizeInput(
     XnnpackBuildContext& ctx, uint32_t input_id,
     const graph::TensorInformation& input_info) {
+  if (auto it = ctx.qdint8_cache().find(input_id);
+      it != ctx.qdint8_cache().end()) {
+    return it->second;
+  }
   uint32_t qd_id = XNN_INVALID_VALUE_ID;
   std::vector<size_t> dims(input_info.shape.begin(), input_info.shape.end());
   LRT_TENSOR_RETURN_IF_ERROR(xnn_define_dynamically_quantized_tensor_value(
@@ -65,6 +69,7 @@ absl::StatusOr<uint32_t> DynamicallyQuantizeInput(
       ctx.subgraph(), xnn_unary_convert, /*params=*/nullptr, input_id, qd_id,
       /*flags=*/0))
       << "Could not define convert node for dynamic quantization.";
+  ctx.qdint8_cache()[input_id] = qd_id;
   return qd_id;
 }
 
@@ -980,6 +985,11 @@ absl::Status OpMixin<SliceOperation, XnnpackMixinTag>::ToXnnpack(
         op_name, begin_info.shape.empty() ? 0 : begin_info.shape[0]));
   }
   size_t num_dims = begin_info.shape[0];
+  if (num_dims > XNN_MAX_TENSOR_DIMS) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "%s: %d slice dimensions exceed the XNNPACK limit of %d", op_name,
+        num_dims, XNN_MAX_TENSOR_DIMS));
+  }
 
   // Get sizes from const tensor
   LRT_TENSOR_ASSIGN_OR_RETURN(const auto& size_info,
@@ -991,22 +1001,43 @@ absl::Status OpMixin<SliceOperation, XnnpackMixinTag>::ToXnnpack(
   auto size_locked = size_info.buffer->Lock();
   const int32_t* size_data =
       reinterpret_cast<const int32_t*>(size_locked.data());
+  if (begin_info.type != Type::kI32 || size_info.type != Type::kI32 ||
+      size_info.shape != begin_info.shape ||
+      begin_locked.size() < num_dims * sizeof(int32_t) ||
+      size_locked.size() < num_dims * sizeof(int32_t)) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "%s: begin and size must be int32 1D constants with %d elements",
+        op_name, num_dims));
+  }
 
-  std::vector<size_t> offsets(num_dims);
-  std::vector<size_t> sizes(num_dims);
+  // `xnn_define_static_slice_v3` treats `ends[i] <= 0` as relative to the end
+  // of the dimension, so non-negative `begin + size` must stay positive.
+  std::vector<int64_t> begins(num_dims);
+  std::vector<int64_t> ends(num_dims);
   for (size_t i = 0; i < num_dims; ++i) {
-    offsets[i] = static_cast<size_t>(begin_data[i]);
-    if (size_data[i] == -1) {
-      sizes[i] = static_cast<size_t>(-begin_data[i]);
+    begins[i] = static_cast<int64_t>(begin_data[i]);
+    const int64_t size = static_cast<int64_t>(size_data[i]);
+    if (size == -1) {
+      ends[i] = 0;
+    } else if (size < -1) {
+      ends[i] = size + 1;
+    } else if (begins[i] < 0 && size > -begins[i]) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "%s: slice [%d, %d + %d) in dimension %d runs past the end", op_name,
+          begins[i], begins[i], size, i));
+    } else if (size == 0 && begins[i] == 0) {
+      // Empty slice at offset 0: `[0, 0)` would mean the whole dimension, so
+      // use the equivalent empty interval `[1, 1)` (clamped to the dimension).
+      begins[i] = 1;
+      ends[i] = 1;
     } else {
-      sizes[i] = static_cast<size_t>(size_data[i]);
+      ends[i] = begins[i] + size;
     }
   }
 
-  LRT_TENSOR_RETURN_IF_ERROR(
-      xnn_define_static_slice(ctx.subgraph(), num_dims, offsets.data(),
-                              sizes.data(), input_id, output_id,
-                              /*flags=*/0))
+  LRT_TENSOR_RETURN_IF_ERROR(xnn_define_static_slice_v3(
+      ctx.subgraph(), num_dims, begins.data(), ends.data(),
+      /*strides=*/nullptr, input_id, output_id, /*flags=*/0))
       << op_name;
   return absl::OkStatus();
 }
