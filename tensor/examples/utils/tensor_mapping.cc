@@ -90,6 +90,15 @@ size_t LazyTensorMapping::ReleaseTensorsNotPinned() {
   });
 }
 
+void LazyTensorMapping::EvictReloadableCache() {
+  const bool has_loader = loader_.has_value() || loader_fn_ != nullptr;
+  if (!has_loader) return;
+  absl::erase_if(tensors_, [&](const auto& name_and_tensor) {
+    return name_mapping_.contains(name_and_tensor.first) &&
+           !pinned_names_.contains(name_and_tensor.first);
+  });
+}
+
 absl::StatusOr<TensorHandle> LazyTensorMapping::Load(
     absl::string_view model_name) {
   auto checkpoint_name_it = name_mapping_.find(model_name);
