@@ -27,9 +27,11 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/algorithm/container.h"  // from @com_google_absl
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/match.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "tensor/arithmetic.h"
@@ -3693,6 +3695,79 @@ TEST(SerializationTest, IdentityPreservesQuantization) {
   EXPECT_THAT(
       absl::MakeConstSpan(interpreter->typed_output_tensor<int8_t>(0), 4),
       ElementsAre(2, 4, 8, 12));
+}
+
+TEST(SerializationTest, BlockwiseScaleDedupByQuantizationIdAcrossSubgraphs) {
+  constexpr int kNumSigs = 8;
+  ModelFactory model_builder;
+  std::vector<int8_t> weight_data = {1, 2, 3, 4};
+
+  // Create and release a distinct BlockwiseQuantization per signature so the
+  // heap allocator is free to reuse addresses; verify ModelFactory neither
+  // pins the released Quantization nor collides on reused addresses.
+  for (int i = 0; i < kNumSigs; ++i) {
+    std::weak_ptr<BlockwiseQuantization> weak_q;
+    {
+      auto q = std::make_shared<BlockwiseQuantization>(
+          std::vector<float>{static_cast<float>(i + 1) * 0.25f,
+                             static_cast<float>(i + 1) * 0.5f},
+          std::vector<int64_t>{0, 0}, /*block_size=*/2,
+          /*quantized_dimension=*/0);
+      weak_q = q;
+      TensorTf w({.name = absl::StrCat("w_", i),
+                  .type = Type::kI8,
+                  .shape = {2, 2},
+                  .buffer = weight_data,
+                  .quantization = std::move(q)});
+      ASSERT_THAT(model_builder.AddSignature({w}, absl::StrCat("sig_", i)),
+                  IsOk());
+    }
+    EXPECT_TRUE(weak_q.expired());
+  }
+
+  // Also verify that two signatures sharing the same Quantization instance
+  // still deduplicate their serialized FP16 scale buffer.
+  auto shared_q = std::make_shared<BlockwiseQuantization>(
+      std::vector<float>{3.0f, 4.0f}, std::vector<int64_t>{0, 0},
+      /*block_size=*/2, /*quantized_dimension=*/0);
+  {
+    TensorTf w_a({.name = "w_shared_a",
+                  .type = Type::kI8,
+                  .shape = {2, 2},
+                  .buffer = weight_data,
+                  .quantization = shared_q});
+    ASSERT_THAT(model_builder.AddSignature({w_a}, "sig_shared_a"), IsOk());
+  }
+  {
+    TensorTf w_b({.name = "w_shared_b",
+                  .type = Type::kI8,
+                  .shape = {2, 2},
+                  .buffer = weight_data,
+                  .quantization = shared_q});
+    ASSERT_THAT(model_builder.AddSignature({w_b}, "sig_shared_b"), IsOk());
+  }
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::vector<char> model_data,
+                                  model_builder.CreateFlatbuffer());
+  auto model = tflite::FlatBufferModel::BuildFromBuffer(model_data.data(),
+                                                        model_data.size());
+  ASSERT_NE(model, nullptr);
+  const tflite::Model* model_fb = model->GetModel();
+  ASSERT_EQ(model_fb->subgraphs()->size(), kNumSigs + 2);
+
+  auto get_scale_buffer_idx = [&](int sg_idx) -> int {
+    const tflite::SubGraph* sg = model_fb->subgraphs()->Get(sg_idx);
+    const tflite::Tensor* wt = sg->tensors()->Get(sg->outputs()->Get(0));
+    const auto* bwq = wt->quantization()->details_as_BlockwiseQuantization();
+    return sg->tensors()->Get(bwq->scales())->buffer();
+  };
+
+  absl::flat_hash_set<int> distinct_scale_buffers;
+  for (int i = 0; i < kNumSigs; ++i) {
+    distinct_scale_buffers.insert(get_scale_buffer_idx(i));
+  }
+  EXPECT_EQ(distinct_scale_buffers.size(), kNumSigs);
+  EXPECT_EQ(get_scale_buffer_idx(kNumSigs), get_scale_buffer_idx(kNumSigs + 1));
 }
 
 }  // namespace

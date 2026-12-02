@@ -183,6 +183,8 @@ class ModelFactory {
   std::vector<const graph::Operation*> execution_plan_;
   LinkedFlatHashMap<std::shared_ptr<Buffer>, BufferSerializationInfo> buffers_;
   std::deque<std::shared_ptr<Buffer>> buffer_list_;
+  absl::flat_hash_map<uint64_t, std::shared_ptr<Buffer>>
+      blockwise_scale_buffers_;
   tflite::ModelT model_;
   size_t allocation_size_;
   absl::flat_hash_map<graph::Tensor, uint32_t> tensor_to_external_buffer_id_;

@@ -69,10 +69,20 @@ LogicalResult InsertQDQ(mlir::Value value, quant::QuantizedType qtype,
 // Returns true if `op` is a `tfl.batch_matmul` or a `tfl.fully_connected` that
 // the BATCH_MATMUL / FULLY_CONNECTED kernels can run with a blockwise quantized
 // RHS / filter (operand 1): its LHS / input comes from a per-tensor signed int8
-// `tfl.dequantize`, its result only feeds signed int8 `tfl.quantize` ops, and a
-// `tfl.fully_connected` uses the default weights format and a fused activation
-// the kernel supports.
-bool IsInt8SrqBlockwiseWeightConsumer(mlir::Operation* op);
+// `tfl.dequantize`, its result only feeds signed int8 `tfl.quantize` ops (or,
+// when `allow_float_output` is true, is float32/float16 with no `tfl.quantize`
+// users), and a `tfl.fully_connected` uses the default weights format and a
+// fused activation the kernel supports.
+bool IsInt8SrqBlockwiseWeightConsumer(mlir::Operation* op,
+                                      bool allow_float_output = false);
+
+// Returns true if `op` is a `tfl.fully_connected` or `tfl.batch_matmul`
+// (constant RHS) that can be fused into an int8-input, float32/float16-output
+// quantized op: input 0 comes from a per-tensor signed int8 `tfl.dequantize`,
+// input 1 comes from a supported quantized `tfl.dequantize` or foldable
+// `tfl.blockwise_dequantize`, and the result is float32/float16 with no
+// `tfl.quantize` users.
+bool IsInt8SrqFloatOutOp(mlir::Operation* op);
 
 // Returns true if the FULLY_CONNECTED kernel can run `fc` with a blockwise
 // quantized filter as far as its options go: the default weights format and a
@@ -114,7 +124,8 @@ std::optional<SmallVector<double>> ReadFloatElementsAsDoubles(
 // `tfl.blockwise_dequantize` that can be folded into a `!tfl.blockwise_quant`
 // constant operand of `op` when `op` is SRQ quantized.
 bool CanFoldBlockwiseWeightOperand(mlir::Operation* op, unsigned operand_index,
-                                   mlir::Value operand);
+                                   mlir::Value operand,
+                                   bool allow_float_output = false);
 
 }  // namespace mlir::litert_compiler::tfl
 

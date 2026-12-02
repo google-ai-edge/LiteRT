@@ -318,8 +318,10 @@ void AddOptimizationPasses(mlir::OpPassManager& pass_manager,
   // Quantization
   pass_manager.addPass(
       mlir::litert_compiler::tfl::CreatePropagateQParamsPass());
-  pass_manager.addPass(mlir::litert_compiler::tfl::CreateBiasQuantizerPass());
-  pass_manager.addPass(mlir::litert_compiler::tfl::CreateFuseQDQPass());
+  pass_manager.addPass(mlir::litert_compiler::tfl::CreateBiasQuantizerPass(
+      options.enable_int8_input_float_output));
+  pass_manager.addPass(mlir::litert_compiler::tfl::CreateFuseQDQPass(
+      options.enable_int8_input_float_output));
 
   pass_manager.addNestedPass<mlir::func::FuncOp>(
       mlir::litert_compiler::tfl::CreatePostQuantizePass(
@@ -400,8 +402,10 @@ void AddPreserveRegionPasses(
   // ops whose operands and results the author quantized are fused.
   // `BiasQuantizer` only fires on ops whose non-bias operands the author
   // already quantized, and gives them the int32 bias their kernel needs.
-  pass_manager.addPass(mlir::litert_compiler::tfl::CreateBiasQuantizerPass());
-  pass_manager.addPass(mlir::litert_compiler::tfl::CreateFuseQDQPass());
+  pass_manager.addPass(mlir::litert_compiler::tfl::CreateBiasQuantizerPass(
+      options.enable_int8_input_float_output));
+  pass_manager.addPass(mlir::litert_compiler::tfl::CreateFuseQDQPass(
+      options.enable_int8_input_float_output));
   pass_manager.addNestedPass<mlir::func::FuncOp>(
       mlir::litert_compiler::tfl::CreatePostQuantizePass(
           /*emit_quant_adaptor_ops=*/true));
