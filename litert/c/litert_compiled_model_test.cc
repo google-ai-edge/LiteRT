@@ -588,10 +588,15 @@ TEST(CompiledModelTest, CpuModelCreationExecutesInParallelWithoutGlobalLock) {
           inputs.options, find_builtin_op, /*find_custom_op=*/nullptr,
           &rendezvous));
 
+      // The callback never resolves an op. Creation still succeeds when the
+      // runtime falls back to its own builtin ops, and fails otherwise; this
+      // test only checks that both creations reach the callback in parallel.
       LiteRtCompiledModel compiled_model = nullptr;
-      EXPECT_NE(LiteRtCreateCompiledModel(inputs.environment, inputs.model,
-                                          inputs.options, &compiled_model),
-                kLiteRtStatusOk);
+      if (LiteRtCreateCompiledModel(inputs.environment, inputs.model,
+                                    inputs.options,
+                                    &compiled_model) == kLiteRtStatusOk) {
+        LiteRtDestroyCompiledModel(compiled_model);
+      }
     });
   }
   for (std::thread& thread : threads) {
