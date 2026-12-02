@@ -30,6 +30,7 @@ limitations under the License.
 #include "xnnpack.h"  // from @XNNPACK
 #include "absl/algorithm/container.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/strings/ascii.h"  // from @com_google_absl
@@ -185,9 +186,11 @@ absl::Status XnnpackRunner::CreateRuntime() {
   setup_dirty_ = true;
   last_externals_.clear();
   // `xnn_create_runtime_v4` copies `subgraph->values` into `runtime->values`,
-  // and blockwise FP16/BF16 scale buffers are only consumed when packing
-  // weights during `xnn_create_runtime_v4`; release them now so multi-signature
-  // runtimes do not retain subgraph descriptors or temporary scale copies.
+  // packs static `FullyConnected` weights into the runtime / weights cache, and
+  // only consumes blockwise FP16/BF16 scale buffers while packing. Release the
+  // subgraph, temporary scale copies, packed-only weight buffers, and internal
+  // `tensor_index_` references so compiled passes do not pin multi-GB unpacked
+  // host weights.
   xnn_graph.DeleteSubgraph();
   xnn_graph.constant_fingerprints().clear();
   xnn_graph.constant_fingerprints().shrink_to_fit();
@@ -197,6 +200,35 @@ absl::Status XnnpackRunner::CreateRuntime() {
   xnn_graph.bf16_scale_refs().shrink_to_fit();
   xnn_graph.cpu_fallback_refs().clear();
   xnn_graph.cpu_fallback_refs().shrink_to_fit();
+  absl::flat_hash_set<const Buffer*> retained_buffers;
+  for (NnpackValue& val : xnn_graph.mutable_values()) {
+    if (val.packed_only) {
+      val.data = LockedBufferSpan<const std::byte>::Empty();
+      val.info.buffer.reset();
+      val.info.quantization.reset();
+    } else if (val.info.buffer != nullptr) {
+      retained_buffers.insert(val.info.buffer.get());
+    }
+  }
+  auto& keep_alive = xnn_graph.keep_alive_buffers();
+  keep_alive.erase(
+      std::remove_if(keep_alive.begin(), keep_alive.end(),
+                     [&](const std::shared_ptr<Buffer>& buf) {
+                       return buf == nullptr ||
+                              !retained_buffers.contains(buf.get());
+                     }),
+      keep_alive.end());
+  keep_alive.shrink_to_fit();
+  const auto& values = xnn_graph.values();
+  auto& tensor_index = xnn_graph.mutable_tensor_index();
+  for (auto it = tensor_index.begin(); it != tensor_index.end();) {
+    if (it->second >= values.size() || values[it->second].flags == 0) {
+      tensor_index.erase(it++);
+    } else {
+      ++it;
+    }
+  }
+  xnn_graph.mutable_external_outputs().clear();
   return absl::OkStatus();
 }
 

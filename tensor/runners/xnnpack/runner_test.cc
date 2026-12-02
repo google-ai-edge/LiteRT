@@ -20,6 +20,7 @@ limitations under the License.
 #include <limits>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -28,6 +29,8 @@ limitations under the License.
 #include "absl/status/status.h"  // from @com_google_absl
 #include "tensor/arithmetic.h"
 #include "tensor/backends/xnnpack/arithmetic.h"
+#include "tensor/backends/xnnpack/graph.h"
+#include "tensor/buffer.h"
 #include "tensor/datatypes.h"
 #include "tensor/runners/common_nnpack/runner_test_suite.h"
 #include "tensor/tensor.h"
@@ -215,5 +218,45 @@ TEST(XnnpackRunnerTest, SharesNonOwningThreadpoolAndSkipsRedundantSetup) {
   // Second runner shares the same threadpool safely.
   ASSERT_TRUE(runner2->SetInput(x, in2).ok());
   ASSERT_TRUE(runner2->Run().ok());
+}
+TEST(XnnpackRunnerTest, ReleasesSubgraphAndPackedFcWeightsAfterCreateRuntime) {
+  const std::vector<float> weights = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+  const std::vector<float> bias = {0.5f, -0.5f};
+  std::shared_ptr<Buffer> weight_buf =
+      OwningCpuBuffer::Copy<Type::kFP32>(weights);
+  std::weak_ptr<Buffer> weak_weight_buf = weight_buf;
+
+  Tensor<XnnpackMixinTag> x(
+      {.name = "x", .type = Type::kFP32, .shape = {1, 3}});
+  Tensor<XnnpackMixinTag> y = TensorHandle::Invalid();
+  {
+    Tensor<XnnpackMixinTag> w({.name = "w",
+                               .type = Type::kFP32,
+                               .shape = {2, 3},
+                               .buffer = std::move(weight_buf)});
+    Tensor<XnnpackMixinTag> b(
+        {.name = "b", .type = Type::kFP32, .shape = {2}, .buffer = bias});
+    y = Add(FullyConnected(x, w), b);
+  }
+
+  auto runner = XnnpackRunner::Create({y});
+  ASSERT_TRUE(runner.ok());
+  ASSERT_TRUE(runner->PrepareRuntime().ok());
+  // Release Tensor IR producers as runtime backends do post-compile.
+  y.GetRaw().group->producer.reset();
+
+  const auto& xnn_graph = static_cast<const XnnpackGraph&>(runner->graph());
+  EXPECT_EQ(xnn_graph.GetSubgraph(), nullptr);
+  EXPECT_TRUE(weak_weight_buf.expired());
+
+  // Repeated invocations still produce exact results using packed weights and
+  // retained non-packed constant `bias`.
+  const std::vector<float> in = {1.0f, 0.0f, 2.0f};
+  ASSERT_TRUE(runner->SetInput(x, in).ok());
+  ASSERT_TRUE(runner->Run().ok());
+  auto out = runner->ReadOutputAs<float>(y);
+  ASSERT_TRUE(out.ok());
+  EXPECT_FLOAT_EQ(out->data()[0], 7.5f);
+  EXPECT_FLOAT_EQ(out->data()[1], 15.5f);
 }
 }  // namespace litert::tensor

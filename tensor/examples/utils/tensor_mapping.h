@@ -167,6 +167,13 @@ class LazyTensorMapping : public TensorMapping {
   // freed with the last reference, so no unloader is needed.
   size_t ReleaseTensorsNotPinned();
 
+  // Like `ReleaseTensorsNotPinned()`, but only drops the tensors that `Get()`
+  // loaded from the checkpoint (`name_mapping_`), and keeps the ones that a
+  // hook derived (e.g. fused or quantized weights, which are costly to derive
+  // again). Frees unpacked host weight buffers once the backend packed them.
+  // No-op for mappings without a loader.
+  void EvictReloadableCache();
+
  private:
   // Loads the tensor that maps to `model_name` from the checkpoint.
   //
