@@ -25,6 +25,7 @@
 #include "driver_types.h"
 #include "NvInferRuntime.h"
 #include "litert/vendors/nvidia/trtllm/gated_delta.h"
+#include "litert/vendors/nvidia/trtllm/gated_delta_block.h"
 
 namespace litert::nvidia {
 namespace {
@@ -354,15 +355,19 @@ class GatedDeltaUpdatePluginCreator final
 constexpr char kShortConvName[] = "LiteRtNvidiaShortConv";
 constexpr std::array<const char*, 4> kShortConvFields = {
     "channels", "taps", "silu", "has_valid_len"};
+// The "silu" field: bit 0 the SiLU, bit 1 the channels-last layout of state
+// and weight (a channels-first convolution keeps its field).
+constexpr int32_t kShortConvSilu = 1;
+constexpr int32_t kShortConvChannelsLast = 2;
 
 class ShortConvPlugin final : public StatefulPluginBase {
  public:
-  ShortConvPlugin(int32_t channels, int32_t taps, int32_t silu,
+  ShortConvPlugin(int32_t channels, int32_t taps, int32_t flags,
                   int32_t has_valid_len) noexcept
       : fields_(kShortConvFields) {
     fields_[0] = channels;
     fields_[1] = taps;
-    fields_[2] = silu;
+    fields_[2] = flags;
     fields_[3] = has_valid_len;
   }
 
@@ -393,7 +398,9 @@ class ShortConvPlugin final : public StatefulPluginBase {
                   stream);
     }
     const LiteRtNvidiaShortConvParams params = {
-        fields_[0], static_cast<int32_t>(tokens), fields_[1], fields_[2]};
+        fields_[0], static_cast<int32_t>(tokens), fields_[1],
+        (fields_[2] & kShortConvSilu) != 0 ? 1 : 0,
+        (fields_[2] & kShortConvChannelsLast) != 0 ? 1 : 0};
     return Report(
         kShortConvName,
         LiteRtNvidiaLaunchShortConv(
@@ -433,8 +440,9 @@ class ShortConvPluginCreator final : public nvinfer1::IPluginCreatorV3One {
     static_cast<void>(phase);
     IntFields<4> values(kShortConvFields);
     if (!values.Read(fields)) return nullptr;
-    return CreateShortConvPlugin(values[0], values[1], values[2] != 0,
-                                 values[3] != 0);
+    return CreateShortConvPlugin(
+        values[0], values[1], (values[2] & kShortConvSilu) != 0, values[3] != 0,
+        (values[2] & kShortConvChannelsLast) != 0);
   }
   const nvinfer1::PluginFieldCollection* getFieldNames() noexcept override {
     return fields_.Collection();
@@ -702,7 +710,172 @@ class GatedDeltaNetPluginCreator final : public nvinfer1::IPluginCreatorV3One {
   GatedDeltaNetFields fields_;
 };
 
+// ---------------------------------------------------------------------------
+// odml.gated_delta_block
+// ---------------------------------------------------------------------------
+
+constexpr char kGatedDeltaBlockName[] = "LiteRtNvidiaGatedDeltaBlock";
+// The epsilons travel as the bits of their floats.
+constexpr std::array<const char*, 8> kGatedDeltaBlockFields = {
+    "key_heads", "value_heads",   "key_dim",      "value_dim",
+    "eps_bits",  "norm_eps_bits", "sigmoid_gate", "has_mask"};
+using GatedDeltaBlockFields = IntFields<8>;
+
+LiteRtNvidiaGatedDeltaBlockParams GatedDeltaBlockParams(
+    const GatedDeltaBlockFields& f, int64_t tokens) noexcept {
+  LiteRtNvidiaGatedDeltaBlockParams p{};
+  p.tokens = static_cast<int32_t>(tokens);
+  p.key_heads = f[0];
+  p.value_heads = f[1];
+  p.key_dim = f[2];
+  p.value_dim = f[3];
+  p.eps = BitsFloat(f[4]);
+  p.norm_eps = BitsFloat(f[5]);
+  p.sigmoid_gate = f[6];
+  return p;
+}
+
+// Inputs conv_out, zba, the constants, the state and with has_mask the mask,
+// all FP32; outputs the block's rows and the state.
+class GatedDeltaBlockPlugin final : public StatefulPluginBase {
+ public:
+  explicit GatedDeltaBlockPlugin(const GatedDeltaBlockFields& values) noexcept
+      : fields_(kGatedDeltaBlockFields) {
+    for (int i = 0; i < 8; ++i) fields_[i] = values[i];
+  }
+
+  nvinfer1::IPluginV3* clone() noexcept override {
+    return new (std::nothrow) GatedDeltaBlockPlugin(fields_);
+  }
+  const char* getPluginName() const noexcept override {
+    return kGatedDeltaBlockName;
+  }
+
+  int32_t getOutputShapes(
+      const nvinfer1::DimsExprs* inputs, int32_t num_inputs,
+      const nvinfer1::DimsExprs* shape_inputs, int32_t num_shape_inputs,
+      nvinfer1::DimsExprs* outputs, int32_t num_outputs,
+      nvinfer1::IExprBuilder& expr_builder) noexcept override {
+    static_cast<void>(shape_inputs);
+    if (inputs == nullptr || outputs == nullptr || num_inputs != NumInputs() ||
+        num_shape_inputs != 0 || num_outputs != 2 || inputs[0].nbDims < 1) {
+      return 1;
+    }
+    // conv_out's rows, of every value head's values.
+    outputs[0] = inputs[0];
+    outputs[0].d[outputs[0].nbDims - 1] =
+        expr_builder.constant(fields_[1] * fields_[3]);
+    outputs[1] = inputs[3];
+    return outputs[0].d[outputs[0].nbDims - 1] != nullptr ? 0 : 1;
+  }
+
+  size_t getWorkspaceSize(const nvinfer1::DynamicPluginTensorDesc* inputs,
+                          int32_t num_inputs,
+                          const nvinfer1::DynamicPluginTensorDesc* outputs,
+                          int32_t num_outputs) const noexcept override {
+    static_cast<void>(outputs);
+    static_cast<void>(num_outputs);
+    if (inputs == nullptr || num_inputs != NumInputs()) return 0;
+    const auto params = GatedDeltaBlockParams(fields_, ProjRows(inputs[0].max));
+    return LiteRtNvidiaGatedDeltaBlockWorkspaceBytes(&params);
+  }
+
+  int32_t enqueue(const nvinfer1::PluginTensorDesc* input_desc,
+                  const nvinfer1::PluginTensorDesc* output_desc,
+                  const void* const* inputs, void* const* outputs,
+                  void* workspace, cudaStream_t stream) noexcept override {
+    static_cast<void>(output_desc);
+    if (input_desc == nullptr || inputs == nullptr || outputs == nullptr) {
+      return 1;
+    }
+    if (SkipPluginFamily("gated_delta")) return 0;
+    // Every leading dim of conv_out [.., n, channels] is a token.
+    const int64_t tokens = ProjRows(input_desc[0].dims);
+    if (DebugLaunches()) {
+      DebugLaunch(kGatedDeltaBlockName, tokens, nullptr, stream);
+    }
+    const auto params = GatedDeltaBlockParams(fields_, tokens);
+    // The constants: a_log and dt_bias per value head, then norm_weight.
+    const float* constants = static_cast<const float*>(inputs[2]);
+    return Report(
+        kGatedDeltaBlockName,
+        LiteRtNvidiaLaunchGatedDeltaBlock(
+            &params, static_cast<const float*>(inputs[0]),
+            static_cast<const float*>(inputs[1]), constants,
+            constants + params.value_heads, constants + 2 * params.value_heads,
+            static_cast<const float*>(inputs[3]),
+            fields_[7] != 0 ? static_cast<const float*>(inputs[4]) : nullptr,
+            static_cast<float*>(outputs[0]), static_cast<float*>(outputs[1]),
+            workspace, stream));
+  }
+
+  const nvinfer1::PluginFieldCollection* getFieldsToSerialize() noexcept
+      override {
+    return fields_.Collection();
+  }
+
+ protected:
+  int32_t NumInputs() const noexcept override {
+    return fields_[7] != 0 ? 5 : 4;
+  }
+  bool HasValidLen() const noexcept override { return false; }
+  int32_t FirstShapeInput() const noexcept override { return 0; }   // conv_out
+  int32_t SecondShapeInput() const noexcept override { return 3; }  // state
+
+ private:
+  GatedDeltaBlockFields fields_;
+};
+
+class GatedDeltaBlockPluginCreator final
+    : public nvinfer1::IPluginCreatorV3One {
+ public:
+  GatedDeltaBlockPluginCreator() noexcept : fields_(kGatedDeltaBlockFields) {}
+
+  nvinfer1::IPluginV3* createPlugin(
+      const char* name, const nvinfer1::PluginFieldCollection* fields,
+      nvinfer1::TensorRTPhase phase) noexcept override {
+    static_cast<void>(name);
+    static_cast<void>(phase);
+    GatedDeltaBlockFields values(kGatedDeltaBlockFields);
+    if (!values.Read(fields)) return nullptr;
+    return CreateGatedDeltaBlockPlugin(GatedDeltaBlockParams(values, 1),
+                                       values[7] != 0);
+  }
+  const nvinfer1::PluginFieldCollection* getFieldNames() noexcept override {
+    return fields_.Collection();
+  }
+  const char* getPluginName() const noexcept override {
+    return kGatedDeltaBlockName;
+  }
+  const char* getPluginVersion() const noexcept override {
+    return kPluginVersion;
+  }
+  const char* getPluginNamespace() const noexcept override {
+    return kPluginNamespace;
+  }
+
+ private:
+  GatedDeltaBlockFields fields_;
+};
+
 }  // namespace
+
+nvinfer1::IPluginV3* CreateGatedDeltaBlockPlugin(
+    const LiteRtNvidiaGatedDeltaBlockParams& params, bool has_mask) noexcept {
+  LiteRtNvidiaGatedDeltaBlockParams check = params;
+  check.tokens = 1;
+  if (!LiteRtNvidiaGatedDeltaBlockSupports(&check)) return nullptr;
+  GatedDeltaBlockFields values(kGatedDeltaBlockFields);
+  values[0] = params.key_heads;
+  values[1] = params.value_heads;
+  values[2] = params.key_dim;
+  values[3] = params.value_dim;
+  values[4] = FloatBits(params.eps);
+  values[5] = FloatBits(params.norm_eps);
+  values[6] = params.sigmoid_gate != 0 ? 1 : 0;
+  values[7] = has_mask ? 1 : 0;
+  return new (std::nothrow) GatedDeltaBlockPlugin(values);
+}
 
 nvinfer1::IPluginV3* CreateGatedDeltaNetPlugin(
     const LiteRtNvidiaGatedDeltaNetParams& params,
@@ -742,12 +915,16 @@ nvinfer1::IPluginV3* CreateGatedDeltaUpdatePlugin(int32_t heads,
 }
 
 nvinfer1::IPluginV3* CreateShortConvPlugin(int32_t channels, int32_t taps,
-                                           bool silu,
-                                           bool has_valid_len) noexcept {
-  const LiteRtNvidiaShortConvParams params = {channels, 1, taps, silu ? 1 : 0};
+                                           bool silu, bool has_valid_len,
+                                           bool channels_last) noexcept {
+  const LiteRtNvidiaShortConvParams params = {channels, 1, taps, silu ? 1 : 0,
+                                              channels_last ? 1 : 0};
   if (!LiteRtNvidiaShortConvSupports(&params)) return nullptr;
   return new (std::nothrow)
-      ShortConvPlugin(channels, taps, silu ? 1 : 0, has_valid_len ? 1 : 0);
+      ShortConvPlugin(channels, taps,
+                      (silu ? kShortConvSilu : 0) |
+                          (channels_last ? kShortConvChannelsLast : 0),
+                      has_valid_len ? 1 : 0);
 }
 
 void EnsureGatedDeltaPluginsRegistered() noexcept {}
@@ -755,5 +932,6 @@ void EnsureGatedDeltaPluginsRegistered() noexcept {}
 REGISTER_TENSORRT_PLUGIN(GatedDeltaUpdatePluginCreator);
 REGISTER_TENSORRT_PLUGIN(ShortConvPluginCreator);
 REGISTER_TENSORRT_PLUGIN(GatedDeltaNetPluginCreator);
+REGISTER_TENSORRT_PLUGIN(GatedDeltaBlockPluginCreator);
 
 }  // namespace litert::nvidia

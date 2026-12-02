@@ -77,6 +77,7 @@
 #include "NvInfer.h"
 #include "litert/vendors/nvidia/trtllm/decode_attention.h"
 #include "litert/vendors/nvidia/trtllm/gated_delta.h"
+#include "litert/vendors/nvidia/trtllm/gated_delta_block.h"
 #include "litert/vendors/nvidia/trtllm/gated_delta_net.h"
 #include "litert/vendors/nvidia/trtllm/general_attention.h"
 #include "litert/vendors/nvidia/trtllm/global_attention.h"
@@ -2192,7 +2193,9 @@ std::optional<GatedDeltaUpdateOp> ParseGatedDeltaUpdate(const Op& op) {
 // odml.short_conv_step(x [1, n, C], state [1, C, L - 1], weight [C, 1, L][,
 // valid length int32]) -> (y [1, n, C], state'): the causal depthwise
 // convolution of a Gated DeltaNet layer, attributes conv_L_cache (L),
-// use_silu and is_gated (unsupported), see trtllm/gated_delta.h.
+// use_silu and is_gated (unsupported), see trtllm/gated_delta.h. The exporter
+// now lays state and weight out channels-last, [1, L - 1, C] and [1, L, C]
+// (params.channels_last): the weight's shape tells which.
 struct ShortConvStepOp {
   LiteRtNvidiaShortConvParams params{};
   bool has_valid_len = false;
@@ -2209,12 +2212,10 @@ std::optional<ShortConvStepOp> ParseShortConvStep(const Op& op) {
     return std::nullopt;
   }
   const auto& map = options.attributes_map.value();
-  if (map["conv_L_cache"].IsNull() ||
-      (!map["is_gated"].IsNull() && map["is_gated"].AsBool())) {
+  if (map["conv_L_cache"].IsNull()) {
     return std::nullopt;
   }
   const int32_t taps = map["conv_L_cache"].AsInt32();
-  const bool silu = map["use_silu"].IsNull() || map["use_silu"].AsBool();
   auto x_type = op.Inputs()[0].RankedTensorType();
   if (!x_type || x_type->Layout().Rank() != 3 ||
       !IsFloatLike(op.Inputs()[0].ElementType()) ||
@@ -2224,18 +2225,58 @@ std::optional<ShortConvStepOp> ParseShortConvStep(const Op& op) {
   const auto x = x_type->Layout().Dimensions();
   const int32_t tokens = x[1];
   const int32_t channels = x[2];
-  if (x[0] != 1 || taps < 2 ||
-      !TensorHasShape(op.Inputs()[1], {1, channels, taps - 1}) ||
-      !IsInPlaceFp32State(op.Inputs()[1], op.Outputs()[1]) ||
-      !TensorHasShape(op.Inputs()[2], {channels, 1, taps}) ||
-      !IsUnquantizedFloat32(op.Inputs()[2]) || !op.Inputs()[2].HasWeights() ||
-      op.Inputs()[2].Weights().Bytes().size() !=
-          static_cast<size_t>(channels) * taps * sizeof(float) ||
-      !TensorHasShape(op.Outputs()[0], {1, tokens, channels})) {
+  if (x[0] != 1 || taps < 2) {
     return std::nullopt;
   }
+  const bool channels_last =
+      TensorHasShape(op.Inputs()[2], {1, taps, channels});
+  // A channels-last convolution that is not taken runs on the CPU, between
+  // layers that keep their states on the device: the log says what keeps it
+  // there, once per op and scan.
+  const auto refuse = [&](const char* why) -> std::optional<ShortConvStepOp> {
+    if (channels_last) {
+      LITERT_LOG(LITERT_WARNING,
+                 "NVIDIA TensorRT-RTX: the short convolution over the state "
+                 "at tensor %u stays on the CPU: %s",
+                 op.Inputs()[1].TensorIndex(), why);
+    }
+    return std::nullopt;
+  };
+  // What an absent attribute says: a channels-last export follows the
+  // exporter, which writes is_gated only when false and use_silu only when
+  // true; the channels-first ones had the SiLU and no gate.
+  const bool gated =
+      map["is_gated"].IsNull() ? channels_last : map["is_gated"].AsBool();
+  const bool silu =
+      map["use_silu"].IsNull() ? !channels_last : map["use_silu"].AsBool();
+  if (gated) {
+    return refuse("it is gated");
+  }
+  if (channels_last && !map["channels_last"].IsNull() &&
+      !map["channels_last"].AsBool()) {
+    return refuse("its attribute says channels-first");
+  }
+  if (channels_last
+          ? !TensorHasShape(op.Inputs()[1], {1, taps - 1, channels})
+          : (!TensorHasShape(op.Inputs()[1], {1, channels, taps - 1}) ||
+             !TensorHasShape(op.Inputs()[2], {channels, 1, taps}))) {
+    return refuse("its state is not [1, taps - 1, channels]");
+  }
+  if (!IsInPlaceFp32State(op.Inputs()[1], op.Outputs()[1])) {
+    return refuse(
+        "its state is not an FP32 graph input that it alone reads "
+        "and updates");
+  }
+  if (!IsUnquantizedFloat32(op.Inputs()[2]) || !op.Inputs()[2].HasWeights() ||
+      op.Inputs()[2].Weights().Bytes().size() !=
+          static_cast<size_t>(channels) * taps * sizeof(float)) {
+    return refuse("its weight is not an FP32 constant");
+  }
+  if (!TensorHasShape(op.Outputs()[0], {1, tokens, channels})) {
+    return refuse("its output is not shaped like its input");
+  }
   ShortConvStepOp result;
-  result.params = {channels, tokens, taps, silu ? 1 : 0};
+  result.params = {channels, tokens, taps, silu ? 1 : 0, channels_last ? 1 : 0};
   if (op.Inputs().size() == 4) {
     auto type = op.Inputs()[3].RankedTensorType();
     int64_t count = 1;
@@ -2245,11 +2286,13 @@ std::optional<ShortConvStepOp> ParseShortConvStep(const Op& op) {
     if (!type || count != 1 ||
         op.Inputs()[3].ElementType() != litert::ElementType::Int32 ||
         op.Inputs()[3].HasWeights()) {
-      return std::nullopt;
+      return refuse("its valid length is not one runtime INT32");
     }
     result.has_valid_len = true;
   }
-  if (!LiteRtNvidiaShortConvSupports(&result.params)) return std::nullopt;
+  if (!LiteRtNvidiaShortConvSupports(&result.params)) {
+    return refuse("the kernel does not take its taps or rows");
+  }
   return result;
 }
 
@@ -2263,6 +2306,137 @@ int64_t StaticElementCount(const Tensor& tensor) {
     count *= d;
   }
   return count;
+}
+
+// odml.gated_delta_block(conv_out [1, n, 2 * Hk * Dk + Hv * Dv], zba [1, n,
+// Hv * (Dv + 2)], a_log [Hv], dt_bias [Hv], norm_weight [Dv], state [1, Hv,
+// Dk, Dv][, mask [1, n]]) -> (out [1, n, Hv * Dv], state'): a Gated DeltaNet
+// layer from its short convolution to its output projection, attributes eps,
+// norm_eps and output_gate_type (sigmoid; silu when absent), see
+// trtllm/gated_delta_block.h. Its decomposition holds the gated_delta_update
+// custom op between elementwise ops.
+struct GatedDeltaBlockOp {
+  LiteRtNvidiaGatedDeltaBlockParams params{};
+  // Whether the plugin reads the mask. A constant mask of ones (a decode
+  // graph's) changes nothing and is dropped.
+  bool has_mask = false;
+};
+
+bool IsGatedDeltaBlockOp(const Op& op) {
+  return op.Code() == kLiteRtOpCodeShloComposite &&
+         CompositeOpName(op) == "odml.gated_delta_block";
+}
+
+std::optional<GatedDeltaBlockOp> ParseGatedDeltaBlock(const Op& op) {
+  if ((op.Inputs().size() != 6 && op.Inputs().size() != 7) ||
+      op.Outputs().size() != 2) {
+    return std::nullopt;
+  }
+  const auto& in = op.Inputs();
+  // A block that is not taken is inlined, and what the CPU then runs of it
+  // reads a state its neighbours keep on the device: the log says what keeps
+  // it there, once per op and scan.
+  const auto refuse = [&](const char* why) -> std::optional<GatedDeltaBlockOp> {
+    LITERT_LOG(LITERT_WARNING,
+               "NVIDIA TensorRT-RTX: the gated delta block over the state at "
+               "tensor %u stays on the CPU: %s",
+               in[5].TensorIndex(), why);
+    return std::nullopt;
+  };
+  CompositeOptions options;
+  if (options.InitFromOp(op.ctx(), op.Get()) != kLiteRtStatusOk ||
+      !options.attributes_map.has_value()) {
+    return refuse("it has no attributes");
+  }
+  const auto& map = options.attributes_map.value();
+  if (map["eps"].IsNull() || map["norm_eps"].IsNull()) {
+    return refuse("it has no eps or norm_eps");
+  }
+  GatedDeltaBlockOp result;
+  auto& p = result.params;
+  p.eps = map["eps"].AsFloat();
+  p.norm_eps = map["norm_eps"].AsFloat();
+  if (!map["output_gate_type"].IsNull()) {
+    // "swish" is silu by its other name.
+    const std::string gate = map["output_gate_type"].AsString().str();
+    if (gate != "silu" && gate != "swish" && gate != "sigmoid") {
+      return refuse("its output gate is neither silu nor sigmoid");
+    }
+    p.sigmoid_gate = gate == "sigmoid" ? 1 : 0;
+  }
+  const auto conv_type = in[0].RankedTensorType();
+  const auto zba_type = in[1].RankedTensorType();
+  const auto state_type = in[5].RankedTensorType();
+  if (!conv_type || !zba_type || !state_type ||
+      conv_type->Layout().Rank() != 3 || zba_type->Layout().Rank() != 3 ||
+      state_type->Layout().Rank() != 4 || !IsFloatLike(in[0].ElementType()) ||
+      !IsFloatLike(in[1].ElementType()) || in[0].HasWeights() ||
+      in[1].HasWeights()) {
+    return refuse("conv_out and zba are not runtime float rows");
+  }
+  const auto conv = conv_type->Layout().Dimensions();
+  const auto zba = zba_type->Layout().Dimensions();
+  const auto state = state_type->Layout().Dimensions();
+  if (conv[0] != 1 || zba[0] != 1 || zba[1] != conv[1] || state[0] != 1 ||
+      conv[1] < 1 || state[1] < 1 || state[2] < 1 || state[3] < 1) {
+    return refuse("its rows or its state are not of one batch");
+  }
+  // The heads follow from the state and the widths of conv_out and zba.
+  const int64_t values = static_cast<int64_t>(state[1]) * state[3];
+  const int64_t keys = (conv[2] - values) / 2;
+  if (keys < 1 || 2 * keys + values != conv[2] || keys % state[2] != 0 ||
+      zba[2] != values + 2 * state[1]) {
+    return refuse("conv_out and zba do not hold the heads of its state");
+  }
+  p.tokens = conv[1];
+  p.key_heads = static_cast<int32_t>(keys / state[2]);
+  p.value_heads = state[1];
+  p.key_dim = state[2];
+  p.value_dim = state[3];
+  if (!IsInPlaceFp32State(in[5], op.Outputs()[1])) {
+    return refuse(
+        "its state is not an FP32 graph input that it alone reads "
+        "and updates");
+  }
+  const auto constant = [](const Tensor& tensor, int64_t count) {
+    return tensor.HasWeights() && IsUnquantizedFloat32(tensor) &&
+           tensor.Weights().Bytes().size() == count * sizeof(float);
+  };
+  if (!constant(in[2], p.value_heads) || !constant(in[3], p.value_heads) ||
+      !constant(in[4], p.value_dim)) {
+    return refuse("a_log, dt_bias or norm_weight is not an FP32 constant");
+  }
+  if (!IsFloatLike(op.Outputs()[0].ElementType()) ||
+      !TensorHasShape(op.Outputs()[0],
+                      {1, p.tokens, static_cast<int32_t>(values)})) {
+    return refuse("its output is not a row of values per input row");
+  }
+  if (in.size() == 7) {
+    const Tensor& mask = in[6];
+    if (!IsFloatLike(mask.ElementType()) ||
+        StaticElementCount(mask) != p.tokens) {
+      return refuse("its mask is not a float per row");
+    }
+    result.has_mask = true;
+    if (mask.HasWeights()) {
+      const auto bytes = mask.Weights().Bytes();
+      if (!IsUnquantizedFloat32(mask) ||
+          bytes.size() != p.tokens * sizeof(float)) {
+        return refuse("its constant mask is not FP32");
+      }
+      bool ones = true;
+      for (int32_t t = 0; t < p.tokens; ++t) {
+        float value;
+        std::memcpy(&value, bytes.data() + t * sizeof(float), sizeof(float));
+        ones = ones && value == 1.0f;
+      }
+      result.has_mask = !ones;
+    }
+  }
+  if (!LiteRtNvidiaGatedDeltaBlockSupports(&p)) {
+    return refuse("the kernel does not take its heads");
+  }
+  return result;
 }
 
 bool IsUnquantizedFloat32Or16(const Tensor& tensor) {
@@ -3094,6 +3268,9 @@ Expected<bool> IsCompositeSupported(const Op& op) {
   }
   if (name == "odml.short_conv_step") {
     return ParseShortConvStep(op).has_value();
+  }
+  if (name == "odml.gated_delta_block") {
+    return ParseGatedDeltaBlock(op).has_value();
   }
   if (name == "odml.swiglu") {
     return ParseSwiglu(op).has_value();
@@ -4587,7 +4764,9 @@ class TensorRtGraphBuilder {
                  "activations");
     }
     for (const auto& op : subgraph.Ops()) {
-      graph_has_gated_delta_net_ |= IsGatedDeltaUpdateOp(op);
+      // The layers' recurrence, or the composite that holds it.
+      graph_has_gated_delta_net_ |=
+          IsGatedDeltaUpdateOp(op) || IsGatedDeltaBlockOp(op);
     }
     if (Int8BlockwiseGemmRequested(graph_has_gated_delta_net_)) {
       LITERT_LOG(LITERT_INFO,
@@ -13553,10 +13732,12 @@ class TensorRtGraphBuilder {
       return std::nullopt;
     }
     const auto a_fc = ProjectionOf(*chain, hv);
-    // The convolution and its input, the qkv projection.
+    // The convolution and its input, the qkv projection. The fused kernel
+    // reads the state and the taps channels-first.
     if (!conv || conv->Outputs()[0].Uses().size() != 3) return std::nullopt;
     const auto conv_parsed = ParseShortConvStep(*conv);
-    if (!conv_parsed || conv_parsed->params.channels != channels ||
+    if (!conv_parsed || conv_parsed->params.channels_last != 0 ||
+        conv_parsed->params.channels != channels ||
         conv_parsed->params.tokens != p.tokens) {
       return std::nullopt;
     }
@@ -14654,12 +14835,15 @@ class TensorRtGraphBuilder {
   //   result = x + (gv + y)
   // with reshapes between the shapes. Every intermediate result has its
   // readers within the layer. Its ops join `members`; `anchor` is the last
-  // add.
+  // add. The kernel reads the convolution's state and taps channels-first: a
+  // channels-last convolution keeps the op-by-op lowering.
   std::optional<PleTailBlock> MatchPleTail(const Op& conv,
                                            std::vector<LiteRtOp>& members,
                                            LiteRtOp& anchor) {
     const auto parsed = ParseShortConvStep(conv);
-    if (!parsed || parsed->has_valid_len) return std::nullopt;
+    if (!parsed || parsed->has_valid_len || parsed->params.channels_last != 0) {
+      return std::nullopt;
+    }
     PleTailBlock block;
     members.push_back(conv.Get());
     // y + gv, then + x.
@@ -15017,7 +15201,8 @@ class TensorRtGraphBuilder {
   }
 
   // odml.short_conv_step as the LiteRtNvidiaShortConv plugin
-  // (trtllm/gated_delta.h).
+  // (trtllm/gated_delta.h), which takes the state and the weight in the
+  // composite's layout.
   Expected<void> LowerCompositeShortConvStep(const Op& op) {
     const auto parsed = ParseShortConvStep(op);
     if (!parsed.has_value()) {
@@ -15025,6 +15210,7 @@ class TensorRtGraphBuilder {
                    "Unsupported short_conv_step composite");
     }
     const auto& p = parsed->params;
+    const bool channels_last = p.channels_last != 0;
     LITERT_ASSIGN_OR_RETURN(auto* x, GetTensor(op.Inputs()[0]));
     LITERT_ASSIGN_OR_RETURN(x, AddCastTensor(x, nvinfer1::DataType::kFLOAT));
     LITERT_ASSIGN_OR_RETURN(auto* state, GetFp32StateInput(op.Inputs()[1]));
@@ -15033,9 +15219,9 @@ class TensorRtGraphBuilder {
     std::memcpy(values.data(), bytes.data(), values.size() * sizeof(float));
     nvinfer1::Dims dims{};
     dims.nbDims = 3;
-    dims.d[0] = p.channels;
-    dims.d[1] = 1;
-    dims.d[2] = p.taps;
+    dims.d[0] = channels_last ? 1 : p.channels;
+    dims.d[1] = channels_last ? p.taps : 1;
+    dims.d[2] = channels_last ? p.channels : p.taps;
     LITERT_ASSIGN_OR_RETURN(
         auto* weight,
         AddFloatConstant(
@@ -15052,7 +15238,7 @@ class TensorRtGraphBuilder {
       inputs.push_back(valid_len);
     }
     TrtPtr<nvinfer1::IPluginV3> plugin(CreateShortConvPlugin(
-        p.channels, p.taps, p.silu != 0, parsed->has_valid_len));
+        p.channels, p.taps, p.silu != 0, parsed->has_valid_len, channels_last));
     if (!plugin) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to create the short_conv_step plugin");
@@ -15068,6 +15254,97 @@ class TensorRtGraphBuilder {
         "cuda_short_conv_" + std::to_string(op.Inputs()[1].TensorIndex());
     layer->setName(KeepName(UniqueName(name)));
     owned_plugins_.push_back(std::move(plugin));
+    if (channels_last) {
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA TensorRT-RTX short convolution: %d rows, %d channels, "
+                 "%d taps, channels-last state%s%s",
+                 p.tokens, p.channels, p.taps, p.silu != 0 ? ", SiLU" : "",
+                 parsed->has_valid_len ? ", valid length" : "");
+    }
+    return SetStatefulPluginOutputs(op, layer, name);
+  }
+
+  // odml.gated_delta_block as the LiteRtNvidiaGatedDeltaBlock plugin
+  // (trtllm/gated_delta_block.h): conv_out, zba and the mask in FP32, the
+  // state read from and written to the runtime's FP32 buffer.
+  Expected<void> LowerCompositeGatedDeltaBlock(const Op& op) {
+    const auto parsed = ParseGatedDeltaBlock(op);
+    if (!parsed.has_value()) {
+      return Error(kLiteRtStatusErrorUnsupported,
+                   "Unsupported gated_delta_block composite");
+    }
+    const auto& p = parsed->params;
+    const auto& in = op.Inputs();
+    std::vector<nvinfer1::ITensor*> inputs;
+    for (int i : {0, 1}) {
+      LITERT_ASSIGN_OR_RETURN(auto* tensor, GetTensor(in[i]));
+      LITERT_ASSIGN_OR_RETURN(
+          tensor, AddCastTensor(tensor, nvinfer1::DataType::kFLOAT));
+      inputs.push_back(tensor);
+    }
+    // a_log and dt_bias per value head, then norm_weight.
+    std::vector<float> values;
+    for (int i : {2, 3, 4}) {
+      const auto bytes = in[i].Weights().Bytes();
+      const size_t count = values.size();
+      values.resize(count + bytes.size() / sizeof(float));
+      std::memcpy(values.data() + count, bytes.data(), bytes.size());
+    }
+    const std::string suffix = std::to_string(in[5].TensorIndex());
+    nvinfer1::Dims dims{};
+    dims.nbDims = 1;
+    dims.d[0] = static_cast<int64_t>(values.size());
+    LITERT_ASSIGN_OR_RETURN(
+        auto* constants,
+        AddFloatConstant(values, dims,
+                         "cuda_gated_delta_block_constants_" + suffix,
+                         nvinfer1::DataType::kFLOAT));
+    inputs.push_back(constants);
+    LITERT_ASSIGN_OR_RETURN(auto* state, GetFp32StateInput(in[5]));
+    inputs.push_back(state);
+    if (parsed->has_mask) {
+      nvinfer1::ITensor* mask = nullptr;
+      if (in[6].HasWeights()) {
+        const auto bytes = in[6].Weights().Bytes();
+        std::vector<float> rows(p.tokens);
+        std::memcpy(rows.data(), bytes.data(), rows.size() * sizeof(float));
+        nvinfer1::Dims mask_dims{};
+        mask_dims.nbDims = 2;
+        mask_dims.d[0] = 1;
+        mask_dims.d[1] = p.tokens;
+        LITERT_ASSIGN_OR_RETURN(
+            mask, AddFloatConstant(rows, mask_dims,
+                                   "cuda_gated_delta_block_mask_" + suffix,
+                                   nvinfer1::DataType::kFLOAT));
+      } else {
+        LITERT_ASSIGN_OR_RETURN(mask, GetTensor(in[6]));
+        LITERT_ASSIGN_OR_RETURN(
+            mask, AddCastTensor(mask, nvinfer1::DataType::kFLOAT));
+      }
+      inputs.push_back(mask);
+    }
+    TrtPtr<nvinfer1::IPluginV3> plugin(
+        CreateGatedDeltaBlockPlugin(p, parsed->has_mask));
+    if (!plugin) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to create the gated_delta_block plugin");
+    }
+    auto* layer = tensorrt_rtx_1_5_0_99::AddPluginV3(
+        *network_, inputs.data(), static_cast<int32_t>(inputs.size()), *plugin);
+    if (layer == nullptr || layer->getOutput(0) == nullptr ||
+        layer->getOutput(1) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add the gated_delta_block plugin layer");
+    }
+    const std::string name = "cuda_gated_delta_block_" + suffix;
+    layer->setName(KeepName(UniqueName(name)));
+    owned_plugins_.push_back(std::move(plugin));
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX gated delta block: %d rows, %d value "
+               "heads of %d on %d key heads of %d, %s gate%s",
+               p.tokens, p.value_heads, p.value_dim, p.key_heads, p.key_dim,
+               p.sigmoid_gate != 0 ? "sigmoid" : "silu",
+               parsed->has_mask ? ", masked" : "");
     return SetStatefulPluginOutputs(op, layer, name);
   }
 
@@ -17518,6 +17795,9 @@ class TensorRtGraphBuilder {
     if (name == "odml.short_conv_step") {
       return LowerCompositeShortConvStep(op);
     }
+    if (name == "odml.gated_delta_block") {
+      return LowerCompositeGatedDeltaBlock(op);
+    }
     if (name == "odml.swiglu") {
       return LowerCompositeSwiglu(op);
     }
@@ -17797,8 +18077,9 @@ class TensorRtGraphBuilder {
   std::vector<std::string> output_names_;
   int next_name_id_ = 0;
   bool uses_cuda_subbyte_gemv_ = false;
-  // Whether the subgraph holds a gated_delta_update op, which puts its
-  // blockwise GEMMs on the int8 tensor cores by default: set by Build.
+  // Whether the subgraph holds a gated_delta_update op or the
+  // odml.gated_delta_block around one, which puts its blockwise GEMMs on the
+  // int8 tensor cores by default: set by Build.
   bool graph_has_gated_delta_net_ = false;
   // The weight store of the model, if the plugin weights stay out of the plan,
   // the plugin layers that read a segment of it, and the holders added for

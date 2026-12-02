@@ -18,6 +18,7 @@
 #include <cstdint>
 
 #include "NvInferRuntime.h"
+#include "litert/vendors/nvidia/trtllm/gated_delta_block.h"
 #include "litert/vendors/nvidia/trtllm/gated_delta_net.h"
 
 namespace litert::nvidia {
@@ -42,9 +43,11 @@ nvinfer1::IPluginV3* CreateGatedDeltaUpdatePlugin(int32_t heads,
 //           weight FP32 [channels, 1, taps], then INT32 valid length (a
 //           scalar) when has_valid_len
 //   outputs y FP32 [1, n, channels], state' FP32 like state
+// With channels_last the state is [1, taps - 1, channels] and the weight
+// [1, taps, channels].
 nvinfer1::IPluginV3* CreateShortConvPlugin(int32_t channels, int32_t taps,
-                                           bool silu,
-                                           bool has_valid_len) noexcept;
+                                           bool silu, bool has_valid_len,
+                                           bool channels_last) noexcept;
 
 // A whole gated DeltaNet layer between its in-projections and its output
 // projection (trtllm/gated_delta_net.h; params.tokens is the runtime's):
@@ -55,6 +58,18 @@ nvinfer1::IPluginV3* CreateShortConvPlugin(int32_t channels, int32_t taps,
 // The runtime binds each state's input and output to one buffer.
 nvinfer1::IPluginV3* CreateGatedDeltaNetPlugin(
     const LiteRtNvidiaGatedDeltaNetParams& params, bool has_valid_len) noexcept;
+
+// The odml.gated_delta_block composite as one plugin
+// (trtllm/gated_delta_block.h; params.tokens is the runtime's):
+//   inputs  conv_out FP32 [.., n, 2 * key_heads * key_dim + value_heads *
+//           value_dim], zba FP32 [.., n, value_heads * (value_dim + 2)], the
+//           FP32 constants (a_log and dt_bias [value_heads] each, then
+//           norm_weight [value_dim]), state FP32 [1, value_heads, key_dim,
+//           value_dim], then the FP32 mask [.., n] when has_mask
+//   outputs FP32 [.., n, value_heads * value_dim], state' FP32 like state
+// The runtime binds the state's input and output to one buffer.
+nvinfer1::IPluginV3* CreateGatedDeltaBlockPlugin(
+    const LiteRtNvidiaGatedDeltaBlockParams& params, bool has_mask) noexcept;
 
 // Referenced by the dispatch library so the creators' registration objects
 // are retained when linking the shared library used for engine

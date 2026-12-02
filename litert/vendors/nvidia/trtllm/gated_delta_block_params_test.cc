@@ -1,0 +1,181 @@
+// Copyright 2026 Google LLC.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// What the gated delta block (gated_delta_block.h) and the short convolution
+// (gated_delta.h) decide on the host, before anything reaches a device: which
+// parameters they take, and the workspace the block asks for. Runs without a
+// GPU.
+
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+
+#include <gtest/gtest.h>
+#include "cuda_runtime_api.h"
+#include "litert/vendors/nvidia/trtllm/gated_delta.h"
+#include "litert/vendors/nvidia/trtllm/gated_delta_block.h"
+
+namespace {
+
+// A decode step the block takes: 24 value heads over 8 key heads.
+LiteRtNvidiaGatedDeltaBlockParams DecodeParams() {
+  LiteRtNvidiaGatedDeltaBlockParams p = {};
+  p.tokens = 1;
+  p.key_heads = 8;
+  p.value_heads = 24;
+  p.key_dim = 128;
+  p.value_dim = 128;
+  p.eps = 1e-6f;
+  p.norm_eps = 1e-6f;
+  return p;
+}
+
+// The floats a launch keeps per row: q and k, v and the update's output, and
+// the two gates of every value head.
+size_t RowFloats(const LiteRtNvidiaGatedDeltaBlockParams& p) {
+  return 2 * static_cast<size_t>(p.key_heads) * p.key_dim +
+         2 * static_cast<size_t>(p.value_heads) * p.value_dim +
+         2 * static_cast<size_t>(p.value_heads);
+}
+
+TEST(GatedDeltaBlockParamsTest, TakesTheHeadsOfTheRecurrence) {
+  LiteRtNvidiaGatedDeltaBlockParams p = DecodeParams();
+  EXPECT_TRUE(LiteRtNvidiaGatedDeltaBlockSupports(&p));
+  p.tokens = 4096;
+  EXPECT_TRUE(LiteRtNvidiaGatedDeltaBlockSupports(&p));
+  for (const int32_t key_dim : {64, 256}) {
+    p = DecodeParams();
+    p.key_dim = key_dim;
+    EXPECT_TRUE(LiteRtNvidiaGatedDeltaBlockSupports(&p)) << key_dim;
+  }
+  for (const int32_t value_dim : {32, 96, 544}) {
+    p = DecodeParams();
+    p.value_dim = value_dim;
+    EXPECT_TRUE(LiteRtNvidiaGatedDeltaBlockSupports(&p)) << value_dim;
+  }
+  p = DecodeParams();
+  p.sigmoid_gate = 1;
+  EXPECT_TRUE(LiteRtNvidiaGatedDeltaBlockSupports(&p));
+}
+
+TEST(GatedDeltaBlockParamsTest, RefusesOtherHeads) {
+  EXPECT_FALSE(LiteRtNvidiaGatedDeltaBlockSupports(nullptr));
+  LiteRtNvidiaGatedDeltaBlockParams p = DecodeParams();
+  p.tokens = 0;
+  EXPECT_FALSE(LiteRtNvidiaGatedDeltaBlockSupports(&p));
+  p = DecodeParams();
+  p.key_dim = 96;
+  EXPECT_FALSE(LiteRtNvidiaGatedDeltaBlockSupports(&p));
+  p = DecodeParams();
+  p.value_dim = 48;
+  EXPECT_FALSE(LiteRtNvidiaGatedDeltaBlockSupports(&p));
+  p = DecodeParams();
+  p.value_heads = 20;  // not a multiple of the key heads
+  EXPECT_FALSE(LiteRtNvidiaGatedDeltaBlockSupports(&p));
+  p = DecodeParams();
+  p.key_heads = 0;
+  EXPECT_FALSE(LiteRtNvidiaGatedDeltaBlockSupports(&p));
+  // More heads than a launch has blocks along its second dimension.
+  p = DecodeParams();
+  p.key_heads = 16384;
+  p.value_heads = 32768;
+  EXPECT_FALSE(LiteRtNvidiaGatedDeltaBlockSupports(&p));
+}
+
+TEST(GatedDeltaBlockParamsTest, RefusesEpsilonsThatAreNotNonNegative) {
+  const float bad[] = {-1e-6f, std::numeric_limits<float>::quiet_NaN()};
+  for (const float eps : bad) {
+    LiteRtNvidiaGatedDeltaBlockParams p = DecodeParams();
+    p.eps = eps;
+    EXPECT_FALSE(LiteRtNvidiaGatedDeltaBlockSupports(&p)) << "eps " << eps;
+    EXPECT_EQ(LiteRtNvidiaGatedDeltaBlockWorkspaceBytes(&p), 0u);
+    p = DecodeParams();
+    p.norm_eps = eps;
+    EXPECT_FALSE(LiteRtNvidiaGatedDeltaBlockSupports(&p)) << "norm " << eps;
+    EXPECT_EQ(LiteRtNvidiaGatedDeltaBlockWorkspaceBytes(&p), 0u);
+  }
+  LiteRtNvidiaGatedDeltaBlockParams p = DecodeParams();
+  p.eps = 0.0f;
+  p.norm_eps = 0.0f;
+  EXPECT_TRUE(LiteRtNvidiaGatedDeltaBlockSupports(&p));
+}
+
+// The workspace holds the update's operands and output in its layout, and
+// the valid length of a masked chunk: the rows' floats, an int32, and less
+// than a kilobyte of alignment per part.
+TEST(GatedDeltaBlockParamsTest, WorkspaceHoldsTheUpdatesOperands) {
+  for (const int32_t tokens : {1, 7, 1024}) {
+    LiteRtNvidiaGatedDeltaBlockParams p = DecodeParams();
+    p.tokens = tokens;
+    const size_t bytes = LiteRtNvidiaGatedDeltaBlockWorkspaceBytes(&p);
+    const size_t needed =
+        static_cast<size_t>(tokens) * RowFloats(p) * sizeof(float) +
+        sizeof(int32_t);
+    EXPECT_GE(bytes, needed) << tokens;
+    EXPECT_LT(bytes, needed + 7 * 256) << tokens;
+    EXPECT_EQ(bytes % 256, 0u) << tokens;
+  }
+  LiteRtNvidiaGatedDeltaBlockParams p = DecodeParams();
+  p.key_dim = 96;
+  EXPECT_EQ(LiteRtNvidiaGatedDeltaBlockWorkspaceBytes(&p), 0u);
+  EXPECT_EQ(LiteRtNvidiaGatedDeltaBlockWorkspaceBytes(nullptr), 0u);
+}
+
+// The launch returns before it touches the device or any of its operands.
+TEST(GatedDeltaBlockParamsTest, LaunchRefusesWhatItDoesNotTake) {
+  float operand = 0.0f;
+  LiteRtNvidiaGatedDeltaBlockParams p = DecodeParams();
+  p.key_dim = 96;
+  EXPECT_EQ(LiteRtNvidiaLaunchGatedDeltaBlock(
+                &p, &operand, &operand, &operand, &operand, &operand, &operand,
+                nullptr, &operand, &operand, &operand, nullptr),
+            cudaErrorInvalidValue);
+  // A workspace is not optional, a mask is.
+  p = DecodeParams();
+  EXPECT_EQ(LiteRtNvidiaLaunchGatedDeltaBlock(
+                &p, &operand, &operand, &operand, &operand, &operand, &operand,
+                nullptr, &operand, &operand, nullptr, nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaLaunchGatedDeltaBlock(
+                &p, &operand, &operand, &operand, &operand, &operand, nullptr,
+                nullptr, &operand, &operand, &operand, nullptr),
+            cudaErrorInvalidValue);
+}
+
+// The short convolution takes the same sizes in either layout of its state
+// and weight.
+TEST(ShortConvParamsTest, TakesBothLayouts) {
+  for (const int32_t channels_last : {0, 1}) {
+    LiteRtNvidiaShortConvParams p = {4100, 1, 4, 1, channels_last};
+    EXPECT_TRUE(LiteRtNvidiaShortConvSupports(&p)) << channels_last;
+    p.tokens = 65535;
+    p.taps = 16;
+    EXPECT_TRUE(LiteRtNvidiaShortConvSupports(&p)) << channels_last;
+    p.taps = 17;
+    EXPECT_FALSE(LiteRtNvidiaShortConvSupports(&p)) << channels_last;
+    p.taps = 1;
+    EXPECT_FALSE(LiteRtNvidiaShortConvSupports(&p)) << channels_last;
+    p.taps = 4;
+    p.tokens = 65536;
+    EXPECT_FALSE(LiteRtNvidiaShortConvSupports(&p)) << channels_last;
+  }
+  // A launch that lacks an operand returns before it touches the device.
+  const LiteRtNvidiaShortConvParams p = {16, 1, 4, 0, 1};
+  float operand = 0.0f;
+  EXPECT_EQ(LiteRtNvidiaLaunchShortConv(&p, &operand, &operand, nullptr,
+                                        nullptr, &operand, &operand, nullptr),
+            cudaErrorInvalidValue);
+}
+
+}  // namespace

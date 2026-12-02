@@ -58,11 +58,15 @@ extern "C" cudaError_t LiteRtNvidiaLaunchGatedDeltaUpdate(
 // and state' = xx[valid .. valid + taps - 2] (valid = tokens without the
 // input): the last taps - 1 valid inputs. state and state' may be one buffer
 // (the outputs are written by a first launch, the state by a second).
+// With channels_last the state is [1, taps - 1, channels] and the weight
+// [1, taps, channels]: a row of channels per tap, as the composite's exporter
+// lays both out now.
 struct LiteRtNvidiaShortConvParams {
   int32_t channels;
   int32_t tokens;
   int32_t taps;  // 2 to 16
   int32_t silu;
+  int32_t channels_last;  // the layout of state and weight
 };
 
 extern "C" bool LiteRtNvidiaShortConvSupports(

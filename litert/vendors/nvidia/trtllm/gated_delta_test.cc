@@ -23,6 +23,7 @@
 
 #include <gtest/gtest.h>
 #include "cuda_runtime_api.h"
+#include "litert/vendors/nvidia/trtllm/gated_delta_reference.h"
 
 namespace {
 
@@ -211,53 +212,21 @@ TEST(GatedDeltaTest, RejectsUnsupportedShapes) {
   EXPECT_FALSE(LiteRtNvidiaGatedDeltaSupports(nullptr));
 }
 
-// The odml.short_conv_step decomposition.
-void ReferenceShortConv(const LiteRtNvidiaShortConvParams& p,
-                        const std::vector<float>& x,
-                        const std::vector<float>& state,
-                        const std::vector<float>& weight,
-                        std::optional<int32_t> valid_len, std::vector<float>& y,
-                        std::vector<float>& new_state) {
-  const int c_count = p.channels, n = p.tokens, history = p.taps - 1;
-  auto window = [&](int c, int position) -> double {
-    return position < history
-               ? state[static_cast<size_t>(c) * history + position]
-               : x[static_cast<size_t>(position - history) * c_count + c];
-  };
-  y.assign(static_cast<size_t>(n) * c_count, 0.0f);
-  for (int t = 0; t < n; ++t) {
-    for (int c = 0; c < c_count; ++c) {
-      double acc = 0.0;
-      for (int j = 0; j < p.taps; ++j) {
-        acc += weight[static_cast<size_t>(c) * p.taps + j] * window(c, t + j);
-      }
-      if (p.silu) acc = acc / (1.0 + std::exp(-acc));
-      y[static_cast<size_t>(t) * c_count + c] = static_cast<float>(acc);
-    }
-  }
-  const int valid = valid_len.has_value() ? std::clamp(*valid_len, 0, n) : n;
-  new_state.assign(state.size(), 0.0f);
-  for (int c = 0; c < c_count; ++c) {
-    for (int j = 0; j < history; ++j) {
-      new_state[static_cast<size_t>(c) * history + j] =
-          static_cast<float>(window(c, valid + j));
-    }
-  }
-}
-
 void RunShortConv(LiteRtNvidiaShortConvParams p,
                   std::optional<int32_t> valid_len, bool in_place) {
   SCOPED_TRACE(::testing::Message()
                << "channels=" << p.channels << " tokens=" << p.tokens
-               << " taps=" << p.taps << " silu=" << p.silu << " valid="
-               << (valid_len ? *valid_len : -1) << " in_place=" << in_place);
+               << " taps=" << p.taps << " silu=" << p.silu << " channels_last="
+               << p.channels_last << " valid=" << (valid_len ? *valid_len : -1)
+               << " in_place=" << in_place);
   ASSERT_TRUE(LiteRtNvidiaShortConvSupports(&p));
   auto x = Fill(static_cast<size_t>(p.tokens) * p.channels, 11, -2.0f, 2.0f);
   auto state =
       Fill(static_cast<size_t>(p.channels) * (p.taps - 1), 12, -2.0f, 2.0f);
   auto weight = Fill(static_cast<size_t>(p.channels) * p.taps, 13, -1.0f, 1.0f);
   std::vector<float> want_y, want_state;
-  ReferenceShortConv(p, x, state, weight, valid_len, want_y, want_state);
+  litert::nvidia::gated_delta_reference::ShortConv(
+      p, x, state, weight, valid_len, want_y, want_state);
   auto d_x = Upload(x), d_state = Upload(state), d_w = Upload(weight);
   auto d_y = Upload(std::vector<float>(want_y.size(), 7.0f));
   CudaAllocation d_new =
@@ -300,6 +269,52 @@ TEST(ShortConvTest, MatchesReference) {
   RunShortConv({10240, 128, 10, 1}, 100, /*in_place=*/true);
   RunShortConv({300, 33, 10, 1}, 5, /*in_place=*/false);
   RunShortConv({300, 33, 16, 0}, 33, /*in_place=*/true);
+}
+
+// The layout the composite's exporter gives state and weight now: a row of
+// channels per state entry and per tap.
+TEST(ShortConvTest, ChannelsLastMatchesReference) {
+  RunShortConv({4100, 1, 4, 1, 1}, std::nullopt, /*in_place=*/true);
+  RunShortConv({4100, 128, 4, 1, 1}, 128, /*in_place=*/true);
+  RunShortConv({300, 33, 4, 0, 1}, std::nullopt, /*in_place=*/false);
+  RunShortConv({300, 33, 3, 1, 1}, 10, /*in_place=*/true);
+  // Fewer valid rows than the history keeps part of the old state.
+  RunShortConv({300, 33, 4, 1, 1}, 2, /*in_place=*/true);
+  RunShortConv({300, 33, 4, 0, 1}, 0, /*in_place=*/false);
+  RunShortConv({300, 33, 16, 0, 1}, 33, /*in_place=*/true);
+  // One channel, where only the weight's shape tells the layouts apart.
+  RunShortConv({1, 5, 2, 0, 1}, 3, /*in_place=*/true);
+}
+
+// A delay line, as a convolution dilated beyond the taps of one composite
+// chains them: with its oldest tap alone at one and no activation, row t of
+// the output is row t of state ++ x, the input taps - 1 rows earlier.
+TEST(ShortConvTest, ChannelsLastDelaysByItsHistory) {
+  const LiteRtNvidiaShortConvParams p = {70, 9, 4, 0, 1};
+  const int history = p.taps - 1;
+  const auto x =
+      Fill(static_cast<size_t>(p.tokens) * p.channels, 21, -2.0f, 2.0f);
+  const auto state =
+      Fill(static_cast<size_t>(history) * p.channels, 22, -2.0f, 2.0f);
+  std::vector<float> weight(static_cast<size_t>(p.taps) * p.channels, 0.0f);
+  std::fill(weight.begin(), weight.begin() + p.channels, 1.0f);
+  // state ++ x, rows of channels.
+  std::vector<float> window = state;
+  window.insert(window.end(), x.begin(), x.end());
+  auto d_x = Upload(x), d_state = Upload(state), d_w = Upload(weight);
+  auto d_y = Upload(std::vector<float>(x.size(), 7.0f));
+  ASSERT_EQ(
+      LiteRtNvidiaLaunchShortConv(&p, static_cast<const float*>(d_x.get()),
+                                  static_cast<const float*>(d_state.get()),
+                                  static_cast<const float*>(d_w.get()), nullptr,
+                                  static_cast<float*>(d_y.get()),
+                                  static_cast<float*>(d_state.get()), nullptr),
+      cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  const std::vector<float> delayed(window.begin(), window.begin() + x.size());
+  const std::vector<float> kept(window.end() - state.size(), window.end());
+  ExpectNear(Download(d_y.get(), x.size()), delayed, 0.0f, "y");
+  ExpectNear(Download(d_state.get(), state.size()), kept, 0.0f, "state");
 }
 
 }  // namespace

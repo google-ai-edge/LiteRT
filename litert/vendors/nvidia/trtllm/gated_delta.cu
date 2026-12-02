@@ -128,13 +128,23 @@ constexpr int kConvThreads = 256;
 // 16 (Qwen 4's PLE convolution, 4 taps at dilation 3 as 10) the wider one.
 constexpr int kMaxTaps = 16;
 
-__device__ __forceinline__ float ConvWindow(const float* __restrict__ x,
-                                            const float* state, int channels,
-                                            int history, int c, int position) {
+// Where entry `j` of channel c is in a state (`per_channel` taps - 1 entries)
+// or a weight (taps of them): a row per channel, or with channels_last a row
+// of channels per entry.
+__device__ __forceinline__ size_t ConvIndex(
+    const LiteRtNvidiaShortConvParams& p, int per_channel, int c, int j) {
+  return p.channels_last != 0 ? static_cast<size_t>(j) * p.channels + c
+                              : static_cast<size_t>(c) * per_channel + j;
+}
+
+__device__ __forceinline__ float ConvWindow(
+    const float* __restrict__ x, const float* state,
+    const LiteRtNvidiaShortConvParams& p, int c, int position) {
   // Position `position` of xx = state ++ x along time, for channel c.
+  const int history = p.taps - 1;
   return position < history
-             ? state[static_cast<size_t>(c) * history + position]
-             : x[static_cast<size_t>(position - history) * channels + c];
+             ? state[ConvIndex(p, history, c, position)]
+             : x[static_cast<size_t>(position - history) * p.channels + c];
 }
 
 // grid (ceil(channels / 256), tokens): y_t of 256 channels.
@@ -146,11 +156,10 @@ __global__ void __launch_bounds__(kConvThreads)
   const int c = blockIdx.x * kConvThreads + threadIdx.x;
   const int t = blockIdx.y;
   if (c >= p.channels) return;
-  const int history = p.taps - 1;
   float acc = 0.0f;
   for (int j = 0; j < p.taps; ++j) {
-    acc += weight[static_cast<size_t>(c) * p.taps + j] *
-           ConvWindow(x, state, p.channels, history, c, t + j);
+    acc +=
+        weight[ConvIndex(p, p.taps, c, j)] * ConvWindow(x, state, p, c, t + j);
   }
   if (p.silu != 0) acc = acc / (1.0f + expf(-acc));
   y[static_cast<size_t>(t) * p.channels + c] = acc;
@@ -170,10 +179,10 @@ __global__ void __launch_bounds__(kConvThreads)
   if (valid_len != nullptr) valid = min(max(valid_len[0], 0), p.tokens);
   float kept[kKept];
   for (int j = 0; j < history; ++j) {
-    kept[j] = ConvWindow(x, state, p.channels, history, c, valid + j);
+    kept[j] = ConvWindow(x, state, p, c, valid + j);
   }
   for (int j = 0; j < history; ++j) {
-    new_state[static_cast<size_t>(c) * history + j] = kept[j];
+    new_state[ConvIndex(p, history, c, j)] = kept[j];
   }
 }
 
