@@ -23,6 +23,7 @@ from absl.testing import parameterized
 import numpy as np
 
 from litert_quantizer import qtyping
+from litert_quantizer.transformations import duplicate_tensor
 from litert_quantizer.transformations import quantize_tensor
 from litert_quantizer.transformations import transformation_utils
 from litert_quantizer.utils import test_utils
@@ -345,31 +346,36 @@ class QuantizeTensorTest(parameterized.TestCase):
     )
     self.assertEqual(subgraph.tensors[4].type, qtyping.TensorType.FLOAT16)
 
-  def test_blockwise_quantization_with_zero_point(self):
+  @parameterized.named_parameters(("original", False), ("duplicated", True))
+  def test_blockwise_quantization_with_zero_point(self, duplicate):
     """Test blockwise quantization with explicit zero point."""
     subgraph = self._model.subgraphs[0]
     model = self._model
     tensor_wh = 112
     test_tensor_id = 7
     data = np.ones([1, tensor_wh, tensor_wh, 32]).astype(np.int8)
-    quantize_tensor.quantize_tensor(
-        transformation_utils.TransformationInput(
-            tensor_id=test_tensor_id,
-            model=model,
-            subgraph=subgraph,
-            producer=1,
-            consumers=[3],
-            quant_params=qtyping.UniformQuantParams(
-                num_bits=8,
-                quantized_dimension=None,
-                scale=np.ones([1, tensor_wh, tensor_wh, 1]).astype(np.float16),
-                zero_point=np.zeros([1, tensor_wh, tensor_wh, 1]),
-                symmetric=True,
-                quantized_data=data,
-                block_size=32,
-            ),
-        )
+    transformation_input = transformation_utils.TransformationInput(
+        tensor_id=test_tensor_id,
+        model=model,
+        subgraph=subgraph,
+        producer=1,
+        consumers=[3],
+        quant_params=qtyping.UniformQuantParams(
+            num_bits=8,
+            quantized_dimension=None,
+            scale=np.ones([1, tensor_wh, tensor_wh, 1]).astype(np.float16),
+            zero_point=np.zeros([1, tensor_wh, tensor_wh, 1]),
+            symmetric=True,
+            quantized_data=data,
+            block_size=32,
+        ),
     )
+    if duplicate:
+      test_tensor_id = duplicate_tensor.duplicate_tensor(
+          transformation_input
+      ).output_tensor_id
+      transformation_input.tensor_id = test_tensor_id
+    quantize_tensor.quantize_tensor(transformation_input)
     quant_param = subgraph.tensors[test_tensor_id].quantization
     self.assertEqual(
         quant_param.detailsType,
@@ -377,7 +383,10 @@ class QuantizeTensorTest(parameterized.TestCase):
     )
     self.assertEqual(quant_param.details.blockSize, 32)
     # Check if the scale and zero point tensors are inserted correctly.
-    self.assertEqual(quant_param.details.scales, 9)
+    scales = subgraph.tensors[quant_param.details.scales]
+    self.assertEqual(
+        scales.name, subgraph.tensors[test_tensor_id].name + b"_scales"
+    )
     # So far we don't have zero point in blockwise quantization.
     self.assertEqual(quant_param.details.zeroPoints, -1)
 
