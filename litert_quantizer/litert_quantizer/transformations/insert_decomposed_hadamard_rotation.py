@@ -410,12 +410,15 @@ def insert_decomposed_hadamard_rotation(
     )
     # For embedding_lookup, the newly created tensor is the un-rotated result,
     # so if it is a graph output, we need to output the new tensor.
-    for i, output in enumerate(transformation_input.subgraph.outputs):
-      if output == transformation_input.tensor_id:
-        transformation_input.subgraph.outputs[i] = post_reshape_output_tensor_id
-        _update_signature_outputs(
-            transformation_input, post_reshape_output_tensor_id
-        )
+    if -1 in transformation_input.consumers:
+      for i, output in enumerate(transformation_input.subgraph.outputs):
+        if output == transformation_input.tensor_id:
+          transformation_input.subgraph.outputs[i] = (
+              post_reshape_output_tensor_id
+          )
+          _update_signature_outputs(
+              transformation_input, post_reshape_output_tensor_id
+          )
   elif not transformation_utils.update_fully_connected_consumers(
       transformation_input, post_reshape_output_tensor_id
   ):
@@ -424,11 +427,7 @@ def insert_decomposed_hadamard_rotation(
         ' ops only, but no such ops were found.'
     )
 
-  # Find the actual insertion point. The insertion point should be after the
-  # producer op and before the first consumer op. The max() operation ensures
-  # that we're not using -1 as the insertion point.
-  first_consumer_id = min(transformation_input.consumers)
-  op_id = max(transformation_input.producer + 1, first_consumer_id)
+  op_id = transformation_utils.get_insertion_op_id(transformation_input)
 
   # Insert the new ops in the correct order.
   for offset, op in enumerate(inserted_ops):

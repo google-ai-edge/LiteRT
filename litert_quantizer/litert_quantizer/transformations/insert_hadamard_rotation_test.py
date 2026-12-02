@@ -110,7 +110,7 @@ class InsertHadamardRotationFullyConnectedTest(absltest.TestCase):
             model=self.model,
             subgraph=self.model.subgraphs[0],
             producer=-1,
-            consumers=[-1],
+            consumers=[0],
             quant_params=self.params,
         )
     )

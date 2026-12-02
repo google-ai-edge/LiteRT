@@ -33,6 +33,7 @@ struct LrtCompilerOptions {
   std::optional<bool> dummy_option;
   std::optional<size_t> max_partitions;
   std::optional<bool> reject_partial_compilation;
+  std::optional<LiteRtCompilerOptionsSplitCacheAttention> split_cache_attention;
   std::vector<std::string> positional_input_shapes;
   std::vector<std::string> tensor_input_shapes;
   std::vector<std::string> signature_input_shapes;
@@ -99,6 +100,11 @@ LiteRtStatus LrtGetOpaqueCompilerOptionsData(const LrtCompilerOptions* options,
     LITERT_RETURN_IF_ERROR(
         encoder.EncodeBool("reject_partial_compilation",
                            options->reject_partial_compilation.value()));
+  }
+  if (options->split_cache_attention.has_value()) {
+    LITERT_RETURN_IF_ERROR(encoder.EncodeInt(
+        "split_cache_attention",
+        static_cast<int>(options->split_cache_attention.value())));
   }
   if (!options->positional_input_shapes.empty()) {
     LITERT_RETURN_IF_ERROR(encoder.EncodeStringArray(
@@ -204,6 +210,33 @@ LiteRtStatus LrtGetCompilerOptionsRejectPartialCompilation(
     return kLiteRtStatusErrorNotFound;
   }
   *reject_partial_compilation = options->reject_partial_compilation.value();
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtSetCompilerOptionsSplitCacheAttention(
+    LrtCompilerOptions* options,
+    LiteRtCompilerOptionsSplitCacheAttention split_cache_attention) {
+  if (!options) return kLiteRtStatusErrorInvalidArgument;
+  switch (split_cache_attention) {
+    case kLiteRtCompilerOptionsSplitCacheAttentionStandard:
+    case kLiteRtCompilerOptionsSplitCacheAttentionTransposed:
+    case kLiteRtCompilerOptionsSplitCacheAttentionAdaptive:
+      options->split_cache_attention = split_cache_attention;
+      return kLiteRtStatusOk;
+  }
+  return kLiteRtStatusErrorInvalidArgument;
+}
+
+LiteRtStatus LrtGetCompilerOptionsSplitCacheAttention(
+    const LrtCompilerOptions* options,
+    LiteRtCompilerOptionsSplitCacheAttention* split_cache_attention) {
+  if (!options || !split_cache_attention) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (!options->split_cache_attention.has_value()) {
+    return kLiteRtStatusErrorNotFound;
+  }
+  *split_cache_attention = options->split_cache_attention.value();
   return kLiteRtStatusOk;
 }
 
