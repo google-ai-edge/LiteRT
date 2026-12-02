@@ -146,4 +146,34 @@ extern "C" bool LiteRtNvidiaTiledAttnFastBlockMaskEnabled();
 extern "C" void LiteRtNvidiaSetTiledAttnRegStage(int32_t enabled);
 extern "C" bool LiteRtNvidiaTiledAttnRegStageEnabled();
 
+// Optional per-token relative-position bias table, softmax sink logit, and
+// dynamic sliding-window position vector for tiled depth-128 prefill attention:
+//   q        [1, heads, group * tokens, 128] FP16 or BF16 (head-major:
+//            row = g * tokens + t)
+//   k, v     [1, heads, seq, 128] FP16
+//   mask     [1, 1, tokens, seq] bool (or null; token t = row % tokens)
+//   rel_bias [1, tokens, heads * group, rel_len] in q's type (optional; adds
+//            rel_bias[t, h * group + g, pos[t] - j] when 0 <= pos[t] - j <
+//            rel_len)
+//   sink     [1, heads, group * tokens, 1] in q's type (optional)
+//   pos      [tokens] int32 device pointer (required when rel_bias != null or
+//            window > 0)
+//   out      [1, heads, group * tokens, 128] in q's type
+// Requires 0 bytes of workspace.
+struct LiteRtNvidiaPrefillBiasParams {
+  const void* rel_bias;
+  int32_t rel_len;
+  const void* sink;
+  const int32_t* pos;
+  int32_t window;
+};
+
+extern "C" bool LiteRtNvidiaPrefillBiasAttentionSupports(
+    int32_t heads, int32_t rows, int32_t mask_rows, int32_t depth, int32_t seq);
+
+extern "C" cudaError_t LiteRtNvidiaLaunchPrefillBiasAttention(
+    const void* q, bool q_bf16, const void* k, const void* v, const bool* mask,
+    int32_t mask_rows, int32_t heads, int32_t rows, int32_t seq, int32_t depth,
+    float fill, const LiteRtNvidiaPrefillBiasParams* bias, void* out,
+    cudaStream_t stream);
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_TILED_ATTENTION_H_

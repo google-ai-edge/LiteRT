@@ -1020,6 +1020,24 @@ cc_test(
 )
 
 cc_test(
+    name = "decode_attention_plugin_serialization_test",
+    srcs = ["decode_attention_plugin_serialization_test.cc"],
+    tags = ["manual"],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":decode_attention_plugin",
+        "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
+        "@com_google_googletest//:gtest_main",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
+cc_test(
     name = "subbyte_gemv_plugin_test",
     srcs = ["subbyte_gemv_plugin_test.cc"],
     tags = [
