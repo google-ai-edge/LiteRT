@@ -141,6 +141,7 @@ cc_library(
         "@opencl_headers",
     ] + select({
         "@org_tensorflow//tensorflow:android": ["@ml_drift//ml_drift/cl:gl_interop"],
+        "//litert/build_common:linux_opengl_enabled": ["@ml_drift//ml_drift/cl:gl_interop"],
         "//conditions:default": [],
     }) + gles_deps(),
 )
@@ -851,6 +852,10 @@ cc_library(
             "@ml_drift//ml_drift/cl:gl_interop",
             "@ml_drift//ml_drift/gl:egl_environment",
         ],
+        "//litert/build_common:linux_opengl_enabled": [
+            "@ml_drift//ml_drift/cl:gl_interop",
+            "@ml_drift//ml_drift/gl:egl_environment",
+        ],
         "//conditions:default": [],
     }),
 )
@@ -1453,6 +1458,9 @@ cc_library(
         "@opencl_headers",
     ] + select({
         "@org_tensorflow//tensorflow:android": [
+            "@ml_drift//ml_drift/cl:gl_interop",
+        ],
+        "//litert/build_common:linux_opengl_enabled": [
             "@ml_drift//ml_drift/cl:gl_interop",
         ],
         "//conditions:default": [],

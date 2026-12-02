@@ -753,9 +753,8 @@ TEST(CompiledModelGpuTest, SyncWithAhwbIsCompleteWhenRunReturns) {
   // environment is created.
   std::vector<litert::Environment::Option> env_options;
 #if LITERT_HAS_OPENGL_SUPPORT
-  std::unique_ptr<tflite::gpu::gl::EglEnvironment> egl_env;
-  ASSERT_TRUE(
-      tflite::gpu::gl::EglEnvironment::NewEglEnvironment(&egl_env).ok());
+  std::unique_ptr<::ml_drift::gl::EglEnvironment> egl_env;
+  ASSERT_TRUE(::ml_drift::gl::EglEnvironment::NewEglEnvironment(&egl_env).ok());
   env_options.push_back(
       {litert::Environment::OptionTag::EglContext,
        reinterpret_cast<int64_t>(egl_env->context().context())});
