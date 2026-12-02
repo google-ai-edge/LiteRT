@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "tflite/converter/export/export.h"
 
-#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <map>
