@@ -1146,6 +1146,62 @@ litert_define_ats(
     soc_models = INTEL_OPENVINO_SOC_MODELS,
 )
 
+INTEL_OPENVINO_WINDOWS_OVERRIDES = [
+    "BatchMatmul.*([34]d_f(16|32),4d_f(16|32)|4d_f(16|32),3d_f(16|32))",  # Windows Intel NPU driver (compiler 7.29) fails to offload 3D/4D broadcast BatchMatmul shapes
+]
+
+INTEL_OPENVINO_WINDOWS_MODELS_DONT_REGISTER = [
+    # Shared unsupported OpenVINO models:
+    "hf_all_minilm_l6_v2",
+    "qai_hub_real_esrgan_x4plus",
+    "whisper_tiny_decoder",
+    # OpenVINO NPU VCL shape inference compilation failures (ZE_RESULT_ERROR_INVALID_NULL_POINTER):
+    "hf_segformer_512",
+    "timm_pvt_v2_b1",
+    "timm_pvt_v2_b3",
+    # OpenVINO NPU vpux-compiler ReshapeMatMulInputs incompatible batch dimension failures:
+    "hf_tinyroberta_squad2_dynamic_batch",
+    "torchaudio_conformer",
+    # OpenVINO NPU vpux-compiler aborts (LLVM ERROR on sdpa_extended_pattern IE.Add):
+    "qai_hub_hf_wavlm_base_plus",
+    "torchvision_swin_tiny",
+    "torchvision_video_swin3d_tiny",
+    # Intel NPU runtime device hang/reset during invoke (ZE_RESULT_ERROR_DEVICE_LOST):
+    "hf_pyannote_segmentation_3_0",
+    "torchaudio_deepspeech",  # Intel NPU driver 1004778 (compiler 8.1)
+]
+
+litert_define_ats(
+    name = "intel_openvino_windows_jit_ats",
+    backend = "intel_openvino",
+    dont_register = INTEL_OPENVINO_DONT_REGISTER + INTEL_OPENVINO_RUN_DONT_REGISTER + INTEL_OPENVINO_WINDOWS_OVERRIDES,
+    mode = "jit",
+    platform = "windows",
+    soc_models = {"ptl": "PTL"},
+)
+
+litert_define_ats(
+    name = "intel_openvino_windows_models_jit_ats",
+    backend = "intel_openvino",
+    do_register = ["ExtraModel"],
+    dont_register = INTEL_OPENVINO_WINDOWS_MODELS_DONT_REGISTER,
+    extra_flags = [
+        "--iters_per_test=10",
+        "--max_ms_per_test=20000",
+    ],
+    extra_models = ["https://storage.googleapis.com/litert/ats_models.tar.gz"],  # copybara:comment_replace extra_models = CLASSICAL_ALL_MODELS,
+    mode = "jit",
+    platform = "windows",
+    soc_models = {"ptl": "PTL"},
+    # 83 full models take ~51m in-binary (~40m NPU JIT compile + ~9m single-threaded
+    # CPU reference on 3D video ResNets); allow 90m execution (120m job timeout
+    # including allocation wait). Manual test runs also need
+    # --test_timeout=7500 (Guitar sets per_target_time_limit_secs).
+    # TODO(b/481055324): Multi-thread ATS CpuReference (and evaluate persistent
+    # Windows compiler caching / Host-AOT) to reduce full-model runtime.
+    test_timeout_sec = 5400,
+)
+
 SAMSUNG_DONT_REGISTER = [
     "whisper_tiny_decoder",
     "hf_all_minilm_l6_v2",
@@ -3006,6 +3062,10 @@ cc_library(
 #     ],
 # )
 #
+# WINDOWS_XPS14_ATS_GUITAR_TARGETS = WINDOWS_ATS_GUITAR_TARGETS + [
+#     ":intel_openvino_windows_ptl_jit_ats_remote",
+# ]
+#
 # guitar_workflow_test(
 #     name = "litert_ats_guitar_windows_xps14_core_ultra_x7_358h_arc_b390",
 #     # This flag is required by guitar::update_culprit_finding_config and shard_count.
@@ -3014,7 +3074,7 @@ cc_library(
 #         tests = [
 #             litert_windows_mh_guitar_test(
 #                 dimension_model = WINDOWS_XPS14_CORE_ULTRA_X7_358H_ARC_B390_DIMENSIONS["model"],
-#                 targets = WINDOWS_ATS_GUITAR_TARGETS,
+#                 targets = WINDOWS_XPS14_ATS_GUITAR_TARGETS,
 #             ),
 #         ],
 #     ),
@@ -3504,6 +3564,10 @@ cc_library(
 #     ],
 # )
 #
+# WINDOWS_XPS14_ATS_MODELS_GUITAR_TARGETS = WINDOWS_ATS_MODELS_GUITAR_TARGETS + [
+#     ":intel_openvino_windows_models_ptl_jit_ats_remote",
+# ]
+#
 # guitar_workflow_test(
 #     name = "litert_ats_models_guitar_windows_xps14_core_ultra_x7_358h_arc_b390",
 #     # This flag is required by guitar::update_culprit_finding_config and shard_count.
@@ -3513,7 +3577,14 @@ cc_library(
 #             litert_windows_mh_guitar_test(
 #                 name = "model_tests",
 #                 dimension_model = WINDOWS_XPS14_CORE_ULTRA_X7_358H_ARC_B390_DIMENSIONS["model"],
-#                 targets = WINDOWS_ATS_MODELS_GUITAR_TARGETS,
+#                 # Keep above intel_openvino_windows_models_ptl_jit_ats_remote's
+#                 # 7200s job timeout (1800s allocation + 5400s execution).
+#                 per_target_time_limit_secs = 7500,
+#                 # Match the 2 unheld XPS 14 devices in the lab so the ~57m
+#                 # OpenVINO NPU run cannot starve sibling shards past their 1800s
+#                 # allocation timeout or stage 6 concurrent ~20.8 GB jobs.
+#                 shard_count = 2,
+#                 targets = WINDOWS_XPS14_ATS_MODELS_GUITAR_TARGETS,
 #             ),
 #             litert_perfgate_upload_guitar_test(
 #                 device = "windows_xps14_core_ultra_x7_358h_arc_b390",

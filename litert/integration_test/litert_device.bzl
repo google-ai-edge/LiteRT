@@ -68,8 +68,22 @@ def hidden_test_tags():
 #         platform = "android",
 #         enable_ynnpack = False,
 #         extra_models = [],
-#         runtime_aot_models = False):
+#         runtime_aot_models = False,
+#         test_timeout_sec = None):
 #     """Wraps the mobile harness "mobile_test" macro"""
+#
+#     effective_test_timeout_sec = (
+#         test_timeout_sec if test_timeout_sec != None else (1800 if platform == "macos" else 3600)
+#     )
+#     if effective_test_timeout_sec <= 0:
+#         fail("test_timeout_sec must be positive, got {}".format(effective_test_timeout_sec))
+#
+#     # Preserve the legacy 3600s job timeout for existing targets whose Guitar
+#     # per_target_time_limit_secs defaults to 3600s; add the 1800s start timeout
+#     # headroom when callers explicitly raise test_timeout_sec above 3600s.
+#     effective_job_timeout_sec = (
+#         effective_test_timeout_sec + 1800 if effective_test_timeout_sec > 3600 else 3600
+#     )
 #
 #     if platform == "macos":
 #         mac_bin_name = name + "_mac_bin"
@@ -109,9 +123,9 @@ def hidden_test_tags():
 #             args = [
 #                 "--run_as={}".format(run_as),
 #                 "--allocation_exit_strategy=FAIL_FAST_NO_MATCH",
-#                 "--test_timeout_sec=1800",
+#                 "--test_timeout_sec={}".format(effective_test_timeout_sec),
 #                 "--start_timeout_sec=1800",
-#                 "--job_timeout_sec=3600",
+#                 "--job_timeout_sec={}".format(effective_job_timeout_sec),
 #             ],
 #             device = "Mac",
 #             driver = "AiEdgeMacModelEval",
@@ -172,7 +186,6 @@ def hidden_test_tags():
 #         windows_exec_args.append("2>&1")
 #         windows_params = {
 #             "options": " ".join(windows_exec_args),
-#             "timeout_sec": "3600",
 #         }
 #         mobile_test(
 #             tags = hidden_test_tags(),
@@ -184,9 +197,9 @@ def hidden_test_tags():
 #             args = [
 #                 "--run_as={}".format(run_as),
 #                 "--allocation_exit_strategy=FAIL_FAST_NO_MATCH",
-#                 "--test_timeout_sec=3600",
+#                 "--test_timeout_sec={}".format(effective_test_timeout_sec),
 #                 "--start_timeout_sec=1800",
-#                 "--job_timeout_sec=3600",
+#                 "--job_timeout_sec={}".format(effective_job_timeout_sec),
 #             ],
 #             device = "WindowsDevice",
 #             driver = "AiEdgeWindowsModelEval",
@@ -211,9 +224,9 @@ def hidden_test_tags():
 #         run_as = run_as,
 #         mh_args = [
 #             "--allocation_exit_strategy=FAIL_FAST_NO_MATCH",
-#             "--test_timeout_sec=3600",
+#             "--test_timeout_sec={}".format(effective_test_timeout_sec),
 #             "--start_timeout_sec=1800",
-#             "--job_timeout_sec=3600",
+#             "--job_timeout_sec={}".format(effective_job_timeout_sec),
 #         ],
 #         decorators = ["AndroidFilePusherDecorator"],
 #         default_shared_pool = False,
@@ -249,6 +262,7 @@ def litert_device_exec(
         extra_models = [],
         runtime_aot_models = False,
         dimensions = None,
+        test_timeout_sec = None,
         testonly = True,
         tags = [],
         visibility = None):
@@ -274,6 +288,10 @@ def litert_device_exec(
             `aot_models` files (e.g., via `--file_aot_models=...`) to the device.
         dimensions: Optional Mobile Harness device dimensions dict or device target label string
             overriding backend default.
+        test_timeout_sec: Optional per-test execution timeout in seconds for remote device runs
+            (defaults to 1800 on macOS, 3600 otherwise). Values > 3600 also require --test_timeout
+            for manual test runs (since size = "enormous" caps test execution at 3600s) or
+            per_target_time_limit_secs in Guitar.
         testonly: Whether the target is testonly.
         tags: List of tags to apply to the generated targets.
         visibility: Target visibility for generated local targets.
@@ -335,6 +353,7 @@ def litert_device_exec(
             enable_ynnpack = enable_ynnpack,
             extra_models = extra_models,
             runtime_aot_models = runtime_aot_models,
+            test_timeout_sec = test_timeout_sec,
         )
 
 def litert_device_test(

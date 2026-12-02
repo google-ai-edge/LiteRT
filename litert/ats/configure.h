@@ -123,6 +123,13 @@ ABSL_DECLARE_FLAG(std::string, soc_model);
 
 namespace litert::testing {
 
+// Resolves `dir` relative to `base_dir` when `dir` is non-empty and relative.
+// Returns `dir` unchanged if it is empty, already rooted or drive-prefixed
+// (POSIX `/...`, UNC `\\...`, drive-rooted `\...`, or Windows drive-letter
+// `X:...`), or if `base_dir` is empty.
+std::string ResolveRelativeDir(absl::string_view dir,
+                               absl::string_view base_dir);
+
 class AtsConf {
  public:
   // How to dump a summary of the run results after completion.

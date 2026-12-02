@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <chrono>  // NOLINT
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <optional>
@@ -24,7 +25,18 @@
 #include <utility>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include "absl/flags/flag.h"  // from @com_google_absl
+#include "absl/strings/ascii.h"  // from @com_google_absl
 #include "absl/strings/numbers.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/str_format.h"  // from @com_google_absl
@@ -298,6 +310,42 @@ Expected<std::optional<internal::CompilerPlugin>> ParsePlugin(
   return R(std::move(plugin));
 }
 
+#if defined(_WIN32)
+// Returns the directory containing the running executable. On Windows, remote
+// test runners may launch the binary from a user home directory while staging
+// the executable and runtime DLLs together in a temporary test directory.
+std::string GetExecutableDir() {
+  constexpr size_t kMaxWin32PathLength = 32768;
+  std::string path(MAX_PATH, '\0');
+  while (true) {
+    const DWORD length = GetModuleFileNameA(nullptr, path.data(),
+                                            static_cast<DWORD>(path.size()));
+    if (length == 0) {
+      return ".";
+    }
+    if (length < path.size()) {
+      path.resize(length);
+      break;
+    }
+    if (path.size() >= kMaxWin32PathLength) {
+      return ".";
+    }
+    path.resize(path.size() * 2);
+  }
+  const size_t last_separator = path.find_last_of("\\/");
+  if (last_separator == std::string::npos) {
+    return ".";
+  }
+  if (last_separator == 0 ||
+      (last_separator >= 2 &&
+       absl::ascii_isalpha(path[last_separator - 2]) &&
+       path[last_separator - 1] == ':')) {
+    return path.substr(0, last_separator + 1);
+  }
+  return path.substr(0, last_separator);
+}
+#endif
+
 void Setup(const AtsConf& options) {
   if (options.Quiet()) {
     LiteRtSetMinLoggerSeverity(LiteRtGetDefaultLogger(), LITERT_SILENT);
@@ -305,6 +353,23 @@ void Setup(const AtsConf& options) {
 }
 
 }  // namespace
+
+std::string ResolveRelativeDir(absl::string_view dir,
+                               absl::string_view base_dir) {
+  if (dir.empty() || base_dir.empty()) {
+    return std::string(dir);
+  }
+  const bool has_root_or_drive_prefix =
+      dir.front() == '/' || dir.front() == '\\' ||
+      (dir.size() >= 2 && absl::ascii_isalpha(dir[0]) && dir[1] == ':');
+  if (has_root_or_drive_prefix) {
+    return std::string(dir);
+  }
+  if (dir == ".") {
+    return std::string(base_dir);
+  }
+  return litert::internal::Join({base_dir, dir});
+}
 
 Expected<AtsConf> AtsConf::ParseFlagsAndDoSetup() {
   LITERT_ASSIGN_OR_RETURN(auto seeds, ParseParamSeedMap());
@@ -378,19 +443,24 @@ Expected<AtsConf> AtsConf::ParseFlagsAndDoSetup() {
         litert::Environment::Create(litert::EnvironmentOptions(env_opts)));
     environment = std::move(env);
   } else if (backend == ExecutionBackend::kNpu) {
+#if defined(_WIN32)
+    const std::string exe_dir = GetExecutableDir();
+    dispatch_dir = ResolveRelativeDir(dispatch_dir, exe_dir);
+    plugin_dir = ResolveRelativeDir(plugin_dir, exe_dir);
+#endif
+    LITERT_LOG(LITERT_INFO, "Setting NPU dispatch dir to: %s",
+               dispatch_dir.c_str());
     std::vector<litert::EnvironmentOptions::Option> env_opts = {
         litert::EnvironmentOptions::Option{
             litert::EnvironmentOptions::Tag::kDispatchLibraryDir,
             absl::string_view(dispatch_dir),
         }};
     if (!plugin_dir.empty()) {
+      LITERT_LOG(LITERT_INFO, "Setting NPU compiler plugin dir to: %s",
+                 plugin_dir.c_str());
       env_opts.push_back(litert::EnvironmentOptions::Option{
           litert::EnvironmentOptions::Tag::kCompilerPluginLibraryDir,
           absl::string_view(plugin_dir),
-      });
-      env_opts.push_back(litert::EnvironmentOptions::Option{
-          litert::EnvironmentOptions::Tag::kCompilerCacheDir,
-          "/data/local/tmp/litert_compiler_cache",
       });
     }
     LITERT_ASSIGN_OR_RETURN(

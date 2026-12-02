@@ -178,7 +178,8 @@ def litert_define_ats(
         soc_dont_register = {},
         platform = "android",
         aot_shard_count = None,
-        aot_tags = []):
+        aot_tags = [],
+        test_timeout_sec = None):
     """Defines a pre-configured ATS test suite.
 
     Args:
@@ -202,6 +203,10 @@ def litert_define_ats(
       aot_shard_count: Optional shard_count for the host compile-only sh_test target
           or host AOT compilation shards.
       aot_tags: Additional tags for the host compile-only sh_test target.
+      test_timeout_sec: Optional per-test execution timeout in seconds for remote
+          device runs (defaults to 1800 on macOS, 3600 otherwise). Values > 3600
+          also require --test_timeout for manual test runs or
+          per_target_time_limit_secs in Guitar.
     """
     if mode not in ("jit", "compile_only", "aot"):
         fail("Unsupported mode: {}".format(mode))
@@ -237,8 +242,8 @@ def litert_define_ats(
 
         if is_npu_backend(b):
             init_run_args += [
-                "--dispatch_dir=\"{}\"".format(dispatch_device_rlocation(b)),
-                "--plugin_dir=\"{}\"".format(plugin_device_rlocation(b)),
+                "--dispatch_dir=\"{}\"".format(dispatch_device_rlocation(b, platform = platform)),
+                "--plugin_dir=\"{}\"".format(plugin_device_rlocation(b, platform = platform)),
             ]
 
         init_compile_args = ["--compile_mode=true"]
@@ -283,6 +288,7 @@ def litert_define_ats(
                     extra_models = resolved_models.cns_models,
                     data = resolved_models.data,
                     dimensions = get_mh_device(b, soc_key, platform = platform),
+                    test_timeout_sec = test_timeout_sec,
                 )
             elif mode == "compile_only":
                 compile_model_providers = list(resolved_models.model_providers)
@@ -355,7 +361,7 @@ def litert_define_ats(
                     runtime_aot_models = False
 
                 init_aot_run_args = [
-                    "--dispatch_dir=\"{}\"".format(dispatch_device_rlocation(b)),
+                    "--dispatch_dir=\"{}\"".format(dispatch_device_rlocation(b, platform = platform)),
                     "--aot_models_dir=\"{}\"".format(aot_models_dir),
                 ]
                 if platform not in ("macos", "windows") and resolved_models.device_paths:
@@ -384,6 +390,7 @@ def litert_define_ats(
                     runtime_aot_models = runtime_aot_models,
                     data = aot_data,
                     dimensions = get_mh_device(b, soc_key, platform = platform),
+                    test_timeout_sec = test_timeout_sec,
                 )
 
         if mode == "compile_only" and soc_models:

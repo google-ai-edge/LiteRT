@@ -202,8 +202,65 @@ Expected<void> CheckExtraModelBoundedInputs() {
   return {};
 }
 
+Expected<void> CheckResolveRelativeDir() {
+  LITERT_ENSURE(
+      ResolveRelativeDir(".", "C:\\temp\\test123") == "C:\\temp\\test123",
+      Error(kLiteRtStatusErrorRuntimeFailure),
+      "Expected '.' to resolve to base_dir.");
+  LITERT_ENSURE(ResolveRelativeDir("", "C:\\temp\\test123").empty(),
+                Error(kLiteRtStatusErrorRuntimeFailure),
+                "Expected empty dir to stay empty.");
+  LITERT_ENSURE(ResolveRelativeDir("C:\\abs\\path", "C:\\temp\\test123") ==
+                    "C:\\abs\\path",
+                Error(kLiteRtStatusErrorRuntimeFailure),
+                "Expected Windows drive-letter path to stay unchanged.");
+  LITERT_ENSURE(
+      ResolveRelativeDir("c:\\abs\\path", "C:\\temp\\test123") ==
+          "c:\\abs\\path",
+      Error(kLiteRtStatusErrorRuntimeFailure),
+      "Expected lowercase Windows drive-letter path to stay unchanged.");
+  LITERT_ENSURE(ResolveRelativeDir("\\abs\\path", "C:\\temp\\test123") ==
+                    "\\abs\\path",
+                Error(kLiteRtStatusErrorRuntimeFailure),
+                "Expected Windows drive-rooted path to stay unchanged.");
+  LITERT_ENSURE(ResolveRelativeDir("/abs/path", "/base") == "/abs/path",
+                Error(kLiteRtStatusErrorRuntimeFailure),
+                "Expected POSIX absolute path to stay unchanged.");
+  LITERT_ENSURE(ResolveRelativeDir("\\\\server\\share", "C:\\temp\\test123") ==
+                    "\\\\server\\share",
+                Error(kLiteRtStatusErrorRuntimeFailure),
+                "Expected Windows UNC path to stay unchanged.");
+  LITERT_ENSURE(
+      ResolveRelativeDir("libs", "") == "libs",
+      Error(kLiteRtStatusErrorRuntimeFailure),
+      "Expected non-empty dir with empty base_dir to stay unchanged.");
+  LITERT_ENSURE(ResolveRelativeDir("C:rel", "C:\\temp\\test123") == "C:rel",
+                Error(kLiteRtStatusErrorRuntimeFailure),
+                "Expected Windows drive-relative path to stay unchanged.");
+  LITERT_ENSURE(
+      ResolveRelativeDir("c:rel", "C:\\temp\\test123") == "c:rel",
+      Error(kLiteRtStatusErrorRuntimeFailure),
+      "Expected lowercase Windows drive-relative path to stay unchanged.");
+  LITERT_ENSURE(ResolveRelativeDir("1:foo", "/base") == "/base/1:foo",
+                Error(kLiteRtStatusErrorRuntimeFailure),
+                "Expected non-alpha colon prefix to be treated as relative.");
+  LITERT_ENSURE(
+      ResolveRelativeDir("a", "/base") == "/base/a",
+      Error(kLiteRtStatusErrorRuntimeFailure),
+      "Expected single-character relative path to join onto base_dir.");
+  LITERT_ENSURE(ResolveRelativeDir("libs", "/base") == "/base/libs",
+                Error(kLiteRtStatusErrorRuntimeFailure),
+                "Expected relative subdirectory to join onto base_dir.");
+  LITERT_ENSURE(
+      ResolveRelativeDir("libs", "/base/") == "/base/libs",
+      Error(kLiteRtStatusErrorRuntimeFailure),
+      "Expected trailing separator on base_dir to normalize on join.");
+  return {};
+}
+
 Expected<void> CheckAts() {
   LITERT_RETURN_IF_ERROR(CheckGpuInferenceOptions());
+  LITERT_RETURN_IF_ERROR(CheckResolveRelativeDir());
   LITERT_RETURN_IF_ERROR(CheckExtraModelBoundedInputs());
 
   absl::SetFlag(&FLAGS_extra_models, {GetLiteRtPath("test/testdata/")});
