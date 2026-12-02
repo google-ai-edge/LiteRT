@@ -22,10 +22,13 @@
 #include <type_traits>
 #include <vector>
 
+#include "absl/algorithm/container.h"  // from @com_google_absl
 #include "absl/base/nullability.h"  // from @com_google_absl
+#include "absl/container/inlined_vector.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/litert_common.h"
+#include "litert/cc/internal/litert_consts.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/core/model/model.h"
 #include "litert/core/model/ops/reference_numeric_utils.h"
@@ -254,6 +257,312 @@ inline void ReferenceGelu(const float* input_data, size_t num_elements,
       return 0.5f * val * (1.0f + std::erf(val / std::sqrt(2.0f)));
     });
   }
+}
+
+namespace detail {
+
+template <typename InT, typename OutT>
+inline LiteRtStatus ValidateUnaryByteCounts(size_t num_elements) {
+  if (!CheckedByteCount(num_elements, sizeof(InT)) ||
+      !CheckedByteCount(num_elements, sizeof(OutT))) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  return kLiteRtStatusOk;
+}
+
+inline Expected<absl::InlinedVector<bool, kExpectedMaxTensorRank>>
+ParseReverseV2Axes(size_t rank, absl::Span<const int32_t> axes) {
+  absl::InlinedVector<bool, kExpectedMaxTensorRank> reverse_dim(rank, false);
+  for (int32_t raw_axis : axes) {
+    const int64_t axis = raw_axis < 0 ? static_cast<int64_t>(raw_axis) +
+                                            static_cast<int64_t>(rank)
+                                      : static_cast<int64_t>(raw_axis);
+    if (axis < 0 || axis >= static_cast<int64_t>(rank) ||
+        reverse_dim[static_cast<size_t>(axis)]) {
+      return Unexpected(kLiteRtStatusErrorInvalidArgument,
+                        "ReverseV2 axis is out of range or duplicated");
+    }
+    reverse_dim[static_cast<size_t>(axis)] = true;
+  }
+  return reverse_dim;
+}
+
+template <typename T>
+inline void ExecuteReverseV2WithLayout(const ContiguousLayout& layout,
+                                       absl::Span<const int32_t> dims,
+                                       absl::Span<const bool> reverse_dim,
+                                       const T* absl_nonnull input_data,
+                                       T* absl_nonnull output_data) {
+  if (dims.empty()) {
+    output_data[0] = input_data[0];
+    return;
+  }
+  const size_t rank = dims.size();
+  for (size_t out_idx = 0; out_idx < layout.num_elements; ++out_idx) {
+    size_t rem = out_idx;
+    size_t in_idx = 0;
+    for (size_t d = 0; d < rank; ++d) {
+      const size_t coord = rem / layout.strides[d];
+      rem %= layout.strides[d];
+      const size_t src_coord =
+          reverse_dim[d] ? (static_cast<size_t>(dims[d]) - 1 - coord) : coord;
+      in_idx += src_coord * layout.strides[d];
+    }
+    output_data[out_idx] = input_data[in_idx];
+  }
+}
+
+}  // namespace detail
+
+// Evaluates Leaky ReLU (`x >= 0 ? x : alpha * x`) elementwise over
+// `num_elements` floats. Valid empty tensors (`num_elements == 0`) return
+// `kLiteRtStatusOk` without dereferencing data pointers; `input_data` and
+// `output_data` may alias.
+inline LiteRtStatus ReferenceLeakyRelu(const float* absl_nullable input_data,
+                                       float* absl_nullable output_data,
+                                       size_t num_elements, float alpha) {
+  if (LiteRtStatus status =
+          detail::ValidateUnaryByteCounts<float, float>(num_elements);
+      status != kLiteRtStatusOk) {
+    return status;
+  }
+  if (num_elements == 0) {
+    return kLiteRtStatusOk;
+  }
+  if (input_data == nullptr || output_data == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  ReferenceUnaryGeneric(
+      input_data, num_elements, output_data,
+      [alpha](float val) { return val >= 0.0f ? val : alpha * val; });
+  return kLiteRtStatusOk;
+}
+
+// Evaluates quantized Leaky ReLU (`x >= 0 ? x : alpha * x`) elementwise with
+// affine dequantization (`input_quant`), `float` arithmetic, and saturating
+// requantization (`output_quant`). For quantized integer `T`, `input_quant`,
+// `output_quant`, and non-NaN `alpha` are validated upfront. Valid empty
+// tensors (`num_elements == 0`) return `kLiteRtStatusOk` without dereferencing
+// data pointers; `input_data` and `output_data` may alias.
+template <typename T>
+inline LiteRtStatus ReferenceLeakyReluQuantized(
+    const T* absl_nullable input_data, T* absl_nullable output_data,
+    size_t num_elements, float alpha, const AffineQuantSpec& input_quant,
+    const AffineQuantSpec& output_quant) {
+  static_assert(kIsSupportedNumericType<T>,
+                "ReferenceLeakyReluQuantized supports floating-point and "
+                "<=32-bit integer types.");
+  if constexpr (!kIsFloatingPoint<T>) {
+    if (std::isnan(alpha)) {
+      return kLiteRtStatusErrorInvalidArgument;
+    }
+    if (Expected<void> valid = ValidateQuantization<T>(input_quant); !valid) {
+      return valid.Error().Status();
+    }
+    if (Expected<void> valid = ValidateQuantization<T>(output_quant); !valid) {
+      return valid.Error().Status();
+    }
+  }
+  if (LiteRtStatus status = detail::ValidateUnaryByteCounts<T, T>(num_elements);
+      status != kLiteRtStatusOk) {
+    return status;
+  }
+  if (num_elements == 0) {
+    return kLiteRtStatusOk;
+  }
+  if (input_data == nullptr || output_data == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  for (size_t i = 0; i < num_elements; ++i) {
+    const float x = DequantizeValue(input_data[i], input_quant);
+    const float y = x >= 0.0f ? x : alpha * x;
+    Expected<T> q = QuantizeValue<T>(y, output_quant);
+    if (!q) {
+      return q.Error().Status();
+    }
+    output_data[i] = *q;
+  }
+  return kLiteRtStatusOk;
+}
+
+// Evaluates elementwise boolean negation (`!x`) over `num_elements` elements.
+// Valid empty tensors (`num_elements == 0`) return `kLiteRtStatusOk` without
+// dereferencing data pointers; `input_data` and `output_data` may alias.
+inline LiteRtStatus ReferenceLogicalNot(const bool* absl_nullable input_data,
+                                        bool* absl_nullable output_data,
+                                        size_t num_elements) {
+  if (LiteRtStatus status =
+          detail::ValidateUnaryByteCounts<bool, bool>(num_elements);
+      status != kLiteRtStatusOk) {
+    return status;
+  }
+  if (num_elements == 0) {
+    return kLiteRtStatusOk;
+  }
+  if (input_data == nullptr || output_data == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  for (size_t i = 0; i < num_elements; ++i) {
+    output_data[i] = !input_data[i];
+  }
+  return kLiteRtStatusOk;
+}
+
+// Requantizes `num_elements` values from `(InT, input_scale, input_zero_point)`
+// to `(OutT, output_scale, output_zero_point)` via `double` dequantization and
+// saturating requantization. Integer quantization parameters and NaN float
+// inputs destined for integer outputs are validated upfront so `output_data`
+// is never partially mutated on error. Valid empty tensors
+// (`num_elements == 0`) return `kLiteRtStatusOk` without dereferencing data
+// pointers; `input_data` and `output_data` must not alias unless `InT` and
+// `OutT` are identical.
+template <typename InT, typename OutT>
+inline LiteRtStatus ReferenceQuantize(const InT* absl_nullable input_data,
+                                      size_t num_elements, float input_scale,
+                                      int64_t input_zero_point,
+                                      float output_scale,
+                                      int64_t output_zero_point,
+                                      OutT* absl_nullable output_data) {
+  static_assert(kIsSupportedNumericType<InT>,
+                "ReferenceQuantize supports floating-point and <=32-bit "
+                "integer input types.");
+  static_assert(kIsSupportedNumericType<OutT>,
+                "ReferenceQuantize supports floating-point and <=32-bit "
+                "integer output types.");
+  if constexpr (!kIsFloatingPoint<InT>) {
+    if (Expected<void> valid =
+            ValidateQuantization<InT>(input_scale, input_zero_point);
+        !valid) {
+      return valid.Error().Status();
+    }
+  }
+  if constexpr (!kIsFloatingPoint<OutT>) {
+    if (Expected<void> valid =
+            ValidateQuantization<OutT>(output_scale, output_zero_point);
+        !valid) {
+      return valid.Error().Status();
+    }
+  }
+  if (LiteRtStatus status =
+          detail::ValidateUnaryByteCounts<InT, OutT>(num_elements);
+      status != kLiteRtStatusOk) {
+    return status;
+  }
+  if (num_elements == 0) {
+    return kLiteRtStatusOk;
+  }
+  if (input_data == nullptr || output_data == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if constexpr (kIsFloatingPoint<InT> && !kIsFloatingPoint<OutT>) {
+    for (size_t i = 0; i < num_elements; ++i) {
+      if constexpr (std::is_floating_point_v<InT>) {
+        if (std::isnan(input_data[i])) {
+          return kLiteRtStatusErrorInvalidArgument;
+        }
+      } else {
+        if (std::isnan(static_cast<float>(input_data[i]))) {
+          return kLiteRtStatusErrorInvalidArgument;
+        }
+      }
+    }
+  }
+  for (size_t i = 0; i < num_elements; ++i) {
+    double real_val = 0.0;
+    if constexpr (kIsFloatingPoint<InT>) {
+      if constexpr (std::is_floating_point_v<InT>) {
+        real_val = static_cast<double>(input_data[i]);
+      } else {
+        real_val = static_cast<double>(static_cast<float>(input_data[i]));
+      }
+    } else {
+      real_val = (static_cast<double>(input_data[i]) -
+                  static_cast<double>(input_zero_point)) *
+                 static_cast<double>(input_scale);
+    }
+    Expected<OutT> q = QuantizeValueFromDouble<OutT>(real_val, output_scale,
+                                                     output_zero_point);
+    if (!q) {
+      return q.Error().Status();
+    }
+    output_data[i] = *q;
+  }
+  return kLiteRtStatusOk;
+}
+
+// Reverses elements of `input` along `axes` into `output`.
+//
+// Domain and preconditions:
+//   - `output.dims` must equal `input.dims` (concrete, nonnegative dimensions).
+//   - Negative axes in `[-rank, -1]` are normalized by adding `rank`;
+//     out-of-range axes return `kLiteRtStatusErrorInvalidArgument`.
+//   - Duplicate normalized axes (e.g., `{1, -1}` on a 2D tensor) return
+//     `kLiteRtStatusErrorInvalidArgument` (matching TF/TFLite).
+//   - Scalar inputs (`rank == 0`) require `axes` to be empty.
+//   - Valid empty tensors return `kLiteRtStatusOk` after shape and axis
+//     validation without dereferencing data pointers.
+//   - `input.data` must not alias `output.data`.
+template <typename T>
+inline LiteRtStatus ReferenceReverseV2(ConstTensorView<T> input,
+                                       absl::Span<const int32_t> axes,
+                                       TensorView<T> output) {
+  if (!absl::c_equal(input.dims, output.dims)) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  Expected<ContiguousLayout> layout = PrepareContiguousLayout(input);
+  if (!layout) {
+    return layout.Error().Status();
+  }
+  if (!ValidateBufferCapacity(output, layout->num_elements)) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  Expected<absl::InlinedVector<bool, kExpectedMaxTensorRank>> reverse_dim =
+      detail::ParseReverseV2Axes(input.dims.size(), axes);
+  if (!reverse_dim) {
+    return reverse_dim.Error().Status();
+  }
+  if (layout->IsEmpty()) {
+    return kLiteRtStatusOk;
+  }
+  detail::ExecuteReverseV2WithLayout(*layout, input.dims, *reverse_dim,
+                                     input.data.data(), output.data.data());
+  return kLiteRtStatusOk;
+}
+
+// Raw-pointer overload of `ReferenceReverseV2` assuming `output_data` has the
+// same shape `(input_dims, rank)` as `input_data`.
+template <typename T>
+inline LiteRtStatus ReferenceReverseV2(const T* absl_nullable input_data,
+                                       const int32_t* absl_nullable input_dims,
+                                       int rank,
+                                       const int32_t* absl_nullable axes,
+                                       int num_axes,
+                                       T* absl_nullable output_data) {
+  Expected<absl::Span<const int32_t>> dims_span =
+      MakeDimsSpan(input_dims, rank);
+  Expected<absl::Span<const int32_t>> axes_span = MakeDimsSpan(axes, num_axes);
+  if (!dims_span || !axes_span) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  Expected<ContiguousLayout> layout =
+      PrepareContiguousLayout(*dims_span, sizeof(T));
+  if (!layout) {
+    return layout.Error().Status();
+  }
+  Expected<absl::InlinedVector<bool, kExpectedMaxTensorRank>> reverse_dim =
+      detail::ParseReverseV2Axes(dims_span->size(), *axes_span);
+  if (!reverse_dim) {
+    return reverse_dim.Error().Status();
+  }
+  if (layout->IsEmpty()) {
+    return kLiteRtStatusOk;
+  }
+  if (input_data == nullptr || output_data == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  detail::ExecuteReverseV2WithLayout(*layout, *dims_span, *reverse_dim,
+                                     input_data, output_data);
+  return kLiteRtStatusOk;
 }
 
 }  // namespace litert::internal
