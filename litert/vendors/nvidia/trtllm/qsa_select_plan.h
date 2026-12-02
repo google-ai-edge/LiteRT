@@ -50,8 +50,12 @@ constexpr int32_t SelectThreads(int32_t count, int32_t keys) {
 
 // The length of a thread's run when the `threads` threads of a CTA share
 // `count` keys in order: a multiple of 4, so that a run starts 16-byte
-// aligned.
-constexpr int32_t SelectRun(int32_t count, int32_t threads) {
+// aligned. The kernel calls it too, and nvcc takes a call from a kernel only
+// of a function marked for the device.
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+    constexpr int32_t SelectRun(int32_t count, int32_t threads) {
   return (count + 4 * threads - 1) / (4 * threads) * 4;
 }
 
