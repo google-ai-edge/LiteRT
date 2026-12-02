@@ -69,7 +69,9 @@ absl::StatusOr<TensorHandle> LazyTensorMapping::Get(
   }
   // The hooks may have added tensors to the cache, the lookup above can't be
   // reused.
-  tensors_.insert_or_assign(model_name, tensor);
+  if (cache_loaded_tensors_) {
+    tensors_.insert_or_assign(model_name, tensor);
+  }
   return tensor;
 }
 
@@ -115,6 +117,12 @@ absl::StatusOr<TensorHandle> LazyTensorMapping::Load(
       TensorHandle tensor,
       loader_fn_ ? loader_fn_(checkpoint_name_it->second)
                  : loader_->LoadTensor(checkpoint_name_it->second));
+  if (loader_fn_) {
+    // Detach metadata into a fresh handle so `SetName()` and `OnLoaded()`
+    // hooks never mutate a `TensorHandle` retained by a caller's `loader_fn_`
+    // across cache evictions or streaming reloads.
+    tensor = tensor.ShallowClone();
+  }
   tensor.SetName(std::string(model_name));
   return tensor;
 }

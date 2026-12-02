@@ -164,6 +164,7 @@ cc_test(
         "//tensor/runners/ml_drift:ml_drift_dummy_weight_creator",
         "//tensor/utils:macros",
         "//tensor/utils:matchers",
+        "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/strings",

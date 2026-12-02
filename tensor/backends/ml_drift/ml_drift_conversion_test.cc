@@ -25,6 +25,7 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_matchers.h"  // from @com_google_absl
 #include "absl/strings/match.h"  // from @com_google_absl
@@ -60,6 +61,7 @@ namespace litert::tensor {
 
 namespace {
 
+using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
 using ::testing::SizeIs;
 
@@ -1988,6 +1990,63 @@ TEST_F(MlDriftConversionTest, DequantizeSymmetricPerChannelOpSkipsZeroPoints) {
     EXPECT_NE(node.name, "dequantize_sub");
   }
   EXPECT_THAT(model.const_tensors, SizeIs(1));
+}
+
+TEST_F(MlDriftConversionTest, BufferlessWeightStubBindsSharedDescriptor) {
+  // Bufferless leaf stubs named like a cached weight bind its descriptor.
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const ml_drift::BHWC shape,
+                                  ShapeToBHWC({1, 2, 4}));
+  ml_drift::TensorDescriptor cached(ml_drift::DataType::kFloat32,
+                                    ml_drift::TensorStorageType::kBuffer,
+                                    ml_drift::Layout::kHWC);
+  cached.SetBHWCShape(shape);
+  absl::flat_hash_map<std::string, ml_drift::TensorDescriptor> shared = {
+      {"w", cached}, {"v", cached}};
+  context_.shared_weight_descriptors = &shared;
+
+  TensorMLD w({.name = "w", .type = Type::kFP32, .shape = {1, 2, 4}});
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      const ml_drift::GpuModelBuilder::TensorHandle w_handle,
+      GetTensorHandle(context_, w.GetRaw()));
+  EXPECT_EQ(w_handle.tensor_desc.GetBHWCShape(), shape);
+  ASSERT_TRUE(context_.weight_name_to_handle.contains("w"));
+  EXPECT_EQ(context_.weight_name_to_handle.at("w").id, w_handle.id);
+
+  // Other stubs of the same weight reuse the handle bound to its name.
+  TensorMLD w_again({.name = "w", .type = Type::kFP32, .shape = {1, 2, 4}});
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      const ml_drift::GpuModelBuilder::TensorHandle w_again_handle,
+      GetTensorHandle(context_, w_again.GetRaw()));
+  EXPECT_EQ(w_again_handle.id, w_handle.id);
+  TensorMLD w_layout({.name = "w", .type = Type::kFP32, .shape = {1, 2, 4}});
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      const ml_drift::GpuModelBuilder::TensorHandle w_layout_handle,
+      GetConstantTensorHandleInTensorLayout(context_, w_layout.GetRaw()));
+  EXPECT_EQ(w_layout_handle.id, w_handle.id);
+
+  // Stubs whose type, shape or layout differ from the cached descriptor fail.
+  TensorMLD wrong_type({.name = "w", .type = Type::kI32, .shape = {1, 2, 4}});
+  EXPECT_THAT(GetTensorHandle(context_, wrong_type.GetRaw()),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  TensorMLD wrong_shape({.name = "w", .type = Type::kFP32, .shape = {1, 4, 2}});
+  EXPECT_THAT(GetTensorHandle(context_, wrong_shape.GetRaw()),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  TensorMLD wrong_layout({.name = "w", .type = Type::kFP32, .shape = {8}});
+  EXPECT_THAT(GetTensorHandle(context_, wrong_layout.GetRaw(),
+                              /*create_if_not_found=*/true,
+                              /*create_linear_tensor=*/true),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+
+  // A weight already bound in a linear layout can't serve a [B]HWC use.
+  ml_drift::TensorDescriptor linear(ml_drift::DataType::kFloat32,
+                                    ml_drift::TensorStorageType::kBuffer,
+                                    ml_drift::Layout::kLinear);
+  linear.SetBHWCShape(ml_drift::BHWC(1, 1, 1, 8));
+  context_.weight_name_to_handle["v"] = model_builder_->AddTensor(linear);
+  TensorMLD v({.name = "v", .type = Type::kFP32, .shape = {1, 2, 4}});
+  EXPECT_THAT(GetConstantTensorHandleInTensorLayout(context_, v.GetRaw()),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  context_.shared_weight_descriptors = nullptr;
 }
 
 TEST_F(MlDriftConversionTest,

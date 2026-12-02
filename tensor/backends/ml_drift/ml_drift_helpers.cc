@@ -255,6 +255,56 @@ absl::StatusOr<ml_drift::GpuModelBuilder::TensorHandle> GetTensorHandle(
     return handle;
   }
 
+  if (info.buffer == nullptr && t.group != nullptr &&
+      t.group->producer == nullptr && !info.name.empty() &&
+      ctx.shared_weight_descriptors != nullptr) {
+    if (auto shared_it = ctx.shared_weight_descriptors->find(info.name);
+        shared_it != ctx.shared_weight_descriptors->end()) {
+      // A bufferless leaf weight stub can only bind the cached GPU weight if
+      // the cached descriptor has the type and layout this use expects (e.g.
+      // not a packed FullyConnected / EmbeddingLookup layout); otherwise fail
+      // rather than bind mismatched or uninitialized data.
+      LRT_TENSOR_ASSIGN_OR_RETURN(const ml_drift::BHWC shape,
+                                  ShapeToBHWC(info.shape));
+      const ml_drift::TensorDescriptor& cached = shared_it->second;
+      const bool cached_linear =
+          cached.GetLayout() == ml_drift::Layout::kLinear;
+      const ml_drift::BHWC expected_shape =
+          create_linear_tensor && !info.shape.empty()
+              ? ml_drift::BHWC(1, 1, 1, info.shape[0])
+              : shape;
+      if (cached.GetDataType() != mld_data_type ||
+          cached_linear != create_linear_tensor ||
+          cached.GetBHWCShape() != expected_shape) {
+        return absl::FailedPreconditionError(absl::StrCat(
+            "Cached GPU weight '", info.name,
+            "' has a different type or layout than this bufferless use"));
+      }
+      // Reuse the handle that `BuildModel()` binds to the cached GPU tensor.
+      if (auto name_it = ctx.weight_name_to_handle.find(info.name);
+          name_it != ctx.weight_name_to_handle.end()) {
+        const ml_drift::TensorDescriptor& existing =
+            name_it->second.tensor_desc;
+        const bool existing_linear =
+            existing.GetLayout() == ml_drift::Layout::kLinear;
+        if (existing.GetDataType() != mld_data_type ||
+            existing_linear != create_linear_tensor ||
+            existing.GetBHWCShape() != expected_shape) {
+          return absl::FailedPreconditionError(absl::StrCat(
+              "Existing GPU weight handle '", info.name,
+              "' has a different type or layout than this bufferless use"));
+        }
+        ctx.graph_tensor_to_handle.insert({t, name_it->second});
+        return name_it->second;
+      }
+      auto handle = ctx.gpu_model_builder->AddConstantTensor(
+          CopyDescriptorWithoutData(cached));
+      ctx.graph_tensor_to_handle.insert({t, handle});
+      ctx.weight_name_to_handle.insert({info.name, handle});
+      return handle;
+    }
+  }
+
   if (info.buffer) {
     if (auto mld_buffer_or = info.buffer->As<MlDriftBuffer>();
         mld_buffer_or.ok()) {
@@ -355,6 +405,38 @@ GetConstantTensorHandleInTensorLayout(MlDriftBuildContext& ctx,
   if (auto it = ctx.constant_handles_in_tensor_layout.find(t);
       it != ctx.constant_handles_in_tensor_layout.end()) {
     return it->second;
+  }
+  if (info.buffer == nullptr && t.group != nullptr &&
+      t.group->producer == nullptr && !info.name.empty() &&
+      ctx.shared_weight_descriptors != nullptr) {
+    if (auto shared_it = ctx.shared_weight_descriptors->find(info.name);
+        shared_it != ctx.shared_weight_descriptors->end()) {
+      const ml_drift::TensorDescriptor& desc = shared_it->second;
+      if (desc.GetDataType() == mld_data_type && desc.GetBHWCShape() == shape &&
+          desc.GetLayout() != ml_drift::Layout::kLinear) {
+        // `BuildModel()` binds the cached GPU tensor only to the handle
+        // registered under the weight name, so reuse that handle (if any)
+        // and register a new one otherwise.
+        if (auto name_it = ctx.weight_name_to_handle.find(info.name);
+            name_it != ctx.weight_name_to_handle.end()) {
+          const ml_drift::TensorDescriptor& bound = name_it->second.tensor_desc;
+          if (bound.GetDataType() != mld_data_type ||
+              bound.GetBHWCShape() != shape ||
+              bound.GetLayout() == ml_drift::Layout::kLinear) {
+            return absl::FailedPreconditionError(absl::StrCat(
+                "Cached GPU weight '", info.name,
+                "' is already bound in a different layout"));
+          }
+          ctx.constant_handles_in_tensor_layout.insert({t, name_it->second});
+          return name_it->second;
+        }
+        auto handle = ctx.gpu_model_builder->AddConstantTensor(
+            CopyDescriptorWithoutData(desc));
+        ctx.constant_handles_in_tensor_layout.insert({t, handle});
+        ctx.weight_name_to_handle.insert({info.name, handle});
+        return handle;
+      }
+    }
   }
   if (info.buffer == nullptr || info.buffer->As<MlDriftBuffer>().ok()) {
     return absl::UnimplementedError(absl::StrCat(

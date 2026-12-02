@@ -350,5 +350,71 @@ TEST(LazyTensorMappingTest, EvictReloadableCacheDropsCheckpointTensorsOnly) {
   EXPECT_THAT(
       log, ElementsAre("hooks.OnLoaded(model.a)", "hooks.OnLoaded(model.a)"));
 }
+
+TEST(LazyTensorMappingTest, SetCacheLoadedTensorsFalseStreamsCheckpointLoads) {
+  SafetensorFileGuard file = CreateMappingTestSafetensor();
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(LazyTensorMapping mapping,
+                                  CreateMappingTestMapping(file));
+  TensorHandle pinned = MappingTestTensor();
+  std::weak_ptr<Buffer> weak_pinned = pinned.GetBufferPtr();
+  ASSERT_THAT(mapping.Set("model.pinned", std::move(pinned)), IsOk());
+
+  mapping.SetCacheLoadedTensors(false);
+  EXPECT_FALSE(mapping.cache_loaded_tensors());
+  std::weak_ptr<Buffer> weak_streamed;
+  {
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(TensorHandle streamed,
+                                    mapping.Get("model.a"));
+    weak_streamed = streamed.GetBufferPtr();
+    EXPECT_FALSE(weak_streamed.expired());
+  }
+  EXPECT_TRUE(weak_streamed.expired());
+
+  // `Set()` overrides remain cached and accessible even in streaming mode.
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(TensorHandle got_pinned,
+                                  mapping.Get("model.pinned"));
+  EXPECT_FALSE(weak_pinned.expired());
+  EXPECT_EQ(got_pinned.GetBufferPtr(), weak_pinned.lock());
+}
+
+TEST(LazyTensorMappingTest, LoaderFnRetainedHandleNotMutatedAcrossEvictions) {
+  class AddOneHooks : public TensorMappingHooks {
+   public:
+    absl::Status OnLoaded(absl::string_view, TensorHandle& weight) override {
+      LRT_TENSOR_ASSIGN_OR_RETURN(Buffer & buf, weight.GetBuffer());
+      auto locked = buf.Lock();
+      const auto vals = locked.As<const float>();
+      std::vector<float> updated(vals.begin(), vals.end());
+      for (float& v : updated) v += 1.0f;
+      weight.SetBuffer(OwningCpuBuffer::Copy<Type::kFP32>(updated));
+      return absl::OkStatus();
+    }
+  };
+
+  TensorHandle retained(
+      {.type = Type::kFP32,
+       .shape = {2},
+       .buffer = OwningCpuBuffer::Copy<Type::kFP32>(
+           std::vector<float>{1.0f, 2.0f})});
+  LazyTensorMapping mapping(
+      {{"ckpt.a", "model.a"}},
+      [retained](absl::string_view) -> absl::StatusOr<TensorHandle> {
+        return retained;
+      });
+  mapping.Register<AddOneHooks>();
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(TensorHandle first, mapping.Get("model.a"));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(Buffer & first_buf, first.GetBuffer());
+  EXPECT_THAT(first_buf.Lock().As<const float>(),
+              ElementsAre(FloatEq(2.0f), FloatEq(3.0f)));
+
+  mapping.EvictReloadableCache();
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(TensorHandle second, mapping.Get("model.a"));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(Buffer & second_buf, second.GetBuffer());
+  EXPECT_THAT(second_buf.Lock().As<const float>(),
+              ElementsAre(FloatEq(2.0f), FloatEq(3.0f)));
+}
+
 }  // namespace
 }  // namespace litert::tensor::examples

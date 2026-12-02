@@ -174,6 +174,15 @@ class LazyTensorMapping : public TensorMapping {
   // No-op for mappings without a loader.
   void EvictReloadableCache();
 
+  // Controls whether newly loaded tensors are inserted into the internal cache.
+  // Disabling caching during a single graph trace lets unfused per-layer
+  // weights that are immediately concatenated into fused projections be freed
+  // layer-by-layer instead of accumulating in RAM. Tensors already stored in
+  // the cache (e.g. `Set()` overrides or in-memory map entries) are still
+  // returned directly.
+  void SetCacheLoadedTensors(bool enabled) { cache_loaded_tensors_ = enabled; }
+  bool cache_loaded_tensors() const { return cache_loaded_tensors_; }
+
  private:
   // Loads the tensor that maps to `model_name` from the checkpoint.
   //
@@ -190,6 +199,7 @@ class LazyTensorMapping : public TensorMapping {
   absl::flat_hash_set<std::string> pinned_names_;
   std::vector<std::unique_ptr<TensorMappingHooks>> hooks_;
   absl::flat_hash_map<std::string, TensorHandle> tensors_;
+  bool cache_loaded_tensors_ = true;
 };
 
 }  // namespace litert::tensor::examples
