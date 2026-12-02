@@ -52,6 +52,9 @@ struct LiteRtCompilerOptionsT {
 
   bool reject_partial_compilation = false;
 
+  LiteRtCompilerOptionsSplitCacheAttention split_cache_attention =
+      kLiteRtCompilerOptionsSplitCacheAttentionStandard;
+
   std::vector<LiteRtCompilerOptionsInputShapeEntry> positional_input_shapes;
   std::vector<LiteRtCompilerOptionsInputShapeEntry> tensor_input_shapes;
   std::vector<LiteRtCompilerOptionsInputShapeEntry> signature_input_shapes;
