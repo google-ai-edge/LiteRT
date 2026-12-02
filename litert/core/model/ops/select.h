@@ -21,9 +21,12 @@
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"  // from @com_google_absl
 #include "absl/base/nullability.h"  // from @com_google_absl
+#include "absl/container/inlined_vector.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/litert_common.h"
+#include "litert/cc/internal/litert_consts.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/core/model/model.h"
 #include "litert/core/model/shape_inference_types.h"
@@ -125,6 +128,32 @@ inline LiteRtStatus ReferenceSelect(ConstTensorView<bool> cond,
   detail::ExecuteSelectWithPlan(*plan, cond.data.data(), a.data.data(),
                                 b.data.data(), output.data.data());
   return kLiteRtStatusOk;
+}
+
+// Evaluates legacy TFLite `SELECT` semantics: `a`, `b`, and `output` must share
+// the exact same shape, and `cond` must be a scalar (rank 0), match that shape,
+// or be a 1D tensor whose length matches the leading dimension of `a` (for
+// rank >= 1). Delegates execution, empty-output handling, and non-aliasing
+// requirements to `ReferenceSelect`.
+template <typename T>
+inline LiteRtStatus ReferenceSelectLegacy(ConstTensorView<bool> cond,
+                                          ConstTensorView<T> a,
+                                          ConstTensorView<T> b,
+                                          TensorView<T> output) {
+  if (!absl::c_equal(a.dims, b.dims) || !absl::c_equal(a.dims, output.dims)) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (cond.dims.empty() || absl::c_equal(cond.dims, a.dims)) {
+    return ReferenceSelect<T>(cond, a, b, output);
+  }
+  if (cond.dims.size() == 1 && !a.dims.empty() && cond.dims[0] == a.dims[0]) {
+    absl::InlinedVector<int32_t, kExpectedMaxTensorRank> expanded_cond_dims(
+        a.dims.size(), 1);
+    expanded_cond_dims[0] = cond.dims[0];
+    return ReferenceSelect<T>(
+        ConstTensorView<bool>{cond.data, expanded_cond_dims}, a, b, output);
+  }
+  return kLiteRtStatusErrorInvalidArgument;
 }
 
 // Raw-pointer overload of `ReferenceSelect` for callers with separate data and

@@ -324,6 +324,181 @@ TEST(SelectOpTest, ReferenceSelectRejectsOverExpandedOutputAndSmallBuffers) {
   EXPECT_THAT(out, Each(-5.0f));
 }
 
+TEST(SelectOpTest, ReferenceSelectLegacySupportsLeadingDim1DCondition) {
+  static constexpr std::array<int32_t, 1> kCondDims = {2};
+  static constexpr std::array<int32_t, 2> kDataDims = {2, 3};
+  static constexpr std::array<bool, 2> kCond = {true, false};
+  static constexpr std::array<int32_t, 6> kA = {1, 2, 3, 4, 5, 6};
+  static constexpr std::array<int32_t, 6> kB = {10, 20, 30, 40, 50, 60};
+  std::array<int32_t, 6> out;
+  out.fill(-1);
+
+  EXPECT_THAT(ReferenceSelectLegacy<int32_t>(
+                  ConstTensorView<bool>{kCond, kCondDims},
+                  ConstTensorView<int32_t>{kA, kDataDims},
+                  ConstTensorView<int32_t>{kB, kDataDims},
+                  TensorView<int32_t>{absl::MakeSpan(out), kDataDims}),
+              IsOk());
+  EXPECT_THAT(out, ElementsAre(1, 2, 3, 40, 50, 60));
+
+  static constexpr std::array<int32_t, 3> kDataDims3D = {2, 2, 2};
+  static constexpr std::array<int32_t, 8> kA3D = {1, 2, 3, 4, 5, 6, 7, 8};
+  static constexpr std::array<int32_t, 8> kB3D = {10, 20, 30, 40,
+                                                  50, 60, 70, 80};
+  std::array<int32_t, 8> out3d;
+  out3d.fill(-1);
+
+  EXPECT_THAT(ReferenceSelectLegacy<int32_t>(
+                  ConstTensorView<bool>{kCond, kCondDims},
+                  ConstTensorView<int32_t>{kA3D, kDataDims3D},
+                  ConstTensorView<int32_t>{kB3D, kDataDims3D},
+                  TensorView<int32_t>{absl::MakeSpan(out3d), kDataDims3D}),
+              IsOk());
+  EXPECT_THAT(out3d, ElementsAre(1, 2, 3, 4, 50, 60, 70, 80));
+}
+
+TEST(SelectOpTest, ReferenceSelectLegacyRejectsInvalidConditionShapes) {
+  static constexpr std::array<int32_t, 2> kDataDims = {2, 3};
+  static constexpr std::array<int32_t, 6> kA = {1, 2, 3, 4, 5, 6};
+  static constexpr std::array<int32_t, 6> kB = {10, 20, 30, 40, 50, 60};
+  std::array<int32_t, 6> out;
+  out.fill(-5);
+
+  // Trailing-dimension broadcast is rejected by legacy SELECT.
+  static constexpr std::array<int32_t, 2> kTrailingCondDims = {1, 3};
+  static constexpr std::array<bool, 3> kTrailingCond = {true, false, true};
+  EXPECT_THAT(ReferenceSelectLegacy<int32_t>(
+                  ConstTensorView<bool>{kTrailingCond, kTrailingCondDims},
+                  ConstTensorView<int32_t>{kA, kDataDims},
+                  ConstTensorView<int32_t>{kB, kDataDims},
+                  TensorView<int32_t>{absl::MakeSpan(out), kDataDims}),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+
+  // 1D condition whose length does not match leading dimension is rejected.
+  static constexpr std::array<int32_t, 1> kWrongLengthCondDims = {3};
+  EXPECT_THAT(ReferenceSelectLegacy<int32_t>(
+                  ConstTensorView<bool>{kTrailingCond, kWrongLengthCondDims},
+                  ConstTensorView<int32_t>{kA, kDataDims},
+                  ConstTensorView<int32_t>{kB, kDataDims},
+                  TensorView<int32_t>{absl::MakeSpan(out), kDataDims}),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  static constexpr std::array<int32_t, 1> kSingletonCondDims = {1};
+  static constexpr std::array<bool, 1> kSingletonCond = {true};
+  EXPECT_THAT(ReferenceSelectLegacy<int32_t>(
+                  ConstTensorView<bool>{kSingletonCond, kSingletonCondDims},
+                  ConstTensorView<int32_t>{kA, kDataDims},
+                  ConstTensorView<int32_t>{kB, kDataDims},
+                  TensorView<int32_t>{absl::MakeSpan(out), kDataDims}),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(out, Each(-5));
+}
+
+TEST(SelectOpTest, ReferenceSelectLegacyEmptyLeadingDim1DConditionSucceeds) {
+  static constexpr std::array<int32_t, 1> kEmptyCondDims = {0};
+  static constexpr std::array<int32_t, 2> kEmptyDataDims = {0, 3};
+
+  EXPECT_THAT(
+      ReferenceSelectLegacy<int32_t>(
+          ConstTensorView<bool>{absl::Span<const bool>(), kEmptyCondDims},
+          ConstTensorView<int32_t>{absl::Span<const int32_t>(), kEmptyDataDims},
+          ConstTensorView<int32_t>{absl::Span<const int32_t>(), kEmptyDataDims},
+          TensorView<int32_t>{absl::Span<int32_t>(), kEmptyDataDims}),
+      IsOk());
+}
+
+TEST(SelectOpTest, ReferenceSelectLegacySupportsEqualShapeCondition) {
+  static constexpr std::array<int32_t, 2> kDims = {2, 2};
+  static constexpr std::array<bool, 4> kCond = {true, false, false, true};
+  static constexpr std::array<int32_t, 4> kA = {1, 2, 3, 4};
+  static constexpr std::array<int32_t, 4> kB = {10, 20, 30, 40};
+  std::array<int32_t, 4> out;
+  out.fill(-1);
+
+  EXPECT_THAT(ReferenceSelectLegacy<int32_t>(
+                  ConstTensorView<bool>{kCond, kDims},
+                  ConstTensorView<int32_t>{kA, kDims},
+                  ConstTensorView<int32_t>{kB, kDims},
+                  TensorView<int32_t>{absl::MakeSpan(out), kDims}),
+              IsOk());
+  EXPECT_THAT(out, ElementsAre(1, 20, 30, 4));
+}
+
+TEST(SelectOpTest, ReferenceSelectLegacySupportsScalarCondition) {
+  static constexpr std::array<int32_t, 2> kDims = {2, 2};
+  static constexpr std::array<bool, 1> kCondTrue = {true};
+  static constexpr std::array<bool, 1> kCondFalse = {false};
+  static constexpr std::array<int32_t, 4> kA = {1, 2, 3, 4};
+  static constexpr std::array<int32_t, 4> kB = {10, 20, 30, 40};
+  std::array<int32_t, 4> out;
+  out.fill(-1);
+
+  EXPECT_THAT(ReferenceSelectLegacy<int32_t>(
+                  ConstTensorView<bool>{kCondTrue, {}},
+                  ConstTensorView<int32_t>{kA, kDims},
+                  ConstTensorView<int32_t>{kB, kDims},
+                  TensorView<int32_t>{absl::MakeSpan(out), kDims}),
+              IsOk());
+  EXPECT_THAT(out, ElementsAre(1, 2, 3, 4));
+
+  EXPECT_THAT(ReferenceSelectLegacy<int32_t>(
+                  ConstTensorView<bool>{kCondFalse, {}},
+                  ConstTensorView<int32_t>{kA, kDims},
+                  ConstTensorView<int32_t>{kB, kDims},
+                  TensorView<int32_t>{absl::MakeSpan(out), kDims}),
+              IsOk());
+  EXPECT_THAT(out, ElementsAre(10, 20, 30, 40));
+
+  // Rank-0 scalar data tensors with scalar condition.
+  std::array<int32_t, 1> scalar_out = {-1};
+  EXPECT_THAT(
+      ReferenceSelectLegacy<int32_t>(
+          ConstTensorView<bool>{kCondFalse, {}},
+          ConstTensorView<int32_t>{absl::MakeConstSpan(kA).first(1), {}},
+          ConstTensorView<int32_t>{absl::MakeConstSpan(kB).first(1), {}},
+          TensorView<int32_t>{absl::MakeSpan(scalar_out), {}}),
+      IsOk());
+  EXPECT_THAT(scalar_out, ElementsAre(10));
+}
+
+TEST(SelectOpTest,
+     ReferenceSelectLegacyRejectsMismatchedDataShapesAndScalarWith1DCond) {
+  static constexpr std::array<int32_t, 2> kDims2x2 = {2, 2};
+  static constexpr std::array<int32_t, 2> kDims2x3 = {2, 3};
+  static constexpr std::array<bool, 4> kCond4 = {true, false, true, false};
+  static constexpr std::array<int32_t, 6> kA = {1, 2, 3, 4, 5, 6};
+  static constexpr std::array<int32_t, 6> kB = {10, 20, 30, 40, 50, 60};
+  std::array<int32_t, 6> out;
+  out.fill(-5);
+
+  // Mismatched a vs b shapes.
+  EXPECT_THAT(
+      ReferenceSelectLegacy<int32_t>(
+          ConstTensorView<bool>{kCond4, kDims2x2},
+          ConstTensorView<int32_t>{absl::MakeConstSpan(kA).first(4), kDims2x2},
+          ConstTensorView<int32_t>{kB, kDims2x3},
+          TensorView<int32_t>{absl::MakeSpan(out).first(4), kDims2x2}),
+      IsError(kLiteRtStatusErrorInvalidArgument));
+  // Mismatched output shape.
+  EXPECT_THAT(
+      ReferenceSelectLegacy<int32_t>(
+          ConstTensorView<bool>{kCond4, kDims2x2},
+          ConstTensorView<int32_t>{absl::MakeConstSpan(kA).first(4), kDims2x2},
+          ConstTensorView<int32_t>{absl::MakeConstSpan(kB).first(4), kDims2x2},
+          TensorView<int32_t>{absl::MakeSpan(out), kDims2x3}),
+      IsError(kLiteRtStatusErrorInvalidArgument));
+  // Scalar (rank 0) a/b/output with 1D cond is rejected.
+  static constexpr std::array<int32_t, 1> kCond1D = {1};
+  static constexpr std::array<bool, 1> kCondOne = {true};
+  EXPECT_THAT(
+      ReferenceSelectLegacy<int32_t>(
+          ConstTensorView<bool>{kCondOne, kCond1D},
+          ConstTensorView<int32_t>{absl::MakeConstSpan(kA).first(1), {}},
+          ConstTensorView<int32_t>{absl::MakeConstSpan(kB).first(1), {}},
+          TensorView<int32_t>{absl::MakeSpan(out).first(1), {}}),
+      IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(out, Each(-5));
+}
+
 TEST(SelectOpTest, ReferenceSelectRawPointersRejectInvalidRankAndNullBuffers) {
   static constexpr std::array<bool, 1> kCond = {true};
   static constexpr std::array<float, 1> kA = {1.0f};

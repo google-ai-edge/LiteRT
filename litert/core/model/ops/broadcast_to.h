@@ -15,18 +15,23 @@
 #ifndef ODML_LITERT_LITERT_CORE_MODEL_OPS_BROADCAST_TO_H_
 #define ODML_LITERT_LITERT_CORE_MODEL_OPS_BROADCAST_TO_H_
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <utility>
 #include <vector>
 
+#include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_model_types.h"
+#include "litert/cc/litert_expected.h"
 #include "litert/core/model/model.h"
 #include "litert/core/model/shape_inference_types.h"
+#include "litert/core/util/tensor_layout_util.h"
 
 namespace litert::internal {
 
@@ -105,6 +110,77 @@ inline LiteRtStatus InferBroadcastTo(const LiteRtOpT& op,
   }
 
   return kLiteRtStatusErrorShapeInferenceFailed;
+}
+
+namespace detail {
+
+template <typename T>
+inline void ExecuteBroadcastToWithPlan(const BroadcastPlan<1>& plan,
+                                       const T* input_data, T* output_data) {
+  for (const BroadcastSpan<1>& span : plan.Spans()) {
+    const T* in_ptr = input_data + span.input_offsets[0];
+    T* out_ptr = output_data + span.output_offset;
+    if (span.input_steps[0] == 1) {
+      std::copy_n(in_ptr, span.count, out_ptr);
+    } else {
+      std::fill_n(out_ptr, span.count, *in_ptr);
+    }
+  }
+}
+
+}  // namespace detail
+
+// Broadcasts `input` into the caller-requested `output.dims` shape under
+// trailing-dimension NumPy broadcasting (`BroadcastOutputMode::kTargetShape`).
+// Validates concrete shapes, checked element/byte counts, and buffer
+// capacities before reading any input; valid empty outputs return
+// `kLiteRtStatusOk` without dereferencing data pointers. `output.data` must
+// not alias `input.data`.
+template <typename T>
+inline LiteRtStatus ReferenceBroadcastTo(ConstTensorView<T> input,
+                                         TensorView<T> output) {
+  Expected<BroadcastPlan<1>> plan =
+      PrepareBroadcastPlan(input, output, BroadcastOutputMode::kTargetShape);
+  if (!plan) {
+    return plan.Error().Status();
+  }
+  if (plan->IsEmpty()) {
+    return kLiteRtStatusOk;
+  }
+  detail::ExecuteBroadcastToWithPlan(*plan, input.data.data(),
+                                     output.data.data());
+  return kLiteRtStatusOk;
+}
+
+// Raw-pointer overload of `ReferenceBroadcastTo` for callers with separate data
+// and dimension pointers. Valid empty outputs return `kLiteRtStatusOk` before
+// checking data pointers for null, and `*_dims` may be null when `*_rank == 0`.
+template <typename T>
+inline LiteRtStatus ReferenceBroadcastTo(
+    const T* absl_nullable input_data, const int32_t* absl_nullable input_dims,
+    int input_rank, const int32_t* absl_nullable output_dims, int output_rank,
+    T* absl_nullable output_data) {
+  Expected<absl::Span<const int32_t>> in_dims =
+      MakeDimsSpan(input_dims, input_rank);
+  Expected<absl::Span<const int32_t>> out_dims =
+      MakeDimsSpan(output_dims, output_rank);
+  if (!in_dims || !out_dims) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  Expected<BroadcastPlan<1>> plan =
+      PrepareBroadcastPlan<1>({*in_dims}, {sizeof(T)}, *out_dims, sizeof(T),
+                              BroadcastOutputMode::kTargetShape);
+  if (!plan) {
+    return plan.Error().Status();
+  }
+  if (plan->IsEmpty()) {
+    return kLiteRtStatusOk;
+  }
+  if (input_data == nullptr || output_data == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  detail::ExecuteBroadcastToWithPlan(*plan, input_data, output_data);
+  return kLiteRtStatusOk;
 }
 
 }  // namespace litert::internal
