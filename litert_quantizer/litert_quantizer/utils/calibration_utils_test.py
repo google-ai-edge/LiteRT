@@ -259,6 +259,15 @@ class CalibrationQsvAlignmentUtilsTest(parameterized.TestCase):
     self.assertAlmostEqual(loaded_hist.lower_bound, hist.lower_bound)
     self.assertAlmostEqual(loaded_hist.bin_width, hist.bin_width)
 
+  @parameterized.named_parameters(
+      dict(testcase_name="true", bool_val=np.bool_(True), expected=True),
+      dict(testcase_name="false", bool_val=np.bool_(False), expected=False),
+  )
+  def test_numpy_encoder_encodes_np_bool(self, bool_val, expected):
+    encoded = json.dumps({"flag": bool_val}, cls=calibration_utils.NumpyEncoder)
+    decoded = json.loads(encoded)
+    self.assertIs(decoded["flag"], expected)
+
   def test_align_and_update_quant_stats_drop_histograms(self):
     calib_utils = calibration_utils.CalibrationQsvAlignmentUtils(
         self._kv_model_path

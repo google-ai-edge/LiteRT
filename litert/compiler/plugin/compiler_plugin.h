@@ -43,6 +43,10 @@
 
 namespace litert::internal {
 
+// Default upper bound on transformation iterations; provides headroom for large
+// multi-layer models while guarding against runaway transformation loops.
+inline constexpr size_t kDefaultMaxTransformationIterations = 2000;
+
 // Name and index of byte code.
 using CallInformation = std::pair<absl::string_view, LiteRtParamIndex>;
 
@@ -168,7 +172,9 @@ class CompilerPlugin {
   Expected<CompiledResult> Compile(LiteRtModel partitions,
                                    absl::string_view soc_model = "");
 
-  // Register all transformations to the builder object owned by this plugin.
+  // Registers the transformations applied in the transformation phase: those
+  // provided by the vendor plugin, plus native LiteRT transformations selected
+  // by the compiler options (see `GetNativeTransformations`).
   Expected<void> RegisterAllTransformations();
 
   Expected<void> GreedyPatternMatchAndRewrite(LiteRtModelT& model);
@@ -209,6 +215,10 @@ class CompilerPlugin {
   ~CompilerPlugin();
 
  private:
+  // Appends the transformations provided by the vendor plugin to `out`.
+  Expected<void> RegisterVendorTransformations(
+      std::vector<LiteRtTransformation>& out);
+
   static Expected<CompilerPlugin> LoadPlugin(absl::string_view lib_path,
                                              LiteRtEnvironmentOptions env,
                                              LiteRtOptions options);
@@ -222,10 +232,8 @@ class CompilerPlugin {
   LiteRtCompilerPlugin plugin_handle_ = nullptr;
   std::vector<LiteRtTransformation> transformations_;
   // Every successful rewrite restarts the scan and counts as one iteration, so
-  // this bounds the total number of rewrites per subgraph. Transformer models
-  // with per-layer rewrites (e.g. 16 layers x several patterns) easily exceed
-  // a few hundred rewrites.
-  size_t max_transformation_iterations_ = 1000;
+  // this bounds the total number of rewrites per subgraph.
+  size_t max_transformation_iterations_ = kDefaultMaxTransformationIterations;
   LiteRtApiVersion negotiated_version_ = {0, 0, 0};
 
   // Internal LiteRtCompiledResult wrapper.

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//litert/build_common:litert_build_defs.bzl", "litert_test")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["@org_tensorflow//tensorflow:license"],
@@ -67,6 +68,31 @@ cc_library(
         "//litert/compiler/cc:litert_model",
         "//litert/vendors/mediatek:neuron_adapter_api",
         "@com_google_absl//absl/strings:str_format",
+    ],
+)
+
+litert_test(
+    name = "neuron_utils_test",
+    srcs = ["neuron_utils_test.cc"],
+    linkstatic = True,
+    tags = [
+        # Tests with ungrte deps do not currently work on forge.
+        "no-remote-exec",
+        "nobuilder",
+        "nosan",
+        "notap",
+    ],
+    target_compatible_with = select({
+        "//litert:android": [],
+        "//litert:linux": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    ungrte = True,
+    use_sys_malloc = True,
+    deps = [
+        ":neuron_utils",
+        "//litert/vendors/mediatek:neuron_adapter_api",
+        "@neuro_pilot//:neuron_host_headers",
     ],
 )
 
