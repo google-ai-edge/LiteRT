@@ -15,7 +15,11 @@ limitations under the License.
 
 #include "tensor/backends/ml_drift/ml_drift_helpers.h"
 
+#include <stdlib.h>
+
 #include <cstdint>
+#include <optional>
+#include <string>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -32,6 +36,7 @@ using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
 using ::testing::FloatEq;
+using ::testing::Optional;
 
 TEST(AdditiveZeroPointsTest, UsesIntegerZeroPoints) {
   const graph::PerChannelAffineQuantization pcq(
@@ -99,6 +104,46 @@ TEST(AdditiveZeroPointsTest, RejectsMismatchedFloatZeroPointCount) {
       /*quantized_dimension=*/0);
   EXPECT_THAT(AdditiveZeroPoints(pcq, 3),
               StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(BoolFromEnvTest, ParsesBooleanValues) {
+  constexpr char kName[] = "LRT_BOOL_FROM_ENV_TEST";
+  unsetenv(kName);
+  EXPECT_EQ(BoolFromEnv(kName), std::nullopt);
+  EXPECT_EQ(BoolFromEnv(nullptr), std::nullopt);
+  for (const char* value : {"1", "true", "yes"}) {
+    setenv(kName, value, /*overwrite=*/1);
+    EXPECT_THAT(BoolFromEnv(kName), Optional(true)) << value;
+  }
+  for (const char* value : {"0", "false", "no"}) {
+    setenv(kName, value, /*overwrite=*/1);
+    EXPECT_THAT(BoolFromEnv(kName), Optional(false)) << value;
+  }
+  for (const char* value : {"", "maybe"}) {
+    setenv(kName, value, /*overwrite=*/1);
+    EXPECT_EQ(BoolFromEnv(kName), std::nullopt) << value;
+  }
+  unsetenv(kName);
+}
+
+// `LRT_ALLOW_8BIT_CONVS` overrides the default either way.
+TEST(BoolFromEnvTest, Allow8BitConvsFromEnvOverridesDefault) {
+  constexpr char kName[] = "LRT_ALLOW_8BIT_CONVS";
+  const char* prior = getenv(kName);
+  const std::optional<std::string> prior_value =
+      prior != nullptr ? std::optional<std::string>(prior) : std::nullopt;
+  unsetenv(kName);
+  EXPECT_FALSE(Allow8BitConvsFromEnv());
+  EXPECT_TRUE(Allow8BitConvsFromEnv(/*default_value=*/true));
+  setenv(kName, "0", /*overwrite=*/1);
+  EXPECT_FALSE(Allow8BitConvsFromEnv(/*default_value=*/true));
+  setenv(kName, "1", /*overwrite=*/1);
+  EXPECT_TRUE(Allow8BitConvsFromEnv(/*default_value=*/false));
+  if (prior_value.has_value()) {
+    setenv(kName, prior_value->c_str(), /*overwrite=*/1);
+  } else {
+    unsetenv(kName);
+  }
 }
 
 TEST(MlDriftBuildContextTest, AddWeightPackStatAccumulatesByKind) {

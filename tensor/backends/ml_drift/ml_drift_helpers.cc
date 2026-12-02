@@ -15,15 +15,20 @@ limitations under the License.
 
 #include "tensor/backends/ml_drift/ml_drift_helpers.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
 #include "absl/hash/hash.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/numbers.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
@@ -121,6 +126,10 @@ static absl::StatusOr<ml_drift::TensorDescriptor> GetConstantTensorDescriptor(
           absl::StrCat("Negative dimension in constant tensor shape: ",
                        ShapeStr(info.shape)));
     }
+    if (dim > 0 && element_count > std::numeric_limits<int64_t>::max() / dim) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Constant tensor shape overflows: ", ShapeStr(info.shape)));
+    }
     element_count *= dim;
   }
   const size_t expected_bytes =
@@ -192,8 +201,12 @@ static void UploadConstantData(const graph::TensorInformation& info,
       desc.UploadData(reinterpret_cast<const bool*>(raw_data));
       break;
     default: {
+      // `UploadDataRaw` copies the whole span into `GetMemorySizeInBytes()`
+      // bytes, so don't pass more than that.
       const auto* bytes = reinterpret_cast<const uint8_t*>(raw_data);
-      absl::Span<const uint8_t> data(bytes, locked_buffer.size());
+      const size_t num_bytes = static_cast<size_t>(std::min<uint64_t>(
+          locked_buffer.size(), desc.GetMemorySizeInBytes()));
+      absl::Span<const uint8_t> data(bytes, num_bytes);
       desc.UploadDataRaw<uint8_t>(data);
       break;
     }
@@ -449,6 +462,24 @@ GetConstantTensorHandleInTensorLayout(MlDriftBuildContext& ctx,
                        ml_drift::TensorDescriptor::PhysicalLayout1D::kDCHWBC4));
   ctx.constant_handles_in_tensor_layout.insert({t, handle});
   return handle;
+}
+
+namespace {
+
+std::optional<bool> ParseBoolEnvValue(absl::string_view env_value) {
+  if (env_value.empty()) return std::nullopt;
+  bool value = false;
+  return absl::SimpleAtob(env_value, &value) ? std::optional<bool>(value)
+                                             : std::nullopt;
+}
+
+}  // namespace
+
+std::optional<bool> BoolFromEnv(const char* env_var_name) {
+  if (env_var_name == nullptr) return std::nullopt;
+  const char* raw_env = std::getenv(env_var_name);
+  if (raw_env == nullptr) return std::nullopt;
+  return ParseBoolEnvValue(raw_env);
 }
 
 absl::StatusOr<std::vector<float>> AdditiveZeroPoints(

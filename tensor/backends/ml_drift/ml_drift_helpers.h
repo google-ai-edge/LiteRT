@@ -117,12 +117,15 @@ struct MlDriftBuildContext {
                          size_t bytes, int count = 1);
 };
 
-// `LRT_ALLOW_8BIT_CONVS=1`: let ML Drift run large quantized FullyConnected /
-// convolutions with dynamically INT8-quantized activations and INT8 dot
-// products.
-inline bool Allow8BitConvsFromEnv() {
-  const char* env = std::getenv("LRT_ALLOW_8BIT_CONVS");
-  return env != nullptr && absl::string_view(env) == "1";
+// The boolean value (`1`/`0`/`true`/`false`/etc.) of the environment variable
+// `env_var_name`, or `std::nullopt` if it isn't set or isn't a boolean.
+std::optional<bool> BoolFromEnv(const char* env_var_name);
+
+// `LRT_ALLOW_8BIT_CONVS=1`/`0`: overrides whether ML Drift may run large
+// quantized FullyConnected / convolutions with dynamically INT8-quantized
+// activations and INT8 dot products.
+inline bool Allow8BitConvsFromEnv(bool default_value = false) {
+  return BoolFromEnv("LRT_ALLOW_8BIT_CONVS").value_or(default_value);
 }
 
 // The additive float zero points `-scale * zero_point` of the `num_channels`
