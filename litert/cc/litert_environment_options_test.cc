@@ -13,10 +13,13 @@
 // limitations under the License.
 
 #include "litert/cc/litert_environment_options.h"
+
 #include <cstdint>
 
 #include <gtest/gtest.h>
+#include "litert/c/litert_common.h"
 #include "litert/cc/litert_any.h"
+#include "litert/cc/litert_common.h"
 #include "litert/cc/litert_environment.h"
 #include "litert/cc/litert_expected.h"
 
@@ -72,6 +75,21 @@ TEST(EnvironmentOptionsTest, OptionNotFound) {
   auto option =
       options->GetOption(EnvironmentOptions::Tag::kDispatchLibraryDir);
   EXPECT_FALSE(option);
+}
+
+TEST(EnvironmentOptionsTest, GetOptionDoesNotChainStaleNotFoundError) {
+  EnvironmentOptions options({});
+  internal::expected_detail::SaveLastError(kLiteRtStatusErrorNotFound,
+                                           "stale error");
+
+  Expected<const LiteRtVariant> option =
+      options.GetOption(EnvironmentOptions::Tag::kDispatchLibraryDir);
+  ASSERT_FALSE(option.HasValue());
+  EXPECT_EQ(option.Error().StatusValue(), Status::kErrorNotFound);
+  EXPECT_EQ(option.Error().Message(),
+            "Option was not set for this environment.");
+
+  internal::expected_detail::ClearLastError();
 }
 
 TEST(EnvironmentOptionsTest, GetOptions) {

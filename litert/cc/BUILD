@@ -273,9 +273,11 @@ cc_test(
     srcs = ["litert_environment_options_test.cc"],
     deps = [
         ":litert_any",
+        ":litert_common",
         ":litert_environment",
         ":litert_environment_options",
         ":litert_expected",
+        "//litert/c:litert_common",
         "//litert/c:litert_environment_options",
         "@com_google_googletest//:gtest_main",
     ],

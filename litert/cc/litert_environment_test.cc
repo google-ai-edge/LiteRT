@@ -612,5 +612,42 @@ TEST(EnvironmentTest, StringLifeCycle) {
   EXPECT_TRUE(compiled_model);
 }
 
+TEST(EnvironmentTest, GetOptionsClearsLastErrorFromInProcessRuntime) {
+  LiteRtRuntimeCApiStruct legacy_runtime = *GetLiteRtRuntimeBuiltin();
+  legacy_runtime.litert_get_environment_options_value =
+      [](LiteRtEnvironmentOptions options, LiteRtEnvOptionTag tag,
+         LiteRtAny* value) {
+        LiteRtStatus status =
+            GetLiteRtRuntimeBuiltin()->litert_get_environment_options_value(
+                options, tag, value);
+        if (status == kLiteRtStatusErrorNotFound) {
+          internal::expected_detail::SaveLastError(kLiteRtStatusErrorNotFound,
+                                                   "legacy runtime miss");
+        }
+        return status;
+      };
+  const std::vector<EnvironmentOptions::Option> environment_options = {
+      EnvironmentOptions::Option{
+          EnvironmentOptions::Tag::kSystemRuntimeHandle,
+          LiteRtVariant(reinterpret_cast<const void*>(&legacy_runtime)),
+      },
+  };
+  LITERT_ASSERT_OK_AND_ASSIGN(Environment env,
+                              Environment::Create(EnvironmentOptions(
+                                  absl::MakeConstSpan(environment_options))));
+
+  for (int i = 0; i < 3; ++i) {
+    LITERT_ASSERT_OK_AND_ASSIGN(EnvironmentOptions retrieved_options,
+                                env.GetOptions());
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        const LiteRtVariant abi_option,
+        retrieved_options.GetOption(static_cast<EnvironmentOptions::Tag>(
+            kLiteRtEnvOptionTagRuntimeAbiVersion)));
+    EXPECT_STREQ(std::get<const char*>(abi_option), LITERT_RUNTIME_ABI_VERSION);
+    EXPECT_EQ(Error(Status::kErrorNotFound, "unrelated").Message(),
+              "unrelated");
+  }
+}
+
 }  // namespace
 }  // namespace litert

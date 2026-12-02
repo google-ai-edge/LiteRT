@@ -203,8 +203,8 @@ class EnvironmentOptions {
         return option.value;
       }
     }
-    return Error(Status::kErrorNotFound,
-                 "Option was not set for this environment.");
+    return Error::FromExistingMessage(
+        Status::kErrorNotFound, "Option was not set for this environment.");
   }
 
   /// @deprecated Use `GetOption(Tag)` instead.

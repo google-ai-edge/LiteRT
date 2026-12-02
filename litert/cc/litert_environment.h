@@ -392,6 +392,10 @@ class Environment {
         EnvironmentOptions::Option option(
             static_cast<EnvironmentOptions::Tag>(i), ToStdAny(value));
         env_options.push_back(std::move(option));
+      } else {
+        // Defense-in-depth for older in-process runtimes sharing thread-local
+        // error storage that may save an error on unset-tag misses.
+        internal::expected_detail::ClearLastError();
       }
     }
     return EnvironmentOptions(env_options);
