@@ -27,7 +27,7 @@ jobs:
       run_build: ${{ steps.check.outputs.run_build }}
     steps:
       - if: github.event_name == 'pull_request'
-        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.0
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         with:
           predicate-quantifier: 'some-with-excludes'
@@ -150,6 +150,25 @@ jobs:
             "-//litert/vendors/intel_openvino/compiler:decoder_test"
             "-//litert/vendors/intel_openvino/dispatch:dispatch_api_openvino_test"
             "-//litert/vendors/intel_openvino/compiler:openvino_compiler_plugin_test"
+            # Apple CoreAI: these tests import Apple's coreai-core Python SDK, which
+            # is not in the hermetic pip requirements (//third_party/py/coreai is an
+            # empty stand-in). The other CoreAI tests run; the ones that need macOS
+            # 27+ are tagged manual or are incompatible with Linux.
+            "-//litert/python/aot/vendors/apple_coreai:apple_coreai_backend_test"
+            "-//litert/python/aot/vendors/apple_coreai:apple_coreai_opt_in_test"
+            "-//litert/python/aot/vendors/apple_coreai:specialize_tflite_test"
+            "-//litert/python/aot/vendors/apple_coreai/core:compiler_test"
+            "-//litert/python/aot/vendors/apple_coreai/core:composites_test"
+            "-//litert/python/aot/vendors/apple_coreai/core:coreai_adapter_test"
+            "-//litert/python/aot/vendors/apple_coreai/core:dtypes_test"
+            "-//litert/python/aot/vendors/apple_coreai/core:fused_activation_test"
+            "-//litert/python/aot/vendors/apple_coreai/core:lowering_test"
+            "-//litert/python/aot/vendors/apple_coreai/core:quantization_test"
+            "-//litert/python/aot/vendors/apple_coreai/core/ops/..."
+            "-//litert/python/aot/vendors/apple_coreai/core/testing/..."
+            "-//litert/python/aot/vendors/apple_coreai/core/transforms/..."
+            "-//litert/vendors/apple_coreai/tools:aimodel_manifest_test"
+            "-//litert/vendors/apple_coreai/tools:aimodel_to_tflite_test"
             # Require TensorFlow. Only Internal CI 'cpu_full' tests them, on Linux
             # with LITERT_WITH_TENSORFLOW=1. macOS and Windows CI do not test them.
             "-//litert/compiler/..."

@@ -34,6 +34,7 @@ package(
         # copybara:uncomment_begin(oss litert_lm)
         # "//litert/c:__subpackages__",
         # "//litert/cc:__subpackages__",
+        # "//litert/integration_test:__pkg__",
         # "//litert/test:__subpackages__",
         # "//litert/runtime:__pkg__",
         # "//litert/runtime/accelerators:__subpackages__",

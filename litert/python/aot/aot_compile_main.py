@@ -100,6 +100,7 @@ _BACKEND_OPTION = flags.DEFINE_multi_string(
 
 _BACKEND_ALIASES: dict[str, str] = {
     "": "all",
+    "apple": "apple_coreai",
     "google": "GOOGLE",
     "google_tensor": "GOOGLE",
     "intel": "intel_openvino",
@@ -116,6 +117,13 @@ _VENDOR_TARGETS: dict[str, tuple[Callable[[Any], aot_types.Target], Any]] = {
     "qualcomm": (qualcomm_target.Target, qualcomm_target.SocModel),
     "samsung": (samsung_target.Target, samsung_target.SocModel),
 }
+
+_APPLE_COREAI_PREFIX = "apple_coreai_"
+_FRAMEWORK_CONFIG_KEYS: frozenset[str] = frozenset({
+    "android_os_version",
+    "quantize_recipe",
+    "sdk_libs_path",
+})
 
 
 def normalize_backend_id(raw_backend: str) -> str:
@@ -164,7 +172,6 @@ def parse_backend_options(
     ValueError: If an entry is missing '=', has an empty key, or contains
       invalid JSON.
   """
-  _ = backend_id  # Used only in vendor-specific blocks below.
   parsed: dict[str, Any] = {}
   for entry in entries:
     if "=" not in entry:
@@ -177,6 +184,12 @@ def parse_backend_options(
       raise ValueError(
           f"Invalid --backend_option {entry!r}; option key must not be empty."
       )
+    if (
+        normalize_backend_id(backend_id) == "apple_coreai"
+        and not key.startswith(_APPLE_COREAI_PREFIX)
+        and key not in _FRAMEWORK_CONFIG_KEYS
+    ):
+      key = f"{_APPLE_COREAI_PREFIX}{key}"
     parsed[key] = _parse_option_value(raw_value)
   return parsed
 
@@ -247,6 +260,14 @@ def resolve_target(backend_id: str, soc_model: str = "ALL") -> aot_types.Target:
   if canonical_id in _VENDOR_TARGETS:
     target_cls, soc_model_cls = _VENDOR_TARGETS[canonical_id]
     return target_cls(soc_model_cls(cleaned_soc))
+
+  if canonical_id == "apple_coreai":
+    # Lazy import so Apple CoreAI remains opt-in unless explicitly requested.
+    # pylint: disable=g-import-not-at-top
+    from litert.python.aot.vendors.apple_coreai import apple_coreai_backend  # pylint: disable=unused-import
+    from litert.python.aot.vendors.apple_coreai import target as apple_coreai_target
+    # pylint: enable=g-import-not-at-top
+    return apple_coreai_target.Target(apple_coreai_target.SocModel(cleaned_soc))
 
   raise ValueError(f"Unsupported backend: {backend_id!r}.")
 

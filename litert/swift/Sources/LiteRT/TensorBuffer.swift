@@ -51,6 +51,7 @@ public enum TensorBufferType: Int32, Sendable {
   case vulkanImageBufferFp16 = 45
   case vulkanBufferPacked = 46
   case userCustomBuffer = 100
+  case appleCoreAiTensorBuffer = 102
 
   public init(cType: LiteRtTensorBufferType) {
     switch cType {
@@ -88,6 +89,10 @@ public enum TensorBufferType: Int32, Sendable {
     case kLiteRtTensorBufferTypeVulkanImageBufferFp16: self = .vulkanImageBufferFp16
     case kLiteRtTensorBufferTypeVulkanBufferPacked: self = .vulkanBufferPacked
     case kLiteRtTensorBufferTypeUserCustomBuffer: self = .userCustomBuffer
+    case LiteRtTensorBufferType(
+      rawValue: kLiteRtTensorBufferTypeUserCustomBuffer.rawValue + 2
+    ):
+      self = .appleCoreAiTensorBuffer
     default: self = .unknown
     }
   }

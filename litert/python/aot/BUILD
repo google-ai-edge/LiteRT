@@ -14,9 +14,12 @@
 
 load(
     "//litert/python:pytype.bzl",
-    "pytype_strict_binary",
-    "pytype_strict_contrib_test",
     "pytype_strict_library",
+)
+load(
+    "//litert/vendors/apple_coreai/build_defs:macos_py.bzl",
+    pytype_strict_binary = "coreai_pytype_strict_binary",
+    pytype_strict_contrib_test = "coreai_pytype_strict_contrib_test",
 )
 
 package(
@@ -54,6 +57,8 @@ pytype_strict_library(
         "//litert/python/aot/vendors",  # buildcleaner: keep
         "//litert/python/aot/vendors:fallback_backend",
         "//litert/python/aot/vendors:import_vendor",
+        "//litert/python/aot/vendors/apple_coreai:apple_coreai_backend",  # buildcleaner: keep
+        "//litert/python/aot/vendors/apple_coreai:target",
         "//litert/python/aot/vendors/google_tensor:target",
         "//litert/python/aot/vendors/intel_openvino:target",
         "//litert/python/aot/vendors/mediatek:target",
@@ -92,6 +97,7 @@ pytype_strict_contrib_test(
         "//litert/python/aot/core:common",
         "//litert/python/aot/vendors:fallback_backend",
         "//litert/python/aot/vendors:import_vendor",
+        "//litert/vendors/apple_coreai/tools:fake_coreai_build",
         "@absl_py//absl:app",
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:flagsaver",

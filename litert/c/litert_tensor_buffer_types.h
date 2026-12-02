@@ -98,6 +98,14 @@ typedef enum {
 
   // 100 - 199 are reserved for users custom memory objects.
   // They should provide CPU access via lock() and unlock().
+  //
+  // Vendor runtimes that expose their own memory objects through this range
+  // must each claim a distinct value so that they can coexist in one process.
+  // Values claimed so far:
+  //   100: generic user custom buffer (also used by Intel OpenVINO tensors),
+  //   101: NVIDIA CUDA memory (vendors/nvidia/cache_layout.h),
+  //   102: Apple CoreAI tensors (vendors/apple_coreai).
+  // New vendors take the next free value and record it in this list.
   kLiteRtTensorBufferTypeUserCustomBuffer = 100,
   kLiteRtTensorBufferTypeOpenVINOTensorBuffer = 100,
   kLiteRtTensorBufferTypeUserCustomBufferEnd = 199,
@@ -106,6 +114,19 @@ typedef enum {
 //   ../kotlin/src/main/kotlin/com/google/ai/edge/litert/TensorBuffer.kt:tensor_buffer_types,
 //   ../objc/apis/LRTTensorBuffer.h:tensor_buffer_types
 // )
+
+// 102 is used by Apple CoreAI tensors (vendors/apple_coreai). Defined outside
+// the unnamed LiteRtTensorBufferType enum so that the stable C ABI
+// descriptor (final_abi.stg) for LiteRtTensorBufferType remains unchanged.
+#ifdef __cplusplus
+inline constexpr LiteRtTensorBufferType
+    kLiteRtTensorBufferTypeAppleCoreAiTensorBuffer =
+        static_cast<LiteRtTensorBufferType>(
+            kLiteRtTensorBufferTypeUserCustomBuffer + 2);
+#else
+#define kLiteRtTensorBufferTypeAppleCoreAiTensorBuffer \
+  ((LiteRtTensorBufferType)(kLiteRtTensorBufferTypeUserCustomBuffer + 2))
+#endif  // __cplusplus
 
 inline bool IsUserCustomBuffer(LiteRtTensorBufferType buffer_type) {
   return buffer_type >= kLiteRtTensorBufferTypeUserCustomBuffer &&

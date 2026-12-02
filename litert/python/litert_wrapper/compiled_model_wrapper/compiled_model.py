@@ -41,6 +41,7 @@ if not os.path.splitext(__file__)[0].endswith(
   GpuOptions = options_lib.GpuOptions
   QualcommOptions = options_lib.QualcommOptions
   IntelOpenVinoOptions = options_lib.IntelOpenVinoOptions
+  AppleCoreAiOptions = options_lib.AppleCoreAiOptions
   Options = options_lib.Options
   HardwareAccelerator = hardware_accelerator.HardwareAccelerator
   Environment = environment_wrapper.Environment
@@ -53,6 +54,7 @@ else:
   from ai_edge_litert.environment import Environment
   from ai_edge_litert.environment import EnvironmentOptions
   from ai_edge_litert.hardware_accelerator import HardwareAccelerator
+  from ai_edge_litert.options import AppleCoreAiOptions  # pylint: disable=unused-import
   from ai_edge_litert.options import CpuOptions
   from ai_edge_litert.options import GpuOptions
   from ai_edge_litert.options import IntelOpenVinoOptions

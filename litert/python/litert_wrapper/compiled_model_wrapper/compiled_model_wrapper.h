@@ -71,6 +71,12 @@ struct CompilationOptions {
   int intel_openvino_performance_mode = -1;
   std::map<std::string, std::string> intel_openvino_configs_map;
   int intel_openvino_enable_weight_sharing = -1;
+
+  // Sentinels: a negative compute unit or keep_model_cache and an empty
+  // directory mean "unset".
+  int apple_coreai_compute_unit = -1;
+  std::string apple_coreai_model_cache_directory;
+  int apple_coreai_keep_model_cache = -1;
 };
 
 /**

@@ -184,6 +184,32 @@ litert_integration_test(
     models = "//litert/integration_test/models:classic_ml",
 )
 
+# APPLE COREAI -------------------------------------------------------------------------------------
+
+cc_test(
+    name = "apple_coreai_smoketest",
+    srcs = ["smoketests/apple_coreai_smoketest.cc"],
+    data = [
+        "//litert/vendors/apple_coreai/dispatch:libLiteRtDispatch_AppleCoreAI_dylib",
+    ],
+    tags = [
+        "manual",
+        "nobuilder",
+        "notap",
+    ],
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/c/internal:litert_runtime_context_testonly",
+        "//litert/cc:litert_expected",
+        "//litert/cc/internal:litert_shared_library",
+        "//litert/test:common",
+        "//litert/vendors/c:litert_dispatch_c_api",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 # copybara:uncomment_begin(google-only)
 # # GOOGLE-ONLY ######################################################################################
 #

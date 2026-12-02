@@ -251,3 +251,47 @@ cc_test(
         "@com_google_googletest//:gtest_main",
     ],
 )
+
+# APPLE COREAI ################################################################################
+
+cc_library(
+    name = "apple_coreai_flags",
+    srcs = ["apple_coreai_flags.cc"],
+    hdrs = ["apple_coreai_flags.h"],
+    copts = commandline_flag_copts(),
+    visibility = [
+        # copybara:uncomment_begin(oss litert_lm)
+        # "//litert:litert_internal_users",
+        # copybara:uncomment_end_and_comment_begin
+        # LiteRT-LM, a separate repository in open source, depends on it.
+        "//visibility:public",
+        # copybara:comment_end
+    ],
+    deps = [
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_macros",
+        "//litert/cc:litert_options",
+        "//litert/cc/options:litert_apple_coreai_options",
+        "//litert/tools/flags:options_parser_registry",
+        "@com_google_absl//absl/flags:flag",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+    alwayslink = 1,
+)
+
+cc_test(
+    name = "apple_coreai_flags_test",
+    srcs = ["apple_coreai_flags_test.cc"],
+    deps = [
+        ":apple_coreai_flags",
+        "//litert/cc:litert_options",
+        "//litert/cc/options:litert_apple_coreai_options",
+        "//litert/test:matchers",
+        "//litert/tools/flags:options_parser_registry",
+        "@com_google_absl//absl/flags:flag",
+        "@com_google_absl//absl/flags:marshalling",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)

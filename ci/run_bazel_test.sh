@@ -170,6 +170,25 @@ LITERT_EXCLUDED_TARGETS=(
         "-//litert/tools:dump_test"
         # Requires c++20.
         "-//litert/tools:apply_plugin_test"
+        # Apple CoreAI: these tests import Apple's coreai-core Python SDK, which
+        # is not in the hermetic pip requirements (//third_party/py/coreai is an
+        # empty stand-in). The other CoreAI tests run; the ones that need macOS
+        # 27+ are tagged manual or are incompatible with Linux.
+        "-//litert/python/aot/vendors/apple_coreai:apple_coreai_backend_test"
+        "-//litert/python/aot/vendors/apple_coreai:apple_coreai_opt_in_test"
+        "-//litert/python/aot/vendors/apple_coreai:specialize_tflite_test"
+        "-//litert/python/aot/vendors/apple_coreai/core:compiler_test"
+        "-//litert/python/aot/vendors/apple_coreai/core:composites_test"
+        "-//litert/python/aot/vendors/apple_coreai/core:coreai_adapter_test"
+        "-//litert/python/aot/vendors/apple_coreai/core:dtypes_test"
+        "-//litert/python/aot/vendors/apple_coreai/core:fused_activation_test"
+        "-//litert/python/aot/vendors/apple_coreai/core:lowering_test"
+        "-//litert/python/aot/vendors/apple_coreai/core:quantization_test"
+        "-//litert/python/aot/vendors/apple_coreai/core/ops/..."
+        "-//litert/python/aot/vendors/apple_coreai/core/testing/..."
+        "-//litert/python/aot/vendors/apple_coreai/core/transforms/..."
+        "-//litert/vendors/apple_coreai/tools:aimodel_manifest_test"
+        "-//litert/vendors/apple_coreai/tools:aimodel_to_tflite_test"
 )
 
 # //litert targets that need the real TensorFlow (litert/compiler, the

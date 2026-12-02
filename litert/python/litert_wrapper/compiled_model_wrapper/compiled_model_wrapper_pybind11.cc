@@ -54,7 +54,9 @@ CompilationOptions BuildCompilationOptions(
     const std::string& qualcomm_dsp_skel_dir, int intel_openvino_graph_backend,
     int intel_openvino_performance_mode,
     const std::map<std::string, std::string>& intel_openvino_configs_map,
-    int intel_openvino_enable_weight_sharing) {
+    int intel_openvino_enable_weight_sharing, int apple_coreai_compute_unit,
+    const std::string& apple_coreai_model_cache_directory,
+    int apple_coreai_keep_model_cache) {
   CompilationOptions options;
   options.hardware_accel = hardware_accel;
   options.cpu_num_threads = cpu_num_threads;
@@ -98,6 +100,10 @@ CompilationOptions BuildCompilationOptions(
   options.intel_openvino_configs_map = intel_openvino_configs_map;
   options.intel_openvino_enable_weight_sharing =
       intel_openvino_enable_weight_sharing;
+  options.apple_coreai_compute_unit = apple_coreai_compute_unit;
+  options.apple_coreai_model_cache_directory =
+      apple_coreai_model_cache_directory;
+  options.apple_coreai_keep_model_cache = apple_coreai_keep_model_cache;
   return options;
 }
 
@@ -137,7 +143,10 @@ PYBIND11_MODULE(_pywrap_litert_compiled_model_wrapper, m) {
          const std::string& qualcomm_dsp_skel_dir,
          int intel_openvino_graph_backend, int intel_openvino_performance_mode,
          const std::map<std::string, std::string>& intel_openvino_configs_map,
-         int intel_openvino_enable_weight_sharing) {
+         int intel_openvino_enable_weight_sharing,
+         int apple_coreai_compute_unit,
+         const std::string& apple_coreai_model_cache_directory,
+         int apple_coreai_keep_model_cache) {
         std::string error;
         CompilationOptions compilation_options = BuildCompilationOptions(
             hardware_accel, cpu_num_threads, gpu_enforce_f32,
@@ -157,7 +166,9 @@ PYBIND11_MODULE(_pywrap_litert_compiled_model_wrapper, m) {
             qualcomm_saver_output_dir, qualcomm_graph_io_tensor_mem_type,
             qualcomm_qnn_lib_dir, qualcomm_dsp_skel_dir,
             intel_openvino_graph_backend, intel_openvino_performance_mode,
-            intel_openvino_configs_map, intel_openvino_enable_weight_sharing);
+            intel_openvino_configs_map, intel_openvino_enable_weight_sharing,
+            apple_coreai_compute_unit, apple_coreai_model_cache_directory,
+            apple_coreai_keep_model_cache);
         CompiledModelWrapper* wrapper =
             CompiledModelWrapper::CreateWrapperFromFile(
                 environment_capsule.ptr(), model_path.c_str(),
@@ -202,7 +213,10 @@ PYBIND11_MODULE(_pywrap_litert_compiled_model_wrapper, m) {
       py::arg("intel_openvino_performance_mode") = -1,
       py::arg("intel_openvino_configs_map") =
           std::map<std::string, std::string>(),
-      py::arg("intel_openvino_enable_weight_sharing") = -1);
+      py::arg("intel_openvino_enable_weight_sharing") = -1,
+      py::arg("apple_coreai_compute_unit") = -1,
+      py::arg("apple_coreai_model_cache_directory") = "",
+      py::arg("apple_coreai_keep_model_cache") = -1);
 
   // Factory method to create a CompiledModelWrapper from a model buffer.
   m.def(
@@ -232,7 +246,10 @@ PYBIND11_MODULE(_pywrap_litert_compiled_model_wrapper, m) {
          const std::string& qualcomm_dsp_skel_dir,
          int intel_openvino_graph_backend, int intel_openvino_performance_mode,
          const std::map<std::string, std::string>& intel_openvino_configs_map,
-         int intel_openvino_enable_weight_sharing) {
+         int intel_openvino_enable_weight_sharing,
+         int apple_coreai_compute_unit,
+         const std::string& apple_coreai_model_cache_directory,
+         int apple_coreai_keep_model_cache) {
         std::string error;
         PyObject* data_obj = model_data.ptr();
         CompilationOptions compilation_options = BuildCompilationOptions(
@@ -253,7 +270,9 @@ PYBIND11_MODULE(_pywrap_litert_compiled_model_wrapper, m) {
             qualcomm_saver_output_dir, qualcomm_graph_io_tensor_mem_type,
             qualcomm_qnn_lib_dir, qualcomm_dsp_skel_dir,
             intel_openvino_graph_backend, intel_openvino_performance_mode,
-            intel_openvino_configs_map, intel_openvino_enable_weight_sharing);
+            intel_openvino_configs_map, intel_openvino_enable_weight_sharing,
+            apple_coreai_compute_unit, apple_coreai_model_cache_directory,
+            apple_coreai_keep_model_cache);
         CompiledModelWrapper* wrapper =
             CompiledModelWrapper::CreateWrapperFromBuffer(
                 environment_capsule.ptr(), data_obj, compilation_options,
@@ -298,7 +317,10 @@ PYBIND11_MODULE(_pywrap_litert_compiled_model_wrapper, m) {
       py::arg("intel_openvino_performance_mode") = -1,
       py::arg("intel_openvino_configs_map") =
           std::map<std::string, std::string>(),
-      py::arg("intel_openvino_enable_weight_sharing") = -1);
+      py::arg("intel_openvino_enable_weight_sharing") = -1,
+      py::arg("apple_coreai_compute_unit") = -1,
+      py::arg("apple_coreai_model_cache_directory") = "",
+      py::arg("apple_coreai_keep_model_cache") = -1);
 
   // Bindings for the CompiledModelWrapper class.
   py::class_<CompiledModelWrapper>(m, "CompiledModelWrapper")

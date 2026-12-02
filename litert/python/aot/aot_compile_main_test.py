@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib.util
 import pathlib
+import unittest
 
 from absl import app
 from absl.testing import flagsaver
@@ -26,12 +28,18 @@ from litert.python.aot.vendors import import_vendor
 
 _ADD_SIMPLE = pathlib.Path("test/testdata/add_simple.tflite")
 
+# Compiling for Apple CoreAI needs Apple's `coreai` Python SDK (coreai-core),
+# which is not part of the open-source hermetic pip requirements.
+_HAS_COREAI_SDK = importlib.util.find_spec("coreai") is not None
+
 
 class AotCompileMainTest(parameterized.TestCase, googletest.TestCase):
 
   @parameterized.named_parameters(
       ("empty_defaults_to_all", "", "all"),
       ("all", "ALL", "all"),
+      ("apple_alias", "Apple", "apple_coreai"),
+      ("apple_coreai", "apple_coreai", "apple_coreai"),
       ("qualcomm", "Qualcomm", "qualcomm"),
       ("mediatek", "MediaTek", "mediatek"),
       ("google_tensor", "google_tensor", "GOOGLE"),
@@ -67,6 +75,32 @@ class AotCompileMainTest(parameterized.TestCase, googletest.TestCase):
             "flag_false": False,
             "opt_none": None,
             "config": {"level": 2},
+        },
+    )
+
+  def test_parse_backend_options_prefixes_apple_keys(self):
+    parsed = aot_compile_main.parse_backend_options(
+        [
+            "precision=fp16",
+            "apple_coreai_io_layout=nchw",
+            "aot_compile_device=true",
+            "include_uncompiled_fallback=FALSE",
+            "source_input_layout=none",
+            'lowerings={"HARD_SWISH": "primitive"}',
+            "quantize_recipe=srq_int8",
+        ],
+        backend_id="apple_coreai",
+    )
+    self.assertDictEqual(
+        parsed,
+        {
+            "apple_coreai_precision": "fp16",
+            "apple_coreai_io_layout": "nchw",
+            "apple_coreai_aot_compile_device": True,
+            "apple_coreai_include_uncompiled_fallback": False,
+            "apple_coreai_source_input_layout": None,
+            "apple_coreai_lowerings": {"HARD_SWISH": "primitive"},
+            "quantize_recipe": "srq_int8",
         },
     )
 
@@ -209,6 +243,50 @@ class AotCompileMainTest(parameterized.TestCase, googletest.TestCase):
       with self.assertRaisesRegex(app.UsageError, "conflicting values"):
         aot_compile_main.main(["aot_compile_main"])
 
+  @unittest.skipUnless(_HAS_COREAI_SDK, "Needs the coreai Python SDK.")
+  def test_compile_from_cli_apple_coreai_produces_dispatch_tflite(self):
+    input_path = common.get_resource(_ADD_SIMPLE)
+    out_model = (
+        pathlib.Path(self.create_tempdir().full_path)
+        / "add_simple_apple_coreai.tflite"
+    )
+    result = aot_compile_main.compile_from_cli(
+        input_path,
+        output_model=out_model,
+        backend="apple_coreai",
+        soc_model="APPLE_SILICON",
+        backend_options=["precision=fp16"],
+    )
+    self.assertEmpty(result.failed_backends)
+    self.assertLen(result.models_with_backend, 1)
+    self.assertTrue(out_model.is_file())
+    model_bytes = out_model.read_bytes()
+    self.assertIn(b"DISPATCH_OP", model_bytes)
+    self.assertIn(b"LCAI", model_bytes)
+
+  @unittest.skipUnless(_HAS_COREAI_SDK, "Needs the coreai Python SDK.")
+  def test_compile_from_cli_apple_coreai_soc_model_runs_coreai_build(self):
+    # pylint: disable-next=g-import-not-at-top
+    from litert.vendors.apple_coreai.tools import fake_coreai_build
+
+    fake = fake_coreai_build.write_fake_coreai_build(
+        pathlib.Path(self.create_tempdir())
+    )
+    out_model = pathlib.Path(self.create_tempdir().full_path) / "h18p.tflite"
+    with fake_coreai_build.use_fake_coreai_build(fake):
+      result = aot_compile_main.compile_from_cli(
+          common.get_resource(_ADD_SIMPLE),
+          output_model=out_model,
+          backend="apple_coreai",
+          soc_model="h18p",
+          backend_options=["compute_unit=gpu"],
+      )
+    self.assertEmpty(result.failed_backends)
+    self.assertTrue(out_model.is_file())
+    (invocation,) = fake_coreai_build.compile_invocations(fake)
+    self.assertEqual(
+        invocation[invocation.index("--preferred-compute") + 1], "gpu"
+    )
 
 if __name__ == "__main__":
   googletest.main()

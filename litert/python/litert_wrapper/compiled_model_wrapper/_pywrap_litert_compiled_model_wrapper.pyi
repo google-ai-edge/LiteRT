@@ -236,6 +236,9 @@ def CreateCompiledModelFromFile(
         intel_openvino_performance_mode: int = ...,
         intel_openvino_configs_map: Dict[str, str] = ...,
         intel_openvino_enable_weight_sharing: int = ...,
+        apple_coreai_compute_unit: int = ...,
+        apple_coreai_model_cache_directory: str = ...,
+        apple_coreai_keep_model_cache: int = ...,
 ) -> CompiledModelWrapper:
     """Creates a compiled model from a model file.
 
@@ -292,6 +295,9 @@ def CreateCompiledModelFromBuffer(
         intel_openvino_performance_mode: int = ...,
         intel_openvino_configs_map: Dict[str, str] = ...,
         intel_openvino_enable_weight_sharing: int = ...,
+        apple_coreai_compute_unit: int = ...,
+        apple_coreai_model_cache_directory: str = ...,
+        apple_coreai_keep_model_cache: int = ...,
 ) -> CompiledModelWrapper:
     """Creates a compiled model from a model buffer.
 

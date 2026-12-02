@@ -41,6 +41,7 @@
 #include "litert/cc/litert_tensor_buffer.h"
 #include "litert/cc/litert_tensor_buffer_requirements.h"
 #include "litert/cc/litert_tensor_buffer_types.h"
+#include "litert/cc/options/litert_apple_coreai_options.h"
 #include "litert/cc/options/litert_arm_vulkan_ml_options.h"
 #include "litert/cc/options/litert_compiler_options.h"
 #include "litert/cc/options/litert_concrete_options_base.h"

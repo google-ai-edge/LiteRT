@@ -88,7 +88,14 @@ let package = Package(
         .target(name: "CLiteRT", condition: .when(platforms: [.iOS])),
         .target(name: "CLiteRT_mac", condition: .when(platforms: [.macOS])),
       ],
-      path: "litert/swift/Sources/LiteRT"
+      path: "litert/swift/Sources/LiteRT",
+      // Needs litert_apple_coreai_options.h, which the CLiteRT archives of the
+      // current LiteRT releases don't export, so it would break the "Download a
+      // release" flow of litert/swift/README.md. Like the LiteRT-Swift package,
+      // leave it out until a LiteRT release ships that header.
+      exclude: [
+        "AppleCoreAiOptions.swift",
+      ]
     ),
     // The Prebuilt TensorFlow Lite C Binary Target
     .binaryTarget(

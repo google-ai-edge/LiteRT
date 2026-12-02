@@ -110,6 +110,7 @@ RUN_MODEL_DEPS = [
     "//litert/tools/flags/vendors:intel_openvino_flags",
     "//litert/tools/flags/vendors:mediatek_flags",
     "//litert/tools/flags/vendors:qualcomm_flags",
+    "//litert/tools/flags/vendors:apple_coreai_flags",
     "//litert/tools/flags/vendors:samsung_flags",
     "//tflite/profiling:time",
 ]

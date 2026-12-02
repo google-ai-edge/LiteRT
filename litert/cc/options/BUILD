@@ -240,6 +240,34 @@ cc_library(
 )
 
 cc_library(
+    name = "litert_apple_coreai_options",
+    hdrs = ["litert_apple_coreai_options.h"],
+    deps = [
+        ":litert_concrete_options_base",
+        "//litert/c:litert_common",
+        "//litert/c/options:litert_apple_coreai_options",
+        "//litert/cc:litert_api_types",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_macros",
+    ],
+)
+
+cc_test(
+    name = "litert_apple_coreai_options_test",
+    srcs = ["litert_apple_coreai_options_test.cc"],
+    deps = [
+        ":litert_apple_coreai_options",
+        ":litert_concrete_options_base",
+        "//litert/c:litert_common",
+        "//litert/c/options:litert_apple_coreai_options",
+        "//litert/cc:litert_options",
+        "//litert/test:matchers",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "litert_runtime_options",
     hdrs = ["litert_runtime_options.h"],
     deps = [

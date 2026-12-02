@@ -86,6 +86,42 @@ public final class Environment {
       }
     }
 
+    // Likewise, the dispatch library is only loaded by the NPU accelerator.
+    if Self.autoRegisters(.npu, options: options),
+      !options.contains(where: { if case .dispatchLibraryDir = $0 { return true }; return false })
+    {
+      let dispatchDylib = "libLiteRtDispatch_AppleCoreAI.dylib"
+      let dispatchSubpaths = [
+        "_main/litert/vendors/apple_coreai/dispatch",
+        "litert/vendors/apple_coreai/dispatch",
+      ]
+      let runfilesRootURL = Bundle.main.executableURL.map {
+        URL(fileURLWithPath: $0.path + ".runfiles")
+      }
+      let testSrcDirURL = ProcessInfo.processInfo.environment["TEST_SRCDIR"].map {
+        URL(fileURLWithPath: $0)
+      }
+      var candidateURLs: [URL] = [
+        Bundle(identifier: "com.google.odml.litert.CLiteRT")?.bundleURL,
+        Bundle.main.privateFrameworksURL,
+        Bundle.main.builtInPlugInsURL,
+        Bundle.main.resourceURL,
+        Bundle.main.bundleURL,
+        Bundle.main.executableURL?.deletingLastPathComponent(),
+      ].compactMap { $0 }
+      for rootURL in [URL(fileURLWithPath: "."), runfilesRootURL, testSrcDirURL].compactMap({ $0 })
+      {
+        for subpath in dispatchSubpaths {
+          candidateURLs.append(rootURL.appendingPathComponent(subpath))
+        }
+      }
+      if let candidate = candidateURLs.first(where: { url in
+        FileManager.default.fileExists(atPath: url.appendingPathComponent(dispatchDylib).path)
+      }) {
+        resolvedOptions.append(.dispatchLibraryDir(candidate.path))
+      }
+    }
+
     var environment: LiteRtEnvironment?
     var cOptions: [LiteRtEnvOption] = []
 

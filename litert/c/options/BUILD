@@ -248,6 +248,35 @@ cc_test(
     ],
 )
 
+# APPLE COREAI #################################################################################
+
+cc_library(
+    name = "litert_apple_coreai_options",
+    srcs = ["litert_apple_coreai_options.cc"],
+    hdrs = ["litert_apple_coreai_options.h"],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/c/internal:litert_options_helper",
+        "//litert/cc:litert_macros",
+        "//litert/core:litert_options_encoder",
+        "//litert/core:litert_toml_parser",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_test(
+    name = "litert_apple_coreai_options_test",
+    srcs = ["litert_apple_coreai_options_test.cc"],
+    deps = [
+        ":litert_apple_coreai_options",
+        "//litert/c:litert_common",
+        "//litert/c:litert_opaque_options",
+        "//litert/c:litert_tensor_buffer_types",
+        "//litert/test:matchers",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 config_setting(
     name = "litert_gpu_use_ir_model_true",
     define_values = {"litert_gpu_use_ir_model": "true"},

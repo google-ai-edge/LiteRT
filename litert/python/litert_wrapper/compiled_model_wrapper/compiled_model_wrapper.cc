@@ -44,6 +44,7 @@
 #include "litert/cc/options/litert_intel_openvino_options.h"
 #include "litert/cc/options/litert_qualcomm_options.h"
 #include "litert/python/litert_wrapper/common/litert_wrapper_utils.h"
+#include "litert/python/litert_wrapper/compiled_model_wrapper/apple_coreai_compilation_options.h"
 
 namespace litert::compiled_model_wrapper {
 
@@ -372,6 +373,18 @@ bool PopulateCompilationOptions(litert::Options& options,
          compilation_options.intel_openvino_configs_map) {
       intel_openvino_options.SetConfigsMapOption(key.c_str(), value.c_str());
     }
+  }
+
+  if (auto status = PopulateAppleCoreAiOptions(
+          options,
+          {.compute_unit = compilation_options.apple_coreai_compute_unit,
+           .model_cache_directory =
+               compilation_options.apple_coreai_model_cache_directory,
+           .keep_model_cache =
+               compilation_options.apple_coreai_keep_model_cache});
+      !status) {
+    if (out_error) *out_error = status.Error().Message();
+    return false;
   }
 
   return true;

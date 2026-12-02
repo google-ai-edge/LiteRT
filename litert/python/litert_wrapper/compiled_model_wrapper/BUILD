@@ -15,6 +15,7 @@
 # copybara:uncomment load("@rules_python//python:py_test.bzl", "py_test")
 load("@org_tensorflow//tensorflow:tensorflow.default.bzl", "pybind_extension")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_python//python:py_library.bzl", "py_library")
 
 # PROTOBUF_USE_DLLS and ABSL_CONSUME_DLL tell protobuf/absl headers to assume DLL linkage and decorate symbols with __declspec(dllimport).
@@ -41,6 +42,7 @@ cc_library(
         "compiled_model_wrapper.h",
     ],
     deps = [
+        ":apple_coreai_compilation_options",
         "//litert/c:litert_common",
         "//litert/c:litert_model_types",
         "//litert/c:litert_tensor_buffer",
@@ -101,6 +103,7 @@ pybind_extension(
 py_library(
     name = "options",
     srcs = [
+        "apple_coreai_options.py",
         "cpu_kernel_mode.py",
         "cpu_options.py",
         "gpu_options.py",
@@ -117,6 +120,7 @@ py_library(
 py_library(
     name = "compiled_model",
     srcs = [
+        "apple_coreai_options.py",
         "compiled_model.py",
         "cpu_kernel_mode.py",
         "cpu_options.py",
@@ -136,7 +140,51 @@ py_library(
     ],
 )
 
+cc_library(
+    name = "apple_coreai_compilation_options",
+    srcs = ["apple_coreai_compilation_options.cc"],
+    hdrs = ["apple_coreai_compilation_options.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_macros",
+        "//litert/cc:litert_options",
+        "//litert/cc/options:litert_apple_coreai_options",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_test(
+    name = "apple_coreai_compilation_options_test",
+    srcs = ["apple_coreai_compilation_options_test.cc"],
+    deps = [
+        ":apple_coreai_compilation_options",
+        "//litert/c:litert_common",
+        "//litert/c:litert_opaque_options",
+        "//litert/c:litert_options",
+        "//litert/c/options:litert_apple_coreai_options",
+        "//litert/cc:litert_environment",
+        "//litert/cc:litert_options",
+        "//litert/test:matchers",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 # copybara:uncomment_begin(google-only)
+# py_test(
+#     name = "apple_coreai_options_test",
+#     srcs = ["apple_coreai_options_test.py"],
+#     data = ["//litert/test:testdata/add_simple.tflite"],
+#     deps = [
+#         ":_pywrap_litert_compiled_model_wrapper",
+#         ":compiled_model",
+#         ":options",
+#         "//pyglib:resources",
+#         "@absl_py//absl/testing:absltest",
+#     ],
+# )
+#
 # py_test(
 #     name = "compiled_model_unit_test",
 #     srcs = ["compiled_model_unit_test.py"],
