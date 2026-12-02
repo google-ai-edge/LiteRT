@@ -678,6 +678,22 @@ cc_test(
     ],
 )
 
+# How the QSA indexer's selection shares a row's keys among its threads: host
+# arithmetic the kernels and their launches share.
+cc_library(
+    name = "qsa_select_plan",
+    hdrs = ["qsa_select_plan.h"],
+)
+
+cc_test(
+    name = "qsa_select_plan_test",
+    srcs = ["qsa_select_plan_test.cc"],
+    deps = [
+        ":qsa_select_plan",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 # Qwen 4's sparse attention (QSA): the indexer and the sparse attention of
 # odml.qsa_indexer_update and odml.sparse_sdpa_transposed. Their own archive,
 # so the kernels above do not rebuild with them.
@@ -704,6 +720,7 @@ cuda_library(
     linkstatic = 1,
     tags = ["manual"],
     deps = [
+        ":qsa_select_plan",
         "@local_cuda//:cuda_runtime",
     ],
 )

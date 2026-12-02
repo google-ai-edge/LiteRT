@@ -23,6 +23,7 @@
 #include <cstdint>
 
 #include "litert/vendors/nvidia/trtllm/qsa_common.cuh"
+#include "litert/vendors/nvidia/trtllm/qsa_select_plan.h"
 
 namespace {
 
@@ -32,8 +33,14 @@ using litert::nvidia::qsa::CommitAsync;
 using litert::nvidia::qsa::CopyAsync16;
 using litert::nvidia::qsa::CopyAsync4;
 using litert::nvidia::qsa::kBlock;
+using litert::nvidia::qsa::kKeysPerThread;
+using litert::nvidia::qsa::kSelectThreads;
+using litert::nvidia::qsa::kStageKeys;
 using litert::nvidia::qsa::LoadAsFloat;
 using litert::nvidia::qsa::LoadEightAsFloat;
+using litert::nvidia::qsa::SelectListKeys;
+using litert::nvidia::qsa::SelectRun;
+using litert::nvidia::qsa::SelectThreads;
 using litert::nvidia::qsa::StoreFromFloat;
 using litert::nvidia::qsa::ToFloat;
 using litert::nvidia::qsa::WaitAsync;
@@ -1013,8 +1020,6 @@ __global__ void __launch_bounds__(kBlock) QsaRowsScoreKernel(
   }
 }
 
-constexpr int kSelectThreads = 1024;
-
 // Exclusive prefix sum over the CTA, in thread order; `total` gets the sum.
 // Int is int32_t or uint32_t (counts packed into the halves of a word).
 template <typename Int>
@@ -1159,10 +1164,6 @@ __global__ void __launch_bounds__(kSelectThreads) QsaSelectKernel(
   }
 }
 
-// The rows of up to this many blocks per thread (32 x 1024: a 128k context)
-// keep every score of the row in registers.
-constexpr int kKeysPerThread = 32;
-
 // Sums three counts (each at most 32768 over the CTA) over the CTA, for every
 // thread, behind one barrier; `sums` holds 128 ints (alternate calls use
 // alternate halves, so the barrier also separates a call's writes from the
@@ -1204,6 +1205,9 @@ __device__ __forceinline__ void BlockSumThreeAlternating(int32_t* a,
 // the row's best among those candidates (`list` of list_len per row, in
 // block order). A block a chunk leaves out cannot be among the row's best:
 // block_topk blocks of its chunk beat it.
+// A thread reads the first kKeys keys of its run (SelectRun), so a launch
+// gives a CTA at most kKeys keys per thread: the blocks of a row or a chunk,
+// or the candidates of a list (qsa_select_plan.h).
 template <int kKeys, bool kList>
 __global__ void __launch_bounds__(kSelectThreads) QsaSelectInRegistersKernel(
     LiteRtNvidiaQsaIndexerParams p, int32_t row0,
@@ -1236,9 +1240,7 @@ __global__ void __launch_bounds__(kSelectThreads) QsaSelectInRegistersKernel(
     count = list_len;
   }
   // Runs of a multiple of 4 blocks, so that a run starts 16-byte aligned.
-  const int32_t per =
-      ((count + 4 * static_cast<int32_t>(blockDim.x) - 1) /
-       (4 * static_cast<int32_t>(blockDim.x))) * 4;
+  const int32_t per = SelectRun(count, static_cast<int32_t>(blockDim.x));
   const int32_t first = static_cast<int32_t>(threadIdx.x) * per;
   const auto block_of = [&](int32_t i) {
     return kList ? candidates[i] : lo + i;
@@ -1837,30 +1839,19 @@ bool SelectsByRow(const LiteRtNvidiaQsaIndexerParams& p) {
          p.max_blocks <= kRowSelectKeys * kSelectThreads;
 }
 
-// Threads of the register selection: enough warps for runs of at most
-// `keys` blocks.
-int32_t SelectThreads(int32_t count, int32_t keys) {
-  const int32_t threads = (count + keys - 1) / keys;
-  return std::min(kSelectThreads, std::max(32, (threads + 31) / 32 * 32));
+// The first-stage chunks of a row that selects in two stages (0 for others),
+// their blocks, and the candidates they leave the second stage per row
+// (qsa_select_plan.h).
+int32_t SelectChunkBlocks(const LiteRtNvidiaQsaIndexerParams& p) {
+  return litert::nvidia::qsa::SelectChunkBlocks(p.max_blocks, p.block_topk);
 }
-
-// Rows of more blocks than this select in two stages, a chunk of this many
-// blocks per CTA first (QsaSelectInRegistersKernel): the counting passes then
-// run over a few keys per thread on many multiprocessors instead of 32 keys
-// per thread on one.
-constexpr int32_t kSelectChunk = 2048;
-constexpr int kStageKeys = 8;
 
 int32_t SelectChunks(const LiteRtNvidiaQsaIndexerParams& p) {
-  if (p.max_blocks <= 2 * kSelectChunk || 4 * p.block_topk > kSelectChunk) {
-    return 0;
-  }
-  return (p.max_blocks + kSelectChunk - 1) / kSelectChunk;
+  return litert::nvidia::qsa::SelectChunks(p.max_blocks, p.block_topk);
 }
 
-// The candidates the first stage leaves per row.
 int32_t SelectCandidates(const LiteRtNvidiaQsaIndexerParams& p) {
-  return SelectChunks(p) * p.block_topk;
+  return litert::nvidia::qsa::SelectCandidates(p.max_blocks, p.block_topk);
 }
 
 // Selects the rows [row0, row0 + rows) (their scores in `scores`, the row
@@ -1877,12 +1868,14 @@ void LaunchSelect(const LiteRtNvidiaQsaIndexerParams& p, int32_t row0,
   }
   const int32_t chunks = SelectChunks(p);
   if (chunks > 0) {
+    // A chunk's blocks at kStageKeys a thread, then every chunk's candidates
+    // in one CTA: the plan sizes the chunks so that it holds them all.
+    const int32_t chunk = SelectChunkBlocks(p);
     QsaSelectInRegistersKernel<kStageKeys, false>
-        <<<dim3(rows, chunks), SelectThreads(kSelectChunk, kStageKeys), 0,
-           stream>>>(p, row0, start_pos, bounds, kSelectChunk, nullptr, 0,
-                     scores, list);
+        <<<dim3(rows, chunks), SelectThreads(chunk, kStageKeys), 0, stream>>>(
+            p, row0, start_pos, bounds, chunk, nullptr, 0, scores, list);
     const int32_t candidates = SelectCandidates(p);
-    if (candidates <= kStageKeys * kSelectThreads) {
+    if (SelectListKeys(candidates) == kStageKeys) {
       QsaSelectInRegistersKernel<kStageKeys, true>
           <<<rows, SelectThreads(candidates, kStageKeys), 0, stream>>>(
               p, row0, start_pos, bounds, 0, list, candidates, scores, topk);
@@ -1896,6 +1889,8 @@ void LaunchSelect(const LiteRtNvidiaQsaIndexerParams& p, int32_t row0,
         <<<rows, SelectThreads(p.max_blocks, kKeysPerThread), 0, stream>>>(
             p, row0, start_pos, bounds, 0, nullptr, 0, scores, topk);
   } else {
+    // Rows longer than the registers of one CTA or the candidates of two
+    // stages hold: from the scores in memory.
     QsaSelectKernel<<<rows, kSelectThreads, 0, stream>>>(
         p, row0, start_pos, bounds, scores, topk);
   }
