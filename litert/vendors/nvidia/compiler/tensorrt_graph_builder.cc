@@ -5740,12 +5740,53 @@ class TensorRtGraphBuilder {
       std::string name = TensorName("output", output, i);
       if (transposed_caches_.count(output.Get()) != 0) {
         name += kTransposedValueCacheSuffix;
+      } else if (const int state = InPlaceStateInputOf(subgraph, output, out);
+                 state >= 0) {
+        name = InPlaceStateOutputName(name, state);
       }
       out->setName(KeepName(name));
       network_->markOutput(*out);
       output_names_.push_back(name);
     }
     return {};
+  }
+
+  // A state that a plugin updates in place: the plugin reads the subgraph
+  // input `state` as the network input itself (`read`) and writes the updated
+  // state `updated` as its output `written`, over the state when the runtime
+  // binds both to one buffer. Noted only where that holds whatever TensorRT
+  // schedules around the plugin: no other op reads the input. MarkOutputs
+  // names such an output for dispatch (cache_layout.h, kInPlaceStateSuffix),
+  // which then leaves it in the input's buffer instead of giving it a buffer
+  // of its own.
+  void NoteInPlaceState(const Tensor& state, const nvinfer1::ITensor* read,
+                        const Tensor& updated, nvinfer1::ITensor* written) {
+    const auto raw = raw_input_map_.find(state.Get());
+    if (!state.IsSubgraphInput() || state.Uses().size() != 1 ||
+        raw == raw_input_map_.end() || raw->second == nullptr ||
+        raw->second != read || written == nullptr) {
+      return;
+    }
+    in_place_states_[updated.Get()] = {state.Get(), written};
+  }
+
+  // The index among the subgraph's inputs of the state that `output`, which
+  // leaves the network as the tensor `out`, is a plugin's in-place update of
+  // (NoteInPlaceState). -1 without one, or when the network's output is a
+  // conversion of what the plugin wrote.
+  int InPlaceStateInputOf(const Subgraph& subgraph, const Tensor& output,
+                          const nvinfer1::ITensor* out) {
+    const auto state = in_place_states_.find(output.Get());
+    if (state == in_place_states_.end() || state->second.written != out) {
+      return -1;
+    }
+    const auto inputs = subgraph.Inputs();
+    for (int i = 0; i < inputs.size(); ++i) {
+      if (inputs[i].Get() == state->second.input) {
+        return i;
+      }
+    }
+    return -1;
   }
 
   Expected<nvinfer1::Weights> MakeWeights(const Tensor& tensor) {
@@ -11911,6 +11952,9 @@ class TensorRtGraphBuilder {
       owned_plugins_.push_back(std::move(plugin));
       LITERT_RETURN_IF_ERROR(
           SetQuantizedScatterOutput(op.Outputs()[i], layer->getOutput(0)));
+      // A cache that only this write reads is written where it is.
+      NoteInPlaceState(op.Inputs()[3 + i], writes[i].cache, op.Outputs()[i],
+                       layer->getOutput(0));
     }
     return true;
   }
@@ -13477,8 +13521,11 @@ class TensorRtGraphBuilder {
   }
 
   // A plugin's (activation, FP32 state') outputs: the state leaves the
-  // network in FP32 through raw_output_map_, unrounded.
-  Expected<void> SetStatefulPluginOutputs(const Op& op,
+  // network in FP32 through raw_output_map_, unrounded. The plugin read the
+  // state `state` as `state_input` and updates it in place
+  // (NoteInPlaceState).
+  Expected<void> SetStatefulPluginOutputs(const Op& op, const Tensor& state,
+                                          const nvinfer1::ITensor* state_input,
                                           nvinfer1::IPluginV3Layer* layer,
                                           const std::string& name) {
     for (int o = 0; o < 2; ++o) {
@@ -13486,6 +13533,7 @@ class TensorRtGraphBuilder {
           KeepName(UniqueName(name + "_" + std::to_string(o))));
     }
     raw_output_map_[op.Outputs()[1].Get()] = layer->getOutput(1);
+    NoteInPlaceState(state, state_input, op.Outputs()[1], layer->getOutput(1));
     LITERT_RETURN_IF_ERROR(
         SetOutputTensor(op.Outputs()[0], layer->getOutput(0)));
     return SetOutputTensor(op.Outputs()[1], layer->getOutput(1));
@@ -14023,6 +14071,10 @@ class TensorRtGraphBuilder {
                             ReshapeTensor(layer->getOutput(0), out_dims));
     raw_output_map_[block.conv_state_out->Get()] = layer->getOutput(1);
     raw_output_map_[block.state_out->Get()] = layer->getOutput(2);
+    NoteInPlaceState(*block.conv_state, conv_state, *block.conv_state_out,
+                     layer->getOutput(1));
+    NoteInPlaceState(*block.state, state, *block.state_out,
+                     layer->getOutput(2));
     LITERT_RETURN_IF_ERROR(
         SetOutputTensor(*block.conv_state_out, layer->getOutput(1)));
     LITERT_RETURN_IF_ERROR(
@@ -15095,6 +15147,8 @@ class TensorRtGraphBuilder {
     }
     owned_plugins_.push_back(std::move(plugin));
     raw_output_map_[block.state_out->Get()] = layer->getOutput(1);
+    NoteInPlaceState(*block.state, state, *block.state_out,
+                     layer->getOutput(1));
     LITERT_RETURN_IF_ERROR(
         SetOutputTensor(*block.state_out, layer->getOutput(1)));
     LITERT_ASSIGN_OR_RETURN(auto out_type, block.output->RankedTensorType());
@@ -15149,7 +15203,7 @@ class TensorRtGraphBuilder {
         "cuda_gated_delta_" + std::to_string(op.Inputs()[5].TensorIndex());
     layer->setName(KeepName(UniqueName(name)));
     owned_plugins_.push_back(std::move(plugin));
-    return SetStatefulPluginOutputs(op, layer, name);
+    return SetStatefulPluginOutputs(op, op.Inputs()[5], state, layer, name);
   }
 
   // odml.swiglu(x) = act(x[.., :N]) * x[.., N:] where its fully connected
@@ -15261,7 +15315,7 @@ class TensorRtGraphBuilder {
                  p.tokens, p.channels, p.taps, p.silu != 0 ? ", SiLU" : "",
                  parsed->has_valid_len ? ", valid length" : "");
     }
-    return SetStatefulPluginOutputs(op, layer, name);
+    return SetStatefulPluginOutputs(op, op.Inputs()[1], state, layer, name);
   }
 
   // odml.gated_delta_block as the LiteRtNvidiaGatedDeltaBlock plugin
@@ -15345,7 +15399,7 @@ class TensorRtGraphBuilder {
                p.tokens, p.value_heads, p.value_dim, p.key_heads, p.key_dim,
                p.sigmoid_gate != 0 ? "sigmoid" : "silu",
                parsed->has_mask ? ", masked" : "");
-    return SetStatefulPluginOutputs(op, layer, name);
+    return SetStatefulPluginOutputs(op, in[5], state, layer, name);
   }
 
   // The moe custom op as the CUDA mixture-of-experts plugin. The experts'
@@ -17682,9 +17736,12 @@ class TensorRtGraphBuilder {
                "NVIDIA TensorRT-RTX QSA indexer: %d rows, %d heads of %d, %d "
                "blocks, top %d",
                p.rows, p.index_heads, p.index_dim, p.max_blocks, p.block_topk);
-    // The states leave the network in the model's type, unrounded.
+    // The states leave the network in the model's type, unrounded, and the
+    // plugin updates them in place.
     for (int o = 1; o < 3; ++o) {
       raw_output_map_[op.Outputs()[o].Get()] = layer->getOutput(o);
+      NoteInPlaceState(in[1 + o], states[o - 1], op.Outputs()[o],
+                       layer->getOutput(o));
     }
     for (int o = 0; o < 3; ++o) {
       LITERT_RETURN_IF_ERROR(
@@ -18067,6 +18124,14 @@ class TensorRtGraphBuilder {
   // Produced tensors that already carry the boundary format (e.g. int8 cache
   // scatter results); MarkOutputs prefers these over the FP16 view.
   std::unordered_map<LiteRtTensor, nvinfer1::ITensor*> raw_output_map_;
+  // The states that a plugin updates in place (NoteInPlaceState), by the
+  // LiteRT tensor of the updated state: the state it reads and the plugin
+  // output that holds the update.
+  struct InPlaceState {
+    LiteRtTensor input = nullptr;
+    nvinfer1::ITensor* written = nullptr;
+  };
+  std::unordered_map<LiteRtTensor, InPlaceState> in_place_states_;
   // The INT4 caches the engine declares as their INT8 bytes
   // (FindPackedInt4Caches); true for a value cache.
   std::unordered_map<LiteRtTensor, bool> packed_int4_caches_;

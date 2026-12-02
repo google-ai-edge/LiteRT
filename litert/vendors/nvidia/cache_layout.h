@@ -48,6 +48,7 @@ typedef struct {
 
 #ifdef __cplusplus
 #include <limits>
+#include <string>
 #include <string_view>
 
 namespace litert::nvidia {
@@ -64,6 +65,45 @@ inline bool IsTransposedValueCacheTensor(std::string_view name) {
   constexpr std::string_view suffix = kTransposedValueCacheSuffix;
   return name.size() >= suffix.size() &&
          name.substr(name.size() - suffix.size()) == suffix;
+}
+
+// An engine output that one of the engine's plugins writes over one of the
+// engine's inputs when the runtime binds both to one buffer: a recurrent
+// state, a quantized cache. Its name ends in this suffix and the index of
+// that input among the engine's inputs. The compiler vouches that the input
+// has no other reader in the engine and that the plugin takes both tensors as
+// they are bound. TensorRT knows nothing of it (the output is no engine
+// alias), so dispatch gives an unmarked output that shares an input's memory
+// a buffer of its own and copies it back after every step. Like the suffix
+// above, the mark travels in the names that every bytecode format persists.
+inline constexpr char kInPlaceStateSuffix[] = "__litert_in_place_of_";
+
+// The name of such an output of the engine: `name` and the mark.
+inline std::string InPlaceStateOutputName(std::string_view name, int input) {
+  return std::string(name) + kInPlaceStateSuffix + std::to_string(input);
+}
+
+// The engine input that a name marks its output as written in place of, or
+// -1 for a name without the mark.
+inline int InPlaceStateInput(std::string_view name) {
+  constexpr std::string_view suffix = kInPlaceStateSuffix;
+  const size_t at = name.rfind(suffix);
+  if (at == std::string_view::npos) {
+    return -1;
+  }
+  const std::string_view digits = name.substr(at + suffix.size());
+  if (digits.empty() || digits.size() > 6 ||
+      (digits.size() > 1 && digits[0] == '0')) {
+    return -1;
+  }
+  int input = 0;
+  for (const char digit : digits) {
+    if (digit < '0' || digit > '9') {
+      return -1;
+    }
+    input = input * 10 + (digit - '0');
+  }
+  return input;
 }
 
 // Strides are in elements and refer to the model's logical [1,H,D,S] shape.

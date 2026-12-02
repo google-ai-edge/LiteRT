@@ -20,7 +20,7 @@
 // references of trtllm/qsa_reference.h: decode steps across block boundaries, a
 // verify step, right-padded prefill chunks, and state outputs in buffers of
 // their own; and the same block over INT8 KV caches, which a plugin writes
-// the steps' rows into and the attention reads as they are.
+// the steps' rows into, in place too, and the attention reads as they are.
 
 #include <algorithm>
 #include <cmath>
@@ -41,6 +41,7 @@
 #include "litert/cc/litert_buffer_ref.h"
 #include "litert/compiler/cc/litert_model.h"
 #include "litert/core/model/model.h"
+#include "litert/vendors/nvidia/cache_layout.h"
 #include "litert/vendors/nvidia/compiler/quant_attention_test_graph.h"
 #include "litert/vendors/nvidia/compiler/tensorrt_graph_builder.h"
 #include "litert/vendors/nvidia/tensorrt_logger.h"
@@ -245,7 +246,8 @@ struct BlockGraph {
 };
 
 // The engine of a block graph with a device buffer per input and output; the
-// state outputs share their inputs' buffers when `in_place`.
+// outputs of the states that plugins update (the indexer's ring and pool,
+// INT8 caches) share their inputs' buffers when `in_place`.
 class Session {
  public:
   void Build(BlockGraph* block, int tokens, bool in_place) {
@@ -304,9 +306,10 @@ class Session {
           context_->setTensorAddress(input_names_[i].c_str(), inputs_[i]));
     }
     // The float KV caches always share their buffers (the engine aliases
-    // them); INT8 ones, which a plugin writes, have outputs of their own. The
-    // indexer's state shares its buffers when `in_place`.
-    if (!block->int8_caches) {
+    // them). INT8 ones, which a plugin writes, and the indexer's state share
+    // theirs when `in_place`, as the runtime binds the outputs that the
+    // builder marks as updated in place (CheckLowered).
+    if (!block->int8_caches || in_place) {
       outputs_[4] = inputs_[10];
       outputs_[5] = inputs_[11];
     }
@@ -355,6 +358,7 @@ class Session {
   }
   const nvinfer1::ICudaEngine& engine() const { return *engine_; }
   const std::vector<std::string>& input_names() const { return input_names_; }
+  const std::vector<std::string>& output_names() const { return output_names_; }
 
  private:
   int tokens_ = 0;
@@ -583,6 +587,23 @@ void CheckLowered(const Session& session, bool int8_caches = false) {
     EXPECT_TRUE(session.LayersMention("int8_cache_write"));
   }
   EXPECT_FALSE(session.LayersMention("TopK"));
+  // The outputs that a plugin writes over an input name that input for the
+  // runtime: the ring and the pool (inputs 2 and 3), and INT8 caches (inputs
+  // 10 and 11), which the engine does not alias. Float caches are the
+  // engine's own aliases and carry no mark, nor do the block's results.
+  const auto& outputs = session.output_names();
+  ASSERT_EQ(outputs.size(), 6u);
+  const int marks[6] = {
+      -1, -1, 2, 3, int8_caches ? 10 : -1, int8_caches ? 11 : -1};
+  for (int i = 0; i < 6; ++i) {
+    EXPECT_EQ(litert::nvidia::InPlaceStateInput(outputs[i]), marks[i])
+        << outputs[i];
+    if (marks[i] >= 0) {
+      EXPECT_EQ(session.engine().getAliasedInputTensor(outputs[i].c_str()),
+                nullptr)
+          << outputs[i];
+    }
+  }
 }
 
 TEST(QsaGraphTest, DecodeStepsAcrossBlockBoundaries) {
@@ -626,8 +647,9 @@ TEST(QsaGraphTest, RightPaddedPrefillChunks) {
 
 // The block over INT8 KV caches, as a model that quantizes them holds it:
 // the cache write plugin puts the step's rows into the caches and the
-// attention reads the updated caches as they are, in the engine's own
-// output buffers (no engine aliases a cache a plugin writes).
+// attention reads the updated caches as they are. No engine aliases a cache
+// a plugin writes: the runtime binds each cache's output to its input's
+// buffer, and the plugin writes the rows there.
 TEST(QsaGraphTest, Int8CachesDecodeStepsAcrossBlockBoundaries) {
   BlockGraph block(/*tokens=*/1, /*int8=*/true);
   Session session;
@@ -640,14 +662,19 @@ TEST(QsaGraphTest, Int8CachesDecodeStepsAcrossBlockBoundaries) {
   }
 }
 
-TEST(QsaGraphTest, Int8CachesVerifyStep) {
+// A verify step, with the states in place and in output buffers of their
+// own (the plugin then copies a cache before it writes the rows).
+TEST(QsaGraphTest, Int8CachesVerifyStepAndStateInBuffersOfItsOwn) {
   BlockGraph block(/*tokens=*/4, /*int8=*/true);
-  Session session;
-  ASSERT_NO_FATAL_FAILURE(session.Build(&block, 4, /*in_place=*/true));
-  CheckLowered(session, /*int8_caches=*/true);
-  State state = RandomState(12);
-  ASSERT_NO_FATAL_FAILURE(Step(session, block, state, 4, 61, 4, 13));
-  ASSERT_NO_FATAL_FAILURE(Step(session, block, state, 4, 65, 4, 14));
+  for (bool in_place : {true, false}) {
+    SCOPED_TRACE(in_place ? "in place" : "buffers of its own");
+    Session session;
+    ASSERT_NO_FATAL_FAILURE(session.Build(&block, 4, in_place));
+    CheckLowered(session, /*int8_caches=*/true);
+    State state = RandomState(12);
+    ASSERT_NO_FATAL_FAILURE(Step(session, block, state, 4, 61, 4, 13));
+    ASSERT_NO_FATAL_FAILURE(Step(session, block, state, 4, 65, 4, 14));
+  }
 }
 
 TEST(QsaGraphTest, Int8CachesRightPaddedPrefillChunks) {

@@ -1,0 +1,124 @@
+// Copyright 2026 Google LLC.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "litert/vendors/nvidia/dispatch/in_place_state.h"
+
+#include <cstddef>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <gtest/gtest.h>
+#include "litert/vendors/nvidia/cache_layout.h"
+
+namespace litert::nvidia {
+namespace {
+
+using Ranges = std::vector<std::pair<void*, size_t>>;
+
+// The compiler's mark: the engine's name of an output and the input it is
+// written in place of.
+TEST(InPlaceStateNameTest, MarkNamesTheInput) {
+  const std::string name = InPlaceStateOutputName("output_7_tensor_123", 41);
+  EXPECT_EQ(name, "output_7_tensor_123__litert_in_place_of_41");
+  EXPECT_EQ(InPlaceStateInput(name), 41);
+  EXPECT_EQ(InPlaceStateInput(InPlaceStateOutputName("output_0_tensor_5", 0)),
+            0);
+  EXPECT_EQ(InPlaceStateInput(InPlaceStateOutputName("o", 999999)), 999999);
+  // The mark is no layout suffix, and a layout suffix no mark.
+  EXPECT_FALSE(IsTransposedValueCacheTensor(name));
+  EXPECT_EQ(InPlaceStateInput(std::string("output_1_tensor_9") +
+                              kTransposedValueCacheSuffix),
+            -1);
+}
+
+TEST(InPlaceStateNameTest, OtherNamesHaveNoMark) {
+  EXPECT_EQ(InPlaceStateInput(""), -1);
+  EXPECT_EQ(InPlaceStateInput("output_7_tensor_123"), -1);
+  EXPECT_EQ(InPlaceStateInput("output_7_tensor_123_41"), -1);
+  // The mark ends the name, as an index in decimal.
+  EXPECT_EQ(InPlaceStateInput("output_7__litert_in_place_of_"), -1);
+  EXPECT_EQ(InPlaceStateInput("output_7__litert_in_place_of_4x"), -1);
+  EXPECT_EQ(InPlaceStateInput("output_7__litert_in_place_of_-4"), -1);
+  EXPECT_EQ(InPlaceStateInput("output_7__litert_in_place_of_04"), -1);
+  EXPECT_EQ(InPlaceStateInput("output_7__litert_in_place_of_4_slot1"), -1);
+  EXPECT_EQ(InPlaceStateInput("output_7__litert_in_place_of_1234567"), -1);
+  // The last mark of a name counts.
+  EXPECT_EQ(InPlaceStateInput("o__litert_in_place_of_3__litert_in_place_of_12"),
+            12);
+}
+
+// Three inputs in one allocation: [0, 64), [64, 192) and [256, 512).
+class BoundInPlaceTest : public testing::Test {
+ protected:
+  char memory_[1024] = {};
+  Ranges inputs_ = {{memory_, 64}, {memory_ + 64, 128}, {memory_ + 256, 256}};
+};
+
+TEST_F(BoundInPlaceTest, TheMarkedInputsWholeBuffer) {
+  EXPECT_TRUE(BoundInPlaceOfInput(inputs_, 0, memory_, 64));
+  EXPECT_TRUE(BoundInPlaceOfInput(inputs_, 1, memory_ + 64, 128));
+  EXPECT_TRUE(BoundInPlaceOfInput(inputs_, 2, memory_ + 256, 256));
+}
+
+TEST_F(BoundInPlaceTest, NotWithoutAMark) {
+  EXPECT_FALSE(BoundInPlaceOfInput(inputs_, -1, memory_, 64));
+  EXPECT_FALSE(BoundInPlaceOfInput(inputs_, 3, memory_, 64));
+  EXPECT_FALSE(BoundInPlaceOfInput({}, 0, memory_, 64));
+}
+
+TEST_F(BoundInPlaceTest, NotInAnotherInputsBuffer) {
+  // The buffer of input 0, for an output marked as an update of input 1.
+  EXPECT_FALSE(BoundInPlaceOfInput(inputs_, 1, memory_, 64));
+  // A buffer of its own.
+  EXPECT_FALSE(BoundInPlaceOfInput(inputs_, 1, memory_ + 600, 128));
+  EXPECT_FALSE(BoundInPlaceOfInput(inputs_, 1, nullptr, 128));
+}
+
+TEST_F(BoundInPlaceTest, NotPartOfTheBufferOrMoreThanIt) {
+  EXPECT_FALSE(BoundInPlaceOfInput(inputs_, 2, memory_ + 256, 128));
+  EXPECT_FALSE(BoundInPlaceOfInput(inputs_, 2, memory_ + 256, 257));
+  EXPECT_FALSE(BoundInPlaceOfInput(inputs_, 2, memory_ + 260, 252));
+  EXPECT_FALSE(BoundInPlaceOfInput(inputs_, 2, memory_ + 256, 0));
+}
+
+TEST_F(BoundInPlaceTest, NotWhereAnotherInputSharesTheBuffer) {
+  // The same buffer as a second input.
+  Ranges twice = inputs_;
+  twice.push_back(inputs_[1]);
+  EXPECT_FALSE(BoundInPlaceOfInput(twice, 1, memory_ + 64, 128));
+  EXPECT_FALSE(BoundInPlaceOfInput(twice, 3, memory_ + 64, 128));
+  EXPECT_TRUE(BoundInPlaceOfInput(twice, 0, memory_, 64));
+  // An input inside the buffer, one that reaches into it, one that holds it.
+  for (const std::pair<void*, size_t> other :
+       {std::pair<void*, size_t>{memory_ + 300, 8},
+        std::pair<void*, size_t>{memory_ + 200, 57},
+        std::pair<void*, size_t>{memory_ + 511, 100},
+        std::pair<void*, size_t>{memory_ + 192, 512}}) {
+    Ranges overlapped = inputs_;
+    overlapped.push_back(other);
+    EXPECT_FALSE(BoundInPlaceOfInput(overlapped, 2, memory_ + 256, 256));
+  }
+  // Inputs that end where it starts or start where it ends share nothing,
+  // nor does an input without memory.
+  Ranges adjacent = inputs_;
+  adjacent.push_back({memory_ + 192, 64});
+  adjacent.push_back({memory_ + 512, 16});
+  adjacent.push_back({nullptr, 0});
+  adjacent.push_back({memory_ + 300, 0});
+  EXPECT_TRUE(BoundInPlaceOfInput(adjacent, 2, memory_ + 256, 256));
+}
+
+}  // namespace
+}  // namespace litert::nvidia

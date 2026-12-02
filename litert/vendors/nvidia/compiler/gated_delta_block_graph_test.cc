@@ -40,6 +40,7 @@
 #include "litert/cc/litert_buffer_ref.h"
 #include "litert/compiler/cc/litert_model.h"
 #include "litert/core/model/model.h"
+#include "litert/vendors/nvidia/cache_layout.h"
 #include "litert/vendors/nvidia/compiler/quant_attention_test_graph.h"
 #include "litert/vendors/nvidia/compiler/tensorrt_graph_builder.h"
 #include "litert/vendors/nvidia/tensorrt_logger.h"
@@ -312,6 +313,7 @@ class Session {
   bool LayersMention(const std::string& text) const {
     return layers_.find(text) != std::string::npos;
   }
+  const std::vector<std::string>& output_names() const { return output_names_; }
 
  private:
   // The bytes of a boundary tensor, 0 for one that does not have four bytes
@@ -466,6 +468,16 @@ void Step(Session& session, MixerGraph& mixer, State& state, int tokens,
 void CheckLowered(const Session& session) {
   EXPECT_TRUE(session.LayersMention("cuda_short_conv"));
   EXPECT_TRUE(session.LayersMention("cuda_gated_delta_block"));
+  // The states name the inputs that the plugins write them over, for the
+  // runtime: the convolution's state (input 2), the recurrent state (3) and
+  // the delay stage's (5). The rows carry no mark.
+  const auto& outputs = session.output_names();
+  ASSERT_EQ(outputs.size(), 6u);
+  const int marks[6] = {-1, -1, 2, 3, -1, 5};
+  for (int i = 0; i < 6; ++i) {
+    EXPECT_EQ(litert::nvidia::InPlaceStateInput(outputs[i]), marks[i])
+        << outputs[i];
+  }
 }
 
 TEST(GatedDeltaBlockGraphTest, DecodeSteps) {

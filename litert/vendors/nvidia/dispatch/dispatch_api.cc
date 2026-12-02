@@ -92,6 +92,7 @@
 #include "litert/vendors/nvidia/dispatch/dispatch_profiler.h"
 #include "litert/vendors/nvidia/dispatch/greedy_sampler_c_api.h"
 #include "litert/vendors/nvidia/dispatch/greedy_sampler_kernel.h"
+#include "litert/vendors/nvidia/dispatch/in_place_state.h"
 #include "litert/vendors/nvidia/dispatch/runtime_cache.h"
 #include "litert/vendors/nvidia/dispatch/step_feed_kernel.h"
 #include "litert/vendors/nvidia/dispatch/step_sample_kernel.h"
@@ -5347,9 +5348,18 @@ class LiteRtDispatchInvocationContextT {
 
   // Outputs of in-place KV cache updates alias a network input; the engine
   // requires both to be bound to the same device address.
+  //
+  // Other outputs are states that a plugin of the engine writes over one of
+  // its inputs when both are bound to one buffer, which the compiler marks in
+  // their names (cache_layout.h, InPlaceStateInput): TensorRT knows no alias
+  // for them. Bound to that input's buffer they are left there
+  // (StageOutputSharedWithInput).
   Expected<void> RecordAliasedOutputs() {
     aliased_input_of_output_.assign(bytecode_.output_names.size(), -1);
+    in_place_input_of_output_.assign(bytecode_.output_names.size(), -1);
+    bound_in_place_.assign(bytecode_.output_names.size(), false);
     size_t aliased = 0;
+    size_t in_place = 0;
     for (size_t i = 0; i < bytecode_.output_names.size(); ++i) {
       if (bytecode_.output_names[i].empty()) {
         continue;
@@ -5357,6 +5367,13 @@ class LiteRtDispatchInvocationContextT {
       const char* input_name =
           engine_->getAliasedInputTensor(bytecode_.output_names[i].c_str());
       if (input_name == nullptr) {
+        const int input =
+            litert::nvidia::InPlaceStateInput(bytecode_.output_names[i]);
+        if (InPlaceStatesEnabled() && input >= 0 &&
+            static_cast<size_t>(input) < bytecode_.input_names.size()) {
+          in_place_input_of_output_[i] = input;
+          ++in_place;
+        }
         continue;
       }
       const auto it = std::find(bytecode_.input_names.begin(),
@@ -5375,7 +5392,26 @@ class LiteRtDispatchInvocationContextT {
                  "their input buffers",
                  bytecode_.function_name.c_str(), aliased);
     }
+    if (in_place > 0) {
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA dispatch %s: %zu outputs are states that a plugin "
+                 "updates in place of an input",
+                 bytecode_.function_name.c_str(), in_place);
+    }
     return {};
+  }
+
+  // LITERT_NVIDIA_DISPATCH_IN_PLACE_STATES=0 gives the states that the
+  // compiler marked as updated in place (RecordAliasedOutputs) buffers of
+  // their own again, copied back after each step: for telling an in-place
+  // update apart from what else a step does.
+  static bool InPlaceStatesEnabled() {
+    static const bool enabled = [] {
+      const char* value = std::getenv("LITERT_NVIDIA_DISPATCH_IN_PLACE_STATES");
+      return value == nullptr || value[0] == '\0' ||
+             std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
   }
 
   // The step as one slot of a batched decode step (DecodeSlotGroup), when
@@ -6422,15 +6458,17 @@ class LiteRtDispatchInvocationContextT {
     if (!PrefetchOutputsEnabled()) return {};
     constexpr size_t kMaxPrefetchBytes = 8u << 20;
     for (size_t i = 0; i < output_handles_.size(); ++i) {
-      // Never prefetch state outputs (in-place aliased KV caches and outputs
-      // staged because they share an input's memory): a one-time host read
-      // such as SaveContext gives them a pinned host cache, and prefetching
-      // would copy every small ring or recurrent state back to the host on
-      // every decode and verify step.
+      // Never prefetch state outputs (in-place aliased KV caches, outputs
+      // staged because they share an input's memory, and states a plugin
+      // updates in the input's buffer): a one-time host read such as
+      // SaveContext gives them a pinned host cache, and prefetching would
+      // copy every small ring or recurrent state back to the host on every
+      // decode and verify step.
       if ((i < aliased_input_of_output_.size() &&
            aliased_input_of_output_[i] >= 0) ||
           (i < staged_outputs_.size() &&
-           staged_outputs_[i].target != nullptr)) {
+           staged_outputs_[i].target != nullptr) ||
+          (i < bound_in_place_.size() && bound_in_place_[i])) {
         continue;
       }
       const auto handle = output_handles_[i];
@@ -7853,6 +7891,11 @@ class LiteRtDispatchInvocationContextT {
   // transposed while reading the old ones, and read a few new values: up to
   // 2% off at the next layers). Such an output goes to a buffer of its own,
   // copied into LiteRT's buffer after the engine (CopyBackStagedOutputs).
+  // Not a state that the compiler marked as a plugin's update of the very
+  // input whose buffer it is bound to (RecordAliasedOutputs): the input has
+  // no other reader, and the plugin writes only what the step changes, where
+  // a buffer of its own costs the state's size in memory and two copies of
+  // it per step (a cache of a long context is hundreds of megabytes).
   // Returns the address to bind the output to.
   Expected<void*> StageOutputSharedWithInput(int index, void* device_ptr,
                                              size_t size) {
@@ -7861,6 +7904,7 @@ class LiteRtDispatchInvocationContextT {
     }
     StagedOutput& staged = staged_outputs_[index];
     staged.target = nullptr;
+    bound_in_place_[index] = false;
     const auto* begin = static_cast<const char*>(device_ptr);
     bool shared = false;
     for (const auto& [input_ptr, input_size] : input_ranges_) {
@@ -7872,6 +7916,21 @@ class LiteRtDispatchInvocationContextT {
       }
     }
     if (!shared || size == 0) {
+      return device_ptr;
+    }
+    if (litert::nvidia::BoundInPlaceOfInput(input_ranges_,
+                                            in_place_input_of_output_[index],
+                                            device_ptr, size)) {
+      bound_in_place_[index] = true;
+      if (!staged.in_place_logged) {
+        staged.in_place_logged = true;
+        LITERT_LOG(LITERT_INFO,
+                   "NVIDIA dispatch %s: output %s is updated in place of "
+                   "input %d (%zu bytes that are not copied)",
+                   bytecode_.function_name.c_str(),
+                   bytecode_.output_names[index].c_str(),
+                   in_place_input_of_output_[index], size);
+      }
       return device_ptr;
     }
     if (staged.capacity < size) {
@@ -9097,9 +9156,16 @@ class LiteRtDispatchInvocationContextT {
     size_t capacity = 0;
     void* target = nullptr;
     size_t bytes = 0;
+    // Bound in place of its input instead, and said so once.
+    bool in_place_logged = false;
   };
   std::vector<StagedOutput> staged_outputs_;
   std::vector<int> aliased_input_of_output_;
+  // The input that each output is a plugin's in-place update of, by the
+  // compiler's mark (-1: none), and whether this step bound the output to
+  // that input's buffer (RecordAliasedOutputs, StageOutputSharedWithInput).
+  std::vector<int> in_place_input_of_output_;
+  std::vector<bool> bound_in_place_;
   void* head_weights_ = nullptr;
   void* head_scales_ = nullptr;
   void* head_input_bf16_ = nullptr;
