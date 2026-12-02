@@ -16,6 +16,7 @@
 
 #include <cstring>
 #include <memory>
+#include <optional>
 
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "litert/c/litert_any.h"
@@ -23,12 +24,20 @@
 #include "litert/c/litert_environment_options.h"
 #include "litert/cc/litert_expected.h"
 
-litert::Expected<LiteRtAny> LiteRtEnvironmentOptionsT::GetOption(
+std::optional<LiteRtAny> LiteRtEnvironmentOptionsT::FindOption(
     LiteRtEnvOptionTag tag) const {
   if (auto it = options_.find(tag); it != options_.end()) {
     return it->second;
   }
-  return litert::Error(
+  return std::nullopt;
+}
+
+litert::Expected<LiteRtAny> LiteRtEnvironmentOptionsT::GetOption(
+    LiteRtEnvOptionTag tag) const {
+  if (std::optional<LiteRtAny> option = FindOption(tag); option.has_value()) {
+    return *option;
+  }
+  return litert::Error::FromExistingMessage(
       kLiteRtStatusErrorNotFound,
       absl::StrCat("Option ", tag, " was not set for this environment."));
 }

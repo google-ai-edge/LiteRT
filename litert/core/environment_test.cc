@@ -20,8 +20,12 @@
 
 #include <gtest/gtest.h>
 #include "litert/c/litert_any.h"
+#include "litert/c/litert_common.h"
 #include "litert/c/litert_environment.h"
+#include "litert/c/litert_environment_options.h"
 #include "litert/cc/litert_any.h"
+#include "litert/cc/litert_common.h"
+#include "litert/cc/litert_expected.h"
 #include "litert/test/matchers.h"
 
 namespace litert::internal {
@@ -67,6 +71,21 @@ TEST(LiteRtEnvironmentT, CheckStringCopy) {
   ASSERT_TRUE(option.has_value());
   ASSERT_EQ(option->type, kLiteRtAnyTypeString);
   ASSERT_STREQ(option->str_value, "sample path");
+}
+
+TEST(LiteRtEnvironmentT, GetUnsetOptionDoesNotTouchLastError) {
+  LITERT_ASSERT_OK_AND_ASSIGN(LiteRtEnvironmentT::Ptr env,
+                              LiteRtEnvironmentT::CreateWithOptions({}));
+
+  litert::internal::expected_detail::SaveLastError(kLiteRtStatusErrorNotFound,
+                                                   "existing error");
+  EXPECT_FALSE(
+      env->GetOption(kLiteRtEnvOptionTagCompilerPluginLibraryDir).has_value());
+  // `Error(status)` consumes the thread-local `last_error` via
+  // `RestoreMessage()`, so a matching `Message()` proves `GetOption()` left
+  // `last_error` untouched.
+  EXPECT_EQ(litert::Error(litert::Status::kErrorNotFound).Message(),
+            "existing error");
 }
 
 }  // namespace

@@ -16,6 +16,7 @@
 #define ODML_LITERT_LITERT_CORE_ENVIRONMENT_OPTIONS_H_
 
 #include <memory>
+#include <optional>
 #include <unordered_map>
 
 #include "litert/c/litert_any.h"
@@ -25,6 +26,9 @@
 class LiteRtEnvironmentOptionsT {
  public:
   LiteRtEnvironmentOptionsT() = default;
+
+  // Returns the option value if `tag` is set, or `std::nullopt` otherwise.
+  std::optional<LiteRtAny> FindOption(LiteRtEnvOptionTag tag) const;
 
   litert::Expected<LiteRtAny> GetOption(LiteRtEnvOptionTag tag) const;
   litert::Expected<void> SetOption(LiteRtEnvOption option,

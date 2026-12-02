@@ -203,6 +203,8 @@ cc_test(
         ":litert_common",
         ":litert_environment",
         ":litert_environment_options",
+        "//litert/cc:litert_common",
+        "//litert/cc:litert_expected",
         "//litert/core:environment_options",
         "//litert/test:matchers",
         "@com_google_googletest//:gtest_main",

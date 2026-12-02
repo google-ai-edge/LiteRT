@@ -45,9 +45,7 @@ class LiteRtEnvironmentT {
   ~LiteRtEnvironmentT();
 
   std::optional<LiteRtAny> GetOption(LiteRtEnvOptionTag tag) const {
-    auto opt = options_.GetOption(tag);
-    return opt.HasValue() ? std::optional<LiteRtAny>(opt.Value())
-                          : std::nullopt;
+    return options_.FindOption(tag);
   }
 
   LiteRtEnvironmentOptionsT& GetOptions() { return options_; }

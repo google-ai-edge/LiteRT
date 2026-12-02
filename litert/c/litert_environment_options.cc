@@ -14,6 +14,8 @@
 
 #include "litert/c/litert_environment_options.h"
 
+#include <optional>
+
 #include "litert/c/litert_any.h"
 #include "litert/c/litert_common.h"
 #include "litert/cc/litert_macros.h"
@@ -30,8 +32,12 @@ LiteRtStatus LiteRtGetEnvironmentOptionsValue(LiteRtEnvironmentOptions options,
   LITERT_RETURN_IF_ERROR(
       value, litert::ErrorStatusBuilder(kLiteRtStatusErrorInvalidArgument))
       << "`value` handle is null.";
-  LITERT_ASSIGN_OR_RETURN(*value, options->GetOption(tag));
-  return kLiteRtStatusOk;
+  if (std::optional<LiteRtAny> option = options->FindOption(tag);
+      option.has_value()) {
+    *value = *option;
+    return kLiteRtStatusOk;
+  }
+  return kLiteRtStatusErrorNotFound;
 }
 
 
