@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <vector>
 
 #include "xnnpack.h"  // from @XNNPACK
@@ -578,6 +579,7 @@ absl::Status OpMixin<Conv2DOperation, XnnpackMixinTag>::ToXnnpack(
 
   LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t input_id, ctx.DefineValue(input));
   LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t filter_id, ctx.DefineValue(filter));
+  ctx.MarkFcWeightUsageAmbiguous(filter);
   uint32_t bias_id = XNN_INVALID_VALUE_ID;
   if (bias != nullptr) {
     LRT_TENSOR_ASSIGN_OR_RETURN(bias_id, ctx.DefineValue(*bias));
@@ -644,6 +646,7 @@ absl::Status OpMixin<DepthwiseConv2DOperation, XnnpackMixinTag>::ToXnnpack(
 
   LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t input_id, ctx.DefineValue(input));
   LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t filter_id, ctx.DefineValue(filter));
+  ctx.MarkFcWeightUsageAmbiguous(filter);
   uint32_t bias_id = XNN_INVALID_VALUE_ID;
   if (bias != nullptr) {
     LRT_TENSOR_ASSIGN_OR_RETURN(bias_id, ctx.DefineValue(*bias));
@@ -755,23 +758,51 @@ absl::Status OpMixin<FullyConnectedOperation, XnnpackMixinTag>::ToXnnpack(
         fc_input_id, DynamicallyQuantizeInput(ctx, input_id, *input_info));
   }
 
-  uint32_t weights_id = XNN_INVALID_VALUE_ID;
-  if (per_tensor_weights) {
-    LRT_TENSOR_ASSIGN_OR_RETURN(
-        weights_id, ctx.DefinePerTensorQuantizedWeightsAsChannelwise(weights));
-  } else {
-    LRT_TENSOR_ASSIGN_OR_RETURN(weights_id, ctx.DefineValue(weights));
-  }
-  uint32_t bias_id = XNN_INVALID_VALUE_ID;
-  if (bias != nullptr) {
-    LRT_TENSOR_ASSIGN_OR_RETURN(bias_id, ctx.DefineValue(*bias));
-  }
-
   LRT_TENSOR_ASSIGN_OR_RETURN(auto outputs, graph::GetOutputs(op));
   if (outputs.empty()) {
     return absl::NotFoundError(absl::StrFormat("%s missing outputs", op_name));
   }
   const graph::Tensor& output = outputs.front();
+  LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& output_info,
+                              graph::GetInfo(output));
+
+  bool has_dynamic_bias = false;
+  uint32_t bias_id = XNN_INVALID_VALUE_ID;
+  if (bias != nullptr) {
+    LRT_TENSOR_ASSIGN_OR_RETURN(
+        std::shared_ptr<graph::Operation> bias_producer,
+        graph::GetProducer(*bias));
+    LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& bias_info,
+                                graph::GetInfo(*bias));
+    has_dynamic_bias =
+        (bias_producer != nullptr || bias_info.buffer == nullptr);
+    LRT_TENSOR_ASSIGN_OR_RETURN(bias_id, ctx.DefineValue(*bias));
+  }
+
+  uint32_t weights_id = XNN_INVALID_VALUE_ID;
+  if (per_tensor_weights) {
+    LRT_TENSOR_ASSIGN_OR_RETURN(
+        weights_id, ctx.DefinePerTensorQuantizedWeightsAsChannelwise(weights));
+  } else if (has_dynamic_bias) {
+    // XNNPACK's dynamic-bias FC path bypasses `weights_cache->look_up`, so
+    // weights must always be materialized rather than defined as a sentinel.
+    LRT_TENSOR_ASSIGN_OR_RETURN(weights_id, ctx.DefineValue(weights));
+    ctx.MarkFcWeightUsageAmbiguous(weights);
+  } else {
+    XnnFcWeightContext fc_ctx;
+    fc_ctx.bias = bias;
+    fc_ctx.input_type = input_info.ok() ? input_info->type : Type::kUnknown;
+    fc_ctx.output_type = output_info.type;
+    fc_ctx.input_is_quantized =
+        input_info.ok() && input_info->quantization != nullptr;
+    fc_ctx.output_is_quantized = output_info.quantization != nullptr;
+    fc_ctx.activation = op_data.activation;
+    fc_ctx.asymmetric_quantize_inputs = op_data.asymmetric_quantize_inputs;
+    fc_ctx.weights_format = op_data.weights_format;
+    LRT_TENSOR_ASSIGN_OR_RETURN(
+        weights_id, ctx.DefineFullyConnectedWeights(weights, fc_ctx));
+  }
+
   LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t output_id, ctx.DefineValue(output));
   FusedActivation activation = op_data.activation;
   auto bounds = GetActivationBounds(activation);
@@ -813,6 +844,10 @@ absl::Status OpMixin<BatchMatMulOperation, XnnpackMixinTag>::ToXnnpack(
       CanLowerBatchMatMulToFullyConnected(info2, op_data);
   LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t input1_id, ctx.DefineValue(input1));
   LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t input2_id, ctx.DefineValue(input2));
+  // Both lowered `FullyConnected` and native `BatchMatMul` can insert static
+  // `input2` into XNNPACK's `weights_cache` (with `bias = nullptr`), so mark
+  // `input2` ambiguous to avoid falsely promoting an FC entry sharing `input2`.
+  ctx.MarkFcWeightUsageAmbiguous(input2);
 
   LRT_TENSOR_ASSIGN_OR_RETURN(auto outputs, graph::GetOutputs(op));
   if (outputs.empty()) {
@@ -860,6 +895,14 @@ absl::Status OpMixin<TransposeOperation, XnnpackMixinTag>::ToXnnpack(
   const graph::Tensor& perm_tensor = op.inputs[1];
 
   LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t input_id, ctx.DefineValue(input));
+  if (auto input_info = graph::GetInfo(input);
+      input_info.ok() && input_info->buffer != nullptr &&
+      input_info->shape.size() == 2) {
+    // XNNPACK's `optimize_common_subgraphs_gemm_rhs_transpose` can fold
+    // `Transpose(w, [1, 0]) -> FC/BMM` to read `w` directly with a flipped
+    // `cache_seed`.
+    ctx.MarkFcWeightUsageAmbiguous(input);
+  }
 
   LRT_TENSOR_ASSIGN_OR_RETURN(auto outputs, graph::GetOutputs(op));
   if (outputs.empty()) {
@@ -1589,6 +1632,7 @@ absl::Status OpMixin<TransposeConvOperation, XnnpackMixinTag>::ToXnnpack(
 
   LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t input_id, ctx.DefineValue(input));
   LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t filter_id, ctx.DefineValue(filter));
+  ctx.MarkFcWeightUsageAmbiguous(filter);
 
   LRT_TENSOR_ASSIGN_OR_RETURN(auto outputs, graph::GetOutputs(op));
   if (outputs.empty()) {
@@ -1716,6 +1760,7 @@ absl::Status OpMixin<TransposeConv2DOperation, XnnpackMixinTag>::ToXnnpack(
   const size_t input_channels = filter_info.shape[3];
 
   LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t filter_id, ctx.DefineValue(filter));
+  ctx.MarkFcWeightUsageAmbiguous(filter);
   uint32_t bias_id = XNN_INVALID_VALUE_ID;
 
   LRT_TENSOR_ASSIGN_OR_RETURN(

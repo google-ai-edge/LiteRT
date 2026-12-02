@@ -264,6 +264,7 @@ std::shared_ptr<BlockwiseQuantization> BlockwiseQuantization::CreateLazily(
   bq->block_size = block_size;
   bq->quantized_dimension = quantized_dimension;
   bq->pre_sanitized_ = options.pre_sanitized;
+  bq->has_lazy_spec_ = true;
   auto spec = std::make_shared<LazySpec>();
   spec->num_blocks = num_blocks;
   spec->may_have_float_zero_points =

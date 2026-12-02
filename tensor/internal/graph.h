@@ -75,7 +75,13 @@ namespace litert::tensor::graph {
 struct Operation;
 
 struct Quantization {
+  Quantization() : id_(NextQuantizationId()) {}
   virtual ~Quantization() = default;
+
+  // Returns a process-unique monotonic identifier for this `Quantization`
+  // instance (never reused after destruction).
+  uint64_t id() const { return id_; }
+
   virtual internal::TypeId GetTypeId() const = 0;
   virtual bool IsA(internal::TypeId id) const = 0;
 
@@ -94,6 +100,30 @@ struct Quantization {
     }
     return absl::InvalidArgumentError("Wrong quantization type.");
   }
+
+ protected:
+  Quantization(const Quantization&) : id_(NextQuantizationId()) {}
+  Quantization(Quantization&&) noexcept : id_(NextQuantizationId()) {}
+  Quantization& operator=(const Quantization& other) {
+    if (this != &other) {
+      id_ = NextQuantizationId();
+    }
+    return *this;
+  }
+  Quantization& operator=(Quantization&& other) noexcept {
+    if (this != &other) {
+      id_ = NextQuantizationId();
+    }
+    return *this;
+  }
+
+ private:
+  static uint64_t NextQuantizationId() {
+    static std::atomic<uint64_t> next_id{1};
+    return next_id.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  uint64_t id_;
 };
 
 template <class T>
@@ -534,6 +564,10 @@ struct BlockwiseQuantization : Quantization {
     return lazy_.materialized.load(std::memory_order_acquire);
   }
 
+  // Returns true when this instance was created via `CreateLazily()` and its
+  // scales/zero-points are deterministically backed by a lazy materializer.
+  bool HasLazySpec() const { return has_lazy_spec_; }
+
   // Returns the number of quantization blocks without triggering lazy
   // materialization.
   size_t NumBlocks() const;
@@ -646,6 +680,7 @@ struct BlockwiseQuantization : Quantization {
   };
 
   bool pre_sanitized_ = false;
+  bool has_lazy_spec_ = false;
   mutable LazyMaterializer lazy_;
   mutable CachedBf16Scales bf16_cache_;
 };

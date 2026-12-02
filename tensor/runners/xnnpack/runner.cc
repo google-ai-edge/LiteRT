@@ -29,6 +29,7 @@ limitations under the License.
 
 #include "xnnpack.h"  // from @XNNPACK
 #include "absl/algorithm/container.h"  // from @com_google_absl
+#include "absl/cleanup/cleanup.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
@@ -193,9 +194,26 @@ absl::Status XnnpackRunner::CreateRuntime() {
     }
   }
   xnn_subgraph_t sg = xnn_graph.GetSubgraph();
-  if (weights_cache_ != nullptr && !xnn_graph.constant_fingerprints().empty()) {
-    NotifyXnnWeightsCacheConstantFingerprints(
-        weights_cache_, xnn_graph.constant_fingerprints());
+  if (weights_cache_ == nullptr &&
+      absl::c_any_of(xnn_graph.constant_fingerprints(),
+                     [](const XnnConstantFingerprint& fp) {
+                       return fp.is_sentinel;
+                     })) {
+    return absl::FailedPreconditionError(
+        "XnnpackRunner requires a weights cache when using prepacked sentinel "
+        "weights.");
+  }
+  const absl::Cleanup clear_pending_fingerprints = [this]() {
+    if (weights_cache_ != nullptr) {
+      ClearXnnWeightsCachePendingFingerprints(weights_cache_);
+    }
+  };
+  if (weights_cache_ != nullptr) {
+    ClearXnnWeightsCachePendingFingerprints(weights_cache_);
+    if (!xnn_graph.constant_fingerprints().empty()) {
+      NotifyXnnWeightsCacheConstantFingerprints(
+          weights_cache_, xnn_graph.constant_fingerprints());
+    }
   }
   xnn_runtime* raw_runtime = nullptr;
   const uint32_t flags = IsXnnProfilingEnabled() ? XNN_FLAG_BASIC_PROFILING : 0;

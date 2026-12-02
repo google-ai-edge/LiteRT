@@ -74,9 +74,9 @@ class XnnpackRunner : public NnpackRunner {
   using RuntimePtr = std::unique_ptr<::xnn_runtime, RuntimeDeleter>;
 
   static absl::StatusOr<XnnpackRunner> Create(
-      std::vector<TensorHandle> outputs) {
-    LRT_TENSOR_ASSIGN_OR_RETURN(auto graph,
-                                BuildXnnpackGraph(std::move(outputs)));
+      std::vector<TensorHandle> outputs, XnnpackBuildOptions options = {}) {
+    LRT_TENSOR_ASSIGN_OR_RETURN(
+        auto graph, BuildXnnpackGraph(std::move(outputs), std::move(options)));
     return XnnpackRunner(std::move(graph));
   }
 

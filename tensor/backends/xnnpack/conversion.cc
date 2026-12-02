@@ -17,7 +17,9 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -68,6 +70,27 @@ struct FingerprintSinkRegistry {
 FingerprintSinkRegistry& GetFingerprintSinkRegistry() {
   static absl::NoDestructor<FingerprintSinkRegistry> registry;
   return *registry;
+}
+
+XnnConstantFingerprintSink LookupFingerprintSink(xnn_weights_cache_t cache) {
+  FingerprintSinkRegistry& reg = GetFingerprintSinkRegistry();
+  absl::MutexLock lock(reg.mu);
+  auto it = reg.sinks.find(cache);
+  return it != reg.sinks.end() ? it->second : nullptr;
+}
+
+bool IsSentinelEligibleActivation(const XnnFcWeightContext& fc_ctx) {
+  return !fc_ctx.input_is_quantized && !fc_ctx.output_is_quantized &&
+         fc_ctx.input_type == Type::kFP32 &&
+         fc_ctx.output_type == Type::kFP32;
+}
+
+size_t NextPow2AtLeast64(size_t n) {
+  size_t cap = 64;
+  while (cap < n && cap <= (std::numeric_limits<size_t>::max() >> 1)) {
+    cap <<= 1;
+  }
+  return cap < n ? n : cap;
 }
 
 uint64_t ComputeMinPackedBytesForXnnType(xnn_datatype dtype,
@@ -201,16 +224,306 @@ XnnpackBuildContext::ScopedForceBiasQb4wForTesting::
   g_force_bias_qb4w_for_testing = prev_;
 }
 
+// XNNPACK's `xnn_define_channelwise_quantized_tensor_value_v3` and
+// `xnn_define_blockwise_quantized_tensor_value_v2` validate non-null scale
+// pointers and read `channels` / `block_count` scale entries during subgraph
+// definition (before `xnn_create_runtime_v4` hits `weights_cache->look_up`).
+// Shared power-of-2 placeholder buffers of `1.0f` satisfy that API contract for
+// sentinel FC weights without re-materializing evicted lazy scale arrays.
+const float* XnnpackBuildContext::GetDummyF32Scales(size_t count) {
+  const size_t bucket = NextPow2AtLeast64(count);
+  auto it = dummy_f32_scales_.find(bucket);
+  if (it != dummy_f32_scales_.end()) {
+    return it->second;
+  }
+  graph_->dequantized_buffers().emplace_back(bucket, 1.0f);
+  const float* ptr = graph_->dequantized_buffers().back().data();
+  dummy_f32_scales_.emplace(bucket, ptr);
+  return ptr;
+}
+
+// BF16 counterpart of `GetDummyF32Scales` for blockwise `qbint4` sentinels.
+const bf16_t* XnnpackBuildContext::GetDummyBf16Scales(size_t count) {
+  const size_t bucket = NextPow2AtLeast64(count);
+  auto it = dummy_bf16_scales_.find(bucket);
+  if (it != dummy_bf16_scales_.end()) {
+    return it->second->data();
+  }
+  auto vec = std::make_shared<std::vector<bf16_t>>(bucket, bf16_t(1.0f));
+  const bf16_t* ptr = vec->data();
+  graph_->bf16_scale_refs().push_back(vec);
+  dummy_bf16_scales_.emplace(bucket, std::move(vec));
+  return ptr;
+}
+
+absl::StatusOr<std::optional<uint32_t>>
+XnnpackBuildContext::TryDefinePrepackedFcSentinel(
+    const graph::Tensor& weights, const XnnFcWeightContext& fc_ctx,
+    const graph::TensorInformation* bias_info) {
+  if (options_.prepacked_weight_lookup == nullptr ||
+      !IsSentinelEligibleActivation(fc_ctx) ||
+      external_ids_.contains(weights) ||
+      graph_->external_outputs().contains(weights)) {
+    return std::nullopt;
+  }
+  LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& info,
+                              graph::GetInfo(weights));
+  LRT_TENSOR_ASSIGN_OR_RETURN(std::shared_ptr<graph::Operation> producer,
+                              graph::GetProducer(weights));
+  if (producer != nullptr || info.buffer == nullptr ||
+      info.buffer->IsMaterialized() || info.shape.size() != 2 ||
+      info.shape[0] <= 0 || info.shape[1] <= 0) {
+    return std::nullopt;
+  }
+  // `xnn_subgraph_optimize_common_subgraphs` reads static `[1, 1]` scalar
+  // `value.data` via `get_scalar_value_as_float` before
+  // `weights_cache->look_up`, so `[1, 1]` weights must always materialize real
+  // data.
+  if (info.shape[0] == 1 && info.shape[1] == 1) {
+    return std::nullopt;
+  }
+
+  const size_t dims[2] = {static_cast<size_t>(info.shape[0]),
+                          static_cast<size_t>(info.shape[1])};
+  XnnPrepackedWeightQuery query;
+  query.weight = &info;
+  query.bias = bias_info;
+  query.input_type = fc_ctx.input_type;
+  query.output_type = fc_ctx.output_type;
+  query.rows = dims[0];
+  query.cols = dims[1];
+  query.activation = fc_ctx.activation;
+  query.asymmetric_quantize_inputs = fc_ctx.asymmetric_quantize_inputs;
+  query.weights_format = fc_ctx.weights_format;
+  std::optional<XnnPrepackedWeightInfo> prepacked_opt =
+      options_.prepacked_weight_lookup(query);
+  if (!prepacked_opt.has_value() || prepacked_opt->content_hash == 0 ||
+      prepacked_opt->sentinel_ptr == nullptr) {
+    return std::nullopt;
+  }
+  const XnnPrepackedWeightInfo& prepacked = *prepacked_opt;
+
+  const void* sentinel_ptr = prepacked.sentinel_ptr;
+  xnn_subgraph_t sg = subgraph();
+  NnpackValue value;
+  value.info = info;
+  bool defined = false;
+
+  if (prepacked.defined_dtype == xnn_datatype_qcint8 ||
+      prepacked.defined_dtype == xnn_datatype_qcint4) {
+    const Type expected_type =
+        prepacked.defined_dtype == xnn_datatype_qcint8 ? Type::kI8 : Type::kI4;
+    bool quant_matches = false;
+    if (info.type == expected_type && info.quantization != nullptr) {
+      if (auto pcq = info.quantization->As<PerChannelAffineQuantization>();
+          pcq.ok()) {
+        quant_matches =
+            pcq->quantized_dimension == prepacked.quantized_dimension;
+      } else if (auto bwq = info.quantization->As<BlockwiseQuantization>();
+                 bwq.ok() && expected_type == Type::kI8) {
+        quant_matches =
+            bwq->quantized_dimension == 0 && prepacked.quantized_dimension == 0;
+      }
+    }
+    if (quant_matches && prepacked.quantized_dimension >= 0 &&
+        static_cast<size_t>(prepacked.quantized_dimension) < 2) {
+      const size_t channels = dims[prepacked.quantized_dimension];
+      const float* dummy_scales = GetDummyF32Scales(channels);
+      LRT_TENSOR_RETURN_IF_ERROR(
+          xnn_define_channelwise_quantized_tensor_value_v3(
+              sg, prepacked.defined_dtype, prepacked.zero_point, dummy_scales,
+              /*num_dims=*/2, prepacked.quantized_dimension, dims, sentinel_ptr,
+              XNN_INVALID_VALUE_ID, /*flags=*/0, &value.id,
+              /*channelwise_zero_point=*/nullptr))
+          << "Could not define prepacked channelwise tensor value.";
+      defined = true;
+    }
+  } else if (prepacked.defined_dtype == xnn_datatype_qbint4) {
+    bool quant_matches = false;
+    if (info.type == Type::kI4 && info.quantization != nullptr) {
+      if (auto bwq = info.quantization->As<BlockwiseQuantization>(); bwq.ok()) {
+        quant_matches = bwq->quantized_dimension == 0 && bwq->block_size > 0 &&
+                        static_cast<size_t>(bwq->block_size) ==
+                            prepacked.block_size;
+      }
+    }
+    if (quant_matches && prepacked.quantized_dimension == 0 &&
+        prepacked.block_size > 0 && dims[1] % prepacked.block_size == 0) {
+      const size_t block_count = dims[0] * (dims[1] / prepacked.block_size);
+      const bf16_t* dummy_scales = GetDummyBf16Scales(block_count);
+      LRT_TENSOR_RETURN_IF_ERROR(
+          xnn_define_blockwise_quantized_tensor_value_v2(
+              sg, xnn_datatype_qbint4, prepacked.zero_point, dummy_scales,
+              /*num_dims=*/2, prepacked.quantized_dimension,
+              prepacked.block_size, dims, sentinel_ptr, XNN_INVALID_VALUE_ID,
+              /*flags=*/0, xnn_datatype_bf16, &value.id))
+          << "Could not define prepacked blockwise tensor value.";
+      defined = true;
+    }
+  } else if (prepacked.defined_dtype == xnn_datatype_fp32 &&
+             info.type == Type::kFP32 && info.quantization == nullptr) {
+    // `xnn_datatype_fp16` is intentionally excluded: on CPUs without native
+    // FP16 GEMM, `xnn_subgraph_fallback_from_fp16_to_fp32` dereferences
+    // `value.data` during `xnn_subgraph_optimize` before
+    // `weights_cache->look_up`.
+    LRT_TENSOR_RETURN_IF_ERROR(xnn_define_tensor_value(
+        sg, xnn_datatype_fp32, /*num_dims=*/2, dims, sentinel_ptr,
+        XNN_INVALID_VALUE_ID, /*flags=*/0, &value.id))
+        << "Could not define prepacked dense tensor value.";
+    defined = true;
+  }
+
+  if (!defined) {
+    return std::nullopt;
+  }
+
+  graph_->keep_alive_buffers().push_back(info.buffer);
+  XnnConstantFingerprint fp;
+  fp.data_ptr = sentinel_ptr;
+  fp.source_buffer_id = info.buffer->id();
+  fp.source_quantization_id =
+      info.quantization != nullptr ? info.quantization->id() : 0;
+  fp.tensor_name = info.name;
+  fp.tensor_type = info.type;
+  fp.has_deterministic_raw_hash = info.buffer->HasDeterministicRawHash();
+  fp.rows = dims[0];
+  fp.cols = dims[1];
+  fp.content_hash = prepacked.content_hash;
+  fp.min_packed_bytes = prepacked.min_packed_bytes;
+  fp.defined_dtype = prepacked.defined_dtype;
+  fp.zero_point = prepacked.zero_point;
+  fp.quantized_dimension = prepacked.quantized_dimension;
+  fp.block_size = prepacked.block_size;
+  fp.is_sentinel = true;
+  static_cast<XnnpackGraph*>(graph_.get())
+      ->constant_fingerprints()
+      .push_back(std::move(fp));
+  // Intentionally omit `weights` from `graph_->mutable_tensor_index()`: any
+  // non-FC consumer of the same `graph::Tensor` in this graph must go through
+  // `DefineValue()` and materialize real data rather than sharing a sentinel.
+  graph_->mutable_values().push_back(std::move(value));
+  return graph_->mutable_values().back().id;
+}
+
+void XnnpackBuildContext::RecordMaterializedFcUsage(
+    const graph::Tensor& weights, const XnnFcWeightContext& fc_ctx) {
+  if (!IsSentinelEligibleActivation(fc_ctx)) return;
+  auto w_it = tensor_fingerprint_index_.find(weights);
+  if (w_it == tensor_fingerprint_index_.end()) return;
+  auto& fps = static_cast<XnnpackGraph*>(graph_.get())->constant_fingerprints();
+  if (w_it->second >= fps.size()) return;
+  XnnConstantFingerprint fp = fps[w_it->second];
+  if (fp.defined_dtype == xnn_datatype_invalid || fp.is_sentinel) return;
+  XnnFcUsageInfo usage;
+  usage.input_type = fc_ctx.input_type;
+  usage.output_type = fc_ctx.output_type;
+  usage.activation = fc_ctx.activation;
+  usage.asymmetric_quantize_inputs = fc_ctx.asymmetric_quantize_inputs;
+  usage.weights_format = fc_ctx.weights_format;
+  if (fc_ctx.bias != nullptr) {
+    auto b_it = tensor_fingerprint_index_.find(*fc_ctx.bias);
+    if (b_it == tensor_fingerprint_index_.end() || b_it->second >= fps.size()) {
+      return;
+    }
+    const XnnConstantFingerprint& b_fp = fps[b_it->second];
+    usage.bias_data_ptr = b_fp.data_ptr;
+    usage.bias_buffer_id = b_fp.source_buffer_id;
+    usage.bias_quantization_id = b_fp.source_quantization_id;
+    usage.bias_name = b_fp.tensor_name;
+    usage.bias_type = b_fp.tensor_type;
+    usage.bias_has_deterministic_raw_hash = b_fp.has_deterministic_raw_hash;
+    usage.bias_content_hash = b_fp.content_hash;
+    usage.bias_rows = b_fp.rows;
+    usage.bias_cols = b_fp.cols;
+  }
+  fp.fc_usage = std::move(usage);
+  fps.push_back(std::move(fp));
+}
+
+void XnnpackBuildContext::MarkFcWeightUsageAmbiguous(
+    const graph::Tensor& weights) {
+  auto w_it = tensor_fingerprint_index_.find(weights);
+  if (w_it == tensor_fingerprint_index_.end()) return;
+  auto& fps = static_cast<XnnpackGraph*>(graph_.get())->constant_fingerprints();
+  if (w_it->second >= fps.size()) return;
+  XnnConstantFingerprint fp = fps[w_it->second];
+  if (fp.data_ptr == nullptr || fp.is_sentinel) return;
+  fp.fc_usage = std::nullopt;
+  fp.fc_usage_ambiguous = true;
+  fps.push_back(std::move(fp));
+}
+
+absl::StatusOr<uint32_t> XnnpackBuildContext::DefineFullyConnectedWeights(
+    const graph::Tensor& weights, const XnnFcWeightContext& fc_ctx) {
+  if (!IsSentinelEligibleActivation(fc_ctx)) {
+    LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t id, DefineValue(weights));
+    MarkFcWeightUsageAmbiguous(weights);
+    return id;
+  }
+  const graph::TensorInformation* bias_info = nullptr;
+  if (fc_ctx.bias != nullptr) {
+    if (external_ids_.contains(*fc_ctx.bias) ||
+        graph_->external_outputs().contains(*fc_ctx.bias)) {
+      LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t id, DefineValue(weights));
+      MarkFcWeightUsageAmbiguous(weights);
+      return id;
+    }
+    LRT_TENSOR_ASSIGN_OR_RETURN(std::shared_ptr<graph::Operation> bias_producer,
+                                graph::GetProducer(*fc_ctx.bias));
+    LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& bi,
+                                graph::GetInfo(*fc_ctx.bias));
+    if (bias_producer != nullptr || bi.buffer == nullptr) {
+      LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t id, DefineValue(weights));
+      MarkFcWeightUsageAmbiguous(weights);
+      return id;
+    }
+    bias_info = &bi;
+  }
+
+  const auto& tensor_index = graph_->tensor_index();
+  if (auto it = tensor_index.find(weights); it != tensor_index.end()) {
+    RecordMaterializedFcUsage(weights, fc_ctx);
+    return graph_->values()[it->second].id;
+  }
+
+  LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& info,
+                              graph::GetInfo(weights));
+  const size_t rows =
+      info.shape.size() == 2 && info.shape[0] > 0 ? info.shape[0] : 0;
+  const size_t cols =
+      info.shape.size() == 2 && info.shape[1] > 0 ? info.shape[1] : 0;
+  FcSentinelKey key;
+  key.weights = weights;
+  if (fc_ctx.bias != nullptr) {
+    key.bias = *fc_ctx.bias;
+  }
+  key.input_type = fc_ctx.input_type;
+  key.output_type = fc_ctx.output_type;
+  key.rows = rows;
+  key.cols = cols;
+  key.activation = fc_ctx.activation;
+  key.asymmetric_quantize_inputs = fc_ctx.asymmetric_quantize_inputs;
+  key.weights_format = fc_ctx.weights_format;
+  if (auto it = fc_sentinel_ids_.find(key); it != fc_sentinel_ids_.end()) {
+    return it->second;
+  }
+  LRT_TENSOR_ASSIGN_OR_RETURN(
+      std::optional<uint32_t> sentinel_id,
+      TryDefinePrepackedFcSentinel(weights, fc_ctx, bias_info));
+  if (sentinel_id.has_value()) {
+    fc_sentinel_ids_.emplace(key, *sentinel_id);
+    return *sentinel_id;
+  }
+  LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t id, DefineValue(weights));
+  RecordMaterializedFcUsage(weights, fc_ctx);
+  return id;
+}
+
 absl::Status XnnpackBuildContext::DefineTensorValue(const graph::Tensor& tensor,
                                                     NnpackValue& value) {
   const auto& info = value.info;
   const bool is_external =
       (value.flags & (FlagExternalInput() | FlagExternalOutput())) != 0;
-
-  if (info.buffer && !is_external) {
-    value.data = info.buffer->Lock();
-    graph_->keep_alive_buffers().push_back(info.buffer);
-  }
 
   std::vector<size_t> dims;
   dims.reserve(info.shape.size());
@@ -221,16 +534,32 @@ absl::Status XnnpackBuildContext::DefineTensorValue(const graph::Tensor& tensor,
     }
     dims.push_back(dim == -1 ? 0 : static_cast<size_t>(dim));
   }
-  const void* data_ptr = value.data.data();
-  xnn_datatype defined_dtype = GetXnnpackType(value);
   uint32_t external_id = is_external ? value.id : XNN_INVALID_VALUE_ID;
   xnn_subgraph_t sg = subgraph();
+
+  if (info.buffer && !is_external) {
+    value.data = info.buffer->Lock();
+    graph_->keep_alive_buffers().push_back(info.buffer);
+  }
+
+  const void* data_ptr = value.data.data();
+  xnn_datatype defined_dtype = GetXnnpackType(value);
+  const bool is_non_scalar_2d =
+      dims.size() == 2 && dims[0] > 0 && dims[1] > 0 &&
+      (dims[0] > 1 || dims[1] > 1);
+  bool record_prepack_meta = false;
+  int32_t fp_zero_point = 0;
+  int fp_quantized_dim = 0;
+  size_t fp_block_size = 0;
 
   if (!info.quantization) {
     LRT_TENSOR_RETURN_IF_ERROR(xnn_define_tensor_value(
         sg, defined_dtype, dims.size(), dims.empty() ? nullptr : dims.data(),
         data_ptr, external_id, value.flags, &value.id))
         << "Could not define a new tensor value.";
+    if (is_non_scalar_2d && defined_dtype == xnn_datatype_fp32) {
+      record_prepack_meta = true;
+    }
   } else if (auto maybe_pcq =
                  info.quantization->As<PerChannelAffineQuantization>();
              maybe_pcq.ok()) {
@@ -335,6 +664,13 @@ absl::Status XnnpackBuildContext::DefineTensorValue(const graph::Tensor& tensor,
                 data_ptr, external_id, value.flags, &value.id,
                 /*channelwise_zero_point=*/nullptr))
             << "Could not define a new channelwise quantized tensor value.";
+        if (is_non_scalar_2d &&
+            (defined_dtype == xnn_datatype_qcint8 ||
+             defined_dtype == xnn_datatype_qcint4)) {
+          record_prepack_meta = true;
+          fp_zero_point = 0;
+          fp_quantized_dim = pcq.quantized_dimension;
+        }
       }
     }
   } else if (auto maybe_bwq = info.quantization->As<BlockwiseQuantization>();
@@ -399,6 +735,11 @@ absl::Status XnnpackBuildContext::DefineTensorValue(const graph::Tensor& tensor,
               /*channel_dim=*/0, dims.data(), data_ptr, external_id,
               value.flags, &value.id, /*channelwise_zero_point=*/nullptr))
           << "Could not define channelwise fallback tensor for blockwise INT8.";
+      if (is_non_scalar_2d) {
+        record_prepack_meta = true;
+        fp_zero_point = 0;
+        fp_quantized_dim = 0;
+      }
     } else if (info.type == Type::kI4 &&
                (bwq.HasCachedCpuSymmetricFallback() ||
                 (bwq.zero_points.Data<float>().ok() && !uniform_zp.ok()))) {
@@ -431,6 +772,12 @@ absl::Status XnnpackBuildContext::DefineTensorValue(const graph::Tensor& tensor,
           bwq.quantized_dimension, bwq.block_size, dims.data(), data_ptr,
           external_id, value.flags, xnn_datatype_bf16, &value.id))
           << "Could not define symmetric blockwise INT4 fallback tensor.";
+      if (is_non_scalar_2d) {
+        record_prepack_meta = true;
+        fp_zero_point = 0;
+        fp_quantized_dim = bwq.quantized_dimension;
+        fp_block_size = bwq.block_size;
+      }
     } else {
       if (!bwq.zero_points.IsUniform()) {
         return absl::UnimplementedError(absl::StrCat(
@@ -484,23 +831,42 @@ absl::Status XnnpackBuildContext::DefineTensorValue(const graph::Tensor& tensor,
       if (biased_entry != nullptr) {
         biased_entry->value_id = value.id;
       }
+      if (is_non_scalar_2d && defined_dtype == xnn_datatype_qbint4 &&
+          bwq.quantized_dimension == 0) {
+        record_prepack_meta = true;
+        fp_zero_point = xnn_zero_point;
+        fp_quantized_dim = bwq.quantized_dimension;
+        fp_block_size = bwq.block_size;
+      }
     }
   } else {
     return absl::UnimplementedError("Unsupported quantization type.");
   }
 
   if (!is_external && data_ptr != nullptr) {
-    static_cast<XnnpackGraph*>(graph_.get())
-        ->constant_fingerprints()
-        .push_back(XnnConstantFingerprint{
-            .data_ptr = data_ptr,
-            .source_buffer = info.buffer.get(),
-            .source_quantization = info.quantization.get(),
-            .content_hash = ComputeConstantTensorHash(info, value.data.data(),
-                                                      value.data.size()),
-            .min_packed_bytes =
-                ComputeMinPackedBytesForXnnType(defined_dtype, dims),
-        });
+    auto& fps =
+        static_cast<XnnpackGraph*>(graph_.get())->constant_fingerprints();
+    tensor_fingerprint_index_[tensor] = fps.size();
+    XnnConstantFingerprint fp;
+    fp.data_ptr = data_ptr;
+    fp.source_buffer_id = info.buffer != nullptr ? info.buffer->id() : 0;
+    fp.source_quantization_id =
+        info.quantization != nullptr ? info.quantization->id() : 0;
+    fp.tensor_name = info.name;
+    fp.tensor_type = info.type;
+    fp.has_deterministic_raw_hash =
+        info.buffer != nullptr && info.buffer->HasDeterministicRawHash();
+    fp.rows = !dims.empty() ? dims[0] : 0;
+    fp.cols = dims.size() >= 2 ? dims[1] : 0;
+    fp.content_hash =
+        ComputeConstantTensorHash(info, value.data.data(), value.data.size());
+    fp.min_packed_bytes = ComputeMinPackedBytesForXnnType(defined_dtype, dims);
+    fp.defined_dtype =
+        record_prepack_meta ? defined_dtype : xnn_datatype_invalid;
+    fp.zero_point = fp_zero_point;
+    fp.quantized_dimension = fp_quantized_dim;
+    fp.block_size = fp_block_size;
+    fps.push_back(std::move(fp));
   }
   return absl::OkStatus();
 }
@@ -554,17 +920,27 @@ XnnpackBuildContext::DefinePerTensorQuantizedWeightsAsChannelwise(
       << "Could not define per-tensor quantized weights as channelwise "
          "quantized weights.";
   if (value.data.data() != nullptr) {
+    XnnConstantFingerprint fp;
+    fp.data_ptr = value.data.data();
+    fp.source_buffer_id =
+        value.info.buffer != nullptr ? value.info.buffer->id() : 0;
+    fp.source_quantization_id =
+        value.info.quantization != nullptr ? value.info.quantization->id() : 0;
+    fp.tensor_name = value.info.name;
+    fp.tensor_type = value.info.type;
+    fp.has_deterministic_raw_hash =
+        value.info.buffer != nullptr &&
+        value.info.buffer->HasDeterministicRawHash();
+    fp.rows = !dims.empty() ? dims[0] : 0;
+    fp.cols = dims.size() >= 2 ? dims[1] : 0;
+    fp.content_hash = ComputeConstantTensorHash(value.info, value.data.data(),
+                                                value.data.size());
+    fp.min_packed_bytes =
+        ComputeMinPackedBytesForXnnType(xnn_datatype_qcint8, dims);
+    fp.fc_usage_ambiguous = true;
     static_cast<XnnpackGraph*>(graph_.get())
         ->constant_fingerprints()
-        .push_back(XnnConstantFingerprint{
-            .data_ptr = value.data.data(),
-            .source_buffer = value.info.buffer.get(),
-            .source_quantization = value.info.quantization.get(),
-            .content_hash = ComputeConstantTensorHash(
-                value.info, value.data.data(), value.data.size()),
-            .min_packed_bytes =
-                ComputeMinPackedBytesForXnnType(xnn_datatype_qcint8, dims),
-        });
+        .push_back(std::move(fp));
   }
   // The value isn't in the tensor index: the other consumers of `weights` get
   // the per-tensor quantized value.
@@ -639,16 +1015,8 @@ void NotifyXnnWeightsCacheConstantFingerprints(
     xnn_weights_cache_t cache,
     absl::Span<const XnnConstantFingerprint> fingerprints) {
   if (cache == nullptr || fingerprints.empty()) return;
-  XnnConstantFingerprintSink sink = nullptr;
-  {
-    FingerprintSinkRegistry& reg = GetFingerprintSinkRegistry();
-    absl::MutexLock lock(reg.mu);
-    auto it = reg.sinks.find(cache);
-    if (it != reg.sinks.end()) {
-      sink = it->second;
-    }
-  }
-  if (sink != nullptr) {
+  if (XnnConstantFingerprintSink sink = LookupFingerprintSink(cache);
+      sink != nullptr) {
     sink(cache->context, fingerprints);
   }
 }
@@ -685,6 +1053,14 @@ void NotifyXnnWeightsCacheReleaseAliases(
   }
 }
 
+void ClearXnnWeightsCachePendingFingerprints(xnn_weights_cache_t cache) {
+  if (cache == nullptr) return;
+  if (XnnConstantFingerprintSink sink = LookupFingerprintSink(cache);
+      sink != nullptr) {
+    sink(cache->context, {});
+  }
+}
+
 absl::Status XnnpackBuildContext::LowerOp(const graph::Operation& op) {
   auto op_ext = op.GetExtension<XnnpackOperation>();
   if (op_ext == nullptr) {
@@ -695,7 +1071,7 @@ absl::Status XnnpackBuildContext::LowerOp(const graph::Operation& op) {
 }
 
 absl::StatusOr<std::unique_ptr<XnnpackGraph>> BuildXnnpackGraph(
-    std::vector<TensorHandle> outputs) {
+    std::vector<TensorHandle> outputs, XnnpackBuildOptions options) {
   uint32_t next_id = 0;
   absl::flat_hash_map<graph::Tensor, uint32_t> external_ids;
   for (const TensorHandle& out : outputs) {
@@ -738,7 +1114,8 @@ absl::StatusOr<std::unique_ptr<XnnpackGraph>> BuildXnnpackGraph(
     }
   }
 
-  XnnpackBuildContext ctx(std::move(outputs), std::move(external_ids));
+  XnnpackBuildContext ctx(std::move(outputs), std::move(external_ids),
+                          std::move(options));
   LRT_TENSOR_RETURN_IF_ERROR(BuildNnpackGraph(ctx));
   LRT_TENSOR_ASSIGN_OR_RETURN(auto graph, ctx.Finalize());
   for (const graph::Tensor& filter : fc_filter_candidates) {

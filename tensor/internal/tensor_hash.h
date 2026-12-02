@@ -25,6 +25,7 @@ limitations under the License.
 #include <cstdint>
 
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
 #include "tensor/buffer.h"
 #include "tensor/internal/graph.h"
 
@@ -73,7 +74,8 @@ inline void FnvMixSampledBytes(uint64_t* hash_state, const std::byte* data,
 }
 
 inline void MixTensorQuantization(const Quantization* quantization,
-                                  uint64_t* hash_state) {
+                                  uint64_t* hash_state,
+                                  bool allow_lazy_metadata_only = false) {
   if (quantization == nullptr) return;
   if (auto pc = quantization->As<PerChannelAffineQuantization>(); pc.ok()) {
     FnvMixScalar(hash_state, int32_t{1});
@@ -92,21 +94,47 @@ inline void MixTensorQuantization(const Quantization* quantization,
                          fzps->size() * sizeof(float));
     }
   } else if (auto bw = quantization->As<BlockwiseQuantization>(); bw.ok()) {
+    if (allow_lazy_metadata_only && bw->HasLazySpec()) {
+      // Lazy `BlockwiseQuantization` paired with a `HasDeterministicRawHash()`
+      // buffer derives its scales and zero-points deterministically from the
+      // buffer's raw backing bytes (already mixed via
+      // `HashDeterministicContent`). Hashing invariant metadata keeps the hash
+      // identical before and after materialization without triggering
+      // `EnsureMaterialized()`.
+      FnvMixScalar(hash_state, int32_t{3});
+      FnvMixScalar(hash_state, bw->block_size);
+      FnvMixScalar(hash_state, bw->quantized_dimension);
+      FnvMixScalar(hash_state, static_cast<uint64_t>(bw->NumBlocks()));
+      return;
+    }
     FnvMixScalar(hash_state, int32_t{2});
     FnvMixScalar(hash_state, bw->block_size);
     FnvMixScalar(hash_state, bw->quantized_dimension);
-    FnvMixSampledBytes(hash_state,
-                       reinterpret_cast<const std::byte*>(bw->scales.data()),
-                       bw->scales.size() * sizeof(float));
-    if (auto zps = bw->zero_points.Data<int64_t>(); zps.ok() && !zps->empty()) {
+    auto mix_bw_params = [&](absl::Span<const float> scales,
+                             const ZeroPoints& zero_points) {
       FnvMixSampledBytes(hash_state,
-                         reinterpret_cast<const std::byte*>(zps->data()),
-                         zps->size() * sizeof(int64_t));
-    } else if (auto fzps = bw->zero_points.Data<float>();
-               fzps.ok() && !fzps->empty()) {
-      FnvMixSampledBytes(hash_state,
-                         reinterpret_cast<const std::byte*>(fzps->data()),
-                         fzps->size() * sizeof(float));
+                         reinterpret_cast<const std::byte*>(scales.data()),
+                         scales.size() * sizeof(float));
+      if (auto zps = zero_points.Data<int64_t>(); zps.ok() && !zps->empty()) {
+        FnvMixSampledBytes(hash_state,
+                           reinterpret_cast<const std::byte*>(zps->data()),
+                           zps->size() * sizeof(int64_t));
+      } else if (auto fzps = zero_points.Data<float>();
+                 fzps.ok() && !fzps->empty()) {
+        FnvMixSampledBytes(hash_state,
+                           reinterpret_cast<const std::byte*>(fzps->data()),
+                           fzps->size() * sizeof(float));
+      }
+    };
+    if (bw->HasLazySpec()) {
+      for (int attempt = 0; attempt < 2; ++attempt) {
+        bw->EnsureMaterialized();
+        if (bw->WithMaterializedParams(mix_bw_params)) {
+          break;
+        }
+      }
+    } else {
+      mix_bw_params(bw->scales, bw->zero_points);
     }
   }
 }
@@ -122,13 +150,19 @@ inline void HashConstantTensorInfo(const TensorInformation& info,
   for (int32_t dim : info.shape) {
     FnvMixScalar(hash_state, dim);
   }
-  if (raw_data == nullptr && info.buffer != nullptr) {
+  const bool use_raw_hash =
+      info.buffer != nullptr && info.buffer->HasDeterministicRawHash();
+  if (use_raw_hash) {
+    FnvMixScalar(hash_state, int32_t{0x52415748});
+    info.buffer->HashDeterministicContent(&FnvMixSampledBytes, hash_state);
+  } else if (raw_data == nullptr && info.buffer != nullptr) {
     LockedBufferSpan<const std::byte> locked = info.buffer->Lock();
     FnvMixSampledBytes(hash_state, locked.data(), locked.size());
   } else {
     FnvMixSampledBytes(hash_state, raw_data, raw_size);
   }
-  MixTensorQuantization(info.quantization.get(), hash_state);
+  MixTensorQuantization(info.quantization.get(), hash_state,
+                        /*allow_lazy_metadata_only=*/use_raw_hash);
 }
 
 inline uint64_t ComputeConstantTensorHash(const TensorInformation& info,

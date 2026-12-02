@@ -19,14 +19,19 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "xnnpack.h"  // from @XNNPACK
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/functional/any_invocable.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "tensor/arithmetic_graph.h"
 #include "tensor/backends/common_nnpack/conversion.h"
 #include "tensor/backends/common_nnpack/graph.h"
 #include "tensor/backends/xnnpack/graph.h"
@@ -50,9 +55,69 @@ class XnnpackOperation : public graph::BackendExtension {
                                  XnnpackBuildContext& ctx) const = 0;
 };
 
+// Query passed to `XnnPrepackedWeightLookup` describing the exact FC weight
+// configuration `(weight, constant bias, input/output dtypes, 2-D dims)` so
+// sentinels are only emitted when a matching packed entry exists in the active
+// `xnn_weights_cache_t`.
+struct XnnPrepackedWeightQuery {
+  const graph::TensorInformation* weight = nullptr;
+  const graph::TensorInformation* bias = nullptr;
+  Type input_type = Type::kUnknown;
+  Type output_type = Type::kUnknown;
+  size_t rows = 0;
+  size_t cols = 0;
+  FusedActivation activation = FusedActivation::kActNone;
+  bool asymmetric_quantize_inputs = false;
+  FullyConnectedWeightsFormat weights_format = kWeightsFormatDefault;
+};
+
+// Metadata returned by `XnnPrepackedWeightLookup` when the queried FC weight
+// configuration is already cached inside the active `xnn_weights_cache_t`,
+// allowing `XnnpackBuildContext::DefineFullyConnectedWeights` to define an
+// FC-only XNNPACK subgraph tensor value without re-materializing evicted lazy
+// buffers or recomputing CPU symmetric fallbacks.
+struct XnnPrepackedWeightInfo {
+  xnn_datatype defined_dtype = xnn_datatype_invalid;
+  uint64_t content_hash = 0;
+  uint64_t min_packed_bytes = 0;
+  int32_t zero_point = 0;
+  int quantized_dimension = 0;
+  size_t block_size = 0;
+  // Required cache-owned sentinel address passed to XNNPACK so sentinel
+  // pointers never alias live `Buffer` objects or real tensor data addresses.
+  const void* sentinel_ptr = nullptr;
+};
+
+using XnnPrepackedWeightLookup =
+    absl::AnyInvocable<std::optional<XnnPrepackedWeightInfo>(
+        const XnnPrepackedWeightQuery&) const>;
+
+struct XnnpackBuildOptions {
+  XnnPrepackedWeightLookup prepacked_weight_lookup;
+};
+
+// Context from `FullyConnectedOperation::ToXnnpack` needed to match a
+// prepacked FC weight entry (`bias`, `input_type`, `output_type`, and op
+// parameters).
+struct XnnFcWeightContext {
+  const graph::Tensor* bias = nullptr;
+  Type input_type = Type::kUnknown;
+  Type output_type = Type::kUnknown;
+  bool input_is_quantized = false;
+  bool output_is_quantized = false;
+  FusedActivation activation = FusedActivation::kActNone;
+  bool asymmetric_quantize_inputs = false;
+  FullyConnectedWeightsFormat weights_format = kWeightsFormatDefault;
+};
+
 class XnnpackBuildContext : public NnpackBuildContext {
  public:
-  using NnpackBuildContext::NnpackBuildContext;
+  explicit XnnpackBuildContext(
+      std::vector<TensorHandle> outputs,
+      absl::flat_hash_map<graph::Tensor, uint32_t> external_ids = {},
+      XnnpackBuildOptions options = {})
+      : NnpackBuildContext(std::move(outputs), std::move(external_ids)),
+        options_(std::move(options)) {}
 
   absl::string_view BackendName() const override { return "XNNPACK"; }
   uint32_t FlagExternalInput() const override {
@@ -65,6 +130,21 @@ class XnnpackBuildContext : public NnpackBuildContext {
   xnn_subgraph_t subgraph() {
     return static_cast<XnnpackGraph&>(*graph_).GetSubgraph();
   }
+
+  // Defines the weight input (`op.inputs[1]`) of a `FullyConnected` op.
+  // Unlike `DefineValue`, permits the zero-rematerialization prepacked-weight
+  // sentinel path when `options_.prepacked_weight_lookup` is set and the bias
+  // (if any) is constant. Sentinel value IDs are tracked separately from
+  // `graph_->tensor_index()` so non-FC consumers of the same `graph::Tensor` in
+  // the same graph always materialize and receive real data.
+  absl::StatusOr<uint32_t> DefineFullyConnectedWeights(
+      const graph::Tensor& weights, const XnnFcWeightContext& fc_ctx = {});
+
+  // Marks `weights` as also consumed by an ineligible FC (e.g. dynamic bias or
+  // non-FP32 activation) or another weights-cache consumer (`BatchMatMul`,
+  // `Transpose`, or conv/deconv) in this graph so pending FC promotion will not
+  // promote a competing config for `weights`.
+  void MarkFcWeightUsageAmbiguous(const graph::Tensor& weights);
 
   // Defines the constant int8 `weights` of a fully connected op, quantized per
   // tensor, as weights quantized per output channel (`xnn_datatype_qcint8`)
@@ -110,12 +190,63 @@ class XnnpackBuildContext : public NnpackBuildContext {
   absl::Status LowerOp(const graph::Operation& op) override;
 
  private:
+  struct FcSentinelKey {
+    graph::Tensor weights;
+    std::optional<graph::Tensor> bias;
+    Type input_type = Type::kUnknown;
+    Type output_type = Type::kUnknown;
+    size_t rows = 0;
+    size_t cols = 0;
+    FusedActivation activation = FusedActivation::kActNone;
+    bool asymmetric_quantize_inputs = false;
+    FullyConnectedWeightsFormat weights_format = kWeightsFormatDefault;
+
+    friend bool operator==(const FcSentinelKey& lhs,
+                           const FcSentinelKey& rhs) {
+      return std::tie(lhs.weights, lhs.bias, lhs.input_type, lhs.output_type,
+                      lhs.rows, lhs.cols, lhs.activation,
+                      lhs.asymmetric_quantize_inputs, lhs.weights_format) ==
+             std::tie(rhs.weights, rhs.bias, rhs.input_type, rhs.output_type,
+                      rhs.rows, rhs.cols, rhs.activation,
+                      rhs.asymmetric_quantize_inputs, rhs.weights_format);
+    }
+    template <typename H>
+    friend H AbslHashValue(H h, const FcSentinelKey& k) {
+      return H::combine(std::move(h), k.weights, k.bias, k.input_type,
+                        k.output_type, k.rows, k.cols, k.activation,
+                        k.asymmetric_quantize_inputs, k.weights_format);
+    }
+  };
+
+  // Attempts to define an FC-only sentinel XNNPACK tensor value for an already
+  // prepacked, evicted 2-D constant weight without inserting it into
+  // `graph_->tensor_index()`. Returns `std::nullopt` when the weight is not
+  // eligible (e.g., already materialized, cache miss, external, dynamic bias,
+  // `[1, 1]` scalar, or `fp16` where `xnn_subgraph_optimize` may dereference
+  // `value.data` before `weights_cache->look_up`).
+  absl::StatusOr<std::optional<uint32_t>> TryDefinePrepackedFcSentinel(
+      const graph::Tensor& weights, const XnnFcWeightContext& fc_ctx,
+      const graph::TensorInformation* bias_info);
+  void RecordMaterializedFcUsage(const graph::Tensor& weights,
+                                 const XnnFcWeightContext& fc_ctx);
+  // Returns shared placeholder `1.0f` scale buffers for sentinel FC weights
+  // (required because XNNPACK's quantized tensor definition APIs validate and
+  // read `count` scale entries before `weights_cache->look_up`).
+  const float* GetDummyF32Scales(size_t count);
+  const bf16_t* GetDummyBf16Scales(size_t count);
+
   absl::flat_hash_map<uint32_t, uint32_t> qdint8_cache_;
+  XnnpackBuildOptions options_;
+  absl::flat_hash_map<FcSentinelKey, uint32_t> fc_sentinel_ids_;
+  absl::flat_hash_map<graph::Tensor, size_t> tensor_fingerprint_index_;
+  absl::flat_hash_map<size_t, const float*> dummy_f32_scales_;
+  absl::flat_hash_map<size_t, std::shared_ptr<const std::vector<bf16_t>>>
+      dummy_bf16_scales_;
 };
 
 // Builds an XNNPACK graph from the given outputs.
 absl::StatusOr<std::unique_ptr<XnnpackGraph>> BuildXnnpackGraph(
-    std::vector<TensorHandle> outputs);
+    std::vector<TensorHandle> outputs, XnnpackBuildOptions options = {});
 
 // Callback invoked when an `XnnpackGraph` is prepared against an
 // `xnn_weights_cache_t`, forwarding constant weight/bias fingerprints to the
@@ -152,6 +283,11 @@ void RegisterXnnWeightsCacheAliasReleaseSink(xnn_weights_cache_t cache,
 void UnregisterXnnWeightsCacheAliasReleaseSink(xnn_weights_cache_t cache);
 void NotifyXnnWeightsCacheReleaseAliases(
     xnn_weights_cache_t cache, absl::Span<const void* const> aliases);
+
+// Notifies the sink registered for `cache` with an empty span so per-thread
+// pending fingerprint state scoped to `xnn_create_runtime_v4` can be cleared
+// immediately when `CreateRuntime` exits. Thread-safe.
+void ClearXnnWeightsCachePendingFingerprints(xnn_weights_cache_t cache);
 
 }  // namespace litert::tensor
 

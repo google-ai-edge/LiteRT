@@ -254,5 +254,6 @@ cc_library(
         ":graph",
         "//tensor:buffer",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
     ],
 )

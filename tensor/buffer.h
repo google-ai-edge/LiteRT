@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -130,7 +131,13 @@ class LockedBufferSpan {
 // The main interface for buffers.
 class Buffer {
  public:
+  Buffer() : id_(NextBufferId()) {}
   virtual ~Buffer() = default;
+
+  // Returns a process-unique monotonic identifier for this `Buffer` instance
+  // (never reused after destruction), allowing caches to key on buffer identity
+  // without raw-pointer ABA hazards.
+  uint64_t id() const { return id_; }
 
   // Returns the type identifier of the buffer.
   //
@@ -234,6 +241,13 @@ class Buffer {
   // caller-owned CPU buffers.
   virtual void ReleaseMaterializedData() {}
 
+  // Appends all underlying constituent `Buffer`s owned by a composite lazy
+  // buffer (e.g. `LazyConcatBuffer`, `LazyPermutedBlockwiseBuffer`) so callers
+  // performing buffer usage analysis or concurrent eviction can account for
+  // shared parts. No-op for leaf buffers.
+  virtual void AppendConstituentBuffers(
+      std::vector<const Buffer*>* /*out*/) const {}
+
   // Returns true when the buffer owns its immutable storage or
   // deterministically materializes from an immutable backing store, making it
   // safe for derived weight-concatenation caches to key entries by buffer
@@ -257,6 +271,30 @@ class Buffer {
     }
     return absl::InvalidArgumentError("Wrong buffer type.");
   }
+
+ protected:
+  Buffer(const Buffer&) : id_(NextBufferId()) {}
+  Buffer(Buffer&&) noexcept : id_(NextBufferId()) {}
+  Buffer& operator=(const Buffer& other) {
+    if (this != &other) {
+      id_ = NextBufferId();
+    }
+    return *this;
+  }
+  Buffer& operator=(Buffer&& other) noexcept {
+    if (this != &other) {
+      id_ = NextBufferId();
+    }
+    return *this;
+  }
+
+ private:
+  static uint64_t NextBufferId() {
+    static std::atomic<uint64_t> next_id{1};
+    return next_id.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  uint64_t id_;
 };
 
 // Provides a view to constant data.
@@ -446,8 +484,11 @@ class OwningCpuBuffer : public Buffer {
       : data_(std::move(other.data_)), bytes_(std::exchange(other.bytes_, 0)) {}
 
   OwningCpuBuffer& operator=(OwningCpuBuffer&& other) {
-    data_ = std::move(other.data_);
-    bytes_ = std::exchange(other.bytes_, 0);
+    if (this != &other) {
+      Buffer::operator=(std::move(other));
+      data_ = std::move(other.data_);
+      bytes_ = std::exchange(other.bytes_, 0);
+    }
     return *this;
   }
 
