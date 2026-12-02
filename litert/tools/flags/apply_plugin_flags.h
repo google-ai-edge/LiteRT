@@ -42,6 +42,16 @@ ABSL_DECLARE_FLAG(size_t, compiler_options_max_partitions);
 
 ABSL_DECLARE_FLAG(bool, compiler_options_reject_partial_compilation);
 
+// Form of split-cache attention handed to the vendor compiler plugin:
+// "standard" (default), "transposed", or "adaptive". See
+// `LiteRtCompilerOptionsSplitCacheAttention`.
+ABSL_DECLARE_FLAG(LiteRtCompilerOptionsSplitCacheAttention,
+                  split_cache_attention);
+bool AbslParseFlag(absl::string_view text,
+                   LiteRtCompilerOptionsSplitCacheAttention* mode,
+                   std::string* error);
+std::string AbslUnparseFlag(LiteRtCompilerOptionsSplitCacheAttention mode);
+
 // Input shape overrides for compiler options.
 // The three shape-specification modes are mutually exclusive:
 //   --input_shape: Positional shapes in subgraph input index order (0, 1, ...),

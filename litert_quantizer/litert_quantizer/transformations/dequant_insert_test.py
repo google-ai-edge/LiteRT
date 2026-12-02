@@ -287,6 +287,85 @@ class DequantInsertTest(absltest.TestCase):
     # check if the graph output is updated
     self.assertEqual(subgraph.outputs[0], 9)
 
+  def test_dequant_insert_graph_output_does_not_mutate_last_op_consumer(self):
+    """Test that consumer_id == -1 does not rewrite subgraph.operators[-1]."""
+    subgraph = self._model.subgraphs[0]
+    model = self._model
+    # Tensor 7 is consumed by the last operator (op 4). Also expose it as a
+    # graph output and insert a dequant only for the graph output (-1).
+    subgraph.outputs.append(7)
+    dequant_insert.insert_dequant(
+        transformation_utils.TransformationInput(
+            tensor_id=7,
+            model=model,
+            subgraph=subgraph,
+            producer=-1,
+            consumers=[-1],
+            quant_params=qtyping.UniformQuantParams(
+                8, None, np.array([1]), np.array([0])
+            ),
+        )
+    )
+    # The graph output must point to the new dequant tensor, while the last
+    # operator (shifted from index 4 to 5) must still consume tensor 7.
+    self.assertEqual(subgraph.outputs[-1], 9)
+    self.assertEqual(subgraph.operators[5].inputs[0], 6)
+    self.assertEqual(subgraph.operators[5].inputs[1], 7)
+
+  def test_dequant_insert_op_consumer_does_not_mutate_graph_output(self):
+    """Test that subgraph.outputs is unchanged when -1 is not in consumers."""
+    subgraph = self._model.subgraphs[0]
+    model = self._model
+    # Expose tensor 4 (consumed by op 3) as a graph output too, but insert
+    # dequant only for op 3.
+    subgraph.outputs.append(4)
+    dequant_insert.insert_dequant(
+        transformation_utils.TransformationInput(
+            tensor_id=4,
+            model=model,
+            subgraph=subgraph,
+            producer=1,
+            consumers=[3],
+            quant_params=qtyping.UniformQuantParams(
+                8, None, np.array([1]), np.array([0])
+            ),
+        )
+    )
+    self.assertEqual(subgraph.operators[4].inputs[0], 9)
+    self.assertEqual(subgraph.outputs[-1], 4)
+
+  def test_dequant_insert_mixed_op_and_graph_output_consumers(self):
+    """Test insertion before first op consumer when consumers include -1."""
+    subgraph = self._model.subgraphs[0]
+    model = self._model
+    dequant_opcode = qtyping.BuiltinOperator.DEQUANTIZE
+    # Tensor 7 is a constant (producer=-1) consumed by op 4. Also expose it as
+    # a graph output and insert a dequant for both op 4 and graph output (-1).
+    subgraph.outputs.append(7)
+    post_trans_info = dequant_insert.insert_dequant(
+        transformation_utils.TransformationInput(
+            tensor_id=7,
+            model=model,
+            subgraph=subgraph,
+            producer=-1,
+            consumers=[4, -1],
+            quant_params=qtyping.UniformQuantParams(
+                8, None, np.array([1]), np.array([0])
+            ),
+        )
+    )
+    self.assertEqual(post_trans_info.op_id, 4)
+    self.assertEqual(post_trans_info.output_tensor_id, 9)
+    self.assertEqual(
+        model.operatorCodes[subgraph.operators[4].opcodeIndex].builtinCode,
+        dequant_opcode,
+    )
+    self.assertEqual(subgraph.operators[4].inputs[0], 7)
+    self.assertEqual(subgraph.operators[4].outputs[0], 9)
+    self.assertEqual(subgraph.operators[5].inputs[0], 6)
+    self.assertEqual(subgraph.operators[5].inputs[1], 9)
+    self.assertEqual(subgraph.outputs[-1], 9)
+
 
 if __name__ == "__main__":
   absltest.main()

@@ -116,10 +116,7 @@ def insert_multiply(
         ' no such ops were found.'
     )
 
-  # Find insertion point.
-  first_consumer_id = min(transformation_input.consumers)
-  op_id = max(transformation_input.producer + 1, first_consumer_id)
-
+  op_id = transformation_utils.get_insertion_op_id(transformation_input)
   transformation_input.subgraph.operators.insert(op_id, mul_op)
 
   return qtyping.TransformationInfo(
