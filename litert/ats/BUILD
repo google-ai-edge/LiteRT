@@ -1146,6 +1146,31 @@ litert_define_ats(
     soc_models = INTEL_OPENVINO_SOC_MODELS,
 )
 
+INTEL_OPENVINO_MODELS_DONT_REGISTER = [
+    # OpenVINO NPU vpux-compiler aborts (LLVM ERROR: Failed to infer result
+    # type(s) on IE.Add, non-broadcastable dimensions pair '549' and '12'):
+    "qai_hub_hf_wavlm_base_plus",
+]
+
+litert_define_ats(
+    name = "intel_openvino_models_compile_ats",
+    aot_shard_count = 24,
+    # copybara:uncomment_begin(google-only)
+    # aot_tags = [
+    # "external",
+    # "guitar",
+    # "manual",
+    # "notap",
+    # ],
+    # copybara:uncomment_end
+    backend = "intel_openvino",
+    do_register = ["ExtraModel"],
+    dont_register = INTEL_OPENVINO_MODELS_DONT_REGISTER,
+    extra_models = ["@ats_models//:ats_models"],  # copybara:comment_replace extra_models = CLASSICAL_ALL_MODELS,
+    mode = "compile_only",
+    soc_models = INTEL_OPENVINO_SOC_MODELS,
+)
+
 INTEL_OPENVINO_WINDOWS_OVERRIDES = [
     "BatchMatmul.*([34]d_f(16|32),4d_f(16|32)|4d_f(16|32),3d_f(16|32))",  # Windows Intel NPU driver (compiler 7.29) fails to offload 3D/4D broadcast BatchMatmul shapes
 ]
@@ -3658,6 +3683,7 @@ cc_library(
 #     ":google_tensor_models_compile_ats",
 #     ":qualcomm_models_compile_ats",
 #     ":mediatek_models_compile_ats",
+#     ":intel_openvino_models_compile_ats",
 # ]
 #
 # guitar_workflow_test(
