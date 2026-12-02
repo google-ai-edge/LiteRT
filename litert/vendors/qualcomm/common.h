@@ -198,7 +198,10 @@ namespace qnn {
 // Struct used as the JIT Handle, passing necessary context and tensor
 // metadata from the compiler plugin to the runtime dispatcher.
 struct QnnJitGraph {
-  Qnn_ContextHandle_t context_handle;
+  // Borrowed from the compiled result, which outlives JIT execution.
+  Qnn_ContextHandle_t context_handle = nullptr;
+  Qnn_ProfileHandle_t profile_handle = nullptr;
+
   std::string graph_name;
   std::vector<::qnn::TensorWrapper> inputs;
   std::vector<::qnn::TensorWrapper> outputs;
