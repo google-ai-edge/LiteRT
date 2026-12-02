@@ -12,9 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <array>
 #include <cstdint>
+#include <cstring>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -26,15 +29,21 @@
 #include "litert/c/litert_environment_options.h"
 #include "litert/cc/litert_common.h"
 #include "litert/cc/litert_compiled_model.h"
+#include "litert/cc/litert_element_type.h"
 #include "litert/cc/litert_environment.h"
+#include "litert/cc/litert_environment_options.h"
 #include "litert/cc/litert_expected.h"
+#include "litert/cc/litert_layout.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/cc/litert_options.h"
+#include "litert/cc/litert_ranked_tensor_type.h"
 #include "litert/cc/litert_tensor_buffer.h"
+#include "litert/cc/litert_tensor_buffer_types.h"
 #include "litert/cc/options/litert_gpu_options.h"
 #include "litert/test/common.h"
 #include "litert/test/matchers.h"
 #include "litert/test/testdata/simple_model_test_vectors.h"
+#include "vulkan/vulkan_core.h"  // from @arm_vulkan_ml_dep_vulkan_headers
 
 using testing::FloatNear;
 using testing::Pointwise;
@@ -208,6 +217,221 @@ TEST(CompiledModelVulkanTest, GpuEnvironment) {
       auto vulkan_env_2,
       env_options_2.GetOption(kLiteRtEnvOptionTagVulkanEnvironment));
   EXPECT_EQ(std::get<int64_t>(vulkan_env_1), std::get<int64_t>(vulkan_env_2));
+}
+
+struct ExternalVulkanContext {
+  VkInstance instance = VK_NULL_HANDLE;
+  VkPhysicalDevice physical_device = VK_NULL_HANDLE;
+  VkDevice device = VK_NULL_HANDLE;
+  VkQueue queue = VK_NULL_HANDLE;
+  uint32_t queue_family_index = 0;
+
+  ~ExternalVulkanContext() {
+    if (device != VK_NULL_HANDLE) {
+      vkDestroyDevice(device, nullptr);
+    }
+    if (instance != VK_NULL_HANDLE) {
+      vkDestroyInstance(instance, nullptr);
+    }
+  }
+
+  bool Init() {
+    VkApplicationInfo app_info{};
+    app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app_info.pApplicationName = "litert_compiled_model_vulkan_test";
+    app_info.apiVersion = VK_API_VERSION_1_1;
+
+    VkInstanceCreateInfo instance_info{};
+    instance_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    instance_info.pApplicationInfo = &app_info;
+    if (vkCreateInstance(&instance_info, nullptr, &instance) != VK_SUCCESS) {
+      return false;
+    }
+
+    uint32_t device_count = 0;
+    if (vkEnumeratePhysicalDevices(instance, &device_count, nullptr) !=
+            VK_SUCCESS ||
+        device_count == 0) {
+      return false;
+    }
+    std::vector<VkPhysicalDevice> physical_devices(device_count);
+    if (vkEnumeratePhysicalDevices(instance, &device_count,
+                                   physical_devices.data()) != VK_SUCCESS) {
+      return false;
+    }
+    physical_device = physical_devices[0];
+
+    uint32_t qf_count = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(physical_device, &qf_count,
+                                             nullptr);
+    std::vector<VkQueueFamilyProperties> qf_props(qf_count);
+    vkGetPhysicalDeviceQueueFamilyProperties(physical_device, &qf_count,
+                                             qf_props.data());
+    bool found_compute = false;
+    for (uint32_t i = 0; i < qf_count; ++i) {
+      if (qf_props[i].queueFlags & VK_QUEUE_COMPUTE_BIT) {
+        queue_family_index = i;
+        found_compute = true;
+        break;
+      }
+    }
+    if (!found_compute) {
+      return false;
+    }
+
+    // Enable optional extensions supported by the physical device that ML Drift
+    // may use when wrapping an external VkDevice.
+    uint32_t ext_count = 0;
+    vkEnumerateDeviceExtensionProperties(physical_device, nullptr, &ext_count,
+                                         nullptr);
+    std::vector<VkExtensionProperties> available_exts(ext_count);
+    vkEnumerateDeviceExtensionProperties(physical_device, nullptr, &ext_count,
+                                         available_exts.data());
+    constexpr std::array<const char*, 3> kOptionalExts = {
+        "VK_KHR_storage_buffer_storage_class",
+        "VK_KHR_16bit_storage",
+        "VK_KHR_shader_float16_int8",
+    };
+    std::vector<const char*> enabled_exts;
+    for (const char* ext : kOptionalExts) {
+      for (const auto& prop : available_exts) {
+        if (std::strcmp(prop.extensionName, ext) == 0) {
+          enabled_exts.push_back(ext);
+          break;
+        }
+      }
+    }
+
+    float queue_priority = 1.0f;
+    VkDeviceQueueCreateInfo queue_info{};
+    queue_info.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    queue_info.queueFamilyIndex = queue_family_index;
+    queue_info.queueCount = 1;
+    queue_info.pQueuePriorities = &queue_priority;
+
+    VkDeviceCreateInfo device_info{};
+    device_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    device_info.queueCreateInfoCount = 1;
+    device_info.pQueueCreateInfos = &queue_info;
+    device_info.enabledExtensionCount =
+        static_cast<uint32_t>(enabled_exts.size());
+    device_info.ppEnabledExtensionNames = enabled_exts.data();
+    if (vkCreateDevice(physical_device, &device_info, nullptr, &device) !=
+        VK_SUCCESS) {
+      return false;
+    }
+
+    vkGetDeviceQueue(device, queue_family_index, 0, &queue);
+    return queue != VK_NULL_HANDLE;
+  }
+};
+
+TEST(CompiledModelVulkanTest, ExternalVulkanEnvironment) {
+  // To workaround the memory leak in Nvidia's driver
+  absl::LeakCheckDisabler disable_leak_check;
+
+  ExternalVulkanContext vk_ctx;
+  ASSERT_TRUE(vk_ctx.Init());
+
+  const std::array<EnvironmentOptions::Option, 4> external_options = {
+      EnvironmentOptions::Option{EnvironmentOptions::Tag::kVulkanInstance,
+                                 reinterpret_cast<int64_t>(vk_ctx.instance)},
+      EnvironmentOptions::Option{
+          EnvironmentOptions::Tag::kVulkanPhysicalDevice,
+          reinterpret_cast<int64_t>(vk_ctx.physical_device)},
+      EnvironmentOptions::Option{EnvironmentOptions::Tag::kVulkanDevice,
+                                 reinterpret_cast<int64_t>(vk_ctx.device)},
+      EnvironmentOptions::Option{EnvironmentOptions::Tag::kVulkanQueue,
+                                 reinterpret_cast<int64_t>(vk_ctx.queue)},
+  };
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Environment external_env,
+      litert::Environment::Create(EnvironmentOptions(external_options)));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Options model_options,
+      CreateGpuOptions(TestParams({true, GpuOptions::Precision::kFp32,
+                                   GpuOptions::BufferStorageType::kBuffer})));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      CompiledModel compiled_model,
+      CompiledModel::Create(external_env,
+                            testing::GetTestFilePath(kModelFileName),
+                            model_options));
+
+  // Verify TensorBuffer::CreateManaged works on external_env after
+  // CompiledModel::Create initializes the Vulkan environment.
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TensorBuffer managed_buffer,
+      TensorBuffer::CreateManaged(
+          external_env, TensorBufferType::kVulkanBufferPacked,
+          RankedTensorType(ElementType::Float32,
+                           Layout(Dimensions({kTestInput0Size}))),
+          kTestInput0Size * sizeof(float)));
+  LITERT_ASSERT_OK_AND_ASSIGN(void* vk_buffer,
+                              managed_buffer.GetVulkanMemory());
+  EXPECT_NE(vk_buffer, nullptr);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(std::vector<TensorBuffer> input_buffers,
+                              compiled_model.CreateInputBuffers());
+  LITERT_ASSERT_OK_AND_ASSIGN(std::vector<TensorBuffer> output_buffers,
+                              compiled_model.CreateOutputBuffers());
+
+  ASSERT_TRUE(input_buffers[0].Write<float>(
+      absl::MakeConstSpan(kTestInput0Tensor, kTestInput0Size)));
+  ASSERT_TRUE(input_buffers[1].Write<float>(
+      absl::MakeConstSpan(kTestInput1Tensor, kTestInput1Size)));
+
+  ASSERT_TRUE(compiled_model.Run(input_buffers, output_buffers));
+
+  Expected<std::pair<TensorBufferScopedLock, const float*>> lock_and_address =
+      litert::TensorBufferScopedLock::Create<const float>(
+          output_buffers[0], TensorBuffer::LockMode::kRead);
+  ASSERT_TRUE(lock_and_address);
+  EXPECT_THAT(absl::MakeSpan(lock_and_address->second, kTestOutputSize),
+              Pointwise(FloatNear(1e-5), kTestOutputTensor));
+
+  // Also verify creating an external Vulkan environment with an explicit
+  // VulkanQueueFamilyIndex option.
+  const std::array<EnvironmentOptions::Option, 5> explicit_qfi_options = {
+      EnvironmentOptions::Option{EnvironmentOptions::Tag::kVulkanInstance,
+                                 reinterpret_cast<int64_t>(vk_ctx.instance)},
+      EnvironmentOptions::Option{
+          EnvironmentOptions::Tag::kVulkanPhysicalDevice,
+          reinterpret_cast<int64_t>(vk_ctx.physical_device)},
+      EnvironmentOptions::Option{EnvironmentOptions::Tag::kVulkanDevice,
+                                 reinterpret_cast<int64_t>(vk_ctx.device)},
+      EnvironmentOptions::Option{EnvironmentOptions::Tag::kVulkanQueue,
+                                 reinterpret_cast<int64_t>(vk_ctx.queue)},
+      EnvironmentOptions::Option{
+          EnvironmentOptions::Tag::kVulkanQueueFamilyIndex,
+          static_cast<int64_t>(vk_ctx.queue_family_index)},
+  };
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      Environment explicit_queue_family_index_env,
+      litert::Environment::Create(EnvironmentOptions(explicit_qfi_options)));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      CompiledModel explicit_queue_family_index_model,
+      CompiledModel::Create(explicit_queue_family_index_env,
+                            testing::GetTestFilePath(kModelFileName),
+                            model_options));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      std::vector<TensorBuffer> queue_family_index_inputs,
+      explicit_queue_family_index_model.CreateInputBuffers());
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      std::vector<TensorBuffer> queue_family_index_outputs,
+      explicit_queue_family_index_model.CreateOutputBuffers());
+  ASSERT_TRUE(queue_family_index_inputs[0].Write<float>(
+      absl::MakeConstSpan(kTestInput0Tensor, kTestInput0Size)));
+  ASSERT_TRUE(queue_family_index_inputs[1].Write<float>(
+      absl::MakeConstSpan(kTestInput1Tensor, kTestInput1Size)));
+  ASSERT_TRUE(explicit_queue_family_index_model.Run(
+      queue_family_index_inputs, queue_family_index_outputs));
+  auto queue_family_index_lock =
+      litert::TensorBufferScopedLock::Create<const float>(
+          queue_family_index_outputs[0], TensorBuffer::LockMode::kRead);
+  ASSERT_TRUE(queue_family_index_lock);
+  EXPECT_THAT(absl::MakeSpan(queue_family_index_lock->second, kTestOutputSize),
+              Pointwise(FloatNear(1e-5), kTestOutputTensor));
 }
 
 }  // namespace
