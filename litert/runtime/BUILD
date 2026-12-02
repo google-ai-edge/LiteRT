@@ -668,6 +668,52 @@ cc_test(
     ],
 )
 
+cc_library(
+    name = "shape_specialization_utils",
+    srcs = ["shape_specialization_utils.cc"],
+    hdrs = ["shape_specialization_utils.h"],
+    deps = [
+        ":magic_number_utils",
+        "//litert/c:litert_common",
+        "//litert/c:litert_environment_options",
+        "//litert/c:litert_layout",
+        "//litert/c:litert_model_types",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_macros",
+        "//litert/cc/internal:litert_consts",
+        "//litert/compiler/plugin:litert_compiler_options",
+        "//litert/core/model",
+        "//tflite/core:cc_api_stable",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "shape_specialization_utils_test",
+    srcs = ["shape_specialization_utils_test.cc"],
+    data = [
+        "//litert/test:testdata/magic_number_composite.tflite",
+        "//litert/test:testdata/model_magic_test.tflite",
+        "//litert/test:testdata/simple_add_dynamic_shape_signature.tflite",
+    ],
+    deps = [
+        ":magic_number_utils",
+        ":shape_specialization_utils",
+        "//litert/c:litert_environment_options",
+        "//litert/c:litert_model_types",
+        "//litert/compiler/plugin:litert_compiler_options",
+        "//litert/core/model",
+        "//litert/core/model:model_load",
+        "//litert/test:common",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cc_test(
     name = "magic_number_utils_test",
     srcs = ["magic_number_utils_test.cc"],
