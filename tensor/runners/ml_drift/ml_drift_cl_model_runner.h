@@ -19,11 +19,13 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <utility>
 
 #include "absl/base/attributes.h"  // from @com_google_absl
+#include "absl/cleanup/cleanup.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
@@ -43,6 +45,7 @@ limitations under the License.
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "ml_drift/common/tensor.h"  // from @ml_drift
 #include "tensor/backends/ml_drift/ml_drift_buffer.h"
+#include "tensor/backends/ml_drift/ml_drift_helpers.h"
 #include "tensor/buffer.h"
 #include "tensor/runners/litert/litert_buffer.h"
 #include "tensor/runners/ml_drift/ml_drift_model_runner_base.h"
@@ -116,10 +119,105 @@ struct MlDriftClBackend {
     return ctx->GetTensor(id);
   }
 
+  static bool UseStagingUploadForConstTensor(
+      Environment* env, const ml_drift::TensorDescriptor& desc,
+      size_t data_size) {
+    constexpr size_t kMinStagingBytes = 64 * 1024;
+    if (data_size < kMinStagingBytes) return false;
+    const ml_drift::TensorStorageType storage = desc.GetStorageType();
+    if (storage != ml_drift::TensorStorageType::kBuffer &&
+        storage != ml_drift::TensorStorageType::kImageBuffer) {
+      return false;
+    }
+    if (env->device().GetInfo().IsMali()) {
+      // Mali OpenCL returns incorrect results when uploading via a staging
+      // buffer (matches LiteRT's `GpuInferenceContextOpenCl`).
+      return false;
+    }
+    return BoolFromEnv("LRT_CL_STAGING_UPLOAD").value_or(true);
+  }
+
   static absl::Status CreateConstTensor(Environment* env,
                                         const ml_drift::TensorDescriptor& desc,
                                         Tensor* tensor) {
+    const auto& data = desc.GetData();
+    if (!data.empty() &&
+        UseStagingUploadForConstTensor(env, desc, data.size())) {
+      ml_drift::TensorDescriptor desc_without_data;
+      desc.CopyWithoutData(&desc_without_data);
+      LRT_TENSOR_RETURN_IF_ERROR(
+          tensor->CreateFromDescriptor(desc_without_data, env->context()));
+      return WriteConstDataViaStaging(env, data, tensor);
+    }
     return tensor->CreateFromDescriptor(desc, env->context());
+  }
+
+  // Uploads `data` into a `kBuffer`/`kImageBuffer` `tensor` through a
+  // short-lived `CL_MEM_ALLOC_HOST_PTR` staging buffer. Unlike
+  // `ml_drift::cl::Tensor::WriteDataViaStaging`, this checks that `data` covers
+  // the tensor and, on failure, releases only the staging buffer: the tensor
+  // keeps sole ownership of its `cl_mem`, so `Tensor::Release()` cannot release
+  // it twice.
+  ABSL_ATTRIBUTE_NO_SANITIZE_CFI
+  static absl::Status WriteConstDataViaStaging(Environment* env,
+                                               absl::Span<const uint8_t> data,
+                                               Tensor* tensor) {
+    const size_t size = tensor->GetMemorySizeInBytes();
+    if (data.size() < size) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Constant tensor data has ", data.size(), " bytes, expected ", size));
+    }
+    cl_mem dst = tensor->GetMemoryPtrForWriting();
+    if (dst == nullptr) {
+      return absl::InternalError("Constant tensor memory is null");
+    }
+    if (size == 0) return absl::OkStatus();
+    cl_command_queue queue = env->queue()->queue();
+    cl_int error = CL_SUCCESS;
+    cl_mem staging = ml_drift::cl::clCreateBuffer(
+        env->context().context(), CL_MEM_READ_ONLY | CL_MEM_ALLOC_HOST_PTR,
+        size, nullptr, &error);
+    if (staging == nullptr || error != CL_SUCCESS) {
+      return absl::ResourceExhaustedError(
+          absl::StrCat("clCreateBuffer(CL_MEM_ALLOC_HOST_PTR) of ", size,
+                       " bytes: ", ml_drift::cl::CLErrorCodeToString(error)));
+    }
+    // OpenCL defers the release until enqueued commands using it complete.
+    const absl::Cleanup release_staging = [staging] {
+      ReleaseMemObject(staging);
+    };
+    void* mapped = ml_drift::cl::clEnqueueMapBuffer(
+        queue, staging, CL_TRUE, CL_MAP_WRITE, /*offset=*/0, size,
+        /*num_events_in_wait_list=*/0, nullptr, nullptr, &error);
+    if (mapped == nullptr || error != CL_SUCCESS) {
+      return absl::InternalError(
+          absl::StrCat("Failed to map staging buffer: ",
+                       ml_drift::cl::CLErrorCodeToString(error)));
+    }
+    std::memcpy(mapped, data.data(), size);
+    error = ml_drift::cl::clEnqueueUnmapMemObject(queue, staging, mapped,
+                                                  /*num_events_in_wait_list=*/0,
+                                                  nullptr, nullptr);
+    if (error != CL_SUCCESS) {
+      return absl::InternalError(
+          absl::StrCat("Failed to unmap staging buffer: ",
+                       ml_drift::cl::CLErrorCodeToString(error)));
+    }
+    error = ml_drift::cl::clEnqueueCopyBuffer(
+        queue, staging, dst, /*src_offset=*/0, /*dst_offset=*/0, size,
+        /*num_events_in_wait_list=*/0, nullptr, nullptr);
+    if (error != CL_SUCCESS) {
+      return absl::InternalError(
+          absl::StrCat("Failed to enqueue staging copy: ",
+                       ml_drift::cl::CLErrorCodeToString(error)));
+    }
+    error = ml_drift::cl::clFinish(queue);
+    if (error != CL_SUCCESS) {
+      return absl::InternalError(
+          absl::StrCat("Failed to finish staging copy: ",
+                       ml_drift::cl::CLErrorCodeToString(error)));
+    }
+    return absl::OkStatus();
   }
 
   // Creates a constant tensor with the layout of `desc` (without data) holding
@@ -157,6 +255,13 @@ struct MlDriftClBackend {
     desc.CopyWithoutData(&desc_without_data);
     LRT_TENSOR_RETURN_IF_ERROR(
         tensor->CreateFromDescriptor(desc_without_data, env->context()));
+    if (UseStagingUploadForConstTensor(env, desc_without_data, data.size())) {
+      // On Adreno OpenCL, uploading large `kBuffer`/`kImageBuffer` weights via
+      // a short-lived staging buffer (`clEnqueueCopyBuffer`) avoids permanently
+      // CPU-mapping the destination `cl_mem` into the process's `RssFile`/
+      // `RssShmem`, cutting warm GPU Peak RSS by ~1-2 GB.
+      return WriteConstDataViaStaging(env, data, tensor);
+    }
     return tensor->WriteData(data.data(), env->queue(), /*async=*/false);
   }
 
