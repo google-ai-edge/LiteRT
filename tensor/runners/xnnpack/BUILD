@@ -58,6 +58,7 @@ cc_test(
         "//tensor:buffer",
         "//tensor:datatypes",
         "//tensor/backends/xnnpack:arithmetic",
+        "//tensor/backends/xnnpack:conversion",
         "//tensor/backends/xnnpack:graph",
         "//tensor/runners/common_nnpack:runner_test_suite",
         "@XNNPACK",

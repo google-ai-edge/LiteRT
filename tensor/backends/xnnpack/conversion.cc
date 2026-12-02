@@ -174,6 +174,33 @@ absl::Status XnnpackBuildContext::CreateSubgraph(size_t external_value_ids,
   return absl::OkStatus();
 }
 
+namespace {
+
+thread_local bool g_force_bias_qb4w_for_testing = false;
+
+}  // namespace
+
+bool XnnpackBuildContext::ShouldBiasSignedQb4wToZeroPoint8() {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  // Arm64 KleidiAI `qp8_f32_qb4w` kernels require unsigned nibbles (`zp = 8`).
+  return true;
+#else
+  // Avoid allocating a biased copy on non-Arm64 hosts unless forced in tests.
+  return g_force_bias_qb4w_for_testing;
+#endif
+}
+
+XnnpackBuildContext::ScopedForceBiasQb4wForTesting::
+    ScopedForceBiasQb4wForTesting(bool force)
+    : prev_(g_force_bias_qb4w_for_testing) {
+  g_force_bias_qb4w_for_testing = force;
+}
+
+XnnpackBuildContext::ScopedForceBiasQb4wForTesting::
+    ~ScopedForceBiasQb4wForTesting() {
+  g_force_bias_qb4w_for_testing = prev_;
+}
+
 absl::Status XnnpackBuildContext::DefineTensorValue(const graph::Tensor& tensor,
                                                     NnpackValue& value) {
   const auto& info = value.info;
@@ -424,8 +451,8 @@ absl::Status XnnpackBuildContext::DefineTensorValue(const graph::Tensor& tensor,
       const int32_t zero_point = *uniform_zp;
       int32_t xnn_zero_point = zero_point;
       XnnpackGraph::BiasedQb4wBuffer* biased_entry = nullptr;
-      if (info.type == Type::kI4 && zero_point == 0 && data_ptr != nullptr &&
-          !is_external) {
+      if (ShouldBiasSignedQb4wToZeroPoint8() && info.type == Type::kI4 &&
+          zero_point == 0 && data_ptr != nullptr && !is_external) {
         // Convert signed 4-bit nibbles `[-8, 7]` (`zero_point = 0`) to unsigned
         // `[0, 15]` (`zero_point = 8`) via `byte ^ 0x88` so XNNPACK can
         // dispatch Arm64 KleidiAI `qp8_f32_qb4w` kernels (which require
