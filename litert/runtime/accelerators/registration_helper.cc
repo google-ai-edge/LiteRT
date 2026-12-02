@@ -25,6 +25,7 @@
 #include "litert/c/internal/litert_tensor_buffer_registry.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_environment_options.h"
+#include "litert/c/litert_tensor_buffer_types.h"
 #include "litert/cc/internal/litert_shared_library.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
@@ -95,16 +96,29 @@ LiteRtStatus RegisterAcceleratorFromDef(
 
   for (size_t i = 0;
        i < accelerator_def->buffer_handlers.num_supported_buffer_types; ++i) {
+    const LiteRtTensorBufferType buffer_type =
+        accelerator_def->buffer_handlers.supported_buffer_types[i];
+    LiteRtEnvOptionTag device_tag = accelerator_def->buffer_handlers.device_tag;
+    LiteRtEnvOptionTag queue_tag = accelerator_def->buffer_handlers.queue_tag;
+    // Hybrid GPU accelerators register both OpenCL and WebGPU buffer types
+    // under one LiteRtCustomTensorBufferHandlersDef whose device_tag/queue_tag
+    // can only name a single backend. Map each GPU buffer family to its own
+    // environment tags so CustomBuffer resolves resources from the owning
+    // LiteRtEnvironment.
+    if (IsOpenClMemory(buffer_type)) {
+      device_tag = kLiteRtEnvOptionTagOpenClContext;
+      queue_tag = kLiteRtEnvOptionTagOpenClCommandQueue;
+    } else if (IsWebGpuMemory(buffer_type)) {
+      device_tag = kLiteRtEnvOptionTagWebGpuDevice;
+      queue_tag = kLiteRtEnvOptionTagWebGpuQueue;
+    }
     LITERT_RETURN_IF_ERROR(LiteRtRegisterTensorBufferHandlers(
-        env, accelerator_def->buffer_handlers.supported_buffer_types[i],
-        accelerator_def->buffer_handlers.create_func,
+        env, buffer_type, accelerator_def->buffer_handlers.create_func,
         accelerator_def->buffer_handlers.destroy_func,
         accelerator_def->buffer_handlers.lock_func,
         accelerator_def->buffer_handlers.unlock_func,
         accelerator_def->buffer_handlers.clear_func,
-        accelerator_def->buffer_handlers.import_func,
-        accelerator_def->buffer_handlers.device_tag,
-        accelerator_def->buffer_handlers.queue_tag));
+        accelerator_def->buffer_handlers.import_func, device_tag, queue_tag));
   }
 
   return kLiteRtStatusOk;

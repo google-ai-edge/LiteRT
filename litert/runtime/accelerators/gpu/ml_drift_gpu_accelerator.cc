@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include <atomic>
 #include <cstddef>
 #include <memory>
 #include <utility>
@@ -21,7 +20,6 @@
 #include "litert/c/internal/litert_accelerator_def.h"
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/internal/litert_runtime_context.h"
-#include "litert/c/litert_any.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_custom_tensor_buffer.h"
 #include "litert/c/litert_environment_options.h"
@@ -29,7 +27,6 @@
 #include "litert/c/litert_tensor_buffer_types.h"
 #include "litert/c/options/litert_gpu_options.h"
 #include "litert/cc/litert_macros.h"
-#include "litert/core/environment.h"
 #include "litert/core/options.h"
 #include "litert/runtime/accelerators/gpu/ml_drift_delegate_create.h"
 #include "ml_drift_delegate/delegate/buffer_handler_opencl.h"
@@ -45,21 +42,6 @@ struct HybridMemoryInfo : public HwMemoryInfo {
   LiteRtGpuBackend backend;
   HwMemoryInfoPtr real_info;
 };
-
-void ResolveOpenClResources(LiteRtEnvironment active_env,
-                            LiteRtGpuDeviceId& device_id,
-                            LiteRtGpuQueueId& queue_id) {
-  if (active_env != nullptr) {
-    auto option = active_env->GetOption(kLiteRtEnvOptionTagOpenClContext);
-    if (option.has_value() && option->type == kLiteRtAnyTypeInt) {
-      device_id = reinterpret_cast<void*>(option->int_value);
-    }
-    option = active_env->GetOption(kLiteRtEnvOptionTagOpenClCommandQueue);
-    if (option.has_value() && option->type == kLiteRtAnyTypeInt) {
-      queue_id = reinterpret_cast<void*>(option->int_value);
-    }
-  }
-}
 
 LiteRtStatus FinalizeHybridMemoryInfo(std::unique_ptr<HybridMemoryInfo> wrapper,
                                       HwMemoryInfoPtr* hw_memory_info) {
@@ -126,7 +108,6 @@ class GpuAccelerator {
                                      LiteRtAcceleratorConst accelerator,
                                      LiteRtOptions options,
                                      LiteRtDelegateWrapper* delegate_wrapper) {
-    active_env_.store(env);
     litert::TfLiteDelegatePtr delegate_ptr{nullptr, nullptr};
     LITERT_RETURN_IF_ERROR(CreateGpuDelegateImpl(
         runtime_context, env, accelerator, options, delegate_ptr));
@@ -164,18 +145,6 @@ class GpuAccelerator {
                                       HwMemoryInfoPtr* hw_memory_info);
 
  private:
-  // The GPU backend and the LiteRT environment of the most recently created
-  // delegate. They are process-wide because the CreateGpuMemory() and
-  // ImportGpuMemory() accelerator callbacks receive no environment, and they
-  // may be read by a thread creating a GPU tensor buffer while another thread
-  // creates a delegate, e.g. when two engines are initialized concurrently.
-  // std::atomic makes those unsynchronized reads and writes well-defined. A
-  // mutex would not add anything: each field is an independent last-writer-wins
-  // value, nothing is read-modify-written, and there is no invariant spanning
-  // both fields which would need to be updated atomically.
-  static std::atomic<LiteRtGpuBackend> active_backend_;
-  static std::atomic<LiteRtEnvironment> active_env_;
-
   static LiteRtStatus CreateGpuDelegateImpl(
       LiteRtRuntimeContext* runtime_context, LiteRtEnvironment env,
       LiteRtAcceleratorConst accelerator, LiteRtOptions options,
@@ -194,7 +163,6 @@ class GpuAccelerator {
       }
     }
     if (backend == kLiteRtGpuBackendWebGpu) {
-      active_backend_.store(kLiteRtGpuBackendWebGpu);
       auto delegate_options =
           litert::ml_drift::MlDriftWebGpuDelegateDefaultOptionsPtr();
       if (delegate_options && options) {
@@ -210,7 +178,6 @@ class GpuAccelerator {
           litert::ml_drift::CreateMlDriftWebGpuDelegate, delegate_ptr);
     }
 #endif  // LITERT_HAS_WEBGPU_SUPPORT
-    active_backend_.store(kLiteRtGpuBackendOpenCl);
     auto delegate_options =
         litert::ml_drift::MlDriftClDelegateDefaultOptionsPtr();
     if (delegate_options && options) {
@@ -229,26 +196,21 @@ class GpuAccelerator {
   LiteRtHwAcceleratorSet hardware_support_;
 };
 
-std::atomic<LiteRtGpuBackend> GpuAccelerator::active_backend_{
-    kLiteRtGpuBackendAutomatic};
-std::atomic<LiteRtEnvironment> GpuAccelerator::active_env_{nullptr};
-
 LiteRtStatus GpuAccelerator::CreateGpuMemory(
     LiteRtGpuDeviceId device_id, LiteRtGpuQueueId queue_id,
     const LiteRtRankedTensorType* tensor_type,
     LiteRtTensorBufferType buffer_type, size_t bytes, size_t packed_bytes,
     HwMemoryInfoPtr* hw_memory_info) {
   auto wrapper = std::make_unique<HybridMemoryInfo>();
-  const LiteRtGpuBackend backend = active_backend_.load();
-  wrapper->backend = backend;
 
   LiteRtStatus status;
-  if (backend == kLiteRtGpuBackendWebGpu) {
+  if (IsWebGpuMemory(buffer_type)) {
+    wrapper->backend = kLiteRtGpuBackendWebGpu;
     status =
         LiteRtCreateWebGpuMemory(device_id, queue_id, tensor_type, buffer_type,
                                  bytes, packed_bytes, &wrapper->real_info);
   } else {
-    ResolveOpenClResources(active_env_.load(), device_id, queue_id);
+    wrapper->backend = kLiteRtGpuBackendOpenCl;
     status =
         LiteRtCreateOpenClMemory(device_id, queue_id, tensor_type, buffer_type,
                                  bytes, packed_bytes, &wrapper->real_info);
@@ -308,16 +270,15 @@ LiteRtStatus GpuAccelerator::ImportGpuMemory(
     LiteRtTensorBufferType buffer_type, HwMemoryHandle hw_buffer_handle,
     size_t bytes, size_t packed_bytes, HwMemoryInfoPtr* hw_memory_info) {
   auto wrapper = std::make_unique<HybridMemoryInfo>();
-  const LiteRtGpuBackend backend = active_backend_.load();
-  wrapper->backend = backend;
 
   LiteRtStatus status;
-  if (backend == kLiteRtGpuBackendWebGpu) {
+  if (IsWebGpuMemory(buffer_type)) {
+    wrapper->backend = kLiteRtGpuBackendWebGpu;
     status = LiteRtImportWebGpuMemory(device_id, queue_id, tensor_type,
                                       buffer_type, hw_buffer_handle, bytes,
                                       packed_bytes, &wrapper->real_info);
   } else {
-    ResolveOpenClResources(active_env_.load(), device_id, queue_id);
+    wrapper->backend = kLiteRtGpuBackendOpenCl;
     status = LiteRtImportOpenClMemory(device_id, queue_id, tensor_type,
                                       buffer_type, hw_buffer_handle, bytes,
                                       packed_bytes, &wrapper->real_info);
