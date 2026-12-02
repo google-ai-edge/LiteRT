@@ -2397,10 +2397,32 @@ std::optional<QsaIndexerOp> ParseQsaIndexerUpdate(const Op& op) {
 // [1, S, block_topk] int32, mask [1, 1, S, L]) -> [1, S, Hq, D]:
 // trtllm/qsa_sparse_attention.h. Attributes compress_ratio (4), block_topk,
 // scale (1), k_ts_idx (2) and v_ts_idx (3). The caches are the results of an
-// in-place odml.cache_update or inputs of the graph.
+// in-place odml.cache_update or inputs of the graph; or INT8 caches of
+// symmetric per-tensor quantization, read as the model stores them
+// (IsGeneralCacheSource), where the model quantizes its caches.
 struct SparseSdpaOp {
   LiteRtNvidiaQsaAttentionParams params{};
+  bool int8_caches = false;
 };
+
+// Why the sparse attention plugin cannot read an INT8 cache as it is stored,
+// or null if it can.
+const char* Int8SparseCacheObstacle(const Tensor& cache) {
+  if (cache.ElementType() != litert::ElementType::Int8) {
+    return "is not INT8 like the key cache";
+  }
+  if (cache.QTypeId() != kLiteRtQuantizationPerTensor) {
+    return "is not quantized per tensor";
+  }
+  const auto q = cache.PerTensorQuantization();
+  if (!std::isfinite(q.scale) || q.scale <= 0.0f) {
+    return "has no positive finite scale";
+  }
+  if (q.zero_point != 0) {
+    return "has a zero point other than 0";
+  }
+  return nullptr;
+}
 
 std::optional<SparseSdpaOp> ParseSparseSdpaTransposed(const Op& op) {
   if (op.Inputs().size() != 5 || op.Outputs().size() != 1) {
@@ -2408,6 +2430,20 @@ std::optional<SparseSdpaOp> ParseSparseSdpaTransposed(const Op& op) {
   }
   SparseSdpaOp result;
   auto& p = result.params;
+  const auto& in = op.Inputs();
+  result.int8_caches = in[1].ElementType() == litert::ElementType::Int8;
+  // Over INT8 caches a composite this form does not take stays on the CPU:
+  // the log says what keeps it there, once per op and scan.
+  const auto refuse =
+      [&](const std::string& why) -> std::optional<SparseSdpaOp> {
+    if (result.int8_caches) {
+      LITERT_LOG(LITERT_WARNING,
+                 "NVIDIA TensorRT-RTX: the sparse attention over the INT8 "
+                 "caches at tensor %u stays on the CPU: %s",
+                 in[1].TensorIndex(), why.c_str());
+    }
+    return std::nullopt;
+  };
   p.scale = 1.0f;
   int32_t block_topk = 512;
   CompositeOptions options;
@@ -2417,31 +2453,59 @@ std::optional<SparseSdpaOp> ParseSparseSdpaTransposed(const Op& op) {
     if (!QsaCompressRatioIsFour(map) ||
         (!map["k_ts_idx"].IsNull() && map["k_ts_idx"].AsInt32() != 2) ||
         (!map["v_ts_idx"].IsNull() && map["v_ts_idx"].AsInt32() != 3)) {
-      return std::nullopt;
+      return refuse(
+          "its compress_ratio is not 4, or the time axes of its "
+          "caches are not 2 and 3");
     }
     if (!map["block_topk"].IsNull()) block_topk = map["block_topk"].AsInt32();
     if (!map["scale"].IsNull()) p.scale = map["scale"].AsFloat();
   }
-  const auto& in = op.Inputs();
   const auto qd = StaticRank4Dims(in[0]);
   const auto kd = StaticRank4Dims(in[1]);
   if (!qd || !kd || !IsFloatLike(in[0].ElementType()) ||
       in[0].QTypeId() != kLiteRtQuantizationNone || in[0].HasWeights()) {
-    return std::nullopt;
+    return refuse(
+        "its query is not a runtime float tensor of static rank 4, "
+        "or its key cache is not of static rank 4");
   }
   const int32_t heads = (*qd)[1], rows = (*qd)[2], dim = (*qd)[3];
   const int32_t kv_heads = (*kd)[1], len = (*kd)[2];
-  if ((*qd)[0] != 1 || (*kd)[0] != 1 || (*kd)[3] != dim ||
-      !IsFp16StoredCacheType(in[1].ElementType()) ||
-      in[1].QTypeId() != kLiteRtQuantizationNone ||
-      in[2].ElementType() != in[1].ElementType() ||
-      !TensorHasShape(in[2], {1, kv_heads, dim, len}) ||
-      in[3].ElementType() != litert::ElementType::Int32 ||
-      !TensorHasShape(in[3], {1, rows, block_topk}) ||
-      !IsQsaMask(in[4], rows, len) ||
-      !IsFloatLike(op.Outputs()[0].ElementType()) ||
-      !TensorHasShape(op.Outputs()[0], {1, rows, heads, dim})) {
+  if (result.int8_caches) {
+    // A scale each and no zero point, and the raw tensors of the
+    // FP16-activation mode.
+    if (!Fp16ActivationsEnabled()) {
+      return refuse("INT8 caches need FP16 activations");
+    }
+    for (int i : {1, 2}) {
+      if (const char* obstacle = Int8SparseCacheObstacle(in[i])) {
+        return refuse(
+            std::string(i == 1 ? "its key cache " : "its value cache ") +
+            obstacle);
+      }
+    }
+  } else if (!IsFp16StoredCacheType(in[1].ElementType()) ||
+             in[1].QTypeId() != kLiteRtQuantizationNone) {
     return std::nullopt;
+  }
+  if ((*qd)[0] != 1 || (*kd)[0] != 1 || (*kd)[3] != dim) {
+    return refuse(
+        "its query is not [1, Hq, S, D], or its key cache not "
+        "[1, H, L, D]");
+  }
+  if (in[2].ElementType() != in[1].ElementType() ||
+      !TensorHasShape(in[2], {1, kv_heads, dim, len})) {
+    return refuse("its value cache is not [1, H, D, L]");
+  }
+  if (in[3].ElementType() != litert::ElementType::Int32 ||
+      !TensorHasShape(in[3], {1, rows, block_topk})) {
+    return refuse("its block indices are not INT32 [1, S, block_topk]");
+  }
+  if (!IsQsaMask(in[4], rows, len)) {
+    return refuse("its mask is not a bool or float [1, 1, S, L]");
+  }
+  if (!IsFloatLike(op.Outputs()[0].ElementType()) ||
+      !TensorHasShape(op.Outputs()[0], {1, rows, heads, dim})) {
+    return refuse("its result is not a float [1, S, Hq, D]");
   }
   p.rows = rows;
   p.q_heads = heads;
@@ -2451,14 +2515,33 @@ std::optional<SparseSdpaOp> ParseSparseSdpaTransposed(const Op& op) {
   p.block_topk = block_topk;
   p.q_type = kLiteRtNvidiaQsaFloat32;
   p.cache_type = kLiteRtNvidiaQsaFloat16;
+  if (result.int8_caches) {
+    // As the model stores them: the values as columns.
+    p.cache_type = kLiteRtNvidiaQsaCacheInt8;
+    p.value_columns = 1;
+    p.k_scale = in[1].PerTensorQuantization().scale;
+    p.v_scale = in[2].PerTensorQuantization().scale;
+  }
   p.mask_type = in[4].ElementType() == litert::ElementType::Bool
                     ? kLiteRtNvidiaQsaMaskBool
                     : kLiteRtNvidiaQsaMaskFloat;
-  if (!LiteRtNvidiaQsaAttentionSupports(&p)) return std::nullopt;
+  if (!LiteRtNvidiaQsaAttentionSupports(&p)) {
+    return refuse(
+        "the kernels do not take its shape "
+        "(trtllm/qsa_sparse_attention.h)");
+  }
   // The caches are what an in-place cache update wrote, or inputs of the
   // graph.
   for (int i : {1, 2}) {
     if (in[i].IsSubgraphInput()) continue;
+    if (result.int8_caches) {
+      if (!IsGeneralCacheSource(in[i])) {
+        return refuse(
+            "a cache is neither an input of the graph nor the "
+            "result of an odml.cache_update into INT8 caches");
+      }
+      continue;
+    }
     const auto producer = in[i].GetDefiningOp();
     if (!producer || producer->Code() != kLiteRtOpCodeShloComposite ||
         CompositeOpName(*producer) != "odml.cache_update" ||
@@ -17336,7 +17419,8 @@ class TensorRtGraphBuilder {
   // odml.sparse_sdpa_transposed as the QSA attention plugin
   // (ParseSparseSdpaTransposed), over the caches as this network holds them:
   // the in-place updates' results (FP16, the value cache as rows when only
-  // attention reads it) or the graph's cache inputs.
+  // attention reads it) or the graph's cache inputs; INT8 caches raw, as
+  // the graph's inputs or as their updates wrote them.
   Expected<void> LowerCompositeSparseSdpa(const Op& op) {
     const auto parsed = ParseSparseSdpaTransposed(op);
     if (!parsed.has_value()) {
@@ -17349,7 +17433,14 @@ class TensorRtGraphBuilder {
     nvinfer1::ITensor* caches[2] = {nullptr, nullptr};
     for (int i = 0; i < 2; ++i) {
       const Tensor cache = in[1 + i];
-      if (cache.IsSubgraphInput()) {
+      if (parsed->int8_caches) {
+        caches[i] = RawInt8Cache(cache.Get());
+        if (caches[i] == nullptr) {
+          return Error(kLiteRtStatusErrorUnsupported,
+                       "An INT8 cache of the QSA attention is not in the "
+                       "network as INT8");
+        }
+      } else if (cache.IsSubgraphInput()) {
         const auto raw = raw_input_map_.find(cache.Get());
         if (raw == raw_input_map_.end() || raw->second == nullptr) {
           return Error(kLiteRtStatusErrorUnsupported,
@@ -17360,18 +17451,21 @@ class TensorRtGraphBuilder {
         LITERT_ASSIGN_OR_RETURN(caches[i], GetTensor(cache));
       }
     }
-    if (caches[0]->getType() != nvinfer1::DataType::kHALF &&
+    if (!parsed->int8_caches &&
+        caches[0]->getType() != nvinfer1::DataType::kHALF &&
         caches[0]->getType() != nvinfer1::DataType::kFLOAT) {
       return Error(kLiteRtStatusErrorUnsupported,
                    "QSA attention caches must be FP16 or FP32");
     }
-    if (caches[1]->getType() != caches[0]->getType()) {
+    if (!parsed->int8_caches && caches[1]->getType() != caches[0]->getType()) {
       LITERT_ASSIGN_OR_RETURN(caches[1],
                               AddCastTensor(caches[1], caches[0]->getType()));
     }
     // The value cache: rows [1, H, L, D] when held transposed, else the
-    // model's columns [1, H, D, L] (through any view of them).
-    const bool rows = transposed_caches_.count(in[2].Get()) != 0;
+    // model's columns [1, H, D, L] (through any view of them). INT8 caches
+    // are never held transposed.
+    const bool rows =
+        !parsed->int8_caches && transposed_caches_.count(in[2].Get()) != 0;
     nvinfer1::Dims value_dims{};
     value_dims.nbDims = 4;
     value_dims.d[0] = 1;
@@ -17386,8 +17480,8 @@ class TensorRtGraphBuilder {
     }
     LITERT_ASSIGN_OR_RETURN(auto* topk, GetTensor(in[3]));
     LITERT_ASSIGN_OR_RETURN(auto* mask, GetQsaMask(in[4]));
-    TrtPtr<nvinfer1::IPluginV3> plugin(
-        CreateQsaAttentionPlugin(p.scale, /*value_columns=*/!rows));
+    TrtPtr<nvinfer1::IPluginV3> plugin(CreateQsaAttentionPlugin(
+        p.scale, /*value_columns=*/!rows, p.k_scale, p.v_scale));
     if (!plugin) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to create the QSA attention plugin");
@@ -17406,9 +17500,10 @@ class TensorRtGraphBuilder {
     owned_plugins_.push_back(std::move(plugin));
     LITERT_LOG(LITERT_INFO,
                "NVIDIA TensorRT-RTX QSA attention: %d rows, %d heads on %d of "
-               "%d, %d keys, top %d blocks, values as %s",
+               "%d, %d keys, top %d blocks, values as %s%s",
                p.rows, p.q_heads, p.kv_heads, p.head_dim, p.cache_len,
-               p.block_topk, rows ? "rows" : "columns");
+               p.block_topk, rows ? "rows" : "columns",
+               parsed->int8_caches ? ", INT8 caches" : "");
     return SetOutputTensor(op.Outputs()[0], layer->getOutput(0));
   }
 

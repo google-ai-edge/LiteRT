@@ -18,7 +18,8 @@
 // completed block, right-padded chunks, fewer blocks than block_topk, ties,
 // repeated and out-of-range selections, rows that see nothing), random
 // shapes and types, the 27B's shapes up to a 128k context, and the row model
-// of the batched and tree steps.
+// of the batched and tree steps; and INT8 caches against FP32 caches of the
+// reals they hold.
 
 #include <algorithm>
 #include <cmath>
@@ -974,11 +975,32 @@ struct AttentionCase {
   ref::AttentionShape shape;
   int32_t q_type = kLiteRtNvidiaQsaFloat32;
   int32_t cache_type = kLiteRtNvidiaQsaFloat32;
+  // Of INT8 caches.
+  float k_scale = 0.0f;
+  float v_scale = 0.0f;
   bool bool_mask = true;
   std::vector<float> q, k, v;
   std::vector<int32_t> topk;
   HostMask mask{1, 4};
 };
+
+// A cache's floats in its element type: AsType, or for INT8 caches the
+// nearest int8 values of `scale` (saturated), which the kernel then sees as
+// the FP32 products of the two.
+Typed AsCache(const std::vector<float>& values, int32_t type, float scale) {
+  if (type != kLiteRtNvidiaQsaCacheInt8) return AsType(values, type);
+  Typed typed;
+  typed.bytes.resize(values.size());
+  typed.held.resize(values.size());
+  for (size_t i = 0; i < values.size(); ++i) {
+    const float rounded = std::nearbyint(values[i] / scale);
+    const int8_t value =
+        static_cast<int8_t>(std::min(127.0f, std::max(-128.0f, rounded)));
+    typed.bytes[i] = static_cast<uint8_t>(value);
+    typed.held[i] = static_cast<float>(value) * scale;
+  }
+  return typed;
+}
 
 std::vector<float> RunAttention(const AttentionCase& c,
                                 const LiteRtNvidiaQsaRows* rows = nullptr,
@@ -998,10 +1020,12 @@ std::vector<float> RunAttention(const AttentionCase& c,
                      : c.bool_mask   ? kLiteRtNvidiaQsaMaskBool
                                      : kLiteRtNvidiaQsaMaskFloat;
   params.scale = s.scale;
+  params.k_scale = c.k_scale;
+  params.v_scale = c.v_scale;
   EXPECT_TRUE(LiteRtNvidiaQsaAttentionSupports(&params));
   const Typed q = AsType(c.q, c.q_type);
-  const Typed k = AsType(c.k, c.cache_type);
-  const Typed v = AsType(c.v, c.cache_type);
+  const Typed k = AsCache(c.k, c.cache_type, c.k_scale);
+  const Typed v = AsCache(c.v, c.cache_type, c.v_scale);
   Device q_d = Upload(q.bytes), k_d = Upload(k.bytes), v_d = Upload(v.bytes);
   Device topk_d = Upload(c.topk);
   Device mask_d = rows != nullptr ? Allocate(4) : c.mask.Upload(c.bool_mask);
@@ -1022,8 +1046,8 @@ std::vector<float> RunAttention(const AttentionCase& c,
 
 void CheckAttention(AttentionCase c, const std::string& what) {
   c.q = AsType(c.q, c.q_type).held;
-  c.k = AsType(c.k, c.cache_type).held;
-  c.v = AsType(c.v, c.cache_type).held;
+  c.k = AsCache(c.k, c.cache_type, c.k_scale).held;
+  c.v = AsCache(c.v, c.cache_type, c.v_scale).held;
   const std::vector<float> got = RunAttention(c);
   const auto mask = c.mask.View(c.bool_mask);
   const std::vector<float> want = ref::SparseAttention(
@@ -1306,6 +1330,64 @@ TEST(QsaAttentionTest, SeveralRowsTilesSlicesAndPartlySeenBlocks) {
         CheckAttention(c, "dim " + std::to_string(dim) + " rows " +
                               std::to_string(rows) + " holes " +
                               std::to_string(holes));
+      }
+    }
+  }
+}
+
+// INT8 caches with a scale for the keys and one for the values: values as
+// rows and as columns, one row and several, the three head sizes, values at
+// both ends of the range, a cache past a multiple of 4. Against the reference
+// over the reals the caches hold, and bit for bit against FP32 caches that
+// hold those reals, which is what the kernel makes of the INT8 ones as it
+// loads them.
+TEST(QsaAttentionTest, Int8CachesMatchTheReferenceAndFloatCachesOfTheirReals) {
+  int seed = 700;
+  for (int dim : {64, 128, 256}) {
+    for (int rows : {1, 3, 17}) {
+      for (bool columns : {false, true}) {
+        ++seed;
+        ref::AttentionShape shape;
+        shape.rows = rows;
+        shape.kv_heads = std::vector<int>{1, 2, 4}[seed % 3];
+        shape.q_heads = shape.kv_heads * std::vector<int>{1, 3, 6}[seed % 3];
+        shape.head_dim = dim;
+        shape.cache_len = std::vector<int>{4096, 1027, 8192}[seed % 3];
+        shape.block_topk = std::vector<int>{8, 64, 512}[seed % 3];
+        shape.scale = 1.0f / std::sqrt(static_cast<float>(dim));
+        shape.value_columns = columns;
+        AttentionCase c = MakeAttentionCase(shape, seed);
+        c.q_type = (seed % 3 == 0)   ? kLiteRtNvidiaQsaFloat32
+                   : (seed % 3 == 1) ? kLiteRtNvidiaQsaFloat16
+                                     : kLiteRtNvidiaQsaBFloat16;
+        c.cache_type = kLiteRtNvidiaQsaCacheInt8;
+        // The keys beyond 0.85 either way saturate at -128 and 127.
+        c.k_scale = 0.0067f;
+        c.v_scale = 0.0113f;
+        c.bool_mask = seed % 2 == 0;
+        const int pos0 = shape.cache_len - rows - seed % 7;
+        c.mask.Causal(pos0, rows, seed % 5 == 0 ? 2001 : 0);
+        SelectRandomBlocks(c, pos0, seed);
+        const std::string what = "dim " + std::to_string(dim) + " rows " +
+                                 std::to_string(rows) +
+                                 (columns ? " columns" : " rows of values");
+        CheckAttention(c, what);
+        AttentionCase reals = c;
+        reals.cache_type = kLiteRtNvidiaQsaFloat32;
+        reals.k = AsCache(c.k, c.cache_type, c.k_scale).held;
+        reals.v = AsCache(c.v, c.cache_type, c.v_scale).held;
+        const std::vector<float> got = RunAttention(c);
+        const std::vector<float> of_reals = RunAttention(reals);
+        ASSERT_EQ(got.size(), of_reals.size()) << what;
+        size_t differing = 0;
+        float widest = 0.0f;
+        for (size_t i = 0; i < got.size(); ++i) {
+          if (got[i] == of_reals[i]) continue;
+          ++differing;
+          widest = std::max(widest, std::fabs(got[i] - of_reals[i]));
+        }
+        EXPECT_EQ(differing, 0u) << what << ": of " << got.size()
+                                 << " values, the widest difference " << widest;
       }
     }
   }

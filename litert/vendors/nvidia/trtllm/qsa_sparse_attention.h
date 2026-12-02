@@ -25,6 +25,11 @@
 // (LiteRtNvidiaQsaRows, qsa_indexer.h).
 inline constexpr int32_t kLiteRtNvidiaQsaMaskRows = 2;
 
+// A cache_type beside LiteRtNvidiaQsaType's: k and v hold INT8 values of
+// symmetric per-tensor quantization, a key k_scale times its value and a
+// value v_scale times its (the caches of a model that quantizes them).
+inline constexpr int32_t kLiteRtNvidiaQsaCacheInt8 = 3;
+
 // odml.sparse_sdpa_transposed, Qwen 4's sparse attention: query row r attends
 // with softmax(scale * q . k) over the keys of its selected blocks (topk
 // [rows, block_topk]: block b holds keys 4b .. 4b + 3, entries outside
@@ -61,6 +66,10 @@ inline constexpr int32_t kLiteRtNvidiaQsaMaskRows = 2;
 // them, with the queries and the weights in FP16, FP32 accumulation and an
 // online softmax; other steps on CUDA cores in FP32. The result does not
 // depend on the device.
+//
+// INT8 caches (kLiteRtNvidiaQsaCacheInt8) are read where they are, a key or
+// a value times its scale as it is loaded, on the CUDA cores: the result is
+// that of FP32 caches holding those products, bit for bit.
 struct LiteRtNvidiaQsaAttentionParams {
   int32_t rows;
   int32_t q_heads;
@@ -69,10 +78,14 @@ struct LiteRtNvidiaQsaAttentionParams {
   int32_t cache_len;
   int32_t block_topk;  // at most 4096
   int32_t q_type;      // LiteRtNvidiaQsaType of q and out
-  int32_t cache_type;  // of k and v: float32 or float16
+  // Of k and v: float32, float16 or kLiteRtNvidiaQsaCacheInt8.
+  int32_t cache_type;
   int32_t value_columns;
   int32_t mask_type;  // LiteRtNvidiaQsaMask or kLiteRtNvidiaQsaMaskRows
   float scale;
+  // Of INT8 caches, both positive; other caches leave them 0.
+  float k_scale;
+  float v_scale;
 };
 
 extern "C" bool LiteRtNvidiaQsaAttentionSupports(

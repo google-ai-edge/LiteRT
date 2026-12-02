@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "litert/vendors/nvidia/trtllm/qsa_common.cuh"
 
@@ -431,6 +432,25 @@ struct Vec<__half> {
     }
   }
 };
+// INT8 values, without their scale.
+template <>
+struct Vec<int8_t> {
+  template <int kN>
+  __device__ static void Load(const int8_t* at, float (&out)[kN]) {
+#pragma unroll
+    for (int i = 0; i < kN; ++i) out[i] = static_cast<float>(at[i]);
+  }
+};
+
+// One element of a cache as FP32 (an INT8 one without its scale).
+template <typename Cache>
+__device__ __forceinline__ float CacheToFloat(Cache value) {
+  if constexpr (std::is_same_v<Cache, int8_t>) {
+    return static_cast<float>(value);
+  } else {
+    return ToFloat(value);
+  }
+}
 
 // Clang may retain loops despite the kernel's best-effort unroll hints, and
 // reports the failed transformation at the kernel's declaration.
@@ -532,13 +552,27 @@ __global__ void __launch_bounds__(kThreads) QsaAttendKernel(
       for (int j = 0; j < kPerLane; ++j) {
         const Cache* column = vh + int64_t{lane * kPerLane + j} * p.cache_len;
 #pragma unroll
-        for (int t = 0; t < 4; ++t) value[t][j] = ToFloat(column[tokens[t]]);
+        for (int t = 0; t < 4; ++t) {
+          value[t][j] = CacheToFloat(column[tokens[t]]);
+        }
       }
     } else {
 #pragma unroll
       for (int t = 0; t < 4; ++t) {
         Vec<Cache>::Load(vh + int64_t{tokens[t]} * kDim + lane * kPerLane,
                          value[t]);
+      }
+    }
+    if constexpr (std::is_same_v<Cache, int8_t>) {
+      // The reals of INT8 caches: each product is rounded to FP32 here, so
+      // what follows computes as over FP32 caches that hold the products.
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+#pragma unroll
+        for (int j = 0; j < kPerLane; ++j) {
+          key[t][j] *= p.k_scale;
+          value[t][j] *= p.v_scale;
+        }
       }
     }
 #pragma unroll
@@ -1918,6 +1952,17 @@ void LaunchForDim(const LiteRtNvidiaQsaAttentionParams& p, const Plan& plan,
   }
 }
 
+// Whether the kernels read caches of `p`'s type: float ones, or INT8 ones
+// with the scales that make reals of them.
+bool CacheTypeSupported(const LiteRtNvidiaQsaAttentionParams& p) {
+  if (p.cache_type == kLiteRtNvidiaQsaCacheInt8) {
+    return std::isfinite(p.k_scale) && std::isfinite(p.v_scale) &&
+           p.k_scale > 0.0f && p.v_scale > 0.0f;
+  }
+  return p.cache_type == kLiteRtNvidiaQsaFloat32 ||
+         p.cache_type == kLiteRtNvidiaQsaFloat16;
+}
+
 }  // namespace
 
 extern "C" bool LiteRtNvidiaQsaAttentionSupports(
@@ -1933,8 +1978,7 @@ extern "C" bool LiteRtNvidiaQsaAttentionSupports(
          (p.q_type == kLiteRtNvidiaQsaFloat32 ||
           p.q_type == kLiteRtNvidiaQsaFloat16 ||
           p.q_type == kLiteRtNvidiaQsaBFloat16) &&
-         (p.cache_type == kLiteRtNvidiaQsaFloat32 ||
-          p.cache_type == kLiteRtNvidiaQsaFloat16) &&
+         CacheTypeSupported(p) &&
          (p.mask_type == kLiteRtNvidiaQsaMaskBool ||
           p.mask_type == kLiteRtNvidiaQsaMaskFloat ||
           (p.mask_type == kLiteRtNvidiaQsaMaskRows && p.rows <= 64));
@@ -2055,6 +2099,13 @@ extern "C" cudaError_t LiteRtNvidiaLaunchQsaAttention(
     QsaListKernel<<<p.rows, kListThreads, bitmap_bytes, stream>>>(
         p, topk, visibility, plan.capacity, lists, counts);
     LaunchForDim<__half>(p, plan, q, k, v, lists, counts, visibility, out,
+                         partial, stream);
+  } else if (p.cache_type == kLiteRtNvidiaQsaCacheInt8) {
+    int32_t* lists = static_cast<int32_t*>(workspace);
+    int32_t* counts = lists + static_cast<size_t>(p.rows) * plan.capacity;
+    QsaListKernel<<<p.rows, kListThreads, bitmap_bytes, stream>>>(
+        p, topk, visibility, plan.capacity, lists, counts);
+    LaunchForDim<int8_t>(p, plan, q, k, v, lists, counts, visibility, out,
                          partial, stream);
   } else {
     int32_t* lists = static_cast<int32_t*>(workspace);

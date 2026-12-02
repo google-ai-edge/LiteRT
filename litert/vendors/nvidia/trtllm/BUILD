@@ -687,6 +687,25 @@ cc_test(
     ],
 )
 
+# What the sparse attention launch decides on the host: needs no GPU.
+cc_test(
+    name = "qsa_attention_params_test",
+    srcs = ["qsa_attention_params_test.cc"],
+    tags = ["manual"],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":qsa_kernels",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
 cc_test(
     name = "qsa_benchmark_test",
     srcs = ["qsa_benchmark_test.cc"],

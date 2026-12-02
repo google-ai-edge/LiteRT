@@ -848,6 +848,29 @@ cc_library(
 )
 
 cc_test(
+    name = "qsa_attention_plugin_test",
+    srcs = ["qsa_attention_plugin_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":qsa_attention_plugin",
+        "//litert/vendors/nvidia/trtllm:qsa_kernels",
+        "@com_google_googletest//:gtest_main",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+cc_test(
     name = "qsa_graph_test",
     srcs = ["qsa_graph_test.cc"],
     env = {
