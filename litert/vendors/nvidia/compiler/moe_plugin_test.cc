@@ -119,6 +119,9 @@ struct Shape {
   int hidden_dim;
   int dense_hidden;
   int scale_type;  // the experts', the router's and the dense rows': 0 FP32
+  // The input columns to a scale of the experts: a multiple of the 32 that
+  // the kernels read, and that the router and the dense rows have.
+  int scale_block = 32;
 };
 
 // Block scales as a model file holds them, FP32 or FP16: ordinary positive
@@ -168,6 +171,22 @@ std::vector<uint8_t> AsHalves(const std::vector<uint8_t>& file,
   return halves;
 }
 
+// Block scales as the kernels read them, one per 32 columns: every scale of
+// `file` for each of the `repeat` blocks it covers.
+std::vector<uint8_t> Repeated(const std::vector<uint8_t>& file, int scale_type,
+                              size_t repeat) {
+  if (repeat == 1) return file;
+  const size_t width = scale_type == 0 ? 4 : 2;
+  std::vector<uint8_t> blocks(file.size() * repeat);
+  for (size_t s = 0; s < file.size() / width; ++s) {
+    for (size_t b = 0; b < repeat; ++b) {
+      std::memcpy(blocks.data() + (s * repeat + b) * width,
+                  file.data() + s * width, width);
+    }
+  }
+  return blocks;
+}
+
 // A layer of a model file and what its arena has to hold.
 struct Layer {
   MoeExpertSource source;
@@ -215,6 +234,8 @@ std::vector<Layer> WriteModel(const std::string& path, const Shape& shape,
   const size_t model_blocks = shape.model_dim / 32;
   const size_t hidden_blocks = shape.hidden_dim / 32;
   const size_t dense_blocks = shape.dense_hidden / 32;
+  // The kernels' blocks to a scale of the experts.
+  const size_t repeat = shape.scale_block / 32;
   const size_t dense = shape.dense_hidden;
   std::vector<Layer> layers(count);
   std::FILE* file = std::fopen(path.c_str(), "wb");
@@ -251,12 +272,12 @@ std::vector<Layer> WriteModel(const std::string& path, const Shape& shape,
                         &dense_gate, &dense_up, &layer.dense_down}) {
       random.Fill(bytes);
     }
-    const auto gate_s = MakeScales(gate_rows, model_blocks, shape.scale_type,
-                                   &random, odd_rows);
-    const auto up_s = MakeScales(gate_rows, model_blocks, shape.scale_type,
-                                 &random, odd_rows);
-    const auto down_s = MakeScales(down_rows, hidden_blocks, shape.scale_type,
-                                   &random, odd_rows);
+    const auto gate_s = MakeScales(gate_rows, model_blocks / repeat,
+                                   shape.scale_type, &random, odd_rows);
+    const auto up_s = MakeScales(gate_rows, model_blocks / repeat,
+                                 shape.scale_type, &random, odd_rows);
+    const auto down_s = MakeScales(down_rows, hidden_blocks / repeat,
+                                   shape.scale_type, &random, odd_rows);
     const auto router_s = MakeScales(shape.experts, model_blocks,
                                      shape.scale_type, &random, odd_rows);
     const auto dense_gate_s =
@@ -280,12 +301,13 @@ std::vector<Layer> WriteModel(const std::string& path, const Shape& shape,
     write(dense_gate_s, &layer, 10);
     write(dense_up, &layer, 9);
     write(dense_down_s, &layer, 13);
-    Compact(gate_s, gate_rows, model_blocks, shape.scale_type,
-            &layer.gate_fractions, &layer.gate_max);
-    Compact(up_s, gate_rows, model_blocks, shape.scale_type,
-            &layer.up_fractions, &layer.up_max);
-    Compact(down_s, down_rows, hidden_blocks, shape.scale_type,
-            &layer.down_fractions, &layer.down_max);
+    Compact(Repeated(gate_s, shape.scale_type, repeat), gate_rows, model_blocks,
+            shape.scale_type, &layer.gate_fractions, &layer.gate_max);
+    Compact(Repeated(up_s, shape.scale_type, repeat), gate_rows, model_blocks,
+            shape.scale_type, &layer.up_fractions, &layer.up_max);
+    Compact(Repeated(down_s, shape.scale_type, repeat), down_rows,
+            hidden_blocks, shape.scale_type, &layer.down_fractions,
+            &layer.down_max);
     layer.router_scales = AsHalves(router_s, shape.scale_type);
     layer.dense_gate_up = dense_gate;
     layer.dense_gate_up.insert(layer.dense_gate_up.end(), dense_up.begin(),
@@ -525,6 +547,57 @@ TEST_P(MoePluginTest, RejectsAFileOfAnotherSize) {
       WriteModel(Path("resized"), {12, 256, 96, 64, 1}, 1, 3);
   ASSERT_EQ(layers.size(), 1u);
   layers[0].source.model_size += 1;
+  LiteRtNvidiaMoeArena arena{};
+  bool on_device = false;
+  EXPECT_FALSE(LoadMoeArena(layers[0].source, 12, 256, 96, &arena, &on_device));
+}
+
+// Expert scales of blocks wider than the kernels' (a scale to 64 and to 128
+// input columns): the arena holds each scale for every block of 32 that it
+// covers, in device and in host memory, from FP32 and from FP16 scales.
+TEST_P(MoePluginTest, RepeatsTheScalesOfWiderBlocks) {
+  int seed = 300;
+  for (const char* placement : {"", "host"}) {
+    setenv("LITERT_NVIDIA_MOE_PLACEMENT", placement, 1);
+    for (const int block : {64, 128}) {
+      for (const int scale_type : {0, 1}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "placement=" << placement << " block=" << block
+                     << " scale_type=" << scale_type);
+        const std::vector<Layer> layers =
+            WriteModel(Path("blocks_" + std::to_string(block) + "_" +
+                            std::to_string(scale_type) + "_" + placement),
+                       {12, 512, 384, 64, scale_type, block}, 2, ++seed);
+        ASSERT_EQ(layers.size(), 2u);
+        std::vector<std::unique_ptr<nvinfer1::IPluginV3>> plugins;
+        for (const Layer& layer : layers) {
+          plugins.push_back(Deserialize(layer));
+          ASSERT_NE(plugins.back(), nullptr);
+        }
+        for (const Layer& layer : layers) {
+          ExpectArena(layer, /*expect_device=*/placement[0] == '\0',
+                      ExpertMajor());
+        }
+      }
+    }
+  }
+  // Pieces whose scales take several of the loader's chunks, the last one
+  // short.
+  setenv("LITERT_NVIDIA_MOE_PLACEMENT", "", 1);
+  const std::vector<Layer> layers =
+      WriteModel(Path("blocks_chunks"), {64, 1024, 768, 64, 0, 64}, 1, 399);
+  ASSERT_EQ(layers.size(), 1u);
+  ExpectArena(layers[0], /*expect_device=*/true, ExpertMajor());
+}
+
+// Scales that are not one to a whole number of the kernels' blocks are not
+// loaded: two to the 96 input columns of a row.
+TEST_P(MoePluginTest, RejectsScalesOfBlocksTheKernelsCannotRead) {
+  std::vector<Layer> layers =
+      WriteModel(Path("ragged"), {12, 256, 96, 64, 1}, 1, 5);
+  ASSERT_EQ(layers.size(), 1u);
+  layers[0].source.sizes[5] = layers[0].source.sizes[5] / 3 * 2;
+  EXPECT_EQ(MakePlugin(layers[0]), nullptr);
   LiteRtNvidiaMoeArena arena{};
   bool on_device = false;
   EXPECT_FALSE(LoadMoeArena(layers[0].source, 12, 256, 96, &arena, &on_device));

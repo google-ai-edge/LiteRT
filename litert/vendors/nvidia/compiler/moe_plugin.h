@@ -53,6 +53,9 @@ struct MoeExpertSource {
   // offset + size) of the file. FP32 scales (scale_type 0) are converted to
   // FP16 on the way in; FP16 scales (1) are copied. router_scale_type and
   // dense_scale_type likewise; -1 without a router / dense feed-forward.
+  // The scales are one per block of 32 input columns; the experts' may also
+  // be one per wider block, a multiple of 32 (moe_scale_blocks.h), which the
+  // arena then holds for each of its blocks of 32.
   uint64_t offsets[14] = {};
   uint64_t sizes[14] = {};
   int32_t scale_type = 0;

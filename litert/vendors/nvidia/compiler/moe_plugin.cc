@@ -41,6 +41,7 @@
 
 #include "cuda_runtime_api.h"
 #include "driver_types.h"
+#include "litert/vendors/nvidia/compiler/moe_scale_blocks.h"
 #include "NvInferRuntime.h"
 #include "litert/vendors/nvidia/trtllm/int4_block_gemv.h"
 #include "litert/vendors/nvidia/windows_compat.h"
@@ -237,6 +238,10 @@ struct ArenaLayout {
   // FP16 maxima at max_offsets[piece - 3].
   bool compact = false;
   std::array<size_t, 3> max_offsets{};
+  // The blocks of the arena, the kernels' 32 columns each, that one scale of
+  // the model file covers in pieces 3-5 (MoeScaleRepeat): the arena holds
+  // the scale for each of them.
+  std::array<size_t, 3> scale_repeat = {1, 1, 1};
   // The rows of the experts' pieces (0-5) expert by expert instead of in the
   // model's order, which interleaves the experts.
   bool expert_major = false;
@@ -293,7 +298,16 @@ bool LayoutArena(const MoeExpertSource& source, int32_t experts,
   layout->compact = compact;
   size_t total = 0;
   for (int i = 0; i < kPieces; ++i) {
-    if (source.sizes[i] != expected[i]) {
+    if (i >= 3 && i < 6) {
+      // The experts' scales may cover wider blocks than the arena's, which
+      // then holds each of them several times: `expected` is the arena's.
+      layout->scale_repeat[i - 3] = MoeScaleRepeat(
+          source.sizes[i], scale_in, i < 5 ? gate_rows : down_rows,
+          i < 5 ? model_dim : hidden_dim);
+      if (layout->scale_repeat[i - 3] == 0) {
+        return false;
+      }
+    } else if (source.sizes[i] != expected[i]) {
       return false;
     }
     // Scales land as FP16, or compact for the experts' (a byte per block
@@ -391,7 +405,9 @@ bool ArenaChecksum(const void* memory, bool on_device,
       const size_t rows = i < 5 ? static_cast<size_t>(hidden_dim) * experts
                                 : static_cast<size_t>(model_dim) * experts;
       hash_rows(bytes + layout.offsets[i],
-                source.sizes[i] / (source.scale_type == 0 ? 4 : 2), i);
+                source.sizes[i] / (source.scale_type == 0 ? 4 : 2) *
+                    layout.scale_repeat[i - 3],
+                i);
       hash_rows(bytes + layout.max_offsets[i - 3], rows * sizeof(uint16_t), i);
       continue;
     }
@@ -665,8 +681,11 @@ bool FillArena(const MoeExpertSource& source, const ArenaLayout& layout,
       const size_t rows = i < 5 ? static_cast<size_t>(hidden_dim) * experts
                                 : static_cast<size_t>(model_dim) * experts;
       const size_t scale_in = source.scale_type == 0 ? 4 : 2;
-      const size_t blocks = in_bytes / scale_in / rows;
-      const size_t row_in = blocks * scale_in;
+      // A scale of the file is the scale of `repeat` blocks of the arena.
+      const size_t repeat = layout.scale_repeat[i - 3];
+      const size_t file_blocks = in_bytes / scale_in / rows;
+      const size_t blocks = file_blocks * repeat;
+      const size_t row_in = file_blocks * scale_in;
       const size_t rows_per_chunk =
           std::max<size_t>(1, kScaleChunkBytes / row_in);
       std::vector<float> row(blocks);
@@ -693,10 +712,18 @@ bool FillArena(const MoeExpertSource& source, const ArenaLayout& layout,
           if (scale_in == 4) {
             std::memcpy(row.data(), in, row_in);
           } else {
-            for (size_t b = 0; b < blocks; ++b) {
+            for (size_t b = 0; b < file_blocks; ++b) {
               uint16_t bits = 0;
               std::memcpy(&bits, in + b * sizeof(bits), sizeof(bits));
               row[b] = context->half_floats[bits];
+            }
+          }
+          if (repeat > 1) {
+            // Each scale to the blocks it covers, in place: from the last
+            // scale back, as its blocks lie at or behind it.
+            for (size_t b = file_blocks; b-- > 0;) {
+              const float scale = row[b];
+              std::fill_n(row.data() + b * repeat, repeat, scale);
             }
           }
           const size_t at = ArenaRow(layout, r0 + r, experts, rows / experts);
@@ -725,7 +752,8 @@ bool FillArena(const MoeExpertSource& source, const ArenaLayout& layout,
       const size_t chunk_bytes =
           on_device ? std::min<size_t>(kStagingBytes,
                                        source.sizes[i + 3] /
-                                           (source.scale_type == 0 ? 4 : 2))
+                                           (source.scale_type == 0 ? 4 : 2) *
+                                           layout.scale_repeat[i])
                     : kStagingBytes;
       const size_t channels_per_chunk = chunk_bytes / channel_bytes;
       if (channels_per_chunk == 0) {
@@ -766,6 +794,11 @@ bool FillArena(const MoeExpertSource& source, const ArenaLayout& layout,
       continue;
     }
     const bool convert = ConvertsPiece(source, i);
+    if (i >= 3 && i < 6 && layout.scale_repeat[i - 3] != 1) {
+      // Scales as the file holds them are not the arena's.
+      *error = "expert scales of blocks wider than the kernels' load compact";
+      return false;
+    }
     for (size_t done = 0; done < in_bytes;) {
       const size_t chunk = std::min(in_bytes - done, kStagingBytes);
       const size_t out_done = convert ? done / 2 : done;

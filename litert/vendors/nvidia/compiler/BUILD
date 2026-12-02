@@ -287,11 +287,26 @@ cc_library(
 )
 
 cc_library(
+    name = "moe_scale_blocks",
+    hdrs = ["moe_scale_blocks.h"],
+)
+
+cc_test(
+    name = "moe_scale_blocks_test",
+    srcs = ["moe_scale_blocks_test.cc"],
+    deps = [
+        ":moe_scale_blocks",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "moe_plugin",
     srcs = ["moe_plugin.cc"],
     hdrs = ["moe_plugin.h"],
     tags = ["manual"],
     deps = [
+        ":moe_scale_blocks",
         "//litert/vendors/nvidia:windows_compat",
         "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
         "@local_cuda//:cuda_headers",
@@ -510,6 +525,7 @@ cc_library(
         ":int8_cache_write_plugin",
         ":lut_linear_plugin",
         ":moe_plugin",
+        ":moe_scale_blocks",
         ":ple_tail_plugin",
         ":qkv_norm_rope_plugin",
         ":qsa_attention_plugin",

@@ -60,6 +60,7 @@
 #include "litert/vendors/nvidia/compiler/int8_cache_write_plugin.h"
 #include "litert/vendors/nvidia/compiler/lut_linear_plugin.h"
 #include "litert/vendors/nvidia/compiler/moe_plugin.h"
+#include "litert/vendors/nvidia/compiler/moe_scale_blocks.h"
 #include "litert/vendors/nvidia/compiler/ple_tail_plugin.h"
 #include "litert/vendors/nvidia/compiler/qkv_norm_rope_plugin.h"
 #include "litert/vendors/nvidia/compiler/qsa_attention_plugin.h"
@@ -1971,7 +1972,8 @@ std::optional<GeneralFusedSdpa> ParseGeneralFusedSdpa(const Op& op) {
 // [model_dim, experts, 1, hidden / 32], per_expert_scale [1, 1, 1, experts];
 // a flexbuffer map of num_experts, num_active_experts, model_dim, hidden_dim,
 // activation (gelu | gelu_tanh | silu | swish), weight_type (int4) and
-// renormalized_top_weights.
+// renormalized_top_weights. The scales of a piece may also be one per wider
+// block of its input, a multiple of 32 (MoeScaleRepeat).
 struct MoeCustomOp {
   int32_t experts = 0;
   int32_t top_k = 0;
@@ -2078,9 +2080,12 @@ std::optional<MoeCustomOp> ParseMoeCustomOp(const Op& op) {
         scale_type == litert::ElementType::Float32
             ? 0
             : (scale_type == litert::ElementType::Float16 ? 1 : -1);
+    // A scale per block of the piece's input columns that the plugin's
+    // loader takes: 32 of them, or a multiple.
+    const uint64_t columns = i == 7 ? moe.hidden_dim : moe.model_dim;
     if (type_code < 0 || (i > 3 && type_code != moe.scale_type) ||
-        scales.Weights().Bytes().size() !=
-            values / 32 * (type_code == 0 ? 4 : 2)) {
+        MoeScaleRepeat(scales.Weights().Bytes().size(), type_code == 0 ? 4 : 2,
+                       values / columns, columns) == 0) {
       return std::nullopt;
     }
     moe.scale_type = type_code;
