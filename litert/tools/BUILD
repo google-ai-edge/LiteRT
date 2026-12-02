@@ -196,10 +196,11 @@ litert_bin(
     }) + select({
         "//litert:windows": [],
         "//conditions:default": [
-            "@neuro_pilot//:v10_libneuron_adapter_so",
-            "@neuro_pilot//:v7_libneuron_adapter_so",
-            "@neuro_pilot//:v8_libneuron_adapter_so",
-            "@neuro_pilot//:v9_libneuron_adapter_so",
+            "@neuro_pilot//:common_host_libs",
+            "@neuro_pilot//:v10_host_libs",
+            "@neuro_pilot//:v7_host_libs",
+            "@neuro_pilot//:v8_host_libs",
+            "@neuro_pilot//:v9_host_libs",
             "//litert/vendors/examples:example_plugin_so_data",
             "//litert/vendors/google_tensor/compiler:google_tensor_compiler_plugin_so",
             "//litert/vendors/mediatek/compiler:compiler_plugin_so",

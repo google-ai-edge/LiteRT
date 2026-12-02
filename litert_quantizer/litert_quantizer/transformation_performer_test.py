@@ -516,6 +516,48 @@ class TransformationPerformerTest(parameterized.TestCase):
       op_code = model.operatorCodes[op.opcodeIndex].builtinCode
       self.assertEqual(op_code, expected_builtin_op_order[i])
 
+  def test_mixed_op_and_graph_output_consumers_updates_op_id_map(self):
+    subgraph = self._test_model.subgraphs[0]
+    subgraph.operators[3].inputs[0] = 7
+    subgraph.outputs.append(7)
+    instructions = {
+        "tensor_7": qtyping.TensorTransformationInsts(
+            tensor_name="tensor_7",
+            subgraph_id=0,
+            instructions=[
+                qtyping.TransformationInst(
+                    transformation=qtyping.QuantTransformation.ADD_DEQUANTIZE,
+                    tensor_id=7,
+                    producer=0,
+                    consumers=[3, -1],
+                    parameters=qtyping.UniformQuantParams(
+                        8, None, np.array([1]), np.array([0])
+                    ),
+                ),
+            ],
+        ),
+    }
+    self._transformation_performer.transform_graph(
+        instructions, self._test_model
+    )
+    # Only ops >= 3 shift; ops 0, 1, 2 remain at their original indices.
+    self.assertEqual(
+        self._transformation_performer._original_op_id_map[0],
+        [0, 1, 2, 4, 5, 6],
+    )
+    self.assertEqual(
+        self._transformation_performer._added_op_id_map[0],
+        [3],
+    )
+    self.assertEqual(
+        self._test_model.operatorCodes[
+            subgraph.operators[3].opcodeIndex
+        ].builtinCode,
+        qtyping.BuiltinOperator.DEQUANTIZE,
+    )
+    self.assertEqual(subgraph.operators[4].inputs[0], 13)
+    self.assertEqual(subgraph.outputs[-1], 13)
+
 
 if __name__ == "__main__":
   absltest.main()
