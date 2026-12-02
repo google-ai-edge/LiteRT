@@ -15,8 +15,10 @@ limitations under the License.
 
 #include "tensor/backends/xnnpack/conversion.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -740,16 +742,35 @@ absl::Status XnnpackBuildContext::DefineTensorValue(const graph::Tensor& tensor,
           info.name, ": blockwise quantized tensor block_size must be > 0"));
     }
     const size_t expected_block_count = dims[0] * dims[1] / bwq.block_size;
-    bwq.EnsureMaterialized();
-    if (bwq.scales.size() < expected_block_count) {
-      return absl::InvalidArgumentError(absl::StrCat(
-          info.name, ": blockwise scale count (", bwq.scales.size(),
-          ") is smaller than block_count (", expected_block_count, ")"));
+    // Cached weight sentinel stubs leave their block scales empty: the packed
+    // weight is resolved from the weights cache without reading scales.
+    // Unmaterialized lazy quantizations also have empty scales but are not
+    // stubs.
+    const bool is_cached_stub = !is_external &&
+                                IsCachedWeightSentinelStub(value, dims) &&
+                                bwq.IsMaterialized() && bwq.scales.empty();
+    if (!is_cached_stub) {
+      bwq.EnsureMaterialized();
+      if (bwq.scales.size() < expected_block_count) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            info.name, ": blockwise scale count (", bwq.scales.size(),
+            ") is smaller than block_count (", expected_block_count, ")"));
+      }
+      LRT_TENSOR_RETURN_IF_ERROR(
+          bwq.zero_points.Validate<float>(bwq.scales.size()));
     }
-    LRT_TENSOR_RETURN_IF_ERROR(
-        bwq.zero_points.Validate<float>(bwq.scales.size()));
     const absl::StatusOr<int32_t> uniform_zp =
         bwq.zero_points.Scalar<int32_t>();
+    // Stubs of affine blockwise INT4 weights (non-uniform float zero points)
+    // carry a 1-element `1.0f` float zero-point marker (uniform zero points are
+    // kept as is). Their cold pass used the symmetric CPU fallback below, so
+    // they define the same symmetric `qbint4` value with the fallback's zero
+    // point (8 when nibbles are biased for KleidiAI, else 0; XNNPACK only
+    // accepts 0 or 8 for `qbint4`).
+    const bool is_affine_i4_cached_stub =
+        is_cached_stub && info.type == Type::kI4 &&
+        !bwq.zero_points.IsSymmetric() && bwq.zero_points.Data<float>().ok() &&
+        uniform_zp.ok() && *uniform_zp == 1;
     // XNNPACK's `xnn_define_blockwise_quantized_tensor_value_v2` only accepts a
     // single scalar `int32_t zero_point` (no per-block affine zero points) and
     // does not support blockwise INT8 (`Q8_0`), so XNNPACK converts `Q8_0` to
@@ -818,11 +839,40 @@ absl::Status XnnpackBuildContext::DefineTensorValue(const graph::Tensor& tensor,
               Type::kI4, static_cast<int>(dims[0]), static_cast<int>(dims[1]),
               value.data.data(), value.data.size()));
       const void* scale_ptr = fallback->bf16_scales->data();
+      // Alias the fallback bytes to the source weight so the packed weight
+      // keeps the tensor's name in the weight cache.
+      const void* const raw_data_ptr = value.data.data();
       data_ptr = fallback->data->data();
+      if (!is_external && raw_data_ptr != nullptr) {
+        static_cast<XnnpackGraph*>(graph_.get())
+            ->weight_aliases()
+            .emplace_back(data_ptr, raw_data_ptr);
+      }
+      const size_t fallback_bytes = fallback->data->size();
       defined_dtype = xnn_datatype_qbint4;
       graph_->cpu_fallback_refs().push_back(std::move(fallback));
+      // Bias the symmetric fallback like other signed `qbint4` weights below,
+      // so cold passes, symmetric (all-zero `dmin`) weights, and warm-cache
+      // stubs of the same tensor all use the same XNNPACK zero point.
+      int32_t fallback_zero_point = 0;
+      XnnpackGraph::BiasedQb4wBuffer* fallback_biased = nullptr;
+      if (ShouldBiasSignedQb4wToZeroPoint8() && !is_external) {
+        auto* xnn_graph = static_cast<XnnpackGraph*>(graph_.get());
+        const auto* src_bytes = static_cast<const uint8_t*>(data_ptr);
+        xnn_graph->biased_qb4w_buffers().push_back({});
+        fallback_biased = &xnn_graph->biased_qb4w_buffers().back();
+        fallback_biased->data.resize(fallback_bytes);
+        uint8_t* dst_bytes = fallback_biased->data.data();
+        for (size_t i = 0; i < fallback_bytes; ++i) {
+          dst_bytes[i] = src_bytes[i] ^ uint8_t{0x88};
+        }
+        xnn_graph->weight_aliases().emplace_back(
+            dst_bytes, raw_data_ptr != nullptr ? raw_data_ptr : data_ptr);
+        data_ptr = dst_bytes;
+        fallback_zero_point = 8;
+      }
       LRT_TENSOR_RETURN_IF_ERROR(xnn_define_blockwise_quantized_tensor_value_v2(
-          sg, defined_dtype, /*zero_point=*/0, scale_ptr, dims.size(),
+          sg, defined_dtype, fallback_zero_point, scale_ptr, dims.size(),
           bwq.quantized_dimension, bwq.block_size, dims.data(), data_ptr,
           external_id, value.flags, xnn_datatype_bf16, &value.id))
           << "Could not define symmetric blockwise INT4 fallback tensor.";
@@ -831,6 +881,9 @@ absl::Status XnnpackBuildContext::DefineTensorValue(const graph::Tensor& tensor,
         fp_zero_point = 0;
         fp_quantized_dim = bwq.quantized_dimension;
         fp_block_size = bwq.block_size;
+      }
+      if (fallback_biased != nullptr) {
+        fallback_biased->value_id = value.id;
       }
     } else {
       if (!bwq.zero_points.IsUniform()) {
@@ -849,12 +902,15 @@ absl::Status XnnpackBuildContext::DefineTensorValue(const graph::Tensor& tensor,
       if (!uniform_zp.ok()) {
         return uniform_zp.status();
       }
-      const int32_t zero_point = *uniform_zp;
+      const int32_t zero_point = is_affine_i4_cached_stub ? 0 : *uniform_zp;
       int32_t xnn_zero_point = zero_point;
       XnnpackGraph::BiasedQb4wBuffer* biased_entry = nullptr;
-      if (ShouldBiasSignedQb4wToZeroPoint8() && info.type == Type::kI4 &&
-          zero_point == 0 && data_ptr != nullptr && !is_external &&
-          IsCachedWeightSentinelStub(value, dims)) {
+      if (is_affine_i4_cached_stub) {
+        // Matches the (possibly biased) symmetric CPU fallback above.
+        xnn_zero_point = ShouldBiasSignedQb4wToZeroPoint8() ? 8 : 0;
+      } else if (ShouldBiasSignedQb4wToZeroPoint8() && info.type == Type::kI4 &&
+                 zero_point == 0 && data_ptr != nullptr && !is_external &&
+                 IsCachedWeightSentinelStub(value, dims)) {
         // Cached weight sentinel stub: skip allocating and biasing the full
         // weight buffer while preserving `zero_point == 8` so XNNPACK computes
         // the exact same cache key and resolves the packed entry via `LookUp`.
@@ -879,10 +935,40 @@ absl::Status XnnpackBuildContext::DefineTensorValue(const graph::Tensor& tensor,
         data_ptr = dst_bytes;
         xnn_zero_point = 8;
       }
-      std::shared_ptr<const std::vector<bf16_t>> bf16_scales =
-          bwq.GetOrCreateBf16Scales();
-      const void* scale_ptr = bf16_scales->data();
-      graph_->bf16_scale_refs().push_back(std::move(bf16_scales));
+      const void* scale_ptr = nullptr;
+      if (is_cached_stub) {
+        // XNNPACK validates that scales are >= 0.0f in
+        // `xnn_define_blockwise_quantized_tensor_value_v2` before resolving the
+        // packed weight from `SharedXnnpackState::LookUp` without reading scale
+        // values. Allocate via `std::calloc` so large buffers are backed by
+        // untouched zero pages (~0 physical RSS) and avoid scale conversion.
+        struct FreeDeleter {
+          void operator()(uint16_t* p) const { std::free(p); }
+        };
+        static absl::Mutex* const kStubScalesMu = new absl::Mutex();
+        static auto* const kStubZeroBuffers =
+            new std::vector<
+                std::pair<size_t, std::unique_ptr<uint16_t[], FreeDeleter>>>();
+        absl::MutexLock lock(*kStubScalesMu);
+        if (kStubZeroBuffers->empty() ||
+            kStubZeroBuffers->back().first < expected_block_count) {
+          const size_t alloc_count = std::max<size_t>(1, expected_block_count);
+          std::unique_ptr<uint16_t[], FreeDeleter> buf(
+              static_cast<uint16_t*>(
+                  std::calloc(alloc_count, sizeof(uint16_t))));
+          if (buf == nullptr) {
+            return absl::ResourceExhaustedError(
+                "Failed to allocate zero BF16 scale stub buffer.");
+          }
+          kStubZeroBuffers->emplace_back(expected_block_count, std::move(buf));
+        }
+        scale_ptr = kStubZeroBuffers->back().second.get();
+      } else {
+        std::shared_ptr<const std::vector<bf16_t>> bf16_scales =
+            bwq.GetOrCreateBf16Scales();
+        scale_ptr = bf16_scales->data();
+        graph_->bf16_scale_refs().push_back(std::move(bf16_scales));
+      }
       LRT_TENSOR_RETURN_IF_ERROR(xnn_define_blockwise_quantized_tensor_value_v2(
           sg, defined_dtype, xnn_zero_point, scale_ptr, dims.size(),
           bwq.quantized_dimension, bwq.block_size,
