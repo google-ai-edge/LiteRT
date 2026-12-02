@@ -109,6 +109,12 @@ function install_sdk {
   LITERT_PREBUILTS_URL="${prebuilts_url}" \
     ${PYTHON_BIN} -m pip install --pre --extra-index-url https://storage.openvinotoolkit.org/simple/wheels/nightly ${intel_dist_pkg?} --ignore-installed
 
+  local nvidia_dist_pkgs=(./dist/ai_edge_litert_sdk_nvidia*.tar.gz)
+  if [[ -e "${nvidia_dist_pkgs[0]}" ]]; then
+    LITERT_PREBUILTS_URL="${prebuilts_url}" \
+      "${PYTHON_BIN}" -m pip install "${nvidia_dist_pkgs[0]}" --ignore-installed
+  fi
+
   echo
 }
 
@@ -143,6 +149,11 @@ function uninstall_pip {
 
   yes | ${PYTHON_BIN} -m pip uninstall ${intel_pip_pkg}
 
+  local nvidia_pip_pkg="ai_edge_litert_sdk_nvidia"
+  if "${PYTHON_BIN}" -m pip show "${nvidia_pip_pkg}" &>/dev/null; then
+    yes | "${PYTHON_BIN}" -m pip uninstall "${nvidia_pip_pkg}"
+  fi
+
   echo
 }
 
@@ -167,6 +178,40 @@ d = intel_openvino_backend.get_dispatch_dir()
 assert d and os.path.isdir(d), f'Dispatch dir not found: {d}'
 print('Dispatch dir:', d)
 "
+  fi
+
+  if "${PYTHON_BIN}" -m pip show ai_edge_litert_sdk_nvidia &>/dev/null; then
+    "${PYTHON_BIN}" -c "import ai_edge_litert_sdk_nvidia"
+
+    # On Linux x86_64, verify the fetched NVIDIA libraries, NVIDIA's PyPI
+    # runtime packages, and that both libraries load cleanly with their LiteRT
+    # entrypoints exported (no GPU required).
+    if [[ "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]]; then
+      "${PYTHON_BIN}" -c "
+import ctypes
+import ai_edge_litert_sdk_nvidia as nv
+dispatch_dir = nv.get_dispatch_lib_dir()
+compiler_dir = nv.get_compiler_plugin_lib_dir()
+assert dispatch_dir and dispatch_dir.is_dir(), f'Missing dispatch dir: {dispatch_dir}'
+assert compiler_dir and compiler_dir.is_dir(), f'Missing compiler dir: {compiler_dir}'
+dispatch_lib = dispatch_dir / 'libLiteRtDispatch_Nvidia.so'
+compiler_lib = compiler_dir / 'libLiteRtCompilerPlugin_Nvidia.so'
+assert dispatch_lib.is_file(), f'Missing {dispatch_lib}'
+assert compiler_lib.is_file(), f'Missing {compiler_lib}'
+runtime_dirs = nv.get_runtime_lib_dirs()
+runtime_files = {
+    p.name: p for d in runtime_dirs for p in d.iterdir() if p.is_file()
+}
+for dep in ('libcudart.so.12', 'libtensorrt_rtx.so.1'):
+  assert dep in runtime_files, f'Missing {dep} in runtime dirs {runtime_dirs}'
+  ctypes.CDLL(str(runtime_files[dep]), mode=ctypes.RTLD_GLOBAL)
+dispatch_cdll = ctypes.CDLL(str(dispatch_lib))
+compiler_cdll = ctypes.CDLL(str(compiler_lib))
+assert hasattr(dispatch_cdll, 'LiteRtDispatchQueryInterface'), 'Missing LiteRtDispatchQueryInterface'
+assert hasattr(compiler_cdll, 'LiteRtCompilerPluginQueryInterface'), 'Missing LiteRtCompilerPluginQueryInterface'
+print('NVIDIA SDK OK:', dispatch_lib, compiler_lib, runtime_dirs)
+"
+    fi
   fi
 
   # Vendor compiler plugins / dispatch libraries installed by the SDK sdists

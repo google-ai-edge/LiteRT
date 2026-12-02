@@ -147,6 +147,59 @@ if [[ "${LITERT_PACKAGE_MODE:-wheel}" == "prebuilts" ]]; then
     bazel-bin/litert/vendors/nvidia/compiler/libLiteRtCompilerPlugin_Nvidia.so \
     bazel-bin/litert/vendors/nvidia/dispatch/libLiteRtDispatch_Nvidia.so \
     "${PREBUILTS_X86_DIR}/"
+  "${CI_BUILD_PYTHON:-python3}" - "${PREBUILTS_X86_DIR}" <<'EOF'
+import pathlib
+import re
+import subprocess
+import sys
+
+lib_dir = pathlib.Path(sys.argv[1])
+max_glibc = (2, 31)
+expected = {
+    "libLiteRtCompilerPlugin_Nvidia.so": "LiteRtCompilerPluginQueryInterface",
+    "libLiteRtDispatch_Nvidia.so": "LiteRtDispatchQueryInterface",
+}
+required_needed = ("libtensorrt_rtx.so.1", "libcudart.so.12")
+
+for filename, entrypoint in expected.items():
+  path = lib_dir / filename
+  assert path.is_file() and path.stat().st_size > 0, f"Missing or empty {path}"
+
+  hdr = subprocess.check_output(["readelf", "-h", str(path)], text=True)
+  assert "X86-64" in hdr, f"{filename} is not an x86-64 ELF binary"
+
+  dyn = subprocess.check_output(["readelf", "-d", str(path)], text=True)
+  needed = set(re.findall(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]", dyn))
+  for dep in required_needed:
+    assert dep in needed, f"{filename} missing DT_NEEDED {dep}; got {sorted(needed)}"
+
+  vers = subprocess.check_output(["readelf", "-V", str(path)], text=True)
+  glibc_vers = [
+      tuple(int(x) for x in m.split("."))
+      for m in set(re.findall(r"GLIBC_(\d+(?:\.\d+)*)", vers))
+  ]
+  assert glibc_vers, f"{filename} has no GLIBC version entries"
+  highest = max(glibc_vers)
+  assert highest <= max_glibc, (
+      f"{filename} requires GLIBC_{'.'.join(map(str, highest))} > "
+      f"GLIBC_{'.'.join(map(str, max_glibc))}"
+  )
+
+  syms = subprocess.check_output(
+      ["nm", "-D", "--defined-only", str(path)], text=True
+  )
+  exported = {
+      line.split()[-1].split("@")[0]
+      for line in syms.splitlines()
+      if len(line.split()) >= 3
+  }
+  assert entrypoint in exported, f"{filename} does not export {entrypoint}"
+  print(
+      f"Verified {filename}: x86-64 ELF, max GLIBC_"
+      f"{'.'.join(map(str, highest))}, exports {entrypoint}, "
+      f"DT_NEEDED includes {', '.join(required_needed)}"
+  )
+EOF
 
   bazel ${BAZEL_STARTUP_OPTIONS} build -c opt --cxxopt=-std=gnu++17 \
     ${BAZEL_FLAGS} --config=cross_compile_linux_arm64 \
