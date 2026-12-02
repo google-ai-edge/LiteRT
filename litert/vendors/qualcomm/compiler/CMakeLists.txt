@@ -12,6 +12,8 @@ message(STATUS "Building Qualcomm compiler plugin for host")
 add_library(qnn_compiler_plugin SHARED
     qnn_compiler_plugin.cc
     qnn_compose_graph.cc
+    quant_override_loader.cc
+    quant_apply.cc
     graph_mapper.cc
     transformations/attention_chunk_transformation.cc
     transformations/entry_embedding_transformation.cc

@@ -84,6 +84,8 @@ ABSL_DECLARE_FLAG(std::string, qualcomm_dlc_dir);
 
 ABSL_DECLARE_FLAG(std::string, qualcomm_graph_transform);
 
+ABSL_DECLARE_FLAG(std::string, qualcomm_quant_overrides);
+
 ABSL_DECLARE_FLAG(std::string, qualcomm_saver_output_dir);
 
 ABSL_DECLARE_FLAG(std::string, qualcomm_schematic_dir);
