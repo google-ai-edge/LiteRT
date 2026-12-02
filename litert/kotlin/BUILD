@@ -368,6 +368,7 @@ LITERT_KOTLIN_SRCS_NO_AIPACK = [
     "src/main/kotlin/com/google/ai/edge/litert/Model.kt",
     "src/main/kotlin/com/google/ai/edge/litert/ModelProvider.kt",
     "src/main/kotlin/com/google/ai/edge/litert/TensorBuffer.kt",
+    "src/main/kotlin/com/google/ai/edge/litert/UsedByNative.kt",
 ]
 
 # Sources that depend on the Google Play AI Delivery client. Keep these out of
@@ -431,7 +432,10 @@ kt_android_library(
     exports_manifest = 1,
     javacopts = JAVACOPTS,
     manifest = "src/main/AndroidManifest.xml",
-    proguard_specs = ["//tflite/java:proguard.flags"],
+    proguard_specs = [
+        "proguard.flags",
+        "//tflite/java:proguard.flags",
+    ],
     visibility = litert_jni_friends() + [
         "//litert/kotlin/src/tests:__pkg__",
     ],
@@ -506,7 +510,10 @@ kt_android_library(
     exports_manifest = 1,
     javacopts = JAVACOPTS,
     manifest = "src/main/AndroidManifest.xml",
-    proguard_specs = ["//tflite/java:proguard.flags"],
+    proguard_specs = [
+        "proguard.flags",
+        "//tflite/java:proguard.flags",
+    ],
     visibility = litert_jni_friends(),
     deps = LITERT_KOTLIN_DEPS_NO_AIPACK,
 )
@@ -518,7 +525,10 @@ kt_android_library(
     exports_manifest = 1,
     javacopts = JAVACOPTS,
     manifest = "src/main/AndroidManifest.xml",
-    proguard_specs = ["//tflite/java:proguard.flags"],
+    proguard_specs = [
+        "proguard.flags",
+        "//tflite/java:proguard.flags",
+    ],
     visibility = ["//visibility:private"],
     deps = LITERT_KOTLIN_DEPS_ALL + [
         ":litert_api_jni",  # unuseddeps: keep
