@@ -20,27 +20,32 @@ import android.content.res.AssetManager
 import androidx.annotation.VisibleForTesting
 
 /** The type of a tensor, including its element type and layout. */
+@UsedByNative("litert_compiled_model_jni.cc")
 data class TensorType
 @JvmOverloads
+@UsedByNative("litert_compiled_model_jni.cc")
 constructor(val elementType: ElementType, val layout: Layout? = null) {
 
   /** Data type of tensor elements. */
   // TODO(niuchl): Add support for more element types.
+  @UsedByNative("litert_compiled_model_jni.cc")
   enum class ElementType {
-    INT,
-    FLOAT,
-    INT8,
-    BOOLEAN,
-    INT64,
-    INT16,
+    @UsedByNative("litert_compiled_model_jni.cc") INT,
+    @UsedByNative("litert_compiled_model_jni.cc") FLOAT,
+    @UsedByNative("litert_compiled_model_jni.cc") INT8,
+    @UsedByNative("litert_compiled_model_jni.cc") BOOLEAN,
+    @UsedByNative("litert_compiled_model_jni.cc") INT64,
+    @UsedByNative("litert_compiled_model_jni.cc") INT16,
   }
 
   /** Layout of a tensor. */
+  @UsedByNative("litert_compiled_model_jni.cc")
   data class Layout
   @JvmOverloads
   constructor(val dimensions: List<Int>, val strides: List<Int> = listOf()) {
 
     @JvmOverloads
+    @UsedByNative("litert_compiled_model_jni.cc")
     constructor(
       dimensions: IntArray,
       strides: IntArray = intArrayOf(),

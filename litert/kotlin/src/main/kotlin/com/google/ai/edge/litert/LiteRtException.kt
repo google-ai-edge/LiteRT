@@ -17,7 +17,9 @@
 package com.google.ai.edge.litert
 
 /** Exception for various LiteRT API errors. */
+@UsedByNative("litert_jni_common.h")
 class LiteRtException(private val status: Status, message: String) : Exception(message) {
+  @UsedByNative("litert_jni_common.h")
   constructor(code: Int, message: String) : this(Status.fromCode(code), message)
 }
 

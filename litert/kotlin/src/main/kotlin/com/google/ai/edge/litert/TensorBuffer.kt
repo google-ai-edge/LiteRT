@@ -253,6 +253,7 @@ enum class TensorBufferType(private val type: Int) {
 }
 
 /** Requirements for allocating a TensorBuffer. */
+@UsedByNative("litert_compiled_model_jni.cc")
 data class TensorBufferRequirements
 constructor(
   val supportedTypes: List<TensorBufferType>,
@@ -263,6 +264,7 @@ constructor(
    * Alternate constructor for creating a TensorBufferRequirements, which takes int array for
    * supportedTypes, and strides.
    */
+  @UsedByNative("litert_compiled_model_jni.cc")
   constructor(
     supportedTypes: IntArray,
     bufferSize: Int,
