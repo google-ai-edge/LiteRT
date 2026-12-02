@@ -722,5 +722,199 @@ TEST(ModelBuilderHelperTest, BlockwiseV2WeightsInfoValidationErrors) {
   }
 }
 
+TEST(ModelBuilderHelperTest, CopyFloat32DataUnquantizedConstants) {
+  {
+    int32_t data[4] = {-2, 0, 3, 42};
+    IntArrayWrapper dims = {4};
+    TfLiteTensor tensor =
+        MakeConstTensor(kTfLiteInt32, dims.array, data, sizeof(data));
+    tensor.quantization = {kTfLiteNoQuantization, nullptr};
+    float dst[4] = {};
+    CopyFloat32Data(&tensor, dst);
+    EXPECT_THAT(dst, ElementsAre(-2.0f, 0.0f, 3.0f, 42.0f));
+  }
+  {
+    uint8_t data[3] = {0, 128, 255};
+    IntArrayWrapper dims = {3};
+    TfLiteTensor tensor =
+        MakeConstTensor(kTfLiteUInt8, dims.array, data, sizeof(data));
+    tensor.quantization = {kTfLiteNoQuantization, nullptr};
+    float dst[3] = {};
+    CopyFloat32Data(&tensor, dst);
+    EXPECT_THAT(dst, ElementsAre(0.0f, 128.0f, 255.0f));
+  }
+  {
+    int8_t data[3] = {-5, 0, 7};
+    IntArrayWrapper dims = {3};
+    TfLiteTensor tensor =
+        MakeConstTensor(kTfLiteInt8, dims.array, data, sizeof(data));
+    tensor.quantization = {kTfLiteNoQuantization, nullptr};
+    float dst[3] = {};
+    CopyFloat32Data(&tensor, dst);
+    EXPECT_THAT(dst, ElementsAre(-5.0f, 0.0f, 7.0f));
+  }
+  {
+    bool data[2] = {false, true};
+    IntArrayWrapper dims = {2};
+    TfLiteTensor tensor =
+        MakeConstTensor(kTfLiteBool, dims.array, data, sizeof(data));
+    tensor.quantization = {kTfLiteNoQuantization, nullptr};
+    float dst[2] = {};
+    CopyFloat32Data(&tensor, dst);
+    EXPECT_THAT(dst, ElementsAre(0.0f, 1.0f));
+  }
+}
+
+TEST(ModelBuilderHelperTest, CopyFloat32DataAffinePerTensorAndPerChannel) {
+  // Per-tensor affine quantization.
+  {
+    int8_t data[4] = {-2, 0, 2, 4};
+    IntArrayWrapper dims = {4};
+    TfLiteTensor tensor =
+        MakeConstTensor(kTfLiteInt8, dims.array, data, sizeof(data));
+    TfLiteFloatArray* scales = TfLiteFloatArrayCreate(1);
+    scales->data[0] = 0.5f;
+    TfLiteIntArray* zero_points = TfLiteIntArrayCreate(1);
+    zero_points->data[0] = 2;
+    TfLiteAffineQuantization quant = {
+        .scale = scales, .zero_point = zero_points, .quantized_dimension = 0};
+    tensor.quantization = {kTfLiteAffineQuantization, &quant};
+    tensor.params = {.scale = 0.5f, .zero_point = 2};
+
+    float dst[4] = {};
+    CopyFloat32Data(&tensor, dst);
+    EXPECT_THAT(dst, ElementsAre(-2.0f, -1.0f, 0.0f, 1.0f));
+
+    TfLiteFloatArrayFree(scales);
+    TfLiteIntArrayFree(zero_points);
+  }
+
+  // Per-channel affine quantization with broadcast single zero point.
+  {
+    int8_t data[4] = {1, 2, 3, 4};
+    IntArrayWrapper dims = {2, 2};
+    TfLiteTensor tensor =
+        MakeConstTensor(kTfLiteInt8, dims.array, data, sizeof(data));
+    TfLiteFloatArray* scales = TfLiteFloatArrayCreate(2);
+    scales->data[0] = 2.0f;
+    scales->data[1] = 0.5f;
+    TfLiteIntArray* zero_points = TfLiteIntArrayCreate(1);
+    zero_points->data[0] = 1;
+    TfLiteAffineQuantization quant = {
+        .scale = scales, .zero_point = zero_points, .quantized_dimension = 0};
+    tensor.quantization = {kTfLiteAffineQuantization, &quant};
+
+    float dst[4] = {};
+    CopyFloat32Data(&tensor, dst);
+    EXPECT_THAT(dst, ElementsAre(0.0f, 2.0f, 1.0f, 1.5f));
+
+    TfLiteFloatArrayFree(scales);
+    TfLiteIntArrayFree(zero_points);
+  }
+}
+
+TEST(ModelBuilderHelperTest,
+     DequantizeConstantTensorRejectsNonAffineAndMalformedAffine) {
+  int8_t data[4] = {1, 2, 3, 4};
+  IntArrayWrapper dims = {2, 2};
+  float dst[4] = {9.0f, 9.0f, 9.0f, 9.0f};
+
+  // Blockwise V2 quantization: must return UnimplementedError and not crash.
+  {
+    IntArrayWrapper bshape = {1, 2};
+    TfLiteBlockwiseQuantizationV2 bw = {
+        .scale = 1,
+        .zero_point = kTfLiteOptionalTensor,
+        .block_shape = bshape.array,
+    };
+    TfLiteTensor tensor =
+        MakeConstTensor(kTfLiteInt8, dims.array, data, sizeof(data));
+    tensor.quantization = {kTfLiteBlockwiseQuantizationV2, &bw};
+    EXPECT_THAT(DequantizeConstantTensor(tensor, data, dst),
+                StatusIs(absl::StatusCode::kUnimplemented));
+    CopyFloat32Data(&tensor, dst);
+    EXPECT_THAT(dst, ElementsAre(0.0f, 0.0f, 0.0f, 0.0f));
+  }
+
+  // Malformed affine quantization: null params or empty scale.
+  {
+    TfLiteTensor tensor =
+        MakeConstTensor(kTfLiteInt8, dims.array, data, sizeof(data));
+    tensor.quantization = {kTfLiteAffineQuantization, nullptr};
+    EXPECT_THAT(DequantizeConstantTensor(tensor, data, dst),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+
+    TfLiteFloatArray* empty_scales = TfLiteFloatArrayCreate(0);
+    TfLiteIntArray* valid_zp = TfLiteIntArrayCreate(1);
+    valid_zp->data[0] = 0;
+    TfLiteAffineQuantization quant_empty_scale = {
+        .scale = empty_scales,
+        .zero_point = valid_zp,
+        .quantized_dimension = 0,
+    };
+    tensor.quantization = {kTfLiteAffineQuantization, &quant_empty_scale};
+    EXPECT_THAT(DequantizeConstantTensor(tensor, data, dst),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+    TfLiteFloatArrayFree(empty_scales);
+    TfLiteIntArrayFree(valid_zp);
+
+    // Null or empty zero_point.
+    TfLiteFloatArray* valid_scales = TfLiteFloatArrayCreate(2);
+    valid_scales->data[0] = 1.0f;
+    valid_scales->data[1] = 1.0f;
+    TfLiteIntArray* empty_zp = TfLiteIntArrayCreate(0);
+    TfLiteAffineQuantization quant_null_zp = {
+        .scale = valid_scales,
+        .zero_point = nullptr,
+        .quantized_dimension = 0,
+    };
+    tensor.quantization = {kTfLiteAffineQuantization, &quant_null_zp};
+    EXPECT_THAT(DequantizeConstantTensor(tensor, data, dst),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+
+    TfLiteAffineQuantization quant_empty_zp = {
+        .scale = valid_scales,
+        .zero_point = empty_zp,
+        .quantized_dimension = 0,
+    };
+    tensor.quantization = {kTfLiteAffineQuantization, &quant_empty_zp};
+    EXPECT_THAT(DequantizeConstantTensor(tensor, data, dst),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+
+    // Out-of-range quantized_dimension and undersized per-channel scale.
+    TfLiteIntArray* one_zp = TfLiteIntArrayCreate(1);
+    one_zp->data[0] = 0;
+    TfLiteAffineQuantization quant_bad_dim = {
+        .scale = valid_scales,
+        .zero_point = one_zp,
+        .quantized_dimension = 5,
+    };
+    tensor.quantization = {kTfLiteAffineQuantization, &quant_bad_dim};
+    EXPECT_THAT(DequantizeConstantTensor(tensor, data, dst),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+
+    IntArrayWrapper wider_dims = {3, 2};
+    tensor.dims = wider_dims.array;
+    TfLiteAffineQuantization quant_short_scale = {
+        .scale = valid_scales,
+        .zero_point = one_zp,
+        .quantized_dimension = 0,
+    };
+    tensor.quantization = {kTfLiteAffineQuantization, &quant_short_scale};
+    EXPECT_THAT(DequantizeConstantTensor(tensor, data, dst),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+
+    // Null dims.
+    tensor.dims = nullptr;
+    tensor.quantization = {kTfLiteNoQuantization, nullptr};
+    EXPECT_THAT(DequantizeConstantTensor(tensor, data, dst),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+
+    TfLiteFloatArrayFree(valid_scales);
+    TfLiteIntArrayFree(empty_zp);
+    TfLiteIntArrayFree(one_zp);
+  }
+}
+
 }  // namespace
 }  // namespace litert::ml_drift
