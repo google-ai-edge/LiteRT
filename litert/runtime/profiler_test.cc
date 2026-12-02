@@ -17,7 +17,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <iostream>  // For simple pass/fail messages if not using a framework
 #include <utility>
 #include <vector>
 
@@ -30,8 +29,6 @@
 #include "litert/c/litert_profiler_types.h"
 #include "tflite/core/api/profiler.h"  // For tflite::Profiler::EventType
 
-// Suggested location: tests/litert/profiler_test.cc
-
 // Helper to simulate work for timing
 void SimulateWork(int us = 10) { absl::SleepFor(absl::Microseconds(us)); }
 
@@ -43,7 +40,6 @@ TEST(LiteRTProfiler, ProfilerConstruction) {
   ASSERT_FALSE(profiler.IsProfiling());
   const auto& events = profiler.GetProfiledEvents();
   ASSERT_TRUE(events.empty());
-  std::cout << "TestProfilerConstruction: PASSED" << std::endl;
 }
 
 TEST(LiteRTProfiler, StartStopIsProfiling) {
@@ -59,7 +55,6 @@ TEST(LiteRTProfiler, StartStopIsProfiling) {
   // Start again
   profiler.StartProfiling();
   ASSERT_TRUE(profiler.IsProfiling());
-  std::cout << "TestStartStopIsProfiling: PASSED" << std::endl;
 }
 
 TEST(LiteRTProfiler, NoEventsWhenNotProfiling) {
@@ -74,13 +69,11 @@ TEST(LiteRTProfiler, NoEventsWhenNotProfiling) {
 
   const auto& events = profiler.GetProfiledEvents();
   ASSERT_TRUE(events.empty());
-  std::cout << "TestNoEventsWhenNotProfiling: PASSED" << std::endl;
 }
 
 TEST(LiteRTProfiler, SingleEventRecording) {
   LiteRtProfilerT profiler;
   profiler.StartProfiling();
-  profiler.SetCurrentEventSource(ProfiledEventSource::LITERT);
   profiler.SetCurrentEventSource(ProfiledEventSource::LITERT);
 
   const char* tag = "SingleEvent";
@@ -101,16 +94,12 @@ TEST(LiteRTProfiler, SingleEventRecording) {
   ASSERT_EQ(ev.event_metadata1, meta1);
   ASSERT_EQ(ev.event_metadata2, meta2);
   ASSERT_EQ(ev.event_source, ProfiledEventSource::LITERT);
-  ASSERT_EQ(ev.event_source, ProfiledEventSource::LITERT);
   ASSERT_GT(ev.elapsed_time_us, 0);  // Check that some time has passed
-
-  std::cout << "TestSingleEventRecording: PASSED" << std::endl;
 }
 
 TEST(LiteRTProfiler, MultipleEventRecording) {
   LiteRtProfilerT profiler;
   profiler.StartProfiling();
-  profiler.SetCurrentEventSource(ProfiledEventSource::LITERT);
   profiler.SetCurrentEventSource(ProfiledEventSource::LITERT);
 
   uint32_t h1 =
@@ -134,8 +123,6 @@ TEST(LiteRTProfiler, MultipleEventRecording) {
   ASSERT_EQ(events[1].event_metadata1, 2);
   ASSERT_EQ(events[1].event_type,
             LiteRtProfilerEventType::OPERATOR_INVOKE_EVENT);
-
-  std::cout << "TestMultipleEventRecording: PASSED" << std::endl;
 }
 
 TEST(LiteRTProfiler, EventSourceAttribution) {
@@ -143,7 +130,6 @@ TEST(LiteRTProfiler, EventSourceAttribution) {
   profiler.StartProfiling();
 
   // LITERT source
-  profiler.SetCurrentEventSource(ProfiledEventSource::LITERT);
   profiler.SetCurrentEventSource(ProfiledEventSource::LITERT);
   uint32_t h1 = profiler.BeginEvent("LiteRT_Event",
                                     tflite::Profiler::EventType::DEFAULT, 0, 0);
@@ -173,7 +159,6 @@ TEST(LiteRTProfiler, EventSourceAttribution) {
   ASSERT_EQ(events.size(), 3);
   ASSERT_EQ(strcmp(events[0].tag, "LiteRT_Event"), 0);
   ASSERT_EQ(events[0].event_source, ProfiledEventSource::LITERT);
-  ASSERT_EQ(events[0].event_source, ProfiledEventSource::LITERT);
 
   ASSERT_EQ(strcmp(events[1].tag, "Interpreter_Event"), 0);
   ASSERT_EQ(events[1].event_source, ProfiledEventSource::TFLITE_INTERPRETER);
@@ -181,14 +166,11 @@ TEST(LiteRTProfiler, EventSourceAttribution) {
   ASSERT_EQ(strcmp(events[2].tag, "Delegate_Event"), 0);
   ASSERT_EQ(events[2].event_source,
             ProfiledEventSource::TFLITE_DELEGATE);  // Should be overridden
-
-  std::cout << "TestEventSourceAttribution: PASSED" << std::endl;
 }
 
 TEST(LiteRTProfiler, ResetFunctionality) {
   LiteRtProfilerT profiler;
   profiler.StartProfiling();
-  profiler.SetCurrentEventSource(ProfiledEventSource::LITERT);
   profiler.SetCurrentEventSource(ProfiledEventSource::LITERT);
   uint32_t h1 = profiler.BeginEvent("EventBeforeReset",
                                     tflite::Profiler::EventType::DEFAULT, 0, 0);
@@ -213,8 +195,6 @@ TEST(LiteRTProfiler, ResetFunctionality) {
   const auto& events_after_reset = profiler.GetProfiledEvents();
   ASSERT_EQ(events_after_reset.size(), 1);
   ASSERT_EQ(strcmp(events_after_reset[0].tag, "EventAfterReset"), 0);
-
-  std::cout << "TestResetFunctionality: PASSED" << std::endl;
 }
 
 TEST(LiteRTProfiler, MaxEventsHandling) {
@@ -224,7 +204,6 @@ TEST(LiteRTProfiler, MaxEventsHandling) {
   size_t max_events = 2;
   LiteRtProfilerT profiler(max_events);
   profiler.StartProfiling();
-  profiler.SetCurrentEventSource(ProfiledEventSource::LITERT);
   profiler.SetCurrentEventSource(ProfiledEventSource::LITERT);
 
   uint32_t h1 =
@@ -256,7 +235,6 @@ TEST(LiteRTProfiler, MaxEventsHandling) {
     ASSERT_TRUE(found_e2);
     ASSERT_TRUE(found_e1 || found_e3);
   }
-  std::cout << "TestMaxEventsHandling: PASSED" << std::endl;
 }
 
 struct HookCallRecord {
