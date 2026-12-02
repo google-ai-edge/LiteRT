@@ -28,7 +28,7 @@ LiteRtCompilerContext* LrtGetCompilerContext() {
               .struct_size = sizeof(LiteRtCompilerContext),
               // LINT.IfChange(compiler_context_version)
               .major_version = 1,
-              .minor_version = 7,
+              .minor_version = 8,
               .reserved = 0,
               // LINT.ThenChange(./litert_compiler_context.h:compiler_context_table)
           },
@@ -318,6 +318,7 @@ LiteRtCompilerContext* LrtGetCompilerContext() {
       .set_op_input = LiteRtBuilderSetOpInput,
       .is_subgraph_output = LiteRtBuilderIsSubgraphOutput,
       .get_subgraph_name = LiteRtGetSubgraphName,
+      .get_tensor_subgraph = LiteRtGetTensorSubgraph,
   };
   return &ctx;
 }
