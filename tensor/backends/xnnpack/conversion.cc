@@ -788,22 +788,48 @@ absl::Status XnnpackBuildContext::DefineTensorValue(const graph::Tensor& tensor,
             ": XNNPACK only supports blockwise INT8 tensors as 2D constant "
             "weights quantized along dimension 0"));
       }
-      // TODO(b/577601974): Remove this transitional lossy fallback once the
-      // lossless YNNPACK blockwise backend lands (cl/1014238277).
-      ABSL_LOG_FIRST_N(WARNING, 1)
-          << "XNNPACK does not natively support blockwise INT8 weights; "
-             "re-quantizing '"
-          << info.name
-          << "' to per-channel INT8 via lossy CPU symmetric fallback.";
-      LRT_TENSOR_ASSIGN_OR_RETURN(
-          auto fallback,
-          bwq.GetOrCreateCpuSymmetricFallback(
-              Type::kI8, static_cast<int>(dims[0]), static_cast<int>(dims[1]),
-              value.data.data(), value.data.size()));
-      const float* scales_ptr = fallback->scales.data();
-      data_ptr = fallback->data->data();
+      const float* scales_ptr = nullptr;
       defined_dtype = xnn_datatype_qcint8;
-      graph_->cpu_fallback_refs().push_back(std::move(fallback));
+      if (is_cached_stub) {
+        // Cached weight sentinel stub: the packed per-channel fallback is
+        // resolved by name from the weights cache (XNNPACK's cache key does
+        // not cover kernel scales), so skip rebuilding the lossy fallback and
+        // pass pointer-stable positive dummy scales to pass validation.
+        struct StubUnitScales {
+          absl::Mutex mu;
+          std::vector<std::unique_ptr<std::vector<float>>> buffers
+              ABSL_GUARDED_BY(mu);
+        };
+        static absl::NoDestructor<StubUnitScales> stub_unit_scales;
+        absl::MutexLock lock(stub_unit_scales->mu);
+        if (stub_unit_scales->buffers.empty() ||
+            stub_unit_scales->buffers.back()->size() < dims[0]) {
+          stub_unit_scales->buffers.push_back(
+              std::make_unique<std::vector<float>>(dims[0], 1.0f));
+        }
+        scales_ptr = stub_unit_scales->buffers.back()->data();
+      } else {
+        // TODO(b/577601974): Remove this transitional lossy fallback once the
+        // lossless YNNPACK blockwise backend lands (cl/1014238277).
+        ABSL_LOG_FIRST_N(WARNING, 1)
+            << "XNNPACK does not natively support blockwise INT8 weights; "
+               "re-quantizing '"
+            << info.name
+            << "' to per-channel INT8 via lossy CPU symmetric fallback.";
+        LRT_TENSOR_ASSIGN_OR_RETURN(
+            auto fallback,
+            bwq.GetOrCreateCpuSymmetricFallback(
+                Type::kI8, static_cast<int>(dims[0]), static_cast<int>(dims[1]),
+                value.data.data(), value.data.size()));
+        scales_ptr = fallback->scales.data();
+        data_ptr = fallback->data->data();
+        // Resolve the fallback kernel to the source weight (and its name) in
+        // the weights cache so later passes can use bufferless stubs for it.
+        static_cast<XnnpackGraph*>(graph_.get())
+            ->weight_aliases()
+            .emplace_back(data_ptr, value.data.data());
+        graph_->cpu_fallback_refs().push_back(std::move(fallback));
+      }
       LRT_TENSOR_RETURN_IF_ERROR(
           xnn_define_channelwise_quantized_tensor_value_v3(
               sg, defined_dtype, /*zero_point=*/0, scales_ptr, dims.size(),
