@@ -26,14 +26,18 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_matchers.h"  // from @com_google_absl
+#include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
+#include "ml_drift/common/shape.h"  // from @ml_drift
 #include "tensor/internal/graph.h"
 
 namespace litert::tensor {
 namespace {
 
+using ::absl_testing::IsOk;
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
+using ::testing::Each;
 using ::testing::ElementsAre;
 using ::testing::FloatEq;
 using ::testing::Optional;
@@ -167,6 +171,46 @@ TEST(MlDriftBuildContextTest, AddWeightPackStatAccumulatesByKind) {
   ASSERT_TRUE(ctx.weight_pack_stats.contains("gpu_convert"));
   EXPECT_EQ(ctx.weight_pack_stats.at("gpu_convert").count, 3);
   EXPECT_EQ(ctx.weight_pack_stats.at("gpu_convert").bytes, 4096u);
+}
+
+TEST(ComputeWeightsSumITest, PackedInt2SumsSignedValuesPerOutputChannel) {
+  // 2-bit crumbs 0, 1, 2, 3 encode 0, 1, -2, -1.
+  // Byte-aligned rows of 4: [0, 1, -2, -1] and [1, 1, 1, 1].
+  const std::vector<uint8_t> aligned = {0b11100100, 0b01010101};
+  EXPECT_THAT(ComputePackedInt2WeightsSumI(aligned, ml_drift::OHWI(2, 1, 1, 4)),
+              IsOkAndHolds(ElementsAre(-2, 4)));
+  // Unaligned rows of 3 packed back to back: [0, 1, -2] and [-1, 1, 1].
+  const std::vector<uint8_t> unaligned = {0b11100100, 0b00000101};
+  EXPECT_THAT(
+      ComputePackedInt2WeightsSumI(unaligned, ml_drift::OHWI(2, 1, 1, 3)),
+      IsOkAndHolds(ElementsAre(-1, 1)));
+  // Large enough to sum the rows in parallel.
+  const std::vector<uint8_t> ones(64 * 8192 / 4, 0b01010101);
+  absl::StatusOr<std::vector<int32_t>> parallel_sums =
+      ComputePackedInt2WeightsSumI(ones, ml_drift::OHWI(64, 1, 1, 8192));
+  ASSERT_THAT(parallel_sums, IsOk());
+  EXPECT_THAT(*parallel_sums, Each(8192));
+
+  EXPECT_THAT(ComputePackedInt2WeightsSumI(aligned, ml_drift::OHWI(0, 1, 1, 4)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(ComputePackedInt2WeightsSumI(aligned, ml_drift::OHWI(3, 1, 1, 4)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(ComputeWeightsSumITest, Int8SumsSignedValuesPerOutputChannel) {
+  const std::vector<int8_t> weights = {1, -2, 3, 4, 5, -6};
+  EXPECT_THAT(ComputeInt8WeightsSumI(weights, ml_drift::OHWI(2, 1, 1, 3)),
+              IsOkAndHolds(ElementsAre(2, 3)));
+  const std::vector<int8_t> large(64 * 8192, -1);
+  absl::StatusOr<std::vector<int32_t>> parallel_sums =
+      ComputeInt8WeightsSumI(large, ml_drift::OHWI(64, 1, 1, 8192));
+  ASSERT_THAT(parallel_sums, IsOk());
+  EXPECT_THAT(*parallel_sums, Each(-8192));
+
+  EXPECT_THAT(ComputeInt8WeightsSumI(weights, ml_drift::OHWI(2, 1, 1, -1)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(ComputeInt8WeightsSumI(weights, ml_drift::OHWI(3, 1, 1, 3)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 }  // namespace

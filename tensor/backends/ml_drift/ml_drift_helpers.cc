@@ -41,6 +41,7 @@ limitations under the License.
 #include "tensor/datatypes.h"
 #include "tensor/internal/graph.h"
 #include "tensor/utils/macros.h"
+#include "tensor/utils/parallel.h"
 
 namespace litert::tensor {
 
@@ -506,6 +507,113 @@ absl::StatusOr<std::vector<float>> AdditiveZeroPoints(
     values[o] *= -scale;
   }
   return values;
+}
+
+absl::StatusOr<std::vector<int32_t>> ComputePackedInt2WeightsSumI(
+    absl::Span<const uint8_t> src, const ml_drift::OHWI& shape) {
+  const int out_channels = shape.o;
+  if (out_channels <= 0 || shape.h <= 0 || shape.w <= 0 || shape.i <= 0) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Non-positive INT2 weight dimensions: [", shape.o, ", ",
+                     shape.h, ", ", shape.w, ", ", shape.i, "]"));
+  }
+  const size_t row_elems = static_cast<size_t>(shape.h) *
+                           static_cast<size_t>(shape.w) *
+                           static_cast<size_t>(shape.i);
+  const size_t total_elems = static_cast<size_t>(out_channels) * row_elems;
+  const size_t expected_bytes = (total_elems + 3) / 4;
+  if (src.size() < expected_bytes) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Packed INT2 weight buffer too small: got ", src.size(),
+                     " bytes, expected at least ", expected_bytes, " bytes"));
+  }
+  std::vector<int32_t> sum_i(out_channels, 0);
+  const uint8_t* raw = src.data();
+  const bool aligned_row = (row_elems & 3u) == 0;
+  const size_t row_bytes = row_elems >> 2;
+  auto sum_row = [&](int o) {
+    if (aligned_row) {
+      const uint8_t* row = raw + static_cast<size_t>(o) * row_bytes;
+      int64_t unsigned_sum = 0;
+      for (size_t j = 0; j < row_bytes; ++j) {
+        const uint8_t u = row[j] ^ 0xAAu;
+        const uint8_t pair_sum =
+            static_cast<uint8_t>((u & 0x33u) + ((u >> 2) & 0x33u));
+        unsigned_sum += static_cast<int64_t>(pair_sum & 0x0Fu) +
+                        static_cast<int64_t>(pair_sum >> 4);
+      }
+      sum_i[o] = static_cast<int32_t>(unsigned_sum -
+                                      2 * static_cast<int64_t>(row_elems));
+    } else {
+      int32_t row_sum = 0;
+      const size_t base = static_cast<size_t>(o) * row_elems;
+      for (size_t k = 0; k < row_elems; ++k) {
+        const size_t idx = base + k;
+        const uint8_t crumb = (raw[idx >> 2] >> ((idx & 3u) * 2)) & 0x03u;
+        row_sum += static_cast<int32_t>(crumb ^ 0x02u) - 2;
+      }
+      sum_i[o] = row_sum;
+    }
+  };
+  if (total_elems < (512ULL << 10)) {
+    for (int o = 0; o < out_channels; ++o) sum_row(o);
+  } else {
+    const size_t min_grain_rows =
+        std::max<size_t>(1, ((64ULL << 10) + row_elems - 1) / row_elems);
+    ParallelFor(
+        static_cast<size_t>(out_channels), min_grain_rows,
+        [&](size_t begin, size_t end) {
+          for (size_t o = begin; o < end; ++o) {
+            sum_row(static_cast<int>(o));
+          }
+        },
+        /*max_threads=*/8);
+  }
+  return sum_i;
+}
+
+absl::StatusOr<std::vector<int32_t>> ComputeInt8WeightsSumI(
+    absl::Span<const int8_t> src, const ml_drift::OHWI& shape) {
+  const int out_channels = shape.o;
+  if (out_channels <= 0 || shape.h <= 0 || shape.w <= 0 || shape.i <= 0) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Non-positive INT8 weight dimensions: [", shape.o, ", ",
+                     shape.h, ", ", shape.w, ", ", shape.i, "]"));
+  }
+  const size_t row_elems = static_cast<size_t>(shape.h) *
+                           static_cast<size_t>(shape.w) *
+                           static_cast<size_t>(shape.i);
+  const size_t total_elems = static_cast<size_t>(out_channels) * row_elems;
+  if (src.size() < total_elems) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("INT8 weight buffer too small: got ", src.size(),
+                     " bytes, expected at least ", total_elems, " bytes"));
+  }
+  std::vector<int32_t> sum_i(out_channels, 0);
+  const int8_t* raw = src.data();
+  auto sum_row = [&](int o) {
+    const int8_t* row = raw + static_cast<size_t>(o) * row_elems;
+    int64_t row_sum = 0;
+    for (size_t j = 0; j < row_elems; ++j) {
+      row_sum += static_cast<int64_t>(row[j]);
+    }
+    sum_i[o] = static_cast<int32_t>(row_sum);
+  };
+  if (total_elems < (512ULL << 10)) {
+    for (int o = 0; o < out_channels; ++o) sum_row(o);
+  } else {
+    const size_t min_grain_rows =
+        std::max<size_t>(1, ((64ULL << 10) + row_elems - 1) / row_elems);
+    ParallelFor(
+        static_cast<size_t>(out_channels), min_grain_rows,
+        [&](size_t begin, size_t end) {
+          for (size_t o = begin; o < end; ++o) {
+            sum_row(static_cast<int>(o));
+          }
+        },
+        /*max_threads=*/8);
+  }
+  return sum_i;
 }
 
 }  // namespace litert::tensor

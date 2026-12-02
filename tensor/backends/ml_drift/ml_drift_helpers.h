@@ -137,6 +137,18 @@ inline bool Allow8BitConvsFromEnv(bool default_value = false) {
 absl::StatusOr<std::vector<float>> AdditiveZeroPoints(
     const graph::PerChannelAffineQuantization& pcq, int num_channels);
 
+// Computes per-output-channel sums (`sum_i`, length `shape.o`) of the signed
+// 2-bit quantized values (`[-2, 1]`, packed four per byte in `src`, low bits
+// first) across input channels for `FullyConnected` INT8-activation lowering.
+absl::StatusOr<std::vector<int32_t>> ComputePackedInt2WeightsSumI(
+    absl::Span<const uint8_t> src, const ml_drift::OHWI& shape);
+
+// Computes per-output-channel sums (`sum_i`, length `shape.o`) of the signed
+// 8-bit quantized values (`[-128, 127]`) across input channels for
+// `FullyConnected` INT8-activation lowering.
+absl::StatusOr<std::vector<int32_t>> ComputeInt8WeightsSumI(
+    absl::Span<const int8_t> src, const ml_drift::OHWI& shape);
+
 inline ml_drift::TensorDescriptor CopyDescriptorWithoutData(
     const ml_drift::TensorDescriptor& src) {
   ml_drift::TensorDescriptor dst;
