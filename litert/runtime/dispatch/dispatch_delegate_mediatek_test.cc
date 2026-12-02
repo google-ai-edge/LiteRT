@@ -57,7 +57,6 @@ using litert::testing::MakeRuntimeFromTestFileWithNpuModel;
 using testing::ElementsAre;
 using testing::FloatNear;
 using testing::Pointwise;
-using testing::litert::IsOkAndHolds;
 
 namespace litert {
 namespace {

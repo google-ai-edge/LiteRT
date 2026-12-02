@@ -50,7 +50,6 @@ namespace {
 
 using ::litert::tools::ApplyPlugin;
 using ::litert::tools::ApplyPluginRun;
-using ::litert::tools::IntList;
 using ::litert::tools::UserStream;
 
 ApplyPluginRun::Ptr ParseFlags() {

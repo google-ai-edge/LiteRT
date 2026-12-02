@@ -61,7 +61,6 @@ namespace litert::benchmark {
 namespace {
 using ::litert::CompiledModelNext;
 using ::litert::Options;
-using ::litert::RuntimeOptions;
 using ::litert::TensorBuffer;
 using ::litert::tools::GeneratePartitionReport;
 

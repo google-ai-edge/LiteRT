@@ -65,7 +65,6 @@
 using litert::testing::MakeRuntimeFromTestFile;
 using testing::FloatNear;
 using testing::Pointwise;
-using testing::litert::IsOkAndHolds;
 using Fence = std::shared_ptr<platforms::darwinn::fence_util::TestKernelFence>;
 using testing::ElementsAre;
 

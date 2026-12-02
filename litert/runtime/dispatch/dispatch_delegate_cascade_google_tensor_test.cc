@@ -46,7 +46,6 @@
 #include "tflite/interpreter.h"
 #include "tflite/signature_runner.h"
 
-using litert::testing::MakeRuntimeFromTestFileWithNpuModel;
 using testing::ElementsAre;
 using testing::FloatNear;
 using testing::Pointwise;

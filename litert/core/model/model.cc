@@ -51,8 +51,6 @@ using ::litert::internal::AttachInput;
 using ::litert::internal::AttachOutput;
 using ::litert::internal::DCE;
 using ::litert::internal::MarkDead;
-using ::litert::internal::TflBuffer;
-using ::litert::internal::TflBufferPtr;
 using ::litert::internal::TflOpCode;
 using ::litert::internal::TflOpCodePtr;
 using ::litert::internal::TflOptions;

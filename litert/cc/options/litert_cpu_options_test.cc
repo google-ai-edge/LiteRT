@@ -29,7 +29,6 @@
 namespace litert {
 namespace {
 using testing::StrEq;
-using testing::litert::IsError;
 using testing::litert::IsOk;
 using testing::litert::IsOkAndHolds;
 

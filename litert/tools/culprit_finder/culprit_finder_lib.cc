@@ -68,7 +68,6 @@ constexpr char kMinNumericErrorFlag[] = "min_numeric_error";
 
 using ::tflite::Flag;
 using ::tflite::Flags;
-using ::tflite::Interpreter;
 using ::tflite::tools::ProvidedDelegateList;
 using ::tflite::tools::ToolParam;
 
