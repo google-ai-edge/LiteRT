@@ -60,10 +60,12 @@ target_include_directories(qnn_manager
 
 target_link_libraries(qnn_manager
     PUBLIC
+        absl::core_headers
         absl::status
         absl::statusor
         absl::strings
         absl::str_format
+        absl::synchronization
         qnn_backends
         qnn_context_config_builder
         qnn_wrappers

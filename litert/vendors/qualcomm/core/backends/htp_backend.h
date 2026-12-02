@@ -4,6 +4,7 @@
 #ifndef ODML_LITERT_LITERT_VENDORS_QUALCOMM_CORE_BACKENDS_HTP_BACKEND_H_
 #define ODML_LITERT_LITERT_VENDORS_QUALCOMM_CORE_BACKENDS_HTP_BACKEND_H_
 
+#include <cstdint>
 #include <list>
 #include <memory>
 #include <optional>
@@ -19,7 +20,9 @@
 #include "QnnDevice.h"  // from @qairt
 #include "QnnInterface.h"  // from @qairt
 #include "QnnTypes.h"  // from @qairt
+#include "absl/base/thread_annotations.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "litert/vendors/qualcomm/core/backends/graph_config_builder.h"
 #include "litert/vendors/qualcomm/core/backends/qnn_backend.h"
 #include "litert/vendors/qualcomm/core/common.h"
@@ -107,8 +110,11 @@ class HtpBackend : public QnnBackend {
   QnnDevicePlatformInfo qnn_device_platform_info_;
   std::list<QnnHtpDevice_CustomConfig_t> htp_device_configs_;
   std::list<QnnHtpDevice_DeviceInfoExtension_t> htp_device_info_extensions_;
+  std::uint32_t htp_device_id_{0};
+  mutable absl::Mutex perf_control_mutex_;
   class HtpPerfControl;
-  std::unique_ptr<HtpPerfControl> htp_perf_control_{nullptr};
+  std::unique_ptr<HtpPerfControl> htp_perf_control_
+      ABSL_GUARDED_BY(perf_control_mutex_){nullptr};
 };
 }  // namespace qnn
 
