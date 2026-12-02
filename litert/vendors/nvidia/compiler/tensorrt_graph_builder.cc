@@ -64,6 +64,7 @@
 #include "litert/vendors/nvidia/compiler/ple_tail_plugin.h"
 #include "litert/vendors/nvidia/compiler/qkv_norm_rope_plugin.h"
 #include "litert/vendors/nvidia/compiler/qsa_attention_plugin.h"
+#include "litert/vendors/nvidia/compiler/qsa_position_preamble.h"
 #include "litert/vendors/nvidia/compiler/quant_attention_plugin.h"
 #include "litert/vendors/nvidia/compiler/quant_linear_plugin.h"
 #include "litert/vendors/nvidia/compiler/slot_network.h"
@@ -781,6 +782,20 @@ Expected<bool> IsUnaryActivationSupported(const Op& op) {
                           IsStaticFloatTensor(op.Inputs()[0]));
   LITERT_ASSIGN_OR_RETURN(bool output_supported,
                           IsStaticFloatTensor(op.Outputs()[0]));
+  return input_supported && output_supported;
+}
+
+// SIGN of a float tensor, or of an INT32 one: the integer divisions of a
+// position preamble round down by the sign of their dividend
+// (qsa_position_preamble.h, LowerInt32Sign).
+Expected<bool> IsSignSupported(const Op& op) {
+  if (!IsInt32Sign(op)) {
+    return IsUnaryActivationSupported(op);
+  }
+  LITERT_ASSIGN_OR_RETURN(bool input_supported,
+                          IsStaticRankedTensor(op.Inputs()[0]));
+  LITERT_ASSIGN_OR_RETURN(bool output_supported,
+                          IsStaticRankedTensor(op.Outputs()[0]));
   return input_supported && output_supported;
 }
 
@@ -7858,7 +7873,46 @@ class TensorRtGraphBuilder {
     return SetOutputTensor(op.Outputs()[0], out);
   }
 
+  // SIGN of an INT32 tensor (IsSignSupported) as min(max(x, -1), 1):
+  // TensorRT's unary layers take floats, its elementwise ones integers too.
+  Expected<void> LowerInt32Sign(const Op& op) {
+    LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
+    if (input->getType() != nvinfer1::DataType::kINT32) {
+      return Error(kLiteRtStatusErrorUnsupported,
+                   "The operand of an INT32 SIGN is not INT32 in the network");
+    }
+    nvinfer1::Dims ones{};
+    ones.nbDims = input->getDimensions().nbDims;
+    for (int i = 0; i < ones.nbDims; ++i) {
+      ones.d[i] = 1;
+    }
+    LITERT_ASSIGN_OR_RETURN(
+        auto* lowest,
+        AddInt32Constant(absl::MakeConstSpan(&kInt32SignLowest, 1), ones,
+                         "int32_sign_lowest"));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* highest,
+        AddInt32Constant(absl::MakeConstSpan(&kInt32SignHighest, 1), ones,
+                         "int32_sign_highest"));
+    auto* floor = network_->addElementWise(
+        *input, *lowest, nvinfer1::ElementWiseOperation::kMAX);
+    if (floor == nullptr || floor->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add the lower bound of an INT32 SIGN");
+    }
+    auto* held = network_->addElementWise(*floor->getOutput(0), *highest,
+                                          nvinfer1::ElementWiseOperation::kMIN);
+    if (held == nullptr || held->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add the upper bound of an INT32 SIGN");
+    }
+    return SetOutputTensor(op.Outputs()[0], held->getOutput(0));
+  }
+
   Expected<void> LowerUnary(const Op& op) {
+    if (IsInt32Sign(op)) {
+      return LowerInt32Sign(op);
+    }
     LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
     // Rotary angles reach whole radians at long positions; take them in FP32.
     // The result is in [-1, 1] and SetOutputTensor narrows it as usual.
@@ -18294,8 +18348,10 @@ bool IsTensorRtOpSupported(const Op& op) {
     case kLiteRtOpCodeTflLog:
     case kLiteRtOpCodeTflSqrt:
     case kLiteRtOpCodeTflAbs:
-    case kLiteRtOpCodeTflSign:
       result = IsUnaryActivationSupported(op);
+      break;
+    case kLiteRtOpCodeTflSign:
+      result = IsSignSupported(op);
       break;
     case kLiteRtOpCodeTflGelu:
       result = IsGeluSupported(op);

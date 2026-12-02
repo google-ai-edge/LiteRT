@@ -23,6 +23,7 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+#include "flatbuffers/flexbuffers.h"  // from @flatbuffers
 #include "litert/c/internal/litert_compiler_context.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_model_types.h"
@@ -35,6 +36,7 @@
 #include "litert/vendors/c/litert_compiler_plugin_api.h"
 #include "litert/vendors/nvidia/bytecode.h"
 #include "litert/vendors/nvidia/cache_layout.h"
+#include "litert/vendors/nvidia/compiler/quant_attention_test_graph.h"
 #include "litert/vendors/nvidia/windows_compat.h"
 #include "tflite/schema/schema_generated.h"
 
@@ -189,6 +191,60 @@ class CompilerAotTest : public testing::Test {
     return graph;
   }
 
+  // A position preamble as a graph with QSA composites holds it
+  // (qsa_position_preamble.h), over 16 KiB of positions: their SIGN, a
+  // comparison with it, the SELECT between INT32 tensors by that comparison,
+  // a RESHAPE, the GATHER of the rows it names of a constant table, then
+  // eight EXPs over the 128 KiB of rows. `composite` names a composite op at
+  // the graph's start, nullptr for a graph without one.
+  void AddPositionPreamble(litert::nvidia::quant_test::Graph& graph,
+                           const char* composite) {
+    constexpr int kSteps = 4096;
+    constexpr int kRows = 64;
+    constexpr int kWidth = 8;
+    const auto f32 = kLiteRtElementTypeFloat32;
+    const auto i32 = kLiteRtElementTypeInt32;
+    auto& positions = graph.Input("positions", i32, {1, kSteps});
+    auto& others = graph.Input("others", i32, {1, kSteps});
+    if (composite != nullptr) {
+      auto& x = graph.Input("x", f32, {1, kSteps});
+      auto& y = graph.Tensor("y", f32, {1, kSteps});
+      graph.Composite(composite, [](flexbuffers::Builder*) {}, {&x}, {&y});
+      graph.Output(y);
+    }
+    auto& signs = graph.Tensor("signs", i32, {1, kSteps});
+    graph.Op(kLiteRtOpCodeTflSign, {&positions}, {&signs});
+    auto& not_positive =
+        graph.Tensor("not_positive", kLiteRtElementTypeBool, {1, kSteps});
+    graph.Op(kLiteRtOpCodeTflNotEqual, {&signs, &graph.Constant("one", {1})},
+             {&not_positive});
+    auto& picked = graph.Tensor("picked", i32, {1, kSteps});
+    graph.Op(kLiteRtOpCodeTflSelect, {&not_positive, &others, &positions},
+             {&picked});
+    auto& indices = graph.Tensor("indices", i32, {kSteps});
+    graph.Op(kLiteRtOpCodeTflReshape, {&picked}, {&indices});
+    auto& table = graph.Zeros("table", f32, {kRows, kWidth},
+                              kRows * kWidth * sizeof(float));
+    auto* value = &graph.Tensor("rows", f32, {kSteps, kWidth});
+    auto& gather =
+        graph.Op(kLiteRtOpCodeTflGather, {&table, &indices}, {value});
+    tflite::GatherOptionsT gather_options;
+    gather_options.axis = 0;
+    gather_options.batch_dims = 0;
+    tflite::BuiltinOptionsUnion options;
+    options.Set(std::move(gather_options));
+    litert::internal::SetTflOptions(gather, std::move(options));
+    for (int i = 0; i < 8; ++i) {
+      auto& next = graph.Tensor("exp", f32, {kSteps, kWidth});
+      auto& exp = graph.Op(kLiteRtOpCodeTflExp, {value}, {&next});
+      tflite::BuiltinOptionsUnion exp_options;
+      exp_options.Set(tflite::ExpOptionsT{});
+      litert::internal::SetTflOptions(exp, std::move(exp_options));
+      value = &next;
+    }
+    graph.Output(*value);
+  }
+
   // The ops a partition of `graph` selects under `policy` (nullptr: unset).
   size_t SelectedOps(LiteRtSubgraphT& graph, const char* policy) {
     if (policy == nullptr) {
@@ -338,6 +394,38 @@ TEST_F(CompilerAotTest, DefaultPolicyTakesSignOnlyInThePleGate) {
   EXPECT_EQ(SelectedOps(AddSignedRootGate(sign_model, /*lone_sign=*/true),
                         /*policy=*/nullptr),
             8);  // the EXPs, not the SIGN
+}
+
+// The position preamble of a graph with QSA composites runs in the engine:
+// the table lookup and the SELECT and SIGN of its integer arithmetic join the
+// ops around them in one island. In any other graph the same ops stay on the
+// CPU, as GATHER, SELECT and SIGN ops do for every other model.
+TEST_F(CompilerAotTest, DefaultPolicyTakesThePositionPreambleOfQsaGraphs) {
+  using litert::nvidia::quant_test::Graph;
+  for (const char* composite :
+       {"odml.qsa_indexer_update", "odml.sparse_sdpa_transposed"}) {
+    Graph graph;
+    AddPositionPreamble(graph, composite);
+    // SIGN, NOT_EQUAL, SELECT, RESHAPE, GATHER and the eight EXPs.
+    EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 13) << composite;
+    // Not under the named lists, nor when told to leave it on the CPU: the
+    // EXPs alone, the comparison and the RESHAPE being islands of one op.
+    EXPECT_EQ(SelectedOps(graph.Get(), "qwen3_5"), 8) << composite;
+    EXPECT_EQ(SelectedOps(graph.Get(), "gemma4"), 0) << composite;
+    ASSERT_EQ(setenv("LITERT_NVIDIA_TENSORRT_ENGINE_POSITION_PREAMBLE", "0", 1),
+              0);
+    EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 8) << composite;
+    ASSERT_EQ(unsetenv("LITERT_NVIDIA_TENSORRT_ENGINE_POSITION_PREAMBLE"), 0);
+  }
+  // Graphs without a QSA composite: none at all, and another model's, which
+  // the plugin takes but which is an island of one op before the SIGN.
+  for (const char* composite :
+       {static_cast<const char*>(nullptr), "odml.rms_norm"}) {
+    Graph graph;
+    AddPositionPreamble(graph, composite);
+    EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 8)
+        << (composite != nullptr ? composite : "no composite");
+  }
 }
 
 TEST_F(CompilerAotTest, NonAotStillSharesOneWeightStoreAcrossEngines) {

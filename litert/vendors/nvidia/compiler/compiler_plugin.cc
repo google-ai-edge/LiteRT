@@ -56,6 +56,7 @@
 #include "litert/vendors/c/litert_compiler_plugin_api.h"
 #include "litert/vendors/nvidia/bytecode.h"
 #include "litert/vendors/nvidia/cache_layout.h"
+#include "litert/vendors/nvidia/compiler/qsa_position_preamble.h"
 #include "litert/vendors/nvidia/compiler/tensorrt_graph_builder.h"
 #include "litert/vendors/nvidia/compiler/weight_holder_calibration.h"
 #include "litert/vendors/nvidia/compiler/weight_store_builder.h"
@@ -87,7 +88,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 32;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 33;
 
 enum class PartitionPolicy {
   kDefault,
@@ -658,6 +659,7 @@ std::string BuildCompilerSdkVersion() {
       "LITERT_NVIDIA_TENSORRT_DISABLE_OPS",
       "LITERT_NVIDIA_TENSORRT_DISABLE_SUBBYTE_WEIGHTS",
       "LITERT_NVIDIA_TENSORRT_ENABLE_OPS",
+      "LITERT_NVIDIA_TENSORRT_ENGINE_POSITION_PREAMBLE",
       "LITERT_NVIDIA_TENSORRT_FC_BLOCK_SCALES",
       "LITERT_NVIDIA_TENSORRT_FILTER_SMALL_PARTITIONS",
       "LITERT_NVIDIA_TENSORRT_FOLD_INPUT_SCALE",
@@ -2060,16 +2062,33 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
            !(op.Code() == kLiteRtOpCodeTflGather &&
              graph_outputs.count(op.Outputs()[0].Get()) != 0);
   };
+  // The position preamble of a graph with QSA composites
+  // (qsa_position_preamble.h): its table lookups and the SELECT and SIGN of
+  // its integer divisions run in the engine, which then reads the rotary
+  // factors of every block of the context from its own tables instead of
+  // taking them from the CPU on every step (hundreds of megabytes per token
+  // at a context of a million tokens). No other graph's GATHER, SELECT or
+  // SIGN ops are taken.
+  // LITERT_NVIDIA_TENSORRT_ENGINE_POSITION_PREAMBLE=0 leaves them on the CPU.
+  const std::unordered_set<LiteRtOp> position_preamble =
+      policy == PartitionPolicy::kDefault && !EnvEnableOpListIsSet() &&
+              EnvEnabled("LITERT_NVIDIA_TENSORRT_ENGINE_POSITION_PREAMBLE",
+                         /*default_value=*/true)
+          ? litert::nvidia::QsaPositionPreambleOps(graph)
+          : std::unordered_set<LiteRtOp>();
+  int position_preamble_op_count = 0;
   for (const auto& op : graph.Ops()) {
     ++total_ops;
     const bool supported = litert::nvidia::IsTensorRtOpSupported(op);
+    const bool listed = IsPolicyAllowedOp(op, policy) || engine_hash_op(op);
     const bool policy_allowed =
-        IsPolicyAllowedOp(op, policy) || engine_hash_op(op);
+        listed || position_preamble.count(op.Get()) != 0;
     const bool env_disabled = IsEnvDisabledOp(op);
     if (supported && policy_allowed && !env_disabled) {
       if (max_selected_ops == 0 || candidate_ops.size() < max_selected_ops) {
         candidate_ops.push_back({op.Get(), 0});
         ++selected_op_count;
+        position_preamble_op_count += listed ? 0 : 1;
       } else {
         ++cap_rejected_op_count;
         ++cap_rejected_counts[op.Code()];
@@ -2097,6 +2116,13 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
              policy_rejected_op_count, policy_rejected_counts.size(),
              cap_rejected_op_count, cap_rejected_counts.size(),
              max_selected_ops);
+  if (!position_preamble.empty()) {
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX position preamble: %d of the %zu table "
+               "lookup, integer SELECT and SIGN ops of a graph with QSA "
+               "composites run in the engine",
+               position_preamble_op_count, position_preamble.size());
+  }
   for (const auto& [code, count] : unsupported_counts) {
     LITERT_LOG(LITERT_INFO, "NVIDIA TensorRT-RTX unsupported op: %s count=%d",
                std::string(litert::GetOpCodeStringView(code)).c_str(), count);
