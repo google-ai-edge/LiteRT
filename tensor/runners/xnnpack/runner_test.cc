@@ -259,4 +259,205 @@ TEST(XnnpackRunnerTest, ReleasesSubgraphAndPackedFcWeightsAfterCreateRuntime) {
   EXPECT_FLOAT_EQ(out->data()[0], 7.5f);
   EXPECT_FLOAT_EQ(out->data()[1], 15.5f);
 }
+
+TEST(XnnpackRunnerTest, BlockwiseI4BiasedToZeroPoint8MatchesExplicitU4) {
+  constexpr int kOut = 2;
+  constexpr int kIn = 32;
+  constexpr int kBlockSize = 32;
+  std::vector<int4_t> i4_packed(kOut * kIn / 2);
+  std::vector<uint4_t> u4_packed(kOut * kIn / 2);
+  // Exercise the full signed 4-bit range [-8, 7].
+  for (int r = 0; r < kOut; ++r) {
+    for (int c = 0; c < kIn; c += 2) {
+      const int8_t q0 = static_cast<int8_t>(((r * 5 + c) % 16) - 8);
+      const int8_t q1 = static_cast<int8_t>(((r * 5 + c + 1) % 16) - 8);
+      const size_t idx = static_cast<size_t>(r * (kIn / 2) + c / 2);
+      i4_packed[idx].a = q0;
+      i4_packed[idx].b = q1;
+      u4_packed[idx].a = q0 + 8;
+      u4_packed[idx].b = q1 + 8;
+    }
+  }
+  const std::vector<float> scales = {0.25f, 0.5f};
+
+  Tensor<XnnpackMixinTag> x(
+      {.name = "x", .type = Type::kFP32, .shape = {1, kIn}});
+  Tensor<XnnpackMixinTag> w_i4(
+      {.name = "w_i4",
+       .type = Type::kI4,
+       .shape = {kOut, kIn},
+       .buffer = i4_packed,
+       .quantization = std::make_shared<BlockwiseQuantization>(
+           scales, /*zero_points=*/std::vector<int64_t>{}, kBlockSize,
+           /*quantized_dimension=*/0)});
+  Tensor<XnnpackMixinTag> w_u4(
+      {.name = "w_u4",
+       .type = Type::kU4,
+       .shape = {kOut, kIn},
+       .buffer = OwningCpuBuffer::Copy<Type::kU4>(u4_packed),
+       .quantization = std::make_shared<BlockwiseQuantization>(
+           scales, /*zero_points=*/std::vector<int64_t>{8}, kBlockSize,
+           /*quantized_dimension=*/0)});
+
+  Tensor<XnnpackMixinTag> y_i4 = FullyConnected(x, w_i4);
+  Tensor<XnnpackMixinTag> y_u4 = FullyConnected(x, w_u4);
+
+  auto r_i4 = XnnpackRunner::Create({y_i4});
+  ASSERT_TRUE(r_i4.ok());
+  const auto& g_i4 = static_cast<const XnnpackGraph&>(r_i4->graph());
+  EXPECT_EQ(g_i4.biased_qb4w_buffers().size(), 1u);
+  EXPECT_EQ(g_i4.weight_aliases().size(), 1u);
+
+  auto r_u4 = XnnpackRunner::Create({y_u4});
+  ASSERT_TRUE(r_u4.ok());
+
+  std::vector<float> in(kIn);
+  for (int c = 0; c < kIn; ++c) {
+    in[c] = static_cast<float>(c - 16) * 0.1f;
+  }
+  ASSERT_TRUE(r_i4->SetInput(x, in).ok());
+  ASSERT_TRUE(r_i4->Run().ok());
+  // Biased buffer was released after packing into the runtime.
+  EXPECT_TRUE(g_i4.biased_qb4w_buffers().empty());
+
+  ASSERT_TRUE(r_u4->SetInput(x, in).ok());
+  ASSERT_TRUE(r_u4->Run().ok());
+
+  auto out_i4 = r_i4->ReadOutputAs<float>(y_i4);
+  auto out_u4 = r_u4->ReadOutputAs<float>(y_u4);
+  ASSERT_TRUE(out_i4.ok());
+  ASSERT_TRUE(out_u4.ok());
+  ASSERT_EQ(out_i4->size(), static_cast<size_t>(kOut));
+  ASSERT_EQ(out_u4->size(), static_cast<size_t>(kOut));
+  for (int r = 0; r < kOut; ++r) {
+    EXPECT_NEAR(out_i4->data()[r], out_u4->data()[r], 1e-4f);
+  }
+}
+
+TEST(XnnpackRunnerTest, PerChannelU4WithZeroPoint8MatchesReference) {
+  constexpr int kOut = 2;
+  constexpr int kIn = 16;
+  std::vector<uint4_t> u4_packed(kOut * kIn / 2);
+  std::vector<float> q(kOut * kIn);
+  for (int i = 0; i < kOut * kIn; ++i) {
+    q[i] = static_cast<float>((i * 7) % 16);  // Full unsigned range [0, 15].
+  }
+  for (size_t i = 0; i < u4_packed.size(); ++i) {
+    u4_packed[i].a = static_cast<uint8_t>(q[2 * i]);
+    u4_packed[i].b = static_cast<uint8_t>(q[2 * i + 1]);
+  }
+  const std::vector<float> scales = {0.25f, 0.5f};
+  Tensor<XnnpackMixinTag> x(
+      {.name = "x", .type = Type::kFP32, .shape = {1, kIn}});
+  Tensor<XnnpackMixinTag> w(
+      {.name = "w",
+       .type = Type::kU4,
+       .shape = {kOut, kIn},
+       .buffer = OwningCpuBuffer::Copy<Type::kU4>(u4_packed),
+       .quantization = std::make_shared<PerChannelAffineQuantization>(
+           scales, /*zero_points=*/std::vector<int64_t>{8},
+           /*quantized_dimension=*/0)});
+  Tensor<XnnpackMixinTag> y = FullyConnected(x, w);
+
+  auto runner = XnnpackRunner::Create({y});
+  ASSERT_TRUE(runner.ok()) << runner.status();
+  std::vector<float> in(kIn);
+  for (int c = 0; c < kIn; ++c) {
+    in[c] = static_cast<float>(c - 8) * 0.125f;
+  }
+  ASSERT_TRUE(runner->SetInput(x, in).ok());
+  ASSERT_TRUE(runner->Run().ok());
+  auto out = runner->ReadOutputAs<float>(y);
+  ASSERT_TRUE(out.ok());
+  ASSERT_EQ(out->size(), static_cast<size_t>(kOut));
+  for (int r = 0; r < kOut; ++r) {
+    float expected = 0.0f;
+    for (int c = 0; c < kIn; ++c) {
+      expected += in[c] * scales[r] * (q[r * kIn + c] - 8.0f);
+    }
+    EXPECT_NEAR(out->data()[r], expected, 1e-3f) << "row " << r;
+  }
+}
+
+TEST(XnnpackRunnerTest, PerChannelU4BatchMatMulWithZeroPoint8MatchesReference) {
+  constexpr int kBatch = 2;
+  constexpr int kOut = 2;
+  constexpr int kIn = 16;
+  std::vector<uint4_t> u4_packed(kOut * kIn / 2);
+  std::vector<float> q(kOut * kIn);
+  for (int i = 0; i < kOut * kIn; ++i) {
+    q[i] = static_cast<float>((i * 5 + 3) % 16);
+  }
+  for (size_t i = 0; i < u4_packed.size(); ++i) {
+    u4_packed[i].a = static_cast<uint8_t>(q[2 * i]);
+    u4_packed[i].b = static_cast<uint8_t>(q[2 * i + 1]);
+  }
+  const std::vector<float> scales = {0.25f, 0.5f};
+  Tensor<XnnpackMixinTag> x(
+      {.name = "x", .type = Type::kFP32, .shape = {1, kBatch, kIn}});
+  Tensor<XnnpackMixinTag> w(
+      {.name = "w",
+       .type = Type::kU4,
+       .shape = {kOut, kIn},
+       .buffer = OwningCpuBuffer::Copy<Type::kU4>(u4_packed),
+       .quantization = std::make_shared<PerChannelAffineQuantization>(
+           scales, /*zero_points=*/std::vector<int64_t>{8},
+           /*quantized_dimension=*/0)});
+  Tensor<XnnpackMixinTag> y =
+      BatchMatMul(x, w, /*adj_x=*/false, /*adj_y=*/true);
+
+  auto runner = XnnpackRunner::Create({y});
+  ASSERT_TRUE(runner.ok()) << runner.status();
+  std::vector<float> in(kBatch * kIn);
+  for (int i = 0; i < kBatch * kIn; ++i) {
+    in[i] = static_cast<float>(i - 16) * 0.125f;
+  }
+  ASSERT_TRUE(runner->SetInput(x, in).ok());
+  ASSERT_TRUE(runner->Run().ok());
+  auto out = runner->ReadOutputAs<float>(y);
+  ASSERT_TRUE(out.ok());
+  ASSERT_EQ(out->size(), static_cast<size_t>(kBatch * kOut));
+  for (int b = 0; b < kBatch; ++b) {
+    for (int r = 0; r < kOut; ++r) {
+      float expected = 0.0f;
+      for (int c = 0; c < kIn; ++c) {
+        expected += in[b * kIn + c] * scales[r] * (q[r * kIn + c] - 8.0f);
+      }
+      EXPECT_NEAR(out->data()[b * kOut + r], expected, 2e-2f)
+          << "batch " << b << " row " << r;
+    }
+  }
+}
+
+TEST(XnnpackRunnerTest, RejectsU4WeightsWithoutZeroPoint8) {
+  constexpr int kOut = 2;
+  constexpr int kIn = 32;
+  const std::vector<uint4_t> u4_packed(kOut * kIn / 2, uint4_t{.a = 8, .b = 8});
+  Tensor<XnnpackMixinTag> x(
+      {.name = "x", .type = Type::kFP32, .shape = {1, kIn}});
+  Tensor<XnnpackMixinTag> w_pcq(
+      {.name = "w_pcq",
+       .type = Type::kU4,
+       .shape = {kOut, kIn},
+       .buffer = OwningCpuBuffer::Copy<Type::kU4>(u4_packed),
+       .quantization = std::make_shared<PerChannelAffineQuantization>(
+           std::vector<float>{0.25f, 0.5f},
+           /*zero_points=*/std::vector<int64_t>{},
+           /*quantized_dimension=*/0)});
+  Tensor<XnnpackMixinTag> w_bwq(
+      {.name = "w_bwq",
+       .type = Type::kU4,
+       .shape = {kOut, kIn},
+       .buffer = OwningCpuBuffer::Copy<Type::kU4>(u4_packed),
+       .quantization = std::make_shared<BlockwiseQuantization>(
+           std::vector<float>{0.25f, 0.5f},
+           /*zero_points=*/std::vector<int64_t>{}, /*block_size=*/32,
+           /*quantized_dimension=*/0)});
+
+  EXPECT_EQ(XnnpackRunner::Create({FullyConnected(x, w_pcq)}).status().code(),
+            absl::StatusCode::kUnimplemented);
+  EXPECT_EQ(XnnpackRunner::Create({FullyConnected(x, w_bwq)}).status().code(),
+            absl::StatusCode::kUnimplemented);
+}
+
 }  // namespace litert::tensor

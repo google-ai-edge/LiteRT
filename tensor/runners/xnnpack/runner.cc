@@ -171,6 +171,27 @@ void PrintXnnProfileSummary(xnn_runtime_t rt, size_t invocation) {
 
 absl::Status XnnpackRunner::CreateRuntime() {
   auto& xnn_graph = static_cast<XnnpackGraph&>(*graph_);
+  std::vector<const void*> registered_aliases;
+  struct AliasCleanup {
+    xnn_weights_cache_t cache;
+    std::vector<const void*>* aliases;
+    ~AliasCleanup() {
+      if (cache != nullptr && !aliases->empty()) {
+        NotifyXnnWeightsCacheReleaseAliases(cache, *aliases);
+      }
+    }
+  } alias_cleanup{weights_cache_, &registered_aliases};
+  if (weights_cache_ != nullptr && weights_cache_->alias_data != nullptr) {
+    registered_aliases.reserve(xnn_graph.weight_aliases().size());
+    for (const auto& [alias, original] : xnn_graph.weight_aliases()) {
+      LRT_TENSOR_RETURN_IF_ERROR(XnnStatusToAbsl(
+          weights_cache_->alias_data(weights_cache_->context,
+                                     const_cast<void*>(alias),
+                                     const_cast<void*>(original)),
+          "xnn_weights_cache_provider::alias_data"));
+      registered_aliases.push_back(alias);
+    }
+  }
   xnn_subgraph_t sg = xnn_graph.GetSubgraph();
   if (weights_cache_ != nullptr && !xnn_graph.constant_fingerprints().empty()) {
     NotifyXnnWeightsCacheConstantFingerprints(
@@ -200,9 +221,13 @@ absl::Status XnnpackRunner::CreateRuntime() {
   xnn_graph.bf16_scale_refs().shrink_to_fit();
   xnn_graph.cpu_fallback_refs().clear();
   xnn_graph.cpu_fallback_refs().shrink_to_fit();
+  xnn_graph.weight_aliases().clear();
+  xnn_graph.weight_aliases().shrink_to_fit();
   absl::flat_hash_set<const Buffer*> retained_buffers;
+  absl::flat_hash_set<uint32_t> packed_only_ids;
   for (NnpackValue& val : xnn_graph.mutable_values()) {
     if (val.packed_only) {
+      packed_only_ids.insert(val.id);
       val.data = LockedBufferSpan<const std::byte>::Empty();
       val.info.buffer.reset();
       val.info.quantization.reset();
@@ -210,6 +235,14 @@ absl::Status XnnpackRunner::CreateRuntime() {
       retained_buffers.insert(val.info.buffer.get());
     }
   }
+  auto& biased_bufs = xnn_graph.biased_qb4w_buffers();
+  biased_bufs.erase(
+      std::remove_if(biased_bufs.begin(), biased_bufs.end(),
+                     [&](const XnnpackGraph::BiasedQb4wBuffer& b) {
+                       return packed_only_ids.contains(b.value_id);
+                     }),
+      biased_bufs.end());
+  biased_bufs.shrink_to_fit();
   auto& keep_alive = xnn_graph.keep_alive_buffers();
   keep_alive.erase(
       std::remove_if(keep_alive.begin(), keep_alive.end(),
