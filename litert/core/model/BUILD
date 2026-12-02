@@ -583,6 +583,7 @@ cc_library(
         "//litert/cc:litert_expected",
         "//litert/core/util:tensor_layout_util",
         "//tflite/converter/schema:schema_fbs",
+        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/types:span",
     ],
