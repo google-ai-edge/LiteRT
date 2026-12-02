@@ -153,6 +153,11 @@ ABSL_FLAG(bool, compile_mode, false,
           "models, but only runs the AOT (apply plugin) flow. Resulting "
           "artifacts can be saved via the `models_out` flag.");
 
+ABSL_FLAG(bool, dump_models_only, false,
+          "Serialize the registered uncompiled .tflite models to "
+          "`--models_out` without loading a C++ compiler plugin. Intended for "
+          "external (e.g. Python) AOT compiler drivers.");
+
 ABSL_FLAG(std::string, models_out, "",
           "Where to save any side effect model artifacts.");
 
@@ -190,6 +195,16 @@ using ::litert::arm_vulkan_ml::UpdateArmVulkanMLOptionsFromFlags;
 using litert::samsung::UpdateSamsungOptionsFromFlags;
 using mediatek::UpdateMediatekOptionsFromFlags;
 using qualcomm::UpdateQualcommOptionsFromFlags;
+
+std::string FirstPathEntryFromEnv(const char* env_var) {
+  const char* value = std::getenv(env_var);
+  if (value == nullptr) {
+    return "";
+  }
+  auto entries = absl::StrSplit(value, ':', absl::SkipEmpty());
+  auto it = entries.begin();
+  return it != entries.end() ? std::string(*it) : "";
+}
 
 Expected<AtsConf::SeedMap> ParseParamSeedMap() {
   const auto seed_flags = absl::GetFlag(FLAGS_seeds);
@@ -398,7 +413,12 @@ Expected<AtsConf> AtsConf::ParseFlagsAndDoSetup() {
   auto csv = absl::GetFlag(FLAGS_csv);
   auto dump_report = absl::GetFlag(FLAGS_dump_report);
   auto compile_mode = absl::GetFlag(FLAGS_compile_mode);
+  auto dump_models_only = absl::GetFlag(FLAGS_dump_models_only);
   auto models_out = absl::GetFlag(FLAGS_models_out);
+  if (dump_models_only && models_out.empty()) {
+    return Error(kLiteRtStatusErrorInvalidArgument,
+                 "--dump_models_only requires --models_out to be set.");
+  }
   auto aot_models_dir = absl::GetFlag(FLAGS_aot_models_dir);
   auto limit = absl::GetFlag(FLAGS_limit);
   auto soc_manufacturer = absl::GetFlag(FLAGS_soc_manufacturer);
@@ -443,6 +463,17 @@ Expected<AtsConf> AtsConf::ParseFlagsAndDoSetup() {
         litert::Environment::Create(litert::EnvironmentOptions(env_opts)));
     environment = std::move(env);
   } else if (backend == ExecutionBackend::kNpu) {
+    // For NPU inference (not compile/dump), fall back to runtime lib env vars.
+    if (dispatch_dir.empty() && !compile_mode && !dump_models_only) {
+      std::string env_dispatch_dir =
+          FirstPathEntryFromEnv("LITERT_RUNTIME_LIB_DIR");
+      if (env_dispatch_dir.empty()) {
+        env_dispatch_dir = FirstPathEntryFromEnv("DYLD_LIBRARY_PATH");
+      }
+      if (!env_dispatch_dir.empty()) {
+        dispatch_dir = std::move(env_dispatch_dir);
+      }
+    }
 #if defined(_WIN32)
     const std::string exe_dir = GetExecutableDir();
     dispatch_dir = ResolveRelativeDir(dispatch_dir, exe_dir);
@@ -476,7 +507,7 @@ Expected<AtsConf> AtsConf::ParseFlagsAndDoSetup() {
   internal::LiteRtOptionsPtr target_options_handle;
   std::optional<internal::CompilerPlugin> plugin;
 
-  if (compile_mode) {
+  if (compile_mode && !dump_models_only) {
     LITERT_ASSIGN_OR_RETURN(target_options_handle,
                             internal::LiteRtOptionsPtrBuilder::Build(
                                 target_options, environment->GetHolder()));
@@ -485,15 +516,15 @@ Expected<AtsConf> AtsConf::ParseFlagsAndDoSetup() {
                             target_options_handle.get()));
   }
 
-  AtsConf res(std::move(seeds), backend, quiet, dispatch_dir, plugin_dir,
-              std::move(neg_re), std::move(pos_re), std::move(extra_models),
-              data_seed, iters_per_test, warmup_runs,
-              std::move(max_ms_per_test_opt), fail_on_timeout, dump_report,
-              std::move(csv), compile_mode, std::move(models_out),
-              std::move(aot_models_dir), limit, std::move(plugin),
-              std::move(soc_manufacturer), std::move(soc_model),
-              std::move(target_options), std::move(reference_options),
-              std::move(target_options_handle), std::move(*environment));
+  AtsConf res(
+      std::move(seeds), backend, quiet, dispatch_dir, plugin_dir,
+      std::move(neg_re), std::move(pos_re), std::move(extra_models), data_seed,
+      iters_per_test, warmup_runs, std::move(max_ms_per_test_opt),
+      fail_on_timeout, dump_report, std::move(csv), compile_mode,
+      dump_models_only, std::move(models_out), std::move(aot_models_dir), limit,
+      std::move(plugin), std::move(soc_manufacturer), std::move(soc_model),
+      std::move(target_options), std::move(reference_options),
+      std::move(target_options_handle), std::move(*environment));
   Setup(res);
   return res;
 }

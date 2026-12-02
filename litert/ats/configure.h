@@ -104,6 +104,10 @@ ABSL_DECLARE_FLAG(bool, dump_report);
 // Uses the same input generated models, but instead only runs AOT compilation.
 ABSL_DECLARE_FLAG(bool, compile_mode);
 
+// Serializes the registered uncompiled .tflite models to `--models_out`
+// without loading a C++ compiler plugin (for external AOT compiler drivers).
+ABSL_DECLARE_FLAG(bool, dump_models_only);
+
 // Where to put any side effect serialized models from the test.
 ABSL_DECLARE_FLAG(std::string, models_out);
 
@@ -234,7 +238,7 @@ class AtsConf {
   // Save the results of the test run to a CSV file if the user has requested.
   template <typename T>
   void Csv(const T& capture) const {
-    if (csv_.empty() || compile_mode_) {
+    if (csv_.empty() || CompileMode()) {
       return;
     }
     std::ofstream out(csv_);
@@ -251,8 +255,13 @@ class AtsConf {
     capture.Print(std::cerr);
   }
 
-  // Whether to run the AOT compilation flow.
-  bool CompileMode() const { return compile_mode_; }
+  // Whether to run the AOT compilation flow (or dump uncompiled models for an
+  // external AOT compiler).
+  bool CompileMode() const { return compile_mode_ || dump_models_only_; }
+
+  // Whether to serialize uncompiled models to `--models_out` without loading a
+  // C++ compiler plugin.
+  bool DumpModelsOnly() const { return dump_models_only_; }
 
   // Directory containing pre-compiled AOT .tflite models.
   const std::string& AotModelsDir() const { return aot_models_dir_; }
@@ -295,8 +304,8 @@ class AtsConf {
   // Whether to stop registering tests because we've hit the limit.
   bool AtLimit(size_t test_id) const { return Limit() && test_id >= limit_; }
 
-  // The compiler plugin to use for compilation. Only will be loaded if
-  // CompileMode() is true and user requests NPU.
+  // The compiler plugin to use for compilation. Only will be loaded when
+  // CompileMode() is true, DumpModelsOnly() is false, and user requests NPU.
   std::optional<internal::CompilerPlugin::Ref> Plugin() const {
     if (!plugin_) {
       return std::nullopt;
@@ -338,8 +347,9 @@ class AtsConf {
                    std::optional<int> data_seed, size_t iters_per_test,
                    int warmup_runs, std::chrono::milliseconds max_ms_per_test,
                    bool fail_on_timeout, bool dump_report, std::string csv,
-                   bool compile_mode, std::string models_out,
-                   std::string aot_models_dir, int32_t limit,
+                   bool compile_mode, bool dump_models_only,
+                   std::string models_out, std::string aot_models_dir,
+                   int32_t limit,
                    std::optional<internal::CompilerPlugin> plugin,
                    std::string soc_manufacturer, std::string soc_model,
                    Options&& target_options, Options&& reference_options,
@@ -361,6 +371,7 @@ class AtsConf {
         dump_report_(dump_report),
         csv_(std::move(csv)),
         compile_mode_(compile_mode),
+        dump_models_only_(dump_models_only),
         models_out_(std::move(models_out)),
         aot_models_dir_(std::move(aot_models_dir)),
         limit_(limit),
@@ -393,6 +404,7 @@ class AtsConf {
   bool dump_report_;
   std::string csv_;
   bool compile_mode_;
+  bool dump_models_only_;
   std::string models_out_;
   std::string aot_models_dir_;
   int32_t limit_;
