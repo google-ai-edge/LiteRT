@@ -15,10 +15,13 @@
 #include "litert/compiler/plugin/compiler_plugin.h"
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>  // NOLINT
 #include <fstream>
+#include <initializer_list>
 #include <ios>
 #include <memory>
 #include <sstream>
@@ -39,6 +42,7 @@
 #include "litert/c/options/litert_compiler_options.h"
 #include "litert/cc/internal/litert_handle.h"
 #include "litert/cc/internal/litert_op_options.h"
+#include "litert/cc/litert_buffer_ref.h"
 #include "litert/cc/litert_environment.h"
 #include "litert/cc/litert_environment_options.h"
 #include "litert/cc/litert_expected.h"
@@ -61,6 +65,7 @@
 #include "litert/vendors/c/litert_compiler_plugin.h"
 #include "litert/vendors/c/litert_compiler_plugin_api.h"
 #include "tflite/converter/schema/schema_generated.h"
+#include "tflite/interpreter.h"
 
 namespace litert::internal {
 namespace {
@@ -1337,6 +1342,253 @@ TEST(ApplyTest, ApplyPluginsWithOptionsInputShapes) {
   EXPECT_EQ(subgraph.Ops().front()->OpCode(), kLiteRtOpCodeTflCustom);
 }
 
+TEST(CompilerPluginTest, RegistersNativeTransformationsFromCompilerOptions) {
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, litert::Environment::Create({}));
+  const std::string plugin_search_path = GetLiteRtPath(kTestPluginSearchPath);
+
+  // Default options: only the test plugin's own transformations.
+  {
+    auto plugins = CompilerPlugin::LoadPlugins({plugin_search_path});
+    ASSERT_TRUE(plugins);
+    ASSERT_EQ(plugins->size(), 1);
+    LITERT_ASSERT_OK(plugins->front().RegisterAllTransformations());
+    EXPECT_EQ(plugins->front().GetNumTransformations(), 2);
+  }
+
+  // Adaptive split-cache attention adds the native transformation.
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto built_options,
+      BuildOptionsWith(env, [](CompilerOptions& co) -> Expected<void> {
+        return co.SetSplitCacheAttention(
+            kLiteRtCompilerOptionsSplitCacheAttentionAdaptive);
+      }));
+  auto plugins = CompilerPlugin::LoadPlugins(
+      {plugin_search_path}, /*env=*/nullptr, built_options.get());
+  ASSERT_TRUE(plugins);
+  ASSERT_EQ(plugins->size(), 1);
+  auto& plugin = plugins->front();
+  LITERT_ASSERT_OK(plugin.RegisterAllTransformations());
+  ASSERT_EQ(plugin.GetNumTransformations(), 3);
+  auto transformation_names = [&plugin] {
+    std::vector<absl::string_view> names;
+    for (int i = 0; i < plugin.GetNumTransformations(); ++i) {
+      names.push_back(plugin.GetTransformation(i).name);
+    }
+    return names;
+  };
+  EXPECT_THAT(transformation_names(),
+              ::testing::Contains("SplitCacheAttentionAdaptiveTransformation")
+                  .Times(1));
+
+  // Re-registering does not duplicate native transformations.
+  LITERT_ASSERT_OK(plugin.RegisterAllTransformations());
+  EXPECT_THAT(transformation_names(),
+              ::testing::Contains("SplitCacheAttentionAdaptiveTransformation")
+                  .Times(1));
+}
+
+TEST(CompilerPluginTest, TransformModelRewritesSplitCacheAttentionEndToEnd) {
+  auto build_attention_model = []() {
+    auto model = std::make_unique<LiteRtModelT>();
+    auto& sg = model->EmplaceSubgraph();
+    const int32_t kBK = 2, kGT = 2, kS = 5, kT = 1, kH = 4;
+
+    auto make_f32 = [&](std::initializer_list<int32_t> dims,
+                        const char* name = nullptr) -> LiteRtTensorT& {
+      auto& t = sg.EmplaceTensor();
+      t.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, dims));
+      if (name != nullptr) {
+        t.SetName(name);
+      }
+      return t;
+    };
+    auto set_i32_weights = [](LiteRtTensorT& t,
+                              std::initializer_list<int32_t> vals) {
+      t.SetType(MakeRankedTensorType(kLiteRtElementTypeInt32,
+                                     {static_cast<int32_t>(vals.size())}));
+      OwningBufferRef<uint8_t> buf(vals.size() * sizeof(int32_t));
+      std::memcpy(buf.Data(), vals.begin(), buf.Size());
+      SetWeightsFromOwnedBuffer(t.Weights(), std::move(buf));
+    };
+    auto add_op = [&](LiteRtOpCode code,
+                      std::initializer_list<LiteRtTensor> ins,
+                      std::initializer_list<LiteRtTensor> outs) -> LiteRtOpT& {
+      auto& op = sg.EmplaceOp();
+      op.SetOpCode(code);
+      for (auto* in : ins) AttachInput(in, op);
+      for (auto* out : outs) AttachOutput(out, op);
+      return op;
+    };
+    auto set_bmm = [&](LiteRtOpT& op, bool adj_x, bool adj_y) {
+      tflite::BatchMatMulOptionsT bmm;
+      bmm.adj_x = adj_x;
+      bmm.adj_y = adj_y;
+      bmm.asymmetric_quantize_inputs = false;
+      TflOptions opts;
+      opts.type = ::tflite::BuiltinOptions_BatchMatMulOptions;
+      opts.Set(std::move(bmm));
+      SetTflOptions(op, std::move(opts));
+    };
+    auto set_concat = [&](LiteRtOpT& op, int32_t axis) {
+      tflite::ConcatenationOptionsT concat;
+      concat.axis = axis;
+      concat.fused_activation_function = tflite::ActivationFunctionType_NONE;
+      TflOptions opts;
+      opts.type = ::tflite::BuiltinOptions_ConcatenationOptions;
+      opts.Set(std::move(concat));
+      SetTflOptions(op, std::move(opts));
+    };
+    auto set_add = [&](LiteRtOpT& op) {
+      tflite::AddOptionsT add;
+      add.fused_activation_function = tflite::ActivationFunctionType_NONE;
+      TflOptions opts;
+      opts.type = ::tflite::BuiltinOptions_AddOptions;
+      opts.Set(std::move(add));
+      SetTflOptions(op, std::move(opts));
+    };
+    auto set_softmax = [&](LiteRtOpT& op) {
+      tflite::SoftmaxOptionsT sm;
+      sm.beta = 1.0f;
+      TflOptions opts;
+      opts.type = ::tflite::BuiltinOptions_SoftmaxOptions;
+      opts.Set(std::move(sm));
+      SetTflOptions(op, std::move(opts));
+    };
+
+    auto& q = make_f32({1, kBK, kGT, kH}, "q");
+    auto& k_past = make_f32({1, kBK, kS, kH}, "k_past");
+    auto& k_slice = make_f32({1, kBK, kT, kH}, "k_slice");
+    auto& v_past = make_f32({1, kBK, kH, kS}, "v_past");
+    auto& v_slice = make_f32({1, kBK, kH, kT}, "v_slice");
+    auto& mask = make_f32({1, 1, kGT, kS + kT}, "mask");
+
+    auto& logits0 = make_f32({1, kBK, kGT, kS});
+    set_bmm(add_op(kLiteRtOpCodeTflBatchMatmul, {&q, &k_past}, {&logits0}),
+            false, true);
+    auto& logits1 = make_f32({1, kBK, kGT, kT});
+    set_bmm(add_op(kLiteRtOpCodeTflBatchMatmul, {&q, &k_slice}, {&logits1}),
+            false, true);
+    auto& logits = make_f32({1, kBK, kGT, kS + kT});
+    set_concat(
+        add_op(kLiteRtOpCodeTflConcatenation, {&logits0, &logits1}, {&logits}),
+        3);
+    auto& padded = make_f32({1, kBK, kGT, kS + kT});
+    set_add(add_op(kLiteRtOpCodeTflAdd, {&logits, &mask}, {&padded}));
+    auto& probs = make_f32({1, kBK, kGT, kS + kT});
+    set_softmax(add_op(kLiteRtOpCodeTflSoftmax, {&padded}, {&probs}));
+
+    auto& begin0 = sg.EmplaceTensor();
+    set_i32_weights(begin0, {0, 0, 0, 0});
+    auto& size0 = sg.EmplaceTensor();
+    set_i32_weights(size0, {1, kBK, kGT, kS});
+    auto& probs0 = make_f32({1, kBK, kGT, kS});
+    add_op(kLiteRtOpCodeTflSlice, {&probs, &begin0, &size0}, {&probs0});
+
+    auto& begin1 = sg.EmplaceTensor();
+    set_i32_weights(begin1, {0, 0, 0, kS});
+    auto& size1 = sg.EmplaceTensor();
+    set_i32_weights(size1, {1, kBK, kGT, kT});
+    auto& probs1 = make_f32({1, kBK, kGT, kT});
+    add_op(kLiteRtOpCodeTflSlice, {&probs, &begin1, &size1}, {&probs1});
+
+    auto& encoded0 = make_f32({1, kBK, kGT, kH});
+    set_bmm(
+        add_op(kLiteRtOpCodeTflBatchMatmul, {&probs0, &v_past}, {&encoded0}),
+        false, true);
+    auto& encoded1 = make_f32({1, kBK, kGT, kH});
+    set_bmm(
+        add_op(kLiteRtOpCodeTflBatchMatmul, {&probs1, &v_slice}, {&encoded1}),
+        false, true);
+    auto& encoded = make_f32({1, kBK, kGT, kH}, "encoded");
+    set_add(add_op(kLiteRtOpCodeTflAdd, {&encoded1, &encoded0}, {&encoded}));
+
+    sg.Inputs().assign({&q, &k_past, &k_slice, &v_past, &v_slice, &mask});
+    sg.Outputs().assign({&encoded});
+    return model;
+  };
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, litert::Environment::Create({}));
+  const std::string plugin_search_path = GetLiteRtPath(kTestPluginSearchPath);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto built_options,
+      BuildOptionsWith(env, [](CompilerOptions& co) -> Expected<void> {
+        return co.SetSplitCacheAttention(
+            kLiteRtCompilerOptionsSplitCacheAttentionAdaptive);
+      }));
+  auto plugins = CompilerPlugin::LoadPlugins(
+      {plugin_search_path}, /*env=*/nullptr, built_options.get());
+  ASSERT_TRUE(plugins);
+  ASSERT_EQ(plugins->size(), 1);
+  auto& plugin = plugins->front();
+
+  auto ref_model = build_attention_model();
+  LITERT_ASSERT_OK_AND_ASSIGN(auto ref_fb,
+                              SerializeModel(std::move(*ref_model)));
+  ASSERT_TRUE(VerifyFlatbuffer(ref_fb.Span()));
+
+  auto tx_model = build_attention_model();
+  LITERT_ASSERT_OK(TransformModel(plugin, *tx_model));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto tx_fb, SerializeModel(std::move(*tx_model)));
+  ASSERT_TRUE(VerifyFlatbuffer(tx_fb.Span()));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto reloaded,
+      LoadModelFromBuffer(BufferRef<uint8_t>(tx_fb.Data(), tx_fb.Size())));
+  int bmm_count = 0, transpose_count = 0, slice_count = 0;
+  for (const auto& op : reloaded->MainSubgraph()->Ops()) {
+    if (op->OpCode() == kLiteRtOpCodeTflBatchMatmul) {
+      bmm_count++;
+      const auto* opts = GetTflOptions(*op).AsBatchMatMulOptions();
+      ASSERT_NE(opts, nullptr);
+      EXPECT_FALSE(opts->adj_x);
+      EXPECT_FALSE(opts->adj_y);
+    } else if (op->OpCode() == kLiteRtOpCodeTflTranspose) {
+      transpose_count++;
+    } else if (op->OpCode() == kLiteRtOpCodeTflSlice) {
+      slice_count++;
+    }
+  }
+  EXPECT_EQ(bmm_count, 4);
+  EXPECT_EQ(transpose_count, 4);
+  EXPECT_EQ(slice_count, 2);
+
+  auto run_model = [](BufferRef<uint8_t> fb_buf, std::vector<float>* out) {
+    LITERT_ASSERT_OK_AND_ASSIGN(auto wrapper,
+                                FlatbufferWrapper::CreateFromBuffer(fb_buf));
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto rt, testing::TflRuntime::CreateFromFlatBuffer(std::move(wrapper)));
+    auto& interp = rt->Interpreter();
+    ASSERT_EQ(interp.AllocateTensors(), kTfLiteOk);
+    for (size_t i = 0; i < interp.inputs().size(); ++i) {
+      TfLiteTensor* tensor = interp.input_tensor(i);
+      ASSERT_NE(tensor, nullptr);
+      const size_t count = tensor->bytes / sizeof(float);
+      float* ptr = interp.typed_input_tensor<float>(i);
+      for (size_t j = 0; j < count; ++j) {
+        ptr[j] = std::sin(static_cast<float>(j + 1) * 0.19f +
+                          static_cast<float>(i) * 0.41f) *
+                 0.5f;
+      }
+    }
+    ASSERT_EQ(interp.Invoke(), kTfLiteOk);
+    ASSERT_EQ(interp.outputs().size(), 1);
+    TfLiteTensor* out_tensor = interp.output_tensor(0);
+    ASSERT_NE(out_tensor, nullptr);
+    const size_t out_count = out_tensor->bytes / sizeof(float);
+    const float* out_ptr = interp.typed_output_tensor<float>(0);
+    out->assign(out_ptr, out_ptr + out_count);
+  };
+
+  std::vector<float> ref_out, tx_out;
+  ASSERT_NO_FATAL_FAILURE(run_model(ref_fb, &ref_out));
+  ASSERT_NO_FATAL_FAILURE(run_model(tx_fb, &tx_out));
+  ASSERT_EQ(tx_out.size(), ref_out.size());
+  EXPECT_GT(tx_out.size(), 0);
+  for (size_t i = 0; i < ref_out.size(); ++i) {
+    EXPECT_NEAR(tx_out[i], ref_out[i], 1e-4f) << "mismatch at index " << i;
+  }
+}
+
 TEST(ApplyTest, ApplyPluginsRejectsConflictingShapeModesForSameSignature) {
   LiteRtModelT model;
   MulGraph g = BuildMulSubgraph(model.EmplaceSubgraph(), /*inner_dim=*/8);
@@ -2470,6 +2722,19 @@ TEST_F(CompilerPluginFriend, GreedyPatternMatchAndRewriteIterative) {
   ASSERT_EQ(subgraph.Ops().size(), 1);
   // Should undergo Add -> Mul -> Sub
   EXPECT_EQ(subgraph.Ops().front()->OpCode(), kLiteRtOpCodeTflSub);
+}
+
+TEST_F(CompilerPluginFriend, DefaultAndMoveResetMaxTransformationIterations) {
+  EXPECT_GE(kDefaultMaxTransformationIterations, 2000);
+  CompilerPlugin plugin = CreatePlugin();
+  EXPECT_EQ(plugin.GetMaxTransformationIterations(),
+            kDefaultMaxTransformationIterations);
+  plugin.SetMaxTransformationIterations(7);
+  CompilerPlugin moved(std::move(plugin));
+  EXPECT_EQ(moved.GetMaxTransformationIterations(), 7);
+  // NOLINTNEXTLINE(bugprone-use-after-move)
+  EXPECT_EQ(plugin.GetMaxTransformationIterations(),
+            kDefaultMaxTransformationIterations);
 }
 
 TEST_F(CompilerPluginFriend, MaxTransformationIterations) {
