@@ -124,41 +124,142 @@ def fix_quantization_params_rank(
 
   Returns:
     quantization_params with broadcasted scales and zero_points.
+
+  Raises:
+    ValueError: If `tensor_data`, `scale`, or `zero_point` is empty; if a
+      scalar tensor or per-tensor config has non-scalar-sized `scale` or
+      `zero_point`; if both `quantized_dimension` and `quantized_dimensions`
+      are specified; or if `quantized_dimension` or `quantized_dimensions` is
+      invalid or incompatible with parameter ranks.
   """
   scales, zero_points = (
       quantization_params.scale,
       quantization_params.zero_point,
   )
-  if tensor_data.ndim == scales.ndim:
-    return quantization_params
+  quantized_dim = quantization_params.quantized_dimension
+  quantized_dims = quantization_params.quantized_dimensions
+
+  if tensor_data.size == 0 or scales.size == 0 or zero_points.size == 0:
+    raise ValueError(
+        "tensor_data, scale, and zero_point must be non-empty. Got shapes"
+        f" tensor_data={tensor_data.shape}, scale={scales.shape},"
+        f" zero_point={zero_points.shape}."
+    )
 
   if tensor_data.ndim == 0:
+    # TFLite FlatBuffers default `quantized_dimension` to 0 even for per-tensor
+    # scalar tensors, so allow `quantized_dim in (None, 0)` with 1-element
+    # scale/zero_point while rejecting multi-axis or non-zero dimensions.
+    if quantized_dims is not None or (
+        quantized_dim is not None and quantized_dim != 0
+    ):
+      raise ValueError(
+          "Scalar tensor cannot specify quantized_dimension or"
+          f" quantized_dimensions. Got {quantized_dim} and {quantized_dims}."
+      )
     # Scalar tensor requires scalar scale and zero_point.
     if scales.size != 1 or zero_points.size != 1:
       raise ValueError(
           "Scale and zero_point must contain single element for scalar tensor."
           f" Got scale: {scales}, zero_point: {zero_points}"
       )
-    scales = np.array(scales.item())
-    zero_points = np.array(zero_points.item())
-  else:
-    dims = [
-        dim
-        for dim in range(tensor_data.ndim)
-        if dim != quantization_params.quantized_dimension
-    ]
-    scales = np.expand_dims(scales, axis=dims)  # pyrefly: ignore[no-matching-overload]
-    zero_points = np.expand_dims(zero_points, axis=dims)  # pyrefly: ignore[no-matching-overload]
+    return dataclasses.replace(
+        quantization_params,
+        scale=np.reshape(scales, ()),
+        zero_point=np.reshape(zero_points, ()),
+    )
 
-  return qtyping.UniformQuantParams(
+  if quantized_dim is not None and quantized_dims is not None:
+    raise ValueError(
+        "Cannot specify both quantized_dimension and quantized_dimensions."
+        f" Got {quantized_dim} and {quantized_dims}."
+    )
+
+  if quantized_dim is None and quantized_dims is None:
+    if scales.size != 1 or zero_points.size != 1:
+      raise ValueError(
+          "Scale and zero_point must contain a single element for per-tensor"
+          f" quantization. Got scale shape: {scales.shape}, zero_point shape:"
+          f" {zero_points.shape}."
+      )
+    if tensor_data.ndim == scales.ndim and tensor_data.ndim == zero_points.ndim:
+      return quantization_params
+    # Per-tensor quantization (e.g. 1-D `(1,)` stats from profiler calibration)
+    # broadcasts across all tensor dimensions without inflating rank.
+    target_shape = (1,) * tensor_data.ndim
+    if scales.ndim != tensor_data.ndim:
+      scales = np.reshape(scales, target_shape)
+    if zero_points.ndim != tensor_data.ndim:
+      zero_points = np.reshape(zero_points, target_shape)
+    return dataclasses.replace(
+        quantization_params,
+        scale=scales,
+        zero_point=zero_points,
+    )
+
+  if quantized_dim is not None:
+    if quantized_dim < 0 or quantized_dim >= tensor_data.ndim:
+      raise ValueError(
+          f"quantized_dimension ({quantized_dim}) out of bounds for tensor rank"
+          f" {tensor_data.ndim}."
+      )
+    axes = (quantized_dim,)
+  else:
+    if not quantized_dims or len(set(quantized_dims)) != len(quantized_dims):
+      raise ValueError(
+          "quantized_dimensions must be non-empty without duplicates, got"
+          f" {quantized_dims}."
+      )
+    for dim in quantized_dims:
+      if dim < 0 or dim >= tensor_data.ndim:
+        raise ValueError(
+            f"quantized_dimensions entry ({dim}) out of bounds for tensor rank"
+            f" {tensor_data.ndim}."
+        )
+    axes = tuple(quantized_dims)
+
+  # Full-rank params (e.g. from `keepdims=True` min/max stats, blockwise
+  # broadcasting, or a prior call to this function) are already tensor-axis
+  # aligned regardless of `quantized_dimensions` order.
+  if tensor_data.ndim == scales.ndim and tensor_data.ndim == zero_points.ndim:
+    return quantization_params
+
+  axis_order = tuple(np.argsort(axes).tolist())
+  sorted_axes = tuple(axes[i] for i in axis_order)
+  needs_transpose = axis_order != tuple(range(len(axes)))
+  expand_dims = tuple(
+      dim for dim in range(tensor_data.ndim) if dim not in sorted_axes
+  )
+  transposed = False
+
+  def _align_param_rank(
+      param: np.ndarray, *, allow_scalar: bool
+  ) -> np.ndarray:
+    nonlocal transposed
+    if param.ndim == tensor_data.ndim:
+      return param
+    if allow_scalar and param.size == 1:
+      return np.reshape(param, (1,) * tensor_data.ndim)
+    if param.ndim == len(axes):
+      if needs_transpose:
+        param = np.transpose(param, axis_order)
+        transposed = True
+      return np.expand_dims(param, axis=expand_dims)
+    raise ValueError(
+        f"Ranks of scales ({scales.ndim}) and zps ({zero_points.ndim}) must be"
+        f" the same as the tensor rank ({tensor_data.ndim}) or match"
+        f" quantized axes {axes} (rank {len(axes)})."
+    )
+
+  scales = _align_param_rank(scales, allow_scalar=False)
+  zero_points = _align_param_rank(zero_points, allow_scalar=True)
+
+  updated_dims = sorted_axes if transposed else quantized_dims
+  return dataclasses.replace(
+      quantization_params,
       scale=scales,
       zero_point=zero_points,
-      num_bits=quantization_params.num_bits,
-      symmetric=quantization_params.symmetric,
-      quantized_dimension=quantization_params.quantized_dimension,
-      quantized_data=quantization_params.quantized_data,
-      block_size=quantization_params.block_size,
-      signed=quantization_params.signed,
+      quantized_dimensions=updated_dims,
   )
 
 

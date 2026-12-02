@@ -259,7 +259,7 @@ def _compute_weighted_mse_from_moments(
     scale = (q_maxs - q_mins) / maxbound
     scale = np.where(np.abs(scale) < 1e-9, 1e-9, scale)
     zero_point = -q_mins / scale
-    zero_point = np.where(np.abs(zero_point) > 9e9, 9e9, zero_point)
+    zero_point = np.clip(zero_point, -9e9, 9e9)
     zero_point = np.round(zero_point)
 
   dequant_min = scale * (minbound - zero_point)
@@ -286,6 +286,63 @@ def _compute_weighted_mse_from_moments(
   in_range_count = moments.left_f0[i_eff_right] - moments.left_f0[i_left]
   gran_err = (np.square(scale) / 12.0) * in_range_count
   return np.maximum(0.0, left_err) + np.maximum(0.0, right_err) + gran_err
+
+
+def weighted_mse(
+    mids: np.ndarray,
+    freq: np.ndarray,
+    quant_min: float,
+    quant_max: float,
+    *,
+    num_bits: int,
+    symmetric: bool,
+    signed: bool,
+) -> float:
+  """Computes unnormalized histogram-weighted squared quantization error.
+
+  Args:
+    mids: 1-D array of histogram bin midpoints sorted in ascending order.
+    freq: 1-D array of histogram bin counts matching `mids.shape`.
+    quant_min: Lower clipping bound (must be <= `quant_max`).
+    quant_max: Upper clipping bound (must be >= `quant_min`).
+    num_bits: Quantization bit-width (>= 1; >= 2 when `symmetric=True`).
+    symmetric: Whether quantization is symmetric around zero.
+    signed: Whether the quantized integer type is signed.
+
+  Returns:
+    Unnormalized frequency-weighted sum of squared quantization errors across
+    `mids` (0.0 for empty inputs).
+
+  Raises:
+    ValueError: If `num_bits` is invalid, `quant_min > quant_max`, or
+      `mids.shape != freq.shape`.
+  """
+  if num_bits < 1:
+    raise ValueError(f'num_bits must be >= 1, got {num_bits}.')
+  if symmetric and num_bits < 2:
+    raise ValueError(
+        f'num_bits must be >= 2 for symmetric quantization, got {num_bits}.'
+    )
+  if quant_min > quant_max:
+    raise ValueError(
+        f'quant_min must be <= quant_max, got {quant_min} > {quant_max}.'
+    )
+  if mids.shape != freq.shape:
+    raise ValueError(
+        f'mids and freq shapes must match, got {mids.shape} vs {freq.shape}.'
+    )
+  if mids.size == 0:
+    return 0.0
+  moments = _precompute_histogram_moments(mids, freq)
+  errors = _compute_weighted_mse_from_moments(
+      moments,
+      np.asarray([quant_min], dtype=np.float64),
+      np.asarray([quant_max], dtype=np.float64),
+      num_bits=num_bits,
+      symmetric=symmetric,
+      signed=signed,
+  )
+  return float(errors[0])
 
 
 def _generate_expanding_candidates(

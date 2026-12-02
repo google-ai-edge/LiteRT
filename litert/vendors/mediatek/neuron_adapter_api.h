@@ -36,6 +36,10 @@ namespace litert::mediatek {
 
 // Workarounds for adapter headers that pre-date these operand codes.
 enum {
+  /* A tensor of 64 bit signed integers. */
+  NEURON_EXT_TENSOR_INT64 = 9009,
+  /* A tensor of 64 bit unsigned integers. */
+  NEURON_EXT_TENSOR_UINT64 = 9010,
   /* A tensor of 32 bit signed integers that represent real numbers. */
   NEURON_EXT_TENSOR_INT32_SYMM_PER_CHANNEL = 9014,
   /* A tensor of 2 bit signed integers, per-tensor asymmetric quant. */

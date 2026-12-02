@@ -579,7 +579,9 @@ class _PreserveAllTensorsCalibrator(Calibrator):
           op_key = tfl_flatbuffer_utils.TFL_OP_CODE_TO_NAME[op_code]
         # Step2.1: query the quantization_recipe to get op quantization
         # settings.
-        op_scope = tfl_flatbuffer_utils.get_op_scope(op, subgraph.tensors)
+        op_scope = tfl_flatbuffer_utils.get_op_scope(
+            op, subgraph.tensors, subgraph_name=subgraph.name
+        )
         algorithm_name, _ = model_recipe_manager.get_quantization_configs(
             op_key, op_scope
         )
