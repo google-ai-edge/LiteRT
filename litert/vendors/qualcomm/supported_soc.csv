@@ -1,4 +1,6 @@
 # manufacturer,model,runtime_library_version,soc_model,lpai_hw_version
+Qualcomm,SM8975,v85,103,v7
+Qualcomm,SM8950,v85,113,v7
 Qualcomm,SW6100,v81,96,
 Qualcomm,SM8850,v81,87,v6
 Qualcomm,SM8750,v79,69,v5
@@ -19,6 +21,7 @@ Qualcomm,SM7675,v73,70,
 Qualcomm,SM7550,v73,,
 Qualcomm,SM7435,v73,,
 Qualcomm,SM6450,v73,50,
+Qualcomm,QCM8550,v73,66,
 Qualcomm,QCM8550LA,v73,66,
 Qualcomm,QCM8550LE,v73,66,
 Qualcomm,SC8380XP,v73,60,
@@ -35,7 +38,7 @@ Qualcomm,SM8350P,v68,30,
 Qualcomm,SM7350,v68,32,
 Qualcomm,SM7325,v68,35,
 Qualcomm,SM7315,v68,38,
-Qualcomm,QCM6490,v68,35,
+Qualcomm,QCM6490,v68,93,
 Qualcomm,SDM865,v66,21,
 Qualcomm,SM8250,v66,21,
 Qualcomm,SM8150,v66,,
