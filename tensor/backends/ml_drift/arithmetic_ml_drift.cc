@@ -904,6 +904,8 @@ ml_drift::GpuModelBuilder::TensorHandle AddDequantizedQuantizedFullyConnected(
 // `CreateConvAppleMPPInt8` reads packed `kUint4` directly without runtime
 // `WeightsConversion`, making INT8 MPP profitable from 64 tokens (`pp64`);
 // other paths materialize an INT8 weight buffer per call and cross over at 128
+// tokens, except Intel GPUs where dynamic INT8 `WeightsConversion` adds large
+// cold OpenCL compile overhead while FP16 `fc1x1_*` stays faster through 1024
 // tokens (`LRT_INT8_CONV_MIN_TOKENS` overrides for benchmarking).
 int Int8ActivationFcMinTokens(const ml_drift::GpuInfo& gpu_info,
                               const ml_drift::BHWC& src_shape,
@@ -921,6 +923,9 @@ int Int8ActivationFcMinTokens(const ml_drift::GpuInfo& gpu_info,
       gpu_info.apple_info.gpu_family >= ml_drift::AppleInfo::Family::kApple10 &&
       gpu_info.metal_info.IsMslVersionEqualOrHigher(4, 0)) {
     return 64;
+  }
+  if (gpu_info.IsIntel()) {
+    return 2048;
   }
   return 128;
 }

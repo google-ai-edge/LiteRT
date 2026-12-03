@@ -29,17 +29,20 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_matchers.h"  // from @com_google_absl
+#include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "ml_drift/cl/cl_test.h"  // from @ml_drift
 #include "ml_drift/cl/inference_context.h"  // from @ml_drift
 #include "ml_drift/common/data_type.h"  // from @ml_drift
+#include "ml_drift/common/gpu_info.h"  // from @ml_drift
 #include "ml_drift/common/gpu_model.h"  // from @ml_drift
 #include "ml_drift/common/gpu_model_builder.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
 #include "ml_drift/common/model_hints.h"  // from @ml_drift
 #include "ml_drift/common/precision.h"  // from @ml_drift
+#include "ml_drift/common/selectors/convolution_selector.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "ml_drift/common/task/weights_conversion.h"  // from @ml_drift
@@ -63,7 +66,11 @@ namespace litert::tensor {
 namespace {
 
 using ::absl_testing::StatusIs;
+using ::testing::Contains;
 using ::testing::ElementsAre;
+using ::testing::Field;
+using ::testing::HasSubstr;
+using ::testing::Not;
 using ::testing::SizeIs;
 
 using TensorMLD = Tensor<MlDriftMixinTag>;
@@ -2281,6 +2288,102 @@ TEST_F(MlDriftConversionTest,
     EXPECT_THAT(AppendGpuModelBuilder(context_, {out}).status(),
                 absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
   }
+}
+
+TEST_F(MlDriftConversionTest, Int8ActivationFcMinTokensThresholdForIntel) {
+  auto build_int4_fc_model =
+      [&](const ml_drift::GpuInfo& gpu_info, int num_tokens,
+          bool expect_int8) -> absl::StatusOr<ml_drift::GpuModel> {
+    MlDriftBuildContext local_ctx;
+    ml_drift::GpuModelBuilder builder(gpu_info, {},
+                                      ml_drift::CalculationsPrecision::kF16,
+                                      ml_drift::TensorStorageType::kBuffer);
+    local_ctx.gpu_model_builder = &builder;
+    local_ctx.default_float_type = ml_drift::DataType::kFloat16;
+    local_ctx.allow_8bit_convs = true;
+
+    TensorMLD x({.type = Type::kFP32, .shape = {1, num_tokens, 32}});
+    TensorMLD w({.name = "int4_prefill.weight",
+                 .type = Type::kI4,
+                 .shape = {8, 32},
+                 .quantization = std::make_shared<PerChannelAffineQuantization>(
+                     std::vector<float>(8, 0.25f), std::vector<int64_t>(8, 0),
+                     /*quantized_dimension=*/0)});
+    const auto w_handle = builder.AddTensor(ml_drift::BHWC(1, 1, 1, 8 * 32 / 2),
+                                            ml_drift::DataType::kUint8);
+    const auto sum_i_handle = builder.AddTensor(ml_drift::BHWC(1, 1, 1, 8),
+                                                ml_drift::DataType::kInt32);
+    local_ctx.graph_tensor_to_handle[w.GetRaw()] = w_handle;
+    local_ctx.weight_sum_i[w.GetRaw()] = sum_i_handle;
+
+    TensorMLD out = FullyConnected(x, w);
+    LRT_TENSOR_ASSIGN_OR_RETURN(auto map,
+                                AppendGpuModelBuilder(local_ctx, {out}));
+    std::vector<ml_drift::ValueId> inputs = {map.at(x.GetRaw()).id,
+                                             w_handle.id};
+    if (expect_int8) {
+      inputs.push_back(sum_i_handle.id);
+    }
+    ml_drift::GpuModel model;
+    LRT_TENSOR_RETURN_IF_ERROR(
+        builder.GetGpuModel(inputs, {map.at(out.GetRaw()).id}, &model));
+    return model;
+  };
+  const auto has_quantize_node =
+      Contains(Field(&ml_drift::GpuNode::name, HasSubstr("quantize")));
+
+  ml_drift::GpuInfo intel_gpu = env_.device().GetInfo();
+  ml_drift::GetGpuInfoFromDeviceDescription(
+      "intel xe-3lpg Intel(R) Arc(TM) B390 GPU", ml_drift::GpuApi::kOpenCl,
+      &intel_gpu);
+  intel_gpu.wave_mat_mul_ops.push_back(ml_drift::WaveMatMulOpDescriptor{
+      /*m_size=*/8,
+      /*n_size=*/16,
+      /*k_size=*/32,
+      /*left_type=*/ml_drift::DataType::kInt8,
+      /*right_type=*/ml_drift::DataType::kInt8,
+      /*result_type=*/ml_drift::DataType::kInt32});
+  ASSERT_TRUE(intel_gpu.IsIntel());
+  ASSERT_TRUE(ml_drift::SupportsConvolutionInt8(
+      intel_gpu, ml_drift::BHWC(1, 1, 1024, 32)));
+
+  // Through 1024 tokens, Intel skips dynamically INT8-quantized activations
+  // to avoid the cold dynamic-INT8 OpenCL compile overhead.
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      const ml_drift::GpuModel intel_1024,
+      build_int4_fc_model(intel_gpu, /*num_tokens=*/1024,
+                          /*expect_int8=*/false));
+  EXPECT_FALSE(intel_1024.nodes.empty());
+  EXPECT_THAT(intel_1024.nodes, Not(has_quantize_node));
+
+  // At 2048 tokens, Intel crosses over to dynamically INT8-quantized
+  // activations.
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      const ml_drift::GpuModel intel_2048,
+      build_int4_fc_model(intel_gpu, /*num_tokens=*/2048,
+                          /*expect_int8=*/true));
+  EXPECT_THAT(intel_2048.nodes, has_quantize_node);
+
+  // Non-Intel OpenCL GPUs retain the 128-token threshold.
+  ml_drift::GpuInfo adreno_gpu = env_.device().GetInfo();
+  ml_drift::GetGpuInfoFromDeviceDescription(
+      "Adreno (TM) 750", ml_drift::GpuApi::kOpenCl, &adreno_gpu);
+  adreno_gpu.opencl_info.extensions.push_back("cl_qcom_dot_product8");
+  ASSERT_FALSE(adreno_gpu.IsIntel());
+  ASSERT_TRUE(ml_drift::SupportsConvolutionInt8(adreno_gpu,
+                                                ml_drift::BHWC(1, 1, 128, 32)));
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      const ml_drift::GpuModel adreno_127,
+      build_int4_fc_model(adreno_gpu, /*num_tokens=*/127,
+                          /*expect_int8=*/false));
+  EXPECT_THAT(adreno_127.nodes, Not(has_quantize_node));
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      const ml_drift::GpuModel adreno_128,
+      build_int4_fc_model(adreno_gpu, /*num_tokens=*/128,
+                          /*expect_int8=*/true));
+  EXPECT_THAT(adreno_128.nodes, has_quantize_node);
 }
 
 }  // namespace litert::tensor
