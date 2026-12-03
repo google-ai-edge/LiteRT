@@ -143,6 +143,7 @@ cc_test(
         "//litert/test:load_test_model",
         "//litert/tools:dump",
         "//litert/vendors/c:litert_compiler_plugin",
+        "//litert/vendors/c:litert_compiler_plugin_api",
         "//tflite/converter/schema:schema_fbs",
     ],
 )

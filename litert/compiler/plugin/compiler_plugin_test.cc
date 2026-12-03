@@ -57,6 +57,7 @@
 #include "litert/test/matchers.h"
 #include "litert/tools/dump.h"
 #include "litert/vendors/c/litert_compiler_plugin.h"
+#include "litert/vendors/c/litert_compiler_plugin_api.h"
 #include "tflite/converter/schema/schema_generated.h"
 
 namespace litert::internal {
@@ -2485,14 +2486,17 @@ TEST_F(CompilerPluginFriend,
 }
 
 TEST(CompilerPluginTest, LoadPlugin_NewerVersionNegotiation) {
-  // Loads example_plugin.so (V1.1), verifies runtime (V1.0) successfully
-  // negotiates V1.1 ABI via forward compatibility.
+  // Loads example_plugin.so (which reports the next minor ABI version),
+  // verifying the runtime negotiates the newer minor ABI via forward
+  // compatibility.
   LITERT_ASSERT_OK_AND_ASSIGN(
       auto plugin,
       CompilerPlugin::FindPlugin(kTestManufacturer,
                                  {GetLiteRtPath(kTestPluginSearchPath)}));
-  EXPECT_EQ(plugin.NegotiatedVersion().major, 1);
-  EXPECT_EQ(plugin.NegotiatedVersion().minor, 1);
+  EXPECT_EQ(plugin.NegotiatedVersion().major,
+            LITERT_COMPILER_PLUGIN_ABI_VERSION_MAJOR);
+  EXPECT_EQ(plugin.NegotiatedVersion().minor,
+            LITERT_COMPILER_PLUGIN_ABI_VERSION_MINOR + 1);
   EXPECT_EQ(plugin.SocManufacturer(), kTestManufacturer);
   LITERT_ASSERT_OK_AND_ASSIGN(auto hw, plugin.SupportedHardware());
   EXPECT_EQ(hw, kLiteRtHwAcceleratorNpu);
