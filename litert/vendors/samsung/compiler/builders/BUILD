@@ -454,9 +454,11 @@ cc_library(
     hdrs = ["cumsum_op_builder.h"],
     deps = [
         ":op_wrapper",
+        ":utils",
         "//litert/c:litert_common",
         "//litert/c/internal:litert_compiler_context_header",
         "//litert/cc:litert_expected",
+        "//litert/cc:litert_macros",
         "//litert/compiler/cc:litert_model",
     ],
 )
