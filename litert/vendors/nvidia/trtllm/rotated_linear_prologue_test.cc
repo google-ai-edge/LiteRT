@@ -801,6 +801,122 @@ TEST(RotatedLinearPrologueTest, TiledRotationSupportsAndValidationContract) {
   EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 }
 
+// The plan is host arithmetic over the shape, the tile count, the operands'
+// alignment and the shared-memory budget; it reads none of the operands.
+TEST(RotatedLinearPrologueTest, TiledRotationPlanContract) {
+  alignas(16) static unsigned char storage[64];
+  const void* x = storage;
+  const float* rot = reinterpret_cast<const float*>(storage + 16);
+  const void* out = storage + 32;
+  constexpr size_t kMax = size_t{64} * 1024;
+  constexpr int32_t kFp32 = kLiteRtNvidiaRotatedLinearRotationOutFp32;
+  constexpr int32_t kBf16 = kLiteRtNvidiaRotatedLinearRotationOutBf16;
+  LiteRtNvidiaRotatedLinearRotationPlan plan = {};
+
+  // I = 2048 = 32 x 64 in 10 tiles: 16 float4 columns, a tile at most 2 of
+  // them. Row and stage-d tile: 32 * (16 + 3) float4; this tile's rot_d rows:
+  // 8 * 17; rot_m: 32 * 9.
+  const LiteRtNvidiaRotatedLinearRotationShape two_stage = {1, 2048, 64, 1,
+                                                            kFp32};
+  ASSERT_TRUE(LiteRtNvidiaPlanRotatedLinearRotation(&two_stage, x, rot, rot,
+                                                    out, 10, kMax, &plan));
+  EXPECT_EQ(plan.swizzle, 1);
+  EXPECT_EQ(plan.small_cta, 1);
+  EXPECT_EQ(plan.x_stride4, 16);
+  EXPECT_EQ(plan.tile_stride4, 3);
+  EXPECT_EQ(plan.rd_stride4, 17);
+  EXPECT_EQ(plan.rm_stride4, 9);
+  EXPECT_EQ(plan.smem_bytes, 16512u);
+
+  // A smaller budget drops rot_m, then rot_d, then the stride padding.
+  ASSERT_TRUE(LiteRtNvidiaPlanRotatedLinearRotation(&two_stage, x, rot, rot,
+                                                    out, 10, 11904, &plan));
+  EXPECT_EQ(plan.rd_stride4, 17);
+  EXPECT_EQ(plan.rm_stride4, 0);
+  EXPECT_EQ(plan.smem_bytes, 11904u);
+  ASSERT_TRUE(LiteRtNvidiaPlanRotatedLinearRotation(&two_stage, x, rot, rot,
+                                                    out, 10, 9728, &plan));
+  EXPECT_EQ(plan.tile_stride4, 3);
+  EXPECT_EQ(plan.rd_stride4, 0);
+  EXPECT_EQ(plan.rm_stride4, 0);
+  EXPECT_EQ(plan.smem_bytes, 9728u);
+  ASSERT_TRUE(LiteRtNvidiaPlanRotatedLinearRotation(&two_stage, x, rot, rot,
+                                                    out, 10, 9727, &plan));
+  EXPECT_EQ(plan.tile_stride4, 2);
+  EXPECT_EQ(plan.rd_stride4, 0);
+  EXPECT_EQ(plan.smem_bytes, 9216u);
+  // The row and the tile alone exceed the budget; the plan is left as it was.
+  EXPECT_FALSE(LiteRtNvidiaPlanRotatedLinearRotation(&two_stage, x, rot, rot,
+                                                     out, 10, 9215, &plan));
+  EXPECT_EQ(plan.smem_bytes, 9216u);
+
+  // One stage: no stage-d tile and no rot_m; one tile is not a small CTA.
+  const LiteRtNvidiaRotatedLinearRotationShape one_stage = {1, 2048, 64, 0,
+                                                            kFp32};
+  ASSERT_TRUE(LiteRtNvidiaPlanRotatedLinearRotation(&one_stage, x, rot, nullptr,
+                                                    out, 1, kMax, &plan));
+  EXPECT_EQ(plan.small_cta, 0);
+  EXPECT_EQ(plan.tile_stride4, 0);
+  EXPECT_EQ(plan.rd_stride4, 17);
+  EXPECT_EQ(plan.rm_stride4, 0);
+  EXPECT_EQ(plan.smem_bytes, size_t{32} * 16 * 16 + size_t{64} * 17 * 16);
+
+  // d = 24 is not a multiple of 32: odd strides instead of the swizzle.
+  const LiteRtNvidiaRotatedLinearRotationShape unswizzled = {1, 240, 24, 0,
+                                                             kFp32};
+  ASSERT_TRUE(LiteRtNvidiaPlanRotatedLinearRotation(
+      &unswizzled, x, rot, nullptr, out, 2, kMax, &plan));
+  EXPECT_EQ(plan.swizzle, 0);
+  EXPECT_EQ(plan.x_stride4, 7);
+
+  // The budget is clamped to the kernels' maximum: the largest shape fits it
+  // exactly without padding or staged matrices, and not the default 44 KiB.
+  const LiteRtNvidiaRotatedLinearRotationShape largest = {1, 8192, 128, 1,
+                                                          kFp32};
+  ASSERT_TRUE(LiteRtNvidiaPlanRotatedLinearRotation(
+      &largest, x, rot, rot, out, 1, static_cast<size_t>(-1), &plan));
+  EXPECT_EQ(plan.x_stride4, 32);
+  EXPECT_EQ(plan.tile_stride4, 32);
+  EXPECT_EQ(plan.rd_stride4, 0);
+  EXPECT_EQ(plan.rm_stride4, 0);
+  EXPECT_EQ(plan.smem_bytes, kMax);
+  EXPECT_FALSE(LiteRtNvidiaPlanRotatedLinearRotation(
+      &largest, x, rot, rot, out, 1, size_t{44} * 1024, &plan));
+
+  // Where the vectorized body does not apply.
+  EXPECT_FALSE(LiteRtNvidiaPlanRotatedLinearRotation(&two_stage, x, rot, rot,
+                                                     out, 10, kMax, nullptr));
+  EXPECT_FALSE(LiteRtNvidiaPlanRotatedLinearRotation(nullptr, x, rot, rot, out,
+                                                     10, kMax, &plan));
+  EXPECT_FALSE(LiteRtNvidiaPlanRotatedLinearRotation(
+      &two_stage, x, rot, nullptr, out, 10, kMax, &plan));
+  EXPECT_FALSE(LiteRtNvidiaPlanRotatedLinearRotation(&two_stage, x, rot, rot,
+                                                     out, 0, kMax, &plan));
+  EXPECT_FALSE(LiteRtNvidiaPlanRotatedLinearRotation(&two_stage, x, rot, rot,
+                                                     out, 17, kMax, &plan));
+  EXPECT_FALSE(LiteRtNvidiaPlanRotatedLinearRotation(
+      &two_stage, storage + 4, rot, rot, out, 10, kMax, &plan));
+  EXPECT_FALSE(LiteRtNvidiaPlanRotatedLinearRotation(
+      &two_stage, x, reinterpret_cast<const float*>(storage + 8), rot, out, 10,
+      kMax, &plan));
+  EXPECT_FALSE(LiteRtNvidiaPlanRotatedLinearRotation(
+      &two_stage, x, rot, reinterpret_cast<const float*>(storage + 8), out, 10,
+      kMax, &plan));
+  // FP32 rows are stored as float4, BF16 rows as four values in 8 bytes.
+  EXPECT_FALSE(LiteRtNvidiaPlanRotatedLinearRotation(
+      &two_stage, x, rot, rot, storage + 40, 10, kMax, &plan));
+  LiteRtNvidiaRotatedLinearRotationShape bf16 = two_stage;
+  bf16.out_format = kBf16;
+  EXPECT_TRUE(LiteRtNvidiaPlanRotatedLinearRotation(
+      &bf16, x, rot, rot, storage + 40, 10, kMax, &plan));
+  const LiteRtNvidiaRotatedLinearRotationShape odd_d = {1, 60, 6, 0, kFp32};
+  EXPECT_FALSE(LiteRtNvidiaPlanRotatedLinearRotation(&odd_d, x, rot, nullptr,
+                                                     out, 1, kMax, &plan));
+  const LiteRtNvidiaRotatedLinearRotationShape odd_m = {1, 384, 64, 1, kFp32};
+  EXPECT_FALSE(LiteRtNvidiaPlanRotatedLinearRotation(&odd_m, x, rot, rot, out,
+                                                     1, kMax, &plan));
+}
+
 TEST(RotatedLinearPrologueTest, TiledRotationFp32MatchesReferenceBitForBit) {
   if (!HaveGpu()) GTEST_SKIP() << "No CUDA device available.";
   struct DimCase {

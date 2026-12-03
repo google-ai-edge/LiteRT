@@ -140,6 +140,10 @@ bool LoadMoeArena(const MoeExpertSource& source, int32_t experts,
                   int32_t model_dim, int32_t hidden_dim,
                   LiteRtNvidiaMoeArena* pieces, bool* on_device) noexcept;
 
+// Makes device arena allocations fail so tests can exercise the host-memory
+// fallback without exhausting the GPU. For tests.
+void SetMoeFailDeviceAllocForTest(bool fail) noexcept;
+
 }  // namespace litert::nvidia
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_MOE_PLUGIN_H_

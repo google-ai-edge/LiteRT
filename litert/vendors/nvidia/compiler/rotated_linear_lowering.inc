@@ -146,13 +146,21 @@ static bool RotatedLinearGroupsEnabled() {
   return value == nullptr || std::strcmp(value, "0") != 0;
 }
 
+// Whether many-row odml.rotated_linear ops sharing one source x lower as a
+// LiteRtNvidiaRotatedLinearGemmGroup plugin. On unless =0; read per build so
+// tests can compare grouped and ungrouped engines in one process.
+static bool RotatedLinearGemmGroupsEnabled() {
+  const char* value =
+      std::getenv("LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_GEMM_GROUPS");
+  return value == nullptr || std::strcmp(value, "0") != 0;
+}
+
 bool CanUseRotatedLinearGroup(const RotatedLinearOp& parsed,
                               const RotatedLinearSwitches& switches) const {
   if (!switches.enabled ||
       switches.dynamic_int8 != RotatedLinearDynamicInt8::kSpec ||
       parsed.act_quant != RotatedLinearActQuant::kDynamicInt8 ||
-      !BatchedGemvTakes(parsed.rows) || parsed.in_features < 16 ||
-      parsed.in_features % 16 != 0 ||
+      parsed.in_features < 16 || parsed.in_features % 16 != 0 ||
       (parsed.weight_bits != 2 && parsed.weight_bits != 4 &&
        parsed.weight_bits != 8) ||
       (parsed.weight_quantization != RotatedLinearQuantization::kPerRow &&
@@ -160,16 +168,37 @@ bool CanUseRotatedLinearGroup(const RotatedLinearOp& parsed,
       parsed.bias_input >= 0 || parsed.out_scale > 0.0f) {
     return false;
   }
-  if (parsed.rot_d_input >= 0) {
-    const LiteRtNvidiaRotatedLinearRotationShape rot_shape = {
-        static_cast<int32_t>(parsed.rows), parsed.in_features, parsed.rot_d,
-        parsed.rot_m_input >= 0 ? 1 : 0,
-        kLiteRtNvidiaRotatedLinearRotationOutFp32};
-    if (!LiteRtNvidiaRotatedLinearRotationSupports(&rot_shape)) {
+  if (BatchedGemvTakes(parsed.rows)) {
+    if (!RotatedLinearGroupsEnabled()) {
       return false;
     }
+    if (parsed.rot_d_input >= 0) {
+      const LiteRtNvidiaRotatedLinearRotationShape rot_shape = {
+          static_cast<int32_t>(parsed.rows), parsed.in_features, parsed.rot_d,
+          parsed.rot_m_input >= 0 ? 1 : 0,
+          kLiteRtNvidiaRotatedLinearRotationOutFp32};
+      if (!LiteRtNvidiaRotatedLinearRotationSupports(&rot_shape)) {
+        return false;
+      }
+    }
+    return true;
   }
-  return true;
+  if (!RotatedLinearGemmGroupsEnabled() ||
+      parsed.rows > std::numeric_limits<int32_t>::max() ||
+      !LiteRtNvidiaRotatedLinearGemmSupports(static_cast<int32_t>(parsed.rows),
+                                             parsed.in_features,
+                                             parsed.weight_bits) ||
+      !LiteRtNvidiaRotatedLinearGemmAvailable()) {
+    return false;
+  }
+  const LiteRtNvidiaRotatedLinearPrologueShape prologue_shape = {
+      static_cast<int32_t>(parsed.rows),
+      parsed.in_features,
+      parsed.rot_d_input >= 0 ? parsed.rot_d : 0,
+      parsed.rot_m_input >= 0 ? 1 : 0,
+      kLiteRtNvidiaRotatedLinearQuantMain,
+      kLiteRtNvidiaRotatedLinearEmitInteger};
+  return LiteRtNvidiaRotatedLinearPrologueSupports(&prologue_shape);
 }
 
 bool SameFloatVectorBits(const std::vector<float>& a,
@@ -415,12 +444,13 @@ bool CanUseRotatedLinearPrologue(
 }
 
 // Pre-scans `subgraph` for:
-//  1. Small-batch dynamic_int8 odml.rotated_linear ops eligible for
-//     LiteRtNvidiaRotatedLinearGroup, bucketed by source x (along with any
-//     elidable last-axis TFL_CONCATENATION ops over group members). Neither
-//     non-leader members nor elided concats are inserted into `unlowered_ops_`
-//     here so FindFusedGatedDeltaBlocks can match them cleanly; they are
-//     marked when the group leader is lowered.
+//  1. Dynamic_int8 odml.rotated_linear ops eligible for
+//     LiteRtNvidiaRotatedLinearGroup (decode) or
+//     LiteRtNvidiaRotatedLinearGemmGroup (prefill), bucketed by source x (along
+//     with any elidable last-axis TFL_CONCATENATION ops over group members).
+//     Neither non-leader members nor elided concats are inserted into
+//     `unlowered_ops_` here so FindFusedGatedDeltaBlocks can match them
+//     cleanly; they are marked when the group leader is lowered.
 //  2. Remaining centered-INT2 ops eligible for the prologue plugin so that any
 //     earlier sibling sharing the same activation key declares `row_sum`, while
 //     non-centered prologues emit only `activation`.
@@ -437,7 +467,8 @@ void FindRotatedLinearRowSumKeys(const Subgraph& subgraph) {
   // Batched-decode slot engines clone plugins by name in slot_network.cc; keep
   // HEAD's path when slot engines are requested.
   const bool groups_allowed =
-      RotatedLinearGroupsEnabled() && DecodeSlotsRequested() == 0 &&
+      (RotatedLinearGroupsEnabled() || RotatedLinearGemmGroupsEnabled()) &&
+      DecodeSlotsRequested() == 0 &&
       PredequantizeFcWeightsMode() == PredequantMode::kCudaGemv &&
       switches.dynamic_int8 == RotatedLinearDynamicInt8::kSpec;
 
@@ -645,7 +676,12 @@ void FindRotatedLinearRowSumKeys(const Subgraph& subgraph) {
                                             std::move(concat_cands)});
     }
 
-    // Merge keys only when an elidable concat joins members of both keys.
+    const bool gemm_rows =
+        !cands.empty() && !BatchedGemvTakes(cands[0].parsed.rows);
+    // Decode rows merge keys only when an elidable concat joins members of
+    // both keys; prefill GEMM rows merge all keys sharing x (capped below at
+    // kLiteRtNvidiaRotatedLinearGemmMaxKeys per group) to minimize prep and
+    // GEMM launches while bounding temporary workspace.
     std::vector<size_t> key_parent(x_keys.size());
     for (size_t k = 0; k < x_keys.size(); ++k) key_parent[k] = k;
     auto find_key_root = [&](size_t k) {
@@ -655,12 +691,18 @@ void FindRotatedLinearRowSumKeys(const Subgraph& subgraph) {
       }
       return k;
     };
-    for (const auto& ec : elided_concats) {
-      const size_t root0 = find_key_root(cand_key[ec.cand_indices[0]]);
-      for (size_t j = 1; j < ec.cand_indices.size(); ++j) {
-        const size_t rj = find_key_root(cand_key[ec.cand_indices[j]]);
-        if (rj != root0) {
-          key_parent[rj] = root0;
+    if (gemm_rows) {
+      for (size_t k = 1; k < x_keys.size(); ++k) {
+        key_parent[k] = 0;
+      }
+    } else {
+      for (const auto& ec : elided_concats) {
+        const size_t root0 = find_key_root(cand_key[ec.cand_indices[0]]);
+        for (size_t j = 1; j < ec.cand_indices.size(); ++j) {
+          const size_t rj = find_key_root(cand_key[ec.cand_indices[j]]);
+          if (rj != root0) {
+            key_parent[rj] = root0;
+          }
         }
       }
     }
@@ -677,6 +719,9 @@ void FindRotatedLinearRowSumKeys(const Subgraph& subgraph) {
       it->second.push_back(i);
     }
 
+    const size_t max_keys_per_group =
+        gemm_rows ? static_cast<size_t>(kLiteRtNvidiaRotatedLinearGemmMaxKeys)
+                  : kMaxKeysPerGroup;
     for (size_t root : comp_order) {
       const auto& comp = comp_cands[root];
       size_t offset = 0;
@@ -695,7 +740,7 @@ void FindRotatedLinearRowSumKeys(const Subgraph& subgraph) {
           auto kit = xkey_to_plan_key.find(xk);
           int32_t local_key = -1;
           if (kit == xkey_to_plan_key.end()) {
-            if (plan.keys.size() >= kMaxKeysPerGroup) {
+            if (plan.keys.size() >= max_keys_per_group) {
               break;
             }
             local_key = static_cast<int32_t>(plan.keys.size());
@@ -1167,10 +1212,12 @@ Expected<nvinfer1::ITensor*> AddRotatedLinearCudaProduct(
     return AddRotatedLinearWidenedInt2Gemm(weight, parsed, activation,
                                            centered_in_product);
   }
-  if (parsed.weight_quantization != RotatedLinearQuantization::kPerTensor) {
+  if (parsed.weight_quantization != RotatedLinearQuantization::kPerTensor &&
+      !parsed.weight_centered_record) {
     return AddCudaSubbyteGemv(weight, activation, nvinfer1::DataType::kBF16);
   }
-  // One scale for the tensor: the kernels read it as the scale of each row.
+  // Per-tensor scale or per-row centered INT2 blockwise scales: pass the row
+  // scales directly to AddSubbyteGemvPlugin.
   if (parsed.in_features % 16 != 0) {
     return Error(kLiteRtStatusErrorUnsupported,
                  "CUDA subbyte GEMV requires aligned rank-2 weights");
@@ -1181,8 +1228,11 @@ Expected<nvinfer1::ITensor*> AddRotatedLinearCudaProduct(
   info.columns = parsed.in_features;
   LITERT_RETURN_IF_ERROR(ValidateSubbyteGemvActivation(
       activation, nvinfer1::DataType::kBF16, info.columns, info.bit_width));
-  const std::vector<float> scales(parsed.out_features,
-                                  weight.PerTensorQuantization().scale);
+  std::vector<float> scales;
+  if (!RotatedLinearRowScales(weight, parsed.out_features, &scales)) {
+    return Error(kLiteRtStatusErrorUnsupported,
+                 "Cannot read scales for CUDA subbyte GEMV");
+  }
   const absl::Span<const uint8_t> members[] = {weight.Weights().Bytes()};
   const std::string suffix = "_" + std::to_string(weight.TensorIndex());
   return AddSubbyteGemvPlugin(activation, info, members,
@@ -1202,9 +1252,10 @@ Expected<nvinfer1::ITensor*> AddRotatedLinearTensorRtProduct(
           ? ModeFloatType()
           : (sub_byte ? nvinfer1::DataType::kHALF : nvinfer1::DataType::kFLOAT);
   nvinfer1::ITensor* weights = nullptr;
-  if (parsed.weight_quantization == RotatedLinearQuantization::kBlocksOf32) {
-    // TensorRT has no dequantization of these blocks: the values, computed
-    // on the host.
+  if (parsed.weight_quantization == RotatedLinearQuantization::kBlocksOf32 ||
+      parsed.weight_centered_record) {
+    // TensorRT has no dequantization of these blockwise records: the symmetric
+    // values (code * scale), computed on the host.
     std::vector<float> values;
     if (!RotatedLinearConstantValues(weight, parsed.out_features,
                                      parsed.in_features, &values)) {
@@ -1287,12 +1338,13 @@ Expected<nvinfer1::ITensor*> RotatedLinearRowConstant(
   return AddFloatConstant(absl::MakeConstSpan(values), dims, name);
 }
 
-// Lowers a group of small-batch dynamic_int8 odml.rotated_linear composites
-// sharing one source x as a single LiteRtNvidiaRotatedLinearGroup plugin.
-// Weights enter `weight_store_` per member so store locations and VRAM match
-// HEAD and the ungrouped prefill engine.
+// Lowers a group of dynamic_int8 odml.rotated_linear composites sharing one
+// source x as one LiteRtNvidiaRotatedLinearGroup (decode) or
+// LiteRtNvidiaRotatedLinearGemmGroup (prefill) plugin. Weights enter
+// `weight_store_` per member so decode and prefill share the same native bytes.
 Expected<void> LowerRotatedLinearGroup(const Op& leader_op,
                                        const RotatedLinearGroupPlan& plan) {
+  const bool gemm_group = !BatchedGemvTakes(plan.rows);
   const auto* ctx = leader_op.ctx();
   const Tensor x_litert(ctx, plan.x_tensor);
   LITERT_ASSIGN_OR_RETURN(auto* x, GetTensor(x_litert));
@@ -1331,10 +1383,12 @@ Expected<void> LowerRotatedLinearGroup(const Op& leader_op,
     ks.d = k.d;
     ks.two_stage = k.two_stage;
     if (k.d > 0) {
-      const LiteRtNvidiaRotatedLinearRotationShape rot_shape = {
-          static_cast<int32_t>(plan.rows), plan.columns, k.d,
-          k.two_stage ? 1 : 0, kLiteRtNvidiaRotatedLinearRotationOutFp32};
-      ks.tiles = LiteRtNvidiaRotatedLinearRotationTiles(&rot_shape);
+      if (!gemm_group) {
+        const LiteRtNvidiaRotatedLinearRotationShape rot_shape = {
+            static_cast<int32_t>(plan.rows), plan.columns, k.d,
+            k.two_stage ? 1 : 0, kLiteRtNvidiaRotatedLinearRotationOutFp32};
+        ks.tiles = LiteRtNvidiaRotatedLinearRotationTiles(&rot_shape);
+      }
       LITERT_ASSIGN_OR_RETURN(
           const int rd_idx,
           RotatedLinearRotationConstant(Tensor(ctx, k.rot_d_tensor), k.d,
@@ -1355,6 +1409,7 @@ Expected<void> LowerRotatedLinearGroup(const Op& leader_op,
   }
 
   std::vector<float> all_scales;
+  std::vector<float> all_weight_sums;
   std::map<uint32_t, int32_t> segment_to_input;
   std::vector<std::pair<uint32_t, int32_t>> pending_holders;
   std::unordered_map<LiteRtTensor, int32_t> plain_weight_to_input;
@@ -1371,6 +1426,24 @@ Expected<void> LowerRotatedLinearGroup(const Op& leader_op,
     }
     const int32_t scale_offset = static_cast<int32_t>(all_scales.size());
     all_scales.insert(all_scales.end(), row_scales.begin(), row_scales.end());
+    if (gemm_group) {
+      const auto weight_bytes = weight.Weights().Bytes();
+      const size_t expected_weight_bytes =
+          static_cast<size_t>(member.parsed.out_features) *
+          static_cast<size_t>(member.parsed.in_features) *
+          static_cast<size_t>(member.parsed.weight_bits) / 8;
+      if (weight_bytes.size() != expected_weight_bytes) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Unexpected weight byte count for rotated_linear GEMM "
+                     "group");
+      }
+      const size_t sum_offset = all_weight_sums.size();
+      all_weight_sums.resize(sum_offset + member.parsed.out_features);
+      rotated_linear_gemm_reference::RotatedLinearGemmWeightSums(
+          weight_bytes.data(), member.parsed.weight_bits,
+          member.parsed.out_features, member.parsed.in_features,
+          all_weight_sums.data() + sum_offset);
+    }
 
     std::optional<TensorRtWeightLocation> location;
     if (weight_store_ != nullptr) {
@@ -1443,6 +1516,10 @@ Expected<void> LowerRotatedLinearGroup(const Op& leader_op,
     spec.members.push_back(ms);
   }
 
+  if (gemm_group) {
+    all_scales.insert(all_scales.end(), all_weight_sums.begin(),
+                      all_weight_sums.end());
+  }
   const std::string x_suffix = "_" + std::to_string(x_litert.TensorIndex());
   nvinfer1::Dims scale_dims{};
   scale_dims.nbDims = 1;
@@ -1450,7 +1527,9 @@ Expected<void> LowerRotatedLinearGroup(const Op& leader_op,
   LITERT_ASSIGN_OR_RETURN(
       auto* scales_tensor,
       AddFloatConstant(absl::MakeConstSpan(all_scales), scale_dims,
-                       "rotated_linear_group_scales" + x_suffix));
+                       (gemm_group ? "rotated_linear_gemm_group_scales"
+                                   : "rotated_linear_group_scales") +
+                           x_suffix));
   plugin_inputs.push_back(scales_tensor);
 
   spec.output_widths.reserve(plan.outputs.size());
@@ -1458,6 +1537,17 @@ Expected<void> LowerRotatedLinearGroup(const Op& leader_op,
   bool any_output_fp32 = false;
   for (size_t o = 0; o < plan.outputs.size(); ++o) {
     spec.output_widths.push_back(plan.outputs[o].width);
+    if (gemm_group) {
+      for (const auto& member : plan.members) {
+        if (member.output_index == static_cast<int32_t>(o)) {
+          if (auto plan_it = fp32_logits_plans_.find(member.op);
+              plan_it != fp32_logits_plans_.end()) {
+            LogFp32LogitsKeptBf16(plan_it->second, "rows > 8");
+          }
+        }
+      }
+      continue;
+    }
     if (plan.outputs[o].elided_concat != nullptr) {
       for (const auto& member : plan.members) {
         if (member.output_index == static_cast<int32_t>(o)) {
@@ -1488,10 +1578,14 @@ Expected<void> LowerRotatedLinearGroup(const Op& leader_op,
   }
   spec.num_inputs = static_cast<int32_t>(plugin_inputs.size());
 
-  TrtPtr<nvinfer1::IPluginV3> plugin(CreateRotatedLinearGroupPlugin(spec));
+  TrtPtr<nvinfer1::IPluginV3> plugin(
+      gemm_group ? CreateRotatedLinearGemmGroupPlugin(spec)
+                 : CreateRotatedLinearGroupPlugin(spec));
   if (!plugin) {
     return Error(kLiteRtStatusErrorCompilation,
-                 "Failed to create rotated_linear group plugin");
+                 gemm_group
+                     ? "Failed to create rotated_linear GEMM group plugin"
+                     : "Failed to create rotated_linear group plugin");
   }
   auto* layer = tensorrt_rtx_1_5_0_99::AddPluginV3(
       *network_, plugin_inputs.data(),
@@ -1502,7 +1596,9 @@ Expected<void> LowerRotatedLinearGroup(const Op& leader_op,
                  "Failed to add rotated_linear group plugin layer");
   }
   layer->setName(
-      KeepName(UniqueName("LiteRtNvidiaRotatedLinearGroup" + x_suffix)));
+      KeepName(UniqueName((gemm_group ? "LiteRtNvidiaRotatedLinearGemmGroup"
+                                      : "LiteRtNvidiaRotatedLinearGroup") +
+                          x_suffix)));
   owned_plugins_.push_back(std::move(plugin));
   uses_cuda_subbyte_gemv_ = true;
   for (const auto& [segment, input_idx] : pending_holders) {
@@ -1516,8 +1612,10 @@ Expected<void> LowerRotatedLinearGroup(const Op& leader_op,
       return Error(kLiteRtStatusErrorCompilation,
                    "Missing output on rotated_linear group plugin layer");
     }
-    out->setName(KeepName(UniqueName("rotated_linear_group_out" + x_suffix +
-                                     "_" + std::to_string(o))));
+    out->setName(
+        KeepName(UniqueName((gemm_group ? "rotated_linear_gemm_group_out"
+                                        : "rotated_linear_group_out") +
+                            x_suffix + "_" + std::to_string(o))));
     plugin_backed_tensors_.insert(out);
     const Tensor out_litert(ctx, plan.outputs[o].tensor);
     LITERT_ASSIGN_OR_RETURN(auto out_type, out_litert.RankedTensorType());
@@ -1546,7 +1644,11 @@ Expected<void> LowerRotatedLinearGroup(const Op& leader_op,
 
   for (const auto& member : plan.members) {
     CountRotatedLinear(member.parsed, &rotated_linear_counts_);
-    ++rotated_linear_counts_.product_gemv;
+    if (gemm_group) {
+      ++rotated_linear_counts_.product_gemm;
+    } else {
+      ++rotated_linear_counts_.product_gemv;
+    }
   }
   ++rotated_linear_counts_.groups;
   rotated_linear_counts_.group_members += static_cast<int>(plan.members.size());
