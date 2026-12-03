@@ -134,6 +134,11 @@ struct MlDriftClBackend {
       // buffer (matches LiteRT's `GpuInferenceContextOpenCl`).
       return false;
     }
+    if (env->device().GetInfo().IsNvidia()) {
+      // On discrete NVIDIA GPUs, device buffers live in VRAM so staging copies
+      // do not save host RSS and add per-tensor synchronization overhead.
+      return false;
+    }
     return BoolFromEnv("LRT_CL_STAGING_UPLOAD").value_or(true);
   }
 
@@ -226,12 +231,18 @@ struct MlDriftClBackend {
   // over that buffer for 2D texture storage), returned in `*keep_alive`; then
   // `data` and `*keep_alive` must outlive `tensor`. Otherwise (or where that
   // isn't possible, e.g. unaligned `data` or texture rows) copies `data` into
-  // a new tensor and leaves `*keep_alive` empty.
+  // a new tensor and leaves `*keep_alive` empty. With a non-null
+  // `async_pending` (always reset to `false` first), NVIDIA copies are enqueued
+  // without blocking and set `*async_pending = true`; then `data` must stay
+  // alive until the queue completes.
   static absl::Status CreateConstTensorFromHostData(
       Environment* env, const ml_drift::TensorDescriptor& desc,
       absl::Span<const uint8_t> data, bool zero_copy, Tensor* tensor,
-      std::shared_ptr<const void>* keep_alive) {
+      std::shared_ptr<const void>* keep_alive, bool* async_pending = nullptr) {
     keep_alive->reset();
+    if (async_pending != nullptr) {
+      *async_pending = false;
+    }
     if (data.size() < desc.GetMemorySizeInBytes()) {
       return absl::InvalidArgumentError(
           absl::StrCat("Constant tensor data has ", data.size(),
@@ -262,7 +273,14 @@ struct MlDriftClBackend {
       // `RssShmem`, cutting warm GPU Peak RSS by ~1-2 GB.
       return WriteConstDataViaStaging(env, data, tensor);
     }
-    return tensor->WriteData(data.data(), env->queue(), /*async=*/false);
+    const bool use_async =
+        async_pending != nullptr && env->device().GetInfo().IsNvidia();
+    LRT_TENSOR_RETURN_IF_ERROR(
+        tensor->WriteData(data.data(), env->queue(), /*async=*/use_async));
+    if (use_async) {
+      *async_pending = true;
+    }
+    return absl::OkStatus();
   }
 
   ABSL_ATTRIBUTE_NO_SANITIZE_CFI

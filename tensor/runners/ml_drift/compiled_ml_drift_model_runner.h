@@ -27,6 +27,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/cleanup/cleanup.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/container/node_hash_map.h"  // from @com_google_absl
@@ -164,6 +165,19 @@ struct HasCreateConstTensorFromHostData : std::false_type {};
 template <typename Backend>
 struct HasCreateConstTensorFromHostData<
     Backend, std::void_t<decltype(&Backend::CreateConstTensorFromHostData)>>
+    : std::true_type {};
+
+template <typename Backend, typename = void>
+struct HasAsyncCreateConstTensorFromHostData : std::false_type {};
+template <typename Backend>
+struct HasAsyncCreateConstTensorFromHostData<
+    Backend,
+    std::void_t<decltype(Backend::CreateConstTensorFromHostData(
+        std::declval<typename Backend::Environment*>(),
+        std::declval<const ml_drift::TensorDescriptor&>(),
+        std::declval<absl::Span<const uint8_t>>(), std::declval<bool>(),
+        std::declval<typename Backend::Tensor*>(),
+        std::declval<std::shared_ptr<const void>*>(), std::declval<bool*>()))>>
     : std::true_type {};
 
 }  // namespace ml_drift_runner_internal
@@ -456,6 +470,20 @@ class CompiledMlDriftModelRunner {
 
     const absl::Time upload_start = absl::Now();
     if (shared_weights_ != nullptr) {
+      // Names of the weights whose GPU tensors were enqueued with non-blocking
+      // uploads. Their `host_data` entries (and `host.owner`, e.g. `.mdwc` mmap
+      // views) stay alive until a single `WaitForCompletion` confirms all
+      // pipelined uploads. If that (or anything before it) fails, their
+      // unverified tensors are evicted from `shared_weights_->tensors` so that
+      // other runners re-upload them from the kept `host_data`.
+      std::vector<std::string> async_uploaded_weights;
+      absl::Cleanup evict_async_uploads = [&] {
+        if (async_uploaded_weights.empty()) return;
+        Backend::WaitForCompletion(env_ptr_).IgnoreError();
+        for (const std::string& name : async_uploaded_weights) {
+          shared_weights_->tensors.erase(name);
+        }
+      };
       for (const auto& [weight_name, handle] :
            conversion_ctx_.weight_name_to_handle) {
         if (conversion_ctx_.external_weight_names.contains(weight_name)) {
@@ -494,11 +522,17 @@ class CompiledMlDriftModelRunner {
           }
           auto gpu_tensor = std::make_unique<BackendTensor>();
           if (host_it != shared_weights_->host_data.end()) {
+            bool async_pending = false;
             LRT_TENSOR_RETURN_IF_ERROR(CreateConstTensorFromHostData(
-                *upload_desc, host_it->second, gpu_tensor.get()));
+                *upload_desc, host_it->second, gpu_tensor.get(),
+                &async_pending));
             compile_timing_.upload_shared_weights_bytes +=
                 host_it->second.data.size();
-            shared_weights_->host_data.erase(host_it);
+            if (async_pending) {
+              async_uploaded_weights.push_back(weight_name);
+            } else {
+              shared_weights_->host_data.erase(host_it);
+            }
           } else {
             if (upload_desc->GetData().size() <
                 upload_desc->GetMemorySizeInBytes()) {
@@ -534,6 +568,13 @@ class CompiledMlDriftModelRunner {
         gpu_model_.const_tensors.erase(const_it);
         combined_external_tensors.immutable_tensors[handle.id] =
             tensor_it->second.get();
+      }
+      if (!async_uploaded_weights.empty()) {
+        LRT_TENSOR_RETURN_IF_ERROR(Backend::WaitForCompletion(env_ptr_));
+        for (const std::string& name : async_uploaded_weights) {
+          shared_weights_->host_data.erase(name);
+        }
+        async_uploaded_weights.clear();
       }
       if (shared_weights_->release_fused_host_buffers) {
         for (const auto& kv : name_to_tensor_map_) {
@@ -576,14 +617,24 @@ class CompiledMlDriftModelRunner {
   // copying it.
   absl::Status CreateConstTensorFromHostData(
       const ml_drift::TensorDescriptor& desc,
-      const typename SharedWeightsCache::HostData& host,
-      BackendTensor* tensor) {
+      const typename SharedWeightsCache::HostData& host, BackendTensor* tensor,
+      bool* async_pending = nullptr) {
+    if (async_pending != nullptr) {
+      *async_pending = false;
+    }
     if constexpr (ml_drift_runner_internal::HasCreateConstTensorFromHostData<
                       Backend>::value) {
       std::shared_ptr<const void> gpu_owner;
-      LRT_TENSOR_RETURN_IF_ERROR(Backend::CreateConstTensorFromHostData(
-          env_ptr_, desc, host.data, shared_weights_->zero_copy_host_data,
-          tensor, &gpu_owner));
+      if constexpr (ml_drift_runner_internal::
+                        HasAsyncCreateConstTensorFromHostData<Backend>::value) {
+        LRT_TENSOR_RETURN_IF_ERROR(Backend::CreateConstTensorFromHostData(
+            env_ptr_, desc, host.data, shared_weights_->zero_copy_host_data,
+            tensor, &gpu_owner, async_pending));
+      } else {
+        LRT_TENSOR_RETURN_IF_ERROR(Backend::CreateConstTensorFromHostData(
+            env_ptr_, desc, host.data, shared_weights_->zero_copy_host_data,
+            tensor, &gpu_owner));
+      }
       if (gpu_owner != nullptr) {
         // Keeps both alive in `zero_copy_owners`. Members are destroyed in
         // reverse declaration order, so the last reference releases the

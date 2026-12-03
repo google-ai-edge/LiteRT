@@ -19,6 +19,7 @@ limitations under the License.
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -30,6 +31,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/algorithm/container.h"  // from @com_google_absl
 #include "absl/base/thread_annotations.h"  // from @com_google_absl
+#include "absl/cleanup/cleanup.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
@@ -885,7 +887,8 @@ FcGraph MakeFcGraph() {
   return g;
 }
 
-absl::StatusOr<std::vector<float>> ComputeFcOutput(Runner& runner) {
+template <typename RunnerT>
+absl::StatusOr<std::vector<float>> ComputeFcOutput(RunnerT& runner) {
   std::vector<float> x_data(FcGraph::kTokens * FcGraph::kIn);
   for (int i = 0; i < x_data.size(); ++i) {
     x_data[i] = 0.5f * static_cast<float>(i % 7 - 3);
@@ -1005,6 +1008,138 @@ INSTANTIATE_TEST_SUITE_P(
       return std::string(std::get<0>(info.param) ? "ZeroCopy" : "Copy") +
              (std::get<1>(info.param) ? "Misaligned" : "Aligned");
     });
+
+// Reports every upload of `SharedWeightsCache::host_data` as pending, like the
+// non-blocking uploads on NVIDIA GPUs, and runs `*on_wait` (when set) after
+// `WaitForCompletion`.
+struct AsyncHostDataBackend : public MlDriftClBackend {
+  static absl::Status CreateConstTensorFromHostData(
+      Environment* env, const ml_drift::TensorDescriptor& desc,
+      absl::Span<const uint8_t> data, bool zero_copy, Tensor* tensor,
+      std::shared_ptr<const void>* keep_alive, bool* async_pending) {
+    LRT_TENSOR_RETURN_IF_ERROR(MlDriftClBackend::CreateConstTensorFromHostData(
+        env, desc, data, zero_copy, tensor, keep_alive));
+    if (async_pending != nullptr) *async_pending = true;
+    return absl::OkStatus();
+  }
+
+  static absl::Status WaitForCompletion(Environment* env) {
+    LRT_TENSOR_RETURN_IF_ERROR(MlDriftClBackend::WaitForCompletion(env));
+    return on_wait != nullptr ? (*on_wait)() : absl::OkStatus();
+  }
+
+  static inline const std::function<absl::Status()>* on_wait = nullptr;
+};
+
+using AsyncRunner = CompiledMlDriftModelRunner<AsyncHostDataBackend>;
+
+// The packed "fc.weight" (with data) and the output of `MakeFcGraph()`.
+struct FcReference {
+  ml_drift::TensorDescriptor packed_weights;
+  std::vector<float> output;
+};
+
+absl::StatusOr<FcReference> ComputeFcReference(
+    MlDriftClBackend::Environment& env) {
+  Runner::SharedWeightsCache shared_weights;
+  std::optional<ml_drift::TensorDescriptor> packed;
+  shared_weights.on_upload = [&](const std::string& name,
+                                 const ml_drift::TensorDescriptor& desc) {
+    if (name == "fc.weight") packed = desc;
+  };
+  FcGraph g = MakeFcGraph();
+  Runner runner({g.x}, {g.y}, ml_drift::CalculationsPrecision::kF32, &env,
+                &shared_weights);
+  LRT_TENSOR_RETURN_IF_ERROR(runner.BuildModel());
+  if (!packed.has_value()) {
+    return absl::InternalError("\"fc.weight\" wasn't uploaded");
+  }
+  LRT_TENSOR_ASSIGN_OR_RETURN(std::vector<float> output,
+                              ComputeFcOutput(runner));
+  return FcReference{.packed_weights = *std::move(packed),
+                     .output = std::move(output)};
+}
+
+// Adds a copy of `packed_weights` to `shared_weights` as the `host_data` of
+// "fc.weight".
+void AddFcHostData(const ml_drift::TensorDescriptor& packed_weights,
+                   AsyncRunner::SharedWeightsCache& shared_weights) {
+  const absl::Span<const uint8_t> bytes = packed_weights.GetData();
+  auto memory =
+      std::make_shared<std::vector<uint8_t>>(bytes.begin(), bytes.end());
+  shared_weights.descriptors.emplace("fc.weight",
+                                     CopyDescriptorWithoutData(packed_weights));
+  shared_weights.host_data.emplace(
+      "fc.weight", AsyncRunner::SharedWeightsCache::HostData{
+                       .data = absl::MakeConstSpan(*memory), .owner = memory});
+}
+
+// Pending uploads keep their `host_data` until `WaitForCompletion` confirms
+// them, then release it.
+TEST(CompiledMlDriftModelRunnerTest, KeepsHostDataUntilAsyncUploadsComplete) {
+  MlDriftClBackend::Environment env;
+  ASSERT_THAT(MlDriftClBackend::InitEnvironment(&env), IsOk());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const FcReference reference,
+                                  ComputeFcReference(env));
+  AsyncRunner::SharedWeightsCache shared_weights;
+  AddFcHostData(reference.packed_weights, shared_weights);
+  bool waited_with_host_data = false;
+  const std::function<absl::Status()> on_wait = [&] {
+    waited_with_host_data |= shared_weights.host_data.contains("fc.weight");
+    return absl::OkStatus();
+  };
+  AsyncHostDataBackend::on_wait = &on_wait;
+  const absl::Cleanup reset_on_wait = [] {
+    AsyncHostDataBackend::on_wait = nullptr;
+  };
+
+  FcGraph g = MakeFcGraph();
+  AsyncRunner runner({g.x}, {g.y}, ml_drift::CalculationsPrecision::kF32, &env,
+                     &shared_weights);
+  ASSERT_THAT(runner.BuildModel(), IsOk());
+  EXPECT_TRUE(waited_with_host_data);
+  EXPECT_TRUE(shared_weights.host_data.empty());
+  EXPECT_TRUE(shared_weights.tensors.contains("fc.weight"));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const std::vector<float> actual,
+                                  ComputeFcOutput(runner));
+  EXPECT_THAT(actual, testing::ElementsAreArray(reference.output));
+}
+
+// When `WaitForCompletion` fails, the unconfirmed tensors are evicted from the
+// cache and their `host_data` is kept, so the next runner uploads them again.
+TEST(CompiledMlDriftModelRunnerTest, EvictsAsyncUploadedWeightsWhenWaitFails) {
+  MlDriftClBackend::Environment env;
+  ASSERT_THAT(MlDriftClBackend::InitEnvironment(&env), IsOk());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const FcReference reference,
+                                  ComputeFcReference(env));
+  AsyncRunner::SharedWeightsCache shared_weights;
+  AddFcHostData(reference.packed_weights, shared_weights);
+  const std::function<absl::Status()> fail_wait = [] {
+    return absl::InternalError("Injected WaitForCompletion failure");
+  };
+  AsyncHostDataBackend::on_wait = &fail_wait;
+  const absl::Cleanup reset_on_wait = [] {
+    AsyncHostDataBackend::on_wait = nullptr;
+  };
+
+  FcGraph g1 = MakeFcGraph();
+  AsyncRunner failing({g1.x}, {g1.y}, ml_drift::CalculationsPrecision::kF32,
+                      &env, &shared_weights);
+  EXPECT_EQ(failing.BuildModel().code(), absl::StatusCode::kInternal);
+  EXPECT_FALSE(shared_weights.tensors.contains("fc.weight"));
+  EXPECT_TRUE(shared_weights.host_data.contains("fc.weight"));
+
+  AsyncHostDataBackend::on_wait = nullptr;
+  FcGraph g2 = MakeFcGraph();
+  AsyncRunner runner({g2.x}, {g2.y}, ml_drift::CalculationsPrecision::kF32,
+                     &env, &shared_weights);
+  ASSERT_THAT(runner.BuildModel(), IsOk());
+  EXPECT_TRUE(shared_weights.tensors.contains("fc.weight"));
+  EXPECT_TRUE(shared_weights.host_data.empty());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const std::vector<float> actual,
+                                  ComputeFcOutput(runner));
+  EXPECT_THAT(actual, testing::ElementsAreArray(reference.output));
+}
 
 // After `BuildModel()` frees the model builder, the metadata queries use what
 // `CaptureCompiledHandlesAndReleaseBuilder()` kept, and `BuildModel()` can't
