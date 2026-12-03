@@ -1035,6 +1035,33 @@ TEST_F(SimpleModelTest, AttachCustomInputEvent) {
   LITERT_ASSERT_OK(LiteRtDispatchInvocationContextDestroy(invocation_context));
 }
 
+TEST_F(SimpleModelTest, VeryLargeFirmwareMemoryDeviceContextCreate) {
+  LrtGoogleTensorPrivilegedOptions gt_options = nullptr;
+  LITERT_ASSERT_OK(LrtCreateGoogleTensorPrivilegedOptions(&gt_options));
+  LITERT_ASSERT_OK(
+      LrtSetGoogleTensorPrivilegedVeryLargeFirmwareMemory(gt_options, true));
+  const char* identifier = nullptr;
+  void* payload = nullptr;
+  void (*payload_deleter)(void*) = nullptr;
+  LITERT_ASSERT_OK(LrtGetOpaqueGoogleTensorPrivilegedOptionsData(
+      gt_options, &identifier, &payload, &payload_deleter));
+  LrtDestroyGoogleTensorPrivilegedOptions(gt_options);
+
+  LiteRtOpaqueOptions opaque_options = nullptr;
+  LITERT_ASSERT_OK(LiteRtCreateOpaqueOptions(identifier, payload,
+                                             payload_deleter, &opaque_options));
+  LiteRtOptions options = nullptr;
+  LITERT_ASSERT_OK(LiteRtCreateOptions(&options));
+  LITERT_ASSERT_OK(LiteRtAddOpaqueOptions(options, opaque_options));
+
+  LiteRtDispatchDeviceContext custom_device_context = nullptr;
+  LITERT_ASSERT_OK(LiteRtDispatchDeviceContextCreate(
+      LrtGetRuntimeContext(), options, &custom_device_context));
+  LiteRtDestroyOptions(options);
+
+  LITERT_ASSERT_OK(LiteRtDispatchDeviceContextDestroy(custom_device_context));
+}
+
 INSTANTIATE_TEST_SUITE_P(AllInterfaces, SimpleModelEndToEndTest,
                          Combine(Values(IContextCreateMode::kInterface,
                                         IContextCreateMode::kGraphInterface),
