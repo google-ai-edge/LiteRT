@@ -1162,6 +1162,8 @@ Expected<int> ReplaceMagicNumbersIfAny(const LiteRtEnvironmentT& env,
 
   // The pass asks for the same pages of the model's buffer many times.
   ScopedModelBufferWrites buffer_writes;
+  // Marked before writing, since the pass can fail after a partial write.
+  model.MarkFlatbufferModified();
   LITERT_ASSIGN_OR_RETURN(
       int total_updated_tensors,
       UpdateMagicNumbersInModel(*magic_number_configs, model));
