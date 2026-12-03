@@ -18,7 +18,7 @@
 # tests and later integration tests build on these; nothing here ships in
 # production binaries.
 
-load("//litert/python:pytype.bzl", "pytype_strict_library")
+load("@rules_python//python:py_library.bzl", "py_library")
 load(
     "//litert/vendors/apple_coreai/build_defs:macos_py.bzl",
     pytype_strict_contrib_test = "coreai_pytype_strict_contrib_test",
@@ -37,9 +37,10 @@ _TEST_TARGET_COMPATIBLE_WITH = select({
     "//conditions:default": [],
 })
 
-pytype_strict_library(
+py_library(
     name = "tflite_model_builder",
     srcs = ["tflite_model_builder.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         "//litert/python/aot/vendors/apple_coreai/core:dtypes",
         "//litert/python/litert_model",
@@ -66,9 +67,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "op_test_harness",
     srcs = ["op_test_harness.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         "//litert/python/aot/vendors/apple_coreai/core:compiler",
         "//litert/python/aot/vendors/apple_coreai/core:composites",

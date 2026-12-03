@@ -16,9 +16,9 @@ load("@org_tensorflow//tensorflow:tensorflow.default.bzl", "pybind_extension")
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_python//python:py_library.bzl", "py_library")
+load("@rules_python//python:py_test.bzl", "py_test")
 load("//litert/build_common:litert_build_defs.bzl", "if_google")
 load("//litert/build_common:symlink_files.bzl", "symlink_inputs")
-load("//litert/python:pytype.bzl", "pytype_strict_contrib_test")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["//third_party/odml:license"],
@@ -216,10 +216,11 @@ pybind_extension(
     ),
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "converter_api_ext_test",
     srcs = ["converter_api_ext_test.py"],
     tags = ["no_oss"],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":converter_api_ext",
         "//third_party/py/mlir:ir",

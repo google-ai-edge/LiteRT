@@ -17,7 +17,7 @@
 # (de)quantization and fp16 casts (precision pass), NCHW spatial operators
 # with explicit transposes (layout pass).
 
-load("//litert/python:pytype.bzl", "pytype_strict_library")
+load("@rules_python//python:py_library.bzl", "py_library")
 load(
     "//litert/vendors/apple_coreai/build_defs:macos_py.bzl",
     pytype_strict_contrib_test = "coreai_pytype_strict_contrib_test",
@@ -35,9 +35,10 @@ _TEST_TARGET_COMPATIBLE_WITH = select({
     "//conditions:default": [],
 })
 
-pytype_strict_library(
+py_library(
     name = "ir_utils",
     srcs = ["ir_utils.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         "//litert/python/aot/vendors/apple_coreai/core:dtypes",
         "//litert/python/litert_model",
@@ -58,9 +59,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "composites",
     srcs = ["composites.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":ir_utils",
         "//litert/python/aot/vendors/apple_coreai/core:lowering",
@@ -90,9 +92,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "patterns",
     srcs = ["patterns.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":ir_utils",
         "//litert/python/aot/vendors/apple_coreai/core:dtypes",
@@ -132,9 +135,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "axis_remap",
     srcs = ["axis_remap.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":ir_utils",
         "//litert/python/aot/vendors/apple_coreai/core:layout",
@@ -161,9 +165,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "precision",
     srcs = ["precision.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":ir_utils",
         "//litert/python/aot/vendors/apple_coreai/core:fused_activation",
@@ -192,9 +197,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "layout",
     srcs = ["layout.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":axis_remap",
         ":ir_utils",
@@ -226,9 +232,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "defaults",
     srcs = ["defaults.py"],
+    # copybara:uncomment type_checking = True,
     visibility = [
         "//litert:litert_python_internal_users",
         "//litert/vendors/apple_coreai/tools:__pkg__",
@@ -263,10 +270,11 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "test_util",
     testonly = True,
     srcs = ["test_util.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         "//litert/python/aot/vendors/apple_coreai/core:registry",
         "//litert/python/litert_model",

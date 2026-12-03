@@ -12,10 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load(
-    "//litert/python:pytype.bzl",
-    "pytype_strict_library",
-)
+load("@rules_python//python:py_library.bzl", "py_library")
 load(
     "//litert/vendors/apple_coreai/build_defs:macos_py.bzl",
     pytype_strict_binary = "coreai_pytype_strict_binary",
@@ -32,9 +29,10 @@ _NON_WINDOWS = select({
     "//conditions:default": [],
 })
 
-pytype_strict_library(
+py_library(
     name = "aot_compile",
     srcs = ["aot_compile.py"],
+    # copybara:uncomment type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
         ":prepare_for_npu",
@@ -46,10 +44,11 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "aot_compile_main_lib",
     srcs = ["aot_compile_main.py"],
     target_compatible_with = _NON_WINDOWS,
+    # copybara:uncomment type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
         ":aot_compile",
@@ -137,9 +136,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "prepare_for_npu",
     srcs = ["prepare_for_npu.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         "//litert/python/aot/core:aot_types",
         "//litert/python/aot/core:common",

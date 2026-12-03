@@ -13,7 +13,6 @@
 # limitations under the License.
 
 load("@rules_python//python:py_library.bzl", "py_library")
-load("//litert/python:pytype.bzl", "pytype_strict_library")
 load(
     "//litert/vendors/apple_coreai/build_defs:macos_py.bzl",
     "coreai_py_binary",
@@ -33,9 +32,10 @@ _TEST_TARGET_COMPATIBLE_WITH = select({
     "//conditions:default": [],
 })
 
-pytype_strict_library(
+py_library(
     name = "target",
     srcs = ["target.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         "//litert/python/aot/core:aot_types",
     ],
@@ -51,9 +51,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "apple_coreai_backend",
     srcs = ["apple_coreai_backend.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":target",
         "//litert/python/aot/core:aot_types",
@@ -161,7 +162,7 @@ pytype_strict_contrib_test(
 py_library(
     name = "specialize_tflite_lib",
     srcs = ["specialize_tflite.py"],
-    # copybara:uncomment type_checking = True,
+    # copybara:uncomment # copybara:uncomment type_checking = True,
     deps = [
         "//litert/python/aot/vendors/apple_coreai/core:compiler",
         "//litert/python/aot/vendors/apple_coreai/core:options",
@@ -178,7 +179,7 @@ coreai_py_binary(
     srcs = ["specialize_tflite.py"],
     main = "specialize_tflite.py",
     target_compatible_with = _TEST_TARGET_COMPATIBLE_WITH,
-    # copybara:uncomment type_checking = True,
+    # copybara:uncomment # copybara:uncomment type_checking = True,
     visibility = ["//litert:litert_internal_users"],
     deps = [":specialize_tflite_lib"],
 )
@@ -188,7 +189,7 @@ coreai_py_test(
     srcs = ["specialize_tflite_test.py"],
     data = ["//litert/test:tflite_test_data"],
     target_compatible_with = _TEST_TARGET_COMPATIBLE_WITH,
-    # copybara:uncomment type_checking = True,
+    # copybara:uncomment # copybara:uncomment type_checking = True,
     deps = [
         ":specialize_tflite_lib",
         "//litert/python/aot/core:test_common",

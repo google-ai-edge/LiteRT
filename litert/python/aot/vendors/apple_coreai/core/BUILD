@@ -17,7 +17,7 @@
 # helpers and the lowering of LiteRT IR subgraphs to CoreAI graphs. Operator
 # translators live in the `ops` subpackage, IR passes in `transforms`.
 
-load("//litert/python:pytype.bzl", "pytype_strict_library")
+load("@rules_python//python:py_library.bzl", "py_library")
 load(
     "//litert/vendors/apple_coreai/build_defs:macos_py.bzl",
     pytype_strict_contrib_test = "coreai_pytype_strict_contrib_test",
@@ -35,9 +35,10 @@ _TEST_TARGET_COMPATIBLE_WITH = select({
     "//conditions:default": [],
 })
 
-pytype_strict_library(
+py_library(
     name = "coreai_adapter",
     srcs = ["coreai_adapter.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         "//third_party/py/coreai",
         "//third_party/py/numpy",
@@ -55,9 +56,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "layout",
     srcs = ["layout.py"],
+    # copybara:uncomment type_checking = True,
 )
 
 pytype_strict_contrib_test(
@@ -70,9 +72,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "options",
     srcs = ["options.py"],
+    # copybara:uncomment type_checking = True,
     visibility = [
         "//litert:litert_python_internal_users",
         "//litert/vendors/apple_coreai/tools:__pkg__",
@@ -95,9 +98,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "dtypes",
     srcs = ["dtypes.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":coreai_adapter",
         "//litert/python/litert_model",
@@ -119,9 +123,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "quantization",
     srcs = ["quantization.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":coreai_adapter",
         ":dtypes",
@@ -146,9 +151,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "registry",
     srcs = ["registry.py"],
+    # copybara:uncomment type_checking = True,
     visibility = [
         "//litert:litert_python_internal_users",
         "//litert/vendors/apple_coreai/tools:__pkg__",
@@ -172,9 +178,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "composites",
     srcs = ["composites.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":coreai_adapter",
         "//third_party/py/numpy",
@@ -194,9 +201,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "fused_activation",
     srcs = ["fused_activation.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":coreai_adapter",
         ":dtypes",
@@ -220,9 +228,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "lowering",
     srcs = ["lowering.py"],
+    # copybara:uncomment type_checking = True,
     visibility = [
         "//litert:litert_python_internal_users",
         "//litert/vendors/apple_coreai/tools:__pkg__",
@@ -258,9 +267,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "pipeline",
     srcs = ["pipeline.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":options",
         ":registry",
@@ -281,9 +291,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "compiler",
     srcs = ["compiler.py"],
+    # copybara:uncomment type_checking = True,
     visibility = [
         "//litert:litert_python_internal_users",
         "//litert/vendors/apple_coreai/tools:__pkg__",

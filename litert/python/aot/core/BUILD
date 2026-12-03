@@ -13,7 +13,8 @@
 # limitations under the License.
 
 load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
-load("//litert/python:pytype.bzl", "pytype_strict_contrib_test", "pytype_strict_library")
+load("@rules_python//python:py_library.bzl", "py_library")
+load("@rules_python//python:py_test.bzl", "py_test")
 load("//litert/python/aot/core:build_defs.bzl", "tflxx_deps_if_enabled")
 
 package(
@@ -31,32 +32,35 @@ config_setting(
     flag_values = {":enable_tflxx": "True"},
 )
 
-pytype_strict_library(
+py_library(
     name = "test_common",
     srcs = ["test_common.py"],
     data = [
         "//litert/test:testdata/add_simple.tflite",
         "//litert/test:testdata/mul_simple.tflite",
     ],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":common",
         "@absl_py//absl/testing:absltest",
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "common",
     srcs = ["common.py"],
+    # copybara:uncomment type_checking = True,
     visibility = ["//visibility:public"],
 )
 
-pytype_strict_library(
+py_library(
     name = "aot_types",
     srcs = ["aot_types.py"],
+    # copybara:uncomment type_checking = True,
     visibility = ["//visibility:public"],
 )
 
-pytype_strict_library(
+py_library(
     name = "apply_plugin",
     srcs = ["apply_plugin.py"],
     data = select({
@@ -65,6 +69,7 @@ pytype_strict_library(
         ],
         "//conditions:default": [],
     }),
+    # copybara:uncomment type_checking = True,
     deps = [
         ":aot_types",
         ":common",
@@ -72,7 +77,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "apply_plugin_test",
     srcs = ["apply_plugin_test.py"],
     # San builds result in too large of a build (vendor data deps). Remove once build size is trimmed down.
@@ -84,6 +89,7 @@ pytype_strict_contrib_test(
         "//litert:windows": ["@platforms//:incompatible"],
         "//conditions:default": [],
     }),
+    # copybara:uncomment type_checking = True,
     deps = [
         ":aot_types",
         ":apply_plugin",
@@ -92,7 +98,7 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "common_test",
     srcs = ["common_test.py"],
     data = [
@@ -102,15 +108,17 @@ pytype_strict_contrib_test(
         "//litert:windows": ["@platforms//:incompatible"],
         "//conditions:default": [],
     }),
+    # copybara:uncomment type_checking = True,
     deps = [
         ":common",
         "@absl_py//absl/testing:absltest",
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "mlir_transforms",
     srcs = ["mlir_transforms.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":aot_types",
         ":components",
@@ -118,28 +126,31 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "components",
     srcs = ["components.py"],
+    # copybara:uncomment type_checking = True,
     visibility = ["//visibility:public"],
     deps = [":aot_types"],
 )
 
-pytype_strict_library(
+py_library(
     name = "tflxx_util",
     srcs = ["tflxx_util.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":aot_types",
     ] + tflxx_deps_if_enabled(),
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "mlir_transforms_test",
     srcs = ["mlir_transforms_test.py"],
     target_compatible_with = select({
         "//litert:windows": ["@platforms//:incompatible"],
         "//conditions:default": [],
     }),
+    # copybara:uncomment type_checking = True,
     deps = [
         ":aot_types",
         ":common",

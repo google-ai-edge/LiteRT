@@ -12,20 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("//litert/python:pytype.bzl", "pytype_strict_contrib_test", "pytype_strict_library")
+load("@rules_python//python:py_library.bzl", "py_library")
+load("@rules_python//python:py_test.bzl", "py_test")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["@org_tensorflow//tensorflow:license"],
     default_visibility = ["//litert:litert_python_internal_users"],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "import_vendor_test",
     srcs = ["import_vendor_test.py"],
     target_compatible_with = select({
         "//litert:windows": ["@platforms//:incompatible"],
         "//conditions:default": [],
     }),
+    # copybara:uncomment type_checking = True,
     deps = [
         ":import_vendor",
         "//litert/python/aot/core:aot_types",
@@ -34,9 +36,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "import_vendor",
     srcs = ["import_vendor.py"],
+    # copybara:uncomment type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
         ":fallback_backend",
@@ -44,9 +47,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "vendors",
     srcs = ["__init__.py"],
+    # copybara:uncomment type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
         "//litert/python/aot/vendors/example:example_backend",  # buildcleaner: keep
@@ -58,9 +62,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "fallback_backend",
     srcs = ["fallback_backend.py"],
+    # copybara:uncomment type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
         "//litert/python/aot/core:aot_types",

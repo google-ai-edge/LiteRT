@@ -12,16 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("//litert/python:pytype.bzl", "pytype_strict_contrib_test", "pytype_strict_library")
+load("@rules_python//python:py_library.bzl", "py_library")
+load("@rules_python//python:py_test.bzl", "py_test")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["@org_tensorflow//tensorflow:license"],
     default_visibility = ["//visibility:public"],
 )
 
-pytype_strict_library(
+py_library(
     name = "qualcomm_backend",
     srcs = ["qualcomm_backend.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":target",
         "//litert/python/aot/core:aot_types",
@@ -31,19 +33,21 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "target",
     srcs = ["target.py"],
+    # copybara:uncomment type_checking = True,
     deps = ["//litert/python/aot/core:aot_types"],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "qualcomm_backend_test",
     srcs = ["qualcomm_backend_test.py"],
     target_compatible_with = select({
         "//litert:windows": ["@platforms//:incompatible"],
         "//conditions:default": [],
     }),
+    # copybara:uncomment type_checking = True,
     deps = [
         ":qualcomm_backend",
         ":target",

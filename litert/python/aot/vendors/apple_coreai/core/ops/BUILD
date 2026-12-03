@@ -17,7 +17,7 @@
 # from TFLite operator name to `registry.OpRegistration`. Translators lower
 # "CoreAI-lowering-ready" LiteRT IR 1:1 (see `core/lowering.py`).
 
-load("//litert/python:pytype.bzl", "pytype_strict_library")
+load("@rules_python//python:py_library.bzl", "py_library")
 load(
     "//litert/vendors/apple_coreai/build_defs:macos_py.bzl",
     pytype_strict_contrib_test = "coreai_pytype_strict_contrib_test",
@@ -51,9 +51,10 @@ _TEST_DEPS = [
     "//tflite/python:schema_py",
 ]
 
-pytype_strict_library(
+py_library(
     name = "common",
     srcs = ["common.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         _CORE + ":coreai_adapter",
         _CORE + ":dtypes",
@@ -77,9 +78,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "elementwise",
     srcs = ["elementwise.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":common",
         _CORE + ":coreai_adapter",
@@ -105,9 +107,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "shape",
     srcs = ["shape.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":common",
         _CORE + ":coreai_adapter",
@@ -136,9 +139,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "reduce",
     srcs = ["reduce.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":common",
         _CORE + ":coreai_adapter",
@@ -162,9 +166,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "quant",
     srcs = ["quant.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":common",
         _CORE + ":coreai_adapter",
@@ -189,9 +194,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "spatial",
     srcs = ["spatial.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":common",
         _CORE + ":coreai_adapter",
@@ -202,9 +208,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "linalg",
     srcs = ["linalg.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":common",
         _CORE + ":coreai_adapter",
@@ -227,9 +234,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "conv",
     srcs = ["conv.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":common",
         ":spatial",
@@ -252,9 +260,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "pool_resize",
     srcs = ["pool_resize.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":common",
         ":spatial",
@@ -280,10 +289,11 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "test_util",
     testonly = True,
     srcs = ["test_util.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":all_ops",
         _CORE + "/transforms:defaults",
@@ -293,9 +303,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "space_depth",
     srcs = ["space_depth.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":common",
         ":spatial",
@@ -318,9 +329,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "composite",
     srcs = ["composite.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":common",
         _CORE + ":coreai_adapter",
@@ -345,9 +357,10 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "all_ops",
     srcs = ["all_ops.py"],
+    # copybara:uncomment type_checking = True,
     visibility = [
         "//litert:litert_python_internal_users",
         "//litert/vendors/apple_coreai/tools:__pkg__",

@@ -114,14 +114,14 @@ coreai_pytype_strict_binary(
 py_library(
     name = "aimodel_device_compiler",
     srcs = ["aimodel_device_compiler.py"],
-    # copybara:uncomment type_checking = True,
+    # copybara:uncomment # copybara:uncomment type_checking = True,
 )
 
 py_library(
     name = "fake_coreai_build",
     testonly = True,
     srcs = ["fake_coreai_build.py"],
-    # copybara:uncomment type_checking = True,
+    # copybara:uncomment # copybara:uncomment type_checking = True,
     visibility = ["//litert:litert_python_internal_users"],
     deps = [":aimodel_device_compiler"],
 )
@@ -130,7 +130,7 @@ coreai_py_test(
     name = "aimodel_device_compiler_test",
     srcs = ["aimodel_device_compiler_test.py"],
     target_compatible_with = _POSIX_ONLY,
-    # copybara:uncomment type_checking = True,
+    # copybara:uncomment # copybara:uncomment type_checking = True,
     deps = [
         ":aimodel_device_compiler",
         ":fake_coreai_build",

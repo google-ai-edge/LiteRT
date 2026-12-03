@@ -1,5 +1,3 @@
-load("@rules_python//python:py_test.bzl", "py_test")
-
 # Copyright 2025 Google LLC.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,16 +11,18 @@ load("@rules_python//python:py_test.bzl", "py_test")
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-load("//litert/python:pytype.bzl", "pytype_strict_library")
+load("@rules_python//python:py_library.bzl", "py_library")
+load("@rules_python//python:py_test.bzl", "py_test")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["@org_tensorflow//tensorflow:license"],
     default_visibility = ["//visibility:public"],
 )
 
-pytype_strict_library(
+py_library(
     name = "flatbuffer_utils",
     srcs = ["flatbuffer_utils.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":mmap_utils",
         # Dependency placeholder: gfile,
@@ -44,9 +44,10 @@ py_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "mmap_utils",
     srcs = ["mmap_utils.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         # Dependency placeholder: gfile,
     ],
@@ -66,10 +67,11 @@ py_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "benchmark_litert_model",
     srcs = ["benchmark_litert_model.py"],
     imports = ["."],
+    # copybara:uncomment type_checking = True,
     deps = [
         # Dependency placeholder: gfile,
         "@ml_dtypes_py//ml_dtypes",
