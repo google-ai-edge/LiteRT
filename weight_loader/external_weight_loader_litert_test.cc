@@ -34,10 +34,16 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+#if defined(__linux__)
+#include <algorithm>
+#endif  // defined(__linux__)
 
 #include <gtest/gtest.h>
 #include "absl/cleanup/cleanup.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#if defined(__linux__)
+#include "absl/strings/numbers.h"  // from @com_google_absl
+#endif  // defined(__linux__)
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "flatbuffers/buffer.h"  // from @flatbuffers
@@ -582,9 +588,196 @@ void* GetHostBufferAddress(const WeightAccess* access) {
   return host_mem_addr;
 }
 
+uint64_t GetPosixPageSize() {
+  const int64_t page_size = sysconf(_SC_PAGESIZE);
+  EXPECT_GT(page_size, 0);
+  return page_size > 0 ? static_cast<uint64_t>(page_size) : 0;
+}
+
+std::unique_ptr<ScopedWeightSource> CreateScopedWeightSource(
+    absl::string_view filename, absl::string_view group_name,
+    std::string_view payload, uint64_t section_offset,
+    uint64_t section_length) {
+  auto file = ScopedFile::Open(WriteWeightsFile(filename, payload));
+  EXPECT_TRUE(file.ok());
+  if (!file.ok()) {
+    return nullptr;
+  }
+  ScopedWeightSource::SectionMap sections;
+  sections.emplace(
+      std::string(group_name),
+      ScopedWeightSection{.offset = section_offset, .length = section_length});
+  return std::make_unique<ScopedWeightSource>(std::move(*file),
+                                              std::move(sections));
+}
+
+#if defined(__linux__)
+std::optional<std::pair<uintptr_t, uintptr_t>> FindVmaRange(const void* addr) {
+  const uintptr_t target = reinterpret_cast<uintptr_t>(addr);
+  std::ifstream maps("/proc/self/maps");
+  std::string line;
+  while (std::getline(maps, line)) {
+    const absl::string_view view(line);
+    const size_t dash = view.find('-');
+    const size_t space = view.find(' ');
+    if (dash == absl::string_view::npos || space == absl::string_view::npos ||
+        dash >= space) {
+      continue;
+    }
+    uintptr_t start = 0;
+    uintptr_t end = 0;
+    if (!absl::SimpleHexAtoi(view.substr(0, dash), &start) ||
+        !absl::SimpleHexAtoi(view.substr(dash + 1, space - dash - 1), &end)) {
+      continue;
+    }
+    if (target >= start && target < end) {
+      return std::pair<uintptr_t, uintptr_t>{start, end};
+    }
+  }
+  return std::nullopt;
+}
+
+void ExpectDistinctPerTensorVmas(WeightLoader& loader, uint64_t max_vma_size) {
+  const void* ptr_0 =
+      GetHostBufferAddress(loader.GetExternalWeightByBuffer(kExternalBufferId));
+  const void* ptr_1 = GetHostBufferAddress(
+      loader.GetExternalWeightByBuffer(kDuplicateExternalBufferId));
+  ASSERT_NE(ptr_0, nullptr);
+  ASSERT_NE(ptr_1, nullptr);
+
+  const auto vma_0 = FindVmaRange(ptr_0);
+  const auto vma_1 = FindVmaRange(ptr_1);
+  ASSERT_TRUE(vma_0.has_value());
+  ASSERT_TRUE(vma_1.has_value());
+  // Linux/Android must map each external tensor into its own VMA rather than
+  // one monolithic per-group VMA (b/591079533).
+  EXPECT_NE(*vma_0, *vma_1);
+  EXPECT_LT(vma_0->second - vma_0->first, max_vma_size);
+  EXPECT_LT(vma_1->second - vma_1->first, max_vma_size);
+}
+
+TEST(ExternalWeightLoaderTest,
+     DefaultScopedLoaderUsesPerTensorMappingsOnLinux) {
+  const uint64_t page_size = GetPosixPageSize();
+  ASSERT_GT(page_size, 0);
+  // Leave a multi-page gap between slices so the kernel never coalesces two
+  // separate per-tensor mappings across 4 KB, 16 KB, or 64 KB page kernels.
+  const uint64_t section_offset = page_size + 128;
+  const uint64_t second_offset = std::max<uint64_t>(65536, 4 * page_size);
+  constexpr absl::string_view kGroupName = "per_tensor_linux_scoped_group";
+  std::string payload(
+      static_cast<size_t>(section_offset + second_offset + page_size), 'x');
+  payload.replace(section_offset, 8, "first123");
+  payload.replace(section_offset + second_offset, 8, "second12");
+
+  ModelBuffer model =
+      BuildModelWithDuplicateExternalBuffers(kGroupName, second_offset);
+  auto source =
+      CreateScopedWeightSource("per_tensor_linux_scoped.bin", kGroupName,
+                               payload, section_offset, second_offset + 8);
+  ASSERT_NE(source, nullptr);
+  auto loader = CreateLiteRtWeightLoader(LrtGetRuntimeContext(), model.model(),
+                                         std::nullopt, std::move(source));
+  ASSERT_NE(loader, nullptr);
+
+  WeightAccessRequest request;
+  request.cpu = true;
+  ASSERT_EQ(loader->PrepareAccess(request, /*env=*/nullptr), kLiteRtStatusOk);
+
+  ExpectHostBufferEquals(
+      loader->GetExternalWeightByBuffer(kExternalBufferId),
+      absl::MakeConstSpan(reinterpret_cast<const uint8_t*>("first123"), 8));
+  ExpectHostBufferEquals(
+      loader->GetExternalWeightByBuffer(kDuplicateExternalBufferId),
+      absl::MakeConstSpan(reinterpret_cast<const uint8_t*>("second12"), 8));
+  ExpectDistinctPerTensorVmas(*loader, second_offset);
+
+  const void* ptr_1 = GetHostBufferAddress(
+      loader->GetExternalWeightByBuffer(kDuplicateExternalBufferId));
+  const auto vma_1 = FindVmaRange(ptr_1);
+  ASSERT_TRUE(vma_1.has_value());
+
+  // Releasing one slice keeps sibling VMAs intact and allows reloading.
+  ASSERT_EQ(loader->ReleaseExternalWeightByBuffer(kExternalBufferId),
+            kLiteRtStatusOk);
+  EXPECT_EQ(FindVmaRange(ptr_1), vma_1);
+  ExpectHostBufferEquals(
+      loader->GetExternalWeightByBuffer(kDuplicateExternalBufferId),
+      absl::MakeConstSpan(reinterpret_cast<const uint8_t*>("second12"), 8));
+  ASSERT_EQ(loader->PrepareAccessForBuffer(kExternalBufferId, request,
+                                           /*env=*/nullptr),
+            kLiteRtStatusOk);
+  ExpectHostBufferEquals(
+      loader->GetExternalWeightByBuffer(kExternalBufferId),
+      absl::MakeConstSpan(reinterpret_cast<const uint8_t*>("first123"), 8));
+}
+
+TEST(ExternalWeightLoaderTest,
+     DefaultFilePathLoaderUsesPerTensorMappingsOnLinux) {
+  const uint64_t page_size = GetPosixPageSize();
+  ASSERT_GT(page_size, 0);
+  const uint64_t second_offset = std::max<uint64_t>(65536, 4 * page_size);
+  constexpr absl::string_view kGroupName = "per_tensor_linux_file_group.bin";
+  std::string payload(static_cast<size_t>(second_offset + page_size), 'z');
+  payload.replace(0, 8, "alpha123");
+  payload.replace(second_offset, 8, "beta5678");
+  WriteWeightsFile(kGroupName, payload);
+
+  ModelBuffer model =
+      BuildModelWithDuplicateExternalBuffers(kGroupName, second_offset);
+  auto loader = CreateLiteRtWeightLoader(
+      LrtGetRuntimeContext(), model.model(),
+      /*model_directory=*/std::string(::testing::TempDir()),
+      /*scoped_weight_source=*/nullptr);
+  ASSERT_NE(loader, nullptr);
+
+  WeightAccessRequest request;
+  request.cpu = true;
+  ASSERT_EQ(loader->PrepareAccess(request, /*env=*/nullptr), kLiteRtStatusOk);
+  ExpectDistinctPerTensorVmas(*loader, second_offset);
+}
+#endif  // defined(__linux__)
+
+#if defined(__APPLE__)
+TEST(ExternalWeightLoaderTest,
+     DefaultScopedLoaderSharesContiguousMappingOnApple) {
+  if constexpr (sizeof(void*) < 8) {
+    GTEST_SKIP() << "Shared group mapping is only enabled on 64-bit Apple";
+  }
+  constexpr uint64_t kSectionOffset = 65536 + 128;
+  constexpr uint64_t kSecondOffset = 65536;
+  constexpr absl::string_view kGroupName = "default_apple_shared_group";
+  std::string payload(3 * 65536, 'x');
+  payload.replace(kSectionOffset, 8, "first123");
+  payload.replace(kSectionOffset + kSecondOffset, 8, "second12");
+
+  ModelBuffer model =
+      BuildModelWithDuplicateExternalBuffers(kGroupName, kSecondOffset);
+  auto source =
+      CreateScopedWeightSource("default_apple_shared_group.bin", kGroupName,
+                               payload, kSectionOffset, kSecondOffset + 8);
+  ASSERT_NE(source, nullptr);
+  auto loader = CreateLiteRtWeightLoader(LrtGetRuntimeContext(), model.model(),
+                                         std::nullopt, std::move(source));
+  ASSERT_NE(loader, nullptr);
+
+  WeightAccessRequest request;
+  request.cpu = true;
+  ASSERT_EQ(loader->PrepareAccess(request, /*env=*/nullptr), kLiteRtStatusOk);
+
+  const auto* ptr_0 = static_cast<const char*>(GetHostBufferAddress(
+      loader->GetExternalWeightByBuffer(kExternalBufferId)));
+  const auto* ptr_1 = static_cast<const char*>(GetHostBufferAddress(
+      loader->GetExternalWeightByBuffer(kDuplicateExternalBufferId)));
+  ASSERT_NE(ptr_0, nullptr);
+  ASSERT_NE(ptr_1, nullptr);
+  EXPECT_EQ(ptr_1 - ptr_0, static_cast<ptrdiff_t>(kSecondOffset));
+}
+#endif  // defined(__APPLE__)
+
 TEST(ExternalWeightLoaderTest, ScopedSlicesShareContiguousMappingOnPosix) {
   if constexpr (sizeof(void*) < 8) {
-    GTEST_SKIP() << "Shared group mapping is only enabled on 64-bit POSIX";
+    GTEST_SKIP() << "Shared group mapping is only supported on 64-bit POSIX";
   }
   constexpr uint64_t kSectionOffset = 65536 + 128;
   constexpr uint64_t kSecondOffset = 65536;
@@ -595,17 +788,13 @@ TEST(ExternalWeightLoaderTest, ScopedSlicesShareContiguousMappingOnPosix) {
 
   ModelBuffer model =
       BuildModelWithDuplicateExternalBuffers(kGroupName, kSecondOffset);
-  auto file =
-      ScopedFile::Open(WriteWeightsFile("whole_mapping_posix.bin", payload));
-  ASSERT_TRUE(file.ok());
-  ScopedWeightSource::SectionMap sections;
-  sections.emplace(std::string(kGroupName),
-                   ScopedWeightSection{.offset = kSectionOffset,
-                                       .length = kSecondOffset + 8});
-  auto source = std::make_unique<ScopedWeightSource>(std::move(*file),
-                                                     std::move(sections));
-  auto loader = CreateLiteRtWeightLoader(LrtGetRuntimeContext(), model.model(),
-                                         std::nullopt, std::move(source));
+  auto source =
+      CreateScopedWeightSource("whole_mapping_posix.bin", kGroupName, payload,
+                               kSectionOffset, kSecondOffset + 8);
+  ASSERT_NE(source, nullptr);
+  auto loader = CreateLiteRtWeightLoaderForTesting(
+      LrtGetRuntimeContext(), model.model(), std::nullopt, std::move(source),
+      /*use_shared_group_mmap=*/true);
   ASSERT_NE(loader, nullptr);
 
   WeightAccessRequest request;
@@ -663,7 +852,7 @@ TEST(ExternalWeightLoaderTest, ScopedSlicesShareContiguousMappingOnPosix) {
 
 TEST(ExternalWeightLoaderTest, FilePathSlicesShareContiguousMappingOnPosix) {
   if constexpr (sizeof(void*) < 8) {
-    GTEST_SKIP() << "Shared group mapping is only enabled on 64-bit POSIX";
+    GTEST_SKIP() << "Shared group mapping is only supported on 64-bit POSIX";
   }
   constexpr uint64_t kSecondOffset = 65536;
   constexpr absl::string_view kGroupName = "shared_file_group.bin";
@@ -674,10 +863,10 @@ TEST(ExternalWeightLoaderTest, FilePathSlicesShareContiguousMappingOnPosix) {
 
   ModelBuffer model =
       BuildModelWithDuplicateExternalBuffers(kGroupName, kSecondOffset);
-  auto loader = CreateLiteRtWeightLoader(
+  auto loader = CreateLiteRtWeightLoaderForTesting(
       LrtGetRuntimeContext(), model.model(),
       /*model_directory=*/std::string(::testing::TempDir()),
-      /*scoped_weight_source=*/nullptr);
+      /*scoped_weight_source=*/nullptr, /*use_shared_group_mmap=*/true);
   ASSERT_NE(loader, nullptr);
 
   WeightAccessRequest request;
@@ -701,14 +890,20 @@ TEST(ExternalWeightLoaderTest, FilePathSlicesShareContiguousMappingOnPosix) {
       absl::MakeConstSpan(reinterpret_cast<const uint8_t*>("beta5678"), 8));
 }
 
-TEST(ExternalWeightLoaderTest,
-     DiscardsMultiPageSharedSliceWithoutAffectingNeighbor) {
-  const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+class ExternalWeightLoaderPosixMmapModeTest
+    : public ::testing::TestWithParam<bool> {
+ protected:
+  bool UseSharedGroupMmap() const { return GetParam(); }
+};
+
+TEST_P(ExternalWeightLoaderPosixMmapModeTest,
+       DiscardsMultiPageSliceWithoutAffectingNeighbor) {
+  const uint64_t page_size = GetPosixPageSize();
   ASSERT_GT(page_size, 0);
 
   // Place buffer 0 across multiple pages with an unaligned start and end so
   // inward page alignment covers its interior page(s) while buffer 1 shares
-  // its trailing boundary page.
+  // its trailing boundary page in shared-group mode.
   const uint64_t offset_0 = 64;
   const uint64_t length_0 = 3 * page_size;
   const uint64_t offset_1 = offset_0 + length_0;
@@ -723,19 +918,17 @@ TEST(ExternalWeightLoaderTest,
     payload[offset_1 + i] = static_cast<char>(0xA0 + (i & 0x1F));
   }
 
-  constexpr absl::string_view kGroupName = "discard_shared_group";
+  constexpr absl::string_view kGroupName = "discard_posix_group";
   ModelBuffer model = BuildModelWithTwoExternalBuffers(
       kGroupName, offset_0, length_0, offset_1, length_1);
-  auto file =
-      ScopedFile::Open(WriteWeightsFile("discard_shared_group.bin", payload));
-  ASSERT_TRUE(file.ok());
-  ScopedWeightSource::SectionMap sections;
-  sections.emplace(std::string(kGroupName),
-                   ScopedWeightSection{.offset = 0, .length = payload.size()});
-  auto source = std::make_unique<ScopedWeightSource>(std::move(*file),
-                                                     std::move(sections));
-  auto loader = CreateLiteRtWeightLoader(LrtGetRuntimeContext(), model.model(),
-                                         std::nullopt, std::move(source));
+  auto source = CreateScopedWeightSource(
+      UseSharedGroupMmap() ? "discard_shared_group.bin"
+                           : "discard_per_tensor.bin",
+      kGroupName, payload, /*section_offset=*/0, payload.size());
+  ASSERT_NE(source, nullptr);
+  auto loader = CreateLiteRtWeightLoaderForTesting(
+      LrtGetRuntimeContext(), model.model(), std::nullopt, std::move(source),
+      UseSharedGroupMmap());
   ASSERT_NE(loader, nullptr);
 
   WeightAccessRequest request;
@@ -753,37 +946,37 @@ TEST(ExternalWeightLoaderTest,
       expected_1);
 
 #if defined(__linux__)
-  if constexpr (sizeof(void*) >= 8) {
-    // On Linux, MADV_DONTNEED on a MAP_PRIVATE file mapping discards COW writes
-    // on advised pages and reverts them to file contents while leaving
-    // unadvised pages untouched. Dirty buffer 0's leading boundary page, an
-    // interior full page, and buffer 1's shared trailing boundary page to
-    // verify inward alignment advises only interior full pages.
-    auto* mut_0 = static_cast<uint8_t*>(GetHostBufferAddress(
-        loader->GetExternalWeightByBuffer(kExternalBufferId)));
-    auto* mut_1 = static_cast<uint8_t*>(GetHostBufferAddress(
-        loader->GetExternalWeightByBuffer(kDuplicateExternalBufferId)));
-    ASSERT_NE(mut_0, nullptr);
-    ASSERT_NE(mut_1, nullptr);
-    const uint8_t orig_leading = mut_0[0];
-    const uint8_t orig_interior = mut_0[page_size];
-    const uint8_t orig_neighbor = mut_1[0];
-    mut_0[0] ^= 0xFF;
-    mut_0[page_size] ^= 0xFF;
-    mut_1[0] ^= 0xFF;
+  // On Linux, MADV_DONTNEED on a MAP_PRIVATE file mapping discards COW writes
+  // on advised pages and reverts them to file contents while leaving
+  // unadvised pages untouched. Dirty buffer 0's leading boundary page, an
+  // interior full page, and buffer 1's trailing boundary page.
+  auto* mut_0 = static_cast<uint8_t*>(GetHostBufferAddress(
+      loader->GetExternalWeightByBuffer(kExternalBufferId)));
+  auto* mut_1 = static_cast<uint8_t*>(GetHostBufferAddress(
+      loader->GetExternalWeightByBuffer(kDuplicateExternalBufferId)));
+  ASSERT_NE(mut_0, nullptr);
+  ASSERT_NE(mut_1, nullptr);
+  const uint8_t orig_leading = mut_0[0];
+  const uint8_t orig_interior = mut_0[page_size];
+  const uint8_t orig_neighbor = mut_1[0];
+  mut_0[0] ^= 0xFF;
+  mut_0[page_size] ^= 0xFF;
+  mut_1[0] ^= 0xFF;
 
-    ASSERT_EQ(loader->DiscardExternalWeightByBuffer(kExternalBufferId),
-              kLiteRtStatusOk);
-    EXPECT_EQ(mut_0[page_size], orig_interior);
+  ASSERT_EQ(loader->DiscardExternalWeightByBuffer(kExternalBufferId),
+            kLiteRtStatusOk);
+  EXPECT_EQ(mut_0[page_size], orig_interior);
+  EXPECT_EQ(mut_1[0], static_cast<uint8_t>(orig_neighbor ^ 0xFF));
+  const bool uses_shared_group = UseSharedGroupMmap() && (sizeof(void*) >= 8);
+  if (uses_shared_group) {
+    // Shared-group discard aligns inward, leaving boundary pages untouched.
     EXPECT_EQ(mut_0[0], static_cast<uint8_t>(orig_leading ^ 0xFF));
-    EXPECT_EQ(mut_1[0], static_cast<uint8_t>(orig_neighbor ^ 0xFF));
-
     mut_0[0] = orig_leading;
-    mut_1[0] = orig_neighbor;
   } else {
-    ASSERT_EQ(loader->DiscardExternalWeightByBuffer(kExternalBufferId),
-              kLiteRtStatusOk);
+    // Per-tensor discard advises the tensor's own entire VMA.
+    EXPECT_EQ(mut_0[0], orig_leading);
   }
+  mut_1[0] = orig_neighbor;
 #else
   ASSERT_EQ(loader->DiscardExternalWeightByBuffer(kExternalBufferId),
             kLiteRtStatusOk);
@@ -799,42 +992,97 @@ TEST(ExternalWeightLoaderTest,
       expected_1);
 }
 
-TEST(ExternalWeightLoaderTest, RejectsScopedSectionPastPosixFileEnd) {
+TEST_P(ExternalWeightLoaderPosixMmapModeTest,
+       RollsBackMappingWhenHostBufferCreationFails) {
+  if (UseSharedGroupMmap() && sizeof(void*) < 8) {
+    GTEST_SKIP() << "Shared group mapping is only supported on 64-bit POSIX";
+  }
+  constexpr absl::string_view kGroupName = "rollback_posix_group";
+  std::string payload(128, 'p');
+  payload.replace(0, 8, "good1234");
+  // Offset 8 violates LITERT_HOST_MEMORY_BUFFER_ALIGNMENT (64), causing
+  // create_tensor_buffer_from_host_memory() to fail after MapCpuSlice().
+  ModelBuffer model = BuildModelWithTwoExternalBuffers(
+      kGroupName, /*offset_0=*/0, /*length_0=*/8,
+      /*offset_1=*/8, /*length_1=*/8);
+  auto source = CreateScopedWeightSource(
+      UseSharedGroupMmap() ? "rollback_shared_group.bin"
+                           : "rollback_per_tensor.bin",
+      kGroupName, payload, /*section_offset=*/0, payload.size());
+  ASSERT_NE(source, nullptr);
+  auto loader = CreateLiteRtWeightLoaderForTesting(
+      LrtGetRuntimeContext(), model.model(), std::nullopt, std::move(source),
+      UseSharedGroupMmap());
+  ASSERT_NE(loader, nullptr);
+
+  WeightAccessRequest request;
+  request.cpu = true;
+  ASSERT_EQ(loader->PrepareAccessForBuffer(kExternalBufferId, request,
+                                           /*env=*/nullptr),
+            kLiteRtStatusOk);
+  auto* mut_0 = static_cast<uint8_t*>(GetHostBufferAddress(
+      loader->GetExternalWeightByBuffer(kExternalBufferId)));
+  ASSERT_NE(mut_0, nullptr);
+  mut_0[0] ^= 0xFF;
+
+  EXPECT_NE(loader->PrepareAccessForBuffer(kDuplicateExternalBufferId, request,
+                                           /*env=*/nullptr),
+            kLiteRtStatusOk);
+  EXPECT_EQ(loader->GetExternalWeightByBuffer(kDuplicateExternalBufferId),
+            nullptr);
+  // Rolling back buffer 1 must not discard or disturb buffer 0's live mapping.
+  EXPECT_EQ(mut_0[0], static_cast<uint8_t>('g' ^ 0xFF));
+
+  // Releasing buffer 0 must unmap its backing region (in shared mode,
+  // active_slices dropped to 0 rather than staying pinned at 1 by failed
+  // buffer 1). A fresh remap restores clean file bytes.
+  ASSERT_EQ(loader->ReleaseExternalWeightByBuffer(kExternalBufferId),
+            kLiteRtStatusOk);
+  ASSERT_EQ(loader->PrepareAccessForBuffer(kExternalBufferId, request,
+                                           /*env=*/nullptr),
+            kLiteRtStatusOk);
+  ExpectHostBufferEquals(
+      loader->GetExternalWeightByBuffer(kExternalBufferId),
+      absl::MakeConstSpan(reinterpret_cast<const uint8_t*>("good1234"), 8));
+}
+
+TEST_P(ExternalWeightLoaderPosixMmapModeTest,
+       RejectsScopedSectionPastPosixFileEnd) {
   constexpr absl::string_view kGroupName = "truncated_posix_group";
   ModelBuffer model = BuildModel(kGroupName);
-  auto file = ScopedFile::Open(
-      WriteWeightsFile("truncated_mapping_posix.bin", "12345678"));
-  ASSERT_TRUE(file.ok());
-  ScopedWeightSource::SectionMap sections;
-  sections.emplace(std::string(kGroupName),
-                   ScopedWeightSection{.offset = 65536, .length = 8});
-  auto source = std::make_unique<ScopedWeightSource>(std::move(*file),
-                                                     std::move(sections));
-  auto loader = CreateLiteRtWeightLoader(LrtGetRuntimeContext(), model.model(),
-                                         std::nullopt, std::move(source));
+  auto source = CreateScopedWeightSource(UseSharedGroupMmap()
+                                             ? "truncated_shared_group.bin"
+                                             : "truncated_per_tensor.bin",
+                                         kGroupName, "12345678",
+                                         /*section_offset=*/65536,
+                                         /*section_length=*/8);
+  ASSERT_NE(source, nullptr);
+  auto loader = CreateLiteRtWeightLoaderForTesting(
+      LrtGetRuntimeContext(), model.model(), std::nullopt, std::move(source),
+      UseSharedGroupMmap());
   WeightAccessRequest request;
   request.cpu = true;
   EXPECT_EQ(loader->PrepareAccess(request, /*env=*/nullptr),
             kLiteRtStatusErrorInvalidArgument);
 }
 
-TEST(ExternalWeightLoaderTest, RejectsSlicePastScopedSectionEndOnPosix) {
+TEST_P(ExternalWeightLoaderPosixMmapModeTest,
+       RejectsSlicePastScopedSectionEndOnPosix) {
   constexpr absl::string_view kGroupName = "slice_oob_posix_group";
   std::string payload(128, 'z');
   payload.replace(0, 8, "valid123");
   ModelBuffer model = BuildModelWithTwoExternalBuffers(
       kGroupName, /*offset_0=*/0, /*length_0=*/8,
       /*offset_1=*/64, /*length_1=*/8);
-  auto file =
-      ScopedFile::Open(WriteWeightsFile("slice_oob_posix.bin", payload));
-  ASSERT_TRUE(file.ok());
-  ScopedWeightSource::SectionMap sections;
-  sections.emplace(std::string(kGroupName),
-                   ScopedWeightSection{.offset = 0, .length = 64});
-  auto source = std::make_unique<ScopedWeightSource>(std::move(*file),
-                                                     std::move(sections));
-  auto loader = CreateLiteRtWeightLoader(LrtGetRuntimeContext(), model.model(),
-                                         std::nullopt, std::move(source));
+  auto source = CreateScopedWeightSource(
+      UseSharedGroupMmap() ? "slice_oob_shared_group.bin"
+                           : "slice_oob_per_tensor.bin",
+      kGroupName, payload, /*section_offset=*/0,
+      /*section_length=*/64);
+  ASSERT_NE(source, nullptr);
+  auto loader = CreateLiteRtWeightLoaderForTesting(
+      LrtGetRuntimeContext(), model.model(), std::nullopt, std::move(source),
+      UseSharedGroupMmap());
   ASSERT_NE(loader, nullptr);
 
   WeightAccessRequest request;
@@ -858,59 +1106,12 @@ TEST(ExternalWeightLoaderTest, RejectsSlicePastScopedSectionEndOnPosix) {
       absl::MakeConstSpan(reinterpret_cast<const uint8_t*>("valid123"), 8));
 }
 
-TEST(ExternalWeightLoaderTest,
-     RollsBackSharedGroupRefCountWhenHostBufferCreationFails) {
-  if constexpr (sizeof(void*) < 8) {
-    GTEST_SKIP() << "Shared group mapping is only enabled on 64-bit POSIX";
-  }
-  constexpr absl::string_view kGroupName = "rollback_posix_group";
-  std::string payload(128, 'p');
-  payload.replace(0, 8, "good1234");
-  // Offset 8 violates LITERT_HOST_MEMORY_BUFFER_ALIGNMENT (64), causing
-  // create_tensor_buffer_from_host_memory() to fail after MapCpuSlice().
-  ModelBuffer model = BuildModelWithTwoExternalBuffers(
-      kGroupName, /*offset_0=*/0, /*length_0=*/8,
-      /*offset_1=*/8, /*length_1=*/8);
-  auto file =
-      ScopedFile::Open(WriteWeightsFile("rollback_posix_group.bin", payload));
-  ASSERT_TRUE(file.ok());
-  ScopedWeightSource::SectionMap sections;
-  sections.emplace(std::string(kGroupName),
-                   ScopedWeightSection{.offset = 0, .length = payload.size()});
-  auto source = std::make_unique<ScopedWeightSource>(std::move(*file),
-                                                     std::move(sections));
-  auto loader = CreateLiteRtWeightLoader(LrtGetRuntimeContext(), model.model(),
-                                         std::nullopt, std::move(source));
-  ASSERT_NE(loader, nullptr);
-
-  WeightAccessRequest request;
-  request.cpu = true;
-  ASSERT_EQ(loader->PrepareAccessForBuffer(kExternalBufferId, request,
-                                           /*env=*/nullptr),
-            kLiteRtStatusOk);
-  auto* mut_0 = static_cast<uint8_t*>(GetHostBufferAddress(
-      loader->GetExternalWeightByBuffer(kExternalBufferId)));
-  ASSERT_NE(mut_0, nullptr);
-  mut_0[0] ^= 0xFF;
-
-  EXPECT_NE(loader->PrepareAccessForBuffer(kDuplicateExternalBufferId, request,
-                                           /*env=*/nullptr),
-            kLiteRtStatusOk);
-  EXPECT_EQ(loader->GetExternalWeightByBuffer(kDuplicateExternalBufferId),
-            nullptr);
-
-  // Releasing buffer 0 must unmap the shared group (active_slices dropped to
-  // 0, not pinned at 1 by the failed buffer 1). A fresh remap restores clean
-  // file bytes instead of keeping the COW write on the 8-byte slice.
-  ASSERT_EQ(loader->ReleaseExternalWeightByBuffer(kExternalBufferId),
-            kLiteRtStatusOk);
-  ASSERT_EQ(loader->PrepareAccessForBuffer(kExternalBufferId, request,
-                                           /*env=*/nullptr),
-            kLiteRtStatusOk);
-  ExpectHostBufferEquals(
-      loader->GetExternalWeightByBuffer(kExternalBufferId),
-      absl::MakeConstSpan(reinterpret_cast<const uint8_t*>("good1234"), 8));
-}
+INSTANTIATE_TEST_SUITE_P(MmapModes, ExternalWeightLoaderPosixMmapModeTest,
+                         ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "SharedGroupMmap"
+                                             : "PerTensorMmap";
+                         });
 #endif
 
 TEST(ExternalWeightLoaderTest, ReleasesAndReloadsSingleBufferAccess) {
@@ -1089,7 +1290,6 @@ TEST(ExternalWeightLoaderTest, LoadsWeightsFromMemory) {
       kLiteRtStatusOk);
 }
 
-
 // Extracts the return type of a (possibly const) member function pointer.
 template <typename T>
 struct MemberFunctionReturnType;
@@ -1133,8 +1333,8 @@ TEST(WeightLoaderAbiTest, VirtualMethodsReturnAbiStableTypes) {
   // Status-returning methods must use the C `LiteRtStatus` enum, which is the
   // same status type used by the rest of the runtime <-> accelerator ABI
   // (`LiteRtRuntimeContext`).
-  static_assert(std::is_same_v<ReturnTypeOf<&WeightLoader::PrepareAccess>,
-                               LiteRtStatus>);
+  static_assert(
+      std::is_same_v<ReturnTypeOf<&WeightLoader::PrepareAccess>, LiteRtStatus>);
   static_assert(
       std::is_same_v<ReturnTypeOf<&WeightLoader::PrepareAccessForBuffer>,
                      LiteRtStatus>);

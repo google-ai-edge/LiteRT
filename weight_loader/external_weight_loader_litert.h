@@ -231,6 +231,16 @@ std::unique_ptr<WeightLoader> CreateLiteRtWeightLoader(
     const WeightInMemoryMap* weight_in_memory_map = nullptr,
     std::shared_ptr<WebWeightUploader> web_weight_uploader = nullptr);
 
+#if !defined(_WIN32)
+// Test-only factory that overrides whether 64-bit POSIX shares one contiguous
+// mmap per external weight group (default: enabled on 64-bit Apple platforms).
+std::unique_ptr<WeightLoader> CreateLiteRtWeightLoaderForTesting(
+    LiteRtRuntimeContext* runtime_context, const tflite::Model* flatbuffer,
+    std::optional<std::string> model_directory,
+    std::unique_ptr<litert::ScopedWeightSource> scoped_weight_source,
+    bool use_shared_group_mmap);
+#endif  // !defined(_WIN32)
+
 #if defined(__EMSCRIPTEN__) && LITERT_HAS_WEBGPU_SUPPORT
 struct WebWeightUploadRequest {
   int tfl_id;

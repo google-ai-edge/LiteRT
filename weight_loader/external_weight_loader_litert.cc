@@ -198,6 +198,18 @@ struct CpuMapping {
   std::optional<uint32_t> shared_group_id;
 };
 
+// Share one contiguous mmap per external weight group on 64-bit Apple
+// platforms (iOS/macOS), where per-tensor VMAs disrupt XNU sequential readahead
+// and inflate cold-load latency and peak RSS.
+// Keep per-tensor mappings on Linux/Android: a single multi-GB VMA increases
+// mmap_lock hold times during /proc/self/smaps walks on Linux 6.1 and degrades
+// XNNPACK cold weight-cache initialization (b/591079533).
+#if defined(__APPLE__)
+constexpr bool kDefaultUseSharedGroupMmap = sizeof(void*) >= 8;
+#else
+constexpr bool kDefaultUseSharedGroupMmap = false;
+#endif  // defined(__APPLE__)
+
 #if !defined(_WIN32)
 // Owns a single contiguous POSIX mmap covering an entire external weight group
 // (a ScopedWeightSection or standalone external weight file).
@@ -1000,11 +1012,13 @@ class LiteRtWeightLoader : public WeightLoader {
       std::optional<std::string> model_directory,
       std::unique_ptr<litert::ScopedWeightSource> scoped_weight_source,
       const WeightInMemoryMap* weight_in_memory_map = nullptr,
-      std::shared_ptr<WebWeightUploader> web_weight_uploader = nullptr)
+      std::shared_ptr<WebWeightUploader> web_weight_uploader = nullptr,
+      bool use_shared_group_mmap = kDefaultUseSharedGroupMmap)
       : runtime_context_(runtime_context),
         model_directory_(std::move(model_directory)),
         scoped_weight_source_(std::move(scoped_weight_source)),
-        weight_in_memory_map_(weight_in_memory_map) {
+        weight_in_memory_map_(weight_in_memory_map),
+        use_shared_group_mmap_(use_shared_group_mmap) {
 #if defined(__EMSCRIPTEN__) && LITERT_HAS_WEBGPU_SUPPORT
     web_weight_uploader_ = std::move(web_weight_uploader);
 #else
@@ -1172,13 +1186,10 @@ class LiteRtWeightLoader : public WeightLoader {
   litert::Expected<CpuMapping> MapCpuSlice(const LiteRtWeightInfo& info,
                                            const WeightSource& source) {
 #if !defined(_WIN32)
-    // On 64-bit POSIX, back all tensors in an external weight group with one
-    // contiguous mmap rather than per-tensor VMAs. Per-tensor VMAs disrupt
-    // sequential kernel readahead and inflate peak RSS and cold-load latency on
-    // multi-GB models (notably on iOS/macOS).
     if constexpr (sizeof(void*) >= 8) {
-      if (source.kind == WeightSource::Kind::kScopedFile ||
-          source.kind == WeightSource::Kind::kFilePath) {
+      if (use_shared_group_mmap_ &&
+          (source.kind == WeightSource::Kind::kScopedFile ||
+           source.kind == WeightSource::Kind::kFilePath)) {
         LITERT_ASSIGN_OR_RETURN(MappedGroupRegion * region,
                                 GetOrMapGroupRegion(info.group_id, source));
         const absl::Span<const std::byte> group_data = region->data();
@@ -1507,6 +1518,7 @@ class LiteRtWeightLoader : public WeightLoader {
 #endif
   absl::flat_hash_map<uint32_t, litert::ScopedWeightSection> group_sections_;
   const WeightInMemoryMap* weight_in_memory_map_;  // Client provided, not owned
+  [[maybe_unused]] bool use_shared_group_mmap_;
 #if defined(__EMSCRIPTEN__) && LITERT_HAS_WEBGPU_SUPPORT
   // Client provided. Null to use g_web_weight_upload_callback.
   std::shared_ptr<WebWeightUploader> web_weight_uploader_;
@@ -1534,5 +1546,18 @@ std::unique_ptr<WeightLoader> CreateLiteRtWeightLoader(
       std::move(scoped_weight_source), weight_in_memory_map,
       std::move(web_weight_uploader));
 }
+
+#if !defined(_WIN32)
+std::unique_ptr<WeightLoader> CreateLiteRtWeightLoaderForTesting(
+    LiteRtRuntimeContext* runtime_context, const tflite::Model* flatbuffer,
+    std::optional<std::string> model_directory,
+    std::unique_ptr<litert::ScopedWeightSource> scoped_weight_source,
+    bool use_shared_group_mmap) {
+  return std::make_unique<LiteRtWeightLoader>(
+      runtime_context, flatbuffer, std::move(model_directory),
+      std::move(scoped_weight_source), /*weight_in_memory_map=*/nullptr,
+      /*web_weight_uploader=*/nullptr, use_shared_group_mmap);
+}
+#endif  // !defined(_WIN32)
 
 }  // namespace weight_loader
