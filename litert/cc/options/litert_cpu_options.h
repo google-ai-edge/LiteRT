@@ -94,6 +94,26 @@ class CpuOptions : public ConcreteOptionsBase {
     return enabled;
   }
 
+  /// @brief Sets whether YNNPACK builds statically shaped subgraphs. Disable
+  /// for models with dynamic input shapes; with static shapes every input
+  /// shape change rebuilds the affected YNNPACK subgraphs.
+  Expected<void> SetYNNPackStaticShape(bool static_shape) {
+    LITERT_RETURN_IF_ERROR(
+        LrtSetCpuOptionsYNNPackStaticShape(options_.get(), static_shape));
+    return {};
+  }
+
+  /// @brief Gets whether YNNPACK builds statically shaped subgraphs.
+  Expected<bool> GetYNNPackStaticShape() const {
+    bool static_shape;
+    auto s = LrtGetCpuOptionsYNNPackStaticShape(options_.get(), &static_shape);
+    if (s == kLiteRtStatusErrorNotFound) {
+      return true;
+    }
+    LITERT_RETURN_IF_ERROR(s);
+    return static_shape;
+  }
+
   /// @brief Sets the XNNPack flags.
   Expected<void> SetXNNPackFlags(uint32_t flags) {
     LITERT_RETURN_IF_ERROR(LrtSetCpuOptionsXNNPackFlags(options_.get(), flags));
