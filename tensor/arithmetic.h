@@ -298,6 +298,38 @@ Tensor<Mixins...> LeakyRelu(
   return output;
 }
 
+// Clamps each element of `a` to `[min, max]`. Backends lower it to a single
+// elementwise clamp that can be fused into the producing op.
+template <class... Mixins>
+Tensor<Mixins...> Clamp(
+    Tensor<Mixins...> a, float min, float max,
+    absl::SourceLocation loc = absl::SourceLocation::current()) {
+  if (absl::Status status = graph::GetStatus(a.GetRaw()); !status.ok()) {
+    return {status, loc};
+  }
+  if (!(min <= max)) {
+    return {absl::InvalidArgumentError(absl::StrCat(
+                "Clamp requires min <= max, got [", min, ", ", max, "].")),
+            loc};
+  }
+  auto op = std::make_shared<graph::ClampOperation>();
+  RegisterMixins<Mixins...>(op);
+  op->min = min;
+  op->max = max;
+  AddInputs(op, a);
+  Tensor<Mixins...> output = AddOutput(op, loc);
+  absl::StatusOr<const graph::TensorInformation&> a_info =
+      graph::GetInfo(a.GetRaw());
+  absl::StatusOr<graph::TensorInformation&> o_info =
+      graph::GetInfo(output.GetRaw());
+  if (!a_info.ok()) return {a_info.status(), loc};
+  if (!o_info.ok()) return {o_info.status(), loc};
+  o_info->shape = a_info->shape;
+  o_info->type = a_info->type;
+  graph::OpDebugger::DebugOp(*op);
+  return output;
+}
+
 template <class... Mixins>
 Tensor<Mixins...> Elu(
     Tensor<Mixins...> a,

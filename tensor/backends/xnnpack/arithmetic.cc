@@ -292,6 +292,20 @@ absl::Status OpMixin<LeakyReluOperation, XnnpackMixinTag>::ToXnnpack(
   return AddUnaryNode(xnn_unary_leaky_relu, io, ctx, op_name, &params);
 }
 
+absl::Status OpMixin<ClampOperation, XnnpackMixinTag>::ToXnnpack(
+    const graph::Operation& op, XnnpackBuildContext& ctx) const {
+  const absl::string_view op_name = op.GetName();
+  LRT_TENSOR_ASSIGN_OR_RETURN(auto io, PrepareUnaryIO(op, ctx, op_name));
+  LRT_TENSOR_ASSIGN_OR_RETURN(const ClampOperation& data,
+                              op.As<ClampOperation>());
+  // A standalone `xnn_unary_clamp` is fused into the producer's output bounds
+  // by XNNPACK's subgraph optimizer when the producer supports them.
+  xnn_unary_params params{};
+  params.clamp.min = data.min;
+  params.clamp.max = data.max;
+  return AddUnaryNode(xnn_unary_clamp, io, ctx, op_name, &params);
+}
+
 absl::Status OpMixin<EluOperation, XnnpackMixinTag>::ToXnnpack(
     const graph::Operation& op, XnnpackBuildContext& ctx) const {
   const absl::string_view op_name = op.GetName();

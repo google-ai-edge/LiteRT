@@ -18,6 +18,7 @@ limitations under the License.
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -338,6 +339,63 @@ TEST_F(MlDriftConversionTest, L2NormalizationReturnsUnimplemented) {
   auto tensor_to_handle_or = AppendGpuModelBuilder(context_, {output});
   EXPECT_EQ(tensor_to_handle_or.status().code(),
             absl::StatusCode::kUnimplemented);
+}
+
+TEST_F(MlDriftConversionTest, ClampOp) {
+  TensorMLD input({.type = Type::kFP32, .shape = {1, 2, 2, 1}});
+  TensorMLD output = Clamp(input, -1.0f, 2.0f);
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      auto tensor_to_handle, AppendGpuModelBuilder(context_, {output}));
+
+  ml_drift::GpuModel model;
+  std::vector<ml_drift::ValueId> input_ids = {
+      tensor_to_handle.at(input.GetRaw()).id};
+  std::vector<ml_drift::ValueId> output_ids = {
+      tensor_to_handle.at(output.GetRaw()).id};
+  ASSERT_OK(
+      context_.gpu_model_builder->GetGpuModel(input_ids, output_ids, &model));
+
+  EXPECT_THAT(model.nodes,
+              ElementsAre(testing::Truly([](const ml_drift::GpuNode& node) {
+                return node.name == "relu";
+              })));
+}
+
+TEST_F(MlDriftConversionTest, ClampWithInfiniteMaxLowersToUnboundedRelu) {
+  TensorMLD input({.type = Type::kFP32, .shape = {1, 2, 2, 1}});
+  TensorMLD output =
+      Clamp(input, -1.0f, std::numeric_limits<float>::infinity());
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      auto tensor_to_handle, AppendGpuModelBuilder(context_, {output}));
+
+  ml_drift::GpuModel model;
+  std::vector<ml_drift::ValueId> input_ids = {
+      tensor_to_handle.at(input.GetRaw()).id};
+  std::vector<ml_drift::ValueId> output_ids = {
+      tensor_to_handle.at(output.GetRaw()).id};
+  ASSERT_OK(
+      context_.gpu_model_builder->GetGpuModel(input_ids, output_ids, &model));
+  EXPECT_THAT(model.nodes,
+              ElementsAre(testing::Truly([](const ml_drift::GpuNode& node) {
+                return node.name == "relu";
+              })));
+}
+
+// ML Drift's ReLU treats `activation_max <= 0` as unset and cannot safely pass
+// non-finite min uniforms under fast-math, so `Clamp` rejects such ranges.
+TEST_F(MlDriftConversionTest, ClampWithNonPositiveMaxReturnsUnimplemented) {
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  for (const auto& [min, max] :
+       {std::pair{-2.0f, 0.0f}, std::pair{-3.0f, -1.0f},
+        std::pair{-kInf, 2.0f}, std::pair{-kInf, kInf}}) {
+    TensorMLD input({.type = Type::kFP32, .shape = {1, 2, 2, 1}});
+    TensorMLD output = Clamp(input, min, max);
+    EXPECT_EQ(AppendGpuModelBuilder(context_, {output}).status().code(),
+              absl::StatusCode::kUnimplemented)
+        << "[" << min << ", " << max << "]";
+  }
 }
 
 TEST_F(MlDriftConversionTest, LogisticOp) {

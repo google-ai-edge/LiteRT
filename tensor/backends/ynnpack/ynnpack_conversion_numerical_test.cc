@@ -15,17 +15,21 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "tensor/arithmetic.h"
 #include "tensor/backends/testing/numerical_test_bridge.h"
 #include "tensor/backends/testing/numerical_test_suite.h"
 #include "tensor/backends/ynnpack/arithmetic.h"
+#include "tensor/datatypes.h"
 #include "tensor/runners/ynnpack/runner.h"
 #include "tensor/tensor.h"
 #include "tensor/utils/macros.h"
@@ -100,6 +104,34 @@ struct YnnpackTraits {
 };
 
 INSTANTIATE_TYPED_TEST_SUITE_P(Ynnpack, NumericalTestSuite, YnnpackTraits);
+
+// `Clamp` with infinite or one-sided bounds.
+TEST(YnnpackClampTest, HandlesUnboundedAndOneSidedRanges) {
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  const std::vector<float> data = {-3.0f, -0.5f, 0.5f, 3.0f};
+  struct TestCase {
+    float min;
+    float max;
+    std::vector<float> expected;
+  };
+  const TestCase test_cases[] = {
+      {-kInf, kInf, {-3.0f, -0.5f, 0.5f, 3.0f}},
+      {-kInf, 1.0f, {-3.0f, -0.5f, 0.5f, 1.0f}},
+      {-1.0f, kInf, {-1.0f, -0.5f, 0.5f, 3.0f}},
+  };
+  for (const TestCase& tc : test_cases) {
+    YnnpackTestBackendBridge bridge;
+    ASSERT_OK(bridge.Initialize());
+    Tensor<YnnpackMixinTag> input({.type = Type::kFP32, .shape = {4}});
+    Tensor<YnnpackMixinTag> output = Clamp(input, tc.min, tc.max);
+    ASSERT_OK(bridge.BuildGraph({input}, {output}));
+    ASSERT_OK(bridge.SetInput(input, AsBytes(data)));
+    ASSERT_OK(bridge.Execute());
+    std::vector<float> actual(tc.expected.size());
+    ASSERT_OK(bridge.GetOutput(output, AsBytes(actual)));
+    EXPECT_EQ(actual, tc.expected) << "[" << tc.min << ", " << tc.max << "]";
+  }
+}
 
 }  // namespace
 }  // namespace litert::tensor

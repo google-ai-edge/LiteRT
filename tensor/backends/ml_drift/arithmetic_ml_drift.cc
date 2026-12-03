@@ -1063,6 +1063,36 @@ absl::Status OpMixin<LeakyReluOperation, MlDriftMixinTag>::ToMlDrift(
   return CheckGpuOpOk(ctx, op);
 }
 
+absl::Status OpMixin<ClampOperation, MlDriftMixinTag>::ToMlDrift(
+    const graph::Operation& op, MlDriftBuildContext& ctx) const {
+  LRT_TENSOR_ASSIGN_OR_RETURN(const ClampOperation& data,
+                              op.As<ClampOperation>());
+  // ML Drift's ReLU is a linkable elementwise `clamp(x, min, max)`, treating
+  // `activation_max <= 0` as unset (`max(x, min)`). Avoid forwarding infinite
+  // uniforms because Metal / fused OpenCL shaders compile with fast-math.
+  if (!std::isfinite(data.min)) {
+    return absl::UnimplementedError(
+        absl::StrCat("Clamp with non-finite min isn't supported in ML Drift, "
+                     "got [",
+                     data.min, ", ", data.max, "]."));
+  }
+  const bool unbounded_max = std::isinf(data.max) && data.max > 0.0f;
+  if (!unbounded_max && (!std::isfinite(data.max) || !(data.max > 0.0f))) {
+    return absl::UnimplementedError(
+        absl::StrCat("Clamp with max <= 0 isn't supported in ML Drift, got [",
+                     data.min, ", ", data.max, "]."));
+  }
+  LRT_TENSOR_ASSIGN_OR_RETURN(auto outputs, graph::GetOutputs(op));
+  LRT_TENSOR_ASSIGN_OR_RETURN(auto input, GetTensorHandle(ctx, op.inputs[0]));
+  ml_drift::ReLUAttributes attr;
+  attr.activation_min = data.min;
+  attr.activation_max = unbounded_max ? 0.0f : data.max;
+  attr.alpha = 0.0f;
+  auto out = ctx.gpu_model_builder->ReLU(input, attr);
+  ctx.graph_tensor_to_handle.insert({outputs[0], out});
+  return CheckGpuOpOk(ctx, op);
+}
+
 absl::Status OpMixin<EluOperation, MlDriftMixinTag>::ToMlDrift(
     const graph::Operation& op, MlDriftBuildContext& ctx) const {
   return CreateUnaryElementwiseOp(ctx, op, ml_drift::OperationType::kElu,

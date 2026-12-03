@@ -97,6 +97,8 @@ cc_test(
     deps = [
         ":arithmetic",
         "//tensor",
+        "//tensor:arithmetic",
+        "//tensor:datatypes",
         "//tensor/backends/testing:numerical_test_suite",
         "//tensor/runners/ynnpack:runner",
         "//tensor/utils:macros",

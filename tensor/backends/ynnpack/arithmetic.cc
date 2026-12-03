@@ -720,6 +720,22 @@ absl::Status OpMixin<LeakyReluOperation, YnnpackMixinTag>::ToYnnpack(
   return absl::OkStatus();
 }
 
+absl::Status OpMixin<ClampOperation, YnnpackMixinTag>::ToYnnpack(
+    const graph::Operation& op, YnnpackBuildContext& ctx) const {
+  const absl::string_view op_name = op.GetName();
+  LRT_TENSOR_ASSIGN_OR_RETURN(const UnaryIOIds io,
+                              PrepareUnaryIO(op, ctx, op_name));
+  LRT_TENSOR_ASSIGN_OR_RETURN(const ClampOperation& op_data,
+                              op.As<ClampOperation>());
+  NnpackActivationBounds bounds{op_data.min, op_data.max};
+  if (!NeedsClamp(bounds)) {
+    // `ApplyActivationBounds` must write `io.output`; an identity max keeps it
+    // a single fusable node.
+    bounds.min = std::numeric_limits<float>::lowest();
+  }
+  return ApplyActivationBounds(ctx, io.input, bounds, io.output, op_name);
+}
+
 absl::Status OpMixin<EluOperation, YnnpackMixinTag>::ToYnnpack(
     const graph::Operation& op, YnnpackBuildContext& ctx) const {
   const absl::string_view op_name = op.GetName();

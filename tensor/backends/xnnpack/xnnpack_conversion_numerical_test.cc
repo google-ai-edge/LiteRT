@@ -16,6 +16,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -108,6 +109,34 @@ struct XnnpackTraits {
 };
 
 INSTANTIATE_TYPED_TEST_SUITE_P(Xnnpack, NumericalTestSuite, XnnpackTraits);
+
+// `Clamp` with infinite or one-sided bounds.
+TEST(XnnpackClampTest, HandlesUnboundedAndOneSidedRanges) {
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  const std::vector<float> data = {-3.0f, -0.5f, 0.5f, 3.0f};
+  struct TestCase {
+    float min;
+    float max;
+    std::vector<float> expected;
+  };
+  const TestCase test_cases[] = {
+      {-kInf, kInf, {-3.0f, -0.5f, 0.5f, 3.0f}},
+      {-kInf, 1.0f, {-3.0f, -0.5f, 0.5f, 1.0f}},
+      {-1.0f, kInf, {-1.0f, -0.5f, 0.5f, 3.0f}},
+  };
+  for (const TestCase& tc : test_cases) {
+    XnnpackTestBackendBridge bridge;
+    ASSERT_OK(bridge.Initialize());
+    Tensor<XnnpackMixinTag> input({.type = Type::kFP32, .shape = {4}});
+    Tensor<XnnpackMixinTag> output = Clamp(input, tc.min, tc.max);
+    ASSERT_OK(bridge.BuildGraph({input}, {output}));
+    ASSERT_OK(bridge.SetInput(input, AsBytes(data)));
+    ASSERT_OK(bridge.Execute());
+    std::vector<float> actual(tc.expected.size());
+    ASSERT_OK(bridge.GetOutput(output, AsBytes(actual)));
+    EXPECT_EQ(actual, tc.expected) << "[" << tc.min << ", " << tc.max << "]";
+  }
+}
 
 // Runs `FullyConnected` on XNNPACK with `[4, 32]` weights holding `levels`
 // quantized with `scales` and `zero_points`, and compares it against a float
