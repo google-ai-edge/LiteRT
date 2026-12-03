@@ -58,6 +58,7 @@
 #include "litert/core/model/model.h"
 #include "litert/core/model/shape_inference.h"
 #include "litert/core/model/shape_inference_types.h"
+#include "litert/core/model/subgraph_refs.h"
 #include "litert/core/options.h"
 #include "litert/core/util/perfetto_profiling.h"
 #include "litert/core/version.h"
@@ -844,6 +845,7 @@ Expected<PartitionResult> PartitionModel(
         continue;
       }
       selected_composite_subgraph_indexes.push_back(info->subgraph);
+      ClearCompositeDecomposition(*op.first);
     }
     auto num_selected_ops = selected_ops->size();
     auto num_ops = subgraph->Ops().size();
@@ -880,7 +882,8 @@ Expected<PartitionResult> PartitionModel(
   ABSL_DCHECK_LE(selected_composite_subgraph_indexes.size(), input_num_sgs);
   input_num_sgs -= selected_composite_subgraph_indexes.size();
   // Remove all decomposition subgraphs from the model.
-  model.Yank(std::move(selected_composite_subgraph_indexes));
+  LITERT_RETURN_IF_ERROR(
+      model.DiscardSubgraphs(std::move(selected_composite_subgraph_indexes)));
 
   // Collect all npu_call ops, and their decomposition subgraphs indexes.
   // Note:  we do this after partitioning and removing decomposition subgraphs,
@@ -921,8 +924,21 @@ Expected<PartitionResult> PartitionModel(
     decomps_to_compile.push_back(i);
   }
 
+  // Clear composite decompositions inside subgraphs being yanked so strict
+  // Yank does not see cross-model references from v1 partitions. Invalid
+  // indices are left for Yank to reject.
+  for (const size_t idx : decomps_to_compile) {
+    if (idx >= model.NumSubgraphs()) {
+      continue;
+    }
+    for (LiteRtOp op : model.Subgraph(idx).Ops()) {
+      ClearCompositeDecomposition(*op);
+    }
+  }
+
   // Create a new model split from the input model.
-  auto new_model = model.Yank(std::move(decomps_to_compile));
+  LITERT_ASSIGN_OR_RETURN(auto new_model,
+                          model.Yank(std::move(decomps_to_compile)));
 
   return PartitionResult{std::move(dispatch_ops), std::move(new_model)};
 }
@@ -946,7 +962,8 @@ Expected<PartitionResult> PartitionModelDirect(
     // Outlined subgraphs are pushed to the back of the model.
     decomps_to_compile.push_back(i);
   }
-  auto new_model = model.Yank(std::move(decomps_to_compile));
+  LITERT_ASSIGN_OR_RETURN(auto new_model,
+                          model.Yank(std::move(decomps_to_compile)));
 
   return PartitionResult{std::move(dispatch_ops), std::move(new_model)};
 }

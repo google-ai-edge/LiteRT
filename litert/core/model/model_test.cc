@@ -15,7 +15,6 @@
 #include "litert/core/model/model.h"
 
 #include <array>
-#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -43,6 +42,7 @@ namespace {
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::IsEmpty;
+using ::testing::litert::IsError;
 
 //
 // Model
@@ -597,11 +597,11 @@ TEST(ModelTensorTest, DefiningOp) {
   EXPECT_EQ(tensor.DefiningOpOutInd(), 0);
 }
 
-TEST(ModelTest, TransferSubgraphToReindexComposite) {
+TEST(ModelTest, DiscardSubgraphsReindexComposite) {
   LiteRtModelT model;
 
   auto& subgraph = model.EmplaceSubgraph();
-  auto& other_subgraph = model.EmplaceSubgraph();
+  model.EmplaceSubgraph();
   auto& decomp_subgraph = model.EmplaceSubgraph();
 
   auto& composite = subgraph.EmplaceOp();
@@ -614,13 +614,11 @@ TEST(ModelTest, TransferSubgraphToReindexComposite) {
   options.Set(std::move(opts));
   litert::internal::SetTflOptions2(composite, std::move(options));
 
-  LiteRtSubgraphT::Alloc dest;
-  std::vector<size_t> indices = {1};
-  model.TransferSubgraphTo(dest, std::move(indices));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto old_to_new, model.DiscardSubgraphs({1}));
 
   EXPECT_THAT(model.Subgraphs(),
               ElementsAreArray({&subgraph, &decomp_subgraph}));
-  EXPECT_THAT(dest.Elements(), ElementsAreArray({&other_subgraph}));
+  EXPECT_THAT(old_to_new, ElementsAre(0, -1, 1));
 
   const auto& new_opts = litert::internal::GetTflOptions2(composite);
   const auto new_decomp_ind =
@@ -628,12 +626,12 @@ TEST(ModelTest, TransferSubgraphToReindexComposite) {
   EXPECT_EQ(new_decomp_ind, 1);
 }
 
-TEST(ModelTest, TransferSubgraphToReindexCompositeNoChange) {
+TEST(ModelTest, DiscardSubgraphsReindexCompositeNoChange) {
   LiteRtModelT model;
 
   auto& subgraph = model.EmplaceSubgraph();
   auto& decomp_subgraph = model.EmplaceSubgraph();
-  auto& other_subgraph = model.EmplaceSubgraph();
+  model.EmplaceSubgraph();
 
   auto& composite = subgraph.EmplaceOp();
   composite.SetOpCode(kLiteRtOpCodeShloComposite);
@@ -646,13 +644,10 @@ TEST(ModelTest, TransferSubgraphToReindexCompositeNoChange) {
   options.Set(std::move(opts));
   litert::internal::SetTflOptions2(composite, std::move(options));
 
-  LiteRtSubgraphT::Alloc dest;
-  std::vector<size_t> indices = {2};
-  model.TransferSubgraphTo(dest, std::move(indices));
+  LITERT_ASSERT_OK(model.DiscardSubgraphs({2}));
 
   EXPECT_THAT(model.Subgraphs(),
               ElementsAreArray({&subgraph, &decomp_subgraph}));
-  EXPECT_THAT(dest.Elements(), ElementsAreArray({&other_subgraph}));
 
   const auto& new_opts = litert::internal::GetTflOptions2(composite);
   const auto new_decomp_ind =
@@ -660,15 +655,15 @@ TEST(ModelTest, TransferSubgraphToReindexCompositeNoChange) {
   EXPECT_EQ(new_decomp_ind, 1);
 }
 
-TEST(ModelTest, TransferSubgraphToReindexCompositeMultiple) {
+TEST(ModelTest, DiscardSubgraphsReindexCompositeMultiple) {
   LiteRtModelT model;
 
   auto& subgraph = model.EmplaceSubgraph();
-  auto& other_subgraph = model.EmplaceSubgraph();
+  model.EmplaceSubgraph();
   auto& other_subgraph2 = model.EmplaceSubgraph();
-  auto& other_subgraph3 = model.EmplaceSubgraph();
+  model.EmplaceSubgraph();
   auto& decomp_subgraph = model.EmplaceSubgraph();
-  auto& other_subgraph4 = model.EmplaceSubgraph();
+  model.EmplaceSubgraph();
 
   auto& composite = subgraph.EmplaceOp();
   composite.SetOpCode(kLiteRtOpCodeShloComposite);
@@ -681,15 +676,10 @@ TEST(ModelTest, TransferSubgraphToReindexCompositeMultiple) {
   options.Set(std::move(opts));
   litert::internal::SetTflOptions2(composite, std::move(options));
 
-  LiteRtSubgraphT::Alloc dest;
-  std::vector<size_t> indices = {1, 3, 5};
-  model.TransferSubgraphTo(dest, std::move(indices));
+  LITERT_ASSERT_OK(model.DiscardSubgraphs({1, 3, 5}));
 
   EXPECT_THAT(model.Subgraphs(), ElementsAreArray({&subgraph, &other_subgraph2,
                                                    &decomp_subgraph}));
-  EXPECT_THAT(
-      dest.Elements(),
-      ElementsAreArray({&other_subgraph, &other_subgraph3, &other_subgraph4}));
 
   const auto& new_opts = litert::internal::GetTflOptions2(composite);
   const auto new_decomp_ind =
@@ -697,13 +687,13 @@ TEST(ModelTest, TransferSubgraphToReindexCompositeMultiple) {
   EXPECT_EQ(new_decomp_ind, 2);
 }
 
-TEST(ModelTest, TransferSubgraphToReindexCompositeDuplicateIndices) {
+TEST(ModelTest, DiscardSubgraphsReindexCompositeDuplicateIndices) {
   LiteRtModelT model;
 
   auto& subgraph = model.EmplaceSubgraph();
-  auto& other_subgraph = model.EmplaceSubgraph();
+  model.EmplaceSubgraph();
   auto& other_subgraph2 = model.EmplaceSubgraph();
-  auto& other_subgraph3 = model.EmplaceSubgraph();
+  model.EmplaceSubgraph();
   auto& decomp_subgraph = model.EmplaceSubgraph();
 
   auto& composite = subgraph.EmplaceOp();
@@ -716,14 +706,10 @@ TEST(ModelTest, TransferSubgraphToReindexCompositeDuplicateIndices) {
   options.Set(std::move(opts));
   litert::internal::SetTflOptions2(composite, std::move(options));
 
-  LiteRtSubgraphT::Alloc dest;
-  std::vector<size_t> indices = {1, 1, 3};
-  model.TransferSubgraphTo(dest, std::move(indices));
+  LITERT_ASSERT_OK(model.DiscardSubgraphs({1, 1, 3}));
 
   EXPECT_THAT(model.Subgraphs(), ElementsAreArray({&subgraph, &other_subgraph2,
                                                    &decomp_subgraph}));
-  EXPECT_THAT(dest.Elements(),
-              ElementsAreArray({&other_subgraph, &other_subgraph3}));
 
   const auto& new_opts = litert::internal::GetTflOptions2(composite);
   const auto new_decomp_ind =
@@ -879,6 +865,54 @@ void AddSignature(LiteRtModelT& model, LiteRtSubgraphT& subgraph,
       std::vector<std::string>{}, std::vector<LiteRtTensor>{}, std::move(key));
 }
 
+TEST(ModelTest, YankPreservesRequestedOrderAndRemapsBothSides) {
+  LiteRtModelT model;
+  auto& main = model.EmplaceSubgraph();
+  auto& helper_a = model.EmplaceSubgraph();
+  auto& other = model.EmplaceSubgraph();
+  auto& helper_b = model.EmplaceSubgraph();
+  auto& entry = model.EmplaceSubgraph();
+  auto& main_op = AddReduceWindow(main, /*body=*/2);
+  auto& helper_op = AddReduceWindow(helper_a, /*body=*/3);
+  auto& entry_op = AddWhile(entry, /*cond=*/1, /*body=*/3);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto yanked, model.Yank({4, 1, 3}));
+
+  EXPECT_THAT(yanked.Subgraphs(),
+              ElementsAreArray({&entry, &helper_a, &helper_b}));
+  EXPECT_THAT(SubgraphRefs(entry_op), ElementsAre(1, 2));
+  EXPECT_THAT(SubgraphRefs(helper_op), ElementsAre(2));
+  EXPECT_THAT(model.Subgraphs(), ElementsAreArray({&main, &other}));
+  EXPECT_THAT(SubgraphRefs(main_op), ElementsAre(1));
+}
+
+TEST(ModelTest, YankRejectsReferenceFromRemainingSubgraph) {
+  LiteRtModelT model;
+  auto& main = model.EmplaceSubgraph();
+  auto& body = model.EmplaceSubgraph();
+  auto& while_op = AddWhile(main, /*cond=*/1, /*body=*/1);
+
+  auto yanked = model.Yank({1});
+
+  EXPECT_THAT(yanked, IsError(kLiteRtStatusErrorInvalidGraphInvariant));
+  EXPECT_THAT(model.Subgraphs(), ElementsAreArray({&main, &body}));
+  EXPECT_THAT(SubgraphRefs(while_op), ElementsAre(1, 1));
+}
+
+TEST(ModelTest, YankRejectsReferenceFromMovedSubgraph) {
+  LiteRtModelT model;
+  auto& main = model.EmplaceSubgraph();
+  auto& entry = model.EmplaceSubgraph();
+  auto& body = model.EmplaceSubgraph();
+  auto& entry_op = AddReduceWindow(entry, /*body=*/2);
+
+  auto yanked = model.Yank({1});
+
+  EXPECT_THAT(yanked, IsError(kLiteRtStatusErrorInvalidGraphInvariant));
+  EXPECT_THAT(model.Subgraphs(), ElementsAreArray({&main, &entry, &body}));
+  EXPECT_THAT(SubgraphRefs(entry_op), ElementsAre(2));
+}
+
 TEST(ModelTest, DiscardSubgraphsIgnoresReferencesFromDiscardedSubgraphs) {
   LiteRtModelT model;
   auto& main = model.EmplaceSubgraph();
@@ -906,6 +940,36 @@ TEST(ModelTest, DiscardSubgraphsRejectsDanglingReference) {
   EXPECT_EQ(status.Error().Status(), kLiteRtStatusErrorInvalidGraphInvariant);
   EXPECT_THAT(model.Subgraphs(), ElementsAreArray({&main, &body}));
   EXPECT_THAT(SubgraphRefs(main_op), ElementsAre(1));
+}
+
+TEST(ModelTest, AbsorbSubgraphsFromOffsetsReferences) {
+  LiteRtModelT model;
+  auto& main = model.EmplaceSubgraph();
+  auto& entry = model.EmplaceSubgraph();
+  auto& body = model.EmplaceSubgraph();
+  auto& entry_op = AddWhile(entry, /*cond=*/2, /*body=*/2);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto yanked, model.Yank({1, 2}));
+  ASSERT_THAT(SubgraphRefs(entry_op), ElementsAre(1, 1));
+  LITERT_ASSERT_OK(model.AbsorbSubgraphsFrom(yanked, {0, 1}));
+
+  EXPECT_THAT(model.Subgraphs(), ElementsAreArray({&main, &entry, &body}));
+  EXPECT_THAT(SubgraphRefs(entry_op), ElementsAre(2, 2));
+  EXPECT_THAT(yanked.Subgraphs(), IsEmpty());
+}
+
+TEST(ModelTest, AbsorbSubgraphsFromRejectsSelfOrUnrelatedModel) {
+  LiteRtModelT model;
+  model.EmplaceSubgraph();
+  LiteRtModelT other;
+  other.EmplaceSubgraph();
+
+  EXPECT_THAT(model.AbsorbSubgraphsFrom(model, {0}),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(model.AbsorbSubgraphsFrom(other, {0}),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_EQ(model.NumSubgraphs(), 1);
+  EXPECT_EQ(other.NumSubgraphs(), 1);
 }
 
 TEST(ModelTest, PruneModelToSignaturesRetainsRegionClosure) {

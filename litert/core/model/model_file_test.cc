@@ -1235,7 +1235,7 @@ TEST(ModelSerializeTest, TransferAndSerializeNoConstants) {
   auto& weights = tensor.Weights();
   weights.SetBufferManager(root.Buffers());
 
-  auto other = root.Yank({0});
+  LITERT_ASSERT_OK_AND_ASSIGN(auto other, root.Yank({0}));
   ASSERT_EQ(other.Subgraphs().size(), 1);
 
   auto serialized = SerializeModel(std::move(other));
@@ -1260,7 +1260,7 @@ TEST(ModelSerializeTest, TransferAndSerializeWithConstants) {
     SetWeightsFromOwnedBuffer(weights, std::move(buffer), context);
   }
 
-  auto other = root.Yank({0});
+  LITERT_ASSERT_OK_AND_ASSIGN(auto other, root.Yank({0}));
   ASSERT_EQ(other.Subgraphs().size(), 1);
 
   auto serialized = SerializeModel(std::move(other));
@@ -1285,7 +1285,7 @@ TEST(ModelSerializeTest, TransferAndSerializeOffsetBuffers) {
     SetWeightsFromOwnedBuffer(weights, std::move(buffer), context);
   }
 
-  auto other = root.Yank({0});
+  LITERT_ASSERT_OK_AND_ASSIGN(auto other, root.Yank({0}));
   ASSERT_EQ(other.Subgraphs().size(), 1);
 
   auto serialized = SerializeModel(std::move(other));

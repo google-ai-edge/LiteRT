@@ -200,6 +200,16 @@ std::optional<int32_t> CompositeDecompositionIndex(const LiteRtOpT& op) {
   return options->decomposition_subgraph_index;
 }
 
+LiteRtSubgraph CompositeDecomposition(const LiteRtModelT& model,
+                                      const LiteRtOpT& op) {
+  const std::optional<int32_t> index = CompositeDecompositionIndex(op);
+  if (!index.has_value() || *index < 0 ||
+      static_cast<size_t>(*index) >= model.NumSubgraphs()) {
+    return nullptr;
+  }
+  return model.Subgraphs()[*index];
+}
+
 void ClearCompositeDecomposition(LiteRtOpT& op) {
   if (GetTflOptions2(op).AsStableHLOCompositeOptions() == nullptr) {
     return;

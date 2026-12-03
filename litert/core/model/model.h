@@ -1100,20 +1100,21 @@ class LiteRtModelT {
   // greater or equal to current.
   void ResizeSubgraphsDown(size_t size) { subgraphs_.ResizeDown(size); }
 
-  // Transfers the subgraph at the given index to the back of the given
-  // allocator. Also updates any IR owned by the model that refers to subgraphs
-  // by index (e.g. composites). Does not update any IR in the subgraphs being
-  // transferred.
-  void TransferSubgraphTo(LiteRtSubgraphT::Alloc& dest,
-                          std::vector<size_t> indices);
+  // The mutations below move subgraphs and keep every subgraph index held by
+  // op options valid (see subgraph_refs.h). Each validates before mutating and
+  // leaves the model unchanged on failure.
 
   // Splits a model along the given subgraph indices. Returns a new model with
-  // the specified subgraphs that were moved from the model. Similar to
-  // TransferSubgraphTo but also handles op codes and buffer manager.
+  // the specified subgraphs, in the given order, that were moved from this
+  // model. Subgraph references inside the moved subgraphs are remapped to
+  // their positions in the new model, and references in the remaining
+  // subgraphs are remapped to their new positions here. Fails with
+  // kLiteRtStatusErrorInvalidGraphInvariant if any reference would cross
+  // between the two models.
   //
   // NOTE: This only copies enough IR to build a valid model. It does not handle
   // signatures, metadata etc.
-  LiteRtModelT Yank(std::vector<size_t> indices);
+  litert::Expected<LiteRtModelT> Yank(std::vector<size_t> ordered_indices);
 
   // Destroys the subgraphs at the given indices and remaps references in the
   // remaining subgraphs. References from destroyed subgraphs are ignored; a
@@ -1126,6 +1127,14 @@ class LiteRtModelT {
   // signature's subgraph, or must remove that signature itself.
   litert::Expected<std::vector<int32_t>> DiscardSubgraphs(
       std::vector<size_t> indices);
+
+  // Moves the subgraphs of `other` at the given indices to the end of this
+  // model, in the given order, offsetting references inside them by the
+  // current number of subgraphs here. `other` must have been produced by `Yank`
+  // on this model (same buffer manager, identical op code table); only the
+  // buffer manager is checked.
+  litert::Expected<void> AbsorbSubgraphsFrom(
+      LiteRtModelT& other, std::vector<size_t> ordered_indices);
 
   // SIGNATURES
 

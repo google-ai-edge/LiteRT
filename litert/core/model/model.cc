@@ -213,45 +213,6 @@ LiteRtSignatureT MakeDefaultSignature(LiteRtSubgraph subgraph) {
   return {};
 }
 
-void LiteRtModelT::TransferSubgraphTo(LiteRtSubgraphT::Alloc& dest,
-                                      std::vector<size_t> indices) {
-  if (indices.empty()) {
-    return;
-  }
-  std::sort(indices.begin(), indices.end());
-  indices.erase(std::unique(indices.begin(), indices.end()), indices.end());
-  std::vector<int> new_inds(subgraphs_.Size(), 0);
-  auto num_removed = 0;
-  auto i = indices.begin();
-  for (size_t j = 0; j < new_inds.size(); ++j) {
-    if (i != indices.end() && *i == j) {
-      ++num_removed;
-      // Keep track of removed sgs just for dcheck.
-      new_inds[j] = -1;
-      ++i;
-      continue;
-    }
-    new_inds[j] = j - num_removed;
-  }
-
-  ForEachIr(
-      this, [&](LiteRtSubgraph subgraph, int32_t subgraph_index, LiteRtOp op) {
-        if (op->OpCode() != kLiteRtOpCodeShloComposite) {
-          return;
-        }
-        auto opts = litert::internal::TakeTflOptions2(*op);
-        auto& decomp_ind =
-            opts.AsStableHLOCompositeOptions()->decomposition_subgraph_index;
-        // Skip update for decomposition ops that are already removed.
-        if (decomp_ind != -1) {
-          const auto new_ind = new_inds[decomp_ind];
-          decomp_ind = new_ind;
-        }
-        litert::internal::SetTflOptions2(*op, std::move(opts));
-      });
-  subgraphs_.TransferTo(dest, std::move(indices));
-}
-
 litert::Expected<std::vector<int32_t>> LiteRtModelT::MoveSubgraphsTo(
     LiteRtSubgraphT::Alloc& dest, std::vector<size_t> ordered_indices,
     bool remap_moved) {
@@ -339,9 +300,11 @@ litert::Expected<std::vector<int32_t>> LiteRtModelT::MoveSubgraphsTo(
   return kept_map;
 }
 
-LiteRtModelT LiteRtModelT::Yank(std::vector<size_t> indices) {
+litert::Expected<LiteRtModelT> LiteRtModelT::Yank(
+    std::vector<size_t> ordered_indices) {
   LiteRtSubgraphT::Alloc yanked;
-  TransferSubgraphTo(yanked, std::move(indices));
+  LITERT_RETURN_IF_ERROR(MoveSubgraphsTo(yanked, std::move(ordered_indices),
+                                         /*remap_moved=*/true));
 
   LiteRtModelT res;
   res.TransferSubgraphsFrom(std::move(yanked));
@@ -375,6 +338,22 @@ litert::Expected<std::vector<int32_t>> LiteRtModelT::DiscardSubgraphs(
     }
   }
   return kept_map;
+}
+
+litert::Expected<void> LiteRtModelT::AbsorbSubgraphsFrom(
+    LiteRtModelT& other, std::vector<size_t> ordered_indices) {
+  if (&other == this) {
+    return ::litert::Unexpected(kLiteRtStatusErrorInvalidArgument,
+                                "Cannot absorb subgraphs from the same model");
+  }
+  if (other.Buffers() != Buffers()) {
+    return ::litert::Unexpected(
+        kLiteRtStatusErrorInvalidArgument,
+        "Absorbed subgraphs must share the model's buffer manager");
+  }
+  LITERT_RETURN_IF_ERROR(other.MoveSubgraphsTo(
+      subgraphs_, std::move(ordered_indices), /*remap_moved=*/true));
+  return {};
 }
 
 LiteRtWeightsT& LiteRtBuilderT::BuildWeights(const uint8_t* data, size_t size,

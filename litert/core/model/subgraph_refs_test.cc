@@ -308,6 +308,43 @@ TEST(SubgraphRefsTest, ClearCompositeDecompositionIgnoresOtherOps) {
   EXPECT_EQ(CompositeDecompositionIndex(op), std::nullopt);
 }
 
+TEST(SubgraphRefsTest, CompositeDecompositionReturnsReferencedSubgraph) {
+  LiteRtModelT model;
+  model.EmplaceSubgraph();
+  LiteRtSubgraphT& decomposition = model.EmplaceSubgraph();
+  LiteRtOpT op;
+  op.SetOpCode(kLiteRtOpCodeShloComposite);
+  tflite::StableHLOCompositeOptionsT options;
+  options.decomposition_subgraph_index = 1;
+  SetOptions2(op, tflite::BuiltinOptions2_StableHLOCompositeOptions,
+              std::move(options));
+
+  EXPECT_EQ(CompositeDecomposition(model, op), &decomposition);
+}
+
+TEST(SubgraphRefsTest, CompositeDecompositionIsNullWithoutValidSubgraph) {
+  LiteRtModelT model;
+  model.EmplaceSubgraph();
+  for (const int32_t index : {-1, 1}) {
+    LiteRtOpT op;
+    op.SetOpCode(kLiteRtOpCodeShloComposite);
+    tflite::StableHLOCompositeOptionsT options;
+    options.decomposition_subgraph_index = index;
+    SetOptions2(op, tflite::BuiltinOptions2_StableHLOCompositeOptions,
+                std::move(options));
+    EXPECT_EQ(CompositeDecomposition(model, op), nullptr) << index;
+  }
+
+  LiteRtOpT not_composite;
+  not_composite.SetOpCode(kLiteRtOpCodeShloWindow);
+  tflite::StablehloReduceWindowOptionsT window_options;
+  window_options.body_subgraph_index = 0;
+  SetOptions2(not_composite,
+              tflite::BuiltinOptions2_StablehloReduceWindowOptions,
+              std::move(window_options));
+  EXPECT_EQ(CompositeDecomposition(model, not_composite), nullptr);
+}
+
 // copybara:uncomment_begin(google-only)
 // // Fails when an op option table in the TFLite schema gains a field named
 // // `*_subgraph_index`, `*_subgraph_indices` or `called_computations` that no

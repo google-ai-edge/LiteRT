@@ -62,6 +62,12 @@ int RetargetSubgraphRefs(LiteRtOpT& op, int32_t from, int32_t to);
 // nullopt if `op` does not carry `StableHLOCompositeOptions`.
 std::optional<int32_t> CompositeDecompositionIndex(const LiteRtOpT& op);
 
+// The decomposition subgraph in `model` of a StableHLO composite `op`, or
+// nullptr if `op` is not a composite or its decomposition index is -1 or out of
+// range.
+LiteRtSubgraph CompositeDecomposition(const LiteRtModelT& model,
+                                      const LiteRtOpT& op);
+
 // Sets the decomposition index of a StableHLO composite to -1. Used when the
 // composite is compiled as an opaque op and its decomposition is not needed.
 // Does nothing for other ops.
