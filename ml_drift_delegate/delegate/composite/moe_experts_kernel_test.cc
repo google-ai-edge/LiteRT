@@ -592,7 +592,7 @@ TEST(MoeExpertsKernelTest,
   EXPECT_FALSE(
       HasNodeWithSubstring(gpu_model, "moe_scale_with_batch_ids_from_packed"));
   EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "experts_remap_from"));
-  EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "transpose"));
+  EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "transpose"));
   EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "moe_scale_with_batch_ids"));
 }
 
@@ -655,7 +655,7 @@ TEST(MoeExpertsKernelTest,
   EXPECT_FALSE(
       HasNodeWithSubstring(gpu_model, "moe_scale_with_batch_ids_from_packed"));
   EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "experts_remap_from"));
-  EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "transpose"));
+  EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "transpose"));
   EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "moe_scale_with_batch_ids"));
 }
 
@@ -711,7 +711,9 @@ TEST(MoeExpertsKernelTest,
         /*sequence_size=*/seq_len, /*num_experts=*/4, /*num_active_experts=*/2,
         /*model_dim=*/16, /*hidden_dim=*/32,
         ir::MoeExpertsAttributes::WeightType::kInt4, /*num_blocks=*/2,
-        &gpu_model, gpu_info, ir::MoeExpertsAttributes::Activation::kSilu);
+        &gpu_model, gpu_info, ir::MoeExpertsAttributes::Activation::kSilu,
+        /*gate_softcap=*/4.0f, /*up_softcap=*/25.0f);
+    EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "moe_fused_activation"));
     if (seq_len == 1) {
       EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "moe_scale_with_batch_ids"));
       EXPECT_FALSE(HasNodeWithSubstring(
@@ -720,6 +722,7 @@ TEST(MoeExpertsKernelTest,
       EXPECT_TRUE(HasNodeWithSubstring(gpu_model,
                                        "moe_scale_with_batch_ids_from_packed"));
     }
+    EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "transpose"));
   }
 }
 
