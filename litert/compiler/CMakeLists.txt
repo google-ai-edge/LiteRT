@@ -17,6 +17,7 @@ cmake_minimum_required(VERSION 3.20)
 
 # Compiler plugin library
 add_library(litert_compiler_plugin STATIC
+    cc/transformation_utils.cc
     plugin/algo.cc
     plugin/compiler_plugin.cc
     plugin/litert_compiler_options.cc
