@@ -98,7 +98,7 @@ final class OptionsTests: XCTestCase {
 
     let opaqueOptions = try options.opaqueOptions()
     XCTAssertNotNil(opaqueOptions)
-    XCTAssertEqual(opaqueOptions?.identifier, "cpu_options")
+    XCTAssertEqual(opaqueOptions?.identifier, "xnnpack")
   }
 
   func testCompiledModelWithCpuOptions() throws {
