@@ -97,6 +97,7 @@ TEST_F(LiteRtCpuOptionsFieldsTest, GetOpaqueCpuOptionsDataSerializesSetFields) {
   LITERT_EXPECT_OK(
       LrtSetCpuOptionsKernelMode(cpu_options_, kLiteRtCpuKernelModeDelegate));
   LITERT_EXPECT_OK(LrtSetCpuOptionsEnableYNNPack(cpu_options_, true));
+  LITERT_EXPECT_OK(LrtSetCpuOptionsYNNPackStaticShape(cpu_options_, false));
   LITERT_EXPECT_OK(LrtSetCpuOptionsNumThread(cpu_options_, 4));
   LITERT_EXPECT_OK(LrtSetCpuOptionsXNNPackFlags(cpu_options_, 7));
   LITERT_EXPECT_OK(
@@ -114,6 +115,7 @@ TEST_F(LiteRtCpuOptionsFieldsTest, GetOpaqueCpuOptionsDataSerializesSetFields) {
   EXPECT_STREQ(static_cast<const char*>(payload),
                "kernel_mode = \"delegate\"\n"
                "enable_ynnpack = true\n"
+               "ynnpack_static_shape = false\n"
                "num_threads = 4\n"
                "flags = 7\n"
                "hint_fully_delegated_to_single_delegate = true\n"
@@ -165,6 +167,18 @@ TEST_F(LiteRtCpuOptionsFieldsTest, SetAndGetEnableYNNPack) {
   LITERT_EXPECT_OK(
       LrtGetCpuOptionsEnableYNNPack(cpu_options_, &enable_ynnpack));
   EXPECT_TRUE(enable_ynnpack);
+}
+
+TEST_F(LiteRtCpuOptionsFieldsTest, SetAndGetYNNPackStaticShape) {
+  bool static_shape = true;
+
+  EXPECT_THAT(LrtGetCpuOptionsYNNPackStaticShape(cpu_options_, &static_shape),
+              IsError(kLiteRtStatusErrorNotFound));
+
+  LITERT_EXPECT_OK(LrtSetCpuOptionsYNNPackStaticShape(cpu_options_, false));
+  LITERT_EXPECT_OK(
+      LrtGetCpuOptionsYNNPackStaticShape(cpu_options_, &static_shape));
+  EXPECT_FALSE(static_shape);
 }
 
 TEST_F(LiteRtCpuOptionsFieldsTest, SetAndGetXNNPackFlags) {
