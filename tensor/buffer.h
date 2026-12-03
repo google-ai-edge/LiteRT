@@ -692,19 +692,18 @@ class OwningCpuBuffer : public Buffer {
                                       std::forward<F>(transform));
   }
 
-  // Allocates an array with an alignment of `kBufferAlignment`.
+  // Allocations at or above this size use anonymous OS virtual memory (`mmap`
+  // on POSIX, `VirtualAlloc` on Windows) so freeing large transient weight or
+  // staging buffers returns physical pages to the OS immediately instead of
+  // sitting in delayed allocator purge caches.
+  static constexpr size_t kMmapAllocationThresholdBytes = 256 * 1024;
+
+  // Allocates an array with an alignment of `kCpuBufferAlignment`.
   //
   // Note: This is different from `std::aligned_alloc` because it doesn't
-  // require the array size to be a multiple of the alignment.
-  //
-  // To do so we allocate a bigger buffer than requested, get the first
-  // aligned address in it and prepend the offset to the real allocation.
-  //
-  // ```
-  // [data    ][off][aligned_data... ]
-  //                ↑
-  //      This pointer is returned.
-  // ```
+  // require the array size to be a multiple of the alignment. Buffers of at
+  // least `kMmapAllocationThresholdBytes` use anonymous virtual memory so
+  // `AlignedFree` returns their pages immediately to the OS.
   static CustomAllocPtr AlignedAlloc(size_t bytes);
 
   // Frees an array allocated with `AlignedAlloc`.
