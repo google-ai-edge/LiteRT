@@ -132,7 +132,70 @@ struct TransformerBlockOutputs {
   bool v_transposed = false;
 };
 
+// Optional datatype overrides for hardware-feasibility benchmarking.
+// Unset fields auto-promote sub-FP32 (kFP16/kBF16) reductions and softmax to
+// kFP32 and deduce KV cache type from `kv_cache->k` (or `k` during prefill).
+struct TransformerDataTypes {
+  // Computation type for RMSNorm reductions (Square -> Mean -> Rsqrt).
+  std::optional<Type> norm_type = std::nullopt;
+  // Computation type for attention logits and Softmax.
+  std::optional<Type> softmax_type = std::nullopt;
+  // Storage type for `updated_kv_cache_k` and `updated_kv_cache_v`.
+  std::optional<Type> kv_cache_type = std::nullopt;
+};
+
 namespace internal {
+
+inline absl::Status ValidateDataTypes(const TransformerDataTypes& dtypes) {
+  auto check_float = [](std::optional<Type> t, absl::string_view name) {
+    if (t.has_value() && !IsFloatType(*t)) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "TransformerDataTypes `", name, "` must be a floating-point type."));
+    }
+    return absl::OkStatus();
+  };
+  LRT_TENSOR_RETURN_IF_ERROR(check_float(dtypes.norm_type, "norm_type"));
+  LRT_TENSOR_RETURN_IF_ERROR(check_float(dtypes.softmax_type, "softmax_type"));
+  if (dtypes.kv_cache_type == Type::kUnknown) {
+    return absl::InvalidArgumentError(
+        "TransformerDataTypes `kv_cache_type` must not be Type::kUnknown.");
+  }
+  return absl::OkStatus();
+}
+
+template <class... Mixins>
+Tensor<Mixins...> CastIfKnown(const Tensor<Mixins...>& tensor,
+                              Type target_type) {
+  return (target_type != Type::kUnknown) ? Cast(tensor, target_type) : tensor;
+}
+
+template <class... Mixins>
+Tensor<Mixins...> RmsNormWithType(const Tensor<Mixins...>& input,
+                                  const Tensor<Mixins...>& scale,
+                                  const Tensor<Mixins...>& epsilon,
+                                  std::optional<Type> norm_type) {
+  const Type input_type = input.GetType();
+  const Type target_type = norm_type.value_or(PromoteSubFp32(input_type));
+  Tensor<Mixins...> norm_input = CastIfKnown(input, target_type);
+  Tensor<Mixins...> norm_scale = (scale != TensorHandle::Invalid())
+                                     ? CastIfKnown(scale, target_type)
+                                     : scale;
+  Tensor<Mixins...> norm_eps = CastIfKnown(epsilon, target_type);
+  Tensor<Mixins...> normed = RmsNorm(norm_input, norm_scale, norm_eps);
+  return CastIfKnown(normed, input_type);
+}
+
+template <class RopeParams, class... Mixins>
+RopeParams AlignRopeParams(const RopeParams& rope, Type target_type) {
+  if constexpr (std::is_same_v<RopeParams, RopeCosSinParams<Mixins...>>) {
+    return RopeCosSinParams<Mixins...>{
+        .cos = CastIfKnown(rope.cos, target_type),
+        .sin = CastIfKnown(rope.sin, target_type),
+    };
+  } else {
+    return rope;
+  }
+}
 
 // Validates tensor statuses, ranks, datatypes, head counts, KV cache, and
 // shared-KV shapes before `SelfAttentionImpl` constructs graph ops.
@@ -145,7 +208,9 @@ absl::Status ValidateSelfAttentionInputs(
     const std::optional<Tensor<Mixins...>>& k_norm_weight,
     const RopeParams& rope, int num_heads, int num_kv_heads, int head_dim,
     const std::optional<KvCache<Mixins...>>& kv_cache,
-    const std::optional<SharedKv<Mixins...>>& shared_kv) {
+    const std::optional<SharedKv<Mixins...>>& shared_kv,
+    const TransformerDataTypes& dtypes) {
+  LRT_TENSOR_RETURN_IF_ERROR(ValidateDataTypes(dtypes));
   LRT_TENSOR_RETURN_IF_ERROR(
       CheckTensors(x, q_weight, o_weight, q_norm_weight));
   if (!shared_kv.has_value()) {
@@ -198,16 +263,19 @@ absl::Status ValidateSelfAttentionInputs(
 
   if (shared_kv.has_value()) {
     LRT_TENSOR_RETURN_IF_ERROR(CheckTensors(shared_kv->k, shared_kv->v));
+    if (shared_kv->k.GetType() != shared_kv->v.GetType()) {
+      return absl::InvalidArgumentError(
+          "SelfAttention shared_kv k and v must have the same element type.");
+    }
     const Shape& k_shape = shared_kv->k.GetShape();
     const Shape& v_shape = shared_kv->v.GetShape();
     const bool k_valid = k_shape.size() == 4 && k_shape[0] == batch_size &&
                          k_shape[1] == num_kv_heads && k_shape[2] > 0 &&
                          k_shape[3] == head_dim;
     const Shape expected_v_shape =
-        shared_kv->v_transposed
-            ? Shape({batch_size, num_kv_heads, head_dim,
-                     k_valid ? k_shape[2] : 0})
-            : k_shape;
+        shared_kv->v_transposed ? Shape({batch_size, num_kv_heads, head_dim,
+                                         k_valid ? k_shape[2] : 0})
+                                : k_shape;
     if (!k_valid || v_shape != expected_v_shape) {
       if (!shared_kv->v_transposed) {
         return absl::InvalidArgumentError(absl::StrCat(
@@ -219,8 +287,8 @@ absl::Status ValidateSelfAttentionInputs(
       return absl::InvalidArgumentError(absl::StrCat(
           "SelfAttention shared_kv with v_transposed must have rank 4 k shape "
           "[batch=",
-          batch_size, ", num_kv_heads=", num_kv_heads, ", seq_len, head_dim=",
-          head_dim,
+          batch_size, ", num_kv_heads=", num_kv_heads,
+          ", seq_len, head_dim=", head_dim,
           "] and transposed v shape [batch, num_kv_heads, head_dim, seq_len], "
           "got k shape [",
           absl::StrJoin(k_shape, ", "), "] and v shape [",
@@ -231,6 +299,16 @@ absl::Status ValidateSelfAttentionInputs(
   if (kv_cache.has_value()) {
     LRT_TENSOR_RETURN_IF_ERROR(
         CheckTensors(kv_cache->k, kv_cache->v, kv_cache->params));
+    if (kv_cache->k.GetType() != kv_cache->v.GetType()) {
+      return absl::InvalidArgumentError(
+          "SelfAttention KV cache k and v must have the same element type.");
+    }
+    if (dtypes.kv_cache_type.has_value() &&
+        kv_cache->k.GetType() != *dtypes.kv_cache_type) {
+      return absl::InvalidArgumentError(
+          "SelfAttention KV cache element type must match "
+          "TransformerDataTypes::kv_cache_type.");
+    }
     const Shape& k_shape = kv_cache->k.GetShape();
     const Shape& v_shape = kv_cache->v.GetShape();
     if (k_shape.size() != 4 || k_shape != v_shape || k_shape[0] != batch_size ||
@@ -299,12 +377,13 @@ absl::StatusOr<SelfAttentionOutputs<Mixins...>> SelfAttentionImpl(
     std::optional<KvCache<Mixins...>> kv_cache,
     const Tensor<Mixins...>& attention_mask, float rms_norm_epsilon,
     std::optional<float> scale, std::optional<float> soft_cap, bool v_norm,
-    std::optional<SharedKv<Mixins...>> shared_kv) {
+    std::optional<SharedKv<Mixins...>> shared_kv,
+    const TransformerDataTypes& dtypes = {}) {
   using TensorType = Tensor<Mixins...>;
 
   LRT_TENSOR_RETURN_IF_ERROR(ValidateSelfAttentionInputs(
       x, q_weight, k_weight, v_weight, o_weight, q_norm_weight, k_norm_weight,
-      rope, num_heads, num_kv_heads, head_dim, kv_cache, shared_kv));
+      rope, num_heads, num_kv_heads, head_dim, kv_cache, shared_kv, dtypes));
   const Type datatype = x.GetType();
   const int batch_size = x.GetShape()[0];
   const int seq_len = x.GetShape()[1];
@@ -355,8 +434,10 @@ absl::StatusOr<SelfAttentionOutputs<Mixins...>> SelfAttentionImpl(
   std::optional<TensorType> eps_tensor;
   if (q_norm_weight.has_value() ||
       (!shared_kv.has_value() && (k_norm_weight.has_value() || v_norm))) {
-    eps_tensor = TensorType(
-        {.type = datatype, .shape = {1}, .buffer = rms_norm_epsilon});
+    eps_tensor =
+        TensorType({.type = dtypes.norm_type.value_or(PromoteSubFp32(datatype)),
+                    .shape = {1},
+                    .buffer = rms_norm_epsilon});
   }
 
   LRT_TENSOR_ASSIGN_OR_RETURN(TensorType q, FullyConnected(x, q_weight));
@@ -366,9 +447,11 @@ absl::StatusOr<SelfAttentionOutputs<Mixins...>> SelfAttentionImpl(
       q, Reshape(q, {batch_size, seq_len, num_heads, head_dim}));
   LRT_TENSOR_ASSIGN_OR_RETURN(q, Transpose(q, {0, 2, 1, 3}));
   if (q_norm_weight.has_value()) {
-    LRT_TENSOR_ASSIGN_OR_RETURN(q, RmsNorm(q, *q_norm_weight, *eps_tensor));
+    LRT_TENSOR_ASSIGN_OR_RETURN(
+        q, RmsNormWithType(q, *q_norm_weight, *eps_tensor, dtypes.norm_type));
   }
-  LRT_TENSOR_ASSIGN_OR_RETURN(q, RoPE(q, rope));
+  LRT_TENSOR_ASSIGN_OR_RETURN(
+      q, RoPE(q, AlignRopeParams<RopeParams, Mixins...>(rope, q.GetType())));
   scope.Bind("q_rope", q);
 
   TensorType k_for_attn;
@@ -398,16 +481,24 @@ absl::StatusOr<SelfAttentionOutputs<Mixins...>> SelfAttentionImpl(
     LRT_TENSOR_RETURN_IF_ERROR(CheckTensors(k, v));
 
     if (k_norm_weight.has_value()) {
-      LRT_TENSOR_ASSIGN_OR_RETURN(k, RmsNorm(k, *k_norm_weight, *eps_tensor));
+      LRT_TENSOR_ASSIGN_OR_RETURN(
+          k, RmsNormWithType(k, *k_norm_weight, *eps_tensor, dtypes.norm_type));
     }
     if (v_norm) {
       LRT_TENSOR_ASSIGN_OR_RETURN(
-          v, RmsNorm(v, TensorType(TensorHandle::Invalid()), *eps_tensor));
+          v, RmsNormWithType(v, TensorType(TensorHandle::Invalid()),
+                             *eps_tensor, dtypes.norm_type));
     }
     scope.Bind("v_cache_src", v);
 
-    LRT_TENSOR_ASSIGN_OR_RETURN(k, RoPE(k, rope));
+    LRT_TENSOR_ASSIGN_OR_RETURN(
+        k, RoPE(k, AlignRopeParams<RopeParams, Mixins...>(rope, k.GetType())));
     scope.Bind("k_rope", k);
+
+    const Type target_kv_type = dtypes.kv_cache_type.value_or(
+        kv_cache.has_value() ? kv_cache->k.GetType() : k.GetType());
+    LRT_TENSOR_ASSIGN_OR_RETURN(k, CastIfKnown(k, target_kv_type));
+    LRT_TENSOR_ASSIGN_OR_RETURN(v, CastIfKnown(v, target_kv_type));
 
     k_for_attn = k;
     v_for_attn = v;
@@ -430,9 +521,9 @@ absl::StatusOr<SelfAttentionOutputs<Mixins...>> SelfAttentionImpl(
           /*head_dimension=*/head_dim, /*token_index_offset=*/0,
           /*active_tokens=*/1);
       if (updated_caches.size() != 2) {
-        return absl::InternalError(absl::StrCat(
-            "AddValuesToKvCache expected 2 outputs, got ",
-            updated_caches.size(), "."));
+        return absl::InternalError(
+            absl::StrCat("AddValuesToKvCache expected 2 outputs, got ",
+                         updated_caches.size(), "."));
       }
       updated_k = updated_caches[0];
       updated_v = updated_caches[1];
@@ -453,10 +544,22 @@ absl::StatusOr<SelfAttentionOutputs<Mixins...>> SelfAttentionImpl(
   }
   scope.Bind("k_for_attn", k_for_attn).Bind("v_for_attn", v_for_attn);
 
+  LRT_TENSOR_ASSIGN_OR_RETURN(TensorType attn_k,
+                              CastIfKnown(k_for_attn, q.GetType()));
+  LRT_TENSOR_ASSIGN_OR_RETURN(TensorType attn_v,
+                              CastIfKnown(v_for_attn, q.GetType()));
+
+  const std::optional<Type> resolved_softmax_type =
+      dtypes.softmax_type.has_value()
+          ? dtypes.softmax_type
+          : (q.GetType() != Type::kUnknown
+                 ? std::optional<Type>(PromoteSubFp32(q.GetType()))
+                 : std::nullopt);
   LRT_TENSOR_ASSIGN_OR_RETURN(
       TensorType attention_output,
-      ScaledDotProductAttention(q, k_for_attn, v_for_attn, attention_mask,
-                                scale, soft_cap, datatype, adj_v));
+      ScaledDotProductAttention(q, attn_k, attn_v, attention_mask, scale,
+                                soft_cap, datatype, adj_v,
+                                resolved_softmax_type));
 
   LRT_TENSOR_ASSIGN_OR_RETURN(TensorType context,
                               Transpose(attention_output, {0, 2, 1, 3}));
@@ -604,8 +707,10 @@ absl::StatusOr<TransformerBlockOutputs<Mixins...>> TransformerBlockImpl(
     FFNActivation activation, std::optional<float> scale,
     std::optional<float> soft_cap, bool v_norm,
     std::optional<SharedKv<Mixins...>> shared_kv,
-    std::optional<Tensor<Mixins...>> per_layer_input) {
+    std::optional<Tensor<Mixins...>> per_layer_input,
+    const TransformerDataTypes& dtypes = {}) {
   using TensorType = Tensor<Mixins...>;
+  LRT_TENSOR_RETURN_IF_ERROR(ValidateDataTypes(dtypes));
   LRT_TENSOR_RETURN_IF_ERROR(
       ValidateTransformerBlockInputs(x, weights, shared_kv, per_layer_input));
   const Type datatype = x.GetType();
@@ -666,11 +771,13 @@ absl::StatusOr<TransformerBlockOutputs<Mixins...>> TransformerBlockImpl(
   }
 
   TensorType eps_tensor(
-      {.type = datatype, .shape = {1}, .buffer = rms_norm_epsilon});
+      {.type = dtypes.norm_type.value_or(PromoteSubFp32(datatype)),
+       .shape = {1},
+       .buffer = rms_norm_epsilon});
 
-  LRT_TENSOR_ASSIGN_OR_RETURN(
-      TensorType attn_input,
-      RmsNorm(x, weights.pre_attn_norm_weight, eps_tensor));
+  LRT_TENSOR_ASSIGN_OR_RETURN(TensorType attn_input,
+                              RmsNormWithType(x, weights.pre_attn_norm_weight,
+                                              eps_tensor, dtypes.norm_type));
   scope.Bind("normed_input", attn_input);
 
   LRT_TENSOR_ASSIGN_OR_RETURN(
@@ -680,14 +787,15 @@ absl::StatusOr<TransformerBlockOutputs<Mixins...>> TransformerBlockImpl(
                         weights.q_norm_weight, weights.k_norm_weight, rope,
                         num_heads, num_kv_heads, head_dim, std::move(kv_cache),
                         attention_mask, rms_norm_epsilon, scale, soft_cap,
-                        v_norm, std::move(shared_kv)));
+                        v_norm, std::move(shared_kv), dtypes));
   scope.Bind("attn_output", sa_outputs.output);
 
   TensorType attn_output = sa_outputs.output;
   if (weights.post_attn_norm_weight.has_value()) {
     LRT_TENSOR_ASSIGN_OR_RETURN(
         attn_output,
-        RmsNorm(attn_output, *weights.post_attn_norm_weight, eps_tensor));
+        RmsNormWithType(attn_output, *weights.post_attn_norm_weight, eps_tensor,
+                        dtypes.norm_type));
     scope.Bind("post_attn_norm_output", attn_output);
   }
   LRT_TENSOR_ASSIGN_OR_RETURN(TensorType x_after_attn, Add(x, attn_output));
@@ -695,7 +803,8 @@ absl::StatusOr<TransformerBlockOutputs<Mixins...>> TransformerBlockImpl(
 
   LRT_TENSOR_ASSIGN_OR_RETURN(
       TensorType ffn_input,
-      RmsNorm(x_after_attn, weights.pre_ffn_norm_weight, eps_tensor));
+      RmsNormWithType(x_after_attn, weights.pre_ffn_norm_weight, eps_tensor,
+                      dtypes.norm_type));
   scope.Bind("ffn_input", ffn_input);
 
   LRT_TENSOR_ASSIGN_OR_RETURN(
@@ -705,8 +814,8 @@ absl::StatusOr<TransformerBlockOutputs<Mixins...>> TransformerBlockImpl(
 
   if (weights.post_ffn_norm_weight.has_value()) {
     LRT_TENSOR_ASSIGN_OR_RETURN(
-        ffn_output,
-        RmsNorm(ffn_output, *weights.post_ffn_norm_weight, eps_tensor));
+        ffn_output, RmsNormWithType(ffn_output, *weights.post_ffn_norm_weight,
+                                    eps_tensor, dtypes.norm_type));
     scope.Bind("post_ffn_norm_output", ffn_output);
   }
 
@@ -718,21 +827,27 @@ absl::StatusOr<TransformerBlockOutputs<Mixins...>> TransformerBlockImpl(
         TensorType ple_gate,
         FullyConnected(output, *weights.per_layer_input_gate_weight));
     LRT_TENSOR_ASSIGN_OR_RETURN(ple_gate, Gelu(ple_gate, /*approximate=*/true));
-    LRT_TENSOR_ASSIGN_OR_RETURN(TensorType ple_gated,
-                                Mul(ple_gate, *per_layer_input));
+    LRT_TENSOR_ASSIGN_OR_RETURN(
+        TensorType ple_input,
+        CastIfKnown(*per_layer_input, ple_gate.GetType()));
+    LRT_TENSOR_ASSIGN_OR_RETURN(TensorType ple_gated, Mul(ple_gate, ple_input));
     LRT_TENSOR_ASSIGN_OR_RETURN(
         TensorType ple_projected,
         FullyConnected(ple_gated, *weights.per_layer_projection_weight));
     LRT_TENSOR_ASSIGN_OR_RETURN(
         TensorType ple_normed,
-        RmsNorm(ple_projected, *weights.post_per_layer_input_norm_weight,
-                eps_tensor));
+        RmsNormWithType(ple_projected,
+                        *weights.post_per_layer_input_norm_weight, eps_tensor,
+                        dtypes.norm_type));
     scope.Bind("per_layer_input_output", ple_normed);
     LRT_TENSOR_ASSIGN_OR_RETURN(output, Add(output, ple_normed));
   }
 
   if (weights.layer_scalar.has_value()) {
-    LRT_TENSOR_ASSIGN_OR_RETURN(output, Mul(output, *weights.layer_scalar));
+    LRT_TENSOR_ASSIGN_OR_RETURN(
+        TensorType layer_scalar,
+        CastIfKnown(*weights.layer_scalar, output.GetType()));
+    LRT_TENSOR_ASSIGN_OR_RETURN(output, Mul(output, layer_scalar));
   }
 
   scope.Bind("output", output)
@@ -808,12 +923,13 @@ absl::StatusOr<SelfAttentionOutputs<Mixins...>> SelfAttention(
     float rms_norm_epsilon = 1e-6f, std::optional<float> scale = std::nullopt,
     std::optional<float> soft_cap = std::nullopt, bool v_norm = false,
     std::optional<absl::type_identity_t<SharedKv<Mixins...>>> shared_kv =
-        std::nullopt) {
+        std::nullopt,
+    const TransformerDataTypes& dtypes = {}) {
   return internal::SelfAttentionImpl(
       x, q_weight, k_weight, v_weight, o_weight, q_norm_weight, k_norm_weight,
       rope, num_heads, num_kv_heads, head_dim, std::move(kv_cache),
       attention_mask, rms_norm_epsilon, scale, soft_cap, v_norm,
-      std::move(shared_kv));
+      std::move(shared_kv), dtypes);
 }
 
 template <class... Mixins>
@@ -834,12 +950,13 @@ absl::StatusOr<SelfAttentionOutputs<Mixins...>> SelfAttention(
     float rms_norm_epsilon = 1e-6f, std::optional<float> scale = std::nullopt,
     std::optional<float> soft_cap = std::nullopt, bool v_norm = false,
     std::optional<absl::type_identity_t<SharedKv<Mixins...>>> shared_kv =
-        std::nullopt) {
+        std::nullopt,
+    const TransformerDataTypes& dtypes = {}) {
   return internal::SelfAttentionImpl(
       x, q_weight, k_weight, v_weight, o_weight, q_norm_weight, k_norm_weight,
       rope, num_heads, num_kv_heads, head_dim, std::move(kv_cache),
       attention_mask, rms_norm_epsilon, scale, soft_cap, v_norm,
-      std::move(shared_kv));
+      std::move(shared_kv), dtypes);
 }
 
 // Pre-norm transformer block (RMSNorm -> SelfAttention -> [RMSNorm] -> residual
@@ -863,11 +980,12 @@ absl::StatusOr<TransformerBlockOutputs<Mixins...>> TransformerBlock(
     std::optional<absl::type_identity_t<SharedKv<Mixins...>>> shared_kv =
         std::nullopt,
     std::optional<absl::type_identity_t<Tensor<Mixins...>>> per_layer_input =
-        std::nullopt) {
+        std::nullopt,
+    const TransformerDataTypes& dtypes = {}) {
   return internal::TransformerBlockImpl(
       x, weights, rope, num_heads, num_kv_heads, head_dim, std::move(kv_cache),
       attention_mask, rms_norm_epsilon, activation, scale, soft_cap, v_norm,
-      std::move(shared_kv), std::move(per_layer_input));
+      std::move(shared_kv), std::move(per_layer_input), dtypes);
 }
 
 template <class... Mixins>
@@ -887,11 +1005,12 @@ absl::StatusOr<TransformerBlockOutputs<Mixins...>> TransformerBlock(
     std::optional<absl::type_identity_t<SharedKv<Mixins...>>> shared_kv =
         std::nullopt,
     std::optional<absl::type_identity_t<Tensor<Mixins...>>> per_layer_input =
-        std::nullopt) {
+        std::nullopt,
+    const TransformerDataTypes& dtypes = {}) {
   return internal::TransformerBlockImpl(
       x, weights, rope, num_heads, num_kv_heads, head_dim, std::move(kv_cache),
       attention_mask, rms_norm_epsilon, activation, scale, soft_cap, v_norm,
-      std::move(shared_kv), std::move(per_layer_input));
+      std::move(shared_kv), std::move(per_layer_input), dtypes);
 }
 
 }  // namespace litert::tensor

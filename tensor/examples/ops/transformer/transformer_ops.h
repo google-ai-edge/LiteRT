@@ -262,6 +262,19 @@ Tensor<Mixins...> RepeatKVHeads(const Tensor<Mixins...>& x, int num_groups) {
 // must be a multiple of `num_kv_heads` and query head `h` attends to KV head
 // `h / (num_heads / num_kv_heads)` (i.e. the copies of a KV head are adjacent).
 //
+namespace internal {
+
+inline bool IsFloatType(Type type) {
+  return type == Type::kFP16 || type == Type::kBF16 || type == Type::kFP32 ||
+         type == Type::kFP64;
+}
+
+inline Type PromoteSubFp32(Type type) {
+  return (type == Type::kFP16 || type == Type::kBF16) ? Type::kFP32 : type;
+}
+
+}  // namespace internal
+
 // Returns an error tensor if the constant type cannot be resolved or if
 // `soft_cap` is zero.
 template <class... Mixins>
@@ -271,8 +284,14 @@ Tensor<Mixins...> ScaledDotProductAttention(
     const Tensor<Mixins...>& attention_mask = TensorHandle::Invalid(),
     std::optional<float> scale = std::nullopt,
     std::optional<float> soft_cap = std::nullopt,
-    Type datatype = Type::kUnknown, bool adj_v = false) {
+    Type datatype = Type::kUnknown, bool adj_v = false,
+    std::optional<Type> softmax_type = std::nullopt) {
   LRT_TENSOR_RETURN_IF_ERROR(CheckTensors(q, k, v));
+  if (softmax_type.has_value() && !internal::IsFloatType(*softmax_type)) {
+    return TensorHandle(absl::InvalidArgumentError(
+        "ScaledDotProductAttention `softmax_type` must be a floating-point "
+        "type."));
+  }
   graph::ScopeGuard scope("sdpa");
   scope.Bind("q", q.GetRaw()).Bind("k", k.GetRaw()).Bind("v", v.GetRaw());
   if (attention_mask != TensorHandle::Invalid()) {
@@ -328,23 +347,27 @@ Tensor<Mixins...> ScaledDotProductAttention(
                                   grouped->head_dim));
   }
   const bool need_unfold_for_mask =
-      grouped.has_value() &&
-      (grouped->seq_len_q != 1 ||
-       (attention_mask != TensorHandle::Invalid() &&
-        attention_mask.GetShape().size() == rank &&
-        (attention_mask.GetShape()[head_axis] > 1 ||
-         attention_mask.GetShape()[head_axis + 1] > 1)));
+      grouped.has_value() && (grouped->seq_len_q != 1 ||
+                              (attention_mask != TensorHandle::Invalid() &&
+                               attention_mask.GetShape().size() == rank &&
+                               (attention_mask.GetShape()[head_axis] > 1 ||
+                                attention_mask.GetShape()[head_axis + 1] > 1)));
   Tensor scores = BatchMatMul(q_rows, k, /*adj_x=*/false, /*adj_y=*/true);
+  LRT_TENSOR_RETURN_IF_ERROR(scores);
   if (need_unfold_for_mask) {
     // [..., Hkv, G * Sq, Skv] -> [..., H, Sq, Skv] so that the mask broadcasts.
     scores = Reshape(scores, BatchDimsShape(grouped->num_heads,
                                             grouped->seq_len_q, kInferredDim));
   }
 
-  const bool scale_constant_needed = scale.has_value() && *scale != 1.0f;
-  if (datatype == Type::kUnknown) {
+  if (softmax_type.has_value()) {
+    scores = Cast(scores, *softmax_type);
+    datatype = *softmax_type;
+  } else if (datatype == Type::kUnknown) {
     datatype = q.GetType();
   }
+
+  const bool scale_constant_needed = scale.has_value() && *scale != 1.0f;
   if (datatype == Type::kUnknown &&
       (scale_constant_needed || soft_cap.has_value())) {
     return TensorHandle(absl::InvalidArgumentError(
@@ -375,7 +398,10 @@ Tensor<Mixins...> ScaledDotProductAttention(
   }
 
   if (attention_mask != TensorHandle::Invalid()) {
-    scores = Add(scores, attention_mask);
+    Tensor<Mixins...> mask = softmax_type.has_value()
+                                 ? Cast(attention_mask, *softmax_type)
+                                 : attention_mask;
+    scores = Add(scores, mask);
   }
   scope.Bind("scores", scores);
 
@@ -387,6 +413,9 @@ Tensor<Mixins...> ScaledDotProductAttention(
                 BatchDimsShape(grouped->num_kv_heads,
                                grouped->num_groups() * grouped->seq_len_q,
                                kInferredDim));
+  }
+  if (v.GetType() != Type::kUnknown) {
+    attention_weights = Cast(attention_weights, v.GetType());
   }
 
   Tensor out =
