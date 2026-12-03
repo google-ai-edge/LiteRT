@@ -27,7 +27,6 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "absl/cleanup/cleanup.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/container/node_hash_map.h"  // from @com_google_absl
@@ -167,19 +166,29 @@ struct HasCreateConstTensorFromHostData<
     Backend, std::void_t<decltype(&Backend::CreateConstTensorFromHostData)>>
     : std::true_type {};
 
+// Whether `Backend` has `ConstTensorUploadBatch` (see `MlDriftClBackend`).
 template <typename Backend, typename = void>
-struct HasAsyncCreateConstTensorFromHostData : std::false_type {};
+struct HasConstTensorUploadBatch : std::false_type {};
 template <typename Backend>
-struct HasAsyncCreateConstTensorFromHostData<
-    Backend,
-    std::void_t<decltype(Backend::CreateConstTensorFromHostData(
-        std::declval<typename Backend::Environment*>(),
-        std::declval<const ml_drift::TensorDescriptor&>(),
-        std::declval<absl::Span<const uint8_t>>(), std::declval<bool>(),
-        std::declval<typename Backend::Tensor*>(),
-        std::declval<std::shared_ptr<const void>*>(), std::declval<bool*>()))>>
+struct HasConstTensorUploadBatch<
+    Backend, std::void_t<typename Backend::ConstTensorUploadBatch>>
     : std::true_type {};
 
+template <typename Backend, typename = void>
+struct ConstTensorUploadBatchOrNoOp {
+  struct Type {
+    explicit Type(typename Backend::Environment*) {}
+    bool ShouldDrainPendingHostBytes(size_t, bool) const { return false; }
+    absl::Status Flush() { return absl::OkStatus(); }
+    absl::Status Drain() { return absl::OkStatus(); }
+    absl::Status Finish() { return absl::OkStatus(); }
+  };
+};
+template <typename Backend>
+struct ConstTensorUploadBatchOrNoOp<
+    Backend, std::void_t<typename Backend::ConstTensorUploadBatch>> {
+  using Type = typename Backend::ConstTensorUploadBatch;
+};
 }  // namespace ml_drift_runner_internal
 
 template <typename Backend>
@@ -470,20 +479,52 @@ class CompiledMlDriftModelRunner {
 
     const absl::Time upload_start = absl::Now();
     if (shared_weights_ != nullptr) {
-      // Names of the weights whose GPU tensors were enqueued with non-blocking
-      // uploads. Their `host_data` entries (and `host.owner`, e.g. `.mdwc` mmap
-      // views) stay alive until a single `WaitForCompletion` confirms all
-      // pipelined uploads. If that (or anything before it) fails, their
-      // unverified tensors are evicted from `shared_weights_->tensors` so that
-      // other runners re-upload them from the kept `host_data`.
-      std::vector<std::string> async_uploaded_weights;
-      absl::Cleanup evict_async_uploads = [&] {
-        if (async_uploaded_weights.empty()) return;
-        Backend::WaitForCompletion(env_ptr_).IgnoreError();
-        for (const std::string& name : async_uploaded_weights) {
-          shared_weights_->tensors.erase(name);
-        }
+      using UploadBatch =
+          typename ml_drift_runner_internal::ConstTensorUploadBatchOrNoOp<
+              Backend>::Type;
+      UploadBatch upload_batch(env_ptr_);
+      struct PendingSharedUpload {
+        std::string name;
+        ml_drift::ValueId handle_id;
+        // Declared before `tensor` so on error unwind `tensor` is destroyed
+        // before any wrapped zero-copy GPU/host owners.
+        std::shared_ptr<const void> zero_copy_owner;
+        std::unique_ptr<BackendTensor> tensor;
+        ml_drift::TensorDescriptor desc_without_data;
+        bool erase_host_data = false;
       };
+      auto commit_pending_upload = [&](PendingSharedUpload& pending) {
+        if (pending.erase_host_data) {
+          shared_weights_->host_data.erase(pending.name);
+        }
+        if (pending.zero_copy_owner != nullptr) {
+          shared_weights_->zero_copy_owners.push_back(
+              std::move(pending.zero_copy_owner));
+          ++compile_timing_.num_zero_copy_tensors;
+        }
+        auto shared_desc_it = shared_weights_->descriptors.find(pending.name);
+        if (shared_desc_it != shared_weights_->descriptors.end()) {
+          shared_desc_it->second =
+              CopyDescriptorWithoutData(shared_desc_it->second);
+        } else {
+          shared_weights_->descriptors.emplace(
+              pending.name, std::move(pending.desc_without_data));
+        }
+        auto [tensor_it, _] = shared_weights_->tensors.emplace(
+            pending.name, std::move(pending.tensor));
+        ++shared_weights_->cache_misses;
+        auto const_it = gpu_model_.const_tensors.find(pending.handle_id);
+        if (const_it != gpu_model_.const_tensors.end()) {
+          gpu_model_.tensors[pending.handle_id] =
+              CopyDescriptorWithoutData(const_it->second);
+          gpu_model_.const_tensors.erase(const_it);
+        }
+        combined_external_tensors.immutable_tensors[pending.handle_id] =
+            tensor_it->second.get();
+      };
+      std::vector<PendingSharedUpload> pending_uploads;
+      size_t pending_host_bytes = 0;
+      bool pending_all_host_data = true;
       for (const auto& [weight_name, handle] :
            conversion_ctx_.weight_name_to_handle) {
         if (conversion_ctx_.external_weight_names.contains(weight_name)) {
@@ -521,18 +562,16 @@ class CompiledMlDriftModelRunner {
                 absl::StrCat("No data for the weights '", weight_name, "'"));
           }
           auto gpu_tensor = std::make_unique<BackendTensor>();
+          std::shared_ptr<const void> zero_copy_owner;
+          bool erase_host_data = false;
+          size_t uploaded_bytes = 0;
           if (host_it != shared_weights_->host_data.end()) {
-            bool async_pending = false;
             LRT_TENSOR_RETURN_IF_ERROR(CreateConstTensorFromHostData(
                 *upload_desc, host_it->second, gpu_tensor.get(),
-                &async_pending));
-            compile_timing_.upload_shared_weights_bytes +=
-                host_it->second.data.size();
-            if (async_pending) {
-              async_uploaded_weights.push_back(weight_name);
-            } else {
-              shared_weights_->host_data.erase(host_it);
-            }
+                &zero_copy_owner, &upload_batch));
+            uploaded_bytes = host_it->second.data.size();
+            compile_timing_.upload_shared_weights_bytes += uploaded_bytes;
+            erase_host_data = true;
           } else {
             if (upload_desc->GetData().size() <
                 upload_desc->GetMemorySizeInBytes()) {
@@ -541,40 +580,67 @@ class CompiledMlDriftModelRunner {
                   upload_desc->GetData().size(), " bytes, expected ",
                   upload_desc->GetMemorySizeInBytes()));
             }
-            LRT_TENSOR_RETURN_IF_ERROR(Backend::CreateConstTensor(
-                env_ptr_, *upload_desc, gpu_tensor.get()));
-            compile_timing_.upload_shared_weights_bytes +=
-                upload_desc->GetData().size();
+            if constexpr (ml_drift_runner_internal::HasConstTensorUploadBatch<
+                              Backend>::value) {
+              LRT_TENSOR_RETURN_IF_ERROR(Backend::CreateConstTensor(
+                  env_ptr_, *upload_desc, gpu_tensor.get(), &upload_batch));
+            } else {
+              LRT_TENSOR_RETURN_IF_ERROR(Backend::CreateConstTensor(
+                  env_ptr_, *upload_desc, gpu_tensor.get()));
+            }
+            uploaded_bytes = upload_desc->GetData().size();
+            compile_timing_.upload_shared_weights_bytes += uploaded_bytes;
             if (shared_weights_->on_upload) {
               shared_weights_->on_upload(weight_name, *upload_desc);
             }
           }
-          if (shared_desc_it != shared_weights_->descriptors.end()) {
-            shared_desc_it->second =
-                CopyDescriptorWithoutData(shared_desc_it->second);
+          PendingSharedUpload pending{
+              .name = weight_name,
+              .handle_id = handle.id,
+              .zero_copy_owner = std::move(zero_copy_owner),
+              .tensor = std::move(gpu_tensor),
+              .desc_without_data = CopyDescriptorWithoutData(*upload_desc),
+              .erase_host_data = erase_host_data,
+          };
+          if constexpr (!ml_drift_runner_internal::HasConstTensorUploadBatch<
+                            Backend>::value) {
+            // Synchronous per-tensor upload backends (e.g. Metal): commit and
+            // drop host descriptor memory immediately to keep peak RAM at ~1x.
+            commit_pending_upload(pending);
           } else {
-            shared_weights_->descriptors.emplace(
-                weight_name, CopyDescriptorWithoutData(*upload_desc));
+            pending_all_host_data = pending_all_host_data && erase_host_data;
+            pending_uploads.push_back(std::move(pending));
+            pending_host_bytes += uploaded_bytes;
+            if (upload_batch.ShouldDrainPendingHostBytes(
+                    pending_host_bytes, pending_all_host_data)) {
+              // Drain periodically to bound live host descriptor / mmap memory
+              // while still only publishing completed GPU tensors.
+              LRT_TENSOR_RETURN_IF_ERROR(upload_batch.Drain());
+              for (auto& entry : pending_uploads) {
+                commit_pending_upload(entry);
+              }
+              pending_uploads.clear();
+              pending_host_bytes = 0;
+              pending_all_host_data = true;
+            }
           }
-          tensor_it = shared_weights_->tensors
-                          .emplace(weight_name, std::move(gpu_tensor))
-                          .first;
-          ++shared_weights_->cache_misses;
-        } else if (!newly_uploaded_weights_.erase(weight_name)) {
-          ++shared_weights_->cache_hits;
+        } else {
+          if (!newly_uploaded_weights_.erase(weight_name)) {
+            ++shared_weights_->cache_hits;
+          }
+          gpu_model_.tensors[handle.id] =
+              CopyDescriptorWithoutData(const_it->second);
+          gpu_model_.const_tensors.erase(const_it);
+          combined_external_tensors.immutable_tensors[handle.id] =
+              tensor_it->second.get();
         }
-        gpu_model_.tensors[handle.id] =
-            CopyDescriptorWithoutData(const_it->second);
-        gpu_model_.const_tensors.erase(const_it);
-        combined_external_tensors.immutable_tensors[handle.id] =
-            tensor_it->second.get();
       }
-      if (!async_uploaded_weights.empty()) {
-        LRT_TENSOR_RETURN_IF_ERROR(Backend::WaitForCompletion(env_ptr_));
-        for (const std::string& name : async_uploaded_weights) {
-          shared_weights_->host_data.erase(name);
-        }
-        async_uploaded_weights.clear();
+      // Commit remaining newly uploaded tensors into `shared_weights_` only
+      // after every staged/async copy in `upload_batch` has completed so an
+      // error mid-loop never leaves uninitialized GPU buffers cached.
+      LRT_TENSOR_RETURN_IF_ERROR(upload_batch.Finish());
+      for (auto& pending : pending_uploads) {
+        commit_pending_upload(pending);
       }
       if (shared_weights_->release_fused_host_buffers) {
         for (const auto& kv : name_to_tensor_map_) {
@@ -615,21 +681,21 @@ class CompiledMlDriftModelRunner {
   // Creates the GPU tensor of shared weights from their `host_data`: over the
   // host memory when `zero_copy_host_data` and the backend allow it, else by
   // copying it.
+  template <typename UploadBatch>
   absl::Status CreateConstTensorFromHostData(
       const ml_drift::TensorDescriptor& desc,
       const typename SharedWeightsCache::HostData& host, BackendTensor* tensor,
-      bool* async_pending = nullptr) {
-    if (async_pending != nullptr) {
-      *async_pending = false;
-    }
+      std::shared_ptr<const void>* zero_copy_owner_out,
+      UploadBatch* upload_batch) {
+    zero_copy_owner_out->reset();
     if constexpr (ml_drift_runner_internal::HasCreateConstTensorFromHostData<
                       Backend>::value) {
       std::shared_ptr<const void> gpu_owner;
-      if constexpr (ml_drift_runner_internal::
-                        HasAsyncCreateConstTensorFromHostData<Backend>::value) {
+      if constexpr (ml_drift_runner_internal::HasConstTensorUploadBatch<
+                        Backend>::value) {
         LRT_TENSOR_RETURN_IF_ERROR(Backend::CreateConstTensorFromHostData(
             env_ptr_, desc, host.data, shared_weights_->zero_copy_host_data,
-            tensor, &gpu_owner, async_pending));
+            tensor, &gpu_owner, host.owner, upload_batch));
       } else {
         LRT_TENSOR_RETURN_IF_ERROR(Backend::CreateConstTensorFromHostData(
             env_ptr_, desc, host.data, shared_weights_->zero_copy_host_data,
@@ -645,9 +711,8 @@ class CompiledMlDriftModelRunner {
           std::shared_ptr<const void> host;
           std::shared_ptr<const void> gpu;
         };
-        shared_weights_->zero_copy_owners.push_back(std::make_shared<Owners>(
-            Owners{.host = host.owner, .gpu = std::move(gpu_owner)}));
-        ++compile_timing_.num_zero_copy_tensors;
+        *zero_copy_owner_out = std::make_shared<Owners>(
+            Owners{.host = host.owner, .gpu = std::move(gpu_owner)});
       }
       return absl::OkStatus();
     } else {
@@ -1721,6 +1786,10 @@ class CompiledMlDriftModelRunner {
       return absl::OkStatus();
     };
     size_t converted_bytes = 0;
+    using UploadBatch =
+        typename ml_drift_runner_internal::ConstTensorUploadBatchOrNoOp<
+            Backend>::Type;
+    UploadBatch raw_upload_batch(env_ptr_);
     // Every batch is non-empty: `GpuWeightConversionBatchEnd` > `begin`.
     for (size_t begin = 0; begin < to_convert.size();) {
       const size_t end = ml_drift_runner_internal::GpuWeightConversionBatchEnd(
@@ -1750,11 +1819,18 @@ class CompiledMlDriftModelRunner {
             ml_drift_runner_internal::RawWeightsDescriptor(conversion.model,
                                                            upload));
         auto tensor = std::make_unique<BackendTensor>();
-        LRT_TENSOR_RETURN_IF_ERROR(
-            Backend::CreateConstTensor(env_ptr_, raw_desc, tensor.get()));
+        if constexpr (ml_drift_runner_internal::HasConstTensorUploadBatch<
+                          Backend>::value) {
+          LRT_TENSOR_RETURN_IF_ERROR(Backend::CreateConstTensor(
+              env_ptr_, raw_desc, tensor.get(), &raw_upload_batch));
+        } else {
+          LRT_TENSOR_RETURN_IF_ERROR(
+              Backend::CreateConstTensor(env_ptr_, raw_desc, tensor.get()));
+        }
         conversion_tensors.immutable_tensors[upload.input_id] = tensor.get();
         raw_tensors.push_back(std::move(tensor));
       }
+      LRT_TENSOR_RETURN_IF_ERROR(raw_upload_batch.Flush());
       for (const auto& [conversion_id, main_id] : conversion.io_mapping) {
         auto it = dst_tensors.find(main_id);
         if (it == dst_tensors.end()) {
@@ -1762,10 +1838,16 @@ class CompiledMlDriftModelRunner {
         }
         conversion_tensors.immutable_tensors[conversion_id] = it->second.get();
       }
-      // Convert, and wait before `raw_tensors` frees the raw weights.
+      // Convert, and wait before `raw_tensors` frees the raw weights. Force
+      // `kFastTuning` on the one-shot conversion model so
+      // `InitInferenceContext` never dispatches exhaustive tuning on
+      // `profiling_queue()` against in-flight `raw_upload_batch.Flush()` copies
+      // on `env->queue()`.
+      ml_drift::CreateGpuModelInfo conversion_info = gpu_model_info_;
+      conversion_info.hints.Add(ml_drift::ModelHints::kFastTuning);
       InferenceContext conversion_context;
       LRT_TENSOR_RETURN_IF_ERROR(Backend::InitInferenceContext(
-          &conversion_context, gpu_model_info_, &conversion.model, env_ptr_,
+          &conversion_context, conversion_info, &conversion.model, env_ptr_,
           conversion_tensors));
       LRT_TENSOR_RETURN_IF_ERROR(
           Backend::AddToQueue(&conversion_context, env_ptr_));
@@ -1776,6 +1858,7 @@ class CompiledMlDriftModelRunner {
       dst_tensors.clear();
       begin = end;
     }
+    LRT_TENSOR_RETURN_IF_ERROR(raw_upload_batch.Finish());
     for (GpuWeightConversion& c : in_cache) {
       LRT_TENSOR_RETURN_IF_ERROR(bind(c, /*converted=*/false));
     }

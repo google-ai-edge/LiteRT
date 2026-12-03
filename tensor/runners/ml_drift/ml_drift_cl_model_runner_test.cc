@@ -360,39 +360,6 @@ TEST(MlDriftClBackendTest, CreateConstTensorUploadsLargeBuffers) {
       MlDriftClBackend::WriteConstDataViaStaging(&env, short_data, &tensor),
       StatusIs(absl::StatusCode::kInvalidArgument));
 }
-
-// With `async_pending`, copies of host data are enqueued without blocking (and
-// reported as pending) only on NVIDIA GPUs.
-TEST(MlDriftClBackendTest, CreateConstTensorFromHostDataIsAsyncOnlyOnNvidia) {
-  ml_drift::cl::Environment env;
-  ASSERT_OK(MlDriftClBackend::InitEnvironment(&env));
-  const bool nvidia = env.device().GetInfo().IsNvidia();
-  constexpr int kElements = 1024;
-  std::vector<float> values(kElements);
-  for (int i = 0; i < kElements; ++i) values[i] = static_cast<float>(i);
-  ml_drift::TensorDescriptor desc(ml_drift::DataType::kFloat32,
-                                  ml_drift::TensorStorageType::kBuffer,
-                                  ml_drift::Layout::kLinear);
-  desc.SetBHWDCShape(ml_drift::BHWDC(1, 1, 1, 1, kElements));
-  desc.UploadDataRaw(absl::MakeConstSpan(values));
-
-  ml_drift::cl::Tensor tensor;
-  std::shared_ptr<const void> keep_alive;
-  bool async_pending = !nvidia;
-  ASSERT_OK(MlDriftClBackend::CreateConstTensorFromHostData(
-      &env, desc, desc.GetData(), /*zero_copy=*/false, &tensor, &keep_alive,
-      &async_pending));
-  EXPECT_EQ(async_pending, nvidia);
-  EXPECT_EQ(keep_alive, nullptr);
-  ASSERT_OK(MlDriftClBackend::WaitForCompletion(&env));
-  ml_drift::TensorDescriptor read_back;
-  ASSERT_OK(tensor.ToDescriptor(&read_back, env.queue()));
-  const absl::Span<const uint8_t> bytes = read_back.GetData();
-  const absl::Span<const uint8_t> expected_bytes(
-      reinterpret_cast<const uint8_t*>(values.data()),
-      values.size() * sizeof(float));
-  EXPECT_EQ(bytes, expected_bytes);
-}
 }  // namespace
 
 }  // namespace litert::tensor
