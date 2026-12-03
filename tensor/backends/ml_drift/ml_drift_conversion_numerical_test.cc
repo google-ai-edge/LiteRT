@@ -1044,6 +1044,10 @@ TEST(MlDriftHoistedQuantizedFcTest, Int2Int4Int8AndSubnormalScalesMatchRef) {
        false, false},
       {"int8_subnormal_prefill", Type::kI8, 10, 256, 1536, false, true, true,
        false, false},
+      {"int8_subnormal_long_prefill", Type::kI8, 256, 256, 1536, false, true,
+       true, false, false},
+      {"int4_block32_subnormal_long_prefill", Type::kI4, 256, 512, 256, true,
+       true, true, false, false},
       {"int8_asymmetric_decode", Type::kI8, 1, 128, 64, false, false, false,
        false, false},
       {"int4_per_channel_decode_bias", Type::kI4, 1, 128, 64, false, true,
@@ -1167,8 +1171,14 @@ TEST(MlDriftHoistedQuantizedFcTest, Int2Int4Int8AndSubnormalScalesMatchRef) {
                 IsOk());
     ASSERT_FALSE(bridge.last_node_names().empty());
     if (precision == ml_drift::CalculationsPrecision::kF16) {
-      EXPECT_TRUE(
-          absl::StrContains(bridge.last_node_names().front(), "_hoisted"))
+      // Single-token decode routes to the hoisted kernel; multi-token
+      // subnormal-scale prefills run ML Drift's FC / convolution kernels on
+      // power-of-two rescaled FP16 scales instead.
+      const bool any_hoisted =
+          absl::c_any_of(bridge.last_node_names(), [](const std::string& name) {
+            return absl::StrContains(name, "_hoisted");
+          });
+      EXPECT_EQ(any_hoisted, tc.seq_len == 1)
           << "Got node: " << bridge.last_node_names().front();
     }
 
@@ -1218,7 +1228,8 @@ TEST(MlDriftHoistedQuantizedFcTest, SubnormalScalePromotesToFp32AndRoutes) {
          int seq_len, float scale_val, bool bufferless_stub,
          absl::flat_hash_map<std::string, ml_drift::TensorDescriptor>*
              shared_weights,
-         ml_drift::GpuModel* out_model) -> absl::Status {
+         ml_drift::GpuModel* out_model,
+         float second_channel_scale = 0.0f) -> absl::Status {
     ml_drift::GpuInfo gpu_info;
     ml_drift::GetGpuInfoFromDeviceDescription(desc, api, &gpu_info);
     if (api == ml_drift::GpuApi::kOpenCl) {
@@ -1242,6 +1253,9 @@ TEST(MlDriftHoistedQuantizedFcTest, SubnormalScalePromotesToFp32AndRoutes) {
                                                       ? PackSignedInt2(q_vals)
                                                       : PackSignedInt8(q_vals);
     std::vector<float> scales(kOut, scale_val);
+    if (second_channel_scale > 0.0f) {
+      scales[1] = second_channel_scale;
+    }
     Tensor<MlDriftMixinTag> x(
         {.name = "x", .type = Type::kFP32, .shape = {1, seq_len, kIn}});
     Tensor<MlDriftMixinTag> w(
@@ -1265,11 +1279,15 @@ TEST(MlDriftHoistedQuantizedFcTest, SubnormalScalePromotesToFp32AndRoutes) {
                                out_model);
   };
 
-  // Subnormal INT8 scale (`1.5e-5 < 2^-13`) promotes the scale tensor to FP32
-  // and routes to the hoisted FP32-math kernel by default on both seq_len=1
-  // and seq_len=10, and preserves the FP32 scale across warm-cache bufferless
-  // per-channel stubs carrying dummy `1.0f` scales.
+  // Subnormal INT8 scale (`1.5e-5 < 2^-13`) promotes the scale tensor to FP32.
+  // Multi-token prefills (seq_len=10) run ML Drift's FC kernels on an FP16
+  // scale rescaled by 2^4 (`w:scale_p2_4:<kFloat16>`, then a `2^-4` multiply),
+  // and single-token decode routes to the hoisted FP32-math kernel. Both keep
+  // working across warm-cache bufferless per-channel stubs carrying dummy
+  // `1.0f` scales.
   absl::flat_hash_map<std::string, ml_drift::TensorDescriptor> shared_weights;
+  const std::string pow2_key = absl::StrCat(
+      "w:scale_p2_4:", static_cast<int>(ml_drift::DataType::kFloat16));
   {
     ml_drift::GpuModel prefill_model;
     ASSERT_THAT(
@@ -1278,8 +1296,23 @@ TEST(MlDriftHoistedQuantizedFcTest, SubnormalScalePromotesToFp32AndRoutes) {
                     /*seq_len=*/10, /*scale_val=*/1.5e-5f,
                     /*bufferless_stub=*/false, &shared_weights, &prefill_model),
         IsOk());
-    ASSERT_EQ(prefill_model.nodes.size(), 1u);
-    const auto& node = prefill_model.nodes.front();
+    for (const auto& node : prefill_model.nodes) {
+      EXPECT_FALSE(absl::StrContains(node.name, "_hoisted")) << node.name;
+    }
+    ASSERT_TRUE(shared_weights.contains(pow2_key));
+    EXPECT_EQ(shared_weights.at(pow2_key).GetDataType(),
+              ml_drift::DataType::kFloat16);
+  }
+  {
+    ml_drift::GpuModel decode_model;
+    ASSERT_THAT(
+        build_model("QUALCOMM Adreno(TM) 750", ml_drift::GpuApi::kOpenCl,
+                    Type::kI8,
+                    /*seq_len=*/1, /*scale_val=*/1.5e-5f,
+                    /*bufferless_stub=*/false, &shared_weights, &decode_model),
+        IsOk());
+    ASSERT_EQ(decode_model.nodes.size(), 1u);
+    const auto& node = decode_model.nodes.front();
     EXPECT_TRUE(absl::StrContains(node.name, "fc1x1_int8_weights_hoisted"))
         << node.name;
     EXPECT_FALSE(
@@ -1287,9 +1320,47 @@ TEST(MlDriftHoistedQuantizedFcTest, SubnormalScalePromotesToFp32AndRoutes) {
                               ml_drift::CompilerOptions::kClFastRelaxedMath));
     ASSERT_GE(node.inputs.size(), 3u);
     const ml_drift::ValueId scale_id = node.inputs[2];
-    ASSERT_TRUE(prefill_model.const_tensors.contains(scale_id));
-    EXPECT_EQ(prefill_model.const_tensors.at(scale_id).GetDataType(),
+    ASSERT_TRUE(decode_model.const_tensors.contains(scale_id));
+    EXPECT_EQ(decode_model.const_tensors.at(scale_id).GetDataType(),
               ml_drift::DataType::kFloat32);
+  }
+  {
+    ml_drift::GpuModel warm_stub_prefill;
+    ASSERT_THAT(build_model("QUALCOMM Adreno(TM) 750",
+                            ml_drift::GpuApi::kOpenCl, Type::kI8,
+                            /*seq_len=*/10, /*scale_val=*/1.0f,
+                            /*bufferless_stub=*/true, &shared_weights,
+                            &warm_stub_prefill),
+                IsOk());
+    for (const auto& node : warm_stub_prefill.nodes) {
+      EXPECT_FALSE(absl::StrContains(node.name, "_hoisted")) << node.name;
+    }
+  }
+  // The runners lower the decode signature first and may release the weights'
+  // host data before lowering prefill: promoting the scale on decode publishes
+  // the rescaled FP16 scale, so a later dataless prefill still avoids the
+  // hoisted kernel.
+  {
+    absl::flat_hash_map<std::string, ml_drift::TensorDescriptor>
+        decode_first_weights;
+    ml_drift::GpuModel decode_model;
+    ASSERT_THAT(build_model("QUALCOMM Adreno(TM) 750",
+                            ml_drift::GpuApi::kOpenCl, Type::kI8,
+                            /*seq_len=*/1, /*scale_val=*/1.5e-5f,
+                            /*bufferless_stub=*/false, &decode_first_weights,
+                            &decode_model),
+                IsOk());
+    EXPECT_TRUE(decode_first_weights.contains(pow2_key));
+    ml_drift::GpuModel stub_prefill;
+    ASSERT_THAT(build_model("QUALCOMM Adreno(TM) 750",
+                            ml_drift::GpuApi::kOpenCl, Type::kI8,
+                            /*seq_len=*/10, /*scale_val=*/1.0f,
+                            /*bufferless_stub=*/true, &decode_first_weights,
+                            &stub_prefill),
+                IsOk());
+    for (const auto& node : stub_prefill.nodes) {
+      EXPECT_FALSE(absl::StrContains(node.name, "_hoisted")) << node.name;
+    }
   }
   {
     ml_drift::GpuModel warm_stub_decode;
@@ -1308,6 +1379,43 @@ TEST(MlDriftHoistedQuantizedFcTest, SubnormalScalePromotesToFp32AndRoutes) {
     ASSERT_TRUE(warm_stub_decode.const_tensors.contains(scale_id));
     EXPECT_EQ(warm_stub_decode.const_tensors.at(scale_id).GetDataType(),
               ml_drift::DataType::kFloat32);
+  }
+
+  // Wide dynamic range or shifts > 4 fall back to the hoisted FP32 kernel even
+  // on multi-token inputs so rescaled FP16 accumulation cannot overflow.
+  {
+    absl::flat_hash_map<std::string, ml_drift::TensorDescriptor> wide_weights;
+    ml_drift::GpuModel wide_prefill;
+    ASSERT_THAT(build_model("QUALCOMM Adreno(TM) 750",
+                            ml_drift::GpuApi::kOpenCl, Type::kI8,
+                            /*seq_len=*/10, /*scale_val=*/1.5e-5f,
+                            /*bufferless_stub=*/false, &wide_weights,
+                            &wide_prefill, /*second_channel_scale=*/3e-3f),
+                IsOk());
+    ASSERT_EQ(wide_prefill.nodes.size(), 1u);
+    EXPECT_TRUE(
+        absl::StrContains(wide_prefill.nodes.front().name, "_hoisted"))
+        << wide_prefill.nodes.front().name;
+    for (const auto& [key, _] : wide_weights) {
+      EXPECT_FALSE(absl::StrContains(key, ":scale_p2_")) << key;
+    }
+  }
+  {
+    absl::flat_hash_map<std::string, ml_drift::TensorDescriptor> deep_weights;
+    ml_drift::GpuModel deep_prefill;
+    ASSERT_THAT(build_model("QUALCOMM Adreno(TM) 750",
+                            ml_drift::GpuApi::kOpenCl, Type::kI8,
+                            /*seq_len=*/10, /*scale_val=*/5e-7f,
+                            /*bufferless_stub=*/false, &deep_weights,
+                            &deep_prefill),
+                IsOk());
+    ASSERT_EQ(deep_prefill.nodes.size(), 1u);
+    EXPECT_TRUE(
+        absl::StrContains(deep_prefill.nodes.front().name, "_hoisted"))
+        << deep_prefill.nodes.front().name;
+    for (const auto& [key, _] : deep_weights) {
+      EXPECT_FALSE(absl::StrContains(key, ":scale_p2_")) << key;
+    }
   }
 
   // Normal INT2 scale (`0.05f`) stays FP16 and keeps ML Drift's default
