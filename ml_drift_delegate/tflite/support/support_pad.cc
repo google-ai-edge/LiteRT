@@ -14,6 +14,8 @@
 
 #include "ml_drift_delegate/tflite/support/support_pad.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <string>
 
 #include "absl/base/nullability.h"  // from @com_google_absl
@@ -198,6 +200,54 @@ bool IsPadSupported(const TfLiteContext* absl_nonnull context,
 
   if (!CheckTensorDims(input_tensor, /*min_dims=*/1, /*max_dims=*/kMaxDims,
                        "inputs[0]", *error)) {
+    return false;
+  }
+
+  // Validate paddings values.
+  const int rank = input_tensor.dims->size;
+  if (paddings_tensor.data.i32 == nullptr ||
+      paddings_tensor.bytes !=
+          static_cast<size_t>(rank) * 2 * sizeof(int32_t)) {
+    *error = "Paddings tensor data is missing or has unexpected byte size.";
+    return false;
+  }
+  if (output_tensor.dims == nullptr || output_tensor.dims->size != rank) {
+    *error = "Pad output dimensions must match input rank.";
+    return false;
+  }
+  const int32_t* paddings_data = paddings_tensor.data.i32;
+  for (int i = 0; i < rank; ++i) {
+    const int32_t pad_before = paddings_data[2 * i];
+    const int32_t pad_after = paddings_data[2 * i + 1];
+    if (pad_before < 0 || pad_after < 0) {
+      *error = "Padding values must be non-negative.";
+      return false;
+    }
+    const int32_t input_dim = input_tensor.dims->data[i];
+    if (input_dim <= 0) {
+      *error = "Input dimensions must be positive.";
+      return false;
+    }
+    if (output_tensor.dims->data[i] !=
+        static_cast<int64_t>(input_dim) + pad_before + pad_after) {
+      *error =
+          "Pad output dimensions must match input dimensions plus paddings.";
+      return false;
+    }
+    if (registration->builtin_code == kTfLiteBuiltinMirrorPad &&
+        (pad_before >= input_dim || pad_after >= input_dim)) {
+      *error =
+          "MirrorPad padding values must be strictly less than input "
+          "dimensions.";
+      return false;
+    }
+  }
+  // ML Drift's padding kernel gates batch bounds checks on the source tensor
+  // having Axis::kBatch (b > 1), so padding dim 0 from 1 to > 1 replicates
+  // slice 0 instead of padding. Fall back to CPU for this case.
+  if (input_tensor.dims->data[0] == 1 &&
+      (paddings_data[0] > 0 || paddings_data[1] > 0)) {
+    *error = "Padding dimension 0 from size 1 to > 1 is not supported.";
     return false;
   }
 
