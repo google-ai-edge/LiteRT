@@ -74,6 +74,18 @@ LiteRtStatus LrtSetCpuOptionsEnableYNNPack(LrtCpuOptions* options,
 LiteRtStatus LrtGetCpuOptionsEnableYNNPack(const LrtCpuOptions* options,
                                            bool* enable_ynnpack);
 
+// Sets whether the YNNPACK delegate builds statically shaped subgraphs.
+// Static shapes can be faster for fixed-shape models, but every change of an
+// input shape rebuilds the affected YNNPACK subgraphs. Models with dynamic
+// input shapes (e.g. a variable prompt length or a growing KV cache) should
+// disable it. When unset, the runtime default is used (static shapes).
+LiteRtStatus LrtSetCpuOptionsYNNPackStaticShape(LrtCpuOptions* options,
+                                                bool static_shape);
+
+// Gets whether YNNPACK static shapes were set.
+LiteRtStatus LrtGetCpuOptionsYNNPackStaticShape(const LrtCpuOptions* options,
+                                                bool* static_shape);
+
 // Sets the number of CPU threads used by the CPU accelerator.
 LiteRtStatus LrtSetCpuOptionsNumThread(LrtCpuOptions* options, int num_threads);
 
