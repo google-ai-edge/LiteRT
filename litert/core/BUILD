@@ -43,6 +43,17 @@ cc_library(
     ],
 )
 
+cc_test(
+    name = "options_test",
+    srcs = ["options_test.cc"],
+    deps = [
+        ":options",
+        "//litert/c:litert_common",
+        "//litert/cc/internal:scoped_weight_source",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cc_library(
     name = "build_stamp",
     srcs = ["build_stamp.cc"],
