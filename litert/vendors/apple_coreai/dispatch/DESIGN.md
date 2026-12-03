@@ -49,7 +49,8 @@ Build targets in `BUILD`:
 | `:coreai_runtime_wrapper_swift` | Swift wrapper, module `CoreAiRuntimeWrapper`; iOS and macOS devices only. |
 | `:dispatch_api_AppleCoreAI` | C++ layer plus Swift wrapper, linked with CoreAI. |
 | `:dispatch_api_AppleCoreAI_static` | The above plus static registration. |
-| `:libLiteRtDispatch_AppleCoreAI_dylib` | The macOS dylib (minimum OS 27.0, install name `@rpath/...`). |
+| `:libLiteRtDispatch_AppleCoreAI_dylib` | The macOS dylib (minimum OS 27.0, install name `@rpath/...`); exports only `LiteRtDispatchQueryInterface`. |
+| `:build_libLiteRtDispatch_AppleCoreAI_framework` | The same library as an iOS framework, for devices only (the simulator SDK has no CoreAI). |
 
 ## Key concepts and data flow
 
@@ -164,12 +165,15 @@ containers, concurrency, and an end-to-end compiled model.
 `//litert/vendors/apple_coreai/tools:lcai_dispatch_model_e2e_test` also runs
 built models through this library.
 
-The real library builds only for macOS and needs an Apple-silicon Mac on
-macOS 27 or later to run (see the [tools README](../tools/README.md)):
+The real library builds for macOS and iOS devices and needs an Apple-silicon
+device on macOS or iOS 27 or later to run (see the
+[tools README](../tools/README.md)):
 
 ```shell
 bazel build -c opt --config=macos_arm64 \
   //litert/vendors/apple_coreai/dispatch:libLiteRtDispatch_AppleCoreAI_dylib
+bazel build -c opt --config=ios_arm64 \
+  //litert/vendors/apple_coreai/dispatch:build_libLiteRtDispatch_AppleCoreAI_framework
 ```
 
 To verify the Swift wrapper's Objective-C class realization and pre-27 OS

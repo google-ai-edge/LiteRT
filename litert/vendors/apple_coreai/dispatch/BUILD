@@ -13,6 +13,7 @@
 # limitations under the License.
 
 load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
+load("@build_bazel_rules_apple//apple:ios.bzl", "ios_framework")
 load("@build_bazel_rules_apple//apple:macos.bzl", "macos_dylib")
 load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
@@ -151,10 +152,17 @@ cc_library(
     alwayslink = True,
 )
 
+# The macOS dispatch library, shipped in `litert_prebuilts.zip` (macos_arm64) and
+# the `ai-edge-litert-sdk-apple-coreai` pip package. It exports only
+# `LiteRtDispatchQueryInterface`.
 macos_dylib(
     name = "build_libLiteRtDispatch_AppleCoreAI_dylib",
+    exported_symbols_lists = [
+        "//litert/build_common:export_litert_only_darwin.lds",
+    ],
     linkopts = [
         "-install_name @rpath/libLiteRtDispatch_AppleCoreAI.dylib",
+        "-headerpad_max_install_names",
     ],
     minimum_os_version = "27.0",
     tags = [
@@ -178,6 +186,34 @@ copy_file(
         "notap",
     ],
     target_compatible_with = ["@platforms//os:macos"],
+)
+
+# The iOS dispatch library, shipped in `litert_prebuilts.zip` (ios_arm64). iOS
+# devices only: the simulator SDK has no CoreAI framework.
+ios_framework(
+    name = "build_libLiteRtDispatch_AppleCoreAI_framework",
+    bundle_id = "com.google.litert.dispatch.apple_coreai",
+    bundle_name = "libLiteRtDispatch_AppleCoreAI.dylib",
+    exported_symbols_lists = [
+        "//litert/build_common:export_litert_only_darwin.lds",
+    ],
+    families = [
+        "iphone",
+        "ipad",
+    ],
+    # copybara:uncomment google_create_srl_bindings_module = False,
+    infoplists = ["AppleCoreAiDispatchInfo.plist"],
+    linkopts = [
+        "-install_name @rpath/libLiteRtDispatch_AppleCoreAI.dylib",
+        "-headerpad_max_install_names",
+    ],
+    minimum_os_version = "27.0",
+    tags = [
+        "manual",
+        "nobuilder",
+        "notap",
+    ],
+    deps = [":dispatch_api_AppleCoreAI"],
 )
 
 cc_test(

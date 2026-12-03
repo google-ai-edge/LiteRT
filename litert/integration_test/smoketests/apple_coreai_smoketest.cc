@@ -44,6 +44,19 @@ TEST(AppleCoreAiSmokeTest, LoadDispatchLibrary) {
   EXPECT_TRUE(LoadAppleCoreAiDispatch().Loaded());
 }
 
+TEST(AppleCoreAiSmokeTest, ExportsOnlyTheDispatchEntryPoint) {
+  SharedLibrary dlib = LoadAppleCoreAiDispatch();
+  ASSERT_TRUE(dlib.Loaded());
+  EXPECT_TRUE(dlib.LookupSymbol<void*>(kLiteRtDispatchQueryInterface.data())
+                  .HasValue());
+  // Statically linked LiteRT and absl symbols.
+  for (const char* symbol :
+       {"LiteRtGetDefaultLogger", "LrtCreateAppleCoreAiOptionsFromToml",
+        "kVersionStampPrecookedClientInfoStr"}) {
+    EXPECT_FALSE(dlib.LookupSymbol<void*>(symbol).HasValue()) << symbol;
+  }
+}
+
 TEST(AppleCoreAiSmokeTest, DeviceContextLifecycle) {
   SharedLibrary dlib = LoadAppleCoreAiDispatch();
   ASSERT_TRUE(dlib.Loaded());
