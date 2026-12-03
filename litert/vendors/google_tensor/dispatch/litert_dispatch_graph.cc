@@ -77,21 +77,29 @@ LiteRtStatus LiteRtDispatchGraphT::Create(
   graph = new LiteRtDispatchGraphT(device_context, thr_graph);
   absl::Cleanup graph_cleanup = [graph] { graph->Destroy(); };
 
+  const auto& gt_options = device_context->GetGoogleTensorOptions();
+  const bool has_performance_mode =
+      gt_options.has_value() && gt_options->performance_mode.has_value();
+  const bool apply_performance_mode =
+      has_performance_mode &&
+      GoogleTensorSouthBoundFeatureSupported(
+          GoogleTensorSouthBoundFeature::kPerformanceModeAnnotation);
+
 #if LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
   LITERT_RETURN_IF_ERROR(gt::ApplyGoogleTensorPrivilegedOptionsToGraph(
-      graph, device_context->GetGoogleTensorPrivilegedOptions()));
+      graph, device_context->GetGoogleTensorPrivilegedOptions(),
+      /*has_performance_mode=*/has_performance_mode,
+      /*skip_power_states=*/apply_performance_mode));
 #endif  // LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
 
   // Apply Google Tensor specific options.
-  if (const auto& options = device_context->GetGoogleTensorOptions();
-      options.has_value() && options->performance_mode.has_value()) {
-    if (GoogleTensorSouthBoundFeatureSupported(
-            GoogleTensorSouthBoundFeature::kPerformanceModeAnnotation)) {
+  if (has_performance_mode) {
+    if (apply_performance_mode) {
       // TODO: b/520090381 - Use warning status/log macro on failure when
       // available.
       if (graph->AnnotateGraph(
               kPerformanceModeKey,
-              std::to_string(static_cast<int>(*options->performance_mode))
+              std::to_string(static_cast<int>(*gt_options->performance_mode))
                   .c_str()) != kLiteRtStatusOk) {
         LITERT_LOG(LITERT_WARNING, "Failed to apply edgetpu_performance_mode.");
       }
@@ -101,7 +109,8 @@ LiteRtStatus LiteRtDispatchGraphT::Create(
           "Skipped applying edgetpu_performance_mode (%s) - unsupported "
           "feature on older southbound runtime version (got: %d.%d, "
           "requires: >=0.18).",
-          std::to_string(static_cast<int>(*options->performance_mode)).c_str(),
+          std::to_string(static_cast<int>(*gt_options->performance_mode))
+              .c_str(),
           GoogleTensorSouthBoundMajorVersion(),
           GoogleTensorSouthBoundMinorVersion());
     }
