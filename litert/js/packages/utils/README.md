@@ -1,8 +1,9 @@
-# @litertjs/webgpu-utils
+# @litertjs/utils
 
-WebGPU helpers shared by @litertjs/core (LiteRT.js) and LiteRT-LM.js. It is not
-intended to be used directly.
+Shared Wasm and WebGPU utilities for `@litertjs/core` (LiteRT.js) and
+`@litert-lm/core` (LiteRT-LM.js). It is not intended to be used directly.
 
+- `createWasmLib` and `WasmModule` load and type Emscripten Wasm modules.
 - `createDefaultWebGpuDevice(options)` requests a high-performance WebGPU
   adapter and device with the limits and features LiteRT/LiteRT-LM use, and
   calls `fixDeviceInfoWithWebGl`.

@@ -1,7 +1,7 @@
 {
-  "name": "@litertjs/webgpu-utils",
+  "name": "@litertjs/utils",
   "version": "2.5.3",
-  "description": "WebGPU utils for LiteRT.js and LiteRT-LM.js",
+  "description": "Shared Wasm and WebGPU utilities for LiteRT.js and LiteRT-LM.js",
   "publishConfig": {
     "access": "public"
   },
@@ -15,7 +15,7 @@
   "repository": {
     "type": "git",
     "url": "https://github.com/google-ai-edge/LiteRT.git",
-    "directory": "litert/js/packages/webgpu_utils"
+    "directory": "litert/js/packages/utils"
   },
   "license": "Apache-2.0",
   "scripts": {
@@ -23,7 +23,7 @@
     "lint": "eslint .",
     "typecheck": "tsc",
     "bundle-tests": "esbuild --bundle src/*_test.ts --format=esm --sourcemap --outdir=spec_dist",
-    "test": "npm run bundle-tests && jasmine \"spec_dist/**/*_test.js\"",
+    "test": "node --test \"test/**/*.test.ts\" && npm run bundle-tests && jasmine \"spec_dist/**/*_test.js\"",
     "clean": "rimraf .turbo node_modules dist spec_dist",
     "pack": "npm pack"
   },

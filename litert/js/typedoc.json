@@ -4,8 +4,7 @@
   "entryPoints": [
     "packages/core",
     "packages/tfjs_interop",
-    "packages/wasm_utils",
-    "packages/webgpu_utils"
+    "packages/utils"
   ],
   "entryPointStrategy": "packages",
   "includeVersion": true,

@@ -28,6 +28,6 @@ export * from './load_litert';
 export {TensorBufferType, unwrapWasmResult, type WasmResult} from './wasm_binding_types';
 export {supportsFeature} from './wasm_feature_detect';
 export * from './streamed_loading';
-export {type WasmModule} from '@litertjs/wasm-utils';
+export {type WasmModule} from '@litertjs/utils';
 import {registerCopyFunctions} from './tensor_copy_functions';
 registerCopyFunctions();

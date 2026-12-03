@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import {WasmModule} from '@litertjs/wasm-utils';
+import {WasmModule} from '@litertjs/utils';
 
 import {CompiledModel} from './compiled_model';
 import {Environment} from './environment';

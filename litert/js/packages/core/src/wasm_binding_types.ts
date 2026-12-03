@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import {WasmModule} from '@litertjs/wasm-utils';
+import {WasmModule} from '@litertjs/utils';
 
 // These external interfaces that are implemented by the C++ code must use the
 // `declare` keyword to prevent the JS Compiler from renaming them.

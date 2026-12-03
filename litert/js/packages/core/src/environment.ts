@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import {createDefaultWebGpuDevice} from '@litertjs/webgpu-utils';
+import {createDefaultWebGpuDevice} from '@litertjs/utils';
 
 import {getGlobalLiteRt} from './global_litert';
 import type {LiteRt} from './litert_web';
