@@ -380,6 +380,10 @@ headers with their module map, and the accelerator dylibs it packages (such as
 `libLiteRtMetalAccelerator.dylib`). Convert it into
 `prebuilt/CLiteRT_mac.xcframework.zip` as follows:
 
+> **Note:** Building `:CLiteRT_mac` requires Xcode 16.3 or later. The universal
+> dylib includes an x86_64 slice, and earlier Apple Clang versions reject
+> `__builtin_cpu_supports("f16c")`, which ML Drift uses on x86_64.
+
 ```shell
 bazel build -c opt --config=macos_arm64 \
   //litert/swift:CLiteRT_mac
