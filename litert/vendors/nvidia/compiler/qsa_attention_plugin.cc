@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <new>
 
@@ -63,13 +64,192 @@ int32_t MaskType(nvinfer1::DataType type) {
                                            : kLiteRtNvidiaQsaMaskFloat;
 }
 
+// Debug: LITERT_NVIDIA_PLUGIN_SKIP, a comma list of plugin families whose
+// launches are skipped (the outputs are garbage): measures what each family
+// costs a step. Read once per library.
+bool SkipPluginFamily(const char* family) {
+  static const char* const value = std::getenv("LITERT_NVIDIA_PLUGIN_SKIP");
+  if (value == nullptr || value[0] == '\0') return false;
+  const char* at = value;
+  const size_t length = std::strlen(family);
+  while (*at != '\0') {
+    const char* end = std::strchr(at, ',');
+    const size_t item =
+        end == nullptr ? std::strlen(at) : static_cast<size_t>(end - at);
+    if (item == length && std::strncmp(at, family, length) == 0) return true;
+    if (end == nullptr) break;
+    at = end + 1;
+  }
+  return false;
+}
+
+bool ValidMaskRowsDesc(const nvinfer1::PluginTensorDesc& desc, int32_t rows) {
+  return desc.type == nvinfer1::DataType::kINT32 && desc.dims.nbDims == 3 &&
+         desc.dims.d[0] == 1 && desc.dims.d[1] == rows && desc.dims.d[2] == 4;
+}
+
+// ---------------------------------------------------------------------------
+// QSA mask interval summary
+// ---------------------------------------------------------------------------
+
+constexpr char kMaskRowsName[] = "LiteRtNvidiaQsaMaskRows";
+
+class QsaMaskRowsPlugin final : public nvinfer1::IPluginV3,
+                                public nvinfer1::IPluginV3OneCore,
+                                public nvinfer1::IPluginV3OneBuild,
+                                public nvinfer1::IPluginV3OneRuntime {
+ public:
+  nvinfer1::IPluginCapability* getCapabilityInterface(
+      nvinfer1::PluginCapabilityType type) noexcept override {
+    switch (type) {
+      case nvinfer1::PluginCapabilityType::kCORE:
+        return static_cast<nvinfer1::IPluginV3OneCore*>(this);
+      case nvinfer1::PluginCapabilityType::kBUILD:
+        return static_cast<nvinfer1::IPluginV3OneBuild*>(this);
+      case nvinfer1::PluginCapabilityType::kRUNTIME:
+        return static_cast<nvinfer1::IPluginV3OneRuntime*>(this);
+    }
+    return nullptr;
+  }
+  nvinfer1::IPluginV3* clone() noexcept override {
+    return new (std::nothrow) QsaMaskRowsPlugin();
+  }
+  const char* getPluginName() const noexcept override { return kMaskRowsName; }
+  const char* getPluginVersion() const noexcept override {
+    return kPluginVersion;
+  }
+  const char* getPluginNamespace() const noexcept override {
+    return kPluginNamespace;
+  }
+  int32_t getNbOutputs() const noexcept override { return 1; }
+  int32_t configurePlugin(const nvinfer1::DynamicPluginTensorDesc* inputs,
+                          int32_t num_inputs,
+                          const nvinfer1::DynamicPluginTensorDesc* outputs,
+                          int32_t num_outputs) noexcept override {
+    return inputs != nullptr && outputs != nullptr && num_inputs == 1 &&
+                   num_outputs == 1
+               ? 0
+               : 1;
+  }
+  int32_t onShapeChange(const nvinfer1::PluginTensorDesc* inputs,
+                        int32_t num_inputs,
+                        const nvinfer1::PluginTensorDesc* outputs,
+                        int32_t num_outputs) noexcept override {
+    return inputs != nullptr && outputs != nullptr && num_inputs == 1 &&
+                   num_outputs == 1
+               ? 0
+               : 1;
+  }
+  nvinfer1::IPluginV3* attachToContext(
+      nvinfer1::IPluginResourceContext*) noexcept override {
+    return clone();
+  }
+  const nvinfer1::PluginFieldCollection* getFieldsToSerialize() noexcept
+      override {
+    return &empty_fields_;
+  }
+  int32_t getOutputDataTypes(nvinfer1::DataType* output_types,
+                             int32_t num_outputs,
+                             const nvinfer1::DataType* input_types,
+                             int32_t num_inputs) const noexcept override {
+    if (output_types == nullptr || input_types == nullptr || num_inputs != 1 ||
+        num_outputs != 1) {
+      return 1;
+    }
+    output_types[0] = nvinfer1::DataType::kINT32;
+    return 0;
+  }
+  bool supportsFormatCombination(
+      int32_t position, const nvinfer1::DynamicPluginTensorDesc* in_out,
+      int32_t num_inputs, int32_t num_outputs) noexcept override {
+    if (in_out == nullptr || num_inputs != 1 || num_outputs != 1 ||
+        position < 0 || position > 1 ||
+        in_out[position].desc.format != nvinfer1::TensorFormat::kLINEAR) {
+      return false;
+    }
+    const nvinfer1::DataType type = in_out[position].desc.type;
+    return position == 0 ? IsMaskType(type)
+                         : type == nvinfer1::DataType::kINT32;
+  }
+  int32_t getOutputShapes(
+      const nvinfer1::DimsExprs* inputs, int32_t num_inputs,
+      const nvinfer1::DimsExprs* shape_inputs, int32_t num_shape_inputs,
+      nvinfer1::DimsExprs* outputs, int32_t num_outputs,
+      nvinfer1::IExprBuilder& expr_builder) noexcept override {
+    static_cast<void>(shape_inputs);
+    if (inputs == nullptr || outputs == nullptr || num_inputs != 1 ||
+        num_shape_inputs != 0 || num_outputs != 1 || inputs[0].nbDims != 4) {
+      return 1;
+    }
+    outputs[0].nbDims = 3;
+    outputs[0].d[0] = inputs[0].d[0];
+    outputs[0].d[1] = inputs[0].d[2];
+    outputs[0].d[2] = expr_builder.constant(4);
+    return 0;
+  }
+  size_t getWorkspaceSize(const nvinfer1::DynamicPluginTensorDesc*, int32_t,
+                          const nvinfer1::DynamicPluginTensorDesc*,
+                          int32_t) const noexcept override {
+    return 0;
+  }
+  int32_t enqueue(const nvinfer1::PluginTensorDesc* input_desc,
+                  const nvinfer1::PluginTensorDesc* output_desc,
+                  const void* const* inputs, void* const* outputs,
+                  void* workspace, cudaStream_t stream) noexcept override {
+    static_cast<void>(workspace);
+    if (SkipPluginFamily("qsa_mask_rows")) return 0;
+    if (input_desc == nullptr || output_desc == nullptr || inputs == nullptr ||
+        outputs == nullptr || input_desc[0].dims.nbDims != 4 ||
+        input_desc[0].dims.d[1] != 1) {
+      return 1;
+    }
+    const int32_t rows = static_cast<int32_t>(input_desc[0].dims.d[2]);
+    const int32_t mask_len = static_cast<int32_t>(input_desc[0].dims.d[3]);
+    if (!ValidMaskRowsDesc(output_desc[0], rows)) return 1;
+    return Report(kMaskRowsName,
+                  LiteRtNvidiaLaunchQsaMaskRows(
+                      rows, mask_len, MaskType(input_desc[0].type), inputs[0],
+                      static_cast<int32_t*>(outputs[0]), stream));
+  }
+
+ private:
+  nvinfer1::PluginFieldCollection empty_fields_{0, nullptr};
+};
+
+class QsaMaskRowsPluginCreator final : public nvinfer1::IPluginCreatorV3One {
+ public:
+  nvinfer1::IPluginV3* createPlugin(
+      const char* name, const nvinfer1::PluginFieldCollection* fields,
+      nvinfer1::TensorRTPhase phase) noexcept override {
+    static_cast<void>(name);
+    static_cast<void>(fields);
+    static_cast<void>(phase);
+    return new (std::nothrow) QsaMaskRowsPlugin();
+  }
+  const nvinfer1::PluginFieldCollection* getFieldNames() noexcept override {
+    return &empty_fields_;
+  }
+  const char* getPluginName() const noexcept override { return kMaskRowsName; }
+  const char* getPluginVersion() const noexcept override {
+    return kPluginVersion;
+  }
+  const char* getPluginNamespace() const noexcept override {
+    return kPluginNamespace;
+  }
+
+ private:
+  nvinfer1::PluginFieldCollection empty_fields_{0, nullptr};
+};
+
 // ---------------------------------------------------------------------------
 // odml.qsa_indexer_update
 // ---------------------------------------------------------------------------
 
 constexpr char kIndexerName[] = "LiteRtNvidiaQsaIndexer";
-constexpr std::array<const char*, 3> kIndexerFields = {
-    "block_topk", "rms_norm_eps_bits", "scale_bits"};
+// `has_mask_rows` is serialized so engines with an optional trailing mask_rows
+// input keep 10 inputs while older 3-field engines deserialize with 0 (9).
+constexpr std::array<const char*, 4> kIndexerFields = {
+    "block_topk", "rms_norm_eps_bits", "scale_bits", "has_mask_rows"};
 
 enum IndexerInput {
   kIndexQ = 0,
@@ -81,13 +261,14 @@ enum IndexerInput {
   kIndexSin,
   kIndexStartPos,
   kIndexMask,
-  kIndexInputs,
+  kIndexBaseInputs,
+  kIndexMaskRows = kIndexBaseInputs,
 };
 
-class QsaIndexerPlugin final : public QsaPluginBase<3> {
+class QsaIndexerPlugin final : public QsaPluginBase<4> {
  public:
-  explicit QsaIndexerPlugin(const IntFields<3>& fields) noexcept
-      : QsaPluginBase<3>(fields) {}
+  explicit QsaIndexerPlugin(const IntFields<4>& fields) noexcept
+      : QsaPluginBase<4>(fields) {}
 
   nvinfer1::IPluginV3* clone() noexcept override {
     return new (std::nothrow) QsaIndexerPlugin(fields_);
@@ -100,7 +281,7 @@ class QsaIndexerPlugin final : public QsaPluginBase<3> {
                              const nvinfer1::DataType* input_types,
                              int32_t num_inputs) const noexcept override {
     if (output_types == nullptr || input_types == nullptr ||
-        num_inputs != kIndexInputs || num_outputs != 3) {
+        num_inputs != NumInputs() || num_outputs != 3) {
       return 1;
     }
     output_types[0] = nvinfer1::DataType::kINT32;
@@ -112,12 +293,14 @@ class QsaIndexerPlugin final : public QsaPluginBase<3> {
   bool supportsFormatCombination(
       int32_t position, const nvinfer1::DynamicPluginTensorDesc* in_out,
       int32_t num_inputs, int32_t num_outputs) noexcept override {
-    if (in_out == nullptr || num_inputs != kIndexInputs || num_outputs != 3 ||
+    if (in_out == nullptr || num_inputs != NumInputs() || num_outputs != 3 ||
         position < 0 || position >= num_inputs + num_outputs ||
         in_out[position].desc.format != nvinfer1::TensorFormat::kLINEAR) {
       return false;
     }
     const nvinfer1::DataType type = in_out[position].desc.type;
+    if (position == num_inputs) return type == nvinfer1::DataType::kINT32;
+    if (position > num_inputs) return type == in_out[kIndexRing].desc.type;
     switch (position) {
       case kIndexQ:
         return IsActivationType(type);
@@ -135,10 +318,10 @@ class QsaIndexerPlugin final : public QsaPluginBase<3> {
         return type == nvinfer1::DataType::kINT32;
       case kIndexMask:
         return IsMaskType(type);
-      case kIndexInputs:
-        return type == nvinfer1::DataType::kINT32;
+      case kIndexMaskRows:
+        return HasMaskRows() && type == nvinfer1::DataType::kINT32;
       default:
-        return type == in_out[kIndexRing].desc.type;
+        return false;
     }
   }
 
@@ -148,7 +331,7 @@ class QsaIndexerPlugin final : public QsaPluginBase<3> {
       nvinfer1::DimsExprs* outputs, int32_t num_outputs,
       nvinfer1::IExprBuilder& expr_builder) noexcept override {
     static_cast<void>(shape_inputs);
-    if (inputs == nullptr || outputs == nullptr || num_inputs != kIndexInputs ||
+    if (inputs == nullptr || outputs == nullptr || num_inputs != NumInputs() ||
         num_shape_inputs != 0 || num_outputs != 3 ||
         inputs[kIndexQ].nbDims != 4) {
       return 1;
@@ -167,7 +350,7 @@ class QsaIndexerPlugin final : public QsaPluginBase<3> {
                           const nvinfer1::DynamicPluginTensorDesc* outputs,
                           int32_t num_outputs) const noexcept override {
     static_cast<void>(outputs);
-    if (inputs == nullptr || num_inputs != kIndexInputs || num_outputs != 3) {
+    if (inputs == nullptr || num_inputs != NumInputs() || num_outputs != 3) {
       return 0;
     }
     LiteRtNvidiaQsaIndexerParams params;
@@ -184,6 +367,7 @@ class QsaIndexerPlugin final : public QsaPluginBase<3> {
                   const nvinfer1::PluginTensorDesc* output_desc,
                   const void* const* inputs, void* const* outputs,
                   void* workspace, cudaStream_t stream) noexcept override {
+    if (SkipPluginFamily("qsa_indexer")) return 0;
     if (input_desc == nullptr || output_desc == nullptr || inputs == nullptr ||
         outputs == nullptr) {
       return 1;
@@ -194,6 +378,14 @@ class QsaIndexerPlugin final : public QsaPluginBase<3> {
                 input_desc[kIndexQ].type, input_desc[kIndexRing].type,
                 input_desc[kIndexMask].type, &params)) {
       return 1;
+    }
+    const int32_t* mask_rows = nullptr;
+    if (HasMaskRows()) {
+      if (!ValidMaskRowsDesc(input_desc[kIndexMaskRows], params.rows) ||
+          inputs[kIndexMaskRows] == nullptr) {
+        return 1;
+      }
+      mask_rows = static_cast<const int32_t*>(inputs[kIndexMaskRows]);
     }
     // The kernels update the state in place: bring it into the output
     // buffers unless the runtime bound them to the inputs.
@@ -211,20 +403,24 @@ class QsaIndexerPlugin final : public QsaPluginBase<3> {
     }
     return Report(
         kIndexerName,
-        LiteRtNvidiaLaunchQsaIndexerUpdate(
+        LiteRtNvidiaLaunchQsaIndexerUpdateWithMaskRows(
             &params, inputs[kIndexQ], inputs[kIndexKeyNew], outputs[1],
             outputs[2], static_cast<const float*>(inputs[kIndexNorm]),
             static_cast<const float*>(inputs[kIndexCos]),
             static_cast<const float*>(inputs[kIndexSin]),
             static_cast<const int32_t*>(inputs[kIndexStartPos]),
-            inputs[kIndexMask], static_cast<int32_t*>(outputs[0]), workspace,
-            stream));
+            inputs[kIndexMask], mask_rows, static_cast<int32_t*>(outputs[0]),
+            workspace, stream));
   }
 
  protected:
-  int32_t NumInputs() const noexcept override { return kIndexInputs; }
+  int32_t NumInputs() const noexcept override {
+    return kIndexBaseInputs + (HasMaskRows() ? 1 : 0);
+  }
 
  private:
+  bool HasMaskRows() const noexcept { return fields_[3] != 0; }
+
   bool Params(const nvinfer1::Dims& q, const nvinfer1::Dims& pool,
               const nvinfer1::Dims& cos, const nvinfer1::Dims& mask,
               nvinfer1::DataType q_type, nvinfer1::DataType state_type,
@@ -259,8 +455,9 @@ class QsaIndexerPluginCreator final : public nvinfer1::IPluginCreatorV3One {
       nvinfer1::TensorRTPhase phase) noexcept override {
     static_cast<void>(name);
     static_cast<void>(phase);
-    IntFields<3> values(kIndexerFields);
+    IntFields<4> values(kIndexerFields);
     if (!values.Read(fields)) return nullptr;
+    values[3] = values[3] != 0 ? 1 : 0;
     return new (std::nothrow) QsaIndexerPlugin(values);
   }
   const nvinfer1::PluginFieldCollection* getFieldNames() noexcept override {
@@ -275,7 +472,7 @@ class QsaIndexerPluginCreator final : public nvinfer1::IPluginCreatorV3One {
   }
 
  private:
-  IntFields<3> fields_;
+  IntFields<4> fields_;
 };
 
 // ---------------------------------------------------------------------------
@@ -287,10 +484,11 @@ constexpr char kAttentionName[] = "LiteRtNvidiaQsaAttention";
 // engine built before the fields existed reads them as 0). `int8_tiled` is
 // serialized so deserialized engines always run the plan their workspace was
 // sized for (0 for older engines without the field, 1 for single-pass FP16
-// tiled, 2 for high-precision split-weight tiled).
-constexpr std::array<const char*, 5> kAttentionFields = {
-    "scale_bits", "value_columns", "k_scale_bits", "v_scale_bits",
-    "int8_tiled"};
+// tiled, 2 for high-precision split-weight tiled). `has_mask_rows` selects the
+// optional trailing [1, S, 4] INT32 mask_rows input (0 for older engines).
+constexpr std::array<const char*, 6> kAttentionFields = {
+    "scale_bits",   "value_columns", "k_scale_bits",
+    "v_scale_bits", "int8_tiled",    "has_mask_rows"};
 
 enum AttentionInput {
   kAttendQ = 0,
@@ -298,13 +496,14 @@ enum AttentionInput {
   kAttendValue,
   kAttendTopk,
   kAttendMask,
-  kAttendInputs,
+  kAttendBaseInputs,
+  kAttendMaskRows = kAttendBaseInputs,
 };
 
-class QsaAttentionPlugin final : public QsaPluginBase<5> {
+class QsaAttentionPlugin final : public QsaPluginBase<6> {
  public:
-  explicit QsaAttentionPlugin(const IntFields<5>& fields) noexcept
-      : QsaPluginBase<5>(fields) {}
+  explicit QsaAttentionPlugin(const IntFields<6>& fields) noexcept
+      : QsaPluginBase<6>(fields) {}
 
   nvinfer1::IPluginV3* clone() noexcept override {
     return new (std::nothrow) QsaAttentionPlugin(fields_);
@@ -317,7 +516,7 @@ class QsaAttentionPlugin final : public QsaPluginBase<5> {
                              const nvinfer1::DataType* input_types,
                              int32_t num_inputs) const noexcept override {
     if (output_types == nullptr || input_types == nullptr ||
-        num_inputs != kAttendInputs || num_outputs != 1) {
+        num_inputs != NumInputs() || num_outputs != 1) {
       return 1;
     }
     output_types[0] = input_types[kAttendQ];
@@ -327,12 +526,13 @@ class QsaAttentionPlugin final : public QsaPluginBase<5> {
   bool supportsFormatCombination(
       int32_t position, const nvinfer1::DynamicPluginTensorDesc* in_out,
       int32_t num_inputs, int32_t num_outputs) noexcept override {
-    if (in_out == nullptr || num_inputs != kAttendInputs || num_outputs != 1 ||
+    if (in_out == nullptr || num_inputs != NumInputs() || num_outputs != 1 ||
         position < 0 || position > num_inputs ||
         in_out[position].desc.format != nvinfer1::TensorFormat::kLINEAR) {
       return false;
     }
     const nvinfer1::DataType type = in_out[position].desc.type;
+    if (position == num_inputs) return type == in_out[kAttendQ].desc.type;
     switch (position) {
       case kAttendQ:
         return IsActivationType(type);
@@ -345,8 +545,10 @@ class QsaAttentionPlugin final : public QsaPluginBase<5> {
         return type == nvinfer1::DataType::kINT32;
       case kAttendMask:
         return IsMaskType(type);
+      case kAttendMaskRows:
+        return HasMaskRows() && type == nvinfer1::DataType::kINT32;
       default:
-        return type == in_out[kAttendQ].desc.type;
+        return false;
     }
   }
 
@@ -357,9 +559,9 @@ class QsaAttentionPlugin final : public QsaPluginBase<5> {
       nvinfer1::IExprBuilder& expr_builder) noexcept override {
     static_cast<void>(shape_inputs);
     static_cast<void>(expr_builder);
-    if (inputs == nullptr || outputs == nullptr ||
-        num_inputs != kAttendInputs || num_shape_inputs != 0 ||
-        num_outputs != 1 || inputs[kAttendQ].nbDims != 4) {
+    if (inputs == nullptr || outputs == nullptr || num_inputs != NumInputs() ||
+        num_shape_inputs != 0 || num_outputs != 1 ||
+        inputs[kAttendQ].nbDims != 4) {
       return 1;
     }
     outputs[0].nbDims = 4;
@@ -375,7 +577,7 @@ class QsaAttentionPlugin final : public QsaPluginBase<5> {
                           const nvinfer1::DynamicPluginTensorDesc* outputs,
                           int32_t num_outputs) const noexcept override {
     static_cast<void>(outputs);
-    if (inputs == nullptr || num_inputs != kAttendInputs || num_outputs != 1) {
+    if (inputs == nullptr || num_inputs != NumInputs() || num_outputs != 1) {
       return 0;
     }
     LiteRtNvidiaQsaAttentionParams params;
@@ -393,6 +595,7 @@ class QsaAttentionPlugin final : public QsaPluginBase<5> {
                   const void* const* inputs, void* const* outputs,
                   void* workspace, cudaStream_t stream) noexcept override {
     static_cast<void>(output_desc);
+    if (SkipPluginFamily("qsa_attention")) return 0;
     if (input_desc == nullptr || inputs == nullptr || outputs == nullptr) {
       return 1;
     }
@@ -403,18 +606,31 @@ class QsaAttentionPlugin final : public QsaPluginBase<5> {
                 &params)) {
       return 1;
     }
+    const int32_t* mask_rows = nullptr;
+    if (HasMaskRows()) {
+      if (!ValidMaskRowsDesc(input_desc[kAttendMaskRows], params.rows) ||
+          inputs[kAttendMaskRows] == nullptr) {
+        return 1;
+      }
+      mask_rows = static_cast<const int32_t*>(inputs[kAttendMaskRows]);
+    }
     return Report(
         kAttentionName,
-        LiteRtNvidiaLaunchQsaAttention(
+        LiteRtNvidiaLaunchQsaAttentionWithMaskRows(
             &params, inputs[kAttendQ], inputs[kAttendKey], inputs[kAttendValue],
             static_cast<const int32_t*>(inputs[kAttendTopk]),
-            inputs[kAttendMask], nullptr, outputs[0], workspace, stream));
+            inputs[kAttendMask], mask_rows, nullptr, outputs[0], workspace,
+            stream));
   }
 
  protected:
-  int32_t NumInputs() const noexcept override { return kAttendInputs; }
+  int32_t NumInputs() const noexcept override {
+    return kAttendBaseInputs + (HasMaskRows() ? 1 : 0);
+  }
 
  private:
+  bool HasMaskRows() const noexcept { return fields_[5] != 0; }
+
   bool Params(const nvinfer1::Dims& q, const nvinfer1::Dims& k,
               const nvinfer1::Dims& topk, nvinfer1::DataType q_type,
               nvinfer1::DataType cache_type, nvinfer1::DataType mask_type,
@@ -458,8 +674,9 @@ class QsaAttentionPluginCreator final : public nvinfer1::IPluginCreatorV3One {
       nvinfer1::TensorRTPhase phase) noexcept override {
     static_cast<void>(name);
     static_cast<void>(phase);
-    IntFields<5> values(kAttentionFields);
+    IntFields<6> values(kAttentionFields);
     if (!values.Read(fields)) return nullptr;
+    values[5] = values[5] != 0 ? 1 : 0;
     return new (std::nothrow) QsaAttentionPlugin(values);
   }
   const nvinfer1::PluginFieldCollection* getFieldNames() noexcept override {
@@ -474,32 +691,38 @@ class QsaAttentionPluginCreator final : public nvinfer1::IPluginCreatorV3One {
   }
 
  private:
-  IntFields<5> fields_;
+  IntFields<6> fields_;
 };
 
 }  // namespace
 
+nvinfer1::IPluginV3* CreateQsaMaskRowsPlugin() noexcept {
+  return new (std::nothrow) QsaMaskRowsPlugin();
+}
+
 nvinfer1::IPluginV3* CreateQsaIndexerPlugin(int32_t block_topk,
-                                            float rms_norm_eps,
-                                            float scale) noexcept {
+                                            float rms_norm_eps, float scale,
+                                            bool has_mask_rows) noexcept {
   if (block_topk < 1) return nullptr;
-  IntFields<3> fields(kIndexerFields);
+  IntFields<4> fields(kIndexerFields);
   fields[0] = block_topk;
   fields[1] = static_cast<int32_t>(FloatBits(rms_norm_eps));
   fields[2] = static_cast<int32_t>(FloatBits(scale));
+  fields[3] = has_mask_rows ? 1 : 0;
   return new (std::nothrow) QsaIndexerPlugin(fields);
 }
 
 nvinfer1::IPluginV3* CreateQsaAttentionPlugin(float scale, bool value_columns,
                                               float k_scale, float v_scale,
-                                              int32_t int8_tiled) noexcept {
+                                              int32_t int8_tiled,
+                                              bool has_mask_rows) noexcept {
   // Float caches have no scales; INT8 caches two positive ones.
   const bool int8_caches = k_scale != 0.0f || v_scale != 0.0f;
   if (int8_caches && !(std::isfinite(k_scale) && std::isfinite(v_scale) &&
                        k_scale > 0.0f && v_scale > 0.0f)) {
     return nullptr;
   }
-  IntFields<5> fields(kAttentionFields);
+  IntFields<6> fields(kAttentionFields);
   fields[0] = static_cast<int32_t>(FloatBits(scale));
   fields[1] = value_columns ? 1 : 0;
   fields[2] = int8_caches ? static_cast<int32_t>(FloatBits(k_scale)) : 0;
@@ -507,6 +730,7 @@ nvinfer1::IPluginV3* CreateQsaAttentionPlugin(float scale, bool value_columns,
   fields[4] = (int8_caches && !value_columns && int8_tiled != 0)
                   ? (int8_tiled == 1 ? 1 : 2)
                   : 0;
+  fields[5] = has_mask_rows ? 1 : 0;
   return new (std::nothrow) QsaAttentionPlugin(fields);
 }
 
@@ -514,6 +738,7 @@ void EnsureQsaPluginsRegistered() noexcept {
   EnsureGeneralAttentionPluginRegistered();
 }
 
+REGISTER_TENSORRT_PLUGIN(QsaMaskRowsPluginCreator);
 REGISTER_TENSORRT_PLUGIN(QsaIndexerPluginCreator);
 REGISTER_TENSORRT_PLUGIN(QsaAttentionPluginCreator);
 
