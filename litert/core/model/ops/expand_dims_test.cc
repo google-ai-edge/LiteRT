@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "litert/core/model/ops/expand_dims.h"
+
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -29,6 +32,9 @@
 
 namespace litert::internal {
 namespace {
+
+using ::testing::Each;
+using ::testing::ElementsAre;
 
 LiteRtStatus RunExpandDimsShapeInference(
     const std::vector<uint8_t>& axis_bytes,
@@ -104,6 +110,50 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<ExpandDimsErrorCase>& info) {
       return info.param.test_name;
     });
+
+TEST(ExpandDimsOpTest, ReferenceExpandDimsCopiesElements) {
+  static constexpr std::array<int32_t, 4> kInput = {1, -2, 3, 4};
+  std::array<int32_t, 4> output = {-9, -9, -9, -9};
+
+  ReferenceExpandDims(kInput.data(), kInput.size(), output.data());
+
+  EXPECT_THAT(output, ElementsAre(1, -2, 3, 4));
+}
+
+TEST(ExpandDimsOpTest, ReferenceExpandDimsInPlaceAliasingPreservesElements) {
+  std::array<int32_t, 4> buffer = {1, -2, 3, 4};
+
+  ReferenceExpandDims(buffer.data(), buffer.size(), buffer.data());
+
+  EXPECT_THAT(buffer, ElementsAre(1, -2, 3, 4));
+}
+
+TEST(ExpandDimsOpTest, ReferenceExpandDimsZeroElementsLeavesOutputUntouched) {
+  static constexpr std::array<int32_t, 4> kInput = {1, -2, 3, 4};
+  std::array<int32_t, 4> output = {-9, -9, -9, -9};
+
+  ReferenceExpandDims<int32_t>(kInput.data(), /*num_elements=*/0,
+                               output.data());
+
+  EXPECT_THAT(output, Each(-9));
+}
+
+TEST(ExpandDimsOpTest, ReferenceExpandDimsNullInputLeavesOutputUntouched) {
+  std::array<int32_t, 4> output = {-9, -9, -9, -9};
+
+  ReferenceExpandDims<int32_t>(/*input_data=*/nullptr, /*num_elements=*/4,
+                               output.data());
+
+  EXPECT_THAT(output, Each(-9));
+}
+
+TEST(ExpandDimsOpTest, ReferenceExpandDimsNullOutputIsNoOp) {
+  static constexpr std::array<int32_t, 4> kInput = {1, -2, 3, 4};
+
+  // Crash-guard smoke test: void no-op must not dereference a null output.
+  ReferenceExpandDims<int32_t>(kInput.data(), /*num_elements=*/4,
+                               /*output_data=*/nullptr);
+}
 
 }  // namespace
 }  // namespace litert::internal
