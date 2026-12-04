@@ -386,6 +386,7 @@ cc_library(
         ":ops_concatenation",
         ":ops_convolution",
         ":ops_expand_dims",
+        ":ops_fill",
         ":ops_gather",
         ":ops_matmul",
         ":ops_one_hot",
@@ -401,6 +402,7 @@ cc_library(
         ":ops_simple_unary",
         ":ops_slice",
         ":ops_spatial",
+        ":ops_split",
         ":ops_squeeze",
         ":ops_tile",
         ":ops_topk",
@@ -833,12 +835,25 @@ cc_library(
         ":model",
         ":shape_inference_types",
         "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
         "//litert/cc:litert_expected",
         "//litert/cc/internal:litert_consts",
         "//litert/core/util:tensor_layout_util",
         "@SafeInt",
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/container:inlined_vector",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_library(
+    name = "ops_fill",
+    hdrs = ["ops/fill.h"],
+    deps = [
+        ":shape_inference_types",
+        "//litert/c:litert_common",
+        "//litert/c:litert_layout",
+        "//litert/c:litert_model_types",
         "@com_google_absl//absl/types:span",
     ],
 )
@@ -1074,13 +1089,31 @@ cc_test(
     deps = [
         ":model",
         ":ops_split",
+        ":ops_test_util",
         ":shape_inference_types",
         "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
         "//litert/cc:litert_buffer_ref",
         "//litert/core/util:flatbuffer_tools",
         "//litert/test:matchers",
         "//tflite/schema:schema_fbs",
         "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "ops_fill_test",
+    srcs = ["ops/fill_test.cc"],
+    deps = [
+        ":ops_fill",
+        ":ops_test_util",
+        ":shape_inference_types",
+        "//litert/c:litert_common",
+        "//litert/c:litert_layout",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -1278,9 +1311,11 @@ cc_test(
     deps = [
         ":model",
         ":ops_gather",
+        ":ops_test_util",
         ":shape_inference_types",
         "//litert/c:litert_common",
         "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
         "//litert/core/util:flatbuffer_tools",
         "//litert/test:matchers",
         "//tflite/schema:schema_fbs",

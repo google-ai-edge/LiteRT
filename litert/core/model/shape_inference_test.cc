@@ -1901,5 +1901,152 @@ TEST(ShapeInferenceTest, FloorModBroadcastAndValidation) {
   }
 }
 
+TEST(ShapeInferenceTest, FillStaticShape) {
+  ExpectInferredOutputInBothModes(
+      [](LiteRtModelT& model, absl::Span<const int32_t> declared_output) {
+        auto& subgraph = model.EmplaceSubgraph();
+        auto& op = subgraph.EmplaceOp();
+        op.SetOpCode(kLiteRtOpCodeTflFill);
+        auto& dims =
+            AddConstTensor<int32_t>(subgraph, kLiteRtElementTypeInt32, {2, 3});
+        auto& value = AddTensor(subgraph, kLiteRtElementTypeFloat32, {});
+        auto& output =
+            AddTensor(subgraph, kLiteRtElementTypeFloat32, declared_output);
+        AttachInput(&dims, op);
+        AttachInput(&value, op);
+        AttachOutput(&output, op);
+        return &output;
+      },
+      /*expected=*/{2, 3}, /*wrong=*/{2, 4});
+}
+
+TEST(ShapeInferenceTest, SplitAndSplitVRegistered) {
+  {
+    LiteRtModelT model;
+    auto& subgraph = model.EmplaceSubgraph();
+    auto& op = subgraph.EmplaceOp();
+    op.SetOpCode(kLiteRtOpCodeTflSplit);
+    auto opts = std::make_unique<tflite::SplitOptionsT>();
+    opts->num_splits = 2;
+    TflOptions tfl_opts;
+    tfl_opts.type = tflite::BuiltinOptions_SplitOptions;
+    tfl_opts.value = opts.release();
+    SetTflOptions(op, std::move(tfl_opts));
+
+    auto& axis =
+        AddConstTensor<int32_t>(subgraph, kLiteRtElementTypeInt32, {1});
+    auto& input = AddTensor(subgraph, kLiteRtElementTypeFloat32, {2, 6});
+    auto& out0 = AddTensor(subgraph, kLiteRtElementTypeFloat32, {});
+    auto& out1 = AddTensor(subgraph, kLiteRtElementTypeFloat32, {});
+    AttachInput(&axis, op);
+    AttachInput(&input, op);
+    AttachOutput(&out0, op);
+    AttachOutput(&out1, op);
+
+    ShapeInferenceEngine engine(&model);
+    ASSERT_EQ(engine.InferShapes(), kLiteRtStatusOk);
+    const auto& out0_layout = out0.Type().second.ranked_tensor_type.layout;
+    const auto& out1_layout = out1.Type().second.ranked_tensor_type.layout;
+    ASSERT_EQ(out0_layout.rank, 2);
+    ASSERT_EQ(out1_layout.rank, 2);
+    EXPECT_EQ(out0_layout.dimensions[0], 2);
+    EXPECT_EQ(out0_layout.dimensions[1], 3);
+    EXPECT_EQ(out1_layout.dimensions[0], 2);
+    EXPECT_EQ(out1_layout.dimensions[1], 3);
+  }
+  {
+    LiteRtModelT model;
+    auto& subgraph = model.EmplaceSubgraph();
+    auto& op = subgraph.EmplaceOp();
+    op.SetOpCode(kLiteRtOpCodeTflSplitV);
+    auto opts = std::make_unique<tflite::SplitVOptionsT>();
+    opts->num_splits = 2;
+    TflOptions tfl_opts;
+    tfl_opts.type = tflite::BuiltinOptions_SplitVOptions;
+    tfl_opts.value = opts.release();
+    SetTflOptions(op, std::move(tfl_opts));
+
+    auto& input = AddTensor(subgraph, kLiteRtElementTypeFloat32, {2, 6});
+    auto& splits =
+        AddConstTensor<int32_t>(subgraph, kLiteRtElementTypeInt32, {2, -1});
+    auto& axis =
+        AddConstTensor<int32_t>(subgraph, kLiteRtElementTypeInt32, {1});
+    auto& out0 = AddTensor(subgraph, kLiteRtElementTypeFloat32, {});
+    auto& out1 = AddTensor(subgraph, kLiteRtElementTypeFloat32, {});
+    AttachInput(&input, op);
+    AttachInput(&splits, op);
+    AttachInput(&axis, op);
+    AttachOutput(&out0, op);
+    AttachOutput(&out1, op);
+
+    ShapeInferenceEngine engine(&model);
+    ASSERT_EQ(engine.InferShapes(), kLiteRtStatusOk);
+    const auto& out0_layout = out0.Type().second.ranked_tensor_type.layout;
+    const auto& out1_layout = out1.Type().second.ranked_tensor_type.layout;
+    ASSERT_EQ(out0_layout.rank, 2);
+    ASSERT_EQ(out1_layout.rank, 2);
+    EXPECT_EQ(out0_layout.dimensions[0], 2);
+    EXPECT_EQ(out0_layout.dimensions[1], 2);
+    EXPECT_EQ(out1_layout.dimensions[0], 2);
+    EXPECT_EQ(out1_layout.dimensions[1], 4);
+  }
+}
+
+TEST(ShapeInferenceTest, ShapeGatherPackReshapePropagatesTransientData) {
+  LiteRtModelT model;
+  auto& subgraph = model.EmplaceSubgraph();
+  auto add_scalar_i32 = [&](int32_t val) -> LiteRtTensorT& {
+    auto& t = AddTensor(subgraph, kLiteRtElementTypeInt32, {});
+    SetWeightsFromOwnedBuffer(
+        t.Weights(), OwningBufferRef<uint8_t>(
+                         reinterpret_cast<const uint8_t*>(&val), sizeof(val)));
+    return t;
+  };
+
+  auto& x = AddTensor(subgraph, kLiteRtElementTypeFloat32, {2, 16, 64});
+  auto& z = AddTensor(subgraph, kLiteRtElementTypeFloat32, {2, 1024});
+
+  auto& shape_op = subgraph.EmplaceOp();
+  shape_op.SetOpCode(kLiteRtOpCodeTflShape);
+  auto& shape_out = AddTensor(subgraph, kLiteRtElementTypeInt32, {});
+  AttachInput(&x, shape_op);
+  AttachOutput(&shape_out, shape_op);
+
+  auto add_gather = [&](int32_t idx) -> LiteRtTensorT& {
+    auto& op = subgraph.EmplaceOp();
+    op.SetOpCode(kLiteRtOpCodeTflGather);
+    auto& out = AddTensor(subgraph, kLiteRtElementTypeInt32, {});
+    AttachInput(&shape_out, op);
+    AttachInput(&add_scalar_i32(idx), op);
+    AttachOutput(&out, op);
+    return out;
+  };
+  auto& dim0 = add_gather(0);
+  auto& dim2 = add_gather(2);
+
+  auto& pack_op = subgraph.EmplaceOp();
+  pack_op.SetOpCode(kLiteRtOpCodeTflPack);
+  auto& packed = AddTensor(subgraph, kLiteRtElementTypeInt32, {});
+  AttachInput(&dim0, pack_op);
+  AttachInput(&add_scalar_i32(-1), pack_op);
+  AttachInput(&dim2, pack_op);
+  AttachOutput(&packed, pack_op);
+
+  auto& reshape_op = subgraph.EmplaceOp();
+  reshape_op.SetOpCode(kLiteRtOpCodeTflReshape);
+  auto& reshape_out = AddTensor(subgraph, kLiteRtElementTypeFloat32, {});
+  AttachInput(&z, reshape_op);
+  AttachInput(&packed, reshape_op);
+  AttachOutput(&reshape_out, reshape_op);
+
+  ShapeInferenceEngine engine(&model);
+  ASSERT_EQ(engine.InferShapes(), kLiteRtStatusOk);
+  const auto& layout = reshape_out.Type().second.ranked_tensor_type.layout;
+  ASSERT_EQ(layout.rank, 3);
+  EXPECT_EQ(layout.dimensions[0], 2);
+  EXPECT_EQ(layout.dimensions[1], 16);
+  EXPECT_EQ(layout.dimensions[2], 64);
+}
+
 }  // namespace
 }  // namespace litert::internal

@@ -38,22 +38,45 @@
 
 namespace litert::internal {
 
-inline LiteRtStatus InferGather(const LiteRtOpT& op,
-                                absl::Span<const Dims> input_shapes,
-                                std::vector<Dims>& output_shapes) {
-  constexpr size_t kGatherMinArgs = 2;
+inline LiteRtStatus InferGather(const ShapeInferenceContext& ctx,
+                                InferenceResult& result) {
+  constexpr size_t kGatherNumArgs = 2;
   constexpr size_t kInputArgIndex = 0;
   constexpr size_t kIndicesArgIndex = 1;
+  constexpr size_t kMaxPropagatedBytes = 1024;
 
-  if (input_shapes.size() < kGatherMinArgs || output_shapes.size() != 1) {
+  if (ctx.GetNumInputs() != kGatherNumArgs) {
     return kLiteRtStatusErrorInvalidArgument;
   }
-  const auto& input_shape = input_shapes[kInputArgIndex];
-  const auto& indices_shape = input_shapes[kIndicesArgIndex];
+  if (ctx.GetNumOutputs() > 1 ||
+      (ctx.GetNumOutputs() == 0 && result.output_shapes.size() != 1)) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
 
-  const auto& opts = GetTflOptions(op);
-  const auto* gather_opts = opts.AsGatherOptions();
+  const Dims input_shape = ctx.GetInputShape(kInputArgIndex);
+  const Dims indices_shape = ctx.GetInputShape(kIndicesArgIndex);
+  for (int32_t d : input_shape) {
+    if (d < -1) return kLiteRtStatusErrorInvalidArgument;
+  }
+  for (int32_t d : indices_shape) {
+    if (d < -1) return kLiteRtStatusErrorInvalidArgument;
+  }
+
+  const LiteRtElementType in_type = ctx.GetInputElementType(kInputArgIndex);
+  const LiteRtElementType idx_type = ctx.GetInputElementType(kIndicesArgIndex);
+  if (idx_type != kLiteRtElementTypeNone &&
+      idx_type != kLiteRtElementTypeInt16 &&
+      idx_type != kLiteRtElementTypeInt32 &&
+      idx_type != kLiteRtElementTypeInt64) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (in_type == kLiteRtElementTypeTfString && input_shape.size() != 1) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+
+  const auto* gather_opts = ctx.GetOptions().AsGatherOptions();
   int32_t axis = gather_opts ? gather_opts->axis : 0;
+  int32_t batch_dims = gather_opts ? gather_opts->batch_dims : 0;
 
   if (axis < 0 && !SafeAdd(axis, input_shape.size(), axis)) {
     return kLiteRtStatusErrorInvalidArgument;
@@ -62,15 +85,178 @@ inline LiteRtStatus InferGather(const LiteRtOpT& op,
     return kLiteRtStatusErrorInvalidArgument;
   }
 
-  Dims out_shape;
-  // Output = input_shape[:axis] + indices_shape + input_shape[axis+1:]
-  for (int i = 0; i < axis; ++i) out_shape.push_back(input_shape[i]);
-  for (auto d : indices_shape) out_shape.push_back(d);
-  for (int i = axis + 1; i < input_shape.size(); ++i)
-    out_shape.push_back(input_shape[i]);
+  if (batch_dims < 0 &&
+      !SafeAdd(batch_dims, indices_shape.size(), batch_dims)) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (batch_dims < 0 ||
+      static_cast<size_t>(batch_dims) > indices_shape.size() ||
+      batch_dims > axis) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
 
-  output_shapes[0] = std::move(out_shape);
+  Dims out_shape;
+  out_shape.reserve(input_shape.size() - 1 + indices_shape.size() - batch_dims);
+  // Leading batch dims must match (or resolve dynamic -1 against a static dim).
+  for (int32_t i = 0; i < batch_dims; ++i) {
+    const int32_t in_dim = input_shape[i];
+    const int32_t idx_dim = indices_shape[i];
+    if (in_dim != -1 && idx_dim != -1 && in_dim != idx_dim) {
+      return kLiteRtStatusErrorInvalidArgument;
+    }
+    out_shape.push_back(in_dim != -1 ? in_dim : idx_dim);
+  }
+  // Output = batch_dims + input_shape[batch_dims:axis] +
+  //          indices_shape[batch_dims:] + input_shape[axis+1:]
+  for (int32_t i = batch_dims; i < axis; ++i) {
+    out_shape.push_back(input_shape[i]);
+  }
+  for (size_t i = static_cast<size_t>(batch_dims); i < indices_shape.size();
+       ++i) {
+    out_shape.push_back(indices_shape[i]);
+  }
+  for (size_t i = static_cast<size_t>(axis) + 1; i < input_shape.size(); ++i) {
+    out_shape.push_back(input_shape[i]);
+  }
+
+  if (result.output_shapes.empty()) {
+    result.output_shapes.resize(1);
+  }
+  result.output_shapes[0] = out_shape;
+
+  // Propagate constant/transient INT32/INT64 data for shape-computation chains
+  // (e.g. SHAPE -> GATHER -> PACK -> RESHAPE).
+  const absl::Span<const uint8_t> in_data = ctx.GetInputData(kInputArgIndex);
+  const absl::Span<const uint8_t> idx_data = ctx.GetInputData(kIndicesArgIndex);
+  if (!in_data.empty() && !idx_data.empty()) {
+    auto static_num_elems = [](const Dims& dims, size_t& num_elems) -> bool {
+      num_elems = 1;
+      for (int32_t d : dims) {
+        if (d < 0 ||
+            !SafeMultiply(num_elems, static_cast<size_t>(d), num_elems)) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    size_t in_elems = 0;
+    size_t idx_elems = 0;
+    size_t out_elems = 0;
+    if (static_num_elems(input_shape, in_elems) &&
+        static_num_elems(indices_shape, idx_elems) &&
+        static_num_elems(out_shape, out_elems) && in_elems > 0 &&
+        out_elems > 0) {
+      auto infer_int_elem_size = [](LiteRtElementType type,
+                                    absl::Span<const uint8_t> data,
+                                    size_t num_elems) -> size_t {
+        if (type == kLiteRtElementTypeInt32) return sizeof(int32_t);
+        if (type == kLiteRtElementTypeInt64) return sizeof(int64_t);
+        if (type == kLiteRtElementTypeNone) {
+          if (data.size() % sizeof(int32_t) == 0 &&
+              data.size() / sizeof(int32_t) == num_elems) {
+            return sizeof(int32_t);
+          }
+          if (data.size() % sizeof(int64_t) == 0 &&
+              data.size() / sizeof(int64_t) == num_elems) {
+            return sizeof(int64_t);
+          }
+        }
+        return 0;
+      };
+
+      const size_t elem_size = infer_int_elem_size(in_type, in_data, in_elems);
+      const size_t idx_size =
+          infer_int_elem_size(idx_type, idx_data, idx_elems);
+
+      size_t in_bytes = 0;
+      size_t idx_bytes = 0;
+      size_t out_bytes = 0;
+      if (elem_size > 0 && idx_size > 0 &&
+          SafeMultiply(in_elems, elem_size, in_bytes) &&
+          SafeMultiply(idx_elems, idx_size, idx_bytes) &&
+          SafeMultiply(out_elems, elem_size, out_bytes) &&
+          in_data.size() == in_bytes && idx_data.size() == idx_bytes &&
+          out_bytes <= kMaxPropagatedBytes) {
+        std::vector<int64_t> indices(idx_elems);
+        bool all_in_bounds = true;
+        const int64_t axis_size = input_shape[axis];
+        for (size_t i = 0; i < idx_elems; ++i) {
+          int64_t raw_idx = 0;
+          if (idx_size == sizeof(int64_t)) {
+            std::memcpy(&raw_idx, idx_data.data() + i * sizeof(int64_t),
+                        sizeof(int64_t));
+          } else {
+            int32_t v = 0;
+            std::memcpy(&v, idx_data.data() + i * sizeof(int32_t),
+                        sizeof(int32_t));
+            raw_idx = v;
+          }
+          // Skip data propagation rather than failing shape inference on OOB
+          // indices so dead/conditional branches carrying transient data do
+          // not abort graph-wide inference.
+          if (raw_idx < 0 || raw_idx >= axis_size) {
+            all_in_bounds = false;
+            break;
+          }
+          indices[i] = raw_idx;
+        }
+
+        if (all_in_bounds) {
+          size_t batch_size = 1;
+          for (int32_t i = 0; i < batch_dims; ++i) {
+            batch_size *= static_cast<size_t>(input_shape[i]);
+          }
+          size_t outer_size = 1;
+          for (int32_t i = batch_dims; i < axis; ++i) {
+            outer_size *= static_cast<size_t>(input_shape[i]);
+          }
+          size_t inner_bytes = elem_size;
+          for (size_t i = static_cast<size_t>(axis) + 1; i < input_shape.size();
+               ++i) {
+            inner_bytes *= static_cast<size_t>(input_shape[i]);
+          }
+          const size_t num_indices =
+              batch_size > 0 ? idx_elems / batch_size : 0;
+
+          std::vector<uint8_t> out_data(out_bytes);
+          uint8_t* dst = out_data.data();
+          for (size_t b = 0; b < batch_size; ++b) {
+            for (size_t o = 0; o < outer_size; ++o) {
+              for (size_t i = 0; i < num_indices; ++i) {
+                const size_t idx =
+                    static_cast<size_t>(indices[b * num_indices + i]);
+                const uint8_t* src =
+                    in_data.data() +
+                    ((b * outer_size + o) * static_cast<size_t>(axis_size) +
+                     idx) *
+                        inner_bytes;
+                std::memcpy(dst, src, inner_bytes);
+                dst += inner_bytes;
+              }
+            }
+          }
+          result.propagated_data[0] = std::move(out_data);
+        }
+      }
+    }
+  }
+
   return kLiteRtStatusOk;
+}
+
+inline LiteRtStatus InferGather(const LiteRtOpT& op,
+                                absl::Span<const Dims> input_shapes,
+                                std::vector<Dims>& output_shapes) {
+  if (output_shapes.size() != 1) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  StandaloneShapeInferenceContext ctx(op, input_shapes);
+  InferenceResult result;
+  result.output_shapes = std::move(output_shapes);
+  const LiteRtStatus status = InferGather(ctx, result);
+  output_shapes = std::move(result.output_shapes);
+  return status;
 }
 
 inline LiteRtStatus InferGatherNd(const LiteRtOpT& op,

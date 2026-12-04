@@ -15,6 +15,7 @@
 #include "litert/core/model/ops/split.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -26,8 +27,11 @@
 #include <gtest/gtest.h>
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/litert_common.h"
+#include "litert/c/litert_model_types.h"
+#include "litert/c/litert_op_code.h"
 #include "litert/cc/litert_buffer_ref.h"
 #include "litert/core/model/model.h"
+#include "litert/core/model/ops/test_util.h"
 #include "litert/core/model/shape_inference_types.h"
 #include "litert/core/util/flatbuffer_tools.h"
 #include "litert/test/matchers.h"
@@ -508,6 +512,167 @@ TEST(SplitOpTest, ReferenceSplitVZeroTotalSplitAllowsNullInput) {
               IsOk());
 
   EXPECT_THAT(out0, Each(-77));
+}
+
+TflOptions MakeSplitOptions(int32_t num_splits) {
+  auto options = std::make_unique<tflite::SplitOptionsT>();
+  options->num_splits = num_splits;
+  TflOptions tfl_options;
+  tfl_options.type = tflite::BuiltinOptions_SplitOptions;
+  tfl_options.value = options.release();
+  return tfl_options;
+}
+
+TflOptions MakeSplitVOptions(int32_t num_splits) {
+  auto options = std::make_unique<tflite::SplitVOptionsT>();
+  options->num_splits = num_splits;
+  TflOptions tfl_options;
+  tfl_options.type = tflite::BuiltinOptions_SplitVOptions;
+  tfl_options.value = options.release();
+  return tfl_options;
+}
+
+using TensorData = MockShapeInferenceContext::TensorData;
+constexpr LiteRtElementType kF32 = kLiteRtElementTypeFloat32;
+constexpr LiteRtElementType kI32 = kLiteRtElementTypeInt32;
+constexpr LiteRtElementType kI64 = kLiteRtElementTypeInt64;
+
+TEST(SplitOpTest, StatelessValidCases) {
+  struct Case {
+    const char* name;
+    TensorData axis;
+    Dims input_shape;
+    std::vector<Dims> expected;
+  };
+  const std::vector<Case> cases = {
+      {"Int64Axis",
+       MakeTensorData<int64_t>({}, {1}, kI64),
+       {4, 6},
+       {{4, 3}, {4, 3}}},
+      {"DynamicAxis", {{}, {}, kI32}, {4, 6}, {{-1, -1}, {-1, -1}}},
+  };
+  for (const auto& tc : cases) {
+    SCOPED_TRACE(tc.name);
+    MockShapeInferenceContext ctx(kLiteRtOpCodeTflSplit,
+                                  {tc.axis, {tc.input_shape, {}, kF32}},
+                                  MakeSplitOptions(2), /*num_outputs=*/2);
+    InferenceResult result;
+    ASSERT_EQ(InferSplit(ctx, result), kLiteRtStatusOk);
+    EXPECT_EQ(result.output_shapes, tc.expected);
+  }
+}
+
+TEST(SplitOpTest, StatelessRejectsInvalidInputs) {
+  struct Case {
+    const char* name;
+    TensorData axis;
+    Dims input_shape;
+    size_t num_outputs = 2;
+  };
+  const std::vector<Case> cases = {
+      {"NonDivisibleDim", MakeTensorData<int32_t>({}, {1}, kI32), {4, 5}},
+      {"Int64AxisOverflow",
+       MakeTensorData<int64_t>({}, {int64_t{1} << 33}, kI64),
+       {4, 6}},
+      {"Untyped8ByteOverflow",
+       MakeTensorData<int64_t>({}, {int64_t{1} << 32}, kLiteRtElementTypeNone),
+       {4, 6}},
+      {"MultiElemAxis", MakeTensorData<int32_t>({2}, {0, 1}, kI32), {4, 6}},
+      {"FloatAxis", {{}, {}, kF32}, {4, 6}},
+      {"ScalarInput", {{}, {}, kI32}, {}},
+      {"NegNonAxisDim", MakeTensorData<int32_t>({}, {1}, kI32), {-2, 6}},
+      {"ZeroOutputs", MakeTensorData<int32_t>({}, {1}, kI32), {4, 6}, 0},
+  };
+  for (const auto& tc : cases) {
+    SCOPED_TRACE(tc.name);
+    MockShapeInferenceContext ctx(kLiteRtOpCodeTflSplit,
+                                  {tc.axis, {tc.input_shape, {}, kF32}},
+                                  MakeSplitOptions(2), tc.num_outputs);
+    InferenceResult result;
+    EXPECT_EQ(InferSplit(ctx, result), kLiteRtStatusErrorInvalidArgument);
+  }
+}
+
+TEST(SplitVOpTest, ValidCases) {
+  struct Case {
+    const char* name;
+    Dims input_shape;
+    TensorData splits;
+    TensorData axis;
+    int32_t num_splits;
+    std::vector<Dims> expected;
+  };
+  const std::vector<Case> cases = {
+      {"StaticInt32",
+       {2, 10, 4},
+       MakeTensorData<int32_t>({3}, {2, 3, 5}, kI32),
+       MakeTensorData<int32_t>({}, {1}, kI32),
+       3,
+       {{2, 2, 4}, {2, 3, 4}, {2, 5, 4}}},
+      {"MinusOneAndNegAxisInt64",
+       {2, 10},
+       MakeTensorData<int64_t>({3}, {3, -1, 2}, kI64),
+       MakeTensorData<int32_t>({}, {-1}, kI32),
+       3,
+       {{2, 3}, {2, 5}, {2, 2}}},
+      {"DynamicSplitsPreservesOtherDims",
+       {2, 10, 4},
+       {{2}, {}, kI32},
+       MakeTensorData<int32_t>({}, {1}, kI32),
+       2,
+       {{2, -1, 4}, {2, -1, 4}}},
+  };
+  for (const auto& tc : cases) {
+    SCOPED_TRACE(tc.name);
+    MockShapeInferenceContext ctx(
+        kLiteRtOpCodeTflSplitV,
+        {{tc.input_shape, {}, kF32}, tc.splits, tc.axis},
+        MakeSplitVOptions(tc.num_splits), tc.num_splits);
+    InferenceResult result;
+    ASSERT_EQ(InferSplitV(ctx, result), kLiteRtStatusOk);
+    EXPECT_EQ(result.output_shapes, tc.expected);
+  }
+}
+
+TEST(SplitVOpTest, RejectsInvalidInputs) {
+  struct Case {
+    const char* name;
+    Dims input_shape;
+    TensorData splits;
+    TensorData axis;
+  };
+  const std::vector<Case> cases = {
+      {"MultipleMinusOne",
+       {2, 10},
+       MakeTensorData<int32_t>({2}, {-1, -1}, kI32),
+       MakeTensorData<int32_t>({}, {1}, kI32)},
+      {"SumMismatch",
+       {2, 10},
+       MakeTensorData<int32_t>({2}, {4, 5}, kI32),
+       MakeTensorData<int32_t>({}, {1}, kI32)},
+      {"SplitBelowMinusOne",
+       {2, 10},
+       MakeTensorData<int32_t>({2}, {-2, 12}, kI32),
+       MakeTensorData<int32_t>({}, {1}, kI32)},
+      {"DynamicFloatSplits",
+       {2, 10},
+       {{2}, {}, kF32},
+       MakeTensorData<int32_t>({}, {1}, kI32)},
+      {"ScalarInput", {}, {{2}, {}, kI32}, {{}, {}, kI32}},
+      {"Int64AxisOverflow",
+       {2, 10},
+       MakeTensorData<int32_t>({2}, {4, 6}, kI32),
+       MakeTensorData<int64_t>({}, {int64_t{1} << 33}, kI64)},
+  };
+  for (const auto& tc : cases) {
+    SCOPED_TRACE(tc.name);
+    MockShapeInferenceContext ctx(
+        kLiteRtOpCodeTflSplitV,
+        {{tc.input_shape, {}, kF32}, tc.splits, tc.axis}, MakeSplitVOptions(2),
+        /*num_outputs=*/2);
+    InferenceResult result;
+    EXPECT_EQ(InferSplitV(ctx, result), kLiteRtStatusErrorInvalidArgument);
+  }
 }
 
 }  // namespace

@@ -1134,5 +1134,28 @@ TEST(SliceOpTest, ReferenceStridedSliceNullOutputDataReturnsInvalidArgument) {
               IsError(kLiteRtStatusErrorInvalidArgument));
 }
 
+TEST(SliceOpTest, StridedSliceRejectsEllipsisMaskAndOffset) {
+  auto make_options = [](int32_t ellipsis_mask, bool offset) {
+    auto options = std::make_unique<tflite::StridedSliceOptionsT>();
+    options->ellipsis_mask = ellipsis_mask;
+    options->offset = offset;
+    TflOptions tfl_options;
+    tfl_options.type = tflite::BuiltinOptions_StridedSliceOptions;
+    tfl_options.value = options.release();
+    return tfl_options;
+  };
+
+  SliceTestShapeInferenceContext ellipsis_ctx(
+      {{2, 3, 4}, {2}, {2}, {2}}, make_options(/*ellipsis_mask=*/1, false));
+  InferenceResult result;
+  EXPECT_EQ(InferStridedSlice(ellipsis_ctx, result),
+            kLiteRtStatusErrorUnsupported);
+
+  SliceTestShapeInferenceContext offset_ctx(
+      {{2, 3, 4}, {3}, {3}, {3}}, make_options(/*ellipsis_mask=*/0, true));
+  EXPECT_EQ(InferStridedSlice(offset_ctx, result),
+            kLiteRtStatusErrorUnsupported);
+}
+
 }  // namespace
 }  // namespace litert::internal

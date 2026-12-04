@@ -208,6 +208,9 @@ inline LiteRtStatus InferStridedSlice(const ShapeInferenceContext& ctx,
   const auto& opts = ctx.GetOptions();
   const auto* ss_opts = opts.AsStridedSliceOptions();
   if (!ss_opts) return kLiteRtStatusErrorShapeInferenceFailed;
+  if (ss_opts->ellipsis_mask != 0 || ss_opts->offset) {
+    return kLiteRtStatusErrorUnsupported;
+  }
 
   const int32_t begin_mask = ss_opts->begin_mask;
   const int32_t end_mask = ss_opts->end_mask;
