@@ -24,11 +24,16 @@
 #include <vector>
 
 #include "SafeInt.hpp"  // from @SafeInt
+#include "absl/base/nullability.h"  // from @com_google_absl
+#include "absl/container/inlined_vector.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_model_types.h"
+#include "litert/cc/internal/litert_consts.h"
+#include "litert/cc/litert_expected.h"
 #include "litert/core/model/model.h"
 #include "litert/core/model/shape_inference_types.h"
+#include "litert/core/util/tensor_layout_util.h"
 
 namespace litert::internal {
 
@@ -534,6 +539,184 @@ inline void ReferenceSlice(const T* input_data, const int32_t* input_dims,
   SliceRecursive(0, rank, reinterpret_cast<const char*>(input_data),
                  input_strides_bytes.data(), begins, output_dims, sizeof(T),
                  out_ptr);
+}
+
+// Validated StridedSlice geometry shared between graph construction and
+// reference evaluation.
+struct StridedSlicePlan {
+  std::vector<int32_t> start;
+  std::vector<int32_t> step;
+  std::vector<int32_t> count;
+  std::vector<int32_t> output_dims;
+  ContiguousLayout input_layout;
+  ContiguousLayout output_layout;
+};
+
+// Validates StridedSlice arguments and computes normalized per-axis start,
+// step, count, output dimensions, and checked input/output layouts following
+// TFLite StartForAxis/EndForAxis normalization rules.
+inline Expected<StridedSlicePlan> PrepareStridedSlicePlan(
+    absl::Span<const int32_t> input_dims, absl::Span<const int32_t> begin,
+    absl::Span<const int32_t> end, absl::Span<const int32_t> strides,
+    int32_t begin_mask, int32_t end_mask, int32_t ellipsis_mask,
+    int32_t new_axis_mask, int32_t shrink_axis_mask, size_t elem_size = 1) {
+  constexpr size_t kMaxMaskBits = 31;
+  if (input_dims.size() >= kMaxMaskBits || begin.size() != input_dims.size() ||
+      end.size() != input_dims.size() || strides.size() != input_dims.size()) {
+    return Unexpected(kLiteRtStatusErrorInvalidArgument,
+                      "Invalid StridedSlice rank or parameter lengths");
+  }
+  if (ellipsis_mask != 0 || new_axis_mask != 0) {
+    return Unexpected(kLiteRtStatusErrorUnsupported,
+                      "StridedSlice ellipsis_mask and new_axis_mask are "
+                      "unsupported");
+  }
+  Expected<ContiguousLayout> in_layout =
+      PrepareContiguousLayout(input_dims, elem_size);
+  if (!in_layout) {
+    return in_layout.Error();
+  }
+
+  const size_t rank = input_dims.size();
+  StridedSlicePlan plan;
+  plan.start.resize(rank);
+  plan.step.resize(rank);
+  plan.count.resize(rank);
+  plan.output_dims.reserve(rank);
+  plan.input_layout = std::move(*in_layout);
+
+  for (size_t d = 0; d < rank; ++d) {
+    const int32_t dim = input_dims[d];
+    const int32_t stride = strides[d];
+    if (stride == 0) {
+      return Unexpected(kLiteRtStatusErrorInvalidArgument,
+                        "StridedSlice stride must be non-zero");
+    }
+    plan.step[d] = stride;
+    const int32_t axis_bit = int32_t{1} << d;
+    const bool shrink = (shrink_axis_mask & axis_bit) != 0;
+    if (dim == 0) {
+      if (shrink) {
+        return Unexpected(kLiteRtStatusErrorInvalidArgument,
+                          "Cannot shrink a zero-sized axis in StridedSlice");
+      }
+      plan.start[d] = 0;
+      plan.count[d] = 0;
+      plan.output_dims.push_back(0);
+      continue;
+    }
+    if (shrink) {
+      if ((begin_mask & axis_bit) != 0) {
+        plan.start[d] = stride > 0 ? 0 : dim - 1;
+      } else {
+        const int32_t idx = begin[d] < 0 ? begin[d] + dim : begin[d];
+        plan.start[d] = std::clamp(idx, 0, dim - 1);
+      }
+      plan.count[d] = 1;
+      continue;
+    }
+    int32_t s = 0;
+    if ((begin_mask & axis_bit) != 0) {
+      s = stride > 0 ? 0 : dim - 1;
+    } else {
+      s = begin[d] < 0 ? begin[d] + dim : begin[d];
+      // Preserve -1 start sentinel for negative strides (matching TFLite
+      // StartForAxis), so starts before the beginning of the axis yield an
+      // empty reverse slice instead of clamping to element 0.
+      s = stride > 0 ? std::clamp(s, 0, dim) : std::clamp(s, -1, dim - 1);
+    }
+    int32_t e = 0;
+    if ((end_mask & axis_bit) != 0) {
+      e = stride > 0 ? dim : -1;
+    } else {
+      e = end[d] < 0 ? end[d] + dim : end[d];
+      e = stride > 0 ? std::clamp(e, 0, dim) : std::clamp(e, -1, dim - 1);
+    }
+    plan.start[d] = s;
+    if (stride > 0) {
+      plan.count[d] = s < e
+                          ? static_cast<int32_t>(
+                                (static_cast<int64_t>(e) - s - 1) / stride + 1)
+                          : 0;
+    } else {
+      plan.count[d] = s > e
+                          ? static_cast<int32_t>(
+                                (static_cast<int64_t>(e) - s + 1) / stride + 1)
+                          : 0;
+    }
+    plan.output_dims.push_back(plan.count[d]);
+  }
+
+  Expected<ContiguousLayout> out_layout =
+      PrepareContiguousLayout(plan.output_dims, elem_size);
+  if (!out_layout) {
+    return out_layout.Error();
+  }
+  plan.output_layout = std::move(*out_layout);
+  return plan;
+}
+
+// Reference implementation for TFLite STRIDED_SLICE (supporting `begin_mask`,
+// `end_mask`, `shrink_axis_mask`). Returns `kLiteRtStatusErrorUnsupported` if
+// `ellipsis_mask` or `new_axis_mask` is non-zero, and
+// `kLiteRtStatusErrorInvalidArgument` for invalid ranks, dimensions, or zero
+// strides.
+template <typename T>
+inline LiteRtStatus ReferenceStridedSlice(
+    const T* absl_nullable input_data, const int32_t* absl_nullable input_dims,
+    int rank, const int32_t* absl_nullable begin,
+    const int32_t* absl_nullable end, const int32_t* absl_nullable strides,
+    int32_t begin_mask, int32_t end_mask, int32_t ellipsis_mask,
+    int32_t new_axis_mask, int32_t shrink_axis_mask,
+    T* absl_nullable output_data) {
+  if (rank < 0 || (rank > 0 && (input_dims == nullptr || begin == nullptr ||
+                                end == nullptr || strides == nullptr))) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  const absl::Span<const int32_t> dims_span =
+      rank == 0 ? absl::Span<const int32_t>{}
+                : absl::MakeConstSpan(input_dims, rank);
+  const absl::Span<const int32_t> begin_span =
+      rank == 0 ? absl::Span<const int32_t>{}
+                : absl::MakeConstSpan(begin, rank);
+  const absl::Span<const int32_t> end_span =
+      rank == 0 ? absl::Span<const int32_t>{} : absl::MakeConstSpan(end, rank);
+  const absl::Span<const int32_t> strides_span =
+      rank == 0 ? absl::Span<const int32_t>{}
+                : absl::MakeConstSpan(strides, rank);
+  Expected<StridedSlicePlan> plan = PrepareStridedSlicePlan(
+      dims_span, begin_span, end_span, strides_span, begin_mask, end_mask,
+      ellipsis_mask, new_axis_mask, shrink_axis_mask, sizeof(T));
+  if (!plan) {
+    return plan.Error().Status();
+  }
+  if (plan->output_layout.IsEmpty()) {
+    return kLiteRtStatusOk;
+  }
+  if (input_data == nullptr || output_data == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (rank == 0) {
+    output_data[0] = input_data[0];
+    return kLiteRtStatusOk;
+  }
+
+  absl::InlinedVector<int32_t, kExpectedMaxTensorRank> pos(rank, 0);
+  for (size_t out_idx = 0; out_idx < plan->output_layout.num_elements;
+       ++out_idx) {
+    size_t in_idx = 0;
+    for (int d = 0; d < rank; ++d) {
+      const int64_t coord = static_cast<int64_t>(plan->start[d]) +
+                            static_cast<int64_t>(pos[d]) * plan->step[d];
+      in_idx += static_cast<size_t>(coord) * plan->input_layout.strides[d];
+    }
+    output_data[out_idx] = input_data[in_idx];
+    for (int d = rank - 1; d >= 0; --d) {
+      if (++pos[d] < plan->count[d]) break;
+      pos[d] = 0;
+    }
+  }
+  return kLiteRtStatusOk;
 }
 
 }  // namespace litert::internal

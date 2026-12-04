@@ -15,17 +15,20 @@
 #ifndef ODML_LITERT_LITERT_CORE_MODEL_OPS_PACK_H_
 #define ODML_LITERT_LITERT_CORE_MODEL_OPS_PACK_H_
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <utility>
 #include <vector>
 
 #include "SafeInt.hpp"  // from @SafeInt
+#include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/litert_common.h"
+#include "litert/cc/litert_expected.h"
 #include "litert/core/model/model.h"
 #include "litert/core/model/shape_inference_types.h"
+#include "litert/core/util/tensor_layout_util.h"
 
 namespace litert::internal {
 
@@ -125,6 +128,55 @@ inline LiteRtStatus InferPack(const LiteRtOpT& op,
   auto status = InferPack(ctx, result);
   output_shapes = std::move(result.output_shapes);
   return status;
+}
+
+// Packs `inputs.size()` equal-shape tensors along a newly inserted `axis` in
+// `[-(input_rank + 1), input_rank]`. Rejects empty `inputs`, invalid
+// rank/dimensions/axis, element/byte count overflow, or null data pointers on
+// non-empty tensors with `kLiteRtStatusErrorInvalidArgument`. Valid empty
+// tensors return `kLiteRtStatusOk` without dereferencing data pointers.
+template <typename T>
+inline LiteRtStatus ReferencePack(
+    absl::Span<const T* absl_nullable const> inputs,
+    const int32_t* absl_nullable input_dims, int input_rank, int32_t axis,
+    T* absl_nullable output_data) {
+  if (inputs.empty()) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  Expected<absl::Span<const int32_t>> dims_span =
+      MakeDimsSpan(input_dims, input_rank);
+  if (!dims_span) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  Expected<InsertAxisLayout> layout =
+      PrepareInsertAxisLayout(*dims_span, axis, sizeof(T));
+  if (!layout) {
+    return layout.Error().Status();
+  }
+  if (layout->IsEmpty()) {
+    return kLiteRtStatusOk;
+  }
+  const size_t num_inputs = inputs.size();
+  size_t total_out = 0;
+  if (!SafeMultiply(layout->num_elements, num_inputs, total_out) ||
+      !CheckedByteCount(total_out, sizeof(T))) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (output_data == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  for (const T* in_ptr : inputs) {
+    if (in_ptr == nullptr) {
+      return kLiteRtStatusErrorInvalidArgument;
+    }
+  }
+  for (size_t o = 0; o < layout->outer_size; ++o) {
+    for (size_t n = 0; n < num_inputs; ++n) {
+      std::copy_n(inputs[n] + o * layout->inner_size, layout->inner_size,
+                  output_data + (o * num_inputs + n) * layout->inner_size);
+    }
+  }
+  return kLiteRtStatusOk;
 }
 
 }  // namespace litert::internal
