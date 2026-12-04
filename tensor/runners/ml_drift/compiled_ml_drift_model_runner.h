@@ -217,6 +217,10 @@ class CompiledMlDriftModelRunner {
       // created from, so the last reference destroys that object (and so
       // unmaps the memory) whatever its type.
       std::shared_ptr<const void> owner;
+      // True when `owner` guarantees that the whole OS VM pages enclosing
+      // `data` belong to this mapping (e.g. a file `mmap`), allowing backends
+      // like Metal's `newBufferWithBytesNoCopy` to wrap page-aligned bounds.
+      bool owns_enclosing_pages = false;
     };
     absl::flat_hash_map<std::string, HostData> host_data;
     // Creates the GPU tensors of `host_data` over the host memory itself
@@ -696,6 +700,25 @@ class CompiledMlDriftModelRunner {
         LRT_TENSOR_RETURN_IF_ERROR(Backend::CreateConstTensorFromHostData(
             env_ptr_, desc, host.data, shared_weights_->zero_copy_host_data,
             tensor, &gpu_owner, host.owner, upload_batch));
+      } else if constexpr (std::is_invocable_v<
+                               decltype(&Backend::
+                                            CreateConstTensorFromHostData),
+                               Environment*, const ml_drift::TensorDescriptor&,
+                               absl::Span<const uint8_t>, bool, BackendTensor*,
+                               std::shared_ptr<const void>*, bool,
+                               std::shared_ptr<const void>>) {
+        LRT_TENSOR_RETURN_IF_ERROR(Backend::CreateConstTensorFromHostData(
+            env_ptr_, desc, host.data, shared_weights_->zero_copy_host_data,
+            tensor, &gpu_owner, host.owns_enclosing_pages, host.owner));
+      } else if constexpr (std::is_invocable_v<
+                               decltype(&Backend::
+                                            CreateConstTensorFromHostData),
+                               Environment*, const ml_drift::TensorDescriptor&,
+                               absl::Span<const uint8_t>, bool, BackendTensor*,
+                               std::shared_ptr<const void>*, bool>) {
+        LRT_TENSOR_RETURN_IF_ERROR(Backend::CreateConstTensorFromHostData(
+            env_ptr_, desc, host.data, shared_weights_->zero_copy_host_data,
+            tensor, &gpu_owner, host.owns_enclosing_pages));
       } else {
         LRT_TENSOR_RETURN_IF_ERROR(Backend::CreateConstTensorFromHostData(
             env_ptr_, desc, host.data, shared_weights_->zero_copy_host_data,
