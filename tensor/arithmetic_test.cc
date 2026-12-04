@@ -1710,6 +1710,26 @@ TEST(OperationCastTest, Probe) {
   VerifyOperationRTTI<graph::ProbeOperation>(Probe(a));
 }
 
+TEST(OperationCastTest, Identity) {
+  Tensor a({.type = Type::kFP32, .shape = {2, 4}});
+  VerifyOperationRTTI<graph::IdentityOperation>(Identity(a));
+}
+
+TEST(ArithmeticTest, IdentityPreservesQuantization) {
+  auto quantization = std::make_shared<PerChannelAffineQuantization>(
+      std::vector<float>{0.5f, 0.25f}, std::vector<int64_t>{3, -2},
+      /*quantized_dimension=*/0);
+  Tensor a({.type = Type::kI8, .shape = {2, 4}, .quantization = quantization});
+  Tensor b = Identity(a);
+
+  EXPECT_NE(b, a);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const graph::TensorInformation& b_info,
+                                  graph::GetInfo(b.GetRaw()));
+  EXPECT_EQ(b_info.type, Type::kI8);
+  EXPECT_THAT(b_info.shape, ElementsAre(2, 4));
+  EXPECT_EQ(b_info.quantization, quantization);
+}
+
 TEST(OperationCastTest, NonMaxSuppressionV5) {
   Tensor boxes({.type = Type::kFP32, .shape = {2, 10, 4}});
   Tensor scores({.type = Type::kFP32, .shape = {2, 10}});

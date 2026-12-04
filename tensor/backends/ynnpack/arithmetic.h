@@ -441,6 +441,13 @@ class OpMixin<RopeOperation, YnnpackMixinTag> : public YnnpackOperation {
   absl::Status ToYnnpack(const graph::Operation& op,
                          YnnpackBuildContext& ctx) const override;
 };
+
+template <>
+class OpMixin<IdentityOperation, YnnpackMixinTag> : public YnnpackOperation {
+ public:
+  absl::Status ToYnnpack(const graph::Operation& op,
+                         YnnpackBuildContext& ctx) const override;
+};
 }  // namespace graph
 
 }  // namespace litert::tensor

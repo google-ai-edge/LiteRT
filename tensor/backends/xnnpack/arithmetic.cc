@@ -1890,4 +1890,14 @@ absl::Status OpMixin<RopeOperation, XnnpackMixinTag>::ToXnnpack(
       << op_name;
   return absl::OkStatus();
 }
+
+absl::Status OpMixin<IdentityOperation, XnnpackMixinTag>::ToXnnpack(
+    const graph::Operation& op, XnnpackBuildContext& ctx) const {
+  const absl::string_view op_name = op.GetName();
+  LRT_TENSOR_ASSIGN_OR_RETURN(auto io, PrepareUnaryIO(op, ctx, op_name));
+  LRT_TENSOR_RETURN_IF_ERROR(
+      xnn_define_copy(ctx.subgraph(), io.input, io.output, /*flags=*/0))
+      << op_name;
+  return absl::OkStatus();
+}
 }  // namespace litert::tensor::graph

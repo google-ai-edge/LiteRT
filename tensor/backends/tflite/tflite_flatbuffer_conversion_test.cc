@@ -3334,5 +3334,48 @@ TEST(SerializationTest, TensorsShareBufferAcrossSignatures) {
   EXPECT_EQ(t1->data.raw, t2->data.raw);
 }
 
+TEST(SerializationTest, IdentityPreservesQuantization) {
+  const std::string path =
+      testing::TempDir() + "/identity_preserves_quantization.tflite";
+  auto quantization = std::make_shared<PerChannelAffineQuantization>(
+      std::vector<float>{0.5f, 0.25f}, std::vector<int64_t>{3, -2},
+      /*quantized_dimension=*/0);
+  TensorTf input({.name = "input",
+                  .type = Type::kI8,
+                  .shape = {2, 2},
+                  .quantization = quantization});
+  TensorTf output = Identity(input);
+  ASSERT_THAT(Save({output}, path), IsOk());
+
+  auto model = tflite::FlatBufferModel::BuildFromFile(path.c_str());
+  ASSERT_NE(model, nullptr);
+  const auto* subgraph = model->GetModel()->subgraphs()->Get(0);
+  ASSERT_EQ(subgraph->outputs()->size(), 1);
+  const auto* out_quantization =
+      subgraph->tensors()->Get(subgraph->outputs()->Get(0))->quantization();
+  ASSERT_NE(out_quantization, nullptr);
+  ASSERT_NE(out_quantization->scale(), nullptr);
+  ASSERT_NE(out_quantization->zero_point(), nullptr);
+  EXPECT_THAT(*out_quantization->scale(), ElementsAre(0.5f, 0.25f));
+  EXPECT_THAT(*out_quantization->zero_point(), ElementsAre(3, -2));
+  EXPECT_EQ(out_quantization->quantized_dimension(), 0);
+
+  std::unique_ptr<tflite::Interpreter> interpreter;
+  tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates resolver;
+  ASSERT_EQ(tflite::InterpreterBuilder(*model, resolver)(&interpreter),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter->AllocateTensors(), kTfLiteOk);
+  ASSERT_EQ(interpreter->nodes_size(), 1);
+  EXPECT_EQ(interpreter->node_and_registration(0)->second.builtin_code,
+            tflite::BuiltinOperator_RESHAPE);
+
+  const std::vector<int8_t> codes{2, 4, 8, 12};
+  absl::c_copy(codes, interpreter->typed_input_tensor<int8_t>(0));
+  ASSERT_EQ(interpreter->Invoke(), kTfLiteOk);
+  EXPECT_THAT(
+      absl::MakeConstSpan(interpreter->typed_output_tensor<int8_t>(0), 4),
+      ElementsAre(2, 4, 8, 12));
+}
+
 }  // namespace
 }  // namespace litert::tensor

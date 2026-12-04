@@ -2344,6 +2344,12 @@ absl::Status OpMixin<ProbeOperation, MlDriftMixinTag>::ToMlDrift(
   return CheckGpuOpOk(ctx, op);
 }
 
+absl::Status OpMixin<IdentityOperation, MlDriftMixinTag>::ToMlDrift(
+    const graph::Operation& op, MlDriftBuildContext& ctx) const {
+  return CreateUnaryElementwiseOp(ctx, op, ml_drift::OperationType::kCopy,
+                                  "identity");
+}
+
 absl::Status OpMixin<ResizeBilinearOperation, MlDriftMixinTag>::ToMlDrift(
     const graph::Operation& op, MlDriftBuildContext& ctx) const {
   LRT_TENSOR_ASSIGN_OR_RETURN(auto outputs, graph::GetOutputs(op));

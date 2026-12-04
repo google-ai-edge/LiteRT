@@ -1432,4 +1432,15 @@ absl::Status OpMixin<RopeOperation, YnnpackMixinTag>::ToYnnpack(
   return absl::UnimplementedError("Rope is not supported in YNNPACK.");
 }
 
+absl::Status OpMixin<IdentityOperation, YnnpackMixinTag>::ToYnnpack(
+    const graph::Operation& op, YnnpackBuildContext& ctx) const {
+  const absl::string_view op_name = op.GetName();
+  LRT_TENSOR_ASSIGN_OR_RETURN(auto io, PrepareUnaryIO(op, ctx, op_name));
+  uint32_t output_id = io.output;
+  LRT_TENSOR_RETURN_IF_ERROR(
+      ynn_define_copy(ctx.subgraph(), io.input, &output_id, /*flags=*/0))
+      << op_name;
+  return absl::OkStatus();
+}
+
 }  // namespace litert::tensor::graph
