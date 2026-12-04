@@ -20,6 +20,21 @@ cc_library(
 )
 
 cc_library(
+    name = "anonymous_memory",
+    srcs = ["anonymous_memory.cc"],
+    hdrs = ["anonymous_memory.h"],
+)
+
+cc_test(
+    name = "anonymous_memory_test",
+    srcs = ["anonymous_memory_test.cc"],
+    deps = [
+        ":anonymous_memory",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "parallel",
     srcs = ["parallel.cc"],
     hdrs = ["parallel.h"],
