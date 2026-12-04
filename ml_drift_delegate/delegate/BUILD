@@ -756,6 +756,60 @@ cc_library(
     ],
 )
 
+cc_test(
+    name = "quantization_util_test",
+    srcs = ["quantization_util_test.cc"],
+    deps = [
+        ":quantization_util",
+        "//tflite/core/c:private_common",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "delegate_kernel_test",
+    srcs = ["delegate_kernel_test.cc"],
+    deps = [
+        ":delegate_data",
+        ":delegate_kernel",
+        ":delegate_options",
+        ":gpu_backend",
+        ":unowned_tensor_desc",
+        "//ml_drift_delegate/delegate/serialization_weight_cache",
+        "//ml_drift_delegate/delegate/shared_memory_manager",
+        "//ml_drift_delegate/delegate/shared_memory_manager:graph_adapter",
+        "//ml_drift_delegate/tflite:model_builder",
+        "//tflite:framework",
+        "//tflite/c:c_api_types",
+        "//tflite/c:common",
+        "//tflite/core/c:private_common",
+        "//tflite/kernels:builtin_ops",
+        "//tflite/schema:schema_fbs",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:gpu_info",
+        "@ml_drift//ml_drift/common:gpu_model",
+        "@ml_drift//ml_drift/common:gpu_model_builder",
+        "@ml_drift//ml_drift/common:precision",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common:tensor",
+        "@ml_drift//ml_drift/common/task:buffer_desc",
+        "@ml_drift//ml_drift/common/task:gpu_tensor",
+        "@ml_drift//ml_drift/common/task:profiling_info",
+        "@ml_drift//ml_drift/common/task:tensor_desc",
+    ],
+)
+
 cc_library(
     name = "unowned_tensor_desc",
     hdrs = ["unowned_tensor_desc.h"],
