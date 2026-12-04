@@ -531,6 +531,23 @@ ThrStatus thrSqAttachScratchPadBuffer(ThrContext* context,
 // `ThrGraph` should have assign buffers.
 // After the execution, buffers can be detached by
 // `thrInvocationContextDetachBuffer` API when they're not used anymore.
+//
+// Colocated I/O pairs: A model may declare that an input and an output of a
+// node share one buffer, such as an LLM's KV cache. The TPU updates the buffer
+// in place. Like the node's inputs and outputs, the colocated pairs are part of
+// the model's contract. Southbound doesn't report them. For each colocated
+// pair:
+//  - Connect the input and the output to two edges. Register the buffer once,
+//    and attach its `ThrBufferHandle` to both edges. Separate registrations,
+//    even of one dma-buf, can fail the invocation.
+//  - Give both edges the same "cache_policy" edge annotation, or none.
+//    `thrInvocationContextGet` fails if their cache policies differ.
+//  - The input's edge holds valid data only until the node starts. Any other
+//    node that reads it must finish before then. Connect other readers to the
+//    output's edge, and don't make the input's edge a graph output.
+//
+// Clients may also attach one buffer to an input and an output that aren't a
+// declared pair. Correctness is then the client's responsibility.
 
 // Registers `buffer` to the given `ThrContext`, assuming an offset of 0.
 //
