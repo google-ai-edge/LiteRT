@@ -11,6 +11,11 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
+//
 
 #include "litert/vendors/arm_vulkan_ml/compiler/conv2d.h"
 
@@ -29,6 +34,7 @@
 #include "tosa-for-spirv-codegen/tosa/OperatorEnum.hpp"  // from @tosa_for_spirv_codegen
 #include "tosa-for-spirv-codegen/tosa/Tensor.hpp"  // from @tosa_for_spirv_codegen
 #include "litert/vendors/arm_vulkan_ml/compiler/quantization.h"
+#include "tflite/kernels/internal/quantization_util.h"
 
 namespace litert::arm_vulkan_ml {
 namespace {
@@ -151,17 +157,21 @@ std::optional<Conv2dPlan> AnalyzeConv2d(Conv2dSpec spec, std::string& reason) {
   for (uint32_t channel = 0; channel < channels; ++channel) {
     const double expected_bias_scale =
         spec.input_scale * spec.weight_scales[channel];
+    // A zero bias represents zero at any valid scale.
+    const bool zero_bias = spec.int16_activation ? spec.bias64[channel] == 0
+                                                 : spec.bias[channel] == 0;
     if (!std::isfinite(spec.weight_scales[channel]) ||
         spec.weight_scales[channel] <= 0 ||
         !std::isfinite(spec.bias_scales[channel]) ||
         spec.bias_scales[channel] <= 0 ||
-        std::abs(spec.bias_scales[channel] - expected_bias_scale) >
-            expected_bias_scale * 1e-5) {
+        (!zero_bias &&
+         std::abs(spec.bias_scales[channel] - expected_bias_scale) >
+             expected_bias_scale * 1e-5)) {
       return reject(
           "CONV2D bias scale must equal input scale times weight scale");
     }
-    std::optional<Scale32> scale =
-        MakeScale32(expected_bias_scale / spec.output_scale);
+    const double output_multiplier = expected_bias_scale / spec.output_scale;
+    std::optional<Scale32> scale = MakeScale32(output_multiplier);
     if (!scale) {
       return reject("CONV2D scale is not representable as TOSA scale32");
     }
@@ -198,9 +208,20 @@ std::optional<Conv2dPlan> AnalyzeConv2d(Conv2dSpec spec, std::string& reason) {
       plan.wide_min_bounds.push_back(minimum);
       plan.wide_max_bounds.push_back(maximum);
     } else {
+      int8_t* weights = spec.weights.data() + channel * channel_size;
       std::optional<AccumulatorRange> range = DotProductRange(
-          spec.weights.data() + channel * channel_size, channel_size,
-          spec.input_zero_point, 0, spec.bias[channel]);
+          weights, channel_size, spec.input_zero_point, 0, spec.bias[channel]);
+      if (!range) {
+        int32_t multiplier;
+        int shift;
+        tflite::QuantizeMultiplier(output_multiplier, &multiplier, &shift);
+        if (multiplier == 0) {
+          // A zero multiplier hides the accumulator for every input.
+          std::fill_n(weights, channel_size, int8_t{0});
+          spec.bias[channel] = 0;
+          range = AccumulatorRange{0, 0};
+        }
+      }
       if (!range ||
           !IsScale32RangeValid(*scale, range->minimum, range->maximum)) {
         return reject("CONV2D cannot prove accumulator/RESCALE range safety");
