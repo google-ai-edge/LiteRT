@@ -51,10 +51,30 @@ struct LiteRtCpuOptionsT {
   bool hint_fully_delegated_to_single_delegate = false;
 
   static const char* Identifier() { return LrtGetCpuOptionsIdentifier(); }
+  // Pre-2.4.0 identifier emitted by older client SDKs (such as
+  // play-services-litert:17.0.0) before the rename to "cpu_options".
+  static constexpr const char* LegacyIdentifier() { return "xnnpack"; }
 };
 
 namespace litert {
 namespace internal {
+
+// Looks up serialized CPU options data using the canonical identifier first
+// and falls back to the legacy "xnnpack" identifier only when the canonical
+// entry is not found. Non-NotFound statuses are returned immediately without a
+// second lookup.
+//
+// `find_fn` must be callable as:
+//   LiteRtStatus(const char* identifier, void** payload_data)
+template <typename FindFn>
+LiteRtStatus FindCpuOptionsData(FindFn&& find_fn, void** payload_data) {
+  const LiteRtStatus status =
+      find_fn(LiteRtCpuOptionsT::Identifier(), payload_data);
+  if (status != kLiteRtStatusErrorNotFound) {
+    return status;
+  }
+  return find_fn(LiteRtCpuOptionsT::LegacyIdentifier(), payload_data);
+}
 
 // Parses the serialized CPU options into the internal struct.
 LiteRtStatus ParseLiteRtCpuOptions(const void* data, size_t size,

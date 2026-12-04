@@ -15,6 +15,7 @@
 #include "litert/runtime/litert_cpu_options.h"
 
 #include <string>
+#include <vector>
 
 #include <gtest/gtest.h>
 #include "litert/c/litert_common.h"
@@ -156,6 +157,90 @@ TEST(LiteRtCpuOptionsTest, InvalidArgs) {
             kLiteRtStatusErrorInvalidArgument);
   EXPECT_EQ(ParseLiteRtCpuOptions(toml.data(), toml.size(), nullptr),
             kLiteRtStatusErrorInvalidArgument);
+}
+
+TEST(LiteRtCpuOptionsTest, FindCpuOptionsDataReturnsCanonicalWithoutFallback) {
+  const char canonical[] = "num_threads = 4\n";
+  std::vector<std::string> queried_ids;
+  void* payload = nullptr;
+  auto find_fn = [&](const char* identifier, void** out) -> LiteRtStatus {
+    queried_ids.emplace_back(identifier);
+    if (std::string(identifier) == LiteRtCpuOptionsT::Identifier()) {
+      *out = const_cast<char*>(canonical);
+      return kLiteRtStatusOk;
+    }
+    return kLiteRtStatusErrorNotFound;
+  };
+
+  const LiteRtStatus status = FindCpuOptionsData(find_fn, &payload);
+
+  EXPECT_EQ(status, kLiteRtStatusOk);
+  EXPECT_EQ(payload, canonical);
+  EXPECT_EQ(queried_ids,
+            (std::vector<std::string>{LiteRtCpuOptionsT::Identifier()}));
+}
+
+TEST(LiteRtCpuOptionsTest, FindCpuOptionsDataPrefersCanonicalOverLegacy) {
+  const char canonical[] = "num_threads = 4\n";
+  const char legacy[] = "num_threads = 2\n";
+  std::vector<std::string> queried_ids;
+  void* payload = nullptr;
+  auto find_fn = [&](const char* identifier, void** out) -> LiteRtStatus {
+    queried_ids.emplace_back(identifier);
+    if (std::string(identifier) == LiteRtCpuOptionsT::Identifier()) {
+      *out = const_cast<char*>(canonical);
+      return kLiteRtStatusOk;
+    }
+    if (std::string(identifier) == LiteRtCpuOptionsT::LegacyIdentifier()) {
+      *out = const_cast<char*>(legacy);
+      return kLiteRtStatusOk;
+    }
+    return kLiteRtStatusErrorNotFound;
+  };
+
+  const LiteRtStatus status = FindCpuOptionsData(find_fn, &payload);
+
+  EXPECT_EQ(status, kLiteRtStatusOk);
+  EXPECT_EQ(payload, canonical);
+  EXPECT_EQ(queried_ids,
+            (std::vector<std::string>{LiteRtCpuOptionsT::Identifier()}));
+}
+
+TEST(LiteRtCpuOptionsTest, FindCpuOptionsDataFallsBackToLegacyOnNotFound) {
+  const char legacy[] = "num_threads = 2\n";
+  std::vector<std::string> queried_ids;
+  void* payload = nullptr;
+  auto find_fn = [&](const char* identifier, void** out) -> LiteRtStatus {
+    queried_ids.emplace_back(identifier);
+    if (std::string(identifier) == "xnnpack") {
+      *out = const_cast<char*>(legacy);
+      return kLiteRtStatusOk;
+    }
+    return kLiteRtStatusErrorNotFound;
+  };
+
+  const LiteRtStatus status = FindCpuOptionsData(find_fn, &payload);
+
+  EXPECT_EQ(status, kLiteRtStatusOk);
+  EXPECT_EQ(payload, legacy);
+  EXPECT_EQ(queried_ids, (std::vector<std::string>{
+                             LiteRtCpuOptionsT::Identifier(), "xnnpack"}));
+}
+
+TEST(LiteRtCpuOptionsTest, FindCpuOptionsDataPropagatesNonNotFoundError) {
+  std::vector<std::string> queried_ids;
+  void* payload = nullptr;
+  auto find_fn = [&](const char* identifier, void** out) -> LiteRtStatus {
+    queried_ids.emplace_back(identifier);
+    return kLiteRtStatusErrorInvalidArgument;
+  };
+
+  const LiteRtStatus status = FindCpuOptionsData(find_fn, &payload);
+
+  EXPECT_EQ(status, kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(payload, nullptr);
+  EXPECT_EQ(queried_ids,
+            (std::vector<std::string>{LiteRtCpuOptionsT::Identifier()}));
 }
 
 }  // namespace
