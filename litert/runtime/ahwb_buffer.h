@@ -18,6 +18,7 @@
 #include <cstddef>
 
 #include "litert/c/litert_common.h"
+#include "litert/c/litert_tensor_buffer_types.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/runtime/ahwb_wrapper.h"
 #include "litert/runtime/event.h"
@@ -31,8 +32,9 @@ struct AhwbBuffer {
   static Expected<AhwbBuffer> Alloc(size_t size);
   static void Free(AHardwareBuffer* ahwb);
   static Expected<size_t> GetSize(AHardwareBuffer* ahwb);
-  static Expected<void*> Lock(AHardwareBuffer* ahwb,
-                              LiteRtEventT* event = nullptr);
+  static Expected<void*> Lock(
+      AHardwareBuffer* ahwb, LiteRtEventT* event = nullptr,
+      LiteRtTensorBufferLockMode mode = kLiteRtTensorBufferLockModeReadWrite);
   static Expected<void> Unlock(AHardwareBuffer* ahwb);
 };
 

@@ -54,18 +54,24 @@ Expected<AhwbBuffer> AhwbBuffer::Alloc(size_t size) {
                       "AHardwareBuffers are not supported on this platform");
   }
 
-  AHardwareBuffer* ahwb;
+  AHardwareBuffer* ahwb = nullptr;
   AHardwareBuffer_Desc ahwb_desc = {
       .width = static_cast<uint32_t>(size),
       .height = 1,
       .layers = 1,
       .format = AHARDWAREBUFFER_FORMAT_BLOB,
-      .usage = AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY |
-               AHARDWAREBUFFER_USAGE_CPU_READ_RARELY |
+      .usage = AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN |
+               AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
                AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER};
   if (AhwbWrapper().Allocate(&ahwb_desc, &ahwb) != 0) {
-    return Unexpected(kLiteRtStatusErrorRuntimeFailure,
-                      "Failed to allocate AHWB");
+    // Fall back to RARELY usage on Gralloc HALs that reject OFTEN for BLOBs.
+    ahwb_desc.usage = AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY |
+                      AHARDWAREBUFFER_USAGE_CPU_READ_RARELY |
+                      AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER;
+    if (AhwbWrapper().Allocate(&ahwb_desc, &ahwb) != 0) {
+      return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                        "Failed to allocate AHWB");
+    }
   }
   return AhwbBuffer{/*.ahwb=*/ahwb};
 }
@@ -109,7 +115,8 @@ Expected<size_t> AhwbBuffer::GetSize(AHardwareBuffer* ahwb) {
          ahwb_desc.layers * bytes_per_pixel;
 }
 
-Expected<void*> AhwbBuffer::Lock(AHardwareBuffer* ahwb, LiteRtEventT* event) {
+Expected<void*> AhwbBuffer::Lock(AHardwareBuffer* ahwb, LiteRtEventT* event,
+                                 LiteRtTensorBufferLockMode mode) {
   if (!IsSupported()) {
     return Unexpected(kLiteRtStatusErrorRuntimeFailure,
                       "AHardwareBuffers are not supported on this platform");
@@ -124,12 +131,33 @@ Expected<void*> AhwbBuffer::Lock(AHardwareBuffer* ahwb, LiteRtEventT* event) {
     // dispatch invocation).
     LITERT_ASSIGN_OR_RETURN(fence, event->DupFd());
   }
+  AHardwareBuffer_Desc desc = {};
+  AhwbWrapper().Describe(ahwb, &desc);
+  uint64_t lock_usage = 0;
+  const bool want_read = (mode == kLiteRtTensorBufferLockModeRead ||
+                          mode == kLiteRtTensorBufferLockModeReadWrite);
+  const bool want_write = (mode == kLiteRtTensorBufferLockModeWrite ||
+                           mode == kLiteRtTensorBufferLockModeReadWrite);
+  if (want_read) {
+    lock_usage |= ((desc.usage & AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN) ==
+                   AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN)
+                      ? AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN
+                      : AHARDWAREBUFFER_USAGE_CPU_READ_RARELY;
+  }
+  if (want_write) {
+    lock_usage |= ((desc.usage & AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN) ==
+                   AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN)
+                      ? AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN
+                      : AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY;
+  }
+  if (lock_usage == 0) {
+    lock_usage = AHARDWAREBUFFER_USAGE_CPU_READ_RARELY |
+                 AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY;
+  }
   void* host_addr;
   LITERT_RETURN_IF_ERROR(
-      AhwbWrapper().Lock(ahwb,
-                         AHARDWAREBUFFER_USAGE_CPU_READ_RARELY |
-                             AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY,
-                         fence, /*rect=*/nullptr, &host_addr) == 0,
+      AhwbWrapper().Lock(ahwb, lock_usage, fence, /*rect=*/nullptr,
+                         &host_addr) == 0,
       Unexpected(kLiteRtStatusErrorRuntimeFailure, "Failed to lock AHWB"));
   return host_addr;
 }
