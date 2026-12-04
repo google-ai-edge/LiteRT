@@ -94,7 +94,7 @@ bool IsBinaryOp(const ::ml_drift::OperationType op_type) {
       return false;
   }
 }
-static ::ml_drift::BHWDC ExtractTensorShapeFromVector(
+::ml_drift::BHWDC ExtractTensorShapeFromVector(
     const std::vector<int32_t>& dims) {
   const int size = dims.size();
   if (size == 0) {
@@ -114,7 +114,7 @@ static ::ml_drift::BHWDC ExtractTensorShapeFromVector(
 
 // Extracts shape from TfLiteTensor and expands it with 1s on the left to match
 // target_rank.
-static ::ml_drift::BHWDC ExtractTensorShapeWithTfLiteBroadcast(
+::ml_drift::BHWDC ExtractTensorShapeWithTfLiteBroadcast(
     const TfLiteTensor* tflite_tensor, int target_rank) {
   const TfLiteIntArray* dims = tflite_tensor->dims;
   if (dims->size >= target_rank) {
@@ -303,7 +303,7 @@ void AddOpWithBroadcastReshape(
 }
 
 // Specialization of TfLiteTensorToTensor<Tensor<Scalar, DataType::FLOAT32>>.
-static ::ml_drift::Tensor<::ml_drift::Scalar, ::ml_drift::DataType::kFloat32>
+::ml_drift::Tensor<::ml_drift::Scalar, ::ml_drift::DataType::kFloat32>
 ConvertToScalarFloat32Tensor(const TfLiteTensor* tfl_tensor) {
   ::ml_drift::Tensor<::ml_drift::Scalar, ::ml_drift::DataType::kFloat32>
       mld_tensor;
@@ -314,7 +314,7 @@ ConvertToScalarFloat32Tensor(const TfLiteTensor* tfl_tensor) {
 }
 
 // Specialization of TfLiteTensorToTensor<Tensor<Scalar, DataType::INT32>>.
-static ::ml_drift::Tensor<::ml_drift::Scalar, ::ml_drift::DataType::kInt32>
+::ml_drift::Tensor<::ml_drift::Scalar, ::ml_drift::DataType::kInt32>
 ConvertToScalarInt32Tensor(const TfLiteTensor* tfl_tensor) {
   const TfLiteType dtype = tfl_tensor->type;
   ::ml_drift::Tensor<::ml_drift::Scalar, ::ml_drift::DataType::kInt32>
@@ -331,7 +331,7 @@ ConvertToScalarInt32Tensor(const TfLiteTensor* tfl_tensor) {
 }
 
 // Specialization of TfLIteTensorToTensor<Tensor<Linear, DataType::FLOAT32>>.
-static ::ml_drift::Tensor<::ml_drift::Linear, ::ml_drift::DataType::kFloat32>
+::ml_drift::Tensor<::ml_drift::Linear, ::ml_drift::DataType::kFloat32>
 ConvertToLinearFloat32Tensor(const TfLiteTensor* tfl_tensor) {
   ::ml_drift::Tensor<::ml_drift::Linear, ::ml_drift::DataType::kFloat32>
       mld_tensor;
@@ -344,7 +344,7 @@ ConvertToLinearFloat32Tensor(const TfLiteTensor* tfl_tensor) {
 
 // Specialization of TfLIteTensorToTensor<Tensor<::ml_drift::BHWC,
 // DataType::FLOAT32>>.
-static ::ml_drift::Tensor<::ml_drift::BHWC, ::ml_drift::DataType::kFloat32>
+::ml_drift::Tensor<::ml_drift::BHWC, ::ml_drift::DataType::kFloat32>
 ConvertToBhwcFloat32Tensor(const TfLiteTensor* tfl_tensor) {
   ::ml_drift::Tensor<::ml_drift::BHWC, ::ml_drift::DataType::kFloat32>
       mld_tensor;
@@ -356,7 +356,7 @@ ConvertToBhwcFloat32Tensor(const TfLiteTensor* tfl_tensor) {
   return mld_tensor;
 }
 
-static ::ml_drift::Tensor<::ml_drift::BHWDC, ::ml_drift::DataType::kFloat32>
+::ml_drift::Tensor<::ml_drift::BHWDC, ::ml_drift::DataType::kFloat32>
 ConvertToBhwdcFloat32Tensor(const TfLiteTensor* tfl_tensor) {
   ::ml_drift::Tensor<::ml_drift::BHWDC, ::ml_drift::DataType::kFloat32>
       mld_tensor;
