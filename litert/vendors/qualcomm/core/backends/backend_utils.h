@@ -91,10 +91,20 @@ class VotingThread {
 
   void Enqueue(VoteType vote, bool debounce = false) {
     {
-      std::lock_guard<std::mutex> lock(mutex_);  // NOLINT
+      std::lock_guard<std::mutex> lock(mutex_);  // NOLINT(build/c++11)
       queue_.push({vote, debounce});
     }
     cv_.notify_one();
+  }
+
+  void CancelPending() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);  // NOLINT(build/c++11)
+      std::queue<VoteInfo> empty;
+      queue_.swap(empty);
+      ++epoch_;
+    }
+    cv_.notify_all();
   }
 
  private:
@@ -113,12 +123,14 @@ class VotingThread {
 
         auto [v, debounce] = queue_.front();
         queue_.pop();
+        const uint64_t expected_epoch = epoch_;
 
-        // Debounce a downvote: if a new message arrives within the window,
-        // drop this downvote and restart the loop.
+        // Debounce a downvote: if a new message arrives within the window or
+        // pending votes are cancelled, drop this downvote and restart the loop.
         if (v == VoteType::kDownVote && debounce) {
-          if (cv_.wait_for(lock, kDownVoteDelayMs,
-                           [this] { return !queue_.empty() || stop_; })) {
+          if (cv_.wait_for(lock, kDownVoteDelayMs, [this, expected_epoch] {
+                return !queue_.empty() || stop_ || epoch_ != expected_epoch;
+              })) {
             continue;
           }
         }
@@ -132,6 +144,7 @@ class VotingThread {
   std::mutex mutex_;  // NOLINT
   std::condition_variable cv_;
   std::queue<VoteInfo> queue_;
+  uint64_t epoch_{0};
   bool stop_{false};
   std::thread thread_;
 };

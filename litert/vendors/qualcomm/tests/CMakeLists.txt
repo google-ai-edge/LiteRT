@@ -323,6 +323,9 @@ target_sources(htp_backend_test
 
 target_link_libraries(htp_backend_test
     PRIVATE
+        absl::core_headers
+        absl::synchronization
+        absl::time
         qnn_backends
         qnn_common
         qnn_soc_table
@@ -340,6 +343,9 @@ target_sources(dsp_backend_test
 
 target_link_libraries(dsp_backend_test
     PRIVATE
+        absl::core_headers
+        absl::synchronization
+        absl::time
         qnn_backends
         qnn_common
         qnn_soc_table
