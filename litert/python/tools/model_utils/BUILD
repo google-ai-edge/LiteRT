@@ -1,6 +1,3 @@
-load("@rules_python//python:py_library.bzl", "py_library")
-load("//litert/build_common:litert_build_defs.bzl", "if_google")
-
 # Copyright 2025 Google LLC.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,7 +11,8 @@ load("//litert/build_common:litert_build_defs.bzl", "if_google")
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-load("//litert/python:pytype.bzl", "pytype_strict_library")
+load("@rules_python//python:py_library.bzl", "py_library")
+load("//litert/build_common:litert_build_defs.bzl", "if_google")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["@org_tensorflow//tensorflow:license"],
@@ -63,9 +61,10 @@ py_library(
     ),
 )
 
-pytype_strict_library(
+py_library(
     name = "testing",
     srcs = ["testing.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         ":model_utils",
         "@absl_py//absl/testing:absltest",

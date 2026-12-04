@@ -20,7 +20,6 @@ load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_python//python:py_library.bzl", "py_library")
-load("//litert/python:pytype.bzl", "pytype_strict_library")
 load(
     "//litert/vendors/apple_coreai/build_defs:macos_py.bzl",
     "coreai_py_test",
@@ -42,9 +41,10 @@ _POSIX_ONLY = select({
 
 # Python: .aimodel -> .lcai
 
-pytype_strict_library(
+py_library(
     name = "lcai_writer",
     srcs = ["lcai_writer.py"],
+    # copybara:uncomment type_checking = True,
     deps = [
         "//litert/vendors/apple_coreai/schema:lcai_manifest_schema_py",
         # copybara:uncomment "//third_party/py/flatbuffers",
@@ -64,10 +64,11 @@ coreai_pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "aimodel_manifest",
     srcs = ["aimodel_manifest.py"],
     target_compatible_with = _POSIX_ONLY,
+    # copybara:uncomment type_checking = True,
     deps = [
         ":lcai_writer",
         "//litert/vendors/apple_coreai/schema:lcai_manifest_schema_py",
@@ -75,11 +76,12 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "aimodel_test_util",
     testonly = True,
     srcs = ["aimodel_test_util.py"],
     target_compatible_with = _POSIX_ONLY,
+    # copybara:uncomment type_checking = True,
     deps = ["//third_party/py/coreai"],
 )
 

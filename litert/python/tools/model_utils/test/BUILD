@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-load("//litert/python:pytype.bzl", "pytype_strict_contrib_test")
+load("@rules_python//python:py_test.bzl", "py_test")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["@org_tensorflow//tensorflow:license"],
@@ -19,10 +19,11 @@ package(
     licenses = ["notice"],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "match_test",
     srcs = ["match_test.py"],
     tags = ["no_oss"],
+    # copybara:uncomment type_checking = True,
     deps = [
         "//litert/python/tools/model_utils",
         "//litert/python/tools/model_utils:testing",
@@ -32,10 +33,11 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "signature_builder_test",
     srcs = ["signature_builder_test.py"],
     tags = ["no_oss"],
+    # copybara:uncomment type_checking = True,
     deps = [
         # Dependency placeholder: gfile,
         "@absl_py//absl/testing:absltest",
@@ -45,10 +47,11 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "numpy_to_elements_attr_test",
     srcs = ["numpy_to_elements_attr_test.py"],
     tags = ["no_oss"],
+    # copybara:uncomment type_checking = True,
     deps = [
         "//litert/python/tools/model_utils",
         "//litert/python/tools/model_utils:testing",
@@ -58,10 +61,11 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "mlir_passes_test",
     srcs = ["mlir_passes_test.py"],
     tags = ["no_oss"],
+    # copybara:uncomment type_checking = True,
     deps = [
         "//litert/python/tools/model_utils",
         "//litert/python/tools/model_utils:testing",
@@ -69,10 +73,11 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "quant_dialect_test",
     srcs = ["quant_dialect_test.py"],
     tags = ["no_oss"],
+    # copybara:uncomment type_checking = True,
     deps = [
         "//litert/python/tools/model_utils",
         "//litert/python/tools/model_utils:testing",
@@ -81,10 +86,11 @@ pytype_strict_contrib_test(
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "visualization_test",
     srcs = ["visualization_test.py"],
     tags = ["no_oss"],
+    # copybara:uncomment type_checking = True,
     deps = [
         "//litert/python/tools/model_utils:visualization",
         "@absl_py//absl/testing:absltest",

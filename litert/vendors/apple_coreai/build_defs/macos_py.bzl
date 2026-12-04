@@ -16,7 +16,6 @@
 
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_test.bzl", "py_test")
-load("//litert/python:pytype.bzl", "pytype_strict_binary", "pytype_strict_contrib_test")
 
 _macos_py_wrapper_test = None
 _macos_py_binary_rule = None
@@ -40,10 +39,11 @@ def coreai_py_test(name, srcs, **kwargs):
     )
 
 def coreai_pytype_strict_contrib_test(name, srcs, **kwargs):
-    """Drop-in replacement for pytype_strict_contrib_test that also builds and runs on macOS."""
+    """Drop-in replacement for py_test that also builds and runs on macOS."""
+
     _wrap_py_executable(
         name = name,
-        base_rule = pytype_strict_contrib_test,
+        base_rule = py_test,
         wrapper_rule = _macos_py_wrapper_test,
         srcs = srcs,
         **kwargs
@@ -60,10 +60,11 @@ def coreai_py_binary(name, srcs, **kwargs):
     )
 
 def coreai_pytype_strict_binary(name, srcs, **kwargs):
-    """Drop-in replacement for pytype_strict_binary that also builds and runs on macOS."""
+    """Drop-in replacement for py_binary that also builds and runs on macOS."""
+
     _wrap_py_executable(
         name = name,
-        base_rule = pytype_strict_binary,
+        base_rule = py_binary,
         wrapper_rule = _macos_py_binary_rule,
         srcs = srcs,
         **kwargs
