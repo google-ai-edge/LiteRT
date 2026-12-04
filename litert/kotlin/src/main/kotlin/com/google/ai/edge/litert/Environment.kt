@@ -49,6 +49,20 @@ class Environment private constructor(handle: Long) : JniHandle(handle) {
      * @suppress
      */
     SystemGpuAcceleratorHandle(30),
+    /**
+     * This for internal use only. Experimental.
+     *
+     * Address of a native `litert::ml_drift::MlDriftCustomOpRegistry`, which adds custom operators
+     * to the GPU accelerator. The value is the address as a signed 64-bit decimal string, that is,
+     * the `jlong` that native code gets by casting the pointer. Zero is rejected.
+     *
+     * The registry is a C++ object created by native code that is built together with the GPU
+     * accelerator from source. It must outlive the environment and every model created from it.
+     * Nothing checks the type of the object behind the address.
+     *
+     * @suppress
+     */
+    MlDriftCustomOpRegistry(37),
   }
 
   // LINT.ThenChange(../../../../../../../../../c/litert_environment_options.h)
@@ -176,7 +190,8 @@ class Environment private constructor(handle: Long) : JniHandle(handle) {
       when (option) {
         Option.SystemRuntimeHandle,
         Option.SystemContextHandle,
-        Option.SystemGpuAcceleratorHandle -> true
+        Option.SystemGpuAcceleratorHandle,
+        Option.MlDriftCustomOpRegistry -> true
         Option.CompilerPluginLibraryDir,
         Option.DispatchLibraryDir -> false
       }
@@ -210,6 +225,12 @@ class Environment private constructor(handle: Long) : JniHandle(handle) {
                   Status.ErrorInvalidArgument,
                   "Invalid pointer value for ${option.name}: $value",
                 )
+            if (option == Option.MlDriftCustomOpRegistry && pointer == 0L) {
+              throw LiteRtException(
+                Status.ErrorInvalidArgument,
+                "Null pointer value for ${option.name}",
+              )
+            }
             builder.addPointerOption(option.value, pointer)
           } else {
             builder.addStringOption(option.value, value)
