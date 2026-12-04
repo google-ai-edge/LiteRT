@@ -91,7 +91,10 @@ cc_test(
         ":attention_model",
         ":ynnpack_delegate",
         "//tflite/c:common",
+        "//tflite/kernels:test_util",
+        "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest_main",
+        "@flatbuffers//:runtime_cc",
     ],
 )
 
