@@ -38,6 +38,8 @@ cc_library(
     linkopts = ["-ldl"],
     deps = [
         ":log",
+        "@com_google_absl//absl/crc:crc32c",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
         "@qairt//:qnn_lib_headers",
     ],
