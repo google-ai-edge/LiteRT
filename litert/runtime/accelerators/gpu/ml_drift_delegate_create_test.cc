@@ -39,6 +39,8 @@
 #include "litert/c/internal/litert_runtime_context.h"
 #include "litert/c/litert_any.h"
 #include "litert/c/litert_common.h"
+#include "litert/c/litert_environment.h"
+#include "litert/c/litert_environment_options.h"
 #include "litert/c/litert_metrics.h"
 #include "litert/c/litert_opaque_options.h"
 #include "litert/c/litert_options.h"
@@ -47,6 +49,7 @@
 #include "ml_drift_delegate/delegate/delegate_options.h"
 #include "ml_drift_delegate/delegate/delegate_types.h"
 #include "ml_drift_delegate/delegate/gpu_backend.h"
+#include "ml_drift_delegate/delegate/ml_drift_custom_op_registry.h"
 #include "tflite/c/c_api_types.h"
 #include "tflite/c/common.h"
 
@@ -77,6 +80,9 @@ struct CapturedDelegateOptions {
   bool captured = false;
   bool serialize_program_cache = false;
   bool madvise_original_shared_tensors = false;
+  bool hint_fully_delegated_to_single_delegate = false;
+  bool use_ir_model = false;
+  const litert::ml_drift::MlDriftCustomOpRegistry* custom_op_registry = nullptr;
 };
 
 CapturedDelegateOptions captured_delegate_options;
@@ -91,6 +97,10 @@ litert::TfLiteDelegatePtr CreateCapturingGpuDelegate(
       .serialize_program_cache = options->serialize_program_cache,
       .madvise_original_shared_tensors =
           options->madvise_original_shared_tensors,
+      .hint_fully_delegated_to_single_delegate =
+          options->hint_fully_delegated_to_single_delegate,
+      .use_ir_model = options->use_ir_model,
+      .custom_op_registry = options->custom_op_registry,
   };
   litert::TfLiteDelegatePtr delegate(new TfLiteDelegate(TfLiteDelegateCreate()),
                                      LiteRtDeleteMockGpuDelegate);
@@ -251,6 +261,155 @@ TEST(MlDriftDelegateCreateTest, ExplicitlyDisabledOptionsOverrideDefaults) {
   EXPECT_FALSE(captured_delegate_options.serialize_program_cache);
   EXPECT_FALSE(captured_delegate_options.madvise_original_shared_tensors);
 
+  LiteRtDestroyAccelerator(accelerator);
+}
+
+TEST(MlDriftDelegateCreateTest, CustomOpRegistryIsPassedAndTurnsOnHints) {
+  LiteRtAccelerator accelerator;
+  ASSERT_EQ(LiteRtCreateAccelerator(&accelerator), kLiteRtStatusOk);
+
+  litert::ml_drift::MlDriftCustomOpRegistry registry;
+  const LiteRtEnvOption env_options[] = {
+      {.tag = kLiteRtEnvOptionTagMlDriftCustomOpRegistry,
+       .value = {.type = kLiteRtAnyTypeVoidPtr, .ptr_value = &registry}},
+  };
+  LiteRtEnvironment env = nullptr;
+  ASSERT_EQ(LiteRtCreateEnvironment(1, env_options, &env), kLiteRtStatusOk);
+
+  // The user turned the hint and the IrModel pipeline off. The registry needs
+  // both, so it wins.
+  LrtGpuOptions* gpu_options_payload = nullptr;
+  ASSERT_EQ(LrtCreateGpuOptions(&gpu_options_payload), kLiteRtStatusOk);
+  ASSERT_EQ(LrtSetGpuOptionsHintFullyDelegatedToSingleDelegate(
+                gpu_options_payload, false),
+            kLiteRtStatusOk);
+  ASSERT_EQ(LrtSetGpuOptionsUseIrModel(gpu_options_payload, false),
+            kLiteRtStatusOk);
+
+  captured_delegate_options = {};
+  litert::TfLiteDelegatePtr delegate_ptr{nullptr, nullptr};
+  LiteRtRuntimeContext* runtime_context = LrtGetRuntimeContext();
+  ASSERT_EQ(litert::ml_drift::CreateDelegate(
+                runtime_context, env, accelerator, gpu_options_payload,
+                std::make_unique<MlDriftDelegateOptions>(),
+                CreateCapturingGpuDelegate, delegate_ptr),
+            kLiteRtStatusOk);
+
+  ASSERT_TRUE(captured_delegate_options.captured);
+  EXPECT_EQ(captured_delegate_options.custom_op_registry, &registry);
+  EXPECT_TRUE(
+      captured_delegate_options.hint_fully_delegated_to_single_delegate);
+  EXPECT_TRUE(captured_delegate_options.use_ir_model);
+
+  delegate_ptr.reset();
+  LiteRtDestroyEnvironment(env);
+  LiteRtDestroyAccelerator(accelerator);
+}
+
+TEST(MlDriftDelegateCreateTest, CustomOpRegistryIsPassedWithoutGpuOptions) {
+  LiteRtAccelerator accelerator;
+  ASSERT_EQ(LiteRtCreateAccelerator(&accelerator), kLiteRtStatusOk);
+
+  litert::ml_drift::MlDriftCustomOpRegistry registry;
+  const LiteRtEnvOption env_options[] = {
+      {.tag = kLiteRtEnvOptionTagMlDriftCustomOpRegistry,
+       .value = {.type = kLiteRtAnyTypeVoidPtr, .ptr_value = &registry}},
+  };
+  LiteRtEnvironment env = nullptr;
+  ASSERT_EQ(LiteRtCreateEnvironment(1, env_options, &env), kLiteRtStatusOk);
+
+  captured_delegate_options = {};
+  litert::TfLiteDelegatePtr delegate_ptr{nullptr, nullptr};
+  LiteRtRuntimeContext* runtime_context = LrtGetRuntimeContext();
+  ASSERT_EQ(litert::ml_drift::CreateDelegate(
+                runtime_context, env, accelerator,
+                /*gpu_options_payload=*/nullptr,
+                std::make_unique<MlDriftDelegateOptions>(),
+                CreateCapturingGpuDelegate, delegate_ptr),
+            kLiteRtStatusOk);
+
+  ASSERT_TRUE(captured_delegate_options.captured);
+  EXPECT_EQ(captured_delegate_options.custom_op_registry, &registry);
+  EXPECT_TRUE(
+      captured_delegate_options.hint_fully_delegated_to_single_delegate);
+  EXPECT_TRUE(captured_delegate_options.use_ir_model);
+
+  delegate_ptr.reset();
+  LiteRtDestroyEnvironment(env);
+  LiteRtDestroyAccelerator(accelerator);
+}
+
+TEST(MlDriftDelegateCreateTest, CustomOpRegistryWithWrongTypeIsIgnored) {
+  LiteRtAccelerator accelerator;
+  ASSERT_EQ(LiteRtCreateAccelerator(&accelerator), kLiteRtStatusOk);
+
+  const LiteRtEnvOption env_options[] = {
+      {.tag = kLiteRtEnvOptionTagMlDriftCustomOpRegistry,
+       .value = {.type = kLiteRtAnyTypeInt, .int_value = 1}},
+  };
+  LiteRtEnvironment env = nullptr;
+  ASSERT_EQ(LiteRtCreateEnvironment(1, env_options, &env), kLiteRtStatusOk);
+
+  // The option does not hold a pointer, so it is ignored and the options that
+  // the user turned off stay off.
+  LrtGpuOptions* gpu_options_payload = nullptr;
+  ASSERT_EQ(LrtCreateGpuOptions(&gpu_options_payload), kLiteRtStatusOk);
+  ASSERT_EQ(LrtSetGpuOptionsHintFullyDelegatedToSingleDelegate(
+                gpu_options_payload, false),
+            kLiteRtStatusOk);
+  ASSERT_EQ(LrtSetGpuOptionsUseIrModel(gpu_options_payload, false),
+            kLiteRtStatusOk);
+
+  captured_delegate_options = {};
+  litert::TfLiteDelegatePtr delegate_ptr{nullptr, nullptr};
+  LiteRtRuntimeContext* runtime_context = LrtGetRuntimeContext();
+  ASSERT_EQ(litert::ml_drift::CreateDelegate(
+                runtime_context, env, accelerator, gpu_options_payload,
+                std::make_unique<MlDriftDelegateOptions>(),
+                CreateCapturingGpuDelegate, delegate_ptr),
+            kLiteRtStatusOk);
+
+  ASSERT_TRUE(captured_delegate_options.captured);
+  EXPECT_EQ(captured_delegate_options.custom_op_registry, nullptr);
+  EXPECT_FALSE(
+      captured_delegate_options.hint_fully_delegated_to_single_delegate);
+  EXPECT_FALSE(captured_delegate_options.use_ir_model);
+
+  delegate_ptr.reset();
+  LiteRtDestroyEnvironment(env);
+  LiteRtDestroyAccelerator(accelerator);
+}
+
+TEST(MlDriftDelegateCreateTest, NoCustomOpRegistryLeavesHintsAlone) {
+  LiteRtAccelerator accelerator;
+  ASSERT_EQ(LiteRtCreateAccelerator(&accelerator), kLiteRtStatusOk);
+
+  LiteRtEnvironment env = nullptr;
+  ASSERT_EQ(LiteRtCreateEnvironment(0, nullptr, &env), kLiteRtStatusOk);
+
+  LrtGpuOptions* gpu_options_payload = nullptr;
+  ASSERT_EQ(LrtCreateGpuOptions(&gpu_options_payload), kLiteRtStatusOk);
+  // The default of this option depends on a build flag, so set it explicitly.
+  ASSERT_EQ(LrtSetGpuOptionsUseIrModel(gpu_options_payload, false),
+            kLiteRtStatusOk);
+
+  captured_delegate_options = {};
+  litert::TfLiteDelegatePtr delegate_ptr{nullptr, nullptr};
+  LiteRtRuntimeContext* runtime_context = LrtGetRuntimeContext();
+  ASSERT_EQ(litert::ml_drift::CreateDelegate(
+                runtime_context, env, accelerator, gpu_options_payload,
+                std::make_unique<MlDriftDelegateOptions>(),
+                CreateCapturingGpuDelegate, delegate_ptr),
+            kLiteRtStatusOk);
+
+  ASSERT_TRUE(captured_delegate_options.captured);
+  EXPECT_EQ(captured_delegate_options.custom_op_registry, nullptr);
+  EXPECT_FALSE(
+      captured_delegate_options.hint_fully_delegated_to_single_delegate);
+  EXPECT_FALSE(captured_delegate_options.use_ir_model);
+
+  delegate_ptr.reset();
+  LiteRtDestroyEnvironment(env);
   LiteRtDestroyAccelerator(accelerator);
 }
 
