@@ -126,6 +126,18 @@ cc_library(
     }),
 )
 
+cc_test(
+    name = "common_test",
+    srcs = ["common_test.cc"],
+    data = ["testdata/simple_model.tflite"],
+    deps = [
+        ":common",
+        ":matchers",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cc_library(
     name = "load_test_model",
     testonly = 1,

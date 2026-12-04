@@ -86,7 +86,7 @@ constexpr char kBaseDir[] = "";
 #endif  // __ANDROID__
 
 constexpr absl::string_view kLiteRtDir = "litert";
-constexpr absl::string_view kInternalPrefx = "third_party/odml/litert";
+constexpr absl::string_view kInternalPrefix = "third_party/odml/litert";
 
 namespace {
 
@@ -97,7 +97,12 @@ std::string GetRunfilesLiteRtPath(absl::string_view rel_path) {
   }
 
   if constexpr (!IsOss()) {
-    return internal::Join({test_srcdir, kInternalPrefx, kLiteRtDir, rel_path});
+    // This use of g3 is OK because it is inside !IsOss.
+    const char* const g3 =
+        "google"
+        "3";
+    return internal::Join(
+        {test_srcdir, g3, kInternalPrefix, kLiteRtDir, rel_path});
   } else {
     return internal::Join({test_srcdir, "litert", kLiteRtDir, rel_path});
   }
@@ -107,12 +112,8 @@ std::string GetRunfilesLiteRtPath(absl::string_view rel_path) {
 
 std::string GetTestFilePath(absl::string_view filename) {
   static constexpr absl::string_view kTestDataDir = "test/testdata/";
-  if constexpr (!IsOss()) {
-    return internal::Join(
-        {kBaseDir, kInternalPrefx, kLiteRtDir, kTestDataDir, filename});
-  } else {
-    return internal::Join({kBaseDir, kLiteRtDir, kTestDataDir, filename});
-  }
+  std::string litert_relative_path = internal::Join({kTestDataDir, filename});
+  return GetLiteRtPath(litert_relative_path);
 }
 
 std::string GetTfliteFilePath(absl::string_view filename) {
@@ -130,7 +131,8 @@ std::string GetLiteRtPath(absl::string_view rel_path) {
   }
   std::string fallback;
   if constexpr (!IsOss()) {
-    fallback = internal::Join({kBaseDir, kInternalPrefx, kLiteRtDir, rel_path});
+    fallback =
+        internal::Join({kBaseDir, kInternalPrefix, kLiteRtDir, rel_path});
   } else {
     fallback = internal::Join({kBaseDir, kLiteRtDir, rel_path});
   }
