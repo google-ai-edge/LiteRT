@@ -694,7 +694,11 @@ impl<'model, 'ext> SignatureRunner<'model, 'ext> {
                         }
                         Ok((new_input_buf, Some(new_output_bufs)))
                     }
-                    Err(err) if self.inputs.len() > 1 => Ok((new_input_buf, None)),
+                    // If the signature has multiple inputs, we can defer output buffer
+                    // reallocation until the remaining inputs are resized.
+                    // It doesn't cause any issues for the interpreter because it checked before
+                    // running the model.
+                    Err(_) if self.inputs.len() > 1 => Ok((new_input_buf, None)),
                     Err(err) => Err(err),
                 }
             })();
@@ -728,16 +732,12 @@ impl<'model, 'ext> SignatureRunner<'model, 'ext> {
         tensor_type: &crate::bindings::LiteRtRankedTensorType,
     ) -> Result<usize, Error> {
         let rank = tensor_type.layout.rank() as usize;
-        let dims = tensor_type
-            .layout
-            .dimensions
-            .get(..rank)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCause::ResizeCompiledModelInputBuffer,
-                    crate::bindings::LiteRtStatus_kLiteRtStatusErrorInvalidArgument,
-                )
-            })?;
+        let dims = tensor_type.layout.dimensions.get(..rank).ok_or_else(|| {
+            Error::new(
+                ErrorCause::ResizeCompiledModelInputBuffer,
+                crate::bindings::LiteRtStatus_kLiteRtStatusErrorInvalidArgument,
+            )
+        })?;
         let mut num_elements: usize = 1;
         for &dim in dims {
             let dim_usize = usize::try_from(dim).map_err(|_| {
