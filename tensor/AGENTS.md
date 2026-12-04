@@ -35,7 +35,7 @@ This directory contains the C++ **LiteRT Tensor API**: a lightweight, backend-ag
 
 ## 3. End-to-End Model Bring-Up Lifecycle (`V0 -> V1 -> V2 -> V3 -> Perf`)
 
-When bringing up a new Hugging Face or GGUF model family under `models/<family>/`, follow the 5-stage gated workflow and load the corresponding skill from `_agents/skills/` before writing code:
+When bringing up a new Hugging Face or GGUF model family under `models/<family>/`, follow the 6-stage gated workflow and load the corresponding skill before writing code (Stages 1–5 in `_agents/skills/`; Stage 6 in `../_agents/skills/`):
 
 | Stage | Gate & Objective | Skill to Read First |
 |---|---|---|
@@ -44,3 +44,4 @@ When bringing up a new Hugging Face or GGUF model family under `models/<family>/
 | **Stage 3: V0–V3 Golden Verification** | Verify `V0` per-op/stage parity (`<model>_op_parity_ml_drift_test`), `V1` synthetic LCG + real-weight FP32 parity against `transformers`, `V2` stateful decode handoff (`prefill(T) + decode(1) == prefill(T+1)`, including ring-buffer local KV caches), and `V3` quantized/GGUF parity across XNNPACK, YNNPACK, and ML Drift. | [`_agents/skills/hf_golden_verification/SKILL.md`](_agents/skills/hf_golden_verification/SKILL.md) |
 | **Stage 4: Weight Quantization & Lossless GGUF** | Enable `compressed-tensors` `W8A8`, lazy load-time `int8_channel` / `q4_0` RTN quantization, quantized tied `lm_head`, standalone `.gguf` metadata synthesis, and lossless GGUF unpacking (`Q4_0`, `Q4_1`, `Q8_0`, `Q2_K`–`Q6_K`, `Q5_0`/`Q5_1`, `IQ4_NL`/`IQ4_XS`) across XNNPACK, YNNPACK, and ML Drift. | [`_agents/skills/quantize_weights_and_gguf/SKILL.md`](_agents/skills/quantize_weights_and_gguf/SKILL.md) |
 | **Stage 5: CPU & GPU Runner Tuning & Benchmarking** | Optimize compile latency & peak RSS (lazy `Q4_0`/GGUF buffers, `ReleaseMaterializedPayloadOnly`, CPU/GPU weight caches), XNNPACK & YNNPACK CPU kernels, and ML Drift OpenCL/Metal GPU kernels (zero-copy state, residual epilogue fusion, `head_dim=128/256/512` SDPA, 4-warp MoE); instantiate `<model>_perf_smoke_test` and benchmark against `llama.cpp` and LiteRT-LM. | [`_agents/skills/tune_cpu_and_gpu_runners/SKILL.md`](_agents/skills/tune_cpu_and_gpu_runners/SKILL.md) |
+| **Stage 6: NPU Static-INT8 Authoring, Profiling & Optimization** | Author, profile, and optimize static-`int8` (`w8a8`) C++ Tensor API graphs for on-device NPUs. | `optimizing-litert-npu-models` skill |
