@@ -184,6 +184,10 @@ int NeuronCompilation_createWithOptions(NeuronModel* model,
                                         const char* options);
 int NeuronExecution_setConfig(NeuronExecution* execution, int32_t type,
                               const void* buffer, size_t length);
+int NeuronExecution_setPreference(NeuronExecution* execution,
+                                  int32_t preference);
+int NeuronExecution_getPreference(NeuronExecution* execution,
+                                  int32_t* preference);
 // Available since NeuronAdapter 10.0.0.
 int NeuronModel_restoreFromCompiledNetworkV3(NeuronModel** model,
                                              NeuronCompilation** compilation,
@@ -223,6 +227,8 @@ struct NeuronAdapterApi::Api {
   decltype(&NeuronExecution_free) execution_free = nullptr;
   decltype(&NeuronExecution_setBoostHint) execution_set_boost_hint = nullptr;
   decltype(&NeuronExecution_setConfig) execution_set_config = nullptr;
+  decltype(&NeuronExecution_setPreference) execution_set_preference = nullptr;
+  decltype(&NeuronExecution_getPreference) execution_get_preference = nullptr;
   decltype(&NeuronExecution_setInputFromMemory)
       execution_set_input_from_memory = nullptr;
   decltype(&NeuronExecution_setOutputFromMemory)
