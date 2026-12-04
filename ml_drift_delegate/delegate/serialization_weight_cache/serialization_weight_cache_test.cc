@@ -219,6 +219,24 @@ TEST_P(SerializationWeightCacheTest, LookUpFailsIfKeyDoesntMatch) {
                HasSubstr("Failed to look up ")));
 }
 
+TEST_P(SerializationWeightCacheTest, ContainsReportsLoadedEntries) {
+  const uint64_t unique_model_identifier = 9876;
+  ASSERT_OK(cache.StartBuild(tmp_dir, "contains_reports_loaded_entries",
+                             unique_model_identifier));
+  InsertTensors(/*is_quantization_param_tensor=*/GetParam());
+  // Entries can't be looked up while building.
+  EXPECT_FALSE(cache.Contains(tensor_descs.begin()->first, GetParam()));
+  ASSERT_OK(cache.StopBuild());
+  ASSERT_OK(cache.Load(tmp_dir, "contains_reports_loaded_entries",
+                       unique_model_identifier));
+
+  for (const auto& [id, tensor_desc] : tensor_descs) {
+    EXPECT_TRUE(cache.Contains(id, GetParam())) << id;
+    EXPECT_FALSE(cache.Contains(id, !GetParam())) << id;
+  }
+  EXPECT_FALSE(cache.Contains(12345, GetParam()));
+}
+
 TEST_P(SerializationWeightCacheTest, LookUpFailsIfCacheIsBuilding) {
   const uint64_t unique_model_identifier = 9876;
   ASSERT_OK(cache.StartBuild(tmp_dir, "look_up_fails_if_cache_is_building",

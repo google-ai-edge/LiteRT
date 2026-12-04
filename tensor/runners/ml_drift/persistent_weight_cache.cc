@@ -25,6 +25,9 @@ limitations under the License.
 
 #include <atomic>
 #else
+#if defined(__APPLE__)
+#include <sys/clonefile.h>
+#endif
 #include <unistd.h>
 #endif
 
@@ -35,6 +38,7 @@ limitations under the License.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -43,6 +47,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"  // from @com_google_absl
+#include "absl/cleanup/cleanup.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/crc/crc32c.h"  // from @com_google_absl
@@ -59,17 +64,24 @@ limitations under the License.
 #include "ml_drift/common/shape.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "ml_drift_delegate/delegate/serialization_weight_cache/cache_builder.h"
+#include "ml_drift_delegate/delegate/serialization_weight_cache/file_util.h"
 #include "ml_drift_delegate/delegate/serialization_weight_cache/serialization_weight_cache.h"
 #include "farmhash.h"
 
 namespace litert::tensor {
 namespace {
 
-// Entry id of the index (name -> entry id, CRC32Cs and location of every
-// weight).
+// Entry id of the base index (name -> entry id, CRC32Cs and location of every
+// weight). Incremental appends add delta indexes under `kIndexId - gen`
+// (`gen = 1..kMaxDeltaIndexes`) so existing bytes stay untouched.
 constexpr uint32_t kIndexId = 0xFFFFFFFFu;
+constexpr uint32_t kMaxDeltaIndexes = 1024;
 // First entry id of the padding entries (in the id space of the index).
 constexpr uint32_t kFirstPaddingId = 0x80000000u;
+// Padding id space reserved for incremental appends so each delta uses distinct
+// ids below `kIndexId - kMaxDeltaIndexes`.
+constexpr uint32_t kFirstDeltaPaddingId = 0xC0000000u;
+constexpr uint32_t kMaxPaddingPerDelta = 100000u;
 // The minimum alignment of `SerializationWeightCache` entries in the file
 // (page-aligned on Apple platforms).
 constexpr uint64_t kBuilderAlignment = ::ml_drift::kMinAlignment;
@@ -146,6 +158,41 @@ std::vector<uint8_t> SerializeIndex(const Index& index) {
   return out;
 }
 
+// Checks that every weight of `index` is one region with a unique id and name,
+// and that the regions are aligned and fit in `data_end` without overlapping,
+// so a crafted index can't make one region load (or be copied by `Append()`)
+// many times.
+absl::Status ValidateIndexEntries(const Index& index) {
+  absl::flat_hash_set<uint32_t> ids;
+  absl::flat_hash_set<absl::string_view> names;
+  ids.reserve(index.entries.size());
+  names.reserve(index.entries.size());
+  // (offset, size) of every entry.
+  std::vector<std::pair<uint64_t, uint64_t>> ranges;
+  ranges.reserve(index.entries.size());
+  for (const IndexEntry& e : index.entries) {
+    if (e.value.id >= kFirstPaddingId || !ids.insert(e.value.id).second ||
+        !names.insert(e.name).second) {
+      return absl::DataLossError("Invalid weight cache index entry");
+    }
+    ranges.emplace_back(e.value.offset, e.value.size);
+  }
+  // Entries are non-empty, start at `kEntryAlignment` (as `InsertRaw()` writes
+  // them), and don't overlap, so `Append()` writes at most about the size of
+  // the input file.
+  std::sort(ranges.begin(), ranges.end());
+  uint64_t prev_end = 0;
+  for (const auto& [offset, size] : ranges) {
+    if (size == 0 || offset % PersistentWeightCache::kEntryAlignment != 0 ||
+        offset < prev_end || offset > index.data_end ||
+        size > index.data_end - offset) {
+      return absl::DataLossError("Invalid weight cache index entry");
+    }
+    prev_end = offset + size;
+  }
+  return absl::OkStatus();
+}
+
 absl::StatusOr<Index> ParseIndex(absl::Span<const uint8_t> data) {
   // Version, entry count, `data_end` and CRC of an empty index.
   constexpr size_t kMinIndexBytes = 3 * sizeof(uint32_t) + sizeof(uint64_t);
@@ -201,35 +248,8 @@ absl::StatusOr<Index> ParseIndex(absl::Span<const uint8_t> data) {
   if (pos != data.size()) {
     return absl::DataLossError("Trailing bytes in weight cache index");
   }
-  // Every weight is one region with a unique id and name, and the regions
-  // don't overlap, so a crafted index can't make one region load (or be
-  // copied by `Append()`) many times.
-  absl::flat_hash_set<uint32_t> ids;
-  absl::flat_hash_set<absl::string_view> names;
-  ids.reserve(index.entries.size());
-  names.reserve(index.entries.size());
-  // (offset, size) of every entry.
-  std::vector<std::pair<uint64_t, uint64_t>> ranges;
-  ranges.reserve(index.entries.size());
-  for (const IndexEntry& e : index.entries) {
-    if (e.value.id >= kFirstPaddingId || !ids.insert(e.value.id).second ||
-        !names.insert(e.name).second) {
-      return absl::DataLossError("Invalid weight cache index entry");
-    }
-    ranges.emplace_back(e.value.offset, e.value.size);
-  }
-  // Entries are non-empty, start at `kEntryAlignment` (as `InsertRaw()` writes
-  // them), and don't overlap, so `Append()` writes at most about the size of
-  // the input file.
-  std::sort(ranges.begin(), ranges.end());
-  uint64_t prev_end = 0;
-  for (const auto& [offset, size] : ranges) {
-    if (size == 0 || offset % PersistentWeightCache::kEntryAlignment != 0 ||
-        offset < prev_end || offset > index.data_end ||
-        size > index.data_end - offset) {
-      return absl::DataLossError("Invalid weight cache index entry");
-    }
-    prev_end = offset + size;
+  if (absl::Status status = ValidateIndexEntries(index); !status.ok()) {
+    return status;
   }
   return index;
 }
@@ -273,6 +293,79 @@ struct Mapping {
   ~Mapping() { (*release)(); }
   ::ml_drift::ReleaseDataCallback release;
 };
+
+#if !defined(_WIN32)
+std::string RandomTempSuffix();
+#endif
+
+std::string MakeUniqueTempPath(absl::string_view path) {
+#if defined(_WIN32)
+  static std::atomic<uint64_t> counter{0};
+  return absl::StrCat(path, ".tmp.", _getpid(), ".",
+                      counter.fetch_add(1, std::memory_order_relaxed));
+#else
+  // Random, so other users of a sticky directory can't pre-create it.
+  return absl::StrCat(path, ".tmp.", RandomTempSuffix());
+#endif
+}
+
+// The path of the file `name` next to `path`, whose final component is
+// `path_name`.
+std::string SiblingPath(const std::string& path, const std::string& path_name,
+                        absl::string_view name) {
+  return absl::StrCat(
+      absl::string_view(path).substr(0, path.size() - path_name.size()), name);
+}
+
+// `OpenInDir`, `RemoveInDir` and `ReplaceFileAtomically` operate on a file in
+// the weight cache directory: on POSIX, on `name` relative to the validated
+// parent directory `dir_fd` (see `OpenValidatedParentDir`); on Windows, on
+// `path`.
+int OpenInDir(const std::string& path, int dir_fd, const std::string& name,
+              int flags, int mode = 0) {
+#if defined(_WIN32)
+  (void)dir_fd;
+  (void)name;
+  return open(path.c_str(), flags, mode);
+#else
+  (void)path;
+  return openat(dir_fd, name.c_str(), flags, mode);
+#endif
+}
+
+void RemoveInDir(const std::string& path, int dir_fd, const std::string& name) {
+#if defined(_WIN32)
+  (void)dir_fd;
+  (void)name;
+  std::remove(path.c_str());
+#else
+  (void)path;
+  unlinkat(dir_fd, name.c_str(), 0);
+#endif
+}
+
+absl::Status ReplaceFileAtomically(int dir_fd, const std::string& tmp_path,
+                                   const std::string& tmp_name,
+                                   const std::string& dst_path,
+                                   const std::string& dst_name) {
+#if defined(_WIN32)
+  (void)dir_fd;
+  (void)tmp_name;
+  (void)dst_name;
+  if (!MoveFileExA(tmp_path.c_str(), dst_path.c_str(),
+                   MOVEFILE_REPLACE_EXISTING)) {
+    return absl::UnavailableError(absl::StrCat(
+        "Can't move ", tmp_path, " to ", dst_path, ": error ", GetLastError()));
+  }
+#else
+  if (renameat(dir_fd, tmp_name.c_str(), dir_fd, dst_name.c_str()) != 0) {
+    return absl::UnavailableError(absl::StrCat("Can't rename ", tmp_path,
+                                               " to ", dst_path, ": ",
+                                               std::strerror(errno)));
+  }
+#endif
+  return absl::OkStatus();
+}
 
 #if !defined(_WIN32)
 // The validated parent directory of a cache path, and the cache file name in
@@ -555,7 +648,8 @@ absl::Status OpenValidatedCache(
     const std::string& path, int dir_fd, const std::string& name,
     uint64_t identifier,
     std::unique_ptr<::ml_drift::SerializationWeightCache>* out_cache,
-    Index* out_index) {
+    Index* out_index, uint32_t* out_next_delta_gen = nullptr,
+    uint32_t* out_next_entry_id = nullptr) {
   const absl::StatusOr<int> fd = OpenValidatedCacheFd(path, dir_fd, name);
   if (!fd.ok()) return fd.status();
   const int64_t file_size = Seek(*fd, 0, SEEK_END);
@@ -575,13 +669,242 @@ absl::Status OpenValidatedCache(
       kIndexId, /*is_quantization_param_tensor=*/true, index_desc);
   absl::StatusOr<Index> index =
       status.ok() ? ParseIndex(index_desc.GetData()) : status;
-  if (index.ok() &&
-      (file_size < 0 || index->data_end > static_cast<uint64_t>(file_size))) {
+  if (!index.ok()) return index.status();
+
+  uint32_t last_delta_gen = 0;
+  for (uint32_t gen = 1; gen <= kMaxDeltaIndexes; ++gen) {
+    if (!cache->Contains(kIndexId - gen,
+                         /*is_quantization_param_tensor=*/true)) {
+      break;
+    }
+    ::ml_drift::TensorDescriptor delta_desc;
+    if (absl::Status delta_status = cache->LookUp(
+            kIndexId - gen, /*is_quantization_param_tensor=*/true, delta_desc);
+        !delta_status.ok()) {
+      return delta_status;
+    }
+    absl::StatusOr<Index> delta = ParseIndex(delta_desc.GetData());
+    if (!delta.ok()) return delta.status();
+    index->data_end = std::max(index->data_end, delta->data_end);
+    index->entries.insert(index->entries.end(),
+                          std::make_move_iterator(delta->entries.begin()),
+                          std::make_move_iterator(delta->entries.end()));
+    last_delta_gen = gen;
+  }
+  // Each index was validated on its own; the merged set must be too, so that
+  // delta indexes can't repeat ids, names or bytes of earlier generations.
+  if (last_delta_gen > 0) {
+    if (absl::Status merged_status = ValidateIndexEntries(*index);
+        !merged_status.ok()) {
+      return merged_status;
+    }
+  }
+  if (file_size < 0 || index->data_end > static_cast<uint64_t>(file_size)) {
     return absl::DataLossError("Truncated weight cache");
   }
-  if (!index.ok()) return index.status();
+  uint32_t next_entry_id = 0;
+  for (const IndexEntry& e : index->entries) {
+    if (e.value.id >= next_entry_id) {
+      next_entry_id = e.value.id + 1;
+    }
+  }
+  if (out_next_delta_gen != nullptr) *out_next_delta_gen = last_delta_gen + 1;
+  if (out_next_entry_id != nullptr) *out_next_entry_id = next_entry_id;
   *out_cache = std::move(cache);
   *out_index = *std::move(index);
+  return absl::OkStatus();
+}
+
+using WeightEntryRef =
+    const std::pair<std::string, ::ml_drift::TensorDescriptor>*;
+
+// Appends `to_add` and a delta index (`kIndexId - delta_gen`) to an existing
+// cloned/copied cache file at `tmp_path` without rewriting prior weight bytes.
+absl::Status AppendIncrementalToFile(const std::string& tmp_path, int dir_fd,
+                                     const std::string& tmp_name,
+                                     uint64_t identifier,
+                                     absl::Span<const WeightEntryRef> to_add,
+                                     uint32_t next_entry_id,
+                                     uint32_t delta_gen) {
+  ::ml_drift::MLDriftCacheHeader header{};
+  {
+    const int hdr_fd =
+        OpenInDir(tmp_path, dir_fd, tmp_name, O_RDONLY | kOpenFlags);
+    if (hdr_fd < 0) {
+      return absl::UnavailableError(
+          absl::StrCat("Can't open cloned weight cache ", tmp_path, ": ",
+                       std::strerror(errno)));
+    }
+    const auto n = read(hdr_fd, &header, sizeof(header));
+    close(hdr_fd);
+    if (n != static_cast<decltype(n)>(sizeof(header))) {
+      return absl::DataLossError(
+          absl::StrCat("Truncated weight cache header in ", tmp_path));
+    }
+  }
+  ::ml_drift::CacheBuilder builder;
+#if defined(_WIN32)
+  (void)dir_fd;
+  if (absl::Status status = builder.Start(tmp_path, identifier,
+                                          /*append=*/true);
+      !status.ok()) {
+    return status;
+  }
+#else
+  const int build_fd = openat(dir_fd, tmp_name.c_str(), O_RDWR | kOpenFlags);
+  if (build_fd < 0) {
+    return absl::UnavailableError(
+        absl::StrCat("Can't open cloned weight cache ", tmp_path, ": ",
+                     std::strerror(errno)));
+  }
+  // Owns `build_fd` from here.
+  if (absl::Status status =
+          builder.Start(::ml_drift::FileDescriptor(build_fd), identifier,
+                        /*append=*/true);
+      !status.ok()) {
+    return status;
+  }
+#endif
+  if (absl::Status status = builder.StartBuildStep(identifier); !status.ok()) {
+    return status;
+  }
+  const uint64_t header_base_offset =
+      AlignUp(sizeof(::ml_drift::MLDriftCacheHeader), kBuilderAlignment);
+  uint64_t cur_pos = header.buffer_list_offset;
+  const uint32_t pad_id_base =
+      kFirstDeltaPaddingId + (delta_gen - 1) * kMaxPaddingPerDelta;
+  uint32_t pad_idx = 0;
+  Index delta_index;
+  delta_index.entries.reserve(to_add.size());
+  static constexpr uint8_t kEmptyByte = 0;
+
+  for (const WeightEntryRef entry : to_add) {
+    const uint64_t next = AlignUp(cur_pos, kBuilderAlignment);
+    if (next % PersistentWeightCache::kEntryAlignment != 0) {
+      if (pad_idx >= kMaxPaddingPerDelta) {
+        return absl::ResourceExhaustedError(
+            "Exceeded padding id budget for incremental weight cache append");
+      }
+      const size_t padding = PersistentWeightCache::kEntryAlignment -
+                             next % PersistentWeightCache::kEntryAlignment;
+      ::ml_drift::TensorDescriptor padding_desc(
+          ::ml_drift::DataType::kUint8, ::ml_drift::TensorStorageType::kBuffer,
+          ::ml_drift::Layout::kLinear);
+      padding_desc.SetBHWCShape(
+          ::ml_drift::BHWC(1, 1, 1, static_cast<int>(padding)));
+      std::vector<uint8_t> zeros(padding, 0);
+      ::ml_drift::BufferLocation pad_loc;
+      if (absl::Status status = builder.Append(
+              pad_id_base + pad_idx++, /*is_quantization_param_tensor=*/true,
+              padding_desc, zeros.data(), zeros.size(), pad_loc);
+          !status.ok()) {
+        return status;
+      }
+      cur_pos = header_base_offset + pad_loc.offset + pad_loc.size;
+    }
+    ::ml_drift::TensorDescriptor meta_desc;
+    entry->second.CopyWithoutData(&meta_desc);
+    const absl::Span<const uint8_t> data = entry->second.GetData();
+    ::ml_drift::BufferLocation loc;
+    const uint32_t id = next_entry_id++;
+    if (absl::Status status = builder.Append(
+            id, /*is_quantization_param_tensor=*/false, meta_desc,
+            data.empty() ? &kEmptyByte : data.data(), data.size(), loc);
+        !status.ok()) {
+      return status;
+    }
+    const uint64_t file_offset = header_base_offset + loc.offset;
+    cur_pos = file_offset + loc.size;
+    delta_index.data_end =
+        std::max(delta_index.data_end, file_offset + data.size());
+    delta_index.entries.push_back(IndexEntry{
+        .name = entry->first,
+        .value =
+            PersistentWeightCache::IndexValue{.id = id,
+                                              .crc = Crc32c(data),
+                                              .sample_crc = SampleCrc32c(data),
+                                              .offset = file_offset,
+                                              .size = data.size()}});
+  }
+
+  std::vector<uint8_t> serialized = SerializeIndex(delta_index);
+  ::ml_drift::TensorDescriptor index_desc(
+      ::ml_drift::DataType::kUint8, ::ml_drift::TensorStorageType::kBuffer,
+      ::ml_drift::Layout::kLinear);
+  index_desc.SetBHWCShape(
+      ::ml_drift::BHWC(1, 1, 1, static_cast<int>(serialized.size())));
+  ::ml_drift::BufferLocation index_loc;
+  if (absl::Status status = builder.Append(
+          kIndexId - delta_gen, /*is_quantization_param_tensor=*/true,
+          index_desc, serialized.data(), serialized.size(), index_loc);
+      !status.ok()) {
+    return status;
+  }
+  return builder.StopBuildStep();
+}
+
+// Copies the rest of `src_fd` (read from `src_path`) to `dst_fd`.
+absl::Status CopyFileContents(int src_fd, int dst_fd,
+                              const std::string& src_path) {
+  std::vector<uint8_t> buf(65536);
+  while (true) {
+    const auto n = read(src_fd, buf.data(), buf.size());
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return absl::UnavailableError(absl::StrCat(
+          "Read failed while copying ", src_path, ": ", std::strerror(errno)));
+    }
+    if (n == 0) return absl::OkStatus();
+    size_t written = 0;
+    while (written < static_cast<size_t>(n)) {
+      const auto w =
+          write(dst_fd, buf.data() + written, static_cast<size_t>(n) - written);
+      if (w < 0) {
+        if (errno == EINTR) continue;
+        return absl::UnavailableError(
+            absl::StrCat("Write failed while copying ", src_path, ": ",
+                         std::strerror(errno)));
+      }
+      written += static_cast<size_t>(w);
+    }
+  }
+}
+
+absl::Status CopyFileToNewTemp(const std::string& src_path, int dir_fd,
+                               const std::string& src_name,
+                               std::string* out_tmp_path,
+                               std::string* out_tmp_name) {
+  const int src_fd =
+      OpenInDir(src_path, dir_fd, src_name, O_RDONLY | kOpenFlags);
+  if (src_fd < 0) {
+    return absl::UnavailableError(
+        absl::StrCat("Can't open ", src_path, ": ", std::strerror(errno)));
+  }
+  const absl::Cleanup close_src = [src_fd] { close(src_fd); };
+  int dst_fd = -1;
+  std::string tmp_path;
+  std::string tmp_name;
+  for (int attempt = 0; attempt < 16 && dst_fd < 0; ++attempt) {
+    tmp_name = MakeUniqueTempPath(src_name);
+    tmp_path = SiblingPath(src_path, src_name, tmp_name);
+    dst_fd = OpenInDir(tmp_path, dir_fd, tmp_name,
+                       O_RDWR | O_CREAT | O_EXCL | kOpenFlags, 0644);
+    if (dst_fd < 0 && errno != EEXIST) break;
+  }
+  if (dst_fd < 0) {
+    return absl::UnavailableError(
+        absl::StrCat("Can't create temporary copy for ", src_path, ": ",
+                     std::strerror(errno)));
+  }
+  absl::Status status = CopyFileContents(src_fd, dst_fd, src_path);
+  // Closed before `std::remove`, which can't delete open files on Windows.
+  close(dst_fd);
+  if (!status.ok()) {
+    RemoveInDir(tmp_path, dir_fd, tmp_name);
+    return status;
+  }
+  *out_tmp_path = std::move(tmp_path);
+  *out_tmp_name = std::move(tmp_name);
   return absl::OkStatus();
 }
 
@@ -878,11 +1201,14 @@ absl::Status PersistentWeightCache::Append(
   PersistentWeightCache next;
   next.path_ = std::string(path);
   if (absl::Status status = next.OpenParentDir(); !status.ok()) return status;
+  const std::string& path_str = next.path_;
   std::unique_ptr<::ml_drift::SerializationWeightCache> old_cache;
   Index old_index;
-  if (absl::Status status =
-          OpenValidatedCache(next.path_, next.dir_fd_, next.file_name_,
-                             identifier, &old_cache, &old_index);
+  uint32_t next_delta_gen = 1;
+  uint32_t next_entry_id = 0;
+  if (absl::Status status = OpenValidatedCache(
+          path_str, next.dir_fd_, next.file_name_, identifier, &old_cache,
+          &old_index, &next_delta_gen, &next_entry_id);
       !status.ok()) {
     return status;
   }
@@ -901,6 +1227,77 @@ absl::Status PersistentWeightCache::Append(
   }
   if (to_add.empty()) return absl::OkStatus();
 
+#if defined(__APPLE__)
+  if (!verify_all_bytes && next_delta_gen <= kMaxDeltaIndexes) {
+    std::string cloned_name;
+    std::string cloned_tmp;
+    int clone_rc = -1;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+      cloned_name = MakeUniqueTempPath(next.file_name_);
+      cloned_tmp = SiblingPath(path_str, next.file_name_, cloned_name);
+      clone_rc = clonefileat(next.dir_fd_, next.file_name_.c_str(),
+                             next.dir_fd_, cloned_name.c_str(), CLONE_NOFOLLOW);
+      if (clone_rc == 0 || errno != EEXIST) break;
+    }
+    if (clone_rc == 0) {
+      // Re-validate the private clone itself before computing delta IDs/gen so
+      // a concurrent writer replacing `path_str` between `OpenValidatedCache`
+      // and `clonefile` cannot cause duplicate entry IDs or skipped delta gens.
+      std::unique_ptr<::ml_drift::SerializationWeightCache> cloned_cache;
+      Index cloned_index;
+      uint32_t cloned_delta_gen = 1;
+      uint32_t cloned_entry_id = 0;
+      absl::Status cloned_open = OpenValidatedCache(
+          cloned_tmp, next.dir_fd_, cloned_name, identifier, &cloned_cache,
+          &cloned_index, &cloned_delta_gen, &cloned_entry_id);
+      if (!cloned_open.ok()) {
+        RemoveInDir(cloned_tmp, next.dir_fd_, cloned_name);
+        return cloned_open;
+      }
+      absl::flat_hash_set<absl::string_view> cloned_known;
+      cloned_known.reserve(cloned_index.entries.size() + extra_entries.size());
+      for (const IndexEntry& e : cloned_index.entries) {
+        cloned_known.insert(e.name);
+      }
+      std::vector<const std::pair<std::string, ::ml_drift::TensorDescriptor>*>
+          cloned_to_add;
+      cloned_to_add.reserve(extra_entries.size());
+      for (const auto& entry : extra_entries) {
+        if (cloned_known.insert(entry.first).second) {
+          cloned_to_add.push_back(&entry);
+        }
+      }
+      cloned_cache.reset();
+      if (cloned_to_add.empty()) {
+        RemoveInDir(cloned_tmp, next.dir_fd_, cloned_name);
+        return absl::OkStatus();
+      }
+      if (cloned_delta_gen <= kMaxDeltaIndexes) {
+        // Release old FD before mutating the clone and renaming over `path_str`.
+        old_cache.reset();
+        absl::Status status = AppendIncrementalToFile(
+            cloned_tmp, next.dir_fd_, cloned_name, identifier, cloned_to_add,
+            cloned_entry_id, cloned_delta_gen);
+        if (status.ok()) {
+          status = ReplaceFileAtomically(next.dir_fd_, cloned_tmp, cloned_name,
+                                         path_str, next.file_name_);
+        }
+        if (status.ok()) return absl::OkStatus();
+        RemoveInDir(cloned_tmp, next.dir_fd_, cloned_name);
+        if (!absl::IsResourceExhausted(status)) return status;
+        // Fall back to a compacting full rewrite if the padding budget ran out.
+        if (absl::Status reopen =
+                OpenValidatedCache(path_str, next.dir_fd_, next.file_name_,
+                                   identifier, &old_cache, &old_index);
+            !reopen.ok()) {
+          return reopen;
+        }
+      } else {
+        RemoveInDir(cloned_tmp, next.dir_fd_, cloned_name);
+      }
+    }
+  }
+#endif
   if (absl::Status status = next.StartBuild(identifier); !status.ok()) {
     return status;
   }
@@ -951,6 +1348,63 @@ absl::Status PersistentWeightCache::Append(
   return next.Finish();
 }
 
+absl::Status PersistentWeightCache::AppendIncrementalForTesting(
+    absl::string_view path, uint64_t identifier,
+    absl::Span<const std::pair<std::string, ::ml_drift::TensorDescriptor>>
+        extra_entries) {
+  if (extra_entries.empty()) return absl::OkStatus();
+  PersistentWeightCache target;
+  target.path_ = std::string(path);
+  if (absl::Status status = target.OpenParentDir(); !status.ok()) {
+    return status;
+  }
+  const std::string& path_str = target.path_;
+  std::unique_ptr<::ml_drift::SerializationWeightCache> old_cache;
+  Index old_index;
+  uint32_t next_delta_gen = 1;
+  uint32_t next_entry_id = 0;
+  if (absl::Status status = OpenValidatedCache(
+          path_str, target.dir_fd_, target.file_name_, identifier, &old_cache,
+          &old_index, &next_delta_gen, &next_entry_id);
+      !status.ok()) {
+    return status;
+  }
+  if (next_delta_gen > kMaxDeltaIndexes) {
+    return absl::ResourceExhaustedError("Exceeded maximum delta index count");
+  }
+  absl::flat_hash_set<absl::string_view> known_names;
+  known_names.reserve(old_index.entries.size() + extra_entries.size());
+  for (const IndexEntry& e : old_index.entries) {
+    known_names.insert(e.name);
+  }
+  std::vector<const std::pair<std::string, ::ml_drift::TensorDescriptor>*>
+      to_add;
+  to_add.reserve(extra_entries.size());
+  for (const auto& entry : extra_entries) {
+    if (known_names.insert(entry.first).second) {
+      to_add.push_back(&entry);
+    }
+  }
+  if (to_add.empty()) return absl::OkStatus();
+  old_cache.reset();
+  std::string tmp_path;
+  std::string tmp_name;
+  if (absl::Status status = CopyFileToNewTemp(
+          path_str, target.dir_fd_, target.file_name_, &tmp_path, &tmp_name);
+      !status.ok()) {
+    return status;
+  }
+  absl::Status status =
+      AppendIncrementalToFile(tmp_path, target.dir_fd_, tmp_name, identifier,
+                              to_add, next_entry_id, next_delta_gen);
+  if (status.ok()) {
+    status = ReplaceFileAtomically(target.dir_fd_, tmp_path, tmp_name,
+                                   path_str, target.file_name_);
+  }
+  if (!status.ok()) RemoveInDir(tmp_path, target.dir_fd_, tmp_name);
+  return status;
+}
+
 absl::Status PersistentWeightCache::Finish() {
   if (!building_) {
     return absl::FailedPreconditionError("The weight cache is not building");
@@ -979,20 +1433,8 @@ absl::Status PersistentWeightCache::Finish() {
   build_fd_ = -1;
   building_ = false;
   if (status.ok()) {
-#if defined(_WIN32)
-    if (!MoveFileExA(tmp_path_.c_str(), path_.c_str(),
-                     MOVEFILE_REPLACE_EXISTING)) {
-      status = absl::UnavailableError(absl::StrCat(
-          "Can't move ", tmp_path_, " to ", path_, ": error ", GetLastError()));
-    }
-#else
-    if (renameat(dir_fd_, tmp_name_.c_str(), dir_fd_, file_name_.c_str()) !=
-        0) {
-      status = absl::UnavailableError(absl::StrCat("Can't rename ", tmp_path_,
-                                                   " to ", path_, ": ",
-                                                   std::strerror(errno)));
-    }
-#endif
+    status = ReplaceFileAtomically(dir_fd_, tmp_path_, tmp_name_, path_,
+                                   file_name_);
   }
   if (!status.ok()) RemoveTmpFile();
   tmp_path_.clear();

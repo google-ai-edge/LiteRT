@@ -423,7 +423,9 @@ cc_library(
     deps = [
         "//ml_drift_delegate/delegate/serialization_weight_cache",
         "//ml_drift_delegate/delegate/serialization_weight_cache:cache_builder",
+        "//ml_drift_delegate/delegate/serialization_weight_cache:file_util",
         "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/crc:crc32c",

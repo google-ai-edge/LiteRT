@@ -25,6 +25,7 @@ cc_library(
     hdrs = ["file_util.h"],
     visibility = [
         "//ml_drift_delegate:__subpackages__",
+        "//tensor/runners/ml_drift:__pkg__",
         "//third_party/odml/infra/ml_drift_delegate:__subpackages__",
     ],
     deps = ["//tflite:minimal_logging"],

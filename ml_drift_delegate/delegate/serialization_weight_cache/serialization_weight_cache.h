@@ -153,6 +153,16 @@ class SerializationWeightCache {
                       size_t& page_adjusted_offset,
                       ReleaseDataCallback& release_data_callback);
 
+  // Returns true if the loaded cache has an entry for `global_tensor_id`, i.e.
+  // `LookUp()` won't fail because the entry is missing.
+  bool Contains(uint32_t global_tensor_id,
+                bool is_quantization_param_tensor) const {
+    return !IsBuilding() &&
+           global_tensor_id_to_cache_entry_.find(CacheKey{
+               global_tensor_id, is_quantization_param_tensor}) !=
+               global_tensor_id_to_cache_entry_.end();
+  }
+
   // Returns true if the cache is ready for Insert() to be called.
   bool IsReadyForInsert() const { return IsBuilding(); }
 
