@@ -385,10 +385,10 @@ TEST(ExampleEndToEndTest, JitFallsBackToOriginalModelWhenCompilationFails) {
   LITERT_ASSERT_OK_AND_ASSIGN(
       auto cm, CompiledModelPeer::Create(env, model.Get(), options));
 
-  // The caller-visible model was partitioned before compilation failed (the
-  // npu_call became a dispatch op without byte code), so it only runs because
-  // the compiled model fell back to the original model.
-  EXPECT_EQ(NumDispatchOps(model_impl.Subgraph(0)), 1);
+  // The example plugin does not yet implement compiler_plugin_compile_v2, so
+  // the region-aware partitioner rejects the npu_call containing REDUCE_WINDOW
+  // up front before mutating the model, and CompiledModel falls back to CPU.
+  EXPECT_EQ(NumDispatchOps(model_impl.Subgraph(0)), 0);
   ExpectNpuCallRegionModelRuns(cm, cm.DefaultSignatureKey());
 }
 
@@ -408,7 +408,9 @@ TEST(ExampleEndToEndTest,
 
   ASSERT_EQ(model_impl.Signatures().size(), 1);
   EXPECT_EQ(model_impl.Signatures().front()->Key(), signature_key);
-  EXPECT_EQ(NumDispatchOps(model_impl.Subgraph(0)), 1);
+  // The example plugin does not yet implement compiler_plugin_compile_v2, so
+  // the npu_call containing REDUCE_WINDOW is rejected before mutation.
+  EXPECT_EQ(NumDispatchOps(model_impl.Subgraph(0)), 0);
   ExpectNpuCallRegionModelRuns(cm, signature_key);
 }
 

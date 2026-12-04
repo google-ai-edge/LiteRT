@@ -236,16 +236,21 @@ op-reference getters on `LiteRtCompilerContext` (minor version 9):
     When implemented, LiteRT calls it instead of `compiler_plugin_compile`. The
     partitions model is laid out as `[entry subgraphs..., helper subgraphs...]`
     with `num_entry_subgraphs` leading entries. Helpers are private subgraphs
-    referenced transitively by ops in the entries. The plugin must emit exactly
-    one call per entry (`[0, num_entry_subgraphs)`) and none for helpers. Use
-    `num_entry_subgraphs`, not `NumSubgraphs()`, wherever the plugin counts
-    partitions. When calling `serialize_model_with_signatures` on a partitions
-    model containing helpers, pass `NumSubgraphs()` signature slots padded with
-    `nullptr` for the helper subgraphs.
+    referenced transitively by ops in the entries (including decompositions of
+    selected standard composites). Every helper subgraph has a non-empty name,
+    and all non-empty subgraph names in `partitions` are unique. The plugin must
+    emit exactly one call per entry (`[0, num_entry_subgraphs)`) and none for
+    helpers. Use `num_entry_subgraphs`, not `NumSubgraphs()`, wherever the
+    plugin counts partitions. When calling `serialize_model_with_signatures` on
+    a partitions model containing helpers, pass `NumSubgraphs()` signature slots
+    padded with `nullptr` for the helper subgraphs.
 
 The two entry points are independent. For plugins that do not implement
 `compiler_plugin_compile_v2`, every subgraph of the partitions model passed to
-`compiler_plugin_compile` is an entry.
+`compiler_plugin_compile` is an entry, standard composites and nested
+`odml.npu_call`s in it have their decompositions cleared to `-1`, region-op
+selections are kept on CPU (with a warning, splitting surrounding partitions),
+and an `odml.npu_call` whose body contains a region op is rejected up front.
 
 -----
 
