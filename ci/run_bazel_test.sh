@@ -170,10 +170,10 @@ LITERT_EXCLUDED_TARGETS=(
         "-//litert/tools:dump_test"
         # Requires c++20.
         "-//litert/tools:apply_plugin_test"
-        # Apple CoreAI: these tests import Apple's coreai-core Python SDK, which
-        # is not in the hermetic pip requirements (//third_party/py/coreai is an
-        # empty stand-in). The other CoreAI tests run; the ones that need macOS
-        # 27+ are tagged manual or are incompatible with Linux.
+        # Apple CoreAI: these tests import Apple's coreai-core SDK, which only the
+        # Python 3.14 lock file has (they need HERMETIC_PYTHON_VERSION=3.14). The
+        # other CoreAI tests run; the ones that need macOS 27+ are tagged manual or
+        # are incompatible with Linux.
         "-//litert/python/aot/vendors/apple_coreai:apple_coreai_backend_test"
         "-//litert/python/aot/vendors/apple_coreai:apple_coreai_opt_in_test"
         "-//litert/python/aot/vendors/apple_coreai:specialize_tflite_test"
