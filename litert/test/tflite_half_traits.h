@@ -26,6 +26,7 @@
 #include "litert/cc/internal/litert_numerics.h"
 #include "litert/cc/internal/litert_rng.h"
 #include "litert/cc/litert_element_type.h"
+#include "litert/core/model/ops/reference_numeric_utils.h"
 #include "tensor/datatypes.h"
 #include "tensor/internal/fp16.h"
 #include "tflite/types/half.h"
@@ -291,5 +292,17 @@ auto CallBfloat16(const RandomTensorDataBuilder& b, Args&&... args) {
 }
 
 }  // namespace litert
+
+namespace litert::internal {
+
+// Canonical `IsFloatingPoint` specializations for custom 16-bit floating-point
+// storage types (see `reference_numeric_utils.h`).
+template <>
+struct IsFloatingPoint<tflite::half> : std::true_type {};
+
+template <>
+struct IsFloatingPoint<litert::tensor::bf16_t> : std::true_type {};
+
+}  // namespace litert::internal
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_TEST_TFLITE_HALF_TRAITS_H_

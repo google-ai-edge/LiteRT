@@ -19,16 +19,13 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
-#include <cstdint>
 #include <memory>
-#include <random>
 #include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "absl/strings/string_view.h"  // from @com_google_absl
-#include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_model_types.h"
 #include "litert/c/litert_op_code.h"
@@ -41,13 +38,13 @@
 #include "litert/core/model/model.h"
 #include "litert/core/model/model_load.h"
 #include "litert/core/model/model_serialize.h"
+#include "litert/core/model/ops/reference_numeric_utils.h"
 #include "litert/core/model/ops/simple_binary.h"
-#include "litert/core/model/shape_inference_types.h"
 #include "litert/core/util/flatbuffer_tools.h"
 #include "litert/test/generators/common.h"
 #include "litert/test/generators/graph_helpers.h"
 #include "litert/test/simple_buffer.h"
-#include "tflite/schema/schema_generated.h"
+#include "tflite/converter/schema/schema_generated.h"
 
 namespace litert {
 namespace testing {
@@ -97,70 +94,24 @@ class BinaryBroadcast : public TestGraph {
 
   static constexpr absl::string_view Name() { return "BinaryBroadcast"; }
 
+  // TODO(b/593271961): Add a deterministic `Create(Params)` overload and
+  // curated edge-case broadcast shapes (0D, 5D/6D, alternating bidirectional,
+  // unit dims, SIMD-tail widths) instead of relying solely on random sampling.
   template <typename Rng>
   static Expected<BinaryBroadcast::Ptr> Create(Rng& rng) {
-    Params params;
-    std::uniform_int_distribution<int> dim_dist(2, 10);
-    std::bernoulli_distribution flip_dist(0.5);
-    bool has_broadcast = false;
+    BroadcastShapeOptions options;
+    options.min_dim = 2;
+    options.max_dim = 10;
+    options.broadcast_prob = 0.5;
+    options.force_broadcast = true;
+    options.direction = kOpCode == kLiteRtOpCodeTflPrelu
+                            ? BroadcastDirection::kRhsToLhs
+                            : BroadcastDirection::kBidirectional;
+    BroadcastShapes<kRank1, kRank2> shapes =
+        SampleBroadcastShapes<kRank1, kRank2>(rng, options);
+    Params params{shapes.lhs, shapes.rhs, shapes.output};
 
-    // Fill both shapes with random sizes initially.
-    for (size_t i = 0; i < kRank1; ++i) {
-      params.input1_shape[i] = dim_dist(rng);
-    }
-    for (size_t i = 0; i < kRank2; ++i) {
-      params.input2_shape[i] = dim_dist(rng);
-    }
-
-    // Enforce compatibility scanning from right to left.
-    for (size_t i = 1; i <= kMaxRank; ++i) {
-      int idx1 = static_cast<int>(kRank1) - static_cast<int>(i);
-      int idx2 = static_cast<int>(kRank2) - static_cast<int>(i);
-
-      if (idx1 >= 0 && idx2 >= 0) {
-        // Both shapes have this dimension!
-        bool force_broadcast = (i == 1) && !has_broadcast;
-
-        if (flip_dist(rng) || force_broadcast) {
-          // Make one of them 1.
-          if constexpr (kOpCode == kLiteRtOpCodeTflPrelu) {
-            params.input2_shape[idx2] = 1;
-          } else {
-            if (flip_dist(rng)) {
-              params.input2_shape[idx2] = 1;
-            } else {
-              params.input1_shape[idx1] = 1;
-            }
-          }
-          has_broadcast = true;
-        } else {
-          // Make them equal!
-          params.input2_shape[idx2] = params.input1_shape[idx1];
-        }
-      } else if (idx2 >= 0) {
-        // Input 2 has dimension, but Input 1 does not.
-        if constexpr (kOpCode == kLiteRtOpCodeTflPrelu) {
-          // For Prelu, Alpha (input2) must be broadcastable to Input 1.
-          params.input2_shape[idx2] = 1;
-        }
-      }
-      // If only one has the dimension, no constraint needed (other is virtually
-      // 1).
-    }
-
-    // Leverage shape inference to compute output shape
-    std::vector<litert::internal::Dims> input_shapes = {
-        {params.input1_shape.begin(), params.input1_shape.end()},
-        {params.input2_shape.begin(), params.input2_shape.end()}};
-    std::vector<litert::internal::Dims> output_shapes(1);
-
-    LITERT_RETURN_IF_ERROR(litert::internal::InferElementwiseBinary(
-        absl::MakeSpan(input_shapes), output_shapes));
-
-    std::copy(output_shapes[0].begin(), output_shapes[0].end(),
-              params.output_shape.begin());
-
-    LITERT_ASSIGN_OR_RETURN(auto model, BuildGraph(params));
+    LITERT_ASSIGN_OR_RETURN(LiteRtModelT::Ptr model, BuildGraph(params));
     return std::make_unique<BinaryBroadcast>(std::move(params),
                                              std::move(model));
   }
@@ -240,20 +191,13 @@ class BinaryBroadcast : public TestGraph {
       }
     };
 
-    litert::internal::ReferenceBinaryGeneric(
-        lhs.data.data(),
-        reinterpret_cast<const int32_t*>(params_.input1_shape.data()), kRank1,
-        rhs.data.data(),
-        reinterpret_cast<const int32_t*>(params_.input2_shape.data()), kRank2,
-        output.data.data(),
-        reinterpret_cast<const int32_t*>(params_.output_shape.data()), kMaxRank,
-        op);
+    LITERT_RETURN_IF_ERROR((litert::internal::ReferenceBinaryGeneric<T, T, T>(
+        ToConstTensorView(lhs), ToConstTensorView(rhs), ToTensorView(output),
+        op)));
 
-    size_t num_elements = 1;
-    for (size_t i = 0; i < kMaxRank; ++i)
-      num_elements *= params_.output_shape[i];
-
-    litert::internal::ApplyActivation(output.data.data(), num_elements, kFa);
+    litert::internal::ApplyActivation(
+        output.data.data(), output.dimensions.data(),
+        static_cast<int>(output.dimensions.size()), kFa);
 
     return {};
   }
