@@ -15,8 +15,16 @@ limitations under the License.
 
 #include "tensor/runners/ml_drift/persistent_weight_cache.h"
 
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <ios>
 #include <iterator>
@@ -29,6 +37,7 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_matchers.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
@@ -96,6 +105,218 @@ void BuildCache(const std::string& path, uint64_t identifier) {
   ASSERT_OK(cache->Finish());
 }
 
+#if !defined(_WIN32)
+TEST(PersistentWeightCacheTest, RejectsSymlink) {
+  const std::string target = CachePath("symlink_target.bin");
+  BuildCache(target, 42);
+  const std::string link_path = CachePath("symlink_cache.bin");
+  ASSERT_EQ(symlink(target.c_str(), link_path.c_str()), 0);
+
+  EXPECT_THAT(PersistentWeightCache::Open(link_path, 42).status(),
+              ::absl_testing::StatusIs(absl::StatusCode::kPermissionDenied));
+  std::vector<std::pair<std::string, ::ml_drift::TensorDescriptor>> extra;
+  extra.emplace_back("w.extra", MakeDescriptor(16, 7));
+  EXPECT_THAT(PersistentWeightCache::Append(link_path, 42, extra),
+              ::absl_testing::StatusIs(absl::StatusCode::kPermissionDenied));
+}
+
+TEST(PersistentWeightCacheTest, RejectsNonRegularFileInsteadOfRebuilding) {
+  const std::string path = CachePath("fifo_cache.bin");
+  ASSERT_EQ(mkfifo(path.c_str(), 0600), 0);
+
+  EXPECT_THAT(PersistentWeightCache::Open(path, 42).status(),
+              ::absl_testing::StatusIs(absl::StatusCode::kPermissionDenied));
+  struct stat st;
+  ASSERT_EQ(lstat(path.c_str(), &st), 0);
+  EXPECT_TRUE(S_ISFIFO(st.st_mode));
+}
+
+TEST(PersistentWeightCacheTest, RejectsFilesWritableByOtherUsers) {
+  const std::string path = CachePath("group_writable_cache.bin");
+  BuildCache(path, 42);
+  ASSERT_EQ(chmod(path.c_str(), 0620), 0);
+  EXPECT_THAT(PersistentWeightCache::Open(path, 42).status(),
+              ::absl_testing::StatusIs(absl::StatusCode::kPermissionDenied));
+}
+
+TEST(PersistentWeightCacheTest, RejectsDirectoriesWritableByOtherUsers) {
+  const std::string dir = CachePath("world_writable_dir");
+  ASSERT_TRUE(mkdir(dir.c_str(), 0700) == 0 || errno == EEXIST);
+  ASSERT_EQ(chmod(dir.c_str(), 0777), 0);
+  const std::string path = absl::StrCat(dir, "/cache.bin");
+  EXPECT_THAT(PersistentWeightCache::Open(path, 42).status(),
+              ::absl_testing::StatusIs(absl::StatusCode::kPermissionDenied));
+  std::vector<std::pair<std::string, ::ml_drift::TensorDescriptor>> extra;
+  extra.emplace_back("w.extra", MakeDescriptor(16, 7));
+  EXPECT_THAT(PersistentWeightCache::Append(path, 42, extra),
+              ::absl_testing::StatusIs(absl::StatusCode::kPermissionDenied));
+  // A sticky directory (like `/tmp`) is fine: others can't replace our files.
+  ASSERT_EQ(chmod(dir.c_str(), 01777), 0);
+  BuildCache(path, 42);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PersistentWeightCache> cache,
+                       PersistentWeightCache::Open(path, 42));
+  EXPECT_TRUE(cache->loaded());
+}
+
+TEST(PersistentWeightCacheTest, RejectsGroupWritableDirectories) {
+  const std::string dir = CachePath("group_writable_dir");
+  ASSERT_TRUE(mkdir(dir.c_str(), 0700) == 0 || errno == EEXIST);
+  ASSERT_EQ(chmod(dir.c_str(), 0770), 0);
+  // Even the user's own group may be shared (e.g. `staff` on macOS).
+  EXPECT_THAT(
+      PersistentWeightCache::Open(absl::StrCat(dir, "/cache.bin"), 42)
+          .status(),
+      ::absl_testing::StatusIs(absl::StatusCode::kPermissionDenied));
+}
+
+TEST(PersistentWeightCacheTest, ForceRebuildValidatesTheExistingTarget) {
+  const std::string target = CachePath("force_symlink_target.bin");
+  BuildCache(target, 42);
+  const std::string link_path = CachePath("force_symlink_cache.bin");
+  std::remove(link_path.c_str());
+  ASSERT_EQ(symlink(target.c_str(), link_path.c_str()), 0);
+  EXPECT_THAT(
+      PersistentWeightCache::Open(link_path, 42, {.force_rebuild = true})
+          .status(),
+      ::absl_testing::StatusIs(absl::StatusCode::kPermissionDenied));
+
+  const std::string dir = CachePath("force_world_writable_dir");
+  ASSERT_TRUE(mkdir(dir.c_str(), 0700) == 0 || errno == EEXIST);
+  ASSERT_EQ(chmod(dir.c_str(), 0777), 0);
+  EXPECT_THAT(PersistentWeightCache::Open(absl::StrCat(dir, "/cache.bin"), 42,
+                                          {.force_rebuild = true})
+                  .status(),
+              ::absl_testing::StatusIs(absl::StatusCode::kPermissionDenied));
+}
+
+TEST(PersistentWeightCacheTest, RejectsInvalidCachePaths) {
+  for (const std::string& path :
+       {std::string(""), CachePath(""), CachePath("."), CachePath(".."),
+        std::string("."), std::string("..")}) {
+    EXPECT_FALSE(PersistentWeightCache::Open(path, 42).ok()) << path;
+  }
+}
+
+TEST(PersistentWeightCacheTest, FollowsChainedAndRelativeSymlinks) {
+  const std::string real_dir = CachePath("chained_symlink_real_dir");
+  const std::string relative_link = CachePath("chained_symlink_relative");
+  const std::string absolute_link = CachePath("chained_symlink_absolute");
+  ASSERT_TRUE(mkdir(real_dir.c_str(), 0700) == 0 || errno == EEXIST);
+  std::remove(relative_link.c_str());
+  std::remove(absolute_link.c_str());
+  // `absolute_link -> relative_link -> chained_symlink_real_dir`.
+  ASSERT_EQ(symlink("chained_symlink_real_dir", relative_link.c_str()), 0);
+  ASSERT_EQ(symlink(relative_link.c_str(), absolute_link.c_str()), 0);
+  const std::string path = absl::StrCat(absolute_link, "/cache.bin");
+  BuildCache(path, 42);
+  struct stat st;
+  EXPECT_EQ(stat(absl::StrCat(real_dir, "/cache.bin").c_str(), &st), 0);
+}
+
+TEST(PersistentWeightCacheTest, BuildsWithRelativePath) {
+  const std::string dir = CachePath("relative_path_dir");
+  ASSERT_TRUE(mkdir(dir.c_str(), 0700) == 0 || errno == EEXIST);
+  char* cwd = getcwd(nullptr, 0);
+  ASSERT_NE(cwd, nullptr);
+  const std::string old_cwd(cwd);
+  free(cwd);
+  ASSERT_EQ(chdir(dir.c_str()), 0);
+  BuildCache("relative_cache.bin", 42);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PersistentWeightCache> cache,
+                       PersistentWeightCache::Open("relative_cache.bin", 42));
+  EXPECT_TRUE(cache->loaded());
+  ASSERT_EQ(chdir(old_cwd.c_str()), 0);
+  struct stat st;
+  EXPECT_EQ(stat(absl::StrCat(dir, "/relative_cache.bin").c_str(), &st), 0);
+}
+
+TEST(PersistentWeightCacheTest, RejectsSymlinkLoops) {
+  const std::string link_a = CachePath("symlink_loop_a");
+  const std::string link_b = CachePath("symlink_loop_b");
+  std::remove(link_a.c_str());
+  std::remove(link_b.c_str());
+  ASSERT_EQ(symlink(link_b.c_str(), link_a.c_str()), 0);
+  ASSERT_EQ(symlink(link_a.c_str(), link_b.c_str()), 0);
+  EXPECT_FALSE(
+      PersistentWeightCache::Open(absl::StrCat(link_a, "/cache.bin"), 42).ok());
+}
+
+TEST(PersistentWeightCacheTest, FollowsOwnSymlinkedParentDirectory) {
+  const std::string real_dir = CachePath("own_symlink_real_dir");
+  const std::string link_dir = CachePath("own_symlink_link_dir");
+  ASSERT_TRUE(mkdir(real_dir.c_str(), 0700) == 0 || errno == EEXIST);
+  std::remove(link_dir.c_str());
+  ASSERT_EQ(symlink(real_dir.c_str(), link_dir.c_str()), 0);
+  const std::string path = absl::StrCat(link_dir, "/cache.bin");
+  BuildCache(path, 42);
+  struct stat st;
+  EXPECT_EQ(stat(absl::StrCat(real_dir, "/cache.bin").c_str(), &st), 0);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PersistentWeightCache> cache,
+                       PersistentWeightCache::Open(path, 42));
+  EXPECT_TRUE(cache->loaded());
+}
+
+TEST(PersistentWeightCacheTest, BuildStaysInTheValidatedDirectory) {
+  const std::string dir = CachePath("swapped_dir");
+  const std::string moved_dir = CachePath("swapped_dir_moved");
+  const std::string other_dir = CachePath("swapped_dir_other");
+  for (const std::string& d : {dir, moved_dir, other_dir}) {
+    std::remove(absl::StrCat(d, "/cache.bin").c_str());
+    std::remove(d.c_str());
+  }
+  ASSERT_EQ(mkdir(dir.c_str(), 0700), 0);
+  ASSERT_EQ(mkdir(other_dir.c_str(), 0700), 0);
+  const std::string path = absl::StrCat(dir, "/cache.bin");
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PersistentWeightCache> cache,
+                       PersistentWeightCache::Open(path, 42));
+  ASSERT_TRUE(cache->building());
+  ASSERT_OK(cache->Insert("w.a", MakeDescriptor(64, 1)));
+  // Swap the parent directory for a symlink to another directory mid-build.
+  ASSERT_EQ(rename(dir.c_str(), moved_dir.c_str()), 0);
+  ASSERT_EQ(symlink(other_dir.c_str(), dir.c_str()), 0);
+  ASSERT_OK(cache->Finish());
+  // The cache lands in the directory validated by `Open()`, not the target of
+  // the symlink.
+  struct stat st;
+  EXPECT_EQ(stat(absl::StrCat(moved_dir, "/cache.bin").c_str(), &st), 0);
+  EXPECT_NE(stat(absl::StrCat(other_dir, "/cache.bin").c_str(), &st), 0);
+}
+#endif
+
+TEST(PersistentWeightCacheTest, LoadOnlyDoesNotStartABuild) {
+  const std::string path = CachePath("load_only.bin");
+  std::remove(path.c_str());
+  constexpr PersistentWeightCache::Options kLoadOnly = {.load_only = true};
+  EXPECT_FALSE(PersistentWeightCache::Open(path, 42, kLoadOnly).ok());
+  BuildCache(path, 42);
+  // A cache for another identifier is a miss too, and stays in place.
+  EXPECT_FALSE(PersistentWeightCache::Open(path, 43, kLoadOnly).ok());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PersistentWeightCache> cache,
+                       PersistentWeightCache::Open(path, 42, kLoadOnly));
+  EXPECT_TRUE(cache->loaded());
+}
+
+TEST(PersistentWeightCacheTest, ForceRebuildReplacesAValidCache) {
+  const std::string path = CachePath("force_rebuild.bin");
+  BuildCache(path, 42);
+  {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<PersistentWeightCache> cache,
+        PersistentWeightCache::Open(path, 42, {.force_rebuild = true}));
+    EXPECT_FALSE(cache->loaded());
+    ASSERT_TRUE(cache->building());
+    ASSERT_OK(cache->Insert("w.new", MakeDescriptor(16, 9)));
+    ASSERT_OK(cache->Finish());
+  }
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PersistentWeightCache> cache,
+                       PersistentWeightCache::Open(path, 42));
+  ASSERT_TRUE(cache->loaded());
+  absl::flat_hash_map<std::string, ::ml_drift::TensorDescriptor> descriptors =
+      cache->ReleaseDescriptors();
+  EXPECT_EQ(descriptors.size(), 1);
+  EXPECT_TRUE(descriptors.contains("w.new"));
+}
+
 TEST(PersistentWeightCacheTest, LoadsWhatWasBuilt) {
   const std::string path = CachePath("roundtrip.bin");
   BuildCache(path, 42);
@@ -103,7 +324,8 @@ TEST(PersistentWeightCacheTest, LoadsWhatWasBuilt) {
                        PersistentWeightCache::Open(path, 42));
   ASSERT_TRUE(cache->loaded());
   EXPECT_FALSE(cache->building());
-  auto descriptors = cache->ReleaseDescriptors();
+  absl::flat_hash_map<std::string, ::ml_drift::TensorDescriptor> descriptors =
+      cache->ReleaseDescriptors();
   ASSERT_EQ(descriptors.size(), 2);
   for (const auto& [name, size, seed] :
        {std::tuple<std::string, int, int>{"w.a", 1000, 1},
