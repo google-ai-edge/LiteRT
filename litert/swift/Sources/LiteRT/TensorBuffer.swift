@@ -178,6 +178,13 @@ public final class TensorBuffer {
   internal let cTensorBuffer: LiteRtTensorBuffer
   internal let owned: Bool
 
+  /// The environment that the buffer was created with, if any.
+  ///
+  /// A tensor buffer must not outlive its environment: a buffer in Metal memory uses the
+  /// environment when it is locked, unlocked, and destroyed. The buffer therefore keeps the
+  /// environment alive.
+  private let environment: Environment?
+
   public var size: Int {
     var bufferSize: size_t = 0
     let status = LiteRtGetTensorBufferPackedSize(cTensorBuffer, &bufferSize)
@@ -213,15 +220,16 @@ public final class TensorBuffer {
     return TensorType(cRankedType: cTensorType)
   }
 
-  internal init(cTensorBuffer: LiteRtTensorBuffer, owned: Bool = true) {
+  internal init(cTensorBuffer: LiteRtTensorBuffer, environment: Environment?, owned: Bool = true) {
     self.cTensorBuffer = cTensorBuffer
+    self.environment = environment
     self.owned = owned
   }
 
   /// Allocates a managed tensor buffer.
   ///
   /// - Parameters:
-  ///   - environment: The runtime environment.
+  ///   - environment: The runtime environment. The tensor buffer keeps it alive.
   ///   - bufferType: The type of tensor buffer to allocate.
   ///   - tensorType: The tensor type specification.
   ///   - size: The size of the buffer in bytes.
@@ -245,7 +253,7 @@ public final class TensorBuffer {
     guard let tensorBuffer else {
       throw LiteRtError.runtimeFailure
     }
-    self.init(cTensorBuffer: tensorBuffer, owned: true)
+    self.init(cTensorBuffer: tensorBuffer, environment: environment, owned: true)
   }
 
   /// Allocates a tensor buffer wrapping an existing host memory address.
@@ -273,7 +281,7 @@ public final class TensorBuffer {
     guard let tensorBuffer else {
       throw LiteRtError.runtimeFailure
     }
-    self.init(cTensorBuffer: tensorBuffer, owned: true)
+    self.init(cTensorBuffer: tensorBuffer, environment: nil, owned: true)
   }
 
   /// Allocates a tensor buffer wrapping an existing Metal memory (`MTLBuffer`).
@@ -283,7 +291,7 @@ public final class TensorBuffer {
   ///   - size: The size of the buffer in bytes.
   ///   - tensorType: The tensor type specification.
   ///   - bufferType: The type of tensor buffer.
-  ///   - environment: The runtime environment.
+  ///   - environment: The runtime environment. The tensor buffer keeps it alive.
   /// - Throws: `LiteRtError` if buffer creation fails.
   public convenience init(
     metalBuffer: UnsafeMutableRawPointer,
@@ -307,7 +315,7 @@ public final class TensorBuffer {
     guard let tensorBuffer else {
       throw LiteRtError.runtimeFailure
     }
-    self.init(cTensorBuffer: tensorBuffer, owned: true)
+    self.init(cTensorBuffer: tensorBuffer, environment: environment, owned: true)
   }
 
   deinit {
