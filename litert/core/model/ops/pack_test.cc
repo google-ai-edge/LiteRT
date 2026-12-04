@@ -14,10 +14,12 @@
 
 #include "litert/core/model/ops/pack.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -32,12 +34,33 @@
 #include "litert/core/model/model.h"
 #include "litert/core/model/shape_inference_types.h"
 #include "litert/core/util/flatbuffer_tools.h"
+#include "litert/test/matchers.h"
 #include "tflite/schema/schema_generated.h"
 
 namespace litert::internal {
 namespace {
 
+using ::testing::Each;
 using ::testing::ElementsAre;
+using ::testing::ElementsAreArray;
+using ::testing::Eq;
+using ::testing::litert::IsError;
+using ::testing::litert::IsOk;
+
+template <typename T>
+std::vector<const T*> MakeConstPointers(
+    const std::vector<std::vector<T>>& buffers) {
+  std::vector<const T*> ptrs;
+  ptrs.reserve(buffers.size());
+  for (const std::vector<T>& buffer : buffers) {
+    ptrs.push_back(buffer.data());
+  }
+  return ptrs;
+}
+
+const int32_t* DataOrNull(const std::vector<int32_t>& dims) {
+  return dims.empty() ? nullptr : dims.data();
+}
 
 std::unique_ptr<tflite::PackOptionsT> CreatePackOptions(int axis) {
   auto options = std::make_unique<tflite::PackOptionsT>();
@@ -302,6 +325,186 @@ TEST(PackOpTest, RejectsAxisUnderflow) {
   TestShapeInferenceContext ctx({{2, 3}, {2, 3}}, std::move(tfl_options));
   InferenceResult result;
   EXPECT_EQ(InferPack(ctx, result), kLiteRtStatusErrorInvalidArgument);
+}
+
+struct ReferencePackValidCase {
+  std::string test_name;
+  std::vector<std::vector<int32_t>> inputs;
+  std::vector<int32_t> input_dims;
+  int32_t axis;
+  std::vector<int32_t> expected;
+};
+
+using ReferencePackValidTest = ::testing::TestWithParam<ReferencePackValidCase>;
+
+TEST_P(ReferencePackValidTest, PacksInputsAlongAxis) {
+  const ReferencePackValidCase& test_case = GetParam();
+  const std::vector<const int32_t*> input_ptrs =
+      MakeConstPointers(test_case.inputs);
+  std::vector<int32_t> out(test_case.expected.size(), -1);
+
+  EXPECT_THAT(
+      ReferencePack<int32_t>(input_ptrs, DataOrNull(test_case.input_dims),
+                             static_cast<int>(test_case.input_dims.size()),
+                             test_case.axis, out.data()),
+      IsOk());
+  EXPECT_THAT(out, ElementsAreArray(test_case.expected));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ReferencePackValidTests, ReferencePackValidTest,
+    ::testing::Values(
+        ReferencePackValidCase{"AxisZero",
+                               {{1, 2, 3, 4}, {10, 20, 30, 40}},
+                               {2, 2},
+                               0,
+                               {1, 2, 3, 4, 10, 20, 30, 40}},
+        ReferencePackValidCase{"AxisMiddle",
+                               {{1, 2, 3, 4}, {10, 20, 30, 40}},
+                               {2, 2},
+                               1,
+                               {1, 2, 10, 20, 3, 4, 30, 40}},
+        ReferencePackValidCase{"NegativeAxisLast",
+                               {{1, 2, 3, 4}, {10, 20, 30, 40}},
+                               {2, 2},
+                               -1,
+                               {1, 10, 2, 20, 3, 30, 4, 40}},
+        ReferencePackValidCase{"RankZeroScalars", {{7}, {9}}, {}, 0, {7, 9}},
+        ReferencePackValidCase{
+            "RankZeroScalarsNegativeAxis", {{7}, {9}}, {}, -1, {7, 9}}),
+    [](const ::testing::TestParamInfo<ReferencePackValidCase>& info) {
+      return info.param.test_name;
+    });
+
+TEST(PackOpTest, ReferencePackNegativeRankLeavesOutputUntouched) {
+  static constexpr std::array<int32_t, 4> kA = {1, 2, 3, 4};
+  static constexpr std::array<int32_t, 4> kB = {10, 20, 30, 40};
+  const std::array<const int32_t*, 2> inputs = {kA.data(), kB.data()};
+  static constexpr std::array<int32_t, 2> kDims = {2, 2};
+  std::array<int32_t, 8> out;
+  out.fill(-55);
+
+  EXPECT_THAT(ReferencePack<int32_t>(inputs, kDims.data(), /*input_rank=*/-1,
+                                     /*axis=*/0, out.data()),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(out, Each(Eq(-55)));
+}
+
+TEST(PackOpTest, ReferencePackInvalidAxisOrNegativeDimLeavesOutputUntouched) {
+  static constexpr std::array<int32_t, 4> kA = {1, 2, 3, 4};
+  static constexpr std::array<int32_t, 4> kB = {10, 20, 30, 40};
+  const std::array<const int32_t*, 2> inputs = {kA.data(), kB.data()};
+  static constexpr std::array<int32_t, 2> kDims = {2, 2};
+  static constexpr std::array<int32_t, 2> kNegDims = {-1, 2};
+  std::array<int32_t, 8> out;
+  out.fill(-55);
+
+  EXPECT_THAT(ReferencePack<int32_t>(inputs, kDims.data(), /*input_rank=*/2,
+                                     /*axis=*/5, out.data()),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(ReferencePack<int32_t>(inputs, kDims.data(), /*input_rank=*/2,
+                                     /*axis=*/-4, out.data()),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(ReferencePack<int32_t>(inputs, /*input_dims=*/nullptr,
+                                     /*input_rank=*/0, /*axis=*/1, out.data()),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(ReferencePack<int32_t>(inputs, /*input_dims=*/nullptr,
+                                     /*input_rank=*/0, /*axis=*/-2, out.data()),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(ReferencePack<int32_t>(inputs, kNegDims.data(), /*input_rank=*/2,
+                                     /*axis=*/0, out.data()),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(out, Each(Eq(-55)));
+}
+
+TEST(PackOpTest, ReferencePackOutputByteCountOverflowLeavesUntouched) {
+  // Single input = 2^61 int32 elements = 2^63 bytes (fits in size_t), while
+  // 2 inputs = 2^62 elements = 2^64 bytes (overflows CheckedByteCount).
+  static constexpr std::array<int32_t, 1> kA = {1};
+  static constexpr std::array<int32_t, 1> kB = {2};
+  const std::array<const int32_t*, 2> inputs = {kA.data(), kB.data()};
+  static constexpr std::array<int32_t, 3> kDims = {1 << 30, 1 << 30, 2};
+  std::array<int32_t, 8> out;
+  out.fill(-55);
+
+  EXPECT_THAT(ReferencePack<int32_t>(inputs, kDims.data(), /*input_rank=*/3,
+                                     /*axis=*/0, out.data()),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(out, Each(Eq(-55)));
+}
+
+TEST(PackOpTest, ReferencePackOutputElementCountOverflowLeavesUntouched) {
+  // Single input = 2^63 uint8 elements = 2^63 bytes (fits in size_t), while
+  // 2 inputs overflow `SafeMultiply(num_elements, num_inputs)`.
+  static constexpr std::array<uint8_t, 1> kA = {1};
+  static constexpr std::array<uint8_t, 1> kB = {2};
+  const std::array<const uint8_t*, 2> inputs = {kA.data(), kB.data()};
+  static constexpr std::array<int32_t, 3> kDims = {1 << 30, 1 << 30, 8};
+  std::array<uint8_t, 8> out;
+  out.fill(55);
+
+  EXPECT_THAT(ReferencePack<uint8_t>(inputs, kDims.data(), /*input_rank=*/3,
+                                     /*axis=*/3, out.data()),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(out, Each(Eq(55)));
+}
+
+TEST(PackOpTest, ReferencePackEmptyTensorIsNoOp) {
+  const std::array<const int32_t*, 2> null_inputs = {nullptr, nullptr};
+  static constexpr std::array<int32_t, 2> kDims = {0, 2};
+
+  EXPECT_THAT(ReferencePack<int32_t>(null_inputs, kDims.data(),
+                                     /*input_rank=*/2, /*axis=*/0,
+                                     /*output_data=*/nullptr),
+              IsOk());
+}
+
+TEST(PackOpTest, ReferencePackEmptyInputsSpanLeavesOutputUntouched) {
+  static constexpr std::array<int32_t, 2> kDims = {2, 2};
+  std::array<int32_t, 8> out;
+  out.fill(-55);
+
+  EXPECT_THAT(ReferencePack<int32_t>({}, kDims.data(), /*input_rank=*/2,
+                                     /*axis=*/0, out.data()),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(out, Each(Eq(-55)));
+}
+
+TEST(PackOpTest, ReferencePackNullInputDimsLeavesOutputUntouched) {
+  static constexpr std::array<int32_t, 4> kA = {1, 2, 3, 4};
+  static constexpr std::array<int32_t, 4> kB = {10, 20, 30, 40};
+  const std::array<const int32_t*, 2> inputs = {kA.data(), kB.data()};
+  std::array<int32_t, 8> out;
+  out.fill(-55);
+
+  EXPECT_THAT(ReferencePack<int32_t>(inputs, /*input_dims=*/nullptr,
+                                     /*input_rank=*/2, /*axis=*/0, out.data()),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(out, Each(Eq(-55)));
+}
+
+TEST(PackOpTest, ReferencePackNullInputElementLeavesOutputUntouched) {
+  static constexpr std::array<int32_t, 4> kA = {1, 2, 3, 4};
+  const std::array<const int32_t*, 2> inputs = {kA.data(), nullptr};
+  static constexpr std::array<int32_t, 2> kDims = {2, 2};
+  std::array<int32_t, 8> out;
+  out.fill(-55);
+
+  EXPECT_THAT(ReferencePack<int32_t>(inputs, kDims.data(), /*input_rank=*/2,
+                                     /*axis=*/0, out.data()),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(out, Each(Eq(-55)));
+}
+
+TEST(PackOpTest, ReferencePackNullOutputDataReturnsInvalidArgument) {
+  static constexpr std::array<int32_t, 4> kA = {1, 2, 3, 4};
+  static constexpr std::array<int32_t, 4> kB = {10, 20, 30, 40};
+  const std::array<const int32_t*, 2> inputs = {kA.data(), kB.data()};
+  static constexpr std::array<int32_t, 2> kDims = {2, 2};
+
+  EXPECT_THAT(ReferencePack<int32_t>(inputs, kDims.data(), /*input_rank=*/2,
+                                     /*axis=*/0, /*output_data=*/nullptr),
+              IsError(kLiteRtStatusErrorInvalidArgument));
 }
 
 }  // namespace

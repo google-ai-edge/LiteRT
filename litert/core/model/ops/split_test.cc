@@ -14,6 +14,7 @@
 
 #include "litert/core/model/ops/split.h"
 
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -29,12 +30,16 @@
 #include "litert/core/model/model.h"
 #include "litert/core/model/shape_inference_types.h"
 #include "litert/core/util/flatbuffer_tools.h"
+#include "litert/test/matchers.h"
 #include "tflite/schema/schema_generated.h"
 
 namespace litert::internal {
 namespace {
 
+using ::testing::Each;
 using ::testing::ElementsAre;
+using ::testing::litert::IsError;
+using ::testing::litert::IsOk;
 
 void SetSplitOptions(LiteRtOpT& op, int num_splits) {
   auto options = std::make_unique<tflite::SplitOptionsT>();
@@ -154,6 +159,356 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<SplitErrorCase>& info) {
       return info.param.test_name;
     });
+
+TEST(SplitOpTest, ReferenceSplitSplitsEquallyAlongNegativeAxis) {
+  static constexpr std::array<int32_t, 8> kInput = {1, 2, 3, 4, 5, 6, 7, 8};
+  static constexpr std::array<int32_t, 2> kDims = {2, 4};
+  std::array<int32_t, 4> out0 = {-1, -1, -1, -1};
+  std::array<int32_t, 4> out1 = {-1, -1, -1, -1};
+  const std::array<int32_t*, 2> outputs = {out0.data(), out1.data()};
+
+  EXPECT_THAT(ReferenceSplit<int32_t>(kInput.data(), kDims.data(),
+                                      /*input_rank=*/2, /*axis=*/-1, outputs),
+              IsOk());
+
+  EXPECT_THAT(out0, ElementsAre(1, 2, 5, 6));
+  EXPECT_THAT(out1, ElementsAre(3, 4, 7, 8));
+}
+
+TEST(SplitOpTest, ReferenceSplitSplitsMiddleAxisWithInnerElements) {
+  static constexpr std::array<int32_t, 8> kInput = {1, 2, 3, 4, 5, 6, 7, 8};
+  static constexpr std::array<int32_t, 3> kDims = {2, 2, 2};
+  std::array<int32_t, 4> out0 = {-1, -1, -1, -1};
+  std::array<int32_t, 4> out1 = {-1, -1, -1, -1};
+  const std::array<int32_t*, 2> outputs = {out0.data(), out1.data()};
+
+  EXPECT_THAT(ReferenceSplit<int32_t>(kInput.data(), kDims.data(),
+                                      /*input_rank=*/3, /*axis=*/1, outputs),
+              IsOk());
+
+  EXPECT_THAT(out0, ElementsAre(1, 2, 5, 6));
+  EXPECT_THAT(out1, ElementsAre(3, 4, 7, 8));
+}
+
+TEST(SplitOpTest, ReferenceSplitEmptyTensorsAllowNullBuffers) {
+  static constexpr std::array<int32_t, 2> kEmptyOuterDims = {0, 4};
+  static constexpr std::array<int32_t, 2> kEmptyAxisDims = {2, 0};
+  const std::array<int32_t*, 2> null_outputs = {nullptr, nullptr};
+
+  EXPECT_THAT(ReferenceSplit<int32_t>(/*input_data=*/nullptr,
+                                      kEmptyOuterDims.data(), /*input_rank=*/2,
+                                      /*axis=*/1, null_outputs),
+              IsOk());
+  EXPECT_THAT(ReferenceSplit<int32_t>(/*input_data=*/nullptr,
+                                      kEmptyAxisDims.data(), /*input_rank=*/2,
+                                      /*axis=*/1, null_outputs),
+              IsOk());
+}
+
+TEST(SplitOpTest, ReferenceSplitVUnequalWithZeroSizedChunkAllowsNullBuffer) {
+  static constexpr std::array<int32_t, 8> kInput = {1, 2, 3, 4, 5, 6, 7, 8};
+  static constexpr std::array<int32_t, 2> kDims = {2, 4};
+  static constexpr std::array<int32_t, 3> kSplitSizes = {1, 0, 3};
+  std::array<int32_t, 2> out0 = {-1, -1};
+  std::array<int32_t, 6> out2 = {-1, -1, -1, -1, -1, -1};
+  const std::array<int32_t*, 3> outputs = {out0.data(), nullptr, out2.data()};
+
+  EXPECT_THAT(ReferenceSplitV<int32_t>(kInput.data(), kDims.data(),
+                                       /*input_rank=*/2, /*axis=*/1,
+                                       kSplitSizes, outputs),
+              IsOk());
+
+  EXPECT_THAT(out0, ElementsAre(1, 5));
+  EXPECT_THAT(out2, ElementsAre(2, 3, 4, 6, 7, 8));
+}
+
+TEST(SplitOpTest, ReferenceSplitVSplitsMiddleAxisWithInnerElements) {
+  static constexpr std::array<int32_t, 12> kInput = {1, 2, 3, 4,  5,  6,
+                                                     7, 8, 9, 10, 11, 12};
+  static constexpr std::array<int32_t, 3> kDims = {2, 3, 2};
+  static constexpr std::array<int32_t, 2> kSplitSizes = {1, 2};
+  std::array<int32_t, 4> out0 = {-1, -1, -1, -1};
+  std::array<int32_t, 8> out1 = {-1, -1, -1, -1, -1, -1, -1, -1};
+  const std::array<int32_t*, 2> outputs = {out0.data(), out1.data()};
+
+  EXPECT_THAT(ReferenceSplitV<int32_t>(kInput.data(), kDims.data(),
+                                       /*input_rank=*/3, /*axis=*/1,
+                                       kSplitSizes, outputs),
+              IsOk());
+
+  EXPECT_THAT(out0, ElementsAre(1, 2, 7, 8));
+  EXPECT_THAT(out1, ElementsAre(3, 4, 5, 6, 9, 10, 11, 12));
+}
+
+struct ReferenceSplitInvalidArgsCase {
+  std::string test_name;
+  std::vector<int32_t> dims = {2, 3};
+  int input_rank = 2;
+  int32_t axis = 0;
+};
+
+using ReferenceSplitInvalidArgsTest =
+    ::testing::TestWithParam<ReferenceSplitInvalidArgsCase>;
+
+TEST_P(ReferenceSplitInvalidArgsTest, LeavesOutputsUntouchedOnInvalidArgs) {
+  const ReferenceSplitInvalidArgsCase& test_case = GetParam();
+  static constexpr std::array<int32_t, 6> kInput = {1, 2, 3, 4, 5, 6};
+  std::array<int32_t, 3> out0 = {-99, -99, -99};
+  std::array<int32_t, 3> out1 = {-99, -99, -99};
+  const std::array<int32_t*, 2> outputs = {out0.data(), out1.data()};
+
+  EXPECT_THAT(
+      ReferenceSplit<int32_t>(kInput.data(), test_case.dims.data(),
+                              test_case.input_rank, test_case.axis, outputs),
+      IsError(kLiteRtStatusErrorInvalidArgument));
+
+  EXPECT_THAT(out0, Each(-99));
+  EXPECT_THAT(out1, Each(-99));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ReferenceSplitInvalidArgsTests, ReferenceSplitInvalidArgsTest,
+    ::testing::Values(
+        ReferenceSplitInvalidArgsCase{.test_name = "ZeroRank", .input_rank = 0},
+        ReferenceSplitInvalidArgsCase{.test_name = "NegativeRank",
+                                      .input_rank = -1},
+        ReferenceSplitInvalidArgsCase{
+            .test_name = "NegativeInputDim", .dims = {-2, 4}, .axis = 1},
+        ReferenceSplitInvalidArgsCase{.test_name = "LayoutOverflow",
+                                      .dims = {65536, 65536, 65536, 65536},
+                                      .input_rank = 4,
+                                      .axis = 0},
+        ReferenceSplitInvalidArgsCase{
+            .test_name = "AxisAtRank", .input_rank = 2, .axis = 2},
+        ReferenceSplitInvalidArgsCase{
+            .test_name = "AxisBelowNegRank", .input_rank = 2, .axis = -3},
+        ReferenceSplitInvalidArgsCase{
+            .test_name = "AxisDoubleNegRank", .input_rank = 2, .axis = -4},
+        ReferenceSplitInvalidArgsCase{
+            .test_name = "AxisInt32Min",
+            .input_rank = 2,
+            .axis = std::numeric_limits<int32_t>::min()}),
+    [](const ::testing::TestParamInfo<ReferenceSplitInvalidArgsCase>& info) {
+      return info.param.test_name;
+    });
+
+TEST(SplitOpTest, ReferenceSplitNonDivisibleAxisSizeLeavesOutputsUntouched) {
+  static constexpr std::array<int32_t, 6> kInput = {1, 2, 3, 4, 5, 6};
+  static constexpr std::array<int32_t, 2> kDims = {2, 3};
+  std::array<int32_t, 3> out0 = {-99, -99, -99};
+  std::array<int32_t, 3> out1 = {-99, -99, -99};
+  const std::array<int32_t*, 2> outputs = {out0.data(), out1.data()};
+
+  // Axis 1 has size 3, which is not divisible by 2 outputs.
+  EXPECT_THAT(ReferenceSplit<int32_t>(kInput.data(), kDims.data(),
+                                      /*input_rank=*/2, /*axis=*/1, outputs),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+
+  EXPECT_THAT(out0, Each(-99));
+  EXPECT_THAT(out1, Each(-99));
+}
+
+TEST(SplitOpTest, ReferenceSplitNullPointersLeaveOutputsUntouched) {
+  static constexpr std::array<int32_t, 6> kInput = {1, 2, 3, 4, 5, 6};
+  static constexpr std::array<int32_t, 2> kDims = {2, 3};
+  std::array<int32_t, 3> out0 = {-99, -99, -99};
+  std::array<int32_t, 3> out1 = {-99, -99, -99};
+  const std::array<int32_t*, 2> outputs = {out0.data(), out1.data()};
+  const std::array<int32_t*, 2> partial_null_outputs = {out0.data(), nullptr};
+
+  EXPECT_THAT(ReferenceSplit<int32_t>(/*input_data=*/nullptr, kDims.data(),
+                                      /*input_rank=*/2, /*axis=*/0, outputs),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_THAT(ReferenceSplit<int32_t>(kInput.data(), kDims.data(),
+                                      /*input_rank=*/2, /*axis=*/0,
+                                      partial_null_outputs),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+
+  EXPECT_THAT(out0, Each(-99));
+  EXPECT_THAT(out1, Each(-99));
+}
+
+TEST(SplitOpTest, ReferenceSplitEmptyOutputsReturnsInvalidArgument) {
+  static constexpr std::array<int32_t, 6> kInput = {1, 2, 3, 4, 5, 6};
+  static constexpr std::array<int32_t, 2> kDims = {2, 3};
+
+  EXPECT_THAT(ReferenceSplit<int32_t>(kInput.data(), kDims.data(),
+                                      /*input_rank=*/2, /*axis=*/0, {}),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+}
+
+struct ReferenceSplitVInvalidConfigCase {
+  std::string test_name;
+  std::vector<int32_t> dims = {2, 3};
+  int input_rank = 2;
+  int32_t axis = 1;
+  std::vector<int32_t> split_sizes = {1, 2};
+};
+
+using ReferenceSplitVInvalidConfigTest =
+    ::testing::TestWithParam<ReferenceSplitVInvalidConfigCase>;
+
+TEST_P(ReferenceSplitVInvalidConfigTest, LeavesOutputsUntouchedOnInvalidArgs) {
+  const ReferenceSplitVInvalidConfigCase& test_case = GetParam();
+  static constexpr std::array<int32_t, 6> kInput = {1, 2, 3, 4, 5, 6};
+  std::array<int32_t, 4> out0 = {-77, -77, -77, -77};
+  std::array<int32_t, 4> out1 = {-77, -77, -77, -77};
+  const std::array<int32_t*, 2> outputs = {out0.data(), out1.data()};
+
+  EXPECT_THAT(ReferenceSplitV<int32_t>(kInput.data(), test_case.dims.data(),
+                                       test_case.input_rank, test_case.axis,
+                                       test_case.split_sizes, outputs),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+
+  EXPECT_THAT(out0, Each(-77));
+  EXPECT_THAT(out1, Each(-77));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ReferenceSplitVInvalidConfigTests, ReferenceSplitVInvalidConfigTest,
+    ::testing::Values(
+        ReferenceSplitVInvalidConfigCase{.test_name = "ZeroRank",
+                                         .input_rank = 0},
+        ReferenceSplitVInvalidConfigCase{.test_name = "NegativeRank",
+                                         .input_rank = -1},
+        ReferenceSplitVInvalidConfigCase{.test_name = "NegativeInputDim",
+                                         .dims = {-1, 3}},
+        ReferenceSplitVInvalidConfigCase{.test_name = "LayoutOverflow",
+                                         .dims = {65536, 65536, 65536, 65536},
+                                         .input_rank = 4,
+                                         .axis = 0,
+                                         .split_sizes = {32768, 32768}},
+        ReferenceSplitVInvalidConfigCase{.test_name = "NegativeSplitSize",
+                                         .dims = {2, 3},
+                                         .axis = 1,
+                                         .split_sizes = {-1, 4}},
+        ReferenceSplitVInvalidConfigCase{.test_name = "SplitSumExceedsAxisSize",
+                                         .dims = {2, 3},
+                                         .axis = 1,
+                                         .split_sizes = {2, 2}},
+        ReferenceSplitVInvalidConfigCase{
+            .test_name = "SplitSumLessThanAxisSize",
+            .dims = {2, 3},
+            .axis = 1,
+            .split_sizes = {1, 1}},
+        ReferenceSplitVInvalidConfigCase{
+            .test_name = "EmptySplitSizesOnNonZeroAxis",
+            .dims = {2, 3},
+            .axis = 1,
+            .split_sizes = {}},
+        ReferenceSplitVInvalidConfigCase{
+            .test_name = "SplitSumOverflow",
+            .dims = {2, 3},
+            .axis = 1,
+            .split_sizes = {std::numeric_limits<int32_t>::max(),
+                            std::numeric_limits<int32_t>::max()}},
+        ReferenceSplitVInvalidConfigCase{
+            .test_name = "AxisAboveRank", .input_rank = 2, .axis = 5},
+        ReferenceSplitVInvalidConfigCase{
+            .test_name = "AxisBelowNegRank", .input_rank = 2, .axis = -3},
+        ReferenceSplitVInvalidConfigCase{
+            .test_name = "AxisInt32Min",
+            .input_rank = 2,
+            .axis = std::numeric_limits<int32_t>::min()}),
+    [](const ::testing::TestParamInfo<ReferenceSplitVInvalidConfigCase>& info) {
+      return info.param.test_name;
+    });
+
+TEST(SplitOpTest, ReferenceSplitVFewerOutputsThanSplitsLeavesOutputUntouched) {
+  static constexpr std::array<int32_t, 6> kInput = {1, 2, 3, 4, 5, 6};
+  static constexpr std::array<int32_t, 2> kDims = {2, 3};
+  std::array<int32_t, 4> out0 = {-77, -77, -77, -77};
+  const std::array<int32_t*, 1> outputs = {out0.data()};
+
+  EXPECT_THAT(ReferenceSplitV<int32_t>(kInput.data(), kDims.data(),
+                                       /*input_rank=*/2, /*axis=*/1,
+                                       /*split_sizes=*/{1, 2}, outputs),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+
+  EXPECT_THAT(out0, Each(-77));
+}
+
+TEST(SplitOpTest,
+     ReferenceSplitVNullOutputForNonZeroChunkLeavesOtherUntouched) {
+  static constexpr std::array<int32_t, 6> kInput = {1, 2, 3, 4, 5, 6};
+  static constexpr std::array<int32_t, 2> kDims = {2, 3};
+  std::array<int32_t, 4> out0 = {-77, -77, -77, -77};
+  const std::array<int32_t*, 2> outputs = {out0.data(), nullptr};
+
+  EXPECT_THAT(ReferenceSplitV<int32_t>(kInput.data(), kDims.data(),
+                                       /*input_rank=*/2, /*axis=*/1,
+                                       /*split_sizes=*/{1, 2}, outputs),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+
+  EXPECT_THAT(out0, Each(-77));
+}
+
+TEST(SplitOpTest, ReferenceSplitVNullInputDataLeavesOutputsUntouched) {
+  static constexpr std::array<int32_t, 2> kDims = {2, 3};
+  std::array<int32_t, 4> out0 = {-77, -77, -77, -77};
+  std::array<int32_t, 4> out1 = {-77, -77, -77, -77};
+  const std::array<int32_t*, 2> outputs = {out0.data(), out1.data()};
+
+  EXPECT_THAT(ReferenceSplitV<int32_t>(/*input_data=*/nullptr, kDims.data(),
+                                       /*input_rank=*/2, /*axis=*/1,
+                                       /*split_sizes=*/{1, 2}, outputs),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+
+  EXPECT_THAT(out0, Each(-77));
+  EXPECT_THAT(out1, Each(-77));
+}
+
+TEST(SplitOpTest, ReferenceSplitVEmptySplitSizesOnZeroAxisIsNoOp) {
+  static constexpr std::array<int32_t, 2> kDims = {2, 0};
+
+  EXPECT_THAT(ReferenceSplitV<int32_t>(/*input_data=*/nullptr, kDims.data(),
+                                       /*input_rank=*/2, /*axis=*/1,
+                                       /*split_sizes=*/{}, /*outputs=*/{}),
+              IsOk());
+}
+
+TEST(SplitOpTest, ReferenceSplitVEmptyOuterDimIsNoOp) {
+  static constexpr std::array<int32_t, 2> kDims = {0, 3};
+  std::array<int32_t, 4> out0 = {-77, -77, -77, -77};
+  std::array<int32_t, 4> out1 = {-77, -77, -77, -77};
+  const std::array<int32_t*, 2> outputs = {out0.data(), out1.data()};
+
+  EXPECT_THAT(ReferenceSplitV<int32_t>(/*input_data=*/nullptr, kDims.data(),
+                                       /*input_rank=*/2, /*axis=*/1,
+                                       /*split_sizes=*/{1, 2}, outputs),
+              IsOk());
+
+  EXPECT_THAT(out0, Each(-77));
+  EXPECT_THAT(out1, Each(-77));
+}
+
+TEST(SplitOpTest, ReferenceSplitVEmptyInnerDimIsNoOp) {
+  static constexpr std::array<int32_t, 3> kDims = {2, 3, 0};
+  std::array<int32_t, 4> out0 = {-77, -77, -77, -77};
+  std::array<int32_t, 4> out1 = {-77, -77, -77, -77};
+  const std::array<int32_t*, 2> outputs = {out0.data(), out1.data()};
+
+  EXPECT_THAT(ReferenceSplitV<int32_t>(/*input_data=*/nullptr, kDims.data(),
+                                       /*input_rank=*/3, /*axis=*/1,
+                                       /*split_sizes=*/{1, 2}, outputs),
+              IsOk());
+
+  EXPECT_THAT(out0, Each(-77));
+  EXPECT_THAT(out1, Each(-77));
+}
+
+TEST(SplitOpTest, ReferenceSplitVZeroTotalSplitAllowsNullInput) {
+  static constexpr std::array<int32_t, 2> kDims = {2, 0};
+  std::array<int32_t, 2> out0 = {-77, -77};
+  const std::array<int32_t*, 1> outputs = {out0.data()};
+
+  EXPECT_THAT(ReferenceSplitV<int32_t>(/*input_data=*/nullptr, kDims.data(),
+                                       /*input_rank=*/2, /*axis=*/1,
+                                       /*split_sizes=*/{0}, outputs),
+              IsOk());
+
+  EXPECT_THAT(out0, Each(-77));
+}
 
 }  // namespace
 }  // namespace litert::internal

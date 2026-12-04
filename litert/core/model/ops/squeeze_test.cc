@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "litert/core/model/ops/squeeze.h"
+
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -30,6 +33,9 @@
 
 namespace litert::internal {
 namespace {
+
+using ::testing::Each;
+using ::testing::ElementsAre;
 
 TEST(SqueezeOpTest, SqueezeSpecifiedDim) {
   LiteRtModelT model;
@@ -111,6 +117,49 @@ TEST(SqueezeOpTest, RejectsAxisUnderflow) {
 
   ShapeInferenceEngine engine(&model);
   EXPECT_EQ(engine.InferShapes(), kLiteRtStatusErrorInvalidArgument);
+}
+
+TEST(SqueezeOpTest, ReferenceSqueezeCopiesElements) {
+  static constexpr std::array<float, 3> kInput = {1.5f, -2.5f, 3.0f};
+  std::array<float, 3> output = {-9.0f, -9.0f, -9.0f};
+
+  ReferenceSqueeze(kInput.data(), kInput.size(), output.data());
+
+  EXPECT_THAT(output, ElementsAre(1.5f, -2.5f, 3.0f));
+}
+
+TEST(SqueezeOpTest, ReferenceSqueezeInPlaceAliasingPreservesElements) {
+  std::array<float, 3> buffer = {1.5f, -2.5f, 3.0f};
+
+  ReferenceSqueeze(buffer.data(), buffer.size(), buffer.data());
+
+  EXPECT_THAT(buffer, ElementsAre(1.5f, -2.5f, 3.0f));
+}
+
+TEST(SqueezeOpTest, ReferenceSqueezeZeroElementsLeavesOutputUntouched) {
+  static constexpr std::array<float, 3> kInput = {1.5f, -2.5f, 3.0f};
+  std::array<float, 3> output = {-9.0f, -9.0f, -9.0f};
+
+  ReferenceSqueeze<float>(kInput.data(), /*num_elements=*/0, output.data());
+
+  EXPECT_THAT(output, Each(-9.0f));
+}
+
+TEST(SqueezeOpTest, ReferenceSqueezeNullInputLeavesOutputUntouched) {
+  std::array<float, 3> output = {-9.0f, -9.0f, -9.0f};
+
+  ReferenceSqueeze<float>(/*input_data=*/nullptr, /*num_elements=*/3,
+                          output.data());
+
+  EXPECT_THAT(output, Each(-9.0f));
+}
+
+TEST(SqueezeOpTest, ReferenceSqueezeNullOutputIsNoOp) {
+  static constexpr std::array<float, 3> kInput = {1.5f, -2.5f, 3.0f};
+
+  // Crash-guard smoke test: void no-op must not dereference a null output.
+  ReferenceSqueeze<float>(kInput.data(), /*num_elements=*/3,
+                          /*output_data=*/nullptr);
 }
 
 }  // namespace
