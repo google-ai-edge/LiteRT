@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <string>
@@ -57,6 +58,7 @@ limitations under the License.
 #include "ml_drift/common/task/weights_conversion.h"  // from @ml_drift
 #include "ml_drift/common/task/weights_layout.h"  // from @ml_drift
 #include "ml_drift/common/tensor.h"  // from @ml_drift
+#include "ml_drift/common/types.h"  // from @ml_drift
 #include "ml_drift/common/util.h"  // from @ml_drift
 #include "tensor/backends/ml_drift/arithmetic_ml_drift.h"
 #include "tensor/backends/ml_drift/ml_drift_conversion.h"
@@ -99,6 +101,257 @@ struct RearrangedInt4Weights {
   std::optional<std::vector<int32_t>> sum_i;
 };
 
+// Cache-tiled, zero-copy rearrangement of packed INT4 OHWI weights into ML
+// Drift's UINT4 (+8 shifted, 0x88 padded) I4O4 layouts (`kOSpatialIOGroupI4O4`
+// and `k2DYIsSpatialIOAndXIsOGroupI4O4`) when `h == 1`, `w == 1`, `o % 4 == 0`,
+// and `i % 4 == 0`. Returns false otherwise so callers fall back to
+// `ml_drift::RearrangeWeightsUInt4Packed`.
+inline bool TryDirectRearrangePackedInt4AsUint4I4O4(
+    const uint8_t* src, size_t src_bytes, const ml_drift::OHWI& ohwi,
+    const ml_drift::WeightsDescription& desc, absl::Span<uint8_t> dst,
+    std::optional<std::vector<int32_t>>* sum_i_out) {
+  if (ohwi.h != 1 || ohwi.w != 1 || ohwi.o <= 0 || ohwi.i <= 0 ||
+      ohwi.o % 4 != 0 || ohwi.i % 4 != 0) {
+    return false;
+  }
+  const bool is_linear_i4o4 =
+      desc.layout == ml_drift::WeightsLayout::kOSpatialIOGroupI4O4;
+  const bool is_2d_i4o4 =
+      desc.layout == ml_drift::WeightsLayout::k2DYIsSpatialIOAndXIsOGroupI4O4;
+  if (!is_linear_i4o4 && !is_2d_i4o4) return false;
+
+  const size_t o_dim = static_cast<size_t>(ohwi.o);
+  const size_t i_dim = static_cast<size_t>(ohwi.i);
+  const size_t row_bytes = i_dim / 2;
+  if (src_bytes < o_dim * row_bytes) return false;
+
+  const size_t dst_group_size = static_cast<size_t>(desc.GetOutputGroupSize());
+  if (dst_group_size == 0) return false;
+  const size_t dst_slices = o_dim / 4;
+  const size_t src_slices = i_dim / 4;
+  const size_t dst_groups = (dst_slices + dst_group_size - 1) / dst_group_size;
+  if (dst.size() < dst_groups * src_slices * dst_group_size * 8) return false;
+
+  std::vector<int32_t> sum_i;
+  const bool want_sum_i = (sum_i_out != nullptr);
+  if (want_sum_i) sum_i.assign(o_dim, 0);
+
+  uint8_t* dst_ptr = dst.data();
+  const size_t slice_stride =
+      is_linear_i4o4 ? dst_group_size : dst_groups * dst_group_size;
+  constexpr size_t kDGroupTile = 16;
+  constexpr size_t kSTile = 32;  // 64 bytes per source row = 1 cache line.
+
+  for (size_t d = 0; d < dst_groups; ++d) {
+    const size_t d_base_offset =
+        is_linear_i4o4 ? d * src_slices * dst_group_size : d * dst_group_size;
+    for (size_t dg0 = 0; dg0 < dst_group_size; dg0 += kDGroupTile) {
+      const size_t dg_end = std::min(dg0 + kDGroupTile, dst_group_size);
+      int64_t tile_sums[kDGroupTile][4] = {};
+      for (size_t s0 = 0; s0 < src_slices; s0 += kSTile) {
+        const size_t s_end = std::min(s0 + kSTile, src_slices);
+        for (size_t dg = dg0; dg < dg_end; ++dg) {
+          const size_t d_ch = 4 * (d * dst_group_size + dg);
+          if (d_ch >= o_dim) {
+            for (size_t s = s0; s < s_end; ++s) {
+              uint8_t* out =
+                  dst_ptr + (d_base_offset + s * slice_stride + dg) * 8;
+              std::fill_n(out, 8, uint8_t{0x88});
+            }
+            continue;
+          }
+          const uint8_t* r0 = src + (d_ch + 0) * row_bytes;
+          const uint8_t* r1 = src + (d_ch + 1) * row_bytes;
+          const uint8_t* r2 = src + (d_ch + 2) * row_bytes;
+          const uint8_t* r3 = src + (d_ch + 3) * row_bytes;
+          int64_t s_acc0 = 0;
+          int64_t s_acc1 = 0;
+          int64_t s_acc2 = 0;
+          int64_t s_acc3 = 0;
+          for (size_t s = s0; s < s_end; ++s) {
+            const size_t col = s * 2;
+            const uint8_t r0_b0 = r0[col];
+            const uint8_t r0_b1 = r0[col + 1];
+            const uint8_t r1_b0 = r1[col];
+            const uint8_t r1_b1 = r1[col + 1];
+            const uint8_t r2_b0 = r2[col];
+            const uint8_t r2_b1 = r2[col + 1];
+            const uint8_t r3_b0 = r3[col];
+            const uint8_t r3_b1 = r3[col + 1];
+            const uint8_t o0 =
+                static_cast<uint8_t>(((r1_b0 & 0x0Fu) << 4) | (r0_b0 & 0x0Fu)) ^
+                0x88u;
+            const uint8_t o1 =
+                static_cast<uint8_t>(((r3_b0 & 0x0Fu) << 4) | (r2_b0 & 0x0Fu)) ^
+                0x88u;
+            const uint8_t o2 =
+                static_cast<uint8_t>((r1_b0 & 0xF0u) | (r0_b0 >> 4)) ^ 0x88u;
+            const uint8_t o3 =
+                static_cast<uint8_t>((r3_b0 & 0xF0u) | (r2_b0 >> 4)) ^ 0x88u;
+            const uint8_t o4 =
+                static_cast<uint8_t>(((r1_b1 & 0x0Fu) << 4) | (r0_b1 & 0x0Fu)) ^
+                0x88u;
+            const uint8_t o5 =
+                static_cast<uint8_t>(((r3_b1 & 0x0Fu) << 4) | (r2_b1 & 0x0Fu)) ^
+                0x88u;
+            const uint8_t o6 =
+                static_cast<uint8_t>((r1_b1 & 0xF0u) | (r0_b1 >> 4)) ^ 0x88u;
+            const uint8_t o7 =
+                static_cast<uint8_t>((r3_b1 & 0xF0u) | (r2_b1 >> 4)) ^ 0x88u;
+            uint8_t* out =
+                dst_ptr + (d_base_offset + s * slice_stride + dg) * 8;
+            out[0] = o0;
+            out[1] = o1;
+            out[2] = o2;
+            out[3] = o3;
+            out[4] = o4;
+            out[5] = o5;
+            out[6] = o6;
+            out[7] = o7;
+            if (want_sum_i) {
+              s_acc0 +=
+                  (o0 & 0x0Fu) + (o2 & 0x0Fu) + (o4 & 0x0Fu) + (o6 & 0x0Fu);
+              s_acc1 += (o0 >> 4) + (o2 >> 4) + (o4 >> 4) + (o6 >> 4);
+              s_acc2 +=
+                  (o1 & 0x0Fu) + (o3 & 0x0Fu) + (o5 & 0x0Fu) + (o7 & 0x0Fu);
+              s_acc3 += (o1 >> 4) + (o3 >> 4) + (o5 >> 4) + (o7 >> 4);
+            }
+          }
+          if (want_sum_i) {
+            const size_t local = dg - dg0;
+            tile_sums[local][0] += s_acc0;
+            tile_sums[local][1] += s_acc1;
+            tile_sums[local][2] += s_acc2;
+            tile_sums[local][3] += s_acc3;
+          }
+        }
+      }
+      if (want_sum_i) {
+        const int64_t bias = 8LL * static_cast<int64_t>(i_dim);
+        for (size_t dg = dg0; dg < dg_end; ++dg) {
+          const size_t d_ch = 4 * (d * dst_group_size + dg);
+          if (d_ch >= o_dim) continue;
+          const size_t local = dg - dg0;
+          sum_i[d_ch + 0] = static_cast<int32_t>(tile_sums[local][0] - bias);
+          sum_i[d_ch + 1] = static_cast<int32_t>(tile_sums[local][1] - bias);
+          sum_i[d_ch + 2] = static_cast<int32_t>(tile_sums[local][2] - bias);
+          sum_i[d_ch + 3] = static_cast<int32_t>(tile_sums[local][3] - bias);
+        }
+      }
+    }
+  }
+  if (want_sum_i) *sum_i_out = std::move(sum_i);
+  return true;
+}
+
+// Fast zero-copy equivalent of `ml_drift::ScaleOrZeroPointToTensorDesc` +
+// `UpdateToSupportedStorageType` for 2-D blockwise scales/zero-points
+// (`OHWI(O, 1, 1, num_blocks)` with `num_blocks > 1`). Avoids copying
+// `raw_values` and avoids materializing the intermediate `OHIToHOIO4` tensor.
+inline ml_drift::TensorDescriptor BuildBlockwiseScaleOrZpDescriptor(
+    const ml_drift::GpuInfo& gpu_info, absl::Span<const float> raw_values,
+    const ml_drift::OHWI& shape, ml_drift::DataType dst_data_type,
+    std::optional<ml_drift::TensorStorageType> default_2d_storage =
+        std::nullopt) {
+  if (shape.h != 1 || shape.w != 1 || shape.i <= 1 ||
+      (dst_data_type != ml_drift::DataType::kFloat16 &&
+       dst_data_type != ml_drift::DataType::kFloat32)) {
+    ml_drift::Tensor<ml_drift::OHWI, ml_drift::DataType::kFloat32> src;
+    src.shape = shape;
+    src.spanned_data = absl::MakeSpan(const_cast<float*>(raw_values.data()),
+                                      raw_values.size());
+    ml_drift::TensorDescriptor td =
+        ml_drift::ScaleOrZeroPointToTensorDesc(gpu_info, src, dst_data_type);
+    td.UpdateToSupportedStorageType(gpu_info, td.GetBHWDCShape()).IgnoreError();
+    return td;
+  }
+  const int o_ch = shape.o;
+  const int num_blocks = shape.i;
+  const int o_slices = ml_drift::DivideRoundUp(o_ch, 4);
+  const ml_drift::BHWC hwc_shape(1, 1, o_slices, 4 * num_blocks);
+  if (!default_2d_storage.has_value()) {
+    float probe_vals[8] = {};
+    ml_drift::Tensor<ml_drift::OHWI, ml_drift::DataType::kFloat32> probe;
+    probe.shape = ml_drift::OHWI(4, 1, 1, 2);
+    probe.spanned_data = absl::MakeSpan(probe_vals, 8);
+    default_2d_storage =
+        ml_drift::ScaleOrZeroPointToTensorDesc(gpu_info, probe, dst_data_type)
+            .GetStorageType();
+  }
+  const ml_drift::TensorStorageType storage_type =
+      ml_drift::TensorDescriptor(dst_data_type, *default_2d_storage,
+                                 ml_drift::Layout::kHWC)
+              .CanCreateTensorWithShape(gpu_info, hwc_shape)
+              .ok()
+          ? *default_2d_storage
+          : ml_drift::TensorStorageType::kBuffer;
+  ml_drift::TensorDescriptor td(dst_data_type, storage_type,
+                                ml_drift::Layout::kHWC);
+  td.SetBHWCShape(hwc_shape);
+  td.UpdateToSupportedStorageType(gpu_info, td.GetBHWDCShape()).IgnoreError();
+
+  // For `b == 1 && h == 1 && d == 1` and default physical layouts, both
+  // `DSHWBC4` (`kBuffer`/`kImageBuffer`/`kTextureArray`/`kTexture3D`) and
+  // `HSWBDC4` (`kTexture2D`) place `(o_slice, block, ch)` at
+  // `(block * o_slices + o_slice) * 4 + ch`.
+  const size_t total_elems =
+      static_cast<size_t>(num_blocks) * static_cast<size_t>(o_slices) * 4;
+  std::vector<uint8_t> packed(
+      total_elems * static_cast<size_t>(ml_drift::SizeOf(dst_data_type)));
+  constexpr int kOTile = 16;
+  constexpr int kBTile = 32;
+  auto pack_typed = [&](auto type_tag) {
+    using DstT = decltype(type_tag);
+    for (int os0 = 0; os0 < o_slices; os0 += kOTile) {
+      const int os_end = std::min(os0 + kOTile, o_slices);
+      for (int b0 = 0; b0 < num_blocks; b0 += kBTile) {
+        const int b_end = std::min(b0 + kBTile, num_blocks);
+        for (int os = os0; os < os_end; ++os) {
+          const int base_o = os * 4;
+          if (base_o + 3 < o_ch) {
+            const float* r0 = raw_values.data() +
+                              static_cast<size_t>(base_o + 0) * num_blocks;
+            const float* r1 = raw_values.data() +
+                              static_cast<size_t>(base_o + 1) * num_blocks;
+            const float* r2 = raw_values.data() +
+                              static_cast<size_t>(base_o + 2) * num_blocks;
+            const float* r3 = raw_values.data() +
+                              static_cast<size_t>(base_o + 3) * num_blocks;
+            for (int b = b0; b < b_end; ++b) {
+              const DstT vals[4] = {DstT(r0[b]), DstT(r1[b]), DstT(r2[b]),
+                                    DstT(r3[b])};
+              const size_t offset =
+                  (static_cast<size_t>(b) * o_slices + os) * 4 * sizeof(DstT);
+              std::memcpy(packed.data() + offset, vals, sizeof(vals));
+            }
+          } else {
+            for (int b = b0; b < b_end; ++b) {
+              DstT vals[4];
+              for (int ch = 0; ch < 4; ++ch) {
+                const int o = base_o + ch;
+                vals[ch] = DstT(
+                    o < o_ch
+                        ? raw_values[static_cast<size_t>(o) * num_blocks + b]
+                        : 0.0f);
+              }
+              const size_t offset =
+                  (static_cast<size_t>(b) * o_slices + os) * 4 * sizeof(DstT);
+              std::memcpy(packed.data() + offset, vals, sizeof(vals));
+            }
+          }
+        }
+      }
+    }
+  };
+  if (dst_data_type == ml_drift::DataType::kFloat16) {
+    pack_typed(ml_drift::half{});
+  } else {
+    pack_typed(float{});
+  }
+  td.SetData(std::move(packed));
+  return td;
+}
+
 // Rearranges the dense signed INT4 weights `packed` (two per byte, OHWI
 // `ohwi`) into the kernel layout `desc`. The I4O4 layouts rearrange straight
 // from the packed values (and accumulate `sum_i` in the same pass), like
@@ -129,11 +382,16 @@ inline absl::StatusOr<RearrangedInt4Weights> RearrangeInt4Weights(
       8);
   if (desc.layout == ml_drift::WeightsLayout::kOSpatialIOGroupI4O4 ||
       desc.layout == ml_drift::WeightsLayout::k2DYIsSpatialIOAndXIsOGroupI4O4) {
+    const auto* raw_u8 = reinterpret_cast<const uint8_t*>(packed.data());
+    if (TryDirectRearrangePackedInt4AsUint4I4O4(
+            raw_u8, packed_bytes, ohwi, desc, absl::MakeSpan(out.data),
+            want_sum_i ? &out.sum_i : nullptr)) {
+      return out;
+    }
     ml_drift::Tensor<ml_drift::OHWI, ml_drift::DataType::kUint8> bytes;
     bytes.shape = ohwi;
-    bytes.data.assign(
-        reinterpret_cast<const uint8_t*>(packed.data()),
-        reinterpret_cast<const uint8_t*>(packed.data()) + packed_bytes);
+    bytes.spanned_data =
+        absl::MakeSpan(const_cast<uint8_t*>(raw_u8), packed_bytes);
     // The converter always writes `sum_i`, 4 output channels at a time.
     std::vector<int32_t> sum_i((ohwi.o + 3) / 4 * 4, 0);
     LRT_TENSOR_RETURN_IF_ERROR(ml_drift::RearrangeWeightsUInt4Packed(
@@ -1310,10 +1568,10 @@ class CompiledMlDriftModelRunner {
                          .out = &p});
     }
     // Largest first, so the big tensors (e.g. the tied head) start early.
-    std::sort(jobs.begin(), jobs.end(), [](const Job& a, const Job& b) {
+    absl::c_sort(jobs, [](const Job& a, const Job& b) {
       return a.out->ohwi.DimensionsProduct() > b.out->ohwi.DimensionsProduct();
     });
-    size_t max_threads = 4;
+    size_t max_threads = 16;
     if (const char* e = std::getenv("LRT_WEIGHT_PREP_THREADS"); e != nullptr) {
       int parsed = 0;
       if (absl::SimpleAtoi(e, &parsed)) {
@@ -1420,14 +1678,14 @@ class CompiledMlDriftModelRunner {
     absl::c_sort(jobs, [](const Job& a, const Job& b) {
       return a.ohwi.DimensionsProduct() > b.ohwi.DimensionsProduct();
     });
-    size_t max_threads = 4;
+    size_t max_threads = 16;
     if (const char* e = std::getenv("LRT_WEIGHT_PREP_THREADS"); e != nullptr) {
       int parsed = 0;
       if (absl::SimpleAtoi(e, &parsed)) {
         max_threads = static_cast<size_t>(std::max(1, parsed));
       }
     }
-    constexpr size_t kMaxBatchJobs = 8;
+    constexpr size_t kMaxBatchJobs = 16;
     constexpr size_t kMaxBatchBytes = 256ULL << 20;
     const absl::Time int4_start = absl::Now();
     size_t int4_bytes = 0;
@@ -1493,8 +1751,12 @@ class CompiledMlDriftModelRunner {
             CreatePackedWeightsTensorDescriptor(
                 job.desc, job.ohwi, static_cast<size_t>(job.elements_count),
                 job.is_embedding);
-        weights_td.UploadDataRaw(absl::MakeConstSpan(p.rearranged));
-        std::vector<uint8_t>().swap(p.rearranged);
+        if (p.rearranged.size() == weights_td.GetMemorySizeInBytes()) {
+          weights_td.SetData(std::move(p.rearranged));
+        } else {
+          weights_td.UploadDataRaw(absl::MakeConstSpan(p.rearranged));
+          std::vector<uint8_t>().swap(p.rearranged);
+        }
         ml_drift::GpuModelBuilder::TensorHandle gpu_handle;
         if (!info.name.empty() &&
             conversion_ctx_.shared_weight_descriptors != nullptr) {
@@ -1582,11 +1844,174 @@ class CompiledMlDriftModelRunner {
     return absl::OkStatus();
   }
 
+  // Pre-packs blockwise quantization scale and zero-point descriptors in
+  // parallel into `shared_weight_descriptors` (streaming straight to `.mdwc`
+  // when `shared_weights_->on_pack` is active) so `AppendGpuModelBuilder`
+  // hits the shared cache in O(1) instead of packing hundreds of MB serially.
+  absl::Status PrepareBlockwiseScalesAndZps(
+      absl::Span<const graph::Operation* const> execution_plan) {
+    if (conversion_ctx_.shared_weight_descriptors == nullptr) {
+      return absl::OkStatus();
+    }
+    const ml_drift::DataType float_type = conversion_ctx_.default_float_type;
+    struct ScaleJob {
+      std::string scale_key;
+      std::string zp_key;
+      ml_drift::OHWI shape;
+      const BlockwiseQuantization* bwq = nullptr;
+      bool has_zp = false;
+    };
+    std::vector<ScaleJob> jobs;
+    absl::flat_hash_set<std::string> seen_keys;
+    for (const graph::Operation* op : execution_plan) {
+      if (op->GetName() != "FullyConnected" &&
+          op->GetName() != "EmbeddingLookup") {
+        continue;
+      }
+      const auto info = graph::GetInfo(op->inputs[1]);
+      if (!info.ok() || info->name.empty() || info->quantization == nullptr) {
+        continue;
+      }
+      auto bwq = info->quantization->As<const BlockwiseQuantization>();
+      if (!bwq.ok() || bwq->scales.empty() || bwq->quantized_dimension != 0 ||
+          bwq->block_size <= 0) {
+        continue;
+      }
+      auto bhwc = ShapeToBHWC(info->shape);
+      if (!bhwc.ok()) continue;
+      const ml_drift::OHWI ohwi(bhwc->b, bhwc->h, bhwc->w, bhwc->c);
+      if (ohwi.o <= 1 || ohwi.i % bwq->block_size != 0) continue;
+      const int num_blocks = ohwi.i / bwq->block_size;
+      if (num_blocks <= 1 || bwq->block_size % 4 != 0) continue;
+      const ml_drift::OHWI scale_shape(ohwi.o, 1, 1, num_blocks);
+      if (bwq->scales.size() !=
+          static_cast<size_t>(scale_shape.DimensionsProduct())) {
+        continue;
+      }
+      // `CreateScaleAndZeroPointToFCTensor` promotes FP16 FullyConnected scales
+      // with FP16-subnormal values to FP32 (or rescales them by a power of
+      // two). Leave those to that path instead of caching lossy FP16 scales
+      // here, which it would pick up before trying the promotion.
+      if (float_type == ml_drift::DataType::kFloat16 &&
+          op->GetName() == "FullyConnected" &&
+          std::any_of(bwq->scales.begin(), bwq->scales.end(), [](float v) {
+            // Same threshold as `kMinNormalFp16Scale` in
+            // arithmetic_ml_drift.cc.
+            constexpr float kMinNormalFp16Scale = 1.220703125e-4f;
+            return (v > 0.0f && v < kMinNormalFp16Scale) ||
+                   (v < 0.0f && v > -kMinNormalFp16Scale);
+          })) {
+        continue;
+      }
+      std::string scale_key =
+          absl::StrCat(info->name, ":scale:", static_cast<int>(float_type));
+      if (!seen_keys.insert(scale_key).second) continue;
+      const bool has_zp = !bwq->zero_points.IsSymmetric();
+      std::string zp_key =
+          has_zp
+              ? absl::StrCat(info->name, ":zp:", static_cast<int>(float_type))
+              : std::string();
+      const bool scale_cached =
+          conversion_ctx_.shared_weight_descriptors->contains(scale_key);
+      const bool zp_cached =
+          !has_zp ||
+          conversion_ctx_.shared_weight_descriptors->contains(zp_key);
+      if (scale_cached && zp_cached) continue;
+      jobs.push_back(ScaleJob{.scale_key = std::move(scale_key),
+                              .zp_key = std::move(zp_key),
+                              .shape = scale_shape,
+                              .bwq = &(*bwq),
+                              .has_zp = has_zp});
+    }
+    if (jobs.empty()) return absl::OkStatus();
+
+    const ml_drift::GpuInfo& gpu_info = model_builder_->gpu_info();
+    float probe_vals[8] = {};
+    ml_drift::Tensor<ml_drift::OHWI, ml_drift::DataType::kFloat32> probe;
+    probe.shape = ml_drift::OHWI(4, 1, 1, 2);
+    probe.spanned_data = absl::MakeSpan(probe_vals, 8);
+    const ml_drift::TensorStorageType default_2d_storage =
+        ml_drift::ScaleOrZeroPointToTensorDesc(gpu_info, probe, float_type)
+            .GetStorageType();
+
+    size_t max_threads = 16;
+    if (const char* e = std::getenv("LRT_WEIGHT_PREP_THREADS"); e != nullptr) {
+      int parsed = 0;
+      if (absl::SimpleAtoi(e, &parsed)) {
+        max_threads = static_cast<size_t>(std::max(1, parsed));
+      }
+    }
+    const bool streaming =
+        shared_weights_ != nullptr && shared_weights_->on_pack;
+    const size_t batch_cap = streaming ? 32 : jobs.size();
+    const absl::Time scale_start = absl::Now();
+    size_t scale_bytes = 0;
+    struct PreparedScale {
+      ml_drift::TensorDescriptor scale_td;
+      std::optional<ml_drift::TensorDescriptor> zp_td;
+      absl::Status status;
+    };
+    for (size_t begin = 0; begin < jobs.size();) {
+      const size_t end = std::min(begin + batch_cap, jobs.size());
+      const size_t batch_len = end - begin;
+      std::vector<PreparedScale> out(batch_len);
+      const size_t num_workers = std::min(max_threads, batch_len);
+      ParallelFor(
+          num_workers, /*min_grain=*/1,
+          [&](size_t w_begin, size_t w_end) {
+            for (size_t w = w_begin; w < w_end; ++w) {
+              for (size_t i = w; i < batch_len; i += num_workers) {
+                const ScaleJob& job = jobs[begin + i];
+                out[i].scale_td =
+                    ml_drift_runner_internal::BuildBlockwiseScaleOrZpDescriptor(
+                        gpu_info, job.bwq->scales, job.shape, float_type,
+                        default_2d_storage);
+                if (job.has_zp) {
+                  absl::StatusOr<std::vector<float>> zp_floats =
+                      job.bwq->zero_points.template CopyAs<float>(
+                          job.bwq->scales.size());
+                  if (!zp_floats.ok()) {
+                    out[i].status = zp_floats.status();
+                    continue;
+                  }
+                  out[i].zp_td = ml_drift_runner_internal::
+                      BuildBlockwiseScaleOrZpDescriptor(gpu_info, *zp_floats,
+                                                        job.shape, float_type,
+                                                        default_2d_storage);
+                }
+              }
+            }
+          },
+          num_workers);
+      for (size_t i = 0; i < batch_len; ++i) {
+        const ScaleJob& job = jobs[begin + i];
+        if (!out[i].status.ok()) return out[i].status;
+        if (!conversion_ctx_.shared_weight_descriptors->contains(
+                job.scale_key)) {
+          scale_bytes += out[i].scale_td.GetData().size();
+          StoreSharedWeightDescriptor(job.scale_key,
+                                      std::move(out[i].scale_td));
+        }
+        if (job.has_zp && out[i].zp_td.has_value() &&
+            !conversion_ctx_.shared_weight_descriptors->contains(job.zp_key)) {
+          scale_bytes += out[i].zp_td->GetData().size();
+          StoreSharedWeightDescriptor(job.zp_key, std::move(*out[i].zp_td));
+        }
+      }
+      begin = end;
+    }
+    conversion_ctx_.AddWeightPackStat("scales", absl::Now() - scale_start,
+                                      scale_bytes,
+                                      static_cast<int>(jobs.size()));
+    return absl::OkStatus();
+  }
+
   absl::Status RearrangeAndMapConstantWeights(
       std::vector<graph::Tensor>* prepared_weights) {
     LRT_TENSOR_ASSIGN_OR_RETURN(
         std::vector<const graph::Operation*> execution_plan,
         GetExecutionPlan(flat_outputs_));
+    LRT_TENSOR_RETURN_IF_ERROR(PrepareBlockwiseScalesAndZps(execution_plan));
     if (GpuWeightConversionEnabled()) {
       const absl::Time register_start = absl::Now();
       LRT_TENSOR_RETURN_IF_ERROR(RegisterGpuWeightConversions(execution_plan));
