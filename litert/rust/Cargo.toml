@@ -17,11 +17,14 @@
 authors = ["Max Gubin <mgubin@google.com>"]
 build = "build/build.rs"
 name = "google-ai-edge-litert"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 repository = "https://github.com/google-ai-edge/LiteRT/"
 description = "LiteRT Rust language binding"
-license = "Apache-2.0" 
+license = "Apache-2.0"
+keywords = ["litert", "tflite", "ml", "ai", "inference"]
+homepage = "https://ai.google.dev/edge/litert"
+documentation = "https://docs.rs/google-ai-edge-litert"
 
 [features]
 # Enable Metal accelerator (macOS)
@@ -41,5 +44,4 @@ path = "src/lib.rs"
 bindgen = "0.72"
 reqwest = { version = "0.11", features = ["blocking"] }
 zip = "0.6"
-anyhow = "1.0" # For easy error handling in build script
 build-print = "1"
