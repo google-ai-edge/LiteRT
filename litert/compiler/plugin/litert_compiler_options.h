@@ -50,6 +50,8 @@ struct LiteRtCompilerOptionsT {
 
   size_t max_partitions = 0;
 
+  bool reject_partial_compilation = false;
+
   std::vector<LiteRtCompilerOptionsInputShapeEntry> positional_input_shapes;
   std::vector<LiteRtCompilerOptionsInputShapeEntry> tensor_input_shapes;
   std::vector<LiteRtCompilerOptionsInputShapeEntry> signature_input_shapes;

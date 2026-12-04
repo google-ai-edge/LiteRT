@@ -141,6 +141,9 @@ LiteRtStatus ParseLiteRtCompilerOptions(const void* data, size_t size,
         } else if (key == "max_partitions") {
           LITERT_ASSIGN_OR_RETURN(auto max_partitions, ParseTomlInt(value));
           options->max_partitions = static_cast<size_t>(max_partitions);
+        } else if (key == "reject_partial_compilation") {
+          LITERT_ASSIGN_OR_RETURN(options->reject_partial_compilation,
+                                  ParseTomlBool(value));
         } else if (key == "positional_input_shapes") {
           LITERT_ASSIGN_OR_RETURN(auto arr, ParseTomlStringArray(value));
           for (const auto& item : arr) {

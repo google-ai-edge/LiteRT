@@ -83,6 +83,8 @@ TEST(LiteRtCompilerOptionsTest, GetOpaqueDataSerializesSetFields) {
       options, kLiteRtCompilerOptionsPartitionStrategyWeaklyConnected));
   LITERT_ASSERT_OK(LrtSetCompilerOptionsDummyOption(options, true));
   LITERT_ASSERT_OK(LrtSetCompilerOptionsMaxPartitions(options, 3));
+  LITERT_ASSERT_OK(
+      LrtSetCompilerOptionsRejectPartialCompilation(options, true));
 
   const char* id = nullptr;
   void* payload = nullptr;
@@ -94,7 +96,8 @@ TEST(LiteRtCompilerOptionsTest, GetOpaqueDataSerializesSetFields) {
   EXPECT_STREQ(static_cast<const char*>(payload),
                "partition_strategy = 1\n"
                "dummy_option = true\n"
-               "max_partitions = 3\n");
+               "max_partitions = 3\n"
+               "reject_partial_compilation = true\n");
 
   payload_deleter(payload);
 }
@@ -127,6 +130,46 @@ TEST(LiteRtCompilerOptionsTest, MaxPartitions) {
   LITERT_ASSERT_OK(
       LrtGetCompilerOptionsMaxPartitions(options, &max_partitions));
   EXPECT_EQ(max_partitions, 5);
+}
+
+TEST(LiteRtCompilerOptionsTest, RejectPartialCompilation) {
+  LrtCompilerOptions* options;
+  LITERT_ASSERT_OK(LrtCreateCompilerOptions(&options));
+  auto options_cleanup =
+      absl::MakeCleanup([options] { LrtDestroyCompilerOptions(options); });
+
+  bool reject_partial_compilation = false;
+  EXPECT_EQ(LrtSetCompilerOptionsRejectPartialCompilation(nullptr, true),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(LrtGetCompilerOptionsRejectPartialCompilation(
+                nullptr, &reject_partial_compilation),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(LrtGetCompilerOptionsRejectPartialCompilation(options, nullptr),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(LrtGetCompilerOptionsRejectPartialCompilation(
+                options, &reject_partial_compilation),
+            kLiteRtStatusErrorNotFound);
+
+  LITERT_ASSERT_OK(
+      LrtSetCompilerOptionsRejectPartialCompilation(options, true));
+  LITERT_ASSERT_OK(LrtGetCompilerOptionsRejectPartialCompilation(
+      options, &reject_partial_compilation));
+  EXPECT_TRUE(reject_partial_compilation);
+
+  LITERT_ASSERT_OK(
+      LrtSetCompilerOptionsRejectPartialCompilation(options, false));
+  LITERT_ASSERT_OK(LrtGetCompilerOptionsRejectPartialCompilation(
+      options, &reject_partial_compilation));
+  EXPECT_FALSE(reject_partial_compilation);
+
+  const char* id = nullptr;
+  void* payload = nullptr;
+  void (*payload_deleter)(void*) = nullptr;
+  LITERT_ASSERT_OK(LrtGetOpaqueCompilerOptionsData(options, &id, &payload,
+                                                   &payload_deleter));
+  EXPECT_STREQ(static_cast<const char*>(payload),
+               "reject_partial_compilation = false\n");
+  payload_deleter(payload);
 }
 
 TEST(LiteRtCompilerOptionsTest, GetDefaultPartitionStrategy) {

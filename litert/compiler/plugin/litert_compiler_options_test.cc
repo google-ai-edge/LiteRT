@@ -32,6 +32,7 @@ TEST(LiteRtCompilerOptionsTest, ParseLiteRtCompilerOptions) {
     partition_strategy = 1
     dummy_option = true
     max_partitions = 3
+    reject_partial_compilation = true
   )";
 
   LiteRtCompilerOptionsT options;
@@ -43,6 +44,7 @@ TEST(LiteRtCompilerOptionsTest, ParseLiteRtCompilerOptions) {
             kLiteRtCompilerOptionsPartitionStrategyWeaklyConnected);
   EXPECT_TRUE(options.dummy_option);
   EXPECT_EQ(options.max_partitions, 3);
+  EXPECT_TRUE(options.reject_partial_compilation);
 }
 
 TEST(LiteRtCompilerOptionsTest, ParseAcyclicPartitionStrategy) {
@@ -81,7 +83,28 @@ TEST(LiteRtCompilerOptionsTest, ParseLiteRtCompilerOptionsDefaults) {
             kLiteRtCompilerOptionsPartitionStrategyDefault);
   EXPECT_FALSE(options.dummy_option);
   EXPECT_EQ(options.max_partitions, 0);
+  EXPECT_FALSE(options.reject_partial_compilation);
   EXPECT_FALSE(options.HasInputShapes());
+}
+
+TEST(LiteRtCompilerOptionsTest, ParseRejectsInvalidRejectPartialCompilation) {
+  for (absl::string_view toml : {
+           absl::string_view(R"(reject_partial_compilation = 1)"),
+           absl::string_view(R"(reject_partial_compilation = "yes")"),
+       }) {
+    LiteRtCompilerOptionsT options;
+    EXPECT_EQ(ParseLiteRtCompilerOptions(toml.data(), toml.size(), &options),
+              kLiteRtStatusErrorInvalidArgument)
+        << "toml: " << toml;
+  }
+
+  constexpr absl::string_view kFalseToml = "reject_partial_compilation = false";
+  LiteRtCompilerOptionsT options;
+  options.reject_partial_compilation = true;
+  ASSERT_EQ(ParseLiteRtCompilerOptions(kFalseToml.data(), kFalseToml.size(),
+                                       &options),
+            kLiteRtStatusOk);
+  EXPECT_FALSE(options.reject_partial_compilation);
 }
 
 TEST(LiteRtCompilerOptionsTest, ParseInputShapesFromToml) {
@@ -293,6 +316,8 @@ TEST(LiteRtCompilerOptionsTest, RoundTripsThroughCApi) {
   ASSERT_EQ(
       LrtAddCompilerOptionsPositionalInputShape(c_options, nullptr, dims, 3),
       kLiteRtStatusOk);
+  ASSERT_EQ(LrtSetCompilerOptionsRejectPartialCompilation(c_options, true),
+            kLiteRtStatusOk);
 
   const char* identifier = nullptr;
   void* payload = nullptr;
@@ -307,6 +332,7 @@ TEST(LiteRtCompilerOptionsTest, RoundTripsThroughCApi) {
   LiteRtCompilerOptionsT options;
   ASSERT_EQ(ParseLiteRtCompilerOptions(toml.data(), toml.size(), &options),
             kLiteRtStatusOk);
+  EXPECT_TRUE(options.reject_partial_compilation);
   ASSERT_EQ(options.positional_input_shapes.size(), 1);
   EXPECT_EQ(options.positional_input_shapes[0].signature_key, "");
   EXPECT_EQ(options.positional_input_shapes[0].dims,

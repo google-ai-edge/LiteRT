@@ -61,6 +61,7 @@ absl::string_view TestModelPath(absl::string_view filename) {
   const auto model_path = ::litert::testing::GetTestFilePath(filename);
   ABSL_CHECK(model_path.size() < 512);
   model_path.copy(kModelPath, model_path.size(), 0);
+  kModelPath[model_path.size()] = '\0';
   return kModelPath;
 }
 
@@ -498,6 +499,34 @@ TEST(TestApplyPluginTool, TestApplyPartialCompilationWithExternalWeights) {
 
   ASSERT_EQ(unpacked->external_buffers.size(), 1u);
   EXPECT_EQ(unpacked->external_buffers[0]->id, 2u);
+}
+
+TEST(TestApplyPluginTool, TestApplyRejectPartialCompilation) {
+  auto run_apply = [](absl::string_view model_name, std::stringstream& out) {
+    auto run = MakeBaseRun(ApplyPluginRun::Cmd::APPLY, model_name);
+    run->outs.push_back(out);
+    auto options = Options::Create();
+    EXPECT_TRUE(options.HasValue());
+    if (options) {
+      auto compiler_opts = options->GetCompilerOptions();
+      EXPECT_TRUE(compiler_opts.HasValue());
+      if (compiler_opts) {
+        EXPECT_TRUE(
+            compiler_opts->SetRejectPartialCompilation(true).HasValue());
+      }
+      run->options = std::move(*options);
+    }
+    return ApplyPlugin(std::move(run));
+  };
+
+  std::stringstream ok_out;
+  LITERT_ASSERT_OK(run_apply("one_mul.tflite", ok_out));
+  EXPECT_FALSE(ok_out.str().empty());
+
+  std::stringstream fail_out;
+  EXPECT_THAT(run_apply("add_simple.tflite", fail_out),
+              IsError(kLiteRtStatusErrorRuntimeFailure));
+  EXPECT_TRUE(fail_out.str().empty());
 }
 
 }  // namespace

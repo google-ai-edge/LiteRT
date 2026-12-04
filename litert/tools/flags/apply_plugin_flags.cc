@@ -48,6 +48,10 @@ ABSL_FLAG(LiteRtCompilerOptionsPartitionStrategy, partition_strategy,
 ABSL_FLAG(size_t, compiler_options_max_partitions, 0,
           "Maximum number of partitions allowed. 0 means unlimited.");
 
+ABSL_FLAG(bool, compiler_options_reject_partial_compilation, false,
+          "If true, fail compilation when any op in a partitioned subgraph is "
+          "not selected by the compiler plugin.");
+
 ABSL_FLAG(std::vector<std::string>, input_shape, {},
           "Positional input shapes in subgraph input index order (0, 1, ...), "
           "must be specified once per subgraph input, e.g. "
@@ -146,6 +150,8 @@ Expected<void> UpdateCompilerOptionsFromFlags(CompilerOptions& options) {
       options.SetPartitionStrategy(absl::GetFlag(FLAGS_partition_strategy)));
   LITERT_RETURN_IF_ERROR(options.SetMaxPartitions(static_cast<size_t>(
       absl::GetFlag(FLAGS_compiler_options_max_partitions))));
+  LITERT_RETURN_IF_ERROR(options.SetRejectPartialCompilation(
+      absl::GetFlag(FLAGS_compiler_options_reject_partial_compilation)));
 
   const std::string signature_key = absl::GetFlag(FLAGS_input_shape_sig_key);
 

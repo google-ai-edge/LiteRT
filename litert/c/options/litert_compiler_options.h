@@ -15,6 +15,7 @@
 #ifndef THIRD_PARTY_ODML_LITERT_LITERT_C_OPTIONS_LITERT_COMPILER_OPTIONS_H_
 #define THIRD_PARTY_ODML_LITERT_LITERT_C_OPTIONS_LITERT_COMPILER_OPTIONS_H_
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -94,6 +95,21 @@ LiteRtStatus LrtSetCompilerOptionsMaxPartitions(LrtCompilerOptions* options,
 // Gets the maximum number of partitions allowed.
 LiteRtStatus LrtGetCompilerOptionsMaxPartitions(
     const LrtCompilerOptions* options, size_t* max_partitions);
+
+// Sets whether partial compilation should be rejected.
+// When true, compiler-plugin partitioning fails (failing AOT compilation and
+// rejecting plugin application in JIT mode) if any op in a partitioned subgraph
+// is not selected by the compiler plugin (excluding explicit `odml.npu_call`
+// composites, which are lowered to dispatch ops). Combine with
+// `max_partitions = 1` to also restrict the compiled subgraph to a single NPU
+// partition.
+LiteRtStatus LrtSetCompilerOptionsRejectPartialCompilation(
+    LrtCompilerOptions* options, bool reject_partial_compilation);
+
+// Gets whether partial compilation should be rejected.
+// Returns kLiteRtStatusErrorNotFound if not set.
+LiteRtStatus LrtGetCompilerOptionsRejectPartialCompilation(
+    const LrtCompilerOptions* options, bool* reject_partial_compilation);
 
 // Appends a positional input shape override for `signature_key`'s subgraph.
 // Pass NULL or "" for `signature_key` to target the default (first) signature

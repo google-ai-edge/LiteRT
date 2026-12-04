@@ -28,6 +28,7 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/c/internal/litert_compiler_context.h"
 #include "litert/c/litert_builder.h"
@@ -611,8 +612,9 @@ TEST(PartitionModelTest, MaxPartitionsSuccessLimit2) {
   EXPECT_EQ(new_model.NumSubgraphs(), 2);
 }
 
-Expected<PartitionResult> PartitionModelWithOptions(LiteRtModelT& model,
-                                                    const Options& options) {
+Expected<PartitionResult> PartitionModelWithOptions(
+    LiteRtModelT& model, const Options& options,
+    const absl::flat_hash_set<uint32_t>& subgraphs_to_partition = {}) {
   LITERT_ASSIGN_OR_RETURN(auto env, litert::Environment::Create({}));
   LITERT_ASSIGN_OR_RETURN(auto built_options,
                           litert::internal::LiteRtOptionsPtrBuilder::Build(
@@ -622,7 +624,8 @@ Expected<PartitionResult> PartitionModelWithOptions(LiteRtModelT& model,
       CompilerPlugin::FindPlugin(kTestManufacturer,
                                  {GetLiteRtPath(kTestPluginSearchPath)},
                                  /*env=*/nullptr, built_options.get()));
-  return PartitionModel(plugin, model);
+  return PartitionModel(plugin, model, /*soc_model=*/"",
+                        subgraphs_to_partition);
 }
 
 TEST(PartitionModelTest, AcyclicStrategySplitsSkipConnectionCycleTrap) {
@@ -693,6 +696,353 @@ TEST(PartitionModelTest, InvalidPartitionStrategyInOpaqueOptionsFails) {
   EXPECT_FALSE(partition_result);
   EXPECT_EQ(partition_result.Error().Status(),
             kLiteRtStatusErrorInvalidArgument);
+}
+
+void BuildChainSubgraph(LiteRtSubgraphT& subgraph,
+                        const std::vector<LiteRtOpCode>& op_codes) {
+  const auto type = MakeRankedTensorType(kLiteRtElementTypeFloat32, {1});
+  auto& t_in = subgraph.EmplaceTensor();
+  t_in.SetType(type);
+  subgraph.Inputs().push_back(&t_in);
+
+  LiteRtTensorT* prev = &t_in;
+  for (LiteRtOpCode op_code : op_codes) {
+    auto& t_out = subgraph.EmplaceTensor();
+    t_out.SetType(type);
+    auto& op = subgraph.EmplaceOp();
+    op.SetOpCode(op_code);
+    AttachInput(prev, op);
+    AttachInput(prev, op);
+    AttachOutput(&t_out, op);
+    prev = &t_out;
+  }
+  subgraph.Outputs().push_back(prev);
+}
+
+void BuildChainModel(LiteRtModelT& model,
+                     const std::vector<LiteRtOpCode>& op_codes) {
+  BuildChainSubgraph(model.EmplaceSubgraph(), op_codes);
+}
+
+// Builds a 2-subgraph model whose main subgraph calls a composite `name`
+// backed by `decomp_ops`, followed by any `trailing_main_ops`. When
+// `mismatch_io` is true, an extra unused input is added to the decomp subgraph
+// so `InlineSubgraph` fails.
+void BuildCompositeModel(LiteRtModelT& model, absl::string_view name,
+                         const std::vector<LiteRtOpCode>& decomp_ops,
+                         const std::vector<LiteRtOpCode>& trailing_main_ops =
+                             {},
+                         bool mismatch_io = false) {
+  auto& main_sg = model.EmplaceSubgraph();
+  auto& decomp_sg = model.EmplaceSubgraph();
+  BuildChainSubgraph(decomp_sg, decomp_ops);
+  const auto type = MakeRankedTensorType(kLiteRtElementTypeFloat32, {1});
+  if (mismatch_io) {
+    auto& extra_in = decomp_sg.EmplaceTensor();
+    extra_in.SetType(type);
+    decomp_sg.Inputs().push_back(&extra_in);
+  }
+
+  auto& m_in = main_sg.EmplaceTensor();
+  m_in.SetType(type);
+  auto& m_comp_out = main_sg.EmplaceTensor();
+  m_comp_out.SetType(type);
+  main_sg.Inputs().push_back(&m_in);
+
+  auto& comp_op = main_sg.EmplaceOp();
+  comp_op.SetOpCode(kLiteRtOpCodeShloComposite);
+  AttachInput(&m_in, comp_op);
+  AttachOutput(&m_comp_out, comp_op);
+
+  tflite::StableHLOCompositeOptionsT comp_opts;
+  comp_opts.name = std::string(name);
+  comp_opts.decomposition_subgraph_index = 1;
+  internal::TflOptions2 tfl_options;
+  tfl_options.type = ::tflite::BuiltinOptions2_StableHLOCompositeOptions;
+  tfl_options.Set(std::move(comp_opts));
+  litert::internal::SetTflOptions2(comp_op, std::move(tfl_options));
+
+  LiteRtTensorT* prev = &m_comp_out;
+  for (LiteRtOpCode op_code : trailing_main_ops) {
+    auto& t_out = main_sg.EmplaceTensor();
+    t_out.SetType(type);
+    auto& op = main_sg.EmplaceOp();
+    op.SetOpCode(op_code);
+    AttachInput(prev, op);
+    AttachInput(prev, op);
+    AttachOutput(&t_out, op);
+    prev = &t_out;
+  }
+  main_sg.Outputs().push_back(prev);
+}
+
+Expected<Options> MakeRejectPartialOptions(bool reject_partial,
+                                           size_t max_partitions = 0) {
+  LITERT_ASSIGN_OR_RETURN(auto options, Options::Create());
+  LITERT_ASSIGN_OR_RETURN(auto& compiler_options, options.GetCompilerOptions());
+  LITERT_RETURN_IF_ERROR(
+      compiler_options.SetRejectPartialCompilation(reject_partial));
+  if (max_partitions > 0) {
+    LITERT_RETURN_IF_ERROR(compiler_options.SetMaxPartitions(max_partitions));
+  }
+  return options;
+}
+
+template <typename T>
+void ExpectPartialCompilationRejected(const Expected<T>& result,
+                                      absl::string_view expected_substr) {
+  ASSERT_FALSE(result.HasValue());
+  EXPECT_EQ(result.Error().Status(), kLiteRtStatusErrorRuntimeFailure);
+  EXPECT_THAT(result.Error().Message(), ::testing::HasSubstr(expected_substr));
+}
+
+TEST(PartitionModelTest, RejectPartialCompilationAllOpsSelectedSucceeds) {
+  auto model_wrap = testing::LoadTestFileModel("mul_simple.tflite");
+  auto& model = *model_wrap.Get();
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto options, MakeRejectPartialOptions(/*reject_partial=*/true,
+                                             /*max_partitions=*/1));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto partition_result,
+                              PartitionModelWithOptions(model, options));
+  EXPECT_EQ(partition_result.first.size(), 1);
+  EXPECT_EQ(partition_result.second.NumSubgraphs(), 1);
+  ASSERT_EQ(model.MainSubgraph()->Ops().size(), 1);
+  EXPECT_EQ(model.MainSubgraph()->Ops().front()->OpCode(),
+            kLiteRtOpCodeTflCustom);
+}
+
+TEST(PartitionModelTest, RejectPartialCompilationFailsOnUnselectedOps) {
+  struct Case {
+    const char* name;
+    std::vector<LiteRtOpCode> ops;
+    size_t max_partitions;
+    const char* expected_msg;
+  };
+  const Case kCases[] = {
+      // Head/tail unsupported ops still yield 1 partition with
+      // max_partitions=1, so reject_partial_compilation is needed to fail.
+      {"head_unsupported",
+       {kLiteRtOpCodeTflAdd, kLiteRtOpCodeTflMul},
+       1,
+       "Partial compilation rejected: 1 of 2 ops"},
+      {"tail_unsupported",
+       {kLiteRtOpCodeTflMul, kLiteRtOpCodeTflAdd},
+       1,
+       "Partial compilation rejected: 1 of 2 ops"},
+      {"middle_unsupported",
+       {kLiteRtOpCodeTflMul, kLiteRtOpCodeTflAdd, kLiteRtOpCodeTflMul},
+       0,
+       "Partial compilation rejected: 1 of 3 ops"},
+      {"zero_ops_selected",
+       {kLiteRtOpCodeTflAdd},
+       0,
+       "Partial compilation rejected: 1 of 1 ops"},
+  };
+
+  for (const auto& tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    LiteRtModelT model;
+    BuildChainModel(model, tc.ops);
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto options,
+        MakeRejectPartialOptions(/*reject_partial=*/true, tc.max_partitions));
+    ExpectPartialCompilationRejected(PartitionModelWithOptions(model, options),
+                                     tc.expected_msg);
+  }
+}
+
+TEST(PartitionModelTest, RejectPartialCompilationFalseAllowsPartial) {
+  LiteRtModelT model;
+  BuildChainModel(model, {kLiteRtOpCodeTflAdd, kLiteRtOpCodeTflMul});
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto options, MakeRejectPartialOptions(/*reject_partial=*/false,
+                                             /*max_partitions=*/1));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto partition_result,
+                              PartitionModelWithOptions(model, options));
+  EXPECT_EQ(partition_result.first.size(), 1);
+  EXPECT_EQ(partition_result.second.NumSubgraphs(), 1);
+  EXPECT_EQ(model.MainSubgraph()->Ops().size(), 2);
+}
+
+TEST(PartitionModelTest, RejectPartialCompilationMultiPartitionAllSelected) {
+  // example_plugin assigns partition index 0 to Mul and 1 to Sub, so Mul -> Sub
+  // selects every op across 2 NPU partitions (zero CPU ops).
+  LiteRtModelT model_ok;
+  BuildChainModel(model_ok, {kLiteRtOpCodeTflMul, kLiteRtOpCodeTflSub});
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto reject_only, MakeRejectPartialOptions(/*reject_partial=*/true));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto partition_result,
+                              PartitionModelWithOptions(model_ok, reject_only));
+  EXPECT_EQ(partition_result.first.size(), 2);
+  EXPECT_EQ(partition_result.second.NumSubgraphs(), 2);
+
+  // Combining reject_partial_compilation with max_partitions=1 rejects >1
+  // NPU partition.
+  LiteRtModelT model_capped;
+  BuildChainModel(model_capped, {kLiteRtOpCodeTflMul, kLiteRtOpCodeTflSub});
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto reject_and_cap, MakeRejectPartialOptions(/*reject_partial=*/true,
+                                                    /*max_partitions=*/1));
+  auto capped_result = PartitionModelWithOptions(model_capped, reject_and_cap);
+  ASSERT_FALSE(capped_result.HasValue());
+  EXPECT_EQ(capped_result.Error().Status(), kLiteRtStatusErrorRuntimeFailure);
+}
+
+TEST(PartitionModelTest, RejectPartialCompilationSucceedsOnEmptySubgraph) {
+  LiteRtModelT model;
+  model.EmplaceSubgraph();
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto options, MakeRejectPartialOptions(/*reject_partial=*/true));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto partition_result,
+                              PartitionModelWithOptions(model, options));
+  EXPECT_TRUE(partition_result.first.empty());
+  EXPECT_EQ(partition_result.second.NumSubgraphs(), 0);
+}
+
+TEST(PartitionModelTest, RejectPartialCompilationComposites) {
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto options, MakeRejectPartialOptions(/*reject_partial=*/true));
+
+  // Directly supported composite op succeeds.
+  {
+    auto model_wrap = testing::LoadTestFileModel("rms_norm_composite.tflite");
+    ASSERT_TRUE(model_wrap);
+    LITERT_ASSERT_OK(PartitionModelWithOptions(*model_wrap.Get(), options));
+  }
+  // Unsupported composite whose inlined ops are all supported succeeds.
+  {
+    LiteRtModelT model;
+    BuildCompositeModel(model, "custom.unsupported",
+                        {kLiteRtOpCodeTflMul, kLiteRtOpCodeTflMul});
+    LITERT_ASSERT_OK_AND_ASSIGN(auto res,
+                                PartitionModelWithOptions(model, options));
+    EXPECT_EQ(res.first.size(), 1);
+  }
+  // Unsupported composite whose inlined ops are only partially supported fails.
+  {
+    LiteRtModelT model;
+    BuildCompositeModel(model, "custom.unsupported",
+                        {kLiteRtOpCodeTflAdd, kLiteRtOpCodeTflMul});
+    ExpectPartialCompilationRejected(
+        PartitionModelWithOptions(model, options),
+        "Partial compilation rejected: 1 of 2 ops");
+  }
+  // Unsupported composite that fails to inline remains unselected and fails.
+  {
+    LiteRtModelT model;
+    BuildCompositeModel(model, "custom.unsupported", {kLiteRtOpCodeTflMul},
+                        /*trailing_main_ops=*/{}, /*mismatch_io=*/true);
+    ExpectPartialCompilationRejected(
+        PartitionModelWithOptions(model, options),
+        "Partial compilation rejected: 1 of 1 ops");
+  }
+}
+
+TEST(PartitionModelTest, RejectPartialCompilationNpuAndCpuCalls) {
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto options, MakeRejectPartialOptions(/*reject_partial=*/true));
+
+  // Pure odml.npu_call succeeds.
+  {
+    auto model_wrap = testing::LoadTestFileModel("simple_composite.tflite");
+    ASSERT_TRUE(model_wrap);
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto res, PartitionModelWithOptions(*model_wrap.Get(), options));
+    EXPECT_EQ(res.first.size(), 1);
+    EXPECT_EQ(res.second.NumSubgraphs(), 1);
+  }
+  // odml.npu_call followed by an unselected CPU op fails.
+  {
+    LiteRtModelT model;
+    BuildCompositeModel(model, CompositeOptions::kNpuCall,
+                        {kLiteRtOpCodeTflMul}, {kLiteRtOpCodeTflAdd});
+    ExpectPartialCompilationRejected(
+        PartitionModelWithOptions(model, options),
+        "Partial compilation rejected: 1 of 2 ops");
+  }
+  // odml.cpu_call is shielded from selection and fails.
+  {
+    LiteRtModelT model;
+    BuildCompositeModel(model, CompositeOptions::kCpuCall,
+                        {kLiteRtOpCodeTflMul});
+    ExpectPartialCompilationRejected(
+        PartitionModelWithOptions(model, options),
+        "Partial compilation rejected: 1 of 1 ops");
+  }
+}
+
+TEST(PartitionModelTest, RejectPartialCompilationRespectsSelectedSubgraphs) {
+  auto build_mixed_multi_sg = []() {
+    LiteRtModelT model;
+    BuildChainModel(model, {kLiteRtOpCodeTflMul});
+    BuildChainModel(model, {kLiteRtOpCodeTflAdd});
+    return model;
+  };
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto options, MakeRejectPartialOptions(/*reject_partial=*/true));
+
+  // Partitioning all subgraphs fails because subgraph 1 has an unselected Add.
+  LiteRtModelT model_all = build_mixed_multi_sg();
+  ExpectPartialCompilationRejected(
+      PartitionModelWithOptions(model_all, options),
+      "Partial compilation rejected: 1 of 1 ops");
+
+  // Partitioning only subgraph 0 succeeds because all ops in subgraph 0 are
+  // selected.
+  LiteRtModelT model_sg0 = build_mixed_multi_sg();
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto sg0_result, PartitionModelWithOptions(model_sg0, options, {0}));
+  EXPECT_EQ(sg0_result.first.size(), 1);
+  EXPECT_EQ(sg0_result.second.NumSubgraphs(), 1);
+}
+
+TEST(ApplyTest, RejectPartialCompilationAotAndJit) {
+  const std::string plugin_search_path = GetLiteRtPath(kTestPluginSearchPath);
+  const std::array env_options = {
+      litert::EnvironmentOptions::Option{
+          /*.tag=*/litert::EnvironmentOptions::Tag::kCompilerPluginLibraryDir,
+          /*.value=*/plugin_search_path.c_str(),
+      },
+  };
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto env, litert::Environment::Create(
+                    litert::EnvironmentOptions(env_options)));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto options, MakeRejectPartialOptions(/*reject_partial=*/true));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto built_options,
+                              litert::internal::LiteRtOptionsPtrBuilder::Build(
+                                  options, env.GetHolder()));
+
+  // AOT ApplyPlugin fails directly with runtime failure.
+  {
+    LiteRtModelT model;
+    BuildChainModel(model, {kLiteRtOpCodeTflAdd, kLiteRtOpCodeTflMul});
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto plugin, CompilerPlugin::FindPlugin(
+                         kTestManufacturer, {plugin_search_path},
+                         /*env=*/nullptr, built_options.get()));
+    ApplyPluginsResult apply_result;
+    ExpectPartialCompilationRejected(
+        ApplyPlugin(plugin, model, /*soc_model=*/"", {}, apply_result),
+        "Partial compilation rejected: 1 of 2 ops");
+  }
+
+  // JIT ApplyPlugins rejects the plugin cleanly and records the error.
+  {
+    LiteRtModelT model;
+    BuildChainModel(model, {kLiteRtOpCodeTflAdd, kLiteRtOpCodeTflMul});
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto jit_result,
+        ApplyPlugins(env.GetHolder().handle, built_options.get(), &model,
+                     kLiteRtHwAcceleratorNpu));
+    EXPECT_EQ(jit_result.num_applied_plugins, 0);
+    EXPECT_TRUE(jit_result.model_invalidated);
+    EXPECT_THAT(jit_result.error_message,
+                ::testing::HasSubstr("Partial compilation rejected: 1 of 2"));
+  }
 }
 
 TEST(PartitionModelTest, CstMultiSubgraph) {

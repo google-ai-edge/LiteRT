@@ -32,6 +32,7 @@ struct LrtCompilerOptions {
   std::optional<LiteRtCompilerOptionsPartitionStrategy> partition_strategy;
   std::optional<bool> dummy_option;
   std::optional<size_t> max_partitions;
+  std::optional<bool> reject_partial_compilation;
   std::vector<std::string> positional_input_shapes;
   std::vector<std::string> tensor_input_shapes;
   std::vector<std::string> signature_input_shapes;
@@ -93,6 +94,11 @@ LiteRtStatus LrtGetOpaqueCompilerOptionsData(const LrtCompilerOptions* options,
   if (options->max_partitions.has_value()) {
     LITERT_RETURN_IF_ERROR(encoder.EncodeInt(
         "max_partitions", static_cast<int64_t>(*options->max_partitions)));
+  }
+  if (options->reject_partial_compilation.has_value()) {
+    LITERT_RETURN_IF_ERROR(
+        encoder.EncodeBool("reject_partial_compilation",
+                           options->reject_partial_compilation.value()));
   }
   if (!options->positional_input_shapes.empty()) {
     LITERT_RETURN_IF_ERROR(encoder.EncodeStringArray(
@@ -179,6 +185,25 @@ LiteRtStatus LrtGetCompilerOptionsMaxPartitions(
     return kLiteRtStatusErrorNotFound;
   }
   *max_partitions = options->max_partitions.value();
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtSetCompilerOptionsRejectPartialCompilation(
+    LrtCompilerOptions* options, bool reject_partial_compilation) {
+  if (!options) return kLiteRtStatusErrorInvalidArgument;
+  options->reject_partial_compilation = reject_partial_compilation;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtGetCompilerOptionsRejectPartialCompilation(
+    const LrtCompilerOptions* options, bool* reject_partial_compilation) {
+  if (!options || !reject_partial_compilation) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (!options->reject_partial_compilation.has_value()) {
+    return kLiteRtStatusErrorNotFound;
+  }
+  *reject_partial_compilation = options->reject_partial_compilation.value();
   return kLiteRtStatusOk;
 }
 
