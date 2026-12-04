@@ -77,10 +77,16 @@ MlDriftMetalEnvironment::MlDriftMetalEnvironment()
 }
 
 MlDriftMetalEnvironment::~MlDriftMetalEnvironment() {
-  if (initialized()) {
-    // Do not destroy resources that are still referenced by in-flight GPU
-    // work.
-    WaitForCompletion().IgnoreError();
+  @autoreleasepool {
+    if (initialized()) {
+      // Do not destroy resources that are still referenced by in-flight GPU
+      // work.
+      WaitForCompletion().IgnoreError();
+    }
+    open_command_buffer_ = nil;
+    last_committed_command_buffer_ = nil;
+    queue_ = nil;
+    metal_env_.reset();
   }
 }
 

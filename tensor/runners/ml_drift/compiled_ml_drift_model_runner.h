@@ -40,6 +40,7 @@ limitations under the License.
 #include "absl/strings/numbers.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "absl/time/clock.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
@@ -205,6 +206,9 @@ class CompiledMlDriftModelRunner {
   // avoids re-packing weights on the CPU and avoids allocating duplicate
   // constant weight buffers/textures on the GPU.
   struct SharedWeightsCache {
+    // Guards concurrent `BuildModel()` lookups and uploads when a backend
+    // finalizes multiple passes in parallel (e.g. Metal `Warmup()`).
+    absl::Mutex mutex;
     absl::flat_hash_map<std::string, ml_drift::TensorDescriptor> descriptors;
     // Optional: the packed bytes of `descriptors` without data, by weight
     // name, in host memory that `owner` keeps alive (e.g. memory-mapped from
@@ -494,6 +498,7 @@ class CompiledMlDriftModelRunner {
 
     const absl::Time upload_start = absl::Now();
     if (shared_weights_ != nullptr) {
+      absl::MutexLock lock(shared_weights_->mutex);
       using UploadBatch =
           typename ml_drift_runner_internal::ConstTensorUploadBatchOrNoOp<
               Backend>::Type;
@@ -676,9 +681,9 @@ class CompiledMlDriftModelRunner {
           }
         }
       }
+      ReleaseUploadedSharedDescriptorData();
     }
     compile_timing_.upload_shared_weights += absl::Now() - upload_start;
-    ReleaseUploadedSharedDescriptorData();
 
     const absl::Time init_start = absl::Now();
     LRT_TENSOR_RETURN_IF_ERROR(Backend::InitInferenceContext(
@@ -813,6 +818,11 @@ class CompiledMlDriftModelRunner {
                       ",n=", stat.count, ")");
     }
     return s;
+  }
+
+  InferenceContext& inference_context() { return inference_context_; }
+  const InferenceContext& inference_context() const {
+    return inference_context_;
   }
 
   absl::StatusOr<ml_drift::ProfilingInfo> Profile() {
