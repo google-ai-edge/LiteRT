@@ -459,6 +459,9 @@ absl::Status DelegateKernel::InitializeExternalSharedConstantTensors(
       ABSL_ASSIGN_OR_RETURN(auto weights_manager,
                             backend_->CreateWeightsManager());
       shared_mem_manager->SetWeightsManager(weights_manager);
+#ifdef __EMSCRIPTEN__
+      shared_mem_manager->EnableDeferredExternalFloatTensors();
+#endif  // __EMSCRIPTEN__
     }
   }
 
@@ -663,6 +666,10 @@ absl::Status DelegateKernel::InitializeExternalSharedConstantTensors(
       ABSL_RETURN_IF_ERROR(
           shared_mem_manager->GetWeightsManager()->CreateConversionGpuModel(
               gpu_info, &gpu_weights_conversion_model, &io_mapping,
+              &upload_weights_infos));
+      ABSL_RETURN_IF_ERROR(
+          shared_mem_manager->AppendDeferredFloatTensorConversions(
+              &gpu_weights_conversion_model, &io_mapping,
               &upload_weights_infos));
       if (!upload_weights_infos.empty()) {
         ABSL_ASSIGN_OR_RETURN(conversion_context_,

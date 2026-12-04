@@ -245,11 +245,35 @@ class SharedMemoryManager {
   absl::StatusOr<ml_drift::GpuSpatialTensor*> GetExternalConstantTensor(
       const GlobalId& global_id);
 
+  // Describes an external floating-point constant tensor whose raw data is
+  // uploaded and converted on the GPU alongside WeightsManager conversions
+  // (e.g. when external weights are streamed on WebGPU rather than resident in
+  // host memory).
+  struct DeferredFloatTensorConversion {
+    ValueId main_model_weight_id;
+    uint32_t external_buffer_id;
+    DataType src_data_type;
+    size_t num_elements;
+    const void* src_data_ptr;
+    TensorDescriptor dst_desc;
+  };
+
   void SetWeightsManager(
       std::shared_ptr<ml_drift::WeightsManager> weights_manager) {
     weights_manager_ = weights_manager;
   }
   WeightsManager* GetWeightsManager() { return weights_manager_.get(); }
+  void EnableDeferredExternalFloatTensors() {
+    defer_external_float_tensors_ = true;
+  }
+  const std::vector<DeferredFloatTensorConversion>&
+  GetDeferredFloatTensorConversions() const {
+    return deferred_float_tensor_conversions_;
+  }
+  absl::Status AppendDeferredFloatTensorConversions(
+      GpuModel* gpu_model, absl::flat_hash_map<ValueId, ValueId>* io_mapping,
+      std::vector<WeightsManager::UploadWeightsInfo>* upload_weights_infos)
+      const;
   const absl::flat_hash_map<ValueId, uint32_t>&
   GetWeightIdToExternalBufferIdMap() const {
     return weight_id_to_external_buffer_id_;
@@ -492,6 +516,9 @@ class SharedMemoryManager {
 
   std::shared_ptr<WeightsManager> weights_manager_ = nullptr;
   absl::flat_hash_map<ValueId, uint32_t> weight_id_to_external_buffer_id_;
+  bool defer_external_float_tensors_ = false;
+  std::vector<DeferredFloatTensorConversion>
+      deferred_float_tensor_conversions_;
 };
 
 // Get the total shared memory size from the tensors in the map.
