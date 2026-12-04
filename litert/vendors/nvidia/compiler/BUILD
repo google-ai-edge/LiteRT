@@ -822,10 +822,6 @@ litert_dynamic_lib(
         "//litert:linux_aarch64": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
-    visibility = [
-        "//litert:__subpackages__",
-        "//litert:litert_friends",
-    ],
     deps = [
         ":qsa_position_preamble",
         ":tensorrt_graph_builder",
