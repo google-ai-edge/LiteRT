@@ -27,6 +27,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/container/node_hash_map.h"  // from @com_google_absl
@@ -253,6 +254,16 @@ class CompiledMlDriftModelRunner {
     absl::AnyInvocable<void(const std::string& name,
                             const ml_drift::TensorDescriptor& desc)>
         on_upload;
+    // Optional: called serially on the compiling thread with each packed
+    // constant weight descriptor (with data) as soon as `Prepare()` produces
+    // it. When it returns true, the caller persisted the bytes (e.g. to a
+    // weight cache that will be mapped into `host_data` before `BuildModel()`),
+    // so the runner drops the descriptor's heap bytes immediately and streams
+    // INT4 packing in bounded-memory batches instead of holding every packed
+    // weight in RAM at once.
+    absl::AnyInvocable<bool(const std::string& name,
+                            const ml_drift::TensorDescriptor& desc)>
+        on_pack;
   };
 
   // Host wall time of the compilation phases of `Prepare()` and
@@ -1169,6 +1180,21 @@ class CompiledMlDriftModelRunner {
     return true;
   }
 
+  // Inserts `desc` into `shared_weight_descriptors` under `name`, letting
+  // `shared_weights_->on_pack` persist and drop its heap bytes immediately
+  // when streaming to a weight cache. Returns a dataless copy for the model
+  // builder.
+  ml_drift::TensorDescriptor StoreSharedWeightDescriptor(
+      const std::string& name, ml_drift::TensorDescriptor desc) {
+    ml_drift::TensorDescriptor dataless = CopyDescriptorWithoutData(desc);
+    if (shared_weights_ != nullptr && shared_weights_->on_pack &&
+        !desc.GetData().empty() && shared_weights_->on_pack(name, desc)) {
+      desc = CopyDescriptorWithoutData(desc);
+    }
+    conversion_ctx_.shared_weight_descriptors->emplace(name, std::move(desc));
+    return dataless;
+  }
+
   absl::Status AddWeightsSumI(const graph::Tensor& weights_tensor,
                               const graph::TensorInformation& info,
                               std::vector<int32_t> sums) {
@@ -1181,10 +1207,8 @@ class CompiledMlDriftModelRunner {
     ml_drift::GpuModelBuilder::TensorHandle handle;
     if (!info.name.empty() &&
         conversion_ctx_.shared_weight_descriptors != nullptr) {
-      auto [it, _] = conversion_ctx_.shared_weight_descriptors->emplace(
-          WeightsSumIName(info.name), std::move(desc));
-      handle = model_builder_->AddConstantTensor(
-          CopyDescriptorWithoutData(it->second));
+      handle = model_builder_->AddConstantTensor(StoreSharedWeightDescriptor(
+          WeightsSumIName(info.name), std::move(desc)));
     } else {
       handle = model_builder_->AddConstantTensor(std::move(desc));
     }
@@ -1314,6 +1338,176 @@ class CompiledMlDriftModelRunner {
     return prepared;
   }
 
+  // Streams INT4 weight preparation in bounded-memory batches when
+  // `shared_weights_->on_pack` persists and releases each packed descriptor
+  // immediately, avoiding holding every packed INT4 tensor on the heap at
+  // once (critical on memory-constrained Apple / iOS devices).
+  absl::Status StreamPrepareInt4Weights(
+      absl::Span<const graph::Operation* const> execution_plan) {
+    struct Job {
+      graph::Tensor tensor;
+      bool fc = false;
+      bool is_embedding = false;
+      ml_drift::WeightsDescription desc;
+      ml_drift::OHWI ohwi;
+      int elements_count = 0;
+    };
+    std::vector<Job> jobs;
+    absl::flat_hash_map<graph::Tensor, int> job_index;
+    for (const graph::Operation* op : execution_plan) {
+      const bool fc = op->GetName() == "FullyConnected";
+      if (!fc && op->GetName() != "EmbeddingLookup") continue;
+      graph::Tensor weights_tensor = op->inputs[1];
+      if (auto it = job_index.find(weights_tensor); it != job_index.end()) {
+        if (it->second >= 0) {
+          if (!fc) jobs[it->second].is_embedding = true;
+          if (fc && !jobs[it->second].fc) {
+            const auto info = graph::GetInfo(weights_tensor);
+            jobs[it->second].fc = info.ok() && WantsWeightsSumI(*info);
+          }
+        }
+        continue;
+      }
+      job_index[weights_tensor] = -1;
+      if (conversion_ctx_.graph_tensor_to_handle.contains(weights_tensor)) {
+        continue;
+      }
+      const auto info = graph::GetInfo(weights_tensor);
+      if (!info.ok()) continue;
+      if (info->type != Type::kI4 || info->buffer == nullptr ||
+          conversion_ctx_.external_weight_names.contains(info->name)) {
+        continue;
+      }
+      if (!info->name.empty() &&
+          conversion_ctx_.shared_weight_descriptors != nullptr &&
+          conversion_ctx_.shared_weight_descriptors->contains(info->name)) {
+        continue;
+      }
+      auto bhwc = ShapeToBHWC(info->shape);
+      if (!bhwc.ok()) continue;
+      Job job;
+      job.tensor = weights_tensor;
+      job.fc = fc && WantsWeightsSumI(*info);
+      job.is_embedding = !fc || info->name == "model.embed_tokens.weight" ||
+                         info->name == "token_embd.weight";
+      if (!job.is_embedding) {
+        for (const std::weak_ptr<graph::Operation>& weak_op : info->consumers) {
+          if (std::shared_ptr<graph::Operation> consumer = weak_op.lock();
+              consumer != nullptr && consumer->GetName() == "EmbeddingLookup") {
+            job.is_embedding = true;
+            break;
+          }
+        }
+      }
+      job.ohwi = ml_drift::OHWI(bhwc->b, bhwc->h, bhwc->w, bhwc->c);
+      job.desc = model_builder_->GetFullyConnectedInt4WeightsDesc(job.ohwi);
+      job.elements_count =
+          ml_drift::GetTotalElementsCountForLayout(job.desc, job.ohwi);
+      job_index[weights_tensor] = static_cast<int>(jobs.size());
+      jobs.push_back(std::move(job));
+    }
+    if (jobs.empty()) return absl::OkStatus();
+    absl::c_sort(jobs, [](const Job& a, const Job& b) {
+      return a.ohwi.DimensionsProduct() > b.ohwi.DimensionsProduct();
+    });
+    size_t max_threads = 4;
+    if (const char* e = std::getenv("LRT_WEIGHT_PREP_THREADS"); e != nullptr) {
+      int parsed = 0;
+      if (absl::SimpleAtoi(e, &parsed)) {
+        max_threads = static_cast<size_t>(std::max(1, parsed));
+      }
+    }
+    constexpr size_t kMaxBatchJobs = 8;
+    constexpr size_t kMaxBatchBytes = 256ULL << 20;
+    const absl::Time int4_start = absl::Now();
+    size_t int4_bytes = 0;
+    size_t start = 0;
+    while (start < jobs.size()) {
+      size_t end = start;
+      size_t batch_bytes = 0;
+      while (end < jobs.size() && (end - start) < kMaxBatchJobs) {
+        const size_t est =
+            (static_cast<size_t>(jobs[end].elements_count) + 1) / 2;
+        if (end > start && batch_bytes + est > kMaxBatchBytes) break;
+        batch_bytes += est;
+        ++end;
+      }
+      const size_t batch_len = end - start;
+      std::vector<PreparedInt4Weights> batch_out(batch_len);
+      {
+        std::vector<LockedBufferSpan<const int8_t>> raw_spans;
+        raw_spans.reserve(batch_len);
+        for (size_t i = 0; i < batch_len; ++i) {
+          LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& info,
+                                      graph::GetInfo(jobs[start + i].tensor));
+          raw_spans.push_back(info.buffer->Lock().As<const int8_t>());
+        }
+        const size_t num_workers = std::min(max_threads, batch_len);
+        ParallelFor(
+            num_workers, /*min_grain=*/1,
+            [&](size_t w_begin, size_t w_end) {
+              for (size_t w = w_begin; w < w_end; ++w) {
+                for (size_t i = w; i < batch_len; i += num_workers) {
+                  const Job& job = jobs[start + i];
+                  PreparedInt4Weights& p = batch_out[i];
+                  auto rearranged =
+                      ml_drift_runner_internal::RearrangeInt4Weights(
+                          absl::MakeConstSpan(raw_spans[i].data(),
+                                              raw_spans[i].size()),
+                          job.ohwi, job.desc, job.elements_count,
+                          /*want_sum_i=*/job.fc);
+                  if (!rearranged.ok()) {
+                    p.status = rearranged.status();
+                    continue;
+                  }
+                  p.rearranged = std::move(rearranged->data);
+                  p.sum_i = std::move(rearranged->sum_i);
+                }
+              }
+            },
+            num_workers);
+      }
+      for (size_t i = 0; i < batch_len; ++i) {
+        Job& job = jobs[start + i];
+        PreparedInt4Weights& p = batch_out[i];
+        LRT_TENSOR_RETURN_IF_ERROR(p.status);
+        LRT_TENSOR_ASSIGN_OR_RETURN(graph::TensorInformation & info,
+                                    graph::GetInfo(job.tensor));
+        int4_bytes += p.rearranged.size();
+        if (p.sum_i.has_value()) {
+          int4_bytes += p.sum_i->size() * sizeof(int32_t);
+          LRT_TENSOR_RETURN_IF_ERROR(
+              AddWeightsSumI(job.tensor, info, std::move(*p.sum_i)));
+        }
+        ml_drift::TensorDescriptor weights_td =
+            CreatePackedWeightsTensorDescriptor(
+                job.desc, job.ohwi, static_cast<size_t>(job.elements_count),
+                job.is_embedding);
+        weights_td.UploadDataRaw(absl::MakeConstSpan(p.rearranged));
+        std::vector<uint8_t>().swap(p.rearranged);
+        ml_drift::GpuModelBuilder::TensorHandle gpu_handle;
+        if (!info.name.empty() &&
+            conversion_ctx_.shared_weight_descriptors != nullptr) {
+          gpu_handle = model_builder_->AddConstantTensor(
+              StoreSharedWeightDescriptor(info.name, std::move(weights_td)));
+        } else {
+          gpu_handle = model_builder_->AddConstantTensor(std::move(weights_td));
+        }
+        conversion_ctx_.graph_tensor_to_handle[job.tensor] = gpu_handle;
+        name_to_tensor_map_[info.name] = job.tensor;
+        if (!info.name.empty()) {
+          conversion_ctx_.weight_name_to_handle.insert({info.name, gpu_handle});
+        }
+        MaybeReleaseFusedHostBuffer(job.tensor, info);
+      }
+      start = end;
+    }
+    conversion_ctx_.AddWeightPackStat("int4", absl::Now() - int4_start,
+                                      int4_bytes,
+                                      static_cast<int>(jobs.size()));
+    return absl::OkStatus();
+  }
+
   // Registers the `sum_i` of FullyConnected weights that are already mapped to
   // a GPU tensor (by an EmbeddingLookup with the same weights): the prepared
   // `sum_i`, or the one of the shared weights cache.
@@ -1339,6 +1533,14 @@ class CompiledMlDriftModelRunner {
       const std::string& weight_name, ml_drift::TensorDescriptor packed_desc,
       ml_drift::GpuModelBuilder::TensorHandle* out_handle) {
     if (shared_weights_ != nullptr && !weight_name.empty()) {
+      if (shared_weights_->on_pack) {
+        ml_drift::TensorDescriptor dataless =
+            StoreSharedWeightDescriptor(weight_name, std::move(packed_desc));
+        if (out_handle != nullptr) {
+          *out_handle = model_builder_->AddConstantTensor(std::move(dataless));
+        }
+        return absl::OkStatus();
+      }
       auto tensor_it = shared_weights_->tensors.find(weight_name);
       if (tensor_it == shared_weights_->tensors.end()) {
         const absl::Time upload_start = absl::Now();
@@ -1390,20 +1592,25 @@ class CompiledMlDriftModelRunner {
             static_cast<int>(gpu_weight_conversions_.size()));
       }
     }
-    const absl::Time int4_start = absl::Now();
-    absl::node_hash_map<graph::Tensor, PreparedInt4Weights> prepared_int4 =
-        PrepareInt4Weights(execution_plan);
-    const absl::Duration int4_time = absl::Now() - int4_start;
-    if (!prepared_int4.empty()) {
-      size_t int4_bytes = 0;
-      for (const auto& [tensor, p] : prepared_int4) {
-        int4_bytes += p.rearranged.size();
-        if (p.sum_i.has_value()) {
-          int4_bytes += p.sum_i->size() * sizeof(int32_t);
+    absl::node_hash_map<graph::Tensor, PreparedInt4Weights> prepared_int4;
+    if (shared_weights_ != nullptr && shared_weights_->on_pack) {
+      LRT_TENSOR_RETURN_IF_ERROR(StreamPrepareInt4Weights(execution_plan));
+    } else {
+      const absl::Time int4_start = absl::Now();
+      prepared_int4 = PrepareInt4Weights(execution_plan);
+      const absl::Duration int4_time = absl::Now() - int4_start;
+      if (!prepared_int4.empty()) {
+        size_t int4_bytes = 0;
+        for (const auto& [tensor, p] : prepared_int4) {
+          int4_bytes += p.rearranged.size();
+          if (p.sum_i.has_value()) {
+            int4_bytes += p.sum_i->size() * sizeof(int32_t);
+          }
         }
+        conversion_ctx_.AddWeightPackStat(
+            "int4", int4_time, int4_bytes,
+            static_cast<int>(prepared_int4.size()));
       }
-      conversion_ctx_.AddWeightPackStat("int4", int4_time, int4_bytes,
-                                        static_cast<int>(prepared_int4.size()));
     }
 
     for (const graph::Operation* op : execution_plan) {
