@@ -23,9 +23,12 @@
 #include <utility>
 #include <vector>
 
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/strings/match.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/str_join.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
 #include "flatbuffers/flexbuffers.h"  // from @flatbuffers
 #include "flatbuffers/vector.h"  // from @flatbuffers
 #include "litert/c/internal/litert_logging.h"
@@ -240,86 +243,294 @@ Expected<void> MakeWritable(const void* data, size_t size) {
   return MakeModelBufferWritable(data, size);
 }
 
-// Updates the dimensions of a given tensor whose number is a magic number.
-// Returns the number of dimensions updated.
-Expected<int> UpdateMagicNumberInDimensions(
-    int64_t magic_number, int64_t target_number, LiteRtTensorT& tensor,
-    const tflite::SubGraph& tfl_subgraph) {
+// Returns `value` with the first of `replacements` whose magic number divides
+// it applied, or `value` itself if there is none. A replaced value is not
+// matched against the other magic numbers again. Fails if the result does not
+// fit T. `replacements` must be valid (see ValidateReplacements()).
+template <typename T>
+Expected<T> TryApplyingReplacements(
+    T value, absl::Span<const MagicNumberReplacement> replacements) {
+  for (const auto& replacement : replacements) {
+    const int64_t factor =
+        GetMagicNumberFactor(value, replacement.magic_number);
+    if (factor == 0) {
+      continue;
+    }
+    // |factor| < 2^60 as magic numbers are greater than 10, so it can be
+    // negated.
+    const int64_t limit =
+        std::numeric_limits<int64_t>::max() / replacement.target_number;
+    if (factor <= limit && factor >= -limit) {
+      const int64_t replaced = replacement.target_number * factor;
+      if (replaced <= std::numeric_limits<T>::max() &&
+          replaced >= std::numeric_limits<T>::min()) {
+        return static_cast<T>(replaced);
+      }
+    }
+    return Unexpected(kLiteRtStatusErrorInvalidArgument,
+                      "Magic number target overflows");
+  }
+  return value;
+}
+
+Expected<void> ValidateReplacements(
+    absl::Span<const MagicNumberReplacement> replacements) {
+  for (const auto& replacement : replacements) {
+    // Magic numbers are primes greater than 10, so that they are not mistaken
+    // for ordinary dimensions.
+    if (replacement.magic_number <= 10 || replacement.target_number <= 0) {
+      return Unexpected(kLiteRtStatusErrorInvalidArgument,
+                        "Invalid magic number replacement");
+    }
+  }
+  return {};
+}
+
+// Returns the size of the elements of shape parameter `tensor`, or 0 if it is
+// not an int32 or int64 tensor. The kernels of the ops listed in
+// GetInputIndexOfMagicNumber() only take shape parameters of these two types.
+size_t ShapeParamElementSize(const LiteRtTensorT& tensor) {
   if (tensor.Type().first != kLiteRtRankedTensorType) {
     return 0;
   }
+  switch (tensor.Type().second.ranked_tensor_type.element_type) {
+    case kLiteRtElementTypeInt32:
+      return sizeof(int32_t);
+    case kLiteRtElementTypeInt64:
+      return sizeof(int64_t);
+    default:
+      return 0;
+  }
+}
 
-  int tidx = tensor.TensorIndex();
-  const auto* tflite_tensor = tfl_subgraph.tensors()->Get(tidx);
-  LITERT_RETURN_IF_ERROR(tflite_tensor != nullptr);
+// Returns the new contents recorded in `overrides` for constant
+// `tensor_index`, or nullptr.
+std::vector<uint8_t>* FindConstantOverride(MagicNumberOverrides& overrides,
+                                           int tensor_index) {
+  for (auto& [index, bytes] : overrides.constant_overrides) {
+    if (index == tensor_index) {
+      return &bytes;
+    }
+  }
+  return nullptr;
+}
 
+// Magic numbers are either replaced in the model and its flatbuffer
+// (Update...), or what that would change is recorded in a MagicNumberOverrides
+// and the model is left untouched (Record...).
+
+// Keeps a value from being replaced twice, which would match a target that
+// happens to be a multiple of another magic number. Shape parameters can be
+// shared by several ops (and, in the flatbuffer, by several tensors), and
+// subgraphs by several composite ops and signatures.
+//   - Replacing in the model: the addresses of the values replaced so far, in
+//     all signatures.
+//   - Recording: the shape parameters and decomposition subgraphs seen so far.
+using Visited = absl::flat_hash_set<const void*>;
+
+// Replaces the magic numbers in the dimensions of `type`, a copy of the type
+// of `tensor`, but for the dimensions of `tensor` that are in `replaced`, if
+// given. Returns the number of dimensions updated.
+Expected<int> UpdateMagicNumberInTensorType(
+    absl::Span<const MagicNumberReplacement> replacements,
+    const LiteRtTensorT& tensor, LiteRtRankedTensorType& type,
+    const Visited* replaced) {
+  const auto& layout = tensor.Type().second.ranked_tensor_type.layout;
   int num_updated = 0;
-  auto& layout = tensor.Type().second.ranked_tensor_type.layout;
-  for (int i = 0; i < layout.rank; ++i) {
-    int64_t factor = GetMagicNumberFactor(layout.dimensions[i], magic_number);
-    if (factor == 0) {
+  for (int i = 0; i < type.layout.rank; ++i) {
+    if (replaced != nullptr && replaced->contains(&layout.dimensions[i])) {
       continue;
     }
-
-    LITERT_LOG(LITERT_DEBUG,
-               "Update shape[%d] of tensor=%d from %" PRId64 " to %" PRId64
-               ", factor=%" PRId64,
-               i, tidx, magic_number, target_number, factor);
-    layout.dimensions[i] = target_number * factor;
+    LITERT_ASSIGN_OR_RETURN(const int32_t new_dim,
+                            TryApplyingReplacements<int32_t>(
+                                type.layout.dimensions[i], replacements));
+    if (new_dim == type.layout.dimensions[i]) {
+      continue;
+    }
+    LITERT_LOG(LITERT_DEBUG, "Update shape[%d] of tensor=%d from %d to %d", i,
+               tensor.TensorIndex(), type.layout.dimensions[i], new_dim);
+    type.layout.dimensions[i] = new_dim;
     ++num_updated;
-
-    // Update the flatbuffer accordingly.
-    auto* shape =
-        const_cast<::flatbuffers::Vector<int32_t>*>(tflite_tensor->shape());
-    LITERT_RETURN_IF_ERROR(
-        MakeWritable(shape->data(), shape->size() * sizeof(int32_t)));
-    shape->Mutate(i, layout.dimensions[i]);
   }
-
-  if (num_updated > 0) {
-    LITERT_RETURN_IF_ERROR(ResizeConstantBufferToTensorShape(tensor));
-  }
-
   return num_updated;
 }
 
-// A util template to update magic number in the flatbuffer for a given type.
+// Updates the dimensions of a given tensor whose number is a magic number, in
+// the model and in the flatbuffer. Returns the number of dimensions updated.
+Expected<int> UpdateMagicNumberInDimensions(
+    absl::Span<const MagicNumberReplacement> replacements,
+    LiteRtTensorT& tensor, const tflite::SubGraph& tfl_subgraph,
+    Visited& replaced) {
+  if (tensor.Type().first != kLiteRtRankedTensorType) {
+    return 0;
+  }
+  LiteRtRankedTensorType type = tensor.Type().second.ranked_tensor_type;
+  LITERT_ASSIGN_OR_RETURN(
+      const int num_updated,
+      UpdateMagicNumberInTensorType(replacements, tensor, type, &replaced));
+  if (num_updated == 0) {
+    return 0;
+  }
+
+  const auto* tflite_tensor = tfl_subgraph.tensors()->Get(tensor.TensorIndex());
+  LITERT_RETURN_IF_ERROR(tflite_tensor != nullptr);
+  auto* shape =
+      const_cast<::flatbuffers::Vector<int32_t>*>(tflite_tensor->shape());
+  LITERT_RETURN_IF_ERROR(
+      MakeWritable(shape->data(), shape->size() * sizeof(int32_t)));
+  auto& layout = tensor.Type().second.ranked_tensor_type.layout;
+  for (int i = 0; i < layout.rank; ++i) {
+    if (layout.dimensions[i] != type.layout.dimensions[i]) {
+      layout.dimensions[i] = type.layout.dimensions[i];
+      shape->Mutate(i, layout.dimensions[i]);
+      replaced.insert(&layout.dimensions[i]);
+    }
+  }
+  LITERT_RETURN_IF_ERROR(ResizeConstantBufferToTensorShape(tensor));
+  return num_updated;
+}
+
+// Records in `overrides` what UpdateMagicNumberInDimensions() would change:
+// the new dims of the tensor and, for a constant, its resized contents.
+// Returns the number of dimensions updated.
+Expected<int> RecordMagicNumberInDimensions(
+    absl::Span<const MagicNumberReplacement> replacements,
+    const LiteRtTensorT& tensor, MagicNumberOverrides& overrides) {
+  if (tensor.Type().first != kLiteRtRankedTensorType) {
+    return 0;
+  }
+  LiteRtRankedTensorType type = tensor.Type().second.ranked_tensor_type;
+  LITERT_ASSIGN_OR_RETURN(const int num_updated, UpdateMagicNumberInTensorType(
+                                                     replacements, tensor, type,
+                                                     /*replaced=*/nullptr));
+  if (num_updated == 0) {
+    return 0;
+  }
+
+  for (int i = 0; i < type.layout.rank; ++i) {
+    // A shape with a dynamic dimension cannot be set on a tensor. It is only
+    // known once the subgraph is prepared, from its input shapes.
+    if (type.layout.dimensions[i] < 0) {
+      return 0;
+    }
+  }
+
+  const int tidx = tensor.TensorIndex();
+  const auto weights = tensor.Weights().Buffer();
+  if (weights.Size() == 0) {
+    // The new contents of a constant whose bytes are in an external buffer
+    // that is not loaded cannot be given.
+    auto context = tensor.Weights().GetBufferManager()->GetContext(
+        tensor.Weights().GetBufferId());
+    if (context && context->get().external.has_value()) {
+      return Unexpected(kLiteRtStatusErrorUnsupported,
+                        "A magic number is used by the shape of a constant "
+                        "whose external buffer is not loaded");
+    }
+  }
+  overrides.tensor_dims.emplace_back(
+      tidx, std::vector<int>(type.layout.dimensions,
+                             type.layout.dimensions + type.layout.rank));
+  // Like ResizeConstantBufferToTensorShape(): a constant keeps the leading
+  // bytes that fit its new shape.
+  if (weights.Size() != 0) {
+    LITERT_ASSIGN_OR_RETURN(size_t expected_size, TensorByteSize(type));
+    if (weights.Size() < expected_size) {
+      return Unexpected(kLiteRtStatusErrorInvalidArgument,
+                        "Magic-number constant buffer is smaller than updated "
+                        "tensor shape");
+    }
+    overrides.constant_overrides.emplace_back(
+        tidx,
+        std::vector<uint8_t>(weights.Data(), weights.Data() + expected_size));
+  }
+  return num_updated;
+}
+
+// A util template to update magic numbers among the elements of a given type
+// in [data, data_end). If `replaced` is given, the elements are in the
+// flatbuffer and those in `replaced` are skipped.
 // Returns the number of elements updated.
 template <typename T>
-Expected<int> UpdateMagicNumber(T magic_number, T target_number,
-                                LiteRtOpCode op_code, unsigned char* data,
-                                const unsigned char* data_end) {
+Expected<int> UpdateMagicNumber(
+    absl::Span<const MagicNumberReplacement> replacements, LiteRtOpCode op_code,
+    unsigned char* data, const unsigned char* data_end, Visited* replaced) {
   int num_updated = 0;
-  for (int i = 0; data < data_end; i += sizeof(T), data += sizeof(T)) {
+  for (int i = 0; static_cast<size_t>(data_end - data) >= sizeof(T);
+       ++i, data += sizeof(T)) {
+    if (replaced != nullptr && replaced->contains(data)) {
+      continue;
+    }
     T value = 0;
     memcpy(&value, data, sizeof(T));
-    int64_t factor = GetMagicNumberFactor(value, magic_number);
-    if (factor == 0) {
+    LITERT_ASSIGN_OR_RETURN(const T new_value,
+                            TryApplyingReplacements<T>(value, replacements));
+    if (new_value == value) {
       continue;
     }
 
-    value = target_number * factor;
     LITERT_LOG(LITERT_DEBUG,
-               "Update param data[%d] of op=%d from %" PRId64 " to %" PRId64
-               ", factor=%" PRId64,
-               i, op_code, magic_number, target_number, factor);
-    if (num_updated == 0) {
-      LITERT_RETURN_IF_ERROR(MakeWritable(data, data_end - data));
+               "Update param data[%d] of op=%d from %" PRId64 " to %" PRId64, i,
+               op_code, static_cast<int64_t>(value),
+               static_cast<int64_t>(new_value));
+    if (replaced != nullptr) {
+      if (num_updated == 0) {
+        LITERT_RETURN_IF_ERROR(MakeWritable(data, data_end - data));
+      }
+      replaced->insert(data);
     }
-    memcpy(data, &value, sizeof(T));
+    memcpy(data, &new_value, sizeof(T));
     ++num_updated;
+  }
+  return num_updated;
+}
+
+// Records in `overrides` what UpdateMagicNumberInParam() would change: the new
+// contents of the parameter. Must be called once per parameter. Returns the
+// number of elements updated.
+Expected<int> RecordMagicNumberInParam(
+    absl::Span<const MagicNumberReplacement> replacements, LiteRtOpCode op_code,
+    const LiteRtTensorT& tensor, MagicNumberOverrides& overrides) {
+  const size_t element_size = ShapeParamElementSize(tensor);
+  const auto weights = tensor.Weights().Buffer();
+  if (element_size == 0 || weights.Size() == 0) {
+    return 0;
+  }
+  // A parameter whose own shape changed already has an override, which is
+  // updated in place.
+  const int tidx = tensor.TensorIndex();
+  std::vector<uint8_t>* existing = FindConstantOverride(overrides, tidx);
+  std::vector<uint8_t> copy;
+  if (existing == nullptr) {
+    copy.assign(weights.Data(), weights.Data() + weights.Size());
+  }
+  std::vector<uint8_t>& bytes = existing != nullptr ? *existing : copy;
+  unsigned char* data = bytes.data();
+  // Not a conditional expression: MSVC does not compile one of Expected.
+  int num_updated = 0;
+  if (element_size == sizeof(int32_t)) {
+    LITERT_ASSIGN_OR_RETURN(
+        num_updated,
+        UpdateMagicNumber<int32_t>(replacements, op_code, data,
+                                   data + bytes.size(), /*replaced=*/nullptr));
+  } else {
+    LITERT_ASSIGN_OR_RETURN(
+        num_updated,
+        UpdateMagicNumber<int64_t>(replacements, op_code, data,
+                                   data + bytes.size(), /*replaced=*/nullptr));
+  }
+  if (num_updated > 0 && existing == nullptr) {
+    overrides.constant_overrides.emplace_back(tidx, std::move(copy));
   }
   return num_updated;
 }
 
 // Updates the parameter of a given tensor in the flatbuffer.
 // Returns the number of elements updated.
-Expected<int> UpdateMagicNumberInParam(int64_t magic_number,
-                                       int64_t target_number,
-                                       LiteRtOpCode op_code,
-                                       const LiteRtTensorT& tensor,
-                                       const tflite::FlatBufferModel& fb_model,
-                                       const tflite::SubGraph& tfl_subgraph) {
+Expected<int> UpdateMagicNumberInParam(
+    absl::Span<const MagicNumberReplacement> replacements, LiteRtOpCode op_code,
+    const LiteRtTensorT& tensor, const tflite::FlatBufferModel& fb_model,
+    const tflite::SubGraph& tfl_subgraph, Visited& replaced) {
   int param_tensor_index = tensor.TensorIndex();
   const auto* param_tensor = tfl_subgraph.tensors()->Get(param_tensor_index);
   LITERT_RETURN_IF_ERROR(param_tensor != nullptr);
@@ -341,13 +552,12 @@ Expected<int> UpdateMagicNumberInParam(int64_t magic_number,
   } else {
     return 0;
   }
-
   if (param_tensor->type() == tflite::TensorType_INT32) {
-    return UpdateMagicNumber<int32_t>(magic_number, target_number, op_code,
-                                      data, data_end);
+    return UpdateMagicNumber<int32_t>(replacements, op_code, data, data_end,
+                                      &replaced);
   } else if (param_tensor->type() == tflite::TensorType_INT64) {
-    return UpdateMagicNumber<int64_t>(magic_number, target_number, op_code,
-                                      data, data_end);
+    return UpdateMagicNumber<int64_t>(replacements, op_code, data, data_end,
+                                      &replaced);
   }
   return 0;
 }
@@ -374,11 +584,15 @@ bool IsOpRequiredToUpdateCompositeAttributes(const LiteRtOpT& op) {
   return false;
 }
 
-// Updates the composite attributes of a given op.
+// Updates the composite attributes of a given op. They are shared by every
+// instance of the op's subgraph, so they cannot be recorded in `overrides`:
+// fails instead if there is something to update. When recording,
+// `replacements` are only those that are not applied to the model.
 // Returns the number of elements updated.
 Expected<int> UpdateMagicNumberInCompositeAttributes(
-    int64_t magic_number, int64_t target_number, const LiteRtOpT& op,
-    const tflite::Operator& tflite_op) {
+    absl::Span<const MagicNumberReplacement> replacements, const LiteRtOpT& op,
+    const tflite::Operator* tflite_op, MagicNumberOverrides* overrides,
+    Visited& replaced) {
   LITERT_ASSIGN_OR_RETURN(const auto* opts, GetStableHLOCompositeOptions(op));
   if (opts->composite_attributes.empty() ||
       !flexbuffers::VerifyBuffer(opts->composite_attributes.data(),
@@ -393,28 +607,53 @@ Expected<int> UpdateMagicNumberInCompositeAttributes(
   }
   flexbuffers::Map flexbuffer_map = root.AsMap();
   auto keys = flexbuffer_map.Keys();
+  // Values are read by position: a lookup by key is a binary search, which
+  // could miss an attribute if the keys of a malformed map are not sorted.
+  auto values = flexbuffer_map.Values();
+  if (values.size() != keys.size()) {
+    return Unexpected(kLiteRtStatusErrorInvalidArgument,
+                      "Invalid composite attributes");
+  }
   int num_updated = 0;
-  for (int k = 0; k < keys.size(); ++k) {
-    auto value = flexbuffer_map[keys[k].AsString().c_str()];
-    if (!value.IsIntOrUint()) {
+  for (size_t k = 0; k < keys.size(); ++k) {
+    auto value = values[k];
+    // Stands for the address of the value, which flexbuffers does not give.
+    const void* value_key = opts->composite_attributes.data() + k;
+    if (!value.IsIntOrUint() ||
+        (overrides == nullptr && replaced.contains(value_key))) {
       continue;
     }
 
-    int64_t factor = GetMagicNumberFactor(value.AsInt64(), magic_number);
-    if (factor == 0) {
+    const int64_t old_value = value.AsInt64();
+    LITERT_ASSIGN_OR_RETURN(
+        const int64_t new_value,
+        TryApplyingReplacements<int64_t>(old_value, replacements));
+    if (new_value == old_value) {
       continue;
     }
+    if (overrides != nullptr) {
+      return Unexpected(
+          kLiteRtStatusErrorUnsupported,
+          absl::StrCat("A magic number is used by attribute '",
+                       keys[k].AsString().str(), "' of composite op '",
+                       opts->name,
+                       "', which cannot differ between instances of a "
+                       "subgraph"));
+    }
 
-    LITERT_LOG(LITERT_DEBUG,
-               "Update composite attributes, %s of %s from %" PRId64
-               " to %" PRId64,
-               keys[k].AsString().c_str(), opts->name.c_str(), magic_number,
-               target_number);
-    value.MutateInt(target_number * factor);
+    LITERT_LOG(
+        LITERT_DEBUG,
+        "Update composite attributes, %s of %s from %" PRId64 " to %" PRId64,
+        keys[k].AsString().c_str(), opts->name.c_str(), old_value, new_value);
+    value.MutateInt(new_value);
+    replaced.insert(value_key);
+    ++num_updated;
+  }
 
+  if (num_updated > 0) {
     // Update the flatbuffer accordingly.
     const auto* tflite_opts =
-        tflite_op.builtin_options_2_as_StableHLOCompositeOptions()
+        tflite_op->builtin_options_2_as_StableHLOCompositeOptions()
             ->composite_attributes();
     // Overwrite the composite_attributes entirely as it's not easy to
     // get the start offset of the given entry.
@@ -423,8 +662,6 @@ Expected<int> UpdateMagicNumberInCompositeAttributes(
     memcpy(const_cast<unsigned char*>(tflite_opts->data()),
            opts->composite_attributes.data(),
            opts->composite_attributes.size());
-
-    ++num_updated;
   }
   return num_updated;
 }
@@ -446,16 +683,44 @@ std::string GetParamIndices(const std::vector<LiteRtTensor>& params) {
   return absl::StrJoin(param_indices, ",");
 }
 
-Expected<int> ReplaceMagicNumberInSubgraph(
-    int64_t magic_number, int64_t target_number, LiteRtModelT& model,
-    const tflite::FlatBufferModel& fb_model,
-    const tflite::SubGraph& tfl_subgraph, LiteRtSubgraphT& subgraph) {
+// Replaces the magic numbers of `subgraph` and of the decompositions of its
+// composite ops in the model, or, if `overrides` is not null, records what
+// that would change in `overrides`. The flatbuffer arguments are only used to
+// replace in the model and are null otherwise. Returns the number of values
+// updated.
+//
+// The attributes and the decomposition of a composite op are shared by every
+// instance of `subgraph`, so their changes cannot be recorded in `overrides`.
+// When recording, only `unshared` is looked for there, the replacements that
+// are not applied to the model as well: an attribute fails, and a constant of
+// a decomposition is reported by `composite_decompositions_have_magic_numbers`.
+// The tensor shapes of a decomposition are set from the inputs of the
+// composite op when it is prepared.
+Expected<int> ReplaceMagicNumbersInSubgraph(
+    absl::Span<const MagicNumberReplacement> replacements,
+    absl::Span<const MagicNumberReplacement> unshared, LiteRtModelT& model,
+    const tflite::FlatBufferModel* fb_model,
+    const tflite::SubGraph* tfl_subgraph, LiteRtSubgraphT& subgraph,
+    MagicNumberOverrides* overrides, Visited& visited, int depth) {
+  constexpr int kMaxCompositeDepth = 16;
+  if (depth > kMaxCompositeDepth) {
+    return Unexpected(kLiteRtStatusErrorInvalidArgument,
+                      "Composite ops are nested too deeply");
+  }
+
   int updated_tensors = 0;
   for (auto* tensor : subgraph.Tensors()) {
-    LITERT_ASSIGN_OR_RETURN(int num_updated, UpdateMagicNumberInDimensions(
-                                                 magic_number, target_number,
-                                                 *tensor, tfl_subgraph));
-    updated_tensors += num_updated;
+    if (overrides != nullptr) {
+      LITERT_ASSIGN_OR_RETURN(
+          int num_updated,
+          RecordMagicNumberInDimensions(replacements, *tensor, *overrides));
+      updated_tensors += num_updated;
+    } else {
+      LITERT_ASSIGN_OR_RETURN(
+          int num_updated, UpdateMagicNumberInDimensions(
+                               replacements, *tensor, *tfl_subgraph, visited));
+      updated_tensors += num_updated;
+    }
   }
 
   for (int i = 0; i < subgraph.Ops().size(); ++i) {
@@ -468,28 +733,56 @@ Expected<int> ReplaceMagicNumberInSubgraph(
       // Update subgraphs of this composite op.
       LITERT_ASSIGN_OR_RETURN(int decomp_index,
                               GetDecompositionSubgraphIndex(model, *op));
-      const auto* decomp_subgraph = fb_model->subgraphs()->Get(decomp_index);
-      LITERT_RETURN_IF_ERROR(decomp_subgraph != nullptr);
-      LITERT_ASSIGN_OR_RETURN(
-          auto num_tensors_updated,
-          ReplaceMagicNumberInSubgraph(magic_number, target_number, model,
-                                       fb_model, *decomp_subgraph,
-                                       model.Subgraph(decomp_index)));
-      if (num_tensors_updated > 0) {
-        LITERT_LOG(LITERT_DEBUG,
-                   "%d tensors of subgraph %d have been updated for magic "
-                   "number %" PRId64,
-                   num_tensors_updated, decomp_index, magic_number);
+      LiteRtSubgraphT& decomp = model.Subgraph(decomp_index);
+      if (overrides != nullptr) {
+        if (!unshared.empty() && visited.insert(&decomp).second) {
+          // Recorded apart: these changes are not of `subgraph`. Recording
+          // does not touch the flatbuffer, so there is none to pass.
+          MagicNumberOverrides decomp_overrides;
+          LITERT_ASSIGN_OR_RETURN(
+              [[maybe_unused]] int num_updated,
+              ReplaceMagicNumbersInSubgraph(
+                  unshared, unshared, model, /*fb_model=*/nullptr,
+                  /*tfl_subgraph=*/nullptr, decomp, &decomp_overrides, visited,
+                  depth + 1));
+          if (!decomp_overrides.constant_overrides.empty() ||
+              decomp_overrides.composite_decompositions_have_magic_numbers) {
+            overrides->composite_decompositions_have_magic_numbers = true;
+          }
+        }
+      } else {
+        const auto* decomp_subgraph =
+            (*fb_model)->subgraphs()->Get(decomp_index);
+        LITERT_RETURN_IF_ERROR(decomp_subgraph != nullptr);
+        LITERT_ASSIGN_OR_RETURN(
+            auto num_tensors_updated,
+            ReplaceMagicNumbersInSubgraph(replacements, unshared, model,
+                                          fb_model, decomp_subgraph, decomp,
+                                          overrides, visited, depth + 1));
+        if (num_tensors_updated > 0) {
+          LITERT_LOG(LITERT_DEBUG,
+                     "%d tensors of subgraph %d have been updated for magic "
+                     "numbers",
+                     num_tensors_updated, decomp_index);
+        }
+        updated_tensors += num_tensors_updated;
       }
-      updated_tensors += num_tensors_updated;
 
       if (IsOpRequiredToUpdateCompositeAttributes(*op)) {
-        const auto* tflite_op = tfl_subgraph.operators()->Get(i);
-        LITERT_RETURN_IF_ERROR(tflite_op != nullptr);
-        LITERT_ASSIGN_OR_RETURN(
-            int num_updated, UpdateMagicNumberInCompositeAttributes(
-                                 magic_number, target_number, *op, *tflite_op));
-        updated_tensors += num_updated;
+        if (overrides != nullptr) {
+          if (!unshared.empty()) {
+            LITERT_RETURN_IF_ERROR(UpdateMagicNumberInCompositeAttributes(
+                unshared, *op, /*tflite_op=*/nullptr, overrides, visited));
+          }
+        } else {
+          const auto* tflite_op = tfl_subgraph->operators()->Get(i);
+          LITERT_RETURN_IF_ERROR(tflite_op != nullptr);
+          LITERT_ASSIGN_OR_RETURN(
+              int num_updated,
+              UpdateMagicNumberInCompositeAttributes(
+                  replacements, *op, tflite_op, overrides, visited));
+          updated_tensors += num_updated;
+        }
       }
 
       continue;
@@ -501,12 +794,21 @@ Expected<int> ReplaceMagicNumberInSubgraph(
       continue;
     }
     LITERT_RETURN_IF_ERROR(magic_param_index < op->NumInputs());
-    LITERT_ASSIGN_OR_RETURN(
-        int num_updated,
-        UpdateMagicNumberInParam(magic_number, target_number, op->OpCode(),
-                                 op->Input(magic_param_index), fb_model,
-                                 tfl_subgraph));
-    updated_tensors += num_updated;
+    const LiteRtTensorT& param = op->Input(magic_param_index);
+    if (overrides != nullptr) {
+      if (visited.insert(&param).second) {
+        LITERT_ASSIGN_OR_RETURN(int num_updated, RecordMagicNumberInParam(
+                                                     replacements, op->OpCode(),
+                                                     param, *overrides));
+        updated_tensors += num_updated;
+      }
+    } else {
+      LITERT_ASSIGN_OR_RETURN(
+          int num_updated,
+          UpdateMagicNumberInParam(replacements, op->OpCode(), param, *fb_model,
+                                   *tfl_subgraph, visited));
+      updated_tensors += num_updated;
+    }
   }
 
   return updated_tensors;
@@ -517,40 +819,35 @@ Expected<int> UpdateMagicNumbersInModel(
   const auto& fb_model =
       litert::internal::GetTflFlatbuffer(model).FlatbufferModel();
   int total_updated_tensors = 0;
+  Visited replaced;
   for (auto* signature : model.Signatures()) {
+    const std::vector<MagicNumberReplacement> replacements =
+        GetMagicNumberReplacements(magic_number_configs, signature->Key());
+    if (replacements.empty()) {
+      continue;
+    }
+    LITERT_RETURN_IF_ERROR(ValidateReplacements(replacements));
+
     auto& subgraph = signature->GetSubgraph();
     int subgraph_index = GetSubgraphIndex(model, subgraph);
     const auto* tfl_subgraph = fb_model->subgraphs()->Get(subgraph_index);
     LITERT_RETURN_IF_ERROR(tfl_subgraph != nullptr);
 
-    for (int i = 0; i < magic_number_configs.num_configs; ++i) {
-      const auto& config = magic_number_configs.configs[i];
-      auto signature_prefix = absl::NullSafeStringView(config.signature_prefix);
-      if (!signature_prefix.empty() &&
-          !absl::StartsWith(signature->Key(), signature_prefix)) {
-        continue;
-      }
-
-      LITERT_LOG(LITERT_DEBUG,
-                 "Replacing magic number %" PRId64 " in signature=%s",
-                 config.magic_number, signature->Key().data());
-      LITERT_ASSIGN_OR_RETURN(int updated_tensors,
-                              ReplaceMagicNumberInSubgraph(
-                                  config.magic_number, config.target_number,
-                                  model, fb_model, *tfl_subgraph, subgraph));
-      if (updated_tensors == 0) {
-        LITERT_LOG(LITERT_DEBUG,
-                   "No magic number %" PRId64 " found in signature=%s",
-                   config.magic_number, signature->Key().data());
-        continue;
-      }
-      total_updated_tensors += updated_tensors;
-      LITERT_LOG(LITERT_INFO,
-                 "%d tensors of signature %s have been updated for magic "
-                 "number % " PRId64 " to target number %" PRId64,
-                 updated_tensors, signature->Key().data(), config.magic_number,
-                 config.target_number);
+    LITERT_ASSIGN_OR_RETURN(
+        int updated_tensors,
+        ReplaceMagicNumbersInSubgraph(replacements, /*unshared=*/{}, model,
+                                      &fb_model, tfl_subgraph, subgraph,
+                                      /*overrides=*/nullptr, replaced,
+                                      /*depth=*/0));
+    if (updated_tensors == 0) {
+      LITERT_LOG(LITERT_DEBUG, "No magic number found in signature=%s",
+                 signature->Key().data());
+      continue;
     }
+    total_updated_tensors += updated_tensors;
+    LITERT_LOG(LITERT_INFO,
+               "%d tensors of signature %s have been updated for magic numbers",
+               updated_tensors, signature->Key().data());
   }
 
   return total_updated_tensors;
@@ -788,6 +1085,47 @@ Expected<void> VerifyWithTestSignatures(
 }
 
 }  // namespace
+
+std::vector<MagicNumberReplacement> GetMagicNumberReplacements(
+    const LiteRtMagicNumberConfigs& magic_number_configs,
+    absl::string_view signature_key) {
+  std::vector<MagicNumberReplacement> replacements;
+  for (int64_t i = 0; i < magic_number_configs.num_configs; ++i) {
+    const auto& config = magic_number_configs.configs[i];
+    if (absl::StartsWith(signature_key,
+                         absl::NullSafeStringView(config.signature_prefix))) {
+      replacements.push_back({config.magic_number, config.target_number,
+                              /*applied_to_model=*/true});
+    }
+  }
+  return replacements;
+}
+
+Expected<MagicNumberOverrides> ComputeMagicNumberOverrides(
+    const LiteRtModelT& model, const LiteRtSubgraphT& subgraph,
+    absl::Span<const MagicNumberReplacement> replacements) {
+  LITERT_RETURN_IF_ERROR(ValidateReplacements(replacements));
+  MagicNumberOverrides overrides;
+  if (replacements.empty()) {
+    return overrides;
+  }
+  std::vector<MagicNumberReplacement> unshared;
+  for (const auto& replacement : replacements) {
+    if (!replacement.applied_to_model) {
+      unshared.push_back(replacement);
+    }
+  }
+  Visited visited;
+  // The model is not modified when the changes go to `overrides`.
+  LITERT_ASSIGN_OR_RETURN(
+      [[maybe_unused]] int num_updated,
+      ReplaceMagicNumbersInSubgraph(
+          replacements, unshared, const_cast<LiteRtModelT&>(model),
+          /*fb_model=*/nullptr, /*tfl_subgraph=*/nullptr,
+          const_cast<LiteRtSubgraphT&>(subgraph), &overrides, visited,
+          /*depth=*/0));
+  return overrides;
+}
 
 Expected<int> ReplaceMagicNumbersIfAny(const LiteRtEnvironmentT& env,
                                        LiteRtModelT& model) {
