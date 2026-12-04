@@ -176,19 +176,21 @@ absl::Status XnnpackRunner::CreateRuntime() {
   struct AliasCleanup {
     xnn_weights_cache_t cache;
     std::vector<const void*>* aliases;
-    ~AliasCleanup() {
+    void Release() {
       if (cache != nullptr && !aliases->empty()) {
         NotifyXnnWeightsCacheReleaseAliases(cache, *aliases);
+        aliases->clear();
       }
     }
+    ~AliasCleanup() { Release(); }
   } alias_cleanup{weights_cache_, &registered_aliases};
-  if (weights_cache_ != nullptr && weights_cache_->alias_data != nullptr) {
+  if (weights_cache_ != nullptr) {
     registered_aliases.reserve(xnn_graph.weight_aliases().size());
     for (const auto& [alias, original] : xnn_graph.weight_aliases()) {
       LRT_TENSOR_RETURN_IF_ERROR(XnnStatusToAbsl(
-          weights_cache_->alias_data(weights_cache_->context,
-                                     const_cast<void*>(alias),
-                                     const_cast<void*>(original)),
+          NotifyXnnWeightsCacheAcquireAlias(weights_cache_,
+                                            const_cast<void*>(alias),
+                                            const_cast<void*>(original)),
           "xnn_weights_cache_provider::alias_data"));
       registered_aliases.push_back(alias);
     }
@@ -217,13 +219,17 @@ absl::Status XnnpackRunner::CreateRuntime() {
   }
   xnn_runtime* raw_runtime = nullptr;
   const uint32_t flags = IsXnnProfilingEnabled() ? XNN_FLAG_BASIC_PROFILING : 0;
-  LRT_TENSOR_RETURN_IF_ERROR(XnnStatusToAbsl(
-      xnn_create_runtime_v4(sg, weights_cache_, workspace_, threadpool_, flags,
-                            &raw_runtime),
-      "xnn_create_runtime_v4"));
+  LRT_TENSOR_RETURN_IF_ERROR(
+      XnnStatusToAbsl(xnn_create_runtime_v4(sg, weights_cache_, workspace_,
+                                            threadpool_, flags, &raw_runtime),
+                      "xnn_create_runtime_v4"));
   runtime_.reset(raw_runtime);
   setup_dirty_ = true;
   last_externals_.clear();
+  // Release derived-buffer aliases before freeing `biased_qb4w_buffers()` and
+  // `cpu_fallback_refs()` below so a concurrently recycling allocator on
+  // another prepack worker cannot reuse an address before its alias is erased.
+  alias_cleanup.Release();
   // `xnn_create_runtime_v4` copies `subgraph->values` into `runtime->values`,
   // packs static `FullyConnected` weights into the runtime / weights cache, and
   // only consumes blockwise FP16/BF16 scale buffers while packing. Release the
@@ -360,8 +366,8 @@ absl::Status XnnpackRunner::SetupExternalValues(
 }
 
 absl::Status XnnpackRunner::InvokeRuntime() {
-  LRT_TENSOR_RETURN_IF_ERROR(XnnStatusToAbsl(
-      xnn_invoke_runtime(runtime_.get()), "xnn_invoke_runtime"));
+  LRT_TENSOR_RETURN_IF_ERROR(XnnStatusToAbsl(xnn_invoke_runtime(runtime_.get()),
+                                             "xnn_invoke_runtime"));
   ++num_invocations_;
   if (IsXnnProfilingEnabled()) {
     const ProfileStepRange& steps = XnnProfileSteps();

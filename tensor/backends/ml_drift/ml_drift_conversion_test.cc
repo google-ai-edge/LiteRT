@@ -786,6 +786,95 @@ TEST_F(MlDriftConversionTest, MulOp) {
               })));
 }
 
+TEST_F(MlDriftConversionTest, MulConstantScalarFusesWithProducer) {
+  TensorMLD input1({.type = Type::kFP32, .shape = {1, 2, 2, 4}});
+  TensorMLD input2({.type = Type::kFP32, .shape = {1, 2, 2, 4}});
+  auto scalar_buf = OwningCpuBuffer::Copy<Type::kFP32>({0.5f});
+  TensorMLD scalar(
+      {.type = Type::kFP32, .shape = {1}, .buffer = std::move(scalar_buf)});
+  TensorMLD output = Mul(Add(input1, input2), scalar);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(auto tensor_to_handle,
+                                  AppendGpuModelBuilder(context_, {output}));
+
+  ml_drift::GpuModel model;
+  std::vector<ml_drift::ValueId> input_ids = {
+      tensor_to_handle.at(input1.GetRaw()).id,
+      tensor_to_handle.at(input2.GetRaw()).id};
+  std::vector<ml_drift::ValueId> output_ids = {
+      tensor_to_handle.at(output.GetRaw()).id};
+
+  ASSERT_OK(
+      context_.gpu_model_builder->GetGpuModel(input_ids, output_ids, &model));
+
+  // Scalar constant Mul lowers as a linkable elementwise op and fuses into Add,
+  // without a third (constant) input.
+  ASSERT_EQ(model.nodes.size(), 1);
+  EXPECT_THAT(model.nodes[0].name, HasSubstr("mul"));
+  EXPECT_EQ(model.nodes[0].inputs.size(), 2);
+}
+
+TEST_F(MlDriftConversionTest, PowConstantLhsScalarUsesTwoInputPath) {
+  TensorMLD input({.type = Type::kFP32, .shape = {1, 2, 2, 4}});
+  auto base_buf = OwningCpuBuffer::Copy<Type::kFP32>({2.0f});
+  TensorMLD base(
+      {.type = Type::kFP32, .shape = {1}, .buffer = std::move(base_buf)});
+  TensorMLD output = Pow(base, input);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(auto tensor_to_handle,
+                                  AppendGpuModelBuilder(context_, {output}));
+
+  ml_drift::GpuModel model;
+  std::vector<ml_drift::ValueId> input_ids = {
+      tensor_to_handle.at(input.GetRaw()).id};
+  std::vector<ml_drift::ValueId> output_ids = {
+      tensor_to_handle.at(output.GetRaw()).id};
+
+  ASSERT_OK(
+      context_.gpu_model_builder->GetGpuModel(input_ids, output_ids, &model));
+  ASSERT_EQ(model.nodes.size(), 1);
+  // Two-input path keeps both constant LHS base and runtime RHS inputs.
+  EXPECT_EQ(model.nodes[0].inputs.size(), 2);
+}
+
+// Lowers `output` (computed from the single runtime `input`) and returns the
+// nodes of the resulting model.
+absl::StatusOr<std::vector<ml_drift::GpuNode>> LowerSingleInputModel(
+    MlDriftBuildContext& ctx, const TensorMLD& input, const TensorMLD& output) {
+  LRT_TENSOR_ASSIGN_OR_RETURN(auto tensor_to_handle,
+                              AppendGpuModelBuilder(ctx, {output}));
+  ml_drift::GpuModel model;
+  LRT_TENSOR_RETURN_IF_ERROR(ctx.gpu_model_builder->GetGpuModel(
+      {tensor_to_handle.at(input.GetRaw()).id},
+      {tensor_to_handle.at(output.GetRaw()).id}, &model));
+  return std::move(model.nodes);
+}
+
+TEST_F(MlDriftConversionTest, SubConstantLhsScalarLowersAsSingleInputOp) {
+  TensorMLD input({.type = Type::kFP32, .shape = {1, 2, 2, 4}});
+  TensorMLD scalar({.type = Type::kFP32,
+                    .shape = {1},
+                    .buffer = OwningCpuBuffer::Copy<Type::kFP32>({3.0f})});
+  TensorMLD output = Sub(scalar, input);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      std::vector<ml_drift::GpuNode> nodes,
+      LowerSingleInputModel(context_, input, output));
+  ASSERT_THAT(nodes, SizeIs(1));
+  EXPECT_THAT(nodes[0].inputs, SizeIs(1));
+}
+
+TEST_F(MlDriftConversionTest, MulFp16ConstantScalarLowersAsSingleInputOp) {
+  TensorMLD input({.type = Type::kFP16, .shape = {1, 2, 2, 4}});
+  TensorMLD scalar(
+      {.type = Type::kFP16,
+       .shape = {1},
+       .buffer = OwningCpuBuffer::Copy<Type::kFP16>({fp16_t(0.5f)})});
+  TensorMLD output = Mul(input, scalar);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      std::vector<ml_drift::GpuNode> nodes,
+      LowerSingleInputModel(context_, input, output));
+  ASSERT_THAT(nodes, SizeIs(1));
+  EXPECT_THAT(nodes[0].inputs, SizeIs(1));
+}
+
 TEST_F(MlDriftConversionTest, DivOp) {
   TensorMLD input1({.type = Type::kFP32, .shape = {1, 2, 2, 1}});
   TensorMLD input2({.type = Type::kFP32, .shape = {1, 2, 2, 1}});

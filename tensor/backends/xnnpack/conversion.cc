@@ -65,6 +65,8 @@ struct FingerprintSinkRegistry {
   absl::Mutex mu;
   absl::flat_hash_map<xnn_weights_cache_t, XnnConstantFingerprintSink> sinks
       ABSL_GUARDED_BY(mu);
+  absl::flat_hash_map<xnn_weights_cache_t, XnnAliasAcquireSink>
+      alias_acquire_sinks ABSL_GUARDED_BY(mu);
   absl::flat_hash_map<xnn_weights_cache_t, XnnAliasReleaseSink>
       alias_release_sinks ABSL_GUARDED_BY(mu);
 };
@@ -1199,6 +1201,42 @@ void NotifyXnnWeightsCacheConstantFingerprints(
       sink != nullptr) {
     sink(cache->context, fingerprints);
   }
+}
+
+void RegisterXnnWeightsCacheAliasAcquireSink(xnn_weights_cache_t cache,
+                                             XnnAliasAcquireSink sink) {
+  if (cache == nullptr || sink == nullptr) return;
+  FingerprintSinkRegistry& reg = GetFingerprintSinkRegistry();
+  absl::MutexLock lock(reg.mu);
+  reg.alias_acquire_sinks[cache] = sink;
+}
+
+void UnregisterXnnWeightsCacheAliasAcquireSink(xnn_weights_cache_t cache) {
+  if (cache == nullptr) return;
+  FingerprintSinkRegistry& reg = GetFingerprintSinkRegistry();
+  absl::MutexLock lock(reg.mu);
+  reg.alias_acquire_sinks.erase(cache);
+}
+
+xnn_status NotifyXnnWeightsCacheAcquireAlias(xnn_weights_cache_t cache,
+                                             void* alias, void* original) {
+  if (cache == nullptr) return xnn_status_success;
+  XnnAliasAcquireSink sink = nullptr;
+  {
+    FingerprintSinkRegistry& reg = GetFingerprintSinkRegistry();
+    absl::MutexLock lock(reg.mu);
+    auto it = reg.alias_acquire_sinks.find(cache);
+    if (it != reg.alias_acquire_sinks.end()) {
+      sink = it->second;
+    }
+  }
+  if (sink != nullptr) {
+    return sink(cache->context, alias, original);
+  }
+  if (cache->alias_data != nullptr) {
+    return cache->alias_data(cache->context, alias, original);
+  }
+  return xnn_status_success;
 }
 
 void RegisterXnnWeightsCacheAliasReleaseSink(xnn_weights_cache_t cache,

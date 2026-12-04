@@ -353,11 +353,115 @@ absl::Status CreateUnaryElementwiseOp(MlDriftBuildContext& ctx,
   return CheckGpuOpOk(ctx, operation);
 }
 
+bool SupportsScalarElementwise(ml_drift::OperationType op_type) {
+  switch (op_type) {
+    case ml_drift::OperationType::kAdd:
+    case ml_drift::OperationType::kSub:
+    case ml_drift::OperationType::kMul:
+    case ml_drift::OperationType::kDiv:
+    case ml_drift::OperationType::kMaximum:
+    case ml_drift::OperationType::kMinimum:
+    case ml_drift::OperationType::kPow:
+      return true;
+    default:
+      return false;
+  }
+}
+
+std::optional<float> TryReadConstantFloatScalar(const MlDriftBuildContext& ctx,
+                                                const graph::Tensor& tensor) {
+  if (ctx.graph_tensor_to_handle.contains(tensor)) {
+    return std::nullopt;
+  }
+  absl::StatusOr<const graph::TensorInformation&> info = graph::GetInfo(tensor);
+  if (!info.ok()) return std::nullopt;
+  if (info->buffer == nullptr || info->quantization != nullptr ||
+      (!info->buffer->As<OwningCpuBuffer>().ok() &&
+       !info->buffer->As<SpanCpuBuffer>().ok())) {
+    return std::nullopt;
+  }
+  if (!info->name.empty() && ctx.external_weight_names.contains(info->name)) {
+    return std::nullopt;
+  }
+  if (!absl::c_all_of(info->shape, [](int d) { return d == 1; })) {
+    return std::nullopt;
+  }
+  auto locked = info->buffer->Lock();
+  if (locked.data() == nullptr) {
+    return std::nullopt;
+  }
+  if (info->type == Type::kFP32) {
+    if (locked.size() < sizeof(float)) return std::nullopt;
+    float val = 0.0f;
+    std::memcpy(&val, locked.data(), sizeof(val));
+    return val;
+  }
+  if (info->type == Type::kBF16) {
+    if (locked.size() < sizeof(bf16_t)) return std::nullopt;
+    bf16_t val{};
+    std::memcpy(&val, locked.data(), sizeof(val));
+    return Conversion<Type::kFP32, Type::kBF16>::Call(val);
+  }
+  if (info->type == Type::kFP16) {
+    if (locked.size() < sizeof(fp16_t)) return std::nullopt;
+    fp16_t val{};
+    std::memcpy(&val, locked.data(), sizeof(val));
+    return Conversion<Type::kFP32, Type::kFP16>::Call(val);
+  }
+  return std::nullopt;
+}
+
 absl::Status CreateBinaryElementwiseOp(MlDriftBuildContext& ctx,
                                        const graph::Operation& operation,
                                        ml_drift::OperationType op_type,
                                        absl::string_view op_name) {
   LRT_TENSOR_ASSIGN_OR_RETURN(auto outputs, graph::GetOutputs(operation));
+  LRT_TENSOR_ASSIGN_OR_RETURN(auto out, GetTensorHandle(ctx, outputs[0]));
+  const auto gpu_info = ctx.gpu_model_builder->gpu_info();
+
+  // Lower 1-element constant float operands (e.g. Gemma 4 `layer_scalar`) as
+  // linkable scalar `CreateElementwise` ops rather than non-linkable broadcast
+  // two-input ops, so `LinkNodes` fuses them into the producer kernel.
+  if (SupportsScalarElementwise(op_type) &&
+      (out.tensor_desc.GetDataType() == ml_drift::DataType::kFloat32 ||
+       out.tensor_desc.GetDataType() == ml_drift::DataType::kFloat16)) {
+    const std::optional<float> rhs_scalar =
+        TryReadConstantFloatScalar(ctx, operation.inputs[1]);
+    // `ml_drift::CreateElementwise` ignores `runtime_tensor_is_second` on its
+    // `kPow` fast paths for `2.0f`/`3.0f`/`1.5f`, so keep LHS-scalar `Pow` on
+    // the two-input path.
+    const std::optional<float> lhs_scalar =
+        (rhs_scalar.has_value() || op_type == ml_drift::OperationType::kPow)
+            ? std::nullopt
+            : TryReadConstantFloatScalar(ctx, operation.inputs[0]);
+    if (rhs_scalar.has_value() || lhs_scalar.has_value()) {
+      const bool scalar_is_lhs = lhs_scalar.has_value();
+      const float scalar = scalar_is_lhs ? *lhs_scalar : *rhs_scalar;
+      const graph::Tensor& runtime_tensor =
+          operation.inputs[scalar_is_lhs ? 1 : 0];
+      LRT_TENSOR_ASSIGN_OR_RETURN(auto runtime_handle,
+                                  GetTensorHandle(ctx, runtime_tensor));
+      if (runtime_handle.tensor_desc.GetBHWCShape() ==
+              out.tensor_desc.GetBHWCShape() &&
+          runtime_handle.tensor_desc.GetDataType() ==
+              out.tensor_desc.GetDataType()) {
+        ml_drift::OperationDef op_def = {
+            .src_tensors = {runtime_handle.tensor_desc},
+            .dst_tensors = {out.tensor_desc}};
+        ml_drift::ElementwiseAttributes attr;
+        attr.param = ml_drift::ScalarValue(scalar);
+        attr.runtime_tensor_is_second = scalar_is_lhs;
+        ml_drift::GPUOperation elementwise =
+            ml_drift::CreateElementwise(gpu_info, op_def, op_type, attr);
+        ctx.gpu_model_builder->AddGpuOperation(
+            {runtime_handle.id}, {out.id},
+            std::make_unique<ml_drift::GPUOperation>(std::move(elementwise)),
+            std::string(op_name));
+        return CheckGpuOpOk(ctx, operation);
+      }
+    }
+  }
+
   LRT_TENSOR_ASSIGN_OR_RETURN(auto lhs,
                               GetTensorHandle(ctx, operation.inputs[0]));
   LRT_TENSOR_ASSIGN_OR_RETURN(auto rhs,
@@ -369,8 +473,6 @@ absl::Status CreateBinaryElementwiseOp(MlDriftBuildContext& ctx,
       std::swap(lhs, rhs);
     }
   }
-  LRT_TENSOR_ASSIGN_OR_RETURN(auto out, GetTensorHandle(ctx, outputs[0]));
-  auto gpu_info = ctx.gpu_model_builder->gpu_info();
 
   if (lhs.tensor_desc.GetDataType() != rhs.tensor_desc.GetDataType()) {
     if (lhs.tensor_desc.GetDataType() == ml_drift::DataType::kFloat32 &&
