@@ -23,8 +23,10 @@
 #include "absl/cleanup/cleanup.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/internal/litert_compiler_context.h"
 #include "litert/c/litert_common.h"
+#include "litert/c/litert_model_types.h"
 #include "litert/c/litert_op_code.h"
 #include "litert/c/litert_op_options.h"
 #include "litert/c/options/litert_google_tensor_options.h"
@@ -354,15 +356,11 @@ TEST(TestCallGoogleTensorPlugin, PartitionUnsupportedCompositeOp) {
 
 void AddCompositeOpToSubgraph(LiteRtSubgraphT& subgraph,
                               absl::string_view composite_name,
-                              size_t num_inputs = 3, size_t num_outputs = 1) {
+                              absl::Span<const LiteRtElementType> operand_types,
+                              absl::Span<const LiteRtElementType> result_types,
+                              bool is_quantized = false) {
   LiteRtOpT& composite = subgraph.EmplaceOp();
   composite.SetOpCode(kLiteRtOpCodeShloComposite);
-  for (size_t i = 0; i < num_inputs; ++i) {
-    litert::internal::AttachInput(&subgraph.EmplaceTensor(), composite);
-  }
-  for (size_t i = 0; i < num_outputs; ++i) {
-    litert::internal::AttachOutput(&subgraph.EmplaceTensor(), composite);
-  }
   ::tflite::StableHLOCompositeOptionsT opts;
   opts.name = std::string(composite_name);
   opts.decomposition_subgraph_index = 0;
@@ -370,6 +368,34 @@ void AddCompositeOpToSubgraph(LiteRtSubgraphT& subgraph,
   options.type = tflite::BuiltinOptions2_StableHLOCompositeOptions;
   options.Set(std::move(opts));
   litert::internal::SetTflOptions2(composite, std::move(options));
+
+  for (const LiteRtElementType type : operand_types) {
+    LiteRtTensorT& input_tensor = subgraph.EmplaceTensor();
+    input_tensor.SetType(MakeRankedTensorType(type, {1, 4}));
+    if (is_quantized) {
+      input_tensor.SetQarams(MakePerTensorQuantization(0.05f, 128));
+    }
+    litert::internal::AttachInput(&input_tensor, composite);
+  }
+  for (const LiteRtElementType type : result_types) {
+    LiteRtTensorT& output_tensor = subgraph.EmplaceTensor();
+    output_tensor.SetType(MakeRankedTensorType(type, {1, 4}));
+    if (is_quantized) {
+      output_tensor.SetQarams(MakePerTensorQuantization(0.05f, 128));
+    }
+    litert::internal::AttachOutput(&output_tensor, composite);
+  }
+}
+
+void AddCompositeOpToSubgraph(LiteRtSubgraphT& subgraph,
+                              absl::string_view composite_name,
+                              size_t num_inputs, size_t num_outputs = 1) {
+  const std::vector<LiteRtElementType> operand_types(num_inputs,
+                                                     kLiteRtElementTypeFloat32);
+  const std::vector<LiteRtElementType> result_types(num_outputs,
+                                                    kLiteRtElementTypeFloat32);
+  AddCompositeOpToSubgraph(subgraph, composite_name, operand_types,
+                           result_types);
 }
 
 void AddTflOpToSubgraph(LiteRtSubgraphT& subgraph, LiteRtOpCode op_code) {
@@ -383,8 +409,8 @@ TEST(TestCallGoogleTensorPlugin, PartitionMultipleSupportedCompositeOps) {
   auto& plugin = *plugin_or;
   LiteRtModelT model;
   LiteRtSubgraphT& subgraph = model.EmplaceSubgraph();
-  AddCompositeOpToSubgraph(subgraph, "odml.rms_norm");
-  AddCompositeOpToSubgraph(subgraph, "odml.group_norm");
+  AddCompositeOpToSubgraph(subgraph, "odml.rms_norm", /*num_inputs=*/2);
+  AddCompositeOpToSubgraph(subgraph, "odml.group_norm", /*num_inputs=*/3);
 
   LiteRtOpListT selected_op_list;
   LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition(
@@ -413,9 +439,9 @@ TEST(TestCallGoogleTensorPlugin, PartitionMixedMultipleCompositeOps) {
   auto& plugin = *plugin_or;
   LiteRtModelT model;
   LiteRtSubgraphT& subgraph = model.EmplaceSubgraph();
-  AddCompositeOpToSubgraph(subgraph, "odml.rms_norm");
-  AddCompositeOpToSubgraph(subgraph, "odml.softmax");
-  AddCompositeOpToSubgraph(subgraph, "odml.group_norm");
+  AddCompositeOpToSubgraph(subgraph, "odml.rms_norm", /*num_inputs=*/2);
+  AddCompositeOpToSubgraph(subgraph, "odml.softmax", /*num_inputs=*/2);
+  AddCompositeOpToSubgraph(subgraph, "odml.group_norm", /*num_inputs=*/3);
 
   LiteRtOpListT selected_op_list;
   LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition(
@@ -457,9 +483,9 @@ TEST(TestCallGoogleTensorPlugin, PartitionCompositeOpsWithInputValidation) {
 
   LiteRtModelT model;
   LiteRtSubgraphT& subgraph = model.EmplaceSubgraph();
-  AddCompositeOpToSubgraph(subgraph, "odml.rms_norm");
-  AddCompositeOpToSubgraph(subgraph, "odml.softmax");
-  AddCompositeOpToSubgraph(subgraph, "odml.group_norm");
+  AddCompositeOpToSubgraph(subgraph, "odml.rms_norm", /*num_inputs=*/2);
+  AddCompositeOpToSubgraph(subgraph, "odml.softmax", /*num_inputs=*/2);
+  AddCompositeOpToSubgraph(subgraph, "odml.group_norm", /*num_inputs=*/3);
   // A plain TFL op is added to observe that non-composite ops still go through
   // op support checks while composite validation is enabled.
   AddTflOpToSubgraph(subgraph, kLiteRtOpCodeTflAdd);
@@ -522,6 +548,61 @@ TEST(TestCallGoogleTensorPlugin, PartitionRejectsTwoOperandGroupNormComposite) {
   }
 }
 
+TEST(TestCallGoogleTensorPlugin, PartitionCompositeOpsWithDataTypeValidation) {
+  LITERT_ASSERT_OK_AND_ASSIGN(Environment env, Environment::Create({}));
+  LITERT_ASSERT_OK_AND_ASSIGN(Options options, Options::Create());
+  LITERT_ASSERT_OK_AND_ASSIGN(GoogleTensorOptions & google_tensor_options,
+                              options.GetOptions<GoogleTensorOptions>());
+  google_tensor_options.SetExperimentalEnableInputValidator(true);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      internal::LiteRtOptionsPtr litert_opts,
+      internal::LiteRtOptionsPtrBuilder::Build(options, env.GetHolder()));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      StaticallyLinkedPlugin plugin,
+      StaticallyLinkedPlugin::Create(LrtGetCompilerContext(), /*env=*/nullptr,
+                                     litert_opts.get()));
+
+  LiteRtModelT model;
+  LiteRtSubgraphT& subgraph = model.EmplaceSubgraph();
+  // Op 0: `odml.rms_norm` with supported types [f32, f32] -> [f32]
+  AddCompositeOpToSubgraph(
+      subgraph, "odml.rms_norm",
+      {kLiteRtElementTypeFloat32, kLiteRtElementTypeFloat32},
+      {kLiteRtElementTypeFloat32});
+  // Op 1: `odml.group_norm` with supported types [f32, f32, f32] -> [f32]
+  AddCompositeOpToSubgraph(
+      subgraph, "odml.group_norm",
+      {kLiteRtElementTypeFloat32, kLiteRtElementTypeFloat32,
+       kLiteRtElementTypeFloat32},
+      {kLiteRtElementTypeFloat32});
+  // Op 2: `odml.group_norm` with unsupported types [i32, f32, f32] -> [i32]
+  AddCompositeOpToSubgraph(subgraph, "odml.group_norm",
+                           {kLiteRtElementTypeInt32, kLiteRtElementTypeFloat32,
+                            kLiteRtElementTypeFloat32},
+                           {kLiteRtElementTypeInt32});
+  // Op 3: `odml.rms_norm` with unquantized UInt8 (`ui8`) -> unsupported
+  AddCompositeOpToSubgraph(subgraph, "odml.rms_norm",
+                           {kLiteRtElementTypeUInt8, kLiteRtElementTypeUInt8},
+                           {kLiteRtElementTypeUInt8}, /*is_quantized=*/false);
+  // Op 4: `odml.rms_norm` with quantized UInt8 (`qui8`) -> supported
+  AddCompositeOpToSubgraph(subgraph, "odml.rms_norm",
+                           {kLiteRtElementTypeUInt8, kLiteRtElementTypeUInt8},
+                           {kLiteRtElementTypeUInt8}, /*is_quantized=*/true);
+
+  LiteRtOpListT selected_op_list;
+  LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition(
+      plugin.Get(), /*soc_model=*/"Tensor_G5", &subgraph, &selected_op_list));
+  const std::vector<LiteRtOpWithPartitionIndex> selected_ops =
+      selected_op_list.Values();
+
+  // Ops 0, 1, and 4 have supported data type combinations.
+  ASSERT_EQ(selected_ops.size(), 3);
+  EXPECT_EQ(selected_ops[0].first, subgraph.Ops()[0]);
+  EXPECT_EQ(selected_ops[1].first, subgraph.Ops()[1]);
+  EXPECT_EQ(selected_ops[2].first, subgraph.Ops()[4]);
+}
 // `simple_reducemax_op.tflite` holds a single f32 `tfl.reduce_max`. That op is
 // absent from the static `kUnSupportedOps` list, but the input validator
 // rejects f32 reductions when float truncation is disabled. It therefore only
@@ -646,9 +727,9 @@ TEST(TestCallGoogleTensorPlugin, LogsStaticPartitioningDiagnostics) {
   // Op 0: supported TFL op
   AddTflOpToSubgraph(subgraph, kLiteRtOpCodeTflAdd);
   // Op 1: supported composite op
-  AddCompositeOpToSubgraph(subgraph, "odml.rms_norm");
+  AddCompositeOpToSubgraph(subgraph, "odml.rms_norm", /*num_inputs=*/2);
   // Op 2: unsupported composite op
-  AddCompositeOpToSubgraph(subgraph, "odml.softmax");
+  AddCompositeOpToSubgraph(subgraph, "odml.softmax", /*num_inputs=*/2);
   // Op 3: unsupported TFL op (in kUnSupportedOps)
   AddTflOpToSubgraph(subgraph, kLiteRtOpCodeTflFakeQuant);
   // Op 4: supported TFL op excluded by user-provided op_filters_proto
