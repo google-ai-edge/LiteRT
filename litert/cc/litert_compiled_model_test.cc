@@ -86,12 +86,15 @@
 // #endif
 // copybara:uncomment_end(google internal)
 
+#if !TEST_LITERT_IN_PLAY_SERVICES
 using ::testing::AllOf;
-using ::testing::Contains;
+#endif
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::FloatNear;
+#if !TEST_LITERT_IN_PLAY_SERVICES
 using ::testing::HasSubstr;
+#endif
 using ::testing::Pointwise;
 using ::testing::SizeIs;
 using ::testing::litert::IsError;
@@ -124,7 +127,7 @@ constexpr bool kSupportsErrorReporterApi = true;
 //   interpreter.primary_subgraph().GetMemoryAllocInfo(&alloc_info);
 //   return alloc_info;
 // }
-// #endif
+// #endif  // !TEST_LITERT_IN_PLAY_SERVICES
 // copybara:uncomment_end
 
 // A test fixture that creates a default LiteRT Environment.  This is the
@@ -154,6 +157,14 @@ class CompiledModelWithDefaultEnvironmentTest : public ::testing::Test {
 // clang-format on
 
 TEST(CompiledModelTest, NpuSignatureSelectionPrunesMetadataOnCacheHit) {
+#if TEST_LITERT_IN_PLAY_SERVICES
+  // Disabled for LiteRT in Play services because tests that load plugins
+  // are not working with `android_cc_test`; the `.so` file listed in the
+  // `data` dependencies gets built for the wrong architecture.
+  // TODO(b/578420373): re-enable this for LiteRT in Play services once that
+  // issue is fixed.
+  GTEST_SKIP() << "Plugin tests not yet supported for LiteRT in Play services";
+#endif
   const std::string cache_dir =
       ::testing::TempDir() + "/signature_selection_cache";
   LITERT_ASSERT_OK(internal::MkDir(cache_dir));
@@ -265,7 +276,7 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest,
                 interp->input_tensor(0),
                 LiteRtTensorBufferRequirementsPtr(raw_requirements)),
             kLiteRtStatusOk);
-#endif
+#endif  // !TEST_LITERT_IN_PLAY_SERVICES
   LITERT_ASSERT_OK_AND_ASSIGN(auto inputs, compiled.CreateInputBuffers());
   LITERT_ASSERT_OK_AND_ASSIGN(auto outputs, compiled.CreateOutputBuffers());
   LITERT_ASSERT_OK(
@@ -276,7 +287,7 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest,
 #if !TEST_LITERT_IN_PLAY_SERVICES
   EXPECT_NE(interp->input_tensor(0)->data.raw, nullptr);
   EXPECT_NE(interp->input_tensor(0)->allocation_type, kTfLiteNonCpu);
-#endif
+#endif  // !TEST_LITERT_IN_PLAY_SERVICES
   LITERT_ASSERT_OK_AND_ASSIGN(auto locked,
                               TensorBufferScopedLock::Create<const float>(
                                   outputs[0], TensorBuffer::LockMode::kRead));
@@ -441,9 +452,24 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest,
   LITERT_ASSERT_OK(LiteRtUseStandardLogger());
 
   EXPECT_THAT(compiled_model, IsError(kLiteRtStatusErrorCompilation));
-  EXPECT_THAT(
-      logs, Contains(AllOf(HasSubstr("Failed to create compiled model: "),
-                           HasSubstr("Add kLiteRtHwAcceleratorCpu"))));
+// copybara:uncomment_begin(google internal)
+// #if !TEST_LITERT_IN_PLAY_SERVICES
+  // copybara:uncomment_end
+  // This assertion is disabled for LiteRT in Play services, because
+  // overriding the default logger with LiteRtUseSinkLogger currently doesn't
+  // work with LiteRT in Play services.  The runtime logs the correct message,
+  // but uses the default logger rather than the sink logger, because it has
+  // its own copy of the LiteRtGetDefaultLogger function from
+  // third_party/odml/litert/litert/c/internal/litert_logging.cc.
+  // TODO(b/578420373): consider exposing logger test hook functionality via
+  // methods in litert::RuntimeProxy, so that these test hooks work correctly
+  // with LiteRT in Play services.
+  EXPECT_THAT(logs, ::testing::Contains(
+                        AllOf(HasSubstr("Failed to create compiled model: "),
+                              HasSubstr("Add kLiteRtHwAcceleratorCpu"))));
+// copybara:uncomment_begin(google internal)
+// #endif  // !TEST_LITERT_IN_PLAY_SERVICES
+  // copybara:uncomment_end
 }
 
 TEST_F(CompiledModelWithDefaultEnvironmentTest,
@@ -2029,6 +2055,14 @@ TEST_F(CompiledModelWithDefaultEnvironmentTest, CreateWithConstEnvironment) {
 }
 
 TEST(CompiledModelTest, InvalidInputShapesFailCreateEvenWithCpuFallback) {
+#if TEST_LITERT_IN_PLAY_SERVICES
+  // Disabled for LiteRT in Play services because tests that load plugins
+  // are not working with `android_cc_test`; the `.so` file listed in the
+  // `data` dependencies gets built for the wrong architecture.
+  // TODO(b/578420373): re-enable this for LiteRT in Play services once that
+  // issue is fixed.
+  GTEST_SKIP() << "Plugin tests not yet supported for LiteRT in Play services";
+#endif
   const std::string plugin_dir = testing::GetLiteRtPath("vendors/examples/");
   const std::array environment_options = {
       EnvironmentOptions::Option{
