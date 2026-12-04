@@ -96,6 +96,25 @@ cc_test(
 )
 
 cc_test(
+    name = "cast_test",
+    srcs = ["cast_test.cc"],
+    copts = tflite_copts(),
+    deps = [
+        ":ynnpack_delegate",
+        "//tflite:framework",
+        "//tflite:version",
+        "//tflite/converter/schema:schema_conversion_utils",
+        "//tflite/core:framework",
+        "//tflite/core/c:common",
+        "//tflite/core/kernels:builtin_ops",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+        "@eigen_archive//:eigen3",
+        "@flatbuffers//:runtime_cc",
+    ],
+)
+
+cc_test(
     name = "moe_test",
     srcs = ["moe_test.cc"],
     copts = tflite_copts(),
