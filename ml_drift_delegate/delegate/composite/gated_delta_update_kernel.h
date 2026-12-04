@@ -76,6 +76,11 @@ absl::StatusOr<std::unique_ptr<::ml_drift::GPUOperation>>
 CreateGatedDeltaNetPrep(const ::ml_drift::OperationDef& definition,
                         const GatedDeltaNetAttributes& attr);
 
+// Override the automatic choice between the two subgroup prefill kernels.
+// An explicit choice requires wave ops; kPacked also requires its native shape,
+// precision and subgroup width.
+enum class GdnPrefillWaveKernel { kAuto, kGeneric, kPacked };
+
 // Recurrence for any number of tokens T, with the subgroup shader if
 // `use_wave_ops`, otherwise with 64-thread workgroup-memory reductions.
 //   Sources: conv_out [1, T, ...], qk_norm [1, T, 2 * H_k * D_k] (float32),
@@ -83,10 +88,11 @@ CreateGatedDeltaNetPrep(const ::ml_drift::OperationDef& definition,
 //   Destinations: un-normalized output [1, T, H_v * D_v] (float32),
 //                 recurrent_state (float32, read and updated in place).
 absl::StatusOr<std::unique_ptr<::ml_drift::GPUOperation>>
-CreateGatedDeltaNetRecurrence(const ::ml_drift::OperationDef& definition,
-                              const GatedDeltaNetAttributes& attr,
-                              const ::ml_drift::GpuInfo& gpu_info,
-                              bool use_wave_ops);
+CreateGatedDeltaNetRecurrence(
+    const ::ml_drift::OperationDef& definition,
+    const GatedDeltaNetAttributes& attr, const ::ml_drift::GpuInfo& gpu_info,
+    bool use_wave_ops,
+    GdnPrefillWaveKernel wave_kernel = GdnPrefillWaveKernel::kAuto);
 
 // Gated RMSNorm x SiLU(z) of the recurrence output.
 //   Sources: un-normalized output [1, T, H_v * D_v] (float32), zba,
