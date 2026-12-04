@@ -349,7 +349,8 @@ absl::Status PreCheckReadQuantizedValueByTensorIdx(const TfLiteContext* context,
         tensor_idx));
   }
   if (tflite_tensor->quantization.type != kTfLiteAffineQuantization &&
-      tflite_tensor->quantization.type != kTfLiteBlockwiseQuantization) {
+      tflite_tensor->quantization.type != kTfLiteBlockwiseQuantization &&
+      tflite_tensor->quantization.type != kTfLiteBlockwiseQuantizationV2) {
     return absl::InvalidArgumentError(absl::StrCat(
         "PreCheckReadQuantizedValueByTensorIdx: Tensor is not quantized: ",
         tensor_idx));

@@ -369,11 +369,14 @@ cc_library(
     hdrs = ["support_embedding_lookup.h"],
     deps = [
         ":support_aux",
+        "//ml_drift_delegate/tflite:model_builder_helper",
         "//tflite/c:common",
         "//tflite/core/c:private_common",
         "//tflite/kernels:kernel_util",
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
     ],
 )

@@ -84,7 +84,8 @@ INSTANTIATE_TEST_SUITE_P(
         {2},
         {3},
         {4},
-        {5},  // max
+        {5},
+        {6},  // max
     }),
     [](const TestParamInfo<SupportedVersionTest::ParamType>& info) {
       return absl::StrCat("V_", info.param.version);
@@ -113,7 +114,7 @@ INSTANTIATE_TEST_SUITE_P(
     embLookupOps, UnsupportedVersionTest,
     ValuesIn<VersionTestCase>({
         {0},  // min-1
-        {6},  // max+1
+        {7},  // max+1
     }),
     [](const TestParamInfo<UnsupportedVersionTest::ParamType>& info) {
       return absl::StrCat("V_", info.param.version);
@@ -399,6 +400,101 @@ TEST_F(DimsTest, SupportsBlockwiseQuantized2DWeights) {
   ASSERT_THAT(context, NotNull());
   context->tensors[b].quantization.type = kTfLiteBlockwiseQuantization;
   EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), ElementsAre(0));
+}
+
+TEST_F(DimsTest, SupportsBlockwiseV2Quantized2DWeights) {
+  StubContextBuilder context_builder;
+  const int a = context_builder.AddTensor(kTfLiteInt32, {1, 1});
+  const int b = context_builder.AddConstTensor(kTfLiteInt2, {2, 4});
+  const int scale_id = context_builder.AddConstTensor(kTfLiteFloat32, {2, 1});
+  const int zp_id = context_builder.AddConstTensor(kTfLiteFloat32, {2, 1});
+  const int c = context_builder.AddTensor(kDefaultDtype, {1, 1, 4});
+  context_builder.SetOp(kTfLiteBuiltinEmbeddingLookup, /*version=*/6,
+                        /*params=*/nullptr,
+                        /*inputs=*/{a, b}, /*outputs=*/{c});
+  TfLiteContext* context = context_builder.Build();
+  ASSERT_THAT(context, NotNull());
+
+  float scales[2] = {0.5f, 1.0f};
+  float zps[2] = {-0.5f, -0.5f};
+  context->tensors[scale_id].data.f = scales;
+  context->tensors[scale_id].bytes = sizeof(scales);
+  context->tensors[zp_id].data.f = zps;
+  context->tensors[zp_id].bytes = sizeof(zps);
+
+  TfLiteIntArray* block_shape = TfLiteIntArrayCreate(2);
+  block_shape->data[0] = 1;
+  block_shape->data[1] = 4;
+  TfLiteBlockwiseQuantizationV2 q = {
+      .scale = scale_id, .zero_point = zp_id, .block_shape = block_shape};
+  context->tensors[b].quantization.type = kTfLiteBlockwiseQuantizationV2;
+  context->tensors[b].quantization.params = &q;
+
+  EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), ElementsAre(0));
+  context->tensors[b].quantization.params = nullptr;
+  TfLiteIntArrayFree(block_shape);
+}
+
+TEST_F(DimsTest, RejectsBlockwiseV2Quantized3DWeights) {
+  StubContextBuilder context_builder;
+  const int a = context_builder.AddTensor(kTfLiteInt32, {1, 1});
+  const int b = context_builder.AddConstTensor(kTfLiteInt2, {1, 2, 4});
+  const int scale_id =
+      context_builder.AddConstTensor(kTfLiteFloat32, {1, 2, 1});
+  const int c = context_builder.AddTensor(kDefaultDtype, {1, 1, 4});
+  context_builder.SetOp(kTfLiteBuiltinEmbeddingLookup, /*version=*/6,
+                        /*params=*/nullptr,
+                        /*inputs=*/{a, b}, /*outputs=*/{c});
+  TfLiteContext* context = context_builder.Build();
+  ASSERT_THAT(context, NotNull());
+
+  float scales[2] = {0.5f, 1.0f};
+  context->tensors[scale_id].data.f = scales;
+  context->tensors[scale_id].bytes = sizeof(scales);
+
+  TfLiteIntArray* block_shape = TfLiteIntArrayCreate(3);
+  block_shape->data[0] = 1;
+  block_shape->data[1] = 1;
+  block_shape->data[2] = 4;
+  TfLiteBlockwiseQuantizationV2 q = {.scale = scale_id,
+                                     .zero_point = kTfLiteOptionalTensor,
+                                     .block_shape = block_shape};
+  context->tensors[b].quantization.type = kTfLiteBlockwiseQuantizationV2;
+  context->tensors[b].quantization.params = &q;
+
+  EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+  context->tensors[b].quantization.params = nullptr;
+  TfLiteIntArrayFree(block_shape);
+}
+
+TEST_F(DimsTest, RejectsBlockwiseV2QuantizedUnevenBlocks) {
+  StubContextBuilder context_builder;
+  const int a = context_builder.AddTensor(kTfLiteInt32, {1, 1});
+  const int b = context_builder.AddConstTensor(kTfLiteInt2, {2, 5});
+  const int scale_id = context_builder.AddConstTensor(kTfLiteFloat32, {2, 2});
+  const int c = context_builder.AddTensor(kDefaultDtype, {1, 1, 5});
+  context_builder.SetOp(kTfLiteBuiltinEmbeddingLookup, /*version=*/6,
+                        /*params=*/nullptr,
+                        /*inputs=*/{a, b}, /*outputs=*/{c});
+  TfLiteContext* context = context_builder.Build();
+  ASSERT_THAT(context, NotNull());
+
+  float scales[4] = {0.5f, 0.5f, 1.0f, 1.0f};
+  context->tensors[scale_id].data.f = scales;
+  context->tensors[scale_id].bytes = sizeof(scales);
+
+  TfLiteIntArray* block_shape = TfLiteIntArrayCreate(2);
+  block_shape->data[0] = 1;
+  block_shape->data[1] = 4;
+  TfLiteBlockwiseQuantizationV2 q = {.scale = scale_id,
+                                     .zero_point = kTfLiteOptionalTensor,
+                                     .block_shape = block_shape};
+  context->tensors[b].quantization.type = kTfLiteBlockwiseQuantizationV2;
+  context->tensors[b].quantization.params = &q;
+
+  EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+  context->tensors[b].quantization.params = nullptr;
+  TfLiteIntArrayFree(block_shape);
 }
 
 TEST_F(DimsTest, RejectsQuantized3DWeights) {
