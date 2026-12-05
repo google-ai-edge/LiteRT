@@ -526,6 +526,12 @@ class CompiledMlDriftModelRunner {
     absl::AnyInvocable<bool(const std::string& name,
                             const ml_drift::TensorDescriptor& desc)>
         on_pack;
+    // Move-capable variant of `on_pack`: when set, called instead of `on_pack`
+    // so an async cache writer can move `desc` out without copying its payload.
+    // Must leave `desc` intact if it returns false.
+    absl::AnyInvocable<bool(const std::string& name,
+                            ml_drift::TensorDescriptor& desc)>
+        on_pack_move;
   };
 
   // Host wall time of the compilation phases of `Prepare()` and
@@ -1448,16 +1454,25 @@ class CompiledMlDriftModelRunner {
     return true;
   }
 
+  bool HasOnPack() const {
+    return shared_weights_ != nullptr &&
+           (shared_weights_->on_pack_move || shared_weights_->on_pack);
+  }
+
   // Inserts `desc` into `shared_weight_descriptors` under `name`, letting
-  // `shared_weights_->on_pack` persist and drop its heap bytes immediately
-  // when streaming to a weight cache. Returns a dataless copy for the model
-  // builder.
+  // `shared_weights_->on_pack_move` / `on_pack` persist and drop its heap bytes
+  // immediately when streaming to a weight cache. Returns a dataless copy for
+  // the model builder.
   ml_drift::TensorDescriptor StoreSharedWeightDescriptor(
       const std::string& name, ml_drift::TensorDescriptor desc) {
     ml_drift::TensorDescriptor dataless = CopyDescriptorWithoutData(desc);
-    if (shared_weights_ != nullptr && shared_weights_->on_pack &&
-        !desc.GetData().empty() && shared_weights_->on_pack(name, desc)) {
-      desc = CopyDescriptorWithoutData(desc);
+    if (HasOnPack() && !desc.GetData().empty()) {
+      const bool persisted = shared_weights_->on_pack_move
+                                 ? shared_weights_->on_pack_move(name, desc)
+                                 : shared_weights_->on_pack(name, desc);
+      if (persisted) {
+        desc = CopyDescriptorWithoutData(dataless);
+      }
     }
     conversion_ctx_.shared_weight_descriptors->emplace(name, std::move(desc));
     return dataless;
@@ -1805,7 +1820,7 @@ class CompiledMlDriftModelRunner {
       const std::string& weight_name, ml_drift::TensorDescriptor packed_desc,
       ml_drift::GpuModelBuilder::TensorHandle* out_handle) {
     if (shared_weights_ != nullptr && !weight_name.empty()) {
-      if (shared_weights_->on_pack) {
+      if (HasOnPack()) {
         ml_drift::TensorDescriptor dataless =
             StoreSharedWeightDescriptor(weight_name, std::move(packed_desc));
         if (out_handle != nullptr) {
@@ -1941,8 +1956,7 @@ class CompiledMlDriftModelRunner {
         max_threads = static_cast<size_t>(std::max(1, parsed));
       }
     }
-    const bool streaming =
-        shared_weights_ != nullptr && shared_weights_->on_pack;
+    const bool streaming = HasOnPack();
     const size_t batch_cap = streaming ? 32 : jobs.size();
     const absl::Time scale_start = absl::Now();
     size_t scale_bytes = 0;
@@ -2028,7 +2042,7 @@ class CompiledMlDriftModelRunner {
       }
     }
     absl::node_hash_map<graph::Tensor, PreparedInt4Weights> prepared_int4;
-    if (shared_weights_ != nullptr && shared_weights_->on_pack) {
+    if (HasOnPack()) {
       LRT_TENSOR_RETURN_IF_ERROR(StreamPrepareInt4Weights(execution_plan));
     } else {
       const absl::Time int4_start = absl::Now();
