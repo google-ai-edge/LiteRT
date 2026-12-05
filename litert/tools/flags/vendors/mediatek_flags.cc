@@ -103,6 +103,11 @@ bool AbslParseFlag(absl::string_view text,
     return true;
   }
 
+  if (text == "version10") {
+    *options = MediatekOptions::NeronSDKVersion::kVersion10;
+    return true;
+  }
+
   *error = "Unknown sdk version type";
   return false;
 }
@@ -115,6 +120,8 @@ std::string AbslUnparseFlag(MediatekOptions::NeronSDKVersion options) {
       return "version8";
     case MediatekOptions::NeronSDKVersion::kVersion9:
       return "version9";
+    case MediatekOptions::NeronSDKVersion::kVersion10:
+      return "version10";
   }
 }
 
