@@ -37,6 +37,7 @@ limitations under the License.
 #include "ml_drift/common/task/weights_layout.h"  // from @ml_drift
 #include "ml_drift/common/tensor.h"  // from @ml_drift
 #include "ml_drift/common/util.h"  // from @ml_drift
+#include "tensor/backends/ml_drift/ml_drift_helpers.h"
 #include "tensor/runners/ml_drift/compiled_ml_drift_model_runner.h"
 #include "tensor/runners/ml_drift/ml_drift_dummy_weight_creator.h"
 #include "tensor/utils/matchers.h"
@@ -44,6 +45,7 @@ limitations under the License.
 namespace litert::tensor::ml_drift_runner_internal {
 namespace {
 
+using ::absl_testing::StatusIs;
 using ::testing::ElementsAreArray;
 
 struct Int4Case {
@@ -141,7 +143,7 @@ TEST(RearrangeInt4WeightsTest, RejectsAShortBuffer) {
       RearrangeInt4Weights(packed, ohwi, desc,
                            ml_drift::GetTotalElementsCountForLayout(desc, ohwi),
                            /*want_sum_i=*/false),
-      ::absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+      StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 // GPU weight conversion (`SetConvertWeightsOnGpu`) writes ML Drift's canonical
@@ -456,6 +458,177 @@ TEST(BuildBlockwiseScaleOrZpDescriptorTest, MatchesReferenceOnMetalAndOpenCl) {
       }
     }
   }
+}
+
+std::vector<uint8_t> PackedInt2(int num_elements) {
+  std::vector<uint8_t> packed((num_elements + 3) / 4, 0);
+  for (int k = 0; k < num_elements; ++k) {
+    const int value = (k * 3 + 1) % 4 - 2;  // -2..1
+    const uint8_t crumb = static_cast<uint8_t>(value) & 0x03u;
+    packed[k / 4] |= static_cast<uint8_t>(crumb << ((k % 4) * 2));
+  }
+  return packed;
+}
+
+std::vector<int8_t> UnpackInt2ForReference(absl::Span<const uint8_t> packed,
+                                           int num_elements) {
+  std::vector<int8_t> unpacked(num_elements + 64, 0);
+  ml_drift::UnpackDenseInt2IntoInt8(
+      reinterpret_cast<const int8_t*>(packed.data()), num_elements,
+      unpacked.data());
+  return unpacked;
+}
+
+TEST(RearrangeInt4WeightsTest, ParallelDirectMatchesLegacyAndSingleThread) {
+  struct ParallelInt4Case {
+    int o;
+    int i;
+    int group_size;
+    ml_drift::WeightsLayout layout;
+  };
+  const std::vector<ParallelInt4Case> cases = {
+      {1024, 1024, 256, ml_drift::WeightsLayout::kOSpatialIOGroupI4O4},
+      {1036, 516, 259, ml_drift::WeightsLayout::kOSpatialIOGroupI4O4},
+      {1024, 1024, 32, ml_drift::WeightsLayout::kOSpatialIOGroupI4O4},
+      {1024, 1024, 256,
+       ml_drift::WeightsLayout::k2DYIsSpatialIOAndXIsOGroupI4O4},
+      {1036, 516, 259,
+       ml_drift::WeightsLayout::k2DYIsSpatialIOAndXIsOGroupI4O4},
+      {1036, 516, 32, ml_drift::WeightsLayout::k2DYIsSpatialIOAndXIsOGroupI4O4},
+  };
+  for (const ParallelInt4Case& c : cases) {
+    const ml_drift::OHWI ohwi(c.o, 1, 1, c.i);
+    ml_drift::WeightsDescription desc;
+    desc.type = ml_drift::DataType::kUint4;
+    desc.layout = c.layout;
+    desc.output_group_size = c.group_size;
+    const int elements_count =
+        ml_drift::GetTotalElementsCountForLayout(desc, ohwi);
+    const std::vector<int8_t> packed = PackedInt4(c.o * c.i);
+
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+        const RearrangedInt4Weights parallel,
+        RearrangeInt4Weights(packed, ohwi, desc, elements_count,
+                             /*want_sum_i=*/true, /*max_threads=*/8));
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+        const RearrangedInt4Weights single_thread,
+        RearrangeInt4Weights(packed, ohwi, desc, elements_count,
+                             /*want_sum_i=*/true, /*max_threads=*/1));
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+        const RearrangedInt4Weights no_sum,
+        RearrangeInt4Weights(packed, ohwi, desc, elements_count,
+                             /*want_sum_i=*/false, /*max_threads=*/8));
+
+    ml_drift::Tensor<ml_drift::OHWI, ml_drift::DataType::kInt8> unpacked;
+    unpacked.shape = ohwi;
+    unpacked.data.assign(c.o * c.i + 64, 0);
+    ml_drift::UnpackDenseInt4IntoInt8(packed.data(), c.o * c.i,
+                                      unpacked.data.data());
+    std::vector<uint8_t> expected(
+        (static_cast<size_t>(elements_count) * 4 + 7) / 8);
+    ml_drift::RearrangeWeightsInt8AsUint4(unpacked, desc,
+                                          absl::MakeSpan(expected), 8, 8u);
+
+    EXPECT_THAT(parallel.data, ElementsAreArray(expected))
+        << "o=" << c.o << " i=" << c.i << " group=" << c.group_size;
+    EXPECT_THAT(single_thread.data, ElementsAreArray(expected));
+    EXPECT_THAT(no_sum.data, ElementsAreArray(expected));
+    ASSERT_TRUE(parallel.sum_i.has_value());
+    ASSERT_TRUE(single_thread.sum_i.has_value());
+    EXPECT_FALSE(no_sum.sum_i.has_value());
+    const std::vector<int32_t> expected_sum = ComputeWeightsSumI(
+        ohwi, absl::MakeConstSpan(unpacked.data).first(c.o * c.i));
+    EXPECT_THAT(*parallel.sum_i, ElementsAreArray(expected_sum));
+    EXPECT_THAT(*single_thread.sum_i, ElementsAreArray(expected_sum));
+  }
+}
+
+TEST(RearrangeInt2WeightsTest, MatchesLegacyUnpackAcrossShapesAndParallelism) {
+  struct Int2Case {
+    int o;
+    int i;
+    int group_size;
+    ml_drift::WeightsLayout layout;
+  };
+  const std::vector<Int2Case> cases = {
+      {6, 7, 2, ml_drift::WeightsLayout::kOSpatialIOGroupI4O4},
+      {5, 9, 2, ml_drift::WeightsLayout::kOSpatialIOGroupI4O4},
+      {8, 32, 2, ml_drift::WeightsLayout::kOSpatialIOGroupI4O4},
+      {84, 160, 1, ml_drift::WeightsLayout::kOSpatialIOGroupI4O4},
+      {84, 160, 4, ml_drift::WeightsLayout::kOSpatialIOGroupI4O4},
+      {84, 160, 8, ml_drift::WeightsLayout::kOSpatialIOGroupI4O4},
+      {6, 7, 2, ml_drift::WeightsLayout::k2DYIsSpatialIOAndXIsOGroupI4O4},
+      {5, 9, 2, ml_drift::WeightsLayout::k2DYIsSpatialIOAndXIsOGroupI4O4},
+      {84, 160, 4, ml_drift::WeightsLayout::k2DYIsSpatialIOAndXIsOGroupI4O4},
+      // Large parallel shapes (>= 512K elements) across aligned,
+      // non-tile-multiple, odd, and multi-group variants.
+      {1024, 1024, 256, ml_drift::WeightsLayout::kOSpatialIOGroupI4O4},
+      {1036, 516, 259, ml_drift::WeightsLayout::kOSpatialIOGroupI4O4},
+      {1027, 517, 257, ml_drift::WeightsLayout::kOSpatialIOGroupI4O4},
+      {1024, 1024, 32, ml_drift::WeightsLayout::kOSpatialIOGroupI4O4},
+      {1024, 1024, 256,
+       ml_drift::WeightsLayout::k2DYIsSpatialIOAndXIsOGroupI4O4},
+      {1027, 517, 32, ml_drift::WeightsLayout::k2DYIsSpatialIOAndXIsOGroupI4O4},
+      // Non-I4O4 layout exercising the RearrangeInt2Weights fallback path.
+      {8, 32, 2, ml_drift::WeightsLayout::k2DX4I4YIsSpatialIAndXIsOOGroupO4},
+  };
+  for (const Int2Case& c : cases) {
+    const ml_drift::OHWI ohwi(c.o, 1, 1, c.i);
+    ml_drift::WeightsDescription desc;
+    desc.type = ml_drift::DataType::kUint2;
+    desc.layout = c.layout;
+    desc.output_group_size = c.group_size;
+    const int elements_count =
+        ml_drift::GetTotalElementsCountForLayout(desc, ohwi);
+    const std::vector<uint8_t> packed = PackedInt2(c.o * c.i);
+
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+        const RearrangedInt4Weights parallel,
+        RearrangeInt2Weights(packed, ohwi, desc, elements_count,
+                             /*want_sum_i=*/true, /*max_threads=*/8));
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+        const RearrangedInt4Weights single_thread,
+        RearrangeInt2Weights(packed, ohwi, desc, elements_count,
+                             /*want_sum_i=*/true, /*max_threads=*/1));
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+        const RearrangedInt4Weights no_sum,
+        RearrangeInt2Weights(packed, ohwi, desc, elements_count,
+                             /*want_sum_i=*/false, /*max_threads=*/8));
+
+    ml_drift::Tensor<ml_drift::OHWI, ml_drift::DataType::kInt8> unpacked;
+    unpacked.shape = ohwi;
+    unpacked.data = UnpackInt2ForReference(packed, c.o * c.i);
+    std::vector<uint8_t> expected(
+        (static_cast<size_t>(elements_count) * 2 + 7) / 8);
+    ml_drift::RearrangeWeightsInt8AsUint2(unpacked, desc,
+                                          absl::MakeSpan(expected), 2, 2u);
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const std::vector<int32_t> expected_sum,
+                                    ComputePackedInt2WeightsSumI(packed, ohwi));
+
+    EXPECT_THAT(parallel.data, ElementsAreArray(expected))
+        << "o=" << c.o << " i=" << c.i << " group=" << c.group_size;
+    EXPECT_THAT(single_thread.data, ElementsAreArray(expected));
+    EXPECT_THAT(no_sum.data, ElementsAreArray(expected));
+    ASSERT_TRUE(parallel.sum_i.has_value());
+    ASSERT_TRUE(single_thread.sum_i.has_value());
+    EXPECT_FALSE(no_sum.sum_i.has_value());
+    EXPECT_THAT(*parallel.sum_i, ElementsAreArray(expected_sum));
+    EXPECT_THAT(*single_thread.sum_i, ElementsAreArray(expected_sum));
+  }
+}
+
+TEST(RearrangeInt2WeightsTest, RejectsAShortBuffer) {
+  const ml_drift::OHWI ohwi(4, 1, 1, 8);
+  ml_drift::WeightsDescription desc;
+  desc.type = ml_drift::DataType::kUint2;
+  desc.layout = ml_drift::WeightsLayout::kOSpatialIOGroupI4O4;
+  desc.output_group_size = 1;
+  const std::vector<uint8_t> packed(7, 0);  // 8 bytes needed.
+  EXPECT_THAT(
+      RearrangeInt2Weights(packed, ohwi, desc,
+                           ml_drift::GetTotalElementsCountForLayout(desc, ohwi),
+                           /*want_sum_i=*/false),
+      StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 }  // namespace
