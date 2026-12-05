@@ -19,7 +19,9 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <numeric>
+#include <utility>
 #include <vector>
 
 #include "ynnpack/composites/composites.h"  // from @XNNPACK
@@ -36,6 +38,7 @@ limitations under the License.
 #include "tensor/buffer.h"
 #include "tensor/datatypes.h"
 #include "tensor/internal/graph.h"
+#include "tensor/internal/type_id.h"
 #include "tensor/utils/macros.h"
 
 namespace litert::tensor::graph {
@@ -275,6 +278,28 @@ absl::StatusOr<uint32_t> TransposeInnermostDims(YnnpackBuildContext& ctx,
   return transposed_id;
 }
 
+int32_t ReadSignedQuantizedElement(const uint8_t* raw, ynn_type storage_type,
+                                   size_t linear_idx) {
+  switch (storage_type) {
+    case ynn_type_int8:
+      return static_cast<int32_t>(static_cast<int8_t>(raw[linear_idx]));
+    case ynn_type_int4: {
+      const uint8_t byte = raw[linear_idx >> 1];
+      if ((linear_idx & 1) == 0) {
+        return static_cast<int32_t>(static_cast<int8_t>(byte << 4) >> 4);
+      }
+      return static_cast<int32_t>(static_cast<int8_t>(byte) >> 4);
+    }
+    case ynn_type_int2: {
+      const uint8_t byte = raw[linear_idx >> 2];
+      const int shift = static_cast<int>(6 - 2 * (linear_idx & 3));
+      return static_cast<int32_t>(static_cast<int8_t>(byte << shift) >> 6);
+    }
+    default:
+      return 0;
+  }
+}
+
 // Checks if `weights` can be consumed by `DefineQuantizedFullyConnected`.
 //
 // - `weights`: the tensor info of the quantized tensor.
@@ -283,7 +308,8 @@ absl::StatusOr<uint32_t> TransposeInnermostDims(YnnpackBuildContext& ctx,
 //   (e.g. the weights of a fully connected op).
 bool CanUseQuantizedDot(const graph::TensorInformation& weights,
                         bool weights_are_kn) {
-  if (weights.shape.size() != 2 || weights.quantization == nullptr) {
+  if (weights.shape.size() != 2 || weights.shape[0] <= 0 ||
+      weights.shape[1] <= 0 || weights.quantization == nullptr) {
     return false;
   }
   const Quantization& quantization = *weights.quantization;
@@ -302,18 +328,23 @@ bool CanUseQuantizedDot(const graph::TensorInformation& weights,
   if (quantized_dimension >= 0 && quantized_dimension != channel_dim) {
     return false;
   }
-  // [N, K] weights are transposed to [K, N], which makes N the packed
-  // dimension of sub-byte types. YNNPACK requires packed dimensions to fill
-  // whole bytes.
-  const size_t channels = weights.shape[channel_dim];
-  if (!weights_are_kn &&
-      channels % YnnpackBuildContext::ElementsPerByte(storage_type) != 0) {
+  // Sub-byte dimensions that appear innermost before or after transposing
+  // [N, K] to [K, N] must fill whole bytes.
+  const size_t elems_per_byte =
+      YnnpackBuildContext::ElementsPerByte(storage_type);
+  if (elems_per_byte == 0) {
     return false;
   }
-  // Asymmetric blockwise weights would require the dot to subtract the zero
-  // points from the full weights, which YNNPACK doesn't constant fold.
+  if (elems_per_byte > 1 &&
+      (static_cast<size_t>(weights.shape[0]) % elems_per_byte != 0 ||
+       static_cast<size_t>(weights.shape[1]) % elems_per_byte != 0)) {
+    return false;
+  }
+  // Asymmetric blockwise weights factor zero points using a host-precomputed
+  // [1, N] column-sum vector, which requires static constant weight data.
   if (YnnpackBuildContext::GetBlockSize(quantization) > 0 &&
-      !YnnpackBuildContext::IsSymmetric(quantization)) {
+      !YnnpackBuildContext::IsSymmetric(quantization) &&
+      weights.buffer == nullptr) {
     return false;
   }
   return true;
@@ -367,25 +398,179 @@ absl::Status DefineQuantizedFullyConnected(
         weights_id, TransposeInnermostDims(ctx, weights_data_id, op_name));
   }
   const size_t channels = weights.shape[weights_are_kn ? 1 : 0];
-  const absl::Span<const float> stored_scales =
-      YnnpackBuildContext::GetScales(quantization);
+  const size_t reduction = weights.shape[weights_are_kn ? 0 : 1];
+  if (channels == 0 || reduction == 0) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("%s: expected positive weight dimensions, got [%d, %d]",
+                        op_name, weights.shape[0], weights.shape[1]));
+  }
 
   if (const size_t block_size = YnnpackBuildContext::GetBlockSize(quantization);
       block_size > 0) {
-    // One scale per channel and block: [N, K / block_size]. Point directly at
-    // `stored_scales` (owned by `weights.quantization`, which `YnnpackGraph`
-    // retains for the lifetime of the runtime) instead of copying into a new
-    // buffer so YNNPACK's `constant_cache()` hits across compiled passes.
-    const size_t scale_dims[2] = {channels, stored_scales.size() / channels};
-    uint32_t weights_scale_id = kInferredValueId;
-    LRT_TENSOR_RETURN_IF_ERROR(ynn_define_tensor(
-        sg, ynn_type_fp32, /*rank=*/2, scale_dims, stored_scales.data(),
-        /*flags=*/0, &weights_scale_id))
-        << op_name;
+    LRT_TENSOR_ASSIGN_OR_RETURN(const BlockwiseQuantization& bwq,
+                                quantization.As<const BlockwiseQuantization>());
+    bwq.EnsureMaterialized();
+    std::vector<float> stored_scales;
+    std::vector<float> zps_float;
+    bool is_symmetric = true;
+    absl::Status param_status;
+    if (!bwq.WithMaterializedParams(
+            [&](absl::Span<const float> scales, const ZeroPoints& zps) {
+              stored_scales.assign(scales.begin(), scales.end());
+              is_symmetric = zps.IsSymmetric();
+              if (!is_symmetric) {
+                zps_float.resize(scales.size(), 0.0f);
+                param_status = zps.CopyTo(absl::MakeSpan(zps_float));
+              }
+            })) {
+      return absl::FailedPreconditionError(absl::StrFormat(
+          "%s: blockwise quantization parameters could not be materialized",
+          op_name));
+    }
+    LRT_TENSOR_RETURN_IF_ERROR(param_status);
+
+    const size_t num_blocks = stored_scales.size() / channels;
+    if (stored_scales.size() != channels * num_blocks ||
+        num_blocks * block_size != reduction) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "%s: blockwise scale count %zu does not match [%zu, %zu] with "
+          "block_size %zu",
+          op_name, stored_scales.size(), channels, reduction, block_size));
+    }
+    // One scale per channel and block: [N, K / block_size]. The scales are
+    // stored channel major whatever the layout of the weights.
+    LRT_TENSOR_ASSIGN_OR_RETURN(
+        const uint32_t weights_scale_id,
+        ctx.DefineConstant(stored_scales.data(),
+                           stored_scales.size() * sizeof(float), Type::kFP32,
+                           /*shape=*/{channels, num_blocks}));
+
+    if (weights.buffer == nullptr) {
+      LRT_TENSOR_RETURN_IF_ERROR(ynn::define_blockwise_dot(
+          sg, quantized_input_id, input_zero_point_id, input_scale_id,
+          weights_id, /*b_zero_point_id=*/YNN_INVALID_VALUE_ID,
+          weights_scale_id, block_size, bias_id, ynn_type_fp32, result_id))
+          << op_name;
+      return absl::OkStatus();
+    }
+
+    // Precompute the [1, N] effective column sums `C[n] = sum_b(s[n,b] *
+    // sum_j(b[n,b,j]) + B * min[n,b])` and (when asymmetric) the transposed
+    // [num_blocks, N] block offsets `min[n,b] = -s[n,b] * zp[n,b]` on the host.
+    // Factoring zero points this way keeps `b` in its packed int8/int4/int2
+    // layout (0 bytes of static weight expansion) and avoids runtime sub-byte
+    // promotion in YNNPACK's `colsum` reduction.
+    const ynn_type storage_type =
+        YnnpackBuildContext::GetQuantizedStorageType(weights);
+    const LockedBufferSpan<const uint8_t> locked =
+        weights.buffer->Lock().As<const uint8_t>();
+    const uint8_t* raw = locked.data();
+    if (channels > std::numeric_limits<size_t>::max() / reduction) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "%s: weight element count overflows size_t", op_name));
+    }
+    const size_t expected_bytes =
+        BufferSize(weights.type, channels * reduction);
+    if (raw == nullptr || locked.size() < expected_bytes) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "%s: weight buffer holds %zu bytes, expected at least %zu", op_name,
+          locked.size(), expected_bytes));
+    }
+
+    std::vector<float> col_sums(channels, 0.0f);
+    std::vector<float> mins_bn;
+    if (!is_symmetric) {
+      mins_bn.resize(num_blocks * channels, 0.0f);
+    }
+    for (size_t n = 0; n < channels; ++n) {
+      double col_sum_n = 0.0;
+      for (size_t b = 0; b < num_blocks; ++b) {
+        const size_t param_idx = n * num_blocks + b;
+        const float scale = stored_scales[param_idx];
+        const float zp = is_symmetric ? 0.0f : zps_float[param_idx];
+        const float min_nb = is_symmetric ? 0.0f : (-scale * zp);
+        if (!is_symmetric) {
+          mins_bn[b * channels + n] = min_nb;
+        }
+        int64_t block_q_sum = 0;
+        const size_t k_base = b * block_size;
+        for (size_t j = 0; j < block_size; ++j) {
+          const size_t k = k_base + j;
+          const size_t linear_idx =
+              weights_are_kn ? (k * channels + n) : (n * reduction + k);
+          block_q_sum +=
+              ReadSignedQuantizedElement(raw, storage_type, linear_idx);
+        }
+        col_sum_n +=
+            static_cast<double>(scale) * static_cast<double>(block_q_sum) +
+            static_cast<double>(block_size) * static_cast<double>(min_nb);
+      }
+      col_sums[n] = static_cast<float>(col_sum_n);
+    }
+
+    uint32_t dot_id = kInferredValueId;
     LRT_TENSOR_RETURN_IF_ERROR(ynn::define_blockwise_dot(
-        sg, quantized_input_id, input_zero_point_id, input_scale_id, weights_id,
+        sg, quantized_input_id, /*a_zero_point_id=*/YNN_INVALID_VALUE_ID,
+        /*a_scale_id=*/YNN_INVALID_VALUE_ID, weights_id,
         /*b_zero_point_id=*/YNN_INVALID_VALUE_ID, weights_scale_id, block_size,
-        bias_id, ynn_type_fp32, result_id))
+        /*bias_id=*/YNN_INVALID_VALUE_ID, ynn_type_fp32, dot_id))
+        << op_name;
+
+    if (!is_symmetric) {
+      const size_t split_dims[2] = {0, block_size};
+      uint32_t a_split_id = kInferredValueId;
+      LRT_TENSOR_RETURN_IF_ERROR(
+          ynn_define_split_dim(sg, /*axis=*/-1, /*num_splits=*/2, split_dims,
+                               quantized_input_id, &a_split_id, /*flags=*/0))
+          << op_name;
+      uint32_t sum_a_i32_id = kInferredValueId;
+      LRT_TENSOR_RETURN_IF_ERROR(ynn_define_reduce(
+          sg, ynn_reduce_sum, /*num_axes=*/1, kReductionAxis, a_split_id,
+          /*input_b_id=*/YNN_INVALID_VALUE_ID, &sum_a_i32_id, /*flags=*/0))
+          << op_name;
+      uint32_t sum_a_fp32_id = kInferredValueId;
+      LRT_TENSOR_RETURN_IF_ERROR(ynn_define_convert(
+          sg, sum_a_i32_id, ynn_type_fp32, &sum_a_fp32_id, /*flags=*/0))
+          << op_name;
+      LRT_TENSOR_ASSIGN_OR_RETURN(
+          const uint32_t mins_bn_id,
+          ctx.DefineConstant(mins_bn.data(), mins_bn.size() * sizeof(float),
+                             Type::kFP32, /*shape=*/{num_blocks, channels}));
+      uint32_t affine_dot_id = kInferredValueId;
+      LRT_TENSOR_RETURN_IF_ERROR(
+          ynn_define_dot(sg, /*num_k_dims=*/1, sum_a_fp32_id, mins_bn_id,
+                         dot_id, &affine_dot_id, /*flags=*/0))
+          << op_name;
+      dot_id = affine_dot_id;
+    }
+
+    LRT_TENSOR_ASSIGN_OR_RETURN(
+        const uint32_t col_sums_id,
+        ctx.DefineConstant(col_sums.data(), col_sums.size() * sizeof(float),
+                           Type::kFP32, /*shape=*/{1, channels}));
+    uint32_t zp_correction_id = kInferredValueId;
+    LRT_TENSOR_RETURN_IF_ERROR(
+        ynn_define_binary(sg, ynn_binary_multiply, input_zero_point_id,
+                          col_sums_id, &zp_correction_id, /*flags=*/0))
+        << op_name;
+    uint32_t unscaled_id = kInferredValueId;
+    LRT_TENSOR_RETURN_IF_ERROR(ynn_define_binary(
+        sg, ynn_binary_subtract, dot_id, zp_correction_id, &unscaled_id,
+        /*flags=*/0))
+        << op_name;
+
+    const bool has_bias = bias_id != YNN_INVALID_VALUE_ID;
+    uint32_t scaled_id = has_bias ? kInferredValueId : result_id;
+    LRT_TENSOR_RETURN_IF_ERROR(ynn_define_binary(
+        sg, ynn_binary_multiply, unscaled_id, input_scale_id, &scaled_id,
+        /*flags=*/0))
+        << op_name;
+    if (!has_bias) {
+      result_id = scaled_id;
+      return absl::OkStatus();
+    }
+    LRT_TENSOR_RETURN_IF_ERROR(ynn_define_binary(
+        sg, ynn_binary_add, scaled_id, bias_id, &result_id, /*flags=*/0))
         << op_name;
     return absl::OkStatus();
   }
@@ -393,25 +578,35 @@ absl::Status DefineQuantizedFullyConnected(
   // One scale (and zero point) per channel: [1, N]. A per-tensor scale is
   // repeated for every channel.
   uint32_t weights_scale_id = kInferredValueId;
-  const int quantized_dim =
-      YnnpackBuildContext::GetQuantizedDimension(quantization);
   LRT_TENSOR_ASSIGN_OR_RETURN(
       std::vector<int32_t> zero_points,
       YnnpackBuildContext::GetZeroPoints(quantization));
-  if (quantized_dim < 0) {
-    std::vector<float> scales(channels, stored_scales[0]);
+  if (YnnpackBuildContext::GetQuantizedDimension(quantization) < 0) {
+    LRT_TENSOR_ASSIGN_OR_RETURN(std::vector<float> scales,
+                                YnnpackBuildContext::GetScales(quantization));
+    // Copied first: `assign` may free the storage element 0 lives in.
+    const float scale = scales[0];
+    scales.assign(channels, scale);
     const int32_t zero_point = zero_points[0];
     zero_points.assign(channels, zero_point);
     LRT_TENSOR_ASSIGN_OR_RETURN(
         weights_scale_id,
         ctx.DefineConstant(scales.data(), scales.size() * sizeof(float),
                            Type::kFP32, /*shape=*/{1, channels}));
-  } else {
+  } else if (auto pcq = quantization.As<const PerChannelAffineQuantization>();
+             pcq.ok()) {
     const size_t scale_dims[2] = {1, channels};
     LRT_TENSOR_RETURN_IF_ERROR(ynn_define_tensor(
-        sg, ynn_type_fp32, /*rank=*/2, scale_dims, stored_scales.data(),
+        sg, ynn_type_fp32, /*rank=*/2, scale_dims, pcq->scales.data(),
         /*flags=*/0, &weights_scale_id))
         << op_name;
+  } else {
+    LRT_TENSOR_ASSIGN_OR_RETURN(std::vector<float> scales,
+                                YnnpackBuildContext::GetScales(quantization));
+    LRT_TENSOR_ASSIGN_OR_RETURN(
+        weights_scale_id,
+        ctx.DefineConstant(scales.data(), scales.size() * sizeof(float),
+                           Type::kFP32, /*shape=*/{1, channels}));
   }
   // The zero points of asymmetric weights only add a `b_zero_point * sum(a)`
   // term, which is computed from the activations.
@@ -877,6 +1072,7 @@ absl::Status OpMixin<FullyConnectedOperation, YnnpackMixinTag>::ToYnnpack(
   absl::StatusOr<const TensorInformation&> weights_info = GetInfo(op.inputs[1]);
   if (weights_data_id != YNN_INVALID_VALUE_ID && input_info.ok() &&
       weights_info.ok() && input_info->type == Type::kFP32 &&
+      input_info->shape.size() >= 2 &&
       CanUseQuantizedDot(*weights_info, /*weights_are_kn=*/false)) {
     LRT_TENSOR_RETURN_IF_ERROR(DefineQuantizedFullyConnected(
         ctx, input_id, *weights_info, weights_data_id,
@@ -918,6 +1114,7 @@ absl::Status OpMixin<BatchMatMulOperation, YnnpackMixinTag>::ToYnnpack(
   absl::StatusOr<const TensorInformation&> rhs_info = GetInfo(op.inputs[1]);
   if (rhs_data_id != YNN_INVALID_VALUE_ID && !op_data.adj_x && lhs_info.ok() &&
       rhs_info.ok() && lhs_info->type == Type::kFP32 &&
+      lhs_info->shape.size() >= 2 &&
       CanUseQuantizedDot(*rhs_info, /*weights_are_kn=*/!op_data.adj_y)) {
     return DefineQuantizedFullyConnected(
         ctx, lhs_id, *rhs_info, rhs_data_id, /*weights_are_kn=*/!op_data.adj_y,
@@ -1370,6 +1567,363 @@ absl::Status OpMixin<SplitOperation, YnnpackMixinTag>::ToYnnpack(
   return absl::OkStatus();
 }
 
+namespace {
+
+// Emits a YNNPACK gather of `input_id` (rank `input_rank`) along `axis`
+// (`0 <= axis < input_rank`) using `indices_id` (rank `indices_rank`) and
+// `batch_dims`, aligning multi-rank indices and trailing slice dimensions.
+absl::Status DefineGatherValues(ynn_subgraph_t sg, uint32_t input_id,
+                                int input_rank, uint32_t indices_id,
+                                int indices_rank, int axis, int batch_dims,
+                                uint32_t& output_id,
+                                absl::string_view op_name) {
+  const int b_g = axis - batch_dims;
+  const int s = input_rank - 1 - axis;
+  const int k_g = indices_rank - batch_dims;
+  const bool gather_is_scalar = (k_g == 0);
+
+  uint32_t final_input_id = input_id;
+  if (k_g > 1) {
+    std::vector<int32_t> new_input_axes(k_g - 1);
+    std::iota(new_input_axes.begin(), new_input_axes.end(), axis + 1);
+    uint32_t expanded_input_id = kInferredValueId;
+    LRT_TENSOR_RETURN_IF_ERROR(ynn_define_static_expand_dims(
+        sg, new_input_axes.size(), new_input_axes.data(), input_id,
+        &expanded_input_id, /*flags=*/0))
+        << op_name;
+    final_input_id = expanded_input_id;
+  }
+
+  uint32_t final_indices_id = indices_id;
+  if (b_g > 0 || s > 0 || gather_is_scalar) {
+    std::vector<int32_t> new_axes;
+    if (!gather_is_scalar) {
+      new_axes.reserve(b_g + s);
+      for (int i = 0; i < b_g; ++i) {
+        new_axes.push_back(batch_dims + i);
+      }
+      for (int i = 0; i < s; ++i) {
+        new_axes.push_back(batch_dims + b_g + k_g + i);
+      }
+    } else {
+      new_axes.resize(b_g + 1 + s);
+      std::iota(new_axes.begin(), new_axes.end(), batch_dims);
+    }
+    uint32_t expanded_indices_id = kInferredValueId;
+    LRT_TENSOR_RETURN_IF_ERROR(ynn_define_static_expand_dims(
+        sg, new_axes.size(), new_axes.data(), indices_id, &expanded_indices_id,
+        /*flags=*/0))
+        << op_name;
+    final_indices_id = expanded_indices_id;
+  }
+
+  uint32_t gather_output_id = gather_is_scalar ? kInferredValueId : output_id;
+  const size_t gather_output_rank =
+      gather_is_scalar
+          ? static_cast<size_t>(input_rank)
+          : static_cast<size_t>(input_rank + indices_rank - batch_dims - 1);
+  const int32_t gather_axis = axis;
+  LRT_TENSOR_RETURN_IF_ERROR(ynn_define_gather(
+      sg, /*num_axes=*/1, &gather_axis, gather_output_rank, final_input_id,
+      final_indices_id, &gather_output_id, /*flags=*/0))
+      << op_name;
+
+  if (gather_is_scalar) {
+    const int32_t slice_axes[] = {axis};
+    const int64_t slice_begins[] = {0};
+    LRT_TENSOR_RETURN_IF_ERROR(ynn_define_static_slice(
+        sg, /*num_axes=*/1, slice_axes, slice_begins, /*ends=*/nullptr,
+        /*strides=*/nullptr, gather_output_id, &output_id,
+        YNN_NODE_FLAG_SLICE_DIMS))
+        << op_name;
+  } else {
+    output_id = gather_output_id;
+  }
+  return absl::OkStatus();
+}
+
+bool IsFloatOutputType(ynn_type type) {
+  return type == ynn_type_fp32 || type == ynn_type_fp16 ||
+         type == ynn_type_bf16;
+}
+
+bool IsSupportedGatherIndexType(Type type) {
+  return type == Type::kI32 || type == Type::kI8 || type == Type::kU8;
+}
+
+absl::Status ValidateSubByteGather(const graph::TensorInformation& input_info,
+                                   const graph::TensorInformation& output_info,
+                                   ynn_type gathered_type, int axis,
+                                   absl::string_view op_name) {
+  const size_t elems_per_byte =
+      YnnpackBuildContext::ElementsPerByte(gathered_type);
+  if (elems_per_byte <= 1) {
+    return absl::OkStatus();
+  }
+  const int input_rank = static_cast<int>(input_info.shape.size());
+  if (input_info.shape.empty() || input_info.shape.back() < 0 ||
+      static_cast<size_t>(input_info.shape.back()) % elems_per_byte != 0 ||
+      axis >= input_rank - 1 || output_info.shape.empty() ||
+      output_info.shape.back() < 0 ||
+      static_cast<size_t>(output_info.shape.back()) % elems_per_byte != 0) {
+    return absl::UnimplementedError(absl::StrFormat(
+        "%s: sub-byte gather requires axis < input_rank - 1, non-scalar "
+        "output, and byte-aligned innermost dimensions",
+        op_name));
+  }
+  return absl::OkStatus();
+}
+
+bool CanUseQuantizedRowGather(const graph::TensorInformation& table_info,
+                              int indices_rank) {
+  if (table_info.shape.size() != 2 || table_info.shape[0] <= 0 ||
+      table_info.shape[1] <= 0 || table_info.quantization == nullptr) {
+    return false;
+  }
+  const ynn_type storage_type =
+      YnnpackBuildContext::GetQuantizedStorageType(table_info);
+  const size_t elems_per_byte =
+      YnnpackBuildContext::ElementsPerByte(storage_type);
+  if (elems_per_byte == 0) {
+    return false;
+  }
+  const size_t row_width = static_cast<size_t>(table_info.shape[1]);
+  if (row_width == 0 || row_width % elems_per_byte != 0) {
+    return false;
+  }
+  const Quantization& q = *table_info.quantization;
+  const size_t block_size = YnnpackBuildContext::GetBlockSize(q);
+  const int qdim = YnnpackBuildContext::GetQuantizedDimension(q);
+  if (block_size > 0) {
+    if (qdim != 0 || row_width % block_size != 0) {
+      return false;
+    }
+    if (elems_per_byte > 1 && block_size % elems_per_byte != 0) {
+      return false;
+    }
+    if (indices_rank < 0 ||
+        static_cast<size_t>(indices_rank) + 2 > YNN_MAX_TENSOR_RANK) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Gathers rows along axis 0 of a 2-D quantized `[V, D]` table in packed
+// integer form and dequantizes only the `[indices..., D]` output slice.
+absl::Status DefineQuantizedRowGather(
+    YnnpackBuildContext& ctx, const graph::TensorInformation& table_info,
+    uint32_t table_data_id, uint32_t indices_id, int indices_rank,
+    ynn_type output_type, uint32_t& output_id, absl::string_view op_name) {
+  LRT_TENSOR_RETURN_IF_ERROR(
+      YnnpackBuildContext::ValidateQuantization(table_info));
+  ynn_subgraph_t sg = ctx.subgraph();
+  const Quantization& q = *table_info.quantization;
+  const size_t vocab_size = static_cast<size_t>(table_info.shape[0]);
+  const size_t row_width = static_cast<size_t>(table_info.shape[1]);
+
+  uint32_t gathered_data_id = kInferredValueId;
+  LRT_TENSOR_RETURN_IF_ERROR(DefineGatherValues(
+      sg, table_data_id, /*input_rank=*/2, indices_id, indices_rank,
+      /*axis=*/0, /*batch_dims=*/0, gathered_data_id, op_name));
+
+  uint32_t fp32_out_id =
+      output_type == ynn_type_fp32 ? output_id : kInferredValueId;
+
+  if (const size_t block_size = YnnpackBuildContext::GetBlockSize(q);
+      block_size > 0) {
+    LRT_TENSOR_ASSIGN_OR_RETURN(const BlockwiseQuantization& bwq,
+                                q.As<const BlockwiseQuantization>());
+    bwq.EnsureMaterialized();
+    std::vector<float> scales;
+    std::vector<float> mins;
+    std::vector<int32_t> int_zps;
+    bool has_float_mins = false;
+    bool is_symmetric = true;
+    absl::Status param_status;
+    if (!bwq.WithMaterializedParams(
+            [&](absl::Span<const float> bwq_scales, const ZeroPoints& zps) {
+              scales.assign(bwq_scales.begin(), bwq_scales.end());
+              is_symmetric = zps.IsSymmetric();
+              if (!is_symmetric && zps.Data<float>().ok()) {
+                has_float_mins = true;
+                mins.resize(bwq_scales.size());
+                param_status = zps.Visit(bwq_scales.size(), [&](auto zp_view) {
+                  for (size_t i = 0; i < bwq_scales.size(); ++i) {
+                    mins[i] = -bwq_scales[i] * static_cast<float>(zp_view[i]);
+                  }
+                });
+              } else if (!is_symmetric) {
+                absl::StatusOr<std::vector<int32_t>> copied =
+                    zps.CopyAs<int32_t>(bwq_scales.size());
+                if (!copied.ok()) {
+                  param_status = copied.status();
+                } else {
+                  int_zps = std::move(*copied);
+                }
+              }
+            })) {
+      return absl::FailedPreconditionError(absl::StrFormat(
+          "%s: blockwise quantization parameters could not be materialized",
+          op_name));
+    }
+    LRT_TENSOR_RETURN_IF_ERROR(param_status);
+
+    const size_t num_blocks = row_width / block_size;
+    const size_t splits[] = {num_blocks, block_size};
+    uint32_t split_data_id = kInferredValueId;
+    LRT_TENSOR_RETURN_IF_ERROR(
+        ynn_define_split_dim(sg, /*axis=*/-1, /*num_splits=*/2, splits,
+                             gathered_data_id, &split_data_id, /*flags=*/0))
+        << op_name;
+
+    LRT_TENSOR_ASSIGN_OR_RETURN(
+        const uint32_t table_scale_id,
+        ctx.DefineConstant(scales.data(), scales.size() * sizeof(float),
+                           Type::kFP32, /*shape=*/{vocab_size, num_blocks}));
+    uint32_t gathered_scale_id = kInferredValueId;
+    LRT_TENSOR_RETURN_IF_ERROR(DefineGatherValues(
+        sg, table_scale_id, /*input_rank=*/2, indices_id, indices_rank,
+        /*axis=*/0, /*batch_dims=*/0, gathered_scale_id, op_name));
+    const int32_t expand_axis = indices_rank + 1;
+    uint32_t scale_exp_id = kInferredValueId;
+    LRT_TENSOR_RETURN_IF_ERROR(ynn_define_static_expand_dims(
+        sg, /*num_new_axes=*/1, &expand_axis, gathered_scale_id, &scale_exp_id,
+        /*flags=*/0))
+        << op_name;
+
+    uint32_t deq_split_id = kInferredValueId;
+    if (has_float_mins) {
+      LRT_TENSOR_ASSIGN_OR_RETURN(
+          const uint32_t table_min_id,
+          ctx.DefineConstant(mins.data(), mins.size() * sizeof(float),
+                             Type::kFP32, /*shape=*/{vocab_size, num_blocks}));
+      uint32_t gathered_min_id = kInferredValueId;
+      LRT_TENSOR_RETURN_IF_ERROR(DefineGatherValues(
+          sg, table_min_id, /*input_rank=*/2, indices_id, indices_rank,
+          /*axis=*/0, /*batch_dims=*/0, gathered_min_id, op_name));
+      uint32_t min_exp_id = kInferredValueId;
+      LRT_TENSOR_RETURN_IF_ERROR(ynn_define_static_expand_dims(
+          sg, /*num_new_axes=*/1, &expand_axis, gathered_min_id, &min_exp_id,
+          /*flags=*/0))
+          << op_name;
+      uint32_t scaled_split_id = kInferredValueId;
+      LRT_TENSOR_RETURN_IF_ERROR(ynn_define_dequantize(
+          sg, split_data_id, /*zero_point_id=*/YNN_INVALID_VALUE_ID,
+          scale_exp_id, ynn_type_fp32, &scaled_split_id, /*flags=*/0))
+          << op_name;
+      LRT_TENSOR_RETURN_IF_ERROR(ynn_define_binary(
+          sg, ynn_binary_add, scaled_split_id, min_exp_id, &deq_split_id,
+          /*flags=*/0))
+          << op_name;
+    } else {
+      uint32_t zp_exp_id = YNN_INVALID_VALUE_ID;
+      if (!is_symmetric) {
+        LRT_TENSOR_ASSIGN_OR_RETURN(
+            const uint32_t table_zp_id,
+            ctx.DefineConstant(int_zps.data(), int_zps.size() * sizeof(int32_t),
+                               Type::kI32, /*shape=*/{vocab_size, num_blocks}));
+        uint32_t gathered_zp_id = kInferredValueId;
+        LRT_TENSOR_RETURN_IF_ERROR(DefineGatherValues(
+            sg, table_zp_id, /*input_rank=*/2, indices_id, indices_rank,
+            /*axis=*/0, /*batch_dims=*/0, gathered_zp_id, op_name));
+        zp_exp_id = kInferredValueId;
+        LRT_TENSOR_RETURN_IF_ERROR(ynn_define_static_expand_dims(
+            sg, /*num_new_axes=*/1, &expand_axis, gathered_zp_id, &zp_exp_id,
+            /*flags=*/0))
+            << op_name;
+      }
+      LRT_TENSOR_RETURN_IF_ERROR(
+          ynn_define_dequantize(sg, split_data_id, zp_exp_id, scale_exp_id,
+                                ynn_type_fp32, &deq_split_id, /*flags=*/0))
+          << op_name;
+    }
+
+    LRT_TENSOR_RETURN_IF_ERROR(
+        ynn_define_fuse_dim(sg, /*first_axis=*/indices_rank, /*axes_count=*/2,
+                            deq_split_id, &fp32_out_id, /*flags=*/0))
+        << op_name;
+  } else {
+    LRT_TENSOR_ASSIGN_OR_RETURN(const std::vector<float> scales,
+                                YnnpackBuildContext::GetScales(q));
+    LRT_TENSOR_ASSIGN_OR_RETURN(const std::vector<int32_t> zps,
+                                YnnpackBuildContext::GetZeroPoints(q));
+    const int qdim = YnnpackBuildContext::GetQuantizedDimension(q);
+    const bool is_symmetric = YnnpackBuildContext::IsSymmetric(q);
+    uint32_t scale_id = YNN_INVALID_VALUE_ID;
+    uint32_t zp_id = YNN_INVALID_VALUE_ID;
+
+    if (qdim < 0) {
+      LRT_TENSOR_ASSIGN_OR_RETURN(
+          scale_id,
+          ctx.DefineConstant(&scales[0], sizeof(float), Type::kFP32, {}));
+      if (!is_symmetric) {
+        LRT_TENSOR_ASSIGN_OR_RETURN(
+            zp_id,
+            ctx.DefineConstant(&zps[0], sizeof(int32_t), Type::kI32, {}));
+      }
+    } else if (qdim == 0) {
+      LRT_TENSOR_ASSIGN_OR_RETURN(
+          const uint32_t table_scale_id,
+          ctx.DefineConstant(scales.data(), scales.size() * sizeof(float),
+                             Type::kFP32, /*shape=*/{vocab_size}));
+      uint32_t gathered_scale_id = kInferredValueId;
+      LRT_TENSOR_RETURN_IF_ERROR(DefineGatherValues(
+          sg, table_scale_id, /*input_rank=*/1, indices_id, indices_rank,
+          /*axis=*/0, /*batch_dims=*/0, gathered_scale_id, op_name));
+      const int32_t expand_axis = indices_rank;
+      scale_id = kInferredValueId;
+      LRT_TENSOR_RETURN_IF_ERROR(ynn_define_static_expand_dims(
+          sg, /*num_new_axes=*/1, &expand_axis, gathered_scale_id, &scale_id,
+          /*flags=*/0))
+          << op_name;
+      if (!is_symmetric) {
+        LRT_TENSOR_ASSIGN_OR_RETURN(
+            const uint32_t table_zp_id,
+            ctx.DefineConstant(zps.data(), zps.size() * sizeof(int32_t),
+                               Type::kI32, /*shape=*/{vocab_size}));
+        uint32_t gathered_zp_id = kInferredValueId;
+        LRT_TENSOR_RETURN_IF_ERROR(DefineGatherValues(
+            sg, table_zp_id, /*input_rank=*/1, indices_id, indices_rank,
+            /*axis=*/0, /*batch_dims=*/0, gathered_zp_id, op_name));
+        zp_id = kInferredValueId;
+        LRT_TENSOR_RETURN_IF_ERROR(ynn_define_static_expand_dims(
+            sg, /*num_new_axes=*/1, &expand_axis, gathered_zp_id, &zp_id,
+            /*flags=*/0))
+            << op_name;
+      }
+    } else {
+      std::vector<size_t> param_shape(static_cast<size_t>(indices_rank) + 1, 1);
+      param_shape.back() = row_width;
+      LRT_TENSOR_ASSIGN_OR_RETURN(
+          scale_id,
+          ctx.DefineConstant(scales.data(), scales.size() * sizeof(float),
+                             Type::kFP32, param_shape));
+      if (!is_symmetric) {
+        LRT_TENSOR_ASSIGN_OR_RETURN(
+            zp_id, ctx.DefineConstant(zps.data(), zps.size() * sizeof(int32_t),
+                                      Type::kI32, param_shape));
+      }
+    }
+
+    LRT_TENSOR_RETURN_IF_ERROR(ynn_define_dequantize(
+        sg, gathered_data_id, zp_id, scale_id, ynn_type_fp32, &fp32_out_id,
+        /*flags=*/0))
+        << op_name;
+  }
+
+  if (output_type != ynn_type_fp32) {
+    LRT_TENSOR_RETURN_IF_ERROR(ynn_define_convert(sg, fp32_out_id, output_type,
+                                                  &output_id, /*flags=*/0))
+        << op_name;
+  } else {
+    output_id = fp32_out_id;
+  }
+  return absl::OkStatus();
+}
+
+}  // namespace
+
 absl::Status OpMixin<GatherOperation, YnnpackMixinTag>::ToYnnpack(
     const graph::Operation& op, YnnpackBuildContext& ctx) const {
   constexpr absl::string_view op_name = "Gather";
@@ -1379,28 +1933,157 @@ absl::Status OpMixin<GatherOperation, YnnpackMixinTag>::ToYnnpack(
     return absl::InvalidArgumentError(
         absl::StrFormat("%s expects 2 inputs (input, indices)", op_name));
   }
-  if (op_data.batch_dims != 0) {
-    return absl::UnimplementedError(absl::StrFormat(
-        "%s: batch_dims != 0 is not supported in YNNPACK.", op_name));
-  }
 
-  LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t input_id, ctx.DefineValue(op.inputs[0]));
-  LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t index_id, ctx.DefineValue(op.inputs[1]));
   LRT_TENSOR_ASSIGN_OR_RETURN(std::vector<graph::Tensor> outputs,
                               graph::GetOutputs(op));
   if (outputs.empty()) {
     return absl::NotFoundError(absl::StrFormat("%s missing outputs", op_name));
   }
-  LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t output_id,
-                              ctx.DefineValue(outputs.front()));
+  LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& input_info,
+                              graph::GetInfo(op.inputs[0]));
+  LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& indices_info,
+                              graph::GetInfo(op.inputs[1]));
   LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& output_info,
                               graph::GetInfo(outputs.front()));
+  if (!IsSupportedGatherIndexType(indices_info.type)) {
+    return absl::UnimplementedError(absl::StrFormat(
+        "%s: unsupported index type; YNNPACK only supports int32, int8, and "
+        "uint8",
+        op_name));
+  }
+  LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t input_id, ctx.DefineValue(op.inputs[0]));
+  LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t index_id, ctx.DefineValue(op.inputs[1]));
+  LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t output_id,
+                              ctx.DefineValue(outputs.front()));
 
-  const int32_t axis = op_data.axis;
-  LRT_TENSOR_RETURN_IF_ERROR(ynn_define_gather(
-      ctx.subgraph(), /*num_axes=*/1, &axis, output_info.shape.size(), input_id,
-      index_id, &output_id, /*flags=*/0))
-      << op_name;
+  const int input_rank = static_cast<int>(input_info.shape.size());
+  const int indices_rank = static_cast<int>(indices_info.shape.size());
+  int axis = op_data.axis;
+  if (axis < 0) {
+    axis += input_rank;
+  }
+  if (axis < 0 || axis >= input_rank) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("%s: axis %d is out of range for rank %d", op_name,
+                        op_data.axis, input_rank));
+  }
+  int batch_dims = op_data.batch_dims;
+  if (batch_dims < 0) {
+    batch_dims += indices_rank;
+  }
+  if (batch_dims < 0 || batch_dims > axis || batch_dims > indices_rank) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "%s: batch_dims %d is out of range", op_name, op_data.batch_dims));
+  }
+
+  const ynn_type output_type = ToYnnType(output_info.type);
+  // Peephole `Gather(Dequantize(table), indices, axis=0)`: gather the packed
+  // quantized rows first and dequantize only `[indices..., D]` so YNNPACK
+  // prunes the unused full-table `Dequantize(table)` node.
+  if (axis == 0 && batch_dims == 0 && output_info.quantization == nullptr &&
+      IsFloatOutputType(output_type)) {
+    if (absl::StatusOr<std::shared_ptr<graph::Operation>> producer =
+            graph::GetProducer(op.inputs[0]);
+        producer.ok() && *producer != nullptr &&
+        (*producer)->IsA(internal::TypeId::Get<DequantizeOperation>()) &&
+        (*producer)->inputs.size() == 1) {
+      const graph::Tensor& q_table = (*producer)->inputs[0];
+      const uint32_t q_data_id = ctx.FindQuantizedDataId(q_table);
+      if (absl::StatusOr<const graph::TensorInformation&> q_info =
+              graph::GetInfo(q_table);
+          q_data_id != YNN_INVALID_VALUE_ID && q_info.ok() &&
+          CanUseQuantizedRowGather(*q_info, indices_rank)) {
+        return DefineQuantizedRowGather(ctx, *q_info, q_data_id, index_id,
+                                        indices_rank, output_type, output_id,
+                                        op_name);
+      }
+    }
+  }
+
+  // Raw integer gather when `Gather(quantized_table, indices, ...)` produces an
+  // unquantized integer tensor of the storage type.
+  if (const uint32_t data_id = ctx.FindQuantizedDataId(op.inputs[0]);
+      data_id != YNN_INVALID_VALUE_ID && output_info.quantization == nullptr &&
+      output_type == YnnpackBuildContext::GetQuantizedStorageType(input_info)) {
+    LRT_TENSOR_RETURN_IF_ERROR(ValidateSubByteGather(
+        input_info, output_info, output_type, axis, op_name));
+    return DefineGatherValues(ctx.subgraph(), data_id, input_rank, index_id,
+                              indices_rank, axis, batch_dims, output_id,
+                              op_name);
+  }
+
+  const ynn_type gathered_type = input_info.quantization != nullptr
+                                     ? ynn_type_fp32
+                                     : ToYnnType(input_info.type);
+  LRT_TENSOR_RETURN_IF_ERROR(ValidateSubByteGather(
+      input_info, output_info, gathered_type, axis, op_name));
+  return DefineGatherValues(ctx.subgraph(), input_id, input_rank, index_id,
+                            indices_rank, axis, batch_dims, output_id, op_name);
+}
+
+absl::Status OpMixin<EmbeddingLookupOperation, YnnpackMixinTag>::ToYnnpack(
+    const graph::Operation& op, YnnpackBuildContext& ctx) const {
+  constexpr absl::string_view op_name = "EmbeddingLookup";
+  if (op.inputs.size() != 2) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("%s expects 2 inputs (ids, value)", op_name));
+  }
+  LRT_TENSOR_ASSIGN_OR_RETURN(std::vector<graph::Tensor> outputs,
+                              graph::GetOutputs(op));
+  if (outputs.empty()) {
+    return absl::NotFoundError(absl::StrFormat("%s missing outputs", op_name));
+  }
+  LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& ids_info,
+                              graph::GetInfo(op.inputs[0]));
+  LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& value_info,
+                              graph::GetInfo(op.inputs[1]));
+  LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& output_info,
+                              graph::GetInfo(outputs.front()));
+  if (value_info.shape.size() < 2) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("%s: value must have rank >= 2", op_name));
+  }
+  if (!IsSupportedGatherIndexType(ids_info.type)) {
+    return absl::UnimplementedError(absl::StrFormat(
+        "%s: unsupported index type; YNNPACK only supports int32, int8, and "
+        "uint8",
+        op_name));
+  }
+  const ynn_type output_type = ToYnnType(output_info.type);
+  if (output_type == ynn_type_invalid) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("%s: unsupported output type", op_name));
+  }
+  LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t ids_id, ctx.DefineValue(op.inputs[0]));
+  LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t value_id, ctx.DefineValue(op.inputs[1]));
+  LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t output_id,
+                              ctx.DefineValue(outputs.front()));
+  const int indices_rank = static_cast<int>(ids_info.shape.size());
+
+  const uint32_t value_data_id = ctx.FindQuantizedDataId(op.inputs[1]);
+  if (value_data_id != YNN_INVALID_VALUE_ID && IsFloatOutputType(output_type) &&
+      CanUseQuantizedRowGather(value_info, indices_rank)) {
+    return DefineQuantizedRowGather(ctx, value_info, value_data_id, ids_id,
+                                    indices_rank, output_type, output_id,
+                                    op_name);
+  }
+
+  const ynn_type gathered_type = value_info.quantization != nullptr
+                                     ? ynn_type_fp32
+                                     : ToYnnType(value_info.type);
+  LRT_TENSOR_RETURN_IF_ERROR(ValidateSubByteGather(
+      value_info, output_info, gathered_type, /*axis=*/0, op_name));
+  uint32_t gather_out_id =
+      gathered_type == output_type ? output_id : kInferredValueId;
+  LRT_TENSOR_RETURN_IF_ERROR(DefineGatherValues(
+      ctx.subgraph(), value_id, static_cast<int>(value_info.shape.size()),
+      ids_id, indices_rank, /*axis=*/0, /*batch_dims=*/0, gather_out_id,
+      op_name));
+  if (gathered_type != output_type) {
+    LRT_TENSOR_RETURN_IF_ERROR(ynn_define_convert(
+        ctx.subgraph(), gather_out_id, output_type, &output_id, /*flags=*/0))
+        << op_name;
+  }
   return absl::OkStatus();
 }
 
