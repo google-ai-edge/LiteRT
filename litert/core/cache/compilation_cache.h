@@ -64,7 +64,11 @@ class CompilationCache {
 
   // Returns the hash associated with the provided 'model'. The hash is
   // computed as the combined 'std::hash' of the following properties:
-  // - the serialized model buffer
+  // - the model content: the serialized model buffer or, if the buffer is
+  //   mapped from a file and was not modified in memory, the identity of the
+  //   file (device, inode, size, modification and status change times) and
+  //   the mapped range, so that a cache hit does not read (and fault into
+  //   memory) all the weights of the model. Not on Windows.
   // - the options used to compile the model
   // - the compiler plugin information
   // - TODO(b/414861277): Take runtime shapes into account
