@@ -37,7 +37,6 @@
 using litert::Error;
 using litert::Expected;
 using litert::mediatek::NeuronCompilationPtr;
-using litert::mediatek::NeuronExecutionPtr;
 using litert::mediatek::NeuronModelPtr;
 
 namespace {

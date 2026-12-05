@@ -72,8 +72,6 @@
 using litert::Error;
 using litert::Expected;
 using litert::mediatek::NeuronAdapterApi;
-using litert::mediatek::NeuronCompilationPtr;
-using litert::mediatek::NeuronModelPtr;
 using litert::mediatek::OperandMap;
 
 namespace {
