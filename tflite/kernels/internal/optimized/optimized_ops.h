@@ -3196,9 +3196,10 @@ inline void MaxPool(const PoolParams& params, const RuntimeShape& input_shape,
         for (int ph = h_start; ph < h_end; ++ph) {
           for (int pw = w_start; pw < w_end; ++pw) {
             int out_offset = NodeOffset(b, ph, pw, output_height, output_width);
+            // PropagateNaN so a NaN anywhere in the window gives NaN.
             out_mat.col(out_offset) =
                 out_mat.col(out_offset)
-                    .cwiseMax(in_mat.col(
+                    .cwiseMax<Eigen::PropagateNaN>(in_mat.col(
                         NodeOffset(b, h, w, input_height, input_width)));
           }
         }
