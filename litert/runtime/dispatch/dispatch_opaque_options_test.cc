@@ -76,6 +76,21 @@ TEST(DispatchDelegateOptionsTest, SetAllocBaseFd) {
   ASSERT_EQ(*alloc_base_fd, dummy_fd);
 }
 
+TEST(DispatchDelegateOptionsTest, SetAllocBaseOsFileHandle) {
+  auto options = DispatchDelegateOptions::Create();
+  ASSERT_TRUE(options);
+
+  auto unset = options->GetAllocBaseOsFileHandle();
+  ASSERT_TRUE(unset);
+  EXPECT_EQ(*unset, nullptr);
+
+  void* const dummy_handle = reinterpret_cast<void*>(0x1234);
+  ASSERT_TRUE(options->SetAllocBaseOsFileHandle(dummy_handle));
+  auto handle = options->GetAllocBaseOsFileHandle();
+  ASSERT_TRUE(handle);
+  EXPECT_EQ(*handle, dummy_handle);
+}
+
 TEST(DispatchDelegateOptionsTest, GetExecHandleNotFound) {
   auto options = DispatchDelegateOptions::Create();
   ASSERT_TRUE(options);

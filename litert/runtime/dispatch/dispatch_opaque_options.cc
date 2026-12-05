@@ -37,6 +37,8 @@ struct Payload {
   const void* alloc_base = nullptr;
   // File descriptor for the backing file of the allocation.
   int alloc_base_fd = -1;
+  // Windows OS file HANDLE for the backing file of the allocation, or null.
+  void* alloc_base_os_file_handle = nullptr;
   absl::flat_hash_map<std::string, LiteRtJitExecutable> jit_executable_handles;
   // Byte offset of alloc_base in the backing file when alloc_base_fd is used.
   size_t alloc_base_file_offset = 0;
@@ -88,6 +90,17 @@ Expected<void> DispatchDelegateOptions::SetAllocBaseFd(int alloc_base_fd) {
 Expected<int> DispatchDelegateOptions::GetAllocBaseFd() {
   LITERT_ASSIGN_OR_RETURN(Payload * payload, GetData<Payload>());
   return payload->alloc_base_fd;
+}
+
+Expected<void> DispatchDelegateOptions::SetAllocBaseOsFileHandle(
+    void* alloc_base_os_file_handle) {
+  LITERT_ASSIGN_OR_RETURN(Payload * payload, GetData<Payload>());
+  payload->alloc_base_os_file_handle = alloc_base_os_file_handle;
+  return {};
+}
+Expected<void*> DispatchDelegateOptions::GetAllocBaseOsFileHandle() {
+  LITERT_ASSIGN_OR_RETURN(Payload * payload, GetData<Payload>());
+  return payload->alloc_base_os_file_handle;
 }
 
 Expected<void> DispatchDelegateOptions::AddExecHandle(

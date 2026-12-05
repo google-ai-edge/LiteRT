@@ -32,8 +32,15 @@ extern "C" {
 
 // Current ABI version for LiteRT Dispatch interface tables.
 #define LITERT_DISPATCH_ABI_VERSION_MAJOR 1
-#define LITERT_DISPATCH_ABI_VERSION_MINOR 0
+#define LITERT_DISPATCH_ABI_VERSION_MINOR 1
 #define LITERT_DISPATCH_ABI_VERSION_PATCH 0
+
+// Dispatch ABI history (minor versions of major 1):
+//   1.1: LiteRtMemBuffer gained os_file_handle; LiteRtMemBuffer::fd is -1 on
+//        Windows. A Dispatch library learns the runtime's version from the
+//        litert_runtime_version argument of LiteRtDispatchQueryInterface and
+//        must not read os_file_handle from an older runtime.
+#define LITERT_DISPATCH_ABI_MINOR_MEM_BUFFER_OS_FILE_HANDLE 1
 
 // /////////////////////////////////////////////////////////////////////////////
 

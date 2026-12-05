@@ -49,6 +49,8 @@
 
 #if !defined(LITERT_WINDOWS_OS)
 #include <unistd.h>
+#else
+#include <io.h>  // _get_osfhandle
 #endif  // !defined(LITERT_WINDOWS_OS)
 
 #include "absl/functional/any_invocable.h"  // from @com_google_absl
@@ -1073,6 +1075,24 @@ int GetAllocationFd(const tflite::Allocation* allocation) {
   return -1;
 }
 
+#if defined(LITERT_WINDOWS_OS)
+// Returns the OS file HANDLE behind |fd|, or nullptr if there is none.
+//
+// Dispatch libraries get this HANDLE, never |fd|: a C runtime descriptor is an
+// index into the table of one CRT instance, so in a Dispatch DLL linked against
+// a different CRT (static /MT, debug /MDd, another toolchain) it is either not
+// open -- and the CRT fail-fasts the process (0xC0000409) -- or refers to an
+// unrelated file. |fd| must be a descriptor of THIS module's CRT, as the model
+// allocation's own descriptor is: tflite::MMAPAllocation dup()s it here.
+void* OsFileHandleFromFd(int fd) {
+  if (fd < 0) return nullptr;
+  const intptr_t handle = _get_osfhandle(fd);
+  // -1: no handle; -2: a standard stream not attached to one.
+  if (handle == -1 || handle == -2) return nullptr;
+  return reinterpret_cast<void*>(handle);
+}
+#endif  // defined(LITERT_WINDOWS_OS)
+
 Expected<ModelSourceInfo> GetModelSourceInfoFromAllocation(
     const tflite::Allocation* allocation) {
   if (allocation == nullptr ||
@@ -1377,8 +1397,20 @@ LiteRtCompiledModelT::Create(LiteRtEnvironmentT* env, LiteRtModel model,
                             DispatchDelegateOptions::Create());
     LITERT_RETURN_IF_ERROR(
         dispatch_options.SetAllocBase(compiled_model->GetModelBase()));
+    // The model file reaches the Dispatch library as a descriptor on POSIX and
+    // as an OS file HANDLE on Windows (see OsFileHandleFromFd).
+#if defined(LITERT_WINDOWS_OS)
+    const int dispatch_fd = -1;
+    void* const dispatch_os_file_handle =
+        OsFileHandleFromFd(compiled_model->fb_model_fd_);
     LITERT_RETURN_IF_ERROR(
-        dispatch_options.SetAllocBaseFd(compiled_model->fb_model_fd_));
+        dispatch_options.SetAllocBaseOsFileHandle(dispatch_os_file_handle));
+    const bool dispatch_file_backed = dispatch_os_file_handle != nullptr;
+#else
+    const int dispatch_fd = compiled_model->fb_model_fd_;
+    const bool dispatch_file_backed = dispatch_fd >= 0;
+#endif  // defined(LITERT_WINDOWS_OS)
+    LITERT_RETURN_IF_ERROR(dispatch_options.SetAllocBaseFd(dispatch_fd));
 #if !defined(LITERT_DISABLE_NPU)
     if (compiled_model->apply_plugins_result_.has_value()) {
       for (const auto& [name, handle] :
@@ -1387,8 +1419,7 @@ LiteRtCompiledModelT::Create(LiteRtEnvironmentT* env, LiteRtModel model,
       }
     }
 #endif  // !defined(LITERT_DISABLE_NPU)
-    if (compiled_model->fb_model_fd_ >= 0 &&
-        compiled_model->fb_model_size_ > 0) {
+    if (dispatch_file_backed && compiled_model->fb_model_size_ > 0) {
       LITERT_RETURN_IF_ERROR(dispatch_options.SetAllocBaseFileOffset(
           compiled_model->fb_model_file_offset_));
       LITERT_RETURN_IF_ERROR(
