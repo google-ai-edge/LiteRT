@@ -148,7 +148,18 @@ class YnnpackRunner : public NnpackRunner {
     return *this;
   }
 
+  // Sets the private worker thread count and clears any previously bound
+  // external or owned threadpool so `CreateRuntime()` rebuilds it cleanly.
+  absl::Status SetNumThreads(size_t num_threads) override {
+    LRT_TENSOR_RETURN_IF_ERROR(NnpackRunner::SetNumThreads(num_threads));
+    external_threadpool_ = nullptr;
+    threadpool_.reset();
+    scheduler_.reset();
+    return absl::OkStatus();
+  }
+
   // Binds an externally owned `ynn_threadpool_t` (must outlive this runner).
+  // Passing `nullptr` resets to single-threaded execution (`num_threads_ = 1`).
   // Must be called before `PrepareRuntime()` / `Run()`.
   absl::Status SetThreadpool(ynn_threadpool_t threadpool) {
     if (runtime_prepared_) {
@@ -156,6 +167,11 @@ class YnnpackRunner : public NnpackRunner {
           "SetThreadpool must be called before the runtime is prepared.");
     }
     external_threadpool_ = threadpool;
+    threadpool_.reset();
+    scheduler_.reset();
+    if (threadpool == nullptr) {
+      num_threads_ = 1;
+    }
     return absl::OkStatus();
   }
 
