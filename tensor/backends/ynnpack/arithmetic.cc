@@ -191,7 +191,7 @@ absl::StatusOr<uint32_t> DefineScalarConstant(YnnpackBuildContext& ctx,
 // nothing would write to `output_id`.
 absl::Status ApplyActivationBounds(YnnpackBuildContext& ctx, uint32_t input_id,
                                    const NnpackActivationBounds& bounds,
-                                   uint32_t output_id,
+                                   uint32_t* output_id,
                                    absl::string_view op_name) {
   const bool has_min = bounds.min > -std::numeric_limits<float>::infinity();
   const bool has_max = bounds.max < std::numeric_limits<float>::infinity();
@@ -199,7 +199,7 @@ absl::Status ApplyActivationBounds(YnnpackBuildContext& ctx, uint32_t input_id,
   if (has_min) {
     LRT_TENSOR_ASSIGN_OR_RETURN(const uint32_t min_id,
                                 DefineScalarConstant(ctx, bounds.min));
-    uint32_t clamped_id = has_max ? kInferredValueId : output_id;
+    uint32_t clamped_id = has_max ? kInferredValueId : *output_id;
     LRT_TENSOR_RETURN_IF_ERROR(ynn_define_binary(ctx.subgraph(), ynn_binary_max,
                                                  current_id, min_id,
                                                  &clamped_id, /*flags=*/0))
@@ -209,13 +209,22 @@ absl::Status ApplyActivationBounds(YnnpackBuildContext& ctx, uint32_t input_id,
   if (has_max) {
     LRT_TENSOR_ASSIGN_OR_RETURN(const uint32_t max_id,
                                 DefineScalarConstant(ctx, bounds.max));
-    uint32_t clamped_id = output_id;
+    uint32_t clamped_id = *output_id;
     LRT_TENSOR_RETURN_IF_ERROR(ynn_define_binary(ctx.subgraph(), ynn_binary_min,
                                                  current_id, max_id,
                                                  &clamped_id, /*flags=*/0))
         << op_name;
+    current_id = clamped_id;
   }
+  *output_id = current_id;
   return absl::OkStatus();
+}
+
+absl::Status ApplyActivationBounds(YnnpackBuildContext& ctx, uint32_t input_id,
+                                   const NnpackActivationBounds& bounds,
+                                   uint32_t output_id,
+                                   absl::string_view op_name) {
+  return ApplyActivationBounds(ctx, input_id, bounds, &output_id, op_name);
 }
 
 absl::Status AddBinaryNode(ynn_binary_operator op_type, const BinaryIOIds& io,
@@ -437,15 +446,14 @@ absl::Status DefineQuantizedFullyConnected(
           "block_size %zu",
           op_name, stored_scales.size(), channels, reduction, block_size));
     }
-    // One scale per channel and block: [N, K / block_size]. The scales are
-    // stored channel major whatever the layout of the weights.
-    LRT_TENSOR_ASSIGN_OR_RETURN(
-        const uint32_t weights_scale_id,
-        ctx.DefineConstant(stored_scales.data(),
-                           stored_scales.size() * sizeof(float), Type::kFP32,
-                           /*shape=*/{channels, num_blocks}));
-
     if (weights.buffer == nullptr) {
+      // One scale per channel and block: [N, K / block_size]. The scales are
+      // stored channel major whatever the layout of the weights.
+      LRT_TENSOR_ASSIGN_OR_RETURN(
+          const uint32_t weights_scale_id,
+          ctx.DefineConstant(stored_scales.data(),
+                             stored_scales.size() * sizeof(float), Type::kFP32,
+                             /*shape=*/{channels, num_blocks}));
       LRT_TENSOR_RETURN_IF_ERROR(ynn::define_blockwise_dot(
           sg, quantized_input_id, input_zero_point_id, input_scale_id,
           weights_id, /*b_zero_point_id=*/YNN_INVALID_VALUE_ID,
@@ -460,8 +468,20 @@ absl::Status DefineQuantizedFullyConnected(
     // Factoring zero points this way keeps `b` in its packed int8/int4/int2
     // layout (0 bytes of static weight expansion) and avoids runtime sub-byte
     // promotion in YNNPACK's `colsum` reduction.
+    //
+    // On x86 microarchitectures where YNNPACK selects a `transpose_a` dot
+    // kernel (such as int8xint8 on AVX2/AVX512BW or uint8xint4 on AVXVNNI),
+    // Slinky loop fusion requires matching block counts across blockwise dots
+    // in the same subgraph (e.g. GGUF `Q6_K`/`Q3_K`/`Q2_K` block-16 alongside
+    // `Q8_0`/`Q5_K`/`Q4_K` block-32). Canonicalizing block sizes that are
+    // multiples of 16 to block-16 leaves the raw/packed `[K, N]` weights
+    // untouched while unifying their block grids.
     const ynn_type storage_type =
         YnnpackBuildContext::GetQuantizedStorageType(weights);
+    const size_t eff_block_size =
+        (block_size > 16 && block_size % 16 == 0) ? 16 : block_size;
+    const size_t subblocks = block_size / eff_block_size;
+    const size_t eff_num_blocks = num_blocks * subblocks;
     const LockedBufferSpan<const uint8_t> locked =
         weights.buffer->Lock().As<const uint8_t>();
     const uint8_t* raw = locked.data();
@@ -477,10 +497,14 @@ absl::Status DefineQuantizedFullyConnected(
           locked.size(), expected_bytes));
     }
 
+    std::vector<float> expanded_scales;
+    if (subblocks > 1) {
+      expanded_scales.resize(channels * eff_num_blocks);
+    }
     std::vector<float> col_sums(channels, 0.0f);
     std::vector<float> mins_bn;
     if (!is_symmetric) {
-      mins_bn.resize(num_blocks * channels, 0.0f);
+      mins_bn.resize(eff_num_blocks * channels, 0.0f);
     }
     for (size_t n = 0; n < channels; ++n) {
       double col_sum_n = 0.0;
@@ -489,8 +513,15 @@ absl::Status DefineQuantizedFullyConnected(
         const float scale = stored_scales[param_idx];
         const float zp = is_symmetric ? 0.0f : zps_float[param_idx];
         const float min_nb = is_symmetric ? 0.0f : (-scale * zp);
+        if (subblocks > 1) {
+          for (size_t s = 0; s < subblocks; ++s) {
+            expanded_scales[n * eff_num_blocks + b * subblocks + s] = scale;
+          }
+        }
         if (!is_symmetric) {
-          mins_bn[b * channels + n] = min_nb;
+          for (size_t s = 0; s < subblocks; ++s) {
+            mins_bn[(b * subblocks + s) * channels + n] = min_nb;
+          }
         }
         int64_t block_q_sum = 0;
         const size_t k_base = b * block_size;
@@ -508,16 +539,25 @@ absl::Status DefineQuantizedFullyConnected(
       col_sums[n] = static_cast<float>(col_sum_n);
     }
 
+    const absl::Span<const float> eff_scales =
+        subblocks > 1 ? absl::MakeConstSpan(expanded_scales) : stored_scales;
+    LRT_TENSOR_ASSIGN_OR_RETURN(
+        const uint32_t weights_scale_id,
+        ctx.DefineConstant(eff_scales.data(), eff_scales.size() * sizeof(float),
+                           Type::kFP32,
+                           /*shape=*/{channels, eff_num_blocks}));
+
     uint32_t dot_id = kInferredValueId;
     LRT_TENSOR_RETURN_IF_ERROR(ynn::define_blockwise_dot(
         sg, quantized_input_id, /*a_zero_point_id=*/YNN_INVALID_VALUE_ID,
         /*a_scale_id=*/YNN_INVALID_VALUE_ID, weights_id,
-        /*b_zero_point_id=*/YNN_INVALID_VALUE_ID, weights_scale_id, block_size,
-        /*bias_id=*/YNN_INVALID_VALUE_ID, ynn_type_fp32, dot_id))
+        /*b_zero_point_id=*/YNN_INVALID_VALUE_ID, weights_scale_id,
+        eff_block_size, /*bias_id=*/YNN_INVALID_VALUE_ID, ynn_type_fp32,
+        dot_id))
         << op_name;
 
     if (!is_symmetric) {
-      const size_t split_dims[2] = {0, block_size};
+      const size_t split_dims[2] = {0, eff_block_size};
       uint32_t a_split_id = kInferredValueId;
       LRT_TENSOR_RETURN_IF_ERROR(
           ynn_define_split_dim(sg, /*axis=*/-1, /*num_splits=*/2, split_dims,
@@ -535,7 +575,8 @@ absl::Status DefineQuantizedFullyConnected(
       LRT_TENSOR_ASSIGN_OR_RETURN(
           const uint32_t mins_bn_id,
           ctx.DefineConstant(mins_bn.data(), mins_bn.size() * sizeof(float),
-                             Type::kFP32, /*shape=*/{num_blocks, channels}));
+                             Type::kFP32,
+                             /*shape=*/{eff_num_blocks, channels}));
       uint32_t affine_dot_id = kInferredValueId;
       LRT_TENSOR_RETURN_IF_ERROR(
           ynn_define_dot(sg, /*num_k_dims=*/1, sum_a_fp32_id, mins_bn_id,
@@ -1011,20 +1052,349 @@ absl::Status OpMixin<AveragePool2DOperation, YnnpackMixinTag>::ToYnnpack(
   return ApplyActivationBounds(ctx, result_id, bounds, io.output, op_name);
 }
 
+namespace {
+
+absl::StatusOr<uint32_t> DefineConstantOfType(YnnpackBuildContext& ctx,
+                                              float value, ynn_type type,
+                                              absl::string_view op_name) {
+  LRT_TENSOR_ASSIGN_OR_RETURN(const uint32_t fp32_id,
+                              DefineScalarConstant(ctx, value));
+  if (type == ynn_type_fp32) {
+    return fp32_id;
+  }
+  uint32_t converted_id = kInferredValueId;
+  LRT_TENSOR_RETURN_IF_ERROR(ynn_define_convert(ctx.subgraph(), fp32_id, type,
+                                                &converted_id, /*flags=*/0))
+      << op_name;
+  return converted_id;
+}
+
+// Extracts `[N, H_out, W_out, kh, kw, C_in]` sliding windows from an NHWC
+// `input_id` using `ynn_define_stencil_copy`.
+absl::StatusOr<uint32_t> DefineStencil2D(YnnpackBuildContext& ctx,
+                                         uint32_t input_id, ynn_type input_type,
+                                         Padding padding, float padding_value,
+                                         int filter_h, int filter_w,
+                                         int stride_h, int stride_w,
+                                         int dilation_h, int dilation_w,
+                                         absl::string_view op_name) {
+  if (filter_h <= 0 || filter_w <= 0 || stride_h <= 0 || stride_w <= 0 ||
+      dilation_h <= 0 || dilation_w <= 0) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "%s: filter (%d, %d), stride (%d, %d), and dilation (%d, %d) must be "
+        "positive",
+        op_name, filter_h, filter_w, stride_h, stride_w, dilation_h,
+        dilation_w));
+  }
+  uint32_t padding_id = YNN_INVALID_VALUE_ID;
+  if (padding == kPaddingSame) {
+    LRT_TENSOR_ASSIGN_OR_RETURN(
+        padding_id,
+        DefineConstantOfType(ctx, padding_value, input_type, op_name));
+  } else if (padding != kPaddingValid) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("%s: unsupported padding mode", op_name));
+  }
+
+  const int32_t stencil_axes[] = {1, 2};
+  const int32_t new_axes[] = {3, 4};
+  const size_t stencil_dims[] = {static_cast<size_t>(filter_h),
+                                 static_cast<size_t>(filter_w)};
+  const size_t stencil_strides[] = {static_cast<size_t>(stride_h),
+                                    static_cast<size_t>(stride_w)};
+  const size_t stencil_dilations[] = {static_cast<size_t>(dilation_h),
+                                      static_cast<size_t>(dilation_w)};
+  uint32_t stencil_id = kInferredValueId;
+  LRT_TENSOR_RETURN_IF_ERROR(ynn_define_stencil_copy(
+      ctx.subgraph(), /*num_stencils=*/2, stencil_axes, new_axes, stencil_dims,
+      stencil_strides, stencil_dilations, input_id, padding_id, &stencil_id,
+      /*flags=*/0))
+      << op_name;
+  return stencil_id;
+}
+
+// Lowers standard (`groups == 1`) or grouped (`groups > 1`) 2D convolution
+// where `filter_id` has shape `[C_out, kh, kw, C_in / groups]`.
+absl::Status DefineConv2DImpl(YnnpackBuildContext& ctx, uint32_t input_id,
+                              ynn_type input_type, ynn_type output_type,
+                              uint32_t filter_id, uint32_t bias_id,
+                              int filter_h, int filter_w, size_t groups,
+                              size_t group_input_channels,
+                              size_t group_output_channels, Padding padding,
+                              int stride_h, int stride_w, int dilation_h,
+                              int dilation_w, FusedActivation activation,
+                              uint32_t output_id, absl::string_view op_name) {
+  LRT_TENSOR_ASSIGN_OR_RETURN(
+      uint32_t stenciled_id,
+      DefineStencil2D(ctx, input_id, input_type, padding, /*padding_value=*/0.f,
+                      filter_h, filter_w, stride_h, stride_w, dilation_h,
+                      dilation_w, op_name));
+
+  uint32_t transposed_filter_id = kInferredValueId;
+  if (groups == 1) {
+    const int32_t swap_co_ci[4] = {1, 2, 3, 0};
+    LRT_TENSOR_RETURN_IF_ERROR(ynn_define_static_transpose(
+        ctx.subgraph(), /*num_dims=*/4, swap_co_ci, filter_id,
+        &transposed_filter_id, /*flags=*/0))
+        << op_name;
+  } else {
+    // `[N, H, W, kh, kw, C_in]` -> `[N, H, W, kh, kw, G, 1, C_in/G]` ->
+    // `[N, H, W, G, 1, kh, kw, C_in/G]`.
+    const size_t input_split[] = {groups, 1, group_input_channels};
+    uint32_t split_input_id = kInferredValueId;
+    LRT_TENSOR_RETURN_IF_ERROR(ynn_define_split_dim(
+        ctx.subgraph(), /*axis=*/5, /*num_splits=*/3, input_split, stenciled_id,
+        &split_input_id, /*flags=*/0))
+        << op_name;
+    const int32_t input_perm[8] = {0, 1, 2, 5, 6, 3, 4, 7};
+    uint32_t transposed_input_id = kInferredValueId;
+    LRT_TENSOR_RETURN_IF_ERROR(ynn_define_static_transpose(
+        ctx.subgraph(), /*num_dims=*/8, input_perm, split_input_id,
+        &transposed_input_id, /*flags=*/0))
+        << op_name;
+    stenciled_id = transposed_input_id;
+
+    // `[C_out, kh, kw, C_in/G]` -> `[G, C_out/G, kh, kw, C_in/G]` ->
+    // `[G, kh, kw, C_in/G, C_out/G]`.
+    const size_t filter_split[] = {groups, group_output_channels};
+    uint32_t split_filter_id = kInferredValueId;
+    LRT_TENSOR_RETURN_IF_ERROR(ynn_define_split_dim(
+        ctx.subgraph(), /*axis=*/0, /*num_splits=*/2, filter_split, filter_id,
+        &split_filter_id, /*flags=*/0))
+        << op_name;
+    const int32_t swap_co_ci[5] = {0, 2, 3, 4, 1};
+    LRT_TENSOR_RETURN_IF_ERROR(ynn_define_static_transpose(
+        ctx.subgraph(), /*num_dims=*/5, swap_co_ci, split_filter_id,
+        &transposed_filter_id, /*flags=*/0))
+        << op_name;
+
+    if (bias_id != YNN_INVALID_VALUE_ID) {
+      const size_t bias_split[] = {groups, 1, group_output_channels};
+      uint32_t split_bias_id = kInferredValueId;
+      LRT_TENSOR_RETURN_IF_ERROR(ynn_define_split_dim(
+          ctx.subgraph(), /*axis=*/0, /*num_splits=*/3, bias_split, bias_id,
+          &split_bias_id, /*flags=*/0))
+          << op_name;
+      bias_id = split_bias_id;
+    }
+  }
+
+  const NnpackActivationBounds bounds = GetActivationBounds(activation);
+  const bool needs_clamp = NeedsClamp(bounds);
+  const bool needs_convert = output_type != ynn_type_fp32;
+  const bool needs_fuse = groups != 1;
+
+  uint32_t dot_out_id = (needs_fuse || needs_clamp || needs_convert)
+                            ? kInferredValueId
+                            : output_id;
+  LRT_TENSOR_RETURN_IF_ERROR(ynn_define_dot(ctx.subgraph(), /*num_k_dims=*/3,
+                                            stenciled_id, transposed_filter_id,
+                                            bias_id, &dot_out_id, /*flags=*/0))
+      << op_name;
+
+  uint32_t post_dot_id = dot_out_id;
+  if (needs_fuse) {
+    uint32_t fused_id =
+        (needs_clamp || needs_convert) ? kInferredValueId : output_id;
+    LRT_TENSOR_RETURN_IF_ERROR(
+        ynn_define_fuse_dim(ctx.subgraph(), /*first_axis=*/3, /*axes_count=*/3,
+                            post_dot_id, &fused_id, /*flags=*/0))
+        << op_name;
+    post_dot_id = fused_id;
+  }
+  if (needs_clamp) {
+    uint32_t clamped_id = needs_convert ? kInferredValueId : output_id;
+    LRT_TENSOR_RETURN_IF_ERROR(
+        ApplyActivationBounds(ctx, post_dot_id, bounds, &clamped_id, op_name));
+    post_dot_id = clamped_id;
+  }
+  if (needs_convert) {
+    uint32_t converted_id = output_id;
+    LRT_TENSOR_RETURN_IF_ERROR(ynn_define_convert(
+        ctx.subgraph(), post_dot_id, output_type, &converted_id, /*flags=*/0))
+        << op_name;
+  }
+  return absl::OkStatus();
+}
+
+struct Conv2DIO {
+  const graph::TensorInformation* input_info = nullptr;
+  const graph::TensorInformation* filter_info = nullptr;
+  uint32_t input_id = YNN_INVALID_VALUE_ID;
+  uint32_t filter_id = YNN_INVALID_VALUE_ID;
+  uint32_t bias_id = YNN_INVALID_VALUE_ID;
+  uint32_t output_id = YNN_INVALID_VALUE_ID;
+  ynn_type input_type = ynn_type_invalid;
+  ynn_type output_type = ynn_type_invalid;
+};
+
+absl::StatusOr<Conv2DIO> PrepareConv2DIO(const graph::Operation& op,
+                                         YnnpackBuildContext& ctx,
+                                         absl::string_view op_name) {
+  if (op.inputs.size() < 2 || op.inputs.size() > 3) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "%s expects 2 or 3 inputs (input, filter[, bias])", op_name));
+  }
+  LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& input_info,
+                              graph::GetInfo(op.inputs[0]));
+  LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& filter_info,
+                              graph::GetInfo(op.inputs[1]));
+  if (input_info.shape.size() != 4 || filter_info.shape.size() != 4) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "%s expects rank-4 NHWC input and rank-4 filter", op_name));
+  }
+  LRT_TENSOR_ASSIGN_OR_RETURN(const uint32_t input_id,
+                              ctx.DefineValue(op.inputs[0]));
+  LRT_TENSOR_ASSIGN_OR_RETURN(const uint32_t filter_id,
+                              ctx.DefineValue(op.inputs[1]));
+  uint32_t bias_id = YNN_INVALID_VALUE_ID;
+  if (op.inputs.size() == 3 && op.inputs[2].group != nullptr) {
+    LRT_TENSOR_ASSIGN_OR_RETURN(bias_id, ctx.DefineValue(op.inputs[2]));
+  }
+  LRT_TENSOR_ASSIGN_OR_RETURN(const uint32_t output_id,
+                              DefineSingleOutput(op, ctx, op_name));
+  LRT_TENSOR_ASSIGN_OR_RETURN(std::vector<graph::Tensor> outputs,
+                              graph::GetOutputs(op));
+  LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& output_info,
+                              graph::GetInfo(outputs.front()));
+  const ynn_type input_type = input_info.quantization != nullptr
+                                  ? ynn_type_fp32
+                                  : ToYnnType(input_info.type);
+  const ynn_type output_type = output_info.quantization != nullptr
+                                   ? ynn_type_fp32
+                                   : ToYnnType(output_info.type);
+  if (input_type == ynn_type_invalid || output_type == ynn_type_invalid) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("%s: unsupported tensor type", op_name));
+  }
+  return Conv2DIO{
+      .input_info = &input_info,
+      .filter_info = &filter_info,
+      .input_id = input_id,
+      .filter_id = filter_id,
+      .bias_id = bias_id,
+      .output_id = output_id,
+      .input_type = input_type,
+      .output_type = output_type,
+  };
+}
+
+}  // namespace
+
 absl::Status OpMixin<MaxPool2DOperation, YnnpackMixinTag>::ToYnnpack(
     const graph::Operation& op, YnnpackBuildContext& ctx) const {
-  return absl::UnimplementedError("MaxPool2D is not supported in YNNPACK.");
+  constexpr absl::string_view op_name = "MaxPool2D";
+  LRT_TENSOR_ASSIGN_OR_RETURN(const MaxPool2DOperation& op_data,
+                              op.As<MaxPool2DOperation>());
+  LRT_TENSOR_ASSIGN_OR_RETURN(const UnaryIOIds io,
+                              PrepareUnaryIO(op, ctx, op_name));
+  LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& input_info,
+                              graph::GetInfo(op.inputs[0]));
+  if (input_info.shape.size() != 4) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("%s expects rank-4 NHWC input, got rank %d", op_name,
+                        input_info.shape.size()));
+  }
+  const ynn_type type = ToYnnType(input_info.type);
+  if (type != ynn_type_fp32 && type != ynn_type_fp16 && type != ynn_type_bf16) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "%s: unsupported input type (expected float)", op_name));
+  }
+  LRT_TENSOR_ASSIGN_OR_RETURN(
+      const uint32_t stencil_id,
+      DefineStencil2D(ctx, io.input, type, op_data.padding,
+                      -std::numeric_limits<float>::infinity(),
+                      op_data.filter_height, op_data.filter_width,
+                      op_data.stride_h, op_data.stride_w, /*dilation_h=*/1,
+                      /*dilation_w=*/1, op_name));
+  const NnpackActivationBounds bounds = GetActivationBounds(op_data.activation);
+  const bool needs_clamp = NeedsClamp(bounds);
+  uint32_t result_id = needs_clamp ? kInferredValueId : io.output;
+  const int32_t reduce_axes[] = {3, 4};
+  LRT_TENSOR_RETURN_IF_ERROR(ynn_define_reduce(
+      ctx.subgraph(), ynn_reduce_max, /*num_axes=*/2, reduce_axes, stencil_id,
+      /*input_b_id=*/YNN_INVALID_VALUE_ID, &result_id, /*flags=*/0))
+      << op_name;
+  if (!needs_clamp) {
+    return absl::OkStatus();
+  }
+  return ApplyActivationBounds(ctx, result_id, bounds, io.output, op_name);
 }
 
 absl::Status OpMixin<Conv2DOperation, YnnpackMixinTag>::ToYnnpack(
     const graph::Operation& op, YnnpackBuildContext& ctx) const {
-  return absl::UnimplementedError("Conv2D is not supported in YNNPACK.");
+  constexpr absl::string_view op_name = "Conv2D";
+  LRT_TENSOR_ASSIGN_OR_RETURN(const Conv2DOperation& op_data,
+                              op.As<Conv2DOperation>());
+  LRT_TENSOR_ASSIGN_OR_RETURN(const Conv2DIO io,
+                              PrepareConv2DIO(op, ctx, op_name));
+  const int32_t input_channels = io.input_info->shape[3];
+  const int32_t output_channels = io.filter_info->shape[0];
+  const int32_t filter_h = io.filter_info->shape[1];
+  const int32_t filter_w = io.filter_info->shape[2];
+  const int32_t group_ci = io.filter_info->shape[3];
+  if (input_channels <= 0 || output_channels <= 0 || group_ci <= 0 ||
+      input_channels % group_ci != 0) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "%s: invalid channels input=%d, output=%d, filter_ci=%d", op_name,
+        input_channels, output_channels, group_ci));
+  }
+  const int32_t groups = input_channels / group_ci;
+  if (output_channels % groups != 0) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "%s: output channels (%d) must be divisible by groups (%d)", op_name,
+        output_channels, groups));
+  }
+
+  return DefineConv2DImpl(
+      ctx, io.input_id, io.input_type, io.output_type, io.filter_id, io.bias_id,
+      filter_h, filter_w, static_cast<size_t>(groups),
+      static_cast<size_t>(group_ci),
+      static_cast<size_t>(output_channels / groups), op_data.padding,
+      op_data.stride_h, op_data.stride_w, op_data.dilation_h_factor,
+      op_data.dilation_w_factor, op_data.activation, io.output_id, op_name);
 }
 
 absl::Status OpMixin<DepthwiseConv2DOperation, YnnpackMixinTag>::ToYnnpack(
     const graph::Operation& op, YnnpackBuildContext& ctx) const {
-  return absl::UnimplementedError(
-      "DepthwiseConv2D is not supported in YNNPACK.");
+  constexpr absl::string_view op_name = "DepthwiseConv2D";
+  LRT_TENSOR_ASSIGN_OR_RETURN(const DepthwiseConv2DOperation& op_data,
+                              op.As<DepthwiseConv2DOperation>());
+  LRT_TENSOR_ASSIGN_OR_RETURN(const Conv2DIO io,
+                              PrepareConv2DIO(op, ctx, op_name));
+  if (io.filter_info->shape[0] != 1) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "%s expects rank-4 NHWC input and [1, kh, kw, C_out] filter", op_name));
+  }
+  const int32_t input_channels = io.input_info->shape[3];
+  const int32_t filter_h = io.filter_info->shape[1];
+  const int32_t filter_w = io.filter_info->shape[2];
+  const int32_t output_channels = io.filter_info->shape[3];
+  const int32_t depth_multiplier = op_data.depth_multiplier;
+  if (input_channels <= 0 || output_channels <= 0 || depth_multiplier <= 0 ||
+      static_cast<int64_t>(input_channels) * depth_multiplier !=
+          output_channels) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "%s: filter channels (%d) != input_channels (%d) * "
+        "depth_multiplier (%d)",
+        op_name, output_channels, input_channels, depth_multiplier));
+  }
+
+  // `[1, kh, kw, C_in * dm]` -> `[C_in * dm, kh, kw, 1]`.
+  const int32_t swap_dims[4] = {3, 1, 2, 0};
+  uint32_t transposed_filter_id = kInferredValueId;
+  LRT_TENSOR_RETURN_IF_ERROR(ynn_define_static_transpose(
+      ctx.subgraph(), /*num_dims=*/4, swap_dims, io.filter_id,
+      &transposed_filter_id, /*flags=*/0))
+      << op_name;
+
+  return DefineConv2DImpl(
+      ctx, io.input_id, io.input_type, io.output_type, transposed_filter_id,
+      io.bias_id, filter_h, filter_w, static_cast<size_t>(input_channels),
+      /*group_input_channels=*/1, static_cast<size_t>(depth_multiplier),
+      op_data.padding, op_data.stride_h, op_data.stride_w,
+      op_data.dilation_h_factor, op_data.dilation_w_factor, op_data.activation,
+      io.output_id, op_name);
 }
 
 absl::Status OpMixin<TransposeConvOperation, YnnpackMixinTag>::ToYnnpack(
@@ -2124,6 +2494,212 @@ absl::Status OpMixin<IdentityOperation, YnnpackMixinTag>::ToYnnpack(
       ynn_define_copy(ctx.subgraph(), io.input, &output_id, /*flags=*/0))
       << op_name;
   return absl::OkStatus();
+}
+
+namespace {
+
+absl::StatusOr<uint32_t> ExpandLeadingDimsToRank(YnnpackBuildContext& ctx,
+                                                 uint32_t value_id,
+                                                 int current_rank,
+                                                 int target_rank,
+                                                 absl::string_view op_name) {
+  if (current_rank >= target_rank) {
+    return value_id;
+  }
+  const int diff = target_rank - current_rank;
+  std::vector<int32_t> new_axes(diff);
+  std::iota(new_axes.begin(), new_axes.end(), 0);
+  uint32_t expanded_id = kInferredValueId;
+  LRT_TENSOR_RETURN_IF_ERROR(ynn_define_static_expand_dims(
+      ctx.subgraph(), new_axes.size(), new_axes.data(), value_id, &expanded_id,
+      /*flags=*/0))
+      << op_name;
+  return expanded_id;
+}
+
+absl::Status DefineSelectImpl(const graph::Operation& op,
+                              YnnpackBuildContext& ctx,
+                              bool allow_general_broadcast,
+                              absl::string_view op_name) {
+  if (op.inputs.size() != 3) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("%s expects 3 inputs (condition, a, b)", op_name));
+  }
+  LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& cond_info,
+                              graph::GetInfo(op.inputs[0]));
+  LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& a_info,
+                              graph::GetInfo(op.inputs[1]));
+  LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& b_info,
+                              graph::GetInfo(op.inputs[2]));
+  LRT_TENSOR_ASSIGN_OR_RETURN(std::vector<graph::Tensor> outputs,
+                              graph::GetOutputs(op));
+  if (outputs.empty()) {
+    return absl::NotFoundError(absl::StrFormat("%s missing outputs", op_name));
+  }
+  LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& output_info,
+                              graph::GetInfo(outputs.front()));
+  if (cond_info.type != Type::kBOOL || cond_info.quantization != nullptr) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("%s condition must be unquantized BOOL", op_name));
+  }
+  const auto effective_ynn_type = [](const graph::TensorInformation& info) {
+    return info.quantization != nullptr ? ynn_type_fp32 : ToYnnType(info.type);
+  };
+  const ynn_type a_ynn_type = effective_ynn_type(a_info);
+  const ynn_type b_ynn_type = effective_ynn_type(b_info);
+  const ynn_type output_ynn_type = effective_ynn_type(output_info);
+  if (a_ynn_type == ynn_type_invalid || a_ynn_type != b_ynn_type ||
+      a_ynn_type != output_ynn_type) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "%s: unsupported or mismatched operand types", op_name));
+  }
+  if (YnnpackBuildContext::ElementsPerByte(output_ynn_type) > 1) {
+    return absl::UnimplementedError(absl::StrFormat(
+        "%s does not support sub-byte element types in YNNPACK", op_name));
+  }
+
+  LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t cond_id, ctx.DefineValue(op.inputs[0]));
+  LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t a_id, ctx.DefineValue(op.inputs[1]));
+  LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t b_id, ctx.DefineValue(op.inputs[2]));
+  LRT_TENSOR_ASSIGN_OR_RETURN(uint32_t output_id,
+                              ctx.DefineValue(outputs.front()));
+
+  const int output_rank = static_cast<int>(output_info.shape.size());
+  const int cond_rank = static_cast<int>(cond_info.shape.size());
+
+  // Normalize non-zero boolean bytes (`uint8` -> `int32`) to `{0, 1}` so
+  // `cond == true` indexes slot `1` (`a`) and `cond == false` indexes slot `0`
+  // (`b`) in `ynn_define_gather`.
+  uint32_t cond_i32_id = kInferredValueId;
+  LRT_TENSOR_RETURN_IF_ERROR(ynn_define_convert(
+      ctx.subgraph(), cond_id, ynn_type_int32, &cond_i32_id, /*flags=*/0))
+      << op_name;
+  const int32_t one_i32 = 1;
+  LRT_TENSOR_ASSIGN_OR_RETURN(
+      const uint32_t one_id,
+      ctx.DefineConstant(&one_i32, sizeof(one_i32), Type::kI32, /*shape=*/{}));
+  uint32_t norm_cond_id = kInferredValueId;
+  LRT_TENSOR_RETURN_IF_ERROR(ynn_define_binary(ctx.subgraph(), ynn_binary_min,
+                                               cond_i32_id, one_id,
+                                               &norm_cond_id, /*flags=*/0))
+      << op_name;
+
+  if (!allow_general_broadcast && cond_rank == 1 && output_rank > 1) {
+    // TFLite `Select` allows a 1-D `[D_0]` condition to select whole slices
+    // along the outermost dimension.
+    LRT_TENSOR_ASSIGN_OR_RETURN(
+        norm_cond_id,
+        DefineBroadcastOperand(ctx, norm_cond_id, op.inputs[0],
+                               absl::MakeConstSpan(output_info.shape).first(1),
+                               op_name));
+    std::vector<int32_t> trailing_axes(output_rank - 1);
+    std::iota(trailing_axes.begin(), trailing_axes.end(), 1);
+    uint32_t expanded_cond_id = kInferredValueId;
+    LRT_TENSOR_RETURN_IF_ERROR(ynn_define_static_expand_dims(
+        ctx.subgraph(), trailing_axes.size(), trailing_axes.data(),
+        norm_cond_id, &expanded_cond_id, /*flags=*/0))
+        << op_name;
+    norm_cond_id = expanded_cond_id;
+  } else {
+    LRT_TENSOR_ASSIGN_OR_RETURN(
+        norm_cond_id, DefineBroadcastOperand(ctx, norm_cond_id, op.inputs[0],
+                                             output_info.shape, op_name));
+    LRT_TENSOR_ASSIGN_OR_RETURN(
+        norm_cond_id, ExpandLeadingDimsToRank(ctx, norm_cond_id, cond_rank,
+                                              output_rank, op_name));
+  }
+
+  LRT_TENSOR_ASSIGN_OR_RETURN(
+      a_id, DefineBroadcastOperand(ctx, a_id, op.inputs[1], output_info.shape,
+                                   op_name));
+  LRT_TENSOR_ASSIGN_OR_RETURN(
+      a_id,
+      ExpandLeadingDimsToRank(ctx, a_id, static_cast<int>(a_info.shape.size()),
+                              output_rank, op_name));
+  LRT_TENSOR_ASSIGN_OR_RETURN(
+      b_id, DefineBroadcastOperand(ctx, b_id, op.inputs[2], output_info.shape,
+                                   op_name));
+  LRT_TENSOR_ASSIGN_OR_RETURN(
+      b_id,
+      ExpandLeadingDimsToRank(ctx, b_id, static_cast<int>(b_info.shape.size()),
+                              output_rank, op_name));
+
+  // Align non-concatenated extents between `a` and `b` before concatenating
+  // `[1, ...]` slices into `[2, ...]`.
+  if (output_rank > 0) {
+    std::vector<int32_t> all_axes(output_rank);
+    std::iota(all_axes.begin(), all_axes.end(), 0);
+    uint32_t a_bcast_id = kInferredValueId;
+    LRT_TENSOR_RETURN_IF_ERROR(ynn_define_broadcast_like(
+        ctx.subgraph(), all_axes.size(), all_axes.data(), a_id, b_id,
+        &a_bcast_id, /*flags=*/0))
+        << op_name;
+    uint32_t b_bcast_id = kInferredValueId;
+    LRT_TENSOR_RETURN_IF_ERROR(ynn_define_broadcast_like(
+        ctx.subgraph(), all_axes.size(), all_axes.data(), b_id, a_bcast_id,
+        &b_bcast_id, /*flags=*/0))
+        << op_name;
+    a_id = a_bcast_id;
+    b_id = b_bcast_id;
+  }
+
+  const int32_t leading_axis = 0;
+  uint32_t b_expanded_id = kInferredValueId;
+  LRT_TENSOR_RETURN_IF_ERROR(ynn_define_static_expand_dims(
+      ctx.subgraph(), /*num_new_axes=*/1, &leading_axis, b_id, &b_expanded_id,
+      /*flags=*/0))
+      << op_name;
+  uint32_t a_expanded_id = kInferredValueId;
+  LRT_TENSOR_RETURN_IF_ERROR(ynn_define_static_expand_dims(
+      ctx.subgraph(), /*num_new_axes=*/1, &leading_axis, a_id, &a_expanded_id,
+      /*flags=*/0))
+      << op_name;
+  uint32_t cond_expanded_id = kInferredValueId;
+  LRT_TENSOR_RETURN_IF_ERROR(ynn_define_static_expand_dims(
+      ctx.subgraph(), /*num_new_axes=*/1, &leading_axis, norm_cond_id,
+      &cond_expanded_id, /*flags=*/0))
+      << op_name;
+
+  const uint32_t choices[2] = {b_expanded_id, a_expanded_id};
+  uint32_t stacked_id = kInferredValueId;
+  LRT_TENSOR_RETURN_IF_ERROR(ynn_define_concatenate(
+      ctx.subgraph(), /*axis=*/0, /*num_inputs=*/2, choices, &stacked_id,
+      /*flags=*/0))
+      << op_name;
+
+  // `ynn_define_gather` replaces the gathered axis in place rather than
+  // squeezing it, so `stacked_id` and `gathered_id` both have rank
+  // `output_rank + 1`, with axis 0 holding the selected extent-1 broadcast
+  // slice that is then dropped by `ynn_define_static_transpose`.
+  const int32_t gather_axis = 0;
+  uint32_t gathered_id = kInferredValueId;
+  LRT_TENSOR_RETURN_IF_ERROR(
+      ynn_define_gather(ctx.subgraph(), /*num_axes=*/1, &gather_axis,
+                        static_cast<size_t>(output_rank + 1), stacked_id,
+                        cond_expanded_id, &gathered_id, /*flags=*/0))
+      << op_name;
+
+  std::vector<int32_t> kept_axes(output_rank);
+  std::iota(kept_axes.begin(), kept_axes.end(), 1);
+  LRT_TENSOR_RETURN_IF_ERROR(ynn_define_static_transpose(
+      ctx.subgraph(), kept_axes.size(),
+      kept_axes.empty() ? nullptr : kept_axes.data(), gathered_id, &output_id,
+      /*flags=*/0))
+      << op_name;
+  return absl::OkStatus();
+}
+
+}  // namespace
+
+absl::Status OpMixin<SelectOperation, YnnpackMixinTag>::ToYnnpack(
+    const graph::Operation& op, YnnpackBuildContext& ctx) const {
+  return DefineSelectImpl(op, ctx, /*allow_general_broadcast=*/false, "Select");
+}
+
+absl::Status OpMixin<SelectV2Operation, YnnpackMixinTag>::ToYnnpack(
+    const graph::Operation& op, YnnpackBuildContext& ctx) const {
+  return DefineSelectImpl(op, ctx, /*allow_general_broadcast=*/true,
+                          "SelectV2");
 }
 
 }  // namespace litert::tensor::graph

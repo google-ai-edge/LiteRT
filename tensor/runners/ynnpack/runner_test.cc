@@ -43,10 +43,11 @@ struct YnnpackTestTraits {
   static constexpr uint32_t kFlagExternalOutput =
       YNN_VALUE_FLAG_EXTERNAL_OUTPUT;
 
-  // YNNPACK has no convolution, pooling or resize primitives. These would have
-  // to be composed out of stencil copies and dots, which isn't implemented.
-  static constexpr bool kSupportsConv2D = false;
-  static constexpr bool kSupportsDepthwiseConv2D = false;
+  // YNNPACK composes 2D convolutions and pooling out of stencil copies,
+  // transposes, dots, and reductions; transpose-conv and resize remain
+  // unimplemented.
+  static constexpr bool kSupportsConv2D = true;
+  static constexpr bool kSupportsDepthwiseConv2D = true;
   static constexpr bool kSupportsTransposeConv2D = false;
   static constexpr bool kSupportsResize = false;
   static constexpr bool kSupportsSoftmaxBeta = true;
