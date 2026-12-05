@@ -338,6 +338,7 @@ litert_test(
         "//litert/vendors/qualcomm/core/builders:pack_op_builder",
         "//litert/vendors/qualcomm/core/utils:test_main",
         "//litert/vendors/qualcomm/core/wrappers:op_wrapper",
+        "//litert/vendors/qualcomm/core/wrappers:quantize_params_wrapper",
         "//litert/vendors/qualcomm/qnn_backend_test:qnn_model_test_instantiation",
         "@qairt//:qnn_lib_headers",
     ] + _QNN_DEPS,
