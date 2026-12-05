@@ -130,8 +130,32 @@ XNNPACK_DONT_REGISTER = [
     "Transpose.*([(][78]d|[(][1-8]d_(i1|i4|i16|u16|i32|u32|i64|u64)<)",  # XNNPACK Transpose supports FP32, FP16, INT8, and UINT8 types up to rank 6
     "Dequantize.*(i4|f16)",  # XNNPACK delegate does not support INT4 or FP16 Dequantize
     "DequantizePerChannel",  # XNNPACK delegate does not support per-channel Dequantize
+    "tfl\\.add_n",  # XNNPACK does not support AddN
+    "tfl\\.batch_to_space_nd",  # XNNPACK does not support BatchToSpaceNd
+    "tfl\\.broadcast_to",  # XNNPACK does not support BroadcastTo
+    "tfl\\.cast.*_i1",  # XNNPACK Cast does not support bool (i1)
+    "tfl\\.expand_dims",  # XNNPACK does not support ExpandDims
+    "tfl\\.gather([{]|_nd)",  # XNNPACK does not support Gather / GatherNd
     "tfl\\.leaky_relu.*_i16",  # XNNPACK LeakyRelu supports FP32 and INT8, not INT16
+    "tfl\\.logical_",  # XNNPACK does not support LogicalAnd / LogicalOr / LogicalNot
+    "tfl\\.mirror_pad",  # XNNPACK does not support MirrorPad
+    "tfl\\.pack[{]",  # XNNPACK does not support Pack
+    "tfl\\.pad_v2",  # XNNPACK does not support Padv2
+    "tfl\\.quantize.*_i16",  # XNNPACK Quantize does not support INT16
     "tfl\\.reduce_(all|any)",  # XNNPACK does not support ReduceAll / ReduceAny
+    "tfl\\.resize_bilinear.*_i16",  # XNNPACK ResizeBilinear does not support INT16
+    "tfl\\.resize_nearest_neighbor",  # XNNPACK does not support ResizeNearestNeighbor
+    "tfl\\.reverse_v2",  # XNNPACK does not support ReverseV2
+    "tfl\\.right_shift",  # XNNPACK does not support RightShift
+    "tfl\\.space_to_batch_nd",  # XNNPACK does not support SpaceToBatchNd
+    "tfl\\.split[{].*_i16",  # XNNPACK Split does not support INT16
+    "tfl\\.split_v",  # XNNPACK does not support SplitV
+    "tfl\\.squeeze",  # XNNPACK does not support Squeeze
+    "StridedSliceNonUnit",  # XNNPACK StridedSlice only supports unit strides
+    "StridedSliceShrink",  # XNNPACK StridedSlice rejects shrink_axis_mask != 0
+    "StridedSliceUnitStride.*_i16",  # XNNPACK StridedSlice supports FP32 and INT8/UINT8, not INT16
+    "tfl\\.tile",  # XNNPACK does not support Tile
+    "tfl\\.unpack",  # XNNPACK does not support Unpack
 ]
 
 YNNPACK_MODELS_DONT_REGISTER = [
@@ -199,9 +223,33 @@ YNNPACK_DONT_REGISTER = [
     "FullyConnected.*(i4|u8)",  # YNNPACK delegate requires even output dims for INT4 weights and does not support UINT8 FullyConnected
     "Transpose.*[(][1-8]d_(i1|i16|u16|u32|i64|u64)<",  # YNNPACK Transpose supports FP32, FP16, INT4, INT8, UINT8, and INT32 types
     "DequantizePerChannel",  # YNNPACK delegate does not support per-channel Dequantize
+    "tfl\\.add_n",  # YNNPACK does not support AddN
+    "tfl\\.arg_(min|max)",  # YNNPACK does not support ArgMin / ArgMax
+    "tfl\\.batch_to_space_nd",  # YNNPACK does not support BatchToSpaceNd
+    "tfl\\.bitwise_xor",  # YNNPACK does not support BitwiseXor
+    "tfl\\.broadcast_to",  # YNNPACK does not support BroadcastTo
+    "tfl\\.cast.*(_i1|[(][^)]*_f32[^)]*[)]->[(][^)]*_i32|[(][^)]*_i32[^)]*[)]->[(][^)]*_i8)",  # YNNPACK Cast does not support bool, f32->i32, or i32->i8
+    "tfl\\.expand_dims.*_i16",  # YNNPACK ExpandDims does not support INT16
+    "tfl\\.floor_mod",  # YNNPACK does not support FloorMod
     "tfl\\.leaky_relu.*_i16",  # YNNPACK LeakyRelu does not support INT16
+    "tfl\\.logical_",  # YNNPACK does not support LogicalAnd / LogicalOr / LogicalNot
+    "tfl\\.mirror_pad",  # YNNPACK does not support MirrorPad
+    "tfl\\.pack[{]",  # YNNPACK does not support Pack
+    "tfl\\.pad_v2.*_i16",  # YNNPACK Padv2 does not support INT16
     "tfl\\.prelu.*_i16",  # YNNPACK PRelu does not support INT16
+    "tfl\\.quantize.*(_i16|[(][^)]*_i8[^)]*[)]->[(][^)]*_i8)",  # YNNPACK Quantize only supports f32->i8
     "tfl\\.reduce_(all|any)",  # YNNPACK does not support ReduceAll / ReduceAny
+    "tfl\\.resize_bilinear",  # YNNPACK does not support ResizeBilinear
+    "tfl\\.resize_nearest_neighbor",  # YNNPACK does not support ResizeNearestNeighbor
+    "tfl\\.reverse_v2",  # YNNPACK does not support ReverseV2
+    "tfl\\.right_shift",  # YNNPACK does not support RightShift
+    "tfl\\.space_to_batch_nd",  # YNNPACK does not support SpaceToBatchNd
+    "tfl\\.split[{].*_i16",  # YNNPACK Split does not support INT16
+    "tfl\\.split_v",  # YNNPACK does not support SplitV
+    "tfl\\.squeeze",  # YNNPACK does not support Squeeze
+    "tfl\\.strided_slice.*(_i16|shrink_axis_mask=1)",  # YNNPACK StridedSlice does not support INT16 or shrink_axis_mask=1
+    "tfl\\.transpose_conv",  # YNNPACK does not support TransposeConv
+    "tfl\\.unpack",  # YNNPACK does not support Unpack
 ]
 
 BUILTIN_MODELS_DONT_REGISTER = [
@@ -305,6 +353,7 @@ BUILTIN_DONT_REGISTER = [
     "_f16",  # TFLite built-in kernels do not support FLOAT16 tensors
     "wf=SHUFFLED4x16INT8",  # Built-in FC needs a 2nd workspace output for this format
     "TflMoe",  # TFLite built-in CPU kernels do not support ML Drift GPU custom "moe" op
+    "tfl\\.arg_min.*_i16",  # TFLite built-in ArgMin does not support INT16
 ]
 
 BUILTIN_EXTRA_FLAGS = [
@@ -324,12 +373,53 @@ WEBGPU_BASE_DONT_REGISTER = [
     "tfl[.]prelu",
     # TODO(b/593534502): Re-enable once ML Drift GPU supports quantized LeakyRelu (i8/i16).
     "tfl[.]leaky_relu.*_(i8|i16)<",
+    # TODO(b/593574470): Re-enable once ML Drift GPU IR path supports ADD_N delegation.
+    "tfl[.]add_n",
+    # TODO(b/593574368): Re-enable once ML Drift GPU AddConstInput supports kTfLiteUInt32 (ABSL_CHECK crash).
+    "tfl[.]right_shift",
+    "tfl[.]arg_min",  # ML Drift GPU does not support ArgMin
+    "tfl[.]arg_max.*f32",  # ML Drift GPU executes f32 ArgMax in FP16 precision, causing tie-break mismatches under kExact
+    "tfl[.]quantize.*([(][1-8]d_(i8|i16)<|->[(][1-8]d_i16<)",  # ML Drift GPU Quantize does not support i8/i16 input or i16 output
+    # TODO(b/593803245): Re-enable once ML Drift GPU FP32->INT8 Quantize meets bucket tolerance.
+    "tfl[.]quantize.*[(][1-8]d_f32<[^>]*>[)]->[(][1-8]d_i8<",
+    "tfl[.]cast.*[(][1-8]d_f32<[^>]*>[)]->[(][1-8]d_i32<",  # ML Drift GPU executes f32 Cast in FP16 precision, truncating before i32 conversion under kExact
+    # TODO(b/593802692): Re-enable once ML Drift GPU on PowerVR (Pixel 10/11) fixes INT32->INT8 Cast mismatches.
+    "tfl[.]cast.*[(][1-8]d_i32<[^>]*>[)]->[(][1-8]d_i8<",
     "tfl[.]zeros_like",
     "tfl[.]relu_0_to_1",
     "tfl[.]floor_div",
     "tfl[.]floor[{]",
     "tfl[.]ceil",
     "tfl[.]round",
+    "tfl[.]expand_dims",  # ML Drift GPU does not support ExpandDims
+    "tfl[.]squeeze",  # ML Drift GPU does not support Squeeze
+    "tfl[.]broadcast_to",  # ML Drift GPU does not support BroadcastTo
+    "tfl[.]tile.*_i16<",  # ML Drift GPU Tile does not support INT16
+    "tfl[.]tile.*f32",  # ML Drift GPU executes f32 Tile in FP16 precision, failing kExact byte comparison
+    "tfl[.]reverse_v2.*f32",  # ML Drift GPU executes f32 ReverseV2 in FP16 precision, failing kExact byte comparison
+    # TODO(b/593793471): Re-enable once ML Drift GPU fixes 2D/3D quantized ReverseV2 (i8/i16) mismatches (see also b/590004220).
+    "tfl[.]reverse_v2.*[(][23]d_(i8|i16)<",
+    "tfl[.]gather[{].*,2d_i32_cst",  # ML Drift GPU Gather only supports 1D indices
+    "tfl[.]gather[{].*f32",  # ML Drift GPU executes f32 Gather in FP16 precision, failing kExact byte comparison
+    "tfl[.]gather_nd",  # ML Drift GPU does not support GatherNd
+    "tfl[.]pack[{].*f32",  # ML Drift GPU executes f32 Pack in FP16 precision, failing kExact byte comparison
+    "tfl[.]unpack[{].*f32",  # ML Drift GPU executes f32 Unpack in FP16 precision, failing kExact byte comparison
+    "tfl[.]unpack[{].*_i16<",  # ML Drift GPU Unpack does not support INT16
+    "tfl[.]split[{]",  # ML Drift GPU Split only supports f16/f32/i32 (f32 fails kExact under FP16; i8/i16 unsupported)
+    "tfl[.]split_v",  # ML Drift GPU SplitV only supports f16/f32/i32 with equal splits (f32 fails kExact under FP16; i8/i16 unsupported)
+    "tfl[.]pad_v2.*f32",  # ML Drift GPU executes f32 Padv2 in FP16 precision, failing kExact byte comparison
+    # TODO(b/594077382): Re-enable once ML Drift GPU Padv2 uses constant_values instead of 0 for INT8.
+    "tfl[.]pad_v2.*_i8<",
+    # TODO(b/594076959): Re-enable once ML Drift GPU Padv2 supports or cleanly rejects INT16 constant_values without aborting.
+    "tfl[.]pad_v2.*_i16<",
+    "tfl[.]mirror_pad.*f32",  # ML Drift GPU executes f32 MirrorPad in FP16 precision, failing kExact byte comparison
+    # TODO(b/568341769): Re-enable once ML Drift GPU delegates support SYMMETRIC MirrorPad.
+    "tfl[.]mirror_pad[{]mode=SYMMETRIC[}]",
+    "tfl[.]space_to_batch_nd",  # ML Drift GPU does not support SpaceToBatchNd
+    "tfl[.]batch_to_space_nd",  # ML Drift GPU does not support BatchToSpaceNd
+    "tfl[.]resize_(bilinear|nearest_neighbor).*_i16<",  # ML Drift GPU Resize2D only supports TFLite op versions 1-3 (INT16 emits version 4)
+    "tfl[.]resize_nearest_neighbor.*f32",  # ML Drift GPU executes f32 ResizeNearestNeighbor in FP16 precision, failing kExact byte comparison
+    "tfl[.](space_to_depth|depth_to_space).*f32",  # ML Drift GPU executes f32 SpaceToDepth/DepthToSpace in FP16 precision, failing kExact byte comparison
     "5d",
     "6d",
     "7d",
@@ -492,6 +582,15 @@ QUALCOMM_DONT_REGISTER = [
     "FullyConnected.*_cst.*,1d_f32[^c]",  # Qualcomm QNN does not support dynamic bias for FP32 FC
     "DequantizePerChannel",  # Qualcomm QNN does not support per-channel Dequantize
     "tfl[.]prelu.*_i16<",  # Qualcomm QNN does not support 16x8 mixed-dtype PRelu (int16 input with int8 alpha)
+    "BitwiseXor",  # Qualcomm QNN does not support BitwiseXor
+    "RightShift",  # Qualcomm QNN does not support RightShift
+    "tfl[.]arg_min.*[(][1-8]d_(i16|i32)<",  # Qualcomm QNN ArgMin does not support INT16 or INT32 inputs
+    "tfl[.]cast.*_i8<",  # Qualcomm QNN Cast does not support INT8 conversions
+    "tfl[.]floor_div.*[(][1-8]d_i32<",  # Qualcomm QNN does not support INT32 FloorDiv
+    "tfl[.]pack.*_i16<",  # Qualcomm QNN Pack does not support INT16
+    "tfl[.]pad_v2.*_i16<",  # Qualcomm QNN Padv2 does not support INT16
+    "tfl[.]squeeze.*_i16<",  # Qualcomm QNN Squeeze does not support INT16
+    "tfl[.]tile.*_i16<",  # Qualcomm QNN Tile does not support INT16
 ]
 
 QUALCOMM_RUN_DONT_REGISTER = [
@@ -500,6 +599,28 @@ QUALCOMM_RUN_DONT_REGISTER = [
     "SelectV2.*f32",  # Qualcomm QNN executes f32 SelectV2 in FP16 precision, failing kExact byte comparison
     "Slice.*f32",  # Qualcomm QNN executes f32 Slice in FP16 precision, failing kExact byte comparison
     "Dequantize.*i4",  # Qualcomm QNN MemHandle registration does not support int4 graph I/O buffers
+    # TODO(b/593863122): Re-enable once Qualcomm QNN fixes 3D INT8 Gather with 2D constant indices (axis=2) mismatches.
+    "tfl[.]gather[{]axis=2,batch_dims=0[}][(]3d_i8,2d_i32_cst[)]",
+    "tfl[.]gather.*f32",  # Qualcomm QNN executes f32 Gather in FP16 precision, failing kExact byte comparison
+    "tfl[.]pack.*f32",  # Qualcomm QNN executes f32 Pack in FP16 precision, failing kExact byte comparison
+    "tfl[.]unpack.*f32",  # Qualcomm QNN executes f32 Unpack in FP16 precision, failing kExact byte comparison
+    "tfl[.]split(_v)?[{].*f32",  # Qualcomm QNN executes f32 Split/SplitV in FP16 precision, failing kExact byte comparison
+    "tfl[.]expand_dims.*f32",  # Qualcomm QNN executes f32 ExpandDims in FP16 precision, failing kExact byte comparison
+    "tfl[.]squeeze.*f32",  # Qualcomm QNN executes f32 Squeeze in FP16 precision, failing kExact byte comparison
+    "tfl[.]tile.*f32",  # Qualcomm QNN executes f32 Tile in FP16 precision, failing kExact byte comparison
+    "tfl[.]reverse_v2.*f32",  # Qualcomm QNN executes f32 ReverseV2 in FP16 precision, failing kExact byte comparison
+    "tfl[.]broadcast_to.*f32",  # Qualcomm QNN executes f32 BroadcastTo in FP16 precision, failing kExact byte comparison
+    "tfl[.]pad_v2.*f32",  # Qualcomm QNN executes f32 Padv2 in FP16 precision, failing kExact byte comparison
+    "tfl[.]mirror_pad.*f32",  # Qualcomm QNN executes f32 MirrorPad in FP16 precision, failing kExact byte comparison
+    "tfl[.]resize_nearest_neighbor.*f32",  # Qualcomm QNN executes f32 ResizeNearestNeighbor in FP16 precision, failing kExact byte comparison
+    "tfl[.]space_to_depth.*f32",  # Qualcomm QNN executes f32 SpaceToDepth in FP16 precision, failing kExact byte comparison
+    "tfl[.]depth_to_space.*f32",  # Qualcomm QNN executes f32 DepthToSpace in FP16 precision, failing kExact byte comparison
+    "tfl[.]space_to_batch_nd.*f32",  # Qualcomm QNN executes f32 SpaceToBatchNd in FP16 precision, failing kExact byte comparison
+    "tfl[.]batch_to_space_nd.*f32",  # Qualcomm QNN executes f32 BatchToSpaceNd in FP16 precision, failing kExact byte comparison
+    # TODO(b/593862740): Re-enable once Qualcomm QNN Padv2 no longer corrupts padded bytes on quantized INT8 tensors.
+    "tfl[.]pad_v2.*_i8<",
+    # TODO(b/593863252): Re-enable once Qualcomm QNN Cast fixes INT32->BOOL and INT32->FP32 accuracy.
+    "tfl[.]cast.*[(][1-8]d_i32<[^>]*>[)]->[(][1-8]d_(i1|f32)<",
 ]
 
 QUALCOMM_SOC_MODELS = {
@@ -641,6 +762,8 @@ litert_define_ats(
 #     "OneHot",  # Google Tensor compiler does not support OneHot
 #     "tfl[.]prelu",  # Google Tensor compiler requires PRelu alpha to be statically allocated
 #     "tfl[.]reduce_prod",  # Google Tensor compiler does not support ReduceProd
+#     "tfl[.]mirror_pad",  # Google Tensor compiler does not support MirrorPad
+#     "tfl[.]strided_slice",  # Google Tensor compiler rejects non-unit/unsorted ATS StridedSlice configurations
 #     "Conv2d.*f16",  # Google Tensor compiler does not support FP16 Conv2d/DepthwiseConv2d
 #     "FullyConnected.*(f16|i4|u8|SHUFFLED)",  # Google Tensor compiler does not support FP16, INT4, UINT8, or SHUFFLED FullyConnected
 #     "FullyConnected.*,2d_f32<[^>]+>(?!_cst)",  # Google Tensor compiler does not support dynamic weights for FP32 FullyConnected
@@ -658,12 +781,33 @@ litert_define_ats(
 #     "tfl[.]floor_div",  # Google Tensor NPU executes f32 floor_div in BF16 precision
 #     "tfl[.]pow",  # Google Tensor NPU executes f32 pow in BF16 precision
 #     "Comparison",  # Google Tensor NPU executes f32 comparisons in BF16 precision, rounding close inputs under kExact
+#     "tfl[.]arg_(min|max).*f32",  # Google Tensor NPU executes f32 ArgMin/ArgMax in BF16 precision, causing tie-break mismatches under kExact
 #     "tfl[.](exp|round|sin|cos)[{]",  # Google Tensor NPU executes f32 transcendental/rounding ops in BF16 precision
 #     "tfl[.]sum.*[34]d_f32",  # Google Tensor NPU executes 3D/4D f32 sum reduction in BF16 precision
+#     # TODO(b/593575993): Re-enable once Google Tensor G6 AOT 3/4-input FP32 AddN meets ATS tolerance (BF16 accumulation precision).
+#     "tfl[.]add_n[{][}][(][1-4]d_f32,[1-4]d_f32,[1-4]d_f32",
 #     "Transpose.*[234]d_f32",  # Google Tensor NPU executes 2D-4D f32 Transpose in BF16 precision, failing kExact byte comparison
 #     "BatchMatmul.*f32",  # Google Tensor NPU executes f32 BatchMatmul in BF16 precision
 #     "SelectV2.*f32",  # Google Tensor NPU executes f32 SelectV2 in BF16 precision, failing kExact byte comparison
 #     "Slice.*f32",  # Google Tensor NPU executes f32 Slice in BF16 precision, failing kExact byte comparison
+#     "tfl[.]expand_dims.*f32",  # Google Tensor NPU executes f32 ExpandDims in BF16 precision, failing kExact byte comparison
+#     "tfl[.]squeeze.*f32",  # Google Tensor NPU executes f32 Squeeze in BF16 precision, failing kExact byte comparison
+#     "tfl[.]tile.*f32",  # Google Tensor NPU executes f32 Tile in BF16 precision, failing kExact byte comparison
+#     "tfl[.]reverse_v2.*f32",  # Google Tensor NPU executes f32 ReverseV2 in BF16 precision, failing kExact byte comparison
+#     "tfl[.]broadcast_to.*f32",  # Google Tensor NPU executes f32 BroadcastTo in BF16 precision, failing kExact byte comparison
+#     "tfl[.]gather(_nd)?[{].*f32",  # Google Tensor NPU executes f32 Gather/GatherNd in BF16 precision, failing kExact byte comparison
+#     "tfl[.]pack[{].*f32",  # Google Tensor NPU executes f32 Pack in BF16 precision, failing kExact byte comparison
+#     "tfl[.]unpack[{].*f32",  # Google Tensor NPU executes f32 Unpack in BF16 precision, failing kExact byte comparison
+#     "tfl[.]split(_v)?[{].*f32",  # Google Tensor NPU executes f32 Split/SplitV in BF16 precision, failing kExact byte comparison
+#     "tfl[.]pad_v2.*f32",  # Google Tensor NPU executes f32 Padv2 in BF16 precision, failing kExact byte comparison
+#     # TODO(b/593863591): Re-enable once Google Tensor G6 FP32 ResizeBilinear meets floating-point tolerance.
+#     "tfl[.]resize_bilinear.*f32",
+#     "tfl[.]resize_nearest_neighbor.*f32",  # Google Tensor NPU executes f32 ResizeNearestNeighbor in BF16 precision, failing kExact byte comparison
+#     "tfl[.](space_to_depth|depth_to_space|space_to_batch_nd|batch_to_space_nd).*f32",  # Google Tensor NPU executes f32 spatial ops in BF16 precision, failing kExact byte comparison
+#     # TODO(b/593862720): Re-enable once Google Tensor G6 fixes quantized INT8 SpaceToBatchNd mismatch (AOT) and offload failure (JIT).
+#     "tfl[.]space_to_batch_nd.*_i8<",
+#     # TODO(b/593862301): Re-enable once Google Tensor G6 fixes quantized INT8 stride=2 TransposeConv mismatches.
+#     "tfl[.]transpose_conv[{][^}]*stride_w=2,stride_h=2[}].*_i8<",
 #     "average_pool_2d.*padding=SAME",  # Google Tensor NPU SAME-padded AveragePool2d border divisor / BF16 rounding divergence
 # ]
 #
@@ -671,6 +815,16 @@ litert_define_ats(
 #     "tfl[.]reduce_(max|min).*4d_f32",  # Preinstalled on-device compiler executes 4D f32 reduce_max/min in BF16 precision under kExact
 #     # TODO(b/593534252): Re-enable once preinstalled Pixel 11 compiler supports 4D bool ReduceAll/ReduceAny (keep_dims=false fails offload; keep_dims=true mismatches on multi-axis).
 #     "tfl[.]reduce_(all|any).*4d_i1",
+#     # TODO(b/593802516): Re-enable once preinstalled Pixel 11 compiler offloads quantized (i8/i16) ArgMin.
+#     "tfl[.]arg_min.*_(i8|i16)<",
+#     # TODO(b/593862701): Re-enable once preinstalled Pixel 11 compiler succeeds at runtime on Gather (axis=0) with 2D constant indices.
+#     "tfl[.]gather[{]axis=0,batch_dims=0[}][(](1d_i32|3d_i8),2d_i32_cst[)]",
+#     # TODO(b/593862576): Re-enable once preinstalled Pixel 11 compiler fixes 2D-4D quantized (i8/i16) Padv2 mismatches.
+#     "tfl[.]pad_v2.*[(][234]d_(i8|i16)<",
+#     # TODO(b/593862720): Re-enable once preinstalled Pixel 11 compiler fixes quantized INT8 BatchToSpaceNd mismatches.
+#     "tfl[.]batch_to_space_nd.*_i8<",
+#     # TODO(b/593862301): Re-enable once preinstalled Pixel 11 compiler fixes quantized INT8 stride=1 VALID TransposeConv mismatches.
+#     "tfl[.]transpose_conv[{][^}]*padding=VALID,stride_w=1,stride_h=1[}].*_i8<",
 #     "tfl[.]mean.*4d_f(16|32)",  # Preinstalled on-device compiler 4D Mean reduction precision divergence
 #     "BatchMatmul.*[23]d_f16,4d_f16",  # Preinstalled on-device compiler rank-asymmetric 4D FP16 BatchMatmul divergence
 #     "FullyConnected.*[23]d_i8",  # Preinstalled on-device compiler does not offload 2D/3D INT8 FullyConnected
@@ -844,10 +998,28 @@ MEDIATEK_DONT_REGISTER = [
     "SelectV2",  # MediaTek NeuroPilot does not support SelectV2
     "LogSoftmax",  # MediaTek NeuroPilot does not support LogSoftmax
     "tfl[.]floor_div",  # MediaTek NeuroPilot does not support FloorDiv
+    "tfl[.]floor_mod",  # MediaTek NeuroPilot does not support FloorMod
     "tfl[.]pow",  # MediaTek NeuroPilot does not support Pow
     "tfl[.]prelu",  # MediaTek NeuroPilot requires static PRelu alpha
+    "tfl[.]add_n",  # MediaTek NeuroPilot does not support AddN
     "tfl[.]leaky_relu.*_(i8|i16)<",  # MediaTek NeuroPilot LeakyRelu only compiles FP32, not quantized i8/i16
+    "tfl[.]cast",  # MediaTek NeuroPilot Cast rejects integer and bool ATS cast pairs
+    "tfl[.]gather(_nd)?[{]",  # MediaTek NeuroPilot does not support Gather or GatherNd
+    "tfl[.]strided_slice",  # MediaTek NeuroPilot rejects ATS StridedSlice configurations
+    "tfl[.]pack",  # MediaTek NeuroPilot does not support Pack
+    "tfl[.]split_v",  # MediaTek NeuroPilot does not support SplitV
+    "tfl[.]mirror_pad",  # MediaTek NeuroPilot does not support MirrorPad
+    "tfl[.]expand_dims",  # MediaTek NeuroPilot does not support ExpandDims
+    "tfl[.]squeeze",  # MediaTek NeuroPilot does not support Squeeze
+    "tfl[.]reverse_v2",  # MediaTek NeuroPilot does not support ReverseV2
+    "tfl[.]broadcast_to",  # MediaTek NeuroPilot does not support BroadcastTo
+    "tfl[.](space_to_depth|depth_to_space|space_to_batch_nd|batch_to_space_nd)",  # MediaTek NeuroPilot does not support spatial manipulation ops
+    "ArgMinMax",  # MediaTek NeuroPilot does not support ArgMax or ArgMin
+    "LogicalNot",  # MediaTek NeuroPilot does not support LogicalNot
+    "LogicalBinary",  # MediaTek NeuroPilot does not support LogicalAnd or LogicalOr
     "tfl[.]reduce_(all|any)",  # MediaTek NeuroPilot does not support ReduceAll or ReduceAny
+    "BitwiseXor",  # MediaTek NeuroPilot does not support BitwiseXor
+    "RightShift",  # MediaTek NeuroPilot does not support RightShift
     "tfl[.]reduce_min",  # MediaTek NeuroPilot does not support ReduceMin
     "tfl[.]reduce_prod",  # MediaTek NeuroPilot does not support ReduceProd
     "tfl[.](cos|sin|ceil|elu|exp|floor|log|neg|relu6|relu_0_to_1|relu_n1_to_1|round|sign|square|zeros_like)[{]",  # Unsupported Unary ops in MediaTek plugin
@@ -868,6 +1040,11 @@ MEDIATEK_DONT_REGISTER = [
 MEDIATEK_RUN_DONT_REGISTER = [
     "Transpose.*f32",  # MediaTek NeuroPilot relaxes FP32 to FP16 on device, failing kExact byte comparison
     "Slice.*f32",  # MediaTek NeuroPilot relaxes FP32 to FP16 on device, failing kExact byte comparison
+    "tfl[.]tile.*f32",  # MediaTek NeuroPilot relaxes FP32 to FP16 on device, failing kExact byte comparison
+    "tfl[.]unpack[{].*f32",  # MediaTek NeuroPilot relaxes FP32 to FP16 on device, failing kExact byte comparison
+    "tfl[.]split[{].*f32",  # MediaTek NeuroPilot relaxes FP32 to FP16 on device, failing kExact byte comparison
+    "tfl[.]pad_v2.*f32",  # MediaTek NeuroPilot relaxes FP32 to FP16 on device, failing kExact byte comparison
+    "tfl[.]resize_nearest_neighbor.*f32",  # MediaTek NeuroPilot relaxes FP32 to FP16 on device, failing kExact byte comparison
     "Softmax.*[234]d_f16",  # MediaTek APU FP16 Softmax numerical precision divergence
     "DequantizePerChannel",  # MediaTek APU per-channel Dequantize produces numerical mismatches at runtime
 ]
@@ -884,10 +1061,12 @@ MEDIATEK_SOC_DONT_REGISTER = {
         "BatchMatmul",  # MediaTek MDLA 3.0 (mt6877) does not support FP16/FP32 BatchMatmul
         "tfl[.]gelu",  # MediaTek MDLA 3.0 (mt6877) does not support Gelu
         "Transpose.*u16",  # MediaTek MDLA 3.0 (mt6877) does not support UINT16 Transpose
+        "tfl[.]resize_(bilinear|nearest_neighbor)[{][^}]*half_pixel_centers=true",  # MediaTek MDLA 3.0 (mt6877) does not support half_pixel_centers=true resize
     ],
     "mt6985": [
         "FullyConnected.*i4",  # MediaTek APU 690 (mt6985) does not support INT4 weight unpacking
         "Transpose.*u16",  # MediaTek APU 690 (mt6985) does not support UINT16 Transpose
+        "tfl[.]resize_(bilinear|nearest_neighbor)[{][^}]*align_corners=true",  # MediaTek APU 690 (mt6985) does not support align_corners=true resize
     ],
 }
 
@@ -1060,10 +1239,55 @@ litert_define_ats(
         "tfl[.]prelu",  # OpenCL delegate requires PRelu alpha to be statically allocated
         # TODO(b/593534502): Re-enable once ML Drift GPU supports quantized LeakyRelu (i8/i16).
         "tfl[.]leaky_relu.*_(i8|i16)<",
+        # TODO(b/593574470): Re-enable once ML Drift GPU IR path supports ADD_N delegation.
+        "tfl[.]add_n",
+        # TODO(b/593574368): Re-enable once ML Drift GPU AddConstInput supports kTfLiteUInt32 (ABSL_CHECK crash).
+        "tfl[.]right_shift",
+        "tfl[.]arg_min",  # ML Drift GPU does not support ArgMin
+        "tfl[.]arg_max.*f32",  # ML Drift GPU executes f32 ArgMax in FP16 precision, causing tie-break mismatches under kExact
+        "tfl[.]quantize.*([(][1-8]d_(i8|i16)<|->[(][1-8]d_i16<)",  # ML Drift GPU Quantize does not support i8/i16 input or i16 output
+        # TODO(b/593803245): Re-enable once ML Drift GPU FP32->INT8 Quantize meets bucket tolerance.
+        "tfl[.]quantize.*[(][1-8]d_f32<[^>]*>[)]->[(][1-8]d_i8<",
+        "tfl[.]cast.*[(][1-8]d_f32<[^>]*>[)]->[(][1-8]d_i32<",  # ML Drift GPU executes f32 Cast in FP16 precision, truncating before i32 conversion under kExact
+        # TODO(b/593802692): Re-enable once ML Drift GPU on PowerVR (Pixel 10/11) fixes INT32->INT8 Cast mismatches.
+        "tfl[.]cast.*[(][1-8]d_i32<[^>]*>[)]->[(][1-8]d_i8<",
         "tfl[.]zeros_like",  # OpenCL delegate does not support ZerosLike
         "tfl[.]relu_0_to_1",  # OpenCL delegate does not support Relu0To1
         "tfl[.]floor_div",  # OpenCL evaluates floor_div with FP16 precision boundary roundoffs
         "tfl[.]ceil.*f32",  # OpenCL ceil exhibits -0.0/-1.0 negative zero boundary mismatch on f32
+        "tfl[.]expand_dims",  # ML Drift GPU does not support ExpandDims
+        "tfl[.]squeeze",  # ML Drift GPU does not support Squeeze
+        "tfl[.]broadcast_to",  # ML Drift GPU does not support BroadcastTo
+        "tfl[.]tile.*_i16<",  # ML Drift GPU Tile does not support INT16
+        "tfl[.]tile.*f32",  # ML Drift GPU executes f32 Tile in FP16 precision, failing kExact byte comparison
+        "tfl[.]reverse_v2.*f32",  # ML Drift GPU executes f32 ReverseV2 in FP16 precision, failing kExact byte comparison
+        # TODO(b/593793471): Re-enable once ML Drift GPU fixes 2D/3D quantized ReverseV2 (i8/i16) mismatches (see also b/590004220).
+        "tfl[.]reverse_v2.*[(][23]d_i8<",
+        # TODO(b/593837003): Re-enable 1D/4D i16 (and cover 2D/3D i16 under b/593793471) once ML Drift OpenCL no longer hangs on INT16 ReverseV2 on Qualcomm S22/S24 (Adreno 730/750).
+        "tfl[.]reverse_v2.*_i16<",
+        "tfl[.]gather[{].*,2d_i32_cst",  # ML Drift GPU Gather only supports 1D indices
+        "tfl[.]gather[{].*f32",  # ML Drift GPU executes f32 Gather in FP16 precision, failing kExact byte comparison
+        "tfl[.]gather_nd",  # ML Drift GPU does not support GatherNd
+        "tfl[.]pack[{].*f32",  # ML Drift GPU executes f32 Pack in FP16 precision, failing kExact byte comparison
+        # TODO(b/593863207): Re-enable once ML Drift OpenCL no longer hangs on INT16 Pack on Qualcomm S22/S24 (Adreno 730/750).
+        "tfl[.]pack[{].*_i16<",
+        "tfl[.]unpack[{].*f32",  # ML Drift GPU executes f32 Unpack in FP16 precision, failing kExact byte comparison
+        "tfl[.]unpack[{].*_i16<",  # ML Drift GPU Unpack does not support INT16
+        "tfl[.]split[{]",  # ML Drift GPU Split only supports f16/f32/i32 (f32 fails kExact under FP16; i8/i16 unsupported)
+        "tfl[.]split_v",  # ML Drift GPU SplitV only supports f16/f32/i32 with equal splits (f32 fails kExact under FP16; i8/i16 unsupported)
+        "tfl[.]pad_v2.*f32",  # ML Drift GPU executes f32 Padv2 in FP16 precision, failing kExact byte comparison
+        # TODO(b/594077382): Re-enable once ML Drift GPU Padv2 uses constant_values instead of 0 for INT8.
+        "tfl[.]pad_v2.*_i8<",
+        # TODO(b/594076959): Re-enable once ML Drift GPU Padv2 supports or cleanly rejects INT16 constant_values without aborting.
+        "tfl[.]pad_v2.*_i16<",
+        "tfl[.]mirror_pad.*f32",  # ML Drift GPU executes f32 MirrorPad in FP16 precision, failing kExact byte comparison
+        # TODO(b/568341769): Re-enable once ML Drift GPU delegates support SYMMETRIC MirrorPad.
+        "tfl[.]mirror_pad[{]mode=SYMMETRIC[}]",
+        "tfl[.]space_to_batch_nd",  # ML Drift GPU does not support SpaceToBatchNd
+        "tfl[.]batch_to_space_nd",  # ML Drift GPU does not support BatchToSpaceNd
+        "tfl[.]resize_(bilinear|nearest_neighbor).*_i16<",  # ML Drift GPU Resize2D only supports TFLite op versions 1-3 (INT16 emits version 4)
+        "tfl[.]resize_nearest_neighbor.*f32",  # ML Drift GPU executes f32 ResizeNearestNeighbor in FP16 precision, failing kExact byte comparison
+        "tfl[.](space_to_depth|depth_to_space).*f32",  # ML Drift GPU executes f32 SpaceToDepth/DepthToSpace in FP16 precision, failing kExact byte comparison
         "5d",  # OpenCL delegate only supports up to 4D tensor layouts
         "6d",  # OpenCL delegate only supports up to 4D tensor layouts
         "7d",  # OpenCL delegate only supports up to 4D tensor layouts
@@ -1114,6 +1338,29 @@ INTEL_OPENVINO_DONT_REGISTER = [
     "Transpose.*[(][1-8]d_(i1|i4|i8|u8|i16|u16|i32|u32|i64|u64)",  # OpenVINO NPU VCL compiler rejects integral Transpose with per-channel affine quantization
     "DequantizePerChannel.*i4",  # OpenVINO NPU5010 (PTL) VCL compiler fails ConvertVPUASM2NPUReg50XX (Unsupported DMA data conversion) on non-innermost per-channel INT4 Dequantize
     "average_pool_2d.*filter_width=10",  # Intel NPU pooling kernel width hardware limit
+    "tfl[.]add_n",  # OpenVINO plugin does not support AddN
+    "tfl[.]arg_min",  # OpenVINO plugin does not support ArgMin
+    "tfl[.]bitwise_xor",  # OpenVINO plugin does not support BitwiseXor
+    # TODO(b/593863018): Re-enable once OpenVINO NPU vpux-compiler handles INT8 <-> BOOL ConvertOp (si8 <-> i8) in OneShotBufferizeVPU2VPUIP.
+    "tfl[.]cast[{][^}]*[}][(][1-8]d_(i8[)]->[(][1-8]d_i1|i1[)]->[(][1-8]d_i8)[)]",
+    # TODO(b/593779784): Re-enable once OpenVINO NPU vpux-compiler no longer segfaults on 2D-4D quantized ReverseV2 (i8/i16).
+    "tfl[.]reverse_v2.*[(][234]d_(i8|i16)<",
+    # TODO(b/593779384): Re-enable once OpenVINO NPU4000 (LNL) vpux-compiler handles SplitOverBatch on 4D FP32 ReverseV2.
+    "tfl[.]reverse_v2.*[(]4d_f32<",
+    # TODO(b/593862995): Re-enable once OpenVINO NPU vpux-compiler compiles 3D INT32 Gather (axis=1) without 0x78000004.
+    "tfl[.]gather[{]axis=1,batch_dims=0[}][(]3d_i32,1d_i32_cst[)]",
+    "tfl[.]split_v",  # OpenVINO plugin does not support SplitV
+    # TODO(b/593862994): Re-enable once OpenVINO NPU vpux-compiler compiles 4D INT16 Unpack (axis=0) without 0x78000004.
+    "tfl[.]unpack[{]num=2,axis=0[}][(]4d_i16[)]",
+    # TODO(b/593863123): Re-enable once OpenVINO compiler plugin reads MIRROR_PAD mode instead of hardcoding REFLECT.
+    "tfl[.]mirror_pad[{]mode=SYMMETRIC[}]",
+    # TODO(b/593863630): Re-enable once OpenVINO NPU4000 (LNL) vpux-compiler compiles 2D FP32 Padv2 without 0x78000004.
+    "tfl[.]pad_v2.*[(]2d_f32<",
+    "tfl[.]space_to_depth",  # OpenVINO plugin does not support SpaceToDepth
+    "tfl[.]space_to_batch_nd",  # OpenVINO plugin does not support SpaceToBatchNd
+    "tfl[.]batch_to_space_nd",  # OpenVINO plugin does not support BatchToSpaceNd
+    "tfl[.]right_shift",  # OpenVINO plugin does not support RightShift
+    "tfl[.]squeeze",  # OpenVINO plugin does not support Squeeze
     "hf_all_minilm_l6_v2",
     "whisper_tiny_decoder",
     "qai_hub_real_esrgan_x4plus",
@@ -1125,11 +1372,23 @@ INTEL_OPENVINO_RUN_DONT_REGISTER = [
     "SelectV2.*f32",  # Intel NPU executes f32 SelectV2 in FP16 precision, failing kExact byte comparison
     "Slice.*f32",  # Intel NPU executes f32 Slice in FP16 precision, failing kExact byte comparison
     "Transpose.*f32",  # Intel NPU executes f32 Transpose in FP16 precision, failing kExact byte comparison
+    "tfl[.]expand_dims.*f32",  # Intel NPU executes f32 ExpandDims in FP16 precision, failing kExact byte comparison
+    "tfl[.]tile.*f32",  # Intel NPU executes f32 Tile in FP16 precision, failing kExact byte comparison
+    "tfl[.]reverse_v2.*f32",  # Intel NPU executes f32 ReverseV2 in FP16 precision, failing kExact byte comparison
+    "tfl[.]broadcast_to.*f32",  # Intel NPU executes f32 BroadcastTo in FP16 precision, failing kExact byte comparison
+    "tfl[.]gather(_nd)?[{].*f32",  # Intel NPU executes f32 Gather/GatherNd in FP16 precision, failing kExact byte comparison
+    "tfl[.](pack|unpack|split)[{].*f32",  # Intel NPU executes f32 Pack/Unpack/Split in FP16 precision, failing kExact byte comparison
+    "tfl[.](pad_v2|mirror_pad).*f32",  # Intel NPU executes f32 Padv2/MirrorPad in FP16 precision, failing kExact byte comparison
+    "tfl[.](resize_nearest_neighbor|depth_to_space).*f32",  # Intel NPU executes f32 ResizeNearestNeighbor/DepthToSpace in FP16 precision, failing kExact byte comparison
     "FullyConnected.*(i4|i8)",  # Intel NPU quantized INT4/INT8 FullyConnected exhibits dequantization rounding divergence
     "Pooling.*padding=SAME",  # Intel NPU SAME-padded pooling exhibits boundary padding rounding divergence
     # TODO(b/593534503): Re-enable once Intel OpenVINO NPU JIT/runtime handles quantized LeakyRelu (i8/i16) and Prelu accurately.
     "tfl[.]leaky_relu.*_(i8|i16)<",
     "tfl[.]prelu",
+    # TODO(b/593574766): Re-enable once Intel OpenVINO NPU computes floor modulo instead of truncating remainder for INT32 FLOOR_MOD.
+    "tfl[.]floor_mod",
+    "tfl[.]arg_max.*f32",  # Intel NPU executes f32 ArgMax in FP16 precision, risking tie-break mismatches under kExact
+    "tfl[.]cast.*[(][1-8]d_f32<[^>]*>[)]->[(][1-8]d_i32<",  # Intel NPU executes f32 Cast in FP16 precision, truncating before i32 conversion under kExact
 ]
 
 INTEL_OPENVINO_SOC_MODELS = {
@@ -1231,6 +1490,13 @@ SAMSUNG_DONT_REGISTER = [
     "tfl.zeros_like",
     "tfl.round",
     "tfl.sign",
+    "tfl[.]expand_dims",  # Samsung Exynos plugin does not support ExpandDims
+    "tfl[.]squeeze",  # Samsung Exynos plugin does not support Squeeze
+    "tfl[.]tile",  # Samsung Exynos plugin does not support Tile
+    "tfl[.]pack[{]",  # Samsung Exynos plugin does not support Pack
+    "tfl[.]split_v",  # Samsung Exynos plugin does not support SplitV
+    "tfl[.]space_to_batch_nd",  # Samsung Exynos plugin does not support SpaceToBatchNd
+    "tfl[.]batch_to_space_nd",  # Samsung Exynos plugin does not support BatchToSpaceNd
 ]
 
 SAMSUNG_SOC_MODELS = {
@@ -1369,12 +1635,53 @@ litert_define_ats(
         "tfl[.]prelu",
         # TODO(b/593534502): Re-enable once ML Drift GPU supports quantized LeakyRelu (i8/i16).
         "tfl[.]leaky_relu.*_(i8|i16)<",
+        # TODO(b/593574470): Re-enable once ML Drift GPU IR path supports ADD_N delegation.
+        "tfl[.]add_n",
+        # TODO(b/593574368): Re-enable once ML Drift GPU AddConstInput supports kTfLiteUInt32 (ABSL_CHECK crash).
+        "tfl[.]right_shift",
+        "tfl[.]arg_min",  # ML Drift GPU does not support ArgMin
+        "tfl[.]arg_max.*f32",  # ML Drift GPU executes f32 ArgMax in FP16 precision, causing tie-break mismatches under kExact
+        "tfl[.]quantize.*([(][1-8]d_(i8|i16)<|->[(][1-8]d_i16<)",  # ML Drift GPU Quantize does not support i8/i16 input or i16 output
+        # TODO(b/593803245): Re-enable once ML Drift GPU FP32->INT8 Quantize meets bucket tolerance.
+        "tfl[.]quantize.*[(][1-8]d_f32<[^>]*>[)]->[(][1-8]d_i8<",
+        "tfl[.]cast.*[(][1-8]d_f32<[^>]*>[)]->[(][1-8]d_i32<",  # ML Drift GPU executes f32 Cast in FP16 precision, truncating before i32 conversion under kExact
+        # TODO(b/593802692): Re-enable once ML Drift GPU on PowerVR (Pixel 10/11) fixes INT32->INT8 Cast mismatches.
+        "tfl[.]cast.*[(][1-8]d_i32<[^>]*>[)]->[(][1-8]d_i8<",
         "tfl[.]zeros_like",
         "tfl[.]relu_0_to_1",
         "tfl[.]floor_div",
         "tfl[.]floor[{]",
         "tfl[.]ceil",
         "tfl[.]round",
+        "tfl[.]expand_dims",  # ML Drift GPU does not support ExpandDims
+        "tfl[.]squeeze",  # ML Drift GPU does not support Squeeze
+        "tfl[.]broadcast_to",  # ML Drift GPU does not support BroadcastTo
+        "tfl[.]tile.*_i16<",  # ML Drift GPU Tile does not support INT16
+        "tfl[.]tile.*f32",  # ML Drift GPU executes f32 Tile in FP16 precision, failing kExact byte comparison
+        "tfl[.]reverse_v2.*f32",  # ML Drift GPU executes f32 ReverseV2 in FP16 precision, failing kExact byte comparison
+        # TODO(b/593793471): Re-enable once ML Drift GPU fixes 2D/3D quantized ReverseV2 (i8/i16) mismatches (see also b/590004220).
+        "tfl[.]reverse_v2.*[(][23]d_(i8|i16)<",
+        "tfl[.]gather[{].*,2d_i32_cst",  # ML Drift GPU Gather only supports 1D indices
+        "tfl[.]gather[{].*f32",  # ML Drift GPU executes f32 Gather in FP16 precision, failing kExact byte comparison
+        "tfl[.]gather_nd",  # ML Drift GPU does not support GatherNd
+        "tfl[.]pack[{].*f32",  # ML Drift GPU executes f32 Pack in FP16 precision, failing kExact byte comparison
+        "tfl[.]unpack[{].*f32",  # ML Drift GPU executes f32 Unpack in FP16 precision, failing kExact byte comparison
+        "tfl[.]unpack[{].*_i16<",  # ML Drift GPU Unpack does not support INT16
+        "tfl[.]split[{]",  # ML Drift GPU Split only supports f16/f32/i32 (f32 fails kExact under FP16; i8/i16 unsupported)
+        "tfl[.]split_v",  # ML Drift GPU SplitV only supports f16/f32/i32 with equal splits (f32 fails kExact under FP16; i8/i16 unsupported)
+        "tfl[.]pad_v2.*f32",  # ML Drift GPU executes f32 Padv2 in FP16 precision, failing kExact byte comparison
+        # TODO(b/594077382): Re-enable once ML Drift GPU Padv2 uses constant_values instead of 0 for INT8.
+        "tfl[.]pad_v2.*_i8<",
+        # TODO(b/594076959): Re-enable once ML Drift GPU Padv2 supports or cleanly rejects INT16 constant_values without aborting.
+        "tfl[.]pad_v2.*_i16<",
+        "tfl[.]mirror_pad.*f32",  # ML Drift GPU executes f32 MirrorPad in FP16 precision, failing kExact byte comparison
+        # TODO(b/568341769): Re-enable once ML Drift GPU delegates support SYMMETRIC MirrorPad.
+        "tfl[.]mirror_pad[{]mode=SYMMETRIC[}]",
+        "tfl[.]space_to_batch_nd",  # ML Drift GPU does not support SpaceToBatchNd
+        "tfl[.]batch_to_space_nd",  # ML Drift GPU does not support BatchToSpaceNd
+        "tfl[.]resize_(bilinear|nearest_neighbor).*_i16<",  # ML Drift GPU Resize2D only supports TFLite op versions 1-3 (INT16 emits version 4)
+        "tfl[.]resize_nearest_neighbor.*f32",  # ML Drift GPU executes f32 ResizeNearestNeighbor in FP16 precision, failing kExact byte comparison
+        "tfl[.](space_to_depth|depth_to_space).*f32",  # ML Drift GPU executes f32 SpaceToDepth/DepthToSpace in FP16 precision, failing kExact byte comparison
         "5d",
         "6d",
         "7d",
@@ -1697,6 +2004,8 @@ cc_library(
         ":configure",
         ":inference_fixture",
         ":register_activations",
+        ":register_arg_min_max",
+        ":register_arithmetic_ops",
         ":register_batch_matmul",
         ":register_binary_broadcast",
         ":register_binary_no_bcast",
@@ -1706,16 +2015,23 @@ cc_library(
         ":register_depthwise_conv_2d",
         ":register_dequantize",
         ":register_fully_connected",
+        ":register_indexing",
+        ":register_logical_bitwise",
         ":register_mean",
         ":register_one_hot",
+        ":register_pack_split",
         ":register_pad",
         ":register_pooling",
+        ":register_quantize_cast",
         ":register_reduction",
         ":register_reshape",
         ":register_select_v2",
+        ":register_shape_manip",
         ":register_slice",
         ":register_softmax",
+        ":register_spatial",
         ":register_transpose",
+        ":register_transpose_conv",
         ":register_unary",
     ],
 )
@@ -1970,6 +2286,7 @@ cc_library(
         "//litert/cc/internal:litert_detail",
         "//litert/test/generators:common",
         "//litert/test/generators:pad",
+        "//tflite/converter/schema:schema_fbs",
         "//tflite/types:half",
     ],
 )
@@ -2042,6 +2359,163 @@ cc_library(
         "//litert/cc/internal:litert_detail",
         "//litert/test/generators:activations",
         "//litert/test/generators:common",
+    ],
+)
+
+cc_library(
+    name = "register_arithmetic_ops",
+    testonly = True,
+    srcs = ["register_arithmetic_ops.cc"],
+    hdrs = ["register_arithmetic_ops.h"],
+    copts = commandline_flag_copts(),
+    deps = [
+        ":compile_fixture",
+        ":configure",
+        ":inference_fixture",
+        ":register",
+        "//litert/c:litert_op_code",
+        "//litert/cc/internal:litert_detail",
+        "//litert/test/generators:arithmetic_ops",
+        "//litert/test/generators:common",
+    ],
+)
+
+cc_library(
+    name = "register_arg_min_max",
+    testonly = True,
+    srcs = ["register_arg_min_max.cc"],
+    hdrs = ["register_arg_min_max.h"],
+    copts = commandline_flag_copts(),
+    deps = [
+        ":compile_fixture",
+        ":configure",
+        ":inference_fixture",
+        ":register",
+        "//litert/c:litert_op_code",
+        "//litert/cc/internal:litert_detail",
+        "//litert/test/generators:arg_min_max",
+        "//litert/test/generators:common",
+    ],
+)
+
+cc_library(
+    name = "register_indexing",
+    testonly = True,
+    srcs = ["register_indexing.cc"],
+    hdrs = ["register_indexing.h"],
+    copts = commandline_flag_copts(),
+    deps = [
+        ":compile_fixture",
+        ":configure",
+        ":inference_fixture",
+        ":register",
+        "//litert/cc/internal:litert_detail",
+        "//litert/test/generators:common",
+        "//litert/test/generators:indexing",
+    ],
+)
+
+cc_library(
+    name = "register_logical_bitwise",
+    testonly = True,
+    srcs = ["register_logical_bitwise.cc"],
+    hdrs = ["register_logical_bitwise.h"],
+    copts = commandline_flag_copts(),
+    deps = [
+        ":compile_fixture",
+        ":configure",
+        ":inference_fixture",
+        ":register",
+        "//litert/c:litert_op_code",
+        "//litert/test/generators:common",
+        "//litert/test/generators:logical_bitwise",
+    ],
+)
+
+cc_library(
+    name = "register_pack_split",
+    testonly = True,
+    srcs = ["register_pack_split.cc"],
+    hdrs = ["register_pack_split.h"],
+    copts = commandline_flag_copts(),
+    deps = [
+        ":compile_fixture",
+        ":configure",
+        ":inference_fixture",
+        ":register",
+        "//litert/cc/internal:litert_detail",
+        "//litert/test/generators:common",
+        "//litert/test/generators:pack_split",
+    ],
+)
+
+cc_library(
+    name = "register_quantize_cast",
+    testonly = True,
+    srcs = ["register_quantize_cast.cc"],
+    hdrs = ["register_quantize_cast.h"],
+    copts = commandline_flag_copts(),
+    deps = [
+        ":compile_fixture",
+        ":configure",
+        ":inference_fixture",
+        ":register",
+        "//litert/cc/internal:litert_detail",
+        "//litert/test/generators:common",
+        "//litert/test/generators:quantize_cast",
+    ],
+)
+
+cc_library(
+    name = "register_shape_manip",
+    testonly = True,
+    srcs = ["register_shape_manip.cc"],
+    hdrs = ["register_shape_manip.h"],
+    copts = commandline_flag_copts(),
+    deps = [
+        ":compile_fixture",
+        ":configure",
+        ":inference_fixture",
+        ":register",
+        "//litert/cc/internal:litert_detail",
+        "//litert/test/generators:common",
+        "//litert/test/generators:shape_manip",
+    ],
+)
+
+cc_library(
+    name = "register_spatial",
+    testonly = True,
+    srcs = ["register_spatial.cc"],
+    hdrs = ["register_spatial.h"],
+    copts = commandline_flag_copts(),
+    deps = [
+        ":compile_fixture",
+        ":configure",
+        ":inference_fixture",
+        ":register",
+        "//litert/c:litert_op_code",
+        "//litert/cc/internal:litert_detail",
+        "//litert/test/generators:common",
+        "//litert/test/generators:spatial_ops",
+    ],
+)
+
+cc_library(
+    name = "register_transpose_conv",
+    testonly = True,
+    srcs = ["register_transpose_conv.cc"],
+    hdrs = ["register_transpose_conv.h"],
+    copts = commandline_flag_copts(),
+    deps = [
+        ":compile_fixture",
+        ":configure",
+        ":inference_fixture",
+        ":register",
+        "//litert/cc/internal:litert_detail",
+        "//litert/test/generators:common",
+        "//litert/test/generators:transpose_conv",
+        "//tflite/converter/schema:schema_fbs",
     ],
 )
 
