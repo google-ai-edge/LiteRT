@@ -2497,6 +2497,20 @@ cc_test(
 )
 
 cc_test(
+    name = "lstm_sparsity_test",
+    size = "small",
+    srcs = ["lstm_sparsity_test.cc"],
+    deps = [
+        ":builtin_ops",
+        ":lstm_shared",
+        "//tflite:framework_stable",
+        "//tflite/core:framework_stable",
+        "//tflite/core/c:common",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "lstm_eval_test",
     size = "small",
     srcs = ["lstm_eval_test.cc"],
