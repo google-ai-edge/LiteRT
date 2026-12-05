@@ -669,6 +669,79 @@ TEST(Inspection, SupportsAndCompilesInt16AttentionSubgraph) {
   EXPECT_FALSE(lut16_opcodes.count(10));
 }
 
+TEST(Inspection, SupportsAndCompilesInt16x8PreluWithAsymmetricAlpha) {
+  tflite::ModelT model;
+  model.version = 3;
+  model.buffers.push_back(std::make_unique<tflite::BufferT>());
+  auto opcode = std::make_unique<tflite::OperatorCodeT>();
+  opcode->builtin_code = tflite::BuiltinOperator_PRELU;
+  opcode->deprecated_builtin_code =
+      static_cast<int8_t>(tflite::BuiltinOperator_PRELU);
+  model.operator_codes.push_back(std::move(opcode));
+
+  auto graph = std::make_unique<tflite::SubGraphT>();
+  auto add_quant = [&](tflite::TensorType type, std::vector<int32_t> shape,
+                       float scale, int64_t zp) -> int32_t {
+    auto tensor = std::make_unique<tflite::TensorT>();
+    tensor->type = type;
+    tensor->shape = std::move(shape);
+    tensor->quantization = std::make_unique<tflite::QuantizationParametersT>();
+    tensor->quantization->scale = {scale};
+    tensor->quantization->zero_point = {zp};
+    const int32_t id = static_cast<int32_t>(graph->tensors.size());
+    graph->tensors.push_back(std::move(tensor));
+    return id;
+  };
+  const int32_t input =
+      add_quant(tflite::TensorType_INT16, {1, 2, 2, 3}, 0.02f, 0);
+  const int32_t alpha =
+      add_quant(tflite::TensorType_INT8, {1, 1, 3}, 0.01f, -10);
+  const int32_t output =
+      add_quant(tflite::TensorType_INT16, {1, 2, 2, 3}, 0.02f, 0);
+  graph->inputs = {input, alpha};
+  graph->outputs = {output};
+  auto op = std::make_unique<tflite::OperatorT>();
+  op->opcode_index = 0;
+  op->inputs = {input, alpha};
+  op->outputs = {output};
+  graph->operators.push_back(std::move(op));
+  model.subgraphs.push_back(std::move(graph));
+
+  auto bytes = PackModel(model);
+  ASSERT_TRUE(bytes);
+  const std::string path = testing::TempDir() + "/int16x8_prelu.tflite";
+  std::ofstream file(path, std::ios::binary | std::ios::trunc);
+  file.write(reinterpret_cast<const char*>(bytes->data()), bytes->size());
+  file.close();
+
+  Options options;
+  options.values["model"] = path;
+  options.values["graph_view"] = "raw";
+  options.values["output_dir"] = testing::TempDir() + "/int16x8_prelu_export";
+  ToolReport report;
+  ASSERT_TRUE(Inspect(options, report, true));
+  EXPECT_TRUE(report.complete_coverage());
+  const auto& partitions = report.subgraphs(0).partitions();
+  ASSERT_EQ(partitions.size(), 1);
+  EXPECT_TRUE(partitions[0].spirv_valid());
+  EXPECT_EQ(std::vector<std::string>(partitions[0].extensions().begin(),
+                                     partitions[0].extensions().end()),
+            (std::vector<std::string>{"EXT-INT16"}));
+  EXPECT_EQ(std::vector<std::string>(partitions[0].profiles().begin(),
+                                     partitions[0].profiles().end()),
+            (std::vector<std::string>{"PRO-INT"}));
+  std::set<std::string> op_names;
+  for (uint32_t tosa_op : partitions[0].tosa_opcodes()) {
+    op_names.insert(TosaOperatorName(tosa_op));
+  }
+  EXPECT_TRUE(op_names.count("CAST"));
+  EXPECT_TRUE(op_names.count("SUB"));
+  EXPECT_TRUE(op_names.count("MUL"));
+  EXPECT_TRUE(op_names.count("RESCALE"));
+  EXPECT_TRUE(op_names.count("GREATER_EQUAL"));
+  EXPECT_TRUE(op_names.count("SELECT"));
+}
+
 TEST(Inspection, ExtractsMultiSubgraphStablehloCompositeWithoutOutOfBounds) {
   tflite::ModelT model;
   model.version = 3;

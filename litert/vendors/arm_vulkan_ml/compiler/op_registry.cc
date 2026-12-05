@@ -559,8 +559,9 @@ const std::vector<OperationRegistration>& GetOperationRegistrations() {
             "MAX/MIN + RESCALE; EXT-INT16"});
     extend(OP(Prelu),
            {i16, i16, R::kDecomposed,
-            "Matching data/output shapes; symmetric INT16; broadcasts alpha; "
-            "native RESCALE + SELECT; EXT-INT16"});
+            "Matching data/output shapes; symmetric INT16 data/output with "
+            "broadcast affine INT8 alpha (16x8); native RESCALE + SELECT; "
+            "EXT-INT16"});
     extend(OP(Mean),
            {i16, i16, R::kDecomposed,
             "Constant nonempty axes; keep_dims true/false; scalar outputs; "
