@@ -2671,6 +2671,9 @@ describe('LiteRt', () => {
           const expOut = await expModel.run(mat);
           expect(expOut.shape).toEqual([2, 1, 3]);
           expect(Array.from(await expOut.data())).toEqual([1, 2, 3, 4, 5, 6]);
+          if (accelerator === 'webgpu') {
+            expect(expModel.compiledModel!.isFullyAccelerated).toBeTrue();
+          }
           expOut.delete();
           expModel.delete();
         });
@@ -2681,8 +2684,22 @@ describe('LiteRt', () => {
           const sqOut = await sqModel.run(sqInput);
           expect(sqOut.shape).toEqual([2, 3]);
           expect(Array.from(await sqOut.data())).toEqual([1, 2, 3, 4, 5, 6]);
+          if (accelerator === 'webgpu') {
+            expect(sqModel.compiledModel!.isFullyAccelerated).toBeTrue();
+          }
           sqOut.delete();
           sqModel.delete();
+
+          const sqAllModel = author((x: Tensor) => x.squeeze(), {accelerator});
+          const sqAllOut = await sqAllModel.run(sqInput);
+          expect(sqAllOut.shape).toEqual([2, 3]);
+          expect(Array.from(await sqAllOut.data())).toEqual([1, 2, 3, 4, 5, 6]);
+          if (accelerator === 'webgpu') {
+            expect(sqAllOut.dtype).toEqual('float32');
+            expect(sqAllModel.compiledModel!.isFullyAccelerated).toBeTrue();
+          }
+          sqAllOut.delete();
+          sqAllModel.delete();
         });
 
         it(`compiles and executes tile on ${accelerator}`, async () => {
@@ -3299,6 +3316,109 @@ describe('LiteRt', () => {
         toI64.delete();
         toI32.delete();
       });
+    });
+
+    describe('authored scalar operand ergonomics', () => {
+      let f32In: Tensor;
+      let i32In: Tensor;
+
+      beforeAll(async () => {
+        await resetLiteRt(true, {threads: false});
+        f32In = new Tensor(new Float32Array([-2.0, 0.0, 1.5, 4.0]), [1, 2, 2, 1]);
+        i32In = new Tensor(new Int32Array([-4, 0, 5, 9]), [4]);
+      });
+
+      afterAll(() => {
+        f32In.delete();
+        i32In.delete();
+      });
+
+      for (const accelerator of ['wasm', 'webgpu'] as const) {
+        it(`supports JS number operands in arithmetic, comparisons, and select on ${accelerator}`,
+           async () => {
+          const m = author(
+              (x: Tensor) => {
+                // Both method (Tensor, number) and standalone (number, Tensor).
+                const scaled = sub(10.0, x.mul(2.0).add(1.0)).div(2.0);
+                const clamped = scaled.maximum(0.0).minimum(6.0);
+                const mask = x.greaterEqual(0.0);
+                return select(mask, clamped, -1.0);
+              },
+              {accelerator, gpuOptions: {precision: 'fp32'}});
+          const out = await m.run(f32In);
+          expect(out.shape).toEqual([1, 2, 2, 1]);
+          const vals = Array.from(await out.data());
+          // x = [-2, 0, 1.5, 4]
+          // scaled = (10 - (2*x + 1)) / 2 = [6.5, 4.5, 3.0, 0.5]
+          // clamped = [6.0, 4.5, 3.0, 0.5]
+          // mask (x >= 0) = [false, true, true, true] -> [-1.0, 4.5, 3.0, 0.5]
+          expect(vals[0]).toBeCloseTo(-1.0, 4);
+          expect(vals[1]).toBeCloseTo(4.5, 4);
+          expect(vals[2]).toBeCloseTo(3.0, 4);
+          expect(vals[3]).toBeCloseTo(0.5, 4);
+          if (accelerator === 'webgpu') {
+            expect(m.compiledModel!.isFullyAccelerated).toBeTrue();
+          }
+          out.delete();
+          m.delete();
+        });
+
+        it(`supports JS number operands on int32 tensors and select(cond, num, num) on ${accelerator}`,
+           async () => {
+          const m = author(
+              (x: Tensor) => {
+                const shifted = add(x, 2).maximum(0);
+                const gt = shifted.greater(3);
+                return select(gt, 100.0, 0.0);
+              },
+              {accelerator, gpuOptions: {precision: 'fp32'}});
+          const out = await m.run(i32In);
+          // i32In = [-4, 0, 5, 9] -> shifted = [0, 2, 7, 11] -> gt = [F, F, T, T]
+          expect(out.dtype).toEqual('float32');
+          expect(Array.from(await out.data())).toEqual([0, 0, 100, 100]);
+          out.delete();
+          m.delete();
+        });
+      }
+
+      it('deletes only the scalar tensors it materializes', () => {
+        const x = new Tensor(new Float32Array([1, 2]), [2]);
+        const deleteSpy = spyOn(Tensor.prototype, 'delete').and.callThrough();
+        const out = add(x, 2);
+        const deleted = deleteSpy.calls.all().map((call) => call.object);
+        deleteSpy.and.callThrough();
+        // The materialized scalar `2` is deleted; the caller's operand and the
+        // result are not.
+        expect(deleted.length).toBeGreaterThan(0);
+        expect(deleted).not.toContain(x);
+        expect(deleted).not.toContain(out);
+        expect(x.deleted).toBeFalse();
+        expect(out.deleted).toBeFalse();
+        out.delete();
+        x.delete();
+      });
+
+      it('materializes JS scalar operands as uint8, int8, and bool tensors',
+         async () => {
+           const u8In = new Tensor(new Uint8Array([1, 5]), [2], 'uint8');
+           const i8In = new Tensor(new Int8Array([-3, 2]), [2], 'int8');
+           const boolIn = new Tensor(new Uint8Array([1, 0]), [2], 'bool');
+           // The scalar is materialized in the tensor operand's dtype, so the
+           // graph op accepts it and infers the output type and shape.
+           const outputs = [
+             u8In.greater(3),
+             greater(-1, i8In),
+             logicalAnd(boolIn, true),
+           ];
+           for (const out of outputs) {
+             expect(out.dtype).toEqual('bool');
+             expect(out.shape).toEqual([2]);
+             out.delete();
+           }
+           u8In.delete();
+           i8In.delete();
+           boolIn.delete();
+         });
     });
 
     it('can copy to a different environment', async () => {
