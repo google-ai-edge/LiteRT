@@ -189,32 +189,113 @@ Expected<OpenClMemory> OpenClMemory::Alloc(
                                 std::move(buffer));
 }
 
-bool IsAhwbToClInteropSupported() {
-  return ::ml_drift::cl::clImportMemoryARM != nullptr;
+namespace {
+
+#ifndef CL_MEM_EXT_HOST_PTR_QCOM
+#define CL_MEM_EXT_HOST_PTR_QCOM (1u << 29)
+#endif
+#ifndef CL_MEM_HOST_UNCACHED_QCOM
+#define CL_MEM_HOST_UNCACHED_QCOM 0x40A4
+#endif
+#ifndef CL_MEM_HOST_WRITEBACK_QCOM
+#define CL_MEM_HOST_WRITEBACK_QCOM 0x40A6
+#endif
+#ifndef CL_MEM_HOST_IOCOHERENT_QCOM
+#define CL_MEM_HOST_IOCOHERENT_QCOM 0x40A9
+#endif
+#ifndef CL_MEM_ANDROID_AHARDWAREBUFFER_HOST_PTR_QCOM
+#define CL_MEM_ANDROID_AHARDWAREBUFFER_HOST_PTR_QCOM 0x4119
+typedef struct _litert_cl_mem_ahardwarebuffer_host_ptr {
+  cl_mem_ext_host_ptr ext_host_ptr;
+  void* ahb_ptr;
+} litert_cl_mem_ahardwarebuffer_host_ptr;
+#else
+using litert_cl_mem_ahardwarebuffer_host_ptr = cl_mem_ahardwarebuffer_host_ptr;
+#endif
+
+bool IsAhwbToClInteropSupported(GpuEnvironment* gpu_env) {
+  if (gpu_env == nullptr || gpu_env->GetDevice() == nullptr) {
+    return ::ml_drift::cl::clImportMemoryARM != nullptr;
+  }
+  const auto& gpu_info = gpu_env->GetDevice()->GetInfo();
+  const bool arm_supported =
+      gpu_info.SupportsExtension(
+          "cl_arm_import_memory_android_hardware_buffer") &&
+      ::ml_drift::cl::clImportMemoryARM != nullptr;
+  const bool qcom_supported =
+      gpu_info.SupportsExtension("cl_qcom_ext_host_ptr") &&
+      gpu_info.SupportsExtension("cl_qcom_android_ahardwarebuffer_host_ptr");
+  return arm_supported || qcom_supported;
 }
+
+}  // namespace
 
 ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 Expected<OpenClMemory> OpenClMemory::AllocFromAhwbBuffer(
     GpuEnvironment* gpu_env, const LiteRtRankedTensorType& tensor_type,
     AhwbBuffer& ahwb_buffer) {
-  cl_int error = CL_SUCCESS;
-  const cl_import_properties_arm properties[] = {
-      CL_IMPORT_TYPE_ARM,
-      CL_IMPORT_TYPE_ANDROID_HARDWARE_BUFFER_ARM,
-      0,
-  };
+  if (gpu_env == nullptr || gpu_env->GetDevice() == nullptr ||
+      gpu_env->GetContext() == nullptr) {
+    return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                      "OpenCL GPU environment is not initialized");
+  }
+  LITERT_RETURN_IF_ERROR(
+      IsAhwbToClInteropSupported(gpu_env),
+      Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                 "Neither ARM nor Qualcomm AHardwareBuffer OpenCL import "
+                 "extension is supported"));
 
   cl_context context = gpu_env->GetContext()->context();
-  LITERT_RETURN_IF_ERROR(IsAhwbToClInteropSupported(),
-                         Unexpected(kLiteRtStatusErrorRuntimeFailure,
-                                    "clImportMemoryARM is not supported"));
+  const auto& gpu_info = gpu_env->GetDevice()->GetInfo();
   LITERT_ASSIGN_OR_RETURN(size_t size_bytes,
                           AhwbBuffer::GetSize(ahwb_buffer.ahwb));
-  cl_mem buffer =
-      ::ml_drift::cl::clImportMemoryARM(context, CL_MEM_READ_WRITE, properties,
-                                        ahwb_buffer.ahwb, size_bytes, &error);
+
+  cl_int error = CL_SUCCESS;
+  cl_mem buffer = nullptr;
+
+  if (gpu_info.SupportsExtension(
+          "cl_arm_import_memory_android_hardware_buffer") &&
+      ::ml_drift::cl::clImportMemoryARM != nullptr) {
+    const cl_import_properties_arm properties[] = {
+        CL_IMPORT_TYPE_ARM,
+        CL_IMPORT_TYPE_ANDROID_HARDWARE_BUFFER_ARM,
+        0,
+    };
+    buffer = ::ml_drift::cl::clImportMemoryARM(
+        context, CL_MEM_READ_WRITE, properties, ahwb_buffer.ahwb, size_bytes,
+        &error);
+  } else if (gpu_info.SupportsExtension("cl_qcom_ext_host_ptr") &&
+             gpu_info.SupportsExtension(
+                 "cl_qcom_android_ahardwarebuffer_host_ptr")) {
+    // Prefer hardware I/O-coherent mapping on Adreno, falling back to
+    // writeback / uncached on devices without I/O coherency support.
+    const cl_uint kPolicies[] = {
+        CL_MEM_HOST_IOCOHERENT_QCOM,
+        CL_MEM_HOST_WRITEBACK_QCOM,
+        CL_MEM_HOST_UNCACHED_QCOM,
+    };
+    for (cl_uint policy : kPolicies) {
+      litert_cl_mem_ahardwarebuffer_host_ptr ahb_host_ptr = {};
+      ahb_host_ptr.ext_host_ptr.allocation_type =
+          CL_MEM_ANDROID_AHARDWAREBUFFER_HOST_PTR_QCOM;
+      ahb_host_ptr.ext_host_ptr.host_cache_policy = policy;
+      ahb_host_ptr.ahb_ptr = ahwb_buffer.ahwb;
+      error = CL_SUCCESS;
+      buffer = ::ml_drift::cl::clCreateBuffer(
+          context,
+          CL_MEM_READ_WRITE | CL_MEM_USE_HOST_PTR | CL_MEM_EXT_HOST_PTR_QCOM,
+          size_bytes, &ahb_host_ptr, &error);
+      if (error == CL_SUCCESS && buffer != nullptr) {
+        break;
+      }
+    }
+  } else {
+    return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                      "AHardwareBuffer to OpenCL import is not supported");
+  }
+
   LITERT_RETURN_IF_ERROR(
-      error == CL_SUCCESS,
+      error == CL_SUCCESS && buffer != nullptr,
       Unexpected(kLiteRtStatusErrorRuntimeFailure,
                  absl::StrCat("Failed to create OpenCL buffer from "
                               "AHardwareBuffer: ",

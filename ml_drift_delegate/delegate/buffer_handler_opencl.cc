@@ -18,7 +18,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -47,6 +49,7 @@
 #include "litert/runtime/tensor_buffer_lockstate.h"
 #include "ml_drift_delegate/delegate/buffer_handler_utils.h"
 #include <CL/cl.h>
+#include <CL/cl_ext.h>
 
 using ::litert::internal::LockState;
 
@@ -75,6 +78,88 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI decltype(auto) CallOpenCl(Fn fn,
                                                          Args&&... args) {
   return fn(std::forward<Args>(args)...);
 }
+
+#if LITERT_HAS_AHWB_SUPPORT
+#ifndef CL_MEM_EXT_HOST_PTR_QCOM
+#define CL_MEM_EXT_HOST_PTR_QCOM (1u << 29)
+#endif
+#ifndef CL_MEM_HOST_UNCACHED_QCOM
+#define CL_MEM_HOST_UNCACHED_QCOM 0x40A4
+#endif
+#ifndef CL_MEM_HOST_WRITEBACK_QCOM
+#define CL_MEM_HOST_WRITEBACK_QCOM 0x40A6
+#endif
+#ifndef CL_MEM_HOST_IOCOHERENT_QCOM
+#define CL_MEM_HOST_IOCOHERENT_QCOM 0x40A9
+#endif
+#ifndef CL_MEM_ANDROID_AHARDWAREBUFFER_HOST_PTR_QCOM
+#define CL_MEM_ANDROID_AHARDWAREBUFFER_HOST_PTR_QCOM 0x4119
+struct QcomAhbHostPtr {
+  cl_mem_ext_host_ptr ext_host_ptr;
+  void* ahb_ptr;
+};
+#else
+using QcomAhbHostPtr = cl_mem_ahardwarebuffer_host_ptr;
+#endif
+
+bool ContextSupportsQcomAhwbImport(cl_context context) {
+  if (::ml_drift::cl::clGetContextInfo == nullptr ||
+      ::ml_drift::cl::clGetDeviceInfo == nullptr) {
+    return false;
+  }
+  size_t devices_size = 0;
+  if (CallOpenCl(::ml_drift::cl::clGetContextInfo, context, CL_CONTEXT_DEVICES,
+                 0, nullptr, &devices_size) != CL_SUCCESS ||
+      devices_size < sizeof(cl_device_id)) {
+    return false;
+  }
+  std::vector<cl_device_id> devices(devices_size / sizeof(cl_device_id));
+  if (CallOpenCl(::ml_drift::cl::clGetContextInfo, context, CL_CONTEXT_DEVICES,
+                 devices_size, devices.data(), nullptr) != CL_SUCCESS ||
+      devices.empty()) {
+    return false;
+  }
+  size_t ext_size = 0;
+  if (CallOpenCl(::ml_drift::cl::clGetDeviceInfo, devices[0],
+                 CL_DEVICE_EXTENSIONS, 0, nullptr, &ext_size) != CL_SUCCESS ||
+      ext_size == 0) {
+    return false;
+  }
+  std::string extensions(ext_size, '\0');
+  if (CallOpenCl(::ml_drift::cl::clGetDeviceInfo, devices[0],
+                 CL_DEVICE_EXTENSIONS, ext_size, extensions.data(),
+                 nullptr) != CL_SUCCESS) {
+    return false;
+  }
+  return extensions.find("cl_qcom_ext_host_ptr") != std::string::npos &&
+         extensions.find("cl_qcom_android_ahardwarebuffer_host_ptr") !=
+             std::string::npos;
+}
+
+cl_mem TryImportQcomAhwb(cl_context context, void* ahwb_ptr, size_t bytes) {
+  constexpr cl_uint kQcomPolicies[] = {
+      CL_MEM_HOST_IOCOHERENT_QCOM,
+      CL_MEM_HOST_WRITEBACK_QCOM,
+      CL_MEM_HOST_UNCACHED_QCOM,
+  };
+  for (cl_uint policy : kQcomPolicies) {
+    QcomAhbHostPtr ahb_host_ptr = {};
+    ahb_host_ptr.ext_host_ptr.allocation_type =
+        CL_MEM_ANDROID_AHARDWAREBUFFER_HOST_PTR_QCOM;
+    ahb_host_ptr.ext_host_ptr.host_cache_policy = policy;
+    ahb_host_ptr.ahb_ptr = ahwb_ptr;
+    cl_int error = CL_SUCCESS;
+    cl_mem mem = CallOpenCl(
+        ::ml_drift::cl::clCreateBuffer, context,
+        CL_MEM_READ_WRITE | CL_MEM_USE_HOST_PTR | CL_MEM_EXT_HOST_PTR_QCOM,
+        bytes, &ahb_host_ptr, &error);
+    if (error == CL_SUCCESS && mem != nullptr) {
+      return mem;
+    }
+  }
+  return nullptr;
+}
+#endif  // LITERT_HAS_AHWB_SUPPORT
 
 }  // namespace
 
@@ -362,9 +447,44 @@ LiteRtStatus LiteRtImportOpenClMemory(LiteRtGpuDeviceId device_id,
         properties, hw_buffer_handle, bytes, &error);
     if (error == CL_SUCCESS) {
       cl_memory = candidate_cl_mem;
+      memory_info->imported_cl_mem = cl_memory;
     }
 #endif
-  } else {
+  }
+
+  bool tried_gl_import = false;
+#if LITERT_HAS_OPENGL_SUPPORT
+  const auto handle_bits = reinterpret_cast<uintptr_t>(hw_buffer_handle);
+  // Avoid passing a 32-bit OpenGL buffer ID as an AHardwareBuffer* to the
+  // Qualcomm OpenCL driver when OpenGL interop is enabled.
+  if (cl_memory == nullptr &&
+      handle_bits <= std::numeric_limits<cl_GLuint>::max()) {
+    tried_gl_import = true;
+    cl_GLuint gl_buffer_id = static_cast<cl_GLuint>(handle_bits);
+    ::ml_drift::cl::CLMemory cl_mem_obj;
+    auto status = ::ml_drift::cl::CreateClMemoryFromGlBuffer(
+        gl_buffer_id, ::ml_drift::AccessType::kReadWrite, &context,
+        &cl_mem_obj);
+    if (status.ok()) {
+      cl_memory = cl_mem_obj.Release();
+      memory_info->imported_cl_mem = cl_memory;
+    }
+  }
+#endif
+
+#if LITERT_HAS_AHWB_SUPPORT
+  if (cl_memory == nullptr && hw_buffer_handle != nullptr &&
+      reinterpret_cast<uintptr_t>(hw_buffer_handle) >= 4096 &&
+      ContextSupportsQcomAhwbImport(cl_ctx_handle)) {
+    cl_mem qcom_mem = TryImportQcomAhwb(cl_ctx_handle, hw_buffer_handle, bytes);
+    if (qcom_mem != nullptr) {
+      cl_memory = qcom_mem;
+      memory_info->imported_cl_mem = cl_memory;
+    }
+  }
+#endif
+
+  if (cl_memory == nullptr && !tried_gl_import) {
 #if LITERT_HAS_OPENGL_SUPPORT
     // Assume it is an OpenGL buffer ID.
     cl_GLuint gl_buffer_id =
@@ -382,6 +502,9 @@ LiteRtStatus LiteRtImportOpenClMemory(LiteRtGpuDeviceId device_id,
         << "OpenGL support is disabled, cannot import OpenGL buffer.";
     return kLiteRtStatusErrorUnsupported;
 #endif
+  }
+  if (cl_memory == nullptr) {
+    return kLiteRtStatusErrorUnsupported;
   }
   // Re-use `buffer_handler_webgpu.cc`'s logic for parsing
   // `kLiteRtTensorBufferTypeWebGpuBuffer` /
