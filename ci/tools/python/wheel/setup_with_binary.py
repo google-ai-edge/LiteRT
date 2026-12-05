@@ -216,6 +216,15 @@ setuptools.setup(
         'npu-qualcomm': [_sdk_req('qualcomm')],
         'npu-mediatek': [_sdk_req('mediatek')],
         'npu-google-tensor': [_sdk_req('google-tensor')],
+        # The hosts and Python versions with `coreai-core` wheels.
+        'npu-apple-coreai': [
+            _sdk_req(
+                'apple-coreai',
+                '((sys_platform == "darwin" and platform_machine == "arm64") or'
+                ' (sys_platform == "linux" and platform_machine == "x86_64"))'
+                ' and python_version >= "3.11"',
+            )
+        ],
         'npu-sdk': [
             _sdk_req(
                 'intel',

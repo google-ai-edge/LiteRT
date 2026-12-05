@@ -7,6 +7,7 @@
 /litert/python/aot/core/tflxx_util.py:
 /litert/python/mlir/BUILD:
 /opensource_only/ci/tools/python/vendor_sdk/BUILD:
+/opensource_only/ci/tools/python/vendor_sdk/apple_coreai/BUILD:
 /opensource_only/ci/tools/python/vendor_sdk/google_tensor/BUILD:
 /opensource_only/ci/tools/python/vendor_sdk/intel/BUILD:
 /opensource_only/ci/tools/python/vendor_sdk/mediatek/BUILD:

@@ -18,6 +18,7 @@
 # translators live in the `ops` subpackage, IR passes in `transforms`.
 
 load("@rules_python//python:py_library.bzl", "py_library")
+load("//litert:version.bzl", "COREAI_CORE_VERSION")
 load(
     "//litert/vendors/apple_coreai/build_defs:macos_py.bzl",
     pytype_strict_contrib_test = "coreai_pytype_strict_contrib_test",
@@ -48,10 +49,12 @@ py_library(
 pytype_strict_contrib_test(
     name = "coreai_adapter_test",
     srcs = ["coreai_adapter_test.py"],
+    args = ["--coreai_core_version=" + COREAI_CORE_VERSION],
     target_compatible_with = _TEST_TARGET_COMPATIBLE_WITH,
     deps = [
         ":coreai_adapter",
         "//third_party/py/numpy",
+        "@absl_py//absl/flags",
         "@absl_py//absl/testing:absltest",
     ],
 )

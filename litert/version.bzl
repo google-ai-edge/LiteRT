@@ -35,6 +35,15 @@ LITERT_SDK_SAMSUNG_FULL_VERSION = "2.5.0"
 # The next version of LiteRT SDK for Intel version.
 LITERT_SDK_INTEL_FULL_VERSION = LITERT_EXPERIMENTAL_VERSION
 
+# The next version of LiteRT SDK for Apple Core AI.
+LITERT_SDK_APPLE_COREAI_FULL_VERSION = LITERT_EXPERIMENTAL_VERSION
+
+# The `coreai-core` release that the Apple Core AI SDK requires: the version that
+# LiteRT's Core AI AOT compiler supports (`SUPPORTED_SDK_VERSION` in
+# litert/python/aot/vendors/apple_coreai/core/coreai_adapter.py, which
+# coreai_adapter_test checks).
+COREAI_CORE_VERSION = "1.0.0"
+
 # The next version of LiteRT SDK for NVIDIA.
 # It requires TensorRT-RTX 1.7.1.116 with CUDA 12.9 or CUDA 13.4.
 LITERT_SDK_NVIDIA_FULL_VERSION = LITERT_EXPERIMENTAL_VERSION
