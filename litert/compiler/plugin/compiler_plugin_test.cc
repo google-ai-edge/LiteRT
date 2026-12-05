@@ -51,6 +51,7 @@
 #include "litert/core/model/model.h"
 #include "litert/core/model/model_load.h"
 #include "litert/core/model/model_serialize.h"
+#include "litert/core/model/subgraph_refs.h"
 #include "litert/core/options.h"
 #include "litert/core/util/flatbuffer_tools.h"
 #include "litert/test/common.h"
@@ -1929,9 +1930,14 @@ TEST(PartitionTest, MappedCompositeOp) {
 
   auto partition_result = PartitionModel(plugins->front(), model);
   ASSERT_TRUE(partition_result);
-  // One new subgraph for the consumed composite op only, decomp not consumed.
-  ASSERT_EQ(partition_result->second.NumSubgraphs(), 1);
-  // Example plugin will select RMS norm composite op during partitioning. only
+  // One entry subgraph for the selected composite op plus its decomposition as
+  // a helper subgraph (the example plugin implements compile v2).
+  ASSERT_EQ(partition_result->first.size(), 1);
+  ASSERT_EQ(partition_result->second.NumSubgraphs(), 2);
+  EXPECT_EQ(CompositeDecompositionIndex(
+                partition_result->second.Subgraph(0).Op(0)),
+            1);
+  // Example plugin will select RMS norm composite op during partitioning. Only
   // 1 subgraph should remain in the model.
   ASSERT_EQ(model.NumSubgraphs(), 1);
 }
@@ -1993,16 +1999,19 @@ TEST(PartitionTest, SharedDecompositionSubgraphMultipleComposites) {
   auto partition_result = PartitionModel(plugins->front(), model);
   ASSERT_TRUE(partition_result);
 
-  // Only the main subgraph remains in the model (shared decomp subgraph removed
-  // and outlined NPU partition yanked into partition_result).
+  // Only the main subgraph remains in the model (shared decomp subgraph moved
+  // to partition_result as a helper alongside the outlined NPU entry).
   EXPECT_EQ(model.NumSubgraphs(), 1);
   ASSERT_EQ(model.MainSubgraph()->Ops().size(), 1);
   EXPECT_EQ(model.MainSubgraph()->Op(0).OpCode(), kLiteRtOpCodeTflCustom);
 
   const auto& [ops, new_model] = *partition_result;
   EXPECT_EQ(ops.size(), 1);
-  ASSERT_EQ(new_model.NumSubgraphs(), 1);
-  EXPECT_EQ(new_model.MainSubgraph()->Ops().size(), 3);
+  ASSERT_EQ(new_model.NumSubgraphs(), 2);
+  ASSERT_EQ(new_model.MainSubgraph()->Ops().size(), 3);
+  for (LiteRtOp op : new_model.MainSubgraph()->Ops()) {
+    EXPECT_EQ(CompositeDecompositionIndex(*op), 1);
+  }
 }
 
 TEST(PartitionTest, MappedCompositeOpsSharedDecompositionSubgraph) {
@@ -2020,16 +2029,19 @@ TEST(PartitionTest, MappedCompositeOpsSharedDecompositionSubgraph) {
   auto partition_result = PartitionModel(plugins->front(), model);
   ASSERT_TRUE(partition_result);
 
-  // Only the main subgraph remains in the model (shared decomp subgraph removed
-  // and outlined NPU partition yanked into partition_result).
+  // Only the main subgraph remains in the model (shared decomp subgraph moved
+  // to partition_result as a helper alongside the outlined NPU entry).
   EXPECT_EQ(model.NumSubgraphs(), 1);
   ASSERT_EQ(model.MainSubgraph()->Ops().size(), 1);
   EXPECT_EQ(model.MainSubgraph()->Op(0).OpCode(), kLiteRtOpCodeTflCustom);
 
   const auto& [ops, new_model] = *partition_result;
   EXPECT_EQ(ops.size(), 1);
-  ASSERT_EQ(new_model.NumSubgraphs(), 1);
-  EXPECT_EQ(new_model.MainSubgraph()->Ops().size(), 3);
+  ASSERT_EQ(new_model.NumSubgraphs(), 2);
+  ASSERT_EQ(new_model.MainSubgraph()->Ops().size(), 3);
+  for (LiteRtOp op : new_model.MainSubgraph()->Ops()) {
+    EXPECT_EQ(CompositeDecompositionIndex(*op), 1);
+  }
 }
 
 TEST(PartitionTest, InlineDecomposition) {
@@ -2215,7 +2227,8 @@ TEST(PartitionTest, MultiNpuCallComposite) {
 
 // main: npu_call(decomp3) -> composite(decomp2) -> npu_call(decomp1), with the
 // middle composite renamed so that the example plugin selects it. Dispatch op
-// i must be the op whose body is subgraph i of the partitions model.
+// i must be the op whose body is entry subgraph i of the partitions model,
+// followed by decomp2 as a helper subgraph (example_plugin implements v2).
 TEST(PartitionTest, DispatchOpsMatchPartitionsWithNpuCallsAndSelections) {
   auto model_wrap = testing::LoadTestFileModel("multi_composite.tflite");
   ASSERT_TRUE(model_wrap);
@@ -2252,7 +2265,8 @@ TEST(PartitionTest, DispatchOpsMatchPartitionsWithNpuCallsAndSelections) {
   const auto& dispatch_ops = partition_result->first;
   const auto& partitions = partition_result->second;
   ASSERT_EQ(dispatch_ops.size(), 3);
-  ASSERT_EQ(partitions.NumSubgraphs(), 3);
+  // 3 entry subgraphs + 1 helper subgraph (decomp2 for the selected composite).
+  ASSERT_EQ(partitions.NumSubgraphs(), 4);
   for (size_t i = 0; i < dispatch_ops.size(); ++i) {
     const LiteRtSubgraphT* body = partitions.Subgraphs()[i];
     if (dispatch_ops[i] == npu_call_0) {
@@ -2260,9 +2274,11 @@ TEST(PartitionTest, DispatchOpsMatchPartitionsWithNpuCallsAndSelections) {
     } else if (dispatch_ops[i] == npu_call_1) {
       EXPECT_EQ(body, decomp1);
     } else {
-      // The outlined partition holds the selected composite.
+      // The outlined partition holds the selected composite referencing helper
+      // subgraph 3.
       ASSERT_EQ(body->Ops().size(), 1);
       EXPECT_EQ(body->Ops().front()->OpCode(), kLiteRtOpCodeShloComposite);
+      EXPECT_EQ(CompositeDecompositionIndex(*body->Ops().front()), 3);
     }
   }
 }
@@ -2283,9 +2299,13 @@ TEST(PartitionTest, NestedNpuCallComposite) {
   ASSERT_EQ(ops.size(), 1);
   ASSERT_EQ(ops.front()->OpCode(), kLiteRtOpCodeTflCustom);
 
-  const auto& sgs = partition_result->second.Subgraphs();
-  ASSERT_EQ(sgs.size(), 1);
-  ASSERT_EQ(sgs.front()->Op(0).OpCode(), kLiteRtOpCodeShloComposite);
+  // The example plugin implements compile v2, so the decomposition of the
+  // composite nested in the npu_call body is passed along as a helper.
+  const auto& partitions = partition_result->second;
+  ASSERT_EQ(partitions.NumSubgraphs(), 2);
+  const auto& nested_composite = partitions.Subgraph(0).Op(0);
+  ASSERT_EQ(nested_composite.OpCode(), kLiteRtOpCodeShloComposite);
+  EXPECT_EQ(CompositeDecompositionIndex(nested_composite), 1);
 }
 
 TEST(PartitionModelTest, PartitionIsland) {

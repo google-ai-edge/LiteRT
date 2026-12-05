@@ -26,6 +26,7 @@
 #include "litert/cc/internal/litert_extended_model.h"
 #include "litert/cc/litert_buffer_ref.h"
 #include "litert/core/model/model.h"
+#include "litert/core/model/subgraph_refs.h"
 #include "litert/test/load_test_model.h"
 #include "litert/test/matchers.h"
 #include "litert/vendors/c/litert_compiler_plugin.h"
@@ -35,6 +36,9 @@
 
 namespace litert {
 namespace {
+
+using ::testing::HasSubstr;
+using ::testing::Not;
 
 TEST(TestDummyPlugin, GetConfigInfo) {
   auto plugin_or = StaticallyLinkedPlugin::Create(LrtGetCompilerContext());
@@ -163,6 +167,82 @@ TEST(TestCallDummyPlugin, CompileMultiSubgraphWithSharedWeights) {
   EXPECT_THAT(byte_code_string, ::testing::HasSubstr("const_map:"));
 
   plugin.Api()->destroy_compiled_result(compiled);
+}
+
+TEST(TestCallDummyPlugin, PartitionV2InspectsModelSubgraphs) {
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto plugin, StaticallyLinkedPlugin::Create(LrtGetCompilerContext()));
+
+  ASSERT_TRUE(LITERT_ABI_HAS_API(plugin.Api(), /*req_major=*/1,
+                                 compiler_plugin_partition_v2));
+  auto model = testing::LoadTestFileModel("rms_norm_composite.tflite");
+
+  // Non-empty decomposition without nested refs is accepted.
+  LiteRtOpListT selected_op_list;
+  LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition_v2(
+      plugin.Get(), /*soc_model=*/nullptr, model.Get(), /*subgraph_index=*/0,
+      &selected_op_list));
+  const auto selected_ops = selected_op_list.Values();
+  ASSERT_EQ(selected_ops.size(), 1);
+  EXPECT_EQ(selected_ops[0].first->OpCode(), kLiteRtOpCodeShloComposite);
+
+  // A decomposition holding an op that references a subgraph is rejected:
+  // point the composite at subgraph 0, which holds the composite itself.
+  LiteRtOpT& composite = *selected_ops[0].first;
+  ASSERT_EQ(internal::RetargetSubgraphRefs(composite, /*from=*/1, /*to=*/0), 1);
+  LiteRtOpListT nested_op_list;
+  LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition_v2(
+      plugin.Get(), /*soc_model=*/nullptr, model.Get(), /*subgraph_index=*/0,
+      &nested_op_list));
+  EXPECT_TRUE(nested_op_list.Values().empty());
+  ASSERT_EQ(internal::RetargetSubgraphRefs(composite, /*from=*/0, /*to=*/1), 1);
+
+  // An empty decomposition is rejected.
+  model.Get()->Subgraph(1).RemoveOpIf([](const LiteRtOpT&) { return true; });
+  LiteRtOpListT rejected_op_list;
+  LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition_v2(
+      plugin.Get(), /*soc_model=*/nullptr, model.Get(), /*subgraph_index=*/0,
+      &rejected_op_list));
+  EXPECT_TRUE(rejected_op_list.Values().empty());
+}
+
+TEST(TestCallDummyPlugin, CompileV2CompilesOnlyLeadingEntrySubgraphs) {
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto plugin, StaticallyLinkedPlugin::Create(LrtGetCompilerContext()));
+
+  ASSERT_TRUE(LITERT_ABI_HAS_API(plugin.Api(), /*req_major=*/1,
+                                 compiler_plugin_compile_v2));
+  auto model = testing::LoadTestFileModel("cst_multi_subgraph.tflite");
+  ASSERT_EQ(model.Get()->NumSubgraphs(), 2);
+
+  LiteRtCompiledResult compiled = nullptr;
+  LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_compile_v2(
+      plugin.Get(), /*soc_model=*/nullptr, model.Get(),
+      /*num_entry_subgraphs=*/1, &compiled));
+
+  LiteRtParamIndex num_calls = 0;
+  LITERT_ASSERT_OK(
+      plugin.Api()->get_num_compiled_result_calls(compiled, &num_calls));
+  EXPECT_EQ(num_calls, 1);
+
+  const void* byte_code = nullptr;
+  size_t byte_code_size = 0;
+  LITERT_ASSERT_OK(plugin.Api()->get_compiled_result_byte_code(
+      compiled, /*byte_code_idx=*/0, &byte_code, &byte_code_size));
+  absl::string_view byte_code_string(reinterpret_cast<const char*>(byte_code),
+                                     byte_code_size);
+  EXPECT_THAT(byte_code_string, HasSubstr("SUBGRAPH partition_0"));
+  EXPECT_THAT(byte_code_string, Not(HasSubstr("SUBGRAPH partition_1")));
+
+  plugin.Api()->destroy_compiled_result(compiled);
+
+  // Entry count larger than the number of subgraphs is rejected.
+  LiteRtCompiledResult bad_result = nullptr;
+  EXPECT_EQ(plugin.Api()->compiler_plugin_compile_v2(
+                plugin.Get(), /*soc_model=*/nullptr, model.Get(),
+                /*num_entry_subgraphs=*/3, &bad_result),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(bad_result, nullptr);
 }
 
 TEST(TestCallDummyPlugin, CompileAoT) {
