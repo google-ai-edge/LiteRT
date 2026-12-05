@@ -1149,6 +1149,75 @@ TEST(CompiledMlDriftModelRunnerTest, OnPackReturningFalseKeepsDescriptorData) {
   EXPECT_THAT(runner.BuildModel(), IsOk());
 }
 
+// `on_pack_move` takes precedence over `on_pack`, drops descriptor bytes when
+// returning true, and preserves descriptor bytes when returning false.
+TEST(CompiledMlDriftModelRunnerTest, OnPackMovePrecedenceAndReturnPaths) {
+  MlDriftClBackend::Environment env;
+  ASSERT_THAT(MlDriftClBackend::InitEnvironment(&env), IsOk());
+
+  // 1. Returning true: `on_pack_move` runs instead of `on_pack`, takes the
+  // bytes, and leaves `descriptors` dataless.
+  {
+    Runner::SharedWeightsCache shared_weights;
+    int on_pack_calls = 0;
+    absl::flat_hash_map<std::string, ml_drift::TensorDescriptor> moved;
+    shared_weights.on_pack = [&](const std::string&,
+                                 const ml_drift::TensorDescriptor&) {
+      ++on_pack_calls;
+      return true;
+    };
+    shared_weights.on_pack_move = [&](const std::string& name,
+                                      ml_drift::TensorDescriptor& desc) {
+      EXPECT_FALSE(desc.GetData().empty()) << name;
+      moved.insert_or_assign(name, std::move(desc));
+      return true;
+    };
+    TiedInt4Graph g = MakeTiedInt4Graph();
+    Runner runner({g.ids}, {g.logits}, ml_drift::CalculationsPrecision::kF32,
+                  &env, &shared_weights, /*allow_8bit_convs=*/true);
+    ASSERT_THAT(runner.Prepare(), IsOk());
+    EXPECT_EQ(on_pack_calls, 0);
+    for (const std::string name : {"tied", "tied.sum_i"}) {
+      ASSERT_TRUE(moved.contains(name)) << name;
+      EXPECT_FALSE(moved.at(name).GetData().empty()) << name;
+      ASSERT_TRUE(shared_weights.descriptors.contains(name)) << name;
+      EXPECT_TRUE(shared_weights.descriptors.at(name).GetData().empty())
+          << name;
+    }
+  }
+
+  // 2. Returning false: `on_pack_move` still preempts `on_pack`, and
+  // `descriptors` preserves the packed bytes.
+  {
+    Runner::SharedWeightsCache shared_weights;
+    int on_pack_calls = 0;
+    absl::flat_hash_map<std::string, size_t> seen_sizes;
+    shared_weights.on_pack = [&](const std::string&,
+                                 const ml_drift::TensorDescriptor&) {
+      ++on_pack_calls;
+      return true;
+    };
+    shared_weights.on_pack_move = [&](const std::string& name,
+                                      ml_drift::TensorDescriptor& desc) {
+      seen_sizes[name] = desc.GetData().size();
+      return false;
+    };
+    TiedInt4Graph g = MakeTiedInt4Graph();
+    Runner runner({g.ids}, {g.logits}, ml_drift::CalculationsPrecision::kF32,
+                  &env, &shared_weights, /*allow_8bit_convs=*/true);
+    ASSERT_THAT(runner.Prepare(), IsOk());
+    EXPECT_EQ(on_pack_calls, 0);
+    for (const std::string name : {"tied", "tied.sum_i"}) {
+      ASSERT_TRUE(seen_sizes.contains(name)) << name;
+      ASSERT_TRUE(shared_weights.descriptors.contains(name)) << name;
+      EXPECT_EQ(shared_weights.descriptors.at(name).GetData().size(),
+                seen_sizes.at(name))
+          << name;
+    }
+    EXPECT_THAT(runner.BuildModel(), IsOk());
+  }
+}
+
 // `StreamPrepareInt4Weights` packs more INT4 weights than fit in one streaming
 // batch (8 tensors) over several batches, with the same output.
 TEST(CompiledMlDriftModelRunnerTest, OnPackStreamsInt4WeightsInSeveralBatches) {
