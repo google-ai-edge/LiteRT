@@ -19,6 +19,7 @@
 #include "litert/ats/compile_fixture.h"
 #include "litert/ats/configure.h"
 #include "litert/ats/inference_fixture.h"
+#include "litert/ats/register_activations.h"
 #include "litert/ats/register_batch_matmul.h"
 #include "litert/ats/register_binary_broadcast.h"
 #include "litert/ats/register_binary_no_bcast.h"
@@ -50,6 +51,7 @@ void RegisterSingleOpsImpl(const AtsConf& options, size_t& test_id,
   RegisterBinaryBroadcast(options, test_id, /*iters=*/10, cap);
   RegisterComparison(options, test_id, /*iters=*/10, cap);
   RegisterUnary(options, test_id, /*iters=*/10, cap);
+  RegisterActivations(options, test_id, /*iters=*/10, cap);
   RegisterConv2d(options, test_id, /*iters=*/10, cap);
   RegisterDepthwiseConv2d(options, test_id, /*iters=*/10, cap);
   RegisterReduction(options, test_id, /*iters=*/10, cap);

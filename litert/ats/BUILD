@@ -130,6 +130,8 @@ XNNPACK_DONT_REGISTER = [
     "Transpose.*([(][78]d|[(][1-8]d_(i1|i4|i16|u16|i32|u32|i64|u64)<)",  # XNNPACK Transpose supports FP32, FP16, INT8, and UINT8 types up to rank 6
     "Dequantize.*(i4|f16)",  # XNNPACK delegate does not support INT4 or FP16 Dequantize
     "DequantizePerChannel",  # XNNPACK delegate does not support per-channel Dequantize
+    "tfl\\.leaky_relu.*_i16",  # XNNPACK LeakyRelu supports FP32 and INT8, not INT16
+    "tfl\\.reduce_(all|any)",  # XNNPACK does not support ReduceAll / ReduceAny
 ]
 
 YNNPACK_MODELS_DONT_REGISTER = [
@@ -197,6 +199,9 @@ YNNPACK_DONT_REGISTER = [
     "FullyConnected.*(i4|u8)",  # YNNPACK delegate requires even output dims for INT4 weights and does not support UINT8 FullyConnected
     "Transpose.*[(][1-8]d_(i1|i16|u16|u32|i64|u64)<",  # YNNPACK Transpose supports FP32, FP16, INT4, INT8, UINT8, and INT32 types
     "DequantizePerChannel",  # YNNPACK delegate does not support per-channel Dequantize
+    "tfl\\.leaky_relu.*_i16",  # YNNPACK LeakyRelu does not support INT16
+    "tfl\\.prelu.*_i16",  # YNNPACK PRelu does not support INT16
+    "tfl\\.reduce_(all|any)",  # YNNPACK does not support ReduceAll / ReduceAny
 ]
 
 BUILTIN_MODELS_DONT_REGISTER = [
@@ -317,6 +322,8 @@ WEBGPU_BASE_DONT_REGISTER = [
     "FullyConnected",
     "BatchMatmul",
     "tfl[.]prelu",
+    # TODO(b/593534502): Re-enable once ML Drift GPU supports quantized LeakyRelu (i8/i16).
+    "tfl[.]leaky_relu.*_(i8|i16)<",
     "tfl[.]zeros_like",
     "tfl[.]relu_0_to_1",
     "tfl[.]floor_div",
@@ -484,6 +491,7 @@ QUALCOMM_DONT_REGISTER = [
     "FullyConnected.*,2d_f32[^c]",  # Qualcomm QNN does not support dynamic weights for FP32 FC
     "FullyConnected.*_cst.*,1d_f32[^c]",  # Qualcomm QNN does not support dynamic bias for FP32 FC
     "DequantizePerChannel",  # Qualcomm QNN does not support per-channel Dequantize
+    "tfl[.]prelu.*_i16<",  # Qualcomm QNN does not support 16x8 mixed-dtype PRelu (int16 input with int8 alpha)
 ]
 
 QUALCOMM_RUN_DONT_REGISTER = [
@@ -661,6 +669,8 @@ litert_define_ats(
 #
 # GOOGLE_TENSOR_JIT_DONT_REGISTER = [
 #     "tfl[.]reduce_(max|min).*4d_f32",  # Preinstalled on-device compiler executes 4D f32 reduce_max/min in BF16 precision under kExact
+#     # TODO(b/593534252): Re-enable once preinstalled Pixel 11 compiler supports 4D bool ReduceAll/ReduceAny (keep_dims=false fails offload; keep_dims=true mismatches on multi-axis).
+#     "tfl[.]reduce_(all|any).*4d_i1",
 #     "tfl[.]mean.*4d_f(16|32)",  # Preinstalled on-device compiler 4D Mean reduction precision divergence
 #     "BatchMatmul.*[23]d_f16,4d_f16",  # Preinstalled on-device compiler rank-asymmetric 4D FP16 BatchMatmul divergence
 #     "FullyConnected.*[23]d_i8",  # Preinstalled on-device compiler does not offload 2D/3D INT8 FullyConnected
@@ -836,6 +846,8 @@ MEDIATEK_DONT_REGISTER = [
     "tfl[.]floor_div",  # MediaTek NeuroPilot does not support FloorDiv
     "tfl[.]pow",  # MediaTek NeuroPilot does not support Pow
     "tfl[.]prelu",  # MediaTek NeuroPilot requires static PRelu alpha
+    "tfl[.]leaky_relu.*_(i8|i16)<",  # MediaTek NeuroPilot LeakyRelu only compiles FP32, not quantized i8/i16
+    "tfl[.]reduce_(all|any)",  # MediaTek NeuroPilot does not support ReduceAll or ReduceAny
     "tfl[.]reduce_min",  # MediaTek NeuroPilot does not support ReduceMin
     "tfl[.]reduce_prod",  # MediaTek NeuroPilot does not support ReduceProd
     "tfl[.](cos|sin|ceil|elu|exp|floor|log|neg|relu6|relu_0_to_1|relu_n1_to_1|round|sign|square|zeros_like)[{]",  # Unsupported Unary ops in MediaTek plugin
@@ -1046,6 +1058,8 @@ litert_define_ats(
         "OneHot",  # OpenCL delegate does not support OneHot
         "LogSoftmax",  # OpenCL delegate does not support LogSoftmax
         "tfl[.]prelu",  # OpenCL delegate requires PRelu alpha to be statically allocated
+        # TODO(b/593534502): Re-enable once ML Drift GPU supports quantized LeakyRelu (i8/i16).
+        "tfl[.]leaky_relu.*_(i8|i16)<",
         "tfl[.]zeros_like",  # OpenCL delegate does not support ZerosLike
         "tfl[.]relu_0_to_1",  # OpenCL delegate does not support Relu0To1
         "tfl[.]floor_div",  # OpenCL evaluates floor_div with FP16 precision boundary roundoffs
@@ -1113,6 +1127,9 @@ INTEL_OPENVINO_RUN_DONT_REGISTER = [
     "Transpose.*f32",  # Intel NPU executes f32 Transpose in FP16 precision, failing kExact byte comparison
     "FullyConnected.*(i4|i8)",  # Intel NPU quantized INT4/INT8 FullyConnected exhibits dequantization rounding divergence
     "Pooling.*padding=SAME",  # Intel NPU SAME-padded pooling exhibits boundary padding rounding divergence
+    # TODO(b/593534503): Re-enable once Intel OpenVINO NPU JIT/runtime handles quantized LeakyRelu (i8/i16) and Prelu accurately.
+    "tfl[.]leaky_relu.*_(i8|i16)<",
+    "tfl[.]prelu",
 ]
 
 INTEL_OPENVINO_SOC_MODELS = {
@@ -1275,51 +1292,21 @@ litert_define_ats(
     soc_models = SAMSUNG_SOC_MODELS,
 )
 
+XNNPACK_MACOS_DONT_REGISTER = XNNPACK_DONT_REGISTER + [
+    "Conv2d.*f16",  # XNNPACK delegate at ToT does not yet support f16 Conv2d on macOS
+    "BatchMatmul.*f16",  # XNNPACK delegate at ToT does not yet support f16 BatchMatmul on macOS
+    "FullyConnected.*f16",  # XNNPACK delegate at ToT does not yet support f16 FullyConnected on macOS
+    # Explicit ExtraModel exclusions (unsupported by XNNPACK):
+    "hf_all_minilm_l6_v2",
+    "u2net_lite",
+    "whisper_tiny_decoder",
+    "yolo11n",
+]
+
 litert_define_ats(
     name = "cpu_macos_ats",
     backend = "cpu",
-    dont_register = [
-        "(_i32<[^>]+>(?!_cst)|->[(][^)]*_i32)",  # XNNPACK does not support dynamic int32 math (allows int32 static constants)
-        "Comparison",  # XNNPACK does not support Comparison ops
-        "OneHot",  # XNNPACK does not support OneHot
-        "Transformer",  # XNNPACK does not support TransformerLayer flex/custom ops
-        "GroupNorm",  # XNNPACK does not support GroupNorm composite op
-        "LayerNorm",  # XNNPACK does not support LayerNorm composite op
-        "MoeExperts",  # XNNPACK does not support MoeExperts composite op
-        "TflMoe",  # XNNPACK does not support TflMoe custom op
-        "SdpaTransposed",  # XNNPACK does not support SdpaTransposed composite op
-        "QkvNormRope",  # XNNPACK does not support QkvNormRope composite op
-        "RmsNorm",  # XNNPACK does not support RmsNorm composite op
-        "Rope",  # XNNPACK does not support Rope composite op
-        "RuntimeBmm",  # XNNPACK does not support RuntimeBmm composite op
-        "Swiglu",  # XNNPACK does not support SwiGLU op
-        "SelectV2",  # XNNPACK does not support SelectV2
-        "tfl\\.floor_div",  # XNNPACK does not support FloorDiv
-        "tfl\\.pow",  # XNNPACK does not support Pow
-        "tfl\\.prelu",  # XNNPACK requires PRelu alpha to be statically allocated
-        "tfl\\.zeros_like",  # XNNPACK does not support ZerosLike
-        "tfl\\.sign",  # XNNPACK does not support Sign
-        "tfl\\.relu_0_to_1",  # XNNPACK does not support Relu0To1
-        "tfl\\.elu",  # XNNPACK does not support Elu
-        "tfl\\.reduce_prod",  # XNNPACK does not support ReduceProd
-        "LogSoftmax",  # XNNPACK does not support LogSoftmax
-        "Pooling",  # XNNPACK rejects pooling when stride > filter size
-        "Conv2d.*f16",  # XNNPACK delegate at ToT does not yet support f16 Conv2d
-        "BatchMatmul.*f16",  # XNNPACK delegate at ToT does not yet support f16 BatchMatmul
-        "FullyConnected.*(f16|[23]d_i8,2d_i8|u8|SHUFFLED)",  # XNNPACK delegate at ToT does not yet support these FullyConnected presets
-        "Sdpa.*f16",  # XNNPACK delegate does not support f16 SDPA
-        "Sdpa.*x8x[0-9]+>.*x1x[0-9]+>",  # XNNPACK delegate does not support 8-head MQA decode
-        "FullyConnected.*,2d_f32<[^>]+>(?!_cst)",
-        "FullyConnected.*,1d_f32<[^>]+>(?!_cst)",
-        "Transpose.*([(][78]d|[(][1-8]d_(i1|i4|i16|u16|i32|u32|i64|u64)<)",  # XNNPACK Transpose supports FP32, FP16, INT8, and UINT8 types up to rank 6
-        "Dequantize.*(i4|f16)",  # XNNPACK delegate does not support INT4 or FP16 Dequantize
-        "DequantizePerChannel",  # XNNPACK delegate does not support per-channel Dequantize
-        # Explicit ExtraModel exclusions (unsupported by XNNPACK):
-        "hf_all_minilm_l6_v2",
-        "u2net_lite",
-        "whisper_tiny_decoder",
-        "yolo11n",
-    ],
+    dont_register = XNNPACK_MACOS_DONT_REGISTER,
     extra_flags = [
         "--data_seed=42",
     ],
@@ -1380,6 +1367,8 @@ litert_define_ats(
         "FullyConnected",
         "BatchMatmul",
         "tfl[.]prelu",
+        # TODO(b/593534502): Re-enable once ML Drift GPU supports quantized LeakyRelu (i8/i16).
+        "tfl[.]leaky_relu.*_(i8|i16)<",
         "tfl[.]zeros_like",
         "tfl[.]relu_0_to_1",
         "tfl[.]floor_div",
@@ -1707,6 +1696,7 @@ cc_library(
         ":compile_fixture",
         ":configure",
         ":inference_fixture",
+        ":register_activations",
         ":register_batch_matmul",
         ":register_binary_broadcast",
         ":register_binary_no_bcast",
@@ -2035,6 +2025,23 @@ cc_library(
         "//litert/cc/internal:litert_detail",
         "//litert/test/generators:common",
         "//litert/test/generators:reshape",
+    ],
+)
+
+cc_library(
+    name = "register_activations",
+    testonly = True,
+    srcs = ["register_activations.cc"],
+    hdrs = ["register_activations.h"],
+    copts = commandline_flag_copts(),
+    deps = [
+        ":compile_fixture",
+        ":configure",
+        ":inference_fixture",
+        ":register",
+        "//litert/cc/internal:litert_detail",
+        "//litert/test/generators:activations",
+        "//litert/test/generators:common",
     ],
 )
 

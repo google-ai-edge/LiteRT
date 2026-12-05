@@ -680,13 +680,14 @@ inline LiteRtStatus ReferenceRightShift(
 //   - Matches TFLite PReLU (`tflite/kernels/activations.cc`): `output.dims`
 //     must equal `input.dims`, and `alpha.dims` must broadcast into
 //     `input.dims` under trailing-dimension NumPy broadcasting.
-//   - For quantized integer `T`, `input_quant`, `alpha_quant`, and
-//     `output_quant` must all be valid (`ValidateQuantization<T>`).
+//   - For quantized integer `T` / `AlphaT` (e.g. `16x8` PReLU with `int16_t`
+//     input/output and `int8_t` alpha), `input_quant`, `alpha_quant`, and
+//     `output_quant` must all be valid (`ValidateQuantization`).
 //   - `output.data` must not alias `alpha.data` when broadcasting.
 //   - Valid empty outputs return `kLiteRtStatusOk` without dereferencing data.
-template <typename T>
+template <typename T, typename AlphaT = T>
 inline LiteRtStatus ReferencePrelu(ConstTensorView<T> input,
-                                   ConstTensorView<T> alpha,
+                                   ConstTensorView<AlphaT> alpha,
                                    TensorView<T> output,
                                    const AffineQuantSpec& input_quant = {},
                                    const AffineQuantSpec& alpha_quant = {},
@@ -698,10 +699,13 @@ inline LiteRtStatus ReferencePrelu(ConstTensorView<T> input,
     if (Expected<void> valid = ValidateQuantization<T>(input_quant); !valid) {
       return valid.Error().Status();
     }
-    if (Expected<void> valid = ValidateQuantization<T>(alpha_quant); !valid) {
+    if (Expected<void> valid = ValidateQuantization<T>(output_quant); !valid) {
       return valid.Error().Status();
     }
-    if (Expected<void> valid = ValidateQuantization<T>(output_quant); !valid) {
+  }
+  if constexpr (!kIsFloatingPoint<AlphaT>) {
+    if (Expected<void> valid = ValidateQuantization<AlphaT>(alpha_quant);
+        !valid) {
       return valid.Error().Status();
     }
   }
