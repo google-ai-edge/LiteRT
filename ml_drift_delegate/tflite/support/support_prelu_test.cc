@@ -202,10 +202,10 @@ TEST_F(PReLUOpTest, RejectsMismatchedInputOutputShapes) {
   EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
 }
 
-TEST_F(PReLUOpTest, RejectsLinearAlphaMismatchedChannels) {
+TEST_F(PReLUOpTest, RejectsPerChannelAlphaMismatchedChannels) {
   StubContextBuilder context_builder;
   const int in = context_builder.AddTensor(kDefaultDtype, kDefaultInputDims);
-  const int alpha = context_builder.AddConstTensor(kDefaultDtype, {32});
+  const int alpha = context_builder.AddConstTensor(kDefaultDtype, {1, 1, 32});
   const int out = context_builder.AddTensor(kDefaultDtype, kDefaultOutputDims);
   context_builder.SetOp(kTfLiteBuiltinPrelu, 1, nullptr, {in, alpha}, {out});
   TfLiteContext* context = context_builder.Build();
@@ -213,10 +213,23 @@ TEST_F(PReLUOpTest, RejectsLinearAlphaMismatchedChannels) {
   EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
 }
 
-TEST_F(PReLUOpTest, RejectsPerChannelAlphaMismatchedChannels) {
+TEST_F(PReLUOpTest, RejectsRank1Input) {
+  StubContextBuilder context_builder;
+  const int in = context_builder.AddTensor(kDefaultDtype, {16});
+  const int alpha =
+      context_builder.AddConstTensor(kDefaultDtype, kDefaultLinearAlphaDims);
+  const int out = context_builder.AddTensor(kDefaultDtype, {16});
+  context_builder.SetOp(kTfLiteBuiltinPrelu, 1, nullptr, {in, alpha}, {out});
+  TfLiteContext* context = context_builder.Build();
+  ASSERT_THAT(context, NotNull());
+  EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+}
+
+TEST_F(PReLUOpTest, RejectsRank4HwcAlphaWithBatchNotOne) {
   StubContextBuilder context_builder;
   const int in = context_builder.AddTensor(kDefaultDtype, kDefaultInputDims);
-  const int alpha = context_builder.AddConstTensor(kDefaultDtype, {1, 1, 32});
+  const int alpha =
+      context_builder.AddConstTensor(kDefaultDtype, {2, 8, 8, 16});
   const int out = context_builder.AddTensor(kDefaultDtype, kDefaultOutputDims);
   context_builder.SetOp(kTfLiteBuiltinPrelu, 1, nullptr, {in, alpha}, {out});
   TfLiteContext* context = context_builder.Build();

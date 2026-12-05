@@ -682,6 +682,7 @@ cc_library(
     hdrs = ["convert_prelu.h"],
     deps = [
         ":convert_aux",
+        "//ml_drift_delegate/tflite:ir_model_builder_helper",
         "//tflite/c:common",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/log:absl_log",

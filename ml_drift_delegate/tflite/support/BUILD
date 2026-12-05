@@ -533,6 +533,7 @@ cc_library(
     hdrs = ["support_prelu.h"],
     deps = [
         ":support_aux",
+        "//ml_drift_delegate/tflite:ir_model_builder_helper",
         "//tflite/c:common",
         "//tflite/kernels:kernel_util",
         "@com_google_absl//absl/base:nullability",

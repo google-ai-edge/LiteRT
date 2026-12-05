@@ -24,6 +24,7 @@
 #include "ml_drift/common/shape.h"  // from @ml_drift
 #include "ml_drift/common/tensor.h"  // from @ml_drift
 #include "ml_drift_delegate/tflite/convert/convert_aux.h"
+#include "ml_drift_delegate/tflite/ir_model_builder_helper.h"
 #include "tflite/c/common.h"
 
 namespace litert::ml_drift::ir {
@@ -37,9 +38,9 @@ void ConvertPrelu(
 
   const TfLiteTensor* alpha_tensor = context.tensors + node.inputs->data[1];
 
-  if (alpha_tensor->dims->size == 1 ||
-      (alpha_tensor->dims->size == 3 && alpha_tensor->dims->data[0] == 1 &&
-       alpha_tensor->dims->data[1] == 1)) {
+  // Per-channel alpha: [C], [1,C], [1,1,C] or [1,1,1,C]. IsPReLUSupported uses
+  // the same IsLinearConvertible() check, so both must stay in sync.
+  if (IsLinearConvertible(alpha_tensor->dims)) {
     ::ml_drift::Tensor<::ml_drift::Linear, ::ml_drift::DataType::kFloat32>
         alpha;
     PopulateTensor(alpha_tensor, 0, &alpha, PopulateTensorFlags::kNoExtraBytes);
