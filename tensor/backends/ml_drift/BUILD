@@ -75,11 +75,36 @@ cc_library(
 )
 
 cc_library(
+    name = "metal_decode_quantized_fc",
+    srcs = ["metal_decode_quantized_fc.cc"],
+    hdrs = ["metal_decode_quantized_fc.h"],
+    deps = [
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:gpu_info",
+        "@ml_drift//ml_drift/common:gpu_model_builder",
+        "@ml_drift//ml_drift/common:kernel_info",
+        "@ml_drift//ml_drift/common:precision",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common:types",
+        "@ml_drift//ml_drift/common:util",
+        "@ml_drift//ml_drift/common/task:buffer_desc",
+        "@ml_drift//ml_drift/common/task:gpu_operation",
+        "@ml_drift//ml_drift/common/task:tensor_desc",
+        "@ml_drift//ml_drift/common/task:tuning_type",
+        "@ml_drift//ml_drift/common/task:util",
+        "@ml_drift//ml_drift/common/task:weights_layout",
+    ],
+)
+
+cc_library(
     name = "arithmetic_ml_drift",
     srcs = ["arithmetic_ml_drift.cc"],
     hdrs = ["arithmetic_ml_drift.h"],
     deps = [
         ":hoisted_quantized_fc",
+        ":metal_decode_quantized_fc",
         ":ml_drift_helpers",
         "//ml_drift_delegate/delegate/composite:tiled_quantized_fully_connected_kernel",
         "//tensor",
@@ -225,6 +250,7 @@ cc_test(
     ],
     deps = [
         ":arithmetic_ml_drift",
+        ":metal_decode_quantized_fc",
         ":ml_drift_buffer",
         ":ml_drift_conversion",
         ":ml_drift_helpers",
@@ -262,6 +288,7 @@ cc_test(
         "@ml_drift//ml_drift/common:tensor",
         "@ml_drift//ml_drift/common/task:compiler_options",
         "@ml_drift//ml_drift/common/task:tensor_desc",
+        "@ml_drift//ml_drift/common/task:weights_layout",
     ],
 )
 
