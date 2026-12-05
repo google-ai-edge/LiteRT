@@ -664,6 +664,86 @@ TEST(QuantizationTest,
       Not(IsOk()));
 }
 
+TEST(QuantizationTest, CpuSymmetricFallbackParallelLargeTensorAndNonFinite) {
+  // Exceed the 65536-element `ParallelFor` grain so multi-threaded tiling runs.
+  constexpr int kRows = 1024;
+  constexpr int kCols = 256;
+  constexpr int kBlockSize = 32;
+  constexpr size_t kBlocksPerRow = kCols / kBlockSize;
+
+  std::vector<int8_t> raw_i8(static_cast<size_t>(kRows) * kCols);
+  std::vector<float> scales(static_cast<size_t>(kRows) * kBlocksPerRow);
+  for (int r = 0; r < kRows; ++r) {
+    for (size_t b = 0; b < kBlocksPerRow; ++b) {
+      scales[static_cast<size_t>(r) * kBlocksPerRow + b] =
+          0.01f * static_cast<float>((r + b) % 9 + 1);
+    }
+    for (int c = 0; c < kCols; ++c) {
+      raw_i8[static_cast<size_t>(r) * kCols + c] =
+          static_cast<int8_t>(((r * 13 + c * 7) % 127) - 63);
+    }
+  }
+  BlockwiseQuantization bq_i8(scales, /*zero_points=*/{}, kBlockSize);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      auto fb_i8, bq_i8.GetOrCreateCpuSymmetricFallback(
+                      Type::kI8, kRows, kCols, raw_i8.data(), raw_i8.size()));
+  ASSERT_NE(fb_i8, nullptr);
+  ASSERT_EQ(fb_i8->scales.size(), static_cast<size_t>(kRows));
+  const auto sym_i8 = fb_i8->data->Span<const int8_t>();
+  for (int r : {0, 1, 255, 513, kRows - 1}) {
+    for (int c = 0; c < kCols; c += 17) {
+      const float ref =
+          static_cast<float>(raw_i8[static_cast<size_t>(r) * kCols + c]) *
+          scales[static_cast<size_t>(r) * kBlocksPerRow + c / kBlockSize];
+      const float got =
+          static_cast<float>(sym_i8[static_cast<size_t>(r) * kCols + c]) *
+          fb_i8->scales[r];
+      EXPECT_NEAR(got, ref, fb_i8->scales[r] + 1e-4f);
+    }
+  }
+
+  // Non-finite scale in a later tile must fail cleanly.
+  scales[static_cast<size_t>(kRows - 3) * kBlocksPerRow + 2] =
+      std::numeric_limits<float>::infinity();
+  BlockwiseQuantization bad_bq(scales, /*zero_points=*/{}, kBlockSize);
+  EXPECT_THAT(bad_bq.GetOrCreateCpuSymmetricFallback(
+                  Type::kI8, kRows, kCols, raw_i8.data(), raw_i8.size()),
+              Not(IsOk()));
+  // The same bytes read as packed INT4 fail in the INT4 tiles too.
+  BlockwiseQuantization bad_bq_i4(scales, /*zero_points=*/{}, kBlockSize);
+  EXPECT_THAT(bad_bq_i4.GetOrCreateCpuSymmetricFallback(
+                  Type::kI4, kRows, kCols, raw_i8.data(), raw_i8.size() / 2),
+              Not(IsOk()));
+}
+
+TEST(QuantizationTest, CpuSymmetricInt8FallbackRejectsOverflowingScales) {
+  // Finite scales whose dequantized values overflow to infinity.
+  constexpr int kRows = 2;
+  constexpr int kCols = 32;
+  const std::vector<int8_t> raw_i8(kRows * kCols, 127);
+  BlockwiseQuantization bq(std::vector<float>(kRows, 3.0e38f),
+                           /*zero_points=*/{}, /*block_size=*/kCols);
+  EXPECT_THAT(bq.GetOrCreateCpuSymmetricFallback(Type::kI8, kRows, kCols,
+                                                 raw_i8.data(), raw_i8.size()),
+              Not(IsOk()));
+}
+
+TEST(QuantizationTest, Bf16ScalesConvertLargeScaleCountsInParallel) {
+  // More scales than the `ParallelFor` grain, so the conversion is split.
+  std::vector<float> scales(3 * 65536 + 5);
+  for (size_t i = 0; i < scales.size(); ++i) {
+    scales[i] = 0.25f * static_cast<float>(i % 13 + 1);
+  }
+  BlockwiseQuantization bq(scales, /*zero_points=*/{}, /*block_size=*/32);
+  auto bf16 = bq.GetOrCreateBf16Scales();
+  ASSERT_NE(bf16, nullptr);
+  ASSERT_EQ(bf16->size(), scales.size());
+  for (size_t i : {size_t{0}, size_t{65535}, size_t{65536}, size_t{131072},
+                   scales.size() - 1}) {
+    EXPECT_FLOAT_EQ(static_cast<float>((*bf16)[i]), scales[i]) << i;
+  }
+}
+
 TEST(QuantizationTest, LazyBlockwiseMaterializationAndRelease) {
   std::atomic<int> materialize_calls{0};
   auto bq = BlockwiseQuantization::CreateLazily(
