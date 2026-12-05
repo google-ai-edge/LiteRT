@@ -15,6 +15,13 @@ limitations under the License.
 
 #include "tensor/runners/ynnpack/runner.h"
 
+#if defined(__unix__) || defined(__APPLE__)
+#include <limits.h>
+#include <pthread.h>
+#endif
+
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -23,6 +30,7 @@ limitations under the License.
 #include "ynnpack/include/ynnpack.h"  // from @XNNPACK
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_matchers.h"  // from @com_google_absl
+#include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/synchronization/blocking_counter.h"  // from @com_google_absl
 #include "absl/time/clock.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
@@ -43,10 +51,11 @@ struct YnnpackTestTraits {
   static constexpr uint32_t kFlagExternalOutput =
       YNN_VALUE_FLAG_EXTERNAL_OUTPUT;
 
-  // YNNPACK has no convolution, pooling or resize primitives. These would have
-  // to be composed out of stencil copies and dots, which isn't implemented.
-  static constexpr bool kSupportsConv2D = false;
-  static constexpr bool kSupportsDepthwiseConv2D = false;
+  // YNNPACK composes 2D convolutions and pooling out of stencil copies,
+  // transposes, dots, and reductions; transpose-conv and resize remain
+  // unimplemented.
+  static constexpr bool kSupportsConv2D = true;
+  static constexpr bool kSupportsDepthwiseConv2D = true;
   static constexpr bool kSupportsTransposeConv2D = false;
   static constexpr bool kSupportsResize = false;
   static constexpr bool kSupportsSoftmaxBeta = true;
@@ -132,6 +141,106 @@ TEST(YnnpackRunnerTest, SharesNonOwningThreadpoolAcrossRunners) {
   EXPECT_THAT(r2.SetThreadpool(pool.get()),
               StatusIs(absl::StatusCode::kFailedPrecondition));
 }
+
+TEST(YnnpackRunnerTest, SetThreadpoolNullptrAndSetNumThreadsResetState) {
+  YnnpackScheduler scheduler(/*num_background_threads=*/2);
+  ynn_threadpool_t raw_pool = nullptr;
+  ASSERT_EQ(ynn_create_threadpool(YnnpackScheduler::Vtable(), &scheduler,
+                                  /*flags=*/0, &raw_pool),
+            ynn_status_success);
+  YnnpackRunner::ThreadpoolPtr pool(raw_pool);
+
+  const std::vector<float> weights = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+  YnnTensor w(
+      {.name = "w", .type = Type::kFP32, .shape = {2, 3}, .buffer = weights});
+  YnnTensor x({.name = "x", .type = Type::kFP32, .shape = {1, 3}});
+  YnnTensor y = FullyConnected(x, w);
+
+  // `SetThreadpool(nullptr)` after `SetNumThreads(> 1)` resets to
+  // single-threaded execution rather than spawning a private thread pool.
+  ASSERT_OK_AND_ASSIGN(YnnpackRunner r1, YnnpackRunner::Create({y}));
+  ASSERT_OK(r1.SetNumThreads(2));
+  ASSERT_OK(r1.SetThreadpool(nullptr));
+  const std::vector<float> in = {1.0f, 0.0f, 2.0f};
+  ASSERT_OK(r1.SetInput(x, in));
+  ASSERT_OK(r1.Run());
+  EXPECT_EQ(r1.threadpool(), nullptr);
+  ASSERT_OK_AND_ASSIGN(LockedBufferSpan<const float> out1,
+                       r1.ReadOutputAs<float>(y));
+  EXPECT_FLOAT_EQ(out1.data()[0], 7.0f);
+  EXPECT_FLOAT_EQ(out1.data()[1], 16.0f);
+
+  // `SetNumThreads(> 1)` after `SetThreadpool(pool)` clears the external pool
+  // and creates a private thread pool.
+  ASSERT_OK_AND_ASSIGN(YnnpackRunner r2, YnnpackRunner::Create({y}));
+  ASSERT_OK(r2.SetThreadpool(pool.get()));
+  ASSERT_OK(r2.SetNumThreads(2));
+  EXPECT_EQ(r2.threadpool(), nullptr);
+  ASSERT_OK(r2.SetInput(x, in));
+  ASSERT_OK(r2.Run());
+  EXPECT_NE(r2.threadpool(), nullptr);
+  EXPECT_NE(r2.threadpool(), pool.get());
+}
+
+TEST(YnnpackRunnerTest, RunWithStackSizePropagatesStatus) {
+  int value = 0;
+  EXPECT_OK(internal::RunWithStackSize([&]() {
+    value = 42;
+    return absl::OkStatus();
+  }));
+  EXPECT_EQ(value, 42);
+
+  EXPECT_THAT(internal::RunWithStackSize(
+                  []() { return absl::InvalidArgumentError("boom"); }),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+#if defined(__unix__) || defined(__APPLE__)
+TEST(YnnpackRunnerTest, CompilesDeepGraphOnConstrainedCallerStack) {
+  YnnTensor x({.name = "x", .type = Type::kFP32, .shape = {1, 32}});
+  YnnTensor bias({.name = "b",
+                  .type = Type::kFP32,
+                  .shape = {1, 32},
+                  .buffer = std::vector<float>(32, 0.5f)});
+  YnnTensor cur = x;
+  // 512 unfused reductions + elementwise stages create a deep chain of nested
+  // Slinky `allocate` scopes during runtime compilation. Build the graph on
+  // the test thread so recursive `shared_ptr` destruction does not exhaust the
+  // constrained stack under sanitizers while `Run()` still compiles on it.
+  for (int i = 0; i < 512; ++i) {
+    YnnTensor mean = Mean(cur, /*axes=*/{1}, /*keep_dims=*/true);
+    cur = Add(Sub(cur, mean), bias);
+  }
+  ASSERT_OK_AND_ASSIGN(YnnpackRunner runner, YnnpackRunner::Create({cur}));
+
+  float value = 0.0f;
+  const pthread_t caller_thread = pthread_self();
+  const int64_t min_stack = PTHREAD_STACK_MIN;
+  const size_t constrained_stack = std::max<size_t>(
+      min_stack > 0 ? static_cast<size_t>(min_stack) : 0, 256 * 1024);
+  ASSERT_OK(internal::RunWithStackSize(
+      [&]() -> absl::Status {
+        if (pthread_equal(pthread_self(), caller_thread)) {
+          return absl::InternalError(
+              "RunWithStackSize fell back to caller thread");
+        }
+        std::vector<float> in(32, 1.0f);
+        if (absl::Status s = runner.SetInput(x, in); !s.ok()) {
+          return s;
+        }
+        if (absl::Status s = runner.Run(); !s.ok()) {
+          return s;
+        }
+        absl::StatusOr<LockedBufferSpan<const float>> out =
+            runner.ReadOutputAs<float>(cur);
+        if (!out.ok()) return out.status();
+        value = out->data()[0];
+        return absl::OkStatus();
+      },
+      constrained_stack));
+  EXPECT_NEAR(value, 0.5f, 1e-4f);
+}
+#endif
 
 }  // namespace
 }  // namespace litert::tensor

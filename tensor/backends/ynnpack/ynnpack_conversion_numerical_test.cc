@@ -142,6 +142,7 @@ TEST(YnnpackClampTest, HandlesUnboundedAndOneSidedRanges) {
 }
 
 using ::absl_testing::IsOkAndHolds;
+using ::testing::ElementsAre;
 using ::testing::FloatNear;
 using ::testing::Pointwise;
 using YnnTensor = Tensor<YnnpackMixinTag>;
@@ -307,6 +308,9 @@ TEST(YnnpackQuantizationTest,
     q4_vals[i] = static_cast<int8_t>(((i * 5) % 15) - 7);
     q2_vals[i] = static_cast<int8_t>(((i * 3) % 4) - 2);
   }
+  // Exercise extreme int8 endpoints (-128 and 127) as well.
+  q8_vals[0] = -128;
+  q8_vals[1] = 127;
 
   // Block-32 parameters (Q8_0, Q5_K, Q4_K).
   const int kBlocks32 = kK / 32;
@@ -425,6 +429,165 @@ TEST(YnnpackQuantizationTest,
           ReferenceMatMulNk(
               input_data, kM, kK,
               make_dequant_nk(q4_vals, 16, scales16, int_zps16_f32), kN))));
+}
+
+TEST(YnnpackQuantizationTest,
+     NativeBlock32AndBlock64PreservedAndSequentialMixedBlock16) {
+  constexpr int kM = 5;
+  constexpr int kK = 64;
+  constexpr int kH = 64;
+  constexpr int kOut = 12;
+
+  std::vector<float> input_data(kM * kK);
+  for (int i = 0; i < kM * kK; ++i) {
+    input_data[i] = 0.3f * std::sin(0.19f * static_cast<float>(i)) + 0.05f;
+  }
+
+  auto make_q4 = [](int rows, int cols, int seed) {
+    std::vector<int8_t> vals(rows * cols);
+    for (int i = 0; i < rows * cols; ++i) {
+      vals[i] = static_cast<int8_t>(((i * seed + 3) % 15) - 7);
+    }
+    return vals;
+  };
+  auto make_q8 = [](int rows, int cols, int seed) {
+    std::vector<int8_t> vals(rows * cols);
+    for (int i = 0; i < rows * cols; ++i) {
+      vals[i] = static_cast<int8_t>(((i * seed + 11) % 121) - 60);
+    }
+    return vals;
+  };
+  auto dequant_nk = [](absl::Span<const int8_t> q, int rows, int cols,
+                       int block_size, absl::Span<const float> scales,
+                       absl::Span<const float> zps) {
+    const int num_blocks = cols / block_size;
+    std::vector<float> out(rows * cols);
+    for (int r = 0; r < rows; ++r) {
+      for (int c = 0; c < cols; ++c) {
+        const int idx = r * num_blocks + (c / block_size);
+        const float zp = zps.empty() ? 0.0f : zps[idx];
+        out[r * cols + c] =
+            scales[idx] * (static_cast<float>(q[r * cols + c]) - zp);
+      }
+    }
+    return out;
+  };
+
+  // Pure block-32 gate + up projections sharing `x` (no block-16 sibling on
+  // `x`, so native `eff_block_size = 32` is preserved), followed sequentially
+  // by a block-16 `down_proj` (`Q4_K_M` MLP pattern).
+  const std::vector<int8_t> gate_q4 = make_q4(kH, kK, 5);
+  const std::vector<int8_t> up_q8 = make_q8(kH, kK, 7);
+  std::vector<float> gate_scales(kH * (kK / 32));
+  std::vector<float> gate_zps(kH * (kK / 32));
+  std::vector<float> up_scales(kH * (kK / 32));
+  for (size_t i = 0; i < gate_scales.size(); ++i) {
+    gate_scales[i] = 0.02f + 0.004f * static_cast<float>(i % 6);
+    gate_zps[i] = -1.5f + 0.5f * static_cast<float>(i % 5);
+    up_scales[i] = 0.01f + 0.002f * static_cast<float>(i % 7);
+  }
+
+  const std::vector<int8_t> down_q8 = make_q8(kOut, kH, 13);
+  std::vector<float> down_scales(kOut * (kH / 16));
+  for (size_t i = 0; i < down_scales.size(); ++i) {
+    down_scales[i] = 0.015f + 0.003f * static_cast<float>(i % 5);
+  }
+
+  // Also test native block-64 affine int4 on its own input tensor `x64`.
+  const std::vector<int8_t> b64_q4 = make_q4(kOut, kK, 9);
+  std::vector<float> b64_scales(kOut * (kK / 64));
+  std::vector<float> b64_zps(kOut * (kK / 64));
+  for (size_t i = 0; i < b64_scales.size(); ++i) {
+    b64_scales[i] = 0.03f + 0.005f * static_cast<float>(i % 4);
+    b64_zps[i] = -2.0f + 0.75f * static_cast<float>(i % 5);
+  }
+
+  YnnTensor x({.type = Type::kFP32, .shape = {1, kM, kK}});
+  YnnTensor x64({.type = Type::kFP32, .shape = {1, kM, kK}});
+
+  YnnTensor w_gate({.type = Type::kI4,
+                    .shape = {kH, kK},
+                    .buffer = PackSignedInt4(gate_q4),
+                    .quantization = std::make_shared<BlockwiseQuantization>(
+                        gate_scales, ZeroPoints::Float(gate_zps), 32, 0)});
+  YnnTensor w_up({.type = Type::kI8,
+                  .shape = {kH, kK},
+                  .buffer = OwningCpuBuffer::Copy<Type::kI8>(up_q8),
+                  .quantization = std::make_shared<BlockwiseQuantization>(
+                      up_scales, std::vector<int64_t>{}, 32, 0)});
+  YnnTensor w_down({.type = Type::kI8,
+                    .shape = {kOut, kH},
+                    .buffer = OwningCpuBuffer::Copy<Type::kI8>(down_q8),
+                    .quantization = std::make_shared<BlockwiseQuantization>(
+                        down_scales, std::vector<int64_t>{}, 16, 0)});
+  YnnTensor w_b64({.type = Type::kI4,
+                   .shape = {kOut, kK},
+                   .buffer = PackSignedInt4(b64_q4),
+                   .quantization = std::make_shared<BlockwiseQuantization>(
+                       b64_scales, ZeroPoints::Float(b64_zps), 64, 0)});
+
+  YnnTensor gate_out = FullyConnected(x, w_gate);
+  YnnTensor up_out = FullyConnected(x, w_up);
+  YnnTensor hidden = Mul(gate_out, up_out);
+  YnnTensor mlp_out = FullyConnected(hidden, w_down);
+  YnnTensor out_b64 = FullyConnected(x64, w_b64);
+
+  ASSERT_OK_AND_ASSIGN(
+      YnnpackRunner runner,
+      YnnpackRunner::Create({gate_out, up_out, mlp_out, out_b64}));
+  ASSERT_OK(runner.SetInput(x, input_data));
+  ASSERT_OK(runner.SetInput(x64, input_data));
+  ASSERT_OK(runner.Run());
+
+  const std::vector<float> deq_gate =
+      dequant_nk(gate_q4, kH, kK, 32, gate_scales, gate_zps);
+  const std::vector<float> deq_up =
+      dequant_nk(up_q8, kH, kK, 32, up_scales, {});
+  const std::vector<float> deq_down =
+      dequant_nk(down_q8, kOut, kH, 16, down_scales, {});
+  const std::vector<float> deq_b64 =
+      dequant_nk(b64_q4, kOut, kK, 64, b64_scales, b64_zps);
+
+  const std::vector<float> ref_gate =
+      ReferenceMatMulNk(input_data, kM, kK, deq_gate, kH);
+  const std::vector<float> ref_up =
+      ReferenceMatMulNk(input_data, kM, kK, deq_up, kH);
+  std::vector<float> ref_hidden(kM * kH);
+  for (int i = 0; i < kM * kH; ++i) {
+    ref_hidden[i] = ref_gate[i] * ref_up[i];
+  }
+  const std::vector<float> ref_mlp =
+      ReferenceMatMulNk(ref_hidden, kM, kH, deq_down, kOut);
+  const std::vector<float> ref_b64 =
+      ReferenceMatMulNk(input_data, kM, kK, deq_b64, kOut);
+
+  EXPECT_THAT(runner.ReadOutputAs<float>(gate_out),
+              IsOkAndHolds(Pointwise(FloatNear(0.04f), ref_gate)));
+  EXPECT_THAT(runner.ReadOutputAs<float>(up_out),
+              IsOkAndHolds(Pointwise(FloatNear(0.05f), ref_up)));
+  EXPECT_THAT(runner.ReadOutputAs<float>(mlp_out),
+              IsOkAndHolds(Pointwise(FloatNear(0.15f), ref_mlp)));
+  EXPECT_THAT(runner.ReadOutputAs<float>(out_b64),
+              IsOkAndHolds(Pointwise(FloatNear(0.05f), ref_b64)));
+
+  // Verify dynamic reshape to M = 1 decode on native block-32 + block-64.
+  const std::vector<float> dec_in(input_data.begin(), input_data.begin() + kK);
+  ASSERT_OK(runner.ReshapeInput(x, {1, 1, kK}));
+  ASSERT_OK(runner.ReshapeInput(x64, {1, 1, kK}));
+  ASSERT_OK(runner.SetInput(x, dec_in));
+  ASSERT_OK(runner.SetInput(x64, dec_in));
+  ASSERT_OK(runner.Run());
+
+  EXPECT_THAT(
+      runner.ReadOutputAs<float>(gate_out),
+      IsOkAndHolds(Pointwise(
+          FloatNear(0.04f),
+          std::vector<float>(ref_gate.begin(), ref_gate.begin() + kH))));
+  EXPECT_THAT(
+      runner.ReadOutputAs<float>(out_b64),
+      IsOkAndHolds(Pointwise(
+          FloatNear(0.05f),
+          std::vector<float>(ref_b64.begin(), ref_b64.begin() + kOut))));
 }
 
 TEST(YnnpackQuantizationTest, QuantizedBatchMatMulKnAndNkWithFloatZeroPoints) {
@@ -744,6 +907,332 @@ TEST(YnnpackQuantizationTest,
             return {};
           });
   EXPECT_FALSE(YnnpackBuildContext::IsSymmetric(*failing_bwq));
+}
+
+TEST(YnnpackConvPoolSelectTest,
+     GroupedConv2DAndDepthwiseCausalConvWithDynamicReshape) {
+  // Grouped Conv2D: input `[1, 1, 3, 4]`, 2 groups (`group_ci = 2`,
+  // `group_co = 2`, filter `[4, 1, 2, 2]`), VALID padding, bias + Relu.
+  YnnTensor x_grouped({.type = Type::kFP32, .shape = {1, 1, 3, 4}});
+  const std::vector<float> grouped_filter = {
+      // group 0, out 0: [[1, -1], [0.5, 2]]
+      1.0f, -1.0f, 0.5f, 2.0f,
+      // group 0, out 1: [[-0.5, 1], [1, -1]]
+      -0.5f, 1.0f, 1.0f, -1.0f,
+      // group 1, out 2: [[2, 0], [-1, 1]]
+      2.0f, 0.0f, -1.0f, 1.0f,
+      // group 1, out 3: [[0, 1], [1, 1]]
+      0.0f, 1.0f, 1.0f, 1.0f};
+  YnnTensor w_grouped(
+      {.type = Type::kFP32,
+       .shape = {4, 1, 2, 2},
+       .buffer = OwningCpuBuffer::Copy<Type::kFP32>(grouped_filter)});
+  YnnTensor b_grouped({.type = Type::kFP32,
+                       .shape = {4},
+                       .buffer = OwningCpuBuffer::Copy<Type::kFP32>(
+                           {0.5f, -0.5f, 0.0f, 1.0f})});
+  YnnTensor y_grouped = Conv2D(x_grouped, w_grouped, b_grouped,
+                               /*stride_h=*/1, /*stride_w=*/1, kPaddingValid,
+                               /*dilation_h=*/1, /*dilation_w=*/1, kActRelu);
+
+  // Causal 1D depthwise conv (`[1, 1, T, C]` with filter `[1, 1, 3, C]`) used
+  // in Qwen3.5 Gated DeltaNet and LFM2 LivConv, plus `depth_multiplier = 2`.
+  YnnTensor x_dw({.type = Type::kFP32, .shape = {1, 1, 5, 2}});
+  YnnTensor w_dw_causal({.type = Type::kFP32,
+                         .shape = {1, 1, 3, 2},
+                         .buffer = OwningCpuBuffer::Copy<Type::kFP32>(
+                             {0.25f, -0.5f, 0.5f, 1.0f, 1.0f, 0.5f})});
+  YnnTensor y_dw_causal =
+      DepthwiseConv2D(x_dw, w_dw_causal,
+                      /*stride_h=*/1, /*stride_w=*/1, kPaddingValid);
+
+  YnnTensor w_dw_mult2(
+      {.type = Type::kFP32,
+       .shape = {1, 1, 2, 4},
+       .buffer = OwningCpuBuffer::Copy<Type::kFP32>(
+           {1.0f, -1.0f, 2.0f, 0.5f, 0.5f, 1.0f, -1.0f, 2.0f})});
+  YnnTensor y_dw_mult2 =
+      DepthwiseConv2D(x_dw, w_dw_mult2,
+                      /*stride_h=*/1, /*stride_w=*/1, kPaddingSame,
+                      /*dilation_h_factor=*/1, /*dilation_w_factor=*/1,
+                      /*depth_multiplier=*/2);
+
+  ASSERT_OK_AND_ASSIGN(
+      YnnpackRunner runner,
+      YnnpackRunner::Create({y_grouped, y_dw_causal, y_dw_mult2}));
+
+  const std::vector<float> in_grouped = {1.0f,  2.0f,  3.0f,  4.0f,   // w = 0
+                                         2.0f,  -1.0f, 0.5f,  1.0f,   // w = 1
+                                         -1.0f, 3.0f,  -2.0f, 2.0f};  // w = 2
+  const std::vector<float> in_dw_5 = {0.0f, 0.0f, 0.0f,  0.0f, 1.0f,
+                                      2.0f, 3.0f, -1.0f, 2.0f, 4.0f};
+  ASSERT_OK(runner.SetInput(x_grouped, in_grouped));
+  ASSERT_OK(runner.SetInput(x_dw, in_dw_5));
+  ASSERT_OK(runner.Run());
+
+  // w=0:
+  // g0,o0: (1*1 + 2*-1) + (2*0.5 + -1*2) + 0.5 = -1 - 1 + 0.5 = -1.5 -> 0
+  // g0,o1: (1*-0.5 + 2*1) + (2*1 + -1*-1) - 0.5 = 1.5 + 3 - 0.5 = 4.0
+  // g1,o2: (3*2 + 4*0) + (0.5*-1 + 1*1) = 6 + 0.5 = 6.5
+  // g1,o3: (3*0 + 4*1) + (0.5*1 + 1*1) + 1 = 4 + 1.5 + 1 = 6.5
+  // w=1:
+  // g0,o0: (2*1 + -1*-1) + (-1*0.5 + 3*2) + 0.5 = 3 + 5.5 + 0.5 = 9.0
+  // g0,o1: (2*-0.5 + -1*1) + (-1*1 + 3*-1) - 0.5 = -2 - 4 - 0.5 = -6.5 -> 0
+  // g1,o2: (0.5*2 + 1*0) + (-2*-1 + 2*1) = 1 + 4 = 5.0
+  // g1,o3: (0.5*0 + 1*1) + (-2*1 + 2*1) + 1 = 1 + 0 + 1 = 2.0
+  EXPECT_THAT(
+      runner.ReadOutputAs<float>(y_grouped),
+      IsOkAndHolds(Pointwise(
+          FloatNear(1e-5f), {0.0f, 4.0f, 6.5f, 6.5f, 9.0f, 0.0f, 5.0f, 2.0f})));
+
+  // Causal VALID 1x3 on [0,0 | 0,0 | 1,2 | 3,-1 | 2,4]:
+  // t=0: [0,0]*[0.25,-0.5] + [0,0]*[0.5,1] + [1,2]*[1,0.5] = [1.0, 1.0]
+  // t=1: [0,0]*[0.25,-0.5] + [1,2]*[0.5,1] + [3,-1]*[1,0.5] = [3.5, 1.5]
+  // t=2: [1,2]*[0.25,-0.5] + [3,-1]*[0.5,1] + [2,4]*[1,0.5] = [3.75, 0.0]
+  EXPECT_THAT(runner.ReadOutputAs<float>(y_dw_causal),
+              IsOkAndHolds(Pointwise(FloatNear(1e-5f),
+                                     {1.0f, 1.0f, 3.5f, 1.5f, 3.75f, 0.0f})));
+
+  // Dynamically reshape `x_dw` to decode length `[1, 1, 3, 2]` (single output
+  // step) without rebuilding the subgraph.
+  const std::vector<float> in_dw_3 = {1.0f, 2.0f, 3.0f, -1.0f, 2.0f, 4.0f};
+  ASSERT_OK(runner.ReshapeInput(x_dw, {1, 1, 3, 2}));
+  ASSERT_OK(runner.SetInput(x_dw, in_dw_3));
+  ASSERT_OK(runner.Run());
+  EXPECT_THAT(runner.ReadOutputAs<float>(y_dw_causal),
+              IsOkAndHolds(Pointwise(FloatNear(1e-5f), {3.75f, 0.0f})));
+  // `y_dw_mult2` SAME 1x2 on `[1,2 | 3,-1 | 2,4]`:
+  // t=0: ch0=[1*1+3*0.5, 1*-1+3*1]=[2.5, 2], ch1=[2*2+-1*-1, 2*0.5+-1*2]=[5,-1]
+  // t=1: ch0=[3*1+2*0.5, 3*-1+2*1]=[4, -1],
+  //      ch1=[-1*2+4*-1, -1*0.5+4*2]=[-6, 7.5]
+  // t=2 (right pad 0): ch0=[2, -2], ch1=[8, 2]
+  EXPECT_THAT(runner.ReadOutputAs<float>(y_dw_mult2),
+              IsOkAndHolds(Pointwise(FloatNear(1e-5f),
+                                     {2.5f, 2.0f, 5.0f, -1.0f, 4.0f, -1.0f,
+                                      -6.0f, 7.5f, 2.0f, -2.0f, 8.0f, 2.0f})));
+}
+
+TEST(YnnpackConvPoolSelectTest,
+     MaxPool2DTopKAndSelectBroadcastWithDynamicReshape) {
+  // MoE top-k pattern: `[1, T, E, 1]` -> `MaxPool2D` with `1xE` filter ->
+  // broadcast comparison -> `SelectV2(mask, logits, -inf)` and 1-D `Select`.
+  constexpr int kExperts = 4;
+  YnnTensor logits({.type = Type::kFP32, .shape = {1, 2, kExperts, 1}});
+  YnnTensor max_per_token =
+      MaxPool2D(logits, /*filter_height=*/1, /*filter_width=*/kExperts,
+                /*stride_h=*/1, /*stride_w=*/kExperts, kPaddingValid);
+  YnnTensor clamped_pool =
+      MaxPool2D(logits, /*filter_height=*/1, /*filter_width=*/2,
+                /*stride_h=*/1, /*stride_w=*/2, kPaddingSame, kActRelu6);
+
+  YnnTensor neg_inf({.type = Type::kFP32,
+                     .shape = {},
+                     .buffer = OwningCpuBuffer::Copy<Type::kFP32>({-1e9f})});
+  YnnTensor cond_mask({.type = Type::kBOOL, .shape = {1, 2, kExperts, 1}});
+  YnnTensor masked_logits = SelectV2(cond_mask, logits, neg_inf);
+
+  // TFLite `Select` with 1-D `[2]` condition selecting rows of `[2, 3]` I32.
+  YnnTensor row_cond({.type = Type::kBOOL, .shape = {2}});
+  YnnTensor rows_a(
+      {.type = Type::kI32,
+       .shape = {2, 3},
+       .buffer = OwningCpuBuffer::Copy<Type::kI32>({10, 20, 30, 40, 50, 60})});
+  YnnTensor rows_b(
+      {.type = Type::kI32,
+       .shape = {2, 3},
+       .buffer = OwningCpuBuffer::Copy<Type::kI32>({-1, -2, -3, -4, -5, -6})});
+  YnnTensor selected_rows = Select(row_cond, rows_a, rows_b);
+
+  ASSERT_OK_AND_ASSIGN(YnnpackRunner runner,
+                       YnnpackRunner::Create({max_per_token, clamped_pool,
+                                              masked_logits, selected_rows}));
+
+  const std::vector<float> logits_2 = {
+      -2.0f, 7.5f,  3.0f,  -0.5f,  // token 0 -> max = 7.5
+      -5.0f, -1.0f, -9.0f, -3.0f   // token 1 -> max = -1.0
+  };
+  // Include a non-1 true byte (`255`) to verify boolean normalization.
+  const std::vector<uint8_t> mask_2 = {0, 1, 255, 0, 0, 1, 0, 0};
+  const std::vector<uint8_t> row_cond_data = {1, 0};
+  ASSERT_OK(runner.SetInput(logits, logits_2));
+  ASSERT_OK(runner.SetInput(cond_mask, AsBytes(mask_2)));
+  ASSERT_OK(runner.SetInput(row_cond, AsBytes(row_cond_data)));
+  ASSERT_OK(runner.Run());
+
+  EXPECT_THAT(runner.ReadOutputAs<float>(max_per_token),
+              IsOkAndHolds(Pointwise(FloatNear(1e-5f), {7.5f, -1.0f})));
+  // Relu6 clamps 7.5 -> 6.0 and negative maxima (-1.0, -3.0) -> 0.0.
+  EXPECT_THAT(
+      runner.ReadOutputAs<float>(clamped_pool),
+      IsOkAndHolds(Pointwise(FloatNear(1e-5f), {6.0f, 3.0f, 0.0f, 0.0f})));
+  EXPECT_THAT(
+      runner.ReadOutputAs<float>(masked_logits),
+      IsOkAndHolds(Pointwise(FloatNear(1e-5f), {-1e9f, 7.5f, 3.0f, -1e9f, -1e9f,
+                                                -1.0f, -1e9f, -1e9f})));
+
+  EXPECT_THAT(runner.ReadOutputAs<int32_t>(selected_rows),
+              IsOkAndHolds(ElementsAre(10, 20, 30, -4, -5, -6)));
+
+  // Dynamic reshape to 1 token `[1, 1, kExperts, 1]` for decode.
+  const std::vector<float> logits_1 = {0.5f, 2.0f, 9.0f, -4.0f};
+  const std::vector<uint8_t> mask_1 = {1, 0, 1, 0};
+  ASSERT_OK(runner.ReshapeInput(logits, {1, 1, kExperts, 1}));
+  ASSERT_OK(runner.ReshapeInput(cond_mask, {1, 1, kExperts, 1}));
+  ASSERT_OK(runner.SetInput(logits, logits_1));
+  ASSERT_OK(runner.SetInput(cond_mask, AsBytes(mask_1)));
+  ASSERT_OK(runner.Run());
+  EXPECT_THAT(runner.ReadOutputAs<float>(max_per_token),
+              IsOkAndHolds(Pointwise(FloatNear(1e-5f), {9.0f})));
+  EXPECT_THAT(
+      runner.ReadOutputAs<float>(masked_logits),
+      IsOkAndHolds(Pointwise(FloatNear(1e-5f), {0.5f, -1e9f, 9.0f, -1e9f})));
+}
+
+TEST(YnnpackConvPoolSelectTest,
+     ScalarSelectConv2DNoBiasSamePaddingAndValidationErrors) {
+  // 1. Scalar (`output_rank == 0`) `Select` and `SelectV2`, plus `Conv2D`
+  //    without bias and with `kPaddingSame`.
+  YnnTensor scalar_cond({.type = Type::kBOOL, .shape = {}});
+  YnnTensor scalar_a({.type = Type::kFP32,
+                      .shape = {},
+                      .buffer = OwningCpuBuffer::Copy<Type::kFP32>({3.5f})});
+  YnnTensor scalar_b({.type = Type::kFP32,
+                      .shape = {},
+                      .buffer = OwningCpuBuffer::Copy<Type::kFP32>({-7.0f})});
+  YnnTensor scalar_sel = Select(scalar_cond, scalar_a, scalar_b);
+  YnnTensor scalar_sel_v2 = SelectV2(scalar_cond, scalar_b, scalar_a);
+
+  YnnTensor x_conv({.type = Type::kFP32, .shape = {1, 1, 3, 2}});
+  YnnTensor w_conv({.type = Type::kFP32,
+                    .shape = {2, 1, 2, 2},
+                    .buffer = OwningCpuBuffer::Copy<Type::kFP32>(
+                        {1.0f, -1.0f, 0.5f, 2.0f, -0.5f, 1.0f, 1.0f, 1.0f})});
+  YnnTensor y_conv_same = Conv2D(x_conv, w_conv, /*stride_h=*/1,
+                                 /*stride_w=*/1, kPaddingSame);
+
+  ASSERT_OK_AND_ASSIGN(
+      YnnpackRunner runner,
+      YnnpackRunner::Create({scalar_sel, scalar_sel_v2, y_conv_same}));
+
+  const std::vector<uint8_t> cond_true = {1};
+  const std::vector<float> in_conv = {1.0f, 2.0f, 3.0f, -1.0f, 2.0f, 0.5f};
+  ASSERT_OK(runner.SetInput(scalar_cond, AsBytes(cond_true)));
+  ASSERT_OK(runner.SetInput(x_conv, in_conv));
+  ASSERT_OK(runner.Run());
+  EXPECT_THAT(runner.ReadOutputAs<float>(scalar_sel),
+              IsOkAndHolds(Pointwise(FloatNear(1e-5f), {3.5f})));
+  EXPECT_THAT(runner.ReadOutputAs<float>(scalar_sel_v2),
+              IsOkAndHolds(Pointwise(FloatNear(1e-5f), {-7.0f})));
+  // w=0: o0 = (1*1 + 2*-1) + (3*0.5 + -1*2) = -1 - 0.5 = -1.5
+  //      o1 = (1*-0.5 + 2*1) + (3*1 + -1*1) = 1.5 + 2 = 3.5
+  // w=1: o0 = (3*1 + -1*-1) + (2*0.5 + 0.5*2) = 4 + 2 = 6.0
+  //      o1 = (3*-0.5 + -1*1) + (2*1 + 0.5*1) = -2.5 + 2.5 = 0.0
+  // w=2 (right pad 0): o0 = 2*1 + 0.5*-1 = 1.5, o1 = 2*-0.5 + 0.5*1 = -0.5
+  EXPECT_THAT(runner.ReadOutputAs<float>(y_conv_same),
+              IsOkAndHolds(Pointwise(FloatNear(1e-5f),
+                                     {-1.5f, 3.5f, 6.0f, 0.0f, 1.5f, -0.5f})));
+
+  const std::vector<uint8_t> cond_false = {0};
+  ASSERT_OK(runner.SetInput(scalar_cond, AsBytes(cond_false)));
+  ASSERT_OK(runner.Run());
+  EXPECT_THAT(runner.ReadOutputAs<float>(scalar_sel),
+              IsOkAndHolds(Pointwise(FloatNear(1e-5f), {-7.0f})));
+  EXPECT_THAT(runner.ReadOutputAs<float>(scalar_sel_v2),
+              IsOkAndHolds(Pointwise(FloatNear(1e-5f), {3.5f})));
+
+  // 2. Lowering validation error paths: non-positive stride, indivisible
+  //    grouped channels, mismatched DepthwiseConv2D depth_multiplier, integer
+  //    MaxPool2D input, sub-byte Select, and quantized Select mismatch.
+  YnnTensor bad_stride = Conv2D(x_conv, w_conv, /*stride_h=*/-1,
+                                /*stride_w=*/1, kPaddingValid);
+  EXPECT_THAT(YnnpackRunner::Create({bad_stride}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  YnnTensor w_bad_groups({.type = Type::kFP32,
+                          .shape = {3, 1, 2, 1},
+                          .buffer = OwningCpuBuffer::Copy<Type::kFP32>(
+                              {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f})});
+  YnnTensor bad_groups = Conv2D(x_conv, w_bad_groups, /*stride_h=*/1,
+                                /*stride_w=*/1, kPaddingValid);
+  EXPECT_THAT(YnnpackRunner::Create({bad_groups}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  YnnTensor w_dw_mult2(
+      {.type = Type::kFP32,
+       .shape = {1, 1, 1, 4},
+       .buffer = OwningCpuBuffer::Copy<Type::kFP32>({1.0f, 1.0f, 1.0f, 1.0f})});
+  YnnTensor bad_dw_mult = DepthwiseConv2D(
+      x_conv, w_dw_mult2, /*stride_h=*/1, /*stride_w=*/1, kPaddingSame,
+      /*dilation_h_factor=*/1, /*dilation_w_factor=*/1,
+      /*depth_multiplier=*/1);
+  EXPECT_THAT(YnnpackRunner::Create({bad_dw_mult}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  YnnTensor int_pool_in({.type = Type::kI32, .shape = {1, 2, 2, 1}});
+  YnnTensor bad_pool = MaxPool2D(int_pool_in, /*filter_height=*/1,
+                                 /*filter_width=*/2, /*stride_h=*/1,
+                                 /*stride_w=*/2, kPaddingSame);
+  EXPECT_THAT(YnnpackRunner::Create({bad_pool}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  YnnTensor cond_4({.type = Type::kBOOL, .shape = {4}});
+  YnnTensor i4_a({.type = Type::kI4, .shape = {4}});
+  YnnTensor i4_b({.type = Type::kI4, .shape = {4}});
+  EXPECT_THAT(YnnpackRunner::Create({Select(cond_4, i4_a, i4_b)}),
+              StatusIs(absl::StatusCode::kUnimplemented));
+
+  auto per_tensor_q = std::make_shared<PerChannelAffineQuantization>(
+      std::vector<float>{0.5f}, std::vector<int64_t>{0},
+      /*quantized_dimension=*/0);
+  YnnTensor q_a({.type = Type::kI8,
+                 .shape = {4},
+                 .buffer = OwningCpuBuffer::Copy<Type::kI8>({1, 2, 3, 4}),
+                 .quantization = per_tensor_q});
+  YnnTensor q_b({.type = Type::kI8,
+                 .shape = {4},
+                 .buffer = OwningCpuBuffer::Copy<Type::kI8>({4, 3, 2, 1}),
+                 .quantization = per_tensor_q});
+  EXPECT_THAT(YnnpackRunner::Create({Select(cond_4, q_a, q_b)}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(YnnpackConversionNumericalTest, ValidatesYnnpackGraphOptionsDynamicAxes) {
+  YnnTensor x({.name = "x", .type = Type::kFP32, .shape = {2, 3}});
+  YnnTensor y = Add(x, x);
+
+  // `dynamic_external_input_axes` requires `static_external_inputs = true`.
+  YnnpackGraphOptions non_static_with_axes;
+  non_static_with_axes.static_external_inputs = false;
+  non_static_with_axes.dynamic_external_input_axes[x.GetRaw()] = {0};
+  EXPECT_THAT(YnnpackRunner::Create({y}, non_static_with_axes),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Negative axis is rejected.
+  YnnpackGraphOptions negative_axis;
+  negative_axis.static_external_inputs = true;
+  negative_axis.dynamic_external_input_axes[x.GetRaw()] = {-1};
+  EXPECT_THAT(YnnpackRunner::Create({y}, negative_axis),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Out-of-range axis (>= rank) is rejected.
+  YnnpackGraphOptions out_of_range_axis;
+  out_of_range_axis.static_external_inputs = true;
+  out_of_range_axis.dynamic_external_input_axes[x.GetRaw()] = {2};
+  EXPECT_THAT(YnnpackRunner::Create({y}, out_of_range_axis),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Valid dynamic axis succeeds and allows reshaping that axis at runtime.
+  YnnpackGraphOptions valid_axis;
+  valid_axis.static_external_inputs = true;
+  valid_axis.dynamic_external_input_axes[x.GetRaw()] = {0};
+  ASSERT_OK_AND_ASSIGN(YnnpackRunner runner,
+                       YnnpackRunner::Create({y}, valid_axis));
+  ASSERT_OK(runner.ReshapeInput(x, {1, 3}));
+  const std::vector<float> in = {1.0f, -2.0f, 3.5f};
+  ASSERT_OK(runner.SetInput(x, in));
+  ASSERT_OK(runner.Run());
+  EXPECT_THAT(runner.ReadOutputAs<float>(y),
+              IsOkAndHolds(Pointwise(FloatNear(1e-5f), {2.0f, -4.0f, 7.0f})));
 }
 
 }  // namespace
