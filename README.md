@@ -26,7 +26,7 @@ LiteRT continues the legacy of TensorFlow Lite as the trusted, high-performance 
 
 ### 🚀 What's New
 
-* **🧠 Superior GenAI Inference:** Deploy LLMs directly on-device using [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM).
+* **🧠 Superior GenAI Inference:** Deploy LLMs directly on-device using [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM) — now with Day-0 support for [Qwen4-35B-A3B (Blog)](https://huggingface.co/blog/litert-community/qwen4-in-litertlm) ([Model Card](https://huggingface.co/litert-community/Qwen4-35B-A3B)).
 * **🌐 High-Performance Web Inference:** Run secure client-side ML in the browser via WebGPU and WASM with [LiteRT.js](https://ai.google.dev/edge/litert/web).
 * **🧮 C++ Graph Authoring:** Manipulate high-performance tensors using a lightweight, tensor-centric C++ library via the [Tensor API](https://github.com/google-ai-edge/LiteRT/tree/main/tensor).
 * **🤖 Accelerated Agentic Coding:** Streamline AI coding agent workflows using the [LiteRT CLI](https://github.com/google-ai-edge/LiteRT-CLI#-use-in-coding-agent) command-line toolkit.
