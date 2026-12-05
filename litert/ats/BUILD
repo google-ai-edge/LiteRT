@@ -130,8 +130,11 @@ XNNPACK_DONT_REGISTER = [
     "Transpose.*([(][78]d|[(][1-8]d_(i1|i4|i16|u16|i32|u32|i64|u64)<)",  # XNNPACK Transpose supports FP32, FP16, INT8, and UINT8 types up to rank 6
     "Dequantize.*(i4|f16)",  # XNNPACK delegate does not support INT4 or FP16 Dequantize
     "DequantizePerChannel",  # XNNPACK delegate does not support per-channel Dequantize
+    "tfl\\.add_n",  # XNNPACK does not support AddN
     "tfl\\.leaky_relu.*_i16",  # XNNPACK LeakyRelu supports FP32 and INT8, not INT16
+    "tfl\\.logical_",  # XNNPACK does not support LogicalAnd / LogicalOr / LogicalNot
     "tfl\\.reduce_(all|any)",  # XNNPACK does not support ReduceAll / ReduceAny
+    "tfl\\.right_shift",  # XNNPACK does not support RightShift
 ]
 
 YNNPACK_MODELS_DONT_REGISTER = [
@@ -199,9 +202,14 @@ YNNPACK_DONT_REGISTER = [
     "FullyConnected.*(i4|u8)",  # YNNPACK delegate requires even output dims for INT4 weights and does not support UINT8 FullyConnected
     "Transpose.*[(][1-8]d_(i1|i16|u16|u32|i64|u64)<",  # YNNPACK Transpose supports FP32, FP16, INT4, INT8, UINT8, and INT32 types
     "DequantizePerChannel",  # YNNPACK delegate does not support per-channel Dequantize
+    "tfl\\.add_n",  # YNNPACK does not support AddN
+    "tfl\\.bitwise_xor",  # YNNPACK does not support BitwiseXor
+    "tfl\\.floor_mod",  # YNNPACK does not support FloorMod
     "tfl\\.leaky_relu.*_i16",  # YNNPACK LeakyRelu does not support INT16
+    "tfl\\.logical_",  # YNNPACK does not support LogicalAnd / LogicalOr / LogicalNot
     "tfl\\.prelu.*_i16",  # YNNPACK PRelu does not support INT16
     "tfl\\.reduce_(all|any)",  # YNNPACK does not support ReduceAll / ReduceAny
+    "tfl\\.right_shift",  # YNNPACK does not support RightShift
 ]
 
 BUILTIN_MODELS_DONT_REGISTER = [
@@ -324,6 +332,10 @@ WEBGPU_BASE_DONT_REGISTER = [
     "tfl[.]prelu",
     # TODO(b/593534502): Re-enable once ML Drift GPU supports quantized LeakyRelu (i8/i16).
     "tfl[.]leaky_relu.*_(i8|i16)<",
+    # TODO(b/593574470): Re-enable once ML Drift GPU IR path supports ADD_N delegation.
+    "tfl[.]add_n",
+    # TODO(b/593574368): Re-enable once ML Drift GPU AddConstInput supports kTfLiteUInt32 (ABSL_CHECK crash).
+    "tfl[.]right_shift",
     "tfl[.]zeros_like",
     "tfl[.]relu_0_to_1",
     "tfl[.]floor_div",
@@ -492,6 +504,9 @@ QUALCOMM_DONT_REGISTER = [
     "FullyConnected.*_cst.*,1d_f32[^c]",  # Qualcomm QNN does not support dynamic bias for FP32 FC
     "DequantizePerChannel",  # Qualcomm QNN does not support per-channel Dequantize
     "tfl[.]prelu.*_i16<",  # Qualcomm QNN does not support 16x8 mixed-dtype PRelu (int16 input with int8 alpha)
+    "BitwiseXor",  # Qualcomm QNN does not support BitwiseXor
+    "RightShift",  # Qualcomm QNN does not support RightShift
+    "tfl[.]floor_div.*[(][1-8]d_i32<",  # Qualcomm QNN does not support INT32 FloorDiv
 ]
 
 QUALCOMM_RUN_DONT_REGISTER = [
@@ -660,6 +675,8 @@ litert_define_ats(
 #     "Comparison",  # Google Tensor NPU executes f32 comparisons in BF16 precision, rounding close inputs under kExact
 #     "tfl[.](exp|round|sin|cos)[{]",  # Google Tensor NPU executes f32 transcendental/rounding ops in BF16 precision
 #     "tfl[.]sum.*[34]d_f32",  # Google Tensor NPU executes 3D/4D f32 sum reduction in BF16 precision
+#     # TODO(b/593575993): Re-enable once Google Tensor G6 AOT 3/4-input FP32 AddN meets ATS tolerance (BF16 accumulation precision).
+#     "tfl[.]add_n[{][}][(][1-4]d_f32,[1-4]d_f32,[1-4]d_f32",
 #     "Transpose.*[234]d_f32",  # Google Tensor NPU executes 2D-4D f32 Transpose in BF16 precision, failing kExact byte comparison
 #     "BatchMatmul.*f32",  # Google Tensor NPU executes f32 BatchMatmul in BF16 precision
 #     "SelectV2.*f32",  # Google Tensor NPU executes f32 SelectV2 in BF16 precision, failing kExact byte comparison
@@ -844,10 +861,16 @@ MEDIATEK_DONT_REGISTER = [
     "SelectV2",  # MediaTek NeuroPilot does not support SelectV2
     "LogSoftmax",  # MediaTek NeuroPilot does not support LogSoftmax
     "tfl[.]floor_div",  # MediaTek NeuroPilot does not support FloorDiv
+    "tfl[.]floor_mod",  # MediaTek NeuroPilot does not support FloorMod
     "tfl[.]pow",  # MediaTek NeuroPilot does not support Pow
     "tfl[.]prelu",  # MediaTek NeuroPilot requires static PRelu alpha
+    "tfl[.]add_n",  # MediaTek NeuroPilot does not support AddN
     "tfl[.]leaky_relu.*_(i8|i16)<",  # MediaTek NeuroPilot LeakyRelu only compiles FP32, not quantized i8/i16
+    "LogicalNot",  # MediaTek NeuroPilot does not support LogicalNot
+    "LogicalBinary",  # MediaTek NeuroPilot does not support LogicalAnd or LogicalOr
     "tfl[.]reduce_(all|any)",  # MediaTek NeuroPilot does not support ReduceAll or ReduceAny
+    "BitwiseXor",  # MediaTek NeuroPilot does not support BitwiseXor
+    "RightShift",  # MediaTek NeuroPilot does not support RightShift
     "tfl[.]reduce_min",  # MediaTek NeuroPilot does not support ReduceMin
     "tfl[.]reduce_prod",  # MediaTek NeuroPilot does not support ReduceProd
     "tfl[.](cos|sin|ceil|elu|exp|floor|log|neg|relu6|relu_0_to_1|relu_n1_to_1|round|sign|square|zeros_like)[{]",  # Unsupported Unary ops in MediaTek plugin
@@ -1060,6 +1083,10 @@ litert_define_ats(
         "tfl[.]prelu",  # OpenCL delegate requires PRelu alpha to be statically allocated
         # TODO(b/593534502): Re-enable once ML Drift GPU supports quantized LeakyRelu (i8/i16).
         "tfl[.]leaky_relu.*_(i8|i16)<",
+        # TODO(b/593574470): Re-enable once ML Drift GPU IR path supports ADD_N delegation.
+        "tfl[.]add_n",
+        # TODO(b/593574368): Re-enable once ML Drift GPU AddConstInput supports kTfLiteUInt32 (ABSL_CHECK crash).
+        "tfl[.]right_shift",
         "tfl[.]zeros_like",  # OpenCL delegate does not support ZerosLike
         "tfl[.]relu_0_to_1",  # OpenCL delegate does not support Relu0To1
         "tfl[.]floor_div",  # OpenCL evaluates floor_div with FP16 precision boundary roundoffs
@@ -1114,6 +1141,9 @@ INTEL_OPENVINO_DONT_REGISTER = [
     "Transpose.*[(][1-8]d_(i1|i4|i8|u8|i16|u16|i32|u32|i64|u64)",  # OpenVINO NPU VCL compiler rejects integral Transpose with per-channel affine quantization
     "DequantizePerChannel.*i4",  # OpenVINO NPU5010 (PTL) VCL compiler fails ConvertVPUASM2NPUReg50XX (Unsupported DMA data conversion) on non-innermost per-channel INT4 Dequantize
     "average_pool_2d.*filter_width=10",  # Intel NPU pooling kernel width hardware limit
+    "tfl[.]add_n",  # OpenVINO plugin does not support AddN
+    "tfl[.]bitwise_xor",  # OpenVINO plugin does not support BitwiseXor
+    "tfl[.]right_shift",  # OpenVINO plugin does not support RightShift
     "hf_all_minilm_l6_v2",
     "whisper_tiny_decoder",
     "qai_hub_real_esrgan_x4plus",
@@ -1130,6 +1160,8 @@ INTEL_OPENVINO_RUN_DONT_REGISTER = [
     # TODO(b/593534503): Re-enable once Intel OpenVINO NPU JIT/runtime handles quantized LeakyRelu (i8/i16) and Prelu accurately.
     "tfl[.]leaky_relu.*_(i8|i16)<",
     "tfl[.]prelu",
+    # TODO(b/593574766): Re-enable once Intel OpenVINO NPU computes floor modulo instead of truncating remainder for INT32 FLOOR_MOD.
+    "tfl[.]floor_mod",
 ]
 
 INTEL_OPENVINO_SOC_MODELS = {
@@ -1369,6 +1401,10 @@ litert_define_ats(
         "tfl[.]prelu",
         # TODO(b/593534502): Re-enable once ML Drift GPU supports quantized LeakyRelu (i8/i16).
         "tfl[.]leaky_relu.*_(i8|i16)<",
+        # TODO(b/593574470): Re-enable once ML Drift GPU IR path supports ADD_N delegation.
+        "tfl[.]add_n",
+        # TODO(b/593574368): Re-enable once ML Drift GPU AddConstInput supports kTfLiteUInt32 (ABSL_CHECK crash).
+        "tfl[.]right_shift",
         "tfl[.]zeros_like",
         "tfl[.]relu_0_to_1",
         "tfl[.]floor_div",
@@ -1697,6 +1733,7 @@ cc_library(
         ":configure",
         ":inference_fixture",
         ":register_activations",
+        ":register_arithmetic_ops",
         ":register_batch_matmul",
         ":register_binary_broadcast",
         ":register_binary_no_bcast",
@@ -1706,6 +1743,7 @@ cc_library(
         ":register_depthwise_conv_2d",
         ":register_dequantize",
         ":register_fully_connected",
+        ":register_logical_bitwise",
         ":register_mean",
         ":register_one_hot",
         ":register_pad",
@@ -2042,6 +2080,41 @@ cc_library(
         "//litert/cc/internal:litert_detail",
         "//litert/test/generators:activations",
         "//litert/test/generators:common",
+    ],
+)
+
+cc_library(
+    name = "register_arithmetic_ops",
+    testonly = True,
+    srcs = ["register_arithmetic_ops.cc"],
+    hdrs = ["register_arithmetic_ops.h"],
+    copts = commandline_flag_copts(),
+    deps = [
+        ":compile_fixture",
+        ":configure",
+        ":inference_fixture",
+        ":register",
+        "//litert/c:litert_op_code",
+        "//litert/cc/internal:litert_detail",
+        "//litert/test/generators:arithmetic_ops",
+        "//litert/test/generators:common",
+    ],
+)
+
+cc_library(
+    name = "register_logical_bitwise",
+    testonly = True,
+    srcs = ["register_logical_bitwise.cc"],
+    hdrs = ["register_logical_bitwise.h"],
+    copts = commandline_flag_copts(),
+    deps = [
+        ":compile_fixture",
+        ":configure",
+        ":inference_fixture",
+        ":register",
+        "//litert/c:litert_op_code",
+        "//litert/test/generators:common",
+        "//litert/test/generators:logical_bitwise",
     ],
 )
 
