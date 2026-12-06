@@ -15,6 +15,13 @@ limitations under the License.
 
 #include "tensor/runners/ynnpack/runner.h"
 
+#if defined(__unix__) || defined(__APPLE__)
+#include <limits.h>
+#include <pthread.h>
+#endif
+
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -23,6 +30,7 @@ limitations under the License.
 #include "ynnpack/include/ynnpack.h"  // from @XNNPACK
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_matchers.h"  // from @com_google_absl
+#include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/synchronization/blocking_counter.h"  // from @com_google_absl
 #include "absl/time/clock.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
@@ -173,6 +181,66 @@ TEST(YnnpackRunnerTest, SetThreadpoolNullptrAndSetNumThreadsResetState) {
   EXPECT_NE(r2.threadpool(), nullptr);
   EXPECT_NE(r2.threadpool(), pool.get());
 }
+
+TEST(YnnpackRunnerTest, RunWithStackSizePropagatesStatus) {
+  int value = 0;
+  EXPECT_OK(internal::RunWithStackSize([&]() {
+    value = 42;
+    return absl::OkStatus();
+  }));
+  EXPECT_EQ(value, 42);
+
+  EXPECT_THAT(internal::RunWithStackSize(
+                  []() { return absl::InvalidArgumentError("boom"); }),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+#if defined(__unix__) || defined(__APPLE__)
+TEST(YnnpackRunnerTest, CompilesDeepGraphOnConstrainedCallerStack) {
+  YnnTensor x({.name = "x", .type = Type::kFP32, .shape = {1, 32}});
+  YnnTensor bias({.name = "b",
+                  .type = Type::kFP32,
+                  .shape = {1, 32},
+                  .buffer = std::vector<float>(32, 0.5f)});
+  YnnTensor cur = x;
+  // 512 unfused reductions + elementwise stages create a deep chain of nested
+  // Slinky `allocate` scopes during runtime compilation. Build the graph on
+  // the test thread so recursive `shared_ptr` destruction does not exhaust the
+  // constrained stack under sanitizers while `Run()` still compiles on it.
+  for (int i = 0; i < 512; ++i) {
+    YnnTensor mean = Mean(cur, /*axes=*/{1}, /*keep_dims=*/true);
+    cur = Add(Sub(cur, mean), bias);
+  }
+  ASSERT_OK_AND_ASSIGN(YnnpackRunner runner, YnnpackRunner::Create({cur}));
+
+  float value = 0.0f;
+  const pthread_t caller_thread = pthread_self();
+  const int64_t min_stack = PTHREAD_STACK_MIN;
+  const size_t constrained_stack = std::max<size_t>(
+      min_stack > 0 ? static_cast<size_t>(min_stack) : 0, 256 * 1024);
+  ASSERT_OK(internal::RunWithStackSize(
+      [&]() -> absl::Status {
+        if (pthread_equal(pthread_self(), caller_thread)) {
+          return absl::InternalError(
+              "RunWithStackSize fell back to caller thread");
+        }
+        std::vector<float> in(32, 1.0f);
+        if (absl::Status s = runner.SetInput(x, in); !s.ok()) {
+          return s;
+        }
+        if (absl::Status s = runner.Run(); !s.ok()) {
+          return s;
+        }
+        absl::StatusOr<LockedBufferSpan<const float>> out =
+            runner.ReadOutputAs<float>(cur);
+        if (!out.ok()) return out.status();
+        value = out->data()[0];
+        return absl::OkStatus();
+      },
+      constrained_stack));
+  EXPECT_NEAR(value, 0.5f, 1e-4f);
+}
+#endif
 
 }  // namespace
 }  // namespace litert::tensor

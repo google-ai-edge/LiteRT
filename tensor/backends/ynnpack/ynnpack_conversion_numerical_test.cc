@@ -431,6 +431,165 @@ TEST(YnnpackQuantizationTest,
               make_dequant_nk(q4_vals, 16, scales16, int_zps16_f32), kN))));
 }
 
+TEST(YnnpackQuantizationTest,
+     NativeBlock32AndBlock64PreservedAndSequentialMixedBlock16) {
+  constexpr int kM = 5;
+  constexpr int kK = 64;
+  constexpr int kH = 64;
+  constexpr int kOut = 12;
+
+  std::vector<float> input_data(kM * kK);
+  for (int i = 0; i < kM * kK; ++i) {
+    input_data[i] = 0.3f * std::sin(0.19f * static_cast<float>(i)) + 0.05f;
+  }
+
+  auto make_q4 = [](int rows, int cols, int seed) {
+    std::vector<int8_t> vals(rows * cols);
+    for (int i = 0; i < rows * cols; ++i) {
+      vals[i] = static_cast<int8_t>(((i * seed + 3) % 15) - 7);
+    }
+    return vals;
+  };
+  auto make_q8 = [](int rows, int cols, int seed) {
+    std::vector<int8_t> vals(rows * cols);
+    for (int i = 0; i < rows * cols; ++i) {
+      vals[i] = static_cast<int8_t>(((i * seed + 11) % 121) - 60);
+    }
+    return vals;
+  };
+  auto dequant_nk = [](absl::Span<const int8_t> q, int rows, int cols,
+                       int block_size, absl::Span<const float> scales,
+                       absl::Span<const float> zps) {
+    const int num_blocks = cols / block_size;
+    std::vector<float> out(rows * cols);
+    for (int r = 0; r < rows; ++r) {
+      for (int c = 0; c < cols; ++c) {
+        const int idx = r * num_blocks + (c / block_size);
+        const float zp = zps.empty() ? 0.0f : zps[idx];
+        out[r * cols + c] =
+            scales[idx] * (static_cast<float>(q[r * cols + c]) - zp);
+      }
+    }
+    return out;
+  };
+
+  // Pure block-32 gate + up projections sharing `x` (no block-16 sibling on
+  // `x`, so native `eff_block_size = 32` is preserved), followed sequentially
+  // by a block-16 `down_proj` (`Q4_K_M` MLP pattern).
+  const std::vector<int8_t> gate_q4 = make_q4(kH, kK, 5);
+  const std::vector<int8_t> up_q8 = make_q8(kH, kK, 7);
+  std::vector<float> gate_scales(kH * (kK / 32));
+  std::vector<float> gate_zps(kH * (kK / 32));
+  std::vector<float> up_scales(kH * (kK / 32));
+  for (size_t i = 0; i < gate_scales.size(); ++i) {
+    gate_scales[i] = 0.02f + 0.004f * static_cast<float>(i % 6);
+    gate_zps[i] = -1.5f + 0.5f * static_cast<float>(i % 5);
+    up_scales[i] = 0.01f + 0.002f * static_cast<float>(i % 7);
+  }
+
+  const std::vector<int8_t> down_q8 = make_q8(kOut, kH, 13);
+  std::vector<float> down_scales(kOut * (kH / 16));
+  for (size_t i = 0; i < down_scales.size(); ++i) {
+    down_scales[i] = 0.015f + 0.003f * static_cast<float>(i % 5);
+  }
+
+  // Also test native block-64 affine int4 on its own input tensor `x64`.
+  const std::vector<int8_t> b64_q4 = make_q4(kOut, kK, 9);
+  std::vector<float> b64_scales(kOut * (kK / 64));
+  std::vector<float> b64_zps(kOut * (kK / 64));
+  for (size_t i = 0; i < b64_scales.size(); ++i) {
+    b64_scales[i] = 0.03f + 0.005f * static_cast<float>(i % 4);
+    b64_zps[i] = -2.0f + 0.75f * static_cast<float>(i % 5);
+  }
+
+  YnnTensor x({.type = Type::kFP32, .shape = {1, kM, kK}});
+  YnnTensor x64({.type = Type::kFP32, .shape = {1, kM, kK}});
+
+  YnnTensor w_gate({.type = Type::kI4,
+                    .shape = {kH, kK},
+                    .buffer = PackSignedInt4(gate_q4),
+                    .quantization = std::make_shared<BlockwiseQuantization>(
+                        gate_scales, ZeroPoints::Float(gate_zps), 32, 0)});
+  YnnTensor w_up({.type = Type::kI8,
+                  .shape = {kH, kK},
+                  .buffer = OwningCpuBuffer::Copy<Type::kI8>(up_q8),
+                  .quantization = std::make_shared<BlockwiseQuantization>(
+                      up_scales, std::vector<int64_t>{}, 32, 0)});
+  YnnTensor w_down({.type = Type::kI8,
+                    .shape = {kOut, kH},
+                    .buffer = OwningCpuBuffer::Copy<Type::kI8>(down_q8),
+                    .quantization = std::make_shared<BlockwiseQuantization>(
+                        down_scales, std::vector<int64_t>{}, 16, 0)});
+  YnnTensor w_b64({.type = Type::kI4,
+                   .shape = {kOut, kK},
+                   .buffer = PackSignedInt4(b64_q4),
+                   .quantization = std::make_shared<BlockwiseQuantization>(
+                       b64_scales, ZeroPoints::Float(b64_zps), 64, 0)});
+
+  YnnTensor gate_out = FullyConnected(x, w_gate);
+  YnnTensor up_out = FullyConnected(x, w_up);
+  YnnTensor hidden = Mul(gate_out, up_out);
+  YnnTensor mlp_out = FullyConnected(hidden, w_down);
+  YnnTensor out_b64 = FullyConnected(x64, w_b64);
+
+  ASSERT_OK_AND_ASSIGN(
+      YnnpackRunner runner,
+      YnnpackRunner::Create({gate_out, up_out, mlp_out, out_b64}));
+  ASSERT_OK(runner.SetInput(x, input_data));
+  ASSERT_OK(runner.SetInput(x64, input_data));
+  ASSERT_OK(runner.Run());
+
+  const std::vector<float> deq_gate =
+      dequant_nk(gate_q4, kH, kK, 32, gate_scales, gate_zps);
+  const std::vector<float> deq_up =
+      dequant_nk(up_q8, kH, kK, 32, up_scales, {});
+  const std::vector<float> deq_down =
+      dequant_nk(down_q8, kOut, kH, 16, down_scales, {});
+  const std::vector<float> deq_b64 =
+      dequant_nk(b64_q4, kOut, kK, 64, b64_scales, b64_zps);
+
+  const std::vector<float> ref_gate =
+      ReferenceMatMulNk(input_data, kM, kK, deq_gate, kH);
+  const std::vector<float> ref_up =
+      ReferenceMatMulNk(input_data, kM, kK, deq_up, kH);
+  std::vector<float> ref_hidden(kM * kH);
+  for (int i = 0; i < kM * kH; ++i) {
+    ref_hidden[i] = ref_gate[i] * ref_up[i];
+  }
+  const std::vector<float> ref_mlp =
+      ReferenceMatMulNk(ref_hidden, kM, kH, deq_down, kOut);
+  const std::vector<float> ref_b64 =
+      ReferenceMatMulNk(input_data, kM, kK, deq_b64, kOut);
+
+  EXPECT_THAT(runner.ReadOutputAs<float>(gate_out),
+              IsOkAndHolds(Pointwise(FloatNear(0.04f), ref_gate)));
+  EXPECT_THAT(runner.ReadOutputAs<float>(up_out),
+              IsOkAndHolds(Pointwise(FloatNear(0.05f), ref_up)));
+  EXPECT_THAT(runner.ReadOutputAs<float>(mlp_out),
+              IsOkAndHolds(Pointwise(FloatNear(0.15f), ref_mlp)));
+  EXPECT_THAT(runner.ReadOutputAs<float>(out_b64),
+              IsOkAndHolds(Pointwise(FloatNear(0.05f), ref_b64)));
+
+  // Verify dynamic reshape to M = 1 decode on native block-32 + block-64.
+  const std::vector<float> dec_in(input_data.begin(), input_data.begin() + kK);
+  ASSERT_OK(runner.ReshapeInput(x, {1, 1, kK}));
+  ASSERT_OK(runner.ReshapeInput(x64, {1, 1, kK}));
+  ASSERT_OK(runner.SetInput(x, dec_in));
+  ASSERT_OK(runner.SetInput(x64, dec_in));
+  ASSERT_OK(runner.Run());
+
+  EXPECT_THAT(
+      runner.ReadOutputAs<float>(gate_out),
+      IsOkAndHolds(Pointwise(
+          FloatNear(0.04f),
+          std::vector<float>(ref_gate.begin(), ref_gate.begin() + kH))));
+  EXPECT_THAT(
+      runner.ReadOutputAs<float>(out_b64),
+      IsOkAndHolds(Pointwise(
+          FloatNear(0.05f),
+          std::vector<float>(ref_b64.begin(), ref_b64.begin() + kOut))));
+}
+
 TEST(YnnpackQuantizationTest, QuantizedBatchMatMulKnAndNkWithFloatZeroPoints) {
   constexpr int kB = 2;
   constexpr int kM = 3;
@@ -1035,6 +1194,45 @@ TEST(YnnpackConvPoolSelectTest,
                  .quantization = per_tensor_q});
   EXPECT_THAT(YnnpackRunner::Create({Select(cond_4, q_a, q_b)}),
               StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(YnnpackConversionNumericalTest, ValidatesYnnpackGraphOptionsDynamicAxes) {
+  YnnTensor x({.name = "x", .type = Type::kFP32, .shape = {2, 3}});
+  YnnTensor y = Add(x, x);
+
+  // `dynamic_external_input_axes` requires `static_external_inputs = true`.
+  YnnpackGraphOptions non_static_with_axes;
+  non_static_with_axes.static_external_inputs = false;
+  non_static_with_axes.dynamic_external_input_axes[x.GetRaw()] = {0};
+  EXPECT_THAT(YnnpackRunner::Create({y}, non_static_with_axes),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Negative axis is rejected.
+  YnnpackGraphOptions negative_axis;
+  negative_axis.static_external_inputs = true;
+  negative_axis.dynamic_external_input_axes[x.GetRaw()] = {-1};
+  EXPECT_THAT(YnnpackRunner::Create({y}, negative_axis),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Out-of-range axis (>= rank) is rejected.
+  YnnpackGraphOptions out_of_range_axis;
+  out_of_range_axis.static_external_inputs = true;
+  out_of_range_axis.dynamic_external_input_axes[x.GetRaw()] = {2};
+  EXPECT_THAT(YnnpackRunner::Create({y}, out_of_range_axis),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Valid dynamic axis succeeds and allows reshaping that axis at runtime.
+  YnnpackGraphOptions valid_axis;
+  valid_axis.static_external_inputs = true;
+  valid_axis.dynamic_external_input_axes[x.GetRaw()] = {0};
+  ASSERT_OK_AND_ASSIGN(YnnpackRunner runner,
+                       YnnpackRunner::Create({y}, valid_axis));
+  ASSERT_OK(runner.ReshapeInput(x, {1, 3}));
+  const std::vector<float> in = {1.0f, -2.0f, 3.5f};
+  ASSERT_OK(runner.SetInput(x, in));
+  ASSERT_OK(runner.Run());
+  EXPECT_THAT(runner.ReadOutputAs<float>(y),
+              IsOkAndHolds(Pointwise(FloatNear(1e-5f), {2.0f, -4.0f, 7.0f})));
 }
 
 }  // namespace

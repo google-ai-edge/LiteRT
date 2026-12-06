@@ -28,6 +28,7 @@ limitations under the License.
 #include "ynnpack/include/ynnpack.h"  // from @XNNPACK
 #include "absl/base/thread_annotations.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/functional/function_ref.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/synchronization/mutex.h"  // from @com_google_absl
@@ -42,6 +43,17 @@ limitations under the License.
 #include "tensor/utils/macros.h"
 
 namespace litert::tensor {
+
+namespace internal {
+
+// Runs `fn` on a worker thread with a custom stack size (`stack_bytes == 0`
+// selects 64 MB on 64-bit targets and 16 MB on 32-bit targets) so recursive
+// Slinky AST simplification inside `ynn_create_runtime` cannot overflow
+// constrained caller stacks.
+absl::Status RunWithStackSize(absl::FunctionRef<absl::Status()> fn,
+                              size_t stack_bytes = 0);
+
+}  // namespace internal
 
 // Adapts a spin-before-sleep FIFO worker pool to the `ynn_scheduler` interface
 // YNNPACK expects.
@@ -114,9 +126,10 @@ class YnnpackRunner : public NnpackRunner {
   using ThreadpoolPtr = std::unique_ptr<::ynn_threadpool, ThreadpoolDeleter>;
 
   static absl::StatusOr<YnnpackRunner> Create(
-      std::vector<TensorHandle> outputs) {
+      std::vector<TensorHandle> outputs,
+      const YnnpackGraphOptions& options = {}) {
     LRT_TENSOR_ASSIGN_OR_RETURN(std::unique_ptr<YnnpackGraph> graph,
-                                BuildYnnpackGraph(std::move(outputs)));
+                                BuildYnnpackGraph(std::move(outputs), options));
     return YnnpackRunner(std::move(graph));
   }
 
