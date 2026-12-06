@@ -231,6 +231,19 @@ jobs:
             fi
           done
 
+      # The OSS Exit Gate publishes nothing from a manifest that names a package
+      # it does not know, so one new package holds back every wheel and SDK
+      # sdist of the night. Remove this step once ai-edge-litert-sdk-apple-coreai
+      # and ai-edge-litert-sdk-apple-coreai-nightly are onboarded for publishing.
+      - name: Hold back SDK sdists not yet onboarded for publishing
+        shell: bash
+        run: |
+          shopt -s nullglob
+          for sdist in dist/ai_edge_litert_sdk_apple_coreai*.tar.gz; do
+            echo "::notice::${sdist} is not onboarded for publishing yet; not publishing it."
+            rm -f "${sdist}"
+          done
+
       - name: Authenticate to Google Cloud (OSS Exit Gate)
         uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2.1.13
         with:
