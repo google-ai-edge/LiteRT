@@ -29,6 +29,9 @@ limitations under the License.
 #include <pthread.h>
 #include <unistd.h>
 #endif
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -41,12 +44,8 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#if defined(_MSC_VER) && !defined(__clang__) && \
-    (defined(_M_X64) || defined(_M_IX86))
-#include <immintrin.h>
-#endif
-
 #include "ynnpack/include/ynnpack.h"  // from @XNNPACK
+#include "absl/base/config.h"  // from @com_google_absl  // IWYU pragma: keep
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/functional/function_ref.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
@@ -68,10 +67,14 @@ inline void CpuRelax() {
 #if defined(_MSC_VER) && !defined(__clang__) && \
     (defined(_M_X64) || defined(_M_IX86))
   _mm_pause();
-#elif defined(__x86_64__) || defined(__i386__)
+#elif (defined(__x86_64__) || defined(__i386__)) && \
+    ABSL_HAVE_BUILTIN(__builtin_ia32_pause)
   __builtin_ia32_pause();
-#elif defined(__aarch64__)
-  asm volatile("yield" ::: "memory");
+#elif defined(_MSC_VER) && (defined(_M_ARM64) || defined(_M_ARM))
+  __yield();
+#elif (defined(__aarch64__) || defined(__arm__)) && \
+    ABSL_HAVE_BUILTIN(__builtin_arm_yield)
+  __builtin_arm_yield();
 #else
   std::this_thread::yield();
 #endif
@@ -92,8 +95,9 @@ YnnpackScheduler::YnnpackScheduler(int num_background_threads,
 YnnpackScheduler::~YnnpackScheduler() {
   {
     absl::MutexLock lock(mutex_);
-    stop_.store(true, std::memory_order_release);
+    stop_ = true;
   }
+  stopping_.store(true, std::memory_order_release);
   cv_.SignalAll();
   for (std::thread& worker : workers_) {
     if (worker.joinable()) {
@@ -104,81 +108,90 @@ YnnpackScheduler::~YnnpackScheduler() {
 
 void YnnpackScheduler::WorkerLoop() {
   while (true) {
-    Task task;
-    bool got_task = false;
-    if (pending_tasks_.load(std::memory_order_acquire) > 0) {
-      absl::MutexLock lock(mutex_);
-      if (!queue_.empty()) {
-        task = queue_.front();
-        queue_.pop_front();
-        pending_tasks_.fetch_sub(1, std::memory_order_relaxed);
-        got_task = true;
-      }
-    }
-    if (got_task) {
-      task.fn(task.context);
-      continue;
-    }
-    if (stop_.load(std::memory_order_acquire)) {
-      return;
-    }
-    if (spin_duration_ > absl::ZeroDuration()) {
-      const absl::Time spin_start = absl::Now();
-      const absl::Time deadline = spin_start + spin_duration_;
-      while (pending_tasks_.load(std::memory_order_acquire) == 0 &&
-             !stop_.load(std::memory_order_acquire)) {
-        for (int i = 0; i < 64; ++i) {
-          if (pending_tasks_.load(std::memory_order_acquire) != 0 ||
-              stop_.load(std::memory_order_acquire)) {
+    Task task = {};
+    absl::Time spin_start = absl::InfinitePast();
+    absl::Time deadline = absl::InfinitePast();
+    bool has_deadline = false;
+
+    while (true) {
+      if (pending_tasks_.load(std::memory_order_acquire) == 0 &&
+          !stopping_.load(std::memory_order_relaxed) &&
+          spin_duration_ > absl::ZeroDuration()) {
+        if (!has_deadline) {
+          spin_start = absl::Now();
+          deadline = spin_start + spin_duration_;
+          has_deadline = true;
+        }
+        while (pending_tasks_.load(std::memory_order_acquire) == 0 &&
+               !stopping_.load(std::memory_order_relaxed)) {
+          for (int i = 0; i < 64; ++i) {
+            if (pending_tasks_.load(std::memory_order_acquire) != 0 ||
+                stopping_.load(std::memory_order_relaxed)) {
+              break;
+            }
+            CpuRelax();
+          }
+          // `absl::Now()` is not monotonic: also stop spinning if the clock
+          // steps backwards.
+          const absl::Time now = absl::Now();
+          if (now >= deadline || now < spin_start) {
             break;
           }
-          CpuRelax();
         }
-        // `absl::Now()` is not monotonic: also stop spinning if the clock
-        // steps backwards.
-        const absl::Time now = absl::Now();
-        if (now >= deadline || now < spin_start) {
+      }
+
+      {
+        absl::MutexLock lock(mutex_);
+        if (!queue_.empty()) {
+          task = queue_.front();
+          queue_.pop_front();
+          pending_tasks_.store(queue_.size(), std::memory_order_relaxed);
           break;
         }
-      }
-      if (pending_tasks_.load(std::memory_order_acquire) != 0) {
-        continue;
-      }
-      if (stop_.load(std::memory_order_acquire)) {
-        return;
-      }
-    }
-    {
-      absl::MutexLock lock(mutex_);
-      if (queue_.empty() && !stop_.load(std::memory_order_acquire)) {
-        sleeping_workers_.fetch_add(1, std::memory_order_acq_rel);
-        while (queue_.empty() && !stop_.load(std::memory_order_acquire)) {
-          cv_.Wait(&mutex_);
+        if (stop_) {
+          return;
         }
-        sleeping_workers_.fetch_sub(1, std::memory_order_acq_rel);
-      }
-      if (!queue_.empty()) {
+        // Preserve the idle spin deadline across failed dequeues so workers
+        // that lose a task race continue spinning before blocking on `cv_`.
+        if (spin_duration_ > absl::ZeroDuration()) {
+          if (!has_deadline) {
+            spin_start = absl::Now();
+            deadline = spin_start + spin_duration_;
+            has_deadline = true;
+            continue;
+          }
+          const absl::Time now = absl::Now();
+          if (now < deadline && now >= spin_start) {
+            continue;
+          }
+        }
+        while (queue_.empty() && !stop_) {
+          ++sleeping_workers_;
+          cv_.Wait(&mutex_);
+          --sleeping_workers_;
+        }
+        if (queue_.empty()) {
+          return;
+        }
         task = queue_.front();
         queue_.pop_front();
-        pending_tasks_.fetch_sub(1, std::memory_order_relaxed);
-        got_task = true;
+        pending_tasks_.store(queue_.size(), std::memory_order_relaxed);
+        break;
       }
     }
-    if (got_task) {
-      task.fn(task.context);
-    } else if (stop_.load(std::memory_order_acquire)) {
-      return;
-    }
+    task.fn(task.context);
   }
 }
 
-void YnnpackScheduler::Enqueue(void (*fn)(void*), void* context) {
+void YnnpackScheduler::Enqueue(void (*fn)(void* context), void* context) {
+  bool wake = false;
   {
     absl::MutexLock lock(mutex_);
     queue_.push_back(Task{.fn = fn, .context = context});
-    pending_tasks_.fetch_add(1, std::memory_order_release);
+    pending_tasks_.store(queue_.size(), std::memory_order_release);
+    wake = sleeping_workers_ > 0;
   }
-  if (sleeping_workers_.load(std::memory_order_acquire) > 0) {
+  if (wake) {
     cv_.Signal();
   }
 }
@@ -275,12 +288,12 @@ absl::Status RunWithStackSize(absl::FunctionRef<absl::Status()> fn,
 }  // namespace internal
 
 int YnnpackScheduler::NumThreads(void* self) {
-  return reinterpret_cast<YnnpackScheduler*>(self)->num_background_threads();
+  return static_cast<YnnpackScheduler*>(self)->num_background_threads();
 }
 
 void YnnpackScheduler::Schedule(void* self, void* context,
                                 void (*task)(void* context)) {
-  reinterpret_cast<YnnpackScheduler*>(self)->Enqueue(task, context);
+  static_cast<YnnpackScheduler*>(self)->Enqueue(task, context);
 }
 
 const ynn_scheduler* YnnpackScheduler::Vtable() {

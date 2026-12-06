@@ -21,8 +21,10 @@ limitations under the License.
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <thread>  // NOLINT(build/c++11)
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -32,6 +34,7 @@ limitations under the License.
 #include "absl/status/status_matchers.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/synchronization/blocking_counter.h"  // from @com_google_absl
+#include "absl/synchronization/notification.h"  // from @com_google_absl
 #include "absl/time/clock.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "tensor/arithmetic.h"
@@ -69,6 +72,80 @@ namespace {
 
 using ::absl_testing::StatusIs;
 using YnnTensor = Tensor<YnnpackMixinTag>;
+
+// Counts the tasks that ran, and whether any of them ran on the thread that
+// scheduled them.
+struct TaskCounter {
+  std::atomic<int> count{0};
+  std::atomic<bool> ran_on_caller{false};
+  std::thread::id caller = std::this_thread::get_id();
+
+  static void Run(void* context) {
+    auto* counter = static_cast<TaskCounter*>(context);
+    if (std::this_thread::get_id() == counter->caller) {
+      counter->ran_on_caller.store(true, std::memory_order_relaxed);
+    }
+    counter->count.fetch_add(1, std::memory_order_release);
+  }
+
+  // Returns false if `n` tasks didn't run within a generous timeout.
+  bool WaitFor(int n) const {
+    const absl::Time deadline = absl::Now() + absl::Seconds(30);
+    while (count.load(std::memory_order_acquire) < n) {
+      if (absl::Now() > deadline) return false;
+      absl::SleepFor(absl::Microseconds(100));
+    }
+    return true;
+  }
+};
+
+TEST(YnnpackSchedulerTest, RunsTasksOnBackgroundThreads) {
+  for (const absl::Duration spin_duration :
+       {absl::ZeroDuration(), YnnpackScheduler::kDefaultSpinDuration}) {
+    SCOPED_TRACE(spin_duration);
+    YnnpackScheduler scheduler(/*num_background_threads=*/3, spin_duration);
+    const ynn_scheduler* vtable = YnnpackScheduler::Vtable();
+    EXPECT_EQ(vtable->num_threads(&scheduler), 3);
+
+    TaskCounter counter;
+    constexpr int kTasks = 1000;
+    for (int i = 0; i < kTasks; ++i) {
+      vtable->schedule(&scheduler, &counter, TaskCounter::Run);
+    }
+    ASSERT_TRUE(counter.WaitFor(kTasks));
+    EXPECT_FALSE(counter.ran_on_caller.load(std::memory_order_relaxed));
+
+    // Threads that went to sleep after running out of tasks wake up for new
+    // ones.
+    absl::SleepFor(absl::Milliseconds(5));
+    vtable->schedule(&scheduler, &counter, TaskCounter::Run);
+    EXPECT_TRUE(counter.WaitFor(kTasks + 1));
+  }
+}
+
+TEST(YnnpackSchedulerTest, DestructorRunsPendingTasks) {
+  TaskCounter counter;
+  absl::Notification release;
+  constexpr int kTasks = 100;
+  {
+    YnnpackScheduler scheduler(/*num_background_threads=*/1);
+    const ynn_scheduler* vtable = YnnpackScheduler::Vtable();
+    // Keep the only thread busy so the other tasks stay queued.
+    vtable->schedule(&scheduler, &release, [](void* context) {
+      static_cast<absl::Notification*>(context)->WaitForNotification();
+    });
+    for (int i = 0; i < kTasks; ++i) {
+      vtable->schedule(&scheduler, &counter, TaskCounter::Run);
+    }
+    release.Notify();
+  }
+  EXPECT_EQ(counter.count.load(std::memory_order_relaxed), kTasks);
+}
+
+TEST(YnnpackSchedulerTest, HasNoThreadsWithoutBackgroundThreads) {
+  YnnpackScheduler scheduler(/*num_background_threads=*/0);
+  EXPECT_EQ(YnnpackScheduler::Vtable()->num_threads(&scheduler), 0);
+}
 
 TEST(YnnpackRunnerTest, RejectsConstantWithTooSmallBuffer) {
   YnnTensor x({.name = "x",

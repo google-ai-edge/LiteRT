@@ -60,15 +60,21 @@ absl::Status RunWithStackSize(absl::FunctionRef<absl::Status()> fn,
 //
 // YNNPACK doesn't own threads: it asks a scheduler to run tasks and joins the
 // work itself from the invoking thread. As a result the scheduler only needs to
-// provide `num_threads - 1` background threads. Workers briefly spin-poll
-// (`spin_duration`, 1 ms by default) before sleeping on a condition variable so
-// consecutive short parallel loops during token decoding avoid futex wakeups.
+// provide `num_threads - 1` background threads.
+//
+// YNNPACK schedules one task per idle thread whenever it starts a parallel
+// loop, and small inferences such as LLM decoding run many short loops. Waking
+// a sleeping thread can take longer than such a loop, so idle threads poll for
+// new tasks for `spin_duration` (1 ms by default) before they sleep.
 class YnnpackScheduler {
  public:
+  static constexpr absl::Duration kDefaultSpinDuration = absl::Milliseconds(1);
+
   explicit YnnpackScheduler(
       int num_background_threads,
-      absl::Duration spin_duration = absl::Milliseconds(1));
+      absl::Duration spin_duration = kDefaultSpinDuration);
 
+  // Runs the remaining queued tasks before joining the threads.
   ~YnnpackScheduler();
 
   YnnpackScheduler(const YnnpackScheduler&) = delete;
@@ -84,23 +90,26 @@ class YnnpackScheduler {
 
  private:
   struct Task {
-    void (*fn)(void*) = nullptr;
+    void (*fn)(void* context) = nullptr;
     void* context = nullptr;
   };
 
   void WorkerLoop();
-  void Enqueue(void (*fn)(void*), void* context);
+  void Enqueue(void (*fn)(void* context), void* context);
 
   static int NumThreads(void* self);
   static void Schedule(void* self, void* context, void (*task)(void* context));
 
-  absl::Duration spin_duration_;
+  const absl::Duration spin_duration_;
   absl::Mutex mutex_;
   absl::CondVar cv_;
   std::deque<Task> queue_ ABSL_GUARDED_BY(mutex_);
+  int sleeping_workers_ ABSL_GUARDED_BY(mutex_) = 0;
+  bool stop_ ABSL_GUARDED_BY(mutex_) = false;
+  // Mirrors `queue_.size()` and `stop_` so spinning threads can poll without
+  // taking `mutex_`.
   std::atomic<size_t> pending_tasks_{0};
-  std::atomic<int> sleeping_workers_{0};
-  std::atomic<bool> stop_{false};
+  std::atomic<bool> stopping_{false};
   std::vector<std::thread> workers_;
 };
 

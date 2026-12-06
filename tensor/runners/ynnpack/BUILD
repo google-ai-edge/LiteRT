@@ -34,6 +34,7 @@ cc_library(
         "//tensor/runners/common_nnpack:runner",
         "//tensor/utils:macros",
         "@XNNPACK//ynnpack",
+        "@com_google_absl//absl/base:config",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/functional:function_ref",
