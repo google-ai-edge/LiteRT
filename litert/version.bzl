@@ -50,7 +50,7 @@ LITERT_SDK_NVIDIA_FULL_VERSION = LITERT_EXPERIMENTAL_VERSION
 
 # The next version of LiteRT Converter version.
 # The minor version code should be bumped after every release.
-LITERT_CONVERTER_VERSION = "0.6.0"
+LITERT_CONVERTER_VERSION = "0.7.0"
 
 # Minimum Android API / SDK level supported by the LiteRT runtime, APIs, and native libraries.
 LITERT_ANDROID_NDK_MIN_SDK_VERSION = 24
