@@ -5,9 +5,9 @@ load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_cc//cc:objc_library.bzl", "objc_library")
+load("@rules_python//python:py_binary.bzl", "py_binary")
 load("//litert/build_common:litert_build_defs.bzl", "if_oss")
 load("//litert/build_common:special_rule.bzl", "gles_deps", "litert_gpu_accelerator_deps", "litert_metal_opts")
-load("//litert/python:pytype.bzl", "pytype_strict_binary")
 load("//ml_drift_delegate/delegate:webgpu_dawn_loader.bzl", "generate_webgpu_dawn_loader_inc")
 
 package(
@@ -938,10 +938,11 @@ objc_library(
     ],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "webgpu_dawn_loader_gen",
     srcs = ["webgpu_dawn_loader_gen.py"],
     tags = ["notap"],
+    # copybara:uncomment type_checking = True,
 )
 
 generate_webgpu_dawn_loader_inc(
