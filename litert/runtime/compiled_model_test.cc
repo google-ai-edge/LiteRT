@@ -1064,6 +1064,51 @@ TEST(CompiledModelTest, WithCpuOptions) {
   LiteRtDestroyEnvironment(env_ptr);
 }
 
+TEST(CompiledModelTest, WithLegacyXnnpackCpuOptionsIdentifierIsParsed) {
+  const std::string model_path = testing::GetTestFilePath(kModelFileName);
+  const std::string legacy_toml = "enable_ynnpack = true\n";
+  char* payload = new char[legacy_toml.size() + 1];
+  legacy_toml.copy(payload, legacy_toml.size());
+  payload[legacy_toml.size()] = '\0';
+  auto payload_deleter = [](void* data) { delete[] static_cast<char*>(data); };
+  auto env_or = LiteRtEnvironmentT::CreateWithOptions({});
+  LiteRtEnvironmentT* env_ptr = env_or ? env_or->release() : nullptr;
+  LiteRtModel model = nullptr;
+  const LiteRtStatus model_status =
+      env_ptr ? LiteRtCreateModelFromFile(env_ptr, model_path.c_str(), &model)
+              : kLiteRtStatusErrorInvalidArgument;
+  LiteRtOptions jit_options = nullptr;
+  const LiteRtStatus options_status = LiteRtCreateOptions(&jit_options);
+  const LiteRtStatus accel_status =
+      jit_options ? LiteRtSetOptionsHardwareAccelerators(
+                        jit_options, kLiteRtHwAcceleratorCpu)
+                  : kLiteRtStatusErrorInvalidArgument;
+  LiteRtOpaqueOptions opaque_cpu_options = nullptr;
+  const LiteRtStatus opaque_status = LiteRtCreateOpaqueOptions(
+      "xnnpack", payload, payload_deleter, &opaque_cpu_options);
+  const LiteRtStatus add_status =
+      (jit_options && opaque_cpu_options)
+          ? LiteRtAddOpaqueOptions(jit_options, opaque_cpu_options)
+          : kLiteRtStatusErrorInvalidArgument;
+
+  auto compiled_model_or =
+      (env_ptr && model && jit_options)
+          ? LiteRtCompiledModelT::Create(env_ptr, model, jit_options)
+          : Unexpected(kLiteRtStatusErrorInvalidArgument);
+  LiteRtDestroyOptions(jit_options);
+  LiteRtDestroyModel(model);
+  LiteRtDestroyEnvironment(env_ptr);
+
+  EXPECT_TRUE(env_or.HasValue());
+  EXPECT_EQ(model_status, kLiteRtStatusOk);
+  EXPECT_EQ(options_status, kLiteRtStatusOk);
+  EXPECT_EQ(accel_status, kLiteRtStatusOk);
+  EXPECT_EQ(opaque_status, kLiteRtStatusOk);
+  EXPECT_EQ(add_status, kLiteRtStatusOk);
+  EXPECT_FALSE(compiled_model_or.HasValue());
+  EXPECT_EQ(compiled_model_or.Error().Status(), kLiteRtStatusErrorUnsupported);
+}
+
 TEST(CompiledModelTest, ErrorReporterBufferMode) {
   // Environment setup.
   LITERT_ASSERT_OK_AND_ASSIGN(LiteRtEnvironmentT::Ptr env,
