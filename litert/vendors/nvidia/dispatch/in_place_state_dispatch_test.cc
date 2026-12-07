@@ -22,9 +22,11 @@
 // dispatch's when that memory is another input's.
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <initializer_list>
 #include <optional>
@@ -51,6 +53,7 @@
 #include "litert/vendors/nvidia/compiler/tensorrt_graph_builder.h"
 #include "litert/vendors/nvidia/trtllm/gated_delta.h"
 #include "litert/vendors/nvidia/trtllm/gated_delta_reference.h"
+#include "litert/vendors/nvidia/trtllm/qsa_reference.h"
 
 namespace litert::nvidia {
 namespace {
@@ -201,15 +204,24 @@ class InPlaceStateDispatchTest : public ::testing::Test {
     }
   }
 
-  // A registered FLOAT32 buffer of the bytes LiteRT packs the type into.
-  TestBuffer* AddBuffer(std::initializer_list<int32_t> dims) {
+  // A registered buffer of `element_type` and `dims`, optionally carrying
+  // transposed value-cache strides for logical [1, H, D, S] -> physical
+  // [1, H, S, D].
+  TestBuffer* AddTypedBuffer(LiteRtElementType element_type,
+                             std::initializer_list<int32_t> dims,
+                             bool transposed_strides = false) {
     TestBuffer buffer;
-    buffer.type.element_type = kLiteRtElementTypeFloat32;
+    buffer.type.element_type = element_type;
     buffer.type.layout.rank = dims.size();
     std::copy(dims.begin(), dims.end(), buffer.type.layout.dimensions);
     const auto bytes = litert::internal::GetNumPackedBytes(buffer.type);
     EXPECT_TRUE(bytes.HasValue());
     buffer.bytes = bytes ? *bytes : 0;
+    if (transposed_strides) {
+      EXPECT_TRUE(GetTransposedValueCacheStrides(buffer.type.layout,
+                                                 buffer.type.layout.strides));
+      buffer.type.layout.has_strides = true;
+    }
     EXPECT_EQ(cudaMalloc(&buffer.device_ptr, buffer.bytes), cudaSuccess);
     buffers_.push_back(buffer);
     TestBuffer* added = &buffers_.back();
@@ -219,19 +231,34 @@ class InPlaceStateDispatchTest : public ::testing::Test {
     return added;
   }
 
-  void Upload(TestBuffer* buffer, const std::vector<float>& host) {
-    ASSERT_EQ(host.size() * sizeof(float), buffer->bytes);
+  // A registered FLOAT32 buffer of the bytes LiteRT packs the type into.
+  TestBuffer* AddBuffer(std::initializer_list<int32_t> dims) {
+    return AddTypedBuffer(kLiteRtElementTypeFloat32, dims);
+  }
+
+  template <typename T>
+  void UploadTyped(TestBuffer* buffer, const std::vector<T>& host) {
+    ASSERT_EQ(host.size() * sizeof(T), buffer->bytes);
     ASSERT_EQ(cudaMemcpy(buffer->device_ptr, host.data(), buffer->bytes,
                          cudaMemcpyHostToDevice),
               cudaSuccess);
   }
 
-  std::vector<float> Download(TestBuffer* buffer) {
-    std::vector<float> host(buffer->bytes / sizeof(float));
+  template <typename T>
+  std::vector<T> DownloadTyped(TestBuffer* buffer) {
+    std::vector<T> host(buffer->bytes / sizeof(T));
     EXPECT_EQ(cudaMemcpy(host.data(), buffer->device_ptr, buffer->bytes,
                          cudaMemcpyDeviceToHost),
               cudaSuccess);
     return host;
+  }
+
+  void Upload(TestBuffer* buffer, const std::vector<float>& host) {
+    UploadTyped(buffer, host);
+  }
+
+  std::vector<float> Download(TestBuffer* buffer) {
+    return DownloadTyped<float>(buffer);
   }
 
   LiteRtRuntimeContext runtime_ = RuntimeContext();
@@ -340,6 +367,278 @@ TEST_F(InPlaceStateDispatchTest, AMarkedStateStaysInItsInputsBuffer) {
     EXPECT_EQ(Count(log, "shares an input's memory"),
               binding == Binding::kOtherInput ? 1 : 0);
   }
+}
+
+// An INT8 sparse-attention value cache carries both the transposed-layout
+// suffix and the in-place mark on its output: dispatch advertises transposed
+// strides on both input and output, rejects dense buffers, and updates the
+// shared strided buffer in place without staging a copy.
+TEST_F(InPlaceStateDispatchTest,
+       TransposedInt8ValueCacheStaysInPlaceWithStrides) {
+  constexpr int kQueryHeads = 8;
+  constexpr int kKvHeads = 2;
+  constexpr int kDepth = 128;
+  constexpr int kCacheLen = 64;
+  constexpr int kTopk = 4;
+  constexpr float kScale = 0.08838834764f;
+  constexpr float kKeyScale = 0.0109f;
+  constexpr float kValueScale = 0.0173f;
+
+  quant_test::Graph graph;
+  const auto f32 = kLiteRtElementTypeFloat32;
+  const auto i32 = kLiteRtElementTypeInt32;
+  const auto i8 = kLiteRtElementTypeInt8;
+  auto& q = graph.Input("q", f32, {1, kQueryHeads, 1, kDepth});
+  auto& k = graph.Input("k", f32, {1, kKvHeads, 1, kDepth});
+  auto& v = graph.Input("v", f32, {1, kKvHeads, 1, kDepth});
+  auto& params = graph.Input("param_tensor", i32, {1, 1, 1, 7});
+  auto& k_cache = graph.Input("kv_cache_k_0", i8,
+                              {1, kKvHeads, kCacheLen, kDepth}, kKeyScale);
+  auto& v_cache = graph.Input("kv_cache_v_0", i8,
+                              {1, kKvHeads, kDepth, kCacheLen}, kValueScale);
+  auto& k_start = graph.Input("k_start", i32, {4});
+  auto& v_start = graph.Input("v_start", i32, {4});
+  auto& topk = graph.Input("topk", i32, {1, 1, kTopk});
+  auto& mask =
+      graph.Input("mask", kLiteRtElementTypeBool, {1, 1, 1, kCacheLen});
+
+  auto& k_out = graph.Tensor("kv_cache_k_0_out", i8,
+                             {1, kKvHeads, kCacheLen, kDepth}, kKeyScale);
+  auto& v_out = graph.Tensor("kv_cache_v_0_out", i8,
+                             {1, kKvHeads, kDepth, kCacheLen}, kValueScale);
+  graph.Composite("odml.cache_update",
+                  [](flexbuffers::Builder* attributes) {
+                    attributes->Int("cache_size", kCacheLen);
+                    attributes->Int("head_size", kDepth);
+                    attributes->Int("kv_cache_batch_size", kKvHeads);
+                  },
+                  {&k, &v, &params, &k_cache, &v_cache, &k_start, &v_start},
+                  {&k_out, &v_out});
+  auto& attention = graph.Tensor("attention", f32, {1, 1, kQueryHeads, kDepth});
+  graph.Composite("odml.sparse_sdpa_transposed",
+                  [](flexbuffers::Builder* attributes) {
+                    attributes->Int("block_topk", kTopk);
+                    attributes->Int("compress_ratio", 4);
+                    attributes->Int("k_ts_idx", 2);
+                    attributes->Float("scale", kScale);
+                    attributes->Int("v_ts_idx", 3);
+                  },
+                  {&q, &k_out, &v_out, &topk, &mask}, {&attention});
+  graph.Output(k_out);
+  graph.Output(v_out);
+  graph.Output(attention);
+
+  auto built = BuildTensorRtEngine(
+      litert::compiler::Subgraph(LrtGetCompilerContext(), &graph.Get()));
+  ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+  ASSERT_EQ(built->input_names.size(), 10u);
+  ASSERT_EQ(built->output_names.size(), 3u);
+  EXPECT_TRUE(IsTransposedValueCacheTensor(built->input_names[5]))
+      << built->input_names[5];
+  EXPECT_TRUE(IsTransposedValueCacheTensor(built->output_names[1]))
+      << built->output_names[1];
+  EXPECT_EQ(InPlaceStateInput(built->output_names[0]), 4)
+      << built->output_names[0];
+  EXPECT_EQ(InPlaceStateInput(built->output_names[1]), 5)
+      << built->output_names[1];
+
+  auto bytecode =
+      PackTensorRtBytecode("qsa_int8", built->input_names, built->output_names,
+                           built->engine.data(), built->engine.size());
+  ASSERT_TRUE(bytecode.HasValue()) << bytecode.Error().Message();
+  LiteRtMemBuffer bytecode_buffer{};
+  bytecode_buffer.fd = -1;
+  bytecode_buffer.base_addr = bytecode->data();
+  bytecode_buffer.size = bytecode->size();
+
+  StderrCapture capture;
+  LiteRtDispatchInvocationContext context = nullptr;
+  ASSERT_EQ(interface_->invocation_context_create(
+                &runtime_, device_, kLiteRtDispatchExecutableTypeMlModel,
+                &bytecode_buffer, "qsa_int8", 10, 3, &context),
+            kLiteRtStatusOk);
+
+  LiteRtRankedTensorType v_type{};
+  v_type.element_type = i8;
+  v_type.layout.rank = 4;
+  v_type.layout.dimensions[0] = 1;
+  v_type.layout.dimensions[1] = kKvHeads;
+  v_type.layout.dimensions[2] = kDepth;
+  v_type.layout.dimensions[3] = kCacheLen;
+  uint32_t expected_strides[4];
+  ASSERT_TRUE(GetTransposedValueCacheStrides(v_type.layout, expected_strides));
+
+  LiteRtTensorBufferRequirements in_req = nullptr;
+  LiteRtTensorBufferRequirements out_req = nullptr;
+  ASSERT_EQ(interface_->get_input_requirements(context, 5, &v_type, &in_req),
+            kLiteRtStatusOk);
+  ASSERT_EQ(interface_->get_output_requirements(context, 1, &v_type, &out_req),
+            kLiteRtStatusOk);
+  for (LiteRtTensorBufferRequirements req : {in_req, out_req}) {
+    int num_strides = 0;
+    const uint32_t* strides = nullptr;
+    ASSERT_EQ(
+        LiteRtGetTensorBufferRequirementsStrides(req, &num_strides, &strides),
+        kLiteRtStatusOk);
+    ASSERT_EQ(num_strides, 4);
+    for (int d = 0; d < 4; ++d) {
+      EXPECT_EQ(strides[d], expected_strides[d]) << "dim " << d;
+    }
+    LiteRtDestroyTensorBufferRequirements(req);
+  }
+
+  TestBuffer* q_buf = AddBuffer({1, kQueryHeads, 1, kDepth});
+  TestBuffer* k_buf = AddBuffer({1, kKvHeads, 1, kDepth});
+  TestBuffer* v_buf = AddBuffer({1, kKvHeads, 1, kDepth});
+  TestBuffer* params_buf = AddTypedBuffer(i32, {1, 1, 1, 7});
+  TestBuffer* k_cache_buf =
+      AddTypedBuffer(i8, {1, kKvHeads, kCacheLen, kDepth});
+  TestBuffer* v_dense_buf =
+      AddTypedBuffer(i8, {1, kKvHeads, kDepth, kCacheLen});
+  TestBuffer* v_rows_buf = AddTypedBuffer(i8, {1, kKvHeads, kDepth, kCacheLen},
+                                          /*transposed_strides=*/true);
+  TestBuffer* k_start_buf = AddTypedBuffer(i32, {4});
+  TestBuffer* v_start_buf = AddTypedBuffer(i32, {4});
+  TestBuffer* topk_buf = AddTypedBuffer(i32, {1, 1, kTopk});
+  TestBuffer* mask_buf =
+      AddTypedBuffer(kLiteRtElementTypeBool, {1, 1, 1, kCacheLen});
+  TestBuffer* attn_buf = AddBuffer({1, 1, kQueryHeads, kDepth});
+
+  // Dense (unstrided) buffers must be rejected for the transposed value cache.
+  EXPECT_NE(interface_->attach_input(context, 5, v_dense_buf->handle),
+            kLiteRtStatusOk);
+  EXPECT_NE(interface_->attach_output(context, 1, v_dense_buf->handle),
+            kLiteRtStatusOk);
+
+  ASSERT_EQ(interface_->attach_input(context, 0, q_buf->handle),
+            kLiteRtStatusOk);
+  ASSERT_EQ(interface_->attach_input(context, 1, k_buf->handle),
+            kLiteRtStatusOk);
+  ASSERT_EQ(interface_->attach_input(context, 2, v_buf->handle),
+            kLiteRtStatusOk);
+  ASSERT_EQ(interface_->attach_input(context, 3, params_buf->handle),
+            kLiteRtStatusOk);
+  ASSERT_EQ(interface_->attach_input(context, 4, k_cache_buf->handle),
+            kLiteRtStatusOk);
+  ASSERT_EQ(interface_->attach_input(context, 5, v_rows_buf->handle),
+            kLiteRtStatusOk);
+  ASSERT_EQ(interface_->attach_input(context, 6, k_start_buf->handle),
+            kLiteRtStatusOk);
+  ASSERT_EQ(interface_->attach_input(context, 7, v_start_buf->handle),
+            kLiteRtStatusOk);
+  ASSERT_EQ(interface_->attach_input(context, 8, topk_buf->handle),
+            kLiteRtStatusOk);
+  ASSERT_EQ(interface_->attach_input(context, 9, mask_buf->handle),
+            kLiteRtStatusOk);
+  ASSERT_EQ(interface_->attach_output(context, 0, k_cache_buf->handle),
+            kLiteRtStatusOk);
+  ASSERT_EQ(interface_->attach_output(context, 1, v_rows_buf->handle),
+            kLiteRtStatusOk);
+  ASSERT_EQ(interface_->attach_output(context, 2, attn_buf->handle),
+            kLiteRtStatusOk);
+
+  uint32_t rng = 77;
+  const auto next_float = [&]() {
+    rng = rng * 1664525u + 1013904223u;
+    return static_cast<float>(rng >> 8) / 8388608.0f - 1.0f;
+  };
+  std::vector<int8_t> k_state(static_cast<size_t>(kKvHeads) * kCacheLen *
+                              kDepth);
+  std::vector<int8_t> v_state(k_state.size());
+  for (auto& b : k_state)
+    b = static_cast<int8_t>(std::floor(next_float() * 127));
+  for (auto& b : v_state)
+    b = static_cast<int8_t>(std::floor(next_float() * 127));
+  UploadTyped(k_cache_buf, k_state);
+  UploadTyped(v_rows_buf, v_state);
+
+  const std::vector<int32_t> topk_host = {0, 1, 2, 3};
+  UploadTyped(topk_buf, topk_host);
+  for (int start : {5, 6}) {
+    SCOPED_TRACE(::testing::Message() << "start=" << start);
+    std::vector<float> q_host(static_cast<size_t>(kQueryHeads) * kDepth);
+    std::vector<float> k_host(static_cast<size_t>(kKvHeads) * kDepth);
+    std::vector<float> v_host(static_cast<size_t>(kKvHeads) * kDepth);
+    for (auto& x : q_host) x = next_float();
+    for (auto& x : k_host) x = next_float();
+    for (auto& x : v_host) x = next_float();
+    std::vector<uint8_t> mask_host(kCacheLen, 0);
+    for (int c = 0; c <= start; ++c) mask_host[c] = 1;
+
+    Upload(q_buf, q_host);
+    Upload(k_buf, k_host);
+    Upload(v_buf, v_host);
+    UploadTyped(params_buf,
+                std::vector<int32_t>{start, start + 1, 0, 0, 0, 0, 0});
+    UploadTyped(k_start_buf, std::vector<int32_t>{0, 0, start, 0});
+    UploadTyped(v_start_buf, std::vector<int32_t>{0, 0, 0, start});
+    UploadTyped(mask_buf, mask_host);
+    ASSERT_EQ(interface_->invoke(context), kLiteRtStatusOk);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const std::vector<int8_t> k_got = DownloadTyped<int8_t>(k_cache_buf);
+    const std::vector<int8_t> v_got = DownloadTyped<int8_t>(v_rows_buf);
+    std::vector<int8_t> k_rest = k_got;
+    std::vector<int8_t> v_rest = v_got;
+    for (int h = 0; h < kKvHeads; ++h) {
+      for (int d = 0; d < kDepth; ++d) {
+        const size_t row =
+            (static_cast<size_t>(h) * kCacheLen + start) * kDepth + d;
+        const size_t src = static_cast<size_t>(h) * kDepth + d;
+        const float k_bf16 = qsa_reference::Bf16BitsToFloat(
+            qsa_reference::FloatToBf16Bits(k_host[src]));
+        const float v_bf16 = qsa_reference::Bf16BitsToFloat(
+            qsa_reference::FloatToBf16Bits(v_host[src]));
+        EXPECT_NEAR(k_got[row],
+                    std::min(127.0f, std::max(-128.0f, k_bf16 / kKeyScale)),
+                    1.0f);
+        EXPECT_NEAR(v_got[row],
+                    std::min(127.0f, std::max(-128.0f, v_bf16 / kValueScale)),
+                    1.0f);
+        k_rest[row] = k_state[row];
+        v_rest[row] = v_state[row];
+      }
+    }
+    EXPECT_EQ(k_rest, k_state);
+    EXPECT_EQ(v_rest, v_state);
+    k_state = k_got;
+    v_state = v_got;
+
+    std::vector<float> q_bf16(q_host.size());
+    for (size_t i = 0; i < q_host.size(); ++i) {
+      q_bf16[i] = qsa_reference::Bf16BitsToFloat(
+          qsa_reference::FloatToBf16Bits(q_host[i]));
+    }
+    std::vector<float> k_reals(k_state.size()), v_reals(v_state.size());
+    for (size_t i = 0; i < k_state.size(); ++i) {
+      k_reals[i] = static_cast<float>(k_state[i]) * kKeyScale;
+      v_reals[i] = static_cast<float>(v_state[i]) * kValueScale;
+    }
+    qsa_reference::AttentionShape shape;
+    shape.rows = 1;
+    shape.q_heads = kQueryHeads;
+    shape.kv_heads = kKvHeads;
+    shape.head_dim = kDepth;
+    shape.cache_len = kCacheLen;
+    shape.block_topk = kTopk;
+    shape.scale = kScale;
+    shape.value_columns = false;
+    const std::vector<float> want = qsa_reference::SparseAttention(
+        shape, q_bf16, k_reals, v_reals, topk_host,
+        [&](int, int token) { return mask_host[token] != 0; });
+    const std::vector<float> got = Download(attn_buf);
+    ASSERT_EQ(got.size(), want.size());
+    for (size_t i = 0; i < got.size(); ++i) {
+      EXPECT_NEAR(got[i], want[i], 1e-2f * (1.0f + std::fabs(want[i])))
+          << "attention " << i;
+    }
+  }
+  EXPECT_EQ(interface_->invocation_context_destroy(context), kLiteRtStatusOk);
+
+  const std::string log = capture.Take();
+  EXPECT_EQ(Count(log, "is updated in place of input 4"), 1);
+  EXPECT_EQ(Count(log, "is updated in place of input 5"), 1);
+  EXPECT_EQ(Count(log, "shares an input's memory"), 0);
 }
 
 }  // namespace

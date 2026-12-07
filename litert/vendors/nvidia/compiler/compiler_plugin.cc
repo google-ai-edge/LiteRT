@@ -88,7 +88,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 34;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 35;
 
 enum class PartitionPolicy {
   kDefault,
@@ -726,6 +726,9 @@ std::string BuildCompilerSdkVersion() {
       "LITERT_NVIDIA_TENSORRT_FUSE_PLE",
       // =0: the combine's injection projection as a GEMV of its own.
       "LITERT_NVIDIA_TENSORRT_FUSE_HYPER_CONNECTION_COMBINE",
+      // =0: keep INT8 sparse-attention value caches as [B, H, D, S] columns
+      // instead of [B, H, S, D] rows.
+      "LITERT_NVIDIA_TENSORRT_INT8_VALUE_CACHE_ROWS",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {

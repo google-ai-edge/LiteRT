@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
@@ -6546,4 +6547,209 @@ TEST(TensorRtGraphBuilderTest, MoeLayerBlockWithSiluExperts) {
     differing += std::fabs(silu[i] - gelu[i]);
   }
   EXPECT_GT(differing, 1e-3);
+}
+
+TEST(TensorRtGraphBuilderTest,
+     TransposedInt8ValueCachesRequireExclusiveSparseAttentionReaders) {
+  constexpr int kQueryHeads = 8;
+  constexpr int kKvHeads = 2;
+  constexpr int kDepth = 128;
+  constexpr int kCacheLen = 64;
+  constexpr int kTopk = 4;
+  constexpr float kKeyScale = 0.01f;
+  constexpr float kValueScale = 0.02f;
+
+  struct Case {
+    const char* name;
+    bool include_sparse_reader = true;
+    bool extra_output_reader = false;
+    bool extra_input_reader = false;
+    const char* env_name = nullptr;
+    const char* env_value = nullptr;
+    bool expect_transposed = false;
+    bool expect_in_place = true;
+  };
+  const std::vector<Case> cases = {
+      {"default_rows", true, false, false, nullptr, nullptr, true, true},
+      {"switch_off", true, false, false,
+       "LITERT_NVIDIA_TENSORRT_INT8_VALUE_CACHE_ROWS", "0", false, true},
+      {"native_layout", true, false, false,
+       "LITERT_NVIDIA_TENSORRT_VALUE_CACHE_LAYOUT", "native", false, true},
+      {"cache_write_off", true, false, false,
+       "LITERT_NVIDIA_TENSORRT_INT8_CACHE_WRITE", "0", false, false},
+      {"extra_output_reader", true, true, false, nullptr, nullptr, false, true},
+      {"extra_input_reader", true, false, true, nullptr, nullptr, false, false},
+      {"no_sparse_reader", false, false, false, nullptr, nullptr, false, true},
+  };
+
+  for (const Case& test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    LiteRtModelT model;
+    auto& graph = model.EmplaceSubgraph();
+    const auto add_tensor = [&](const char* name, LiteRtElementType type,
+                                std::vector<int32_t> dims,
+                                float scale = 0.0f) -> LiteRtTensorT& {
+      auto& t = graph.EmplaceTensor();
+      t.SetName(name);
+      t.SetType(MakeRankedTensorType(type, std::move(dims)));
+      if (scale != 0.0f) {
+        t.SetQarams(MakePerTensorQuantization(scale, 0));
+      }
+      return t;
+    };
+    const auto add_input = [&](const char* name, LiteRtElementType type,
+                               std::vector<int32_t> dims,
+                               float scale = 0.0f) -> LiteRtTensorT& {
+      auto& t = add_tensor(name, type, std::move(dims), scale);
+      graph.Inputs().push_back(&t);
+      return t;
+    };
+    const auto add_composite =
+        [&](const char* name,
+            const std::function<void(flexbuffers::Builder*)>& attrs,
+            std::vector<LiteRtTensorT*> inputs,
+            std::vector<LiteRtTensorT*> outputs) {
+          auto& op = graph.EmplaceOp();
+          op.SetOpCode(kLiteRtOpCodeShloComposite);
+          flexbuffers::Builder fb;
+          const auto map = fb.StartMap();
+          attrs(&fb);
+          fb.EndMap(map);
+          fb.Finish();
+          tflite::StableHLOCompositeOptionsT comp;
+          comp.name = name;
+          comp.composite_attributes = fb.GetBuffer();
+          tflite::BuiltinOptions2Union options;
+          options.Set(std::move(comp));
+          litert::internal::SetTflOptions2(op, std::move(options));
+          for (auto* in : inputs) litert::internal::AttachInput(in, op);
+          for (auto* out : outputs) litert::internal::AttachOutput(out, op);
+        };
+
+    const auto f32 = kLiteRtElementTypeFloat32;
+    const auto i32 = kLiteRtElementTypeInt32;
+    const auto i8 = kLiteRtElementTypeInt8;
+    // Inputs: 0:q 1:k 2:v 3:params 4:k_cache 5:v_cache 6:k_start 7:v_start
+    //         [8:topk 9:mask when sparse reader present]
+    auto& q = add_input("q", f32, {1, kQueryHeads, 1, kDepth});
+    auto& k = add_input("k", f32, {1, kKvHeads, 1, kDepth});
+    auto& v = add_input("v", f32, {1, kKvHeads, 1, kDepth});
+    auto& params = add_input("param_tensor", i32, {1, 1, 1, 7});
+    auto& k_cache = add_input("kv_cache_k_0", i8,
+                              {1, kKvHeads, kCacheLen, kDepth}, kKeyScale);
+    auto& v_cache = add_input("kv_cache_v_0", i8,
+                              {1, kKvHeads, kDepth, kCacheLen}, kValueScale);
+    auto& k_start = add_input("k_start", i32, {4});
+    auto& v_start = add_input("v_start", i32, {4});
+
+    auto& k_out = add_tensor("kv_cache_k_0_out", i8,
+                             {1, kKvHeads, kCacheLen, kDepth}, kKeyScale);
+    auto& v_out = add_tensor("kv_cache_v_0_out", i8,
+                             {1, kKvHeads, kDepth, kCacheLen}, kValueScale);
+    add_composite("odml.cache_update",
+                  [&](flexbuffers::Builder* attributes) {
+                    attributes->Int("cache_size", kCacheLen);
+                    attributes->Int("head_size", kDepth);
+                    attributes->Int("kv_cache_batch_size", kKvHeads);
+                  },
+                  {&k, &v, &params, &k_cache, &v_cache, &k_start, &v_start},
+                  {&k_out, &v_out});
+    graph.Outputs().push_back(&k_out);
+    graph.Outputs().push_back(&v_out);
+
+    if (test_case.include_sparse_reader) {
+      auto& topk = add_input("topk", i32, {1, 1, kTopk});
+      auto& mask =
+          add_input("mask", kLiteRtElementTypeBool, {1, 1, 1, kCacheLen});
+      auto& attention =
+          add_tensor("attention", f32, {1, 1, kQueryHeads, kDepth});
+      add_composite("odml.sparse_sdpa_transposed",
+                    [&](flexbuffers::Builder* attributes) {
+                      attributes->Int("block_topk", kTopk);
+                      attributes->Int("compress_ratio", 4);
+                      attributes->Int("k_ts_idx", 2);
+                      attributes->Float("scale", 0.08838834764f);
+                      attributes->Int("v_ts_idx", 3);
+                    },
+                    {&q, &k_out, &v_out, &topk, &mask}, {&attention});
+      graph.Outputs().push_back(&attention);
+    } else {
+      // Keep q live when there is no sparse reader.
+      auto& q_abs = add_tensor("q_abs", f32, {1, kQueryHeads, 1, kDepth});
+      auto& op = graph.EmplaceOp();
+      op.SetOpCode(kLiteRtOpCodeTflAbs);
+      litert::internal::AttachInput(&q, op);
+      litert::internal::AttachOutput(&q_abs, op);
+      graph.Outputs().push_back(&q_abs);
+    }
+    if (test_case.extra_output_reader) {
+      auto& extra =
+          add_tensor("v_out_abs", f32, {1, kKvHeads, kDepth, kCacheLen});
+      auto& op = graph.EmplaceOp();
+      op.SetOpCode(kLiteRtOpCodeTflAbs);
+      litert::internal::AttachInput(&v_out, op);
+      litert::internal::AttachOutput(&extra, op);
+      graph.Outputs().push_back(&extra);
+    }
+    if (test_case.extra_input_reader) {
+      auto& extra =
+          add_tensor("v_in_abs", f32, {1, kKvHeads, kDepth, kCacheLen});
+      auto& op = graph.EmplaceOp();
+      op.SetOpCode(kLiteRtOpCodeTflAbs);
+      litert::internal::AttachInput(&v_cache, op);
+      litert::internal::AttachOutput(&extra, op);
+      graph.Outputs().push_back(&extra);
+    }
+
+    const char* previous = test_case.env_name == nullptr
+                               ? nullptr
+                               : std::getenv(test_case.env_name);
+    const bool had_previous = previous != nullptr;
+    const std::string saved = had_previous ? previous : "";
+    if (test_case.env_name != nullptr) {
+      setenv(test_case.env_name, test_case.env_value, 1);
+    }
+    auto built = litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(), &graph));
+    if (test_case.env_name != nullptr) {
+      if (had_previous) {
+        setenv(test_case.env_name, saved.c_str(), 1);
+      } else {
+        unsetenv(test_case.env_name);
+      }
+    }
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    EXPECT_EQ(
+        litert::nvidia::IsTransposedValueCacheTensor(built->input_names[5]),
+        test_case.expect_transposed)
+        << built->input_names[5];
+    EXPECT_EQ(
+        litert::nvidia::IsTransposedValueCacheTensor(built->output_names[1]),
+        test_case.expect_transposed)
+        << built->output_names[1];
+    EXPECT_EQ(litert::nvidia::InPlaceStateInput(built->output_names[1]),
+              test_case.expect_in_place ? 5 : -1)
+        << built->output_names[1];
+
+    litert::nvidia::TensorRtLogger logger;
+    std::unique_ptr<nvinfer1::IRuntime> runtime(
+        nvinfer1::createInferRuntime(logger));
+    ASSERT_NE(runtime, nullptr);
+    std::unique_ptr<nvinfer1::ICudaEngine> engine(
+        runtime->deserializeCudaEngine(built->engine.data(),
+                                       built->engine.size()));
+    ASSERT_NE(engine, nullptr);
+    const nvinfer1::Dims v_in_dims =
+        engine->getTensorShape(built->input_names[5].c_str());
+    ASSERT_EQ(v_in_dims.nbDims, 4);
+    EXPECT_EQ(v_in_dims.d[2], test_case.expect_transposed ? kCacheLen : kDepth);
+    EXPECT_EQ(v_in_dims.d[3], test_case.expect_transposed ? kDepth : kCacheLen);
+    const nvinfer1::Dims v_out_dims =
+        engine->getTensorShape(built->output_names[1].c_str());
+    ASSERT_EQ(v_out_dims.nbDims, 4);
+    EXPECT_EQ(v_out_dims.d[2],
+              test_case.expect_transposed ? kCacheLen : kDepth);
+    EXPECT_EQ(v_out_dims.d[3],
+              test_case.expect_transposed ? kDepth : kCacheLen);
+  }
 }

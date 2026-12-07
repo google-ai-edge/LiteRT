@@ -379,6 +379,17 @@ bool TransposedValueCacheEnabled() {
          std::strcmp(value, "native") != 0;
 }
 
+// INT8 value caches written by the cache write plugin and read only by sparse
+// attention are held as [B, H, S, D] inside the engines instead of the model's
+// [B, H, D, S] columns, so every selected token's row is one contiguous read.
+// Set to 0 (or LITERT_NVIDIA_TENSORRT_VALUE_CACHE_LAYOUT=native) to keep
+// columns.
+bool Int8ValueCacheRowsEnabled() {
+  return TransposedValueCacheEnabled() &&
+         EnvEnabled("LITERT_NVIDIA_TENSORRT_INT8_VALUE_CACHE_ROWS",
+                    /*default_value=*/true);
+}
+
 bool LogUnsupportedOpDetails() {
   const char* value = std::getenv("LITERT_NVIDIA_TENSORRT_LOG_UNSUPPORTED_OPS");
   return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
@@ -4905,6 +4916,7 @@ class TensorRtGraphBuilder {
     }
 
     LITERT_RETURN_IF_ERROR(FindInPlaceCacheUpdates(subgraph));
+    LITERT_RETURN_IF_ERROR(FindTransposedInt8ValueCaches(subgraph));
     LITERT_RETURN_IF_ERROR(FindDecodeAttentionBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindWindowedCacheReads(subgraph));
     LITERT_RETURN_IF_ERROR(FindInt8CacheAttentionBlocks(subgraph));
@@ -5776,8 +5788,9 @@ class TensorRtGraphBuilder {
       std::string name = TensorName("output", output, i);
       if (transposed_caches_.count(output.Get()) != 0) {
         name += kTransposedValueCacheSuffix;
-      } else if (const int state = InPlaceStateInputOf(subgraph, output, out);
-                 state >= 0) {
+      }
+      if (const int state = InPlaceStateInputOf(subgraph, output, out);
+          state >= 0) {
         name = InPlaceStateOutputName(name, state);
       }
       out->setName(KeepName(name));
@@ -8439,6 +8452,26 @@ class TensorRtGraphBuilder {
     return true;
   }
 
+  // True when `tensor` has at least one reader and every reader is a supported
+  // INT8 odml.sparse_sdpa_transposed composite reading it as its value cache.
+  static bool OnlyInt8SparseSdpaValueReaders(const Tensor& tensor) {
+    if (tensor.Uses().empty()) {
+      return false;
+    }
+    for (const auto& use : tensor.Uses()) {
+      if (use.user.Code() != kLiteRtOpCodeShloComposite ||
+          CompositeOpName(use.user) != "odml.sparse_sdpa_transposed" ||
+          use.user_arg_ind != 2) {
+        return false;
+      }
+      const auto parsed = ParseSparseSdpaTransposed(use.user);
+      if (!parsed.has_value() || !parsed->int8_caches) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   Expected<void> FindReadOnlyValueCaches(
       const Subgraph& subgraph, absl::Span<const std::string> input_names) {
     if (input_names.empty()) {
@@ -8464,14 +8497,21 @@ class TensorRtGraphBuilder {
       }
       LITERT_ASSIGN_OR_RETURN(auto type, input.RankedTensorType());
       uint32_t strides[4];
-      if (!IsFloatLike(type.ElementType()) || type.Layout().HasStrides() ||
+      const bool float_transposed =
+          IsFloatLike(type.ElementType()) &&
+          OnlyTransposedMatmulReaders(input, /*update_op=*/nullptr);
+      const bool int8_sparse = Int8ValueCacheRowsEnabled() &&
+                               Fp16ActivationsEnabled() &&
+                               Int8CacheQuantization(input).has_value() &&
+                               OnlyInt8SparseSdpaValueReaders(input);
+      if ((!float_transposed && !int8_sparse) || type.Layout().HasStrides() ||
           !GetTransposedValueCacheStrides(
               static_cast<const LiteRtLayout&>(type.Layout()), strides) ||
-          input.Uses().empty() ||
-          !OnlyTransposedMatmulReaders(input, /*update_op=*/nullptr)) {
+          input.Uses().empty()) {
         return Error(kLiteRtStatusErrorInvalidArgument,
                      "Read-only value cache requires a static rank-4 float "
-                     "input consumed only by transposed attention matmuls: " +
+                     "input consumed only by transposed attention matmuls or "
+                     "an INT8 value cache consumed only by sparse attention: " +
                          name);
       }
       transposed_caches_.insert(input.Get());
@@ -8674,6 +8714,105 @@ class TensorRtGraphBuilder {
                  "NVIDIA TensorRT-RTX lowering %zu KV cache updates in place "
                  "(%zu value caches held as [B, H, S, D])",
                  in_place_caches_.size(), num_transposed_updates);
+    }
+    return {};
+  }
+
+  // INT8 value caches updated by the cache write plugin and read only by
+  // sparse attention: the model stores them as [1, H, D, S] columns, so every
+  // selected token's D-element row is D scattered byte reads. Holding them as
+  // [1, H, S, D] rows inside the engine makes both the write and every read
+  // contiguous, with identical arithmetic. Both the input and output carry
+  // kTransposedValueCacheSuffix (with kInPlaceStateSuffix after it on the
+  // output) so dispatch validates strides and keeps the update in place.
+  Expected<void> FindTransposedInt8ValueCaches(const Subgraph& subgraph) {
+    if (!Int8ValueCacheRowsEnabled() || !Int8CacheWriteEnabled() ||
+        !Fp16ActivationsEnabled()) {
+      return {};
+    }
+    std::unordered_set<LiteRtTensor> outputs;
+    for (const auto& output : subgraph.Outputs()) {
+      outputs.insert(output.Get());
+    }
+    size_t num_transposed = 0;
+    for (const auto& op : subgraph.Ops()) {
+      if (op.Code() != kLiteRtOpCodeShloComposite ||
+          CompositeOpName(op) != "odml.cache_update" ||
+          op.Inputs().size() != 7 || op.Outputs().size() != 2) {
+        continue;
+      }
+      if (ParseQuantCacheUpdate(op).has_value() ||
+          ParseGeneralCacheUpdate(op).has_value() ||
+          PrefillCacheUpdateRingMode(op).has_value() ||
+          DecodeCacheUpdateMode(op).has_value()) {
+        continue;
+      }
+      const Tensor update_k = op.Inputs()[0];
+      const Tensor update_v = op.Inputs()[1];
+      const Tensor cache_k = op.Inputs()[3];
+      const Tensor cache_v = op.Inputs()[4];
+      const Tensor start_k = op.Inputs()[5];
+      const Tensor start_v = op.Inputs()[6];
+      const Tensor k_out = op.Outputs()[0];
+      const Tensor v_out = op.Outputs()[1];
+      if (!cache_v.IsSubgraphInput() || outputs.count(v_out.Get()) == 0 ||
+          transposed_caches_.count(cache_v.Get()) != 0 ||
+          transposed_caches_.count(v_out.Get()) != 0 ||
+          in_place_caches_.count(cache_v.Get()) != 0 ||
+          cache_v.Uses().size() != 1 ||
+          cache_v.Uses()[0].user.Get() != op.Get() ||
+          cache_v.Uses()[0].user_arg_ind != 4) {
+        continue;
+      }
+      if (!IsFloatLike(update_k.ElementType()) ||
+          !IsFloatLike(update_v.ElementType()) ||
+          start_k.ElementType() != litert::ElementType::Int32 ||
+          start_v.ElementType() != litert::ElementType::Int32 ||
+          !TensorHasShape(start_k, {4}) || !TensorHasShape(start_v, {4}) ||
+          !Int8CacheQuantization(cache_k) || !Int8CacheQuantization(cache_v) ||
+          !Int8CacheQuantization(k_out) || !Int8CacheQuantization(v_out)) {
+        continue;
+      }
+      const auto kd = StaticRank4Dims(cache_k);
+      const auto vd = StaticRank4Dims(cache_v);
+      const auto ukd = StaticRank4Dims(update_k);
+      const auto uvd = StaticRank4Dims(update_v);
+      const auto kod = StaticRank4Dims(k_out);
+      const auto vod = StaticRank4Dims(v_out);
+      if (!kd || !vd || !ukd || !uvd || !kod || !vod) {
+        continue;
+      }
+      const int32_t heads = (*kd)[1];
+      const int32_t seq = (*kd)[2];
+      const int32_t depth = (*kd)[3];
+      const int32_t tokens = (*ukd)[2];
+      if ((*kd)[0] != 1 || heads <= 0 || seq <= 0 || depth <= 0 ||
+          tokens <= 0 || tokens > seq || seq == depth || (*ukd)[0] != 1 ||
+          (*ukd)[1] != heads || (*ukd)[3] != depth || *uvd != *ukd ||
+          (*vd)[0] != 1 || (*vd)[1] != heads || (*vd)[2] != depth ||
+          (*vd)[3] != seq || *kod != *kd || *vod != *vd) {
+        continue;
+      }
+      LITERT_ASSIGN_OR_RETURN(auto v_in_type, cache_v.RankedTensorType());
+      LITERT_ASSIGN_OR_RETURN(auto v_out_type, v_out.RankedTensorType());
+      uint32_t strides[4];
+      if (v_in_type.Layout().HasStrides() || v_out_type.Layout().HasStrides() ||
+          !GetTransposedValueCacheStrides(
+              static_cast<const LiteRtLayout&>(v_in_type.Layout()), strides)) {
+        continue;
+      }
+      if (!OnlyInt8SparseSdpaValueReaders(v_out)) {
+        continue;
+      }
+      transposed_caches_.insert(cache_v.Get());
+      transposed_caches_.insert(v_out.Get());
+      ++num_transposed;
+    }
+    if (num_transposed != 0) {
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA TensorRT-RTX holding %zu INT8 value caches as "
+                 "[B, H, S, D]",
+                 num_transposed);
     }
     return {};
   }
@@ -11984,8 +12123,9 @@ class TensorRtGraphBuilder {
     for (int i = 0; i < 4; ++i) {
       if (uvd.d[i] != ud.d[i]) return false;
     }
+    const bool transposed = transposed_caches_.count(op.Inputs()[4].Get()) != 0;
     bool value_columns = false;
-    if (vd.d[0] == 1 && vd.d[1] == heads && vd.d[2] == depth &&
+    if (!transposed && vd.d[0] == 1 && vd.d[1] == heads && vd.d[2] == depth &&
         vd.d[3] == seq) {
       value_columns = true;
     } else if (vd.d[0] != 1 || vd.d[1] != heads || vd.d[2] != seq ||
@@ -11993,13 +12133,15 @@ class TensorRtGraphBuilder {
       return false;
     }
     // The row position: element 2 of the key cache's start indices; the
-    // value cache's partial axis is 3 when it is stored as columns.
+    // value cache's partial axis is 3 whenever the model stores it as columns
+    // (including when held transposed as [1, H, S, D] inside the engine).
     LITERT_ASSIGN_OR_RETURN(auto* pos_k,
                             SliceTensor1d(start_k, /*start_index=*/2,
                                           /*size=*/1));
-    LITERT_ASSIGN_OR_RETURN(auto* pos_v,
-                            SliceTensor1d(start_v, value_columns ? 3 : 2,
-                                          /*size=*/1));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* pos_v,
+        SliceTensor1d(start_v, (value_columns || transposed) ? 3 : 2,
+                      /*size=*/1));
     const struct {
       nvinfer1::ITensor* cache;
       nvinfer1::ITensor* update;
@@ -12262,6 +12404,11 @@ class TensorRtGraphBuilder {
       if (written) {
         return {};
       }
+    }
+    if (transposed_caches_.count(op.Inputs()[4].Get()) != 0) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Transposed INT8 value cache update did not lower through "
+                   "the INT8 cache write plugin");
     }
     LITERT_ASSIGN_OR_RETURN(auto* q_a,
                             AddQuantizeTensor(update_a, op.Outputs()[0],
@@ -17871,10 +18018,8 @@ class TensorRtGraphBuilder {
                               AddCastTensor(caches[1], caches[0]->getType()));
     }
     // The value cache: rows [1, H, L, D] when held transposed, else the
-    // model's columns [1, H, D, L] (through any view of them). INT8 caches
-    // are never held transposed.
-    const bool rows =
-        !parsed->int8_caches && transposed_caches_.count(in[2].Get()) != 0;
+    // model's columns [1, H, D, L] (through any view of them).
+    const bool rows = transposed_caches_.count(in[2].Get()) != 0;
     nvinfer1::Dims value_dims{};
     value_dims.nbDims = 4;
     value_dims.d[0] = 1;

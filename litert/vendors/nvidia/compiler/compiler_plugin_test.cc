@@ -552,6 +552,29 @@ TEST_F(CompilerAotTest, TheNormThroughCastsSwitchIsPartOfTheCacheKey) {
   EXPECT_NE(unset, through);
 }
 
+TEST_F(CompilerAotTest, TheInt8ValueCacheRowsSwitchIsPartOfTheCacheKey) {
+  const auto sdk_version = [&]() -> std::string {
+    LiteRtCompilerPlugin plugin = nullptr;
+    EXPECT_EQ(api_->create_compiler_plugin(LrtGetCompilerContext(), &plugin,
+                                           nullptr, nullptr),
+              kLiteRtStatusOk);
+    if (plugin == nullptr) return "";
+    const char* sdk = nullptr;
+    EXPECT_EQ(api_->get_compiler_plugin_sdk_version(plugin, &sdk),
+              kLiteRtStatusOk);
+    std::string version = sdk == nullptr ? "" : sdk;
+    api_->destroy_compiler_plugin(plugin);
+    return version;
+  };
+  ASSERT_EQ(unsetenv("LITERT_NVIDIA_TENSORRT_INT8_VALUE_CACHE_ROWS"), 0);
+  const std::string unset = sdk_version();
+  ASSERT_EQ(setenv("LITERT_NVIDIA_TENSORRT_INT8_VALUE_CACHE_ROWS", "0", 1), 0);
+  const std::string disabled = sdk_version();
+  ASSERT_EQ(unsetenv("LITERT_NVIDIA_TENSORRT_INT8_VALUE_CACHE_ROWS"), 0);
+  EXPECT_FALSE(unset.empty());
+  EXPECT_NE(unset, disabled);
+}
+
 TEST_F(CompilerAotTest, ReadOnlyValueCacheOptionsAreCanonicalAndValidated) {
   std::vector<std::string> sdk_versions;
   for (const auto& names : std::vector<std::vector<std::string>>{

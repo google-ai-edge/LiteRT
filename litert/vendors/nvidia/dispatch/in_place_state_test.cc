@@ -43,6 +43,54 @@ TEST(InPlaceStateNameTest, MarkNamesTheInput) {
             -1);
 }
 
+TEST(InPlaceStateNameTest, TransposedValueCacheCanAlsoBeMarkedInPlace) {
+  const std::string transposed =
+      std::string("output_5_tensor_42") + kTransposedValueCacheSuffix;
+  EXPECT_TRUE(IsTransposedValueCacheTensor(transposed));
+  EXPECT_EQ(InPlaceStateInput(transposed), -1);
+
+  const std::string both = InPlaceStateOutputName(transposed, 11);
+  EXPECT_EQ(both,
+            "output_5_tensor_42__litert_value_cache_sd__litert_in_place_of_11");
+  EXPECT_TRUE(IsTransposedValueCacheTensor(both));
+  EXPECT_EQ(InPlaceStateInput(both), 11);
+
+  const std::string zero =
+      InPlaceStateOutputName(kTransposedValueCacheSuffix, 0);
+  EXPECT_TRUE(IsTransposedValueCacheTensor(zero));
+  EXPECT_EQ(InPlaceStateInput(zero), 0);
+
+  const std::string max_index = InPlaceStateOutputName(transposed, 999999);
+  EXPECT_TRUE(IsTransposedValueCacheTensor(max_index));
+  EXPECT_EQ(InPlaceStateInput(max_index), 999999);
+
+  // Malformed trailing in-place marks are not stripped, so neither predicate
+  // treats them as a valid doubly-marked output.
+  for (const char* bad : {
+           "output_5__litert_value_cache_sd__litert_in_place_of_",
+           "output_5__litert_value_cache_sd__litert_in_place_of_4x",
+           "output_5__litert_value_cache_sd__litert_in_place_of_04",
+           "output_5__litert_value_cache_sd__litert_in_place_of_-1",
+           "output_5__litert_value_cache_sd__litert_in_place_of_1234567",
+       }) {
+    EXPECT_EQ(InPlaceStateInput(bad), -1) << bad;
+    EXPECT_FALSE(IsTransposedValueCacheTensor(bad)) << bad;
+  }
+
+  // Two in-place marks only strip the final one, leaving the first mark
+  // instead of the layout suffix.
+  const std::string nested =
+      "o__litert_value_cache_sd__litert_in_place_of_3__litert_in_place_of_12";
+  EXPECT_EQ(InPlaceStateInput(nested), 12);
+  EXPECT_FALSE(IsTransposedValueCacheTensor(nested));
+
+  // Reversed order: the in-place mark must end the name.
+  const std::string reversed = std::string(InPlaceStateOutputName("o", 11)) +
+                               kTransposedValueCacheSuffix;
+  EXPECT_EQ(InPlaceStateInput(reversed), -1);
+  EXPECT_TRUE(IsTransposedValueCacheTensor(reversed));
+}
+
 TEST(InPlaceStateNameTest, OtherNamesHaveNoMark) {
   EXPECT_EQ(InPlaceStateInput(""), -1);
   EXPECT_EQ(InPlaceStateInput("output_7_tensor_123"), -1);

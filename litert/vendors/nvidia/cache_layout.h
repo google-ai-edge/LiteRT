@@ -59,13 +59,10 @@ inline constexpr LiteRtTensorBufferType kNvidiaCudaTensorBufferType =
 
 // Engine IO names are already persisted in every bytecode format. This suffix
 // makes the private physical layout explicit to dispatch, including AOT hits.
+// An output that a plugin writes in place of an input carries the in-place
+// mark after this suffix (<name>__litert_value_cache_sd__litert_in_place_of_N),
+// so both properties travel together in one name.
 inline constexpr char kTransposedValueCacheSuffix[] = "__litert_value_cache_sd";
-
-inline bool IsTransposedValueCacheTensor(std::string_view name) {
-  constexpr std::string_view suffix = kTransposedValueCacheSuffix;
-  return name.size() >= suffix.size() &&
-         name.substr(name.size() - suffix.size()) == suffix;
-}
 
 // An engine output that one of the engine's plugins writes over one of the
 // engine's inputs when the runtime binds both to one buffer: a recurrent
@@ -104,6 +101,15 @@ inline int InPlaceStateInput(std::string_view name) {
     input = input * 10 + (digit - '0');
   }
   return input;
+}
+
+inline bool IsTransposedValueCacheTensor(std::string_view name) {
+  if (InPlaceStateInput(name) >= 0) {
+    name = name.substr(0, name.rfind(kInPlaceStateSuffix));
+  }
+  constexpr std::string_view suffix = kTransposedValueCacheSuffix;
+  return name.size() >= suffix.size() &&
+         name.substr(name.size() - suffix.size()) == suffix;
 }
 
 // Strides are in elements and refer to the model's logical [1,H,D,S] shape.
