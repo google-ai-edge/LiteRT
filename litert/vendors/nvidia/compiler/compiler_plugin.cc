@@ -88,7 +88,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 39;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 40;
 
 enum class PartitionPolicy {
   kDefault,
@@ -742,6 +742,9 @@ std::string BuildCompilerSdkVersion() {
       // =0: keep odml.short_conv_step and odml.gated_delta_block as two FP32
       // plugins instead of fusing them into one BF16-I/O plugin.
       "LITERT_NVIDIA_TENSORRT_FUSE_GATED_DELTA_BLOCK",
+      // =0: keep standalone softmax/top-k/renorm ahead of MoE instead of
+      // routing from logits inside the MoE plugin.
+      "LITERT_NVIDIA_TENSORRT_FUSE_MOE_LOGITS_ROUTING",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {

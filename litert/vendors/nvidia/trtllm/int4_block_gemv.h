@@ -185,6 +185,19 @@ extern "C" cudaError_t LiteRtNvidiaLaunchMoeInt4Block(
     const float* top_weights, const float* per_expert_scale, void* workspace,
     void* output, cudaStream_t stream);
 
+// Mixture-of-experts feed-forward routed directly from BF16 router logits
+// [..., logits_stride] at column slice [logits_offset, logits_offset + experts)
+// without a fused router GEMV or RMS norm. When `select_bf16_prob != 0`, each
+// row's softmax probabilities are rounded to BF16 before top-k selection (ties
+// to lower index), and with `renormalize != 0` the FP32 sum of the selected
+// BF16 probabilities and each renormalized weight are rounded to BF16.
+extern "C" cudaError_t LiteRtNvidiaLaunchMoeInt4BlockLogits(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
+    const void* activation, const void* logits, int32_t logits_offset,
+    int32_t logits_stride, int renormalize, int select_bf16_prob,
+    const float* per_expert_scale, void* workspace, void* output,
+    cudaStream_t stream);
+
 // The whole mixture-of-experts block of a layer from the residual stream
 // `activation` [rows, model_dim]: the router's RMS norm (router_norm_scale,
 // times router_multiplier), the router's logits from the arena's router

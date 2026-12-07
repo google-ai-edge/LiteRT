@@ -2383,4 +2383,356 @@ TEST(Int4BlockGemvTest, MoeGroupedRowsMatchTheirPairs) {
   cudaStreamDestroy(main_stream);
 }
 
+void HostRouteRow(const uint16_t* logits_row, int experts, int top_k,
+                  bool renormalize, bool select_bf16_prob, int32_t* out_indices,
+                  float* out_weights) {
+  std::vector<float> vals(experts);
+  float largest = -INFINITY;
+  for (int e = 0; e < experts; ++e) {
+    vals[e] = Bf16BitsToFloat(logits_row[e]);
+    largest = std::max(largest, vals[e]);
+  }
+  float sum = 0.0f;
+  for (int e = 0; e < experts; ++e) {
+    vals[e] = std::exp(vals[e] - largest);
+    sum += vals[e];
+  }
+  if (select_bf16_prob) {
+    for (int e = 0; e < experts; ++e) {
+      vals[e] = Bf16BitsToFloat(FloatToBf16Bits(vals[e] / sum));
+    }
+  }
+  float chosen_sum = 0.0f;
+  for (int j = 0; j < top_k; ++j) {
+    float best = -1.0f;
+    int best_e = experts;
+    for (int e = 0; e < experts; ++e) {
+      if (vals[e] > best || (vals[e] == best && e < best_e)) {
+        best = vals[e];
+        best_e = e;
+      }
+    }
+    const float prob = select_bf16_prob ? best : best / sum;
+    chosen_sum += prob;
+    out_indices[j] = best_e;
+    out_weights[j] = prob;
+    vals[best_e] = -1.0f;
+  }
+  if (renormalize) {
+    if (select_bf16_prob) {
+      const float denom = Bf16BitsToFloat(FloatToBf16Bits(chosen_sum));
+      for (int j = 0; j < top_k; ++j) {
+        out_weights[j] =
+            denom > 0.0f
+                ? Bf16BitsToFloat(FloatToBf16Bits(out_weights[j] / denom))
+                : 0.0f;
+      }
+    } else {
+      const float inv = chosen_sum > 0.0f ? 1.0f / chosen_sum : 0.0f;
+      for (int j = 0; j < top_k; ++j) {
+        out_weights[j] *= inv;
+      }
+    }
+  }
+}
+
+TEST(Int4BlockGemvTest, MoeLogitsRoutedMatchesPlain) {
+  const auto upload = [](const void* data, size_t bytes) {
+    auto device = AllocateCuda(bytes);
+    EXPECT_EQ(cudaMemcpy(device.get(), data, bytes, cudaMemcpyHostToDevice),
+              cudaSuccess);
+    return device;
+  };
+  constexpr int kDim = 128;
+  constexpr int kHidden = 64;
+  constexpr int kTopK = 8;
+
+  // 1. Validate invalid argument rejection.
+  {
+    const LiteRtNvidiaMoeShape shape = {1, kTopK, 64, kDim, kHidden, 3, 0};
+    uint8_t dummy = 0;
+    float f = 1.0f;
+    const LiteRtNvidiaMoeArena arena = {&dummy, &dummy, &dummy,
+                                        &dummy, &dummy, &dummy};
+    EXPECT_EQ(LiteRtNvidiaLaunchMoeInt4BlockLogits(&shape, &arena, &dummy,
+                                                   nullptr, 0, 64, 1, 1, &f,
+                                                   &dummy, &dummy, nullptr),
+              cudaErrorInvalidValue);
+    EXPECT_EQ(LiteRtNvidiaLaunchMoeInt4BlockLogits(&shape, &arena, &dummy,
+                                                   &dummy, -1, 64, 1, 1, &f,
+                                                   &dummy, &dummy, nullptr),
+              cudaErrorInvalidValue);
+    EXPECT_EQ(LiteRtNvidiaLaunchMoeInt4BlockLogits(&shape, &arena, &dummy,
+                                                   &dummy, 0, 63, 1, 1, &f,
+                                                   &dummy, &dummy, nullptr),
+              cudaErrorInvalidValue);
+    EXPECT_EQ(LiteRtNvidiaLaunchMoeInt4BlockLogits(&shape, &arena, &dummy,
+                                                   &dummy, 33, 96, 1, 1, &f,
+                                                   &dummy, &dummy, nullptr),
+              cudaErrorInvalidValue);
+  }
+
+  // 2. Parity across RouteRow<4> (64, 128), RouteRow<8> (256), and
+  //    RouteRow<32> (320), decode / verify (grouped & ungrouped) / prefill,
+  //    strided GEMV-group views, and both renormalize modes.
+  struct Case {
+    int rows;
+    int experts;
+    int offset;
+    int stride;
+    int group_rows;
+    int renormalize;
+    int select_bf16;
+  };
+  const std::vector<Case> cases = {
+      {1, 64, 16, 112, 0, 1, 1},       {1, 128, 0, 128, 0, 0, 1},
+      {1, 256, 1024, 1280, 0, 1, 1},   {2, 256, 1024, 1280, 0, 1, 1},
+      {5, 256, 1024, 1280, 1, 1, 1},   {8, 320, 64, 448, 1, 1, 0},
+      {128, 256, 1024, 1280, 0, 1, 1}, {128, 320, 0, 320, 0, 0, 1},
+  };
+  for (const Case& tc : cases) {
+    SCOPED_TRACE(::testing::Message()
+                 << "rows=" << tc.rows << " experts=" << tc.experts
+                 << " offset=" << tc.offset << " stride=" << tc.stride
+                 << " group=" << tc.group_rows << " renorm=" << tc.renormalize
+                 << " bf16=" << tc.select_bf16);
+    const LiteRtNvidiaMoeShape shape = {
+        tc.rows, kTopK,      tc.experts,       kDim,
+        kHidden, /*gate=*/3, /*unique_rows=*/1};
+    ASSERT_TRUE(LiteRtNvidiaMoeSupports(&shape));
+    const std::vector<uint8_t> gate_w =
+        MakeInt4Weights(kHidden * tc.experts, kDim, 11 + tc.experts);
+    const std::vector<uint8_t> up_w =
+        MakeInt4Weights(kHidden * tc.experts, kDim, 17 + tc.experts);
+    const std::vector<uint8_t> down_w =
+        MakeInt4Weights(kDim * tc.experts, kHidden, 23 + tc.experts);
+    const std::vector<uint16_t> gate_s =
+        MakeScales(kHidden * tc.experts, kDim, 11);
+    const std::vector<uint16_t> up_s =
+        MakeScales(kHidden * tc.experts, kDim, 17);
+    const std::vector<uint16_t> down_s =
+        MakeScales(kDim * tc.experts, kHidden, 23);
+
+    auto compact_piece = [](const std::vector<uint16_t>& scales, int rows,
+                            int blocks, std::vector<uint8_t>* frac,
+                            std::vector<uint16_t>* max_h) {
+      frac->resize(static_cast<size_t>(rows) * blocks);
+      max_h->resize(rows);
+      std::vector<float> row(blocks);
+      for (int r = 0; r < rows; ++r) {
+        for (int b = 0; b < blocks; ++b) {
+          row[b] = HalfBitsToFloat(scales[static_cast<size_t>(r) * blocks + b]);
+        }
+        LiteRtNvidiaCompactScaleRow(
+            row.data(), blocks, frac->data() + static_cast<size_t>(r) * blocks,
+            max_h->data() + r);
+      }
+    };
+    std::vector<uint8_t> gate_q, up_q, down_q;
+    std::vector<uint16_t> gate_m, up_m, down_m;
+    compact_piece(gate_s, kHidden * tc.experts, kDim / 32, &gate_q, &gate_m);
+    compact_piece(up_s, kHidden * tc.experts, kDim / 32, &up_q, &up_m);
+    compact_piece(down_s, kDim * tc.experts, kHidden / 32, &down_q, &down_m);
+
+    std::vector<uint16_t> x(static_cast<size_t>(tc.rows) * kDim);
+    for (size_t i = 0; i < x.size(); ++i) {
+      const int centered =
+          static_cast<int>((i * 29 + static_cast<size_t>(tc.rows) * 13) % 97) -
+          48;
+      x[i] = FloatToBf16Bits(static_cast<float>(centered) / 16.0f);
+    }
+    std::vector<uint16_t> logits(static_cast<size_t>(tc.rows) * tc.stride,
+                                 FloatToBf16Bits(99.0f));
+    std::vector<int32_t> ref_indices(static_cast<size_t>(tc.rows) * kTopK);
+    std::vector<float> ref_weights(static_cast<size_t>(tc.rows) * kTopK);
+    for (int r = 0; r < tc.rows; ++r) {
+      uint16_t* row_logits =
+          logits.data() + static_cast<size_t>(r) * tc.stride + tc.offset;
+      for (int e = 0; e < tc.experts; ++e) {
+        // Distinct logits so host/device expf cannot straddle a tie boundary.
+        const int perm = (e * 73 + r * 31 + 19) % tc.experts;
+        row_logits[e] = FloatToBf16Bits(-3.0f + 6.0f * perm / tc.experts);
+      }
+      HostRouteRow(row_logits, tc.experts, kTopK, tc.renormalize != 0,
+                   tc.select_bf16 != 0, ref_indices.data() + r * kTopK,
+                   ref_weights.data() + r * kTopK);
+    }
+    std::vector<float> expert_scale(tc.experts);
+    for (int e = 0; e < tc.experts; ++e) {
+      expert_scale[e] = 0.5f + 0.004f * e;
+    }
+
+    auto d_gate = upload(gate_w.data(), gate_w.size());
+    auto d_up = upload(up_w.data(), up_w.size());
+    auto d_down = upload(down_w.data(), down_w.size());
+    auto d_gate_q = upload(gate_q.data(), gate_q.size());
+    auto d_up_q = upload(up_q.data(), up_q.size());
+    auto d_down_q = upload(down_q.data(), down_q.size());
+    auto d_gate_m = upload(gate_m.data(), gate_m.size() * 2);
+    auto d_up_m = upload(up_m.data(), up_m.size() * 2);
+    auto d_down_m = upload(down_m.data(), down_m.size() * 2);
+    auto d_x = upload(x.data(), x.size() * 2);
+    auto d_logits = upload(logits.data(), logits.size() * 2);
+    auto d_idx = upload(ref_indices.data(), ref_indices.size() * 4);
+    auto d_w = upload(ref_weights.data(), ref_weights.size() * 4);
+    auto d_es = upload(expert_scale.data(), expert_scale.size() * 4);
+
+    LiteRtNvidiaMoeArena arena = {};
+    arena.gate = static_cast<const uint8_t*>(d_gate.get());
+    arena.up = static_cast<const uint8_t*>(d_up.get());
+    arena.down = static_cast<const uint8_t*>(d_down.get());
+    arena.gate_scales = d_gate_q.get();
+    arena.up_scales = d_up_q.get();
+    arena.down_scales = d_down_q.get();
+    arena.gate_scale_max = d_gate_m.get();
+    arena.up_scale_max = d_up_m.get();
+    arena.down_scale_max = d_down_m.get();
+    arena.compact_scales = 1;
+    arena.group_rows = tc.group_rows;
+
+    const size_t ws_bytes = LiteRtNvidiaMoeWorkspaceBytes(&shape);
+    ASSERT_GT(ws_bytes, 0u);
+    auto d_ws = AllocateCuda(ws_bytes);
+    const size_t out_bytes = static_cast<size_t>(tc.rows) * kDim * 2;
+    auto d_out_logits = AllocateCuda(out_bytes);
+    auto d_out_plain = AllocateCuda(out_bytes);
+
+    ASSERT_EQ(LiteRtNvidiaLaunchMoeInt4BlockLogits(
+                  &shape, &arena, d_x.get(), d_logits.get(), tc.offset,
+                  tc.stride, tc.renormalize, tc.select_bf16,
+                  static_cast<const float*>(d_es.get()), d_ws.get(),
+                  d_out_logits.get(), nullptr),
+              cudaSuccess);
+    ASSERT_EQ(
+        LiteRtNvidiaLaunchMoeInt4Block(&shape, &arena, d_x.get(),
+                                       static_cast<const int32_t*>(d_idx.get()),
+                                       static_cast<const float*>(d_w.get()),
+                                       static_cast<const float*>(d_es.get()),
+                                       d_ws.get(), d_out_plain.get(), nullptr),
+        cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    std::vector<uint16_t> got(out_bytes / 2), want(out_bytes / 2);
+    ASSERT_EQ(cudaMemcpy(got.data(), d_out_logits.get(), out_bytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(want.data(), d_out_plain.get(), out_bytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_EQ(got, want);
+    double energy = 0.0;
+    for (size_t i = 0; i < got.size(); ++i) {
+      const float value = Bf16BitsToFloat(got[i]);
+      ASSERT_TRUE(std::isfinite(value)) << i;
+      energy += std::fabs(value);
+    }
+    EXPECT_GT(energy, 1e-2);
+    EXPECT_LT(energy, 1e6 * tc.rows);
+  }
+
+  // 3. Crafted BF16 softmax tie: expert 20 has 1 BF16 ULP higher logit than
+  //    expert 10, so FP32 softmax orders 20 > 10, but both round to the exact
+  //    same BF16 probability (0x3a03), so select_bf16_prob=1 must pick lower
+  //    index 10.
+  {
+    constexpr int kExperts = 256;
+    const LiteRtNvidiaMoeShape shape = {1,       kTopK, kExperts, kDim,
+                                        kHidden, 3,     0};
+    const std::vector<uint8_t> gate_w =
+        MakeInt4Weights(kHidden * kExperts, kDim, 41);
+    const std::vector<uint8_t> up_w =
+        MakeInt4Weights(kHidden * kExperts, kDim, 43);
+    const std::vector<uint8_t> down_w =
+        MakeInt4Weights(kDim * kExperts, kHidden, 47);
+    const std::vector<uint16_t> gate_s =
+        MakeScales(kHidden * kExperts, kDim, 41);
+    const std::vector<uint16_t> up_s = MakeScales(kHidden * kExperts, kDim, 43);
+    const std::vector<uint16_t> down_s =
+        MakeScales(kDim * kExperts, kHidden, 47);
+
+    std::vector<uint16_t> x(kDim);
+    for (int i = 0; i < kDim; ++i) {
+      x[i] = FloatToBf16Bits(0.25f * static_cast<float>((i % 7) - 3));
+    }
+    std::vector<uint16_t> logits(kExperts, FloatToBf16Bits(-10.0f));
+    for (int e = 0; e < 7; ++e) logits[e] = FloatToBf16Bits(6.0f - 0.1f * e);
+    logits[10] = 0x3d88u;  // 0.06640625f
+    logits[20] = 0x3d89u;  // 0.06689453125f (~0.049% higher -> BF16 0x3a03)
+
+    std::vector<int32_t> idx_bf16(kTopK), idx_fp32(kTopK);
+    std::vector<float> w_bf16(kTopK), w_fp32(kTopK);
+    HostRouteRow(logits.data(), kExperts, kTopK, true, true, idx_bf16.data(),
+                 w_bf16.data());
+    HostRouteRow(logits.data(), kExperts, kTopK, true, false, idx_fp32.data(),
+                 w_fp32.data());
+    ASSERT_EQ(idx_bf16[7], 10);
+    ASSERT_EQ(idx_fp32[7], 20);
+
+    std::vector<float> expert_scale(kExperts, 1.0f);
+    expert_scale[10] = 8.0f;
+    expert_scale[20] = -8.0f;
+
+    auto d_gate = upload(gate_w.data(), gate_w.size());
+    auto d_up = upload(up_w.data(), up_w.size());
+    auto d_down = upload(down_w.data(), down_w.size());
+    auto d_gate_s = upload(gate_s.data(), gate_s.size() * 2);
+    auto d_up_s = upload(up_s.data(), up_s.size() * 2);
+    auto d_down_s = upload(down_s.data(), down_s.size() * 2);
+    auto d_x = upload(x.data(), x.size() * 2);
+    auto d_logits = upload(logits.data(), logits.size() * 2);
+    auto d_es = upload(expert_scale.data(), expert_scale.size() * 4);
+    auto d_idx_bf16 = upload(idx_bf16.data(), idx_bf16.size() * 4);
+    auto d_w_bf16 = upload(w_bf16.data(), w_bf16.size() * 4);
+    auto d_idx_fp32 = upload(idx_fp32.data(), idx_fp32.size() * 4);
+    auto d_w_fp32 = upload(w_fp32.data(), w_fp32.size() * 4);
+
+    LiteRtNvidiaMoeArena arena = {};
+    arena.gate = static_cast<const uint8_t*>(d_gate.get());
+    arena.up = static_cast<const uint8_t*>(d_up.get());
+    arena.down = static_cast<const uint8_t*>(d_down.get());
+    arena.gate_scales = d_gate_s.get();
+    arena.up_scales = d_up_s.get();
+    arena.down_scales = d_down_s.get();
+
+    auto d_ws = AllocateCuda(LiteRtNvidiaMoeWorkspaceBytes(&shape));
+    const size_t out_bytes = kDim * 2;
+    auto d_out = AllocateCuda(out_bytes);
+    auto run_logits = [&](int select_bf16) {
+      EXPECT_EQ(LiteRtNvidiaLaunchMoeInt4BlockLogits(
+                    &shape, &arena, d_x.get(), d_logits.get(), 0, kExperts,
+                    /*renormalize=*/1, select_bf16,
+                    static_cast<const float*>(d_es.get()), d_ws.get(),
+                    d_out.get(), nullptr),
+                cudaSuccess);
+      EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      std::vector<uint16_t> out(kDim);
+      EXPECT_EQ(cudaMemcpy(out.data(), d_out.get(), out_bytes,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      return out;
+    };
+    auto run_plain = [&](const void* idx, const void* w) {
+      EXPECT_EQ(LiteRtNvidiaLaunchMoeInt4Block(
+                    &shape, &arena, d_x.get(), static_cast<const int32_t*>(idx),
+                    static_cast<const float*>(w),
+                    static_cast<const float*>(d_es.get()), d_ws.get(),
+                    d_out.get(), nullptr),
+                cudaSuccess);
+      EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      std::vector<uint16_t> out(kDim);
+      EXPECT_EQ(cudaMemcpy(out.data(), d_out.get(), out_bytes,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      return out;
+    };
+    const auto got_bf16 = run_logits(1);
+    const auto want_bf16 = run_plain(d_idx_bf16.get(), d_w_bf16.get());
+    const auto got_fp32 = run_logits(0);
+    const auto want_fp32 = run_plain(d_idx_fp32.get(), d_w_fp32.get());
+    EXPECT_EQ(got_bf16, want_bf16);
+    EXPECT_EQ(got_fp32, want_fp32);
+    EXPECT_NE(got_bf16, got_fp32);
+  }
+}
+
 }  // namespace

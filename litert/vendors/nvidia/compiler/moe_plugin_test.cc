@@ -15,6 +15,7 @@
 #include "litert/vendors/nvidia/compiler/moe_plugin.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -896,6 +897,302 @@ TEST_P(MoePluginTest, PrefillRowsFollowTheBuildsSwitchAndOldEnginesKeepTheirs) {
   }
   EXPECT_EQ(finite, kRows * kDim);
   EXPECT_GT(changed, kRows * kDim / 2);
+}
+
+TEST_P(MoePluginTest, LogitsRoutedSerializationAndEnqueueParity) {
+  constexpr int kExperts = 64, kTopK = 4, kDim = 128, kHidden = 64;
+  constexpr int kOffset = 64, kStride = 192;
+  const std::vector<Layer> layers = WriteModel(
+      Path("logits_routed"), {kExperts, kDim, kHidden, /*dense_hidden=*/64, 1},
+      1, 71, /*odd_rows=*/false);
+  ASSERT_EQ(layers.size(), 1u);
+  MoeExpertSource source = layers[0].source;
+  // Logits-routed mode uses no router or dense pieces in the arena.
+  source.router_scale_type = -1;
+  source.dense_scale_type = -1;
+  source.dense_hidden = 0;
+  for (int i = 6; i < 14; ++i) {
+    source.offsets[i] = 0;
+    source.sizes[i] = 0;
+  }
+
+  // Invalid configurations are rejected.
+  EXPECT_EQ(CreateMoePlugin(kExperts, kTopK, kDim, kHidden, /*gate=*/3,
+                            layers[0].source, /*routed=*/true, 1e-6f, 1.0f,
+                            /*block=*/false, 0, 1.0f, /*slot_rows=*/false,
+                            /*logits_routed=*/true),
+            nullptr);
+  EXPECT_EQ(CreateMoePlugin(kExperts, kTopK, kDim, kHidden, /*gate=*/3, source,
+                            false, -1.0f, 1.0f, false, 0, 1.0f, false,
+                            /*logits_routed=*/true, /*logits_offset=*/-1),
+            nullptr);
+  EXPECT_EQ(CreateMoePlugin(kExperts, kTopK, kDim, kHidden, /*gate=*/3, source,
+                            false, -1.0f, 1.0f, false, 0, 1.0f, false,
+                            /*logits_routed=*/false, /*logits_offset=*/16),
+            nullptr);
+  EXPECT_EQ(CreateMoePlugin(kExperts, kTopK, kDim, kHidden, /*gate=*/3, source,
+                            false, -1.0f, 1.0f, false, 0, 1.0f, false,
+                            /*logits_routed=*/false, 0, true,
+                            /*select_bf16_prob=*/true),
+            nullptr);
+
+  const std::unique_ptr<nvinfer1::IPluginV3> logits_plugin(CreateMoePlugin(
+      kExperts, kTopK, kDim, kHidden, /*gate=*/3, source, false, -1.0f, 1.0f,
+      false, 0, 1.0f, false, /*logits_routed=*/true, kOffset,
+      /*logits_renormalize=*/true, /*select_bf16_prob=*/true));
+  ASSERT_NE(logits_plugin, nullptr);
+  EXPECT_EQ(MoeSlotRowsPlugin(*logits_plugin), nullptr);
+
+  const auto runtime_of = [](nvinfer1::IPluginV3* p) {
+    return static_cast<nvinfer1::IPluginV3OneRuntime*>(
+        p->getCapabilityInterface(nvinfer1::PluginCapabilityType::kRUNTIME));
+  };
+  const auto build_of = [](nvinfer1::IPluginV3* p) {
+    return static_cast<nvinfer1::IPluginV3OneBuild*>(
+        p->getCapabilityInterface(nvinfer1::PluginCapabilityType::kBUILD));
+  };
+  const auto field_i32 = [&](nvinfer1::IPluginV3* p, const char* name) {
+    const auto* f = runtime_of(p)->getFieldsToSerialize();
+    for (int32_t i = 0; i < f->nbFields; ++i) {
+      if (std::strcmp(f->fields[i].name, name) == 0) {
+        return *static_cast<const int32_t*>(f->fields[i].data);
+      }
+    }
+    return -1;
+  };
+
+  const auto* fields = runtime_of(logits_plugin.get())->getFieldsToSerialize();
+  ASSERT_EQ(fields->nbFields, 24);
+  EXPECT_EQ(field_i32(logits_plugin.get(), "logits_routed"), 1);
+  EXPECT_EQ(field_i32(logits_plugin.get(), "logits_offset"), kOffset);
+  EXPECT_EQ(field_i32(logits_plugin.get(), "logits_renormalize"), 1);
+  EXPECT_EQ(field_i32(logits_plugin.get(), "select_bf16_prob"), 1);
+
+  // Clone and serialization round-trip preserve all fields.
+  const std::unique_ptr<nvinfer1::IPluginV3> cloned(logits_plugin->clone());
+  ASSERT_NE(cloned, nullptr);
+  EXPECT_EQ(field_i32(cloned.get(), "logits_offset"), kOffset);
+  auto* creator = static_cast<nvinfer1::IPluginCreatorV3One*>(
+      getPluginRegistry()->getCreator("LiteRtNvidiaMoe", "1", ""));
+  ASSERT_NE(creator, nullptr);
+  const std::unique_ptr<nvinfer1::IPluginV3> restored(
+      creator->createPlugin("moe", fields, nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_NE(restored, nullptr);
+  EXPECT_EQ(runtime_of(restored.get())->getFieldsToSerialize()->nbFields, 24);
+  EXPECT_EQ(field_i32(restored.get(), "logits_routed"), 1);
+  EXPECT_EQ(field_i32(restored.get(), "logits_offset"), kOffset);
+  EXPECT_EQ(field_i32(restored.get(), "logits_renormalize"), 1);
+  EXPECT_EQ(field_i32(restored.get(), "select_bf16_prob"), 1);
+
+  // Backward compatibility: omitting the 4 logits fields yields a plain
+  // 4-input plugin.
+  std::vector<nvinfer1::PluginField> legacy(fields->fields,
+                                            fields->fields + 20);
+  const nvinfer1::PluginFieldCollection legacy_col = {
+      static_cast<int32_t>(legacy.size()), legacy.data()};
+  const std::unique_ptr<nvinfer1::IPluginV3> legacy_plugin(
+      creator->createPlugin("moe", &legacy_col,
+                            nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_NE(legacy_plugin, nullptr);
+  EXPECT_EQ(runtime_of(legacy_plugin.get())->getFieldsToSerialize()->nbFields,
+            20);
+  nvinfer1::DataType out_type = nvinfer1::DataType::kFLOAT;
+  const nvinfer1::DataType plain_types[4] = {
+      nvinfer1::DataType::kBF16, nvinfer1::DataType::kFLOAT,
+      nvinfer1::DataType::kINT32, nvinfer1::DataType::kFLOAT};
+  const nvinfer1::DataType logits_types[3] = {nvinfer1::DataType::kBF16,
+                                              nvinfer1::DataType::kBF16,
+                                              nvinfer1::DataType::kFLOAT};
+  EXPECT_EQ(build_of(legacy_plugin.get())
+                ->getOutputDataTypes(&out_type, 1, plain_types, 4),
+            0);
+  EXPECT_NE(build_of(legacy_plugin.get())
+                ->getOutputDataTypes(&out_type, 1, logits_types, 3),
+            0);
+  EXPECT_EQ(build_of(restored.get())
+                ->getOutputDataTypes(&out_type, 1, logits_types, 3),
+            0);
+  EXPECT_EQ(out_type, nvinfer1::DataType::kBF16);
+
+  // onShapeChange rejects undersized logits stride and row mismatch.
+  {
+    nvinfer1::PluginTensorDesc in[3] = {};
+    in[0].dims = nvinfer1::Dims3{1, 1, kDim};
+    in[1].dims = nvinfer1::Dims3{1, 1, kOffset + kExperts - 1};
+    in[2].dims = nvinfer1::Dims{1, {kExperts}};
+    nvinfer1::PluginTensorDesc out = in[0];
+    EXPECT_NE(runtime_of(restored.get())->onShapeChange(in, 3, &out, 1), 0);
+    in[1].dims = nvinfer1::Dims3{1, 2, kStride};
+    EXPECT_NE(runtime_of(restored.get())->onShapeChange(in, 3, &out, 1), 0);
+    in[1].dims = nvinfer1::Dims3{1, 1, kStride};
+    EXPECT_EQ(runtime_of(restored.get())->onShapeChange(in, 3, &out, 1), 0);
+  }
+
+  // Enqueue parity against plain 4-input plugin across decode, verify, and
+  // prefill row counts.
+  const auto to_bf16 = [](float v) -> uint16_t {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, 4);
+    bits += 0x7fffu + ((bits >> 16) & 1u);
+    return static_cast<uint16_t>(bits >> 16);
+  };
+  const auto from_bf16 = [](uint16_t h) -> float {
+    uint32_t bits = static_cast<uint32_t>(h) << 16;
+    float v = 0.0f;
+    std::memcpy(&v, &bits, 4);
+    return v;
+  };
+
+  const std::unique_ptr<nvinfer1::IPluginV3> plain_plugin(
+      CreateMoePlugin(kExperts, kTopK, kDim, kHidden, /*gate=*/3, source));
+  ASSERT_NE(plain_plugin, nullptr);
+  const auto attached_logits = Attach(restored.get());
+  const auto attached_plain = Attach(plain_plugin.get());
+  ASSERT_NE(attached_logits, nullptr);
+  ASSERT_NE(attached_plain, nullptr);
+
+  std::vector<float> expert_scale(kExperts);
+  for (int e = 0; e < kExperts; ++e) expert_scale[e] = 0.7f + 0.01f * e;
+  const DeviceBytes d_scale = ToDevice(expert_scale.data(), kExperts * 4);
+  ASSERT_TRUE(d_scale);
+
+  for (const int rows : {1, 4, 128}) {
+    SCOPED_TRACE(::testing::Message() << "rows=" << rows);
+    std::vector<uint16_t> x(static_cast<size_t>(rows) * kDim);
+    for (size_t i = 0; i < x.size(); ++i) {
+      const int centered =
+          static_cast<int>((i * 23 + static_cast<size_t>(rows) * 7) % 89) - 44;
+      x[i] = to_bf16(static_cast<float>(centered) / 20.0f);
+    }
+    std::vector<uint16_t> logits(static_cast<size_t>(rows) * kStride,
+                                 to_bf16(50.0f));
+    std::vector<int32_t> top_idx(static_cast<size_t>(rows) * kTopK);
+    std::vector<float> top_w(static_cast<size_t>(rows) * kTopK);
+    for (int r = 0; r < rows; ++r) {
+      uint16_t* row =
+          logits.data() + static_cast<size_t>(r) * kStride + kOffset;
+      std::vector<float> probs(kExperts);
+      float largest = -INFINITY;
+      for (int e = 0; e < kExperts; ++e) {
+        const int perm = (e * 17 + r * 11 + 5) % kExperts;
+        row[e] = to_bf16(-2.5f + 5.0f * perm / kExperts);
+        probs[e] = from_bf16(row[e]);
+        largest = std::max(largest, probs[e]);
+      }
+      float sum = 0.0f;
+      for (int e = 0; e < kExperts; ++e) {
+        probs[e] = std::exp(probs[e] - largest);
+        sum += probs[e];
+      }
+      for (int e = 0; e < kExperts; ++e) {
+        probs[e] = from_bf16(to_bf16(probs[e] / sum));
+      }
+      float chosen_sum = 0.0f;
+      for (int j = 0; j < kTopK; ++j) {
+        float best = -1.0f;
+        int best_e = kExperts;
+        for (int e = 0; e < kExperts; ++e) {
+          if (probs[e] > best || (probs[e] == best && e < best_e)) {
+            best = probs[e];
+            best_e = e;
+          }
+        }
+        top_idx[r * kTopK + j] = best_e;
+        top_w[r * kTopK + j] = best;
+        chosen_sum += best;
+        probs[best_e] = -1.0f;
+      }
+      const float denom = from_bf16(to_bf16(chosen_sum));
+      for (int j = 0; j < kTopK; ++j) {
+        top_w[r * kTopK + j] = from_bf16(to_bf16(top_w[r * kTopK + j] / denom));
+      }
+    }
+
+    const size_t y_bytes = static_cast<size_t>(rows) * kDim * 2;
+    const DeviceBytes d_x = ToDevice(x.data(), y_bytes);
+    const DeviceBytes d_logits = ToDevice(logits.data(), logits.size() * 2);
+    const DeviceBytes d_idx = ToDevice(top_idx.data(), top_idx.size() * 4);
+    const DeviceBytes d_w = ToDevice(top_w.data(), top_w.size() * 4);
+    const DeviceBytes d_y_logits = ToDevice(nullptr, y_bytes);
+    const DeviceBytes d_y_plain = ToDevice(nullptr, y_bytes);
+    ASSERT_TRUE(d_x && d_logits && d_idx && d_w && d_y_logits && d_y_plain);
+
+    nvinfer1::DynamicPluginTensorDesc dyn_in[3] = {};
+    dyn_in[0].desc.dims = nvinfer1::Dims3{1, rows, kDim};
+    dyn_in[0].desc.type = nvinfer1::DataType::kBF16;
+    dyn_in[0].min = dyn_in[0].opt = dyn_in[0].max = dyn_in[0].desc.dims;
+    dyn_in[1].desc.dims = nvinfer1::Dims3{1, rows, kStride};
+    dyn_in[1].desc.type = nvinfer1::DataType::kBF16;
+    dyn_in[1].min = dyn_in[1].opt = dyn_in[1].max = dyn_in[1].desc.dims;
+    dyn_in[2].desc.dims = nvinfer1::Dims{1, {kExperts}};
+    dyn_in[2].desc.type = nvinfer1::DataType::kFLOAT;
+    dyn_in[2].min = dyn_in[2].opt = dyn_in[2].max = dyn_in[2].desc.dims;
+    nvinfer1::DynamicPluginTensorDesc dyn_out = dyn_in[0];
+    const size_t ws_bytes =
+        build_of(restored.get())->getWorkspaceSize(dyn_in, 3, &dyn_out, 1);
+    ASSERT_GT(ws_bytes, 0u);
+    constexpr size_t kGuard = 4096;
+    const DeviceBytes d_ws = ToDevice(nullptr, ws_bytes + kGuard);
+    ASSERT_TRUE(d_ws);
+    ASSERT_EQ(
+        cudaMemset(static_cast<char*>(d_ws.get()) + ws_bytes, 0x5a, kGuard),
+        cudaSuccess);
+
+    nvinfer1::PluginTensorDesc l_descs[3] = {};
+    l_descs[0].dims = nvinfer1::Dims3{1, rows, kDim};
+    l_descs[0].type = nvinfer1::DataType::kBF16;
+    l_descs[1].dims = nvinfer1::Dims3{1, rows, kStride};
+    l_descs[1].type = nvinfer1::DataType::kBF16;
+    l_descs[2].dims = nvinfer1::Dims{1, {kExperts}};
+    l_descs[2].type = nvinfer1::DataType::kFLOAT;
+    nvinfer1::PluginTensorDesc out_desc = l_descs[0];
+    const void* l_in[3] = {d_x.get(), d_logits.get(), d_scale.get()};
+    void* l_out[1] = {d_y_logits.get()};
+    ASSERT_EQ(
+        runtime_of(attached_logits.get())
+            ->enqueue(l_descs, &out_desc, l_in, l_out, d_ws.get(), nullptr),
+        0);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    std::vector<uint8_t> guard(kGuard);
+    ASSERT_EQ(cudaMemcpy(guard.data(),
+                         static_cast<const char*>(d_ws.get()) + ws_bytes,
+                         kGuard, cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_EQ(std::count(guard.begin(), guard.end(), 0x5a),
+              static_cast<std::ptrdiff_t>(kGuard));
+
+    nvinfer1::PluginTensorDesc p_descs[4] = {};
+    p_descs[0] = l_descs[0];
+    p_descs[1].dims = nvinfer1::Dims3{1, rows, kTopK};
+    p_descs[1].type = nvinfer1::DataType::kFLOAT;
+    p_descs[2].dims = nvinfer1::Dims3{1, rows, kTopK};
+    p_descs[2].type = nvinfer1::DataType::kINT32;
+    p_descs[3] = l_descs[2];
+    const void* p_in[4] = {d_x.get(), d_w.get(), d_idx.get(), d_scale.get()};
+    void* p_out[1] = {d_y_plain.get()};
+    ASSERT_EQ(
+        runtime_of(attached_plain.get())
+            ->enqueue(p_descs, &out_desc, p_in, p_out, d_ws.get(), nullptr),
+        0);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    std::vector<uint16_t> y_logits(x.size()), y_plain(x.size());
+    ASSERT_EQ(cudaMemcpy(y_logits.data(), d_y_logits.get(), y_bytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(y_plain.data(), d_y_plain.get(), y_bytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_EQ(y_logits, y_plain);
+    double energy = 0.0;
+    for (size_t i = 0; i < y_logits.size(); ++i) {
+      const float value = from_bf16(y_logits[i]);
+      ASSERT_TRUE(std::isfinite(value)) << i;
+      energy += std::fabs(value);
+    }
+    EXPECT_GT(energy, 1e-2);
+    EXPECT_LT(energy, 1e6 * rows);
+  }
 }
 
 }  // namespace

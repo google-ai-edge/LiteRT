@@ -13473,6 +13473,218 @@ class TensorRtGraphBuilder {
     return routing;
   }
 
+  // A standalone softmax -> topk_v2 [-> sum -> div] chain feeding a moe custom
+  // op directly from router logits (no router RMS norm or router-in-arena).
+  struct MoeLogitsRouting {
+    Tensor logits;
+    LiteRtOp producer_fc = nullptr;
+    bool renormalize = true;
+    bool select_bf16_prob = true;
+    std::vector<LiteRtOp> absorbed;
+  };
+
+  std::optional<MoeLogitsRouting> FindMoeLogitsRouting(
+      const Op& op, const MoeCustomOp& moe,
+      const std::unordered_set<LiteRtTensor>& subgraph_outputs) {
+    if (!EnvEnabled("LITERT_NVIDIA_TENSORRT_FUSE_MOE_ROUTER",
+                    /*default_value=*/true) ||
+        !EnvEnabled("LITERT_NVIDIA_TENSORRT_FUSE_MOE_LOGITS_ROUTING",
+                    /*default_value=*/true) ||
+        !Fp16ActivationsEnabled() ||
+        ModeFloatType() != nvinfer1::DataType::kBF16 ||
+        op_order_.count(op.Get()) == 0) {
+      return std::nullopt;
+    }
+    const LiteRtNvidiaMoeShape check_shape = {
+        1, moe.top_k, moe.experts, moe.model_dim, moe.hidden_dim, moe.gate, 0};
+    if (!LiteRtNvidiaMoeSupports(&check_shape)) return std::nullopt;
+
+    const auto is_graph_output = [&](const Tensor& tensor) {
+      return subgraph_outputs.count(tensor.Get()) != 0;
+    };
+    const auto has_rows_and_last =
+        [](const Tensor& tensor, int32_t expected_rows, int32_t expected_last) {
+          const auto type = tensor.RankedTensorType();
+          if (!type || type->Layout().Rank() < 2) return false;
+          const auto dims = type->Layout().Dimensions();
+          if (dims.back() != expected_last) return false;
+          int64_t rows = 1;
+          for (size_t d = 0; d + 1 < dims.size(); ++d) {
+            if (dims[d] <= 0 || rows > expected_rows) return false;
+            rows *= dims[d];
+          }
+          return rows == expected_rows;
+        };
+    const auto is_plain_softmax = [](const Op& candidate) {
+      float beta = 1.0f;
+      return candidate.Code() == kLiteRtOpCodeTflSoftmax &&
+             !candidate.Inputs().empty() && candidate.Outputs().size() == 1 &&
+             candidate.ctx()->get_softmax_beta_option(candidate.Get(), &beta) ==
+                 kLiteRtStatusOk &&
+             beta == 1.0f;
+    };
+    const size_t moe_order = op_order_.at(op.Get());
+    const auto can_absorb = [&](const Op& candidate,
+                                const std::vector<LiteRtOp>& absorbed) {
+      const auto order_it = op_order_.find(candidate.Get());
+      if (order_it == op_order_.end() || order_it->second >= moe_order ||
+          unlowered_ops_.count(candidate.Get()) != 0) {
+        return false;
+      }
+      return std::find(absorbed.begin(), absorbed.end(), candidate.Get()) ==
+             absorbed.end();
+    };
+    const auto strip_reshapes = [&](Tensor tensor, LiteRtOp consumer,
+                                    std::vector<LiteRtOp>& absorbed,
+                                    LiteRtOp* direct_user) -> Tensor {
+      for (int hops = 0; hops < 4; ++hops) {
+        if (is_graph_output(tensor) || tensor.Uses().size() != 1) break;
+        const auto def = tensor.GetDefiningOp();
+        if (!def || def->Code() != kLiteRtOpCodeTflReshape ||
+            def->Inputs().empty() || def->Outputs().size() != 1 ||
+            !can_absorb(*def, absorbed)) {
+          break;
+        }
+        absorbed.push_back(def->Get());
+        consumer = def->Get();
+        tensor = def->Inputs()[0];
+      }
+      if (direct_user != nullptr) *direct_user = consumer;
+      return tensor;
+    };
+
+    MoeLogitsRouting routing;
+    auto& absorbed = routing.absorbed;
+
+    // 1. Top-k whose indices feed op.Inputs()[2].
+    const Tensor indices =
+        strip_reshapes(op.Inputs()[2], op.Get(), absorbed, nullptr);
+    if (is_graph_output(indices) || indices.Uses().size() != 1) {
+      return std::nullopt;
+    }
+    const auto topk = indices.GetDefiningOp();
+    if (!topk || topk->Code() != kLiteRtOpCodeTflTopkV2 ||
+        topk->Inputs().size() != 2 || topk->Outputs().size() != 2 ||
+        topk->Outputs()[1].Get() != indices.Get() ||
+        !can_absorb(*topk, absorbed)) {
+      return std::nullopt;
+    }
+    const auto k = ReadInt32Constant(topk->Inputs()[1]);
+    if (!k || k->size() != 1 || (*k)[0] != moe.top_k) return std::nullopt;
+    absorbed.push_back(topk->Get());
+
+    // 2. Weights feeding op.Inputs()[1]: either unnormalized topk.0 or
+    //    div(topk.0, sum(topk.0, axis=-1)).
+    const Tensor weights =
+        strip_reshapes(op.Inputs()[1], op.Get(), absorbed, nullptr);
+    if (is_graph_output(weights) || weights.Uses().size() != 1) {
+      return std::nullopt;
+    }
+    if (weights.Get() == topk->Outputs()[0].Get()) {
+      routing.renormalize = false;
+    } else {
+      const auto div = weights.GetDefiningOp();
+      if (!div || div->Code() != kLiteRtOpCodeTflDiv ||
+          div->Inputs().size() != 2 || div->Outputs().size() != 1 ||
+          !HasNoFusedActivation(*div) || !can_absorb(*div, absorbed) ||
+          !has_rows_and_last(div->Inputs()[1], moe.rows, 1)) {
+        return std::nullopt;
+      }
+      absorbed.push_back(div->Get());
+      const Tensor sum_out =
+          strip_reshapes(div->Inputs()[1], div->Get(), absorbed, nullptr);
+      if (is_graph_output(sum_out) || sum_out.Uses().size() != 1) {
+        return std::nullopt;
+      }
+      const auto sum = sum_out.GetDefiningOp();
+      if (!sum || sum->Code() != kLiteRtOpCodeTflSum ||
+          sum->Inputs().size() != 2 || sum->Outputs().size() != 1 ||
+          !can_absorb(*sum, absorbed) ||
+          !has_rows_and_last(sum->Inputs()[0], moe.rows, moe.top_k)) {
+        return std::nullopt;
+      }
+      const auto sum_in_type = sum->Inputs()[0].RankedTensorType();
+      const auto axes = ReadInt32Constant(sum->Inputs()[1]);
+      if (!sum_in_type || !axes || axes->size() != 1) return std::nullopt;
+      const int32_t sum_rank =
+          static_cast<int32_t>(sum_in_type->Layout().Rank());
+      if ((*axes)[0] != -1 && (*axes)[0] != sum_rank - 1) return std::nullopt;
+      absorbed.push_back(sum->Get());
+
+      LiteRtOp div_user = nullptr;
+      LiteRtOp sum_user = nullptr;
+      Tensor div_val =
+          strip_reshapes(div->Inputs()[0], div->Get(), absorbed, &div_user);
+      const Tensor sum_in =
+          strip_reshapes(sum->Inputs()[0], sum->Get(), absorbed, &sum_user);
+      if (div_val.Get() != sum_in.Get() || div_user == sum_user ||
+          is_graph_output(div_val) || div_val.Uses().size() != 2) {
+        return std::nullopt;
+      }
+      if (div_val.Get() != topk->Outputs()[0].Get()) {
+        const auto shared_reshape = div_val.GetDefiningOp();
+        if (!shared_reshape ||
+            shared_reshape->Code() != kLiteRtOpCodeTflReshape ||
+            shared_reshape->Inputs().empty() ||
+            shared_reshape->Outputs().size() != 1 ||
+            !can_absorb(*shared_reshape, absorbed)) {
+          return std::nullopt;
+        }
+        absorbed.push_back(shared_reshape->Get());
+        div_val = strip_reshapes(shared_reshape->Inputs()[0],
+                                 shared_reshape->Get(), absorbed, nullptr);
+        if (div_val.Get() != topk->Outputs()[0].Get() ||
+            is_graph_output(div_val) || div_val.Uses().size() != 1) {
+          return std::nullopt;
+        }
+      }
+      routing.renormalize = true;
+    }
+
+    // 3. Softmax ahead of topk.
+    const Tensor probs =
+        strip_reshapes(topk->Inputs()[0], topk->Get(), absorbed, nullptr);
+    if (is_graph_output(probs) || probs.Uses().size() != 1) {
+      return std::nullopt;
+    }
+    const auto softmax = probs.GetDefiningOp();
+    if (!softmax || !is_plain_softmax(*softmax) ||
+        !can_absorb(*softmax, absorbed)) {
+      return std::nullopt;
+    }
+    absorbed.push_back(softmax->Get());
+
+    // 4. Router logits feeding softmax.
+    const Tensor logits = softmax->Inputs()[0];
+    if (!IsFloatLike(logits.ElementType()) || logits.HasWeights() ||
+        !has_rows_and_last(logits, moe.rows, moe.experts)) {
+      return std::nullopt;
+    }
+    if (const auto x_def = op.Inputs()[0].GetDefiningOp();
+        x_def && std::find(absorbed.begin(), absorbed.end(), x_def->Get()) !=
+                     absorbed.end()) {
+      return std::nullopt;
+    }
+    if (const auto logits_def = logits.GetDefiningOp()) {
+      const auto order_it = op_order_.find(logits_def->Get());
+      if (order_it == op_order_.end() || order_it->second >= moe_order ||
+          std::find(absorbed.begin(), absorbed.end(), logits_def->Get()) !=
+              absorbed.end()) {
+        return std::nullopt;
+      }
+      if (logits_def->Code() == kLiteRtOpCodeTflFullyConnected &&
+          logits_def->Inputs().size() == 2 &&
+          logits_def->Outputs().size() == 1 &&
+          HasNoFusedActivation(*logits_def) &&
+          unlowered_ops_.count(logits_def->Get()) == 0) {
+        routing.producer_fc = logits_def->Get();
+      }
+    }
+    routing.logits = logits;
+    routing.select_bf16_prob = true;
+    return routing;
+  }
+
   // The one op reading `tensor`, through reshapes (collected in `through`);
   // nullopt when anything else reads it or it is a graph output.
   std::optional<Op> SoleUser(Tensor tensor, std::vector<LiteRtOp>* through) {
@@ -13737,33 +13949,56 @@ class TensorRtGraphBuilder {
   struct MoeBlockPlan {
     std::optional<MoeRouting> routing;
     std::optional<MoeBlockFusion> block;
+    std::optional<MoeLogitsRouting> logits_routing;
   };
 
   Expected<void> FindMoeBlocks(const Subgraph& subgraph) {
     if (weight_store_ == nullptr) return {};
+    std::unordered_set<LiteRtTensor> subgraph_outputs;
+    for (const auto& output : subgraph.Outputs()) {
+      subgraph_outputs.insert(output.Get());
+    }
+    size_t logits_candidates = 0;
+    size_t logits_matched = 0;
     for (const auto& op : subgraph.Ops()) {
       if (op.Code() != kLiteRtOpCodeTflCustom) continue;
       const auto moe = ParseMoeCustomOp(op);
       if (!moe.has_value()) continue;
       MoeBlockPlan plan;
       plan.routing = FindMoeRouting(op, *moe);
-      if (!plan.routing.has_value() ||
-          !WeightsInFile(plan.routing->router_weights)) {
+      if (plan.routing.has_value() &&
+          WeightsInFile(plan.routing->router_weights)) {
+        plan.block = FindMoeBlock(op, *moe, *plan.routing);
+        if (plan.block.has_value() &&
+            (!WeightsInFile(plan.block->dense_gate_w) ||
+             !WeightsInFile(plan.block->dense_up_w) ||
+             !WeightsInFile(plan.block->dense_down_w))) {
+          plan.block.reset();
+        }
+        if (plan.block.has_value()) {
+          for (LiteRtOp absorbed : plan.block->absorbed) {
+            unlowered_ops_.insert(absorbed);
+          }
+        }
+        moe_plans_[op.Get()] = std::move(plan);
         continue;
       }
-      plan.block = FindMoeBlock(op, *moe, *plan.routing);
-      if (plan.block.has_value() &&
-          (!WeightsInFile(plan.block->dense_gate_w) ||
-           !WeightsInFile(plan.block->dense_up_w) ||
-           !WeightsInFile(plan.block->dense_down_w))) {
-        plan.block.reset();
-      }
-      if (plan.block.has_value()) {
-        for (LiteRtOp absorbed : plan.block->absorbed) {
+      plan.routing.reset();
+      ++logits_candidates;
+      plan.logits_routing = FindMoeLogitsRouting(op, *moe, subgraph_outputs);
+      if (plan.logits_routing.has_value()) {
+        for (LiteRtOp absorbed : plan.logits_routing->absorbed) {
           unlowered_ops_.insert(absorbed);
         }
+        moe_plans_[op.Get()] = std::move(plan);
+        ++logits_matched;
       }
-      moe_plans_[op.Get()] = std::move(plan);
+    }
+    if (logits_candidates != 0) {
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA TensorRT-RTX matched %zu of %zu moe ops for "
+                 "logits-routed lowering",
+                 logits_matched, logits_candidates);
     }
     return {};
   }
@@ -16001,9 +16236,11 @@ class TensorRtGraphBuilder {
             nvinfer1::DataType::kFLOAT));
     std::optional<MoeRouting> routing;
     std::optional<MoeBlockFusion> planned_block;
+    std::optional<MoeLogitsRouting> logits_routing;
     if (const auto plan = moe_plans_.find(op.Get()); plan != moe_plans_.end()) {
       routing = plan->second.routing;
       planned_block = plan->second.block;
+      logits_routing = plan->second.logits_routing;
     } else {
       routing = FindMoeRouting(op, *moe);
     }
@@ -16119,6 +16356,36 @@ class TensorRtGraphBuilder {
           source, /*routed=*/true, routing->eps, routing->multiplier,
           block.has_value(), block.has_value() ? block->gate_mode : 0,
           block.has_value() ? block->multiplier : 1.0f));
+    } else if (logits_routing.has_value()) {
+      LITERT_ASSIGN_OR_RETURN(auto* x, GetTensor(op.Inputs()[0]));
+      LITERT_ASSIGN_OR_RETURN(x, AddCastTensor(x, nvinfer1::DataType::kBF16));
+      nvinfer1::ITensor* logits = nullptr;
+      int32_t logits_offset = 0;
+      if (logits_routing->producer_fc != nullptr) {
+        if (const auto it =
+                gemv_group_slices_.find(logits_routing->producer_fc);
+            it != gemv_group_slices_.end() && it->second.fused != nullptr &&
+            it->second.fused->getType() == nvinfer1::DataType::kBF16 &&
+            it->second.columns == moe->experts && it->second.offset >= 0 &&
+            it->second.offset <= it->second.stride - moe->experts &&
+            GemmRows(it->second.fused) == moe->rows) {
+          logits = it->second.fused;
+          logits_offset = it->second.offset;
+        }
+      }
+      if (logits == nullptr) {
+        LITERT_ASSIGN_OR_RETURN(logits, GetTensor(logits_routing->logits));
+        LITERT_ASSIGN_OR_RETURN(
+            logits, AddCastTensor(logits, nvinfer1::DataType::kBF16));
+      }
+      plugin.reset(CreateMoePlugin(
+          moe->experts, moe->top_k, moe->model_dim, moe->hidden_dim, moe->gate,
+          source, /*routed=*/false, /*norm_eps=*/-1.0f,
+          /*router_multiplier=*/1.0f, /*block=*/false, /*dense_gate=*/0,
+          /*residual_multiplier=*/1.0f, /*slot_rows=*/false,
+          /*logits_routed=*/true, logits_offset, logits_routing->renormalize,
+          logits_routing->select_bf16_prob));
+      inputs = {x, logits, expert_scale};
     } else {
       LITERT_ASSIGN_OR_RETURN(auto* x, GetTensor(op.Inputs()[0]));
       LITERT_ASSIGN_OR_RETURN(x, AddCastTensor(x, nvinfer1::DataType::kBF16));
@@ -16154,9 +16421,10 @@ class TensorRtGraphBuilder {
                "top_k=%d model_dim=%d hidden_dim=%d rows=%d weights at %llu%s",
                moe->experts, moe->top_k, moe->model_dim, moe->hidden_dim,
                moe->rows, static_cast<unsigned long long>(source.offsets[0]),
-               block.has_value()     ? " (the layer's whole block)"
-               : routing.has_value() ? " (router fused)"
-                                     : "");
+               block.has_value()            ? " (the layer's whole block)"
+               : routing.has_value()        ? " (router fused)"
+               : logits_routing.has_value() ? " (logits routed)"
+                                            : "");
     if (block.has_value()) {
       // The ops the block replaced never lower; its output is the next
       // residual stream, in that tensor's shape (the plugin's output has the

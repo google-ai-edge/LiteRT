@@ -89,12 +89,20 @@ struct MoeExpertSource {
 // and written once per routed expert ahead of the GEMM instead, with the same
 // output. The plugin serializes which, and the workspace it asks for is that
 // way's.
+// `logits_routed` (mutually exclusive with `routed`, `block`, and `slot_rows`):
+// the plugin routes directly from BF16 router logits
+// (LiteRtNvidiaLaunchMoeInt4BlockLogits). Its inputs are then x BF16, logits
+// BF16 [..., stride] (reading columns [logits_offset, logits_offset + experts)
+// per row), and per_expert_scale FP32 [experts]. The logits routing fields are
+// serialized only when `logits_routed` is set.
 nvinfer1::IPluginV3* CreateMoePlugin(
     int32_t experts, int32_t top_k, int32_t model_dim, int32_t hidden_dim,
     int32_t gate, const MoeExpertSource& source, bool routed = false,
     float norm_eps = -1.0f, float router_multiplier = 1.0f, bool block = false,
     int32_t dense_gate = 0, float residual_multiplier = 1.0f,
-    bool slot_rows = false) noexcept;
+    bool slot_rows = false, bool logits_routed = false,
+    int32_t logits_offset = 0, bool logits_renormalize = true,
+    bool select_bf16_prob = false) noexcept;
 
 // The slot-rows form of `plugin`, a layer block of this file, sharing its
 // expert arena; null for any other plugin.
