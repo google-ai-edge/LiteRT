@@ -166,6 +166,7 @@ cc_library(
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
     ] + select({
         "//litert:without_builtin_ops": [],
         "//conditions:default": [
@@ -299,6 +300,7 @@ cc_test(
         "//litert/core/util:flatbuffer_tools",
         "//tflite/converter/schema:schema_fbs",
         "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
     ],
 )

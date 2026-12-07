@@ -232,6 +232,23 @@ TEST(ModelQuantizationTypeTest, CloneBlockWiseQuantizationSymmetric) {
   EXPECT_EQ(dest_sg.Tensors().size(), 2);
 }
 
+TEST(ModelQuantizationTypeTest, CloneBlockWiseQuantizationKeepsBlockShape) {
+  static constexpr int32_t kBlockShape[] = {2, 16};
+  LiteRtSubgraphT src_sg;
+  LiteRtSubgraphT dest_sg;
+
+  auto& src_scales = src_sg.EmplaceTensor();
+  auto& src_weight = src_sg.EmplaceTensor();
+  src_weight.SetQarams(
+      MakeBlockWiseQuantization(&src_scales, nullptr, /*block_size=*/0));
+  src_weight.SetBlockShape(kBlockShape);
+
+  auto dest_weight_or = MakeClone(dest_sg, src_weight);
+  ASSERT_TRUE(dest_weight_or.HasValue());
+  EXPECT_THAT(dest_weight_or.Value()->BlockShape(),
+              ElementsAreArray(kBlockShape));
+}
+
 TEST(ModelQuantizationTypeTest, CloneNoneQuantization) {
   LiteRtSubgraphT src_sg;
   LiteRtSubgraphT dest_sg;

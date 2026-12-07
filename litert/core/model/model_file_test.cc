@@ -71,8 +71,10 @@ namespace {
 
 using ::litert::testing::GetTestFilePath;
 using ::testing::Each;
+using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::FloatEq;
+using ::testing::IsEmpty;
 using ::testing::Values;
 using ::testing::litert::IsError;
 using ::testing::litert::IsOkAndHolds;
@@ -703,6 +705,251 @@ TEST(ModelTestCCApi, QwenBlockWiseQuantization) {
   EXPECT_EQ(q_params.block_size, 32);
 
   ASSERT_NE(q_params.scales, nullptr);
+}
+
+// Tensor indices of the model `MakeBlockWiseFullyConnectedModel` builds.
+constexpr int32_t kBlockWiseInputIndex = 0;
+constexpr int32_t kBlockWiseScalesIndex = 1;
+constexpr int32_t kBlockWiseWeightsIndex = 2;
+constexpr int32_t kBlockWiseOutputIndex = 3;
+
+// A model with one fully connected op whose INT4 weights [4, 64] have
+// block-wise quantization with `block_size` and `block_shape`, no zero points
+// and FLOAT16 scales of `scales_shape`.
+OwningBufferRef<uint8_t> MakeBlockWiseFullyConnectedModel(
+    int32_t block_size, std::vector<int32_t> block_shape,
+    std::vector<int32_t> scales_shape) {
+  static constexpr int32_t kRows = 4;
+  static constexpr int32_t kCols = 64;
+
+  TflModel tfl_model;
+  tfl_model.version = 3;
+  // Buffer 0 is the empty buffer of tensors without data.
+  tfl_model.buffers.push_back(std::make_unique<tflite::BufferT>());
+  auto& subgraph =
+      *tfl_model.subgraphs.emplace_back(std::make_unique<tflite::SubGraphT>());
+
+  // Tensors are added in the order of their indices above.
+  const auto add_tensor = [&](std::string name, tflite::TensorType type,
+                              std::vector<int32_t> shape, size_t bytes) {
+    auto& tensor =
+        *subgraph.tensors.emplace_back(std::make_unique<tflite::TensorT>());
+    tensor.name = std::move(name);
+    tensor.type = type;
+    tensor.shape = std::move(shape);
+    if (bytes != 0) {
+      tensor.buffer = tfl_model.buffers.size();
+      tfl_model.buffers.emplace_back(std::make_unique<tflite::BufferT>())
+          ->data.assign(bytes, 0);
+    }
+  };
+
+  size_t num_scales = 1;
+  for (const int32_t dim : scales_shape) {
+    num_scales *= dim;
+  }
+  add_tensor("input", tflite::TensorType_FLOAT32, {1, kCols}, /*bytes=*/0);
+  add_tensor("scales", tflite::TensorType_FLOAT16, std::move(scales_shape),
+             num_scales * sizeof(uint16_t));
+  add_tensor("weights", tflite::TensorType_INT4, {kRows, kCols},
+             kRows * kCols / 2);
+  add_tensor("output", tflite::TensorType_FLOAT32, {1, kRows}, /*bytes=*/0);
+
+  tflite::BlockwiseQuantizationT blockwise;
+  blockwise.scales = kBlockWiseScalesIndex;
+  blockwise.zero_points = -1;
+  blockwise.block_size = block_size;
+  blockwise.block_shape = std::move(block_shape);
+  auto quantization = std::make_unique<tflite::QuantizationParametersT>();
+  quantization->details.Set(std::move(blockwise));
+  subgraph.tensors[kBlockWiseWeightsIndex]->quantization =
+      std::move(quantization);
+
+  auto& op_code = *tfl_model.operator_codes.emplace_back(
+      std::make_unique<tflite::OperatorCodeT>());
+  op_code.builtin_code = tflite::BuiltinOperator_FULLY_CONNECTED;
+  op_code.deprecated_builtin_code = tflite::BuiltinOperator_FULLY_CONNECTED;
+
+  auto& op =
+      *subgraph.operators.emplace_back(std::make_unique<tflite::OperatorT>());
+  op.opcode_index = 0;
+  op.inputs = {kBlockWiseInputIndex, kBlockWiseWeightsIndex};
+  op.outputs = {kBlockWiseOutputIndex};
+  op.builtin_options.Set(tflite::FullyConnectedOptionsT());
+  subgraph.inputs = {kBlockWiseInputIndex};
+  subgraph.outputs = {kBlockWiseOutputIndex};
+
+  return SerializeFlatbuffer(tfl_model);
+}
+
+TEST(ModelLoadTest, BlockWiseBlockShapeAlongLastDimension) {
+  // The block shape alone holds the blocks: there is no block size.
+  auto serialized = MakeBlockWiseFullyConnectedModel(
+      /*block_size=*/0, /*block_shape=*/{1, 32}, /*scales_shape=*/{4, 2});
+  auto litert_model = LoadModelFromBuffer(serialized);
+  ASSERT_TRUE(litert_model);
+
+  auto& subgraph = litert_model->get()->Subgraph(0);
+  auto& weights = subgraph.Tensor(kBlockWiseWeightsIndex);
+  ASSERT_EQ(weights.Qparams().first, kLiteRtQuantizationBlockWise);
+  EXPECT_THAT(weights.BlockShape(), ElementsAre(1, 32));
+
+  // The C API gets the block size the block shape is equivalent to.
+  LiteRtQuantizationBlockWise block_wise;
+  LITERT_ASSERT_OK(LiteRtGetBlockWiseQuantization(&weights, &block_wise));
+  EXPECT_EQ(block_wise.block_size, 32);
+  EXPECT_EQ(block_wise.scales, &subgraph.Tensor(kBlockWiseScalesIndex));
+  EXPECT_EQ(block_wise.zero_points, nullptr);
+}
+
+TEST(ModelLoadTest, BlockWiseBlockShapeSupersedesBlockSize) {
+  auto serialized = MakeBlockWiseFullyConnectedModel(
+      /*block_size=*/16, /*block_shape=*/{1, 32}, /*scales_shape=*/{4, 2});
+  auto litert_model = LoadModelFromBuffer(serialized);
+  ASSERT_TRUE(litert_model);
+
+  const auto& weights =
+      litert_model->get()->Subgraph(0).Tensor(kBlockWiseWeightsIndex);
+  ASSERT_EQ(weights.Qparams().first, kLiteRtQuantizationBlockWise);
+  EXPECT_EQ(weights.Qparams().second.block_wise.block_size, 32);
+  EXPECT_THAT(weights.BlockShape(), ElementsAre(1, 32));
+}
+
+TEST(ModelLoadTest, BlockWiseBlockShapeAcrossDimensionsHasNoBlockSize) {
+  // Blocks of [2, 16] have as many scales as blocks of 32 along the last
+  // dimension, but are not blocks along the last dimension, whatever the block
+  // size next to them says.
+  for (const int32_t block_size : {0, 16, 32}) {
+    auto serialized = MakeBlockWiseFullyConnectedModel(
+        block_size, /*block_shape=*/{2, 16}, /*scales_shape=*/{2, 4});
+    auto litert_model = LoadModelFromBuffer(serialized);
+    ASSERT_TRUE(litert_model);
+
+    const auto& weights =
+        litert_model->get()->Subgraph(0).Tensor(kBlockWiseWeightsIndex);
+    ASSERT_EQ(weights.Qparams().first, kLiteRtQuantizationBlockWise);
+    EXPECT_EQ(weights.Qparams().second.block_wise.block_size, 0);
+    EXPECT_THAT(weights.BlockShape(), ElementsAre(2, 16));
+  }
+}
+
+TEST(ModelLoadTest, BlockWiseBlockSizeHasNoBlockShape) {
+  auto serialized = MakeBlockWiseFullyConnectedModel(
+      /*block_size=*/32, /*block_shape=*/{}, /*scales_shape=*/{4, 2});
+  auto litert_model = LoadModelFromBuffer(serialized);
+  ASSERT_TRUE(litert_model);
+
+  const auto& weights =
+      litert_model->get()->Subgraph(0).Tensor(kBlockWiseWeightsIndex);
+  ASSERT_EQ(weights.Qparams().first, kLiteRtQuantizationBlockWise);
+  EXPECT_EQ(weights.Qparams().second.block_wise.block_size, 32);
+  EXPECT_THAT(weights.BlockShape(), IsEmpty());
+}
+
+TEST(ModelLoadTest, RejectsInvalidBlockWiseBlockShape) {
+  // Not one entry per dimension of the weights.
+  auto wrong_rank = MakeBlockWiseFullyConnectedModel(
+      /*block_size=*/0, /*block_shape=*/{32}, /*scales_shape=*/{4, 2});
+  EXPECT_THAT(LoadModelFromBuffer(wrong_rank),
+              IsError(kLiteRtStatusErrorInvalidFlatbuffer));
+
+  auto not_positive = MakeBlockWiseFullyConnectedModel(
+      /*block_size=*/0, /*block_shape=*/{1, 0}, /*scales_shape=*/{4, 2});
+  EXPECT_THAT(LoadModelFromBuffer(not_positive),
+              IsError(kLiteRtStatusErrorInvalidFlatbuffer));
+}
+
+struct BlockWiseRoundTripParam {
+  int32_t block_size;
+  std::vector<int32_t> block_shape;
+  std::vector<int32_t> scales_shape;
+  // What the serialized model holds, as does the model loaded from it.
+  int32_t expected_block_size;
+};
+
+class BlockWiseRoundTripTest
+    : public ::testing::TestWithParam<BlockWiseRoundTripParam> {};
+
+TEST_P(BlockWiseRoundTripTest, SerializesBlockSizeAndBlockShape) {
+  const BlockWiseRoundTripParam& param = GetParam();
+  auto original = MakeBlockWiseFullyConnectedModel(
+      param.block_size, param.block_shape, param.scales_shape);
+  auto litert_model = LoadModelFromBuffer(original);
+  ASSERT_TRUE(litert_model);
+
+  auto serialized = SerializeModel(std::move(*litert_model->get()));
+  ASSERT_TRUE(serialized);
+  EXPECT_TRUE(VerifyFlatbuffer(serialized->Span()));
+
+  auto flatbuffer = FlatbufferWrapper::CreateFromBuffer(*serialized);
+  ASSERT_TRUE(flatbuffer);
+  auto tfl_model = flatbuffer->get()->Unpack();
+  const auto& tfl_tensors = tfl_model->subgraphs[0]->tensors;
+  ASSERT_EQ(tfl_tensors[kBlockWiseWeightsIndex]->name, "weights");
+  ASSERT_NE(tfl_tensors[kBlockWiseWeightsIndex]->quantization, nullptr);
+  const auto* details = tfl_tensors[kBlockWiseWeightsIndex]
+                            ->quantization->details.AsBlockwiseQuantization();
+  ASSERT_NE(details, nullptr);
+  EXPECT_EQ(details->block_size, param.expected_block_size);
+  EXPECT_THAT(details->block_shape, ElementsAreArray(param.block_shape));
+  EXPECT_EQ(details->scales, kBlockWiseScalesIndex);
+  EXPECT_EQ(details->zero_points, -1);
+
+  auto reloaded = LoadModelFromBuffer(*serialized);
+  ASSERT_TRUE(reloaded);
+  const auto& weights =
+      reloaded->get()->Subgraph(0).Tensor(kBlockWiseWeightsIndex);
+  ASSERT_EQ(weights.Qparams().first, kLiteRtQuantizationBlockWise);
+  EXPECT_EQ(weights.Qparams().second.block_wise.block_size,
+            param.expected_block_size);
+  EXPECT_THAT(weights.BlockShape(), ElementsAreArray(param.block_shape));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    BlockWiseRoundTripTest, BlockWiseRoundTripTest,
+    Values(
+        // A block size alone stays a block size alone.
+        BlockWiseRoundTripParam{/*block_size=*/32,
+                                /*block_shape=*/{},
+                                /*scales_shape=*/{4, 2},
+                                /*expected_block_size=*/32},
+        // A block shape along the last dimension stays, with the block size
+        // it is equivalent to for readers that only know the block size.
+        BlockWiseRoundTripParam{/*block_size=*/0,
+                                /*block_shape=*/{1, 32},
+                                /*scales_shape=*/{4, 2},
+                                /*expected_block_size=*/32},
+        // A block shape across dimensions stays, without a block size.
+        BlockWiseRoundTripParam{/*block_size=*/0,
+                                /*block_shape=*/{2, 16},
+                                /*scales_shape=*/{2, 4},
+                                /*expected_block_size=*/0}));
+
+// A block shape has one entry per dimension of its tensor. When the tensor gets
+// a type of another rank after loading, the block shape no longer fits and is
+// not written, and the block size stays.
+TEST(ModelSerializeTest, DropsBlockWiseBlockShapeOfAnotherRank) {
+  static constexpr int32_t kNewDims[] = {4, 1, 64};
+  auto original = MakeBlockWiseFullyConnectedModel(
+      /*block_size=*/0, /*block_shape=*/{1, 32}, /*scales_shape=*/{4, 2});
+  auto litert_model = LoadModelFromBuffer(original);
+  ASSERT_TRUE(litert_model);
+  auto& weights =
+      litert_model->get()->Subgraph(0).Tensor(kBlockWiseWeightsIndex);
+  ASSERT_THAT(weights.BlockShape(), ElementsAre(1, 32));
+  weights.SetType(MakeRankedTensorType(kLiteRtElementTypeInt4, kNewDims));
+
+  auto serialized = SerializeModel(std::move(*litert_model->get()));
+  ASSERT_TRUE(serialized);
+  EXPECT_TRUE(VerifyFlatbuffer(serialized->Span()));
+
+  auto reloaded = LoadModelFromBuffer(*serialized);
+  ASSERT_TRUE(reloaded);
+  const auto& reloaded_weights =
+      reloaded->get()->Subgraph(0).Tensor(kBlockWiseWeightsIndex);
+  ASSERT_EQ(reloaded_weights.Qparams().first, kLiteRtQuantizationBlockWise);
+  EXPECT_EQ(reloaded_weights.Qparams().second.block_wise.block_size, 32);
+  EXPECT_THAT(reloaded_weights.BlockShape(), IsEmpty());
 }
 
 TEST(ModelSerializeTest, WithOffsetTensorBuffer) {

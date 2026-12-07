@@ -223,6 +223,22 @@ inline Quantization MakeBlockWiseQuantization(LiteRtTensor scales,
   return res;
 }
 
+// The `LiteRtQuantizationBlockWise::block_size` that the N-D `block_shape` of
+// block-wise quantization is equivalent to: B for [1, ..., 1, B], which blocks
+// only the last dimension. Returns 0 if `block_shape` is empty or blocks any
+// other dimension, which a block size cannot express.
+inline int32_t BlockSizeFromBlockShape(absl::Span<const int32_t> block_shape) {
+  if (block_shape.empty() || block_shape.back() <= 0) {
+    return 0;
+  }
+  for (size_t i = 0; i + 1 < block_shape.size(); ++i) {
+    if (block_shape[i] != 1) {
+      return 0;
+    }
+  }
+  return block_shape.back();
+}
+
 //
 // Tensor
 //
@@ -395,6 +411,18 @@ class LiteRtTensorT {
     quantization_.first = type_id;
   }
 
+  // The N-D block shape of block-wise quantization, one entry per dimension of
+  // this tensor, or empty if the quantization has none. The ABI stable
+  // `LiteRtQuantizationBlockWise` only has a block size along the last
+  // dimension (see `BlockSizeFromBlockShape`), so the block shape a model was
+  // loaded with is kept here to serialize it back.
+  absl::Span<const int32_t> BlockShape() const { return block_shape_; }
+
+  // Update the N-D block shape of block-wise quantization.
+  void SetBlockShape(absl::Span<const int32_t> block_shape) {
+    block_shape_.assign(block_shape.begin(), block_shape.end());
+  }
+
   // Get the tensor type of this tensor.
   const TensorType& Type() const { return tensor_type_; }
   TensorType& Type() { return tensor_type_; }
@@ -463,6 +491,7 @@ class LiteRtTensorT {
 
   LiteRtWeightsT weights_;
   Quantization quantization_;
+  std::vector<int32_t> block_shape_;
   TensorType tensor_type_;
 
   std::string name_;

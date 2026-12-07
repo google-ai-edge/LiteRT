@@ -136,7 +136,8 @@ MapQuantizationDetail<LiteRtQuantizationPerChannel>(
 
 Expected<TflQuantizationPtr> MapQuantizationBlockWise(
     const LiteRtQuantizationBlockWise& litert_quantization,
-    const absl::flat_hash_map<LiteRtTensor, int32_t>& tensor_map) {
+    const absl::flat_hash_map<LiteRtTensor, int32_t>& tensor_map,
+    absl::Span<const int32_t> block_shape) {
   auto tfl_quantization = std::make_unique<TflQuantization>();
 
   auto blockwise_details = std::make_unique<tflite::BlockwiseQuantizationT>();
@@ -164,6 +165,16 @@ Expected<TflQuantizationPtr> MapQuantizationBlockWise(
 
   blockwise_details->block_size = litert_quantization.block_size;
 
+  // The block shape generalizes the block size, and readers ignore the block
+  // size once there is a block shape. Write the block shape only while the
+  // block size still agrees with it, so that a tensor whose block size changed
+  // is not serialized with the block shape it was loaded with.
+  if (!block_shape.empty() &&
+      BlockSizeFromBlockShape(block_shape) == litert_quantization.block_size) {
+    blockwise_details->block_shape.assign(block_shape.begin(),
+                                          block_shape.end());
+  }
+
   tfl_quantization->details.type =
       tflite::QuantizationDetails_BlockwiseQuantization;
   tfl_quantization->details.value = blockwise_details.release();
@@ -184,7 +195,8 @@ Expected<TflTensorType> MapTensorType(const TensorType& litert_tensor_type) {
 
 Expected<TflQuantizationPtr> MapQuantization(
     const Quantization& litert_quantization,
-    const absl::flat_hash_map<LiteRtTensor, int32_t>& tensor_map) {
+    const absl::flat_hash_map<LiteRtTensor, int32_t>& tensor_map,
+    absl::Span<const int32_t> block_shape) {
   switch (litert_quantization.first) {
     case kLiteRtQuantizationNone:
       return TflQuantizationPtr(nullptr);
@@ -194,7 +206,7 @@ Expected<TflQuantizationPtr> MapQuantization(
       return MapQuantizationDetail(litert_quantization.second.per_channel);
     case kLiteRtQuantizationBlockWise:
       return MapQuantizationBlockWise(litert_quantization.second.block_wise,
-                                      tensor_map);
+                                      tensor_map, block_shape);
     default:
       return Error(kLiteRtStatusErrorUnsupported);
   }

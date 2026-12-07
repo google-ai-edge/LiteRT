@@ -106,6 +106,21 @@ TEST(BuilderTest, BuildRuntimeTensorFromExistingTensor) {
   EXPECT_EQ(builder.Subgraph().Tensors().size(), 1);
 }
 
+TEST(BuilderTest, BuildTensorFromExistingTensorKeepsBlockShape) {
+  static constexpr int32_t kBlockShape[] = {2, 16};
+  LiteRtSubgraphT subgraph;
+  auto& scales = subgraph.EmplaceTensor();
+  auto& tensor = subgraph.EmplaceTensor();
+  tensor.SetQarams(
+      MakeBlockWiseQuantization(&scales, nullptr, /*block_size=*/0));
+  tensor.SetBlockShape(kBlockShape);
+
+  LiteRtBuilderT builder;
+  auto& built_tensor = builder.BuildTensor(tensor);
+
+  EXPECT_THAT(built_tensor.BlockShape(), ElementsAreArray(kBlockShape));
+}
+
 TEST(BuilderTest, BuildTensorWithExistingTensorWithWeights) {
   LiteRtSubgraphT subgraph;
   auto& tensor = subgraph.EmplaceTensor();

@@ -249,7 +249,17 @@ LiteRtStatus PackTensor(SerializationContext& builder,
   tfl_tensor.shape_signature.assign(tfl_shape.shape_signature.begin(),
                                     tfl_shape.shape_signature.end());
 
-  auto tfl_quantization = MapQuantization(litert_tensor.Qparams(), tensor_map);
+  // A block shape has one entry per dimension of its tensor. The one a tensor
+  // was loaded with does not fit a tensor whose type got another rank since,
+  // and is then not written.
+  auto block_shape = litert_tensor.BlockShape();
+  if (const auto ranked = litert_tensor.Ranked();
+      ranked && ranked->layout.rank != 0 &&
+      ranked->layout.rank != block_shape.size()) {
+    block_shape = {};
+  }
+  auto tfl_quantization =
+      MapQuantization(litert_tensor.Qparams(), tensor_map, block_shape);
   if (!tfl_quantization) {
     return tfl_quantization.Error().Status();
   }

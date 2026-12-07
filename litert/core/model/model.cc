@@ -392,8 +392,10 @@ LiteRtTensorT& LiteRtBuilderT::BuildTensor(const LiteRtWeightsT& weights,
 }
 
 LiteRtTensorT& LiteRtBuilderT::BuildTensor(const LiteRtTensorT& src) {
-  return BuildTensor(src.Weights(), src.Qparams(), src.Type(),
-                     std::string(src.Name()));
+  LiteRtTensorT& tensor = BuildTensor(src.Weights(), src.Qparams(), src.Type(),
+                                      std::string(src.Name()));
+  tensor.SetBlockShape(src.BlockShape());
+  return tensor;
 }
 
 LiteRtOpT& LiteRtBuilderT::BuildOp(LiteRtOpCode code,
@@ -606,6 +608,7 @@ bool IsTensorDead(const LiteRtTensorT& tensor) {
 void CloneTo(const LiteRtTensorT& src, LiteRtTensorT& dest) {
   dest.SetName({src.Name().cbegin(), src.Name().cend()});
   dest.SetQarams(src.Qparams());
+  dest.SetBlockShape(src.BlockShape());
   dest.SetType(src.Type());
   dest.SetTensorIndex(src.TensorIndex());
 
