@@ -124,14 +124,15 @@ __device__ __forceinline__ void WaitForKernelBefore() {
 // row's RMS after the reduction. With kDependentLaunch, the thread's first
 // weights are asked for before the wait on the kernel before: the weights
 // are not its output, the activations are.
+// Explicit-tid variant of AccumulateTile: `tid` replaces `threadIdx.x` so a
+// multi-warp CTA (e.g. one warp per routed slot in MoeDownFusedKernel) can assign
+// distinct warps independent tiles using local lane indices `0..Threads-1`.
 template <typename T, int Rows, int Threads, int TileRows = kTileRows,
           bool kCompact = false, bool kDependentLaunch = false>
-__device__ __forceinline__ void AccumulateTile(const WeightTile& tile,
-                                               const ActivationRows<T>& act,
-                                               int input_size,
-                                               float acc[Rows][TileRows],
-                                               const float* norm_scale = nullptr,
-                                               float* squares = nullptr) {
+__device__ __forceinline__ void AccumulateTileWithTid(
+    const WeightTile& tile, const ActivationRows<T>& act, int input_size,
+    int tid, float acc[Rows][TileRows], const float* norm_scale = nullptr,
+    float* squares = nullptr) {
   const int blocks = input_size / kBlock;
   const T* rows[Rows];
 #pragma unroll
@@ -149,7 +150,7 @@ __device__ __forceinline__ void AccumulateTile(const WeightTile& tile,
                        : __float2half(0.0f);
     }
   }
-  for (int b = threadIdx.x; b < blocks; b += Threads) {
+  for (int b = tid; b < blocks; b += Threads) {
     uint4 words[TileRows];
     float scales[TileRows];
 #pragma unroll
@@ -170,7 +171,7 @@ __device__ __forceinline__ void AccumulateTile(const WeightTile& tile,
       }
     }
     if constexpr (kDependentLaunch) {
-      if (b == threadIdx.x) WaitForKernelBefore();
+      if (b == tid) WaitForKernelBefore();
     }
 #pragma unroll
     for (int w = 0; w < 4; ++w) {
@@ -215,15 +216,26 @@ __device__ __forceinline__ void AccumulateTile(const WeightTile& tile,
   }
 }
 
-// Reduces acc over the CTA: afterwards thread 0 holds the tile sums in
-// acc[r][i] (other threads: unspecified). `warp_sums` is shared memory of
-// Rows * kTileRows * (Threads / 32) floats, unused by a single warp.
+template <typename T, int Rows, int Threads, int TileRows = kTileRows,
+          bool kCompact = false, bool kDependentLaunch = false>
+__device__ __forceinline__ void AccumulateTile(const WeightTile& tile,
+                                               const ActivationRows<T>& act,
+                                               int input_size,
+                                               float acc[Rows][TileRows],
+                                               const float* norm_scale = nullptr,
+                                               float* squares = nullptr) {
+  AccumulateTileWithTid<T, Rows, Threads, TileRows, kCompact, kDependentLaunch>(
+      tile, act, input_size, threadIdx.x, acc, norm_scale, squares);
+}
+
+// Explicit-tid variant of ReduceTile: afterwards local `tid == 0` holds the
+// tile sums in acc[r][i]. `warp_sums` is unused when `Threads <= kWarpSize`.
 template <int Rows, int Threads, int TileRows = kTileRows>
-__device__ __forceinline__ void ReduceTile(float acc[Rows][TileRows],
-                                           float* warp_sums) {
+__device__ __forceinline__ void ReduceTileWithTid(float acc[Rows][TileRows],
+                                                  float* warp_sums, int tid) {
   constexpr int kWarps = Threads / kWarpSize;
-  const int lane = threadIdx.x % kWarpSize;
-  const int warp = threadIdx.x / kWarpSize;
+  const int lane = tid % kWarpSize;
+  const int warp = tid / kWarpSize;
 #pragma unroll
   for (int offset = kWarpSize / 2; offset > 0; offset /= 2) {
 #pragma unroll
@@ -245,7 +257,7 @@ __device__ __forceinline__ void ReduceTile(float acc[Rows][TileRows],
       }
     }
     __syncthreads();
-    if (threadIdx.x == 0) {
+    if (tid == 0) {
 #pragma unroll
       for (int r = 0; r < Rows; ++r) {
 #pragma unroll
@@ -256,6 +268,71 @@ __device__ __forceinline__ void ReduceTile(float acc[Rows][TileRows],
             sum += warp_sums[(r * TileRows + i) * kWarps + source];
           }
           acc[r][i] = sum;
+        }
+      }
+    }
+  }
+}
+
+// Reduces acc over the CTA: afterwards thread 0 holds the tile sums in
+// acc[r][i] (other threads: unspecified). `warp_sums` is shared memory of
+// Rows * kTileRows * (Threads / 32) floats, unused by a single warp.
+template <int Rows, int Threads, int TileRows = kTileRows>
+__device__ __forceinline__ void ReduceTile(float acc[Rows][TileRows],
+                                           float* warp_sums) {
+  ReduceTileWithTid<Rows, Threads, TileRows>(acc, warp_sums, threadIdx.x);
+}
+
+// Dual-tile reduction sharing one warp-reduce barrier across `acc0` and
+// `acc1`; preserves exact per-tile reduction order. `warp_sums` holds
+// 2 * Rows * TileRows * (Threads / 32) floats (unused when `Threads <= 32`).
+template <int Rows, int Threads, int TileRows = kTileRows>
+__device__ __forceinline__ void ReduceTile2(float acc0[Rows][TileRows],
+                                            float acc1[Rows][TileRows],
+                                            float* warp_sums) {
+  constexpr int kWarps = Threads / kWarpSize;
+  const int lane = threadIdx.x % kWarpSize;
+  const int warp = threadIdx.x / kWarpSize;
+#pragma unroll
+  for (int offset = kWarpSize / 2; offset > 0; offset /= 2) {
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+      for (int i = 0; i < TileRows; ++i) {
+        acc0[r][i] += __shfl_down_sync(kFullWarpMask, acc0[r][i], offset);
+        acc1[r][i] += __shfl_down_sync(kFullWarpMask, acc1[r][i], offset);
+      }
+    }
+  }
+  if constexpr (kWarps > 1) {
+    if (lane == 0) {
+#pragma unroll
+      for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+        for (int i = 0; i < TileRows; ++i) {
+          warp_sums[(r * TileRows + i) * kWarps + warp] = acc0[r][i];
+          warp_sums[(Rows * TileRows + r * TileRows + i) * kWarps + warp] =
+              acc1[r][i];
+        }
+      }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+#pragma unroll
+      for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+        for (int i = 0; i < TileRows; ++i) {
+          float sum0 = 0.0f;
+          float sum1 = 0.0f;
+#pragma unroll
+          for (int source = 0; source < kWarps; ++source) {
+            sum0 += warp_sums[(r * TileRows + i) * kWarps + source];
+            sum1 +=
+                warp_sums[(Rows * TileRows + r * TileRows + i) * kWarps +
+                          source];
+          }
+          acc0[r][i] = sum0;
+          acc1[r][i] = sum1;
         }
       }
     }

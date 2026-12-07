@@ -19,6 +19,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -200,6 +201,21 @@ bool PrefillRowGatingEnabled() {
   return enabled;
 }
 
+// Runtime toggle for MoE decode/verify kernel optimizations (default ON;
+// LITERT_NVIDIA_MOE_DECODE_OPT=0 disables). Read once at init.
+std::atomic<int32_t> g_moe_decode_opt_override{-1};
+
+bool MoeDecodeOptEnabled() {
+  const int32_t override_value =
+      g_moe_decode_opt_override.load(std::memory_order_relaxed);
+  if (override_value >= 0) return override_value != 0;
+  static const bool enabled = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_MOE_DECODE_OPT");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+  }();
+  return enabled;
+}
+
 template <int Rows, int Threads, int Gate>
 cudaError_t LaunchDense(const __nv_bfloat16* activation,
                         const uint8_t* weights, const __half* scales,
@@ -253,6 +269,15 @@ cudaError_t LaunchDense(const __nv_bfloat16* activation,
     }
     return launch(std::integral_constant<int, 2>());
   } else {
+    if constexpr (Rows <= kLiteRtNvidiaInt4BlockGemvMaxRows && Threads <= 96 &&
+                  Gate == 0) {
+      // Narrow decode/verify projections (e.g. [128..256] MoE router logits):
+      // 1 row/CTA doubles CTA count to saturate multi-SM GPUs without
+      // changing sums.
+      if (output_size >= 128 && output_size <= 256 && MoeDecodeOptEnabled()) {
+        return launch(std::integral_constant<int, 1>());
+      }
+    }
     if (output_size >= kDenseMinCtas * kTileRows) {
       return launch(std::integral_constant<int, kTileRows>());
     }
@@ -622,7 +647,13 @@ __device__ __forceinline__ int RouteRow(const __nv_bfloat16* __restrict__ src,
       indices[j] = best_e;
       weights[j] = probability;
     }
-    if (best_e % kWarpSize == lane) values[best_e / kWarpSize] = -1.0f;
+    if (best_e % kWarpSize == lane) {
+      const int best_i = best_e / kWarpSize;
+#pragma unroll
+      for (int i = 0; i < kPerLane; ++i) {
+        if (i == best_i) values[i] = -1.0f;
+      }
+    }
   }
   if (write && lane == 0 && renormalize != 0) {
     if (select_bf16_prob != 0) {
@@ -678,6 +709,46 @@ __global__ void MoeRouteKernel(const __nv_bfloat16* __restrict__ logits,
       experts, top_k, /*slot=*/0, renormalize, select_bf16_prob, /*write=*/true,
       lane, top_indices + static_cast<size_t>(row) * top_k,
       top_weights + static_cast<size_t>(row) * top_k);
+}
+
+// Decoupled decode routing (`!GroupsRows && logits != nullptr`): one warp per
+// row selects top-k indices and weights once rather than repeating routing inside
+// every MoeHiddenKernel CTA.
+template <int kPerLane>
+__global__ void __launch_bounds__(kWarpSize)
+    MoeRouteSelectKernel(const __nv_bfloat16* __restrict__ logits, int experts,
+                         int top_k, int renormalize, int logits_offset,
+                         int logits_stride, int select_bf16_prob,
+                         int32_t* __restrict__ route_indices,
+                         float* __restrict__ route_weights) {
+  const int row = blockIdx.x;
+  const __nv_bfloat16* src =
+      logits + static_cast<size_t>(row) * logits_stride + logits_offset;
+  RouteRow<kPerLane>(src, experts, top_k, /*slot=*/0, renormalize,
+                     select_bf16_prob, /*write=*/true, threadIdx.x,
+                     route_indices + static_cast<size_t>(row) * top_k,
+                     route_weights + static_cast<size_t>(row) * top_k);
+}
+
+inline void LaunchRouteSelectKernel(
+    const __nv_bfloat16* logits, int rows, int experts, int top_k,
+    int renormalize, int logits_offset, int logits_stride, int select_bf16_prob,
+    int32_t* route_indices, float* route_weights, cudaStream_t stream) {
+  if (experts <= 4 * kWarpSize) {
+    MoeRouteSelectKernel<4><<<rows, kWarpSize, 0, stream>>>(
+        logits, experts, top_k, renormalize, logits_offset, logits_stride,
+        select_bf16_prob, route_indices, route_weights);
+  } else if (experts <= 8 * kWarpSize) {
+    MoeRouteSelectKernel<8><<<rows, kWarpSize, 0, stream>>>(
+        logits, experts, top_k, renormalize, logits_offset, logits_stride,
+        select_bf16_prob, route_indices, route_weights);
+  } else {
+    MoeRouteSelectKernel<kMaxExperts / kWarpSize>
+        <<<rows, kWarpSize, 0, stream>>>(logits, experts, top_k, renormalize,
+                                         logits_offset, logits_stride,
+                                         select_bf16_prob, route_indices,
+                                         route_weights);
+  }
 }
 
 // Decode: grid (hidden_dim / kTileRows, rows * top_k). hidden[pair][o] =
@@ -761,6 +832,140 @@ __global__ void __launch_bounds__(Threads)
   }
 }
 
+// Single-pass TileRows=4 hidden projection for large routed workloads: loads
+// `activation` and `norm_scale` once per K-block and accumulates both gate and
+// up in the exact FP32 fmaf order of AccumulateTile while halving tile live
+// registers and doubling CTA concurrency.
+constexpr int kSinglePassTileRows = 4;
+
+template <int Threads, bool kCompact>
+__global__ void __launch_bounds__(Threads)
+    MoeHiddenSinglePassKernel(const __nv_bfloat16* __restrict__ activation,
+                              const int32_t* __restrict__ top_indices,
+                              const float* __restrict__ norm_scale,
+                              float norm_eps, LiteRtNvidiaMoeArena arena,
+                              LiteRtNvidiaMoeShape shape,
+                              float* __restrict__ hidden) {
+  constexpr int kWarps = Threads / kWarpSize;
+  __shared__ float warp_sums[2 * kSinglePassTileRows * kWarps];
+  __shared__ float row_sums[kWarps];
+  const int pair = blockIdx.y;
+  const int row = pair / shape.top_k;
+  const int o0 = blockIdx.x * kSinglePassTileRows;
+  const int expert = top_indices[pair];
+  if (expert < 0 || expert >= shape.experts) return;
+
+  const WeightTile gate_tile = ExpertTile(
+      arena.gate, arena.gate_scales, arena.gate_scale_max, arena.compact_scales,
+      arena.expert_major, shape.experts, expert, o0, shape.hidden_dim,
+      shape.model_dim, kSinglePassTileRows);
+  const WeightTile up_tile = ExpertTile(
+      arena.up, arena.up_scales, arena.up_scale_max, arena.compact_scales,
+      arena.expert_major, shape.experts, expert, o0, shape.hidden_dim,
+      shape.model_dim, kSinglePassTileRows);
+  const int valid = gate_tile.valid_rows;
+
+  __half gate_max[kSinglePassTileRows];
+  __half up_max[kSinglePassTileRows];
+  if constexpr (kCompact) {
+#pragma unroll
+    for (int i = 0; i < kSinglePassTileRows; ++i) {
+      gate_max[i] = i < valid
+                        ? __ldg(gate_tile.scale_max + i * gate_tile.max_stride)
+                        : __float2half(0.0f);
+      up_max[i] = i < valid ? __ldg(up_tile.scale_max + i * up_tile.max_stride)
+                            : __float2half(0.0f);
+    }
+  }
+
+  auto load_tile = [&](const WeightTile& tile,
+                       const __half (&row_max)[kSinglePassTileRows], int b,
+                       uint4 (&words)[kSinglePassTileRows],
+                       float (&scales)[kSinglePassTileRows]) {
+#pragma unroll
+    for (int i = 0; i < kSinglePassTileRows; ++i) {
+      if (i < tile.valid_rows) {
+        words[i] = __ldg(reinterpret_cast<const uint4*>(
+            tile.weights + i * tile.weight_stride + b * (kBlock / 2)));
+        if constexpr (kCompact) {
+          scales[i] = __half2float(row_max[i]) * (1.0f / 255.0f) *
+                      static_cast<float>(
+                          __ldg(tile.fractions + i * tile.scale_stride + b));
+        } else {
+          scales[i] = __half2float(tile.scales[i * tile.scale_stride + b]);
+        }
+      } else {
+        words[i] = make_uint4(0, 0, 0, 0);
+        scales[i] = 0.0f;
+      }
+    }
+  };
+
+  const __nv_bfloat16* act_row =
+      activation + static_cast<size_t>(row) * shape.model_dim;
+  const int blocks = shape.model_dim / kBlock;
+  float gate[1][kSinglePassTileRows] = {};
+  float up[1][kSinglePassTileRows] = {};
+  float squares[1] = {};
+  for (int b = threadIdx.x; b < blocks; b += Threads) {
+    uint4 gate_words[kSinglePassTileRows];
+    float gate_scales[kSinglePassTileRows];
+    uint4 up_words[kSinglePassTileRows];
+    float up_scales[kSinglePassTileRows];
+    load_tile(gate_tile, gate_max, b, gate_words, gate_scales);
+    load_tile(up_tile, up_max, b, up_words, up_scales);
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+      float2 pairs[4];
+      LoadPairs<__nv_bfloat16>(act_row + b * kBlock + w * 8, pairs);
+      if (norm_scale != nullptr) {
+        float2 scales2[4];
+        LoadPairs<float>(norm_scale + b * kBlock + w * 8, scales2);
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+          squares[0] = fmaf(pairs[n].x, pairs[n].x, squares[0]);
+          squares[0] = fmaf(pairs[n].y, pairs[n].y, squares[0]);
+          pairs[n].x *= scales2[n].x;
+          pairs[n].y *= scales2[n].y;
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < kSinglePassTileRows; ++i) {
+        auto accum = [&](const uint4& word_vec, float scale, float& out_acc) {
+          const uint32_t word = w == 0   ? word_vec.x
+                                : w == 1 ? word_vec.y
+                                : w == 2 ? word_vec.z
+                                         : word_vec.w;
+#pragma unroll
+          for (int n = 0; n < 4; ++n) {
+            const float w0 = Nibble(word, 2 * n) * scale;
+            const float w1 = Nibble(word, 2 * n + 1) * scale;
+            out_acc = fmaf(pairs[n].x, w0, out_acc);
+            out_acc = fmaf(pairs[n].y, w1, out_acc);
+          }
+        };
+        accum(gate_words[i], gate_scales[i], gate[0][i]);
+        accum(up_words[i], up_scales[i], up[0][i]);
+      }
+    }
+  }
+  ReduceTile2<1, Threads, kSinglePassTileRows>(gate, up, warp_sums);
+  float factor = 1.0f;
+  if (norm_scale != nullptr) {
+    ReduceRows<1, Threads>(squares, row_sums);
+    factor = rsqrtf(squares[0] / static_cast<float>(shape.model_dim) + norm_eps);
+  }
+  if (threadIdx.x == 0) {
+    float* out = hidden + static_cast<size_t>(pair) * shape.hidden_dim + o0;
+#pragma unroll
+    for (int i = 0; i < kSinglePassTileRows; ++i) {
+      if (i < valid) {
+        out[i] = Gelu(gate[0][i] * factor, shape.gate) * up[0][i] * factor;
+      }
+    }
+  }
+}
+
 // A few rows (a verify step: 2 to kLiteRtNvidiaInt4BlockGemvMaxRows) grouped
 // by expert (LiteRtNvidiaMoeArena::group_rows): a group holds up to
 // kGroupMaxRows routed (row, slot) pairs of one expert, in pair order, and
@@ -801,6 +1006,7 @@ __device__ __forceinline__ void WordPairs(uint4 bits, float2 pairs[4]) {
 // epilogue's): the kernel then reads the products' operands and factors it
 // computed. One launch where the routing, the grouping and the norm took
 // three before, and the split done once instead of in every group.
+template <int kPerLane>
 __global__ void __launch_bounds__(kGroupMaxPairs)
     MoeRouteGroupKernel(const __nv_bfloat16* __restrict__ logits,
                         int renormalize, int logits_offset, int logits_stride,
@@ -811,7 +1017,7 @@ __global__ void __launch_bounds__(kGroupMaxPairs)
                         LiteRtNvidiaMoeShape shape, MoeGroup* groups,
                         __nv_bfloat16* __restrict__ hi,
                         __nv_bfloat16* __restrict__ lo,
-                        float* __restrict__ factors) {
+                        float* __restrict__ factors, int fast_group) {
   if (blockIdx.x > 0) {
     // The norm comes with the fused launches only: model_dim <= kMaxRouteDim.
     __shared__ uint4 row_s[kMaxRouteDim / 8];
@@ -882,6 +1088,7 @@ __global__ void __launch_bounds__(kGroupMaxPairs)
   __shared__ int32_t rank_s[kGroupMaxPairs];
   __shared__ int32_t leader_s[kGroupMaxPairs];
   __shared__ int32_t slot_s[kGroupMaxPairs];
+  __shared__ uint32_t leader_masks[2];
   const int pairs = shape.rows * shape.top_k;
   const int experts = shape.experts;
   const int warp = threadIdx.x / kWarpSize;
@@ -891,9 +1098,9 @@ __global__ void __launch_bounds__(kGroupMaxPairs)
     int32_t* indices =
         route_indices + static_cast<size_t>(warp) * shape.top_k;
     float* weights = route_weights + static_cast<size_t>(warp) * shape.top_k;
-    DispatchRouteRow(src, shape.experts, shape.top_k, /*slot=*/0, renormalize,
-                     select_bf16_prob, /*write=*/true, threadIdx.x % kWarpSize,
-                     indices, weights);
+    RouteRow<kPerLane>(src, shape.experts, shape.top_k, /*slot=*/0, renormalize,
+                       select_bf16_prob, /*write=*/true, threadIdx.x % kWarpSize,
+                       indices, weights);
   }
   __syncthreads();  // the routing's indices
   const int p = threadIdx.x;
@@ -902,6 +1109,53 @@ __global__ void __launch_bounds__(kGroupMaxPairs)
     expert_s[p] = expert >= 0 && expert < experts ? expert : kNoExpert;
   }
   __syncthreads();
+  if (fast_group != 0 && pairs <= 64) {
+    // 2-warp ballot compaction: skips rank_s/leader_s barriers and the serial
+    // slot loop while emitting the identical MoeGroup order.
+    const bool valid = p < pairs;
+    const int my_expert = valid ? expert_s[p] : kNoExpert;
+    bool is_leader = false;
+    if (valid) {
+      int rank = 0;
+      if (my_expert != kNoExpert) {
+        for (int q = 0; q < p; ++q) {
+          rank += expert_s[q] == my_expert ? 1 : 0;
+        }
+      }
+      is_leader = (rank % kGroupMaxRows) == 0;
+    }
+    if (p < 64) {
+      const uint32_t mask = __ballot_sync(kFullWarpMask, is_leader);
+      if ((p & 31) == 0) leader_masks[p >> 5] = mask;
+    }
+    __syncthreads();
+    const unsigned long long leader_mask =
+        (static_cast<unsigned long long>(leader_masks[1]) << 32) |
+        static_cast<unsigned long long>(leader_masks[0]);
+    const int total_slots = __popcll(leader_mask);
+    if (is_leader) {
+      const unsigned long long prior =
+          p == 0 ? 0ULL : leader_mask & ((1ULL << p) - 1ULL);
+      const int slot = __popcll(prior);
+      MoeGroup group;
+      group.expert = static_cast<uint16_t>(my_expert);
+      int count = 0;
+      if (my_expert == kNoExpert) {
+        group.pairs[count++] = static_cast<uint8_t>(p);
+      } else {
+        for (int q = p; q < pairs && count < kGroupMaxRows; ++q) {
+          if (expert_s[q] == my_expert) {
+            group.pairs[count++] = static_cast<uint8_t>(q);
+          }
+        }
+      }
+      for (int i = count; i < kGroupMaxRows; ++i) group.pairs[i] = 0;
+      group.count = static_cast<uint8_t>(count);
+      groups[slot] = group;
+    }
+    if (p >= total_slots && p < pairs) groups[p].count = 0;
+    return;
+  }
   // The pair's rank among the pairs of its expert: every kGroupMaxRows of
   // them are a group (one row routes to an expert once, so the routing's own
   // groups never split). A pair without an expert is a group of its own.
@@ -945,6 +1199,32 @@ __global__ void __launch_bounds__(kGroupMaxPairs)
     for (int i = count; i < kGroupMaxRows; ++i) group.pairs[i] = 0;
     group.count = static_cast<uint8_t>(count);
     groups[slot_s[p]] = group;
+  }
+}
+
+inline void LaunchRouteGroupKernel(
+    int prologue_blocks, const __nv_bfloat16* logits, int renormalize,
+    int logits_offset, int logits_stride, int select_bf16_prob,
+    int32_t* route_indices, float* route_weights, const int32_t* top_indices,
+    const __nv_bfloat16* activation, const float* norm_scale, float norm_eps,
+    const LiteRtNvidiaMoeShape& shape, MoeGroup* groups, __nv_bfloat16* hi,
+    __nv_bfloat16* lo, float* factors, int fast_group, cudaStream_t stream) {
+  if (shape.experts <= 4 * kWarpSize) {
+    MoeRouteGroupKernel<4><<<prologue_blocks, kGroupMaxPairs, 0, stream>>>(
+        logits, renormalize, logits_offset, logits_stride, select_bf16_prob,
+        route_indices, route_weights, top_indices, activation, norm_scale,
+        norm_eps, shape, groups, hi, lo, factors, fast_group);
+  } else if (shape.experts <= 8 * kWarpSize) {
+    MoeRouteGroupKernel<8><<<prologue_blocks, kGroupMaxPairs, 0, stream>>>(
+        logits, renormalize, logits_offset, logits_stride, select_bf16_prob,
+        route_indices, route_weights, top_indices, activation, norm_scale,
+        norm_eps, shape, groups, hi, lo, factors, fast_group);
+  } else {
+    MoeRouteGroupKernel<kMaxExperts / kWarpSize>
+        <<<prologue_blocks, kGroupMaxPairs, 0, stream>>>(
+            logits, renormalize, logits_offset, logits_stride, select_bf16_prob,
+            route_indices, route_weights, top_indices, activation, norm_scale,
+            norm_eps, shape, groups, hi, lo, factors, fast_group);
   }
 }
 
@@ -1081,6 +1361,67 @@ __global__ void __launch_bounds__(kMmaThreads)
       top_weights[pair] * per_expert_scale[group.expert] * value;
 }
 
+// Fused decode down projection (`top_k <= 8`): one CTA per (o-tile, row)
+// with one warp per slot computes partial sums via explicit `lane`, then sums
+// slots `0..top_k-1` in ascending order into `partial[row][o]` (block != null)
+// or directly into `output[row][o]` as BF16 (block == null, skipping combine).
+template <bool kCompact>
+__global__ void __launch_bounds__(256)
+    MoeDownFusedKernel(const float* __restrict__ hidden,
+                       const int32_t* __restrict__ top_indices,
+                       const float* __restrict__ top_weights,
+                       const float* __restrict__ per_expert_scale,
+                       LiteRtNvidiaMoeArena arena, LiteRtNvidiaMoeShape shape,
+                       float* __restrict__ partial,
+                       __nv_bfloat16* __restrict__ output) {
+  __shared__ float slot_partial[8][kTileRows];
+  const int w = threadIdx.x / kWarpSize;
+  const int lane = threadIdx.x % kWarpSize;
+  const int row = blockIdx.y;
+  const int o0 = blockIdx.x * kTileRows;
+  const int valid = min(kTileRows, shape.model_dim - o0);
+  const int pair = row * shape.top_k + w;
+  const int expert = top_indices[pair];
+  if (expert >= 0 && expert < shape.experts) {
+    const ActivationRows<float> act{
+        hidden + static_cast<size_t>(pair) * shape.hidden_dim,
+        static_cast<size_t>(shape.hidden_dim), nullptr};
+    float acc[1][kTileRows] = {};
+    AccumulateTileWithTid<float, 1, kWarpSize, kTileRows, kCompact>(
+        ExpertTile(arena.down, arena.down_scales, arena.down_scale_max,
+                   arena.compact_scales, arena.expert_major, shape.experts,
+                   expert, o0, shape.model_dim, shape.hidden_dim),
+        act, shape.hidden_dim, lane, acc);
+    ReduceTileWithTid<1, kWarpSize>(acc, /*warp_sums=*/nullptr, lane);
+    if (lane == 0) {
+      const float weight = top_weights[pair] * per_expert_scale[expert];
+#pragma unroll
+      for (int i = 0; i < kTileRows; ++i) {
+        slot_partial[w][i] = i < valid ? weight * acc[0][i] : 0.0f;
+      }
+    }
+  } else if (lane == 0) {
+#pragma unroll
+    for (int i = 0; i < kTileRows; ++i) {
+      slot_partial[w][i] = 0.0f;
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x < valid) {
+    const int i = threadIdx.x;
+    float m = 0.0f;
+    for (int j = 0; j < shape.top_k; ++j) {
+      m += slot_partial[j][i];
+    }
+    const size_t at = static_cast<size_t>(row) * shape.model_dim + o0 + i;
+    if (output != nullptr) {
+      output[at] = __float2bfloat16_rn(m);
+    } else {
+      partial[at] = m;
+    }
+  }
+}
+
 // Decode: grid (model_dim / kTileRows, rows * top_k). partial[pair][o] =
 // w_pair * (hidden[pair] . down_e[o]) for the pair's expert e, so every
 // routed expert's tiles run in parallel; MoeCombineKernel sums the pairs.
@@ -1127,8 +1468,9 @@ __global__ void __launch_bounds__(Threads)
 // The layer block's epilogue, one block per row (model_dim <= kBlockMaxDim):
 //   dense' = rms(dense) * dense_post, moe' = rms(moe) * moe_post,
 //   out = (x + rms(dense' + moe') * sum_post) * multiplier,
-// moe being the row's expert partials summed (decode) or its gathered down
-// rows times their weights (prefill, kGather).
+// moe being the row's expert partials summed (decode) or pre-summed in `partial`
+// (`kPreSummed`), or its gathered down rows times their weights (prefill,
+// `kGather`).
 constexpr int kBlockThreads = 1024;
 constexpr int kBlockMaxDim = 4096;
 
@@ -1150,7 +1492,33 @@ __device__ __forceinline__ float BlockSum(float value, float* scratch) {
   return total;
 }
 
-template <bool kGather>
+__device__ __forceinline__ void BlockSum2(float a, float b,
+                                          float (*scratch)[kWarpSize],
+                                          float* out_a, float* out_b) {
+#pragma unroll
+  for (int offset = 16; offset > 0; offset /= 2) {
+    a += __shfl_xor_sync(kFullWarpMask, a, offset);
+    b += __shfl_xor_sync(kFullWarpMask, b, offset);
+  }
+  const int warp = threadIdx.x / kWarpSize;
+  const int lane = threadIdx.x % kWarpSize;
+  if (lane == 0) {
+    scratch[0][warp] = a;
+    scratch[1][warp] = b;
+  }
+  __syncthreads();
+  float total_a = lane < kBlockThreads / kWarpSize ? scratch[0][lane] : 0.0f;
+  float total_b = lane < kBlockThreads / kWarpSize ? scratch[1][lane] : 0.0f;
+#pragma unroll
+  for (int offset = 16; offset > 0; offset /= 2) {
+    total_a += __shfl_xor_sync(kFullWarpMask, total_a, offset);
+    total_b += __shfl_xor_sync(kFullWarpMask, total_b, offset);
+  }
+  *out_a = total_a;
+  *out_b = total_b;
+}
+
+template <bool kGather, bool kPreSummed = false, bool kDualSum = false>
 __global__ void __launch_bounds__(kBlockThreads)
     MoeBlockCombineKernel(const __nv_bfloat16* __restrict__ x,
                           const float* __restrict__ partial,
@@ -1166,7 +1534,7 @@ __global__ void __launch_bounds__(kBlockThreads)
                           float multiplier, int top_k, int experts,
                           int model_dim, __nv_bfloat16* __restrict__ output) {
   constexpr int kPerThread = kBlockMaxDim / kBlockThreads;
-  __shared__ float scratch[kWarpSize];
+  __shared__ float scratch[2][kWarpSize];
   const int row = blockIdx.x;
   const size_t base = static_cast<size_t>(row) * model_dim;
   float xv[kPerThread], dv[kPerThread], mv[kPerThread];
@@ -1180,17 +1548,22 @@ __global__ void __launch_bounds__(kBlockThreads)
     xv[i] = __bfloat162float(x[base + o]);
     dv[i] = __bfloat162float(dense[base + o]);
     float m = 0.0f;
-    for (int j = 0; j < top_k; ++j) {
-      const int pair = row * top_k + j;
-      if constexpr (kGather) {
-        const int expert = top_indices[pair];
-        if (expert < 0 || expert >= experts) continue;
-        m = fmaf(top_weights[pair] * per_expert_scale[expert],
-                 __bfloat162float(
-                     down[static_cast<size_t>(pair_row[pair]) * model_dim + o]),
-                 m);
-      } else {
-        m += partial[static_cast<size_t>(pair) * model_dim + o];
+    if constexpr (kPreSummed) {
+      m = partial[base + o];
+    } else {
+      for (int j = 0; j < top_k; ++j) {
+        const int pair = row * top_k + j;
+        if constexpr (kGather) {
+          const int expert = top_indices[pair];
+          if (expert < 0 || expert >= experts) continue;
+          m = fmaf(top_weights[pair] * per_expert_scale[expert],
+                   __bfloat162float(
+                       down[static_cast<size_t>(pair_row[pair]) * model_dim +
+                            o]),
+                   m);
+        } else {
+          m += partial[static_cast<size_t>(pair) * model_dim + o];
+        }
       }
     }
     mv[i] = m;
@@ -1198,9 +1571,16 @@ __global__ void __launch_bounds__(kBlockThreads)
     moe_sq = fmaf(mv[i], mv[i], moe_sq);
   }
   const float inv_dim = 1.0f / static_cast<float>(model_dim);
-  const float dense_factor =
-      rsqrtf(BlockSum(dense_sq, scratch) * inv_dim + eps);
-  const float moe_factor = rsqrtf(BlockSum(moe_sq, scratch) * inv_dim + eps);
+  float dense_total = 0.0f;
+  float moe_total = 0.0f;
+  if constexpr (kDualSum) {
+    BlockSum2(dense_sq, moe_sq, scratch, &dense_total, &moe_total);
+  } else {
+    dense_total = BlockSum(dense_sq, scratch[0]);
+    moe_total = BlockSum(moe_sq, scratch[0]);
+  }
+  const float dense_factor = rsqrtf(dense_total * inv_dim + eps);
+  const float moe_factor = rsqrtf(moe_total * inv_dim + eps);
   float cv[kPerThread];
   float sum_sq = 0.0f;
 #pragma unroll
@@ -1212,7 +1592,7 @@ __global__ void __launch_bounds__(kBlockThreads)
             mv[i] * moe_factor * moe_post[o];
     sum_sq = fmaf(cv[i], cv[i], sum_sq);
   }
-  const float sum_factor = rsqrtf(BlockSum(sum_sq, scratch) * inv_dim + eps);
+  const float sum_factor = rsqrtf(BlockSum(sum_sq, scratch[0]) * inv_dim + eps);
 #pragma unroll
   for (int i = 0; i < kPerThread; ++i) {
     const int o = threadIdx.x + i * kBlockThreads;
@@ -1230,7 +1610,7 @@ struct BlockEpilogue {
   float eps;
 };
 
-template <bool kGather>
+template <bool kGather, bool kPreSummed = false, bool kDualSum = false>
 cudaError_t LaunchBlockEpilogue(const LiteRtNvidiaMoeShape& shape,
                                 const BlockEpilogue& block,
                                 const float* partial,
@@ -1243,12 +1623,13 @@ cudaError_t LaunchBlockEpilogue(const LiteRtNvidiaMoeShape& shape,
   // The dense side has to be in before the epilogue reads it.
   cudaError_t status = cudaStreamWaitEvent(stream, block.params->join, 0);
   if (status != cudaSuccess) return status;
-  MoeBlockCombineKernel<kGather><<<shape.rows, kBlockThreads, 0, stream>>>(
-      block.x, partial, down, pair_row, top_indices, top_weights,
-      per_expert_scale, block.dense_out, block.params->dense_post_scale,
-      block.params->moe_post_scale, block.params->sum_post_scale, block.eps,
-      block.params->residual_multiplier, shape.top_k, shape.experts,
-      shape.model_dim, output);
+  MoeBlockCombineKernel<kGather, kPreSummed, kDualSum>
+      <<<shape.rows, kBlockThreads, 0, stream>>>(
+          block.x, partial, down, pair_row, top_indices, top_weights,
+          per_expert_scale, block.dense_out, block.params->dense_post_scale,
+          block.params->moe_post_scale, block.params->sum_post_scale, block.eps,
+          block.params->residual_multiplier, shape.top_k, shape.experts,
+          shape.model_dim, output);
   return cudaPeekAtLastError();
 }
 
@@ -1629,7 +2010,10 @@ cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
     auto* route_weights = reinterpret_cast<float*>(workspace + w.top_weights);
     const int effective_stride =
         logits_stride > 0 ? logits_stride : shape.experts;
+    const bool moe_opt = MoeDecodeOptEnabled();
     cudaError_t status;
+    bool down_fused_wrote_output = false;
+    bool block_pre_summed = false;
     if (GroupsRows(shape, arena)) {
       // An expert's tile rows are read once for the rows that route to it.
       // The prologue routes the rows (fused launches: from the logits, which
@@ -1645,11 +2029,11 @@ cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
       __nv_bfloat16* hidden_lo =
           hidden_hi + static_cast<size_t>(pairs) * shape.hidden_dim;
       const int prologue_blocks = norm_scale != nullptr ? 1 + shape.rows : 1;
-      MoeRouteGroupKernel<<<prologue_blocks, kGroupMaxPairs, 0, stream>>>(
-          logits, renormalize, logits_offset, effective_stride,
+      LaunchRouteGroupKernel(
+          prologue_blocks, logits, renormalize, logits_offset, effective_stride,
           select_bf16_prob, route_indices, route_weights, top_indices,
           activation, norm_scale, norm_eps, shape, groups, norm_hi, norm_lo,
-          factors);
+          factors, moe_opt ? 1 : 0, stream);
       const dim3 hidden_mma_grid((shape.hidden_dim + kMmaTile - 1) / kMmaTile,
                                  pairs);
       const dim3 down_mma_grid((shape.model_dim + kMmaTile - 1) / kMmaTile,
@@ -1671,20 +2055,72 @@ cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
       status = cudaPeekAtLastError();
       if (status != cudaSuccess) return status;
     } else {
-      if (arena.compact_scales != 0) {
+      const __nv_bfloat16* hidden_logits = logits;
+      // Splitting route selection from a 4-row-tiled single-pass hidden kernel
+      // eliminates a second norm_scale/RMS pass when norm_scale != nullptr;
+      // without norm_scale it adds a serial launch and doubles hidden waves.
+      const bool prefer_single_pass =
+          moe_opt && norm_scale != nullptr &&
+          shape.top_k * shape.hidden_dim >= 2048 &&
+          shape.hidden_dim % kSinglePassTileRows == 0;
+      if (logits != nullptr && prefer_single_pass) {
+        // Callers passing logits != nullptr also pass top_indices ==
+        // route_indices and top_weights == route_weights.
+        LaunchRouteSelectKernel(logits, shape.rows, shape.experts, shape.top_k,
+                                renormalize, logits_offset, effective_stride,
+                                select_bf16_prob, route_indices, route_weights,
+                                stream);
+        status = cudaPeekAtLastError();
+        if (status != cudaSuccess) return status;
+        hidden_logits = nullptr;
+      }
+      const bool single_pass = prefer_single_pass && hidden_logits == nullptr;
+      if (single_pass) {
+        const dim3 single_grid(shape.hidden_dim / kSinglePassTileRows,
+                               shape.rows * shape.top_k);
+        if (arena.compact_scales != 0) {
+          MoeHiddenSinglePassKernel<Threads, true>
+              <<<single_grid, Threads, 0, stream>>>(
+                  activation, top_indices, norm_scale, norm_eps, arena, shape,
+                  hidden);
+        } else {
+          MoeHiddenSinglePassKernel<Threads, false>
+              <<<single_grid, Threads, 0, stream>>>(
+                  activation, top_indices, norm_scale, norm_eps, arena, shape,
+                  hidden);
+        }
+      } else if (arena.compact_scales != 0) {
         MoeHiddenKernel<Threads, true><<<hidden_grid, Threads, 0, stream>>>(
-            activation, top_indices, logits, renormalize, logits_offset,
+            activation, top_indices, hidden_logits, renormalize, logits_offset,
             effective_stride, select_bf16_prob, route_indices, route_weights,
             norm_scale, norm_eps, arena, shape, hidden);
       } else {
         MoeHiddenKernel<Threads, false><<<hidden_grid, Threads, 0, stream>>>(
-            activation, top_indices, logits, renormalize, logits_offset,
+            activation, top_indices, hidden_logits, renormalize, logits_offset,
             effective_stride, select_bf16_prob, route_indices, route_weights,
             norm_scale, norm_eps, arena, shape, hidden);
       }
       status = cudaPeekAtLastError();
       if (status != cudaSuccess) return status;
-      if (arena.compact_scales != 0) {
+      if (moe_opt && shape.top_k <= 8) {
+        const dim3 fused_down_grid(model_tiles, shape.rows);
+        const int fused_threads = shape.top_k * kWarpSize;
+        float* down_partial = block != nullptr ? partial : nullptr;
+        __nv_bfloat16* down_output = block == nullptr ? output : nullptr;
+        if (arena.compact_scales != 0) {
+          MoeDownFusedKernel<true>
+              <<<fused_down_grid, fused_threads, 0, stream>>>(
+                  hidden, top_indices, top_weights, per_expert_scale, arena,
+                  shape, down_partial, down_output);
+        } else {
+          MoeDownFusedKernel<false>
+              <<<fused_down_grid, fused_threads, 0, stream>>>(
+                  hidden, top_indices, top_weights, per_expert_scale, arena,
+                  shape, down_partial, down_output);
+        }
+        down_fused_wrote_output = block == nullptr;
+        block_pre_summed = block != nullptr;
+      } else if (arena.compact_scales != 0) {
         MoeDownKernel<kDownThreads, true>
             <<<down_grid, kDownThreads, 0, stream>>>(
                 hidden, top_indices, top_weights, per_expert_scale, arena,
@@ -1699,10 +2135,23 @@ cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
       if (status != cudaSuccess) return status;
     }
     if (block != nullptr) {
+      if (block_pre_summed) {
+        return LaunchBlockEpilogue<false, /*kPreSummed=*/true,
+                                   /*kDualSum=*/true>(
+            shape, *block, partial, nullptr, nullptr, top_indices, top_weights,
+            per_expert_scale, output, stream);
+      }
+      if (moe_opt) {
+        return LaunchBlockEpilogue<false, /*kPreSummed=*/false,
+                                   /*kDualSum=*/true>(
+            shape, *block, partial, nullptr, nullptr, top_indices, top_weights,
+            per_expert_scale, output, stream);
+      }
       return LaunchBlockEpilogue<false>(shape, *block, partial, nullptr,
                                         nullptr, top_indices, top_weights,
                                         per_expert_scale, output, stream);
     }
+    if (down_fused_wrote_output) return cudaSuccess;
     constexpr int kCombineThreads = 256;
     MoeCombineKernel<<<dim3((shape.model_dim + kCombineThreads - 1) /
                                 kCombineThreads,
@@ -2424,4 +2873,10 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4BlockGemvRowsNormed(
   return LaunchDenseFp32(typed_activation, packed_weights, typed_scales, norm,
                          typed_output, rows, input_size, output_size, gate,
                          stream);
+}
+
+// Test-only runtime override (`mode < 0` clears to the init env setting).
+extern "C" void LiteRtNvidiaSetMoeDecodeOptOverrideForTest(int32_t mode) {
+  litert::nvidia::int4_block::g_moe_decode_opt_override.store(
+      mode, std::memory_order_relaxed);
 }

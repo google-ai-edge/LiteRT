@@ -29,7 +29,22 @@
 #include "cuda_runtime_api.h"
 #include "litert/vendors/nvidia/trtllm/int2_gemv.h"
 
+extern "C" void LiteRtNvidiaSetMoeDecodeOptOverrideForTest(int32_t mode);
+
 namespace {
+
+class ScopedMoeDecodeOptOverride {
+ public:
+  explicit ScopedMoeDecodeOptOverride(int32_t mode) {
+    LiteRtNvidiaSetMoeDecodeOptOverrideForTest(mode);
+  }
+  ~ScopedMoeDecodeOptOverride() {
+    LiteRtNvidiaSetMoeDecodeOptOverrideForTest(-1);
+  }
+  ScopedMoeDecodeOptOverride(const ScopedMoeDecodeOptOverride&) = delete;
+  ScopedMoeDecodeOptOverride& operator=(const ScopedMoeDecodeOptOverride&) =
+      delete;
+};
 
 struct CudaDeleter {
   void operator()(void* pointer) const { cudaFree(pointer); }
@@ -1453,6 +1468,281 @@ TEST(Int4BlockGemvTest, TimesDecodeShapes) {
                   grouped ? "moe verify, grouped" : "moe verify, per pair", us,
                   bytes / (us * 1e-6) / 1e9, distinct.size());
     }
+  }
+  // Compare [2816 x 4096] rows=5 DenseMmaKernel vs DenseKernel<5> and full
+  // [2816, 704, 128, 8, 2112] MoeLayerBlock decode/verify (ON vs OFF).
+  {
+    constexpr int kDim = 2816, kIn = 4096, kRows = 5;
+    std::vector<uint8_t> weights(static_cast<size_t>(kDim) * kIn / 2, 0x5a);
+    std::vector<uint16_t> scales(static_cast<size_t>(kDim) * (kIn / 32),
+                                 FloatToHalfBits(0.01f));
+    std::vector<uint16_t> act(static_cast<size_t>(kRows) * kIn,
+                              FloatToBf16Bits(0.5f));
+    auto d_w = AllocateCuda(weights.size());
+    auto d_s = AllocateCuda(scales.size() * 2);
+    auto d_a = AllocateCuda(act.size() * 2);
+    auto d_o = AllocateCuda(static_cast<size_t>(kRows) * kDim * 2);
+    cudaMemcpy(d_w.get(), weights.data(), weights.size(),
+               cudaMemcpyHostToDevice);
+    cudaMemcpy(d_s.get(), scales.data(), scales.size() * 2,
+               cudaMemcpyHostToDevice);
+    cudaMemcpy(d_a.get(), act.data(), act.size() * 2, cudaMemcpyHostToDevice);
+    for (const int use_slot_rows : {0, 1}) {
+      const auto launch = [&]() {
+        return use_slot_rows != 0
+                   ? LiteRtNvidiaLaunchBf16Int4BlockGemvSlotRowsNormed(
+                         d_a.get(), static_cast<const uint8_t*>(d_w.get()),
+                         d_s.get(), nullptr, 0.0f, 1.0f, d_o.get(), kRows, kIn,
+                         kDim, 0, nullptr)
+                   : LiteRtNvidiaLaunchBf16Int4BlockGemvRowsNormed(
+                         d_a.get(), static_cast<const uint8_t*>(d_w.get()),
+                         d_s.get(), nullptr, 0.0f, 1.0f, d_o.get(), kRows, kIn,
+                         kDim, 0, nullptr);
+      };
+      ASSERT_EQ(launch(), cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      cudaEventRecord(start);
+      for (int i = 0; i < kIterations; ++i) ASSERT_EQ(launch(), cudaSuccess);
+      cudaEventRecord(stop);
+      ASSERT_EQ(cudaEventSynchronize(stop), cudaSuccess);
+      float ms = 0.0f;
+      cudaEventElapsedTime(&ms, start, stop);
+      const double us = ms * 1000.0 / kIterations;
+      const double bytes = weights.size() + scales.size() * 2.0;
+      std::printf("%-30s %8.1f us  %6.0f GB/s\n",
+                  use_slot_rows != 0 ? "o_proj 5r DenseKernel<5>"
+                                     : "o_proj 5r DenseMmaKernel",
+                  us, bytes / (us * 1e-6) / 1e9);
+    }
+  }
+  {
+    const LiteRtNvidiaMoeShape shape_max = {5, 8, 128, 2816, 704, 1};
+    const int experts = 128, dim = 2816, hidden = 704, dense_hidden = 2112;
+    const size_t gate_rows = static_cast<size_t>(hidden) * experts;
+    const size_t down_rows = static_cast<size_t>(dim) * experts;
+    const auto filled = [](size_t bytes, uint8_t value) {
+      auto device = AllocateCuda(bytes);
+      cudaMemset(device.get(), value, bytes);
+      return device;
+    };
+    const auto uploaded_u16 = [](size_t count, float value) {
+      std::vector<uint16_t> host(count, FloatToBf16Bits(value));
+      auto device = AllocateCuda(count * 2);
+      cudaMemcpy(device.get(), host.data(), count * 2, cudaMemcpyHostToDevice);
+      return device;
+    };
+    const auto uploaded_f16 = [](size_t count, float value) {
+      std::vector<uint16_t> host(count, FloatToHalfBits(value));
+      auto device = AllocateCuda(count * 2);
+      cudaMemcpy(device.get(), host.data(), count * 2, cudaMemcpyHostToDevice);
+      return device;
+    };
+    const auto uploaded_f32 = [](size_t count, float value) {
+      std::vector<float> host(count, value);
+      auto device = AllocateCuda(count * 4);
+      cudaMemcpy(device.get(), host.data(), count * 4, cudaMemcpyHostToDevice);
+      return device;
+    };
+    auto d_gate = filled(gate_rows * dim / 2, 0x5a);
+    auto d_up = filled(gate_rows * dim / 2, 0x3c);
+    auto d_down = filled(down_rows * hidden / 2, 0x5a);
+    auto d_gate_q = filled(gate_rows * (dim / 32), 200);
+    auto d_up_q = filled(gate_rows * (dim / 32), 200);
+    auto d_down_q = filled(down_rows * (hidden / 32), 200);
+    auto d_gate_m = uploaded_f16(gate_rows, 0.01f);
+    auto d_up_m = uploaded_f16(gate_rows, 0.01f);
+    auto d_down_m = uploaded_f16(down_rows, 0.01f);
+    auto d_router = filled(static_cast<size_t>(experts) * dim / 2, 0x5a);
+    auto d_router_s =
+        uploaded_f16(static_cast<size_t>(experts) * (dim / 32), 0.01f);
+    auto d_dense_gu =
+        filled(2 * static_cast<size_t>(dense_hidden) * dim / 2, 0x5a);
+    auto d_dense_gu_s =
+        uploaded_f16(2 * static_cast<size_t>(dense_hidden) * (dim / 32), 0.01f);
+    auto d_dense_down =
+        filled(static_cast<size_t>(dim) * dense_hidden / 2, 0x5a);
+    auto d_dense_down_s =
+        uploaded_f16(static_cast<size_t>(dim) * (dense_hidden / 32), 0.01f);
+    auto d_act = uploaded_u16(5 * dim, 0.25f);
+    auto d_es = uploaded_f32(experts, 1.0f);
+    auto d_norm = uploaded_f32(dim, 1.0f);
+    auto d_ws = AllocateCuda(
+        LiteRtNvidiaMoeBlockWorkspaceBytes(&shape_max, dense_hidden, 1));
+    auto d_out = AllocateCuda(5 * dim * 2);
+    cudaStream_t main_stream = nullptr, side_stream = nullptr;
+    cudaEvent_t fork = nullptr, join = nullptr;
+    ASSERT_EQ(cudaStreamCreateWithFlags(&main_stream, cudaStreamNonBlocking),
+              cudaSuccess);
+    ASSERT_EQ(cudaStreamCreateWithFlags(&side_stream, cudaStreamNonBlocking),
+              cudaSuccess);
+    ASSERT_EQ(cudaEventCreateWithFlags(&fork, cudaEventDisableTiming),
+              cudaSuccess);
+    ASSERT_EQ(cudaEventCreateWithFlags(&join, cudaEventDisableTiming),
+              cudaSuccess);
+    const LiteRtNvidiaMoeBlockParams block = {
+        dense_hidden,
+        /*dense_gate=*/1,
+        1.0f,
+        static_cast<const float*>(d_norm.get()),
+        static_cast<const float*>(d_norm.get()),
+        static_cast<const float*>(d_norm.get()),
+        static_cast<const float*>(d_norm.get()),
+        side_stream,
+        fork,
+        join};
+    LiteRtNvidiaMoeArena arena = {
+        static_cast<const uint8_t*>(d_gate.get()),
+        static_cast<const uint8_t*>(d_up.get()),
+        static_cast<const uint8_t*>(d_down.get()),
+        d_gate_q.get(),
+        d_up_q.get(),
+        d_down_q.get(),
+        static_cast<const uint8_t*>(d_router.get()),
+        d_router_s.get(),
+        static_cast<const uint8_t*>(d_dense_gu.get()),
+        d_dense_gu_s.get(),
+        static_cast<const uint8_t*>(d_dense_down.get()),
+        d_dense_down_s.get(),
+        d_gate_m.get(),
+        d_up_m.get(),
+        d_down_m.get(),
+        /*compact_scales=*/1,
+        /*expert_major=*/1,
+        /*group_rows=*/1};
+    struct BenchMode {
+      const char* label;
+      int rows;
+      int group_rows;
+      bool slot_rows;
+    };
+    const BenchMode modes[] = {
+        {"layer block rows=1", 1, 1, false},
+        {"layer block rows=5 grp", 5, 1, false},
+        {"layer block rows=5 slot", 5, 0, true},
+    };
+    for (const auto& m : modes) {
+      const LiteRtNvidiaMoeShape sh = {m.rows, 8, experts, dim, hidden, 1};
+      arena.group_rows = m.group_rows;
+      for (const int opt : {0, 1}) {
+        ScopedMoeDecodeOptOverride opt_guard(opt);
+        const auto launch = [&]() {
+          return (m.slot_rows ? LiteRtNvidiaLaunchMoeLayerBlockSlotRows
+                              : LiteRtNvidiaLaunchMoeLayerBlock)(
+              &sh, &arena, d_act.get(), static_cast<const float*>(d_es.get()),
+              static_cast<const float*>(d_norm.get()), 1.0f,
+              static_cast<const float*>(d_norm.get()), 1e-6f, /*renormalize=*/1,
+              &block, d_ws.get(), d_out.get(), main_stream);
+        };
+        ASSERT_EQ(launch(), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(main_stream), cudaSuccess);
+        cudaEventRecord(start, main_stream);
+        for (int i = 0; i < kIterations; ++i) ASSERT_EQ(launch(), cudaSuccess);
+        cudaEventRecord(stop, main_stream);
+        ASSERT_EQ(cudaEventSynchronize(stop), cudaSuccess);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, start, stop);
+        std::printf("%-24s opt=%d %8.1f us\n", m.label, opt,
+                    ms * 1000.0 / kIterations);
+      }
+    }
+    cudaEventDestroy(join);
+    cudaEventDestroy(fork);
+    cudaStreamDestroy(side_stream);
+    cudaStreamDestroy(main_stream);
+  }
+  {
+    const LiteRtNvidiaMoeShape sh = {1, 8, 256, 2048, 512, 1};
+    const int experts = 256, dim = 2048, hidden = 512;
+    const size_t gate_rows = static_cast<size_t>(hidden) * experts;
+    const size_t down_rows = static_cast<size_t>(dim) * experts;
+    const auto filled = [](size_t bytes, uint8_t value) {
+      auto device = AllocateCuda(bytes);
+      cudaMemset(device.get(), value, bytes);
+      return device;
+    };
+    const auto uploaded_u16 = [](size_t count, float value) {
+      std::vector<uint16_t> host(count, FloatToBf16Bits(value));
+      auto device = AllocateCuda(count * 2);
+      cudaMemcpy(device.get(), host.data(), count * 2, cudaMemcpyHostToDevice);
+      return device;
+    };
+    const auto uploaded_f16 = [](size_t count, float value) {
+      std::vector<uint16_t> host(count, FloatToHalfBits(value));
+      auto device = AllocateCuda(count * 2);
+      cudaMemcpy(device.get(), host.data(), count * 2, cudaMemcpyHostToDevice);
+      return device;
+    };
+    const auto uploaded_f32 = [](size_t count, float value) {
+      std::vector<float> host(count, value);
+      auto device = AllocateCuda(count * 4);
+      cudaMemcpy(device.get(), host.data(), count * 4, cudaMemcpyHostToDevice);
+      return device;
+    };
+    auto d_gate = filled(gate_rows * dim / 2, 0x5a);
+    auto d_up = filled(gate_rows * dim / 2, 0x3c);
+    auto d_down = filled(down_rows * hidden / 2, 0x5a);
+    auto d_gate_q = filled(gate_rows * (dim / 32), 200);
+    auto d_up_q = filled(gate_rows * (dim / 32), 200);
+    auto d_down_q = filled(down_rows * (hidden / 32), 200);
+    auto d_gate_m = uploaded_f16(gate_rows, 0.01f);
+    auto d_up_m = uploaded_f16(gate_rows, 0.01f);
+    auto d_down_m = uploaded_f16(down_rows, 0.01f);
+    auto d_act = uploaded_u16(dim, 0.25f);
+    auto d_es = uploaded_f32(experts, 1.0f);
+    std::vector<uint16_t> logits_host(experts);
+    for (int e = 0; e < experts; ++e) {
+      logits_host[e] = FloatToBf16Bits(-2.0f + 4.0f * ((e * 29) % experts) /
+                                                   static_cast<float>(experts));
+    }
+    auto d_logits = AllocateCuda(logits_host.size() * 2);
+    ASSERT_EQ(cudaMemcpy(d_logits.get(), logits_host.data(),
+                         logits_host.size() * 2, cudaMemcpyHostToDevice),
+              cudaSuccess);
+    auto d_ws = AllocateCuda(LiteRtNvidiaMoeWorkspaceBytes(&sh));
+    auto d_out = AllocateCuda(dim * 2);
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+              cudaSuccess);
+    const LiteRtNvidiaMoeArena arena = {
+        static_cast<const uint8_t*>(d_gate.get()),
+        static_cast<const uint8_t*>(d_up.get()),
+        static_cast<const uint8_t*>(d_down.get()),
+        d_gate_q.get(),
+        d_up_q.get(),
+        d_down_q.get(),
+        /*router_weights=*/nullptr,
+        /*router_scales=*/nullptr,
+        /*dense_gate_up_weights=*/nullptr,
+        /*dense_gate_up_scales=*/nullptr,
+        /*dense_down_weights=*/nullptr,
+        /*dense_down_scales=*/nullptr,
+        d_gate_m.get(),
+        d_up_m.get(),
+        d_down_m.get(),
+        /*compact_scales=*/1,
+        /*expert_major=*/1,
+        /*group_rows=*/1};
+    for (const int opt : {0, 1}) {
+      ScopedMoeDecodeOptOverride opt_guard(opt);
+      const auto launch = [&]() {
+        return LiteRtNvidiaLaunchMoeInt4BlockLogits(
+            &sh, &arena, d_act.get(), d_logits.get(), /*logits_offset=*/0,
+            /*logits_stride=*/experts, /*renormalize=*/1,
+            /*select_bf16_prob=*/1, static_cast<const float*>(d_es.get()),
+            d_ws.get(), d_out.get(), stream);
+      };
+      ASSERT_EQ(launch(), cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      cudaEventRecord(start, stream);
+      for (int i = 0; i < kIterations; ++i) ASSERT_EQ(launch(), cudaSuccess);
+      cudaEventRecord(stop, stream);
+      ASSERT_EQ(cudaEventSynchronize(stop), cudaSuccess);
+      float ms = 0.0f;
+      cudaEventElapsedTime(&ms, start, stop);
+      std::printf("%-24s opt=%d %8.1f us\n", "logits 256e rows=1", opt,
+                  ms * 1000.0 / kIterations);
+    }
+    cudaStreamDestroy(stream);
   }
   cudaEventDestroy(start);
   cudaEventDestroy(stop);
@@ -2881,6 +3171,430 @@ TEST(Int4BlockGemvTest, MoePrefillRowGatingAndCompactTilesMatchReference) {
   }
   EXPECT_GT(energy, 1e-2);
   EXPECT_LT(energy, 1e6 * kRows);
+}
+
+// Verifies MoE decode & verify optimizations (`LITERT_NVIDIA_MOE_DECODE_OPT`)
+// are 100% bit-exact (`memcmp == 0`) against the baseline (`=0`) across
+// [2816, 704, 128, 8, 2112] LayerBlock (`rows=1`, `SlotRows rows=5`,
+// `GroupsRows rows=5`), Fused (`rows=1`), and Logits-routed (`rows=1`).
+TEST(Int4BlockGemvTest, MoeDecodeOptBitExactWithSwitchOnAndOff) {
+  const auto compact_of = [](const std::vector<uint16_t>& halves,
+                             int row_blocks, std::vector<uint8_t>* fractions,
+                             std::vector<uint16_t>* maxima) {
+    const size_t n_rows = halves.size() / row_blocks;
+    fractions->resize(halves.size());
+    maxima->resize(n_rows);
+    std::vector<float> row(row_blocks);
+    for (size_t r = 0; r < n_rows; ++r) {
+      for (int b = 0; b < row_blocks; ++b) {
+        row[b] = HalfBitsToFloat(halves[r * row_blocks + b]);
+      }
+      LiteRtNvidiaCompactScaleRow(row.data(), row_blocks,
+                                  fractions->data() + r * row_blocks,
+                                  maxima->data() + r);
+    }
+  };
+  const auto upload = [](const void* data, size_t bytes) {
+    auto device = AllocateCuda(bytes);
+    EXPECT_EQ(cudaMemcpy(device.get(), data, bytes, cudaMemcpyHostToDevice),
+              cudaSuccess);
+    return device;
+  };
+
+  constexpr int kExperts = 128, kTopK = 8, kDim = 2816, kHidden = 704,
+                kDenseHidden = 2112;
+  const std::vector<uint8_t> gate_w =
+      MakeInt4Weights(kHidden * kExperts, kDim, 7);
+  const std::vector<uint8_t> up_w =
+      MakeInt4Weights(kHidden * kExperts, kDim, 11);
+  const std::vector<uint8_t> down_w =
+      MakeInt4Weights(kDim * kExperts, kHidden, 13);
+  std::vector<uint8_t> gate_q, up_q, down_q;
+  std::vector<uint16_t> gate_m, up_m, down_m;
+  compact_of(MakeScales(kHidden * kExperts, kDim, 7), kDim / 32, &gate_q,
+             &gate_m);
+  compact_of(MakeScales(kHidden * kExperts, kDim, 11), kDim / 32, &up_q, &up_m);
+  compact_of(MakeScales(kDim * kExperts, kHidden, 13), kHidden / 32, &down_q,
+             &down_m);
+  const std::vector<uint8_t> router_w = MakeInt4Weights(kExperts, kDim, 17);
+  const std::vector<uint16_t> router_s = MakeScales(kExperts, kDim, 17);
+  const std::vector<uint8_t> dense_gu_w =
+      MakeInt4Weights(2 * kDenseHidden, kDim, 19);
+  const std::vector<uint16_t> dense_gu_s =
+      MakeScales(2 * kDenseHidden, kDim, 19);
+  const std::vector<uint8_t> dense_down_w =
+      MakeInt4Weights(kDim, kDenseHidden, 23);
+  const std::vector<uint16_t> dense_down_s = MakeScales(kDim, kDenseHidden, 23);
+
+  std::vector<float> router_norm(kDim), expert_norm(kDim), dense_norm(kDim),
+      dense_post(kDim), moe_post(kDim), sum_post(kDim), expert_scale(kExperts);
+  for (int i = 0; i < kDim; ++i) {
+    router_norm[i] = 0.7f + 0.0004f * (i % 61);
+    expert_norm[i] = 1.1f - 0.0003f * (i % 53);
+    dense_norm[i] = 0.9f + 0.0002f * (i % 47);
+    dense_post[i] = 1.2f - 0.0005f * (i % 43);
+    moe_post[i] = 0.8f + 0.0003f * (i % 41);
+    sum_post[i] = 1.05f - 0.0002f * (i % 37);
+  }
+  for (int e = 0; e < kExperts; ++e) expert_scale[e] = 0.95f + 0.001f * e;
+
+  auto d_gate =
+      upload(ExpertMajorRows(gate_w, kExperts, kHidden).data(), gate_w.size());
+  auto d_up =
+      upload(ExpertMajorRows(up_w, kExperts, kHidden).data(), up_w.size());
+  auto d_down =
+      upload(ExpertMajorRows(down_w, kExperts, kDim).data(), down_w.size());
+  auto d_gate_q =
+      upload(ExpertMajorRows(gate_q, kExperts, kHidden).data(), gate_q.size());
+  auto d_up_q =
+      upload(ExpertMajorRows(up_q, kExperts, kHidden).data(), up_q.size());
+  auto d_down_q =
+      upload(ExpertMajorRows(down_q, kExperts, kDim).data(), down_q.size());
+  auto d_gate_m = upload(ExpertMajorRows(gate_m, kExperts, kHidden).data(),
+                         gate_m.size() * 2);
+  auto d_up_m =
+      upload(ExpertMajorRows(up_m, kExperts, kHidden).data(), up_m.size() * 2);
+  auto d_down_m =
+      upload(ExpertMajorRows(down_m, kExperts, kDim).data(), down_m.size() * 2);
+  auto d_router = upload(router_w.data(), router_w.size());
+  auto d_router_s = upload(router_s.data(), router_s.size() * 2);
+  auto d_dense_gu = upload(dense_gu_w.data(), dense_gu_w.size());
+  auto d_dense_gu_s = upload(dense_gu_s.data(), dense_gu_s.size() * 2);
+  auto d_dense_down = upload(dense_down_w.data(), dense_down_w.size());
+  auto d_dense_down_s = upload(dense_down_s.data(), dense_down_s.size() * 2);
+  auto d_es = upload(expert_scale.data(), expert_scale.size() * 4);
+  auto d_rn = upload(router_norm.data(), router_norm.size() * 4);
+  auto d_en = upload(expert_norm.data(), expert_norm.size() * 4);
+  auto d_dn = upload(dense_norm.data(), dense_norm.size() * 4);
+  auto d_dp = upload(dense_post.data(), dense_post.size() * 4);
+  auto d_mp = upload(moe_post.data(), moe_post.size() * 4);
+  auto d_sp = upload(sum_post.data(), sum_post.size() * 4);
+
+  cudaStream_t main_stream = nullptr, side_stream = nullptr;
+  cudaEvent_t fork = nullptr, join = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&main_stream, cudaStreamNonBlocking),
+            cudaSuccess);
+  ASSERT_EQ(cudaStreamCreateWithFlags(&side_stream, cudaStreamNonBlocking),
+            cudaSuccess);
+  ASSERT_EQ(cudaEventCreateWithFlags(&fork, cudaEventDisableTiming),
+            cudaSuccess);
+  ASSERT_EQ(cudaEventCreateWithFlags(&join, cudaEventDisableTiming),
+            cudaSuccess);
+  const LiteRtNvidiaMoeBlockParams block = {
+      kDenseHidden,
+      /*dense_gate=*/1,
+      1.15f,
+      static_cast<const float*>(d_dn.get()),
+      static_cast<const float*>(d_dp.get()),
+      static_cast<const float*>(d_mp.get()),
+      static_cast<const float*>(d_sp.get()),
+      side_stream,
+      fork,
+      join};
+  const LiteRtNvidiaMoeArena arena = {
+      static_cast<const uint8_t*>(d_gate.get()),
+      static_cast<const uint8_t*>(d_up.get()),
+      static_cast<const uint8_t*>(d_down.get()),
+      d_gate_q.get(),
+      d_up_q.get(),
+      d_down_q.get(),
+      static_cast<const uint8_t*>(d_router.get()),
+      d_router_s.get(),
+      static_cast<const uint8_t*>(d_dense_gu.get()),
+      d_dense_gu_s.get(),
+      static_cast<const uint8_t*>(d_dense_down.get()),
+      d_dense_down_s.get(),
+      d_gate_m.get(),
+      d_up_m.get(),
+      d_down_m.get(),
+      /*compact_scales=*/1,
+      /*expert_major=*/1,
+      /*group_rows=*/1};
+
+  std::vector<uint16_t> x(5 * kDim);
+  for (int r = 0; r < 5; ++r) {
+    for (int i = 0; i < kDim; ++i) {
+      x[static_cast<size_t>(r) * kDim + i] = FloatToBf16Bits(
+          static_cast<float>((i * 31 + r * 17) % 103 - 51) / 11.0f);
+    }
+  }
+  auto d_x = upload(x.data(), x.size() * 2);
+
+  constexpr int kOffset = 16, kStride = 160;
+  std::vector<uint16_t> logits(5 * kStride, FloatToBf16Bits(25.0f));
+  for (int r = 0; r < 5; ++r) {
+    for (int e = 0; e < kExperts; ++e) {
+      logits[static_cast<size_t>(r) * kStride + kOffset + e] = FloatToBf16Bits(
+          -2.0f +
+          4.0f * static_cast<float>((e * 29 + r * 13) % kExperts) / kExperts);
+    }
+  }
+  auto d_logits = upload(logits.data(), logits.size() * 2);
+
+  enum class Mode {
+    kBlock1,
+    kBlock5Group,
+    kBlock5Slot,
+    kFused1,
+    kFused5,
+    kLogits1
+  };
+  std::vector<uint16_t> slot5_on;
+  std::vector<uint16_t> block1_on;
+  for (const Mode mode : {Mode::kBlock1, Mode::kBlock5Group, Mode::kBlock5Slot,
+                          Mode::kFused1, Mode::kFused5, Mode::kLogits1}) {
+    const int rows = (mode == Mode::kBlock5Group || mode == Mode::kBlock5Slot ||
+                      mode == Mode::kFused5)
+                         ? 5
+                         : 1;
+    const LiteRtNvidiaMoeShape shape = {rows, kTopK,   kExperts,
+                                        kDim, kHidden, 1};
+    const size_t ws_bytes =
+        mode == Mode::kFused5
+            ? LiteRtNvidiaMoeWorkspaceBytes(&shape)
+            : LiteRtNvidiaMoeBlockWorkspaceBytes(&shape, kDenseHidden, 1);
+    ASSERT_GT(ws_bytes, 0u);
+    constexpr size_t kGuard = 4096;
+    auto d_ws = AllocateCuda(ws_bytes + kGuard);
+    const size_t out_bytes = static_cast<size_t>(rows) * kDim * 2;
+    auto d_out = AllocateCuda(out_bytes);
+    std::vector<uint16_t> outputs[2];
+    for (const int opt : {0, 1}) {
+      ScopedMoeDecodeOptOverride opt_guard(opt);
+      ASSERT_EQ(
+          cudaMemset(static_cast<char*>(d_ws.get()) + ws_bytes, 0xa5, kGuard),
+          cudaSuccess);
+      ASSERT_EQ(cudaMemset(d_out.get(), 0, out_bytes), cudaSuccess);
+      cudaError_t status = cudaErrorInvalidValue;
+      if (mode == Mode::kBlock1 || mode == Mode::kBlock5Group) {
+        status = LiteRtNvidiaLaunchMoeLayerBlock(
+            &shape, &arena, d_x.get(), static_cast<const float*>(d_es.get()),
+            static_cast<const float*>(d_rn.get()), 0.6f,
+            static_cast<const float*>(d_en.get()), 1e-6f, /*renormalize=*/1,
+            &block, d_ws.get(), d_out.get(), main_stream);
+      } else if (mode == Mode::kBlock5Slot) {
+        status = LiteRtNvidiaLaunchMoeLayerBlockSlotRows(
+            &shape, &arena, d_x.get(), static_cast<const float*>(d_es.get()),
+            static_cast<const float*>(d_rn.get()), 0.6f,
+            static_cast<const float*>(d_en.get()), 1e-6f, /*renormalize=*/1,
+            &block, d_ws.get(), d_out.get(), main_stream);
+      } else if (mode == Mode::kFused1 || mode == Mode::kFused5) {
+        status = LiteRtNvidiaLaunchMoeInt4BlockFused(
+            &shape, &arena, d_x.get(), static_cast<const float*>(d_es.get()),
+            static_cast<const float*>(d_rn.get()), 0.6f,
+            static_cast<const float*>(d_en.get()), 1e-6f, /*renormalize=*/1,
+            d_ws.get(), d_out.get(), main_stream);
+      } else {
+        status = LiteRtNvidiaLaunchMoeInt4BlockLogits(
+            &shape, &arena, d_x.get(), d_logits.get(), kOffset, kStride,
+            /*renormalize=*/1, /*select_bf16_prob=*/1,
+            static_cast<const float*>(d_es.get()), d_ws.get(), d_out.get(),
+            main_stream);
+      }
+      ASSERT_EQ(status, cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(main_stream), cudaSuccess);
+      std::vector<uint8_t> guard(kGuard);
+      ASSERT_EQ(cudaMemcpy(guard.data(),
+                           static_cast<const char*>(d_ws.get()) + ws_bytes,
+                           kGuard, cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      EXPECT_EQ(std::count(guard.begin(), guard.end(), 0xa5),
+                static_cast<std::ptrdiff_t>(kGuard));
+      outputs[opt].resize(out_bytes / 2);
+      ASSERT_EQ(cudaMemcpy(outputs[opt].data(), d_out.get(), out_bytes,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+    }
+    EXPECT_EQ(std::memcmp(outputs[1].data(), outputs[0].data(), out_bytes), 0)
+        << "mode=" << static_cast<int>(mode);
+    int finite = 0, nonzero = 0;
+    for (uint16_t bits : outputs[1]) {
+      finite += (bits & 0x7f80u) != 0x7f80u ? 1 : 0;
+      nonzero += (bits & 0x7fffu) != 0 ? 1 : 0;
+    }
+    EXPECT_EQ(finite, rows * kDim);
+    EXPECT_GT(nonzero, rows * kDim / 2);
+    if (mode == Mode::kBlock1) block1_on = outputs[1];
+    if (mode == Mode::kBlock5Slot) slot5_on = outputs[1];
+  }
+  ASSERT_EQ(block1_on.size(), static_cast<size_t>(kDim));
+  ASSERT_GE(slot5_on.size(), static_cast<size_t>(kDim));
+  EXPECT_EQ(std::memcmp(slot5_on.data(), block1_on.data(), kDim * 2), 0);
+
+  // Verify TileRows=1 router GEMV bit-exactness across rows = 1..8.
+  {
+    std::vector<uint16_t> x_rows(
+        static_cast<size_t>(kLiteRtNvidiaInt4BlockGemvMaxRows) * kDim);
+    for (int r = 0; r < kLiteRtNvidiaInt4BlockGemvMaxRows; ++r) {
+      for (int i = 0; i < kDim; ++i) {
+        x_rows[static_cast<size_t>(r) * kDim + i] = FloatToBf16Bits(
+            static_cast<float>((i * 31 + r * 17) % 103 - 51) / 11.0f);
+      }
+    }
+    auto d_x_rows = upload(x_rows.data(), x_rows.size() * 2);
+    auto d_router_out = AllocateCuda(
+        static_cast<size_t>(kLiteRtNvidiaInt4BlockGemvMaxRows) * kExperts * 2);
+    for (int rows = 1; rows <= kLiteRtNvidiaInt4BlockGemvMaxRows; ++rows) {
+      const size_t out_bytes = static_cast<size_t>(rows) * kExperts * 2;
+      std::vector<uint16_t> r_out[2];
+      for (const int opt : {0, 1}) {
+        ScopedMoeDecodeOptOverride opt_guard(opt);
+        ASSERT_EQ(cudaMemset(d_router_out.get(), 0, out_bytes), cudaSuccess);
+        const auto* router_w_ptr = static_cast<const uint8_t*>(d_router.get());
+        ASSERT_EQ(LiteRtNvidiaLaunchBf16Int4BlockGemvSlotRowsNormed(
+                      d_x_rows.get(), router_w_ptr, d_router_s.get(),
+                      static_cast<const float*>(d_rn.get()), 1e-6f, 0.6f,
+                      d_router_out.get(), rows, kDim, kExperts, /*gate=*/0,
+                      main_stream),
+                  cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(main_stream), cudaSuccess);
+        r_out[opt].resize(static_cast<size_t>(rows) * kExperts);
+        ASSERT_EQ(cudaMemcpy(r_out[opt].data(), d_router_out.get(), out_bytes,
+                             cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+      }
+      EXPECT_EQ(std::memcmp(r_out[1].data(), r_out[0].data(), out_bytes), 0)
+          << "router rows=" << rows;
+      for (uint16_t bits : r_out[1]) {
+        ASSERT_NE(bits & 0x7f80u, 0x7f80u);
+      }
+    }
+  }
+
+  // Also verify [2048, 512, 256, 8] logits-routed decode (norm_scale ==
+  // nullptr, block == nullptr) bit-exactness with MOE_DECODE_OPT on vs off.
+  {
+    constexpr int kLogitsExperts = 256, kLogitsDim = 2048, kLogitsHidden = 512;
+    const std::vector<uint8_t> lg_w =
+        MakeInt4Weights(kLogitsHidden * kLogitsExperts, kLogitsDim, 31);
+    const std::vector<uint8_t> lu_w =
+        MakeInt4Weights(kLogitsHidden * kLogitsExperts, kLogitsDim, 37);
+    const std::vector<uint8_t> ld_w =
+        MakeInt4Weights(kLogitsDim * kLogitsExperts, kLogitsHidden, 41);
+    std::vector<uint8_t> lg_q, lu_q, ld_q;
+    std::vector<uint16_t> lg_m, lu_m, ld_m;
+    compact_of(MakeScales(kLogitsHidden * kLogitsExperts, kLogitsDim, 31),
+               kLogitsDim / 32, &lg_q, &lg_m);
+    compact_of(MakeScales(kLogitsHidden * kLogitsExperts, kLogitsDim, 37),
+               kLogitsDim / 32, &lu_q, &lu_m);
+    compact_of(MakeScales(kLogitsDim * kLogitsExperts, kLogitsHidden, 41),
+               kLogitsHidden / 32, &ld_q, &ld_m);
+    std::vector<float> l_es(kLogitsExperts);
+    for (int e = 0; e < kLogitsExperts; ++e) {
+      l_es[e] = 0.90f + 0.001f * (e % 97);
+    }
+    auto dl_g =
+        upload(ExpertMajorRows(lg_w, kLogitsExperts, kLogitsHidden).data(),
+               lg_w.size());
+    auto dl_u =
+        upload(ExpertMajorRows(lu_w, kLogitsExperts, kLogitsHidden).data(),
+               lu_w.size());
+    auto dl_d = upload(ExpertMajorRows(ld_w, kLogitsExperts, kLogitsDim).data(),
+                       ld_w.size());
+    auto dl_gq =
+        upload(ExpertMajorRows(lg_q, kLogitsExperts, kLogitsHidden).data(),
+               lg_q.size());
+    auto dl_uq =
+        upload(ExpertMajorRows(lu_q, kLogitsExperts, kLogitsHidden).data(),
+               lu_q.size());
+    auto dl_dq = upload(
+        ExpertMajorRows(ld_q, kLogitsExperts, kLogitsDim).data(), ld_q.size());
+    auto dl_gm =
+        upload(ExpertMajorRows(lg_m, kLogitsExperts, kLogitsHidden).data(),
+               lg_m.size() * 2);
+    auto dl_um =
+        upload(ExpertMajorRows(lu_m, kLogitsExperts, kLogitsHidden).data(),
+               lu_m.size() * 2);
+    auto dl_dm =
+        upload(ExpertMajorRows(ld_m, kLogitsExperts, kLogitsDim).data(),
+               ld_m.size() * 2);
+    auto dl_es = upload(l_es.data(), l_es.size() * 4);
+
+    std::vector<uint16_t> lx(kLogitsDim);
+    for (int i = 0; i < kLogitsDim; ++i) {
+      lx[i] =
+          FloatToBf16Bits(static_cast<float>((i * 29 + 7) % 101 - 50) / 11.0f);
+    }
+    auto dl_x = upload(lx.data(), lx.size() * 2);
+
+    constexpr int kLogitsOffset256 = 16, kLogitsStride256 = 288;
+    std::vector<uint16_t> l_logits(kLogitsStride256, FloatToBf16Bits(25.0f));
+    for (int e = 0; e < kLogitsExperts; ++e) {
+      l_logits[kLogitsOffset256 + e] = FloatToBf16Bits(
+          -2.0f + 4.0f * static_cast<float>((e * 31 + 5) % kLogitsExperts) /
+                      kLogitsExperts);
+    }
+    auto dl_logits = upload(l_logits.data(), l_logits.size() * 2);
+    const LiteRtNvidiaMoeArena l_arena = {
+        static_cast<const uint8_t*>(dl_g.get()),
+        static_cast<const uint8_t*>(dl_u.get()),
+        static_cast<const uint8_t*>(dl_d.get()),
+        dl_gq.get(),
+        dl_uq.get(),
+        dl_dq.get(),
+        /*router_weights=*/nullptr,
+        /*router_scales=*/nullptr,
+        /*dense_gate_up_weights=*/nullptr,
+        /*dense_gate_up_scales=*/nullptr,
+        /*dense_down_weights=*/nullptr,
+        /*dense_down_scales=*/nullptr,
+        dl_gm.get(),
+        dl_um.get(),
+        dl_dm.get(),
+        /*compact_scales=*/1,
+        /*expert_major=*/1,
+        /*group_rows=*/1};
+    const LiteRtNvidiaMoeShape l_shape = {/*rows=*/1,     kTopK,
+                                          kLogitsExperts, kLogitsDim,
+                                          kLogitsHidden,  1};
+    const size_t l_ws_bytes = LiteRtNvidiaMoeWorkspaceBytes(&l_shape);
+    ASSERT_GT(l_ws_bytes, 0u);
+    constexpr size_t kGuard = 4096;
+    auto dl_ws = AllocateCuda(l_ws_bytes + kGuard);
+    const size_t l_out_bytes = static_cast<size_t>(kLogitsDim) * 2;
+    auto dl_out = AllocateCuda(l_out_bytes);
+    std::vector<uint16_t> l_outputs[2];
+    for (const int opt : {0, 1}) {
+      ScopedMoeDecodeOptOverride opt_guard(opt);
+      ASSERT_EQ(cudaMemset(static_cast<char*>(dl_ws.get()) + l_ws_bytes, 0xa5,
+                           kGuard),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemset(dl_out.get(), 0, l_out_bytes), cudaSuccess);
+      ASSERT_EQ(
+          LiteRtNvidiaLaunchMoeInt4BlockLogits(
+              &l_shape, &l_arena, dl_x.get(), dl_logits.get(), kLogitsOffset256,
+              kLogitsStride256, /*renormalize=*/1,
+              /*select_bf16_prob=*/1, static_cast<const float*>(dl_es.get()),
+              dl_ws.get(), dl_out.get(), main_stream),
+          cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(main_stream), cudaSuccess);
+      std::vector<uint8_t> guard(kGuard);
+      ASSERT_EQ(cudaMemcpy(guard.data(),
+                           static_cast<const char*>(dl_ws.get()) + l_ws_bytes,
+                           kGuard, cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      EXPECT_EQ(std::count(guard.begin(), guard.end(), 0xa5),
+                static_cast<std::ptrdiff_t>(kGuard));
+      l_outputs[opt].resize(kLogitsDim);
+      ASSERT_EQ(cudaMemcpy(l_outputs[opt].data(), dl_out.get(), l_out_bytes,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+    }
+    EXPECT_EQ(
+        std::memcmp(l_outputs[1].data(), l_outputs[0].data(), l_out_bytes), 0);
+    int l_finite = 0, l_nonzero = 0;
+    for (uint16_t bits : l_outputs[1]) {
+      l_finite += (bits & 0x7f80u) != 0x7f80u ? 1 : 0;
+      l_nonzero += (bits & 0x7fffu) != 0 ? 1 : 0;
+    }
+    EXPECT_EQ(l_finite, kLogitsDim);
+    EXPECT_GT(l_nonzero, kLogitsDim / 2);
+  }
+
+  cudaEventDestroy(join);
+  cudaEventDestroy(fork);
+  cudaStreamDestroy(side_stream);
+  cudaStreamDestroy(main_stream);
 }
 
 }  // namespace
