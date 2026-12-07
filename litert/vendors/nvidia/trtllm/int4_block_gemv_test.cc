@@ -30,6 +30,19 @@
 #include "litert/vendors/nvidia/trtllm/int2_gemv.h"
 
 extern "C" void LiteRtNvidiaSetMoeDecodeOptOverrideForTest(int32_t mode);
+extern "C" void LiteRtNvidiaSetGemvAdaptiveTilesOverrideForTest(int32_t mode);
+extern "C" void LiteRtNvidiaSetDenseTileRowsOverrideForTest(int32_t tile_rows);
+extern "C" cudaError_t LiteRtNvidiaLaunchDenseMmaVariantForTest(
+    const void* activation, const uint8_t* packed_weights, const void* scales,
+    void* output, void* workspace, int rows, int input_size, int output_size,
+    int warps, int splits, cudaStream_t stream);
+extern "C" size_t LiteRtNvidiaDenseMmaPreNormVariantWorkspaceBytesForTest(
+    int rows, int input_size, int output_size, int splits);
+extern "C" cudaError_t LiteRtNvidiaLaunchDenseMmaPreNormVariantForTest(
+    const void* activation, const uint8_t* packed_weights, const void* scales,
+    const float* norm_scale, float norm_eps, float norm_multiplier,
+    void* output, void* workspace, int rows, int input_size, int output_size,
+    int warps, int splits, cudaStream_t stream);
 
 namespace {
 
@@ -43,6 +56,33 @@ class ScopedMoeDecodeOptOverride {
   }
   ScopedMoeDecodeOptOverride(const ScopedMoeDecodeOptOverride&) = delete;
   ScopedMoeDecodeOptOverride& operator=(const ScopedMoeDecodeOptOverride&) =
+      delete;
+};
+
+class ScopedGemvAdaptiveTilesOverride {
+ public:
+  explicit ScopedGemvAdaptiveTilesOverride(int32_t mode) {
+    LiteRtNvidiaSetGemvAdaptiveTilesOverrideForTest(mode);
+  }
+  ~ScopedGemvAdaptiveTilesOverride() {
+    LiteRtNvidiaSetGemvAdaptiveTilesOverrideForTest(-1);
+  }
+  ScopedGemvAdaptiveTilesOverride(const ScopedGemvAdaptiveTilesOverride&) =
+      delete;
+  ScopedGemvAdaptiveTilesOverride& operator=(
+      const ScopedGemvAdaptiveTilesOverride&) = delete;
+};
+
+class ScopedDenseTileRowsOverride {
+ public:
+  explicit ScopedDenseTileRowsOverride(int32_t tile_rows) {
+    LiteRtNvidiaSetDenseTileRowsOverrideForTest(tile_rows);
+  }
+  ~ScopedDenseTileRowsOverride() {
+    LiteRtNvidiaSetDenseTileRowsOverrideForTest(-1);
+  }
+  ScopedDenseTileRowsOverride(const ScopedDenseTileRowsOverride&) = delete;
+  ScopedDenseTileRowsOverride& operator=(const ScopedDenseTileRowsOverride&) =
       delete;
 };
 
@@ -1316,6 +1356,141 @@ TEST(Int4BlockGemvTest, TimesDecodeShapes) {
       const double channel_us = ms * 1000.0 / kIterations;
       std::printf("%-30s %8.1f us  %6.0f GB/s\n", "  per-channel kernel, same",
                   channel_us, weights.size() / (channel_us * 1e-6) / 1e9);
+    }
+  }
+  // Compare dense decode TileRows={2, 4, 8} and adaptive tile selection on/off
+  // across fused-norm projection, wide reduction, single-warp, and verify
+  // SlotRows/MMA split-K shapes.
+  {
+    struct AdaptiveShape {
+      const char* name;
+      int n;
+      int k;
+      int gate;
+      bool normed;
+      int rows;
+      bool sweep_mma;
+    };
+    const AdaptiveShape adaptive_shapes[] = {
+        {"qkv local [8192 x 2816] norm", 8192, 2816, 0, true, 1, false},
+        {"qkv global [9216 x 2816] norm", 9216, 2816, 0, true, 1, false},
+        {"head [262144 x 2816] norm", 262144, 2816, 0, true, 1, false},
+        {"o_proj [2816 x 4096]", 2816, 4096, 0, false, 1, false},
+        {"o_proj [2816 x 8192]", 2816, 8192, 0, false, 1, false},
+        {"proj [2560 x 4096]", 2560, 4096, 0, false, 1, false},
+        {"ffn gated [8192 x 1024]", 8192, 1024, 1, false, 1, false},
+        {"qkvz [12352 x 2048]", 12352, 2048, 0, false, 1, false},
+        {"qkv [9216 x 2048]", 9216, 2048, 0, false, 1, false},
+        {"out_proj [2048 x 4096]", 2048, 4096, 0, false, 1, false},
+        {"slot5 gate_up [1408 x 2816] n", 1408, 2816, 1, true, 5, false},
+        {"slot5 gate_up [2112 x 2816] n", 2112, 2816, 1, true, 5, false},
+        {"slot5 down [2816 x 704]", 2816, 704, 0, false, 5, false},
+        {"slot5 down [2816 x 2112]", 2816, 2112, 0, false, 5, false},
+        {"slot5 down [2816 x 2816]", 2816, 2816, 0, false, 5, false},
+        {"verify5 o_proj [2816 x 4096]", 2816, 4096, 0, false, 5, true},
+        {"verify5 o_proj_wide [2816 x 8192]", 2816, 8192, 0, false, 5, true},
+        {"verify5 qkv_a [8192 x 2816] norm", 8192, 2816, 0, true, 5, true},
+        {"verify5 qkv_b [9216 x 2816] norm", 9216, 2816, 0, true, 5, true},
+        {"draft1 down [1024 x 8192]", 1024, 8192, 0, false, 1, false},
+        {"draft1 o_proj [1024 x 4096]", 1024, 4096, 0, false, 1, false},
+    };
+    for (const auto& sh : adaptive_shapes) {
+      const int weight_rows = sh.gate != 0 ? 2 * sh.n : sh.n;
+      std::vector<uint8_t> weights(static_cast<size_t>(weight_rows) * sh.k / 2,
+                                   0x5a);
+      std::vector<uint16_t> scales(
+          static_cast<size_t>(weight_rows) * (sh.k / 32),
+          FloatToHalfBits(0.01f));
+      std::vector<uint16_t> activation(static_cast<size_t>(sh.rows) * sh.k,
+                                       FloatToBf16Bits(0.5f));
+      std::vector<float> norm_scale(sh.normed ? sh.k : 0, 1.0f);
+      auto d_w = AllocateCuda(weights.size());
+      auto d_s = AllocateCuda(scales.size() * 2);
+      auto d_a = AllocateCuda(activation.size() * 2);
+      auto d_o = AllocateCuda(static_cast<size_t>(sh.rows) * sh.n * 2);
+      CudaAllocation d_ns;
+      if (sh.normed) d_ns = AllocateCuda(norm_scale.size() * 4);
+      cudaMemcpy(d_w.get(), weights.data(), weights.size(),
+                 cudaMemcpyHostToDevice);
+      cudaMemcpy(d_s.get(), scales.data(), scales.size() * 2,
+                 cudaMemcpyHostToDevice);
+      cudaMemcpy(d_a.get(), activation.data(), activation.size() * 2,
+                 cudaMemcpyHostToDevice);
+      if (sh.normed) {
+        cudaMemcpy(d_ns.get(), norm_scale.data(), norm_scale.size() * 4,
+                   cudaMemcpyHostToDevice);
+      }
+      const float* norm_ptr =
+          sh.normed ? static_cast<const float*>(d_ns.get()) : nullptr;
+      const double bytes = weights.size() + scales.size() * 2.0;
+      const auto measure_fn = [&](const char* label, const auto& fn) {
+        for (int i = 0; i < 100; ++i) ASSERT_EQ(fn(), cudaSuccess);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        cudaEventRecord(start);
+        for (int i = 0; i < kIterations; ++i) ASSERT_EQ(fn(), cudaSuccess);
+        cudaEventRecord(stop);
+        ASSERT_EQ(cudaEventSynchronize(stop), cudaSuccess);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, start, stop);
+        const double us = ms * 1000.0 / kIterations;
+        std::printf("%-30s %-11s %7.1f us  %6.0f GB/s\n", sh.name, label, us,
+                    bytes / (us * 1e-6) / 1e9);
+      };
+      const auto measure = [&](const char* label, int opt, int forced_tile) {
+        ScopedGemvAdaptiveTilesOverride opt_guard(opt);
+        ScopedDenseTileRowsOverride tile_guard(forced_tile);
+        measure_fn(label, [&]() {
+          if (sh.rows > 1) {
+            return LiteRtNvidiaLaunchBf16Int4BlockGemvSlotRowsNormed(
+                d_a.get(), static_cast<const uint8_t*>(d_w.get()), d_s.get(),
+                norm_ptr, 1e-6f, 1.0f, d_o.get(), sh.rows, sh.k, sh.n, sh.gate,
+                nullptr);
+          }
+          return LiteRtNvidiaLaunchBf16Int4BlockGemvRowsNormed(
+              d_a.get(), static_cast<const uint8_t*>(d_w.get()), d_s.get(),
+              norm_ptr, 1e-6f, 1.0f, d_o.get(), /*rows=*/1, sh.k, sh.n, sh.gate,
+              nullptr);
+        });
+      };
+      if (sh.rows == 1) measure("off", 0, -1);
+      measure(sh.rows > 1 ? "slot-def" : "on", 1, -1);
+      measure("tile=2", 1, 2);
+      measure("tile=4", 1, 4);
+      measure("tile=8", 1, 8);
+      if (sh.sweep_mma) {
+        if (sh.normed) {
+          measure_fn("mma4w-norm", [&]() {
+            return LiteRtNvidiaLaunchBf16Int4BlockGemvRowsNormed(
+                d_a.get(), static_cast<const uint8_t*>(d_w.get()), d_s.get(),
+                norm_ptr, 1e-6f, 1.0f, d_o.get(), sh.rows, sh.k, sh.n, sh.gate,
+                nullptr);
+          });
+        }
+        const size_t ws_bytes =
+            sh.normed ? LiteRtNvidiaDenseMmaPreNormVariantWorkspaceBytesForTest(
+                            sh.rows, sh.k, sh.n, 4)
+                      : static_cast<size_t>(4) * sh.rows * sh.n * sizeof(float);
+        auto d_ws = AllocateCuda(ws_bytes);
+        for (const int splits : {1, 2, 4}) {
+          for (const int warps : {4, 2}) {
+            char label[32];
+            std::snprintf(label, sizeof(label), "%smma%dw-sk%d",
+                          sh.normed ? "pn-" : "", warps, splits);
+            measure_fn(label, [&]() {
+              if (sh.normed) {
+                return LiteRtNvidiaLaunchDenseMmaPreNormVariantForTest(
+                    d_a.get(), static_cast<const uint8_t*>(d_w.get()),
+                    d_s.get(), norm_ptr, 1e-6f, 1.0f, d_o.get(), d_ws.get(),
+                    sh.rows, sh.k, sh.n, warps, splits, nullptr);
+              }
+              return LiteRtNvidiaLaunchDenseMmaVariantForTest(
+                  d_a.get(), static_cast<const uint8_t*>(d_w.get()), d_s.get(),
+                  d_o.get(), d_ws.get(), sh.rows, sh.k, sh.n, warps, splits,
+                  nullptr);
+            });
+          }
+        }
+      }
     }
   }
   // The expert launch of one decode token: 8 of 128 experts.
@@ -3595,6 +3770,422 @@ TEST(Int4BlockGemvTest, MoeDecodeOptBitExactWithSwitchOnAndOff) {
   cudaEventDestroy(fork);
   cudaStreamDestroy(side_stream);
   cudaStreamDestroy(main_stream);
+}
+
+// Verifies adaptive dense GEMV tile selection
+// (`LITERT_NVIDIA_GEMV_ADAPTIVE_TILES`) is 100% bit-exact (`memcmp == 0`, 0 ULP
+// diff) against baseline (`=0`) and across explicit TileRows in {2, 4, 8} for
+// single-row decode projections and SlotRows (`rows = 1..8`).
+TEST(Int4BlockGemvTest, GemvAdaptiveTilesBitExactWithSwitchOnAndOff) {
+  struct Case {
+    int n;
+    int k;
+    int gate;
+    bool normed;
+    bool check_slot_rows;
+  };
+  const Case cases[] = {
+      {8192, 2816, 0, true, true},   {9216, 2816, 0, true, false},
+      {2816, 4096, 0, false, true},  {2816, 8192, 0, false, false},
+      {2560, 4096, 0, false, false}, {8192, 1024, 1, false, true},
+      {8192, 1024, 3, true, false},  {4101, 2816, 0, true, true},
+      {2051, 4096, 0, false, true},  {4099, 1024, 2, false, true},
+      {10240, 320, 0, false, false}, {12352, 2048, 0, false, false},
+      {9216, 2048, 0, false, true},  {2048, 4096, 0, false, true},
+      {1024, 8192, 0, false, true},  {1024, 4096, 0, false, true},
+  };
+  const auto upload = [](const void* data, size_t bytes) {
+    auto device = AllocateCuda(bytes);
+    EXPECT_EQ(cudaMemcpy(device.get(), data, bytes, cudaMemcpyHostToDevice),
+              cudaSuccess);
+    return device;
+  };
+
+  for (const Case& c : cases) {
+    SCOPED_TRACE(::testing::Message() << "n=" << c.n << " k=" << c.k << " gate="
+                                      << c.gate << " normed=" << c.normed);
+    const int weight_rows = c.gate != 0 ? 2 * c.n : c.n;
+    const std::vector<uint8_t> weights =
+        MakeInt4Weights(weight_rows, c.k, 19 + c.n % 17);
+    const std::vector<uint16_t> scales =
+        MakeScales(weight_rows, c.k, 23 + c.k % 13);
+    auto d_w = upload(weights.data(), weights.size());
+    auto d_s = upload(scales.data(), scales.size() * 2);
+
+    std::vector<float> norm_scale;
+    CudaAllocation d_ns;
+    if (c.normed) {
+      norm_scale.resize(c.k);
+      for (int i = 0; i < c.k; ++i) {
+        norm_scale[i] = 0.75f + 0.001f * static_cast<float>(i % 43);
+      }
+      d_ns = upload(norm_scale.data(), norm_scale.size() * 4);
+    }
+    const float* norm_ptr =
+        c.normed ? static_cast<const float*>(d_ns.get()) : nullptr;
+
+    constexpr int kMaxRows = kLiteRtNvidiaInt4BlockGemvMaxRows;
+    std::vector<uint16_t> x(static_cast<size_t>(kMaxRows) * c.k);
+    for (size_t i = 0; i < x.size(); ++i) {
+      const int centered = static_cast<int>((i * 29 + 7) % 101) - 50;
+      x[i] = FloatToBf16Bits(static_cast<float>(centered) / 19.0f);
+    }
+    auto d_x = upload(x.data(), x.size() * 2);
+    auto d_out = AllocateCuda(static_cast<size_t>(kMaxRows) * c.n * 2);
+
+    auto run_single = [&](int opt, int forced_tile) {
+      ScopedGemvAdaptiveTilesOverride opt_guard(opt);
+      ScopedDenseTileRowsOverride tile_guard(forced_tile);
+      const size_t out_bytes = static_cast<size_t>(c.n) * 2;
+      EXPECT_EQ(cudaMemset(d_out.get(), 0, out_bytes), cudaSuccess);
+      EXPECT_EQ(LiteRtNvidiaLaunchBf16Int4BlockGemvRowsNormed(
+                    d_x.get(), static_cast<const uint8_t*>(d_w.get()),
+                    d_s.get(), norm_ptr, 1e-6f, 1.0f, d_out.get(), /*rows=*/1,
+                    c.k, c.n, c.gate, nullptr),
+                cudaSuccess);
+      EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      std::vector<uint16_t> out(c.n);
+      EXPECT_EQ(cudaMemcpy(out.data(), d_out.get(), out_bytes,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      return out;
+    };
+
+    const std::vector<uint16_t> off = run_single(/*opt=*/0, -1);
+    const std::vector<uint16_t> on = run_single(/*opt=*/1, -1);
+    const std::vector<uint16_t> def = run_single(/*opt=*/-1, -1);
+    const size_t row_bytes = static_cast<size_t>(c.n) * 2;
+    EXPECT_EQ(std::memcmp(on.data(), off.data(), row_bytes), 0);
+    EXPECT_EQ(std::memcmp(def.data(), on.data(), row_bytes), 0);
+    for (const int tile : {2, 4, 8}) {
+      const std::vector<uint16_t> forced = run_single(/*opt=*/1, tile);
+      EXPECT_EQ(std::memcmp(forced.data(), off.data(), row_bytes), 0)
+          << "tile=" << tile;
+    }
+
+    double energy = 0.0;
+    int nonzero = 0;
+    for (size_t i = 0; i < on.size(); ++i) {
+      const float value = Bf16BitsToFloat(on[i]);
+      ASSERT_TRUE(std::isfinite(value)) << i;
+      energy += std::fabs(value);
+      nonzero += (on[i] & 0x7fffu) != 0 ? 1 : 0;
+    }
+    EXPECT_GT(energy, 1e-2);
+    EXPECT_LT(energy, 1e6);
+    EXPECT_GT(nonzero, c.n / 2);
+
+    if (!c.check_slot_rows) continue;
+    for (int rows = 1; rows <= kMaxRows; ++rows) {
+      auto run_slots = [&](int opt) {
+        ScopedGemvAdaptiveTilesOverride opt_guard(opt);
+        const size_t out_bytes = static_cast<size_t>(rows) * c.n * 2;
+        EXPECT_EQ(cudaMemset(d_out.get(), 0, out_bytes), cudaSuccess);
+        EXPECT_EQ(LiteRtNvidiaLaunchBf16Int4BlockGemvSlotRowsNormed(
+                      d_x.get(), static_cast<const uint8_t*>(d_w.get()),
+                      d_s.get(), norm_ptr, 1e-6f, 1.0f, d_out.get(), rows, c.k,
+                      c.n, c.gate, nullptr),
+                  cudaSuccess);
+        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        std::vector<uint16_t> out(static_cast<size_t>(rows) * c.n);
+        EXPECT_EQ(cudaMemcpy(out.data(), d_out.get(), out_bytes,
+                             cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        return out;
+      };
+      const std::vector<uint16_t> slot_off = run_slots(/*opt=*/0);
+      const std::vector<uint16_t> slot_on = run_slots(/*opt=*/1);
+      EXPECT_EQ(
+          std::memcmp(slot_on.data(), slot_off.data(), slot_on.size() * 2), 0)
+          << "rows=" << rows;
+      // Row 0 of SlotRows matches the single-row launch bit for bit.
+      EXPECT_EQ(std::memcmp(slot_on.data(), on.data(), row_bytes), 0)
+          << "rows=" << rows;
+    }
+  }
+}
+
+// Verifies SlotRows TileRows overrides across verify-sized batches and
+// confirms DenseMma 2-warp / Split-K test-eval kernels agree with DenseMma and
+// CPU FP32 reference.
+TEST(Int4BlockGemvTest, DenseSlotTileOverridesAndMmaSplitKMatchReference) {
+  const auto upload = [](const void* data, size_t bytes) {
+    auto device = AllocateCuda(bytes);
+    EXPECT_EQ(cudaMemcpy(device.get(), data, bytes, cudaMemcpyHostToDevice),
+              cudaSuccess);
+    return device;
+  };
+  struct SlotCase {
+    int n;
+    int k;
+    int gate;
+    bool normed;
+  };
+  const SlotCase slot_cases[] = {
+      {1408, 2816, 1, true},
+      {2816, 704, 0, false},
+      {2816, 2112, 0, false},
+      {2816, 4096, 0, false},
+  };
+  constexpr int kVerifyRows = 5;
+  for (const SlotCase& c : slot_cases) {
+    SCOPED_TRACE(::testing::Message()
+                 << "n=" << c.n << " k=" << c.k << " gate=" << c.gate);
+    const int weight_rows = c.gate != 0 ? 2 * c.n : c.n;
+    const std::vector<uint8_t> weights =
+        MakeInt4Weights(weight_rows, c.k, 41 + c.n % 19);
+    const std::vector<uint16_t> scales =
+        MakeScales(weight_rows, c.k, 43 + c.k % 17);
+    auto d_w = upload(weights.data(), weights.size());
+    auto d_s = upload(scales.data(), scales.size() * 2);
+    std::vector<float> norm_scale;
+    CudaAllocation d_ns;
+    if (c.normed) {
+      norm_scale.resize(c.k);
+      for (int i = 0; i < c.k; ++i) {
+        norm_scale[i] = 0.8f + 0.001f * static_cast<float>(i % 37);
+      }
+      d_ns = upload(norm_scale.data(), norm_scale.size() * 4);
+    }
+    const float* norm_ptr =
+        c.normed ? static_cast<const float*>(d_ns.get()) : nullptr;
+    std::vector<uint16_t> x(static_cast<size_t>(kVerifyRows) * c.k);
+    for (size_t i = 0; i < x.size(); ++i) {
+      const int centered = static_cast<int>((i * 31 + 11) % 97) - 48;
+      x[i] = FloatToBf16Bits(static_cast<float>(centered) / 23.0f);
+    }
+    auto d_x = upload(x.data(), x.size() * 2);
+    const size_t out_bytes = static_cast<size_t>(kVerifyRows) * c.n * 2;
+    auto d_out = AllocateCuda(out_bytes);
+    auto run_slot = [&](int forced_tile) {
+      ScopedDenseTileRowsOverride tile_guard(forced_tile);
+      EXPECT_EQ(cudaMemset(d_out.get(), 0, out_bytes), cudaSuccess);
+      EXPECT_EQ(LiteRtNvidiaLaunchBf16Int4BlockGemvSlotRowsNormed(
+                    d_x.get(), static_cast<const uint8_t*>(d_w.get()),
+                    d_s.get(), norm_ptr, 1e-6f, 1.0f, d_out.get(), kVerifyRows,
+                    c.k, c.n, c.gate, nullptr),
+                cudaSuccess);
+      EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      std::vector<uint16_t> out(static_cast<size_t>(kVerifyRows) * c.n);
+      EXPECT_EQ(cudaMemcpy(out.data(), d_out.get(), out_bytes,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      return out;
+    };
+    const std::vector<uint16_t> base = run_slot(-1);
+    for (const int tile : {2, 4, 8}) {
+      const std::vector<uint16_t> got = run_slot(tile);
+      EXPECT_EQ(std::memcmp(got.data(), base.data(), out_bytes), 0)
+          << "tile=" << tile;
+    }
+  }
+
+  // Validate 2-warp DenseMma and deterministic Split-K against production
+  // DenseMma and FP32 reference across aligned and tail output widths.
+  struct MmaCase {
+    int rows;
+    int n;
+    int k;
+  };
+  const MmaCase mma_cases[] = {
+      {5, 2816, 4096},
+      {5, 2051, 4096},
+      {3, 2816, 2048},
+  };
+  for (const MmaCase& c : mma_cases) {
+    SCOPED_TRACE(::testing::Message()
+                 << "rows=" << c.rows << " n=" << c.n << " k=" << c.k);
+    const std::vector<uint8_t> weights = MakeInt4Weights(c.n, c.k, 53);
+    const std::vector<uint16_t> scales = MakeScales(c.n, c.k, 59);
+    std::vector<uint16_t> x(static_cast<size_t>(c.rows) * c.k);
+    for (size_t i = 0; i < x.size(); ++i) {
+      const int centered = static_cast<int>((i * 23 + 13) % 89) - 44;
+      x[i] = FloatToBf16Bits(static_cast<float>(centered) / 21.0f);
+    }
+    auto d_w = upload(weights.data(), weights.size());
+    auto d_s = upload(scales.data(), scales.size() * 2);
+    auto d_x = upload(x.data(), x.size() * 2);
+    const size_t out_bytes = static_cast<size_t>(c.rows) * c.n * 2;
+    auto d_out = AllocateCuda(out_bytes);
+    auto d_ws =
+        AllocateCuda(static_cast<size_t>(4) * c.rows * c.n * sizeof(float));
+
+    ASSERT_EQ(LiteRtNvidiaLaunchBf16Int4BlockGemvRows(
+                  d_x.get(), static_cast<const uint8_t*>(d_w.get()), d_s.get(),
+                  d_out.get(), c.rows, c.k, c.n, /*gate=*/0, nullptr),
+              cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    std::vector<uint16_t> ref_mma(static_cast<size_t>(c.rows) * c.n);
+    ASSERT_EQ(cudaMemcpy(ref_mma.data(), d_out.get(), out_bytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+
+    const int blocks = c.k / 32;
+    std::vector<float> cpu_ref(static_cast<size_t>(c.rows) * c.n, 0.0f);
+    double ref_norm = 0.0;
+    for (int r = 0; r < c.rows; ++r) {
+      for (int n = 0; n < c.n; ++n) {
+        float acc = 0.0f;
+        for (int b = 0; b < blocks; ++b) {
+          float p = 0.0f;
+          for (int col = b * 32; col < (b + 1) * 32; ++col) {
+            const float xv =
+                Bf16BitsToFloat(x[static_cast<size_t>(r) * c.k + col]);
+            const float wv = static_cast<float>(
+                DecodeInt4(weights, static_cast<size_t>(n) * c.k + col));
+            p = std::fma(xv, wv, p);
+          }
+          acc +=
+              p * HalfBitsToFloat(scales[static_cast<size_t>(n) * blocks + b]);
+        }
+        cpu_ref[static_cast<size_t>(r) * c.n + n] = acc;
+        ref_norm += static_cast<double>(acc) * acc;
+      }
+    }
+
+    for (const int splits : {1, 2, 4}) {
+      for (const int warps : {4, 2}) {
+        ASSERT_EQ(cudaMemset(d_out.get(), 0, out_bytes), cudaSuccess);
+        ASSERT_EQ(LiteRtNvidiaLaunchDenseMmaVariantForTest(
+                      d_x.get(), static_cast<const uint8_t*>(d_w.get()),
+                      d_s.get(), d_out.get(), d_ws.get(), c.rows, c.k, c.n,
+                      warps, splits, nullptr),
+                  cudaSuccess);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        std::vector<uint16_t> got(static_cast<size_t>(c.rows) * c.n);
+        ASSERT_EQ(cudaMemcpy(got.data(), d_out.get(), out_bytes,
+                             cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        if (splits == 1 && warps == 4) {
+          EXPECT_EQ(std::memcmp(got.data(), ref_mma.data(), out_bytes), 0);
+        }
+        double err_cpu = 0.0;
+        double err_mma = 0.0;
+        double energy = 0.0;
+        for (size_t i = 0; i < got.size(); ++i) {
+          const float gv = Bf16BitsToFloat(got[i]);
+          const float mv = Bf16BitsToFloat(ref_mma[i]);
+          ASSERT_TRUE(std::isfinite(gv)) << i;
+          energy += std::fabs(gv);
+          err_cpu += static_cast<double>(gv - cpu_ref[i]) * (gv - cpu_ref[i]);
+          err_mma += static_cast<double>(gv - mv) * (gv - mv);
+        }
+        EXPECT_GT(energy, 1e-2);
+        EXPECT_LT(energy, 1e6 * c.rows);
+        EXPECT_LE(std::sqrt(err_cpu), 4e-3 * std::sqrt(ref_norm) + 1e-4)
+            << "warps=" << warps << " splits=" << splits;
+        EXPECT_LE(std::sqrt(err_mma), 2e-3 * std::sqrt(ref_norm) + 1e-4)
+            << "warps=" << warps << " splits=" << splits;
+      }
+    }
+  }
+
+  // Validate normed pre-split DenseMma variants (2/4 warps x 1/2/4 splits)
+  // against production DenseMma<0, true> and FP32 normed reference.
+  for (const MmaCase& c : {MmaCase{5, 8192, 2816}, MmaCase{5, 2051, 2816},
+                           MmaCase{3, 2816, 2048}}) {
+    SCOPED_TRACE(::testing::Message()
+                 << "normed rows=" << c.rows << " n=" << c.n << " k=" << c.k);
+    const std::vector<uint8_t> weights = MakeInt4Weights(c.n, c.k, 61);
+    const std::vector<uint16_t> scales = MakeScales(c.n, c.k, 67);
+    std::vector<float> norm_scale(c.k);
+    for (int i = 0; i < c.k; ++i) {
+      norm_scale[i] = 0.7f + 0.002f * static_cast<float>(i % 41);
+    }
+    std::vector<uint16_t> x(static_cast<size_t>(c.rows) * c.k);
+    for (size_t i = 0; i < x.size(); ++i) {
+      const int centered = static_cast<int>((i * 19 + 7) % 83) - 41;
+      x[i] = FloatToBf16Bits(static_cast<float>(centered) / 17.0f);
+    }
+    auto d_w = upload(weights.data(), weights.size());
+    auto d_s = upload(scales.data(), scales.size() * 2);
+    auto d_ns = upload(norm_scale.data(), norm_scale.size() * 4);
+    auto d_x = upload(x.data(), x.size() * 2);
+    const size_t out_bytes = static_cast<size_t>(c.rows) * c.n * 2;
+    auto d_out = AllocateCuda(out_bytes);
+    const size_t norm_ws_bytes =
+        LiteRtNvidiaDenseMmaPreNormVariantWorkspaceBytesForTest(c.rows, c.k,
+                                                                c.n, 4);
+    auto d_ws = AllocateCuda(norm_ws_bytes);
+    constexpr float kEps = 1e-6f;
+    constexpr float kMult = 1.125f;
+
+    ASSERT_EQ(LiteRtNvidiaLaunchBf16Int4BlockGemvRowsNormed(
+                  d_x.get(), static_cast<const uint8_t*>(d_w.get()), d_s.get(),
+                  static_cast<const float*>(d_ns.get()), kEps, kMult,
+                  d_out.get(), c.rows, c.k, c.n, /*gate=*/0, nullptr),
+              cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    std::vector<uint16_t> ref_mma(static_cast<size_t>(c.rows) * c.n);
+    ASSERT_EQ(cudaMemcpy(ref_mma.data(), d_out.get(), out_bytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+
+    const int blocks = c.k / 32;
+    std::vector<float> cpu_ref(static_cast<size_t>(c.rows) * c.n, 0.0f);
+    double ref_norm = 0.0;
+    for (int r = 0; r < c.rows; ++r) {
+      float sq = 0.0f;
+      for (int col = 0; col < c.k; ++col) {
+        const float xv = Bf16BitsToFloat(x[static_cast<size_t>(r) * c.k + col]);
+        sq += xv * xv;
+      }
+      const float factor =
+          (1.0f / std::sqrt(sq / static_cast<float>(c.k) + kEps)) * kMult;
+      for (int n = 0; n < c.n; ++n) {
+        float acc = 0.0f;
+        for (int b = 0; b < blocks; ++b) {
+          float p = 0.0f;
+          for (int col = b * 32; col < (b + 1) * 32; ++col) {
+            const float xv =
+                Bf16BitsToFloat(x[static_cast<size_t>(r) * c.k + col]) *
+                norm_scale[col] * factor;
+            const float wv = static_cast<float>(
+                DecodeInt4(weights, static_cast<size_t>(n) * c.k + col));
+            p = std::fma(xv, wv, p);
+          }
+          acc +=
+              p * HalfBitsToFloat(scales[static_cast<size_t>(n) * blocks + b]);
+        }
+        cpu_ref[static_cast<size_t>(r) * c.n + n] = acc;
+        ref_norm += static_cast<double>(acc) * acc;
+      }
+    }
+
+    for (const int splits : {1, 2, 4}) {
+      for (const int warps : {4, 2}) {
+        ASSERT_EQ(cudaMemset(d_out.get(), 0, out_bytes), cudaSuccess);
+        ASSERT_EQ(
+            LiteRtNvidiaLaunchDenseMmaPreNormVariantForTest(
+                d_x.get(), static_cast<const uint8_t*>(d_w.get()), d_s.get(),
+                static_cast<const float*>(d_ns.get()), kEps, kMult, d_out.get(),
+                d_ws.get(), c.rows, c.k, c.n, warps, splits, nullptr),
+            cudaSuccess);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        std::vector<uint16_t> got(static_cast<size_t>(c.rows) * c.n);
+        ASSERT_EQ(cudaMemcpy(got.data(), d_out.get(), out_bytes,
+                             cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        double err_cpu = 0.0;
+        double err_mma = 0.0;
+        double energy = 0.0;
+        for (size_t i = 0; i < got.size(); ++i) {
+          const float gv = Bf16BitsToFloat(got[i]);
+          const float mv = Bf16BitsToFloat(ref_mma[i]);
+          ASSERT_TRUE(std::isfinite(gv)) << i;
+          energy += std::fabs(gv);
+          err_cpu += static_cast<double>(gv - cpu_ref[i]) * (gv - cpu_ref[i]);
+          err_mma += static_cast<double>(gv - mv) * (gv - mv);
+        }
+        EXPECT_GT(energy, 1e-2);
+        EXPECT_LT(energy, 1e6 * c.rows);
+        EXPECT_LE(std::sqrt(err_cpu), 4e-3 * std::sqrt(ref_norm) + 1e-4)
+            << "warps=" << warps << " splits=" << splits;
+        EXPECT_LE(std::sqrt(err_mma), 2e-3 * std::sqrt(ref_norm) + 1e-4)
+            << "warps=" << warps << " splits=" << splits;
+      }
+    }
+  }
 }
 
 }  // namespace

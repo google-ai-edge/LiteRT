@@ -12,12 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "litert/vendors/nvidia/trtllm/int4_block_gemv.h"
-
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
-
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -28,7 +22,11 @@
 #include <limits>
 #include <type_traits>
 
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
 #include "litert/vendors/nvidia/trtllm/int4_block_gemv.cuh"
+#include "litert/vendors/nvidia/trtllm/int4_block_gemv.h"
 #include "litert/vendors/nvidia/trtllm/subbyte_gemm.h"
 
 namespace litert::nvidia::int4_block {
@@ -52,14 +50,14 @@ namespace {
 // RTX Spark, CUDA 13.4), so a capture gets the late one. Off by default: in
 // TensorRT-RTX's captured steps the launch measured no faster with the early
 // trigger and 1.5% slower with the late one (Qwen 3.5 27B, 2026-11-04).
-template <int Rows, int Threads, int Gate, int TileRows>
+template <int Rows, int Threads, bool kGated, int TileRows>
 __global__ void __launch_bounds__(Threads)
     DenseKernel(const __nv_bfloat16* __restrict__ activation,
                 const uint8_t* __restrict__ weights,
                 const __half* __restrict__ scales,
                 const float* __restrict__ norm_scale, float norm_eps,
                 float norm_multiplier, __nv_bfloat16* __restrict__ output,
-                int input_size, int output_size, int trigger) {
+                int input_size, int output_size, int gate, int trigger) {
   constexpr int kWarps = Threads / kWarpSize;
   __shared__ float warp_sums[Rows * TileRows * kWarps];
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -72,9 +70,8 @@ __global__ void __launch_bounds__(Threads)
   const int blocks = input_size / kBlock;
   const size_t row_bytes = static_cast<size_t>(input_size) / 2;
   const int valid = min(TileRows, output_size - n0);
-  const ActivationRows<__nv_bfloat16> act{activation,
-                                          static_cast<size_t>(input_size),
-                                          nullptr};
+  const ActivationRows<__nv_bfloat16> act{
+      activation, static_cast<size_t>(input_size), nullptr};
   float acc[Rows][TileRows] = {};
   float squares[Rows] = {};
   const WeightTile tile{weights + n0 * row_bytes, row_bytes,
@@ -85,7 +82,7 @@ __global__ void __launch_bounds__(Threads)
                                             norm_scale, squares);
   ReduceTile<Rows, Threads, TileRows>(acc, warp_sums);
   float up[Rows][TileRows] = {};
-  if constexpr (Gate != 0) {
+  if constexpr (kGated) {
     const size_t up_row = static_cast<size_t>(output_size) + n0;
     const WeightTile up_tile{weights + up_row * row_bytes, row_bytes,
                              scales + up_row * blocks,
@@ -118,8 +115,8 @@ __global__ void __launch_bounds__(Threads)
       for (int i = 0; i < TileRows; ++i) {
         if (i < valid) {
           float value = acc[r][i] * row_factor[r];
-          if constexpr (Gate != 0) {
-            value = Gelu(value, Gate) * up[r][i] * row_factor[r];
+          if constexpr (kGated) {
+            value = Gelu(value, gate) * up[r][i] * row_factor[r];
           }
           output[static_cast<size_t>(r) * output_size + n0 + i] =
               __float2bfloat16_rn(value);
@@ -216,11 +213,66 @@ bool MoeDecodeOptEnabled() {
   return enabled;
 }
 
-template <int Rows, int Threads, int Gate>
-cudaError_t LaunchDense(const __nv_bfloat16* activation,
-                        const uint8_t* weights, const __half* scales,
-                        const DenseNorm& norm, __nv_bfloat16* output,
-                        int input_size, int output_size, cudaStream_t stream) {
+// Adaptive CTA TileRows for single-row decode projections (default ON;
+// LITERT_NVIDIA_GEMV_ADAPTIVE_TILES=0 reverts to baseline TileRows). Read once
+// at init.
+std::atomic<int32_t> g_gemv_adaptive_tiles_override{-1};
+std::atomic<int32_t> g_dense_tile_rows_override{-1};
+
+bool GemvAdaptiveTilesEnabled() {
+  const int32_t override_value =
+      g_gemv_adaptive_tiles_override.load(std::memory_order_relaxed);
+  if (override_value >= 0) return override_value != 0;
+  static const bool enabled = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_GEMV_ADAPTIVE_TILES");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+  }();
+  return enabled;
+}
+
+int32_t DenseTileRowsOverride() {
+  return g_dense_tile_rows_override.load(std::memory_order_relaxed);
+}
+
+int QueryDeviceMultiProcessors() {
+  static constexpr int kMaxDevices = 64;
+  static std::atomic<int> device_sm_count[kMaxDevices]{};
+  int device = -1;
+  if (cudaGetDevice(&device) == cudaSuccess && device >= 0 &&
+      device < kMaxDevices) {
+    const int cached = device_sm_count[device].load(std::memory_order_acquire);
+    if (cached > 0) return cached;
+  }
+  cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+  const bool relaxed =
+      cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess;
+  int sms = 0;
+  cudaError_t status = device >= 0 ? cudaSuccess : cudaGetDevice(&device);
+  if (status == cudaSuccess && device >= 0) {
+    int count = 0;
+    status =
+        cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device);
+    if (status == cudaSuccess && count > 0) {
+      if (device < kMaxDevices) {
+        device_sm_count[device].store(count, std::memory_order_release);
+      }
+      sms = count;
+    }
+  }
+  if (relaxed) {
+    static_cast<void>(cudaThreadExchangeStreamCaptureMode(&mode));
+  }
+  if (sms <= 0 && status != cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+  }
+  return sms;
+}
+
+template <int Rows, int Threads, bool kGated>
+cudaError_t LaunchDense(const __nv_bfloat16* activation, const uint8_t* weights,
+                        const __half* scales, const DenseNorm& norm,
+                        __nv_bfloat16* output, int input_size, int output_size,
+                        int gate, cudaStream_t stream) {
   const auto launch = [&](auto tile_rows) {
     constexpr int kRows = decltype(tile_rows)::value;
     const int grid = (output_size + kRows - 1) / kRows;
@@ -241,24 +293,40 @@ cudaError_t LaunchDense(const __nv_bfloat16* activation,
                 (mode == DependentLaunch::kAuto && StreamCapturing(stream))
             ? 1
             : 0;
-    return cudaLaunchKernelEx(&config, DenseKernel<Rows, Threads, Gate, kRows>,
-                              activation, weights, scales, norm.scale, norm.eps,
-                              norm.multiplier, output, input_size, output_size,
-                              trigger);
+    return cudaLaunchKernelEx(
+        &config, DenseKernel<Rows, Threads, kGated, kRows>, activation, weights,
+        scales, norm.scale, norm.eps, norm.multiplier, output, input_size,
+        output_size, gate, trigger);
   };
   if constexpr (Threads >= 512) {
     // The long narrow rows' CTAs (LaunchDenseRowsAnyThreads): one row each.
     return launch(std::integral_constant<int, 1>());
-  } else if constexpr (Threads == 32) {
+  }
+  const int32_t forced_tile = DenseTileRowsOverride();
+  if (forced_tile == 2) return launch(std::integral_constant<int, 2>());
+  if (forced_tile == 4) return launch(std::integral_constant<int, 4>());
+  if (forced_tile == kTileRows) {
+    return launch(std::integral_constant<int, kTileRows>());
+  }
+  if constexpr (Threads == 32) {
     // Short rows into many outputs (Qwen 4's hyper-connection up projection,
     // [10240 x 320], 10 blocks a row): eight rows a CTA left a warp a third
     // busy over 1280 CTAs; 32 rows a CTA give each busy lane 32 loads in
     // flight. Only one row of at most 512 inputs into 8192 outputs and more
     // (a decode step), which no other model's projections are (their sums
     // keep their order).
-    if constexpr (Rows == 1 && Gate == 0) {
+    if constexpr (Rows == 1 && !kGated) {
       if (input_size <= 512 && output_size >= 8192 && NarrowPathsEnabled()) {
         return launch(std::integral_constant<int, 32>());
+      }
+    }
+    // Single-warp decode into medium/wide projections (e.g. [8192 x 1024]):
+    // four rows per CTA doubles active warps per SM while keeping warp_sums
+    // unused and preserving the exact K-loop reduction order.
+    if constexpr (Rows == 1) {
+      if (output_size >= 4096 && output_size <= 32768 &&
+          GemvAdaptiveTilesEnabled()) {
+        return launch(std::integral_constant<int, 4>());
       }
     }
     if (output_size >= kDenseMinCtas * kTileRows) {
@@ -270,12 +338,39 @@ cudaError_t LaunchDense(const __nv_bfloat16* activation,
     return launch(std::integral_constant<int, 2>());
   } else {
     if constexpr (Rows <= kLiteRtNvidiaInt4BlockGemvMaxRows && Threads <= 96 &&
-                  Gate == 0) {
+                  !kGated) {
       // Narrow decode/verify projections (e.g. [128..256] MoE router logits):
       // 1 row/CTA doubles CTA count to saturate multi-SM GPUs without
       // changing sums.
       if (output_size >= 128 && output_size <= 256 && MoeDecodeOptEnabled()) {
         return launch(std::integral_constant<int, 1>());
+      }
+    }
+    // Single-wave 2-warp decode (e.g. [12352|9216 x 2048]): four rows per CTA
+    // cuts per-thread registers from 128 to 64/72, nearly doubling SM occupancy
+    // and eliminating wave-2 tails while preserving exact reduction order.
+    if constexpr (Rows == 1 && Threads == 64 && !kGated) {
+      if (output_size >= 4096 && output_size <= 32768 &&
+          GemvAdaptiveTilesEnabled()) {
+        return launch(std::integral_constant<int, 4>());
+      }
+    }
+    // Wide non-gated 4-warp reductions (e.g. [2048|2816 x 4096|8192]): use
+    // four rows per CTA when doing so avoids creating a partial-wave tail
+    // against an exact wave multiple of the device's SMs (`1408` = 11x128
+    // exact waves beats `704` = 5.5x128 on 128-SM GPUs, while `512` = 4x128
+    // and 82-SM GPUs keep four rows without tail regression or norm spills).
+    if constexpr (Rows == 1 && Threads == 128 && !kGated) {
+      const int blocks = input_size / kBlock;
+      constexpr int kMinOutputs = 2048;
+      if (blocks >= 128 && output_size >= kMinOutputs &&
+          output_size < kDenseMinCtas * 4 && GemvAdaptiveTilesEnabled()) {
+        const int sms = QueryDeviceMultiProcessors();
+        const int grid_4 = (output_size + 3) / 4;
+        const int grid_2 = (output_size + 1) / 2;
+        if (sms <= 0 || grid_4 % sms == 0 || grid_2 % sms != 0) {
+          return launch(std::integral_constant<int, 4>());
+        }
       }
     }
     if (output_size >= kDenseMinCtas * kTileRows) {
@@ -294,26 +389,17 @@ cudaError_t LaunchDenseGate(const __nv_bfloat16* activation,
                             const DenseNorm& norm, __nv_bfloat16* output,
                             int input_size, int output_size, int gate,
                             cudaStream_t stream) {
-  switch (gate) {
-    case 0:
-      return LaunchDense<Rows, Threads, 0>(activation, weights, scales, norm,
-                                           output, input_size, output_size,
-                                           stream);
-    case 1:
-      return LaunchDense<Rows, Threads, 1>(activation, weights, scales, norm,
-                                           output, input_size, output_size,
-                                           stream);
-    case 2:
-      return LaunchDense<Rows, Threads, 2>(activation, weights, scales, norm,
-                                           output, input_size, output_size,
-                                           stream);
-    case 3:
-      return LaunchDense<Rows, Threads, 3>(activation, weights, scales, norm,
-                                           output, input_size, output_size,
-                                           stream);
-    default:
-      return cudaErrorInvalidValue;
+  if (gate == 0) {
+    return LaunchDense<Rows, Threads, false>(activation, weights, scales, norm,
+                                             output, input_size, output_size,
+                                             gate, stream);
   }
+  if (gate >= 1 && gate <= 3) {
+    return LaunchDense<Rows, Threads, true>(activation, weights, scales, norm,
+                                            output, input_size, output_size,
+                                            gate, stream);
+  }
+  return cudaErrorInvalidValue;
 }
 
 // Rows 2 to kLiteRtNvidiaInt4BlockGemvMaxRows (a verify step) on the tensor
@@ -375,9 +461,9 @@ __global__ void __launch_bounds__(kMmaThreads)
   for (int t = 0; t < kTiles; ++t) {
     // The up projection's rows follow the gate's.
     const size_t first = static_cast<size_t>(t) * output_size + n0;
-    tiles[t] = WeightTile{weights + first * row_bytes, row_bytes,
-                          scales + first * blocks,
-                          static_cast<size_t>(blocks), valid};
+    tiles[t] =
+        WeightTile{weights + first * row_bytes, row_bytes,
+                   scales + first * blocks, static_cast<size_t>(blocks), valid};
   }
   const ActivationRows<__nv_bfloat16> act{
       activation, static_cast<size_t>(input_size), nullptr};
@@ -413,6 +499,137 @@ __global__ void __launch_bounds__(kMmaThreads)
   }
   output[static_cast<size_t>(r) * output_size + n0 + channel] =
       __float2bfloat16_rn(value);
+}
+
+// Pre-normalizes `[rows, input_size]` BF16 activations once into `(hi, lo)`
+// BF16 pairs plus RMS scale `factors[rows]` so Split-K MMA projections avoid
+// redundant per-CTA norm/split work across output tiles.
+__global__ void __launch_bounds__(kMmaThreads)
+    DensePreNormSplitKernel(const __nv_bfloat16* __restrict__ activation,
+                            const float* __restrict__ norm_scale,
+                            float norm_eps, float norm_multiplier,
+                            __nv_bfloat16* __restrict__ hi,
+                            __nv_bfloat16* __restrict__ lo,
+                            float* __restrict__ factors, int rows,
+                            int input_size) {
+  __shared__ float warp_squares[kMmaWarps];
+  const int r = blockIdx.x;
+  if (r >= rows) return;
+  const int words = input_size / 8;
+  float squares = 0.0f;
+  for (int i = threadIdx.x; i < words; i += blockDim.x) {
+    float2 raw[4];
+    LoadPairs<__nv_bfloat16>(
+        activation + static_cast<size_t>(r) * input_size + 8 * i, raw);
+#pragma unroll
+    for (int n = 0; n < 4; ++n) {
+      squares = fmaf(raw[n].x, raw[n].x, squares);
+      squares = fmaf(raw[n].y, raw[n].y, squares);
+    }
+    float2 scale[4];
+    LoadPairs<float>(norm_scale + 8 * i, scale);
+    uint32_t high[4];
+    uint32_t low[4];
+#pragma unroll
+    for (int n = 0; n < 4; ++n) {
+      SplitPair(raw[n].x * scale[n].x, raw[n].y * scale[n].y, high[n],
+                low[n]);
+    }
+    const size_t at = static_cast<size_t>(r) * words + i;
+    reinterpret_cast<uint4*>(hi)[at] =
+        make_uint4(high[0], high[1], high[2], high[3]);
+    reinterpret_cast<uint4*>(lo)[at] =
+        make_uint4(low[0], low[1], low[2], low[3]);
+  }
+#pragma unroll
+  for (int offset = kWarpSize / 2; offset > 0; offset /= 2) {
+    squares += __shfl_down_sync(kFullWarpMask, squares, offset);
+  }
+  const int lane = threadIdx.x % kWarpSize;
+  const int warp = threadIdx.x / kWarpSize;
+  if (lane == 0) warp_squares[warp] = squares;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float total = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kMmaWarps; ++w) total += warp_squares[w];
+    factors[r] =
+        rsqrtf(total / static_cast<float>(input_size) + norm_eps) *
+        norm_multiplier;
+  }
+}
+
+// Test-only variant supporting 2-warp / 4-warp and deterministic split-K
+// without altering production DenseMmaKernel's register pressure.
+template <int kWarps, bool kPreSplit = false>
+__global__ void __launch_bounds__(kWarps* kWarpSize)
+    DenseMmaEvalKernel(const __nv_bfloat16* __restrict__ activation,
+                       const __nv_bfloat16* __restrict__ act_lo,
+                       const float* __restrict__ row_factors,
+                       const uint8_t* __restrict__ weights,
+                       const __half* __restrict__ scales,
+                       __nv_bfloat16* __restrict__ output,
+                       float* __restrict__ partial, int rows, int input_size,
+                       int output_size, int splits) {
+  __shared__ MmaStage<1> stages[kWarps];
+  __shared__ float sums[kWarps][1][kMmaTile][kMmaRows];
+  const int n0 = blockIdx.x * kMmaTile;
+  const int split = partial != nullptr ? blockIdx.y : 0;
+  const int active_splits = partial != nullptr ? splits : 1;
+  const int blocks = input_size / kBlock;
+  const size_t row_bytes = static_cast<size_t>(input_size) / 2;
+  const int valid = min(kMmaTile, output_size - n0);
+  const WeightTile tiles[1] = {
+      WeightTile{weights + n0 * row_bytes, row_bytes,
+                 scales + static_cast<size_t>(n0) * blocks,
+                 static_cast<size_t>(blocks), valid}};
+  const ActivationRows<__nv_bfloat16> act{
+      activation, static_cast<size_t>(input_size), nullptr, act_lo};
+  float acc[1][4] = {};
+  const int warp = threadIdx.x / kWarpSize;
+  AccumulateMma<__nv_bfloat16, 1, /*kCompact=*/false, /*kNorm=*/false,
+                kPreSplit>(tiles, act, rows, input_size,
+                           split * kWarps + warp, active_splits * kWarps,
+                           stages[warp], acc, nullptr, nullptr);
+  StoreWarpSums<1>(acc, 0.0f, /*norm=*/false, sums, nullptr);
+  __syncthreads();
+  const size_t plane = static_cast<size_t>(rows) * output_size;
+  for (int idx = threadIdx.x; idx < kMmaTile * kMmaRows;
+       idx += kWarps * kWarpSize) {
+    const int channel = idx / kMmaRows;
+    const int r = idx % kMmaRows;
+    if (r >= rows || channel >= valid) continue;
+    float value = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) {
+      value += sums[w][0][channel][r];
+    }
+    if (partial != nullptr) {
+      partial[static_cast<size_t>(split) * plane +
+              static_cast<size_t>(r) * output_size + n0 + channel] = value;
+    } else {
+      if (row_factors != nullptr) value *= row_factors[r];
+      output[static_cast<size_t>(r) * output_size + n0 + channel] =
+          __float2bfloat16_rn(value);
+    }
+  }
+}
+
+__global__ void __launch_bounds__(256)
+    DenseMmaSplitKReduceKernel(const float* __restrict__ partial,
+                               const float* __restrict__ row_factors,
+                               __nv_bfloat16* __restrict__ output,
+                               int output_size, size_t elements, int splits) {
+  const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= elements) return;
+  float sum = 0.0f;
+  for (int s = 0; s < splits; ++s) {
+    sum += partial[static_cast<size_t>(s) * elements + idx];
+  }
+  if (row_factors != nullptr) {
+    sum *= row_factors[idx / static_cast<size_t>(output_size)];
+  }
+  output[idx] = __float2bfloat16_rn(sum);
 }
 
 template <int Gate>
@@ -461,11 +678,11 @@ template <int Threads>
 cudaError_t LaunchDenseRows(const __nv_bfloat16* activation,
                             const uint8_t* weights, const __half* scales,
                             const DenseNorm& norm, __nv_bfloat16* output,
-                            int rows, int input_size, int output_size,
-                            int gate, cudaStream_t stream) {
+                            int rows, int input_size, int output_size, int gate,
+                            cudaStream_t stream) {
   switch (rows) {
-#define LITERT_NVIDIA_INT4_BLOCK_ROWS_CASE(n)                                \
-  case n:                                                                    \
+#define LITERT_NVIDIA_INT4_BLOCK_ROWS_CASE(n)                                 \
+  case n:                                                                     \
     return LaunchDenseGate<n, Threads>(activation, weights, scales, norm,     \
                                        output, input_size, output_size, gate, \
                                        stream);
@@ -491,8 +708,8 @@ static_assert(kLiteRtNvidiaInt4BlockGemvMaxRows == 8,
 cudaError_t LaunchDenseFp32(const __nv_bfloat16* activation,
                             const uint8_t* weights, const __half* scales,
                             const DenseNorm& norm, __nv_bfloat16* output,
-                            int rows, int input_size, int output_size,
-                            int gate, cudaStream_t stream) {
+                            int rows, int input_size, int output_size, int gate,
+                            cudaStream_t stream) {
   // As many warps as the input blocks fill, up to four: 22 blocks (an
   // expert's down projection) one warp, 66 (the dense down projection)
   // three, 88 and more four.
@@ -504,8 +721,8 @@ cudaError_t LaunchDenseFp32(const __nv_bfloat16* activation,
   // projections are (Gemma 4 26B's drafter has [1024 x 8192]: their sums keep
   // their order).
   if (blocks >= 320 && output_size <= 512 && NarrowPathsEnabled()) {
-    return LaunchDenseRows<512>(activation, weights, scales, norm, output,
-                                rows, input_size, output_size, gate, stream);
+    return LaunchDenseRows<512>(activation, weights, scales, norm, output, rows,
+                                input_size, output_size, gate, stream);
   }
   if (blocks <= 32) {
     return LaunchDenseRows<32>(activation, weights, scales, norm, output, rows,
@@ -532,14 +749,10 @@ constexpr int kPairRows = kTileRows;  // routed (row, slot) pairs per chunk
 // The weight tile of expert `expert`'s output rows [o0, o0 + tile_rows) of a
 // projection whose rows interleave the experts (the model's order) or follow
 // each other expert by expert (`expert_major`).
-__device__ __forceinline__ WeightTile ExpertTile(const uint8_t* weights,
-                                                 const void* scales,
-                                                 const void* scale_max,
-                                                 int compact, int expert_major,
-                                                 int experts, int expert,
-                                                 int o0, int out_rows,
-                                                 int input_size,
-                                                 int tile_rows = kTileRows) {
+__device__ __forceinline__ WeightTile
+ExpertTile(const uint8_t* weights, const void* scales, const void* scale_max,
+           int compact, int expert_major, int experts, int expert, int o0,
+           int out_rows, int input_size, int tile_rows = kTileRows) {
   const size_t row_bytes = static_cast<size_t>(input_size) / 2;
   const size_t blocks = static_cast<size_t>(input_size) / kBlock;
   // The expert's first row of the tile, and the rows from one to the next.
@@ -608,10 +821,10 @@ __device__ __forceinline__ int RouteRow(const __nv_bfloat16* __restrict__ src,
   if (select_bf16_prob != 0) {
 #pragma unroll
     for (int i = 0; i < kPerLane; ++i) {
-      values[i] = lane + i * kWarpSize < experts
-                      ? __bfloat162float(
-                            __float2bfloat16_rn(__fdiv_rn(values[i], sum)))
-                      : -1.0f;
+      values[i] =
+          lane + i * kWarpSize < experts
+              ? __bfloat162float(__float2bfloat16_rn(__fdiv_rn(values[i], sum)))
+              : -1.0f;
     }
   } else {
     inv_sum = 1.0f / sum;
@@ -659,11 +872,9 @@ __device__ __forceinline__ int RouteRow(const __nv_bfloat16* __restrict__ src,
     if (select_bf16_prob != 0) {
       const float denom = __bfloat162float(__float2bfloat16_rn(chosen_sum));
       for (int j = 0; j < top_k; ++j) {
-        weights[j] =
-            denom > 0.0f
-                ? __bfloat162float(
-                      __float2bfloat16_rn(__fdiv_rn(weights[j], denom)))
-                : 0.0f;
+        weights[j] = denom > 0.0f ? __bfloat162float(__float2bfloat16_rn(
+                                        __fdiv_rn(weights[j], denom)))
+                                  : 0.0f;
       }
     } else {
       const float inv = chosen_sum > 0.0f ? 1.0f / chosen_sum : 0.0f;
@@ -701,7 +912,8 @@ __global__ void MoeRouteKernel(const __nv_bfloat16* __restrict__ logits,
                                int logits_stride, int select_bf16_prob,
                                int32_t* __restrict__ top_indices,
                                float* __restrict__ top_weights) {
-  const int row = blockIdx.x * (blockDim.x / kWarpSize) + threadIdx.x / kWarpSize;
+  const int row =
+      blockIdx.x * (blockDim.x / kWarpSize) + threadIdx.x / kWarpSize;
   const int lane = threadIdx.x % kWarpSize;
   if (row >= rows) return;
   RouteRow<kPerLane>(
@@ -712,8 +924,8 @@ __global__ void MoeRouteKernel(const __nv_bfloat16* __restrict__ logits,
 }
 
 // Decoupled decode routing (`!GroupsRows && logits != nullptr`): one warp per
-// row selects top-k indices and weights once rather than repeating routing inside
-// every MoeHiddenKernel CTA.
+// row selects top-k indices and weights once rather than repeating routing
+// inside every MoeHiddenKernel CTA.
 template <int kPerLane>
 __global__ void __launch_bounds__(kWarpSize)
     MoeRouteSelectKernel(const __nv_bfloat16* __restrict__ logits, int experts,
@@ -730,10 +942,12 @@ __global__ void __launch_bounds__(kWarpSize)
                      route_weights + static_cast<size_t>(row) * top_k);
 }
 
-inline void LaunchRouteSelectKernel(
-    const __nv_bfloat16* logits, int rows, int experts, int top_k,
-    int renormalize, int logits_offset, int logits_stride, int select_bf16_prob,
-    int32_t* route_indices, float* route_weights, cudaStream_t stream) {
+inline void LaunchRouteSelectKernel(const __nv_bfloat16* logits, int rows,
+                                    int experts, int top_k, int renormalize,
+                                    int logits_offset, int logits_stride,
+                                    int select_bf16_prob,
+                                    int32_t* route_indices,
+                                    float* route_weights, cudaStream_t stream) {
   if (experts <= 4 * kWarpSize) {
     MoeRouteSelectKernel<4><<<rows, kWarpSize, 0, stream>>>(
         logits, experts, top_k, renormalize, logits_offset, logits_stride,
@@ -744,10 +958,9 @@ inline void LaunchRouteSelectKernel(
         select_bf16_prob, route_indices, route_weights);
   } else {
     MoeRouteSelectKernel<kMaxExperts / kWarpSize>
-        <<<rows, kWarpSize, 0, stream>>>(logits, experts, top_k, renormalize,
-                                         logits_offset, logits_stride,
-                                         select_bf16_prob, route_indices,
-                                         route_weights);
+        <<<rows, kWarpSize, 0, stream>>>(
+            logits, experts, top_k, renormalize, logits_offset, logits_stride,
+            select_bf16_prob, route_indices, route_weights);
   }
 }
 
@@ -818,7 +1031,8 @@ __global__ void __launch_bounds__(Threads)
   if (norm_scale != nullptr) {
     if constexpr (kWarps > 1) __syncthreads();
     ReduceRows<1, Threads>(squares, warp_sums);
-    factor = rsqrtf(squares[0] / static_cast<float>(shape.model_dim) + norm_eps);
+    factor =
+        rsqrtf(squares[0] / static_cast<float>(shape.model_dim) + norm_eps);
   }
   if (threadIdx.x == 0) {
     float* out = hidden + static_cast<size_t>(pair) * shape.hidden_dim + o0;
@@ -879,8 +1093,8 @@ __global__ void __launch_bounds__(Threads)
   }
 
   auto load_tile = [&](const WeightTile& tile,
-                       const __half (&row_max)[kSinglePassTileRows], int b,
-                       uint4 (&words)[kSinglePassTileRows],
+                       const __half(&row_max)[kSinglePassTileRows], int b,
+                       uint4(&words)[kSinglePassTileRows],
                        float (&scales)[kSinglePassTileRows]) {
 #pragma unroll
     for (int i = 0; i < kSinglePassTileRows; ++i) {
@@ -953,7 +1167,8 @@ __global__ void __launch_bounds__(Threads)
   float factor = 1.0f;
   if (norm_scale != nullptr) {
     ReduceRows<1, Threads>(squares, row_sums);
-    factor = rsqrtf(squares[0] / static_cast<float>(shape.model_dim) + norm_eps);
+    factor =
+        rsqrtf(squares[0] / static_cast<float>(shape.model_dim) + norm_eps);
   }
   if (threadIdx.x == 0) {
     float* out = hidden + static_cast<size_t>(pair) * shape.hidden_dim + o0;
@@ -990,8 +1205,8 @@ __device__ __forceinline__ void WordPairs(uint4 bits, float2 pairs[4]) {
   const uint32_t words[4] = {bits.x, bits.y, bits.z, bits.w};
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
-    pairs[i] = __bfloat1622float2(
-        *reinterpret_cast<const __nv_bfloat162*>(&words[i]));
+    pairs[i] =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&words[i]));
   }
 }
 
@@ -1037,8 +1252,7 @@ __global__ void __launch_bounds__(kGroupMaxPairs)
       const int c = threadIdx.x % 4;
       const int blocks = shape.model_dim / kBlock;
       float squares = 0.0f;
-      for (int b0 = w * kMmaUnroll; b0 < blocks;
-           b0 += kMmaWarps * kMmaUnroll) {
+      for (int b0 = w * kMmaUnroll; b0 < blocks; b0 += kMmaWarps * kMmaUnroll) {
 #pragma unroll
         for (int u = 0; u < kMmaUnroll; ++u) {
           if (b0 + u >= blocks) break;
@@ -1095,12 +1309,11 @@ __global__ void __launch_bounds__(kGroupMaxPairs)
   if (logits != nullptr && warp < shape.rows) {
     const __nv_bfloat16* src =
         logits + static_cast<size_t>(warp) * logits_stride + logits_offset;
-    int32_t* indices =
-        route_indices + static_cast<size_t>(warp) * shape.top_k;
+    int32_t* indices = route_indices + static_cast<size_t>(warp) * shape.top_k;
     float* weights = route_weights + static_cast<size_t>(warp) * shape.top_k;
     RouteRow<kPerLane>(src, shape.experts, shape.top_k, /*slot=*/0, renormalize,
-                       select_bf16_prob, /*write=*/true, threadIdx.x % kWarpSize,
-                       indices, weights);
+                       select_bf16_prob, /*write=*/true,
+                       threadIdx.x % kWarpSize, indices, weights);
   }
   __syncthreads();  // the routing's indices
   const int p = threadIdx.x;
@@ -1253,16 +1466,14 @@ __global__ void __launch_bounds__(kMmaThreads)
   if (group.count == 0 || group.expert == kNoExpert) return;
   if (threadIdx.x < kMmaRows) {
     rows_s[threadIdx.x] =
-        group.pairs[threadIdx.x < group.count ? threadIdx.x : 0] /
-        shape.top_k;
+        group.pairs[threadIdx.x < group.count ? threadIdx.x : 0] / shape.top_k;
   }
   __syncthreads();
   const int o0 = blockIdx.x * kMmaTile;
   const WeightTile tiles[2] = {
       ExpertTile(arena.gate, arena.gate_scales, arena.gate_scale_max,
                  arena.compact_scales, arena.expert_major, shape.experts,
-                 group.expert, o0, shape.hidden_dim, shape.model_dim,
-                 kMmaTile),
+                 group.expert, o0, shape.hidden_dim, shape.model_dim, kMmaTile),
       ExpertTile(arena.up, arena.up_scales, arena.up_scale_max,
                  arena.compact_scales, arena.expert_major, shape.experts,
                  group.expert, o0, shape.hidden_dim, shape.model_dim,
@@ -1273,15 +1484,15 @@ __global__ void __launch_bounds__(kMmaThreads)
     const ActivationRows<__nv_bfloat16> act{
         norm_hi, static_cast<size_t>(shape.model_dim), rows_s, norm_lo};
     AccumulateMma<__nv_bfloat16, 2, /*kCompact=*/true, /*kNorm=*/false,
-                  /*kPreSplit=*/true>(tiles, act, group.count,
-                                      shape.model_dim, warp, kMmaWarps,
-                                      stages[warp], acc, nullptr, nullptr);
+                  /*kPreSplit=*/true>(tiles, act, group.count, shape.model_dim,
+                                      warp, kMmaWarps, stages[warp], acc,
+                                      nullptr, nullptr);
   } else {
     const ActivationRows<__nv_bfloat16> act{
         activation, static_cast<size_t>(shape.model_dim), rows_s};
     AccumulateMma<__nv_bfloat16, 2, /*kCompact=*/true, /*kNorm=*/false>(
-        tiles, act, group.count, shape.model_dim, warp, kMmaWarps,
-        stages[warp], acc, nullptr, nullptr);
+        tiles, act, group.count, shape.model_dim, warp, kMmaWarps, stages[warp],
+        acc, nullptr, nullptr);
   }
   StoreWarpSums<2>(acc, 0.0f, false, sums, nullptr);
   __syncthreads();
@@ -1335,19 +1546,18 @@ __global__ void __launch_bounds__(kMmaThreads)
         group.pairs[threadIdx.x < group.count ? threadIdx.x : 0];
   }
   __syncthreads();
-  const WeightTile tiles[1] = {
-      ExpertTile(arena.down, arena.down_scales, arena.down_scale_max,
-                 arena.compact_scales, arena.expert_major, shape.experts,
-                 group.expert, o0, shape.model_dim, shape.hidden_dim,
-                 kMmaTile)};
+  const WeightTile tiles[1] = {ExpertTile(
+      arena.down, arena.down_scales, arena.down_scale_max, arena.compact_scales,
+      arena.expert_major, shape.experts, group.expert, o0, shape.model_dim,
+      shape.hidden_dim, kMmaTile)};
   const ActivationRows<__nv_bfloat16> act{
       hidden_hi, static_cast<size_t>(shape.hidden_dim), pairs_s, hidden_lo};
   float acc[1][4] = {};
   const int warp = threadIdx.x / kWarpSize;
   AccumulateMma<__nv_bfloat16, 1, /*kCompact=*/true, /*kNorm=*/false,
-                /*kPreSplit=*/true>(tiles, act, group.count,
-                                    shape.hidden_dim, warp, kMmaWarps,
-                                    stages[warp], acc, nullptr, nullptr);
+                /*kPreSplit=*/true>(tiles, act, group.count, shape.hidden_dim,
+                                    warp, kMmaWarps, stages[warp], acc, nullptr,
+                                    nullptr);
   StoreWarpSums<1>(acc, 0.0f, false, sums, nullptr);
   __syncthreads();
   const int channel = threadIdx.x / kMmaRows;
@@ -1468,7 +1678,8 @@ __global__ void __launch_bounds__(Threads)
 // The layer block's epilogue, one block per row (model_dim <= kBlockMaxDim):
 //   dense' = rms(dense) * dense_post, moe' = rms(moe) * moe_post,
 //   out = (x + rms(dense' + moe') * sum_post) * multiplier,
-// moe being the row's expert partials summed (decode) or pre-summed in `partial`
+// moe being the row's expert partials summed (decode) or pre-summed in
+// `partial`
 // (`kPreSummed`), or its gathered down rows times their weights (prefill,
 // `kGather`).
 constexpr int kBlockThreads = 1024;
@@ -1556,11 +1767,11 @@ __global__ void __launch_bounds__(kBlockThreads)
         if constexpr (kGather) {
           const int expert = top_indices[pair];
           if (expert < 0 || expert >= experts) continue;
-          m = fmaf(top_weights[pair] * per_expert_scale[expert],
-                   __bfloat162float(
-                       down[static_cast<size_t>(pair_row[pair]) * model_dim +
-                            o]),
-                   m);
+          m = fmaf(
+              top_weights[pair] * per_expert_scale[expert],
+              __bfloat162float(
+                  down[static_cast<size_t>(pair_row[pair]) * model_dim + o]),
+              m);
         } else {
           m += partial[static_cast<size_t>(pair) * model_dim + o];
         }
@@ -1588,8 +1799,8 @@ __global__ void __launch_bounds__(kBlockThreads)
     const int o = threadIdx.x + i * kBlockThreads;
     cv[i] = 0.0f;
     if (o >= model_dim) continue;
-    cv[i] = dv[i] * dense_factor * dense_post[o] +
-            mv[i] * moe_factor * moe_post[o];
+    cv[i] =
+        dv[i] * dense_factor * dense_post[o] + mv[i] * moe_factor * moe_post[o];
     sum_sq = fmaf(cv[i], cv[i], sum_sq);
   }
   const float sum_factor = rsqrtf(BlockSum(sum_sq, scratch[0]) * inv_dim + eps);
@@ -1611,15 +1822,11 @@ struct BlockEpilogue {
 };
 
 template <bool kGather, bool kPreSummed = false, bool kDualSum = false>
-cudaError_t LaunchBlockEpilogue(const LiteRtNvidiaMoeShape& shape,
-                                const BlockEpilogue& block,
-                                const float* partial,
-                                const __nv_bfloat16* down,
-                                const int32_t* pair_row,
-                                const int32_t* top_indices,
-                                const float* top_weights,
-                                const float* per_expert_scale,
-                                __nv_bfloat16* output, cudaStream_t stream) {
+cudaError_t LaunchBlockEpilogue(
+    const LiteRtNvidiaMoeShape& shape, const BlockEpilogue& block,
+    const float* partial, const __nv_bfloat16* down, const int32_t* pair_row,
+    const int32_t* top_indices, const float* top_weights,
+    const float* per_expert_scale, __nv_bfloat16* output, cudaStream_t stream) {
   // The dense side has to be in before the epilogue reads it.
   cudaError_t status = cudaStreamWaitEvent(stream, block.params->join, 0);
   if (status != cudaSuccess) return status;
@@ -1681,7 +1888,8 @@ __global__ void MoeCountKernel(const int32_t* __restrict__ top_indices,
 
 __global__ void __launch_bounds__(kMaxExperts)
     MoeScanKernel(const int32_t* __restrict__ counts, int experts,
-                  int32_t* __restrict__ offsets, int32_t* __restrict__ cursors) {
+                  int32_t* __restrict__ offsets,
+                  int32_t* __restrict__ cursors) {
   __shared__ int32_t partial[kMaxExperts];
   const int e = threadIdx.x;
   partial[e] = e < experts ? counts[e] : 0;
@@ -1757,16 +1965,13 @@ __global__ void __launch_bounds__(kMaxExperts)
 // With `compact` the GEMMs' outputs are held by pair, not by padded row:
 //   row_self[r]       the pair of padded row r, -1 for a zero row, -2 unused
 //   pair_row[pair]    pair (where the epilogue finds the pair's output)
-__global__ void MoeTileFillKernel(const int32_t* __restrict__ counts,
-                                  const int32_t* __restrict__ offsets,
-                                  const int32_t* __restrict__ grouped,
-                                  const int32_t* __restrict__ tile_offsets,
-                                  int experts, int top_k, int max_tiles,
-                                  int tile_shift, int compact,
-                                  int32_t* __restrict__ tile_experts,
-                                  int32_t* __restrict__ row_source,
-                                  int32_t* __restrict__ row_self,
-                                  int32_t* __restrict__ pair_row) {
+__global__ void MoeTileFillKernel(
+    const int32_t* __restrict__ counts, const int32_t* __restrict__ offsets,
+    const int32_t* __restrict__ grouped,
+    const int32_t* __restrict__ tile_offsets, int experts, int top_k,
+    int max_tiles, int tile_shift, int compact,
+    int32_t* __restrict__ tile_experts, int32_t* __restrict__ row_source,
+    int32_t* __restrict__ row_self, int32_t* __restrict__ pair_row) {
   const int tile_rows = 1 << tile_shift;
   const int e = blockIdx.x;
   if (e == experts) {
@@ -1810,13 +2015,13 @@ __global__ void MoeTileFillKernel(const int32_t* __restrict__ counts,
 
 // out[r][o] = sum_j top_weights[r][j] * per_expert_scale[e_j] *
 // down[pair_row[r * top_k + j]][o], as BF16.
-__global__ void MoeGatherCombineKernel(const __nv_bfloat16* __restrict__ down,
-                                       const int32_t* __restrict__ pair_row,
-                                       const int32_t* __restrict__ top_indices,
-                                       const float* __restrict__ top_weights,
-                                       const float* __restrict__ per_expert_scale,
-                                       int top_k, int experts, int model_dim,
-                                       __nv_bfloat16* __restrict__ output) {
+__global__ void MoeGatherCombineKernel(
+    const __nv_bfloat16* __restrict__ down,
+    const int32_t* __restrict__ pair_row,
+    const int32_t* __restrict__ top_indices,
+    const float* __restrict__ top_weights,
+    const float* __restrict__ per_expert_scale, int top_k, int experts,
+    int model_dim, __nv_bfloat16* __restrict__ output) {
   const int row = blockIdx.y;
   const int o = blockIdx.x * blockDim.x + threadIdx.x;
   if (o >= model_dim) return;
@@ -1838,8 +2043,7 @@ __global__ void MoeGatherCombineKernel(const __nv_bfloat16* __restrict__ down,
 // padding rows per expert, in whole tiles.
 int MaxPaddedRows(const LiteRtNvidiaMoeShape& shape) {
   const int64_t pairs = static_cast<int64_t>(shape.rows) * shape.top_k;
-  const int64_t tiles =
-      (pairs + kGemmTile - 1) / kGemmTile + shape.experts;
+  const int64_t tiles = (pairs + kGemmTile - 1) / kGemmTile + shape.experts;
   return static_cast<int>(tiles * kGemmTile);
 }
 
@@ -1869,9 +2073,9 @@ struct MoeWorkspace {
   size_t row_self = 0;      // i32 [P]
   size_t pair_row = 0;      // i32 [rows * top_k]
   size_t row_scale = 0;     // f32 [P]
-  size_t scaled_x = 0;      // f16 [P, model_dim]; later bf16 down [P, model_dim]
-  size_t gemm_hidden = 0;   // bf16 [P, hidden_dim]
-  size_t scaled_hidden = 0; // f16 [P, hidden_dim]
+  size_t scaled_x = 0;     // f16 [P, model_dim]; later bf16 down [P, model_dim]
+  size_t gemm_hidden = 0;  // bf16 [P, hidden_dim]
+  size_t scaled_hidden = 0;  // f16 [P, hidden_dim]
   // unique_rows:           // f32 [pairs]; f16 [tokens in tiles, model_dim],
   //                        // later bf16 down [pairs, model_dim]; bf16 [pairs,
   //                        // hidden_dim]; f16 [pairs in tiles, hidden_dim]
@@ -1902,16 +2106,16 @@ MoeWorkspace LayoutWorkspace(const LiteRtNvidiaMoeShape& shape,
   };
   auto take_dense = [&] {
     if (dense_hidden <= 0) return;
-    w.dense_hidden = take(static_cast<size_t>(shape.rows) * dense_hidden *
-                          sizeof(uint16_t));
+    w.dense_hidden =
+        take(static_cast<size_t>(shape.rows) * dense_hidden * sizeof(uint16_t));
     w.dense_out = take(static_cast<size_t>(shape.rows) * shape.model_dim *
                        sizeof(uint16_t));
     if (shape.rows > kLiteRtNvidiaInt4BlockGemvMaxRows) {
-      const LiteRtNvidiaGemmShape gate_shape = {
-          shape.rows, shape.model_dim, dense_hidden, dense_gate, 32};
-      const LiteRtNvidiaGemmShape down_shape = {
-          shape.rows, dense_hidden, shape.model_dim,
-          kLiteRtNvidiaGemmGateNone, 32};
+      const LiteRtNvidiaGemmShape gate_shape = {shape.rows, shape.model_dim,
+                                                dense_hidden, dense_gate, 32};
+      const LiteRtNvidiaGemmShape down_shape = {shape.rows, dense_hidden,
+                                                shape.model_dim,
+                                                kLiteRtNvidiaGemmGateNone, 32};
       w.dense_gemm =
           take(std::max(LiteRtNvidiaSubbyteGemmWorkspaceBytes(&gate_shape),
                         LiteRtNvidiaSubbyteGemmWorkspaceBytes(&down_shape)));
@@ -1919,7 +2123,8 @@ MoeWorkspace LayoutWorkspace(const LiteRtNvidiaMoeShape& shape,
   };
   w.top_indices = take(pairs * sizeof(int32_t));
   w.top_weights = take(pairs * sizeof(float));
-  w.logits = take(static_cast<size_t>(shape.rows) * shape.experts * sizeof(uint16_t));
+  w.logits =
+      take(static_cast<size_t>(shape.rows) * shape.experts * sizeof(uint16_t));
   if (shape.rows > kLiteRtNvidiaInt4BlockGemvMaxRows) {
     const LiteRtNvidiaGemmShape router = {shape.rows, shape.model_dim,
                                           shape.experts,
@@ -1933,16 +2138,16 @@ MoeWorkspace LayoutWorkspace(const LiteRtNvidiaMoeShape& shape,
     return w;
   }
   const size_t padded = static_cast<size_t>(MaxPaddedRows(shape));
-  const size_t max_tiles_64 =
-      ((pairs + kLiteRtNvidiaGroupedGemmBlockRows - 1) /
-           kLiteRtNvidiaGroupedGemmBlockRows +
-       static_cast<size_t>(shape.experts) + 1) /
-      2 * 2;
+  const size_t max_tiles_64 = ((pairs + kLiteRtNvidiaGroupedGemmBlockRows - 1) /
+                                   kLiteRtNvidiaGroupedGemmBlockRows +
+                               static_cast<size_t>(shape.experts) + 1) /
+                              2 * 2;
   w.counts = take(static_cast<size_t>(shape.experts) * sizeof(int32_t));
   w.offsets = take(static_cast<size_t>(shape.experts + 1) * sizeof(int32_t));
   w.cursors = take(static_cast<size_t>(shape.experts) * sizeof(int32_t));
   w.grouped = take(pairs * sizeof(int32_t));
-  w.tile_offsets = take(static_cast<size_t>(shape.experts + 1) * sizeof(int32_t));
+  w.tile_offsets =
+      take(static_cast<size_t>(shape.experts + 1) * sizeof(int32_t));
   w.tile_experts =
       take(std::max(padded / kGemmTile, max_tiles_64) * sizeof(int32_t));
   w.row_source = take(padded * sizeof(int32_t));
@@ -1977,8 +2182,7 @@ MoeWorkspace LayoutWorkspace(const LiteRtNvidiaMoeShape& shape,
 bool GroupsRows(const LiteRtNvidiaMoeShape& shape,
                 const LiteRtNvidiaMoeArena& arena) {
   return arena.group_rows != 0 && arena.compact_scales != 0 &&
-         shape.rows >= 2 &&
-         shape.rows <= kLiteRtNvidiaInt4BlockGemvMaxRows &&
+         shape.rows >= 2 && shape.rows <= kLiteRtNvidiaInt4BlockGemvMaxRows &&
          static_cast<size_t>(shape.rows) * shape.top_k * sizeof(MoeGroup) <=
              RoundUp256(static_cast<size_t>(shape.rows) * shape.experts *
                         sizeof(uint16_t));
@@ -1991,8 +2195,7 @@ cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
                       const int32_t* top_indices, const float* top_weights,
                       const float* per_expert_scale, const float* norm_scale,
                       float norm_eps, char* workspace, __nv_bfloat16* output,
-                      cudaStream_t stream,
-                      const BlockEpilogue* block = nullptr,
+                      cudaStream_t stream, const BlockEpilogue* block = nullptr,
                       const __nv_bfloat16* logits = nullptr,
                       int renormalize = 1, int logits_offset = 0,
                       int logits_stride = 0, int select_bf16_prob = 0) {
@@ -2080,14 +2283,14 @@ cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
                                shape.rows * shape.top_k);
         if (arena.compact_scales != 0) {
           MoeHiddenSinglePassKernel<Threads, true>
-              <<<single_grid, Threads, 0, stream>>>(
-                  activation, top_indices, norm_scale, norm_eps, arena, shape,
-                  hidden);
+              <<<single_grid, Threads, 0, stream>>>(activation, top_indices,
+                                                    norm_scale, norm_eps, arena,
+                                                    shape, hidden);
         } else {
           MoeHiddenSinglePassKernel<Threads, false>
-              <<<single_grid, Threads, 0, stream>>>(
-                  activation, top_indices, norm_scale, norm_eps, arena, shape,
-                  hidden);
+              <<<single_grid, Threads, 0, stream>>>(activation, top_indices,
+                                                    norm_scale, norm_eps, arena,
+                                                    shape, hidden);
         }
       } else if (arena.compact_scales != 0) {
         MoeHiddenKernel<Threads, true><<<hidden_grid, Threads, 0, stream>>>(
@@ -2162,8 +2365,7 @@ cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
   }
   const int pairs = shape.rows * shape.top_k;
   const bool tile_64 = arena.host_memory == 0 && PrefillRowGatingEnabled();
-  const int tile_rows =
-      tile_64 ? kLiteRtNvidiaGroupedGemmBlockRows : kGemmTile;
+  const int tile_rows = tile_64 ? kLiteRtNvidiaGroupedGemmBlockRows : kGemmTile;
   int raw_tiles = (pairs + tile_rows - 1) / tile_rows + shape.experts;
   if (tile_64 && (raw_tiles & 1)) {
     ++raw_tiles;  // keeps padded a multiple of kGemmTile (128) for Supports()
@@ -2174,14 +2376,17 @@ cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
   int32_t* offsets = reinterpret_cast<int32_t*>(workspace + w.offsets);
   int32_t* cursors = reinterpret_cast<int32_t*>(workspace + w.cursors);
   int32_t* grouped = reinterpret_cast<int32_t*>(workspace + w.grouped);
-  int32_t* tile_offsets = reinterpret_cast<int32_t*>(workspace + w.tile_offsets);
-  int32_t* tile_experts = reinterpret_cast<int32_t*>(workspace + w.tile_experts);
+  int32_t* tile_offsets =
+      reinterpret_cast<int32_t*>(workspace + w.tile_offsets);
+  int32_t* tile_experts =
+      reinterpret_cast<int32_t*>(workspace + w.tile_experts);
   int32_t* row_source = reinterpret_cast<int32_t*>(workspace + w.row_source);
   int32_t* row_self = reinterpret_cast<int32_t*>(workspace + w.row_self);
   int32_t* pair_row = reinterpret_cast<int32_t*>(workspace + w.pair_row);
   float* row_scale = reinterpret_cast<float*>(workspace + w.row_scale);
   void* scaled_x = workspace + w.scaled_x;
-  auto* gemm_hidden = reinterpret_cast<__nv_bfloat16*>(workspace + w.gemm_hidden);
+  auto* gemm_hidden =
+      reinterpret_cast<__nv_bfloat16*>(workspace + w.gemm_hidden);
   void* scaled_hidden = workspace + w.scaled_hidden;
   auto* down = reinterpret_cast<__nv_bfloat16*>(scaled_x);  // after GEMM 1
   cudaError_t status =
@@ -2265,16 +2470,16 @@ cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
   // pairs' rows, each scaled where the GEMM gathers it by its pair (a pair
   // without an expert has no hidden row: what its place holds is scaled and
   // never gathered), or the padded rows.
-  status = unique_rows
-               ? LiteRtNvidiaLaunchGemmScaleSourceRowsNormed(
-                     gemm_hidden, pairs, shape.hidden_dim, nullptr, 0.0f, 1.0f,
-                     row_scale, scaled_hidden, stream)
-               : LiteRtNvidiaLaunchGemmScaleRows(gemm_hidden, row_self, padded,
-                                                 shape.hidden_dim, row_scale,
-                                                 scaled_hidden, stream);
+  status = unique_rows ? LiteRtNvidiaLaunchGemmScaleSourceRowsNormed(
+                             gemm_hidden, pairs, shape.hidden_dim, nullptr,
+                             0.0f, 1.0f, row_scale, scaled_hidden, stream)
+                       : LiteRtNvidiaLaunchGemmScaleRows(
+                             gemm_hidden, row_self, padded, shape.hidden_dim,
+                             row_scale, scaled_hidden, stream);
   if (status != cudaSuccess) return status;
   const uint64_t hidden_row_bytes = static_cast<uint64_t>(shape.hidden_dim) / 2;
-  const uint64_t hidden_scales = static_cast<uint64_t>(shape.hidden_dim) / kBlock;
+  const uint64_t hidden_scales =
+      static_cast<uint64_t>(shape.hidden_dim) / kBlock;
   const LiteRtNvidiaGroupedGemmWeights down_weights = {
       arena.down,
       nullptr,
@@ -2302,8 +2507,8 @@ cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
   if (status != cudaSuccess) return status;
   if (block != nullptr) {
     return LaunchBlockEpilogue<true>(shape, *block, nullptr, down, pair_row,
-                                     top_indices, top_weights,
-                                     per_expert_scale, output, stream);
+                                     top_indices, top_weights, per_expert_scale,
+                                     output, stream);
   }
   constexpr int kCombineThreads = 256;
   MoeGatherCombineKernel<<<dim3((shape.model_dim + kCombineThreads - 1) /
@@ -2318,8 +2523,7 @@ cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
 }  // namespace
 }  // namespace litert::nvidia::int4_block
 
-extern "C" void LiteRtNvidiaCompactScaleRow(const float* scales,
-                                            int32_t blocks,
+extern "C" void LiteRtNvidiaCompactScaleRow(const float* scales, int32_t blocks,
                                             uint8_t* fractions,
                                             uint16_t* max_half) {
   float largest = 0.0f;
@@ -2336,7 +2540,9 @@ extern "C" void LiteRtNvidiaCompactScaleRow(const float* scales,
     const float fraction =
         stored > 0.0f ? scales[b] / stored * 255.0f + 0.5f : 0.0f;
     const int value = static_cast<int>(fraction);
-    fractions[b] = static_cast<uint8_t>(value < 0 ? 0 : value > 255 ? 255 : value);
+    fractions[b] = static_cast<uint8_t>(value < 0     ? 0
+                                        : value > 255 ? 255
+                                                      : value);
   }
 }
 
@@ -2384,8 +2590,9 @@ extern "C" bool LiteRtNvidiaMoeSupports(const LiteRtNvidiaMoeShape* shape) {
   const int padded = MaxPaddedRows(*shape);
   const LiteRtNvidiaGemmShape gate_shape = {padded, shape->model_dim,
                                             shape->hidden_dim, shape->gate, 32};
-  const LiteRtNvidiaGemmShape down_shape = {
-      padded, shape->hidden_dim, shape->model_dim, kLiteRtNvidiaGemmGateNone, 32};
+  const LiteRtNvidiaGemmShape down_shape = {padded, shape->hidden_dim,
+                                            shape->model_dim,
+                                            kLiteRtNvidiaGemmGateNone, 32};
   return LiteRtNvidiaSubbyteGemmSupports(&gate_shape) &&
          LiteRtNvidiaSubbyteGemmSupports(&down_shape) &&
          LiteRtNvidiaSubbyteGemmAvailable();
@@ -2407,11 +2614,11 @@ extern "C" size_t LiteRtNvidiaMoeBlockWorkspaceBytes(
     return 0;
   }
   if (shape->rows > kLiteRtNvidiaInt4BlockGemvMaxRows) {
-    const LiteRtNvidiaGemmShape gate_shape = {
-        shape->rows, shape->model_dim, dense_hidden, dense_gate, 32};
-    const LiteRtNvidiaGemmShape down_shape = {
-        shape->rows, dense_hidden, shape->model_dim,
-        kLiteRtNvidiaGemmGateNone, 32};
+    const LiteRtNvidiaGemmShape gate_shape = {shape->rows, shape->model_dim,
+                                              dense_hidden, dense_gate, 32};
+    const LiteRtNvidiaGemmShape down_shape = {shape->rows, dense_hidden,
+                                              shape->model_dim,
+                                              kLiteRtNvidiaGemmGateNone, 32};
     if (!LiteRtNvidiaSubbyteGemmSupports(&gate_shape) ||
         !LiteRtNvidiaSubbyteGemmSupports(&down_shape)) {
       return 0;
@@ -2447,21 +2654,15 @@ cudaError_t LaunchRouteKernel(const __nv_bfloat16* logits, int rows,
   return cudaPeekAtLastError();
 }
 
-cudaError_t LaunchMoeChecked(const LiteRtNvidiaMoeShape* shape,
-                             const LiteRtNvidiaMoeArena* arena,
-                             const void* activation,
-                             const int32_t* top_indices,
-                             const float* top_weights,
-                             const float* per_expert_scale,
-                             const float* norm_scale, float norm_eps,
-                             void* workspace, void* output,
-                             cudaStream_t stream,
-                             const litert::nvidia::int4_block::BlockEpilogue*
-                                 block = nullptr,
-                             const __nv_bfloat16* logits = nullptr,
-                             int renormalize = 1, int logits_offset = 0,
-                             int logits_stride = 0,
-                             int select_bf16_prob = 0) {
+cudaError_t LaunchMoeChecked(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
+    const void* activation, const int32_t* top_indices,
+    const float* top_weights, const float* per_expert_scale,
+    const float* norm_scale, float norm_eps, void* workspace, void* output,
+    cudaStream_t stream,
+    const litert::nvidia::int4_block::BlockEpilogue* block = nullptr,
+    const __nv_bfloat16* logits = nullptr, int renormalize = 1,
+    int logits_offset = 0, int logits_stride = 0, int select_bf16_prob = 0) {
   using namespace litert::nvidia::int4_block;
   if (!LiteRtNvidiaMoeSupports(shape) || arena == nullptr ||
       arena->gate == nullptr || arena->up == nullptr ||
@@ -2617,8 +2818,7 @@ const __nv_bfloat16* DecodeRoutingLogits(const LiteRtNvidiaMoeShape& shape,
 
 bool FusedArgumentsValid(const LiteRtNvidiaMoeShape* shape,
                          const LiteRtNvidiaMoeArena* arena,
-                         const void* activation,
-                         const float* router_norm_scale,
+                         const void* activation, const float* router_norm_scale,
                          const float* expert_norm_scale, float norm_eps,
                          void* workspace) {
   using namespace litert::nvidia::int4_block;
@@ -2644,8 +2844,8 @@ extern "C" cudaError_t LiteRtNvidiaLaunchMoeInt4BlockFused(
     return cudaErrorInvalidValue;
   }
   const cudaError_t status = LaunchFusedRouting(
-      shape, arena, activation, router_norm_scale, router_multiplier,
-      norm_eps, renormalize, workspace, stream);
+      shape, arena, activation, router_norm_scale, router_multiplier, norm_eps,
+      renormalize, workspace, stream);
   if (status != cudaSuccess) return status;
   const MoeWorkspace w = LayoutWorkspace(*shape);
   auto* bytes = static_cast<char*>(workspace);
@@ -2673,8 +2873,8 @@ extern "C" cudaError_t LiteRtNvidiaLaunchMoeLayerBlock(
       block->sum_post_scale == nullptr || block->side_stream == nullptr ||
       block->fork == nullptr || block->join == nullptr ||
       arena->dense_gate_up == nullptr ||
-      arena->dense_gate_up_scales == nullptr ||
-      arena->dense_down == nullptr || arena->dense_down_scales == nullptr ||
+      arena->dense_gate_up_scales == nullptr || arena->dense_down == nullptr ||
+      arena->dense_down_scales == nullptr ||
       LiteRtNvidiaMoeBlockWorkspaceBytes(shape, block->dense_hidden,
                                          block->dense_gate) == 0) {
     return cudaErrorInvalidValue;
@@ -2702,12 +2902,12 @@ extern "C" cudaError_t LiteRtNvidiaLaunchMoeLayerBlock(
           block->side_stream);
     }
   } else {
-    const LiteRtNvidiaGemmShape gate_shape = {
-        shape->rows, shape->model_dim, block->dense_hidden, block->dense_gate,
-        32};
-    const LiteRtNvidiaGemmShape down_shape = {
-        shape->rows, block->dense_hidden, shape->model_dim,
-        kLiteRtNvidiaGemmGateNone, 32};
+    const LiteRtNvidiaGemmShape gate_shape = {shape->rows, shape->model_dim,
+                                              block->dense_hidden,
+                                              block->dense_gate, 32};
+    const LiteRtNvidiaGemmShape down_shape = {shape->rows, block->dense_hidden,
+                                              shape->model_dim,
+                                              kLiteRtNvidiaGemmGateNone, 32};
     status = LiteRtNvidiaLaunchBf16Int4GemmNormed(
         &gate_shape, activation, block->dense_norm_scale, norm_eps, 1.0f,
         arena->dense_gate_up, arena->dense_gate_up_scales, dense_hidden,
@@ -2727,9 +2927,9 @@ extern "C" cudaError_t LiteRtNvidiaLaunchMoeLayerBlock(
                               router_multiplier, norm_eps, renormalize,
                               workspace, stream);
   if (status != cudaSuccess) return status;
-  const BlockEpilogue epilogue{
-      block, static_cast<const __nv_bfloat16*>(activation), dense_out,
-      norm_eps};
+  const BlockEpilogue epilogue{block,
+                               static_cast<const __nv_bfloat16*>(activation),
+                               dense_out, norm_eps};
   return LaunchMoeChecked(
       shape, arena, activation,
       reinterpret_cast<const int32_t*>(bytes + w.top_indices),
@@ -2754,8 +2954,8 @@ extern "C" cudaError_t LiteRtNvidiaLaunchMoeLayerBlockSlotRows(
       block->sum_post_scale == nullptr || block->side_stream == nullptr ||
       block->fork == nullptr || block->join == nullptr ||
       arena->dense_gate_up == nullptr ||
-      arena->dense_gate_up_scales == nullptr ||
-      arena->dense_down == nullptr || arena->dense_down_scales == nullptr ||
+      arena->dense_gate_up_scales == nullptr || arena->dense_down == nullptr ||
+      arena->dense_down_scales == nullptr ||
       LiteRtNvidiaMoeBlockWorkspaceBytes(shape, block->dense_hidden,
                                          block->dense_gate) == 0) {
     return cudaErrorInvalidValue;
@@ -2793,9 +2993,9 @@ extern "C" cudaError_t LiteRtNvidiaLaunchMoeLayerBlockSlotRows(
   if (status != cudaSuccess) return status;
   LiteRtNvidiaMoeArena row_arena = *arena;
   row_arena.group_rows = 0;
-  const BlockEpilogue epilogue{
-      block, static_cast<const __nv_bfloat16*>(activation), dense_out,
-      norm_eps};
+  const BlockEpilogue epilogue{block,
+                               static_cast<const __nv_bfloat16*>(activation),
+                               dense_out, norm_eps};
   return LaunchMoeChecked(
       shape, &row_arena, activation,
       reinterpret_cast<const int32_t*>(bytes + w.top_indices),
@@ -2835,9 +3035,8 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4BlockGemvSlotRowsNormed(
     void* output, int rows, int input_size, int output_size, int gate,
     cudaStream_t stream) {
   using namespace litert::nvidia::int4_block;
-  if (!ValidRowsLaunch(activation, packed_weights, scales, norm_scale,
-                       norm_eps, output, rows, input_size, output_size,
-                       gate)) {
+  if (!ValidRowsLaunch(activation, packed_weights, scales, norm_scale, norm_eps,
+                       output, rows, input_size, output_size, gate)) {
     return cudaErrorInvalidValue;
   }
   // DenseKernel keeps each row's accumulation in the order of a row alone.
@@ -2854,8 +3053,8 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4BlockGemvRowsNormed(
     void* output, int rows, int input_size, int output_size, int gate,
     cudaStream_t stream) {
   using namespace litert::nvidia::int4_block;
-  if (activation == nullptr || packed_weights == nullptr ||
-      scales == nullptr || output == nullptr || rows <= 0 ||
+  if (activation == nullptr || packed_weights == nullptr || scales == nullptr ||
+      output == nullptr || rows <= 0 ||
       rows > kLiteRtNvidiaInt4BlockGemvMaxRows || input_size <= 0 ||
       input_size % kBlock != 0 || output_size <= 0 || gate < 0 || gate > 3 ||
       (norm_scale != nullptr && norm_eps < 0.0f)) {
@@ -2879,4 +3078,133 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4BlockGemvRowsNormed(
 extern "C" void LiteRtNvidiaSetMoeDecodeOptOverrideForTest(int32_t mode) {
   litert::nvidia::int4_block::g_moe_decode_opt_override.store(
       mode, std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaSetGemvAdaptiveTilesOverrideForTest(int32_t mode) {
+  litert::nvidia::int4_block::g_gemv_adaptive_tiles_override.store(
+      mode, std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaSetDenseTileRowsOverrideForTest(int32_t tile_rows) {
+  litert::nvidia::int4_block::g_dense_tile_rows_override.store(
+      tile_rows, std::memory_order_relaxed);
+}
+
+// Test-only MMA variant launcher for evaluating kWarps in {2, 4} and
+// deterministic splits in {1, 2, 4} on non-normed non-gated dense GEMV.
+extern "C" cudaError_t LiteRtNvidiaLaunchDenseMmaVariantForTest(
+    const void* activation, const uint8_t* packed_weights, const void* scales,
+    void* output, void* workspace, int rows, int input_size, int output_size,
+    int warps, int splits, cudaStream_t stream) {
+  using namespace litert::nvidia::int4_block;
+  if (activation == nullptr || packed_weights == nullptr || scales == nullptr ||
+      output == nullptr || rows <= 0 ||
+      rows > kLiteRtNvidiaInt4BlockGemvMaxRows || input_size <= 0 ||
+      input_size % kBlock != 0 || output_size <= 0 ||
+      (warps != 2 && warps != 4) ||
+      (splits != 1 && splits != 2 && splits != 4) ||
+      (splits > 1 && workspace == nullptr)) {
+    return cudaErrorInvalidValue;
+  }
+  const auto* typed_act = static_cast<const __nv_bfloat16*>(activation);
+  const auto* typed_scales = static_cast<const __half*>(scales);
+  auto* typed_out = static_cast<__nv_bfloat16*>(output);
+  const int n_tiles = (output_size + kMmaTile - 1) / kMmaTile;
+  if (splits == 1 && warps == 4) {
+    DenseMmaKernel<0, false><<<n_tiles, kMmaThreads, 0, stream>>>(
+        typed_act, packed_weights, typed_scales, nullptr, 0.0f, 1.0f, typed_out,
+        rows, input_size, output_size);
+    return cudaPeekAtLastError();
+  }
+  auto* partial = splits > 1 ? static_cast<float*>(workspace) : nullptr;
+  const dim3 grid = splits > 1 ? dim3(n_tiles, splits) : dim3(n_tiles);
+  if (warps == 2) {
+    DenseMmaEvalKernel<2, false><<<grid, 2 * kWarpSize, 0, stream>>>(
+        typed_act, nullptr, nullptr, packed_weights, typed_scales, typed_out,
+        partial, rows, input_size, output_size, splits);
+  } else {
+    DenseMmaEvalKernel<4, false><<<grid, 4 * kWarpSize, 0, stream>>>(
+        typed_act, nullptr, nullptr, packed_weights, typed_scales, typed_out,
+        partial, rows, input_size, output_size, splits);
+  }
+  const cudaError_t status = cudaPeekAtLastError();
+  if (status != cudaSuccess || splits == 1) return status;
+  const size_t elements = static_cast<size_t>(rows) * output_size;
+  const int reduce_grid = static_cast<int>((elements + 255) / 256);
+  DenseMmaSplitKReduceKernel<<<reduce_grid, 256, 0, stream>>>(
+      partial, nullptr, typed_out, output_size, elements, splits);
+  return cudaPeekAtLastError();
+}
+
+extern "C" size_t LiteRtNvidiaDenseMmaPreNormVariantWorkspaceBytesForTest(
+    int rows, int input_size, int output_size, int splits) {
+  if (rows <= 0 || input_size <= 0 || output_size <= 0) {
+    return 0;
+  }
+  const size_t act_bytes =
+      ((static_cast<size_t>(rows) * input_size * sizeof(uint16_t) + 15) / 16) *
+      16;
+  const size_t factor_bytes =
+      ((static_cast<size_t>(rows) * sizeof(float) + 15) / 16) * 16;
+  const size_t partial_bytes =
+      splits > 1
+          ? static_cast<size_t>(splits) * rows * output_size * sizeof(float)
+          : 0;
+  return 2 * act_bytes + factor_bytes + partial_bytes;
+}
+
+extern "C" cudaError_t LiteRtNvidiaLaunchDenseMmaPreNormVariantForTest(
+    const void* activation, const uint8_t* packed_weights, const void* scales,
+    const float* norm_scale, float norm_eps, float norm_multiplier,
+    void* output, void* workspace, int rows, int input_size, int output_size,
+    int warps, int splits, cudaStream_t stream) {
+  using namespace litert::nvidia::int4_block;
+  if (activation == nullptr || packed_weights == nullptr || scales == nullptr ||
+      norm_scale == nullptr || norm_eps < 0.0f || output == nullptr ||
+      workspace == nullptr || rows <= 0 ||
+      rows > kLiteRtNvidiaInt4BlockGemvMaxRows || input_size <= 0 ||
+      input_size % kBlock != 0 || output_size <= 0 ||
+      (warps != 2 && warps != 4) ||
+      (splits != 1 && splits != 2 && splits != 4)) {
+    return cudaErrorInvalidValue;
+  }
+  const auto* typed_act = static_cast<const __nv_bfloat16*>(activation);
+  const auto* typed_scales = static_cast<const __half*>(scales);
+  auto* typed_out = static_cast<__nv_bfloat16*>(output);
+  auto* ws_bytes = static_cast<char*>(workspace);
+  const size_t act_bytes =
+      ((static_cast<size_t>(rows) * input_size * sizeof(uint16_t) + 15) / 16) *
+      16;
+  const size_t factor_bytes =
+      ((static_cast<size_t>(rows) * sizeof(float) + 15) / 16) * 16;
+  auto* act_hi = reinterpret_cast<__nv_bfloat16*>(ws_bytes);
+  auto* act_lo = reinterpret_cast<__nv_bfloat16*>(ws_bytes + act_bytes);
+  auto* factors = reinterpret_cast<float*>(ws_bytes + 2 * act_bytes);
+  auto* partial =
+      splits > 1
+          ? reinterpret_cast<float*>(ws_bytes + 2 * act_bytes + factor_bytes)
+          : nullptr;
+  DensePreNormSplitKernel<<<rows, kMmaThreads, 0, stream>>>(
+      typed_act, norm_scale, norm_eps, norm_multiplier, act_hi, act_lo, factors,
+      rows, input_size);
+  cudaError_t status = cudaPeekAtLastError();
+  if (status != cudaSuccess) return status;
+  const int n_tiles = (output_size + kMmaTile - 1) / kMmaTile;
+  const dim3 grid = splits > 1 ? dim3(n_tiles, splits) : dim3(n_tiles);
+  if (warps == 2) {
+    DenseMmaEvalKernel<2, true><<<grid, 2 * kWarpSize, 0, stream>>>(
+        act_hi, act_lo, factors, packed_weights, typed_scales, typed_out,
+        partial, rows, input_size, output_size, splits);
+  } else {
+    DenseMmaEvalKernel<4, true><<<grid, 4 * kWarpSize, 0, stream>>>(
+        act_hi, act_lo, factors, packed_weights, typed_scales, typed_out,
+        partial, rows, input_size, output_size, splits);
+  }
+  status = cudaPeekAtLastError();
+  if (status != cudaSuccess || splits == 1) return status;
+  const size_t elements = static_cast<size_t>(rows) * output_size;
+  const int reduce_grid = static_cast<int>((elements + 255) / 256);
+  DenseMmaSplitKReduceKernel<<<reduce_grid, 256, 0, stream>>>(
+      partial, factors, typed_out, output_size, elements, splits);
+  return cudaPeekAtLastError();
 }
