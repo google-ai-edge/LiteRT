@@ -151,6 +151,9 @@ struct LiteRtNvidiaGroupedGemmWeights {
   // of zeros that pads a block), so the output holds no more rows than the
   // targets name. Null: output row m.
   const int32_t* row_target;
+  // Optional: rows per tile indexed by tile_experts (0 defaults to 128; 64 or
+  // 128 are valid; 64 requires host_memory == 0).
+  int32_t grouped_tile_rows;
 };
 
 // The rows of a block of the grouped GEMM: half a tile.

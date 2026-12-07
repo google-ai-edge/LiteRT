@@ -1373,4 +1373,282 @@ TEST(SubbyteGemmTest, Int8WeightSmallAndLargeTilesAreBitIdentical) {
   }
 }
 
+// Valid-row-group gating and compact 64-row expert tiles in the grouped GEMM
+// against the dense GEMM: covers every valid-group count 1..4 (1, 16, 17, 32,
+// 33, 48, 49, 64 active rows), non-contiguous -1 gaps, a zero row carrying a
+// valid row_target, odd active tile counts padded to a multiple of 128 rows,
+// both 64-row and 128-row tile indexing, all gate modes, and both null and
+// compact row_target outputs.
+TEST(SubbyteGemmTest, GroupedGemmRowGatingAndCompactTilesMatchDense) {
+  if (!LiteRtNvidiaSubbyteGemmAvailable()) {
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer and 81 KB of "
+                    "shared memory per block.";
+  }
+  constexpr int kSources = 128;
+  constexpr int kBlocks = 12;  // 11 active blocks + 1 unused trailing block
+  constexpr int kRows = kBlocks * kLiteRtNvidiaGroupedGemmBlockRows;  // 768
+  constexpr int kInput = 832;   // 13 chunks (odd)
+  constexpr int kOutput = 200;  // partial trailing column tile
+  constexpr int kExperts = 4;
+
+  // Argument validation for grouped_tile_rows and tile_experts.
+  {
+    uint8_t dummy_u8 = 0;
+    uint16_t dummy_u16 = 0;
+    float dummy_f = 1.0f;
+    int32_t dummy_i32 = 0;
+    const LiteRtNvidiaGemmShape shape = {128, 128, 64,
+                                         kLiteRtNvidiaGemmGateNone, 32};
+    LiteRtNvidiaGroupedGemmWeights w = {};
+    w.gate = &dummy_u8;
+    w.gate_scales = &dummy_u16;
+    w.channel_stride = 64;
+    w.scale_channel_stride = 4;
+    w.tile_experts = &dummy_i32;
+    w.grouped_tile_rows = 32;
+    EXPECT_EQ(LiteRtNvidiaLaunchBf16Int4GroupedGemm(
+                  &shape, &w, &dummy_u16, &dummy_f, &dummy_u16, nullptr),
+              cudaErrorInvalidValue);
+    w.grouped_tile_rows = 256;
+    EXPECT_EQ(LiteRtNvidiaLaunchBf16Int4GroupedGemm(
+                  &shape, &w, &dummy_u16, &dummy_f, &dummy_u16, nullptr),
+              cudaErrorInvalidValue);
+    w.grouped_tile_rows = kLiteRtNvidiaGroupedGemmBlockRows;
+    w.host_memory = 1;
+    EXPECT_EQ(LiteRtNvidiaLaunchBf16Int4GroupedGemm(
+                  &shape, &w, &dummy_u16, &dummy_f, &dummy_u16, nullptr),
+              cudaErrorInvalidValue);
+    w.host_memory = 0;
+    w.tile_experts = nullptr;
+    EXPECT_EQ(LiteRtNvidiaLaunchBf16Int4GroupedGemm(
+                  &shape, &w, &dummy_u16, &dummy_f, &dummy_u16, nullptr),
+              cudaErrorInvalidValue);
+  }
+
+  for (const int gate :
+       {kLiteRtNvidiaGemmGateNone, kLiteRtNvidiaGemmGateGeluTanh,
+        kLiteRtNvidiaGemmGateSilu}) {
+    const int channels = gate != 0 ? 2 * kOutput : kOutput;
+    uint32_t state = 9187u + static_cast<uint32_t>(gate) * 101u;
+    const auto next = [&state] {
+      state = state * 1664525u + 1013904223u;
+      return state;
+    };
+    std::vector<uint16_t> activation(static_cast<size_t>(kSources) * kInput);
+    for (auto& value : activation) {
+      value = FloatToBf16Bits(
+          static_cast<float>((next() >> 8) & 0xffff) / 16384.0f - 2.0f);
+    }
+    const size_t expert_bytes = static_cast<size_t>(channels) * kInput / 2;
+    const size_t expert_scales = static_cast<size_t>(channels) * kInput / 32;
+    std::vector<uint8_t> weights(kExperts * expert_bytes);
+    for (auto& byte : weights) byte = static_cast<uint8_t>(next() >> 24);
+    std::vector<uint16_t> scales(kExperts * expert_scales);
+    for (auto& scale : scales) {
+      scale = FloatToHalfBits(
+          0.001f +
+          0.003f * static_cast<float>((next() >> 8) & 0xffff) / 65535.0f);
+    }
+
+    auto activation_device = Upload(activation);
+    auto weights_device = Upload(weights);
+    auto scales_device = Upload(scales);
+
+    // Dense reference for each expert over the 128 source rows.
+    const LiteRtNvidiaGemmShape dense_shape = {kSources, kInput, kOutput, gate,
+                                               32};
+    auto dense_ws =
+        AllocateCuda(LiteRtNvidiaSubbyteGemmWorkspaceBytes(&dense_shape));
+    const size_t dense_out_bytes =
+        static_cast<size_t>(kSources) * kOutput * sizeof(uint16_t);
+    auto dense_out = AllocateCuda(dense_out_bytes);
+    std::vector<std::vector<uint16_t>> dense_ref(
+        kExperts,
+        std::vector<uint16_t>(static_cast<size_t>(kSources) * kOutput));
+    for (int e = 0; e < kExperts; ++e) {
+      ASSERT_EQ(LiteRtNvidiaLaunchBf16Int4Gemm(
+                    &dense_shape, activation_device.get(),
+                    static_cast<const uint8_t*>(weights_device.get()) +
+                        e * expert_bytes,
+                    static_cast<const uint16_t*>(scales_device.get()) +
+                        e * expert_scales,
+                    dense_out.get(), dense_ws.get(), nullptr),
+                cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(dense_ref[e].data(), dense_out.get(),
+                           dense_out_bytes, cudaMemcpyDeviceToHost),
+                cudaSuccess);
+    }
+
+    // Build row_source covering valid_groups 1..4, a non-contiguous -1 gap,
+    // a sparse block for target-on-zero testing, an odd 11th active block,
+    // and an unused 12th block.
+    std::vector<int32_t> sources(kRows, -1);
+    const int prefix_counts[8] = {1, 16, 17, 32, 33, 48, 49, 64};
+    for (int b = 0; b < 8; ++b) {
+      for (int r = 0; r < prefix_counts[b]; ++r) {
+        sources[b * 64 + r] = (b * 19 + r * 7 + 3) % kSources;
+      }
+    }
+    // Block 8: non-contiguous -1 gap across rg=1 (rows 16..31) with active
+    // row 40 in rg=2 and zero rows in rg=3.
+    sources[8 * 64 + 0] = 11;
+    sources[8 * 64 + 5] = 29;
+    sources[8 * 64 + 40] = 73;
+    // Block 9: active rows in rg=0 only; target-mode test assigns a target to
+    // zero row 50 (in rg=3).
+    for (int r = 0; r < 4; ++r) sources[9 * 64 + r] = 90 + r;
+    // Block 10: odd 11th active block (7 active rows, valid_groups = 1).
+    for (int r = 0; r < 7; ++r) sources[10 * 64 + r] = (r * 13 + 2) % kSources;
+    // Block 11: unused trailing padding block.
+    for (int r = 0; r < 64; ++r) sources[11 * 64 + r] = -2;
+
+    auto row_source_device = Upload(sources);
+    auto ahead_scale = AllocateCuda(kRows * sizeof(float));
+    auto ahead_scaled = AllocateCuda(static_cast<size_t>(kRows) * kInput * 2);
+    ASSERT_EQ(LiteRtNvidiaLaunchGemmScaleRows(
+                  activation_device.get(),
+                  static_cast<const int32_t*>(row_source_device.get()), kRows,
+                  kInput, static_cast<float*>(ahead_scale.get()),
+                  ahead_scaled.get(), nullptr),
+              cudaSuccess);
+
+    auto source_scale = AllocateCuda(kSources * sizeof(float));
+    auto source_scaled =
+        AllocateCuda(static_cast<size_t>(kSources) * kInput * 2);
+    ASSERT_EQ(LiteRtNvidiaLaunchGemmScaleSourceRowsNormed(
+                  activation_device.get(), kSources, kInput, nullptr, 0.0f,
+                  1.0f, static_cast<float*>(source_scale.get()),
+                  source_scaled.get(), nullptr),
+              cudaSuccess);
+
+    // Compact row_target: all active rows plus zero row 50 of block 9.
+    std::vector<int32_t> targets(kRows, -1);
+    int stored_rows = 0;
+    for (int m = 0; m < kRows; ++m) {
+      if (sources[m] >= 0 || m == 9 * 64 + 50) {
+        targets[m] = stored_rows++;
+      } else if (sources[m] == -2) {
+        targets[m] = -2;
+      }
+    }
+    auto row_target_device = Upload(targets);
+
+    const std::vector<int32_t> tile_experts_64 = {0, 1, 2, 3, 1, 2,
+                                                  3, 0, 2, 3, 1, -1};
+    const std::vector<int32_t> tile_experts_128 = {0, 1, 2, 3, 0, 1};
+    auto tile_experts_64_dev = Upload(tile_experts_64);
+    auto tile_experts_128_dev = Upload(tile_experts_128);
+
+    const auto* w_bytes = static_cast<const uint8_t*>(weights_device.get());
+    const auto* s_halves = static_cast<const uint16_t*>(scales_device.get());
+    const LiteRtNvidiaGemmShape shape = {kRows, kInput, kOutput, gate, 32};
+    const size_t full_out_bytes =
+        static_cast<size_t>(kRows) * kOutput * sizeof(uint16_t);
+    const size_t target_out_bytes =
+        static_cast<size_t>(stored_rows + 1) * kOutput * sizeof(uint16_t);
+
+    for (const int32_t tile_rows : {kLiteRtNvidiaGroupedGemmBlockRows, 128}) {
+      const auto expert_of_block = [&](int b) {
+        return tile_rows == kLiteRtNvidiaGroupedGemmBlockRows
+                   ? tile_experts_64[b]
+                   : tile_experts_128[b / 2];
+      };
+      for (const int gather : {0, 1}) {
+        for (const bool with_target : {false, true}) {
+          if (with_target && gather == 0) continue;
+          SCOPED_TRACE(::testing::Message() << "gate=" << gate << " tile_rows="
+                                            << tile_rows << " gather=" << gather
+                                            << " with_target=" << with_target);
+          const LiteRtNvidiaGroupedGemmWeights grouped_weights = {
+              w_bytes,
+              w_bytes + static_cast<size_t>(kOutput) * kInput / 2,
+              s_halves,
+              s_halves + static_cast<size_t>(kOutput) * kInput / 32,
+              kInput / 2,
+              kInput / 32,
+              expert_bytes,
+              expert_scales,
+              static_cast<const int32_t*>(
+                  tile_rows == kLiteRtNvidiaGroupedGemmBlockRows
+                      ? tile_experts_64_dev.get()
+                      : tile_experts_128_dev.get()),
+              nullptr,
+              nullptr,
+              0,
+              0,
+              0,
+              static_cast<const int32_t*>(row_source_device.get()),
+              /*host_memory=*/0,
+              gather,
+              with_target ? static_cast<const int32_t*>(row_target_device.get())
+                          : nullptr,
+              tile_rows};
+          const size_t out_bytes =
+              with_target ? target_out_bytes : full_out_bytes;
+          auto out_device = AllocateCuda(out_bytes);
+          ASSERT_EQ(cudaMemset(out_device.get(), 0xff, out_bytes), cudaSuccess);
+          ASSERT_EQ(
+              LiteRtNvidiaLaunchBf16Int4GroupedGemm(
+                  &shape, &grouped_weights,
+                  gather != 0 ? source_scaled.get() : ahead_scaled.get(),
+                  static_cast<const float*>(gather != 0 ? source_scale.get()
+                                                        : ahead_scale.get()),
+                  out_device.get(), nullptr),
+              cudaSuccess);
+          ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+          std::vector<uint16_t> actual(out_bytes / sizeof(uint16_t));
+          ASSERT_EQ(cudaMemcpy(actual.data(), out_device.get(), out_bytes,
+                               cudaMemcpyDeviceToHost),
+                    cudaSuccess);
+          if (with_target) {
+            for (int m = 0; m < kRows; ++m) {
+              if (targets[m] < 0) continue;
+              const int e = expert_of_block(m / 64);
+              ASSERT_GE(e, 0);
+              for (int n = 0; n < kOutput; ++n) {
+                const uint16_t want =
+                    sources[m] >= 0
+                        ? dense_ref[e]
+                                   [static_cast<size_t>(sources[m]) * kOutput +
+                                    n]
+                        : uint16_t{0};
+                ASSERT_EQ(actual[static_cast<size_t>(targets[m]) * kOutput + n],
+                          want)
+                    << "row=" << m << " target=" << targets[m]
+                    << " channel=" << n;
+              }
+            }
+            for (int n = 0; n < kOutput; ++n) {
+              ASSERT_EQ(actual[static_cast<size_t>(stored_rows) * kOutput + n],
+                        0xffffu)
+                  << "sentinel overwritten at channel=" << n;
+            }
+          } else {
+            for (int m = 0; m < kRows; ++m) {
+              const int b = m / 64;
+              const int e = expert_of_block(b);
+              const bool skipped = e < 0 || sources[b * 64] < 0;
+              for (int n = 0; n < kOutput; ++n) {
+                const uint16_t got =
+                    actual[static_cast<size_t>(m) * kOutput + n];
+                if (skipped) {
+                  ASSERT_EQ(got, 0xffffu) << "row=" << m << " channel=" << n;
+                } else if (sources[m] < 0) {
+                  ASSERT_EQ(got, 0x0000u) << "row=" << m << " channel=" << n;
+                } else {
+                  const uint16_t want =
+                      dense_ref[e]
+                               [static_cast<size_t>(sources[m]) * kOutput + n];
+                  ASSERT_EQ(got, want) << "row=" << m << " channel=" << n;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 }  // namespace

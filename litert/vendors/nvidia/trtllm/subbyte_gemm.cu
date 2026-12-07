@@ -19,8 +19,18 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 namespace {
+
+bool PrefillRowGatingEnabled() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_MOE_PREFILL_ROW_GATING");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+  }();
+  return enabled;
+}
 
 constexpr int kThreads = 256;
 constexpr int kWarps = kThreads / 32;
@@ -258,6 +268,11 @@ struct WeightAddressing {
   // The output row of each row of a GEMM that gathers its rows (kGather), or
   // null (LiteRtNvidiaGroupedGemmWeights::row_target).
   const int32_t* row_target;
+  // Rows per tile indexed by tile_experts (64 or 128).
+  int32_t grouped_tile_rows;
+  // Nonzero: skip inactive 16-row groups in Int4GroupedGemmKernel (requires
+  // row_source != nullptr).
+  int32_t row_gating;
 };
 
 // The dense GEMM. Its grid is (rows / kBlockRows, column tiles): the blocks
@@ -747,6 +762,110 @@ __global__ void __launch_bounds__(kThreads, 1)
 // its products are the same bit for bit, while the rows that many of the
 // GEMM's rows share (a token's row under each of its experts) stay in the L2
 // cache instead of being written and read back once per GEMM row.
+template <int kActiveRgs, typename CopyActivationFn, typename CopyWeightFn,
+          typename ScaleBitsFn, typename ScaleOfFn, typename ConvertFn>
+__device__ __forceinline__ void RunGroupedGemmChunks(
+    int chunks, const unsigned char* activation_lane,
+    const unsigned char* packed_lane, __half2 scales[kWarpColGroups][2],
+    uint32_t next_bits[kWarpColGroups][2],
+    float acc[kWarpRowGroups][kWarpColGroups][4],
+    CopyActivationFn&& copy_activation, CopyWeightFn&& copy_weight,
+    ScaleBitsFn&& scale_bits, ScaleOfFn&& scale_of, ConvertFn&& convert) {
+  struct Operands {
+    uint32_t a[kActiveRgs][4];
+    uint32_t b[kWarpColGroups][2];
+  };
+  uint32_t sums[kActiveRgs][kWarpColGroups][2];
+#pragma unroll
+  for (int rg = 0; rg < kActiveRgs; ++rg) {
+#pragma unroll
+    for (int cg = 0; cg < kWarpColGroups; ++cg) {
+      sums[rg][cg][0] = sums[rg][cg][1] = 0;
+    }
+  }
+  auto load_operands = [&](int stage, int slice, Operands& operands) {
+    const unsigned char* a_slice =
+        activation_lane + stage * kGroupedActivationBytes + slice * 32;
+#pragma unroll
+    for (int rg = 0; rg < kActiveRgs; ++rg) {
+      LoadMatrixX4(operands.a[rg][0], operands.a[rg][1], operands.a[rg][2],
+                   operands.a[rg][3], a_slice + rg * 16 * kRowBytes);
+    }
+    const unsigned char* b_slice =
+        packed_lane + stage * kGroupedPackedBytes + slice * 8;
+#pragma unroll
+    for (int cg = 0; cg < kWarpColGroups; ++cg) {
+      const uint2 words = *reinterpret_cast<const uint2*>(
+          b_slice + cg * 8 * kPackedRowBytes);
+      operands.b[cg][0] = convert(words.x, scales[cg][slice / 2]);
+      operands.b[cg][1] = convert(words.y, scales[cg][slice / 2]);
+    }
+  };
+  int stage = 0;
+  for (int chunk = 0; chunk < chunks; ++chunk) {
+    // Chunk + 2 goes where chunk - 1 was, which every warp has finished
+    // reading (the barrier at the end of chunk - 1).
+    if (chunk + 2 < chunks) {
+      const int next_stage = stage == 0 ? 2 : stage - 1;
+#pragma unroll
+      for (int j = 0; j < kActiveRgs; ++j) {
+        copy_activation(chunk + 2, next_stage, j);
+      }
+      copy_weight(chunk + 2, next_stage);
+    }
+    CommitAsync();
+    Operands operands;
+    load_operands(stage, 0, operands);
+#pragma unroll
+    for (int slice = 0; slice < kSlices; ++slice) {
+      Operands next;
+      if (slice + 1 < kSlices) {
+        load_operands(stage, slice + 1, next);
+      }
+#pragma unroll
+      for (int cg = 0; cg < kWarpColGroups; ++cg) {
+#pragma unroll
+        for (int rg = 0; rg < kActiveRgs; ++rg) {
+          Mma(sums[rg][cg][0], sums[rg][cg][1], operands.a[rg][0],
+              operands.a[rg][1], operands.a[rg][2], operands.a[rg][3],
+              operands.b[cg][0], operands.b[cg][1]);
+        }
+      }
+      if (slice + 1 < kSlices) {
+        operands = next;
+      }
+    }
+    // The fp16 sums cover two chunks: 128 products.
+    if ((chunk & 1) != 0 || chunk + 1 == chunks) {
+#pragma unroll
+      for (int rg = 0; rg < kActiveRgs; ++rg) {
+#pragma unroll
+        for (int cg = 0; cg < kWarpColGroups; ++cg) {
+          const float2 lo = UnpackHalves(sums[rg][cg][0]);
+          const float2 hi = UnpackHalves(sums[rg][cg][1]);
+          acc[rg][cg][0] += lo.x;
+          acc[rg][cg][1] += lo.y;
+          acc[rg][cg][2] += hi.x;
+          acc[rg][cg][3] += hi.y;
+          sums[rg][cg][0] = sums[rg][cg][1] = 0;
+        }
+      }
+    }
+#pragma unroll
+    for (int cg = 0; cg < kWarpColGroups; ++cg) {
+      scales[cg][0] = scale_of(cg, next_bits[cg][0]);
+      scales[cg][1] = scale_of(cg, next_bits[cg][1]);
+      const int next = min(chunk + 2, chunks - 1);
+      next_bits[cg][0] = scale_bits(cg, 2 * next);
+      next_bits[cg][1] = scale_bits(cg, 2 * next + 1);
+    }
+    WaitAsyncButOne();
+    __syncthreads();
+    stage = stage == kStages - 1 ? 0 : stage + 1;
+  }
+  WaitAsync();
+}
+
 template <bool kBlockwise, bool kGather>
 __global__ void __launch_bounds__(kGroupedThreads, 2)
     Int4GroupedGemmKernel(const __half* __restrict__ activation,
@@ -754,7 +873,10 @@ __global__ void __launch_bounds__(kGroupedThreads, 2)
                    const float* __restrict__ row_scale, int input_size,
                    int output_size, int gate,
                    __nv_bfloat16* __restrict__ output) {
+  static_assert(kGroupedRows == 64 && kGroupedThreads == 128 &&
+                kWarpRowGroups == 4);
   extern __shared__ __align__(16) unsigned char smem[];
+  __shared__ uint32_t active_mask_s[2];
   unsigned char* activation_s = smem;
   unsigned char* packed_s = smem + kStages * kGroupedActivationBytes;
 
@@ -764,11 +886,14 @@ __global__ void __launch_bounds__(kGroupedThreads, 2)
   const int g = lane >> 2;
   const int t = lane & 3;
   const int m0 = blockIdx.y * kGroupedRows;
-  const int tile = m0 / kBlockRows;
+  const int act_tile = m0 / kBlockRows;
+  const int expert_tile = addressing.grouped_tile_rows == kGroupedRows
+                              ? static_cast<int>(blockIdx.y)
+                              : act_tile;
   const int block_channels = gate != 0 ? kBlockCols / 2 : kBlockCols;
   const int n0 = blockIdx.x * block_channels;
   const int chunks = input_size / kChunk;
-  const int expert = addressing.tile_experts[tile];
+  const int expert = addressing.tile_experts[expert_tile];
   if (expert < 0) return;  // an unused tile
   if (addressing.row_source != nullptr && addressing.row_source[m0] < 0) {
     return;  // none of the expert's rows
@@ -786,7 +911,7 @@ __global__ void __launch_bounds__(kGroupedThreads, 2)
   // Thread tid copies 16-byte vectors tid + 128 j of the block's activations
   // of a chunk (rows tid / 8 + 16 j) and the 32 bytes of weight row tid.
   const __half* activation_rows =
-      activation + static_cast<size_t>(tile) * kBlockRows * input_size +
+      activation + static_cast<size_t>(act_tile) * kBlockRows * input_size +
       (m0 % kBlockRows) * kChunk + tid * 8;
   unsigned char* activation_thread =
       activation_s + (tid / 8) * kRowBytes + (tid % 8) * 16;
@@ -799,6 +924,7 @@ __global__ void __launch_bounds__(kGroupedThreads, 2)
   // a row without a source, whose vectors are zeros in every stage from here
   // on (no copy ever lands there).
   constexpr int kThreadVectors = kGroupedRows * kChunk / 8 / kGroupedThreads;
+  static_assert(kThreadVectors == kWarpRowGroups);
   const __half* source_rows[kThreadVectors];
   if constexpr (kGather) {
 #pragma unroll
@@ -822,29 +948,36 @@ __global__ void __launch_bounds__(kGroupedThreads, 2)
       }
     }
   }
-  auto copy_chunk = [&](int chunk, int stage) {
-#pragma unroll
-    for (int j = 0; j < kThreadVectors; ++j) {
-      unsigned char* vector = activation_thread +
-                              stage * kGroupedActivationBytes +
-                              j * (kGroupedThreads / 8) * kRowBytes;
-      if constexpr (kGather) {
-        if (source_rows[j] != nullptr) {
-          CopyAsync16(vector,
-                      source_rows[j] +
-                          static_cast<size_t>(chunk) * kBlockRows * kChunk);
-        }
-      } else {
+  auto copy_activation = [&](int chunk, int stage, int j) {
+    unsigned char* vector = activation_thread +
+                            stage * kGroupedActivationBytes +
+                            j * (kGroupedThreads / 8) * kRowBytes;
+    if constexpr (kGather) {
+      if (source_rows[j] != nullptr) {
         CopyAsync16(vector,
-                    activation_rows +
-                        static_cast<size_t>(chunk) * kBlockRows * kChunk +
-                        j * kGroupedThreads * 8);
+                    source_rows[j] +
+                        static_cast<size_t>(chunk) * kBlockRows * kChunk);
       }
+    } else {
+      CopyAsync16(vector,
+                  activation_rows +
+                      static_cast<size_t>(chunk) * kBlockRows * kChunk +
+                      j * kGroupedThreads * 8);
     }
-    const uint8_t* source = weight_row + static_cast<size_t>(chunk) * (kChunk / 2);
+  };
+  auto copy_weight = [&](int chunk, int stage) {
+    const uint8_t* source =
+        weight_row + static_cast<size_t>(chunk) * (kChunk / 2);
     CopyAsync16Ahead(packed_thread + stage * kGroupedPackedBytes, source);
     CopyAsync16Ahead(packed_thread + stage * kGroupedPackedBytes + 16,
                      source + 16);
+  };
+  auto copy_all_chunk = [&](int chunk, int stage) {
+#pragma unroll
+    for (int j = 0; j < kThreadVectors; ++j) {
+      copy_activation(chunk, stage, j);
+    }
+    copy_weight(chunk, stage);
   };
 
   // The lane's weight rows are 32 warp + 8 cg + g. A "B" operand of
@@ -917,13 +1050,11 @@ __global__ void __launch_bounds__(kGroupedThreads, 2)
   };
 
   float acc[kWarpRowGroups][kWarpColGroups][4];
-  uint32_t sums[kWarpRowGroups][kWarpColGroups][2];
 #pragma unroll
   for (int rg = 0; rg < kWarpRowGroups; ++rg) {
 #pragma unroll
     for (int cg = 0; cg < kWarpColGroups; ++cg) {
       acc[rg][cg][0] = acc[rg][cg][1] = acc[rg][cg][2] = acc[rg][cg][3] = 0.0f;
-      sums[rg][cg][0] = sums[rg][cg][1] = 0;
     }
   }
 
@@ -932,36 +1063,14 @@ __global__ void __launch_bounds__(kGroupedThreads, 2)
   const unsigned char* activation_lane =
       activation_s + ((lane & 7) + ((lane >> 3) & 1) * 8) * kRowBytes +
       (lane >> 4) * 16;
-  struct Operands {
-    uint32_t a[kWarpRowGroups][4];
-    uint32_t b[kWarpColGroups][2];
-  };
   __half2 scales[kWarpColGroups][2];
-  auto load_operands = [&](int stage, int slice, Operands& operands) {
-    const unsigned char* a_slice =
-        activation_lane + stage * kGroupedActivationBytes + slice * 32;
-#pragma unroll
-    for (int rg = 0; rg < kWarpRowGroups; ++rg) {
-      LoadMatrixX4(operands.a[rg][0], operands.a[rg][1], operands.a[rg][2],
-                   operands.a[rg][3], a_slice + rg * 16 * kRowBytes);
-    }
-    const unsigned char* b_slice =
-        packed_lane + stage * kGroupedPackedBytes + slice * 8;
-#pragma unroll
-    for (int cg = 0; cg < kWarpColGroups; ++cg) {
-      const uint2 words = *reinterpret_cast<const uint2*>(
-          b_slice + cg * 8 * kPackedRowBytes);
-      operands.b[cg][0] = convert(words.x, scales[cg][slice / 2]);
-      operands.b[cg][1] = convert(words.y, scales[cg][slice / 2]);
-    }
-  };
 
   // Chunks 0 and 1 in flight; the scales of chunk 0 now, of chunk 1 a chunk
   // ahead.
-  copy_chunk(0, 0);
+  copy_all_chunk(0, 0);
   CommitAsync();
   if (chunks > 1) {
-    copy_chunk(1, 1);
+    copy_all_chunk(1, 1);
   }
   CommitAsync();
   uint32_t next_bits[kWarpColGroups][2];
@@ -973,67 +1082,48 @@ __global__ void __launch_bounds__(kGroupedThreads, 2)
     next_bits[cg][0] = scale_bits(cg, 2 * next);
     next_bits[cg][1] = scale_bits(cg, 2 * next + 1);
   }
+  if (addressing.row_gating != 0 && tid < kGroupedRows) {
+    const bool row_needed =
+        addressing.row_source[m0 + tid] >= 0 ||
+        (addressing.row_target != nullptr &&
+         addressing.row_target[m0 + tid] >= 0);
+    const uint32_t bits = __ballot_sync(0xffffffffu, row_needed);
+    if (lane == 0) active_mask_s[warp] = bits;
+  }
   WaitAsyncButOne();
   __syncthreads();
 
-  int stage = 0;
-  for (int chunk = 0; chunk < chunks; ++chunk) {
-    // Chunk + 2 goes where chunk - 1 was, which every warp has finished
-    // reading (the barrier at the end of chunk - 1).
-    if (chunk + 2 < chunks) {
-      copy_chunk(chunk + 2, stage == 0 ? 2 : stage - 1);
-    }
-    CommitAsync();
-    Operands operands;
-    load_operands(stage, 0, operands);
-#pragma unroll
-    for (int slice = 0; slice < kSlices; ++slice) {
-      Operands next;
-      if (slice + 1 < kSlices) {
-        load_operands(stage, slice + 1, next);
-      }
-#pragma unroll
-      for (int cg = 0; cg < kWarpColGroups; ++cg) {
-#pragma unroll
-        for (int rg = 0; rg < kWarpRowGroups; ++rg) {
-          Mma(sums[rg][cg][0], sums[rg][cg][1], operands.a[rg][0],
-              operands.a[rg][1], operands.a[rg][2], operands.a[rg][3],
-              operands.b[cg][0], operands.b[cg][1]);
-        }
-      }
-      if (slice + 1 < kSlices) {
-        operands = next;
-      }
-    }
-    // The fp16 sums cover two chunks: 128 products.
-    if ((chunk & 1) != 0 || chunk + 1 == chunks) {
-#pragma unroll
-      for (int rg = 0; rg < kWarpRowGroups; ++rg) {
-#pragma unroll
-        for (int cg = 0; cg < kWarpColGroups; ++cg) {
-          const float2 lo = UnpackHalves(sums[rg][cg][0]);
-          const float2 hi = UnpackHalves(sums[rg][cg][1]);
-          acc[rg][cg][0] += lo.x;
-          acc[rg][cg][1] += lo.y;
-          acc[rg][cg][2] += hi.x;
-          acc[rg][cg][3] += hi.y;
-          sums[rg][cg][0] = sums[rg][cg][1] = 0;
-        }
-      }
-    }
-#pragma unroll
-    for (int cg = 0; cg < kWarpColGroups; ++cg) {
-      scales[cg][0] = scale_of(cg, next_bits[cg][0]);
-      scales[cg][1] = scale_of(cg, next_bits[cg][1]);
-      const int next = min(chunk + 2, chunks - 1);
-      next_bits[cg][0] = scale_bits(cg, 2 * next);
-      next_bits[cg][1] = scale_bits(cg, 2 * next + 1);
-    }
-    WaitAsyncButOne();
-    __syncthreads();
-    stage = stage == kStages - 1 ? 0 : stage + 1;
+  int valid_groups = kWarpRowGroups;
+  if (addressing.row_gating != 0) {
+    const uint32_t lo = active_mask_s[0];
+    const uint32_t hi = active_mask_s[1];
+    valid_groups = (hi >> 16) != 0      ? 4
+                   : (hi & 0xffffu) != 0 ? 3
+                   : (lo >> 16) != 0     ? 2
+                                         : 1;
   }
-  WaitAsync();
+  switch (valid_groups) {
+    case 1:
+      RunGroupedGemmChunks<1>(chunks, activation_lane, packed_lane, scales,
+                              next_bits, acc, copy_activation, copy_weight,
+                              scale_bits, scale_of, convert);
+      break;
+    case 2:
+      RunGroupedGemmChunks<2>(chunks, activation_lane, packed_lane, scales,
+                              next_bits, acc, copy_activation, copy_weight,
+                              scale_bits, scale_of, convert);
+      break;
+    case 3:
+      RunGroupedGemmChunks<3>(chunks, activation_lane, packed_lane, scales,
+                              next_bits, acc, copy_activation, copy_weight,
+                              scale_bits, scale_of, convert);
+      break;
+    default:
+      RunGroupedGemmChunks<4>(chunks, activation_lane, packed_lane, scales,
+                              next_bits, acc, copy_activation, copy_weight,
+                              scale_bits, scale_of, convert);
+      break;
+  }
 
   // acc[rg][cg][{0, 1}] are row 16 rg + g, weight rows 8 cg + 2t + {0, 1} of
   // the warp's tile; acc[rg][cg][{2, 3}] row 16 rg + g + 8. With a gate, the
@@ -1044,6 +1134,7 @@ __global__ void __launch_bounds__(kGroupedThreads, 2)
   if (gate != 0 && warp_col < block_channels) {
 #pragma unroll
     for (int rg = 0; rg < kWarpRowGroups; ++rg) {
+      if (rg >= valid_groups) break;
 #pragma unroll
       for (int cg = 0; cg < kWarpColGroups; ++cg) {
         float* lo = gate_s + (rg * 16 + g) * block_channels + warp_col +
@@ -1064,6 +1155,25 @@ __global__ void __launch_bounds__(kGroupedThreads, 2)
 #pragma unroll
   for (int rg = 0; rg < kWarpRowGroups; ++rg) {
     const int row = rg * 16 + g;
+    if (rg >= valid_groups) {
+      if constexpr (kGather) {
+        if (addressing.row_target != nullptr) continue;
+      }
+      __nv_bfloat16* out_lo =
+          output + static_cast<size_t>(m0 + row) * output_size;
+      __nv_bfloat16* out_hi = out_lo + static_cast<size_t>(8) * output_size;
+      const __nv_bfloat162 zero = __floats2bfloat162_rn(0.0f, 0.0f);
+#pragma unroll
+      for (int cg = 0; cg < kWarpColGroups; ++cg) {
+        const int column = (gate != 0 ? warp_col - block_channels : warp_col) +
+                           cg * 8 + 2 * t;
+        const int n = n0 + column;
+        if (n >= output_size) continue;
+        *reinterpret_cast<__nv_bfloat162*>(out_lo + n) = zero;
+        *reinterpret_cast<__nv_bfloat162*>(out_hi + n) = zero;
+      }
+      continue;
+    }
     // The scale of the row's activations and the row's place in the output:
     // with kGather its source's scale (that of a row of zeros, one, without
     // a source) and the place addressing.row_target gives it, none for a
@@ -1348,7 +1458,7 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GroupedGemm(
   if (!LiteRtNvidiaSubbyteGemmSupports(shape) ||
       (shape->weight_bits != 0 && shape->weight_bits != 4) ||
       weights == nullptr || weights->gate == nullptr ||
-      weights->gate_scales == nullptr ||
+      weights->gate_scales == nullptr || weights->tile_experts == nullptr ||
       (shape->gate != 0 &&
        (weights->up == nullptr || weights->up_scales == nullptr)) ||
       (weights->gather_rows != 0 && weights->row_source == nullptr) ||
@@ -1356,6 +1466,14 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GroupedGemm(
       scaled == nullptr || row_scale == nullptr || output == nullptr) {
     return cudaErrorInvalidValue;
   }
+  const int32_t grouped_tile_rows =
+      weights->grouped_tile_rows == 0 ? kBlockRows : weights->grouped_tile_rows;
+  if ((grouped_tile_rows != kGroupedRows && grouped_tile_rows != kBlockRows) ||
+      (weights->host_memory != 0 && grouped_tile_rows == kGroupedRows)) {
+    return cudaErrorInvalidValue;
+  }
+  const int32_t row_gating =
+      (PrefillRowGatingEnabled() && weights->row_source != nullptr) ? 1 : 0;
   const bool blockwise = shape->scale_block == 32;
   const WeightAddressing addressing = {
       weights->gate,           weights->up,
@@ -1365,7 +1483,8 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GroupedGemm(
       weights->tile_experts,   weights->gate_scale_max,
       weights->up_scale_max,   weights->max_channel_stride,
       weights->max_expert_stride, weights->compact_scales,
-      weights->row_source,     weights->row_target};
+      weights->row_source,     weights->row_target,
+      grouped_tile_rows,       row_gating};
   const bool gather = weights->gather_rows != 0;
   if (weights->host_memory != 0) {
     // Whole tiles through the dense GEMM's kernel: the same products in the
