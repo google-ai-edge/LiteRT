@@ -58,4 +58,15 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16SubbytePerChannelGemvRowsNormed(
     void* output, int bit_width, int rows, int input_size, int output_size,
     cudaStream_t stream);
 
+// Overrides LITERT_NVIDIA_SUBBYTE_GEMV_ADAPTIVE_TILES for tests: 0 forces
+// fixed 8-channel blocks, > 0 enables adaptive single-row block sizing, < 0
+// restores the environment variable (default on).
+extern "C" void LiteRtNvidiaSetSubbyteGemvAdaptiveTiles(int32_t enabled);
+
+// Overrides single-row OutputsPerBlock for tests and microbenchmarks: 1, 2,
+// 4, or 8 forces that block width when rows == 1; any other value restores
+// automatic selection.
+extern "C" void LiteRtNvidiaSetSubbyteGemvOutputsPerBlock(
+    int32_t outputs_per_block);
+
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_INT2_GEMV_H_

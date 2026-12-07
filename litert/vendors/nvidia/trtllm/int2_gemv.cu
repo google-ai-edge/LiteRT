@@ -44,7 +44,10 @@
 
 #include <cuda_bf16.h>
 
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 #include "litert/vendors/nvidia/trtllm/int2_gemv.h"
 
@@ -55,28 +58,68 @@ constexpr unsigned kFullWarpMask = 0xffffffffu;
 constexpr int kOutputsPerBlock = 8;
 constexpr int kLongInputThreshold = 4096;
 
-// One CTA computes eight output channels. Each thread loads a weight word
-// once and reuses it across the Rows activation rows, and loads an activation
-// word once and reuses it across all eight channels, following Edge-LLM's
-// small-M GEMV mapping. Accumulation and the block reduction stay FP32 for
-// BF16 accuracy. Rows is the batch of activation rows (1 for decode, the
-// draft tokens plus one for a verify step).
+std::atomic<int> subbyte_gemv_adaptive_tiles{-1};
+std::atomic<int> subbyte_gemv_forced_outputs_per_block{0};
+
+bool AdaptiveTilesEnabled() {
+  const int forced =
+      subbyte_gemv_adaptive_tiles.load(std::memory_order_relaxed);
+  if (forced >= 0) {
+    return forced != 0;
+  }
+  static const bool from_environment = [] {
+    const char* value =
+        std::getenv("LITERT_NVIDIA_SUBBYTE_GEMV_ADAPTIVE_TILES");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+  }();
+  return from_environment;
+}
+
+int SelectOutputsPerBlock(int rows, int output_size) {
+  if (rows != 1) {
+    return kOutputsPerBlock;
+  }
+  const int forced_outputs =
+      subbyte_gemv_forced_outputs_per_block.load(std::memory_order_relaxed);
+  if (forced_outputs == 1 || forced_outputs == 2 || forced_outputs == 4 ||
+      forced_outputs == 8) {
+    return forced_outputs;
+  }
+  if (!AdaptiveTilesEnabled()) {
+    return kOutputsPerBlock;
+  }
+  if (output_size <= 384) {
+    return 1;
+  }
+  if (output_size <= 2048) {
+    return 2;
+  }
+  return kOutputsPerBlock;
+}
+
+// One CTA computes OutputsPerBlock output channels (default 8, adaptive for
+// single-row decode). Each thread loads a weight word once and reuses it across
+// the Rows activation rows, and loads an activation word once and reuses it
+// across all OutputsPerBlock channels, following Edge-LLM's small-M GEMV
+// mapping. Accumulation and the block reduction stay FP32 for BF16 accuracy.
+// Rows is the batch of activation rows (1 for decode, the draft tokens plus one
+// for a verify step).
 // With kNormed the product includes an RMS norm of each activation row:
 // y = (x * rsqrt(mean(x^2) + norm_eps) * norm_scale * norm_multiplier) . w,
 // as the blockwise kernels' fused norm (int4_block_gemv.cuh): activation k
 // is multiplied by norm_scale[k] on the way in, the raw sum of squares is
 // reduced over the block, and the row's factor multiplies the sums.
-template <int BitWidth, int Rows, int BlockSize, bool kNormed>
+template <int BitWidth, int Rows, int BlockSize, bool kNormed,
+          int OutputsPerBlock = kOutputsPerBlock>
 __global__ void Bf16SubbytePerChannelGemvKernel(
     const __nv_bfloat16* __restrict__ activation,
     const uint8_t* __restrict__ packed_weights,
     const __nv_bfloat16* __restrict__ scales,
-    const float* __restrict__ norm_scale, float norm_eps,
-    float norm_multiplier, __nv_bfloat16* __restrict__ output, int input_size,
-    int output_size) {
+    const float* __restrict__ norm_scale, float norm_eps, float norm_multiplier,
+    __nv_bfloat16* __restrict__ output, int input_size, int output_size) {
   const int lane = threadIdx.x % kWarpSize;
   const int warp = threadIdx.x / kWarpSize;
-  const int first_output_channel = blockIdx.x * kOutputsPerBlock;
+  const int first_output_channel = blockIdx.x * OutputsPerBlock;
   if (first_output_channel >= output_size) {
     return;
   }
@@ -85,20 +128,24 @@ __global__ void Bf16SubbytePerChannelGemvKernel(
   constexpr uint32_t kMask = (1u << BitWidth) - 1;
   constexpr uint32_t kSignBit = 1u << (BitWidth - 1);
   const int packed_words_per_row = input_size / kWeightsPerWord;
-  float accumulators[Rows][kOutputsPerBlock] = {};
+  float accumulators[Rows][OutputsPerBlock] = {};
   float squares[Rows] = {};
 
   for (int packed_word = threadIdx.x; packed_word < packed_words_per_row;
        packed_word += blockDim.x) {
-    uint32_t weights[kOutputsPerBlock] = {};
+    uint32_t weights[OutputsPerBlock] = {};
 #pragma unroll
-    for (int row = 0; row < kOutputsPerBlock; ++row) {
+    for (int row = 0; row < OutputsPerBlock; ++row) {
       const int output_channel = first_output_channel + row;
       if (output_channel < output_size) {
         const auto* weight_words = reinterpret_cast<const uint32_t*>(
             packed_weights +
             static_cast<int64_t>(output_channel) * input_size * BitWidth / 8);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        weights[row] = __ldg(&weight_words[packed_word]);
+#else
         weights[row] = weight_words[packed_word];
+#endif
       }
     }
     const __nv_bfloat162* activation_pairs[Rows];
@@ -131,7 +178,7 @@ __global__ void Bf16SubbytePerChannelGemvKernel(
         }
       }
 #pragma unroll
-      for (int row = 0; row < kOutputsPerBlock; ++row) {
+      for (int row = 0; row < OutputsPerBlock; ++row) {
         const uint32_t bits0 = weights[row] & kMask;
         const float weight0 =
             static_cast<float>(static_cast<int>((bits0 ^ kSignBit) - kSignBit));
@@ -152,14 +199,14 @@ __global__ void Bf16SubbytePerChannelGemvKernel(
   }
 
   constexpr int kWarpsPerBlock = BlockSize / kWarpSize;
-  __shared__ float warp_sums[Rows][kOutputsPerBlock][kWarpsPerBlock];
+  __shared__ float warp_sums[Rows][OutputsPerBlock][kWarpsPerBlock];
   __shared__ float warp_squares[Rows][kWarpsPerBlock];
 #pragma unroll
   for (int offset = kWarpSize / 2; offset > 0; offset /= 2) {
 #pragma unroll
     for (int r = 0; r < Rows; ++r) {
 #pragma unroll
-      for (int row = 0; row < kOutputsPerBlock; ++row) {
+      for (int row = 0; row < OutputsPerBlock; ++row) {
         accumulators[r][row] +=
             __shfl_down_sync(kFullWarpMask, accumulators[r][row], offset);
       }
@@ -172,7 +219,7 @@ __global__ void Bf16SubbytePerChannelGemvKernel(
 #pragma unroll
     for (int r = 0; r < Rows; ++r) {
 #pragma unroll
-      for (int row = 0; row < kOutputsPerBlock; ++row) {
+      for (int row = 0; row < OutputsPerBlock; ++row) {
         warp_sums[r][row][warp] = accumulators[r][row];
       }
       if constexpr (kNormed) {
@@ -182,10 +229,14 @@ __global__ void Bf16SubbytePerChannelGemvKernel(
   }
   __syncthreads();
 
-  if (warp == 0 && lane < kOutputsPerBlock) {
+  if (warp == 0 && lane < OutputsPerBlock) {
     const int output_channel = first_output_channel + lane;
     if (output_channel < output_size) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+      const float scale = __bfloat162float(__ldg(scales + output_channel));
+#else
       const float scale = __bfloat162float(scales[output_channel]);
+#endif
 #pragma unroll
       for (int r = 0; r < Rows; ++r) {
         float accumulator = 0.0f;
@@ -220,14 +271,15 @@ struct Norm {
   float multiplier = 1.0f;
 };
 
-template <int BitWidth, int Rows, int BlockSize, bool kNormed>
+template <int BitWidth, int Rows, int BlockSize, bool kNormed,
+          int OutputsPerBlock = kOutputsPerBlock>
 cudaError_t Launch(const __nv_bfloat16* activation,
-                   const uint8_t* packed_weights,
-                   const __nv_bfloat16* scales, const Norm& norm,
-                   __nv_bfloat16* output, int input_size, int output_size,
-                   cudaStream_t stream) {
-  const int blocks = (output_size + kOutputsPerBlock - 1) / kOutputsPerBlock;
-  Bf16SubbytePerChannelGemvKernel<BitWidth, Rows, BlockSize, kNormed>
+                   const uint8_t* packed_weights, const __nv_bfloat16* scales,
+                   const Norm& norm, __nv_bfloat16* output, int input_size,
+                   int output_size, cudaStream_t stream) {
+  const int blocks = (output_size + OutputsPerBlock - 1) / OutputsPerBlock;
+  Bf16SubbytePerChannelGemvKernel<BitWidth, Rows, BlockSize, kNormed,
+                                  OutputsPerBlock>
       <<<blocks, BlockSize, 0, stream>>>(activation, packed_weights, scales,
                                          norm.scale, norm.eps, norm.multiplier,
                                          output, input_size, output_size);
@@ -241,19 +293,37 @@ cudaError_t LaunchRows(const __nv_bfloat16* activation,
                        __nv_bfloat16* output, int rows, int input_size,
                        int output_size, cudaStream_t stream) {
   switch (rows) {
-#define LITERT_NVIDIA_GEMV_ROWS_CASE(n)                                  \
-  case n:                                                                \
-    return Launch<BitWidth, n, BlockSize, kNormed>(                      \
-        activation, packed_weights, scales, norm, output, input_size,    \
+    case 1:
+      switch (SelectOutputsPerBlock(rows, output_size)) {
+        case 1:
+          return Launch<BitWidth, 1, BlockSize, kNormed, 1>(
+              activation, packed_weights, scales, norm, output, input_size,
+              output_size, stream);
+        case 2:
+          return Launch<BitWidth, 1, BlockSize, kNormed, 2>(
+              activation, packed_weights, scales, norm, output, input_size,
+              output_size, stream);
+        case 4:
+          return Launch<BitWidth, 1, BlockSize, kNormed, 4>(
+              activation, packed_weights, scales, norm, output, input_size,
+              output_size, stream);
+        default:
+          return Launch<BitWidth, 1, BlockSize, kNormed, kOutputsPerBlock>(
+              activation, packed_weights, scales, norm, output, input_size,
+              output_size, stream);
+      }
+#define LITERT_NVIDIA_GEMV_ROWS_CASE(n)                               \
+  case n:                                                             \
+    return Launch<BitWidth, n, BlockSize, kNormed>(                   \
+        activation, packed_weights, scales, norm, output, input_size, \
         output_size, stream);
-    LITERT_NVIDIA_GEMV_ROWS_CASE(1)
-    LITERT_NVIDIA_GEMV_ROWS_CASE(2)
-    LITERT_NVIDIA_GEMV_ROWS_CASE(3)
-    LITERT_NVIDIA_GEMV_ROWS_CASE(4)
-    LITERT_NVIDIA_GEMV_ROWS_CASE(5)
-    LITERT_NVIDIA_GEMV_ROWS_CASE(6)
-    LITERT_NVIDIA_GEMV_ROWS_CASE(7)
-    LITERT_NVIDIA_GEMV_ROWS_CASE(8)
+      LITERT_NVIDIA_GEMV_ROWS_CASE(2)
+      LITERT_NVIDIA_GEMV_ROWS_CASE(3)
+      LITERT_NVIDIA_GEMV_ROWS_CASE(4)
+      LITERT_NVIDIA_GEMV_ROWS_CASE(5)
+      LITERT_NVIDIA_GEMV_ROWS_CASE(6)
+      LITERT_NVIDIA_GEMV_ROWS_CASE(7)
+      LITERT_NVIDIA_GEMV_ROWS_CASE(8)
 #undef LITERT_NVIDIA_GEMV_ROWS_CASE
     default:
       return cudaErrorInvalidValue;
@@ -309,16 +379,16 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16SubbytePerChannelGemvRows(
     switch (bit_width) {
       case 2:
         return LaunchRows<2, 256, false>(typed_activation, packed_weights,
-                                         typed_scales, norm, typed_output,
-                                         rows, input_size, output_size, stream);
+                                         typed_scales, norm, typed_output, rows,
+                                         input_size, output_size, stream);
       case 4:
         return LaunchRows<4, 256, false>(typed_activation, packed_weights,
-                                         typed_scales, norm, typed_output,
-                                         rows, input_size, output_size, stream);
+                                         typed_scales, norm, typed_output, rows,
+                                         input_size, output_size, stream);
       default:
         return LaunchRows<8, 256, false>(typed_activation, packed_weights,
-                                         typed_scales, norm, typed_output,
-                                         rows, input_size, output_size, stream);
+                                         typed_scales, norm, typed_output, rows,
+                                         input_size, output_size, stream);
     }
   }
   switch (bit_width) {
@@ -366,4 +436,14 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16SubbytePerChannelGemvRowsNormed(
   return LaunchRows<4, 128, true>(typed_activation, packed_weights,
                                   typed_scales, norm, typed_output, rows,
                                   input_size, output_size, stream);
+}
+
+extern "C" void LiteRtNvidiaSetSubbyteGemvAdaptiveTiles(int32_t enabled) {
+  subbyte_gemv_adaptive_tiles.store(enabled, std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaSetSubbyteGemvOutputsPerBlock(
+    int32_t outputs_per_block) {
+  subbyte_gemv_forced_outputs_per_block.store(outputs_per_block,
+                                              std::memory_order_relaxed);
 }
