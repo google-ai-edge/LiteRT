@@ -462,6 +462,7 @@ objc_library(
 #         "@com_google_absl//absl/status:status_matchers",
 #         "@com_google_absl//absl/synchronization",
 #         "@ml_drift//ml_drift/common:gpu_info",
+#         "@ml_drift//ml_drift/syrtis:command_buffer",
 #         "@ml_drift//ml_drift/syrtis:environment",
 #         "@ml_drift//ml_drift/syrtis:vulkan_wrapper",
 #         "@arm_vulkan_ml_dep_vulkan_headers//:vulkan_headers",
