@@ -88,7 +88,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 36;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 37;
 
 enum class PartitionPolicy {
   kDefault,
@@ -645,6 +645,9 @@ std::string BuildCompilerSdkVersion() {
   // NVIDIA configuration.
   constexpr const char* kCompileEnvironmentVariables[] = {
       "CUDA_VISIBLE_DEVICES",
+      // How the mixture-of-experts plugins of an engine take prefill's rows,
+      // and with it the workspace they ask for (moe_plugin.h).
+      "LITERT_NVIDIA_MOE_PREFILL_UNIQUE_ROWS",
       "LITERT_NVIDIA_TENSORRT_ALLOW_TF32",
       "LITERT_NVIDIA_TENSORRT_AOT_CACHE_DIR",
       "LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH",

@@ -83,6 +83,12 @@ struct MoeExpertSource {
 // (LiteRtNvidiaLaunchMoeLayerBlockSlotRows), the router and the dense
 // feed-forward read once for all of them. The field is serialized only when
 // set.
+// Many rows (prefill) reach the experts each scaled once and gathered by the
+// experts' GEMM; LITERT_NVIDIA_MOE_PREFILL_UNIQUE_ROWS=0 in the environment
+// of the process that creates the plugin for an engine build has them scaled
+// and written once per routed expert ahead of the GEMM instead, with the same
+// output. The plugin serializes which, and the workspace it asks for is that
+// way's.
 nvinfer1::IPluginV3* CreateMoePlugin(
     int32_t experts, int32_t top_k, int32_t model_dim, int32_t hidden_dim,
     int32_t gate, const MoeExpertSource& source, bool routed = false,

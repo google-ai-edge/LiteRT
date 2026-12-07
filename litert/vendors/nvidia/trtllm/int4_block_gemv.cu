@@ -1324,11 +1324,15 @@ __global__ void __launch_bounds__(kMaxExperts)
 //                     expert's rows, which the GEMMs skip)
 //   row_self[r]       r for a row in use, -2 otherwise (the hidden pre-pass)
 //   pair_row[pair]    the padded row of a routed pair
+// With `compact` the GEMMs' outputs are held by pair, not by padded row:
+//   row_self[r]       the pair of padded row r, -1 for a zero row, -2 unused
+//   pair_row[pair]    pair (where the epilogue finds the pair's output)
 __global__ void MoeTileFillKernel(const int32_t* __restrict__ counts,
                                   const int32_t* __restrict__ offsets,
                                   const int32_t* __restrict__ grouped,
                                   const int32_t* __restrict__ tile_offsets,
                                   int experts, int top_k, int max_tiles,
+                                  int compact,
                                   int32_t* __restrict__ tile_experts,
                                   int32_t* __restrict__ row_source,
                                   int32_t* __restrict__ row_self,
@@ -1357,13 +1361,13 @@ __global__ void MoeTileFillKernel(const int32_t* __restrict__ counts,
     if (i < count) {
       const int pair = grouped[offsets[e] + i];
       row_source[row] = pair / top_k;
-      pair_row[pair] = row;
-      row_self[row] = row;
+      pair_row[pair] = compact != 0 ? pair : row;
+      row_self[row] = compact != 0 ? pair : row;
     } else if (i / kLiteRtNvidiaGroupedGemmBlockRows *
                    kLiteRtNvidiaGroupedGemmBlockRows <
                count) {
       row_source[row] = -1;
-      row_self[row] = row;
+      row_self[row] = compact != 0 ? -1 : row;
     } else {
       row_source[row] = -2;
       row_self[row] = -2;
@@ -1419,6 +1423,9 @@ struct MoeWorkspace {
   size_t partial = 0;  // f32 [rows * top_k, model_dim]
   // Prefill: the routing tables, then the GEMM buffers over the padded rows
   // P = MaxPaddedRows. The down GEMM's output reuses the scaled activations.
+  // With the shape's unique_rows the buffers hold no padded rows: the scaled
+  // activations are the tokens' (in whole tiles of 128), the GEMMs' outputs
+  // and the scaled hidden rows the routed pairs'.
   size_t counts = 0;        // i32 [experts]
   size_t offsets = 0;       // i32 [experts + 1]
   size_t cursors = 0;       // i32 [experts]
@@ -1432,6 +1439,9 @@ struct MoeWorkspace {
   size_t scaled_x = 0;      // f16 [P, model_dim]; later bf16 down [P, model_dim]
   size_t gemm_hidden = 0;   // bf16 [P, hidden_dim]
   size_t scaled_hidden = 0; // f16 [P, hidden_dim]
+  // unique_rows:           // f32 [pairs]; f16 [tokens in tiles, model_dim],
+  //                        // later bf16 down [pairs, model_dim]; bf16 [pairs,
+  //                        // hidden_dim]; f16 [pairs in tiles, hidden_dim]
   // A layer block's dense feed-forward (dense_hidden > 0).
   size_t dense_hidden = 0;  // bf16 [rows, dense_hidden]
   size_t dense_out = 0;     // bf16 [rows, model_dim]
@@ -1499,6 +1509,21 @@ MoeWorkspace LayoutWorkspace(const LiteRtNvidiaMoeShape& shape,
   w.row_source = take(padded * sizeof(int32_t));
   w.row_self = take(padded * sizeof(int32_t));
   w.pair_row = take(pairs * sizeof(int32_t));
+  if (shape.unique_rows != 0) {
+    // The pre-pass lays rows out in whole tiles of kGemmTile.
+    const auto in_tiles = [](size_t rows) {
+      return (rows + kGemmTile - 1) / kGemmTile * kGemmTile;
+    };
+    w.row_scale = take(pairs * sizeof(float));
+    w.scaled_x =
+        take(std::max(in_tiles(static_cast<size_t>(shape.rows)), pairs) *
+             shape.model_dim * sizeof(uint16_t));
+    w.gemm_hidden = take(pairs * shape.hidden_dim * sizeof(uint16_t));
+    w.scaled_hidden =
+        take(in_tiles(pairs) * shape.hidden_dim * sizeof(uint16_t));
+    take_dense();
+    return w;
+  }
   w.row_scale = take(padded * sizeof(float));
   w.scaled_x = take(padded * shape.model_dim * sizeof(uint16_t));
   w.gemm_hidden = take(padded * shape.hidden_dim * sizeof(uint16_t));
@@ -1652,16 +1677,34 @@ cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
       top_indices, pairs, shape.experts, cursors, grouped);
   MoeTileScanKernel<<<1, kMaxExperts, 0, stream>>>(counts, shape.experts,
                                                    tile_offsets);
+  // With shape.unique_rows nothing is held by padded row but the routing
+  // tables: each token's row is normed and scaled once and the gate and up
+  // GEMM gathers it for each expert the token routes to; that GEMM's output,
+  // the scaled hidden rows and the down GEMM's output are the routed pairs'
+  // (the GEMMs gather their rows and store only the rows of pairs,
+  // LiteRtNvidiaGroupedGemmWeights::gather_rows and row_target), where the
+  // epilogue reads them in order. Otherwise the rows are gathered ahead of
+  // the GEMMs: each token's normed and scaled once per routed expert and
+  // written, with the zero rows that pad the experts' blocks, where the GEMM
+  // reads them back, and every buffer holds the padded rows. The same bytes
+  // reach the same products either way, so the output is the same bit for
+  // bit.
+  const bool unique_rows = shape.unique_rows != 0;
   MoeTileFillKernel<<<shape.experts + 1, kGemmTile, 0, stream>>>(
       counts, offsets, grouped, tile_offsets, shape.experts, shape.top_k,
-      max_tiles, tile_experts, row_source, row_self, pair_row);
+      max_tiles, unique_rows ? 1 : 0, tile_experts, row_source, row_self,
+      pair_row);
   status = cudaPeekAtLastError();
   if (status != cudaSuccess) return status;
   // Gate and up as one gated GEMM over the gathered, scaled (and normed)
   // rows.
-  status = LiteRtNvidiaLaunchGemmScaleRowsNormed(
-      activation, row_source, padded, shape.model_dim, norm_scale, norm_eps,
-      1.0f, row_scale, scaled_x, stream);
+  status = unique_rows
+               ? LiteRtNvidiaLaunchGemmScaleSourceRowsNormed(
+                     activation, shape.rows, shape.model_dim, norm_scale,
+                     norm_eps, 1.0f, row_scale, scaled_x, stream)
+               : LiteRtNvidiaLaunchGemmScaleRowsNormed(
+                     activation, row_source, padded, shape.model_dim,
+                     norm_scale, norm_eps, 1.0f, row_scale, scaled_x, stream);
   if (status != cudaSuccess) return status;
   // The rows from a channel of an expert to its next channel, and from an
   // expert to the next: the model's order interleaves the experts.
@@ -1688,16 +1731,25 @@ cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
       gate_expert_rows,
       arena.compact_scales,
       row_source,
-      arena.host_memory};
+      arena.host_memory,
+      unique_rows ? 1 : 0,
+      unique_rows ? row_self : nullptr};
   const LiteRtNvidiaGemmShape gate_shape = {padded, shape.model_dim,
                                             shape.hidden_dim, shape.gate, 32};
   status = LiteRtNvidiaLaunchBf16Int4GroupedGemm(
       &gate_shape, &gate_up, scaled_x, row_scale, gemm_hidden, stream);
   if (status != cudaSuccess) return status;
-  // The down projection over the hidden rows (zero rows stay zero).
-  status = LiteRtNvidiaLaunchGemmScaleRows(gemm_hidden, row_self, padded,
-                                           shape.hidden_dim, row_scale,
-                                           scaled_hidden, stream);
+  // The down projection over the hidden rows (zero rows stay zero): the
+  // pairs' rows, each scaled where the GEMM gathers it by its pair (a pair
+  // without an expert has no hidden row: what its place holds is scaled and
+  // never gathered), or the padded rows.
+  status = unique_rows
+               ? LiteRtNvidiaLaunchGemmScaleSourceRowsNormed(
+                     gemm_hidden, pairs, shape.hidden_dim, nullptr, 0.0f, 1.0f,
+                     row_scale, scaled_hidden, stream)
+               : LiteRtNvidiaLaunchGemmScaleRows(gemm_hidden, row_self, padded,
+                                                 shape.hidden_dim, row_scale,
+                                                 scaled_hidden, stream);
   if (status != cudaSuccess) return status;
   const uint64_t hidden_row_bytes = static_cast<uint64_t>(shape.hidden_dim) / 2;
   const uint64_t hidden_scales = static_cast<uint64_t>(shape.hidden_dim) / kBlock;
@@ -1716,8 +1768,10 @@ cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
       channel_rows,
       down_expert_rows,
       arena.compact_scales,
-      row_source,
-      arena.host_memory};
+      unique_rows ? row_self : row_source,
+      arena.host_memory,
+      unique_rows ? 1 : 0,
+      unique_rows ? row_self : nullptr};
   const LiteRtNvidiaGemmShape down_shape = {
       padded, shape.hidden_dim, shape.model_dim, kLiteRtNvidiaGemmGateNone, 32};
   status = LiteRtNvidiaLaunchBf16Int4GroupedGemm(

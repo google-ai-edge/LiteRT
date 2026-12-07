@@ -99,7 +99,12 @@ constexpr char kDenseHiddenField[] = "dense_hidden";
 constexpr char kBlockField[] = "block";
 constexpr char kDenseGateField[] = "dense_gate";
 constexpr char kResidualMultiplierField[] = "residual_multiplier";
-constexpr int kFields = 19;
+// How prefill's tokens reach the experts' GEMM (LiteRtNvidiaMoeShape's
+// unique_rows), fixed when the engine is built: its workspace is sized for
+// it. An engine serialized without the field has the rows gathered ahead of
+// the GEMM, as every engine did before the field.
+constexpr char kUniqueRowsField[] = "unique_rows";
+constexpr int kFields = 20;
 // After the fields of every plugin, and serialized only when set, so that
 // the plugins without it serialize as they did.
 constexpr char kSlotRowsField[] = "slot_rows";
@@ -911,6 +916,28 @@ bool GroupRows() {
   return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
 }
 
+// How the plugins of an engine being built have prefill's tokens reach the
+// experts' GEMM (LiteRtNvidiaMoeShape::unique_rows): each token's row scaled
+// once and gathered by the GEMM, where it used to be scaled and written once
+// per expert the token routes to, with the rows that pad the experts' blocks,
+// and read back by the GEMM: the same output bit for bit.
+// LITERT_NVIDIA_MOE_PREFILL_UNIQUE_ROWS=0 builds the engine the old way. Read
+// when a plugin is created for a build; a deserialized engine keeps what it
+// was built with (kUniqueRowsField).
+bool PrefillUniqueRows() {
+  const char* value = std::getenv("LITERT_NVIDIA_MOE_PREFILL_UNIQUE_ROWS");
+  return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
+}
+
+// CreateMoePlugin with the plugin's way for prefill's rows given.
+nvinfer1::IPluginV3* NewMoePlugin(int32_t experts, int32_t top_k,
+                                  int32_t model_dim, int32_t hidden_dim,
+                                  int32_t gate, const MoeExpertSource& source,
+                                  bool routed, float norm_eps,
+                                  float router_multiplier, bool block,
+                                  int32_t dense_gate, float residual_multiplier,
+                                  bool slot_rows, bool unique_rows) noexcept;
+
 // Loads the arenas of `loads`, several at a time, and returns the number of
 // threads that loaded them.
 int LoadArenas(std::vector<ArenaLoad>& loads) {
@@ -1149,7 +1176,7 @@ class MoePlugin final : public nvinfer1::IPluginV3,
             int32_t hidden_dim, int32_t gate, MoeExpertSource source,
             int32_t routed, float norm_eps, float router_multiplier,
             int32_t block, int32_t dense_gate, float residual_multiplier,
-            int32_t slot_rows) noexcept
+            int32_t slot_rows, int32_t unique_rows) noexcept
       : experts_(experts),
         top_k_(top_k),
         model_dim_(model_dim),
@@ -1163,6 +1190,7 @@ class MoePlugin final : public nvinfer1::IPluginV3,
         dense_gate_(dense_gate),
         residual_multiplier_(residual_multiplier),
         slot_rows_(slot_rows),
+        unique_rows_(unique_rows),
         model_size_(static_cast<int64_t>(source_.model_size)) {
     for (int i = 0; i < kPieces; ++i) {
       offsets_[i] = static_cast<int64_t>(source_.offsets[i]);
@@ -1198,6 +1226,7 @@ class MoePlugin final : public nvinfer1::IPluginV3,
         {kDenseGateField, &dense_gate_, nvinfer1::PluginFieldType::kINT32, 1},
         {kResidualMultiplierField, &residual_multiplier_,
          nvinfer1::PluginFieldType::kFLOAT32, 1},
+        {kUniqueRowsField, &unique_rows_, nvinfer1::PluginFieldType::kINT32, 1},
         {kSlotRowsField, &slot_rows_, nvinfer1::PluginFieldType::kINT32, 1},
     }};
     field_collection_ = {kFields + (slot_rows_ != 0 ? 1 : 0), fields_.data()};
@@ -1220,7 +1249,7 @@ class MoePlugin final : public nvinfer1::IPluginV3,
     auto* copy = new (std::nothrow)
         MoePlugin(experts_, top_k_, model_dim_, hidden_dim_, gate_, source_,
                   routed_, norm_eps_, router_multiplier_, block_, dense_gate_,
-                  residual_multiplier_, slot_rows_);
+                  residual_multiplier_, slot_rows_, unique_rows_);
     if (copy != nullptr) {
       copy->arena_ = arena_;
     }
@@ -1454,7 +1483,8 @@ class MoePlugin final : public nvinfer1::IPluginV3,
             experts_,
             model_dim_,
             hidden_dim_,
-            gate_};
+            gate_,
+            unique_rows_};
   }
 
   int32_t experts_;
@@ -1470,6 +1500,7 @@ class MoePlugin final : public nvinfer1::IPluginV3,
   int32_t dense_gate_;
   float residual_multiplier_;
   int32_t slot_rows_;
+  int32_t unique_rows_;
   cudaStream_t side_stream_ = nullptr;
   cudaEvent_t fork_ = nullptr;
   cudaEvent_t join_ = nullptr;
@@ -1509,6 +1540,7 @@ class MoePluginCreator final : public nvinfer1::IPluginCreatorV3One {
             {kDenseGateField, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
             {kResidualMultiplierField, nullptr,
              nvinfer1::PluginFieldType::kFLOAT32, 1},
+            {kUniqueRowsField, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
             {kSlotRowsField, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
         }},
         field_collection_{static_cast<int32_t>(fields_.size()),
@@ -1533,6 +1565,7 @@ class MoePluginCreator final : public nvinfer1::IPluginCreatorV3One {
     int32_t dense_gate = 0;
     float residual_multiplier = 1.0f;
     int32_t slot_rows = 0;
+    int32_t unique_rows = 0;
     MoeExpertSource source;
     for (int32_t i = 0; i < fields->nbFields; ++i) {
       const auto& field = fields->fields[i];
@@ -1607,12 +1640,14 @@ class MoePluginCreator final : public nvinfer1::IPluginCreatorV3One {
         dense_gate = value;
       } else if (std::strcmp(field.name, kSlotRowsField) == 0) {
         slot_rows = value;
+      } else if (std::strcmp(field.name, kUniqueRowsField) == 0) {
+        unique_rows = value;
       }
     }
-    nvinfer1::IPluginV3* plugin =
-        CreateMoePlugin(experts, top_k, model_dim, hidden_dim, gate, source,
-                        routed != 0, norm_eps, router_multiplier, block != 0,
-                        dense_gate, residual_multiplier, slot_rows != 0);
+    nvinfer1::IPluginV3* plugin = NewMoePlugin(
+        experts, top_k, model_dim, hidden_dim, gate, source, routed != 0,
+        norm_eps, router_multiplier, block != 0, dense_gate,
+        residual_multiplier, slot_rows != 0, unique_rows != 0);
     if (plugin != nullptr && phase == nvinfer1::TensorRTPhase::kRUNTIME &&
         MoeArenaLoadingEnabled()) {
       // An engine being deserialized: its layers' arenas are wanted together
@@ -1645,8 +1680,22 @@ nvinfer1::IPluginV3* CreateMoePlugin(
     int32_t gate, const MoeExpertSource& source, bool routed, float norm_eps,
     float router_multiplier, bool block, int32_t dense_gate,
     float residual_multiplier, bool slot_rows) noexcept {
-  const LiteRtNvidiaMoeShape shape = {1,         top_k,      experts,
-                                      model_dim, hidden_dim, gate};
+  return NewMoePlugin(experts, top_k, model_dim, hidden_dim, gate, source,
+                      routed, norm_eps, router_multiplier, block, dense_gate,
+                      residual_multiplier, slot_rows, PrefillUniqueRows());
+}
+
+namespace {
+
+nvinfer1::IPluginV3* NewMoePlugin(int32_t experts, int32_t top_k,
+                                  int32_t model_dim, int32_t hidden_dim,
+                                  int32_t gate, const MoeExpertSource& source,
+                                  bool routed, float norm_eps,
+                                  float router_multiplier, bool block,
+                                  int32_t dense_gate, float residual_multiplier,
+                                  bool slot_rows, bool unique_rows) noexcept {
+  const LiteRtNvidiaMoeShape shape = {
+      1, top_k, experts, model_dim, hidden_dim, gate, unique_rows ? 1 : 0};
   if (!LiteRtNvidiaMoeSupports(&shape) || source.model_path.empty() ||
       source.model_size == 0 ||
       (source.scale_type != 0 && source.scale_type != 1) ||
@@ -1674,11 +1723,13 @@ nvinfer1::IPluginV3* CreateMoePlugin(
       return nullptr;
     }
   }
-  return new (std::nothrow)
-      MoePlugin(experts, top_k, model_dim, hidden_dim, gate, source,
-                routed ? 1 : 0, norm_eps, router_multiplier, block ? 1 : 0,
-                dense_gate, residual_multiplier, slot_rows ? 1 : 0);
+  return new (std::nothrow) MoePlugin(
+      experts, top_k, model_dim, hidden_dim, gate, source, routed ? 1 : 0,
+      norm_eps, router_multiplier, block ? 1 : 0, dense_gate,
+      residual_multiplier, slot_rows ? 1 : 0, unique_rows ? 1 : 0);
 }
+
+}  // namespace
 
 nvinfer1::IPluginV3* MoeSlotRowsPlugin(nvinfer1::IPluginV3& plugin) noexcept {
   auto* core = static_cast<nvinfer1::IPluginV3OneCore*>(

@@ -15,6 +15,7 @@
 #include "litert/vendors/nvidia/compiler/moe_plugin.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -451,6 +452,7 @@ class MoePluginTest : public testing::TestWithParam<const char*> {
     setenv("LITERT_NVIDIA_MOE_PLACEMENT", "", 1);
     setenv("LITERT_NVIDIA_MOE_LOAD_THREADS", "", 1);
     setenv("LITERT_NVIDIA_MOE_EXPERT_MAJOR", GetParam(), 1);
+    unsetenv("LITERT_NVIDIA_MOE_PREFILL_UNIQUE_ROWS");
   }
   void TearDown() override {
     for (const std::string& path : paths_) std::remove(path.c_str());
@@ -728,6 +730,172 @@ TEST_P(MoePluginTest, SlotRowsMatchEachRowAlone) {
                        cudaMemcpyDeviceToHost),
             cudaSuccess);
   EXPECT_NE(y, expected);
+}
+
+// How prefill's rows reach the experts' GEMM is the build's choice
+// (LITERT_NVIDIA_MOE_PREFILL_UNIQUE_ROWS when the plugin is created), which
+// the plugin serializes and an engine keeps whatever the environment says
+// when it is deserialized; an engine serialized before the field existed has
+// the rows gathered ahead of the GEMM, with that way's (larger) workspace. A
+// prefill chunk through the plugins' enqueue gives the same bits each way,
+// each plugin in a workspace of the size it asks for.
+TEST_P(MoePluginTest, PrefillRowsFollowTheBuildsSwitchAndOldEnginesKeepTheirs) {
+  constexpr int kExperts = 64, kDim = 704, kHidden = 128, kDense = 128;
+  constexpr int kRows = 256;
+  constexpr char kSwitch[] = "LITERT_NVIDIA_MOE_PREFILL_UNIQUE_ROWS";
+  const std::vector<Layer> layers = WriteModel(
+      Path("unique_rows"), {kExperts, kDim, kHidden, kDense, 1}, 1, 23,
+      /*odd_rows=*/false);
+  ASSERT_EQ(layers.size(), 1u);
+  const auto runtime_of = [](nvinfer1::IPluginV3* p) {
+    return static_cast<nvinfer1::IPluginV3OneRuntime*>(
+        p->getCapabilityInterface(nvinfer1::PluginCapabilityType::kRUNTIME));
+  };
+  // The field's value among the fields a plugin serializes, -1 without it.
+  const auto unique_rows_of = [&](nvinfer1::IPluginV3* p) {
+    const auto* fields = runtime_of(p)->getFieldsToSerialize();
+    for (int32_t i = 0; i < fields->nbFields; ++i) {
+      if (std::strcmp(fields->fields[i].name, "unique_rows") == 0) {
+        return *static_cast<const int32_t*>(fields->fields[i].data);
+      }
+    }
+    return -1;
+  };
+  const auto workspace_of = [&](nvinfer1::IPluginV3* p) {
+    auto* build = static_cast<nvinfer1::IPluginV3OneBuild*>(
+        p->getCapabilityInterface(nvinfer1::PluginCapabilityType::kBUILD));
+    nvinfer1::DynamicPluginTensorDesc inputs[8] = {};
+    inputs[0].desc.dims = nvinfer1::Dims3{kRows, 1, kDim};
+    inputs[0].desc.type = nvinfer1::DataType::kBF16;
+    inputs[0].min = inputs[0].opt = inputs[0].max = inputs[0].desc.dims;
+    nvinfer1::DynamicPluginTensorDesc output = inputs[0];
+    return build->getWorkspaceSize(inputs, 8, &output, 1);
+  };
+  auto* creator = static_cast<nvinfer1::IPluginCreatorV3One*>(
+      getPluginRegistry()->getCreator("LiteRtNvidiaMoe", "1", ""));
+  ASSERT_NE(creator, nullptr);
+
+  ASSERT_EQ(unsetenv(kSwitch), 0);
+  const auto unique = MakePlugin(layers[0]);
+  ASSERT_EQ(setenv(kSwitch, "0", 1), 0);
+  const auto ahead = MakePlugin(layers[0]);
+  ASSERT_NE(unique, nullptr);
+  ASSERT_NE(ahead, nullptr);
+  EXPECT_EQ(unique_rows_of(unique.get()), 1);
+  EXPECT_EQ(unique_rows_of(ahead.get()), 0);
+  // Deserialized under the other value of the switch: the build's choice.
+  const std::unique_ptr<nvinfer1::IPluginV3> unique_restored(
+      creator->createPlugin("moe",
+                            runtime_of(unique.get())->getFieldsToSerialize(),
+                            nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_EQ(unsetenv(kSwitch), 0);
+  const std::unique_ptr<nvinfer1::IPluginV3> ahead_restored(
+      creator->createPlugin("moe",
+                            runtime_of(ahead.get())->getFieldsToSerialize(),
+                            nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_NE(unique_restored, nullptr);
+  ASSERT_NE(ahead_restored, nullptr);
+  EXPECT_EQ(unique_rows_of(unique_restored.get()), 1);
+  EXPECT_EQ(unique_rows_of(ahead_restored.get()), 0);
+  // The fields of an engine from before the field: every other one.
+  const auto* fields = runtime_of(unique.get())->getFieldsToSerialize();
+  std::vector<nvinfer1::PluginField> before;
+  for (int32_t i = 0; i < fields->nbFields; ++i) {
+    if (std::strcmp(fields->fields[i].name, "unique_rows") != 0) {
+      before.push_back(fields->fields[i]);
+    }
+  }
+  ASSERT_EQ(before.size(), static_cast<size_t>(fields->nbFields - 1));
+  const nvinfer1::PluginFieldCollection before_fields = {
+      static_cast<int32_t>(before.size()), before.data()};
+  const std::unique_ptr<nvinfer1::IPluginV3> old_engine(creator->createPlugin(
+      "moe", &before_fields, nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_NE(old_engine, nullptr);
+  EXPECT_EQ(unique_rows_of(old_engine.get()), 0);
+  const size_t ahead_workspace = workspace_of(ahead_restored.get());
+  EXPECT_GT(ahead_workspace, 0u);
+  EXPECT_EQ(workspace_of(old_engine.get()), ahead_workspace);
+  EXPECT_EQ(workspace_of(ahead.get()), ahead_workspace);
+  EXPECT_EQ(workspace_of(unique.get()), workspace_of(unique_restored.get()));
+  // Each token's row scaled once: no padded rows in the workspace.
+  EXPECT_LT(workspace_of(unique.get()), ahead_workspace);
+
+  std::vector<uint16_t> x(kRows * kDim);
+  for (int r = 0; r < kRows; ++r) {
+    for (int i = 0; i < kDim; ++i) {
+      const float value =
+          static_cast<float>((i * 31 + r * 17) % 103 - 51) / 37.0f;
+      uint32_t bits;
+      std::memcpy(&bits, &value, 4);
+      x[r * kDim + i] = static_cast<uint16_t>(bits >> 16);
+    }
+  }
+  std::vector<float> expert_scale(kExperts), norm(kDim);
+  for (int e = 0; e < kExperts; ++e) expert_scale[e] = 0.98f + 0.0003f * e;
+  for (int i = 0; i < kDim; ++i) norm[i] = 0.8f + 0.0005f * (i % 61);
+  const size_t bytes = static_cast<size_t>(kRows) * kDim * sizeof(uint16_t);
+  const DeviceBytes d_x = ToDevice(x.data(), bytes);
+  const DeviceBytes d_scale = ToDevice(expert_scale.data(), kExperts * 4);
+  const DeviceBytes d_norm = ToDevice(norm.data(), kDim * 4);
+  const DeviceBytes d_y = ToDevice(nullptr, bytes);
+  ASSERT_TRUE(d_x && d_scale && d_norm && d_y);
+  // The chunk through an attached plugin, its output's bits. The workspace is
+  // the plugin's own size, with bytes after it that the launch must leave.
+  constexpr size_t kGuard = 4096;
+  const auto run = [&](nvinfer1::IPluginV3* p, std::vector<uint16_t>* y) {
+    const auto attached = Attach(p);
+    ASSERT_NE(attached, nullptr);
+    const size_t workspace_bytes = workspace_of(p);
+    ASSERT_GT(workspace_bytes, 0u);
+    const DeviceBytes d_workspace = ToDevice(nullptr, workspace_bytes + kGuard);
+    ASSERT_TRUE(d_workspace);
+    ASSERT_EQ(
+        cudaMemset(static_cast<char*>(d_workspace.get()) + workspace_bytes,
+                   0xa5, kGuard),
+        cudaSuccess);
+    nvinfer1::PluginTensorDesc descs[8] = {};
+    descs[0].dims = nvinfer1::Dims3{kRows, 1, kDim};
+    descs[0].type = nvinfer1::DataType::kBF16;
+    nvinfer1::PluginTensorDesc out_desc = descs[0];
+    const void* inputs[8] = {d_x.get(),    d_scale.get(), d_norm.get(),
+                             d_norm.get(), d_norm.get(),  d_norm.get(),
+                             d_norm.get(), d_norm.get()};
+    void* outputs[1] = {d_y.get()};
+    ASSERT_EQ(cudaMemset(d_y.get(), 0xff, bytes), cudaSuccess);
+    ASSERT_EQ(runtime_of(attached.get())
+                  ->enqueue(descs, &out_desc, inputs, outputs,
+                            d_workspace.get(), nullptr),
+              0);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    y->resize(x.size());
+    ASSERT_EQ(cudaMemcpy(y->data(), d_y.get(), bytes, cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    std::vector<uint8_t> guard(kGuard);
+    ASSERT_EQ(cudaMemcpy(
+                  guard.data(),
+                  static_cast<const char*>(d_workspace.get()) + workspace_bytes,
+                  kGuard, cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_EQ(std::count(guard.begin(), guard.end(), 0xa5),
+              static_cast<std::ptrdiff_t>(kGuard))
+        << "the launch wrote past its workspace";
+  };
+  std::vector<uint16_t> y_unique, y_ahead, y_old;
+  run(unique_restored.get(), &y_unique);
+  if (::testing::Test::HasFatalFailure()) return;
+  run(ahead_restored.get(), &y_ahead);
+  if (::testing::Test::HasFatalFailure()) return;
+  run(old_engine.get(), &y_old);
+  if (::testing::Test::HasFatalFailure()) return;
+  EXPECT_EQ(y_unique, y_ahead);
+  EXPECT_EQ(y_old, y_ahead);
+  int finite = 0, changed = 0;
+  for (size_t i = 0; i < y_ahead.size(); ++i) {
+    finite += (y_ahead[i] & 0x7f80) != 0x7f80;
+    changed += y_ahead[i] != x[i];
+  }
+  EXPECT_EQ(finite, kRows * kDim);
+  EXPECT_GT(changed, kRows * kDim / 2);
 }
 
 }  // namespace

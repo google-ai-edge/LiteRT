@@ -255,6 +255,9 @@ struct WeightAddressing {
   uint64_t max_expert_stride;
   int32_t compact_scales;
   const int32_t* row_source;
+  // The output row of each row of a GEMM that gathers its rows (kGather), or
+  // null (LiteRtNvidiaGroupedGemmWeights::row_target).
+  const int32_t* row_target;
 };
 
 // The dense GEMM. Its grid is (rows / kBlockRows, column tiles): the blocks
@@ -280,7 +283,12 @@ struct WeightAddressing {
 // kBlockwise: `scales` are FP16 per block of 32 input dims ([channels,
 // input_size / 32]) and multiply the weights as they are converted; otherwise
 // they are BF16 per channel and multiply the sums.
-template <bool kBlockwise, bool kGrouped>
+// kGather (kGrouped only): the tile's rows are gathered from source rows and
+// their outputs go where addressing.row_target says, as in the grouped
+// GEMM's own kernel (Int4GroupedGemmKernel); a row without a source is a row
+// of zeros, where the rows of a tile past its expert's were multiplied as
+// they happened to be.
+template <bool kBlockwise, bool kGrouped, bool kGather = false>
 __global__ void __launch_bounds__(kThreads, 1)
     Int4GemmKernel(const __half* __restrict__ activation,
                    const WeightAddressing addressing,
@@ -371,15 +379,50 @@ __global__ void __launch_bounds__(kThreads, 1)
     }
   };
 
+  // kGather: where the thread's vectors of its rows' sources start, null for
+  // a row without a source, whose vectors are zeros in both buffers from
+  // here on (no copy ever lands there).
+  const __half* source_rows[kThreadRows];
+  if constexpr (kGather) {
+#pragma unroll
+    for (int j = 0; j < kThreadRows; ++j) {
+      const int source =
+          addressing.row_source[m0 + a_row + j * kThreadRowStep];
+      source_rows[j] = nullptr;
+      if (source >= 0) {
+        source_rows[j] =
+            activation +
+            static_cast<size_t>(source / kBlockRows) * kBlockRows * input_size +
+            (source % kBlockRows) * kChunk + a_vector * 8;
+        continue;
+      }
+#pragma unroll
+      for (int buffer = 0; buffer < 2; ++buffer) {
+        *reinterpret_cast<uint4*>(activation_thread +
+                                  buffer * kActivationBytes +
+                                  j * kThreadRowStep * kRowBytes) =
+            make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+  }
   // `buffer` is the parity of the chunk.
   auto copy_activation = [&](int chunk, int buffer) {
 #pragma unroll
     for (int j = 0; j < kThreadRows; ++j) {
-      CopyAsync16(activation_thread + buffer * kActivationBytes +
-                      j * kThreadRowStep * kRowBytes,
-                  activation_tile +
-                      static_cast<size_t>(chunk) * kBlockRows * kChunk +
-                      j * kThreads * 8);
+      unsigned char* vector = activation_thread + buffer * kActivationBytes +
+                              j * kThreadRowStep * kRowBytes;
+      if constexpr (kGather) {
+        if (source_rows[j] != nullptr) {
+          CopyAsync16(vector,
+                      source_rows[j] +
+                          static_cast<size_t>(chunk) * kBlockRows * kChunk);
+        }
+      } else {
+        CopyAsync16(vector,
+                    activation_tile +
+                        static_cast<size_t>(chunk) * kBlockRows * kChunk +
+                        j * kThreads * 8);
+      }
     }
   };
   auto copy_packed = [&](int chunk, int buffer) {
@@ -464,7 +507,9 @@ __global__ void __launch_bounds__(kThreads, 1)
   // Chunks 0 and 1 of the packed weights and chunk 0 of the activations.
   copy_activation(0, 0);
   copy_packed(0, 0);
-  copy_packed(1, 1);
+  if (chunks > 1) {
+    copy_packed(1, 1);
+  }
   CommitAsync();
   WaitAsync();
   __syncthreads();  // the table too
@@ -484,7 +529,7 @@ __global__ void __launch_bounds__(kThreads, 1)
   // next chunk converted, a k-slice before.
   Operands operands;
   load_operands(0, 0, operands);
-  int4 words = packed(1);
+  int4 words = chunks > 1 ? packed(1) : make_int4(0, 0, 0, 0);
   for (int chunk = 0; chunk < chunks; chunk += 2) {
 #pragma unroll
     for (int buffer = 0; buffer < 2; ++buffer) {
@@ -500,7 +545,8 @@ __global__ void __launch_bounds__(kThreads, 1)
       const uint32_t next_words[4] = {
           static_cast<uint32_t>(words.x), static_cast<uint32_t>(words.y),
           static_cast<uint32_t>(words.z), static_cast<uint32_t>(words.w)};
-      const __half2 next_scale = scale_of(more ? current + 1 : current);
+      const __half2 next_scale =
+          more ? scale_of(current + 1) : __half2half2(__float2half(0.0f));
       // With an odd number of chunks the last buffer holds no chunk.
       if (current < chunks) {
 #pragma unroll
@@ -584,11 +630,34 @@ __global__ void __launch_bounds__(kThreads, 1)
 #pragma unroll
   for (int rg = 0; rg < kWarpRowGroups; ++rg) {
     const int row = warp_row + rg * 16 + g;
-    const float unscale_lo = 1.0f / row_scale[m0 + row];
-    const float unscale_hi = 1.0f / row_scale[m0 + row + 8];
+    // The scale of the row's activations and the row's place in the output:
+    // with kGather its source's scale (that of a row of zeros, one, without
+    // a source) and the place addressing.row_target gives it, none for a
+    // negative one.
+    float row_scale_lo;
+    float row_scale_hi;
+    int target_lo = m0 + row;
+    int target_hi = m0 + row + 8;
     __nv_bfloat16* out_lo =
         output + static_cast<size_t>(m0 + row) * output_size;
     __nv_bfloat16* out_hi = out_lo + static_cast<size_t>(8) * output_size;
+    if constexpr (kGather) {
+      const int source_lo = addressing.row_source[m0 + row];
+      const int source_hi = addressing.row_source[m0 + row + 8];
+      row_scale_lo = source_lo >= 0 ? row_scale[source_lo] : 1.0f;
+      row_scale_hi = source_hi >= 0 ? row_scale[source_hi] : 1.0f;
+      if (addressing.row_target != nullptr) {
+        target_lo = addressing.row_target[m0 + row];
+        target_hi = addressing.row_target[m0 + row + 8];
+        out_lo = output + static_cast<size_t>(max(target_lo, 0)) * output_size;
+        out_hi = output + static_cast<size_t>(max(target_hi, 0)) * output_size;
+      }
+    } else {
+      row_scale_lo = row_scale[m0 + row];
+      row_scale_hi = row_scale[m0 + row + 8];
+    }
+    const float unscale_lo = 1.0f / row_scale_lo;
+    const float unscale_hi = 1.0f / row_scale_hi;
 #pragma unroll
     for (int cg = 0; cg < kWarpColGroups; ++cg) {
       const int column = (gate != 0 ? warp_col - block_channels : warp_col) +
@@ -626,10 +695,21 @@ __global__ void __launch_bounds__(kThreads, 1)
         hi.x *= Gelu(gate_hi.x * gate_scale.x * unscale_hi, gate);
         hi.y *= Gelu(gate_hi.y * gate_scale.y * unscale_hi, gate);
       }
-      *reinterpret_cast<__nv_bfloat162*>(out_lo + n) =
-          __floats2bfloat162_rn(lo.x, lo.y);
-      *reinterpret_cast<__nv_bfloat162*>(out_hi + n) =
-          __floats2bfloat162_rn(hi.x, hi.y);
+      if constexpr (kGather) {
+        if (target_lo >= 0) {
+          *reinterpret_cast<__nv_bfloat162*>(out_lo + n) =
+              __floats2bfloat162_rn(lo.x, lo.y);
+        }
+        if (target_hi >= 0) {
+          *reinterpret_cast<__nv_bfloat162*>(out_hi + n) =
+              __floats2bfloat162_rn(hi.x, hi.y);
+        }
+      } else {
+        *reinterpret_cast<__nv_bfloat162*>(out_lo + n) =
+            __floats2bfloat162_rn(lo.x, lo.y);
+        *reinterpret_cast<__nv_bfloat162*>(out_hi + n) =
+            __floats2bfloat162_rn(hi.x, hi.y);
+      }
     }
   }
 }
@@ -659,7 +739,15 @@ __global__ void __launch_bounds__(kThreads, 1)
 // weight rows per chunk: the copies bring their 128-byte blocks into the L2
 // cache, so that the next three chunks of a row do not each cost an access
 // to memory.
-template <bool kBlockwise>
+//
+// kGather: `activation` and `row_scale` are those of the source rows, each
+// scaled once into the pre-pass's layout, and row m of the GEMM is source row
+// addressing.row_source[m]'s, a row of zeros without one (a negative index):
+// the block stages the bytes it would read of rows gathered ahead of it, so
+// its products are the same bit for bit, while the rows that many of the
+// GEMM's rows share (a token's row under each of its experts) stay in the L2
+// cache instead of being written and read back once per GEMM row.
+template <bool kBlockwise, bool kGather>
 __global__ void __launch_bounds__(kGroupedThreads, 2)
     Int4GroupedGemmKernel(const __half* __restrict__ activation,
                    const WeightAddressing addressing,
@@ -707,14 +795,51 @@ __global__ void __launch_bounds__(kGroupedThreads, 2)
       expert * addressing.expert_stride +
       static_cast<uint64_t>(channel_of(tid)) * addressing.channel_stride;
   unsigned char* packed_thread = packed_s + tid * kPackedRowBytes;
+  // kGather: where the thread's vectors of its rows' sources start, null for
+  // a row without a source, whose vectors are zeros in every stage from here
+  // on (no copy ever lands there).
+  constexpr int kThreadVectors = kGroupedRows * kChunk / 8 / kGroupedThreads;
+  const __half* source_rows[kThreadVectors];
+  if constexpr (kGather) {
+#pragma unroll
+    for (int j = 0; j < kThreadVectors; ++j) {
+      const int source =
+          addressing.row_source[m0 + tid / 8 + j * (kGroupedThreads / 8)];
+      source_rows[j] = nullptr;
+      if (source >= 0) {
+        source_rows[j] =
+            activation +
+            static_cast<size_t>(source / kBlockRows) * kBlockRows * input_size +
+            (source % kBlockRows) * kChunk + (tid % 8) * 8;
+        continue;
+      }
+#pragma unroll
+      for (int stage = 0; stage < kStages; ++stage) {
+        *reinterpret_cast<uint4*>(activation_thread +
+                                  stage * kGroupedActivationBytes +
+                                  j * (kGroupedThreads / 8) * kRowBytes) =
+            make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+  }
   auto copy_chunk = [&](int chunk, int stage) {
 #pragma unroll
-    for (int j = 0; j < kGroupedRows * kChunk / 8 / kGroupedThreads; ++j) {
-      CopyAsync16(activation_thread + stage * kGroupedActivationBytes +
-                      j * (kGroupedThreads / 8) * kRowBytes,
-                  activation_rows +
-                      static_cast<size_t>(chunk) * kBlockRows * kChunk +
-                      j * kGroupedThreads * 8);
+    for (int j = 0; j < kThreadVectors; ++j) {
+      unsigned char* vector = activation_thread +
+                              stage * kGroupedActivationBytes +
+                              j * (kGroupedThreads / 8) * kRowBytes;
+      if constexpr (kGather) {
+        if (source_rows[j] != nullptr) {
+          CopyAsync16(vector,
+                      source_rows[j] +
+                          static_cast<size_t>(chunk) * kBlockRows * kChunk);
+        }
+      } else {
+        CopyAsync16(vector,
+                    activation_rows +
+                        static_cast<size_t>(chunk) * kBlockRows * kChunk +
+                        j * kGroupedThreads * 8);
+      }
     }
     const uint8_t* source = weight_row + static_cast<size_t>(chunk) * (kChunk / 2);
     CopyAsync16Ahead(packed_thread + stage * kGroupedPackedBytes, source);
@@ -939,11 +1064,34 @@ __global__ void __launch_bounds__(kGroupedThreads, 2)
 #pragma unroll
   for (int rg = 0; rg < kWarpRowGroups; ++rg) {
     const int row = rg * 16 + g;
-    const float unscale_lo = 1.0f / row_scale[m0 + row];
-    const float unscale_hi = 1.0f / row_scale[m0 + row + 8];
+    // The scale of the row's activations and the row's place in the output:
+    // with kGather its source's scale (that of a row of zeros, one, without
+    // a source) and the place addressing.row_target gives it, none for a
+    // negative one.
+    float row_scale_lo;
+    float row_scale_hi;
+    int target_lo = m0 + row;
+    int target_hi = m0 + row + 8;
     __nv_bfloat16* out_lo =
         output + static_cast<size_t>(m0 + row) * output_size;
     __nv_bfloat16* out_hi = out_lo + static_cast<size_t>(8) * output_size;
+    if constexpr (kGather) {
+      const int source_lo = addressing.row_source[m0 + row];
+      const int source_hi = addressing.row_source[m0 + row + 8];
+      row_scale_lo = source_lo >= 0 ? row_scale[source_lo] : 1.0f;
+      row_scale_hi = source_hi >= 0 ? row_scale[source_hi] : 1.0f;
+      if (addressing.row_target != nullptr) {
+        target_lo = addressing.row_target[m0 + row];
+        target_hi = addressing.row_target[m0 + row + 8];
+        out_lo = output + static_cast<size_t>(max(target_lo, 0)) * output_size;
+        out_hi = output + static_cast<size_t>(max(target_hi, 0)) * output_size;
+      }
+    } else {
+      row_scale_lo = row_scale[m0 + row];
+      row_scale_hi = row_scale[m0 + row + 8];
+    }
+    const float unscale_lo = 1.0f / row_scale_lo;
+    const float unscale_hi = 1.0f / row_scale_hi;
 #pragma unroll
     for (int cg = 0; cg < kWarpColGroups; ++cg) {
       const int column = (gate != 0 ? warp_col - block_channels : warp_col) +
@@ -981,10 +1129,21 @@ __global__ void __launch_bounds__(kGroupedThreads, 2)
         hi.x *= Gelu(gate_hi.x * gate_scale.x * unscale_hi, gate);
         hi.y *= Gelu(gate_hi.y * gate_scale.y * unscale_hi, gate);
       }
-      *reinterpret_cast<__nv_bfloat162*>(out_lo + n) =
-          __floats2bfloat162_rn(lo.x, lo.y);
-      *reinterpret_cast<__nv_bfloat162*>(out_hi + n) =
-          __floats2bfloat162_rn(hi.x, hi.y);
+      if constexpr (kGather) {
+        if (target_lo >= 0) {
+          *reinterpret_cast<__nv_bfloat162*>(out_lo + n) =
+              __floats2bfloat162_rn(lo.x, lo.y);
+        }
+        if (target_hi >= 0) {
+          *reinterpret_cast<__nv_bfloat162*>(out_hi + n) =
+              __floats2bfloat162_rn(hi.x, hi.y);
+        }
+      } else {
+        *reinterpret_cast<__nv_bfloat162*>(out_lo + n) =
+            __floats2bfloat162_rn(lo.x, lo.y);
+        *reinterpret_cast<__nv_bfloat162*>(out_hi + n) =
+            __floats2bfloat162_rn(hi.x, hi.y);
+      }
     }
   }
 }
@@ -1157,6 +1316,22 @@ extern "C" cudaError_t LiteRtNvidiaLaunchGemmScaleRowsNormed(
   return cudaGetLastError();
 }
 
+extern "C" cudaError_t LiteRtNvidiaLaunchGemmScaleSourceRowsNormed(
+    const void* activation, int32_t rows, int32_t input_size,
+    const float* norm_scale, float norm_eps, float norm_multiplier,
+    float* row_scale, void* scaled, cudaStream_t stream) {
+  if (activation == nullptr || rows <= 0 || input_size <= 0 ||
+      input_size % kChunk != 0 || row_scale == nullptr || scaled == nullptr ||
+      (norm_scale != nullptr && norm_eps < 0.0f)) {
+    return cudaErrorInvalidValue;
+  }
+  ScaleRowsKernel<<<rows, kThreads, 0, stream>>>(
+      static_cast<const __nv_bfloat16*>(activation), nullptr, input_size,
+      norm_scale, norm_eps, norm_multiplier, row_scale,
+      static_cast<__half*>(scaled));
+  return cudaGetLastError();
+}
+
 extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GroupedGemm(
     const LiteRtNvidiaGemmShape* shape,
     const LiteRtNvidiaGroupedGemmWeights* weights, const void* scaled,
@@ -1165,6 +1340,8 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GroupedGemm(
       weights->gate == nullptr || weights->gate_scales == nullptr ||
       (shape->gate != 0 &&
        (weights->up == nullptr || weights->up_scales == nullptr)) ||
+      (weights->gather_rows != 0 && weights->row_source == nullptr) ||
+      (weights->row_target != nullptr && weights->gather_rows == 0) ||
       scaled == nullptr || row_scale == nullptr || output == nullptr) {
     return cudaErrorInvalidValue;
   }
@@ -1177,20 +1354,44 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GroupedGemm(
       weights->tile_experts,   weights->gate_scale_max,
       weights->up_scale_max,   weights->max_channel_stride,
       weights->max_expert_stride, weights->compact_scales,
-      weights->row_source};
+      weights->row_source,     weights->row_target};
+  const bool gather = weights->gather_rows != 0;
   if (weights->host_memory != 0) {
     // Whole tiles through the dense GEMM's kernel: the same products in the
     // same order, so the rows of the expert are bit-identical.
-    static bool attribute_set[2] = {false, false};
-    if (!attribute_set[blockwise]) {
-      const cudaError_t status = cudaFuncSetAttribute(
-          blockwise ? Int4GemmKernel<true, true> : Int4GemmKernel<false, true>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize,
-          static_cast<int>(kSharedBytes));
+    static bool attribute_set[2][2] = {{false, false}, {false, false}};
+    if (!attribute_set[blockwise][gather]) {
+      const cudaError_t status =
+          gather ? cudaFuncSetAttribute(
+                       blockwise ? Int4GemmKernel<true, true, true>
+                                 : Int4GemmKernel<false, true, true>,
+                       cudaFuncAttributeMaxDynamicSharedMemorySize,
+                       static_cast<int>(kSharedBytes))
+                 : cudaFuncSetAttribute(
+                       blockwise ? Int4GemmKernel<true, true>
+                                 : Int4GemmKernel<false, true>,
+                       cudaFuncAttributeMaxDynamicSharedMemorySize,
+                       static_cast<int>(kSharedBytes));
       if (status != cudaSuccess) return status;
-      attribute_set[blockwise] = true;
+      attribute_set[blockwise][gather] = true;
     }
     const dim3 tiles(ColumnTiles(*shape), shape->rows / kBlockRows);
+    if (gather) {
+      if (blockwise) {
+        Int4GemmKernel<true, true, true>
+            <<<tiles, kThreads, kSharedBytes, stream>>>(
+                static_cast<const __half*>(scaled), addressing, row_scale,
+                shape->input_size, shape->output_size, shape->gate,
+                static_cast<__nv_bfloat16*>(output));
+      } else {
+        Int4GemmKernel<false, true, true>
+            <<<tiles, kThreads, kSharedBytes, stream>>>(
+                static_cast<const __half*>(scaled), addressing, row_scale,
+                shape->input_size, shape->output_size, shape->gate,
+                static_cast<__nv_bfloat16*>(output));
+      }
+      return cudaGetLastError();
+    }
     if (blockwise) {
       Int4GemmKernel<true, true><<<tiles, kThreads, kSharedBytes, stream>>>(
           static_cast<const __half*>(scaled), addressing, row_scale,
@@ -1205,14 +1406,30 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GroupedGemm(
     return cudaGetLastError();
   }
   const dim3 grid(ColumnTiles(*shape), shape->rows / kGroupedRows);
+  if (gather) {
+    if (blockwise) {
+      Int4GroupedGemmKernel<true, true>
+          <<<grid, kGroupedThreads, kGroupedSharedBytes, stream>>>(
+              static_cast<const __half*>(scaled), addressing, row_scale,
+              shape->input_size, shape->output_size, shape->gate,
+              static_cast<__nv_bfloat16*>(output));
+    } else {
+      Int4GroupedGemmKernel<false, true>
+          <<<grid, kGroupedThreads, kGroupedSharedBytes, stream>>>(
+              static_cast<const __half*>(scaled), addressing, row_scale,
+              shape->input_size, shape->output_size, shape->gate,
+              static_cast<__nv_bfloat16*>(output));
+    }
+    return cudaGetLastError();
+  }
   if (blockwise) {
-    Int4GroupedGemmKernel<true>
+    Int4GroupedGemmKernel<true, false>
         <<<grid, kGroupedThreads, kGroupedSharedBytes, stream>>>(
             static_cast<const __half*>(scaled), addressing, row_scale,
             shape->input_size, shape->output_size, shape->gate,
             static_cast<__nv_bfloat16*>(output));
   } else {
-    Int4GroupedGemmKernel<false>
+    Int4GroupedGemmKernel<false, false>
         <<<grid, kGroupedThreads, kGroupedSharedBytes, stream>>>(
             static_cast<const __half*>(scaled), addressing, row_scale,
             shape->input_size, shape->output_size, shape->gate,

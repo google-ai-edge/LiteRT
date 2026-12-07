@@ -134,6 +134,20 @@ struct LiteRtNvidiaGroupedGemmWeights {
   // multiplies whole tiles with the dense GEMM's kernel: the same products,
   // bit for bit.
   int32_t host_memory;
+  // Nonzero (with row_source): the launch's `scaled` and `row_scale` are not
+  // the GEMM's rows but the source rows the indices name, each scaled once
+  // (LiteRtNvidiaLaunchGemmScaleSourceRowsNormed), and the GEMM gathers them:
+  // row m is source row row_source[m]'s, a row of zeros for a negative index
+  // (with host_memory too, where a tile's rows past its expert's then are
+  // rows of zeros). The products of a row with a source are those of the rows
+  // gathered ahead of the GEMM (LiteRtNvidiaLaunchGemmScaleRows over
+  // row_source), bit for bit.
+  int32_t gather_rows;
+  // Optional, with gather_rows: where the GEMM's rows go. Row m's output is
+  // output row row_target[m], and is not stored for a negative index (a row
+  // of zeros that pads a block), so the output holds no more rows than the
+  // targets name. Null: output row m.
+  const int32_t* row_target;
 };
 
 // The rows of a block of the grouped GEMM: half a tile.
@@ -155,6 +169,17 @@ extern "C" cudaError_t LiteRtNvidiaLaunchGemmScaleRowsNormed(
     const void* activation, const int32_t* row_indices, int32_t rows,
     int32_t input_size, const float* norm_scale, float norm_eps,
     float norm_multiplier, float* row_scale, void* scaled, cudaStream_t stream);
+
+// The pre-pass over the source rows of a grouped GEMM that gathers them
+// (LiteRtNvidiaGroupedGemmWeights::gather_rows): each of the `rows` rows of
+// `activation` scaled once, row r where LiteRtNvidiaLaunchGemmScaleRows puts
+// its row r. `rows` need not fill a tile: `scaled` holds the tiles the rows
+// start (`rows` rounded up to 128, times input_size FP16 values), `row_scale`
+// `rows` floats.
+extern "C" cudaError_t LiteRtNvidiaLaunchGemmScaleSourceRowsNormed(
+    const void* activation, int32_t rows, int32_t input_size,
+    const float* norm_scale, float norm_eps, float norm_multiplier,
+    float* row_scale, void* scaled, cudaStream_t stream);
 
 // The GEMM over pre-scaled activations (LiteRtNvidiaLaunchGemmScaleRows) and
 // grouped weights. `shape.rows` is the padded row count, a multiple of 128.

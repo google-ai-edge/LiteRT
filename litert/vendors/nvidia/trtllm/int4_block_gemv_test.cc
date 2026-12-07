@@ -645,15 +645,33 @@ struct MoeCase {
   int model_dim;
   int hidden_dim;
   int gate;
+  // 0: distinct experts per row, some experts never routed, some popular.
+  // 1: every row to the first top_k experts (whole tiles of a few experts,
+  // the others without rows). 2: every expert the same number of rows.
+  int routing = 0;
+  // The launch is told the experts are in host memory
+  // (LiteRtNvidiaMoeArena::host_memory): prefill's grouped GEMMs then take
+  // whole tiles through the dense GEMM's kernel.
+  int host_memory = 0;
 };
 
-void RunMoeCase(const MoeCase& c) {
+// The launch with each token's row scaled once (`unique_rows`,
+// LiteRtNvidiaMoeShape's) or with the rows gathered ahead of the experts'
+// GEMMs, in a workspace of the size its shape asks for, with bytes after it
+// that the launch must leave as they are. `output`, if given, takes the
+// launch's output bits, which are then not checked against the host's
+// reference (minutes for a prefill chunk of a model's size).
+void RunMoeCase(const MoeCase& c, bool unique_rows = false,
+                std::vector<uint16_t>* output = nullptr) {
   SCOPED_TRACE(::testing::Message()
                << "rows=" << c.rows << " top_k=" << c.top_k
                << " experts=" << c.experts << " model_dim=" << c.model_dim
-               << " hidden_dim=" << c.hidden_dim << " gate=" << c.gate);
-  const LiteRtNvidiaMoeShape shape = {c.rows,      c.top_k,      c.experts,
-                                      c.model_dim, c.hidden_dim, c.gate};
+               << " hidden_dim=" << c.hidden_dim << " gate=" << c.gate
+               << " routing=" << c.routing << " host_memory=" << c.host_memory
+               << " unique_rows=" << unique_rows);
+  const LiteRtNvidiaMoeShape shape = {
+      c.rows,       c.top_k, c.experts,          c.model_dim,
+      c.hidden_dim, c.gate,  unique_rows ? 1 : 0};
   ASSERT_TRUE(LiteRtNvidiaMoeSupports(&shape));
   const int gate_rows = c.hidden_dim * c.experts;
   const int down_rows = c.model_dim * c.experts;
@@ -672,13 +690,15 @@ void RunMoeCase(const MoeCase& c) {
           static_cast<float>((i * 13 + r * 7) % 97 - 48) / 29.0f);
     }
   }
-  // Distinct experts per row, some experts never routed, some popular.
   std::vector<int32_t> indices(static_cast<size_t>(c.rows) * c.top_k);
   std::vector<float> weights(indices.size());
   for (int r = 0; r < c.rows; ++r) {
     for (int j = 0; j < c.top_k; ++j) {
       indices[static_cast<size_t>(r) * c.top_k + j] =
-          (r % 3 == 0 ? j : (r * 5 + j * 3 + r / 7)) % c.experts;
+          c.routing == 1 ? j
+          : c.routing == 2
+              ? (r * c.top_k + j) % c.experts
+              : (r % 3 == 0 ? j : (r * 5 + j * 3 + r / 7)) % c.experts;
       weights[static_cast<size_t>(r) * c.top_k + j] =
           0.05f + 0.1f * static_cast<float>((r + 2 * j) % 7);
     }
@@ -705,14 +725,19 @@ void RunMoeCase(const MoeCase& c) {
   auto d_es = upload(expert_scale.data(), expert_scale.size() * 4);
   const size_t workspace_bytes = LiteRtNvidiaMoeWorkspaceBytes(&shape);
   ASSERT_GT(workspace_bytes, 0u);
-  auto d_ws = AllocateCuda(workspace_bytes);
+  constexpr size_t kGuard = 4096;
+  auto d_ws = AllocateCuda(workspace_bytes + kGuard);
+  ASSERT_EQ(cudaMemset(static_cast<char*>(d_ws.get()) + workspace_bytes, 0xa5,
+                       kGuard),
+            cudaSuccess);
   auto d_out = AllocateCuda(static_cast<size_t>(c.rows) * c.model_dim * 2);
-  const LiteRtNvidiaMoeArena arena = {static_cast<const uint8_t*>(d_gate.get()),
-                                      static_cast<const uint8_t*>(d_up.get()),
-                                      static_cast<const uint8_t*>(d_down.get()),
-                                      d_gate_s.get(),
-                                      d_up_s.get(),
-                                      d_down_s.get()};
+  LiteRtNvidiaMoeArena arena = {static_cast<const uint8_t*>(d_gate.get()),
+                                static_cast<const uint8_t*>(d_up.get()),
+                                static_cast<const uint8_t*>(d_down.get()),
+                                d_gate_s.get(),
+                                d_up_s.get(),
+                                d_down_s.get()};
+  arena.host_memory = c.host_memory;
   ASSERT_EQ(
       LiteRtNvidiaLaunchMoeInt4Block(
           &shape, &arena, d_act.get(), static_cast<const int32_t*>(d_idx.get()),
@@ -721,29 +746,53 @@ void RunMoeCase(const MoeCase& c) {
           /*stream=*/nullptr),
       cudaSuccess);
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  {
+    std::vector<uint8_t> guard(kGuard);
+    ASSERT_EQ(cudaMemcpy(guard.data(),
+                         static_cast<const char*>(d_ws.get()) + workspace_bytes,
+                         kGuard, cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_EQ(std::count(guard.begin(), guard.end(), 0xa5),
+              static_cast<std::ptrdiff_t>(kGuard))
+        << "the launch wrote past its workspace";
+  }
   std::vector<uint16_t> actual(static_cast<size_t>(c.rows) * c.model_dim);
   ASSERT_EQ(cudaMemcpy(actual.data(), d_out.get(), actual.size() * 2,
                        cudaMemcpyDeviceToHost),
             cudaSuccess);
+  if (output != nullptr) {
+    *output = actual;
+    return;
+  }
   // Reference: expert e's row o of a projection is row o * experts + e.
   const auto dot = [&](const std::vector<uint8_t>& w,
                        const std::vector<uint16_t>& sc, int row, int k,
-                       const std::vector<float>& x) {
+                       const std::vector<float>& x, double* abs_out) {
     const int blocks = k / 32;
     float total = 0.0f;
+    double abs_total = 0.0;
     for (int b = 0; b < blocks; ++b) {
       float partial = 0.0f;
+      double abs_partial = 0.0;
       for (int col = b * 32; col < (b + 1) * 32; ++col) {
-        partial = std::fma(x[col],
-                           static_cast<float>(DecodeInt4(
-                               w, static_cast<size_t>(row) * k + col)),
-                           partial);
+        const float term_weight = static_cast<float>(
+            DecodeInt4(w, static_cast<size_t>(row) * k + col));
+        partial = std::fma(x[col], term_weight, partial);
+        if (abs_out != nullptr) {
+          abs_partial += std::fabs(static_cast<double>(x[col]) * term_weight);
+        }
       }
-      total +=
-          partial * HalfBitsToFloat(sc[static_cast<size_t>(row) * blocks + b]);
+      const float scale =
+          HalfBitsToFloat(sc[static_cast<size_t>(row) * blocks + b]);
+      total += partial * scale;
+      if (abs_out != nullptr) {
+        abs_total += abs_partial * std::fabs(static_cast<double>(scale));
+      }
     }
+    if (abs_out != nullptr) *abs_out = abs_total;
     return total;
   };
+  const bool is_prefill = c.rows > kLiteRtNvidiaInt4BlockGemvMaxRows;
   std::vector<float> x(c.model_dim);
   std::vector<float> hidden(c.hidden_dim);
   for (int r = 0; r < c.rows; ++r) {
@@ -752,38 +801,55 @@ void RunMoeCase(const MoeCase& c) {
           Bf16BitsToFloat(activation[static_cast<size_t>(r) * c.model_dim + i]);
     }
     std::vector<float> expected(c.model_dim, 0.0f);
+    std::vector<double> expected_abs(c.model_dim, 0.0);
+    std::vector<double> down_abs(c.model_dim, 0.0);
     for (int j = 0; j < c.top_k; ++j) {
       const int e = indices[static_cast<size_t>(r) * c.top_k + j];
       const float weight =
           weights[static_cast<size_t>(r) * c.top_k + j] * expert_scale[e];
       for (int o = 0; o < c.hidden_dim; ++o) {
         const int row = o * c.experts + e;
-        hidden[o] = Gelu(dot(gate_w, gate_s, row, c.model_dim, x), c.gate) *
-                    dot(up_w, up_s, row, c.model_dim, x);
+        hidden[o] =
+            Gelu(dot(gate_w, gate_s, row, c.model_dim, x, nullptr), c.gate) *
+            dot(up_w, up_s, row, c.model_dim, x, nullptr);
       }
       for (int o = 0; o < c.model_dim; ++o) {
-        expected[o] += weight * dot(down_w, down_s, o * c.experts + e,
-                                    c.hidden_dim, hidden);
+        double down_abs_term = 0.0;
+        const float delta =
+            weight * dot(down_w, down_s, o * c.experts + e, c.hidden_dim,
+                         hidden, is_prefill ? &down_abs_term : nullptr);
+        expected[o] += delta;
+        expected_abs[o] += std::fabs(static_cast<double>(delta));
+        if (is_prefill) {
+          down_abs[o] += std::fabs(static_cast<double>(weight)) * down_abs_term;
+        }
       }
     }
     double error = 0.0;
-    double norm = 0.0;
+    double abs_norm = 0.0;
+    double down_abs_norm = 0.0;
     for (int o = 0; o < c.model_dim; ++o) {
       const float got =
           Bf16BitsToFloat(actual[static_cast<size_t>(r) * c.model_dim + o]);
       ASSERT_TRUE(std::isfinite(got)) << "r=" << r << " o=" << o;
       error += static_cast<double>(got - expected[o]) * (got - expected[o]);
-      norm += static_cast<double>(expected[o]) * expected[o];
+      abs_norm += expected_abs[o] * expected_abs[o];
+      down_abs_norm += down_abs[o] * down_abs[o];
     }
     // Decode: BF16 output rounding (2^-9 relative) plus FP32 ordering.
     // Prefill: the tensor-core path also rounds the gated hidden rows to
-    // BF16 and sums the down projection in FP16 over 128-dim slices, about
-    // 0.7% RMS against the FP32 reference.
-    const double tolerance =
-        c.rows <= kLiteRtNvidiaInt4BlockGemvMaxRows ? 4e-3 : 1.5e-2;
-    EXPECT_LE(std::sqrt(error), tolerance * std::sqrt(norm) + 1e-4)
+    // BF16 and sums the down projection in FP16 over 128-dim slices, so
+    // opposing contributions inside dot(down) or across experts must use
+    // pre-cancellation magnitudes rather than the cancelled sum alone.
+    const double tolerance = is_prefill ? 1.5e-2 : 4e-3;
+    const double bound = (is_prefill ? std::max(tolerance * std::sqrt(abs_norm),
+                                                5e-3 * std::sqrt(down_abs_norm))
+                                     : tolerance * std::sqrt(abs_norm)) +
+                         1e-4;
+    EXPECT_LE(std::sqrt(error), bound)
         << "r=" << r << " relative "
-        << std::sqrt(error / std::max(norm, 1e-30));
+        << std::sqrt(error / std::max(abs_norm, 1e-30)) << " down_relative "
+        << std::sqrt(error / std::max(down_abs_norm, 1e-30));
   }
 }
 
@@ -799,12 +865,114 @@ TEST(Int4BlockGemvTest, MoeDecodeMatchesCpuReference) {
 
 TEST(Int4BlockGemvTest, MoePrefillMatchesCpuReference) {
   // Many rows grouped by expert into GEMM tiles, including experts no row
-  // routes to, experts with several tiles and partial last tiles.
+  // routes to, experts with several tiles and partial last tiles; the rows
+  // gathered ahead of the GEMM, and each token's row scaled once (the large
+  // chunk's reference takes minutes: it is held to the first by
+  // MoePrefillUniqueRowsMatchRowsGatheredAhead).
   RunMoeCase({40, 3, 7, 256, 64, 1});
   RunMoeCase({256, 8, 16, 704, 128, 2});
   RunMoeCase({130, 8, 128, 2816, 704, 1});
   RunMoeCase({1024, 8, 128, 2816, 704, 1});
   RunMoeCase({256, 8, 64, 512, 128, 3});
+  RunMoeCase({40, 3, 7, 256, 64, 1}, /*unique_rows=*/true);
+  RunMoeCase({256, 8, 16, 704, 128, 2}, /*unique_rows=*/true);
+  RunMoeCase({130, 8, 128, 2816, 704, 1}, /*unique_rows=*/true);
+  RunMoeCase({256, 8, 64, 512, 128, 3}, /*unique_rows=*/true);
+  // The kernel of experts in host memory.
+  RunMoeCase({130, 8, 16, 704, 128, 2, 0, 1});
+  RunMoeCase({130, 8, 16, 704, 128, 2, 0, 1}, /*unique_rows=*/true);
+}
+
+TEST(Int4BlockGemvTest, MoePrefillUniqueRowsMatchRowsGatheredAhead) {
+  // Prefill with each token's row scaled once, the grouped GEMMs gathering
+  // their rows and what they compute held per routed pair, against the rows
+  // gathered and scaled ahead of the GEMMs, once per routed expert, and held
+  // padded to the experts' tiles: the same output bit for bit
+  // (MoePrefillMatchesCpuReference holds both to the host's reference), over
+  // the kernel of experts in device memory and the one of experts in host
+  // memory, which give each other's bits too. The experts of two models (128
+  // of 704 over 2816 dims, GELU; 256
+  // of 512 over 2048 dims, SiLU) and small ones; tokens that do not fill a
+  // tile of 128 and that do; routings with experts of many tiles, of a few
+  // rows and of none.
+  const MoeCase cases[] = {
+      {9, 8, 128, 2816, 704, 1},       {64, 8, 128, 2816, 704, 1},
+      {1000, 8, 128, 2816, 704, 1},    {1024, 8, 128, 2816, 704, 1},
+      {1024, 8, 128, 2816, 704, 1, 1}, {1024, 8, 128, 2816, 704, 1, 2},
+      {9, 8, 256, 2048, 512, 3},       {64, 8, 256, 2048, 512, 3, 2},
+      {1000, 8, 256, 2048, 512, 3, 1}, {1024, 8, 256, 2048, 512, 3},
+      {1024, 8, 256, 2048, 512, 3, 2}, {40, 3, 7, 256, 64, 1},
+      {130, 8, 16, 704, 128, 2, 1},
+  };
+  for (const MoeCase& c : cases) {
+    std::vector<uint16_t> unique_rows;
+    std::vector<uint16_t> gathered_ahead;
+    RunMoeCase(c, /*unique_rows=*/true, &unique_rows);
+    if (::testing::Test::HasFatalFailure()) return;
+    RunMoeCase(c, /*unique_rows=*/false, &gathered_ahead);
+    if (::testing::Test::HasFatalFailure()) return;
+    ASSERT_EQ(unique_rows.size(), static_cast<size_t>(c.rows) * c.model_dim);
+    EXPECT_EQ(unique_rows, gathered_ahead)
+        << "rows=" << c.rows << " experts=" << c.experts
+        << " routing=" << c.routing;
+    MoeCase host = c;
+    host.host_memory = 1;
+    std::vector<uint16_t> host_unique_rows;
+    std::vector<uint16_t> host_gathered_ahead;
+    RunMoeCase(host, /*unique_rows=*/true, &host_unique_rows);
+    if (::testing::Test::HasFatalFailure()) return;
+    RunMoeCase(host, /*unique_rows=*/false, &host_gathered_ahead);
+    if (::testing::Test::HasFatalFailure()) return;
+    EXPECT_EQ(host_unique_rows, host_gathered_ahead)
+        << "host memory, rows=" << c.rows << " experts=" << c.experts
+        << " routing=" << c.routing;
+    EXPECT_EQ(host_gathered_ahead, gathered_ahead)
+        << "host memory against device memory, rows=" << c.rows
+        << " experts=" << c.experts << " routing=" << c.routing;
+  }
+}
+
+TEST(Int4BlockGemvTest, MoePrefillUniqueRowsTakeLessWorkspace) {
+  // With each token's row scaled once the workspace holds the tokens and the
+  // routed pairs, not the rows padded to the experts' tiles: for a chunk of
+  // 1,024 tokens over 128 experts of 704 (24,576 padded rows of 2816 and
+  // twice of 704, against 1,024 and 8,192 of 2816 and twice 8,192 of 704)
+  // and over 256 experts of 512 (40,960 padded rows), with and without a
+  // layer block's dense feed-forward. A few rows (decode) take the same.
+  struct Sizes {
+    LiteRtNvidiaMoeShape shape;
+    int dense_hidden;
+    size_t saved;  // at least
+  };
+  const Sizes sizes[] = {
+      {{1024, 8, 128, 2816, 704, 1}, 2112, size_t{130} << 20},
+      {{1024, 8, 256, 2048, 512, 3}, 2048, size_t{190} << 20},
+      {{1000, 8, 128, 2816, 704, 1}, 0, size_t{125} << 20},
+  };
+  for (const Sizes& s : sizes) {
+    LiteRtNvidiaMoeShape unique = s.shape;
+    unique.unique_rows = 1;
+    const size_t ahead_bytes = LiteRtNvidiaMoeWorkspaceBytes(&s.shape);
+    const size_t unique_bytes = LiteRtNvidiaMoeWorkspaceBytes(&unique);
+    ASSERT_GT(unique_bytes, 0u);
+    EXPECT_GE(ahead_bytes, unique_bytes + s.saved)
+        << ahead_bytes << " against " << unique_bytes;
+    // The tokens in tiles and the pairs' three buffers, at least.
+    const size_t pairs = static_cast<size_t>(s.shape.rows) * s.shape.top_k;
+    EXPECT_GE(unique_bytes,
+              pairs * (s.shape.model_dim + 2 * s.shape.hidden_dim) * 2);
+    if (s.dense_hidden == 0) continue;
+    const size_t ahead_block =
+        LiteRtNvidiaMoeBlockWorkspaceBytes(&s.shape, s.dense_hidden, 1);
+    const size_t unique_block =
+        LiteRtNvidiaMoeBlockWorkspaceBytes(&unique, s.dense_hidden, 1);
+    ASSERT_GT(unique_block, unique_bytes);
+    EXPECT_EQ(ahead_block - unique_block, ahead_bytes - unique_bytes);
+  }
+  LiteRtNvidiaMoeShape decode = {4, 8, 128, 2816, 704, 1};
+  const size_t decode_bytes = LiteRtNvidiaMoeWorkspaceBytes(&decode);
+  decode.unique_rows = 1;
+  EXPECT_EQ(LiteRtNvidiaMoeWorkspaceBytes(&decode), decode_bytes);
 }
 
 // The fused block (router norm, router GEMV, softmax, top-k, renormalized
@@ -1299,105 +1467,122 @@ TEST(Int4BlockGemvTest, TimesPrefillRoutings) {
   if (std::getenv("INT4_BLOCK_GEMV_TIMING") == nullptr) {
     GTEST_SKIP() << "Set INT4_BLOCK_GEMV_TIMING=1.";
   }
-  const LiteRtNvidiaMoeShape shape = {1024, 8, 128, 2816, 704, 1};
-  const int experts = shape.experts, dim = shape.model_dim,
-            hidden = shape.hidden_dim;
-  const size_t gate_rows = static_cast<size_t>(hidden) * experts;
-  const size_t down_rows = static_cast<size_t>(dim) * experts;
-  const auto filled = [](size_t bytes, uint8_t value) {
-    auto device = AllocateCuda(bytes);
-    cudaMemset(device.get(), value, bytes);
-    return device;
-  };
-  auto d_gate = filled(gate_rows * dim / 2, 0x5a);
-  auto d_up = filled(gate_rows * dim / 2, 0x3c);
-  auto d_down = filled(down_rows * hidden / 2, 0x5a);
-  auto d_gate_q = filled(gate_rows * (dim / 32), 200);
-  auto d_up_q = filled(gate_rows * (dim / 32), 200);
-  auto d_down_q = filled(down_rows * (hidden / 32), 200);
-  const auto upload = [](const void* data, size_t bytes) {
-    auto device = AllocateCuda(bytes);
-    cudaMemcpy(device.get(), data, bytes, cudaMemcpyHostToDevice);
-    return device;
-  };
-  const std::vector<uint16_t> gate_max(gate_rows, FloatToHalfBits(0.01f));
-  const std::vector<uint16_t> down_max(down_rows, FloatToHalfBits(0.01f));
-  auto d_gate_m = upload(gate_max.data(), gate_max.size() * 2);
-  auto d_up_m = upload(gate_max.data(), gate_max.size() * 2);
-  auto d_down_m = upload(down_max.data(), down_max.size() * 2);
-  std::vector<uint16_t> x(static_cast<size_t>(shape.rows) * dim);
-  for (size_t i = 0; i < x.size(); ++i) {
-    x[i] = FloatToBf16Bits(static_cast<float>(i * 7 % 13) / 13.0f - 0.5f);
-  }
-  auto d_x = upload(x.data(), x.size() * 2);
-  const std::vector<float> weights(static_cast<size_t>(shape.rows) * 8, 0.125f);
-  const std::vector<float> expert_scale(experts, 1.0f);
-  auto d_w = upload(weights.data(), weights.size() * 4);
-  auto d_es = upload(expert_scale.data(), expert_scale.size() * 4);
-  auto d_ws = AllocateCuda(LiteRtNvidiaMoeWorkspaceBytes(&shape));
-  auto d_out = AllocateCuda(static_cast<size_t>(shape.rows) * dim * 2);
-  LiteRtNvidiaMoeArena arena = {static_cast<const uint8_t*>(d_gate.get()),
-                                static_cast<const uint8_t*>(d_up.get()),
-                                static_cast<const uint8_t*>(d_down.get()),
-                                d_gate_q.get(),
-                                d_up_q.get(),
-                                d_down_q.get()};
-  arena.gate_scale_max = d_gate_m.get();
-  arena.up_scale_max = d_up_m.get();
-  arena.down_scale_max = d_down_m.get();
-  arena.compact_scales = 1;
-  arena.expert_major = 1;
-  struct Routing {
-    const char* name;
-    std::vector<int32_t> indices;
-  };
-  std::vector<Routing> routings(3);
-  routings[0].name = "64 rows on every expert";
-  routings[1].name = "pseudo-random experts";
-  routings[2].name = "all rows on 8 experts";
-  uint32_t state = 12345;
-  for (int r = 0; r < shape.rows; ++r) {
-    std::vector<int32_t> chosen;
-    while (chosen.size() < 8) {
-      state = state * 1664525u + 1013904223u;
-      const int e = static_cast<int>((state >> 8) % experts);
-      if (std::find(chosen.begin(), chosen.end(), e) == chosen.end()) {
-        chosen.push_back(e);
+  // A chunk of 1,024 tokens over 128 experts of 704 (GELU) and over 256 of
+  // 512 (SiLU), each with the rows gathered ahead of the experts' GEMM and
+  // with each token's row scaled once (LiteRtNvidiaMoeShape::unique_rows).
+  for (const LiteRtNvidiaMoeShape& shape :
+       {LiteRtNvidiaMoeShape{1024, 8, 128, 2816, 704, 1},
+        LiteRtNvidiaMoeShape{1024, 8, 256, 2048, 512, 3}}) {
+    const int experts = shape.experts, dim = shape.model_dim,
+              hidden = shape.hidden_dim;
+    const size_t gate_rows = static_cast<size_t>(hidden) * experts;
+    const size_t down_rows = static_cast<size_t>(dim) * experts;
+    const auto filled = [](size_t bytes, uint8_t value) {
+      auto device = AllocateCuda(bytes);
+      cudaMemset(device.get(), value, bytes);
+      return device;
+    };
+    auto d_gate = filled(gate_rows * dim / 2, 0x5a);
+    auto d_up = filled(gate_rows * dim / 2, 0x3c);
+    auto d_down = filled(down_rows * hidden / 2, 0x5a);
+    auto d_gate_q = filled(gate_rows * (dim / 32), 200);
+    auto d_up_q = filled(gate_rows * (dim / 32), 200);
+    auto d_down_q = filled(down_rows * (hidden / 32), 200);
+    const auto upload = [](const void* data, size_t bytes) {
+      auto device = AllocateCuda(bytes);
+      cudaMemcpy(device.get(), data, bytes, cudaMemcpyHostToDevice);
+      return device;
+    };
+    const std::vector<uint16_t> gate_max(gate_rows, FloatToHalfBits(0.01f));
+    const std::vector<uint16_t> down_max(down_rows, FloatToHalfBits(0.01f));
+    auto d_gate_m = upload(gate_max.data(), gate_max.size() * 2);
+    auto d_up_m = upload(gate_max.data(), gate_max.size() * 2);
+    auto d_down_m = upload(down_max.data(), down_max.size() * 2);
+    std::vector<uint16_t> x(static_cast<size_t>(shape.rows) * dim);
+    for (size_t i = 0; i < x.size(); ++i) {
+      x[i] = FloatToBf16Bits(static_cast<float>(i * 7 % 13) / 13.0f - 0.5f);
+    }
+    auto d_x = upload(x.data(), x.size() * 2);
+    const std::vector<float> weights(static_cast<size_t>(shape.rows) * 8,
+                                     0.125f);
+    const std::vector<float> expert_scale(experts, 1.0f);
+    auto d_w = upload(weights.data(), weights.size() * 4);
+    auto d_es = upload(expert_scale.data(), expert_scale.size() * 4);
+    auto d_ws = AllocateCuda(LiteRtNvidiaMoeWorkspaceBytes(&shape));
+    auto d_out = AllocateCuda(static_cast<size_t>(shape.rows) * dim * 2);
+    LiteRtNvidiaMoeArena arena = {static_cast<const uint8_t*>(d_gate.get()),
+                                  static_cast<const uint8_t*>(d_up.get()),
+                                  static_cast<const uint8_t*>(d_down.get()),
+                                  d_gate_q.get(),
+                                  d_up_q.get(),
+                                  d_down_q.get()};
+    arena.gate_scale_max = d_gate_m.get();
+    arena.up_scale_max = d_up_m.get();
+    arena.down_scale_max = d_down_m.get();
+    arena.compact_scales = 1;
+    arena.expert_major = 1;
+    struct Routing {
+      const char* name;
+      std::vector<int32_t> indices;
+    };
+    std::vector<Routing> routings(3);
+    routings[0].name = "the same rows on every expert";
+    routings[1].name = "pseudo-random experts";
+    routings[2].name = "all rows on 8 experts";
+    uint32_t state = 12345;
+    for (int r = 0; r < shape.rows; ++r) {
+      std::vector<int32_t> chosen;
+      while (chosen.size() < 8) {
+        state = state * 1664525u + 1013904223u;
+        const int e = static_cast<int>((state >> 8) % experts);
+        if (std::find(chosen.begin(), chosen.end(), e) == chosen.end()) {
+          chosen.push_back(e);
+        }
+      }
+      for (int j = 0; j < 8; ++j) {
+        routings[0].indices.push_back((r * 8 + j) % experts);
+        routings[1].indices.push_back(chosen[j]);
+        routings[2].indices.push_back(j);
       }
     }
-    for (int j = 0; j < 8; ++j) {
-      routings[0].indices.push_back((r * 8 + j) % experts);
-      routings[1].indices.push_back(chosen[j]);
-      routings[2].indices.push_back(j);
+    cudaEvent_t start, stop;
+    cudaEventCreate(&start);
+    cudaEventCreate(&stop);
+    constexpr int kIterations = 20;
+    for (const Routing& routing : routings) {
+      auto d_idx = upload(routing.indices.data(), routing.indices.size() * 4);
+      for (const int unique_rows : {0, 1}) {
+        LiteRtNvidiaMoeShape timed = shape;
+        timed.unique_rows = unique_rows;
+        ASSERT_LE(LiteRtNvidiaMoeWorkspaceBytes(&timed),
+                  LiteRtNvidiaMoeWorkspaceBytes(&shape));
+        const auto launch = [&]() {
+          return LiteRtNvidiaLaunchMoeInt4Block(
+              &timed, &arena, d_x.get(),
+              static_cast<const int32_t*>(d_idx.get()),
+              static_cast<const float*>(d_w.get()),
+              static_cast<const float*>(d_es.get()), d_ws.get(), d_out.get(),
+              nullptr);
+        };
+        // A few launches so the clocks are up.
+        for (int i = 0; i < 10; ++i) ASSERT_EQ(launch(), cudaSuccess);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        cudaEventRecord(start);
+        for (int i = 0; i < kIterations; ++i) ASSERT_EQ(launch(), cudaSuccess);
+        cudaEventRecord(stop);
+        ASSERT_EQ(cudaEventSynchronize(stop), cudaSuccess);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, start, stop);
+        std::printf(
+            "moe prefill, 1024 rows, %d experts of %d, %-29s unique_rows=%d "
+            "%8.1f us\n",
+            experts, hidden, routing.name, unique_rows,
+            ms * 1000.0f / kIterations);
+      }
     }
+    cudaEventDestroy(start);
+    cudaEventDestroy(stop);
   }
-  cudaEvent_t start, stop;
-  cudaEventCreate(&start);
-  cudaEventCreate(&stop);
-  constexpr int kIterations = 20;
-  for (const Routing& routing : routings) {
-    auto d_idx = upload(routing.indices.data(), routing.indices.size() * 4);
-    const auto launch = [&]() {
-      return LiteRtNvidiaLaunchMoeInt4Block(
-          &shape, &arena, d_x.get(), static_cast<const int32_t*>(d_idx.get()),
-          static_cast<const float*>(d_w.get()),
-          static_cast<const float*>(d_es.get()), d_ws.get(), d_out.get(),
-          nullptr);
-    };
-    // A few launches so the clocks are up.
-    for (int i = 0; i < 10; ++i) ASSERT_EQ(launch(), cudaSuccess);
-    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-    cudaEventRecord(start);
-    for (int i = 0; i < kIterations; ++i) ASSERT_EQ(launch(), cudaSuccess);
-    cudaEventRecord(stop);
-    ASSERT_EQ(cudaEventSynchronize(stop), cudaSuccess);
-    float ms = 0.0f;
-    cudaEventElapsedTime(&ms, start, stop);
-    std::printf("moe prefill, 1024 rows, %-24s %8.1f us\n", routing.name,
-                ms * 1000.0f / kIterations);
-  }
-  cudaEventDestroy(start);
-  cudaEventDestroy(stop);
 }
 
 TEST(Int4BlockGemvTest, RejectsInvalidArguments) {
@@ -1569,14 +1754,33 @@ TEST(Int4BlockGemvTest, MoeLayerBlockMatchesItsParts) {
     ASSERT_GT(block_bytes, LiteRtNvidiaMoeWorkspaceBytes(&shape));
     auto d_ws_block = AllocateCuda(block_bytes);
     auto d_y = AllocateCuda(out_bytes);
-    ASSERT_EQ(
-        LiteRtNvidiaLaunchMoeLayerBlock(
-            &shape, &arena, d_x.get(), static_cast<const float*>(d_es.get()),
-            static_cast<const float*>(d_rn.get()), router_multiplier,
-            static_cast<const float*>(d_en.get()), eps, /*renormalize=*/1,
-            &params, d_ws_block.get(), d_y.get(), main_stream),
-        cudaSuccess);
-    ASSERT_EQ(cudaStreamSynchronize(main_stream), cudaSuccess);
+    // The block with each token's row scaled once for the experts' GEMM,
+    // then with the rows gathered ahead of it, once per routed expert (the
+    // launch whose output is read below): the same bits, norms and epilogue
+    // included. A few rows (decode) take neither way.
+    std::vector<uint16_t> y_unique_rows(x.size()), y_gathered_ahead(x.size());
+    for (const int unique_rows : {1, 0}) {
+      LiteRtNvidiaMoeShape block_shape = shape;
+      block_shape.unique_rows = unique_rows;
+      ASSERT_LE(
+          LiteRtNvidiaMoeBlockWorkspaceBytes(&block_shape, dense_hidden, 1),
+          block_bytes);
+      ASSERT_EQ(cudaMemset(d_y.get(), 0xff, out_bytes), cudaSuccess);
+      ASSERT_EQ(
+          LiteRtNvidiaLaunchMoeLayerBlock(
+              &block_shape, &arena, d_x.get(),
+              static_cast<const float*>(d_es.get()),
+              static_cast<const float*>(d_rn.get()), router_multiplier,
+              static_cast<const float*>(d_en.get()), eps, /*renormalize=*/1,
+              &params, d_ws_block.get(), d_y.get(), main_stream),
+          cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(main_stream), cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(unique_rows != 0 ? y_unique_rows.data()
+                                            : y_gathered_ahead.data(),
+                           d_y.get(), out_bytes, cudaMemcpyDeviceToHost),
+                cudaSuccess);
+    }
+    EXPECT_EQ(y_unique_rows, y_gathered_ahead) << "rows " << rows;
     std::vector<uint16_t> moe(x.size()), dense(x.size()), y(x.size());
     ASSERT_EQ(
         cudaMemcpy(moe.data(), d_moe.get(), out_bytes, cudaMemcpyDeviceToHost),
