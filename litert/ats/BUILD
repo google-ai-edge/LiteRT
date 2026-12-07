@@ -2636,6 +2636,7 @@ cc_test(
         "//litert/test:simple_buffer",
         "//litert/test/generators",
         "//litert/test/generators:common",
+        "//litert/test/generators:reference_evaluator",
         "//tflite/schema:schema_fbs",
         "@com_google_absl//absl/flags:flag",
         "@com_google_absl//absl/flags:parse",
