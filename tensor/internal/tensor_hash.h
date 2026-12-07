@@ -23,6 +23,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
@@ -44,6 +45,8 @@ inline void FnvMixBytes(uint64_t* hash_state, const void* data, size_t len) {
 
 template <typename T>
 inline void FnvMixScalar(uint64_t* hash_state, const T& val) {
+  static_assert(std::is_trivially_copyable_v<T>,
+                "FnvMixScalar requires a trivially copyable type");
   FnvMixBytes(hash_state, &val, sizeof(T));
 }
 
