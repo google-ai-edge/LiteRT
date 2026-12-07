@@ -9,6 +9,8 @@ path of the built library is printed. Works on Linux and Windows, optionally wit
                                           (its dependencies are fetched into it if missing).
   --repo_env=LITERT_DAWN_CMAKE_ARGS=...   Extra Dawn CMake options, space separated,
                                           e.g. "-DDAWN_USE_X11=ON -DDAWN_ENABLE_OPENGLES=ON".
+
+Without `--config=dawn_from_source`, LITERT_DAWN_SRC_DIR only uses the local checkout's headers.
 """
 
 _DAWN_VERSION = "20260720.160313"
@@ -168,7 +170,7 @@ def _dawn_repo_impl(rctx):
                 fail("Patching Dawn failed:\n%s\n%s\n%s" % (cmd, result.stdout, result.stderr))
         rctx.delete("BUILD.bazel")
 
-    if local_dir or rctx.getenv(_ENV_BUILD, "0") not in ["", "0"]:
+    if rctx.getenv(_ENV_BUILD, "0") not in ["", "0"]:
         # buildifier: disable=print
         print("Dawn built from source: %s" % rctx.path(_build_dawn(rctx, src)))
     rctx.symlink(rctx.attr.build_file, "BUILD.bazel")

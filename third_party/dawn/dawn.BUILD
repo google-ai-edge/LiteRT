@@ -64,6 +64,7 @@ genrule(
 cc_library(
     name = "webgpu_headers",
     hdrs = [
+        ":generate_dawn_version",
         ":generate_webgpu",
         ":generate_webgpu_cpp",
     ] + glob([
@@ -82,6 +83,7 @@ cc_library(
 cc_library(
     name = "dawn_headers",
     hdrs = [
+        ":generate_dawn_version",
         ":generate_webgpu",
     ] + glob([
         "include/**/*.h",
