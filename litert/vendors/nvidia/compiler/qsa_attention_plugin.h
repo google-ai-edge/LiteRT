@@ -44,11 +44,17 @@ nvinfer1::IPluginV3* CreateQsaIndexerPlugin(int32_t block_topk,
 //   output  [1, S, H_q, D] in q's type
 // With k_scale and v_scale (both positive) k and v are INT8 tensors of
 // symmetric per-tensor quantization instead, read as they are: a key is
-// k_scale times its value, a value v_scale times its. Null for scales that
-// are not both 0 or both positive and finite.
+// k_scale times its value, a value v_scale times its. When int8_tiled is
+// non-zero (with INT8 caches held as rows, i.e. !value_columns), multi-row
+// steps run on the tensor-core tile path (1 = single-pass FP16 weights,
+// 2 = high-precision split weights and native BF16 tensor cores for BF16
+// queries); the mode is serialized so deserialized engines always run the plan
+// their workspace was sized for. Null for scales that are not both 0 or both
+// positive and finite.
 nvinfer1::IPluginV3* CreateQsaAttentionPlugin(float scale, bool value_columns,
                                               float k_scale = 0.0f,
-                                              float v_scale = 0.0f) noexcept;
+                                              float v_scale = 0.0f,
+                                              int32_t int8_tiled = 0) noexcept;
 
 // Referenced by the dispatch library so the creators' registration objects
 // are retained when linking the shared library used for engine

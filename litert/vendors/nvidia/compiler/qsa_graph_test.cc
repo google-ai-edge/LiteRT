@@ -772,6 +772,7 @@ TEST(QsaGraphTest, Int8CachesRowsMatchColumnsBitForBit) {
     Session rows_session;
     {
       ScopedEnvVar env("LITERT_NVIDIA_TENSORRT_INT8_VALUE_CACHE_ROWS", nullptr);
+      ScopedEnvVar tiled("LITERT_NVIDIA_QSA_INT8_TILED", "0");
       ASSERT_NO_FATAL_FAILURE(
           rows_session.Build(&block, scenario.tokens, scenario.in_place));
     }
@@ -937,6 +938,135 @@ TEST(QsaGraphTest, Int8CachesNativeLayoutAndReadOnlyDrafter) {
   const std::vector<uint8_t> cols_out =
       run_read_only(*cols_built, v_cols, /*expect_rows=*/false);
   EXPECT_EQ(rows_out, cols_out);
+}
+
+// LITERT_NVIDIA_QSA_INT8_TILED (unset / 2 = high-precision split-weight tiled,
+// 1 = single-pass FP16 tiled, 0 = CUDA-core FP32) routes multi-row INT8 sparse
+// attention over row-major caches through the selected path while leaving
+// single-row decode and caches/indexer outputs bit-for-bit identical across
+// all three modes.
+TEST(QsaGraphTest, Int8TiledPrefillAndBitIdenticalDecode) {
+  // Decode (tokens = 1): bit-for-bit identical across unset (=2), "1", and "0".
+  {
+    BlockGraph block(/*tokens=*/1, /*int8=*/true);
+    Session high_session, fast_session, off_session;
+    {
+      ScopedEnvVar tiled("LITERT_NVIDIA_QSA_INT8_TILED", nullptr);
+      ASSERT_NO_FATAL_FAILURE(high_session.Build(&block, 1, /*in_place=*/true));
+    }
+    {
+      ScopedEnvVar tiled("LITERT_NVIDIA_QSA_INT8_TILED", "1");
+      ASSERT_NO_FATAL_FAILURE(fast_session.Build(&block, 1, /*in_place=*/true));
+    }
+    {
+      ScopedEnvVar tiled("LITERT_NVIDIA_QSA_INT8_TILED", "0");
+      ASSERT_NO_FATAL_FAILURE(off_session.Build(&block, 1, /*in_place=*/true));
+    }
+    CheckLowered(high_session, /*int8_caches=*/true,
+                 /*int8_value_columns=*/false);
+    CheckLowered(fast_session, /*int8_caches=*/true,
+                 /*int8_value_columns=*/false);
+    CheckLowered(off_session, /*int8_caches=*/true,
+                 /*int8_value_columns=*/false);
+    State high_state = RandomState(41);
+    State fast_state = high_state;
+    State off_state = high_state;
+    for (int start = 101; start <= 110; ++start) {
+      ASSERT_NO_FATAL_FAILURE(
+          Step(high_session, block, high_state, 1, start, 1, 600 + start));
+      ASSERT_NO_FATAL_FAILURE(
+          Step(fast_session, block, fast_state, 1, start, 1, 600 + start));
+      ASSERT_NO_FATAL_FAILURE(
+          Step(off_session, block, off_state, 1, start, 1, 600 + start));
+      for (int out = 0; out < 6; ++out) {
+        EXPECT_EQ(high_session.Output(out), off_session.Output(out))
+            << "decode high output " << out << " start " << start;
+        EXPECT_EQ(fast_session.Output(out), off_session.Output(out))
+            << "decode fast output " << out << " start " << start;
+      }
+    }
+  }
+
+  // Prefill (tokens = 16, including a right-padded chunk): caches and indexer
+  // outputs stay bit-identical across unset (=2), "1", and "0"; default (=2)
+  // matches "0" much more tightly in relative RMS than "1" (with individual
+  // BF16-rounded elements within 1 BF16 ULP).
+  {
+    BlockGraph block(/*tokens=*/16, /*int8=*/true);
+    Session high_session, fast_session, off_session;
+    {
+      ScopedEnvVar tiled("LITERT_NVIDIA_QSA_INT8_TILED", nullptr);
+      ASSERT_NO_FATAL_FAILURE(
+          high_session.Build(&block, 16, /*in_place=*/true));
+    }
+    {
+      ScopedEnvVar tiled("LITERT_NVIDIA_QSA_INT8_TILED", "1");
+      ASSERT_NO_FATAL_FAILURE(
+          fast_session.Build(&block, 16, /*in_place=*/true));
+    }
+    {
+      ScopedEnvVar tiled("LITERT_NVIDIA_QSA_INT8_TILED", "0");
+      ASSERT_NO_FATAL_FAILURE(off_session.Build(&block, 16, /*in_place=*/true));
+    }
+    CheckLowered(high_session, /*int8_caches=*/true,
+                 /*int8_value_columns=*/false);
+    CheckLowered(fast_session, /*int8_caches=*/true,
+                 /*int8_value_columns=*/false);
+    CheckLowered(off_session, /*int8_caches=*/true,
+                 /*int8_value_columns=*/false);
+    State high_state = RandomState(42);
+    std::fill(high_state.ring.begin(), high_state.ring.end(), 0.0f);
+    State fast_state = high_state;
+    State off_state = high_state;
+    const std::vector<std::pair<int, int>> chunks = {
+        {0, 16}, {16, 16}, {32, 13}};
+    uint32_t seed = 700;
+    for (const auto& [start, valid] : chunks) {
+      ++seed;
+      ASSERT_NO_FATAL_FAILURE(
+          Step(high_session, block, high_state, 16, start, valid, seed));
+      ASSERT_NO_FATAL_FAILURE(
+          Step(fast_session, block, fast_state, 16, start, valid, seed));
+      ASSERT_NO_FATAL_FAILURE(
+          Step(off_session, block, off_state, 16, start, valid, seed));
+      for (int out = 1; out < 6; ++out) {
+        EXPECT_EQ(high_session.Output(out), off_session.Output(out))
+            << "prefill high output " << out << " start " << start;
+        EXPECT_EQ(fast_session.Output(out), off_session.Output(out))
+            << "prefill fast output " << out << " start " << start;
+      }
+      const auto high_attn = FromBytes<float>(high_session.Output(0));
+      const auto fast_attn = FromBytes<float>(fast_session.Output(0));
+      const auto off_attn = FromBytes<float>(off_session.Output(0));
+      ASSERT_EQ(high_attn.size(), off_attn.size());
+      ASSERT_EQ(fast_attn.size(), off_attn.size());
+      double high_err_sq = 0.0;
+      double fast_err_sq = 0.0;
+      double ref_sq = 0.0;
+      for (size_t i = 0; i < off_attn.size(); ++i) {
+        EXPECT_NEAR(fast_attn[i], off_attn[i],
+                    1e-2f * (1.0f + std::fabs(off_attn[i])))
+            << "prefill fast attn " << i << " start " << start;
+        EXPECT_NEAR(high_attn[i], off_attn[i],
+                    1e-2f * (1.0f + std::fabs(off_attn[i])))
+            << "prefill high attn " << i << " start " << start;
+        const double dh = static_cast<double>(high_attn[i]) -
+                          static_cast<double>(off_attn[i]);
+        const double df = static_cast<double>(fast_attn[i]) -
+                          static_cast<double>(off_attn[i]);
+        high_err_sq += dh * dh;
+        fast_err_sq += df * df;
+        ref_sq +=
+            static_cast<double>(off_attn[i]) * static_cast<double>(off_attn[i]);
+      }
+      const double high_rel_rms = ref_sq > 0.0 ? std::sqrt(high_err_sq / ref_sq)
+                                               : std::sqrt(high_err_sq);
+      const double fast_rel_rms = ref_sq > 0.0 ? std::sqrt(fast_err_sq / ref_sq)
+                                               : std::sqrt(fast_err_sq);
+      EXPECT_LT(high_rel_rms, 5e-4) << "start " << start;
+      EXPECT_LE(high_rel_rms, fast_rel_rms) << "start " << start;
+    }
+  }
 }
 
 }  // namespace

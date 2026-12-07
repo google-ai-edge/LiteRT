@@ -88,7 +88,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 35;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 36;
 
 enum class PartitionPolicy {
   kDefault,
@@ -729,6 +729,12 @@ std::string BuildCompilerSdkVersion() {
       // =0: keep INT8 sparse-attention value caches as [B, H, D, S] columns
       // instead of [B, H, S, D] rows.
       "LITERT_NVIDIA_TENSORRT_INT8_VALUE_CACHE_ROWS",
+      // =0: CUDA-core FP32 path; =1: single-pass FP16 tiled path; =2 or unset:
+      // high-precision split-weight tiled path.
+      "LITERT_NVIDIA_QSA_INT8_TILED",
+      // =0: lower INT8 cache updates via scatter instead of the cache-write
+      // plugin (which also disables transposed INT8 value caches).
+      "LITERT_NVIDIA_TENSORRT_INT8_CACHE_WRITE",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {

@@ -284,9 +284,13 @@ class QsaIndexerPluginCreator final : public nvinfer1::IPluginCreatorV3One {
 
 constexpr char kAttentionName[] = "LiteRtNvidiaQsaAttention";
 // The scales of INT8 caches travel as their bits, both 0 for float caches (an
-// engine built before the fields existed reads them as 0).
-constexpr std::array<const char*, 4> kAttentionFields = {
-    "scale_bits", "value_columns", "k_scale_bits", "v_scale_bits"};
+// engine built before the fields existed reads them as 0). `int8_tiled` is
+// serialized so deserialized engines always run the plan their workspace was
+// sized for (0 for older engines without the field, 1 for single-pass FP16
+// tiled, 2 for high-precision split-weight tiled).
+constexpr std::array<const char*, 5> kAttentionFields = {
+    "scale_bits", "value_columns", "k_scale_bits", "v_scale_bits",
+    "int8_tiled"};
 
 enum AttentionInput {
   kAttendQ = 0,
@@ -297,10 +301,10 @@ enum AttentionInput {
   kAttendInputs,
 };
 
-class QsaAttentionPlugin final : public QsaPluginBase<4> {
+class QsaAttentionPlugin final : public QsaPluginBase<5> {
  public:
-  explicit QsaAttentionPlugin(const IntFields<4>& fields) noexcept
-      : QsaPluginBase<4>(fields) {}
+  explicit QsaAttentionPlugin(const IntFields<5>& fields) noexcept
+      : QsaPluginBase<5>(fields) {}
 
   nvinfer1::IPluginV3* clone() noexcept override {
     return new (std::nothrow) QsaAttentionPlugin(fields_);
@@ -434,6 +438,9 @@ class QsaAttentionPlugin final : public QsaPluginBase<4> {
     params->scale = BitsFloat(static_cast<uint32_t>(fields_[0]));
     params->k_scale = BitsFloat(static_cast<uint32_t>(fields_[2]));
     params->v_scale = BitsFloat(static_cast<uint32_t>(fields_[3]));
+    params->int8_tiled = (Int8Caches() && fields_[1] == 0 && fields_[4] != 0)
+                             ? (fields_[4] == 1 ? 1 : 2)
+                             : 0;
     return LiteRtNvidiaQsaAttentionSupports(params);
   }
 
@@ -451,7 +458,7 @@ class QsaAttentionPluginCreator final : public nvinfer1::IPluginCreatorV3One {
       nvinfer1::TensorRTPhase phase) noexcept override {
     static_cast<void>(name);
     static_cast<void>(phase);
-    IntFields<4> values(kAttentionFields);
+    IntFields<5> values(kAttentionFields);
     if (!values.Read(fields)) return nullptr;
     return new (std::nothrow) QsaAttentionPlugin(values);
   }
@@ -467,7 +474,7 @@ class QsaAttentionPluginCreator final : public nvinfer1::IPluginCreatorV3One {
   }
 
  private:
-  IntFields<4> fields_;
+  IntFields<5> fields_;
 };
 
 }  // namespace
@@ -484,19 +491,22 @@ nvinfer1::IPluginV3* CreateQsaIndexerPlugin(int32_t block_topk,
 }
 
 nvinfer1::IPluginV3* CreateQsaAttentionPlugin(float scale, bool value_columns,
-                                              float k_scale,
-                                              float v_scale) noexcept {
+                                              float k_scale, float v_scale,
+                                              int32_t int8_tiled) noexcept {
   // Float caches have no scales; INT8 caches two positive ones.
   const bool int8_caches = k_scale != 0.0f || v_scale != 0.0f;
   if (int8_caches && !(std::isfinite(k_scale) && std::isfinite(v_scale) &&
                        k_scale > 0.0f && v_scale > 0.0f)) {
     return nullptr;
   }
-  IntFields<4> fields(kAttentionFields);
+  IntFields<5> fields(kAttentionFields);
   fields[0] = static_cast<int32_t>(FloatBits(scale));
   fields[1] = value_columns ? 1 : 0;
   fields[2] = int8_caches ? static_cast<int32_t>(FloatBits(k_scale)) : 0;
   fields[3] = int8_caches ? static_cast<int32_t>(FloatBits(v_scale)) : 0;
+  fields[4] = (int8_caches && !value_columns && int8_tiled != 0)
+                  ? (int8_tiled == 1 ? 1 : 2)
+                  : 0;
   return new (std::nothrow) QsaAttentionPlugin(fields);
 }
 

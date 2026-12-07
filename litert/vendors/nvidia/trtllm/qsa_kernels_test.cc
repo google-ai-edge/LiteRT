@@ -1114,6 +1114,7 @@ struct AttentionCase {
   // Of INT8 caches.
   float k_scale = 0.0f;
   float v_scale = 0.0f;
+  int32_t int8_tiled = 0;
   bool bool_mask = true;
   std::vector<float> q, k, v;
   std::vector<int32_t> topk;
@@ -1158,6 +1159,7 @@ std::vector<float> RunAttention(const AttentionCase& c,
   params.scale = s.scale;
   params.k_scale = c.k_scale;
   params.v_scale = c.v_scale;
+  params.int8_tiled = c.int8_tiled;
   EXPECT_TRUE(LiteRtNvidiaQsaAttentionSupports(&params));
   const Typed q = AsType(c.q, c.q_type);
   const Typed k = AsCache(c.k, c.cache_type, c.k_scale);
@@ -1189,11 +1191,12 @@ void CheckAttention(AttentionCase c, const std::string& what) {
   const std::vector<float> want = ref::SparseAttention(
       c.shape, c.q, c.k, c.v, c.topk,
       [&](int row, int token) { return mask.Visible(row, token); });
-  // Several rows over FP16 caches run on tensor cores with FP16 queries and
-  // probabilities.
-  const bool tensor_cores = c.shape.rows > 1 &&
-                            c.cache_type == kLiteRtNvidiaQsaFloat16 &&
-                            !c.shape.value_columns;
+  // Several rows over FP16 caches (or INT8 caches with int8_tiled != 0) run on
+  // tensor cores.
+  const bool tensor_cores =
+      c.shape.rows > 1 && !c.shape.value_columns &&
+      (c.cache_type == kLiteRtNvidiaQsaFloat16 ||
+       (c.cache_type == kLiteRtNvidiaQsaCacheInt8 && c.int8_tiled != 0));
   const float tolerance = c.q_type == kLiteRtNvidiaQsaBFloat16 ? 1e-2f
                           : c.q_type == kLiteRtNvidiaQsaFloat16 || tensor_cores
                               ? 2e-3f
@@ -1526,6 +1529,550 @@ TEST(QsaAttentionTest, Int8CachesMatchTheReferenceAndFloatCachesOfTheirReals) {
                                  << " values, the widest difference " << widest;
       }
     }
+  }
+}
+
+// INT8 tiled attention (int8_tiled = 1, values as rows) unpacks INT8 cache
+// elements to exact FP16 integers and folds k_scale into scale and v_scale
+// into the normalized output: bit-for-bit identical to FP16 tiled over caches
+// holding the same integers (across both splits == 1 and splits > 1), while
+// int8_tiled = 0 stays bit-for-bit identical to the FP32 CUDA-core path.
+TEST(QsaAttentionTest, Int8TiledMatchesFp16TiledBitForBit) {
+  int seed = 800;
+  for (int dim : {64, 128, 256}) {
+    for (int rows : {2, 16, 17}) {
+      for (int32_t q_type : {kLiteRtNvidiaQsaFloat32, kLiteRtNvidiaQsaFloat16,
+                             kLiteRtNvidiaQsaBFloat16}) {
+        ++seed;
+        ref::AttentionShape shape;
+        shape.rows = rows;
+        shape.kv_heads = std::vector<int>{1, 2, 4}[seed % 3];
+        shape.q_heads = shape.kv_heads * std::vector<int>{1, 4, 8}[seed % 3];
+        shape.head_dim = dim;
+        shape.cache_len = std::vector<int>{2048, 4099, 8192}[seed % 3];
+        shape.block_topk = std::vector<int>{8, 64, 256}[seed % 3];
+        shape.scale = 1.0f / std::sqrt(static_cast<float>(dim));
+        shape.value_columns = false;
+
+        AttentionCase int8_case = MakeAttentionCase(shape, seed);
+        int8_case.q_type = q_type;
+        int8_case.cache_type = kLiteRtNvidiaQsaCacheInt8;
+        int8_case.k_scale = 0.0067f;
+        int8_case.v_scale = q_type == kLiteRtNvidiaQsaFloat32 ? 0.0113f : 1.0f;
+        int8_case.int8_tiled = 1;
+        int8_case.bool_mask = seed % 2 == 0;
+        const int pos0 = shape.cache_len - rows - (seed % 7);
+        int8_case.mask.Causal(pos0, rows, seed % 4 == 0 ? 1001 : 0);
+        // Leave a hidden key in a few blocks to exercise partly-seen masks.
+        for (int r = 0; r < rows; ++r) {
+          if (pos0 + r > 20) int8_case.mask.Set(r, 13, false);
+        }
+        SelectRandomBlocks(int8_case, pos0, seed);
+        // Keep exact quantized integer values in k and v so FP16 holds the
+        // identical integers without rounding.
+        const Typed k_q =
+            AsCache(int8_case.k, kLiteRtNvidiaQsaCacheInt8, int8_case.k_scale);
+        const Typed v_q =
+            AsCache(int8_case.v, kLiteRtNvidiaQsaCacheInt8, int8_case.v_scale);
+        std::vector<float> k_ints(k_q.bytes.size()), v_ints(v_q.bytes.size());
+        for (size_t i = 0; i < k_q.bytes.size(); ++i) {
+          k_ints[i] = static_cast<float>(static_cast<int8_t>(k_q.bytes[i]));
+          v_ints[i] = static_cast<float>(static_cast<int8_t>(v_q.bytes[i]));
+        }
+
+        AttentionCase fp16_case = int8_case;
+        fp16_case.cache_type = kLiteRtNvidiaQsaFloat16;
+        fp16_case.shape.scale = shape.scale * int8_case.k_scale;
+        fp16_case.k_scale = 0.0f;
+        fp16_case.v_scale = 0.0f;
+        fp16_case.int8_tiled = 0;
+        fp16_case.k = k_ints;
+        fp16_case.v = v_ints;
+
+        const std::vector<float> got_int8 = RunAttention(int8_case);
+        const std::vector<float> got_fp16 = RunAttention(fp16_case);
+        ASSERT_EQ(got_int8.size(), got_fp16.size());
+        const std::string what = "dim=" + std::to_string(dim) +
+                                 " rows=" + std::to_string(rows) +
+                                 " q_type=" + std::to_string(q_type);
+        size_t differing = 0;
+        for (size_t i = 0; i < got_int8.size(); ++i) {
+          const float want = q_type == kLiteRtNvidiaQsaFloat32
+                                 ? got_fp16[i] * int8_case.v_scale
+                                 : got_fp16[i];
+          if (std::memcmp(&got_int8[i], &want, sizeof(float)) != 0) {
+            ++differing;
+          }
+        }
+        EXPECT_EQ(differing, 0u) << what;
+
+        // With int8_tiled = 0, the same case stays bit-for-bit identical to
+        // FP32 caches holding the dequantized reals (the CUDA-core plan).
+        AttentionCase base_int8 = int8_case;
+        base_int8.int8_tiled = 0;
+        AttentionCase fp32_reals = base_int8;
+        fp32_reals.cache_type = kLiteRtNvidiaQsaFloat32;
+        fp32_reals.k = k_q.held;
+        fp32_reals.v = v_q.held;
+        const std::vector<float> got_base = RunAttention(base_int8);
+        const std::vector<float> got_fp32 = RunAttention(fp32_reals);
+        ASSERT_EQ(got_base.size(), got_fp32.size());
+        EXPECT_EQ(std::memcmp(got_base.data(), got_fp32.data(),
+                              got_base.size() * sizeof(float)),
+                  0)
+            << what << " (int8_tiled=0)";
+      }
+    }
+  }
+}
+
+// INT8 tiled attention (both fast mode 1 and high-precision mode 2) against
+// qsa_reference across shapes (including 1024 rows at 256k context), bool and
+// float masks, partly-seen trailing blocks, duplicate/out-of-range topk
+// entries, empty masked rows, and the row model.
+TEST(QsaAttentionTest, Int8TiledMatchesReferenceAcrossShapesAndEdgeCases) {
+  int seed = 900;
+  for (int32_t mode : {1, 2}) {
+    for (int rows : {2, 16, 17}) {
+      for (int cache_len : {2048, 32771}) {
+        for (bool use_bool : {true, false}) {
+          ++seed;
+          ref::AttentionShape shape;
+          shape.rows = rows;
+          shape.kv_heads = 2;
+          shape.q_heads = 16;
+          shape.head_dim = std::vector<int>{64, 128, 256}[seed % 3];
+          shape.cache_len = cache_len;
+          shape.block_topk = std::min(512, cache_len / 4);
+          shape.scale = 1.0f / std::sqrt(static_cast<float>(shape.head_dim));
+          shape.value_columns = false;
+
+          AttentionCase c = MakeAttentionCase(shape, seed);
+          c.q_type = (seed % 3 == 0)   ? kLiteRtNvidiaQsaFloat32
+                     : (seed % 3 == 1) ? kLiteRtNvidiaQsaFloat16
+                                       : kLiteRtNvidiaQsaBFloat16;
+          c.cache_type = kLiteRtNvidiaQsaCacheInt8;
+          c.k_scale = 0.0073f;
+          c.v_scale = 0.0131f;
+          c.int8_tiled = mode;
+          c.bool_mask = use_bool;
+          const int pos0 = cache_len - rows - 1;
+          // Leave the last row completely masked out to verify zero output.
+          c.mask.Causal(pos0, rows - 1);
+          SelectRandomBlocks(c, pos0, seed);
+          // Inject duplicate and out-of-range topk entries on row 0.
+          if (shape.block_topk >= 6) {
+            c.topk[1] = c.topk[0];
+            c.topk[2] = -1;
+            c.topk[3] = cache_len;
+            c.topk[4] = -7;
+          }
+          const std::string what = "mode=" + std::to_string(mode) +
+                                   " rows=" + std::to_string(rows) +
+                                   " cache_len=" + std::to_string(cache_len) +
+                                   (use_bool ? " bool" : " float");
+          CheckAttention(c, what);
+          const std::vector<float> got = RunAttention(c);
+          const size_t row_elems =
+              static_cast<size_t>(shape.q_heads) * shape.head_dim;
+          for (size_t i = (rows - 1) * row_elems; i < rows * row_elems; ++i) {
+            EXPECT_EQ(got[i], 0.0f) << what << " empty row " << i;
+          }
+        }
+      }
+    }
+  }
+
+  // Long-context prefill chunk: 1024 rows (13 right-padded empty rows) at 256k
+  // context with 16 query heads, 2 KV heads of 256, 512 selected blocks,
+  // verified for both tiled modes (fast FP16 and high-precision split-weight).
+  for (int32_t mode : {1, 2}) {
+    constexpr int kLongRows = 1024;
+    constexpr int kValidRows = 1011;
+    constexpr int kLongCache = 262144;
+    constexpr int kLongQ = 16;
+    constexpr int kLongKv = 2;
+    constexpr int kLongDim = 256;
+    constexpr int kLongTopk = 512;
+    ref::AttentionShape shape;
+    shape.rows = kLongRows;
+    shape.q_heads = kLongQ;
+    shape.kv_heads = kLongKv;
+    shape.head_dim = kLongDim;
+    shape.cache_len = kLongCache;
+    shape.block_topk = kLongTopk;
+    shape.scale = 1.0f / 16.0f;
+    shape.value_columns = false;
+
+    AttentionCase c = MakeAttentionCase(shape, 950);
+    c.q_type = mode == 2 ? kLiteRtNvidiaQsaFloat16 : kLiteRtNvidiaQsaBFloat16;
+    c.cache_type = kLiteRtNvidiaQsaCacheInt8;
+    c.k_scale = 0.0081f;
+    c.v_scale = 0.0157f;
+    c.int8_tiled = mode;
+    c.bool_mask = true;
+    const int pos0 = kLongCache - kLongRows - 3;
+    c.mask.Causal(pos0, kValidRows);
+    SelectRandomBlocks(c, pos0, 951);
+    c.topk[1] = c.topk[0];
+    c.topk[2] = -1;
+    c.topk[3] = kLongCache;
+
+    const std::vector<float> got = RunAttention(c);
+    const std::vector<float> q_held = AsType(c.q, c.q_type).held;
+    const std::vector<float> k_held =
+        AsCache(c.k, c.cache_type, c.k_scale).held;
+    const std::vector<float> v_held =
+        AsCache(c.v, c.cache_type, c.v_scale).held;
+    const size_t row_elems = static_cast<size_t>(kLongQ) * kLongDim;
+    ASSERT_EQ(got.size(), static_cast<size_t>(kLongRows) * row_elems);
+    for (float value : got) {
+      ASSERT_TRUE(std::isfinite(value));
+    }
+    for (int r = kValidRows; r < kLongRows; ++r) {
+      for (size_t i = 0; i < row_elems; ++i) {
+        ASSERT_EQ(got[static_cast<size_t>(r) * row_elems + i], 0.0f)
+            << "mode " << mode << " padded row " << r << " elem " << i;
+      }
+    }
+    const auto mask_view = c.mask.View(true);
+    const float tol = mode == 2 ? 2e-3f : 1e-2f;
+    for (int r : {0, 1, 7, 8, 15, 16, 511, 1010, 1011, 1023}) {
+      ref::AttentionShape one = shape;
+      one.rows = 1;
+      std::vector<float> q_row(row_elems);
+      for (int h = 0; h < kLongQ; ++h) {
+        const float* src =
+            q_held.data() + (static_cast<size_t>(h) * kLongRows + r) * kLongDim;
+        std::copy(src, src + kLongDim, q_row.data() + h * kLongDim);
+      }
+      const std::vector<int32_t> topk_row(
+          c.topk.begin() + static_cast<size_t>(r) * kLongTopk,
+          c.topk.begin() + static_cast<size_t>(r + 1) * kLongTopk);
+      const std::vector<float> want = ref::SparseAttention(
+          one, q_row, k_held, v_held, topk_row,
+          [&](int, int token) { return mask_view.Visible(r, token); });
+      const std::vector<float> slice(
+          got.begin() + static_cast<size_t>(r) * row_elems,
+          got.begin() + static_cast<size_t>(r + 1) * row_elems);
+      ExpectClose(
+          slice, want, tol,
+          "mode " + std::to_string(mode) + " 256k row " + std::to_string(r));
+    }
+  }
+
+  // Row-model visibility (linear chain) with INT8 tiled caches in both modes.
+  for (int32_t mode : {1, 2}) {
+    ref::AttentionShape shape;
+    shape.rows = 6;
+    shape.q_heads = 8;
+    shape.kv_heads = 2;
+    shape.head_dim = 128;
+    shape.cache_len = 256;
+    shape.block_topk = 8;
+    shape.scale = 0.1f;
+    shape.value_columns = false;
+    const int context = 101;
+    AttentionCase c = MakeAttentionCase(shape, 960);
+    c.cache_type = kLiteRtNvidiaQsaCacheInt8;
+    c.k_scale = 0.008f;
+    c.v_scale = 0.012f;
+    c.int8_tiled = mode;
+    c.mask.Causal(context, 6);
+    SelectRandomBlocks(c, context, 961);
+    std::vector<int32_t> context_len(6, context);
+    std::vector<int32_t> write_index(6);
+    for (int j = 0; j < 6; ++j) write_index[j] = context + j;
+    Device context_d = Upload(context_len), write_d = Upload(write_index);
+    LiteRtNvidiaQsaRows rows = {};
+    rows.context_len = static_cast<const int32_t*>(context_d.get());
+    rows.write_index = static_cast<const int32_t*>(write_d.get());
+    const std::vector<float> got_rows = RunAttention(c, &rows);
+    const std::vector<float> got_mask = RunAttention(c);
+    ExpectClose(got_rows, got_mask, mode == 2 ? 2e-4f : 1e-3f,
+                "int8 tiled row model mode " + std::to_string(mode));
+  }
+}
+
+// High-precision INT8 tiled attention (int8_tiled = 2) closes the dynamic-range
+// and softmax-weight precision gaps of single-pass FP16 tiled (int8_tiled = 1)
+// relative to the CUDA-core FP32 baseline (int8_tiled = 0):
+//   A) Late competing peaks within the +11 log2 deferred-rescaling headroom;
+//   B) Extreme BF16 query outliers (> 65504) paired with zero keys and tiny
+//      coordinates (where BF16->FP16 conversion overflows to NaN);
+//   C) Multi-split combine (splits > 1) exporting natural-log reference scores;
+//   D) All-masked leading chunks and completely empty rows.
+TEST(QsaAttentionTest, Int8TiledHighPrecisionClosesDynamicRangeAndSoftmaxGaps) {
+  const auto max_abs_diff = [](const std::vector<float>& a,
+                               const std::vector<float>& b) {
+    float best = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i) {
+      best = std::max(best, std::fabs(a[i] - b[i]));
+    }
+    return best;
+  };
+  const auto relative_rms = [](const std::vector<float>& a,
+                               const std::vector<float>& b) {
+    double err = 0.0;
+    double ref_sq = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+      const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+      err += d * d;
+      ref_sq += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+    }
+    return ref_sq > 0.0 ? std::sqrt(err / ref_sq) : std::sqrt(err);
+  };
+
+  // Case A: Early sink + competing late peaks within +10.5 log2 headroom at
+  // dim = 256 over 512 keys (128 blocks).
+  {
+    ref::AttentionShape shape;
+    shape.rows = 2;
+    shape.q_heads = 2;
+    shape.kv_heads = 1;
+    shape.head_dim = 256;
+    shape.cache_len = 512;
+    shape.block_topk = 128;
+    shape.scale = 1.0f / 16.0f;
+    shape.value_columns = false;
+
+    AttentionCase base;
+    base.shape = shape;
+    base.cache_type = kLiteRtNvidiaQsaCacheInt8;
+    base.k_scale = 0.02f;
+    base.v_scale = 0.03f;
+    base.bool_mask = true;
+    Random rng(314);
+    // Keep Q exact in FP16 so Float32 and Float16 runs exercise the exact same
+    // FP16 Q*K^T path while Float32 exposes raw unrounded attention error.
+    const std::vector<float> q_base =
+        AsType(rng.Values(shape.head_dim, -2.5f, 2.5f), kLiteRtNvidiaQsaFloat16)
+            .held;
+    base.q.reserve(static_cast<size_t>(shape.q_heads) * shape.rows *
+                   shape.head_dim);
+    for (int i = 0; i < shape.q_heads * shape.rows; ++i) {
+      base.q.insert(base.q.end(), q_base.begin(), q_base.end());
+    }
+    base.k = rng.Values(static_cast<size_t>(shape.cache_len) * shape.head_dim,
+                        -0.4f, 0.4f);
+    base.v = rng.Values(static_cast<size_t>(shape.cache_len) * shape.head_dim,
+                        -2.0f, 2.0f);
+    // Construct early key 0 and competing late keys 300 & 301 so the late keys
+    // exceed key 0 by ~7.33 natural-log units (~10.57 log2 < 11.0 headroom),
+    // placing 2^(s - ref) near 1518 (FP16 ULP = 1.0) with opposing values.
+    double sum_abs_q = 0.0;
+    for (int d = 0; d < shape.head_dim; ++d) sum_abs_q += std::fabs(q_base[d]);
+    const float unit =
+        shape.scale * base.k_scale * static_cast<float>(sum_abs_q);
+    const int c0 =
+        std::clamp(static_cast<int>(std::lround(5.0f / unit)), 1, 127);
+    const int c1 =
+        std::clamp(static_cast<int>(std::lround(12.35f / unit)), 2, 127);
+    for (int d = 0; d < shape.head_dim; ++d) {
+      const float sign = q_base[d] >= 0.0f ? 1.0f : -1.0f;
+      base.k[0 * shape.head_dim + d] = sign * c0 * base.k_scale;
+      base.k[300 * shape.head_dim + d] = sign * c1 * base.k_scale;
+      base.k[301 * shape.head_dim + d] = sign * c1 * base.k_scale;
+      // Strongly opposing values at keys 300 & 301 amplify weight rounding.
+      const float alt = (d % 2 == 0) ? 120.0f : -120.0f;
+      base.v[0 * shape.head_dim + d] = 100.0f * base.v_scale;
+      base.v[300 * shape.head_dim + d] = alt * base.v_scale;
+      base.v[301 * shape.head_dim + d] = -alt * base.v_scale;
+    }
+    base.k[300 * shape.head_dim + 0] -=
+        (q_base[0] >= 0.0f ? 1.0f : -1.0f) * base.k_scale;
+    base.k[301 * shape.head_dim + 1] -=
+        (q_base[1] >= 0.0f ? 2.0f : -2.0f) * base.k_scale;
+    base.topk.resize(static_cast<size_t>(shape.rows) * shape.block_topk);
+    for (int r = 0; r < shape.rows; ++r) {
+      for (int b = 0; b < shape.block_topk; ++b) {
+        base.topk[r * shape.block_topk + b] = b;
+      }
+    }
+    base.mask = HostMask(shape.rows, shape.cache_len);
+    base.mask.Causal(shape.cache_len - 1, shape.rows);
+
+    // Raw FP32 output (FP16-exact Q): directly observes softmax weight error.
+    base.q_type = kLiteRtNvidiaQsaFloat32;
+    base.int8_tiled = 0;
+    const std::vector<float> ref_f32 = RunAttention(base);
+    base.int8_tiled = 1;
+    const std::vector<float> fast_f32 = RunAttention(base);
+    base.int8_tiled = 2;
+    const std::vector<float> high_f32 = RunAttention(base);
+    const float max_fast_f32 = max_abs_diff(fast_f32, ref_f32);
+    const float max_high_f32 = max_abs_diff(high_f32, ref_f32);
+    EXPECT_GT(max_fast_f32, 2e-4f);
+    ExpectClose(high_f32, ref_f32, 5e-5f, "case A FP32 out");
+    EXPECT_LT(max_high_f32, max_fast_f32 * 0.05f);
+
+    // FP16 output (the runtime activation type): stays tight and cuts both max
+    // abs and relative RMS error by > 50x versus single-pass FP16 weights.
+    base.q_type = kLiteRtNvidiaQsaFloat16;
+    base.int8_tiled = 0;
+    const std::vector<float> ref_f16 = RunAttention(base);
+    base.int8_tiled = 1;
+    const std::vector<float> fast_f16 = RunAttention(base);
+    base.int8_tiled = 2;
+    const std::vector<float> high_f16 = RunAttention(base);
+    EXPECT_GT(max_abs_diff(fast_f16, ref_f16), 2e-4f);
+    ExpectClose(high_f16, ref_f16, 2e-4f, "case A FP16 out");
+    const double rrms_fast_f16 = relative_rms(fast_f16, ref_f16);
+    const double rrms_high_f16 = relative_rms(high_f16, ref_f16);
+    EXPECT_LT(rrms_high_f16, 2e-3);
+    EXPECT_LT(rrms_high_f16, rrms_fast_f16 * 0.02);
+  }
+
+  // Case B: Extreme BF16 query outlier (80000.0 > FP16 max 65504) paired with
+  // zero key coordinate and tiny (~1e-5) coordinates. Single-pass FP16 tiled
+  // overflows Q to +Inf and produces NaN; high-precision native BF16 stays
+  // finite and matches the CUDA-core baseline tightly.
+  {
+    ref::AttentionShape shape;
+    shape.rows = 2;
+    shape.q_heads = 2;
+    shape.kv_heads = 1;
+    shape.head_dim = 256;
+    shape.cache_len = 64;
+    shape.block_topk = 16;
+    shape.scale = 1.0f / 16.0f;
+    shape.value_columns = false;
+
+    AttentionCase base;
+    base.shape = shape;
+    base.q_type = kLiteRtNvidiaQsaBFloat16;
+    base.cache_type = kLiteRtNvidiaQsaCacheInt8;
+    base.k_scale = 0.02f;
+    base.v_scale = 0.03f;
+    base.bool_mask = true;
+    Random rng(415);
+    base.q = rng.Values(
+        static_cast<size_t>(shape.q_heads) * shape.rows * shape.head_dim,
+        -2e-5f, 2e-5f);
+    for (int h = 0; h < shape.q_heads; ++h) {
+      for (int r = 0; r < shape.rows; ++r) {
+        base.q[(static_cast<size_t>(h) * shape.rows + r) * shape.head_dim] =
+            80000.0f;
+      }
+    }
+    base.k = rng.Values(static_cast<size_t>(shape.cache_len) * shape.head_dim,
+                        -1.5f, 1.5f);
+    base.k[0] = 0.0f;  // triggers (+Inf) * 0 = NaN on BF16->FP16 conversion
+    base.v = rng.Values(static_cast<size_t>(shape.cache_len) * shape.head_dim,
+                        -3.5f, 3.5f);
+    base.topk.resize(static_cast<size_t>(shape.rows) * shape.block_topk);
+    for (int r = 0; r < shape.rows; ++r) {
+      for (int b = 0; b < shape.block_topk; ++b) {
+        base.topk[r * shape.block_topk + b] = b;
+      }
+    }
+    base.mask = HostMask(shape.rows, shape.cache_len);
+    base.mask.Causal(shape.cache_len - 1, shape.rows);
+
+    base.int8_tiled = 0;
+    const std::vector<float> ref_out = RunAttention(base);
+    base.int8_tiled = 1;
+    const std::vector<float> fast_out = RunAttention(base);
+    base.int8_tiled = 2;
+    const std::vector<float> high_out = RunAttention(base);
+    bool fast_has_non_finite = false;
+    for (float x : fast_out) {
+      if (!std::isfinite(x)) {
+        fast_has_non_finite = true;
+        break;
+      }
+    }
+    EXPECT_TRUE(fast_has_non_finite);
+    for (float x : high_out) {
+      ASSERT_TRUE(std::isfinite(x));
+    }
+    ExpectClose(high_out, ref_out, 2e-4f, "case B BF16 outlier");
+  }
+
+  // Case C: Multi-split combine (splits > 1, natural-log reference export).
+  for (int32_t q_type : {kLiteRtNvidiaQsaFloat32, kLiteRtNvidiaQsaFloat16,
+                         kLiteRtNvidiaQsaBFloat16}) {
+    ref::AttentionShape shape;
+    shape.rows = 4;
+    shape.q_heads = 16;
+    shape.kv_heads = 2;
+    shape.head_dim = 256;
+    shape.cache_len = 8192;
+    shape.block_topk = 512;
+    shape.scale = 1.0f / 16.0f;
+    shape.value_columns = false;
+
+    AttentionCase c = MakeAttentionCase(shape, 520 + q_type);
+    c.q_type = q_type;
+    if (q_type == kLiteRtNvidiaQsaFloat32) {
+      c.q = AsType(c.q, kLiteRtNvidiaQsaFloat16).held;
+    }
+    c.cache_type = kLiteRtNvidiaQsaCacheInt8;
+    c.k_scale = 0.008f;
+    c.v_scale = 0.015f;
+    c.bool_mask = true;
+    const int pos0 = shape.cache_len - shape.rows - 3;
+    c.mask.Causal(pos0, shape.rows);
+    SelectRandomBlocks(c, pos0, 530 + q_type);
+
+    c.int8_tiled = 0;
+    const std::vector<float> ref_out = RunAttention(c);
+    c.int8_tiled = 2;
+    const std::vector<float> high_out = RunAttention(c);
+    const std::string what = "case C splits>1 q_type=" + std::to_string(q_type);
+    const float tol = q_type == kLiteRtNvidiaQsaFloat32   ? 2e-4f
+                      : q_type == kLiteRtNvidiaQsaFloat16 ? 1.5e-3f
+                                                          : 1e-2f;
+    ExpectClose(high_out, ref_out, tol, what);
+    EXPECT_LT(relative_rms(high_out, ref_out), 5e-4) << what;
+  }
+
+  // Case D: Leading all-masked chunks (reference stays -INFINITY across chunks
+  // before the first visible key) and a completely masked row (exact zeros,
+  // never NaN).
+  for (int32_t q_type : {kLiteRtNvidiaQsaFloat16, kLiteRtNvidiaQsaBFloat16}) {
+    ref::AttentionShape shape;
+    shape.rows = 3;
+    shape.q_heads = 4;
+    shape.kv_heads = 1;
+    shape.head_dim = 128;
+    shape.cache_len = 128;
+    shape.block_topk = 16;
+    shape.scale = 1.0f / std::sqrt(128.0f);
+    shape.value_columns = false;
+
+    AttentionCase c = MakeAttentionCase(shape, 610 + q_type);
+    c.q_type = q_type;
+    c.cache_type = kLiteRtNvidiaQsaCacheInt8;
+    c.k_scale = 0.01f;
+    c.v_scale = 0.02f;
+    c.bool_mask = true;
+    c.topk.resize(static_cast<size_t>(shape.rows) * shape.block_topk);
+    for (int r = 0; r < shape.rows; ++r) {
+      for (int b = 0; b < shape.block_topk; ++b) {
+        c.topk[r * shape.block_topk + b] = b;
+      }
+    }
+    // Row 0 sees tokens [0, 32) (chunks 0..1), row 1 sees only [32, 64)
+    // (chunks 0..1 are completely masked for row 1!), row 2 sees nothing.
+    c.mask = HostMask(shape.rows, shape.cache_len);
+    for (int t = 0; t < 32; ++t) c.mask.Set(0, t, true);
+    for (int t = 32; t < 64; ++t) c.mask.Set(1, t, true);
+
+    c.int8_tiled = 0;
+    const std::vector<float> ref_out = RunAttention(c);
+    c.int8_tiled = 2;
+    const std::vector<float> high_out = RunAttention(c);
+    for (float x : high_out) ASSERT_TRUE(std::isfinite(x));
+    const size_t row_elems =
+        static_cast<size_t>(shape.q_heads) * shape.head_dim;
+    for (size_t i = 2 * row_elems; i < 3 * row_elems; ++i) {
+      EXPECT_EQ(high_out[i], 0.0f) << "empty row elem " << i;
+    }
+    const float tol = q_type == kLiteRtNvidiaQsaFloat16 ? 1.5e-3f : 1e-2f;
+    ExpectClose(high_out, ref_out, tol,
+                "case D masked chunks q_type=" + std::to_string(q_type));
+    EXPECT_LT(relative_rms(high_out, ref_out), 5e-4);
   }
 }
 

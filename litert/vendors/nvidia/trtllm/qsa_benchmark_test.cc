@@ -298,4 +298,95 @@ TEST(QsaBenchmark, ModelShapes) {
   }
 }
 
+// Prefill sparse attention over INT8 caches (1024 rows x 512 selected blocks +
+// trailing incomplete block = 2,056 keys per row, 16 query heads on 2 KV heads
+// of depth 256): compares column-major CUDA-core, row-major CUDA-core,
+// single-pass FP16 tiled, and high-precision split-weight tiled paths for both
+// FP16 and BF16 queries.
+TEST(QsaBenchmark, Int8PrefillPaths) {
+  constexpr int kPrefillRows = 1024;
+  constexpr int kInt8QueryHeads = 16;
+  constexpr int kInt8KvHeads = 2;
+  constexpr int kInt8Depth = 256;
+  constexpr int kInt8Topk = 512;
+  const int only_context = EnvValue("QSA_BENCHMARK_CONTEXT");
+
+  for (int context : {32768, 131072, 262144}) {
+    if (only_context != 0 && context != only_context) continue;
+    const size_t cache_elems =
+        static_cast<size_t>(kInt8KvHeads) * context * kInt8Depth;
+    std::vector<int8_t> k_host(cache_elems);
+    std::vector<int8_t> v_host(cache_elems);
+    uint32_t rng = 12345u;
+    for (size_t i = 0; i < cache_elems; ++i) {
+      rng = rng * 1664525u + 1013904223u;
+      k_host[i] = static_cast<int8_t>((rng >> 24) - 128);
+      rng = rng * 1664525u + 1013904223u;
+      v_host[i] = static_cast<int8_t>((rng >> 24) - 128);
+    }
+    auto q = Upload(RandomHalves(
+        static_cast<size_t>(kInt8QueryHeads) * kPrefillRows * kInt8Depth, 1));
+    auto k = Upload(k_host);
+    auto v = Upload(v_host);
+    std::vector<int32_t> topk(static_cast<size_t>(kPrefillRows) * kInt8Topk);
+    const int complete = (context - kPrefillRows - 3) / 4;
+    for (int r = 0; r < kPrefillRows; ++r) {
+      for (int i = 0; i < kInt8Topk; ++i) {
+        topk[static_cast<size_t>(r) * kInt8Topk + i] = static_cast<int32_t>(
+            (static_cast<int64_t>(i) * complete) / kInt8Topk);
+      }
+    }
+    auto topk_d = Upload(topk);
+    auto mask = Upload(CausalMask(kPrefillRows, context));
+    auto out = Allocate(static_cast<size_t>(kPrefillRows) * kInt8QueryHeads *
+                        kInt8Depth * 2);
+
+    struct Mode {
+      const char* label;
+      int32_t value_columns;
+      int32_t int8_tiled;
+      int32_t q_type;
+    };
+    const Mode modes[] = {
+        {"INT8 (columns, baseline,  fp16)", 1, 0, kLiteRtNvidiaQsaFloat16},
+        {"INT8 (rows,    CUDA-core, fp16)", 0, 0, kLiteRtNvidiaQsaFloat16},
+        {"INT8 (rows,    tiled fast,fp16)", 0, 1, kLiteRtNvidiaQsaFloat16},
+        {"INT8 (rows,    tiled hp,  fp16)", 0, 2, kLiteRtNvidiaQsaFloat16},
+        {"INT8 (rows,    tiled fast,bf16)", 0, 1, kLiteRtNvidiaQsaBFloat16},
+        {"INT8 (rows,    tiled hp,  bf16)", 0, 2, kLiteRtNvidiaQsaBFloat16},
+    };
+    for (const Mode& mode : modes) {
+      LiteRtNvidiaQsaAttentionParams p = {};
+      p.rows = kPrefillRows;
+      p.q_heads = kInt8QueryHeads;
+      p.kv_heads = kInt8KvHeads;
+      p.head_dim = kInt8Depth;
+      p.cache_len = context;
+      p.block_topk = kInt8Topk;
+      p.q_type = mode.q_type;
+      p.cache_type = kLiteRtNvidiaQsaCacheInt8;
+      p.value_columns = mode.value_columns;
+      p.mask_type = kLiteRtNvidiaQsaMaskBool;
+      p.scale = 0.0625f;
+      p.k_scale = 0.01f;
+      p.v_scale = 0.02f;
+      p.int8_tiled = mode.int8_tiled;
+      ASSERT_TRUE(LiteRtNvidiaQsaAttentionSupports(&p));
+      const size_t work_bytes = LiteRtNvidiaQsaAttentionWorkspaceBytes(&p);
+      auto work = Allocate(work_bytes);
+      const Timing t = Time([&](cudaStream_t s) {
+        return LiteRtNvidiaLaunchQsaAttention(
+            &p, q.get(), k.get(), v.get(),
+            static_cast<const int32_t*>(topk_d.get()), mask.get(), nullptr,
+            out.get(), work.get(), s);
+      });
+      std::printf(
+          "QSA %s ctx=%6d rows=%4d  stream %9.2f us  graph %9.2f us  "
+          "ws=%5.1f MiB\n",
+          mode.label, context, kPrefillRows, t.stream_us, t.graph_us,
+          static_cast<double>(work_bytes) / (1024.0 * 1024.0));
+    }
+  }
+}
+
 }  // namespace

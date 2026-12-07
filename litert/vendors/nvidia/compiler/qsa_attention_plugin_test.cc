@@ -188,18 +188,20 @@ TEST(QsaAttentionPluginTest, AnEngineKeepsTheScalesAndOneBuiltBeforeHasNone) {
   const auto source = OfInt8Caches();
   ASSERT_NE(source, nullptr);
   const nvinfer1::PluginFieldCollection* fields = Fields(source.get());
-  ASSERT_EQ(fields->nbFields, 4);
+  ASSERT_EQ(fields->nbFields, 5);
   EXPECT_STREQ(fields->fields[2].name, "k_scale_bits");
   EXPECT_STREQ(fields->fields[3].name, "v_scale_bits");
+  EXPECT_STREQ(fields->fields[4].name, "int8_tiled");
   EXPECT_EQ(Field(fields, 2), Bits(kKeyScale));
   EXPECT_EQ(Field(fields, 3), Bits(kValueScale));
+  EXPECT_EQ(Field(fields, 4), 0);
 
   const std::unique_ptr<nvinfer1::IPluginV3> copy(
       creator->createPlugin("copy", fields, nvinfer1::TensorRTPhase::kRUNTIME));
   ASSERT_NE(copy, nullptr);
   const nvinfer1::PluginFieldCollection* copied = Fields(copy.get());
-  ASSERT_EQ(copied->nbFields, 4);
-  for (int i = 0; i < 4; ++i) {
+  ASSERT_EQ(copied->nbFields, 5);
+  for (int i = 0; i < 5; ++i) {
     EXPECT_STREQ(copied->fields[i].name, fields->fields[i].name);
     EXPECT_EQ(Field(copied, i), Field(fields, i)) << fields->fields[i].name;
   }
@@ -207,7 +209,7 @@ TEST(QsaAttentionPluginTest, AnEngineKeepsTheScalesAndOneBuiltBeforeHasNone) {
   EXPECT_FALSE(Takes(copy.get(), nvinfer1::DataType::kHALF));
 
   // An engine built before the scales existed has the first two fields
-  // alone: float caches.
+  // alone: float caches, int8_tiled = 0.
   const nvinfer1::PluginFieldCollection before{2, fields->fields};
   const std::unique_ptr<nvinfer1::IPluginV3> old(
       creator->createPlugin("old", &before, nvinfer1::TensorRTPhase::kRUNTIME));
@@ -216,8 +218,114 @@ TEST(QsaAttentionPluginTest, AnEngineKeepsTheScalesAndOneBuiltBeforeHasNone) {
   EXPECT_EQ(Field(Fields(old.get()), 1), 1);
   EXPECT_EQ(Field(Fields(old.get()), 2), 0);
   EXPECT_EQ(Field(Fields(old.get()), 3), 0);
+  EXPECT_EQ(Field(Fields(old.get()), 4), 0);
   EXPECT_TRUE(Takes(old.get(), nvinfer1::DataType::kHALF));
   EXPECT_FALSE(Takes(old.get(), nvinfer1::DataType::kINT8));
+
+  // An INT8 tiled plugin (values as rows) serializes int8_tiled = 1 (fast) or
+  // 2 (high-precision) and asks for the tiled workspace; an older 4-field
+  // serialization without int8_tiled deserializes as 0 and keeps the non-tiled
+  // workspace.
+  const std::unique_ptr<nvinfer1::IPluginV3> tiled_fast(
+      CreateQsaAttentionPlugin(kScale, /*value_columns=*/false, kKeyScale,
+                               kValueScale, /*int8_tiled=*/1));
+  ASSERT_NE(tiled_fast, nullptr);
+  const nvinfer1::PluginFieldCollection* tiled_fast_fields =
+      Fields(tiled_fast.get());
+  ASSERT_EQ(tiled_fast_fields->nbFields, 5);
+  EXPECT_EQ(Field(tiled_fast_fields, 1), 0);
+  EXPECT_EQ(Field(tiled_fast_fields, 4), 1);
+
+  const std::unique_ptr<nvinfer1::IPluginV3> tiled_fast_copy(
+      creator->createPlugin("tiled_fast_copy", tiled_fast_fields,
+                            nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_NE(tiled_fast_copy, nullptr);
+  EXPECT_EQ(Field(Fields(tiled_fast_copy.get()), 4), 1);
+
+  const std::unique_ptr<nvinfer1::IPluginV3> tiled_high(
+      CreateQsaAttentionPlugin(kScale, /*value_columns=*/false, kKeyScale,
+                               kValueScale, /*int8_tiled=*/2));
+  ASSERT_NE(tiled_high, nullptr);
+  const nvinfer1::PluginFieldCollection* tiled_high_fields =
+      Fields(tiled_high.get());
+  ASSERT_EQ(tiled_high_fields->nbFields, 5);
+  EXPECT_EQ(Field(tiled_high_fields, 1), 0);
+  EXPECT_EQ(Field(tiled_high_fields, 4), 2);
+
+  const std::unique_ptr<nvinfer1::IPluginV3> tiled_high_copy(
+      creator->createPlugin("tiled_high_copy", tiled_high_fields,
+                            nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_NE(tiled_high_copy, nullptr);
+  EXPECT_EQ(Field(Fields(tiled_high_copy.get()), 4), 2);
+
+  // Any non-zero mode other than 1 normalizes to 2; column-major values always
+  // serialize 0.
+  const std::unique_ptr<nvinfer1::IPluginV3> tiled_other(
+      CreateQsaAttentionPlugin(kScale, /*value_columns=*/false, kKeyScale,
+                               kValueScale, /*int8_tiled=*/3));
+  ASSERT_NE(tiled_other, nullptr);
+  EXPECT_EQ(Field(Fields(tiled_other.get()), 4), 2);
+  const std::unique_ptr<nvinfer1::IPluginV3> cols_mode(CreateQsaAttentionPlugin(
+      kScale, /*value_columns=*/true, kKeyScale, kValueScale,
+      /*int8_tiled=*/2));
+  ASSERT_NE(cols_mode, nullptr);
+  EXPECT_EQ(Field(Fields(cols_mode.get()), 4), 0);
+
+  const nvinfer1::PluginFieldCollection before_tiled{4,
+                                                     tiled_fast_fields->fields};
+  const std::unique_ptr<nvinfer1::IPluginV3> legacy_int8(creator->createPlugin(
+      "legacy_int8", &before_tiled, nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_NE(legacy_int8, nullptr);
+  EXPECT_EQ(Field(Fields(legacy_int8.get()), 1), 0);
+  EXPECT_EQ(Field(Fields(legacy_int8.get()), 4), 0);
+
+  // Multi-row descriptors over 32,768 keys with 512 selected blocks: tiled
+  // modes (1 and 2) share the same workspace size, distinct from legacy (0).
+  Descriptors multi{};
+  const auto set = [&multi](int i, nvinfer1::DataType type,
+                            const nvinfer1::Dims& dims) {
+    multi[i].desc.type = type;
+    multi[i].desc.format = nvinfer1::TensorFormat::kLINEAR;
+    multi[i].desc.dims = dims;
+    multi[i].min = multi[i].opt = multi[i].max = dims;
+  };
+  set(0, nvinfer1::DataType::kBF16, nvinfer1::Dims4{1, 16, 1024, 256});
+  set(1, nvinfer1::DataType::kINT8, nvinfer1::Dims4{1, 2, 32768, 256});
+  set(2, nvinfer1::DataType::kINT8, nvinfer1::Dims4{1, 2, 32768, 256});
+  set(3, nvinfer1::DataType::kINT32, nvinfer1::Dims3{1, 1024, 512});
+  set(4, nvinfer1::DataType::kBOOL, nvinfer1::Dims4{1, 1, 1024, 32768});
+  set(5, nvinfer1::DataType::kBF16, nvinfer1::Dims4{1, 1024, 16, 256});
+
+  LiteRtNvidiaQsaAttentionParams p = {};
+  p.rows = 1024;
+  p.q_heads = 16;
+  p.kv_heads = 2;
+  p.head_dim = 256;
+  p.cache_len = 32768;
+  p.block_topk = 512;
+  p.q_type = kLiteRtNvidiaQsaBFloat16;
+  p.cache_type = kLiteRtNvidiaQsaCacheInt8;
+  p.value_columns = 0;
+  p.mask_type = kLiteRtNvidiaQsaMaskBool;
+  p.scale = kScale;
+  p.k_scale = kKeyScale;
+  p.v_scale = kValueScale;
+  p.int8_tiled = 0;
+  const size_t legacy_ws = LiteRtNvidiaQsaAttentionWorkspaceBytes(&p);
+  p.int8_tiled = 1;
+  const size_t tiled_ws = LiteRtNvidiaQsaAttentionWorkspaceBytes(&p);
+  p.int8_tiled = 2;
+  EXPECT_EQ(LiteRtNvidiaQsaAttentionWorkspaceBytes(&p), tiled_ws);
+  ASSERT_NE(tiled_ws, legacy_ws);
+  EXPECT_EQ(Build(tiled_fast_copy.get())
+                ->getWorkspaceSize(multi.data(), 5, &multi[5], 1),
+            tiled_ws);
+  EXPECT_EQ(Build(tiled_high_copy.get())
+                ->getWorkspaceSize(multi.data(), 5, &multi[5], 1),
+            tiled_ws);
+  EXPECT_EQ(
+      Build(legacy_int8.get())->getWorkspaceSize(multi.data(), 5, &multi[5], 1),
+      legacy_ws);
 }
 
 }  // namespace

@@ -390,6 +390,22 @@ bool Int8ValueCacheRowsEnabled() {
                     /*default_value=*/true);
 }
 
+// Multi-row sparse attention over INT8 caches held as rows runs on the
+// tensor-core tile kernel:
+//   0: CUDA-core FP32 path.
+//   1: single-pass FP16 weights tile path.
+//   2 (default, unset or any other value): high-precision split-weight tile
+//      path with native BF16 tensor cores for BF16 queries.
+// Serialized into the attention plugin so each engine always runs the plan its
+// workspace was sized for.
+int32_t QsaInt8TiledMode() {
+  const char* value = std::getenv("LITERT_NVIDIA_QSA_INT8_TILED");
+  if (value == nullptr || value[0] == '\0') return 2;
+  if (std::strcmp(value, "0") == 0) return 0;
+  if (std::strcmp(value, "1") == 0) return 1;
+  return 2;
+}
+
 bool LogUnsupportedOpDetails() {
   const char* value = std::getenv("LITERT_NVIDIA_TENSORRT_LOG_UNSUPPORTED_OPS");
   return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
@@ -18034,8 +18050,10 @@ class TensorRtGraphBuilder {
     }
     LITERT_ASSIGN_OR_RETURN(auto* topk, GetTensor(in[3]));
     LITERT_ASSIGN_OR_RETURN(auto* mask, GetQsaMask(in[4]));
+    const int32_t int8_tiled =
+        (parsed->int8_caches && rows) ? QsaInt8TiledMode() : 0;
     TrtPtr<nvinfer1::IPluginV3> plugin(CreateQsaAttentionPlugin(
-        p.scale, /*value_columns=*/!rows, p.k_scale, p.v_scale));
+        p.scale, /*value_columns=*/!rows, p.k_scale, p.v_scale, int8_tiled));
     if (!plugin) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to create the QSA attention plugin");
@@ -18052,12 +18070,18 @@ class TensorRtGraphBuilder {
     layer->setName(KeepName(UniqueName(name)));
     layer->getOutput(0)->setName(KeepName(UniqueName(name)));
     owned_plugins_.push_back(std::move(plugin));
+    const char* int8_mode =
+        !parsed->int8_caches
+            ? ""
+            : (int8_tiled == 2
+                   ? ", INT8 caches (tiled, high precision)"
+                   : (int8_tiled == 1 ? ", INT8 caches (tiled, fast)"
+                                      : ", INT8 caches"));
     LITERT_LOG(LITERT_INFO,
                "NVIDIA TensorRT-RTX QSA attention: %d rows, %d heads on %d of "
                "%d, %d keys, top %d blocks, values as %s%s",
                p.rows, p.q_heads, p.kv_heads, p.head_dim, p.cache_len,
-               p.block_topk, rows ? "rows" : "columns",
-               parsed->int8_caches ? ", INT8 caches" : "");
+               p.block_topk, rows ? "rows" : "columns", int8_mode);
     return SetOutputTensor(op.Outputs()[0], layer->getOutput(0));
   }
 
