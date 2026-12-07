@@ -88,7 +88,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 37;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 38;
 
 enum class PartitionPolicy {
   kDefault,
@@ -738,6 +738,9 @@ std::string BuildCompilerSdkVersion() {
       // =0: lower INT8 cache updates via scatter instead of the cache-write
       // plugin (which also disables transposed INT8 value caches).
       "LITERT_NVIDIA_TENSORRT_INT8_CACHE_WRITE",
+      // =0: keep odml.short_conv_step and odml.gated_delta_block as two FP32
+      // plugins instead of fusing them into one BF16-I/O plugin.
+      "LITERT_NVIDIA_TENSORRT_FUSE_GATED_DELTA_BLOCK",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {

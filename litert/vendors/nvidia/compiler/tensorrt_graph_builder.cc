@@ -4949,6 +4949,7 @@ class TensorRtGraphBuilder {
     LITERT_RETURN_IF_ERROR(FindMoeBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindGatedDeltaNetBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindHcMixBlocks(subgraph));
+    LITERT_RETURN_IF_ERROR(FindFusedGatedDeltaBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindPleTailBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindQuantRegions(subgraph));
     if (megakernel_body_) {
@@ -15640,6 +15641,283 @@ class TensorRtGraphBuilder {
     return SetStatefulPluginOutputs(op, in[5], state, layer, name);
   }
 
+  // A matched odml.short_conv_step + odml.gated_delta_block pair whose inputs
+  // come from two projections of one fused GEMV group.
+  struct FusedGatedDeltaBlock {
+    LiteRtOp conv_op = nullptr;
+    ShortConvStepOp conv;
+    GatedDeltaBlockOp block;
+    LiteRtOp conv_fc = nullptr;
+    LiteRtOp zba_fc = nullptr;
+  };
+
+  // Records every odml.short_conv_step -> odml.gated_delta_block pair fed by
+  // two projections of one fused GEMV group so LowerFusedGatedDeltaBlock can
+  // emit one BF16-in/BF16-out plugin (dropping the slice and cast kernels
+  // between them). LITERT_NVIDIA_TENSORRT_FUSE_GATED_DELTA_BLOCK=0 keeps the
+  // two FP32 plugins.
+  Expected<void> FindFusedGatedDeltaBlocks(const Subgraph& subgraph) {
+    if (!EnvEnabled("LITERT_NVIDIA_TENSORRT_FUSE_GATED_DELTA_BLOCK",
+                    /*default_value=*/true) ||
+        !FuseGemvGroupsEnabled() || !Fp16ActivationsEnabled() ||
+        ModeFloatType() != nvinfer1::DataType::kBF16) {
+      return {};
+    }
+    size_t candidates = 0;
+    size_t found = 0;
+    for (const auto& op : subgraph.Ops()) {
+      if (!IsGatedDeltaBlockOp(op) || unlowered_ops_.count(op.Get()) != 0 ||
+          op_order_.count(op.Get()) == 0) {
+        continue;
+      }
+      const auto block_parsed = ParseGatedDeltaBlock(op);
+      if (!block_parsed.has_value()) continue;
+      ++candidates;
+      const Tensor conv_out = op.Inputs()[0];
+      if (conv_out.Uses().size() != 1 ||
+          graph_outputs_.count(conv_out.Get()) != 0) {
+        continue;
+      }
+      const auto conv = conv_out.GetDefiningOp();
+      if (!conv || conv->Code() != kLiteRtOpCodeShloComposite ||
+          CompositeOpName(*conv) != "odml.short_conv_step" ||
+          conv->Outputs().size() < 2 ||
+          conv->Outputs()[0].Get() != conv_out.Get() ||
+          unlowered_ops_.count(conv->Get()) != 0 ||
+          op_order_.count(conv->Get()) == 0 ||
+          op_order_[conv->Get()] >= op_order_[op.Get()]) {
+        continue;
+      }
+      const auto conv_parsed = ParseShortConvStep(*conv);
+      if (!conv_parsed.has_value()) continue;
+      const auto& bp = block_parsed->params;
+      const auto& cp = conv_parsed->params;
+      const int64_t expected_channels =
+          2 * static_cast<int64_t>(bp.key_heads) * bp.key_dim +
+          static_cast<int64_t>(bp.value_heads) * bp.value_dim;
+      const int64_t expected_zba =
+          static_cast<int64_t>(bp.value_heads) * (bp.value_dim + 2);
+      if (cp.channels != expected_channels || cp.tokens != bp.tokens ||
+          conv->Inputs()[1].Get() == op.Inputs()[5].Get()) {
+        continue;
+      }
+      if (conv_parsed->has_valid_len) {
+        if (const auto def = conv->Inputs()[3].GetDefiningOp();
+            def && (op_order_.count(def->Get()) == 0 ||
+                    op_order_[def->Get()] >= op_order_[op.Get()])) {
+          continue;
+        }
+      }
+      // Deferring conv to op's position requires every reader of conv_state's
+      // updated output (if any) to appear strictly after op.
+      bool conv_state_out_used_before_block = false;
+      for (const auto& use : conv->Outputs()[1].Uses()) {
+        const auto order_it = op_order_.find(use.user.Get());
+        if (order_it == op_order_.end() ||
+            order_it->second <= op_order_[op.Get()]) {
+          conv_state_out_used_before_block = true;
+          break;
+        }
+      }
+      if (conv_state_out_used_before_block) continue;
+      const auto conv_fc = conv->Inputs()[0].GetDefiningOp();
+      const auto zba_fc = op.Inputs()[1].GetDefiningOp();
+      if (!conv_fc || !zba_fc || conv_fc->Get() == zba_fc->Get()) continue;
+      const auto valid_fc = [&](const Op& fc) {
+        return fc.Code() == kLiteRtOpCodeTflFullyConnected &&
+               fc.Inputs().size() == 2 && fc.Outputs().size() == 1 &&
+               HasNoFusedActivation(fc) && op_order_.count(fc.Get()) != 0 &&
+               op_order_[fc.Get()] < op_order_[op.Get()] &&
+               unlowered_ops_.count(fc.Get()) == 0 &&
+               hc_mix_projections_.count(fc.Get()) == 0;
+      };
+      if (!valid_fc(*conv_fc) || !valid_fc(*zba_fc) ||
+          conv_fc->Inputs()[0].Get() != zba_fc->Inputs()[0].Get()) {
+        continue;
+      }
+      const auto conv_info = InspectSubbyteGemvWeights(conv_fc->Inputs()[1]);
+      const auto zba_info = InspectSubbyteGemvWeights(zba_fc->Inputs()[1]);
+      if (!conv_info || !zba_info ||
+          conv_info->bit_width != zba_info->bit_width ||
+          conv_info->columns != zba_info->columns ||
+          conv_info->scale_block != zba_info->scale_block ||
+          conv_info->rows != expected_channels ||
+          zba_info->rows != expected_zba) {
+        continue;
+      }
+      unlowered_ops_.insert(conv->Get());
+      fused_gdb_anchor_ops_[op.Get()] = fused_gdb_blocks_.size();
+      fused_gdb_blocks_.push_back(
+          FusedGatedDeltaBlock{conv->Get(), *conv_parsed, *block_parsed,
+                               conv_fc->Get(), zba_fc->Get()});
+      ++found;
+    }
+    if (candidates != 0) {
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA TensorRT-RTX matched %zu of %zu gated delta blocks "
+                 "for fused short-conv lowering",
+                 found, candidates);
+    }
+    return {};
+  }
+
+  Expected<void> LowerFusedGatedDeltaBlock(const Op& op, size_t index) {
+    const FusedGatedDeltaBlock& entry = fused_gdb_blocks_[index];
+    const Op conv_op(op.ctx(), entry.conv_op);
+    const auto conv_it = gemv_group_slices_.find(entry.conv_fc);
+    const auto zba_it = gemv_group_slices_.find(entry.zba_fc);
+    const int32_t expected_zba =
+        entry.block.params.value_heads * (entry.block.params.value_dim + 2);
+    const bool grouped =
+        conv_it != gemv_group_slices_.end() &&
+        zba_it != gemv_group_slices_.end() &&
+        conv_it->second.fused != nullptr &&
+        conv_it->second.fused == zba_it->second.fused &&
+        conv_it->second.fused->getType() == nvinfer1::DataType::kBF16 &&
+        conv_it->second.columns == entry.conv.params.channels &&
+        zba_it->second.columns == expected_zba &&
+        GemmRows(conv_it->second.fused) == entry.block.params.tokens;
+    LiteRtNvidiaFusedGatedDeltaBlockParams p{};
+    if (grouped) {
+      p.block = entry.block.params;
+      p.taps = entry.conv.params.taps;
+      p.silu = entry.conv.params.silu;
+      p.channels_last = entry.conv.params.channels_last;
+      p.proj_stride = conv_it->second.stride;
+      p.conv_offset = conv_it->second.offset;
+      p.zba_offset = zba_it->second.offset;
+    }
+    if (!grouped || !LiteRtNvidiaFusedGatedDeltaBlockSupports(&p)) {
+      LITERT_RETURN_IF_ERROR(LowerCompositeShortConvStep(conv_op));
+      return LowerCompositeGatedDeltaBlock(op);
+    }
+
+    const auto& in = op.Inputs();
+    const bool channels_last = p.channels_last != 0;
+    const std::string suffix = std::to_string(in[5].TensorIndex());
+    nvinfer1::ITensor* proj = conv_it->second.fused;
+    LITERT_ASSIGN_OR_RETURN(auto* conv_state,
+                            GetFp32StateInput(conv_op.Inputs()[1]));
+    const auto conv_bytes = conv_op.Inputs()[2].Weights().Bytes();
+    std::vector<float> conv_values(
+        static_cast<size_t>(entry.conv.params.channels) * p.taps);
+    std::memcpy(conv_values.data(), conv_bytes.data(),
+                conv_values.size() * sizeof(float));
+    nvinfer1::Dims weight_dims{};
+    weight_dims.nbDims = 3;
+    weight_dims.d[0] = channels_last ? 1 : entry.conv.params.channels;
+    weight_dims.d[1] = channels_last ? p.taps : 1;
+    weight_dims.d[2] = channels_last ? entry.conv.params.channels : p.taps;
+    LITERT_ASSIGN_OR_RETURN(
+        auto* conv_weight,
+        AddFloatConstant(conv_values, weight_dims,
+                         "short_conv_weight_" +
+                             std::to_string(conv_op.Inputs()[2].TensorIndex()),
+                         nvinfer1::DataType::kFLOAT));
+
+    std::vector<float> block_values;
+    for (int i : {2, 3, 4}) {
+      const auto bytes = in[i].Weights().Bytes();
+      const size_t count = block_values.size();
+      block_values.resize(count + bytes.size() / sizeof(float));
+      std::memcpy(block_values.data() + count, bytes.data(), bytes.size());
+    }
+    nvinfer1::Dims const_dims{};
+    const_dims.nbDims = 1;
+    const_dims.d[0] = static_cast<int64_t>(block_values.size());
+    LITERT_ASSIGN_OR_RETURN(
+        auto* constants,
+        AddFloatConstant(block_values, const_dims,
+                         "cuda_gated_delta_block_constants_" + suffix,
+                         nvinfer1::DataType::kFLOAT));
+    LITERT_ASSIGN_OR_RETURN(auto* state, GetFp32StateInput(in[5]));
+
+    std::vector<nvinfer1::ITensor*> inputs = {proj, conv_state, conv_weight,
+                                              constants, state};
+    if (entry.conv.has_valid_len) {
+      LITERT_ASSIGN_OR_RETURN(auto* valid_len, GetTensor(conv_op.Inputs()[3]));
+      if (valid_len->getType() != nvinfer1::DataType::kINT32) {
+        return Error(kLiteRtStatusErrorUnsupported,
+                     "short_conv_step valid length must be int32");
+      }
+      inputs.push_back(valid_len);
+    }
+    if (entry.block.has_mask) {
+      nvinfer1::ITensor* mask = nullptr;
+      if (in[6].HasWeights()) {
+        const auto bytes = in[6].Weights().Bytes();
+        std::vector<float> rows(p.block.tokens);
+        std::memcpy(rows.data(), bytes.data(), rows.size() * sizeof(float));
+        nvinfer1::Dims mask_dims{};
+        mask_dims.nbDims = 2;
+        mask_dims.d[0] = 1;
+        mask_dims.d[1] = p.block.tokens;
+        LITERT_ASSIGN_OR_RETURN(
+            mask, AddFloatConstant(rows, mask_dims,
+                                   "cuda_gated_delta_block_mask_" + suffix,
+                                   nvinfer1::DataType::kFLOAT));
+      } else {
+        LITERT_ASSIGN_OR_RETURN(mask, GetTensor(in[6]));
+        LITERT_ASSIGN_OR_RETURN(
+            mask, AddCastTensor(mask, nvinfer1::DataType::kFLOAT));
+      }
+      inputs.push_back(mask);
+    }
+
+    TrtPtr<nvinfer1::IPluginV3> plugin(CreateFusedGatedDeltaBlockPlugin(
+        p, entry.conv.has_valid_len, entry.block.has_mask));
+    if (!plugin) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to create the fused gated_delta_block plugin");
+    }
+    auto* layer = tensorrt_rtx_1_5_0_99::AddPluginV3(
+        *network_, inputs.data(), static_cast<int32_t>(inputs.size()), *plugin);
+    if (layer == nullptr || layer->getOutput(0) == nullptr ||
+        layer->getOutput(1) == nullptr || layer->getOutput(2) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add the fused gated_delta_block plugin layer");
+    }
+    const std::string name = "cuda_fused_gated_delta_block_" + suffix;
+    layer->setName(KeepName(UniqueName(name)));
+    for (int o = 0; o < 3; ++o) {
+      layer->getOutput(o)->setName(
+          KeepName(UniqueName(name + "_" + std::to_string(o))));
+    }
+    owned_plugins_.push_back(std::move(plugin));
+
+    nvinfer1::ITensor* out = layer->getOutput(0);
+    LITERT_ASSIGN_OR_RETURN(auto out_type, op.Outputs()[0].RankedTensorType());
+    LITERT_ASSIGN_OR_RETURN(auto out_dims, ConvertDims(out_type));
+    const auto actual_dims = out->getDimensions();
+    bool same_dims = actual_dims.nbDims == out_dims.nbDims;
+    for (int d = 0; same_dims && d < out_dims.nbDims; ++d) {
+      same_dims = actual_dims.d[d] == out_dims.d[d];
+    }
+    if (!same_dims) {
+      LITERT_ASSIGN_OR_RETURN(out, ReshapeTensor(out, out_dims));
+    }
+
+    raw_output_map_[conv_op.Outputs()[1].Get()] = layer->getOutput(1);
+    raw_output_map_[op.Outputs()[1].Get()] = layer->getOutput(2);
+    NoteInPlaceState(conv_op.Inputs()[1], conv_state, conv_op.Outputs()[1],
+                     layer->getOutput(1));
+    NoteInPlaceState(in[5], state, op.Outputs()[1], layer->getOutput(2));
+    LITERT_RETURN_IF_ERROR(
+        SetOutputTensor(conv_op.Outputs()[1], layer->getOutput(1)));
+    LITERT_RETURN_IF_ERROR(
+        SetOutputTensor(op.Outputs()[1], layer->getOutput(2)));
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX fused gated delta block: state=%s %d rows, "
+               "%d value heads of %d on %d key heads of %d, %d taps, %s gate%s"
+               "%s",
+               suffix.c_str(), p.block.tokens, p.block.value_heads,
+               p.block.value_dim, p.block.key_heads, p.block.key_dim, p.taps,
+               p.block.sigmoid_gate != 0 ? "sigmoid" : "silu",
+               entry.conv.has_valid_len ? ", valid length" : "",
+               entry.block.has_mask ? ", masked" : "");
+    return SetOutputTensor(op.Outputs()[0], out);
+  }
+
   // The moe custom op as the CUDA mixture-of-experts plugin. The experts'
   // bytes are located in the model file through the weight store's mapping;
   // the plugin loads them when an execution context attaches. With the
@@ -18221,6 +18499,10 @@ class TensorRtGraphBuilder {
         gdn != gdn_anchor_ops_.end()) {
       return LowerGatedDeltaNetBlock(gdn->second);
     }
+    if (auto fgdb = fused_gdb_anchor_ops_.find(op.Get());
+        fgdb != fused_gdb_anchor_ops_.end()) {
+      return LowerFusedGatedDeltaBlock(op, fgdb->second);
+    }
     if (auto mix = hc_mix_anchor_ops_.find(op.Get());
         mix != hc_mix_anchor_ops_.end()) {
       return LowerHcMixBlock(mix->second);
@@ -18442,6 +18724,10 @@ class TensorRtGraphBuilder {
   // (FindGatedDeltaNetBlocks).
   std::vector<GatedDeltaNetBlock> gdn_blocks_;
   std::unordered_map<LiteRtOp, size_t> gdn_anchor_ops_;
+  // Fused odml.short_conv_step + odml.gated_delta_block pairs by the block op
+  // that emits them (FindFusedGatedDeltaBlocks).
+  std::vector<FusedGatedDeltaBlock> fused_gdb_blocks_;
+  std::unordered_map<LiteRtOp, size_t> fused_gdb_anchor_ops_;
   // The hyper-connection mixes fused into one plugin each, by their last op
   // (FindHcMixBlocks), and their two projections.
   std::vector<HcMixBlock> hc_mix_blocks_;

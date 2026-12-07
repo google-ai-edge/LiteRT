@@ -236,5 +236,151 @@ TEST(ShortConvPluginTest, AnEngineKeepsTheLayoutAndOneBuiltBeforeHasTheFirst) {
   EXPECT_EQ(Field(Fields(old.get()), 2), 1);
 }
 
+LiteRtNvidiaFusedGatedDeltaBlockParams FusedBlockParams(int32_t tokens) {
+  LiteRtNvidiaFusedGatedDeltaBlockParams p = {};
+  p.block = BlockParams(tokens);
+  constexpr int32_t kChannels = 2 * kKeys + kValues;
+  constexpr int32_t kZba = kValues + 2 * kValueHeads;
+  p.taps = 4;
+  p.silu = 1;
+  p.channels_last = 1;
+  p.proj_stride = kChannels + kZba + 64;
+  p.conv_offset = 16;
+  p.zba_offset = 16 + kChannels + 16;
+  return p;
+}
+
+TEST(FusedGatedDeltaBlockPluginTest, ValidatesParamsAndFormats) {
+  {
+    auto bad = FusedBlockParams(1);
+    bad.taps = 1;
+    EXPECT_EQ(CreateFusedGatedDeltaBlockPlugin(bad, false, false), nullptr);
+  }
+  {
+    auto bad = FusedBlockParams(1);
+    bad.zba_offset = bad.proj_stride;
+    EXPECT_EQ(CreateFusedGatedDeltaBlockPlugin(bad, false, false), nullptr);
+  }
+  constexpr int32_t kChannels = 2 * kKeys + kValues;
+  for (const bool has_valid_len : {false, true}) {
+    for (const bool has_mask : {false, true}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "valid_len=" << has_valid_len << " mask=" << has_mask);
+      const auto p = FusedBlockParams(1);
+      const std::unique_ptr<nvinfer1::IPluginV3> plugin(
+          CreateFusedGatedDeltaBlockPlugin(p, has_valid_len, has_mask));
+      ASSERT_NE(plugin, nullptr);
+      const int inputs = 5 + (has_valid_len ? 1 : 0) + (has_mask ? 1 : 0);
+      std::array<nvinfer1::DynamicPluginTensorDesc, 10> d{};
+      std::array<nvinfer1::DataType, 7> in_types{};
+      const auto set = [&](int i, nvinfer1::DataType type,
+                           const nvinfer1::Dims& dims) {
+        d[i].desc.type = type;
+        d[i].desc.format = nvinfer1::TensorFormat::kLINEAR;
+        d[i].desc.dims = dims;
+        d[i].min = d[i].opt = d[i].max = dims;
+        if (i < inputs) in_types[i] = type;
+      };
+      nvinfer1::Dims constants{};
+      constants.nbDims = 1;
+      constants.d[0] = 2 * kValueHeads + kDim;
+      nvinfer1::Dims valid_dims{};
+      valid_dims.nbDims = 1;
+      valid_dims.d[0] = 1;
+      set(0, nvinfer1::DataType::kBF16, nvinfer1::Dims3{1, 1, p.proj_stride});
+      set(1, nvinfer1::DataType::kFLOAT,
+          nvinfer1::Dims3{1, p.taps - 1, kChannels});
+      set(2, nvinfer1::DataType::kFLOAT, nvinfer1::Dims3{1, p.taps, kChannels});
+      set(3, nvinfer1::DataType::kFLOAT, constants);
+      set(4, nvinfer1::DataType::kFLOAT,
+          nvinfer1::Dims4{1, kValueHeads, kDim, kDim});
+      int idx = 5;
+      if (has_valid_len) {
+        set(idx++, nvinfer1::DataType::kINT32, valid_dims);
+      }
+      if (has_mask) {
+        set(idx++, nvinfer1::DataType::kFLOAT, nvinfer1::Dims2{1, 1});
+      }
+      set(idx++, nvinfer1::DataType::kBF16, nvinfer1::Dims3{1, 1, kValues});
+      set(idx++, nvinfer1::DataType::kFLOAT,
+          nvinfer1::Dims3{1, p.taps - 1, kChannels});
+      set(idx++, nvinfer1::DataType::kFLOAT,
+          nvinfer1::Dims4{1, kValueHeads, kDim, kDim});
+      for (int i = 0; i < inputs + 3; ++i) {
+        EXPECT_TRUE(Build(plugin.get())
+                        ->supportsFormatCombination(i, d.data(), inputs, 3))
+            << "tensor " << i;
+      }
+      // Reject FP32 proj and FP32 output.
+      d[0].desc.type = nvinfer1::DataType::kFLOAT;
+      EXPECT_FALSE(Build(plugin.get())
+                       ->supportsFormatCombination(0, d.data(), inputs, 3));
+      d[0].desc.type = nvinfer1::DataType::kBF16;
+      d[inputs].desc.type = nvinfer1::DataType::kFLOAT;
+      EXPECT_FALSE(
+          Build(plugin.get())
+              ->supportsFormatCombination(inputs, d.data(), inputs, 3));
+      std::array<nvinfer1::DataType, 3> out_types = {nvinfer1::DataType::kINT8,
+                                                     nvinfer1::DataType::kINT8,
+                                                     nvinfer1::DataType::kINT8};
+      EXPECT_EQ(Build(plugin.get())
+                    ->getOutputDataTypes(out_types.data(), 3, in_types.data(),
+                                         inputs),
+                0);
+      EXPECT_EQ(out_types[0], nvinfer1::DataType::kBF16);
+      EXPECT_EQ(out_types[1], nvinfer1::DataType::kFLOAT);
+      EXPECT_EQ(out_types[2], nvinfer1::DataType::kFLOAT);
+    }
+  }
+}
+
+TEST(FusedGatedDeltaBlockPluginTest, WorkspaceAndSerializationRoundTrip) {
+  auto* creator = Creator("LiteRtNvidiaFusedGatedDeltaBlock");
+  ASSERT_NE(creator, nullptr);
+  auto p = FusedBlockParams(1);
+  p.block.sigmoid_gate = 1;
+  const std::unique_ptr<nvinfer1::IPluginV3> source(
+      CreateFusedGatedDeltaBlockPlugin(p, /*has_valid_len=*/true,
+                                       /*has_mask=*/true));
+  ASSERT_NE(source, nullptr);
+  for (const int32_t tokens : {1, 16, 1024}) {
+    const auto sized = FusedBlockParams(tokens);
+    std::array<nvinfer1::DynamicPluginTensorDesc, 10> d{};
+    const nvinfer1::Dims3 proj_dims{1, tokens, sized.proj_stride};
+    d[0].desc.dims = d[0].min = d[0].opt = d[0].max = proj_dims;
+    EXPECT_EQ(Build(source.get())->getWorkspaceSize(d.data(), 7, &d[7], 3),
+              LiteRtNvidiaFusedGatedDeltaBlockWorkspaceBytes(&sized))
+        << tokens;
+  }
+  const nvinfer1::PluginFieldCollection* fields = Fields(source.get());
+  ASSERT_EQ(fields->nbFields, 14);
+  const int32_t want[14] = {kKeyHeads,
+                            kValueHeads,
+                            kDim,
+                            kDim,
+                            Bits(kEps),
+                            Bits(kNormEps),
+                            1,
+                            p.taps,
+                            3,
+                            p.proj_stride,
+                            p.conv_offset,
+                            p.zba_offset,
+                            1,
+                            1};
+  for (int i = 0; i < 14; ++i) {
+    EXPECT_EQ(Field(fields, i), want[i]) << fields->fields[i].name;
+  }
+  const std::unique_ptr<nvinfer1::IPluginV3> copy(
+      creator->createPlugin("copy", fields, nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_NE(copy, nullptr);
+  const nvinfer1::PluginFieldCollection* copied = Fields(copy.get());
+  ASSERT_EQ(copied->nbFields, 14);
+  for (int i = 0; i < 14; ++i) {
+    EXPECT_STREQ(copied->fields[i].name, fields->fields[i].name);
+    EXPECT_EQ(Field(copied, i), want[i]) << fields->fields[i].name;
+  }
+}
+
 }  // namespace
 }  // namespace litert::nvidia

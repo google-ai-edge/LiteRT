@@ -858,7 +858,283 @@ class GatedDeltaBlockPluginCreator final
   GatedDeltaBlockFields fields_;
 };
 
+// ---------------------------------------------------------------------------
+// Fused odml.short_conv_step + odml.gated_delta_block (BF16 in/out)
+// ---------------------------------------------------------------------------
+
+constexpr char kFusedGatedDeltaBlockName[] = "LiteRtNvidiaFusedGatedDeltaBlock";
+// The epsilons travel as the bits of their floats; conv_flags holds
+// kShortConvSilu (bit 0) and kShortConvChannelsLast (bit 1).
+constexpr std::array<const char*, 14> kFusedGatedDeltaBlockFields = {
+    "key_heads",     "value_heads",   "key_dim",      "value_dim",
+    "eps_bits",      "norm_eps_bits", "sigmoid_gate", "taps",
+    "conv_flags",    "proj_stride",   "conv_offset",  "zba_offset",
+    "has_valid_len", "has_mask"};
+using FusedGatedDeltaBlockFields = IntFields<14>;
+
+LiteRtNvidiaFusedGatedDeltaBlockParams FusedGatedDeltaBlockParams(
+    const FusedGatedDeltaBlockFields& f, int64_t tokens) noexcept {
+  LiteRtNvidiaFusedGatedDeltaBlockParams p{};
+  p.block.tokens = static_cast<int32_t>(tokens);
+  p.block.key_heads = f[0];
+  p.block.value_heads = f[1];
+  p.block.key_dim = f[2];
+  p.block.value_dim = f[3];
+  p.block.eps = BitsFloat(f[4]);
+  p.block.norm_eps = BitsFloat(f[5]);
+  p.block.sigmoid_gate = f[6];
+  p.taps = f[7];
+  p.silu = (f[8] & kShortConvSilu) != 0 ? 1 : 0;
+  p.channels_last = (f[8] & kShortConvChannelsLast) != 0 ? 1 : 0;
+  p.proj_stride = f[9];
+  p.conv_offset = f[10];
+  p.zba_offset = f[11];
+  return p;
+}
+
+class FusedGatedDeltaBlockPlugin final : public nvinfer1::IPluginV3,
+                                         public nvinfer1::IPluginV3OneCore,
+                                         public nvinfer1::IPluginV3OneBuild,
+                                         public nvinfer1::IPluginV3OneRuntime {
+ public:
+  explicit FusedGatedDeltaBlockPlugin(
+      const FusedGatedDeltaBlockFields& values) noexcept
+      : fields_(kFusedGatedDeltaBlockFields) {
+    for (int i = 0; i < 14; ++i) fields_[i] = values[i];
+  }
+
+  nvinfer1::IPluginCapability* getCapabilityInterface(
+      nvinfer1::PluginCapabilityType type) noexcept override {
+    switch (type) {
+      case nvinfer1::PluginCapabilityType::kCORE:
+        return static_cast<nvinfer1::IPluginV3OneCore*>(this);
+      case nvinfer1::PluginCapabilityType::kBUILD:
+        return static_cast<nvinfer1::IPluginV3OneBuild*>(this);
+      case nvinfer1::PluginCapabilityType::kRUNTIME:
+        return static_cast<nvinfer1::IPluginV3OneRuntime*>(this);
+    }
+    return nullptr;
+  }
+  nvinfer1::IPluginV3* clone() noexcept override {
+    return new (std::nothrow) FusedGatedDeltaBlockPlugin(fields_);
+  }
+  const char* getPluginName() const noexcept override {
+    return kFusedGatedDeltaBlockName;
+  }
+  const char* getPluginVersion() const noexcept override {
+    return kPluginVersion;
+  }
+  const char* getPluginNamespace() const noexcept override {
+    return kPluginNamespace;
+  }
+  int32_t getNbOutputs() const noexcept override { return 3; }
+
+  int32_t getOutputDataTypes(nvinfer1::DataType* output_types,
+                             int32_t num_outputs,
+                             const nvinfer1::DataType* input_types,
+                             int32_t num_inputs) const noexcept override {
+    if (output_types == nullptr || input_types == nullptr ||
+        num_inputs != NumInputs() || num_outputs != 3) {
+      return 1;
+    }
+    for (int i = 0; i < num_inputs; ++i) {
+      if (input_types[i] != InputType(i)) return 1;
+    }
+    output_types[0] = nvinfer1::DataType::kBF16;
+    output_types[1] = nvinfer1::DataType::kFLOAT;
+    output_types[2] = nvinfer1::DataType::kFLOAT;
+    return 0;
+  }
+
+  bool supportsFormatCombination(
+      int32_t position, const nvinfer1::DynamicPluginTensorDesc* in_out,
+      int32_t num_inputs, int32_t num_outputs) noexcept override {
+    if (in_out == nullptr || num_inputs != NumInputs() || num_outputs != 3 ||
+        position < 0 || position >= num_inputs + num_outputs) {
+      return false;
+    }
+    const nvinfer1::DataType type = position < num_inputs ? InputType(position)
+                                    : position == num_inputs
+                                        ? nvinfer1::DataType::kBF16
+                                        : nvinfer1::DataType::kFLOAT;
+    return in_out[position].desc.type == type &&
+           in_out[position].desc.format == nvinfer1::TensorFormat::kLINEAR;
+  }
+
+  int32_t getOutputShapes(
+      const nvinfer1::DimsExprs* inputs, int32_t num_inputs,
+      const nvinfer1::DimsExprs* shape_inputs, int32_t num_shape_inputs,
+      nvinfer1::DimsExprs* outputs, int32_t num_outputs,
+      nvinfer1::IExprBuilder& expr_builder) noexcept override {
+    static_cast<void>(shape_inputs);
+    if (inputs == nullptr || outputs == nullptr || num_inputs != NumInputs() ||
+        num_shape_inputs != 0 || num_outputs != 3 || inputs[0].nbDims < 1) {
+      return 1;
+    }
+    outputs[0] = inputs[0];
+    outputs[0].d[outputs[0].nbDims - 1] =
+        expr_builder.constant(fields_[1] * fields_[3]);
+    outputs[1] = inputs[1];
+    outputs[2] = inputs[4];
+    return outputs[0].d[outputs[0].nbDims - 1] != nullptr ? 0 : 1;
+  }
+
+  int32_t configurePlugin(const nvinfer1::DynamicPluginTensorDesc* inputs,
+                          int32_t num_inputs,
+                          const nvinfer1::DynamicPluginTensorDesc* outputs,
+                          int32_t num_outputs) noexcept override {
+    return inputs != nullptr && outputs != nullptr &&
+                   num_inputs == NumInputs() && num_outputs == 3
+               ? 0
+               : 1;
+  }
+
+  int32_t onShapeChange(const nvinfer1::PluginTensorDesc* inputs,
+                        int32_t num_inputs,
+                        const nvinfer1::PluginTensorDesc* outputs,
+                        int32_t num_outputs) noexcept override {
+    return inputs != nullptr && outputs != nullptr &&
+                   num_inputs == NumInputs() && num_outputs == 3
+               ? 0
+               : 1;
+  }
+
+  size_t getWorkspaceSize(const nvinfer1::DynamicPluginTensorDesc* inputs,
+                          int32_t num_inputs,
+                          const nvinfer1::DynamicPluginTensorDesc* outputs,
+                          int32_t num_outputs) const noexcept override {
+    static_cast<void>(outputs);
+    static_cast<void>(num_outputs);
+    if (inputs == nullptr || num_inputs != NumInputs()) return 0;
+    const auto params =
+        FusedGatedDeltaBlockParams(fields_, ProjRows(inputs[0].max));
+    return LiteRtNvidiaFusedGatedDeltaBlockWorkspaceBytes(&params);
+  }
+
+  int32_t enqueue(const nvinfer1::PluginTensorDesc* input_desc,
+                  const nvinfer1::PluginTensorDesc* output_desc,
+                  const void* const* inputs, void* const* outputs,
+                  void* workspace, cudaStream_t stream) noexcept override {
+    static_cast<void>(output_desc);
+    if (input_desc == nullptr || inputs == nullptr || outputs == nullptr ||
+        input_desc[0].dims.nbDims < 1) {
+      return 1;
+    }
+    if (SkipPluginFamily("gated_delta")) return 0;
+    const int64_t tokens = ProjRows(input_desc[0].dims);
+    const auto params = FusedGatedDeltaBlockParams(fields_, tokens);
+    if (input_desc[0].dims.d[input_desc[0].dims.nbDims - 1] !=
+        params.proj_stride) {
+      return 1;
+    }
+    const int32_t* valid_len =
+        HasValidLen() ? static_cast<const int32_t*>(inputs[5]) : nullptr;
+    const float* mask =
+        HasMask() ? static_cast<const float*>(inputs[HasValidLen() ? 6 : 5])
+                  : nullptr;
+    if (DebugLaunches()) {
+      DebugLaunch(kFusedGatedDeltaBlockName, tokens, valid_len, stream);
+    }
+    const float* constants = static_cast<const float*>(inputs[3]);
+    const cudaError_t status = LiteRtNvidiaLaunchFusedGatedDeltaBlock(
+        &params, inputs[0], static_cast<const float*>(inputs[1]),
+        static_cast<const float*>(inputs[2]), constants,
+        constants + params.block.value_heads,
+        constants + 2 * params.block.value_heads,
+        static_cast<const float*>(inputs[4]), valid_len, mask, outputs[0],
+        static_cast<float*>(outputs[1]), static_cast<float*>(outputs[2]),
+        workspace, stream);
+    if (status == cudaSuccess) return 0;
+    std::fprintf(stderr, "[%s] CUDA launch failed: %s (%d): %s\n",
+                 kFusedGatedDeltaBlockName, cudaGetErrorName(status),
+                 static_cast<int>(status), cudaGetErrorString(status));
+    return 1;
+  }
+
+  nvinfer1::IPluginV3* attachToContext(
+      nvinfer1::IPluginResourceContext*) noexcept override {
+    return clone();
+  }
+  const nvinfer1::PluginFieldCollection* getFieldsToSerialize() noexcept
+      override {
+    return fields_.Collection();
+  }
+
+ private:
+  bool HasValidLen() const noexcept { return fields_[12] != 0; }
+  bool HasMask() const noexcept { return fields_[13] != 0; }
+  int32_t NumInputs() const noexcept {
+    return 5 + (HasValidLen() ? 1 : 0) + (HasMask() ? 1 : 0);
+  }
+  nvinfer1::DataType InputType(int position) const noexcept {
+    if (position == 0) return nvinfer1::DataType::kBF16;
+    if (HasValidLen() && position == 5) return nvinfer1::DataType::kINT32;
+    return nvinfer1::DataType::kFLOAT;
+  }
+
+  FusedGatedDeltaBlockFields fields_;
+};
+
+class FusedGatedDeltaBlockPluginCreator final
+    : public nvinfer1::IPluginCreatorV3One {
+ public:
+  FusedGatedDeltaBlockPluginCreator() noexcept
+      : fields_(kFusedGatedDeltaBlockFields) {}
+
+  nvinfer1::IPluginV3* createPlugin(
+      const char* name, const nvinfer1::PluginFieldCollection* fields,
+      nvinfer1::TensorRTPhase phase) noexcept override {
+    static_cast<void>(name);
+    static_cast<void>(phase);
+    FusedGatedDeltaBlockFields values(kFusedGatedDeltaBlockFields);
+    if (!values.Read(fields)) return nullptr;
+    return CreateFusedGatedDeltaBlockPlugin(
+        FusedGatedDeltaBlockParams(values, 1), values[12] != 0,
+        values[13] != 0);
+  }
+  const nvinfer1::PluginFieldCollection* getFieldNames() noexcept override {
+    return fields_.Collection();
+  }
+  const char* getPluginName() const noexcept override {
+    return kFusedGatedDeltaBlockName;
+  }
+  const char* getPluginVersion() const noexcept override {
+    return kPluginVersion;
+  }
+  const char* getPluginNamespace() const noexcept override {
+    return kPluginNamespace;
+  }
+
+ private:
+  FusedGatedDeltaBlockFields fields_;
+};
+
 }  // namespace
+
+nvinfer1::IPluginV3* CreateFusedGatedDeltaBlockPlugin(
+    const LiteRtNvidiaFusedGatedDeltaBlockParams& params, bool has_valid_len,
+    bool has_mask) noexcept {
+  LiteRtNvidiaFusedGatedDeltaBlockParams check = params;
+  check.block.tokens = 1;
+  if (!LiteRtNvidiaFusedGatedDeltaBlockSupports(&check)) return nullptr;
+  FusedGatedDeltaBlockFields values(kFusedGatedDeltaBlockFields);
+  values[0] = params.block.key_heads;
+  values[1] = params.block.value_heads;
+  values[2] = params.block.key_dim;
+  values[3] = params.block.value_dim;
+  values[4] = FloatBits(params.block.eps);
+  values[5] = FloatBits(params.block.norm_eps);
+  values[6] = params.block.sigmoid_gate != 0 ? 1 : 0;
+  values[7] = params.taps;
+  values[8] = (params.silu != 0 ? kShortConvSilu : 0) |
+              (params.channels_last != 0 ? kShortConvChannelsLast : 0);
+  values[9] = params.proj_stride;
+  values[10] = params.conv_offset;
+  values[11] = params.zba_offset;
+  values[12] = has_valid_len ? 1 : 0;
+  values[13] = has_mask ? 1 : 0;
+  return new (std::nothrow) FusedGatedDeltaBlockPlugin(values);
+}
 
 nvinfer1::IPluginV3* CreateGatedDeltaBlockPlugin(
     const LiteRtNvidiaGatedDeltaBlockParams& params, bool has_mask) noexcept {
@@ -933,5 +1209,6 @@ REGISTER_TENSORRT_PLUGIN(GatedDeltaUpdatePluginCreator);
 REGISTER_TENSORRT_PLUGIN(ShortConvPluginCreator);
 REGISTER_TENSORRT_PLUGIN(GatedDeltaNetPluginCreator);
 REGISTER_TENSORRT_PLUGIN(GatedDeltaBlockPluginCreator);
+REGISTER_TENSORRT_PLUGIN(FusedGatedDeltaBlockPluginCreator);
 
 }  // namespace litert::nvidia

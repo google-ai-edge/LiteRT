@@ -71,6 +71,20 @@ nvinfer1::IPluginV3* CreateGatedDeltaNetPlugin(
 nvinfer1::IPluginV3* CreateGatedDeltaBlockPlugin(
     const LiteRtNvidiaGatedDeltaBlockParams& params, bool has_mask) noexcept;
 
+// Fused odml.short_conv_step + odml.gated_delta_block reading a fused GEMV
+// group's BF16 output directly and writing BF16 (trtllm/gated_delta_block.h;
+// params.block.tokens is the runtime's):
+//   inputs  proj BF16 [.., n, proj_stride], conv_state FP32, conv_weight FP32,
+//           block constants FP32 (a_log, dt_bias, norm_weight), state FP32,
+//           then optional INT32 valid_len (when has_valid_len), then optional
+//           FP32 mask (when has_mask)
+//   outputs out BF16 [.., n, value_heads * value_dim], conv_state' FP32 like
+//           conv_state, state' FP32 like state
+// The runtime binds each state's input and output to one buffer.
+nvinfer1::IPluginV3* CreateFusedGatedDeltaBlockPlugin(
+    const LiteRtNvidiaFusedGatedDeltaBlockParams& params, bool has_valid_len,
+    bool has_mask) noexcept;
+
 // Referenced by the dispatch library so the creators' registration objects
 // are retained when linking the shared library used for engine
 // deserialization.

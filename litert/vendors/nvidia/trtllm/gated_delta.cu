@@ -133,8 +133,8 @@ constexpr int kMaxTaps = 16;
 // of channels per entry.
 __device__ __forceinline__ size_t ConvIndex(
     const LiteRtNvidiaShortConvParams& p, int per_channel, int c, int j) {
-  return p.channels_last != 0 ? static_cast<size_t>(j) * p.channels + c
-                              : static_cast<size_t>(c) * per_channel + j;
+  return litert_nvidia_gated_delta_detail::ShortConvIndex(
+      p.channels_last, p.channels, per_channel, c, j);
 }
 
 __device__ __forceinline__ float ConvWindow(
@@ -156,13 +156,10 @@ __global__ void __launch_bounds__(kConvThreads)
   const int c = blockIdx.x * kConvThreads + threadIdx.x;
   const int t = blockIdx.y;
   if (c >= p.channels) return;
-  float acc = 0.0f;
-  for (int j = 0; j < p.taps; ++j) {
-    acc +=
-        weight[ConvIndex(p, p.taps, c, j)] * ConvWindow(x, state, p, c, t + j);
-  }
-  if (p.silu != 0) acc = acc / (1.0f + expf(-acc));
-  y[static_cast<size_t>(t) * p.channels + c] = acc;
+  y[static_cast<size_t>(t) * p.channels + c] =
+      litert_nvidia_gated_delta_detail::EvalShortConv(
+          weight, p.channels_last, p.channels, p.taps, p.silu, c,
+          [&](int32_t j) { return ConvWindow(x, state, p, c, t + j); });
 }
 
 // One thread per channel: the last taps - 1 valid inputs, read before the

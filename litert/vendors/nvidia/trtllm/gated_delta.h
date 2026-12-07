@@ -15,6 +15,7 @@
 #ifndef THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_GATED_DELTA_H_
 #define THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_GATED_DELTA_H_
 
+#include <cstddef>
 #include <cstdint>
 
 #include "cuda_runtime_api.h"
@@ -76,5 +77,40 @@ extern "C" cudaError_t LiteRtNvidiaLaunchShortConv(
     const LiteRtNvidiaShortConvParams* params, const float* x,
     const float* state, const float* weight, const int32_t* valid_len, float* y,
     float* new_state, cudaStream_t stream);
+
+#if defined(__CUDACC__)
+namespace litert_nvidia_gated_delta_detail {
+
+// Where entry `j` of channel `c` sits in a short-conv state (`per_channel` =
+// taps - 1) or weight (`per_channel` = taps).
+__device__ __forceinline__ size_t ShortConvIndex(int32_t channels_last,
+                                                 int32_t channels,
+                                                 int32_t per_channel, int32_t c,
+                                                 int32_t j) {
+  return channels_last != 0 ? static_cast<size_t>(j) * channels + c
+                            : static_cast<size_t>(c) * per_channel + j;
+}
+
+// Evaluates the short convolution at channel `c` for one time step by summing
+// `weight[c, j] * sample_at(j)` in tap order and optionally applying SiLU.
+// Shared between ShortConvOutputKernel and the fused DeltaNet block prologue
+// so both compile the same contraction.
+template <typename SampleFn>
+__device__ __forceinline__ float EvalShortConv(const float* __restrict__ weight,
+                                               int32_t channels_last,
+                                               int32_t channels, int32_t taps,
+                                               int32_t silu, int32_t c,
+                                               SampleFn sample_at) {
+  float acc = 0.0f;
+  for (int32_t j = 0; j < taps; ++j) {
+    acc += weight[ShortConvIndex(channels_last, channels, taps, c, j)] *
+           sample_at(j);
+  }
+  if (silu != 0) acc = acc / (1.0f + expf(-acc));
+  return acc;
+}
+
+}  // namespace litert_nvidia_gated_delta_detail
+#endif  // defined(__CUDACC__)
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_GATED_DELTA_H_

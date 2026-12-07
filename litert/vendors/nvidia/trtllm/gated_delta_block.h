@@ -68,4 +68,41 @@ extern "C" cudaError_t LiteRtNvidiaLaunchGatedDeltaBlock(
     const float* norm_weight, const float* state, const float* mask, float* out,
     float* new_state, void* workspace, cudaStream_t stream);
 
+// Fused odml.short_conv_step + odml.gated_delta_block reading a fused GEMV
+// group's BF16 row `proj` [.., tokens, proj_stride] at `conv_offset` (C =
+// 2 * Hk * Dk + Hv * Dv channels) and `zba_offset` (Hv * (Dv + 2) elements)
+// and writing BF16 `out` [.., tokens, Hv * Dv].
+// Matches the standalone chain (BF16->FP32 -> short_conv -> FP32->BF16->FP32
+// -> gated_delta_block -> FP32->BF16) bit for bit: the convolution output is
+// rounded to BF16 and widened before the block's norms and v copy, and the
+// block output is rounded to BF16 with round-to-nearest-even.
+struct LiteRtNvidiaFusedGatedDeltaBlockParams {
+  LiteRtNvidiaGatedDeltaBlockParams block;
+  int32_t taps;           // 2 to 16
+  int32_t silu;           // short conv SiLU activation
+  int32_t channels_last;  // layout of conv_state and conv_weight
+  int32_t proj_stride;    // elements per BF16 row of proj
+  int32_t conv_offset;    // start column of short conv input in proj
+  int32_t zba_offset;     // start column of zba in proj
+};
+
+extern "C" bool LiteRtNvidiaFusedGatedDeltaBlockSupports(
+    const LiteRtNvidiaFusedGatedDeltaBlockParams* params);
+
+// The bytes of `workspace` a fused launch needs, 0 for unsupported params.
+extern "C" size_t LiteRtNvidiaFusedGatedDeltaBlockWorkspaceBytes(
+    const LiteRtNvidiaFusedGatedDeltaBlockParams* params);
+
+// `proj` and `out` are BF16. `valid_len` (optional device INT32) governs only
+// the short-conv state update; `mask` (optional FP32 [tokens]) governs only
+// the gated delta block. `new_conv_state` may alias `conv_state` and
+// `new_state` may alias `state`.
+extern "C" cudaError_t LiteRtNvidiaLaunchFusedGatedDeltaBlock(
+    const LiteRtNvidiaFusedGatedDeltaBlockParams* params, const void* proj,
+    const float* conv_state, const float* conv_weight, const float* a_log,
+    const float* dt_bias, const float* norm_weight, const float* state,
+    const int32_t* valid_len, const float* mask, void* out,
+    float* new_conv_state, float* new_state, void* workspace,
+    cudaStream_t stream);
+
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_GATED_DELTA_BLOCK_H_
