@@ -438,12 +438,18 @@ def prepare_build_tree(tree_path, args, project_name: str):
     src_posix = _to_posix(src)
     if src_posix.startswith("litert/python/"):
       src_path = src_posix.removeprefix("litert/python/")
+    elif src_posix.startswith("litert/vendors/"):
+      # Vendor modules outside litert/python/ (e.g. the Apple CoreAI AOT
+      # compiler's) go to <package>/vendors/.
+      src_path = src_posix.removeprefix("litert/")
     elif src_posix.startswith("bazel-out/"):
       delimiter = None  # pylint: disable=unused-variable
       if "litert/python/" in src_posix:
         delimiter = "litert/python/"
       elif "ai_edge_litert/" in src_posix:
         delimiter = "ai_edge_litert/"
+      elif "litert/vendors/" in src_posix:
+        delimiter = "litert/"
       else:
         raise ValueError(f"Unsupported source file: {src}")
       _, src_path = src_posix.split(delimiter, 1)

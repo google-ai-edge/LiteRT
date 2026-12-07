@@ -180,6 +180,25 @@ function test_import {
   ${PYTHON_BIN} -c "import ai_edge_litert_sdk_mediatek"
   ${PYTHON_BIN} -c "import ai_edge_litert_sdk_google_tensor"
   ${PYTHON_BIN} -c "import ai_edge_litert_sdk_intel"
+  # The Apple CoreAI AOT backend (opt-in) imports without Apple's coreai-core,
+  # which it loads only to compile; compiling without it says how to install it.
+  ${PYTHON_BIN} -c "
+from ai_edge_litert.aot.core import aot_types
+from ai_edge_litert.aot.vendors.apple_coreai import apple_coreai_backend
+from ai_edge_litert.vendors.apple_coreai.tools import aimodel_device_compiler
+from ai_edge_litert.vendors.apple_coreai.tools import lcai_writer
+print('Apple CoreAI backend ID:', apple_coreai_backend.AppleCoreAiBackend.id())
+try:
+  import coreai
+except ImportError:
+  model = aot_types.Model.create_from_bytes(b'')
+  try:
+    apple_coreai_backend.apple_coreai_python_plugin(model, model, 'APPLE_SILICON')
+  except ModuleNotFoundError as e:
+    assert 'npu-apple-coreai' in str(e), e
+  else:
+    raise AssertionError('Expected the coreai-core install hint')
+"
 
   # Intel OpenVINO backend imports (no Intel OpenVINO support on macOS or
   # Linux aarch64).
