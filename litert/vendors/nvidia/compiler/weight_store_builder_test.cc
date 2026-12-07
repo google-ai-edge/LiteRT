@@ -73,6 +73,9 @@ class WeightStoreBuilderTest : public ::testing::Test {
   void TearDown() override {
     munmap(mapping_, kFileBytes - kMapOffset);
     unlink(path_.c_str());
+    if (!second_path_.empty()) {
+      EXPECT_EQ(unlink(second_path_.c_str()), 0);
+    }
   }
 
   // The bytes [offset, offset + size) of the file, through the mapping.
@@ -81,6 +84,9 @@ class WeightStoreBuilderTest : public ::testing::Test {
   }
 
   std::string path_;
+  // A second name of the file that a test made. It is removed after the
+  // mapping: Windows may refuse to remove a name of a file that has a view.
+  std::string second_path_;
   uint8_t* mapping_ = nullptr;
 };
 
@@ -258,6 +264,33 @@ TEST_F(WeightStoreBuilderTest, NeedsAMappedFileAndAValidGranule) {
   ASSERT_FALSE(unmapped.HasValue());
   EXPECT_EQ(unmapped.Error().Status(), kLiteRtStatusErrorNotFound);
   unlink(other.c_str());
+}
+
+// A model file can have a second name (a hard link): `litert-lm import` gives
+// the file of its download cache one in its model folder, and the model then
+// loads through that one. The file here was written and first mapped through
+// its first name, which is the name Windows gives every view of it.
+TEST_F(WeightStoreBuilderTest, FindsTheMappingOfAFileGivenByItsSecondName) {
+  const std::string second = path_ + ".second";
+  ASSERT_EQ(link(path_.c_str(), second.c_str()), 0);
+  second_path_ = second;
+  const int fd = open(second.c_str(), O_RDONLY);
+  ASSERT_GE(fd, 0);
+  auto* view = static_cast<uint8_t*>(mmap(nullptr, kFileBytes - kMapOffset,
+                                          PROT_READ | PROT_WRITE, MAP_PRIVATE,
+                                          fd, kMapOffset));
+  close(fd);
+  ASSERT_NE(view, MAP_FAILED);
+  {
+    auto builder =
+        TensorRtWeightStoreBuilder::Create(second, kGranule, kGranule);
+    ASSERT_TRUE(builder.HasValue()) << builder.Error().Message();
+    auto offset =
+        (*builder)->SourceOffset({view + (100000 - kMapOffset), 1000});
+    ASSERT_TRUE(offset.HasValue()) << offset.Error().Message();
+    EXPECT_EQ(*offset, 100000u);
+  }
+  ASSERT_EQ(munmap(view, kFileBytes - kMapOffset), 0);
 }
 
 #ifdef _WIN32
