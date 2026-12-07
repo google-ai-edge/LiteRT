@@ -2063,9 +2063,13 @@ TEST(RotatedLinearGroupPluginTest,
      FusedSingleLaunchMatchesTwoLaunchesAndGraphCapture) {
   struct ScopedFusedToggle {
     explicit ScopedFusedToggle(int32_t enabled) {
+      SetRotatedGroupPluginFusedForTest(enabled);
       LiteRtNvidiaSetRotatedGroupFusedForTest(enabled);
     }
-    ~ScopedFusedToggle() { LiteRtNvidiaSetRotatedGroupFusedForTest(-1); }
+    ~ScopedFusedToggle() {
+      SetRotatedGroupPluginFusedForTest(-1);
+      LiteRtNvidiaSetRotatedGroupFusedForTest(-1);
+    }
   };
 
   constexpr int32_t kRows = 1;

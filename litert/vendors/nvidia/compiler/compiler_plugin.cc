@@ -90,7 +90,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 49;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 51;
 
 enum class PartitionPolicy {
   kDefault,
@@ -783,9 +783,12 @@ std::string BuildCompilerSdkVersion() {
       // =0: lower top-level Kronecker rotation chains ahead of "moe" ops as
       // separate TensorRT ops instead of the CUDA Kronecker rotation plugin.
       "LITERT_NVIDIA_TENSORRT_MOE_INPUT_ROTATION",
-      // =1: summarize QSA bool masks via LiteRtNvidiaQsaMaskRows into per-row
-      // [lo, hi) intervals for indexer and sparse attention.
+      // =0: disable summarizing QSA bool masks via LiteRtNvidiaQsaMaskRows
+      // into per-row [lo, hi) intervals for indexer and sparse attention.
       "LITERT_NVIDIA_QSA_MASK_INTERVALS",
+      // =0: lower multi-stream residual inject and grouped RMS norm subgraphs
+      // as separate TensorRT ops instead of LiteRtNvidiaHcInjectNorm.
+      "LITERT_NVIDIA_TENSORRT_FUSE_HC_INJECT_NORM",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {

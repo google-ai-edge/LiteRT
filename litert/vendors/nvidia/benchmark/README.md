@@ -152,11 +152,18 @@ cell.
 
 ## What the tables show
 
-**Workloads** (`workloads.json`, bench.sh's presets): 1k = 1,024 synthetic prefill tokens and
-256 decode tokens at 2,048 context capacity; 8k = 8,192 / 256 / 9,216; 16k = 16,384 / 256 /
-17,408; 30k = 30,720 / 256 / 31,744; 128k = 128,001 / 128 / 130,048; 256k = 256,001 / 128 /
-262,144. The 12B and Qwen 3.8 27B add 128k; the 26B's 128k and 256k are real-text runs with
-context expansion of the 32k export and a 5,120 / 10,240 MiB device reserve for the experts.
+**Workloads** (`workloads.json`, bench.sh's presets) are named by their context capacity. Each
+prefills the capacity less 1,024 tokens and decodes 256: 2k (`short`) = 1,024 prefill tokens at
+2,048 capacity; 4k = 3,072 / 4,096; 8k = 7,168 / 8,192; 16k = 15,360 / 16,384; 32k = 31,744 /
+32,768; 64k = 64,512 / 65,536; 128k = 130,048 / 131,072; 256k = 261,120 / 262,144 (`30k`,
+30,720 / 31,744, is the earlier top workload, kept for `ci.sh`). The 12B and Qwen 3.8 27B add
+128k; the 26B adds 4k and 64k (its litert-community export holds 64k as exported), and its 128k
+and 256k are real-text runs with context expansion of the export and a 5,120 / 10,240 MiB
+device reserve for the experts. Where a workload has a real-text run, the decode and prefill tables show it
+(both runtimes prefill the same tokens there: LiteRT-LM's synthetic prompt is one sentence
+padded with token 0, llama-bench's is its own, and a mixture-of-experts model routes the two
+differently); the synthetic run fills a workload without one. A run of another definition of
+its workload (context, decode length, prefill or prompt) is not a cell.
 MTP is measured at 128k and 256k only where the platform's memory holds it (`platforms.json`'s
 `long_context_mtp`: the RTX Spark, not the 16 GB RTX 5080). llama-bench sizes its own
 capacity per phase (prompt + generation + depth, rounded up), so the memory comparison
@@ -170,11 +177,13 @@ prefill, `-p 0 -n T -d N` for decode at that depth), without the warm-up repetit
 declares: llama-bench's first repetition is cold (on Windows a 12B 1k prefill reads 1,235 tokens/s
 against 5,865 after it). The speedup is TensorRT-RTX over llama.cpp.
 
-**MTP** rows use real text (the prompt files of LiteRT's benchmark, about 1k, 8k, 16k, 30k and
-128k tokens of documentation ending in a question) with stop tokens honored: three
+**MTP** rows use real text (the prompt files of LiteRT's benchmark: `prompt_1k`, `_3k`, `_7k`,
+`_15k`, `_31k`, `_63k`, `_127k` and `_255k`, a prefix of one body of documentation and then a question, cut so
+that the prompt in the model's chat template is exactly the workload's prefill) with stop tokens
+honored: three
 conversations with one discarded for plain decoding, four with two discarded under speculative
 decoding (the decode engine's capture falls in the second conversation). At the 26B's 128k and
-256k (the 256k prompt is SKILL.md's, built from the 128k one), on a `long_context_mtp`
+256k (the 255k prompt is SKILL.md's, built from the 128k document), on a `long_context_mtp`
 platform, TensorRT-RTX's plain figure is the long-context run of the decode table (four
 conversations, one discarded) and its MTP run adds the drafter to that run's context
 expansion and device reserve; llama.cpp's server runs both as at the other workloads. A model
@@ -182,8 +191,8 @@ file without an MTP drafter (the 26B's vision export) has no MTP cells. Acceptan
 accepted drafted tokens over drafted tokens; it measures agreement, not correctness. E2B and
 E4B sample greedily; 12B, 26B and Qwen use top-k 64, top-p 0.95, temperature 1.0 (their
 files' policy); llama-server's completions use the same sampler with seeds 1, 2, ... in the
-model's conversation template. The "actual input tokens" column is the tokenized prompt, which
-differs between runtimes and from the nominal label.
+template LiteRT-LM renders (one user turn, then the model turn with the empty thought channel
+that turns thinking off), so the "prefill tokens" column is the same in both runtimes.
 
 **Memory** is the device-wide `nvidia-smi memory.used` peak of a dedicated one-iteration run,
 desktop allocations included, and the process's peak host memory: GNU time's peak RSS on

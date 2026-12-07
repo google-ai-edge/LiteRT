@@ -68,7 +68,39 @@ struct HcMixPluginParams {
 nvinfer1::IPluginV3* CreateHcMixPlugin(
     const HcMixPluginParams& params) noexcept;
 
-// Referenced by the dispatch library so the creator's registration object is
+struct HcInjectNormPluginParams {
+  int32_t streams = 0;
+  int32_t width = 0;
+  // LiteRtNvidiaHcInject: 0 = norm only, 1 = sublayer inject, 2 = MoE shared
+  // gate + inject.
+  int32_t inject = 0;
+  // Nonzero: compute normed_out BF16 [.., streams, width].
+  int32_t norm = 0;
+  int32_t logits_stride = 0;
+  int32_t logits_offset = 0;
+  // kLiteRtNvidiaHcInjectMoe: nonzero means gate_logit is FP32, zero BF16.
+  int32_t gate_logit_fp32 = 0;
+  // Nonzero: emit streams_out BF16 [.., streams, width] (only when
+  // inject != 0; omitted when nothing outside the plugin reads H').
+  int32_t emit_streams_out = 0;
+  float eps = 1e-6f;
+};
+
+// Multi-stream residual injection and/or grouped RMS norm in one launch
+// (trtllm/hc_inject_norm.h).
+//   inputs  streams BF16 [.., streams, width];
+//           if inject != 0: sub BF16 [.., width],
+//                           inject_logits BF16 [.., logits_stride];
+//           if inject == 2: shared BF16 [.., width],
+//                           gate_logit (FP32 if gate_logit_fp32 else BF16);
+//           if norm != 0:   scale BF16 [streams, width].
+//   outputs (emit_streams_out != 0): streams_out BF16 like streams;
+//           (norm != 0):             normed_out BF16 like streams.
+// Null when the parameters are invalid or unsupported by the kernel.
+nvinfer1::IPluginV3* CreateHcInjectNormPlugin(
+    const HcInjectNormPluginParams& params) noexcept;
+
+// Referenced by the dispatch library so the creators' registration objects are
 // retained when linking the shared library used for engine deserialization.
 void EnsureHyperConnectionPluginRegistered() noexcept;
 
