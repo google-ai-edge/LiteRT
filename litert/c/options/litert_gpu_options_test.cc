@@ -655,4 +655,13 @@ TEST(GpuAcceleratorPayload, SetAndGetUseIrModel) {
   LrtDestroyGpuOptions(payload);
 }
 
+// Opaque option identifiers are a wire contract between the client-side API
+// and the LiteRT runtime, which can come from different LiteRT versions (e.g.
+// LiteRT in Google Play services, or a dynamically loaded libLiteRt.so).
+// Renaming one makes the options silently ignored on a version mismatch, so
+// this value must never change.
+TEST(GpuAcceleratorPayload, IdentifierIsStable) {
+  EXPECT_STREQ(LrtGetGpuOptionsIdentifier(), "gpu_options");
+}
+
 }  // namespace

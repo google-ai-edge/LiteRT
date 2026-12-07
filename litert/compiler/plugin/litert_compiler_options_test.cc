@@ -375,6 +375,15 @@ TEST(LiteRtCompilerOptionsTest, PreservesAtSignInTensorName) {
   EXPECT_EQ(options.tensor_input_shapes[0].dims, (std::vector<int32_t>{1, 16}));
 }
 
+// Opaque option identifiers are a wire contract between the client-side API
+// and the LiteRT runtime, which can come from different LiteRT versions (e.g.
+// LiteRT in Google Play services, or a dynamically loaded libLiteRt.so).
+// Renaming one makes the options silently ignored on a version mismatch, so
+// this value must never change.
+TEST(LiteRtCompilerOptionsTest, IdentifierIsStable) {
+  EXPECT_STREQ(LiteRtCompilerOptionsT::Identifier(), "compiler_options_string");
+}
+
 }  // namespace
 }  // namespace internal
 }  // namespace litert
