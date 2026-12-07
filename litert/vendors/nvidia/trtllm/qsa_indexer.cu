@@ -621,6 +621,20 @@ bool ExtendedGroupsEnabled() {
   return enabled;
 }
 
+std::atomic<int> qsa_decode_fast{-1};
+
+bool QsaDecodeFastEnabled() {
+  const int forced = qsa_decode_fast.load(std::memory_order_relaxed);
+  if (forced >= 0) {
+    return forced != 0;
+  }
+  static const bool from_environment = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_QSA_DECODE_FAST");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+  }();
+  return from_environment;
+}
+
 // Bytes of a group's slot record: 16-byte loads read it.
 __host__ __device__ constexpr int32_t GroupOrderStride(int32_t slots) {
   return slots < 16 ? 16 : slots;
@@ -1258,14 +1272,26 @@ __device__ __forceinline__ void BlockSumThreeAlternating(int32_t* a,
 // A thread reads the first kKeys keys of its run (SelectRun), so a launch
 // gives a CTA at most kKeys keys per thread: the blocks of a row or a chunk,
 // or the candidates of a list (qsa_select_plan.h).
-template <int kKeys, bool kList>
+template <bool kCond, typename TTrue, typename TFalse>
+struct ScanType {
+  using Type = TTrue;
+};
+template <typename TTrue, typename TFalse>
+struct ScanType<false, TTrue, TFalse> {
+  using Type = TFalse;
+};
+
+template <int kKeys, bool kList, bool kFast = false>
 __global__ void __launch_bounds__(kSelectThreads) QsaSelectInRegistersKernel(
     LiteRtNvidiaQsaIndexerParams p, int32_t row0,
     const int32_t* __restrict__ start_pos, const int32_t* __restrict__ bounds,
     int32_t chunk, const int32_t* __restrict__ list, int32_t list_len,
     const float* __restrict__ scores, int32_t* __restrict__ topk) {
+  __shared__ uint32_t warp_low[32];
+  __shared__ uint32_t warp_high[32];
+  __shared__ uint32_t warp_least[32];
   __shared__ int32_t sums[128];
-  __shared__ int32_t warp_sums[32];
+  __shared__ typename ScanType<kFast, uint32_t, int32_t>::Type warp_sums[32];
   const int32_t row = row0 + static_cast<int32_t>(blockIdx.x);
   // The row model's rows have bounds of their own.
   const int32_t bound =
@@ -1298,6 +1324,8 @@ __global__ void __launch_bounds__(kSelectThreads) QsaSelectInRegistersKernel(
   // Key 0 marks a block that is no candidate (every candidate's key is
   // above it).
   uint32_t key[kKeys];
+  uint32_t most = 0;
+  uint32_t least = 0xFFFFFFFFu;
   int32_t valid_local = 0;
 #pragma unroll
   for (int j = 0; j < kKeys; j += 4) {
@@ -1305,16 +1333,24 @@ __global__ void __launch_bounds__(kSelectThreads) QsaSelectInRegistersKernel(
     float4 four = make_float4(kHiddenScore, kHiddenScore, kHiddenScore,
                               kHiddenScore);
     if (kList) {
-      float values[4] = {kHiddenScore, kHiddenScore, kHiddenScore,
-                         kHiddenScore};
+      if (kFast && j < per && i + 3 < count && list_len % 4 == 0) {
+        const int4 ids = *reinterpret_cast<const int4*>(candidates + i);
+        if (ids.x >= 0) four.x = s[ids.x];
+        if (ids.y >= 0) four.y = s[ids.y];
+        if (ids.z >= 0) four.z = s[ids.z];
+        if (ids.w >= 0) four.w = s[ids.w];
+      } else {
+        float values[4] = {kHiddenScore, kHiddenScore, kHiddenScore,
+                           kHiddenScore};
 #pragma unroll
-      for (int e = 0; e < 4; ++e) {
-        if (j + e < per && i + e < count) {
-          const int32_t b = candidates[i + e];
-          if (b >= 0) values[e] = s[b];
+        for (int e = 0; e < 4; ++e) {
+          if (j + e < per && i + e < count) {
+            const int32_t b = candidates[i + e];
+            if (b >= 0) values[e] = s[b];
+          }
         }
+        four = make_float4(values[0], values[1], values[2], values[3]);
       }
-      four = make_float4(values[0], values[1], values[2], values[3]);
     } else if (j < per && i + 3 < count && p.max_blocks % 4 == 0 &&
                lo % 4 == 0) {
       four = *reinterpret_cast<const float4*>(s + lo + i);
@@ -1328,38 +1364,130 @@ __global__ void __launch_bounds__(kSelectThreads) QsaSelectInRegistersKernel(
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
       const bool valid = values[e] > kHiddenBelow;
-      key[j + e] = valid ? ScoreKey(values[e]) : 0u;
+      const uint32_t k = valid ? ScoreKey(values[e]) : 0u;
+      key[j + e] = k;
+      if constexpr (kFast) {
+        most = max(most, k);
+        if (valid) least = min(least, k);
+      }
       valid_local += valid ? 1 : 0;
     }
   }
-  int32_t valid = valid_local;
-  int32_t unused_a = 0;
-  int32_t unused_b = 0;
-  BlockSumThreeAlternating(&unused_a, &unused_b, &valid, sums, 0);
-  const int32_t target = min(valid, p.block_topk);
+  int32_t target = 0;
   uint32_t threshold = 0;
-  int parity = 1;
-  if (target > 0) {
-    for (int bit = 30; bit >= 0; bit -= 2) {
-      // count(key >= threshold | d << bit) for d = 1, 2, 3: two packed sums.
-      const uint32_t c1 = threshold | (1u << bit);
-      const uint32_t c2 = threshold | (2u << bit);
-      const uint32_t c3 = threshold | (3u << bit);
-      int32_t n1 = 0;
-      int32_t n2 = 0;
-      int32_t n3 = 0;
+  if constexpr (kFast) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid % 32;
+    const int warp = tid / 32;
+    const int warps = static_cast<int>(blockDim.x) / 32;
+    uint32_t sorted = most;
 #pragma unroll
-      for (int j = 0; j < kKeys; ++j) {
-        n1 += key[j] >= c1 ? 1 : 0;
-        n2 += key[j] >= c2 ? 1 : 0;
-        n3 += key[j] >= c3 ? 1 : 0;
+    for (int size = 2; size <= 32; size <<= 1) {
+#pragma unroll
+      for (int step = size / 2; step > 0; step >>= 1) {
+        const int partner = step == size / 2 ? lane ^ (size - 1) : lane ^ step;
+        const uint32_t other = __shfl_sync(0xffffffffu, sorted, partner);
+        sorted = lane < partner ? max(sorted, other) : min(sorted, other);
       }
-      BlockSumThreeAlternating(&n1, &n2, &n3, sums, parity);
-      parity ^= 1;
-      threshold = n3 >= target   ? c3
-                  : n2 >= target ? c2
-                  : n1 >= target ? c1
-                                 : threshold;
+    }
+    const int32_t rank = (p.block_topk + warps - 1) / warps;
+    {
+      const uint32_t warp_bound =
+          rank <= 32 ? __shfl_sync(0xffffffffu, sorted, rank - 1) : 0u;
+      const uint32_t warp_most = __shfl_sync(0xffffffffu, sorted, 0);
+      const uint32_t warp_min = __reduce_min_sync(0xffffffffu, least);
+      if (lane == 0) {
+        warp_low[warp] = warp_bound;
+        warp_high[warp] = warp_most;
+        warp_least[warp] = warp_min;
+      }
+    }
+    __syncthreads();
+    const bool has_warp = lane < warps;
+    const uint32_t low =
+        __reduce_min_sync(0xffffffffu, has_warp ? warp_low[lane] : 0xFFFFFFFFu);
+    const uint32_t high =
+        __reduce_max_sync(0xffffffffu, has_warp ? warp_high[lane] : 0u);
+    least = __reduce_min_sync(0xffffffffu,
+                              has_warp ? warp_least[lane] : 0xFFFFFFFFu);
+
+    int32_t above = 0;
+#pragma unroll
+    for (int j = 0; j < kKeys; ++j) {
+      above += key[j] > low ? 1 : 0;
+    }
+    int32_t valid = valid_local;
+    int32_t unused_b = 0;
+    BlockSumThreeAlternating(&above, &unused_b, &valid, sums, 0);
+    target = min(valid, p.block_topk);
+    threshold = low;
+    if (above > target) {
+      const uint32_t floor = max(low + 1u, least);
+      const uint32_t differ = floor ^ high;
+      threshold = high;
+      if (differ != 0) {
+        int bit = (31 - __clz(static_cast<int>(differ))) & ~1;
+        threshold = bit == 30 ? 0u : (high & ~((uint32_t{4} << bit) - 1u));
+        int parity = 1;
+        for (; bit >= 0; bit -= 2) {
+          const uint32_t c1 = threshold | (1u << bit);
+          const uint32_t c2 = threshold | (2u << bit);
+          const uint32_t c3 = threshold | (3u << bit);
+          int32_t n1 = 0;
+          int32_t n2 = 0;
+          int32_t n3 = 0;
+#pragma unroll
+          for (int j = 0; j < kKeys; ++j) {
+            n1 += key[j] >= c1 ? 1 : 0;
+            n2 += key[j] >= c2 ? 1 : 0;
+            n3 += key[j] >= c3 ? 1 : 0;
+          }
+          BlockSumThreeAlternating(&n1, &n2, &n3, sums, parity);
+          parity ^= 1;
+          int32_t reached = -1;
+          if (n3 >= target) {
+            threshold = c3;
+            reached = n3;
+          } else if (n2 >= target) {
+            threshold = c2;
+            reached = n2;
+          } else if (n1 >= target) {
+            threshold = c1;
+            reached = n1;
+          }
+          if (reached == target) break;
+        }
+      }
+    }
+  } else {
+    int32_t valid = valid_local;
+    int32_t unused_a = 0;
+    int32_t unused_b = 0;
+    BlockSumThreeAlternating(&unused_a, &unused_b, &valid, sums, 0);
+    target = min(valid, p.block_topk);
+    int parity = 1;
+    if (target > 0) {
+      for (int bit = 30; bit >= 0; bit -= 2) {
+        // count(key >= threshold | d << bit) for d = 1, 2, 3: two packed sums.
+        const uint32_t c1 = threshold | (1u << bit);
+        const uint32_t c2 = threshold | (2u << bit);
+        const uint32_t c3 = threshold | (3u << bit);
+        int32_t n1 = 0;
+        int32_t n2 = 0;
+        int32_t n3 = 0;
+#pragma unroll
+        for (int j = 0; j < kKeys; ++j) {
+          n1 += key[j] >= c1 ? 1 : 0;
+          n2 += key[j] >= c2 ? 1 : 0;
+          n3 += key[j] >= c3 ? 1 : 0;
+        }
+        BlockSumThreeAlternating(&n1, &n2, &n3, sums, parity);
+        parity ^= 1;
+        threshold = n3 >= target   ? c3
+                    : n2 >= target ? c2
+                    : n1 >= target ? c1
+                                   : threshold;
+      }
     }
   }
   int32_t above = 0;
@@ -1368,22 +1496,41 @@ __global__ void __launch_bounds__(kSelectThreads) QsaSelectInRegistersKernel(
 #pragma unroll
     for (int j = 0; j < kKeys; ++j) {
       above += key[j] > threshold ? 1 : 0;
-      equal += key[j] == threshold ? 1 : 0;
+      if constexpr (kFast) {
+        equal += (key[j] == threshold && key[j] != 0u) ? 1 : 0;
+      } else {
+        equal += key[j] == threshold ? 1 : 0;
+      }
     }
   }
-  int32_t above_total = 0;
-  BlockExclusiveScan(above, warp_sums, &above_total);
-  int32_t unused = 0;
-  const int32_t equal_before = BlockExclusiveScan(equal, warp_sums, &unused);
-  const int32_t remaining = target - above_total;
-  const int32_t take_equal = min(max(remaining - equal_before, 0), equal);
-  int32_t offset = BlockExclusiveScan(above + take_equal, warp_sums, &unused);
+  int32_t offset = 0;
+  int32_t equal_left = 0;
+  if constexpr (kFast) {
+    uint32_t totals = 0;
+    const uint32_t counts = static_cast<uint32_t>(above) |
+                            (static_cast<uint32_t>(equal) << 16);
+    const uint32_t before = BlockExclusiveScan(counts, warp_sums, &totals);
+    const int32_t remaining = target - static_cast<int32_t>(totals & 0xFFFFu);
+    const int32_t equal_before = static_cast<int32_t>(before >> 16);
+    offset = static_cast<int32_t>(before & 0xFFFFu) +
+             min(equal_before, remaining);
+    equal_left = min(max(remaining - equal_before, 0), equal);
+  } else {
+    int32_t above_total = 0;
+    BlockExclusiveScan(above, warp_sums, &above_total);
+    int32_t unused = 0;
+    const int32_t equal_before = BlockExclusiveScan(equal, warp_sums, &unused);
+    const int32_t remaining = target - above_total;
+    const int32_t take_equal = min(max(remaining - equal_before, 0), equal);
+    offset = BlockExclusiveScan(above + take_equal, warp_sums, &unused);
+    equal_left = take_equal;
+  }
   if (target > 0) {
-    int32_t equal_left = take_equal;
 #pragma unroll
     for (int j = 0; j < kKeys; ++j) {
-      const bool taken = key[j] > threshold ||
-                         (key[j] == threshold && equal_left > 0);
+      const bool taken =
+          key[j] > threshold ||
+          (key[j] == threshold && (!kFast || key[j] != 0u) && equal_left > 0);
       if (key[j] == threshold && taken) --equal_left;
       if (taken) out[offset++] = block_of(first + j);
     }
@@ -2006,6 +2153,25 @@ int32_t SelectCandidates(const LiteRtNvidiaQsaIndexerParams& p) {
 // Selects the rows [row0, row0 + rows) (their scores in `scores`, the row
 // model's bounds in `bounds` when set); `list` holds the first stage's
 // candidates of rows x SelectCandidates(p).
+template <int kKeys, bool kList>
+void LaunchSelectInRegisters(dim3 grid, int32_t threads,
+                             const LiteRtNvidiaQsaIndexerParams& p,
+                             int32_t row0, const int32_t* start_pos,
+                             const int32_t* bounds, int32_t chunk,
+                             const int32_t* list, int32_t list_len,
+                             const float* scores, int32_t* topk,
+                             cudaStream_t stream) {
+  if (QsaDecodeFastEnabled()) {
+    QsaSelectInRegistersKernel<kKeys, kList, true>
+        <<<grid, threads, 0, stream>>>(p, row0, start_pos, bounds, chunk, list,
+                                       list_len, scores, topk);
+  } else {
+    QsaSelectInRegistersKernel<kKeys, kList, false>
+        <<<grid, threads, 0, stream>>>(p, row0, start_pos, bounds, chunk, list,
+                                       list_len, scores, topk);
+  }
+}
+
 void LaunchSelect(const LiteRtNvidiaQsaIndexerParams& p, int32_t row0,
                   int32_t rows, const int32_t* start_pos,
                   const int32_t* bounds, const float* scores, int32_t* list,
@@ -2020,23 +2186,23 @@ void LaunchSelect(const LiteRtNvidiaQsaIndexerParams& p, int32_t row0,
     // A chunk's blocks at kStageKeys a thread, then every chunk's candidates
     // in one CTA: the plan sizes the chunks so that it holds them all.
     const int32_t chunk = SelectChunkBlocks(p);
-    QsaSelectInRegistersKernel<kStageKeys, false>
-        <<<dim3(rows, chunks), SelectThreads(chunk, kStageKeys), 0, stream>>>(
-            p, row0, start_pos, bounds, chunk, nullptr, 0, scores, list);
+    LaunchSelectInRegisters<kStageKeys, false>(
+        dim3(rows, chunks), SelectThreads(chunk, kStageKeys), p, row0,
+        start_pos, bounds, chunk, nullptr, 0, scores, list, stream);
     const int32_t candidates = SelectCandidates(p);
     if (SelectListKeys(candidates) == kStageKeys) {
-      QsaSelectInRegistersKernel<kStageKeys, true>
-          <<<rows, SelectThreads(candidates, kStageKeys), 0, stream>>>(
-              p, row0, start_pos, bounds, 0, list, candidates, scores, topk);
+      LaunchSelectInRegisters<kStageKeys, true>(
+          rows, SelectThreads(candidates, kStageKeys), p, row0, start_pos,
+          bounds, 0, list, candidates, scores, topk, stream);
     } else {
-      QsaSelectInRegistersKernel<kKeysPerThread, true>
-          <<<rows, SelectThreads(candidates, kKeysPerThread), 0, stream>>>(
-              p, row0, start_pos, bounds, 0, list, candidates, scores, topk);
+      LaunchSelectInRegisters<kKeysPerThread, true>(
+          rows, SelectThreads(candidates, kKeysPerThread), p, row0, start_pos,
+          bounds, 0, list, candidates, scores, topk, stream);
     }
   } else if (p.max_blocks <= kKeysPerThread * kSelectThreads) {
-    QsaSelectInRegistersKernel<kKeysPerThread, false>
-        <<<rows, SelectThreads(p.max_blocks, kKeysPerThread), 0, stream>>>(
-            p, row0, start_pos, bounds, 0, nullptr, 0, scores, topk);
+    LaunchSelectInRegisters<kKeysPerThread, false>(
+        rows, SelectThreads(p.max_blocks, kKeysPerThread), p, row0, start_pos,
+        bounds, 0, nullptr, 0, scores, topk, stream);
   } else {
     // Rows longer than the registers of one CTA or the candidates of two
     // stages hold: from the scores in memory.
@@ -2285,4 +2451,8 @@ extern "C" cudaError_t LiteRtNvidiaLaunchQsaIndexerRows(
   return LaunchRows(p, *rows, ring_stride, pool_stride, q, k_new,
                     static_cast<float*>(ring), static_cast<float*>(pool),
                     norm_weight, cos, sin, topk, scores, bounds, list, stream);
+}
+
+extern "C" void LiteRtNvidiaSetQsaIndexerDecodeFast(int32_t enabled) {
+  qsa_decode_fast.store(enabled, std::memory_order_relaxed);
 }

@@ -936,6 +936,7 @@ cc_test(
         "//litert/vendors/nvidia:cache_layout",
         "//litert/vendors/nvidia:tensorrt_logger",
         "//litert/vendors/nvidia:windows_compat",
+        "//litert/vendors/nvidia/trtllm:qsa_kernels",
         "//litert/vendors/nvidia/trtllm:qsa_reference",
         "@com_google_googletest//:gtest_main",
         "@flatbuffers",

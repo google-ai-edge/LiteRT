@@ -92,7 +92,8 @@ struct LiteRtNvidiaQsaAttentionParams {
   // Of INT8 caches, both positive; other caches leave them 0.
   float k_scale;
   float v_scale;
-  // Mode for INT8 caches holding values as rows on multi-row steps:
+  // Mode for INT8 caches holding values as rows (multi-row tensor-core tile
+  // path, or enabling the single-row shared-memory INT8 attention row path):
   //   0: CUDA-core FP32 path.
   //   1: FP16 single-pass tensor-core tile path.
   //   >= 2 (or != 0 && != 1): high-precision split-weight tensor-core tile
@@ -112,5 +113,16 @@ extern "C" cudaError_t LiteRtNvidiaLaunchQsaAttention(
     const void* v, const int32_t* topk, const void* mask,
     const LiteRtNvidiaQsaRows* row_model, void* out, void* workspace,
     cudaStream_t stream);
+
+// Overrides LITERT_NVIDIA_QSA_DECODE_FAST for tests: 0 disables the O(1)
+// single-row row-model visibility fast path, parallel list bitmap scan, and
+// vectorized INT8 cache loads; > 0 enables them; < 0 restores the environment
+// variable (default on).
+extern "C" void LiteRtNvidiaSetQsaDecodeFast(int32_t enabled);
+
+// Overrides LITERT_NVIDIA_QSA_INT8_DECODE_ROW for tests: 0 disables the
+// single-row INT8 cached attention kernel when int8_tiled != 0, > 0 enables it,
+// < 0 restores the environment variable (default on).
+extern "C" void LiteRtNvidiaSetQsaInt8DecodeRow(int32_t enabled);
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_QSA_SPARSE_ATTENTION_H_

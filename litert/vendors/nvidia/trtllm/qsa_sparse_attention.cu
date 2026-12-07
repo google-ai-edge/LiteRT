@@ -22,6 +22,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <type_traits>
 
 #include "litert/vendors/nvidia/trtllm/qsa_common.cuh"
@@ -54,6 +56,43 @@ constexpr int kThreads = kWarps * 32;
 constexpr int kTargetCtas = 256;
 constexpr int kMinBlocksPerSplit = 16;
 
+std::atomic<int> qsa_decode_fast{-1};
+std::atomic<int> qsa_int8_decode_row{-1};
+
+bool QsaDecodeFastEnabled() {
+  const int forced = qsa_decode_fast.load(std::memory_order_relaxed);
+  if (forced >= 0) {
+    return forced != 0;
+  }
+  static const bool from_environment = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_QSA_DECODE_FAST");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+  }();
+  return from_environment;
+}
+
+bool QsaInt8DecodeRowEnabled() {
+  const int forced = qsa_int8_decode_row.load(std::memory_order_relaxed);
+  if (forced >= 0) {
+    return forced != 0;
+  }
+  static const bool from_environment = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_QSA_INT8_DECODE_ROW");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+  }();
+  return from_environment;
+}
+
+__device__ __forceinline__ void CopyAsync8(void* shared_pointer,
+                                           const void* global_pointer) {
+  const uint32_t address =
+      static_cast<uint32_t>(__cvta_generic_to_shared(shared_pointer));
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n"
+               :
+               : "r"(address), "l"(global_pointer)
+               : "memory");
+}
+
 // Which of a block's four keys row `row` sees, as bits 0..3.
 struct Visibility {
   int32_t type;
@@ -61,6 +100,12 @@ struct Visibility {
   LiteRtNvidiaQsaRows model;
   int32_t rows;
   int32_t cache_len;
+  bool fast_rows;
+
+  __device__ __forceinline__ bool SingleRowWriteVisible() const {
+    return model.ancestors == nullptr ||
+           (model.ancestors[0] & uint64_t{1}) != 0;
+  }
 
   __device__ bool Token(int32_t row, int32_t token) const {
     if (token < model.context_len[row]) return true;
@@ -84,6 +129,22 @@ struct Visibility {
   }
 
   __device__ uint32_t Block(int32_t row, int32_t block) const {
+    if (fast_rows && type == kLiteRtNvidiaQsaMaskRows && rows == 1) {
+      const int32_t token0 = 4 * block;
+      const int32_t ctx = model.context_len[0];
+      if (token0 + 3 < ctx && token0 + 3 < cache_len) {
+        return 0xFu;
+      }
+      const bool write_ok = SingleRowWriteVisible();
+      const int32_t w = model.write_index[0];
+      uint32_t bits = 0;
+      for (int t = 0; t < 4; ++t) {
+        const int32_t token = token0 + t;
+        if (token >= cache_len) break;
+        if (token < ctx || (write_ok && token == w)) bits |= 1u << t;
+      }
+      return bits;
+    }
     const int64_t at = int64_t{row} * cache_len + int64_t{4} * block;
     // Whole blocks of a cache of a multiple of 4 keys are aligned: one load.
     if (cache_len % 4 == 0 && type == kLiteRtNvidiaQsaMaskBool) {
@@ -218,14 +279,39 @@ __global__ void __launch_bounds__(kListThreads) QsaListKernel(
   const int32_t words = (all_blocks + 31) / 32;
   for (int32_t w = threadIdx.x; w < words; w += blockDim.x) bitmap[w] = 0;
   __syncthreads();
-  // Four blocks a load where the mask allows it: a warp waits for each.
-  for (int32_t b = 4 * threadIdx.x; b < all_blocks; b += 4 * blockDim.x) {
-    const uint32_t four = visibility.FourBlocks(row, b, all_blocks);
+  if (visibility.fast_rows && p.rows == 1 &&
+      visibility.type == kLiteRtNvidiaQsaMaskRows) {
+    // Only the blocks holding context_len or write_index can be partly seen.
+    if (threadIdx.x == 0) {
+      const int32_t ctx = min(max(visibility.model.context_len[0], 0),
+                              p.cache_len);
+      const int32_t b0 = ctx / 4;
+      if (b0 < all_blocks) {
+        const uint32_t seen = visibility.Block(0, b0);
+        if (seen != 0 && seen != 0xFu) {
+          atomicOr(&bitmap[b0 / 32], 1u << (b0 % 32));
+        }
+      }
+      const int32_t w_idx = visibility.model.write_index[0];
+      if (visibility.SingleRowWriteVisible() && w_idx >= 0 &&
+          w_idx < p.cache_len && w_idx / 4 != b0) {
+        const int32_t b1 = w_idx / 4;
+        const uint32_t seen = visibility.Block(0, b1);
+        if (seen != 0 && seen != 0xFu) {
+          atomicOr(&bitmap[b1 / 32], 1u << (b1 % 32));
+        }
+      }
+    }
+  } else {
+    // Four blocks a load where the mask allows it: a warp waits for each.
+    for (int32_t b = 4 * threadIdx.x; b < all_blocks; b += 4 * blockDim.x) {
+      const uint32_t four = visibility.FourBlocks(row, b, all_blocks);
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const uint32_t seen = (four >> (4 * i)) & 0xFu;
-      if (seen != 0 && seen != 0xFu) {
-        atomicOr(&bitmap[(b + i) / 32], 1u << ((b + i) % 32));
+      for (int i = 0; i < 4; ++i) {
+        const uint32_t seen = (four >> (4 * i)) & 0xFu;
+        if (seen != 0 && seen != 0xFu) {
+          atomicOr(&bitmap[(b + i) / 32], 1u << ((b + i) % 32));
+        }
       }
     }
   }
@@ -236,6 +322,63 @@ __global__ void __launch_bounds__(kListThreads) QsaListKernel(
   __syncthreads();
   CompactBitmap(bitmap, words, capacity, lists + int64_t{row} * capacity,
                 counts + row, warp_sums);
+}
+
+// Parallel multi-CTA scan of row 0's mask for QsaListCompactKernel: each CTA
+// processes kFastListBlocks blocks (`32` uint32_t bitmap words) using warp
+// shuffles so eight threads assemble and store one bitmap word cleanly.
+constexpr int kFastListThreads = 256;
+constexpr int kFastListBlocks = 4 * kFastListThreads;
+
+__global__ void __launch_bounds__(kFastListThreads) QsaListMaskBitmapKernel(
+    LiteRtNvidiaQsaAttentionParams p, Visibility visibility,
+    uint32_t* __restrict__ partial_bitmap) {
+  const int32_t all_blocks = (p.cache_len + 3) / 4;
+  const int32_t words = (all_blocks + 31) / 32;
+  const int32_t tid = threadIdx.x;
+  const int32_t first = static_cast<int32_t>(blockIdx.x) * kFastListBlocks;
+  const int32_t end = min(all_blocks, first + kFastListBlocks);
+  const int32_t b = first + 4 * tid;
+  uint32_t mine = 0;
+  if (b < end) {
+    const uint32_t four = visibility.FourBlocks(0, b, end);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t seen = (four >> (4 * i)) & 0xFu;
+      if (seen != 0 && seen != 0xFu) {
+        mine |= 1u << i;
+      }
+    }
+  }
+  uint32_t word = mine << (4 * (tid & 7));
+  word |= __shfl_xor_sync(0xffffffffu, word, 1);
+  word |= __shfl_xor_sync(0xffffffffu, word, 2);
+  word |= __shfl_xor_sync(0xffffffffu, word, 4);
+  const int32_t w = first / 32 + tid / 8;
+  if ((tid & 7) == 0 && w < words) {
+    partial_bitmap[w] = word;
+  }
+}
+
+__global__ void __launch_bounds__(kListThreads) QsaListCompactKernel(
+    LiteRtNvidiaQsaAttentionParams p, const uint32_t* __restrict__ in_bitmap,
+    const int32_t* __restrict__ topk, int32_t capacity,
+    int32_t* __restrict__ lists, int32_t* __restrict__ counts) {
+  extern __shared__ uint32_t bitmap[];
+  __shared__ int32_t warp_sums[32];
+  const int32_t blocks = p.cache_len / 4;
+  const int32_t all_blocks = (p.cache_len + 3) / 4;
+  const int32_t words = (all_blocks + 31) / 32;
+  for (int32_t w = threadIdx.x; w < words; w += blockDim.x) {
+    bitmap[w] = in_bitmap[w];
+  }
+  __syncthreads();
+  for (int32_t i = threadIdx.x; i < p.block_topk; i += blockDim.x) {
+    const int32_t b = topk[i];
+    if (b >= 0 && b < blocks) atomicOr(&bitmap[b / 32], 1u << (b % 32));
+  }
+  __syncthreads();
+  CompactBitmap(bitmap, words, capacity, lists, counts, warp_sums);
 }
 
 // A row's blocks for the tensor-core path, as two bitmaps over the cache's
@@ -438,6 +581,33 @@ template <>
 struct Vec<int8_t> {
   template <int kN>
   __device__ static void Load(const int8_t* at, float (&out)[kN]) {
+    if constexpr (kN == 8) {
+      const uint2 raw = *reinterpret_cast<const uint2*>(at);
+      const uint32_t words[2] = {raw.x, raw.y};
+#pragma unroll
+      for (int w = 0; w < 2; ++w) {
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+          out[4 * w + b] = static_cast<float>(
+              static_cast<int8_t>((words[w] >> (8 * b)) & 0xFFu));
+        }
+      }
+    } else if constexpr (kN == 4) {
+      const uint32_t word = *reinterpret_cast<const uint32_t*>(at);
+#pragma unroll
+      for (int b = 0; b < 4; ++b) {
+        out[b] = static_cast<float>(
+            static_cast<int8_t>((word >> (8 * b)) & 0xFFu));
+      }
+    } else {
+      const uint16_t pair = *reinterpret_cast<const uint16_t*>(at);
+      out[0] = static_cast<float>(static_cast<int8_t>(pair & 0xFFu));
+      out[1] = static_cast<float>(static_cast<int8_t>((pair >> 8) & 0xFFu));
+    }
+  }
+
+  template <int kN>
+  __device__ static void LoadScalar(const int8_t* at, float (&out)[kN]) {
 #pragma unroll
     for (int i = 0; i < kN; ++i) out[i] = static_cast<float>(at[i]);
   }
@@ -545,8 +715,18 @@ __global__ void __launch_bounds__(kThreads) QsaAttendKernel(
     float value[4][kPerLane];
 #pragma unroll
     for (int t = 0; t < 4; ++t) {
-      Vec<Cache>::Load(kh + int64_t{tokens[t]} * kDim + lane * kPerLane,
-                       key[t]);
+      if constexpr (std::is_same_v<Cache, int8_t>) {
+        if (visibility.fast_rows) {
+          Vec<int8_t>::Load(kh + int64_t{tokens[t]} * kDim + lane * kPerLane,
+                            key[t]);
+        } else {
+          Vec<int8_t>::LoadScalar(
+              kh + int64_t{tokens[t]} * kDim + lane * kPerLane, key[t]);
+        }
+      } else {
+        Vec<Cache>::Load(kh + int64_t{tokens[t]} * kDim + lane * kPerLane,
+                         key[t]);
+      }
     }
     if (p.value_columns) {
 #pragma unroll
@@ -560,8 +740,18 @@ __global__ void __launch_bounds__(kThreads) QsaAttendKernel(
     } else {
 #pragma unroll
       for (int t = 0; t < 4; ++t) {
-        Vec<Cache>::Load(vh + int64_t{tokens[t]} * kDim + lane * kPerLane,
-                         value[t]);
+        if constexpr (std::is_same_v<Cache, int8_t>) {
+          if (visibility.fast_rows) {
+            Vec<int8_t>::Load(
+                vh + int64_t{tokens[t]} * kDim + lane * kPerLane, value[t]);
+          } else {
+            Vec<int8_t>::LoadScalar(
+                vh + int64_t{tokens[t]} * kDim + lane * kPerLane, value[t]);
+          }
+        } else {
+          Vec<Cache>::Load(vh + int64_t{tokens[t]} * kDim + lane * kPerLane,
+                           value[t]);
+        }
       }
     }
     if constexpr (std::is_same_v<Cache, int8_t>) {
@@ -704,7 +894,21 @@ __device__ __forceinline__ void HalvesToFloats(const uint4& raw,
   }
 }
 
-// The one-row path (decode) over FP16 caches holding values as rows: a CTA
+// Eight signed INT8 values of an 8-byte load as FP32 (without scale).
+__device__ __forceinline__ void Int8sToFloats(const uint2& raw,
+                                              float (&out)[8]) {
+  const uint32_t words[2] = {raw.x, raw.y};
+#pragma unroll
+  for (int w = 0; w < 2; ++w) {
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+      out[4 * w + b] = static_cast<float>(
+          static_cast<int8_t>((words[w] >> (8 * b)) & 0xFFu));
+    }
+  }
+}
+
+// The one-row path (decode) over row-major FP16 or INT8 caches: a CTA
 // of kRowThreads takes up to kRowHeads query heads of one KV head and chunk
 // `split` of the row's selection, kPassSlots blocks at a time, in FP32.
 constexpr int kRowThreads = 256;
@@ -717,37 +921,23 @@ constexpr int kPassTokens = 4 * kPassSlots;
 constexpr int kKeyParts = 8;
 // Selected blocks per CTA that the splits aim for (two slots of its last
 // pass stay free for the partly seen blocks of a causal or sliding-window
-// mask), and the most a CTA takes.
+// mask), and the most a CTA takes (up to 32 entries so uint32_t repeat bitmask
+// remains exact when INT8 row decode caps splits to legacy workspace).
 constexpr int kRowEntries = 4 * kPassSlots - 2;
-constexpr int kMaxRowEntries = 16;
+constexpr int kMaxRowEntries = 32;
 // The longest selection the path takes (a CTA holds a copy).
 constexpr int kRowTopk = 1024;
 
-// One launch for the whole row: nothing lists the row's blocks first. CTA
-// `split` takes the entries [split * per, (split + 1) * per) of the row's
-// selection that the row sees whole, and the partly seen blocks of chunk
-// `split` of the mask row (found by a scan of that chunk; a block the row
-// sees partly is taken there and not as a selected one, so once). A
-// selection in ascending order, as the indexer writes it, has no repeated
-// entry; any other is checked entry against entry.
-//
-// What the row reads comes from memory at memory's rate, and a warp waits
-// for each global load that misses its cache. So the keys and values of a
-// pass are copied into shared memory without a wait, the next pass's during
-// this pass's arithmetic (two buffers), and the passes fold together as the
-// chunks of an online softmax. In a pass, eight threads per key take a part
-// of its products with every head (the queries in shared memory: no
-// reduction over a warp per key and head), lane h of a key ends with head
-// h's weight, and a warp per head accumulates eight dims a lane over the
-// pass's values. The result is the head's partial sum for the combine, or
-// with one split the output.
-template <int kDim>
-__global__ void __launch_bounds__(kRowThreads) QsaAttendRowKernel(
+template <int kDim, typename Cache>
+__global__ void __launch_bounds__(
+    kRowThreads, (kDim == 256 && !std::is_same_v<Cache, int8_t>) ? 2 : 3)
+    QsaAttendRowKernel(
     LiteRtNvidiaQsaAttentionParams p, int32_t head_chunks, int32_t splits,
-    const void* __restrict__ q, const __half* __restrict__ k,
-    const __half* __restrict__ v, const int32_t* __restrict__ topk,
+    const void* __restrict__ q, const Cache* __restrict__ k,
+    const Cache* __restrict__ v, const int32_t* __restrict__ topk,
     Visibility visibility, void* __restrict__ out,
     float* __restrict__ partial) {
+  constexpr bool kInt8Cache = std::is_same_v<Cache, int8_t>;
   constexpr int kPart = kDim / kKeyParts;
   // A key's threads read the queries of their parts at once: the parts lie
   // four banks apart.
@@ -758,8 +948,8 @@ __global__ void __launch_bounds__(kRowThreads) QsaAttendRowKernel(
   static_assert(kKeyParts == kRowHeads && kKeyThreads <= kRowThreads &&
                     kKeyThreads % 32 == 0,
                 "a lane per head and part of a key");
-  __shared__ __align__(16) __half k_s[2][kPassTokens * kDim];
-  __shared__ __align__(16) __half v_s[2][kPassTokens * kDim];
+  __shared__ __align__(16) Cache k_s[2][kPassTokens * kDim];
+  __shared__ __align__(16) Cache v_s[2][kPassTokens * kDim];
   __shared__ __align__(16) float q_s[kRowHeads * kKeyParts * kPartStride];
   __shared__ int32_t topk_s[kRowTopk];
   __shared__ float w_s[kRowHeads * kPassTokens];
@@ -771,6 +961,8 @@ __global__ void __launch_bounds__(kRowThreads) QsaAttendRowKernel(
   __shared__ uint32_t slot_seen_s[2][kPassSlots];
   __shared__ uint32_t repeated_s;
   __shared__ int32_t warp_sums[32];
+  __shared__ int32_t row_extra_block_s[2];
+  __shared__ uint32_t row_extra_seen_s[2];
   const int tid = threadIdx.x;
   const int lane = tid % 32;
   const int warp = tid / 32;
@@ -813,13 +1005,44 @@ __global__ void __launch_bounds__(kRowThreads) QsaAttendRowKernel(
     const uint32_t seen = (four >> (4 * i)) & 0xFu;
     return seen != 0 && seen != 0xFu;
   };
+  const bool fast_mask_rows =
+      visibility.fast_rows && p.mask_type == kLiteRtNvidiaQsaMaskRows;
   uint32_t first_four = 0;  // of the thread's first four blocks
   int32_t found = 0;
-  for (int32_t b = scan_lo + 4 * tid; b < scan_hi; b += 4 * kRowThreads) {
-    const uint32_t four = visibility.FourBlocks(0, b, scan_hi);
-    if (b == scan_lo + 4 * tid) first_four = four;
+  if (fast_mask_rows) {
+    if (tid == 0) {
+      const int32_t ctx = min(max(visibility.model.context_len[0], 0),
+                              p.cache_len);
+      int32_t cands[2] = {ctx / 4, -1};
+      const int32_t w_idx = visibility.model.write_index[0];
+      if (visibility.SingleRowWriteVisible() && w_idx >= 0 &&
+          w_idx < p.cache_len && w_idx / 4 != cands[0]) {
+        cands[1] = w_idx / 4;
+        if (cands[1] < cands[0]) {
+          const int32_t tmp = cands[0];
+          cands[0] = cands[1];
+          cands[1] = tmp;
+        }
+      }
+      for (int i = 0; i < 2; ++i) {
+        const int32_t cand = cands[i];
+        if (cand >= scan_lo && cand < scan_hi) {
+          const uint32_t seen = visibility.Block(0, cand);
+          if (seen != 0 && seen != 0xFu) {
+            row_extra_block_s[found] = cand;
+            row_extra_seen_s[found] = seen;
+            ++found;
+          }
+        }
+      }
+    }
+  } else {
+    for (int32_t b = scan_lo + 4 * tid; b < scan_hi; b += 4 * kRowThreads) {
+      const uint32_t four = visibility.FourBlocks(0, b, scan_hi);
+      if (b == scan_lo + 4 * tid) first_four = four;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) found += partly_seen(four, i) ? 1 : 0;
+      for (int i = 0; i < 4; ++i) found += partly_seen(four, i) ? 1 : 0;
+    }
   }
   WaitAsync();
   __syncthreads();  // the selection and the queries
@@ -879,8 +1102,8 @@ __global__ void __launch_bounds__(kRowThreads) QsaAttendRowKernel(
         int64_t{visibility.model.slot[0]} * visibility.model.slot_stride;
   }
   const int64_t head_size = int64_t{p.cache_len} * kDim;
-  const __half* kh = k + slot_offset + kv_head * head_size;
-  const __half* vh = v + slot_offset + kv_head * head_size;
+  const Cache* kh = k + slot_offset + kv_head * head_size;
+  const Cache* vh = v + slot_offset + kv_head * head_size;
   // A key thread: part `part` of key `token` of the pass.
   const int token = tid / kKeyParts;
   const int part = tid % kKeyParts;
@@ -900,20 +1123,30 @@ __global__ void __launch_bounds__(kRowThreads) QsaAttendRowKernel(
       }
     }
     if (base + kPassSlots > entries && extras > 0) {
-      int32_t index = entries + found_before - base;  // the next one's slot
-      for (int32_t b = scan_lo + 4 * tid; b < scan_hi && index < kPassSlots;
-           b += 4 * kRowThreads) {
-        const uint32_t four = b == scan_lo + 4 * tid
-                                  ? first_four
-                                  : visibility.FourBlocks(0, b, scan_hi);
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          if (!partly_seen(four, i)) continue;
+      if (fast_mask_rows) {
+        if (tid < extras) {
+          const int32_t index = entries - base + tid;
           if (index >= 0 && index < kPassSlots) {
-            slot_block_s[buffer][index] = b + i;
-            slot_seen_s[buffer][index] = (four >> (4 * i)) & 0xFu;
+            slot_block_s[buffer][index] = row_extra_block_s[tid];
+            slot_seen_s[buffer][index] = row_extra_seen_s[tid];
           }
-          ++index;
+        }
+      } else {
+        int32_t index = entries + found_before - base;  // the next one's slot
+        for (int32_t b = scan_lo + 4 * tid; b < scan_hi && index < kPassSlots;
+             b += 4 * kRowThreads) {
+          const uint32_t four = b == scan_lo + 4 * tid
+                                    ? first_four
+                                    : visibility.FourBlocks(0, b, scan_hi);
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            if (!partly_seen(four, i)) continue;
+            if (index >= 0 && index < kPassSlots) {
+              slot_block_s[buffer][index] = b + i;
+              slot_seen_s[buffer][index] = (four >> (4 * i)) & 0xFu;
+            }
+            ++index;
+          }
         }
       }
     }
@@ -927,10 +1160,25 @@ __global__ void __launch_bounds__(kRowThreads) QsaAttendRowKernel(
         const int32_t at = min(4 * block + token % 4, p.cache_len - 1);
         const int64_t from = int64_t{at} * kDim + part * kPart;
         const int to = token * kDim + part * kPart;
+        if constexpr (kInt8Cache) {
+          if constexpr (kPart >= 16) {
+            constexpr int kInt8Loads = kPart / 16;
 #pragma unroll
-        for (int i = 0; i < kPartLoads; ++i) {
-          CopyAsync16(&k_s[buffer][to + 8 * i], kh + from + 8 * i);
-          CopyAsync16(&v_s[buffer][to + 8 * i], vh + from + 8 * i);
+            for (int i = 0; i < kInt8Loads; ++i) {
+              CopyAsync16(&k_s[buffer][to + 16 * i], kh + from + 16 * i);
+              CopyAsync16(&v_s[buffer][to + 16 * i], vh + from + 16 * i);
+            }
+          } else {
+            static_assert(kPart == 8, "expected 8-byte INT8 part");
+            CopyAsync8(&k_s[buffer][to], kh + from);
+            CopyAsync8(&v_s[buffer][to], vh + from);
+          }
+        } else {
+#pragma unroll
+          for (int i = 0; i < kPartLoads; ++i) {
+            CopyAsync16(&k_s[buffer][to + 8 * i], kh + from + 8 * i);
+            CopyAsync16(&v_s[buffer][to + 8 * i], vh + from + 8 * i);
+          }
         }
       }
     }
@@ -964,11 +1212,16 @@ __global__ void __launch_bounds__(kRowThreads) QsaAttendRowKernel(
 #pragma unroll
       for (int h = 0; h < kRowHeads; ++h) sum[h][0] = sum[h][1] = 0.0f;
       const float* q_part = q_s + part * kPartStride;
-      const __half* key = &k_s[buffer][token * kDim + part * kPart];
+      const Cache* key = &k_s[buffer][token * kDim + part * kPart];
 #pragma unroll
       for (int i = 0; i < kPartLoads; ++i) {
         float key_f[8];
-        HalvesToFloats(*reinterpret_cast<const uint4*>(key + 8 * i), key_f);
+        if constexpr (kInt8Cache) {
+          Int8sToFloats(
+              *reinterpret_cast<const uint2*>(key + 8 * i), key_f);
+        } else {
+          HalvesToFloats(*reinterpret_cast<const uint4*>(key + 8 * i), key_f);
+        }
 #pragma unroll
         for (int h = 0; h < kRowHeads; ++h) {
           if (h >= heads) break;
@@ -999,10 +1252,11 @@ __global__ void __launch_bounds__(kRowThreads) QsaAttendRowKernel(
         }
       }
       visible = ((slot_seen_s[buffer][token / 4] >> (token % 4)) & 1u) != 0;
+      const float scale_k = kInt8Cache ? p.scale * p.k_scale : p.scale;
       float largest[kRowHeads];
 #pragma unroll
       for (int h = 0; h < kRowHeads; ++h) {
-        whole[h] = visible ? whole[h] * p.scale : -INFINITY;
+        whole[h] = visible ? whole[h] * scale_k : -INFINITY;
         largest[h] = whole[h];
         if (part == h) score = whole[h];
       }
@@ -1062,9 +1316,15 @@ __global__ void __launch_bounds__(kRowThreads) QsaAttendRowKernel(
           const float weight = w_s[warp * kPassTokens + t];
           if (weight < 0.0f) continue;
           float value[8];
-          HalvesToFloats(*reinterpret_cast<const uint4*>(
-                             &v_s[buffer][t * kDim + 8 * lane]),
-                         value);
+          if constexpr (kInt8Cache) {
+            Int8sToFloats(*reinterpret_cast<const uint2*>(
+                              &v_s[buffer][t * kDim + 8 * lane]),
+                          value);
+          } else {
+            HalvesToFloats(*reinterpret_cast<const uint4*>(
+                               &v_s[buffer][t * kDim + 8 * lane]),
+                           value);
+          }
 #pragma unroll
           for (int j = 0; j < 8; ++j) run[j] = fmaf(weight, value[j], run[j]);
         }
@@ -1081,7 +1341,8 @@ __global__ void __launch_bounds__(kRowThreads) QsaAttendRowKernel(
     const int64_t base = int64_t{q_head} * kDim + 8 * lane;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-      const float value = run[j] * inv;
+      float value = run[j] * inv;
+      if constexpr (kInt8Cache) value *= p.v_scale;
       if (p.q_type == kLiteRtNvidiaQsaFloat16) {
         StoreFromFloat(value, static_cast<__half*>(out) + base + j);
       } else if (p.q_type == kLiteRtNvidiaQsaBFloat16) {
@@ -1844,7 +2105,7 @@ constexpr int kCombineThreads = kCombineDims;
 constexpr int kCombineRecord = kCombineDims + 4;  // the dims, then max and sum
 
 __global__ void __launch_bounds__(kCombineThreads) QsaCombineRowKernel(
-    LiteRtNvidiaQsaAttentionParams p, int32_t splits,
+    LiteRtNvidiaQsaAttentionParams p, int32_t splits, float out_scale,
     const float* __restrict__ partial, void* __restrict__ out) {
   constexpr int kRecord = kCombineRecord;
   extern __shared__ __align__(16) float parts_s[];  // splits * kRecord
@@ -1907,7 +2168,8 @@ __global__ void __launch_bounds__(kCombineThreads) QsaCombineRowKernel(
   for (int32_t s = 0; s < splits; ++s) {
     sum = fmaf(weights[s], parts_s[s * kRecord + threadIdx.x], sum);
   }
-  const float value = sum * inv_total;
+  float value = sum * inv_total;
+  if (out_scale != 1.0f) value *= out_scale;
   const int64_t at = int64_t{q_head} * dim + d;
   if (p.q_type == kLiteRtNvidiaQsaFloat16) {
     StoreFromFloat(value, static_cast<__half*>(out) + at);
@@ -1943,6 +2205,31 @@ struct Plan {
   int32_t m_pad;
 };
 
+int32_t LegacySplits(const LiteRtNvidiaQsaAttentionParams& p, int32_t capacity) {
+  const int32_t group = p.q_heads / p.kv_heads;
+  const int32_t heads_per_cta = HeadsPerCta(group);
+  const int32_t head_chunks = (group + heads_per_cta - 1) / heads_per_cta;
+  const int32_t rows_per_cta = RowsPerCta(p.rows);
+  const int32_t row_groups = (p.rows + rows_per_cta - 1) / rows_per_cta;
+  const int64_t base = int64_t{p.kv_heads} * head_chunks * row_groups;
+  const int64_t useful = std::max<int64_t>(1, capacity / kMinBlocksPerSplit);
+  const int64_t wanted = (kTargetCtas + base - 1) / base;
+  return static_cast<int32_t>(
+      std::max<int64_t>(1, std::min<int64_t>({wanted, useful, kMaxSplits})));
+}
+
+Plan MakeLegacyPlan(const LiteRtNvidiaQsaAttentionParams& p) {
+  Plan plan = {};
+  plan.capacity = Capacity(p);
+  const int32_t group = p.q_heads / p.kv_heads;
+  plan.heads_per_cta = HeadsPerCta(group);
+  plan.head_chunks = (group + plan.heads_per_cta - 1) / plan.heads_per_cta;
+  plan.rows_per_cta = RowsPerCta(p.rows);
+  plan.row_groups = (p.rows + plan.rows_per_cta - 1) / plan.rows_per_cta;
+  plan.splits = LegacySplits(p, plan.capacity);
+  return plan;
+}
+
 Plan MakePlan(const LiteRtNvidiaQsaAttentionParams& p) {
   Plan plan = {};
   plan.capacity = Capacity(p);
@@ -1952,9 +2239,11 @@ Plan MakePlan(const LiteRtNvidiaQsaAttentionParams& p) {
       (p.cache_type == kLiteRtNvidiaQsaCacheInt8 && p.int8_tiled != 0);
   plan.tiled = p.rows >= 2 && tiled_cache && p.value_columns == 0 &&
                group <= kMaxTileVectors;
-  plan.row = p.rows == 1 && p.cache_type == kLiteRtNvidiaQsaFloat16 &&
-             p.value_columns == 0 && p.block_topk <= kRowTopk;
-  if (plan.row) {
+  const bool fp16_row = p.rows == 1 &&
+                        p.cache_type == kLiteRtNvidiaQsaFloat16 &&
+                        p.value_columns == 0 && p.block_topk <= kRowTopk;
+  if (fp16_row) {
+    plan.row = true;
     plan.heads_per_cta = kRowHeads;
     plan.head_chunks = (group + kRowHeads - 1) / kRowHeads;
     // Constants, as below: how a row's blocks are split does not depend on
@@ -1965,6 +2254,21 @@ Plan MakePlan(const LiteRtNvidiaQsaAttentionParams& p) {
                       kRowEntries <= kMaxRowEntries,
                   "a CTA's entries");
     return plan;
+  }
+  if (QsaInt8DecodeRowEnabled() && p.rows == 1 &&
+      p.cache_type == kLiteRtNvidiaQsaCacheInt8 && p.int8_tiled != 0 &&
+      p.value_columns == 0 && p.block_topk <= kRowTopk) {
+    const int32_t legacy_splits = LegacySplits(p, plan.capacity);
+    const int32_t row_splits =
+        std::min(kMaxSplits, (p.block_topk + kRowEntries - 1) / kRowEntries);
+    const int32_t splits = std::min(row_splits, legacy_splits);
+    if ((p.block_topk + splits - 1) / splits <= kMaxRowEntries) {
+      plan.row = true;
+      plan.heads_per_cta = kRowHeads;
+      plan.head_chunks = (group + kRowHeads - 1) / kRowHeads;
+      plan.splits = splits;
+      return plan;
+    }
   }
   int64_t base = 0;
   int64_t useful = 0;
@@ -2197,10 +2501,68 @@ extern "C" bool LiteRtNvidiaQsaAttentionSupports(
           (p.mask_type == kLiteRtNvidiaQsaMaskRows && p.rows <= 64));
 }
 
-// What a launch of `p` keeps in the workspace.
+// What a launch of `p` keeps in the workspace. For INT8 single-row decode,
+// preserve the legacy CUDA-core workspace size so pre-compiled engines and
+// runtime switch toggles never exceed allocated workspace.
 size_t PlanBytes(const LiteRtNvidiaQsaAttentionParams& p) {
   const Plan plan = MakePlan(p);
-  return ListBytes(p, plan) + PartialBytes(p, plan);
+  const size_t actual = ListBytes(p, plan) + PartialBytes(p, plan);
+  if (p.rows == 1 && p.cache_type == kLiteRtNvidiaQsaCacheInt8) {
+    const Plan legacy = MakeLegacyPlan(p);
+    return std::max(actual, ListBytes(p, legacy) + PartialBytes(p, legacy));
+  }
+  return actual;
+}
+
+template <typename Cache>
+void LaunchRowKernel(const LiteRtNvidiaQsaAttentionParams& p, const Plan& plan,
+                     const void* q, const void* k, const void* v,
+                     const int32_t* topk, const Visibility& visibility,
+                     void* out, float* partial, cudaStream_t stream) {
+  const dim3 grid(p.kv_heads * plan.head_chunks, 1, plan.splits);
+  const Cache* keys = static_cast<const Cache*>(k);
+  const Cache* values = static_cast<const Cache*>(v);
+  switch (p.head_dim) {
+    case 64:
+      QsaAttendRowKernel<64, Cache><<<grid, kRowThreads, 0, stream>>>(
+          p, plan.head_chunks, plan.splits, q, keys, values, topk, visibility,
+          out, partial);
+      break;
+    case 128:
+      QsaAttendRowKernel<128, Cache><<<grid, kRowThreads, 0, stream>>>(
+          p, plan.head_chunks, plan.splits, q, keys, values, topk, visibility,
+          out, partial);
+      break;
+    default:
+      QsaAttendRowKernel<256, Cache><<<grid, kRowThreads, 0, stream>>>(
+          p, plan.head_chunks, plan.splits, q, keys, values, topk, visibility,
+          out, partial);
+      break;
+  }
+}
+
+void LaunchRowList(const LiteRtNvidiaQsaAttentionParams& p, const Plan& plan,
+                   const int32_t* topk, const Visibility& visibility,
+                   size_t bitmap_bytes, int32_t* lists, int32_t* counts,
+                   float* partial, cudaStream_t stream) {
+  const int32_t all_blocks = (p.cache_len + 3) / 4;
+  const int32_t slices =
+      (all_blocks + kFastListBlocks - 1) / kFastListBlocks;
+  const bool use_split_list =
+      visibility.fast_rows && p.rows == 1 &&
+      p.mask_type != kLiteRtNvidiaQsaMaskRows && slices >= 4 &&
+      static_cast<size_t>(Words(p)) * sizeof(uint32_t) <=
+          PartialBytes(p, plan);
+  if (use_split_list) {
+    uint32_t* partial_bitmap = reinterpret_cast<uint32_t*>(partial);
+    QsaListMaskBitmapKernel<<<slices, kFastListThreads, 0, stream>>>(
+        p, visibility, partial_bitmap);
+    QsaListCompactKernel<<<1, kListThreads, bitmap_bytes, stream>>>(
+        p, partial_bitmap, topk, plan.capacity, lists, counts);
+    return;
+  }
+  QsaListKernel<<<p.rows, kListThreads, bitmap_bytes, stream>>>(
+      p, topk, visibility, plan.capacity, lists, counts);
 }
 
 extern "C" size_t LiteRtNvidiaQsaAttentionWorkspaceBytes(
@@ -2238,6 +2600,7 @@ extern "C" cudaError_t LiteRtNvidiaLaunchQsaAttention(
   if (rows_model) visibility.model = *row_model;
   visibility.rows = p.rows;
   visibility.cache_len = p.cache_len;
+  visibility.fast_rows = QsaDecodeFastEnabled();
 
   float* partial = reinterpret_cast<float*>(static_cast<char*>(workspace) +
                                             ListBytes(p, plan));
@@ -2246,30 +2609,20 @@ extern "C" cudaError_t LiteRtNvidiaLaunchQsaAttention(
     cudaFuncSetAttribute(QsaListKernel,
                          cudaFuncAttributeMaxDynamicSharedMemorySize,
                          static_cast<int>(bitmap_bytes));
+    cudaFuncSetAttribute(QsaListCompactKernel,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         static_cast<int>(bitmap_bytes));
     cudaFuncSetAttribute(QsaTileListKernel,
                          cudaFuncAttributeMaxDynamicSharedMemorySize,
                          static_cast<int>(bitmap_bytes));
   }
   if (plan.row) {
-    const dim3 grid(p.kv_heads * plan.head_chunks, 1, plan.splits);
-    const __half* keys = static_cast<const __half*>(k);
-    const __half* values = static_cast<const __half*>(v);
-    switch (p.head_dim) {
-      case 64:
-        QsaAttendRowKernel<64><<<grid, kRowThreads, 0, stream>>>(
-            p, plan.head_chunks, plan.splits, q, keys, values, topk,
-            visibility, out, partial);
-        break;
-      case 128:
-        QsaAttendRowKernel<128><<<grid, kRowThreads, 0, stream>>>(
-            p, plan.head_chunks, plan.splits, q, keys, values, topk,
-            visibility, out, partial);
-        break;
-      default:
-        QsaAttendRowKernel<256><<<grid, kRowThreads, 0, stream>>>(
-            p, plan.head_chunks, plan.splits, q, keys, values, topk,
-            visibility, out, partial);
-        break;
+    if (p.cache_type == kLiteRtNvidiaQsaCacheInt8) {
+      LaunchRowKernel<int8_t>(p, plan, q, k, v, topk, visibility, out, partial,
+                              stream);
+    } else {
+      LaunchRowKernel<__half>(p, plan, q, k, v, topk, visibility, out, partial,
+                              stream);
     }
   } else if (plan.tiled) {
     uint2* bitmaps = static_cast<uint2*>(workspace);
@@ -2317,30 +2670,32 @@ extern "C" cudaError_t LiteRtNvidiaLaunchQsaAttention(
   } else if (p.cache_type == kLiteRtNvidiaQsaFloat16) {
     int32_t* lists = static_cast<int32_t*>(workspace);
     int32_t* counts = lists + static_cast<size_t>(p.rows) * plan.capacity;
-    QsaListKernel<<<p.rows, kListThreads, bitmap_bytes, stream>>>(
-        p, topk, visibility, plan.capacity, lists, counts);
+    LaunchRowList(p, plan, topk, visibility, bitmap_bytes, lists, counts,
+                  partial, stream);
     LaunchForDim<__half>(p, plan, q, k, v, lists, counts, visibility, out,
                          partial, stream);
   } else if (p.cache_type == kLiteRtNvidiaQsaCacheInt8) {
     int32_t* lists = static_cast<int32_t*>(workspace);
     int32_t* counts = lists + static_cast<size_t>(p.rows) * plan.capacity;
-    QsaListKernel<<<p.rows, kListThreads, bitmap_bytes, stream>>>(
-        p, topk, visibility, plan.capacity, lists, counts);
+    LaunchRowList(p, plan, topk, visibility, bitmap_bytes, lists, counts,
+                  partial, stream);
     LaunchForDim<int8_t>(p, plan, q, k, v, lists, counts, visibility, out,
                          partial, stream);
   } else {
     int32_t* lists = static_cast<int32_t*>(workspace);
     int32_t* counts = lists + static_cast<size_t>(p.rows) * plan.capacity;
-    QsaListKernel<<<p.rows, kListThreads, bitmap_bytes, stream>>>(
-        p, topk, visibility, plan.capacity, lists, counts);
+    LaunchRowList(p, plan, topk, visibility, bitmap_bytes, lists, counts,
+                  partial, stream);
     LaunchForDim<float>(p, plan, q, k, v, lists, counts, visibility, out,
                         partial, stream);
   }
   if (plan.splits > 1 && plan.row) {
+    const float out_scale =
+        p.cache_type == kLiteRtNvidiaQsaCacheInt8 ? p.v_scale : 1.0f;
     QsaCombineRowKernel<<<p.q_heads * (p.head_dim / kCombineDims),
                           kCombineThreads,
                           plan.splits * kCombineRecord * sizeof(float),
-                          stream>>>(p, plan.splits, partial, out);
+                          stream>>>(p, plan.splits, out_scale, partial, out);
   } else if (plan.splits > 1) {
     const dim3 grid(p.q_heads, p.rows);
     const float out_scale =
@@ -2350,4 +2705,12 @@ extern "C" cudaError_t LiteRtNvidiaLaunchQsaAttention(
         p, plan.splits, out_scale, partial, out);
   }
   return cudaPeekAtLastError();
+}
+
+extern "C" void LiteRtNvidiaSetQsaDecodeFast(int32_t enabled) {
+  qsa_decode_fast.store(enabled, std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaSetQsaInt8DecodeRow(int32_t enabled) {
+  qsa_int8_decode_row.store(enabled, std::memory_order_relaxed);
 }

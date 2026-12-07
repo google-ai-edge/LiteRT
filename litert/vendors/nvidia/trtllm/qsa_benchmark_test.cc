@@ -390,4 +390,107 @@ TEST(QsaBenchmark, Int8PrefillPaths) {
   }
 }
 
+TEST(QsaBenchmark, Int8Decode256kPaths) {
+  constexpr int kInt8QueryHeads = 16;
+  constexpr int kInt8KvHeads = 2;
+  constexpr int kInt8Depth = 256;
+  constexpr int kInt8Topk = 512;
+  const int only_context = EnvValue("QSA_BENCHMARK_CONTEXT");
+  std::vector<int> contexts = {32768, 262144};
+  if (only_context > 0) contexts = {only_context};
+
+  for (int context : contexts) {
+    const size_t cache_elems =
+        static_cast<size_t>(kInt8KvHeads) * context * kInt8Depth;
+    std::vector<int8_t> k_host(cache_elems);
+    std::vector<int8_t> v_host(cache_elems);
+    uint32_t rng = 54321u;
+    for (size_t i = 0; i < cache_elems; ++i) {
+      rng = rng * 1664525u + 1013904223u;
+      k_host[i] = static_cast<int8_t>((rng >> 24) - 128);
+      rng = rng * 1664525u + 1013904223u;
+      v_host[i] = static_cast<int8_t>((rng >> 24) - 128);
+    }
+    auto q = Upload(RandomHalves(kInt8QueryHeads * kInt8Depth, 1));
+    auto k = Upload(k_host);
+    auto v = Upload(v_host);
+    std::vector<int32_t> topk(kInt8Topk);
+    const int complete = (context - 4) / 4;
+    for (int i = 0; i < kInt8Topk; ++i) {
+      topk[i] = static_cast<int32_t>((static_cast<int64_t>(i) * complete) /
+                                     kInt8Topk);
+    }
+    auto topk_d = Upload(topk);
+    auto mask = Upload(CausalMask(1, context));
+    auto out = Allocate(kInt8QueryHeads * kInt8Depth * 2);
+
+    std::vector<int32_t> ctx_v = {context - 3};
+    std::vector<int32_t> write_v = {context - 2};
+    auto ctx_d = Upload(ctx_v);
+    auto write_d = Upload(write_v);
+    LiteRtNvidiaQsaRows row_model = {};
+    row_model.context_len = static_cast<const int32_t*>(ctx_d.get());
+    row_model.write_index = static_cast<const int32_t*>(write_d.get());
+
+    struct Mode {
+      const char* label;
+      int32_t decode_fast;
+      int32_t int8_row;
+      bool use_row_model;
+    };
+    const Mode modes[] = {
+        {"INT8 decode (baseline,       mask_bool)", 0, 0, false},
+        {"INT8 decode (fast_list+vec,  mask_bool)", 1, 0, false},
+        {"INT8 decode (row_kernel,     mask_bool)", 1, 1, false},
+        {"INT8 decode (baseline,       mask_rows)", 0, 0, true},
+        {"INT8 decode (fast_list+vec,  mask_rows)", 1, 0, true},
+        {"INT8 decode (row_kernel,     mask_rows)", 1, 1, true},
+    };
+    for (const Mode& mode : modes) {
+      LiteRtNvidiaQsaAttentionParams p = {};
+      p.rows = 1;
+      p.q_heads = kInt8QueryHeads;
+      p.kv_heads = kInt8KvHeads;
+      p.head_dim = kInt8Depth;
+      p.cache_len = context;
+      p.block_topk = kInt8Topk;
+      p.q_type = kLiteRtNvidiaQsaBFloat16;
+      p.cache_type = kLiteRtNvidiaQsaCacheInt8;
+      p.value_columns = 0;
+      p.mask_type = mode.use_row_model ? kLiteRtNvidiaQsaMaskRows
+                                       : kLiteRtNvidiaQsaMaskBool;
+      p.scale = 0.0625f;
+      p.k_scale = 0.01f;
+      p.v_scale = 0.02f;
+      p.int8_tiled = 2;
+      struct ScopedQsaDecodeFast {
+        explicit ScopedQsaDecodeFast(int32_t enabled) {
+          LiteRtNvidiaSetQsaDecodeFast(enabled);
+        }
+        ~ScopedQsaDecodeFast() { LiteRtNvidiaSetQsaDecodeFast(-1); }
+      };
+      struct ScopedQsaInt8DecodeRow {
+        explicit ScopedQsaInt8DecodeRow(int32_t enabled) {
+          LiteRtNvidiaSetQsaInt8DecodeRow(enabled);
+        }
+        ~ScopedQsaInt8DecodeRow() { LiteRtNvidiaSetQsaInt8DecodeRow(-1); }
+      };
+      const ScopedQsaDecodeFast fast_guard(mode.decode_fast);
+      const ScopedQsaInt8DecodeRow row_guard(mode.int8_row);
+      ASSERT_TRUE(LiteRtNvidiaQsaAttentionSupports(&p));
+      auto work = Allocate(LiteRtNvidiaQsaAttentionWorkspaceBytes(&p));
+      const Timing t = Time([&](cudaStream_t s) {
+        return LiteRtNvidiaLaunchQsaAttention(
+            &p, q.get(), k.get(), v.get(),
+            static_cast<const int32_t*>(topk_d.get()),
+            mode.use_row_model ? nullptr : mask.get(),
+            mode.use_row_model ? &row_model : nullptr, out.get(), work.get(),
+            s);
+      });
+      std::printf("QSA %s ctx=%6d  stream %8.2f us  graph %8.2f us\n",
+                  mode.label, context, t.stream_us, t.graph_us);
+    }
+  }
+}
+
 }  // namespace
