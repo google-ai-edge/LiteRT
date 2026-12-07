@@ -13,6 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include "tensor/internal/type_id.h"
 #include "tensor/runners/ynnpack/runner.h"
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -24,7 +25,9 @@ limitations under the License.
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <thread>  // NOLINT(build/c++11)
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -39,6 +42,7 @@ limitations under the License.
 #include "absl/time/time.h"  // from @com_google_absl
 #include "tensor/arithmetic.h"
 #include "tensor/backends/ynnpack/arithmetic.h"
+#include "tensor/backends/ynnpack/graph.h"
 #include "tensor/buffer.h"
 #include "tensor/datatypes.h"
 #include "tensor/runners/common_nnpack/runner_test_suite.h"
@@ -318,6 +322,150 @@ TEST(YnnpackRunnerTest, CompilesDeepGraphOnConstrainedCallerStack) {
   EXPECT_NEAR(value, 0.5f, 1e-4f);
 }
 #endif
+
+class FakeAddressStableBuffer : public Buffer {
+ public:
+  explicit FakeAddressStableBuffer(std::vector<int8_t> data)
+      : data_(std::move(data)) {}
+
+  static internal::TypeId TypeId() {
+    return internal::TypeId::Get<FakeAddressStableBuffer>();
+  }
+
+  internal::TypeId GetTypeId() const override { return TypeId(); }
+  bool IsA(internal::TypeId id) const override { return id == TypeId(); }
+  absl::StatusOr<size_t> ByteSize() const override { return data_.size(); }
+  LockedBufferSpan<const std::byte> Lock() override {
+    return LockedBufferSpan<const std::byte>::Unowned(
+        reinterpret_cast<const std::byte*>(data_.data()), data_.size());
+  }
+  bool HasStableAddressAfterRelease() const override { return true; }
+  void ReleaseMaterializedData() override { ++release_calls_; }
+
+  int release_calls() const { return release_calls_; }
+
+ private:
+  std::vector<int8_t> data_;
+  int release_calls_ = 0;
+};
+
+TEST(YnnpackRunnerTest, ReleasesSubgraphAndPinsHeapWeightsUntilDestroy) {
+  constexpr int kDim = 256;
+  std::vector<int8_t> raw_weights(static_cast<size_t>(kDim) * kDim, 0);
+  for (int r = 0; r < kDim; ++r) {
+    raw_weights[static_cast<size_t>(r) * kDim + r] = 2;
+  }
+  std::shared_ptr<OwningCpuBuffer> weight_buf =
+      OwningCpuBuffer::Copy<Type::kI8>(raw_weights);
+  std::weak_ptr<Buffer> weak_buf = weight_buf;
+  auto quant = std::make_shared<PerChannelAffineQuantization>(
+      std::vector<float>(kDim, 0.5f), ZeroPoints{}, /*quantized_dimension=*/0);
+
+  YnnTensor x({.name = "x", .type = Type::kFP32, .shape = {1, kDim}});
+  YnnTensor y;
+  {
+    YnnTensor w({.name = "w",
+                 .type = Type::kI8,
+                 .shape = {kDim, kDim},
+                 .buffer = std::move(weight_buf),
+                 .quantization = std::move(quant)});
+    y = FullyConnected(x, w);
+  }
+  {
+    auto runner_or = YnnpackRunner::Create({y});
+    ASSERT_TRUE(runner_or.ok());
+    YnnpackRunner runner = std::move(*runner_or);
+    // Drop graph producer so only `runner` holds `weight_buf` before prepare.
+    y.GetRaw().group->producer.reset();
+    EXPECT_FALSE(weak_buf.expired());
+
+    ASSERT_TRUE(runner.PrepareRuntime().ok());
+    EXPECT_EQ(static_cast<const YnnpackGraph&>(runner.graph()).GetSubgraph(),
+              nullptr);
+    // Heap-backed buffers stay pinned for YNNPACK `constant_cache()` ABA
+    // safety until the runtime is destroyed.
+    EXPECT_FALSE(weak_buf.expired());
+
+    std::vector<float> input(kDim);
+    for (int i = 0; i < kDim; ++i) {
+      input[i] = static_cast<float>((i % 7) - 3);
+    }
+    ASSERT_TRUE(runner.SetInput(x, input).ok());
+    ASSERT_TRUE(runner.Run().ok());
+    auto out_or = runner.ReadOutputAs<float>(y);
+    ASSERT_TRUE(out_or.ok());
+    ASSERT_EQ(out_or->size(), kDim);
+    for (int i = 0; i < kDim; ++i) {
+      EXPECT_NEAR(out_or->data()[i], input[i], 0.05f);
+    }
+  }
+  EXPECT_TRUE(weak_buf.expired());
+}
+
+TEST(YnnpackRunnerTest, ReleasesAddressStablePackedOnlyWeightsAndGuardsFallback) {
+  constexpr int kDim = 256;
+  std::vector<int8_t> raw_weights(static_cast<size_t>(kDim) * kDim, 0);
+  for (int r = 0; r < kDim; ++r) {
+    raw_weights[static_cast<size_t>(r) * kDim + r] = 2;
+  }
+
+  // Case 1: Address-stable packed-only weight is advised via
+  // `ReleaseMaterializedData()` while staying pinned until runner destruction.
+  {
+    auto stable_buf = std::make_shared<FakeAddressStableBuffer>(raw_weights);
+    auto quant = std::make_shared<PerChannelAffineQuantization>(
+        std::vector<float>(kDim, 0.5f), ZeroPoints{},
+        /*quantized_dimension=*/0);
+    YnnTensor x({.name = "x", .type = Type::kFP32, .shape = {1, kDim}});
+    YnnTensor w({.name = "w",
+                 .type = Type::kI8,
+                 .shape = {kDim, kDim},
+                 .buffer = stable_buf,
+                 .quantization = std::move(quant)});
+    YnnTensor y = FullyConnected(x, w);
+    ASSERT_OK_AND_ASSIGN(YnnpackRunner runner, YnnpackRunner::Create({y}));
+    ASSERT_OK(runner.PrepareRuntime());
+    EXPECT_EQ(stable_buf->release_calls(), 1);
+  }
+
+  // Case 2: Blockwise weight with block_size < 32 is NOT marked packed_only.
+  {
+    auto stable_buf = std::make_shared<FakeAddressStableBuffer>(raw_weights);
+    auto quant = std::make_shared<BlockwiseQuantization>(
+        std::vector<float>(kDim * (kDim / 16), 0.5f), ZeroPoints{},
+        /*block_size=*/16, /*quantized_dimension=*/0);
+    YnnTensor x({.name = "x", .type = Type::kFP32, .shape = {1, kDim}});
+    YnnTensor w({.name = "w",
+                 .type = Type::kI8,
+                 .shape = {kDim, kDim},
+                 .buffer = stable_buf,
+                 .quantization = std::move(quant)});
+    YnnTensor y = FullyConnected(x, w);
+    ASSERT_OK_AND_ASSIGN(YnnpackRunner runner, YnnpackRunner::Create({y}));
+    ASSERT_OK(runner.PrepareRuntime());
+    EXPECT_EQ(stable_buf->release_calls(), 0);
+  }
+
+  // Case 3: Quantized weight that takes the fallback `FullyConnected` path
+  // (e.g. `quantized_dimension == 1`, where `CanUseQuantizedDot` is false) is
+  // NOT marked packed_only.
+  {
+    auto stable_buf = std::make_shared<FakeAddressStableBuffer>(raw_weights);
+    auto quant = std::make_shared<PerChannelAffineQuantization>(
+        std::vector<float>(kDim, 0.5f), ZeroPoints{},
+        /*quantized_dimension=*/1);
+    YnnTensor x({.name = "x", .type = Type::kFP32, .shape = {1, kDim}});
+    YnnTensor w({.name = "w",
+                 .type = Type::kI8,
+                 .shape = {kDim, kDim},
+                 .buffer = stable_buf,
+                 .quantization = std::move(quant)});
+    YnnTensor y = FullyConnected(x, w);
+    ASSERT_OK_AND_ASSIGN(YnnpackRunner runner, YnnpackRunner::Create({y}));
+    ASSERT_OK(runner.PrepareRuntime());
+    EXPECT_EQ(stable_buf->release_calls(), 0);
+  }
+}
 
 }  // namespace
 }  // namespace litert::tensor

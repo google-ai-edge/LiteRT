@@ -1469,6 +1469,19 @@ absl::Status OpMixin<FullyConnectedOperation, YnnpackMixinTag>::ToYnnpack(
   const uint32_t weights_data_id = ctx.FindQuantizedDataId(op.inputs[1]);
   absl::StatusOr<const TensorInformation&> input_info = GetInfo(op.inputs[0]);
   absl::StatusOr<const TensorInformation&> weights_info = GetInfo(op.inputs[1]);
+  // YNNPACK constant-folds `pack_b` whenever the padded output is `< 2x` the
+  // input size; requiring both dimensions `>= 256` (and `block_size >= 32` for
+  // blockwise weights, where `define_pack_b` pads along `block_size`)
+  // guarantees folding across all kernel tile sizes so raw filter buffers are
+  // never read after compile.
+  const bool blockwise_folds =
+      !weights_info.ok() || weights_info->quantization == nullptr ||
+      !weights_info->quantization->As<const BlockwiseQuantization>().ok() ||
+      YnnpackBuildContext::GetBlockSize(*weights_info->quantization) >= 32;
+  const bool always_folds_packed_b =
+      weights_info.ok() && weights_info->buffer != nullptr &&
+      weights_info->shape.size() == 2 && weights_info->shape[0] >= 256 &&
+      weights_info->shape[1] >= 256 && blockwise_folds;
   if (weights_data_id != YNN_INVALID_VALUE_ID && input_info.ok() &&
       weights_info.ok() && input_info->type == Type::kFP32 &&
       input_info->shape.size() >= 2 &&
@@ -1476,6 +1489,11 @@ absl::Status OpMixin<FullyConnectedOperation, YnnpackMixinTag>::ToYnnpack(
     LRT_TENSOR_RETURN_IF_ERROR(DefineQuantizedFullyConnected(
         ctx, op.inputs[0], input_id, *weights_info, weights_data_id,
         /*weights_are_kn=*/false, bias_id, result_id, op_name));
+    if (always_folds_packed_b) {
+      ctx.MarkPackedWeightCandidate(op.inputs[1]);
+    } else {
+      ctx.MarkNonPackedWeightUse(op.inputs[1]);
+    }
   } else {
     // `ynn_define_dot` expects `b` with shape [..., K, N], while
     // FullyConnected stores the weights as [N, K].
@@ -1486,6 +1504,11 @@ absl::Status OpMixin<FullyConnectedOperation, YnnpackMixinTag>::ToYnnpack(
                                               input_id, transposed_weights_id,
                                               bias_id, &result_id, /*flags=*/0))
         << op_name;
+    if (always_folds_packed_b && weights_info->quantization == nullptr) {
+      ctx.MarkPackedWeightCandidate(op.inputs[1]);
+    } else {
+      ctx.MarkNonPackedWeightUse(op.inputs[1]);
+    }
   }
   if (!needs_clamp) {
     return absl::OkStatus();

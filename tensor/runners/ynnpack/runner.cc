@@ -47,6 +47,7 @@ limitations under the License.
 #include "ynnpack/include/ynnpack.h"  // from @XNNPACK
 #include "absl/base/config.h"  // from @com_google_absl  // IWYU pragma: keep
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/functional/function_ref.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/strings/str_format.h"  // from @com_google_absl
@@ -322,7 +323,8 @@ absl::Status YnnpackRunner::CreateRuntime() {
     active_pool = threadpool_.get();
   }
 
-  ynn_subgraph_t sg = static_cast<YnnpackGraph&>(*graph_).GetSubgraph();
+  auto& ynn_graph = static_cast<YnnpackGraph&>(*graph_);
+  ynn_subgraph_t sg = ynn_graph.GetSubgraph();
   ynn_runtime* raw_runtime = nullptr;
   LRT_TENSOR_RETURN_IF_ERROR(internal::RunWithStackSize([&]() -> absl::Status {
     LRT_TENSOR_RETURN_IF_ERROR(YnnStatusToAbsl(
@@ -335,6 +337,39 @@ absl::Status YnnpackRunner::CreateRuntime() {
         "ynn_create_runtime");
   }));
   runtime_.reset(raw_runtime);
+  // `ynn_runtime` retains a ref-counted pointer to `sg` and owns packed copies
+  // of `packed_only` static filters (while still reading raw quantization
+  // scale arrays at invoke time). Release the duplicate subgraph handle and
+  // internal `tensor_index_` entries.
+  //
+  // IMPORTANT: YNNPACK's process-global `constant_cache()` keys folded
+  // constants by `(ynn_type, extents, raw_ptr)` and keeps weak references
+  // lockable for the lifetime of `runtime_`. Therefore we must keep backing
+  // buffers pinned while `runtime_` is alive (destroyed before `graph_` in
+  // `~YnnpackRunner`) so heap/anonymous-mmap virtual addresses cannot be
+  // recycled and alias stale cached weights. For address-stable file-backed
+  // mappings (`HasStableAddressAfterRelease()`), we can still advise
+  // `ReleaseMaterializedData()` (`MADV_DONTNEED`) to evict clean physical
+  // pages while keeping the virtual address range reserved.
+  ynn_graph.DeleteSubgraph();
+  absl::flat_hash_set<const Buffer*> released_buffers;
+  for (NnpackValue& val : ynn_graph.mutable_values()) {
+    if (val.packed_only && val.info.buffer != nullptr &&
+        val.info.buffer->HasStableAddressAfterRelease() &&
+        released_buffers.insert(val.info.buffer.get()).second) {
+      val.info.buffer->ReleaseMaterializedData();
+    }
+  }
+  const auto& values = ynn_graph.values();
+  auto& tensor_index = ynn_graph.mutable_tensor_index();
+  for (auto it = tensor_index.begin(); it != tensor_index.end();) {
+    if (it->second >= values.size() || values[it->second].flags == 0) {
+      tensor_index.erase(it++);
+    } else {
+      ++it;
+    }
+  }
+  ynn_graph.mutable_external_outputs().clear();
   return absl::OkStatus();
 }
 

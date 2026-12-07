@@ -736,6 +736,10 @@ absl::StatusOr<std::unique_ptr<YnnpackGraph>> BuildYnnpackGraph(
                               GetExecutionPlan(outputs));
   absl::flat_hash_map<graph::Tensor, size_t> input_block_sizes;
   absl::flat_hash_set<graph::Tensor> static_shape_tensors;
+  absl::flat_hash_set<graph::Tensor> non_fc_filter_uses;
+  for (const TensorHandle& out : outputs) {
+    non_fc_filter_uses.insert(out.GetRaw());
+  }
   for (const graph::Operation* op : plan) {
     const absl::string_view op_name = op->GetName();
     if ((op_name == "FullyConnected" || op_name == "BatchMatMul") &&
@@ -755,7 +759,12 @@ absl::StatusOr<std::unique_ptr<YnnpackGraph>> BuildYnnpackGraph(
       }
     }
     bool all_inputs_static = options.static_external_inputs;
-    for (const graph::Tensor& t : op->inputs) {
+    const bool is_fc = op_name == "FullyConnected" && op->inputs.size() >= 2;
+    for (size_t i = 0; i < op->inputs.size(); ++i) {
+      const graph::Tensor& t = op->inputs[i];
+      if (!is_fc || i != 1) {
+        non_fc_filter_uses.insert(t);
+      }
       if (!graph::GetStatus(t).ok()) {
         continue;
       }
@@ -805,6 +814,20 @@ absl::StatusOr<std::unique_ptr<YnnpackGraph>> BuildYnnpackGraph(
   LRT_TENSOR_RETURN_IF_ERROR(BuildNnpackGraph(ctx));
   LRT_TENSOR_ASSIGN_OR_RETURN(std::unique_ptr<NnpackGraph> graph,
                               ctx.Finalize());
+  for (const graph::Tensor& filter : ctx.packed_weight_candidates()) {
+    if (non_fc_filter_uses.contains(filter) ||
+        ctx.non_packed_weight_uses().contains(filter)) {
+      continue;
+    }
+    auto it = graph->tensor_index().find(filter);
+    if (it != graph->tensor_index().end() &&
+        it->second < graph->mutable_values().size()) {
+      NnpackValue& val = graph->mutable_values()[it->second];
+      if (val.flags == 0) {
+        val.packed_only = true;
+      }
+    }
+  }
   return std::unique_ptr<YnnpackGraph>(
       static_cast<YnnpackGraph*>(graph.release()));
 }

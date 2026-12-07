@@ -205,6 +205,26 @@ class YnnpackBuildContext : public NnpackBuildContext {
     return graph_->tensor_index().contains(tensor);
   }
 
+  // Records a constant filter tensor lowered through a dot op that folds and
+  // packs it into YNNPACK-owned storage, so `BuildYnnpackGraph` can mark it
+  // `packed_only` when no other op in the subgraph reads the raw tensor.
+  void MarkPackedWeightCandidate(const graph::Tensor& tensor) {
+    packed_weight_candidates_.insert(tensor);
+  }
+  const absl::flat_hash_set<graph::Tensor>& packed_weight_candidates() const {
+    return packed_weight_candidates_;
+  }
+
+  // Records a `FullyConnected` filter use that still reads the unfolded weight
+  // at runtime (for example an FP16/BF16 fallback dot or small block size),
+  // disqualifying `tensor` from `packed_only`.
+  void MarkNonPackedWeightUse(const graph::Tensor& tensor) {
+    non_packed_weight_uses_.insert(tensor);
+  }
+  const absl::flat_hash_set<graph::Tensor>& non_packed_weight_uses() const {
+    return non_packed_weight_uses_;
+  }
+
  protected:
   absl::Status EnsureInitialized() override;
   std::unique_ptr<NnpackGraph> CreateEmptyGraph() override;
@@ -245,6 +265,8 @@ class YnnpackBuildContext : public NnpackBuildContext {
   absl::flat_hash_map<graph::Tensor, size_t> input_block_sizes_;
   YnnpackGraphOptions options_;
   absl::flat_hash_set<graph::Tensor> static_shape_tensors_;
+  absl::flat_hash_set<graph::Tensor> packed_weight_candidates_;
+  absl::flat_hash_set<graph::Tensor> non_packed_weight_uses_;
 };
 
 // Builds a YNNPACK graph from the given outputs.
