@@ -44,10 +44,25 @@ EXECUTABLE_FILENAMES = [
 ]
 
 
+# Import prefixes of the exported sources and their replacements in the package.
+_IMPORT_REPLACEMENTS = (
+    ('from litert.python', 'from ai_edge_litert'),
+    # The Apple CoreAI AOT compiler's modules outside litert/python/ (see
+    # wheel_builder.py).
+    ('from litert.vendors.', 'from ai_edge_litert.vendors.'),
+    # In OSS Bazel, the Apple CoreAI sources get the TFLite schema from
+    # //tflite/python:schema_py.
+    (
+        'from tflite.python import schema_py_generated',
+        'from ai_edge_litert import schema_py_generated',
+    ),
+)
+
+
 # This extension does the following:
 # 1. Add the py.typed marker file to the package.
 # 2. Update import statements in .py files to replace 'from litert.python' with
-# 'from ai_edge_litert'.
+# 'from ai_edge_litert' (see _IMPORT_REPLACEMENTS).
 # 3. Set execute permission for executable files.
 class CustomBuildPy(_build_py):
   """Command to replace import statements."""
@@ -67,8 +82,8 @@ class CustomBuildPy(_build_py):
       pass
 
     self.announce(
-        f"Scanning for .py files in {target_dir} to replace 'from"
-        " litert.python' with 'from ai_edge_litert'.",
+        f'Scanning for .py files in {target_dir} to replace the import'
+        ' prefixes in _IMPORT_REPLACEMENTS.',
         level=1,
     )
 
@@ -81,15 +96,14 @@ class CustomBuildPy(_build_py):
             with open(filepath, 'r', encoding='utf-8') as f:
               content = f.read()
 
-            if 'from litert.python' in content:
-              new_content = content.replace(
-                  'from litert.python', 'from ai_edge_litert'
-              )
-              if content != new_content:
-                with open(filepath, 'w', encoding='utf-8') as f:
-                  f.write(new_content)
-                self.announce(f'Replaced imports in: {filepath}', level=1)
-                modified_count += 1
+            new_content = content
+            for old, new in _IMPORT_REPLACEMENTS:
+              new_content = new_content.replace(old, new)
+            if content != new_content:
+              with open(filepath, 'w', encoding='utf-8') as f:
+                f.write(new_content)
+              self.announce(f'Replaced imports in: {filepath}', level=1)
+              modified_count += 1
 
           except Exception as e:  # pylint: disable=broad-exception-caught
             self.warn(
@@ -102,8 +116,8 @@ class CustomBuildPy(_build_py):
       )
     else:
       self.announce(
-          "No files were modified as 'from litert.python' was not found or"
-          ' files were already compliant.',
+          'No files were modified: no import prefixes in'
+          ' _IMPORT_REPLACEMENTS were found.',
           level=1,
       )
 

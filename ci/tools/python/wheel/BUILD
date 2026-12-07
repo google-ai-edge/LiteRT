@@ -137,6 +137,21 @@ ALL_PY_SRC_MODULES = [
     "//litert/python/tools:benchmark_litert_model",
 ]
 
+# The Apple CoreAI AOT backend (opt-in), including the compiler's modules outside
+# litert/python/, which the wheel packages as ai_edge_litert.vendors.apple_coreai.
+# Not on Windows, which the CoreAI compiler does not support.
+APPLE_COREAI_PY_SRC_MODULES = select({
+    "//litert:windows": [],
+    "//conditions:default": [
+        "//litert/python/aot/vendors/apple_coreai:apple_coreai_backend",
+        "//litert/python/aot/vendors/apple_coreai:target",
+        "//litert/vendors/apple_coreai/schema:lcai_manifest_schema_py",
+        "//litert/vendors/apple_coreai/tools:aimodel_device_compiler",
+        "//litert/vendors/apple_coreai/tools:aimodel_manifest",
+        "//litert/vendors/apple_coreai/tools:lcai_writer",
+    ],
+})
+
 # This includes the dependencies that lives outside of litert/python/. e.g. litert/tools/
 PACKAGE_DATA = select({
     "//litert:linux_x86_64": [
@@ -183,7 +198,7 @@ py_wheel(
     package_data = PACKAGE_DATA,
     platform_name = WHEEL_PLATFORM_NAME,
     project_name = "ai_edge_litert",
-    py_srcs = ALL_PY_SRC_MODULES + [
+    py_srcs = ALL_PY_SRC_MODULES + APPLE_COREAI_PY_SRC_MODULES + [
         ":relocated_tflite_protos",
     ],
     setup_py = ":setup_py",

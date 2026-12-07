@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import pathlib
+import sys
 from typing import Any
 from unittest import mock
 
@@ -30,6 +31,7 @@ from litert.python.aot.vendors import import_vendor
 from litert.python.aot.vendors.apple_coreai import apple_coreai_backend
 from litert.python.aot.vendors.apple_coreai import target as target_lib
 from litert.python.aot.vendors.apple_coreai.core import compiler
+from litert.python.aot.vendors.apple_coreai.core import coreai_adapter
 from litert.python.aot.vendors.apple_coreai.core import fused_activation
 from litert.python.aot.vendors.apple_coreai.core import lowering
 from litert.python.aot.vendors.apple_coreai.core import options as options_lib
@@ -102,6 +104,28 @@ class AppleCoreAiBackendTest(
         apply_plugin.find_python_plugin(target_lib.SocManufacturer.APPLE),
         apple_coreai_backend.apple_coreai_python_plugin,
     )
+
+  def test_python_plugin_without_coreai_sdk_explains_how_to_install_it(self):
+    core_package = sys.modules[compiler.__name__.rpartition(".")[0]]
+    # A `None` entry makes `import coreai` fail.
+    self.enter_context(mock.patch.dict(sys.modules, {"coreai": None}))
+    self.enter_context(mock.patch.dict(core_package.__dict__))
+    # Forget the modules that import `coreai` (`compiler` through
+    # `coreai_adapter`), so that the plugin imports them again.
+    for module in (compiler, coreai_adapter):
+      del sys.modules[module.__name__]
+      del core_package.__dict__[module.__name__.rpartition(".")[2]]
+
+    with self.assertRaisesRegex(
+        ModuleNotFoundError, r"pip install 'ai-edge-litert\[npu-apple-coreai\]'"
+    ) as error:
+      apple_coreai_backend.apple_coreai_python_plugin(
+          aot_types.Model.create_from_bytes(b""),
+          aot_types.Model.create_from_bytes(b""),
+          "APPLE_SILICON",
+      )
+    self.assertEqual(error.exception.name, "coreai")
+    self.assertIsInstance(error.exception.__cause__, ModuleNotFoundError)
 
   def test_create_invalid_backend_id_raises(self):
     with self.assertRaisesRegex(ValueError, "Invalid backend id"):

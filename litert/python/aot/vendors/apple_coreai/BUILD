@@ -90,6 +90,7 @@ pytype_strict_contrib_test(
         "//litert/python/aot/core:test_common",
         "//litert/python/aot/vendors:import_vendor",
         "//litert/python/aot/vendors/apple_coreai/core:compiler",
+        "//litert/python/aot/vendors/apple_coreai/core:coreai_adapter",
         "//litert/python/aot/vendors/apple_coreai/core:fused_activation",
         "//litert/python/aot/vendors/apple_coreai/core:lowering",
         "//litert/python/aot/vendors/apple_coreai/core:options",
