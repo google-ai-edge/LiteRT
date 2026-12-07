@@ -594,6 +594,10 @@ aar_with_jni(
 # bazel build --config=android_arm64 --android_ndk_min_sdk_version=24 \
 #   --define=public_maven_build=true \
 #   //litert/kotlin:litert-aar
+#
+# Add --define=litert_enable_ynnpack=true to build YNNPACK into libLiteRt.so.
+# That AAR is the "litert-ynnpack" Maven artifact, which apps use in place of
+# "litert".
 aar_with_jni(
     name = "litert-aar",
     android_library = ":litert_for_maven",
