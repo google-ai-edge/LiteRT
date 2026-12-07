@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "third_party/odml/litert/tensor/runners/ml_drift/ml_drift_metal_model_runner.h"
 
+#import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <unistd.h>
 
@@ -27,13 +28,11 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "absl/base/thread_annotations.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/numbers.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
-#include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/gpu_info.h"  // from @ml_drift
@@ -48,6 +47,70 @@ limitations under the License.
 #include "third_party/odml/litert/tensor/buffer.h"
 #include "third_party/odml/litert/tensor/utils/macros.h"
 
+// Forwards every message to an `MTLCommandQueue` and reports each command
+// buffer it creates to `onCreate`, so the environment can check the status of
+// command buffers that helpers create and commit themselves (ML Drift's
+// `InferenceContext::EncodeWithCommandQueue` and
+// `MetalSpatialTensor::WriteData`).
+@interface LRTTrackingCommandQueue : NSProxy
+- (instancetype)initWithQueue:(id<MTLCommandQueue>)queue
+                     onCreate:(void (^)(id<MTLCommandBuffer>))onCreate;
+@end
+
+@implementation LRTTrackingCommandQueue {
+  id<MTLCommandQueue> _queue;
+  void (^_onCreate)(id<MTLCommandBuffer>);
+}
+
+- (instancetype)initWithQueue:(id<MTLCommandQueue>)queue
+                     onCreate:(void (^)(id<MTLCommandBuffer>))onCreate {
+  _queue = queue;
+  _onCreate = [onCreate copy];
+  return self;
+}
+
+- (id<MTLCommandBuffer>)commandBuffer {
+  id<MTLCommandBuffer> commandBuffer = [_queue commandBuffer];
+  if (commandBuffer != nil && _onCreate != nil) _onCreate(commandBuffer);
+  return commandBuffer;
+}
+
+- (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences {
+  id<MTLCommandBuffer> commandBuffer = [_queue commandBufferWithUnretainedReferences];
+  if (commandBuffer != nil && _onCreate != nil) _onCreate(commandBuffer);
+  return commandBuffer;
+}
+
+- (id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor*)descriptor
+    API_AVAILABLE(macos(11.0), ios(14.0)) {
+  id<MTLCommandBuffer> commandBuffer = [_queue commandBufferWithDescriptor:descriptor];
+  if (commandBuffer != nil && _onCreate != nil) _onCreate(commandBuffer);
+  return commandBuffer;
+}
+
+// Every other message goes straight to the queue.
+- (id)forwardingTargetForSelector:(SEL)selector {
+  return _queue;
+}
+
+- (NSMethodSignature*)methodSignatureForSelector:(SEL)selector {
+  return [(id)_queue methodSignatureForSelector:selector];
+}
+
+- (void)forwardInvocation:(NSInvocation*)invocation {
+  [invocation invokeWithTarget:_queue];
+}
+
+- (BOOL)respondsToSelector:(SEL)selector {
+  return [_queue respondsToSelector:selector];
+}
+
+- (BOOL)conformsToProtocol:(Protocol*)protocol {
+  return [_queue conformsToProtocol:protocol];
+}
+
+@end
+
 namespace litert::tensor {
 namespace {
 
@@ -59,19 +122,17 @@ const char* SafeUtf8String(NSString* str, const char* fallback = "") {
 
 }  // namespace
 
-// Errors reported by command buffer completion handlers, which run on a Metal
-// thread and may outlive the environment.
-struct MlDriftMetalEnvironment::ErrorState {
-  absl::Mutex mutex;
-  std::string first_error ABSL_GUARDED_BY(mutex);
-};
-
-MlDriftMetalEnvironment::MlDriftMetalEnvironment()
-    : error_state_(std::make_shared<ErrorState>()) {
+MlDriftMetalEnvironment::MlDriftMetalEnvironment() {
   if (const char* env = std::getenv("LRT_METAL_TASKS_PER_ENCODER")) {
     int value = 0;
     if (absl::SimpleAtoi(env, &value) && value > 0) {
       tasks_per_encoder_ = value;
+    }
+  }
+  if (const char* env = std::getenv("LRT_METAL_FLUSH_PERIOD")) {
+    int value = 0;
+    if (absl::SimpleAtoi(env, &value) && value >= 0) {
+      flush_period_ = value;
     }
   }
 }
@@ -118,12 +179,19 @@ absl::Status MlDriftMetalEnvironment::Init() {
       gpu_info_.metal_info.image2d_max_height = 16384;
     }
     queue_ = queue;
+    // `this` outlives the proxy, which only it references.
+    tracking_queue_ = (id<MTLCommandQueue>)[[LRTTrackingCommandQueue alloc]
+        initWithQueue:queue
+             onCreate:^(id<MTLCommandBuffer> cb) {
+               tracked_command_buffers_.push_back(cb);
+             }];
     ABSL_LOG(INFO) << "Initialized ML Drift Metal device: '"
                    << SafeUtf8String([device name], "unknown")
                    << "' (gpu_type=" << static_cast<int>(gpu_info_.apple_info.gpu_type)
                    << ", gpu_family=" << static_cast<int>(gpu_info_.apple_info.gpu_family)
                    << ", compute_units=" << gpu_info_.GetComputeUnitsCount()
-                   << ", tasks_per_encoder=" << tasks_per_encoder_ << ")";
+                   << ", tasks_per_encoder=" << tasks_per_encoder_
+                   << ", flush_period=" << flush_period_ << ")";
   }
   return absl::OkStatus();
 }
@@ -146,44 +214,71 @@ id<MTLCommandBuffer> MlDriftMetalEnvironment::command_buffer() {
 void MlDriftMetalEnvironment::Flush() {
   if (open_command_buffer_ == nil) return;
   @autoreleasepool {
-    std::shared_ptr<ErrorState> error_state = error_state_;
-    [open_command_buffer_ addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-      if (cb.status != MTLCommandBufferStatusError) return;
-      NSString* description = cb.error != nil
-                                  ? [cb.error localizedDescription]
-                                  : @"unknown error";
-      absl::MutexLock lock(error_state->mutex);
-      if (error_state->first_error.empty()) {
-        error_state->first_error =
-            SafeUtf8String(description, "unknown error");
-      }
-    }];
     [open_command_buffer_ commit];
+    tracked_command_buffers_.push_back(open_command_buffer_);
     last_committed_command_buffer_ = open_command_buffer_;
     open_command_buffer_ = nil;
+    CollectCompletedCommandBuffers();
   }
+}
+
+void MlDriftMetalEnvironment::NoteDirectCommits(size_t first_tracked) {
+  @autoreleasepool {
+    // Command buffers that the helper created but never committed (e.g. after
+    // an error) would never complete: stop tracking them.
+    size_t kept = first_tracked;
+    for (size_t i = first_tracked; i < tracked_command_buffers_.size(); ++i) {
+      id<MTLCommandBuffer> cb = tracked_command_buffers_[i];
+      if (cb.status >= MTLCommandBufferStatusCommitted) {
+        last_committed_command_buffer_ = cb;
+        tracked_command_buffers_[kept++] = cb;
+      }
+    }
+    tracked_command_buffers_.resize(kept);
+    CollectCompletedCommandBuffers();
+  }
+}
+
+void MlDriftMetalEnvironment::CollectCompletedCommandBuffers() {
+  size_t kept = 0;
+  for (id<MTLCommandBuffer> cb : tracked_command_buffers_) {
+    const MTLCommandBufferStatus status = cb.status;
+    if (status == MTLCommandBufferStatusError && first_error_.empty()) {
+      NSString* description = cb.error != nil ? [cb.error localizedDescription] : @"unknown error";
+      first_error_ = SafeUtf8String(description, "unknown error");
+    }
+    if (status != MTLCommandBufferStatusCompleted && status != MTLCommandBufferStatusError) {
+      tracked_command_buffers_[kept++] = cb;
+    }
+  }
+  tracked_command_buffers_.resize(kept);
+}
+
+absl::Status MlDriftMetalEnvironment::ConsumeCommandBufferErrors() {
+  @autoreleasepool {
+    CollectCompletedCommandBuffers();
+  }
+  if (first_error_.empty()) return absl::OkStatus();
+  std::string error;
+  error.swap(first_error_);
+  return absl::InternalError(absl::StrCat("Metal command buffer failed: ", error));
 }
 
 absl::Status MlDriftMetalEnvironment::WaitForCompletion() {
   Flush();
-  if (last_committed_command_buffer_ != nil) {
-    @autoreleasepool {
-      // Command buffers of one queue complete in commit order, so waiting for
-      // the last one waits for all of them.
-      [last_committed_command_buffer_ waitUntilCompleted];
-      last_committed_command_buffer_ = nil;
+  @autoreleasepool {
+    for (id<MTLCommandBuffer> cb : tracked_command_buffers_) {
+      // Command buffers that were created but never committed would never
+      // complete; they are dropped below.
+      if (cb.status >= MTLCommandBufferStatusCommitted) {
+        [cb waitUntilCompleted];
+      }
     }
+    absl::Status status = ConsumeCommandBufferErrors();
+    tracked_command_buffers_.clear();
+    last_committed_command_buffer_ = nil;
+    return status;
   }
-  std::string error;
-  {
-    absl::MutexLock lock(error_state_->mutex);
-    error.swap(error_state_->first_error);
-  }
-  if (!error.empty()) {
-    return absl::InternalError(
-        absl::StrCat("Metal command buffer failed: ", error));
-  }
-  return absl::OkStatus();
 }
 
 absl::Status MlDriftMetalInferenceContext::Profile(
@@ -405,6 +500,14 @@ absl::Status MlDriftMetalBackend::AddToQueue(InferenceContext* ctx,
   if (!env->initialized()) {
     return absl::FailedPreconditionError(
         "MlDriftMetalBackend: environment is not initialized");
+  }
+  if (env->flush_period() > 0) {
+    return env->CommitDirectlyToQueue([&](id<MTLCommandQueue> queue) -> absl::Status {
+      @autoreleasepool {
+        ctx->EncodeWithCommandQueue(queue, env->flush_period());
+      }
+      return absl::OkStatus();
+    });
   }
   @autoreleasepool {
     ctx->EncodeWithCommandBuffer(env->command_buffer(),

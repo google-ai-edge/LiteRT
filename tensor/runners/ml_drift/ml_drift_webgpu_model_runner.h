@@ -18,6 +18,12 @@ limitations under the License.
 
 #include <string>
 
+#ifdef __EMSCRIPTEN__
+#include <webgpu/webgpu.h>
+#else
+#include "webgpu/webgpu.h"  // from @dawn
+#endif  // __EMSCRIPTEN__
+
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
@@ -38,6 +44,7 @@ limitations under the License.
 #include "tensor/buffer.h"
 #include "tensor/runners/litert/litert_buffer.h"
 #include "tensor/runners/ml_drift/ml_drift_model_runner_base.h"
+#include "tensor/utils/macros.h"
 
 namespace litert::tensor {
 
@@ -65,10 +72,41 @@ struct MlDriftWebGpuBackend {
     return ml_drift::webgpu::GetFastestStorageType(env.GetInfo());
   }
 
+  static absl::Status CreateConstTensor(Environment* env,
+                                        const ml_drift::TensorDescriptor& desc,
+                                        Tensor* tensor) {
+    // Dawn reports out-of-memory allocations through the uncaptured error
+    // callback while `CreateFromDescriptor` still succeeds.
+    const int oom_before = env->GetDeviceUnhandledErrorsOutOfMemoryCount();
+    LRT_TENSOR_RETURN_IF_ERROR(
+        tensor->CreateFromDescriptor(env->device(), desc));
+    if (env->GetDeviceUnhandledErrorsOutOfMemoryCount() != oom_before) {
+      return absl::ResourceExhaustedError(
+          "WebGPU device ran out of memory creating a constant tensor");
+    }
+    return absl::OkStatus();
+  }
+
   static absl::Status InitInferenceContext(
       InferenceContext* ctx, const ml_drift::CreateGpuModelInfo& create_info,
-      ml_drift::GpuModel* model, Environment* env) {
-    return ctx->InitFromGpuModel(*env, create_info, model);
+      ml_drift::GpuModel* model, Environment* env,
+      const ml_drift::ExternalTensorsInfo& external_tensors = {}) {
+    if (external_tensors.immutable_tensors.empty() &&
+        external_tensors.mutable_tensors.empty()) {
+      return ctx->InitFromGpuModel(*env, create_info, model);
+    }
+    // Caller-provided external tensors override any existing entry with the
+    // same id (matches `MlDriftMetalBackend`).
+    ml_drift::CreateGpuModelInfo merged_info = create_info;
+    for (const auto& [id, tensor] : external_tensors.immutable_tensors) {
+      merged_info.external_mutable_tensors.erase(id);
+      merged_info.external_immutable_tensors[id] = tensor;
+    }
+    for (const auto& [id, tensor] : external_tensors.mutable_tensors) {
+      merged_info.external_immutable_tensors.erase(id);
+      merged_info.external_mutable_tensors[id] = tensor;
+    }
+    return ctx->InitFromGpuModel(*env, merged_info, model);
   }
 
   static absl::Status SetInputTensorFloat(
@@ -118,8 +156,12 @@ struct MlDriftWebGpuBackend {
   }
 
   static absl::Status WaitForCompletion(Environment* env) {
+    // Generous because the first submission after building a large model
+    // (e.g. 27B prefill) includes Dawn pipeline compilation and can take tens
+    // of seconds on D3D12; steady-state waits return in milliseconds.
+    constexpr absl::Duration kWaitTimeout = absl::Seconds(120);
     return ml_drift::webgpu::WaitUntilCompleted(env->queue(), env->device(),
-                                                absl::Seconds(10));
+                                                kWaitTimeout);
   }
 
   static absl::Status CopyBufferToTensor(InferenceContext* ctx,

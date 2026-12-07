@@ -28,8 +28,9 @@ limitations under the License.
 // into an open `MTLCommandBuffer` that is committed by `Flush()`; command
 // buffers execute in commit order and Metal's automatic hazard tracking
 // orders accesses to the same buffers. Helpers that commit their own command
-// buffers to the queue (ML Drift's `MetalSpatialTensor::WriteData`) run
-// through `CommitDirectlyToQueue()`. `WaitForCompletion()` commits pending
+// buffers to the queue (ML Drift's `MetalSpatialTensor::WriteData`, and
+// chunked inference with `flush_period() > 0`) run through
+// `CommitDirectlyToQueue()`. `WaitForCompletion()` commits pending
 // work and blocks until the GPU is idle, after which the CPU may read the
 // (unified-memory, `MTLResourceStorageModeShared`) tensor buffers.
 
@@ -40,6 +41,7 @@ limitations under the License.
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
@@ -91,20 +93,20 @@ class MlDriftMetalEnvironment {
   // Commits the open command buffer, if any, without waiting.
   void Flush();
 
-  // Runs `commit_fn(queue())`, which commits its own command buffers directly
-  // to `queue()` (e.g. ML Drift's `MetalSpatialTensor::WriteData` with
+  // Runs `commit_fn(queue)`, which commits its own command buffers directly
+  // to `queue` (e.g. ML Drift's `MetalSpatialTensor::WriteData` with
   // `wait_for_completion=false`), after the work encoded so far, and makes
-  // `has_in_flight_work()` and `WaitForCompletion()` account for them.
-  // Returns the status of `commit_fn`.
+  // `has_in_flight_work()` and `WaitForCompletion()` account for them: `queue`
+  // forwards to `queue()` and retains every command buffer created through it,
+  // so their status is checked like that of the environment's own.
+  // `commit_fn` must not keep `queue` beyond the call: it reports to this
+  // environment. Returns the status of `commit_fn`.
   template <typename CommitFn>
   absl::Status CommitDirectlyToQueue(CommitFn&& commit_fn) {
     Flush();
-    absl::Status status = std::forward<CommitFn>(commit_fn)(queue_);
-    // Command buffers of one queue complete in commit order, so this empty
-    // command buffer completes after the ones `commit_fn` committed; it
-    // becomes `last_committed_command_buffer_`.
-    command_buffer();
-    Flush();
+    const size_t first_tracked = tracked_command_buffers_.size();
+    absl::Status status = std::forward<CommitFn>(commit_fn)(tracking_queue_);
+    NoteDirectCommits(first_tracked);
     return status;
   }
 
@@ -123,20 +125,44 @@ class MlDriftMetalEnvironment {
   // the last call.
   absl::Status WaitForCompletion();
 
+  // Returns (and clears) the first failure among the command buffers that have
+  // completed so far, without waiting for the others (e.g. after waiting for
+  // one deferred step's command buffer).
+  absl::Status ConsumeCommandBufferErrors();
+
   // Number of ML Drift tasks encoded per `MTLComputeCommandEncoder` by
   // `MlDriftMetalBackend::AddToQueue` (env `LRT_METAL_TASKS_PER_ENCODER`).
   int tasks_per_encoder() const { return tasks_per_encoder_; }
 
+  // When positive (default 64; env `LRT_METAL_FLUSH_PERIOD`),
+  // `MlDriftMetalBackend::AddToQueue` commits a command buffer (with a single
+  // encoder, so `tasks_per_encoder()` is unused) every `flush_period()` tasks
+  // so the GPU starts executing while the rest of the model is encoded. 0
+  // encodes the whole model into the open command buffer.
+  int flush_period() const { return flush_period_; }
+
  private:
-  struct ErrorState;
+  // Sets `last_committed_command_buffer_` to the last committed one of the
+  // command buffers tracked from `first_tracked` on.
+  void NoteDirectCommits(size_t first_tracked);
+  // Drops completed command buffers from `tracked_command_buffers_`, recording
+  // the first failure in `first_error_`.
+  void CollectCompletedCommandBuffers();
 
   std::unique_ptr<ml_drift::metal::Environment> metal_env_;
   ml_drift::GpuInfo gpu_info_;
   id<MTLCommandQueue> queue_ = nil;
   id<MTLCommandBuffer> open_command_buffer_ = nil;
   id<MTLCommandBuffer> last_committed_command_buffer_ = nil;
-  std::shared_ptr<ErrorState> error_state_;
+  // Committed (or created through `tracking_queue_`) command buffers whose
+  // status has not been checked yet.
+  std::vector<id<MTLCommandBuffer>> tracked_command_buffers_;
+  // Forwards to `queue_` and appends to `tracked_command_buffers_` (so it is
+  // declared, and destroyed, after it); see `CommitDirectlyToQueue()`.
+  id<MTLCommandQueue> tracking_queue_ = nil;
+  std::string first_error_;
   int tasks_per_encoder_ = 32;
+  int flush_period_ = 64;
 };
 
 // `ml_drift::metal::InferenceContext` with a status-returning `Profile()` so
@@ -230,8 +256,11 @@ struct MlDriftMetalBackend {
   static absl::Status TensorToDescriptor(Tensor* tensor, Environment* env,
                                          ml_drift::TensorDescriptor* desc);
 
-  // Encodes the whole model into the environment's open command buffer
-  // without committing it: `Flush()` or `WaitForCompletion()` commits it.
+  // Encodes the whole model. With `flush_period() == 0` it goes into the
+  // environment's open command buffer without committing it (`Flush()` or
+  // `WaitForCompletion()` commits it); otherwise it is committed to the queue
+  // in command buffers of `flush_period()` tasks (see `CommitDirectlyToQueue`).
+  // Either way `WaitForCompletion()` reports GPU failures.
   static absl::Status AddToQueue(InferenceContext* ctx, Environment* env);
 
   static absl::Status WaitForCompletion(Environment* env) {
