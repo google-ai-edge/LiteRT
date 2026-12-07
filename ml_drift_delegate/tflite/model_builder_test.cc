@@ -2324,6 +2324,83 @@ TEST(BatchMatMulOperationParserTest, TestIsSupported) {
           .ok());
 }
 
+TEST(BatchMatMulOperationParserTest, ValidatesDtypesAndQuantizationParams) {
+  auto make_context = []() {
+    auto ctx = std::make_unique<StubTfLiteContext>(
+        kTfLiteBuiltinBatchMatmul, /*op_version=*/1, /*num_inputs=*/2,
+        /*shape=*/std::vector<int>({1, 2, 2}));
+    return ctx;
+  };
+  auto check_supported = [](StubTfLiteContext* ctx) {
+    auto parser = NewOperationParser(ctx->node(), ctx->registration());
+    return parser->IsSupported(ctx, ctx->node(), ctx->registration()).ok();
+  };
+
+  // INT8 x INT8 -> INT8 is supported.
+  {
+    auto ctx = make_context();
+    ctx->QuantizeTensor(1, kTfLiteInt8);
+    ctx->QuantizeTensor(2, kTfLiteInt8);
+    ctx->QuantizeTensor(3, kTfLiteInt8);
+    EXPECT_TRUE(check_supported(ctx.get()));
+  }
+
+  // INT8 x INT8 -> INT16 and INT32 are rejected.
+  for (TfLiteType out_type : {kTfLiteInt16, kTfLiteInt32, kTfLiteFloat32}) {
+    auto ctx = make_context();
+    ctx->QuantizeTensor(1, kTfLiteInt8);
+    ctx->QuantizeTensor(2, kTfLiteInt8);
+    ctx->SetTensorType(3, out_type, kTfLiteArenaRw);
+    EXPECT_FALSE(check_supported(ctx.get()));
+  }
+
+  // FLOAT32 x FLOAT32 -> INT8 and INT16 are rejected.
+  for (TfLiteType out_type : {kTfLiteInt8, kTfLiteInt16}) {
+    auto ctx = make_context();
+    if (out_type == kTfLiteInt8) {
+      ctx->QuantizeTensor(3, kTfLiteInt8);
+    } else {
+      ctx->SetTensorType(3, out_type, kTfLiteArenaRw);
+    }
+    EXPECT_FALSE(check_supported(ctx.get()));
+  }
+
+  // Unsupported first input type (INT16) is rejected.
+  {
+    auto ctx = make_context();
+    ctx->SetTensorType(1, kTfLiteInt16, kTfLiteArenaRw);
+    ctx->SetTensorType(2, kTfLiteInt16, kTfLiteArenaRw);
+    ctx->SetTensorType(3, kTfLiteInt16, kTfLiteArenaRw);
+    EXPECT_FALSE(check_supported(ctx.get()));
+  }
+
+  // Hybrid FLOAT32 x INT8 -> FLOAT32 supports zero RHS zero point and rejects
+  // non-zero RHS zero point.
+  {
+    auto ctx = make_context();
+    ctx->QuantizeTensor(2, kTfLiteInt8);
+    EXPECT_TRUE(check_supported(ctx.get()));
+    auto* quant_params = static_cast<TfLiteAffineQuantization*>(
+        ctx->tensor(2)->quantization.params);
+    quant_params->zero_point->data[0] = 2;
+    EXPECT_FALSE(check_supported(ctx.get()));
+  }
+
+  // Null affine quantization scale on input or output is rejected without
+  // crashing.
+  for (int tensor_id : {1, 2, 3}) {
+    auto ctx = make_context();
+    ctx->QuantizeTensor(1, kTfLiteInt8);
+    ctx->QuantizeTensor(2, kTfLiteInt8);
+    ctx->QuantizeTensor(3, kTfLiteInt8);
+    auto* quant_params = static_cast<TfLiteAffineQuantization*>(
+        ctx->tensor(tensor_id)->quantization.params);
+    TfLiteFloatArrayFree(quant_params->scale);
+    quant_params->scale = nullptr;
+    EXPECT_FALSE(check_supported(ctx.get()));
+  }
+}
+
 TEST(BatchMatMulOperationParserTest, ParseFullyConnectedAdjCombinations) {
   for (bool is_3d_lhs : {false, true}) {
     for (bool adj_x : {false, true}) {

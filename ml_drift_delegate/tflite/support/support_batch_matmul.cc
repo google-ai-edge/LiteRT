@@ -23,6 +23,7 @@
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
+#include "ml_drift_delegate/tflite/model_builder_helper.h"
 #include "ml_drift_delegate/tflite/support/support_aux.h"
 #include "tflite/c/common.h"
 #include "tflite/core/c/builtin_op_data.h"
@@ -50,23 +51,32 @@ const absl::flat_hash_set<TfLiteType>& GetSupportedDtypes() {
   return *supported_dtypes;
 }
 
-bool IsRuntimeInputSupported(const TfLiteTensor& input,
-                             const std::string& tensor_name,
-                             std::string* error) {
-  if (!CheckTensorDtype(input, GetSupportedDtypes(), tensor_name, *error)) {
+const absl::flat_hash_set<TfLiteType>& GetSupported2DConstDtypes() {
+  static const absl::NoDestructor<absl::flat_hash_set<TfLiteType>>
+      supported_dtypes(absl::flat_hash_set<TfLiteType>{
+          // clang-format off
+        // go/keep-sorted start numeric=yes
+        kTfLiteFloat16,
+        kTfLiteFloat32,
+        kTfLiteInt8,
+        kTfLiteUInt8,
+        // go/keep-sorted end
+          // clang-format on
+      });
+  return *supported_dtypes;
+}
+
+bool IsRuntimeTensorSupported(const TfLiteTensor& tensor,
+                              const std::string& tensor_name,
+                              std::string* error) {
+  if (!CheckTensorDtype(tensor, GetSupportedDtypes(), tensor_name, *error)) {
     return false;
   }
-  if ((input.type == kTfLiteUInt8 || input.type == kTfLiteInt8) &&
-      input.quantization.type == kTfLiteAffineQuantization) {
-    TfLiteAffineQuantization* quantization_data =
-        reinterpret_cast<TfLiteAffineQuantization*>(input.quantization.params);
-    if (quantization_data->scale->size > 1) {
-      *error = absl::StrCat(
-          "Only tensor-wise quantized input is supported, but the "
-          "size of scale is not 1: ",
-          quantization_data->scale->size);
-      return false;
-    }
+  if (const absl::Status status = CheckAffineQuantizationScale(
+          tensor, tensor_name, /*require_per_tensor=*/true);
+      !status.ok()) {
+    *error = status.message();
+    return false;
   }
   return true;
 }
@@ -96,17 +106,24 @@ bool IsBatchMatMulSupported(const TfLiteContext* absl_nonnull context,
 
   // Check dtype for inputs.
   const TfLiteTensor& input0 = context->tensors[input0_id];
-  if (!IsRuntimeInputSupported(input0, "inputs[0]", error)) {
+  if (!IsRuntimeTensorSupported(input0, "inputs[0]", error)) {
     return false;
   }
   const TfLiteTensor& input1 = context->tensors[input1_id];
   if (IsConstantTensor(&input1)) {
-    if (input1.dims->size != 2 && input1.dims->size != 3 &&
-        input1.dims->size != 4) {
+    if (input1.dims == nullptr ||
+        (input1.dims->size != 2 && input1.dims->size != 3 &&
+         input1.dims->size != 4)) {
       absl::StrAppend(error,
                       "If the second input is a constant tensor, only 2D, 3D, "
                       "or 4D tensor is supported, but got ",
-                      input1.dims->size, "D");
+                      input1.dims ? input1.dims->size : -1, "D");
+      return false;
+    }
+    const absl::flat_hash_set<TfLiteType>& allowed_const_dtypes =
+        input1.dims->size == 2 ? GetSupported2DConstDtypes()
+                               : GetSupportedDtypes();
+    if (!CheckTensorDtype(input1, allowed_const_dtypes, "inputs[1]", *error)) {
       return false;
     }
     const absl::Status status =
@@ -116,12 +133,20 @@ bool IsBatchMatMulSupported(const TfLiteContext* absl_nonnull context,
       *error = status.message();
       return false;
     }
-  } else if (!IsRuntimeInputSupported(input1, "inputs[1]", error)) {
+  } else if (!IsRuntimeTensorSupported(input1, "inputs[1]", error)) {
     return false;
   }
   // Check dtype for output.
   const TfLiteTensor& output = context->tensors[output_id];
-  if (!CheckTensorDtype(output, GetSupportedDtypes(), "outputs[0]", *error)) {
+  if (!IsRuntimeTensorSupported(output, "outputs[0]", error)) {
+    return false;
+  }
+
+  // Validate cross-tensor (input0, input1, output) dtype compatibility.
+  if (const absl::Status status =
+          CheckBatchMatMulTensorTypes(input0, input1, output);
+      !status.ok()) {
+    *error = status.message();
     return false;
   }
   // Check dims and shapes.

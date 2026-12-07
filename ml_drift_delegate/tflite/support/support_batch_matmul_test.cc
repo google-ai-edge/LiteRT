@@ -208,7 +208,22 @@ using SupportedDtypeTest = TestWithParam<
     std::tuple<TfLiteBuiltinOperator, /*first_input_dtype=*/TfLiteType,
                /*second_input_dtype=*/TfLiteType, /*output_dtype=*/TfLiteType>>;
 
-TEST_P(SupportedDtypeTest, SupportsSupportedDtypes) {
+bool IsFloatDtype(TfLiteType type) {
+  return type == kTfLiteFloat32 || type == kTfLiteFloat16 ||
+         type == kTfLiteBFloat16;
+}
+
+bool IsSupportedDtypeTriple(TfLiteType i0, TfLiteType i1, TfLiteType out) {
+  if (IsFloatDtype(i0)) {
+    return IsFloatDtype(out) && (IsFloatDtype(i1) || i1 == kTfLiteInt8);
+  }
+  if (i0 == kTfLiteInt8 || i0 == kTfLiteUInt8) {
+    return i1 == i0 && out == i0;
+  }
+  return false;
+}
+
+TEST_P(SupportedDtypeTest, SupportsConsistentDtypesAndRejectsMismatches) {
   const auto [op, i0dtype, i1dtype, odtype] = GetParam();
   StubContextBuilder context_builder;
   const int a = context_builder.AddTensor(i0dtype, kDefaultFirstInputDims);
@@ -218,7 +233,11 @@ TEST_P(SupportedDtypeTest, SupportsSupportedDtypes) {
                         /*inputs=*/{a, b}, /*outputs=*/{c});
   TfLiteContext* context = context_builder.Build();
   ASSERT_NE(context, nullptr);
-  EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), ElementsAre(0));
+  if (IsSupportedDtypeTriple(i0dtype, i1dtype, odtype)) {
+    EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), ElementsAre(0));
+  } else {
+    EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+  }
 }
 
 TEST_P(SupportedDtypeTest, RejectsUnsupportedInput) {
@@ -243,6 +262,86 @@ TEST_P(SupportedDtypeTest, RejectsUnsupportedOutput) {
   const int c = context_builder.AddTensor(kTfLiteNoType, kDefaultOutputDims);
   context_builder.SetOp(op, /*version=*/1, /*params=*/nullptr,
                         /*inputs=*/{a, b}, /*outputs=*/{c});
+  TfLiteContext* context = context_builder.Build();
+  ASSERT_NE(context, nullptr);
+  EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+}
+
+TEST(BatchMatMulDtypeHardeningTest, RejectsInt8InputsWithInt16OrInt32Output) {
+  for (TfLiteType output_type : {kTfLiteInt16, kTfLiteInt32}) {
+    StubContextBuilder context_builder;
+    const int a = context_builder.AddQuantizedTensor(kTfLiteInt8, {1, 3, 4});
+    const int b = context_builder.AddQuantizedTensor(kTfLiteInt8, {1, 4, 5});
+    const int c = context_builder.AddTensor(output_type, {1, 3, 5});
+    context_builder.SetOp(kTfLiteBuiltinBatchMatmul, /*version=*/1,
+                          /*params=*/nullptr, /*inputs=*/{a, b},
+                          /*outputs=*/{c});
+    TfLiteContext* context = context_builder.Build();
+    ASSERT_NE(context, nullptr);
+    EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+  }
+}
+
+TEST(BatchMatMulDtypeHardeningTest, RejectsUnsupported2DConstantRhsDtypes) {
+  for (TfLiteType const_rhs_type :
+       {kTfLiteInt16, kTfLiteInt32, kTfLiteBFloat16}) {
+    StubContextBuilder context_builder;
+    const int a = context_builder.AddTensor(kTfLiteFloat32, {2, 3, 4});
+    const int b = context_builder.AddConstTensor(const_rhs_type, {4, 5});
+    const int c = context_builder.AddTensor(kTfLiteFloat32, {2, 3, 5});
+    context_builder.SetOp(kTfLiteBuiltinBatchMatmul, /*version=*/1,
+                          /*params=*/nullptr, /*inputs=*/{a, b},
+                          /*outputs=*/{c});
+    TfLiteContext* context = context_builder.Build();
+    ASSERT_NE(context, nullptr);
+    EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+  }
+}
+
+TEST(BatchMatMulDtypeHardeningTest, RejectsHybridNonZeroRhsZeroPoint) {
+  StubContextBuilder context_builder;
+  const int a = context_builder.AddTensor(kTfLiteFloat32, {2, 3, 4});
+  const int b = context_builder.AddQuantizedTensor(kTfLiteInt8, {2, 4, 5});
+  const int c = context_builder.AddTensor(kTfLiteFloat32, {2, 3, 5});
+  context_builder.SetOp(kTfLiteBuiltinBatchMatmul, /*version=*/1,
+                        /*params=*/nullptr, /*inputs=*/{a, b},
+                        /*outputs=*/{c});
+  TfLiteContext* context = context_builder.Build();
+  ASSERT_NE(context, nullptr);
+  auto* quant_params = static_cast<TfLiteAffineQuantization*>(
+      context->tensors[b].quantization.params);
+  quant_params->zero_point->data[0] = 3;
+  EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+}
+
+TEST(BatchMatMulDtypeHardeningTest, RejectsNullAffineQuantizationParams) {
+  for (int corrupt_tensor : {0, 1, 2}) {
+    StubContextBuilder context_builder;
+    const int a = context_builder.AddQuantizedTensor(kTfLiteInt8, {2, 3, 4});
+    const int b = context_builder.AddQuantizedTensor(kTfLiteInt8, {2, 4, 5});
+    const int c = context_builder.AddQuantizedTensor(kTfLiteInt8, {2, 3, 5});
+    context_builder.SetOp(kTfLiteBuiltinBatchMatmul, /*version=*/1,
+                          /*params=*/nullptr, /*inputs=*/{a, b},
+                          /*outputs=*/{c});
+    TfLiteContext* context = context_builder.Build();
+    ASSERT_NE(context, nullptr);
+    auto* quant_params = static_cast<TfLiteAffineQuantization*>(
+        context->tensors[corrupt_tensor].quantization.params);
+    TfLiteFloatArrayFree(quant_params->scale);
+    quant_params->scale = nullptr;
+    EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+  }
+}
+
+TEST(BatchMatMulDtypeHardeningTest, RejectsPerChannelQuantizedOutput) {
+  StubContextBuilder context_builder;
+  const int a = context_builder.AddQuantizedTensor(kTfLiteInt8, {2, 3, 4});
+  const int b = context_builder.AddQuantizedTensor(kTfLiteInt8, {2, 4, 5});
+  const int c = context_builder.AddQuantizedTensor(kTfLiteInt8, {2, 3, 5},
+                                                   /*scale_size=*/5);
+  context_builder.SetOp(kTfLiteBuiltinBatchMatmul, /*version=*/1,
+                        /*params=*/nullptr, /*inputs=*/{a, b},
+                        /*outputs=*/{c});
   TfLiteContext* context = context_builder.Build();
   ASSERT_NE(context, nullptr);
   EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());

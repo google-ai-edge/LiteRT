@@ -30,6 +30,7 @@
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/str_join.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
 #include "ml_drift/common/operations.h"  // from @ml_drift
@@ -726,6 +727,90 @@ std::vector<float> ReadBlockwiseV2WeightsParam(
     }
   }
   return values;
+}
+
+bool IsFloatDtype(TfLiteType type) {
+  return type == kTfLiteFloat32 || type == kTfLiteFloat16 ||
+         type == kTfLiteBFloat16;
+}
+
+bool HasNonZeroZeroPoint(const TfLiteTensor& tensor) {
+  if (tensor.params.zero_point != 0) {
+    return true;
+  }
+  if (tensor.quantization.type == kTfLiteAffineQuantization) {
+    const auto* quant_params = static_cast<const TfLiteAffineQuantization*>(
+        tensor.quantization.params);
+    if (quant_params != nullptr && quant_params->zero_point != nullptr) {
+      const TfLiteIntArray* zero_points = quant_params->zero_point;
+      for (int i = 0; i < zero_points->size; ++i) {
+        if (zero_points->data[i] != 0) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+absl::Status CheckAffineQuantizationScale(const TfLiteTensor& tensor,
+                                          absl::string_view tensor_name,
+                                          bool require_per_tensor) {
+  if ((tensor.type == kTfLiteInt8 || tensor.type == kTfLiteUInt8) &&
+      tensor.quantization.type == kTfLiteAffineQuantization) {
+    const auto* quant_params = static_cast<const TfLiteAffineQuantization*>(
+        tensor.quantization.params);
+    if (quant_params == nullptr || quant_params->scale == nullptr) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Missing affine quantization scale for ", tensor_name));
+    }
+    if (require_per_tensor && quant_params->scale->size > 1) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Only tensor-wise quantized tensor is supported, but "
+                       "the size of scale is not 1: ",
+                       quant_params->scale->size));
+    }
+  }
+  return absl::OkStatus();
+}
+
+absl::Status CheckBatchMatMulTensorTypes(const TfLiteTensor& input0,
+                                         const TfLiteTensor& input1,
+                                         const TfLiteTensor& output) {
+  if (IsFloatDtype(input0.type)) {
+    if (!IsFloatDtype(output.type) ||
+        (!IsFloatDtype(input1.type) && input1.type != kTfLiteInt8)) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Unsupported BatchMatMul tensor types: inputs[0]=",
+                       TfLiteTypeGetName(input0.type),
+                       ", inputs[1]=", TfLiteTypeGetName(input1.type),
+                       ", outputs[0]=", TfLiteTypeGetName(output.type)));
+    }
+    if (input1.type == kTfLiteInt8 && HasNonZeroZeroPoint(input1)) {
+      return absl::InvalidArgumentError(
+          "Hybrid BatchMatMul does not support non-zero zero points for "
+          "inputs[1].");
+    }
+    return absl::OkStatus();
+  }
+  if (input0.type == kTfLiteInt8 || input0.type == kTfLiteUInt8) {
+    const bool allowed_const_2d_rhs =
+        tflite::IsConstantTensor(&input1) && input1.dims != nullptr &&
+        input1.dims->size == 2 &&
+        (input1.type == kTfLiteFloat32 || input1.type == kTfLiteFloat16);
+    if (output.type != input0.type ||
+        (input1.type != input0.type && !allowed_const_2d_rhs)) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Unsupported BatchMatMul tensor types: inputs[0]=",
+                       TfLiteTypeGetName(input0.type),
+                       ", inputs[1]=", TfLiteTypeGetName(input1.type),
+                       ", outputs[0]=", TfLiteTypeGetName(output.type)));
+    }
+    return absl::OkStatus();
+  }
+  return absl::InvalidArgumentError(
+      absl::StrCat("Unsupported BatchMatMul input type: ",
+                   TfLiteTypeGetName(input0.type)));
 }
 
 }  // namespace litert::ml_drift

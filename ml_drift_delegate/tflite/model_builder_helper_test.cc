@@ -722,5 +722,122 @@ TEST(ModelBuilderHelperTest, BlockwiseV2WeightsInfoValidationErrors) {
   }
 }
 
+TEST(ModelBuilderHelperTest, IsFloatDtype) {
+  EXPECT_TRUE(IsFloatDtype(kTfLiteFloat32));
+  EXPECT_TRUE(IsFloatDtype(kTfLiteFloat16));
+  EXPECT_TRUE(IsFloatDtype(kTfLiteBFloat16));
+  EXPECT_FALSE(IsFloatDtype(kTfLiteInt8));
+  EXPECT_FALSE(IsFloatDtype(kTfLiteUInt8));
+  EXPECT_FALSE(IsFloatDtype(kTfLiteInt16));
+  EXPECT_FALSE(IsFloatDtype(kTfLiteInt32));
+}
+
+TEST(ModelBuilderHelperTest, HasNonZeroZeroPoint) {
+  TfLiteTensor tensor{};
+  tensor.type = kTfLiteInt8;
+  EXPECT_FALSE(HasNonZeroZeroPoint(tensor));
+
+  // Non-zero legacy params.zero_point.
+  tensor.params.zero_point = -1;
+  EXPECT_TRUE(HasNonZeroZeroPoint(tensor));
+
+  // Affine quantization with all-zero zero_point array.
+  tensor.params.zero_point = 0;
+  IntArrayWrapper zero_points = {0, 0};
+  TfLiteAffineQuantization quant_params{};
+  quant_params.zero_point = zero_points.array;
+  tensor.quantization = {kTfLiteAffineQuantization, &quant_params};
+  EXPECT_FALSE(HasNonZeroZeroPoint(tensor));
+
+  // Affine quantization with a non-zero channel zero point.
+  zero_points.array->data[1] = 4;
+  EXPECT_TRUE(HasNonZeroZeroPoint(tensor));
+
+  // Null affine quantization params or zero_point array.
+  quant_params.zero_point = nullptr;
+  EXPECT_FALSE(HasNonZeroZeroPoint(tensor));
+  tensor.quantization.params = nullptr;
+  EXPECT_FALSE(HasNonZeroZeroPoint(tensor));
+}
+
+TEST(ModelBuilderHelperTest, CheckAffineQuantizationScale) {
+  TfLiteTensor tensor{};
+  tensor.type = kTfLiteInt8;
+  tensor.quantization.type = kTfLiteAffineQuantization;
+
+  // Null quantization.params.
+  tensor.quantization.params = nullptr;
+  EXPECT_THAT(CheckAffineQuantizationScale(tensor, "inputs[0]",
+                                           /*require_per_tensor=*/false),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Null scale array.
+  TfLiteAffineQuantization quant_params{};
+  tensor.quantization.params = &quant_params;
+  EXPECT_THAT(CheckAffineQuantizationScale(tensor, "inputs[0]",
+                                           /*require_per_tensor=*/true),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Per-channel scale (size == 2) allowed when require_per_tensor is false,
+  // rejected when require_per_tensor is true.
+  TfLiteFloatArray* scale = TfLiteFloatArrayCreate(2);
+  scale->data[0] = 0.5f;
+  scale->data[1] = 0.25f;
+  quant_params.scale = scale;
+  EXPECT_OK(CheckAffineQuantizationScale(tensor, "inputs[0]",
+                                         /*require_per_tensor=*/false));
+  EXPECT_THAT(CheckAffineQuantizationScale(tensor, "inputs[0]",
+                                           /*require_per_tensor=*/true),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  TfLiteFloatArrayFree(scale);
+}
+
+TEST(ModelBuilderHelperTest, CheckBatchMatMulTensorTypes) {
+  auto make_runtime_tensor = [](TfLiteType type) {
+    TfLiteTensor t{};
+    t.type = type;
+    t.allocation_type = kTfLiteArenaRw;
+    return t;
+  };
+
+  // Valid float, hybrid, and quantized triples.
+  EXPECT_OK(CheckBatchMatMulTensorTypes(make_runtime_tensor(kTfLiteFloat32),
+                                        make_runtime_tensor(kTfLiteFloat32),
+                                        make_runtime_tensor(kTfLiteFloat32)));
+  EXPECT_OK(CheckBatchMatMulTensorTypes(make_runtime_tensor(kTfLiteFloat32),
+                                        make_runtime_tensor(kTfLiteInt8),
+                                        make_runtime_tensor(kTfLiteFloat32)));
+  EXPECT_OK(CheckBatchMatMulTensorTypes(make_runtime_tensor(kTfLiteInt8),
+                                        make_runtime_tensor(kTfLiteInt8),
+                                        make_runtime_tensor(kTfLiteInt8)));
+
+  // Valid quantized activations with 2D constant float RHS.
+  IntArrayWrapper dims_2d = {4, 5};
+  const float weights[20] = {};
+  const TfLiteTensor const_2d_f32 =
+      MakeConstTensor(kTfLiteFloat32, dims_2d.array, weights, sizeof(weights));
+  EXPECT_OK(CheckBatchMatMulTensorTypes(make_runtime_tensor(kTfLiteInt8),
+                                        const_2d_f32,
+                                        make_runtime_tensor(kTfLiteInt8)));
+
+  // Rejects hybrid non-zero RHS zero point.
+  TfLiteTensor hybrid_rhs = make_runtime_tensor(kTfLiteInt8);
+  hybrid_rhs.params.zero_point = 1;
+  EXPECT_THAT(CheckBatchMatMulTensorTypes(make_runtime_tensor(kTfLiteFloat32),
+                                          hybrid_rhs,
+                                          make_runtime_tensor(kTfLiteFloat32)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Rejects unsupported input and mismatched output types.
+  EXPECT_THAT(CheckBatchMatMulTensorTypes(make_runtime_tensor(kTfLiteInt16),
+                                          make_runtime_tensor(kTfLiteInt16),
+                                          make_runtime_tensor(kTfLiteInt16)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(CheckBatchMatMulTensorTypes(make_runtime_tensor(kTfLiteInt8),
+                                          make_runtime_tensor(kTfLiteInt8),
+                                          make_runtime_tensor(kTfLiteInt16)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
 }  // namespace
 }  // namespace litert::ml_drift
