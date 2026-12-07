@@ -93,6 +93,7 @@
 #include "litert/vendors/nvidia/dispatch/greedy_sampler_c_api.h"
 #include "litert/vendors/nvidia/dispatch/greedy_sampler_kernel.h"
 #include "litert/vendors/nvidia/dispatch/in_place_state.h"
+#include "litert/vendors/nvidia/dispatch/mask_fill_kernel.h"
 #include "litert/vendors/nvidia/dispatch/runtime_cache.h"
 #include "litert/vendors/nvidia/dispatch/step_feed_kernel.h"
 #include "litert/vendors/nvidia/dispatch/step_sample_kernel.h"
@@ -773,6 +774,11 @@ struct CudaTensorBufferInfo : HwMemoryInfo {
   // host_cache holds the device copy as of the last step (the dispatch
   // copied it): a read lock needs no download.
   bool host_current = false;
+  // Optional 4D [1, 1, rows, cols] bool attention mask shape hints from
+  // buffer creation/import (when tensor_type is provided).
+  bool is_bool_tensor = false;
+  int32_t mask_rows = 0;
+  int32_t mask_cols = 0;
 };
 
 struct NvidiaGreedySamplerContext {
@@ -822,6 +828,157 @@ bool PinnedHostStagingEnabled() {
 bool DeferredUploadEnabled() {
   const char* value = std::getenv("LITERT_NVIDIA_DISPATCH_DEFERRED_UPLOAD");
   return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
+}
+
+bool SparseMaskUploadEnabled() {
+  static const bool enabled = [] {
+    const char* value =
+        std::getenv("LITERT_NVIDIA_DISPATCH_SPARSE_MASK_UPLOAD");
+    return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
+  }();
+  return enabled;
+}
+
+struct BoolMaskHint {
+  int32_t rows = 0;
+  int32_t cols = 0;
+};
+
+struct BoolMaskStagingSlot {
+  int32_t* host_bounds = nullptr;
+  int32_t* device_bounds = nullptr;
+  size_t capacity_rows = 0;
+  cudaEvent_t done = nullptr;
+  bool recorded = false;
+};
+
+struct BoolMaskStaging {
+  static constexpr size_t kNumSlots = 4;
+  BoolMaskStagingSlot slots[kNumSlots];
+  size_t next_slot = 0;
+};
+
+litert::nvidia::BoolMaskScanPool& DefaultBoolMaskScanPool() {
+  static auto* pool = new litert::nvidia::BoolMaskScanPool();
+  return *pool;
+}
+
+void PopulateBoolMaskMetadata(const LiteRtRankedTensorType* tensor_type,
+                              CudaTensorBufferInfo* info) {
+  if (tensor_type == nullptr || info == nullptr ||
+      tensor_type->element_type != kLiteRtElementTypeBool ||
+      tensor_type->layout.rank != 4) {
+    return;
+  }
+  const int32_t* dims = tensor_type->layout.dimensions;
+  if (dims[0] == 1 && dims[1] == 1 && dims[2] >= 2 && dims[3] >= 4096) {
+    info->is_bool_tensor = true;
+    info->mask_rows = dims[2];
+    info->mask_cols = dims[3];
+  }
+}
+
+bool EnsureBoolMaskStagingSlot(BoolMaskStagingSlot* slot, size_t rows) {
+  if (slot == nullptr) {
+    return false;
+  }
+  if (slot->done == nullptr) {
+    if (cudaEventCreateWithFlags(&slot->done, cudaEventDisableTiming) !=
+        cudaSuccess) {
+      static_cast<void>(cudaGetLastError());
+      slot->done = nullptr;
+      return false;
+    }
+  }
+  if (rows <= slot->capacity_rows) {
+    return slot->host_bounds != nullptr && slot->device_bounds != nullptr;
+  }
+  if (slot->host_bounds != nullptr) {
+    cudaFreeHost(slot->host_bounds);
+    slot->host_bounds = nullptr;
+  }
+  if (slot->device_bounds != nullptr) {
+    cudaFree(slot->device_bounds);
+    slot->device_bounds = nullptr;
+  }
+  slot->capacity_rows = 0;
+  const size_t target_rows = std::max<size_t>(rows, 2048);
+  const size_t bounds_bytes = target_rows * 2 * sizeof(int32_t);
+  if (cudaMallocHost(reinterpret_cast<void**>(&slot->host_bounds),
+                     bounds_bytes) != cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    slot->host_bounds = nullptr;
+    return false;
+  }
+  if (cudaMalloc(reinterpret_cast<void**>(&slot->device_bounds),
+                 bounds_bytes) != cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    cudaFreeHost(slot->host_bounds);
+    slot->host_bounds = nullptr;
+    slot->device_bounds = nullptr;
+    return false;
+  }
+  slot->capacity_rows = target_rows;
+  return true;
+}
+
+// Compresses a large [rows, cols] 4D boolean mask to per-row single-interval
+// bounds when possible and reconstructs the mask on device. Returns false
+// without altering `dst_device` if the mask does not satisfy the single-run
+// boolean invariant so callers can fall back to `cudaMemcpyAsync`.
+Expected<bool> TryUploadSparseBoolMask(void* dst_device, const void* src_host,
+                                       size_t copy_bytes,
+                                       const BoolMaskHint& hint,
+                                       BoolMaskStaging* staging,
+                                       cudaStream_t stream,
+                                       size_t* uploaded_bytes) {
+  constexpr size_t kMinMaskUploadBytes = size_t{4} << 20;
+  if (!SparseMaskUploadEnabled() || dst_device == nullptr ||
+      src_host == nullptr || staging == nullptr ||
+      copy_bytes < kMinMaskUploadBytes || hint.rows < 2 || hint.cols < 4096) {
+    return false;
+  }
+  const size_t cols_u = static_cast<size_t>(hint.cols);
+  if (copy_bytes % cols_u != 0 ||
+      static_cast<size_t>(hint.rows) != copy_bytes / cols_u) {
+    return false;
+  }
+  cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(stream, &capture_status) == cudaSuccess &&
+      capture_status != cudaStreamCaptureStatusNone) {
+    return false;
+  }
+  BoolMaskStagingSlot& slot = staging->slots[staging->next_slot];
+  if (slot.recorded) {
+    LITERT_RETURN_IF_ERROR(CudaOk(cudaEventSynchronize(slot.done),
+                                  "cudaEventSynchronize sparse mask slot"));
+    slot.recorded = false;
+  }
+  if (!EnsureBoolMaskStagingSlot(&slot, static_cast<size_t>(hint.rows))) {
+    return false;
+  }
+  if (!DefaultBoolMaskScanPool().Scan(static_cast<const uint8_t*>(src_host),
+                                      hint.rows, hint.cols, slot.host_bounds)) {
+    return false;
+  }
+  const size_t bounds_bytes =
+      static_cast<size_t>(hint.rows) * 2 * sizeof(int32_t);
+  LITERT_RETURN_IF_ERROR(
+      CudaOk(cudaMemcpyAsync(slot.device_bounds, slot.host_bounds, bounds_bytes,
+                             cudaMemcpyHostToDevice, stream),
+             "cudaMemcpyAsync sparse mask bounds"));
+  LITERT_RETURN_IF_ERROR(
+      CudaOk(LiteRtNvidiaLaunchFillBoolIntervals(dst_device, slot.device_bounds,
+                                                 hint.rows, hint.cols, stream),
+             "LiteRtNvidiaLaunchFillBoolIntervals"));
+  LITERT_RETURN_IF_ERROR(CudaOk(cudaEventRecord(slot.done, stream),
+                                "cudaEventRecord sparse mask slot"));
+  slot.recorded = true;
+  staging->next_slot = (staging->next_slot + 1) % BoolMaskStaging::kNumSlots;
+  if (uploaded_bytes != nullptr) {
+    *uploaded_bytes += bounds_bytes;
+  }
+  return true;
 }
 
 // The CUDA tensor buffers by device pointer, for the invocations that read
@@ -944,7 +1101,9 @@ class CudaTensorBufferRegistry {
 
   // Uploads what the host wrote to the buffers at `handle`, in `stream`
   // order. Returns the bytes uploaded in `bytes`.
-  LiteRtStatus Upload(void* handle, cudaStream_t stream, size_t* bytes) {
+  LiteRtStatus Upload(void* handle, cudaStream_t stream, size_t* bytes,
+                      const BoolMaskHint* mask_hint = nullptr,
+                      BoolMaskStaging* mask_staging = nullptr) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto range = buffers_.equal_range(handle);
     for (auto it = range.first; it != range.second; ++it) {
@@ -953,6 +1112,30 @@ class CudaTensorBufferRegistry {
         continue;
       }
       const size_t copy_bytes = CopyBytes(*info);
+      BoolMaskHint effective_hint{};
+      bool has_hint = false;
+      if (mask_hint != nullptr) {
+        effective_hint = *mask_hint;
+        has_hint = true;
+      } else if (info->is_bool_tensor) {
+        effective_hint.rows = info->mask_rows;
+        effective_hint.cols = info->mask_cols;
+        has_hint = true;
+      }
+      if (has_hint && mask_staging != nullptr) {
+        auto sparse_uploaded = TryUploadSparseBoolMask(
+            info->memory_handle, info->host_cache, copy_bytes, effective_hint,
+            mask_staging, stream, bytes);
+        if (!sparse_uploaded) {
+          LITERT_LOG(LITERT_ERROR, "Sparse bool mask upload failed: %s",
+                     sparse_uploaded.Error().Message().c_str());
+          return sparse_uploaded.Error().Status();
+        }
+        if (*sparse_uploaded) {
+          info->host_dirty = false;
+          continue;
+        }
+      }
       // Pageable memory is staged before cudaMemcpyAsync returns; pinned
       // memory must stay as it is until the stream gets to the copy, which
       // the invocation waits for.
@@ -1398,7 +1581,6 @@ LiteRtStatus CreateCudaTensorBuffer(LiteRtGpuDeviceId device_id,
   RelaxedCaptureScope relaxed_capture;
   (void)device_id;
   (void)queue_id;
-  (void)tensor_type;
   if (hw_memory_info == nullptr || buffer_type != kNvidiaCudaTensorBufferType) {
     return kLiteRtStatusErrorInvalidArgument;
   }
@@ -1408,6 +1590,7 @@ LiteRtStatus CreateCudaTensorBuffer(LiteRtGpuDeviceId device_id,
   }
   info->bytes = bytes;
   info->packed_bytes = packed_bytes;
+  PopulateBoolMaskMetadata(tensor_type, info);
   // The buffer size comes from the producer's requirements; when it is
   // smaller than the tensor's packed size the producer stores the tensor
   // more compactly (a float32 KV cache kept as FP16), and the device
@@ -1439,7 +1622,6 @@ LiteRtStatus ImportCudaTensorBuffer(LiteRtGpuDeviceId device_id,
   RelaxedCaptureScope relaxed_capture;
   (void)device_id;
   (void)queue_id;
-  (void)tensor_type;
   if (hw_memory_info == nullptr || buffer_type != kNvidiaCudaTensorBufferType) {
     return kLiteRtStatusErrorInvalidArgument;
   }
@@ -1456,6 +1638,7 @@ LiteRtStatus ImportCudaTensorBuffer(LiteRtGpuDeviceId device_id,
   info->bytes = bytes;
   info->packed_bytes = packed_bytes;
   info->owns_handle = false;
+  PopulateBoolMaskMetadata(tensor_type, info);
   CudaTensorBufferRegistry::Get().Add(info);
   *hw_memory_info = info;
   return kLiteRtStatusOk;
@@ -4244,6 +4427,7 @@ class LiteRtDispatchInvocationContextT {
     DestroyStepFeed();
     DestroyDraftFeed();
     DestroyOwnGraphs();
+    DestroyBoolMaskStaging();
     DestroyExternalHeadResources();
     for (cudaStream_t aux_stream : aux_streams_) {
       cudaStreamDestroy(aux_stream);
@@ -4534,21 +4718,56 @@ class LiteRtDispatchInvocationContextT {
       LITERT_RETURN_IF_ERROR(device_context_->EnsureDevicePtr(record));
       transient_device_ptrs.Add(record);
       input_ranges_[i] = {record->device_ptr, record->size};
+      BoolMaskHint mask_hint;
+      const BoolMaskHint* mask_hint_ptr = nullptr;
+      if (SparseMaskUploadEnabled() && record->size >= (size_t{4} << 20) &&
+          engine_ != nullptr && execution_context_ != nullptr &&
+          i < static_cast<int>(bytecode_.input_names.size())) {
+        const char* tensor_name = bytecode_.input_names[i].c_str();
+        if (tensor_name[0] != '\0' && engine_->getTensorDataType(tensor_name) ==
+                                          nvinfer1::DataType::kBOOL) {
+          const nvinfer1::Dims dims =
+              execution_context_->getTensorShape(tensor_name);
+          if (dims.nbDims == 4 && dims.d[0] == 1 && dims.d[1] == 1 &&
+              dims.d[2] >= 2 && dims.d[3] >= 4096 &&
+              dims.d[2] <= std::numeric_limits<int32_t>::max() &&
+              dims.d[3] <= std::numeric_limits<int32_t>::max()) {
+            mask_hint.rows = static_cast<int32_t>(dims.d[2]);
+            mask_hint.cols = static_cast<int32_t>(dims.d[3]);
+            mask_hint_ptr = &mask_hint;
+          }
+        }
+      }
       if (!record->direct_cuda_buffer) {
         ++profile_metrics.host_inputs;
-        profile_metrics.h2d_bytes += record->size;
         LITERT_ASSIGN_OR_RETURN(auto host,
                                 GetReadableHostPointer(record->tensor_buffer));
         locked.Add(host);
-        LITERT_RETURN_IF_ERROR(
-            CudaOk(cudaMemcpyAsync(record->device_ptr, host.host, record->size,
-                                   cudaMemcpyHostToDevice, stream_),
-                   "cudaMemcpyAsync H2D"));
+        bool sparse_uploaded = false;
+        if (mask_hint_ptr != nullptr) {
+          size_t uploaded = 0;
+          LITERT_ASSIGN_OR_RETURN(
+              sparse_uploaded,
+              TryUploadSparseBoolMask(record->device_ptr, host.host,
+                                      record->size, *mask_hint_ptr,
+                                      &mask_staging_, stream_, &uploaded));
+          if (sparse_uploaded) {
+            profile_metrics.h2d_bytes += uploaded;
+          }
+        }
+        if (!sparse_uploaded) {
+          profile_metrics.h2d_bytes += record->size;
+          LITERT_RETURN_IF_ERROR(CudaOk(
+              cudaMemcpyAsync(record->device_ptr, host.host, record->size,
+                              cudaMemcpyHostToDevice, stream_),
+              "cudaMemcpyAsync H2D"));
+        }
       } else {
         ++profile_metrics.direct_inputs;
         size_t uploaded = 0;
         LITERT_RETURN_IF_ERROR(CudaTensorBufferRegistry::Get().Upload(
-            record->cuda_handle, stream_, &uploaded));
+            record->cuda_handle, stream_, &uploaded, mask_hint_ptr,
+            &mask_staging_));
         profile_metrics.h2d_bytes += uploaded;
       }
       LITERT_ASSIGN_OR_RETURN(
@@ -4970,6 +5189,7 @@ class LiteRtDispatchInvocationContextT {
     LogOwnGraphUse();
     DestroyStepFeed();
     DestroyOwnGraphs();
+    DestroyBoolMaskStaging();
     execution_context_.reset();
     runtime_config_.reset();
     runtime_cache_.reset();
@@ -7872,6 +8092,26 @@ class LiteRtDispatchInvocationContextT {
     own_graphs_.clear();
   }
 
+  void DestroyBoolMaskStaging() {
+    RelaxedCaptureScope relaxed_capture(/*always=*/true);
+    for (BoolMaskStagingSlot& slot : mask_staging_.slots) {
+      if (slot.done != nullptr) {
+        if (slot.recorded) {
+          cudaEventSynchronize(slot.done);
+        }
+        cudaEventDestroy(slot.done);
+      }
+      if (slot.host_bounds != nullptr) {
+        cudaFreeHost(slot.host_bounds);
+      }
+      if (slot.device_bounds != nullptr) {
+        cudaFree(slot.device_bounds);
+      }
+      slot = BoolMaskStagingSlot{};
+    }
+    mask_staging_.next_slot = 0;
+  }
+
   // The engine, then the external head, on stream_.
   Expected<void> EnqueueDirect() {
     if (!execution_context_->enqueueV3(stream_)) {
@@ -9200,6 +9440,7 @@ class LiteRtDispatchInvocationContextT {
 
   // The outputs copied to their host caches by the step on the stream.
   std::vector<void*> prefetched_;
+  BoolMaskStaging mask_staging_;
 };
 
 namespace {
