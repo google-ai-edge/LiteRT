@@ -634,4 +634,20 @@ TEST(FusedGatedDeltaBlockTest, HalfwayBf16ValuesMatchRoundToNearestEven) {
   ExpectFusedMatchesChain(p, in, std::nullopt, std::nullopt, true);
 }
 
+TEST(GatedDeltaBlockTest, ChunkedPrefillBlockShapesAndMasks) {
+  for (int value_dim : {32, 96, 128}) {
+    RunBlock({16, 2, 4, 128, value_dim, kEps, kEps, 1}, std::nullopt,
+             /*in_place=*/true);
+    RunBlock({17, 2, 4, 128, value_dim, kEps, kEps, 0}, RightPadded(17, 16),
+             /*in_place=*/false);
+  }
+  RunBlock({64, 4, 8, 128, 128, kEps, kEps, 1}, RightPadded(64, 49),
+           /*in_place=*/true);
+  RunBlock({64, 4, 8, 128, 128, kEps, kEps, 1}, RightPadded(64, 0),
+           /*in_place=*/false);
+  std::vector<float> holed = RightPadded(48, 35);
+  for (int t : {0, 15, 16, 31}) holed[t] = 0.0f;
+  RunBlock({48, 2, 4, 128, 128, kEps, kEps, 1}, holed, /*in_place=*/true);
+}
+
 }  // namespace

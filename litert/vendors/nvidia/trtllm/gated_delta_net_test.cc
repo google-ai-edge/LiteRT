@@ -305,7 +305,10 @@ void Check(const Layer& layer, std::optional<int32_t> valid_len,
   }
   // The convolution state holds the biased inputs, each rounded once to FP32.
   EXPECT_LT(RelativeError(conv_values, want.conv_state), 1e-7);
-  EXPECT_LT(RelativeError(state_values, want.state), 1e-5);
+  // Multi-chunk prefill (>= 16 tokens) runs the dual-BF16 WY tensor-core path;
+  // shorter steps stay on the FP32 recurrent kernel.
+  EXPECT_LT(RelativeError(state_values, want.state),
+            p.tokens >= 16 ? 5e-5 : 1e-5);
 }
 
 TEST(GatedDeltaNetTest, DecodeStep) {
@@ -320,6 +323,10 @@ TEST(GatedDeltaNetTest, DecodeStepInPlace) {
 
 TEST(GatedDeltaNetTest, PrefillChunk) {
   Check(MakeLayer(/*tokens=*/40, 2, 6, 19), std::nullopt, false);
+  Check(MakeLayer(/*tokens=*/128, 2, 4, 43), std::nullopt, false);
+  Layer gated = MakeLayer(/*tokens=*/128, 2, 4, 47);
+  gated.p.sigmoid_gate = 1;
+  Check(gated, /*valid_len=*/97, /*in_place=*/true);
 }
 
 // LiteRT-LM pads a chunk past its rows: they neither advance the states nor

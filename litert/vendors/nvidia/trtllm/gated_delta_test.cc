@@ -17,6 +17,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -210,6 +212,235 @@ TEST(GatedDeltaTest, RejectsUnsupportedShapes) {
   p = {48, 16, 1, 128, 48};
   EXPECT_FALSE(LiteRtNvidiaGatedDeltaSupports(&p));
   EXPECT_FALSE(LiteRtNvidiaGatedDeltaSupports(nullptr));
+}
+
+TEST(GatedDeltaTest, ChunkedPrefillMatchesReferenceAcrossLengthsAndLayouts) {
+  // Exercise chunk boundaries (16, 17, 64, 128) and arbitrary value_dim
+  // multiples of 32 (32, 64, 96, 128, 160).
+  for (int value_dim : {32, 64, 96, 128, 160}) {
+    RunGatedDelta({6, 2, 16, 128, value_dim}, std::nullopt, /*in_place=*/false);
+    RunGatedDelta({6, 2, 17, 128, value_dim}, std::nullopt, /*in_place=*/true);
+  }
+  RunGatedDelta({8, 4, 64, 128, 128}, 49, /*in_place=*/true);
+  RunGatedDelta({8, 4, 128, 128, 96}, 113, /*in_place=*/false);
+
+  // Full 1024-token prefill shape (32 value heads over 16 key heads of
+  // 128 x 128) across valid_len boundary values and in-place / out-of-place.
+  {
+    const LiteRtNvidiaGatedDeltaParams p = {32, 16, 1024, 128, 128};
+    const size_t n = p.tokens;
+    const float key_scale = 1.0f / std::sqrt(static_cast<float>(p.key_dim));
+    const auto q =
+        Fill(p.key_heads * n * p.key_dim, 101, -key_scale, key_scale);
+    const auto k =
+        Fill(p.key_heads * n * p.key_dim, 102, -key_scale, key_scale);
+    const auto v = Fill(p.heads * n * p.value_dim, 103, -1.0f, 1.0f);
+    auto beta = Fill(p.heads * n, 104, 0.05f, 1.0f);
+    auto g = Fill(p.heads * n, 105, -2.0f, 0.0f);
+    const auto state =
+        Fill(static_cast<size_t>(p.heads) * p.key_dim * p.value_dim, 106, -0.5f,
+             0.5f);
+    // Inject sentinels across chunk boundaries: g > 0, beta <= 0, and -inf g.
+    g[0] = 0.5f;
+    beta[15] = 0.0f;
+    g[16] = -std::numeric_limits<float>::infinity();
+    beta[17] = -2.0f;
+    g[700] = 1.0f;
+    beta[701] = -0.25f;
+
+    auto d_q = Upload(q), d_k = Upload(k), d_v = Upload(v);
+    auto d_beta = Upload(beta), d_g = Upload(g);
+    for (int32_t valid : {0, 1, 15, 16, 17, 713, 1024}) {
+      std::vector<float> want_out, want_state;
+      ReferenceGatedDelta(p, q, k, v, beta, g, state, valid, want_out,
+                          want_state);
+      void* d_valid_raw = nullptr;
+      ASSERT_EQ(cudaMalloc(&d_valid_raw, sizeof(int32_t)), cudaSuccess);
+      CudaAllocation d_valid(d_valid_raw);
+      ASSERT_EQ(cudaMemcpy(d_valid.get(), &valid, sizeof(int32_t),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      for (bool in_place : {false, true}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "valid=" << valid << " in_place=" << in_place);
+        auto d_state = Upload(state);
+        auto d_out = Upload(std::vector<float>(want_out.size(), 7.0f));
+        CudaAllocation d_new = in_place
+                                   ? CudaAllocation()
+                                   : Upload(std::vector<float>(state.size()));
+        float* new_state =
+            static_cast<float*>(in_place ? d_state.get() : d_new.get());
+        ASSERT_EQ(LiteRtNvidiaLaunchGatedDeltaUpdate(
+                      &p, static_cast<const float*>(d_q.get()),
+                      static_cast<const float*>(d_k.get()),
+                      static_cast<const float*>(d_v.get()),
+                      static_cast<const float*>(d_beta.get()),
+                      static_cast<const float*>(d_g.get()),
+                      static_cast<const float*>(d_state.get()),
+                      static_cast<const int32_t*>(d_valid.get()),
+                      static_cast<float*>(d_out.get()), new_state, nullptr),
+                  cudaSuccess);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto got_out = Download(d_out.get(), want_out.size());
+        const auto got_state = Download(new_state, want_state.size());
+        ExpectNear(got_out, want_out, 2e-4f, "out");
+        ExpectNear(got_state, want_state, 2e-4f, "state");
+        // Trailing rows past valid_len must be exact zero; valid == 0 must
+        // preserve state bit-for-bit.
+        for (int h = 0; h < p.heads; ++h) {
+          for (int t = valid; t < p.tokens; ++t) {
+            const size_t base =
+                (static_cast<size_t>(h) * p.tokens + t) * p.value_dim;
+            for (int c = 0; c < p.value_dim; ++c) {
+              ASSERT_EQ(got_out[base + c], 0.0f)
+                  << "h=" << h << " t=" << t << " c=" << c;
+            }
+          }
+        }
+        if (valid == 0) {
+          EXPECT_EQ(got_state, state);
+        }
+      }
+    }
+  }
+}
+
+TEST(GatedDeltaTest, ChunkedPrefillMisalignedPointersMatchReference) {
+  const LiteRtNvidiaGatedDeltaParams p = {4, 2, 37, 128, 64};
+  const size_t n = p.tokens;
+  const float key_scale = 1.0f / std::sqrt(static_cast<float>(p.key_dim));
+  const auto q = Fill(p.key_heads * n * p.key_dim, 201, -key_scale, key_scale);
+  const auto k = Fill(p.key_heads * n * p.key_dim, 202, -key_scale, key_scale);
+  const auto v = Fill(p.heads * n * p.value_dim, 203, -1.0f, 1.0f);
+  const auto beta = Fill(p.heads * n, 204, 0.05f, 1.0f);
+  const auto g = Fill(p.heads * n, 205, -2.0f, 0.0f);
+  const auto state = Fill(
+      static_cast<size_t>(p.heads) * p.key_dim * p.value_dim, 206, -0.5f, 0.5f);
+  const int32_t valid = 33;
+  std::vector<float> want_out, want_state;
+  ReferenceGatedDelta(p, q, k, v, beta, g, state, valid, want_out, want_state);
+
+  // Prepend 1 float (4-byte offset) to every buffer so none is 8- or 16-byte
+  // aligned, exercising the scalar alignment fallback paths.
+  const auto upload_shifted = [](const std::vector<float>& src) {
+    std::vector<float> padded(src.size() + 1, 9.0f);
+    std::copy(src.begin(), src.end(), padded.begin() + 1);
+    return Upload(padded);
+  };
+  auto d_q = upload_shifted(q);
+  auto d_k = upload_shifted(k);
+  auto d_v = upload_shifted(v);
+  auto d_beta = upload_shifted(beta);
+  auto d_g = upload_shifted(g);
+  void* d_valid_raw = nullptr;
+  ASSERT_EQ(cudaMalloc(&d_valid_raw, sizeof(int32_t)), cudaSuccess);
+  CudaAllocation d_valid(d_valid_raw);
+  ASSERT_EQ(cudaMemcpy(d_valid.get(), &valid, sizeof(int32_t),
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+
+  for (bool in_place : {false, true}) {
+    auto d_state = upload_shifted(state);
+    auto d_out = upload_shifted(std::vector<float>(want_out.size(), 7.0f));
+    CudaAllocation d_new =
+        in_place ? CudaAllocation()
+                 : upload_shifted(std::vector<float>(state.size(), 5.0f));
+    float* new_state =
+        static_cast<float*>(in_place ? d_state.get() : d_new.get()) + 1;
+    ASSERT_EQ(LiteRtNvidiaLaunchGatedDeltaUpdate(
+                  &p, static_cast<const float*>(d_q.get()) + 1,
+                  static_cast<const float*>(d_k.get()) + 1,
+                  static_cast<const float*>(d_v.get()) + 1,
+                  static_cast<const float*>(d_beta.get()) + 1,
+                  static_cast<const float*>(d_g.get()) + 1,
+                  static_cast<const float*>(d_state.get()) + 1,
+                  static_cast<const int32_t*>(d_valid.get()),
+                  static_cast<float*>(d_out.get()) + 1, new_state, nullptr),
+              cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    ExpectNear(
+        Download(static_cast<const float*>(d_out.get()) + 1, want_out.size()),
+        want_out, 2e-4f, "misaligned out");
+    ExpectNear(Download(new_state, want_state.size()), want_state, 2e-4f,
+               "misaligned state");
+  }
+}
+
+TEST(GatedDeltaTest, ChunkedPrefillStreamCaptureAndTiming) {
+  const LiteRtNvidiaGatedDeltaParams p = {32, 16, 1024, 128, 128};
+  const size_t n = p.tokens;
+  const float key_scale = 1.0f / std::sqrt(static_cast<float>(p.key_dim));
+  auto d_q =
+      Upload(Fill(p.key_heads * n * p.key_dim, 301, -key_scale, key_scale));
+  auto d_k =
+      Upload(Fill(p.key_heads * n * p.key_dim, 302, -key_scale, key_scale));
+  auto d_v = Upload(Fill(p.heads * n * p.value_dim, 303, -1.0f, 1.0f));
+  auto d_beta = Upload(Fill(p.heads * n, 304, 0.05f, 1.0f));
+  auto d_g = Upload(Fill(p.heads * n, 305, -2.0f, 0.0f));
+  auto d_state =
+      Upload(Fill(static_cast<size_t>(p.heads) * p.key_dim * p.value_dim, 306,
+                  -0.5f, 0.5f));
+  auto d_out = Upload(
+      std::vector<float>(static_cast<size_t>(p.heads) * n * p.value_dim, 0.0f));
+
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  auto launch = [&]() {
+    return LiteRtNvidiaLaunchGatedDeltaUpdate(
+        &p, static_cast<const float*>(d_q.get()),
+        static_cast<const float*>(d_k.get()),
+        static_cast<const float*>(d_v.get()),
+        static_cast<const float*>(d_beta.get()),
+        static_cast<const float*>(d_g.get()),
+        static_cast<const float*>(d_state.get()), nullptr,
+        static_cast<float*>(d_out.get()), static_cast<float*>(d_state.get()),
+        stream);
+  };
+  // Capture first (even before any uncaptured launch in a fresh process) to
+  // verify device capability caching is stream-capture safe.
+  cudaGraph_t graph = nullptr;
+  ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal),
+            cudaSuccess);
+  ASSERT_EQ(launch(), cudaSuccess);
+  ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+  cudaGraphExec_t exec = nullptr;
+  ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+
+  for (int i = 0; i < 5; ++i) ASSERT_EQ(launch(), cudaSuccess);
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+  cudaEvent_t start = nullptr;
+  cudaEvent_t stop = nullptr;
+  ASSERT_EQ(cudaEventCreate(&start), cudaSuccess);
+  ASSERT_EQ(cudaEventCreate(&stop), cudaSuccess);
+  constexpr int kIters = 50;
+  ASSERT_EQ(cudaEventRecord(start, stream), cudaSuccess);
+  for (int i = 0; i < kIters; ++i) ASSERT_EQ(launch(), cudaSuccess);
+  ASSERT_EQ(cudaEventRecord(stop, stream), cudaSuccess);
+  ASSERT_EQ(cudaEventSynchronize(stop), cudaSuccess);
+  float stream_ms = 0.0f;
+  ASSERT_EQ(cudaEventElapsedTime(&stream_ms, start, stop), cudaSuccess);
+
+  for (int i = 0; i < 5; ++i) {
+    ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+  }
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  ASSERT_EQ(cudaEventRecord(start, stream), cudaSuccess);
+  for (int i = 0; i < kIters; ++i) {
+    ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+  }
+  ASSERT_EQ(cudaEventRecord(stop, stream), cudaSuccess);
+  ASSERT_EQ(cudaEventSynchronize(stop), cudaSuccess);
+  float graph_ms = 0.0f;
+  ASSERT_EQ(cudaEventElapsedTime(&graph_ms, start, stop), cudaSuccess);
+  std::printf("GatedDeltaUpdate 1024x32x128: stream=%.2f us graph=%.2f us\n",
+              stream_ms * 1000.0f / kIters, graph_ms * 1000.0f / kIters);
+
+  ASSERT_EQ(cudaEventDestroy(start), cudaSuccess);
+  ASSERT_EQ(cudaEventDestroy(stop), cudaSuccess);
+  ASSERT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+  ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
 
 void RunShortConv(LiteRtNvidiaShortConvParams p,
