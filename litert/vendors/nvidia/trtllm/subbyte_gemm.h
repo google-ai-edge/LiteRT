@@ -256,4 +256,9 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GemmInt8Normed(
     float norm_multiplier, const uint8_t* weights, const void* scales,
     void* output, void* workspace, cudaStream_t stream);
 
+// Overrides LITERT_NVIDIA_INT8_GEMM_FUSED_PREP for tests: 0 forces the legacy
+// prep path, > 0 forces the fused prep path, < 0 restores the environment
+// variable (default on).
+extern "C" void LiteRtNvidiaSetInt8GemmFusedPrep(int32_t enabled);
+
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_SUBBYTE_GEMM_H_

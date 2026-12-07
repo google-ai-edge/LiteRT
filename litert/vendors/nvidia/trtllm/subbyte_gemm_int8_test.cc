@@ -18,8 +18,10 @@
 // dims (the 32 largest over the rows) do not coarsen it. Given the rows'
 // positions, the padding past a chunk's rows does not choose those dims.
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -312,6 +314,199 @@ size_t Differences(const std::vector<uint16_t>& a,
   return count;
 }
 
+class ScopedFusedPrep {
+ public:
+  explicit ScopedFusedPrep(int32_t enabled) {
+    LiteRtNvidiaSetInt8GemmFusedPrep(enabled);
+  }
+  ~ScopedFusedPrep() { LiteRtNvidiaSetInt8GemmFusedPrep(-1); }
+};
+
+struct ParityInputs {
+  std::vector<uint16_t> activation;
+  std::vector<uint8_t> weights;
+  std::vector<uint16_t> scales;
+  std::vector<float> norm_scale;
+};
+
+ParityInputs BuildParityInputs(const LiteRtNvidiaGemmShape& shape, Rows kind,
+                               uint32_t seed) {
+  const int input = shape.input_size;
+  const int output = shape.output_size;
+  const int channels = shape.gate != 0 ? 2 * output : output;
+  uint32_t state = seed + shape.rows + input + output;
+  const auto next = [&]() -> float {
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    return static_cast<float>(state >> 8) / 8388608.0f - 1.0f;
+  };
+  ParityInputs in;
+  in.activation.resize(static_cast<size_t>(shape.rows) * input);
+  for (size_t i = 0; i < in.activation.size(); ++i) {
+    const size_t row = i / input;
+    const int k = static_cast<int>(i % input);
+    float value = next() * (1.0f + static_cast<float>(row % 7) * 3.0f);
+    if (kind == Rows::kChannels && k % 241 == 7 && k < 241 * 16) value *= 40.0f;
+    if (kind == Rows::kSparse && (row % 5 == 3 || i % 11 != 0)) value = 0.0f;
+    if (kind == Rows::kHuge) {
+      if (row == 0 && k == 5) value = 7.0e4f;
+      if (row == 89 && k == (1000 % input)) value = -3.0e5f;
+      if (row == static_cast<size_t>(shape.rows - 1) && k == (77 % input)) {
+        value = 1.2e5f;
+      }
+    }
+    in.activation[i] = FloatToBf16Bits(value);
+  }
+  in.weights.resize(static_cast<size_t>(channels) * input / 2);
+  for (auto& byte : in.weights) {
+    state = state * 1664525u + 1013904223u;
+    byte = static_cast<uint8_t>(state >> 24);
+  }
+  const bool blockwise = shape.scale_block == 32;
+  const int blocks = input / 32;
+  in.scales.resize(blockwise ? static_cast<size_t>(channels) * blocks
+                             : channels);
+  for (auto& scale : in.scales) {
+    const float value = 0.002f + 0.004f * std::fabs(next());
+    scale = blockwise ? FloatToHalfBits(value) : FloatToBf16Bits(value);
+  }
+  in.norm_scale.resize(input);
+  for (auto& s : in.norm_scale) s = 0.5f + std::fabs(next());
+  return in;
+}
+
+void VerifyBitExactParity(const LiteRtNvidiaGemmShape& shape,
+                          const ParityInputs& in,
+                          const std::vector<int32_t>& positions, bool norm) {
+  SCOPED_TRACE(::testing::Message()
+               << "rows=" << shape.rows << " input_size=" << shape.input_size
+               << " output_size=" << shape.output_size << " gate=" << shape.gate
+               << " scale_block=" << shape.scale_block << " norm=" << norm
+               << " positions=" << !positions.empty());
+  ASSERT_TRUE(LiteRtNvidiaInt8GemmSupports(&shape));
+  const size_t workspace_bytes = LiteRtNvidiaInt8GemmWorkspaceBytes(&shape);
+  const size_t output_elems =
+      static_cast<size_t>(shape.rows) * shape.output_size;
+  const size_t output_bytes = output_elems * sizeof(uint16_t);
+  auto activation_device = Upload(in.activation);
+  auto weights_device = Upload(in.weights);
+  auto scales_device = Upload(in.scales);
+  auto norm_device = Upload(in.norm_scale);
+  CudaBuffer positions_device =
+      positions.empty() ? CudaBuffer() : Upload(positions);
+  auto output_device = AllocateCuda(output_bytes);
+  auto workspace = AllocateCuda(workspace_bytes);
+  ASSERT_NE(output_device, nullptr);
+  ASSERT_NE(workspace, nullptr);
+
+  auto run = [&](int32_t fused_flag) {
+    ScopedFusedPrep scope(fused_flag);
+    EXPECT_EQ(cudaMemset(output_device.get(), 0xff, output_bytes), cudaSuccess);
+    EXPECT_EQ(cudaMemset(workspace.get(), 0xff, workspace_bytes), cudaSuccess);
+    EXPECT_EQ(
+        LiteRtNvidiaLaunchBf16Int4GemmInt8Normed(
+            &shape, activation_device.get(),
+            static_cast<const int32_t*>(positions_device.get()),
+            norm ? static_cast<const float*>(norm_device.get()) : nullptr,
+            1e-6f, 1.0f, static_cast<const uint8_t*>(weights_device.get()),
+            scales_device.get(), output_device.get(), workspace.get(),
+            /*stream=*/nullptr),
+        cudaSuccess);
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    std::vector<uint16_t> out(output_elems);
+    EXPECT_EQ(cudaMemcpy(out.data(), output_device.get(), output_bytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    return out;
+  };
+  const std::vector<uint16_t> fused = run(/*fused_flag=*/1);
+  const std::vector<uint16_t> legacy = run(/*fused_flag=*/0);
+  EXPECT_EQ(std::memcmp(fused.data(), legacy.data(), output_bytes), 0)
+      << "differing elements="
+      << Differences(fused, legacy, shape.rows, shape.output_size);
+}
+
+// Keep this test first so a fresh test process exercises stream capture before
+// any uncaptured launch initializes kernel dynamic-shared-memory attributes.
+TEST(SubbyteGemmInt8Test, FusedPrepWorksInsideCudaGraphCapture) {
+  const LiteRtNvidiaGemmShape shape = {256, 4096, 256,
+                                       kLiteRtNvidiaGemmGateNone, 32};
+  ASSERT_TRUE(LiteRtNvidiaInt8GemmSupports(&shape));
+  const ParityInputs in = BuildParityInputs(shape, Rows::kChannels, 7001u);
+  std::vector<int32_t> positions(shape.rows, 0);
+  for (int r = 0; r < 193; ++r) positions[r] = 512 + r;
+
+  const size_t workspace_bytes = LiteRtNvidiaInt8GemmWorkspaceBytes(&shape);
+  const size_t output_elems =
+      static_cast<size_t>(shape.rows) * shape.output_size;
+  const size_t output_bytes = output_elems * sizeof(uint16_t);
+  auto activation_device = Upload(in.activation);
+  auto weights_device = Upload(in.weights);
+  auto scales_device = Upload(in.scales);
+  auto norm_device = Upload(in.norm_scale);
+  auto positions_device = Upload(positions);
+  auto output_device = AllocateCuda(output_bytes);
+  auto workspace = AllocateCuda(workspace_bytes);
+  ASSERT_NE(output_device, nullptr);
+  ASSERT_NE(workspace, nullptr);
+
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+            cudaSuccess);
+  ASSERT_EQ(cudaMemset(output_device.get(), 0xff, output_bytes), cudaSuccess);
+  ASSERT_EQ(cudaMemset(workspace.get(), 0xff, workspace_bytes), cudaSuccess);
+
+  std::vector<uint16_t> captured(output_elems);
+  {
+    ScopedFusedPrep scope(1);
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal),
+              cudaSuccess);
+    ASSERT_EQ(
+        LiteRtNvidiaLaunchBf16Int4GemmInt8Normed(
+            &shape, activation_device.get(),
+            static_cast<const int32_t*>(positions_device.get()),
+            static_cast<const float*>(norm_device.get()), 1e-6f, 1.0f,
+            static_cast<const uint8_t*>(weights_device.get()),
+            scales_device.get(), output_device.get(), workspace.get(), stream),
+        cudaSuccess);
+    ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+    cudaGraphExec_t exec = nullptr;
+    ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+    ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(captured.data(), output_device.get(), output_bytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+    ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  }
+
+  std::vector<uint16_t> legacy(output_elems);
+  {
+    ScopedFusedPrep scope(0);
+    ASSERT_EQ(cudaMemset(output_device.get(), 0xff, output_bytes), cudaSuccess);
+    ASSERT_EQ(cudaMemset(workspace.get(), 0xff, workspace_bytes), cudaSuccess);
+    ASSERT_EQ(
+        LiteRtNvidiaLaunchBf16Int4GemmInt8Normed(
+            &shape, activation_device.get(),
+            static_cast<const int32_t*>(positions_device.get()),
+            static_cast<const float*>(norm_device.get()), 1e-6f, 1.0f,
+            static_cast<const uint8_t*>(weights_device.get()),
+            scales_device.get(), output_device.get(), workspace.get(), stream),
+        cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(legacy.data(), output_device.get(), output_bytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+  }
+  ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+  EXPECT_EQ(std::memcmp(captured.data(), legacy.data(), output_bytes), 0)
+      << "differing elements="
+      << Differences(captured, legacy, shape.rows, shape.output_size);
+}
+
 TEST(SubbyteGemmInt8Test, Supports) {
   const auto supports = [](LiteRtNvidiaGemmShape shape) {
     return LiteRtNvidiaInt8GemmSupports(&shape);
@@ -441,6 +636,174 @@ TEST(SubbyteGemmInt8Test, PaddingRowsDoNotChooseOutliers) {
           0u);
     }
   }
+}
+
+TEST(SubbyteGemmInt8Test, FusedPrepBitExactParity) {
+  const Case cases[] = {
+      {{128, 128, 128, kLiteRtNvidiaGemmGateNone, 0}, Rows::kUniform, false},
+      {{128, 128, 128, kLiteRtNvidiaGemmGateSilu, 32}, Rows::kChannels, true},
+      {{256, 2048, 384, kLiteRtNvidiaGemmGateNone, 0}, Rows::kUniform, false},
+      {{256, 2048, 384, kLiteRtNvidiaGemmGateGeluTanh, 32},
+       Rows::kChannels,
+       true},
+      {{256, 2048, 256, kLiteRtNvidiaGemmGateGeluErf, 0}, Rows::kSparse, true},
+      {{256, 2048, 256, kLiteRtNvidiaGemmGateNone, 32}, Rows::kHuge, true},
+      {{1024, 2048, 256, kLiteRtNvidiaGemmGateNone, 32}, Rows::kChannels, true},
+      {{1024, 4096, 256, kLiteRtNvidiaGemmGateSilu, 32}, Rows::kUniform, false},
+      {{128, 17408, 256, kLiteRtNvidiaGemmGateNone, 32},
+       Rows::kChannels,
+       false},
+      {{128, 24576, 128, kLiteRtNvidiaGemmGateNone, 32}, Rows::kChannels, true},
+  };
+  uint32_t seed = 9101u;
+  for (const Case& c : cases) {
+    const ParityInputs in = BuildParityInputs(c.shape, c.rows, seed++);
+    VerifyBitExactParity(c.shape, in, /*positions=*/{}, c.norm);
+  }
+
+  // Padded chunk with loud padding rows past valid positions.
+  {
+    const LiteRtNvidiaGemmShape shape = {256, 2048, 256,
+                                         kLiteRtNvidiaGemmGateNone, 32};
+    ParityInputs in = BuildParityInputs(shape, Rows::kChannels, 9301u);
+    const int chunk = 177;
+    for (int r = chunk; r < shape.rows; ++r) {
+      for (int k = 0; k < shape.input_size; ++k) {
+        if (k % 32 == 3) {
+          in.activation[static_cast<size_t>(r) * shape.input_size + k] =
+              FloatToBf16Bits(800.0f);
+        }
+      }
+    }
+    std::vector<int32_t> positions(shape.rows, 0);
+    for (int r = 0; r < chunk; ++r) positions[r] = 2048 + r;
+    VerifyBitExactParity(shape, in, positions, /*norm=*/false);
+    VerifyBitExactParity(shape, in, positions, /*norm=*/true);
+  }
+
+  // Adversarial tie-breaking: all-equal activations (must pick dims 0..31),
+  // all-zero activations, and exact cutoff ties scattered across 256-dim
+  // chunks.
+  for (int input_size : {4096, 17408}) {
+    for (bool norm : {false, true}) {
+      const LiteRtNvidiaGemmShape shape = {128, input_size, 128,
+                                           kLiteRtNvidiaGemmGateNone, 32};
+      ParityInputs in = BuildParityInputs(shape, Rows::kUniform, 9501u);
+      std::fill(in.activation.begin(), in.activation.end(),
+                FloatToBf16Bits(2.5f));
+      std::fill(in.norm_scale.begin(), in.norm_scale.end(), 1.0f);
+      VerifyBitExactParity(shape, in, /*positions=*/{}, norm);
+    }
+  }
+  {
+    const LiteRtNvidiaGemmShape shape = {256, 4096, 128,
+                                         kLiteRtNvidiaGemmGateNone, 0};
+    ParityInputs in = BuildParityInputs(shape, Rows::kUniform, 9601u);
+    std::fill(in.activation.begin(), in.activation.end(),
+              FloatToBf16Bits(0.0f));
+    VerifyBitExactParity(shape, in, /*positions=*/{}, /*norm=*/false);
+
+    // 10 strictly larger dims + 80 exact ties at the cutoff across chunks.
+    std::fill(in.activation.begin(), in.activation.end(),
+              FloatToBf16Bits(0.25f));
+    const int gt_dims[] = {13,   255,  256,  511,  1024,
+                           1537, 2047, 2048, 3333, 4095};
+    for (int k : gt_dims) {
+      in.activation[static_cast<size_t>(17) * shape.input_size + k] =
+          FloatToBf16Bits(9.0f);
+    }
+    for (int k = 0; k < shape.input_size; k += 51) {
+      in.activation[static_cast<size_t>(140) * shape.input_size + k] =
+          FloatToBf16Bits(4.0f);
+    }
+    VerifyBitExactParity(shape, in, /*positions=*/{}, /*norm=*/false);
+  }
+}
+
+TEST(SubbyteGemmInt8Test, FusedPrepGraphTiming) {
+  struct TimingCase {
+    LiteRtNvidiaGemmShape shape;
+    bool norm;
+  };
+  const TimingCase cases[] = {
+      {{1024, 2048, 12352, kLiteRtNvidiaGemmGateNone, 32}, false},
+      {{1024, 4096, 2048, kLiteRtNvidiaGemmGateNone, 32}, false},
+      {{1024, 2048, 2048, kLiteRtNvidiaGemmGateNone, 32}, true},
+  };
+  cudaStream_t stream = nullptr;
+  cudaEvent_t start = nullptr;
+  cudaEvent_t stop = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  ASSERT_EQ(cudaEventCreate(&start), cudaSuccess);
+  ASSERT_EQ(cudaEventCreate(&stop), cudaSuccess);
+  for (const TimingCase& tc : cases) {
+    const auto& shape = tc.shape;
+    ASSERT_TRUE(LiteRtNvidiaInt8GemmSupports(&shape));
+    const ParityInputs in = BuildParityInputs(shape, Rows::kChannels, 8101u);
+    const size_t workspace_bytes = LiteRtNvidiaInt8GemmWorkspaceBytes(&shape);
+    const size_t output_elems =
+        static_cast<size_t>(shape.rows) * shape.output_size;
+    const size_t output_bytes = output_elems * sizeof(uint16_t);
+    auto activation_device = Upload(in.activation);
+    auto weights_device = Upload(in.weights);
+    auto scales_device = Upload(in.scales);
+    auto norm_device = Upload(in.norm_scale);
+    auto output_device = AllocateCuda(output_bytes);
+    auto workspace = AllocateCuda(workspace_bytes);
+    ASSERT_NE(output_device, nullptr);
+    ASSERT_NE(workspace, nullptr);
+
+    auto measure = [&](int32_t fused_flag, std::vector<uint16_t>& out_host) {
+      ScopedFusedPrep scope(fused_flag);
+      cudaGraph_t graph = nullptr;
+      EXPECT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal),
+                cudaSuccess);
+      EXPECT_EQ(
+          LiteRtNvidiaLaunchBf16Int4GemmInt8Normed(
+              &shape, activation_device.get(), /*positions=*/nullptr,
+              tc.norm ? static_cast<const float*>(norm_device.get()) : nullptr,
+              1e-6f, 1.0f, static_cast<const uint8_t*>(weights_device.get()),
+              scales_device.get(), output_device.get(), workspace.get(),
+              stream),
+          cudaSuccess);
+      EXPECT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+      cudaGraphExec_t exec = nullptr;
+      EXPECT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+      for (int i = 0; i < 5; ++i) {
+        EXPECT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+      }
+      EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      constexpr int kIters = 100;
+      EXPECT_EQ(cudaEventRecord(start, stream), cudaSuccess);
+      for (int i = 0; i < kIters; ++i) {
+        EXPECT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+      }
+      EXPECT_EQ(cudaEventRecord(stop, stream), cudaSuccess);
+      EXPECT_EQ(cudaEventSynchronize(stop), cudaSuccess);
+      float ms = 0.0f;
+      EXPECT_EQ(cudaEventElapsedTime(&ms, start, stop), cudaSuccess);
+      out_host.resize(output_elems);
+      EXPECT_EQ(cudaMemcpy(out_host.data(), output_device.get(), output_bytes,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+      EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+      return ms * 1000.0f / kIters;
+    };
+    std::vector<uint16_t> fused_out;
+    std::vector<uint16_t> legacy_out;
+    const float fused_us = measure(/*fused_flag=*/1, fused_out);
+    const float legacy_us = measure(/*fused_flag=*/0, legacy_out);
+    EXPECT_EQ(std::memcmp(fused_out.data(), legacy_out.data(), output_bytes),
+              0);
+    std::printf(
+        "Int8Gemm %dx%d->%d norm=%d: fused=%.2f us legacy=%.2f us (%.2fx)\n",
+        shape.rows, shape.input_size, shape.output_size, tc.norm ? 1 : 0,
+        fused_us, legacy_us, legacy_us / fused_us);
+  }
+  ASSERT_EQ(cudaEventDestroy(start), cudaSuccess);
+  ASSERT_EQ(cudaEventDestroy(stop), cudaSuccess);
+  ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
 
 }  // namespace
