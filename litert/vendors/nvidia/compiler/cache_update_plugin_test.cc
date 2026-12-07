@@ -397,12 +397,13 @@ TEST_F(CacheUpdatePluginTest, RoundTripsFieldsAndRejectsInvalidSerialization) {
             copy->getCapabilityInterface(
                 nvinfer1::PluginCapabilityType::kRUNTIME));
         const auto* fields = copied_runtime->getFieldsToSerialize();
-        ASSERT_EQ(fields->nbFields, 3);
+        ASSERT_EQ(fields->nbFields, 4);
         EXPECT_EQ(*static_cast<const int32_t*>(fields->fields[0].data), ring);
         EXPECT_EQ(*static_cast<const int32_t*>(fields->fields[1].data),
                   transposed);
         EXPECT_EQ(*static_cast<const int32_t*>(fields->fields[2].data),
                   forward);
+        EXPECT_EQ(*static_cast<const int32_t*>(fields->fields[3].data), 0);
         auto* build = static_cast<nvinfer1::IPluginV3OneBuild*>(
             copy->getCapabilityInterface(
                 nvinfer1::PluginCapabilityType::kBUILD));
@@ -410,15 +411,65 @@ TEST_F(CacheUpdatePluginTest, RoundTripsFieldsAndRejectsInvalidSerialization) {
       }
     }
   }
+  for (bool transposed : {false, true}) {
+    std::unique_ptr<nvinfer1::IPluginV3> source(CreateCacheUpdatePlugin(
+        /*ring_buffer=*/true, transposed, /*forward_read=*/false,
+        /*in_place=*/true));
+    ASSERT_NE(source, nullptr);
+    auto* runtime = static_cast<nvinfer1::IPluginV3OneRuntime*>(
+        source->getCapabilityInterface(
+            nvinfer1::PluginCapabilityType::kRUNTIME));
+    std::unique_ptr<nvinfer1::IPluginV3> copy(
+        creator->createPlugin("copy_in_place", runtime->getFieldsToSerialize(),
+                              nvinfer1::TensorRTPhase::kRUNTIME));
+    ASSERT_NE(copy, nullptr);
+    auto* copied_runtime = static_cast<nvinfer1::IPluginV3OneRuntime*>(
+        copy->getCapabilityInterface(nvinfer1::PluginCapabilityType::kRUNTIME));
+    const auto* fields = copied_runtime->getFieldsToSerialize();
+    ASSERT_EQ(fields->nbFields, 4);
+    EXPECT_EQ(*static_cast<const int32_t*>(fields->fields[0].data), 1);
+    EXPECT_EQ(*static_cast<const int32_t*>(fields->fields[1].data),
+              transposed ? 1 : 0);
+    EXPECT_EQ(*static_cast<const int32_t*>(fields->fields[2].data), 0);
+    EXPECT_EQ(*static_cast<const int32_t*>(fields->fields[3].data), 1);
+    auto* build = static_cast<nvinfer1::IPluginV3OneBuild*>(
+        copy->getCapabilityInterface(nvinfer1::PluginCapabilityType::kBUILD));
+    EXPECT_EQ(build->getNbOutputs(), 2);
+  }
+  EXPECT_EQ(CreateCacheUpdatePlugin(/*ring_buffer=*/false, true, false,
+                                    /*in_place=*/true),
+            nullptr);
+  EXPECT_EQ(CreateCacheUpdatePlugin(/*ring_buffer=*/true, true,
+                                    /*forward_read=*/true, /*in_place=*/true),
+            nullptr);
   EXPECT_EQ(
       creator->createPlugin("bad", nullptr, nvinfer1::TensorRTPhase::kRUNTIME),
       nullptr);
+  int32_t one = 1;
+  int32_t zero = 0;
+  std::array<nvinfer1::PluginField, 3> legacy_fields = {
+      {{"ring_buffer", &one, nvinfer1::PluginFieldType::kINT32, 1},
+       {"transposed_value_cache", &one, nvinfer1::PluginFieldType::kINT32, 1},
+       {"forward_read", &zero, nvinfer1::PluginFieldType::kINT32, 1}}};
+  nvinfer1::PluginFieldCollection legacy_collection{3, legacy_fields.data()};
+  std::unique_ptr<nvinfer1::IPluginV3> legacy_plugin(creator->createPlugin(
+      "legacy", &legacy_collection, nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_NE(legacy_plugin, nullptr);
+  auto* legacy_runtime = static_cast<nvinfer1::IPluginV3OneRuntime*>(
+      legacy_plugin->getCapabilityInterface(
+          nvinfer1::PluginCapabilityType::kRUNTIME));
+  ASSERT_EQ(legacy_runtime->getFieldsToSerialize()->nbFields, 4);
+  EXPECT_EQ(*static_cast<const int32_t*>(
+                legacy_runtime->getFieldsToSerialize()->fields[3].data),
+            0);
+
   int32_t invalid = 2;
-  std::array<nvinfer1::PluginField, 3> fields = {
+  std::array<nvinfer1::PluginField, 4> fields = {
       {{"ring_buffer", &invalid, nvinfer1::PluginFieldType::kINT32, 1},
        {"transposed_value_cache", &invalid, nvinfer1::PluginFieldType::kINT32,
         1},
-       {"forward_read", &invalid, nvinfer1::PluginFieldType::kINT32, 1}}};
+       {"forward_read", &invalid, nvinfer1::PluginFieldType::kINT32, 1},
+       {"in_place", &zero, nvinfer1::PluginFieldType::kINT32, 1}}};
   nvinfer1::PluginFieldCollection collection{3, fields.data()};
   EXPECT_EQ(creator->createPlugin("bad", &collection,
                                   nvinfer1::TensorRTPhase::kRUNTIME),
@@ -433,6 +484,87 @@ TEST_F(CacheUpdatePluginTest, RoundTripsFieldsAndRejectsInvalidSerialization) {
   EXPECT_EQ(creator->createPlugin("missing_forward", &collection,
                                   nvinfer1::TensorRTPhase::kRUNTIME),
             nullptr);
+  collection.nbFields = 4;
+  fields[3].data = &invalid;
+  EXPECT_EQ(creator->createPlugin("bad_in_place", &collection,
+                                  nvinfer1::TensorRTPhase::kRUNTIME),
+            nullptr);
+  fields[0].data = &valid;
+  fields[3].data = &one;
+  EXPECT_EQ(creator->createPlugin("in_place_requires_ring", &collection,
+                                  nvinfer1::TensorRTPhase::kRUNTIME),
+            nullptr);
+  fields[0].data = &one;
+  fields[2].data = &one;
+  EXPECT_EQ(creator->createPlugin("in_place_forbids_forward", &collection,
+                                  nvinfer1::TensorRTPhase::kRUNTIME),
+            nullptr);
+  fields[2].data = &zero;
+  fields[0] = fields[3];
+  EXPECT_EQ(creator->createPlugin("duplicate_in_place", &collection,
+                                  nvinfer1::TensorRTPhase::kRUNTIME),
+            nullptr);
+}
+
+TEST_F(CacheUpdatePluginTest, InPlaceModeValidatesInputsAndRejectsCrossAlias) {
+  for (bool transposed : {false, true}) {
+    plugin_.reset(CreateCacheUpdatePlugin(/*ring_buffer=*/true, transposed,
+                                          /*forward_read=*/false,
+                                          /*in_place=*/true));
+    ASSERT_NE(plugin_, nullptr);
+    runtime_ = static_cast<nvinfer1::IPluginV3OneRuntime*>(
+        plugin_->getCapabilityInterface(
+            nvinfer1::PluginCapabilityType::kRUNTIME));
+    inputs_[1].dims =
+        transposed ? inputs_[0].dims : nvinfer1::Dims4{1, 2048, 1152, 1};
+    outputs_ = {inputs_[0], inputs_[1]};
+    ASSERT_EQ(ShapeStatus(), 0);
+    inputs_.push_back(inputs_[0]);
+    EXPECT_NE(ShapeStatus(), 0);
+    inputs_.pop_back();
+    ASSERT_EQ(ShapeStatus(), 0);
+
+    std::unique_ptr<nvinfer1::IPluginV3> cloned(plugin_->clone());
+    ASSERT_NE(cloned, nullptr);
+    auto* cloned_runtime = static_cast<nvinfer1::IPluginV3OneRuntime*>(
+        cloned->getCapabilityInterface(
+            nvinfer1::PluginCapabilityType::kRUNTIME));
+
+    std::array<uint16_t, 7> sentinels{};
+    std::array<const void*, 5> inputs;
+    for (size_t i = 0; i < inputs.size(); ++i) inputs[i] = &sentinels[i];
+    std::array<void*, 2> outputs = {&sentinels[5], &sentinels[6]};
+    for (auto* runtime : {runtime_, cloned_runtime}) {
+      outputs = {&sentinels[1], &sentinels[6]};
+      EXPECT_NE(runtime->enqueue(inputs_.data(), outputs_.data(), inputs.data(),
+                                 outputs.data(), nullptr, nullptr),
+                0);
+      outputs = {&sentinels[5], &sentinels[0]};
+      EXPECT_NE(runtime->enqueue(inputs_.data(), outputs_.data(), inputs.data(),
+                                 outputs.data(), nullptr, nullptr),
+                0);
+      outputs = {&sentinels[0], &sentinels[0]};
+      EXPECT_NE(runtime->enqueue(inputs_.data(), outputs_.data(), inputs.data(),
+                                 outputs.data(), nullptr, nullptr),
+                0);
+      for (int j = 2; j < 5; ++j) {
+        outputs = {&sentinels[j], &sentinels[6]};
+        EXPECT_NE(
+            runtime->enqueue(inputs_.data(), outputs_.data(), inputs.data(),
+                             outputs.data(), nullptr, nullptr),
+            0);
+        outputs = {&sentinels[5], &sentinels[j]};
+        EXPECT_NE(
+            runtime->enqueue(inputs_.data(), outputs_.data(), inputs.data(),
+                             outputs.data(), nullptr, nullptr),
+            0);
+      }
+      outputs = {nullptr, &sentinels[1]};
+      EXPECT_NE(runtime->enqueue(inputs_.data(), outputs_.data(), inputs.data(),
+                                 outputs.data(), nullptr, nullptr),
+                0);
+    }
+  }
 }
 
 }  // namespace

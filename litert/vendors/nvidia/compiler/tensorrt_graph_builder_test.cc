@@ -7191,6 +7191,413 @@ TEST(TensorRtGraphBuilderTest, MoeLogitsRoutedMatchesTensorRtTopKTieOrder) {
 }
 
 TEST(TensorRtGraphBuilderTest,
+     LocalKvFastWriteFusesFp16KvAndInPlaceRingUpdate) {
+  struct ScopedEnv {
+    explicit ScopedEnv(const char* name, const char* value) : name_(name) {
+      if (const char* prev = std::getenv(name_)) {
+        had_prev_ = true;
+        prev_ = prev;
+      }
+      if (value == nullptr) {
+        unsetenv(name_);
+      } else {
+        setenv(name_, value, 1);
+      }
+    }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+    ~ScopedEnv() {
+      if (had_prev_) {
+        setenv(name_, prev_.c_str(), 1);
+      } else {
+        unsetenv(name_);
+      }
+    }
+    const char* name_;
+    bool had_prev_ = false;
+    std::string prev_;
+  };
+
+  struct RunOutput {
+    std::string k_out_name;
+    std::string v_out_name;
+    std::string aliased_k;
+    std::string aliased_v;
+    std::string layers;
+    std::vector<std::vector<uint16_t>> k_steps;
+    std::vector<std::vector<uint16_t>> v_steps;
+    std::vector<std::vector<uint16_t>> ctx_steps;
+    std::vector<std::vector<float>> tap_steps;
+  };
+
+  constexpr int kHeads = 16;
+  constexpr int kKvHeads = 8;
+  constexpr int kDepth = 256;
+  constexpr int kSeq = 1024;
+  constexpr int kWidth = (kHeads + 2 * kKvHeads) * kDepth;
+
+  const auto run_case = [&](int tokens, bool dual_consumer,
+                            bool fast_write) -> RunOutput {
+    RunOutput out;
+    ScopedEnv fp16_env("LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS", "1");
+    ScopedEnv fast_write_env("LITERT_NVIDIA_TENSORRT_LOCAL_KV_FAST_WRITE",
+                             fast_write ? nullptr : "0");
+
+    LiteRtModelT model;
+    auto& graph = model.EmplaceSubgraph();
+    const auto make_tensor = [&](const char* name, LiteRtElementType type,
+                                 std::vector<int32_t> dims) -> LiteRtTensorT& {
+      auto& tensor = graph.EmplaceTensor();
+      tensor.SetType(MakeRankedTensorType(type, std::move(dims)));
+      tensor.SetName(name);
+      return tensor;
+    };
+    const auto add_input = [&](const char* name, LiteRtElementType type,
+                               std::vector<int32_t> dims) -> LiteRtTensorT& {
+      auto& tensor = make_tensor(name, type, std::move(dims));
+      graph.Inputs().push_back(&tensor);
+      return tensor;
+    };
+    const auto add_output = [&](const char* name, LiteRtElementType type,
+                                std::vector<int32_t> dims) -> LiteRtTensorT& {
+      auto& tensor = make_tensor(name, type, std::move(dims));
+      graph.Outputs().push_back(&tensor);
+      return tensor;
+    };
+    const auto add_composite =
+        [&](const char* name, flexbuffers::Builder* attributes) -> LiteRtOpT& {
+      auto& op = graph.EmplaceOp();
+      op.SetOpCode(kLiteRtOpCodeShloComposite);
+      tflite::StableHLOCompositeOptionsT comp;
+      comp.name = name;
+      if (attributes != nullptr) {
+        comp.composite_attributes = attributes->GetBuffer();
+      }
+      tflite::BuiltinOptions2Union options;
+      options.Set(std::move(comp));
+      litert::internal::SetTflOptions2(op, std::move(options));
+      return op;
+    };
+
+    auto& x = add_input("x", kLiteRtElementTypeBFloat16, {1, tokens, kWidth});
+    auto& position = add_input("position", kLiteRtElementTypeInt32, {tokens});
+    std::vector<float> q_scale_vals(kDepth), k_scale_vals(kDepth);
+    for (int d = 0; d < kDepth; ++d) {
+      q_scale_vals[d] = 0.9f + 0.01f * static_cast<float>(d % 13);
+      k_scale_vals[d] = (dual_consumer && (d == 0 || d == kDepth / 2))
+                            ? 0.0f
+                            : 1.1f + 0.02f * static_cast<float>(d % 11);
+    }
+    auto& q_scale = make_tensor("q_scale", kLiteRtElementTypeFloat32, {kDepth});
+    SetWeightsFromUnownedBuffer(
+        q_scale.Weights(),
+        litert::BufferRef<uint8_t>(
+            reinterpret_cast<const uint8_t*>(q_scale_vals.data()),
+            q_scale_vals.size() * sizeof(float)));
+    auto& k_scale = make_tensor("k_scale", kLiteRtElementTypeFloat32, {kDepth});
+    SetWeightsFromUnownedBuffer(
+        k_scale.Weights(),
+        litert::BufferRef<uint8_t>(
+            reinterpret_cast<const uint8_t*>(k_scale_vals.data()),
+            k_scale_vals.size() * sizeof(float)));
+
+    const int k_cache_input_idx = static_cast<int>(graph.Inputs().size());
+    auto& k_cache = add_input("k_cache", kLiteRtElementTypeFloat16,
+                              {1, kKvHeads, kSeq, kDepth});
+    const int v_cache_input_idx = static_cast<int>(graph.Inputs().size());
+    auto& v_cache = add_input("v_cache", kLiteRtElementTypeFloat16,
+                              {1, kKvHeads, kDepth, kSeq});
+    auto& k_start = add_input("k_start", kLiteRtElementTypeInt32, {4});
+    auto& v_start = add_input("v_start", kLiteRtElementTypeInt32, {4});
+    auto& mask =
+        add_input("mask", kLiteRtElementTypeBool, {1, 1, tokens, kSeq});
+    auto& params = add_input("params", kLiteRtElementTypeInt32, {1, 1, 1, 7});
+
+    auto& q = make_tensor("q", kLiteRtElementTypeBFloat16,
+                          {1, kHeads, tokens, kDepth});
+    auto& k = make_tensor("k", kLiteRtElementTypeBFloat16,
+                          {1, kKvHeads, tokens, kDepth});
+    auto& v = make_tensor("v", kLiteRtElementTypeBFloat16,
+                          {1, kKvHeads, tokens, kDepth});
+    flexbuffers::Builder rope_attr;
+    const auto rope_map = rope_attr.StartMap();
+    rope_attr.Int("num_heads", kHeads);
+    rope_attr.Int("num_kv_heads", kKvHeads);
+    rope_attr.Int("head_dim", kDepth);
+    rope_attr.Bool("has_v_norm", !dual_consumer);
+    rope_attr.Float("epsilon", 1e-6f);
+    rope_attr.Float("min_timescale", 1.0f);
+    rope_attr.Float("max_timescale", 10000.0f);
+    rope_attr.Float("proportion", 1.0f);
+    rope_attr.EndMap(rope_map);
+    rope_attr.Finish();
+    auto& rope = add_composite("odml.qkv_norm_rope", &rope_attr);
+    for (LiteRtTensorT* t : {&x, &position, &q_scale, &k_scale}) {
+      litert::internal::AttachInput(t, rope);
+    }
+    for (LiteRtTensorT* t : {&q, &k, &v}) {
+      litert::internal::AttachOutput(t, rope);
+    }
+
+    auto& k_out = add_output("k_out", kLiteRtElementTypeFloat16,
+                             {1, kKvHeads, kSeq, kDepth});
+    auto& v_out = add_output("v_out", kLiteRtElementTypeFloat16,
+                             {1, kKvHeads, kDepth, kSeq});
+    auto& context_out = add_output("context", kLiteRtElementTypeFloat16,
+                                   {1, kHeads, tokens, kDepth});
+
+    flexbuffers::Builder cache_attr;
+    const auto cache_map = cache_attr.StartMap();
+    cache_attr.Bool("is_ring_buffer", true);
+    cache_attr.Int("cache_size", kSeq);
+    cache_attr.Int("head_size", kDepth);
+    cache_attr.EndMap(cache_map);
+    cache_attr.Finish();
+    auto& update = add_composite("odml.cache_update", &cache_attr);
+    for (LiteRtTensorT* t :
+         {&k, &v, &params, &k_cache, &v_cache, &k_start, &v_start}) {
+      litert::internal::AttachInput(t, update);
+    }
+    litert::internal::AttachOutput(&k_out, update);
+    litert::internal::AttachOutput(&v_out, update);
+
+    auto& sdpa = add_composite("odml.sdpa_transposed", nullptr);
+    for (LiteRtTensorT* t : {&q, &k_out, &v_out, &mask, &params}) {
+      litert::internal::AttachInput(t, sdpa);
+    }
+    litert::internal::AttachOutput(&context_out, sdpa);
+
+    LiteRtTensorT* tap_out = nullptr;
+    if (dual_consumer) {
+      tap_out = &add_output("kv_tap", kLiteRtElementTypeFloat32,
+                            {1, kKvHeads, tokens, kDepth});
+      auto& add = graph.EmplaceOp();
+      add.SetOpCode(kLiteRtOpCodeTflAdd);
+      tflite::BuiltinOptionsUnion add_opts;
+      add_opts.Set(tflite::AddOptionsT{});
+      litert::internal::SetTflOptions(add, std::move(add_opts));
+      litert::internal::AttachInput(&k, add);
+      litert::internal::AttachInput(&v, add);
+      litert::internal::AttachOutput(tap_out, add);
+    }
+
+    auto built = litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(), &graph));
+    EXPECT_TRUE(built.HasValue()) << built.Error().Message();
+    if (!built.HasValue()) return out;
+
+    litert::nvidia::TensorRtLogger logger;
+    std::unique_ptr<nvinfer1::IRuntime> rt(
+        nvinfer1::createInferRuntime(logger));
+    EXPECT_NE(rt, nullptr);
+    std::unique_ptr<nvinfer1::ICudaEngine> engine(
+        rt->deserializeCudaEngine(built->engine.data(), built->engine.size()));
+    EXPECT_NE(engine, nullptr);
+    if (!engine) return out;
+
+    std::unique_ptr<nvinfer1::IEngineInspector> inspector(
+        engine->createEngineInspector());
+    EXPECT_NE(inspector, nullptr);
+    out.layers = inspector->getEngineInformation(
+        nvinfer1::LayerInformationFormat::kJSON);
+    out.k_out_name = built->output_names[0];
+    out.v_out_name = built->output_names[1];
+    if (const char* a = engine->getAliasedInputTensor(out.k_out_name.c_str())) {
+      out.aliased_k = a;
+    }
+    if (const char* a = engine->getAliasedInputTensor(out.v_out_name.c_str())) {
+      out.aliased_v = a;
+    }
+    if (tokens > 1 && fast_write) {
+      EXPECT_EQ(litert::nvidia::InPlaceStateInput(out.k_out_name),
+                k_cache_input_idx);
+      EXPECT_EQ(litert::nvidia::InPlaceStateInput(out.v_out_name),
+                v_cache_input_idx);
+      EXPECT_TRUE(litert::nvidia::IsTransposedValueCacheTensor(out.v_out_name));
+    }
+
+    std::unique_ptr<nvinfer1::IExecutionContext> ctx(
+        engine->createExecutionContext());
+    EXPECT_NE(ctx, nullptr);
+
+    const size_t x_count = static_cast<size_t>(tokens) * kWidth;
+    const size_t cache_count = static_cast<size_t>(kKvHeads) * kSeq * kDepth;
+    const size_t ctx_count = static_cast<size_t>(kHeads) * tokens * kDepth;
+    const size_t tap_count = static_cast<size_t>(kKvHeads) * tokens * kDepth;
+
+    std::vector<uint16_t> x_host(x_count);
+    for (size_t i = 0; i < x_count; ++i) {
+      x_host[i] =
+          FloatToBf16(static_cast<float>((i * 29 + 7) % 199) / 47.0f - 2.1f);
+    }
+    if (dual_consumer) {
+      // Encode BF16 0x3280 (~1.49e-8f) into V row 0 col 0: representable in
+      // BF16, rounds to 0.0f in FP16. Combined with k_scale[0] = 0.0f,
+      // kv_tap[0] stays nonzero iff QkvNormRope emitted BF16 instead of FP16.
+      const size_t v_base = static_cast<size_t>(kHeads + kKvHeads) * kDepth;
+      x_host[v_base] = 0x3280u;
+    }
+    std::vector<uint16_t> k_cache_init(cache_count), v_cache_init(cache_count);
+    for (size_t i = 0; i < cache_count; ++i) {
+      k_cache_init[i] = Fp16Bits(static_cast<float>((i % 97) - 48) * 0.02f);
+      v_cache_init[i] =
+          Fp16Bits(static_cast<float>(((i * 5) % 89) - 44) * 0.02f);
+    }
+
+    void *d_x = nullptr, *d_pos = nullptr, *d_kc = nullptr, *d_vc = nullptr;
+    void *d_ks = nullptr, *d_vs = nullptr, *d_mask = nullptr, *d_p = nullptr;
+    void *d_ctx = nullptr, *d_tap = nullptr;
+    EXPECT_EQ(cudaMalloc(&d_x, x_count * 2), cudaSuccess);
+    EXPECT_EQ(cudaMalloc(&d_pos, tokens * sizeof(int32_t)), cudaSuccess);
+    EXPECT_EQ(cudaMalloc(&d_kc, cache_count * 2), cudaSuccess);
+    EXPECT_EQ(cudaMalloc(&d_vc, cache_count * 2), cudaSuccess);
+    EXPECT_EQ(cudaMalloc(&d_ks, 4 * sizeof(int32_t)), cudaSuccess);
+    EXPECT_EQ(cudaMalloc(&d_vs, 4 * sizeof(int32_t)), cudaSuccess);
+    EXPECT_EQ(cudaMalloc(&d_mask, static_cast<size_t>(tokens) * kSeq),
+              cudaSuccess);
+    EXPECT_EQ(cudaMalloc(&d_p, 7 * sizeof(int32_t)), cudaSuccess);
+    EXPECT_EQ(cudaMalloc(&d_ctx, ctx_count * 2), cudaSuccess);
+    if (dual_consumer) {
+      EXPECT_EQ(cudaMalloc(&d_tap, tap_count * sizeof(float)), cudaSuccess);
+    }
+
+    EXPECT_EQ(
+        cudaMemcpy(d_x, x_host.data(), x_count * 2, cudaMemcpyHostToDevice),
+        cudaSuccess);
+    EXPECT_EQ(cudaMemcpy(d_kc, k_cache_init.data(), cache_count * 2,
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    EXPECT_EQ(cudaMemcpy(d_vc, v_cache_init.data(), cache_count * 2,
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+
+    EXPECT_TRUE(ctx->setTensorAddress(built->input_names[0].c_str(), d_x));
+    EXPECT_TRUE(ctx->setTensorAddress(built->input_names[1].c_str(), d_pos));
+    EXPECT_TRUE(ctx->setTensorAddress(
+        built->input_names[k_cache_input_idx].c_str(), d_kc));
+    EXPECT_TRUE(ctx->setTensorAddress(
+        built->input_names[v_cache_input_idx].c_str(), d_vc));
+    EXPECT_TRUE(ctx->setTensorAddress(built->input_names[4].c_str(), d_ks));
+    EXPECT_TRUE(ctx->setTensorAddress(built->input_names[5].c_str(), d_vs));
+    EXPECT_TRUE(ctx->setTensorAddress(built->input_names[6].c_str(), d_mask));
+    EXPECT_TRUE(ctx->setTensorAddress(built->input_names[7].c_str(), d_p));
+    EXPECT_TRUE(ctx->setTensorAddress(out.k_out_name.c_str(), d_kc));
+    EXPECT_TRUE(ctx->setTensorAddress(out.v_out_name.c_str(), d_vc));
+    EXPECT_TRUE(ctx->setTensorAddress(built->output_names[2].c_str(), d_ctx));
+    if (dual_consumer) {
+      EXPECT_TRUE(ctx->setTensorAddress(built->output_names[3].c_str(), d_tap));
+    }
+
+    cudaStream_t stream = nullptr;
+    EXPECT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+    const std::vector<std::pair<int32_t, int32_t>> steps =
+        tokens == 1
+            ? std::vector<std::pair<int32_t, int32_t>>{{12, 1}, {400, 1}}
+            : std::vector<std::pair<int32_t, int32_t>>{{12, 5}, {2045, 2}};
+    for (const auto& [pos0, valid] : steps) {
+      std::vector<int32_t> pos_host(tokens);
+      for (int t = 0; t < tokens; ++t) pos_host[t] = pos0 + t;
+      const int slot0 = pos0 % kSeq;
+      const std::array<int32_t, 4> ks_host = {0, 0, slot0, 0};
+      const std::array<int32_t, 4> vs_host = {0, 0, 0, slot0};
+      const std::array<int32_t, 7> p_host = {pos0, kSeq, kSeq, valid, 0, 0, 0};
+      std::vector<uint8_t> mask_host(static_cast<size_t>(tokens) * kSeq, 1);
+      for (int t = 0; t < tokens; ++t) {
+        for (int later = t + 1; later < tokens; ++later) {
+          mask_host[static_cast<size_t>(t) * kSeq + ((pos0 + later) % kSeq)] =
+              0;
+        }
+      }
+      EXPECT_EQ(cudaMemcpy(d_pos, pos_host.data(), tokens * sizeof(int32_t),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      EXPECT_EQ(cudaMemcpy(d_ks, ks_host.data(), 16, cudaMemcpyHostToDevice),
+                cudaSuccess);
+      EXPECT_EQ(cudaMemcpy(d_vs, vs_host.data(), 16, cudaMemcpyHostToDevice),
+                cudaSuccess);
+      EXPECT_EQ(cudaMemcpy(d_p, p_host.data(), 28, cudaMemcpyHostToDevice),
+                cudaSuccess);
+      EXPECT_EQ(cudaMemcpy(d_mask, mask_host.data(), mask_host.size(),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      EXPECT_TRUE(ctx->enqueueV3(stream));
+      EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+      std::vector<uint16_t> k_got(cache_count), v_got(cache_count),
+          ctx_got(ctx_count);
+      EXPECT_EQ(cudaMemcpy(k_got.data(), d_kc, cache_count * 2,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      EXPECT_EQ(cudaMemcpy(v_got.data(), d_vc, cache_count * 2,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      EXPECT_EQ(cudaMemcpy(ctx_got.data(), d_ctx, ctx_count * 2,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      out.k_steps.push_back(std::move(k_got));
+      out.v_steps.push_back(std::move(v_got));
+      out.ctx_steps.push_back(std::move(ctx_got));
+      if (dual_consumer) {
+        std::vector<float> tap_got(tap_count);
+        EXPECT_EQ(cudaMemcpy(tap_got.data(), d_tap, tap_count * sizeof(float),
+                             cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        out.tap_steps.push_back(std::move(tap_got));
+      }
+    }
+
+    EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+    if (d_tap != nullptr) EXPECT_EQ(cudaFree(d_tap), cudaSuccess);
+    for (void* p : {d_ctx, d_p, d_mask, d_vs, d_ks, d_vc, d_kc, d_pos, d_x}) {
+      EXPECT_EQ(cudaFree(p), cudaSuccess);
+    }
+    return out;
+  };
+
+  // 1. Multi-token ring verify: fast write emits FP16 KV and in-place plugin.
+  const RunOutput verify_on = run_case(/*tokens=*/5, /*dual=*/false, true);
+  const RunOutput verify_off = run_case(/*tokens=*/5, /*dual=*/false, false);
+  EXPECT_NE(verify_on.layers.find("cache_update_in_place"), std::string::npos);
+  EXPECT_EQ(verify_off.layers.find("cache_update_in_place"), std::string::npos);
+  EXPECT_TRUE(verify_on.aliased_k.empty());
+  EXPECT_TRUE(verify_on.aliased_v.empty());
+  EXPECT_FALSE(verify_off.aliased_k.empty());
+  EXPECT_FALSE(verify_off.aliased_v.empty());
+  ASSERT_EQ(verify_on.ctx_steps.size(), 2u);
+  for (size_t s = 0; s < verify_on.ctx_steps.size(); ++s) {
+    EXPECT_EQ(verify_on.k_steps[s], verify_off.k_steps[s]);
+    EXPECT_EQ(verify_on.v_steps[s], verify_off.v_steps[s]);
+    EXPECT_EQ(verify_on.ctx_steps[s], verify_off.ctx_steps[s]);
+  }
+
+  // 2. Single-token ring decode: preserves native kLINEAR alias + parity.
+  const RunOutput decode_on = run_case(/*tokens=*/1, /*dual=*/false, true);
+  const RunOutput decode_off = run_case(/*tokens=*/1, /*dual=*/false, false);
+  EXPECT_EQ(decode_on.layers.find("cache_update_in_place"), std::string::npos);
+  EXPECT_FALSE(decode_on.aliased_k.empty());
+  EXPECT_FALSE(decode_on.aliased_v.empty());
+  ASSERT_EQ(decode_on.ctx_steps.size(), 2u);
+  for (size_t s = 0; s < decode_on.ctx_steps.size(); ++s) {
+    EXPECT_EQ(decode_on.k_steps[s], decode_off.k_steps[s]);
+    EXPECT_EQ(decode_on.v_steps[s], decode_off.v_steps[s]);
+    EXPECT_EQ(decode_on.ctx_steps[s], decode_off.ctx_steps[s]);
+  }
+
+  // 3. Dual consumer on K/V forces QkvNormRope back to BF16 KV.
+  const RunOutput dual_on = run_case(/*tokens=*/5, /*dual=*/true, true);
+  const RunOutput dual_off = run_case(/*tokens=*/5, /*dual=*/true, false);
+  EXPECT_NE(dual_on.layers.find("cache_update_in_place"), std::string::npos);
+  ASSERT_EQ(dual_on.tap_steps.size(), 2u);
+  EXPECT_GT(dual_on.tap_steps[0][0], 1e-8f);
+  for (size_t s = 0; s < dual_on.ctx_steps.size(); ++s) {
+    EXPECT_EQ(dual_on.k_steps[s], dual_off.k_steps[s]);
+    EXPECT_EQ(dual_on.v_steps[s], dual_off.v_steps[s]);
+    EXPECT_EQ(dual_on.ctx_steps[s], dual_off.ctx_steps[s]);
+    EXPECT_EQ(dual_on.tap_steps[s], dual_off.tap_steps[s]);
+  }
+}
+
+TEST(TensorRtGraphBuilderTest,
      TransposedInt8ValueCachesRequireExclusiveSparseAttentionReaders) {
   constexpr int kQueryHeads = 8;
   constexpr int kKvHeads = 2;

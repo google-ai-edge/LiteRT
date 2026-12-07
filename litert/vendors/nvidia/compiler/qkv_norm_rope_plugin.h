@@ -27,13 +27,14 @@ namespace litert::nvidia {
 //   inputs  qkv BF16 [1, tokens, (heads + 2 kv_heads) * depth],
 //           positions INT32 (tokens values), q_scale FP32 [depth],
 //           k_scale FP32 [depth]
-//   outputs q BF16 [1, heads, tokens, depth], k and v BF16
-//           [1, kv_heads, tokens, depth]
+//   outputs q BF16 [1, heads, tokens, depth], k and v BF16 (or FP16 when
+//           kv_fp16 is true) [1, kv_heads, tokens, depth]
 nvinfer1::IPluginV3* CreateQkvNormRopePlugin(int32_t heads, int32_t kv_heads,
                                              int32_t depth, int32_t rotary,
                                              bool has_v_norm, float epsilon,
                                              float min_timescale,
-                                             float max_timescale) noexcept;
+                                             float max_timescale,
+                                             bool kv_fp16 = false) noexcept;
 
 // Referenced by the dispatch library so the creator's registration object is
 // retained when linking the shared library used for engine deserialization.

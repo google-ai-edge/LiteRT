@@ -40,6 +40,18 @@ cudaError_t LaunchCacheUpdatePatch(
     cudaStream_t stream, const void* forward_input = nullptr,
     void* forward_output = nullptr, size_t forward_bytes = 0);
 
+// Updates valid_rows ring slots in place (or copies cache_{k,v} to out_{k,v}
+// asynchronously when distinct and non-overlapping before updating those
+// slots). Leaves untouched ring rows unvisited when out == cache. Supports both
+// transposed [1, H, S, D] and flattened [1, H*D, S, 1] value caches.
+cudaError_t LaunchCacheUpdateInPlace(const void* cache_k, const void* cache_v,
+                                     const void* update_k, const void* update_v,
+                                     const int32_t* params, int32_t heads,
+                                     int32_t cache_rows, int32_t update_rows,
+                                     int32_t depth, bool transposed_value_cache,
+                                     void* out_k, void* out_v,
+                                     cudaStream_t stream);
+
 }  // namespace litert::nvidia
 
 #endif  // LITERT_VENDORS_NVIDIA_COMPILER_CACHE_UPDATE_KERNEL_H_

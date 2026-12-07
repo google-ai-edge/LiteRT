@@ -23,6 +23,7 @@
 
 #include <gtest/gtest.h>
 #include "cuda_runtime_api.h"
+#include "litert/vendors/nvidia/compiler/cache_update_kernel.h"
 #include "litert/vendors/nvidia/compiler/cache_update_plugin.h"
 #include "litert/vendors/nvidia/compiler/tensorrt_rtx_plugin_compat.h"
 #include "NvInfer.h"
@@ -348,6 +349,293 @@ TEST(CacheUpdatePluginGpuTest,
     CheckSerializedNativeWriter(/*ring=*/false, transposed,
                                 /*capacity=*/1152, /*rows=*/1024);
   }
+}
+
+void CheckInPlaceRingVsHostAndPatch(int heads, int depth, int capacity,
+                                    int rows, bool transposed, int alias_mode,
+                                    size_t byte_shift, bool serialized_engine) {
+  SCOPED_TRACE(::testing::Message()
+               << "heads=" << heads << " depth=" << depth << " capacity="
+               << capacity << " rows=" << rows << " transposed=" << transposed
+               << " alias_mode=" << alias_mode << " byte_shift=" << byte_shift
+               << " engine=" << serialized_engine);
+  const size_t cache_count = static_cast<size_t>(heads) * capacity * depth;
+  const size_t update_count = static_cast<size_t>(heads) * rows * depth;
+  const size_t cache_bytes = cache_count * sizeof(uint16_t);
+  const size_t update_bytes = update_count * sizeof(uint16_t);
+
+  DeviceAllocation d_in_k_alloc, d_in_v_alloc, d_out_k_alloc, d_out_v_alloc,
+      d_upd_k, d_upd_v, d_params, d_patch_k, d_patch_v;
+  ASSERT_EQ(d_in_k_alloc.Allocate(cache_bytes + byte_shift), cudaSuccess);
+  ASSERT_EQ(d_in_v_alloc.Allocate(cache_bytes + byte_shift), cudaSuccess);
+  ASSERT_EQ(d_upd_k.Allocate(update_bytes + byte_shift), cudaSuccess);
+  ASSERT_EQ(d_upd_v.Allocate(update_bytes + byte_shift), cudaSuccess);
+  ASSERT_EQ(d_params.Allocate(7 * sizeof(int32_t)), cudaSuccess);
+  ASSERT_EQ(d_patch_k.Allocate(cache_bytes), cudaSuccess);
+  ASSERT_EQ(d_patch_v.Allocate(cache_bytes), cudaSuccess);
+
+  void* d_in_k = static_cast<uint8_t*>(d_in_k_alloc.get()) + byte_shift;
+  void* d_in_v = static_cast<uint8_t*>(d_in_v_alloc.get()) + byte_shift;
+  void* d_upd_k_ptr = static_cast<uint8_t*>(d_upd_k.get()) + byte_shift;
+  void* d_upd_v_ptr = static_cast<uint8_t*>(d_upd_v.get()) + byte_shift;
+  void* d_out_k = d_in_k;
+  void* d_out_v = d_in_v;
+  if (alias_mode == 1) {
+    ASSERT_EQ(d_out_k_alloc.Allocate(cache_bytes + byte_shift), cudaSuccess);
+    ASSERT_EQ(d_out_v_alloc.Allocate(cache_bytes + byte_shift), cudaSuccess);
+    d_out_k = static_cast<uint8_t*>(d_out_k_alloc.get()) + byte_shift;
+    d_out_v = static_cast<uint8_t*>(d_out_v_alloc.get()) + byte_shift;
+  } else if (alias_mode == 2) {
+    ASSERT_EQ(d_out_v_alloc.Allocate(cache_bytes + byte_shift), cudaSuccess);
+    d_out_v = static_cast<uint8_t*>(d_out_v_alloc.get()) + byte_shift;
+  }
+
+  std::unique_ptr<nvinfer1::IRuntime> runtime;
+  std::unique_ptr<nvinfer1::ICudaEngine> engine;
+  std::unique_ptr<nvinfer1::IExecutionContext> context;
+  if (serialized_engine) {
+    TestLogger logger;
+    std::unique_ptr<nvinfer1::IBuilder> builder(
+        nvinfer1::createInferBuilder(logger));
+    ASSERT_NE(builder, nullptr);
+    std::unique_ptr<nvinfer1::INetworkDefinition> network(
+        builder->createNetworkV2(0));
+    ASSERT_NE(network, nullptr);
+    const nvinfer1::Dims4 k_dims{1, heads, capacity, depth};
+    const nvinfer1::Dims4 v_dims =
+        transposed ? k_dims : nvinfer1::Dims4{1, heads * depth, capacity, 1};
+    const std::array<nvinfer1::Dims4, 5> dims = {
+        k_dims, v_dims, nvinfer1::Dims4{1, heads, rows, depth},
+        nvinfer1::Dims4{1, heads, rows, depth}, nvinfer1::Dims4{1, 1, 1, 7}};
+    const std::array<const char*, 5> names = {"cache_k", "cache_v", "update_k",
+                                              "update_v", "params"};
+    std::array<nvinfer1::ITensor*, 5> inputs{};
+    for (int i = 0; i < 5; ++i) {
+      inputs[i] = network->addInput(
+          names[i],
+          i == 4 ? nvinfer1::DataType::kINT32 : nvinfer1::DataType::kHALF,
+          dims[i]);
+      ASSERT_NE(inputs[i], nullptr);
+    }
+    std::unique_ptr<nvinfer1::IPluginV3> plugin(CreateCacheUpdatePlugin(
+        /*ring_buffer=*/true, transposed, /*forward_read=*/false,
+        /*in_place=*/true));
+    ASSERT_NE(plugin, nullptr);
+    auto* layer =
+        tensorrt_rtx_1_5_0_99::AddPluginV3(*network, inputs.data(), 5, *plugin);
+    ASSERT_NE(layer, nullptr);
+    layer->getOutput(0)->setName("out_k");
+    layer->getOutput(1)->setName("out_v");
+    network->markOutput(*layer->getOutput(0));
+    network->markOutput(*layer->getOutput(1));
+    std::unique_ptr<nvinfer1::IBuilderConfig> config(
+        builder->createBuilderConfig());
+    std::unique_ptr<nvinfer1::IHostMemory> plan(
+        builder->buildSerializedNetwork(*network, *config));
+    ASSERT_NE(plan, nullptr);
+    runtime.reset(nvinfer1::createInferRuntime(logger));
+    engine.reset(runtime->deserializeCudaEngine(plan->data(), plan->size()));
+    ASSERT_NE(engine, nullptr);
+    EXPECT_EQ(engine->getAliasedInputTensor("out_k"), nullptr);
+    EXPECT_EQ(engine->getAliasedInputTensor("out_v"), nullptr);
+    context.reset(engine->createExecutionContext());
+    ASSERT_NE(context, nullptr);
+    ASSERT_TRUE(context->setTensorAddress("cache_k", d_in_k));
+    ASSERT_TRUE(context->setTensorAddress("cache_v", d_in_v));
+    ASSERT_TRUE(context->setTensorAddress("update_k", d_upd_k_ptr));
+    ASSERT_TRUE(context->setTensorAddress("update_v", d_upd_v_ptr));
+    ASSERT_TRUE(context->setTensorAddress("params", d_params.get()));
+    ASSERT_TRUE(context->setTensorAddress("out_k", d_out_k));
+    ASSERT_TRUE(context->setTensorAddress("out_v", d_out_v));
+  }
+
+  std::vector<uint16_t> expected_k(cache_count), expected_v(cache_count);
+  for (size_t i = 0; i < cache_count; ++i) {
+    expected_k[i] = static_cast<uint16_t>(0x3000u + (i % 997u));
+    expected_v[i] = static_cast<uint16_t>(0x3800u + ((i * 3u) % 991u));
+  }
+  TestStream stream;
+  ASSERT_EQ(stream.Create(), cudaSuccess);
+
+  const std::array<std::array<int32_t, 2>, 10> cases = {
+      {{0, rows - 1},
+       {capacity - 2, rows},
+       {capacity * 2 - 3, rows},
+       {capacity - 1, 2},
+       {capacity - 1, 0},
+       {-1, 2},
+       {0, rows + 1},
+       {0, -1},
+       {std::numeric_limits<int32_t>::max(), 2},
+       {std::numeric_limits<int32_t>::max() - 1, rows}}};
+  for (int inv = 0; inv < static_cast<int>(cases.size()); ++inv) {
+    const int32_t write = cases[inv][0];
+    const int32_t valid = cases[inv][1];
+    ASSERT_EQ(cudaMemcpy(d_in_k, expected_k.data(), cache_bytes,
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_in_v, expected_v.data(), cache_bytes,
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_patch_k.get(), expected_k.data(), cache_bytes,
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_patch_v.get(), expected_v.data(), cache_bytes,
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    std::vector<uint16_t> upd_k(update_count), upd_v(update_count);
+    for (size_t i = 0; i < update_count; ++i) {
+      const int row = static_cast<int>((i / depth) % rows);
+      upd_k[i] = row >= valid ? 0x7bffu
+                              : static_cast<uint16_t>(0x4100u + (i + inv) % 59);
+      upd_v[i] = row >= valid ? 0x7bffu
+                              : static_cast<uint16_t>(0x4500u + (i + inv) % 61);
+    }
+    const std::array<int32_t, 7> params = {write, 0, 0, valid, 0, 0, 0};
+    ASSERT_EQ(cudaMemcpy(d_upd_k_ptr, upd_k.data(), update_bytes,
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_upd_v_ptr, upd_v.data(), update_bytes,
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_params.get(), params.data(), sizeof(params),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+
+    if (serialized_engine) {
+      ASSERT_TRUE(context->enqueueV3(stream.get()));
+    } else {
+      ASSERT_EQ(
+          LaunchCacheUpdateInPlace(d_in_k, d_in_v, d_upd_k_ptr, d_upd_v_ptr,
+                                   static_cast<const int32_t*>(d_params.get()),
+                                   heads, capacity, rows, depth, transposed,
+                                   d_out_k, d_out_v, stream.get()),
+          cudaSuccess);
+    }
+    ASSERT_EQ(LaunchCacheUpdatePatch(
+                  d_in_k, d_in_v, d_upd_k_ptr, d_upd_v_ptr,
+                  static_cast<const int32_t*>(d_params.get()), heads, capacity,
+                  rows, depth, /*ring_buffer=*/true, transposed,
+                  d_patch_k.get(), d_patch_v.get(), stream.get()),
+              cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream.get()), cudaSuccess);
+
+    if (write >= 0 && valid > 0 && valid <= rows) {
+      const int base = write % capacity;
+      for (int h = 0; h < heads; ++h) {
+        for (int r = 0; r < valid; ++r) {
+          int dst = base + r;
+          if (dst >= capacity) dst -= capacity;
+          for (int d = 0; d < depth; ++d) {
+            const size_t src = (static_cast<size_t>(h) * rows + r) * depth + d;
+            const size_t k_idx =
+                (static_cast<size_t>(h) * capacity + dst) * depth + d;
+            const size_t v_idx =
+                transposed
+                    ? k_idx
+                    : (static_cast<size_t>(h) * depth + d) * capacity + dst;
+            expected_k[k_idx] = upd_k[src];
+            expected_v[v_idx] = upd_v[src];
+          }
+        }
+      }
+    }
+
+    std::vector<uint16_t> got_k(cache_count), got_v(cache_count),
+        patch_k(cache_count), patch_v(cache_count);
+    ASSERT_EQ(
+        cudaMemcpy(got_k.data(), d_out_k, cache_bytes, cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(got_v.data(), d_out_v, cache_bytes, cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(patch_k.data(), d_patch_k.get(), cache_bytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(patch_v.data(), d_patch_v.get(), cache_bytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_EQ(got_k, expected_k);
+    EXPECT_EQ(got_v, expected_v);
+    EXPECT_EQ(got_k, patch_k);
+    EXPECT_EQ(got_v, patch_v);
+  }
+}
+
+TEST(CacheUpdatePluginGpuTest, InPlaceRingMatchesPatchBitExact) {
+  for (bool transposed : {false, true}) {
+    for (int alias_mode : {0, 1, 2}) {
+      CheckInPlaceRingVsHostAndPatch(/*heads=*/8, /*depth=*/256,
+                                     /*capacity=*/1024, /*rows=*/5, transposed,
+                                     alias_mode, /*byte_shift=*/0,
+                                     /*serialized_engine=*/alias_mode == 0);
+    }
+    CheckInPlaceRingVsHostAndPatch(/*heads=*/8, /*depth=*/256,
+                                   /*capacity=*/1024, /*rows=*/5, transposed,
+                                   /*alias_mode=*/0, /*byte_shift=*/2,
+                                   /*serialized_engine=*/false);
+    CheckInPlaceRingVsHostAndPatch(/*heads=*/2, /*depth=*/12, /*capacity=*/16,
+                                   /*rows=*/5, transposed, /*alias_mode=*/0,
+                                   /*byte_shift=*/0,
+                                   /*serialized_engine=*/false);
+  }
+}
+
+TEST(CacheUpdatePluginGpuTest, InPlaceKernelRejectsInvalidAliasesAndBounds) {
+  constexpr int kHeads = 2;
+  constexpr int kCapacity = 16;
+  constexpr int kRows = 5;
+  constexpr int kDepth = 16;
+  const size_t cache_bytes =
+      static_cast<size_t>(kHeads) * kCapacity * kDepth * sizeof(uint16_t);
+  const size_t update_bytes =
+      static_cast<size_t>(kHeads) * kRows * kDepth * sizeof(uint16_t);
+  DeviceAllocation d_in_k, d_in_v, d_upd_k, d_upd_v, d_params, d_out_k, d_out_v;
+  ASSERT_EQ(d_in_k.Allocate(cache_bytes), cudaSuccess);
+  ASSERT_EQ(d_in_v.Allocate(cache_bytes), cudaSuccess);
+  ASSERT_EQ(d_upd_k.Allocate(update_bytes), cudaSuccess);
+  ASSERT_EQ(d_upd_v.Allocate(update_bytes), cudaSuccess);
+  ASSERT_EQ(d_params.Allocate(7 * sizeof(int32_t)), cudaSuccess);
+  ASSERT_EQ(d_out_k.Allocate(cache_bytes), cudaSuccess);
+  ASSERT_EQ(d_out_v.Allocate(cache_bytes), cudaSuccess);
+
+  const int32_t* p = static_cast<const int32_t*>(d_params.get());
+  EXPECT_EQ(LaunchCacheUpdateInPlace(d_in_k.get(), d_in_v.get(), d_upd_k.get(),
+                                     d_upd_v.get(), p, kHeads, kCapacity, kRows,
+                                     kDepth, true, d_out_k.get(), d_out_k.get(),
+                                     nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LaunchCacheUpdateInPlace(d_in_k.get(), d_in_v.get(), d_upd_k.get(),
+                                     d_upd_v.get(), p, kHeads, kCapacity, kRows,
+                                     kDepth, true, d_in_v.get(), d_out_v.get(),
+                                     nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LaunchCacheUpdateInPlace(d_in_k.get(), d_in_v.get(), d_upd_k.get(),
+                                     d_upd_v.get(), p, kHeads, kCapacity, kRows,
+                                     kDepth, true, d_out_k.get(), d_in_k.get(),
+                                     nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LaunchCacheUpdateInPlace(d_in_k.get(), d_in_v.get(), d_upd_k.get(),
+                                     d_upd_v.get(), p, kHeads, kCapacity, kRows,
+                                     kDepth, true,
+                                     static_cast<uint8_t*>(d_in_k.get()) + 16,
+                                     d_out_v.get(), nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LaunchCacheUpdateInPlace(d_in_k.get(), d_in_v.get(), d_upd_k.get(),
+                                     d_upd_v.get(), p, kHeads, kCapacity, kRows,
+                                     kDepth, true, d_upd_k.get(), d_out_v.get(),
+                                     nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LaunchCacheUpdateInPlace(d_in_k.get(), d_in_v.get(), d_upd_k.get(),
+                                     d_upd_v.get(), p, kHeads, kCapacity, kRows,
+                                     kDepth, true, d_out_k.get(), d_upd_v.get(),
+                                     nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LaunchCacheUpdateInPlace(d_in_k.get(), d_in_v.get(), d_upd_k.get(),
+                                     d_upd_v.get(), p, kHeads, kCapacity,
+                                     kCapacity + 1, kDepth, true, d_out_k.get(),
+                                     d_out_v.get(), nullptr),
+            cudaErrorInvalidValue);
 }
 
 }  // namespace

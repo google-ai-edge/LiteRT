@@ -88,7 +88,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 40;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 41;
 
 enum class PartitionPolicy {
   kDefault,
@@ -748,6 +748,8 @@ std::string BuildCompilerSdkVersion() {
       // =0: keep standalone softmax/top-k/renorm ahead of MoE instead of
       // routing from logits inside the MoE plugin.
       "LITERT_NVIDIA_TENSORRT_FUSE_MOE_LOGITS_ROUTING",
+      // =0: keep BF16 QkvNormRope outputs and patch-based ring CacheUpdate.
+      "LITERT_NVIDIA_TENSORRT_LOCAL_KV_FAST_WRITE",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {

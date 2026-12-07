@@ -295,6 +295,13 @@ bool Int8CacheWriteEnabled() {
                     /*default_value=*/true);
 }
 
+// Direct FP16 KV outputs from QkvNormRope and in-place ring CacheUpdate for
+// single-consumer local sliding-window decode/verify steps.
+bool LocalKvFastWriteEnabled() {
+  return EnvEnabled("LITERT_NVIDIA_TENSORRT_LOCAL_KV_FAST_WRITE",
+                    /*default_value=*/true);
+}
+
 // Attention over a single-head cache of depth 512 (Gemma 4 global layers, in
 // decode and in prefill) runs on the tensor-core kernels of
 // trtllm/global_attention.h through the same plugin. Unlike the matmul /
@@ -12336,8 +12343,26 @@ class TensorRtGraphBuilder {
                      "Float cache update has no in-place cache contract");
       }
       const auto attention_join = FindPrefillAttentionJoin(op);
-      TrtPtr<nvinfer1::IPluginV3> plugin(CreateCacheUpdatePlugin(
-          *ring, info->second.transposed, attention_join.has_value()));
+      const auto raw_k = raw_input_map_.find(op.Inputs()[3].Get());
+      const auto raw_v = raw_input_map_.find(op.Inputs()[4].Get());
+      const auto k_info = in_place_caches_.find(op.Inputs()[3].Get());
+      const bool in_place =
+          *ring && LocalKvFastWriteEnabled() && !attention_join.has_value() &&
+          DecodeCacheUpdateMode(op).has_value() &&
+          op.Inputs()[3].IsSubgraphInput() &&
+          op.Inputs()[4].IsSubgraphInput() &&
+          op.Inputs()[3].Uses().size() == 1 &&
+          op.Inputs()[4].Uses().size() == 1 &&
+          graph_outputs_.count(op.Outputs()[0].Get()) != 0 &&
+          graph_outputs_.count(op.Outputs()[1].Get()) != 0 &&
+          raw_k != raw_input_map_.end() && raw_k->second != nullptr &&
+          raw_v != raw_input_map_.end() && raw_v->second != nullptr &&
+          raw_k->second->getType() == nvinfer1::DataType::kHALF &&
+          raw_v->second->getType() == nvinfer1::DataType::kHALF &&
+          k_info != in_place_caches_.end() && k_info->second.op == op.Get();
+      TrtPtr<nvinfer1::IPluginV3> plugin(
+          CreateCacheUpdatePlugin(*ring, info->second.transposed,
+                                  attention_join.has_value(), in_place));
       if (!plugin) {
         return Error(kLiteRtStatusErrorCompilation,
                      "Failed to create CUDA cache update plugin");
@@ -12352,7 +12377,7 @@ class TensorRtGraphBuilder {
       if (attention_join.has_value()) {
         LITERT_ASSIGN_OR_RETURN(auto* joined, GetTensor(*attention_join));
         inputs.push_back(joined);
-      } else {
+      } else if (!in_place) {
         std::unordered_set<LiteRtTensor> readers;
         for (int i : {3, 4}) {
           for (const auto& use : op.Inputs()[i].Uses()) {
@@ -12373,10 +12398,26 @@ class TensorRtGraphBuilder {
         return Error(kLiteRtStatusErrorCompilation,
                      "Failed to add CUDA cache update plugin layer");
       }
-      layer->setName(KeepName(UniqueName(attention_join.has_value()
-                                             ? "cache_update_forward_attention"
-                                             : "cache_update_read_barriers")));
+      layer->setName(KeepName(UniqueName(
+          in_place
+              ? "cache_update_in_place"
+              : (attention_join.has_value() ? "cache_update_forward_attention"
+                                            : "cache_update_read_barriers"))));
       owned_plugins_.push_back(std::move(plugin));
+      if (in_place) {
+        for (int i = 0; i < 2; ++i) {
+          auto* output = layer->getOutput(i);
+          if (output == nullptr) {
+            return Error(kLiteRtStatusErrorCompilation,
+                         "In-place cache update plugin has no cache output");
+          }
+          raw_output_map_[op.Outputs()[i].Get()] = output;
+          LITERT_RETURN_IF_ERROR(SetOutputTensor(op.Outputs()[i], output));
+          NoteInPlaceState(op.Inputs()[3 + i], inputs[i], op.Outputs()[i],
+                           output);
+        }
+        return {};
+      }
       if (attention_join.has_value()) {
         // This opaque output, not a second consumer of the original join,
         // feeds the rest of attention. TensorRT cannot bypass preparation by
@@ -18390,6 +18431,44 @@ class TensorRtGraphBuilder {
     return Error(kLiteRtStatusErrorCompilation, "Unknown quant region");
   }
 
+  // True when K and V outputs feed a single cache update over FP16 in-place
+  // caches and do not escape as subgraph outputs (skip prefill and INT8).
+  bool ShouldEmitFp16Kv(const Op& op) const {
+    if (!LocalKvFastWriteEnabled() || !Fp16ActivationsEnabled()) {
+      return false;
+    }
+    const Tensor k = op.Outputs()[1];
+    const Tensor v = op.Outputs()[2];
+    if (graph_outputs_.count(k.Get()) != 0 ||
+        graph_outputs_.count(v.Get()) != 0) {
+      return false;
+    }
+    const auto k_uses = k.Uses();
+    const auto v_uses = v.Uses();
+    if (k_uses.size() != 1 || v_uses.size() != 1) return false;
+    const Op consumer = k_uses[0].user;
+    if (v_uses[0].user.Get() != consumer.Get() || k_uses[0].user_arg_ind != 0 ||
+        v_uses[0].user_arg_ind != 1 || op_order_.count(consumer.Get()) == 0 ||
+        consumer.Inputs().size() < 5) {
+      return false;
+    }
+    const Tensor cache_k = consumer.Inputs()[3];
+    const Tensor cache_v = consumer.Inputs()[4];
+    const auto k_info = in_place_caches_.find(cache_k.Get());
+    const auto v_info = in_place_caches_.find(cache_v.Get());
+    if (k_info == in_place_caches_.end() || v_info == in_place_caches_.end() ||
+        k_info->second.op != consumer.Get() ||
+        v_info->second.op != consumer.Get()) {
+      return false;
+    }
+    const auto raw_k = raw_input_map_.find(cache_k.Get());
+    const auto raw_v = raw_input_map_.find(cache_v.Get());
+    return raw_k != raw_input_map_.end() && raw_k->second != nullptr &&
+           raw_v != raw_input_map_.end() && raw_v->second != nullptr &&
+           raw_k->second->getType() == nvinfer1::DataType::kHALF &&
+           raw_v->second->getType() == nvinfer1::DataType::kHALF;
+  }
+
   // The fused qkv norm and rotary embedding as one plugin launch.
   Expected<void> LowerCompositeQkvNormRope(const Op& op) {
     const auto parsed = ParseQkvNormRope(op);
@@ -18421,9 +18500,10 @@ class TensorRtGraphBuilder {
                   std::to_string(op.Inputs()[2 + i].TensorIndex()),
               nvinfer1::DataType::kFLOAT));
     }
+    const bool kv_fp16 = ShouldEmitFp16Kv(op);
     TrtPtr<nvinfer1::IPluginV3> plugin(CreateQkvNormRopePlugin(
         p.heads, p.kv_heads, p.depth, p.rotary, p.has_v_norm != 0, p.epsilon,
-        p.min_timescale, p.max_timescale));
+        p.min_timescale, p.max_timescale, kv_fp16));
     if (!plugin) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to create the qkv_norm_rope plugin");

@@ -59,7 +59,8 @@ constexpr char kHasVNormField[] = "has_v_norm";
 constexpr char kEpsilonField[] = "epsilon";
 constexpr char kMinTimescaleField[] = "min_timescale";
 constexpr char kMaxTimescaleField[] = "max_timescale";
-constexpr int kFields = 8;
+constexpr char kKvFp16Field[] = "kv_fp16";
+constexpr int kFields = 9;
 
 // The token count of a qkv input [..., tokens, width], or 0.
 int64_t Tokens(const nvinfer1::Dims& dims, int32_t width) {
@@ -82,7 +83,8 @@ class QkvNormRopePlugin final : public nvinfer1::IPluginV3,
  public:
   QkvNormRopePlugin(int32_t heads, int32_t kv_heads, int32_t depth,
                     int32_t rotary, int32_t has_v_norm, float epsilon,
-                    float min_timescale, float max_timescale) noexcept
+                    float min_timescale, float max_timescale,
+                    int32_t kv_fp16) noexcept
       : heads_(heads),
         kv_heads_(kv_heads),
         depth_(depth),
@@ -91,6 +93,7 @@ class QkvNormRopePlugin final : public nvinfer1::IPluginV3,
         epsilon_(epsilon),
         min_timescale_(min_timescale),
         max_timescale_(max_timescale),
+        kv_fp16_(kv_fp16),
         fields_{
             {{kHeadsField, &heads_, nvinfer1::PluginFieldType::kINT32, 1},
              {kKvHeadsField, &kv_heads_, nvinfer1::PluginFieldType::kINT32, 1},
@@ -102,7 +105,8 @@ class QkvNormRopePlugin final : public nvinfer1::IPluginV3,
              {kMinTimescaleField, &min_timescale_,
               nvinfer1::PluginFieldType::kFLOAT32, 1},
              {kMaxTimescaleField, &max_timescale_,
-              nvinfer1::PluginFieldType::kFLOAT32, 1}}},
+              nvinfer1::PluginFieldType::kFLOAT32, 1},
+             {kKvFp16Field, &kv_fp16_, nvinfer1::PluginFieldType::kINT32, 1}}},
         field_collection_{static_cast<int32_t>(fields_.size()),
                           fields_.data()} {}
 
@@ -122,7 +126,7 @@ class QkvNormRopePlugin final : public nvinfer1::IPluginV3,
   nvinfer1::IPluginV3* clone() noexcept override {
     return new (std::nothrow)
         QkvNormRopePlugin(heads_, kv_heads_, depth_, rotary_, has_v_norm_,
-                          epsilon_, min_timescale_, max_timescale_);
+                          epsilon_, min_timescale_, max_timescale_, kv_fp16_);
   }
 
   const char* getPluginName() const noexcept override { return kPluginName; }
@@ -145,7 +149,10 @@ class QkvNormRopePlugin final : public nvinfer1::IPluginV3,
     for (int i = 0; i < 4; ++i) {
       if (input_types[i] != InputType(i)) return 1;
     }
-    for (int i = 0; i < 3; ++i) output_types[i] = nvinfer1::DataType::kBF16;
+    output_types[0] = nvinfer1::DataType::kBF16;
+    const nvinfer1::DataType kv_type =
+        kv_fp16_ != 0 ? nvinfer1::DataType::kHALF : nvinfer1::DataType::kBF16;
+    output_types[1] = output_types[2] = kv_type;
     return 0;
   }
 
@@ -156,8 +163,11 @@ class QkvNormRopePlugin final : public nvinfer1::IPluginV3,
         position < 0 || position > 6) {
       return false;
     }
+    const nvinfer1::DataType kv_type =
+        kv_fp16_ != 0 ? nvinfer1::DataType::kHALF : nvinfer1::DataType::kBF16;
     const nvinfer1::DataType type =
-        position < 4 ? InputType(position) : nvinfer1::DataType::kBF16;
+        position < 4 ? InputType(position)
+                     : (position == 4 ? nvinfer1::DataType::kBF16 : kv_type);
     return in_out[position].desc.type == type &&
            in_out[position].desc.format == nvinfer1::TensorFormat::kLINEAR;
   }
@@ -234,7 +244,8 @@ class QkvNormRopePlugin final : public nvinfer1::IPluginV3,
                                                   has_v_norm_,
                                                   epsilon_,
                                                   min_timescale_,
-                                                  max_timescale_};
+                                                  max_timescale_,
+                                                  kv_fp16_};
     const cudaError_t status = LiteRtNvidiaLaunchQkvNormRope(
         &params, inputs[0], static_cast<const int32_t*>(inputs[1]),
         static_cast<const float*>(inputs[2]),
@@ -281,6 +292,7 @@ class QkvNormRopePlugin final : public nvinfer1::IPluginV3,
   float epsilon_;
   float min_timescale_;
   float max_timescale_;
+  int32_t kv_fp16_;
   std::array<nvinfer1::PluginField, kFields> fields_;
   nvinfer1::PluginFieldCollection field_collection_;
 };
@@ -298,7 +310,8 @@ class QkvNormRopePluginCreator final : public nvinfer1::IPluginCreatorV3One {
              {kMinTimescaleField, nullptr, nvinfer1::PluginFieldType::kFLOAT32,
               1},
              {kMaxTimescaleField, nullptr, nvinfer1::PluginFieldType::kFLOAT32,
-              1}}},
+              1},
+             {kKvFp16Field, nullptr, nvinfer1::PluginFieldType::kINT32, 1}}},
         field_collection_{static_cast<int32_t>(fields_.size()),
                           fields_.data()} {}
 
@@ -308,10 +321,10 @@ class QkvNormRopePluginCreator final : public nvinfer1::IPluginCreatorV3One {
     static_cast<void>(name);
     static_cast<void>(phase);
     if (fields == nullptr || fields->fields == nullptr) return nullptr;
-    int32_t ints[5] = {0, 0, 0, 0, 0};
+    int32_t ints[6] = {0, 0, 0, 0, 0, 0};
     float floats[3] = {0.0f, 0.0f, 0.0f};
-    const char* int_names[5] = {kHeadsField, kKvHeadsField, kDepthField,
-                                kRotaryField, kHasVNormField};
+    const char* int_names[6] = {kHeadsField,  kKvHeadsField,  kDepthField,
+                                kRotaryField, kHasVNormField, kKvFp16Field};
     const char* float_names[3] = {kEpsilonField, kMinTimescaleField,
                                   kMaxTimescaleField};
     for (int32_t i = 0; i < fields->nbFields; ++i) {
@@ -320,22 +333,23 @@ class QkvNormRopePluginCreator final : public nvinfer1::IPluginCreatorV3One {
         continue;
       }
       if (field.type == nvinfer1::PluginFieldType::kINT32) {
-        for (int j = 0; j < 5; ++j) {
+        for (int j = 0; j < 6; ++j) {
           if (std::strcmp(field.name, int_names[j]) == 0) {
-            ints[j] = *static_cast<const int32_t*>(field.data);
+            std::memcpy(&ints[j], field.data, sizeof(ints[j]));
           }
         }
       } else if (field.type == nvinfer1::PluginFieldType::kFLOAT32) {
         for (int j = 0; j < 3; ++j) {
           if (std::strcmp(field.name, float_names[j]) == 0) {
-            floats[j] = *static_cast<const float*>(field.data);
+            std::memcpy(&floats[j], field.data, sizeof(floats[j]));
           }
         }
       }
     }
+    if (ints[5] != 0 && ints[5] != 1) return nullptr;
     return CreateQkvNormRopePlugin(ints[0], ints[1], ints[2], ints[3],
                                    ints[4] != 0, floats[0], floats[1],
-                                   floats[2]);
+                                   floats[2], ints[5] != 0);
   }
 
   const nvinfer1::PluginFieldCollection* getFieldNames() noexcept override {
@@ -360,14 +374,22 @@ nvinfer1::IPluginV3* CreateQkvNormRopePlugin(int32_t heads, int32_t kv_heads,
                                              int32_t depth, int32_t rotary,
                                              bool has_v_norm, float epsilon,
                                              float min_timescale,
-                                             float max_timescale) noexcept {
-  const LiteRtNvidiaQkvNormRopeParams params = {
-      1,       heads,         kv_heads,     depth, rotary, has_v_norm ? 1 : 0,
-      epsilon, min_timescale, max_timescale};
+                                             float max_timescale,
+                                             bool kv_fp16) noexcept {
+  const LiteRtNvidiaQkvNormRopeParams params = {1,
+                                                heads,
+                                                kv_heads,
+                                                depth,
+                                                rotary,
+                                                has_v_norm ? 1 : 0,
+                                                epsilon,
+                                                min_timescale,
+                                                max_timescale,
+                                                kv_fp16 ? 1 : 0};
   if (!LiteRtNvidiaQkvNormRopeSupports(&params)) return nullptr;
   return new (std::nothrow)
       QkvNormRopePlugin(heads, kv_heads, depth, rotary, has_v_norm ? 1 : 0,
-                        epsilon, min_timescale, max_timescale);
+                        epsilon, min_timescale, max_timescale, kv_fp16 ? 1 : 0);
 }
 
 void EnsureQkvNormRopePluginRegistered() noexcept {}

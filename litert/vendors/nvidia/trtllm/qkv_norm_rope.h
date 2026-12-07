@@ -40,6 +40,7 @@ struct LiteRtNvidiaQkvNormRopeParams {
   float epsilon;
   float min_timescale;
   float max_timescale;
+  int32_t kv_fp16 = 0;  // 0: BF16 k/v outputs, 1: FP16 k/v outputs
 };
 
 extern "C" bool LiteRtNvidiaQkvNormRopeSupports(
