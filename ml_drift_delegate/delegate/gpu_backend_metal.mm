@@ -360,9 +360,7 @@ absl::Status GpuBackendMetal::UpdateSpatialTensor(::ml_drift::GpuSpatialTensor* 
   auto* metal_tensor = static_cast<::ml_drift::metal::MetalSpatialTensor*>(tensor);
 
   if (release_data_callback && desc.GetStorageType() == ::ml_drift::TensorStorageType::kBuffer &&
-      (desc.GetDataType() == ::ml_drift::DataType::kUint8 ||
-       desc.GetDataType() == ::ml_drift::DataType::kUint4 ||
-       desc.GetDataType() == ::ml_drift::DataType::kUint2)) {
+      !desc.GetData().empty()) {
     const uint8_t* data = desc.GetData().data();
     size_t size = desc.GetData().size();
     const uint8_t* raw_data = data - page_adjusted_offset;
@@ -400,8 +398,10 @@ absl::Status GpuBackendMetal::UpdateSpatialTensor(::ml_drift::GpuSpatialTensor* 
 }
 
 absl::Status GpuBackendMetal::ReleaseSpatialTensorMemory(::ml_drift::GpuSpatialTensor* tensor) {
-  auto* metal_tensor = static_cast<::ml_drift::metal::MetalSpatialTensor*>(tensor);
-  metal_tensor->Release();
+  @autoreleasepool {
+    auto* metal_tensor = static_cast<::ml_drift::metal::MetalSpatialTensor*>(tensor);
+    metal_tensor->Release();
+  }
   return absl::OkStatus();
 }
 
