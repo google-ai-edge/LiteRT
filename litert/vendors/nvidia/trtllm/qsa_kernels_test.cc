@@ -845,6 +845,178 @@ TEST(QsaIndexerTest, ModelShapesMatchTheReference) {
   }
 }
 
+TEST(QsaIndexerTest, ExtendedGroupSelectionPaths) {
+  const auto value = [](int m) { return static_cast<float>(m) / 4096.0f; };
+  for (int max_blocks : {32769, 40000, 65536}) {
+    const int blocks = max_blocks - 1;
+    for (int topk : {512, 1280}) {
+      const auto expect = [&](const IndexerCase& c,
+                              const std::vector<int32_t>& want,
+                              const std::string& what) {
+        const IndexerRun run = RunIndexer(c);
+        EXPECT_EQ(run.topk, want)
+            << what << ", max_blocks=" << max_blocks << ", topk=" << topk;
+      };
+      const auto check = [&](const std::vector<float>& values,
+                             const std::string& what) {
+        expect(ScoredBlocks(values, topk, /*rows=*/1, max_blocks),
+               BestBlocks(values, topk), what);
+      };
+      // Bound equals threshold: a few scores above it, the rest tied.
+      std::vector<float> values(blocks, value(100));
+      for (int i = 0; i < 100; ++i) {
+        values[(i * 7919 + 13) % blocks] = value(200 + i);
+      }
+      check(values, "few above a tie");
+      // Ties at threshold across groups and slots.
+      for (int i = 0; i < topk + 200; ++i) {
+        values[(i * 37 + 5) % blocks] = value(150);
+      }
+      for (int i = 0; i < 100; ++i) {
+        values[(i * 7919 + 13) % blocks] = value(200 + i);
+      }
+      check(values, "ties above bound");
+      // Distinct scores everywhere.
+      for (int b = 0; b < blocks; ++b) {
+        values[b] = static_cast<float>((b * 40503u) % 65536u) / 65536.0f;
+      }
+      check(values, "distinct");
+      if (topk != 512) continue;
+      // Fewer candidates than places: most blocks have a hidden key.
+      {
+        IndexerCase c = ScoredBlocks(values, topk, /*rows=*/1, max_blocks);
+        std::vector<int32_t> want;
+        for (int b = 0; b < blocks; ++b) {
+          if (b % 199 == 0) {
+            want.push_back(b);
+          } else {
+            c.mask.Set(0, 4 * b + 1, false);
+          }
+        }
+        want.resize(topk, -1);
+        expect(c, want, "hidden");
+      }
+      // Loose bound: high scores packed into few of the 2048 groups (>16 slots
+      // active per group, exercising more_slots loading).
+      std::fill(values.begin(), values.end(), value(100));
+      int high = 0;
+      for (int b = 0; b < blocks; ++b) {
+        if (b % 2048 < 94 && high < 3000) {
+          values[b] = value(200 + (++high * 7) % 3001);
+        }
+      }
+      check(values, "many above a loose bound");
+      // Short active contexts inside large max_blocks capacity (dense and
+      // sparse with most rounds past bound).
+      check(std::vector<float>(200, value(42)), "short dense within capacity");
+      std::vector<float> short_sparse(1500);
+      for (int b = 0; b < 1500; ++b) {
+        short_sparse[b] =
+            static_cast<float>((b * 2654435761u) >> 16) / 65536.0f;
+      }
+      check(short_sparse, "short sparse within capacity");
+    }
+  }
+  // All 65,536 blocks tied at score 0 (exercises exact 65,536-tie scan): takes
+  // blocks 0..topk-1, including when block_topk > 2048 (rank > 64).
+  for (int topk : {512, 2500}) {
+    ref::IndexerShape shape;
+    shape.rows = 1;
+    shape.index_heads = 8;
+    shape.index_dim = 128;
+    shape.rotary_dim = 64;
+    shape.max_blocks = 65536;
+    shape.block_topk = topk;
+    shape.mask_len = 4 * shape.max_blocks;
+    shape.scale = 1.0f / std::sqrt(128.0f);
+    shape.fp16_state = true;
+    IndexerCase c = MakeIndexerCase(shape, 4 * shape.max_blocks - 1, 71);
+    std::fill(c.q.begin(), c.q.end(), 0.0f);
+    const IndexerRun run = RunIndexer(c);
+    std::vector<int32_t> want(topk);
+    for (int i = 0; i < topk; ++i) want[i] = i;
+    EXPECT_EQ(run.topk, want) << "all 65536 tied, topk=" << topk;
+  }
+}
+
+TEST(QsaIndexerTest, ExtendedGroupMatchesReferenceAndMultiRowBitForBit) {
+  struct Case {
+    int max_blocks;
+    int start_pos;
+    bool fp16_state;
+    bool bool_mask;
+  };
+  const Case cases[] = {
+      {32769, 32768 * 4 + 3, false, true},
+      {32769, 32768 * 4 + 1, true, false},
+      {40000, 39998 * 4 + 3, true, true},
+      {65536, 65534 * 4 + 3, true, true},    // completes block 65534
+      {65536, 65534 * 4 + 1, false, false},  // mid-block, float state + mask
+      {65536, 1500 * 4 + 3, true, true},     // short active context in 256k cap
+  };
+  for (const Case& tc : cases) {
+    ref::IndexerShape shape;
+    shape.rows = 1;
+    shape.index_heads = 8;
+    shape.index_dim = 128;
+    shape.rotary_dim = 64;
+    shape.max_blocks = tc.max_blocks;
+    shape.block_topk = 512;
+    shape.mask_len = 4 * tc.max_blocks;
+    shape.scale = 1.0f / std::sqrt(128.0f);
+    shape.fp16_state = tc.fp16_state;
+    IndexerCase single = MakeIndexerCase(shape, tc.start_pos, 37);
+    single.q_type = kLiteRtNvidiaQsaBFloat16;
+    single.bool_mask = tc.bool_mask;
+    const std::string label = "max_blocks=" + std::to_string(tc.max_blocks) +
+                              " start_pos=" + std::to_string(tc.start_pos) +
+                              " fp16=" + std::to_string(tc.fp16_state);
+    CheckIndexer(single, label);
+
+    // Compare the single-row 2048-group path against the 2-row legacy path
+    // (row 1 right-padded so ring/pool update and row 0 scoring are identical):
+    // topk, ring, and pool must match bit-for-bit.
+    IndexerCase multi = single;
+    multi.shape.rows = 2;
+    multi.q.insert(multi.q.end(), single.q.begin(), single.q.end());
+    multi.k_new.insert(multi.k_new.end(), single.k_new.begin(),
+                       single.k_new.end());
+    multi.mask = HostMask(2, shape.mask_len);
+    multi.mask.Causal(tc.start_pos, /*valid=*/1);
+    const IndexerRun single_run = RunIndexer(single);
+    const IndexerRun multi_run = RunIndexer(multi);
+    const std::vector<int32_t> multi_row0(
+        multi_run.topk.begin(), multi_run.topk.begin() + shape.block_topk);
+    EXPECT_EQ(single_run.topk, multi_row0) << label;
+    EXPECT_EQ(single_run.ring, multi_run.ring) << label;
+    EXPECT_EQ(single_run.pool, multi_run.pool) << label;
+  }
+
+  // Workspace for > 128k 1-row steps must cover both the 2048-group layout and
+  // the fallback score+list layout so toggling the env var on a cached engine
+  // never under-allocates workspace.
+  for (int topk : {64, 512}) {
+    LiteRtNvidiaQsaIndexerParams p = {};
+    p.rows = 1;
+    p.index_heads = 8;
+    p.index_dim = 128;
+    p.rotary_dim = 64;
+    p.max_blocks = 65536;
+    p.block_topk = topk;
+    p.mask_len = 4 * p.max_blocks;
+    p.q_type = kLiteRtNvidiaQsaBFloat16;
+    p.state_type = kLiteRtNvidiaQsaFloat16;
+    p.mask_type = kLiteRtNvidiaQsaMaskBool;
+    const size_t ws = LiteRtNvidiaQsaIndexerWorkspaceBytes(&p);
+    constexpr size_t kGroup2048Bytes =
+        size_t{2048} * 32 * sizeof(uint32_t) + size_t{2048} * 32;
+    const size_t score_bytes =
+        static_cast<size_t>(p.max_blocks) * sizeof(float);
+    EXPECT_GE(ws, kGroup2048Bytes) << "topk=" << topk;
+    EXPECT_GT(ws, score_bytes) << "topk=" << topk;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // The indexer's row model (LiteRtNvidiaLaunchQsaIndexerRows)
 // ---------------------------------------------------------------------------

@@ -284,8 +284,9 @@ int EnvValue(const char* name) {
 TEST(QsaBenchmark, ModelShapes) {
   const int only_context = EnvValue("QSA_BENCHMARK_CONTEXT");
   const int only_rows = EnvValue("QSA_BENCHMARK_ROWS");
-  for (int context : {8192, 32768, 131072}) {
-    if (only_context != 0 && context != only_context) continue;
+  std::vector<int> contexts = {8192, 32768, 131072};
+  if (only_context > 0) contexts = {only_context};
+  for (int context : contexts) {
     for (int rows : {1, 4, 8, 1024}) {
       if (only_rows == 0 || rows == only_rows) TimeIndexer(context, rows);
     }
