@@ -345,6 +345,16 @@ CudaGemmMode GetCudaGemmMode() {
   return std::strcmp(value, "0") == 0 ? CudaGemmMode::kOff : CudaGemmMode::kAll;
 }
 
+// With the CUDA GEMM active, signed INT8 per-channel fully connected ops over
+// many activation rows run on the FP16 tensor-core kernel
+// (trtllm/subbyte_gemm_w8.cu) reading the shared weight store instead of
+// keeping private weight copies in TensorRT's dequantize + matmul path.
+// LITERT_NVIDIA_TENSORRT_INT8_CUDA_GEMM=0 keeps TensorRT's lowering.
+bool Int8CudaGemmEnabled() {
+  return EnvEnabled("LITERT_NVIDIA_TENSORRT_INT8_CUDA_GEMM",
+                    /*default_value=*/true);
+}
+
 // The tensor-core kernels skip keys that no query row can see, which is exact
 // as long as a masked score underflows in the softmax.
 constexpr float kMaxGlobalAttentionFill = -1000.0f;
@@ -6539,17 +6549,28 @@ class TensorRtGraphBuilder {
   // Whether `rows` activation rows of `columns` dims run on the CUDA GEMM.
   static bool CudaGemmTakes(int64_t rows, int64_t columns, int bit_width,
                             int32_t scale_block = 0) {
-    if (GetCudaGemmMode() == CudaGemmMode::kOff || bit_width != 4 ||
-        rows <= 1 || rows > std::numeric_limits<int32_t>::max() ||
+    if (GetCudaGemmMode() == CudaGemmMode::kOff || rows <= 1 ||
+        rows > std::numeric_limits<int32_t>::max() ||
         columns > std::numeric_limits<int32_t>::max()) {
       return false;
     }
+    if (bit_width == 8) {
+      if (scale_block != 0 || !Int8CudaGemmEnabled()) {
+        return false;
+      }
+    } else if (bit_width != 4) {
+      return false;
+    }
     // Any even number of output channels works.
-    const LiteRtNvidiaGemmShape shape = {
-        static_cast<int32_t>(rows), static_cast<int32_t>(columns), 2,
-        kLiteRtNvidiaGemmGateNone, scale_block};
+    const LiteRtNvidiaGemmShape shape = {static_cast<int32_t>(rows),
+                                         static_cast<int32_t>(columns),
+                                         2,
+                                         kLiteRtNvidiaGemmGateNone,
+                                         scale_block,
+                                         bit_width};
     return LiteRtNvidiaSubbyteGemmSupports(&shape) &&
-           LiteRtNvidiaSubbyteGemmAvailable();
+           (bit_width == 8 ? LiteRtNvidiaInt8WeightGemmAvailable()
+                           : LiteRtNvidiaSubbyteGemmAvailable());
   }
 
   // Whether a product the CUDA GEMM supports runs on it although it leaves
@@ -6596,8 +6617,12 @@ class TensorRtGraphBuilder {
     }
     if (gemm) {
       const LiteRtNvidiaGemmShape shape = {
-          static_cast<int32_t>(activation_rows), info.columns,
-          gate != 0 ? info.rows / 2 : info.rows, gate, info.scale_block};
+          static_cast<int32_t>(activation_rows),
+          info.columns,
+          gate != 0 ? info.rows / 2 : info.rows,
+          gate,
+          info.scale_block,
+          info.bit_width};
       // Blockwise weights have no TensorRT lowering to leave small products
       // to.
       if (!CudaGemmTakes(activation_rows, info.columns, info.bit_width,
@@ -6737,8 +6762,12 @@ class TensorRtGraphBuilder {
     // whose attention averaged whatever the cache held
     // (LITERT_NVIDIA_GEMM_INT8_REAL_ROWS=0 returns to every row).
     const LiteRtNvidiaGemmShape int8_shape = {
-        static_cast<int32_t>(activation_rows), info.columns,
-        gate != 0 ? info.rows / 2 : info.rows, gate, info.scale_block};
+        static_cast<int32_t>(activation_rows),
+        info.columns,
+        gate != 0 ? info.rows / 2 : info.rows,
+        gate,
+        info.scale_block,
+        info.bit_width};
     const bool row_positions = gemm && row_positions_ != nullptr &&
                                row_positions_count_ == activation_rows &&
                                LiteRtNvidiaInt8GemmSupports(&int8_shape);
@@ -11352,7 +11381,8 @@ class TensorRtGraphBuilder {
     // and projection, two small products per layer) take the batched CUDA
     // GEMV over decode and verify rows too: TensorRT otherwise dequantizes
     // them every step and runs a generic matmul kernel, three launches where
-    // the plugin needs one. Over many rows they keep TensorRT's GEMM.
+    // the plugin needs one. Over many rows they run on the FP16 CUDA GEMM
+    // when LITERT_NVIDIA_TENSORRT_INT8_CUDA_GEMM is enabled.
     const bool byte_weights =
         op.Inputs()[1].ElementType() == litert::ElementType::Int8 &&
         op.Inputs()[1].HasWeights() &&
@@ -11391,12 +11421,15 @@ class TensorRtGraphBuilder {
       }
     }
     const bool blockwise = IsBlockwiseInt4Weights(op.Inputs()[1]);
+    const int cuda_gemm_bits =
+        op.Inputs()[1].ElementType() == litert::ElementType::Int4
+            ? 4
+            : (byte_weights ? 8 : 2);
     const bool cuda_gemm =
         !static_m_is_one &&
         CudaGemmTakes(
             rows, input->getDimensions().d[input->getDimensions().nbDims - 1],
-            op.Inputs()[1].ElementType() == litert::ElementType::Int4 ? 4 : 2,
-            blockwise ? 32 : 0);
+            cuda_gemm_bits, blockwise ? 32 : 0);
     // The few rows of a verify step run on the batched GEMV like decode.
     const bool cuda_batched_gemv =
         !static_m_is_one && rows > 1 && BatchedGemvTakes(rows);
@@ -11449,7 +11482,9 @@ class TensorRtGraphBuilder {
           (static_m_is_one || cuda_batched_gemv ||
            (cuda_gemm &&
             (GetCudaGemmMode() == CudaGemmMode::kAll || blockwise)))) ||
-         (byte_weights && (static_m_is_one || cuda_batched_gemv)))) {
+         (byte_weights &&
+          (static_m_is_one || cuda_batched_gemv ||
+           (cuda_gemm && GetCudaGemmMode() == CudaGemmMode::kAll))))) {
       LITERT_ASSIGN_OR_RETURN(input, AddCastTensor(input, compute_type));
       // The fused norm's kernel reads the norm's input; a product the CUDA
       // path declines falls back to TensorRT's lowering over the normed one.

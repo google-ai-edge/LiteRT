@@ -59,6 +59,9 @@ struct LiteRtNvidiaGemmShape {
   // quantization, one FP16 scale per block of 32 input dims ([channels,
   // input_size / 32]), applied to the weights as they are converted.
   int32_t scale_block;
+  // 0 or 4: signed INT4 weights (two nibbles per byte). 8: signed INT8
+  // per-channel weights (one byte per element, gate == 0, scale_block == 0).
+  int32_t weight_bits;
 };
 
 // rows a multiple of 128, input_size a multiple of 64, an even output_size,
@@ -74,8 +77,8 @@ extern "C" size_t LiteRtNvidiaSubbyteGemmWorkspaceBytes(
     const LiteRtNvidiaGemmShape* shape);
 
 // The bytes of the row-major weights the launch reads: [channels,
-// input_size / 2], with a gate the gate projection followed by the up
-// projection (2 * output_size channels).
+// input_size * weight_bits / 8], with a gate the gate projection followed by
+// the up projection (2 * output_size channels).
 extern "C" size_t LiteRtNvidiaSubbyteGemmWeightBytes(
     const LiteRtNvidiaGemmShape* shape);
 
@@ -202,6 +205,31 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GemmNormed(
     const float* norm_scale, float norm_eps, float norm_multiplier,
     const uint8_t* weights, const void* scales, void* output, void* workspace,
     cudaStream_t stream);
+
+// Whether the current device can run the INT8-weight FP16 tensor-core GEMM
+// (compute capability 8.0 or newer with at least 84 KB of opt-in shared memory
+// per block).
+extern "C" bool LiteRtNvidiaInt8WeightGemmAvailable();
+
+// FP16 tensor-core GEMM of BF16 activation rows with signed INT8 per-channel
+// row-major weights [output_size, input_size] and BF16 per-channel scales
+// (subbyte_gemm_w8.cu). Reuses the power-of-two FP16 activation pre-pass and
+// converts INT8 weights exactly to FP16 in registers. Selects a bit-identical
+// 64x64 tile when the 128x128 grid has fewer blocks than device SMs.
+extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int8GemmNormed(
+    const LiteRtNvidiaGemmShape* shape, const void* activation,
+    const float* norm_scale, float norm_eps, float norm_multiplier,
+    const uint8_t* weights, const void* scales, void* output, void* workspace,
+    cudaStream_t stream);
+
+// Same as LiteRtNvidiaLaunchBf16Int8GemmNormed with explicit tile selection:
+// `tile_size` == 0 selects automatically, 64 forces the 64x64 kernel, and 128
+// forces the 128x128 kernel.
+extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int8GemmNormedTile(
+    const LiteRtNvidiaGemmShape* shape, const void* activation,
+    const float* norm_scale, float norm_eps, float norm_multiplier,
+    const uint8_t* weights, const void* scales, void* output, void* workspace,
+    int32_t tile_size, cudaStream_t stream);
 
 // The same product on the int8 tensor cores (subbyte_gemm_int8.cu): int8
 // activations per block of 128 input dims, the 32 input dims with the largest

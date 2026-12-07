@@ -895,7 +895,9 @@ Workspace Layout(const LiteRtNvidiaGemmShape* shape) {
 
 extern "C" bool LiteRtNvidiaInt8GemmSupports(const LiteRtNvidiaGemmShape* shape) {
   using namespace litert::nvidia::int8_gemm;
-  return LiteRtNvidiaSubbyteGemmSupports(shape) && (shape->scale_block == 0 || shape->scale_block == 32) &&
+  return LiteRtNvidiaSubbyteGemmSupports(shape) &&
+         (shape->weight_bits == 0 || shape->weight_bits == 4) &&
+         (shape->scale_block == 0 || shape->scale_block == 32) &&
          shape->input_size % kChunk == 0 && shape->input_size <= kMaxInputSize;
 }
 

@@ -1164,7 +1164,12 @@ int ColumnTiles(const LiteRtNvidiaGemmShape& shape) {
 
 extern "C" bool LiteRtNvidiaSubbyteGemmSupports(
     const LiteRtNvidiaGemmShape* shape) {
-  return shape != nullptr && shape->rows > 0 &&
+  if (shape == nullptr) return false;
+  const bool int4 = shape->weight_bits == 0 || shape->weight_bits == 4;
+  const bool int8 = shape->weight_bits == 8 &&
+                    shape->gate == kLiteRtNvidiaGemmGateNone &&
+                    shape->scale_block == 0;
+  return (int4 || int8) && shape->rows > 0 &&
          shape->rows % kBlockRows == 0 && shape->input_size > 0 &&
          shape->input_size % kChunk == 0 && shape->output_size > 0 &&
          shape->output_size % 2 == 0 &&
@@ -1191,8 +1196,10 @@ extern "C" size_t LiteRtNvidiaSubbyteGemmWeightBytes(
   if (!LiteRtNvidiaSubbyteGemmSupports(shape)) {
     return 0;
   }
+  const size_t bits =
+      static_cast<size_t>(shape->weight_bits == 0 ? 4 : shape->weight_bits);
   return static_cast<size_t>(shape->gate != 0 ? 2 : 1) * shape->output_size *
-         (shape->input_size / 2);
+         shape->input_size * bits / 8;
 }
 
 extern "C" int32_t LiteRtNvidiaSubbyteGemmBlocks(
@@ -1239,9 +1246,11 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GemmNormed(
     const float* norm_scale, float norm_eps, float norm_multiplier,
     const uint8_t* weights, const void* scales, void* output, void* workspace,
     cudaStream_t stream) {
-  if (!LiteRtNvidiaSubbyteGemmSupports(shape) || activation == nullptr ||
-      weights == nullptr || scales == nullptr || output == nullptr ||
-      workspace == nullptr || (norm_scale != nullptr && norm_eps < 0.0f)) {
+  if (!LiteRtNvidiaSubbyteGemmSupports(shape) ||
+      (shape->weight_bits != 0 && shape->weight_bits != 4) ||
+      activation == nullptr || weights == nullptr || scales == nullptr ||
+      output == nullptr || workspace == nullptr ||
+      (norm_scale != nullptr && norm_eps < 0.0f)) {
     return cudaErrorInvalidValue;
   }
   const bool blockwise = shape->scale_block == 32;
@@ -1336,8 +1345,10 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GroupedGemm(
     const LiteRtNvidiaGemmShape* shape,
     const LiteRtNvidiaGroupedGemmWeights* weights, const void* scaled,
     const float* row_scale, void* output, cudaStream_t stream) {
-  if (!LiteRtNvidiaSubbyteGemmSupports(shape) || weights == nullptr ||
-      weights->gate == nullptr || weights->gate_scales == nullptr ||
+  if (!LiteRtNvidiaSubbyteGemmSupports(shape) ||
+      (shape->weight_bits != 0 && shape->weight_bits != 4) ||
+      weights == nullptr || weights->gate == nullptr ||
+      weights->gate_scales == nullptr ||
       (shape->gate != 0 &&
        (weights->up == nullptr || weights->up_scales == nullptr)) ||
       (weights->gather_rows != 0 && weights->row_source == nullptr) ||

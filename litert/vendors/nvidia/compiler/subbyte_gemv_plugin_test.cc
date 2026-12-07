@@ -753,5 +753,215 @@ TEST(SubbyteGemvPluginTest, RowPositionsAreTheGemms) {
   EXPECT_EQ(create(/*gemm=*/false, /*row_positions=*/true), nullptr);
 }
 
+TEST(SubbyteGemvPluginTest, Int8ManyRowsRunAsGemmAndShareHolder) {
+  // One INT64 holder feeds both a decode GEMV (1 row) and a prefill GEMM
+  // (128 rows) over the same signed INT8 per-channel weights [260, 256], with
+  // no new serialized plugin fields (still 13).
+  constexpr int32_t kChannels = 260;
+  constexpr int32_t kColumns = 256;
+  constexpr int32_t kGemmRows = 128;
+  constexpr int64_t kGranule = 16;
+  constexpr int64_t kWeightOffset = 128;
+  const int64_t weight_bytes = static_cast<int64_t>(kChannels) * kColumns;
+  const int64_t segment_bytes =
+      (kWeightOffset + weight_bytes + 127) / 128 * 128;
+
+  std::vector<uint64_t> holder((segment_bytes + kGranule) / 8,
+                               0xa5a5a5a5a5a5a5a5ull);
+  auto* holder_bytes = reinterpret_cast<uint8_t*>(holder.data());
+  uint32_t state = 88081u;
+  const auto next = [&]() {
+    state = state * 1664525u + 1013904223u;
+    return state >> 8;
+  };
+  for (int64_t i = 0; i < weight_bytes; ++i) {
+    holder_bytes[kWeightOffset + i] = static_cast<uint8_t>(next());
+  }
+  std::vector<uint16_t> scales(kChannels);
+  for (auto& s : scales) {
+    s = FloatToBf16Bits(0.002f + static_cast<float>(next() % 8) / 2048.0f);
+  }
+  std::vector<uint16_t> decode_act(kColumns);
+  std::vector<uint16_t> prefill_act(static_cast<size_t>(kGemmRows) * kColumns);
+  for (auto& v : decode_act) {
+    v = FloatToBf16Bits(static_cast<float>(next() % 2048) / 512.0f - 2.0f);
+  }
+  for (auto& v : prefill_act) {
+    v = FloatToBf16Bits(static_cast<float>(next() % 2048) / 512.0f - 2.0f);
+  }
+
+  std::unique_ptr<nvinfer1::IPluginV3> gemv_plugin(CreateSubbyteGemvPlugin(
+      /*bit_width=*/8, kChannels, kColumns, /*gate=*/0, /*gemm=*/false,
+      kWeightOffset, kGranule));
+  std::unique_ptr<nvinfer1::IPluginV3> gemm_plugin(CreateSubbyteGemvPlugin(
+      /*bit_width=*/8, kChannels, kColumns, /*gate=*/0, /*gemm=*/true,
+      kWeightOffset, kGranule));
+  ASSERT_NE(gemv_plugin, nullptr);
+  ASSERT_NE(gemm_plugin, nullptr);
+  const auto* gemm_fields = static_cast<nvinfer1::IPluginV3OneRuntime*>(
+                                gemm_plugin->getCapabilityInterface(
+                                    nvinfer1::PluginCapabilityType::kRUNTIME))
+                                ->getFieldsToSerialize();
+  ASSERT_NE(gemm_fields, nullptr);
+  EXPECT_EQ(gemm_fields->nbFields, 13);
+
+  TestLogger logger;
+  std::unique_ptr<nvinfer1::IBuilder> builder(
+      nvinfer1::createInferBuilder(logger));
+  ASSERT_NE(builder, nullptr);
+  std::unique_ptr<nvinfer1::INetworkDefinition> network(
+      builder->createNetworkV2(/*flags=*/0));
+  ASSERT_NE(network, nullptr);
+  auto* row_in = network->addInput("row", nvinfer1::DataType::kBF16,
+                                   nvinfer1::Dims{2, {1, kColumns}});
+  auto* rows_in =
+      network->addInput("rows", nvinfer1::DataType::kBF16,
+                        nvinfer1::Dims{3, {1, kGemmRows, kColumns}});
+  auto* holder_layer = network->addConstant(
+      nvinfer1::Dims{1, {static_cast<int32_t>(holder.size())}},
+      nvinfer1::Weights{nvinfer1::DataType::kINT64, holder.data(),
+                        static_cast<int64_t>(holder.size())});
+  auto* scale_layer = network->addConstant(
+      nvinfer1::Dims{1, {kChannels}},
+      nvinfer1::Weights{nvinfer1::DataType::kBF16, scales.data(), kChannels});
+  ASSERT_NE(row_in, nullptr);
+  ASSERT_NE(rows_in, nullptr);
+  ASSERT_NE(holder_layer, nullptr);
+  ASSERT_NE(scale_layer, nullptr);
+
+  nvinfer1::ITensor* gemv_inputs[] = {row_in, holder_layer->getOutput(0),
+                                      scale_layer->getOutput(0)};
+  nvinfer1::ITensor* gemm_inputs[] = {rows_in, holder_layer->getOutput(0),
+                                      scale_layer->getOutput(0)};
+  auto* gemv_layer = tensorrt_rtx_1_5_0_99::AddPluginV3(
+      *network, gemv_inputs, std::size(gemv_inputs), *gemv_plugin);
+  auto* gemm_layer = tensorrt_rtx_1_5_0_99::AddPluginV3(
+      *network, gemm_inputs, std::size(gemm_inputs), *gemm_plugin);
+  ASSERT_NE(gemv_layer, nullptr);
+  ASSERT_NE(gemm_layer, nullptr);
+  auto* gemv_out = gemv_layer->getOutput(0);
+  auto* gemm_out = gemm_layer->getOutput(0);
+  gemv_out->setName("gemv_out");
+  gemm_out->setName("gemm_out");
+  network->markOutput(*gemv_out);
+  network->markOutput(*gemm_out);
+
+  std::unique_ptr<nvinfer1::IBuilderConfig> config(
+      builder->createBuilderConfig());
+  ASSERT_NE(config, nullptr);
+  std::unique_ptr<nvinfer1::IHostMemory> serialized(
+      builder->buildSerializedNetwork(*network, *config));
+  ASSERT_NE(serialized, nullptr);
+  network.reset();
+  gemv_plugin.reset();
+  gemm_plugin.reset();
+
+  std::unique_ptr<nvinfer1::IRuntime> runtime(
+      nvinfer1::createInferRuntime(logger));
+  ASSERT_NE(runtime, nullptr);
+  std::unique_ptr<nvinfer1::ICudaEngine> engine(
+      runtime->deserializeCudaEngine(serialized->data(), serialized->size()));
+  ASSERT_NE(engine, nullptr);
+  std::unique_ptr<nvinfer1::IExecutionContext> context(
+      engine->createExecutionContext());
+  ASSERT_NE(context, nullptr);
+
+  uint16_t* d_row = nullptr;
+  uint16_t* d_rows = nullptr;
+  uint16_t* d_gemv_out = nullptr;
+  uint16_t* d_gemm_out = nullptr;
+  const size_t gemm_out_count = static_cast<size_t>(kGemmRows) * kChannels;
+  ASSERT_EQ(cudaMalloc(reinterpret_cast<void**>(&d_row),
+                       decode_act.size() * sizeof(uint16_t)),
+            cudaSuccess);
+  ASSERT_EQ(cudaMalloc(reinterpret_cast<void**>(&d_rows),
+                       prefill_act.size() * sizeof(uint16_t)),
+            cudaSuccess);
+  ASSERT_EQ(cudaMalloc(reinterpret_cast<void**>(&d_gemv_out),
+                       kChannels * sizeof(uint16_t)),
+            cudaSuccess);
+  ASSERT_EQ(cudaMalloc(reinterpret_cast<void**>(&d_gemm_out),
+                       gemm_out_count * sizeof(uint16_t)),
+            cudaSuccess);
+  ASSERT_EQ(
+      cudaMemcpy(d_row, decode_act.data(), decode_act.size() * sizeof(uint16_t),
+                 cudaMemcpyHostToDevice),
+      cudaSuccess);
+  ASSERT_EQ(
+      cudaMemcpy(d_rows, prefill_act.data(),
+                 prefill_act.size() * sizeof(uint16_t), cudaMemcpyHostToDevice),
+      cudaSuccess);
+  ASSERT_TRUE(context->setTensorAddress("row", d_row));
+  ASSERT_TRUE(context->setTensorAddress("rows", d_rows));
+  ASSERT_TRUE(context->setTensorAddress("gemv_out", d_gemv_out));
+  ASSERT_TRUE(context->setTensorAddress("gemm_out", d_gemm_out));
+  ASSERT_TRUE(context->enqueueV3(/*stream=*/nullptr));
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+  std::vector<uint16_t> actual_gemv(kChannels);
+  std::vector<uint16_t> actual_gemm(gemm_out_count);
+  ASSERT_EQ(cudaMemcpy(actual_gemv.data(), d_gemv_out,
+                       kChannels * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  ASSERT_EQ(
+      cudaMemcpy(actual_gemm.data(), d_gemm_out,
+                 gemm_out_count * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+      cudaSuccess);
+  cudaFree(d_row);
+  cudaFree(d_rows);
+  cudaFree(d_gemv_out);
+  cudaFree(d_gemm_out);
+
+  const auto* weights =
+      reinterpret_cast<const int8_t*>(holder_bytes + kWeightOffset);
+  const auto check_row = [&](const uint16_t* act_row, const uint16_t* got_row) {
+    double err_sq = 0.0;
+    double ref_sq = 0.0;
+    for (int ch = 0; ch < kChannels; ++ch) {
+      double sum = 0.0;
+      for (int c = 0; c < kColumns; ++c) {
+        sum += static_cast<double>(Bf16BitsToFloat(act_row[c])) *
+               weights[static_cast<size_t>(ch) * kColumns + c];
+      }
+      const double expected = sum * Bf16BitsToFloat(scales[ch]);
+      const double got = Bf16BitsToFloat(got_row[ch]);
+      err_sq += (got - expected) * (got - expected);
+      ref_sq += expected * expected;
+    }
+    EXPECT_LE(std::sqrt(err_sq), 3.0e-3 * std::sqrt(ref_sq));
+  };
+  check_row(decode_act.data(), actual_gemv.data());
+  for (int r : {0, 1, 63, 64, 127}) {
+    check_row(prefill_act.data() + static_cast<size_t>(r) * kColumns,
+              actual_gemm.data() + static_cast<size_t>(r) * kChannels);
+  }
+
+  // Invalid INT8 GEMM configurations are rejected.
+  EXPECT_EQ(CreateSubbyteGemvPlugin(
+                /*bit_width=*/8, kChannels, kColumns,
+                /*gate=*/kLiteRtNvidiaGemmGateSilu, /*gemm=*/true),
+            nullptr);
+  EXPECT_EQ(CreateSubbyteGemvPlugin(
+                /*bit_width=*/8, kChannels, kColumns, /*gate=*/0, /*gemm=*/true,
+                0, 0, /*scale_block=*/32),
+            nullptr);
+  EXPECT_EQ(CreateSubbyteGemvPlugin(
+                /*bit_width=*/8, kChannels, kColumns, /*gate=*/0, /*gemm=*/true,
+                0, 0, 0, -1, -1.0f, 1.0f, /*row_positions=*/true),
+            nullptr);
+  EXPECT_EQ(CreateSubbyteGemvPlugin(
+                /*bit_width=*/8, kChannels, kColumns, /*gate=*/0, /*gemm=*/true,
+                0, 0, 0, -1, /*norm_eps=*/1e-6f),
+            nullptr);
+  EXPECT_EQ(CreateSubbyteGemvPlugin(
+                /*bit_width=*/8, /*rows=*/129, kColumns, /*gate=*/0,
+                /*gemm=*/true),
+            nullptr);
+  EXPECT_EQ(CreateSubbyteGemvPlugin(
+                /*bit_width=*/8, kChannels, /*columns=*/48, /*gate=*/0,
+                /*gemm=*/true),
+            nullptr);
+}
+
 }  // namespace
 }  // namespace litert::nvidia

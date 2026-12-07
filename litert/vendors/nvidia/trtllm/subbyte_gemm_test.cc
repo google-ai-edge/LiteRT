@@ -1099,4 +1099,278 @@ TEST(SubbyteGemmTest, GroupedGemmOverHostMemoryMatchesDeviceMemory) {
   }
 }
 
+void RunInt8WeightCase(const Case& test_case, bool normed = false) {
+  const auto& shape = test_case.shape;
+  SCOPED_TRACE(::testing::Message()
+               << "rows=" << shape.rows << " input_size=" << shape.input_size
+               << " output_size=" << shape.output_size
+               << " kind=" << static_cast<int>(test_case.rows)
+               << " scale=" << test_case.scale << " normed=" << normed);
+  ASSERT_TRUE(LiteRtNvidiaSubbyteGemmSupports(&shape));
+  ASSERT_FALSE(LiteRtNvidiaInt8GemmSupports(&shape));
+  ASSERT_EQ(LiteRtNvidiaInt8GemmWorkspaceBytes(&shape), 0u);
+  const int input = shape.input_size;
+  const int output = shape.output_size;
+  uint32_t state = 314159265u + shape.rows * 17 + input * 31 + output;
+  const auto next = [&]() -> float {
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    return static_cast<float>(state >> 8) / 8388608.0f - 1.0f;  // [-1, 1)
+  };
+  std::vector<uint16_t> activation(static_cast<size_t>(shape.rows) * input);
+  for (size_t i = 0; i < activation.size(); ++i) {
+    const size_t row = i / input;
+    float value = next() * test_case.scale;
+    if (test_case.rows == Rows::kOutliers) {
+      value *= 1.0f + static_cast<float>(row % 7) * 3.0f;
+      if (i % 997 == 0) value *= 40.0f;
+    } else if (test_case.rows == Rows::kSparse) {
+      if (row % 5 == 3 || i % 11 != 0) value = 0.0f;
+    }
+    activation[i] = FloatToBf16Bits(value);
+  }
+  std::vector<int8_t> weights(static_cast<size_t>(output) * input);
+  for (auto& w : weights) {
+    state = state * 1664525u + 1013904223u;
+    w = static_cast<int8_t>(state >> 24);
+  }
+  std::vector<uint16_t> scales(output);
+  for (auto& scale : scales) {
+    scale = FloatToBf16Bits(0.002f + 0.004f * std::fabs(next()));
+  }
+  std::vector<float> norm_scale;
+  CudaAllocation norm_scale_device;
+  constexpr float kNormEps = 1e-6f;
+  constexpr float kNormMultiplier = 0.75f;
+  if (normed) {
+    norm_scale.resize(input);
+    for (float& s : norm_scale) {
+      s = 0.5f + 0.5f * next();
+    }
+    norm_scale_device = Upload(norm_scale);
+  }
+
+  ASSERT_EQ(LiteRtNvidiaSubbyteGemmWeightBytes(&shape), weights.size());
+  const size_t workspace_bytes = LiteRtNvidiaSubbyteGemmWorkspaceBytes(&shape);
+  ASSERT_GT(workspace_bytes, 0u);
+  auto activation_device = Upload(activation);
+  auto weights_device = Upload(weights);
+  auto scales_device = Upload(scales);
+  const size_t output_bytes =
+      static_cast<size_t>(shape.rows) * output * sizeof(uint16_t);
+  auto output_device = AllocateCuda(output_bytes);
+  auto workspace = AllocateCuda(workspace_bytes);
+  ASSERT_EQ(cudaMemset(output_device.get(), 0xff, output_bytes), cudaSuccess);
+  ASSERT_EQ(
+      LiteRtNvidiaLaunchBf16Int8GemmNormed(
+          &shape, activation_device.get(),
+          normed ? static_cast<const float*>(norm_scale_device.get()) : nullptr,
+          normed ? kNormEps : 0.0f, normed ? kNormMultiplier : 1.0f,
+          static_cast<const uint8_t*>(weights_device.get()),
+          scales_device.get(), output_device.get(), workspace.get(),
+          /*stream=*/nullptr),
+      cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  std::vector<uint16_t> actual(static_cast<size_t>(shape.rows) * output);
+  ASSERT_EQ(cudaMemcpy(actual.data(), output_device.get(), output_bytes,
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+
+  for (int row = 0; row < shape.rows; ++row) {
+    if (row != 0 && row != 63 && row != 64 && row != 127 &&
+        row != shape.rows - 128 && row != shape.rows - 1 && row % 193 != 0) {
+      continue;
+    }
+    std::vector<double> row_x(input);
+    double sum_sq = 0.0;
+    for (int k = 0; k < input; ++k) {
+      row_x[k] =
+          Bf16BitsToFloat(activation[static_cast<size_t>(row) * input + k]);
+      sum_sq += row_x[k] * row_x[k];
+    }
+    if (normed) {
+      const double factor =
+          kNormMultiplier / std::sqrt(sum_sq / input + kNormEps);
+      for (int k = 0; k < input; ++k) {
+        row_x[k] *= factor * norm_scale[k];
+      }
+    }
+    double error = 0.0;
+    double rounding = 0.0;
+    double norm = 0.0;
+    for (int n = 0; n < output; ++n) {
+      const int8_t* row_w = weights.data() + static_cast<size_t>(n) * input;
+      double sum = 0.0;
+      for (int k = 0; k < input; ++k) {
+        sum += row_x[k] * static_cast<double>(row_w[k]);
+      }
+      const double expected = sum * Bf16BitsToFloat(scales[n]);
+      const double value =
+          Bf16BitsToFloat(actual[static_cast<size_t>(row) * output + n]);
+      ASSERT_TRUE(std::isfinite(value)) << "row=" << row << " channel=" << n;
+      const double rounded =
+          Bf16BitsToFloat(FloatToBf16Bits(static_cast<float>(expected)));
+      error += (value - expected) * (value - expected);
+      rounding += (rounded - expected) * (rounded - expected);
+      norm += expected * expected;
+    }
+    if (norm == 0.0) {
+      EXPECT_EQ(error, 0.0) << "row=" << row;
+      continue;
+    }
+    EXPECT_LE(std::sqrt(error),
+              1.5 * std::sqrt(rounding) + 1e-4 * std::sqrt(norm))
+        << "row=" << row << " relative error " << std::sqrt(error / norm)
+        << ", of rounding " << std::sqrt(rounding / norm);
+  }
+}
+
+TEST(SubbyteGemmTest, Int8WeightGemmSupportsAndRejects) {
+  const auto supports = [](LiteRtNvidiaGemmShape shape) {
+    return LiteRtNvidiaSubbyteGemmSupports(&shape);
+  };
+  EXPECT_TRUE(supports({1024, 8192, 260, kLiteRtNvidiaGemmGateNone, 0, 8}));
+  EXPECT_TRUE(supports({128, 64, 2, kLiteRtNvidiaGemmGateNone, 0, 8}));
+  EXPECT_FALSE(supports({1024, 256, 256, kLiteRtNvidiaGemmGateSilu, 0, 8}));
+  EXPECT_FALSE(supports({1024, 256, 256, kLiteRtNvidiaGemmGateNone, 32, 8}));
+  EXPECT_FALSE(supports({1024, 256, 255, kLiteRtNvidiaGemmGateNone, 0, 8}));
+  EXPECT_FALSE(supports({1024, 96, 256, kLiteRtNvidiaGemmGateNone, 0, 8}));
+  EXPECT_FALSE(supports({64, 256, 256, kLiteRtNvidiaGemmGateNone, 0, 8}));
+  EXPECT_FALSE(supports({128, 256, 256, kLiteRtNvidiaGemmGateNone, 0, 2}));
+  EXPECT_FALSE(supports({128, 256, 256, kLiteRtNvidiaGemmGateNone, 0, 16}));
+
+  const LiteRtNvidiaGemmShape w8 = {1024, 8192, 260, kLiteRtNvidiaGemmGateNone,
+                                    0,    8};
+  EXPECT_EQ(LiteRtNvidiaSubbyteGemmWeightBytes(&w8), 260u * 8192);
+  EXPECT_GT(LiteRtNvidiaSubbyteGemmWorkspaceBytes(&w8), 0u);
+  EXPECT_FALSE(LiteRtNvidiaInt8GemmSupports(&w8));
+  EXPECT_EQ(LiteRtNvidiaInt8GemmWorkspaceBytes(&w8), 0u);
+
+  uint16_t sentinel = 0;
+  uint8_t byte_sentinel = 0;
+  // INT4 launcher refuses weight_bits == 8; INT8 launcher refuses weight_bits
+  // != 8 and invalid tile sizes.
+  EXPECT_EQ(
+      LiteRtNvidiaLaunchBf16Int4Gemm(&w8, &sentinel, &byte_sentinel, &sentinel,
+                                     &sentinel, &sentinel, nullptr),
+      cudaErrorInvalidValue);
+  const LiteRtNvidiaGemmShape w4 = {128, 256, 128, kLiteRtNvidiaGemmGateNone,
+                                    0,   4};
+  EXPECT_EQ(LiteRtNvidiaLaunchBf16Int8GemmNormed(
+                &w4, &sentinel, nullptr, 0.0f, 1.0f, &byte_sentinel, &sentinel,
+                &sentinel, &sentinel, nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaLaunchBf16Int8GemmNormedTile(
+                &w8, &sentinel, nullptr, 0.0f, 1.0f, &byte_sentinel, &sentinel,
+                &sentinel, &sentinel, /*tile_size=*/32, nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaLaunchBf16Int8GemmNormed(
+                &w8, nullptr, nullptr, 0.0f, 1.0f, &byte_sentinel, &sentinel,
+                &sentinel, &sentinel, nullptr),
+            cudaErrorInvalidValue);
+}
+
+TEST(SubbyteGemmTest, Int8WeightGemmMatchesReference) {
+  ASSERT_TRUE(LiteRtNvidiaInt8WeightGemmAvailable());
+  const Case cases[] = {
+      // Small-N, large-K and full-tile projection geometries.
+      {{1024, 8192, 260, kLiteRtNvidiaGemmGateNone, 0, 8},
+       Rows::kUniform,
+       1.0f},
+      {{1024, 8192, 256, kLiteRtNvidiaGemmGateNone, 0, 8},
+       Rows::kOutliers,
+       1.0f},
+      {{1024, 256, 8192, kLiteRtNvidiaGemmGateNone, 0, 8},
+       Rows::kUniform,
+       1.0f},
+      {{1024, 2048, 1280, kLiteRtNvidiaGemmGateNone, 0, 8},
+       Rows::kOutliers,
+       1.0f},
+      {{1024, 512, 2048, kLiteRtNvidiaGemmGateNone, 0, 8}, Rows::kSparse, 1.0f},
+      {{1024, 2048, 640, kLiteRtNvidiaGemmGateNone, 0, 8},
+       Rows::kUniform,
+       1.0f},
+      {{1024, 2048, 10240, kLiteRtNvidiaGemmGateNone, 0, 8},
+       Rows::kUniform,
+       1.0f},
+      // Odd and single chunk counts, plus huge and tiny activation magnitudes.
+      {{128, 64, 66, kLiteRtNvidiaGemmGateNone, 0, 8}, Rows::kUniform, 1.0f},
+      {{128, 192, 130, kLiteRtNvidiaGemmGateNone, 0, 8}, Rows::kUniform, 3e6f},
+      {{256, 704, 260, kLiteRtNvidiaGemmGateNone, 0, 8}, Rows::kUniform, 1e-9f},
+  };
+  for (const Case& c : cases) {
+    ASSERT_NO_FATAL_FAILURE(RunInt8WeightCase(c));
+  }
+  ASSERT_NO_FATAL_FAILURE(RunInt8WeightCase(
+      {{256, 256, 260, kLiteRtNvidiaGemmGateNone, 0, 8}, Rows::kOutliers, 1.0f},
+      /*normed=*/true));
+}
+
+TEST(SubbyteGemmTest, Int8WeightSmallAndLargeTilesAreBitIdentical) {
+  ASSERT_TRUE(LiteRtNvidiaInt8WeightGemmAvailable());
+  const LiteRtNvidiaGemmShape shapes[] = {
+      {128, 192, 260, kLiteRtNvidiaGemmGateNone, 0, 8},
+      {256, 512, 66, kLiteRtNvidiaGemmGateNone, 0, 8},
+      {1024, 256, 512, kLiteRtNvidiaGemmGateNone, 0, 8},
+  };
+  for (const LiteRtNvidiaGemmShape& shape : shapes) {
+    SCOPED_TRACE(::testing::Message()
+                 << "rows=" << shape.rows << " in=" << shape.input_size
+                 << " out=" << shape.output_size);
+    uint32_t state =
+        55112233u + shape.rows + shape.input_size + shape.output_size;
+    const auto next = [&]() -> float {
+      state ^= state << 13;
+      state ^= state >> 17;
+      state ^= state << 5;
+      return static_cast<float>(state >> 8) / 8388608.0f - 1.0f;
+    };
+    std::vector<uint16_t> activation(static_cast<size_t>(shape.rows) *
+                                     shape.input_size);
+    for (auto& value : activation) {
+      value = FloatToBf16Bits(next() * 2.0f);
+    }
+    std::vector<int8_t> weights(static_cast<size_t>(shape.output_size) *
+                                shape.input_size);
+    for (auto& w : weights) {
+      state = state * 1664525u + 1013904223u;
+      w = static_cast<int8_t>(state >> 24);
+    }
+    std::vector<uint16_t> scales(shape.output_size);
+    for (auto& scale : scales) {
+      scale = FloatToBf16Bits(0.002f + 0.004f * std::fabs(next()));
+    }
+    auto d_act = Upload(activation);
+    auto d_weights = Upload(weights);
+    auto d_scales = Upload(scales);
+    const size_t out_count =
+        static_cast<size_t>(shape.rows) * shape.output_size;
+    auto d_small = AllocateCuda(out_count * sizeof(uint16_t));
+    auto d_large = AllocateCuda(out_count * sizeof(uint16_t));
+    auto workspace =
+        AllocateCuda(LiteRtNvidiaSubbyteGemmWorkspaceBytes(&shape));
+    ASSERT_EQ(LiteRtNvidiaLaunchBf16Int8GemmNormedTile(
+                  &shape, d_act.get(), nullptr, 0.0f, 1.0f,
+                  static_cast<const uint8_t*>(d_weights.get()), d_scales.get(),
+                  d_small.get(), workspace.get(), /*tile_size=*/64, nullptr),
+              cudaSuccess);
+    ASSERT_EQ(LiteRtNvidiaLaunchBf16Int8GemmNormedTile(
+                  &shape, d_act.get(), nullptr, 0.0f, 1.0f,
+                  static_cast<const uint8_t*>(d_weights.get()), d_scales.get(),
+                  d_large.get(), workspace.get(), /*tile_size=*/128, nullptr),
+              cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    std::vector<uint16_t> small_out(out_count);
+    std::vector<uint16_t> large_out(out_count);
+    ASSERT_EQ(cudaMemcpy(small_out.data(), d_small.get(),
+                         out_count * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(large_out.data(), d_large.get(),
+                         out_count * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_EQ(small_out, large_out);
+  }
+}
+
 }  // namespace

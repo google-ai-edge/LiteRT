@@ -50,6 +50,7 @@ cuda_library(
         "quant_linear.cu",
         "subbyte_gemm.cu",
         "subbyte_gemm_int8.cu",
+        "subbyte_gemm_w8.cu",
         "tiled_attention.cu",
     ],
     hdrs = [
