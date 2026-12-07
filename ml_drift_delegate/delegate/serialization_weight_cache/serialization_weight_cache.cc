@@ -500,13 +500,38 @@ absl::Status SerializationWeightCache::LookUp(uint32_t global_tensor_id,
 absl::Status SerializationWeightCache::Insert(
     uint32_t global_tensor_id, bool is_quantization_param_tensor,
     const TensorDescriptor& tensor_desc) {
-  const size_t size = tensor_desc.GetData().size();
-  return InsertWithWriter(
-      global_tensor_id, is_quantization_param_tensor, tensor_desc, size,
-      [&](absl::Span<uint8_t> staging) -> absl::Status {
-        absl::c_copy(tensor_desc.GetData(), staging.begin());
-        return absl::OkStatus();
-      });
+  return InsertFromSpan(global_tensor_id, is_quantization_param_tensor,
+                        tensor_desc, tensor_desc.GetData());
+}
+
+absl::Status SerializationWeightCache::InsertFromSpan(
+    uint32_t global_tensor_id, bool is_quantization_param_tensor,
+    const TensorDescriptor& tensor_desc, absl::Span<const uint8_t> data) {
+  if (!IsBuilding()) {
+    return absl::InvalidArgumentError(
+        "Cannot insert a buffer in a cache that is not building.");
+  }
+
+  if (auto offset_it = global_tensor_id_to_cache_entry_.find(
+          CacheKey{global_tensor_id, is_quantization_param_tensor});
+      offset_it != global_tensor_id_to_cache_entry_.end()) {
+    return absl::InvalidArgumentError("Tensor already exists in cache.");
+  }
+
+  TensorDescriptor tensor_desc_without_data;
+  tensor_desc.CopyWithoutData(&tensor_desc_without_data);
+
+  BufferLocation location;
+  ABSL_RETURN_IF_ERROR(builder_.Append(
+      global_tensor_id, is_quantization_param_tensor, tensor_desc_without_data,
+      data.data(), data.size(), location));
+
+  global_tensor_id_to_cache_entry_.emplace(
+      std::piecewise_construct,
+      std::forward_as_tuple(global_tensor_id, is_quantization_param_tensor),
+      std::forward_as_tuple(std::move(location),
+                            std::move(tensor_desc_without_data)));
+  return absl::OkStatus();
 }
 
 absl::Status SerializationWeightCache::InsertWithWriter(

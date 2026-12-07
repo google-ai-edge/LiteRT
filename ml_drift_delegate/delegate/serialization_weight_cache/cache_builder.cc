@@ -117,6 +117,14 @@ absl::Status CacheBuilder::Start(absl::string_view path,
 
 absl::Status CacheBuilder::StartInternal(uint64_t unique_model_identifier,
                                          bool append) {
+#if defined(__APPLE__)
+  if (!IsInMemoryCachePath(file_path_)) {
+    // Bypass macOS's unified buffer cache while writing multi-GB packed weight
+    // caches so cold-start cache creation does not evict active model/runtime
+    // pages on 16-24 GB UMA Macs.
+    fcntl(fd_.Value(), F_NOCACHE, 1);
+  }
+#endif
   header_base_offset_ = Align(sizeof(MLDriftCacheHeader), kMinAlignment);
 
   unique_model_identifier_ = unique_model_identifier;
@@ -423,11 +431,18 @@ absl::Status CacheBuilder::StopBuildStep() {
 
   first_write_done_ = true;
   buffer_fb_list_changed_ = false;
-  // Free the temporary data buffer to avoid holding large weights in memory
-  // during execution. This may cause re-allocations if another build step
-  // is started, but it's a good trade-off to save memory during execution.
+  // Free the temporary data buffer and flatbuffer builder scratch allocations
+  // to avoid holding large weights or metadata heaps in memory during
+  // execution. This may cause re-allocations if another build step is started,
+  // but it's a good trade-off to save memory during execution.
   data_.reset(nullptr);
   capacity_ = 0;
+  flatbuffers::FlatBufferBuilder().Swap(builder_);
+  std::vector<flatbuffers::Offset<ml_drift::cache::schema::Buffer>>().swap(
+      buffer_fb_list_);
+  std::vector<
+      flatbuffers::Offset<ml_drift::cache::schema::SubgraphBufferList>>()
+      .swap(other_subgraphs_offsets_);
 
   return absl::OkStatus();
 }
