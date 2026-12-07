@@ -42,12 +42,44 @@
 
 namespace {
 
+class ScopedTestEnv {
+ public:
+  ScopedTestEnv(const char* name, const char* value) : name_(name) {
+    if (const char* prev = std::getenv(name_)) {
+      had_previous_ = true;
+      previous_ = prev;
+    }
+    if (value != nullptr) {
+      setenv(name_, value, 1);
+    } else {
+      unsetenv(name_);
+    }
+  }
+  ~ScopedTestEnv() {
+    if (had_previous_) {
+      setenv(name_, previous_.c_str(), 1);
+    } else {
+      unsetenv(name_);
+    }
+  }
+  ScopedTestEnv(const ScopedTestEnv&) = delete;
+  ScopedTestEnv& operator=(const ScopedTestEnv&) = delete;
+
+ private:
+  const char* name_;
+  bool had_previous_ = false;
+  std::string previous_;
+};
+
 class CompilerAotTest : public testing::Test {
  protected:
   void SetUp() override {
     const char* root = std::getenv("TEST_TMPDIR");
-    ASSERT_NE(root, nullptr);
-    std::string pattern = std::string(root) + "/nvidia-aot-XXXXXX";
+    const std::filesystem::path base_dir =
+        (root != nullptr && root[0] != '\0')
+            ? std::filesystem::path(root)
+            : std::filesystem::temp_directory_path();
+    std::string pattern = (base_dir / "nvidia-aot-XXXXXX").string();
     ASSERT_NE(mkdtemp(pattern.data()), nullptr);
     directory_ = pattern;
     source_ = directory_ / "model.bin";
@@ -429,7 +461,8 @@ TEST_F(CompilerAotTest, DefaultPolicyTakesThePositionPreambleOfQsaGraphs) {
 }
 
 TEST_F(CompilerAotTest, NonAotStillSharesOneWeightStoreAcrossEngines) {
-  ASSERT_EQ(unsetenv("LITERT_NVIDIA_TENSORRT_AOT_CACHE_DIR"), 0);
+  ScopedTestEnv aot_cache_dir("LITERT_NVIDIA_TENSORRT_AOT_CACHE_DIR", nullptr);
+  ScopedTestEnv shared_weights("LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS", "1");
   LiteRtModelT model;
   AddPartition(model);
   AddPartition(model);

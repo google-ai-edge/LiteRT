@@ -85,6 +85,32 @@ class ScopedTestEnv {
   std::optional<std::string> previous_;
 };
 
+class DefaultTestEnvironment : public ::testing::Environment {
+ public:
+  void SetUp() override {
+    envs_.push_back(std::make_unique<ScopedTestEnv>(
+        "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS", "bf16"));
+    envs_.push_back(std::make_unique<ScopedTestEnv>(
+        "LITERT_NVIDIA_TENSORRT_PREDEQUANTIZE_FC_WEIGHTS", "0"));
+    envs_.push_back(std::make_unique<ScopedTestEnv>(
+        "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS", "0"));
+#ifdef LITERT_NVIDIA_TEST_REAL_ROWS_OFF
+    envs_.push_back(std::make_unique<ScopedTestEnv>(
+        "LITERT_NVIDIA_GEMM_INT8_REAL_ROWS", "0"));
+#endif
+  }
+
+  void TearDown() override {
+    while (!envs_.empty()) envs_.pop_back();
+  }
+
+ private:
+  std::vector<std::unique_ptr<ScopedTestEnv>> envs_;
+};
+
+[[maybe_unused]] const ::testing::Environment* const kDefaultTestEnvironment =
+    ::testing::AddGlobalTestEnvironment(new DefaultTestEnvironment());
+
 // Packs signed INT4 values two per byte, low nibble first (TFLite layout).
 std::vector<uint8_t> PackInt4(const std::vector<int8_t>& values) {
   std::vector<uint8_t> packed((values.size() + 1) / 2);

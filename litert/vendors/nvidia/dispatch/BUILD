@@ -512,6 +512,7 @@ cc_test(
         "//litert/core/util:tensor_type_util",
         "//litert/vendors/c:litert_dispatch_c_api",
         "//litert/vendors/nvidia:bytecode",
+        "//litert/vendors/nvidia:windows_compat",
         "//litert/vendors/nvidia/compiler:quant_attention_test_graph",
         "//litert/vendors/nvidia/compiler:tensorrt_graph_builder",
         "//litert/vendors/nvidia/trtllm:quant_attention_reference",

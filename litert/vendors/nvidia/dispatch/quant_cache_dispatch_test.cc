@@ -26,9 +26,12 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <initializer_list>
+#include <optional>
+#include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -46,6 +49,7 @@
 #include "litert/vendors/nvidia/compiler/quant_attention_test_graph.h"
 #include "litert/vendors/nvidia/compiler/tensorrt_graph_builder.h"
 #include "litert/vendors/nvidia/trtllm/quant_attention_reference.h"
+#include "litert/vendors/nvidia/windows_compat.h"
 
 namespace litert::nvidia {
 namespace {
@@ -115,9 +119,41 @@ LiteRtRuntimeContext RuntimeContext() {
   return context;
 }
 
+class ScopedTestEnv {
+ public:
+  ScopedTestEnv(const char* name, const char* value) : name_(name) {
+    if (const char* prev = std::getenv(name_)) {
+      had_previous_ = true;
+      previous_ = prev;
+    }
+    if (value != nullptr) {
+      setenv(name_, value, 1);
+    } else {
+      unsetenv(name_);
+    }
+  }
+  ~ScopedTestEnv() {
+    if (had_previous_) {
+      setenv(name_, previous_.c_str(), 1);
+    } else {
+      unsetenv(name_);
+    }
+  }
+  ScopedTestEnv(const ScopedTestEnv&) = delete;
+  ScopedTestEnv& operator=(const ScopedTestEnv&) = delete;
+
+ private:
+  const char* name_;
+  bool had_previous_ = false;
+  std::string previous_;
+};
+
 class QuantCacheDispatchTest : public ::testing::Test {
  protected:
   void SetUp() override {
+    fp16_activations_env_.emplace("LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS",
+                                  "1");
+    shared_weights_env_.emplace("LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS", "0");
     LiteRtInterface raw_interface = nullptr;
     ASSERT_EQ(LiteRtDispatchQueryInterface(kLiteRtInterfaceBasic,
                                            {LITERT_DISPATCH_ABI_VERSION_MAJOR,
@@ -148,6 +184,8 @@ class QuantCacheDispatchTest : public ::testing::Test {
     for (auto& buffer : buffers_) {
       cudaFree(buffer.device_ptr);
     }
+    shared_weights_env_.reset();
+    fp16_activations_env_.reset();
   }
 
   // A buffer of the bytes LiteRT packs a tensor of this type into.
@@ -187,6 +225,8 @@ class QuantCacheDispatchTest : public ::testing::Test {
   LiteRtDispatchInvocationContext context_ = nullptr;
   // Stable addresses: the dispatch keeps the buffers' pointers.
   std::deque<TestBuffer> buffers_;
+  std::optional<ScopedTestEnv> fp16_activations_env_;
+  std::optional<ScopedTestEnv> shared_weights_env_;
 };
 
 std::vector<uint16_t> HalfBits(const std::vector<float>& values) {
