@@ -18,6 +18,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -843,6 +845,148 @@ TEST(TiledAttentionTest, Int8RowsWithoutVisibleKeysAverageAllValues) {
                -1.0e30f,
                false},
               params);
+}
+
+struct ScopedFastMask {
+  explicit ScopedFastMask(int32_t enabled) {
+    LiteRtNvidiaSetTiledAttnFastMask(enabled);
+  }
+  ~ScopedFastMask() { LiteRtNvidiaSetTiledAttnFastMask(-1); }
+};
+
+TEST(TiledAttentionTest, RowBitmapFastMatchesSwitchOffBitForBit) {
+  if (!LiteRtNvidiaTiledAttentionAvailable()) {
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer and 100 KB of "
+                    "shared memory per block.";
+  }
+  const Case cases[] = {
+      // Non-multiple-of-16 tail (seq=269), plus non-0/1 mask bytes tested
+      // below.
+      {{2, 256, 128, 512, 256, 13},
+       MaskKind::kCausal,
+       95,
+       0,
+       0,
+       3,
+       90,
+       -1.0e4f,
+       true},
+      // Depth 256 with odd tail and ring new keys (seq=1252).
+      {{4, 256, 128, 256, 1152, 100},
+       MaskKind::kRing,
+       2000,
+       1024,
+       5,
+       7,
+       110,
+       -45824.0f,
+       false},
+  };
+  for (const Case& base_case : cases) {
+    const auto& shape = base_case.shape;
+    Tensors tensors = MakeTensors(base_case);
+    // Replace true bytes with varied non-zero patterns (1, 2, 7, 128, 255) to
+    // verify byte-nonzero SWAR parity against the scalar path.
+    const uint8_t nonzero_bytes[] = {1, 2, 7, 128, 255};
+    for (size_t i = 0; i < tensors.mask.size(); ++i) {
+      if (tensors.mask[i] != 0) {
+        tensors.mask[i] = nonzero_bytes[i % 5];
+      }
+    }
+    const size_t workspace_bytes =
+        LiteRtNvidiaTiledAttentionWorkspaceBytes(&shape);
+    auto q_device = Upload(tensors.q_bits);
+    auto k_device = Upload(tensors.k_bits);
+    auto v_device = Upload(tensors.v_bits);
+    auto k_new_device = Upload(tensors.k_new_bits);
+    auto v_new_device = Upload(tensors.v_new_bits);
+    auto mask_device = Upload(tensors.mask);
+    auto out_fast = AllocateCuda(tensors.q_bits.size() * sizeof(uint16_t));
+    auto out_slow = AllocateCuda(tensors.q_bits.size() * sizeof(uint16_t));
+    auto workspace = AllocateCuda(workspace_bytes);
+
+    auto run_mask_mode = [&](int32_t fast_mask, void* out_ptr,
+                             std::vector<uint16_t>* host_out) {
+      ScopedFastMask mask_guard(fast_mask);
+      ASSERT_EQ(
+          cudaMemset(out_ptr, 0xff, tensors.q_bits.size() * sizeof(uint16_t)),
+          cudaSuccess);
+      ASSERT_EQ(LiteRtNvidiaLaunchTiledAttention(
+                    &shape, q_device.get(), base_case.bf16, k_device.get(),
+                    v_device.get(), k_new_device.get(), v_new_device.get(),
+                    static_cast<const bool*>(mask_device.get()), base_case.fill,
+                    out_ptr, workspace.get(), nullptr),
+                cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      host_out->resize(tensors.q_bits.size());
+      ASSERT_EQ(cudaMemcpy(host_out->data(), out_ptr,
+                           host_out->size() * sizeof(uint16_t),
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+    };
+    std::vector<uint16_t> fast_bits, slow_bits;
+    ASSERT_NO_FATAL_FAILURE(run_mask_mode(1, out_fast.get(), &fast_bits));
+    ASSERT_NO_FATAL_FAILURE(run_mask_mode(0, out_slow.get(), &slow_bits));
+    EXPECT_EQ(fast_bits, slow_bits) << "depth=" << shape.depth;
+    ExpectMatchesReference(base_case, tensors, fast_bits,
+                           /*blind_rows=*/true);
+  }
+}
+
+TEST(TiledAttentionTest, TimesPrefillShapes) {
+  if (std::getenv("TILED_ATTENTION_TIMING") == nullptr ||
+      !LiteRtNvidiaTiledAttentionAvailable()) {
+    GTEST_SKIP() << "Set TILED_ATTENTION_TIMING=1 on a capable GPU.";
+  }
+  for (const int cache_len : {1024, 32768, 131072}) {
+    const LiteRtNvidiaAttentionShape shape = {8, 1024, 1024, 512, cache_len, 0};
+    const size_t q_elems =
+        static_cast<size_t>(shape.heads) * shape.rows * shape.depth;
+    const size_t kv_elems =
+        static_cast<size_t>(shape.heads) * shape.cache_len * shape.depth;
+    const size_t mask_elems =
+        static_cast<size_t>(shape.mask_rows) * shape.cache_len;
+    std::vector<uint16_t> q(q_elems, FloatToBf16Bits(0.25f));
+    std::vector<uint16_t> kv(kv_elems, FloatToHalfBits(0.125f));
+    std::vector<uint8_t> mask(mask_elems, 0);
+    for (int r = 0; r < shape.mask_rows; ++r) {
+      const int vis = cache_len - shape.mask_rows + r;
+      for (int c = 0; c <= vis && c < cache_len; ++c) {
+        mask[static_cast<size_t>(r) * cache_len + c] = 1;
+      }
+    }
+    auto d_q = Upload(q);
+    auto d_k = Upload(kv);
+    auto d_v = Upload(kv);
+    auto d_mask = Upload(mask);
+    auto d_out = AllocateCuda(q_elems * sizeof(uint16_t));
+    auto d_ws = AllocateCuda(LiteRtNvidiaTiledAttentionWorkspaceBytes(&shape));
+    for (const int32_t fast_mask : {0, 1}) {
+      ScopedFastMask mask_guard(fast_mask);
+      const auto launch = [&]() {
+        return LiteRtNvidiaLaunchTiledAttention(
+            &shape, d_q.get(), /*q_bf16=*/true, d_k.get(), d_v.get(), nullptr,
+            nullptr, static_cast<const bool*>(d_mask.get()), -1.0e4f,
+            d_out.get(), d_ws.get(), nullptr);
+      };
+      ASSERT_EQ(launch(), cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      cudaEvent_t start, stop;
+      cudaEventCreate(&start);
+      cudaEventCreate(&stop);
+      const int iters = cache_len >= 131072 ? 5 : 10;
+      cudaEventRecord(start);
+      for (int i = 0; i < iters; ++i) ASSERT_EQ(launch(), cudaSuccess);
+      cudaEventRecord(stop);
+      ASSERT_EQ(cudaEventSynchronize(stop), cudaSuccess);
+      float ms = 0.0f;
+      cudaEventElapsedTime(&ms, start, stop);
+      std::printf("D=512 bf16 cache=%6d fast_mask=%d  %9.1f us\n", cache_len,
+                  fast_mask, ms * 1000.0f / iters);
+      cudaEventDestroy(start);
+      cudaEventDestroy(stop);
+    }
+  }
 }
 
 }  // namespace

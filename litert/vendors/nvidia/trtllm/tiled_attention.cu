@@ -17,10 +17,27 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 namespace {
+
+std::atomic<int> tiled_attn_fast_mask{-1};
+
+bool TiledAttnFastMaskEnabled() {
+  const int forced = tiled_attn_fast_mask.load(std::memory_order_relaxed);
+  if (forced >= 0) {
+    return forced != 0;
+  }
+  static const bool from_environment = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_TILED_ATTN_FAST_MASK");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+  }();
+  return from_environment;
+}
 
 constexpr int kTile = 16;  // keys per tile
 constexpr int kThreads = 256;
@@ -29,6 +46,7 @@ constexpr int kBlockElements = 32768;  // query rows x depth of a block
 constexpr int kMaxBitmapWords = 512;   // 16384 tiles
 constexpr int kMaxSplits = 8;
 constexpr size_t kMaxPartialBytes = size_t{144} << 20;
+constexpr int kMaxDevices = 64;
 
 __device__ __forceinline__ void Mma(float& d0, float& d1, float& d2, float& d3,
                                     uint32_t a0, uint32_t a1, uint32_t a2,
@@ -198,21 +216,52 @@ static_assert(Geometry<256, true>::kBytes == Geometry<256, false>::kBytes &&
                   Geometry<512, true>::kBytes == Geometry<512, false>::kBytes,
               "both score precisions take the same shared memory");
 
+__device__ __forceinline__ bool HasZeroByte(uint32_t word) {
+  return (((word - 0x01010101u) & ~word & 0x80808080u) != 0u);
+}
+
 // row_bits[(mask_row * 2 + {0, 1}) * words + w]: bit c is set when the mask
 // row sees a key of tile 32 w + c / when it sees all 16 keys of the tile.
 __global__ void __launch_bounds__(kThreads)
     RowBitmapKernel(const bool* __restrict__ mask, int seq, int words,
-                    uint32_t* __restrict__ row_bits) {
+                    bool fast_mask, uint32_t* __restrict__ row_bits) {
+  static_assert(sizeof(bool) == 1, "expected 1-byte mask elements");
   const int word = blockIdx.x * kWarps + threadIdx.x / 32;
   const int j0 = (word * 32 + threadIdx.x % 32) * kTile;
   const int mask_row = blockIdx.y;
-  const bool* row = mask + static_cast<size_t>(mask_row) * seq;
+  const uint8_t* row = reinterpret_cast<const uint8_t*>(mask) +
+                       static_cast<size_t>(mask_row) * seq;
   bool any = false;
   bool all = j0 + kTile <= seq;
-  for (int j = j0; j < min(j0 + kTile, seq); ++j) {
-    const bool visible = row[j];
-    any = any || visible;
-    all = all && visible;
+  if (fast_mask && j0 + kTile <= seq) {
+    const uintptr_t address = reinterpret_cast<uintptr_t>(row + j0);
+    if ((address & 15u) == 0u) {
+      const uint4 v = *reinterpret_cast<const uint4*>(row + j0);
+      any = (v.x | v.y | v.z | v.w) != 0u;
+      all = !(HasZeroByte(v.x) || HasZeroByte(v.y) || HasZeroByte(v.z) ||
+              HasZeroByte(v.w));
+    } else if ((address & 3u) == 0u) {
+      const uint32_t* w4 = reinterpret_cast<const uint32_t*>(row + j0);
+      const uint32_t v0 = w4[0];
+      const uint32_t v1 = w4[1];
+      const uint32_t v2 = w4[2];
+      const uint32_t v3 = w4[3];
+      any = (v0 | v1 | v2 | v3) != 0u;
+      all = !(HasZeroByte(v0) || HasZeroByte(v1) || HasZeroByte(v2) ||
+              HasZeroByte(v3));
+    } else {
+      for (int j = j0; j < j0 + kTile; ++j) {
+        const bool visible = row[j] != 0u;
+        any = any || visible;
+        all = all && visible;
+      }
+    }
+  } else {
+    for (int j = j0; j < min(j0 + kTile, seq); ++j) {
+      const bool visible = row[j] != 0u;
+      any = any || visible;
+      all = all && visible;
+    }
   }
   const uint32_t any_word = __ballot_sync(0xffffffffu, any);
   const uint32_t all_word = __ballot_sync(0xffffffffu, all);
@@ -823,17 +872,18 @@ __global__ void __launch_bounds__(kThreads, 1)
       }
     }
     if (((all_s[c >> 5] >> (c & 31)) & 1u) == 0) {
-      const bool* mask_row =
-          mask == nullptr
-              ? nullptr
-              : mask + static_cast<size_t>((r0 + row) % mask_rows) * seq;
+      const uint8_t* mask_row =
+          mask == nullptr ? nullptr
+                          : reinterpret_cast<const uint8_t*>(mask) +
+                                static_cast<size_t>((r0 + row) % mask_rows) *
+                                    seq;
 #pragma unroll
       for (int e = 0; e < G::kThreadKeys; ++e) {
         // Keys past the end of the sequence do not exist: no weight, even
         // for a row whose scores are all `fill`.
         const int key = j0 + kq + e;
         const bool visible =
-            mask_row == nullptr || mask_row[min(key, seq - 1)];
+            mask_row == nullptr || mask_row[min(key, seq - 1)] != 0u;
         sc[e] = key < seq ? (visible ? sc[e] : fill) : -INFINITY;
       }
     }
@@ -1245,10 +1295,11 @@ struct DeviceLimits {
   int major = 0;
 };
 
-cudaError_t GetDeviceLimits(DeviceLimits* limits) {
+cudaError_t GetDeviceLimits(DeviceLimits* limits, int* out_device = nullptr) {
   int device = 0;
   cudaError_t status = cudaGetDevice(&device);
   if (status != cudaSuccess) return status;
+  if (out_device != nullptr) *out_device = device;
   status = cudaDeviceGetAttribute(&limits->multiprocessors,
                                   cudaDevAttrMultiProcessorCount, device);
   if (status != cudaSuccess) return status;
@@ -1261,20 +1312,30 @@ cudaError_t GetDeviceLimits(DeviceLimits* limits) {
 }
 
 template <typename T, int kD, typename Src>
-cudaError_t LaunchBlocks(const LiteRtNvidiaAttentionShape& shape, const T* q,
-                         const Src& src, const bool* mask,
+cudaError_t LaunchBlocks(const LiteRtNvidiaAttentionShape& shape, int device,
+                         const T* q, const Src& src, const bool* mask,
                          const uint32_t* block_bits, float fill, int splits,
                          float* ws_acc, float* ws_m, float* ws_l, T* out,
                          cudaStream_t stream) {
   using G = Geometry<kD, IsBf16<T>::kValue>;
-  static bool attribute_set = false;  // per instantiation
-  if (!attribute_set) {
+  static std::atomic<int> attribute_set[kMaxDevices]{};  // per instantiation
+  const bool cacheable = device >= 0 && device < kMaxDevices;
+  if (!cacheable ||
+      attribute_set[device].load(std::memory_order_acquire) == 0) {
+    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+    const bool swapped =
+        cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess;
     const cudaError_t status = cudaFuncSetAttribute(
         TiledAttentionKernel<T, kD, Src>,
         cudaFuncAttributeMaxDynamicSharedMemorySize,
         static_cast<int>(G::kBytes));
+    if (swapped) {
+      static_cast<void>(cudaThreadExchangeStreamCaptureMode(&mode));
+    }
     if (status != cudaSuccess) return status;
-    attribute_set = true;
+    if (cacheable) {
+      attribute_set[device].store(1, std::memory_order_release);
+    }
   }
   const int blocks = shape.heads * (shape.rows / G::kRows);
   TiledAttentionKernel<T, kD, Src>
@@ -1288,12 +1349,21 @@ cudaError_t LaunchBlocks(const LiteRtNvidiaAttentionShape& shape, const T* q,
   return cudaGetLastError();
 }
 
+cudaError_t LaunchRowBitmap(const bool* mask, int seq, int mask_rows, int words,
+                            uint32_t* row_bits, cudaStream_t stream) {
+  RowBitmapKernel<<<dim3((words + kWarps - 1) / kWarps, mask_rows), kThreads, 0,
+                    stream>>>(mask, seq, words, TiledAttnFastMaskEnabled(),
+                              row_bits);
+  return cudaGetLastError();
+}
+
 template <typename T>
 cudaError_t Launch(const LiteRtNvidiaAttentionShape& shape, const T* q,
                    const Sources& src, const bool* mask, float fill, T* out,
                    void* workspace, cudaStream_t stream) {
   DeviceLimits limits;
-  cudaError_t status = GetDeviceLimits(&limits);
+  int device = 0;
+  cudaError_t status = GetDeviceLimits(&limits, &device);
   if (status != cudaSuccess) return status;
   if (static_cast<size_t>(limits.shared_memory_optin) < kSharedBytes) {
     return cudaErrorInvalidConfiguration;
@@ -1312,9 +1382,8 @@ cudaError_t Launch(const LiteRtNvidiaAttentionShape& shape, const T* q,
   float* ws_m = ws_acc + parts * shape.depth;
   float* ws_l = ws_m + parts;
   if (mask != nullptr) {
-    RowBitmapKernel<<<dim3((words + kWarps - 1) / kWarps, shape.mask_rows),
-                      kThreads, 0, stream>>>(mask, seq, words, row_bits);
-    status = cudaGetLastError();
+    status = LaunchRowBitmap(mask, seq, shape.mask_rows, words, row_bits,
+                             stream);
     if (status != cudaSuccess) return status;
     BlockBitmapKernel<<<shape.mask_rows / block_rows, kThreads, 0, stream>>>(
         row_bits, block_rows, words, Tiles(shape), block_bits,
@@ -1325,11 +1394,11 @@ cudaError_t Launch(const LiteRtNvidiaAttentionShape& shape, const T* q,
     block_bits = nullptr;
   }
   if (shape.depth == 512) {
-    return LaunchBlocks<T, 512>(shape, q, src, mask, block_bits, fill, splits,
-                                ws_acc, ws_m, ws_l, out, stream);
+    return LaunchBlocks<T, 512>(shape, device, q, src, mask, block_bits, fill,
+                                splits, ws_acc, ws_m, ws_l, out, stream);
   }
-  return LaunchBlocks<T, 256>(shape, q, src, mask, block_bits, fill, splits,
-                              ws_acc, ws_m, ws_l, out, stream);
+  return LaunchBlocks<T, 256>(shape, device, q, src, mask, block_bits, fill,
+                              splits, ws_acc, ws_m, ws_l, out, stream);
 }
 
 // The INT8 shapes of a whole prompt chunk fill the device with one split, and
@@ -1359,7 +1428,8 @@ cudaError_t LaunchInt8(const LiteRtNvidiaAttentionShape& shape, const T* q,
                        T* out, void* workspace, cudaStream_t stream) {
   constexpr int kD = 512;
   DeviceLimits limits;
-  cudaError_t status = GetDeviceLimits(&limits);
+  int device = 0;
+  cudaError_t status = GetDeviceLimits(&limits, &device);
   if (status != cudaSuccess) return status;
   if (static_cast<size_t>(limits.shared_memory_optin) < kSharedBytes) {
     return cudaErrorInvalidConfiguration;
@@ -1383,10 +1453,8 @@ cudaError_t LaunchInt8(const LiteRtNvidiaAttentionShape& shape, const T* q,
       splits == 1 ? 0 : static_cast<size_t>(shape.heads) * shape.rows * splits;
   float* ws_m = ws_acc + parts * kD;
   float* ws_l = ws_m + parts;
-  RowBitmapKernel<<<dim3((words + kWarps - 1) / kWarps, shape.mask_rows),
-                    kThreads, 0, stream>>>(mask, shape.cache_len, words,
-                                           row_bits);
-  status = cudaGetLastError();
+  status = LaunchRowBitmap(mask, shape.cache_len, shape.mask_rows, words,
+                           row_bits, stream);
   if (status != cudaSuccess) return status;
   BlockBitmapKernel<<<shape.mask_rows / block_rows, kThreads, 0, stream>>>(
       row_bits, block_rows, words, Tiles(shape), block_bits, blind_bits);
@@ -1401,8 +1469,8 @@ cudaError_t LaunchInt8(const LiteRtNvidiaAttentionShape& shape, const T* q,
     status = cudaGetLastError();
     if (status != cudaSuccess) return status;
   }
-  status = LaunchBlocks<T, kD>(shape, q, src, mask, block_bits, fill, splits,
-                               ws_acc, ws_m, ws_l, out, stream);
+  status = LaunchBlocks<T, kD>(shape, device, q, src, mask, block_bits, fill,
+                               splits, ws_acc, ws_m, ws_l, out, stream);
   if (status != cudaSuccess) return status;
   BlindRowsKernel<T, kD><<<shape.heads * (shape.rows / block_rows), kD / 2, 0,
                            stream>>>(blind_bits, average ? mean : nullptr,
@@ -1420,7 +1488,8 @@ cudaError_t LaunchQuant(const LiteRtNvidiaAttentionShape& shape,
                         void* workspace, cudaStream_t stream) {
   constexpr int kD = 256;
   DeviceLimits limits;
-  cudaError_t status = GetDeviceLimits(&limits);
+  int device = 0;
+  cudaError_t status = GetDeviceLimits(&limits, &device);
   if (status != cudaSuccess) return status;
   if (static_cast<size_t>(limits.shared_memory_optin) < kSharedBytes) {
     return cudaErrorInvalidConfiguration;
@@ -1442,17 +1511,16 @@ cudaError_t LaunchQuant(const LiteRtNvidiaAttentionShape& shape,
       splits == 1 ? 0 : static_cast<size_t>(shape.heads) * shape.rows * splits;
   float* ws_m = ws_acc + parts * kD;
   float* ws_l = ws_m + parts;
-  RowBitmapKernel<<<dim3((words + kWarps - 1) / kWarps, shape.mask_rows),
-                    kThreads, 0, stream>>>(
-      mask, shape.cache_len + shape.new_len, words, row_bits);
-  status = cudaGetLastError();
+  status = LaunchRowBitmap(mask, shape.cache_len + shape.new_len,
+                           shape.mask_rows, words, row_bits, stream);
   if (status != cudaSuccess) return status;
   BlockBitmapKernel<<<shape.mask_rows / block_rows, kThreads, 0, stream>>>(
       row_bits, block_rows, words, Tiles(shape), block_bits, blind_bits);
   status = cudaGetLastError();
   if (status != cudaSuccess) return status;
-  status = LaunchBlocks<__half, kD>(shape, q, src, mask, block_bits, fill,
-                                    splits, ws_acc, ws_m, ws_l, out, stream);
+  status = LaunchBlocks<__half, kD>(shape, device, q, src, mask, block_bits,
+                                    fill, splits, ws_acc, ws_m, ws_l, out,
+                                    stream);
   if (status != cudaSuccess) return status;
   BlindRowsKernel<__half, kD><<<shape.heads * (shape.rows / block_rows),
                                 kD / 2, 0, stream>>>(
@@ -1622,4 +1690,8 @@ extern "C" cudaError_t LiteRtNvidiaLaunchTiledQuantAttention(
                                params->v_scale};
   return LaunchQuant(*shape, static_cast<const __half*>(q), src, mask, fill,
                      static_cast<__half*>(out), workspace, stream);
+}
+
+extern "C" void LiteRtNvidiaSetTiledAttnFastMask(int32_t enabled) {
+  tiled_attn_fast_mask.store(enabled, std::memory_order_relaxed);
 }

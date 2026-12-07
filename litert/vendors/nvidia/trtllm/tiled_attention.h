@@ -130,4 +130,9 @@ extern "C" cudaError_t LiteRtNvidiaLaunchTiledQuantAttention(
     const bool* mask, float fill, void* out, void* workspace,
     cudaStream_t stream);
 
+// Overrides LITERT_NVIDIA_TILED_ATTN_FAST_MASK for tests: 0 disables the
+// vectorized row-bitmap path, > 0 enables it, < 0 restores the environment
+// variable (default on).
+extern "C" void LiteRtNvidiaSetTiledAttnFastMask(int32_t enabled);
+
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_TILED_ATTENTION_H_

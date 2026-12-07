@@ -261,4 +261,9 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GemmInt8Normed(
 // variable (default on).
 extern "C" void LiteRtNvidiaSetInt8GemmFusedPrep(int32_t enabled);
 
+// Overrides LITERT_NVIDIA_GEMM_SCALE_ROWS_FAST for tests: 0 disables the
+// register-cached ScaleRows path, > 0 enables it, < 0 restores the environment
+// variable (default on).
+extern "C" void LiteRtNvidiaSetGemmScaleRowsFast(int32_t enabled);
+
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_SUBBYTE_GEMM_H_

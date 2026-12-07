@@ -1651,4 +1651,179 @@ TEST(SubbyteGemmTest, GroupedGemmRowGatingAndCompactTilesMatchDense) {
   }
 }
 
+struct ScopedScaleRowsFast {
+  explicit ScopedScaleRowsFast(int32_t enabled) {
+    LiteRtNvidiaSetGemmScaleRowsFast(enabled);
+  }
+  ~ScopedScaleRowsFast() { LiteRtNvidiaSetGemmScaleRowsFast(-1); }
+};
+
+TEST(SubbyteGemmTest, ScaleRowsFastMatchesSwitchOffBitForBit) {
+  struct ScaleCase {
+    int rows;
+    int input_size;
+    bool gathered;
+    bool normed;
+  };
+  const ScaleCase cases[] = {
+      {128, 704, true, false},   {128, 2048, true, true},
+      {256, 2112, false, false}, {256, 2112, true, true},
+      {256, 2816, true, true},   {128, 4096, true, false},
+      {128, 4224, true, true},
+  };
+  for (const ScaleCase& c : cases) {
+    SCOPED_TRACE(::testing::Message()
+                 << "rows=" << c.rows << " input_size=" << c.input_size
+                 << " gathered=" << c.gathered << " normed=" << c.normed);
+    const int source_rows = c.gathered ? 64 : c.rows;
+    uint32_t state = 918273645u + c.rows + c.input_size + (c.normed ? 17u : 0u);
+    const auto next_float = [&]() -> float {
+      state ^= state << 13;
+      state ^= state >> 17;
+      state ^= state << 5;
+      return static_cast<float>(state >> 8) / 8388608.0f - 1.0f;
+    };
+    std::vector<uint16_t> activation(static_cast<size_t>(source_rows) *
+                                     c.input_size);
+    for (size_t i = 0; i < activation.size(); ++i) {
+      float v = next_float() * 4.0f;
+      if (i % 199 == 0) v *= 32.0f;
+      if ((i / c.input_size) == 7) v = 0.0f;
+      activation[i] = FloatToBf16Bits(v);
+    }
+    std::vector<int32_t> indices;
+    if (c.gathered) {
+      indices.resize(c.rows);
+      for (int r = 0; r < c.rows; ++r) {
+        if (r % 29 == 0) {
+          indices[r] = -1;  // zero row
+        } else if (r >= c.rows - 16) {
+          indices[r] = -2;  // unused tile row left untouched
+        } else {
+          indices[r] = (r * 13 + 5) % source_rows;
+        }
+      }
+    }
+    std::vector<float> norm_scale;
+    if (c.normed) {
+      norm_scale.resize(c.input_size);
+      for (int i = 0; i < c.input_size; ++i) {
+        norm_scale[i] = 0.7f + 0.6f * std::fabs(next_float());
+      }
+    }
+    auto d_act = Upload(activation);
+    auto d_idx = c.gathered ? Upload(indices) : CudaAllocation();
+    auto d_norm = c.normed ? Upload(norm_scale) : CudaAllocation();
+    const size_t scale_bytes = static_cast<size_t>(c.rows) * sizeof(float);
+    const size_t scaled_bytes =
+        static_cast<size_t>(c.rows) * c.input_size * sizeof(uint16_t);
+    auto d_scale_on = AllocateCuda(scale_bytes);
+    auto d_scaled_on = AllocateCuda(scaled_bytes);
+    auto d_scale_off = AllocateCuda(scale_bytes);
+    auto d_scaled_off = AllocateCuda(scaled_bytes);
+
+    const auto run_variant = [&](int32_t enabled, void* row_scale_out,
+                                 void* scaled_out, std::vector<uint8_t>* s_raw,
+                                 std::vector<uint8_t>* a_raw) {
+      ScopedScaleRowsFast guard(enabled);
+      ASSERT_EQ(cudaMemset(row_scale_out, 0xa5, scale_bytes), cudaSuccess);
+      ASSERT_EQ(cudaMemset(scaled_out, 0xa5, scaled_bytes), cudaSuccess);
+      ASSERT_EQ(
+          LiteRtNvidiaLaunchGemmScaleRowsNormed(
+              d_act.get(),
+              c.gathered ? static_cast<const int32_t*>(d_idx.get()) : nullptr,
+              c.rows, c.input_size,
+              c.normed ? static_cast<const float*>(d_norm.get()) : nullptr,
+              1e-6f, c.normed ? 1.5f : 1.0f, static_cast<float*>(row_scale_out),
+              scaled_out, nullptr),
+          cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      s_raw->resize(scale_bytes);
+      a_raw->resize(scaled_bytes);
+      ASSERT_EQ(cudaMemcpy(s_raw->data(), row_scale_out, scale_bytes,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(a_raw->data(), scaled_out, scaled_bytes,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+    };
+
+    std::vector<uint8_t> scale_on, scaled_on, scale_off, scaled_off;
+    ASSERT_NO_FATAL_FAILURE(run_variant(1, d_scale_on.get(), d_scaled_on.get(),
+                                        &scale_on, &scaled_on));
+    ASSERT_NO_FATAL_FAILURE(run_variant(
+        0, d_scale_off.get(), d_scaled_off.get(), &scale_off, &scaled_off));
+    EXPECT_EQ(std::memcmp(scale_on.data(), scale_off.data(), scale_bytes), 0);
+    EXPECT_EQ(std::memcmp(scaled_on.data(), scaled_off.data(), scaled_bytes),
+              0);
+  }
+}
+
+TEST(SubbyteGemmTest, TimesScaleRowsShapes) {
+  if (std::getenv("SUBBYTE_GEMM_TIMING") == nullptr ||
+      !LiteRtNvidiaSubbyteGemmAvailable()) {
+    GTEST_SKIP() << "Set SUBBYTE_GEMM_TIMING=1 on a capable GPU.";
+  }
+  struct BenchCase {
+    const char* name;
+    int rows;
+    int input_size;
+    bool gathered;
+    bool normed;
+  };
+  const BenchCase cases[] = {
+      {"[1024,2816] normed", 1024, 2816, false, true},
+      {"[24576,2816] gathered normed", 24576, 2816, true, true},
+      {"[24576,704] gathered", 24576, 704, true, false},
+      {"[40960,2048] gathered normed", 40960, 2048, true, true},
+  };
+  for (const BenchCase& c : cases) {
+    const int src_rows = c.gathered ? 1024 : c.rows;
+    std::vector<uint16_t> activation(static_cast<size_t>(src_rows) *
+                                     c.input_size);
+    for (size_t i = 0; i < activation.size(); ++i) {
+      activation[i] =
+          FloatToBf16Bits(static_cast<float>((i * 11) % 37) / 19.0f - 0.9f);
+    }
+    std::vector<int32_t> indices(c.gathered ? c.rows : 0);
+    for (int r = 0; r < static_cast<int>(indices.size()); ++r) {
+      indices[r] = (r % 8 == 7) ? -1 : ((r * 7) % src_rows);
+    }
+    std::vector<float> norm_scale(c.normed ? c.input_size : 0, 1.1f);
+    auto d_act = Upload(activation);
+    auto d_idx = c.gathered ? Upload(indices) : CudaAllocation();
+    auto d_norm = c.normed ? Upload(norm_scale) : CudaAllocation();
+    auto d_scale = AllocateCuda(static_cast<size_t>(c.rows) * sizeof(float));
+    auto d_scaled = AllocateCuda(static_cast<size_t>(c.rows) * c.input_size *
+                                 sizeof(uint16_t));
+    for (const int32_t mode : {0, 1}) {
+      ScopedScaleRowsFast guard(mode);
+      const auto launch = [&]() {
+        return LiteRtNvidiaLaunchGemmScaleRowsNormed(
+            d_act.get(),
+            c.gathered ? static_cast<const int32_t*>(d_idx.get()) : nullptr,
+            c.rows, c.input_size,
+            c.normed ? static_cast<const float*>(d_norm.get()) : nullptr, 1e-6f,
+            1.0f, static_cast<float*>(d_scale.get()), d_scaled.get(), nullptr);
+      };
+      ASSERT_EQ(launch(), cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      cudaEvent_t start, stop;
+      cudaEventCreate(&start);
+      cudaEventCreate(&stop);
+      constexpr int kIterations = 30;
+      cudaEventRecord(start);
+      for (int i = 0; i < kIterations; ++i) ASSERT_EQ(launch(), cudaSuccess);
+      cudaEventRecord(stop);
+      ASSERT_EQ(cudaEventSynchronize(stop), cudaSuccess);
+      float ms = 0.0f;
+      cudaEventElapsedTime(&ms, start, stop);
+      std::printf("%-30s fast=%d  %8.1f us\n", c.name, mode,
+                  ms * 1000.0f / kIterations);
+      cudaEventDestroy(start);
+      cudaEventDestroy(stop);
+    }
+  }
+}
+
 }  // namespace

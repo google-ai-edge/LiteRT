@@ -17,12 +17,27 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 
 namespace {
+
+std::atomic<int> gemm_scale_rows_fast{-1};
+
+bool GemmScaleRowsFastEnabled() {
+  const int forced = gemm_scale_rows_fast.load(std::memory_order_relaxed);
+  if (forced >= 0) {
+    return forced != 0;
+  }
+  static const bool from_environment = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_GEMM_SCALE_ROWS_FAST");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+  }();
+  return from_environment;
+}
 
 bool PrefillRowGatingEnabled() {
   static const bool enabled = [] {
@@ -243,6 +258,168 @@ __global__ void __launch_bounds__(kThreads)
     out[static_cast<size_t>(i / (kChunk / 2)) * (kBlockRows * kChunk / 2) +
         i % (kChunk / 2)] =
         __floats2half2_rn(values.x * scale, values.y * scale);
+  }
+}
+
+// Single-pass register-cached variant of ScaleRowsKernel for
+// input_size <= 4096: loads each row element once and reads norm_scale once,
+// preserving the exact FP32 accumulation and rounding order of ScaleRowsKernel.
+template <bool kHasNorm, int kMaxPairs>
+__global__ void __launch_bounds__(kThreads)
+    ScaleRowsFastKernel(const __nv_bfloat16* __restrict__ activation,
+                        const int32_t* __restrict__ row_indices, int input_size,
+                        const float* __restrict__ norm_scale, float norm_eps,
+                        float norm_multiplier, float* __restrict__ row_scale,
+                        __half* __restrict__ scaled) {
+  __shared__ float max_s[kWarps];
+  __shared__ float squares_s[kWarps];
+  const int source = row_indices == nullptr ? static_cast<int>(blockIdx.x)
+                                            : row_indices[blockIdx.x];
+  if (source < -1) return;
+  const __nv_bfloat162* row =
+      source < 0 ? nullptr
+                 : reinterpret_cast<const __nv_bfloat162*>(
+                       activation + static_cast<size_t>(source) * input_size);
+  const size_t tile = blockIdx.x / kBlockRows;
+  const size_t tile_row = blockIdx.x % kBlockRows;
+  __half2* out = reinterpret_cast<__half2*>(
+      scaled + tile * kBlockRows * input_size + tile_row * kChunk);
+  const int pairs = input_size / 2;
+  if (row == nullptr) {
+    if (threadIdx.x == 0) {
+      row_scale[blockIdx.x] = 1.0f;
+    }
+    const __half2 zero = __floats2half2_rn(0.0f, 0.0f);
+    for (int i = threadIdx.x; i < pairs; i += kThreads) {
+      out[static_cast<size_t>(i / (kChunk / 2)) * (kBlockRows * kChunk / 2) +
+          i % (kChunk / 2)] = zero;
+    }
+    return;
+  }
+  float2 vals[kMaxPairs];
+  float squares = 0.0f;
+#pragma unroll
+  for (int k = 0; k < kMaxPairs; ++k) {
+    const int i = threadIdx.x + k * kThreads;
+    if (i < pairs) {
+      const __nv_bfloat162 raw =
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+          __ldg(&row[i]);
+#else
+          row[i];
+#endif
+      const float2 values = __bfloat1622float2(raw);
+      vals[k] = values;
+      if constexpr (kHasNorm) {
+        squares = fmaf(values.x, values.x, squares);
+        squares = fmaf(values.y, values.y, squares);
+      }
+    } else {
+      vals[k] = make_float2(0.0f, 0.0f);
+    }
+  }
+  float norm_factor = 1.0f;
+  if constexpr (kHasNorm) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      squares += __shfl_xor_sync(0xffffffffu, squares, offset);
+    }
+    if (threadIdx.x % 32 == 0) squares_s[threadIdx.x / 32] = squares;
+    __syncthreads();
+    squares = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) squares += squares_s[w];
+    norm_factor = rsqrtf(squares / static_cast<float>(input_size) + norm_eps) *
+                  norm_multiplier;
+  }
+  const float2* norm_vec =
+      kHasNorm ? reinterpret_cast<const float2*>(norm_scale) : nullptr;
+  float largest = 0.0f;
+#pragma unroll
+  for (int k = 0; k < kMaxPairs; ++k) {
+    const int i = threadIdx.x + k * kThreads;
+    if (i < pairs) {
+      float2 values = vals[k];
+      if constexpr (kHasNorm) {
+        const float2 scales =
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            __ldg(&norm_vec[i]);
+#else
+            norm_vec[i];
+#endif
+        values.x *= norm_factor * scales.x;
+        values.y *= norm_factor * scales.y;
+        vals[k] = values;
+      }
+      largest = fmaxf(largest, fmaxf(fabsf(values.x), fabsf(values.y)));
+    }
+  }
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    largest = fmaxf(largest, __shfl_xor_sync(0xffffffffu, largest, offset));
+  }
+  if (threadIdx.x % 32 == 0) {
+    max_s[threadIdx.x / 32] = largest;
+  }
+  __syncthreads();
+#pragma unroll
+  for (int w = 0; w < kWarps; ++w) {
+    largest = fmaxf(largest, max_s[w]);
+  }
+  int exponent = 0;
+  if (largest > 0.0f && largest < INFINITY) {
+    frexpf(largest, &exponent);
+  }
+  const float scale = ldexpf(1.0f, -exponent);
+  if (threadIdx.x == 0) {
+    row_scale[blockIdx.x] = scale;
+  }
+#pragma unroll
+  for (int k = 0; k < kMaxPairs; ++k) {
+    const int i = threadIdx.x + k * kThreads;
+    if (i < pairs) {
+      const float2 values = vals[k];
+      out[static_cast<size_t>(i / (kChunk / 2)) * (kBlockRows * kChunk / 2) +
+          i % (kChunk / 2)] =
+          __floats2half2_rn(values.x * scale, values.y * scale);
+    }
+  }
+}
+
+void LaunchScaleRows(const void* activation, const int32_t* row_indices,
+                     int32_t rows, int32_t input_size, const float* norm_scale,
+                     float norm_eps, float norm_multiplier, float* row_scale,
+                     void* scaled, cudaStream_t stream) {
+  const __nv_bfloat16* act_ptr =
+      static_cast<const __nv_bfloat16*>(activation);
+  __half* out_ptr = static_cast<__half*>(scaled);
+  if (!GemmScaleRowsFastEnabled() || input_size > 4096) {
+    ScaleRowsKernel<<<rows, kThreads, 0, stream>>>(
+        act_ptr, row_indices, input_size, norm_scale, norm_eps,
+        norm_multiplier, row_scale, out_ptr);
+    return;
+  }
+  const bool has_norm = norm_scale != nullptr;
+  if (input_size <= 2048) {
+    if (has_norm) {
+      ScaleRowsFastKernel<true, 4><<<rows, kThreads, 0, stream>>>(
+          act_ptr, row_indices, input_size, norm_scale, norm_eps,
+          norm_multiplier, row_scale, out_ptr);
+    } else {
+      ScaleRowsFastKernel<false, 4><<<rows, kThreads, 0, stream>>>(
+          act_ptr, row_indices, input_size, nullptr, norm_eps, norm_multiplier,
+          row_scale, out_ptr);
+    }
+    return;
+  }
+  if (has_norm) {
+    ScaleRowsFastKernel<true, 8><<<rows, kThreads, 0, stream>>>(
+        act_ptr, row_indices, input_size, norm_scale, norm_eps, norm_multiplier,
+        row_scale, out_ptr);
+  } else {
+    ScaleRowsFastKernel<false, 8><<<rows, kThreads, 0, stream>>>(
+        act_ptr, row_indices, input_size, nullptr, norm_eps, norm_multiplier,
+        row_scale, out_ptr);
   }
 }
 
@@ -1376,10 +1553,9 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GemmNormed(
   float* row_scale = static_cast<float*>(workspace);
   __half* scaled = reinterpret_cast<__half*>(static_cast<char*>(workspace) +
                                              ScaleBytes(shape->rows));
-  ScaleRowsKernel<<<shape->rows, kThreads, 0, stream>>>(
-      static_cast<const __nv_bfloat16*>(activation), nullptr,
-      shape->input_size, norm_scale, norm_eps, norm_multiplier, row_scale,
-      scaled);
+  LaunchScaleRows(activation, nullptr, shape->rows, shape->input_size,
+                  norm_scale, norm_eps, norm_multiplier, row_scale, scaled,
+                  stream);
   cudaError_t status = cudaGetLastError();
   if (status != cudaSuccess) return status;
   // Dense row-major weights: the up projection's channels follow the gate's.
@@ -1428,10 +1604,8 @@ extern "C" cudaError_t LiteRtNvidiaLaunchGemmScaleRowsNormed(
       scaled == nullptr || (norm_scale != nullptr && norm_eps < 0.0f)) {
     return cudaErrorInvalidValue;
   }
-  ScaleRowsKernel<<<rows, kThreads, 0, stream>>>(
-      static_cast<const __nv_bfloat16*>(activation), row_indices, input_size,
-      norm_scale, norm_eps, norm_multiplier, row_scale,
-      static_cast<__half*>(scaled));
+  LaunchScaleRows(activation, row_indices, rows, input_size, norm_scale,
+                  norm_eps, norm_multiplier, row_scale, scaled, stream);
   return cudaGetLastError();
 }
 
@@ -1566,4 +1740,8 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GroupedGemm(
             static_cast<__nv_bfloat16*>(output));
   }
   return cudaGetLastError();
+}
+
+extern "C" void LiteRtNvidiaSetGemmScaleRowsFast(int32_t enabled) {
+  gemm_scale_rows_fast.store(enabled, std::memory_order_relaxed);
 }
