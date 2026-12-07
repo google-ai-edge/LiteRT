@@ -111,7 +111,8 @@ private constructor(
       numThreads?.let { builder.writeInt("num_threads", it.toLong()) }
       xnnPackFlags?.let { builder.writeInt("flags", it.toLong() and 0xFFFFFFFFL) }
       xnnPackWeightCachePath?.let { builder.writeString("weight_cache_file_path", it) }
-      builder.flush("cpu_options")
+      // Must match LrtGetCpuOptionsIdentifier(). Do not rename.
+      builder.flush("xnnpack")
     }
   }
 
