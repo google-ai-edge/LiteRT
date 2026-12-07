@@ -15,6 +15,7 @@
 #ifndef THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_ROTATED_LINEAR_PROLOGUE_H_
 #define THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_ROTATED_LINEAR_PROLOGUE_H_
 
+#include <cstddef>
 #include <cstdint>
 
 #include "cuda_runtime_api.h"
@@ -124,6 +125,31 @@ extern "C" int32_t LiteRtNvidiaRotatedLinearRotationTiles(
 // (clamped to >= 1); <= 0 restores automatic selection.
 extern "C" void LiteRtNvidiaSetRotatedLinearRotationTilesForTest(
     int32_t forced_tiles);
+
+// Shared-memory layout of the vectorized column-tiled rotation body
+// (RotationTileFastBody in rotated_linear_rotation.cuh) for one launch.
+struct LiteRtNvidiaRotatedLinearRotationPlan {
+  int32_t swizzle;       // 1 when d % 32 == 0: the staged row is XOR-swizzled
+  int32_t small_cta;     // 1 when a tile's work fits a 128-thread CTA
+  int32_t x_stride4;     // float4 row stride of the staged input row [m, d]
+  int32_t tile_stride4;  // float4 row stride of the stage-d tile (0: one stage)
+  int32_t rd_stride4;    // float4 row stride of staged rot_d rows (0: global)
+  int32_t rm_stride4;    // float4 row stride of staged rot_m (0: global)
+  size_t smem_bytes;     // dynamic shared memory of a CTA
+};
+
+// Plans the vectorized body for `shape` split into `tiles` column tiles with
+// at most `smem_budget` bytes of dynamic shared memory per CTA (clamped to
+// the kernels' 64 KiB maximum): the row and stage-d tile always, then this
+// tile's rot_d rows and rot_m while they fit. Returns false, leaving `plan`
+// untouched, when the vectorized body does not apply: unsupported shape,
+// `tiles` outside [1, d / 4], d or (two-stage) m not a multiple of 4,
+// operands not aligned as LiteRtNvidiaLaunchRotatedLinearRotation documents,
+// or the row and tile alone exceeding the budget.
+extern "C" bool LiteRtNvidiaPlanRotatedLinearRotation(
+    const LiteRtNvidiaRotatedLinearRotationShape* shape, const void* x,
+    const float* rot_d, const float* rot_m, const void* output, int32_t tiles,
+    size_t smem_budget, LiteRtNvidiaRotatedLinearRotationPlan* plan);
 
 // Column-tiled 1- or 2-stage Kronecker rotation launch:
 //   grid = (rows, tiles), splitting output columns [0, d) across CTAs without

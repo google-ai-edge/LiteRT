@@ -147,13 +147,12 @@ static bool RotatedLinearGroupsEnabled() {
 }
 
 // Whether many-row odml.rotated_linear ops sharing one source x lower as a
-// LiteRtNvidiaRotatedLinearGemmGroup plugin. Off by default ("1" enables);
-// read per build so tests can compare grouped and ungrouped engines in one
-// process.
+// LiteRtNvidiaRotatedLinearGemmGroup plugin. On unless =0; read per build so
+// tests can compare grouped and ungrouped engines in one process.
 static bool RotatedLinearGemmGroupsEnabled() {
   const char* value =
       std::getenv("LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_GEMM_GROUPS");
-  return value != nullptr && std::strcmp(value, "1") == 0;
+  return value == nullptr || std::strcmp(value, "0") != 0;
 }
 
 bool CanUseRotatedLinearGroup(const RotatedLinearOp& parsed,
@@ -445,12 +444,13 @@ bool CanUseRotatedLinearPrologue(
 }
 
 // Pre-scans `subgraph` for:
-//  1. Small-batch dynamic_int8 odml.rotated_linear ops eligible for
-//     LiteRtNvidiaRotatedLinearGroup, bucketed by source x (along with any
-//     elidable last-axis TFL_CONCATENATION ops over group members). Neither
-//     non-leader members nor elided concats are inserted into `unlowered_ops_`
-//     here so FindFusedGatedDeltaBlocks can match them cleanly; they are
-//     marked when the group leader is lowered.
+//  1. Dynamic_int8 odml.rotated_linear ops eligible for
+//     LiteRtNvidiaRotatedLinearGroup (decode) or
+//     LiteRtNvidiaRotatedLinearGemmGroup (prefill), bucketed by source x (along
+//     with any elidable last-axis TFL_CONCATENATION ops over group members).
+//     Neither non-leader members nor elided concats are inserted into
+//     `unlowered_ops_` here so FindFusedGatedDeltaBlocks can match them
+//     cleanly; they are marked when the group leader is lowered.
 //  2. Remaining centered-INT2 ops eligible for the prologue plugin so that any
 //     earlier sibling sharing the same activation key declares `row_sum`, while
 //     non-centered prologues emit only `activation`.
@@ -1212,10 +1212,12 @@ Expected<nvinfer1::ITensor*> AddRotatedLinearCudaProduct(
     return AddRotatedLinearWidenedInt2Gemm(weight, parsed, activation,
                                            centered_in_product);
   }
-  if (parsed.weight_quantization != RotatedLinearQuantization::kPerTensor) {
+  if (parsed.weight_quantization != RotatedLinearQuantization::kPerTensor &&
+      !parsed.weight_centered_record) {
     return AddCudaSubbyteGemv(weight, activation, nvinfer1::DataType::kBF16);
   }
-  // One scale for the tensor: the kernels read it as the scale of each row.
+  // Per-tensor scale or per-row centered INT2 blockwise scales: pass the row
+  // scales directly to AddSubbyteGemvPlugin.
   if (parsed.in_features % 16 != 0) {
     return Error(kLiteRtStatusErrorUnsupported,
                  "CUDA subbyte GEMV requires aligned rank-2 weights");
@@ -1226,8 +1228,11 @@ Expected<nvinfer1::ITensor*> AddRotatedLinearCudaProduct(
   info.columns = parsed.in_features;
   LITERT_RETURN_IF_ERROR(ValidateSubbyteGemvActivation(
       activation, nvinfer1::DataType::kBF16, info.columns, info.bit_width));
-  const std::vector<float> scales(parsed.out_features,
-                                  weight.PerTensorQuantization().scale);
+  std::vector<float> scales;
+  if (!RotatedLinearRowScales(weight, parsed.out_features, &scales)) {
+    return Error(kLiteRtStatusErrorUnsupported,
+                 "Cannot read scales for CUDA subbyte GEMV");
+  }
   const absl::Span<const uint8_t> members[] = {weight.Weights().Bytes()};
   const std::string suffix = "_" + std::to_string(weight.TensorIndex());
   return AddSubbyteGemvPlugin(activation, info, members,
@@ -1247,9 +1252,10 @@ Expected<nvinfer1::ITensor*> AddRotatedLinearTensorRtProduct(
           ? ModeFloatType()
           : (sub_byte ? nvinfer1::DataType::kHALF : nvinfer1::DataType::kFLOAT);
   nvinfer1::ITensor* weights = nullptr;
-  if (parsed.weight_quantization == RotatedLinearQuantization::kBlocksOf32) {
-    // TensorRT has no dequantization of these blocks: the values, computed
-    // on the host.
+  if (parsed.weight_quantization == RotatedLinearQuantization::kBlocksOf32 ||
+      parsed.weight_centered_record) {
+    // TensorRT has no dequantization of these blockwise records: the symmetric
+    // values (code * scale), computed on the host.
     std::vector<float> values;
     if (!RotatedLinearConstantValues(weight, parsed.out_features,
                                      parsed.in_features, &values)) {
@@ -1426,7 +1432,7 @@ Expected<void> LowerRotatedLinearGroup(const Op& leader_op,
           static_cast<size_t>(member.parsed.out_features) *
           static_cast<size_t>(member.parsed.in_features) *
           static_cast<size_t>(member.parsed.weight_bits) / 8;
-      if (weight_bytes.size() < expected_weight_bytes) {
+      if (weight_bytes.size() != expected_weight_bytes) {
         return Error(kLiteRtStatusErrorCompilation,
                      "Unexpected weight byte count for rotated_linear GEMM "
                      "group");

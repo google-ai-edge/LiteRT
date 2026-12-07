@@ -40,6 +40,7 @@ cuda_library(
         "gated_delta_block.cu",
         "gated_delta_net.cu",
         "global_attention.cu",
+        "hc_inject_norm.cu",
         "head_kernels.cu",
         "hyper_connection.cu",
         "int2_gemv.cu",
@@ -64,6 +65,8 @@ cuda_library(
         "gated_delta_block.h",
         "gated_delta_net.h",
         "global_attention.h",
+        "hc_inject_norm.cuh",
+        "hc_inject_norm.h",
         "head_kernels.h",
         "hyper_connection.h",
         "int2_gemv.h",
@@ -77,6 +80,8 @@ cuda_library(
         "quant_gemm.h",
         "quant_linear.h",
         "rotated_linear_prologue.h",
+        "rotated_linear_rotation.cuh",
+        "rotated_linear_rotation_tile.inc",
         "subbyte_gemm.h",
         "tiled_attention.h",
     ],
@@ -111,6 +116,7 @@ cc_library(
         "gated_delta_block.h",
         "gated_delta_net.h",
         "global_attention.h",
+        "hc_inject_norm.h",
         "head_kernels.h",
         "hyper_connection.h",
         "int2_gemv.h",
@@ -412,6 +418,37 @@ cc_test(
     }),
     deps = [
         ":gemma4_head_kernels",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
+# Host model of the hyper-connection inject and norm kernel, zero CUDA
+# dependency.
+cc_library(
+    name = "hc_inject_norm_reference",
+    testonly = 1,
+    hdrs = ["hc_inject_norm_reference.h"],
+)
+
+cc_test(
+    name = "hc_inject_norm_test",
+    srcs = ["hc_inject_norm_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:linux_aarch64": [],
+        "//litert:windows": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":gemma4_head_kernels",
+        ":hc_inject_norm_reference",
         "@com_google_googletest//:gtest_main",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",
@@ -1104,6 +1141,31 @@ cc_test(
 cc_test(
     name = "rotated_linear_prologue_test",
     srcs = ["rotated_linear_prologue_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":gemma4_head_kernels",
+        ":rotated_linear_prologue_reference",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
+# The tiled rotation into the quantizing group GEMV, held to its results not
+# depending on how a step is laid out on the device.
+cc_test(
+    name = "rotated_linear_group_parity_test",
+    srcs = ["rotated_linear_group_parity_test.cc"],
     tags = [
         "exclusive",
         "manual",

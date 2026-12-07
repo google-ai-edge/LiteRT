@@ -437,6 +437,41 @@ std::vector<uint16_t> MakeInput(int rows, int input_size, Rng* rng) {
   return x;
 }
 
+// Matches RotatedLinearGemmPrepKernel's deterministic 256-thread quad row_sum
+// order for unrotated (d == 0) keys.
+float UnrotatedPrepRowSum(const uint16_t* x_row, int input_size) {
+  constexpr int kThreads = 256;
+  constexpr int kWarp = 32;
+  constexpr int kWarps = kThreads / kWarp;
+  const int total4 = input_size / 4;
+  float per_thread[kThreads] = {};
+  for (int tid = 0; tid < kThreads; ++tid) {
+    float acc = 0.0f;
+    for (int idx4 = tid; idx4 < total4; idx4 += kThreads) {
+      const int k = 4 * idx4;
+      acc += gemm_reference::Bf16BitsToFloat(x_row[k]);
+      acc += gemm_reference::Bf16BitsToFloat(x_row[k + 1]);
+      acc += gemm_reference::Bf16BitsToFloat(x_row[k + 2]);
+      acc += gemm_reference::Bf16BitsToFloat(x_row[k + 3]);
+    }
+    per_thread[tid] = acc;
+  }
+  float total = 0.0f;
+  for (int w = 0; w < kWarps; ++w) {
+    float lanes[kWarp];
+    for (int lane = 0; lane < kWarp; ++lane) {
+      lanes[lane] = per_thread[w * kWarp + lane];
+    }
+    for (int offset = kWarp / 2; offset > 0; offset >>= 1) {
+      for (int lane = 0; lane < offset; ++lane) {
+        lanes[lane] += lanes[lane + offset];
+      }
+    }
+    total += lanes[0];
+  }
+  return total;
+}
+
 // Fills the keys of `pc->group` from x and the rotations.
 void QuantizeKeys(PipelineCase* pc) {
   const int rows = pc->group.rows;
@@ -458,6 +493,12 @@ void QuantizeKeys(PipelineCase* pc) {
     key.bits = out.activation_bf16;
     key.row_scale = out.row_scale;
     key.row_sum = out.row_sum;
+    if (rotation.d == 0) {
+      for (int r = 0; r < rows; ++r) {
+        key.row_sum[r] = UnrotatedPrepRowSum(
+            pc->x.data() + static_cast<size_t>(r) * input_size, input_size);
+      }
+    }
     key.integers.resize(key.bits.size());
     for (size_t i = 0; i < key.bits.size(); ++i) {
       key.integers[i] = static_cast<int32_t>(
@@ -562,9 +603,10 @@ void UploadPipeline(const PipelineCase& pc, DevicePipeline* device) {
   ASSERT_TRUE(LiteRtNvidiaRotatedLinearPrefillGroupSupports(
       pc.group.rows, pc.group.input_size, device->keys.data(),
       static_cast<int32_t>(device->keys.size())));
-  device->workspace_bytes = LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytes(
-      pc.group.rows, pc.group.input_size,
-      static_cast<int32_t>(device->keys.size()));
+  device->workspace_bytes =
+      LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytesForKeys(
+          pc.group.rows, pc.group.input_size, device->keys.data(),
+          static_cast<int32_t>(device->keys.size()));
   ASSERT_GT(device->workspace_bytes, 0u);
   device->workspace = AllocateCuda(device->workspace_bytes);
   ASSERT_EQ(
@@ -620,6 +662,44 @@ TEST(RotatedLinearGemmTest, SupportsShapes) {
       LiteRtNvidiaRotatedLinearPrefillGroupSupports(128, 256, nullptr, 1));
   EXPECT_FALSE(
       LiteRtNvidiaRotatedLinearPrefillGroupSupports(128, 256, &unrotated, 0));
+
+  // kLiteRtNvidiaRotatedLinearPrefillMaxKeys (64) boundary.
+  std::vector<LiteRtNvidiaRotatedLinearPrefillKey> max_keys(
+      kLiteRtNvidiaRotatedLinearPrefillMaxKeys, unrotated);
+  EXPECT_TRUE(LiteRtNvidiaRotatedLinearPrefillGroupSupports(
+      128, 256, max_keys.data(), kLiteRtNvidiaRotatedLinearPrefillMaxKeys));
+  EXPECT_GT(LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytes(
+                128, 256, kLiteRtNvidiaRotatedLinearPrefillMaxKeys),
+            0u);
+  EXPECT_GT(
+      LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytesForKeys(
+          128, 256, max_keys.data(), kLiteRtNvidiaRotatedLinearPrefillMaxKeys),
+      0u);
+  max_keys.push_back(unrotated);
+  EXPECT_FALSE(LiteRtNvidiaRotatedLinearPrefillGroupSupports(
+      128, 256, max_keys.data(), kLiteRtNvidiaRotatedLinearPrefillMaxKeys + 1));
+  EXPECT_EQ(LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytes(
+                128, 256, kLiteRtNvidiaRotatedLinearPrefillMaxKeys + 1),
+            0u);
+  EXPECT_EQ(LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytesForKeys(
+                128, 256, max_keys.data(),
+                kLiteRtNvidiaRotatedLinearPrefillMaxKeys + 1),
+            0u);
+
+  // Unrotated keys skip BF16 integer staging in WorkspaceBytesForKeys.
+  const size_t ws_unrot =
+      LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytesForKeys(128, 256,
+                                                                 &unrotated, 1);
+  const size_t ws_rot =
+      LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytesForKeys(128, 256,
+                                                                 &two_stage, 1);
+  EXPECT_EQ(ws_rot,
+            LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytes(128, 256, 1));
+  EXPECT_EQ(ws_rot - ws_unrot,
+            static_cast<size_t>(128) * 256 * sizeof(uint16_t));
+  EXPECT_EQ(LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytesForKeys(
+                128, 256, &bad_factor, 1),
+            0u);
 }
 
 TEST(RotatedLinearGemmTest, GraphCaptureReplay) {
@@ -637,6 +717,11 @@ TEST(RotatedLinearGemmTest, GraphCaptureReplay) {
             cudaSuccess);
   ASSERT_EQ(LaunchPipeline(pc, device, stream), cudaSuccess);
   ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+  size_t num_nodes = 0;
+  ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &num_nodes), cudaSuccess);
+  // 2 rotated prologues + 1 prep (handling all 3 keys including unrotated) +
+  // 2 GEMM batches (12 members) = 5 nodes (unrotated key emits 0 prologue).
+  EXPECT_EQ(num_nodes, 5u);
   cudaGraphExec_t exec = nullptr;
   ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
   for (int replay = 0; replay < 3; ++replay) {
@@ -685,18 +770,45 @@ TEST(RotatedLinearGemmTest, RejectsInvalidArguments) {
   EXPECT_EQ(launch(key, member, 128, 96, workspace.get()),
             cudaErrorInvalidValue);
   EXPECT_EQ(launch(key, member, 128, 128, nullptr), cudaErrorInvalidValue);
+  EXPECT_EQ(
+      launch(key, member, 128, 128, static_cast<uint8_t*>(workspace.get()) + 4),
+      cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaLaunchRotatedLinearGemmGroup(
+                nullptr, 1, &member, 1, 128, 128, workspace.get(), nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaLaunchRotatedLinearGemmGroup(
+                &key, 0, &member, 1, 128, 128, workspace.get(), nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaLaunchRotatedLinearGemmGroup(
+                &key, 1, nullptr, 1, 128, 128, workspace.get(), nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaLaunchRotatedLinearGemmGroup(
+                &key, 1, &member, 0, 128, 128, workspace.get(), nullptr),
+            cudaErrorInvalidValue);
   {
     LiteRtNvidiaRotatedLinearGemmKey bad = key;
     bad.integers = nullptr;
     EXPECT_EQ(launch(bad, member, 128, 128, workspace.get()),
               cudaErrorInvalidValue);
     bad = key;
+    bad.row_scale = nullptr;
+    EXPECT_EQ(launch(bad, member, 128, 128, workspace.get()),
+              cudaErrorInvalidValue);
+    bad = key;
     bad.row_sum = nullptr;  // a centered member reads it
     EXPECT_EQ(launch(bad, member, 128, 128, workspace.get()),
               cudaErrorInvalidValue);
+    // An uncentered member accepts row_sum == nullptr.
+    LiteRtNvidiaRotatedLinearGemmMember uncentered = member;
+    uncentered.centered = 0;
+    EXPECT_EQ(launch(bad, uncentered, 128, 128, workspace.get()), cudaSuccess);
   }
   {
     LiteRtNvidiaRotatedLinearGemmMember bad = member;
+    bad.key = -1;
+    EXPECT_EQ(launch(key, bad, 128, 128, workspace.get()),
+              cudaErrorInvalidValue);
+    bad = member;
     bad.key = 1;
     EXPECT_EQ(launch(key, bad, 128, 128, workspace.get()),
               cudaErrorInvalidValue);
@@ -705,7 +817,23 @@ TEST(RotatedLinearGemmTest, RejectsInvalidArguments) {
     EXPECT_EQ(launch(key, bad, 128, 128, workspace.get()),
               cudaErrorInvalidValue);
     bad = member;
+    bad.packed_weights = nullptr;
+    EXPECT_EQ(launch(key, bad, 128, 128, workspace.get()),
+              cudaErrorInvalidValue);
+    bad = member;
     bad.packed_weights += 1;  // not 16-byte aligned
+    EXPECT_EQ(launch(key, bad, 128, 128, workspace.get()),
+              cudaErrorInvalidValue);
+    bad = member;
+    bad.scales = nullptr;
+    EXPECT_EQ(launch(key, bad, 128, 128, workspace.get()),
+              cudaErrorInvalidValue);
+    bad = member;
+    bad.output = nullptr;
+    EXPECT_EQ(launch(key, bad, 128, 128, workspace.get()),
+              cudaErrorInvalidValue);
+    bad = member;
+    bad.output_offset = -1;
     EXPECT_EQ(launch(key, bad, 128, 128, workspace.get()),
               cudaErrorInvalidValue);
     bad = member;
@@ -721,9 +849,89 @@ TEST(RotatedLinearGemmTest, RejectsInvalidArguments) {
     EXPECT_EQ(launch(key, bad, 128, 128, workspace.get()),
               cudaErrorInvalidValue);
     bad = member;
+    bad.output_fp32 = 2;
+    EXPECT_EQ(launch(key, bad, 128, 128, workspace.get()),
+              cudaErrorInvalidValue);
+    bad = member;
     bad.weight_sums = nullptr;
     EXPECT_EQ(launch(key, bad, 128, 128, workspace.get()),
               cudaErrorInvalidValue);
+  }
+
+  // PrefillGroup argument rejections, including zero partial launches on error.
+  const PipelineCase pc = MakePipelineCase(128, 256, 1500);
+  DevicePipeline pdev;
+  ASSERT_NO_FATAL_FAILURE(UploadPipeline(pc, &pdev));
+  const auto launch_prefill = [&](const void* x_ptr,
+                                  const LiteRtNvidiaRotatedLinearPrefillKey* ks,
+                                  int32_t nk,
+                                  const LiteRtNvidiaRotatedLinearGemmMember* ms,
+                                  int32_t nm, void* ws) {
+    return LiteRtNvidiaLaunchRotatedLinearPrefillGroup(
+        x_ptr, ks, nk, ms, nm, pc.group.rows, pc.group.input_size, ws, nullptr);
+  };
+  const int32_t nk = static_cast<int32_t>(pdev.keys.size());
+  const int32_t nm = static_cast<int32_t>(pdev.group.members.size());
+  EXPECT_EQ(launch_prefill(nullptr, pdev.keys.data(), nk,
+                           pdev.group.members.data(), nm, pdev.workspace.get()),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(launch_prefill(pdev.x.get(), nullptr, nk, pdev.group.members.data(),
+                           nm, pdev.workspace.get()),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(launch_prefill(pdev.x.get(), pdev.keys.data(), 0,
+                           pdev.group.members.data(), nm, pdev.workspace.get()),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(launch_prefill(pdev.x.get(), pdev.keys.data(), nk, nullptr, nm,
+                           pdev.workspace.get()),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(launch_prefill(pdev.x.get(), pdev.keys.data(), nk,
+                           pdev.group.members.data(), 0, pdev.workspace.get()),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(launch_prefill(pdev.x.get(), pdev.keys.data(), nk,
+                           pdev.group.members.data(), nm, nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(launch_prefill(pdev.x.get(), pdev.keys.data(), nk,
+                           pdev.group.members.data(), nm,
+                           static_cast<uint8_t*>(pdev.workspace.get()) + 4),
+            cudaErrorInvalidValue);
+  {
+    std::vector<LiteRtNvidiaRotatedLinearPrefillKey> too_many(
+        kLiteRtNvidiaRotatedLinearPrefillMaxKeys + 1, pdev.keys[2]);
+    EXPECT_EQ(
+        launch_prefill(pdev.x.get(), too_many.data(),
+                       kLiteRtNvidiaRotatedLinearPrefillMaxKeys + 1,
+                       pdev.group.members.data(), nm, pdev.workspace.get()),
+        cudaErrorInvalidValue);
+  }
+  {
+    auto bad_keys = pdev.keys;
+    bad_keys[0].rot_d = nullptr;
+    EXPECT_EQ(
+        launch_prefill(pdev.x.get(), bad_keys.data(), nk,
+                       pdev.group.members.data(), nm, pdev.workspace.get()),
+        cudaErrorInvalidValue);
+    bad_keys = pdev.keys;
+    bad_keys[1].rot_m = nullptr;
+    EXPECT_EQ(
+        launch_prefill(pdev.x.get(), bad_keys.data(), nk,
+                       pdev.group.members.data(), nm, pdev.workspace.get()),
+        cudaErrorInvalidValue);
+  }
+  {
+    // An invalid member must fail BEFORE any rotated prologue writes workspace.
+    ASSERT_EQ(cudaMemset(pdev.workspace.get(), kCanary, pdev.workspace_bytes),
+              cudaSuccess);
+    auto bad_members = pdev.group.members;
+    bad_members.back().packed_weights += 1;
+    EXPECT_EQ(launch_prefill(pdev.x.get(), pdev.keys.data(), nk,
+                             bad_members.data(), nm, pdev.workspace.get()),
+              cudaErrorInvalidValue);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    std::vector<uint8_t> ws_after(pdev.workspace_bytes, 0);
+    ASSERT_EQ(cudaMemcpy(ws_after.data(), pdev.workspace.get(),
+                         pdev.workspace_bytes, cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_EQ(ws_after, std::vector<uint8_t>(pdev.workspace_bytes, kCanary));
   }
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 }
@@ -775,7 +983,7 @@ TEST(RotatedLinearGemmTest, CoreMatchesHostBitForBit) {
   // the host reference bounds the products that can be crossed.
   std::vector<Shape> shapes;
   for (const int input_size : {128, 256}) {
-    for (const int output_size : {1, 2, 7, 126, 128, 130}) {
+    for (const int output_size : {1, 2, 7, 126, 127, 128, 129, 130}) {
       shapes.push_back({128, input_size, output_size});
     }
   }
@@ -971,6 +1179,200 @@ TEST(RotatedLinearGemmTest, PipelineMatchesHostBitForBit) {
   }
 }
 
+TEST(RotatedLinearGemmTest, UnrotatedKeysFusedInPrepMatchesPrologueBitForBit) {
+  SKIP_WITHOUT_DEVICE();
+  // Pure unrotated keys (d == 0) skip LiteRtNvidiaLaunchRotatedLinearPrologue
+  // and quantize BF16 x directly inside RotatedLinearGemmPrepKernel. Verify
+  // bit-for-bit parity against both the host reference and an explicit GPU
+  // UnrotatedPrologue + GemmGroup launch across both prep specializations
+  // (<= 4096 and > 4096), uncentered (row_sum == nullptr) & centered members,
+  // BF16 & FP32 outputs, and a 2-byte-aligned x pointer.
+  for (const int input_size : {128, 256, 2048, 4096, 8192}) {
+    for (const bool centered_only_off : {false, true}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "input_size=" << input_size
+                   << " uncentered_only=" << centered_only_off);
+      constexpr int kRows = 128;
+      Rng rng(1600 + input_size + (centered_only_off ? 1 : 0));
+      PipelineCase pc;
+      pc.group.rows = kRows;
+      pc.group.input_size = input_size;
+      pc.x = MakeInput(kRows, input_size, &rng);
+      pc.rotations.push_back(MakeRotation(input_size, 0, 0, &rng));
+      QuantizeKeys(&pc);
+      if (centered_only_off) {
+        pc.group.members.push_back(
+            MakeMember(0, 4, 130, input_size, false, 0, 0, &rng));
+        pc.group.members.push_back(
+            MakeMember(0, 8, 7, input_size, false, 0, 130, &rng));
+        pc.group.outputs.push_back({137, false});
+      } else {
+        pc.group.members.push_back(
+            MakeMember(0, 2, 96, input_size, true, 0, 0, &rng));
+        pc.group.members.push_back(
+            MakeMember(0, 4, 129, input_size, false, 0, 96, &rng));
+        pc.group.members.push_back(
+            MakeMember(0, 8, 17, input_size, false, 1, 0, &rng));
+        pc.group.outputs.push_back({225, false});
+        pc.group.outputs.push_back({17, true});
+      }
+      DevicePipeline device;
+      ASSERT_NO_FATAL_FAILURE(UploadPipeline(pc, &device));
+
+      // Verify fused pipeline matches host reference bit-for-bit.
+      ASSERT_EQ(LaunchPipeline(pc, device, nullptr), cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      Buffers fused_out;
+      ASSERT_NO_FATAL_FAILURE(
+          DownloadOutputs(pc.group, device.group, &fused_out));
+      ASSERT_NO_FATAL_FAILURE(
+          ExpectSameBuffers(pc.group, ExpectedOutputs(pc.group), fused_out));
+
+      // Verify bit-for-bit parity against explicit GPU UnrotatedPrologue +
+      // LiteRtNvidiaLaunchRotatedLinearGemmGroup.
+      auto d_int = AllocateCuda(static_cast<size_t>(kRows) * input_size *
+                                sizeof(uint16_t));
+      auto d_scale = AllocateCuda(static_cast<size_t>(kRows) * sizeof(float));
+      auto d_sum = AllocateCuda(static_cast<size_t>(kRows) * sizeof(float));
+      const LiteRtNvidiaRotatedLinearPrologueShape shape = {
+          kRows,
+          input_size,
+          0,
+          0,
+          kLiteRtNvidiaRotatedLinearQuantMain,
+          kLiteRtNvidiaRotatedLinearEmitInteger};
+      ASSERT_EQ(
+          LiteRtNvidiaLaunchRotatedLinearPrologue(
+              &shape, device.x.get(), nullptr, nullptr, d_int.get(),
+              static_cast<float*>(d_scale.get()),
+              centered_only_off ? nullptr : static_cast<float*>(d_sum.get()),
+              nullptr),
+          cudaSuccess);
+      LiteRtNvidiaRotatedLinearGemmKey explicit_key = {
+          d_int.get(), static_cast<const float*>(d_scale.get()),
+          centered_only_off ? nullptr : static_cast<const float*>(d_sum.get())};
+      auto explicit_ws = AllocateCuda(
+          LiteRtNvidiaRotatedLinearGemmWorkspaceBytes(kRows, input_size, 1));
+      ASSERT_NO_FATAL_FAILURE(ResetOutputs(pc.group, device.group));
+      ASSERT_EQ(LiteRtNvidiaLaunchRotatedLinearGemmGroup(
+                    &explicit_key, 1, device.group.members.data(),
+                    static_cast<int32_t>(device.group.members.size()), kRows,
+                    input_size, explicit_ws.get(), nullptr),
+                cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      Buffers explicit_out;
+      ASSERT_NO_FATAL_FAILURE(
+          DownloadOutputs(pc.group, device.group, &explicit_out));
+      // Plain members match explicit GPU UnrotatedPrologue + GemmGroup
+      // bit-for-bit; centered INT2 matches within the row_sum reordering bound.
+      for (const HostMember& m : pc.group.members) {
+        const OutputSpec& os = pc.group.outputs[m.output];
+        const size_t elem_bytes = os.fp32 ? sizeof(float) : sizeof(uint16_t);
+        for (int r = 0; r < kRows; ++r) {
+          for (int n = 0; n < m.output_size; ++n) {
+            const size_t at =
+                (static_cast<size_t>(r) * os.stride + m.offset + n) *
+                elem_bytes;
+            if (!m.centered) {
+              ASSERT_EQ(
+                  std::memcmp(explicit_out[m.output].data() + at,
+                              fused_out[m.output].data() + at, elem_bytes),
+                  0)
+                  << "plain mismatch input_size=" << input_size << " r=" << r
+                  << " n=" << n;
+            } else {
+              uint16_t fb = 0;
+              uint16_t eb = 0;
+              std::memcpy(&fb, fused_out[m.output].data() + at, 2);
+              std::memcpy(&eb, explicit_out[m.output].data() + at, 2);
+              if (fb != eb) {
+                const float fa = gemm_reference::Bf16BitsToFloat(fb);
+                const float ea = gemm_reference::Bf16BitsToFloat(eb);
+                ASSERT_TRUE(std::isfinite(fa) && std::isfinite(ea));
+                const float slack = std::fabs(0.5f * m.scales[n]) * input_size *
+                                    1.2e-7f * pc.abs_sum[0][r];
+                const float step =
+                    std::max(std::fabs(fa), std::fabs(ea)) / 128.0f;
+                ASSERT_LE(std::fabs(fa - ea), slack + step);
+              }
+            }
+          }
+        }
+      }
+
+      // Verify 2-byte-aligned x pointer (not 4-byte aligned) also matches.
+      if (input_size == 256 && !centered_only_off) {
+        std::vector<uint16_t> shifted_x(pc.x.size() + 1, 0x3C00);
+        std::copy(pc.x.begin(), pc.x.end(), shifted_x.begin() + 1);
+        auto d_shifted = Upload(shifted_x);
+        ASSERT_NO_FATAL_FAILURE(ResetOutputs(pc.group, device.group));
+        ASSERT_EQ(LiteRtNvidiaLaunchRotatedLinearPrefillGroup(
+                      static_cast<const uint16_t*>(d_shifted.get()) + 1,
+                      device.keys.data(), 1, device.group.members.data(),
+                      static_cast<int32_t>(device.group.members.size()), kRows,
+                      input_size, device.workspace.get(), nullptr),
+                  cudaSuccess);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        Buffers unaligned_out;
+        ASSERT_NO_FATAL_FAILURE(
+            DownloadOutputs(pc.group, device.group, &unaligned_out));
+        ASSERT_NO_FATAL_FAILURE(
+            ExpectSameBuffers(pc.group, fused_out, unaligned_out));
+      }
+
+      // Verify CUDA graph capture of pure unrotated group emits exactly 2 nodes
+      // (1 prep + 1 GEMM; 0 prologue nodes).
+      if (input_size == 2048 && !centered_only_off) {
+        cudaStream_t stream = nullptr;
+        ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+        cudaGraph_t graph = nullptr;
+        ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal),
+                  cudaSuccess);
+        ASSERT_EQ(LaunchPipeline(pc, device, stream), cudaSuccess);
+        ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+        size_t num_nodes = 0;
+        ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &num_nodes), cudaSuccess);
+        EXPECT_EQ(num_nodes, 2u);
+        ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+        ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+      }
+    }
+  }
+
+  // Multi-batch prep (> 8 keys): 5 unrotated + 4 rotated keys in one pipeline.
+  {
+    constexpr int kRows = 128;
+    constexpr int kInput = 256;
+    Rng rng(1777);
+    PipelineCase pc;
+    pc.group.rows = kRows;
+    pc.group.input_size = kInput;
+    pc.x = MakeInput(kRows, kInput, &rng);
+    for (int k = 0; k < 9; ++k) {
+      if (k % 2 == 0) {
+        pc.rotations.push_back(MakeRotation(kInput, 0, 0, &rng));
+      } else {
+        pc.rotations.push_back(MakeRotation(kInput, 16, k == 3 ? 1 : 0, &rng));
+      }
+    }
+    QuantizeKeys(&pc);
+    for (int k = 0; k < 9; ++k) {
+      pc.group.members.push_back(
+          MakeMember(k, k % 3 == 0 ? 2 : (k % 3 == 1 ? 4 : 8), 32, kInput,
+                     k % 3 == 0, 0, k * 32, &rng));
+    }
+    pc.group.outputs.push_back({9 * 32, false});
+    DevicePipeline device;
+    ASSERT_NO_FATAL_FAILURE(UploadPipeline(pc, &device));
+    ASSERT_EQ(LaunchPipeline(pc, device, nullptr), cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    Buffers actual;
+    ASSERT_NO_FATAL_FAILURE(DownloadOutputs(pc.group, device.group, &actual));
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectSameBuffers(pc.group, ExpectedOutputs(pc.group), actual));
+  }
+}
+
 // BF16 bits on a line: adjacent values differ by one.
 int32_t Bf16Ordinal(uint16_t bits) {
   const int32_t magnitude = bits & 0x7fff;
@@ -983,151 +1385,164 @@ TEST(RotatedLinearGemmTest, PipelineMatchesDecodeGroup) {
   // same row gets in a decode step (the batched GEMV group over at most
   // eight rows). The integers, the scales and the epilogue are the same; only
   // the order in which the two sum the float row of a centered member can
-  // differ.
+  // differ (and for INT8 weights once decode's FP32 accumulator exceeds 2^24).
   constexpr int kRows = 128;
-  constexpr int kInput = 256;
   constexpr int kBatch = kLiteRtNvidiaSubbyteGemvMaxRows;
-  const PipelineCase pc = MakePipelineCase(kRows, kInput, 1300);
-  const GroupCase& c = pc.group;
-  DevicePipeline device;
-  ASSERT_NO_FATAL_FAILURE(UploadPipeline(pc, &device));
-  ASSERT_EQ(LaunchPipeline(pc, device, nullptr), cudaSuccess);
-  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-  Buffers prefill;
-  ASSERT_NO_FATAL_FAILURE(DownloadOutputs(c, device.group, &prefill));
+  for (const int kInput : {256, 4096}) {
+    SCOPED_TRACE(::testing::Message() << "input_size=" << kInput);
+    const PipelineCase pc = MakePipelineCase(kRows, kInput, 1300 + kInput);
+    const GroupCase& c = pc.group;
+    DevicePipeline device;
+    ASSERT_NO_FATAL_FAILURE(UploadPipeline(pc, &device));
+    ASSERT_EQ(LaunchPipeline(pc, device, nullptr), cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    Buffers prefill;
+    ASSERT_NO_FATAL_FAILURE(DownloadOutputs(c, device.group, &prefill));
 
-  // The decode path into outputs of its own, eight rows at a time.
-  std::vector<CudaAllocation> decode_outputs;
-  for (const OutputSpec& output : c.outputs) {
-    decode_outputs.push_back(AllocateCuda(OutputBytes(c, output)));
-    ASSERT_EQ(cudaMemset(decode_outputs.back().get(), kCanary,
-                         OutputBytes(c, output)),
-              cudaSuccess);
-  }
-  auto rotated =
-      AllocateCuda(static_cast<size_t>(kBatch) * kInput * sizeof(float));
-  for (size_t k = 0; k < pc.rotations.size(); ++k) {
-    const KeyRotation& rotation = pc.rotations[k];
-    const LiteRtNvidiaRotatedLinearRotationShape shape = {
-        kBatch, kInput, rotation.d, rotation.two_stage,
-        kLiteRtNvidiaRotatedLinearRotationOutFp32};
-    int32_t tiles = 0;
-    CudaAllocation ranges;
-    if (rotation.d > 0) {
-      ASSERT_TRUE(LiteRtNvidiaRotatedLinearRotationSupports(&shape));
-      tiles = LiteRtNvidiaRotatedLinearRotationTiles(&shape);
-      ASSERT_GT(tiles, 0);
-      const int padded = (tiles + kLiteRtNvidiaRotatedLinearTileRangePad - 1) /
-                         kLiteRtNvidiaRotatedLinearTileRangePad *
-                         kLiteRtNvidiaRotatedLinearTileRangePad;
-      ranges = AllocateCuda(static_cast<size_t>(kBatch) * padded * 2 *
-                            sizeof(float));
-    }
-    for (int first = 0; first < kRows; first += kBatch) {
-      const uint16_t* x_rows = static_cast<const uint16_t*>(device.x.get()) +
-                               static_cast<size_t>(first) * kInput;
-      if (rotation.d > 0) {
-        ASSERT_EQ(LiteRtNvidiaLaunchRotatedLinearRotation(
-                      &shape, x_rows, device.keys[k].rot_d,
-                      device.keys[k].rot_m, rotated.get(),
-                      static_cast<float*>(ranges.get()), tiles, nullptr),
-                  cudaSuccess);
-      }
-      std::vector<LiteRtNvidiaSubbyteGemvGroupMember> members;
-      for (size_t i = 0; i < c.members.size(); ++i) {
-        const HostMember& host = c.members[i];
-        if (host.key != static_cast<int>(k)) continue;
-        const LiteRtNvidiaRotatedLinearGemmMember& prefill_member =
-            device.group.members[i];
-        LiteRtNvidiaSubbyteGemvGroupMember member{};
-        if (rotation.d > 0) {
-          member.activation = rotated.get();
-          member.tile_ranges = static_cast<const float*>(ranges.get());
-          member.num_tiles = tiles;
-          member.act_mode = kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8;
-        } else {
-          member.activation = x_rows;
-          member.tile_ranges = nullptr;
-          member.num_tiles = 0;
-          member.act_mode = kLiteRtNvidiaSubbyteGemvActBf16DynamicInt8;
-        }
-        member.packed_weights = prefill_member.packed_weights;
-        member.scales = prefill_member.scales;
-        member.output =
-            static_cast<uint16_t*>(decode_outputs[host.output].get()) +
-            static_cast<size_t>(first) * c.outputs[host.output].stride;
-        member.bit_width = host.bit_width;
-        member.output_size = host.output_size;
-        member.output_stride = c.outputs[host.output].stride;
-        member.output_offset = host.offset;
-        member.centered = host.centered ? 1 : 0;
-        member.output_fp32 = 0;
-        members.push_back(member);
-      }
-      ASSERT_EQ(LiteRtNvidiaLaunchBf16SubbyteGemvGroup(
-                    members.data(), static_cast<int>(members.size()), kBatch,
-                    kInput, nullptr),
+    // The decode path into outputs of its own, eight rows at a time.
+    std::vector<CudaAllocation> decode_outputs;
+    for (const OutputSpec& output : c.outputs) {
+      decode_outputs.push_back(AllocateCuda(OutputBytes(c, output)));
+      ASSERT_EQ(cudaMemset(decode_outputs.back().get(), kCanary,
+                           OutputBytes(c, output)),
                 cudaSuccess);
-      // The next batch reuses the rotated rows and ranges.
-      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     }
-  }
-  Buffers decode(c.outputs.size());
-  for (size_t o = 0; o < c.outputs.size(); ++o) {
-    decode[o].resize(OutputBytes(c, c.outputs[o]));
-    ASSERT_EQ(cudaMemcpy(decode[o].data(), decode_outputs[o].get(),
-                         decode[o].size(), cudaMemcpyDeviceToHost),
-              cudaSuccess);
-  }
+    auto rotated =
+        AllocateCuda(static_cast<size_t>(kBatch) * kInput * sizeof(float));
+    for (size_t k = 0; k < pc.rotations.size(); ++k) {
+      const KeyRotation& rotation = pc.rotations[k];
+      const LiteRtNvidiaRotatedLinearRotationShape shape = {
+          kBatch, kInput, rotation.d, rotation.two_stage,
+          kLiteRtNvidiaRotatedLinearRotationOutFp32};
+      int32_t tiles = 0;
+      CudaAllocation ranges;
+      if (rotation.d > 0) {
+        ASSERT_TRUE(LiteRtNvidiaRotatedLinearRotationSupports(&shape));
+        tiles = LiteRtNvidiaRotatedLinearRotationTiles(&shape);
+        ASSERT_GT(tiles, 0);
+        const int padded =
+            (tiles + kLiteRtNvidiaRotatedLinearTileRangePad - 1) /
+            kLiteRtNvidiaRotatedLinearTileRangePad *
+            kLiteRtNvidiaRotatedLinearTileRangePad;
+        ranges = AllocateCuda(static_cast<size_t>(kBatch) * padded * 2 *
+                              sizeof(float));
+      }
+      for (int first = 0; first < kRows; first += kBatch) {
+        const uint16_t* x_rows = static_cast<const uint16_t*>(device.x.get()) +
+                                 static_cast<size_t>(first) * kInput;
+        if (rotation.d > 0) {
+          ASSERT_EQ(LiteRtNvidiaLaunchRotatedLinearRotation(
+                        &shape, x_rows, device.keys[k].rot_d,
+                        device.keys[k].rot_m, rotated.get(),
+                        static_cast<float*>(ranges.get()), tiles, nullptr),
+                    cudaSuccess);
+        }
+        std::vector<LiteRtNvidiaSubbyteGemvGroupMember> members;
+        for (size_t i = 0; i < c.members.size(); ++i) {
+          const HostMember& host = c.members[i];
+          if (host.key != static_cast<int>(k)) continue;
+          const LiteRtNvidiaRotatedLinearGemmMember& prefill_member =
+              device.group.members[i];
+          LiteRtNvidiaSubbyteGemvGroupMember member{};
+          if (rotation.d > 0) {
+            member.activation = rotated.get();
+            member.tile_ranges = static_cast<const float*>(ranges.get());
+            member.num_tiles = tiles;
+            member.act_mode = kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8;
+          } else {
+            member.activation = x_rows;
+            member.tile_ranges = nullptr;
+            member.num_tiles = 0;
+            member.act_mode = kLiteRtNvidiaSubbyteGemvActBf16DynamicInt8;
+          }
+          member.packed_weights = prefill_member.packed_weights;
+          member.scales = prefill_member.scales;
+          member.output =
+              static_cast<uint16_t*>(decode_outputs[host.output].get()) +
+              static_cast<size_t>(first) * c.outputs[host.output].stride;
+          member.bit_width = host.bit_width;
+          member.output_size = host.output_size;
+          member.output_stride = c.outputs[host.output].stride;
+          member.output_offset = host.offset;
+          member.centered = host.centered ? 1 : 0;
+          member.output_fp32 = 0;
+          members.push_back(member);
+        }
+        ASSERT_EQ(LiteRtNvidiaLaunchBf16SubbyteGemvGroup(
+                      members.data(), static_cast<int>(members.size()), kBatch,
+                      kInput, nullptr),
+                  cudaSuccess);
+        // The next batch reuses the rotated rows and ranges.
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      }
+    }
+    Buffers decode(c.outputs.size());
+    for (size_t o = 0; o < c.outputs.size(); ++o) {
+      decode[o].resize(OutputBytes(c, c.outputs[o]));
+      ASSERT_EQ(cudaMemcpy(decode[o].data(), decode_outputs[o].get(),
+                           decode[o].size(), cudaMemcpyDeviceToHost),
+                cudaSuccess);
+    }
 
-  for (const HostMember& member : c.members) {
-    SCOPED_TRACE(::testing::Message()
-                 << "key=" << member.key << " bit_width=" << member.bit_width
-                 << " centered=" << member.centered);
-    const int stride = c.outputs[member.output].stride;
-    int64_t differing = 0;
-    int64_t beyond = 0;
-    for (int r = 0; r < kRows; ++r) {
-      for (int n = 0; n < member.output_size; ++n) {
-        const size_t at =
-            (static_cast<size_t>(r) * stride + member.offset + n) *
-            sizeof(uint16_t);
-        uint16_t prefill_bits = 0;
-        uint16_t decode_bits = 0;
-        std::memcpy(&prefill_bits, prefill[member.output].data() + at,
-                    sizeof(uint16_t));
-        std::memcpy(&decode_bits, decode[member.output].data() + at,
-                    sizeof(uint16_t));
-        if (prefill_bits == decode_bits) continue;
-        ++differing;
-        if (!member.centered) continue;
-        // One BF16 step of rounding, on top of what reordering the row sum's
-        // additions can move the centered term by.
-        const float a = gemm_reference::Bf16BitsToFloat(prefill_bits);
-        const float b = gemm_reference::Bf16BitsToFloat(decode_bits);
-        const float slack = std::fabs(0.5f * member.scales[n]) * kInput *
-                            1.2e-7f * pc.abs_sum[member.key][r];
-        const float step = std::max(std::fabs(a), std::fabs(b)) / 128.0f;
-        if (std::abs(Bf16Ordinal(prefill_bits) - Bf16Ordinal(decode_bits)) >
-                1 &&
-            std::fabs(a - b) > slack + step) {
-          ++beyond;
-          if (beyond <= 8) {
-            ADD_FAILURE() << "row " << r << " channel " << n << ": prefill "
-                          << a << " decode " << b;
+    for (const HostMember& member : c.members) {
+      SCOPED_TRACE(::testing::Message()
+                   << "key=" << member.key << " bit_width=" << member.bit_width
+                   << " centered=" << member.centered);
+      const int stride = c.outputs[member.output].stride;
+      int64_t differing = 0;
+      int64_t beyond = 0;
+      for (int r = 0; r < kRows; ++r) {
+        for (int n = 0; n < member.output_size; ++n) {
+          const size_t at =
+              (static_cast<size_t>(r) * stride + member.offset + n) *
+              sizeof(uint16_t);
+          uint16_t prefill_bits = 0;
+          uint16_t decode_bits = 0;
+          std::memcpy(&prefill_bits, prefill[member.output].data() + at,
+                      sizeof(uint16_t));
+          std::memcpy(&decode_bits, decode[member.output].data() + at,
+                      sizeof(uint16_t));
+          const float a = gemm_reference::Bf16BitsToFloat(prefill_bits);
+          const float b = gemm_reference::Bf16BitsToFloat(decode_bits);
+          if (!std::isfinite(a) || !std::isfinite(b)) {
+            ++differing;
+            ++beyond;
+            if (beyond <= 8) {
+              ADD_FAILURE() << "non-finite row " << r << " channel " << n
+                            << ": prefill " << a << " decode " << b;
+            }
+            continue;
+          }
+          if (prefill_bits == decode_bits) continue;
+          ++differing;
+          if (!member.centered) continue;
+          // One BF16 step of rounding, on top of what reordering the row sum's
+          // additions can move the centered term by.
+          const float slack = std::fabs(0.5f * member.scales[n]) * kInput *
+                              1.2e-7f * pc.abs_sum[member.key][r];
+          const float step = std::max(std::fabs(a), std::fabs(b)) / 128.0f;
+          if (std::abs(Bf16Ordinal(prefill_bits) - Bf16Ordinal(decode_bits)) >
+                  1 &&
+              std::fabs(a - b) > slack + step) {
+            ++beyond;
+            if (beyond <= 8) {
+              ADD_FAILURE() << "row " << r << " channel " << n << ": prefill "
+                            << a << " decode " << b;
+            }
           }
         }
       }
-    }
-    if (member.centered) {
-      std::printf(
-          "prefill vs decode, centered INT%d of key %d: %lld of %lld "
-          "elements differ (by the row sum's order)\n",
-          member.bit_width, member.key, static_cast<long long>(differing),
-          static_cast<long long>(kRows) * member.output_size);
-      EXPECT_EQ(beyond, 0);
-    } else {
-      EXPECT_EQ(differing, 0) << "of " << kRows * member.output_size;
+      if (member.centered) {
+        std::printf(
+            "prefill vs decode (%d), centered INT%d of key %d: %lld of %lld "
+            "elements differ (by the row sum's order)\n",
+            kInput, member.bit_width, member.key,
+            static_cast<long long>(differing),
+            static_cast<long long>(kRows) * member.output_size);
+        EXPECT_EQ(beyond, 0);
+      } else {
+        EXPECT_EQ(differing, 0) << "of " << kRows * member.output_size;
+      }
     }
   }
 }
@@ -1160,6 +1575,9 @@ TEST(RotatedLinearGemmTest, TimesModelShapes) {
       {"1 key, 2 members, 4096 -> 1024, INT4", 4096, 64, 1, 2, 1024, 4},
       {"1 key, 2 members, 4096 -> 1024, INT8", 4096, 64, 1, 2, 1024, 8},
       {"1 key, 1 member, 1024 -> 4096, INT2", 1024, 32, 1, 1, 4096, 2},
+      {"1 unrot key, 1 mem, 2048->2048, INT4", 2048, 0, 1, 1, 2048, 4},
+      {"1 unrot key, 2 mem, 4096->1024, INT4", 4096, 0, 1, 2, 1024, 4},
+      {"1 unrot key, 2 mem, 2048->512, INT2", 2048, 0, 1, 2, 512, 2},
   };
   constexpr int kRows = 1024;
   constexpr int kIterations = 20;
@@ -1325,8 +1743,9 @@ TEST(RotatedLinearGemmTest, TimesModelShapes) {
       ASSERT_EQ(cudaEventDestroy(start), cudaSuccess);
       ASSERT_EQ(cudaEventDestroy(stop), cudaSuccess);
     }
+    const int rotated_keys = bench.d > 0 ? 1 : 0;
     const int chain_launches = bench.keys + (chain_w8 ? 2 : 5) * bench.members;
-    const int group_launches = bench.keys + 2;
+    const int group_launches = rotated_keys + 2;
     std::printf(
         "%-40s chain %7.1f us (%2d launches)  group %7.1f us (%2d launches: "
         "prologues %6.1f + prep and GEMM %6.1f)  %.2fx\n",

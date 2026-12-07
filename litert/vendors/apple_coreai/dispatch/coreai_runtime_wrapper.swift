@@ -1036,13 +1036,8 @@ private func coreAiModelLoadFunctionImpl(
           NSLog(
             "%@",
             "[LiteRT AppleCoreAI] WARNING: single-entry eviction left '\(url.lastPathComponent)' "
-              + "in AIModelCache.default; falling back to AIModelCache.default.deleteAll()"
+              + "in AIModelCache.default; skipping global deleteAll() to preserve unrelated cached models"
           )
-          do {
-            try AIModelCache.default.deleteAll()
-          } catch {
-            NSLog("%@", "[LiteRT AppleCoreAI] AIModelCache.default.deleteAll() error: \(error)")
-          }
         }
         let (reloaded, newBookmark) = try runBlocking {
           let loaded = try await AIModel(contentsOf: url, options: options)

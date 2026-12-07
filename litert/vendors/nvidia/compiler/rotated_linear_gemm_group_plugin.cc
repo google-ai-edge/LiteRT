@@ -681,6 +681,16 @@ class RotatedLinearGemmGroupPlugin final
     return ValidateConcreteDescs(inputs, outputs, &rows) ? 0 : 1;
   }
 
+  size_t WorkspaceBytesForRows(int32_t rows) const noexcept {
+    LiteRtNvidiaRotatedLinearPrefillKey keys[kMaxGroupKeys];
+    for (int32_t k = 0; k < num_keys_; ++k) {
+      const auto& ks = spec_.keys[static_cast<size_t>(k)];
+      keys[k] = {ks.d, ks.two_stage ? 1 : 0, nullptr, nullptr};
+    }
+    return LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytesForKeys(
+        rows, columns_, keys, num_keys_);
+  }
+
   size_t getWorkspaceSize(const nvinfer1::DynamicPluginTensorDesc* inputs,
                           int32_t num_inputs,
                           const nvinfer1::DynamicPluginTensorDesc* outputs,
@@ -690,13 +700,17 @@ class RotatedLinearGemmGroupPlugin final
         num_outputs != num_outputs_) {
       return 0;
     }
-    const int64_t max_rows = ActivationRows(inputs[0].max, columns_);
-    if (max_rows <= 0 ||
-        max_rows % kLiteRtNvidiaRotatedLinearGemmTileRows != 0) {
+    const int64_t raw_max_rows = ActivationRows(inputs[0].max, columns_);
+    if (raw_max_rows < kLiteRtNvidiaRotatedLinearGemmTileRows) {
       return 0;
     }
-    return LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytes(
-        static_cast<int32_t>(max_rows), columns_, num_keys_);
+    const int64_t max_rows =
+        (raw_max_rows / kLiteRtNvidiaRotatedLinearGemmTileRows) *
+        kLiteRtNvidiaRotatedLinearGemmTileRows;
+    if (max_rows > std::numeric_limits<int32_t>::max()) {
+      return 0;
+    }
+    return WorkspaceBytesForRows(static_cast<int32_t>(max_rows));
   }
 
   int32_t enqueue(const nvinfer1::PluginTensorDesc* input_desc,
@@ -724,8 +738,7 @@ class RotatedLinearGemmGroupPlugin final
     for (int32_t o = 0; o < num_outputs_; ++o) {
       if (outputs[o] == nullptr) return 1;
     }
-    const size_t ws_bytes = LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytes(
-        rows, columns_, num_keys_);
+    const size_t ws_bytes = WorkspaceBytesForRows(rows);
     if (ws_bytes == 0 || workspace == nullptr ||
         (reinterpret_cast<uintptr_t>(workspace) & 15u) != 0u) {
       std::fprintf(stderr,

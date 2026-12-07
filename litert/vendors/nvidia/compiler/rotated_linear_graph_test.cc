@@ -59,6 +59,7 @@
 #include "litert/vendors/nvidia/compiler/weight_store_builder.h"
 #include "litert/vendors/nvidia/tensorrt_logger.h"
 #include "NvInfer.h"
+#include "litert/vendors/nvidia/trtllm/rotated_linear_gemm.h"
 #include "litert/vendors/nvidia/windows_compat.h"
 #include "tflite/schema/schema_generated.h"
 
@@ -504,13 +505,30 @@ TEST(RotatedLinearGraphTest, ACenteredWeightIsExactToABf16Unit) {
   }
 }
 
+bool RotatedLinearGemmGroupsEnvEnabled() {
+  const char* value =
+      std::getenv("LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_GEMM_GROUPS");
+  return value == nullptr || std::strcmp(value, "0") != 0;
+}
+
+bool ExpectRotatedLinearGemmGroup(bool prologue_on, bool expect_cuda_product) {
+  const char* slots = std::getenv("LITERT_NVIDIA_DISPATCH_SLOTS");
+  const bool slots_on = slots != nullptr && std::atoi(slots) >= 2;
+  return prologue_on && expect_cuda_product &&
+         RotatedLinearGemmGroupsEnvEnabled() && !slots_on &&
+         ProcessForm() == reference::Form::kSpec &&
+         LiteRtNvidiaRotatedLinearGemmAvailable();
+}
+
 // Centered INT2 weights over GEMM rows (rows % 128 == 0, K % 64 == 0,
-// N % 2 == 0) widen to INT4 nibbles and run through the CUDA INT4 GEMM
-// (FP16 tensor-core path at K=64, INT8 tensor-core path at K=128) while
-// non-GEMM shapes (rows=16 or K=32) continue to fall back cleanly.
+// N % 2 == 0) take LiteRtNvidiaRotatedLinearGemmGroup when K % 128 == 0 and
+// prefill GEMM groups are active, widen to INT4 nibbles on the CUDA INT4 GEMM
+// otherwise, and fall back cleanly on non-GEMM shapes (rows=16 or K=32).
 TEST(RotatedLinearGraphTest, CenteredInt2GemmRowsUseCudaInt4Gemm) {
   if (Declined()) GTEST_SKIP() << "the composite is switched off";
   const bool expect_cuda_gemm = ProcessUsesCudaInt2Gemm();
+  const bool expect_gemm_group_k128 = ExpectRotatedLinearGemmGroup(
+      RotatedLinearPrologueEnabled(), expect_cuda_gemm);
 
   for (const Case& c : {rotated_linear_cases::CaptureCenteredInt2128Rows(),
                         rotated_linear_cases::CaptureCenteredInt2GemmK64(),
@@ -522,10 +540,21 @@ TEST(RotatedLinearGraphTest, CenteredInt2GemmRowsUseCudaInt4Gemm) {
     const std::vector<std::vector<float>> results =
         RunEngine(model, c.x, &layers);
     ASSERT_EQ(results.size(), 1u);
-    EXPECT_EQ(
-        layers.find("cuda_subbyte_gemv_int2_as_int4_") != std::string::npos,
-        expect_cuda_gemm)
-        << layers;
+    const bool expect_gemm_group =
+        expect_gemm_group_k128 && c.spec.x_shape.back() % 128 == 0;
+    if (expect_gemm_group) {
+      EXPECT_NE(layers.find("LiteRtNvidiaRotatedLinearGemmGroup"),
+                std::string::npos)
+          << layers;
+      EXPECT_EQ(layers.find("cuda_subbyte_gemv_int2_as_int4_"),
+                std::string::npos)
+          << layers;
+    } else {
+      EXPECT_EQ(
+          layers.find("cuda_subbyte_gemv_int2_as_int4_") != std::string::npos,
+          expect_cuda_gemm)
+          << layers;
+    }
     const std::vector<float>& y = results[0];
     const std::vector<float> expected = c.Expected(ProcessForm());
     ASSERT_EQ(y.size(), expected.size());
@@ -1462,8 +1491,10 @@ TEST(RotatedLinearGraphTest, TwoWayNonCenteredConcatPrefillAndSwiglu) {
 
   const bool prologue_on = RotatedLinearPrologueEnabled();
   const bool expect_cuda_product = ProcessUsesCudaInt2Gemm();
+  const bool expect_gemm_group =
+      ExpectRotatedLinearGemmGroup(prologue_on, expect_cuda_product);
   const bool expect_concat_plugin =
-      expect_cuda_product &&
+      expect_cuda_product && !expect_gemm_group &&
       (prologue_on || ProcessForm() == reference::Form::kFloat);
 
   for (const bool with_swiglu : {false, true}) {
@@ -1534,11 +1565,16 @@ TEST(RotatedLinearGraphTest, TwoWayNonCenteredConcatPrefillAndSwiglu) {
     RunEngineWithStoreAndCapture(model, x, expect_cuda_product, &got, &layers);
     ASSERT_FALSE(::testing::Test::HasFatalFailure());
 
+    EXPECT_EQ(CountSubstring(layers, "LiteRtNvidiaRotatedLinearGemmGroup"),
+              expect_gemm_group ? 1u : 0u)
+        << layers;
     EXPECT_EQ(CountSubstring(layers, "LiteRtNvidiaRotatedLinearPrologue"),
-              prologue_on ? 1u : 0u)
+              (prologue_on && !expect_gemm_group) ? 1u : 0u)
         << layers;
     if (expect_cuda_product) {
-      EXPECT_EQ(CountSubstring(layers, "cuda_subbyte_gemv"), 2u) << layers;
+      EXPECT_EQ(CountSubstring(layers, "cuda_subbyte_gemv"),
+                expect_gemm_group ? 0u : 2u)
+          << layers;
       if (prologue_on) {
         EXPECT_EQ(layers.find("MatrixMultiply"), std::string::npos) << layers;
         EXPECT_EQ(layers.find("[Matrix Multiply]"), std::string::npos)
@@ -1546,7 +1582,12 @@ TEST(RotatedLinearGraphTest, TwoWayNonCenteredConcatPrefillAndSwiglu) {
         EXPECT_EQ(layers.find("Reduce"), std::string::npos) << layers;
       }
     }
-    if (expect_concat_plugin) {
+    if (expect_gemm_group) {
+      EXPECT_EQ(layers.find("LiteRtNvidiaConcatLastAxis"), std::string::npos)
+          << layers;
+      EXPECT_EQ(layers.find("Concatenation"), std::string::npos) << layers;
+      EXPECT_EQ(layers.find("Conc"), std::string::npos) << layers;
+    } else if (expect_concat_plugin) {
       EXPECT_EQ(CountSubstring(layers, "LiteRtNvidiaConcatLastAxis"), 1u)
           << layers;
     }
@@ -1612,6 +1653,9 @@ TEST(RotatedLinearGraphTest, CenteredInt2PrefillReducesDcCancellationError) {
   if (!ProcessUsesCudaInt2Gemm()) {
     GTEST_SKIP() << "CUDA widened INT2 GEMM is disabled";
   }
+  // Exercise the widened INT2->INT4 fallback path explicitly.
+  ScopedEnvVar gemm_groups_off(
+      "LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_GEMM_GROUPS", "0");
 
   constexpr int kRows = 128;
   constexpr int kInDim = 128;

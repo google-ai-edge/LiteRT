@@ -614,6 +614,8 @@ QUALCOMM_RUN_DONT_REGISTER = [
     "tfl[.]tile.*f32",  # Qualcomm QNN executes f32 Tile in FP16 precision, failing kExact byte comparison
     "tfl[.]reverse_v2.*f32",  # Qualcomm QNN executes f32 ReverseV2 in FP16 precision, failing kExact byte comparison
     "tfl[.]broadcast_to.*f32",  # Qualcomm QNN executes f32 BroadcastTo in FP16 precision, failing kExact byte comparison
+    # TODO(b/595682339): Re-enable once Qualcomm QNN HTP zero-fills padded trailing columns on 2D FP32 Pad (24x12, 29x12).
+    "tfl[.]pad[{][}][(]2d_f32<(24|29)x12>",
     "tfl[.]pad_v2.*f32",  # Qualcomm QNN executes f32 Padv2 in FP16 precision, failing kExact byte comparison
     "tfl[.]mirror_pad.*f32",  # Qualcomm QNN executes f32 MirrorPad in FP16 precision, failing kExact byte comparison
     # TODO(b/593862740): Re-enable once Qualcomm QNN Padv2 no longer corrupts padded bytes on quantized INT8 tensors.

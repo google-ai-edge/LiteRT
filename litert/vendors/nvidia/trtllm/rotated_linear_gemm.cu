@@ -54,7 +54,7 @@ constexpr int kWarpColGroups = 4;  // 8 channels each: 32 channels
 constexpr int kMaxMembers = kLiteRtNvidiaRotatedLinearGemmMaxMembers;
 constexpr int kMaxKeys = kLiteRtNvidiaRotatedLinearGemmMaxKeys;
 // The keys of one pipeline call (their descriptors sit on the stack).
-constexpr int kMaxPipelineKeys = 64;
+constexpr int kMaxPipelineKeys = kLiteRtNvidiaRotatedLinearPrefillMaxKeys;
 
 // The stages of a block by weight width: the input dims a stage holds (INT8
 // weights are as wide as the activations, and three stages of 128 dims of
@@ -176,61 +176,227 @@ struct GemmArgs {
 };
 
 struct PrepArgs {
-  const __nv_bfloat16* integers[kMaxKeys];
+  const __nv_bfloat16* source[kMaxKeys];
   int8_t* codes[kMaxKeys];
   int32_t* row_offset[kMaxKeys];
+  float* row_scale[kMaxKeys];
+  float* row_sum[kMaxKeys];
+  int32_t quantize[kMaxKeys];
   int32_t input_size;
+  int32_t reserved;
 };
 
-// grid (rows, keys of the launch), one block per row of a key: the row's
-// offset c = -128 - min(0, min a), then its codes a + c as int8. Any offset
-// that brings the row into int8 gives the GEMM the same exact sums; this one
-// needs the minimum only. A row that does not hold what the prologue emits
-// (a span above 255, a value that is not an integer) saturates.
+__device__ __forceinline__ float Bf16BitsToFloat(uint16_t bits) {
+  return __uint_as_float(static_cast<uint32_t>(bits) << 16);
+}
+
+__device__ __forceinline__ uint2 LoadBf16x4(const uint16_t* row_ptr, int idx4,
+                                            bool aligned8) {
+  if (aligned8) {
+    return __ldg(reinterpret_cast<const uint2*>(row_ptr) + idx4);
+  }
+  const uint16_t* p = row_ptr + (idx4 << 2);
+  const uint32_t lo = static_cast<uint32_t>(__ldg(p)) |
+                      (static_cast<uint32_t>(__ldg(p + 1)) << 16);
+  const uint32_t hi = static_cast<uint32_t>(__ldg(p + 2)) |
+                      (static_cast<uint32_t>(__ldg(p + 3)) << 16);
+  return make_uint2(lo, hi);
+}
+
+__device__ __forceinline__ float4 UnpackBf16x4(uint2 packed) {
+  return make_float4(Bf16BitsToFloat(static_cast<uint16_t>(packed.x & 0xFFFFu)),
+                     Bf16BitsToFloat(static_cast<uint16_t>(packed.x >> 16)),
+                     Bf16BitsToFloat(static_cast<uint16_t>(packed.y & 0xFFFFu)),
+                     Bf16BitsToFloat(static_cast<uint16_t>(packed.y >> 16)));
+}
+
+__device__ __forceinline__ uint32_t PackInt8x4(int q0, int q1, int q2, int q3) {
+  return (static_cast<uint32_t>(q0) & 0xFFu) |
+         ((static_cast<uint32_t>(q1) & 0xFFu) << 8) |
+         ((static_cast<uint32_t>(q2) & 0xFFu) << 16) |
+         ((static_cast<uint32_t>(q3) & 0xFFu) << 24);
+}
+
+// Rounds to nearest integer with ties to even, canonicalizing -0.0f to +0.0f
+// to match rotated_linear_prologue.cu and the host reference bit-for-bit.
+__device__ __forceinline__ float RoundHalfToEven(float value) {
+  const float rounded = rintf(value);
+  return rounded == 0.0f ? 0.0f : rounded;
+}
+
+__device__ __forceinline__ float ClampInt8(float value) {
+  return fminf(fmaxf(value, -128.0f), 127.0f);
+}
+
+// grid (rows, keys of the launch), one block per row of a key. Both branches
+// read each BF16 input row once in 8-byte quads (cached in registers) and write
+// 4-byte packed int8 quads directly into [row_tile][k_chunk][128][128] layout.
+//   quantize[key] == 0: `source` holds the prologue's integers a = q - zp
+//     (BF16, in [-255, 255], a row spanning at most 255). Computes
+//     c = -128 - min(0, min a) and stores int8 codes a + c.
+//   quantize[key] != 0: unrotated key (d == 0); `source` holds raw BF16 x.
+//     Quantizes x directly using the exact dynamic INT8 formula of
+//     rotated_linear_prologue.cu (int2_gemv.cu) and a deterministic 256-thread
+//     FP32 row_sum order, storing codes = q, row_offset = zp, row_scale, and
+//     (when row_sum != nullptr) row_sum. Since a = q - zp,
+//     sum_k q * code - zp * W = sum_k a * code holds identically.
+template <int kMaxVecs>
 __global__ void __launch_bounds__(kThreads)
     RotatedLinearGemmPrepKernel(PrepArgs args) {
   __shared__ int lowest_s[kWarps];
+  __shared__ float min_s[kWarps];
+  __shared__ float max_s[kWarps];
+  __shared__ float sum_s[kWarps];
   const int key = blockIdx.y;
   const int row = blockIdx.x;
   const int input_size = args.input_size;
-  const int pairs = input_size / 2;
-  const __nv_bfloat162* source = reinterpret_cast<const __nv_bfloat162*>(
-      args.integers[key] + static_cast<size_t>(row) * input_size);
+  const int total4 = input_size >> 2;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const size_t tile = static_cast<size_t>(row) / kBlockRows;
+  const size_t tile_row = static_cast<size_t>(row) % kBlockRows;
+  uint32_t* out_u32 = reinterpret_cast<uint32_t*>(
+      args.codes[key] + tile * kBlockRows * input_size +
+      tile_row * kLayoutChunk);
+  const uint16_t* src_row = reinterpret_cast<const uint16_t*>(args.source[key]) +
+                            static_cast<size_t>(row) * input_size;
+  const bool aligned8 = (reinterpret_cast<uintptr_t>(src_row) & 7u) == 0u;
+  uint2 cached[kMaxVecs];
+
+  if (args.quantize[key] != 0) {
+    const bool need_sum = (args.row_sum[key] != nullptr);
+    float t_min = 0.0f;
+    float t_max = 0.0f;
+    float t_sum = 0.0f;
+#pragma unroll
+    for (int step = 0; step < kMaxVecs; ++step) {
+      const int idx4 = tid + step * kThreads;
+      if (idx4 < total4) {
+        const uint2 raw = LoadBf16x4(src_row, idx4, aligned8);
+        cached[step] = raw;
+        const float4 v = UnpackBf16x4(raw);
+        t_min = fminf(t_min, fminf(fminf(v.x, v.y), fminf(v.z, v.w)));
+        t_max = fmaxf(t_max, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
+        if (need_sum) {
+          t_sum = __fadd_rn(
+              __fadd_rn(__fadd_rn(__fadd_rn(t_sum, v.x), v.y), v.z), v.w);
+        }
+      }
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      t_min = fminf(t_min, __shfl_down_sync(0xffffffffu, t_min, offset));
+      t_max = fmaxf(t_max, __shfl_down_sync(0xffffffffu, t_max, offset));
+      if (need_sum) {
+        t_sum = __fadd_rn(t_sum, __shfl_down_sync(0xffffffffu, t_sum, offset));
+      }
+    }
+    if (lane == 0) {
+      min_s[warp] = t_min;
+      max_s[warp] = t_max;
+      if (need_sum) sum_s[warp] = t_sum;
+    }
+    __syncthreads();
+    if (need_sum && tid == 0) {
+      float total_sum = 0.0f;
+#pragma unroll
+      for (int w = 0; w < kWarps; ++w) {
+        total_sum = __fadd_rn(total_sum, sum_s[w]);
+      }
+      args.row_sum[key][row] = total_sum;
+    }
+    float rmin = 0.0f;
+    float rmax = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) {
+      rmin = fminf(rmin, min_s[w]);
+      rmax = fmaxf(rmax, max_s[w]);
+    }
+    const float range = __fsub_rn(rmax, rmin);
+    const float scale = __fdiv_rn(range, 255.0f);
+    const float inv = __fdiv_rn(255.0f, fmaxf(range, 1e-30f));
+    const float zp = ClampInt8(RoundHalfToEven(fmaf(-rmin, inv, -128.0f)));
+    if (tid == 0) {
+      args.row_scale[key][row] = scale;
+      args.row_offset[key][row] = static_cast<int32_t>(zp);
+    }
+#pragma unroll
+    for (int step = 0; step < kMaxVecs; ++step) {
+      const int idx4 = tid + step * kThreads;
+      if (idx4 < total4) {
+        const float4 v = UnpackBf16x4(cached[step]);
+        const int q0 =
+            static_cast<int>(ClampInt8(RoundHalfToEven(fmaf(v.x, inv, zp))));
+        const int q1 =
+            static_cast<int>(ClampInt8(RoundHalfToEven(fmaf(v.y, inv, zp))));
+        const int q2 =
+            static_cast<int>(ClampInt8(RoundHalfToEven(fmaf(v.z, inv, zp))));
+        const int q3 =
+            static_cast<int>(ClampInt8(RoundHalfToEven(fmaf(v.w, inv, zp))));
+        const uint32_t u = static_cast<uint32_t>(idx4);
+        out_u32[(static_cast<size_t>(u >> 5) << 12) + (u & 31u)] =
+            PackInt8x4(q0, q1, q2, q3);
+      }
+    }
+    return;
+  }
+
   int lowest = 0;
-  for (int i = threadIdx.x; i < pairs; i += kThreads) {
-    const float2 values = __bfloat1622float2(source[i]);
-    lowest = min(lowest, __float2int_rn(values.x));
-    lowest = min(lowest, __float2int_rn(values.y));
+#pragma unroll
+  for (int step = 0; step < kMaxVecs; ++step) {
+    const int idx4 = tid + step * kThreads;
+    if (idx4 < total4) {
+      const uint2 raw = LoadBf16x4(src_row, idx4, aligned8);
+      cached[step] = raw;
+      const float4 v = UnpackBf16x4(raw);
+      lowest = min(lowest, min(min(__float2int_rn(v.x), __float2int_rn(v.y)),
+                               min(__float2int_rn(v.z), __float2int_rn(v.w))));
+    }
   }
 #pragma unroll
   for (int offset = 16; offset > 0; offset >>= 1) {
     lowest = min(lowest, __shfl_xor_sync(0xffffffffu, lowest, offset));
   }
-  if (threadIdx.x % 32 == 0) lowest_s[threadIdx.x / 32] = lowest;
+  if (lane == 0) lowest_s[warp] = lowest;
   __syncthreads();
 #pragma unroll
   for (int w = 0; w < kWarps; ++w) lowest = min(lowest, lowest_s[w]);
   lowest = max(lowest, -255);
   const int row_offset = -128 - lowest;
-  if (threadIdx.x == 0) args.row_offset[key][row] = row_offset;
-  // The row is in the cache for its second pass.
-  const size_t tile = row / kBlockRows;
-  const size_t tile_row = row % kBlockRows;
-  int8_t* out = args.codes[key] + tile * kBlockRows * input_size +
-                tile_row * kLayoutChunk;
-  for (int i = threadIdx.x; i < pairs; i += kThreads) {
-    const float2 values = __bfloat1622float2(source[i]);
-    const int code_x =
-        min(max(__float2int_rn(values.x) + row_offset, -128), 127);
-    const int code_y =
-        min(max(__float2int_rn(values.y) + row_offset, -128), 127);
-    const int k = 2 * i;
-    *reinterpret_cast<uint16_t*>(
-        out + static_cast<size_t>(k / kLayoutChunk) *
-                  (kBlockRows * kLayoutChunk) +
-        k % kLayoutChunk) =
-        static_cast<uint16_t>((code_x & 0xFF) | ((code_y & 0xFF) << 8));
+  if (tid == 0) args.row_offset[key][row] = row_offset;
+#pragma unroll
+  for (int step = 0; step < kMaxVecs; ++step) {
+    const int idx4 = tid + step * kThreads;
+    if (idx4 < total4) {
+      const float4 v = UnpackBf16x4(cached[step]);
+      const int c0 = min(max(__float2int_rn(v.x) + row_offset, -128), 127);
+      const int c1 = min(max(__float2int_rn(v.y) + row_offset, -128), 127);
+      const int c2 = min(max(__float2int_rn(v.z) + row_offset, -128), 127);
+      const int c3 = min(max(__float2int_rn(v.w) + row_offset, -128), 127);
+      const uint32_t u = static_cast<uint32_t>(idx4);
+      out_u32[(static_cast<size_t>(u >> 5) << 12) + (u & 31u)] =
+          PackInt8x4(c0, c1, c2, c3);
+    }
   }
+}
+
+cudaError_t LaunchPrepBatch(const PrepArgs& args, int32_t rows, int32_t count,
+                            cudaStream_t stream) {
+  if (args.input_size <= 1024) {
+    RotatedLinearGemmPrepKernel<1>
+        <<<dim3(rows, count), kThreads, 0, stream>>>(args);
+  } else if (args.input_size <= 2048) {
+    RotatedLinearGemmPrepKernel<2>
+        <<<dim3(rows, count), kThreads, 0, stream>>>(args);
+  } else if (args.input_size <= 4096) {
+    RotatedLinearGemmPrepKernel<4>
+        <<<dim3(rows, count), kThreads, 0, stream>>>(args);
+  } else {
+    RotatedLinearGemmPrepKernel<8>
+        <<<dim3(rows, count), kThreads, 0, stream>>>(args);
+  }
+  return cudaGetLastError();
 }
 
 // The block of one member's column tile `tile` and row tile blockIdx.x: 128
@@ -549,25 +715,40 @@ GroupWorkspace GroupLayout(int32_t rows, int32_t input_size,
   return w;
 }
 
-// The pipeline's workspace: per key the prologue's integers (BF16), row scales
-// and row sums, then the group launch's.
+// The pipeline's workspace: per-key row scales and row sums, BF16 integer
+// staging buffers for rotated keys only (d > 0; unrotated keys quantize x
+// directly in prep), then the group launch's int8 codes and row offsets.
 struct PipelineWorkspace {
-  size_t row_scale;  // from the key's start
-  size_t row_sum;
-  size_t key_bytes;
-  size_t group;  // the group launch's workspace
+  size_t row_scale_stride;
+  size_t row_sum_offset;
+  size_t integers_offset;
+  size_t integers_stride;
+  size_t group_offset;
   size_t total;
 };
 PipelineWorkspace PipelineLayout(int32_t rows, int32_t input_size,
-                                 int32_t num_keys) {
+                                 int32_t num_keys, int32_t num_rotated) {
   PipelineWorkspace w{};
-  w.row_scale =
+  w.row_scale_stride = Align(static_cast<size_t>(rows) * sizeof(float));
+  const size_t scales_total =
+      w.row_scale_stride * static_cast<size_t>(num_keys);
+  w.row_sum_offset = scales_total;
+  w.integers_offset = w.row_sum_offset + scales_total;
+  w.integers_stride =
       Align(static_cast<size_t>(rows) * input_size * sizeof(uint16_t));
-  w.row_sum = w.row_scale + Align(static_cast<size_t>(rows) * sizeof(float));
-  w.key_bytes = w.row_sum + Align(static_cast<size_t>(rows) * sizeof(float));
-  w.group = w.key_bytes * static_cast<size_t>(num_keys);
-  w.total = w.group + GroupLayout(rows, input_size, num_keys).total;
+  w.group_offset =
+      w.integers_offset + w.integers_stride * static_cast<size_t>(num_rotated);
+  w.total = w.group_offset + GroupLayout(rows, input_size, num_keys).total;
   return w;
+}
+
+int32_t CountRotatedKeys(const LiteRtNvidiaRotatedLinearPrefillKey* keys,
+                         int32_t num_keys) {
+  int32_t count = 0;
+  for (int32_t k = 0; k < num_keys; ++k) {
+    if (keys[k].d > 0) ++count;
+  }
+  return count;
 }
 
 bool ShapeSupported(int32_t rows, int32_t input_size) {
@@ -590,6 +771,56 @@ bool MemberValid(const LiteRtNvidiaRotatedLinearGemmMember& member,
              static_cast<int64_t>(member.output_offset) + member.output_size &&
          (member.centered == 0 || member.centered == 1) &&
          (member.output_fp32 == 0 || member.output_fp32 == 1);
+}
+
+cudaError_t LaunchGemmBatches(
+    const LiteRtNvidiaRotatedLinearGemmKey* keys,
+    const LiteRtNvidiaRotatedLinearGemmMember* members, int32_t num_members,
+    int32_t rows, int32_t input_size, char* group_base,
+    const GroupWorkspace& group_layout, cudaStream_t stream) {
+  const auto codes_of = [&](int32_t key) {
+    return reinterpret_cast<int8_t*>(group_base + group_layout.key_bytes * key);
+  };
+  const auto offsets_of = [&](int32_t key) {
+    return reinterpret_cast<int32_t*>(
+        group_base + group_layout.key_bytes * key + group_layout.offsets);
+  };
+  for (int32_t first = 0; first < num_members; first += kMaxMembers) {
+    const int32_t count = std::min<int32_t>(kMaxMembers, num_members - first);
+    GemmArgs args{};
+    int32_t tiles = 0;
+    int shared_bytes = 0;
+    for (int32_t i = 0; i < count; ++i) {
+      const LiteRtNvidiaRotatedLinearGemmMember& member = members[first + i];
+      const LiteRtNvidiaRotatedLinearGemmKey& key = keys[member.key];
+      GemmMemberArgs& m = args.members[i];
+      m.codes = codes_of(member.key);
+      m.row_offset = offsets_of(member.key);
+      m.row_scale = key.row_scale;
+      m.row_sum = key.row_sum;
+      m.weights = member.packed_weights;
+      m.scales = member.scales;
+      m.weight_sums = member.weight_sums;
+      m.output = member.output;
+      m.output_size = member.output_size;
+      m.output_stride = member.output_stride;
+      m.output_offset = member.output_offset;
+      m.bit_width = member.bit_width;
+      m.centered = member.centered;
+      m.output_fp32 = member.output_fp32;
+      m.first_tile = tiles;
+      tiles += (member.output_size + kBlockCols - 1) / kBlockCols;
+      shared_bytes = std::max(shared_bytes, SharedBytes(member.bit_width));
+    }
+    args.num_members = count;
+    args.input_size = input_size;
+    RotatedLinearGemmKernel<<<dim3(rows / kBlockRows, tiles), kThreads,
+                              static_cast<size_t>(shared_bytes), stream>>>(
+        args);
+    const cudaError_t status = cudaGetLastError();
+    if (status != cudaSuccess) return status;
+  }
+  return cudaSuccess;
 }
 
 }  // namespace
@@ -631,7 +862,8 @@ extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearGemmGroup(
     int32_t rows, int32_t input_size, void* workspace, cudaStream_t stream) {
   using namespace litert::nvidia::rotated_linear_gemm;
   if (!ShapeSupported(rows, input_size) || keys == nullptr || num_keys < 1 ||
-      members == nullptr || num_members < 1 || workspace == nullptr) {
+      members == nullptr || num_members < 1 || workspace == nullptr ||
+      (reinterpret_cast<uintptr_t>(workspace) & 15u) != 0u) {
     return cudaErrorInvalidValue;
   }
   for (int32_t k = 0; k < num_keys; ++k) {
@@ -661,53 +893,17 @@ extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearGemmGroup(
     const int32_t count = std::min<int32_t>(kMaxKeys, num_keys - first);
     PrepArgs args{};
     for (int32_t k = 0; k < count; ++k) {
-      args.integers[k] =
+      args.source[k] =
           static_cast<const __nv_bfloat16*>(keys[first + k].integers);
       args.codes[k] = codes_of(first + k);
       args.row_offset[k] = offsets_of(first + k);
     }
     args.input_size = input_size;
-    RotatedLinearGemmPrepKernel<<<dim3(rows, count), kThreads, 0, stream>>>(
-        args);
-    status = cudaGetLastError();
+    status = LaunchPrepBatch(args, rows, count, stream);
     if (status != cudaSuccess) return status;
   }
-  for (int32_t first = 0; first < num_members; first += kMaxMembers) {
-    const int32_t count = std::min<int32_t>(kMaxMembers, num_members - first);
-    GemmArgs args{};
-    int32_t tiles = 0;
-    int shared_bytes = 0;
-    for (int32_t i = 0; i < count; ++i) {
-      const LiteRtNvidiaRotatedLinearGemmMember& member = members[first + i];
-      const LiteRtNvidiaRotatedLinearGemmKey& key = keys[member.key];
-      GemmMemberArgs& m = args.members[i];
-      m.codes = codes_of(member.key);
-      m.row_offset = offsets_of(member.key);
-      m.row_scale = key.row_scale;
-      m.row_sum = key.row_sum;
-      m.weights = member.packed_weights;
-      m.scales = member.scales;
-      m.weight_sums = member.weight_sums;
-      m.output = member.output;
-      m.output_size = member.output_size;
-      m.output_stride = member.output_stride;
-      m.output_offset = member.output_offset;
-      m.bit_width = member.bit_width;
-      m.centered = member.centered;
-      m.output_fp32 = member.output_fp32;
-      m.first_tile = tiles;
-      tiles += (member.output_size + kBlockCols - 1) / kBlockCols;
-      shared_bytes = std::max(shared_bytes, SharedBytes(member.bit_width));
-    }
-    args.num_members = count;
-    args.input_size = input_size;
-    RotatedLinearGemmKernel<<<dim3(rows / kBlockRows, tiles), kThreads,
-                              static_cast<size_t>(shared_bytes), stream>>>(
-        args);
-    status = cudaGetLastError();
-    if (status != cudaSuccess) return status;
-  }
-  return cudaSuccess;
+  return LaunchGemmBatches(keys, members, num_members, rows, input_size, base,
+                           layout, stream);
 }
 
 extern "C" bool LiteRtNvidiaRotatedLinearPrefillGroupSupports(
@@ -738,7 +934,20 @@ extern "C" size_t LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytes(
       num_keys > kMaxPipelineKeys) {
     return 0;
   }
-  return PipelineLayout(rows, input_size, num_keys).total;
+  return PipelineLayout(rows, input_size, num_keys, num_keys).total;
+}
+
+extern "C" size_t LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytesForKeys(
+    int32_t rows, int32_t input_size,
+    const LiteRtNvidiaRotatedLinearPrefillKey* keys, int32_t num_keys) {
+  using namespace litert::nvidia::rotated_linear_gemm;
+  if (!LiteRtNvidiaRotatedLinearPrefillGroupSupports(rows, input_size, keys,
+                                                     num_keys)) {
+    return 0;
+  }
+  return PipelineLayout(rows, input_size, num_keys,
+                        CountRotatedKeys(keys, num_keys))
+      .total;
 }
 
 extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearPrefillGroup(
@@ -749,47 +958,98 @@ extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearPrefillGroup(
   using namespace litert::nvidia::rotated_linear_gemm;
   if (x == nullptr || members == nullptr || num_members < 1 ||
       workspace == nullptr ||
+      (reinterpret_cast<uintptr_t>(workspace) & 15u) != 0u ||
       !LiteRtNvidiaRotatedLinearPrefillGroupSupports(rows, input_size, keys,
                                                      num_keys)) {
     return cudaErrorInvalidValue;
   }
-  // The keys a centered member reads emit their rows' sums.
-  bool centered_key[kMaxPipelineKeys] = {};
-  for (int32_t i = 0; i < num_members; ++i) {
-    if (members[i].key < 0 || members[i].key >= num_keys) {
-      return cudaErrorInvalidValue;
-    }
-    if (members[i].centered != 0) centered_key[members[i].key] = true;
-  }
-  const PipelineWorkspace layout = PipelineLayout(rows, input_size, num_keys);
-  char* base = static_cast<char*>(workspace);
-  LiteRtNvidiaRotatedLinearGemmKey group_keys[kMaxPipelineKeys];
+  // Validate every key and member before launching any kernel.
   for (int32_t k = 0; k < num_keys; ++k) {
     if ((keys[k].d > 0 && keys[k].rot_d == nullptr) ||
         (keys[k].two_stage != 0 && keys[k].rot_m == nullptr)) {
       return cudaErrorInvalidValue;
     }
-    char* key_base = base + layout.key_bytes * k;
-    float* row_scale = reinterpret_cast<float*>(key_base + layout.row_scale);
-    float* row_sum = centered_key[k]
-                         ? reinterpret_cast<float*>(key_base + layout.row_sum)
-                         : nullptr;
-    const LiteRtNvidiaRotatedLinearPrologueShape shape = {
-        rows,
-        input_size,
-        keys[k].d,
-        keys[k].two_stage,
-        kLiteRtNvidiaRotatedLinearQuantMain,
-        kLiteRtNvidiaRotatedLinearEmitInteger};
-    const cudaError_t status = LiteRtNvidiaLaunchRotatedLinearPrologue(
-        &shape, x, keys[k].rot_d, keys[k].rot_m, key_base, row_scale, row_sum,
-        stream);
-    if (status != cudaSuccess) return status;
-    group_keys[k].integers = key_base;
+  }
+  bool centered_key[kMaxPipelineKeys] = {};
+  for (int32_t i = 0; i < num_members; ++i) {
+    if (!MemberValid(members[i], num_keys)) {
+      return cudaErrorInvalidValue;
+    }
+    if (members[i].centered != 0) centered_key[members[i].key] = true;
+  }
+  cudaError_t status = EnsureKernelAttributes();
+  if (status != cudaSuccess) return status;
+
+  const int32_t num_rotated = CountRotatedKeys(keys, num_keys);
+  const PipelineWorkspace layout =
+      PipelineLayout(rows, input_size, num_keys, num_rotated);
+  const GroupWorkspace group_layout = GroupLayout(rows, input_size, num_keys);
+  char* base = static_cast<char*>(workspace);
+  char* group_base = base + layout.group_offset;
+
+  LiteRtNvidiaRotatedLinearGemmKey group_keys[kMaxPipelineKeys];
+  float* key_scales[kMaxPipelineKeys];
+  float* key_sums[kMaxPipelineKeys];
+  int32_t rot_slot = 0;
+  for (int32_t k = 0; k < num_keys; ++k) {
+    float* row_scale =
+        reinterpret_cast<float*>(base + layout.row_scale_stride * k);
+    float* row_sum =
+        centered_key[k]
+            ? reinterpret_cast<float*>(base + layout.row_sum_offset +
+                                       layout.row_scale_stride * k)
+            : nullptr;
+    key_scales[k] = row_scale;
+    key_sums[k] = row_sum;
+    if (keys[k].d > 0) {
+      char* integers =
+          base + layout.integers_offset + layout.integers_stride * rot_slot++;
+      const LiteRtNvidiaRotatedLinearPrologueShape shape = {
+          rows,
+          input_size,
+          keys[k].d,
+          keys[k].two_stage,
+          kLiteRtNvidiaRotatedLinearQuantMain,
+          kLiteRtNvidiaRotatedLinearEmitInteger};
+      status = LiteRtNvidiaLaunchRotatedLinearPrologue(
+          &shape, x, keys[k].rot_d, keys[k].rot_m, integers, row_scale, row_sum,
+          stream);
+      if (status != cudaSuccess) return status;
+      group_keys[k].integers = integers;
+    } else {
+      // Unrotated key: RotatedLinearGemmPrepKernel quantizes BF16 x directly.
+      group_keys[k].integers = x;
+    }
     group_keys[k].row_scale = row_scale;
     group_keys[k].row_sum = row_sum;
   }
-  return LiteRtNvidiaLaunchRotatedLinearGemmGroup(
-      group_keys, num_keys, members, num_members, rows, input_size,
-      base + layout.group, stream);
+
+  const auto codes_of = [&](int32_t key) {
+    return reinterpret_cast<int8_t*>(group_base + group_layout.key_bytes * key);
+  };
+  const auto offsets_of = [&](int32_t key) {
+    return reinterpret_cast<int32_t*>(
+        group_base + group_layout.key_bytes * key + group_layout.offsets);
+  };
+  for (int32_t first = 0; first < num_keys; first += kMaxKeys) {
+    const int32_t count = std::min<int32_t>(kMaxKeys, num_keys - first);
+    PrepArgs args{};
+    for (int32_t k = 0; k < count; ++k) {
+      const int32_t key_idx = first + k;
+      args.source[k] =
+          static_cast<const __nv_bfloat16*>(group_keys[key_idx].integers);
+      args.codes[k] = codes_of(key_idx);
+      args.row_offset[k] = offsets_of(key_idx);
+      if (keys[key_idx].d == 0) {
+        args.row_scale[k] = key_scales[key_idx];
+        args.row_sum[k] = key_sums[key_idx];
+        args.quantize[k] = 1;
+      }
+    }
+    args.input_size = input_size;
+    status = LaunchPrepBatch(args, rows, count, stream);
+    if (status != cudaSuccess) return status;
+  }
+  return LaunchGemmBatches(group_keys, members, num_members, rows, input_size,
+                           group_base, group_layout, stream);
 }
