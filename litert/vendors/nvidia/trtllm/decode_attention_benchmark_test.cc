@@ -41,9 +41,26 @@ struct Config {
   // many tokens, whose row tiles share the cache reads.
   int launches = 1;
   int tokens = 0;
+  // A token launch whose blocks own two row tiles where three would share a
+  // block (LiteRtNvidiaSetGlobalAttentionThreeTiles).
+  bool two_tile_blocks = false;
+};
+
+// The token launches' blocks while a configuration is timed: of two row
+// tiles when it says so, of three where they can be otherwise, whatever the
+// environment says; the environment's word again after it.
+class ScopedThreeTiles {
+ public:
+  explicit ScopedThreeTiles(bool enabled) {
+    LiteRtNvidiaSetGlobalAttentionThreeTiles(enabled ? 1 : 0);
+  }
+  ~ScopedThreeTiles() { LiteRtNvidiaSetGlobalAttentionThreeTiles(-1); }
+  ScopedThreeTiles(const ScopedThreeTiles&) = delete;
+  ScopedThreeTiles& operator=(const ScopedThreeTiles&) = delete;
 };
 
 void Time(const Config& c) {
+  const ScopedThreeTiles three_tiles(!c.two_tile_blocks);
   const size_t q_bytes = static_cast<size_t>(c.heads) * c.rows * c.depth * 2;
   const size_t cache_elems = static_cast<size_t>(c.heads) * c.seq * c.depth;
   const size_t cache_bytes = cache_elems * (c.int8 ? 1 : 2);
@@ -287,6 +304,37 @@ TEST(DecodeAttentionBenchmark, Geometries) {
       {"fp16-rows same geometry", false, false, 2, 4, 256, 2048},
       {"fp16-rows (12B-like)", false, false, 8, 2, 256, 2048},
       {"fp16-rows (12B-like 32k)", false, false, 8, 2, 256, 32768},
+  };
+  for (const auto& c : configs) Time(c);
+}
+
+TEST(DecodeAttentionBenchmark, VerifyTokenTiles) {
+  // Multi-token verify over long caches (depth 512, 2 KV heads, 8 query
+  // heads each). Five tokens: the token launch of four and the fifth as 8
+  // rows of the decode kernel, each a read of the caches. Six tokens, three
+  // row tiles: one read in blocks of three, two in blocks of two.
+  const Config configs[] = {
+      {"d512 2-kv verify 32k, 4 tokens", false, false, 2, 32, 512, 32768, 0, 0,
+       true, 1, 4},
+      {"d512 2-kv verify 32k, fifth token", false, true, 2, 8, 512, 32768},
+      {"d512 2-kv verify 32k, 6 tokens", false, false, 2, 48, 512, 32768, 0, 0,
+       true, 1, 6},
+      {"d512 2-kv verify 32k, 6 tokens by 2", false, false, 2, 48, 512, 32768,
+       0, 0, true, 1, 6, true},
+      {"d512 2-kv verify 64k, 4 tokens", false, false, 2, 32, 512, 65536, 0, 0,
+       true, 1, 4},
+      {"d512 2-kv verify 64k, fifth token", false, true, 2, 8, 512, 65536},
+      {"d512 2-kv verify 64k, 6 tokens", false, false, 2, 48, 512, 65536, 0, 0,
+       true, 1, 6},
+      {"d512 2-kv verify 64k, 6 tokens by 2", false, false, 2, 48, 512, 65536,
+       0, 0, true, 1, 6, true},
+      {"d512 2-kv verify 128k, 4 tokens", false, false, 2, 32, 512, 131072, 0,
+       0, true, 1, 4},
+      {"d512 2-kv verify 128k, fifth token", false, true, 2, 8, 512, 131072},
+      {"d512 2-kv verify 128k, 6 tokens", false, false, 2, 48, 512, 131072, 0,
+       0, true, 1, 6},
+      {"d512 2-kv verify 128k, 6 tokens by 2", false, false, 2, 48, 512, 131072,
+       0, 0, true, 1, 6, true},
   };
   for (const auto& c : configs) Time(c);
 }

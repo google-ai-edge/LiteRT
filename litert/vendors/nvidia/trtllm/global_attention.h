@@ -68,7 +68,14 @@ extern "C" cudaError_t LiteRtNvidiaLaunchGlobalAttention(
 // ordered head * (16 / heads) + token, each with its token's mask row).
 // Such launches read the whole cache once each; here two row tiles share
 // every key and value a block reads, which halves the traffic of a long
-// cache.
+// cache, and row tiles that come in threes (six tokens of eight query heads)
+// share them three to a block, one read of the cache for the three, on
+// devices that grant such a block its shared memory (62 KB).
+// LITERT_NVIDIA_GLOBAL_ATTENTION_THREE_TILES=0 in the environment of the
+// process keeps the blocks of two, with the same results.
+// LITERT_NVIDIA_GLOBAL_ATTENTION_HIGH_PRECISION=0 reverts the streaming
+// kernel's dual-half probability accumulation and exact expf to single-half
+// probabilities and fast __expf.
 //
 // Supports depth 512, rows / tokens query heads in {1, 2, 4, 8, 16} and
 // tokens a multiple of 16 / heads. `workspace` needs
@@ -86,5 +93,27 @@ extern "C" cudaError_t LiteRtNvidiaLaunchGlobalAttentionTokens(
     const void* q, bool q_bf16, const void* k, const void* v, const bool* mask,
     int32_t mask_rows, int32_t tokens, int32_t rows, int32_t seq, int32_t depth,
     float fill, void* out, void* workspace, cudaStream_t stream);
+
+// Whether the token launch's blocks own three row tiles where they can: 1
+// yes, 0 no, -1 (the initial state) what
+// LITERT_NVIDIA_GLOBAL_ATTENTION_THREE_TILES said when the first launch asked.
+// The call also forgets what the devices answered when asked for such blocks:
+// the next launch on a device asks it again. For tests and measurements; the
+// results are the same either way.
+extern "C" void LiteRtNvidiaSetGlobalAttentionThreeTiles(int32_t enabled);
+
+// Whether the streaming kernel uses dual-half (hi + lo) probability
+// accumulation and exact expf: 1 yes, 0 no, -1 (the initial state) what
+// LITERT_NVIDIA_GLOBAL_ATTENTION_HIGH_PRECISION said when the first launch
+// asked (default on). Resets cached per-device three-tile grants. For tests.
+extern "C" void LiteRtNvidiaSetGlobalAttentionHighPrecision(int32_t enabled);
+
+// The row tiles a block of LiteRtNvidiaLaunchGlobalAttentionTokens owns for
+// these rows and tokens on the current device, which reads the cache once
+// per that many: 1 (a single row tile), 2 or 3; 0 for shapes the launch does
+// not take.
+extern "C" int32_t LiteRtNvidiaGlobalAttentionTokensBlockTiles(int32_t rows,
+                                                               int32_t tokens,
+                                                               bool q_bf16);
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_GLOBAL_ATTENTION_H_

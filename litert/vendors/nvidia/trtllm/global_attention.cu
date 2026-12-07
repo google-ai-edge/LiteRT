@@ -17,8 +17,12 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 #include "litert/vendors/nvidia/trtllm/tiled_attention.h"
 
@@ -206,40 +210,46 @@ __device__ __forceinline__ void TileRange(const int* first_s, const int* end_s,
 // partial sums go to the workspace (acc [row tiles][splits][16][depth], row
 // maximum and row sum [row tiles][splits][16]) for CombineKernel.
 //
-// A block of two row tiles reads each key and value once for both. A long
-// cache is read at the memory's bandwidth whatever the rows, so two tiles
-// then cost what one does; each tile's sums are those of a block that owns
-// it alone (the same operations in the same order, over the same key tiles).
+// A block of two or three row tiles reads each key and value once for all of
+// them. A long cache is read at the memory's bandwidth whatever the rows, so
+// two tiles then cost what one does; each tile's sums are those of a block
+// that owns it alone (the same operations in the same order, over the same
+// key tiles).
 //
 // Lane (g, t) of a warp (g = lane / 4) holds rows g and g + 8 of a 16-row
 // operand. Dims are assigned to lanes so that loads are contiguous: in the
 // score product lane t reads the 16-byte vectors 4m + t of a key row (the
 // four lanes of a group read 64 contiguous bytes per load), in the value
 // product the lanes of group g read dims 8g .. 8g + 7 of the warp's 64.
-template <typename T, int kTiles>
-__global__ void __launch_bounds__(kStreamThreads, kTiles == 1 ? 3 : 2)
-    StreamingAttentionKernel(const T* __restrict__ q,
-                             const __half* __restrict__ k,
-                             const __half* __restrict__ v,
-                             const bool* __restrict__ mask,
-                             const int* __restrict__ summary, int mask_rows,
-                             int segments, int seq, float fill,
-                             RowTiles layout, int row_tiles,
-                             float* __restrict__ ws_acc,
-                             float* __restrict__ ws_m,
-                             float* __restrict__ ws_l, T* __restrict__ out) {
+//
+// The block's shared arrays are its kernel's (StreamingAttentionKernel,
+// StreamingAttentionKernel3), per row tile: `scratch` aliases the FP32 scores
+// and the overlaid dual-half probabilities on 16-byte boundaries, and
+// query_s[tile][(slice * 4 + i) * 32 + lane], operand word i of `slice` for
+// the lane, so every load reads 32 consecutive words.
+constexpr int kQueryWords = kSlices * 4 * 32;
+
+template <int kTiles>
+union ScoreProbTile {
+  float scores[kTiles][kStreamRows][kStreamTile];
+  // Overlaid per key pair kp = key / 2: .x holds __half2(p_hi), .y holds
+  // __half2(p_lo).
+  uint2 pairs[kTiles][kStreamRows][kStreamTile / 2];
+};
+
+template <typename T, int kTiles, bool kHighPrecision>
+__device__ __forceinline__ void StreamingAttentionBlock(
+    const T* __restrict__ q, const __half* __restrict__ k,
+    const __half* __restrict__ v, const bool* __restrict__ mask,
+    const int* __restrict__ summary, int mask_rows, int segments, int seq,
+    float fill, RowTiles layout, int row_tiles, float* __restrict__ ws_acc,
+    float* __restrict__ ws_m, float* __restrict__ ws_l, T* __restrict__ out,
+    ScoreProbTile<kTiles>* scratch, float (*max_s)[kStreamRows],
+    float (*sum_s)[kStreamRows], float (*scale_s)[kStreamRows],
+    int (*first_s)[kStreamRows], int (*end_s)[kStreamRows],
+    uint32_t (*query_s)[kQueryWords]) {
   constexpr int kWarpDims = kDepth / kStreamWarps;
   constexpr int kNSlices = kWarpDims / 8;
-  __shared__ __align__(16) float scores_s[kTiles][kStreamRows][kStreamTile];
-  __shared__ __align__(16) uint16_t probs_s[kTiles][kStreamRows][kStreamTile];
-  __shared__ float max_s[kTiles][kStreamRows];
-  __shared__ float sum_s[kTiles][kStreamRows];
-  __shared__ float scale_s[kTiles][kStreamRows];
-  __shared__ int first_s[kTiles][kStreamRows];
-  __shared__ int end_s[kTiles][kStreamRows];
-  // query_s[tile][(slice * 4 + i) * 32 + lane]: operand word i of `slice` for
-  // the lane, so every load reads 32 consecutive words.
-  __shared__ uint32_t query_s[kTiles][kSlices * 4 * 32];
 
   const int splits = gridDim.x;
   const int split = blockIdx.x;
@@ -356,14 +366,16 @@ __global__ void __launch_bounds__(kStreamThreads, kTiles == 1 ? 3 : 2)
       if (!visits[i]) {
         continue;
       }
-      *reinterpret_cast<float2*>(&scores_s[i][g][warp * 8 + 2 * t]) =
+      *reinterpret_cast<float2*>(&scratch->scores[i][g][warp * 8 + 2 * t]) =
           make_float2(s[i][0] + u[i][0], s[i][1] + u[i][1]);
-      *reinterpret_cast<float2*>(&scores_s[i][g + 8][warp * 8 + 2 * t]) =
+      *reinterpret_cast<float2*>(&scratch->scores[i][g + 8][warp * 8 + 2 * t]) =
           make_float2(s[i][2] + u[i][2], s[i][3] + u[i][3]);
     }
     __syncthreads();
 
     // Online softmax: thread handles row tid / 16, keys 4 * (tid % 16) .. +3.
+    // Overwrites its own 16 bytes of scratch->scores with two uint2 (p_hi,
+    // p_lo) pairs before the barrier.
 #pragma unroll
     for (int i = 0; i < kTiles; ++i) {
       if (!visits[i]) {
@@ -371,9 +383,10 @@ __global__ void __launch_bounds__(kStreamThreads, kTiles == 1 ? 3 : 2)
       }
       const int row = tid >> 4;
       const int kq = (tid & 15) * 4;
+      const int kp = kq >> 1;
       float sc[4];
       *reinterpret_cast<float4*>(&sc[0]) =
-          *reinterpret_cast<const float4*>(&scores_s[i][row][kq]);
+          *reinterpret_cast<const float4*>(&scratch->scores[i][row][kq]);
       if (c >= full_end[i]) {
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
@@ -394,24 +407,51 @@ __global__ void __launch_bounds__(kStreamThreads, kTiles == 1 ? 3 : 2)
       const float old_max = max_s[i][row];
       const float new_max = fmaxf(old_max, tile_max);
       const bool finite = new_max > -INFINITY;
-      const __half2 p01 = __floats2half2_rn(
-          finite ? __expf(sc[0] - new_max) * kProbScale : 0.0f,
-          finite ? __expf(sc[1] - new_max) * kProbScale : 0.0f);
-      const __half2 p23 = __floats2half2_rn(
-          finite ? __expf(sc[2] - new_max) * kProbScale : 0.0f,
-          finite ? __expf(sc[3] - new_max) * kProbScale : 0.0f);
-      const float2 r01 = __half22float2(p01);
-      const float2 r23 = __half22float2(p23);
-      float tile_sum = r01.x + r01.y + r23.x + r23.y;
+      float tile_sum;
+      if constexpr (kHighPrecision) {
+        float p_val[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          p_val[e] = finite ? expf(sc[e] - new_max) * kProbScale : 0.0f;
+        }
+        const __half2 hi01 = __floats2half2_rn(p_val[0], p_val[1]);
+        const __half2 hi23 = __floats2half2_rn(p_val[2], p_val[3]);
+        const float2 fhi01 = __half22float2(hi01);
+        const float2 fhi23 = __half22float2(hi23);
+        const __half2 lo01 =
+            __floats2half2_rn(p_val[0] - fhi01.x, p_val[1] - fhi01.y);
+        const __half2 lo23 =
+            __floats2half2_rn(p_val[2] - fhi23.x, p_val[3] - fhi23.y);
+        tile_sum = (p_val[0] + p_val[1]) + (p_val[2] + p_val[3]);
+        scratch->pairs[i][row][kp] =
+            make_uint2(*reinterpret_cast<const uint32_t*>(&hi01),
+                       *reinterpret_cast<const uint32_t*>(&lo01));
+        scratch->pairs[i][row][kp + 1] =
+            make_uint2(*reinterpret_cast<const uint32_t*>(&hi23),
+                       *reinterpret_cast<const uint32_t*>(&lo23));
+      } else {
+        const __half2 p01 = __floats2half2_rn(
+            finite ? __expf(sc[0] - new_max) * kProbScale : 0.0f,
+            finite ? __expf(sc[1] - new_max) * kProbScale : 0.0f);
+        const __half2 p23 = __floats2half2_rn(
+            finite ? __expf(sc[2] - new_max) * kProbScale : 0.0f,
+            finite ? __expf(sc[3] - new_max) * kProbScale : 0.0f);
+        const float2 r01 = __half22float2(p01);
+        const float2 r23 = __half22float2(p23);
+        tile_sum = r01.x + r01.y + r23.x + r23.y;
+        scratch->pairs[i][row][kp].x = *reinterpret_cast<const uint32_t*>(&p01);
+        scratch->pairs[i][row][kp + 1].x =
+            *reinterpret_cast<const uint32_t*>(&p23);
+      }
 #pragma unroll
       for (int offset = 8; offset > 0; offset >>= 1) {
         tile_sum += __shfl_xor_sync(0xffffffffu, tile_sum, offset);
       }
-      *reinterpret_cast<__half2*>(&probs_s[i][row][kq]) = p01;
-      *reinterpret_cast<__half2*>(&probs_s[i][row][kq + 2]) = p23;
       if ((tid & 15) == 0) {
-        const float scale =
-            old_max > -INFINITY ? __expf(old_max - new_max) : 0.0f;
+        const float scale = old_max > -INFINITY
+                                ? (kHighPrecision ? expf(old_max - new_max)
+                                                  : __expf(old_max - new_max))
+                                : 0.0f;
         max_s[i][row] = new_max;
         sum_s[i][row] = sum_s[i][row] * scale + tile_sum;
         scale_s[i][row] = scale;
@@ -442,21 +482,6 @@ __global__ void __launch_bounds__(kStreamThreads, kTiles == 1 ? 3 : 2)
       }
 #pragma unroll
       for (int ks = 0; ks < kStreamTile / 16; ++ks) {
-        uint32_t a[kTiles][4];
-#pragma unroll
-        for (int i = 0; i < kTiles; ++i) {
-          if (!visits[i]) {
-            continue;
-          }
-          a[i][0] = *reinterpret_cast<const uint32_t*>(
-              &probs_s[i][g][16 * ks + 2 * t]);
-          a[i][1] = *reinterpret_cast<const uint32_t*>(
-              &probs_s[i][g + 8][16 * ks + 2 * t]);
-          a[i][2] = *reinterpret_cast<const uint32_t*>(
-              &probs_s[i][g][16 * ks + 8 + 2 * t]);
-          a[i][3] = *reinterpret_cast<const uint32_t*>(
-              &probs_s[i][g + 8][16 * ks + 8 + 2 * t]);
-        }
         const int key = j0 + 16 * ks + 2 * t;
         const size_t column = static_cast<size_t>(warp) * kWarpDims + g * 8;
         uint32_t words[4][4];
@@ -470,27 +495,46 @@ __global__ void __launch_bounds__(kStreamThreads, kTiles == 1 ? 3 : 2)
           words[w][2] = loaded.z;
           words[w][3] = loaded.w;
         }
+        auto accum_pass = [&](int i, bool lo_pass) {
+          const uint32_t a0 = lo_pass ? scratch->pairs[i][g][8 * ks + t].y
+                                      : scratch->pairs[i][g][8 * ks + t].x;
+          const uint32_t a1 = lo_pass ? scratch->pairs[i][g + 8][8 * ks + t].y
+                                      : scratch->pairs[i][g + 8][8 * ks + t].x;
+          const uint32_t a2 = lo_pass
+                                  ? scratch->pairs[i][g][8 * ks + 4 + t].y
+                                  : scratch->pairs[i][g][8 * ks + 4 + t].x;
+          const uint32_t a3 =
+              lo_pass ? scratch->pairs[i][g + 8][8 * ks + 4 + t].y
+                      : scratch->pairs[i][g + 8][8 * ks + 4 + t].x;
 #pragma unroll
-        for (int ns = 0; ns < kNSlices; ++ns) {
-          const int word = ns >> 1;
-          const int shift = (ns & 1) * 16;
-          const uint32_t b0 = ((words[0][word] >> shift) & 0xffffu) |
-                              ((words[1][word] >> shift) << 16);
-          const uint32_t b1 = ((words[2][word] >> shift) & 0xffffu) |
-                              ((words[3][word] >> shift) << 16);
-#pragma unroll
-          for (int i = 0; i < kTiles; ++i) {
-            if (!visits[i]) {
-              continue;
-            }
-            Mma(acc[i][ns][0], acc[i][ns][1], acc[i][ns][2], acc[i][ns][3],
-                a[i][0], a[i][1], a[i][2], a[i][3], b0, b1);
+          for (int ns = 0; ns < kNSlices; ++ns) {
+            const int word = ns >> 1;
+            const int shift = (ns & 1) * 16;
+            const uint32_t b0 = ((words[0][word] >> shift) & 0xffffu) |
+                                ((words[1][word] >> shift) << 16);
+            const uint32_t b1 = ((words[2][word] >> shift) & 0xffffu) |
+                                ((words[3][word] >> shift) << 16);
+            Mma(acc[i][ns][0], acc[i][ns][1], acc[i][ns][2], acc[i][ns][3], a0,
+                a1, a2, a3, b0, b1);
           }
+        };
+#pragma unroll
+        for (int i = 0; i < kTiles; ++i) {
+          if (!visits[i]) {
+            continue;
+          }
+          if constexpr (kHighPrecision) {
+            accum_pass(i, /*lo_pass=*/true);
+          }
+          accum_pass(i, /*lo_pass=*/false);
         }
       }
     }
+    // Wait for every warp to finish reading scratch->pairs before the next
+    // iteration overwrites scratch->scores (and before reading max_s/sum_s in
+    // the epilogue).
+    __syncthreads();
   }
-  __syncthreads();
 
   // acc[i][ns][{0, 1}] are row g, dims 16t + {0, 8} + ns of the warp's range.
   const size_t column = static_cast<size_t>(warp) * kWarpDims + 16 * t;
@@ -539,11 +583,78 @@ __global__ void __launch_bounds__(kStreamThreads, kTiles == 1 ? 3 : 2)
   }
 }
 
+// Blocks of one or two row tiles: three or two of them fit a multiprocessor.
+template <typename T, int kTiles, bool kHighPrecision>
+__global__ void __launch_bounds__(kStreamThreads, kTiles == 1 ? 3 : 2)
+    StreamingAttentionKernel(const T* __restrict__ q,
+                             const __half* __restrict__ k,
+                             const __half* __restrict__ v,
+                             const bool* __restrict__ mask,
+                             const int* __restrict__ summary, int mask_rows,
+                             int segments, int seq, float fill,
+                             RowTiles layout, int row_tiles,
+                             float* __restrict__ ws_acc,
+                             float* __restrict__ ws_m,
+                             float* __restrict__ ws_l, T* __restrict__ out) {
+  __shared__ __align__(16) ScoreProbTile<kTiles> scratch_s;
+  __shared__ float max_s[kTiles][kStreamRows];
+  __shared__ float sum_s[kTiles][kStreamRows];
+  __shared__ float scale_s[kTiles][kStreamRows];
+  __shared__ int first_s[kTiles][kStreamRows];
+  __shared__ int end_s[kTiles][kStreamRows];
+  __shared__ uint32_t query_s[kTiles][kQueryWords];
+  StreamingAttentionBlock<T, kTiles, kHighPrecision>(
+      q, k, v, mask, summary, mask_rows, segments, seq, fill, layout,
+      row_tiles, ws_acc, ws_m, ws_l, out, &scratch_s, max_s, sum_s, scale_s,
+      first_s, end_s, query_s);
+}
+
+// Blocks of three row tiles (48 rows: the six tokens of eight query heads a
+// verify step may take) read each key and value once for the three. Their
+// shared arrays are past the 48 KB a kernel may declare, so they are the
+// launch's dynamic shared memory (kThreeTileSharedBytes, which the kernel's
+// cudaFuncAttributeMaxDynamicSharedMemorySize must allow), and one block
+// takes a multiprocessor.
+constexpr int kThreeTiles = 3;
+struct ThreeTileShared {
+  ScoreProbTile<kThreeTiles> scratch;
+  uint32_t query[kThreeTiles][kQueryWords];
+  float max[kThreeTiles][kStreamRows];
+  float sum[kThreeTiles][kStreamRows];
+  float scale[kThreeTiles][kStreamRows];
+  int first[kThreeTiles][kStreamRows];
+  int end[kThreeTiles][kStreamRows];
+};
+constexpr size_t kThreeTileSharedBytes = sizeof(ThreeTileShared);
+static_assert(offsetof(ThreeTileShared, scratch) == 0 &&
+                  kThreeTileSharedBytes == 62400,
+              "scratch starts at 0 and ThreeTileShared stays 62,400 bytes");
+
+template <typename T, bool kHighPrecision>
+__global__ void __launch_bounds__(kStreamThreads, 1)
+    StreamingAttentionKernel3(const T* __restrict__ q,
+                              const __half* __restrict__ k,
+                              const __half* __restrict__ v,
+                              const bool* __restrict__ mask,
+                              const int* __restrict__ summary, int mask_rows,
+                              int segments, int seq, float fill,
+                              RowTiles layout, int row_tiles,
+                              float* __restrict__ ws_acc,
+                              float* __restrict__ ws_m,
+                              float* __restrict__ ws_l, T* __restrict__ out) {
+  extern __shared__ __align__(16) unsigned char shared_s[];
+  ThreeTileShared* shared = reinterpret_cast<ThreeTileShared*>(shared_s);
+  StreamingAttentionBlock<T, kThreeTiles, kHighPrecision>(
+      q, k, v, mask, summary, mask_rows, segments, seq, fill, layout,
+      row_tiles, ws_acc, ws_m, ws_l, out, &shared->scratch, shared->max,
+      shared->sum, shared->scale, shared->first, shared->end, shared->query);
+}
+
 // One block per query row: merges the partial sums of the splits.
 constexpr int kCombineThreads = 256;
 constexpr int kCombineWarps = kCombineThreads / 32;
 
-template <typename T>
+template <typename T, bool kHighPrecision>
 __global__ void __launch_bounds__(kCombineThreads)
     CombineKernel(const float* __restrict__ ws_acc,
                   const float* __restrict__ ws_m,
@@ -581,7 +692,9 @@ __global__ void __launch_bounds__(kCombineThreads)
   for (int s = 0; s < splits; ++s) {
     const size_t idx = (base + s) * kStreamRows + r;
     const float ms = ws_m[idx];
-    const float w = ms > -INFINITY ? __expf(ms - m) : 0.0f;
+    const float w =
+        ms > -INFINITY ? (kHighPrecision ? expf(ms - m) : __expf(ms - m))
+                       : 0.0f;
     l = fmaf(w, ws_l[idx], l);
     const float* part = ws_acc + idx * kDepth + tid * kElems;
 #pragma unroll
@@ -632,14 +745,144 @@ bool TiledShape(int rows, int mask_rows, int seq,
   return rows >= kMinTiledRows && LiteRtNvidiaTiledAttentionSupports(shape);
 }
 
+// Whether the token launch's blocks may own three row tiles: -1 asks the
+// environment (LITERT_NVIDIA_GLOBAL_ATTENTION_THREE_TILES=0 says no).
+std::atomic<int> three_row_tiles{-1};
+
+bool ThreeRowTilesEnabled() {
+  const int forced = three_row_tiles.load(std::memory_order_relaxed);
+  if (forced >= 0) {
+    return forced != 0;
+  }
+  static const bool from_environment = [] {
+    const char* value =
+        std::getenv("LITERT_NVIDIA_GLOBAL_ATTENTION_THREE_TILES");
+    return value == nullptr || value[0] == '\0' ||
+           std::strcmp(value, "0") != 0;
+  }();
+  return from_environment;
+}
+
+// Whether the streaming kernel uses dual-half probability accumulation and
+// exact expf: -1 asks the environment
+// (LITERT_NVIDIA_GLOBAL_ATTENTION_HIGH_PRECISION=0 disables it).
+std::atomic<int> high_precision_override{-1};
+
+bool HighPrecisionEnabled() {
+  const int forced = high_precision_override.load(std::memory_order_relaxed);
+  if (forced >= 0) {
+    return forced != 0;
+  }
+  static const bool from_environment = [] {
+    const char* value =
+        std::getenv("LITERT_NVIDIA_GLOBAL_ATTENTION_HIGH_PRECISION");
+    return value == nullptr || value[0] == '\0' ||
+           std::strcmp(value, "0") != 0;
+  }();
+  return from_environment;
+}
+
+// What each device answered when asked for the blocks of three row tiles
+// (AskThreeRowTiles), per precision mode and query type: 0 not asked, 1
+// granted, -1 refused. A kernel's shared memory limit is set per device and
+// kernel specialization, so one specialization's or device's answer is not
+// another's.
+constexpr int kMaxDevices = 64;
+std::atomic<int> three_row_tiles_granted[2][2][kMaxDevices];
+
+void ResetThreeRowTilesGranted() {
+  for (auto& precision : three_row_tiles_granted) {
+    for (auto& type : precision) {
+      for (std::atomic<int>& granted : type) {
+        granted.store(0, std::memory_order_release);
+      }
+    }
+  }
+}
+
+// Asks `device`, the current one, for the shared memory of a block of three
+// row tiles, past the 48 KB every device grants a block (compute capability
+// 8.9 grants 99 KB): 1 granted, -1 the device has no such blocks, 0 it could
+// not be asked now. The launch that asks may be recorded by a stream capture
+// (TensorRT-RTX's or the dispatch library's): setting the kernel's limit is
+// not a launch, and the thread's capture mode is relaxed around it so that
+// no capture under way is failed by it. An answer that is not the device's
+// own (0) is not remembered: this launch takes blocks of two and the next
+// one asks again.
+template <typename T, bool kHighPrecision>
+int AskThreeRowTiles(int device) {
+  cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+  const bool relaxed =
+      cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess;
+  int granted_bytes = 0;
+  cudaError_t status = cudaDeviceGetAttribute(
+      &granted_bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+  int result = 0;
+  if (status == cudaSuccess &&
+      granted_bytes < static_cast<int>(kThreeTileSharedBytes)) {
+    result = -1;
+  } else if (status == cudaSuccess) {
+    status = cudaFuncSetAttribute(
+        StreamingAttentionKernel3<T, kHighPrecision>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(kThreeTileSharedBytes));
+    if (status == cudaSuccess) {
+      result = 1;
+    }
+  }
+  if (relaxed) {
+    static_cast<void>(cudaThreadExchangeStreamCaptureMode(&mode));
+  }
+  if (result == 0 && status != cudaSuccess) {
+    // Not a launch's error: the launches that follow read the last one.
+    static_cast<void>(cudaGetLastError());
+  }
+  return result;
+}
+
+// Whether `device`, the current one, runs the blocks of three row tiles: its
+// answer, asked for at the first launch on it that could take them.
+template <typename T, bool kHighPrecision>
+bool ThreeRowTilesAvailable(int device) {
+  if (device < 0 || device >= kMaxDevices) {
+    return AskThreeRowTiles<T, kHighPrecision>(device) > 0;
+  }
+  std::atomic<int>& granted =
+      three_row_tiles_granted[kHighPrecision ? 1 : 0][IsBf16<T>::kValue ? 1 : 0]
+                             [device];
+  int answer = granted.load(std::memory_order_acquire);
+  if (answer == 0) {
+    answer = AskThreeRowTiles<T, kHighPrecision>(device);
+    if (answer != 0) {
+      granted.store(answer, std::memory_order_release);
+    }
+  }
+  return answer > 0;
+}
+
+// The row tiles a block of a launch on `device`, the current one, owns
+// (Launch).
+template <typename T, bool kHighPrecision>
+int BlockTiles(int rows, int split_rows, int device) {
+  if (split_rows == rows) {
+    return 1;
+  }
+  return (rows / kStreamRows) % kThreeTiles == 0 && ThreeRowTilesEnabled() &&
+                 ThreeRowTilesAvailable<T, kHighPrecision>(device)
+             ? kThreeTiles
+             : 2;
+}
+
 // `split_rows` is `rows`, or 16 for row tiles that are each computed as a
 // 16-row launch of their own computes them: the splits are then that
-// launch's, and a block owns two row tiles.
-template <typename T>
-cudaError_t Launch(const T* q, const __half* k, const __half* v,
-                   const bool* mask, int mask_rows, int rows, int seq,
-                   float fill, RowTiles layout, int split_rows, T* out,
-                   void* workspace, cudaStream_t stream) {
+// launch's, and a block owns three row tiles when the tiles come in threes
+// (one read of the cache for the six tokens of eight query heads, where
+// blocks of two would read it twice), two otherwise.
+template <typename T, bool kHighPrecision>
+cudaError_t LaunchMode(const T* q, const __half* k, const __half* v,
+                       const bool* mask, int mask_rows, int rows, int seq,
+                       float fill, RowTiles layout, int split_rows, T* out,
+                       void* workspace, cudaStream_t stream) {
   int device = 0;
   int multiprocessors = 0;
   cudaError_t status = cudaGetDevice(&device);
@@ -666,22 +909,43 @@ cudaError_t Launch(const T* q, const __half* k, const __half* v,
     status = cudaGetLastError();
     if (status != cudaSuccess) return status;
   }
-  if (split_rows == rows) {
-    StreamingAttentionKernel<T, 1>
+  const int block_tiles =
+      BlockTiles<T, kHighPrecision>(rows, split_rows, device);
+  if (block_tiles == 1) {
+    StreamingAttentionKernel<T, 1, kHighPrecision>
         <<<dim3(splits, row_tiles), kStreamThreads, 0, stream>>>(
             q, k, v, mask, summary, mask_rows, segments, seq, fill, layout,
             row_tiles, ws_acc, ws_m, ws_l, out);
+  } else if (block_tiles == kThreeTiles) {
+    StreamingAttentionKernel3<T, kHighPrecision>
+        <<<dim3(splits, row_tiles / kThreeTiles), kStreamThreads,
+           kThreeTileSharedBytes, stream>>>(
+            q, k, v, mask, summary, mask_rows, segments, seq, fill, layout,
+            row_tiles, ws_acc, ws_m, ws_l, out);
   } else {
-    StreamingAttentionKernel<T, 2>
+    StreamingAttentionKernel<T, 2, kHighPrecision>
         <<<dim3(splits, (row_tiles + 1) / 2), kStreamThreads, 0, stream>>>(
             q, k, v, mask, summary, mask_rows, segments, seq, fill, layout,
             row_tiles, ws_acc, ws_m, ws_l, out);
   }
   status = cudaGetLastError();
   if (status != cudaSuccess || splits == 1) return status;
-  CombineKernel<T><<<rows, kCombineThreads, 0, stream>>>(
+  CombineKernel<T, kHighPrecision><<<rows, kCombineThreads, 0, stream>>>(
       ws_acc, ws_m, ws_l, splits, layout, out);
   return cudaGetLastError();
+}
+
+template <typename T>
+cudaError_t Launch(const T* q, const __half* k, const __half* v,
+                   const bool* mask, int mask_rows, int rows, int seq,
+                   float fill, RowTiles layout, int split_rows, T* out,
+                   void* workspace, cudaStream_t stream) {
+  if (HighPrecisionEnabled()) {
+    return LaunchMode<T, true>(q, k, v, mask, mask_rows, rows, seq, fill,
+                               layout, split_rows, out, workspace, stream);
+  }
+  return LaunchMode<T, false>(q, k, v, mask, mask_rows, rows, seq, fill, layout,
+                              split_rows, out, workspace, stream);
 }
 
 }  // namespace
@@ -799,4 +1063,37 @@ extern "C" cudaError_t LiteRtNvidiaLaunchGlobalAttentionTokens(
                 static_cast<const __half*>(v), mask, mask_rows, rows, seq,
                 fill, by_token, kStreamRows, static_cast<__half*>(out),
                 workspace, stream);
+}
+
+extern "C" int32_t LiteRtNvidiaGlobalAttentionTokensBlockTiles(
+    int32_t rows, int32_t tokens, bool q_bf16) {
+  // Either mask form: the block's tiles do not depend on it.
+  if (!LiteRtNvidiaGlobalAttentionTokensSupports(rows, tokens, /*mask_rows=*/1,
+                                                 kDepth)) {
+    return 0;
+  }
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    return 0;
+  }
+  if (HighPrecisionEnabled()) {
+    return q_bf16
+               ? BlockTiles<__nv_bfloat16, true>(rows, kStreamRows, device)
+               : BlockTiles<__half, true>(rows, kStreamRows, device);
+  }
+  return q_bf16 ? BlockTiles<__nv_bfloat16, false>(rows, kStreamRows, device)
+                : BlockTiles<__half, false>(rows, kStreamRows, device);
+}
+
+extern "C" void LiteRtNvidiaSetGlobalAttentionThreeTiles(int32_t enabled) {
+  three_row_tiles.store(enabled < 0 ? -1 : (enabled != 0 ? 1 : 0),
+                        std::memory_order_relaxed);
+  ResetThreeRowTilesGranted();
+}
+
+extern "C" void LiteRtNvidiaSetGlobalAttentionHighPrecision(int32_t enabled) {
+  high_precision_override.store(enabled < 0 ? -1 : (enabled != 0 ? 1 : 0),
+                                std::memory_order_relaxed);
+  ResetThreeRowTilesGranted();
 }
