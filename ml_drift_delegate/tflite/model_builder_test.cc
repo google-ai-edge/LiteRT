@@ -3453,6 +3453,227 @@ TEST(ArithmeticBinaryElementwiseOperationParserTest,
           .ok());
 }
 
+// Parses `op` with input shapes `input0` and `input1` and output shape
+// `output`, all of type `type`; input `constant_input` is a constant.
+absl::Status ParseElementwiseWithConstant(
+    TfLiteBuiltinOperator op, const std::vector<int>& input0,
+    const std::vector<int>& input1, const std::vector<int>& output,
+    int constant_input, ::ml_drift::GraphFloat32* graph,
+    TfLiteType type = kTfLiteFloat32,
+    TfLiteFusedActivation activation = kTfLiteActNone) {
+  auto context =
+      std::make_unique<StubTfLiteContext>(op, /*op_version=*/2,
+                                          /*num_inputs=*/2,
+                                          /*shape=*/std::vector<int>({1, 1}));
+  context->ChangeTensorShape(1, input0);
+  context->ChangeTensorShape(2, input1);
+  context->ChangeTensorShape(3, output);
+  for (int id = 1; id <= 3; ++id) {
+    context->SetTensorType(
+        id, type, id == constant_input + 1 ? kTfLiteMmapRo : kTfLiteArenaRw);
+  }
+  if (op == kTfLiteBuiltinAdd) {
+    static_cast<TfLiteAddParams*>(context->node()->builtin_data)->activation =
+        activation;
+  }
+  auto parser = NewOperationParser(context->node(), context->registration());
+  const absl::Status supported = parser->IsSupported(
+      context.get(), context->node(), context->registration());
+  if (!supported.ok()) return supported;
+  absl::flat_hash_map<int, ::ml_drift::Value*> tensor_to_value;
+  ObjectReader reader(graph, context.get(), context->node(), &tensor_to_value,
+                      /*quant_conversion_map=*/nullptr,
+                      /*tensor_to_buffer_id_map=*/nullptr,
+                      /*shared_tensor_map=*/nullptr);
+  parser->Parse(context->node(), context->registration(), graph, &reader);
+  return absl::OkStatus();
+}
+
+::ml_drift::OperationType NodeType(const ::ml_drift::GraphFloat32& graph,
+                                   int index) {
+  return ::ml_drift::OperationTypeFromString(
+      graph.nodes()[index]->operation.type);
+}
+
+// Expects RESHAPE(left -> right), the operation, then a RESHAPE to the
+// output.
+void ExpectRuntimeInputReshaped(const ::ml_drift::GraphFloat32& graph,
+                                ::ml_drift::OperationType op,
+                                const ::ml_drift::BHWC& left,
+                                const ::ml_drift::BHWC& right) {
+  ASSERT_EQ(graph.nodes().size(), 3);
+  EXPECT_EQ(NodeType(graph, 0), ::ml_drift::OperationType::kReshape);
+  EXPECT_EQ(NodeType(graph, 1), op);
+  EXPECT_EQ(NodeType(graph, 2), ::ml_drift::OperationType::kReshape);
+  EXPECT_EQ(graph.FindInputs(graph.nodes()[0]->id)[0]->tensor.shape, left);
+  EXPECT_EQ(graph.FindOutputs(graph.nodes()[0]->id)[0]->tensor.shape, right);
+  ASSERT_EQ(graph.FindInputs(graph.nodes()[1]->id).size(), 1);
+  EXPECT_EQ(graph.FindOutputs(graph.nodes()[1]->id)[0]->tensor.shape, right);
+  ASSERT_EQ(graph.outputs().size(), 1);
+}
+
+const ::ml_drift::ElementwiseAttributes& ElementwiseAttr(
+    const ::ml_drift::GraphFloat32& graph, int index) {
+  return std::any_cast<const ::ml_drift::ElementwiseAttributes&>(
+      graph.nodes()[index]->operation.attributes);
+}
+
+TEST(ArithmeticBinaryElementwiseOperationParserTest,
+     ParseRuntimeInputOfLowerRankThanOutputWithConstant) {
+  ::ml_drift::GraphFloat32 graph;
+  ASSERT_OK(ParseElementwiseWithConstant(kTfLiteBuiltinMul, {4, 8}, {1, 1, 8},
+                                         {1, 4, 8}, /*constant_input=*/1,
+                                         &graph));
+  ASSERT_NO_FATAL_FAILURE(ExpectRuntimeInputReshaped(
+      graph, ::ml_drift::OperationType::kMul, ::ml_drift::BHWC(4, 1, 1, 8),
+      ::ml_drift::BHWC(1, 1, 4, 8)));
+  EXPECT_EQ(graph.outputs()[0]->tensor.shape, ::ml_drift::BHWC(1, 1, 4, 8));
+  const auto& attr = ElementwiseAttr(graph, 1);
+  EXPECT_FALSE(attr.runtime_tensor_is_second);
+  const auto* linear = std::get_if<
+      ::ml_drift::Tensor<::ml_drift::Linear, ::ml_drift::DataType::kFloat32>>(
+      &attr.param);
+  ASSERT_NE(linear, nullptr);
+  EXPECT_EQ(linear->shape.v, 8);
+}
+
+TEST(ArithmeticBinaryElementwiseOperationParserTest,
+     ParseRuntimeInputOfLowerRankThanOutputWithScalarConstant) {
+  ::ml_drift::GraphFloat32 graph;
+  ASSERT_OK(ParseElementwiseWithConstant(kTfLiteBuiltinMul, {4, 8}, {1, 1, 1},
+                                         {1, 4, 8}, /*constant_input=*/1,
+                                         &graph));
+  ASSERT_NO_FATAL_FAILURE(ExpectRuntimeInputReshaped(
+      graph, ::ml_drift::OperationType::kMul, ::ml_drift::BHWC(4, 1, 1, 8),
+      ::ml_drift::BHWC(1, 1, 4, 8)));
+  EXPECT_TRUE(::ml_drift::HoldsFloatScalar(ElementwiseAttr(graph, 1).param));
+}
+
+// The constant's placed axes disagree with the left-aligned runtime input.
+TEST(ArithmeticBinaryElementwiseOperationParserTest,
+     ParseRuntimeInputWithDisagreeingBhwcConstant) {
+  struct Case {
+    std::vector<int> runtime;
+    std::vector<int> constant;
+    ::ml_drift::BHWC left;
+    ::ml_drift::BHWC right;
+    ::ml_drift::BHWC placed;
+  };
+  for (const Case& c : {
+           Case{{4, 8},
+                {4, 8},
+                ::ml_drift::BHWC(4, 1, 1, 8),
+                ::ml_drift::BHWC(1, 1, 4, 8),
+                ::ml_drift::BHWC(1, 1, 4, 8)},
+           Case{{2, 4, 8},
+                {2, 4, 8},
+                ::ml_drift::BHWC(2, 1, 4, 8),
+                ::ml_drift::BHWC(1, 2, 4, 8),
+                ::ml_drift::BHWC(1, 2, 4, 8)},
+           Case{{4, 8},
+                {4, 1},
+                ::ml_drift::BHWC(4, 1, 1, 8),
+                ::ml_drift::BHWC(1, 1, 4, 8),
+                ::ml_drift::BHWC(1, 1, 4, 1)},
+           Case{{2, 4, 8},
+                {2, 1, 8},
+                ::ml_drift::BHWC(2, 1, 4, 8),
+                ::ml_drift::BHWC(1, 2, 4, 8),
+                ::ml_drift::BHWC(1, 2, 1, 8)},
+       }) {
+    SCOPED_TRACE(testing::PrintToString(c.constant));
+    ::ml_drift::GraphFloat32 graph;
+    ASSERT_OK(ParseElementwiseWithConstant(kTfLiteBuiltinAdd, c.runtime,
+                                           c.constant, c.runtime,
+                                           /*constant_input=*/1, &graph));
+    ASSERT_NO_FATAL_FAILURE(ExpectRuntimeInputReshaped(
+        graph, ::ml_drift::OperationType::kAdd, c.left, c.right));
+    EXPECT_EQ(graph.outputs()[0]->tensor.shape, c.left);
+    const auto* bhwc = std::get_if<
+        ::ml_drift::Tensor<::ml_drift::BHWC, ::ml_drift::DataType::kFloat32>>(
+        &ElementwiseAttr(graph, 1).param);
+    ASSERT_NE(bhwc, nullptr);
+    EXPECT_EQ(bhwc->shape, c.placed);
+  }
+}
+
+TEST(ArithmeticBinaryElementwiseOperationParserTest,
+     ParseConstantFirstWithDisagreeingBhwcConstant) {
+  for (const auto& [op, type] :
+       {std::pair{kTfLiteBuiltinSub, ::ml_drift::OperationType::kSub},
+        std::pair{kTfLiteBuiltinDiv, ::ml_drift::OperationType::kDiv}}) {
+    SCOPED_TRACE(op);
+    ::ml_drift::GraphFloat32 graph;
+    ASSERT_OK(ParseElementwiseWithConstant(op, {4, 8}, {4, 8}, {4, 8},
+                                           /*constant_input=*/0, &graph));
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectRuntimeInputReshaped(graph, type, ::ml_drift::BHWC(4, 1, 1, 8),
+                                   ::ml_drift::BHWC(1, 1, 4, 8)));
+    EXPECT_TRUE(ElementwiseAttr(graph, 1).runtime_tensor_is_second);
+  }
+}
+
+// A rank-1 runtime input is BHWC(n, 1, 1, 1), while a linear constant is
+// read along C.
+TEST(ArithmeticBinaryElementwiseOperationParserTest,
+     ParseRankOneRuntimeInputWithLinearConstant) {
+  ::ml_drift::GraphFloat32 graph;
+  ASSERT_OK(ParseElementwiseWithConstant(kTfLiteBuiltinAdd, {8}, {8}, {8},
+                                         /*constant_input=*/1, &graph));
+  ASSERT_NO_FATAL_FAILURE(ExpectRuntimeInputReshaped(
+      graph, ::ml_drift::OperationType::kAdd, ::ml_drift::BHWC(8, 1, 1, 1),
+      ::ml_drift::BHWC(1, 1, 1, 8)));
+  EXPECT_EQ(graph.outputs()[0]->tensor.shape, ::ml_drift::BHWC(8, 1, 1, 1));
+  const auto* linear = std::get_if<
+      ::ml_drift::Tensor<::ml_drift::Linear, ::ml_drift::DataType::kFloat32>>(
+      &ElementwiseAttr(graph, 1).param);
+  ASSERT_NE(linear, nullptr);
+  EXPECT_EQ(linear->shape.v, 8);
+}
+
+TEST(ArithmeticBinaryElementwiseOperationParserTest,
+     ParseReshapedRuntimeInputWithFusedRelu) {
+  ::ml_drift::GraphFloat32 graph;
+  ASSERT_OK(ParseElementwiseWithConstant(kTfLiteBuiltinAdd, {4, 8}, {4, 8},
+                                         {4, 8}, /*constant_input=*/1, &graph,
+                                         kTfLiteFloat32, kTfLiteActRelu));
+  ASSERT_EQ(graph.nodes().size(), 4);
+  EXPECT_EQ(NodeType(graph, 1), ::ml_drift::OperationType::kAdd);
+  EXPECT_EQ(NodeType(graph, 2), ::ml_drift::OperationType::kReshape);
+  EXPECT_EQ(NodeType(graph, 3), ::ml_drift::OperationType::kRelu);
+  EXPECT_EQ(graph.FindInputs(graph.nodes()[3]->id)[0],
+            graph.FindOutputs(graph.nodes()[2]->id)[0]);
+  ASSERT_EQ(graph.outputs().size(), 1);
+  EXPECT_EQ(graph.FindOutputs(graph.nodes()[3]->id)[0], graph.outputs()[0]);
+}
+
+TEST(ArithmeticBinaryElementwiseOperationParserTest,
+     ParseRuntimeInputWithConstantWithoutReshape) {
+  struct Case {
+    std::vector<int> runtime;
+    std::vector<int> constant;
+    std::vector<int> output;
+    TfLiteType type;
+  };
+  for (const Case& c : {
+           // The runtime input already matches the output and the constant.
+           Case{{1, 4, 8}, {1, 1, 8}, {1, 4, 8}, kTfLiteFloat32},
+           Case{{1, 4, 8}, {1, 4, 8}, {1, 4, 8}, kTfLiteFloat32},
+           Case{{2, 4, 8}, {4, 8}, {2, 4, 8}, kTfLiteFloat32},
+           // Not float32: keeps the old path, which this change does not
+           // fix for other types.
+           Case{{4, 8}, {1, 1, 1}, {1, 4, 8}, kTfLiteInt32},
+       }) {
+    SCOPED_TRACE(testing::PrintToString(c.runtime));
+    ::ml_drift::GraphFloat32 graph;
+    ASSERT_OK(ParseElementwiseWithConstant(
+        kTfLiteBuiltinMul, c.runtime, c.constant, c.output,
+        /*constant_input=*/1, &graph, c.type));
+    ASSERT_EQ(graph.nodes().size(), 1);
+    EXPECT_EQ(NodeType(graph, 0), ::ml_drift::OperationType::kMul);
+  }
+}
+
 class FullyConnectedOperationParserTest : public testing::Test {
   void SetUp() override {
     context_ = std::make_unique<StubTfLiteContext>(
