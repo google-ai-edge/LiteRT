@@ -37,7 +37,9 @@
 #include "litert/vendors/google_tensor/dispatch/dispatch_api_config.h"
 #include "litert/vendors/google_tensor/dispatch/dispatch_api_macros.h"
 // copybara:uncomment_begin(google-only)
+// #if LITERT_GOOGLE_TENSOR_HAS_HOOKS
 // #include "litert/vendors/google_tensor/dispatch/google_tensor_hook.h"
+// #endif  // LITERT_GOOGLE_TENSOR_HAS_HOOKS
 // copybara:uncomment_end
 #include "litert/vendors/google_tensor/dispatch/litert_dispatch_device_context.h"
 #include "litert/vendors/google_tensor/dispatch/litert_dispatch_graph.h"
@@ -513,7 +515,9 @@ static const LiteRtDispatchInterface_V1 TheInterface = {
     .invocation_context_set_options =
         litert::google_tensor::InvocationContextSetOptions,
     // copybara:uncomment_begin(google-only)
+// #if LITERT_GOOGLE_TENSOR_HAS_HOOKS
     // .get_hooks = litert::google_tensor::GetHooks,
+// #endif  // LITERT_GOOGLE_TENSOR_HAS_HOOKS
     // copybara:uncomment_end
 };
 

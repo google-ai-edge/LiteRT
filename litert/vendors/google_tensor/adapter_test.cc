@@ -35,7 +35,15 @@
 #include "litert/test/common.h"
 #include "litert/test/load_test_model.h"
 #include "litert/test/matchers.h"
+// copybara:uncomment_begin(google-only)
+// #ifdef BUILD_FOR_3P
+// #include "litert/vendors/google_tensor/compiler/google_tensor_options_3p.pb.h"
+// #else
+// copybara:uncomment_end
 #include "litert/vendors/google_tensor/compiler/google_tensor_options.pb.h"
+// copybara:uncomment_begin(google-only)
+// #endif  // BUILD_FOR_3P
+// copybara:uncomment_end
 
 namespace litert {
 namespace google_tensor {

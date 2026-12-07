@@ -459,3 +459,28 @@ config_setting(
     },
     visibility = ["//visibility:public"],
 )
+
+# Configuration for 3P external releases, excluding Google-internal features
+# and unreleased hardware references (aligned with
+# //third_party/mediapipe/tasks:build_for_3p).
+config_setting(
+    name = "build_for_3p",
+    define_values = {"BUILD_FOR_3P": "1"},
+    visibility = ["//visibility:public"],
+)
+
+# Strictly specializes :android so select() blocks can combine :android and
+# :build_for_3p without ambiguity.
+config_setting(
+    name = "android_build_for_3p",
+    constraint_values = if_google(
+        ["@platforms//os:android"],
+        [],
+    ),
+    define_values = {"BUILD_FOR_3P": "1"},
+    values = if_oss(
+        {"crosstool_top": "//external:android/crosstool"},
+        {},
+    ),
+    visibility = ["//visibility:public"],
+)

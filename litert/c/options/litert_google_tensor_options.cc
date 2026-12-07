@@ -33,8 +33,10 @@
 #include "litert/core/litert_toml_parser.h"
 
 // copybara:uncomment_begin(google-only)
+// #ifndef BUILD_FOR_3P
 // constexpr char kExperimentalEnableInputValidatorKey[] =
 //     "experimental_enable_input_validator";
+// #endif  // !BUILD_FOR_3P
 // copybara:uncomment_end
 
 struct LrtGoogleTensorOptionsT {
@@ -60,7 +62,9 @@ struct LrtGoogleTensorOptionsT {
   absl::btree_map<std::pair<std::string, std::string>, bool> output_coherency;
   std::string extra_options = "";
   // copybara:uncomment_begin(google-only)
+// #ifndef BUILD_FOR_3P
   // bool experimental_enable_input_validator = false;
+// #endif  // !BUILD_FOR_3P
   // copybara:uncomment_end
 };
 
@@ -148,10 +152,12 @@ LiteRtStatus LrtGetOpaqueGoogleTensorOptionsData(
   }
 
   // copybara:uncomment_begin(google-only)
+// #ifndef BUILD_FOR_3P
   // if (options->experimental_enable_input_validator) {
     // LITERT_RETURN_IF_ERROR(
         // encoder.EncodeBool(kExperimentalEnableInputValidatorKey, true));
   // }
+// #endif  // !BUILD_FOR_3P
   // copybara:uncomment_end
 
   *identifier = LrtGoogleTensorOptionsGetIdentifier();
@@ -242,10 +248,12 @@ LiteRtStatus LrtCreateGoogleTensorOptionsFromToml(
             return kLiteRtStatusErrorInvalidArgument;
           }
           // copybara:uncomment_begin(google-only)
+// #ifndef BUILD_FOR_3P
         // } else if (key == kExperimentalEnableInputValidatorKey) {
           // LITERT_ASSIGN_OR_RETURN(
               // options_ref.experimental_enable_input_validator,
               // litert::internal::ParseTomlBool(value));
+// #endif  // !BUILD_FOR_3P
           // copybara:uncomment_end
         }
         return kLiteRtStatusOk;
@@ -636,6 +644,7 @@ LiteRtStatus LrtGoogleTensorOptionsGetExtraOptions(
 }
 
 // copybara:uncomment_begin(google-only)
+// #ifndef BUILD_FOR_3P
 // // experimental_enable_input_validator ---------------------------------
 // 
 // LiteRtStatus LrtGoogleTensorOptionsSetExperimentalEnableInputValidator(
@@ -657,4 +666,5 @@ LiteRtStatus LrtGoogleTensorOptionsGetExtraOptions(
 //       options->experimental_enable_input_validator;
 //   return kLiteRtStatusOk;
 // }
+// #endif  // !BUILD_FOR_3P
 // copybara:uncomment_end

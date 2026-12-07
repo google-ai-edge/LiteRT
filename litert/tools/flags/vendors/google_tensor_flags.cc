@@ -141,8 +141,10 @@ ABSL_FLAG(
     "Path to a file containing extra compiler options file for Google Tensor.");
 
 // copybara:uncomment_begin(google-only)
+// #ifndef BUILD_FOR_3P
 // ABSL_FLAG(bool, google_tensor_experimental_enable_input_validator, false,
 //           "Whether to enable the MLIR input validator pass.");
+// #endif  // !BUILD_FOR_3P
 // copybara:uncomment_end
 
 ABSL_FLAG(
@@ -228,8 +230,10 @@ Expected<void> UpdateGoogleTensorOptionsFromFlags(
       absl::GetFlag(FLAGS_google_tensor_extra_options_path));
   options.SetExtraOptions(absl::GetFlag(FLAGS_google_tensor_extra_options));
   // copybara:uncomment_begin(google-only)
+// #ifndef BUILD_FOR_3P
   // options.SetExperimentalEnableInputValidator(
       // absl::GetFlag(FLAGS_google_tensor_experimental_enable_input_validator));
+// #endif  // !BUILD_FOR_3P
   // copybara:uncomment_end
   options.SetPerformanceMode(
       ::absl::GetFlag(::FLAGS_google_tensor_performance_mode));

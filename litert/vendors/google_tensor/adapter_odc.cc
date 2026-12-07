@@ -33,7 +33,15 @@
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/vendors/google_tensor/adapter.h"
+// copybara:uncomment_begin(google-only)
+// #ifdef BUILD_FOR_3P
+// #include "litert/vendors/google_tensor/compiler/google_tensor_options_3p.pb.h"
+// #else
+// copybara:uncomment_end
 #include "litert/vendors/google_tensor/compiler/google_tensor_options.pb.h"
+// copybara:uncomment_begin(google-only)
+// #endif  // BUILD_FOR_3P
+// copybara:uncomment_end
 #include "litert/vendors/google_tensor/edgetpu_compiler_api.h"
 #include "litert/vendors/google_tensor/edgetpu_compiler_options.pb.h"
 
