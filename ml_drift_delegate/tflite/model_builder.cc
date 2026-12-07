@@ -3120,6 +3120,44 @@ class ElementwiseOperationParser : public TFLiteOperationParser {
     return mld_tensor;
   }
 
+  // Binds the runtime operand of a node whose other operand is a constant.
+  //
+  // ExtractTensorShape() is left-aligned, so the same data gets a different
+  // BHWC depending on its rank: [128, 1024] -> (128, 1, 1, C) but
+  // [1, 128, 1024] -> (1, 1, 128, C). An elementwise TFLite op can change the
+  // rank of the runtime operand (e.g. MUL([128, 1024], const [1, 1, 1024]) ->
+  // [1, 128, 1024], which follows a FULLY_CONNECTED with keep_num_dims=false).
+  // The node would then have an input and an output of different BHWC shapes,
+  // which ML Drift treats as a broadcast rather than a reshape: every output
+  // position reads the input at (x=0, b=0) and the result is the first row
+  // repeated. Reshape the operand to the output shape when only the layout
+  // differs. Different element counts are a real broadcast and are left as is.
+  static void AddRuntimeInputForConstOperand(::ml_drift::Node* node,
+                                             ObjectReader* reader,
+                                             ::ml_drift::GraphFloat32* graph,
+                                             int runtime_tensor_index) {
+    ::ml_drift::Value* input = reader->ReadValue(runtime_tensor_index);
+    const ::ml_drift::BHWC output_shape =
+        ExtractTensorShape(reader->GetOutputTensor(0));
+    if (input->tensor.shape == output_shape ||
+        input->tensor.shape.DimensionsProduct() !=
+            output_shape.DimensionsProduct()) {
+      graph->AddConsumer(node->id, input->id);
+      return;
+    }
+    ::ml_drift::Node* reshape = graph->NewNode();
+    reshape->operation.type = ToString(::ml_drift::OperationType::kReshape);
+    ::ml_drift::ReshapeAttributes reshape_attr;
+    reshape_attr.new_shape = output_shape;
+    reshape->operation.attributes = std::move(reshape_attr);
+    graph->AddConsumer(reshape->id, input->id);
+    ::ml_drift::Value* reshaped = graph->NewValue();
+    reshaped->tensor.type = input->tensor.type;
+    reshaped->tensor.shape = output_shape;
+    graph->SetProducer(reshape->id, reshaped->id);
+    graph->AddConsumer(node->id, reshaped->id);
+  }
+
   static void ParseInputsWithConstTensor(
       ::ml_drift::Node* node, ObjectReader* reader,
       ::ml_drift::GraphFloat32* graph,
@@ -3151,7 +3189,7 @@ class ElementwiseOperationParser : public TFLiteOperationParser {
       constant_tensor = input1;
     }
 
-    reader->AddInput(node, runtime_tensor_index);
+    AddRuntimeInputForConstOperand(node, reader, graph, runtime_tensor_index);
     const TfLiteIntArray* constant_dims = constant_tensor->dims;
     const bool convertible_to_f32 =
         constant_tensor->type == kTfLiteFloat32 ||
