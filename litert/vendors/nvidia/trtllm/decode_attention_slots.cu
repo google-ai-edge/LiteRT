@@ -17,10 +17,12 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <type_traits>
 
 #include "litert/vendors/nvidia/trtllm/decode_attention.h"
 #include "litert/vendors/nvidia/trtllm/decode_attention_blocks.cuh"
@@ -30,6 +32,7 @@ namespace {
 using namespace litert::nvidia::decode_attention;
 
 constexpr int kMaxSlots = kLiteRtNvidiaDecodeAttentionMaxSlots;
+constexpr int kMaxDevices = 64;
 
 // The slots' buffers as the kernels take them, by value: a captured CUDA
 // graph then holds them as it holds a single-sequence launch's arguments.
@@ -44,8 +47,10 @@ struct SlotTable {
 // One block per (chunk of keys, head, slot): the block of the
 // single-sequence launch (DecodeAttentionPartialBlock) on the slot's own
 // buffers and its own part of the workspace, laid out as that launch's.
-template <typename T, int kDepth, int kRowsCap, typename Cache, int kChunk>
-__global__ void __launch_bounds__(ThreadsFor<kDepth>(), 2)
+template <typename T, int kDepth, int kRowsCap, typename Cache, int kChunk,
+          bool kFastRow = false>
+__global__ void __launch_bounds__(ThreadsFor<kDepth>(),
+                                  MinBlocksPerSm<kDepth, kRowsCap, kFastRow>())
     DecodeAttentionPartialSlots(SlotTable table, Cache cache, int mask_rows,
                                 int heads, int rows, int seq, int cache_len,
                                 float fill, int splits,
@@ -57,7 +62,8 @@ __global__ void __launch_bounds__(ThreadsFor<kDepth>(), 2)
   float* ws_acc = workspace + blockIdx.z * slot_floats;
   float* ws_m = ws_acc + static_cast<size_t>(heads) * splits * rows * kDepth;
   float* ws_l = ws_m + static_cast<size_t>(heads) * splits * rows;
-  DecodeAttentionPartialBlock<T, kDepth, kRowsCap, Cache, kChunk>(
+  DecodeAttentionPartialBlock<T, kDepth, kRowsCap, Cache, kChunk,
+                              litert::nvidia::CtaSync, kFastRow>(
       static_cast<const T*>(slot.q), static_cast<const Element*>(slot.k),
       static_cast<const Element*>(slot.v), cache, slot.mask, mask_rows, rows,
       seq, cache_len, slot.window_start, fill, splits, ws_acc, ws_m, ws_l,
@@ -105,27 +111,44 @@ struct Shape {
   size_t slot_floats;
 };
 
-template <typename T, int kDepth, int kRowsCap, typename Cache, int kChunk>
-cudaError_t LaunchChunk(const SlotTable& table, const Cache& cache,
-                        const Shape& s, int splits, void* workspace,
-                        cudaStream_t stream) {
+template <typename T, int kDepth, int kRowsCap, typename Cache, int kChunk,
+          bool kFastRow>
+cudaError_t LaunchChunkMode(const SlotTable& table, const Cache& cache,
+                            const Shape& s, int splits, void* workspace,
+                            cudaStream_t stream) {
   constexpr size_t kSharedBytes =
       SharedBytesFor<kDepth, kRowsCap, Cache::kValueColumns, kChunk>();
-  static bool attribute_set = false;  // per instantiation
-  if (!attribute_set) {
-    cudaError_t status = cudaFuncSetAttribute(
-        DecodeAttentionPartialSlots<T, kDepth, kRowsCap, Cache, kChunk>,
+  static std::atomic<bool> attribute_set[kMaxDevices];
+  int device = -1;
+  const bool have_device = cudaGetDevice(&device) == cudaSuccess &&
+                           device >= 0 && device < kMaxDevices;
+  if (!have_device || !attribute_set[device].load(std::memory_order_acquire)) {
+    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+    const bool relaxed =
+        cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess;
+    cudaError_t attr_status = cudaFuncSetAttribute(
+        DecodeAttentionPartialSlots<T, kDepth, kRowsCap, Cache, kChunk,
+                                    kFastRow>,
         cudaFuncAttributeMaxDynamicSharedMemorySize,
         static_cast<int>(kSharedBytes));
-    if (status != cudaSuccess) return status;
-    status = cudaFuncSetAttribute(
-        DecodeAttentionPartialSlots<T, kDepth, kRowsCap, Cache, kChunk>,
-        cudaFuncAttributePreferredSharedMemoryCarveout, Carveout());
-    if (status != cudaSuccess) return status;
-    attribute_set = true;
+    if (attr_status == cudaSuccess) {
+      attr_status = cudaFuncSetAttribute(
+          DecodeAttentionPartialSlots<T, kDepth, kRowsCap, Cache, kChunk,
+                                      kFastRow>,
+          cudaFuncAttributePreferredSharedMemoryCarveout, Carveout());
+    }
+    if (relaxed) {
+      static_cast<void>(cudaThreadExchangeStreamCaptureMode(&mode));
+    }
+    if (attr_status != cudaSuccess) {
+      return attr_status;
+    }
+    if (have_device) {
+      attribute_set[device].store(true, std::memory_order_release);
+    }
   }
   float* ws = static_cast<float*>(workspace);
-  DecodeAttentionPartialSlots<T, kDepth, kRowsCap, Cache, kChunk>
+  DecodeAttentionPartialSlots<T, kDepth, kRowsCap, Cache, kChunk, kFastRow>
       <<<dim3(splits, s.heads, s.slots), ThreadsFor<kDepth>(), kSharedBytes,
          stream>>>(table, cache, s.mask_rows, s.heads, s.rows, s.seq,
                    s.cache_len, s.fill, splits, ws, s.slot_floats);
@@ -137,10 +160,32 @@ cudaError_t LaunchChunk(const SlotTable& table, const Cache& cache,
   return cudaGetLastError();
 }
 
+template <typename T, int kDepth, int kRowsCap, typename Cache, int kChunk>
+cudaError_t LaunchChunk(const SlotTable& table, const Cache& cache,
+                        const Shape& s, int splits, void* workspace,
+                        cudaStream_t stream) {
+  if constexpr (std::is_same<typename Cache::Element, __half>::value &&
+                !Cache::kValueColumns && kRowsCap >= 8) {
+    bool all_v_aligned = LiteRtNvidiaDecodeAttentionFastRowEnabled();
+    for (int i = 0; all_v_aligned && i < s.slots; ++i) {
+      all_v_aligned =
+          (reinterpret_cast<uintptr_t>(table.slot[i].v) & 7) == 0;
+    }
+    if (all_v_aligned) {
+      return LaunchChunkMode<T, kDepth, kRowsCap, Cache, kChunk,
+                             /*kFastRow=*/true>(table, cache, s, splits,
+                                                workspace, stream);
+    }
+  }
+  return LaunchChunkMode<T, kDepth, kRowsCap, Cache, kChunk,
+                         /*kFastRow=*/false>(table, cache, s, splits, workspace,
+                                             stream);
+}
+
 // The keys per block and the blocks per head of the single-sequence launch
 // (decode_attention.cu's kMaxSplits, DefaultChunkFor and
-// LITERT_NVIDIA_ATTENTION_CHUNK, which says why): a slot's partial sums must
-// be split as that launch splits them to add up to its bits, which
+// LITERT_NVIDIA_ATTENTION_CHUNK): a slot's partial sums must be split as
+// that launch splits them to add up to its bits, which
 // decode_attention_slots_test checks on both sides of the threshold.
 constexpr int kMaxSplits = 168;
 
@@ -178,6 +223,9 @@ cudaError_t LaunchRows(const SlotTable& table, const Cache& cache,
   }
   if (s.rows <= 8) {
     return Launch<T, kDepth, 8, Cache>(table, cache, s, workspace, stream);
+  }
+  if (s.rows <= 12) {
+    return Launch<T, kDepth, 12, Cache>(table, cache, s, workspace, stream);
   }
   return Launch<T, kDepth, kMaxRows, Cache>(table, cache, s, workspace, stream);
 }

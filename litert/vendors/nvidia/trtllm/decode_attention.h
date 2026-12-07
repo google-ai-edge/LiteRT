@@ -36,6 +36,12 @@ extern "C" size_t LiteRtNvidiaDecodeAttentionWorkspaceBytes(int32_t heads,
                                                             int32_t seq,
                                                             int32_t depth);
 
+// Controls the vectorized FP16 row-cache path (rows > 4, default on):
+// 1 enables, 0 disables, -1 (initial) reads
+// LITERT_NVIDIA_DECODE_ATTENTION_FAST_ROW.
+extern "C" void LiteRtNvidiaSetDecodeAttentionFastRow(int32_t enabled);
+extern "C" bool LiteRtNvidiaDecodeAttentionFastRowEnabled();
+
 // Per-tensor quantization of INT8 key and value caches (Gemma 4 E4B):
 // real = (quantized - zero_point) * scale. value_columns says the value cache
 // is stored [1, H, D, S] (the model's layout) rather than rows [1, H, S, D].

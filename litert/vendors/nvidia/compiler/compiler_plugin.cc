@@ -719,6 +719,9 @@ std::string BuildCompilerSdkVersion() {
   constexpr const char* kSwitchEnvironmentVariables[] = {
       "LITERT_NVIDIA_MEGAKERNEL",
       "LITERT_NVIDIA_TENSORRT_GENERAL_ATTENTION",
+      // =0: keep the per-thread value loop for many-row FP16 row caches
+      // instead of vectorized loads.
+      "LITERT_NVIDIA_DECODE_ATTENTION_FAST_ROW",
       // The batched decode engines built beside each decode engine.
       "LITERT_NVIDIA_DISPATCH_SLOTS",
       // Qwen 4's n-gram hash and lookups in the engine.
