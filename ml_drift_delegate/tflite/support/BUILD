@@ -183,6 +183,7 @@ cc_library(
     hdrs = ["support_batch_matmul.h"],
     deps = [
         ":support_aux",
+        "//ml_drift_delegate/tflite:model_builder_helper",
         "//tflite/c:common",
         "//tflite/core/c:private_common",
         "//tflite/kernels:kernel_util",

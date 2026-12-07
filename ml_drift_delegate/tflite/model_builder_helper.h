@@ -25,6 +25,7 @@
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
@@ -287,6 +288,26 @@ absl::Status GetBlockwiseV2WeightsInfo(const TfLiteTensor& tensor,
 std::vector<float> ReadBlockwiseV2WeightsParam(
     const TfLiteTensor& tensor, const TfLiteTensor& param,
     const BlockwiseV2WeightsInfo& info);
+
+// Returns true if `type` is a floating-point TfLiteType supported by MLDrift
+// (float32, float16, or bfloat16).
+bool IsFloatDtype(TfLiteType type);
+
+// Returns true if `tensor` has any non-zero quantization zero point in either
+// `tensor.params.zero_point` or its affine quantization parameters.
+bool HasNonZeroZeroPoint(const TfLiteTensor& tensor);
+
+// Validates that an INT8/UINT8 tensor with affine quantization has a non-null
+// `scale` array (and, when `require_per_tensor` is true, at most one scale).
+absl::Status CheckAffineQuantizationScale(const TfLiteTensor& tensor,
+                                          absl::string_view tensor_name,
+                                          bool require_per_tensor);
+
+// Validates cross-tensor (input0, input1, output) dtype compatibility and
+// hybrid RHS zero points for BATCH_MATMUL.
+absl::Status CheckBatchMatMulTensorTypes(const TfLiteTensor& input0,
+                                         const TfLiteTensor& input1,
+                                         const TfLiteTensor& output);
 
 }  // namespace litert::ml_drift
 

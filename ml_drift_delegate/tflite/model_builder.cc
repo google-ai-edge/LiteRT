@@ -860,9 +860,11 @@ class BatchedMatMulOperationParser : public TFLiteOperationParser {
   absl::Status IsSupported(const TfLiteContext* context,
                            const TfLiteNode* tflite_node,
                            const TfLiteRegistration* registration) final {
-    ABSL_RETURN_IF_ERROR(ValidateSupport(
-        context, tflite_node, registration,
-        {.min_inputs = 2, .max_inputs = 2, .num_outputs = 1}));
+    if (!tflite_node->inputs || tflite_node->inputs->size != 2 ||
+        !tflite_node->outputs || tflite_node->outputs->size != 1) {
+      return absl::InvalidArgumentError(
+          "BatchMatMul requires 2 inputs and 1 output.");
+    }
     int first_input_id = 0;
     ABSL_RETURN_IF_ERROR(GetTensorId(context, tflite_node, 0, &first_input_id));
     int second_input_id = 0;
@@ -880,6 +882,19 @@ class BatchedMatMulOperationParser : public TFLiteOperationParser {
         PreGetInputTensor(context, tflite_node, 1, &second_input));
     TfLiteTensor* output = nullptr;
     ABSL_RETURN_IF_ERROR(PreGetOutputTensor(context, tflite_node, 0, &output));
+
+    ABSL_RETURN_IF_ERROR(CheckAffineQuantizationScale(
+        *first_input, "inputs[0]", /*require_per_tensor=*/false));
+    ABSL_RETURN_IF_ERROR(CheckAffineQuantizationScale(
+        *second_input, "inputs[1]", /*require_per_tensor=*/false));
+    ABSL_RETURN_IF_ERROR(CheckAffineQuantizationScale(
+        *output, "outputs[0]", /*require_per_tensor=*/false));
+    ABSL_RETURN_IF_ERROR(
+        CheckBatchMatMulTensorTypes(*first_input, *second_input, *output));
+
+    ABSL_RETURN_IF_ERROR(
+        ValidateSupport(context, tflite_node, registration,
+                        {.min_inputs = 2, .max_inputs = 2, .num_outputs = 1}));
     if (!first_input->dims || first_input->dims->size < 2 ||
         first_input->dims->size > 4) {
       return absl::UnavailableError(
