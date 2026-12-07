@@ -446,6 +446,18 @@ LiteRtStatus LrtQualcommOptionsSetHtpContextInitAcceleration(
 LiteRtStatus LrtQualcommOptionsGetHtpContextInitAcceleration(
     LrtQualcommOptions options, bool* htp_context_init_acceleration);
 
+// use_htp_extended_udma
+
+// Enables far-mapping of weights and spill/fill buffers to the extended VA
+// region of the DSP, relieving pressure when the PD's VA space is exhausted.
+// Only effective on Hexagon arch v81+. Defaults to false.
+
+LiteRtStatus LrtQualcommOptionsSetUseHtpExtendedUdma(
+    LrtQualcommOptions options, bool use_htp_extended_udma);
+
+LiteRtStatus LrtQualcommOptionsGetUseHtpExtendedUdma(
+    LrtQualcommOptions options, bool* use_htp_extended_udma);
+
 LiteRtStatus LrtQualcommOptionsSetNumHvxThreads(LrtQualcommOptions options,
                                                 uint32_t num_hvx_threads);
 

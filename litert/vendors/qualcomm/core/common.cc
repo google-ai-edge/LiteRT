@@ -664,6 +664,12 @@ bool Options::GetHtpContextInitAcceleration() const {
   return htp_context_init_acceleration_;
 }
 
+void Options::SetUseHtpExtendedUdma(bool enabled) {
+  use_htp_extended_udma_ = enabled;
+}
+
+bool Options::GetUseHtpExtendedUdma() const { return use_htp_extended_udma_; }
+
 std::uint32_t Options::GetNumHvxThreads() const { return num_hvx_threads_; }
 
 void Options::SetNumHvxThreads(std::uint32_t num_hvx_threads) {
@@ -843,6 +849,7 @@ std::string Options::Dump() const {
   field(2, "VtcmSize", vtcm_size_);
   field(2, "HtpDeviceId", htp_device_id_);
   field(2, "HtpContextInitAcceleration", htp_context_init_acceleration_);
+  field(2, "UseHtpExtendedUdma", use_htp_extended_udma_);
   field(2, "NumHvxThreads", num_hvx_threads_);
   field(2, "HtpFileReadMemoryBudgetMB", htp_file_read_memory_budget_mb_);
   field(2, "OptimizationLevel", optimization_level_);

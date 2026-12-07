@@ -567,6 +567,11 @@ ABSL_FLAG(
     "Use all HTP hardware threads to accelerate context-binary "
     "deserialization. This can contend with concurrent HTP graph execution.");
 
+ABSL_FLAG(bool, qualcomm_use_htp_extended_udma, false,
+          "Enable HTP extended UDMA (far-mapping) for weights and spill/fill "
+          "buffers. Helps when the DSP PD VA space is exhausted. Requires "
+          "Hexagon arch v81+. Defaults to false.");
+
 ABSL_FLAG(uint32_t, qualcomm_num_hvx_thread, 0,
           "The number of hvx threads for the target device. If this option is "
           "set to 0, the max number of hvx threads will be used.");
@@ -1081,6 +1086,10 @@ Expected<void> UpdateQualcommOptionsFromFlags(QualcommOptions& opts) {
   const auto htp_context_init_acceleration =
       absl::GetFlag(FLAGS_qualcomm_htp_context_init_acceleration);
   opts.SetHtpContextInitAcceleration(htp_context_init_acceleration);
+
+  const auto use_htp_extended_udma =
+      absl::GetFlag(FLAGS_qualcomm_use_htp_extended_udma);
+  opts.SetUseHtpExtendedUdma(use_htp_extended_udma);
 
   const auto num_hvx_threads = absl::GetFlag(FLAGS_qualcomm_num_hvx_thread);
   opts.SetNumHvxThreads(num_hvx_threads);
