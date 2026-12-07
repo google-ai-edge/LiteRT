@@ -5870,6 +5870,235 @@ TEST(TensorRtGraphBuilderTest, SwigluCompositeAppliesItsActivation) {
   }
 }
 
+// A FULLY_CONNECTED of one activation row [1, 1, columns] over blockwise INT4
+// weights [rows, columns] without zero points, added to `graph`. The weights
+// report `block_size` and their FP16 scales have the shape `scales_dims`;
+// `packed` and `scales` hold the bytes of the two constants.
+LiteRtOpT& AddBlockwiseInt4FullyConnected(
+    LiteRtSubgraphT& graph, int32_t rows, int32_t columns, int32_t block_size,
+    const std::vector<int32_t>& scales_dims, const std::vector<uint8_t>& packed,
+    const std::vector<uint16_t>& scales) {
+  const auto tensor = [&](const char* name, LiteRtElementType type,
+                          const std::vector<int32_t>& dims) -> LiteRtTensorT& {
+    auto& value = graph.EmplaceTensor();
+    value.SetName(name);
+    value.SetType(MakeRankedTensorType(type, dims));
+    return value;
+  };
+  auto& input = tensor("input", kLiteRtElementTypeFloat32, {1, 1, columns});
+  graph.Inputs().push_back(&input);
+  auto& weight_scales =
+      tensor("weights_scales", kLiteRtElementTypeFloat16, scales_dims);
+  SetWeightsFromUnownedBuffer(
+      weight_scales.Weights(),
+      litert::BufferRef<uint8_t>(
+          reinterpret_cast<const uint8_t*>(scales.data()),
+          scales.size() * sizeof(uint16_t)));
+  auto& weights = tensor("weights", kLiteRtElementTypeInt4, {rows, columns});
+  SetWeightsFromUnownedBuffer(
+      weights.Weights(),
+      litert::BufferRef<uint8_t>(packed.data(), packed.size()));
+  weights.SetQarams(
+      MakeBlockWiseQuantization(&weight_scales, nullptr, block_size));
+  auto& output = tensor("output", kLiteRtElementTypeFloat32, {1, 1, rows});
+  graph.Outputs().push_back(&output);
+  auto& fc = graph.EmplaceOp();
+  fc.SetOpCode(kLiteRtOpCodeTflFullyConnected);
+  tflite::FullyConnectedOptionsT fc_options;
+  fc_options.keep_num_dims = true;
+  tflite::BuiltinOptionsUnion options;
+  options.Set(std::move(fc_options));
+  litert::internal::SetTflOptions(fc, std::move(options));
+  litert::internal::AttachInput(&input, fc);
+  litert::internal::AttachInput(&weights, fc);
+  litert::internal::AttachOutput(&output, fc);
+  return fc;
+}
+
+TEST(TensorRtGraphBuilderTest, Int4BlockFromBlockSizeOrScalesShape) {
+  // Blockwise INT4 weights [rows, columns] in blocks of 32 input dims state
+  // them as block_size 32, or as an N-D block_shape of [1, 32] with block_size
+  // left 0. A host that predates block_shape support reports the second form
+  // as block_size 0; one that reads block_shape reports 32 for it, and 0 for
+  // blocks over more than the last dimension. With 0 the block is the one the
+  // scales imply, and only scales of exactly [rows, columns / 32] imply it.
+  // The tensors here carry the block_size the plugin is to see, so the test
+  // holds on either host, and it only asks for the support decision (no engine
+  // is built), which takes no GPU.
+  constexpr int32_t kRows = 4;
+  constexpr int32_t kColumns = 64;
+  const std::vector<uint8_t> packed(static_cast<size_t>(kRows) * kColumns / 2,
+                                    0x21);
+  // The shapes of the scales of [1, 32] blocks, of the same scales without
+  // their rows, and of [2, 16] blocks, which are as many.
+  const std::vector<int32_t> row_blocks = {kRows, kColumns / 32};
+  const std::vector<int32_t> flat = {kRows * (kColumns / 32)};
+  const std::vector<int32_t> two_axis_blocks = {kRows / 2, kColumns / 16};
+  struct Case {
+    const char* name;
+    int32_t block_size;
+    std::vector<int32_t> scales_dims;
+    bool zero_points;
+    bool supported;
+  };
+  const Case cases[] = {
+      // The host states the block: rows * columns / 32 scales, as before.
+      {"stated", 32, row_blocks, false, true},
+      {"stated, flat scales", 32, flat, false, true},
+      // The shape of the scales implies it.
+      {"inferred", 0, row_blocks, false, true},
+      {"inferred, blocks over two axes", 0, two_axis_blocks, false, false},
+      {"inferred, flat scales", 0, flat, false, false},
+      {"inferred, zero points", 0, row_blocks, true, false},
+      // Blocks of another size have no kernel.
+      {"blocks of 16", 16, {kRows, kColumns / 16}, false, false},
+  };
+  const auto* compiler_context = LrtGetCompilerContext();
+  setenv("LITERT_NVIDIA_TENSORRT_PREDEQUANTIZE_FC_WEIGHTS", "cuda_gemv", 1);
+  for (const Case& test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    size_t count = 1;
+    for (const int32_t dim : test_case.scales_dims) {
+      count *= dim;
+    }
+    const std::vector<uint16_t> scales(count, Fp16Bits(0.01f));
+    LiteRtModelT model;
+    auto& graph = model.EmplaceSubgraph();
+    auto& fc = AddBlockwiseInt4FullyConnected(
+        graph, kRows, kColumns, test_case.block_size, test_case.scales_dims,
+        packed, scales);
+    if (test_case.zero_points) {
+      auto& zero_points = graph.EmplaceTensor();
+      zero_points.SetName("weights_zero_points");
+      zero_points.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat16,
+                                               test_case.scales_dims));
+      SetWeightsFromUnownedBuffer(
+          zero_points.Weights(),
+          litert::BufferRef<uint8_t>(
+              reinterpret_cast<const uint8_t*>(scales.data()),
+              scales.size() * sizeof(uint16_t)));
+      auto& weights = fc.Input(1);
+      weights.SetQarams(
+          MakeBlockWiseQuantization(weights.Qparams().second.block_wise.scales,
+                                    &zero_points, test_case.block_size));
+    }
+    EXPECT_EQ(litert::nvidia::IsTensorRtOpSupported(
+                  litert::compiler::Op(compiler_context, &fc)),
+              test_case.supported);
+  }
+  setenv("LITERT_NVIDIA_TENSORRT_PREDEQUANTIZE_FC_WEIGHTS", "0", 1);
+}
+
+TEST(TensorRtGraphBuilderTest, Int4BlockFromScalesShapeLowersLikeBlockSize32) {
+  // The same weights and scales [rows, columns / 32] with block_size 32 and
+  // with block_size 0 (Int4BlockFromBlockSizeOrScalesShape): both run on the
+  // CUDA GEMV plugin, match the FP32 reference of blocks of 32 input dims, and
+  // compute the same values bit for bit.
+  constexpr int32_t kRows = 4;
+  constexpr int32_t kColumns = 64;
+  constexpr int32_t kBlock = 32;
+  uint32_t state = 2026u;
+  const auto next = [&state] {
+    state = state * 1664525u + 1013904223u;
+    return state >> 8;
+  };
+  std::vector<int8_t> values(static_cast<size_t>(kRows) * kColumns);
+  for (auto& value : values) {
+    value = static_cast<int8_t>(next() % 16) - 8;
+  }
+  const std::vector<uint8_t> packed = PackInt4(values);
+  // Every block has its own scale: reading another block's would show.
+  std::vector<uint16_t> scales(static_cast<size_t>(kRows) *
+                               (kColumns / kBlock));
+  for (size_t i = 0; i < scales.size(); ++i) {
+    scales[i] = Fp16Bits(0.01f * (1 + i));
+  }
+  // BF16-exact activations keep the reference error to output rounding.
+  std::vector<float> activations(kColumns);
+  for (auto& activation : activations) {
+    activation = 0.125f * (static_cast<int32_t>(next() % 33) - 16);
+  }
+  const auto* compiler_context = LrtGetCompilerContext();
+  const std::array<int32_t, 2> block_sizes = {kBlock, 0};
+  std::array<std::vector<float>, 2> results;
+  for (size_t c = 0; c < block_sizes.size(); ++c) {
+    SCOPED_TRACE(testing::Message() << "block_size=" << block_sizes[c]);
+    LiteRtModelT model;
+    auto& graph = model.EmplaceSubgraph();
+    auto& fc = AddBlockwiseInt4FullyConnected(
+        graph, kRows, kColumns, block_sizes[c], {kRows, kColumns / kBlock},
+        packed, scales);
+    setenv("LITERT_NVIDIA_TENSORRT_PREDEQUANTIZE_FC_WEIGHTS", "cuda_gemv", 1);
+    const bool supported = litert::nvidia::IsTensorRtOpSupported(
+        litert::compiler::Op(compiler_context, &fc));
+    auto built = litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(compiler_context, &graph));
+    setenv("LITERT_NVIDIA_TENSORRT_PREDEQUANTIZE_FC_WEIGHTS", "0", 1);
+    ASSERT_TRUE(supported);
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    ASSERT_EQ(built->input_names.size(), 1u);
+    ASSERT_EQ(built->output_names.size(), 1u);
+    litert::nvidia::TensorRtLogger logger;
+    std::unique_ptr<nvinfer1::IRuntime> runtime(
+        nvinfer1::createInferRuntime(logger));
+    ASSERT_NE(runtime, nullptr);
+    std::unique_ptr<nvinfer1::ICudaEngine> engine(
+        runtime->deserializeCudaEngine(built->engine.data(),
+                                       built->engine.size()));
+    ASSERT_NE(engine, nullptr);
+    std::unique_ptr<nvinfer1::IEngineInspector> inspector(
+        engine->createEngineInspector());
+    ASSERT_NE(inspector, nullptr);
+    const std::string layers = inspector->getEngineInformation(
+        nvinfer1::LayerInformationFormat::kONELINE);
+    EXPECT_NE(layers.find("cuda_subbyte_gemv_"), std::string::npos) << layers;
+
+    std::unique_ptr<nvinfer1::IExecutionContext> context(
+        engine->createExecutionContext());
+    ASSERT_NE(context, nullptr);
+    std::vector<float>& actual = results[c];
+    actual.resize(kRows);
+    void* device_input = nullptr;
+    void* device_output = nullptr;
+    ASSERT_EQ(cudaMalloc(&device_input, activations.size() * sizeof(float)),
+              cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&device_output, actual.size() * sizeof(float)),
+              cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(device_input, activations.data(),
+                   activations.size() * sizeof(float), cudaMemcpyHostToDevice),
+        cudaSuccess);
+    ASSERT_TRUE(
+        context->setTensorAddress(built->input_names[0].c_str(), device_input));
+    ASSERT_TRUE(context->setTensorAddress(built->output_names[0].c_str(),
+                                          device_output));
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+    ASSERT_TRUE(context->enqueueV3(stream));
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(actual.data(), device_output,
+                         actual.size() * sizeof(float), cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    for (int32_t n = 0; n < kRows; ++n) {
+      float expected = 0.0f;
+      for (int32_t i = 0; i < kColumns; ++i) {
+        expected += activations[i] * values[n * kColumns + i] *
+                    Fp16ToFloat(scales[n * (kColumns / kBlock) + i / kBlock]);
+      }
+      EXPECT_NEAR(actual[n], expected, 0.02f * std::fabs(expected) + 1e-3f)
+          << "n=" << n;
+    }
+    EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+    EXPECT_EQ(cudaFree(device_output), cudaSuccess);
+    EXPECT_EQ(cudaFree(device_input), cudaSuccess);
+  }
+  // One lowering, whoever supplied the block.
+  ASSERT_EQ(results[1].size(), results[0].size());
+  for (size_t n = 0; n < results[0].size(); ++n) {
+    EXPECT_EQ(results[1][n], results[0][n]) << "n=" << n;
+  }
+}
+
 // The MoE layer block below with the moe op's `activation`: the residual
 // stream after it into `stream` (the same in both layouts).
 void RunMoeLayerBlock(const char* activation, std::vector<float>* stream) {

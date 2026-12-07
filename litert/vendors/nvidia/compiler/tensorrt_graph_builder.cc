@@ -4107,6 +4107,18 @@ Expected<bool> HasSymmetricTensorRtQuantization(const Tensor& tensor,
 // values with one scale per block of 32 input dims in a constant FP16 or
 // FP32 tensor [rows, columns / 32] and no zero points. The CUDA GEMV and GEMM
 // read it; TensorRT's own fully connected lowering does not.
+//
+// A model may state the same blocks as an N-D block_shape ([1, 32]) and leave
+// block_size 0, and a host that predates block_shape support reports that 0
+// as it is. The block is then inferred from the scales, whose shape is
+// ceil(tensor_shape / block_shape): only exactly [rows, columns / 32] is a
+// block of 32 input dims in each row. The element count does not tell (a
+// [2, 16] block has as many scales, in [rows / 2, columns / 16]), and a host
+// that reads block_shape reports 0 for such multi-axis blocks. One case stays
+// open when the host reports 0: a block of 33 to 63 input dims that does not
+// divide the columns can have scales of the same shape when there are fewer
+// than 1056 columns, and is then taken for a block of 32. The lowering is the
+// same whether the host supplied the 32 or it was inferred.
 bool IsBlockwiseInt4Weights(const Tensor& tensor) {
   if (tensor.ElementType() != litert::ElementType::Int4 ||
       tensor.QTypeId() != kLiteRtQuantizationBlockWise ||
@@ -4114,7 +4126,8 @@ bool IsBlockwiseInt4Weights(const Tensor& tensor) {
     return false;
   }
   const auto q = tensor.BlockWiseQuantization();
-  if (q.block_size != 32 || q.scales == nullptr || q.zero_points != nullptr) {
+  if ((q.block_size != 32 && q.block_size != 0) || q.scales == nullptr ||
+      q.zero_points != nullptr) {
     return false;
   }
   const auto type = tensor.RankedTensorType();
@@ -4134,6 +4147,14 @@ bool IsBlockwiseInt4Weights(const Tensor& tensor) {
   const auto scales_type = scales.RankedTensorType();
   if (!scales_type) {
     return false;
+  }
+  if (q.block_size == 0) {
+    // An inferred block: each dimension of the scales has to agree.
+    const auto scales_dims = scales_type->Layout().Dimensions();
+    if (scales_dims.size() != 2 || scales_dims[0] != dims[0] ||
+        scales_dims[1] != dims[1] / 32) {
+      return false;
+    }
   }
   const auto count = NumElements(*scales_type);
   if (!count || *count != static_cast<size_t>(dims[0]) *
