@@ -26,6 +26,7 @@
 namespace {
 
 std::atomic<int> gemm_scale_rows_fast{-1};
+std::atomic<int> gemm_async_pipeline{-1};
 
 bool GemmScaleRowsFastEnabled() {
   const int forced = gemm_scale_rows_fast.load(std::memory_order_relaxed);
@@ -34,6 +35,18 @@ bool GemmScaleRowsFastEnabled() {
   }
   static const bool from_environment = [] {
     const char* value = std::getenv("LITERT_NVIDIA_GEMM_SCALE_ROWS_FAST");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+  }();
+  return from_environment;
+}
+
+bool GemmAsyncPipelineEnabled() {
+  const int forced = gemm_async_pipeline.load(std::memory_order_relaxed);
+  if (forced >= 0) {
+    return forced != 0;
+  }
+  static const bool from_environment = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_GEMM_ASYNC_PIPELINE");
     return value == nullptr || std::strcmp(value, "0") != 0;
   }();
   return from_environment;
@@ -69,6 +82,8 @@ constexpr size_t kTableBytes = 256 * sizeof(uint32_t);
 constexpr size_t kTileChunkBytes = static_cast<size_t>(kBlockCols) * kChunk / 2;
 constexpr size_t kSharedBytes = 2 * kActivationBytes + 2 * kWeightBytes +
                                 2 * kTileChunkBytes + kTableBytes;
+constexpr size_t kAsyncSharedBytes = 2 * kActivationBytes + 2 * kWeightBytes +
+                                     3 * kTileChunkBytes + kTableBytes;
 // A warp multiplies 64 activation rows by 32 weight rows.
 constexpr int kWarpRowGroups = 4;  // of 16 rows
 constexpr int kWarpColGroups = 4;  // of 8 weight rows
@@ -480,7 +495,8 @@ struct WeightAddressing {
 // GEMM's own kernel (Int4GroupedGemmKernel); a row without a source is a row
 // of zeros, where the rows of a tile past its expert's were multiplied as
 // they happened to be.
-template <bool kBlockwise, bool kGrouped, bool kGather = false>
+template <bool kBlockwise, bool kGrouped, bool kGather = false,
+          bool kAsyncPipeline = false>
 __global__ void __launch_bounds__(kThreads, 1)
     Int4GemmKernel(const __half* __restrict__ activation,
                    const WeightAddressing addressing,
@@ -491,7 +507,8 @@ __global__ void __launch_bounds__(kThreads, 1)
   unsigned char* activation_s = smem;
   unsigned char* weight_s = smem + 2 * kActivationBytes;
   unsigned char* packed_s = weight_s + 2 * kWeightBytes;
-  uint32_t* table_s = reinterpret_cast<uint32_t*>(packed_s + 2 * kTileChunkBytes);
+  uint32_t* table_s = reinterpret_cast<uint32_t*>(
+      packed_s + (kAsyncPipeline ? 3 : 2) * kTileChunkBytes);
 
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
@@ -618,8 +635,13 @@ __global__ void __launch_bounds__(kThreads, 1)
     }
   };
   auto copy_packed = [&](int chunk, int buffer) {
-    CopyAsync16(packed_thread + buffer * kTileChunkBytes,
-                weight_row + static_cast<size_t>(chunk) * (kChunk / 2));
+    void* dst = packed_thread + buffer * kTileChunkBytes;
+    const void* src = weight_row + static_cast<size_t>(chunk) * (kChunk / 2);
+    if constexpr (kAsyncPipeline) {
+      CopyAsync16Ahead(dst, src);
+    } else {
+      CopyAsync16(dst, src);
+    }
   };
   auto packed = [&](int buffer) {
     return *reinterpret_cast<const int4*>(packed_thread +
@@ -696,77 +718,133 @@ __global__ void __launch_bounds__(kThreads, 1)
     }
   };
 
-  // Chunks 0 and 1 of the packed weights and chunk 0 of the activations.
-  copy_activation(0, 0);
-  copy_packed(0, 0);
-  if (chunks > 1) {
-    copy_packed(1, 1);
-  }
-  CommitAsync();
-  WaitAsync();
-  __syncthreads();  // the table too
-  {
-    const int4 words = packed(0);
-    const __half2 scale = scale_of(0);
-    store(0, 0, convert(words.x, scale));
-    store(0, 1, convert(words.y, scale));
-    store(0, 2, convert(words.z, scale));
-    store(0, 3, convert(words.w, scale));
-  }
-  __syncthreads();
-
-  // Nothing in the loop waits for memory. The copies of a chunk start a
-  // chunk (activations) or two (packed weights) before the block needs
-  // them; the operands of a k-slice are in registers, and the weights of the
-  // next chunk converted, a k-slice before.
   Operands operands;
-  load_operands(0, 0, operands);
-  int4 words = chunks > 1 ? packed(1) : make_int4(0, 0, 0, 0);
+  int4 words = make_int4(0, 0, 0, 0);
+  __half2 next_scale = scale_of(0);
+  if constexpr (kAsyncPipeline) {
+    // Stage chunk 0 and prefetch packed chunks 1 and 2 into separate async
+    // groups so packed copies remain in flight across weight conversion and
+    // matrix multiplies without blocking activation readiness.
+    copy_activation(0, 0);
+    copy_packed(0, 0);
+    CommitAsync();
+    if (chunks > 1) {
+      copy_packed(1, 1);
+    }
+    CommitAsync();
+    WaitAsyncButOne();
+    __syncthreads();  // the table too
+    {
+      const int4 initial_words = packed(0);
+      store(0, 0, convert(initial_words.x, next_scale));
+      store(0, 1, convert(initial_words.y, next_scale));
+      store(0, 2, convert(initial_words.z, next_scale));
+      store(0, 3, convert(initial_words.w, next_scale));
+    }
+    if (chunks > 2) {
+      copy_packed(2, 2);
+    }
+    CommitAsync();
+    if (chunks > 1) {
+      next_scale = scale_of(1);
+    }
+    WaitAsyncButOne();
+    __syncthreads();
+    load_operands(0, 0, operands);
+    if (chunks > 1) {
+      words = packed(1);
+    }
+  } else {
+    // Chunks 0 and 1 of the packed weights and chunk 0 of the activations.
+    copy_activation(0, 0);
+    copy_packed(0, 0);
+    if (chunks > 1) {
+      copy_packed(1, 1);
+    }
+    CommitAsync();
+    WaitAsync();
+    __syncthreads();  // the table too
+    {
+      const int4 initial_words = packed(0);
+      store(0, 0, convert(initial_words.x, next_scale));
+      store(0, 1, convert(initial_words.y, next_scale));
+      store(0, 2, convert(initial_words.z, next_scale));
+      store(0, 3, convert(initial_words.w, next_scale));
+    }
+    __syncthreads();
+
+    // Nothing in the loop waits for memory. The copies of a chunk start a
+    // chunk (activations) or two (packed weights) before the block needs
+    // them; the operands of a k-slice are in registers, and the weights of the
+    // next chunk converted, a k-slice before.
+    load_operands(0, 0, operands);
+    if (chunks > 1) {
+      words = packed(1);
+    }
+  }
+  int slot_next = 2;
+  int slot_prefetch = 0;
   for (int chunk = 0; chunk < chunks; chunk += 2) {
 #pragma unroll
     for (int buffer = 0; buffer < 2; ++buffer) {
       const int current = chunk + buffer;
       const bool more = current + 1 < chunks;
-      if (more) {
-        copy_activation(current + 1, buffer ^ 1);
+      __half2 after_scale = next_scale;
+      if constexpr (kAsyncPipeline) {
+        if (more) {
+          copy_activation(current + 1, buffer ^ 1);
+        }
+        CommitAsync();
+        if (current + 3 < chunks) {
+          copy_packed(current + 3, slot_prefetch);
+        }
+        CommitAsync();
+        if (current + 2 < chunks) {
+          after_scale = scale_of(current + 2);
+        }
+      } else {
+        if (more) {
+          copy_activation(current + 1, buffer ^ 1);
+        }
+        if (current + 2 < chunks) {
+          copy_packed(current + 2, buffer);
+        }
+        CommitAsync();
+        if (more) {
+          next_scale = scale_of(current + 1);
+        }
       }
-      if (current + 2 < chunks) {
-        copy_packed(current + 2, buffer);
-      }
-      CommitAsync();
       const uint32_t next_words[4] = {
           static_cast<uint32_t>(words.x), static_cast<uint32_t>(words.y),
           static_cast<uint32_t>(words.z), static_cast<uint32_t>(words.w)};
-      const __half2 next_scale =
-          more ? scale_of(current + 1) : __half2half2(__float2half(0.0f));
       // With an odd number of chunks the last buffer holds no chunk.
       if (current < chunks) {
 #pragma unroll
-      for (int slice = 0; slice < kSlices; ++slice) {
-        Operands next;
-        if (slice + 1 < kSlices) {
-          load_operands(buffer, slice + 1, next);
-        }
-        const int4 converted = convert(next_words[slice], next_scale);
+        for (int slice = 0; slice < kSlices; ++slice) {
+          Operands next;
+          if (slice + 1 < kSlices) {
+            load_operands(buffer, slice + 1, next);
+          }
+          const int4 converted = convert(next_words[slice], next_scale);
 #pragma unroll
-        for (int pair = 0; pair < kWarpColGroups / 2; ++pair) {
+          for (int pair = 0; pair < kWarpColGroups / 2; ++pair) {
 #pragma unroll
-          for (int rg = 0; rg < kWarpRowGroups; ++rg) {
-            Mma(sums[rg][2 * pair][0], sums[rg][2 * pair][1],
-                operands.a[rg][0], operands.a[rg][1], operands.a[rg][2],
-                operands.a[rg][3], operands.b[pair][0], operands.b[pair][1]);
-            Mma(sums[rg][2 * pair + 1][0], sums[rg][2 * pair + 1][1],
-                operands.a[rg][0], operands.a[rg][1], operands.a[rg][2],
-                operands.a[rg][3], operands.b[pair][2], operands.b[pair][3]);
+            for (int rg = 0; rg < kWarpRowGroups; ++rg) {
+              Mma(sums[rg][2 * pair][0], sums[rg][2 * pair][1],
+                  operands.a[rg][0], operands.a[rg][1], operands.a[rg][2],
+                  operands.a[rg][3], operands.b[pair][0], operands.b[pair][1]);
+              Mma(sums[rg][2 * pair + 1][0], sums[rg][2 * pair + 1][1],
+                  operands.a[rg][0], operands.a[rg][1], operands.a[rg][2],
+                  operands.a[rg][3], operands.b[pair][2], operands.b[pair][3]);
+            }
+          }
+          if (more) {
+            store(buffer ^ 1, slice, converted);
+          }
+          if (slice + 1 < kSlices) {
+            operands = next;
           }
         }
-        if (more) {
-          store(buffer ^ 1, slice, converted);
-        }
-        if (slice + 1 < kSlices) {
-          operands = next;
-        }
-      }
       }
       if (buffer == 1) {
         // The fp16 sums cover two chunks: 128 products.
@@ -784,13 +862,31 @@ __global__ void __launch_bounds__(kThreads, 1)
           }
         }
       }
-      WaitAsync();
-      __syncthreads();
-      if (more) {
-        load_operands(buffer ^ 1, 0, operands);
-        words = packed(buffer);
+      if constexpr (kAsyncPipeline) {
+        WaitAsyncButOne();
+        __syncthreads();
+        if (more) {
+          load_operands(buffer ^ 1, 0, operands);
+          if (current + 2 < chunks) {
+            words = packed(slot_next);
+          }
+          next_scale = after_scale;
+        }
+        const int rotated = slot_prefetch == 2 ? 0 : slot_prefetch + 1;
+        slot_next = slot_prefetch;
+        slot_prefetch = rotated;
+      } else {
+        WaitAsync();
+        __syncthreads();
+        if (more) {
+          load_operands(buffer ^ 1, 0, operands);
+          words = packed(buffer);
+        }
       }
     }
+  }
+  if constexpr (kAsyncPipeline) {
+    WaitAsync();
   }
 
   // acc[rg][cg][{0, 1}] are row 16 rg + g, weight rows 8 cg + 2t + {0, 1} of
@@ -1447,6 +1543,88 @@ int ColumnTiles(const LiteRtNvidiaGemmShape& shape) {
   return (shape.output_size + BlockChannels(shape) - 1) / BlockChannels(shape);
 }
 
+template <bool kBlockwise, bool kGrouped, bool kGather, bool kAsync>
+cudaError_t LaunchDenseInt4GemmKernel(int device, dim3 grid,
+                                     const __half* scaled,
+                                     const WeightAddressing& addressing,
+                                     const float* row_scale, int input_size,
+                                     int output_size, int gate,
+                                     __nv_bfloat16* output,
+                                     cudaStream_t stream) {
+  constexpr size_t kSmem = kAsync ? kAsyncSharedBytes : kSharedBytes;
+  constexpr int kMaxDevices = 64;
+  static std::atomic<int> attribute_set[kMaxDevices]{};
+  const bool cacheable = device >= 0 && device < kMaxDevices;
+  if (!cacheable ||
+      attribute_set[device].load(std::memory_order_acquire) == 0) {
+    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+    const bool swapped =
+        cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess;
+    const cudaError_t status = cudaFuncSetAttribute(
+        Int4GemmKernel<kBlockwise, kGrouped, kGather, kAsync>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(kSmem));
+    if (swapped) {
+      static_cast<void>(cudaThreadExchangeStreamCaptureMode(&mode));
+    }
+    if (status != cudaSuccess) return status;
+    if (cacheable) {
+      attribute_set[device].store(1, std::memory_order_release);
+    }
+  }
+  Int4GemmKernel<kBlockwise, kGrouped, kGather, kAsync>
+      <<<grid, kThreads, kSmem, stream>>>(scaled, addressing, row_scale,
+                                          input_size, output_size, gate,
+                                          output);
+  return cudaGetLastError();
+}
+
+template <bool kGrouped, bool kGather = false>
+cudaError_t DispatchDenseInt4Gemm(bool blockwise, dim3 grid,
+                                  const __half* scaled,
+                                  const WeightAddressing& addressing,
+                                  const float* row_scale, int input_size,
+                                  int output_size, int gate,
+                                  __nv_bfloat16* output, cudaStream_t stream) {
+  int device = 0;
+  cudaError_t status = cudaGetDevice(&device);
+  if (status != cudaSuccess) return status;
+  bool use_async = GemmAsyncPipelineEnabled();
+  if (use_async) {
+    constexpr int kMaxDevices = 64;
+    static std::atomic<int> optin_ok[kMaxDevices]{};
+    const bool cacheable = device >= 0 && device < kMaxDevices;
+    int ok = cacheable ? optin_ok[device].load(std::memory_order_acquire) : 0;
+    if (ok == 0) {
+      int shared_memory = 0;
+      status = cudaDeviceGetAttribute(
+          &shared_memory, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+      if (status != cudaSuccess) return status;
+      ok = static_cast<size_t>(shared_memory) >= kAsyncSharedBytes ? 1 : -1;
+      if (cacheable) {
+        optin_ok[device].store(ok, std::memory_order_release);
+      }
+    }
+    use_async = ok > 0;
+  }
+  if (blockwise) {
+    return use_async
+               ? LaunchDenseInt4GemmKernel<true, kGrouped, kGather, true>(
+                     device, grid, scaled, addressing, row_scale, input_size,
+                     output_size, gate, output, stream)
+               : LaunchDenseInt4GemmKernel<true, kGrouped, kGather, false>(
+                     device, grid, scaled, addressing, row_scale, input_size,
+                     output_size, gate, output, stream);
+  }
+  return use_async
+             ? LaunchDenseInt4GemmKernel<false, kGrouped, kGather, true>(
+                   device, grid, scaled, addressing, row_scale, input_size,
+                   output_size, gate, output, stream)
+             : LaunchDenseInt4GemmKernel<false, kGrouped, kGather, false>(
+                   device, grid, scaled, addressing, row_scale, input_size,
+                   output_size, gate, output, stream);
+}
+
 }  // namespace
 
 extern "C" bool LiteRtNvidiaSubbyteGemmSupports(
@@ -1541,22 +1719,13 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GemmNormed(
     return cudaErrorInvalidValue;
   }
   const bool blockwise = shape->scale_block == 32;
-  static bool attribute_set[2] = {false, false};
-  if (!attribute_set[blockwise]) {
-    const cudaError_t status = cudaFuncSetAttribute(
-        blockwise ? Int4GemmKernel<true, false> : Int4GemmKernel<false, false>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize,
-        static_cast<int>(kSharedBytes));
-    if (status != cudaSuccess) return status;
-    attribute_set[blockwise] = true;
-  }
   float* row_scale = static_cast<float*>(workspace);
   __half* scaled = reinterpret_cast<__half*>(static_cast<char*>(workspace) +
                                              ScaleBytes(shape->rows));
   LaunchScaleRows(activation, nullptr, shape->rows, shape->input_size,
                   norm_scale, norm_eps, norm_multiplier, row_scale, scaled,
                   stream);
-  cudaError_t status = cudaGetLastError();
+  const cudaError_t status = cudaGetLastError();
   if (status != cudaSuccess) return status;
   // Dense row-major weights: the up projection's channels follow the gate's.
   const uint64_t channel_bytes = static_cast<uint64_t>(shape->input_size) / 2;
@@ -1574,16 +1743,10 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GemmNormed(
       0,
       nullptr};
   const dim3 grid(shape->rows / kBlockRows, ColumnTiles(*shape));
-  if (blockwise) {
-    Int4GemmKernel<true, false><<<grid, kThreads, kSharedBytes, stream>>>(
-        scaled, addressing, row_scale, shape->input_size, shape->output_size,
-        shape->gate, static_cast<__nv_bfloat16*>(output));
-  } else {
-    Int4GemmKernel<false, false><<<grid, kThreads, kSharedBytes, stream>>>(
-        scaled, addressing, row_scale, shape->input_size, shape->output_size,
-        shape->gate, static_cast<__nv_bfloat16*>(output));
-  }
-  return cudaGetLastError();
+  return DispatchDenseInt4Gemm<false>(
+      blockwise, grid, scaled, addressing, row_scale, shape->input_size,
+      shape->output_size, shape->gate, static_cast<__nv_bfloat16*>(output),
+      stream);
 }
 
 extern "C" cudaError_t LiteRtNvidiaLaunchGemmScaleRows(
@@ -1663,51 +1826,17 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GroupedGemm(
   if (weights->host_memory != 0) {
     // Whole tiles through the dense GEMM's kernel: the same products in the
     // same order, so the rows of the expert are bit-identical.
-    static bool attribute_set[2][2] = {{false, false}, {false, false}};
-    if (!attribute_set[blockwise][gather]) {
-      const cudaError_t status =
-          gather ? cudaFuncSetAttribute(
-                       blockwise ? Int4GemmKernel<true, true, true>
-                                 : Int4GemmKernel<false, true, true>,
-                       cudaFuncAttributeMaxDynamicSharedMemorySize,
-                       static_cast<int>(kSharedBytes))
-                 : cudaFuncSetAttribute(
-                       blockwise ? Int4GemmKernel<true, true>
-                                 : Int4GemmKernel<false, true>,
-                       cudaFuncAttributeMaxDynamicSharedMemorySize,
-                       static_cast<int>(kSharedBytes));
-      if (status != cudaSuccess) return status;
-      attribute_set[blockwise][gather] = true;
-    }
     const dim3 tiles(ColumnTiles(*shape), shape->rows / kBlockRows);
-    if (gather) {
-      if (blockwise) {
-        Int4GemmKernel<true, true, true>
-            <<<tiles, kThreads, kSharedBytes, stream>>>(
-                static_cast<const __half*>(scaled), addressing, row_scale,
-                shape->input_size, shape->output_size, shape->gate,
-                static_cast<__nv_bfloat16*>(output));
-      } else {
-        Int4GemmKernel<false, true, true>
-            <<<tiles, kThreads, kSharedBytes, stream>>>(
-                static_cast<const __half*>(scaled), addressing, row_scale,
-                shape->input_size, shape->output_size, shape->gate,
-                static_cast<__nv_bfloat16*>(output));
-      }
-      return cudaGetLastError();
-    }
-    if (blockwise) {
-      Int4GemmKernel<true, true><<<tiles, kThreads, kSharedBytes, stream>>>(
-          static_cast<const __half*>(scaled), addressing, row_scale,
-          shape->input_size, shape->output_size, shape->gate,
-          static_cast<__nv_bfloat16*>(output));
-    } else {
-      Int4GemmKernel<false, true><<<tiles, kThreads, kSharedBytes, stream>>>(
-          static_cast<const __half*>(scaled), addressing, row_scale,
-          shape->input_size, shape->output_size, shape->gate,
-          static_cast<__nv_bfloat16*>(output));
-    }
-    return cudaGetLastError();
+    return gather ? DispatchDenseInt4Gemm<true, true>(
+                        blockwise, tiles, static_cast<const __half*>(scaled),
+                        addressing, row_scale, shape->input_size,
+                        shape->output_size, shape->gate,
+                        static_cast<__nv_bfloat16*>(output), stream)
+                  : DispatchDenseInt4Gemm<true, false>(
+                        blockwise, tiles, static_cast<const __half*>(scaled),
+                        addressing, row_scale, shape->input_size,
+                        shape->output_size, shape->gate,
+                        static_cast<__nv_bfloat16*>(output), stream);
   }
   const dim3 grid(ColumnTiles(*shape), shape->rows / kGroupedRows);
   if (gather) {
@@ -1744,4 +1873,8 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GroupedGemm(
 
 extern "C" void LiteRtNvidiaSetGemmScaleRowsFast(int32_t enabled) {
   gemm_scale_rows_fast.store(enabled, std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaSetGemmAsyncPipeline(int32_t enabled) {
+  gemm_async_pipeline.store(enabled, std::memory_order_relaxed);
 }
