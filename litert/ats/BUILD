@@ -20,7 +20,7 @@ load("//litert/ats:ats.bzl", "litert_define_ats")
 # copybara:uncomment load("//litert/ats:models.bzl", "CLASSICAL_ALL_MODELS")
 load("//litert/build_common:litert_build_defs.bzl", "commandline_flag_copts", "if_oss", "litert_test")
 load("//litert/integration_test:litert_device.bzl", "litert_device_test")
-# copybara:uncomment load("//litert/integration_test/google:litert_device_guitar.bzl", "litert_aot_models_cns_glob", "litert_exynos_mh_guitar_test", "litert_intel_openvino_mh_guitar_test", "litert_macos_mh_guitar_test", "litert_mediatek_mh_guitar_test", "litert_models_aot_compile_guitar_test", "litert_npu_aot_guitar_test", "litert_perfgate_upload_guitar_test", "litert_pixel_9_mh_guitar_test", "litert_pixel_mh_guitar_test", "litert_qualcomm_mh_guitar_test", "litert_windows_mh_guitar_test")
+# copybara:uncomment load("//litert/integration_test/google:litert_device_guitar.bzl", "AI_EDGE_POSTSUBMIT_ATS_AOT_CNS_TMP_DIR", "litert_aot_models_cns_glob", "litert_exynos_mh_guitar_test", "litert_intel_openvino_mh_guitar_test", "litert_macos_mh_guitar_test", "litert_mediatek_mh_guitar_test", "litert_models_aot_compile_guitar_test", "litert_npu_aot_guitar_test", "litert_perfgate_upload_guitar_test", "litert_pixel_9_mh_guitar_test", "litert_pixel_mh_guitar_test", "litert_qualcomm_mh_guitar_test", "litert_windows_mh_guitar_test")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["@org_tensorflow//tensorflow:license"],
@@ -1554,6 +1554,48 @@ litert_define_ats(
 #     extra_flags = [
 #         "--apple_coreai_compute_unit=neural_engine",
 #     ],
+#     mode = "aot",
+#     platform = "macos",
+#     soc_models = APPLE_COREAI_SOC_MODELS,
+# )
+#
+# APPLE_COREAI_MODELS_DONT_REGISTER = [
+#     "snapml_StyleTransferNet",  # LiteRT shape inferer fails on TRANSPOSE_CONV (op 82)
+#     "torchvision_video_resnet2plus1d_18",  # Apple CoreAI compiler does not support CONV_3D
+#     "torchvision_video_resnet3d_18",  # Apple CoreAI compiler does not support CONV_3D
+#     "torchvision_video_resnetmc3_18",  # Apple CoreAI compiler does not support CONV_3D
+#     "torchvision_video_swin3d_tiny",  # Apple CoreAI compiler does not support CONV_3D / TRANSPOSE_CONV shape inference
+# ]
+#
+# litert_define_ats(
+#     name = "apple_coreai_models_compile_ats",
+#     aot_shard_count = 24,
+#     aot_tags = [
+#         "external",
+#         "guitar",
+#         "manual",
+#         "notap",
+#     ],
+#     backend = "apple_coreai",
+#     do_register = ["ExtraModel"],
+#     dont_register = APPLE_COREAI_MODELS_DONT_REGISTER,
+#     extra_models = CLASSICAL_ALL_MODELS,
+#     mode = "compile_only",
+#     platform = "macos",
+#     soc_models = APPLE_COREAI_SOC_MODELS,
+# )
+#
+# litert_define_ats(
+#     name = "apple_coreai_models_aot_ats",
+#     backend = "apple_coreai",
+#     do_register = ["ExtraModel"],
+#     dont_register = APPLE_COREAI_MODELS_DONT_REGISTER,
+#     extra_flags = [
+#         "--apple_coreai_compute_unit=neural_engine",
+#         "--iters_per_test=10",
+#         "--max_ms_per_test=20000",
+#     ],
+#     extra_models = CLASSICAL_ALL_MODELS,
 #     mode = "aot",
 #     platform = "macos",
 #     soc_models = APPLE_COREAI_SOC_MODELS,
@@ -4071,12 +4113,36 @@ cc_library(
 #     extract_deps = True,
 #     integration_test = guitar.IntegrationTest(
 #         tests = [
+#             litert_models_aot_compile_guitar_test(
+#                 name = "compile_models",
+#                 cns_base_dir = AI_EDGE_POSTSUBMIT_ATS_AOT_CNS_TMP_DIR,
+#                 soc_key = "apple_silicon",
+#                 targets = [":apple_coreai_models_apple_silicon_compile_ats"],
+#             ),
 #             litert_macos_mh_guitar_test(
 #                 name = "model_tests",
 #                 targets = MACOS_ATS_MODELS_GUITAR_TARGETS,
 #             ),
+#             litert_macos_mh_guitar_test(
+#                 name = "aot_model_tests",
+#                 envs = ["COMPILE_SPONGE_ID={compile_models.sponge_invocation_id}"],
+#                 extra_args = [
+#                     "--file_aot_models={}".format(
+#                         litert_aot_models_cns_glob(
+#                             "apple_silicon",
+#                             cns_base_dir = AI_EDGE_POSTSUBMIT_ATS_AOT_CNS_TMP_DIR,
+#                         ),
+#                     ),
+#                 ],
+#                 targets = [":apple_coreai_models_apple_silicon_aot_ats_remote"],
+#             ),
 #             litert_perfgate_upload_guitar_test(
 #                 device = "macos",
+#             ),
+#             litert_perfgate_upload_guitar_test(
+#                 name = "upload_aot_results",
+#                 device = "macos",
+#                 deps = ["aot_model_tests"],
 #             ),
 #         ],
 #     ),
@@ -4220,6 +4286,7 @@ cc_library(
 #     ":qualcomm_models_compile_ats",
 #     ":mediatek_models_compile_ats",
 #     ":intel_openvino_models_compile_ats",
+#     ":apple_coreai_models_compile_ats",
 # ]
 #
 # guitar_workflow_test(
