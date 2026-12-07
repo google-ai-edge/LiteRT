@@ -209,23 +209,60 @@ absl::Status CheckAllDimensions<::ml_drift::BHWC>(
   return CheckTensorShape(dimensions);
 }
 
+namespace {
+
+absl::Status PreCheckAffineQuantization(const TfLiteTensor& tensor) {
+  if (tensor.quantization.type != kTfLiteAffineQuantization) {
+    return absl::InvalidArgumentError(
+        "Tensor is missing affine quantization for float32 conversion.");
+  }
+  const auto* quant_params =
+      static_cast<const TfLiteAffineQuantization*>(tensor.quantization.params);
+  if (quant_params == nullptr || quant_params->scale == nullptr ||
+      quant_params->scale->size < 1) {
+    return absl::InvalidArgumentError(
+        "Tensor has invalid affine quantization parameters.");
+  }
+  if (quant_params->scale->size > 1) {
+    if (quant_params->zero_point == nullptr ||
+        quant_params->zero_point->size < 1 || tensor.dims == nullptr ||
+        quant_params->quantized_dimension < 0 ||
+        quant_params->quantized_dimension >= tensor.dims->size ||
+        tensor.dims->data[quant_params->quantized_dimension] !=
+            quant_params->scale->size ||
+        (quant_params->zero_point->size != 1 &&
+         quant_params->zero_point->size != quant_params->scale->size)) {
+      return absl::InvalidArgumentError(
+          "Tensor has invalid per-channel affine quantization parameters.");
+    }
+  }
+  return absl::OkStatus();
+}
+
+}  // namespace
+
+absl::Status PreCheckFloat32SourceTensor(const TfLiteTensor& tensor) {
+  switch (tensor.type) {
+    case kTfLiteFloat32:
+    case kTfLiteFloat16:
+      return absl::OkStatus();
+    case kTfLiteInt4:
+    case kTfLiteInt8:
+    case kTfLiteUInt8:
+    case kTfLiteInt32:
+      return PreCheckAffineQuantization(tensor);
+    default:
+      return absl::InvalidArgumentError(
+          "Unsupported data type for float32 tensor");
+  }
+}
+
 template <>
 absl::Status PreCheckCopyData(const TfLiteTensor& src, float* dst) {
   if (src.data.raw_const == nullptr) {
     return absl::InvalidArgumentError("src has no data.");
   }
-  switch (src.type) {
-    case kTfLiteFloat32:
-    case kTfLiteFloat16:
-    case kTfLiteInt4:
-    case kTfLiteInt8:
-    case kTfLiteUInt8:
-    case kTfLiteInt32:
-      return absl::OkStatus();
-    default:
-      return absl::InvalidArgumentError(
-          "Unsupported data type for float32 tensor");
-  }
+  return PreCheckFloat32SourceTensor(src);
 }
 
 absl::Status PreCheckAxisFromIndex(const TfLiteTensor& tflite_tensor,

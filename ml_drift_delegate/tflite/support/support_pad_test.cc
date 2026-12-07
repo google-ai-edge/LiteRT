@@ -11,6 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+#include <cstdint>
 #include <vector>
 
 #include "testing/base/public/gmock.h"
@@ -220,6 +221,41 @@ TEST(PadSupportTest, MalformedQuantizedConstInput) {
   context->tensors[input].quantization.type = kTfLiteAffineQuantization;
   context->tensors[input].quantization.params = nullptr;
   EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+}
+
+TEST(PadSupportTest, RejectsUnquantizedIntegerPadV2ConstantValue) {
+  int32_t i32_val = 7;
+  uint8_t u8_val = 7;
+  {
+    StubContextBuilder context_builder;
+    const int input = context_builder.AddTensor(kTfLiteInt32, {1, 2, 2, 1});
+    const int paddings = context_builder.AddConstTensor(kTfLiteInt32, {4, 2});
+    const int const_val =
+        context_builder.AddScalarConstTensor(kTfLiteInt32, &i32_val);
+    const int output = context_builder.AddTensor(kTfLiteInt32, {1, 4, 4, 1});
+    context_builder.SetOp(kTfLiteBuiltinPadv2, /*version=*/2,
+                          /*params=*/nullptr,
+                          /*inputs=*/{input, paddings, const_val},
+                          /*outputs=*/{output});
+    TfLiteContext* context = context_builder.Build();
+    ASSERT_NE(context, nullptr);
+    EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+  }
+  {
+    StubContextBuilder context_builder;
+    const int input = context_builder.AddTensor(kTfLiteUInt8, {1, 2, 2, 1});
+    const int paddings = context_builder.AddConstTensor(kTfLiteInt32, {4, 2});
+    const int const_val =
+        context_builder.AddScalarConstTensor(kTfLiteUInt8, &u8_val);
+    const int output = context_builder.AddTensor(kTfLiteUInt8, {1, 4, 4, 1});
+    context_builder.SetOp(kTfLiteBuiltinPadv2, /*version=*/2,
+                          /*params=*/nullptr,
+                          /*inputs=*/{input, paddings, const_val},
+                          /*outputs=*/{output});
+    TfLiteContext* context = context_builder.Build();
+    ASSERT_NE(context, nullptr);
+    EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+  }
 }
 
 }  // namespace

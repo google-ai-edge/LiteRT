@@ -4753,6 +4753,13 @@ class PadOperationParser : public TFLiteOperationParser {
 
     if (registration->builtin_code == kTfLiteBuiltinPadv2 &&
         tflite_node->inputs->size == 3) {
+      const TfLiteTensor* const_val = nullptr;
+      ABSL_RETURN_IF_ERROR(
+          PreGetInputTensor(context, tflite_node, 2, &const_val));
+      if (!tflite::IsConstantTensor(const_val)) {
+        return absl::UnimplementedError(
+            "PadV2 constant_values must be a constant tensor.");
+      }
       ::ml_drift::Tensor<::ml_drift::Scalar, ::ml_drift::DataType::kFloat32>
           dummy_const_tensor;
       ABSL_RETURN_IF_ERROR(

@@ -229,6 +229,11 @@ absl::Status PreCheckCopyData(const TfLiteTensor& src, T* dst) {
   }
 }
 
+// Validates that `tensor` has a dtype (and well-formed affine quantization
+// parameters for integer types) supported by CopyFloat32Data() /
+// DequantizeConstantTensor().
+absl::Status PreCheckFloat32SourceTensor(const TfLiteTensor& tensor);
+
 // Checkings extracted from CreateVectorCopyData
 template <>
 absl::Status PreCheckCopyData(const TfLiteTensor& src, float* dst);

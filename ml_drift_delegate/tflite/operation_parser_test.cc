@@ -302,6 +302,72 @@ TEST(OperationParserTest, PreCheckCopyDataFloatSrc) {
   }
 }
 
+TEST(OperationParserTest, PreCheckCopyDataFloatRequiresAffineQuantization) {
+  float dst = 0.0f;
+
+  int32_t i32_val = 7;
+  SimpleConstTensor i32_src(kTfLiteInt32, {1}, absl::MakeSpan(&i32_val, 1));
+  EXPECT_THAT(PreCheckCopyData(i32_src, &dst), Not(IsOk()));
+
+  uint8_t u8_val = 7;
+  SimpleConstTensor u8_src(kTfLiteUInt8, {1}, absl::MakeSpan(&u8_val, 1));
+  EXPECT_THAT(PreCheckCopyData(u8_src, &dst), Not(IsOk()));
+
+  int8_t i8_val = -7;
+  SimpleConstTensor i8_src(kTfLiteInt8, {1}, absl::MakeSpan(&i8_val, 1));
+  EXPECT_THAT(PreCheckCopyData(i8_src, &dst), Not(IsOk()));
+
+  // Affine quantization with null params or missing scale is rejected.
+  u8_src.quantization.type = kTfLiteAffineQuantization;
+  u8_src.quantization.params = nullptr;
+  EXPECT_THAT(PreCheckCopyData(u8_src, &dst), Not(IsOk()));
+
+  TfLiteAffineQuantization quant_params{};
+  u8_src.quantization.params = &quant_params;
+  EXPECT_THAT(PreCheckCopyData(u8_src, &dst), Not(IsOk()));
+
+  // Per-tensor affine quantization does not read quant_params->zero_point in
+  // DequantizeConstantTensor(), so symmetric tensors omitting it are valid.
+  quant_params.scale = TfLiteFloatArrayCreate(1);
+  quant_params.scale->data[0] = 0.25f;
+  EXPECT_OK(PreCheckCopyData(u8_src, &dst));
+
+  quant_params.zero_point = TfLiteIntArrayCreate(1);
+  quant_params.zero_point->data[0] = 0;
+  EXPECT_OK(PreCheckCopyData(u8_src, &dst));
+
+  i32_src.quantization = {kTfLiteAffineQuantization, &quant_params};
+  EXPECT_OK(PreCheckCopyData(i32_src, &dst));
+
+  // Per-channel quantization requires non-empty zero_point, valid
+  // quantized_dimension, and matching dim size.
+  int8_t pc_data[2] = {1, 2};
+  SimpleConstTensor pc_src(kTfLiteInt8, {1, 2}, absl::MakeSpan(pc_data, 2));
+  TfLiteFloatArrayFree(quant_params.scale);
+  quant_params.scale = TfLiteFloatArrayCreate(2);
+  quant_params.scale->data[0] = 0.5f;
+  quant_params.scale->data[1] = 0.25f;
+  quant_params.quantized_dimension = 1;  // dims[1] == 2
+  pc_src.quantization = {kTfLiteAffineQuantization, &quant_params};
+
+  TfLiteIntArray* saved_zp = quant_params.zero_point;
+  quant_params.zero_point = nullptr;
+  EXPECT_THAT(PreCheckCopyData(pc_src, &dst), Not(IsOk()));
+  quant_params.zero_point = saved_zp;
+
+  quant_params.quantized_dimension = 0;  // dims[0] == 1 != 2
+  EXPECT_THAT(PreCheckCopyData(pc_src, &dst), Not(IsOk()));
+
+  quant_params.quantized_dimension = 1;  // dims[1] == 2
+  EXPECT_OK(PreCheckCopyData(pc_src, &dst));
+
+  TfLiteFloatArrayFree(quant_params.scale);
+  TfLiteIntArrayFree(quant_params.zero_point);
+  u8_src.quantization = {kTfLiteNoQuantization, nullptr};
+  i32_src.quantization = {kTfLiteNoQuantization, nullptr};
+  pc_src.quantization = {kTfLiteNoQuantization, nullptr};
+}
+
 TEST(OperationParserTest, PreCheckTensorToTensorWrongShape) {
   float data = 0.0f;
   SimpleConstTensor src(kTfLiteFloat32, {1}, absl::MakeSpan(&data, 1));
