@@ -67,6 +67,8 @@ class TensorUtilsTest(parameterized.TestCase):
           zero_point=np.array([-1], dtype=np.int8),
           tensor_data=np.array(6.66),
           quantized_dimension=None,
+          expected_scale_shape=(),
+          expected_zp_shape=(),
       ),
       dict(
           testcase_name="1d_tensor_scalar_params",
@@ -74,6 +76,8 @@ class TensorUtilsTest(parameterized.TestCase):
           zero_point=np.array(-1, dtype=np.int8),
           tensor_data=np.array([6.66, 8.88]),
           quantized_dimension=None,
+          expected_scale_shape=(1,),
+          expected_zp_shape=(1,),
       ),
       dict(
           testcase_name="2d_tensor_1d_params",
@@ -81,14 +85,88 @@ class TensorUtilsTest(parameterized.TestCase):
           zero_point=np.array([-1, 2], dtype=np.int8),
           tensor_data=np.array([[1, 2], [4, 5]]),
           quantized_dimension=0,
+          expected_scale_shape=(2, 1),
+          expected_zp_shape=(2, 1),
+      ),
+      dict(
+          testcase_name="3d_tensor_1d_per_tensor_params",
+          scale=np.array([0.1]),
+          zero_point=np.array([-1], dtype=np.int8),
+          tensor_data=np.ones((2, 3, 4)),
+          quantized_dimension=None,
+          expected_scale_shape=(1, 1, 1),
+          expected_zp_shape=(1, 1, 1),
+      ),
+      dict(
+          testcase_name="2d_tensor_3d_per_tensor_params",
+          scale=np.array([[[0.1]]]),
+          zero_point=np.array([[[-1]]], dtype=np.int8),
+          tensor_data=np.ones((2, 3)),
+          quantized_dimension=None,
+          expected_scale_shape=(1, 1),
+          expected_zp_shape=(1, 1),
+      ),
+      dict(
+          testcase_name="3d_tensor_non_zero_quantized_dimension",
+          scale=np.array([0.1, 0.2, 0.3]),
+          zero_point=np.array([-1, 0, 1], dtype=np.int8),
+          tensor_data=np.ones((2, 3, 4)),
+          quantized_dimension=1,
+          expected_scale_shape=(1, 3, 1),
+          expected_zp_shape=(1, 3, 1),
+      ),
+      dict(
+          testcase_name="1d_tensor_per_channel_scale_scalar_zp",
+          scale=np.array([0.1, 0.2]),
+          zero_point=np.array(0, dtype=np.int8),
+          tensor_data=np.array([1.0, 2.0]),
+          quantized_dimension=0,
+          expected_scale_shape=(2,),
+          expected_zp_shape=(1,),
+      ),
+      dict(
+          testcase_name="2d_tensor_per_channel_scale_scalar_zp",
+          scale=np.array([0.1, 0.2]),
+          zero_point=np.array(0, dtype=np.int8),
+          tensor_data=np.ones((2, 3)),
+          quantized_dimension=0,
+          expected_scale_shape=(2, 1),
+          expected_zp_shape=(1, 1),
+      ),
+      dict(
+          testcase_name="2d_tensor_expanded_scale_size_one_zp",
+          scale=np.array([[0.1], [0.2]]),
+          zero_point=np.array([0], dtype=np.int8),
+          tensor_data=np.ones((2, 3)),
+          quantized_dimension=0,
+          expected_scale_shape=(2, 1),
+          expected_zp_shape=(1, 1),
+      ),
+      dict(
+          testcase_name="3d_tensor_multiaxis_quantized_dimensions",
+          scale=np.ones((2, 4)),
+          zero_point=np.zeros((2, 4), dtype=np.int32),
+          tensor_data=np.ones((2, 3, 4)),
+          quantized_dimension=None,
+          quantized_dimensions=(0, 2),
+          expected_scale_shape=(2, 1, 4),
+          expected_zp_shape=(2, 1, 4),
       ),
   )
   def test_fix_quantization_params_rank_succeed(
-      self, scale, zero_point, tensor_data, quantized_dimension
+      self,
+      scale,
+      zero_point,
+      tensor_data,
+      quantized_dimension,
+      expected_scale_shape,
+      expected_zp_shape,
+      quantized_dimensions=None,
   ):
     quant_params = qtyping.UniformQuantParams(
         num_bits=8,
         quantized_dimension=quantized_dimension,
+        quantized_dimensions=quantized_dimensions,
         scale=scale,
         zero_point=zero_point,
         symmetric=False,
@@ -98,6 +176,32 @@ class TensorUtilsTest(parameterized.TestCase):
     )
     self.assertEqual(fixed_quant_params.scale.ndim, tensor_data.ndim)
     self.assertEqual(fixed_quant_params.zero_point.ndim, tensor_data.ndim)
+    self.assertEqual(fixed_quant_params.scale.shape, expected_scale_shape)
+    self.assertEqual(fixed_quant_params.zero_point.shape, expected_zp_shape)
+
+  def test_fix_quantization_params_rank_preserves_metadata_fields(self):
+    hadamard = qtyping.UniformQuantParams.HadamardRotationParams(
+        random_binary_vector=np.array([1, -1, 1, -1], dtype=np.int32),
+        hadamard_size=4,
+    )
+    custom_param = {"mode": "test", "values": np.array([1.0, 2.0])}
+    quant_params = qtyping.UniformQuantParams(
+        num_bits=4,
+        quantized_dimension=None,
+        quantized_dimensions=(0, 1),
+        scale=np.ones((2, 3), dtype=np.float32),
+        zero_point=np.zeros((2, 3), dtype=np.int32),
+        hadamard=hadamard,
+        custom_algorithm_param=custom_param,
+    )
+    fixed = uniform_quantize_tensor.fix_quantization_params_rank(
+        np.ones((2, 3, 4), dtype=np.float32), quant_params
+    )
+    self.assertEqual(fixed.scale.shape, (2, 3, 1))
+    self.assertEqual(fixed.zero_point.shape, (2, 3, 1))
+    self.assertEqual(fixed.quantized_dimensions, (0, 1))
+    self.assertEqual(fixed.hadamard, hadamard)
+    self.assertEqual(fixed.custom_algorithm_param, custom_param)
 
   def test_fix_quantization_params_rank_scalar_tensor_1d_params_raise(self):
     quant_params = qtyping.UniformQuantParams(
@@ -115,6 +219,75 @@ class TensorUtilsTest(parameterized.TestCase):
     ):
       uniform_quantize_tensor.fix_quantization_params_rank(
           np.array(6.66), quant_params
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="empty_tensor",
+          tensor_data=np.array([], dtype=np.float32),
+          scale=np.array([0.1]),
+          zero_point=np.array([0]),
+          quantized_dimension=None,
+          expected_error="must be non-empty",
+      ),
+      dict(
+          testcase_name="empty_scale",
+          tensor_data=np.array([1.0, 2.0], dtype=np.float32),
+          scale=np.array([], dtype=np.float32),
+          zero_point=np.array([0]),
+          quantized_dimension=None,
+          expected_error="must be non-empty",
+      ),
+      dict(
+          testcase_name="multi_element_per_tensor_1d",
+          tensor_data=np.array([1.0, 2.0], dtype=np.float32),
+          scale=np.array([0.1, 0.2]),
+          zero_point=np.array([0, 0]),
+          quantized_dimension=None,
+          expected_error="single element for per-tensor quantization",
+      ),
+      dict(
+          testcase_name="multi_element_per_tensor_2d",
+          tensor_data=np.ones((2, 3), dtype=np.float32),
+          scale=np.array([0.1, 0.2]),
+          zero_point=np.array([0, 0]),
+          quantized_dimension=None,
+          expected_error="single element for per-tensor quantization",
+      ),
+      dict(
+          testcase_name="negative_quantized_dimension",
+          tensor_data=np.ones((2, 3), dtype=np.float32),
+          scale=np.array([0.1, 0.2]),
+          zero_point=np.array([0, 0]),
+          quantized_dimension=-1,
+          expected_error="out of bounds",
+      ),
+      dict(
+          testcase_name="too_large_quantized_dimension",
+          tensor_data=np.ones((2, 3), dtype=np.float32),
+          scale=np.array([0.1, 0.2]),
+          zero_point=np.array([0, 0]),
+          quantized_dimension=2,
+          expected_error="out of bounds",
+      ),
+  )
+  def test_fix_quantization_params_rank_invalid_input_raises(
+      self,
+      tensor_data,
+      scale,
+      zero_point,
+      quantized_dimension,
+      expected_error,
+  ):
+    quant_params = qtyping.UniformQuantParams(
+        num_bits=8,
+        quantized_dimension=quantized_dimension,
+        scale=scale,
+        zero_point=zero_point,
+    )
+    with self.assertRaisesRegex(ValueError, expected_error):
+      uniform_quantize_tensor.fix_quantization_params_rank(
+          tensor_data, quant_params
       )
 
   @parameterized.parameters(
@@ -625,6 +798,153 @@ class TensorUtilsTest(parameterized.TestCase):
 
     with self.subTest(name="CheckScaleValue"):
       self.assertEqual(scale[0], expected_scale)
+
+  def test_uniform_quantize_unsorted_compact_multiaxis_is_idempotent(self):
+    tensor_data = np.full((2, 3, 2), 4.0, dtype=np.float32)
+    scales = np.array([[1.0, 2.0], [0.5, 4.0], [2.0, 1.0]], dtype=np.float32)
+    zps = np.zeros_like(scales, dtype=np.int32)
+    quant_params = qtyping.UniformQuantParams(
+        scale=scales,
+        zero_point=zps,
+        num_bits=4,
+        quantized_dimension=None,
+        quantized_dimensions=(1, 0),
+    )
+    fixed_once = uniform_quantize_tensor.fix_quantization_params_rank(
+        tensor_data, quant_params
+    )
+    fixed_twice = uniform_quantize_tensor.fix_quantization_params_rank(
+        tensor_data, fixed_once
+    )
+    self.assertEqual(fixed_once.quantized_dimensions, (0, 1))
+    self.assertEqual(fixed_twice.quantized_dimensions, (0, 1))
+    expected_scales = np.array(
+        [[[1.0], [0.5], [2.0]], [[2.0], [4.0], [1.0]]], dtype=np.float32
+    )
+    np.testing.assert_array_equal(fixed_once.scale, expected_scales)
+    np.testing.assert_array_equal(fixed_twice.scale, expected_scales)
+    # 4.0 / scale clipped to symmetric int4 [-7, 7] (4.0 / 0.5 -> 7).
+    expected_quantized = np.array(
+        [[[4, 4], [7, 7], [2, 2]], [[2, 2], [1, 1], [4, 4]]], dtype=np.int8
+    )
+    np.testing.assert_array_equal(
+        uniform_quantize_tensor.uniform_quantize(tensor_data, quant_params),
+        expected_quantized,
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="3d_full_rank_subset_axes",
+          shape=(2, 3, 2),
+          quantized_dimensions=(1, 0),
+          scales=np.array(
+              [[[1.0], [0.5], [2.0]], [[2.0], [4.0], [1.0]]],
+              dtype=np.float32,
+          ),
+          expected=np.array(
+              [[[4, 4], [7, 7], [2, 2]], [[2, 2], [1, 1], [4, 4]]],
+              dtype=np.int8,
+          ),
+      ),
+      dict(
+          testcase_name="2d_full_rank_nonsquare_all_axes",
+          shape=(2, 3),
+          quantized_dimensions=(1, 0),
+          scales=np.array(
+              [[1.0, 0.5, 2.0], [2.0, 4.0, 1.0]], dtype=np.float32
+          ),
+          expected=np.array([[4, 7, 2], [2, 1, 4]], dtype=np.int8),
+      ),
+      dict(
+          testcase_name="2d_full_rank_square_all_axes",
+          shape=(2, 2),
+          quantized_dimensions=(1, 0),
+          scales=np.array([[1.0, 0.5], [2.0, 4.0]], dtype=np.float32),
+          expected=np.array([[4, 7], [2, 1]], dtype=np.int8),
+      ),
+  )
+  def test_uniform_quantize_full_rank_unsorted_multiaxis_preserves_layout(
+      self, shape, quantized_dimensions, scales, expected
+  ):
+    tensor_data = np.full(shape, 4.0, dtype=np.float32)
+    quant_params = qtyping.UniformQuantParams(
+        scale=scales,
+        zero_point=np.zeros_like(scales, dtype=np.int32),
+        num_bits=4,
+        quantized_dimension=None,
+        quantized_dimensions=quantized_dimensions,
+    )
+    fixed = uniform_quantize_tensor.fix_quantization_params_rank(
+        tensor_data, quant_params
+    )
+    np.testing.assert_array_equal(fixed.scale, scales)
+    np.testing.assert_array_equal(
+        uniform_quantize_tensor.uniform_quantize(tensor_data, quant_params),
+        expected,
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="both_dim_args_set",
+          tensor=np.ones((2, 3), dtype=np.float32),
+          quantized_dimension=0,
+          quantized_dimensions=(0, 1),
+          scale=np.ones((2, 3), dtype=np.float32),
+          regex="Cannot specify both",
+      ),
+      dict(
+          testcase_name="empty_quantized_dimensions",
+          tensor=np.ones((2, 3), dtype=np.float32),
+          quantized_dimension=None,
+          quantized_dimensions=(),
+          scale=np.ones((1,), dtype=np.float32),
+          regex="must be non-empty",
+      ),
+      dict(
+          testcase_name="duplicate_quantized_dimensions",
+          tensor=np.ones((2, 3), dtype=np.float32),
+          quantized_dimension=None,
+          quantized_dimensions=(0, 0),
+          scale=np.ones((2, 2), dtype=np.float32),
+          regex="duplicate",
+      ),
+      dict(
+          testcase_name="oob_quantized_dimensions",
+          tensor=np.ones((2, 3), dtype=np.float32),
+          quantized_dimension=None,
+          quantized_dimensions=(0, 5),
+          scale=np.ones((2, 3), dtype=np.float32),
+          regex="out of bounds",
+      ),
+      dict(
+          testcase_name="scalar_tensor_with_nonzero_quantized_dimension",
+          tensor=np.array(2.0, dtype=np.float32),
+          quantized_dimension=1,
+          quantized_dimensions=None,
+          scale=np.array([1.0], dtype=np.float32),
+          regex="Scalar tensor cannot specify",
+      ),
+      dict(
+          testcase_name="multiaxis_scale_rank_exceeds_tensor_rank",
+          tensor=np.ones((2, 3), dtype=np.float32),
+          quantized_dimension=None,
+          quantized_dimensions=(0, 1),
+          scale=np.ones((1, 2, 3), dtype=np.float32),
+          regex="Ranks of scales",
+      ),
+  )
+  def test_uniform_quantize_multiaxis_validation_errors(
+      self, tensor, quantized_dimension, quantized_dimensions, scale, regex
+  ):
+    quant_params = qtyping.UniformQuantParams(
+        scale=scale,
+        zero_point=np.zeros_like(scale, dtype=np.int32),
+        num_bits=8,
+        quantized_dimension=quantized_dimension,
+        quantized_dimensions=quantized_dimensions,
+    )
+    with self.assertRaisesRegex(ValueError, regex):
+      uniform_quantize_tensor.uniform_quantize(tensor, quant_params)
 
 
 if __name__ == "__main__":

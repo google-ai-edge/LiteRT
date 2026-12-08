@@ -419,6 +419,8 @@ def update_fully_connected_consumers(
   """
   updated = False
   for consumer in transformation.consumers:
+    if consumer < 0:
+      continue
     if (
         get_schema_op_id(transformation, consumer)
         == qtyping.BuiltinOperator.FULLY_CONNECTED
@@ -426,3 +428,22 @@ def update_fully_connected_consumers(
       transformation.subgraph.operators[consumer].inputs[0] = new_tensor_id
       updated = True
   return updated
+
+
+def get_insertion_op_id(transformation_input: TransformationInput) -> int:
+  """Returns the subgraph operator insertion index for a new op.
+
+  Returns `max(producer + 1, min(non-negative consumers))`, placing the new op
+  before its first real consumer when one exists and immediately after its
+  producer otherwise, ignoring the `-1` sentinel for subgraph outputs.
+
+  Args:
+    transformation_input: The transformation input describing producer and
+      consumers.
+
+  Returns:
+    Index in `subgraph.operators` at which to insert the new op(s).
+  """
+  op_consumers = [c for c in transformation_input.consumers if c >= 0]
+  first_consumer_id = min(op_consumers, default=-1)
+  return max(transformation_input.producer + 1, first_consumer_id)

@@ -49,6 +49,32 @@ typedef enum LiteRtCompilerOptionsPartitionStrategy {
   kLiteRtCompilerOptionsPartitionStrategyAcyclic = 2,
 } LiteRtCompilerOptionsPartitionStrategy;
 
+// Form of split-cache attention the LiteRT compiler hands to the vendor
+// compiler plugin. Applies to canonical split-cache attention
+// (`k_ts_idx=2, v_ts_idx=3`, e.g. the `odml.split_cache_attention` composite).
+// The rewrite runs in the compiler plugin transformation phase for every
+// vendor, before partitioning.
+//
+// Standard (default):
+//   Leave attention as exported (`BatchMatmul` with `adj_y = true` on the KV
+//   cache and slices).
+//
+// Transposed:
+//   Rewrite every matched attention block to the equivalent transposed form
+//   (`(A B^T)^T = B A^T`, `adj_x = false, adj_y = false`), which consumes the
+//   KV cache without transposing it. Useful for backends that lower
+//   `adj_y = true` to a physical transpose of the right-hand operand.
+//
+// Adaptive:
+//   Use the transposed form only for decode (`T == 1`) when the cache length
+//   is at most 2048 or there is a single KV head; keep standard attention for
+//   prefill and long-context multi-KV-head decode.
+typedef enum LiteRtCompilerOptionsSplitCacheAttention {
+  kLiteRtCompilerOptionsSplitCacheAttentionStandard = 0,
+  kLiteRtCompilerOptionsSplitCacheAttentionTransposed = 1,
+  kLiteRtCompilerOptionsSplitCacheAttentionAdaptive = 2,
+} LiteRtCompilerOptionsSplitCacheAttention;
+
 // Creates a compiler options object.
 // The caller is responsible for freeing the returned options using
 // `LrtDestroyCompilerOptions`.
@@ -110,6 +136,17 @@ LiteRtStatus LrtSetCompilerOptionsRejectPartialCompilation(
 // Returns kLiteRtStatusErrorNotFound if not set.
 LiteRtStatus LrtGetCompilerOptionsRejectPartialCompilation(
     const LrtCompilerOptions* options, bool* reject_partial_compilation);
+
+// Sets the form of split-cache attention handed to the vendor compiler plugin.
+LiteRtStatus LrtSetCompilerOptionsSplitCacheAttention(
+    LrtCompilerOptions* options,
+    LiteRtCompilerOptionsSplitCacheAttention split_cache_attention);
+
+// Gets the split-cache attention form from compiler options.
+// Returns kLiteRtStatusErrorNotFound if not set.
+LiteRtStatus LrtGetCompilerOptionsSplitCacheAttention(
+    const LrtCompilerOptions* options,
+    LiteRtCompilerOptionsSplitCacheAttention* split_cache_attention);
 
 // Appends a positional input shape override for `signature_key`'s subgraph.
 // Pass NULL or "" for `signature_key` to target the default (first) signature
