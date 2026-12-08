@@ -22,6 +22,7 @@
 #include "ml_drift_delegate/delegate/composite/fused_sdpa_cache_update_parser.h"
 #include "ml_drift_delegate/delegate/composite/gated_delta_update_parser.h"
 #include "ml_drift_delegate/delegate/composite/glu_parser.h"
+#include "ml_drift_delegate/delegate/composite/l2_clip_parser.h"
 #include "ml_drift_delegate/delegate/composite/moe_experts_parser.h"
 #include "ml_drift_delegate/delegate/composite/qkv_norm_rope_parser.h"
 #include "ml_drift_delegate/delegate/composite/qsa_indexer_update_parser.h"
@@ -69,6 +70,9 @@ std::unique_ptr<TFLiteOperationParser> CustomOperationParserFactory::Create(
   if (op_name == kShortConvStepType) {
     return std::make_unique<ShortConvStepOperationParser>();
   }
+  if (op_name == kL2ClipType) {
+    return std::make_unique<L2ClipOperationParser>();
+  }
   if (op_name == "gated_delta_update") {
     return std::make_unique<GatedDeltaUpdateOperationParser>();
   }
@@ -99,6 +103,7 @@ bool CustomOperationParserFactory::SupportsIntegerTypes(
              op_name == "gated_delta_update" ||
              op_name == kGatedDeltaBlockCompositeName ||
              op_name == kQkvNormRopeType || op_name == kShortConvStepType ||
+             op_name == kL2ClipType ||
              op_name == kFusedSdpaCacheUpdateCompositeName ||
              op_name == kQsaIndexerUpdateCompositeName ||
              op_name == kSparseSdpaTransposedCompositeName ||

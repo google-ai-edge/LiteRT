@@ -44,6 +44,7 @@
 #include "ml_drift_delegate/delegate/composite/block_ffw_parser.h"
 #include "ml_drift_delegate/delegate/composite/qsa_indexer_update_parser.h"
 #include "ml_drift_delegate/delegate/composite/sdpa_transposed_parser.h"
+#include "ml_drift_delegate/delegate/composite/short_conv_step_parser.h"
 #include "ml_drift_delegate/delegate/composite/sparse_sdpa_transposed_parser.h"
 
 namespace litert::ml_drift::ir {
@@ -716,6 +717,76 @@ TEST_F(LiteRtOpSelectorIrTest, BlockFfwEdgeFcSubgraphFusesSingleTokenDecode) {
   EXPECT_EQ(trail_res.first, 9);
   ASSERT_EQ(trail_res.second.size(), 1);
   EXPECT_EQ(trail_res.second[0], "block_ffw_edge_fc");
+}
+
+TEST_F(LiteRtOpSelectorIrTest, ShortConvStepDynamicWeightsFromIrOp) {
+  constexpr int kSeq = 4;
+  constexpr int kHidden = 32;
+  constexpr int kHeads = 4;
+  constexpr int kTaps = 4;
+
+  auto run_short_conv = [&](bool is_gated, BHWC dyn_shape,
+                            bool with_num_valid) -> absl::Status {
+    const IrTensor* in_proj =
+        AddTensor(BHWC(1, 1, kSeq, kHidden), DataType::kFloat32,
+                  TensorStorageType::kBuffer);
+    const IrTensor* weight =
+        AddTensor(BHWC(1, 1, kTaps, kHidden), DataType::kFloat32,
+                  TensorStorageType::kBuffer);
+    const IrTensor* dyn_weight =
+        AddTensor(dyn_shape, DataType::kFloat32, TensorStorageType::kBuffer);
+    const IrTensor* out =
+        AddTensor(BHWC(1, 1, kSeq, kHidden), DataType::kFloat32,
+                  TensorStorageType::kBuffer);
+    const IrTensor* next_state =
+        AddTensor(BHWC(1, 1, kTaps - 1, kHidden), DataType::kFloat32,
+                  TensorStorageType::kBuffer);
+
+    std::vector<const IrTensor*> inputs = {in_proj, weight, dyn_weight};
+    if (with_num_valid) {
+      inputs.push_back(AddTensor(BHWC(1, 1, 1, 1), DataType::kInt32,
+                                 TensorStorageType::kBuffer));
+    }
+
+    ShortConvStepAttributes attr;
+    attr.conv_L_cache = kTaps;
+    attr.is_gated = is_gated;
+    attr.use_silu = false;
+    attr.channels_last = true;
+    attr.num_heads = kHeads;
+    attr.residual_scale = 0.5f;
+
+    absl::Status status =
+        SelectOp("short_conv_step", attr, inputs, {out, next_state});
+    if (status.ok()) {
+      GpuModel gpu_model;
+      EXPECT_OK(BuildModel(inputs, {out, next_state}, &gpu_model));
+      bool saw_short_conv = false;
+      for (const auto& node : gpu_model.nodes) {
+        if (node.name == "short_conv_step") {
+          saw_short_conv = true;
+        }
+      }
+      EXPECT_TRUE(saw_short_conv);
+    }
+    return status;
+  };
+
+  // Valid dynamic-weight IR op (with and without num_valid_tokens).
+  EXPECT_OK(run_short_conv(/*is_gated=*/false, BHWC(1, 1, kSeq, kHeads * kTaps),
+                           /*with_num_valid=*/false));
+  EXPECT_OK(run_short_conv(/*is_gated=*/false, BHWC(1, 1, kSeq, kHeads * kTaps),
+                           /*with_num_valid=*/true));
+  // Defense-in-depth: reject gated dynamic conv and mismatched dyn_weight
+  // shape.
+  EXPECT_FALSE(
+      run_short_conv(/*is_gated=*/true, BHWC(1, 1, kSeq, kHeads * kTaps),
+                     /*with_num_valid=*/false)
+          .ok());
+  EXPECT_FALSE(run_short_conv(/*is_gated=*/false,
+                              BHWC(1, 1, kSeq, kHeads * kTaps + 4),
+                              /*with_num_valid=*/false)
+                   .ok());
 }
 
 }  // namespace
