@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -287,6 +288,91 @@ class ScaleWithBatchIdsOp : public ::ml_drift::GPUOperation {
   ScaleWithBatchIdsOp& operator=(const ScaleWithBatchIdsOp&) = delete;
 };
 
+// Emits a clamped tanh assignment (`float4 <dst_var> = tanh(clamp(<src_expr>,
+// -10, 10));`) into `body`, avoiding NaN overflows on large inputs and using
+// `native_exp` on Adreno/Mali OpenCL where builtin `tanh()` is slow or spills
+// registers (matching `ClampedTanh` in ml_drift elementwise.cc).
+void AppendClampedTanh(const ::ml_drift::GpuInfo& gpu_info,
+                       const std::string& src_expr, const std::string& dst_var,
+                       std::string* body) {
+  const std::string clamped_var = dst_var + "_clamped";
+  *body += "  float4 " + clamped_var + " = clamp(" + src_expr +
+           ", ucl::Init<float4>(-10.0f), ucl::Init<float4>(10.0f));\n";
+  if (gpu_info.IsApiOpenCl() && (gpu_info.IsAdreno() || gpu_info.IsMali())) {
+    const std::string exp_var = dst_var + "_exp";
+    *body += "  float4 " + exp_var + " = native_exp(2.0f * " + clamped_var +
+             ");\n";
+    *body += "  float4 " + dst_var + " = (" + exp_var +
+             " - ucl::Init<float4>(1.0f)) / (" + exp_var +
+             " + ucl::Init<float4>(1.0f));\n";
+  } else {
+    *body += "  float4 " + dst_var + " = tanh(" + clamped_var + ");\n";
+  }
+}
+
+// Builds a 1-input linkable `ElementwiseDescriptor` for MoE gate activation
+// (SiLU, softcapped SiLU, or clamped GELU-tanh) so ML Drift's `LinkNodes` fuses
+// it directly into the `gate` projection epilogue with zero extra dispatches.
+::ml_drift::ElementwiseDescriptor CreateMoeGateActivationDesc(
+    const ::ml_drift::GpuInfo& gpu_info, ::ml_drift::DataType data_type,
+    MoeExpertsAttributes::Activation activation, float gate_softcap) {
+  ::ml_drift::ElementwiseDescriptor op_desc;
+  std::string body = "  float4 g = ucl::Convert<float4>(in_value);\n";
+  if (activation == MoeExpertsAttributes::Activation::kSilu) {
+    // Clamp `-g` before `exp` so large negative values cannot overflow FP32.
+    body +=
+        "  float4 neg_g = clamp(-g, ucl::Init<float4>(-40.0f), "
+        "ucl::Init<float4>(40.0f));\n"
+        "  float4 sig = ucl::Init<float4>(1.0f) / "
+        "(ucl::Init<float4>(1.0f) + exp(neg_g));\n";
+    if (gate_softcap > 0.0f) {
+      op_desc.args.AddFloat("inv_gate_cap", 1.0f / gate_softcap);
+      op_desc.args.AddFloat("gate_cap", gate_softcap);
+      AppendClampedTanh(gpu_info, "g * args.inv_gate_cap", "g_tanh", &body);
+      body += "  float4 act = (g_tanh * args.gate_cap) * sig;\n";
+    } else {
+      body += "  float4 act = g * sig;\n";
+    }
+  } else {
+    // gelu_tanh(g) = 0.5 * g * (1 + tanh(sqrt(2/pi) * (g + 0.044715 * g^3))).
+    // Clamp `g` before cubing so `g^3` cannot overflow, and clamp the `tanh`
+    // input to [-10, 10] (matching `kGeluTanhApprox` / `ClampedTanh`) so large
+    // negative values never overflow `exp` or trigger WGSL UB / Apple GPU NaNs.
+    body +=
+        "  float4 g_c = clamp(g, ucl::Init<float4>(-10.0f), "
+        "ucl::Init<float4>(10.0f));\n"
+        "  float4 tanh_in = 0.7978845608f * (g_c + 0.044715f * g_c * g_c * "
+        "g_c);\n";
+    AppendClampedTanh(gpu_info, "tanh_in", "gelu_tanh", &body);
+    body +=
+        "  float4 act = 0.5f * g * (ucl::Init<float4>(1.0f) + gelu_tanh);\n";
+  }
+  body += "  out_value = ucl::Convert<" +
+          ::ml_drift::ToUclDataType(data_type, 4) + ">(act);\n";
+  op_desc.code = std::move(body);
+  return op_desc;
+}
+
+// Builds a 2-input linkable `ElementwiseDescriptor` computing
+// `cap(in_value, up_softcap) * in2_value` so ML Drift's `LinkNodes` fuses it
+// directly into the `ff1` projection epilogue (keeping `ff1` in registers).
+::ml_drift::ElementwiseDescriptor CreateMoeUpSoftcapMulDesc(
+    const ::ml_drift::GpuInfo& gpu_info, ::ml_drift::DataType data_type,
+    float up_softcap) {
+  ::ml_drift::ElementwiseDescriptor op_desc;
+  op_desc.args.AddFloat("inv_up_cap", 1.0f / up_softcap);
+  op_desc.args.AddFloat("up_cap", up_softcap);
+  std::string body =
+      "  float4 u = ucl::Convert<float4>(in_value);\n"
+      "  float4 g_act = ucl::Convert<float4>(in2_value);\n";
+  AppendClampedTanh(gpu_info, "u * args.inv_up_cap", "u_tanh", &body);
+  body += "  float4 res = (u_tanh * args.up_cap) * g_act;\n";
+  body += "  out_value = ucl::Convert<" +
+          ::ml_drift::ToUclDataType(data_type, 4) + ">(res);\n";
+  op_desc.code = std::move(body);
+  return op_desc;
+}
+
 std::unique_ptr<::ml_drift::GPUOperation> CreateScaleWithBatchIds(
     const ::ml_drift::TensorDescriptor& input,
     const ::ml_drift::TensorDescriptor& active_ids,
@@ -543,38 +629,39 @@ absl::Status BuildMoeExpertsGpuGraph(
       auto gate,
       run_expert_projection(expert_src, gate_weight, gate_scale_ptr,
                             gate_shared_scale, model_dim, hidden_dim));
-  if (activation == MoeExpertsAttributes::Activation::kSilu) {
-    if (gate_softcap > 0.0f) {
-      // Softcapped SwiGLU: cap(gate) * sigmoid(gate) * cap(up), where
-      // cap(x, c) = c * tanh(x / c). Unlike up (ff1), gate keeps the sigmoid
-      // factor from SiLU(gate) = gate * sigmoid(gate).
-      auto gate_sig =
-          model_builder->Elementwise(gate, ::ml_drift::OperationType::kSigmoid);
-      auto gate_scaled =
-          model_builder->Multiplication(gate, 1.0f / gate_softcap);
-      auto gate_capped = model_builder->Multiplication(
-          model_builder->Elementwise(gate_scaled,
-                                     ::ml_drift::OperationType::kTanh),
-          gate_softcap);
-      gate = model_builder->Multiplication(gate_capped, gate_sig);
-    } else {
-      gate = model_builder->SiLU(gate);
-    }
-  } else {
-    gate = model_builder->MakeGeluTanh(gate);
-  }
+  // Emit a 1-input linkable activation on `gate` so `LinkNodes` fuses it into
+  // the `gate` projection epilogue with zero extra dispatches.
+  gate = model_builder->Elementwise(
+      gate,
+      CreateMoeGateActivationDesc(model_builder->gpu_info(),
+                                  gate.tensor_desc.GetDataType(), activation,
+                                  gate_softcap),
+      "moe_gate_activation");
 
   ABSL_ASSIGN_OR_RETURN(
       auto ff1, run_expert_projection(expert_src, ff1_weight, ff1_scale_ptr,
                                       ff1_shared_scale, model_dim, hidden_dim));
+  // Emit a 2-input linkable op on `{ff1, gate}` so `LinkNodes` fuses up
+  // softcapping and multiplication directly into `ff1`'s projection epilogue.
+  ::ml_drift::GpuModelBuilder::TensorHandle hidden;
   if (up_softcap > 0.0f) {
-    auto ff1_scaled = model_builder->Multiplication(ff1, 1.0f / up_softcap);
-    ff1 = model_builder->Multiplication(
-        model_builder->Elementwise(ff1_scaled,
-                                   ::ml_drift::OperationType::kTanh),
-        up_softcap);
+    hidden = model_builder->AddTensor(ff1.tensor_desc.GetBHWCShape(),
+                                      ff1.tensor_desc.GetDataType());
+    ::ml_drift::OperationDef op_def;
+    op_def.src_tensors = {ff1.tensor_desc, gate.tensor_desc};
+    op_def.dst_tensors = {hidden.tensor_desc};
+    ::ml_drift::GPUOperation up_mul_op = ::ml_drift::CreateGpuOperation(
+        op_def,
+        CreateMoeUpSoftcapMulDesc(model_builder->gpu_info(),
+                                  ff1.tensor_desc.GetDataType(), up_softcap),
+        gate.tensor_desc.GetBHWCShape(), hidden.tensor_desc.GetBHWCShape());
+    model_builder->AddGpuOperation(
+        {ff1, gate}, {hidden},
+        std::make_unique<::ml_drift::GPUOperation>(std::move(up_mul_op)),
+        "moe_up_mul");
+  } else {
+    hidden = model_builder->Multiplication(ff1, gate);
   }
-  auto hidden = model_builder->Multiplication(ff1, gate);
 
   ABSL_ASSIGN_OR_RETURN(
       auto expert_outputs,
