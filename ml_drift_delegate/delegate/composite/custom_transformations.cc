@@ -19,6 +19,7 @@
 #include "ml_drift/common/gpu_info.h"  // from @ml_drift
 #include "ml_drift/common/ir_model.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
+#include "ml_drift_delegate/delegate/composite/fuse_hc_ops.h"
 #include "ml_drift_delegate/delegate/composite/fuse_qkv_norm_rope.h"
 #include "ml_drift_delegate/delegate/composite/fuse_sdpa_transposed_reshape.h"
 #include "ml_drift_delegate/delegate/composite/fuse_short_conv_step.h"
@@ -31,6 +32,16 @@ namespace {
 // `fused_sdpa_cache_update_kernel` is verified on Metal, OpenCL, and WebGPU;
 // skip rewriting on Vulkan/OpenGL until kernel coverage is established there.
 bool SupportsSplitSdpaCacheUpdateFusion(const ::ml_drift::GpuInfo* gpu_info) {
+  if (gpu_info == nullptr) {
+    return true;
+  }
+  return gpu_info->IsApiMetal() || gpu_info->IsApiOpenCl() ||
+         gpu_info->IsApiWebGpu();
+}
+
+// `hc_kernel` is verified on Metal, OpenCL, and WebGPU; skip rewriting on
+// Vulkan/OpenGL until kernel coverage is established there.
+bool SupportsHcFusion(const ::ml_drift::GpuInfo* gpu_info) {
   if (gpu_info == nullptr) {
     return true;
   }
@@ -56,6 +67,9 @@ absl::Status ApplyCustomTransformations(
     ABSL_RETURN_IF_ERROR(
         FuseSplitSdpaCacheUpdate(graph, context.is_buffer_storage_tensor));
   }
+  if (SupportsHcFusion(context.gpu_info)) {
+    ABSL_RETURN_IF_ERROR(FuseHcOps(graph));
+  }
   return absl::OkStatus();
 }
 
@@ -69,6 +83,9 @@ absl::Status ApplyCustomTransformations(
   if (SupportsSplitSdpaCacheUpdateFusion(context.gpu_info)) {
     ABSL_RETURN_IF_ERROR(ir::FuseSplitSdpaCacheUpdate(
         ir_model, context.is_buffer_storage_tensor));
+  }
+  if (SupportsHcFusion(context.gpu_info)) {
+    ABSL_RETURN_IF_ERROR(ir::FuseHcOps(ir_model));
   }
   return absl::OkStatus();
 }
