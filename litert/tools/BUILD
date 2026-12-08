@@ -200,6 +200,11 @@ litert_bin(
     }) + select({
         "//litert:linux_x86_64": [
             "//litert/vendors/intel_openvino/compiler:intel_openvino_compiler_plugin_so",
+            # copybara:uncomment_begin(google-only)
+            # # Host libraries that libQnnLpai.so dlopen()s by name to prepare an LPAI graph
+            # # (libQnnLpaiPrepare_v<N>.so, libQnnLpaiSim_v<N>.so).
+            # "@qairt//:qnn_lpai_x86_64_host_libs",
+            # copybara:uncomment_end
         ],
         "//conditions:default": [],
     }),
@@ -1091,6 +1096,13 @@ litert_device_test(
 cc_binary(
     name = "extract_bytecode",
     srcs = ["extract_bytecode.cc"],
+    visibility = [
+        "//litert:litert_internal_users",
+        # copybara:uncomment_begin(google-only)
+        # # Bundled in the LiteRT converter MPM (//third_party/qairt/google:litert_converter_mpm).
+        # "@qairt//:__pkg__",
+        # copybara:uncomment_end
+    ],
     deps = [
         ":tool_display",
         "//litert/c:litert_common",
