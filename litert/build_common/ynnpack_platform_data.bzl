@@ -86,6 +86,34 @@ ynnpack_platform_data = rule(
     executable = True,
 )
 
+def _enable_ynnpack_transition_impl(_settings, _attr):
+    return {_ENABLE_YNNPACK_SETTING: True}
+
+_enable_ynnpack_transition = transition(
+    implementation = _enable_ynnpack_transition_impl,
+    inputs = [],
+    outputs = [_ENABLE_YNNPACK_SETTING],
+)
+
+def _ynnpack_files_impl(ctx):
+    files = depset(transitive = [src[DefaultInfo].files for src in ctx.attr.srcs])
+    return [DefaultInfo(files = files)]
+
+ynnpack_files = rule(
+    implementation = _ynnpack_files_impl,
+    doc = """Builds `srcs` with YNNPACK enabled and forwards their files.
+
+Unlike `ynnpack_platform_data`, it keeps the target platform and takes targets
+that are not executable, e.g. an AAR.""",
+    attrs = {
+        "srcs": attr.label_list(
+            allow_files = True,
+            mandatory = True,
+            cfg = _enable_ynnpack_transition,
+        ),
+    },
+)
+
 def _platform_transition_impl(_settings, attr):
     return {"//command_line_option:platforms": str(attr.platform)}
 
