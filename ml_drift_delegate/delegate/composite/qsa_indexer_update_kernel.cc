@@ -277,27 +277,41 @@ MAIN_FUNCTION($0) {
   int cand_blocks_;
 };
 
-// Scores `q_idx[q_offset .. q_offset + tile_seq_len)` against
-// `new_block_k_pool` into packed `scores_tmp [1, tile_seq_len, score_slices,
-// 4]`, where each `float4` holds 4 consecutive block scores (`b = bs * 4 +
-// {0, 1, 2, 3}`). Bounds active blocks to `end_blk_bound = clamp((pos0 +
-// seq_len) / R, 0, max_blocks)`, skips dot-products completely when
-// `end_blk_bound <= block_topk` (writing `0.0f` for complete blocks and
-// `-1.0e4f` otherwise), and preloads `q_idx` into `__local` memory with a
-// single coalesced pass over `block_k_pool` when `end_blk_bound > block_topk`.
+// Computes per-block indexer scores into packed `scores_tmp [1, tile_seq_len,
+// score_slices, 4]` where `score_slices = (max_blocks + 3) / 4` and each
+// `float4` packs 4 consecutive blocks `[bs * 4 .. bs * 4 + 3]`. Uses a
+// `tile_seq_len`-aware bounded grid-stride loop (`grid_x <= max_wgs_x * 64`) so
+// long-context dispatches do not launch O(tile_seq_len * score_slices) idle
+// workgroups when `end_blk_bound` is small, bounds active slices to
+// `end_slices = (end_blk_bound + 3) / 4`, skips dot-products completely when
+// `end_blk_bound <= block_topk`, and preloads `q_idx` once per workgroup into
+// `__local` memory across all grid-stride iterations.
 class QsaScoreOp : public ::ml_drift::GPUOperation {
  public:
   QsaScoreOp(int seq_len, int q_offset, int tile_seq_len, int index_n_heads,
              int idx_dim, int max_blocks, int compress_ratio, int block_topk,
              float scale, bool bool_mask)
-      : tile_seq_len_(tile_seq_len), score_slices_((max_blocks + 3) / 4) {
-    work_group_size_ = ::ml_drift::int3(64, 1, 1);
+      : tile_seq_len_(tile_seq_len) {
+    constexpr int kWgX = 64;
+    constexpr int kMinWgsX = 4;
+    constexpr int kMaxWgsX = 256;
+    constexpr int kTargetTotalWgs = 1024;
+    work_group_size_ = ::ml_drift::int3(kWgX, 1, 1);
+    const int safe_tile_seq_len = std::max(1, tile_seq_len);
+    const int score_slices = std::max(1, (max_blocks + 3) / 4);
+    const int max_wgs_x = std::max(
+        kMinWgsX,
+        std::min(kMaxWgsX, (kTargetTotalWgs + safe_tile_seq_len - 1) /
+                               safe_tile_seq_len));
+    grid_x_ = std::max(1, std::min(score_slices, max_wgs_x * kWgX));
+    const int slice_stride = ((grid_x_ + kWgX - 1) / kWgX) * kWgX;
     const int idx_slices = idx_dim / 4;
     const int q_vec_cnt = index_n_heads * idx_slices;
     const bool use_smem_q = (q_vec_cnt > 0 && q_vec_cnt <= 512);
     args_.AddInt("seq_len", seq_len);
     args_.AddInt("q_offset", q_offset);
     args_.AddInt("tile_seq_len", tile_seq_len);
+    args_.AddInt("slice_stride", slice_stride);
     args_.AddInt("index_n_heads", index_n_heads);
     args_.AddInt("idx_slices", idx_slices);
     args_.AddInt("q_vec_cnt", q_vec_cnt);
@@ -423,7 +437,7 @@ class QsaScoreOp : public ::ml_drift::GPUOperation {
 
     code_ = absl::StrCat(R"(
 MAIN_FUNCTION($0) {
-  int bs = ucl::GetGlobalId<0>();
+  int bs0 = ucl::GetGlobalId<0>();
   int local_q = ucl::GetGlobalId<1>();
   int q_pos = args.q_offset + local_q;
   int pos0 = max(args.start_pos.Read<int>(0, 0, 0, 0).x, 0);
@@ -432,28 +446,30 @@ MAIN_FUNCTION($0) {
   int end_slices = (end_blk_bound + 3) / 4;
 )",
                          smem_preload, R"(
-  if (bs >= end_slices || local_q >= args.tile_seq_len) {
+  if (local_q >= args.tile_seq_len) {
     return;
   }
-  float s_arr[4];
-  for (int lane = 0; lane < 4; ++lane) {
-    int b = bs * 4 + lane;
-    float score = -1.0e4f;
-    if (b < end_blk_bound) {
+  for (int bs = bs0; bs < end_slices; bs += args.slice_stride) {
+    float s_arr[4];
+    for (int lane = 0; lane < 4; ++lane) {
+      int b = bs * 4 + lane;
+      float score = -1.0e4f;
+      if (b < end_blk_bound) {
 )",
                          mask_complete, R"(
-      if (complete) {
-        if (end_blk_bound <= args.block_topk) {
-          score = 0.0f;
-        } else {
+        if (complete) {
+          if (end_blk_bound <= args.block_topk) {
+            score = 0.0f;
+          } else {
 )",
-                         dot_body, R"(        }
+                         dot_body, R"(          }
+        }
       }
+      s_arr[lane] = score;
     }
-    s_arr[lane] = score;
+    float4 score_out = ucl::Init<float4>(s_arr[0], s_arr[1], s_arr[2], s_arr[3]);
+    args.scores_tmp.Write(score_out, bs, local_q, 0, 0);
   }
-  float4 score_out = ucl::Init<float4>(s_arr[0], s_arr[1], s_arr[2], s_arr[3]);
-  args.scores_tmp.Write(score_out, bs, local_q, 0, 0);
 }
 )");
     // `index_n_heads` dot products of length `idx_dim` plus ReLU and accumulate
@@ -463,7 +479,7 @@ MAIN_FUNCTION($0) {
   }
 
   ::ml_drift::int3 GetGridSize() const override {
-    return ::ml_drift::int3(score_slices_, tile_seq_len_, 1);
+    return ::ml_drift::int3(grid_x_, tile_seq_len_, 1);
   }
 
   std::vector<::ml_drift::int3> GetPossibleKernelWorkGroups(
@@ -474,7 +490,7 @@ MAIN_FUNCTION($0) {
 
  private:
   int tile_seq_len_;
-  int score_slices_;
+  int grid_x_;
 };
 
 // Selects top-K complete blocks per query row `local_q` in `[0, tile_seq_len)`
@@ -862,6 +878,11 @@ absl::Status BuildQsaIndexerUpdateGpuGraph(
   const int max_blocks = pool_shape.w;
   const int rotary_dim = cos_shape.c;
   const int mask_kv_len = mask_shape.c;
+  if (seq_len <= 0 || max_blocks <= 0) {
+    return absl::InvalidArgumentError(
+        "odml.qsa_indexer_update GPU kernel requires positive seq_len and "
+        "max_blocks.");
+  }
   if (idx_dim <= 0 || idx_dim > 256 || idx_dim % 4 != 0 || rotary_dim <= 0 ||
       rotary_dim > idx_dim || rotary_dim % 8 != 0) {
     return absl::UnimplementedError(
