@@ -84,9 +84,9 @@ def litert_workspace():
     # XNNPACK
     tf_http_archive(
         name = "XNNPACK",
-        sha256 = "bbb7db43cf58155881d17beac756c7f853fa10707fe1205ee2d41eff631c362e",
-        strip_prefix = "XNNPACK-794835be6cf35c27a8c8a47266a1b6226aaf2be8",
-        urls = tf_mirror_urls("https://github.com/google/XNNPACK/archive/794835be6cf35c27a8c8a47266a1b6226aaf2be8.zip"),
+        sha256 = "ff6846e02e5074bd777f08ab8423e75d0e0377ced1f7bf676cb3747d666188b2",
+        strip_prefix = "XNNPACK-01764f044c3926d58dd61b51cbb6597539b689e6",
+        urls = tf_mirror_urls("https://github.com/google/XNNPACK/archive/01764f044c3926d58dd61b51cbb6597539b689e6.zip"),
     )
 
     # KleidiAI (XNNPACK dependency)
@@ -236,10 +236,10 @@ def litert_workspace():
     # Rules ML Toolchain
     tf_http_archive(
         name = "rules_ml_toolchain",
-        sha256 = "0f23e98af57de28febbc2ced8685462cf69c1050270b7578af2aaa13fe90764b",
-        strip_prefix = "rules_ml_toolchain-c3a7158891712f5dba4a431b435f29f18df3fc67",
+        sha256 = "3b05687842427041c65d1bc2f4aeda3a3079557120f5be8c34690087a88c5de5",
+        strip_prefix = "rules_ml_toolchain-2eddbc595cc0bbe650c2640204f66b14f015f1a8",
         urls = tf_mirror_urls(
-            "https://github.com/google-ml-infra/rules_ml_toolchain/archive/c3a7158891712f5dba4a431b435f29f18df3fc67.tar.gz",
+            "https://github.com/google-ml-infra/rules_ml_toolchain/archive/2eddbc595cc0bbe650c2640204f66b14f015f1a8.tar.gz",
         ),
     )
 
