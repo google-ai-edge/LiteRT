@@ -528,6 +528,7 @@ TEST(LrtGoogleTensorOptionsTest, ExtraOptions) {
 }
 
 // copybara:uncomment_begin(google-only)
+// #ifndef BUILD_FOR_3P
 // TEST(LrtGoogleTensorOptionsTest, ExperimentalEnableInputValidator) {
 //   LrtGoogleTensorOptions options;
 //   LITERT_ASSERT_OK(LrtCreateGoogleTensorOptions(&options));
@@ -553,6 +554,7 @@ TEST(LrtGoogleTensorOptionsTest, ExtraOptions) {
 //   LrtDestroyGoogleTensorOptions(parsed);
 //   LrtDestroyGoogleTensorOptions(options);
 // }
+// #endif  // !BUILD_FOR_3P
 // copybara:uncomment_end
 
 }  // namespace
