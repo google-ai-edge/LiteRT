@@ -164,6 +164,12 @@ bool IsPadSupported(const TfLiteContext* absl_nonnull context,
       *error = "constant_values tensor must be scalar.";
       return false;
     }
+    if (const absl::Status float_status =
+            CheckFloat32SourceTensor(const_val_tensor);
+        !float_status.ok()) {
+      *error = float_status.message();
+      return false;
+    }
     const absl::Status status =
         CheckPopulateTensor<::ml_drift::Scalar, ::ml_drift::DataType::kFloat32>(
             &const_val_tensor);

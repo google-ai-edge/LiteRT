@@ -4133,6 +4133,64 @@ TEST(Padv2OperationParserTest, TestIsSupported) {
           .ok());
 }
 
+TEST(PadOperationParserTest, RejectsUnquantizedIntegerPadV2ConstantValue) {
+  for (TfLiteType type : {kTfLiteInt32, kTfLiteUInt8, kTfLiteInt8}) {
+    auto context = std::make_unique<StubTfLiteContext>(
+        kTfLiteBuiltinPadv2,
+        /*op_version=*/2,
+        /*num_inputs=*/3,
+        /*shape=*/std::vector<int>({1, 2, 2, 2}));
+    context->SetTensorType(1, type, kTfLiteArenaRw);
+    context->ChangeTensorShape(2, {4, 2});
+    context->SetTensorType(2, kTfLiteInt32, kTfLiteMmapRo);
+    context->ChangeTensorShape(3, {1});
+    context->SetTensorType(3, type, kTfLiteMmapRo);
+    context->SetTensorType(4, type, kTfLiteArenaRw);
+    auto parser = NewOperationParser(context->node(), context->registration());
+    EXPECT_FALSE(parser
+                     ->IsSupported(context.get(), context->node(),
+                                   context->registration())
+                     .ok())
+        << "Expected rejection for unquantized PadV2 type "
+        << TfLiteTypeGetName(type);
+  }
+}
+
+TEST(PadOperationParserTest, RejectsRuntimePadV2ConstantValue) {
+  auto context = std::make_unique<StubTfLiteContext>(
+      kTfLiteBuiltinPadv2,
+      /*op_version=*/2,
+      /*num_inputs=*/3,
+      /*shape=*/std::vector<int>({1, 2, 2, 2}));
+  context->ChangeTensorShape(2, {4, 2});
+  context->SetTensorType(2, kTfLiteInt32, kTfLiteMmapRo);
+  context->ChangeTensorShape(3, {1});
+  context->SetTensorType(3, kTfLiteFloat32, kTfLiteArenaRw);
+  auto parser = NewOperationParser(context->node(), context->registration());
+  EXPECT_FALSE(
+      parser
+          ->IsSupported(context.get(), context->node(), context->registration())
+          .ok());
+}
+
+TEST(PadOperationParserTest, AcceptsQuantizedPadV2ConstantValue) {
+  auto context = std::make_unique<StubTfLiteContext>(
+      kTfLiteBuiltinPadv2,
+      /*op_version=*/2,
+      /*num_inputs=*/3,
+      /*shape=*/std::vector<int>({1, 2, 2, 2}));
+  context->QuantizeTensor(1, kTfLiteUInt8);
+  context->ChangeTensorShape(2, {4, 2});
+  context->SetTensorType(2, kTfLiteInt32, kTfLiteMmapRo);
+  context->ChangeTensorShape(3, {1});
+  context->SetTensorType(3, kTfLiteUInt8, kTfLiteMmapRo);
+  context->QuantizeTensor(3, kTfLiteUInt8);
+  context->QuantizeTensor(4, kTfLiteUInt8);
+  auto parser = NewOperationParser(context->node(), context->registration());
+  EXPECT_OK(parser->IsSupported(context.get(), context->node(),
+                                context->registration()));
+}
+
 TEST(MirrorPadOperationParserTest, TestIsSupported) {
   // Invalid mirror pad mode
   auto context = std::make_unique<StubTfLiteContext>(

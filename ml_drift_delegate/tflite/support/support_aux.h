@@ -121,6 +121,12 @@ inline absl::Status CheckPopulateTensor(
   return absl::OkStatus();
 }
 
+// Checks whether `tensor` can be converted to float32 via CopyFloat32Data() /
+// DequantizeConstantTensor().
+inline absl::Status CheckFloat32SourceTensor(const TfLiteTensor& tensor) {
+  return ::litert::ml_drift::PreCheckFloat32SourceTensor(tensor);
+}
+
 }  // namespace litert::ml_drift::ir
 
 #endif  // THIRD_PARTY_ODML_LITERT_ML_DRIFT_TFLITE_SUPPORT_SUPPORT_AUX_H_
