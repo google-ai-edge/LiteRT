@@ -1251,6 +1251,11 @@ class LiteRtModelT {
 
   const std::optional<std::string>& SourcePath() const { return source_path_; }
 
+  // Records that the FlatBuffer of the model may have been written to in
+  // memory, so that its bytes may no longer match its source file.
+  void MarkFlatbufferModified() { flatbuffer_modified_ = true; }
+  bool FlatbufferModified() const { return flatbuffer_modified_; }
+
   // EXTERNAL BUFFER GROUPS
 
   // The names of the external buffer groups (tflite ExternalBufferGroup) that
@@ -1350,6 +1355,7 @@ class LiteRtModelT {
   TflOpCodes tfl_operator_codes_;
   TflFlatbuffer tfl_flatbuffer_;
   std::optional<std::string> source_path_;
+  bool flatbuffer_modified_ = false;
   std::vector<std::string> external_buffer_groups_;
 };
 

@@ -1162,16 +1162,21 @@ Expected<int> ReplaceMagicNumbersIfAny(const LiteRtEnvironmentT& env,
 
   // The pass asks for the same pages of the model's buffer many times.
   ScopedModelBufferWrites buffer_writes;
-  LITERT_ASSIGN_OR_RETURN(
-      int total_updated_tensors,
-      UpdateMagicNumbersInModel(*magic_number_configs, model));
+  Expected<int> total_updated_tensors =
+      UpdateMagicNumbersInModel(*magic_number_configs, model);
+  // Every write to the FlatBuffer counts as an update, and a failed pass may
+  // have written some before failing.
+  if (!total_updated_tensors || *total_updated_tensors > 0) {
+    model.MarkFlatbufferModified();
+  }
+  LITERT_RETURN_IF_ERROR(total_updated_tensors);
 
   if (magic_number_verifications != nullptr) {
     LITERT_RETURN_IF_ERROR(
         VerifyWithTestSignatures(model, *magic_number_verifications));
   }
 
-  return total_updated_tensors;
+  return *total_updated_tensors;
 }
 
 }  // namespace litert::internal

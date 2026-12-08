@@ -16,7 +16,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <fstream>
+#include <ios>
 #include <memory>
 #include <optional>
 #include <string>
@@ -30,6 +32,7 @@
 #include "litert/c/litert_opaque_options.h"
 #include "litert/c/litert_options.h"
 #include "litert/c/options/litert_compiler_options.h"
+#include "litert/cc/litert_buffer_ref.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/core/filesystem.h"
 #include "litert/core/model/model.h"
@@ -421,6 +424,77 @@ TEST(CompilationCacheTest, DifferentModelContent_DifferentCachePath) {
 
   EXPECT_TRUE(litert::internal::Exists(path_1));
   EXPECT_TRUE(litert::internal::Exists(path_2));
+}
+
+// Copies the test model to `path` by writing a new file and renaming it over
+// `path`.
+void CopyTestModelTo(const std::string& path) {
+  LITERT_ASSIGN_OR_ABORT(
+      OwningBufferRef<uint8_t> bytes,
+      LoadBinaryFile(litert::testing::GetTestFilePath(kModelFileName)));
+  const std::string temp_path = path + ".tmp";
+  std::ofstream(temp_path, std::ios::binary)
+      .write(bytes.StrData(), bytes.Size());
+  ASSERT_EQ(std::rename(temp_path.c_str(), path.c_str()), 0);
+}
+
+uint64_t GetContentHash(const LiteRtModelT& model) {
+  LITERT_ASSIGN_OR_ABORT(CompilationCache::CacheKey cache_key,
+                         CompilationCache::GetModelHash(
+                             model, GetTestOptions(),
+                             GetTestCompilerPluginInfo()));
+  return cache_key.content_hash;
+}
+
+TEST(CompilationCacheTest, FileIdentity_SameFile_SameContentHash) {
+  const std::string path = litert::testing::GetTestFilePath(kModelFileName);
+  LITERT_ASSIGN_OR_ABORT(auto model_1, LoadModelFromFile(path));
+  LITERT_ASSIGN_OR_ABORT(auto model_2, LoadModelFromFile(path));
+
+  EXPECT_EQ(GetContentHash(*model_1), GetContentHash(*model_2));
+}
+
+TEST(CompilationCacheTest, FileIdentity_CopiesOfAFile_DifferentContentHash) {
+#if defined(_WIN32)
+  GTEST_SKIP() << "Windows models are always identified by their bytes.";
+#endif  // defined(_WIN32)
+  const std::string path_1 = ::testing::TempDir() + "/copy_1.tflite";
+  const std::string path_2 = ::testing::TempDir() + "/copy_2.tflite";
+  CopyTestModelTo(path_1);
+  CopyTestModelTo(path_2);
+  LITERT_ASSIGN_OR_ABORT(auto model_1, LoadModelFromFile(path_1));
+  LITERT_ASSIGN_OR_ABORT(auto model_2, LoadModelFromFile(path_2));
+
+  // The bytes are the same, but the files are not.
+  EXPECT_NE(GetContentHash(*model_1), GetContentHash(*model_2));
+}
+
+TEST(CompilationCacheTest, FileIdentity_ReplacedFile_DifferentContentHash) {
+#if defined(_WIN32)
+  GTEST_SKIP() << "Windows models are always identified by their bytes.";
+#endif  // defined(_WIN32)
+  const std::string path = ::testing::TempDir() + "/replaced.tflite";
+  CopyTestModelTo(path);
+  // Keeps the inode of the first file from being reused.
+  LITERT_ASSIGN_OR_ABORT(auto model_1, LoadModelFromFile(path));
+  CopyTestModelTo(path);
+  LITERT_ASSIGN_OR_ABORT(auto model_2, LoadModelFromFile(path));
+
+  EXPECT_NE(GetContentHash(*model_1), GetContentHash(*model_2));
+}
+
+TEST(CompilationCacheTest, FileIdentity_ModifiedFlatbuffer_HashesBytes) {
+  LITERT_ASSIGN_OR_ABORT(
+      auto model,
+      LoadModelFromFile(litert::testing::GetTestFilePath(kModelFileName)));
+  LITERT_ASSIGN_OR_ABORT(
+      OwningBufferRef<uint8_t> bytes,
+      LoadBinaryFile(litert::testing::GetTestFilePath(kModelFileName)));
+  LITERT_ASSIGN_OR_ABORT(auto buffer_model, LoadModelFromBuffer(bytes));
+
+  model->MarkFlatbufferModified();
+
+  EXPECT_EQ(GetContentHash(*model), GetContentHash(*buffer_model));
 }
 
 TEST(CompilationCacheTest, SameModelContent_DifferentOptions_SameDirectory) {

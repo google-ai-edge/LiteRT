@@ -82,6 +82,26 @@ class MagicNumberUtilsTest : public ::testing::Test {
 
 TEST_F(MagicNumberUtilsTest, ReplaceMagicNumbersIfAny_NoMagicNumberConfigs) {
   EXPECT_THAT(ReplaceMagicNumbersIfAny(env_, *model_), IsOkAndHolds(0));
+  EXPECT_FALSE(model_->FlatbufferModified());
+}
+
+TEST_F(MagicNumberUtilsTest, ReplaceMagicNumbersIfAny_NoMagicNumberFound) {
+  LiteRtMagicNumberConfigs* magic_number_configs =
+      reinterpret_cast<LiteRtMagicNumberConfigs*>(alloca(
+          sizeof(LiteRtMagicNumberConfigs) + sizeof(LiteRtMagicNumberConfig)));
+  magic_number_configs->num_configs = 1;
+  magic_number_configs->configs[0].magic_number = 12347;
+  magic_number_configs->configs[0].target_number = 12288;
+  magic_number_configs->configs[0].signature_prefix = nullptr;
+  LiteRtEnvOption magic_number_options[] = {
+      {.tag = LiteRtEnvOptionTag::kLiteRtEnvOptionTagMagicNumberConfigs,
+       .value = LiteRtAny{.type = kLiteRtAnyTypeVoidPtr,
+                          .ptr_value = magic_number_configs}}};
+  LITERT_EXPECT_OK(env_.AddOptions(absl::MakeConstSpan(magic_number_options)));
+
+  EXPECT_THAT(ReplaceMagicNumbersIfAny(env_, *model_), IsOkAndHolds(0));
+  // Configs that match nothing leave the model identified by its file.
+  EXPECT_FALSE(model_->FlatbufferModified());
 }
 
 TEST_F(MagicNumberUtilsTest,
@@ -123,6 +143,7 @@ TEST_F(MagicNumberUtilsTest,
   LITERT_EXPECT_OK(env_.AddOptions(absl::MakeConstSpan(magic_number_options)));
 
   EXPECT_THAT(ReplaceMagicNumbersIfAny(env_, *model_), IsOkAndHolds(3206));
+  EXPECT_TRUE(model_->FlatbufferModified());
 }
 
 TEST_F(MagicNumberUtilsTest,
@@ -206,6 +227,8 @@ TEST_F(MagicNumberUtilsTest,
 
   EXPECT_THAT(ReplaceMagicNumbersIfAny(env_, *model_),
               IsError(kLiteRtStatusErrorUnknown));
+  // A failed verification can follow writes to the FlatBuffer.
+  EXPECT_TRUE(model_->FlatbufferModified());
 }
 
 TEST_F(MagicNumberUtilsTest,

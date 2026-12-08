@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <ctime>
 #include <functional>
 #include <optional>
 #include <string>
@@ -26,6 +27,10 @@
 #ifdef __ANDROID__
 #include <sys/system_properties.h>
 #endif  // __ANDROID__
+
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#endif  // !defined(_WIN32)
 
 #include <algorithm>
 
@@ -46,6 +51,7 @@
 #include "litert/core/model/model_load.h"
 #include "litert/core/options.h"
 #include "litert/core/util/flatbuffer_tools.h"
+#include "tflite/converter/allocation.h"
 
 namespace litert::internal {
 
@@ -130,7 +136,55 @@ uint64_t GetHash(
   return ans;
 }
 
+// Returns the hash of the identity of the file that the FlatBuffer of `model`
+// is mapped from, or nullopt if it is not mapped from a file. The bytes are not
+// read, so the file metadata stands in for them: the device and inode identify
+// the file, the mapped range identifies the model within it (e.g. an asset of
+// an APK), and the size and times change when the file is rewritten. Replacing
+// the file changes its inode, and writing it in place changes its status change
+// time, which (unlike the modification time) cannot be set back.
+std::optional<uint64_t> GetMappedFileHash(const LiteRtModelT& model) {
+#if defined(_WIN32)
+  // TODO(b/593140181): Identify the file on Windows too, e.g. with
+  // GetFileInformationByHandleEx().
+  return std::nullopt;
+#else
+  const tflite::Allocation* allocation =
+      litert::internal::GetTflFlatbuffer(model).FlatbufferModel().allocation();
+  if (allocation == nullptr ||
+      allocation->type() != tflite::Allocation::Type::kMMap) {
+    return std::nullopt;
+  }
+  const auto& mapping = static_cast<const tflite::MMAPAllocation&>(*allocation);
+  struct stat file_stat;
+  if (mapping.fd() < 0 || fstat(mapping.fd(), &file_stat) != 0) {
+    return std::nullopt;
+  }
+#if defined(__APPLE__)
+  const timespec& mtime = file_stat.st_mtimespec;
+  const timespec& ctime = file_stat.st_ctimespec;
+#else
+  const timespec& mtime = file_stat.st_mtim;
+  const timespec& ctime = file_stat.st_ctim;
+#endif  // defined(__APPLE__)
+  const size_t offset_in_file =
+      mapping.mmapped_buffer_offset_in_file() +
+      (static_cast<const char*>(mapping.base()) -
+       static_cast<const char*>(mapping.mmapped_buffer()));
+  uint64_t hash = 0;
+  HashCombine(hash, file_stat.st_dev, file_stat.st_ino, file_stat.st_size,
+              mtime.tv_sec, mtime.tv_nsec, ctime.tv_sec, ctime.tv_nsec,
+              offset_in_file, mapping.bytes());
+  return hash;
+#endif  // defined(_WIN32)
+}
+
 Expected<uint64_t> GetHash(const LiteRtModelT& model) {
+  if (!model.FlatbufferModified()) {
+    if (std::optional<uint64_t> file_hash = GetMappedFileHash(model)) {
+      return *file_hash;
+    }
+  }
   const ::litert::internal::FlatbufferWrapper& tfl_wrapper =
       litert::internal::GetTflFlatbuffer(model);
   const litert::BufferRef<uint8_t>& tfl_buf = tfl_wrapper.Buf();
