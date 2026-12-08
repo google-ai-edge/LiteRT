@@ -580,6 +580,118 @@ cc_test(
 )
 
 cc_library(
+    name = "ml_drift_custom_op_registry_bridge",
+    srcs = ["ml_drift_custom_op_registry_bridge.cc"],
+    hdrs = ["ml_drift_custom_op_registry_bridge.h"],
+    deps = [
+        ":ml_drift_custom_op_registry",
+        "//ml_drift_delegate/tflite:custom_ir_operation_parser",
+        "//ml_drift_delegate/tflite:ir_model_builder_helper",
+        "//tflite/c:common",
+        "//tflite/kernels:kernel_util",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/log:absl_log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+        "@ml_drift//ml_drift/common:gpu_model_builder",
+        "@ml_drift//ml_drift/common:ir_model",
+        "@ml_drift//ml_drift/common:op_attrs",
+        "@ml_drift//ml_drift/common:op_base",
+        "@ml_drift//ml_drift/common:tensor_handle",
+    ],
+)
+
+cc_test(
+    name = "ml_drift_custom_op_registry_bridge_test",
+    srcs = ["ml_drift_custom_op_registry_bridge_test.cc"],
+    deps = [
+        ":ml_drift_custom_op_registry",
+        ":ml_drift_custom_op_registry_bridge",
+        "//ml_drift_delegate/tflite:custom_ir_operation_parser",
+        "//ml_drift_delegate/tflite:ir_model_builder_helper",
+        "//tflite/c:common",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:ir_model",
+        "@ml_drift//ml_drift/common:op_api",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common:tensor_handle",
+    ],
+)
+
+cc_test(
+    name = "ml_drift_custom_op_registry_gpu_test",
+    srcs = ["ml_drift_custom_op_registry_gpu_test.cc"],
+    env = {
+        "LITERT_DISABLE_OPENCL": "1",
+    },
+    tags = [
+        "requires-gpu-sm90-full",  # Vulkan/WebGPU: no driver on MIG
+    ],
+    deps = [
+        ":ml_drift_custom_op_registry",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/cc:litert_common",
+        "//litert/cc:litert_compiled_model",
+        "//litert/cc:litert_environment",
+        "//litert/cc:litert_environment_options",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_options",
+        "//litert/cc/options:litert_gpu_options",
+        "//tflite:version",
+        "//tflite/schema:schema_fbs",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+        "@ml_drift//ml_drift/common:op_api",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common:tensor_handle",
+    ] + litert_gpu_accelerator_deps(),
+)
+
+# The same test on the Vulkan delegate.
+cc_test(
+    name = "ml_drift_custom_op_registry_vulkan_test",
+    srcs = ["ml_drift_custom_op_registry_gpu_test.cc"],
+    tags = [
+        "no_oss",
+        "requires-gpu-sm90-full",  # Vulkan/WebGPU: no driver on MIG
+    ],
+    deps = [
+        ":ml_drift_custom_op_registry",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/cc:litert_common",
+        "//litert/cc:litert_compiled_model",
+        "//litert/cc:litert_environment",
+        "//litert/cc:litert_environment_options",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_options",
+        "//litert/cc/options:litert_gpu_options",
+        "//litert/runtime/accelerators/gpu:ml_drift_vulkan_accelerator",  # buildcleaner: keep
+        "//tflite:version",
+        "//tflite/schema:schema_fbs",
+        "//third_party/vulkan_loader",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+        "@ml_drift//ml_drift/common:op_api",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common:tensor_handle",
+    ],
+)
+
+cc_library(
     name = "delegate_options",
     hdrs = ["delegate_options.h"],
     deps = [
@@ -646,6 +758,7 @@ cc_library(
         ":delegate_utils",
         ":gpu_backend",
         ":incrementable_blocking_counter",
+        ":ml_drift_custom_op_registry_bridge",
         ":precision",
         ":quantization_util",
         ":tflite_profile",
@@ -804,6 +917,7 @@ cc_library(
     deps = [
         ":delegate_data",
         ":delegate_options",
+        ":ml_drift_custom_op_registry_bridge",
         ":precision",
         ":shared_tensor_maps",
         "//litert/c/internal:litert_runtime_context_header",

@@ -53,12 +53,9 @@ limitations under the License.
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/crc/crc32c.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
-#include "absl/random/distributions.h"  // from @com_google_absl
-#include "absl/random/random.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
-#include "absl/strings/str_split.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "ml_drift/common/data_type.h"  // from @ml_drift
@@ -67,6 +64,7 @@ limitations under the License.
 #include "ml_drift_delegate/delegate/serialization_weight_cache/cache_builder.h"
 #include "ml_drift_delegate/delegate/serialization_weight_cache/file_util.h"
 #include "ml_drift_delegate/delegate/serialization_weight_cache/serialization_weight_cache.h"
+#include "tensor/runners/ml_drift/cache_file_util.h"
 #include "farmhash.h"
 
 namespace litert::tensor {
@@ -333,10 +331,6 @@ struct Mapping {
   ::ml_drift::ReleaseDataCallback release;
 };
 
-#if !defined(_WIN32)
-std::string RandomTempSuffix();
-#endif
-
 std::string MakeUniqueTempPath(absl::string_view path) {
 #if defined(_WIN32)
   static std::atomic<uint64_t> counter{0};
@@ -405,221 +399,6 @@ absl::Status ReplaceFileAtomically(int dir_fd, const std::string& tmp_path,
 #endif
   return absl::OkStatus();
 }
-
-#if !defined(_WIN32)
-// The validated parent directory of a cache path, and the cache file name in
-// it.
-struct ValidatedParentDir {
-  int fd = -1;
-  std::string file_name;
-};
-
-// Flags to open a directory only to resolve paths relative to it, so that it
-// needs search (`x`) permission rather than read permission (e.g. Android's
-// `/data` and iOS container ancestors aren't readable by apps).
-#if defined(O_PATH)
-constexpr int kSearchDirFlags = O_PATH | O_DIRECTORY | O_CLOEXEC;
-#elif defined(O_SEARCH)
-constexpr int kSearchDirFlags = O_SEARCH | O_DIRECTORY | O_CLOEXEC;
-#else
-constexpr int kSearchDirFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
-#endif
-
-#if defined(__ANDROID__)
-// Android IDs (`android_filesystem_config.h`) of the system user and group,
-// which own `/data`, `/data/data` and `/data/user`.
-constexpr uid_t kAndroidSystemId = 1000;
-
-// The group of the current app's cache directories (e.g. `u0_a123_cache`),
-// which only that app belongs to, or `getegid()` outside an app.
-gid_t AndroidAppCacheGid() {
-  constexpr uid_t kUserOffset = 100000;
-  constexpr uid_t kAppStart = 10000;
-  constexpr uid_t kAppEnd = 19999;
-  constexpr uid_t kCacheGidStart = 20000;
-  const uid_t uid = geteuid();
-  const uid_t app_id = uid % kUserOffset;
-  if (app_id < kAppStart || app_id > kAppEnd) return getegid();
-  return uid / kUserOffset * kUserOffset + kCacheGidStart +
-         (app_id - kAppStart);
-}
-#endif
-
-// Whether a directory owned by `uid` can be trusted: the current user, root,
-// or (for Android's system directories on the way to the app's data) the
-// system user.
-bool IsTrustedOwner(uid_t uid, bool is_ancestor) {
-  if (uid == geteuid() || uid == 0) return true;
-#if defined(__ANDROID__)
-  if (is_ancestor && uid == kAndroidSystemId) return true;
-#else
-  (void)is_ancestor;
-#endif
-  return false;
-}
-
-// Whether other users may add, remove or replace entries of the directory
-// `st`. A sticky directory (like `/tmp`) only lets them change their own
-// entries. A group-writable directory is only trusted for the root group, the
-// current user's private groups on Android (per-app, never shared), or
-// Android's system group on ancestors.
-bool IsWritableByOtherUsers(const struct stat& st, bool is_ancestor) {
-  if ((st.st_mode & S_ISVTX) != 0) return false;
-  if ((st.st_mode & S_IWOTH) != 0) return true;
-  if ((st.st_mode & S_IWGRP) == 0) return false;
-  if (is_ancestor && st.st_gid == 0) return false;
-#if defined(__ANDROID__)
-  if (st.st_gid == getegid() || st.st_gid == AndroidAppCacheGid()) {
-    return false;
-  }
-  if (is_ancestor && st.st_gid == kAndroidSystemId) return false;
-#endif
-  // Even the user's primary group may be shared (e.g. `staff` on macOS).
-  return true;
-}
-
-absl::Status ParentDirError(absl::string_view dir, int err) {
-  if (err == ENOENT) {
-    return absl::NotFoundError(absl::StrCat("No weight cache directory ", dir));
-  }
-  if (err == EACCES || err == EPERM || err == ENOTDIR || err == ELOOP) {
-    return absl::PermissionDeniedError(
-        absl::StrCat("Can't open the weight cache directory ", dir, ": ",
-                     std::strerror(err)));
-  }
-  return absl::UnavailableError(absl::StrCat(
-      "Can't open the weight cache directory ", dir, ": ", std::strerror(err)));
-}
-
-// Opens and validates the parent directory of `path`. The cache file, its
-// temporary files and the final rename are resolved relative to the returned
-// descriptor, so swapping a path component after validation can't redirect
-// them. The directory is resolved one component at a time with `O_NOFOLLOW`,
-// and every directory on the way must be owned by a trusted user and not be
-// writable by other users (unless sticky). A symlink is only followed if it is
-// owned by root or the current user, by walking its target through the same
-// checks (at most 40 symlinks, like the kernel). The parent itself must be
-// owned by the current user or root.
-absl::StatusOr<ValidatedParentDir> OpenValidatedParentDir(
-    absl::string_view path) {
-  constexpr int kMaxSymlinks = 40;
-  const size_t slash = path.find_last_of('/');
-  ValidatedParentDir result;
-  result.file_name = std::string(
-      slash == absl::string_view::npos ? path : path.substr(slash + 1));
-  if (result.file_name.empty() || result.file_name == "." ||
-      result.file_name == "..") {
-    return absl::InvalidArgumentError(
-        absl::StrCat("Invalid weight cache path ", path));
-  }
-  const absl::string_view dir = slash == absl::string_view::npos
-                                    ? absl::string_view(".")
-                                : slash == 0 ? absl::string_view("/")
-                                             : path.substr(0, slash);
-  // A relative path is resolved from `/` through the working directory too, so
-  // that the working directory's ancestors are validated as well.
-  std::string absolute_dir(dir);
-  if (absolute_dir[0] != '/') {
-    std::string cwd(PATH_MAX, '\0');
-    if (getcwd(cwd.data(), cwd.size()) == nullptr) {
-      return ParentDirError(dir, errno);
-    }
-    cwd.resize(std::strlen(cwd.c_str()));
-    absolute_dir = absl::StrCat(cwd, "/", absolute_dir);
-  }
-  int fd = open("/", kSearchDirFlags);
-  if (fd < 0) return ParentDirError(dir, errno);
-  // Path components left to resolve, the next one at the back.
-  std::vector<std::string> parts;
-  for (absl::string_view part :
-       absl::StrSplit(absolute_dir, '/', absl::SkipEmpty())) {
-    parts.emplace(parts.begin(), part);
-  }
-  int symlinks = 0;
-  struct stat st;
-  while (!parts.empty()) {
-    if (fstat(fd, &st) != 0 ||
-        !IsTrustedOwner(st.st_uid, /*is_ancestor=*/true) ||
-        IsWritableByOtherUsers(st, /*is_ancestor=*/true)) {
-      close(fd);
-      return absl::PermissionDeniedError(
-          absl::StrCat("A directory on the weight cache path ", dir,
-                       " is not owned by the current user or root, or is "
-                       "writable by other users"));
-    }
-    const std::string name = std::move(parts.back());
-    parts.pop_back();
-    if (name == ".") continue;
-    const int next = openat(fd, name.c_str(), kSearchDirFlags | O_NOFOLLOW);
-    if (next >= 0) {
-      close(fd);
-      fd = next;
-      continue;
-    }
-    const int err = errno;
-    struct stat link_st;
-    if ((err != ELOOP && err != ENOTDIR) ||
-        fstatat(fd, name.c_str(), &link_st, AT_SYMLINK_NOFOLLOW) != 0 ||
-        !S_ISLNK(link_st.st_mode)) {
-      close(fd);
-      return ParentDirError(dir, err);
-    }
-    if (link_st.st_uid != 0 && link_st.st_uid != geteuid()) {
-      close(fd);
-      return absl::PermissionDeniedError(
-          absl::StrCat("Weight cache directory ", dir,
-                       " goes through a symlink owned by another user"));
-    }
-    std::string target(PATH_MAX, '\0');
-    const ssize_t len =
-        readlinkat(fd, name.c_str(), target.data(), target.size());
-    if (++symlinks > kMaxSymlinks || len <= 0 ||
-        static_cast<size_t>(len) >= target.size()) {
-      close(fd);
-      return ParentDirError(dir, len <= 0 ? errno : ELOOP);
-    }
-    target.resize(static_cast<size_t>(len));
-    if (target[0] == '/') {
-      const int root = open("/", kSearchDirFlags);
-      close(fd);
-      if (root < 0) return ParentDirError(dir, errno);
-      fd = root;
-    }
-    std::vector<std::string> target_parts;
-    for (absl::string_view part :
-         absl::StrSplit(target, '/', absl::SkipEmpty())) {
-      target_parts.emplace_back(part);
-    }
-    parts.insert(parts.end(), target_parts.rbegin(), target_parts.rend());
-  }
-  absl::Status status = absl::OkStatus();
-  if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
-    status = absl::PermissionDeniedError(
-        absl::StrCat("Weight cache directory ", dir, " is not a directory"));
-  } else if (!IsTrustedOwner(st.st_uid, /*is_ancestor=*/false)) {
-    status = absl::PermissionDeniedError(absl::StrCat(
-        "Weight cache directory ", dir, " is not owned by the current user"));
-  } else if (IsWritableByOtherUsers(st, /*is_ancestor=*/false)) {
-    status = absl::PermissionDeniedError(absl::StrCat(
-        "Weight cache directory ", dir, " is writable by other users"));
-  }
-  if (!status.ok()) {
-    close(fd);
-    return status;
-  }
-  result.fd = fd;
-  return result;
-}
-
-// A random 128-bit hex suffix for temporary file names, so other users of a
-// sticky directory can't pre-create them.
-std::string RandomTempSuffix() {
-  absl::BitGen gen;
-  return absl::StrCat(
-      absl::Hex(absl::Uniform<uint64_t>(gen), absl::kZeroPad16),
-      absl::Hex(absl::Uniform<uint64_t>(gen), absl::kZeroPad16));
-}
-#endif
 
 // Opens the cache file `path`; on POSIX, as `name` relative to the validated
 // parent directory `dir_fd` (see `OpenValidatedParentDir`).

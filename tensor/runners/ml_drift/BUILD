@@ -147,16 +147,31 @@ cc_library(
 
 cc_library(
     name = "ml_drift_webgpu_model_runner",
+    srcs = ["ml_drift_webgpu_model_runner.cc"],
     hdrs = ["ml_drift_webgpu_model_runner.h"],
     deps = [
+        ":cache_file_util",
         ":ml_drift_model_runner_base",
+        "//litert/cc:litert_tensor_buffer",
+        "//litert/cc:litert_tensor_buffer_types",
         "//tensor:buffer",
         "//tensor/runners/litert:litert_buffer",
         "//tensor/utils:macros",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/crc:crc32c",
+        "@com_google_absl//absl/functional:function_ref",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
+        "@com_google_absl//absl/types:span",
         "@dawn//:webgpu_headers",
         "@ml_drift//ml_drift/common:data_type",
         "@ml_drift//ml_drift/common:gpu_info",
@@ -164,6 +179,8 @@ cc_library(
         "@ml_drift//ml_drift/common:model",
         "@ml_drift//ml_drift/common:shape",
         "@ml_drift//ml_drift/common:tensor",
+        "@ml_drift//ml_drift/common/task:gpu_operation",
+        "@ml_drift//ml_drift/common/task:profiling_info",
         "@ml_drift//ml_drift/common/task:tensor_desc",
         "@ml_drift//ml_drift/webgpu:environment",
         "@ml_drift//ml_drift/webgpu:execution_environment",
@@ -173,6 +190,38 @@ cc_library(
         "@ml_drift//ml_drift/webgpu:webgpu_headers",
     ],
 )
+
+# Internal only: links the Vulkan loader for Dawn, which is not open source.
+# copybara:uncomment_begin(google-only)
+# cc_test(
+#     name = "ml_drift_webgpu_model_runner_test",
+#     srcs = ["ml_drift_webgpu_model_runner_test.cc"],
+#     tags = ["requires-gpu-sm90-full"],  # Vulkan
+#     deps = [
+#         ":compiled_ml_drift_model_runner",
+#         ":ml_drift_webgpu_model_runner",
+#         "@com_google_googletest//:gtest_main",
+#         "@com_google_absl//absl/status",
+#         "@com_google_absl//absl/status:status_matchers",
+#         "@com_google_absl//absl/status:statusor",
+#         "@com_google_absl//absl/strings",
+#         "@com_google_absl//absl/strings:string_view",
+#         "@com_google_absl//absl/types:span",
+#         "@ml_drift//ml_drift/common:precision",
+#         "@ml_drift//ml_drift/common/task:tensor_desc",
+#         "//litert/cc:litert_element_type",
+#         "//litert/cc:litert_environment",
+#         "//tensor",
+#         "//tensor:arithmetic",
+#         "//tensor:datatypes",
+#         "//tensor/backends/ml_drift:arithmetic_ml_drift",
+#         "//tensor/runners/litert:litert_buffer",
+#         "//tensor/utils:macros",
+#         "//tensor/utils:matchers",
+#         "//third_party/vulkan_loader",
+#     ],
+# )
+# copybara:uncomment_end
 
 cc_library(
     name = "compiled_ml_drift_model_runner_util",
@@ -420,12 +469,41 @@ objc_library(
     ],
 )
 
+# Validated opening of on-disk cache files and directories.
+cc_library(
+    name = "cache_file_util",
+    srcs = ["cache_file_util.cc"],
+    hdrs = ["cache_file_util.h"],
+    deps = [
+        "@com_google_absl//absl/random",
+        "@com_google_absl//absl/random:distributions",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_test(
+    name = "cache_file_util_test",
+    srcs = ["cache_file_util_test.cc"],
+    deps = [
+        ":cache_file_util",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 # Packed GPU weights persisted across runs (`SharedWeightsCache` warm start).
 cc_library(
     name = "persistent_weight_cache",
     srcs = ["persistent_weight_cache.cc"],
     hdrs = ["persistent_weight_cache.h"],
     deps = [
+        ":cache_file_util",
         "//ml_drift_delegate/delegate/serialization_weight_cache",
         "//ml_drift_delegate/delegate/serialization_weight_cache:cache_builder",
         "//ml_drift_delegate/delegate/serialization_weight_cache:file_util",
@@ -435,8 +513,6 @@ cc_library(
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/crc:crc32c",
         "@com_google_absl//absl/log:absl_log",
-        "@com_google_absl//absl/random",
-        "@com_google_absl//absl/random:distributions",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",

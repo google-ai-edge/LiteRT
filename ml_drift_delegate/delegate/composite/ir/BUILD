@@ -310,6 +310,7 @@ cc_library(
     srcs = ["litert_op_selector.cc"],
     hdrs = ["litert_op_selector.h"],
     deps = [
+        "//ml_drift_delegate/delegate:ml_drift_custom_op_registry_bridge",
         "//ml_drift_delegate/delegate/composite:add_values_to_cache_kernel",
         "//ml_drift_delegate/delegate/composite:block_ffw_kernel",
         "//ml_drift_delegate/delegate/composite:block_ffw_parser",

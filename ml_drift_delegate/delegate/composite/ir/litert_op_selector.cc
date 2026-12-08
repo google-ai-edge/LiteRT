@@ -14,6 +14,7 @@
 
 #include "ml_drift_delegate/delegate/composite/ir/litert_op_selector.h"
 
+#include <any>
 #include <cstddef>
 #include <memory>
 #include <utility>
@@ -51,6 +52,7 @@
 #include "ml_drift_delegate/delegate/composite/sparse_sdpa_transposed_kernel.h"
 #include "ml_drift_delegate/delegate/composite/sparse_sdpa_transposed_parser.h"
 #include "ml_drift_delegate/delegate/composite/symmetric_quantized_fully_connected.h"
+#include "ml_drift_delegate/delegate/ml_drift_custom_op_registry_bridge.h"
 
 namespace litert::ml_drift::ir {
 
@@ -126,6 +128,11 @@ absl::Status LiteRtOpSelector::GPUOperationFromNode(
     const std::vector<const ::ml_drift::ir::IrTensor*>& outputs,
     const ::ml_drift::ir::IrOp& op,
     ::ml_drift::GpuModelBuilder* model_builder) {
+  if (const auto* custom_op =
+          std::any_cast<RegisteredMlDriftCustomOp>(&op.attr)) {
+    return BuildRegisteredMlDriftCustomOp(*custom_op, inputs, outputs,
+                                      model_builder);
+  }
   if (op.name == "add_values_to_cache") {
     ::ml_drift::OperationDef cache_op_def = op_def;
     std::vector<const ::ml_drift::ir::IrTensor*> cache_inputs =
