@@ -64,12 +64,6 @@ absl::StatusOr<mlir::TensorType> GetTensorType(const tflite::TensorT& tensor,
                                                bool is_intermediate = false,
                                                bool get_storage = false);
 
-// Returns true if `tensor` is quantized with `BlockwiseQuantization` with a
-// non-empty `block_shape`. Such tensors are imported with a
-// `!tfl.blockwise_quant` element type. Blockwise quantized tensors that only
-// set the legacy `block_size` are not covered.
-bool IsBlockwiseQuantizedWithBlockShape(const tflite::TensorT& tensor);
-
 // Returns true if `tensor` has `BlockwiseQuantization` details (either with an
 // explicit `block_shape` or with legacy `block_size`). Such tensors must be
 // imported with a `!tfl.blockwise_quant` element type via

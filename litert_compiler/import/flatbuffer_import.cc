@@ -29,9 +29,10 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
-#include "absl/log/log.h"  // from @com_google_absl
+#include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
@@ -502,7 +503,7 @@ Status ParseDebugMetadata(Builder builder, const char* data, size_t size,
       LITERT_COMPILER_RETURN_IF_ERROR(ParseAndBuildLocation(
           builder, conversion_debug_metadata, debug_metadata_var));
     } else {
-      LOG(WARNING) << "Unsupported DebugMetadataType: " << types->Get(i);
+      ABSL_LOG(WARNING) << "Unsupported DebugMetadataType: " << types->Get(i);
     }
   }
 
@@ -682,12 +683,45 @@ std::string GetMlirOpName(const tflite::OperatorT& op,
   return mlir::litert_compiler::GetMlirOpNameFromOpCode(op_code);
 }
 
+// Returns the type of `tensor`, a function argument, function result or op
+// output of the subgraph whose tensors are `subgraph_tensors`. Blockwise
+// quantized tensors get a `!tfl.blockwise_quant` element type whose scales and
+// zero points are read from other tensors of the subgraph with
+// `get_tensor_buffer`. Fails if the scales or zero points of a blockwise
+// quantized tensor are not constant buffers of the flatbuffer.
+StatusOr<mlir::TensorType> GetTensorTypeInSubgraph(
+    const tflite::TensorT& tensor, Builder builder, bool is_constant,
+    const std::vector<std::unique_ptr<tflite::TensorT>>& subgraph_tensors,
+    tfl::TensorBufferResolver get_tensor_buffer) {
+  if (!tfl::HasBlockwiseQuantization(tensor)) {
+    return tfl::GetTensorType(tensor, builder, is_constant);
+  }
+  LITERT_COMPILER_ASSIGN_OR_RETURN(
+      mlir::TensorType type, tfl::GetTensorType(tensor, builder, is_constant,
+                                                /*is_intermediate=*/false,
+                                                /*get_storage=*/true));
+  auto ranked_type = mlir::dyn_cast<mlir::RankedTensorType>(type);
+  if (!ranked_type) {
+    return absl::InvalidArgumentError(
+        "Blockwise quantized tensor must be ranked.");
+  }
+  LITERT_COMPILER_ASSIGN_OR_RETURN(
+      mlir::Type element_type,
+      tfl::GetBlockwiseQuantizedType(tensor, ranked_type.getShape(), builder,
+                                     ranked_type.getElementType(),
+                                     subgraph_tensors, get_tensor_buffer));
+  return ranked_type.clone(element_type);
+}
+
 StatusOr<Operation*> BuildExternalConstOpWithBufferIndex(
     const tflite::TensorT& tensor, int32_t buffer_index, OpBuilder builder,
-    Location loc) {
-  LITERT_COMPILER_ASSIGN_OR_RETURN(mlir::TensorType type,
-                                   tfl::GetTensorType(tensor, builder,
-                                                      /*is_constant=*/true));
+    Location loc,
+    const std::vector<std::unique_ptr<tflite::TensorT>>& subgraph_tensors,
+    tfl::TensorBufferResolver get_tensor_buffer) {
+  LITERT_COMPILER_ASSIGN_OR_RETURN(
+      mlir::TensorType type,
+      GetTensorTypeInSubgraph(tensor, builder, /*is_constant=*/true,
+                              subgraph_tensors, get_tensor_buffer));
   auto shaped_type = llvm::dyn_cast<mlir::RankedTensorType>(type);
   if (!shaped_type) {
     return absl::InternalError("Constant doesn't have a shape");
@@ -701,10 +735,13 @@ StatusOr<Operation*> BuildExternalConstOpWithBufferIndex(
 
 StatusOr<Operation*> BuildExternalConstOpWithExternalBuffer(
     const tflite::ModelT& model, const tflite::TensorT& tensor,
-    OpBuilder builder, Location loc) {
-  LITERT_COMPILER_ASSIGN_OR_RETURN(mlir::TensorType type,
-                                   tfl::GetTensorType(tensor, builder,
-                                                      /*is_constant=*/true));
+    OpBuilder builder, Location loc,
+    const std::vector<std::unique_ptr<tflite::TensorT>>& subgraph_tensors,
+    tfl::TensorBufferResolver get_tensor_buffer) {
+  LITERT_COMPILER_ASSIGN_OR_RETURN(
+      mlir::TensorType type,
+      GetTensorTypeInSubgraph(tensor, builder, /*is_constant=*/true,
+                              subgraph_tensors, get_tensor_buffer));
   auto shaped_type = llvm::dyn_cast<mlir::RankedTensorType>(type);
   if (!shaped_type) {
     return absl::InternalError("Constant doesn't have a shape");
@@ -808,8 +845,8 @@ static StatusOr<std::vector<int32_t>> ConvertSparseIndexVector(
     }
     const auto& inputs = vec->values;
     std::vector<int32_t> outputs(inputs.size());
-    std::transform(inputs.begin(), inputs.end(), outputs.begin(),
-                   [](auto x) { return static_cast<int32_t>(x); });
+    absl::c_transform(inputs, outputs.begin(),
+                      [](auto x) { return static_cast<int32_t>(x); });
     return outputs;
   } else if (sparse_index_vector.type ==
              tflite::SparseIndexVector_Uint8Vector) {
@@ -819,8 +856,8 @@ static StatusOr<std::vector<int32_t>> ConvertSparseIndexVector(
     }
     const auto& inputs = vec->values;
     std::vector<int32_t> outputs(inputs.size());
-    std::transform(inputs.begin(), inputs.end(), outputs.begin(),
-                   [](auto x) { return static_cast<int32_t>(x); });
+    absl::c_transform(inputs, outputs.begin(),
+                      [](auto x) { return static_cast<int32_t>(x); });
     return outputs;
   } else {
     return absl::UnimplementedError("Unsupported SparseIndexVector type");
@@ -946,7 +983,7 @@ static StatusOr<Operation*> BuildSparseConstOp(const tflite::TensorT& tensor,
 // Builds the constant op for `tensor`, whose data is `buffer`.
 // `subgraph_tensors` and `get_tensor_buffer` give access to the other tensors
 // of the subgraph; they are only needed for tensors whose quantization
-// parameters live in other tensors (N-D blockwise quantization).
+// parameters live in other tensors (blockwise quantization).
 StatusOr<Operation*> BuildConstOp(
     const tflite::TensorT& tensor, llvm::ArrayRef<uint8_t> buffer,
     bool is_variable, OpBuilder builder, Location loc,
@@ -973,7 +1010,7 @@ StatusOr<Operation*> BuildConstOp(
   }
 
   mlir::ElementsAttr value;
-  if (tfl::IsBlockwiseQuantizedWithBlockShape(tensor)) {
+  if (tfl::HasBlockwiseQuantization(tensor)) {
     if (subgraph_tensors == nullptr || !get_tensor_buffer.has_value()) {
       return absl::InternalError(
           "Blockwise quantized constants need access to the subgraph "
@@ -1263,37 +1300,6 @@ Status AddOpIntermediatesForLstm(
     }
   }
   return absl::OkStatus();
-}
-
-// Returns the type of `tensor`, a function argument, function result or op
-// output of the subgraph whose tensors are `subgraph_tensors`. Blockwise
-// quantized tensors get a `!tfl.blockwise_quant` element type whose scales and
-// zero points are read from other tensors of the subgraph with
-// `get_tensor_buffer`. Fails if the scales or zero points of a blockwise
-// quantized tensor are not constant buffers of the flatbuffer.
-StatusOr<mlir::TensorType> GetTensorTypeInSubgraph(
-    const tflite::TensorT& tensor, Builder builder, bool is_constant,
-    const std::vector<std::unique_ptr<tflite::TensorT>>& subgraph_tensors,
-    tfl::TensorBufferResolver get_tensor_buffer) {
-  if (!tfl::IsBlockwiseQuantizedWithBlockShape(tensor)) {
-    return tfl::GetTensorType(tensor, builder, is_constant);
-  }
-  LITERT_COMPILER_ASSIGN_OR_RETURN(
-      mlir::TensorType type, tfl::GetTensorType(tensor, builder,
-                                                /*is_constant=*/false,
-                                                /*is_intermediate=*/false,
-                                                /*get_storage=*/true));
-  auto ranked_type = mlir::dyn_cast<mlir::RankedTensorType>(type);
-  if (!ranked_type) {
-    return absl::InvalidArgumentError(
-        "Blockwise quantized tensor must be ranked.");
-  }
-  LITERT_COMPILER_ASSIGN_OR_RETURN(
-      mlir::Type element_type,
-      tfl::GetBlockwiseQuantizedType(tensor, ranked_type.getShape(), builder,
-                                     ranked_type.getElementType(),
-                                     subgraph_tensors, get_tensor_buffer));
-  return ranked_type.clone(element_type);
 }
 
 // TODO(krzysd) Handle function calls
@@ -1941,8 +1947,9 @@ StatusOr<FuncOp> ConvertSubgraph(
     StatusOr<Operation*> op_or_err;
     // Check if constant tensor is stored outside of the flatbuffers.
     if (const_tensor.external_buffer != 0) {
-      op_or_err = BuildExternalConstOpWithExternalBuffer(model, const_tensor,
-                                                         op_builder, const_loc);
+      op_or_err = BuildExternalConstOpWithExternalBuffer(
+          model, const_tensor, op_builder, const_loc, subgraph.tensors,
+          get_tensor_buffer);
     } else if (use_external_constant) {
       if (!IsValidIndex(const_tensor.buffer, buffers)) {
         auto err = absl::InvalidArgumentError(
@@ -1951,7 +1958,8 @@ StatusOr<FuncOp> ConvertSubgraph(
         return emitError(const_loc, err.ToString()), err;
       }
       op_or_err = BuildExternalConstOpWithBufferIndex(
-          const_tensor, const_tensor.buffer, op_builder, const_loc);
+          const_tensor, const_tensor.buffer, op_builder, const_loc,
+          subgraph.tensors, get_tensor_buffer);
     } else if (auto buffer_or = get_tensor_buffer(tensor_index);
                !buffer_or.ok()) {
       op_or_err = buffer_or.status();
@@ -2532,7 +2540,7 @@ OwningOpRef<mlir::ModuleOp> mlir::litert_compiler::FlatBufferToMlir(
       return emitError(base_loc, "null metadata entry"), nullptr;
     }
     if (metadata->name == kModelControlDependenciesMetadataKey) {
-      LOG(WARNING) << "Ignoring the control dependencies of the model.";
+      ABSL_LOG(WARNING) << "Ignoring the control dependencies of the model.";
       continue;
     }
 
