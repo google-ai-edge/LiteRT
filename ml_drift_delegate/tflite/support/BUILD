@@ -369,11 +369,14 @@ cc_library(
     hdrs = ["support_embedding_lookup.h"],
     deps = [
         ":support_aux",
+        "//ml_drift_delegate/tflite:model_builder_helper",
+        "//tflite:framework",
         "//tflite/c:common",
         "//tflite/core/c:private_common",
         "//tflite/kernels:kernel_util",
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
     ],
 )
@@ -1157,6 +1160,8 @@ cc_test(
         ":support",  # buildcleaner: keep
         "//ml_drift_delegate/tflite:ir_model_builder_helper",
         "//tflite:builtin_ops",
+        "//tflite:framework",
+        "//tflite:framework_stable",
         "//tflite/c:c_api_types",
         "//tflite/c:common",
         "//tflite/core/c:private_common",

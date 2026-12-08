@@ -160,5 +160,82 @@ INSTANTIATE_TEST_SUITE_P(
       }
     });
 
+TEST(ConvertEmbeddingLookupBlockwiseV2Test, ConvertsNonSharedConstantWeights) {
+  for (TfLiteType dtype : {kTfLiteInt2, kTfLiteInt4, kTfLiteInt8}) {
+    for (bool include_zero_point : {true, false}) {
+      constexpr int kLookups = 3;
+      constexpr int kVocabSize = 5;
+      constexpr int kEmbeddingDim = 8;
+      constexpr int kBlockCols = 4;
+      constexpr int kNumBlocks = kEmbeddingDim / kBlockCols;
+
+      const int weight_bytes =
+          dtype == kTfLiteInt2
+              ? kVocabSize * kEmbeddingDim / 4
+              : (dtype == kTfLiteInt4 ? kVocabSize * kEmbeddingDim / 2
+                                      : kVocabSize * kEmbeddingDim);
+      std::vector<uint8_t> weights_data(weight_bytes, 0x11);
+      std::vector<float> scales(kVocabSize * kNumBlocks, 0.5f);
+      std::vector<float> zps(kVocabSize * kNumBlocks, -0.5f);
+      const auto as_bytes = [](const std::vector<float>& values) {
+        const auto* bytes = reinterpret_cast<const uint8_t*>(values.data());
+        return std::vector<uint8_t>(bytes,
+                                    bytes + values.size() * sizeof(float));
+      };
+      const std::vector<uint8_t> scale_bytes = as_bytes(scales);
+      const std::vector<uint8_t> zp_bytes = as_bytes(zps);
+
+      SingleOpInterpreterBuilder model(kTfLiteBuiltinEmbeddingLookup,
+                                       /*version=*/6);
+      model.AddInput(kTfLiteInt32, {kLookups});
+      model.AddConstInput(dtype, {kVocabSize, kEmbeddingDim}, weights_data);
+      model.AddConstInput(kTfLiteFloat32, {kVocabSize, kNumBlocks},
+                          scale_bytes);
+      if (include_zero_point) {
+        model.AddConstInput(kTfLiteFloat32, {kVocabSize, kNumBlocks}, zp_bytes);
+      }
+      model.AddOutput(kTfLiteFloat32, {kLookups, kEmbeddingDim});
+
+      std::unique_ptr<::tflite::Interpreter> interpreter = model.Build({0, 1});
+      ASSERT_NE(interpreter, nullptr);
+
+      TfLiteTensor* weights = interpreter->tensor(1);
+      TfLiteQuantizationFree(&weights->quantization);
+      auto* bw_params = static_cast<TfLiteBlockwiseQuantizationV2*>(
+          std::calloc(1, sizeof(TfLiteBlockwiseQuantizationV2)));
+      bw_params->scale = 2;
+      bw_params->zero_point = include_zero_point ? 3 : kTfLiteOptionalTensor;
+      bw_params->block_shape = TfLiteIntArrayCreate(2);
+      bw_params->block_shape->data[0] = 1;
+      bw_params->block_shape->data[1] = kBlockCols;
+      weights->quantization.type = kTfLiteBlockwiseQuantizationV2;
+      weights->quantization.params = bw_params;
+
+      TfLiteDelegate* delegate = CreateStubDelegate();
+      ASSERT_NE(delegate, nullptr);
+      ASSERT_EQ(interpreter->ModifyGraphWithDelegate(delegate), kTfLiteOk);
+
+      const ::ml_drift::ir::IrModel* ir_model = GetIrModel(delegate);
+      ASSERT_NE(ir_model, nullptr);
+      ASSERT_EQ(ir_model->ops().size(), 1);
+      const auto* attr = std::any_cast<::ml_drift::EmbeddingLookupAttributes>(
+          &ir_model->op(0)->attr);
+      ASSERT_NE(attr, nullptr);
+      EXPECT_EQ(attr->original_weights_shape,
+                ::ml_drift::OHWI(kVocabSize, 1, 1, kEmbeddingDim));
+      EXPECT_EQ(attr->weights_scale.shape,
+                ::ml_drift::OHWI(kVocabSize, 1, 1, kNumBlocks));
+      EXPECT_EQ(attr->weights_scale.data, scales);
+      EXPECT_EQ(attr->weights_zero_point.shape,
+                ::ml_drift::OHWI(kVocabSize, 1, 1, kNumBlocks));
+      EXPECT_EQ(attr->weights_zero_point.data,
+                include_zero_point
+                    ? zps
+                    : std::vector<float>(kVocabSize * kNumBlocks, 0.0f));
+      DeleteStubDelegate(delegate);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace litert::ml_drift::ir

@@ -877,6 +877,85 @@ TEST_F(IrModelBuilderTest, ConfiguresSharedBlockwiseV2CenteredInt2FC) {
   }
 }
 
+TEST_F(IrModelBuilderTest, ConfiguresSharedBlockwiseV2EmbeddingLookup) {
+  constexpr int kWeightsIndex = 1;
+  constexpr int kGlobalId = 42;
+  constexpr int kVocabSize = 5;
+  constexpr int kEmbeddingDim = 8;
+  constexpr int kBlockCols = 4;
+  constexpr int kNumBlocks = kEmbeddingDim / kBlockCols;
+
+  std::vector<uint8_t> scale_bytes =
+      FloatsToBytes(std::vector<float>(kVocabSize * kNumBlocks, 0.5f));
+  std::vector<uint8_t> zp_bytes =
+      FloatsToBytes(std::vector<float>(kVocabSize * kNumBlocks, -0.5f));
+  // int2 packs four elements per byte: 5 * 8 = 40 elements -> 10 bytes.
+  weights_data_.assign(kVocabSize * kEmbeddingDim / 4, 0x4E);
+
+  model_ = std::make_unique<SingleOpInterpreterBuilder>(
+      kTfLiteBuiltinEmbeddingLookup, /*version=*/6);
+  model_->AddInput(kTfLiteInt32, {3});                                // id 0
+  model_->AddConstInput(kTfLiteInt2, {kVocabSize, kEmbeddingDim},
+                        weights_data_);                               // id 1
+  model_->AddConstInput(kTfLiteFloat32, {kVocabSize, kNumBlocks},
+                        scale_bytes);                                 // id 2
+  model_->AddConstInput(kTfLiteFloat32, {kVocabSize, kNumBlocks},
+                        zp_bytes);                                    // id 3
+  model_->AddOutput(kTfLiteFloat32, {3, kEmbeddingDim});              // id 4
+
+  interpreter_ = model_->Build({0, 1});
+  ASSERT_NE(interpreter_, nullptr);
+
+  TfLiteTensor* weights = interpreter_->tensor(kWeightsIndex);
+  TfLiteQuantizationFree(&weights->quantization);
+  auto* bw_params = static_cast<TfLiteBlockwiseQuantizationV2*>(
+      std::calloc(1, sizeof(TfLiteBlockwiseQuantizationV2)));
+  bw_params->scale = 2;
+  bw_params->zero_point = 3;
+  bw_params->block_shape = TfLiteIntArrayCreate(2);
+  bw_params->block_shape->data[0] = 1;
+  bw_params->block_shape->data[1] = kBlockCols;
+  weights->quantization.type = kTfLiteBlockwiseQuantizationV2;
+  weights->quantization.params = bw_params;
+
+  test_data_.internal_buffer_map[kWeightsIndex] = kGlobalId;
+
+  ASSERT_EQ(interpreter_->ModifyGraphWithDelegate(&delegate_), kTfLiteOk);
+  EXPECT_TRUE(test_data_.status.ok());
+  ASSERT_EQ(test_data_.shared_tensors.size(), 1);
+
+  const ::ml_drift::ir::IrOp* el_op = nullptr;
+  for (const auto& op : test_data_.ir_model.ops()) {
+    if (op->name == ToString(::ml_drift::OperationType::kEmbeddingLookup)) {
+      el_op = op.get();
+    }
+  }
+  ASSERT_NE(el_op, nullptr);
+
+  const auto& attr =
+      std::any_cast<const ::ml_drift::EmbeddingLookupAttributes&>(el_op->attr);
+  EXPECT_EQ(attr.weights_type,
+            ::ml_drift::EmbeddingLookupAttributes::WeightsType::kInt2);
+  EXPECT_EQ(attr.original_weights_shape,
+            ::ml_drift::OHWI(kVocabSize, 1, 1, kEmbeddingDim));
+  EXPECT_EQ(attr.scale_zp_shape,
+            ::ml_drift::OHWI(kVocabSize, 1, 1, kNumBlocks));
+  EXPECT_TRUE(
+      (std::holds_alternative<
+          ::ml_drift::Tensor<::ml_drift::OHWI, ::ml_drift::DataType::kUint8>>(
+          attr.weights)));
+
+  bool found_shared_weights = false;
+  for (const auto& tensor : test_data_.ir_model.tensors()) {
+    if (tensor->buffer_source.is_shared) {
+      found_shared_weights = true;
+      EXPECT_FALSE(test_data_.shared_tensors.at(tensor->id).dequant_forced);
+      EXPECT_TRUE(tensor->consumers.contains(el_op->id));
+    }
+  }
+  EXPECT_TRUE(found_shared_weights);
+}
+
 TEST_F(IrModelBuilderTest,
        FallsBackToHostDequantForSharedBlockwiseV2UnevenBlocks) {
   constexpr int kWeightsIndex = 1;

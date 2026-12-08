@@ -736,6 +736,30 @@ std::vector<float> ReadBlockwiseV2WeightsParam(
   return values;
 }
 
+absl::Status ValidateBlockwiseV2EmbeddingWeights(
+    const TfLiteTensor* tensors, size_t tensors_size,
+    const TfLiteTensor& weights, BlockwiseV2WeightsInfo* info) {
+  if (weights.dims == nullptr || weights.dims->size != 2) {
+    return absl::InvalidArgumentError(
+        "EMBEDDING_LOOKUP: Expected 2D weights for N-D blockwise "
+        "quantization.");
+  }
+  ABSL_ASSIGN_OR_RETURN(const BlockwiseV2Params params,
+                        GetBlockwiseV2Params(tensors, tensors_size, weights));
+  BlockwiseV2WeightsInfo local_info;
+  ABSL_RETURN_IF_ERROR(GetBlockwiseV2WeightsInfo(weights, params, &local_info));
+  if (local_info.scale_shape.i > 1 &&
+      (local_info.weights_shape.i / local_info.scale_shape.i) % 4 != 0) {
+    return absl::UnimplementedError(
+        "EMBEDDING_LOOKUP: Blockwise quantization block size along channels "
+        "must be a multiple of 4.");
+  }
+  if (info != nullptr) {
+    *info = local_info;
+  }
+  return absl::OkStatus();
+}
+
 namespace {
 
 struct Fp16QuantizedGraphState {

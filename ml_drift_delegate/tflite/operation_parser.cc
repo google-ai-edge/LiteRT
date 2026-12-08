@@ -349,7 +349,8 @@ absl::Status PreCheckReadQuantizedValueByTensorIdx(const TfLiteContext* context,
         tensor_idx));
   }
   if (tflite_tensor->quantization.type != kTfLiteAffineQuantization &&
-      tflite_tensor->quantization.type != kTfLiteBlockwiseQuantization) {
+      tflite_tensor->quantization.type != kTfLiteBlockwiseQuantization &&
+      tflite_tensor->quantization.type != kTfLiteBlockwiseQuantizationV2) {
     return absl::InvalidArgumentError(absl::StrCat(
         "PreCheckReadQuantizedValueByTensorIdx: Tensor is not quantized: ",
         tensor_idx));
@@ -361,7 +362,8 @@ absl::Status PreCheckReadQuantizedValueByTensorIdx(const TfLiteContext* context,
         "Expected Int8, Int4, or Int2 quantized tensor: " +
         std::to_string(tensor_idx));
   }
-  if (tflite_tensor->dims->size != 2 && tflite_tensor->dims->size != 4) {
+  if (tflite_tensor->dims == nullptr ||
+      (tflite_tensor->dims->size != 2 && tflite_tensor->dims->size != 4)) {
     return absl::InvalidArgumentError(
         absl::StrCat("PreCheckReadQuantizedValueByTensorIdx: Expected 2D or 4D "
                      "quantized tensor: ",

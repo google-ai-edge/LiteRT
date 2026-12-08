@@ -3437,6 +3437,22 @@ class ElementwiseOperationParser : public TFLiteOperationParser {
   ::ml_drift::OperationType operation_type_;
 };
 
+absl::Status ValidateWeightsShared(const TfLiteContext* context,
+                                   int weights_tensor_idx) {
+  const auto* subgraph =
+      static_cast<const ::tflite::Subgraph*>(context->impl_);
+  const bool is_shared =
+      subgraph != nullptr &&
+      (subgraph->GetTensorBufferIdentifiers().count(weights_tensor_idx) > 0 ||
+       subgraph->GetExternalTensorBufferIdentifiers().count(
+           weights_tensor_idx) > 0);
+  if (!is_shared) {
+    return absl::InvalidArgumentError(
+        "EMBEDDING_LOOKUP: Use external weights for blockwise quantization.");
+  }
+  return absl::OkStatus();
+}
+
 class EmbeddingLookupOperationParser : public TFLiteOperationParser {
   enum { kInputSrcId, kInputWeightsId, kInputScaleId, kInputZeroPointId };
 
@@ -3469,20 +3485,24 @@ class EmbeddingLookupOperationParser : public TFLiteOperationParser {
           GetTensorId(context, node, kInputWeightsId, &weights_tensor_idx));
       ABSL_RETURN_IF_ERROR(
           PreCheckReadQuantizedValueByTensorIdx(context, weights_tensor_idx));
-      if (weights_tensor->quantization.type == kTfLiteBlockwiseQuantization) {
+      if (weights_tensor->quantization.type == kTfLiteBlockwiseQuantizationV2) {
         const auto* subgraph =
             static_cast<const ::tflite::Subgraph*>(context->impl_);
-        const bool is_shared =
+        const bool is_external_weight =
             subgraph != nullptr &&
-            (subgraph->GetTensorBufferIdentifiers().count(weights_tensor_idx) >
-                 0 ||
-             subgraph->GetExternalTensorBufferIdentifiers().count(
-                 weights_tensor_idx) > 0);
-        if (!is_shared) {
+            subgraph->GetExternalTensorBufferIdentifiers().count(
+                weights_tensor_idx) > 0;
+        if (!tflite::IsConstantTensor(weights_tensor) && !is_external_weight) {
           return absl::InvalidArgumentError(
-              "EMBEDDING_LOOKUP: Use external weights for blockwise "
+              "EMBEDDING_LOOKUP: Expected constant weights for N-D blockwise "
               "quantization.");
         }
+        ABSL_RETURN_IF_ERROR(ValidateBlockwiseV2EmbeddingWeights(
+            context->tensors, context->tensors_size, *weights_tensor));
+      } else if (weights_tensor->quantization.type ==
+                 kTfLiteBlockwiseQuantization) {
+        ABSL_RETURN_IF_ERROR(
+            ValidateWeightsShared(context, weights_tensor_idx));
       }
     } else if (weights_tensor->type != kTfLiteFloat32) {
       return absl::InvalidArgumentError(
@@ -3547,6 +3567,16 @@ class EmbeddingLookupOperationParser : public TFLiteOperationParser {
                 weights_tensor.quantization.params);
         attr.scale_zp_shape.i =
             attr.original_weights_shape.i / qparams->blocksize;
+      } else if (weights_tensor.quantization.type ==
+                 kTfLiteBlockwiseQuantizationV2) {
+        const absl::StatusOr<BlockwiseV2Params> params = GetBlockwiseV2Params(
+            reader->GetTensors().data(), reader->GetTensors().size(),
+            weights_tensor);
+        ABSL_QCHECK_OK(params.status());
+        BlockwiseV2WeightsInfo info;
+        ABSL_QCHECK_OK(
+            GetBlockwiseV2WeightsInfo(weights_tensor, *params, &info));
+        attr.scale_zp_shape = info.scale_shape;
       }
 
       graph->AddConsumer(node->id, weights_val->id);
@@ -3556,23 +3586,27 @@ class EmbeddingLookupOperationParser : public TFLiteOperationParser {
                               /*layout=*/std::nullopt);
       node->operation.attributes = std::move(attr);
     } else {
-      TfLiteAffineQuantization* quantization_data = nullptr;
-      if (weights_tensor.quantization.type == kTfLiteAffineQuantization) {
-        quantization_data = reinterpret_cast<TfLiteAffineQuantization*>(
-            weights_tensor.quantization.params);
-      } else if (weights_tensor.quantization.type ==
-                 kTfLiteBlockwiseQuantization) {
-        ABSL_LOG(FATAL) << "EMBEDDING_LOOKUP: Use external weights for "
-                           "blockwise quantization.";
-      }
-      if (weights_tensor.type == kTfLiteInt8) {
-        SetInt8Attributes(reader, node, quantization_data);
-      } else if (weights_tensor.type == kTfLiteInt4) {
-        SetInt4Attributes(reader, node, quantization_data);
-      } else if (weights_tensor.type == kTfLiteInt2) {
-        SetInt2Attributes(reader, node, quantization_data);
-      } else if (weights_tensor.type == kTfLiteFloat32) {
-        SetFloat32Attributes(reader, node, quantization_data);
+      if (weights_tensor.quantization.type == kTfLiteBlockwiseQuantizationV2) {
+        SetBlockwiseV2Attributes(reader, node, weights_tensor);
+      } else {
+        TfLiteAffineQuantization* quantization_data = nullptr;
+        if (weights_tensor.quantization.type == kTfLiteAffineQuantization) {
+          quantization_data = reinterpret_cast<TfLiteAffineQuantization*>(
+              weights_tensor.quantization.params);
+        } else if (weights_tensor.quantization.type ==
+                   kTfLiteBlockwiseQuantization) {
+          ABSL_LOG(FATAL) << "EMBEDDING_LOOKUP: Use external weights for "
+                             "blockwise quantization.";
+        }
+        if (weights_tensor.type == kTfLiteInt8) {
+          SetInt8Attributes(reader, node, quantization_data);
+        } else if (weights_tensor.type == kTfLiteInt4) {
+          SetInt4Attributes(reader, node, quantization_data);
+        } else if (weights_tensor.type == kTfLiteInt2) {
+          SetInt2Attributes(reader, node, quantization_data);
+        } else if (weights_tensor.type == kTfLiteFloat32) {
+          SetFloat32Attributes(reader, node, quantization_data);
+        }
       }
     }
 
@@ -3580,6 +3614,53 @@ class EmbeddingLookupOperationParser : public TFLiteOperationParser {
   }
 
  private:
+  void SetBlockwiseV2Attributes(ObjectReader* reader, ::ml_drift::Node* node,
+                                const TfLiteTensor& weights_tensor) {
+    const absl::StatusOr<BlockwiseV2Params> params = GetBlockwiseV2Params(
+        reader->GetTensors().data(), reader->GetTensors().size(),
+        weights_tensor);
+    ABSL_QCHECK_OK(params.status());
+    BlockwiseV2WeightsInfo info;
+    ABSL_QCHECK_OK(GetBlockwiseV2WeightsInfo(weights_tensor, *params, &info));
+
+    ::ml_drift::EmbeddingLookupAttributes attr;
+    attr.original_weights_shape = info.weights_shape;
+    attr.weights_scale.shape = info.scale_shape;
+    attr.weights_scale.data =
+        ReadBlockwiseV2WeightsParam(weights_tensor, *params->scale, info);
+    attr.weights_zero_point.shape = info.scale_shape;
+    attr.weights_zero_point.data =
+        params->zero_point != nullptr
+            ? ReadBlockwiseV2WeightsParam(weights_tensor, *params->zero_point,
+                                          info)
+            : std::vector<float>(info.scale_shape.DimensionsProduct(), 0.0f);
+
+    if (weights_tensor.type == kTfLiteInt8) {
+      ::ml_drift::Tensor<::ml_drift::HW, ::ml_drift::DataType::kInt8>
+          lookup_tensor;
+      reader->ReadTensor(1, &lookup_tensor, ReadTensorFlags::kExtraBytes);
+      attr.weights_type =
+          ::ml_drift::EmbeddingLookupAttributes::WeightsType::kInt8;
+      auto& weights = attr.weights.emplace<
+          ::ml_drift::Tensor<::ml_drift::OHWI, ::ml_drift::DataType::kInt8>>();
+      weights.shape = info.weights_shape;
+      weights.data = std::move(lookup_tensor.data);
+    } else {
+      ::ml_drift::Tensor<::ml_drift::HW, ::ml_drift::DataType::kUint8>
+          lookup_tensor;
+      reader->ReadTensor(1, &lookup_tensor, ReadTensorFlags::kExtraBytes);
+      attr.weights_type =
+          weights_tensor.type == kTfLiteInt4
+              ? ::ml_drift::EmbeddingLookupAttributes::WeightsType::kInt4
+              : ::ml_drift::EmbeddingLookupAttributes::WeightsType::kInt2;
+      auto& weights = attr.weights.emplace<
+          ::ml_drift::Tensor<::ml_drift::OHWI, ::ml_drift::DataType::kUint8>>();
+      weights.shape = info.weights_shape;
+      weights.data = std::move(lookup_tensor.data);
+    }
+    node->operation.attributes = std::move(attr);
+  }
+
   // TODO: b/352629255 - Refactor the code to remove duplication.
   void SetInt2Attributes(ObjectReader* reader, ::ml_drift::Node* node,
                          TfLiteAffineQuantization* quantization_data) {

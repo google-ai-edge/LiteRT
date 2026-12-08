@@ -291,6 +291,13 @@ std::vector<float> ReadBlockwiseV2WeightsParam(
     const TfLiteTensor& tensor, const TfLiteTensor& param,
     const BlockwiseV2WeightsInfo& info);
 
+// Validates 2D `kTfLiteBlockwiseQuantizationV2` weights for `EMBEDDING_LOOKUP`,
+// including the 4-aligned channel block constraint required by ML Drift's
+// grouped embedding lookup kernels (`scale_shape.i > 1`).
+absl::Status ValidateBlockwiseV2EmbeddingWeights(
+    const TfLiteTensor* tensors, size_t tensors_size,
+    const TfLiteTensor& weights, BlockwiseV2WeightsInfo* info = nullptr);
+
 // Returns the indices of internal (non-constant, non-variable, non-graph-I/O,
 // non-partition-I/O) 8-bit per-tensor affine-quantized tensors in
 // `delegate_params` whose dequantized float representation can safely use
