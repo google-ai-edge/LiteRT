@@ -34,6 +34,7 @@ from litert_quantizer import recipe_manager
 from litert_quantizer.utils import histogram_range_utils
 from litert_quantizer.utils import histogram_utils
 from litert_quantizer.utils import test_utils
+from litert_quantizer.utils import tfl_flatbuffer_utils
 from litert_quantizer.utils import tfl_interpreter_utils
 from ai_edge_litert import _pywrap_tfl_calibration  # pylint: disable=g-direct-tensorflow-import
 
@@ -1058,6 +1059,32 @@ class CalibrationModesComparisonTest(parameterized.TestCase):
     cached_output = calib_nosig.get_cached_output()
     self.assertLen(cached_output, 1)
     self.assertEqual(list(cached_output[0]), ["StatefulPartitionedCall:0"])
+
+  def test_preserve_all_tensors_passes_subgraph_name_to_get_op_scope(self):
+    model_path = str(
+        pathlib.Path(TEST_DATA_PREFIX_PATH)
+        / "tests/models/simple_composite.tflite"
+    )
+    model = tfl_flatbuffer_utils.read_model(model_path)
+    expected_sg_names = {sg.name for sg in model.subgraphs}
+    calib_data = self._get_random_input_data(model_path)
+    calib = calibrator.Calibrator(
+        model_path, mode=_CalibrationMode.CALIBRATION_PRESERVE_ALL_TENSORS
+    )
+    with mock.patch.object(
+        tfl_flatbuffer_utils,
+        "get_op_scope",
+        autospec=True,
+        wraps=tfl_flatbuffer_utils.get_op_scope,
+    ) as mock_get_op_scope:
+      calib.calibrate(calib_data, self._recipe_manager)
+
+    self.assertNotEmpty(mock_get_op_scope.call_args_list)
+    passed_sg_names = {
+        call.kwargs["subgraph_name"]
+        for call in mock_get_op_scope.call_args_list
+    }
+    self.assertEqual(passed_sg_names, expected_sg_names)
 
 
 class CalibrationInterpreterInferenceModeTest(absltest.TestCase):
