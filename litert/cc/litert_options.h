@@ -292,7 +292,11 @@ class Options {
     return {};
   }
 
+  /// @internal
   /// Sets the weight loader owned by the client and used for the model.
+  /// @warning This is for internal use only. It is not ABI-stable and is
+  /// supported only when the client and the LiteRT runtime are built from the
+  /// same source.
   /// @param weight_loader The weight loader to be used for the model.
   /// @return An `Expected` object that is empty on success, or contains an
   /// error.
@@ -310,10 +314,14 @@ class Options {
   }
 
 #ifndef LITERT_NO_ABSL
+  /// @internal
   /// Sets the in-memory weights map owned by the client and used for the model.
   ///
   /// This extension uses Abseil container and span types and is therefore only
   /// available in the default C++ API mode.
+  /// @warning This is for internal use only. It is not ABI-stable and is
+  /// supported only when the client and the LiteRT runtime are built from the
+  /// same source.
   /// @param map The weight map mapping group names to contiguous buffers.
   /// @return An `Expected` object that is empty on success, or contains an
   /// error.
@@ -332,6 +340,7 @@ class Options {
   }
 #endif  // LITERT_NO_ABSL
 
+  /// @internal
   /// Sets the uploader of the model's external weights to WebGPU buffers on the
   /// web, for the weights that are not in host memory (e.g. because they are
   /// streamed). Without one, the process-wide callback registered with
@@ -343,6 +352,9 @@ class Options {
   /// an uploader that can only upload once should fail gracefully afterwards.
   /// The uploader is ignored if a weight loader is set with
   /// `SetWeightLoader()`, or unless built for the web with WebGPU support.
+  /// @warning This is for internal use only. It is not ABI-stable and is
+  /// supported only when the client and the LiteRT runtime are built from the
+  /// same source.
   /// @param uploader The uploader of the model's external weights.
   /// @return An `Expected` object that is empty on success, or contains an
   /// error.
@@ -361,7 +373,11 @@ class Options {
     return {};
   }
 
+  /// @internal
   /// Registers a `ScopedFile` that contains all external buffer groups.
+  /// @warning This is for internal use only. It is not ABI-stable and is
+  /// supported only when the client and the LiteRT runtime are built from the
+  /// same source.
   /// @param scoped_file The file containing the external weights.
   /// @param sections A map from group names to their respective sections in the
   /// file.
