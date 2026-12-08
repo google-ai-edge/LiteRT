@@ -7357,5 +7357,213 @@ TEST(ModelBuilderTest, DequantizeAndQuantizeFp16CastsAndValidation) {
   }
 }
 
+TEST(ModelBuilderTest, BuildModelFp16QuantizedActivationPromotionAndGuards) {
+  auto make_affine_quant = [](float scale_val, int zp_val) {
+    TfLiteQuantization q = {};
+    q.type = kTfLiteAffineQuantization;
+    auto* params = static_cast<TfLiteAffineQuantization*>(
+        std::calloc(1, sizeof(TfLiteAffineQuantization)));
+    params->scale = TfLiteFloatArrayCreate(1);
+    params->scale->data[0] = scale_val;
+    params->zero_point = TfLiteIntArrayCreate(1);
+    params->zero_point->data[0] = zp_val;
+    q.params = params;
+    return q;
+  };
+
+  struct BuiltGraphResult {
+    ::ml_drift::GraphFloat32 graph;
+    absl::flat_hash_map<int, int> quant_conversion_map;
+    SharedConstTensorsMap shared_tensors;
+  };
+
+  // Builds QUANTIZE(t0 -> t1) -> FULLY_CONNECTED(t1, t2 -> t3) ->
+  // DEQUANTIZE(t3 -> t4) through BuildModel into `out`.
+  auto run_fc_build = [&](TfLiteType boundary_type, float act_scale,
+                          float weight_scale, bool provide_shared_tensors,
+                          const TensorIndexToBufferIdMap* buffer_map,
+                          const TensorIndexToExternalBufferIdMap* external_map,
+                          BuiltGraphResult& out) -> absl::Status {
+    tflite::Interpreter interpreter;
+    if (interpreter.AddTensors(5) != kTfLiteOk ||
+        interpreter.SetInputs({0}) != kTfLiteOk ||
+        interpreter.SetOutputs({4}) != kTfLiteOk ||
+        interpreter.SetTensorParametersReadWrite(0, boundary_type, "in", {1, 4},
+                                                 TfLiteQuantization{}) !=
+            kTfLiteOk ||
+        interpreter.SetTensorParametersReadWrite(
+            1, kTfLiteInt8, "q_in", {1, 4}, make_affine_quant(act_scale, 0)) !=
+            kTfLiteOk ||
+        interpreter.SetTensorParametersReadWrite(
+            2, kTfLiteInt8, "w", {4, 4}, make_affine_quant(weight_scale, 0)) !=
+            kTfLiteOk ||
+        interpreter.SetTensorParametersReadWrite(
+            3, kTfLiteInt8, "q_out", {1, 4}, make_affine_quant(act_scale, 0)) !=
+            kTfLiteOk ||
+        interpreter.SetTensorParametersReadWrite(
+            4, boundary_type, "out", {1, 4}, TfLiteQuantization{}) !=
+            kTfLiteOk) {
+      return absl::InternalError("Failed to set up the TFLite interpreter.");
+    }
+
+    TfLiteNode nodes[3] = {};
+    TfLiteRegistration regs[3] = {};
+    TfLiteFullyConnectedParams fc_params = {};
+    fc_params.activation = kTfLiteActNone;
+
+    nodes[0].inputs = TfLiteIntArrayCreate(1);
+    nodes[0].inputs->data[0] = 0;
+    nodes[0].outputs = TfLiteIntArrayCreate(1);
+    nodes[0].outputs->data[0] = 1;
+    regs[0].builtin_code = kTfLiteBuiltinQuantize;
+    regs[0].version = 4;
+
+    nodes[1].inputs = TfLiteIntArrayCreate(2);
+    nodes[1].inputs->data[0] = 1;
+    nodes[1].inputs->data[1] = 2;
+    nodes[1].outputs = TfLiteIntArrayCreate(1);
+    nodes[1].outputs->data[0] = 3;
+    nodes[1].builtin_data = &fc_params;
+    regs[1].builtin_code = kTfLiteBuiltinFullyConnected;
+    regs[1].version = 9;
+
+    nodes[2].inputs = TfLiteIntArrayCreate(1);
+    nodes[2].inputs->data[0] = 3;
+    nodes[2].outputs = TfLiteIntArrayCreate(1);
+    nodes[2].outputs->data[0] = 4;
+    regs[2].builtin_code = kTfLiteBuiltinDequantize;
+    regs[2].version = 6;
+
+    struct NodeTable {
+      TfLiteNode* nodes;
+      TfLiteRegistration* regs;
+    } table = {nodes, regs};
+
+    TfLiteContext* context = interpreter.primary_subgraph().context();
+    TfLiteContext ctx_copy = *context;
+    // Redirect GetNodeAndRegistration via a thread-local pointer so ctx_copy's
+    // impl_ stays valid for Subgraph::AddTensors inside ReadNonConstantTensor.
+    static thread_local NodeTable* current_table = nullptr;
+    current_table = &table;
+    ctx_copy.GetNodeAndRegistration = [](TfLiteContext*, int node_index,
+                                         TfLiteNode** node,
+                                         TfLiteRegistration** reg) {
+      *node = &current_table->nodes[node_index];
+      *reg = &current_table->regs[node_index];
+      return kTfLiteOk;
+    };
+
+    TfLiteDelegateParams params = {};
+    params.nodes_to_replace = TfLiteIntArrayCreate(3);
+    params.nodes_to_replace->data[0] = 0;
+    params.nodes_to_replace->data[1] = 1;
+    params.nodes_to_replace->data[2] = 2;
+    params.input_tensors = TfLiteIntArrayCreate(1);
+    params.input_tensors->data[0] = 0;
+    params.output_tensors = TfLiteIntArrayCreate(1);
+    params.output_tensors->data[0] = 4;
+
+    const absl::Status status =
+        BuildModel(&ctx_copy, &params, /*options=*/{}, &out.graph,
+                   &out.quant_conversion_map,
+                   provide_shared_tensors ? &out.shared_tensors : nullptr,
+                   buffer_map, external_map);
+    current_table = nullptr;
+
+    TfLiteIntArrayFree(params.nodes_to_replace);
+    TfLiteIntArrayFree(params.input_tensors);
+    TfLiteIntArrayFree(params.output_tensors);
+    for (int i = 0; i < 3; ++i) {
+      TfLiteIntArrayFree(nodes[i].inputs);
+      TfLiteIntArrayFree(nodes[i].outputs);
+    }
+    return status;
+  };
+
+  // 1. Shared buffer map only (with shared_tensors != nullptr): non-const INT8
+  // weight is treated as shared, so activations promote to FP16 with no kCast.
+  {
+    BuiltGraphResult res;
+    TensorIndexToBufferIdMap buffer_map = {{2, 100}};
+    ASSERT_OK(run_fc_build(kTfLiteFloat16, /*act_scale=*/0.05f,
+                           /*weight_scale=*/0.00001f,
+                           /*provide_shared_tensors=*/true, &buffer_map,
+                           /*external_map=*/nullptr, res));
+    for (const ::ml_drift::Node* node : res.graph.nodes()) {
+      EXPECT_NE(::ml_drift::OperationTypeFromString(node->operation.type),
+                ::ml_drift::OperationType::kCast);
+    }
+    int fp16_quant_values = 0;
+    for (const ::ml_drift::Value* val : res.graph.values()) {
+      if (val->quant_params.has_value()) {
+        EXPECT_EQ(val->tensor.type, ::ml_drift::DataType::kFloat16);
+        ++fp16_quant_values;
+      }
+    }
+    EXPECT_EQ(fp16_quant_values, 2);
+  }
+
+  // 2. External buffer map only (with shared_tensors != nullptr): activations
+  // promote to FP16 with no kCast.
+  {
+    BuiltGraphResult res;
+    TensorIndexToExternalBufferIdMap external_map = {{2, 200}};
+    ASSERT_OK(run_fc_build(kTfLiteFloat16, /*act_scale=*/0.05f,
+                           /*weight_scale=*/0.00001f,
+                           /*provide_shared_tensors=*/true,
+                           /*buffer_map=*/nullptr, &external_map, res));
+    for (const ::ml_drift::Node* node : res.graph.nodes()) {
+      EXPECT_NE(::ml_drift::OperationTypeFromString(node->operation.type),
+                ::ml_drift::OperationType::kCast);
+    }
+    int fp16_quant_values = 0;
+    for (const ::ml_drift::Value* val : res.graph.values()) {
+      if (val->quant_params.has_value()) {
+        EXPECT_EQ(val->tensor.type, ::ml_drift::DataType::kFloat16);
+        ++fp16_quant_values;
+      }
+    }
+    EXPECT_EQ(fp16_quant_values, 2);
+  }
+
+  // 3. shared_tensors == nullptr disables sharing (matching
+  // ObjectReader::SharingEnabled()), so the tiny-scale non-const weight falls
+  // back to runtime and taints activations to DataType::kFloat32.
+  {
+    BuiltGraphResult res;
+    TensorIndexToBufferIdMap buffer_map = {{2, 100}};
+    ASSERT_OK(run_fc_build(kTfLiteFloat16, /*act_scale=*/0.05f,
+                           /*weight_scale=*/0.00001f,
+                           /*provide_shared_tensors=*/false, &buffer_map,
+                           /*external_map=*/nullptr, res));
+    int fp32_quant_values = 0;
+    for (const ::ml_drift::Value* val : res.graph.values()) {
+      if (val->quant_params.has_value()) {
+        EXPECT_EQ(val->tensor.type, ::ml_drift::DataType::kFloat32);
+        ++fp32_quant_values;
+      }
+    }
+    EXPECT_EQ(fp32_quant_values, 3);
+  }
+
+  // 4. FP32 boundary falls back to DataType::kFloat32.
+  {
+    BuiltGraphResult res;
+    TensorIndexToBufferIdMap buffer_map = {{2, 100}};
+    ASSERT_OK(run_fc_build(kTfLiteFloat32, /*act_scale=*/0.05f,
+                           /*weight_scale=*/0.00001f,
+                           /*provide_shared_tensors=*/true, &buffer_map,
+                           /*external_map=*/nullptr, res));
+    int fp32_quant_values = 0;
+    for (const ::ml_drift::Value* val : res.graph.values()) {
+      if (val->quant_params.has_value()) {
+        EXPECT_EQ(val->tensor.type, ::ml_drift::DataType::kFloat32);
+        ++fp32_quant_values;
+      }
+    }
+    EXPECT_EQ(fp32_quant_values, 2);
+  }
+}
+
 }  // namespace
 }  // namespace litert::ml_drift

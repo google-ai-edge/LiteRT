@@ -170,7 +170,7 @@ class ObjectReader {
       absl::flat_hash_map<int, ::ml_drift::Value*>* tensor_to_value,
       absl::flat_hash_map<int, int>* quant_conversion_map,
       ::ml_drift::GraphFloat32* graph, int tensor_idx,
-      bool shared_tensor = false);
+      bool shared_tensor = false, TfLiteType dequantized_type = kTfLiteFloat32);
 
   static absl::Status ReadSharedTensor(
       TfLiteTensor* tflite_tensor,
@@ -186,7 +186,8 @@ class ObjectReader {
       const TensorIndexToBufferIdMap* tensor_to_buffer_id_map = nullptr,
       const TensorIndexToExternalBufferIdMap* tensor_to_external_buffer_id_map =
           nullptr,
-      SharedConstTensorsMap* shared_tensor_map = nullptr)
+      SharedConstTensorsMap* shared_tensor_map = nullptr,
+      const absl::flat_hash_set<int>* fp16_quantized_tensor_ids = nullptr)
       : graph_(graph),
         context_(context),
         node_(node),
@@ -194,7 +195,8 @@ class ObjectReader {
         quant_conversion_map_(quant_conversion_map),
         tensor_to_buffer_id_map_(tensor_to_buffer_id_map),
         tensor_to_external_buffer_id_map_(tensor_to_external_buffer_id_map),
-        shared_tensor_map_(shared_tensor_map) {}
+        shared_tensor_map_(shared_tensor_map),
+        fp16_quantized_tensor_ids_(fp16_quantized_tensor_ids) {}
 
   bool CanReadValue(int input_idx) const;
 
@@ -373,6 +375,10 @@ class ObjectReader {
   const TensorIndexToBufferIdMap* tensor_to_buffer_id_map_;
   const TensorIndexToExternalBufferIdMap* tensor_to_external_buffer_id_map_;
   SharedConstTensorsMap* shared_tensor_map_;
+  // Optional non-owning set of TFLite tensor IDs whose dequantized float
+  // representation should use FLOAT16 instead of FLOAT32. When non-null, must
+  // outlive this ObjectReader.
+  const absl::flat_hash_set<int>* fp16_quantized_tensor_ids_;
   // Stores the tensor index of the tensors that are allowed to be shared.
   absl::flat_hash_set<int> allowed_shared_tensors_;
 };

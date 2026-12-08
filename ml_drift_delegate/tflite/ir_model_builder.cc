@@ -21,11 +21,13 @@
 #include <utility>
 
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/functional/bind_front.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
 #include "flatbuffers/flexbuffers.h"  // from @flatbuffers
 #include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/ir_model.h"  // from @ml_drift
@@ -89,6 +91,7 @@
 // #include "ml_drift_delegate/tflite/convert/google/convert_transform_tensor_bilinear.h"
 // copybara:uncomment_end
 #include "ml_drift_delegate/tflite/ir_model_builder_helper.h"
+#include "ml_drift_delegate/tflite/model_builder_helper.h"
 #include "ml_drift_delegate/tflite/shared_const_tensor_map.h"
 #include "ml_drift_delegate/tflite/support/support.h"
 #include "tflite/builtin_ops.h"
@@ -643,7 +646,8 @@ class IrModelBuilder {
 
   ::ml_drift::ir::IrTensorId AddTensor(
       int tensor_id, ::ml_drift::ir::IrModel& ir_model,
-      ::ml_drift::ir::BufferSource buffer_source = {}) const {
+      ::ml_drift::ir::BufferSource buffer_source = {},
+      const absl::flat_hash_set<int>& fp16_quantized_tensor_ids = {}) const {
     if (tensor_id == kTfLiteOptionalTensor) {
       return ::ml_drift::ir::IrTensorId{
           static_cast<::ml_drift::ir::IrTensorId>(-1)};
@@ -659,7 +663,9 @@ class IrModelBuilder {
           static_cast<const TfLiteAffineQuantization*>(
               tflite_tensor.quantization.params);
       if (params && params->scale && params->scale->size == 1) {
-        dtype = ::ml_drift::DataType::kFloat32;
+        dtype = fp16_quantized_tensor_ids.contains(tensor_id)
+                    ? ::ml_drift::DataType::kFloat16
+                    : ::ml_drift::DataType::kFloat32;
         ::ml_drift::ir::IrQuantParams quant;
         PopulateQuantParams(tflite_tensor, &quant);
         quant_params = quant;
@@ -678,7 +684,8 @@ class IrModelBuilder {
   // tensor and added to the `shared_tensors_` map.
   void ProcessTensor(
       int tfl_tensor_id, ::ml_drift::ir::IrModel& ir_model,
-      absl::flat_hash_map<int, ::ml_drift::ir::IrTensorId>& tensor_map) const {
+      absl::flat_hash_map<int, ::ml_drift::ir::IrTensorId>& tensor_map,
+      const absl::flat_hash_set<int>& fp16_quantized_tensor_ids) const {
     // Skip optional tensors and tensors that have already been processed.
     if (tfl_tensor_id == kTfLiteOptionalTensor ||
         tensor_map.contains(tfl_tensor_id)) {
@@ -709,7 +716,8 @@ class IrModelBuilder {
     // constants map is derived from this in Build() after op conversion.
     const auto ir_tensor_id = AddTensor(
         tfl_tensor_id, ir_model,
-        ::ml_drift::ir::BufferSource{is_shared, tfl_tensor_id, global_id});
+        ::ml_drift::ir::BufferSource{is_shared, tfl_tensor_id, global_id},
+        fp16_quantized_tensor_ids);
     tensor_map[tfl_tensor_id] = ir_tensor_id;
   }
 
@@ -755,15 +763,37 @@ class IrModelBuilder {
   absl::flat_hash_map<int, ::ml_drift::ir::IrTensorId> CreateTensorMap(
       ::ml_drift::ir::IrModel& ir_model) const {
     absl::flat_hash_map<int, ::ml_drift::ir::IrTensorId> tensor_map;
+    const absl::Span<const int> graph_input_ids =
+        delegate_params_.input_tensors != nullptr
+            ? absl::MakeConstSpan(delegate_params_.input_tensors->data,
+                                  delegate_params_.input_tensors->size)
+            : absl::Span<const int>{};
+    const absl::Span<const int> graph_output_ids =
+        delegate_params_.output_tensors != nullptr
+            ? absl::MakeConstSpan(delegate_params_.output_tensors->data,
+                                  delegate_params_.output_tensors->size)
+            : absl::Span<const int>{};
+    const absl::flat_hash_set<int> fp16_quantized_tensor_ids =
+        ::litert::ml_drift::FindFp16QuantizedTensorIds(
+            context_, delegate_params_, graph_input_ids, graph_output_ids,
+            [&](int id) {
+              const size_t uid = static_cast<size_t>(id);
+              return (tensor_to_shared_buffer_id_map_ != nullptr &&
+                      tensor_to_shared_buffer_id_map_->count(uid) > 0) ||
+                     (tensor_to_external_buffer_id_map_ != nullptr &&
+                      tensor_to_external_buffer_id_map_->count(uid) > 0);
+            });
 
     const TfLiteIntArray* nodes = delegate_params_.nodes_to_replace;
     for (int i = 0; i < nodes->size; ++i) {
       const auto& [node, registration] = GetNodeInfo(i);
       for (int j = 0; j < node->inputs->size; ++j) {
-        ProcessTensor(node->inputs->data[j], ir_model, tensor_map);
+        ProcessTensor(node->inputs->data[j], ir_model, tensor_map,
+                      fp16_quantized_tensor_ids);
       }
       for (int j = 0; j < node->outputs->size; ++j) {
-        ProcessTensor(node->outputs->data[j], ir_model, tensor_map);
+        ProcessTensor(node->outputs->data[j], ir_model, tensor_map,
+                      fp16_quantized_tensor_ids);
       }
     }
     return tensor_map;

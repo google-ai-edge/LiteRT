@@ -8303,6 +8303,19 @@ absl::Status BuildModelEnforceIO(
   ABSL_RETURN_IF_ERROR(PrecreateIOTensors(
       context, graph, output_ids, quant_conversion_map, &tensor_to_value,
       /*is_output=*/true));
+  const absl::flat_hash_set<int> fp16_quantized_tensor_ids =
+      quant_conversion_map != nullptr
+          ? FindFp16QuantizedTensorIds(
+                *context, *delegate_params, filtered_input_ids, output_ids,
+                [&](int id) {
+                  if (shared_tensors == nullptr) return false;
+                  const size_t uid = static_cast<size_t>(id);
+                  return (tensor_to_buffer_id_map != nullptr &&
+                          tensor_to_buffer_id_map->count(uid) > 0) ||
+                         (tensor_to_external_buffer_id_map != nullptr &&
+                          tensor_to_external_buffer_id_map->count(uid) > 0);
+                })
+          : absl::flat_hash_set<int>{};
   for (int i = 0; i < operations.size(); ++i) {
     TfLiteNode* tflite_node;
     TfLiteRegistration* registration;
@@ -8311,7 +8324,8 @@ absl::Status BuildModelEnforceIO(
         &tflite_node, &registration));
     ObjectReader reader(graph, context, tflite_node, &tensor_to_value,
                         quant_conversion_map, tensor_to_buffer_id_map,
-                        tensor_to_external_buffer_id_map, shared_tensors);
+                        tensor_to_external_buffer_id_map, shared_tensors,
+                        &fp16_quantized_tensor_ids);
     operations[i]->Parse(tflite_node, registration, graph, &reader);
     absl::flat_hash_map<int, ::ml_drift::ValueId>
         new_value_for_variable_input_tensors =

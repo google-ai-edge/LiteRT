@@ -14,6 +14,7 @@
 
 #include "ml_drift_delegate/tflite/object_reader.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -24,6 +25,7 @@
 #include "testing/base/public/gmock.h"
 #include "testing/base/public/gunit.h"
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "ml_drift/common/data_type.h"  // from @ml_drift
@@ -520,6 +522,144 @@ TEST(TfLiteTensorToTensorTest, Int4QuantizedPerChannel) {
   TfLiteFloatArrayFree(quant_params->scale);
   TfLiteIntArrayFree(quant_params->zero_point);
   free(quant_params);
+}
+
+TEST(ObjectReaderQuantizedDtypeTest, UsesFp16WhenTensorIsInFp16Set) {
+  struct QuantReaderHarness {
+    std::unique_ptr<StubTfLiteContext> stub;
+    std::vector<TfLiteTensor> tensors;
+    size_t initial_count = 0;
+    TfLiteContext ctx = {};
+
+    explicit QuantReaderHarness(TfLiteType t0_type, TfLiteType t1_type) {
+      stub = std::make_unique<StubTfLiteContext>(
+          kTfLiteBuiltinAdd, /*op_version=*/3, /*num_inputs=*/2,
+          /*shape=*/std::vector<int>({1, 1, 1, 4}));
+      stub->QuantizeTensor(/*tensor_id=*/0, t0_type);
+      stub->QuantizeTensor(/*tensor_id=*/1, t1_type);
+      initial_count = stub->tensors_size;
+      tensors.assign(stub->tensors, stub->tensors + stub->tensors_size);
+
+      ctx = *static_cast<TfLiteContext*>(stub.get());
+      ctx.impl_ = this;
+      ctx.tensors = tensors.data();
+      ctx.tensors_size = tensors.size();
+      ctx.AddTensors = [](TfLiteContext* c, int tensors_to_add,
+                          int* first_new_tensor_index) -> TfLiteStatus {
+        auto* self = static_cast<QuantReaderHarness*>(c->impl_);
+        *first_new_tensor_index = static_cast<int>(self->tensors.size());
+        self->tensors.resize(self->tensors.size() + tensors_to_add,
+                             TfLiteTensor{});
+        c->tensors = self->tensors.data();
+        c->tensors_size = self->tensors.size();
+        return kTfLiteOk;
+      };
+      ctx.ResizeTensor = [](TfLiteContext*, TfLiteTensor* tensor,
+                            TfLiteIntArray* new_size) -> TfLiteStatus {
+        tensor->dims = new_size;
+        return kTfLiteOk;
+      };
+    }
+
+    ~QuantReaderHarness() {
+      // Only free dims allocated for appended dequantized tensors (indices >=
+      // initial_count); StubTfLiteContext frees its own tensors.
+      for (size_t i = initial_count; i < tensors.size(); ++i) {
+        TfLiteIntArrayFree(tensors[i].dims);
+      }
+    }
+  };
+
+  // INT8 and UINT8 promote to FP16 when present in fp16_ids and FP32 otherwise.
+  for (const TfLiteType quant_type : {kTfLiteInt8, kTfLiteUInt8}) {
+    QuantReaderHarness h(quant_type, quant_type);
+    ::ml_drift::GraphFloat32 graph;
+    absl::flat_hash_map<int, ::ml_drift::Value*> tensor_to_value;
+    absl::flat_hash_map<int, int> quant_conversion_map;
+    const absl::flat_hash_set<int> fp16_ids = {0};
+
+    ObjectReader reader(&graph, &h.ctx, h.stub->node(), &tensor_to_value,
+                        &quant_conversion_map,
+                        /*tensor_to_buffer_id_map=*/nullptr,
+                        /*tensor_to_external_buffer_id_map=*/nullptr,
+                        /*shared_tensor_map=*/nullptr, &fp16_ids);
+
+    const ::ml_drift::Value* v0 = reader.ReadValueByTensorIdx(0);
+    const ::ml_drift::Value* v1 = reader.ReadValueByTensorIdx(1);
+    ASSERT_NE(v0, nullptr);
+    ASSERT_NE(v1, nullptr);
+    EXPECT_EQ(v0->tensor.type, ::ml_drift::DataType::kFloat16);
+    EXPECT_EQ(v1->tensor.type, ::ml_drift::DataType::kFloat32);
+    EXPECT_TRUE(v0->quant_params.has_value());
+    EXPECT_TRUE(v1->quant_params.has_value());
+  }
+
+  // Null fp16_quantized_tensor_ids defaults to FP32.
+  {
+    QuantReaderHarness h(kTfLiteInt8, kTfLiteUInt8);
+    ::ml_drift::GraphFloat32 graph;
+    absl::flat_hash_map<int, ::ml_drift::Value*> tensor_to_value;
+    absl::flat_hash_map<int, int> quant_conversion_map;
+
+    ObjectReader reader(&graph, &h.ctx, h.stub->node(), &tensor_to_value,
+                        &quant_conversion_map);
+    const ::ml_drift::Value* v0 = reader.ReadValueByTensorIdx(0);
+    const ::ml_drift::Value* v1 = reader.ReadValueByTensorIdx(1);
+    ASSERT_NE(v0, nullptr);
+    ASSERT_NE(v1, nullptr);
+    EXPECT_EQ(v0->tensor.type, ::ml_drift::DataType::kFloat32);
+    EXPECT_EQ(v1->tensor.type, ::ml_drift::DataType::kFloat32);
+  }
+
+  // Null quant_conversion_map preserves the raw quantized dtype without
+  // promotion even when present in fp16_ids.
+  {
+    QuantReaderHarness h(kTfLiteInt8, kTfLiteUInt8);
+    ::ml_drift::GraphFloat32 graph;
+    absl::flat_hash_map<int, ::ml_drift::Value*> tensor_to_value;
+    const absl::flat_hash_set<int> fp16_ids = {0, 1};
+
+    ObjectReader reader(&graph, &h.ctx, h.stub->node(), &tensor_to_value,
+                        /*quant_conversion_map=*/nullptr,
+                        /*tensor_to_buffer_id_map=*/nullptr,
+                        /*tensor_to_external_buffer_id_map=*/nullptr,
+                        /*shared_tensor_map=*/nullptr, &fp16_ids);
+    const ::ml_drift::Value* v0 = reader.ReadValueByTensorIdx(0);
+    const ::ml_drift::Value* v1 = reader.ReadValueByTensorIdx(1);
+    ASSERT_NE(v0, nullptr);
+    ASSERT_NE(v1, nullptr);
+    EXPECT_EQ(v0->tensor.type, ::ml_drift::DataType::kInt8);
+    EXPECT_EQ(v1->tensor.type, ::ml_drift::DataType::kUint8);
+    EXPECT_FALSE(v0->quant_params.has_value());
+    EXPECT_FALSE(v1->quant_params.has_value());
+  }
+
+  // Shared tensors skip dequantized float promotion even when listed in
+  // fp16_ids. Note: in StubTfLiteContext, node input 0 is tensor index 1.
+  {
+    QuantReaderHarness h(kTfLiteInt8, kTfLiteInt8);
+    ::ml_drift::GraphFloat32 graph;
+    absl::flat_hash_map<int, ::ml_drift::Value*> tensor_to_value;
+    absl::flat_hash_map<int, int> quant_conversion_map;
+    TensorIndexToBufferIdMap buffer_map = {{1, 42}};
+    SharedConstTensorsMap shared_map;
+    const absl::flat_hash_set<int> fp16_ids = {0, 1};
+
+    ObjectReader reader(&graph, &h.ctx, h.stub->node(), &tensor_to_value,
+                        &quant_conversion_map, &buffer_map,
+                        /*tensor_to_external_buffer_id_map=*/nullptr,
+                        &shared_map, &fp16_ids);
+    reader.AllowSharingInput(0);
+
+    const ::ml_drift::Value* v0 = reader.ReadValueByTensorIdx(0);
+    const ::ml_drift::Value* v1 = reader.ReadValueByTensorIdx(1);
+    ASSERT_NE(v0, nullptr);
+    ASSERT_NE(v1, nullptr);
+    EXPECT_EQ(v0->tensor.type, ::ml_drift::DataType::kFloat16);
+    EXPECT_TRUE(v0->quant_params.has_value());
+    EXPECT_EQ(v1->tensor.type, ::ml_drift::DataType::kInt8);
+    EXPECT_FALSE(v1->quant_params.has_value());
+  }
 }
 
 }  // namespace
