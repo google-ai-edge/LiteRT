@@ -315,7 +315,7 @@ include_directories(${safeint_SOURCE_DIR})
 OverridableFetchContent_Declare(
   ml_drift
   GIT_REPOSITORY https://github.com/google-ai-edge/ml-drift.git
-  GIT_TAG 1b18771f44c0be3d972847b31a80f6dc3d6964b5
+  GIT_TAG c54ce84d2f729eb4537078739074ef7a5a475360
   GIT_PROGRESS TRUE
   PREFIX "${CMAKE_BINARY_DIR}"
   SOURCE_DIR "${CMAKE_BINARY_DIR}/ml_drift"

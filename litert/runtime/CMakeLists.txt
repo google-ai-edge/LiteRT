@@ -103,7 +103,6 @@ if(LITERT_ENABLE_GPU AND NOT APPLE AND NOT LITERT_PLATFORM_WINDOWS)
     ${ml_drift_SOURCE_DIR}/ml_drift/cl/opencl_wrapper.cc
     ${ml_drift_SOURCE_DIR}/ml_drift/cl/tensor.cc
     ${ml_drift_SOURCE_DIR}/ml_drift/cl/util.cc
-    ${ml_drift_SOURCE_DIR}/ml_drift/cl/default/util.cc
   )
 endif()
 add_dependencies(litert_runtime mldrift_serialization_gen)
