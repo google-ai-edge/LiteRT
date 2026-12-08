@@ -15,6 +15,10 @@
 #ifndef THIRD_PARTY_ODML_LITERT_ML_DRIFT_DELEGATE_SERIALIZATION_WEIGHT_CACHE_CACHE_BUILDER_H_
 #define THIRD_PARTY_ODML_LITERT_ML_DRIFT_DELEGATE_SERIALIZATION_WEIGHT_CACHE_CACHE_BUILDER_H_
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -154,6 +158,34 @@ class CacheBuilder {
   size_t capacity() const { return capacity_; }
 
  private:
+  // Owns the temporary weight-packing staging buffer. On macOS, large buffers
+  // may be backed by anonymous mmap so munmap() returns them to the OS
+  // immediately instead of lingering in libmalloc's large-block cache.
+  class StagingBuffer {
+   public:
+    StagingBuffer() = default;
+    ~StagingBuffer();
+
+    StagingBuffer(const StagingBuffer&) = delete;
+    StagingBuffer& operator=(const StagingBuffer&) = delete;
+    StagingBuffer(StagingBuffer&& other) noexcept;
+    StagingBuffer& operator=(StagingBuffer&& other) noexcept;
+
+    // Releases any existing buffer and allocates at least `min_size` bytes
+    // aligned to `kMinAlignment`. Updates `allocated_capacity` to the usable
+    // byte capacity and returns the aligned pointer, or nullptr on failure.
+    void* Allocate(size_t min_size, size_t& allocated_capacity);
+    void Reset();
+    void* aligned_data() const;
+
+   private:
+    std::unique_ptr<uint8_t[]> heap_data_;
+#if defined(__APPLE__) && defined(TARGET_OS_OSX) && TARGET_OS_OSX
+    void* mmap_data_ = nullptr;
+    size_t mmap_size_ = 0;
+#endif
+  };
+
   absl::Status StartInternal(uint64_t unique_model_identifier, bool append);
 
   // Encode the TensorDescriptor and BufferLocation into a flatbuffer.
@@ -162,7 +194,7 @@ class CacheBuilder {
       const TensorDescriptor& tensor_desc, const BufferLocation& loc,
       flatbuffers::FlatBufferBuilder* builder);
 
-  std::unique_ptr<uint8_t[]> data_ = nullptr;
+  StagingBuffer data_;
   // FlatBufferBuilder used to build the cache.
   flatbuffers::FlatBufferBuilder builder_;
   // List of encoded Buffers that will be used to generate the BufferList.

@@ -28,6 +28,7 @@
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "testing/base/public/gmock.h"
@@ -609,5 +610,83 @@ TEST(CacheBuilderTest, FlatBufferDoesNotGrowUnnecessarilyAcrossSteps) {
   }
 }
 
+TEST(CacheBuilderTest, ReserveAlignmentGrowResetAndMoveWorks) {
+  const std::string cache_path =
+      absl::StrCat(::testing::TempDir(), "/reserve_lifecycle_cache");
+  ml_drift::CacheBuilder builder;
+  ASSERT_OK(builder.Start(cache_path, /*unique_model_identifier=*/42));
+  ASSERT_OK(builder.StartBuildStep(/*unique_model_identifier=*/42));
+
+  EXPECT_EQ(builder.Reserve(0), nullptr);
+  EXPECT_EQ(builder.capacity(), 0);
+
+  constexpr size_t kSmallSize = 64;
+  void* small_buf = builder.Reserve(kSmallSize);
+  ASSERT_NE(small_buf, nullptr);
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(small_buf) % ml_drift::kMinAlignment,
+            0);
+  EXPECT_EQ(builder.capacity(), kSmallSize);
+  std::memset(small_buf, 0xAB, kSmallSize);
+
+  // Requesting a smaller size reuses the existing aligned buffer.
+  EXPECT_EQ(builder.Reserve(kSmallSize / 2), small_buf);
+  EXPECT_EQ(builder.capacity(), kSmallSize);
+
+  // Requesting a larger heap-sized buffer reallocates and stays aligned.
+  constexpr size_t kMediumSize = 2 * ml_drift::kMinAlignment + 17;
+  void* medium_buf = builder.Reserve(kMediumSize);
+  ASSERT_NE(medium_buf, nullptr);
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(medium_buf) % ml_drift::kMinAlignment,
+            0);
+  EXPECT_GE(builder.capacity(), kMediumSize);
+  std::memset(medium_buf, 0xCD, kMediumSize);
+
+  // Requesting a large buffer (>= 256 KiB, exercising macOS mmap + page
+  // rounding) allocates an aligned, writable region whose reported capacity is
+  // reusable without reallocation.
+  constexpr size_t kLargeSize = 256 * 1024 + 17;
+  void* large_buf = builder.Reserve(kLargeSize);
+  ASSERT_NE(large_buf, nullptr);
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(large_buf) % ml_drift::kMinAlignment,
+            0);
+  const size_t large_capacity = builder.capacity();
+  EXPECT_GE(large_capacity, kLargeSize);
+  std::memset(large_buf, 0xEF, large_capacity);
+  EXPECT_EQ(builder.Reserve(large_capacity), large_buf);
+
+  // Overflowing size requests fail cleanly and release the previous buffer.
+  EXPECT_EQ(builder.Reserve(SIZE_MAX), nullptr);
+  EXPECT_EQ(builder.capacity(), 0);
+
+  // StopBuildStep releases the staging buffer and resets capacity.
+  void* pre_stop_buf = builder.Reserve(kLargeSize);
+  ASSERT_NE(pre_stop_buf, nullptr);
+  ASSERT_OK(builder.StopBuildStep());
+  EXPECT_EQ(builder.capacity(), 0);
+
+  // A subsequent build step can reserve a fresh aligned buffer.
+  ASSERT_OK(builder.StartBuildStep(/*unique_model_identifier=*/42));
+  void* next_buf = builder.Reserve(kSmallSize);
+  ASSERT_NE(next_buf, nullptr);
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(next_buf) % ml_drift::kMinAlignment, 0);
+  ASSERT_OK(builder.StopBuildStep());
+  EXPECT_EQ(builder.capacity(), 0);
+
+  // Move construction and move assignment transfer ownership of an active
+  // large staging buffer cleanly.
+  void* move_buf = builder.Reserve(kLargeSize);
+  ASSERT_NE(move_buf, nullptr);
+  const size_t move_capacity = builder.capacity();
+  ml_drift::CacheBuilder moved_builder(std::move(builder));
+  EXPECT_EQ(moved_builder.capacity(), move_capacity);
+  EXPECT_EQ(moved_builder.Reserve(move_capacity), move_buf);
+
+  builder = std::move(moved_builder);
+  EXPECT_EQ(builder.capacity(), move_capacity);
+  EXPECT_EQ(builder.Reserve(move_capacity), move_buf);
+
+  builder = ml_drift::CacheBuilder();
+  EXPECT_EQ(builder.capacity(), 0);
+}
 }  // namespace
 }  // namespace mldrift
