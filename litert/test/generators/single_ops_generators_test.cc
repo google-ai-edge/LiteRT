@@ -34,7 +34,9 @@
 #include "litert/core/model/model.h"
 #include "litert/core/util/flatbuffer_tools.h"
 #include "litert/test/generators/activations.h"
+#include "litert/test/generators/arithmetic_ops.h"
 #include "litert/test/generators/common.h"
+#include "litert/test/generators/logical_bitwise.h"
 #include "litert/test/generators/reduction.h"
 #include "litert/test/matchers.h"
 #include "litert/test/simple_buffer.h"
@@ -395,6 +397,341 @@ TEST(SingleOpsGeneratorsTest, PreluRejectsIncompatibleAndExpandingAlphaShapes) {
               IsError(kLiteRtStatusErrorInvalidArgument));
 }
 
+TEST(SingleOpsGeneratorsTest, AddNExportsThreeInputGraph) {
+  using Gen = AddN<SizeC<1>, float, SizeC<3>>;
+  typename Gen::Params params;
+  params.shape = {3};
+
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+
+  const LiteRtSubgraphT& sg = gen->Graph().Subgraph(0);
+  ASSERT_EQ(sg.Ops().size(), 1);
+  EXPECT_EQ(sg.Op(0).OpCode(), kLiteRtOpCodeTflAddN);
+  EXPECT_EQ(sg.Inputs().size(), 3);
+}
+
+TEST(SingleOpsGeneratorsTest, AddNReferenceSumsThreeInputsElementwise) {
+  using Gen = AddN<SizeC<1>, float, SizeC<3>>;
+  typename Gen::Params params;
+  params.shape = {3};
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+  VarBuffers inputs;
+  inputs.push_back(MakeBuffer<float>({3}, {1.0f, 2.0f, 3.0f}));
+  inputs.push_back(MakeBuffer<float>({3}, {4.0f, -2.0f, 0.5f}));
+  inputs.push_back(MakeBuffer<float>({3}, {-1.0f, 5.0f, 1.5f}));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                              RunSingleOutputReference(*gen, inputs));
+
+  EXPECT_THAT(output.AsView<float>().data, ElementsAre(4.0f, 5.0f, 5.0f));
+}
+
+TEST(SingleOpsGeneratorsTest, AddNInt32ReferenceSumsExactIntegers) {
+  using Gen = AddN<SizeC<1>, int32_t, SizeC<3>>;
+  typename Gen::Params params;
+  params.shape = {3};
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+  VarBuffers inputs;
+  inputs.push_back(MakeBuffer<int32_t>({3}, {10, -25, 0}));
+  inputs.push_back(MakeBuffer<int32_t>({3}, {20, 10, -7}));
+  inputs.push_back(MakeBuffer<int32_t>({3}, {-5, -15, 7}));
+
+  EXPECT_EQ(gen->GetConformanceSpec().comparator_kind,
+            ConformanceComparatorKind::kExact);
+  LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                              RunSingleOutputReference(*gen, inputs));
+  EXPECT_THAT(output.AsView<int32_t>().data, ElementsAre(25, -30, 0));
+}
+
+TEST(SingleOpsGeneratorsTest,
+     AddNReferenceRejectsWrongInputCountAndMismatchedBufferSize) {
+  using Gen = AddN<SizeC<1>, float, SizeC<3>>;
+  typename Gen::Params params;
+  params.shape = {3};
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+
+  VarBuffers too_few;
+  too_few.push_back(MakeBuffer<float>({3}, {1.0f, 2.0f, 3.0f}));
+  too_few.push_back(MakeBuffer<float>({3}, {1.0f, 2.0f, 3.0f}));
+  EXPECT_THAT(RunSingleOutputReference(*gen, too_few),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+
+  VarBuffers mismatched_size;
+  mismatched_size.push_back(MakeBuffer<float>({3}, {1.0f, 2.0f, 3.0f}));
+  mismatched_size.push_back(MakeBuffer<float>({2}, {1.0f, 2.0f}));
+  mismatched_size.push_back(MakeBuffer<float>({3}, {1.0f, 2.0f, 3.0f}));
+  EXPECT_THAT(RunSingleOutputReference(*gen, mismatched_size),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+}
+
+TEST(SingleOpsGeneratorsTest,
+     FloorDivExportsSingleRuntimeInputWithConstDivisor) {
+  using Gen =
+      FloorConstDiv<SizeC<1>, int32_t, OpCodeC<kLiteRtOpCodeTflFloorDiv>>;
+  typename Gen::Params params;
+  params.shape = {4};
+  params.divisor = 3;
+
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+
+  const LiteRtSubgraphT& sg = gen->Graph().Subgraph(0);
+  ASSERT_EQ(sg.Ops().size(), 1);
+  EXPECT_EQ(sg.Op(0).OpCode(), kLiteRtOpCodeTflFloorDiv);
+  EXPECT_EQ(sg.Inputs().size(), 1);
+  EXPECT_EQ(sg.Op(0).NumInputs(), 2);
+}
+
+TEST(SingleOpsGeneratorsTest,
+     FloorDivConstDivisorReferenceRoundsTowardNegativeInfinity) {
+  using Gen =
+      FloorConstDiv<SizeC<1>, int32_t, OpCodeC<kLiteRtOpCodeTflFloorDiv>>;
+  typename Gen::Params params;
+  params.shape = {4};
+  params.divisor = 3;
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+  VarBuffers inputs;
+  inputs.push_back(MakeBuffer<int32_t>({4}, {-7, -6, 0, 7}));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                              RunSingleOutputReference(*gen, inputs));
+
+  EXPECT_THAT(output.AsView<int32_t>().data, ElementsAre(-3, -2, 0, 2));
+}
+
+TEST(SingleOpsGeneratorsTest, FloorConstDivRejectsZeroDivisor) {
+  using Gen =
+      FloorConstDiv<SizeC<1>, int32_t, OpCodeC<kLiteRtOpCodeTflFloorDiv>>;
+  typename Gen::Params params;
+  params.shape = {4};
+  params.divisor = 0;
+
+  EXPECT_THAT(Gen::Create(params), IsError(kLiteRtStatusErrorInvalidArgument));
+}
+
+TEST(SingleOpsGeneratorsTest,
+     FloorModExportsSingleRuntimeInputWithConstDivisor) {
+  using Gen =
+      FloorConstDiv<SizeC<1>, int32_t, OpCodeC<kLiteRtOpCodeTflFloorMod>>;
+  typename Gen::Params params;
+  params.shape = {4};
+  params.divisor = 3;
+
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+
+  const LiteRtSubgraphT& sg = gen->Graph().Subgraph(0);
+  ASSERT_EQ(sg.Ops().size(), 1);
+  EXPECT_EQ(sg.Op(0).OpCode(), kLiteRtOpCodeTflFloorMod);
+  EXPECT_EQ(sg.Inputs().size(), 1);
+  EXPECT_EQ(sg.Op(0).NumInputs(), 2);
+}
+
+TEST(SingleOpsGeneratorsTest,
+     FloorModConstDivisorReferenceComputesPositiveRemainder) {
+  using Gen =
+      FloorConstDiv<SizeC<1>, int32_t, OpCodeC<kLiteRtOpCodeTflFloorMod>>;
+  typename Gen::Params params;
+  params.shape = {4};
+  params.divisor = 3;
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+  VarBuffers inputs;
+  inputs.push_back(MakeBuffer<int32_t>({4}, {-7, -6, 0, 7}));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                              RunSingleOutputReference(*gen, inputs));
+
+  EXPECT_THAT(output.AsView<int32_t>().data, ElementsAre(2, 0, 0, 1));
+}
+
+TEST(SingleOpsGeneratorsTest, LogicalNotExportsSingleLogicalNotOp) {
+  using Gen = LogicalNot<SizeC<1>>;
+  typename Gen::Params params;
+  params.shape = {3};
+
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+
+  const LiteRtSubgraphT& sg = gen->Graph().Subgraph(0);
+  ASSERT_EQ(sg.Ops().size(), 1);
+  EXPECT_EQ(sg.Op(0).OpCode(), kLiteRtOpCodeTflLogicalNot);
+}
+
+TEST(SingleOpsGeneratorsTest,
+     LogicalNotReferenceInvertsInputAndRejectsSizeMismatch) {
+  using Gen = LogicalNot<SizeC<1>>;
+  typename Gen::Params params;
+  params.shape = {3};
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+  VarBuffers inputs;
+  inputs.push_back(MakeBuffer<bool>({3}, {true, false, true}));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                              RunSingleOutputReference(*gen, inputs));
+  EXPECT_THAT(output.AsView<bool>().data, ElementsAre(false, true, false));
+
+  VarBuffers short_outputs;
+  short_outputs.push_back(MakeBuffer<bool>({2}, {false, false}));
+  EXPECT_THAT(gen->Reference(inputs, short_outputs),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+}
+
+TEST(SingleOpsGeneratorsTest, LogicalAndExportsLhsAndRhsNamedInputs) {
+  using Gen =
+      LogicalBinary<SizeC<2>, SizeC<1>, OpCodeC<kLiteRtOpCodeTflLogicalAnd>>;
+  typename Gen::Params params;
+  params.input1_shape = {2, 2};
+  params.input2_shape = {2};
+  params.output_shape = {2, 2};
+
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+
+  const LiteRtSubgraphT& sg = gen->Graph().Subgraph(0);
+  ASSERT_EQ(sg.Ops().size(), 1);
+  EXPECT_EQ(sg.Op(0).OpCode(), kLiteRtOpCodeTflLogicalAnd);
+  ASSERT_EQ(sg.Inputs().size(), 2);
+  EXPECT_EQ(sg.Inputs()[0]->Name(), "lhs");
+  EXPECT_EQ(sg.Inputs()[1]->Name(), "rhs");
+}
+
+TEST(SingleOpsGeneratorsTest, LogicalAndReferenceBroadcastsRhsMask) {
+  using Gen =
+      LogicalBinary<SizeC<2>, SizeC<1>, OpCodeC<kLiteRtOpCodeTflLogicalAnd>>;
+  typename Gen::Params params;
+  params.input1_shape = {2, 2};
+  params.input2_shape = {2};
+  params.output_shape = {2, 2};
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+  VarBuffers inputs;
+  inputs.push_back(MakeBuffer<bool>({2, 2}, {true, false, false, true}));
+  inputs.push_back(MakeBuffer<bool>({2}, {true, false}));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                              RunSingleOutputReference(*gen, inputs));
+
+  EXPECT_THAT(output.AsView<bool>().data,
+              ElementsAre(true, false, false, false));
+}
+
+TEST(SingleOpsGeneratorsTest, LogicalOrExportsOpAndBroadcastsReference) {
+  using Gen =
+      LogicalBinary<SizeC<2>, SizeC<1>, OpCodeC<kLiteRtOpCodeTflLogicalOr>>;
+  typename Gen::Params params;
+  params.input1_shape = {2, 2};
+  params.input2_shape = {2};
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+  VarBuffers inputs;
+  inputs.push_back(MakeBuffer<bool>({2, 2}, {true, false, false, false}));
+  inputs.push_back(MakeBuffer<bool>({2}, {false, true}));
+
+  const LiteRtSubgraphT& sg = gen->Graph().Subgraph(0);
+  ASSERT_EQ(sg.Ops().size(), 1);
+  EXPECT_EQ(sg.Op(0).OpCode(), kLiteRtOpCodeTflLogicalOr);
+  LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                              RunSingleOutputReference(*gen, inputs));
+  EXPECT_THAT(output.AsView<bool>().data, ElementsAre(true, true, false, true));
+}
+
+TEST(SingleOpsGeneratorsTest, LogicalBinaryDerivesOmittedOutputShape) {
+  using Gen =
+      LogicalBinary<SizeC<2>, SizeC<1>, OpCodeC<kLiteRtOpCodeTflLogicalAnd>>;
+  typename Gen::Params derived_params;
+  derived_params.input1_shape = {2, 1};
+  derived_params.input2_shape = {3};
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(derived_params));
+  VarBuffers inputs;
+  inputs.push_back(MakeBuffer<bool>({2, 1}, {true, false}));
+  inputs.push_back(MakeBuffer<bool>({3}, {true, false, true}));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                              RunSingleOutputReference(*gen, inputs));
+
+  EXPECT_THAT(output.AsView<bool>().data,
+              ElementsAre(true, false, true, false, false, false));
+}
+
+TEST(SingleOpsGeneratorsTest,
+     LogicalBinaryRejectsMismatchedExplicitOutputShape) {
+  using Gen =
+      LogicalBinary<SizeC<2>, SizeC<1>, OpCodeC<kLiteRtOpCodeTflLogicalAnd>>;
+  typename Gen::Params bad_params;
+  bad_params.input1_shape = {2, 1};
+  bad_params.input2_shape = {3};
+  bad_params.output_shape = {2, 4};
+
+  EXPECT_THAT(Gen::Create(bad_params),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+}
+
+TEST(SingleOpsGeneratorsTest, BitwiseXorExportsSingleBitwiseXorOp) {
+  using Gen = BitwiseXor<SizeC<1>, SizeC<1>>;
+  typename Gen::Params params;
+  params.input1_shape = {2};
+  params.input2_shape = {2};
+  params.output_shape = {2};
+
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+
+  const LiteRtSubgraphT& sg = gen->Graph().Subgraph(0);
+  ASSERT_EQ(sg.Ops().size(), 1);
+  EXPECT_EQ(sg.Op(0).OpCode(), kLiteRtOpCodeTflBitwiseXor);
+}
+
+TEST(SingleOpsGeneratorsTest,
+     BitwiseXorReferenceHandlesBitPatternsAndSignedValues) {
+  using Gen = BitwiseXor<SizeC<1>, SizeC<1>>;
+  typename Gen::Params params;
+  params.input1_shape = {2};
+  params.input2_shape = {2};
+  params.output_shape = {2};
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+  VarBuffers inputs;
+  inputs.push_back(MakeBuffer<int32_t>({2}, {0b1010, -1}));
+  inputs.push_back(MakeBuffer<int32_t>({2}, {0b1100, 1}));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                              RunSingleOutputReference(*gen, inputs));
+
+  EXPECT_THAT(output.AsView<int32_t>().data, ElementsAre(0b0110, -2));
+}
+
+TEST(SingleOpsGeneratorsTest,
+     RightShiftExportsSingleRuntimeInputWithConstShift) {
+  using Gen = RightShift<SizeC<1>>;
+  typename Gen::Params params;
+  params.shape = {3};
+  params.shift = 2;
+
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+
+  const LiteRtSubgraphT& sg = gen->Graph().Subgraph(0);
+  ASSERT_EQ(sg.Ops().size(), 1);
+  EXPECT_EQ(sg.Op(0).OpCode(), kLiteRtOpCodeTflRightShift);
+  EXPECT_EQ(sg.Inputs().size(), 1);
+  EXPECT_EQ(sg.Op(0).NumInputs(), 2);
+}
+
+TEST(SingleOpsGeneratorsTest, RightShiftReferencePerformsLogicalUnsignedShift) {
+  using Gen = RightShift<SizeC<1>>;
+  typename Gen::Params params;
+  params.shape = {3};
+  params.shift = 2;
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+  VarBuffers inputs;
+  inputs.push_back(MakeBuffer<uint32_t>({3}, {16u, 9u, 0x80000000u}));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                              RunSingleOutputReference(*gen, inputs));
+
+  EXPECT_THAT(output.AsView<uint32_t>().data, ElementsAre(4u, 2u, 0x20000000u));
+}
+
+TEST(SingleOpsGeneratorsTest, RightShiftRejectsShiftOutOfRange) {
+  using Gen = RightShift<SizeC<1>>;
+  typename Gen::Params params;
+  params.shape = {3};
+  params.shift = 32;
+
+  EXPECT_THAT(Gen::Create(params), IsError(kLiteRtStatusErrorInvalidArgument));
+}
+
 TEST(SingleOpsGeneratorsTest, ReductionBoolExportsExactConformanceOp) {
   using Gen = Reduction<SizeC<2>, bool, OpCodeC<kLiteRtOpCodeTflReduceAll>,
                         /*KeepDims=*/std::false_type,
@@ -560,6 +897,32 @@ TEST(SingleOpsGeneratorsTest, RandomizedCreateMakeInputsReferenceRoundTrips) {
   EXPECT_THAT((RunRandomizedRoundTrip<Prelu<SizeC<3>, float>>(13)), IsOk());
   EXPECT_THAT((RunRandomizedRoundTrip<Prelu<SizeC<3>, int8_t>>(14)), IsOk());
   EXPECT_THAT((RunRandomizedRoundTrip<Prelu<SizeC<3>, int16_t>>(29)), IsOk());
+  EXPECT_THAT((RunRandomizedRoundTrip<AddN<SizeC<2>, float, SizeC<3>>>(15)),
+              IsOk());
+  EXPECT_THAT((RunRandomizedRoundTrip<AddN<SizeC<2>, int32_t, SizeC<3>>>(30)),
+              IsOk());
+  EXPECT_THAT(
+      (RunRandomizedRoundTrip<
+          FloorConstDiv<SizeC<2>, int32_t, OpCodeC<kLiteRtOpCodeTflFloorDiv>>>(
+          16)),
+      IsOk());
+  EXPECT_THAT(
+      (RunRandomizedRoundTrip<
+          FloorConstDiv<SizeC<2>, int32_t, OpCodeC<kLiteRtOpCodeTflFloorMod>>>(
+          17)),
+      IsOk());
+  EXPECT_THAT((RunRandomizedRoundTrip<LogicalNot<SizeC<2>>>(18)), IsOk());
+  EXPECT_THAT(
+      (RunRandomizedRoundTrip<LogicalBinary<
+           SizeC<2>, SizeC<1>, OpCodeC<kLiteRtOpCodeTflLogicalAnd>>>(19)),
+      IsOk());
+  EXPECT_THAT(
+      (RunRandomizedRoundTrip<LogicalBinary<
+           SizeC<2>, SizeC<2>, OpCodeC<kLiteRtOpCodeTflLogicalOr>>>(20)),
+      IsOk());
+  EXPECT_THAT((RunRandomizedRoundTrip<BitwiseXor<SizeC<2>, SizeC<1>>>(21)),
+              IsOk());
+  EXPECT_THAT((RunRandomizedRoundTrip<RightShift<SizeC<2>>>(22)), IsOk());
   EXPECT_THAT((RunRandomizedRoundTrip<
                   Reduction<SizeC<2>, bool, OpCodeC<kLiteRtOpCodeTflReduceAll>,
                             std::false_type, std::false_type>>(25)),

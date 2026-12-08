@@ -53,6 +53,8 @@
 #include "litert/test/generators/tfl_moe.h"  // IWYU pragma: export
 #include "litert/test/generators/runtime_bmm.h"  // IWYU pragma: export
 #include "litert/test/generators/activations.h"  // IWYU pragma: export
+#include "litert/test/generators/arithmetic_ops.h"  // IWYU pragma: export
+#include "litert/test/generators/logical_bitwise.h"  // IWYU pragma: export
 // clang-format on
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_TEST_GENERATORS_GENERATORS_H_

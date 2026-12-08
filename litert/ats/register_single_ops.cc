@@ -20,6 +20,7 @@
 #include "litert/ats/configure.h"
 #include "litert/ats/inference_fixture.h"
 #include "litert/ats/register_activations.h"
+#include "litert/ats/register_arithmetic_ops.h"
 #include "litert/ats/register_batch_matmul.h"
 #include "litert/ats/register_binary_broadcast.h"
 #include "litert/ats/register_binary_no_bcast.h"
@@ -29,6 +30,7 @@
 #include "litert/ats/register_depthwise_conv_2d.h"
 #include "litert/ats/register_dequantize.h"
 #include "litert/ats/register_fully_connected.h"
+#include "litert/ats/register_logical_bitwise.h"
 #include "litert/ats/register_mean.h"
 #include "litert/ats/register_one_hot.h"
 #include "litert/ats/register_pad.h"
@@ -52,6 +54,7 @@ void RegisterSingleOpsImpl(const AtsConf& options, size_t& test_id,
   RegisterComparison(options, test_id, /*iters=*/10, cap);
   RegisterUnary(options, test_id, /*iters=*/10, cap);
   RegisterActivations(options, test_id, /*iters=*/10, cap);
+  RegisterArithmeticOps(options, test_id, /*iters=*/10, cap);
   RegisterConv2d(options, test_id, /*iters=*/10, cap);
   RegisterDepthwiseConv2d(options, test_id, /*iters=*/10, cap);
   RegisterReduction(options, test_id, /*iters=*/10, cap);
@@ -63,6 +66,7 @@ void RegisterSingleOpsImpl(const AtsConf& options, size_t& test_id,
   RegisterSoftmax(options, test_id, /*iters=*/10, cap);
   RegisterSelectV2(options, test_id, /*iters=*/10, cap);
   RegisterSlice(options, test_id, /*iters=*/10, cap);
+  RegisterLogicalBitwise(options, test_id, /*iters=*/10, cap);
   RegisterPooling(options, test_id, /*iters=*/10, cap);
   RegisterOneHot(options, test_id, /*iters=*/10, cap);
   RegisterReshape(options, test_id, /*iters=*/10, cap);
