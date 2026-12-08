@@ -49,14 +49,15 @@ DISPATCH = ('Partitioned subgraph<0>, selected 10 ops, from a total of 10 ops\n'
 
 
 def litert_run(root, label, speeds, *, profile='e2b', workload='short', metric='latency', mtp=False,
-               prompt=None, start='2026-11-01T00:00:00Z', warmups=1, delegated=True, exit_code=0, iterations=None):
+               prompt=None, start='2026-11-01T00:00:00Z', warmups=1, delegated=True, exit_code=0, iterations=None,
+               context=2048):
   run = root / label
   run.mkdir(parents=True)
   log = (DISPATCH if delegated else '') + ''.join(BENCHMARK.format(prefill=p * 100, decode=p) for p in speeds)
   (run / 'cli.log').write_text(log)
   (run / 'meta.json').write_text(json.dumps({
       'label': label, 'profile': profile, 'workload': workload, 'metric': metric, 'mtp': mtp,
-      'prompt_file': prompt, 'input_tokens': 1024, 'output_tokens': 256, 'context': 2048,
+      'prompt_file': prompt, 'input_tokens': 1024, 'output_tokens': 256, 'context': context,
       'iterations': iterations or len(speeds), 'warmups': warmups, 'exit_code': exit_code, 'start': start,
       'build_id': 'abc-def', 'gpu_baseline_mib': 100}))
   (run / 'time.json').write_text(json.dumps({'wall_s': 5.0, 'peak_working_set_bytes': 2 << 30}))
@@ -79,13 +80,13 @@ def llama_run(root, label, pp, tg, *, start='2026-11-01T00:00:00Z', load_mode='m
   return run
 
 
-def llama_text_run(root, label, decode, *, mtp=False, workload='128k', prompt_tokens=128533, acceptance=0.57):
+def llama_text_run(root, label, decode, *, mtp=False, workload='128k', prompt='prompt_127k', prompt_tokens=130048, acceptance=0.57):
   """llama-server completions of the 26B (four, the first a warm-up) as llama/bench.tool writes them."""
   run = root / label
   run.mkdir(parents=True)
   (run / 'meta.json').write_text(json.dumps({
       'label': label, 'runtime': 'llama.cpp', 'profile': '26b', 'workload': workload, 'metric': 'latency',
-      'mtp': mtp, 'prompt_file': f'/prompt_{workload}.txt', 'iterations': 4, 'warmups': 1, 'exit_code': 0,
+      'mtp': mtp, 'prompt_file': f'/{prompt}.txt', 'iterations': 4, 'warmups': 1, 'exit_code': 0,
       'start': '2026-11-01T00:00:00Z', 'build_id': 'b1', 'release_tag': 'v1.0.0', 'load_mode': 'none',
       'gpu_baseline_mib': 100, 'model': '/models/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf'}))
   for i in range(1, 5):
@@ -165,18 +166,19 @@ class SelectionTest(unittest.TestCase):
                           '--out', str(self.root / 'google')], capture_output=True, text=True)
     self.assertEqual(out.returncode, 0, out.stderr)
     text = (self.root / 'google/5080_wsl/gemma4_dense.md').read_text()
-    self.assertIn('| E2B | 1k | 310.0 | 250.0 | 1.24x |', text)
-    self.assertIn('| E2B | 1k | 31,000 | 20,000 | 1.55x |', text)
+    self.assertIn('| E2B | 2k | 310.0 | 250.0 | 1.24x |', text)
+    self.assertIn('| E2B | 2k | 31,000 | 20,000 | 1.55x |', text)
     self.assertNotIn('26B', text)
     self.assertFalse((self.root / 'google/5080_wsl/gemma4_moe.md').exists())
 
   def test_long_context_mtp_rows_follow_the_platform(self):
     # The 26B's 128k: TensorRT-RTX's long-context run (real text, plain), llama.cpp's plain and MTP completions.
-    litert_run(self.root, '26b_128k_plain_latency', [40, 50, 50, 50], profile='26b', workload='128k', prompt='/prompt_128k.txt')
+    litert_run(self.root, '26b_128k_plain_latency', [40, 50, 50, 50], profile='26b', workload='128k', prompt='/prompt_127k.txt',
+               context=131072)
     llama_text_run(self.root, '26b_128k_plain_text', 44.0)
     llama_text_run(self.root, '26b_128k_mtp_text', 58.0, mtp=True)
     for platform, mtp_rows in (('rtx_spark', ['| 128k | TensorRT-RTX | 1,024 | 50 | — | — | — |',
-                                              '| 128k | llama.cpp | 128,533 | 44 | 58 | 1.32x | 57% |']),
+                                              '| 128k | llama.cpp | 130,048 | 44 | 58 | 1.32x | 57% |']),
                                ('5080', [])):
       out = subprocess.run([sys.executable, str(ROOT / 'report/tables.tool'), '--platform', platform, '--runs', str(self.root),
                             '--out', str(self.root / 'google')], capture_output=True, text=True)
@@ -212,18 +214,18 @@ class MatrixTest(unittest.TestCase):
               else (c[c.index('--label') + 1], prompt(c)) for c in commands}
 
   def test_windows_matrix(self):
-    standard = {(f'26b_{w}_{m}_text', f'prompt_{p}.txt') for w, p in (('short', '1024'), ('8k', '8k'), ('16k', '16k'), ('30k', '30k'))
+    standard = {(f'26b_{w}_{m}_text', f'prompt_{p}.txt') for w, p in (('short', '1k'), ('4k', '3k'), ('8k', '7k'), ('16k', '15k'), ('32k', '31k'), ('64k', '63k'))
                 for m in ('plain', 'mtp')}
-    long = {('26b_128k_mtp_text', 'prompt_128k.txt', '--context', '131072', '--env', 'LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB=5120'),
-            ('26b_256k_mtp_text', 'prompt_256k.txt', '--context', '262144', '--env', 'LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB=10240')}
+    long = {('26b_128k_mtp_text', 'prompt_127k.txt', '--context', '131072', '--env', 'LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB=5120'),
+            ('26b_256k_mtp_text', 'prompt_255k.txt', '--context', '262144', '--env', 'LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB=10240')}
     self.assertEqual(self.labels('windows/matrix.tool', 'rtx_spark', True), standard | long)
     self.assertEqual(self.labels('windows/matrix.tool', '5080', True), standard)
     self.assertEqual(self.labels('windows/matrix.tool', 'rtx_spark', False), {c for c in standard if '_plain_' in c[0]})
 
   def test_llama_matrix(self):
     cells = lambda workloads: {(f'26b_{w}_{m}_text', f'prompt_{p}.txt') for w, p in workloads for m in ('plain', 'mtp')}
-    standard = (('short', '1024'), ('8k', '8k'), ('16k', '16k'), ('30k', '30k'))
-    self.assertEqual(self.labels('llama/matrix.tool', 'rtx_spark', True), cells(standard + (('128k', '128k'), ('256k', '256k'))))
+    standard = (('short', '1k'), ('4k', '3k'), ('8k', '7k'), ('16k', '15k'), ('32k', '31k'), ('64k', '63k'))
+    self.assertEqual(self.labels('llama/matrix.tool', 'rtx_spark', True), cells(standard + (('128k', '127k'), ('256k', '255k'))))
     self.assertEqual(self.labels('llama/matrix.tool', '5080', True), cells(standard))
 
 

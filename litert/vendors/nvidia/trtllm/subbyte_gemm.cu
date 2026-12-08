@@ -408,6 +408,8 @@ void LaunchScaleRows(const void* activation, const int32_t* row_indices,
   const __nv_bfloat16* act_ptr =
       static_cast<const __nv_bfloat16*>(activation);
   __half* out_ptr = static_cast<__half*>(scaled);
+  // Rows wider than 4096 keep the two-pass kernel: caching 16 pairs per thread
+  // measured slower than it (83 to 128 us for [1024, 6144] on an H100).
   if (!GemmScaleRowsFastEnabled() || input_size > 4096) {
     ScaleRowsKernel<<<rows, kThreads, 0, stream>>>(
         act_ptr, row_indices, input_size, norm_scale, norm_eps,
@@ -1885,10 +1887,10 @@ extern "C" cudaError_t LiteRtNvidiaLaunchGemmScaleSourceRowsNormed(
       (norm_scale != nullptr && norm_eps < 0.0f)) {
     return cudaErrorInvalidValue;
   }
-  ScaleRowsKernel<<<rows, kThreads, 0, stream>>>(
-      static_cast<const __nv_bfloat16*>(activation), nullptr, input_size,
-      norm_scale, norm_eps, norm_multiplier, row_scale,
-      static_cast<__half*>(scaled));
+  // One block per source row, as LiteRtNvidiaLaunchGemmScaleRowsNormed without
+  // row indices: the register-cached kernel where it applies, the same bits.
+  LaunchScaleRows(activation, nullptr, rows, input_size, norm_scale, norm_eps,
+                  norm_multiplier, row_scale, scaled, stream);
   return cudaGetLastError();
 }
 

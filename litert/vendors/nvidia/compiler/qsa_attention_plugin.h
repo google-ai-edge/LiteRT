@@ -21,26 +21,33 @@
 
 namespace litert::nvidia {
 
+// Summarizes each row of a QSA mask [1, 1, S, mask_len] (BOOL or FP32) into
+// [1, S, 4] INT32 {lo, hi, is_interval, 0} once per chunk so downstream QSA
+// plugins avoid repeated full-mask reads on interval rows.
+nvinfer1::IPluginV3* CreateQsaMaskRowsPlugin() noexcept;
+
 // odml.qsa_indexer_update as one plugin (trtllm/qsa_indexer.h):
 //   inputs  q_idx [1, S, H_idx, D_idx] and k_idx_new [1, S, D_idx] (FP32,
 //           FP16 or BF16, both alike), ring [1, 4, D_idx] and pool
 //           [1, max_blocks, D_idx] (FP32 or FP16, both alike), k_norm_weight
 //           [D_idx], block_cos and block_sin [1, max_blocks, rotary_dim]
 //           (FP32), start_pos (INT32, one value), mask [1, 1, S, mask_len]
-//           (BOOL, or FP32 additive)
+//           (BOOL, or FP32 additive), and optional trailing mask_rows
+//           [1, S, 4] INT32 when `has_mask_rows` is true
 //   outputs topk [1, S, block_topk] INT32, ring' and pool' like ring and pool
 // The runtime binds ring and ring', pool and pool' to one buffer each, and the
 // plugin updates them in place; given separate buffers it first copies the
 // state into the outputs.
-nvinfer1::IPluginV3* CreateQsaIndexerPlugin(int32_t block_topk,
-                                            float rms_norm_eps,
-                                            float scale) noexcept;
+nvinfer1::IPluginV3* CreateQsaIndexerPlugin(
+    int32_t block_topk, float rms_norm_eps, float scale,
+    bool has_mask_rows = false) noexcept;
 
 // odml.sparse_sdpa_transposed as one plugin (trtllm/qsa_sparse_attention.h):
 //   inputs  q [1, H_q, S, D] (FP32, FP16 or BF16), k [1, H_kv, L, D] (FP16
 //           or FP32), v of k's type, [1, H_kv, L, D] or, with value_columns,
 //           [1, H_kv, D, L], topk [1, S, block_topk] INT32, mask [1, 1, S, L]
-//           (BOOL, or FP32 where 0 sees the key)
+//           (BOOL, or FP32 where 0 sees the key), and optional trailing
+//           mask_rows [1, S, 4] INT32 when `has_mask_rows` is true
 //   output  [1, S, H_q, D] in q's type
 // With k_scale and v_scale (both positive) k and v are INT8 tensors of
 // symmetric per-tensor quantization instead, read as they are: a key is
@@ -51,10 +58,9 @@ nvinfer1::IPluginV3* CreateQsaIndexerPlugin(int32_t block_topk,
 // queries); the mode is serialized so deserialized engines always run the plan
 // their workspace was sized for. Null for scales that are not both 0 or both
 // positive and finite.
-nvinfer1::IPluginV3* CreateQsaAttentionPlugin(float scale, bool value_columns,
-                                              float k_scale = 0.0f,
-                                              float v_scale = 0.0f,
-                                              int32_t int8_tiled = 0) noexcept;
+nvinfer1::IPluginV3* CreateQsaAttentionPlugin(
+    float scale, bool value_columns, float k_scale = 0.0f, float v_scale = 0.0f,
+    int32_t int8_tiled = 0, bool has_mask_rows = false) noexcept;
 
 // Referenced by the dispatch library so the creators' registration objects
 // are retained when linking the shared library used for engine

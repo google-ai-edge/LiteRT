@@ -37,6 +37,7 @@ using rotated_linear_test::Builder;
 using rotated_linear_test::Factor;
 using rotated_linear_test::Float16;
 using rotated_linear_test::Float32;
+using rotated_linear_test::Int2CenteredBlockwise;
 using rotated_linear_test::Int2PerRow;
 using rotated_linear_test::Int4PerRow;
 using rotated_linear_test::Int8PerRow;
@@ -245,6 +246,7 @@ TEST(ParseRotatedLinearTest, TakesTheWeightForms) {
       {Int8PerRow(), 8, RotatedLinearQuantization::kPerRow},
       {Int4PerRow(), 4, RotatedLinearQuantization::kPerRow},
       {Int2PerRow(), 2, RotatedLinearQuantization::kPerRow},
+      {Int2CenteredBlockwise(), 2, RotatedLinearQuantization::kPerRow},
       {{tflite::TensorType_INT8, Record::kPerTensor},
        8,
        RotatedLinearQuantization::kPerTensor},
@@ -980,6 +982,50 @@ TEST(RotatedLinearConstantValuesTest, DequantizesBlocksOf32Columns) {
   std::vector<float> scales;
   EXPECT_FALSE(
       RotatedLinearRowScales(model.Composite().Inputs()[1], 3, &scales));
+}
+
+TEST(ParseRotatedLinearTest, CenteredInt2BlockwiseChecksScalesAndZeroPoint) {
+  Spec good = Rotated();
+  good.weight = Int2CenteredBlockwise();
+  RotatedLinearOp op;
+  ASSERT_EQ(Token(good, &op), "");
+  EXPECT_EQ(op.weight_bits, 2);
+  EXPECT_EQ(op.weight_quantization, RotatedLinearQuantization::kPerRow);
+  EXPECT_TRUE(op.CenteredWeight());
+  EXPECT_TRUE(op.weight_centered_record);
+
+  Spec bad_zp = good;
+  bad_zp.weight.float_zero_point = 0.0f;
+  EXPECT_EQ(Token(bad_zp), "weight_zero_point");
+
+  Spec bad_scale = good;
+  bad_scale.weight.scales.assign(bad_scale.out_features, 0.015625f);
+  bad_scale.weight.scales[3] = 0.0f;
+  EXPECT_EQ(Token(bad_scale), "weight_scale");
+
+  // Scales and symmetric dequantization values are read from the blockwise
+  // record.
+  Spec vals = good;
+  vals.out_features = 4;
+  vals.x_shape = {1, 2, 16};
+  vals.d = 4;
+  vals.weight.bytes = CountingBytes(tflite::TensorType_INT2, 4 * 16);
+  const Model model = Build(vals);
+  ASSERT_TRUE(model.ok());
+  std::vector<float> row_scales;
+  ASSERT_TRUE(
+      RotatedLinearRowScales(model.Composite().Inputs()[1], 4, &row_scales));
+  ASSERT_EQ(row_scales.size(), 4u);
+  for (int r = 0; r < 4; ++r) {
+    EXPECT_EQ(row_scales[r], rotated_linear_test::RowScale(vals.weight, r));
+  }
+  std::vector<float> dequant;
+  ASSERT_TRUE(RotatedLinearConstantValues(model.Composite().Inputs()[1], 4, 16,
+                                          &dequant));
+  EXPECT_EQ(dequant, rotated_linear_reference::Dequantize(
+                         rotated_linear_reference::UnpackCodes(
+                             vals.weight.bytes.data(), 4 * 16, 2),
+                         4, 16, row_scales, {0}));
 }
 
 TEST(RotatedLinearSummaryTest, CountsEachCompositeOnce) {

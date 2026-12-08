@@ -40,6 +40,7 @@ cuda_library(
         "gated_delta_block.cu",
         "gated_delta_net.cu",
         "global_attention.cu",
+        "hc_inject_norm.cu",
         "head_kernels.cu",
         "hyper_connection.cu",
         "int2_gemv.cu",
@@ -64,6 +65,8 @@ cuda_library(
         "gated_delta_block.h",
         "gated_delta_net.h",
         "global_attention.h",
+        "hc_inject_norm.cuh",
+        "hc_inject_norm.h",
         "head_kernels.h",
         "hyper_connection.h",
         "int2_gemv.h",
@@ -77,6 +80,8 @@ cuda_library(
         "quant_gemm.h",
         "quant_linear.h",
         "rotated_linear_prologue.h",
+        "rotated_linear_rotation.cuh",
+        "rotated_linear_rotation_tile.inc",
         "subbyte_gemm.h",
         "tiled_attention.h",
     ],
@@ -111,6 +116,7 @@ cc_library(
         "gated_delta_block.h",
         "gated_delta_net.h",
         "global_attention.h",
+        "hc_inject_norm.h",
         "head_kernels.h",
         "hyper_connection.h",
         "int2_gemv.h",
@@ -412,6 +418,37 @@ cc_test(
     }),
     deps = [
         ":gemma4_head_kernels",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
+# Host model of the hyper-connection inject and norm kernel, zero CUDA
+# dependency.
+cc_library(
+    name = "hc_inject_norm_reference",
+    testonly = 1,
+    hdrs = ["hc_inject_norm_reference.h"],
+)
+
+cc_test(
+    name = "hc_inject_norm_test",
+    srcs = ["hc_inject_norm_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:linux_aarch64": [],
+        "//litert:windows": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":gemma4_head_kernels",
+        ":hc_inject_norm_reference",
         "@com_google_googletest//:gtest_main",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",
@@ -1124,6 +1161,31 @@ cc_test(
     ],
 )
 
+# The tiled rotation into the quantizing group GEMV, held to its results not
+# depending on how a step is laid out on the device.
+cc_test(
+    name = "rotated_linear_group_parity_test",
+    srcs = ["rotated_linear_group_parity_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":gemma4_head_kernels",
+        ":rotated_linear_prologue_reference",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
 cc_test(
     name = "concat_last_axis_test",
     srcs = ["concat_last_axis_test.cc"],
@@ -1179,6 +1241,81 @@ cc_test(
     deps = [
         ":gemma4_head_kernels",
         ":moe_int8_reference",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
+# The prefill products of odml.rotated_linear groups on the int8 tensor cores
+# (rotated_linear_gemm.h). Calls the prologue of :gemma4_head_kernels.
+cuda_library(
+    name = "rotated_linear_gemm_cuda",
+    srcs = ["rotated_linear_gemm.cu"],
+    hdrs = [
+        "rotated_linear_gemm.h",
+        "rotated_linear_prologue.h",
+    ],
+    # copybara:uncomment_begin(google-only)
+    # # The architectures of :gemma4_head_kernels_cuda.
+    # copts = [
+    # "--no-cuda-gpu-arch=sm_60",
+    # "--no-cuda-gpu-arch=sm_70",
+    # "--cuda-gpu-arch=sm_120",
+    # ],
+    # copybara:uncomment_end
+    linkstatic = 1,
+    tags = ["manual"],
+    deps = [
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
+cc_import(
+    name = "rotated_linear_gemm_archive",
+    static_library = ":rotated_linear_gemm_cuda",
+    tags = ["manual"],
+    alwayslink = 1,
+)
+
+cc_library(
+    name = "rotated_linear_gemm",
+    hdrs = ["rotated_linear_gemm.h"],
+    tags = ["manual"],
+    deps = [
+        ":gemma4_head_kernels",
+        ":rotated_linear_gemm_archive",
+        "@local_cuda//:cuda_headers",
+    ],
+)
+
+# Host arithmetic of the prefill group: the weights' code sums its launch
+# takes, and the product of a row (no CUDA).
+cc_library(
+    name = "rotated_linear_gemm_reference",
+    hdrs = ["rotated_linear_gemm_reference.h"],
+    tags = ["manual"],
+)
+
+cc_test(
+    name = "rotated_linear_gemm_test",
+    srcs = ["rotated_linear_gemm_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":gemma4_head_kernels",
+        ":rotated_linear_gemm",
+        ":rotated_linear_gemm_reference",
+        ":rotated_linear_prologue_reference",
         "@com_google_googletest//:gtest_main",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",
