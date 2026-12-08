@@ -20,7 +20,7 @@ load("//litert/ats:ats.bzl", "litert_define_ats")
 # copybara:uncomment load("//litert/ats:models.bzl", "CLASSICAL_ALL_MODELS")
 load("//litert/build_common:litert_build_defs.bzl", "commandline_flag_copts", "if_oss", "litert_test")
 load("//litert/integration_test:litert_device.bzl", "litert_device_test")
-# copybara:uncomment load("//litert/integration_test/google:litert_device_guitar.bzl", "litert_aot_models_cns_glob", "litert_exynos_mh_guitar_test", "litert_intel_openvino_mh_guitar_test", "litert_macos_mh_guitar_test", "litert_mediatek_mh_guitar_test", "litert_models_aot_compile_guitar_test", "litert_npu_aot_guitar_test", "litert_perfgate_upload_guitar_test", "litert_pixel_9_mh_guitar_test", "litert_pixel_mh_guitar_test", "litert_qualcomm_mh_guitar_test", "litert_windows_mh_guitar_test")
+# copybara:uncomment load("//litert/integration_test/google:litert_device_guitar.bzl", "AI_EDGE_POSTSUBMIT_ATS_AOT_CNS_TMP_DIR", "litert_aot_models_cns_glob", "litert_exynos_mh_guitar_test", "litert_intel_openvino_mh_guitar_test", "litert_macos_mh_guitar_test", "litert_mediatek_mh_guitar_test", "litert_models_aot_compile_guitar_test", "litert_npu_aot_guitar_test", "litert_perfgate_upload_guitar_test", "litert_pixel_9_mh_guitar_test", "litert_pixel_mh_guitar_test", "litert_qualcomm_mh_guitar_test", "litert_windows_mh_guitar_test")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["@org_tensorflow//tensorflow:license"],
@@ -1445,6 +1445,12 @@ INTEL_OPENVINO_WINDOWS_OVERRIDES = [
     "BatchMatmul.*([34]d_f(16|32),4d_f(16|32)|4d_f(16|32),3d_f(16|32))",  # Windows Intel NPU driver (compiler 7.29) fails to offload 3D/4D broadcast BatchMatmul shapes
 ]
 
+INTEL_OPENVINO_WINDOWS_MODELS_RUN_DONT_REGISTER = [
+    # Intel NPU runtime device hang/reset during invoke (ZE_RESULT_ERROR_DEVICE_LOST):
+    "hf_pyannote_segmentation_3_0",
+    "torchaudio_deepspeech",  # Intel NPU driver 1004778 (compiler 8.1)
+]
+
 INTEL_OPENVINO_WINDOWS_MODELS_DONT_REGISTER = [
     # Shared unsupported OpenVINO models:
     "hf_all_minilm_l6_v2",
@@ -1461,10 +1467,7 @@ INTEL_OPENVINO_WINDOWS_MODELS_DONT_REGISTER = [
     "qai_hub_hf_wavlm_base_plus",
     "torchvision_swin_tiny",
     "torchvision_video_swin3d_tiny",
-    # Intel NPU runtime device hang/reset during invoke (ZE_RESULT_ERROR_DEVICE_LOST):
-    "hf_pyannote_segmentation_3_0",
-    "torchaudio_deepspeech",  # Intel NPU driver 1004778 (compiler 8.1)
-]
+] + INTEL_OPENVINO_WINDOWS_MODELS_RUN_DONT_REGISTER
 
 litert_define_ats(
     name = "intel_openvino_windows_jit_ats",
@@ -1495,6 +1498,32 @@ litert_define_ats(
     # TODO(b/481055324): Multi-thread ATS CpuReference (and evaluate persistent
     # Windows compiler caching / Host-AOT) to reduce full-model runtime.
     test_timeout_sec = 5400,
+)
+
+litert_define_ats(
+    name = "intel_openvino_windows_aot_ats",
+    aot_shard_count = 32,
+    backend = "intel_openvino",
+    dont_register = INTEL_OPENVINO_DONT_REGISTER + INTEL_OPENVINO_RUN_DONT_REGISTER,
+    mode = "aot",
+    platform = "windows",
+    soc_models = {"ptl": "PTL"},
+)
+
+litert_define_ats(
+    name = "intel_openvino_windows_models_aot_ats",
+    aot_shard_count = 24,
+    backend = "intel_openvino",
+    do_register = ["ExtraModel"],
+    dont_register = INTEL_OPENVINO_MODELS_DONT_REGISTER + INTEL_OPENVINO_WINDOWS_MODELS_RUN_DONT_REGISTER,
+    extra_flags = [
+        "--iters_per_test=10",
+        "--max_ms_per_test=20000",
+    ],
+    extra_models = ["@ats_models//:ats_models"],  # copybara:comment_replace extra_models = CLASSICAL_ALL_MODELS,
+    mode = "aot",
+    platform = "windows",
+    soc_models = {"ptl": "PTL"},
 )
 
 # copybara:uncomment_begin(google-only)
@@ -3624,6 +3653,7 @@ cc_library(
 #
 # WINDOWS_XPS14_ATS_GUITAR_TARGETS = WINDOWS_ATS_GUITAR_TARGETS + [
 #     ":intel_openvino_windows_ptl_jit_ats_remote",
+#     ":intel_openvino_windows_ptl_aot_ats_remote",
 # ]
 #
 # guitar_workflow_test(
@@ -3634,6 +3664,9 @@ cc_library(
 #         tests = [
 #             litert_windows_mh_guitar_test(
 #                 dimension_model = WINDOWS_XPS14_CORE_ULTRA_X7_358H_ARC_B390_DIMENSIONS["model"],
+#                 # Match the 2 unheld XPS 14 devices in the lab so 6 targets do not
+#                 # queue 4 idle shards against --start_timeout_sec=1800.
+#                 shard_count = 2,
 #                 targets = WINDOWS_XPS14_ATS_GUITAR_TARGETS,
 #             ),
 #         ],
@@ -4134,6 +4167,12 @@ cc_library(
 #     extract_deps = True,
 #     integration_test = guitar.IntegrationTest(
 #         tests = [
+#             litert_models_aot_compile_guitar_test(
+#                 name = "compile_models",
+#                 cns_base_dir = AI_EDGE_POSTSUBMIT_ATS_AOT_CNS_TMP_DIR,
+#                 soc_key = "ptl",
+#                 targets = [":intel_openvino_models_ptl_compile_ats"],
+#             ),
 #             litert_windows_mh_guitar_test(
 #                 name = "model_tests",
 #                 dimension_model = WINDOWS_XPS14_CORE_ULTRA_X7_358H_ARC_B390_DIMENSIONS["model"],
@@ -4146,8 +4185,36 @@ cc_library(
 #                 shard_count = 2,
 #                 targets = WINDOWS_XPS14_ATS_MODELS_GUITAR_TARGETS,
 #             ),
+#             litert_windows_mh_guitar_test(
+#                 name = "aot_model_tests",
+#                 dimension_model = WINDOWS_XPS14_CORE_ULTRA_X7_358H_ARC_B390_DIMENSIONS["model"],
+#                 # Wait for model_tests as well so aot_model_tests does not contend
+#                 # for the 2 XPS 14 devices or stage a 3rd ~20.8 GB CLASSICAL_ALL_MODELS
+#                 # job directory on ai-edge-eval-host-1.
+#                 envs = [
+#                     "COMPILE_SPONGE_ID={compile_models.sponge_invocation_id}",
+#                     "MODEL_TESTS_SPONGE_ID={model_tests.sponge_invocation_id}",
+#                 ],
+#                 extra_args = [
+#                     "--file_aot_models={}".format(
+#                         litert_aot_models_cns_glob(
+#                             "ptl",
+#                             cns_base_dir = AI_EDGE_POSTSUBMIT_ATS_AOT_CNS_TMP_DIR,
+#                         ),
+#                     ),
+#                 ],
+#                 # Leave 300s headroom above Mobile Harness --job_timeout_sec=3600.
+#                 per_target_time_limit_secs = 3900,
+#                 shard_count = 1,
+#                 targets = [":intel_openvino_windows_models_ptl_aot_ats_remote"],
+#             ),
 #             litert_perfgate_upload_guitar_test(
 #                 device = "windows_xps14_core_ultra_x7_358h_arc_b390",
+#             ),
+#             litert_perfgate_upload_guitar_test(
+#                 name = "upload_aot_results",
+#                 device = "windows_xps14_core_ultra_x7_358h_arc_b390",
+#                 deps = ["aot_model_tests"],
 #             ),
 #         ],
 #     ),
