@@ -1,0 +1,417 @@
+# Copyright 2026 The AI Edge LiteRT Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+#
+# Nightly standalone TF-free `litert-compiler-nightly` wheel build, compliance
+# check, smoke test, and (optional) PyPI release — mirrors
+# `litert_quantizer_nightly_release.yml` and `linux_nightly_wheel.yml`.
+
+name: LiteRT Compiler Build and Release (nightly)
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "litert_compiler/**"
+      - "third_party/tensorflow_shim.bzl"
+      - "third_party/tensorflow_shim/llvm_raw/**"
+      - "third_party/nanobind/**"
+      - "third_party/robin_map/**"
+      - "ci/build_compiler_with_bazel.sh"
+      - "ci/tools/python/wheel/BUILD"
+      - "ci/tools/python/wheel/compiler_setup_with_binary.py"
+      - "ci/tools/python/wheel/export_litert_compiler.lds"
+      - ".github/workflows/litert_compiler_nightly_wheel.yml"
+  workflow_dispatch:
+    inputs:
+      nightly_date:
+        description: "Optional YYYYMMDD date override (America/Los_Angeles); defaults to today"
+        required: false
+        type: string
+        default: ""
+      publish_to_pypi:
+        description: "Publish built wheels to PyPI (requires litert-compiler-nightly onboarding)"
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    - cron: "0 0 * * *" # 12am UTC (5pm PT)
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  init:
+    name: "Initialize Build Matrix & Nightly Date"
+    runs-on: ubuntu-latest
+    outputs:
+      nightly_date: ${{ steps.date.outputs.nightly_date }}
+      python_versions: ${{ steps.matrix.outputs.python_versions }}
+    steps:
+      - name: Set nightly date
+        id: date
+        shell: bash
+        env:
+          INPUT_NIGHTLY_DATE: ${{ inputs.nightly_date }}
+        run: |
+          if [[ -n "${INPUT_NIGHTLY_DATE}" ]]; then
+            if [[ ! "${INPUT_NIGHTLY_DATE}" =~ ^[0-9]{8}$ ]]; then
+              echo "::error::Invalid nightly_date '${INPUT_NIGHTLY_DATE}' (expected YYYYMMDD)."
+              exit 1
+            fi
+            NIGHTLY_DATE="${INPUT_NIGHTLY_DATE}"
+          else
+            NIGHTLY_DATE="$(TZ='America/Los_Angeles' date +%Y%m%d)"
+          fi
+          echo "nightly_date=${NIGHTLY_DATE}" >> "$GITHUB_OUTPUT"
+          echo "Using NIGHTLY_RELEASE_DATE=${NIGHTLY_DATE}"
+
+      - name: Set Python version matrix
+        id: matrix
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            echo 'python_versions=["3.12"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'python_versions=["3.11", "3.12", "3.13", "3.14"]' >> "$GITHUB_OUTPUT"
+          fi
+
+  build_linux_wheels:
+    name: "Build & Test Linux x86_64 Wheel - Python ${{ matrix.python-version }}"
+    needs: init
+    runs-on: linux-x86-n4-16
+    container:
+      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ${{ fromJson(needs.init.outputs.python_versions) }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install System Dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libc++-18-dev libc++abi-18-dev llvm-18 clang-18
+
+      - name: Set up cache keys
+        id: cache-keys
+        shell: bash
+        env:
+          WORKFLOW_NAME: ${{ github.workflow }}
+          PYTHON_VERSION: ${{ matrix.python-version }}
+        run: |
+          CACHE_MONTH=$(TZ='America/Los_Angeles' date +%Y-%m)
+          CACHE_RESTORE_KEY_2="${WORKFLOW_NAME}-linux-x86_64-${PYTHON_VERSION}-${CACHE_MONTH}"
+          echo "CACHE_RESTORE_KEY_2=${CACHE_RESTORE_KEY_2}" >> "$GITHUB_OUTPUT"
+
+          WORKSPACE_HASH=$(sha256sum WORKSPACE .bazelrc litert_workspace.bzl third_party/tensorflow_shim.bzl | sha256sum | cut -d' ' -f1)
+          CACHE_RESTORE_KEY_1="${CACHE_RESTORE_KEY_2}-${WORKSPACE_HASH}"
+          echo "CACHE_RESTORE_KEY_1=${CACHE_RESTORE_KEY_1}" >> "$GITHUB_OUTPUT"
+
+          CACHE_KEY="${CACHE_RESTORE_KEY_1}-${{ github.sha }}"
+          echo "CACHE_KEY=${CACHE_KEY}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Bazel cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.2.0
+        with:
+          path: ~/.cache/bazel
+          key: ${{ steps.cache-keys.outputs.CACHE_KEY }}
+          restore-keys: |
+            ${{ steps.cache-keys.outputs.CACHE_RESTORE_KEY_1 }}-
+            ${{ steps.cache-keys.outputs.CACHE_RESTORE_KEY_2 }}-
+
+      - name: Build and verify wheel
+        shell: bash
+        env:
+          NIGHTLY_RELEASE_DATE: ${{ needs.init.outputs.nightly_date }}
+          DOCKER_PYTHON_VERSION: ${{ matrix.python-version }}
+          TEST_MANYLINUX_COMPLIANCE: "true"
+        run: |
+          export CI_BUILD_PYTHON="python${DOCKER_PYTHON_VERSION}"
+          export HERMETIC_PYTHON_VERSION="${DOCKER_PYTHON_VERSION}"
+          export BAZEL_CONFIG_FLAGS="--disk_cache=${HOME}/.cache/bazel"
+          export CUSTOM_BAZEL_FLAGS="--config=release_cpu_linux"
+
+          ${CI_BUILD_PYTHON} -m pip install --upgrade pip setuptools wheel
+          chmod +x ci/build_compiler_with_bazel.sh
+          ./ci/build_compiler_with_bazel.sh
+
+          ls -lh dist/*.whl
+
+      - name: Run litert_compiler_test
+        shell: bash
+        env:
+          NIGHTLY_RELEASE_DATE: ${{ needs.init.outputs.nightly_date }}
+          DOCKER_PYTHON_VERSION: ${{ matrix.python-version }}
+          HERMETIC_PYTHON_VERSION: ${{ matrix.python-version }}
+        run: |
+          bazel test -c opt \
+            --copt=-O2 \
+            --cxxopt=-std=gnu++17 \
+            --config=litert_compiler \
+            --config=release_cpu_linux \
+            --//ci/tools/python/wheel:nightly_iso_date="${NIGHTLY_RELEASE_DATE}" \
+            --repo_env=HERMETIC_PYTHON_VERSION="${DOCKER_PYTHON_VERSION}" \
+            --action_env=HERMETIC_PYTHON_VERSION="${DOCKER_PYTHON_VERSION}" \
+            --disk_cache="${HOME}/.cache/bazel" \
+            //litert_compiler/python:litert_compiler_test
+
+      - name: Smoke test built wheel
+        shell: bash
+        env:
+          DOCKER_PYTHON_VERSION: ${{ matrix.python-version }}
+        run: |
+          PYTHON="python${DOCKER_PYTHON_VERSION}"
+          ${PYTHON} -m venv /tmp/smoke_venv
+          /tmp/smoke_venv/bin/pip install dist/*.whl
+          /tmp/smoke_venv/bin/python - <<'EOF'
+          import json
+          import pathlib
+          import tempfile
+          import textwrap
+          import litert_compiler
+
+          vhlo_add = textwrap.dedent("""\
+              module {
+                vhlo.func_v1 @main(%arg0: !vhlo.tensor_v1<2x!vhlo.f32_v1>,
+                                   %arg1: !vhlo.tensor_v1<2x!vhlo.f32_v1>)
+                    -> (!vhlo.tensor_v1<2x!vhlo.f32_v1>) {
+                  %0 = "vhlo.add_v1"(%arg0, %arg1)
+                      : (!vhlo.tensor_v1<2x!vhlo.f32_v1>, !vhlo.tensor_v1<2x!vhlo.f32_v1>)
+                      -> !vhlo.tensor_v1<2x!vhlo.f32_v1>
+                  "vhlo.return_v1"(%0) : (!vhlo.tensor_v1<2x!vhlo.f32_v1>) -> ()
+                } {arg_attrs = #vhlo.array_v1<[]>, res_attrs = #vhlo.array_v1<[]>,
+                   sym_visibility = #vhlo.string_v1<"">}
+              }
+              """)
+
+          with tempfile.TemporaryDirectory() as tmp:
+            model_dir = pathlib.Path(tmp) / "model"
+            model_dir.mkdir()
+            (model_dir / "weights_metadata.json").write_text(
+                json.dumps({"signatures": {"serve": []}})
+            )
+            (model_dir / "serve.mlirbc").write_text(vhlo_add)
+            out_path = pathlib.Path(tmp) / "model.tflite"
+
+            litert_compiler.convert(str(model_dir), str(out_path))
+            fb = out_path.read_bytes()
+            assert fb[4:8] == b"TFL3", f"unexpected header: {fb[:16]!r}"
+
+            mlir_text = litert_compiler.flatbuffer_to_mlir(fb)
+            assert "tfl.add" in mlir_text, f"missing tfl.add in MLIR:\n{mlir_text}"
+
+            roundtrip_fb = litert_compiler.mlir_to_flatbuffer(mlir_text)
+            assert roundtrip_fb[4:8] == b"TFL3", f"bad roundtrip header: {roundtrip_fb[:16]!r}"
+
+          print("litert_compiler wheel smoke test passed!")
+          EOF
+
+      - name: Upload wheel artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
+        with:
+          name: litert-compiler-wheel-linux-x86_64-py${{ matrix.python-version }}-${{ github.run_id }}
+          path: dist/*.whl
+
+      - name: Save Bazel cache
+        if: always()
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.2.0
+        with:
+          path: ~/.cache/bazel
+          key: ${{ steps.cache-keys.outputs.CACHE_KEY }}
+
+  build_macos_wheels:
+    name: "Build & Test macOS arm64 Wheel - Python ${{ matrix.python-version }}"
+    needs: init
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ${{ fromJson(needs.init.outputs.python_versions) }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up cache keys
+        id: cache-keys
+        shell: bash
+        env:
+          WORKFLOW_NAME: ${{ github.workflow }}
+          PYTHON_VERSION: ${{ matrix.python-version }}
+        run: |
+          CACHE_MONTH=$(TZ='America/Los_Angeles' date +%Y-%m)
+          CACHE_RESTORE_KEY_2="${WORKFLOW_NAME}-macos-arm64-${PYTHON_VERSION}-${CACHE_MONTH}"
+          echo "CACHE_RESTORE_KEY_2=${CACHE_RESTORE_KEY_2}" >> "$GITHUB_OUTPUT"
+
+          WORKSPACE_HASH=$(shasum -a 256 WORKSPACE .bazelrc litert_workspace.bzl third_party/tensorflow_shim.bzl | shasum -a 256 | cut -d' ' -f1)
+          CACHE_RESTORE_KEY_1="${CACHE_RESTORE_KEY_2}-${WORKSPACE_HASH}"
+          echo "CACHE_RESTORE_KEY_1=${CACHE_RESTORE_KEY_1}" >> "$GITHUB_OUTPUT"
+
+          CACHE_KEY="${CACHE_RESTORE_KEY_1}-${{ github.sha }}"
+          echo "CACHE_KEY=${CACHE_KEY}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Bazel cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.2.0
+        with:
+          path: ~/.cache/bazel
+          key: ${{ steps.cache-keys.outputs.CACHE_KEY }}
+          restore-keys: |
+            ${{ steps.cache-keys.outputs.CACHE_RESTORE_KEY_1 }}-
+            ${{ steps.cache-keys.outputs.CACHE_RESTORE_KEY_2 }}-
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Build wheel
+        shell: bash
+        env:
+          NIGHTLY_RELEASE_DATE: ${{ needs.init.outputs.nightly_date }}
+          HERMETIC_PYTHON_VERSION: ${{ matrix.python-version }}
+        run: |
+          export CI_BUILD_PYTHON="python"
+          export BAZEL_CONFIG_FLAGS="--disk_cache=${HOME}/.cache/bazel"
+
+          python -m pip install --upgrade pip setuptools wheel
+          chmod +x ci/build_compiler_with_bazel.sh
+          ./ci/build_compiler_with_bazel.sh
+
+          ls -lh dist/*.whl
+
+      - name: Run litert_compiler_test
+        shell: bash
+        env:
+          NIGHTLY_RELEASE_DATE: ${{ needs.init.outputs.nightly_date }}
+          HERMETIC_PYTHON_VERSION: ${{ matrix.python-version }}
+        run: |
+          bazel test -c opt \
+            --copt=-O2 \
+            --cxxopt=-std=gnu++17 \
+            --config=litert_compiler \
+            --config=macos_wheel \
+            --macos_minimum_os=12.0 \
+            --//ci/tools/python/wheel:nightly_iso_date="${NIGHTLY_RELEASE_DATE}" \
+            --repo_env=HERMETIC_PYTHON_VERSION="${HERMETIC_PYTHON_VERSION}" \
+            --action_env=HERMETIC_PYTHON_VERSION="${HERMETIC_PYTHON_VERSION}" \
+            --disk_cache="${HOME}/.cache/bazel" \
+            //litert_compiler/python:litert_compiler_test
+
+      - name: Smoke test built wheel
+        shell: bash
+        run: |
+          python -m venv /tmp/smoke_venv
+          /tmp/smoke_venv/bin/pip install dist/*.whl
+          /tmp/smoke_venv/bin/python - <<'EOF'
+          import json
+          import pathlib
+          import tempfile
+          import textwrap
+          import litert_compiler
+
+          vhlo_add = textwrap.dedent("""\
+              module {
+                vhlo.func_v1 @main(%arg0: !vhlo.tensor_v1<2x!vhlo.f32_v1>,
+                                   %arg1: !vhlo.tensor_v1<2x!vhlo.f32_v1>)
+                    -> (!vhlo.tensor_v1<2x!vhlo.f32_v1>) {
+                  %0 = "vhlo.add_v1"(%arg0, %arg1)
+                      : (!vhlo.tensor_v1<2x!vhlo.f32_v1>, !vhlo.tensor_v1<2x!vhlo.f32_v1>)
+                      -> !vhlo.tensor_v1<2x!vhlo.f32_v1>
+                  "vhlo.return_v1"(%0) : (!vhlo.tensor_v1<2x!vhlo.f32_v1>) -> ()
+                } {arg_attrs = #vhlo.array_v1<[]>, res_attrs = #vhlo.array_v1<[]>,
+                   sym_visibility = #vhlo.string_v1<"">}
+              }
+              """)
+
+          with tempfile.TemporaryDirectory() as tmp:
+            model_dir = pathlib.Path(tmp) / "model"
+            model_dir.mkdir()
+            (model_dir / "weights_metadata.json").write_text(
+                json.dumps({"signatures": {"serve": []}})
+            )
+            (model_dir / "serve.mlirbc").write_text(vhlo_add)
+            out_path = pathlib.Path(tmp) / "model.tflite"
+
+            litert_compiler.convert(str(model_dir), str(out_path))
+            fb = out_path.read_bytes()
+            assert fb[4:8] == b"TFL3", f"unexpected header: {fb[:16]!r}"
+
+            mlir_text = litert_compiler.flatbuffer_to_mlir(fb)
+            assert "tfl.add" in mlir_text, f"missing tfl.add in MLIR:\n{mlir_text}"
+
+            roundtrip_fb = litert_compiler.mlir_to_flatbuffer(mlir_text)
+            assert roundtrip_fb[4:8] == b"TFL3", f"bad roundtrip header: {roundtrip_fb[:16]!r}"
+
+          print("litert_compiler macOS wheel smoke test passed!")
+          EOF
+
+      - name: Upload wheel artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
+        with:
+          name: litert-compiler-wheel-macos-arm64-py${{ matrix.python-version }}-${{ github.run_id }}
+          path: dist/*.whl
+
+      - name: Save Bazel cache
+        if: always()
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.2.0
+        with:
+          path: ~/.cache/bazel
+          key: ${{ steps.cache-keys.outputs.CACHE_KEY }}
+
+  publish-nightly:
+    name: "Publish Nightly Wheels to PyPI"
+    needs: [init, build_linux_wheels, build_macos_wheels]
+    # Publish on main when explicitly enabled via workflow_dispatch (flip to
+    # unconditional on main once `litert-compiler-nightly` is onboarded on PyPI).
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_to_pypi == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Install twine
+        run: python -m pip install --upgrade twine
+
+      - name: Download built wheels
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          pattern: litert-compiler-wheel-*
+          path: dist
+          merge-multiple: true
+
+      - name: Publish to PyPI
+        # TODO: Migrate to keyless OIDC OSS Exit Gate (matching
+        # `linux_nightly_wheel.yml`) once `litert-compiler-nightly` is onboarded
+        # in `configs/security/opensource/exit_gate/prod/projects/litert/pypi/project.txtpb`.
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_UPLOAD_TOKEN }}
+        run: |
+          ls -lh dist/*.whl
+          twine check --strict dist/*.whl
+          twine upload --non-interactive --skip-existing dist/*.whl

@@ -139,6 +139,15 @@ build:with_tensorflow --define=litert_prefixes="external/org_tensorflow/"
 build:litert_converter --config=with_tensorflow
 build:litert_converter --copt=-Wno-macro-redefined --copt=-DMLIR_PYTHON_PACKAGE_PREFIX=litert_converter.mlir.
 
+# Standalone TF-free LiteRT Compiler build options (litert-compiler wheel).
+common:litert_compiler --repo_env=LITERT_WITH_COMPILER=1
+build:litert_compiler --copt=-fvisibility=hidden
+build:litert_compiler --copt=-ffunction-sections
+build:litert_compiler --copt=-fdata-sections
+build:litert_compiler --@llvm-project//third-party:llvm_enable_zlib=false
+build:litert_compiler --@llvm-project//third-party:llvm_enable_zstd=false
+build:litert_compiler --@llvm-project//third-party:llvm_enable_lzma=false
+
 # Compiler MLIR Builds
 common --copt=-DNB_DOMAIN=litert
 common --copt=-DMLIR_BINDINGS_PYTHON_DOMAIN=LITERT_MLIR

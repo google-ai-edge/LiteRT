@@ -1,7 +1,7 @@
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
-# copybara:uncomment load("@rules_python//python:py_test.bzl", "py_test")
-# copybara:uncomment load("//third_party/nanobind_abseil/google:nanobind.bzl", "nanobind_extension")
+load("@rules_python//python:py_test.bzl", "py_test")
+load("//third_party/nanobind:nanobind.bzl", "nanobind_extension")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["//third_party/odml:license"],
@@ -278,36 +278,35 @@ cc_test(
     ],
 )
 
-# copybara:uncomment_begin(until nanobind is wired into WORKSPACE)
-# # Python module `_litert_compiler`: the Converter V2 entry point.
-# nanobind_extension(
-#     name = "_litert_compiler",
-#     srcs = ["litert_compiler_ext.cc"],
-#     features = ["-use_header_modules"],
-#     module_name = "_litert_compiler",
-#     visibility = [
-#         "//litert_compiler:__subpackages__",
-#         "//third_party/py/ai_edge_jax:__subpackages__",
-#     ],
-#     deps = [
-#         ":flatbuffer_to_mlir",
-#         ":mlir_bytecode_to_tflite",
-#         "@com_google_absl//absl/base:no_destructor",
-#         "@com_google_absl//absl/status",
-#         "@com_google_absl//absl/status:statusor",
-#         "@com_google_absl//absl/strings:string_view",
-#         "@com_google_absl//absl/synchronization",
-#         "//litert_compiler:converter_v2_options",
-#     ],
-# )
-#
-# py_test(
-#     name = "litert_compiler_test",
-#     srcs = ["litert_compiler_test.py"],
-#     deps = [
-#         ":_litert_compiler",
-#         "@absl_py//absl/testing:absltest",
-#         "@absl_py//absl/testing:parameterized",
-#     ],
-# )
-# copybara:uncomment_end
+# Python module `_litert_compiler`: the Converter V2 entry point.
+nanobind_extension(
+    name = "_litert_compiler",
+    srcs = ["litert_compiler_ext.cc"],
+    features = ["-use_header_modules"],
+    module_name = "_litert_compiler",
+    visibility = [
+        "//litert_compiler:__subpackages__",
+        "//ci/tools/python/wheel:__pkg__",
+        # copybara:uncomment "//third_party/py/ai_edge_jax:__subpackages__",
+    ],
+    deps = [
+        ":flatbuffer_to_mlir",
+        ":mlir_bytecode_to_tflite",
+        "//litert_compiler:converter_v2_options",
+        "@com_google_absl//absl/base:no_destructor",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+    ],
+)
+
+py_test(
+    name = "litert_compiler_test",
+    srcs = ["litert_compiler_test.py"],
+    deps = [
+        ":_litert_compiler",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+    ],
+)

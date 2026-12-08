@@ -3,11 +3,16 @@ load("//ci/tools/python/wheel/utils:platforms.bzl", "get_wheel_platform_name")
 load("//ci/tools/python/wheel/utils:py_manylinux_compliance_test.bzl", "verify_manylinux_compliance_test")
 load("//ci/tools/python/wheel/utils:py_wheel.bzl", "py_wheel")
 load("//litert:litert.bzl", "MANYLINUX_LEVEL")
-load("//litert:version.bzl", "LITERT_CONVERTER_VERSION", "LITERT_EXPERIMENTAL_VERSION")
+load("//litert:version.bzl", "LITERT_COMPILER_VERSION", "LITERT_CONVERTER_VERSION", "LITERT_EXPERIMENTAL_VERSION")
 load("//litert/build_common:special_rule.bzl", "litert_gpu_accelerator_prebuilts")
 
 package(
     default_visibility = ["//ci/tools/python:__subpackages__"],
+)
+
+exports_files(
+    ["export_litert_compiler.lds"],
+    visibility = ["//visibility:public"],
 )
 
 string_flag(
@@ -26,6 +31,13 @@ genrule(
     name = "converter_setup_py",
     srcs = ["//ci/tools/python/wheel:converter_setup_with_binary.py"],
     outs = ["converter_setup.py"],
+    cmd = "cat $< > $@",
+)
+
+genrule(
+    name = "compiler_setup_py",
+    srcs = ["//ci/tools/python/wheel:compiler_setup_with_binary.py"],
+    outs = ["compiler_setup.py"],
     cmd = "cat $< > $@",
 )
 
@@ -230,6 +242,22 @@ py_wheel(
     version = LITERT_CONVERTER_VERSION,
 )
 
+py_wheel(
+    name = "litert_compiler_wheel",
+    srcs = [
+        "//litert_compiler/python:_litert_compiler.so",
+    ],
+    append_nightly_to_project_name = True,
+    license_file = "//:LICENSE",
+    nightly_suffix = ":nightly_iso_date",
+    platform_name = WHEEL_PLATFORM_NAME,
+    project_name = "litert_compiler",
+    py_srcs = [],
+    setup_py = ":compiler_setup_py",
+    structured_deps = [],
+    version = LITERT_COMPILER_VERSION,
+)
+
 verify_manylinux_compliance_test(
     name = "manylinux_compliance_test",
     aarch64_compliance_tag = MANYLINUX_LEVEL + "_aarch64",
@@ -243,5 +271,13 @@ verify_manylinux_compliance_test(
     aarch64_compliance_tag = MANYLINUX_LEVEL + "_aarch64",
     ppc64le_compliance_tag = MANYLINUX_LEVEL + "_ppc64le",
     wheel = ":litert_converter_wheel",
+    x86_64_compliance_tag = MANYLINUX_LEVEL + "_x86_64",
+)
+
+verify_manylinux_compliance_test(
+    name = "manylinux_compliance_test_compiler",
+    aarch64_compliance_tag = MANYLINUX_LEVEL + "_aarch64",
+    ppc64le_compliance_tag = MANYLINUX_LEVEL + "_ppc64le",
+    wheel = ":litert_compiler_wheel",
     x86_64_compliance_tag = MANYLINUX_LEVEL + "_x86_64",
 )
