@@ -61,6 +61,7 @@ class MediatekOptions : public ConcreteOptionsBase {
     kVersion7 = kLiteRtMediatekOptionsNeronSDKVersionTypeVersion7,
     kVersion8 = kLiteRtMediatekOptionsNeronSDKVersionTypeVersion8,
     kVersion9 = kLiteRtMediatekOptionsNeronSDKVersionTypeVersion9,
+    kVersion10 = kLiteRtMediatekOptionsNeronSDKVersionTypeVersion10,
   };
 
   /// @brief Configures MTK devices to optimize for performance or power

@@ -406,6 +406,19 @@ TEST_F(BenchmarkLiteRtModelTest, LegacyMediatekNerunPilotVersionIsApplied) {
             MediatekOptions::NeronSDKVersion::kVersion9);
 }
 
+TEST_F(BenchmarkLiteRtModelTest, LegacyMediatekNerunPilotVersion10IsApplied) {
+  SetBenchmarkNpuFlagDefaults();
+  BenchmarkParams params = NpuParams();
+  params.Set<std::string>("mediatek_nerun_pilot_version", "version10");
+
+  Options options = CreateCompiledModelOptions(params);
+
+  auto mtk_opts = options.GetOptions<MediatekOptions>();
+  ASSERT_TRUE(mtk_opts.HasValue());
+  EXPECT_EQ(mtk_opts->GetNeronSDKVersionType(),
+            MediatekOptions::NeronSDKVersion::kVersion10);
+}
+
 }  // namespace
 
 int Main(int argc, char** argv);

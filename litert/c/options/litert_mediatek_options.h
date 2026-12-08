@@ -50,6 +50,7 @@ typedef enum LiteRtMediatekOptionsNeronSDKVersionType {
   kLiteRtMediatekOptionsNeronSDKVersionTypeVersion7 = 0,
   kLiteRtMediatekOptionsNeronSDKVersionTypeVersion8 = 1,
   kLiteRtMediatekOptionsNeronSDKVersionTypeVersion9 = 2,
+  kLiteRtMediatekOptionsNeronSDKVersionTypeVersion10 = 3,
 } LiteRtMediatekOptionsNeronSDKVersion;
 
 LiteRtStatus LrtSetMediatekOptionsNeronSDKVersionType(

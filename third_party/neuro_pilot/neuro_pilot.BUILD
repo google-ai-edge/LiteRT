@@ -8,6 +8,7 @@ exports_files(["LICENSE"])  # LICENCE from the original repository
     cc_library(
         name = "%s_%s_headers" % (version, arch_name),
         defines = [
+            'LITERT_NEURO_PILOT_V10_HOST_LIB_DIR=\\"external/neuro_pilot/v10_latest/host/lib\\"',
             'LITERT_NEURO_PILOT_V9_HOST_LIB_DIR=\\"external/neuro_pilot/v9_latest/host/lib\\"',
             'LITERT_NEURO_PILOT_V8_HOST_LIB_DIR=\\"external/neuro_pilot/v8_latest/host/lib\\"',
             'LITERT_NEURO_PILOT_V7_HOST_LIB_DIR=\\"external/neuro_pilot/v7_latest/host/lib\\"',
@@ -20,6 +21,7 @@ exports_files(["LICENSE"])  # LICENCE from the original repository
             "//conditions:default": [
                 "-Wl,-rpath=%s" % ":".join([
                     "external/neuro_pilot/%s/%s/lib" % (version, arch_name),
+                    "external/neuro_pilot/v10_latest/host/lib",
                     "external/neuro_pilot/v9_latest/host/lib",
                     "external/neuro_pilot/v8_latest/host/lib",
                     "external/neuro_pilot/v7_latest/host/lib",
@@ -34,6 +36,7 @@ exports_files(["LICENSE"])  # LICENCE from the original repository
         ),
     )
     for version, arch_name in [
+        ("v10_latest", "host"),
         ("v9_latest", "host"),
         ("v8_latest", "host"),
         ("v7_latest", "host"),
@@ -59,6 +62,7 @@ alias(
         ),
     )
     for major in [
+        "10",
         "9",
         "8",
         "7",
@@ -74,6 +78,7 @@ alias(
         ),
     )
     for major in [
+        "10",
         "9",
         "8",
         "7",
@@ -89,6 +94,7 @@ alias(
         ),
     )
     for major in [
+        "10",
         "9",
         "8",
         "7",
@@ -105,6 +111,7 @@ alias(
         ],
     )
     for major in [
+        "10",
         "9",
         "8",
         "7",

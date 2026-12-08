@@ -19,7 +19,6 @@
 #include <gtest/gtest.h>
 #include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
-#include "litert/c/litert_common.h"
 #include "litert/cc/options/litert_mediatek_options.h"
 #include "litert/test/matchers.h"
 
@@ -68,6 +67,13 @@ TEST(LrtMediatekOptionsTest, NeronSDKVersionType) {
       LrtGetMediatekOptionsNeronSDKVersionType(options, &sdk_version_type));
   EXPECT_EQ(sdk_version_type,
             kLiteRtMediatekOptionsNeronSDKVersionTypeVersion8);
+
+  LITERT_ASSERT_OK(LrtSetMediatekOptionsNeronSDKVersionType(
+      options, kLiteRtMediatekOptionsNeronSDKVersionTypeVersion10));
+  LITERT_ASSERT_OK(
+      LrtGetMediatekOptionsNeronSDKVersionType(options, &sdk_version_type));
+  EXPECT_EQ(sdk_version_type,
+            kLiteRtMediatekOptionsNeronSDKVersionTypeVersion10);
 
   LITERT_ASSERT_OK(LrtSetMediatekOptionsNeronSDKVersionType(
       options, kLiteRtMediatekOptionsNeronSDKVersionTypeVersion7));
