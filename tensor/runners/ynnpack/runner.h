@@ -166,6 +166,7 @@ class YnnpackRunner : public NnpackRunner {
       external_threadpool_ = std::exchange(other.external_threadpool_, nullptr);
       runtime_ = std::move(other.runtime_);
       optimize_without_threadpool_ = other.optimize_without_threadpool_;
+      optimize_threadpool_ = std::exchange(other.optimize_threadpool_, nullptr);
     }
     return *this;
   }
@@ -204,6 +205,16 @@ class YnnpackRunner : public NnpackRunner {
     optimize_without_threadpool_ = value;
   }
 
+  // Runs `ynn_optimize_subgraph` (constant folding, e.g. weight packing) on
+  // `threadpool` instead of the runtime's threadpool. `threadpool` must be
+  // safe to enqueue to concurrently (e.g. a `slinky::thread_pool_impl`) when
+  // several runners prepare their runtimes at the same time, and only needs
+  // to outlive `PrepareRuntime()`. Takes precedence over
+  // `set_optimize_without_threadpool`.
+  void set_optimize_threadpool(ynn_threadpool_t threadpool) {
+    optimize_threadpool_ = threadpool;
+  }
+
   ynn_runtime_t runtime() const { return runtime_.get(); }
   ynn_threadpool_t threadpool() const {
     return external_threadpool_ != nullptr ? external_threadpool_
@@ -237,6 +248,7 @@ class YnnpackRunner : public NnpackRunner {
   ynn_threadpool_t external_threadpool_ = nullptr;
   RuntimePtr runtime_ = nullptr;
   bool optimize_without_threadpool_ = false;
+  ynn_threadpool_t optimize_threadpool_ = nullptr;
 };
 
 }  // namespace litert::tensor
