@@ -445,6 +445,35 @@ SharedMemoryManager::GetInt2TensorDescExperimental(
 
 namespace {
 
+// Returns the sum of each of the `rows` rows of packed signed 2-bit weights,
+// where every row covers `row_bytes` whole bytes of `data`. Summing the four
+// values of a byte through a table avoids unpacking the weights to int8.
+Tensor<Linear, DataType::kInt32> SumPackedInt2Rows(const int8_t* data, int rows,
+                                                   int64_t row_bytes) {
+  int8_t byte_sums[256];
+  for (int byte = 0; byte < 256; ++byte) {
+    int sum = 0;
+    for (int shift = 0; shift < 8; shift += 2) {
+      const int value = (byte >> shift) & 0x3;
+      sum += value >= 2 ? value - 4 : value;
+    }
+    byte_sums[byte] = static_cast<int8_t>(sum);
+  }
+  Tensor<Linear, DataType::kInt32> sums;
+  sums.shape = Linear(rows);
+  sums.data.resize(rows);
+  const uint8_t* src = reinterpret_cast<const uint8_t*>(data);
+  for (int row = 0; row < rows; ++row) {
+    int32_t sum = 0;
+    for (int64_t i = 0; i < row_bytes; ++i) {
+      sum += byte_sums[src[i]];
+    }
+    sums.data[row] = sum;
+    src += row_bytes;
+  }
+  return sums;
+}
+
 // Calculates the weights_sum_i tensor (for use with int8 convs) for a shared
 // constant weight of BHWC `bhwc_shape` carried by `tflite_tensor`.
 absl::Status CalculateWeightsSumI(
@@ -453,12 +482,14 @@ absl::Status CalculateWeightsSumI(
   OHWI shape(bhwc_shape.b, bhwc_shape.h, bhwc_shape.w, bhwc_shape.c);
   const int8_t* data = tflite_tensor.data.int8;
 
+  // Each branch sizes `weights_i8.data` itself, after any validation, so an
+  // invalid shape is rejected before memory is allocated for it.
   Tensor<OHWI, DataType::kInt8> weights_i8;
   weights_i8.shape = shape;
-  weights_i8.data.resize(weights_i8.shape.DimensionsProduct());
+  const int64_t num_elements = weights_i8.shape.DimensionsProduct();
 
   if (tflite_tensor.type == TfLiteType::kTfLiteInt8) {
-    weights_i8.data.assign(data, data + weights_i8.data.size());
+    weights_i8.data.assign(data, data + num_elements);
   } else if (tflite_tensor.type == TfLiteType::kTfLiteInt4) {
     size_t bytes = tflite_tensor.bytes;
     constexpr int kUint4Bits = 4;
@@ -468,9 +499,37 @@ absl::Status CalculateWeightsSumI(
     weights_i8.data.resize(bytes_unpacked);
     tflite::tensor_utils::UnpackPackedIntToInt8(
         data, bytes_unpacked, /*bit_width=*/4, weights_i8.data.data());
+  } else if (tflite_tensor.type == TfLiteType::kTfLiteInt2) {
+    constexpr int kUint2Bits = 2;
+    constexpr int kUint2ValuesPerUint8Value =
+        std::numeric_limits<uint8_t>::digits / kUint2Bits;
+    if (num_elements < 0 || num_elements > std::numeric_limits<int>::max()) {
+      return absl::InvalidArgumentError(
+          "INT2 weight element count is out of range for weights_sum_i.");
+    }
+    const size_t min_packed_bytes = DivideRoundUp<size_t>(
+        static_cast<size_t>(num_elements), kUint2ValuesPerUint8Value);
+    if (tflite_tensor.bytes < min_packed_bytes ||
+        (num_elements > 0 && data == nullptr)) {
+      return absl::InvalidArgumentError(
+          "INT2 weight tensor buffer is too small or null for weights_sum_i.");
+    }
+    // Rows that cover whole bytes are summed without unpacking them, which
+    // would take 4x the memory of the packed weights and most of the time.
+    const int64_t row_elements = shape.o > 0 ? num_elements / shape.o : 0;
+    if (weights_sum_i != nullptr && row_elements > 0 &&
+        row_elements % kUint2ValuesPerUint8Value == 0) {
+      *weights_sum_i = SumPackedInt2Rows(
+          data, shape.o, row_elements / kUint2ValuesPerUint8Value);
+      return absl::OkStatus();
+    }
+    weights_i8.data.resize(num_elements);
+    tflite::tensor_utils::UnpackPackedIntToInt8(
+        data, static_cast<int>(num_elements), kUint2Bits,
+        weights_i8.data.data());
   } else {
     return absl::InternalError(
-        "Only quantized int8 and int4 FC weights are supported for src "
+        "Only quantized int8, int4 and int2 FC weights are supported for src "
         "quantization.");
   }
 
@@ -1186,57 +1245,216 @@ absl::Status SharedMemoryManager::CreateBlockwiseV2BatchedWeightsTensor(
   return absl::OkStatus();
 }
 
-absl::Status SharedMemoryManager::AddBlockwiseV2QuantizationParam(
-    const TfLiteTensor& tflite_tensor, const TfLiteTensor& param,
-    const ::litert::ml_drift::BlockwiseV2WeightsInfo& info, bool is_scale,
-    const std::vector<uint32_t>& weight_consumers, DataType data_type,
-    absl::flat_hash_map<ValueId, GlobalId>* external_tensors,
-    std::optional<uint32_t>& param_global_id) {
-  if (weight_consumers.empty()) {
-    return absl::InternalError(
-        "Expected at least one consumer for blockwise v2 quantization param.");
-  }
-  // The zero points are uploaded as floats, as they may be fractional.
-  Tensor<OHWI, DataType::kFloat32> values;
-  values.shape = info.scale_shape;
-  values.data = ::litert::ml_drift::ReadBlockwiseV2WeightsParam(tflite_tensor,
-                                                                param, info);
-  if (is_scale) {
-    RewriteDenormalScales(gpu_info_, create_info_, values.data.data(),
-                          values.data.size());
-  }
+absl::StatusOr<uint32_t>
+SharedMemoryManager::CreateBlockwiseV2QuantizationParam(
+    Tensor<OHWI, DataType::kFloat32> values, DataType data_type) {
   TensorDescriptor tensor_desc =
       ScaleOrZeroPointToTensorDesc(gpu_info_, values, data_type);
-  const BHWC param_shape = tensor_desc.GetBHWCShape();
-
-  param_global_id = ++next_const_tensor_id_;
+  const uint32_t param_global_id = ++next_const_tensor_id_;
   auto [tensor_it, tensor_inserted] =
-      quant_param_id_to_spatial_tensor_.try_emplace(*param_global_id);
+      quant_param_id_to_spatial_tensor_.try_emplace(param_global_id);
   if (!tensor_inserted) {
     return absl::InternalError("Could not insert an input tensor.");
   }
-  ABSL_ASSIGN_OR_RETURN(ValueId value_id,
-                        AddInputNode(*param_global_id, param_shape,
-                                     weight_consumers[0], data_type));
   ABSL_RETURN_IF_ERROR(create_tensor_func_(
       tensor_desc, /*page_adjusted_offset=*/0,
       /*release_data_callback=*/nullptr, tensor_it->second.weights));
-  (*external_tensors)[value_id] = GlobalId::BuildParamId(*param_global_id);
-  for (size_t i = 1; i < weight_consumers.size(); ++i) {
-    ABSL_ASSIGN_OR_RETURN(ValueId extra_value_id,
-                          AddInputNode(*param_global_id, param_shape,
-                                       weight_consumers[i], data_type));
-    (*external_tensors)[extra_value_id] =
-        GlobalId::BuildParamId(*param_global_id);
+  return param_global_id;
+}
+
+bool SharedMemoryManager::SupportsInt8Convolution(
+    const ::litert::ml_drift::BlockwiseV2WeightsInfo& info,
+    uint32_t consumer_op_id, bool is_streamed) const {
+  // The int8 convolution takes one scale and zero point per output channel,
+  // and weights_sum_i is computed from the weights on the host. Limited to
+  // INT2 weights, the only ones validated on device so far. Streamed external
+  // weights carry sentinel/null data pointers and skip weights_sum_i.
+  if (is_streamed ||
+      graph_adapter_->GetOpTypeName(consumer_op_id) !=
+          ToString(OperationType::kFullyConnectedInt2) ||
+      !info.has_zero_point || info.weights_shape.h != 1 ||
+      info.scale_shape.h != 1 || info.scale_shape.i != 1) {
+    return false;
   }
-  return absl::OkStatus();
+  const BHWC src_shape = graph_adapter_->GetOpFirstInputShape(consumer_op_id);
+  return IsConvInt8Supported(create_info_, gpu_info_, src_shape);
+}
+
+bool SharedMemoryManager::RunsAsInt8Convolution(
+    const ::litert::ml_drift::BlockwiseV2WeightsInfo& info,
+    uint32_t consumer_op_id, bool is_streamed) const {
+  if (!SupportsInt8Convolution(info, consumer_op_id, is_streamed)) {
+    return false;
+  }
+  // Mirrors GpuModelBuilder::FullyConnectedInt2ExternalWeights(), which keeps
+  // the FullyConnected kernel for small inputs. That kernel reads the zero
+  // points as `scale * (q - zero_point)`, so a consumer must only get the
+  // additive offsets when ML Drift picks the convolution for every precision.
+  const BHWC src_shape = graph_adapter_->GetOpFirstInputShape(consumer_op_id);
+  const BHWC dst_shape(src_shape.b, src_shape.h, src_shape.w,
+                       info.weights_shape.o);
+  return !IsFullyConnectedRecommended(gpu_info_, CalculationsPrecision::kF16,
+                                      info.weights_shape, dst_shape) &&
+         !IsFullyConnectedRecommended(gpu_info_, CalculationsPrecision::kF32,
+                                      info.weights_shape, dst_shape);
+}
+
+absl::StatusOr<bool> SharedMemoryManager::EnsureBlockwiseV2Int8ConvParams(
+    const TfLiteTensor& tflite_tensor,
+    const ::litert::ml_drift::BlockwiseV2Params& params,
+    const ::litert::ml_drift::BlockwiseV2WeightsInfo& info,
+    SharedConstTensor& shared_tensor) {
+  if (shared_tensor.conv_zero_point_global_tensor_id.has_value() &&
+      shared_tensor.weights_sum_i_global_tensor_id.has_value()) {
+    return true;
+  }
+  const int out_channels = info.weights_shape.o;
+  const BHWC sum_i_bhwc_shape(1, 1, 1, out_channels);
+  const bool need_conv_zp =
+      !shared_tensor.conv_zero_point_global_tensor_id.has_value();
+  const uint32_t candidate_sum_i_id =
+      next_const_tensor_id_ + (need_conv_zp ? 2 : 1);
+
+  TensorDescriptor serialized_tensor_desc;
+  const bool is_serialized =
+      serialization_cache_ &&
+      serialization_cache_
+          ->LookUp(candidate_sum_i_id,
+                   /*is_quantization_param_tensor=*/true,
+                   serialized_tensor_desc)
+          .ok() &&
+      serialized_tensor_desc.GetDataType() == DataType::kInt32 &&
+      serialized_tensor_desc.GetBHWCShape() == sum_i_bhwc_shape;
+
+  if (!is_serialized && (has_prepacked_tflite_tensors_ ||
+                         tflite_tensor.data.raw_const == nullptr)) {
+    return false;
+  }
+
+  std::unique_ptr<GpuSpatialTensor> weights_sum_i_gpu;
+  TensorDescriptor weights_sum_i_desc;
+  if (is_serialized) {
+    ABSL_RETURN_IF_ERROR(create_tensor_func_(
+        serialized_tensor_desc, /*page_adjusted_offset=*/0,
+        /*release_data_callback=*/nullptr, weights_sum_i_gpu));
+  } else {
+    Tensor<Linear, DataType::kInt32> weights_sum_i;
+    ABSL_RETURN_IF_ERROR(CalculateWeightsSumI(
+        tflite_tensor, BHWC(out_channels, 1, 1, info.weights_shape.i),
+        &weights_sum_i));
+    weights_sum_i_desc = TensorDescriptor(
+        DataType::kInt32, create_info_.storage_type, Layout::kLinear);
+    weights_sum_i_desc.SetBHWCShape(sum_i_bhwc_shape);
+    ABSL_RETURN_IF_ERROR(weights_sum_i_desc.UpdateToSupportedStorageType(
+        gpu_info_, weights_sum_i_desc.GetBHWCShape()));
+    weights_sum_i_desc.UploadData(weights_sum_i.data.data());
+    ABSL_RETURN_IF_ERROR(create_tensor_func_(
+        weights_sum_i_desc, /*page_adjusted_offset=*/0,
+        /*release_data_callback=*/nullptr, weights_sum_i_gpu));
+  }
+
+  if (need_conv_zp) {
+    Tensor<OHWI, DataType::kFloat32> offsets;
+    offsets.shape = info.scale_shape;
+    offsets.data = ::litert::ml_drift::ReadBlockwiseV2WeightsParam(
+        tflite_tensor, *params.scale, info);
+    RewriteDenormalScales(gpu_info_, create_info_, offsets.data.data(),
+                          offsets.data.size());
+    const std::vector<float> zero_points =
+        ::litert::ml_drift::ReadBlockwiseV2WeightsParam(
+            tflite_tensor, *params.zero_point, info);
+    for (size_t i = 0; i < offsets.data.size(); ++i) {
+      offsets.data[i] *= -zero_points[i];
+    }
+    const DataType data_type =
+        quant_param_id_to_spatial_tensor_
+            .at(*shared_tensor.zero_point_global_tensor_id)
+            .GetWeights()
+            ->GetDescriptor()
+            .GetDataType();
+    ABSL_ASSIGN_OR_RETURN(
+        shared_tensor.conv_zero_point_global_tensor_id,
+        CreateBlockwiseV2QuantizationParam(std::move(offsets), data_type));
+  }
+
+  const uint32_t weights_sum_i_global_id = ++next_const_tensor_id_;
+  // weights_sum_i is computed on the host above and is never registered with
+  // the weights manager, so nothing else caches it when the weights themselves
+  // are converted on the GPU.
+  if (!is_serialized && serialization_cache_ &&
+      serialization_cache_->IsReadyForInsert()) {
+    ABSL_RETURN_IF_ERROR(serialization_cache_->Insert(
+        weights_sum_i_global_id,
+        /*is_quantization_param_tensor=*/true, weights_sum_i_desc));
+  }
+  auto [tensor_it, tensor_inserted] =
+      quant_param_id_to_spatial_tensor_.try_emplace(weights_sum_i_global_id);
+  if (!tensor_inserted) {
+    return absl::InternalError("Could not insert weights_sum_i tensor.");
+  }
+  tensor_it->second.weights = std::move(weights_sum_i_gpu);
+  shared_tensor.weights_sum_i_global_tensor_id = weights_sum_i_global_id;
+  return true;
+}
+
+absl::Status SharedMemoryManager::BindBlockwiseV2QuantizationParams(
+    const TfLiteTensor& tflite_tensor, uint32_t consumer_op_id,
+    bool is_streamed, SharedConstTensor& shared_tensor,
+    absl::flat_hash_map<ValueId, GlobalId>* external_tensors) {
+  // The params are bound with the shape and type they were created with.
+  auto bind_param = [&](uint32_t param_global_id) -> absl::Status {
+    const TensorDescriptor param_desc =
+        quant_param_id_to_spatial_tensor_.at(param_global_id)
+            .GetWeights()
+            ->GetDescriptor();
+    ABSL_ASSIGN_OR_RETURN(
+        ValueId param_value_id,
+        AddInputNode(param_global_id, param_desc.GetBHWCShape(), consumer_op_id,
+                     param_desc.GetDataType()));
+    (*external_tensors)[param_value_id] =
+        GlobalId::BuildParamId(param_global_id);
+    return absl::OkStatus();
+  };
+  ABSL_RETURN_IF_ERROR(bind_param(*shared_tensor.scale_global_tensor_id));
+  if (!shared_tensor.zero_point_global_tensor_id.has_value()) {
+    return absl::OkStatus();
+  }
+
+  // Only 2-D weights can run as an int8 convolution; their info doesn't depend
+  // on `oi_transposed`.
+  ::litert::ml_drift::BlockwiseV2Params params;
+  ::litert::ml_drift::BlockwiseV2WeightsInfo info;
+  bool runs_as_int8_convolution = false;
+  if (tflite_tensor.dims != nullptr && tflite_tensor.dims->size == 2) {
+    ABSL_ASSIGN_OR_RETURN(
+        params, ::litert::ml_drift::GetBlockwiseV2Params(
+                    context_->tensors, context_->tensors_size, tflite_tensor));
+    ABSL_RETURN_IF_ERROR(::litert::ml_drift::GetBlockwiseV2WeightsInfo(
+        tflite_tensor, params, &info));
+    runs_as_int8_convolution =
+        RunsAsInt8Convolution(info, consumer_op_id, is_streamed);
+  }
+  if (!runs_as_int8_convolution) {
+    return bind_param(*shared_tensor.zero_point_global_tensor_id);
+  }
+
+  ABSL_ASSIGN_OR_RETURN(
+      const bool has_conv_params,
+      EnsureBlockwiseV2Int8ConvParams(tflite_tensor, params, info,
+                                      shared_tensor));
+  if (!has_conv_params) {
+    return bind_param(*shared_tensor.zero_point_global_tensor_id);
+  }
+  ABSL_RETURN_IF_ERROR(
+      bind_param(*shared_tensor.conv_zero_point_global_tensor_id));
+  return bind_param(*shared_tensor.weights_sum_i_global_tensor_id);
 }
 
 absl::Status SharedMemoryManager::CreateBlockwiseV2QuantizationParams(
     uint32_t global_tensor_id, const TfLiteTensor& tflite_tensor,
     absl::flat_hash_map<ValueId, GlobalId>* external_tensors,
     const std::vector<uint32_t>& weight_consumers, DataType data_type,
-    bool oi_transposed) {
+    bool is_streamed, bool oi_transposed) {
   ABSL_ASSIGN_OR_RETURN(
       const ::litert::ml_drift::BlockwiseV2Params params,
       ::litert::ml_drift::GetBlockwiseV2Params(
@@ -1247,14 +1465,45 @@ absl::Status SharedMemoryManager::CreateBlockwiseV2QuantizationParams(
 
   SharedConstTensor& shared_tensor =
       buffer_id_to_spatial_tensor_.at(global_tensor_id);
-  ABSL_RETURN_IF_ERROR(AddBlockwiseV2QuantizationParam(
-      tflite_tensor, *params.scale, info, /*is_scale=*/true, weight_consumers,
-      data_type, external_tensors, shared_tensor.scale_global_tensor_id));
+  // The zero points are uploaded as floats, as they may be fractional.
+  Tensor<OHWI, DataType::kFloat32> scales;
+  scales.shape = info.scale_shape;
+  scales.data = ::litert::ml_drift::ReadBlockwiseV2WeightsParam(
+      tflite_tensor, *params.scale, info);
+  RewriteDenormalScales(gpu_info_, create_info_, scales.data.data(),
+                        scales.data.size());
+  ABSL_ASSIGN_OR_RETURN(
+      shared_tensor.scale_global_tensor_id,
+      CreateBlockwiseV2QuantizationParam(std::move(scales), data_type));
   if (params.zero_point != nullptr) {
-    ABSL_RETURN_IF_ERROR(AddBlockwiseV2QuantizationParam(
-        tflite_tensor, *params.zero_point, info, /*is_scale=*/false,
-        weight_consumers, data_type, external_tensors,
-        shared_tensor.zero_point_global_tensor_id));
+    Tensor<OHWI, DataType::kFloat32> zero_points;
+    zero_points.shape = info.scale_shape;
+    zero_points.data = ::litert::ml_drift::ReadBlockwiseV2WeightsParam(
+        tflite_tensor, *params.zero_point, info);
+    ABSL_ASSIGN_OR_RETURN(
+        shared_tensor.zero_point_global_tensor_id,
+        CreateBlockwiseV2QuantizationParam(std::move(zero_points), data_type));
+  }
+  // When serialization caching is enabled, allocate and cache `conv_zero_point`
+  // and `weights_sum_i` based on static support alone so quantization param IDs
+  // stay invariant across input token counts (e.g., resizing `--max_num_tokens`
+  // or switching between decode-only and prefill signatures).
+  if (serialization_cache_ != nullptr && params.zero_point != nullptr &&
+      tflite_tensor.dims != nullptr && tflite_tensor.dims->size == 2 &&
+      std::any_of(weight_consumers.begin(), weight_consumers.end(),
+                  [&](uint32_t consumer_op_id) {
+                    return SupportsInt8Convolution(info, consumer_op_id,
+                                                   is_streamed);
+                  })) {
+    ABSL_RETURN_IF_ERROR(
+        EnsureBlockwiseV2Int8ConvParams(tflite_tensor, params, info,
+                                        shared_tensor)
+            .status());
+  }
+  for (uint32_t consumer_op_id : weight_consumers) {
+    ABSL_RETURN_IF_ERROR(BindBlockwiseV2QuantizationParams(
+        tflite_tensor, consumer_op_id, is_streamed, shared_tensor,
+        external_tensors));
   }
   return absl::OkStatus();
 }
@@ -1385,7 +1634,7 @@ absl::Status SharedMemoryManager::CreateQuantizedTensorWithScaleAndZeroPoint(
              TfLiteQuantizationType::kTfLiteBlockwiseQuantizationV2) {
     return CreateBlockwiseV2QuantizationParams(
         global_tensor_id, tflite_tensor, external_tensors, weight_consumers,
-        data_type, oi_transposed);
+        data_type, is_streamed, oi_transposed);
   } else {
     return absl::UnimplementedError(
         "Only affine quantization is supported for the shared tensors.");
@@ -1547,6 +1796,10 @@ absl::Status SharedMemoryManager::RetrieveTensorWithScaleAndZeroPoint(
   if (!shared_tensor.scale_global_tensor_id.has_value()) {
     return absl::InternalError("Expected scale tensor id to be set.");
   }
+  // Streamed external weights carry sentinel/null data pointers, so blockwise
+  // v2 consumers of them never run as int8 convolutions.
+  const bool is_streamed =
+      IsValidExternalBufferId(MaybeGetExternalBufferId(shared_tensor_id));
   for (uint32_t fc_op_id : weight_consumers) {
     DataType data_type = data_type_;
     if (data_type_ == DataType::kFloat32) {
@@ -1700,23 +1953,10 @@ absl::Status SharedMemoryManager::RetrieveTensorWithScaleAndZeroPoint(
       }
     } else if (tflite_tensor.quantization.type ==
                TfLiteQuantizationType::kTfLiteBlockwiseQuantizationV2) {
-      // The scale and zero point tensors were created for the first signature;
-      // bind them with the shape and type they were created with.
-      for (const std::optional<uint32_t>& param_global_id :
-           {shared_tensor.scale_global_tensor_id,
-            shared_tensor.zero_point_global_tensor_id}) {
-        if (!param_global_id.has_value()) continue;
-        const TensorDescriptor& param_desc =
-            quant_param_id_to_spatial_tensor_.at(*param_global_id)
-                .GetWeights()
-                ->GetDescriptor();
-        ABSL_ASSIGN_OR_RETURN(
-            ValueId param_value_id,
-            AddInputNode(*param_global_id, param_desc.GetBHWCShape(), fc_op_id,
-                         param_desc.GetDataType()));
-        (*external_tensors)[param_value_id] =
-            GlobalId::BuildParamId(*param_global_id);
-      }
+      // The scale and zero point tensors were created for the first signature.
+      ABSL_RETURN_IF_ERROR(BindBlockwiseV2QuantizationParams(
+          tflite_tensor, fc_op_id, is_streamed, shared_tensor,
+          external_tensors));
     } else {
       return absl::UnimplementedError(
           "Only affine quantization is supported for the shared tensors.");

@@ -105,6 +105,14 @@ constexpr bool kForceCompletion = true;
 constexpr bool kForceCompletion = false;
 #endif
 
+// Version of the delegate's lowering, folded into the program cache key.
+// Nothing else in the key reflects a change in this directory, so bump this
+// when such a change makes a serialized program expect different operations or
+// constant tensor layouts for the same model and options. A build then never
+// looks up entries written under another version, which also keeps an older
+// build from restoring a newer program after a rollback.
+constexpr absl::string_view kProgramCacheLoweringVersion = "|lowering:1";
+
 // Returns true if `tensor_idx` is a float tensor that the delegate added for
 // the dequantized values of a quantized tensor. `quant_conversion_map` maps
 // these float tensors to their original quantized tensors and back, so the
@@ -888,7 +896,8 @@ std::string DelegateKernel::ComputeOptionsFingerprint() const {
   }
   // Keeps entries built for one backend from being restored by another; the
   // program cache file itself is keyed only by the model token.
-  absl::StrAppend(&options_fingerprint, backend_->GetBackendName());
+  absl::StrAppend(&options_fingerprint, backend_->GetBackendName(),
+                  kProgramCacheLoweringVersion);
   return options_fingerprint;
 }
 

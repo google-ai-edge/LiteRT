@@ -122,14 +122,18 @@ constexpr char kWeightEncodingField[] = "weight_encoding";
 constexpr char kHiddenRotDField[] = "hidden_rot_d";
 constexpr char kHiddenRotQ1Field[] = "hidden_rot_q1";
 constexpr char kPostAllocBytesField[] = "post_alloc_bytes";
-constexpr int kMaxExtraFields = 9;
-constexpr int kCreatorFields = kFields + 10;
+// Set (1) when `post_alloc_bytes` counts the static inputs as the engine
+// holds them on the device, and serialized only then.
+constexpr char kPostAllocDeviceField[] = "post_alloc_device";
+constexpr int kMaxExtraFields = 10;
+constexpr int kCreatorFields = kFields + 11;
 constexpr int kPieces = 14;
 static_assert(kMoeHiddenRotationMaxDim == kLiteRtNvidiaMoeHiddenRotationMaxDim);
+static_assert(kMoeStageMaxSlots == kLiteRtNvidiaMoeStageMaxSlots);
+static_assert(kMoeStageMaxRows == kLiteRtNvidiaInt4BlockGemvMaxRows);
 
 constexpr size_t kArenaAlignment = 256;
 constexpr uint64_t kMoeDeviceGranuleBytes = uint64_t{2} << 20;
-constexpr uint64_t kMoePostAllocBiasBytes = uint64_t{256} << 20;
 #ifdef _WIN32
 constexpr int64_t kDefaultFinalFreeMb = -128;
 #else
@@ -156,7 +160,19 @@ std::atomic<int32_t> g_host_staging_override{-1};
 std::atomic<int32_t> g_stage_slots_override{-1};
 std::atomic<int32_t> g_stage_sticky_override{-1};
 std::atomic<int32_t> g_prefill_prefetch_override{-1};
+std::atomic<int32_t> g_safe_promote_override{-1};
+std::atomic<bool> g_fail_host_alloc_for_test{false};
+std::atomic<int32_t> g_pin_dense_override{-1};
+std::atomic<int32_t> g_block_staging_override{-1};
+std::atomic<int32_t> g_stage_rows_override{-1};
+std::atomic<int32_t> g_host_spread_override{-1};
+std::atomic<int64_t> g_host_pinned_budget_for_test{-1};
+std::atomic<int64_t> g_promote_headroom_mb_override{-1};
+std::atomic<int64_t> g_all_device_free_mb_override{-1};
+std::atomic<int32_t> g_prefetch_min_hosted_override{-1};
+constexpr int32_t kMoePrefetchMinHostedMax = 30;
 thread_local uint64_t g_post_arena_hint_for_build = 0;
+thread_local bool g_post_arena_hint_device_for_build = false;
 
 // Round-to-nearest-even FP32 -> FP16.
 float HalfBitsToFloat(uint16_t bits) {
@@ -274,13 +290,78 @@ bool MoePromoteEnabled() {
   return from_env;
 }
 
+// Whether the first run keeps LITERT_NVIDIA_MOE_PROMOTE_HEADROOM_MB of the
+// device free: the default margin of its promotions, and a look at the free
+// memory before each of them. A device left without free memory pages (WDDM)
+// or fails its next allocation. LITERT_NVIDIA_MOE_SAFE_PROMOTE=0 restores the
+// first run of before: the margin kDefaultFinalFreeMb and no such look.
+bool MoeSafePromoteEnabled() {
+  const int32_t forced =
+      g_safe_promote_override.load(std::memory_order_relaxed);
+  if (forced >= 0) return forced != 0;
+  static const bool from_env = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_MOE_SAFE_PROMOTE");
+    return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
+  }();
+  return from_env;
+}
+
+int64_t MoePromoteHeadroomMb() {
+  const int64_t forced =
+      g_promote_headroom_mb_override.load(std::memory_order_relaxed);
+  if (forced >= 0) return forced;
+  static const int64_t from_env =
+      std::max<int64_t>(EnvInt64("LITERT_NVIDIA_MOE_PROMOTE_HEADROOM_MB",
+                                 kMoeDefaultPromoteHeadroomMb),
+                        0);
+  return from_env;
+}
+
+// The MiB the first run keeps free when promoting every hosted arena leaves
+// none hosted (LITERT_NVIDIA_MOE_ALL_DEVICE_FREE_MB, 96 by default; 0
+// disables all-device completion).
+int64_t MoeAllDeviceFreeMb() {
+  const int64_t forced =
+      g_all_device_free_mb_override.load(std::memory_order_relaxed);
+  if (forced >= 0) return forced;
+  static const int64_t from_env =
+      std::max<int64_t>(EnvInt64("LITERT_NVIDIA_MOE_ALL_DEVICE_FREE_MB",
+                                 kMoeDefaultAllDeviceFreeMb),
+                        0);
+  return from_env;
+}
+
+// The hosted prefetchable arenas it takes for the first run to give them the
+// shared prefill prefetch buffer (LITERT_NVIDIA_MOE_PREFETCH_MIN_HOSTED, 1 to
+// 30, default 1; 3 restores Drop 1.1's first run).
+int32_t MoePrefetchMinHosted() {
+  const int32_t forced =
+      g_prefetch_min_hosted_override.load(std::memory_order_relaxed);
+  if (forced > 0) return std::min(forced, kMoePrefetchMinHostedMax);
+  static const int32_t from_env = static_cast<int32_t>(std::clamp<int64_t>(
+      EnvInt64("LITERT_NVIDIA_MOE_PREFETCH_MIN_HOSTED", kMoePrefetchMinHosted),
+      1, kMoePrefetchMinHostedMax));
+  return from_env;
+}
+
+// The MiB the first run's promotions leave free. An explicit
+// LITERT_NVIDIA_MOE_FINAL_FREE_MB (or its test override) is taken as it is,
+// negative values included.
 int64_t MoeFinalFreeMb() {
   if (g_final_free_override_enabled.load(std::memory_order_acquire)) {
     return g_final_free_override_mb.load(std::memory_order_relaxed);
   }
-  static const int64_t from_env =
-      EnvInt64("LITERT_NVIDIA_MOE_FINAL_FREE_MB", kDefaultFinalFreeMb);
-  return from_env;
+  struct Explicit {
+    bool set = false;
+    int64_t mb = 0;
+  };
+  static const Explicit from_env = [] {
+    Explicit result;
+    result.set = ParseEnvInt64("LITERT_NVIDIA_MOE_FINAL_FREE_MB", &result.mb);
+    return result;
+  }();
+  if (from_env.set) return from_env.mb;
+  return MoeSafePromoteEnabled() ? MoePromoteHeadroomMb() : kDefaultFinalFreeMb;
 }
 
 int64_t MoeFinalFreeBytes() {
@@ -342,6 +423,105 @@ bool MoePrefillPrefetchEnabled() {
   return from_env;
 }
 
+// Whether a hosted arena keeps its router and dense feed-forward pieces in
+// device memory. Every token reads all of them (the experts it reads are the
+// few it is routed to), so in host memory they cross the bus whole at every
+// step, for a few MiB of the device. LITERT_NVIDIA_MOE_PIN_DENSE=0 leaves
+// them in host memory with the experts, as before.
+bool MoePinDenseEnabled() {
+  const int32_t forced = g_pin_dense_override.load(std::memory_order_relaxed);
+  if (forced >= 0) return forced != 0;
+  static const bool from_env = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_MOE_PIN_DENSE");
+    return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
+  }();
+  return from_env;
+}
+
+// Whether a hosted layer block's arena (router and dense pieces with the
+// experts) gets a decode stage and the prefill prefetch buffer, as the arenas
+// of plain experts do: the staged layer-block launch reads the experts a
+// step routes to from the stage, for the rows of the step together.
+// LITERT_NVIDIA_MOE_BLOCK_STAGING=0 gives such an arena neither, as before.
+bool MoeBlockStagingEnabled() {
+  const int32_t forced =
+      g_block_staging_override.load(std::memory_order_relaxed);
+  if (forced >= 0) return forced != 0;
+  static const bool from_env = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_MOE_BLOCK_STAGING");
+    return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
+  }();
+  return from_env;
+}
+
+// The rows of a step a layer block's stage is sized to take in one wave
+// (rows * top_k slots, at most 64 and the experts):
+// LITERT_NVIDIA_MOE_STAGE_ROWS, 1 to 8. A larger stage keeps more experts
+// between steps and takes the rows of a verify step at once; it costs device
+// memory the arenas could have.
+int32_t MoeStageRows() {
+  const int32_t forced = g_stage_rows_override.load(std::memory_order_relaxed);
+  if (forced > 0) return std::min(forced, kMoeStageMaxRows);
+  static const int32_t from_env = static_cast<int32_t>(std::clamp<int64_t>(
+      EnvInt64("LITERT_NVIDIA_MOE_STAGE_ROWS", kMoeDefaultStageRows), 1,
+      kMoeStageMaxRows));
+  return from_env;
+}
+
+// Whether the hosted arenas of an offload plan are spaced evenly among the
+// layers instead of being the last ones: the copy of a hosted layer's experts
+// to the prefill prefetch buffer then runs under the device layers before it.
+// LITERT_NVIDIA_MOE_HOST_SPREAD=0 hosts the last layers, as before.
+bool MoeHostSpreadEnabled() {
+  const int32_t forced = g_host_spread_override.load(std::memory_order_relaxed);
+  if (forced >= 0) return forced != 0;
+  static const bool from_env = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_MOE_HOST_SPREAD");
+    return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
+  }();
+  return from_env;
+}
+
+// Whether an arena whose page-locked host allocation fails is loaded into
+// device memory instead, where the device has room for it, rather than
+// dropped with its layer. LITERT_NVIDIA_MOE_HOST_ALLOC_FALLBACK=0 drops it,
+// as before.
+bool MoeHostAllocFallbackEnabled() {
+  static const bool from_env = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_MOE_HOST_ALLOC_FALLBACK");
+    return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
+  }();
+  return from_env;
+}
+
+// The page-locked host bytes the arenas may take in all; 0: unlimited.
+// LITERT_NVIDIA_MOE_HOST_PINNED_MAX_MB, or by default on Windows, where the
+// driver stops page-locking at a fraction of the physical memory and the
+// arenas must leave some of that to the rest of the process, what
+// MoeHostPinnedAutoBudgetBytes makes of the physical memory. Unlimited
+// elsewhere.
+uint64_t MoeHostPinnedBudgetBytes() {
+  const int64_t forced =
+      g_host_pinned_budget_for_test.load(std::memory_order_relaxed);
+  if (forced >= 0) return static_cast<uint64_t>(forced);
+  static const uint64_t from_env = []() -> uint64_t {
+    int64_t megabytes = 0;
+    if (ParseEnvInt64("LITERT_NVIDIA_MOE_HOST_PINNED_MAX_MB", &megabytes)) {
+      return MoePlacementMbToBytes(megabytes);
+    }
+#ifdef _WIN32
+    MEMORYSTATUSEX status;
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status)) {
+      return MoeHostPinnedAutoBudgetBytes(
+          static_cast<uint64_t>(status.ullTotalPhys));
+    }
+#endif
+    return 0;
+  }();
+  return from_env;
+}
+
 cudaError_t CudaMallocForArena(void** ptr, size_t bytes) {
   if (g_fail_device_alloc_for_test.load(std::memory_order_relaxed)) {
     *ptr = nullptr;
@@ -350,18 +530,27 @@ cudaError_t CudaMallocForArena(void** ptr, size_t bytes) {
   return cudaMalloc(ptr, bytes);
 }
 
-uint64_t ComputePostAllocBytes(uint64_t hint_bytes) {
+// What a hint that counts device bytes does not show (the engines'
+// activations and workspaces), in MiB: LITERT_NVIDIA_MOE_POST_ALLOC_EXTRA_MB.
+int64_t MoePostAllocExtraMb() {
+  static const int64_t from_env =
+      std::max<int64_t>(EnvInt64("LITERT_NVIDIA_MOE_POST_ALLOC_EXTRA_MB",
+                                 kMoeDefaultPostAllocExtraMb),
+                        0);
+  return from_env;
+}
+
+// The device memory expected to be allocated after the arenas, from a hint:
+// biased high on purpose (MoePostAllocEstimateBytes). `device_bytes` tells
+// what the hint counts: the static inputs as the model declares them, or as
+// the engine holds them on the device.
+uint64_t ComputePostAllocBytes(uint64_t hint_bytes, bool device_bytes) {
   const int64_t override_mb = MoePostAllocMbOverride();
   if (override_mb >= 0) {
     return MoePlacementMbToBytes(override_mb);
   }
-  if (hint_bytes == 0) {
-    return 0;
-  }
-  // Biased high on purpose: hint * 9 / 8 + 256 MiB (exact without overflow).
-  const uint64_t extra_eighth = hint_bytes / 8u;
-  return MoePlacementSatAdd(MoePlacementSatAdd(hint_bytes, extra_eighth),
-                            kMoePostAllocBiasBytes);
+  return MoePostAllocEstimateBytes(
+      hint_bytes, device_bytes, MoePlacementMbToBytes(MoePostAllocExtraMb()));
 }
 
 cudaError_t QueryDeviceMemInfo(size_t* free_bytes, size_t* total_bytes) {
@@ -408,6 +597,9 @@ struct Arena {
     if (stage_memory != nullptr) {
       cudaFree(stage_memory);
     }
+    if (pinned_memory != nullptr) {
+      cudaFree(pinned_memory);
+    }
     if (memory == nullptr) return;
     if (on_device) {
       cudaFree(memory);
@@ -440,6 +632,23 @@ struct Arena {
   MoeExpertSource source;
   ArenaLayout layout;
   bool group_rows = false;
+  // The router and dense pieces of a hosted arena (the arena's bytes from
+  // layout.offsets[6] on) in device memory owned by this arena: the kernels
+  // read them there instead of in host memory. Null for a device arena, an
+  // arena without those pieces, or where the device had no room.
+  void* pinned_memory = nullptr;
+  size_t pinned_bytes = 0;
+  // The bytes of the experts' pieces, which lead the arena: the whole arena
+  // where it has no router.
+  size_t expert_bytes = 0;
+  // A hosted arena with router and dense pieces whose decode stage the
+  // layer-block launch reads, for the rows of a step together.
+  bool multi_row_stage = false;
+  // The layer's shape, to size its stage again at the first run.
+  int32_t experts = 0;
+  int32_t top_k = 0;
+  int32_t model_dim = 0;
+  int32_t hidden_dim = 0;
 };
 
 std::string ArenaKey(const MoeExpertSource& source) {
@@ -912,6 +1121,12 @@ bool AllocateArena(Arena* arena, std::string* error) {
     *error = "cudaMalloc failed: simulated out of memory";
     return false;
   }
+  if (!arena->on_device &&
+      g_fail_host_alloc_for_test.load(std::memory_order_relaxed)) {
+    arena->memory = nullptr;
+    *error = "cudaHostAlloc failed: simulated out of memory";
+    return false;
+  }
   const cudaError_t status =
       arena->on_device
           ? cudaMalloc(&arena->memory, arena->bytes)
@@ -1198,6 +1413,48 @@ LiteRtNvidiaMoeArena MakeArenaPointers(const MoeExpertSource& source,
   return pointers;
 }
 
+// Points the router and dense pieces of `pointers` at the hosted arena's
+// copy of them in device memory, where it has one: the same bytes at the same
+// offsets from the first of them.
+void UsePinnedPieces(const Arena& arena, const ArenaLayout& layout,
+                     LiteRtNvidiaMoeArena* pointers) {
+  if (arena.on_device || arena.pinned_memory == nullptr) return;
+  const auto* pinned = static_cast<const uint8_t*>(arena.pinned_memory);
+  const auto piece = [&layout, pinned](int i) {
+    return pinned + (layout.offsets[i] - layout.offsets[6]);
+  };
+  if (pointers->router != nullptr) {
+    pointers->router = piece(6);
+    pointers->router_scales = piece(7);
+  }
+  if (pointers->dense_gate_up != nullptr) {
+    pointers->dense_gate_up = piece(8);
+    pointers->dense_gate_up_scales = piece(10);
+    pointers->dense_down = piece(12);
+    pointers->dense_down_scales = piece(13);
+  }
+}
+
+// Copies the router and dense pieces of a filled host arena to its device
+// memory for them, and waits for the copy: a small one may still be under way
+// when cudaMemcpy returns, and the streams that read the pieces do not wait
+// for the default stream. A failed copy frees that memory: the kernels then
+// read the pieces in host memory.
+void FillPinnedPieces(const ArenaLayout& layout, Arena* arena) {
+  if (arena->pinned_memory == nullptr) return;
+  if (!arena->on_device && arena->memory != nullptr &&
+      cudaMemcpy(arena->pinned_memory,
+                 static_cast<const uint8_t*>(arena->memory) + layout.offsets[6],
+                 arena->pinned_bytes, cudaMemcpyHostToDevice) == cudaSuccess &&
+      cudaStreamSynchronize(nullptr) == cudaSuccess) {
+    return;
+  }
+  static_cast<void>(cudaGetLastError());
+  cudaFree(arena->pinned_memory);
+  arena->pinned_memory = nullptr;
+  arena->pinned_bytes = 0;
+}
+
 // Where the kernels find the pieces, and how they are to read them.
 bool SetArenaPointers(const MoeExpertSource& source, const ArenaLayout& layout,
                       bool group_rows, Arena* arena, std::string* error) {
@@ -1209,6 +1466,7 @@ bool SetArenaPointers(const MoeExpertSource& source, const ArenaLayout& layout,
   }
   arena->pointers = MakeArenaPointers(source, layout, group_rows, device_base,
                                       arena->on_device);
+  UsePinnedPieces(*arena, layout, &arena->pointers);
   return true;
 }
 
@@ -1287,7 +1545,8 @@ nvinfer1::IPluginV3* NewMoePlugin(
     float residual_multiplier, bool slot_rows, bool unique_rows,
     bool logits_routed = false, int32_t logits_offset = 0,
     bool logits_renormalize = true, bool select_bf16_prob = false,
-    bool logits_fp32 = false, int64_t post_alloc_bytes = 0) noexcept;
+    bool logits_fp32 = false, int64_t post_alloc_bytes = 0,
+    bool post_alloc_device = false) noexcept;
 
 // Per-execution-context group owning one MoePrefillPassTracker, one side
 // stream, and its fork/done events (Amendment A2). Keyed by the identity of
@@ -1342,7 +1601,11 @@ struct Registry {
   // The arenas the plugins of deserialized engines will ask for, in the
   // order the plugins were created, until the first of them is asked for.
   std::vector<std::pair<std::string, ArenaLoad>> announced;
+  // The largest hints of the announced plugins: of those that count the
+  // static inputs as the model declares them, and of those that count them
+  // as the engine holds them on the device.
   uint64_t announced_post_alloc_hint = 0;
+  uint64_t announced_post_alloc_device_hint = 0;
   uint64_t next_batch_id = 1;
   int32_t next_arena_id = 1;
   std::map<uint64_t, PendingPromotionBatch> pending_batches;
@@ -1562,6 +1825,12 @@ PrefillPrefetchPlan PreparePrefillPrefetch(PrefillPrefetchGroup* group,
   return plan;
 }
 
+// The bytes of a hosted arena that prefill reads from the prefetch buffer:
+// the experts' only where the router and dense pieces are on the device.
+size_t PrefetchCopyBytes(const Arena& arena) {
+  return arena.pinned_memory != nullptr ? arena.expert_bytes : arena.bytes;
+}
+
 void ForkNextPrefillPrefetch(PrefillPrefetchGroup* group,
                              const PrefillPrefetchPlan& plan, bool launch_ok,
                              cudaStream_t stream) {
@@ -1581,8 +1850,8 @@ void ForkNextPrefillPrefetch(PrefillPrefetchGroup* group,
       wait_err == cudaSuccess
           ? cudaMemcpyAsync(plan.prefetch_next->prefetch_buffer,
                             plan.prefetch_next->memory,
-                            plan.prefetch_next->bytes, cudaMemcpyHostToDevice,
-                            plan.prefetch_stream)
+                            PrefetchCopyBytes(*plan.prefetch_next),
+                            cudaMemcpyHostToDevice, plan.prefetch_stream)
           : wait_err;
   const cudaError_t done_err =
       copy_err == cudaSuccess
@@ -1645,6 +1914,25 @@ size_t StageBytesForLoad(const ArenaLoad& load, bool native_int2,
   return LiteRtNvidiaMoeStageBytes(&shape, &arena, slots);
 }
 
+// StageBytesForLoad for a loaded arena.
+size_t StageBytesForArena(const Arena& arena, int32_t slots) {
+  const LiteRtNvidiaMoeShape shape = {1,
+                                      arena.top_k,
+                                      arena.experts,
+                                      arena.model_dim,
+                                      arena.hidden_dim,
+                                      /*gate=*/1,
+                                      0};
+  LiteRtNvidiaMoeArena pieces{};
+  pieces.compact_scales = arena.layout.compact ? 1 : 0;
+  pieces.weight_bits = arena.layout.native_int2 ? 2 : 4;
+  pieces.centered = (arena.layout.native_int2 &&
+                     arena.source.weight_encoding == kMoeWeightsCenteredInt2)
+                        ? 1
+                        : 0;
+  return LiteRtNvidiaMoeStageBytes(&shape, &pieces, slots);
+}
+
 struct LoadArenasSummary {
   int threads = 0;
   uint64_t planned_free_after = 0;
@@ -1655,7 +1943,12 @@ struct LoadArenasSummary {
 
 // Loads the arenas of `loads`, several at a time, and returns loading metadata.
 LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
-                             uint64_t post_alloc_hint, Registry* registry) {
+                             uint64_t post_alloc_model_hint,
+                             uint64_t post_alloc_device_hint,
+                             Registry* registry) {
+  // The hint the log shows: the larger of the batch's.
+  const uint64_t post_alloc_hint =
+      std::max(post_alloc_model_hint, post_alloc_device_hint);
   // The arenas load before the engines' activations and the KV caches, so
   // "free" here overstates what stays free. When placement is automatic with
   // no explicit reserve and a post-arena hint exists (serialized field or
@@ -1688,6 +1981,8 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
   const bool staging_wanted =
       host_staging_enabled &&
       (force == MoePlacementForce::kNone || forced_host_staged);
+  const bool block_staging = MoeBlockStagingEnabled();
+  const bool pin_dense = MoePinDenseEnabled();
 
   // Lay out every arena first so PlanMoePlacementV2 can decide cost-aware
   // placement (including decode stage buffers and the shared prefill prefetch
@@ -1701,6 +1996,9 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
   std::vector<uint8_t> stage_eligible;
   std::vector<uint8_t> native_int2_host_eligible;
   std::vector<uint64_t> widened_totals;
+  // The arenas of layer blocks that the staged layer-block launch can read:
+  // a batch with one is planned by PlanMoeOffload.
+  std::vector<uint8_t> multi_row_flags;
   valid_indices.reserve(loads.size());
   arena_costs.reserve(loads.size());
   arena_expert_major.reserve(loads.size());
@@ -1746,8 +2044,12 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
         widened_total = static_cast<uint64_t>(host_layout.total);
       }
     }
-    bool can_stage = staging_wanted && !is_int8 && !routed && !dense &&
-                     load.top_k > 0 && load.top_k <= load.experts &&
+    // The experts of a layer block (router and dense pieces) are staged by
+    // the layer-block launch; an arena with a router only is not staged.
+    const bool multi_row = routed && dense && block_staging;
+    bool can_stage = staging_wanted && !is_int8 &&
+                     ((!routed && !dense) || multi_row) && load.top_k > 0 &&
+                     load.top_k <= load.experts &&
                      load.top_k <= kLiteRtNvidiaMoeStageMaxSlots;
     bool can_native_host = can_stage && load.layout.native_int2 && em;
     uint64_t base_stage_bytes = 0;
@@ -1775,6 +2077,7 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
     stage_eligible.push_back(can_stage ? 1 : 0);
     native_int2_host_eligible.push_back(can_native_host ? 1 : 0);
     widened_totals.push_back(widened_total);
+    multi_row_flags.push_back(can_stage && multi_row ? 1 : 0);
     arena_costs.push_back(MoeArenaCost{static_cast<uint64_t>(load.layout.total),
                                        host_cost, base_stage_bytes,
                                        host_prefetch_bytes,
@@ -1798,10 +2101,14 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
       stage_eligible.clear();
       native_int2_host_eligible.clear();
       widened_totals.clear();
+      multi_row_flags.clear();
     }
   }
 
-  const uint64_t raw_post_alloc_bytes = ComputePostAllocBytes(post_alloc_hint);
+  // The largest estimate of the batch's hints, of either kind.
+  const uint64_t raw_post_alloc_bytes = std::max(
+      ComputePostAllocBytes(post_alloc_model_hint, /*device_bytes=*/false),
+      ComputePostAllocBytes(post_alloc_device_hint, /*device_bytes=*/true));
   const bool has_hint = raw_post_alloc_bytes > 0;
   // Explicit LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB is manual mode: ignore the
   // hint and treat the load-time plan as final.
@@ -1815,13 +2122,95 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
       kMoeDeviceGranuleBytes,
   };
   MoePlacementResult plan = PlanMoePlacementV2(budget, force, arena_costs);
-  const uint64_t effective_reserve =
+  uint64_t effective_reserve =
       std::max(budget.headroom_bytes, budget.post_alloc_bytes);
   const uint64_t capacity = budget.free_bytes > effective_reserve
                                 ? budget.free_bytes - effective_reserve
                                 : 0;
+  // A batch with layer blocks is planned whole by PlanMoeOffload instead: the
+  // arenas' places together with the stages (sized for the rows of a step),
+  // the router and dense pieces of the hosted ones and the prefetch buffer,
+  // within the reserve and the pinned host budget.
+  const bool offload = std::find(multi_row_flags.begin(), multi_row_flags.end(),
+                                 uint8_t{1}) != multi_row_flags.end();
+  MoeOffloadPlan offload_plan;
+  std::vector<int32_t> offload_min_slots(valid_indices.size(), 0);
+  const uint64_t host_budget_bytes = MoeHostPinnedBudgetBytes();
+  if (offload) {
+    const int32_t stage_rows = MoeStageRows();
+    std::vector<MoeOffloadArena> offload_arenas(valid_indices.size());
+    for (size_t idx = 0; idx < valid_indices.size(); ++idx) {
+      const ArenaLoad& load = loads[valid_indices[idx]];
+      MoeOffloadArena& arena = offload_arenas[idx];
+      arena.device_bytes = arena_costs[idx].device_bytes;
+      arena.host_bytes = arena_costs[idx].host_cost;
+      if (pin_dense && load.source.sizes[6] != 0 &&
+          load.layout.offsets[6] < load.layout.total) {
+        arena.pinned_bytes = load.layout.total - load.layout.offsets[6];
+      }
+      if (stage_eligible[idx] == 0) continue;
+      const int32_t max_slots =
+          std::min<int32_t>(load.experts, kLiteRtNvidiaMoeStageMaxSlots);
+      arena.min_slots = load.top_k;
+      arena.pref_slots =
+          multi_row_flags[idx] != 0
+              ? MoeStageSingleWaveSlots(stage_rows, load.top_k, load.experts)
+              : load.top_k;
+      arena.max_slots = max_slots;
+      if (stage_slots_cfg > 0) {
+        arena.min_slots = arena.pref_slots = arena.max_slots =
+            std::clamp(stage_slots_cfg, load.top_k, max_slots);
+      }
+      arena.stage_bytes.assign(static_cast<size_t>(arena.max_slots) + 1, 0);
+      bool sized = true;
+      for (int32_t slots = 1; slots <= arena.max_slots; ++slots) {
+        arena.stage_bytes[slots] = static_cast<uint64_t>(StageBytesForLoad(
+            load, native_int2_host_eligible[idx] != 0, slots));
+        if (slots >= arena.min_slots && arena.stage_bytes[slots] == 0) {
+          sized = false;
+        }
+      }
+      if (!sized) {
+        arena.stage_bytes.clear();
+        continue;
+      }
+      arena.prefetch_bytes = arena_costs[idx].host_prefetch_bytes;
+    }
+    uint64_t hint_floor = 0;
+    if (!manual_mode && MoePostAllocMbOverride() < 0 &&
+        (post_alloc_model_hint > 0 || post_alloc_device_hint > 0)) {
+      hint_floor = std::max(
+          ComputePostAllocBytes(post_alloc_device_hint, /*device_bytes=*/true),
+          ComputePostAllocBytes(post_alloc_model_hint / 2,
+                                /*device_bytes=*/true));
+    }
+    MoeOffloadBudget offload_budget;
+    offload_budget.free_bytes = budget.free_bytes;
+    offload_budget.reserve_bytes = effective_reserve;
+    offload_budget.floor_reserve_bytes = std::min(
+        effective_reserve, std::max(budget.headroom_bytes, hint_floor));
+    offload_budget.granule_bytes = kMoeDeviceGranuleBytes;
+    offload_budget.host_budget_bytes = host_budget_bytes;
+    offload_budget.host_used_bytes = registry->host_bytes;
+    offload_budget.prefetch_floor_bytes = registry->prefetch_buffer_bytes;
+    offload_budget.prefetch_min_hosted = 1;
+    offload_budget.spread = MoeHostSpreadEnabled();
+    offload_plan = PlanMoeOffload(offload_budget, force, offload_arenas);
+    for (size_t idx = 0; idx < valid_indices.size(); ++idx) {
+      if (offload_plan.tier >= 1 && !offload_arenas[idx].stage_bytes.empty()) {
+        offload_min_slots[idx] = offload_arenas[idx].min_slots;
+      }
+    }
+    plan.on_device = offload_plan.on_device;
+    plan.device_bytes = offload_plan.device_bytes;
+    plan.stage_bytes = offload_plan.buffer_bytes;
+    plan.host_cost = offload_plan.host_bytes;
+    plan.free_after = offload_plan.free_after;
+    plan.exact = offload_plan.exact;
+    effective_reserve = offload_plan.reserve_used;
+  }
   bool use_staging = staging_wanted;
-  if (force == MoePlacementForce::kNone && use_staging &&
+  if (!offload && force == MoePlacementForce::kNone && use_staging &&
       plan.stage_bytes > 0 &&
       MoePlacementSatAdd(plan.device_bytes, plan.stage_bytes) > capacity) {
     // Device budget cannot cover even host staging + prefetch buffers (e.g.,
@@ -1889,7 +2278,74 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
   bool prefetch_ok = false;
   size_t total_stage_bytes = 0;
   size_t staged_arenas = 0;
-  if (use_staging) {
+  if (offload) {
+    // The plan's buffers. A buffer is checked against the free memory only
+    // once an arena planned for the device has gone to host memory instead:
+    // the plan no longer tells what is free then.
+    const auto fits_fresh = [&](size_t need_bytes) {
+      if (force != MoePlacementForce::kNone || injected_free ||
+          !any_device_fallback) {
+        return true;
+      }
+      size_t cur_free = 0;
+      size_t cur_total = 0;
+      if (cudaMemGetInfo(&cur_free, &cur_total) != cudaSuccess) {
+        static_cast<void>(cudaGetLastError());
+        return false;
+      }
+      return MoeArenaFitsOnDevice(
+          static_cast<uint64_t>(cur_free),
+          MoePlacementRoundUp(static_cast<uint64_t>(need_bytes),
+                              kMoeDeviceGranuleBytes),
+          effective_reserve, /*need_after_bytes=*/0);
+    };
+    if (offload_plan.prefetch_bytes > 0 &&
+        fits_fresh(static_cast<size_t>(offload_plan.prefetch_bytes))) {
+      prefetch_ok = EnsurePrefetchBuffer(
+          registry, static_cast<size_t>(offload_plan.prefetch_bytes));
+    }
+    bool any_stage_memset = false;
+    for (size_t idx = 0; idx < valid_indices.size(); ++idx) {
+      if (arenas[idx] == nullptr || on_device_flags[idx] != 0 ||
+          stage_eligible[idx] == 0) {
+        continue;
+      }
+      const ArenaLoad& load = loads[valid_indices[idx]];
+      const bool keep_native_int2 =
+          native_int2_host_eligible[idx] != 0 && prefetch_ok;
+      // The planned slots, else the minimum (also for an arena the plan had
+      // on the device), else no stage.
+      const int32_t candidates[2] = {offload_plan.stage_slots[idx],
+                                     offload_min_slots[idx]};
+      for (const int32_t slots : candidates) {
+        if (slots <= 0) continue;
+        const size_t s_bytes = StageBytesForLoad(load, keep_native_int2, slots);
+        void* stage_buf = nullptr;
+        if (s_bytes == 0 || !fits_fresh(s_bytes) ||
+            CudaMallocForArena(&stage_buf, s_bytes) != cudaSuccess) {
+          static_cast<void>(cudaGetLastError());
+          continue;
+        }
+        if (cudaMemset(stage_buf, 0, s_bytes) != cudaSuccess) {
+          static_cast<void>(cudaGetLastError());
+          cudaFree(stage_buf);
+          continue;
+        }
+        any_stage_memset = true;
+        arenas[idx]->stage_memory = stage_buf;
+        arenas[idx]->stage_bytes = s_bytes;
+        arenas[idx]->stage_slots = slots;
+        arenas[idx]->stage_sticky = stage_sticky;
+        total_stage_bytes += s_bytes;
+        ++staged_arenas;
+        break;
+      }
+    }
+    if (any_stage_memset) {
+      // As below: the zeroed headers are visible to every stream.
+      static_cast<void>(cudaStreamSynchronize(nullptr));
+    }
+  } else if (use_staging) {
     size_t max_hosted_prefetch = 0;
     size_t num_hosted_stageable = 0;
     for (size_t idx = 0; idx < valid_indices.size(); ++idx) {
@@ -2003,6 +2459,33 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
     }
   }
 
+  // The router and dense pieces of a hosted arena go to device memory where
+  // the reserve leaves room for them, after the stages and the prefetch
+  // buffer: an offload plan counts them, the placement plan does not.
+  size_t pinned_arenas = 0;
+  size_t total_pinned_bytes = 0;
+  const auto pinned_fits = [&](size_t bytes) {
+    // An offload plan without room for the pieces gives them none, whatever
+    // the free memory is said to be.
+    if (offload && force == MoePlacementForce::kNone &&
+        !offload_plan.pinned_ok) {
+      return false;
+    }
+    if (force != MoePlacementForce::kNone || injected_free) return true;
+    if (offload && !any_device_fallback) return true;
+    size_t cur_free = 0;
+    size_t cur_total = 0;
+    if (cudaMemGetInfo(&cur_free, &cur_total) != cudaSuccess) {
+      static_cast<void>(cudaGetLastError());
+      return false;
+    }
+    return MoeArenaFitsOnDevice(
+        static_cast<uint64_t>(cur_free),
+        MoePlacementRoundUp(static_cast<uint64_t>(bytes),
+                            kMoeDeviceGranuleBytes),
+        effective_reserve, /*need_after_bytes=*/0);
+  };
+
   // Pass 3: finalize INT2 native-vs-widened layouts and arena metadata.
   size_t placed = 0;
   size_t device_arenas = 0;
@@ -2063,6 +2546,27 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
     arena->source = load.source;
     arena->layout = load.layout;
     arena->group_rows = group_rows;
+    arena->multi_row_stage = multi_row_flags[idx] != 0;
+    arena->experts = load.experts;
+    arena->top_k = load.top_k;
+    arena->model_dim = load.model_dim;
+    arena->hidden_dim = load.hidden_dim;
+    const bool has_tail =
+        load.source.sizes[6] != 0 && load.layout.offsets[6] < load.layout.total;
+    arena->expert_bytes = has_tail ? load.layout.offsets[6] : arena->bytes;
+    if (!on_device && pin_dense && has_tail) {
+      const size_t tail_bytes = load.layout.total - load.layout.offsets[6];
+      void* pinned = nullptr;
+      if (pinned_fits(tail_bytes) &&
+          CudaMallocForArena(&pinned, tail_bytes) == cudaSuccess) {
+        arena->pinned_memory = pinned;
+        arena->pinned_bytes = tail_bytes;
+        ++pinned_arenas;
+        total_pinned_bytes += tail_bytes;
+      } else {
+        static_cast<void>(cudaGetLastError());
+      }
+    }
     if (on_device) {
       ++device_arenas;
       device_bytes =
@@ -2101,7 +2605,8 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
         "reserve %.1f MiB (max(headroom %.1f, post_alloc %.1f), hint %.1f, "
         "granule %.1f, %s); %zu arenas, %.1f MiB: %zu on the device "
         "(%.1f MiB), %zu in host memory (%.1f MiB, %zu staged %.1f MiB, "
-        "prefetch %.1f MiB); %.1f MiB free after\n",
+        "prefetch %.1f MiB, %zu with router and dense pieces on the device "
+        "%.1f MiB); %.1f MiB free after\n",
         force_note, static_cast<uint64_t>(initial_total) / 1048576.0,
         budget.free_bytes / 1048576.0, effective_reserve / 1048576.0,
         budget.headroom_bytes / 1048576.0, budget.post_alloc_bytes / 1048576.0,
@@ -2111,13 +2616,111 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
         host_arenas, host_bytes / 1048576.0, staged_arenas,
         total_stage_bytes / 1048576.0,
         (prefetch_ok ? registry->prefetch_buffer_bytes : 0u) / 1048576.0,
-        free_after / 1048576.0);
+        pinned_arenas, total_pinned_bytes / 1048576.0, free_after / 1048576.0);
+    if (offload) {
+      int32_t slots_low = 0;
+      int32_t slots_high = 0;
+      // The placed arenas are the loads' by now.
+      for (const ArenaLoad& load : loads) {
+        if (load.arena == nullptr || load.arena->stage_memory == nullptr) {
+          continue;
+        }
+        const int32_t slots = load.arena->stage_slots;
+        slots_low = slots_low == 0 ? slots : std::min(slots_low, slots);
+        slots_high = std::max(slots_high, slots);
+      }
+      std::fprintf(
+          stderr,
+          "[LiteRtNvidiaMoe] offload plan: tier %d (3 stages for %d rows, 2 "
+          "minimum stages, 1 no prefetch buffer, 0 unstaged), stages of %d to "
+          "%d slots; reserve %.1f of %.1f MiB; pinned host budget %.1f MiB "
+          "(0: unlimited), %.1f MiB planned%s\n",
+          offload_plan.tier, MoeStageRows(), slots_low, slots_high,
+          offload_plan.reserve_used / 1048576.0,
+          std::max(budget.headroom_bytes, budget.post_alloc_bytes) / 1048576.0,
+          host_budget_bytes / 1048576.0, offload_plan.host_bytes / 1048576.0,
+          offload_plan.host_budget_met ? "" : " (over the budget)");
+      if (!offload_plan.host_budget_met) {
+        std::fprintf(
+            stderr,
+            "[LiteRtNvidiaMoe] WARNING: the hosted arenas (%.1f MiB) exceed "
+            "the pinned host budget (%.1f MiB); the reserve of %.1f MiB is "
+            "kept\n",
+            offload_plan.host_bytes / 1048576.0, host_budget_bytes / 1048576.0,
+            offload_plan.reserve_used / 1048576.0);
+      }
+    }
   }
   const int threads = static_cast<int>(
       std::min<size_t>(LoadThreads(), std::max<size_t>(placed, 1)));
   const std::vector<float> half_floats = HalfFloats();
   int device = 0;
   const bool device_known = cudaGetDevice(&device) == cudaSuccess;
+  // A host arena whose page-locked allocation fails (the driver gives out a
+  // part of the physical memory only) is loaded into device memory instead,
+  // where the device has its bytes free over the headroom: the load-time plan
+  // reserves the device for what is allocated after the arenas, which a layer
+  // that is not loaded would not need. One arena at a time, so that each
+  // sees the free memory the one before left.
+  const bool host_alloc_fallback = MoeHostAllocFallbackEnabled();
+  const uint64_t fallback_headroom = MoePlacementMbToBytes(reserve_mb);
+  const uint64_t host_budget = MoeHostPinnedBudgetBytes();
+  const uint64_t host_bytes_before = registry->host_bytes;
+  std::atomic<uint64_t> host_bytes_loaded{0};
+  std::mutex fallback_mutex;
+  const auto fall_back_to_device = [&](ArenaLoad& load) {
+    Arena* arena = load.arena.get();
+    std::lock_guard<std::mutex> lock(fallback_mutex);
+    size_t free_now = 0;
+    size_t total_now = 0;
+    if (QueryDeviceMemInfo(&free_now, &total_now) != cudaSuccess) {
+      static_cast<void>(cudaGetLastError());
+      return false;
+    }
+    if (!MoeArenaFitsOnDevice(
+            static_cast<uint64_t>(free_now),
+            MoePlacementRoundUp(static_cast<uint64_t>(arena->bytes),
+                                kMoeDeviceGranuleBytes),
+            fallback_headroom, /*need_after_bytes=*/0)) {
+      return false;
+    }
+    // A device arena has no device buffers of a hosted one, and is final.
+    if (arena->stage_memory != nullptr) {
+      cudaFree(arena->stage_memory);
+      arena->stage_memory = nullptr;
+      arena->stage_bytes = 0;
+      arena->stage_slots = 0;
+    }
+    if (arena->pinned_memory != nullptr) {
+      cudaFree(arena->pinned_memory);
+      arena->pinned_memory = nullptr;
+      arena->pinned_bytes = 0;
+    }
+    arena->use_prefetch_buffer = false;
+    arena->prefetch_buffer = nullptr;
+    arena->prefetch_buffer_bytes = 0;
+    arena->promotable = false;
+    arena->on_device = true;
+    std::string device_error;
+    if (!AllocateArena(arena, &device_error)) {
+      static_cast<void>(cudaGetLastError());
+      arena->on_device = false;
+      return false;
+    }
+    std::fprintf(stderr,
+                 "[LiteRtNvidiaMoe] WARNING: experts at offset %llu: %s; "
+                 "loading the arena (%.1f MiB) into device memory instead "
+                 "(%.1f MiB of the device free before it; %.1f MiB of arenas "
+                 "in pinned host memory, budget %.1f MiB)\n",
+                 static_cast<unsigned long long>(load.source.offsets[0]),
+                 load.error.c_str(), arena->bytes / 1048576.0,
+                 free_now / 1048576.0,
+                 (host_bytes_before +
+                  host_bytes_loaded.load(std::memory_order_relaxed)) /
+                     1048576.0,
+                 host_budget / 1048576.0);
+    return true;
+  };
   std::atomic<size_t> next{0};
   const auto work = [&](bool helper) {
     // A new thread would otherwise use device 0.
@@ -2130,13 +2733,29 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
       ArenaLoad& load = loads[i];
       if (load.arena == nullptr) continue;
       const auto start = std::chrono::steady_clock::now();
-      if ((!load.arena->on_device &&
-           !AllocateArena(load.arena.get(), &load.error)) ||
-          !FillArena(load.source, load.layout, load.experts, load.model_dim,
-                     load.hidden_dim, &context, load.arena.get(),
-                     &load.error) ||
-          !SetArenaPointers(load.source, load.layout, group_rows,
-                            load.arena.get(), &load.error)) {
+      bool allocated = load.arena->on_device;
+      if (!allocated) {
+        if (AllocateArena(load.arena.get(), &load.error)) {
+          allocated = true;
+          host_bytes_loaded.fetch_add(load.arena->bytes,
+                                      std::memory_order_relaxed);
+        } else if (host_alloc_fallback) {
+          static_cast<void>(cudaGetLastError());
+          if (fall_back_to_device(load)) {
+            allocated = true;
+            load.error.clear();
+          } else {
+            load.error += " (pinned host memory exhausted; no device room)";
+          }
+        }
+      }
+      const bool filled =
+          allocated &&
+          FillArena(load.source, load.layout, load.experts, load.model_dim,
+                    load.hidden_dim, &context, load.arena.get(), &load.error);
+      if (filled) FillPinnedPieces(load.layout, load.arena.get());
+      if (!filled || !SetArenaPointers(load.source, load.layout, group_rows,
+                                       load.arena.get(), &load.error)) {
         // The copies under way still write the arena.
         std::string ignored;
         context.staging.Wait(&ignored);
@@ -2160,14 +2779,16 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
 // the announced ones in with it, several at a time (AcquireArena).
 void AnnounceArena(const MoeExpertSource& source, int32_t experts,
                    int32_t top_k, int32_t model_dim, int32_t hidden_dim,
-                   uint64_t post_alloc_hint = 0) {
+                   uint64_t post_alloc_hint = 0,
+                   bool post_alloc_device = false) {
   Registry& registry = GetRegistry();
   std::lock_guard<std::mutex> lock(registry.mutex);
   std::string key = ArenaKey(source);
   if (registry.arenas.count(key) != 0) return;
-  if (post_alloc_hint > registry.announced_post_alloc_hint) {
-    registry.announced_post_alloc_hint = post_alloc_hint;
-  }
+  uint64_t& announced_hint = post_alloc_device
+                                 ? registry.announced_post_alloc_device_hint
+                                 : registry.announced_post_alloc_hint;
+  if (post_alloc_hint > announced_hint) announced_hint = post_alloc_hint;
   for (auto& announced : registry.announced) {
     if (announced.first == key) {
       if (top_k > announced.second.top_k) {
@@ -2196,6 +2817,310 @@ void CloseBatchUnpromotedLocked(Registry* registry, Arena* arena) {
     }
   } else {
     arena->promotion_pending.store(false, std::memory_order_release);
+  }
+}
+
+// The first run of a batch with layer blocks: plans its hosted promotable
+// arenas again from the free memory measured now (PlanMoeOffload), keeping
+// `headroom_bytes` free. The plan decides which of them are promoted and, for
+// those that stay hosted, the slots of their stages and whether they get the
+// prefetch buffer: what the load-time plan gave them, when the device still
+// had what is allocated after the arenas to give, is freed and given again.
+// Requires `registry->mutex`, a stream that is not capturing, and the batch's
+// arenas still pending promotion.
+void ReplanBatchAtFirstRun(Registry* registry,
+                           const PendingPromotionBatch& batch,
+                           uint64_t batch_id, cudaStream_t stream,
+                           uint64_t cur_free, uint64_t headroom_bytes) {
+  const size_t n = batch.arenas.size();
+  const auto round_up = [](uint64_t bytes) {
+    return MoePlacementRoundUp(bytes, kMoeDeviceGranuleBytes);
+  };
+  const auto is_movable = [](const Arena& a) {
+    return !a.on_device && a.promotable;
+  };
+  // Whether an arena the plan does not move keeps the shared prefetch buffer
+  // in use: it is then free to share and never released.
+  bool others_use_prefetch = false;
+  for (const auto& entry : registry->arenas) {
+    const Arena* a = entry.second.get();
+    if (a == nullptr || a->on_device || !a->use_prefetch_buffer) continue;
+    if (a->batch_id != batch_id || !is_movable(*a)) others_use_prefetch = true;
+  }
+
+  const int32_t stage_slots_cfg = MoeStageSlotsConfig();
+  const int32_t stage_rows = MoeStageRows();
+  std::vector<MoeOffloadArena> plan_arenas(n);
+  uint64_t released = 0;
+  bool any_movable = false;
+  bool movable_use_prefetch = false;
+  for (size_t i = 0; i < n; ++i) {
+    const Arena& a = *batch.arenas[i];
+    MoeOffloadArena& planned = plan_arenas[i];
+    planned.device_bytes = a.bytes;
+    planned.host_bytes = a.bytes;
+    planned.on_device = a.on_device ? 1 : 0;
+    planned.movable = is_movable(a) ? 1 : 0;
+    if (planned.movable == 0) continue;
+    any_movable = true;
+    if (a.pinned_memory != nullptr) {
+      planned.pinned_bytes = a.pinned_bytes;
+      released = MoePlacementSatAdd(released, round_up(a.pinned_bytes));
+    }
+    if (a.stage_memory != nullptr) {
+      released = MoePlacementSatAdd(released, round_up(a.stage_bytes));
+    }
+    if (a.use_prefetch_buffer) movable_use_prefetch = true;
+    const int32_t max_slots =
+        std::min<int32_t>(a.experts, kLiteRtNvidiaMoeStageMaxSlots);
+    const bool stageable = (a.multi_row_stage || a.stage_memory != nullptr) &&
+                           a.top_k >= 1 && a.top_k <= max_slots;
+    if (!stageable) continue;
+    planned.min_slots = a.top_k;
+    planned.pref_slots = a.multi_row_stage ? MoeStageSingleWaveSlots(
+                                                 stage_rows, a.top_k, a.experts)
+                                           : a.top_k;
+    planned.max_slots = max_slots;
+    if (stage_slots_cfg > 0) {
+      planned.min_slots = planned.pref_slots = planned.max_slots =
+          std::clamp(stage_slots_cfg, a.top_k, max_slots);
+    }
+    planned.stage_bytes.assign(static_cast<size_t>(planned.max_slots) + 1, 0);
+    bool sized = true;
+    for (int32_t slots = 1; slots <= planned.max_slots; ++slots) {
+      planned.stage_bytes[slots] =
+          static_cast<uint64_t>(StageBytesForArena(a, slots));
+      if (slots >= planned.min_slots && planned.stage_bytes[slots] == 0) {
+        sized = false;
+      }
+    }
+    if (!sized) {
+      planned.stage_bytes.clear();
+      continue;
+    }
+    planned.prefetch_bytes = a.bytes;
+  }
+  if (!any_movable) return;
+  const bool release_prefetch = movable_use_prefetch && !others_use_prefetch &&
+                                registry->prefetch_buffer != nullptr;
+  if (release_prefetch) {
+    released =
+        MoePlacementSatAdd(released, round_up(registry->prefetch_buffer_bytes));
+  }
+
+  MoeOffloadBudget budget;
+  budget.free_bytes = cur_free;
+  budget.reserve_bytes = headroom_bytes;
+  budget.floor_reserve_bytes = headroom_bytes;
+  budget.all_device_floor_bytes = MoePlacementMbToBytes(MoeAllDeviceFreeMb());
+  budget.released_bytes = released;
+  budget.granule_bytes = kMoeDeviceGranuleBytes;
+  budget.prefetch_floor_bytes =
+      others_use_prefetch ? registry->prefetch_buffer_bytes : 0;
+  budget.prefetch_min_hosted = MoePrefetchMinHosted();
+  budget.spread = MoeHostSpreadEnabled();
+  const MoeOffloadPlan plan =
+      PlanMoeOffload(budget, MoePlacementForce::kNone, plan_arenas);
+  const bool all_device_completion =
+      budget.all_device_floor_bytes > 0 &&
+      budget.all_device_floor_bytes <= headroom_bytes &&
+      plan.reserve_used == budget.all_device_floor_bytes &&
+      std::all_of(plan.on_device.begin(), plan.on_device.end(),
+                  [](uint8_t d) { return d != 0; });
+  const uint64_t promote_headroom =
+      all_device_completion ? budget.all_device_floor_bytes : headroom_bytes;
+
+  // With real free memory, every allocation is checked against it first: the
+  // plan is from one reading, and the device gives memory out in its own
+  // units.
+  const bool check_free =
+      g_device_free_bytes_for_test.load(std::memory_order_relaxed) < 0;
+  const auto fits = [&](uint64_t bytes, uint64_t min_free) {
+    if (!check_free) return true;
+    size_t now_free = 0;
+    size_t now_total = 0;
+    if (cudaMemGetInfo(&now_free, &now_total) != cudaSuccess) {
+      static_cast<void>(cudaGetLastError());
+      return false;
+    }
+    return MoeArenaFitsOnDevice(static_cast<uint64_t>(now_free),
+                                round_up(bytes), min_free,
+                                /*need_after_bytes=*/0);
+  };
+
+  // 1. Free what the plan gives again: the stages of the movable arenas and,
+  // if only they use it, the prefetch buffer.
+  static_cast<void>(cudaStreamSynchronize(stream));
+  for (size_t i = 0; i < n; ++i) {
+    Arena* a = batch.arenas[i].get();
+    if (plan_arenas[i].movable == 0) continue;
+    if (a->stage_memory != nullptr) {
+      cudaFree(a->stage_memory);
+      a->stage_memory = nullptr;
+      a->stage_bytes = 0;
+      a->stage_slots = 0;
+    }
+    a->use_prefetch_buffer = false;
+    a->prefetch_buffer = nullptr;
+    a->prefetch_buffer_bytes = 0;
+  }
+  if (release_prefetch) {
+    cudaFree(registry->prefetch_buffer);
+    registry->prefetch_buffer = nullptr;
+    registry->prefetch_buffer_bytes = 0;
+  }
+
+  // 2. Promote, in load order, until an arena does not fit.
+  size_t promoted_count = 0;
+  uint64_t promoted_bytes = 0;
+  bool stopped = false;
+  for (size_t i = 0; i < n && !stopped; ++i) {
+    Arena* a = batch.arenas[i].get();
+    if (plan_arenas[i].movable == 0 || plan.on_device[i] == 0) continue;
+    if (!fits(a->bytes, promote_headroom)) {
+      std::fprintf(stderr,
+                   "[LiteRtNvidiaMoe] promotion stopped: an arena (%.1f MiB) "
+                   "would leave less than %.1f MiB of the device free; keeping "
+                   "remaining arenas on host\n",
+                   a->bytes / 1048576.0, promote_headroom / 1048576.0);
+      stopped = true;
+      break;
+    }
+    void* dev_mem = nullptr;
+    const cudaError_t alloc_err = CudaMallocForArena(&dev_mem, a->bytes);
+    if (alloc_err != cudaSuccess) {
+      static_cast<void>(cudaGetLastError());
+      std::fprintf(stderr,
+                   "[LiteRtNvidiaMoe] promotion cudaMalloc(%.1f MiB) failed "
+                   "(%s); keeping remaining arenas on host\n",
+                   a->bytes / 1048576.0, cudaGetErrorString(alloc_err));
+      stopped = true;
+      break;
+    }
+    const cudaError_t copy_err =
+        cudaMemcpy(dev_mem, a->memory, a->bytes, cudaMemcpyHostToDevice);
+    if (copy_err != cudaSuccess) {
+      static_cast<void>(cudaGetLastError());
+      cudaFree(dev_mem);
+      std::fprintf(stderr,
+                   "[LiteRtNvidiaMoe] promotion cudaMemcpy(%.1f MiB) failed "
+                   "(%s); keeping arena on host\n",
+                   a->bytes / 1048576.0, cudaGetErrorString(copy_err));
+      continue;
+    }
+    void* old_host_mem = a->memory;
+    a->memory = dev_mem;
+    a->on_device = true;
+    std::string ptr_error;
+    if (!SetArenaPointers(a->source, a->layout, a->group_rows, a, &ptr_error)) {
+      a->memory = old_host_mem;
+      a->on_device = false;
+      cudaFree(dev_mem);
+      continue;
+    }
+    cudaFreeHost(old_host_mem);
+    // The promoted arena holds its router and dense pieces itself.
+    if (a->pinned_memory != nullptr) {
+      cudaFree(a->pinned_memory);
+      a->pinned_memory = nullptr;
+      a->pinned_bytes = 0;
+    }
+    registry->host_bytes =
+        registry->host_bytes >= a->bytes ? registry->host_bytes - a->bytes : 0;
+    registry->device_bytes += a->bytes;
+    ++promoted_count;
+    promoted_bytes =
+        MoePlacementSatAdd(promoted_bytes, static_cast<uint64_t>(a->bytes));
+  }
+
+  // 3. The buffers of the arenas that stay hosted: the prefetch buffer, then
+  // a stage each of the planned slots, else of the minimum (also for an arena
+  // whose promotion did not happen), else none.
+  bool prefetch_ok = false;
+  if (plan.prefetch_bytes > 0) {
+    const size_t need = static_cast<size_t>(plan.prefetch_bytes);
+    if (registry->prefetch_buffer_bytes >= need || fits(need, headroom_bytes)) {
+      prefetch_ok = EnsurePrefetchBuffer(registry, need);
+    }
+  }
+  const bool stage_sticky = MoeStageStickyEnabled();
+  size_t hosted_count = 0;
+  int32_t slots_low = 0;
+  int32_t slots_high = 0;
+  uint64_t stage_total = 0;
+  uint64_t pinned_total = 0;
+  bool any_stage = false;
+  for (size_t i = 0; i < n; ++i) {
+    Arena* a = batch.arenas[i].get();
+    const MoeOffloadArena& planned = plan_arenas[i];
+    if (planned.movable == 0 || a->on_device) continue;
+    ++hosted_count;
+    pinned_total += a->pinned_bytes;
+    if (planned.stage_bytes.empty()) continue;
+    const int32_t candidates[2] = {plan.stage_slots[i],
+                                   plan.tier >= 1 ? planned.min_slots : 0};
+    for (const int32_t slots : candidates) {
+      if (slots <= 0) continue;
+      const size_t bytes = static_cast<size_t>(planned.stage_bytes[slots]);
+      void* stage_buf = nullptr;
+      if (bytes == 0 || !fits(bytes, headroom_bytes) ||
+          CudaMallocForArena(&stage_buf, bytes) != cudaSuccess) {
+        static_cast<void>(cudaGetLastError());
+        continue;
+      }
+      if (cudaMemset(stage_buf, 0, bytes) != cudaSuccess) {
+        static_cast<void>(cudaGetLastError());
+        cudaFree(stage_buf);
+        continue;
+      }
+      a->stage_memory = stage_buf;
+      a->stage_bytes = bytes;
+      a->stage_slots = slots;
+      a->stage_sticky = stage_sticky;
+      any_stage = true;
+      stage_total += bytes;
+      slots_low = slots_low == 0 ? slots : std::min(slots_low, slots);
+      slots_high = std::max(slots_high, slots);
+      break;
+    }
+    a->use_prefetch_buffer =
+        prefetch_ok && registry->prefetch_buffer_bytes >= a->bytes;
+  }
+  // 4. The zeroed stages are visible to every stream, and the hosted arenas
+  // point at the prefetch buffer there is now.
+  if (any_stage) static_cast<void>(cudaStreamSynchronize(nullptr));
+  SyncHostedPrefetchPointers(registry);
+
+  size_t after_free = 0;
+  size_t after_total = 0;
+  uint64_t free_after = plan.free_after;
+  if (check_free) {
+    if (cudaMemGetInfo(&after_free, &after_total) == cudaSuccess) {
+      free_after = static_cast<uint64_t>(after_free);
+    } else {
+      static_cast<void>(cudaGetLastError());
+    }
+  }
+  if (all_device_completion && hosted_count == 0) {
+    std::fprintf(
+        stderr,
+        "[LiteRtNvidiaMoe] first run: all arenas promoted, %.1f MiB free after "
+        "(all-device floor %.1f MiB)\n",
+        free_after / 1048576.0, budget.all_device_floor_bytes / 1048576.0);
+  } else {
+    std::fprintf(
+        stderr,
+        "[LiteRtNvidiaMoe] first run: plan tier %d with %.1f MiB headroom: "
+        "promoted %zu arenas (%.1f MiB) to device, %zu stay in host memory "
+        "(stages of %d to %d slots %.1f MiB, router and dense pieces %.1f MiB, "
+        "prefetch %.1f MiB) (arenas now %.2f GB device, %.2f GB host; %.1f MiB "
+        "free after)\n",
+        plan.tier, headroom_bytes / 1048576.0, promoted_count,
+        promoted_bytes / 1048576.0, hosted_count, slots_low, slots_high,
+        stage_total / 1048576.0, pinned_total / 1048576.0,
+        (prefetch_ok ? registry->prefetch_buffer_bytes : 0u) / 1048576.0,
+        registry->device_bytes / 1073741824.0,
+        registry->host_bytes / 1073741824.0, free_after / 1048576.0);
   }
 }
 
@@ -2272,8 +3197,23 @@ void MaybePromoteBatch(Arena* trigger_arena, cudaStream_t stream) {
 #endif
   }
 
+  // A batch with layer blocks is planned again as a whole, buffers included,
+  // by the safe first run; other batches, and this one with the safe first
+  // run off or an explicit negative margin, are promoted as before.
+  bool replanned = false;
   if (mem_ok && MoePromoteEnabled() && !batch.manual_mode && batch.has_hint &&
-      !batch.arenas.empty()) {
+      MoeSafePromoteEnabled() && MoeFinalFreeBytes() >= 0 &&
+      !g_fail_device_alloc_for_test.load(std::memory_order_relaxed) &&
+      std::any_of(
+          batch.arenas.begin(), batch.arenas.end(),
+          [](const std::shared_ptr<Arena>& a) { return a->multi_row_stage; })) {
+    ReplanBatchAtFirstRun(&registry, batch, batch_id, stream, cur_free,
+                          static_cast<uint64_t>(MoeFinalFreeBytes()));
+    replanned = true;
+  }
+
+  if (!replanned && mem_ok && MoePromoteEnabled() && !batch.manual_mode &&
+      batch.has_hint && !batch.arenas.empty()) {
     std::vector<uint8_t> current_on_device(batch.arenas.size(), 1);
     std::vector<MoeArenaCost> costs(batch.arenas.size());
     bool any_host_promotable = false;
@@ -2351,6 +3291,12 @@ void MaybePromoteBatch(Arena* trigger_arena, cudaStream_t stream) {
           }
         }
 
+        // The plan is from the free memory at its start. With a margin to
+        // keep, look again before every arena: what the freed buffers gave
+        // back, or what another allocation took since, may differ from it.
+        const bool guard_promotions =
+            MoeSafePromoteEnabled() && final_free_bytes >= 0 &&
+            g_device_free_bytes_for_test.load(std::memory_order_relaxed) < 0;
         for (Arena* a : to_promote) {
           const size_t prev_stage_bytes = a->stage_bytes;
           const int32_t prev_stage_slots = a->stage_slots;
@@ -2360,14 +3306,40 @@ void MaybePromoteBatch(Arena* trigger_arena, cudaStream_t stream) {
             a->stage_bytes = 0;
             a->stage_slots = 0;
           }
+          bool fits = true;
+          if (guard_promotions) {
+            size_t now_free = 0;
+            size_t now_total = 0;
+            if (cudaMemGetInfo(&now_free, &now_total) != cudaSuccess) {
+              static_cast<void>(cudaGetLastError());
+              fits = false;
+            } else {
+              fits = MoeArenaFitsOnDevice(
+                  static_cast<uint64_t>(now_free),
+                  MoePlacementRoundUp(static_cast<uint64_t>(a->bytes),
+                                      kMoeDeviceGranuleBytes),
+                  static_cast<uint64_t>(final_free_bytes),
+                  /*need_after_bytes=*/0);
+            }
+          }
           void* dev_mem = nullptr;
-          const cudaError_t alloc_err = CudaMallocForArena(&dev_mem, a->bytes);
+          const cudaError_t alloc_err =
+              fits ? CudaMallocForArena(&dev_mem, a->bytes)
+                   : cudaErrorMemoryAllocation;
           if (alloc_err != cudaSuccess) {
-            static_cast<void>(cudaGetLastError());
-            std::fprintf(stderr,
-                         "[LiteRtNvidiaMoe] promotion cudaMalloc(%.1f MiB) "
-                         "failed (%s); keeping remaining arenas on host\n",
-                         a->bytes / 1048576.0, cudaGetErrorString(alloc_err));
+            if (fits) {
+              static_cast<void>(cudaGetLastError());
+              std::fprintf(stderr,
+                           "[LiteRtNvidiaMoe] promotion cudaMalloc(%.1f MiB) "
+                           "failed (%s); keeping remaining arenas on host\n",
+                           a->bytes / 1048576.0, cudaGetErrorString(alloc_err));
+            } else {
+              std::fprintf(stderr,
+                           "[LiteRtNvidiaMoe] promotion stopped: an arena "
+                           "(%.1f MiB) would leave less than %.1f MiB of the "
+                           "device free; keeping remaining arenas on host\n",
+                           a->bytes / 1048576.0, final_free_bytes / 1048576.0);
+            }
             if (prev_stage_bytes > 0) {
               void* restored_stage = nullptr;
               if (CudaMallocForArena(&restored_stage, prev_stage_bytes) ==
@@ -2436,6 +3408,12 @@ void MaybePromoteBatch(Arena* trigger_arena, cudaStream_t stream) {
             continue;
           }
           cudaFreeHost(old_host_mem);
+          // The promoted arena holds its router and dense pieces itself.
+          if (a->pinned_memory != nullptr) {
+            cudaFree(a->pinned_memory);
+            a->pinned_memory = nullptr;
+            a->pinned_bytes = 0;
+          }
           if (registry.host_bytes >= a->bytes) {
             registry.host_bytes -= a->bytes;
           } else {
@@ -2488,7 +3466,8 @@ void MaybePromoteBatch(Arena* trigger_arena, cudaStream_t stream) {
 std::shared_ptr<Arena> AcquireArena(const MoeExpertSource& source,
                                     int32_t experts, int32_t top_k,
                                     int32_t model_dim, int32_t hidden_dim,
-                                    uint64_t post_alloc_hint = 0) {
+                                    uint64_t post_alloc_hint = 0,
+                                    bool post_alloc_device = false) {
   Registry& registry = GetRegistry();
   std::lock_guard<std::mutex> lock(registry.mutex);
   const std::string key = ArenaKey(source);
@@ -2512,11 +3491,18 @@ std::shared_ptr<Arena> AcquireArena(const MoeExpertSource& source,
     loads.push_back(std::move(announced.second));
   }
   registry.announced.clear();
-  const uint64_t batch_hint =
-      std::max(post_alloc_hint, registry.announced_post_alloc_hint);
+  const uint64_t batch_model_hint =
+      std::max(post_alloc_device ? uint64_t{0} : post_alloc_hint,
+               registry.announced_post_alloc_hint);
+  const uint64_t batch_device_hint =
+      std::max(post_alloc_device ? post_alloc_hint : uint64_t{0},
+               registry.announced_post_alloc_device_hint);
+  const uint64_t batch_hint = std::max(batch_model_hint, batch_device_hint);
   registry.announced_post_alloc_hint = 0;
+  registry.announced_post_alloc_device_hint = 0;
   const auto start = std::chrono::steady_clock::now();
-  const LoadArenasSummary summary = LoadArenas(loads, batch_hint, &registry);
+  const LoadArenasSummary summary =
+      LoadArenas(loads, batch_model_hint, batch_device_hint, &registry);
   const int threads = summary.threads;
   const double seconds =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
@@ -2610,7 +3596,7 @@ class MoePlugin final : public nvinfer1::IPluginV3,
             int32_t slot_rows, int32_t unique_rows, int32_t logits_routed,
             int32_t logits_offset, int32_t logits_renormalize,
             int32_t select_bf16_prob, int32_t logits_fp32,
-            int64_t post_alloc_bytes) noexcept
+            int64_t post_alloc_bytes, int32_t post_alloc_device) noexcept
       : experts_(experts),
         top_k_(top_k),
         model_dim_(model_dim),
@@ -2631,6 +3617,8 @@ class MoePlugin final : public nvinfer1::IPluginV3,
         select_bf16_prob_(select_bf16_prob),
         logits_fp32_(logits_fp32),
         post_alloc_bytes_(post_alloc_bytes),
+        post_alloc_device_(post_alloc_bytes > 0 && post_alloc_device != 0 ? 1
+                                                                          : 0),
         model_size_(static_cast<int64_t>(source_.model_size)) {
     for (int i = 0; i < kPieces; ++i) {
       offsets_[i] = static_cast<int64_t>(source_.offsets[i]);
@@ -2702,6 +3690,10 @@ class MoePlugin final : public nvinfer1::IPluginV3,
       fields_[field_count++] = {kPostAllocBytesField, &post_alloc_bytes_,
                                 nvinfer1::PluginFieldType::kINT64, 1};
     }
+    if (post_alloc_device_ != 0) {
+      fields_[field_count++] = {kPostAllocDeviceField, &post_alloc_device_,
+                                nvinfer1::PluginFieldType::kINT32, 1};
+    }
     field_collection_ = {field_count, fields_.data()};
   }
 
@@ -2719,12 +3711,12 @@ class MoePlugin final : public nvinfer1::IPluginV3,
   }
 
   nvinfer1::IPluginV3* clone() noexcept override {
-    auto* copy = new (std::nothrow)
-        MoePlugin(experts_, top_k_, model_dim_, hidden_dim_, gate_, source_,
-                  routed_, norm_eps_, router_multiplier_, block_, dense_gate_,
-                  residual_multiplier_, slot_rows_, unique_rows_,
-                  logits_routed_, logits_offset_, logits_renormalize_,
-                  select_bf16_prob_, logits_fp32_, post_alloc_bytes_);
+    auto* copy = new (std::nothrow) MoePlugin(
+        experts_, top_k_, model_dim_, hidden_dim_, gate_, source_, routed_,
+        norm_eps_, router_multiplier_, block_, dense_gate_,
+        residual_multiplier_, slot_rows_, unique_rows_, logits_routed_,
+        logits_offset_, logits_renormalize_, select_bf16_prob_, logits_fp32_,
+        post_alloc_bytes_, post_alloc_device_);
     if (copy != nullptr) {
       copy->arena_ = arena_;
     }
@@ -2863,7 +3855,8 @@ class MoePlugin final : public nvinfer1::IPluginV3,
       }
       arena_ = AcquireArena(
           source_, experts_, top_k_, model_dim_, hidden_dim_,
-          post_alloc_bytes_ > 0 ? static_cast<uint64_t>(post_alloc_bytes_) : 0);
+          post_alloc_bytes_ > 0 ? static_cast<uint64_t>(post_alloc_bytes_) : 0,
+          post_alloc_device_ != 0);
       if (arena_ == nullptr) {
         return 1;
       }
@@ -2946,10 +3939,15 @@ class MoePlugin final : public nvinfer1::IPluginV3,
     LiteRtNvidiaMoeArena arena_ptrs = arena_->pointers;
     PrefillPrefetchPlan prefetch_plan;
     if (rows > kLiteRtNvidiaInt4BlockGemvMaxRows) {
+      // The experts of a hosted arena are read from the prefetch buffer,
+      // where it has it: an arena gets it only where its launch can read
+      // the experts there (plain experts, or a layer block's with
+      // LITERT_NVIDIA_MOE_BLOCK_STAGING).
+      const size_t copy_bytes = PrefetchCopyBytes(*arena_);
       const bool is_hosted_prefetchable =
-          !arena_->on_device && block_ == 0 && routed_ == 0 &&
-          arena_->use_prefetch_buffer && arena_->prefetch_buffer != nullptr &&
-          arena_->prefetch_buffer_bytes >= arena_->bytes;
+          !arena_->on_device && arena_->use_prefetch_buffer &&
+          arena_->prefetch_buffer != nullptr &&
+          arena_->prefetch_buffer_bytes >= copy_bytes;
       prefetch_plan = PreparePrefillPrefetch(
           prefetch_group_.get(), arena_.get(), is_hosted_prefetchable, stream);
       if (prefetch_plan.join_before) {
@@ -2967,8 +3965,8 @@ class MoePlugin final : public nvinfer1::IPluginV3,
       }
       if (prefetch_plan.copy_inline) {
         const cudaError_t copy_status =
-            cudaMemcpyAsync(arena_->prefetch_buffer, arena_->memory,
-                            arena_->bytes, cudaMemcpyHostToDevice, stream);
+            cudaMemcpyAsync(arena_->prefetch_buffer, arena_->memory, copy_bytes,
+                            cudaMemcpyHostToDevice, stream);
         if (copy_status != cudaSuccess) {
           ForkNextPrefillPrefetch(prefetch_group_.get(), prefetch_plan,
                                   /*launch_ok=*/false, stream);
@@ -2986,6 +3984,9 @@ class MoePlugin final : public nvinfer1::IPluginV3,
             MakeArenaPointers(arena_->source, arena_->layout,
                               arena_->group_rows, arena_->prefetch_buffer,
                               /*on_device=*/true);
+        // The router and dense pieces stay where the arena keeps them on
+        // the device: the buffer holds the experts only then.
+        UsePinnedPieces(*arena_, arena_->layout, &arena_ptrs);
       }
     }
     if (source_.hidden_rot_d != 0) {
@@ -2998,6 +3999,44 @@ class MoePlugin final : public nvinfer1::IPluginV3,
       arena_ptrs.hidden_rot_d = source_.hidden_rot_d;
     }
     cudaError_t status;
+    if (!arena_->on_device && block_ != 0 &&
+        rows <= kLiteRtNvidiaInt4BlockGemvMaxRows &&
+        arena_->stage_memory != nullptr) {
+      // A hosted layer block: the experts the rows of the step route to are
+      // read from the arena's stage, the router and dense pieces where the
+      // arena has them.
+      const LiteRtNvidiaMoeStage stage = {arena_->stage_memory,
+                                          arena_->stage_slots,
+                                          arena_->stage_sticky ? 1 : 0};
+      if (LiteRtNvidiaMoeBlockStagedSupports(&shape, &arena_ptrs, &stage)) {
+        if (!EnsureSideResources()) return 1;
+        const LiteRtNvidiaMoeBlockParams block = {
+            source_.dense_hidden,
+            dense_gate_,
+            residual_multiplier_,
+            static_cast<const float*>(inputs[4]),
+            static_cast<const float*>(inputs[5]),
+            static_cast<const float*>(inputs[6]),
+            static_cast<const float*>(inputs[7]),
+            side_stream_,
+            fork_,
+            join_};
+        status = LiteRtNvidiaLaunchMoeLayerBlockStaged(
+            &shape, &arena_ptrs, &stage, inputs[0],
+            static_cast<const float*>(inputs[1]),
+            static_cast<const float*>(inputs[2]), router_multiplier_,
+            static_cast<const float*>(inputs[3]), norm_eps_, /*renormalize=*/1,
+            &block, slot_rows_ != 0 ? 1 : 0, workspace, outputs[0], stream);
+        if (status != cudaSuccess) {
+          std::fprintf(stderr,
+                       "[LiteRtNvidiaMoe] CUDA launch failed: %s (%d): %s\n",
+                       cudaGetErrorName(status), static_cast<int>(status),
+                       cudaGetErrorString(status));
+          return 1;
+        }
+        return 0;
+      }
+    }
     if (!arena_->on_device && block_ == 0 && routed_ == 0 &&
         rows <= kLiteRtNvidiaInt4BlockGemvMaxRows &&
         arena_->stage_memory != nullptr) {
@@ -3108,7 +4147,8 @@ class MoePlugin final : public nvinfer1::IPluginV3,
         MoeArenaLoadingEnabled()) {
       copy->arena_ = AcquireArena(
           source_, experts_, top_k_, model_dim_, hidden_dim_,
-          post_alloc_bytes_ > 0 ? static_cast<uint64_t>(post_alloc_bytes_) : 0);
+          post_alloc_bytes_ > 0 ? static_cast<uint64_t>(post_alloc_bytes_) : 0,
+          post_alloc_device_ != 0);
       arena_ = copy->arena_;
     }
     if (copy != nullptr) {
@@ -3238,6 +4278,7 @@ class MoePlugin final : public nvinfer1::IPluginV3,
   int32_t select_bf16_prob_;
   int32_t logits_fp32_;
   int64_t post_alloc_bytes_;
+  int32_t post_alloc_device_;
   cudaStream_t side_stream_ = nullptr;
   cudaEvent_t fork_ = nullptr;
   cudaEvent_t join_ = nullptr;
@@ -3294,6 +4335,8 @@ class MoePluginCreator final : public nvinfer1::IPluginCreatorV3One {
             {kHiddenRotQ1Field, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
             {kPostAllocBytesField, nullptr, nvinfer1::PluginFieldType::kINT64,
              1},
+            {kPostAllocDeviceField, nullptr, nvinfer1::PluginFieldType::kINT32,
+             1},
         }},
         field_collection_{static_cast<int32_t>(fields_.size()),
                           fields_.data()} {}
@@ -3324,6 +4367,7 @@ class MoePluginCreator final : public nvinfer1::IPluginCreatorV3One {
     int32_t select_bf16_prob = 0;
     int32_t logits_fp32 = 0;
     int64_t post_alloc_bytes = 0;
+    int32_t post_alloc_device = 0;
     MoeExpertSource source;
     for (int32_t i = 0; i < fields->nbFields; ++i) {
       const auto& field = fields->fields[i];
@@ -3419,6 +4463,8 @@ class MoePluginCreator final : public nvinfer1::IPluginCreatorV3One {
         source.hidden_rot_d = value;
       } else if (std::strcmp(field.name, kHiddenRotQ1Field) == 0) {
         source.hidden_rot_q1 = value;
+      } else if (std::strcmp(field.name, kPostAllocDeviceField) == 0) {
+        post_alloc_device = value;
       }
     }
     nvinfer1::IPluginV3* plugin = NewMoePlugin(
@@ -3426,14 +4472,16 @@ class MoePluginCreator final : public nvinfer1::IPluginCreatorV3One {
         norm_eps, router_multiplier, block != 0, dense_gate,
         residual_multiplier, slot_rows != 0, unique_rows != 0,
         logits_routed != 0, logits_offset, logits_renormalize != 0,
-        select_bf16_prob != 0, logits_fp32 != 0, post_alloc_bytes);
+        select_bf16_prob != 0, logits_fp32 != 0, post_alloc_bytes,
+        post_alloc_device != 0);
     if (plugin != nullptr && phase == nvinfer1::TensorRTPhase::kRUNTIME &&
         MoeArenaLoadingEnabled()) {
       // An engine being deserialized: its layers' arenas are wanted together
       // when its execution context is created.
       AnnounceArena(
           source, experts, top_k, model_dim, hidden_dim,
-          post_alloc_bytes > 0 ? static_cast<uint64_t>(post_alloc_bytes) : 0);
+          post_alloc_bytes > 0 ? static_cast<uint64_t>(post_alloc_bytes) : 0,
+          post_alloc_device != 0);
     }
     return plugin;
   }
@@ -3470,7 +4518,8 @@ nvinfer1::IPluginV3* CreateMoePlugin(
                       routed, norm_eps, router_multiplier, block, dense_gate,
                       residual_multiplier, slot_rows, PrefillUniqueRows(),
                       logits_routed, logits_offset, logits_renormalize,
-                      select_bf16_prob, logits_fp32, post_alloc_bytes);
+                      select_bf16_prob, logits_fp32, post_alloc_bytes,
+                      g_post_arena_hint_device_for_build);
 }
 
 namespace {
@@ -3481,8 +4530,8 @@ nvinfer1::IPluginV3* NewMoePlugin(
     float router_multiplier, bool block, int32_t dense_gate,
     float residual_multiplier, bool slot_rows, bool unique_rows,
     bool logits_routed, int32_t logits_offset, bool logits_renormalize,
-    bool select_bf16_prob, bool logits_fp32,
-    int64_t post_alloc_bytes) noexcept {
+    bool select_bf16_prob, bool logits_fp32, int64_t post_alloc_bytes,
+    bool post_alloc_device) noexcept {
   const LiteRtNvidiaMoeShape shape = {
       1, top_k, experts, model_dim, hidden_dim, gate, unique_rows ? 1 : 0};
   const bool is_int8 = source.weight_encoding == kMoeWeightsInt8;
@@ -3537,7 +4586,7 @@ nvinfer1::IPluginV3* NewMoePlugin(
       residual_multiplier, slot_rows ? 1 : 0, unique_rows ? 1 : 0,
       logits_routed ? 1 : 0, logits_offset, logits_renormalize ? 1 : 0,
       select_bf16_prob ? 1 : 0, logits_fp32 ? 1 : 0,
-      post_alloc_bytes > 0 ? post_alloc_bytes : 0);
+      post_alloc_bytes > 0 ? post_alloc_bytes : 0, post_alloc_device ? 1 : 0);
 }
 
 }  // namespace
@@ -3611,6 +4660,12 @@ void SetMoeFailDeviceAllocForTest(bool fail) noexcept {
 
 void SetMoePostArenaHintForBuild(uint64_t bytes) noexcept {
   g_post_arena_hint_for_build = bytes;
+  g_post_arena_hint_device_for_build = false;
+}
+
+void SetMoePostArenaDeviceBytesForBuild(uint64_t bytes) noexcept {
+  g_post_arena_hint_for_build = bytes;
+  g_post_arena_hint_device_for_build = bytes > 0;
 }
 
 uint64_t MoePostArenaHintForBuild() noexcept {
@@ -3628,6 +4683,51 @@ void SetMoePromoteOverrideForTest(int32_t mode) noexcept {
 void SetMoeFinalFreeMbOverrideForTest(bool enabled, int64_t mb) noexcept {
   g_final_free_override_mb.store(mb, std::memory_order_relaxed);
   g_final_free_override_enabled.store(enabled, std::memory_order_release);
+}
+
+void SetMoeFailHostAllocForTest(bool fail) noexcept {
+  g_fail_host_alloc_for_test.store(fail, std::memory_order_relaxed);
+}
+
+void SetMoeHostPinnedBudgetBytesForTest(int64_t bytes) noexcept {
+  g_host_pinned_budget_for_test.store(bytes, std::memory_order_relaxed);
+}
+
+int32_t MoeStageWavesForTest(int32_t rows, int32_t top_k, int32_t experts,
+                             int32_t slots, bool grouped) noexcept {
+  return MoeStageWaves(rows, top_k, experts, slots, grouped);
+}
+
+void SetMoeBlockStagingOverrideForTest(int32_t mode) noexcept {
+  g_block_staging_override.store(mode, std::memory_order_relaxed);
+}
+
+void SetMoeStageRowsOverrideForTest(int32_t rows) noexcept {
+  g_stage_rows_override.store(rows, std::memory_order_relaxed);
+}
+
+void SetMoeHostSpreadOverrideForTest(int32_t mode) noexcept {
+  g_host_spread_override.store(mode, std::memory_order_relaxed);
+}
+
+void SetMoePinDenseOverrideForTest(int32_t mode) noexcept {
+  g_pin_dense_override.store(mode, std::memory_order_relaxed);
+}
+
+void SetMoeSafePromoteOverrideForTest(int32_t mode) noexcept {
+  g_safe_promote_override.store(mode, std::memory_order_relaxed);
+}
+
+void SetMoePromoteHeadroomMbOverrideForTest(int64_t mb) noexcept {
+  g_promote_headroom_mb_override.store(mb, std::memory_order_relaxed);
+}
+
+void SetMoeAllDeviceFreeMbOverrideForTest(int64_t mb) noexcept {
+  g_all_device_free_mb_override.store(mb, std::memory_order_relaxed);
+}
+
+void SetMoePrefetchMinHostedOverrideForTest(int32_t count) noexcept {
+  g_prefetch_min_hosted_override.store(count, std::memory_order_relaxed);
 }
 
 void SetMoePostAllocMbOverrideForTest(int64_t mb) noexcept {
@@ -3669,6 +4769,29 @@ bool GetMoeArenaOffloadForTest(const MoeExpertSource& source,
   if (prefetch_bytes != nullptr) {
     *prefetch_bytes = a.use_prefetch_buffer ? a.prefetch_buffer_bytes : 0;
   }
+  return true;
+}
+
+bool GetMoeArenaOffloadInfoForTest(const MoeExpertSource& source,
+                                   MoeArenaOffloadInfo* info) noexcept {
+  Registry& registry = GetRegistry();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  const auto found = registry.arenas.find(ArenaKey(source));
+  if (found == registry.arenas.end() || found->second == nullptr ||
+      info == nullptr) {
+    return false;
+  }
+  const Arena& a = *found->second;
+  info->on_device = a.on_device;
+  info->promotable = a.promotable;
+  info->multi_row_stage = a.multi_row_stage;
+  info->stage_buffer = a.stage_memory;
+  info->stage_slots = a.stage_slots;
+  info->stage_sticky = a.stage_sticky ? 1 : 0;
+  info->stage_bytes = a.stage_bytes;
+  info->prefetch_bytes = a.use_prefetch_buffer ? a.prefetch_buffer_bytes : 0;
+  info->pinned_memory = a.pinned_memory;
+  info->pinned_bytes = a.pinned_bytes;
   return true;
 }
 
