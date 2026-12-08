@@ -396,7 +396,7 @@ LITERT_KOTLIN_AI_PACK_DEPS = [
 LITERT_API_SRCS_NO_AIPACK = LITERT_KOTLIN_SRCS_NO_AIPACK + TFLITE_JAVA_SRCS_API
 
 JAVACOPTS = select({
-    ":public_maven_build": ["--release 17"],
+    ":public_maven_build": ["-source 17 -target 17"],
     "//conditions:default": [],
 })
 
