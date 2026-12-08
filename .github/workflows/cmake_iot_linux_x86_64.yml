@@ -60,7 +60,7 @@ jobs:
     runs-on: linux-x86-n4-16
     timeout-minutes: 120
     container:
-      image: us-docker.pkg.dev/ml-oss-artifacts-published/litert-docker-container/litert-iot-linux@sha256:2339b0db7f10ee641a1752a48c7a22a44bbd25bc5c7aaefd91d57ecf15fee0e2
+      image: us-docker.pkg.dev/ml-oss-artifacts-published/litert-docker-container/litert-iot-linux@sha256:b441ac5206d9a9137670dc532638c87ab3d633067c977bb8a05d62fb9d4450f4
     permissions:
       contents: read
     env:
