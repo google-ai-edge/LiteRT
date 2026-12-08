@@ -15,8 +15,11 @@
 #ifndef THIRD_PARTY_ODML_LITERT_LITERT_RUNTIME_SHAPE_SPECIALIZATION_UTILS_H_
 #define THIRD_PARTY_ODML_LITERT_LITERT_RUNTIME_SHAPE_SPECIALIZATION_UTILS_H_
 
+#include <cstdint>
 #include <vector>
 
+#include "absl/functional/function_ref.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/litert_environment_options.h"
 #include "litert/cc/litert_expected.h"
@@ -54,6 +57,23 @@ BuildSubgraphsWithSpecializedShapes(
     const LiteRtMagicNumberConfigs* magic_number_configs,
     absl::Span<const LiteRtCompilerOptionsShapeSpecializationEntry>
         input_shape_entries);
+
+// Returns the shape that the input (or output) `name` of the new signature
+// `signature_key` has where it is executed.
+using SpecializedShapeFn = absl::FunctionRef<Expected<std::vector<int32_t>>(
+    absl::string_view signature_key, absl::string_view name, bool is_input)>;
+
+// Makes the new signatures visible to users of `model`: appends, for each
+// specialization, a signature with the new key and the input/output names of
+// its source signature. The subgraph of the source is instantiated by the
+// interpreter only, so each new signature gets a subgraph of its own in
+// `model` that has no ops, only the input and output tensors: copies of those
+// of the source with the shapes that `shape_of` returns. Shapes queried
+// through `model` are therefore those of the specialization.
+Expected<void> AppendSignaturesWithSpecializedShapes(
+    LiteRtModelT& model,
+    const std::vector<SubgraphWithSpecializedShapes>& specializations,
+    SpecializedShapeFn shape_of);
 
 }  // namespace litert::internal
 
