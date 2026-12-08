@@ -113,7 +113,7 @@ def make_path_args(spec):
 
 # COMMON
 
-def BackendSpec(id, libs = [], mh_devices = [], soc_mh_devices = {}, dispatch = None, plugin = None, mh_user = None, host_libs = [], version_target_suffix = "", platform = "android"):
+def BackendSpec(id, libs = [], mh_devices = [], soc_mh_devices = {}, dispatch = None, plugin = None, mh_user = None, host_libs = [], version_target_suffix = "", platform = "android", python_aot_compiler = None):
     """
     Defines a backend specification.
 
@@ -129,6 +129,8 @@ def BackendSpec(id, libs = [], mh_devices = [], soc_mh_devices = {}, dispatch = 
         host_libs: A list of pre-built libraries for the host platform.
         version_target_suffix: Optional version suffix for generated target names.
         platform: Target OS platform ("android", "macos", or "windows").
+        python_aot_compiler: Optional executable label of a Python batch AOT compiler binary for
+            backends without a C++ compiler plugin.
 
     Returns:
         A struct representing the backend specification.
@@ -172,6 +174,7 @@ def BackendSpec(id, libs = [], mh_devices = [], soc_mh_devices = {}, dispatch = 
         mh_user = mh_user,
         host_libs = host_libs,
         version_target_suffix = version_target_suffix,
+        python_aot_compiler = python_aot_compiler,
     )
 
 # QUALCOMM
@@ -558,10 +561,31 @@ def _GpuSpec(accelerator = "cl_gl", platform = "android"):
         ),
     }
 
+# copybara:uncomment_begin(google-only)
+# # APPLE COREAI
+#
+# def _AppleCoreAiSpec():
+#     return {
+#         "apple_coreai": BackendSpec(
+#             id = "apple_coreai",
+#             platform = "macos",
+#             libs = [
+#                 ("//litert/vendors/apple_coreai/dispatch:libLiteRtDispatch_AppleCoreAI_dylib", "DYLD_LIBRARY_PATH"),
+#             ],
+#             mh_devices = [{
+#                 "host_os_version": "regex:(2[7-9]|[3-9][0-9])(\\..*)?",
+#             }],
+#             dispatch = "libLiteRtDispatch_AppleCoreAI_dylib",
+#             python_aot_compiler = "//litert/ats/google:apple_coreai_aot_compile",
+#         ),
+#     }
+#
+# copybara:uncomment_end
+
 # COMMON
 
 def _Specs(name, platform = "android"):
-    return (
+    specs = (
         _QualcommSpec() |
         _QualcommSpec("V79") |
         _GoogleTensorSpec() |
@@ -573,11 +597,17 @@ def _Specs(name, platform = "android"):
         _GpuSpec("metal", platform = "macos") |
         _GpuSpec("webgpu", platform = platform) |
         _ExampleSpec()
-    )[name]
+    )
+
+    # copybara:uncomment_begin(google-only)
+    # specs = specs | _AppleCoreAiSpec()
+    #
+    # copybara:uncomment_end
+    return specs[name]
 
 # Check if the backend maps to an NPU backend.
 def is_npu_backend(name):
-    return "qualcomm" in name or name in ["mediatek", "google_tensor", "intel_openvino", "samsung", "example"]
+    return "qualcomm" in name or name in ["mediatek", "google_tensor", "intel_openvino", "samsung", "apple_coreai", "example"]
 
 # Check if the backend maps to a GPU backend.
 def is_gpu_backend(name):

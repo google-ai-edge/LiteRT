@@ -1276,6 +1276,57 @@ litert_define_ats(
     test_timeout_sec = 5400,
 )
 
+# copybara:uncomment_begin(google-only)
+# APPLE_COREAI_DONT_REGISTER = [
+#     "AddN",  # LiteRT shape inferer does not support ADD_N
+#     "BitwiseXor",  # LiteRT shape inferer does not support BITWISE_XOR
+#     "Dequantize.*i4",  # CoreAI dispatch runtime cannot bind INT4 runtime ports
+#     "FullyConnected.*SHUFFLED",  # Apple CoreAI compiler only supports DEFAULT weights_format (not SHUFFLED4x16INT8)
+#     "LogSoftmax",  # Apple CoreAI compiler does not support LOG_SOFTMAX
+#     "MoeExperts",  # Apple CoreAI compiler does not support GATHER inside odml.moe_experts
+#     "RightShift",  # LiteRT shape inferer does not support RIGHT_SHIFT
+#     "RuntimeBmm.*i4",  # CoreAI dispatch runtime cannot bind INT4 runtime ports
+#     "TflMoe",  # Apple CoreAI compiler does not support custom TflMoe op
+#     "Transpose.*[(][1-8]d_i4",  # CoreAI dispatch runtime cannot bind INT4 runtime ports
+#     "tfl[.](ceil|elu|floor|neg|relu6|relu_n1_to_1|round|square|zeros_like)[{]",  # Unsupported unary ops in Apple CoreAI compiler
+#     "tfl[.]prelu",  # Apple CoreAI compiler does not support PRELU
+# ]
+#
+# APPLE_COREAI_RUN_DONT_REGISTER = [
+#     "BatchMatmul.*(2d_f16,3d_f16|3d_f16,2d_f16_cst)",  # Apple CoreAI ANE FP16 BatchMatmul numerical divergence
+#     "FullyConnected.*i4_cst",  # SIGSEGV (exit 139) during macOS 27+ ANE inference with INT4 weights
+#     "Swiglu.*3d_f16",  # Apple CoreAI ANE FP16 SwiGLU numerical divergence
+#     "Transpose.*[(][2345]d_i16",  # Apple CoreAI ANE 2D-5D INT16 Transpose kExact mismatch
+# ]
+#
+# APPLE_COREAI_SOC_MODELS = {
+#     "apple_silicon": "APPLE_SILICON",
+# }
+#
+# litert_define_ats(
+#     name = "apple_coreai_compile_ats",
+#     aot_shard_count = 32,
+#     backend = "apple_coreai",
+#     dont_register = APPLE_COREAI_DONT_REGISTER,
+#     mode = "compile_only",
+#     platform = "macos",
+#     soc_models = APPLE_COREAI_SOC_MODELS,
+# )
+#
+# litert_define_ats(
+#     name = "apple_coreai_aot_ats",
+#     aot_shard_count = 32,
+#     backend = "apple_coreai",
+#     dont_register = APPLE_COREAI_DONT_REGISTER + APPLE_COREAI_RUN_DONT_REGISTER,
+#     extra_flags = [
+#         "--apple_coreai_compute_unit=neural_engine",
+#     ],
+#     mode = "aot",
+#     platform = "macos",
+#     soc_models = APPLE_COREAI_SOC_MODELS,
+# )
+#
+# copybara:uncomment_end
 SAMSUNG_DONT_REGISTER = [
     "whisper_tiny_decoder",
     "hf_all_minilm_l6_v2",
@@ -3738,6 +3789,7 @@ cc_library(
 #     ":qualcomm_compile_ats",
 #     ":mediatek_compile_ats",
 #     ":intel_openvino_compile_ats",
+#     ":apple_coreai_compile_ats",
 #     ":example_compile_ats",
 # ]
 #
@@ -3810,5 +3862,28 @@ cc_library(
 #     ],
 #     # OpenVINO targets are only built for android_x86_64.
 #     validation_test_tags = ["not_build:arm"],
+# )
+#
+# APPLE_COREAI_ATS_GUITAR_TARGETS = [
+#     ":apple_coreai_apple_silicon_aot_ats_remote",
+# ]
+#
+# guitar_workflow_test(
+#     name = "litert_ats_guitar_apple_coreai",
+#     # This flag is required by guitar::update_culprit_finding_config and shard_count.
+#     extract_deps = True,
+#     integration_test = guitar.IntegrationTest(
+#         tests = [
+#             litert_macos_mh_guitar_test(
+#                 targets = APPLE_COREAI_ATS_GUITAR_TARGETS,
+#             ),
+#         ],
+#     ),
+#     tags = [
+#         "external",
+#         "guitar",
+#         "manual",
+#         "notap",
+#     ],
 # )
 # copybara:uncomment_end

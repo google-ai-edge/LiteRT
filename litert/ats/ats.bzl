@@ -233,6 +233,9 @@ def litert_define_ats(
     )
 
     for b in backend:
+        if mode == "jit" and b == "apple_coreai":
+            fail("apple_coreai does not support on-device JIT compilation; use mode = 'compile_only' or 'aot'.")
+
         # TODO: Unify local workdir paths for scripting.
         version_suffix = "_" + version_target_suffix(b) if version_target_suffix(b) else ""
 
@@ -240,7 +243,7 @@ def litert_define_ats(
         if platform not in ("macos", "windows") and resolved_models.device_paths:
             init_run_args.append("--extra_models={}".format(",".join(resolved_models.device_paths)))
 
-        if is_npu_backend(b):
+        if is_npu_backend(b) and platform not in ("macos", "windows"):
             init_run_args += [
                 "--dispatch_dir=\"{}\"".format(dispatch_device_rlocation(b, platform = platform)),
                 "--plugin_dir=\"{}\"".format(plugin_device_rlocation(b, platform = platform)),
@@ -329,7 +332,10 @@ def litert_define_ats(
                     fail("mode = 'aot' is only supported for NPU backends.")
                 if resolved_models.model_providers:
                     fail("mode = 'aot' does not support URL model providers in extra_models.")
+                aot_models = None
                 if resolved_models.cns_models:
+                    if platform == "macos":
+                        fail("mode = 'aot' on macOS does not yet support CNS extra_models.")
                     aot_models_dir = "/data/local/tmp/runfiles/user/tmp/litert_aot_models"
                     aot_extra_models = _filter_cns_models(resolved_models.cns_models, effective_dont_register)
                     aot_data = resolved_models.data
@@ -354,26 +360,39 @@ def litert_define_ats(
                         shard_count = aot_shard_count if aot_shard_count != None else 1,
                         tags = hidden_test_tags() + compile_only_tags,
                     )
-                    aot_models_dir = device_rlocation(":" + aot_models_target)
                     aot_extra_models = []
-                    aot_data = resolved_models.data + [":" + aot_models_target]
                     aot_local_suffix = ""
                     runtime_aot_models = False
+                    if platform == "macos":
+                        aot_models_dir = None
+                        aot_models = ":" + aot_models_target
+                        aot_data = resolved_models.data
+                    else:
+                        aot_models_dir = device_rlocation(":" + aot_models_target)
+                        aot_data = resolved_models.data + [":" + aot_models_target]
 
-                init_aot_run_args = [
-                    "--dispatch_dir=\"{}\"".format(dispatch_device_rlocation(b, platform = platform)),
-                    "--aot_models_dir=\"{}\"".format(aot_models_dir),
-                ]
+                if platform == "macos":
+                    init_aot_run_args = []
+                else:
+                    init_aot_run_args = [
+                        "--dispatch_dir=\"{}\"".format(dispatch_device_rlocation(b, platform = platform)),
+                        "--aot_models_dir=\"{}\"".format(aot_models_dir),
+                    ]
                 if platform not in ("macos", "windows") and resolved_models.device_paths:
                     init_aot_run_args.append("--extra_models={}".format(",".join(resolved_models.device_paths)))
 
+                aot_run_extra_flags = [
+                    f
+                    for f in soc_extra_flags
+                    if not f.startswith("--backend_option=")
+                ]
                 aot_run_args = _make_ats_args(
                     init = init_aot_run_args,
                     backend = b,
                     dont_register = effective_dont_register,
                     do_register = do_register,
                     param_seeds = param_seeds,
-                    extra_flags = soc_extra_flags,
+                    extra_flags = aot_run_extra_flags,
                 )
 
                 litert_device_exec(
@@ -388,6 +407,7 @@ def litert_define_ats(
                     model_providers = resolved_models.model_providers,
                     extra_models = aot_extra_models,
                     runtime_aot_models = runtime_aot_models,
+                    aot_models = aot_models,
                     data = aot_data,
                     dimensions = get_mh_device(b, soc_key, platform = platform),
                     test_timeout_sec = test_timeout_sec,

@@ -116,6 +116,12 @@ def _device_script_lib_impl(ctx):
         if v.files_to_run.executable:
             forwarded_runfiles.append(v.files_to_run.executable)
 
+    if ctx.attr.python_aot_compiler:
+        py_compiler = ctx.executable.python_aot_compiler
+        forwarded_runfiles.extend(ctx.attr.python_aot_compiler.files.to_list())
+        forwarded_runfiles.append(py_compiler)
+        subs.add("@@python_aot_compiler@@", "\"{}\"".format(py_compiler.short_path))
+
     sysroot_files, loader = resolve_debian_sysroot(ctx)
     forwarded_runfiles.extend(sysroot_files)
     loader_short_path = loader.short_path if loader else ""
@@ -132,6 +138,7 @@ def _device_script_lib_impl(ctx):
     runfiles = ctx.runfiles(files = forwarded_runfiles)
     for target in (
         ([ctx.attr.host_bin] if ctx.attr.host_bin else []) +
+        ([ctx.attr.python_aot_compiler] if ctx.attr.python_aot_compiler else []) +
         ctx.attr.host_libs +
         ctx.attr.extra_host_libs +
         ctx.attr.host_tools +
@@ -255,6 +262,13 @@ _device_script_lib = rule(
             allow_files = True,
             doc = "The model providers to call to get models.",
         ),
+        "python_aot_compiler": attr.label(
+            mandatory = False,
+            default = None,
+            executable = True,
+            cfg = "exec",
+            doc = "Optional Python batch AOT compiler executable for backends without a C++ compiler plugin.",
+        ),
     },
 )
 
@@ -312,25 +326,27 @@ def litert_device_script(
     buildable_libs = []
     extra_device_libs = []
     extra_host_libs = []
+    python_aot_compiler = backend.python_aot_compiler if build_for_host else None
 
-    for lib in backend.libs:
-        if backend.plugin and backend.plugin in lib:
-            # Build the OpenVINO compiler plugin in the same exec configuration
-            # as openvino_runtime in extra_host_libs so both sides of the C++
-            # frontend/model ABI share one runtime build.
-            target_libs = buildable_libs
+    if not python_aot_compiler:
+        for lib in backend.libs:
+            if backend.plugin and backend.plugin in lib:
+                # Build the OpenVINO compiler plugin in the same exec configuration
+                # as openvino_runtime in extra_host_libs so both sides of the C++
+                # frontend/model ABI share one runtime build.
+                target_libs = buildable_libs
 
-            # copybara:uncomment_begin(google-only)
-            # target_libs = extra_host_libs if (build_for_host and backend_id == "intel_openvino") else buildable_libs
-            #
-            # copybara:uncomment_end
-            target_libs.append(lib)
-        elif backend.dispatch and backend.dispatch in lib:
-            buildable_libs.append(lib)
-        elif "libLiteRt.so" in lib:
-            buildable_libs.append(lib)
-        else:
-            extra_device_libs.append(lib)
+                # copybara:uncomment_begin(google-only)
+                # target_libs = extra_host_libs if (build_for_host and backend_id == "intel_openvino") else buildable_libs
+                #
+                # copybara:uncomment_end
+                target_libs.append(lib)
+            elif backend.dispatch and backend.dispatch in lib:
+                buildable_libs.append(lib)
+            elif "libLiteRt.so" in lib:
+                buildable_libs.append(lib)
+            else:
+                extra_device_libs.append(lib)
 
     for lib in backend.host_libs:
         extra_host_libs.append(lib)
@@ -349,7 +365,8 @@ def litert_device_script(
         extra_host_libs = extra_host_libs,
         extra_device_libs = extra_device_libs,
         host_tools = _default_host_tools(build_for_host),
-        debian_sysroot = default_debian_sysroot(backend_id) if build_for_host else None,
+        debian_sysroot = default_debian_sysroot(backend_id) if (build_for_host and not python_aot_compiler) else None,
+        python_aot_compiler = python_aot_compiler,
         subs = {
             "@@remote_path_helper@@": "\"{}\"".format(_default_remote_path_helper()),
         },
@@ -421,69 +438,123 @@ def default_debian_sysroot(_backend_id):
 # pre-compiled .tflite models that can be pushed to a device by mobile_test.
 def _litert_aot_compile_impl(ctx):
     compile_bin = ctx.executable.host_bin
-    host_libs = ctx.files.host_libs
-    plugin_dirs = [lib.dirname for lib in host_libs if "libLiteRtCompilerPlugin" in lib.basename]
-    if not plugin_dirs:
-        fail("No compiler plugin library found in host_libs.")
-
-    sysroot_files, loader = resolve_debian_sysroot(ctx)
-    runner_prefix = (
-        "\"{}\" \"{}\"".format(loader.path, compile_bin.path) if loader else "\"{}\"".format(compile_bin.path)
-    )
-
-    inputs = depset(
-        direct = [compile_bin] + host_libs + ctx.files.data + sysroot_files,
-        transitive = [
-            v[DefaultInfo].default_runfiles.files
-            for v in [ctx.attr.host_bin] + ctx.attr.host_libs + ctx.attr.data
-        ],
-    )
-    args_str = " ".join(["'{}'".format(a.replace("\\'", "").replace("\"", "").replace("'", "")) for a in ctx.attr.exec_args])
-    link_path = ":".join(depset([f.dirname for f in host_libs + sysroot_files]).to_list())
-
     out_dir = ctx.actions.declare_directory(ctx.label.name)
     num_shards = max(1, ctx.attr.shard_count)
     shard_dirs = [out_dir] if num_shards == 1 else [
         ctx.actions.declare_directory("{}_shard_{}".format(ctx.label.name, i))
         for i in range(num_shards)
     ]
-    for shard_idx, shard_dir in enumerate(shard_dirs):
-        # Note: `cp -rsf` symlinks generated exec-config outputs (e.g. LLVM/DIVE tools)
-        # from `bazel-out/.../bin/<path>` to `./<path>` so subprocesses using
-        # `GetRunfilesDir()` can locate them inside a non-test build action.
-        ctx.actions.run_shell(
-            inputs = inputs,
-            outputs = [shard_dir],
-            command = """
-                set -e
-                cp -rsf "$(pwd)/{exec_root}/." .
-                mkdir -p "{models_out}"
-                export LD_LIBRARY_PATH="{link_path}:${{LD_LIBRARY_PATH:-}}"
-                export TEST_TOTAL_SHARDS={total_shards}
-                export TEST_SHARD_INDEX={shard_idx}
-                {runner_prefix} --plugin_dir="{plugin_dir}" --models_out="{models_out}" {args_str}
-            """.format(
-                exec_root = compile_bin.root.path,
-                models_out = shard_dir.path,
-                link_path = link_path,
-                total_shards = num_shards,
-                shard_idx = shard_idx,
-                runner_prefix = runner_prefix,
-                plugin_dir = plugin_dirs[0],
-                args_str = args_str,
-            ),
-            mnemonic = "LiteRtAotCompileShard",
-            progress_message = "Compiling LiteRT AOT models ({} shard {}/{})".format(
-                ctx.label.name,
-                shard_idx + 1,
-                num_shards,
-            ),
+
+    if ctx.attr.python_aot_compiler:
+        py_compiler = ctx.executable.python_aot_compiler
+        ats_args = []
+        py_args = []
+        for raw_arg in ctx.attr.exec_args:
+            cleaned = raw_arg.replace("\\'", "").replace("\"", "").replace("'", "")
+            if cleaned.startswith("--backend_option="):
+                py_args.append("'{}'".format(cleaned))
+            else:
+                ats_args.append("'{}'".format(cleaned))
+                if cleaned.startswith("--soc_model="):
+                    py_args.append("'{}'".format(cleaned))
+        ats_args_str = " ".join(ats_args)
+        py_args_str = " ".join(py_args)
+        inputs = depset(
+            direct = ctx.files.data,
+            transitive = [v[DefaultInfo].default_runfiles.files for v in ctx.attr.data],
         )
+        tools = [
+            ctx.attr.host_bin[DefaultInfo].files_to_run,
+            ctx.attr.python_aot_compiler[DefaultInfo].files_to_run,
+        ]
+        for shard_idx, shard_dir in enumerate(shard_dirs):
+            ctx.actions.run_shell(
+                inputs = inputs,
+                tools = tools,
+                outputs = [shard_dir],
+                command = """
+                    set -e
+                    raw_dir="$(mktemp -d)"
+                    trap 'rm -rf "${{raw_dir}}"' EXIT
+                    mkdir -p "{models_out}"
+                    export TEST_TOTAL_SHARDS={total_shards}
+                    export TEST_SHARD_INDEX={shard_idx}
+                    "{compile_bin}" --dump_models_only=true --models_out="${{raw_dir}}" {ats_args_str}
+                    "{py_compiler}" --input_dir="${{raw_dir}}" --output_dir="{models_out}" {py_args_str}
+                """.format(
+                    models_out = shard_dir.path,
+                    total_shards = num_shards,
+                    shard_idx = shard_idx,
+                    compile_bin = compile_bin.path,
+                    ats_args_str = ats_args_str,
+                    py_compiler = py_compiler.path,
+                    py_args_str = py_args_str,
+                ),
+                mnemonic = "LiteRtAotCompileShard",
+                progress_message = "Compiling LiteRT AOT models ({} shard {}/{})".format(
+                    ctx.label.name,
+                    shard_idx + 1,
+                    num_shards,
+                ),
+            )
+    else:
+        host_libs = ctx.files.host_libs
+        plugin_dirs = [lib.dirname for lib in host_libs if "libLiteRtCompilerPlugin" in lib.basename]
+        if not plugin_dirs:
+            fail("No compiler plugin library found in host_libs.")
+
+        sysroot_files, loader = resolve_debian_sysroot(ctx)
+        runner_prefix = (
+            "\"{}\" \"{}\"".format(loader.path, compile_bin.path) if loader else "\"{}\"".format(compile_bin.path)
+        )
+
+        inputs = depset(
+            direct = [compile_bin] + host_libs + ctx.files.data + sysroot_files,
+            transitive = [
+                v[DefaultInfo].default_runfiles.files
+                for v in [ctx.attr.host_bin] + ctx.attr.host_libs + ctx.attr.data
+            ],
+        )
+        args_str = " ".join(["'{}'".format(a.replace("\\'", "").replace("\"", "").replace("'", "")) for a in ctx.attr.exec_args])
+        link_path = ":".join(depset([f.dirname for f in host_libs + sysroot_files]).to_list())
+
+        for shard_idx, shard_dir in enumerate(shard_dirs):
+            # Note: `cp -rsf` symlinks generated exec-config outputs (e.g. LLVM/DIVE tools)
+            # from `bazel-out/.../bin/<path>` to `./<path>` so subprocesses using
+            # `GetRunfilesDir()` can locate them inside a non-test build action.
+            ctx.actions.run_shell(
+                inputs = inputs,
+                outputs = [shard_dir],
+                command = """
+                    set -e
+                    cp -rsf "$(pwd)/{exec_root}/." .
+                    mkdir -p "{models_out}"
+                    export LD_LIBRARY_PATH="{link_path}:${{LD_LIBRARY_PATH:-}}"
+                    export TEST_TOTAL_SHARDS={total_shards}
+                    export TEST_SHARD_INDEX={shard_idx}
+                    {runner_prefix} --plugin_dir="{plugin_dir}" --models_out="{models_out}" {args_str}
+                """.format(
+                    exec_root = compile_bin.root.path,
+                    models_out = shard_dir.path,
+                    link_path = link_path,
+                    total_shards = num_shards,
+                    shard_idx = shard_idx,
+                    runner_prefix = runner_prefix,
+                    plugin_dir = plugin_dirs[0],
+                    args_str = args_str,
+                ),
+                mnemonic = "LiteRtAotCompileShard",
+                progress_message = "Compiling LiteRT AOT models ({} shard {}/{})".format(
+                    ctx.label.name,
+                    shard_idx + 1,
+                    num_shards,
+                ),
+            )
     if num_shards > 1:
         ctx.actions.run_shell(
             inputs = shard_dirs,
             outputs = [out_dir],
-            command = "mkdir -p '{out}' {dirs} && find {dirs} -maxdepth 1 -name '*.tflite' -exec cp -t '{out}/' {{}} +".format(
+            command = "mkdir -p '{out}' {dirs} && find {dirs} -maxdepth 1 -name '*.tflite' -exec sh -c 'out=\"$1\"; shift; cp \"$@\" \"$out/\"' _ '{out}' {{}} +".format(
                 out = out_dir.path,
                 dirs = " ".join(["'{}'".format(d.path) for d in shard_dirs]),
             ),
@@ -505,6 +576,7 @@ _litert_aot_compile_rule = rule(
         "host_libs": attr.label_list(default = [], allow_files = True, cfg = "exec"),
         "exec_args": attr.string_list(default = []),
         "shard_count": attr.int(default = 1),
+        "python_aot_compiler": attr.label(default = None, executable = True, cfg = "exec"),
         "debian_sysroot": attr.label(
             default = None,
             # copybara:uncomment_begin(google-only)
@@ -536,23 +608,28 @@ def litert_aot_compile(
       tags: Additional Bazel tags applied to the generated target.
     """
     backend = get_spec(backend_id)
-    plugin_libs = [
-        lib
-        for lib in backend.libs
-        if (backend.plugin and backend.plugin in lib) or
-           (backend.dispatch and backend.dispatch in lib) or
-           ("libLiteRt.so" in lib)
-    ]
-
-    debian_sysroot = default_debian_sysroot(backend_id)
+    if backend.python_aot_compiler:
+        host_libs = []
+        debian_sysroot = None
+    else:
+        plugin_libs = [
+            lib
+            for lib in backend.libs
+            if (backend.plugin and backend.plugin in lib) or
+               (backend.dispatch and backend.dispatch in lib) or
+               ("libLiteRt.so" in lib)
+        ]
+        host_libs = plugin_libs + list(backend.host_libs)
+        debian_sysroot = default_debian_sysroot(backend_id)
 
     _litert_aot_compile_rule(
         name = name,
         host_bin = bin,
-        host_libs = plugin_libs + list(backend.host_libs),
+        host_libs = host_libs,
         data = data,
         exec_args = exec_args,
         shard_count = shard_count if shard_count != None else 1,
+        python_aot_compiler = backend.python_aot_compiler,
         debian_sysroot = debian_sysroot,
         testonly = testonly,
         tags = tags,
