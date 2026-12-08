@@ -94,7 +94,7 @@ struct BufferLocation {
 class CacheBuilder {
  public:
   CacheBuilder() = default;
-  ~CacheBuilder() = default;
+  ~CacheBuilder();
 
   // Non-copyable.
   CacheBuilder(const CacheBuilder&) = delete;
@@ -149,6 +149,13 @@ class CacheBuilder {
   size_t capacity() const { return capacity_; }
 
  private:
+  struct StagingBufferDeleter {
+    constexpr StagingBufferDeleter() : alloc_size(0) {}
+    explicit constexpr StagingBufferDeleter(size_t size) : alloc_size(size) {}
+    void operator()(uint8_t* ptr) const;
+    size_t alloc_size;
+  };
+
   absl::Status StartInternal(uint64_t unique_model_identifier, bool append);
 
   // Encode the TensorDescriptor and BufferLocation into a flatbuffer.
@@ -157,7 +164,7 @@ class CacheBuilder {
       const TensorDescriptor& tensor_desc, const BufferLocation& loc,
       flatbuffers::FlatBufferBuilder* builder);
 
-  std::unique_ptr<uint8_t[]> data_ = nullptr;
+  std::unique_ptr<uint8_t, StagingBufferDeleter> data_;
   // FlatBufferBuilder used to build the cache.
   flatbuffers::FlatBufferBuilder builder_;
   // List of encoded Buffers that will be used to generate the BufferList.

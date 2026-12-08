@@ -672,5 +672,63 @@ TEST(CacheBuilderTest, StartWithFdNonAppendRewindsAndTruncates) {
             kNewIdentifier);
 }
 
+TEST(CacheBuilderTest, ReserveAlignmentGrowResetAndMoveWorks) {
+  const std::string cache_path =
+      absl::StrCat(::testing::TempDir(), "/reserve_lifecycle_cache");
+  ml_drift::CacheBuilder builder;
+  ASSERT_OK(builder.Start(cache_path, /*unique_model_identifier=*/42));
+  ASSERT_OK(builder.StartBuildStep(/*unique_model_identifier=*/42));
+
+  EXPECT_EQ(builder.Reserve(0), nullptr);
+  EXPECT_EQ(builder.capacity(), 0);
+
+  constexpr size_t kSmallSize = 64;
+  void* small_buf = builder.Reserve(kSmallSize);
+  ASSERT_NE(small_buf, nullptr);
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(small_buf) % ml_drift::kMinAlignment,
+            0);
+  EXPECT_EQ(builder.capacity(), kSmallSize);
+  std::memset(small_buf, 0xAB, kSmallSize);
+
+  // Requesting a smaller size reuses the existing aligned buffer.
+  EXPECT_EQ(builder.Reserve(kSmallSize / 2), small_buf);
+  EXPECT_EQ(builder.capacity(), kSmallSize);
+
+  // Requesting a larger size reallocates and stays aligned.
+  constexpr size_t kLargeSize = 2 * ml_drift::kMinAlignment + 17;
+  void* large_buf = builder.Reserve(kLargeSize);
+  ASSERT_NE(large_buf, nullptr);
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(large_buf) % ml_drift::kMinAlignment,
+            0);
+  EXPECT_EQ(builder.capacity(), kLargeSize);
+  std::memset(large_buf, 0xCD, kLargeSize);
+
+  // StopBuildStep releases the staging buffer and resets capacity.
+  ASSERT_OK(builder.StopBuildStep());
+  EXPECT_EQ(builder.capacity(), 0);
+
+  // A subsequent build step can reserve a fresh aligned buffer.
+  ASSERT_OK(builder.StartBuildStep(/*unique_model_identifier=*/42));
+  void* next_buf = builder.Reserve(kSmallSize);
+  ASSERT_NE(next_buf, nullptr);
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(next_buf) % ml_drift::kMinAlignment, 0);
+  ASSERT_OK(builder.StopBuildStep());
+  EXPECT_EQ(builder.capacity(), 0);
+
+  // Move construction and move assignment transfer ownership of an active
+  // staging buffer cleanly.
+  void* move_buf = builder.Reserve(kLargeSize);
+  ASSERT_NE(move_buf, nullptr);
+  ml_drift::CacheBuilder moved_builder(std::move(builder));
+  EXPECT_EQ(moved_builder.capacity(), kLargeSize);
+  EXPECT_EQ(moved_builder.Reserve(kLargeSize), move_buf);
+
+  builder = std::move(moved_builder);
+  EXPECT_EQ(builder.capacity(), kLargeSize);
+  EXPECT_EQ(builder.Reserve(kLargeSize), move_buf);
+
+  builder = ml_drift::CacheBuilder();
+  EXPECT_EQ(builder.capacity(), 0);
+}
 }  // namespace
 }  // namespace mldrift
