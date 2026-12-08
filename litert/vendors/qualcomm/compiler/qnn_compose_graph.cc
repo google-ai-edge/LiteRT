@@ -617,6 +617,17 @@ LiteRtStatus BuildAtan2Op(const litert::compiler::Op& litert_op,
   return kLiteRtStatusOk;
 }
 
+LiteRtStatus BuildCastOp(
+    const litert::compiler::Op&, ::qnn::TensorPool& tensor_pool,
+    std::vector<::qnn::TensorWrapperRef>& input_tensors,
+    std::vector<::qnn::TensorWrapperRef>& output_tensors,
+    std::vector<::qnn::OpWrapper>& op_wrappers,
+    ::qnn::BackendType backend_type) {
+  op_wrappers = ::qnn::BuildCastOp(tensor_pool, input_tensors, output_tensors,
+                                   backend_type);
+  return kLiteRtStatusOk;
+}
+
 LiteRtStatus BuildQuantizeOp(
     const litert::compiler::Op&, ::qnn::TensorPool& tensor_pool,
     std::vector<::qnn::TensorWrapperRef>& input_tensors,
@@ -636,18 +647,6 @@ LiteRtStatus BuildConstantPadOp(
     ::qnn::BackendType backend_type) {
   op_wrappers = ::qnn::BuildConstantPadOp(tensor_pool, input_tensors,
                                           output_tensors, backend_type);
-  return kLiteRtStatusOk;
-}
-
-LiteRtStatus BuildCastOp(const compiler::Op& litert_op,
-                         ::qnn::TensorPool& tensor_pool,
-                         std::vector<::qnn::TensorWrapperRef>& input_tensors,
-                         std::vector<::qnn::TensorWrapperRef>& output_tensors,
-                         std::vector<::qnn::OpWrapper>& op_wrappers,
-                         bool use_htp_preferences) {
-  op_wrappers.clear();
-  op_wrappers.emplace_back(
-      ::qnn::CreateCastOp(input_tensors[0], output_tensors[0]));
   return kLiteRtStatusOk;
 }
 

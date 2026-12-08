@@ -51,7 +51,7 @@ provides the corresponding QNN operation it is legalized to.
 | `kLiteRtOpCodeTflBatchMatmul` | Legalized to `QNN_OP_MAT_MUL`. |
 | `kLiteRtOpCodeTflBatchToSpaceNd` | Legalized to `QNN_OP_BATCH_TO_SPACE` with `block_size` and `crops` tensor params derived from the static `block_shape` and `crops` inputs. |
 | `kLiteRtOpCodeTflBroadcastTo` | Legalized to `QNN_OP_ELEMENT_WISE_ADD` or `QNN_OP_ELEMENT_WISE_OR` with a static tensor. |
-| `kLiteRtOpCodeTflCast` | Legalized to `QNN_OP_CAST`. |
+| `kLiteRtOpCodeTflCast` | Legalized to `QNN_OP_CAST`, except `INT32` -> `BOOL_8` on HTP which is legalized to `QNN_OP_ELEMENT_WISE_NOT_EQUAL` against static zero to preserve canonical boolean semantics. |
 | `kLiteRtOpCodeTflCeil` | Legalized to `QNN_OP_ELEMENT_WISE_CEIL`. |
 | `kLiteRtOpCodeTflConcatenation` | Legalized to `QNN_OP_CONCAT`. Supports fused activation. |
 | `kLiteRtOpCodeTflConv2d` | Legalized to `QNN_OP_CONV_2D`. Supports fused activation. For data types other than `QNN_DATATYPE_UFIXED_POINT_8` and `QNN_DATATYPE_SFIXED_POINT_8`, weights are transposed using `QNN_OP_TRANSPOSE`. |
