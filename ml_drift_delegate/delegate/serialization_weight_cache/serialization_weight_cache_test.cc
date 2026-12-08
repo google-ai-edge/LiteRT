@@ -47,7 +47,6 @@
 #include "ml_drift_delegate/delegate/serialization_weight_cache/build_identifier.h"
 #include "ml_drift_delegate/delegate/serialization_weight_cache/cache_builder.h"
 #include "ml_drift_delegate/delegate/serialization_weight_cache/serialization_schema_generated.h"
-#include "ml_drift_delegate/delegate/serialization_weight_cache/testing_util.h"
 
 namespace ml_drift {
 class SerializationWeightCacheTestPeer {
@@ -76,7 +75,6 @@ namespace {
 using ::ml_drift::DataType;
 using ::ml_drift::Layout;
 using ::ml_drift::TensorStorageType;
-using ::mldrift::testing_util::TempFileDesc;
 using ::testing::AllOf;
 using ::testing::ElementsAreArray;
 using ::testing::Eq;
