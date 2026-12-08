@@ -250,10 +250,7 @@ def get_custom_code(op_code: qtyping.OperatorCodeT) -> str | None:
   Returns:
     The custom code as a string, or None for builtin operators.
   """
-  custom_code = op_code.customCode
-  if isinstance(custom_code, (bytes, bytearray)):
-    return custom_code.decode("utf-8")
-  return custom_code
+  return decode_name(op_code.customCode)
 
 
 def get_tensor_data(
@@ -388,15 +385,35 @@ def get_op_name_by_index(
   return TFL_OP_CODE_TO_NAME[builtin_code]
 
 
+def decode_name(name: bytes | bytearray | str | None) -> str | None:
+  """Decodes a FlatBuffer name field from bytes/bytearray/str to str.
+
+  Args:
+    name: Raw FlatBuffer name field, or None if absent.
+
+  Returns:
+    The UTF-8 decoded string, or None if `name` is None.
+  """
+  if name is None:
+    return None
+  if isinstance(name, (bytes, bytearray)):
+    return name.decode("utf-8")
+  return str(name)
+
+
 def get_op_scope(
-    op: qtyping.OperatorT,
+    op: qtyping.OperatorT | qtyping.IOOperator,
     subgraph_tensors: list[qtyping.TensorT],
     max_length: int = 10000,
+    subgraph_name: bytes | bytearray | str | None = None,
 ) -> str:
   """Get the op scope.
 
   Op scope is defined by the output tensor names (following ModelExplorer). If
-  no output tensors are present, the input tensor names are used instead.
+  no output tensors are present, the input tensor names are used instead. For
+  `STABLEHLO_COMPOSITE` ops and decomposition subgraphs (`XlaCallModule_*` or
+  names containing `.impl`), the composite and subgraph names are appended and
+  preserved under `max_length` truncation so recipes can match reliably.
 
   Args:
     op: The op that needs to be parsed.
@@ -404,6 +421,7 @@ def get_op_scope(
     max_length: The maximum length of the scope string. If the scope string is
       longer than this length, it will be truncated to this length to avoid
       overwhelming regex matching engine.
+    subgraph_name: Optional name of the enclosing subgraph.
 
   Returns:
     Scope for the op.
@@ -423,9 +441,27 @@ def get_op_scope(
   if not tensor_names:
     tensor_names = _get_valid_tensor_names(op.inputs)
 
-  scope = ";".join(tensor_names)
+  # Include composite name for STABLEHLO_COMPOSITE ops so recipes can match by
+  # composite name even when output tensor names are generic.
+  extra_tags: list[str] = []
+  # NOMUTANTS(LCR): Narrow type for pytype; get_options_as returns None for
+  # IOOperator at runtime.
+  if not isinstance(op, qtyping.IOOperator) and (
+      opts := flatbuffer_utils.get_options_as(
+          op, qtyping.StableHLOCompositeOptionsT
+      )
+  ):
+    if comp_name := decode_name(opts.name):
+      extra_tags.append(comp_name)
+
+  if (sg_name := decode_name(subgraph_name)) is not None:
+    if sg_name.startswith("XlaCallModule_") or ".impl" in sg_name:
+      extra_tags.append(sg_name)
+
+  all_names = [*tensor_names, *extra_tags]
+  scope = ";".join(all_names)
   # Add a trailing semicolon to help distinguish scopes with the same prefix.
-  if tensor_names:
+  if all_names:
     scope += ";"
   if len(scope) > max_length:
     logging.warning(
@@ -434,4 +470,12 @@ def get_op_scope(
         max_length,
         scope,
     )
-  return scope[:max_length]
+    if extra_tags:
+      tag_str = ";".join(extra_tags) + ";"
+      if len(tag_str) <= max_length:
+        if len(tag_str) + 1 <= max_length:
+          prefix = scope[: max_length - len(tag_str) - 1].rstrip(";")
+          return f"{prefix};{tag_str}" if prefix else tag_str
+        return tag_str
+    return scope[:max_length]
+  return scope
