@@ -789,6 +789,35 @@ cc_test(
 )
 
 cc_library(
+    name = "merge_reshapes_around_channelwise_op",
+    srcs = ["merge_reshapes_around_channelwise_op.cc"],
+    hdrs = ["merge_reshapes_around_channelwise_op.h"],
+    deps = [
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common:operations",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common:tensor",
+    ],
+)
+
+cc_test(
+    name = "merge_reshapes_around_channelwise_op_test",
+    srcs = ["merge_reshapes_around_channelwise_op_test.cc"],
+    deps = [
+        ":merge_reshapes_around_channelwise_op",
+        "@com_google_googletest//:gtest_main",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common:operations",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common:tensor",
+    ],
+)
+
+cc_library(
     name = "graph_transform_utils",
     srcs = ["graph_transform_utils.cc"],
     hdrs = ["graph_transform_utils.h"],
@@ -888,6 +917,7 @@ cc_library(
         ":fuse_sdpa_transposed_reshape",
         ":fuse_short_conv_step",
         ":fuse_split_sdpa_cache_update",
+        ":merge_reshapes_around_channelwise_op",
         "//ml_drift_delegate/delegate:delegate_options",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
