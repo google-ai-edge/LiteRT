@@ -572,6 +572,10 @@ export class Tensor implements Deletable, WithEnvironment {
     return cast(this, dtype);
   }
 
+  identity(): Tensor {
+    return identity(this);
+  }
+
   resizeBilinear(
     size: [number, number] | number[],
     alignCornersOrOptions?: boolean | ResizeOptions,
@@ -968,6 +972,17 @@ export class Tensor implements Deletable, WithEnvironment {
 
   get deleted(): boolean {
     return this.deletedInternal;
+  }
+
+  get name(): string {
+    this.ensureNotDeleted();
+    return this.liteRtTensorHandle.name();
+  }
+
+  setName(name: string): this {
+    this.ensureNotDeleted();
+    this.liteRtTensorHandle.setName(name);
+    return this;
   }
 
   delete() {
@@ -2246,6 +2261,13 @@ export function cast(a: Tensor, dtype: DType): Tensor {
   );
   return new Tensor(resultHandle, a.environment);
 }
+
+/**
+ * Returns a distinct tensor with the same shape, dtype, and values as `a`.
+ */
+export const identity: (a: Tensor) => Tensor = makeUnaryOp((wasm, a) =>
+  wasm.identity(a),
+);
 
 /**
  * Resizes 4D images using bilinear interpolation.

@@ -402,12 +402,25 @@ export declare interface LiteRtTensorHandle extends Deletable {
   size(): WasmResult<number>;
   packedSize(): WasmResult<number>;
   offset(): WasmResult<number>;
+  hasBuffer(): boolean;
+  name(): string;
+  setName(name: string): void;
+  rawId(): string;
 }
 
 /** @deprecated Use LiteRtTensorHandle instead. */
 export type LiteRtTensorBuffer = LiteRtTensorHandle;
 /** @deprecated Use LiteRtTensorHandleConstructor instead. */
 export type LiteRtTensorBufferConstructor = LiteRtTensorHandleConstructor;
+
+/**
+ * Temporary host buffer override for a WebGPU-resident constant tensor during
+ * FlatBuffer serialization.
+ */
+export interface LiteRtHostBufferOverride {
+  gpuHandle: LiteRtTensorHandle;
+  hostHandle: LiteRtTensorHandle;
+}
 
 /**
  * Specification for a signature graph in a multi-signature model.
@@ -418,6 +431,7 @@ export interface LiteRtSignatureGraphSpec {
   inputs?: LiteRtTensorHandle[];
   outputHandles?: LiteRtTensorHandle[];
   outputs?: LiteRtTensorHandle[];
+  hostBufferOverrides?: LiteRtHostBufferOverride[];
 }
 
 /**
@@ -432,6 +446,9 @@ export declare interface LiteRtWasm extends WasmModule {
       modelDataPtr: number,
       modelSize: number,
       ): WasmResult<LiteRtModel>;
+  collectWebGpuConstantHandles(
+      signatures: LiteRtSignatureGraphSpec[],
+      ): LiteRtTensorHandle[];
   createModelDataFromTensorGraph(
       signatures: LiteRtSignatureGraphSpec[],
       ): WasmResult<{modelDataPtr: number; modelSize: number}>;
@@ -590,6 +607,7 @@ export declare interface LiteRtWasm extends WasmModule {
     a: LiteRtTensorHandle,
     dtype: EmscriptenEnumElement<ElementType>,
   ): WasmResult<LiteRtTensorHandle>;
+  identity(a: LiteRtTensorHandle): LiteRtTensorHandle;
   resizeBilinear(
     input: LiteRtTensorHandle,
     size: number[],
