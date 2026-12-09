@@ -5,7 +5,7 @@
 ### Decode
 
 | Model | Input workload | TensorRT-RTX (tokens/s) | llama.cpp (tokens/s) | Speedup |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | E2B | 1k | 184.15 | 159.78 | 1.15x |
 | E2B | 8k | 168.87 | 149.48 | 1.13x |
 | E2B | 16k | 157.67 | 136.43 | 1.16x |
@@ -23,7 +23,7 @@
 ### Prefill
 
 | Model | Input workload | TensorRT-RTX (tokens/s) | llama.cpp (tokens/s) | Speedup |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | E2B | 1k | 26,186.25 | 7,954.95 | 3.29x |
 | E2B | 8k | 19,736.01 | 8,084.66 | 2.44x |
 | E2B | 16k | 16,036.67 | 7,172.27 | 2.24x |
@@ -38,11 +38,10 @@
 | 12B | 30k | 2,417.45 | 1,518.16 | 1.59x |
 | 12B | 128k | 1,448.98 | 1,049.45 | 1.38x |
 
-
 ### Memory
 
 | Model | Input workload | TRT GPU peak (GiB) | llama GPU peak (GiB) | TRT desktop baseline (GiB) | llama desktop baseline (GiB) | TRT CPU peak working set (GiB) | llama CPU peak working set (GiB) |
-|---|---|---|---|---|---|---|---|
+| --- | --- | --- | --- | --- | --- | --- | --- |
 | E2B | 1k | 2.588 | 3.808 | 1.430 | 1.626 | 0.868 | 1.910 |
 | E2B | 8k | 2.979 | 3.864 | 1.429 | 1.626 | 0.889 | 1.926 |
 | E2B | 16k | 3.373 | 3.927 | 1.428 | 1.626 | 0.910 | 1.942 |
@@ -60,7 +59,7 @@
 ## 2. MTP
 
 | Model | Input workload | Runtime | Actual input tokens | Plain (tokens/s) | MTP (tokens/s) | MTP speedup | Draft acceptance |
-|---|---|---|---|---|---|---|---|
+| --- | --- | --- | --- | --- | --- | --- | --- |
 | E2B | 1k | TensorRT-RTX | 1011 | 183.86 | 368.15 | 2.00x | 76.5% |
 | E2B | 1k | llama.cpp | 1011 | 150.95 | 225.95 | 1.50x | 51.3% |
 | E2B | 8k | TensorRT-RTX | 8021 | 165.67 | 249.31 | 1.50x | 49.2% |
@@ -88,15 +87,13 @@
 | 12B | 128k | TensorRT-RTX | 127512 | 27.37 | 46.61 | 1.70x | 53.2% |
 | 12B | 128k | llama.cpp | 127512 | 25.79 | 47.51 | 1.84x | 59.0% |
 
-
 ## 3. Start-up time
 
 | Model / cache state | Compiler phase (s) | Engine builds (s) | Init executor (s) | Init total (s) | Whole process (s) |
-|---|---|---|---|---|---|
+| --- | --- | --- | --- | --- | --- |
 | E2B cold | 32.032 | 29.036 | 56.665 | 56.667 | 58.876 |
 | E2B warm | Skipped | Skipped | 1.133 | 1.135 | 13.120 |
 | E4B cold | 43.875 | 38.489 | 75.245 | 75.247 | 79.102 |
 | E4B warm | Skipped | Skipped | 1.713 | 1.714 | 25.746 |
 | 12B cold | 30.374 | 22.819 | 34.340 | 34.343 | 42.847 |
 | 12B warm | Skipped | Skipped | 1.478 | 1.479 | 60.849 |
-

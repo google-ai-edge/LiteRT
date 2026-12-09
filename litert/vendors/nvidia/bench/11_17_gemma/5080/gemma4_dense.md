@@ -1,10 +1,9 @@
 # Gemma 4 dense: native Windows RTX 5080
 
-
 ## Decode
 
 | Model | Input workload | TensorRT-RTX tokens/s | llama.cpp tokens/s | Ratio |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | E2B | 1K | 316.5 | 310.5 | 1.02x |
 | E2B | 8K | 299.3 | 291.8 | 1.03x |
 | E2B | 16K | 265.1 | 281.1 | 0.94x |
@@ -22,7 +21,7 @@
 ## Prefill
 
 | Model | Input workload | TensorRT-RTX tokens/s | llama.cpp tokens/s | Ratio |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | E2B | 1K | 37,591.1 | 20,882.5 | 1.80x |
 | E2B | 8K | 27,739.8 | 20,118.4 | 1.38x |
 | E2B | 16K | 22,828.1 | 18,689.6 | 1.22x |
@@ -40,7 +39,7 @@
 ## Memory
 
 | Model | Input workload | TRT-RTX GPU GiB | llama.cpp GPU GiB | GPU reduction | TRT-RTX peak working set GiB | llama.cpp peak working set GiB |
-|---|---|---|---|---|---|---|
+| --- | --- | --- | --- | --- | --- | --- |
 | E2B | 1K | 1.35 | 2.66 | 49.2% | 0.86 | 1.97 |
 | E2B | 8K | 1.74 | 2.71 | 35.7% | 0.88 | 1.99 |
 | E2B | 16K | 2.14 | 2.78 | 22.9% | 0.90 | 2.01 |
@@ -58,7 +57,7 @@
 ## MTP
 
 | Model | Input workload | Runtime | Actual input tokens | Plain tokens/s | MTP tokens/s | MTP ratio | Draft acceptance |
-|---|---|---|---|---|---|---|---|
+| --- | --- | --- | --- | --- | --- | --- | --- |
 | E2B | 1K | litert | 1011 | 317.7 | 674.9 | 2.12x | 76.5% |
 | E2B | 1K | llama | 1011 | 274.0 | 488.0 | 1.78x | 75.2% |
 | E2B | 8K | litert | 8021 | 296.3 | 474.6 | 1.60x | 49.2% |
@@ -89,11 +88,10 @@
 ## Initialization
 
 | Model / cache state | Compiler phase (s) | Engine builds (s) | Init executor (s) | Whole process (s) |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | E2B cold | 35.9 | 31.8 | 65.1 | 67.1 |
 | E2B warm | Skipped | Skipped | 1.5 | 9.0 |
 | E4B cold | 53.1 | 43.6 | 91.3 | 94.2 |
 | E4B warm | Skipped | Skipped | 2.1 | 14.0 |
 | 12B cold | 44.6 | 27.6 | 49.7 | 53.6 |
 | 12B warm | Skipped | Skipped | 1.9 | 23.4 |
-
