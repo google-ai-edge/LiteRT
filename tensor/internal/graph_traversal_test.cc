@@ -167,6 +167,37 @@ TEST(GetExecutionPlan, CycleDetection) {
   op_b->inputs.clear();
 }
 
+TEST(GetExecutionPlan, ReverseInputOrderVisitsSecondaryBeforePrimary) {
+  Tensor a = Tensor().SetName("a");
+  auto op_a = std::make_shared<NoOp>();
+  op_a->outputs_group = a.GetRaw().group;
+  a.GetRaw().group->producer = op_a;
+
+  Tensor b = Abs(a);
+  b.SetName("b");
+  Tensor c = Neg(a);
+  c.SetName("c");
+  Tensor d = Add(b, c);
+  d.SetName("d");
+
+  const auto op_b = graph::GetProducer(b.GetRaw());
+  ASSERT_TRUE(op_b.ok());
+  const auto op_c = graph::GetProducer(c.GetRaw());
+  ASSERT_TRUE(op_c.ok());
+  const auto op_d = graph::GetProducer(d.GetRaw());
+  ASSERT_TRUE(op_d.ok());
+
+  auto forward = GetExecutionPlan({d}, ExecutionPlanInputOrder::kForward);
+  ASSERT_TRUE(forward.ok());
+  EXPECT_THAT(*forward, ElementsAre(op_a.get(), op_b->get(), op_c->get(),
+                                    op_d->get()));
+
+  auto reverse = GetExecutionPlan({d}, ExecutionPlanInputOrder::kReverse);
+  ASSERT_TRUE(reverse.ok());
+  EXPECT_THAT(*reverse, ElementsAre(op_a.get(), op_c->get(), op_b->get(),
+                                    op_d->get()));
+}
+
 }  // namespace
 }  // namespace tensor
 }  // namespace litert

@@ -26,7 +26,6 @@ limitations under the License.
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/time/clock.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
-#include "absl/types/span.h"  // from @com_google_absl
 #include "ml_drift/common/gpu_model_builder.h"  // from @ml_drift
 #include "tensor/backends/ml_drift/arithmetic_ml_drift.h"
 #include "tensor/backends/ml_drift/ml_drift_helpers.h"
@@ -47,9 +46,13 @@ absl::StatusOr<
     absl::flat_hash_map<graph::Tensor, GpuModelBuilder::TensorHandle>>
 AppendGpuModelBuilder(MlDriftBuildContext& ctx,
                       std::vector<TensorHandle> outputs) {
+  // Visit secondary inputs (`inputs[1..]`) before `inputs[0]` so ML Drift's
+  // `LinkNodes` sees secondary inputs ready when visiting `inputs[0]`'s
+  // producer, enabling epilogue fusion on multi-input linkable ops (e.g.
+  // layer-0 `ple_gate_slice_mul(fc_gate, ple_all)` into `fc_gate`).
   LRT_TENSOR_ASSIGN_OR_RETURN(
       std::vector<const graph::Operation*> execution_plan,
-      GetExecutionPlan(outputs));
+      GetExecutionPlan(outputs, ExecutionPlanInputOrder::kReverse));
 
   // `LRT_COMPILE_TIMING=1`: logs the conversion time per op type.
   const bool timing = std::getenv("LRT_COMPILE_TIMING") != nullptr;
