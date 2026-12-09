@@ -238,6 +238,120 @@ class FlatbufferUtilsTest(absltest.TestCase):
     self.assertListEqual(list(output_op.inputs), [12])
     self.assertEmpty(output_op.outputs)
 
+  def test_get_op_scope_includes_composite_and_xla_subgraph_names(self):
+    tensor = qtyping.TensorT()
+    tensor.name = b"vhlo.composite_v1277"
+
+    op = qtyping.OperatorT()
+    op.inputs = []
+    op.outputs = [0]
+    op.builtinOptions2Type = qtyping.BuiltinOptions2.StableHLOCompositeOptions
+    opts = qtyping.StableHLOCompositeOptionsT()
+    opts.name = b"odml.rms_norm"
+    op.builtinOptions2 = opts
+
+    scope = tfl_flatbuffer_utils.get_op_scope(op, [tensor])
+    self.assertEqual(scope, "vhlo.composite_v1277;odml.rms_norm;")
+
+    decomp_op = qtyping.OperatorT()
+    decomp_op.inputs = []
+    decomp_op.outputs = [0]
+    decomp_tensor = qtyping.TensorT()
+    decomp_tensor.name = b"slice"
+    decomp_scope = tfl_flatbuffer_utils.get_op_scope(
+        decomp_op,
+        [decomp_tensor],
+        subgraph_name=b"XlaCallModule_odml.split_cache_attention.impl_0",
+    )
+    self.assertEqual(
+        decomp_scope,
+        "slice;XlaCallModule_odml.split_cache_attention.impl_0;",
+    )
+    jax_decomp_scope = tfl_flatbuffer_utils.get_op_scope(
+        decomp_op,
+        [decomp_tensor],
+        subgraph_name=b"prefill_128_odml.split_cache_attention.impl",
+    )
+    self.assertEqual(
+        jax_decomp_scope,
+        "slice;prefill_128_odml.split_cache_attention.impl;",
+    )
+    regular_sg_scope = tfl_flatbuffer_utils.get_op_scope(
+        decomp_op,
+        [decomp_tensor],
+        subgraph_name=b"serving_default",
+    )
+    self.assertEqual(regular_sg_scope, "slice;")
+    truncated_scope = tfl_flatbuffer_utils.get_op_scope(
+        decomp_op,
+        [decomp_tensor],
+        max_length=3,
+    )
+    self.assertEqual(truncated_scope, "sli")
+
+    # Bytearray subgraph_name is decoded and preserved under truncation without
+    # creating double semicolons or exceeding max_length.
+    tag = "XlaCallModule_foo"
+    long_tensor = qtyping.TensorT()
+    long_tensor.name = b"abc;def"
+    # len(tag_str) == 18 ("XlaCallModule_foo;").
+    # max_length=22 -> prefix budget = 3 -> "abc" -> "abc;XlaCallModule_foo;".
+    self.assertEqual(
+        tfl_flatbuffer_utils.get_op_scope(
+            decomp_op,
+            [long_tensor],
+            max_length=len(tag) + 5,
+            subgraph_name=bytearray(tag.encode("utf-8")),
+        ),
+        f"abc;{tag};",
+    )
+    # Prefix slicing at a semicolon strips trailing ';' to avoid ';;'.
+    self.assertEqual(
+        tfl_flatbuffer_utils.get_op_scope(
+            decomp_op,
+            [long_tensor],
+            max_length=len(tag) + 6,
+            subgraph_name=bytearray(tag.encode("utf-8")),
+        ),
+        f"abc;{tag};",
+    )
+    # Exact tag_str budget returns tag_str with no leading semicolon.
+    self.assertEqual(
+        tfl_flatbuffer_utils.get_op_scope(
+            decomp_op,
+            [long_tensor],
+            max_length=len(tag) + 1,
+            subgraph_name=tag,
+        ),
+        f"{tag};",
+    )
+    self.assertEqual(
+        tfl_flatbuffer_utils.get_op_scope(
+            decomp_op,
+            [long_tensor],
+            max_length=len(tag) + 2,
+            subgraph_name=tag,
+        ),
+        f"{tag};",
+    )
+
+  def test_get_custom_code_decodes_types(self):
+    op_code = qtyping.OperatorCodeT()
+    op_code.customCode = None
+    self.assertIsNone(tfl_flatbuffer_utils.get_custom_code(op_code))
+    op_code.customCode = b"custom_bytes"
+    self.assertEqual(
+        tfl_flatbuffer_utils.get_custom_code(op_code), "custom_bytes"
+    )
+    op_code.customCode = bytearray(b"custom_bytearray")
+    self.assertEqual(
+        tfl_flatbuffer_utils.get_custom_code(op_code), "custom_bytearray"
+    )
+    op_code.customCode = "custom_str"
+    self.assertEqual(
+        tfl_flatbuffer_utils.get_custom_code(op_code), "custom_str"
+    )
+
 
 if __name__ == "__main__":
   absltest.main()
