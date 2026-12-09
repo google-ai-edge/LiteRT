@@ -2038,135 +2038,28 @@ std::optional<GeneralFusedSdpa> ParseGeneralFusedSdpa(const Op& op) {
 // activation (gelu | gelu_tanh | silu | swish), weight_type (int4) and
 // renormalized_top_weights. The scales of a piece may also be one per wider
 // block of its input, a multiple of 32 (MoeScaleRepeat).
-struct MoeCustomOp {
-  int32_t experts = 0;
-  int32_t top_k = 0;
-  int32_t model_dim = 0;
-  int32_t hidden_dim = 0;
-  int32_t gate = 0;        // LiteRtNvidiaMoeShape::gate
-  int32_t rows = 0;        // n
-  int32_t scale_type = 0;  // 0 FP32, 1 FP16
-};
+using MoeCustomOp = ParsedMoeOp;
 
-std::optional<MoeCustomOp> ParseMoeCustomOp(const Op& op) {
-  const auto code = op.CustomCode();
-  if (!code || *code != "moe" || op.Inputs().size() != 10 ||
-      op.Outputs().size() != 1) {
+std::optional<MoeCustomOp> ParseMoeCustomOp(
+    const Op& op, const char** reject_reason = nullptr) {
+  ParsedMoeOp moe;
+  const char* reason = ParseMoeSbr(op, MoeSbrEnvSwitches(), &moe);
+  if (reason != nullptr) {
+    if (reject_reason != nullptr) *reject_reason = reason;
     return std::nullopt;
   }
-  const auto options = op.CustomOptions();
-  if (!options || options->empty()) {
-    return std::nullopt;
-  }
-  const flexbuffers::Map map =
-      flexbuffers::GetRoot(options->data(), options->size()).AsMap();
-  if (map.IsTheEmptyMap()) {
-    return std::nullopt;
-  }
-  MoeCustomOp moe;
-  moe.experts = map["num_experts"].AsInt32();
-  moe.top_k = map["num_active_experts"].AsInt32();
-  moe.model_dim = map["model_dim"].AsInt32();
-  moe.hidden_dim = map["hidden_dim"].AsInt32();
-  const std::string activation =
-      map["activation"].IsNull() ? "gelu" : map["activation"].AsString().str();
-  const std::string weight_type = map["weight_type"].IsNull()
-                                      ? "int4"
-                                      : map["weight_type"].AsString().str();
-  if (activation == "gelu_tanh") {
-    moe.gate = 1;
-  } else if (activation == "gelu") {
-    moe.gate = 2;
-  } else if (activation == "silu" || activation == "swish") {
-    // Qwen's experts (the GPU delegate takes both names since b32ee661b).
-    moe.gate = 3;
-  } else {
-    return std::nullopt;
-  }
-  if (weight_type != "int4" || moe.experts <= 0 || moe.top_k <= 0 ||
-      moe.model_dim <= 0 || moe.hidden_dim <= 0) {
-    return std::nullopt;
-  }
-  // x, top_weights, top_indices and the output.
-  auto x_type = op.Inputs()[0].RankedTensorType();
-  auto w_type = op.Inputs()[1].RankedTensorType();
-  auto i_type = op.Inputs()[2].RankedTensorType();
-  auto o_type = op.Outputs()[0].RankedTensorType();
-  if (!x_type || !w_type || !i_type || !o_type ||
-      !IsFloatLike(op.Inputs()[0].ElementType()) ||
-      !IsFloatLike(op.Inputs()[1].ElementType()) ||
-      op.Inputs()[2].ElementType() != litert::ElementType::Int32 ||
-      !IsFloatLike(op.Outputs()[0].ElementType()) ||
-      x_type->Layout().Rank() < 2 || op.Inputs()[0].HasWeights()) {
-    return std::nullopt;
-  }
-  const auto x_dims = x_type->Layout().Dimensions();
-  const auto w_dims = w_type->Layout().Dimensions();
-  const auto i_dims = i_type->Layout().Dimensions();
-  const auto o_dims = o_type->Layout().Dimensions();
-  if (x_dims.back() != moe.model_dim || w_dims.empty() ||
-      w_dims.back() != moe.top_k || i_dims.empty() ||
-      i_dims.back() != moe.top_k || o_dims.size() != x_dims.size()) {
-    return std::nullopt;
-  }
-  int64_t rows = 1;
-  int64_t w_rows = 1;
-  int64_t i_rows = 1;
-  for (size_t d = 0; d + 1 < x_dims.size(); ++d) {
-    if (x_dims[d] <= 0 || o_dims[d] != x_dims[d]) return std::nullopt;
-    rows *= x_dims[d];
-  }
-  if (o_dims.back() != moe.model_dim) return std::nullopt;
-  for (size_t d = 0; d + 1 < w_dims.size(); ++d) w_rows *= w_dims[d];
-  for (size_t d = 0; d + 1 < i_dims.size(); ++d) i_rows *= i_dims[d];
-  if (rows < 1 || rows > std::numeric_limits<int32_t>::max() ||
-      w_rows != rows || i_rows != rows) {
-    return std::nullopt;
-  }
-  moe.rows = static_cast<int32_t>(rows);
-  // The experts: INT4 weights and their scales, all constants.
-  const size_t gate_values =
-      static_cast<size_t>(moe.hidden_dim) * moe.experts * moe.model_dim;
-  const size_t down_values =
-      static_cast<size_t>(moe.model_dim) * moe.experts * moe.hidden_dim;
-  for (int i : {3, 5, 7}) {
-    const Tensor weights = op.Inputs()[i];
-    const Tensor scales = op.Inputs()[i + 1];
-    const size_t values = i == 7 ? down_values : gate_values;
-    if (weights.ElementType() != litert::ElementType::Int4 ||
-        !weights.HasWeights() ||
-        weights.Weights().Bytes().size() != values / 2 ||
-        !scales.HasWeights()) {
-      return std::nullopt;
-    }
-    const auto scale_type = scales.ElementType();
-    const int32_t type_code =
-        scale_type == litert::ElementType::Float32
-            ? 0
-            : (scale_type == litert::ElementType::Float16 ? 1 : -1);
-    // A scale per block of the piece's input columns that the plugin's
-    // loader takes: 32 of them, or a multiple.
-    const uint64_t columns = i == 7 ? moe.hidden_dim : moe.model_dim;
-    if (type_code < 0 || (i > 3 && type_code != moe.scale_type) ||
-        MoeScaleRepeat(scales.Weights().Bytes().size(), type_code == 0 ? 4 : 2,
-                       values / columns, columns) == 0) {
-      return std::nullopt;
-    }
-    moe.scale_type = type_code;
-  }
-  const Tensor expert_scale = op.Inputs()[9];
-  if (expert_scale.ElementType() != litert::ElementType::Float32 ||
-      !expert_scale.HasWeights() ||
-      expert_scale.Weights().Bytes().size() !=
-          static_cast<size_t>(moe.experts) * sizeof(float)) {
+  if (moe.weight_encoding == kMoeWeightsInt8) {
+    if (reject_reason != nullptr) *reject_reason = "int8_lowering_pending";
     return std::nullopt;
   }
   const LiteRtNvidiaMoeShape shape = {moe.rows,       moe.top_k,
                                       moe.experts,    moe.model_dim,
                                       moe.hidden_dim, moe.gate};
   if (!LiteRtNvidiaMoeSupports(&shape)) {
+    if (reject_reason != nullptr) *reject_reason = "kernel_shape";
     return std::nullopt;
   }
+  if (reject_reason != nullptr) *reject_reason = nullptr;
   return moe;
 }
 
@@ -2794,8 +2687,9 @@ std::optional<SparseSdpaOp> ParseSparseSdpaTransposed(const Op& op) {
 // in the model file until the engine runs: the plugin needs the file the
 // weight store maps (LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH).
 const char* MoeRejectReason(const Op& op) {
-  if (!ParseMoeCustomOp(op).has_value()) {
-    return "unsupported_form";
+  const char* reason = nullptr;
+  if (!ParseMoeCustomOp(op, &reason).has_value()) {
+    return reason != nullptr ? reason : "unsupported_form";
   }
   const char* model_path = std::getenv("LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH");
   if (model_path == nullptr || model_path[0] == '\0') {
@@ -13453,6 +13347,9 @@ class TensorRtGraphBuilder {
 
   std::optional<MoeRouting> FindMoeRouting(const Op& op,
                                            const MoeCustomOp& moe) {
+    if (moe.HasExtensions()) {
+      return std::nullopt;
+    }
     if (!EnvEnabled("LITERT_NVIDIA_TENSORRT_FUSE_MOE_ROUTER",
                     /*default_value=*/true)) {
       return std::nullopt;
@@ -14058,7 +13955,7 @@ class TensorRtGraphBuilder {
     for (const auto& op : subgraph.Ops()) {
       if (op.Code() != kLiteRtOpCodeTflCustom) continue;
       const auto moe = ParseMoeCustomOp(op);
-      if (!moe.has_value()) continue;
+      if (!moe.has_value() || moe->weight_encoding == kMoeWeightsInt8) continue;
       MoeBlockPlan plan;
       plan.routing = FindMoeRouting(op, *moe);
       if (plan.routing.has_value() &&
@@ -16309,6 +16206,9 @@ class TensorRtGraphBuilder {
     source.model_path = weight_store_->source_path();
     source.model_size = weight_store_->source_size();
     source.scale_type = moe->scale_type;
+    source.weight_encoding = moe->weight_encoding;
+    source.hidden_rot_d = moe->hidden_rot_d;
+    source.hidden_rot_q1 = moe->hidden_rot_q1_index >= 0 ? 1 : 0;
     const int piece_inputs[6] = {3, 5, 7, 4, 6, 8};
     for (int i = 0; i < 6; ++i) {
       const auto bytes = op.Inputs()[piece_inputs[i]].Weights().Bytes();
@@ -16481,6 +16381,7 @@ class TensorRtGraphBuilder {
           /*logits_routed=*/true, logits_offset, logits_routing->renormalize,
           logits_routing->select_bf16_prob));
       inputs = {x, logits, expert_scale};
+      LITERT_RETURN_IF_ERROR(AddMoeHiddenRotationConstants(op, *moe, &inputs));
     } else {
       LITERT_ASSIGN_OR_RETURN(auto* x, GetTensor(op.Inputs()[0]));
       LITERT_ASSIGN_OR_RETURN(x, AddCastTensor(x, nvinfer1::DataType::kBF16));
@@ -16495,6 +16396,7 @@ class TensorRtGraphBuilder {
       plugin.reset(CreateMoePlugin(moe->experts, moe->top_k, moe->model_dim,
                                    moe->hidden_dim, moe->gate, source));
       inputs = {x, top_weights, top_indices, expert_scale};
+      LITERT_RETURN_IF_ERROR(AddMoeHiddenRotationConstants(op, *moe, &inputs));
     }
     if (!plugin) {
       return Error(kLiteRtStatusErrorCompilation,
@@ -16511,15 +16413,31 @@ class TensorRtGraphBuilder {
     layer->setName(KeepName(UniqueName(name)));
     layer->getOutput(0)->setName(KeepName(UniqueName(name)));
     owned_plugins_.push_back(std::move(plugin));
-    LITERT_LOG(LITERT_INFO,
-               "NVIDIA TensorRT-RTX CUDA mixture of experts: experts=%d "
-               "top_k=%d model_dim=%d hidden_dim=%d rows=%d weights at %llu%s",
-               moe->experts, moe->top_k, moe->model_dim, moe->hidden_dim,
-               moe->rows, static_cast<unsigned long long>(source.offsets[0]),
-               block.has_value()            ? " (the layer's whole block)"
-               : routing.has_value()        ? " (router fused)"
-               : logits_routing.has_value() ? " (logits routed)"
-                                            : "");
+    std::string sbr_suffix;
+    if (moe->weight_encoding == kMoeWeightsCenteredInt2) {
+      sbr_suffix += " cint2";
+    } else if (moe->weight_encoding == kMoeWeightsInt2) {
+      sbr_suffix += " int2";
+    } else if (moe->weight_encoding == kMoeWeightsInt8) {
+      sbr_suffix += " int8";
+    }
+    if (moe->HasHiddenRotation()) {
+      sbr_suffix += " hidden_rot=" + std::to_string(moe->hidden_rot_d) + "x" +
+                    std::to_string(moe->hidden_rot_m);
+    }
+    LITERT_LOG(
+        LITERT_INFO,
+        "NVIDIA TensorRT-RTX CUDA mixture of experts: experts=%d "
+        "top_k=%d model_dim=%d hidden_dim=%d rows=%d weights at %llu%s%s",
+        moe->experts, moe->top_k, moe->model_dim, moe->hidden_dim, moe->rows,
+        static_cast<unsigned long long>(source.offsets[0]),
+        block.has_value()            ? " (the layer's whole block)"
+        : routing.has_value()        ? " (router fused)"
+        : logits_routing.has_value() ? " (logits routed)"
+                                     : "",
+        sbr_suffix.c_str());
+    RecordMoeSbrLowered(*moe, block.has_value(), routing.has_value(),
+                        logits_routing.has_value());
     if (block.has_value()) {
       // The ops the block replaced never lower; its output is the next
       // residual stream, in that tensor's shape (the plugin's output has the
