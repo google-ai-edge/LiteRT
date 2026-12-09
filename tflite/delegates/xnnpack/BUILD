@@ -3025,3 +3025,24 @@ cc_test(
         "@flatbuffers",
     ],
 )
+
+cc_test(
+    name = "static_unpack_fallback_test",
+    srcs = ["static_unpack_fallback_test.cc"],
+    deps = [
+        # Don't use xnnpack_delegate_test_mode because these tests exercise
+        # partial delegation and CPU fallback for non-delegated consumers.
+        ":xnnpack_delegate",
+        "@com_google_googletest//:gtest_main",
+        "@FP16",
+        "@flatbuffers//:runtime_cc",
+        "//tflite:builtin_ops",
+        "//tflite:framework",
+        "//tflite:version",
+        "//tflite/c:c_api_types",
+        "//tflite/c:common",
+        "//tflite/core:framework",
+        "//tflite/core/kernels:builtin_ops",
+        "//tflite/schema:schema_fbs",
+    ],
+)
