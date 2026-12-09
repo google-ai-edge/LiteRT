@@ -59,7 +59,9 @@ ABSL_DECLARE_FLAG(std::string, google_tensor_extra_options_path);
 ABSL_DECLARE_FLAG(std::string, google_tensor_extra_options);
 
 // copybara:uncomment_begin(google-only)
+// #ifndef BUILD_FOR_3P
 // ABSL_DECLARE_FLAG(bool, google_tensor_experimental_enable_input_validator);
+// #endif  // !BUILD_FOR_3P
 // copybara:uncomment_end
 namespace litert::google_tensor {
 bool AbslParseFlag(::absl::string_view text,

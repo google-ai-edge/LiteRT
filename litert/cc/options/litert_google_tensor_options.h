@@ -276,6 +276,7 @@ class GoogleTensorOptions : public ConcreteOptionsBase {
   }
 
   // copybara:uncomment_begin(google-only)
+// #ifndef BUILD_FOR_3P
   // // TODO(b/551885395): Remove this flag and enable by default after
   // // verification.
   // void SetExperimentalEnableInputValidator(
@@ -293,6 +294,7 @@ class GoogleTensorOptions : public ConcreteOptionsBase {
         // &experimental_enable_input_validator);
     // return experimental_enable_input_validator;
   // }
+// #endif  // !BUILD_FOR_3P
   // copybara:uncomment_end
  private:
   explicit GoogleTensorOptions(LrtGoogleTensorOptions options)
