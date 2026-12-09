@@ -31,6 +31,7 @@
 #include "litert/ats/register_depthwise_conv_2d.h"
 #include "litert/ats/register_dequantize.h"
 #include "litert/ats/register_fully_connected.h"
+#include "litert/ats/register_indexing.h"
 #include "litert/ats/register_logical_bitwise.h"
 #include "litert/ats/register_mean.h"
 #include "litert/ats/register_one_hot.h"
@@ -70,6 +71,7 @@ void RegisterSingleOpsImpl(const AtsConf& options, size_t& test_id,
   RegisterSoftmax(options, test_id, /*iters=*/10, cap);
   RegisterSelectV2(options, test_id, /*iters=*/10, cap);
   RegisterSlice(options, test_id, /*iters=*/10, cap);
+  RegisterIndexing(options, test_id, /*iters=*/10, cap);
   RegisterLogicalBitwise(options, test_id, /*iters=*/10, cap);
   RegisterPooling(options, test_id, /*iters=*/10, cap);
   RegisterOneHot(options, test_id, /*iters=*/10, cap);

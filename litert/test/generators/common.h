@@ -288,6 +288,10 @@ using FbOpTypes =
             FbOpTraits<tflite::ArgMinOptionsT,
                        tflite::BuiltinOperator_ARG_MIN,
                        tflite::BuiltinOptions_ArgMinOptions>,
+        std::bool_constant<OpCode == kLiteRtOpCodeTflStridedSlice>,
+            FbOpTraits<tflite::StridedSliceOptionsT,
+                       tflite::BuiltinOperator_STRIDED_SLICE,
+                       tflite::BuiltinOptions_StridedSliceOptions>,
         std::bool_constant<OpCode == kLiteRtOpCodeTflBroadcastTo>,
             FbOpTraitsNoOptions<tflite::BuiltinOperator_BROADCAST_TO>
     >;

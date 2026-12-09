@@ -134,6 +134,8 @@ XNNPACK_DONT_REGISTER = [
     "tfl\\.broadcast_to",  # XNNPACK does not support BroadcastTo
     "tfl\\.cast.*_i1",  # XNNPACK Cast does not support bool (i1)
     "tfl\\.expand_dims",  # XNNPACK does not support ExpandDims
+    # TODO(b/595243346): Re-enable once XNNPACK supports Gather and GatherNd.
+    "tfl\\.gather([{]|_nd)",
     "tfl\\.leaky_relu.*_i16",  # XNNPACK LeakyRelu supports FP32 and INT8, not INT16
     "tfl\\.logical_",  # XNNPACK does not support LogicalAnd / LogicalOr / LogicalNot
     "tfl\\.quantize.*_i16",  # XNNPACK Quantize does not support INT16
@@ -141,6 +143,10 @@ XNNPACK_DONT_REGISTER = [
     "tfl\\.reverse_v2",  # XNNPACK does not support ReverseV2
     "tfl\\.right_shift",  # XNNPACK does not support RightShift
     "tfl\\.squeeze",  # XNNPACK does not support Squeeze
+    # TODO(b/595243346): Re-enable once XNNPACK StridedSlice supports non-unit strides, shrink_axis_mask != 0, and INT16.
+    "StridedSliceNonUnit",
+    "StridedSliceShrink",
+    "StridedSliceUnitStride.*_i16",
     "tfl\\.tile",  # XNNPACK does not support Tile
 ]
 
@@ -224,6 +230,8 @@ YNNPACK_DONT_REGISTER = [
     "tfl\\.reverse_v2",  # YNNPACK does not support ReverseV2
     "tfl\\.right_shift",  # YNNPACK does not support RightShift
     "tfl\\.squeeze",  # YNNPACK does not support Squeeze
+    # TODO(b/595243681): Re-enable once YNNPACK StridedSlice supports INT16 and shrink_axis_mask=1.
+    "tfl\\.strided_slice.*(_i16|shrink_axis_mask=1)",
 ]
 
 BUILTIN_MODELS_DONT_REGISTER = [
@@ -373,6 +381,12 @@ WEBGPU_BASE_DONT_REGISTER = [
     "tfl[.]reverse_v2.*f32",  # ML Drift GPU executes f32 ReverseV2 in FP16 precision, failing kExact byte comparison
     # TODO(b/593793471): Re-enable once ML Drift GPU fixes 2D/3D quantized ReverseV2 (i8/i16) mismatches (see also b/590004220).
     "tfl[.]reverse_v2.*[(][23]d_(i8|i16)<",
+    # TODO(b/595243667): Re-enable once ML Drift GPU supports 2D-index Gather, GatherNd, shrink_axis_mask=1 StridedSlice, and FP32 Gather/StridedSlice under kExact.
+    "tfl[.]gather[{].*,2d_i32_cst",
+    "tfl[.]gather[{].*f32",
+    "tfl[.]gather_nd",
+    "tfl[.]strided_slice.*shrink_axis_mask=1",
+    "tfl[.]strided_slice.*f32",
     "5d",
     "6d",
     "7d",
@@ -383,7 +397,7 @@ WEBGPU_BASE_DONT_REGISTER = [
     "Swiglu.*3d_f(16|32)<(?!1x)",  # WebGPU accelerator does not support SwiGLU with batch > 1
     "QkvNormRope.*4d_f(16|32)<(?!1x)",  # WebGPU accelerator does not support QkvNormRope with batch > 1
     "SelectV2",
-    "Slice",
+    "tfl[.]slice[{]",
     "RuntimeBmm.*(i4|i8)",  # WebGPU odml.runtime_bmm quantized external_weights expects RHS pre-swizzled by odml.cache_update
     "MoeExperts",  # ML Drift WebGPU delegate expects tfl.custom "moe" with 4D OHWI weights rather than shlo.composite "odml.moe_experts"
     "scaled_dot_product_attention",
@@ -552,6 +566,10 @@ QUALCOMM_RUN_DONT_REGISTER = [
     "SelectV2.*f32",  # Qualcomm QNN executes f32 SelectV2 in FP16 precision, failing kExact byte comparison
     "Slice.*f32",  # Qualcomm QNN executes f32 Slice in FP16 precision, failing kExact byte comparison
     "Dequantize.*i4",  # Qualcomm QNN MemHandle registration does not support int4 graph I/O buffers
+    # TODO(b/593863122): Re-enable once Qualcomm QNN fixes 3D INT8 Gather with 2D constant indices (axis=2) mismatches.
+    "tfl[.]gather[{]axis=2,batch_dims=0[}][(]3d_i8,2d_i32_cst[)]",
+    # TODO(b/595243314): Re-enable once Qualcomm QNN FP32 Gather/GatherNd meets kExact under FP16 execution.
+    "tfl[.]gather.*f32",
     "tfl[.]expand_dims.*f32",  # Qualcomm QNN executes f32 ExpandDims in FP16 precision, failing kExact byte comparison
     "tfl[.]squeeze.*f32",  # Qualcomm QNN executes f32 Squeeze in FP16 precision, failing kExact byte comparison
     "tfl[.]tile.*f32",  # Qualcomm QNN executes f32 Tile in FP16 precision, failing kExact byte comparison
@@ -702,6 +720,8 @@ litert_define_ats(
 #     "OneHot",  # Google Tensor compiler does not support OneHot
 #     "tfl[.]prelu",  # Google Tensor compiler requires PRelu alpha to be statically allocated
 #     "tfl[.]reduce_prod",  # Google Tensor compiler does not support ReduceProd
+#     # TODO(b/595243172): Re-enable once Google Tensor compiler accepts ATS StridedSlice configurations.
+#     "tfl[.]strided_slice",
 #     "Conv2d.*f16",  # Google Tensor compiler does not support FP16 Conv2d/DepthwiseConv2d
 #     "FullyConnected.*(f16|i4|u8|SHUFFLED)",  # Google Tensor compiler does not support FP16, INT4, UINT8, or SHUFFLED FullyConnected
 #     "FullyConnected.*,2d_f32<[^>]+>(?!_cst)",  # Google Tensor compiler does not support dynamic weights for FP32 FullyConnected
@@ -733,6 +753,8 @@ litert_define_ats(
 #     "tfl[.]tile.*f32",  # Google Tensor NPU executes f32 Tile in BF16 precision, failing kExact byte comparison
 #     "tfl[.]reverse_v2.*f32",  # Google Tensor NPU executes f32 ReverseV2 in BF16 precision, failing kExact byte comparison
 #     "tfl[.]broadcast_to.*f32",  # Google Tensor NPU executes f32 BroadcastTo in BF16 precision, failing kExact byte comparison
+#     # TODO(b/595243172): Re-enable once Google Tensor NPU FP32 Gather/GatherNd meets kExact under BF16 execution.
+#     "tfl[.]gather(_nd)?[{].*f32",
 #     "average_pool_2d.*padding=SAME",  # Google Tensor NPU SAME-padded AveragePool2d border divisor / BF16 rounding divergence
 # ]
 #
@@ -742,6 +764,8 @@ litert_define_ats(
 #     "tfl[.]reduce_(all|any).*4d_i1",
 #     # TODO(b/593802516): Re-enable once preinstalled Pixel 11 compiler offloads quantized (i8/i16) ArgMin.
 #     "tfl[.]arg_min.*_(i8|i16)<",
+#     # TODO(b/593862701): Re-enable once preinstalled Pixel 11 compiler succeeds at runtime on Gather (axis=0) with 2D constant indices.
+#     "tfl[.]gather[{]axis=0,batch_dims=0[}][(](1d_i32|3d_i8),2d_i32_cst[)]",
 #     "tfl[.]mean.*4d_f(16|32)",  # Preinstalled on-device compiler 4D Mean reduction precision divergence
 #     "BatchMatmul.*[23]d_f16,4d_f16",  # Preinstalled on-device compiler rank-asymmetric 4D FP16 BatchMatmul divergence
 #     "FullyConnected.*[23]d_i8",  # Preinstalled on-device compiler does not offload 2D/3D INT8 FullyConnected
@@ -921,6 +945,9 @@ MEDIATEK_DONT_REGISTER = [
     "tfl[.]add_n",  # MediaTek NeuroPilot does not support AddN
     "tfl[.]leaky_relu.*_(i8|i16)<",  # MediaTek NeuroPilot LeakyRelu only compiles FP32, not quantized i8/i16
     "tfl[.]cast",  # MediaTek NeuroPilot Cast rejects integer and bool ATS cast pairs
+    # TODO(b/595243959): Re-enable once MediaTek NeuroPilot supports Gather, GatherNd, and ATS StridedSlice configurations.
+    "tfl[.]gather(_nd)?[{]",
+    "tfl[.]strided_slice",
     "tfl[.]expand_dims",  # MediaTek NeuroPilot does not support ExpandDims
     "tfl[.]squeeze",  # MediaTek NeuroPilot does not support Squeeze
     "tfl[.]reverse_v2",  # MediaTek NeuroPilot does not support ReverseV2
@@ -1170,6 +1197,14 @@ litert_define_ats(
         "tfl[.]reverse_v2.*[(][23]d_i8<",
         # TODO(b/593837003): Re-enable 1D/4D i16 (and cover 2D/3D i16 under b/593793471) once ML Drift OpenCL no longer hangs on INT16 ReverseV2 on Qualcomm S22/S24 (Adreno 730/750).
         "tfl[.]reverse_v2.*_i16<",
+        # TODO(b/595243667): Re-enable once ML Drift GPU supports 2D-index Gather, GatherNd, shrink_axis_mask=1 StridedSlice, and FP32 Gather/StridedSlice under kExact.
+        "tfl[.]gather[{].*,2d_i32_cst",
+        "tfl[.]gather[{].*f32",
+        "tfl[.]gather_nd",
+        "tfl[.]strided_slice.*shrink_axis_mask=1",
+        "tfl[.]strided_slice.*f32",
+        # TODO(b/595255999): Re-enable once ML Drift OpenCL no longer hangs on INT16 StridedSlice on Qualcomm S24 (Adreno 750) (see also b/593837003, b/593863207).
+        "tfl[.]strided_slice.*_i16",
         "5d",  # OpenCL delegate only supports up to 4D tensor layouts
         "6d",  # OpenCL delegate only supports up to 4D tensor layouts
         "7d",  # OpenCL delegate only supports up to 4D tensor layouts
@@ -1188,7 +1223,7 @@ litert_define_ats(
         "Swiglu.*3d_f(16|32)<(?!1x)",  # GPU accelerator does not support SwiGLU with batch > 1
         "QkvNormRope.*4d_f(16|32)<(?!1x)",  # GPU accelerator does not support QkvNormRope with batch > 1
         "SelectV2",  # OpenCL SelectV2 rejects multidimensional if/else broadcasting and uses kExact on FP16-rounded f32
-        "Slice",  # OpenCL Slice uses kExact byte comparison on FP16-rounded f32 buffers
+        "tfl[.]slice[{]",  # OpenCL Slice uses kExact byte comparison on FP16-rounded f32 buffers
         "RuntimeBmm.*(i4|i8)",  # GPU odml.runtime_bmm quantized external_weights expects RHS pre-swizzled by odml.cache_update
         "MoeExperts",  # ML Drift GPU delegate expects tfl.custom "moe" with 4D OHWI weights rather than shlo.composite "odml.moe_experts"
         "Dequantize.*(i8|u8|i4)",  # ML Drift OpenCL does not support per-channel Dequantize, lacks INT4 Buffer2TensorConverter, and does not apply affine dequantization on quantized graph inputs
@@ -1231,6 +1266,8 @@ INTEL_OPENVINO_DONT_REGISTER = [
     "tfl[.]reverse_v2.*[(][234]d_(i8|i16)<",
     # TODO(b/593779384): Re-enable once OpenVINO NPU4000 (LNL) vpux-compiler handles SplitOverBatch on 4D FP32 ReverseV2.
     "tfl[.]reverse_v2.*[(]4d_f32<",
+    # TODO(b/593862995): Re-enable once OpenVINO NPU vpux-compiler compiles 3D INT32 Gather (axis=1) without 0x78000004.
+    "tfl[.]gather[{]axis=1,batch_dims=0[}][(]3d_i32,1d_i32_cst[)]",
     "tfl[.]right_shift",  # OpenVINO plugin does not support RightShift
     "tfl[.]squeeze",  # OpenVINO plugin does not support Squeeze
     "hf_all_minilm_l6_v2",
@@ -1248,6 +1285,8 @@ INTEL_OPENVINO_RUN_DONT_REGISTER = [
     "tfl[.]tile.*f32",  # Intel NPU executes f32 Tile in FP16 precision, failing kExact byte comparison
     "tfl[.]reverse_v2.*f32",  # Intel NPU executes f32 ReverseV2 in FP16 precision, failing kExact byte comparison
     "tfl[.]broadcast_to.*f32",  # Intel NPU executes f32 BroadcastTo in FP16 precision, failing kExact byte comparison
+    # TODO(b/595243606): Re-enable once Intel OpenVINO NPU FP32 Gather/GatherNd meets kExact under FP16 execution.
+    "tfl[.]gather(_nd)?[{].*f32",
     "FullyConnected.*(i4|i8)",  # Intel NPU quantized INT4/INT8 FullyConnected exhibits dequantization rounding divergence
     "Pooling.*padding=SAME",  # Intel NPU SAME-padded pooling exhibits boundary padding rounding divergence
     # TODO(b/593534503): Re-enable once Intel OpenVINO NPU JIT/runtime handles quantized LeakyRelu (i8/i16) and Prelu accurately.
@@ -1386,8 +1425,12 @@ litert_define_ats(
 #     "tfl[.]arg_min",  # Apple CoreAI compiler does not support ARG_MIN
 #     "tfl[.](ceil|elu|floor|neg|relu6|relu_n1_to_1|round|square|zeros_like)[{]",  # Unsupported unary ops in Apple CoreAI compiler
 #     "tfl[.]expand_dims",  # Apple CoreAI compiler does not support EXPAND_DIMS
+#     # TODO(b/595242710): Re-enable once Apple CoreAI compiler supports GATHER and STRIDED_SLICE.
+#     "tfl[.]gather[{]",
 #     "tfl[.]prelu",  # Apple CoreAI compiler does not support PRELU
 #     "tfl[.]squeeze",  # Apple CoreAI compiler does not support SQUEEZE
+#     # TODO(b/595242710): Re-enable once Apple CoreAI compiler supports STRIDED_SLICE.
+#     "tfl[.]strided_slice",
 # ]
 #
 # APPLE_COREAI_RUN_DONT_REGISTER = [
@@ -1612,6 +1655,12 @@ litert_define_ats(
         "tfl[.]reverse_v2.*f32",  # ML Drift GPU executes f32 ReverseV2 in FP16 precision, failing kExact byte comparison
         # TODO(b/593793471): Re-enable once ML Drift GPU fixes 2D/3D quantized ReverseV2 (i8/i16) mismatches (see also b/590004220).
         "tfl[.]reverse_v2.*[(][23]d_(i8|i16)<",
+        # TODO(b/595243667): Re-enable once ML Drift GPU supports 2D-index Gather, GatherNd, shrink_axis_mask=1 StridedSlice, and FP32 Gather/StridedSlice under kExact.
+        "tfl[.]gather[{].*,2d_i32_cst",
+        "tfl[.]gather[{].*f32",
+        "tfl[.]gather_nd",
+        "tfl[.]strided_slice.*shrink_axis_mask=1",
+        "tfl[.]strided_slice.*f32",
         "5d",
         "6d",
         "7d",
@@ -1622,7 +1671,7 @@ litert_define_ats(
         "Swiglu.*3d_f(16|32)<(?!1x)",  # Metal accelerator does not support SwiGLU with batch > 1
         "QkvNormRope.*4d_f(16|32)<(?!1x)",  # Metal accelerator does not support QkvNormRope with batch > 1
         "SelectV2",
-        "Slice",
+        "tfl[.]slice[{]",
         "RuntimeBmm.*(i4|i8)",  # Metal odml.runtime_bmm quantized external_weights expects RHS pre-swizzled by odml.cache_update
         "MoeExperts",  # ML Drift Metal delegate expects tfl.custom "moe" with 4D OHWI weights rather than shlo.composite "odml.moe_experts"
         "scaled_dot_product_attention",
@@ -1947,6 +1996,7 @@ cc_library(
         ":register_depthwise_conv_2d",
         ":register_dequantize",
         ":register_fully_connected",
+        ":register_indexing",
         ":register_logical_bitwise",
         ":register_mean",
         ":register_one_hot",
@@ -2322,6 +2372,23 @@ cc_library(
         "//litert/cc/internal:litert_detail",
         "//litert/test/generators:arg_min_max",
         "//litert/test/generators:common",
+    ],
+)
+
+cc_library(
+    name = "register_indexing",
+    testonly = True,
+    srcs = ["register_indexing.cc"],
+    hdrs = ["register_indexing.h"],
+    copts = commandline_flag_copts(),
+    deps = [
+        ":compile_fixture",
+        ":configure",
+        ":inference_fixture",
+        ":register",
+        "//litert/cc/internal:litert_detail",
+        "//litert/test/generators:common",
+        "//litert/test/generators:indexing",
     ],
 )
 

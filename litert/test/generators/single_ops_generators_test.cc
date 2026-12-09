@@ -19,6 +19,7 @@
 #include <random>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -38,6 +39,7 @@
 #include "litert/test/generators/arithmetic_ops.h"
 #include "litert/test/generators/common.h"
 #include "litert/test/generators/graph_helpers.h"
+#include "litert/test/generators/indexing.h"
 #include "litert/test/generators/logical_bitwise.h"
 #include "litert/test/generators/quantize_cast.h"
 #include "litert/test/generators/reduction.h"
@@ -663,6 +665,74 @@ TEST(SingleOpsGeneratorsTest, BroadcastToReferenceRepeatsInputAcrossRows) {
   EXPECT_THAT(output.AsView<int32_t>().data, ElementsAre(7, 9, 7, 9));
 }
 
+TEST(SingleOpsGeneratorsTest, StridedSliceExportsSingleStridedSliceOp) {
+  using Gen = StridedSlice<SizeC<2>, int32_t, SizeC<0>>;
+  typename Gen::Params params;
+  params.input_shape = {2, 3};
+  params.begin = {0, 1};
+  params.end = {2, 3};
+  params.strides = {1, 1};
+
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+
+  const LiteRtSubgraphT& sg = gen->Graph().Subgraph(0);
+  ASSERT_EQ(sg.Ops().size(), 1);
+  EXPECT_EQ(sg.Op(0).OpCode(), kLiteRtOpCodeTflStridedSlice);
+}
+
+TEST(SingleOpsGeneratorsTest, StridedSliceReferenceExtractsSubmatrix) {
+  using Gen = StridedSlice<SizeC<2>, int32_t, SizeC<0>>;
+  typename Gen::Params params;
+  params.input_shape = {2, 3};
+  params.begin = {0, 1};
+  params.end = {2, 3};
+  params.strides = {1, 1};
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+  VarBuffers inputs;
+  inputs.push_back(MakeBuffer<int32_t>({2, 3}, {0, 1, 2, 3, 4, 5}));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                              RunSingleOutputReference(*gen, inputs));
+
+  EXPECT_THAT(output.AsView<int32_t>().data, ElementsAre(1, 2, 4, 5));
+}
+
+TEST(SingleOpsGeneratorsTest, StridedSliceReverseStrideComputesExactOutput) {
+  using Gen = StridedSlice<SizeC<1>, int32_t, SizeC<0>>;
+  typename Gen::Params params;
+  params.input_shape = {4};
+  params.begin = {3};
+  params.end = {0};
+  params.strides = {-1};
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+  VarBuffers inputs;
+  inputs.push_back(MakeBuffer<int32_t>({4}, {10, 20, 30, 40}));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                              RunSingleOutputReference(*gen, inputs));
+
+  const LiteRtSubgraphT& sg = gen->Graph().Subgraph(0);
+  ASSERT_EQ(sg.Outputs().size(), 1);
+  ASSERT_EQ(sg.Outputs()[0]->Type().first, kLiteRtRankedTensorType);
+  const LiteRtLayout& out_layout =
+      sg.Outputs()[0]->Type().second.ranked_tensor_type.layout;
+  EXPECT_THAT(absl::MakeConstSpan(out_layout.dimensions, out_layout.rank),
+              ElementsAre(3));
+  EXPECT_THAT(output.AsView<int32_t>().data, ElementsAre(40, 30, 20));
+}
+
+TEST(SingleOpsGeneratorsTest,
+     StridedSliceUnitStrideRejectsNonUnitStrideParams) {
+  using Gen = StridedSlice<SizeC<1>, float, SizeC<0>, std::true_type>;
+  typename Gen::Params params;
+  params.input_shape = {4};
+  params.begin = {0};
+  params.end = {4};
+  params.strides = {2};
+
+  EXPECT_THAT(Gen::Create(params), IsError(kLiteRtStatusErrorInvalidArgument));
+}
+
 TEST(SingleOpsGeneratorsTest, LogicalBinaryDerivesOmittedOutputShape) {
   using Gen =
       LogicalBinary<SizeC<2>, SizeC<1>, OpCodeC<kLiteRtOpCodeTflLogicalAnd>>;
@@ -1269,6 +1339,93 @@ TEST(SingleOpsGeneratorsTest, RandomizedCreateMakeInputsReferenceRoundTrips) {
               IsOk());
 }
 
+TEST(SingleOpsGeneratorsTest, GatherExportsAndReferencesAxisOneIndices) {
+  using Gen = Gather<SizeC<2>, SizeC<1>, int32_t>;
+  typename Gen::Params params;
+  params.params_shape = {2, 3};
+  params.indices_shape = {2};
+  params.indices_data = {2, 0};
+  params.axis = 1;
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+  VarBuffers inputs;
+  inputs.push_back(MakeBuffer<int32_t>({2, 3}, {10, 20, 30, 40, 50, 60}));
+
+  const LiteRtSubgraphT& sg = gen->Graph().Subgraph(0);
+  ASSERT_EQ(sg.Ops().size(), 1);
+  EXPECT_EQ(sg.Op(0).OpCode(), kLiteRtOpCodeTflGather);
+  LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                              RunSingleOutputReference(*gen, inputs));
+
+  EXPECT_THAT(output.AsView<int32_t>().data, ElementsAre(30, 10, 60, 40));
+}
+
+TEST(SingleOpsGeneratorsTest, GatherRejectsOutOfBoundsIndex) {
+  using Gen = Gather<SizeC<2>, SizeC<1>, int32_t>;
+  typename Gen::Params high_oob;
+  high_oob.params_shape = {2, 3};
+  high_oob.indices_shape = {2};
+  high_oob.indices_data = {3, 0};
+  high_oob.axis = 1;
+  EXPECT_THAT(Gen::Create(high_oob),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+
+  typename Gen::Params neg_oob = high_oob;
+  neg_oob.indices_data = {-1, 0};
+  EXPECT_THAT(Gen::Create(neg_oob), IsError(kLiteRtStatusErrorInvalidArgument));
+}
+
+TEST(SingleOpsGeneratorsTest, GatherNdExportsAndReferencesCoordinateTuples) {
+  using Gen = GatherNd<SizeC<2>, SizeC<2>, SizeC<2>, int32_t>;
+  typename Gen::Params params;
+  params.params_shape = {2, 3};
+  params.indices_shape = {2, 2};
+  params.indices_data = {1, 2, 0, 1};
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+  VarBuffers inputs;
+  inputs.push_back(MakeBuffer<int32_t>({2, 3}, {10, 20, 30, 40, 50, 60}));
+
+  const LiteRtSubgraphT& sg = gen->Graph().Subgraph(0);
+  ASSERT_EQ(sg.Ops().size(), 1);
+  EXPECT_EQ(sg.Op(0).OpCode(), kLiteRtOpCodeTflGatherNd);
+  LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                              RunSingleOutputReference(*gen, inputs));
+
+  EXPECT_THAT(output.AsView<int32_t>().data, ElementsAre(60, 20));
+}
+
+TEST(SingleOpsGeneratorsTest, GatherNdRejectsOutOfBoundsCoordinate) {
+  using Gen = GatherNd<SizeC<2>, SizeC<2>, SizeC<2>, int32_t>;
+  typename Gen::Params bad;
+  bad.params_shape = {2, 3};
+  bad.indices_shape = {2, 2};
+  bad.indices_data = {2, 0, 0, 1};
+
+  EXPECT_THAT(Gen::Create(bad), IsError(kLiteRtStatusErrorInvalidArgument));
+}
+
+TEST(SingleOpsGeneratorsTest, StridedSliceShrinkDropsShrunkAxis) {
+  using Gen = StridedSlice<SizeC<2>, int32_t, SizeC<1>>;
+  typename Gen::Params params;
+  params.input_shape = {2, 3};
+  params.begin = {1, 0};
+  params.end = {2, 3};
+  params.strides = {1, 1};
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+  VarBuffers inputs;
+  inputs.push_back(MakeBuffer<int32_t>({2, 3}, {10, 20, 30, 40, 50, 60}));
+
+  const LiteRtSubgraphT& sg = gen->Graph().Subgraph(0);
+  ASSERT_EQ(sg.Ops().size(), 1);
+  EXPECT_EQ(sg.Op(0).OpCode(), kLiteRtOpCodeTflStridedSlice);
+  const LiteRtLayout& out_layout =
+      sg.Outputs()[0]->Type().second.ranked_tensor_type.layout;
+  EXPECT_THAT(absl::MakeConstSpan(out_layout.dimensions, out_layout.rank),
+              ElementsAre(3));
+  LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                              RunSingleOutputReference(*gen, inputs));
+  EXPECT_THAT(output.AsView<int32_t>().data, ElementsAre(40, 50, 60));
+}
+
 TEST(SingleOpsGeneratorsTest, ExpandDimsExportsCopiesDataAndValidatesBounds) {
   using Gen = ExpandDims<SizeC<2>, int32_t>;
   typename Gen::Params params;
@@ -1396,6 +1553,21 @@ TEST(SingleOpsGeneratorsTest, RandomizedRoundTripsCoverShapeManip) {
   EXPECT_THAT((RunRandomizedRoundTrip<ReverseV2<SizeC<2>, float>>(44)), IsOk());
   EXPECT_THAT(
       (RunRandomizedRoundTrip<BroadcastTo<SizeC<1>, SizeC<3>, int8_t>>(45)),
+      IsOk());
+}
+
+TEST(SingleOpsGeneratorsTest, RandomizedRoundTripsCoverIndexing) {
+  EXPECT_THAT((RunRandomizedRoundTrip<Gather<SizeC<2>, SizeC<1>, float>>(31)),
+              IsOk());
+  EXPECT_THAT(
+      (RunRandomizedRoundTrip<GatherNd<SizeC<3>, SizeC<2>, SizeC<2>, float>>(
+          32)),
+      IsOk());
+  EXPECT_THAT(
+      (RunRandomizedRoundTrip<StridedSlice<SizeC<2>, float, SizeC<0>>>(33)),
+      IsOk());
+  EXPECT_THAT(
+      (RunRandomizedRoundTrip<StridedSlice<SizeC<2>, float, SizeC<1>>>(34)),
       IsOk());
 }
 }  // namespace
