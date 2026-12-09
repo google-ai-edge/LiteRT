@@ -28,7 +28,9 @@
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_environment_options.h"
+#include "litert/c/litert_layout.h"
 #include "litert/c/litert_model_types.h"
+#include "litert/cc/litert_expected.h"
 #include "litert/compiler/plugin/litert_compiler_options.h"
 #include "litert/core/model/model.h"
 #include "litert/core/model/model_load.h"
@@ -111,6 +113,22 @@ std::vector<int32_t> DimsWith(const LiteRtTensorT& tensor, int64_t magic_number,
     }
   }
   return dims;
+}
+
+std::vector<int32_t> Dims(const LiteRtTensorT& tensor) {
+  const auto& layout = tensor.Type().second.ranked_tensor_type.layout;
+  return std::vector<int32_t>(layout.dimensions,
+                              layout.dimensions + layout.rank);
+}
+
+// A fake SpecializedShapeFn: every input gets the shape {7, 1} and every output
+// {7, 2}. No tensor of the test models has these shapes, so a test can tell
+// that AppendSignaturesWithSpecializedShapes() took the shapes from this
+// callback, and asked for inputs and outputs separately.
+Expected<std::vector<int32_t>> FakeShapeOf(absl::string_view signature_key,
+                                           absl::string_view name,
+                                           bool is_input) {
+  return std::vector<int32_t>{7, is_input ? 1 : 2};
 }
 
 class ShapeSpecializationUtilsTest : public ::testing::Test {
@@ -300,6 +318,156 @@ TEST_F(ShapeSpecializationUtilsTest, RejectsInconsistentTargets) {
   EXPECT_THAT(
       BuildSubgraphsWithSpecializedShapes(*model_, configs_.get(), entries),
       IsError(kLiteRtStatusErrorInvalidArgument));
+}
+
+TEST_F(ShapeSpecializationUtilsTest, AppendsSignaturesToModel) {
+  std::vector<Entry> entries = PrefillEntries("prefill_128", 128);
+  const std::vector<Entry> more = PrefillEntries("prefill_1280", 1280);
+  entries.insert(entries.end(), more.begin(), more.end());
+  auto result =
+      BuildSubgraphsWithSpecializedShapes(*model_, configs_.get(), entries);
+  ASSERT_TRUE(result);
+
+  const size_t num_signatures = model_->Signatures().size();
+  const std::vector<int32_t> source_input_dims =
+      Dims(*FindSignature(*model_, "prefill").GetInputTensor(0));
+  LITERT_ASSERT_OK(
+      AppendSignaturesWithSpecializedShapes(*model_, *result, FakeShapeOf));
+  ASSERT_EQ(model_->Signatures().size(), num_signatures + 2);
+  const auto& prefill = FindSignature(*model_, "prefill");
+  const char* const new_keys[] = {"prefill_128", "prefill_1280"};
+  for (int i = 0; i < 2; ++i) {
+    const auto& added = *model_->Signatures()[num_signatures + i];
+    EXPECT_EQ(added.Key(), new_keys[i]);
+    EXPECT_EQ(added.InputNames(), prefill.InputNames());
+    EXPECT_EQ(added.OutputNames(), prefill.OutputNames());
+
+    // It has a subgraph of its own, which only holds its inputs and outputs.
+    EXPECT_NE(&added.GetSubgraph(), &prefill.GetSubgraph());
+    EXPECT_THAT(added.GetSubgraph().Ops(), IsEmpty());
+    EXPECT_EQ(added.GetSubgraph().Inputs().size(), prefill.InputNames().size());
+    EXPECT_EQ(added.GetSubgraph().Outputs().size(),
+              prefill.OutputNames().size());
+
+    // Its tensors are those of the source with the shapes of `shape_of`.
+    for (size_t j = 0; j < prefill.InputNames().size(); ++j) {
+      const LiteRtTensorT& tensor = *added.GetInputTensor(j);
+      const LiteRtTensorT& source = *prefill.GetInputTensor(j);
+      EXPECT_NE(&tensor, &source);
+      EXPECT_EQ(tensor.Name(), source.Name());
+      EXPECT_EQ(tensor.Type().second.ranked_tensor_type.element_type,
+                source.Type().second.ranked_tensor_type.element_type);
+      EXPECT_THAT(Dims(tensor), ElementsAre(7, 1));
+    }
+    for (size_t j = 0; j < prefill.OutputNames().size(); ++j) {
+      const LiteRtTensorT& tensor = *added.GetOutputTensor(j);
+      const LiteRtTensorT& source = *prefill.GetOutputTensor(j);
+      EXPECT_NE(&tensor, &source);
+      EXPECT_EQ(tensor.Name(), source.Name());
+      EXPECT_THAT(Dims(tensor), ElementsAre(7, 2));
+    }
+  }
+  // The source keeps its shapes.
+  EXPECT_EQ(Dims(*prefill.GetInputTensor(0)), source_input_dims);
+
+  // The new keys are now taken.
+  EXPECT_THAT(
+      BuildSubgraphsWithSpecializedShapes(*model_, configs_.get(), entries),
+      IsError(kLiteRtStatusErrorInvalidArgument));
+}
+
+// A failure leaves the model as it was, also when it comes after signatures
+// that could be added.
+TEST_F(ShapeSpecializationUtilsTest, AppendFailureKeepsModel) {
+  std::vector<Entry> entries = PrefillEntries("prefill_128", 128);
+  const std::vector<Entry> more = PrefillEntries("prefill_1280", 1280);
+  entries.insert(entries.end(), more.begin(), more.end());
+  auto result =
+      BuildSubgraphsWithSpecializedShapes(*model_, configs_.get(), entries);
+  ASSERT_TRUE(result);
+  const size_t num_signatures = model_->Signatures().size();
+  const size_t num_subgraphs = model_->NumSubgraphs();
+
+  // No shape for the outputs of the second signature.
+  auto no_shape = [](absl::string_view signature_key, absl::string_view,
+                     bool is_input) -> Expected<std::vector<int32_t>> {
+    if (signature_key == "prefill_1280" && !is_input) {
+      return Unexpected(kLiteRtStatusErrorNotFound, "No shape");
+    }
+    return std::vector<int32_t>{7};
+  };
+  EXPECT_THAT(AppendSignaturesWithSpecializedShapes(*model_, *result, no_shape),
+              IsError(kLiteRtStatusErrorNotFound));
+  EXPECT_EQ(model_->Signatures().size(), num_signatures);
+  EXPECT_EQ(model_->NumSubgraphs(), num_subgraphs);
+
+  // A shape whose rank is too high.
+  auto high_rank = [](absl::string_view signature_key, absl::string_view,
+                      bool) -> Expected<std::vector<int32_t>> {
+    return std::vector<int32_t>(
+        signature_key == "prefill_1280" ? LITERT_TENSOR_MAX_RANK + 1 : 1, 7);
+  };
+  EXPECT_THAT(
+      AppendSignaturesWithSpecializedShapes(*model_, *result, high_rank),
+      IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_EQ(model_->Signatures().size(), num_signatures);
+  EXPECT_EQ(model_->NumSubgraphs(), num_subgraphs);
+
+  // The same new key twice.
+  std::vector<SubgraphWithSpecializedShapes> same_key = *result;
+  same_key[1].subgraph.signature_key = same_key[0].subgraph.signature_key;
+  EXPECT_THAT(
+      AppendSignaturesWithSpecializedShapes(*model_, same_key, FakeShapeOf),
+      IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_EQ(model_->Signatures().size(), num_signatures);
+  EXPECT_EQ(model_->NumSubgraphs(), num_subgraphs);
+
+  // An empty new key.
+  std::vector<SubgraphWithSpecializedShapes> empty_key = *result;
+  empty_key[1].subgraph.signature_key.clear();
+  EXPECT_THAT(
+      AppendSignaturesWithSpecializedShapes(*model_, empty_key, FakeShapeOf),
+      IsError(kLiteRtStatusErrorInvalidArgument));
+  EXPECT_EQ(model_->Signatures().size(), num_signatures);
+  EXPECT_EQ(model_->NumSubgraphs(), num_subgraphs);
+}
+
+// The tensors of a new signature own their quantization parameters.
+TEST_F(ShapeSpecializationUtilsTest, AppendCopiesQuantization) {
+  auto result = BuildSubgraphsWithSpecializedShapes(
+      *model_, configs_.get(), PrefillEntries("prefill_128", 128));
+  ASSERT_TRUE(result);
+  const LiteRtSignatureT& prefill = FindSignature(*model_, "prefill");
+  LiteRtTensorT& per_channel = *prefill.GetInputTensor(0);
+  const std::vector<float> scales = {0.5f, 0.25f};
+  const std::vector<int64_t> zero_points = {1, 2};
+  per_channel.SetQarams(MakePerChannelQuantization(
+      scales, zero_points, /*quantized_dim=*/0, per_channel));
+  LiteRtTensorT& per_tensor = *prefill.GetOutputTensor(0);
+  per_tensor.SetQarams(MakePerTensorQuantization(0.125f, 3));
+
+  LITERT_ASSERT_OK(
+      AppendSignaturesWithSpecializedShapes(*model_, *result, FakeShapeOf));
+  const LiteRtSignatureT& added = *model_->Signatures().back();
+
+  const auto& source_qparams = per_channel.Qparams().second.per_channel;
+  const LiteRtTensorT& input = *added.GetInputTensor(0);
+  ASSERT_EQ(input.Qparams().first, kLiteRtQuantizationPerChannel);
+  const auto& qparams = input.Qparams().second.per_channel;
+  EXPECT_EQ(qparams.quantized_dimension, 0);
+  ASSERT_EQ(qparams.num_channels, 2);
+  EXPECT_NE(qparams.scales, source_qparams.scales);
+  EXPECT_NE(qparams.zero_points, source_qparams.zero_points);
+  EXPECT_THAT(absl::MakeConstSpan(qparams.scales, 2), ElementsAre(0.5f, 0.25f));
+  EXPECT_THAT(absl::MakeConstSpan(qparams.zero_points, 2), ElementsAre(1, 2));
+
+  const LiteRtTensorT& output = *added.GetOutputTensor(0);
+  ASSERT_EQ(output.Qparams().first, kLiteRtQuantizationPerTensor);
+  EXPECT_EQ(output.Qparams().second.per_tensor.scale, 0.125f);
+  EXPECT_EQ(output.Qparams().second.per_tensor.zero_point, 3);
+  // The shapes are still those of `shape_of`.
+  EXPECT_THAT(Dims(input), ElementsAre(7, 1));
+  EXPECT_THAT(Dims(output), ElementsAre(7, 2));
 }
 
 TEST(ShapeSpecializationUtilsCompositeTest,
