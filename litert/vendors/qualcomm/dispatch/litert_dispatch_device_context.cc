@@ -74,6 +74,9 @@ namespace {
   if (options.GetHtpContextInitAcceleration()) {
     builder.Emplace<::qnn::HtpInitAccelerationConfig>(true);
   }
+  if (options.GetUseHtpExtendedUdma()) {
+    builder.Emplace<::qnn::HtpExtendedUdmaConfig>(true);
+  }
   return std::move(builder).Build();
 }
 
