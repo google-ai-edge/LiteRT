@@ -1199,6 +1199,7 @@ absl::Status DelegateKernel::GraphToGpuModelWithGpuConverters(
     const ::ml_drift::GraphFloat32& graph,
     ::ml_drift::CreateGpuModelInfo& create_info,
     ::ml_drift::GpuModel* gpu_model, LiteRtOpSelector& op_selector) {
+  op_selector.Reset();
   ABSL_ASSIGN_OR_RETURN(auto gpu_info, backend_->GetInfo());
   ::ml_drift::CreateGpuModelInfo create_info_for_conversion = create_info;
   ::ml_drift::GpuModel gpu_weights_conversion_model;
@@ -1258,6 +1259,7 @@ absl::Status DelegateKernel::InitInferenceContextFromGraph(
     ABSL_RETURN_IF_ERROR(GraphToGpuModelWithGpuConverters(
         *graph, create_info_main, &gpu_model, op_selector));
   } else {
+    op_selector.Reset();
     ABSL_RETURN_IF_ERROR(::ml_drift::GraphToGpuModel(
         *graph, create_info, gpu_info, &gpu_model, &op_selector));
   }
@@ -1641,6 +1643,9 @@ absl::Status DelegateKernel::IrModelToGpuModelWithGpuConverters(
     ::ml_drift::ir::IrModel* model, ::ml_drift::CreateGpuModelInfo& create_info,
     ::ml_drift::GpuModel* gpu_model,
     ::litert::ml_drift::ir::LiteRtOpSelector* op_selector) {
+  if (op_selector != nullptr) {
+    op_selector->Reset();
+  }
   ABSL_ASSIGN_OR_RETURN(auto gpu_info, backend_->GetInfo());
   ::ml_drift::CreateGpuModelInfo create_info_for_conversion = create_info;
   ::ml_drift::GpuModel gpu_weights_conversion_model;
@@ -1782,6 +1787,9 @@ absl::Status DelegateKernel::InitInferenceContextFromGraph(
     ABSL_RETURN_IF_ERROR(IrModelToGpuModelWithGpuConverters(
         model, create_info_main, &gpu_model, op_selector));
   } else {
+    if (op_selector != nullptr) {
+      op_selector->Reset();
+    }
     ABSL_RETURN_IF_ERROR(::ml_drift::ir::IrModelToGpuModel(
         *model, create_info, gpu_info, &gpu_model, op_selector));
   }

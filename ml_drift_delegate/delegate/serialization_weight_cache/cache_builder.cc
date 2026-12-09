@@ -36,6 +36,7 @@
 #include "flatbuffers/buffer.h"  // from @flatbuffers
 #include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
 #include "flatbuffers/verifier.h"  // from @flatbuffers
+#include "ml_drift/common/access_type.h"  // from @ml_drift
 #include "ml_drift/common/task/serialization_base.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "ml_drift_delegate/delegate/serialization_weight_cache/build_identifier.h"
@@ -430,7 +431,13 @@ flatbuffers::Offset<ml_drift::cache::schema::Buffer> CacheBuilder::EncodeBuffer(
     uint32_t global_tensor_id, bool is_quantization_param_tensor,
     const TensorDescriptor& tensor_desc, const BufferLocation& loc,
     flatbuffers::FlatBufferBuilder* builder) {
-  auto tensor_desc_fb = Encode(tensor_desc, builder);
+  // GPUObjectDescriptor::access_type_ is left uninitialized by default and is
+  // not copied by CopyWithoutData. Cached weight-cache buffers are read-only
+  // constants, and their payload is stored separately at `loc`.
+  TensorDescriptor encoded_desc;
+  tensor_desc.CopyWithoutData(&encoded_desc);
+  encoded_desc.SetAccess(AccessType::kRead);
+  auto tensor_desc_fb = Encode(encoded_desc, builder);
   ml_drift::cache::schema::BufferBuilder buffer_builder(*builder);
   buffer_builder.add_tensor_descriptor(tensor_desc_fb);
   buffer_builder.add_global_tensor_id(global_tensor_id);

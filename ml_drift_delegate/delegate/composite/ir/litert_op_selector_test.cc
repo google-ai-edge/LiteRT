@@ -15,7 +15,9 @@
 #include "ml_drift_delegate/delegate/composite/ir/litert_op_selector.h"
 
 #include <any>
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -822,5 +824,148 @@ TEST_F(LiteRtOpSelectorIrTest, KroneckerRotationUsesKroneckerRotationKernel) {
   EXPECT_EQ(gpu_model.nodes[0].outputs[0], static_cast<ValueId>(dst->id));
 }
 
+TEST_F(LiteRtOpSelectorIrTest, DeduplicatesSharedInt4KvCacheUnpack) {
+  auto add_buf = [&](const BHWC& shape, DataType dtype) {
+    return AddTensor(shape, dtype, TensorStorageType::kBuffer);
+  };
+  const IrTensor* q1 = add_buf(BHWC(1, 4, 1, 64), DataType::kFloat16);
+  const IrTensor* q2 = add_buf(BHWC(1, 4, 1, 64), DataType::kFloat16);
+  const IrTensor* q3 = add_buf(BHWC(1, 4, 1, 64), DataType::kFloat16);
+  const IrTensor* q4 = add_buf(BHWC(1, 4, 1, 64), DataType::kFloat16);
+  const IrTensor* k1 = add_buf(BHWC(1, 1, 32, 32), DataType::kUint8);
+  const IrTensor* v1 = add_buf(BHWC(1, 1, 32, 32), DataType::kUint8);
+  const IrTensor* k2 = add_buf(BHWC(1, 1, 32, 32), DataType::kUint8);
+  const IrTensor* v2 = add_buf(BHWC(1, 1, 32, 32), DataType::kUint8);
+  const IrTensor* param = add_buf(BHWC(1, 1, 1, 4), DataType::kInt32);
+  const IrTensor* out1 = add_buf(BHWC(1, 4, 1, 64), DataType::kFloat16);
+  const IrTensor* out2 = add_buf(BHWC(1, 4, 1, 64), DataType::kFloat16);
+  const IrTensor* out3 = add_buf(BHWC(1, 4, 1, 64), DataType::kFloat16);
+  const IrTensor* out4 = add_buf(BHWC(1, 4, 1, 64), DataType::kFloat16);
+
+  SdpaTransposedAttributes attr;
+  attr.from_cache_update = true;
+  attr.kv_cache_dtype = DataType::kInt4;
+  attr.scale_k = 0.05f;
+  attr.scale_v = 0.05f;
+  attr.runtime_check.src_end_ch_index = 2;
+  attr.bmm1_weights.weights_shape = OHWI(32, 1, 1, 64);
+  attr.bmm1_weights.desc = ::ml_drift::GetFullyConnectedWeightsDesc(
+      DataType::kUint8, attr.bmm1_weights.weights_shape);
+  attr.bmm1_weights.desc.layout = WeightsLayout::kOSpatialIOGroupO4I4;
+  attr.bmm2_weights.weights_shape = OHWI(64, 1, 1, 32);
+  attr.bmm2_weights.desc = ::ml_drift::GetFullyConnectedWeightsDesc(
+      DataType::kUint8, attr.bmm2_weights.weights_shape);
+  attr.bmm2_weights.desc.layout = WeightsLayout::kOSpatialIOGroupI4O4;
+
+  SdpaTransposedAttributes attr_diff_param_idx = attr;
+  attr_diff_param_idx.runtime_check.src_end_ch_index = 3;
+
+  ASSERT_OK(SelectOp(kSdpaTransposedType, attr, {q1, k1, v1, param}, {out1}));
+  ASSERT_OK(SelectOp(kSdpaTransposedType, attr, {q2, k1, v1, param}, {out2}));
+  ASSERT_OK(SelectOp(kSdpaTransposedType, attr, {q3, k2, v2, param}, {out3}));
+  ASSERT_OK(SelectOp(kSdpaTransposedType, attr_diff_param_idx,
+                     {q4, k1, v1, param}, {out4}));
+
+  GpuModel gpu_model;
+  ASSERT_OK(BuildModel({q1, q2, q3, q4, k1, v1, k2, v2, param},
+                       {out1, out2, out3, out4}, &gpu_model));
+
+  int unpack_count = 0;
+  for (const auto& gpu_node : gpu_model.nodes) {
+    if (gpu_node.name == "unpack_int4_kv_cache") {
+      ++unpack_count;
+    }
+  }
+  EXPECT_EQ(unpack_count, 3);
+}
+
+TEST_F(LiteRtOpSelectorIrTest,
+       ReusesSelectorAcrossSequentialBuildersAtSameAddress) {
+  SdpaTransposedAttributes attr;
+  attr.from_cache_update = true;
+  attr.kv_cache_dtype = DataType::kInt4;
+  attr.scale_k = 0.05f;
+  attr.scale_v = 0.05f;
+  attr.runtime_check.src_end_ch_index = 2;
+  attr.bmm1_weights.weights_shape = OHWI(32, 1, 1, 64);
+  attr.bmm1_weights.desc = ::ml_drift::GetFullyConnectedWeightsDesc(
+      DataType::kUint8, attr.bmm1_weights.weights_shape);
+  attr.bmm1_weights.desc.layout = WeightsLayout::kOSpatialIOGroupO4I4;
+  attr.bmm2_weights.weights_shape = OHWI(64, 1, 1, 32);
+  attr.bmm2_weights.desc = ::ml_drift::GetFullyConnectedWeightsDesc(
+      DataType::kUint8, attr.bmm2_weights.weights_shape);
+  attr.bmm2_weights.desc.layout = WeightsLayout::kOSpatialIOGroupI4O4;
+
+  std::optional<GpuModelBuilder> builder;
+  const GpuModelBuilder* first_builder_addr = nullptr;
+
+  auto run_build = [&](bool call_reset) {
+    if (call_reset) {
+      selector_.Reset();
+    }
+    builder.emplace(gpu_info_, ::ml_drift::GpuModelBuilderOptions{
+                                   .storage = TensorStorageType::kBuffer});
+    if (first_builder_addr == nullptr) {
+      first_builder_addr = &*builder;
+    } else {
+      ASSERT_EQ(&*builder, first_builder_addr);
+    }
+
+    std::vector<std::unique_ptr<IrTensor>> local_tensors;
+    auto add_buf = [&](const BHWC& shape, DataType dtype) {
+      TensorDescriptor desc(dtype, TensorStorageType::kBuffer, Layout::kHWC);
+      desc.SetBHWCShape(shape);
+      auto handle = builder->AddTensor(desc);
+      IrTensor* t =
+          local_tensors.emplace_back(std::make_unique<IrTensor>(handle.id))
+              .get();
+      t->desc = handle.tensor_desc;
+      return t;
+    };
+    const IrTensor* q1 = add_buf(BHWC(1, 4, 1, 64), DataType::kFloat16);
+    const IrTensor* q2 = add_buf(BHWC(1, 4, 1, 64), DataType::kFloat16);
+    const IrTensor* k1 = add_buf(BHWC(1, 1, 32, 32), DataType::kUint8);
+    const IrTensor* v1 = add_buf(BHWC(1, 1, 32, 32), DataType::kUint8);
+    const IrTensor* param = add_buf(BHWC(1, 1, 1, 4), DataType::kInt32);
+    const IrTensor* out1 = add_buf(BHWC(1, 4, 1, 64), DataType::kFloat16);
+    const IrTensor* out2 = add_buf(BHWC(1, 4, 1, 64), DataType::kFloat16);
+
+    auto select_sdpa = [&](const IrTensor* q, const IrTensor* out) {
+      IrOp op(0);
+      op.name = kSdpaTransposedType;
+      op.attr = attr;
+      OperationDef op_def;
+      op_def.src_tensors = {q->desc, k1->desc, v1->desc, param->desc};
+      op_def.dst_tensors = {out->desc};
+      return selector_.GPUOperationFromNode(op_def, {q, k1, v1, param}, {out},
+                                            op, &*builder);
+    };
+    ASSERT_OK(select_sdpa(q1, out1));
+    ASSERT_OK(select_sdpa(q2, out2));
+
+    GpuModel gpu_model;
+    ASSERT_OK(builder->GetGpuModel(
+        {static_cast<ValueId>(q1->id), static_cast<ValueId>(q2->id),
+         static_cast<ValueId>(k1->id), static_cast<ValueId>(v1->id),
+         static_cast<ValueId>(param->id)},
+        {static_cast<ValueId>(out1->id), static_cast<ValueId>(out2->id)},
+        &gpu_model));
+    int unpack_count = 0;
+    for (const auto& gpu_node : gpu_model.nodes) {
+      if (gpu_node.name == "unpack_int4_kv_cache") {
+        ++unpack_count;
+      }
+      for (uint32_t in_id : gpu_node.inputs) {
+        EXPECT_TRUE(gpu_model.tensors.contains(in_id) ||
+                    gpu_model.const_tensors.contains(in_id));
+      }
+    }
+    EXPECT_EQ(unpack_count, 1);
+  };
+
+  run_build(/*call_reset=*/false);
+  run_build(/*call_reset=*/false);
+  run_build(/*call_reset=*/true);
+}
 }  // namespace
 }  // namespace litert::ml_drift::ir
