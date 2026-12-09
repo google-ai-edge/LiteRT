@@ -24,6 +24,7 @@ limitations under the License.
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <regex>  // NOLINT
 #include <string>
 #include <system_error>  // NOLINT
@@ -45,6 +46,7 @@ limitations under the License.
 #include "tensor/examples/utils/safetensors.h"
 #include "tensor/tensor.h"
 #include "tensor/utils/macros.h"
+#include "tensor/utils/mapped_file.h"
 
 #if defined(LITERT_TENSOR_ENABLE_PERFETTO)
 #include "tensor/examples/utils/perfetto_session.h"
@@ -57,13 +59,39 @@ namespace litert::tensor::examples {
 
 namespace {
 
-// Creates a `SpanCpuBuffer` over the given data and wraps it in a `shared_ptr`
-// when `data` satisfies `alignment`, or copies into an aligned
+void AdviseMappedRangeDontNeed(const std::byte* data, size_t bytes) {
+  constexpr size_t kMinAdviseBytes = 64 * 1024;
+  if (data == nullptr || bytes < kMinAdviseBytes) return;
+  AdviseMemoryRangeDontNeed(data, bytes);
+}
+
+class MappedFileCpuBuffer final : public SpanCpuBuffer {
+ public:
+  MappedFileCpuBuffer(std::shared_ptr<void> owner, const std::byte* data,
+                      size_t bytes)
+      : SpanCpuBuffer(data, bytes), owner_(std::move(owner)) {}
+
+  LockedBufferSpan<const std::byte> Lock() override {
+    return LockedBufferSpan<const std::byte>::Aliasing(owner_, data_, bytes_);
+  }
+
+  void ReleaseMaterializedData() override {
+    AdviseMappedRangeDontNeed(data_, bytes_);
+  }
+
+  bool HasStableAddressAfterRelease() const override { return true; }
+  bool SupportsConcatMemoization() const override { return true; }
+
+ private:
+  std::shared_ptr<void> owner_;
+};
+
+// Creates a `MappedFileCpuBuffer` (`SpanCpuBuffer` subclass) over the given
+// mmap'd data when `data` satisfies `alignment`, or copies into an aligned
 // `OwningCpuBuffer` when contiguous safetensors packing leaves `data`
 // misaligned for its element type.
 //
-// `owner` is kept around in the `shared_ptr` to keep the data and the span
-// lifetimes in sync.
+// `owner` is kept around to keep the mmap and span lifetimes in sync.
 std::shared_ptr<Buffer> MakeMappedBuffer(const std::shared_ptr<void>& owner,
                                          const std::byte* data, size_t bytes,
                                          size_t alignment) {
@@ -71,11 +99,7 @@ std::shared_ptr<Buffer> MakeMappedBuffer(const std::shared_ptr<void>& owner,
       reinterpret_cast<uintptr_t>(data) % alignment != 0) {
     return OwningCpuBuffer::Copy(reinterpret_cast<const char*>(data), bytes);
   }
-  return std::shared_ptr<Buffer>(new SpanCpuBuffer(data, bytes),
-                                 [owner](Buffer* buffer) {
-                                   static_cast<void>(owner);
-                                   delete buffer;
-                                 });
+  return std::make_shared<MappedFileCpuBuffer>(owner, data, bytes);
 }
 
 const char* ToString(safetensors::dtype dtype) {
@@ -310,6 +334,57 @@ absl::StatusOr<Container> ConvertTensorTo(const SafetensorTensorInfo& info) {
 #undef CONVERT_CASE
 
   return values;
+}
+
+bool IsLazyFloatDtype(safetensors::dtype dtype) {
+  return dtype == safetensors::dtype::kFLOAT32 ||
+         dtype == safetensors::dtype::kFLOAT16 ||
+         dtype == safetensors::dtype::kBFLOAT16;
+}
+
+// Defers materializing large (>= 4096 blocks) groupwise scale tensors so
+// multi-GB FP32 scale heaps never accumulate across layers during graph build;
+// tiny tensors and unsupported dtypes fall back to eager conversion.
+std::shared_ptr<Quantization> MaybeCreateLazyBlockwiseQuantization(
+    int group_size, size_t num_scales, const SafetensorTensorInfo& scale_info,
+    const std::optional<SafetensorTensorInfo>& zp_info) {
+  constexpr size_t kLazyBlockwiseScaleThreshold = 4096;
+  if (num_scales < kLazyBlockwiseScaleThreshold ||
+      !IsLazyFloatDtype(scale_info.dtype) ||
+      (zp_info.has_value() && !IsLazyFloatDtype(zp_info->dtype))) {
+    return nullptr;
+  }
+  const bool has_zp = zp_info.has_value();
+  return BlockwiseQuantization::CreateLazily(
+      group_size, /*quantized_dimension=*/0, num_scales,
+      [scale_info, zp_info]()
+          -> BlockwiseQuantization::MaterializedBlockwiseParams {
+        BlockwiseQuantization::MaterializedBlockwiseParams params;
+        if (auto s = ConvertTensorTo<std::vector<float>>(scale_info); s.ok()) {
+          params.scales = *std::move(s);
+        }
+        if (scale_info.storage != nullptr) {
+          AdviseMappedRangeDontNeed(
+              scale_info.storage->data_base + scale_info.data_start,
+              scale_info.data_end - scale_info.data_start);
+        }
+        if (zp_info.has_value()) {
+          if (auto z = ConvertTensorTo<std::vector<float>>(*zp_info); z.ok()) {
+            params.float_zero_points = *std::move(z);
+          }
+          if (zp_info->storage != nullptr) {
+            AdviseMappedRangeDontNeed(
+                zp_info->storage->data_base + zp_info->data_start,
+                zp_info->data_end - zp_info->data_start);
+          }
+        }
+        return params;
+      },
+      BlockwiseQuantization::LazyOptions{
+          .zero_points =
+              has_zp ? BlockwiseQuantization::ZeroPointPresence::kMayHaveFloat
+                     : BlockwiseQuantization::ZeroPointPresence::kNone,
+      });
 }
 
 // Suffix given to weight tensors in checkpoints.
@@ -1003,52 +1078,6 @@ absl::StatusOr<TensorHandle> SafetensorLoader::LoadTensor(
             return tensor_infos_.end();
           };
 
-      auto ReadData = [&](auto& vec,
-                          std::initializer_list<absl::string_view> suffixes)
-          -> absl::Status {
-        auto it = FindDataFor(suffixes);
-        if (it != tensor_infos_.end()) {
-          LRT_TENSOR_RETURN_IF_ERROR(ValidateTensorRange(it->second));
-          LRT_TENSOR_ASSIGN_OR_RETURN(
-              vec, ConvertTensorTo<std::decay_t<decltype(vec)>>(it->second));
-        }
-        return !vec.empty()
-                   ? absl::OkStatus()
-                   : absl::InvalidArgumentError(absl::StrCat(
-                         "Data is empty for ", module, *suffixes.begin()));
-      };
-
-      std::vector<float> scales;
-      ZeroPoints zero_points;
-      LRT_TENSOR_RETURN_IF_ERROR(ReadData(
-          scales, {".weight_scale", ".scale", ".scales", ".weight_scales"}));
-      if (auto zp_it = FindDataFor({".weight_zero_point", ".zero_point"});
-          zp_it != tensor_infos_.end()) {
-        LRT_TENSOR_RETURN_IF_ERROR(ValidateTensorRange(zp_it->second));
-        if (zp_it->second.dtype == safetensors::dtype::kFLOAT32 ||
-            zp_it->second.dtype == safetensors::dtype::kFLOAT16 ||
-            zp_it->second.dtype == safetensors::dtype::kBFLOAT16 ||
-            zp_it->second.dtype == safetensors::dtype::kFLOAT64) {
-          LRT_TENSOR_ASSIGN_OR_RETURN(
-              std::vector<float> float_zps,
-              ConvertTensorTo<std::vector<float>>(zp_it->second));
-          if (float_zps.empty()) {
-            return absl::InvalidArgumentError(
-                absl::StrCat("Zero-point tensor is empty for: ", module));
-          }
-          zero_points = ZeroPoints::Float(std::move(float_zps));
-        } else {
-          LRT_TENSOR_ASSIGN_OR_RETURN(
-              std::vector<int64_t> int_zps,
-              ConvertTensorTo<std::vector<int64_t>>(zp_it->second));
-          if (int_zps.empty()) {
-            return absl::InvalidArgumentError(
-                absl::StrCat("Zero-point tensor is empty for: ", module));
-          }
-          zero_points = ZeroPoints::Int(std::move(int_zps));
-        }
-      }
-
       // Checkpoints declaring config groups describe each module separately;
       // older ones only carry model-wide parameters.
       const QuantizationConfig::Scheme* scheme =
@@ -1064,35 +1093,84 @@ absl::StatusOr<TensorHandle> SafetensorLoader::LoadTensor(
               : (group_size > 0 ? QuantizationConfig::Strategy::kGroup
                                 : QuantizationConfig::Strategy::kChannel);
 
-      if (strategy != QuantizationConfig::Strategy::kGroup &&
-          !info.shape.empty()) {
-        // One scale per tensor, per row (dim 0), or per row of each leading
-        // index: stacked per-block weights `[blocks, out, in]` carry
-        // `blocks * out` scales, which `quantized_dimension = 0` doesn't
-        // describe, so such tensors must be sliced into 2-D blocks before a
-        // backend reads them (backends reject a scale count that doesn't
-        // match the channel dimension).
-        size_t leading = 1;
-        for (size_t d = 0; d + 1 < info.shape.size(); ++d) {
-          leading *= static_cast<size_t>(std::max<int64_t>(info.shape[d], 0));
-        }
-        const size_t count = scales.size();
-        if (count != 1 && count != static_cast<size_t>(info.shape[0]) &&
-            count != leading) {
-          return absl::InvalidArgumentError(absl::StrCat(
-              "Tensor `", name, "` has ", count,
-              " per-channel scales; expected 1, ", info.shape[0], " or ",
-              leading));
-        }
+      auto scale_it = FindDataFor(
+          {".weight_scale", ".scale", ".scales", ".weight_scales"});
+      if (scale_it == tensor_infos_.end()) {
+        return absl::InvalidArgumentError(
+            absl::StrCat("Data is empty for ", module, ".weight_scale"));
       }
+      LRT_TENSOR_RETURN_IF_ERROR(ValidateTensorRange(scale_it->second));
+      LRT_TENSOR_ASSIGN_OR_RETURN(const size_t num_scales,
+                                  NumElements(scale_it->second.shape));
+      if (num_scales == 0) {
+        return absl::InvalidArgumentError(
+            absl::StrCat("Data is empty for ", module, ".weight_scale"));
+      }
+      auto zp_it = FindDataFor({".weight_zero_point", ".zero_point"});
+      bool has_zp = zp_it != tensor_infos_.end();
+      bool zp_is_float = false;
+      if (has_zp) {
+        LRT_TENSOR_RETURN_IF_ERROR(ValidateTensorRange(zp_it->second));
+        LRT_TENSOR_ASSIGN_OR_RETURN(const size_t num_zps,
+                                    NumElements(zp_it->second.shape));
+        if (num_zps == 0) {
+          return absl::InvalidArgumentError(
+              absl::StrCat("Zero-point tensor is empty for: ", module));
+        }
+        zp_is_float = zp_it->second.dtype == safetensors::dtype::kFLOAT32 ||
+                      zp_it->second.dtype == safetensors::dtype::kFLOAT16 ||
+                      zp_it->second.dtype == safetensors::dtype::kBFLOAT16 ||
+                      zp_it->second.dtype == safetensors::dtype::kFLOAT64;
+      }
+
+      std::optional<SafetensorTensorInfo> zp_info;
+      if (has_zp) zp_info = zp_it->second;
       if (strategy == QuantizationConfig::Strategy::kGroup) {
-        quantization = std::make_shared<BlockwiseQuantization>(
-            std::move(scales), std::move(zero_points), group_size,
-            /*quantized_dimension=*/0);
-      } else {
-        quantization = std::make_shared<PerChannelAffineQuantization>(
-            std::move(scales), std::move(zero_points),
-            /*quantized_dimension=*/0);
+        quantization = MaybeCreateLazyBlockwiseQuantization(
+            group_size, num_scales, scale_it->second, zp_info);
+      }
+      if (quantization == nullptr) {
+        LRT_TENSOR_ASSIGN_OR_RETURN(
+            std::vector<float> scales,
+            ConvertTensorTo<std::vector<float>>(scale_it->second));
+        ZeroPoints zero_points;
+        if (has_zp) {
+          if (zp_is_float) {
+            LRT_TENSOR_ASSIGN_OR_RETURN(
+                std::vector<float> float_zps,
+                ConvertTensorTo<std::vector<float>>(zp_it->second));
+            zero_points = ZeroPoints::Float(std::move(float_zps));
+          } else {
+            LRT_TENSOR_ASSIGN_OR_RETURN(
+                std::vector<int64_t> int_zps,
+                ConvertTensorTo<std::vector<int64_t>>(zp_it->second));
+            zero_points = ZeroPoints::Int(std::move(int_zps));
+          }
+        }
+        if (strategy != QuantizationConfig::Strategy::kGroup &&
+            !info.shape.empty()) {
+          size_t leading = 1;
+          for (size_t d = 0; d + 1 < info.shape.size(); ++d) {
+            leading *= static_cast<size_t>(std::max<int64_t>(info.shape[d], 0));
+          }
+          const size_t count = scales.size();
+          if (count != 1 && count != static_cast<size_t>(info.shape[0]) &&
+              count != leading) {
+            return absl::InvalidArgumentError(absl::StrCat(
+                "Tensor `", name, "` has ", count,
+                " per-channel scales; expected 1, ", info.shape[0], " or ",
+                leading));
+          }
+        }
+        if (strategy == QuantizationConfig::Strategy::kGroup) {
+          quantization = std::make_shared<BlockwiseQuantization>(
+              std::move(scales), std::move(zero_points), group_size,
+              /*quantized_dimension=*/0);
+        } else {
+          quantization = std::make_shared<PerChannelAffineQuantization>(
+              std::move(scales), std::move(zero_points),
+              /*quantized_dimension=*/0);
+        }
       }
 
       // Crumb-packed (2-bit) and nibble-packed (4-bit) weights hold four or two
@@ -1188,40 +1266,54 @@ SafetensorLoader::LoadQuantizationParams(
         absl::StrCat("Missing quantization scales: ", scale_name));
   }
   LRT_TENSOR_RETURN_IF_ERROR(ValidateTensorRange(scale_it->second));
-  LRT_TENSOR_ASSIGN_OR_RETURN(
-      std::vector<float> scales,
-      ConvertTensorTo<std::vector<float>>(scale_it->second));
-  if (scales.empty()) {
+  LRT_TENSOR_ASSIGN_OR_RETURN(const size_t num_scales,
+                              NumElements(scale_it->second.shape));
+  if (num_scales == 0) {
     return absl::InvalidArgumentError(
         absl::StrCat("Scale tensor is empty for: ", module));
   }
+  const std::string zero_point_name = absl::StrCat(module, kZeroPointSuffix);
+  auto zp_it = tensor_infos_.find(zero_point_name);
+  const bool has_zp = zp_it != tensor_infos_.end();
+  bool zp_is_float = false;
+  if (has_zp) {
+    LRT_TENSOR_RETURN_IF_ERROR(ValidateTensorRange(zp_it->second));
+    LRT_TENSOR_ASSIGN_OR_RETURN(const size_t num_zps,
+                                NumElements(zp_it->second.shape));
+    if (num_zps == 0) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Zero-point tensor is empty for: ", module));
+    }
+    zp_is_float = zp_it->second.dtype == safetensors::dtype::kFLOAT32 ||
+                  zp_it->second.dtype == safetensors::dtype::kFLOAT16 ||
+                  zp_it->second.dtype == safetensors::dtype::kBFLOAT16 ||
+                  zp_it->second.dtype == safetensors::dtype::kFLOAT64;
+  }
+  if (scheme.strategy == QuantizationConfig::Strategy::kGroup) {
+    std::optional<SafetensorTensorInfo> zp_info;
+    if (has_zp) zp_info = zp_it->second;
+    if (auto lazy = MaybeCreateLazyBlockwiseQuantization(
+            scheme.group_size, num_scales, scale_it->second, zp_info);
+        lazy != nullptr) {
+      return lazy;
+    }
+  }
+  LRT_TENSOR_ASSIGN_OR_RETURN(
+      std::vector<float> scales,
+      ConvertTensorTo<std::vector<float>>(scale_it->second));
 
   // Symmetric quantization, which is the common case, stores no zero points.
   ZeroPoints zero_points;
-  const std::string zero_point_name = absl::StrCat(module, kZeroPointSuffix);
-  if (auto zp_it = tensor_infos_.find(zero_point_name);
-      zp_it != tensor_infos_.end()) {
-    LRT_TENSOR_RETURN_IF_ERROR(ValidateTensorRange(zp_it->second));
-    if (zp_it->second.dtype == safetensors::dtype::kFLOAT32 ||
-        zp_it->second.dtype == safetensors::dtype::kFLOAT16 ||
-        zp_it->second.dtype == safetensors::dtype::kBFLOAT16 ||
-        zp_it->second.dtype == safetensors::dtype::kFLOAT64) {
+  if (has_zp) {
+    if (zp_is_float) {
       LRT_TENSOR_ASSIGN_OR_RETURN(
           std::vector<float> float_zps,
           ConvertTensorTo<std::vector<float>>(zp_it->second));
-      if (float_zps.empty()) {
-        return absl::InvalidArgumentError(
-            absl::StrCat("Zero-point tensor is empty for: ", module));
-      }
       zero_points = ZeroPoints::Float(std::move(float_zps));
     } else {
       LRT_TENSOR_ASSIGN_OR_RETURN(
           std::vector<int64_t> int_zps,
           ConvertTensorTo<std::vector<int64_t>>(zp_it->second));
-      if (int_zps.empty()) {
-        return absl::InvalidArgumentError(
-            absl::StrCat("Zero-point tensor is empty for: ", module));
-      }
       zero_points = ZeroPoints::Int(std::move(int_zps));
     }
   }

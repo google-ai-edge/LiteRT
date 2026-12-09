@@ -83,6 +83,22 @@ TEST(MappedFileTest, AdviseDontNeedKeepsMappingReadable) {
   EXPECT_EQ(count, contents.size());
 }
 
+TEST(MappedFileTest, AdviseRandomKeepsMappingReadable) {
+  const std::string contents(128 * 1024, 'r');
+  const std::string path = WriteTempFile("advise_random.bin", contents);
+  absl::StatusOr<MappedFile> mapped = MappedFile::OpenReadOnly(path);
+  ASSERT_THAT(mapped, IsOk());
+
+  mapped->AdviseRandom(/*offset=*/0, /*length=*/contents.size());
+  mapped->AdviseRandom(/*offset=*/4096, /*length=*/16384);
+  mapped->AdviseRandom(/*offset=*/0, /*length=*/0);
+  mapped->AdviseRandom(/*offset=*/contents.size(), /*length=*/16);
+  mapped->AdviseRandom(/*offset=*/contents.size() + 1, /*length=*/1);
+  size_t count = 0;
+  for (uint8_t byte : mapped->span()) count += byte == 'r';
+  EXPECT_EQ(count, contents.size());
+}
+
 TEST(MappedFileTest, MissingFileIsNotFound) {
   EXPECT_THAT(MappedFile::OpenReadOnly(
                   absl::StrCat(testing::TempDir(), "/missing.bin")),

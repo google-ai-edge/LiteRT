@@ -178,22 +178,49 @@ void MappedFile::Reset() {
   size_ = 0;
 }
 
+void AdviseMemoryRangeDontNeed(const std::byte* data, size_t length) {
+  if (data == nullptr || length == 0) return;
+  const size_t page_size = SystemPageSize();
+  const uintptr_t start = reinterpret_cast<uintptr_t>(data);
+  const uintptr_t end = start + length;
+  if (end < start) return;
+  // Only whole pages inside the range are released, so that pages shared with
+  // neighboring mappings stay resident.
+  const uintptr_t aligned_start =
+      (start + page_size - 1) & ~(static_cast<uintptr_t>(page_size) - 1);
+  const uintptr_t aligned_end = end & ~(static_cast<uintptr_t>(page_size) - 1);
+  if (aligned_end <= aligned_start) return;
+  void* aligned_ptr = reinterpret_cast<void*>(aligned_start);
+  const size_t aligned_len = static_cast<size_t>(aligned_end - aligned_start);
+#if defined(_WIN32)
+  // Unlocking pages that are not locked removes them from the working set.
+  (void)VirtualUnlock(aligned_ptr, aligned_len);
+#else
+  (void)madvise(aligned_ptr, aligned_len, MADV_DONTNEED);
+#endif
+}
+
 void MappedFile::AdviseDontNeed(size_t offset, size_t length) const {
   if (data_ == nullptr || length == 0 || offset >= size_) return;
+  const size_t len = std::min(length, size_ - offset);
+  AdviseMemoryRangeDontNeed(reinterpret_cast<const std::byte*>(data_ + offset),
+                            len);
+}
+
+void MappedFile::AdviseRandom(size_t offset, size_t length) const {
+  if (data_ == nullptr || length == 0 || offset >= size_) return;
+#if !defined(_WIN32)
   const size_t page_size = SystemPageSize();
   const size_t len = std::min(length, size_ - offset);
-  // Only whole pages inside the range are released, so that the pages it
-  // shares with its neighbors stay resident.
-  const size_t aligned_start = AlignUp(offset, page_size);
-  const size_t aligned_end = AlignDown(offset + len, page_size);
+  const size_t aligned_start = AlignDown(offset, page_size);
+  const size_t aligned_end = std::min(size_, AlignUp(offset + len, page_size));
   if (aligned_end <= aligned_start) return;
   void* start = const_cast<uint8_t*>(data_) + aligned_start;
   const size_t aligned_len = aligned_end - aligned_start;
-#if defined(_WIN32)
-  // Unlocking pages that are not locked removes them from the working set.
-  (void)VirtualUnlock(start, aligned_len);
+  (void)madvise(start, aligned_len, MADV_RANDOM);
 #else
-  (void)madvise(start, aligned_len, MADV_DONTNEED);
+  (void)offset;
+  (void)length;
 #endif
 }
 
