@@ -64,6 +64,16 @@ bool MetalDecodeFcEnabled(const ml_drift::GpuInfo& gpu_info) {
   return gpu_info.IsApple() && gpu_info.IsApiMetal();
 }
 
+int MetalDecodeFcMaxTokens() {
+  const int override_max = GetEnvInt("LRT_METAL_DECODE_FC_MAX_TOKENS");
+  if (override_max >= 1) return std::min(override_max, 4);
+  return 4;
+}
+
+std::string TokSuffix(int t, int num_tokens) {
+  return num_tokens == 1 ? "" : absl::StrCat("_t", t);
+}
+
 int NextPowerOfTwo(int v) {
   int p = 1;
   while (p < v && p < 1024) p *= 2;
@@ -206,27 +216,31 @@ int InputPrescaleShift(ml_drift::DataType src_dtype,
 
 void AppendUnpackAccumulate(ml_drift::DataType storage_type, bool int2_bitmask,
                             const std::string& w_expr, int out_idx,
-                            const std::string& acc_prefix, std::string* code) {
+                            int num_tokens, const std::string& acc_prefix,
+                            std::string* code) {
   if (storage_type == ml_drift::DataType::kUint2) {
     if (int2_bitmask) {
       // Integer bit-mask path: each byte `i` of `uint w` stores 4 x 2-bit
       // weights `(o0, o1, o2, o3)` for input channel `i`. Accumulate each
       // channel immediately to keep live temporaries to 1 `half4`.
-      absl::StrAppend(
-          code, "      {\n", "        uint w_u = ", w_expr, ";\n", "        ",
-          acc_prefix, out_idx,
-          ".x += dot(vs, ucl::Convert<Type>("
-          "ucl::Reinterpret<uint, uchar4>(w_u & 0x03030303u)));\n",
-          "        ", acc_prefix, out_idx,
-          ".y += dot(vs, ucl::Convert<Type>("
-          "ucl::Reinterpret<uint, uchar4>((w_u >> 2u) & 0x03030303u)));\n",
-          "        ", acc_prefix, out_idx,
-          ".z += dot(vs, ucl::Convert<Type>("
-          "ucl::Reinterpret<uint, uchar4>((w_u >> 4u) & 0x03030303u)));\n",
-          "        ", acc_prefix, out_idx,
-          ".w += dot(vs, ucl::Convert<Type>("
-          "ucl::Reinterpret<uint, uchar4>((w_u >> 6u) & 0x03030303u)));\n",
-          "      }\n");
+      static constexpr const char* kShifts[4] = {"", " >> 2u", " >> 4u",
+                                                 " >> 6u"};
+      static constexpr char kComps[4] = {'x', 'y', 'z', 'w'};
+      absl::StrAppend(code, "      {\n", "        uint w_u = ", w_expr, ";\n");
+      for (int ch = 0; ch < 4; ++ch) {
+        absl::StrAppend(code, "        {\n",
+                        "          Type wc = ucl::Convert<Type>("
+                        "ucl::Reinterpret<uint, uchar4>((w_u",
+                        kShifts[ch], ") & 0x03030303u));\n");
+        for (int t = 0; t < num_tokens; ++t) {
+          const std::string ts = TokSuffix(t, num_tokens);
+          absl::StrAppend(code, "          ", acc_prefix, out_idx, ts, ".",
+                          absl::string_view(&kComps[ch], 1), " += dot(vs", ts,
+                          ", wc);\n");
+        }
+        absl::StrAppend(code, "        }\n");
+      }
+      absl::StrAppend(code, "      }\n");
     } else {
       // FP-pipe `floor` unpack with only 1 `uchar4` convert, 0 integer ops,
       // and NO `* 4.0f` inside the loop. Accumulating each output lane
@@ -235,142 +249,315 @@ void AppendUnpackAccumulate(ml_drift::DataType storage_type, bool int2_bitmask,
                       "        Type t = ucl::Convert<Type>("
                       "ucl::Reinterpret<uint, uchar4>(",
                       w_expr, ")) * ucl::Init<SType>(0.25f);\n",
-                      "        Type f = floor(t);\n", "        ", acc_prefix,
-                      out_idx, ".x += dot(vs, t - f);\n",
-                      "        t = f * ucl::Init<SType>(0.25f);\n",
-                      "        f = floor(t);\n", "        ", acc_prefix,
-                      out_idx, ".y += dot(vs, t - f);\n",
-                      "        t = f * ucl::Init<SType>(0.25f);\n",
-                      "        f = floor(t);\n", "        ", acc_prefix,
-                      out_idx, ".z += dot(vs, t - f);\n", "        ",
-                      acc_prefix, out_idx, ".w += dot(vs, f);\n", "      }\n");
+                      "        Type f = floor(t);\n",
+                      "        Type d = t - f;\n");
+      for (int t = 0; t < num_tokens; ++t) {
+        const std::string ts = TokSuffix(t, num_tokens);
+        absl::StrAppend(code, "        ", acc_prefix, out_idx, ts,
+                        ".x += dot(vs", ts, ", d);\n");
+      }
+      absl::StrAppend(code, "        t = f * ucl::Init<SType>(0.25f);\n",
+                      "        f = floor(t);\n", "        d = t - f;\n");
+      for (int t = 0; t < num_tokens; ++t) {
+        const std::string ts = TokSuffix(t, num_tokens);
+        absl::StrAppend(code, "        ", acc_prefix, out_idx, ts,
+                        ".y += dot(vs", ts, ", d);\n");
+      }
+      absl::StrAppend(code, "        t = f * ucl::Init<SType>(0.25f);\n",
+                      "        f = floor(t);\n", "        d = t - f;\n");
+      for (int t = 0; t < num_tokens; ++t) {
+        const std::string ts = TokSuffix(t, num_tokens);
+        absl::StrAppend(code, "        ", acc_prefix, out_idx, ts,
+                        ".z += dot(vs", ts, ", d);\n");
+      }
+      for (int t = 0; t < num_tokens; ++t) {
+        const std::string ts = TokSuffix(t, num_tokens);
+        absl::StrAppend(code, "        ", acc_prefix, out_idx, ts,
+                        ".w += dot(vs", ts, ", f);\n");
+      }
+      absl::StrAppend(code, "      }\n");
     }
   } else if (storage_type == ml_drift::DataType::kUint4) {
     // Apple FP-pipe `floor` unpack with only 2 `uchar4` converts, 0 integer
     // ops, and NO `* 16.0f` inside the loop. Processing `w_p.x` before `w_p.y`
-    // and accumulating sequentially keeps live temporaries to 3 `half4`s and
-    // emits clean FMA chains.
+    // and sharing every unpacked weight across `num_tokens` keeps live
+    // temporaries to 3 `half4`s and emits clean FMA chains.
     absl::StrAppend(
         code, "      {\n", "        uint2 w_p = ", w_expr, ";\n",
         "        Type wt = ucl::Convert<Type>("
         "ucl::Reinterpret<uint, uchar4>(w_p.x)) * ucl::Init<SType>(0.0625f);\n",
-        "        Type hi = floor(wt);\n", "        Type lo = wt - hi;\n",
-        "        ", acc_prefix, "ev", out_idx, " += vs.x * lo.xy;\n",
-        "        ", acc_prefix, "ev", out_idx, " += vs.y * lo.zw;\n",
-        "        ", acc_prefix, "od", out_idx, " += vs.x * hi.xy;\n",
-        "        ", acc_prefix, "od", out_idx, " += vs.y * hi.zw;\n",
+        "        Type hi = floor(wt);\n", "        Type lo = wt - hi;\n");
+    for (int t = 0; t < num_tokens; ++t) {
+      const std::string ts = TokSuffix(t, num_tokens);
+      absl::StrAppend(code, "        ", acc_prefix, "ev", out_idx, ts,
+                      " += vs", ts, ".x * lo.xy;\n", "        ", acc_prefix,
+                      "ev", out_idx, ts, " += vs", ts, ".y * lo.zw;\n",
+                      "        ", acc_prefix, "od", out_idx, ts, " += vs", ts,
+                      ".x * hi.xy;\n", "        ", acc_prefix, "od", out_idx,
+                      ts, " += vs", ts, ".y * hi.zw;\n");
+    }
+    absl::StrAppend(
+        code,
         "        wt = ucl::Convert<Type>("
         "ucl::Reinterpret<uint, uchar4>(w_p.y)) * ucl::Init<SType>(0.0625f);\n",
-        "        hi = floor(wt);\n", "        lo = wt - hi;\n", "        ",
-        acc_prefix, "ev", out_idx, " += vs.z * lo.xy;\n", "        ",
-        acc_prefix, "ev", out_idx, " += vs.w * lo.zw;\n", "        ",
-        acc_prefix, "od", out_idx, " += vs.z * hi.xy;\n", "        ",
-        acc_prefix, "od", out_idx, " += vs.w * hi.zw;\n", "      }\n");
+        "        hi = floor(wt);\n", "        lo = wt - hi;\n");
+    for (int t = 0; t < num_tokens; ++t) {
+      const std::string ts = TokSuffix(t, num_tokens);
+      absl::StrAppend(code, "        ", acc_prefix, "ev", out_idx, ts,
+                      " += vs", ts, ".z * lo.xy;\n", "        ", acc_prefix,
+                      "ev", out_idx, ts, " += vs", ts, ".w * lo.zw;\n",
+                      "        ", acc_prefix, "od", out_idx, ts, " += vs", ts,
+                      ".z * hi.xy;\n", "        ", acc_prefix, "od", out_idx,
+                      ts, " += vs", ts, ".w * hi.zw;\n");
+    }
+    absl::StrAppend(code, "      }\n");
   } else {
     // `uint4 w`: XORing with `0x80808080u` converts stored unsigned `q + 128`
     // back to signed `char4` `q in [-128, 127]` in a single instruction,
     // making symmetric INT8 accumulation zero-mean and eliminating the bias
     // correction term altogether.
-    absl::StrAppend(code, "      {\n", "        uint4 w_q = ", w_expr, ";\n",
-                    "        ", acc_prefix, out_idx,
-                    " += vs.x * ucl::Convert<Type>("
-                    "ucl::Reinterpret<uint, char4>(w_q.x ^ 0x80808080u));\n",
-                    "        ", acc_prefix, out_idx,
-                    " += vs.y * ucl::Convert<Type>("
-                    "ucl::Reinterpret<uint, char4>(w_q.y ^ 0x80808080u));\n",
-                    "        ", acc_prefix, out_idx,
-                    " += vs.z * ucl::Convert<Type>("
-                    "ucl::Reinterpret<uint, char4>(w_q.z ^ 0x80808080u));\n",
-                    "        ", acc_prefix, out_idx,
-                    " += vs.w * ucl::Convert<Type>("
-                    "ucl::Reinterpret<uint, char4>(w_q.w ^ 0x80808080u));\n",
-                    "      }\n");
+    static constexpr char kComps[4] = {'x', 'y', 'z', 'w'};
+    absl::StrAppend(code, "      {\n", "        uint4 w_q = ", w_expr, ";\n");
+    for (int ch = 0; ch < 4; ++ch) {
+      const absl::string_view comp(&kComps[ch], 1);
+      absl::StrAppend(code, "        {\n",
+                      "          Type wc = ucl::Convert<Type>("
+                      "ucl::Reinterpret<uint, char4>(w_q.",
+                      comp, " ^ 0x80808080u));\n");
+      for (int t = 0; t < num_tokens; ++t) {
+        const std::string ts = TokSuffix(t, num_tokens);
+        absl::StrAppend(code, "          ", acc_prefix, out_idx, ts, " += vs",
+                        ts, ".", comp, " * wc;\n");
+      }
+      absl::StrAppend(code, "        }\n");
+    }
+    absl::StrAppend(code, "      }\n");
   }
 }
 
-void AppendApplyScaleBias(ml_drift::DataType storage_type, bool int2_bitmask,
-                          bool scale_is_fp32, int outs_per_thread,
-                          int prescale_shift, bool is_blockwise,
-                          bool has_zero_point, const std::string& acc_prefix,
-                          const std::string& x_sum_name,
-                          const std::string& dst_r_prefix,
-                          const std::string& assign_op, std::string* code) {
+// Emits scale (`ws_var`, `ws_acc_var`) and optional zero-point / range-shift
+// bias (`wb_var`) loads for one output slice, returning whether `wb_var` was
+// emitted.
+bool AppendLoadScaleAndBias(ml_drift::DataType storage_type, bool int2_bitmask,
+                            bool scale_is_fp32, int prescale_shift,
+                            bool has_zero_point, absl::string_view read_args,
+                            absl::string_view indent, absl::string_view ws_var,
+                            absl::string_view ws_acc_var,
+                            absl::string_view wb_var, std::string* code) {
   // INT8 (`^ 0x80808080u`) already removed its `128` storage offset during
   // unpack; INT4 and INT2 still hold unsigned `[0, 15]` / `[0, 3]` weights.
-  const bool split_even_odd = storage_type == ml_drift::DataType::kUint4;
   const int range_shift =
       storage_type == ml_drift::DataType::kUint4
           ? 8
           : (storage_type == ml_drift::DataType::kUint2 ? 2 : 0);
   const bool needs_bias = range_shift != 0 || has_zero_point;
   const char* rescale_lit = prescale_shift == 4 ? "16.0f" : "4.0f";
+  if (prescale_shift > 0 && scale_is_fp32) {
+    absl::StrAppend(code, indent, "RType ", ws_var,
+                    " = ucl::Convert<RType>(args.weights_scale.Read(",
+                    read_args, ") * ", rescale_lit, ");\n");
+  } else {
+    absl::StrAppend(code, indent, "RType ", ws_var,
+                    " = ucl::Convert<RType>(args.weights_scale.Read(",
+                    read_args, "));\n");
+    if (prescale_shift > 0) {
+      absl::StrAppend(code, indent, ws_var, " *= ucl::Init<RSType>(",
+                      rescale_lit, ");\n");
+    }
+  }
+  if (storage_type == ml_drift::DataType::kUint4) {
+    absl::StrAppend(code, indent, "RType ", ws_acc_var, " = ", ws_var,
+                    " * ucl::Init<RType>(16.0f, 1.0f, 16.0f, 1.0f);\n");
+  } else if (storage_type == ml_drift::DataType::kUint2 && !int2_bitmask) {
+    absl::StrAppend(code, indent, "RType ", ws_acc_var, " = ", ws_var,
+                    " * ucl::Init<RType>(4.0f, 4.0f, 4.0f, 1.0f);\n");
+  } else {
+    absl::StrAppend(code, indent, "RType ", ws_acc_var, " = ", ws_var, ";\n");
+  }
+  if (needs_bias) {
+    if (has_zero_point) {
+      absl::StrAppend(code, indent,
+                      "RType wzp = ucl::Convert<RType>("
+                      "args.weights_zero_point.Read(",
+                      read_args, "));\n");
+      if (range_shift != 0) {
+        absl::StrAppend(code, indent, "RType ", wb_var, " = -", ws_var,
+                        " * (ucl::Init<RType>(", range_shift, ".0f) + wzp);\n");
+      } else {
+        absl::StrAppend(code, indent, "RType ", wb_var, " = -", ws_var,
+                        " * wzp;\n");
+      }
+    } else {
+      absl::StrAppend(code, indent, "RType ", wb_var, " = -", ws_var,
+                      " * ucl::Init<RType>(", range_shift, ".0f);\n");
+    }
+  }
+  return needs_bias;
+}
+
+void AppendAccumulateScaled(bool split_even_odd, bool acc_r_in_fp32,
+                            bool needs_bias, int out_idx, int num_tokens,
+                            absl::string_view indent,
+                            absl::string_view acc_prefix,
+                            absl::string_view x_sum_name,
+                            absl::string_view dst_r_prefix,
+                            absl::string_view assign_op,
+                            absl::string_view ws_acc_expr,
+                            absl::string_view wb_expr, std::string* code) {
+  for (int t = 0; t < num_tokens; ++t) {
+    const std::string ts = TokSuffix(t, num_tokens);
+    const std::string raw_acc_vec =
+        split_even_odd
+            ? absl::StrCat("ucl::Init<Type>(", acc_prefix, "ev", out_idx, ts,
+                           ".x, ", acc_prefix, "od", out_idx, ts, ".x, ",
+                           acc_prefix, "ev", out_idx, ts, ".y, ", acc_prefix,
+                           "od", out_idx, ts, ".y)")
+            : absl::StrCat(acc_prefix, out_idx, ts);
+    const std::string acc_vec =
+        acc_r_in_fp32 ? absl::StrCat("ucl::Convert<RType>(", raw_acc_vec, ")")
+                      : raw_acc_vec;
+    if (!needs_bias) {
+      absl::StrAppend(code, indent, dst_r_prefix, out_idx, ts, " ", assign_op,
+                      " ", acc_vec, " * ", ws_acc_expr, ";\n");
+    } else {
+      const std::string xs_expr =
+          acc_r_in_fp32
+              ? absl::StrCat("ucl::Convert<RSType>(", x_sum_name, ts, ")")
+              : absl::StrCat(x_sum_name, ts);
+      absl::StrAppend(code, indent, dst_r_prefix, out_idx, ts, " ", assign_op,
+                      " ", acc_vec, " * ", ws_acc_expr, " + ", xs_expr, " * ",
+                      wb_expr, ";\n");
+    }
+  }
+}
+
+void AppendApplyScaleBias(ml_drift::DataType storage_type, bool int2_bitmask,
+                          bool scale_is_fp32, bool acc_r_in_fp32,
+                          int outs_per_thread, int num_tokens,
+                          int prescale_shift, bool is_blockwise,
+                          bool has_zero_point, const std::string& acc_prefix,
+                          const std::string& x_sum_name,
+                          const std::string& dst_r_prefix,
+                          const std::string& assign_op, std::string* code) {
+  const bool split_even_odd = storage_type == ml_drift::DataType::kUint4;
   for (int u = 0; u < outs_per_thread; ++u) {
     const std::string dst_s_expr =
         u == 0 ? "base_dst_s" : absl::StrCat("(base_dst_s + ", u, ")");
     const std::string read_args =
         is_blockwise ? absl::StrCat(dst_s_expr, ", 0, g") : dst_s_expr;
     absl::StrAppend(code, "    {\n");
-    if (prescale_shift > 0 && scale_is_fp32) {
-      // Scale subnormal FP32 scales (`|s| < 6.1e-5`, e.g. Gemma 4 PLE INT8)
-      // into normal FP16 range BEFORE narrowing to `half4`.
-      absl::StrAppend(code,
-                      "      Type ws = ucl::Convert<Type>("
-                      "args.weights_scale.Read(",
-                      read_args, ") * ", rescale_lit, ");\n");
-    } else {
-      absl::StrAppend(code,
-                      "      Type ws = ucl::Convert<Type>("
-                      "args.weights_scale.Read(",
-                      read_args, "));\n");
-      if (prescale_shift > 0) {
-        absl::StrAppend(code, "      ws *= ucl::Init<SType>(", rescale_lit,
-                        ");\n");
-      }
-    }
-    std::string ws_acc_expr = "ws";
-    if (storage_type == ml_drift::DataType::kUint4) {
-      absl::StrAppend(
-          code,
-          "      Type ws_acc = ws * ucl::Init<Type>(16.0f, 1.0f, 16.0f, "
-          "1.0f);\n");
-      ws_acc_expr = "ws_acc";
-    } else if (storage_type == ml_drift::DataType::kUint2 && !int2_bitmask) {
-      absl::StrAppend(
-          code,
-          "      Type ws_acc = ws * ucl::Init<Type>(4.0f, 4.0f, 4.0f, "
-          "1.0f);\n");
-      ws_acc_expr = "ws_acc";
-    }
-    const std::string acc_vec =
-        split_even_odd
-            ? absl::StrCat("ucl::Init<Type>(", acc_prefix, "ev", u, ".x, ",
-                           acc_prefix, "od", u, ".x, ", acc_prefix, "ev", u,
-                           ".y, ", acc_prefix, "od", u, ".y)")
-            : absl::StrCat(acc_prefix, u);
-    if (!needs_bias) {
-      absl::StrAppend(code, "      ", dst_r_prefix, u, " ", assign_op, " ",
-                      acc_vec, " * ", ws_acc_expr, ";\n");
-    } else {
-      if (has_zero_point) {
-        absl::StrAppend(code,
-                        "      Type wzp = ucl::Convert<Type>("
-                        "args.weights_zero_point.Read(",
-                        read_args, "));\n");
-        if (range_shift != 0) {
-          absl::StrAppend(code, "      Type wb = -ws * (ucl::Init<Type>(",
-                          range_shift, ".0f) + wzp);\n");
-        } else {
-          absl::StrAppend(code, "      Type wb = -ws * wzp;\n");
-        }
-      } else {
-        absl::StrAppend(code, "      Type wb = -ws * ucl::Init<Type>(",
-                        range_shift, ".0f);\n");
-      }
-      absl::StrAppend(code, "      ", dst_r_prefix, u, " ", assign_op, " ",
-                      acc_vec, " * ", ws_acc_expr, " + ", x_sum_name,
-                      " * wb;\n");
-    }
+    const bool needs_bias = AppendLoadScaleAndBias(
+        storage_type, int2_bitmask, scale_is_fp32, prescale_shift,
+        has_zero_point, read_args, "      ", "ws", "ws_acc", "wb", code);
+    AppendAccumulateScaled(split_even_odd, acc_r_in_fp32, needs_bias, u,
+                           num_tokens, "      ", acc_prefix, x_sum_name,
+                           dst_r_prefix, assign_op, "ws_acc", "wb", code);
     absl::StrAppend(code, "    }\n");
+  }
+}
+
+void AppendWorkGroupReduction(bool use_wave32_red, int outs_per_thread,
+                              int num_tokens, const ml_drift::int3& wg,
+                              std::string* code) {
+  const int total_planes = num_tokens * outs_per_thread;
+  // On Apple Metal (SIMD width 32), linear thread index is
+  // `tid_y * WG_SIZE_X + tid_x`, so when `WG_SIZE_X < 32` is a power of 2
+  // and the workgroup spans at least one full SIMD group, `32 / WG_SIZE_X`
+  // consecutive `tid_y` values for the same `tid_x` live inside one 32-lane
+  // SIMD group and reduce with zero-barrier `simd_shuffle_xor`. This collapses
+  // up to 6 barriers (`wg_y = 64`) down to 1 (or 0 when `wg_y <= 32 / wg_x`)
+  // and shrinks `shared_red` by `y_per_sg`x.
+  const int y_per_sg =
+      (use_wave32_red && wg.x < 32 && (wg.x & (wg.x - 1)) == 0 &&
+       (wg.x * wg.y) >= 32)
+          ? std::min(wg.y, 32 / wg.x)
+          : 1;
+  if (y_per_sg > 1) {
+    for (int delta = wg.x; delta < wg.x * y_per_sg; delta *= 2) {
+      for (int t = 0; t < num_tokens; ++t) {
+        const std::string ts = TokSuffix(t, num_tokens);
+        for (int u = 0; u < outs_per_thread; ++u) {
+          absl::StrAppend(code, "  r", u, ts, " += simd_shuffle_xor(r", u, ts,
+                          ", ", delta, ");\n");
+        }
+      }
+    }
+    const int num_sg_y = wg.y / y_per_sg;
+    if (num_sg_y == 1) {
+      *code += "  if (tid_y != 0 || base_task >= args.x_tasks) return;\n";
+      return;
+    }
+    const int red_elems = total_planes * wg.x * num_sg_y;
+    const int plane_stride = wg.x * num_sg_y;
+    absl::StrAppend(code, "  __local RType shared_red[", red_elems, "];\n");
+    absl::StrAppend(code, "  if ((tid_y & ", y_per_sg - 1, ") == 0) {\n");
+    absl::StrAppend(code, "    int sg_y = tid_y / ", y_per_sg, ";\n");
+    for (int t = 0; t < num_tokens; ++t) {
+      const std::string ts = TokSuffix(t, num_tokens);
+      for (int u = 0; u < outs_per_thread; ++u) {
+        const int p = t * outs_per_thread + u;
+        absl::StrAppend(code, "    shared_red[", p * plane_stride,
+                        " + sg_y * WG_SIZE_X + tid_x] = r", u, ts, ";\n");
+      }
+    }
+    *code += "  }\n";
+    *code += "  ucl::SyncThreads<WorkGroup, Local>();\n";
+    *code += "  if (tid_y != 0 || base_task >= args.x_tasks) return;\n";
+    for (int t = 0; t < num_tokens; ++t) {
+      const std::string ts = TokSuffix(t, num_tokens);
+      for (int u = 0; u < outs_per_thread; ++u) {
+        const int p = t * outs_per_thread + u;
+        for (int y = 1; y < num_sg_y; ++y) {
+          absl::StrAppend(code, "  r", u, ts, " += shared_red[",
+                          p * plane_stride + y * wg.x, " + tid_x];\n");
+        }
+      }
+    }
+    return;
+  }
+
+  const int red_elems = total_planes * wg.x * wg.y;
+  absl::StrAppend(code, "  __local RType shared_red[", red_elems, "];\n");
+  const int plane_stride = wg.x * wg.y;
+  for (int t = 0; t < num_tokens; ++t) {
+    const std::string ts = TokSuffix(t, num_tokens);
+    for (int u = 0; u < outs_per_thread; ++u) {
+      const int p = t * outs_per_thread + u;
+      absl::StrAppend(code, "  shared_red[", p * plane_stride,
+                      " + tid_y * WG_SIZE_X + tid_x] = r", u, ts, ";\n");
+    }
+  }
+  if (wg.y <= 8) {
+    *code += "  ucl::SyncThreads<WorkGroup, Local>();\n";
+    *code += "  if (tid_y != 0 || base_task >= args.x_tasks) return;\n";
+    for (int t = 0; t < num_tokens; ++t) {
+      const std::string ts = TokSuffix(t, num_tokens);
+      for (int u = 0; u < outs_per_thread; ++u) {
+        const int p = t * outs_per_thread + u;
+        for (int y = 1; y < wg.y; ++y) {
+          absl::StrAppend(code, "  r", u, ts, " += shared_red[",
+                          p * plane_stride + y * wg.x, " + tid_x];\n");
+        }
+      }
+    }
+  } else {
+    *code += "  for (int stride = WG_SIZE_Y / 2; stride > 0; stride /= 2) {\n";
+    *code += "    ucl::SyncThreads<WorkGroup, Local>();\n";
+    *code += "    if (tid_y < stride) {\n";
+    for (int t = 0; t < num_tokens; ++t) {
+      const std::string ts = TokSuffix(t, num_tokens);
+      for (int u = 0; u < outs_per_thread; ++u) {
+        const int p = t * outs_per_thread + u;
+        absl::StrAppend(code, "      r", u, ts, " += shared_red[",
+                        p * plane_stride,
+                        " + (tid_y + stride) * WG_SIZE_X + tid_x];\n");
+        absl::StrAppend(code, "      shared_red[", p * plane_stride,
+                        " + tid_y * WG_SIZE_X + tid_x] = r", u, ts, ";\n");
+      }
+    }
+    *code += "    }\n";
+    *code += "  }\n";
+    *code += "  if (tid_y != 0 || base_task >= args.x_tasks) return;\n";
   }
 }
 
@@ -408,9 +595,12 @@ class MetalDecodeQuantizedFc : public ml_drift::GPUOperation {
         is_blockwise ? src_slices / weights.scale_zp_shape.i : src_slices;
     const bool has_zero_point = zero_point_desc != nullptr;
     const bool has_bias = bias != nullptr;
+    const int num_tokens = src.GetBHWCShape().w;
     const int cu_count = std::max(1, gpu_info.GetComputeUnitsCount());
     const int outs_per_thread =
-        SelectOutsPerThread(gpu_info, storage_type, dst_slices, cu_count);
+        num_tokens > 1
+            ? 1
+            : SelectOutsPerThread(gpu_info, storage_type, dst_slices, cu_count);
     const int x_tasks = dst_slices / outs_per_thread;
     const int max_y_size = is_blockwise ? weights.scale_zp_shape.i : src_slices;
 
@@ -452,12 +642,20 @@ class MetalDecodeQuantizedFc : public ml_drift::GPUOperation {
 
     const bool scale_is_fp32 =
         scale_desc.GetDataType() == ml_drift::DataType::kFloat32;
+    const bool use_wave32_red =
+        gpu_info.IsApple() && gpu_info.IsApiMetal() &&
+        !gpu_info.metal_info.is_simulator &&
+        !gpu_info.apple_info.IsFamilyOrLower(
+            ml_drift::AppleInfo::Family::kApple5) &&
+        gpu_info.metal_info.IsMslVersionEqualOrHigher(2, 2) &&
+        GetEnvInt("LRT_METAL_DECODE_FC_NO_WAVE_RED") == 0;
     op->code_ = GenerateCode(
         src.GetDataType(), storage_type, UseInt2BitmaskUnpack(), scale_is_fp32,
-        outs_per_thread, is_blockwise, src_group_size, has_zero_point, has_bias,
-        emit_wide_sync, op->work_group_size_);
-    op->flops_ =
-        static_cast<uint64_t>(weights.shape.o) * weights.shape.i * 2ULL;
+        use_wave32_red, outs_per_thread, num_tokens, is_blockwise,
+        src_group_size, has_zero_point, has_bias, emit_wide_sync,
+        op->work_group_size_);
+    op->flops_ = static_cast<uint64_t>(num_tokens) * weights.shape.o *
+                 weights.shape.i * 2ULL;
     return op;
   }
 
@@ -465,18 +663,27 @@ class MetalDecodeQuantizedFc : public ml_drift::GPUOperation {
   static std::string GenerateCode(ml_drift::DataType src_dtype,
                                   ml_drift::DataType storage_type,
                                   bool int2_bitmask, bool scale_is_fp32,
-                                  int outs_per_thread, bool is_blockwise,
+                                  bool use_wave32_red, int outs_per_thread,
+                                  int num_tokens, bool is_blockwise,
                                   int src_group_size, bool has_zero_point,
                                   bool has_bias, bool emit_wide_sync,
                                   const ml_drift::int3& wg) {
     const bool wg_reduction = wg.y > 1;
     const bool split_even_odd = storage_type == ml_drift::DataType::kUint4;
     const int prescale_shift = InputPrescaleShift(src_dtype, storage_type);
+    // Keep outer accumulator in FP32 whenever FP16 inputs meet FP32-promoted
+    // scales so FP16-subnormal scales never underflow (including `kUint8`
+    // layers whose scales can fall below 2^-18 even after the 16x prescale).
+    const bool acc_r_in_fp32 =
+        scale_is_fp32 && src_dtype == ml_drift::DataType::kFloat16;
+    const ml_drift::DataType r_dtype =
+        acc_r_in_fp32 ? ml_drift::DataType::kFloat32 : src_dtype;
     const int chunk_slices = ChunkSlices(storage_type);
     const bool track_x_sum = has_zero_point ||
                              storage_type == ml_drift::DataType::kUint2 ||
                              storage_type == ml_drift::DataType::kUint4;
     const std::string zero_val = ml_drift::GetZeroValue(src_dtype);
+    const std::string r_zero_val = ml_drift::GetZeroValue(r_dtype);
 
     std::string c;
     c += "MAIN_FUNCTION($0) {\n";
@@ -490,9 +697,12 @@ class MetalDecodeQuantizedFc : public ml_drift::GPUOperation {
     }
     absl::StrAppend(&c, "  int base_dst_s = base_task * ", outs_per_thread,
                     ";\n");
-    for (int u = 0; u < outs_per_thread; ++u) {
-      absl::StrAppend(&c, "  Type r", u, " = ucl::Init<Type>(", zero_val,
-                      ");\n");
+    for (int t = 0; t < num_tokens; ++t) {
+      const std::string ts = TokSuffix(t, num_tokens);
+      for (int u = 0; u < outs_per_thread; ++u) {
+        absl::StrAppend(&c, "  RType r", u, ts, " = ucl::Init<RType>(",
+                        r_zero_val, ");\n");
+      }
     }
 
     if (wg_reduction) {
@@ -501,15 +711,18 @@ class MetalDecodeQuantizedFc : public ml_drift::GPUOperation {
 
     auto emit_acc_decls = [&](const std::string& indent,
                               const std::string& acc_prefix) {
-      for (int u = 0; u < outs_per_thread; ++u) {
-        if (split_even_odd) {
-          absl::StrAppend(&c, indent, "Type2 ", acc_prefix, "ev", u,
-                          " = ucl::Init<Type2>(", zero_val, ");\n");
-          absl::StrAppend(&c, indent, "Type2 ", acc_prefix, "od", u,
-                          " = ucl::Init<Type2>(", zero_val, ");\n");
-        } else {
-          absl::StrAppend(&c, indent, "Type ", acc_prefix, u,
-                          " = ucl::Init<Type>(", zero_val, ");\n");
+      for (int t = 0; t < num_tokens; ++t) {
+        const std::string ts = TokSuffix(t, num_tokens);
+        for (int u = 0; u < outs_per_thread; ++u) {
+          if (split_even_odd) {
+            absl::StrAppend(&c, indent, "Type2 ", acc_prefix, "ev", u, ts,
+                            " = ucl::Init<Type2>(", zero_val, ");\n");
+            absl::StrAppend(&c, indent, "Type2 ", acc_prefix, "od", u, ts,
+                            " = ucl::Init<Type2>(", zero_val, ");\n");
+          } else {
+            absl::StrAppend(&c, indent, "Type ", acc_prefix, u, ts,
+                            " = ucl::Init<Type>(", zero_val, ");\n");
+          }
         }
       }
     };
@@ -517,62 +730,67 @@ class MetalDecodeQuantizedFc : public ml_drift::GPUOperation {
     auto emit_weight_step = [&](const std::string& acc_prefix,
                                 const std::string& x_sum_name,
                                 const std::string& linear_idx_expr) {
-      c += "      Type v = args.src_tensor.Read(0, 0, src_s, 0);\n";
-      if (prescale_shift > 0) {
-        const char* inv_lit = prescale_shift == 4 ? "0.0625f" : "0.25f";
-        absl::StrAppend(&c, "      Type vs = v * ucl::Init<SType>(", inv_lit,
-                        ");\n");
-      } else {
-        c += "      Type vs = v;\n";
-      }
-      if (track_x_sum) {
-        absl::StrAppend(&c, "      ", x_sum_name,
-                        " += (vs.x + vs.y) + (vs.z + vs.w);\n");
+      for (int t = 0; t < num_tokens; ++t) {
+        const std::string ts = TokSuffix(t, num_tokens);
+        absl::StrAppend(&c, "      Type v", ts, " = args.src_tensor.Read(", t,
+                        ", 0, src_s, 0);\n");
+        if (prescale_shift > 0) {
+          const char* inv_lit = prescale_shift == 4 ? "0.0625f" : "0.25f";
+          absl::StrAppend(&c, "      Type vs", ts, " = v", ts,
+                          " * ucl::Init<SType>(", inv_lit, ");\n");
+        } else {
+          absl::StrAppend(&c, "      Type vs", ts, " = v", ts, ";\n");
+        }
+        if (track_x_sum) {
+          absl::StrAppend(&c, "      ", x_sum_name, ts, " += (vs", ts,
+                          ".x + vs", ts, ".y) + (vs", ts, ".z + vs", ts,
+                          ".w);\n");
+        }
       }
       if (storage_type == ml_drift::DataType::kUint2) {
         if (outs_per_thread == 4) {
           absl::StrAppend(&c, "      uint4 w_vec = args.weights.Read(",
                           linear_idx_expr, ");\n");
           AppendUnpackAccumulate(storage_type, int2_bitmask, "w_vec.x", 0,
-                                 acc_prefix, &c);
+                                 num_tokens, acc_prefix, &c);
           AppendUnpackAccumulate(storage_type, int2_bitmask, "w_vec.y", 1,
-                                 acc_prefix, &c);
+                                 num_tokens, acc_prefix, &c);
           AppendUnpackAccumulate(storage_type, int2_bitmask, "w_vec.z", 2,
-                                 acc_prefix, &c);
+                                 num_tokens, acc_prefix, &c);
           AppendUnpackAccumulate(storage_type, int2_bitmask, "w_vec.w", 3,
-                                 acc_prefix, &c);
+                                 num_tokens, acc_prefix, &c);
         } else if (outs_per_thread == 2) {
           absl::StrAppend(&c, "      uint2 w_vec = args.weights.Read(",
                           linear_idx_expr, ");\n");
           AppendUnpackAccumulate(storage_type, int2_bitmask, "w_vec.x", 0,
-                                 acc_prefix, &c);
+                                 num_tokens, acc_prefix, &c);
           AppendUnpackAccumulate(storage_type, int2_bitmask, "w_vec.y", 1,
-                                 acc_prefix, &c);
+                                 num_tokens, acc_prefix, &c);
         } else {
           absl::StrAppend(&c, "      uint w_vec = args.weights.Read(",
                           linear_idx_expr, ");\n");
           AppendUnpackAccumulate(storage_type, int2_bitmask, "w_vec", 0,
-                                 acc_prefix, &c);
+                                 num_tokens, acc_prefix, &c);
         }
       } else if (storage_type == ml_drift::DataType::kUint4) {
         if (outs_per_thread == 2) {
           absl::StrAppend(&c, "      uint4 w_vec = args.weights.Read(",
                           linear_idx_expr, ");\n");
           AppendUnpackAccumulate(storage_type, int2_bitmask, "w_vec.xy", 0,
-                                 acc_prefix, &c);
+                                 num_tokens, acc_prefix, &c);
           AppendUnpackAccumulate(storage_type, int2_bitmask, "w_vec.zw", 1,
-                                 acc_prefix, &c);
+                                 num_tokens, acc_prefix, &c);
         } else {
           absl::StrAppend(&c, "      uint2 w_vec = args.weights.Read(",
                           linear_idx_expr, ");\n");
           AppendUnpackAccumulate(storage_type, int2_bitmask, "w_vec", 0,
-                                 acc_prefix, &c);
+                                 num_tokens, acc_prefix, &c);
         }
       } else {
         absl::StrAppend(&c, "      uint4 w_vec = args.weights.Read(",
                         linear_idx_expr, ");\n");
         AppendUnpackAccumulate(storage_type, int2_bitmask, "w_vec", 0,
-                               acc_prefix, &c);
+                               num_tokens, acc_prefix, &c);
       }
       if (emit_wide_sync) {
         // Keep SIMD groups in lockstep across wide `lm_head` rows to prevent
@@ -591,7 +809,10 @@ class MetalDecodeQuantizedFc : public ml_drift::GPUOperation {
       if (src_group_size <= chunk_slices) {
         emit_acc_decls("    ", "bacc");
         if (track_x_sum) {
-          absl::StrAppend(&c, "    SType bx_sum = ", zero_val, ";\n");
+          for (int t = 0; t < num_tokens; ++t) {
+            absl::StrAppend(&c, "    SType bx_sum", TokSuffix(t, num_tokens),
+                            " = ", zero_val, ";\n");
+          }
         }
         absl::StrAppend(&c, "    for (int k = 0; k < ", src_group_size,
                         "; ++k) {\n");
@@ -600,15 +821,18 @@ class MetalDecodeQuantizedFc : public ml_drift::GPUOperation {
         c += "      linear_idx += args.x_tasks;\n";
         c += "    }\n";
         AppendApplyScaleBias(storage_type, int2_bitmask, scale_is_fp32,
-                             outs_per_thread, prescale_shift,
-                             /*is_blockwise=*/true, has_zero_point, "bacc",
-                             "bx_sum", "r", "+=", &c);
+                             acc_r_in_fp32, outs_per_thread, num_tokens,
+                             prescale_shift, /*is_blockwise=*/true,
+                             has_zero_point, "bacc", "bx_sum", "r", "+=", &c);
       } else {
         absl::StrAppend(&c, "    for (int k0 = 0; k0 < ", src_group_size,
                         "; k0 += ", chunk_slices, ") {\n");
         emit_acc_decls("      ", "bacc");
         if (track_x_sum) {
-          absl::StrAppend(&c, "      SType bx_sum = ", zero_val, ";\n");
+          for (int t = 0; t < num_tokens; ++t) {
+            absl::StrAppend(&c, "      SType bx_sum", TokSuffix(t, num_tokens),
+                            " = ", zero_val, ";\n");
+          }
         }
         absl::StrAppend(&c, "      int k_end = min(k0 + ", chunk_slices, ", ",
                         src_group_size, ");\n");
@@ -618,9 +842,9 @@ class MetalDecodeQuantizedFc : public ml_drift::GPUOperation {
         c += "        linear_idx += args.x_tasks;\n";
         c += "      }\n";
         AppendApplyScaleBias(storage_type, int2_bitmask, scale_is_fp32,
-                             outs_per_thread, prescale_shift,
-                             /*is_blockwise=*/true, has_zero_point, "bacc",
-                             "bx_sum", "r", "+=", &c);
+                             acc_r_in_fp32, outs_per_thread, num_tokens,
+                             prescale_shift, /*is_blockwise=*/true,
+                             has_zero_point, "bacc", "bx_sum", "r", "+=", &c);
         c += "    }\n";
       }
       c += "  }\n";
@@ -634,61 +858,21 @@ class MetalDecodeQuantizedFc : public ml_drift::GPUOperation {
       // For `outs_per_thread == 1` (all INT4/INT8 layers), hoist per-channel
       // scale/bias once before the chunk loop to avoid redundant scale loads.
       const bool hoist_single_scale = outs_per_thread == 1;
+      bool hoisted_needs_bias = false;
       if (hoist_single_scale) {
-        const int range_shift =
-            storage_type == ml_drift::DataType::kUint4
-                ? 8
-                : (storage_type == ml_drift::DataType::kUint2 ? 2 : 0);
-        const bool needs_bias = range_shift != 0 || has_zero_point;
-        const char* rescale_lit = prescale_shift == 4 ? "16.0f" : "4.0f";
-        if (prescale_shift > 0 && scale_is_fp32) {
-          absl::StrAppend(&c,
-                          "  Type ws_base = ucl::Convert<Type>("
-                          "args.weights_scale.Read(base_dst_s) * ",
-                          rescale_lit, ");\n");
-        } else {
-          c += "  Type ws_base = ucl::Convert<Type>("
-               "args.weights_scale.Read(base_dst_s));\n";
-          if (prescale_shift > 0) {
-            absl::StrAppend(&c, "  ws_base *= ucl::Init<SType>(", rescale_lit,
-                            ");\n");
-          }
-        }
-        if (storage_type == ml_drift::DataType::kUint4) {
-          c += "  Type ws_acc = ws_base * "
-               "ucl::Init<Type>(16.0f, 1.0f, 16.0f, 1.0f);\n";
-        } else if (storage_type == ml_drift::DataType::kUint2 &&
-                   !int2_bitmask) {
-          c += "  Type ws_acc = ws_base * "
-               "ucl::Init<Type>(4.0f, 4.0f, 4.0f, 1.0f);\n";
-        } else {
-          c += "  Type ws_acc = ws_base;\n";
-        }
-        if (needs_bias) {
-          if (has_zero_point) {
-            c += "  Type wzp = ucl::Convert<Type>("
-                 "args.weights_zero_point.Read(base_dst_s));\n";
-            if (range_shift != 0) {
-              absl::StrAppend(&c,
-                              "  Type wb_hoist = -ws_base * ("
-                              "ucl::Init<Type>(",
-                              range_shift, ".0f) + wzp);\n");
-            } else {
-              c += "  Type wb_hoist = -ws_base * wzp;\n";
-            }
-          } else {
-            absl::StrAppend(&c,
-                            "  Type wb_hoist = -ws_base * "
-                            "ucl::Init<Type>(",
-                            range_shift, ".0f);\n");
-          }
-        }
+        hoisted_needs_bias = AppendLoadScaleAndBias(
+            storage_type, int2_bitmask, scale_is_fp32, prescale_shift,
+            has_zero_point, "base_dst_s", "  ", "ws_base", "ws_acc", "wb_hoist",
+            &c);
       }
       absl::StrAppend(&c, "  for (int src_base = ", y_start,
                       "; src_base < src_slices; src_base += chunk_step) {\n");
       emit_acc_decls("    ", "acc");
       if (track_x_sum) {
-        absl::StrAppend(&c, "    SType x_sum = ", zero_val, ";\n");
+        for (int t = 0; t < num_tokens; ++t) {
+          absl::StrAppend(&c, "    SType x_sum", TokSuffix(t, num_tokens),
+                          " = ", zero_val, ";\n");
+        }
       }
       c += "    int src_end = min(src_base + chunk_step, src_slices);\n";
       absl::StrAppend(&c,
@@ -699,60 +883,23 @@ class MetalDecodeQuantizedFc : public ml_drift::GPUOperation {
       c += "      linear_idx += linear_step;\n";
       c += "    }\n";
       if (hoist_single_scale) {
-        const std::string acc_vec =
-            split_even_odd
-                ? "ucl::Init<Type>(accev0.x, accod0.x, accev0.y, accod0.y)"
-                : "acc0";
-        const bool needs_bias = has_zero_point ||
-                                storage_type == ml_drift::DataType::kUint4 ||
-                                storage_type == ml_drift::DataType::kUint2;
-        if (needs_bias) {
-          absl::StrAppend(&c, "    r0 += ", acc_vec,
-                          " * ws_acc + x_sum * wb_hoist;\n");
-        } else {
-          absl::StrAppend(&c, "    r0 += ", acc_vec, " * ws_acc;\n");
-        }
+        AppendAccumulateScaled(split_even_odd, acc_r_in_fp32,
+                               hoisted_needs_bias, /*out_idx=*/0, num_tokens,
+                               "    ", "acc", "x_sum", "r", "+=", "ws_acc",
+                               "wb_hoist", &c);
       } else {
         AppendApplyScaleBias(storage_type, int2_bitmask, scale_is_fp32,
-                             outs_per_thread, prescale_shift,
-                             /*is_blockwise=*/false, has_zero_point, "acc",
-                             "x_sum", "r", "+=", &c);
+                             acc_r_in_fp32, outs_per_thread, num_tokens,
+                             prescale_shift, /*is_blockwise=*/false,
+                             has_zero_point, "acc", "x_sum", "r", "+=", &c);
       }
       c += "  }\n";
     }
 
     if (wg_reduction) {
       c += "  }\n";
-      const int red_elems = outs_per_thread * wg.x * wg.y;
-      absl::StrAppend(&c, "  __local Type shared_red[", red_elems, "];\n");
-      const int plane_stride = wg.x * wg.y;
-      for (int u = 0; u < outs_per_thread; ++u) {
-        absl::StrAppend(&c, "  shared_red[", u * plane_stride,
-                        " + tid_y * WG_SIZE_X + tid_x] = r", u, ";\n");
-      }
-      if (wg.y <= 8) {
-        c += "  ucl::SyncThreads<WorkGroup, Local>();\n";
-        c += "  if (tid_y != 0 || base_task >= args.x_tasks) return;\n";
-        for (int u = 0; u < outs_per_thread; ++u) {
-          for (int y = 1; y < wg.y; ++y) {
-            absl::StrAppend(&c, "  r", u, " += shared_red[",
-                            u * plane_stride + y * wg.x, " + tid_x];\n");
-          }
-        }
-      } else {
-        c += "  for (int stride = WG_SIZE_Y / 2; stride > 0; stride /= 2) {\n";
-        c += "    ucl::SyncThreads<WorkGroup, Local>();\n";
-        c += "    if (tid_y < stride) {\n";
-        for (int u = 0; u < outs_per_thread; ++u) {
-          absl::StrAppend(&c, "      r", u, " += shared_red[", u * plane_stride,
-                          " + (tid_y + stride) * WG_SIZE_X + tid_x];\n");
-          absl::StrAppend(&c, "      shared_red[", u * plane_stride,
-                          " + tid_y * WG_SIZE_X + tid_x] = r", u, ";\n");
-        }
-        c += "    }\n";
-        c += "  }\n";
-        c += "  if (tid_y != 0 || base_task >= args.x_tasks) return;\n";
-      }
+      AppendWorkGroupReduction(use_wave32_red, outs_per_thread, num_tokens, wg,
+                               &c);
     }
 
     for (int u = 0; u < outs_per_thread; ++u) {
@@ -760,21 +907,30 @@ class MetalDecodeQuantizedFc : public ml_drift::GPUOperation {
           u == 0 ? "base_dst_s" : absl::StrCat("(base_dst_s + ", u, ")");
       c += "  {\n";
       if (has_bias) {
-        absl::StrAppend(&c, "    r", u,
-                        " += ucl::Convert<Type>(args.biases.Read(", dst_s_expr,
-                        "));\n");
+        absl::StrAppend(&c, "    RType b_val = ucl::Convert<RType>("
+                        "args.biases.Read(", dst_s_expr, "));\n");
       }
-      absl::StrAppend(&c,
-                      "    args.dst_tensor::type res_value = "
-                      "ucl::Convert<args.dst_tensor::type>(r",
-                      u, ");\n");
-      absl::StrAppend(&c, "    args.dst_tensor.Write(res_value, 0, 0, ",
-                      dst_s_expr, ", 0);\n");
+      for (int t = 0; t < num_tokens; ++t) {
+        const std::string ts = TokSuffix(t, num_tokens);
+        if (has_bias) {
+          absl::StrAppend(&c, "    r", u, ts, " += b_val;\n");
+        }
+        absl::StrAppend(&c,
+                        "    {\n"
+                        "      args.dst_tensor::type res_value = "
+                        "ucl::Convert<args.dst_tensor::type>(r",
+                        u, ts, ");\n");
+        absl::StrAppend(&c, "      args.dst_tensor.Write(res_value, ", t,
+                        ", 0, ", dst_s_expr, ", 0);\n"
+                        "    }\n");
+      }
       c += "  }\n";
     }
     c += "}\n";
 
-    absl::StrReplaceAll({{"SType", ml_drift::ToUclDataType(src_dtype, 1)},
+    absl::StrReplaceAll({{"RSType", ml_drift::ToUclDataType(r_dtype, 1)},
+                         {"RType", ml_drift::ToUclDataType(r_dtype, 4)},
+                         {"SType", ml_drift::ToUclDataType(src_dtype, 1)},
                          {"Type2", ml_drift::ToUclDataType(src_dtype, 2)},
                          {"Type", ml_drift::ToUclDataType(src_dtype, 4)},
                          {"WG_SIZE_X", std::to_string(wg.x)},
@@ -799,7 +955,8 @@ TryAddMetalDecodeQuantizedFullyConnected(
     return std::nullopt;
   }
   const ml_drift::BHWC src_shape = src.tensor_desc.GetBHWCShape();
-  if (src_shape.b != 1 || src_shape.h != 1 || src_shape.w != 1) {
+  if (src_shape.b != 1 || src_shape.h != 1 || src_shape.w < 1 ||
+      src_shape.w > MetalDecodeFcMaxTokens()) {
     return std::nullopt;
   }
   if (weights.shape.h != 1 || weights.shape.w != 1 || weights.shape.o <= 0 ||
@@ -829,16 +986,6 @@ TryAddMetalDecodeQuantizedFullyConnected(
   }
   if (!weights.scale.has_value() || weights.scale_zp_shape.h != 1 ||
       weights.scale_zp_shape.w != 1 || weights.scale_zp_shape.o <= 1) {
-    return std::nullopt;
-  }
-  // FP32 scales hold FP16-subnormal values. With FP16 math this kernel narrows
-  // them to `half4`, which keeps them normal only after the INT8 `* 16`
-  // rescale (`InputPrescaleShift`); INT4 and INT2 have no rescale, so leave
-  // them to the FP32-scale hoisted kernel.
-  if (weights.scale->tensor_desc.GetDataType() ==
-          ml_drift::DataType::kFloat32 &&
-      InputPrescaleShift(src_dtype, weights.desc.type) == 0 &&
-      src_dtype == ml_drift::DataType::kFloat16) {
     return std::nullopt;
   }
   const int src_slices = ml_drift::DivideRoundUp(weights.shape.i, 4);
