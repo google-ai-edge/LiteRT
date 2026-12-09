@@ -146,6 +146,22 @@ void AbslStringify(Sink& sink, BackendType v) {
   absl::Format(&sink, "%s(%d)", name, static_cast<int>(v));
 }
 
+const char* BackendTypeToIrName(BackendType type) {
+  switch (type) {
+    case BackendType::kGpuBackend:
+      return "GPU";
+    case BackendType::kDspBackend:
+      return "DSP";
+    case BackendType::kLpaiBackend:
+      return "LPAI";
+    case BackendType::kHtpBackend:
+    case BackendType::kIrBackend:
+    case BackendType::kUndefinedBackend:
+      return "HTP";
+  }
+  return "HTP";
+}
+
 template <typename Sink>
 void AbslStringify(Sink& sink, Profiling v) {
   absl::string_view name = "Unknown";

@@ -81,6 +81,19 @@ struct CacheEntry {
   TensorDescriptor tensor_desc;
 };
 
+// Identifies the backing constant buffer of a TFLite tensor without reading
+// its weight bytes. Inline FlatBuffer buffers (`model->buffers()`) and
+// external weight buffers (`Tensor.external_buffer`) live in distinct ID
+// spaces and are tagged separately.
+struct ConstantBufferId {
+  enum class Source : uint8_t {
+    kInlineBuffer = 1,
+    kExternalBuffer = 2,
+  };
+  Source source = Source::kInlineBuffer;
+  uint64_t id = 0;
+};
+
 // Options for generating a unique model identifier for the weight cache.
 // Pack the struct to prevent hashing uninitialized alignment padding bytes.
 #pragma pack(push, 1)
@@ -192,21 +205,24 @@ class SerializationWeightCache {
   }
 
   // A general helper function for generating a unique model + runtime options
-  // for the cache. Users may choose to use this function to generate a unique
-  // identifier for their cache or they may choose to use their own custom
-  // logic. When `is_extra_constant_tensor` is provided, any tensor index for
-  // which it returns true has its byte size included in the cache identifier
-  // hash as a constant weight regardless of its current `allocation_type` (for
-  // example, externalized weights whose `allocation_type` may transition across
+  // identifier for the weight cache. Users may choose to use this function to
+  // generate a unique identifier for their cache or they may choose to use
+  // their own custom logic. When `get_constant_buffer_id` is provided, any
+  // tensor index for which it returns a `ConstantBufferId` is treated as a
+  // constant weight regardless of its current `allocation_type` (for example,
+  // externalized weights whose `allocation_type` may transition across
   // `kTfLiteArenaRw`, `kTfLiteMmapRo`, and `kTfLiteCustom` during
-  // initialization).
+  // initialization), and its buffer source + ID are hashed into the key without
+  // reading weight bytes. Non-constant activation/KV-cache sizes are ignored so
+  // identical-weight subgraphs (e.g. `prefill_64` and `prefill_128`) and
+  // cross-context-length runs share a single packed weight cache on disk.
   static uint64_t GenerateUniqueModelIdentifier(
       absl::string_view model_token, TfLiteContext* context,
       const TfLiteDelegateParams* delegate_params,
       absl::string_view serialization_prefix,
       const ModelIdentifierOptions& options,
-      std::optional<absl::FunctionRef<bool(size_t)>> is_extra_constant_tensor =
-          std::nullopt);
+      std::optional<absl::FunctionRef<std::optional<ConstantBufferId>(size_t)>>
+          get_constant_buffer_id = std::nullopt);
 
  private:
   friend class SerializationWeightCacheTestPeer;
