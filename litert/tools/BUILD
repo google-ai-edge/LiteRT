@@ -241,6 +241,7 @@ litert_bin(
     visibility = ["//litert:litert_public"],
     deps = [
         ":apply_plugin_runtimecapi",
+        ":convert_quant_to_float",
         ":outstream",
         "//litert/c:litert_common",
         "//litert/cc:litert_expected",
@@ -300,6 +301,7 @@ litert_bin(
     visibility = ["//litert:litert_public"],
     deps = [
         ":apply_plugin_runtimecapi",
+        ":convert_quant_to_float",
         ":outstream",
         "//litert/c:litert_common",
         "//litert/cc:litert_expected",
@@ -355,6 +357,7 @@ litert_bin(
     ],
     deps = [
         ":apply_plugin_runtimecapi",
+        ":convert_quant_to_float",
         ":outstream",
         "//litert/c:litert_common",
         "//litert/cc:litert_expected",
@@ -462,6 +465,7 @@ cc_binary(
     ],
     deps = [
         ":apply_plugin_runtimecapi",
+        ":convert_quant_to_float",
         ":outstream",
         "//litert/c:litert_common",
         "//litert/cc:litert_expected",
@@ -1241,4 +1245,30 @@ litert_bin(
     linkopts = ["-lm"],
     ungrte = True,
     deps = ["//litert/tools/vision_eval:runner"],
+)
+
+cc_library(
+    name = "convert_quant_to_float",
+    srcs = ["convert_quant_to_float.cc"],
+    hdrs = ["convert_quant_to_float.h"],
+    deps = [
+        "//litert/cc:litert_buffer_ref",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_macros",
+        "//litert/core/util:flatbuffer_tools",
+        "//tflite/kernels/internal:tensor_utils",
+        "//tflite/schema:schema_fbs",
+        "@com_google_absl//absl/container:flat_hash_set",
+    ],
+)
+
+cc_test(
+    name = "convert_quant_to_float_test",
+    srcs = ["convert_quant_to_float_test.cc"],
+    deps = [
+        ":convert_quant_to_float",
+        "//litert/core/util:flatbuffer_tools",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+    ],
 )

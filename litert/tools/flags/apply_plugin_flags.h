@@ -28,6 +28,8 @@
 
 ABSL_DECLARE_FLAG(std::string, cmd);
 
+ABSL_DECLARE_FLAG(bool, strip_quant);
+
 ABSL_DECLARE_FLAG(::litert::tools::IntList, subgraphs);
 
 // Compiler plugin partition strategy flag.

@@ -36,6 +36,10 @@
 ABSL_FLAG(std::string, cmd, "partition",
           "Routine to run (apply, partition, compile, info, noop).");
 
+ABSL_FLAG(bool, strip_quant, false,
+          "If true, convert every quantized tensor and constant in the input "
+          "model to FLOAT32 (Q/DQ ops become Casts) before the plugin runs.");
+
 ABSL_FLAG(::litert::tools::IntList, subgraphs, ::litert::tools::IntList{},
           "If provides, only the subgraphs with the given indices "
           "are applied with the plugin.");
