@@ -1,0 +1,290 @@
+// Copyright 2026 Google LLC.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#ifndef THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_ROTATED_LINEAR_PROLOGUE_REFERENCE_H_
+#define THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_ROTATED_LINEAR_PROLOGUE_REFERENCE_H_
+
+// Pure host C++17 reference for trtllm/rotated_linear_prologue.h, with zero
+// CUDA dependency. Reproduces the exact FP32 fmaf accumulation order, dynamic
+// INT8 quantizer, CTA/warp row_sum reduction order, and BF16 round-to-nearest-
+// even conversion of rotated_linear_prologue.cu so all three outputs
+// (activation, row_scale, row_sum) match bit-for-bit.
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+namespace litert::nvidia::rotated_linear_prologue_reference {
+
+inline constexpr int kWarpSize = 32;
+inline constexpr int kThreads = 256;
+inline constexpr int kWarps = kThreads / kWarpSize;
+inline constexpr int32_t kMaxInputSize = 8192;
+inline constexpr int32_t kMaxFactor = 256;
+
+inline constexpr int32_t kQuantNone = 0;
+inline constexpr int32_t kQuantMain = 1;
+inline constexpr int32_t kQuantAll = 2;
+
+inline constexpr int32_t kEmitDequantized = 0;
+inline constexpr int32_t kEmitInteger = 1;
+
+struct Shape {
+  int32_t rows = 0;
+  int32_t input_size = 0;
+  int32_t d = 0;
+  int32_t two_stage = 0;
+  int32_t quant = kQuantMain;
+  int32_t emit = kEmitDequantized;
+};
+
+struct DynamicInt8 {
+  float scale = 0.0f;
+  float zero_point = 0.0f;
+  std::vector<float> integers;  // q - zero_point in [-255, 255]
+};
+
+struct Output {
+  std::vector<uint16_t> activation_bf16;  // [rows, input_size]
+  std::vector<float> row_scale;           // [rows]
+  std::vector<float> row_sum;             // [rows]
+};
+
+inline bool Supports(const Shape& shape) {
+  if (shape.rows < 1 || shape.input_size < 1 ||
+      shape.input_size > kMaxInputSize ||
+      (shape.two_stage != 0 && shape.two_stage != 1) ||
+      shape.quant < kQuantNone || shape.quant > kQuantAll ||
+      (shape.emit != kEmitDequantized && shape.emit != kEmitInteger)) {
+    return false;
+  }
+  if (shape.d == 0) {
+    return shape.two_stage == 0;
+  }
+  if (shape.d < 1 || shape.d > kMaxFactor || shape.input_size % shape.d != 0) {
+    return false;
+  }
+  const int32_t m = shape.input_size / shape.d;
+  if (shape.two_stage != 0 && m > kMaxFactor) {
+    return false;
+  }
+  return true;
+}
+
+// FP32 -> BF16 bits, round to nearest even.
+inline uint16_t FloatToBf16Bits(float value) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &value, sizeof(bits));
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return static_cast<uint16_t>((bits >> 16) | 0x0040u);
+  }
+  const uint32_t rounding = 0x7fffu + ((bits >> 16) & 1u);
+  return static_cast<uint16_t>((bits + rounding) >> 16);
+}
+
+inline float Bf16BitsToFloat(uint16_t bits) {
+  const uint32_t wide = static_cast<uint32_t>(bits) << 16;
+  float value = 0.0f;
+  std::memcpy(&value, &wide, sizeof(value));
+  return value;
+}
+
+// Rounds to nearest integer with ties to even, independent of host FPU
+// rounding mode, canonicalizing -0.0f to +0.0f.
+inline float RoundHalfToEven(float value) {
+  const float floor_val = std::floor(value);
+  const float rest = value - floor_val;
+  float rounded = floor_val;
+  if (rest > 0.5f) {
+    rounded = floor_val + 1.0f;
+  } else if (rest == 0.5f) {
+    rounded = std::fmod(floor_val, 2.0f) == 0.0f ? floor_val : floor_val + 1.0f;
+  }
+  return rounded == 0.0f ? 0.0f : rounded;
+}
+
+inline float ClampInt8(float value) {
+  return std::fmin(std::fmax(value, -128.0f), 127.0f);
+}
+
+// Dynamic asymmetric INT8 quantizer matching rotated_linear_prologue.cu
+// bit-for-bit (explicit std::fma matching device fmaf).
+inline DynamicInt8 QuantizeDynamicInt8(const float* values, int32_t count) {
+  float rmin = 0.0f;
+  float rmax = 0.0f;
+  for (int32_t i = 0; i < count; ++i) {
+    rmin = std::fmin(rmin, values[i]);
+    rmax = std::fmax(rmax, values[i]);
+  }
+  const float range = rmax - rmin;
+  const float scale = range / 255.0f;
+  const float inv = 255.0f / std::fmax(range, 1e-30f);
+  const float zp = ClampInt8(RoundHalfToEven(std::fma(-rmin, inv, -128.0f)));
+  DynamicInt8 result;
+  result.scale = scale;
+  result.zero_point = zp;
+  result.integers.resize(static_cast<size_t>(count));
+  for (int32_t i = 0; i < count; ++i) {
+    const float q = ClampInt8(RoundHalfToEven(std::fma(values[i], inv, zp)));
+    result.integers[static_cast<size_t>(i)] = q - zp;
+  }
+  return result;
+}
+
+// Reproduces rotated_linear_prologue.cu's per-thread strided accumulation,
+// warp __shfl_down_sync reduction (offsets 16..1), and ascending warp sum.
+inline float RowSumInKernelOrder(const float* values, int32_t count) {
+  float per_thread[kThreads];
+  for (int t = 0; t < kThreads; ++t) {
+    float acc = 0.0f;
+    for (int32_t k = t; k < count; k += kThreads) {
+      acc += values[k];
+    }
+    per_thread[t] = acc;
+  }
+  float total = 0.0f;
+  for (int w = 0; w < kWarps; ++w) {
+    float lanes[kWarpSize];
+    for (int lane = 0; lane < kWarpSize; ++lane) {
+      lanes[lane] = per_thread[w * kWarpSize + lane];
+    }
+    for (int offset = kWarpSize / 2; offset > 0; offset /= 2) {
+      for (int lane = 0; lane < offset; ++lane) {
+        lanes[lane] += lanes[lane + offset];
+      }
+    }
+    total += lanes[0];
+  }
+  return total;
+}
+
+// Computes the FP32 rotated row for one BF16 input row in exact kernel fmaf
+// order (including per-stage dynamic INT8 quantization when quant == QuantAll).
+inline std::vector<float> RotateRowInKernelOrder(const uint16_t* x_row_bf16,
+                                                 const float* rot_d,
+                                                 const float* rot_m,
+                                                 const Shape& shape) {
+  const int32_t n = shape.input_size;
+  std::vector<float> buf_a(static_cast<size_t>(n));
+  for (int32_t k = 0; k < n; ++k) {
+    buf_a[static_cast<size_t>(k)] = Bf16BitsToFloat(x_row_bf16[k]);
+  }
+  if (shape.d == 0) {
+    return buf_a;
+  }
+  const int32_t d = shape.d;
+  const int32_t m = n / d;
+  const bool quant_all = (shape.quant == kQuantAll);
+
+  // Stage d: y[b][o] = sum_{i=0..d-1} in[b][i] * rot_d[o * d + i].
+  std::vector<float> buf_b(static_cast<size_t>(n));
+  for (int32_t b = 0; b < m; ++b) {
+    const float* in = buf_a.data() + static_cast<size_t>(b) * d;
+    DynamicInt8 q;
+    if (quant_all) {
+      q = QuantizeDynamicInt8(in, d);
+      in = q.integers.data();
+    }
+    float* out = buf_b.data() + static_cast<size_t>(b) * d;
+    for (int32_t o = 0; o < d; ++o) {
+      const float* rot_row = rot_d + static_cast<size_t>(o) * d;
+      float acc = 0.0f;
+      for (int32_t i = 0; i < d; ++i) {
+        acc = std::fma(in[i], rot_row[i], acc);
+      }
+      if (quant_all) {
+        acc *= q.scale;
+      }
+      out[o] = acc;
+    }
+  }
+  if (shape.two_stage == 0) {
+    return buf_b;
+  }
+
+  // Stage m: z[p][j] = sum_{k=0..m-1} rot_m[p * m + k] * in[k][j].
+  std::vector<float> col(static_cast<size_t>(m));
+  std::vector<float> col_scales(static_cast<size_t>(d), 1.0f);
+  if (quant_all) {
+    for (int32_t j = 0; j < d; ++j) {
+      for (int32_t k = 0; k < m; ++k) {
+        col[static_cast<size_t>(k)] = buf_b[static_cast<size_t>(k) * d + j];
+      }
+      const DynamicInt8 q = QuantizeDynamicInt8(col.data(), m);
+      col_scales[static_cast<size_t>(j)] = q.scale;
+      for (int32_t k = 0; k < m; ++k) {
+        buf_b[static_cast<size_t>(k) * d + j] =
+            q.integers[static_cast<size_t>(k)];
+      }
+    }
+  }
+  for (int32_t p = 0; p < m; ++p) {
+    const float* rot_row = rot_m + static_cast<size_t>(p) * m;
+    for (int32_t j = 0; j < d; ++j) {
+      float acc = 0.0f;
+      for (int32_t k = 0; k < m; ++k) {
+        acc = std::fma(rot_row[k], buf_b[static_cast<size_t>(k) * d + j], acc);
+      }
+      if (quant_all) {
+        acc *= col_scales[static_cast<size_t>(j)];
+      }
+      buf_a[static_cast<size_t>(p) * d + j] = acc;
+    }
+  }
+  return buf_a;
+}
+
+// End-to-end reference matching LiteRtNvidiaLaunchRotatedLinearPrologue
+// bit-for-bit on all three outputs.
+inline Output RunPrologue(const Shape& shape, const uint16_t* x_bf16,
+                          const float* rot_d, const float* rot_m) {
+  const size_t total =
+      static_cast<size_t>(shape.rows) * static_cast<size_t>(shape.input_size);
+  Output out;
+  out.activation_bf16.resize(total);
+  out.row_scale.resize(static_cast<size_t>(shape.rows));
+  out.row_sum.resize(static_cast<size_t>(shape.rows));
+  const bool emit_int = (shape.emit == kEmitInteger);
+  for (int32_t r = 0; r < shape.rows; ++r) {
+    const size_t row_offset =
+        static_cast<size_t>(r) * static_cast<size_t>(shape.input_size);
+    const std::vector<float> rotated =
+        RotateRowInKernelOrder(x_bf16 + row_offset, rot_d, rot_m, shape);
+    out.row_sum[static_cast<size_t>(r)] =
+        RowSumInKernelOrder(rotated.data(), shape.input_size);
+    if (shape.quant == kQuantNone) {
+      out.row_scale[static_cast<size_t>(r)] = 1.0f;
+      for (int32_t k = 0; k < shape.input_size; ++k) {
+        out.activation_bf16[row_offset + k] =
+            FloatToBf16Bits(rotated[static_cast<size_t>(k)]);
+      }
+    } else {
+      const DynamicInt8 q =
+          QuantizeDynamicInt8(rotated.data(), shape.input_size);
+      out.row_scale[static_cast<size_t>(r)] = q.scale;
+      for (int32_t k = 0; k < shape.input_size; ++k) {
+        const float diff = q.integers[static_cast<size_t>(k)];
+        const float val = emit_int ? diff : (diff * q.scale);
+        out.activation_bf16[row_offset + k] = FloatToBf16Bits(val);
+      }
+    }
+  }
+  return out;
+}
+
+}  // namespace litert::nvidia::rotated_linear_prologue_reference
+
+#endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_ROTATED_LINEAR_PROLOGUE_REFERENCE_H_

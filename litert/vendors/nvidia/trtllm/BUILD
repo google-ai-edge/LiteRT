@@ -50,6 +50,7 @@ cuda_library(
         "quant_cache.cu",
         "quant_gemm.cu",
         "quant_linear.cu",
+        "rotated_linear_prologue.cu",
         "subbyte_gemm.cu",
         "subbyte_gemm_int8.cu",
         "subbyte_gemm_w8.cu",
@@ -73,6 +74,7 @@ cuda_library(
         "quant_cache.h",
         "quant_gemm.h",
         "quant_linear.h",
+        "rotated_linear_prologue.h",
         "subbyte_gemm.h",
         "tiled_attention.h",
     ],
@@ -117,6 +119,7 @@ cc_library(
         "quant_cache.h",
         "quant_gemm.h",
         "quant_linear.h",
+        "rotated_linear_prologue.h",
         "subbyte_gemm.h",
         "tiled_attention.h",
     ],
@@ -1048,6 +1051,45 @@ cc_test(
     deps = [
         ":gemma4_head_kernels",
         ":moe_sbr_reference",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
+# Host reference of the rotated_linear prologue kernel, zero CUDA dependency.
+cc_library(
+    name = "rotated_linear_prologue_reference",
+    testonly = 1,
+    hdrs = ["rotated_linear_prologue_reference.h"],
+)
+
+cc_test(
+    name = "rotated_linear_prologue_reference_test",
+    srcs = ["rotated_linear_prologue_reference_test.cc"],
+    deps = [
+        ":rotated_linear_prologue_reference",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "rotated_linear_prologue_test",
+    srcs = ["rotated_linear_prologue_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":gemma4_head_kernels",
+        ":rotated_linear_prologue_reference",
         "@com_google_googletest//:gtest_main",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",
