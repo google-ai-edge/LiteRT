@@ -15,6 +15,7 @@
 #ifndef THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_ROTATED_LINEAR_PROLOGUE_H_
 #define THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_ROTATED_LINEAR_PROLOGUE_H_
 
+#include <cstddef>
 #include <cstdint>
 
 #include "cuda_runtime_api.h"
@@ -82,5 +83,97 @@ extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearPrologue(
     const LiteRtNvidiaRotatedLinearPrologueShape* shape, const void* x,
     const float* rot_d, const float* rot_m, void* activation, float* row_scale,
     float* row_sum, cudaStream_t stream);
+
+// Output format of LiteRtNvidiaLaunchRotatedLinearRotation.
+enum LiteRtNvidiaRotatedLinearRotationOut : int32_t {
+  // FP32 [rows, input_size] rotated rows plus optional per-tile (min, max)
+  // pairs [rows, tiles, 2] for downstream group GEMV quantization.
+  kLiteRtNvidiaRotatedLinearRotationOutFp32 = 0,
+  // BF16 [rows, input_size] rounded once at the end, no tile ranges
+  // (bit-identical to LiteRtNvidiaLaunchRotatedLinearPrologue with
+  // quant == None).
+  kLiteRtNvidiaRotatedLinearRotationOutBf16 = 1,
+};
+
+// Shape and output format of LiteRtNvidiaLaunchRotatedLinearRotation.
+struct LiteRtNvidiaRotatedLinearRotationShape {
+  int32_t rows;        // >= 1
+  int32_t input_size;  // I: 1 <= I <= 8192
+  int32_t d;           // 1 <= d <= 256 and I % d == 0
+  int32_t two_stage;   // 0 or 1; if 1, m = I / d <= 256
+  int32_t out_format;  // LiteRtNvidiaRotatedLinearRotationOut in {0, 1}
+};
+
+// Whether LiteRtNvidiaLaunchRotatedLinearRotation supports `shape`.
+extern "C" bool LiteRtNvidiaRotatedLinearRotationSupports(
+    const LiteRtNvidiaRotatedLinearRotationShape* shape);
+
+// Row-stride padding multiple (in (min, max) pairs) for `tile_ranges` emitted
+// by LiteRtNvidiaLaunchRotatedLinearRotation. Each row occupies
+// `((tiles + 15) / 16) * 16` pairs, with (0.0f, 0.0f) written by tile 0 into
+// the trailing padding slots [tiles, padded_tiles).
+constexpr int32_t kLiteRtNvidiaRotatedLinearTileRangePad = 16;
+
+// Number of output-column tiles (grid.y) used by
+// LiteRtNvidiaLaunchRotatedLinearRotation for `shape`, or 0 if unsupported.
+// Callers size `tile_ranges` as `rows * roundup(tiles, 16) * 2` floats when
+// out_format == Fp32 and tile_ranges != nullptr.
+extern "C" int32_t LiteRtNvidiaRotatedLinearRotationTiles(
+    const LiteRtNvidiaRotatedLinearRotationShape* shape);
+
+// Overrides the column-tile count for tests: > 0 forces min(forced, max_tiles)
+// (clamped to >= 1); <= 0 restores automatic selection.
+extern "C" void LiteRtNvidiaSetRotatedLinearRotationTilesForTest(
+    int32_t forced_tiles);
+
+// Shared-memory layout of the vectorized column-tiled rotation body
+// (RotationTileFastBody in rotated_linear_rotation.cuh) for one launch.
+struct LiteRtNvidiaRotatedLinearRotationPlan {
+  int32_t swizzle;       // 1 when d % 32 == 0: the staged row is XOR-swizzled
+  int32_t small_cta;     // 1 when a tile's work fits a 128-thread CTA
+  int32_t x_stride4;     // float4 row stride of the staged input row [m, d]
+  int32_t tile_stride4;  // float4 row stride of the stage-d tile (0: one stage)
+  int32_t rd_stride4;    // float4 row stride of staged rot_d rows (0: global)
+  int32_t rm_stride4;    // float4 row stride of staged rot_m (0: global)
+  size_t smem_bytes;     // dynamic shared memory of a CTA
+};
+
+// Plans the vectorized body for `shape` split into `tiles` column tiles with
+// at most `smem_budget` bytes of dynamic shared memory per CTA (clamped to
+// the kernels' 64 KiB maximum): the row and stage-d tile always, then this
+// tile's rot_d rows and rot_m while they fit. Returns false, leaving `plan`
+// untouched, when the vectorized body does not apply: unsupported shape,
+// `tiles` outside [1, d / 4], d or (two-stage) m not a multiple of 4,
+// operands not aligned as LiteRtNvidiaLaunchRotatedLinearRotation documents,
+// or the row and tile alone exceeding the budget.
+extern "C" bool LiteRtNvidiaPlanRotatedLinearRotation(
+    const LiteRtNvidiaRotatedLinearRotationShape* shape, const void* x,
+    const float* rot_d, const float* rot_m, const void* output, int32_t tiles,
+    size_t smem_budget, LiteRtNvidiaRotatedLinearRotationPlan* plan);
+
+// Column-tiled 1- or 2-stage Kronecker rotation launch:
+//   grid = (rows, tiles), splitting output columns [0, d) across CTAs without
+//   redundant work or cross-CTA dependencies.
+//   x           BF16 [rows, I]
+//   rot_d       FP32 [d, d] row-major (required)
+//   rot_m       FP32 [m, m] row-major (required when two_stage != 0)
+//   output      FP32 [rows, I] (out_format == Fp32) or BF16 [rows, I] (Bf16);
+//               must not alias `x` (out-of-place only; rejected if output == x)
+//   tile_ranges FP32 [rows, roundup(tiles, 16), 2] or nullptr (must be nullptr
+//               when out_format == Bf16): per-tile (min, max) pairs clamped to
+//               include 0 (min <= 0, max >= 0), padded to a multiple of 16
+//               pairs per row with (0.0f, 0.0f) written by tile 0.
+//   tiles       0 selects LiteRtNvidiaRotatedLinearRotationTiles(shape);
+//               > 0 launches that exact column-tile count, validated against
+//               [1, max_tiles] where max_tiles = (d % 4 == 0) ? d / 4 : d.
+// Alignment: the vectorized fast path requires 16-byte alignment for `rot_d`,
+// `rot_m`, and FP32 `output` (and 8-byte alignment for `x` and BF16 `output`);
+// unaligned pointers fall back to the scalar tiled kernel.
+// Every element uses the exact ascending fmaf chain of
+// LiteRtNvidiaLaunchRotatedLinearPrologue.
+extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearRotation(
+    const LiteRtNvidiaRotatedLinearRotationShape* shape, const void* x,
+    const float* rot_d, const float* rot_m, void* output, float* tile_ranges,
+    int32_t tiles, cudaStream_t stream);
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_ROTATED_LINEAR_PROLOGUE_H_

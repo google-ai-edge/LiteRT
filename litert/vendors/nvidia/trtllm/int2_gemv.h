@@ -15,6 +15,7 @@
 #ifndef THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_INT2_GEMV_H_
 #define THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_INT2_GEMV_H_
 
+#include <cstddef>
 #include <cstdint>
 
 #include "driver_types.h"
@@ -57,6 +58,18 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16SubbytePerChannelGemvRowsNormed(
     const float* norm_scale, float norm_eps, float norm_multiplier,
     void* output, int bit_width, int rows, int input_size, int output_size,
     cudaStream_t stream);
+
+// Same as LiteRtNvidiaLaunchBf16SubbytePerChannelGemvRowsNormed, with optional
+// FP32 output (output_fp32 == 1 writes FP32 values directly without BF16
+// rounding) and/or FP32 per-channel scales (scales_fp32 == 1 reads float
+// scales instead of BF16). output_fp32 and scales_fp32 must each be 0 or 1.
+// When norm_scale is null, bit_width may be 2, 4, or 8; when norm_scale is
+// non-null, bit_width must be 4.
+extern "C" cudaError_t LiteRtNvidiaLaunchBf16SubbytePerChannelGemvRowsEx(
+    const void* activation, const uint8_t* packed_weights, const void* scales,
+    const float* norm_scale, float norm_eps, float norm_multiplier,
+    void* output, int bit_width, int rows, int input_size, int output_size,
+    int output_fp32, int scales_fp32, cudaStream_t stream);
 
 // Overrides LITERT_NVIDIA_SUBBYTE_GEMV_ADAPTIVE_TILES for tests: 0 forces
 // fixed 8-channel blocks, > 0 enables adaptive single-row block sizing, < 0
@@ -123,9 +136,12 @@ struct LiteRtNvidiaSubbyteGemvGroupMember {
   int32_t output_stride;  // elements per row (>= output_offset + output_size)
   int32_t output_offset;  // column offset (>= 0)
   // 0 or 1; when 1 (DynamicInt8 modes only), adds fmaf(0.5f * s[n], row_sum, t)
-  // in FP32 before the single final BF16 rounding, where row_sum is the FP32
-  // sum of the float activation row in fixed per-thread/warp reduction order.
+  // in FP32 before the final store, where row_sum is the FP32 sum of the float
+  // activation row in fixed per-thread/warp reduction order.
   int32_t centered;
+  // 0 or 1; when 1, writes FP32 `t` directly to `output` (float*) without BF16
+  // rounding; when 0, writes BF16 (`__nv_bfloat16*`).
+  int32_t output_fp32;
 };
 
 // Computes `num_members` mixed-bit-width per-channel subbyte GEMVs sharing
@@ -142,5 +158,59 @@ struct LiteRtNvidiaSubbyteGemvGroupMember {
 extern "C" cudaError_t LiteRtNvidiaLaunchBf16SubbyteGemvGroup(
     const LiteRtNvidiaSubbyteGemvGroupMember* members, int num_members,
     int rows, int input_size, cudaStream_t stream);
+
+// One key of a rotated group: a Kronecker rotation of the group's input row,
+// as LiteRtNvidiaLaunchRotatedLinearRotation computes it.
+struct LiteRtNvidiaRotatedGroupKey {
+  const float* rot_d;  // FP32 [d, d] row-major
+  const float* rot_m;  // FP32 [m, m] row-major, m = input_size / d (two-stage)
+  float* rotated;      // FP32 [input_size]: the rotated row (workspace)
+  // FP32 [roundup(tiles, 16), 2]: the row's per-tile (min, max) (workspace).
+  float* tile_ranges;
+  int32_t d;
+  int32_t two_stage;  // 0 or 1
+  int32_t tiles;      // column tiles of the rotation
+};
+
+// Bytes of the state of LiteRtNvidiaLaunchRotatedGroupFused: device memory
+// that is zero before the first launch. Each launch leaves words 0 and 1
+// zero again; word 2 counts the column tiles that GEMV blocks computed in
+// place of tile CTAs that were not running (a diagnostic, never reset).
+// Launches that share a state must not overlap.
+extern "C" size_t LiteRtNvidiaRotatedGroupFusedStateBytes();
+
+// The rotation of each key (LiteRtNvidiaLaunchRotatedLinearRotation with
+// FP32 output and tile ranges, into key.rotated and key.tile_ranges) and
+// LiteRtNvidiaLaunchBf16SubbyteGemvGroup over `members` in one launch:
+// `rotated`, `tile_ranges` and the members' outputs get the same bits as
+// from those launches. `x` is the BF16 input row [input_size]. Every member
+// is kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8 with `activation` one key's
+// `rotated`, and that key's `tile_ranges` and `tiles`. Members beyond the
+// first kLiteRtNvidiaSubbyteGemvGroupMaxMembers are a group launch behind
+// the fused one.
+//
+// Returns cudaErrorNotSupported, having launched nothing, where the fused
+// launch does not apply and the caller issues the separate launches: rows
+// != 1, a null state, more than 4 keys or 32 tiles in all, a key whose d is
+// not a multiple of 32 or whose operands the vectorized rotation does not
+// take (LiteRtNvidiaPlanRotatedLinearRotation within 44 KiB of shared
+// memory), a member that is not over a key, or
+// LITERT_NVIDIA_ROTATED_GROUP_FUSED_LAUNCH=0 in the environment.
+extern "C" cudaError_t LiteRtNvidiaLaunchRotatedGroupFused(
+    const void* x, const LiteRtNvidiaRotatedGroupKey* keys, int num_keys,
+    const LiteRtNvidiaSubbyteGemvGroupMember* members, int num_members,
+    int rows, int input_size, void* state, cudaStream_t stream);
+
+// Overrides LITERT_NVIDIA_ROTATED_GROUP_FUSED_LAUNCH for tests: 0 disables
+// the fused launch, > 0 enables it, < 0 restores the environment variable
+// (default on).
+extern "C" void LiteRtNvidiaSetRotatedGroupFusedForTest(int32_t enabled);
+
+// For tests of the fused launch's recovery when tile CTAs are not running.
+// `help_after`: polls of the done mask before a GEMV block computes a
+// missing tile itself (< 0: the default). `skip_tile_mask`: tile CTAs that do
+// nothing, as if they were not running.
+extern "C" void LiteRtNvidiaSetRotatedGroupFusedDebugForTest(
+    int32_t help_after, uint32_t skip_tile_mask);
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_INT2_GEMV_H_
