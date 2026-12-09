@@ -25,14 +25,18 @@ namespace litert::nvidia {
 // TensorRT IPluginV3 wrapping LiteRtNvidiaLaunchRotatedLinearPrologue:
 //   inputs  x BF16 [..., I]; rot_d FP32 [d, d] when d > 0;
 //           rot_m FP32 [m, m] when two_stage is true (m = I / d)
-//   outputs activation BF16 [..., I], row_scale FP32 [..., 1],
-//           row_sum FP32 [..., 1]
+//   outputs activation BF16 [..., I];
+//           optional row_scale FP32 [..., 1] when emit_row_scale is true;
+//           optional row_sum FP32 [..., 1] when emit_row_sum is true.
 // `quant` selects LiteRtNvidiaRotatedLinearQuant; `emit` selects
 // LiteRtNvidiaRotatedLinearEmit (default 0: dequantized x_hat in BF16).
+// Declaring only consumed outputs prevents dead plugin outputs from aliasing
+// live activation buffers in TensorRT's memory planner.
 // Returns nullptr if parameters violate the kernel contract.
 nvinfer1::IPluginV3* CreateRotatedLinearProloguePlugin(
     int32_t d, bool two_stage, int32_t quant,
-    int32_t emit = kLiteRtNvidiaRotatedLinearEmitDequantized) noexcept;
+    int32_t emit = kLiteRtNvidiaRotatedLinearEmitDequantized,
+    bool emit_row_scale = false, bool emit_row_sum = false) noexcept;
 
 // Whether odml.rotated_linear lowering uses the prologue plugin instead of
 // TensorRT layers (LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_PROLOGUE, read once

@@ -129,6 +129,8 @@ struct PluginCase {
   bool two_stage;
   int32_t quant;
   int32_t emit;
+  bool emit_row_scale = true;
+  bool emit_row_sum = true;
 };
 
 struct PluginOutputs {
@@ -184,45 +186,56 @@ void BuildAndRunPlugin(const PluginCase& c, const std::vector<uint16_t>& x_bf16,
     plugin_inputs.push_back(rm_layer->getOutput(0));
   }
 
-  std::unique_ptr<nvinfer1::IPluginV3> plugin(
-      CreateRotatedLinearProloguePlugin(c.d, c.two_stage, c.quant, c.emit));
+  std::unique_ptr<nvinfer1::IPluginV3> plugin(CreateRotatedLinearProloguePlugin(
+      c.d, c.two_stage, c.quant, c.emit, c.emit_row_scale, c.emit_row_sum));
   ASSERT_NE(plugin, nullptr);
   auto* plugin_layer = tensorrt_rtx_1_5_0_99::AddPluginV3(
       *network, plugin_inputs.data(),
       static_cast<int32_t>(plugin_inputs.size()), *plugin);
   ASSERT_NE(plugin_layer, nullptr);
-  ASSERT_EQ(plugin_layer->getNbOutputs(), 3);
+  const int32_t expected_outputs =
+      1 + (c.emit_row_scale ? 1 : 0) + (c.emit_row_sum ? 1 : 0);
+  ASSERT_EQ(plugin_layer->getNbOutputs(), expected_outputs);
 
   auto* act_out = plugin_layer->getOutput(0);
-  auto* scale_out = plugin_layer->getOutput(1);
-  auto* sum_out = plugin_layer->getOutput(2);
+  auto* scale_out = c.emit_row_scale ? plugin_layer->getOutput(1) : nullptr;
+  auto* sum_out = c.emit_row_sum
+                      ? plugin_layer->getOutput(1 + (c.emit_row_scale ? 1 : 0))
+                      : nullptr;
   ASSERT_NE(act_out, nullptr);
-  ASSERT_NE(scale_out, nullptr);
-  ASSERT_NE(sum_out, nullptr);
-
   EXPECT_EQ(act_out->getType(), nvinfer1::DataType::kBF16);
-  EXPECT_EQ(scale_out->getType(), nvinfer1::DataType::kFLOAT);
-  EXPECT_EQ(sum_out->getType(), nvinfer1::DataType::kFLOAT);
   const nvinfer1::Dims act_dims = act_out->getDimensions();
-  const nvinfer1::Dims scale_dims = scale_out->getDimensions();
-  const nvinfer1::Dims sum_dims = sum_out->getDimensions();
   ASSERT_EQ(act_dims.nbDims, c.x_dims.nbDims);
-  ASSERT_EQ(scale_dims.nbDims, c.x_dims.nbDims);
-  ASSERT_EQ(sum_dims.nbDims, c.x_dims.nbDims);
   for (int32_t i = 0; i < c.x_dims.nbDims; ++i) {
     EXPECT_EQ(act_dims.d[i], c.x_dims.d[i]);
-    const int64_t expected_scalar_dim =
-        (i + 1 == c.x_dims.nbDims) ? 1 : c.x_dims.d[i];
-    EXPECT_EQ(scale_dims.d[i], expected_scalar_dim);
-    EXPECT_EQ(sum_dims.d[i], expected_scalar_dim);
   }
-
   act_out->setName("activation");
-  scale_out->setName("row_scale");
-  sum_out->setName("row_sum");
   network->markOutput(*act_out);
-  network->markOutput(*scale_out);
-  network->markOutput(*sum_out);
+
+  if (scale_out != nullptr) {
+    EXPECT_EQ(scale_out->getType(), nvinfer1::DataType::kFLOAT);
+    const nvinfer1::Dims scale_dims = scale_out->getDimensions();
+    ASSERT_EQ(scale_dims.nbDims, c.x_dims.nbDims);
+    for (int32_t i = 0; i < c.x_dims.nbDims; ++i) {
+      const int64_t expected_scalar_dim =
+          (i + 1 == c.x_dims.nbDims) ? 1 : c.x_dims.d[i];
+      EXPECT_EQ(scale_dims.d[i], expected_scalar_dim);
+    }
+    scale_out->setName("row_scale");
+    network->markOutput(*scale_out);
+  }
+  if (sum_out != nullptr) {
+    EXPECT_EQ(sum_out->getType(), nvinfer1::DataType::kFLOAT);
+    const nvinfer1::Dims sum_dims = sum_out->getDimensions();
+    ASSERT_EQ(sum_dims.nbDims, c.x_dims.nbDims);
+    for (int32_t i = 0; i < c.x_dims.nbDims; ++i) {
+      const int64_t expected_scalar_dim =
+          (i + 1 == c.x_dims.nbDims) ? 1 : c.x_dims.d[i];
+      EXPECT_EQ(sum_dims.d[i], expected_scalar_dim);
+    }
+    sum_out->setName("row_sum");
+    network->markOutput(*sum_out);
+  }
 
   std::unique_ptr<nvinfer1::IBuilderConfig> config(
       builder->createBuilderConfig());
@@ -248,8 +261,8 @@ void BuildAndRunPlugin(const PluginCase& c, const std::vector<uint16_t>& x_bf16,
   const size_t row_bytes = static_cast<size_t>(c.rows) * sizeof(float);
   ASSERT_TRUE(d_x.Allocate(act_bytes));
   ASSERT_TRUE(d_act.Allocate(act_bytes));
-  ASSERT_TRUE(d_scale.Allocate(row_bytes));
-  ASSERT_TRUE(d_sum.Allocate(row_bytes));
+  if (c.emit_row_scale) ASSERT_TRUE(d_scale.Allocate(row_bytes));
+  if (c.emit_row_sum) ASSERT_TRUE(d_sum.Allocate(row_bytes));
   ASSERT_EQ(
       cudaMemcpy(d_x.ptr, x_bf16.data(), act_bytes, cudaMemcpyHostToDevice),
       cudaSuccess);
@@ -258,33 +271,47 @@ void BuildAndRunPlugin(const PluginCase& c, const std::vector<uint16_t>& x_bf16,
   ASSERT_TRUE(stream.Create());
 
   out_plain->activation.assign(total, 0);
-  out_plain->row_scale.assign(static_cast<size_t>(c.rows), 0.0f);
-  out_plain->row_sum.assign(static_cast<size_t>(c.rows), 0.0f);
+  out_plain->row_scale.assign(
+      c.emit_row_scale ? static_cast<size_t>(c.rows) : 0, 0.0f);
+  out_plain->row_sum.assign(c.emit_row_sum ? static_cast<size_t>(c.rows) : 0,
+                            0.0f);
   {
     std::unique_ptr<nvinfer1::IExecutionContext> plain(
         engine->createExecutionContext());
     ASSERT_NE(plain, nullptr);
     ASSERT_TRUE(plain->setTensorAddress("x", d_x.ptr));
     ASSERT_TRUE(plain->setTensorAddress("activation", d_act.ptr));
-    ASSERT_TRUE(plain->setTensorAddress("row_scale", d_scale.ptr));
-    ASSERT_TRUE(plain->setTensorAddress("row_sum", d_sum.ptr));
+    if (c.emit_row_scale) {
+      ASSERT_TRUE(plain->setTensorAddress("row_scale", d_scale.ptr));
+    }
+    if (c.emit_row_sum) {
+      ASSERT_TRUE(plain->setTensorAddress("row_sum", d_sum.ptr));
+    }
     ASSERT_EQ(cudaMemsetAsync(d_act.ptr, 0, act_bytes, stream.stream),
               cudaSuccess);
-    ASSERT_EQ(cudaMemsetAsync(d_scale.ptr, 0, row_bytes, stream.stream),
-              cudaSuccess);
-    ASSERT_EQ(cudaMemsetAsync(d_sum.ptr, 0, row_bytes, stream.stream),
-              cudaSuccess);
+    if (c.emit_row_scale) {
+      ASSERT_EQ(cudaMemsetAsync(d_scale.ptr, 0, row_bytes, stream.stream),
+                cudaSuccess);
+    }
+    if (c.emit_row_sum) {
+      ASSERT_EQ(cudaMemsetAsync(d_sum.ptr, 0, row_bytes, stream.stream),
+                cudaSuccess);
+    }
     ASSERT_TRUE(plain->enqueueV3(stream.stream));
     ASSERT_EQ(cudaStreamSynchronize(stream.stream), cudaSuccess);
     ASSERT_EQ(cudaMemcpy(out_plain->activation.data(), d_act.ptr, act_bytes,
                          cudaMemcpyDeviceToHost),
               cudaSuccess);
-    ASSERT_EQ(cudaMemcpy(out_plain->row_scale.data(), d_scale.ptr, row_bytes,
-                         cudaMemcpyDeviceToHost),
-              cudaSuccess);
-    ASSERT_EQ(cudaMemcpy(out_plain->row_sum.data(), d_sum.ptr, row_bytes,
-                         cudaMemcpyDeviceToHost),
-              cudaSuccess);
+    if (c.emit_row_scale) {
+      ASSERT_EQ(cudaMemcpy(out_plain->row_scale.data(), d_scale.ptr, row_bytes,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+    }
+    if (c.emit_row_sum) {
+      ASSERT_EQ(cudaMemcpy(out_plain->row_sum.data(), d_sum.ptr, row_bytes,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+    }
   }
 
   if (!verify_whole_graph_capture) {
@@ -292,8 +319,10 @@ void BuildAndRunPlugin(const PluginCase& c, const std::vector<uint16_t>& x_bf16,
   }
 
   std::vector<uint16_t> cap_act(total, 0);
-  std::vector<float> cap_scale(static_cast<size_t>(c.rows), 0.0f);
-  std::vector<float> cap_sum(static_cast<size_t>(c.rows), 0.0f);
+  std::vector<float> cap_scale(
+      c.emit_row_scale ? static_cast<size_t>(c.rows) : 0, 0.0f);
+  std::vector<float> cap_sum(c.emit_row_sum ? static_cast<size_t>(c.rows) : 0,
+                             0.0f);
   {
     // TensorRT-RTX kWHOLE_GRAPH_CAPTURE leaves small internal host allocations
     // that HeapLeakChecker flags; scope the disabler strictly to the
@@ -309,20 +338,28 @@ void BuildAndRunPlugin(const PluginCase& c, const std::vector<uint16_t>& x_bf16,
     ASSERT_NE(captured, nullptr);
     ASSERT_TRUE(captured->setTensorAddress("x", d_x.ptr));
     ASSERT_TRUE(captured->setTensorAddress("activation", d_act.ptr));
-    ASSERT_TRUE(captured->setTensorAddress("row_scale", d_scale.ptr));
-    ASSERT_TRUE(captured->setTensorAddress("row_sum", d_sum.ptr));
+    if (c.emit_row_scale) {
+      ASSERT_TRUE(captured->setTensorAddress("row_scale", d_scale.ptr));
+    }
+    if (c.emit_row_sum) {
+      ASSERT_TRUE(captured->setTensorAddress("row_sum", d_sum.ptr));
+    }
 
     // Call 0 = plain, call 1 = capture, call 2 = replay.
     for (int call = 0; call < 3; ++call) {
       ASSERT_EQ(cudaMemsetAsync(d_act.ptr, 0, act_bytes, stream.stream),
                 cudaSuccess)
           << "before call " << call;
-      ASSERT_EQ(cudaMemsetAsync(d_scale.ptr, 0, row_bytes, stream.stream),
-                cudaSuccess)
-          << "before call " << call;
-      ASSERT_EQ(cudaMemsetAsync(d_sum.ptr, 0, row_bytes, stream.stream),
-                cudaSuccess)
-          << "before call " << call;
+      if (c.emit_row_scale) {
+        ASSERT_EQ(cudaMemsetAsync(d_scale.ptr, 0, row_bytes, stream.stream),
+                  cudaSuccess)
+            << "before call " << call;
+      }
+      if (c.emit_row_sum) {
+        ASSERT_EQ(cudaMemsetAsync(d_sum.ptr, 0, row_bytes, stream.stream),
+                  cudaSuccess)
+            << "before call " << call;
+      }
       ASSERT_EQ(cudaStreamSynchronize(stream.stream), cudaSuccess)
           << "before call " << call;
       ASSERT_TRUE(captured->enqueueV3(stream.stream))
@@ -334,12 +371,16 @@ void BuildAndRunPlugin(const PluginCase& c, const std::vector<uint16_t>& x_bf16,
     ASSERT_EQ(cudaMemcpy(cap_act.data(), d_act.ptr, act_bytes,
                          cudaMemcpyDeviceToHost),
               cudaSuccess);
-    ASSERT_EQ(cudaMemcpy(cap_scale.data(), d_scale.ptr, row_bytes,
-                         cudaMemcpyDeviceToHost),
-              cudaSuccess);
-    ASSERT_EQ(cudaMemcpy(cap_sum.data(), d_sum.ptr, row_bytes,
-                         cudaMemcpyDeviceToHost),
-              cudaSuccess);
+    if (c.emit_row_scale) {
+      ASSERT_EQ(cudaMemcpy(cap_scale.data(), d_scale.ptr, row_bytes,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+    }
+    if (c.emit_row_sum) {
+      ASSERT_EQ(cudaMemcpy(cap_sum.data(), d_sum.ptr, row_bytes,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+    }
   }
 
   EXPECT_EQ(cap_act, out_plain->activation);
@@ -348,6 +389,8 @@ void BuildAndRunPlugin(const PluginCase& c, const std::vector<uint16_t>& x_bf16,
   for (size_t r = 0; r < cap_scale.size(); ++r) {
     EXPECT_EQ(FloatBits(cap_scale[r]), FloatBits(out_plain->row_scale[r]))
         << "captured row_scale mismatch at row " << r;
+  }
+  for (size_t r = 0; r < cap_sum.size(); ++r) {
     EXPECT_EQ(FloatBits(cap_sum[r]), FloatBits(out_plain->row_sum[r]))
         << "captured row_sum mismatch at row " << r;
   }
@@ -366,15 +409,25 @@ void VerifyBitExactAgainstReference(const PluginCase& c,
       c.two_stage ? rot_m.data() : nullptr);
 
   ASSERT_EQ(got.activation.size(), expected.activation_bf16.size());
-  ASSERT_EQ(got.row_scale.size(), expected.row_scale.size());
-  ASSERT_EQ(got.row_sum.size(), expected.row_sum.size());
-  for (int32_t r = 0; r < c.rows; ++r) {
-    ASSERT_EQ(FloatBits(got.row_scale[static_cast<size_t>(r)]),
-              FloatBits(expected.row_scale[static_cast<size_t>(r)]))
-        << "row_scale mismatch at row " << r;
-    ASSERT_EQ(FloatBits(got.row_sum[static_cast<size_t>(r)]),
-              FloatBits(expected.row_sum[static_cast<size_t>(r)]))
-        << "row_sum mismatch at row " << r;
+  if (c.emit_row_scale) {
+    ASSERT_EQ(got.row_scale.size(), expected.row_scale.size());
+    for (int32_t r = 0; r < c.rows; ++r) {
+      ASSERT_EQ(FloatBits(got.row_scale[static_cast<size_t>(r)]),
+                FloatBits(expected.row_scale[static_cast<size_t>(r)]))
+          << "row_scale mismatch at row " << r;
+    }
+  } else {
+    EXPECT_TRUE(got.row_scale.empty());
+  }
+  if (c.emit_row_sum) {
+    ASSERT_EQ(got.row_sum.size(), expected.row_sum.size());
+    for (int32_t r = 0; r < c.rows; ++r) {
+      ASSERT_EQ(FloatBits(got.row_sum[static_cast<size_t>(r)]),
+                FloatBits(expected.row_sum[static_cast<size_t>(r)]))
+          << "row_sum mismatch at row " << r;
+    }
+  } else {
+    EXPECT_TRUE(got.row_sum.empty());
   }
   for (size_t i = 0; i < got.activation.size(); ++i) {
     ASSERT_EQ(got.activation[i], expected.activation_bf16[i])
@@ -473,58 +526,138 @@ TEST(RotatedLinearProloguePluginTest, RejectsInvalidFactoryAndCreatorArgs) {
       creator->createPlugin("p", &fc_bad_type, nvinfer1::TensorRTPhase::kBUILD),
       nullptr);
 
-  // Valid with explicit `emit`, and valid with omitted `emit` (defaults to 0).
-  std::array<nvinfer1::PluginField, 4> valid_fields = {{
+  // Valid with explicit `emit` / `emit_row_scale` / `emit_row_sum`, and valid
+  // with omitted optional fields (defaults to 0 -> 1 output).
+  int32_t emit_row_scale = 1;
+  int32_t emit_row_sum = 1;
+  std::array<nvinfer1::PluginField, 6> valid_fields = {{
       {"d", &d, nvinfer1::PluginFieldType::kINT32, 1},
       {"two_stage", &two_stage, nvinfer1::PluginFieldType::kINT32, 1},
       {"quant", &quant, nvinfer1::PluginFieldType::kINT32, 1},
       {"emit", &emit, nvinfer1::PluginFieldType::kINT32, 1},
+      {"emit_row_scale", &emit_row_scale, nvinfer1::PluginFieldType::kINT32, 1},
+      {"emit_row_sum", &emit_row_sum, nvinfer1::PluginFieldType::kINT32, 1},
   }};
   nvinfer1::PluginFieldCollection fc_valid{
       static_cast<int32_t>(valid_fields.size()), valid_fields.data()};
-  EXPECT_NE(std::unique_ptr<nvinfer1::IPluginV3>(creator->createPlugin(
-                "p", &fc_valid, nvinfer1::TensorRTPhase::kBUILD)),
-            nullptr);
+  std::unique_ptr<nvinfer1::IPluginV3> p_three(
+      creator->createPlugin("p", &fc_valid, nvinfer1::TensorRTPhase::kBUILD));
+  ASSERT_NE(p_three, nullptr);
+  EXPECT_EQ(static_cast<nvinfer1::IPluginV3OneBuild*>(
+                p_three->getCapabilityInterface(
+                    nvinfer1::PluginCapabilityType::kBUILD))
+                ->getNbOutputs(),
+            3);
 
   nvinfer1::PluginFieldCollection fc_default_emit{3, valid_fields.data()};
-  EXPECT_NE(std::unique_ptr<nvinfer1::IPluginV3>(creator->createPlugin(
-                "p", &fc_default_emit, nvinfer1::TensorRTPhase::kBUILD)),
+  std::unique_ptr<nvinfer1::IPluginV3> p_one(creator->createPlugin(
+      "p", &fc_default_emit, nvinfer1::TensorRTPhase::kBUILD));
+  ASSERT_NE(p_one, nullptr);
+  EXPECT_EQ(
+      static_cast<nvinfer1::IPluginV3OneBuild*>(
+          p_one->getCapabilityInterface(nvinfer1::PluginCapabilityType::kBUILD))
+          ->getNbOutputs(),
+      1);
+
+  // Reject out-of-range emit_row_scale / emit_row_sum.
+  int32_t bad_flag = 2;
+  std::array<nvinfer1::PluginField, 4> bad_scale_flag = {{
+      {"d", &d, nvinfer1::PluginFieldType::kINT32, 1},
+      {"two_stage", &two_stage, nvinfer1::PluginFieldType::kINT32, 1},
+      {"quant", &quant, nvinfer1::PluginFieldType::kINT32, 1},
+      {"emit_row_scale", &bad_flag, nvinfer1::PluginFieldType::kINT32, 1},
+  }};
+  nvinfer1::PluginFieldCollection fc_bad_scale{
+      static_cast<int32_t>(bad_scale_flag.size()), bad_scale_flag.data()};
+  EXPECT_EQ(creator->createPlugin("p", &fc_bad_scale,
+                                  nvinfer1::TensorRTPhase::kBUILD),
             nullptr);
+
+  std::array<nvinfer1::PluginField, 4> bad_sum_flag = {{
+      {"d", &d, nvinfer1::PluginFieldType::kINT32, 1},
+      {"two_stage", &two_stage, nvinfer1::PluginFieldType::kINT32, 1},
+      {"quant", &quant, nvinfer1::PluginFieldType::kINT32, 1},
+      {"emit_row_sum", &bad_flag, nvinfer1::PluginFieldType::kINT32, 1},
+  }};
+  nvinfer1::PluginFieldCollection fc_bad_sum{
+      static_cast<int32_t>(bad_sum_flag.size()), bad_sum_flag.data()};
+  EXPECT_EQ(
+      creator->createPlugin("p", &fc_bad_sum, nvinfer1::TensorRTPhase::kBUILD),
+      nullptr);
+
+  // Direct enqueue() pointer-aliasing rejection (runs without GPU).
+  auto* runtime = static_cast<nvinfer1::IPluginV3OneRuntime*>(
+      p_three->getCapabilityInterface(
+          nvinfer1::PluginCapabilityType::kRUNTIME));
+  ASSERT_NE(runtime, nullptr);
+  nvinfer1::PluginTensorDesc in_desc[3] = {};
+  in_desc[0].dims = nvinfer1::Dims{2, {4, 128}};
+  in_desc[0].type = nvinfer1::DataType::kBF16;
+  in_desc[1].dims = nvinfer1::Dims{2, {16, 16}};
+  in_desc[1].type = nvinfer1::DataType::kFLOAT;
+  in_desc[2].dims = nvinfer1::Dims{2, {8, 8}};
+  in_desc[2].type = nvinfer1::DataType::kFLOAT;
+  int dummy_in0 = 0, dummy_in1 = 0, dummy_in2 = 0;
+  int dummy_out0 = 0, dummy_out1 = 0, dummy_out2 = 0;
+  const void* in_ptrs[3] = {&dummy_in0, &dummy_in1, &dummy_in2};
+  // Output aliases input 0.
+  void* alias_in0[3] = {&dummy_in0, &dummy_out1, &dummy_out2};
+  EXPECT_NE(
+      runtime->enqueue(in_desc, nullptr, in_ptrs, alias_in0, nullptr, nullptr),
+      0);
+  // Output 1 aliases input 1.
+  void* alias_in1[3] = {&dummy_out0, &dummy_in1, &dummy_out2};
+  EXPECT_NE(
+      runtime->enqueue(in_desc, nullptr, in_ptrs, alias_in1, nullptr, nullptr),
+      0);
+  // Output 2 aliases output 1.
+  void* alias_out12[3] = {&dummy_out0, &dummy_out1, &dummy_out1};
+  EXPECT_NE(runtime->enqueue(in_desc, nullptr, in_ptrs, alias_out12, nullptr,
+                             nullptr),
+            0);
+  // Null output pointer rejected.
+  void* null_out[3] = {&dummy_out0, nullptr, &dummy_out2};
+  EXPECT_NE(
+      runtime->enqueue(in_desc, nullptr, in_ptrs, null_out, nullptr, nullptr),
+      0);
 }
 
 TEST(RotatedLinearProloguePluginTest, SerializesAndMatchesReferenceBitExact) {
   if (!HaveGpu()) GTEST_SKIP() << "No CUDA device available.";
   const PluginCase cases[] = {
-      // Unrotated (1 input), rank-3 decode & prefill.
+      // Unrotated (1 input), 1-output (activation only) and 3-output.
       {nvinfer1::Dims{3, {1, 1, 96}}, 1, 96, 0, false,
        kLiteRtNvidiaRotatedLinearQuantMain,
-       kLiteRtNvidiaRotatedLinearEmitDequantized},
+       kLiteRtNvidiaRotatedLinearEmitDequantized, false, false},
       {nvinfer1::Dims{3, {1, 128, 96}}, 128, 96, 0, false,
        kLiteRtNvidiaRotatedLinearQuantMain,
-       kLiteRtNvidiaRotatedLinearEmitInteger},
-      // 1-stage rotation (2 inputs), rank-2 and rank-4.
+       kLiteRtNvidiaRotatedLinearEmitInteger, true, true},
+      // 1-stage rotation (2 inputs), 1-output and 2-output (row_sum only).
       {nvinfer1::Dims{2, {1, 64}}, 1, 64, 16, false,
        kLiteRtNvidiaRotatedLinearQuantNone,
-       kLiteRtNvidiaRotatedLinearEmitDequantized},
+       kLiteRtNvidiaRotatedLinearEmitDequantized, false, false},
       {nvinfer1::Dims{4, {2, 1, 3, 64}}, 6, 64, 16, false,
        kLiteRtNvidiaRotatedLinearQuantAll,
-       kLiteRtNvidiaRotatedLinearEmitDequantized},
-      // 2-stage rotation (3 inputs), all 3 quant modes x both emit modes.
+       kLiteRtNvidiaRotatedLinearEmitDequantized, false, true},
+      // 2-stage rotation (3 inputs), 1-, 2-, and 3-output configs across modes.
       {nvinfer1::Dims{3, {1, 1, 128}}, 1, 128, 16, true,
        kLiteRtNvidiaRotatedLinearQuantNone,
-       kLiteRtNvidiaRotatedLinearEmitInteger},
+       kLiteRtNvidiaRotatedLinearEmitInteger, true, false},
       {nvinfer1::Dims{3, {1, 1, 128}}, 1, 128, 16, true,
        kLiteRtNvidiaRotatedLinearQuantMain,
-       kLiteRtNvidiaRotatedLinearEmitDequantized},
+       kLiteRtNvidiaRotatedLinearEmitDequantized, false, false},
       {nvinfer1::Dims{3, {1, 128, 128}}, 128, 128, 16, true,
        kLiteRtNvidiaRotatedLinearQuantMain,
-       kLiteRtNvidiaRotatedLinearEmitInteger},
+       kLiteRtNvidiaRotatedLinearEmitDequantized, false, true},
+      {nvinfer1::Dims{3, {1, 128, 128}}, 128, 128, 16, true,
+       kLiteRtNvidiaRotatedLinearQuantMain,
+       kLiteRtNvidiaRotatedLinearEmitInteger, true, true},
       {nvinfer1::Dims{3, {1, 128, 108}}, 128, 108, 12, true,
        kLiteRtNvidiaRotatedLinearQuantAll,
-       kLiteRtNvidiaRotatedLinearEmitDequantized},
+       kLiteRtNvidiaRotatedLinearEmitDequantized, false, true},
       {nvinfer1::Dims{3, {1, 3, 108}}, 3, 108, 12, true,
        kLiteRtNvidiaRotatedLinearQuantAll,
-       kLiteRtNvidiaRotatedLinearEmitInteger},
+       kLiteRtNvidiaRotatedLinearEmitInteger, true, true},
   };
 
   DeterministicRng rng(7777u);
@@ -560,22 +693,26 @@ TEST(RotatedLinearProloguePluginTest, SerializesAndMatchesReferenceBitExact) {
 TEST(RotatedLinearProloguePluginTest, WholeGraphCaptureMatchesUncaptured) {
   if (!HaveGpu()) GTEST_SKIP() << "No CUDA device available.";
   const PluginCase capture_cases[] = {
-      // Decode (1 row), 2-stage QuantMain emit=0.
+      // Decode (1 row), 2-stage QuantMain emit=0, 1-output (production path).
       {nvinfer1::Dims{3, {1, 1, 128}}, 1, 128, 16, true,
        kLiteRtNvidiaRotatedLinearQuantMain,
-       kLiteRtNvidiaRotatedLinearEmitDequantized},
-      // Prefill (128 rows), 2-stage QuantAll emit=1.
+       kLiteRtNvidiaRotatedLinearEmitDequantized, false, false},
+      // Prefill (128 rows), 2-stage QuantMain emit=0, 2-output (centered INT2).
+      {nvinfer1::Dims{3, {1, 128, 128}}, 128, 128, 16, true,
+       kLiteRtNvidiaRotatedLinearQuantMain,
+       kLiteRtNvidiaRotatedLinearEmitDequantized, false, true},
+      // Prefill (128 rows), 2-stage QuantAll emit=1, 3-output.
       {nvinfer1::Dims{3, {1, 128, 128}}, 128, 128, 16, true,
        kLiteRtNvidiaRotatedLinearQuantAll,
-       kLiteRtNvidiaRotatedLinearEmitInteger},
-      // Unrotated (1 input), QuantMain emit=0.
+       kLiteRtNvidiaRotatedLinearEmitInteger, true, true},
+      // Unrotated (1 input), QuantMain emit=0, 1-output.
       {nvinfer1::Dims{3, {1, 4, 96}}, 4, 96, 0, false,
        kLiteRtNvidiaRotatedLinearQuantMain,
-       kLiteRtNvidiaRotatedLinearEmitDequantized},
+       kLiteRtNvidiaRotatedLinearEmitDequantized, false, false},
       // Max input size (I = 8192 -> 64 KiB dynamic smem opt-in under capture).
       {nvinfer1::Dims{3, {1, 2, 8192}}, 2, 8192, 64, true,
        kLiteRtNvidiaRotatedLinearQuantMain,
-       kLiteRtNvidiaRotatedLinearEmitDequantized},
+       kLiteRtNvidiaRotatedLinearEmitDequantized, false, false},
   };
 
   DeterministicRng rng(31415u);

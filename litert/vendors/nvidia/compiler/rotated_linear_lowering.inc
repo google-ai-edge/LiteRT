@@ -86,6 +86,47 @@ std::vector<RotatedLinearRotation> rotated_linear_rotations_;
 // The FP32 constants of one value, by the bits of the value and the rank.
 std::map<std::pair<uint32_t, int>, nvinfer1::ITensor*> rotated_linear_scalars_;
 
+// Centered-INT2 consumers of a prologue activation key, discovered by
+// FindRotatedLinearRowSumKeys(subgraph) before lowering so an earlier
+// non-centered sibling sharing the same activation emits `row_sum`.
+struct RotatedLinearRowSumNeed {
+  int act_quant = 0;
+  uint32_t in_scale_bits = 0;
+  std::vector<float> rot_d;
+  std::vector<float> rot_m;
+};
+std::map<LiteRtTensor, std::vector<RotatedLinearRowSumNeed>>
+    rotated_linear_row_sum_needs_;
+
+bool SameFloatVectorBits(const std::vector<float>& a,
+                         const std::vector<float>& b) const {
+  return a.size() == b.size() &&
+         (a.empty() ||
+          std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
+}
+
+bool NeedRotatedLinearPrologueRowSum(LiteRtTensor x_tensor, int rot_d,
+                                     int rot_m, int act_quant,
+                                     uint32_t in_scale_bits) const {
+  auto it = rotated_linear_row_sum_needs_.find(x_tensor);
+  if (it == rotated_linear_row_sum_needs_.end()) {
+    return false;
+  }
+  const std::vector<float> empty;
+  const std::vector<float>& rd =
+      rot_d >= 0 ? rotated_linear_rotations_[rot_d].values : empty;
+  const std::vector<float>& rm =
+      rot_m >= 0 ? rotated_linear_rotations_[rot_m].values : empty;
+  for (const auto& need : it->second) {
+    if (need.act_quant == act_quant && need.in_scale_bits == in_scale_bits &&
+        SameFloatVectorBits(need.rot_d, rd) &&
+        SameFloatVectorBits(need.rot_m, rm)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 Expected<nvinfer1::ITensor*> RotatedLinearCheck(nvinfer1::ILayer* layer) {
   if (layer == nullptr || layer->getOutput(0) == nullptr) {
     return Error(kLiteRtStatusErrorCompilation,
@@ -299,6 +340,54 @@ bool CanUseRotatedLinearPrologue(
   return true;
 }
 
+// Pre-scans `subgraph` for centered-INT2 odml.rotated_linear ops eligible for
+// the prologue plugin so that any earlier sibling sharing the same activation
+// key declares `row_sum`, while non-centered prologues emit only `activation`
+// (zero dead plugin outputs).
+void FindRotatedLinearRowSumKeys(const Subgraph& subgraph) {
+  rotated_linear_row_sum_needs_.clear();
+  const RotatedLinearSwitches& switches = RotatedLinearEnvSwitches();
+  if (!switches.enabled || !RotatedLinearPrologueEnabled() ||
+      !Fp16ActivationsEnabled() ||
+      ModeFloatType() != nvinfer1::DataType::kBF16) {
+    return;
+  }
+  const size_t max_float_bytes = MaxTensorRtFullyConnectedWeightBytes();
+  for (const Op& op : subgraph.Ops()) {
+    if (op.Code() != kLiteRtOpCodeShloComposite ||
+        CompositeOpName(op) != kRotatedLinearCompositeName) {
+      continue;
+    }
+    RotatedLinearOp parsed;
+    if (ParseRotatedLinear(op, switches, &parsed, max_float_bytes) != nullptr ||
+        !parsed.CenteredWeight() ||
+        parsed.rows > std::numeric_limits<int32_t>::max()) {
+      continue;
+    }
+    LiteRtNvidiaRotatedLinearPrologueShape prologue_shape = {};
+    if (!CanUseRotatedLinearPrologue(parsed, switches.dynamic_int8,
+                                     &prologue_shape)) {
+      continue;
+    }
+    const auto inputs = op.Inputs();
+    RotatedLinearRowSumNeed need;
+    need.act_quant = static_cast<int>(parsed.act_quant);
+    std::memcpy(&need.in_scale_bits, &parsed.in_scale,
+                sizeof(need.in_scale_bits));
+    if (parsed.rot_d_input >= 0 &&
+        !RotatedLinearConstantValues(inputs[parsed.rot_d_input], parsed.rot_d,
+                                     parsed.rot_d, &need.rot_d)) {
+      continue;
+    }
+    if (parsed.rot_m_input >= 0 &&
+        !RotatedLinearConstantValues(inputs[parsed.rot_m_input], parsed.rot_m,
+                                     parsed.rot_m, &need.rot_m)) {
+      continue;
+    }
+    rotated_linear_row_sum_needs_[inputs[0].Get()].push_back(std::move(need));
+  }
+}
+
 // `tensor` as [rows, columns].
 Expected<nvinfer1::ITensor*> RotatedLinearAsMatrix(nvinfer1::ITensor* tensor,
                                                    int64_t rows,
@@ -362,9 +451,16 @@ Expected<RotatedLinearActivation*> RotatedLinearActivationOf(
                             AddCastTensor(x, nvinfer1::DataType::kBF16));
     LITERT_ASSIGN_OR_RETURN(auto* x_matrix,
                             RotatedLinearAsMatrix(x_bf16, rows, features));
+    const bool need_row_sum =
+        parsed.CenteredWeight() ||
+        NeedRotatedLinearPrologueRowSum(inputs[0].Get(), rot_d, rot_m,
+                                        static_cast<int>(parsed.act_quant),
+                                        in_scale_bits);
+    const int32_t expected_outputs = need_row_sum ? 2 : 1;
     TrtPtr<nvinfer1::IPluginV3> plugin(CreateRotatedLinearProloguePlugin(
         prologue_shape.d, prologue_shape.two_stage != 0, prologue_shape.quant,
-        prologue_shape.emit));
+        prologue_shape.emit, /*emit_row_scale=*/false,
+        /*emit_row_sum=*/need_row_sum));
     if (!plugin) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to create rotated_linear prologue plugin");
@@ -379,9 +475,9 @@ Expected<RotatedLinearActivation*> RotatedLinearActivationOf(
     auto* layer = tensorrt_rtx_1_5_0_99::AddPluginV3(
         *network_, plugin_inputs.data(),
         static_cast<int32_t>(plugin_inputs.size()), *plugin);
-    if (layer == nullptr || layer->getNbOutputs() != 3 ||
-        layer->getOutput(0) == nullptr || layer->getOutput(1) == nullptr ||
-        layer->getOutput(2) == nullptr) {
+    if (layer == nullptr || layer->getNbOutputs() != expected_outputs ||
+        layer->getOutput(0) == nullptr ||
+        (need_row_sum && layer->getOutput(1) == nullptr)) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to add rotated_linear prologue plugin layer");
     }
@@ -390,17 +486,17 @@ Expected<RotatedLinearActivation*> RotatedLinearActivationOf(
         KeepName(UniqueName("LiteRtNvidiaRotatedLinearPrologue" + suffix)));
     layer->getOutput(0)->setName(
         KeepName(UniqueName("rotated_linear_prologue_act" + suffix)));
-    layer->getOutput(1)->setName(
-        KeepName(UniqueName("rotated_linear_prologue_scale" + suffix)));
-    layer->getOutput(2)->setName(
-        KeepName(UniqueName("rotated_linear_prologue_sum" + suffix)));
+    if (need_row_sum) {
+      layer->getOutput(1)->setName(
+          KeepName(UniqueName("rotated_linear_prologue_sum" + suffix)));
+    }
     owned_plugins_.push_back(std::move(plugin));
     // emit = 0 already bakes row_scale into BF16 x_hat, so downstream products
     // consume it directly and step 4 skips the row-scale multiply.
     activation.product_input = layer->getOutput(0);
     activation.carried = layer->getOutput(0);
     activation.scale = nullptr;
-    activation.row_sum = layer->getOutput(2);
+    activation.row_sum = need_row_sum ? layer->getOutput(1) : nullptr;
     ++rotated_linear_counts_.prologue;
   } else if (rot_d < 0 && !dynamic &&
              parsed.act_quant != RotatedLinearActQuant::kStaticInt8) {

@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 
@@ -91,11 +92,35 @@ std::vector<float> TransposeMatrix(const std::vector<float>& mat, int32_t n) {
   return out;
 }
 
+struct ScopedStream {
+  cudaStream_t stream = nullptr;
+  ~ScopedStream() {
+    if (stream != nullptr) {
+      cudaStreamDestroy(stream);
+    }
+  }
+  bool Create() {
+    return cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) ==
+           cudaSuccess;
+  }
+};
+
+struct ScopedEvent {
+  cudaEvent_t event = nullptr;
+  ~ScopedEvent() {
+    if (event != nullptr) {
+      cudaEventDestroy(event);
+    }
+  }
+  bool Create() { return cudaEventCreate(&event) == cudaSuccess; }
+};
+
 void RunAndCheckBitExact(const LiteRtNvidiaRotatedLinearPrologueShape& shape,
                          const std::vector<uint16_t>& x_bf16,
                          const std::vector<float>& rot_d,
                          const std::vector<float>& rot_m,
-                         bool check_transpose_control = false) {
+                         bool check_transpose_control = false,
+                         bool emit_scale = true, bool emit_sum = true) {
   ASSERT_TRUE(LiteRtNvidiaRotatedLinearPrologueSupports(&shape));
   const size_t total =
       static_cast<size_t>(shape.rows) * static_cast<size_t>(shape.input_size);
@@ -112,9 +137,14 @@ void RunAndCheckBitExact(const LiteRtNvidiaRotatedLinearPrologueShape& shape,
   ASSERT_TRUE(d_rot_d.Allocate(rot_d.size() * sizeof(float)));
   ASSERT_TRUE(d_rot_m.Allocate(rot_m.size() * sizeof(float)));
   ASSERT_TRUE(d_act.Allocate(total * sizeof(uint16_t)));
-  ASSERT_TRUE(
-      d_scale.Allocate(static_cast<size_t>(shape.rows) * sizeof(float)));
-  ASSERT_TRUE(d_sum.Allocate(static_cast<size_t>(shape.rows) * sizeof(float)));
+  if (emit_scale) {
+    ASSERT_TRUE(
+        d_scale.Allocate(static_cast<size_t>(shape.rows) * sizeof(float)));
+  }
+  if (emit_sum) {
+    ASSERT_TRUE(
+        d_sum.Allocate(static_cast<size_t>(shape.rows) * sizeof(float)));
+  }
 
   ASSERT_EQ(cudaMemcpy(d_x.ptr, x_bf16.data(), total * sizeof(uint16_t),
                        cudaMemcpyHostToDevice),
@@ -130,30 +160,37 @@ void RunAndCheckBitExact(const LiteRtNvidiaRotatedLinearPrologueShape& shape,
               cudaSuccess);
   }
 
-  ASSERT_EQ(LiteRtNvidiaLaunchRotatedLinearPrologue(
-                &shape, d_x.ptr,
-                shape.d > 0 ? static_cast<const float*>(d_rot_d.ptr) : nullptr,
-                shape.two_stage != 0 ? static_cast<const float*>(d_rot_m.ptr)
-                                     : nullptr,
-                d_act.ptr, static_cast<float*>(d_scale.ptr),
-                static_cast<float*>(d_sum.ptr), /*stream=*/nullptr),
-            cudaSuccess);
+  ASSERT_EQ(
+      LiteRtNvidiaLaunchRotatedLinearPrologue(
+          &shape, d_x.ptr,
+          shape.d > 0 ? static_cast<const float*>(d_rot_d.ptr) : nullptr,
+          shape.two_stage != 0 ? static_cast<const float*>(d_rot_m.ptr)
+                               : nullptr,
+          d_act.ptr, emit_scale ? static_cast<float*>(d_scale.ptr) : nullptr,
+          emit_sum ? static_cast<float*>(d_sum.ptr) : nullptr,
+          /*stream=*/nullptr),
+      cudaSuccess);
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
   std::vector<uint16_t> got_act(total);
-  std::vector<float> got_scale(static_cast<size_t>(shape.rows));
-  std::vector<float> got_sum(static_cast<size_t>(shape.rows));
+  std::vector<float> got_scale(emit_scale ? static_cast<size_t>(shape.rows)
+                                          : 0);
+  std::vector<float> got_sum(emit_sum ? static_cast<size_t>(shape.rows) : 0);
   ASSERT_EQ(cudaMemcpy(got_act.data(), d_act.ptr, total * sizeof(uint16_t),
                        cudaMemcpyDeviceToHost),
             cudaSuccess);
-  ASSERT_EQ(cudaMemcpy(got_scale.data(), d_scale.ptr,
-                       static_cast<size_t>(shape.rows) * sizeof(float),
-                       cudaMemcpyDeviceToHost),
-            cudaSuccess);
-  ASSERT_EQ(cudaMemcpy(got_sum.data(), d_sum.ptr,
-                       static_cast<size_t>(shape.rows) * sizeof(float),
-                       cudaMemcpyDeviceToHost),
-            cudaSuccess);
+  if (emit_scale) {
+    ASSERT_EQ(cudaMemcpy(got_scale.data(), d_scale.ptr,
+                         static_cast<size_t>(shape.rows) * sizeof(float),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+  }
+  if (emit_sum) {
+    ASSERT_EQ(cudaMemcpy(got_sum.data(), d_sum.ptr,
+                         static_cast<size_t>(shape.rows) * sizeof(float),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+  }
 
   const ref::Shape ref_shape = {shape.rows,      shape.input_size, shape.d,
                                 shape.two_stage, shape.quant,      shape.emit};
@@ -162,12 +199,16 @@ void RunAndCheckBitExact(const LiteRtNvidiaRotatedLinearPrologueShape& shape,
       shape.two_stage != 0 ? rot_m.data() : nullptr);
 
   for (int32_t r = 0; r < shape.rows; ++r) {
-    ASSERT_EQ(FloatBits(got_scale[static_cast<size_t>(r)]),
-              FloatBits(expected.row_scale[static_cast<size_t>(r)]))
-        << "row_scale mismatch at row " << r;
-    ASSERT_EQ(FloatBits(got_sum[static_cast<size_t>(r)]),
-              FloatBits(expected.row_sum[static_cast<size_t>(r)]))
-        << "row_sum mismatch at row " << r;
+    if (emit_scale) {
+      ASSERT_EQ(FloatBits(got_scale[static_cast<size_t>(r)]),
+                FloatBits(expected.row_scale[static_cast<size_t>(r)]))
+          << "row_scale mismatch at row " << r;
+    }
+    if (emit_sum) {
+      ASSERT_EQ(FloatBits(got_sum[static_cast<size_t>(r)]),
+                FloatBits(expected.row_sum[static_cast<size_t>(r)]))
+          << "row_sum mismatch at row " << r;
+    }
   }
   for (size_t i = 0; i < total; ++i) {
     ASSERT_EQ(got_act[i], expected.activation_bf16[i])
@@ -265,12 +306,20 @@ TEST(RotatedLinearPrologueTest, InvalidArgumentsReturnInvalidValue) {
   EXPECT_EQ(LiteRtNvidiaLaunchRotatedLinearPrologue(&shape, d_buf.ptr, fp, fp,
                                                     nullptr, fp, fp, nullptr),
             cudaErrorInvalidValue);
+  // row_scale and row_sum are optional outputs (nullptr skips their writes).
+  ScopedDeviceBuffer d_act;
+  ASSERT_TRUE(d_act.Allocate(256));
   EXPECT_EQ(LiteRtNvidiaLaunchRotatedLinearPrologue(
-                &shape, d_buf.ptr, fp, fp, d_buf.ptr, nullptr, fp, nullptr),
-            cudaErrorInvalidValue);
+                &shape, d_buf.ptr, fp, fp, d_act.ptr, nullptr, fp, nullptr),
+            cudaSuccess);
   EXPECT_EQ(LiteRtNvidiaLaunchRotatedLinearPrologue(
-                &shape, d_buf.ptr, fp, fp, d_buf.ptr, fp, nullptr, nullptr),
-            cudaErrorInvalidValue);
+                &shape, d_buf.ptr, fp, fp, d_act.ptr, fp, nullptr, nullptr),
+            cudaSuccess);
+  EXPECT_EQ(
+      LiteRtNvidiaLaunchRotatedLinearPrologue(
+          &shape, d_buf.ptr, fp, fp, d_act.ptr, nullptr, nullptr, nullptr),
+      cudaSuccess);
+  EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 }
 
 TEST(RotatedLinearPrologueTest, BitExactAcrossRowCountsModesAndRotations) {
@@ -440,6 +489,186 @@ TEST(RotatedLinearPrologueTest, MaxInputSizeOptInSharedMemoryBitExact) {
                       std::vector<uint16_t>(x.begin(), x.begin() + kInput),
                       rot_d16, {},
                       /*check_transpose_control=*/true);
+}
+
+TEST(RotatedLinearPrologueTest, OptimizedPathsAndNullableOutputsBitExact) {
+  if (!HaveGpu()) GTEST_SKIP() << "No CUDA device available.";
+  struct PowerCase {
+    int32_t rows;
+    int32_t input_size;
+    int32_t d;
+    int32_t two_stage;
+  };
+  const PowerCase cases[] = {
+      // Unrotated vectorized & scalar tiers (d == 0).
+      {3, 2048, 0, 0},
+      {3, 4096, 0, 0},
+      {2, 8192, 0, 0},
+      // Padded odd-stride4 fast path (d == 16).
+      {3, 256, 16, 0},
+      {3, 256, 16, 1},
+      // Swizzled 256-thread fast path: 1b x 4o, 2b x 4o, 2b x 8o + Stage m.
+      {3, 512, 32, 1},
+      {3, 2048, 64, 0},
+      {3, 2048, 64, 1},
+      {2, 4096, 64, 0},
+      {2, 4096, 64, 1},
+      // Swizzled 512-thread fast path (I == 8192, extended dynamic smem).
+      {2, 8192, 128, 0},
+      {2, 8192, 128, 1},
+      {1, 8192, 256, 0},
+      {1, 8192, 256, 1},
+  };
+  const struct {
+    bool emit_scale;
+    bool emit_sum;
+  } output_modes[] = {
+      {false, false},
+      {false, true},
+      {true, true},
+  };
+
+  DeterministicRng rng(4242u);
+  for (const PowerCase& pc : cases) {
+    std::vector<uint16_t> x(static_cast<size_t>(pc.rows) * pc.input_size);
+    for (uint16_t& v : x) {
+      v = ref::FloatToBf16Bits(rng.NextSigned() * 3.0f);
+    }
+    const std::vector<float> rot_d =
+        pc.d > 0 ? MakeNonSymmetricMatrix(pc.d, 1100u + pc.d)
+                 : std::vector<float>{};
+    const int32_t m = pc.d > 0 ? pc.input_size / pc.d : 0;
+    const std::vector<float> rot_m = pc.two_stage != 0
+                                         ? MakeNonSymmetricMatrix(m, 1200u + m)
+                                         : std::vector<float>{};
+    for (int32_t quant : {kLiteRtNvidiaRotatedLinearQuantNone,
+                          kLiteRtNvidiaRotatedLinearQuantMain}) {
+      for (const auto& om : output_modes) {
+        SCOPED_TRACE(::testing::Message()
+                     << "rows=" << pc.rows << " I=" << pc.input_size
+                     << " d=" << pc.d << " two_stage=" << pc.two_stage
+                     << " quant=" << quant << " emit_scale=" << om.emit_scale
+                     << " emit_sum=" << om.emit_sum);
+        const LiteRtNvidiaRotatedLinearPrologueShape shape = {
+            pc.rows, pc.input_size,
+            pc.d,    pc.two_stage,
+            quant,   kLiteRtNvidiaRotatedLinearEmitDequantized};
+        RunAndCheckBitExact(shape, x, rot_d, rot_m,
+                            /*check_transpose_control=*/false, om.emit_scale,
+                            om.emit_sum);
+      }
+    }
+  }
+}
+
+TEST(RotatedLinearPrologueTest, BenchmarkPowerOfTwoShapes) {
+  if (!HaveGpu()) GTEST_SKIP() << "No CUDA device available.";
+  struct BenchCase {
+    int32_t input_size;
+    int32_t d;
+    int32_t two_stage;
+  };
+  const BenchCase cases[] = {
+      {2048, 0, 0},   {2048, 64, 0},  {2048, 64, 1},  {4096, 0, 0},
+      {4096, 64, 0},  {4096, 64, 1},  {8192, 0, 0},   {8192, 128, 0},
+      {8192, 128, 1}, {8192, 256, 0}, {8192, 256, 1},
+  };
+  constexpr int32_t kRowCounts[] = {1, 1024};
+  constexpr int kWarmupIters = 10;
+  constexpr int kTimedIters = 100;
+  constexpr size_t kMaxElems = static_cast<size_t>(1024) * 8192;
+  constexpr size_t kMaxRotElems = static_cast<size_t>(256) * 256;
+
+  ScopedDeviceBuffer d_x;
+  ScopedDeviceBuffer d_act;
+  ScopedDeviceBuffer d_rot_d;
+  ScopedDeviceBuffer d_rot_m;
+  ASSERT_TRUE(d_x.Allocate(kMaxElems * sizeof(uint16_t)));
+  ASSERT_TRUE(d_act.Allocate(kMaxElems * sizeof(uint16_t)));
+  ASSERT_TRUE(d_rot_d.Allocate(kMaxRotElems * sizeof(float)));
+  ASSERT_TRUE(d_rot_m.Allocate(kMaxRotElems * sizeof(float)));
+
+  DeterministicRng rng(202604u);
+  std::vector<uint16_t> h_x(kMaxElems);
+  for (uint16_t& v : h_x) {
+    v = ref::FloatToBf16Bits(rng.NextSigned() * 2.0f);
+  }
+  ASSERT_EQ(cudaMemcpy(d_x.ptr, h_x.data(), kMaxElems * sizeof(uint16_t),
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+
+  ScopedStream stream;
+  ScopedEvent start;
+  ScopedEvent stop;
+  ASSERT_TRUE(stream.Create());
+  ASSERT_TRUE(start.Create());
+  ASSERT_TRUE(stop.Create());
+
+  std::printf(
+      "\n[RotatedLinearPrologue Benchmark] quant=kMain emit=0 "
+      "(%d warmup, %d timed launches):\n",
+      kWarmupIters, kTimedIters);
+  for (const BenchCase& bc : cases) {
+    if (bc.d > 0) {
+      const std::vector<float> rot_d =
+          MakeNonSymmetricMatrix(bc.d, 3000u + bc.d);
+      ASSERT_EQ(
+          cudaMemcpy(d_rot_d.ptr, rot_d.data(), rot_d.size() * sizeof(float),
+                     cudaMemcpyHostToDevice),
+          cudaSuccess);
+    }
+    if (bc.two_stage != 0) {
+      const int32_t m = bc.input_size / bc.d;
+      const std::vector<float> rot_m = MakeNonSymmetricMatrix(m, 4000u + m);
+      ASSERT_EQ(
+          cudaMemcpy(d_rot_m.ptr, rot_m.data(), rot_m.size() * sizeof(float),
+                     cudaMemcpyHostToDevice),
+          cudaSuccess);
+    }
+    for (int32_t rows : kRowCounts) {
+      const LiteRtNvidiaRotatedLinearPrologueShape shape = {
+          rows,
+          bc.input_size,
+          bc.d,
+          bc.two_stage,
+          kLiteRtNvidiaRotatedLinearQuantMain,
+          kLiteRtNvidiaRotatedLinearEmitDequantized};
+      ASSERT_TRUE(LiteRtNvidiaRotatedLinearPrologueSupports(&shape));
+      const float* rd_ptr =
+          bc.d > 0 ? static_cast<const float*>(d_rot_d.ptr) : nullptr;
+      const float* rm_ptr =
+          bc.two_stage != 0 ? static_cast<const float*>(d_rot_m.ptr) : nullptr;
+
+      for (int i = 0; i < kWarmupIters; ++i) {
+        ASSERT_EQ(LiteRtNvidiaLaunchRotatedLinearPrologue(
+                      &shape, d_x.ptr, rd_ptr, rm_ptr, d_act.ptr, nullptr,
+                      nullptr, stream.stream),
+                  cudaSuccess);
+      }
+      ASSERT_EQ(cudaStreamSynchronize(stream.stream), cudaSuccess);
+
+      ASSERT_EQ(cudaEventRecord(start.event, stream.stream), cudaSuccess);
+      for (int i = 0; i < kTimedIters; ++i) {
+        ASSERT_EQ(LiteRtNvidiaLaunchRotatedLinearPrologue(
+                      &shape, d_x.ptr, rd_ptr, rm_ptr, d_act.ptr, nullptr,
+                      nullptr, stream.stream),
+                  cudaSuccess);
+      }
+      ASSERT_EQ(cudaEventRecord(stop.event, stream.stream), cudaSuccess);
+      ASSERT_EQ(cudaEventSynchronize(stop.event), cudaSuccess);
+
+      float elapsed_ms = 0.0f;
+      ASSERT_EQ(cudaEventElapsedTime(&elapsed_ms, start.event, stop.event),
+                cudaSuccess);
+      const float us_per_launch =
+          (elapsed_ms * 1000.0f) / static_cast<float>(kTimedIters);
+      std::printf(
+          "  rows=%4d I=%4d d=%3d m=%3d two_stage=%d : %7.2f us/launch\n", rows,
+          bc.input_size, bc.d, bc.d > 0 ? (bc.input_size / bc.d) : 0,
+          bc.two_stage, us_per_launch);
+    }
+  }
+  std::fflush(stdout);
 }
 
 }  // namespace

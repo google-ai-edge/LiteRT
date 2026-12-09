@@ -5072,6 +5072,7 @@ class TensorRtGraphBuilder {
     LITERT_RETURN_IF_ERROR(FindPrefillAttentionBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindCompositeAttentionBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindMoeBlocks(subgraph));
+    FindRotatedLinearRowSumKeys(subgraph);
     LITERT_RETURN_IF_ERROR(FindGatedDeltaNetBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindHcMixBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindFusedGatedDeltaBlocks(subgraph));

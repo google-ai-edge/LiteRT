@@ -38,17 +38,21 @@ constexpr char kDField[] = "d";
 constexpr char kTwoStageField[] = "two_stage";
 constexpr char kQuantField[] = "quant";
 constexpr char kEmitField[] = "emit";
-constexpr int32_t kFields = 4;
-constexpr int32_t kOutputCount = 3;
+constexpr char kEmitRowScaleField[] = "emit_row_scale";
+constexpr char kEmitRowSumField[] = "emit_row_sum";
+constexpr int32_t kFields = 6;
 constexpr int32_t kMaxFactor = 256;
 
 bool ValidPluginParams(int32_t d, int32_t two_stage, int32_t quant,
-                       int32_t emit) noexcept {
+                       int32_t emit, int32_t emit_row_scale,
+                       int32_t emit_row_sum) noexcept {
   if ((two_stage != 0 && two_stage != 1) ||
       quant < kLiteRtNvidiaRotatedLinearQuantNone ||
       quant > kLiteRtNvidiaRotatedLinearQuantAll ||
       (emit != kLiteRtNvidiaRotatedLinearEmitDequantized &&
-       emit != kLiteRtNvidiaRotatedLinearEmitInteger)) {
+       emit != kLiteRtNvidiaRotatedLinearEmitInteger) ||
+      (emit_row_scale != 0 && emit_row_scale != 1) ||
+      (emit_row_sum != 0 && emit_row_sum != 1)) {
     return false;
   }
   if (d == 0) {
@@ -113,16 +117,23 @@ class RotatedLinearProloguePlugin final : public nvinfer1::IPluginV3,
                                           public nvinfer1::IPluginV3OneRuntime {
  public:
   RotatedLinearProloguePlugin(int32_t d, int32_t two_stage, int32_t quant,
-                              int32_t emit) noexcept
+                              int32_t emit, int32_t emit_row_scale,
+                              int32_t emit_row_sum) noexcept
       : d_(d),
         two_stage_(two_stage),
         quant_(quant),
         emit_(emit),
+        emit_row_scale_(emit_row_scale),
+        emit_row_sum_(emit_row_sum),
         fields_{{{kDField, &d_, nvinfer1::PluginFieldType::kINT32, 1},
                  {kTwoStageField, &two_stage_,
                   nvinfer1::PluginFieldType::kINT32, 1},
                  {kQuantField, &quant_, nvinfer1::PluginFieldType::kINT32, 1},
-                 {kEmitField, &emit_, nvinfer1::PluginFieldType::kINT32, 1}}},
+                 {kEmitField, &emit_, nvinfer1::PluginFieldType::kINT32, 1},
+                 {kEmitRowScaleField, &emit_row_scale_,
+                  nvinfer1::PluginFieldType::kINT32, 1},
+                 {kEmitRowSumField, &emit_row_sum_,
+                  nvinfer1::PluginFieldType::kINT32, 1}}},
         field_collection_{static_cast<int32_t>(fields_.size()),
                           fields_.data()} {}
 
@@ -140,8 +151,8 @@ class RotatedLinearProloguePlugin final : public nvinfer1::IPluginV3,
   }
 
   nvinfer1::IPluginV3* clone() noexcept override {
-    return new (std::nothrow)
-        RotatedLinearProloguePlugin(d_, two_stage_, quant_, emit_);
+    return new (std::nothrow) RotatedLinearProloguePlugin(
+        d_, two_stage_, quant_, emit_, emit_row_scale_, emit_row_sum_);
   }
 
   const char* getPluginName() const noexcept override { return kPluginName; }
@@ -152,14 +163,14 @@ class RotatedLinearProloguePlugin final : public nvinfer1::IPluginV3,
     return kPluginNamespace;
   }
 
-  int32_t getNbOutputs() const noexcept override { return kOutputCount; }
+  int32_t getNbOutputs() const noexcept override { return OutputCount(); }
 
   int32_t getOutputDataTypes(nvinfer1::DataType* output_types,
                              int32_t num_outputs,
                              const nvinfer1::DataType* input_types,
                              int32_t num_inputs) const noexcept override {
     if (output_types == nullptr || input_types == nullptr ||
-        num_inputs != InputCount() || num_outputs != kOutputCount) {
+        num_inputs != InputCount() || num_outputs != OutputCount()) {
       return 1;
     }
     if (input_types[0] != nvinfer1::DataType::kBF16) {
@@ -170,9 +181,10 @@ class RotatedLinearProloguePlugin final : public nvinfer1::IPluginV3,
         return 1;
       }
     }
-    output_types[0] = nvinfer1::DataType::kBF16;   // activation
-    output_types[1] = nvinfer1::DataType::kFLOAT;  // row_scale
-    output_types[2] = nvinfer1::DataType::kFLOAT;  // row_sum
+    output_types[0] = nvinfer1::DataType::kBF16;  // activation
+    for (int32_t o = 1; o < num_outputs; ++o) {
+      output_types[o] = nvinfer1::DataType::kFLOAT;  // row_scale / row_sum
+    }
     return 0;
   }
 
@@ -180,7 +192,7 @@ class RotatedLinearProloguePlugin final : public nvinfer1::IPluginV3,
       int32_t position, const nvinfer1::DynamicPluginTensorDesc* in_out,
       int32_t num_inputs, int32_t num_outputs) noexcept override {
     if (in_out == nullptr || num_inputs != InputCount() ||
-        num_outputs != kOutputCount || position < 0 ||
+        num_outputs != OutputCount() || position < 0 ||
         position >= num_inputs + num_outputs) {
       return false;
     }
@@ -198,7 +210,7 @@ class RotatedLinearProloguePlugin final : public nvinfer1::IPluginV3,
       nvinfer1::IExprBuilder& expr_builder) noexcept override {
     static_cast<void>(shape_inputs);
     if (inputs == nullptr || outputs == nullptr || num_inputs != InputCount() ||
-        num_shape_inputs != 0 || num_outputs != kOutputCount ||
+        num_shape_inputs != 0 || num_outputs != OutputCount() ||
         inputs[0].nbDims < 1) {
       return 1;
     }
@@ -208,16 +220,18 @@ class RotatedLinearProloguePlugin final : public nvinfer1::IPluginV3,
     if (two_stage_ != 0 && inputs[2].nbDims != 2) {
       return 1;
     }
-    const nvinfer1::IDimensionExpr* one = expr_builder.constant(1);
-    if (one == nullptr) {
-      return 1;
-    }
-    const int32_t last = inputs[0].nbDims - 1;
     outputs[0] = inputs[0];
-    outputs[1] = inputs[0];
-    outputs[1].d[last] = one;
-    outputs[2] = inputs[0];
-    outputs[2].d[last] = one;
+    if (num_outputs > 1) {
+      const nvinfer1::IDimensionExpr* one = expr_builder.constant(1);
+      if (one == nullptr) {
+        return 1;
+      }
+      const int32_t last = inputs[0].nbDims - 1;
+      for (int32_t o = 1; o < num_outputs; ++o) {
+        outputs[o] = inputs[0];
+        outputs[o].d[last] = one;
+      }
+    }
     return 0;
   }
 
@@ -226,7 +240,7 @@ class RotatedLinearProloguePlugin final : public nvinfer1::IPluginV3,
                           const nvinfer1::DynamicPluginTensorDesc* outputs,
                           int32_t num_outputs) noexcept override {
     if (inputs == nullptr || outputs == nullptr || num_inputs != InputCount() ||
-        num_outputs != kOutputCount || inputs[0].desc.dims.nbDims < 1) {
+        num_outputs != OutputCount() || inputs[0].desc.dims.nbDims < 1) {
       return 1;
     }
     const nvinfer1::Dims& x_dims = inputs[0].desc.dims;
@@ -266,7 +280,7 @@ class RotatedLinearProloguePlugin final : public nvinfer1::IPluginV3,
                         const nvinfer1::PluginTensorDesc* outputs,
                         int32_t num_outputs) noexcept override {
     if (inputs == nullptr || outputs == nullptr || num_inputs != InputCount() ||
-        num_outputs != kOutputCount) {
+        num_outputs != OutputCount()) {
       return 1;
     }
     LiteRtNvidiaRotatedLinearPrologueShape shape = {};
@@ -299,13 +313,45 @@ class RotatedLinearProloguePlugin final : public nvinfer1::IPluginV3,
                    d_, two_stage_, quant_, emit_);
       return 1;
     }
+    const int32_t num_inputs = InputCount();
+    const int32_t num_outputs = OutputCount();
+    for (int32_t o = 0; o < num_outputs; ++o) {
+      if (outputs[o] == nullptr) {
+        return 1;
+      }
+      for (int32_t p = 0; p < o; ++p) {
+        if (outputs[o] == outputs[p]) {
+          std::fprintf(stderr,
+                       "[LiteRtNvidiaRotatedLinearPrologue] Aliased output "
+                       "buffers %d and %d\n",
+                       p, o);
+          return 1;
+        }
+      }
+      for (int32_t i = 0; i < num_inputs; ++i) {
+        if (inputs[i] == nullptr) {
+          return 1;
+        }
+        if (outputs[o] == inputs[i]) {
+          std::fprintf(stderr,
+                       "[LiteRtNvidiaRotatedLinearPrologue] Output %d aliases "
+                       "input %d\n",
+                       o, i);
+          return 1;
+        }
+      }
+    }
     const float* rot_d =
         d_ > 0 ? static_cast<const float*>(inputs[1]) : nullptr;
     const float* rot_m =
         two_stage_ != 0 ? static_cast<const float*>(inputs[2]) : nullptr;
+    float* row_scale =
+        emit_row_scale_ != 0 ? static_cast<float*>(outputs[1]) : nullptr;
+    float* row_sum = emit_row_sum_ != 0
+                         ? static_cast<float*>(outputs[1 + emit_row_scale_])
+                         : nullptr;
     const cudaError_t status = LiteRtNvidiaLaunchRotatedLinearPrologue(
-        &shape, inputs[0], rot_d, rot_m, outputs[0],
-        static_cast<float*>(outputs[1]), static_cast<float*>(outputs[2]),
+        &shape, inputs[0], rot_d, rot_m, outputs[0], row_scale, row_sum,
         stream);
     if (status != cudaSuccess) {
       std::fprintf(stderr,
@@ -333,11 +379,16 @@ class RotatedLinearProloguePlugin final : public nvinfer1::IPluginV3,
   int32_t InputCount() const noexcept {
     return 1 + (d_ > 0 ? 1 : 0) + (two_stage_ != 0 ? 1 : 0);
   }
+  int32_t OutputCount() const noexcept {
+    return 1 + emit_row_scale_ + emit_row_sum_;
+  }
 
   int32_t d_;
   int32_t two_stage_;
   int32_t quant_;
   int32_t emit_;
+  int32_t emit_row_scale_;
+  int32_t emit_row_sum_;
   std::array<nvinfer1::PluginField, kFields> fields_;
   nvinfer1::PluginFieldCollection field_collection_;
 };
@@ -350,7 +401,11 @@ class RotatedLinearProloguePluginCreator final
             {{kDField, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
              {kTwoStageField, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
              {kQuantField, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
-             {kEmitField, nullptr, nvinfer1::PluginFieldType::kINT32, 1}}},
+             {kEmitField, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
+             {kEmitRowScaleField, nullptr, nvinfer1::PluginFieldType::kINT32,
+              1},
+             {kEmitRowSumField, nullptr, nvinfer1::PluginFieldType::kINT32,
+              1}}},
         field_collection_{static_cast<int32_t>(fields_.size()),
                           fields_.data()} {}
 
@@ -366,6 +421,8 @@ class RotatedLinearProloguePluginCreator final
     int32_t two_stage = -1;
     int32_t quant = -1;
     int32_t emit = kLiteRtNvidiaRotatedLinearEmitDequantized;
+    int32_t emit_row_scale = 0;
+    int32_t emit_row_sum = 0;
     bool have_d = false;
     bool have_two_stage = false;
     bool have_quant = false;
@@ -378,7 +435,12 @@ class RotatedLinearProloguePluginCreator final
       const bool is_two_stage = std::strcmp(field.name, kTwoStageField) == 0;
       const bool is_quant = std::strcmp(field.name, kQuantField) == 0;
       const bool is_emit = std::strcmp(field.name, kEmitField) == 0;
-      if (!is_d && !is_two_stage && !is_quant && !is_emit) {
+      const bool is_emit_row_scale =
+          std::strcmp(field.name, kEmitRowScaleField) == 0;
+      const bool is_emit_row_sum =
+          std::strcmp(field.name, kEmitRowSumField) == 0;
+      if (!is_d && !is_two_stage && !is_quant && !is_emit &&
+          !is_emit_row_scale && !is_emit_row_sum) {
         continue;
       }
       if (field.type != nvinfer1::PluginFieldType::kINT32 ||
@@ -397,14 +459,19 @@ class RotatedLinearProloguePluginCreator final
         have_quant = true;
       } else if (is_emit) {
         emit = value;
+      } else if (is_emit_row_scale) {
+        emit_row_scale = value;
+      } else if (is_emit_row_sum) {
+        emit_row_sum = value;
       }
     }
     if (!have_d || !have_two_stage || !have_quant ||
-        !ValidPluginParams(d, two_stage, quant, emit)) {
+        !ValidPluginParams(d, two_stage, quant, emit, emit_row_scale,
+                           emit_row_sum)) {
       return nullptr;
     }
-    return new (std::nothrow)
-        RotatedLinearProloguePlugin(d, two_stage, quant, emit);
+    return new (std::nothrow) RotatedLinearProloguePlugin(
+        d, two_stage, quant, emit, emit_row_scale, emit_row_sum);
   }
 
   const nvinfer1::PluginFieldCollection* getFieldNames() noexcept override {
@@ -425,16 +492,18 @@ class RotatedLinearProloguePluginCreator final
 
 }  // namespace
 
-nvinfer1::IPluginV3* CreateRotatedLinearProloguePlugin(int32_t d,
-                                                       bool two_stage,
-                                                       int32_t quant,
-                                                       int32_t emit) noexcept {
+nvinfer1::IPluginV3* CreateRotatedLinearProloguePlugin(
+    int32_t d, bool two_stage, int32_t quant, int32_t emit, bool emit_row_scale,
+    bool emit_row_sum) noexcept {
   const int32_t two_stage_int = two_stage ? 1 : 0;
-  if (!ValidPluginParams(d, two_stage_int, quant, emit)) {
+  const int32_t emit_row_scale_int = emit_row_scale ? 1 : 0;
+  const int32_t emit_row_sum_int = emit_row_sum ? 1 : 0;
+  if (!ValidPluginParams(d, two_stage_int, quant, emit, emit_row_scale_int,
+                         emit_row_sum_int)) {
     return nullptr;
   }
-  return new (std::nothrow)
-      RotatedLinearProloguePlugin(d, two_stage_int, quant, emit);
+  return new (std::nothrow) RotatedLinearProloguePlugin(
+      d, two_stage_int, quant, emit, emit_row_scale_int, emit_row_sum_int);
 }
 
 bool RotatedLinearPrologueEnabled() noexcept {

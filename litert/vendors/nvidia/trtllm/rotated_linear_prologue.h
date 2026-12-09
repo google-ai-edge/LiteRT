@@ -66,9 +66,10 @@ extern "C" bool LiteRtNvidiaRotatedLinearPrologueSupports(
 //              - quant == None: rotated row rounded to BF16
 //              - quant != None, emit == 0: (q - zp) * scale rounded to BF16
 //              - quant != None, emit == 1: (q - zp) stored in BF16
-//   row_scale  FP32 [rows]: rotated row's dynamic INT8 scale (1.0f when
-//              quant == None), regardless of `emit`
-//   row_sum    FP32 [rows]: sum of the float rotated row (for centered INT2)
+//   row_scale  FP32 [rows] or nullptr: rotated row's dynamic INT8 scale (1.0f
+//              when quant == None), regardless of `emit`; skipped if nullptr
+//   row_sum    FP32 [rows] or nullptr: sum of the float rotated row (for
+//              centered INT2); skipped if nullptr
 //
 // Stage d (when d > 0, row read as [m, d]):
 //   y[b][o] = sum_{i=0..d-1} in[b][i] * rot_d[o * d + i]

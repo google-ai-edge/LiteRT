@@ -608,6 +608,10 @@ TEST(RotatedLinearGraphTest, ProloguePluginReplacesRotationAndQuantizerLayers) {
           << layers;
       EXPECT_EQ(layers.find("rotated_linear_rot_m"), std::string::npos)
           << layers;
+      EXPECT_EQ(layers.find("rotated_linear_prologue_scale"), std::string::npos)
+          << layers;
+      EXPECT_EQ(layers.find("rotated_linear_prologue_sum"), std::string::npos)
+          << layers;
       if (expect_cuda_product) {
         EXPECT_EQ(layers.find("MatrixMultiply"), std::string::npos) << layers;
         EXPECT_EQ(layers.find("[Matrix Multiply]"), std::string::npos)
@@ -617,7 +621,7 @@ TEST(RotatedLinearGraphTest, ProloguePluginReplacesRotationAndQuantizerLayers) {
   }
 
   // 2. Two sibling centered INT2 2-stage rotated composites sharing one x:
-  // one prologue layer feeds both activation and row_sum.
+  // one prologue layer feeds both activation and row_sum (and no dead scale).
   {
     const std::vector<Case> shared = rotated_linear_cases::SharedCases();
     std::string layers;
@@ -626,6 +630,12 @@ TEST(RotatedLinearGraphTest, ProloguePluginReplacesRotationAndQuantizerLayers) {
     EXPECT_EQ(CountSubstring(layers, "LiteRtNvidiaRotatedLinearPrologue"),
               prologue_on ? 1u : 0u)
         << layers;
+    if (prologue_on) {
+      EXPECT_EQ(layers.find("rotated_linear_prologue_scale"), std::string::npos)
+          << layers;
+      EXPECT_NE(layers.find("rotated_linear_prologue_sum"), std::string::npos)
+          << layers;
+    }
   }
 
   // 3. Unrotated dynamic_int8: uses prologue (d=0, quant=kMain) in spec and
@@ -681,6 +691,285 @@ TEST(RotatedLinearGraphTest, ProloguePluginReplacesRotationAndQuantizerLayers) {
     EXPECT_EQ(CountSubstring(layers, "LiteRtNvidiaRotatedLinearPrologue"), 0u)
         << layers;
   }
+}
+
+// Stress-tests TensorRT-RTX activation-pool safety and
+// FindRotatedLinearRowSumKeys sibling pre-scanning on a 128-row, 14-composite
+// residual network containing:
+//  - 10 alternating rotated (d=8, m=8) and unrotated (d=0) INT4 residual blocks
+//    (each prologue declares 1 output: activation only, zero dead outputs),
+//  - Shared-x INT4-then-centered-INT2 sibling pair #1 reusing the same rot_d /
+//    rot_m tensors (INT4 lowers first, pre-scan ensures row_sum is emitted),
+//  - Shared-x INT4-then-centered-INT2 sibling pair #2 using distinct constant
+//    tensors with identical rotation values (tests value-based pre-scan match).
+TEST(RotatedLinearGraphTest,
+     ChainedMultiLayerWithResidualAndInt4ThenInt2Siblings) {
+  if (Declined()) GTEST_SKIP() << "the composite is switched off";
+
+  constexpr int kRows = 128;
+  constexpr int kDim = 64;
+  constexpr int kD = 8;
+  constexpr int kM = kDim / kD;
+  const artifact::Shape shape = {1, kRows, kDim};
+
+  uint32_t rng_state = 20260408u;
+  auto next_int = [&](int lo, int hi) {
+    rng_state = rng_state * 1664525u + 1013904223u;
+    const uint32_t span = static_cast<uint32_t>(hi - lo + 1);
+    return lo + static_cast<int>((rng_state >> 16) % span);
+  };
+  auto make_int4_bytes = [&](int rows, int cols) {
+    const size_t n = static_cast<size_t>(rows) * cols;
+    std::vector<uint8_t> bytes(n / 2, 0);
+    for (size_t i = 0; i < n; ++i) {
+      const int code = next_int(-7, 7);
+      bytes[i / 2] |= static_cast<uint8_t>((code & 0xf) << ((i & 1) * 4));
+    }
+    return bytes;
+  };
+  auto make_int2_bytes = [&](int rows, int cols) {
+    const size_t n = static_cast<size_t>(rows) * cols;
+    std::vector<uint8_t> bytes(n / 4, 0);
+    for (size_t i = 0; i < n; ++i) {
+      const int code = next_int(-2, 1);
+      bytes[i / 4] |= static_cast<uint8_t>((code & 0x3) << ((i & 3) * 2));
+    }
+    return bytes;
+  };
+  auto make_int8_rot_bytes = [&](int n) {
+    std::vector<uint8_t> bytes(static_cast<size_t>(n) * n);
+    for (int r = 0; r < n; ++r) {
+      for (int c = 0; c < n; ++c) {
+        // Non-symmetric, positively biased so centered-INT2 row_sum is large.
+        const int base = (r == c) ? 40 : (r < c ? 16 : -6);
+        const int v = std::max(-120, std::min(120, base + next_int(-12, 12)));
+        bytes[static_cast<size_t>(r) * n + c] =
+            static_cast<uint8_t>(static_cast<int8_t>(v));
+      }
+    }
+    return bytes;
+  };
+
+  auto factor_values = [](const Factor& f, int rows, int cols, int bits) {
+    const std::vector<float> codes = reference::UnpackCodes(
+        f.bytes.data(), static_cast<size_t>(rows) * cols, bits);
+    std::vector<float> scales(rows);
+    for (int r = 0; r < rows; ++r) {
+      scales[r] = rotated_linear_test::RowScale(f, r);
+    }
+    return std::make_pair(codes, scales);
+  };
+
+  auto eval_composite = [&](const std::vector<float>& in, const Factor& w,
+                            int w_bits, bool centered, const Factor* rd,
+                            const Factor* rm) {
+    reference::Linear lin;
+    lin.in_features = kDim;
+    lin.out_features = kDim;
+    lin.act_quant = reference::ActQuant::kDynamicInt8;
+    lin.centered = centered;
+    auto [w_codes, w_scales] = factor_values(w, kDim, kDim, w_bits);
+    lin.weight = std::move(w_codes);
+    lin.scales = std::move(w_scales);
+    if (rd != nullptr) {
+      lin.d = kD;
+      auto [rd_codes, rd_scales] = factor_values(*rd, kD, kD, 8);
+      lin.rot_d = reference::Dequantize(rd_codes, kD, kD, rd_scales, {});
+    }
+    if (rm != nullptr) {
+      auto [rm_codes, rm_scales] = factor_values(*rm, kM, kM, 8);
+      lin.rot_m = reference::Dequantize(rm_codes, kM, kM, rm_scales, {});
+    }
+    return reference::Evaluate(lin, in, kRows, ProcessForm());
+  };
+
+  // Input x with non-zero DC mean so centered-INT2 row_sum is substantial.
+  std::vector<float> x(static_cast<size_t>(kRows) * kDim);
+  for (size_t i = 0; i < x.size(); ++i) {
+    x[i] = RoundToBf16(0.5f + static_cast<float>(next_int(-64, 64)) / 128.0f);
+  }
+
+  artifact::Builder b;
+  const int32_t main_graph = b.NewSubgraph("main");
+  const int32_t dummy_body = b.NewSubgraph("dummy_body");
+  b.Select(dummy_body);
+  const int32_t dummy_x =
+      b.Input(b.Tensor("bx", tflite::TensorType_FLOAT32, shape));
+  b.Output(dummy_x);
+
+  b.Select(main_graph);
+  int32_t cur = b.Input(b.Tensor("x", tflite::TensorType_FLOAT32, shape));
+  std::vector<float> ref_cur = x;
+
+  auto add_rotated_linear_op = [&](const std::string& tag, int32_t x_tensor,
+                                   const Factor& w, int32_t rd_tensor,
+                                   int32_t rm_tensor) {
+    const int32_t w_tensor =
+        rotated_linear_test::internal::AddFactor(b, tag + "_w", w, kDim, kDim);
+    std::vector<int32_t> operands = {x_tensor, w_tensor};
+    int rot_d_idx = -1;
+    int rot_m_idx = -1;
+    if (rd_tensor >= 0) {
+      rot_d_idx = static_cast<int>(operands.size());
+      operands.push_back(rd_tensor);
+    }
+    if (rm_tensor >= 0) {
+      rot_m_idx = static_cast<int>(operands.size());
+      operands.push_back(rm_tensor);
+    }
+    const int32_t out = b.Tensor(tag + "_y", tflite::TensorType_FLOAT32, shape);
+    b.Composite("odml.rotated_linear", dummy_body,
+                [&](flexbuffers::Builder* f) {
+                  f->String("act_quant", "dynamic_int8");
+                  if (rot_d_idx >= 0) f->Int("rot_d_idx", rot_d_idx);
+                  if (rot_m_idx >= 0) f->Int("rot_m_idx", rot_m_idx);
+                },
+                operands, {out});
+    return out;
+  };
+
+  auto add_ref_residual = [](const std::vector<float>& a,
+                             const std::vector<float>& c) {
+    std::vector<float> sum(a.size());
+    for (size_t i = 0; i < a.size(); ++i) {
+      sum[i] = RoundToBf16(a[i] + RoundToBf16(c[i]));
+    }
+    return sum;
+  };
+
+  // Blocks 0..9: alternating 2-stage rotated and unrotated INT4 layers + ADD.
+  for (int layer = 0; layer < 10; ++layer) {
+    const std::string tag = "l" + std::to_string(layer);
+    Factor w = Int4PerRow();
+    w.scale = 1.0f / 256.0f;
+    w.bytes = make_int4_bytes(kDim, kDim);
+
+    const bool rotated = (layer % 2 == 0);
+    Factor rd = Int8PerRow();
+    Factor rm = Int8PerRow();
+    int32_t rd_tensor = -1;
+    int32_t rm_tensor = -1;
+    if (rotated) {
+      rd.scale = 1.0f / 128.0f;
+      rd.bytes = make_int8_rot_bytes(kD);
+      rm.scale = 1.0f / 128.0f;
+      rm.bytes = make_int8_rot_bytes(kM);
+      rd_tensor =
+          rotated_linear_test::internal::AddFactor(b, tag + "_rd", rd, kD, kD);
+      rm_tensor =
+          rotated_linear_test::internal::AddFactor(b, tag + "_rm", rm, kM, kM);
+    }
+    const int32_t y = add_rotated_linear_op(tag, cur, w, rd_tensor, rm_tensor);
+    cur = b.AddF(cur, y, shape);
+    const std::vector<float> ref_y =
+        eval_composite(ref_cur, w, 4, /*centered=*/false,
+                       rotated ? &rd : nullptr, rotated ? &rm : nullptr);
+    ref_cur = add_ref_residual(ref_cur, ref_y);
+  }
+
+  // Block 10: shared-x INT4-then-centered-INT2 sibling pair #1 (same tensors).
+  {
+    Factor rd = Int8PerRow();
+    rd.scale = 1.0f / 128.0f;
+    rd.bytes = make_int8_rot_bytes(kD);
+    Factor rm = Int8PerRow();
+    rm.scale = 1.0f / 128.0f;
+    rm.bytes = make_int8_rot_bytes(kM);
+    const int32_t rd_t =
+        rotated_linear_test::internal::AddFactor(b, "s1_rd", rd, kD, kD);
+    const int32_t rm_t =
+        rotated_linear_test::internal::AddFactor(b, "s1_rm", rm, kM, kM);
+
+    Factor w_int4 = Int4PerRow();
+    w_int4.scale = 1.0f / 256.0f;
+    w_int4.bytes = make_int4_bytes(kDim, kDim);
+    Factor w_int2 = Int2PerRow();
+    w_int2.scale = 1.0f / 64.0f;
+    w_int2.bytes = make_int2_bytes(kDim, kDim);
+
+    const int32_t y_int4 =
+        add_rotated_linear_op("s1_int4", cur, w_int4, rd_t, rm_t);
+    const int32_t y_int2 =
+        add_rotated_linear_op("s1_int2", cur, w_int2, rd_t, rm_t);
+    cur = b.AddF(b.AddF(cur, y_int4, shape), y_int2, shape);
+
+    const std::vector<float> ref_y4 =
+        eval_composite(ref_cur, w_int4, 4, /*centered=*/false, &rd, &rm);
+    const std::vector<float> ref_y2 =
+        eval_composite(ref_cur, w_int2, 2, /*centered=*/true, &rd, &rm);
+    ref_cur = add_ref_residual(add_ref_residual(ref_cur, ref_y4), ref_y2);
+  }
+
+  // Block 11: shared-x INT4-then-centered-INT2 sibling pair #2 (distinct
+  // constant tensors with identical rotation values).
+  {
+    Factor rd = Int8PerRow();
+    rd.scale = 1.0f / 128.0f;
+    rd.bytes = make_int8_rot_bytes(kD);
+    Factor rm = Int8PerRow();
+    rm.scale = 1.0f / 128.0f;
+    rm.bytes = make_int8_rot_bytes(kM);
+    const int32_t rd_a =
+        rotated_linear_test::internal::AddFactor(b, "s2_rd_a", rd, kD, kD);
+    const int32_t rm_a =
+        rotated_linear_test::internal::AddFactor(b, "s2_rm_a", rm, kM, kM);
+    const int32_t rd_b =
+        rotated_linear_test::internal::AddFactor(b, "s2_rd_b", rd, kD, kD);
+    const int32_t rm_b =
+        rotated_linear_test::internal::AddFactor(b, "s2_rm_b", rm, kM, kM);
+
+    Factor w_int4 = Int4PerRow();
+    w_int4.scale = 1.0f / 256.0f;
+    w_int4.bytes = make_int4_bytes(kDim, kDim);
+    Factor w_int2 = Int2PerRow();
+    w_int2.scale = 1.0f / 64.0f;
+    w_int2.bytes = make_int2_bytes(kDim, kDim);
+
+    const int32_t y_int4 =
+        add_rotated_linear_op("s2_int4", cur, w_int4, rd_a, rm_a);
+    const int32_t y_int2 =
+        add_rotated_linear_op("s2_int2", cur, w_int2, rd_b, rm_b);
+    cur = b.AddF(b.AddF(cur, y_int4, shape), y_int2, shape);
+
+    const std::vector<float> ref_y4 =
+        eval_composite(ref_cur, w_int4, 4, /*centered=*/false, &rd, &rm);
+    const std::vector<float> ref_y2 =
+        eval_composite(ref_cur, w_int2, 2, /*centered=*/true, &rd, &rm);
+    ref_cur = add_ref_residual(add_ref_residual(ref_cur, ref_y4), ref_y2);
+  }
+  b.Output(cur);
+
+  Model model;
+  model.bytes = b.Pack();
+  auto loaded = litert::internal::LoadModelFromBuffer(
+      litert::BufferRef<uint8_t>(model.bytes.data(), model.bytes.size()));
+  ASSERT_TRUE(loaded.HasValue());
+  model.model = std::move(*loaded);
+
+  std::string layers;
+  const std::vector<std::vector<float>> results = RunEngine(model, x, &layers);
+  ASSERT_EQ(results.size(), 1u);
+
+  const bool prologue_on = RotatedLinearPrologueEnabled();
+  const size_t expected_prologues =
+      !prologue_on ? 0u : (ProcessForm() == reference::Form::kFloat ? 7u : 12u);
+  EXPECT_EQ(CountSubstring(layers, "LiteRtNvidiaRotatedLinearPrologue"),
+            expected_prologues)
+      << layers;
+  if (prologue_on) {
+    EXPECT_EQ(layers.find("rotated_linear_prologue_scale"), std::string::npos)
+        << layers;
+    EXPECT_NE(layers.find("rotated_linear_prologue_sum"), std::string::npos)
+        << layers;
+  }
+
+  const std::vector<float>& got = results[0];
+  ASSERT_EQ(got.size(), ref_cur.size());
+  const float scale_mag = LargestMagnitude(ref_cur);
+  ASSERT_GT(scale_mag, 0.5f);
+  const float max_diff = LargestDifference(got, ref_cur);
+  EXPECT_LE(max_diff, 0.05f * scale_mag)
+      << "max_diff=" << max_diff << " scale_mag=" << scale_mag;
 }
 
 }  // namespace
