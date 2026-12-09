@@ -206,6 +206,17 @@ class DelegateKernel {
   // that the two cannot disagree on what identifies a cache entry.
   std::string ComputeOptionsFingerprint() const;
 
+  // Computes the 64-bit program-cache key for a delegated subgraph partition.
+  // Subgraph 0 preserves the existing key format unchanged (no cache churn for
+  // single-subgraph models); subgraphs with index > 0 incorporate subgraph
+  // index and name so distinct subgraphs with identical topology and tensor
+  // sizes never collide. Shared by both GraphFloat32 and IrModel paths.
+  uint64_t ComputeProgramCacheFingerprint(
+      TfLiteContext* context,
+      const TfLiteDelegateParams* delegate_params) const;
+
+  friend class DelegateKernelTestPeer;
+
   // Restores inference context from the serialized data.
   absl::Status InitInferenceContextFromSerializedData(
       TfLiteContext* context, const TfLiteDelegateParams* delegate_params,
