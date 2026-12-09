@@ -1060,6 +1060,7 @@ cc_test(
             ":decomposition_source",
             ":rotated_linear_graph_cases",
             ":rotated_linear_op",
+            ":rotated_linear_prologue_plugin",
             ":rotated_linear_reference",
             ":rotated_linear_test_model",
             ":tensorrt_graph_builder",
@@ -1115,6 +1116,14 @@ cc_test(
                 "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
             },
         ),
+        (
+            "_prologue_off",
+            {
+                "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+                "LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_PROLOGUE": "0",
+                "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+            },
+        ),
     ]
 ]
 
@@ -1140,6 +1149,7 @@ cc_test(
             ":decomposition_source",
             ":rotated_linear_graph_cases",
             ":rotated_linear_op",
+            ":rotated_linear_prologue_plugin",
             ":rotated_linear_reference",
             ":rotated_linear_test_model",
             ":tensorrt_graph_builder",
@@ -1210,6 +1220,7 @@ cc_library(
         ":quant_linear_plugin",
         ":rotated_linear_decomposition",
         ":rotated_linear_op",
+        ":rotated_linear_prologue_plugin",
         ":slot_plugins",
         ":subbyte_gemv_plugin",
         ":weight_store_builder",

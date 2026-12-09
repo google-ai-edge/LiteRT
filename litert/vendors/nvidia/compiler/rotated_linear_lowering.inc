@@ -72,9 +72,12 @@ using RotatedLinearActivationKey =
 std::map<RotatedLinearActivationKey, RotatedLinearActivation>
     rotated_linear_activations_;
 
-// A rotation factor as an FP32 constant [1, n, n], transposed for rot_d.
+// A rotation factor as an FP32 constant: [1, n, n] (transposed for rot_d)
+// for TensorRT matmul lowering, or [n, n] (untransposed row-major) for the
+// fused prologue plugin.
 struct RotatedLinearRotation {
   bool transposed = false;
+  int32_t rank = 3;
   std::vector<float> values;
   nvinfer1::ITensor* constant = nullptr;
 };
@@ -203,12 +206,13 @@ Expected<RotatedLinearQuantized> AddRotatedLinearDynamicInt8(
 }
 
 // The index in rotated_linear_rotations_ of the rotation factor `factor`
-// [n, n], dequantized on the host, as an FP32 constant [1, n, n]: its
-// transpose for rot_d (X RdT multiplies along the last dimension), itself
-// for rot_m (Rm X multiplies along the one before). Factors of the same
-// values are one constant.
+// [n, n], dequantized on the host, as an FP32 constant: [1, n, n] for
+// TensorRT matmul lowering (transposed for rot_d so X RdT multiplies along the
+// last dimension, untransposed for rot_m so Rm X multiplies along the one
+// before), or [n, n] (untransposed row-major) for the fused prologue plugin.
+// Factors of the same values, orientation, and rank share one constant.
 Expected<int> RotatedLinearRotationConstant(const Tensor& factor, int32_t n,
-                                            bool transposed) {
+                                            bool transposed, int32_t rank = 3) {
   std::vector<float> values;
   if (!RotatedLinearConstantValues(factor, n, n, &values)) {
     return Error(kLiteRtStatusErrorCompilation,
@@ -224,7 +228,7 @@ Expected<int> RotatedLinearRotationConstant(const Tensor& factor, int32_t n,
   }
   for (size_t i = 0; i < rotated_linear_rotations_.size(); ++i) {
     const auto& known = rotated_linear_rotations_[i];
-    if (known.transposed == transposed &&
+    if (known.transposed == transposed && known.rank == rank &&
         known.values.size() == values.size() &&
         std::memcmp(known.values.data(), values.data(),
                     values.size() * sizeof(float)) == 0) {
@@ -232,19 +236,67 @@ Expected<int> RotatedLinearRotationConstant(const Tensor& factor, int32_t n,
     }
   }
   nvinfer1::Dims dims{};
-  dims.nbDims = 3;
-  dims.d[0] = 1;
-  dims.d[1] = n;
-  dims.d[2] = n;
+  if (rank == 2) {
+    dims.nbDims = 2;
+    dims.d[0] = n;
+    dims.d[1] = n;
+  } else {
+    dims.nbDims = 3;
+    dims.d[0] = 1;
+    dims.d[1] = n;
+    dims.d[2] = n;
+  }
   RotatedLinearRotation rotation;
   rotation.transposed = transposed;
+  rotation.rank = rank;
+  const char* const_name = rank == 2 ? "rotated_linear_prologue_rot"
+                                     : (transposed ? "rotated_linear_rot_d"
+                                                   : "rotated_linear_rot_m");
   LITERT_ASSIGN_OR_RETURN(
-      rotation.constant, AddFloatConstant(absl::MakeConstSpan(values), dims,
-                                          transposed ? "rotated_linear_rot_d"
-                                                     : "rotated_linear_rot_m"));
+      rotation.constant,
+      AddFloatConstant(absl::MakeConstSpan(values), dims, const_name));
   rotation.values = std::move(values);
   rotated_linear_rotations_.push_back(std::move(rotation));
   return static_cast<int>(rotated_linear_rotations_.size()) - 1;
+}
+
+// Whether `parsed` lowers steps 1 and 2 via LiteRtNvidiaRotatedLinearPrologue
+// (emit = 0, dequantized BF16 x_hat + FP32 row_sum). Populates `*shape_out`
+// when returning true. Unrotated float/none composites need no prologue;
+// static_int8 and unsupported shapes stay on the TensorRT-layer path.
+bool CanUseRotatedLinearPrologue(
+    const RotatedLinearOp& parsed, RotatedLinearDynamicInt8 form,
+    LiteRtNvidiaRotatedLinearPrologueShape* shape_out) const {
+  if (!RotatedLinearPrologueEnabled() || !Fp16ActivationsEnabled() ||
+      ModeFloatType() != nvinfer1::DataType::kBF16) {
+    return false;
+  }
+  const bool has_rotation = parsed.rot_d_input >= 0;
+  const bool dynamic =
+      parsed.act_quant == RotatedLinearActQuant::kDynamicInt8 &&
+      form != RotatedLinearDynamicInt8::kFloat;
+  if (parsed.act_quant == RotatedLinearActQuant::kStaticInt8 ||
+      (!has_rotation && !dynamic)) {
+    return false;
+  }
+  int32_t quant = kLiteRtNvidiaRotatedLinearQuantNone;
+  if (dynamic) {
+    quant = (has_rotation && form == RotatedLinearDynamicInt8::kReference)
+                ? kLiteRtNvidiaRotatedLinearQuantAll
+                : kLiteRtNvidiaRotatedLinearQuantMain;
+  }
+  const LiteRtNvidiaRotatedLinearPrologueShape shape = {
+      static_cast<int32_t>(parsed.rows),
+      parsed.in_features,
+      has_rotation ? parsed.rot_d : 0,
+      parsed.rot_m_input >= 0 ? 1 : 0,
+      quant,
+      kLiteRtNvidiaRotatedLinearEmitDequantized};
+  if (!LiteRtNvidiaRotatedLinearPrologueSupports(&shape)) {
+    return false;
+  }
+  *shape_out = shape;
+  return true;
 }
 
 // `tensor` as [rows, columns].
@@ -269,17 +321,21 @@ Expected<RotatedLinearActivation*> RotatedLinearActivationOf(
   using Binary = nvinfer1::ElementWiseOperation;
   const auto inputs = op.Inputs();
   const RotatedLinearDynamicInt8 form = RotatedLinearEnvSwitches().dynamic_int8;
+  LiteRtNvidiaRotatedLinearPrologueShape prologue_shape = {};
+  const bool use_prologue =
+      CanUseRotatedLinearPrologue(parsed, form, &prologue_shape);
+  const int32_t rot_rank = use_prologue ? 2 : 3;
   int rot_d = -1;
   int rot_m = -1;
   if (parsed.rot_d_input >= 0) {
     LITERT_ASSIGN_OR_RETURN(rot_d, RotatedLinearRotationConstant(
                                        inputs[parsed.rot_d_input], parsed.rot_d,
-                                       /*transposed=*/true));
+                                       /*transposed=*/!use_prologue, rot_rank));
   }
   if (parsed.rot_m_input >= 0) {
     LITERT_ASSIGN_OR_RETURN(rot_m, RotatedLinearRotationConstant(
                                        inputs[parsed.rot_m_input], parsed.rot_m,
-                                       /*transposed=*/false));
+                                       /*transposed=*/false, rot_rank));
   }
   uint32_t in_scale_bits = 0;
   std::memcpy(&in_scale_bits, &parsed.in_scale, sizeof(in_scale_bits));
@@ -301,8 +357,53 @@ Expected<RotatedLinearActivation*> RotatedLinearActivationOf(
       dynamic && form == RotatedLinearDynamicInt8::kReference;
   LITERT_ASSIGN_OR_RETURN(auto* x, GetTensor(inputs[0]));
   RotatedLinearActivation activation;
-  if (rot_d < 0 && !dynamic &&
-      parsed.act_quant != RotatedLinearActQuant::kStaticInt8) {
+  if (use_prologue) {
+    LITERT_ASSIGN_OR_RETURN(auto* x_bf16,
+                            AddCastTensor(x, nvinfer1::DataType::kBF16));
+    LITERT_ASSIGN_OR_RETURN(auto* x_matrix,
+                            RotatedLinearAsMatrix(x_bf16, rows, features));
+    TrtPtr<nvinfer1::IPluginV3> plugin(CreateRotatedLinearProloguePlugin(
+        prologue_shape.d, prologue_shape.two_stage != 0, prologue_shape.quant,
+        prologue_shape.emit));
+    if (!plugin) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to create rotated_linear prologue plugin");
+    }
+    std::vector<nvinfer1::ITensor*> plugin_inputs = {x_matrix};
+    if (rot_d >= 0) {
+      plugin_inputs.push_back(rotated_linear_rotations_[rot_d].constant);
+    }
+    if (rot_m >= 0) {
+      plugin_inputs.push_back(rotated_linear_rotations_[rot_m].constant);
+    }
+    auto* layer = tensorrt_rtx_1_5_0_99::AddPluginV3(
+        *network_, plugin_inputs.data(),
+        static_cast<int32_t>(plugin_inputs.size()), *plugin);
+    if (layer == nullptr || layer->getNbOutputs() != 3 ||
+        layer->getOutput(0) == nullptr || layer->getOutput(1) == nullptr ||
+        layer->getOutput(2) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add rotated_linear prologue plugin layer");
+    }
+    const std::string suffix = "_" + std::to_string(inputs[0].TensorIndex());
+    layer->setName(
+        KeepName(UniqueName("LiteRtNvidiaRotatedLinearPrologue" + suffix)));
+    layer->getOutput(0)->setName(
+        KeepName(UniqueName("rotated_linear_prologue_act" + suffix)));
+    layer->getOutput(1)->setName(
+        KeepName(UniqueName("rotated_linear_prologue_scale" + suffix)));
+    layer->getOutput(2)->setName(
+        KeepName(UniqueName("rotated_linear_prologue_sum" + suffix)));
+    owned_plugins_.push_back(std::move(plugin));
+    // emit = 0 already bakes row_scale into BF16 x_hat, so downstream products
+    // consume it directly and step 4 skips the row-scale multiply.
+    activation.product_input = layer->getOutput(0);
+    activation.carried = layer->getOutput(0);
+    activation.scale = nullptr;
+    activation.row_sum = layer->getOutput(2);
+    ++rotated_linear_counts_.prologue;
+  } else if (rot_d < 0 && !dynamic &&
+             parsed.act_quant != RotatedLinearActQuant::kStaticInt8) {
     // Float activations as the graph has them.
     LITERT_ASSIGN_OR_RETURN(activation.product_input,
                             RotatedLinearAsMatrix(x, rows, features));

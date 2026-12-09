@@ -801,6 +801,8 @@ struct RotatedLinearCounts {
   // The composites that read the rotated and quantized activations another
   // one had computed.
   int memo_hits = 0;
+  // The prologue plugin launches emitted for rotated or dynamic-INT8 inputs.
+  int prologue = 0;
 };
 
 // Counts `op` in every field of `counts` but the products and the memo hits.
@@ -846,7 +848,8 @@ inline std::string RotatedLinearSummaryLine(const RotatedLinearCounts& counts,
          field("product_gemv", counts.product_gemv) +
          field("product_gemm", counts.product_gemm) +
          field("product_tensorrt", counts.product_tensorrt) +
-         field("memo_hits", counts.memo_hits);
+         field("memo_hits", counts.memo_hits) +
+         field("prologue", counts.prologue);
 }
 
 }  // namespace litert::nvidia

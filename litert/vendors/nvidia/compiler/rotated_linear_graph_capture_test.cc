@@ -37,6 +37,7 @@
 #include "litert/vendors/nvidia/compiler/decomposition_source.h"
 #include "litert/vendors/nvidia/compiler/rotated_linear_graph_cases.h"
 #include "litert/vendors/nvidia/compiler/rotated_linear_op.h"
+#include "litert/vendors/nvidia/compiler/rotated_linear_prologue_plugin.h"
 #include "litert/vendors/nvidia/compiler/rotated_linear_reference.h"
 #include "litert/vendors/nvidia/compiler/rotated_linear_test_model.h"
 #include "litert/vendors/nvidia/compiler/tensorrt_graph_builder.h"
@@ -330,7 +331,15 @@ void VerifyWholeGraphCapture(const Case& c, bool check_reference = true,
 }
 
 TEST(RotatedLinearGraphCaptureTest, ControlInt4UnrotatedOneRow) {
-  VerifyWholeGraphCapture(rotated_linear_cases::CaptureControlOneRow());
+  std::string layers;
+  VerifyWholeGraphCapture(rotated_linear_cases::CaptureControlOneRow(),
+                          /*check_reference=*/true, &layers);
+  const bool expect_prologue = RotatedLinearPrologueEnabled() &&
+                               ProcessForm() != reference::Form::kFloat;
+  EXPECT_EQ(
+      layers.find("LiteRtNvidiaRotatedLinearPrologue") != std::string::npos,
+      expect_prologue)
+      << layers;
 }
 
 TEST(RotatedLinearGraphCaptureTest, ControlInt4Unrotated128Rows) {
@@ -355,6 +364,10 @@ TEST(RotatedLinearGraphCaptureTest, CenteredInt2GemmRowsK64) {
                           /*check_reference=*/true, &layers);
   EXPECT_NE(layers.find("cuda_subbyte_gemv_int2_as_int4_"), std::string::npos)
       << layers;
+  EXPECT_EQ(
+      layers.find("LiteRtNvidiaRotatedLinearPrologue") != std::string::npos,
+      RotatedLinearPrologueEnabled())
+      << layers;
 }
 
 TEST(RotatedLinearGraphCaptureTest, CenteredInt2GemmRowsK128) {
@@ -363,14 +376,42 @@ TEST(RotatedLinearGraphCaptureTest, CenteredInt2GemmRowsK128) {
                           /*check_reference=*/true, &layers);
   EXPECT_NE(layers.find("cuda_subbyte_gemv_int2_as_int4_"), std::string::npos)
       << layers;
+  EXPECT_EQ(
+      layers.find("LiteRtNvidiaRotatedLinearPrologue") != std::string::npos,
+      RotatedLinearPrologueEnabled())
+      << layers;
 }
 
 TEST(RotatedLinearGraphCaptureTest, RotatedOneRow) {
-  VerifyWholeGraphCapture(rotated_linear_cases::CaptureRotatedOneRow());
+  std::string layers;
+  VerifyWholeGraphCapture(rotated_linear_cases::CaptureRotatedOneRow(),
+                          /*check_reference=*/true, &layers);
+  EXPECT_EQ(
+      layers.find("LiteRtNvidiaRotatedLinearPrologue") != std::string::npos,
+      RotatedLinearPrologueEnabled())
+      << layers;
+  if (RotatedLinearPrologueEnabled()) {
+    EXPECT_EQ(layers.find("rotated_linear_rot_d"), std::string::npos) << layers;
+    EXPECT_EQ(layers.find("rotated_linear_rot_m"), std::string::npos) << layers;
+    EXPECT_EQ(layers.find("MatrixMultiply"), std::string::npos) << layers;
+    EXPECT_EQ(layers.find("[Matrix Multiply]"), std::string::npos) << layers;
+  }
 }
 
 TEST(RotatedLinearGraphCaptureTest, Rotated128Rows) {
-  VerifyWholeGraphCapture(rotated_linear_cases::CaptureRotated128Rows());
+  std::string layers;
+  VerifyWholeGraphCapture(rotated_linear_cases::CaptureRotated128Rows(),
+                          /*check_reference=*/true, &layers);
+  EXPECT_EQ(
+      layers.find("LiteRtNvidiaRotatedLinearPrologue") != std::string::npos,
+      RotatedLinearPrologueEnabled())
+      << layers;
+  if (RotatedLinearPrologueEnabled()) {
+    EXPECT_EQ(layers.find("rotated_linear_rot_d"), std::string::npos) << layers;
+    EXPECT_EQ(layers.find("rotated_linear_rot_m"), std::string::npos) << layers;
+    EXPECT_EQ(layers.find("MatrixMultiply"), std::string::npos) << layers;
+    EXPECT_EQ(layers.find("[Matrix Multiply]"), std::string::npos) << layers;
+  }
 }
 
 // Env-parameterized rotated_linear capture probe (defaults to small synthetic

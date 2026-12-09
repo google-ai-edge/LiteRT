@@ -572,6 +572,22 @@ inline Case CaptureRotated128Rows() {
   return MakeCase("capture rot_d+rot_m 128 rows", spec, 506);
 }
 
+inline Case RotatedNoneOneRow() {
+  Spec spec = Base(/*rotation=*/1, /*rows=*/1);
+  spec.act_quant = "none";
+  return MakeCase("rotated none 1 row", spec, 601);
+}
+
+// Single-stage rotation with d = 272 > 256, outside prologue Supports limits:
+// verifies clean fallback to TensorRT-layer lowering when prologue is enabled.
+inline Case PrologueFallbackD272() {
+  Spec spec = Base(/*rotation=*/1, /*rows=*/1);
+  spec.x_shape = {1, 1, 272};
+  spec.out_features = 8;
+  spec.d = 272;
+  return MakeCase("prologue fallback d=272", spec, 602);
+}
+
 // Isolated single-construct cases for CUDA graph capture diagnostics and
 // regression testing.
 inline std::vector<Case> CaptureCases() {
@@ -585,8 +601,10 @@ inline std::vector<Case> CaptureCases() {
 
 inline std::vector<Case> AllCases() {
   std::vector<Case> cases = MatrixCases();
-  for (auto more : {CenteredCases(), OperandCases(), ShapeCases(),
-                    SharedCases(), CaptureCases()}) {
+  for (auto more :
+       {CenteredCases(), OperandCases(), ShapeCases(), SharedCases(),
+        CaptureCases(),
+        std::vector<Case>{RotatedNoneOneRow(), PrologueFallbackD272()}}) {
     cases.insert(cases.end(), more.begin(), more.end());
   }
   return cases;

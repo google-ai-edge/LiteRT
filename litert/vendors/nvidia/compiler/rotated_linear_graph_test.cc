@@ -42,6 +42,7 @@
 #include "litert/vendors/nvidia/compiler/decomposition_source.h"
 #include "litert/vendors/nvidia/compiler/rotated_linear_graph_cases.h"
 #include "litert/vendors/nvidia/compiler/rotated_linear_op.h"
+#include "litert/vendors/nvidia/compiler/rotated_linear_prologue_plugin.h"
 #include "litert/vendors/nvidia/compiler/rotated_linear_reference.h"
 #include "litert/vendors/nvidia/compiler/rotated_linear_test_model.h"
 #include "litert/vendors/nvidia/compiler/tensorrt_graph_builder.h"
@@ -84,6 +85,17 @@ reference::Form ProcessForm() {
 }
 
 bool Declined() { return !RotatedLinearEnvSwitches().enabled; }
+
+size_t CountSubstring(const std::string& haystack, const std::string& needle) {
+  if (needle.empty()) return 0;
+  size_t count = 0;
+  size_t pos = 0;
+  while ((pos = haystack.find(needle, pos)) != std::string::npos) {
+    ++count;
+    pos += needle.size();
+  }
+  return count;
+}
 
 bool ProcessUsesCudaInt2Gemm() {
   const char* predeq =
@@ -298,7 +310,7 @@ std::vector<std::vector<float>> RunEngine(const Model& model,
 // With a rotation, also checks that a result is not that of a transposed
 // factor (rotated_linear_graph_cases_test holds that the data tells them
 // apart by five tolerances).
-void RunAndCompare(const Case& c) {
+void RunAndCompare(const Case& c, std::string* layers_out = nullptr) {
   SCOPED_TRACE(c.name);
   const Model model = Build(c.spec);
   ASSERT_TRUE(model.ok());
@@ -313,7 +325,8 @@ void RunAndCompare(const Case& c) {
       ASSERT_TRUE(IsTensorRtOpSupported(composite));
     }
   }
-  const std::vector<std::vector<float>> results = RunEngine(model, c.x);
+  const std::vector<std::vector<float>> results =
+      RunEngine(model, c.x, layers_out);
   ASSERT_EQ(results.size(), c.composites());
   for (size_t copy = 0; copy < results.size(); ++copy) {
     SCOPED_TRACE("composite " + std::to_string(copy));
@@ -567,6 +580,106 @@ TEST(RotatedLinearGraphTest, CenteredInt2GemmRowsUseCudaInt4Gemm) {
     for (size_t i = 0; i < y.size(); ++i) {
       ASSERT_NEAR(y[i], expected[i], tolerance) << "at " << i;
     }
+  }
+}
+
+// Verifies the fused LiteRtNvidiaRotatedLinearPrologue wiring via
+// IEngineInspector: shared across sibling composites, used for rotated and
+// unrotated dynamic_int8 (and rotated act_quant="none"), skipped for unrotated
+// float/none, static_int8, unsupported shapes (d > 256), and when
+// LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_PROLOGUE=0.
+TEST(RotatedLinearGraphTest, ProloguePluginReplacesRotationAndQuantizerLayers) {
+  if (Declined()) GTEST_SKIP() << "the composite is switched off";
+  const bool prologue_on = RotatedLinearPrologueEnabled();
+  const bool expect_cuda_product = ProcessUsesCudaInt2Gemm();
+
+  // 1. Three sibling 2-stage rotated dynamic_int8 composites sharing one x:
+  // exactly one shared prologue layer and zero FP32 rotation matmul layers.
+  {
+    const std::vector<Case> shared = rotated_linear_cases::SharedCases();
+    std::string layers;
+    RunAndCompare(shared[0], &layers);
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    EXPECT_EQ(CountSubstring(layers, "LiteRtNvidiaRotatedLinearPrologue"),
+              prologue_on ? 1u : 0u)
+        << layers;
+    if (prologue_on) {
+      EXPECT_EQ(layers.find("rotated_linear_rot_d"), std::string::npos)
+          << layers;
+      EXPECT_EQ(layers.find("rotated_linear_rot_m"), std::string::npos)
+          << layers;
+      if (expect_cuda_product) {
+        EXPECT_EQ(layers.find("MatrixMultiply"), std::string::npos) << layers;
+        EXPECT_EQ(layers.find("[Matrix Multiply]"), std::string::npos)
+            << layers;
+      }
+    }
+  }
+
+  // 2. Two sibling centered INT2 2-stage rotated composites sharing one x:
+  // one prologue layer feeds both activation and row_sum.
+  {
+    const std::vector<Case> shared = rotated_linear_cases::SharedCases();
+    std::string layers;
+    RunAndCompare(shared[1], &layers);
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    EXPECT_EQ(CountSubstring(layers, "LiteRtNvidiaRotatedLinearPrologue"),
+              prologue_on ? 1u : 0u)
+        << layers;
+  }
+
+  // 3. Unrotated dynamic_int8: uses prologue (d=0, quant=kMain) in spec and
+  // reference forms; skipped in float form and when prologue is disabled.
+  {
+    const Case c = rotated_linear_cases::CaptureControlOneRow();
+    std::string layers;
+    RunAndCompare(c, &layers);
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    const bool expect_prologue =
+        prologue_on && ProcessForm() != reference::Form::kFloat;
+    EXPECT_EQ(CountSubstring(layers, "LiteRtNvidiaRotatedLinearPrologue"),
+              expect_prologue ? 1u : 0u)
+        << layers;
+  }
+
+  // 4. Unrotated act_quant="none" never emits a prologue.
+  {
+    const std::vector<Case> shared = rotated_linear_cases::SharedCases();
+    std::string layers;
+    RunAndCompare(shared[2], &layers);
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    EXPECT_EQ(CountSubstring(layers, "LiteRtNvidiaRotatedLinearPrologue"), 0u)
+        << layers;
+  }
+
+  // 5. Rotated act_quant="none" (1-stage) uses prologue (quant=kNone) when on.
+  {
+    std::string layers;
+    RunAndCompare(rotated_linear_cases::RotatedNoneOneRow(), &layers);
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    EXPECT_EQ(CountSubstring(layers, "LiteRtNvidiaRotatedLinearPrologue"),
+              prologue_on ? 1u : 0u)
+        << layers;
+  }
+
+  // 6. static_int8 always stays on the TensorRT-layer path.
+  {
+    const std::vector<Case> shared = rotated_linear_cases::SharedCases();
+    std::string layers;
+    RunAndCompare(shared[3], &layers);
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    EXPECT_EQ(CountSubstring(layers, "LiteRtNvidiaRotatedLinearPrologue"), 0u)
+        << layers;
+  }
+
+  // 7. Shape outside prologue Supports limits (d = 272 > 256) falls back
+  // cleanly to the TensorRT-layer path even when prologue is enabled.
+  {
+    std::string layers;
+    RunAndCompare(rotated_linear_cases::PrologueFallbackD272(), &layers);
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    EXPECT_EQ(CountSubstring(layers, "LiteRtNvidiaRotatedLinearPrologue"), 0u)
+        << layers;
   }
 }
 

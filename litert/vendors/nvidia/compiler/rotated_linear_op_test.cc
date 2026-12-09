@@ -1016,20 +1016,21 @@ TEST(RotatedLinearSummaryTest, CountsEachCompositeOnce) {
   counts.product_gemm = 1;
   counts.product_tensorrt = 1;
   counts.memo_hits = 2;
+  counts.prologue = 3;
   EXPECT_EQ(
       RotatedLinearSummaryLine(counts, RotatedLinearDynamicInt8::kReference),
       "NVIDIA TensorRT-RTX odml.rotated_linear summary: ops=5 "
       "rot_none=1 rot_d=1 rot_dm=3 act_none=1 act_dynamic_int8=3 "
       "act_static_int8=1 form=reference out_scale=1 bias=1 w_int2=2 "
       "w_int4=1 w_int8=1 w_float=1 w_centered=2 product_gemv=3 "
-      "product_gemm=1 product_tensorrt=1 memo_hits=2");
+      "product_gemm=1 product_tensorrt=1 memo_hits=2 prologue=3");
   EXPECT_EQ(RotatedLinearSummaryLine(RotatedLinearCounts(),
                                      RotatedLinearDynamicInt8::kSpec),
             "NVIDIA TensorRT-RTX odml.rotated_linear summary: ops=0 "
             "rot_none=0 rot_d=0 rot_dm=0 act_none=0 act_dynamic_int8=0 "
             "act_static_int8=0 form=spec out_scale=0 bias=0 w_int2=0 w_int4=0 "
             "w_int8=0 w_float=0 w_centered=0 product_gemv=0 product_gemm=0 "
-            "product_tensorrt=0 memo_hits=0");
+            "product_tensorrt=0 memo_hits=0 prologue=0");
 }
 
 }  // namespace
