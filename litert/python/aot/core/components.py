@@ -16,21 +16,9 @@
 """Interfaces for specific components used in the LiteRt AOT flow."""
 
 import abc
-import sys
-from typing import Any
+from typing import Any, TypeAlias
 
 from litert.python.aot.core import aot_types
-
-# pylint: disable=g-importing-member
-# pylint: disable=g-import-not-at-top
-# pylint: disable=g-bad-import-order
-if sys.version_info < (3, 10):
-  from typing_extensions import TypeAlias
-else:
-  from typing import TypeAlias
-# pylint: enable=g-bad-import-order
-# pylint: enable=g-import-not-at-top
-# pylint: enable=g-importing-member
 
 QuantRecipe: TypeAlias = list[dict[str, Any]] | str
 
