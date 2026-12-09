@@ -90,7 +90,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 43;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 51;
 
 enum class PartitionPolicy {
   kDefault,
@@ -680,6 +680,9 @@ std::string BuildCompilerSdkVersion() {
       "LITERT_NVIDIA_TENSORRT_INT8_BLOCKWISE_GEMM",
       "LITERT_NVIDIA_TENSORRT_INT8_CUDA_GEMM",
       "LITERT_NVIDIA_TENSORRT_JIT_HANDLE",
+      // The most auxiliary streams an engine may use (2 when unset;
+      // tensorrt_graph_builder.cc).
+      "LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS",
       "LITERT_NVIDIA_TENSORRT_MAX_FC_WEIGHT_BYTES",
       "LITERT_NVIDIA_TENSORRT_MAX_FILL_BYTES",
       "LITERT_NVIDIA_TENSORRT_MAX_PARTITIONS",
@@ -761,6 +764,17 @@ std::string BuildCompilerSdkVersion() {
       // =0: keep odml.rotated_linear's rotation and dynamic_int8 quantizer as
       // TensorRT layers instead of the fused CUDA prologue plugin.
       "LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_PROLOGUE",
+      // =0: widen prefill centered INT2 weights with plain 2-bit codes instead
+      // of centered 2q+1 codes with halved scales.
+      "LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_CENTERED_GEMM",
+      // =0: keep small-batch odml.rotated_linear ops on separate prologue and
+      // per-member GEMV plugins instead of LiteRtNvidiaRotatedLinearGroup.
+      "LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_GROUPS",
+      // =0: keep many-row odml.rotated_linear ops on separate prologue and
+      // per-member GEMM plugins instead of LiteRtNvidiaRotatedLinearGemmGroup.
+      "LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_GEMM_GROUPS",
+      // =0: keep LM-head (and router) logits in BF16 instead of FP32.
+      "LITERT_NVIDIA_TENSORRT_FP32_LOGITS",
       // =0: leave to the CPU the "moe" ops with INT2 experts, with hidden
       // rotation inputs, with INT8 experts (moe_ext_op.h).
       "LITERT_NVIDIA_TENSORRT_MOE_CINT2",
@@ -769,6 +783,12 @@ std::string BuildCompilerSdkVersion() {
       // =0: lower top-level Kronecker rotation chains ahead of "moe" ops as
       // separate TensorRT ops instead of the CUDA Kronecker rotation plugin.
       "LITERT_NVIDIA_TENSORRT_MOE_INPUT_ROTATION",
+      // =0: disable summarizing QSA bool masks via LiteRtNvidiaQsaMaskRows
+      // into per-row [lo, hi) intervals for indexer and sparse attention.
+      "LITERT_NVIDIA_QSA_MASK_INTERVALS",
+      // =0: lower multi-stream residual inject and grouped RMS norm subgraphs
+      // as separate TensorRT ops instead of LiteRtNvidiaHcInjectNorm.
+      "LITERT_NVIDIA_TENSORRT_FUSE_HC_INJECT_NORM",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {

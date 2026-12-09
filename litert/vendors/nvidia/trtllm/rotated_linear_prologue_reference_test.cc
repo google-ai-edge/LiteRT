@@ -367,5 +367,62 @@ TEST(RotatedLinearPrologueReferenceTest,
   EXPECT_NE(FloatBits(all_out.row_sum[0]), FloatBits(main_out.row_sum[0]));
 }
 
+TEST(RotatedLinearPrologueReferenceTest, RotationSupportsTilesAndRanges) {
+  EXPECT_TRUE(RotationSupports({1, 2048, 64, 1, kRotationOutFp32}));
+  EXPECT_TRUE(RotationSupports({8, 8192, 128, 1, kRotationOutBf16}));
+  EXPECT_FALSE(RotationSupports({1, 64, 0, 0, kRotationOutFp32}));
+  EXPECT_FALSE(RotationSupports({1, 8192, 16, 1, kRotationOutFp32}));
+  EXPECT_TRUE(RotationSupports({1, 8192, 16, 0, kRotationOutFp32}));
+  EXPECT_FALSE(RotationSupports({1, 64, 8, 1, 2}));
+
+  // Automatic tiling: rows <= 8 tiles by work, rows > 8 uses 1 tile.
+  EXPECT_EQ(RotationTiles({1, 4096, 64, 1, kRotationOutFp32}), 16);
+  EXPECT_EQ(RotationTiles({8, 8192, 128, 1, kRotationOutFp32}), 32);
+  EXPECT_EQ(RotationTiles({9, 8192, 128, 1, kRotationOutFp32}), 1);
+  EXPECT_EQ(RotationTiles({1, 15, 5, 1, kRotationOutFp32}), 1);
+  EXPECT_EQ(RotationTiles({1, 15, 5, 1, kRotationOutFp32}, /*forced=*/3), 3);
+
+  // Tile ranges reduced across all tiles recover the exact row min/max.
+  DeterministicRng rng(202612u);
+  const int32_t rows = 3;
+  const int32_t input_size = 108;
+  const int32_t d = 12;
+  const int32_t m = input_size / d;
+  std::vector<uint16_t> x(static_cast<size_t>(rows) * input_size);
+  for (uint16_t& v : x) v = FloatToBf16Bits(rng.NextSigned() * 3.0f);
+  const std::vector<float> rot_d = MakeNonSymmetricMatrix(d, 311u);
+  const std::vector<float> rot_m = MakeNonSymmetricMatrix(m, 312u);
+
+  const RotationOutput rot_fp32 =
+      RunRotation({rows, input_size, d, 1, kRotationOutFp32}, x.data(),
+                  rot_d.data(), rot_m.data(), /*forced_tiles=*/3);
+  ASSERT_EQ(rot_fp32.tiles, 3);
+  ASSERT_EQ(rot_fp32.padded_tiles, 16);
+  for (int32_t r = 0; r < rows; ++r) {
+    float row_min = 0.0f;
+    float row_max = 0.0f;
+    for (int32_t k = 0; k < input_size; ++k) {
+      const float v =
+          rot_fp32.output_fp32[static_cast<size_t>(r) * input_size + k];
+      row_min = std::fmin(row_min, v);
+      row_max = std::fmax(row_max, v);
+    }
+    float tile_min = 0.0f;
+    float tile_max = 0.0f;
+    for (int32_t t = 0; t < rot_fp32.padded_tiles; ++t) {
+      const size_t idx =
+          (static_cast<size_t>(r) * rot_fp32.padded_tiles + t) * 2;
+      if (t >= rot_fp32.tiles) {
+        EXPECT_EQ(FloatBits(rot_fp32.tile_ranges[idx + 0]), 0u);
+        EXPECT_EQ(FloatBits(rot_fp32.tile_ranges[idx + 1]), 0u);
+      }
+      tile_min = std::fmin(tile_min, rot_fp32.tile_ranges[idx + 0]);
+      tile_max = std::fmax(tile_max, rot_fp32.tile_ranges[idx + 1]);
+    }
+    EXPECT_EQ(FloatBits(tile_min), FloatBits(row_min));
+    EXPECT_EQ(FloatBits(tile_max), FloatBits(row_max));
+  }
+}
+
 }  // namespace
 }  // namespace litert::nvidia::rotated_linear_prologue_reference
