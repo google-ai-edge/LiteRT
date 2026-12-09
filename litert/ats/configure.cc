@@ -54,6 +54,7 @@
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/cc/litert_options.h"
+#include "litert/cc/options/litert_apple_coreai_options.h"
 #include "litert/cc/options/litert_arm_vulkan_ml_options.h"
 #include "litert/cc/options/litert_gpu_options.h"
 #include "litert/cc/options/litert_mediatek_options.h"
@@ -62,6 +63,7 @@
 #include "litert/compiler/plugin/compiler_plugin.h"
 #include "litert/core/filesystem.h"
 #include "litert/core/model/model_load.h"
+#include "litert/tools/flags/vendors/apple_coreai_flags.h"
 #include "litert/tools/flags/vendors/arm_vulkan_ml_flags.h"
 #include "litert/tools/flags/vendors/mediatek_flags.h"
 #include "litert/tools/flags/vendors/qualcomm_flags.h"
@@ -286,6 +288,12 @@ Expected<Options> ParseOptions(ExecutionBackend backend) {
         options.GetOptions<litert::arm_vulkan_ml::ArmVulkanMLOptions>());
     LITERT_RETURN_IF_ERROR(
         UpdateArmVulkanMLOptionsFromFlags(arm_vulkan_ml_opts));
+    LITERT_ASSIGN_OR_RETURN(
+        auto& apple_coreai_opts,
+        options.GetOptions<litert::apple_coreai::AppleCoreAiOptions>());
+    LITERT_RETURN_IF_ERROR(
+        litert::apple_coreai::UpdateAppleCoreAiOptionsFromFlags(
+            apple_coreai_opts));
     options.SetHardwareAccelerators(HwAccelerators::kNpu);
   } else if (backend == ExecutionBackend::kCpu) {
     options.SetHardwareAccelerators(HwAccelerators::kCpu);

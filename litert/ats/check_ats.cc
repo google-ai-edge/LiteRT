@@ -44,6 +44,7 @@
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/cc/litert_options.h"
+#include "litert/cc/options/litert_apple_coreai_options.h"
 #include "litert/cc/options/litert_gpu_options.h"
 #include "litert/core/filesystem.h"
 #include "litert/core/model/model.h"
@@ -54,6 +55,7 @@
 #include "litert/test/generators/generators.h"
 #include "litert/test/generators/reference_evaluator.h"
 #include "litert/test/simple_buffer.h"
+#include "litert/tools/flags/vendors/apple_coreai_flags.h"
 #include "tflite/schema/schema_generated.h"
 
 // Simple validating logic for the registration of ATS tests. We cannot use
@@ -294,6 +296,27 @@ Expected<void> CheckNpuDispatchEnvAndDumpFlags() {
   return {};
 }
 
+Expected<void> CheckAppleCoreAiOptions() {
+  absl::FlagSaver saver;
+  absl::SetFlag(&FLAGS_backend, "npu");
+  absl::SetFlag(
+      &FLAGS_apple_coreai_compute_unit,
+      litert::apple_coreai::AppleCoreAiOptions::ComputeUnit::kNeuralEngine);
+  LITERT_ASSIGN_OR_RETURN(auto conf, AtsConf::ParseFlagsAndDoSetup());
+  LITERT_ASSIGN_OR_RETURN(auto opts, conf.CreateTargetOptions());
+  LITERT_ASSIGN_OR_RETURN(
+      auto& coreai_opts,
+      opts.GetOptions<litert::apple_coreai::AppleCoreAiOptions>());
+  LITERT_ASSIGN_OR_RETURN(auto compute_unit, coreai_opts.GetComputeUnit());
+  LITERT_ENSURE(
+      compute_unit ==
+          litert::apple_coreai::AppleCoreAiOptions::ComputeUnit::kNeuralEngine,
+      Error(kLiteRtStatusErrorRuntimeFailure),
+      "Unexpected Apple CoreAI compute unit parsed from "
+      "--apple_coreai_compute_unit.");
+  return {};
+}
+
 Expected<AtsConf> AotNpuInferenceOptions(absl::string_view aot_models_dir) {
   absl::FlagSaver saver;
   absl::SetFlag(&FLAGS_dispatch_dir, GetLiteRtPath("vendors/examples/"));
@@ -432,6 +455,7 @@ Expected<void> CheckAts() {
   LITERT_RETURN_IF_ERROR(CheckGpuInferenceOptions());
   LITERT_RETURN_IF_ERROR(CheckResolveRelativeDir());
   LITERT_RETURN_IF_ERROR(CheckNpuDispatchEnvAndDumpFlags());
+  LITERT_RETURN_IF_ERROR(CheckAppleCoreAiOptions());
   LITERT_RETURN_IF_ERROR(CheckExtraModelBoundedInputs());
 
   absl::SetFlag(&FLAGS_extra_models, {GetLiteRtPath("test/testdata/")});
