@@ -11,6 +11,11 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
+//
 
 #include "litert/vendors/arm_vulkan_ml/compiler/operation.h"
 
@@ -720,6 +725,42 @@ TEST(OperationTest, Int16AddMulAndUnarySupportSymmetryAndFastPaths) {
       ASSERT_TRUE(compiled) << reason;
       EXPECT_EQ(compiled->extensions, (std::vector<std::string>{"EXT-INT16"}));
     }
+  }
+}
+
+TEST(OperationTest, Int16DivBroadcastUsesIntegerProfile) {
+  for (bool valid : {true, false}) {
+    auto bytes = AddModel({1, 2, 1, 64}, {1, 1, 64}, {1, 2, 1, 64});
+    auto unpacked = tflite::UnPackModel(bytes.data());
+    unpacked->operator_codes[0]->builtin_code = tflite::BuiltinOperator_DIV;
+    auto& graph = *unpacked->subgraphs[0];
+    for (auto& tensor : graph.tensors) {
+      tensor->type = tflite::TensorType_INT16;
+      tensor->quantization->scale = {1.0f / 32767.0f};
+      tensor->quantization->zero_point = {0};
+    }
+    if (!valid) graph.tensors[1]->quantization->zero_point = {1};
+    tflite::DivOptionsT opts;
+    opts.fused_activation_function = tflite::ActivationFunctionType_RELU6;
+    graph.operators[0]->builtin_options.Set(opts);
+    flatbuffers::FlatBufferBuilder builder;
+    tflite::FinishModelBuffer(builder,
+                              tflite::Model::Pack(builder, unpacked.get()));
+    auto model = ExtendedModel::CreateFromBuffer(
+        BufferRef<uint8_t>(builder.GetBufferPointer(), builder.GetSize()));
+    ASSERT_TRUE(model);
+    auto subgraph = model->Subgraph(0);
+    ASSERT_TRUE(subgraph);
+    std::string reason;
+    auto compiled = CompilePartition(*subgraph, reason);
+    if (!valid) {
+      EXPECT_FALSE(compiled);
+      continue;
+    }
+    ASSERT_TRUE(compiled) << reason;
+    EXPECT_FALSE(compiled->requires_float_fallback);
+    EXPECT_EQ(compiled->profiles, (std::vector<std::string>{"PRO-INT"}));
+    EXPECT_EQ(compiled->extensions, (std::vector<std::string>{"EXT-INT16"}));
   }
 }
 
