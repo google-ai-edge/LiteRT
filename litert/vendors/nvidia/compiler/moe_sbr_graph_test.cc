@@ -21,6 +21,7 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -173,6 +174,19 @@ std::vector<float> TransposeMatrix(const std::vector<float>& mat, int32_t n) {
     }
   }
   return out;
+}
+
+bool ContainsIgnoreCase(const std::string& haystack,
+                        const std::string& needle) {
+  if (needle.empty()) return true;
+  auto to_lower = [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  };
+  std::string h(haystack.size(), '\0');
+  std::string n(needle.size(), '\0');
+  std::transform(haystack.begin(), haystack.end(), h.begin(), to_lower);
+  std::transform(needle.begin(), needle.end(), n.begin(), to_lower);
+  return h.find(n) != std::string::npos;
 }
 
 void ExpectNonSymmetric(const std::vector<float>& mat, int32_t n) {
@@ -1033,7 +1047,7 @@ TEST(MoeSbrGraphTest, LowersLogitsRoutedCenteredInt2WithHiddenRotation) {
   const std::string layers = inspector->getEngineInformation(
       nvinfer1::LayerInformationFormat::kONELINE);
   EXPECT_NE(layers.find("cuda_moe_"), std::string::npos) << layers;
-  EXPECT_EQ(layers.find("TopK"), std::string::npos) << layers;
+  EXPECT_FALSE(ContainsIgnoreCase(layers, "topk")) << layers;
 
   std::vector<float> act(l.model_dim);
   for (int i = 0; i < l.model_dim; ++i) {
@@ -1546,7 +1560,7 @@ TEST(MoeSbrGraphTest, Int8BehindLogitsChainStaysPlainNeverLogitsRouted) {
   const std::string layers = inspector->getEngineInformation(
       nvinfer1::LayerInformationFormat::kONELINE);
   EXPECT_NE(layers.find("cuda_moe_"), std::string::npos) << layers;
-  EXPECT_NE(layers.find("TopK"), std::string::npos) << layers;
+  EXPECT_TRUE(ContainsIgnoreCase(layers, "topk")) << layers;
 
   std::vector<float> act(l.model_dim);
   for (int i = 0; i < l.model_dim; ++i) {

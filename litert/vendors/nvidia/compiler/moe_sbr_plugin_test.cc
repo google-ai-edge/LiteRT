@@ -555,6 +555,39 @@ TEST(MoeSbrPluginTest, HiddenRotationIdentityAndNonSymmetricOrthogonal) {
       WriteExpertFile(path_i4, gate_w4, up_w4, down_w4, gate_s4, up_s4, down_s4,
                       kMoeWeightsInt4);
 
+  // Separate ungrouped (`group_rows == 0`) arenas so rows in [2, 8] can verify
+  // both that identity rotation bypasses GroupsRows identically to group_rows=0
+  // and that identity rotation is bit-exact against unrotated on the same path.
+  const std::string path_i2_nogrp =
+      ::testing::TempDir() + "/moe_sbr_rot_i2_nogrp.bin";
+  const std::string path_i4_nogrp =
+      ::testing::TempDir() + "/moe_sbr_rot_i4_nogrp.bin";
+  const MoeExpertSource base_i2_nogrp =
+      WriteExpertFile(path_i2_nogrp, e.gate_w2, e.up_w2, e.down_w2, e.gate_s,
+                      e.up_s, e.down_s, kMoeWeightsCenteredInt2);
+  const MoeExpertSource base_i4_nogrp =
+      WriteExpertFile(path_i4_nogrp, gate_w4, up_w4, down_w4, gate_s4, up_s4,
+                      down_s4, kMoeWeightsInt4);
+  {
+    LiteRtNvidiaMoeArena arena_grp{};
+    ASSERT_TRUE(LoadMoeArena(base_i4, e.experts, e.model_dim, e.hidden_dim,
+                             &arena_grp, nullptr));
+    EXPECT_EQ(arena_grp.group_rows, 1);
+    ASSERT_TRUE(LoadMoeArena(base_i2, e.experts, e.model_dim, e.hidden_dim,
+                             &arena_grp, nullptr));
+    EXPECT_EQ(arena_grp.group_rows, 1);
+  }
+  {
+    ScopedEnv no_group("LITERT_NVIDIA_MOE_GROUP_ROWS", "0");
+    LiteRtNvidiaMoeArena arena_nogrp{};
+    ASSERT_TRUE(LoadMoeArena(base_i4_nogrp, e.experts, e.model_dim,
+                             e.hidden_dim, &arena_nogrp, nullptr));
+    EXPECT_EQ(arena_nogrp.group_rows, 0);
+    ASSERT_TRUE(LoadMoeArena(base_i2_nogrp, e.experts, e.model_dim,
+                             e.hidden_dim, &arena_nogrp, nullptr));
+    EXPECT_EQ(arena_nogrp.group_rows, 0);
+  }
+
   constexpr int32_t kD = 32;
   const int32_t kM = e.hidden_dim / kD;  // 4
   const std::vector<float> id_q2 = MakeIdentity(kD);
@@ -593,9 +626,19 @@ TEST(MoeSbrPluginTest, HiddenRotationIdentityAndNonSymmetricOrthogonal) {
                          top_idx, top_w);
 
     for (bool use_int2 : {false, true}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "rows=" << rows << " use_int2=" << use_int2);
       const MoeExpertSource& base_src = use_int2 ? base_i2 : base_i4;
+      const MoeExpertSource& nogrp_src =
+          use_int2 ? base_i2_nogrp : base_i4_nogrp;
 
-      // Identity rotation == unrotated bit-for-bit (plain form).
+      // Identity rotation vs unrotated (plain form). For decode (rows == 1) and
+      // prefill (rows > kLiteRtNvidiaInt4BlockGemvMaxRows), both plugins take
+      // the same kernel path and must match bit-for-bit. For verify-step rows
+      // in [2, kLiteRtNvidiaInt4BlockGemvMaxRows], unrotated takes the grouped
+      // BF16-split verify path (`GroupsRows == true`) while rotated bypasses
+      // `GroupsRows`: verify tight agreement with the grouped unrotated output
+      // and bit-exact equality against ungrouped (`group_rows == 0`) plugins.
       MoeExpertSource id_src = base_src;
       id_src.hidden_rot_d = kD;
       id_src.hidden_rot_q1 = 1;
@@ -605,12 +648,48 @@ TEST(MoeSbrPluginTest, HiddenRotationIdentityAndNonSymmetricOrthogonal) {
           e.experts, e.top_k, e.model_dim, e.hidden_dim, e.gate, id_src));
       ASSERT_NE(p_unrot, nullptr);
       ASSERT_NE(p_id, nullptr);
-      EXPECT_EQ(RunPlainPlugin(p_id.get(), rows, e.model_dim, e.top_k,
-                               e.experts, e.hidden_dim, x_bf16, top_w, top_idx,
-                               per_expert_scale, kD, &id_q2, &id_q1),
-                RunPlainPlugin(p_unrot.get(), rows, e.model_dim, e.top_k,
-                               e.experts, e.hidden_dim, x_bf16, top_w, top_idx,
-                               per_expert_scale));
+      const std::vector<uint16_t> out_id = RunPlainPlugin(
+          p_id.get(), rows, e.model_dim, e.top_k, e.experts, e.hidden_dim,
+          x_bf16, top_w, top_idx, per_expert_scale, kD, &id_q2, &id_q1);
+      const std::vector<uint16_t> out_unrot = RunPlainPlugin(
+          p_unrot.get(), rows, e.model_dim, e.top_k, e.experts, e.hidden_dim,
+          x_bf16, top_w, top_idx, per_expert_scale);
+      if (rows >= 2 && rows <= kLiteRtNvidiaInt4BlockGemvMaxRows) {
+        MoeExpertSource id_nogrp_src = nogrp_src;
+        id_nogrp_src.hidden_rot_d = kD;
+        id_nogrp_src.hidden_rot_q1 = 1;
+        std::unique_ptr<nvinfer1::IPluginV3> p_unrot_nogrp(CreateMoePlugin(
+            e.experts, e.top_k, e.model_dim, e.hidden_dim, e.gate, nogrp_src));
+        std::unique_ptr<nvinfer1::IPluginV3> p_id_nogrp(
+            CreateMoePlugin(e.experts, e.top_k, e.model_dim, e.hidden_dim,
+                            e.gate, id_nogrp_src));
+        ASSERT_NE(p_unrot_nogrp, nullptr);
+        ASSERT_NE(p_id_nogrp, nullptr);
+        const std::vector<uint16_t> out_id_nogrp =
+            RunPlainPlugin(p_id_nogrp.get(), rows, e.model_dim, e.top_k,
+                           e.experts, e.hidden_dim, x_bf16, top_w, top_idx,
+                           per_expert_scale, kD, &id_q2, &id_q1);
+        const std::vector<uint16_t> out_unrot_nogrp = RunPlainPlugin(
+            p_unrot_nogrp.get(), rows, e.model_dim, e.top_k, e.experts,
+            e.hidden_dim, x_bf16, top_w, top_idx, per_expert_scale);
+        EXPECT_EQ(out_id, out_id_nogrp);
+        EXPECT_EQ(out_id_nogrp, out_unrot_nogrp);
+
+        float max_abs_unrot = 0.0f;
+        for (uint16_t bits : out_unrot) {
+          max_abs_unrot =
+              std::max(max_abs_unrot, std::fabs(ref::Bf16BitsToFloat(bits)));
+        }
+        const float grp_tol = std::max(0.02f, 0.02f * max_abs_unrot);
+        ASSERT_EQ(out_id.size(), out_unrot.size());
+        for (size_t i = 0; i < out_id.size(); ++i) {
+          EXPECT_NEAR(ref::Bf16BitsToFloat(out_id[i]),
+                      ref::Bf16BitsToFloat(out_unrot[i]), grp_tol)
+              << "idx=" << i;
+        }
+      } else {
+        EXPECT_EQ(out_id, out_unrot);
+      }
 
       // Non-symmetric orthogonal rotation: q2-only and q2+q1, plain and
       // logits-routed, against host reference + transpose controls.
