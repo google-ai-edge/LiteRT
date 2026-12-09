@@ -571,6 +571,13 @@ absl::Status GpuInferenceContextMetal::PostConvert(bool input) {
 }
 
 absl::Status GpuInferenceContextMetal::Profile(::ml_drift::ProfilingInfo& profiling_info) {
+  // The profile pass runs on a command queue of its own. Wait for an empty command buffer on the
+  // backend's queue so that the work committed there before, such as the input conversion, has
+  // finished whatever the wait type: with kGpuDelegateWaitTypeDoNotWait, WaitForCompletion() only
+  // commits.
+  id<MTLCommandBuffer> command_buffer = [backend_->command_queue() commandBuffer];
+  [command_buffer commit];
+  [command_buffer waitUntilCompleted];
   ctx_->Profile(backend_->metal_device()->device(), &profiling_info);
   return absl::OkStatus();
 }

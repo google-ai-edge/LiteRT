@@ -135,6 +135,9 @@ absl::Status DelegateKernel::Dispatch(TfLiteContext* context) {
   }
 
   if (::ml_drift::IsTfLiteProfilerActive(context)) {
+    // Finish the work queued for this call, such as the input conversion,
+    // so that the profile pass reads this call's inputs.
+    ABSL_RETURN_IF_ERROR(backend_->WaitForCompletion());
     ::ml_drift::ProfilingInfo profiling_info;
     ABSL_RETURN_IF_ERROR(ctx_->Profile(profiling_info));
     AddTfLiteProfilerEvents(context, &profiling_info);
