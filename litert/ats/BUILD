@@ -131,8 +131,10 @@ XNNPACK_DONT_REGISTER = [
     "Dequantize.*(i4|f16)",  # XNNPACK delegate does not support INT4 or FP16 Dequantize
     "DequantizePerChannel",  # XNNPACK delegate does not support per-channel Dequantize
     "tfl\\.add_n",  # XNNPACK does not support AddN
+    "tfl\\.cast.*_i1",  # XNNPACK Cast does not support bool (i1)
     "tfl\\.leaky_relu.*_i16",  # XNNPACK LeakyRelu supports FP32 and INT8, not INT16
     "tfl\\.logical_",  # XNNPACK does not support LogicalAnd / LogicalOr / LogicalNot
+    "tfl\\.quantize.*_i16",  # XNNPACK Quantize does not support INT16
     "tfl\\.reduce_(all|any)",  # XNNPACK does not support ReduceAll / ReduceAny
     "tfl\\.right_shift",  # XNNPACK does not support RightShift
 ]
@@ -203,11 +205,14 @@ YNNPACK_DONT_REGISTER = [
     "Transpose.*[(][1-8]d_(i1|i16|u16|u32|i64|u64)<",  # YNNPACK Transpose supports FP32, FP16, INT4, INT8, UINT8, and INT32 types
     "DequantizePerChannel",  # YNNPACK delegate does not support per-channel Dequantize
     "tfl\\.add_n",  # YNNPACK does not support AddN
+    "tfl\\.arg_(min|max)",  # YNNPACK does not support ArgMin / ArgMax
     "tfl\\.bitwise_xor",  # YNNPACK does not support BitwiseXor
+    "tfl\\.cast.*(_i1|[(][^)]*_f32[^)]*[)]->[(][^)]*_i32|[(][^)]*_i32[^)]*[)]->[(][^)]*_i8)",  # YNNPACK Cast does not support bool, f32->i32, or i32->i8
     "tfl\\.floor_mod",  # YNNPACK does not support FloorMod
     "tfl\\.leaky_relu.*_i16",  # YNNPACK LeakyRelu does not support INT16
     "tfl\\.logical_",  # YNNPACK does not support LogicalAnd / LogicalOr / LogicalNot
     "tfl\\.prelu.*_i16",  # YNNPACK PRelu does not support INT16
+    "tfl\\.quantize.*(_i16|[(][^)]*_i8[^)]*[)]->[(][^)]*_i8)",  # YNNPACK Quantize only supports f32->i8
     "tfl\\.reduce_(all|any)",  # YNNPACK does not support ReduceAll / ReduceAny
     "tfl\\.right_shift",  # YNNPACK does not support RightShift
 ]
@@ -313,6 +318,7 @@ BUILTIN_DONT_REGISTER = [
     "_f16",  # TFLite built-in kernels do not support FLOAT16 tensors
     "wf=SHUFFLED4x16INT8",  # Built-in FC needs a 2nd workspace output for this format
     "TflMoe",  # TFLite built-in CPU kernels do not support ML Drift GPU custom "moe" op
+    "tfl\\.arg_min.*_i16",  # TFLite built-in ArgMin does not support INT16
 ]
 
 BUILTIN_EXTRA_FLAGS = [
@@ -336,6 +342,14 @@ WEBGPU_BASE_DONT_REGISTER = [
     "tfl[.]add_n",
     # TODO(b/593574368): Re-enable once ML Drift GPU AddConstInput supports kTfLiteUInt32 (ABSL_CHECK crash).
     "tfl[.]right_shift",
+    "tfl[.]arg_min",  # ML Drift GPU does not support ArgMin
+    "tfl[.]arg_max.*f32",  # ML Drift GPU executes f32 ArgMax in FP16 precision, causing tie-break mismatches under kExact
+    "tfl[.]quantize[{][^}]*[}]([(][1-8]d_(i8|i16)<|.*->[(][1-8]d_i16<)",  # ML Drift GPU Quantize does not support i8/i16 input or i16 output
+    # TODO(b/593803245): Re-enable once ML Drift GPU FP32->INT8 Quantize meets bucket tolerance.
+    "tfl[.]quantize.*[(][1-8]d_f32<[^>]*>[)]->[(][1-8]d_i8<",
+    "tfl[.]cast.*[(][1-8]d_f32<[^>]*>[)]->[(][1-8]d_i32<",  # ML Drift GPU executes f32 Cast in FP16 precision, truncating before i32 conversion under kExact
+    # TODO(b/593802692): Re-enable once ML Drift GPU on PowerVR (Pixel 10/11) fixes INT32->INT8 Cast mismatches.
+    "tfl[.]cast.*[(][1-8]d_i32<[^>]*>[)]->[(][1-8]d_i8<",
     "tfl[.]zeros_like",
     "tfl[.]relu_0_to_1",
     "tfl[.]floor_div",
@@ -506,6 +520,8 @@ QUALCOMM_DONT_REGISTER = [
     "tfl[.]prelu.*_i16<",  # Qualcomm QNN does not support 16x8 mixed-dtype PRelu (int16 input with int8 alpha)
     "BitwiseXor",  # Qualcomm QNN does not support BitwiseXor
     "RightShift",  # Qualcomm QNN does not support RightShift
+    "tfl[.]arg_min[{][^}]*[}][(][1-8]d_(i16|i32)<",  # Qualcomm QNN ArgMin does not support INT16 or INT32 inputs
+    "tfl[.]cast.*_i8<",  # Qualcomm QNN Cast does not support INT8 conversions
     "tfl[.]floor_div.*[(][1-8]d_i32<",  # Qualcomm QNN does not support INT32 FloorDiv
 ]
 
@@ -515,6 +531,10 @@ QUALCOMM_RUN_DONT_REGISTER = [
     "SelectV2.*f32",  # Qualcomm QNN executes f32 SelectV2 in FP16 precision, failing kExact byte comparison
     "Slice.*f32",  # Qualcomm QNN executes f32 Slice in FP16 precision, failing kExact byte comparison
     "Dequantize.*i4",  # Qualcomm QNN MemHandle registration does not support int4 graph I/O buffers
+    # TODO(b/593863252): Re-enable once Qualcomm QNN Cast fixes INT32->BOOL and INT32->FP32 accuracy.
+    "tfl[.]cast.*[(][1-8]d_i32<[^>]*>[)]->[(][1-8]d_(i1|f32)<",
+    # TODO(b/594868609): Re-enable once Qualcomm QNN FP32 ArgMin/ArgMax avoids FP16 tie-break mismatches under kExact.
+    "tfl[.]arg_(min|max).*f32",
 ]
 
 QUALCOMM_SOC_MODELS = {
@@ -673,6 +693,7 @@ litert_define_ats(
 #     "tfl[.]floor_div",  # Google Tensor NPU executes f32 floor_div in BF16 precision
 #     "tfl[.]pow",  # Google Tensor NPU executes f32 pow in BF16 precision
 #     "Comparison",  # Google Tensor NPU executes f32 comparisons in BF16 precision, rounding close inputs under kExact
+#     "tfl[.]arg_(min|max).*f32",  # Google Tensor NPU executes f32 ArgMin/ArgMax in BF16 precision, causing tie-break mismatches under kExact
 #     "tfl[.](exp|round|sin|cos)[{]",  # Google Tensor NPU executes f32 transcendental/rounding ops in BF16 precision
 #     "tfl[.]sum.*[34]d_f32",  # Google Tensor NPU executes 3D/4D f32 sum reduction in BF16 precision
 #     # TODO(b/593575993): Re-enable once Google Tensor G6 AOT 3/4-input FP32 AddN meets ATS tolerance (BF16 accumulation precision).
@@ -688,6 +709,8 @@ litert_define_ats(
 #     "tfl[.]reduce_(max|min).*4d_f32",  # Preinstalled on-device compiler executes 4D f32 reduce_max/min in BF16 precision under kExact
 #     # TODO(b/593534252): Re-enable once preinstalled Pixel 11 compiler supports 4D bool ReduceAll/ReduceAny (keep_dims=false fails offload; keep_dims=true mismatches on multi-axis).
 #     "tfl[.]reduce_(all|any).*4d_i1",
+#     # TODO(b/593802516): Re-enable once preinstalled Pixel 11 compiler offloads quantized (i8/i16) ArgMin.
+#     "tfl[.]arg_min.*_(i8|i16)<",
 #     "tfl[.]mean.*4d_f(16|32)",  # Preinstalled on-device compiler 4D Mean reduction precision divergence
 #     "BatchMatmul.*[23]d_f16,4d_f16",  # Preinstalled on-device compiler rank-asymmetric 4D FP16 BatchMatmul divergence
 #     "FullyConnected.*[23]d_i8",  # Preinstalled on-device compiler does not offload 2D/3D INT8 FullyConnected
@@ -866,6 +889,8 @@ MEDIATEK_DONT_REGISTER = [
     "tfl[.]prelu",  # MediaTek NeuroPilot requires static PRelu alpha
     "tfl[.]add_n",  # MediaTek NeuroPilot does not support AddN
     "tfl[.]leaky_relu.*_(i8|i16)<",  # MediaTek NeuroPilot LeakyRelu only compiles FP32, not quantized i8/i16
+    "tfl[.]cast",  # MediaTek NeuroPilot Cast rejects integer and bool ATS cast pairs
+    "ArgMinMax",  # MediaTek NeuroPilot does not support ArgMax or ArgMin
     "LogicalNot",  # MediaTek NeuroPilot does not support LogicalNot
     "LogicalBinary",  # MediaTek NeuroPilot does not support LogicalAnd or LogicalOr
     "tfl[.]reduce_(all|any)",  # MediaTek NeuroPilot does not support ReduceAll or ReduceAny
@@ -1087,6 +1112,14 @@ litert_define_ats(
         "tfl[.]add_n",
         # TODO(b/593574368): Re-enable once ML Drift GPU AddConstInput supports kTfLiteUInt32 (ABSL_CHECK crash).
         "tfl[.]right_shift",
+        "tfl[.]arg_min",  # ML Drift GPU does not support ArgMin
+        "tfl[.]arg_max.*f32",  # ML Drift GPU executes f32 ArgMax in FP16 precision, causing tie-break mismatches under kExact
+        "tfl[.]quantize[{][^}]*[}]([(][1-8]d_(i8|i16)<|.*->[(][1-8]d_i16<)",  # ML Drift GPU Quantize does not support i8/i16 input or i16 output
+        # TODO(b/593803245): Re-enable once ML Drift GPU FP32->INT8 Quantize meets bucket tolerance.
+        "tfl[.]quantize.*[(][1-8]d_f32<[^>]*>[)]->[(][1-8]d_i8<",
+        "tfl[.]cast.*[(][1-8]d_f32<[^>]*>[)]->[(][1-8]d_i32<",  # ML Drift GPU executes f32 Cast in FP16 precision, truncating before i32 conversion under kExact
+        # TODO(b/593802692): Re-enable once ML Drift GPU on PowerVR (Pixel 10/11) fixes INT32->INT8 Cast mismatches.
+        "tfl[.]cast.*[(][1-8]d_i32<[^>]*>[)]->[(][1-8]d_i8<",
         "tfl[.]zeros_like",  # OpenCL delegate does not support ZerosLike
         "tfl[.]relu_0_to_1",  # OpenCL delegate does not support Relu0To1
         "tfl[.]floor_div",  # OpenCL evaluates floor_div with FP16 precision boundary roundoffs
@@ -1142,7 +1175,10 @@ INTEL_OPENVINO_DONT_REGISTER = [
     "DequantizePerChannel.*i4",  # OpenVINO NPU5010 (PTL) VCL compiler fails ConvertVPUASM2NPUReg50XX (Unsupported DMA data conversion) on non-innermost per-channel INT4 Dequantize
     "average_pool_2d.*filter_width=10",  # Intel NPU pooling kernel width hardware limit
     "tfl[.]add_n",  # OpenVINO plugin does not support AddN
+    "tfl[.]arg_min",  # OpenVINO plugin does not support ArgMin
     "tfl[.]bitwise_xor",  # OpenVINO plugin does not support BitwiseXor
+    # TODO(b/593863018): Re-enable once OpenVINO NPU vpux-compiler handles INT8 <-> BOOL ConvertOp (si8 <-> i8) in OneShotBufferizeVPU2VPUIP.
+    "tfl[.]cast[{][^}]*[}][(][1-8]d_(i8[)]->[(][1-8]d_i1|i1[)]->[(][1-8]d_i8)[)]",
     "tfl[.]right_shift",  # OpenVINO plugin does not support RightShift
     "hf_all_minilm_l6_v2",
     "whisper_tiny_decoder",
@@ -1162,6 +1198,8 @@ INTEL_OPENVINO_RUN_DONT_REGISTER = [
     "tfl[.]prelu",
     # TODO(b/593574766): Re-enable once Intel OpenVINO NPU computes floor modulo instead of truncating remainder for INT32 FLOOR_MOD.
     "tfl[.]floor_mod",
+    "tfl[.]arg_max.*f32",  # Intel NPU executes f32 ArgMax in FP16 precision, risking tie-break mismatches under kExact
+    "tfl[.]cast.*[(][1-8]d_f32<[^>]*>[)]->[(][1-8]d_i32<",  # Intel NPU executes f32 Cast in FP16 precision, truncating before i32 conversion under kExact
 ]
 
 INTEL_OPENVINO_SOC_MODELS = {
@@ -1288,6 +1326,7 @@ litert_define_ats(
 #     "RuntimeBmm.*i4",  # CoreAI dispatch runtime cannot bind INT4 runtime ports
 #     "TflMoe",  # Apple CoreAI compiler does not support custom TflMoe op
 #     "Transpose.*[(][1-8]d_i4",  # CoreAI dispatch runtime cannot bind INT4 runtime ports
+#     "tfl[.]arg_min",  # Apple CoreAI compiler does not support ARG_MIN
 #     "tfl[.](ceil|elu|floor|neg|relu6|relu_n1_to_1|round|square|zeros_like)[{]",  # Unsupported unary ops in Apple CoreAI compiler
 #     "tfl[.]prelu",  # Apple CoreAI compiler does not support PRELU
 # ]
@@ -1339,6 +1378,7 @@ SAMSUNG_DONT_REGISTER = [
     "tfl.zeros_like",
     "tfl.round",
     "tfl.sign",
+    "tfl[.]arg_min",  # Samsung compiler does not support ArgMin
 ]
 
 SAMSUNG_SOC_MODELS = {
@@ -1481,6 +1521,14 @@ litert_define_ats(
         "tfl[.]add_n",
         # TODO(b/593574368): Re-enable once ML Drift GPU AddConstInput supports kTfLiteUInt32 (ABSL_CHECK crash).
         "tfl[.]right_shift",
+        "tfl[.]arg_min",  # ML Drift GPU does not support ArgMin
+        "tfl[.]arg_max.*f32",  # ML Drift GPU executes f32 ArgMax in FP16 precision, causing tie-break mismatches under kExact
+        "tfl[.]quantize[{][^}]*[}]([(][1-8]d_(i8|i16)<|.*->[(][1-8]d_i16<)",  # ML Drift GPU Quantize does not support i8/i16 input or i16 output
+        # TODO(b/593803245): Re-enable once ML Drift GPU FP32->INT8 Quantize meets bucket tolerance.
+        "tfl[.]quantize.*[(][1-8]d_f32<[^>]*>[)]->[(][1-8]d_i8<",
+        "tfl[.]cast.*[(][1-8]d_f32<[^>]*>[)]->[(][1-8]d_i32<",  # ML Drift GPU executes f32 Cast in FP16 precision, truncating before i32 conversion under kExact
+        # TODO(b/593802692): Re-enable once ML Drift GPU on PowerVR (Pixel 10/11) fixes INT32->INT8 Cast mismatches.
+        "tfl[.]cast.*[(][1-8]d_i32<[^>]*>[)]->[(][1-8]d_i8<",
         "tfl[.]zeros_like",
         "tfl[.]relu_0_to_1",
         "tfl[.]floor_div",
@@ -1809,6 +1857,7 @@ cc_library(
         ":configure",
         ":inference_fixture",
         ":register_activations",
+        ":register_arg_min_max",
         ":register_arithmetic_ops",
         ":register_batch_matmul",
         ":register_binary_broadcast",
@@ -1824,6 +1873,7 @@ cc_library(
         ":register_one_hot",
         ":register_pad",
         ":register_pooling",
+        ":register_quantize_cast",
         ":register_reduction",
         ":register_reshape",
         ":register_select_v2",
@@ -2178,6 +2228,24 @@ cc_library(
 )
 
 cc_library(
+    name = "register_arg_min_max",
+    testonly = True,
+    srcs = ["register_arg_min_max.cc"],
+    hdrs = ["register_arg_min_max.h"],
+    copts = commandline_flag_copts(),
+    deps = [
+        ":compile_fixture",
+        ":configure",
+        ":inference_fixture",
+        ":register",
+        "//litert/c:litert_op_code",
+        "//litert/cc/internal:litert_detail",
+        "//litert/test/generators:arg_min_max",
+        "//litert/test/generators:common",
+    ],
+)
+
+cc_library(
     name = "register_logical_bitwise",
     testonly = True,
     srcs = ["register_logical_bitwise.cc"],
@@ -2191,6 +2259,23 @@ cc_library(
         "//litert/c:litert_op_code",
         "//litert/test/generators:common",
         "//litert/test/generators:logical_bitwise",
+    ],
+)
+
+cc_library(
+    name = "register_quantize_cast",
+    testonly = True,
+    srcs = ["register_quantize_cast.cc"],
+    hdrs = ["register_quantize_cast.h"],
+    copts = commandline_flag_copts(),
+    deps = [
+        ":compile_fixture",
+        ":configure",
+        ":inference_fixture",
+        ":register",
+        "//litert/cc/internal:litert_detail",
+        "//litert/test/generators:common",
+        "//litert/test/generators:quantize_cast",
     ],
 )
 

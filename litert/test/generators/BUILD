@@ -1160,6 +1160,33 @@ cc_library(
 )
 
 cc_library(
+    name = "arg_min_max",
+    testonly = True,
+    hdrs = ["arg_min_max.h"],
+    deps = [
+        ":common",
+        ":graph_helpers",
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/cc:litert_element_type",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_layout",
+        "//litert/cc:litert_macros",
+        "//litert/cc/internal:litert_detail",
+        "//litert/cc/internal:litert_rng",
+        "//litert/core/model",
+        "//litert/core/model:ops_reductions",
+        "//tensor",
+        "//tensor:arithmetic",
+        "//tensor:datatypes",
+        "//tensor/backends/tflite:arithmetic_tflite",
+        "//tflite/converter/schema:schema_fbs",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_library(
     name = "logical_bitwise",
     testonly = True,
     hdrs = ["logical_bitwise.h"],
@@ -1189,14 +1216,41 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "quantize_cast",
+    testonly = True,
+    hdrs = ["quantize_cast.h"],
+    deps = [
+        ":common",
+        ":graph_helpers",
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/cc:litert_element_type",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_layout",
+        "//litert/cc:litert_macros",
+        "//litert/cc/internal:litert_detail",
+        "//litert/cc/internal:litert_rng",
+        "//litert/core/model",
+        "//litert/core/model:ops_simple_unary",
+        "//tensor",
+        "//tensor:arithmetic",
+        "//tensor:datatypes",
+        "//tensor/backends/tflite:arithmetic_tflite",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
 cc_test(
     name = "single_ops_generators_test",
     srcs = ["single_ops_generators_test.cc"],
     deps = [
         ":activations",
+        ":arg_min_max",
         ":arithmetic_ops",
         ":common",
         ":logical_bitwise",
+        ":quantize_cast",
         ":reduction",
         "//litert/c:litert_common",
         "//litert/c:litert_layout",
@@ -1222,6 +1276,7 @@ cc_library(
     hdrs = ["generators.h"],
     deps = [
         ":activations",
+        ":arg_min_max",
         ":arithmetic_ops",
         ":batch_matmul",
         ":binary_broadcast",
@@ -1244,6 +1299,7 @@ cc_library(
         ":pad",
         ":pooling",
         ":qkv_norm_rope",
+        ":quantize_cast",
         ":reduction",
         ":reshape",
         ":rms_norm",

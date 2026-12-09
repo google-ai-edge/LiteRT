@@ -20,6 +20,7 @@
 #include "litert/ats/configure.h"
 #include "litert/ats/inference_fixture.h"
 #include "litert/ats/register_activations.h"
+#include "litert/ats/register_arg_min_max.h"
 #include "litert/ats/register_arithmetic_ops.h"
 #include "litert/ats/register_batch_matmul.h"
 #include "litert/ats/register_binary_broadcast.h"
@@ -35,6 +36,7 @@
 #include "litert/ats/register_one_hot.h"
 #include "litert/ats/register_pad.h"
 #include "litert/ats/register_pooling.h"
+#include "litert/ats/register_quantize_cast.h"
 #include "litert/ats/register_reduction.h"
 #include "litert/ats/register_reshape.h"
 #include "litert/ats/register_select_v2.h"
@@ -58,6 +60,7 @@ void RegisterSingleOpsImpl(const AtsConf& options, size_t& test_id,
   RegisterConv2d(options, test_id, /*iters=*/10, cap);
   RegisterDepthwiseConv2d(options, test_id, /*iters=*/10, cap);
   RegisterReduction(options, test_id, /*iters=*/10, cap);
+  RegisterArgMinMax(options, test_id, /*iters=*/10, cap);
   RegisterMean(options, test_id, /*iters=*/10, cap);
   RegisterTranspose(options, test_id, /*iters=*/10, cap);
   RegisterBatchMatmul(options, test_id, /*iters=*/10, cap);
@@ -72,6 +75,7 @@ void RegisterSingleOpsImpl(const AtsConf& options, size_t& test_id,
   RegisterReshape(options, test_id, /*iters=*/10, cap);
   RegisterPad(options, test_id, /*iters=*/10, cap);
   RegisterDequantize(options, test_id, /*iters=*/10, cap);
+  RegisterQuantizeCast(options, test_id, /*iters=*/10, cap);
 }
 
 }  // namespace

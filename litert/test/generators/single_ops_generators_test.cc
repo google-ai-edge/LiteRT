@@ -34,9 +34,11 @@
 #include "litert/core/model/model.h"
 #include "litert/core/util/flatbuffer_tools.h"
 #include "litert/test/generators/activations.h"
+#include "litert/test/generators/arg_min_max.h"
 #include "litert/test/generators/arithmetic_ops.h"
 #include "litert/test/generators/common.h"
 #include "litert/test/generators/logical_bitwise.h"
+#include "litert/test/generators/quantize_cast.h"
 #include "litert/test/generators/reduction.h"
 #include "litert/test/matchers.h"
 #include "litert/test/simple_buffer.h"
@@ -732,6 +734,120 @@ TEST(SingleOpsGeneratorsTest, RightShiftRejectsShiftOutOfRange) {
   EXPECT_THAT(Gen::Create(params), IsError(kLiteRtStatusErrorInvalidArgument));
 }
 
+TEST(SingleOpsGeneratorsTest, ArgMaxExportsInt32OutputOp) {
+  using Gen = ArgMinMax<SizeC<2>, float, OpCodeC<kLiteRtOpCodeTflArgMax>>;
+  typename Gen::Params params;
+  params.input_shape = {2, 3};
+  params.axis = 1;
+
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+
+  const LiteRtSubgraphT& sg = gen->Graph().Subgraph(0);
+  ASSERT_EQ(sg.Ops().size(), 1);
+  EXPECT_EQ(sg.Op(0).OpCode(), kLiteRtOpCodeTflArgMax);
+  ASSERT_EQ(sg.Outputs().size(), 1);
+  ASSERT_EQ(sg.Outputs()[0]->Type().first, kLiteRtRankedTensorType);
+  EXPECT_EQ(sg.Outputs()[0]->Type().second.ranked_tensor_type.element_type,
+            kLiteRtElementTypeInt32);
+}
+
+TEST(SingleOpsGeneratorsTest, ArgMaxReferenceSelectsRowMaxIndices) {
+  using Gen = ArgMinMax<SizeC<2>, float, OpCodeC<kLiteRtOpCodeTflArgMax>>;
+  typename Gen::Params params;
+  params.input_shape = {2, 3};
+  params.axis = 1;
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+  VarBuffers inputs;
+  inputs.push_back(
+      MakeBuffer<float>({2, 3}, {1.0f, 5.0f, 2.0f, 9.0f, 0.0f, 3.0f}));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                              RunSingleOutputReference(*gen, inputs));
+
+  EXPECT_THAT(output.AsView<int32_t>().data, ElementsAre(1, 0));
+}
+
+TEST(SingleOpsGeneratorsTest, ArgMinExportsSingleArgMinOp) {
+  using Gen = ArgMinMax<SizeC<2>, float, OpCodeC<kLiteRtOpCodeTflArgMin>>;
+  typename Gen::Params params;
+  params.input_shape = {2, 3};
+  params.axis = 1;
+
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+
+  const LiteRtSubgraphT& sg = gen->Graph().Subgraph(0);
+  ASSERT_EQ(sg.Ops().size(), 1);
+  EXPECT_EQ(sg.Op(0).OpCode(), kLiteRtOpCodeTflArgMin);
+}
+
+TEST(SingleOpsGeneratorsTest,
+     ArgMinReferenceSupportsNegativeAxisAndQuantizedTypes) {
+  {
+    using Gen = ArgMinMax<SizeC<2>, float, OpCodeC<kLiteRtOpCodeTflArgMin>>;
+    typename Gen::Params params;
+    params.input_shape = {2, 3};
+    params.axis = -1;
+    LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+    VarBuffers inputs;
+    inputs.push_back(
+        MakeBuffer<float>({2, 3}, {1.0f, 5.0f, 2.0f, 9.0f, 0.0f, 3.0f}));
+
+    LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                                RunSingleOutputReference(*gen, inputs));
+    EXPECT_THAT(output.AsView<int32_t>().data, ElementsAre(0, 1));
+  }
+  {
+    using Gen = ArgMinMax<SizeC<2>, int8_t, OpCodeC<kLiteRtOpCodeTflArgMin>>;
+    typename Gen::Params params;
+    params.input_shape = {2, 3};
+    params.axis = 1;
+    LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+    VarBuffers inputs;
+    inputs.push_back(MakeBuffer<int8_t>({2, 3}, {10, -20, 5, 3, 2, -1}));
+
+    LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                                RunSingleOutputReference(*gen, inputs));
+    EXPECT_THAT(output.AsView<int32_t>().data, ElementsAre(1, 2));
+  }
+  {
+    using Gen = ArgMinMax<SizeC<2>, int16_t, OpCodeC<kLiteRtOpCodeTflArgMin>>;
+    typename Gen::Params params;
+    params.input_shape = {2, 3};
+    params.axis = 1;
+    LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+    VarBuffers inputs;
+    inputs.push_back(MakeBuffer<int16_t>({2, 3}, {100, 200, -50, -10, -20, 0}));
+
+    LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                                RunSingleOutputReference(*gen, inputs));
+    EXPECT_THAT(output.AsView<int32_t>().data, ElementsAre(2, 1));
+  }
+}
+
+TEST(SingleOpsGeneratorsTest, ArgMinRejectsOutOfBoundsAxisAndBadBufferSize) {
+  using Gen = ArgMinMax<SizeC<2>, float, OpCodeC<kLiteRtOpCodeTflArgMin>>;
+  typename Gen::Params pos_oob;
+  pos_oob.input_shape = {2, 3};
+  pos_oob.axis = 2;
+  EXPECT_THAT(Gen::Create(pos_oob), IsError(kLiteRtStatusErrorInvalidArgument));
+
+  typename Gen::Params neg_oob;
+  neg_oob.input_shape = {2, 3};
+  neg_oob.axis = -3;
+  EXPECT_THAT(Gen::Create(neg_oob), IsError(kLiteRtStatusErrorInvalidArgument));
+
+  typename Gen::Params valid;
+  valid.input_shape = {2, 3};
+  valid.axis = 1;
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(valid));
+  VarBuffers inputs;
+  inputs.push_back(MakeBuffer<float>({2, 3}, {1, 2, 3, 4, 5, 6}));
+  VarBuffers bad_outputs;
+  bad_outputs.push_back(MakeBuffer<int32_t>({1}, {0}));
+  EXPECT_THAT(gen->Reference(inputs, bad_outputs),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+}
+
 TEST(SingleOpsGeneratorsTest, ReductionBoolExportsExactConformanceOp) {
   using Gen = Reduction<SizeC<2>, bool, OpCodeC<kLiteRtOpCodeTflReduceAll>,
                         /*KeepDims=*/std::false_type,
@@ -888,6 +1004,182 @@ TEST(SingleOpsGeneratorsTest,
   }
 }
 
+TEST(SingleOpsGeneratorsTest, QuantizeFloatToInt8ExportsOutputQuantParams) {
+  using Gen = Quantize<float, int8_t, SizeC<1>>;
+  typename Gen::Params params;
+  params.shape = {3};
+
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+
+  const LiteRtSubgraphT& sg = gen->Graph().Subgraph(0);
+  ASSERT_EQ(sg.Ops().size(), 1);
+  EXPECT_EQ(sg.Op(0).OpCode(), kLiteRtOpCodeTflQuantize);
+  ASSERT_EQ(sg.Outputs().size(), 1);
+  ASSERT_EQ(sg.Outputs()[0]->Qparams().first, kLiteRtQuantizationPerTensor);
+  EXPECT_FLOAT_EQ(sg.Outputs()[0]->Qparams().second.per_tensor.scale, 0.04f);
+  EXPECT_EQ(sg.Outputs()[0]->Qparams().second.per_tensor.zero_point, 10);
+}
+
+TEST(SingleOpsGeneratorsTest,
+     QuantizeFloatToInt8ReferenceQuantizesUsingGeneratorSpec) {
+  // Quantize<float, int8_t> configures output {scale=0.04, zero_point=10}:
+  //   round(-0.4 / 0.04) + 10 = 0, 0 + 10 = 10, round(0.4 / 0.04) + 10 = 20.
+  using Gen = Quantize<float, int8_t, SizeC<1>>;
+  typename Gen::Params params;
+  params.shape = {3};
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+  VarBuffers inputs;
+  inputs.push_back(MakeBuffer<float>({3}, {-0.4f, 0.0f, 0.4f}));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                              RunSingleOutputReference(*gen, inputs));
+
+  EXPECT_THAT(output.AsView<int8_t>().data, ElementsAre(0, 10, 20));
+}
+
+TEST(SingleOpsGeneratorsTest,
+     QuantizeSupportsAllTypePairsAndRejectsSizeMismatch) {
+  // float -> int16: output {0.004, 0}: {-0.4, 0.0, 0.4} -> {-100, 0, 100}.
+  {
+    using Gen = Quantize<float, int16_t, SizeC<1>>;
+    typename Gen::Params params;
+    params.shape = {3};
+    LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+    VarBuffers inputs;
+    inputs.push_back(MakeBuffer<float>({3}, {-0.4f, 0.0f, 0.4f}));
+    LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                                RunSingleOutputReference(*gen, inputs));
+    EXPECT_THAT(output.AsView<int16_t>().data, ElementsAre(-100, 0, 100));
+  }
+  // int8 -> int8: in {0.02, -5}, out {0.04, 10}:
+  //   {-25, -5, 15} -> real {-0.4, 0.0, 0.4} -> {0, 10, 20}.
+  {
+    using Gen = Quantize<int8_t, int8_t, SizeC<1>>;
+    typename Gen::Params params;
+    params.shape = {3};
+    LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+    VarBuffers inputs;
+    inputs.push_back(MakeBuffer<int8_t>({3}, {-25, -5, 15}));
+    LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                                RunSingleOutputReference(*gen, inputs));
+    EXPECT_THAT(output.AsView<int8_t>().data, ElementsAre(0, 10, 20));
+  }
+  // int8 -> int16: in {0.02, -5}, out {0.004, 0}:
+  //   {-25, -5, 15} -> real {-0.4, 0.0, 0.4} -> {-100, 0, 100}.
+  {
+    using Gen = Quantize<int8_t, int16_t, SizeC<1>>;
+    typename Gen::Params params;
+    params.shape = {3};
+    LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+    VarBuffers inputs;
+    inputs.push_back(MakeBuffer<int8_t>({3}, {-25, -5, 15}));
+    LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                                RunSingleOutputReference(*gen, inputs));
+    EXPECT_THAT(output.AsView<int16_t>().data, ElementsAre(-100, 0, 100));
+  }
+  // int16 -> int8: in {0.002, 0}, out {0.04, 10}:
+  //   {-200, 0, 200} -> real {-0.4, 0.0, 0.4} -> {0, 10, 20}.
+  {
+    using Gen = Quantize<int16_t, int8_t, SizeC<1>>;
+    typename Gen::Params params;
+    params.shape = {3};
+    LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+    DefaultDevice device(123);
+    RandomTensorDataBuilder builder;
+    LITERT_ASSERT_OK_AND_ASSIGN(VarBuffers rand_inputs,
+                                gen->MakeInputs(device, builder));
+    EXPECT_THAT(rand_inputs[0].Span<int16_t>(),
+                Each(AllOf(Ge(-2500), Le(2500))));
+
+    VarBuffers inputs;
+    inputs.push_back(MakeBuffer<int16_t>({3}, {-200, 0, 200}));
+    LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                                RunSingleOutputReference(*gen, inputs));
+    EXPECT_THAT(output.AsView<int8_t>().data, ElementsAre(0, 10, 20));
+
+    VarBuffers bad_outputs;
+    bad_outputs.push_back(MakeBuffer<int8_t>({2}, {0, 0}));
+    EXPECT_THAT(gen->Reference(inputs, bad_outputs),
+                IsError(kLiteRtStatusErrorInvalidArgument));
+  }
+}
+
+TEST(SingleOpsGeneratorsTest, CastInt32ToFloatExportsSingleCastOp) {
+  using Gen = Cast<int32_t, float, SizeC<1>>;
+  typename Gen::Params params;
+  params.shape = {3};
+
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+
+  const LiteRtSubgraphT& sg = gen->Graph().Subgraph(0);
+  ASSERT_EQ(sg.Ops().size(), 1);
+  EXPECT_EQ(sg.Op(0).OpCode(), kLiteRtOpCodeTflCast);
+}
+
+TEST(SingleOpsGeneratorsTest, CastReferenceSupportsNumericAndBoolConversions) {
+  {
+    using Gen = Cast<int32_t, float, SizeC<1>>;
+    typename Gen::Params params;
+    params.shape = {3};
+    LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+    VarBuffers inputs;
+    inputs.push_back(MakeBuffer<int32_t>({3}, {-3, 0, 7}));
+    LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                                RunSingleOutputReference(*gen, inputs));
+    EXPECT_THAT(output.AsView<float>().data, ElementsAre(-3.0f, 0.0f, 7.0f));
+  }
+  {
+    using Gen = Cast<int32_t, bool, SizeC<1>>;
+    typename Gen::Params params;
+    params.shape = {3};
+    LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+    DefaultDevice device(123);
+    RandomTensorDataBuilder builder;
+    LITERT_ASSERT_OK_AND_ASSIGN(VarBuffers rand_inputs,
+                                gen->MakeInputs(device, builder));
+    EXPECT_THAT(rand_inputs[0].Span<int32_t>(), Each(AllOf(Ge(-5), Le(5))));
+
+    VarBuffers inputs;
+    inputs.push_back(MakeBuffer<int32_t>({3}, {-2, 0, 3}));
+    LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                                RunSingleOutputReference(*gen, inputs));
+    EXPECT_THAT(output.AsView<bool>().data, ElementsAre(true, false, true));
+  }
+  {
+    using Gen = Cast<int32_t, int8_t, SizeC<1>>;
+    typename Gen::Params params;
+    params.shape = {3};
+    LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+    DefaultDevice device(123);
+    RandomTensorDataBuilder builder;
+    LITERT_ASSERT_OK_AND_ASSIGN(VarBuffers rand_inputs,
+                                gen->MakeInputs(device, builder));
+    EXPECT_THAT(rand_inputs[0].Span<int32_t>(), Each(AllOf(Ge(-300), Le(300))));
+
+    VarBuffers inputs;
+    inputs.push_back(MakeBuffer<int32_t>({3}, {-10, 0, 42}));
+    LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                                RunSingleOutputReference(*gen, inputs));
+    EXPECT_THAT(output.AsView<int8_t>().data, ElementsAre(-10, 0, 42));
+
+    VarBuffers bad_outputs;
+    bad_outputs.push_back(MakeBuffer<int8_t>({2}, {0, 0}));
+    EXPECT_THAT(gen->Reference(inputs, bad_outputs),
+                IsError(kLiteRtStatusErrorInvalidArgument));
+  }
+  {
+    using Gen = Cast<float, int32_t, SizeC<1>>;
+    typename Gen::Params params;
+    params.shape = {3};
+    LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+    VarBuffers inputs;
+    inputs.push_back(MakeBuffer<float>({3}, {-3.7f, 0.0f, 7.9f}));
+    LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                                RunSingleOutputReference(*gen, inputs));
+    EXPECT_THAT(output.AsView<int32_t>().data, ElementsAre(-3, 0, 7));
+  }
+}
+
 TEST(SingleOpsGeneratorsTest, RandomizedCreateMakeInputsReferenceRoundTrips) {
   EXPECT_THAT((RunRandomizedRoundTrip<LeakyRelu<SizeC<2>, float>>(11)), IsOk());
   EXPECT_THAT((RunRandomizedRoundTrip<LeakyRelu<SizeC<2>, int8_t>>(12)),
@@ -923,6 +1215,14 @@ TEST(SingleOpsGeneratorsTest, RandomizedCreateMakeInputsReferenceRoundTrips) {
   EXPECT_THAT((RunRandomizedRoundTrip<BitwiseXor<SizeC<2>, SizeC<1>>>(21)),
               IsOk());
   EXPECT_THAT((RunRandomizedRoundTrip<RightShift<SizeC<2>>>(22)), IsOk());
+  EXPECT_THAT(
+      (RunRandomizedRoundTrip<
+          ArgMinMax<SizeC<2>, float, OpCodeC<kLiteRtOpCodeTflArgMax>>>(23)),
+      IsOk());
+  EXPECT_THAT(
+      (RunRandomizedRoundTrip<
+          ArgMinMax<SizeC<2>, int8_t, OpCodeC<kLiteRtOpCodeTflArgMin>>>(24)),
+      IsOk());
   EXPECT_THAT((RunRandomizedRoundTrip<
                   Reduction<SizeC<2>, bool, OpCodeC<kLiteRtOpCodeTflReduceAll>,
                             std::false_type, std::false_type>>(25)),
@@ -930,6 +1230,10 @@ TEST(SingleOpsGeneratorsTest, RandomizedCreateMakeInputsReferenceRoundTrips) {
   EXPECT_THAT((RunRandomizedRoundTrip<
                   Reduction<SizeC<1>, bool, OpCodeC<kLiteRtOpCodeTflReduceAny>,
                             std::true_type, std::false_type>>(30)),
+              IsOk());
+  EXPECT_THAT((RunRandomizedRoundTrip<Quantize<float, int8_t, SizeC<2>>>(26)),
+              IsOk());
+  EXPECT_THAT((RunRandomizedRoundTrip<Cast<float, int32_t, SizeC<2>>>(27)),
               IsOk());
 }
 
