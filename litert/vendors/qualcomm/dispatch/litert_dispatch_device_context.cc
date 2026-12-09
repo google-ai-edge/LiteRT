@@ -27,6 +27,7 @@
 #include "QnnContext.h"  // from @qairt
 #include "QnnMem.h"  // from @qairt
 #include "QnnTypes.h"  // from @qairt
+#include "absl/base/attributes.h"  // from @com_google_absl
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/strings/str_format.h"  // from @com_google_absl
 #include "absl/strings/str_join.h"  // from @com_google_absl
@@ -48,11 +49,48 @@
 #include "litert/vendors/qualcomm/core/context_config_builder.h"
 #include "litert/vendors/qualcomm/qnn_manager.h"
 
+#if LITERT_HAS_AHWB_SUPPORT
+#include <dlfcn.h>
+#endif  // LITERT_HAS_AHWB_SUPPORT
+
 using litert::Expected;
 using litert::Unexpected;
 using litert::qnn::QnnManager;
 
 namespace {
+
+#if LITERT_HAS_AHWB_SUPPORT
+// Stable Android cutils native_handle_t ABI used by
+// AHardwareBuffer_getNativeHandle() in libnativewindow.so.
+struct LiteRtNativeHandle {
+  int version;
+  int num_fds;
+  int num_ints;
+  int data[1];
+};
+
+using AhwbGetNativeHandleFn =
+    const LiteRtNativeHandle* (*)(const AHardwareBuffer*);
+
+AhwbGetNativeHandleFn GetAhwbNativeHandleFn() {
+  static AhwbGetNativeHandleFn fn = []() -> AhwbGetNativeHandleFn {
+    void* lib = dlopen("libnativewindow.so", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) return nullptr;
+    return reinterpret_cast<AhwbGetNativeHandleFn>(
+        dlsym(lib, "AHardwareBuffer_getNativeHandle"));
+  }();
+  return fn;
+}
+
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI
+const LiteRtNativeHandle* CallGetAhwbNativeHandle(const AHardwareBuffer* ahwb) {
+  auto fn = GetAhwbNativeHandleFn();
+  if (fn == nullptr) {
+    return nullptr;
+  }
+  return fn(ahwb);
+}
+#endif  // LITERT_HAS_AHWB_SUPPORT
 
 ::qnn::ContextConfigs BuildDispatchContextConfigs(
     const ::qnn::Options& options, std::vector<std::string> enable_graphs) {
@@ -202,6 +240,31 @@ Expected<Qnn_MemHandle_t> LiteRtDispatchDeviceContextT::RegisterTensorBuffer(
                         "DmaBuf support is missing on this platform");
 #endif  // LRT_HAS_DMABUF_SUPPORT
       break;
+
+    case kLiteRtTensorBufferTypeAhwb:
+#if LITERT_HAS_AHWB_SUPPORT
+    {
+      AHardwareBuffer* ahwb = nullptr;
+      if (auto status = runtime_context_->get_tensor_buffer_ahwb(
+              tensor_buffer, &ahwb);
+          status != kLiteRtStatusOk || ahwb == nullptr) {
+        return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                          "Failed to get AHardwareBuffer");
+      }
+      const LiteRtNativeHandle* nh = CallGetAhwbNativeHandle(ahwb);
+      if (nh == nullptr || nh->num_fds < 1 || nh->data[0] < 0) {
+        return Unexpected(
+            kLiteRtStatusErrorRuntimeFailure,
+            "Failed to extract backing DMA-BUF fd from AHardwareBuffer");
+      }
+      buffer_fd = nh->data[0];
+      buffer_host_addr = nullptr;
+      break;
+    }
+#else
+      return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                        "AHardwareBuffer support is missing on this platform");
+#endif  // LITERT_HAS_AHWB_SUPPORT
 
     default:
       return Unexpected(kLiteRtStatusErrorRuntimeFailure,
