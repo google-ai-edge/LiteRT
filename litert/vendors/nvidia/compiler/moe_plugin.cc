@@ -41,9 +41,11 @@
 
 #include "cuda_runtime_api.h"
 #include "driver_types.h"
+#include "litert/vendors/nvidia/compiler/moe_sbr_encoding.h"
 #include "litert/vendors/nvidia/compiler/moe_scale_blocks.h"
 #include "NvInferRuntime.h"
 #include "litert/vendors/nvidia/trtllm/int4_block_gemv.h"
+#include "litert/vendors/nvidia/trtllm/moe_hidden_rotation.h"
 #include "litert/vendors/nvidia/windows_compat.h"
 
 #ifdef _WIN32
@@ -112,8 +114,11 @@ constexpr char kLogitsRoutedField[] = "logits_routed";
 constexpr char kLogitsOffsetField[] = "logits_offset";
 constexpr char kLogitsRenormalizeField[] = "logits_renormalize";
 constexpr char kSelectBf16ProbField[] = "select_bf16_prob";
-constexpr int kMaxExtraFields = 4;
-constexpr int kCreatorFields = kFields + 5;
+constexpr char kWeightEncodingField[] = "weight_encoding";
+constexpr char kHiddenRotDField[] = "hidden_rot_d";
+constexpr char kHiddenRotQ1Field[] = "hidden_rot_q1";
+constexpr int kMaxExtraFields = 7;
+constexpr int kCreatorFields = kFields + 8;
 constexpr int kPieces = 14;
 
 constexpr size_t kArenaAlignment = 256;
@@ -237,6 +242,10 @@ std::string ArenaKey(const MoeExpertSource& source) {
     key += '+';
     key += std::to_string(source.sizes[i]);
   }
+  if (source.weight_encoding != kMoeWeightsInt4) {
+    key += ":enc=";
+    key += std::to_string(source.weight_encoding);
+  }
   return key;
 }
 
@@ -306,6 +315,7 @@ bool LayoutArena(const MoeExpertSource& source, int32_t experts,
           ? static_cast<size_t>(model_dim) * (dense_rows / 32) * dense_scale_in
           : 0,
   };
+  const bool is_int2 = IsMoeInt2Encoding(source.weight_encoding);
   layout->compact = compact;
   size_t total = 0;
   for (int i = 0; i < kPieces; ++i) {
@@ -318,8 +328,12 @@ bool LayoutArena(const MoeExpertSource& source, int32_t experts,
       if (layout->scale_repeat[i - 3] == 0) {
         return false;
       }
-    } else if (source.sizes[i] != expected[i]) {
-      return false;
+    } else {
+      const size_t expected_in =
+          (i < 3 && is_int2) ? expected[i] / 2 : expected[i];
+      if (source.sizes[i] != expected_in) {
+        return false;
+      }
     }
     // Scales land as FP16, or compact for the experts' (a byte per block
     // and the rows' maxima after).
@@ -665,7 +679,25 @@ bool FillArena(const MoeExpertSource& source, const ArenaLayout& layout,
   FileReader file;
   if (!file.Open(source, error)) return false;
   const bool on_device = arena->on_device;
+  const bool is_int2 = IsMoeInt2Encoding(source.weight_encoding);
+  const bool centered_int2 = source.weight_encoding == kMoeWeightsCenteredInt2;
   Staging& staging = context->staging;
+  // Reads `arena_bytes` of INT4-formatted expert weights into `dst`: directly
+  // from the file for INT4, or reading half as many INT2 bytes into scratch
+  // and expanding through the lookup table.
+  const auto read_weights = [&](uint64_t offset, uint8_t* dst,
+                                size_t arena_bytes) -> bool {
+    if (!is_int2) {
+      return file.Read(offset, dst, arena_bytes, error);
+    }
+    const size_t raw_bytes = arena_bytes / 2;
+    uint8_t* raw = context->file_bytes.Get(raw_bytes, error);
+    if (raw == nullptr || !file.Read(offset, raw, raw_bytes, error)) {
+      return false;
+    }
+    MoeExpandInt2ToInt4(raw, raw_bytes, centered_int2, dst);
+    return true;
+  };
   // Host memory into the arena.
   const auto put = [&](uint8_t* target, const void* data, size_t bytes) {
     if (!on_device) {
@@ -729,6 +761,9 @@ bool FillArena(const MoeExpertSource& source, const ArenaLayout& layout,
               row[b] = context->half_floats[bits];
             }
           }
+          if (centered_int2) {
+            MoeHalveScales(row.data(), file_blocks);
+          }
           if (repeat > 1) {
             // Each scale to the blocks it covers, in place: from the last
             // scale back, as its blocks lie at or behind it.
@@ -757,8 +792,10 @@ bool FillArena(const MoeExpertSource& source, const ArenaLayout& layout,
       // file has them, and a kernel carries them from there to their
       // experts. Nothing else on the device is needed for it.
       const size_t channels = i < 2 ? hidden_dim : model_dim;
-      const size_t row_bytes = in_bytes / channels / experts;
-      const size_t channel_bytes = row_bytes * experts;
+      const size_t arena_row_bytes = layout.bytes[i] / channels / experts;
+      const size_t arena_channel_bytes = arena_row_bytes * experts;
+      const size_t file_row_bytes = in_bytes / channels / experts;
+      const size_t file_channel_bytes = file_row_bytes * experts;
       uint8_t* model_rows = base + layout.offsets[i + 3];
       const size_t chunk_bytes =
           on_device ? std::min<size_t>(kStagingBytes,
@@ -766,45 +803,72 @@ bool FillArena(const MoeExpertSource& source, const ArenaLayout& layout,
                                            (source.scale_type == 0 ? 4 : 2) *
                                            layout.scale_repeat[i])
                     : kStagingBytes;
-      const size_t channels_per_chunk = chunk_bytes / channel_bytes;
+      const size_t channels_per_chunk = chunk_bytes / arena_channel_bytes;
       if (channels_per_chunk == 0) {
         *error = "the rows of a channel do not fit the staging buffer";
         return false;
       }
       for (size_t c0 = 0; c0 < channels; c0 += channels_per_chunk) {
         const size_t n = std::min(channels_per_chunk, channels - c0);
-        const uint64_t offset = source.offsets[i] + c0 * channel_bytes;
+        const uint64_t offset = source.offsets[i] + c0 * file_channel_bytes;
         if (on_device) {
           uint8_t* staged = staging.Next(error);
           if (staged == nullptr ||
-              !file.Read(offset, staged, n * channel_bytes, error) ||
-              !staging.Copy(model_rows, n * channel_bytes, error) ||
-              !CudaOk(LiteRtNvidiaLaunchMoeExpertRows(
-                          model_rows, target, static_cast<int32_t>(c0),
-                          static_cast<int32_t>(n), experts,
-                          static_cast<int32_t>(channels),
-                          static_cast<int32_t>(row_bytes), staging.stream()),
-                      "LiteRtNvidiaLaunchMoeExpertRows", error) ||
+              !read_weights(offset, staged, n * arena_channel_bytes) ||
+              !staging.Copy(model_rows, n * arena_channel_bytes, error) ||
+              !CudaOk(
+                  LiteRtNvidiaLaunchMoeExpertRows(
+                      model_rows, target, static_cast<int32_t>(c0),
+                      static_cast<int32_t>(n), experts,
+                      static_cast<int32_t>(channels),
+                      static_cast<int32_t>(arena_row_bytes), staging.stream()),
+                  "LiteRtNvidiaLaunchMoeExpertRows", error) ||
               !staging.Mark(error)) {
             return false;
           }
           continue;
         }
-        uint8_t* file_bytes = context->file_bytes.Get(n * channel_bytes, error);
+        uint8_t* file_bytes =
+            context->file_bytes.Get(n * file_channel_bytes, error);
         if (file_bytes == nullptr ||
-            !file.Read(offset, file_bytes, n * channel_bytes, error)) {
+            !file.Read(offset, file_bytes, n * file_channel_bytes, error)) {
           return false;
         }
         for (size_t row = 0; row < n * experts; ++row) {
-          std::memcpy(
+          uint8_t* dst =
               target + ArenaRow(layout, c0 * experts + row, experts, channels) *
-                           row_bytes,
-              file_bytes + row * row_bytes, row_bytes);
+                           arena_row_bytes;
+          const uint8_t* src = file_bytes + row * file_row_bytes;
+          if (is_int2) {
+            MoeExpandInt2ToInt4(src, file_row_bytes, centered_int2, dst);
+          } else {
+            std::memcpy(dst, src, arena_row_bytes);
+          }
         }
       }
       continue;
     }
+    if (i < 3 && is_int2) {
+      const size_t arena_bytes = layout.bytes[i];
+      for (size_t done = 0; done < arena_bytes;) {
+        const size_t chunk = std::min(arena_bytes - done, kStagingBytes);
+        uint8_t* out = target + done;
+        if (on_device && (out = staging.Next(error)) == nullptr) return false;
+        if (!read_weights(source.offsets[i] + done / 2, out, chunk)) {
+          return false;
+        }
+        if (on_device && !staging.Send(target + done, chunk, error)) {
+          return false;
+        }
+        done += chunk;
+      }
+      continue;
+    }
     const bool convert = ConvertsPiece(source, i);
+    if (i >= 3 && i < 6 && source.weight_encoding != kMoeWeightsInt4) {
+      *error = "non-INT4 expert encodings require compact scales";
+      return false;
+    }
     if (i >= 3 && i < 6 && layout.scale_repeat[i - 3] != 1) {
       // Scales as the file holds them are not the arena's.
       *error = "expert scales of blocks wider than the kernels' load compact";
@@ -1129,13 +1193,15 @@ std::shared_ptr<Arena> AcquireArena(const MoeExpertSource& source,
     loaded_bytes += arena.bytes;
     (arena.on_device ? registry.device_bytes : registry.host_bytes) +=
         arena.bytes;
-    std::fprintf(stderr,
-                 "[LiteRtNvidiaMoe] experts at offset %llu: %.1f MB in %s "
-                 "memory, %.2f s (arenas now %.2f GB device, %.2f GB host)\n",
-                 offset, arena.bytes / 1048576.0,
-                 arena.on_device ? "device" : "host", load.seconds,
-                 registry.device_bytes / 1073741824.0,
-                 registry.host_bytes / 1073741824.0);
+    std::fprintf(
+        stderr,
+        "[LiteRtNvidiaMoe] experts at offset %llu: %.1f MB in %s "
+        "memory, %.2f s (arenas now %.2f GB device, %.2f GB host)%s\n",
+        offset, arena.bytes / 1048576.0, arena.on_device ? "device" : "host",
+        load.seconds, registry.device_bytes / 1073741824.0,
+        registry.host_bytes / 1073741824.0,
+        IsMoeInt2Encoding(load.source.weight_encoding) ? " (INT2 re-encoded)"
+                                                       : "");
     if (ArenaChecksumEnabled()) {
       uint64_t checksum = 0;
       if (ArenaChecksum(arena.memory, arena.on_device, load.source, load.layout,
@@ -1254,6 +1320,18 @@ class MoePlugin final : public nvinfer1::IPluginV3,
       fields_[field_count++] = {kSelectBf16ProbField, &select_bf16_prob_,
                                 nvinfer1::PluginFieldType::kINT32, 1};
     }
+    if (source_.weight_encoding != kMoeWeightsInt4) {
+      fields_[field_count++] = {kWeightEncodingField, &source_.weight_encoding,
+                                nvinfer1::PluginFieldType::kINT32, 1};
+    }
+    if (source_.hidden_rot_d != 0) {
+      fields_[field_count++] = {kHiddenRotDField, &source_.hidden_rot_d,
+                                nvinfer1::PluginFieldType::kINT32, 1};
+    }
+    if (source_.hidden_rot_q1 != 0) {
+      fields_[field_count++] = {kHiddenRotQ1Field, &source_.hidden_rot_q1,
+                                nvinfer1::PluginFieldType::kINT32, 1};
+    }
     field_collection_ = {field_count, fields_.data()};
   }
 
@@ -1362,6 +1440,21 @@ class MoePlugin final : public nvinfer1::IPluginV3,
         return 1;
       }
     }
+    if (source_.hidden_rot_d != 0) {
+      const int32_t rot_base = BaseInputCount();
+      const int32_t d = source_.hidden_rot_d;
+      const nvinfer1::Dims& q2_dims = inputs[rot_base].dims;
+      if (q2_dims.nbDims != 2 || q2_dims.d[0] != d || q2_dims.d[1] != d) {
+        return 1;
+      }
+      if (source_.hidden_rot_q1 != 0) {
+        const int32_t m = hidden_dim_ / d;
+        const nvinfer1::Dims& q1_dims = inputs[rot_base + 1].dims;
+        if (q1_dims.nbDims != 2 || q1_dims.d[0] != m || q1_dims.d[1] != m) {
+          return 1;
+        }
+      }
+    }
     return 0;
   }
 
@@ -1404,6 +1497,16 @@ class MoePlugin final : public nvinfer1::IPluginV3,
     if (rows < 1 || !LiteRtNvidiaMoeSupports(&shape) || workspace == nullptr) {
       return 1;
     }
+    LiteRtNvidiaMoeArena arena_ptrs = arena_->pointers;
+    if (source_.hidden_rot_d != 0) {
+      const int32_t rot_base = BaseInputCount();
+      arena_ptrs.hidden_rot_q2 = static_cast<const float*>(inputs[rot_base]);
+      arena_ptrs.hidden_rot_q1 =
+          source_.hidden_rot_q1 != 0
+              ? static_cast<const float*>(inputs[rot_base + 1])
+              : nullptr;
+      arena_ptrs.hidden_rot_d = source_.hidden_rot_d;
+    }
     cudaError_t status;
     if (block_ != 0) {
       if (!EnsureSideResources()) return 1;
@@ -1420,15 +1523,13 @@ class MoePlugin final : public nvinfer1::IPluginV3,
           join_};
       status = (slot_rows_ != 0 ? LiteRtNvidiaLaunchMoeLayerBlockSlotRows
                                 : LiteRtNvidiaLaunchMoeLayerBlock)(
-          &shape, &arena_->pointers, inputs[0],
-          static_cast<const float*>(inputs[1]),
+          &shape, &arena_ptrs, inputs[0], static_cast<const float*>(inputs[1]),
           static_cast<const float*>(inputs[2]), router_multiplier_,
           static_cast<const float*>(inputs[3]), norm_eps_, /*renormalize=*/1,
           &block, workspace, outputs[0], stream);
     } else if (routed_ != 0) {
       status = LiteRtNvidiaLaunchMoeInt4BlockFused(
-          &shape, &arena_->pointers, inputs[0],
-          static_cast<const float*>(inputs[1]),
+          &shape, &arena_ptrs, inputs[0], static_cast<const float*>(inputs[1]),
           static_cast<const float*>(inputs[2]), router_multiplier_,
           static_cast<const float*>(inputs[3]), norm_eps_, /*renormalize=*/1,
           workspace, outputs[0], stream);
@@ -1438,12 +1539,12 @@ class MoePlugin final : public nvinfer1::IPluginV3,
         return 1;
       }
       status = LiteRtNvidiaLaunchMoeInt4BlockLogits(
-          &shape, &arena_->pointers, inputs[0], inputs[1], logits_offset_,
+          &shape, &arena_ptrs, inputs[0], inputs[1], logits_offset_,
           logits_stride, logits_renormalize_, select_bf16_prob_,
           static_cast<const float*>(inputs[2]), workspace, outputs[0], stream);
     } else {
       status = LiteRtNvidiaLaunchMoeInt4Block(
-          &shape, &arena_->pointers, inputs[0],
+          &shape, &arena_ptrs, inputs[0],
           static_cast<const int32_t*>(inputs[2]),
           static_cast<const float*>(inputs[1]),
           static_cast<const float*>(inputs[3]), workspace, outputs[0], stream);
@@ -1485,12 +1586,22 @@ class MoePlugin final : public nvinfer1::IPluginV3,
   // Plain: x, top_weights, top_indices, per_expert_scale. Logits-routed: x,
   // logits, per_expert_scale. Routed: x, per_expert_scale, router norm scale,
   // expert norm scale; a layer block adds the dense input norm's, dense output
-  // norm's, experts' output norm's and the sum's norm's scales.
-  int32_t InputCount() const noexcept {
+  // norm's, experts' output norm's and the sum's norm's scales. Optional
+  // hidden rotation appends q2 (FP32 [d, d]) and optionally q1 (FP32 [m, m]).
+  int32_t BaseInputCount() const noexcept {
     return block_ != 0 ? 8 : logits_routed_ != 0 ? 3 : 4;
   }
 
+  int32_t RotationInputCount() const noexcept {
+    return source_.hidden_rot_d != 0 ? (source_.hidden_rot_q1 != 0 ? 2 : 1) : 0;
+  }
+
+  int32_t InputCount() const noexcept {
+    return BaseInputCount() + RotationInputCount();
+  }
+
   nvinfer1::DataType InputType(int position) const noexcept {
+    if (position >= BaseInputCount()) return nvinfer1::DataType::kFLOAT;
     if (position == 0) return nvinfer1::DataType::kBF16;
     if (logits_routed_ != 0) {
       return position == 1 ? nvinfer1::DataType::kBF16
@@ -1618,6 +1729,10 @@ class MoePluginCreator final : public nvinfer1::IPluginCreatorV3One {
              nvinfer1::PluginFieldType::kINT32, 1},
             {kSelectBf16ProbField, nullptr, nvinfer1::PluginFieldType::kINT32,
              1},
+            {kWeightEncodingField, nullptr, nvinfer1::PluginFieldType::kINT32,
+             1},
+            {kHiddenRotDField, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
+            {kHiddenRotQ1Field, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
         }},
         field_collection_{static_cast<int32_t>(fields_.size()),
                           fields_.data()} {}
@@ -1730,6 +1845,12 @@ class MoePluginCreator final : public nvinfer1::IPluginCreatorV3One {
         logits_renormalize = value;
       } else if (std::strcmp(field.name, kSelectBf16ProbField) == 0) {
         select_bf16_prob = value;
+      } else if (std::strcmp(field.name, kWeightEncodingField) == 0) {
+        source.weight_encoding = value;
+      } else if (std::strcmp(field.name, kHiddenRotDField) == 0) {
+        source.hidden_rot_d = value;
+      } else if (std::strcmp(field.name, kHiddenRotQ1Field) == 0) {
+        source.hidden_rot_q1 = value;
       }
     }
     nvinfer1::IPluginV3* plugin =
@@ -1790,8 +1911,19 @@ nvinfer1::IPluginV3* NewMoePlugin(
     bool select_bf16_prob) noexcept {
   const LiteRtNvidiaMoeShape shape = {
       1, top_k, experts, model_dim, hidden_dim, gate, unique_rows ? 1 : 0};
+  const bool has_extensions =
+      source.weight_encoding != kMoeWeightsInt4 || source.hidden_rot_d != 0;
   if (!LiteRtNvidiaMoeSupports(&shape) || source.model_path.empty() ||
       source.model_size == 0 ||
+      (source.weight_encoding != kMoeWeightsInt4 &&
+       source.weight_encoding != kMoeWeightsInt2 &&
+       source.weight_encoding != kMoeWeightsCenteredInt2) ||
+      (source.hidden_rot_d != 0 &&
+       (!LiteRtNvidiaMoeHiddenRotationSupports(hidden_dim,
+                                               source.hidden_rot_d) ||
+        (source.hidden_rot_q1 != 0 && source.hidden_rot_q1 != 1))) ||
+      (source.hidden_rot_d == 0 && source.hidden_rot_q1 != 0) ||
+      (has_extensions && (routed || block || slot_rows)) ||
       (source.scale_type != 0 && source.scale_type != 1) ||
       source.router_scale_type < -1 || source.router_scale_type > 1 ||
       routed != (source.router_scale_type >= 0) ||

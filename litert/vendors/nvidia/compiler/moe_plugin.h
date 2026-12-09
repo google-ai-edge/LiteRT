@@ -62,6 +62,16 @@ struct MoeExpertSource {
   int32_t router_scale_type = -1;
   int32_t dense_scale_type = -1;
   int32_t dense_hidden = 0;
+  // Expert weight encoding in the model file (moe_sbr_encoding.h):
+  // 0 INT4, 1 symmetric INT2, 2 centered INT2 (zero point -0.5). Part of the
+  // arena key.
+  int32_t weight_encoding = 0;
+  // Optional hidden Kronecker rotation passed as trailing FP32 plugin inputs
+  // (not of the arena, not in ArenaKey): hidden_rot_d > 0 enables stage 1
+  // (q2 [d, d]) as the first trailing input; hidden_rot_q1 != 0 adds stage 2
+  // (q1 [hidden_dim / d, hidden_dim / d]) as the second trailing input.
+  int32_t hidden_rot_d = 0;
+  int32_t hidden_rot_q1 = 0;
 };
 
 // `routed`: the plugin computes the routing itself from the residual stream
