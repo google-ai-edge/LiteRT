@@ -37,6 +37,7 @@
 #include "ml_drift_delegate/delegate/composite/add_values_to_cache_parser.h"
 #include "ml_drift_delegate/delegate/composite/block_ffw_kernel.h"
 #include "ml_drift_delegate/delegate/composite/block_ffw_parser.h"
+#include "ml_drift_delegate/delegate/composite/fused_norm_kernels.h"
 #include "ml_drift_delegate/delegate/composite/fused_sdpa_cache_update_kernel.h"
 #include "ml_drift_delegate/delegate/composite/fused_sdpa_cache_update_parser.h"
 #include "ml_drift_delegate/delegate/composite/gated_delta_update_kernel.h"
@@ -256,8 +257,8 @@ absl::Status LiteRtOpSelector::GPUOperationFromNode(
     }
     std::vector<::ml_drift::Value*> sdpa_inputs =
         ResolveInputsWithBufferParam(param_index, inputs, model_builder);
-    return CreateSdpaTransposedFromNode(sdpa_inputs, outputs, node,
-                                        model_builder);
+    return CreateSdpaTransposedFromNode(
+        sdpa_inputs, outputs, node, model_builder, &unpacked_int4_kv_cache_);
   }
   if (node.operation.type == kMoeExpertsType) {
     return CreateMoeExpertsFromNode(create_info_, inputs, outputs, node,
@@ -342,6 +343,12 @@ absl::Status LiteRtOpSelector::GPUSubgraphFromGraph(
     ::ml_drift::GpuModelBuilder* model_builder) {
   if (TryBlockFfwEdgeFc(create_info_, gpu_info_, graph, first_node_id,
                         consumed_nodes, new_consumed_nodes, model_builder)
+          .ok()) {
+    return absl::OkStatus();
+  }
+  if (TryFusedPostNormResidualPreNorm(create_info_, gpu_info_, graph,
+                                      first_node_id, consumed_nodes,
+                                      new_consumed_nodes, model_builder)
           .ok()) {
     return absl::OkStatus();
   }

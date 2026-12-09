@@ -19,14 +19,15 @@
 #include <set>
 #include <vector>
 
-#include "absl/status/status.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/status/status.h"  // from @com_google_absl
 #include "ml_drift/common/gpu_info.h"  // from @ml_drift
 #include "ml_drift/common/gpu_model.h"  // from @ml_drift
 #include "ml_drift/common/gpu_model_builder.h"  // from @ml_drift
 #include "ml_drift/common/gpu_model_util.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
 #include "ml_drift/common/task/gpu_operation.h"  // from @ml_drift
+#include "ml_drift_delegate/delegate/composite/sdpa_transposed_kernel.h"
 
 namespace litert::ml_drift {
 
@@ -76,6 +77,8 @@ class LiteRtOpSelector : public ::ml_drift::OpSelector {
   // original tensors.
   absl::flat_hash_map<::ml_drift::ValueId, std::unique_ptr<::ml_drift::Value>>
       replaced_tensors_;
+  // Deduplicates `unpack_int4_kv_cache` ops across KV-shared SDPA layers.
+  UnpackedInt4KvCacheMap unpacked_int4_kv_cache_;
 };
 
 }  // namespace litert::ml_drift

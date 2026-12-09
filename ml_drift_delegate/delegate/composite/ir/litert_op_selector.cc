@@ -38,6 +38,7 @@
 #include "ml_drift_delegate/delegate/composite/add_values_to_cache_kernel.h"
 #include "ml_drift_delegate/delegate/composite/block_ffw_kernel.h"
 #include "ml_drift_delegate/delegate/composite/block_ffw_parser.h"
+#include "ml_drift_delegate/delegate/composite/fused_norm_kernels.h"
 #include "ml_drift_delegate/delegate/composite/fused_sdpa_cache_update_kernel.h"
 #include "ml_drift_delegate/delegate/composite/gated_delta_update_kernel.h"
 #include "ml_drift_delegate/delegate/composite/glu_kernel.h"
@@ -214,8 +215,8 @@ absl::Status LiteRtOpSelector::GPUOperationFromNode(
     }
     std::vector<const ::ml_drift::ir::IrTensor*> sdpa_inputs =
         ResolveInputsWithBufferParam(param_index, inputs, model_builder);
-    return CreateSdpaTransposedFromIrOp(sdpa_inputs, outputs, op,
-                                        model_builder);
+    return CreateSdpaTransposedFromIrOp(sdpa_inputs, outputs, op, model_builder,
+                                        &unpacked_int4_kv_cache_);
   } else if (op.name == "swiglu") {
     return CreateGluFromIrOp(inputs, outputs, op, model_builder);
   } else if (op.name == "qkv_norm_rope") {
@@ -273,6 +274,12 @@ absl::Status LiteRtOpSelector::GPUSubgraphFromIrModel(
   if (TryBlockFfwEdgeFcFromIrModel(create_info_, gpu_info_, ir_model,
                                    first_op_id, consumed_ops, new_consumed_ops,
                                    model_builder)
+          .ok()) {
+    return absl::OkStatus();
+  }
+  if (TryFusedPostNormResidualPreNormFromIrModel(
+          create_info_, gpu_info_, ir_model, first_op_id, consumed_ops,
+          new_consumed_ops, model_builder)
           .ok()) {
     return absl::OkStatus();
   }

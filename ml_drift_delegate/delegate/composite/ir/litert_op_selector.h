@@ -27,6 +27,7 @@
 #include "ml_drift/common/ir_model.h"  // from @ml_drift
 #include "ml_drift/common/ir_model_util.h"  // from @ml_drift
 #include "ml_drift/common/task/gpu_operation.h"  // from @ml_drift
+#include "ml_drift_delegate/delegate/composite/sdpa_transposed_kernel.h"
 
 namespace litert::ml_drift::ir {
 
@@ -81,6 +82,8 @@ class LiteRtOpSelector : public ::ml_drift::ir::IrModelOpSelector {
   absl::flat_hash_map<::ml_drift::ir::IrTensorId,
                       std::unique_ptr<::ml_drift::ir::IrTensor>>
       replaced_tensors_;
+  // Deduplicates `unpack_int4_kv_cache` ops across KV-shared SDPA layers.
+  UnpackedInt4KvCacheMap unpacked_int4_kv_cache_;
 };
 
 }  // namespace litert::ml_drift::ir

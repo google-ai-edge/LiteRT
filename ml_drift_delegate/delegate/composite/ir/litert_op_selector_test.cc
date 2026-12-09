@@ -822,5 +822,59 @@ TEST_F(LiteRtOpSelectorIrTest, KroneckerRotationUsesKroneckerRotationKernel) {
   EXPECT_EQ(gpu_model.nodes[0].outputs[0], static_cast<ValueId>(dst->id));
 }
 
+TEST_F(LiteRtOpSelectorIrTest, DeduplicatesSharedInt4KvCacheUnpack) {
+  auto add_buf = [&](const BHWC& shape, DataType dtype) {
+    return AddTensor(shape, dtype, TensorStorageType::kBuffer);
+  };
+  const IrTensor* q1 = add_buf(BHWC(1, 4, 1, 64), DataType::kFloat16);
+  const IrTensor* q2 = add_buf(BHWC(1, 4, 1, 64), DataType::kFloat16);
+  const IrTensor* q3 = add_buf(BHWC(1, 4, 1, 64), DataType::kFloat16);
+  const IrTensor* q4 = add_buf(BHWC(1, 4, 1, 64), DataType::kFloat16);
+  const IrTensor* k1 = add_buf(BHWC(1, 1, 32, 32), DataType::kUint8);
+  const IrTensor* v1 = add_buf(BHWC(1, 1, 32, 32), DataType::kUint8);
+  const IrTensor* k2 = add_buf(BHWC(1, 1, 32, 32), DataType::kUint8);
+  const IrTensor* v2 = add_buf(BHWC(1, 1, 32, 32), DataType::kUint8);
+  const IrTensor* param = add_buf(BHWC(1, 1, 1, 4), DataType::kInt32);
+  const IrTensor* out1 = add_buf(BHWC(1, 4, 1, 64), DataType::kFloat16);
+  const IrTensor* out2 = add_buf(BHWC(1, 4, 1, 64), DataType::kFloat16);
+  const IrTensor* out3 = add_buf(BHWC(1, 4, 1, 64), DataType::kFloat16);
+  const IrTensor* out4 = add_buf(BHWC(1, 4, 1, 64), DataType::kFloat16);
+
+  SdpaTransposedAttributes attr;
+  attr.from_cache_update = true;
+  attr.kv_cache_dtype = DataType::kInt4;
+  attr.scale_k = 0.05f;
+  attr.scale_v = 0.05f;
+  attr.runtime_check.src_end_ch_index = 2;
+  attr.bmm1_weights.weights_shape = OHWI(32, 1, 1, 64);
+  attr.bmm1_weights.desc = ::ml_drift::GetFullyConnectedWeightsDesc(
+      DataType::kUint8, attr.bmm1_weights.weights_shape);
+  attr.bmm1_weights.desc.layout = WeightsLayout::kOSpatialIOGroupO4I4;
+  attr.bmm2_weights.weights_shape = OHWI(64, 1, 1, 32);
+  attr.bmm2_weights.desc = ::ml_drift::GetFullyConnectedWeightsDesc(
+      DataType::kUint8, attr.bmm2_weights.weights_shape);
+  attr.bmm2_weights.desc.layout = WeightsLayout::kOSpatialIOGroupI4O4;
+
+  SdpaTransposedAttributes attr_diff_param_idx = attr;
+  attr_diff_param_idx.runtime_check.src_end_ch_index = 3;
+
+  ASSERT_OK(SelectOp(kSdpaTransposedType, attr, {q1, k1, v1, param}, {out1}));
+  ASSERT_OK(SelectOp(kSdpaTransposedType, attr, {q2, k1, v1, param}, {out2}));
+  ASSERT_OK(SelectOp(kSdpaTransposedType, attr, {q3, k2, v2, param}, {out3}));
+  ASSERT_OK(SelectOp(kSdpaTransposedType, attr_diff_param_idx,
+                     {q4, k1, v1, param}, {out4}));
+
+  GpuModel gpu_model;
+  ASSERT_OK(BuildModel({q1, q2, q3, q4, k1, v1, k2, v2, param},
+                       {out1, out2, out3, out4}, &gpu_model));
+
+  int unpack_count = 0;
+  for (const auto& gpu_node : gpu_model.nodes) {
+    if (gpu_node.name == "unpack_int4_kv_cache") {
+      ++unpack_count;
+    }
+  }
+  EXPECT_EQ(unpack_count, 3);
+}
 }  // namespace
 }  // namespace litert::ml_drift::ir
