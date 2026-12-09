@@ -300,11 +300,43 @@ cc_test(
     ],
 )
 
+# Pure C++ MoE weight encoding IDs and INT2->INT4 re-encoding tables (shared by
+# moe_sbr_op and moe_plugin without pulling FlatBuffers into dispatch_api_so).
+cc_library(
+    name = "moe_sbr_encoding",
+    hdrs = ["moe_sbr_encoding.h"],
+)
+
 # The forms of the "moe" custom op beyond blockwise INT4 experts: what the
 # plugin decides about them without TensorRT.
 cc_library(
     name = "moe_sbr_op",
     hdrs = ["moe_sbr_op.h"],
+    deps = [
+        ":moe_sbr_encoding",
+        ":moe_scale_blocks",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/cc:litert_element_type",
+        "//litert/compiler/cc:litert_model",
+        "@flatbuffers",
+    ],
+)
+
+cc_test(
+    name = "moe_sbr_op_test",
+    srcs = ["moe_sbr_op_test.cc"],
+    deps = [
+        ":moe_sbr_op",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+    ],
 )
 
 # The ops of the position preamble of a graph with QSA composites that the
