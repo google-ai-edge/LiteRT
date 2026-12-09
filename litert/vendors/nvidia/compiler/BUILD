@@ -652,6 +652,22 @@ cc_test(
     ],
 )
 
+# The composite computed on the host as its definition gives it: what the
+# tests hold the engine's results to.
+cc_library(
+    name = "rotated_linear_reference",
+    hdrs = ["rotated_linear_reference.h"],
+)
+
+cc_test(
+    name = "rotated_linear_reference_test",
+    srcs = ["rotated_linear_reference_test.cc"],
+    deps = [
+        ":rotated_linear_reference",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cc_library(
     name = "tensorrt_graph_builder",
     srcs = [
