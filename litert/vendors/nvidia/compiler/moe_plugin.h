@@ -63,8 +63,8 @@ struct MoeExpertSource {
   int32_t dense_scale_type = -1;
   int32_t dense_hidden = 0;
   // Expert weight encoding in the model file (moe_sbr_encoding.h):
-  // 0 INT4, 1 symmetric INT2, 2 centered INT2 (zero point -0.5). Part of the
-  // arena key.
+  // 0 INT4, 1 symmetric INT2, 2 centered INT2 (zero point -0.5), 3 INT8
+  // (per-row FP32 scales, plain form only). Part of the arena key.
   int32_t weight_encoding = 0;
   // Optional hidden Kronecker rotation passed as trailing FP32 plugin inputs
   // (not of the arena, not in ArenaKey): hidden_rot_d > 0 enables stage 1

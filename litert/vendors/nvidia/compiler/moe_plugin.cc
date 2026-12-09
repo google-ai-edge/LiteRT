@@ -46,6 +46,7 @@
 #include "NvInferRuntime.h"
 #include "litert/vendors/nvidia/trtllm/int4_block_gemv.h"
 #include "litert/vendors/nvidia/trtllm/moe_hidden_rotation.h"
+#include "litert/vendors/nvidia/trtllm/moe_int8.h"
 #include "litert/vendors/nvidia/windows_compat.h"
 
 #ifdef _WIN32
@@ -276,10 +277,12 @@ size_t ArenaRow(const ArenaLayout& layout, size_t row, size_t experts,
   return layout.expert_major ? row % experts * channels + row / experts : row;
 }
 
-// Whether piece i holds FP32 scales to convert; the three INT4 pieces and
-// the router's rows are copied.
+// Whether piece i holds FP32 scales to convert to FP16; INT4/INT8 weights,
+// INT8 per-row FP32 scales, and the router's rows are copied directly.
 bool ConvertsPiece(const MoeExpertSource& source, int i) {
-  if (i >= 3 && i < 6) return source.scale_type == 0;
+  if (i >= 3 && i < 6) {
+    return source.weight_encoding != kMoeWeightsInt8 && source.scale_type == 0;
+  }
   if (i == 7) return source.router_scale_type == 0;
   if (i == 10 || i == 11 || i == 13) return source.dense_scale_type == 0;
   return false;
@@ -290,10 +293,43 @@ bool LayoutArena(const MoeExpertSource& source, int32_t experts,
                  ArenaLayout* layout) {
   const size_t gate_rows = static_cast<size_t>(hidden_dim) * experts;
   const size_t down_rows = static_cast<size_t>(model_dim) * experts;
-  const size_t scale_in = source.scale_type == 0 ? 4 : 2;
   const bool routed = source.router_scale_type >= 0;
-  const size_t router_scale_in = source.router_scale_type == 0 ? 4 : 2;
   const bool dense = source.dense_scale_type >= 0;
+  if (source.weight_encoding == kMoeWeightsInt8) {
+    if (source.scale_type != 0 || routed || dense) return false;
+    const std::array<size_t, kPieces> expected = {
+        gate_rows * model_dim,
+        gate_rows * model_dim,
+        down_rows * hidden_dim,
+        gate_rows * sizeof(float),
+        gate_rows * sizeof(float),
+        down_rows * sizeof(float),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    };
+    layout->compact = false;
+    layout->expert_major = false;
+    layout->scale_repeat = {1, 1, 1};
+    layout->max_offsets = {};
+    size_t total = 0;
+    for (int i = 0; i < kPieces; ++i) {
+      if (source.sizes[i] != expected[i]) return false;
+      layout->bytes[i] = expected[i];
+      total = RoundUp(total, kArenaAlignment);
+      layout->offsets[i] = total;
+      total += layout->bytes[i];
+    }
+    layout->total = RoundUp(total, kArenaAlignment);
+    return true;
+  }
+  const size_t scale_in = source.scale_type == 0 ? 4 : 2;
+  const size_t router_scale_in = source.router_scale_type == 0 ? 4 : 2;
   const size_t dense_rows =
       dense ? static_cast<size_t>(source.dense_hidden) : 0;
   const size_t dense_scale_in = source.dense_scale_type == 0 ? 4 : 2;
@@ -866,8 +902,8 @@ bool FillArena(const MoeExpertSource& source, const ArenaLayout& layout,
       continue;
     }
     const bool convert = ConvertsPiece(source, i);
-    if (i >= 3 && i < 6 && source.weight_encoding != kMoeWeightsInt4) {
-      *error = "non-INT4 expert encodings require compact scales";
+    if (i >= 3 && i < 6 && IsMoeInt2Encoding(source.weight_encoding)) {
+      *error = "INT2 expert encodings require compact scales";
       return false;
     }
     if (i >= 3 && i < 6 && layout.scale_repeat[i - 3] != 1) {
@@ -937,7 +973,7 @@ bool SetArenaPointers(const MoeExpertSource& source, const ArenaLayout& layout,
       layout.compact ? device_bytes + layout.max_offsets[2] : nullptr,
       layout.compact ? 1 : 0,
       layout.expert_major ? 1 : 0,
-      group_rows ? 1 : 0,
+      (group_rows && source.weight_encoding != kMoeWeightsInt8) ? 1 : 0,
       arena->on_device ? 0 : 1};
   return true;
 }
@@ -1035,30 +1071,37 @@ int LoadArenas(std::vector<ArenaLoad>& loads) {
   // the device memory the ones before it took, before anything is loaded.
   size_t placed = 0;
   for (ArenaLoad& load : loads) {
-    // The experts' block scales are stored compact: a byte per block as the
-    // fraction of the row's FP16 maximum, half the bytes of FP16 scales (the
-    // 26B: 1.43 GB to 0.72, reproduced to 0.3% at the 99th percentile) at the
-    // same decode speed, the format being a compile-time choice of the
-    // kernels.
+    // The experts' block scales are stored compact for INT4/INT2: a byte per
+    // block as the fraction of the row's FP16 maximum, half the bytes of FP16
+    // scales (the 26B: 1.43 GB to 0.72, reproduced to 0.3% at the 99th
+    // percentile) at the same decode speed, the format being a compile-time
+    // choice of the kernels. INT8 experts keep raw weights and FP32 per-row
+    // scales in the model's row order.
+    const bool is_int8 = load.source.weight_encoding == kMoeWeightsInt8;
     if (!LayoutArena(load.source, load.experts, load.model_dim, load.hidden_dim,
-                     /*compact=*/true, &load.layout)) {
+                     /*compact=*/!is_int8, &load.layout)) {
       load.error = "the expert pieces do not match the layer's shape";
       continue;
     }
-    // The rows of an output channel, one per expert, pass through a staging
-    // buffer together on their way to their experts: an arena whose channels
-    // are larger than the buffers keeps the model's order, which the kernels
-    // read as well.
-    const size_t channel_bytes = static_cast<size_t>(load.experts) *
-                                 std::max(load.model_dim, load.hidden_dim) / 2;
-    load.layout.expert_major = expert_major && channel_bytes <= kStagingBytes;
-    if (expert_major && !load.layout.expert_major) {
-      std::fprintf(stderr,
-                   "[LiteRtNvidiaMoe] experts at offset %llu: the rows of a "
-                   "channel (%.1f MB) do not fit the loader's staging "
-                   "buffers; the arena keeps the model's row order\n",
-                   static_cast<unsigned long long>(load.source.offsets[0]),
-                   channel_bytes / 1048576.0);
+    if (is_int8) {
+      load.layout.expert_major = false;
+    } else {
+      // The rows of an output channel, one per expert, pass through a staging
+      // buffer together on their way to their experts: an arena whose channels
+      // are larger than the buffers keeps the model's order, which the kernels
+      // read as well.
+      const size_t channel_bytes = static_cast<size_t>(load.experts) *
+                                   std::max(load.model_dim, load.hidden_dim) /
+                                   2;
+      load.layout.expert_major = expert_major && channel_bytes <= kStagingBytes;
+      if (expert_major && !load.layout.expert_major) {
+        std::fprintf(stderr,
+                     "[LiteRtNvidiaMoe] experts at offset %llu: the rows of a "
+                     "channel (%.1f MB) do not fit the loader's staging "
+                     "buffers; the arena keeps the model's row order\n",
+                     static_cast<unsigned long long>(load.source.offsets[0]),
+                     channel_bytes / 1048576.0);
+      }
     }
     bool on_device = !to_host;
     if (!to_host && !to_device) {
@@ -1194,15 +1237,17 @@ std::shared_ptr<Arena> AcquireArena(const MoeExpertSource& source,
     loaded_bytes += arena.bytes;
     (arena.on_device ? registry.device_bytes : registry.host_bytes) +=
         arena.bytes;
-    std::fprintf(
-        stderr,
-        "[LiteRtNvidiaMoe] experts at offset %llu: %.1f MB in %s "
-        "memory, %.2f s (arenas now %.2f GB device, %.2f GB host)%s\n",
-        offset, arena.bytes / 1048576.0, arena.on_device ? "device" : "host",
-        load.seconds, registry.device_bytes / 1073741824.0,
-        registry.host_bytes / 1073741824.0,
-        IsMoeInt2Encoding(load.source.weight_encoding) ? " (INT2 re-encoded)"
-                                                       : "");
+    const char* encoding_note =
+        IsMoeInt2Encoding(load.source.weight_encoding)
+            ? " (INT2 re-encoded)"
+            : (load.source.weight_encoding == kMoeWeightsInt8 ? " (INT8)" : "");
+    std::fprintf(stderr,
+                 "[LiteRtNvidiaMoe] experts at offset %llu: %.1f MB in %s "
+                 "memory, %.2f s (arenas now %.2f GB device, %.2f GB host)%s\n",
+                 offset, arena.bytes / 1048576.0,
+                 arena.on_device ? "device" : "host", load.seconds,
+                 registry.device_bytes / 1073741824.0,
+                 registry.host_bytes / 1073741824.0, encoding_note);
     if (ArenaChecksumEnabled()) {
       uint64_t checksum = 0;
       if (ArenaChecksum(arena.memory, arena.on_device, load.source, load.layout,
@@ -1469,6 +1514,9 @@ class MoePlugin final : public nvinfer1::IPluginV3,
     }
     const LiteRtNvidiaMoeShape shape =
         Shape(ActivationRows(inputs[0].max, model_dim_));
+    if (source_.weight_encoding == kMoeWeightsInt8) {
+      return LiteRtNvidiaMoeInt8WorkspaceBytes(&shape);
+    }
     return block_ != 0 ? LiteRtNvidiaMoeBlockWorkspaceBytes(
                              &shape, source_.dense_hidden, dense_gate_)
                        : LiteRtNvidiaMoeWorkspaceBytes(&shape);
@@ -1495,6 +1543,47 @@ class MoePlugin final : public nvinfer1::IPluginV3,
     }
     const int64_t rows = ActivationRows(input_desc[0].dims, model_dim_);
     const LiteRtNvidiaMoeShape shape = Shape(rows);
+    if (source_.weight_encoding == kMoeWeightsInt8) {
+      if (rows < 1 || !LiteRtNvidiaMoeInt8Supports(&shape) ||
+          workspace == nullptr) {
+        return 1;
+      }
+      const LiteRtNvidiaMoeInt8Weights weights = {
+          reinterpret_cast<const int8_t*>(arena_->pointers.gate),
+          reinterpret_cast<const int8_t*>(arena_->pointers.up),
+          reinterpret_cast<const int8_t*>(arena_->pointers.down),
+          static_cast<const float*>(arena_->pointers.gate_scales),
+          static_cast<const float*>(arena_->pointers.up_scales),
+          static_cast<const float*>(arena_->pointers.down_scales),
+      };
+      cudaError_t status = LiteRtNvidiaLaunchMoeInt8Hidden(
+          &shape, &weights, inputs[0], static_cast<const int32_t*>(inputs[2]),
+          workspace, stream);
+      if (status == cudaSuccess && source_.hidden_rot_d != 0) {
+        const int32_t rot_base = BaseInputCount();
+        const auto* q2 = static_cast<const float*>(inputs[rot_base]);
+        const auto* q1 = source_.hidden_rot_q1 != 0
+                             ? static_cast<const float*>(inputs[rot_base + 1])
+                             : nullptr;
+        status = LiteRtNvidiaLaunchMoeHiddenRotation(
+            workspace, kLiteRtNvidiaMoeHiddenFp32, shape.rows * shape.top_k,
+            shape.hidden_dim, source_.hidden_rot_d, q2, q1, stream);
+      }
+      if (status == cudaSuccess) {
+        status = LiteRtNvidiaLaunchMoeInt8Down(
+            &shape, &weights, workspace, static_cast<const int32_t*>(inputs[2]),
+            static_cast<const float*>(inputs[1]),
+            static_cast<const float*>(inputs[3]), outputs[0], stream);
+      }
+      if (status != cudaSuccess) {
+        std::fprintf(stderr,
+                     "[LiteRtNvidiaMoe] CUDA launch failed: %s (%d): %s\n",
+                     cudaGetErrorName(status), static_cast<int>(status),
+                     cudaGetErrorString(status));
+        return 1;
+      }
+      return 0;
+    }
     if (rows < 1 || !LiteRtNvidiaMoeSupports(&shape) || workspace == nullptr) {
       return 1;
     }
@@ -1912,19 +2001,23 @@ nvinfer1::IPluginV3* NewMoePlugin(
     bool select_bf16_prob) noexcept {
   const LiteRtNvidiaMoeShape shape = {
       1, top_k, experts, model_dim, hidden_dim, gate, unique_rows ? 1 : 0};
+  const bool is_int8 = source.weight_encoding == kMoeWeightsInt8;
+  const bool shape_supported = is_int8 ? LiteRtNvidiaMoeInt8Supports(&shape)
+                                       : LiteRtNvidiaMoeSupports(&shape);
   const bool has_extensions =
       source.weight_encoding != kMoeWeightsInt4 || source.hidden_rot_d != 0;
-  if (!LiteRtNvidiaMoeSupports(&shape) || source.model_path.empty() ||
-      source.model_size == 0 ||
+  if (!shape_supported || source.model_path.empty() || source.model_size == 0 ||
       (source.weight_encoding != kMoeWeightsInt4 &&
        source.weight_encoding != kMoeWeightsInt2 &&
-       source.weight_encoding != kMoeWeightsCenteredInt2) ||
+       source.weight_encoding != kMoeWeightsCenteredInt2 &&
+       source.weight_encoding != kMoeWeightsInt8) ||
       (source.hidden_rot_d != 0 &&
        (!LiteRtNvidiaMoeHiddenRotationSupports(hidden_dim,
                                                source.hidden_rot_d) ||
         (source.hidden_rot_q1 != 0 && source.hidden_rot_q1 != 1))) ||
       (source.hidden_rot_d == 0 && source.hidden_rot_q1 != 0) ||
       (has_extensions && (routed || block || slot_rows)) ||
+      (is_int8 && (logits_routed || source.scale_type != 0)) ||
       (source.scale_type != 0 && source.scale_type != 1) ||
       source.router_scale_type < -1 || source.router_scale_type > 1 ||
       routed != (source.router_scale_type >= 0) ||

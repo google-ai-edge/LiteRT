@@ -31,6 +31,7 @@
 #include "litert/vendors/nvidia/compiler/moe_sbr_encoding.h"
 #include "NvInferRuntime.h"
 #include "litert/vendors/nvidia/trtllm/int4_block_gemv.h"
+#include "litert/vendors/nvidia/trtllm/moe_int8.h"
 #include "litert/vendors/nvidia/trtllm/moe_sbr_reference.h"
 #include "litert/vendors/nvidia/windows_compat.h"
 
@@ -697,6 +698,342 @@ TEST(MoeSbrPluginTest, HiddenRotationIdentityAndNonSymmetricOrthogonal) {
   }
 }
 
+struct SyntheticInt8Experts {
+  int32_t experts = 4;
+  int32_t top_k = 2;
+  int32_t model_dim = 64;
+  int32_t hidden_dim = 128;
+  int32_t gate = 3;  // SiLU
+  std::vector<uint8_t> gate_w, up_w, down_w;
+  std::vector<float> gate_s, up_s, down_s;
+};
+
+SyntheticInt8Experts MakeInt8Experts(uint32_t seed, int32_t gate = 3) {
+  SyntheticInt8Experts e;
+  e.gate = gate;
+  std::mt19937 rng(seed);
+  std::uniform_int_distribution<int> int8_dist(-128, 127);
+  std::uniform_real_distribution<float> scale_dist(0.005f, 0.02f);
+
+  const size_t gate_rows = static_cast<size_t>(e.hidden_dim) * e.experts;
+  const size_t down_rows = static_cast<size_t>(e.model_dim) * e.experts;
+  e.gate_w.resize(gate_rows * e.model_dim);
+  e.up_w.resize(gate_rows * e.model_dim);
+  e.down_w.resize(down_rows * e.hidden_dim);
+  for (uint8_t& b : e.gate_w) {
+    b = static_cast<uint8_t>(static_cast<int8_t>(int8_dist(rng)));
+  }
+  for (uint8_t& b : e.up_w) {
+    b = static_cast<uint8_t>(static_cast<int8_t>(int8_dist(rng)));
+  }
+  for (uint8_t& b : e.down_w) {
+    b = static_cast<uint8_t>(static_cast<int8_t>(int8_dist(rng)));
+  }
+  // Pin extreme codes -128 and 127 so signed unpacking is exercised directly.
+  e.gate_w[0] = static_cast<uint8_t>(static_cast<int8_t>(-128));
+  e.gate_w[1] = static_cast<uint8_t>(static_cast<int8_t>(127));
+  e.up_w[0] = static_cast<uint8_t>(static_cast<int8_t>(127));
+  e.up_w[1] = static_cast<uint8_t>(static_cast<int8_t>(-128));
+  e.down_w[0] = static_cast<uint8_t>(static_cast<int8_t>(-128));
+  e.down_w[1] = static_cast<uint8_t>(static_cast<int8_t>(127));
+
+  e.gate_s.resize(gate_rows);
+  e.up_s.resize(gate_rows);
+  e.down_s.resize(down_rows);
+  for (float& s : e.gate_s) s = scale_dist(rng);
+  for (float& s : e.up_s) s = scale_dist(rng);
+  for (float& s : e.down_s) s = scale_dist(rng);
+  return e;
+}
+
+TEST(MoeSbrPluginTest, Int8ExpertsAndHiddenRotationDeviceAndHost) {
+  SetMoeArenaLoadingEnabled(true);
+  EnsureMoePluginRegistered();
+
+  const SyntheticInt8Experts e = MakeInt8Experts(910, /*gate=*/3);
+  constexpr int32_t kD = 32;
+  const int32_t kM = e.hidden_dim / kD;  // 4
+  const std::vector<float> id_q2 = MakeIdentity(kD);
+  const std::vector<float> id_q1 = MakeIdentity(kM);
+  const std::vector<float> rot_q2 = MakeOrthogonal(kD, 911);
+  const std::vector<float> rot_q1 = MakeOrthogonal(kM, 912);
+  ExpectNonSymmetric(rot_q2, kD);
+  ExpectNonSymmetric(rot_q1, kM);
+  const std::vector<float> rot_q2_t = TransposeMatrix(rot_q2, kD);
+  const std::vector<float> rot_q1_t = TransposeMatrix(rot_q1, kM);
+  const std::vector<float> per_expert_scale = {1.0f, 0.8f, 1.15f, 0.65f};
+
+  for (const char* placement : {"device", "host"}) {
+    ScopedEnv env_place("LITERT_NVIDIA_MOE_PLACEMENT", placement);
+    ScopedEnv env_em("LITERT_NVIDIA_MOE_EXPERT_MAJOR", "1");
+
+    const std::string path =
+        ::testing::TempDir() + "/moe_sbr_int8_" + placement + ".bin";
+    const MoeExpertSource base_src =
+        WriteExpertFile(path, e.gate_w, e.up_w, e.down_w, e.gate_s, e.up_s,
+                        e.down_s, kMoeWeightsInt8);
+
+    // INT8 arenas stay uncompacted in model row order regardless of env.
+    LiteRtNvidiaMoeArena arena{};
+    bool on_device = false;
+    ASSERT_TRUE(LoadMoeArena(base_src, e.experts, e.model_dim, e.hidden_dim,
+                             &arena, &on_device));
+    EXPECT_EQ(on_device, std::strcmp(placement, "device") == 0);
+    EXPECT_EQ(arena.compact_scales, 0);
+    EXPECT_EQ(arena.expert_major, 0);
+    EXPECT_EQ(arena.group_rows, 0);
+    EXPECT_EQ(arena.gate_scale_max, nullptr);
+    EXPECT_EQ(arena.up_scale_max, nullptr);
+    EXPECT_EQ(arena.down_scale_max, nullptr);
+
+    std::unique_ptr<nvinfer1::IPluginV3> p_unrot(CreateMoePlugin(
+        e.experts, e.top_k, e.model_dim, e.hidden_dim, e.gate, base_src));
+    ASSERT_NE(p_unrot, nullptr);
+
+    MoeExpertSource rot_q2_src = base_src;
+    rot_q2_src.hidden_rot_d = kD;
+    rot_q2_src.hidden_rot_q1 = 0;
+    std::unique_ptr<nvinfer1::IPluginV3> p_q2(CreateMoePlugin(
+        e.experts, e.top_k, e.model_dim, e.hidden_dim, e.gate, rot_q2_src));
+    ASSERT_NE(p_q2, nullptr);
+
+    MoeExpertSource rot_both_src = base_src;
+    rot_both_src.hidden_rot_d = kD;
+    rot_both_src.hidden_rot_q1 = 1;
+    std::unique_ptr<nvinfer1::IPluginV3> p_both(CreateMoePlugin(
+        e.experts, e.top_k, e.model_dim, e.hidden_dim, e.gate, rot_both_src));
+    ASSERT_NE(p_both, nullptr);
+
+    for (int32_t rows : {1, 4, 128}) {
+      const LiteRtNvidiaMoeShape shape = {rows,        e.top_k,      e.experts,
+                                          e.model_dim, e.hidden_dim, e.gate};
+      ASSERT_TRUE(LiteRtNvidiaMoeInt8Supports(&shape));
+
+      std::mt19937 rng(1400 + rows);
+      std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+      std::vector<uint16_t> x_bf16(static_cast<size_t>(rows) * e.model_dim);
+      std::vector<float> x_f32(x_bf16.size());
+      for (size_t i = 0; i < x_bf16.size(); ++i) {
+        x_bf16[i] = ref::FloatToBf16Bits(dist(rng));
+        x_f32[i] = ref::Bf16BitsToFloat(x_bf16[i]);
+      }
+      std::vector<int32_t> top_idx(static_cast<size_t>(rows) * e.top_k);
+      std::vector<float> top_w(static_cast<size_t>(rows) * e.top_k);
+      for (int32_t r = 0; r < rows; ++r) {
+        top_idx[r * e.top_k + 0] = r % e.experts;
+        top_idx[r * e.top_k + 1] = (r + 1) % e.experts;
+        top_w[r * e.top_k + 0] = 0.65f;
+        top_w[r * e.top_k + 1] = 0.35f;
+      }
+
+      // Unrotated INT8 matches host reference and identity rotation bit-exact.
+      const std::vector<uint16_t> out_unrot = RunPlainPlugin(
+          p_unrot.get(), rows, e.model_dim, e.top_k, e.experts, e.hidden_dim,
+          x_bf16, top_w, top_idx, per_expert_scale);
+      const std::vector<uint16_t> out_id = RunPlainPlugin(
+          p_both.get(), rows, e.model_dim, e.top_k, e.experts, e.hidden_dim,
+          x_bf16, top_w, top_idx, per_expert_scale, kD, &id_q2, &id_q1);
+      EXPECT_EQ(out_id, out_unrot) << placement << " rows=" << rows;
+
+      ref::MoeRefParams rp;
+      rp.rows = rows;
+      rp.top_k = e.top_k;
+      rp.experts = e.experts;
+      rp.model_dim = e.model_dim;
+      rp.hidden_dim = e.hidden_dim;
+      rp.gate_mode = e.gate;
+      rp.weight_encoding = ref::WeightEncoding::kInt8;
+      const std::vector<float> exp_unrot = ref::EvalMoeOp(
+          rp, x_f32, top_idx, top_w, e.gate_w.data(), e.gate_s.data(),
+          e.up_w.data(), e.up_s.data(), e.down_w.data(), e.down_s.data(),
+          per_expert_scale.data());
+      float max_abs = 0.0f;
+      for (float v : exp_unrot) max_abs = std::max(max_abs, std::fabs(v));
+      const float tol = std::max(0.02f, 0.02f * max_abs);
+      for (size_t i = 0; i < exp_unrot.size(); ++i) {
+        EXPECT_NEAR(ref::Bf16BitsToFloat(out_unrot[i]), exp_unrot[i], tol)
+            << placement << " unrot rows=" << rows << " idx=" << i;
+      }
+
+      // Non-symmetric orthogonal rotation: q2-only and q2+q1 with transpose
+      // controls.
+      for (bool with_q1 : {false, true}) {
+        nvinfer1::IPluginV3* plugin = with_q1 ? p_both.get() : p_q2.get();
+        const std::vector<uint16_t> got = RunPlainPlugin(
+            plugin, rows, e.model_dim, e.top_k, e.experts, e.hidden_dim, x_bf16,
+            top_w, top_idx, per_expert_scale, kD, &rot_q2,
+            with_q1 ? &rot_q1 : nullptr);
+
+        ref::MoeRefParams rp_rot = rp;
+        rp_rot.hidden_rot_d = kD;
+        rp_rot.hidden_rot_q2 = rot_q2.data();
+        rp_rot.hidden_rot_q1 = with_q1 ? rot_q1.data() : nullptr;
+        const std::vector<float> exp_rot = ref::EvalMoeOp(
+            rp_rot, x_f32, top_idx, top_w, e.gate_w.data(), e.gate_s.data(),
+            e.up_w.data(), e.up_s.data(), e.down_w.data(), e.down_s.data(),
+            per_expert_scale.data());
+
+        ref::MoeRefParams rp_q2_t = rp_rot;
+        rp_q2_t.hidden_rot_q2 = rot_q2_t.data();
+        const std::vector<float> exp_q2_t = ref::EvalMoeOp(
+            rp_q2_t, x_f32, top_idx, top_w, e.gate_w.data(), e.gate_s.data(),
+            e.up_w.data(), e.up_s.data(), e.down_w.data(), e.down_s.data(),
+            per_expert_scale.data());
+        std::vector<float> exp_q1_t;
+        if (with_q1) {
+          ref::MoeRefParams rp_q1_t = rp_rot;
+          rp_q1_t.hidden_rot_q1 = rot_q1_t.data();
+          exp_q1_t = ref::EvalMoeOp(
+              rp_q1_t, x_f32, top_idx, top_w, e.gate_w.data(), e.gate_s.data(),
+              e.up_w.data(), e.up_s.data(), e.down_w.data(), e.down_s.data(),
+              per_expert_scale.data());
+        }
+
+        float rot_max_abs = 0.0f;
+        for (float v : exp_rot)
+          rot_max_abs = std::max(rot_max_abs, std::fabs(v));
+        const float rot_tol = std::max(0.02f, 0.02f * rot_max_abs);
+        float max_diff_q2_t = 0.0f;
+        float max_diff_q1_t = 0.0f;
+        for (size_t i = 0; i < exp_rot.size(); ++i) {
+          const float v = ref::Bf16BitsToFloat(got[i]);
+          EXPECT_NEAR(v, exp_rot[i], rot_tol)
+              << placement << " rot rows=" << rows << " q1=" << with_q1
+              << " idx=" << i;
+          max_diff_q2_t = std::max(max_diff_q2_t, std::fabs(v - exp_q2_t[i]));
+          if (with_q1) {
+            max_diff_q1_t = std::max(max_diff_q1_t, std::fabs(v - exp_q1_t[i]));
+          }
+        }
+        EXPECT_GT(max_diff_q2_t, rot_tol);
+        if (with_q1) EXPECT_GT(max_diff_q1_t, rot_tol);
+      }
+    }
+  }
+}
+
+TEST(MoeSbrPluginTest, MixedInt4Int2AndInt8LayersInOneProcess) {
+  SetMoeArenaLoadingEnabled(true);
+  EnsureMoePluginRegistered();
+
+  const SyntheticExperts e4 = MakeExperts(1501, /*per_row_scales=*/true);
+  const std::vector<uint8_t> g4 =
+      ref::ReencodeInt2ToInt4(e4.gate_w2.data(), e4.gate_w2.size(), false);
+  const std::vector<uint8_t> u4 =
+      ref::ReencodeInt2ToInt4(e4.up_w2.data(), e4.up_w2.size(), false);
+  const std::vector<uint8_t> d4 =
+      ref::ReencodeInt2ToInt4(e4.down_w2.data(), e4.down_w2.size(), false);
+  const SyntheticExperts e2 = MakeExperts(1502, /*per_row_scales=*/true);
+  const SyntheticInt8Experts e8 = MakeInt8Experts(1503, /*gate=*/2);
+
+  const std::string p4_path = ::testing::TempDir() + "/moe_sbr_mix_i4.bin";
+  const std::string p2_path = ::testing::TempDir() + "/moe_sbr_mix_i2.bin";
+  const std::string p8_path = ::testing::TempDir() + "/moe_sbr_mix_i8.bin";
+  const MoeExpertSource src4 = WriteExpertFile(
+      p4_path, g4, u4, d4, e4.gate_s, e4.up_s, e4.down_s, kMoeWeightsInt4);
+  const MoeExpertSource src2 =
+      WriteExpertFile(p2_path, e2.gate_w2, e2.up_w2, e2.down_w2, e2.gate_s,
+                      e2.up_s, e2.down_s, kMoeWeightsCenteredInt2);
+  MoeExpertSource src8 =
+      WriteExpertFile(p8_path, e8.gate_w, e8.up_w, e8.down_w, e8.gate_s,
+                      e8.up_s, e8.down_s, kMoeWeightsInt8);
+  constexpr int32_t kD = 32;
+  const int32_t kM = e8.hidden_dim / kD;
+  src8.hidden_rot_d = kD;
+  src8.hidden_rot_q1 = 1;
+
+  std::unique_ptr<nvinfer1::IPluginV3> p4(CreateMoePlugin(
+      e4.experts, e4.top_k, e4.model_dim, e4.hidden_dim, e4.gate, src4));
+  std::unique_ptr<nvinfer1::IPluginV3> p2(CreateMoePlugin(
+      e2.experts, e2.top_k, e2.model_dim, e2.hidden_dim, e2.gate, src2));
+  std::unique_ptr<nvinfer1::IPluginV3> p8(CreateMoePlugin(
+      e8.experts, e8.top_k, e8.model_dim, e8.hidden_dim, e8.gate, src8));
+  ASSERT_NE(p4, nullptr);
+  ASSERT_NE(p2, nullptr);
+  ASSERT_NE(p8, nullptr);
+
+  constexpr int32_t kRows = 2;
+  std::mt19937 rng(1504);
+  std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+  std::vector<uint16_t> x_bf16(static_cast<size_t>(kRows) * e4.model_dim);
+  std::vector<float> x_f32(x_bf16.size());
+  for (size_t i = 0; i < x_bf16.size(); ++i) {
+    x_bf16[i] = ref::FloatToBf16Bits(dist(rng));
+    x_f32[i] = ref::Bf16BitsToFloat(x_bf16[i]);
+  }
+  const std::vector<int32_t> top_idx = {0, 2, 1, 3};
+  const std::vector<float> top_w = {0.6f, 0.4f, 0.7f, 0.3f};
+  const std::vector<float> pes = {1.0f, 0.9f, 1.1f, 0.7f};
+  const std::vector<float> q2 = MakeOrthogonal(kD, 1505);
+  const std::vector<float> q1 = MakeOrthogonal(kM, 1506);
+  ExpectNonSymmetric(q2, kD);
+  ExpectNonSymmetric(q1, kM);
+  const std::vector<float> q2_t = TransposeMatrix(q2, kD);
+  const std::vector<float> q1_t = TransposeMatrix(q1, kM);
+
+  const std::vector<uint16_t> out4 =
+      RunPlainPlugin(p4.get(), kRows, e4.model_dim, e4.top_k, e4.experts,
+                     e4.hidden_dim, x_bf16, top_w, top_idx, pes);
+  const std::vector<uint16_t> out2 =
+      RunPlainPlugin(p2.get(), kRows, e2.model_dim, e2.top_k, e2.experts,
+                     e2.hidden_dim, x_bf16, top_w, top_idx, pes);
+  const std::vector<uint16_t> out8 =
+      RunPlainPlugin(p8.get(), kRows, e8.model_dim, e8.top_k, e8.experts,
+                     e8.hidden_dim, x_bf16, top_w, top_idx, pes, kD, &q2, &q1);
+
+  ref::MoeRefParams rp;
+  rp.rows = kRows;
+  rp.top_k = e4.top_k;
+  rp.experts = e4.experts;
+  rp.model_dim = e4.model_dim;
+  rp.hidden_dim = e4.hidden_dim;
+  rp.gate_mode = e4.gate;
+  rp.weight_encoding = ref::WeightEncoding::kInt4;
+  const std::vector<float> exp4 = ref::EvalMoeOp(
+      rp, x_f32, top_idx, top_w, g4.data(), e4.gate_s.data(), u4.data(),
+      e4.up_s.data(), d4.data(), e4.down_s.data(), pes.data());
+
+  rp.weight_encoding = ref::WeightEncoding::kCenteredInt2;
+  const std::vector<float> exp2 =
+      ref::EvalMoeOp(rp, x_f32, top_idx, top_w, e2.gate_w2.data(),
+                     e2.gate_s.data(), e2.up_w2.data(), e2.up_s.data(),
+                     e2.down_w2.data(), e2.down_s.data(), pes.data());
+
+  rp.gate_mode = e8.gate;
+  rp.weight_encoding = ref::WeightEncoding::kInt8;
+  rp.hidden_rot_d = kD;
+  rp.hidden_rot_q2 = q2.data();
+  rp.hidden_rot_q1 = q1.data();
+  const std::vector<float> exp8 =
+      ref::EvalMoeOp(rp, x_f32, top_idx, top_w, e8.gate_w.data(),
+                     e8.gate_s.data(), e8.up_w.data(), e8.up_s.data(),
+                     e8.down_w.data(), e8.down_s.data(), pes.data());
+
+  auto check_close = [](const std::vector<uint16_t>& got,
+                        const std::vector<float>& exp, float rel) {
+    float max_abs = 0.0f;
+    for (float v : exp) max_abs = std::max(max_abs, std::fabs(v));
+    const float tol = std::max(rel, rel * max_abs);
+    for (size_t i = 0; i < exp.size(); ++i) {
+      EXPECT_NEAR(ref::Bf16BitsToFloat(got[i]), exp[i], tol) << "idx=" << i;
+    }
+  };
+  check_close(out4, exp4, 0.05f);
+  check_close(out2, exp2, 0.05f);
+  check_close(out8, exp8, 0.02f);
+
+  EXPECT_NE(out8, RunPlainPlugin(p8.get(), kRows, e8.model_dim, e8.top_k,
+                                 e8.experts, e8.hidden_dim, x_bf16, top_w,
+                                 top_idx, pes, kD, &q2_t, &q1));
+  EXPECT_NE(out8, RunPlainPlugin(p8.get(), kRows, e8.model_dim, e8.top_k,
+                                 e8.experts, e8.hidden_dim, x_bf16, top_w,
+                                 top_idx, pes, kD, &q2, &q1_t));
+
+  size_t dev_bytes = 0, host_bytes = 0;
+  MoeArenaBytes(&dev_bytes, &host_bytes);
+  EXPECT_GT(dev_bytes + host_bytes, 0u);
+}
+
 TEST(MoeSbrPluginTest, SerializationInvariantsAndCreatorRoundTrip) {
   SetMoeArenaLoadingEnabled(true);
   EnsureMoePluginRegistered();
@@ -792,6 +1129,80 @@ TEST(MoeSbrPluginTest, SerializationInvariantsAndCreatorRoundTrip) {
     EXPECT_NE(restored_out,
               RunLogitsPlugin(restored.get(), 1, e.model_dim, e.experts,
                               e.hidden_dim, x, logits, pes, 32, &q2, &q1_t));
+  }
+
+  // INT8 + q2 + q1 (plain form only): 23 fields, round-trips cleanly.
+  {
+    const SyntheticInt8Experts e8 = MakeInt8Experts(322, /*gate=*/1);
+    const std::string path_i8 = ::testing::TempDir() + "/moe_sbr_ser_i8.bin";
+    MoeExpertSource src_i8_rot =
+        WriteExpertFile(path_i8, e8.gate_w, e8.up_w, e8.down_w, e8.gate_s,
+                        e8.up_s, e8.down_s, kMoeWeightsInt8);
+    src_i8_rot.hidden_rot_d = 32;
+    src_i8_rot.hidden_rot_q1 = 1;
+
+    std::unique_ptr<nvinfer1::IPluginV3> orig(
+        CreateMoePlugin(e8.experts, e8.top_k, e8.model_dim, e8.hidden_dim,
+                        e8.gate, src_i8_rot));
+    ASSERT_NE(orig, nullptr);
+    const auto* fc = fields_of(orig.get());
+    ASSERT_EQ(fc->nbFields, 23);
+
+    auto* creator = static_cast<nvinfer1::IPluginCreatorV3One*>(
+        getPluginRegistry()->getCreator("LiteRtNvidiaMoe", "1", ""));
+    ASSERT_NE(creator, nullptr);
+    std::unique_ptr<nvinfer1::IPluginV3> restored(
+        creator->createPlugin("moe", fc, nvinfer1::TensorRTPhase::kRUNTIME));
+    ASSERT_NE(restored, nullptr);
+    EXPECT_EQ(fields_of(restored.get())->nbFields, 23);
+
+    const std::vector<uint16_t> x(e8.model_dim, ref::FloatToBf16Bits(0.25f));
+    const std::vector<int32_t> top_idx = {0, 2};
+    const std::vector<float> top_w = {0.6f, 0.4f};
+    const std::vector<float> pes = {1.0f, 1.0f, 1.0f, 1.0f};
+    const std::vector<float> q2 = MakeOrthogonal(32, 43);
+    const std::vector<float> q1 = MakeOrthogonal(4, 44);
+    ExpectNonSymmetric(q2, 32);
+    ExpectNonSymmetric(q1, 4);
+    const std::vector<float> q2_t = TransposeMatrix(q2, 32);
+    const std::vector<float> q1_t = TransposeMatrix(q1, 4);
+    const std::vector<uint16_t> orig_out =
+        RunPlainPlugin(orig.get(), 1, e8.model_dim, e8.top_k, e8.experts,
+                       e8.hidden_dim, x, top_w, top_idx, pes, 32, &q2, &q1);
+    const std::vector<uint16_t> restored_out =
+        RunPlainPlugin(restored.get(), 1, e8.model_dim, e8.top_k, e8.experts,
+                       e8.hidden_dim, x, top_w, top_idx, pes, 32, &q2, &q1);
+    EXPECT_EQ(orig_out, restored_out);
+    EXPECT_NE(
+        restored_out,
+        RunPlainPlugin(restored.get(), 1, e8.model_dim, e8.top_k, e8.experts,
+                       e8.hidden_dim, x, top_w, top_idx, pes, 32, &q2_t, &q1));
+    EXPECT_NE(
+        restored_out,
+        RunPlainPlugin(restored.get(), 1, e8.model_dim, e8.top_k, e8.experts,
+                       e8.hidden_dim, x, top_w, top_idx, pes, 32, &q2, &q1_t));
+
+    // INT8 rejects logits_routed, fused router, FP16 scales, and wrong sizes.
+    EXPECT_EQ(CreateMoePlugin(e8.experts, e8.top_k, e8.model_dim, e8.hidden_dim,
+                              e8.gate, src_i8_rot, /*routed=*/false, -1.0f,
+                              1.0f, false, 0, 1.0f, false,
+                              /*logits_routed=*/true),
+              nullptr);
+    MoeExpertSource bad_routed = src_i8_rot;
+    bad_routed.router_scale_type = 0;
+    EXPECT_EQ(CreateMoePlugin(e8.experts, e8.top_k, e8.model_dim, e8.hidden_dim,
+                              e8.gate, bad_routed, /*routed=*/true, 1e-6f),
+              nullptr);
+    MoeExpertSource bad_scale = src_i8_rot;
+    bad_scale.scale_type = 1;
+    EXPECT_EQ(CreateMoePlugin(e8.experts, e8.top_k, e8.model_dim, e8.hidden_dim,
+                              e8.gate, bad_scale),
+              nullptr);
+    MoeExpertSource bad_size = src_i4;
+    bad_size.weight_encoding = kMoeWeightsInt8;
+    EXPECT_EQ(CreateMoePlugin(e.experts, e.top_k, e.model_dim, e.hidden_dim,
+                              e.gate, bad_size),
+              nullptr);
   }
 
   // Invalid configurations are rejected.

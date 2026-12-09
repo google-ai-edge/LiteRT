@@ -89,6 +89,7 @@
 #include "litert/vendors/nvidia/trtllm/hyper_connection.h"
 #include "litert/vendors/nvidia/trtllm/int2_gemv.h"
 #include "litert/vendors/nvidia/trtllm/int4_block_gemv.h"
+#include "litert/vendors/nvidia/trtllm/moe_int8.h"
 #include "litert/vendors/nvidia/trtllm/ple_tail.h"
 #include "litert/vendors/nvidia/trtllm/qkv_norm_rope.h"
 #include "litert/vendors/nvidia/trtllm/qsa_indexer.h"
@@ -2066,14 +2067,13 @@ std::optional<MoeCustomOp> ParseMoeNewForm(
     if (reject_reason != nullptr) *reject_reason = reason;
     return std::nullopt;
   }
-  if (parsed.weight_encoding == kMoeWeightsInt8) {
-    if (reject_reason != nullptr) *reject_reason = "int8_lowering_pending";
-    return std::nullopt;
-  }
   const LiteRtNvidiaMoeShape shape = {parsed.rows,       parsed.top_k,
                                       parsed.experts,    parsed.model_dim,
                                       parsed.hidden_dim, parsed.gate};
-  if (!LiteRtNvidiaMoeSupports(&shape)) {
+  const bool shape_supported = parsed.weight_encoding == kMoeWeightsInt8
+                                   ? LiteRtNvidiaMoeInt8Supports(&shape)
+                                   : LiteRtNvidiaMoeSupports(&shape);
+  if (!shape_supported) {
     if (reject_reason != nullptr) *reject_reason = "kernel_shape";
     return std::nullopt;
   }
