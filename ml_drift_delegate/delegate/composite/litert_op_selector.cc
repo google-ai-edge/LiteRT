@@ -47,6 +47,7 @@
 #include "ml_drift_delegate/delegate/composite/l2_clip_parser.h"
 #include "ml_drift_delegate/delegate/composite/moe_experts_kernel.h"
 #include "ml_drift_delegate/delegate/composite/moe_experts_parser.h"
+#include "ml_drift_delegate/delegate/composite/outer_product_add.h"
 #include "ml_drift_delegate/delegate/composite/qkv_norm_rope_kernel.h"
 #include "ml_drift_delegate/delegate/composite/qkv_norm_rope_parser.h"
 #include "ml_drift_delegate/delegate/composite/qsa_indexer_update_kernel.h"
@@ -273,6 +274,9 @@ absl::Status LiteRtOpSelector::GPUOperationFromNode(
   }
   if (node.operation.type == kL2ClipType) {
     return CreateL2ClipFromNode(inputs, outputs, node, model_builder);
+  }
+  if (node.operation.type == kOuterProductAddType) {
+    return CreateOuterProductAddFromNode(inputs, outputs, node, model_builder);
   }
   if (node.operation.type == kQsaIndexerUpdateType) {
     int param_index = inputs.size() > kQsaIndexerStartPosGpuInput

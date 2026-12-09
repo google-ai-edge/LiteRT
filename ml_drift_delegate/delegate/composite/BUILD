@@ -888,12 +888,43 @@ cc_library(
         ":fuse_sdpa_transposed_reshape",
         ":fuse_short_conv_step",
         ":fuse_split_sdpa_cache_update",
+        ":outer_product_add",
         "//ml_drift_delegate/delegate:delegate_options",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@ml_drift//ml_drift/common:gpu_info",
         "@ml_drift//ml_drift/common:ir_model",
         "@ml_drift//ml_drift/common:model",
+    ],
+)
+
+cc_library(
+    name = "outer_product_add",
+    srcs = ["outer_product_add.cc"],
+    hdrs = ["outer_product_add.h"],
+    deps = [
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:gpu_model_builder",
+        "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common:operations",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common/task:gpu_operation",
+        "@ml_drift//ml_drift/common/task:tensor_desc",
+    ],
+)
+
+cc_test(
+    name = "outer_product_add_test",
+    srcs = ["outer_product_add_test.cc"],
+    deps = [
+        ":outer_product_add",
+        "@com_google_googletest//:gtest_main",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common:operations",
+        "@ml_drift//ml_drift/common:shape",
     ],
 )
 
@@ -1854,6 +1885,7 @@ cc_library(
         ":l2_clip_parser",
         ":moe_experts_kernel",
         ":moe_experts_parser",
+        ":outer_product_add",
         ":qkv_norm_rope_kernel",
         ":qkv_norm_rope_parser",
         ":qsa_indexer_update_kernel",

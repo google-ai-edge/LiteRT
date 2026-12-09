@@ -23,6 +23,7 @@
 #include "ml_drift_delegate/delegate/composite/fuse_sdpa_transposed_reshape.h"
 #include "ml_drift_delegate/delegate/composite/fuse_short_conv_step.h"
 #include "ml_drift_delegate/delegate/composite/fuse_split_sdpa_cache_update.h"
+#include "ml_drift_delegate/delegate/composite/outer_product_add.h"
 #include "ml_drift_delegate/delegate/delegate_options.h"
 
 namespace litert::ml_drift {
@@ -56,6 +57,7 @@ absl::Status ApplyCustomTransformations(
     ABSL_RETURN_IF_ERROR(
         FuseSplitSdpaCacheUpdate(graph, context.is_buffer_storage_tensor));
   }
+  ABSL_RETURN_IF_ERROR(FuseOuterProductAdd(graph));
   return absl::OkStatus();
 }
 
