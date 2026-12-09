@@ -579,6 +579,77 @@ cc_library(
 cc_library(
     name = "rotated_linear_op",
     hdrs = ["rotated_linear_op.h"],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/cc:litert_element_type",
+        "//litert/compiler/cc:litert_model",
+        "//litert/compiler/cc:litert_op_options",
+        "@flatbuffers",
+    ],
+)
+
+# The decompositions of that composite that the plugin lowers.
+cc_library(
+    name = "rotated_linear_decomposition",
+    hdrs = ["rotated_linear_decomposition.h"],
+    deps = [
+        ":decomposition_source",
+        ":rotated_linear_op",
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context_header",
+        "//litert/cc:litert_element_type",
+        "//litert/cc/internal:litert_tfl_types",
+        "//litert/compiler/cc:litert_model",
+    ],
+)
+
+# Small models with one such composite and its decomposition, loaded as LiteRT
+# loads a model file.
+cc_library(
+    name = "rotated_linear_test_model",
+    testonly = True,
+    hdrs = ["rotated_linear_test_model.h"],
+    deps = [
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//litert/core/model:model_load",
+        "//litert/vendors/nvidia/tools:tflite_builder",
+        "//tflite/schema:schema_fbs",
+        "@flatbuffers",
+    ],
+)
+
+cc_test(
+    name = "rotated_linear_op_test",
+    srcs = ["rotated_linear_op_test.cc"],
+    deps = [
+        ":rotated_linear_op",
+        ":rotated_linear_test_model",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+    ],
+)
+
+cc_test(
+    name = "rotated_linear_decomposition_test",
+    srcs = ["rotated_linear_decomposition_test.cc"],
+    deps = [
+        ":decomposition_source",
+        ":rotated_linear_decomposition",
+        ":rotated_linear_op",
+        ":rotated_linear_test_model",
+        "//litert/c:litert_op_code",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+    ],
 )
 
 cc_library(
@@ -612,6 +683,7 @@ cc_library(
         ":qsa_position_preamble",
         ":quant_attention_plugin",
         ":quant_linear_plugin",
+        ":rotated_linear_decomposition",
         ":rotated_linear_op",
         ":slot_plugins",
         ":subbyte_gemv_plugin",

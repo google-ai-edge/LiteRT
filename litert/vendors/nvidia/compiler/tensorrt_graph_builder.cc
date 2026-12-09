@@ -68,6 +68,7 @@
 #include "litert/vendors/nvidia/compiler/qsa_position_preamble.h"
 #include "litert/vendors/nvidia/compiler/quant_attention_plugin.h"
 #include "litert/vendors/nvidia/compiler/quant_linear_plugin.h"
+#include "litert/vendors/nvidia/compiler/rotated_linear_decomposition.h"
 #include "litert/vendors/nvidia/compiler/rotated_linear_op.h"
 #include "litert/vendors/nvidia/compiler/slot_network.h"
 #include "litert/vendors/nvidia/compiler/subbyte_gemv_plugin.h"
@@ -3268,8 +3269,10 @@ std::optional<QuantFactorizedMlpComposite> ParseQuantFactorizedMlpComposite(
 }
 
 // Why the builder does not take an odml.rotated_linear composite, as a stable
-// token for the compile log (tracked_ops_log.h), or null if it takes it.
-const char* RotatedLinearRejectReason(const Op& /*op*/) {
+// token for the compile log (tracked_ops_log.h), or null if it takes it: what
+// its operands and attributes say (rotated_linear_op.h), then what its
+// decomposition says (rotated_linear_decomposition.h).
+const char* RotatedLinearRejectReason(const Op& op) {
   const RotatedLinearSwitches& switches = RotatedLinearEnvSwitches();
   static const bool warned = [&switches] {
     if (switches.dynamic_int8_unknown) {
@@ -3284,6 +3287,17 @@ const char* RotatedLinearRejectReason(const Op& /*op*/) {
   if (!switches.enabled) {
     return "switch_off";
   }
+  RotatedLinearOp parsed;
+  if (const char* reason = ParseRotatedLinear(
+          op, switches, &parsed, MaxTensorRtFullyConnectedWeightBytes());
+      reason != nullptr) {
+    return reason;
+  }
+  if (const char* reason = RotatedLinearDecompositionReason(op, parsed);
+      reason != nullptr) {
+    return reason;
+  }
+  // The composite is one the plugin will lower; its lowering is not written.
   return "lowering_pending";
 }
 
