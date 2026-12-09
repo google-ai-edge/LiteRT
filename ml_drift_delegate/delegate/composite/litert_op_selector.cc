@@ -43,6 +43,7 @@
 #include "ml_drift_delegate/delegate/composite/gated_delta_update_parser.h"
 #include "ml_drift_delegate/delegate/composite/glu_kernel.h"
 #include "ml_drift_delegate/delegate/composite/glu_parser.h"
+#include "ml_drift_delegate/delegate/composite/hc_kernel.h"
 #include "ml_drift_delegate/delegate/composite/l2_clip_kernel.h"
 #include "ml_drift_delegate/delegate/composite/l2_clip_parser.h"
 #include "ml_drift_delegate/delegate/composite/moe_experts_kernel.h"
@@ -264,6 +265,9 @@ absl::Status LiteRtOpSelector::GPUOperationFromNode(
   }
   if (node.operation.type == kSwigluType) {
     return CreateGluFromNode(inputs, outputs, node, model_builder);
+  }
+  if (IsHcOpName(node.operation.type)) {
+    return CreateHcFromNode(inputs, outputs, node, model_builder);
   }
   if (node.operation.type == kQkvNormRopeType) {
     return CreateQkvNormRopeFromNode(inputs, outputs, node, model_builder);

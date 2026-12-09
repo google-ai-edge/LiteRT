@@ -335,6 +335,7 @@ cc_library(
         "//ml_drift_delegate/delegate/composite:fused_sdpa_cache_update_kernel",
         "//ml_drift_delegate/delegate/composite:gated_delta_update_kernel",
         "//ml_drift_delegate/delegate/composite:glu_kernel",
+        "//ml_drift_delegate/delegate/composite:hc_kernel",
         "//ml_drift_delegate/delegate/composite:l2_clip_kernel",
         "//ml_drift_delegate/delegate/composite:moe_experts_kernel",
         "//ml_drift_delegate/delegate/composite:qkv_norm_rope_kernel",

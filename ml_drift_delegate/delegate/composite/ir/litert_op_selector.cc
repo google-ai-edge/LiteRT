@@ -41,6 +41,7 @@
 #include "ml_drift_delegate/delegate/composite/fused_sdpa_cache_update_kernel.h"
 #include "ml_drift_delegate/delegate/composite/gated_delta_update_kernel.h"
 #include "ml_drift_delegate/delegate/composite/glu_kernel.h"
+#include "ml_drift_delegate/delegate/composite/hc_kernel.h"
 #include "ml_drift_delegate/delegate/composite/l2_clip_kernel.h"
 #include "ml_drift_delegate/delegate/composite/moe_experts_kernel.h"
 #include "ml_drift_delegate/delegate/composite/qkv_norm_rope_kernel.h"
@@ -215,6 +216,8 @@ absl::Status LiteRtOpSelector::GPUOperationFromNode(
                                         model_builder);
   } else if (op.name == "swiglu") {
     return CreateGluFromIrOp(inputs, outputs, op, model_builder);
+  } else if (IsHcOpName(op.name)) {
+    return CreateHcFromIrOp(inputs, outputs, op, model_builder);
   } else if (op.name == "qkv_norm_rope") {
     return CreateQkvNormRopeFromIrOp(inputs, outputs, op, model_builder);
   } else if (op.name == "short_conv_step") {
