@@ -46,6 +46,8 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "bstorm_compiler_graph.h"
@@ -74,6 +76,9 @@ struct bstorm_compiler_plugin_config {
   std::string graph_process;
   std::string graph_tool;
   bool bstm_compress;
+  // A compiled model has at most BSTORM_P_OPERATION_MAX_BLOBS (32) inputs and
+  // 32 outputs; partitions are split to stay within this.
+  unsigned max_partition_io;
 };
 
 class bstorm_compiler_plugin {
@@ -82,6 +87,7 @@ class bstorm_compiler_plugin {
     config_.precompile = false;
     config_.embed_precompiled = true;
     config_.bstm_compress = true;
+    config_.max_partition_io = 32;
   }
 
   ~bstorm_compiler_plugin() {
@@ -215,12 +221,19 @@ class bstorm_compiler_plugin {
         config_.graph_tool = value;
       } else if (key == "bstm-compress") {
         config_.bstm_compress = bstorm_boolean_from_arg(value.c_str());
+      } else if (key == "max-partition-io") {
+        try {
+          config_.max_partition_io = (unsigned)std::stoul(value);
+        } catch (const std::exception&) {
+          B_STORM_ERROR(rc, InvalidParameter, err_invalid_max_partition_io);
+        }
       } else {
         B_STORM_ERROR(rc, NotSupported, err_invalid_option);
       }
     }
     return rc;
   err_parse_skip_nodes:
+  err_invalid_max_partition_io:
   err_invalid_option:
     return rc;
   }
@@ -453,7 +466,8 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
   bstorm_LiteRt_compiler_graph graph;
   std::vector<bool> supported_nodes;
   const litert::Subgraph sg(subgraph);
-  unsigned op_index = 0;
+  const std::vector<litert::Op> ops = sg.Ops();
+  size_t num_ops = 0;
 
   const bstorm_compiler_plugin_config& config = compiler_plugin->get_config();
 
@@ -466,16 +480,120 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
   for (const unsigned skip_idx : config.skip_nodes) {
     if (skip_idx < supported_nodes.size()) {
       supported_nodes[skip_idx] = false;
-      B_STORM_DEBUG("Skipping node %u", op_index);
+      B_STORM_DEBUG("Skipping node %u", skip_idx);
     }
   }
 
-  for (const auto& op : sg.Ops()) {
-    if (op_index < supported_nodes.size() && supported_nodes[op_index] &&
-        OnlyStaticShapes(op)) {
-      LITERT_RETURN_IF_ERROR(LiteRtPushOp(selected_ops, op.Get(), 0));
+  num_ops = std::min(ops.size(), supported_nodes.size());
+  for (size_t idx = 0; idx < num_ops; ++idx) {
+    if (supported_nodes[idx] && !OnlyStaticShapes(ops[idx])) {
+      supported_nodes[idx] = false;
     }
-    op_index++;
+  }
+
+  // Split the selected ops (in subgraph order, which is topological) into
+  // consecutive partitions with at most max_partition_io non-constant inputs
+  // and outputs each.
+  {
+    const size_t limit = std::max<size_t>(1, config.max_partition_io);
+    auto is_const = [](LiteRtTensor t) {
+      LiteRtWeights w;
+      const void* addr = nullptr;
+      size_t size = 0;
+      return LiteRtGetTensorWeights(t, &w) == kLiteRtStatusOk &&
+             LiteRtGetWeightsBytes(w, &addr, &size) == kLiteRtStatusOk &&
+             addr != nullptr;
+    };
+
+    std::unordered_set<LiteRtTensor> const_tensors;
+    std::unordered_set<LiteRtTensor> sg_outputs;
+    std::unordered_map<LiteRtTensor, size_t> rem_consumers;
+
+    for (const auto& t : sg.Outputs()) {
+      sg_outputs.insert(t.Get());
+    }
+    for (size_t idx = 0; idx < num_ops; ++idx) {
+      for (const auto& t : ops[idx].Inputs()) {
+        LiteRtTensor tt = t.Get();
+        if (rem_consumers.count(tt) == 0 && is_const(tt)) {
+          const_tensors.insert(tt);
+        }
+        rem_consumers[tt]++;
+      }
+    }
+
+    std::unordered_set<LiteRtTensor> produced, ins, outs;
+    unsigned part = 0;
+    size_t selected_count = 0;
+
+    for (size_t idx = 0; idx < num_ops; ++idx) {
+      if (!supported_nodes[idx]) {
+        for (const auto& t : ops[idx].Inputs()) {
+          rem_consumers[t.Get()]--;
+        }
+        continue;
+      }
+
+      std::unordered_set<LiteRtTensor> op_new_ins;
+      std::unordered_map<LiteRtTensor, size_t> op_uses;
+      size_t dead_outs = 0;
+      size_t new_outs = 0;
+
+      for (const auto& t : ops[idx].Inputs()) {
+        LiteRtTensor tt = t.Get();
+        op_uses[tt]++;
+        if (const_tensors.count(tt) == 0 && produced.count(tt) == 0 &&
+            ins.count(tt) == 0) {
+          op_new_ins.insert(tt);
+        }
+      }
+      for (const auto& kv : op_uses) {
+        LiteRtTensor tt = kv.first;
+        if (produced.count(tt) > 0 && sg_outputs.count(tt) == 0 &&
+            rem_consumers[tt] == kv.second) {
+          dead_outs++;
+        }
+      }
+      for (const auto& t : ops[idx].Outputs()) {
+        LiteRtTensor tt = t.Get();
+        if (sg_outputs.count(tt) > 0 || rem_consumers[tt] > 0) {
+          new_outs++;
+        }
+      }
+
+      if (!produced.empty() &&
+          (ins.size() + op_new_ins.size() > limit ||
+           outs.size() - dead_outs + new_outs > limit)) {
+        part++;
+        produced.clear();
+        ins.clear();
+        outs.clear();
+      }
+
+      for (const auto& t : ops[idx].Inputs()) {
+        LiteRtTensor tt = t.Get();
+        if (const_tensors.count(tt) == 0 && produced.count(tt) == 0) {
+          ins.insert(tt);
+        }
+        if (--rem_consumers[tt] == 0 && produced.count(tt) > 0 &&
+            sg_outputs.count(tt) == 0) {
+          outs.erase(tt);
+        }
+      }
+      for (const auto& t : ops[idx].Outputs()) {
+        LiteRtTensor tt = t.Get();
+        produced.insert(tt);
+        if (sg_outputs.count(tt) > 0 || rem_consumers[tt] > 0) {
+          outs.insert(tt);
+        }
+      }
+
+      LITERT_RETURN_IF_ERROR(LiteRtPushOp(selected_ops, ops[idx].Get(), part));
+      selected_count++;
+    }
+
+    B_STORM_DEBUG("Split into %u partition(s) (io limit %zu)",
+                  selected_count > 0 ? part + 1 : 0, limit);
   }
   return kLiteRtStatusOk;
 

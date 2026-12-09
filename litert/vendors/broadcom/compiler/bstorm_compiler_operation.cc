@@ -512,6 +512,17 @@ err_convert:
   return rc;
 }
 
+static bstorm_result bstorm_LiteRt_convert_OneHot(
+    struct bstorm_OneHotConfig& config, LiteRtOp op) {
+  bstorm_result rc = BSTORM_RESULT_INITIALIZER();
+  B_STORM_CHECKED_LITERT_CALL(rc, LiteRtGetOneHotAxisOption,
+                              (op, &config.axis), err_convert);
+  return rc;
+
+err_convert:
+  return rc;
+}
+
 static bstorm_result bstorm_LiteRt_convert_Pack(
     struct bstorm_PackConfig& config, LiteRtOp op) {
   bstorm_result rc = BSTORM_RESULT_INITIALIZER();
@@ -858,6 +869,7 @@ bstorm_result bstorm_LiteRt_compiler_graph::operation_convert(
     B_UTIL(Mul, Mul, CONVERT);
     B_UTIL(Neg, Neg, NO_ARGS);
     B_UTIL(NotEqual, NotEqual, NO_ARGS);
+    B_UTIL(OneHot, OneHot, CONVERT);
     B_UTIL(Pack, Pack, CONVERT);
     B_UTIL(Pad, Pad, NO_ARGS);
     B_UTIL(Padv2, Pad, NO_ARGS);
@@ -883,6 +895,7 @@ bstorm_result bstorm_LiteRt_compiler_graph::operation_convert(
     B_UTIL(Rsqrt, Rsqrt, NO_ARGS);
     B_UTIL(Select, Select, NO_ARGS);
     B_UTIL(SelectV2, SelectV2, NO_ARGS);
+    B_UTIL(Sign, Sign, NO_ARGS);
     B_UTIL(Sin, Sin, NO_ARGS);
     B_UTIL(Slice, Slice, NO_ARGS);
     B_UTIL(Softmax, SoftMax, CONVERT);
@@ -945,6 +958,70 @@ err_litert:
   return false;
 }
 
+static bool bstorm_LiteRt_is_low_bit(LiteRtElementType element_type) {
+  return element_type == kLiteRtElementTypeInt2 ||
+         element_type == kLiteRtElementTypeInt4;
+}
+
+static inline uint8_t bstorm_sign_extend_4bit(uint8_t v) {
+  v &= 0x0Fu;
+  return static_cast<uint8_t>((v ^ 0x08u) - 0x08u);
+}
+
+static inline uint8_t bstorm_sign_extend_2bit(uint8_t v) {
+  v &= 0x03u;
+  return static_cast<uint8_t>((v ^ 0x02u) - 0x02u);
+}
+
+// Expands packed signed low-bit constants (LSB-first per byte) to INT8.
+static bstorm_result bstorm_LiteRt_expand_low_bit_weights(
+    LiteRtElementType element_type, const void* packed_data,
+    size_t packed_size, size_t element_count, std::vector<uint8_t>& expanded) {
+  bstorm_result rc = BSTORM_RESULT_INITIALIZER();
+  const auto* src = static_cast<const uint8_t*>(packed_data);
+
+  if (element_type == kLiteRtElementTypeInt4) {
+    const size_t expected_size = (element_count + 1) / 2;
+    B_STORM_CONDITION_VERBOSE(rc, packed_size == expected_size, err_size,
+                              "%zu != %zu", packed_size, expected_size);
+    expanded.resize(element_count);
+    uint8_t* dst = expanded.data();
+
+    const size_t full_bytes = element_count / 2;
+    for (size_t b = 0; b < full_bytes; ++b) {
+      const uint8_t byte = src[b];
+      dst[2 * b + 0] = bstorm_sign_extend_4bit(byte);
+      dst[2 * b + 1] = bstorm_sign_extend_4bit(byte >> 4);
+    }
+    if (element_count & 1) {
+      dst[element_count - 1] = bstorm_sign_extend_4bit(src[full_bytes]);
+    }
+  } else {  // kLiteRtElementTypeInt2
+    const size_t expected_size = (element_count + 3) / 4;
+    B_STORM_CONDITION_VERBOSE(rc, packed_size == expected_size, err_size,
+                              "%zu != %zu", packed_size, expected_size);
+    expanded.resize(element_count);
+    uint8_t* dst = expanded.data();
+
+    const size_t full_bytes = element_count / 4;
+    for (size_t b = 0; b < full_bytes; ++b) {
+      const uint8_t byte = src[b];
+      dst[4 * b + 0] = bstorm_sign_extend_2bit(byte);
+      dst[4 * b + 1] = bstorm_sign_extend_2bit(byte >> 2);
+      dst[4 * b + 2] = bstorm_sign_extend_2bit(byte >> 4);
+      dst[4 * b + 3] = bstorm_sign_extend_2bit(byte >> 6);
+    }
+    for (size_t r = 0; r < (element_count & 3); ++r) {
+      dst[4 * full_bytes + r] =
+          bstorm_sign_extend_2bit(src[full_bytes] >> (2 * r));
+    }
+  }
+  return rc;
+
+err_size:
+  return rc;
+}
+
 template <typename TensorContainer>
 bstorm_result bstorm_LiteRt_compiler_graph::read_shapes(
     const TensorContainer& tensors, struct bstorm_Blobs& blobs,
@@ -952,8 +1029,16 @@ bstorm_result bstorm_LiteRt_compiler_graph::read_shapes(
   bstorm_result rc = BSTORM_RESULT_INITIALIZER();
 
   for (unsigned i = 0, bstorm_index = 0; i < (unsigned)tensors.size(); i++) {
-    uint32_t tensor_index;
     LiteRtTensor tensor = tensors[i].Get();
+    LiteRtRankedTensorType tensor_type;
+    B_STORM_CHECKED_LITERT_CALL(rc, LiteRtGetRankedTensorType,
+                                (tensor, &tensor_type), err_convert);
+    if (bstorm_LiteRt_is_low_bit(tensor_type.element_type) &&
+        !bstorm_LiteRt_is_constant(tensor)) {
+      B_STORM_ERROR_VERBOSE(rc, NotSupported, err_convert,
+                            "Low-bit tensor type %d must be constant",
+                            static_cast<int>(tensor_type.element_type));
+    }
     B_STORM_CHECKED_CALL(rc, bstorm_Blobs_UseInlineBlob, (&blobs, bstorm_index),
                          err_convert);
     B_STORM_ASSERT(blobs.entry[bstorm_index]);
@@ -962,9 +1047,7 @@ bstorm_result bstorm_LiteRt_compiler_graph::read_shapes(
     B_STORM_CHECKED_CALL(rc, bstorm_LiteRt_BlobShapeFromTensor,
                          (&blob.shape, tensor), err_convert);
     blob.shape.state = bstorm_BlobShapeDimension_Known;
-    B_STORM_CHECKED_LITERT_CALL(rc, LiteRtGetTensorIndex,
-                                (tensor, &tensor_index), err_convert);
-    indices.push_back(tensor_index);
+    indices.push_back(blob_id(tensor));
     bstorm_index++;
   }
   return rc;
@@ -994,6 +1077,21 @@ bstorm_result bstorm_LiteRt_compiler_graph::link_blobs(
                                   err_convert);
       B_STORM_CHECKED_LITERT_CALL(rc, LiteRtGetRankedTensorType,
                                   (tensor, &tensor_type), err_convert);
+      if (bstorm_LiteRt_is_low_bit(tensor_type.element_type)) {
+        auto it = expanded_weights_.find(tensor);
+        if (it == expanded_weights_.end()) {
+          std::vector<uint8_t> expanded;
+          B_STORM_CHECKED_CALL(
+              rc, bstorm_LiteRt_expand_low_bit_weights,
+              (tensor_type.element_type, weights_data, weights_size,
+               bstorm_BlobShape_Scalar(&blob.shape), expanded),
+              err_convert);
+          it = expanded_weights_.emplace(tensor, std::move(expanded)).first;
+        }
+        weights_data = it->second.data();
+        weights_size = it->second.size();
+        tensor_type.element_type = kLiteRtElementTypeInt8;
+      }
       B_STORM_CHECKED_CALL(
           rc, bstorm_LiteRt_LinkPayload,
           (tensor_type, const_cast<void*>(weights_data), weights_size, blob),
