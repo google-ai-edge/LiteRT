@@ -123,8 +123,8 @@ Expected<nvinfer1::ITensor*> RotatedLinearWithScalar(
     bool scalar_first = false) {
   LITERT_ASSIGN_OR_RETURN(
       auto* scalar, RotatedLinearScalar(value, a->getDimensions().nbDims));
-  return scalar_first ? RotatedLinearBinary(scalar, a, operation)
-                      : RotatedLinearBinary(a, scalar, operation);
+  return RotatedLinearBinary(scalar_first ? scalar : a,
+                             scalar_first ? a : scalar, operation);
 }
 
 // clip(round(`a`), -128, 127): the rounding is to the nearest integer, a

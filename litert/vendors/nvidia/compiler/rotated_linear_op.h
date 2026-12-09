@@ -520,6 +520,10 @@ inline const char* ParseRotatedLinear(
       return "x_dynamic_shape";
     }
     if (i + 1 < rank) {
+      if (static_cast<int64_t>(x_dims[i]) >
+          std::numeric_limits<int32_t>::max() / parsed->rows) {
+        return "x_rows_overflow";
+      }
       parsed->rows *= x_dims[i];
     }
   }

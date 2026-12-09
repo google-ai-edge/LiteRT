@@ -14,9 +14,11 @@
 
 #include "litert/vendors/nvidia/compiler/rotated_linear_reference.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>

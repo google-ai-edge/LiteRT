@@ -47,6 +47,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace litert::nvidia::rotated_linear_reference {
@@ -71,7 +72,8 @@ inline float HalfToFloat(uint16_t half) {
     return sign * std::ldexp(static_cast<float>(mantissa), -24);
   }
   if (exponent == 31) {
-    return mantissa == 0 ? sign * INFINITY : NAN;
+    return mantissa == 0 ? sign * std::numeric_limits<float>::infinity()
+                         : std::numeric_limits<float>::quiet_NaN();
   }
   return sign * std::ldexp(1.0f + static_cast<float>(mantissa) / 1024.0f,
                            exponent - 15);

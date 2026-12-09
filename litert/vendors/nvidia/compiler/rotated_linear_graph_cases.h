@@ -429,6 +429,11 @@ inline std::vector<Case> OperandCases() {
     spec.rot = Float32();
     cases.push_back(MakeCase("float rotation", spec, 208));
   }
+  {
+    Spec spec = Base(2, 8);
+    spec.x_type = tflite::TensorType_FLOAT16;
+    cases.push_back(MakeCase("float16 x", spec, 209));
+  }
   return cases;
 }
 

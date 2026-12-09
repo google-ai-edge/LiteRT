@@ -82,8 +82,37 @@ reference::Form ProcessForm() {
 
 bool Declined() { return !RotatedLinearEnvSwitches().enabled; }
 
+// The IEEE 754 FLOAT16 bits nearest to `value` (ties to even).
+uint16_t FloatToHalf(float value) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &value, sizeof(bits));
+  const uint16_t sign = static_cast<uint16_t>((bits >> 16) & 0x8000u);
+  const int exponent = static_cast<int>((bits >> 23) & 0xffu) - 127 + 15;
+  const uint32_t mantissa = bits & 0x7fffffu;
+  if (exponent >= 31) {
+    if (((bits >> 23) & 0xffu) == 0xffu && mantissa != 0) {
+      return static_cast<uint16_t>(sign | 0x7e00u);
+    }
+    return static_cast<uint16_t>(sign | 0x7c00u);
+  }
+  if (exponent <= 0) {
+    if (exponent < -10) return sign;
+    const uint32_t full = mantissa | 0x800000u;
+    const int shift = 14 - exponent;
+    uint32_t sub = full >> shift;
+    const uint32_t half = 1u << (shift - 1);
+    const uint32_t rest = full & ((1u << shift) - 1u);
+    if (rest > half || (rest == half && (sub & 1u) != 0)) ++sub;
+    return static_cast<uint16_t>(sign | sub);
+  }
+  uint32_t half = (static_cast<uint32_t>(exponent) << 10) | (mantissa >> 13);
+  const uint32_t rest = mantissa & 0x1fffu;
+  if (rest > 0x1000u || (rest == 0x1000u && (half & 1u) != 0)) ++half;
+  return static_cast<uint16_t>(sign | half);
+}
+
 // The bytes of `values` in the engine's float type `type`, empty for a type
-// that is neither FLOAT32 nor BF16.
+// that is not FLOAT32, BF16, or FLOAT16.
 std::vector<uint8_t> ToEngineBytes(const std::vector<float>& values,
                                    nvinfer1::DataType type) {
   std::vector<uint8_t> bytes;
@@ -98,6 +127,12 @@ std::vector<uint8_t> ToEngineBytes(const std::vector<float>& values,
       std::memcpy(&bits, &rounded, sizeof(bits));
       const uint16_t high = static_cast<uint16_t>(bits >> 16);
       std::memcpy(bytes.data() + 2 * i, &high, sizeof(high));
+    }
+  } else if (type == nvinfer1::DataType::kHALF) {
+    bytes.resize(values.size() * 2);
+    for (size_t i = 0; i < values.size(); ++i) {
+      const uint16_t half = FloatToHalf(values[i]);
+      std::memcpy(bytes.data() + 2 * i, &half, sizeof(half));
     }
   }
   return bytes;
@@ -116,6 +151,13 @@ std::vector<float> FromEngineBytes(const std::vector<uint8_t>& bytes,
       std::memcpy(&high, bytes.data() + 2 * i, sizeof(high));
       const uint32_t bits = static_cast<uint32_t>(high) << 16;
       std::memcpy(&values[i], &bits, sizeof(float));
+    }
+  } else if (type == nvinfer1::DataType::kHALF) {
+    values.resize(bytes.size() / 2);
+    for (size_t i = 0; i < values.size(); ++i) {
+      uint16_t half = 0;
+      std::memcpy(&half, bytes.data() + 2 * i, sizeof(half));
+      values[i] = reference::HalfToFloat(half);
     }
   }
   return values;
@@ -163,8 +205,8 @@ std::vector<std::vector<float>> RunEngine(const Model& model,
   const std::vector<uint8_t> input_bytes =
       ToEngineBytes(x, engine->getTensorDataType(input.c_str()));
   if (input_bytes.empty() || count_of(input) != x.size()) {
-    ADD_FAILURE() << "the engine's input is not FLOAT32 or BF16 of the size "
-                     "of x";
+    ADD_FAILURE() << "the engine's input is not FLOAT32, BF16, or FLOAT16 of "
+                     "the size of x";
     return {};
   }
   // The device buffers: the input, then each result.
@@ -182,8 +224,10 @@ std::vector<std::vector<float>> RunEngine(const Model& model,
   for (const std::string& output : built->output_names) {
     const nvinfer1::DataType type = engine->getTensorDataType(output.c_str());
     if (type != nvinfer1::DataType::kFLOAT &&
-        type != nvinfer1::DataType::kBF16) {
-      ADD_FAILURE() << "a result of the engine is not FLOAT32 or BF16";
+        type != nvinfer1::DataType::kBF16 &&
+        type != nvinfer1::DataType::kHALF) {
+      ADD_FAILURE() << "a result of the engine is not FLOAT32, BF16, or "
+                       "FLOAT16";
       ok = false;
       break;
     }

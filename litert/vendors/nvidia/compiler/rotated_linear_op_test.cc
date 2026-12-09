@@ -544,6 +544,18 @@ TEST(ParseRotatedLinearTest, DeclinesBadActivations) {
          };
        },
        "x_dynamic_shape"},
+      {"x with more rows than int32 holds",
+       [](Spec& s) {
+         s.x_shape = {65536, 65536, 64};
+         s.body.present = false;
+       },
+       "x_rows_overflow"},
+      {"x whose rows would overflow int64",
+       [](Spec& s) {
+         s.x_shape = {10000000, 10000000, 10000000, 64};
+         s.body.present = false;
+       },
+       "x_rows_overflow"},
       {"y of another last dimension", [](Spec& s) { s.y_shape = {1, 3, 8}; },
        "output_shape"},
       {"y of other rows", [](Spec& s) { s.y_shape = {1, 4, 16}; },

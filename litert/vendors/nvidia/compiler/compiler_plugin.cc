@@ -2872,6 +2872,10 @@ LiteRtStatus LiteRtCompilerPluginPartitionV2(
   if (!compiler_plugin || !model || !selected_ops) {
     return kLiteRtStatusErrorInvalidArgument;
   }
+  if (!LITERT_ABI_HAS_API(compiler_plugin->ctx, /*req_major=*/1,
+                          get_model_subgraph)) {
+    return kLiteRtStatusErrorUnsupported;
+  }
   LiteRtSubgraph subgraph = nullptr;
   LITERT_RETURN_IF_ERROR(compiler_plugin->ctx->get_model_subgraph(
       model, subgraph_index, &subgraph));
@@ -2883,8 +2887,8 @@ LiteRtStatus LiteRtCompilerPluginPartitionV2(
 static const LiteRtCompilerPluginInterface_V1 NvidiaCompilerPluginInterface = {
     .abi_header = {
         .struct_size = sizeof(LiteRtCompilerPluginInterface_V1),
-        .major_version = 1,
-        .minor_version = 0,
+        .major_version = LITERT_COMPILER_PLUGIN_ABI_VERSION_MAJOR,
+        .minor_version = LITERT_COMPILER_PLUGIN_ABI_VERSION_MINOR,
         .reserved = 0,
     },
     .get_compiler_plugin_version = LiteRtGetCompilerPluginVersion,
