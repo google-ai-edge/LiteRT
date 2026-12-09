@@ -24,6 +24,14 @@
 // TensorRT's layers (LITERT_NVIDIA_TENSORRT_PREDEQUANTIZE_FC_WEIGHTS=0), and
 // the composite declined (LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR=0).
 
+#include <fcntl.h>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -32,9 +40,11 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
+#include "absl/debugging/leak_check.h"  // from @com_google_absl
 #include "cuda_runtime_api.h"
 #include "litert/c/internal/litert_compiler_context.h"
 #include "litert/compiler/cc/litert_model.h"
@@ -46,8 +56,10 @@
 #include "litert/vendors/nvidia/compiler/rotated_linear_reference.h"
 #include "litert/vendors/nvidia/compiler/rotated_linear_test_model.h"
 #include "litert/vendors/nvidia/compiler/tensorrt_graph_builder.h"
+#include "litert/vendors/nvidia/compiler/weight_store_builder.h"
 #include "litert/vendors/nvidia/tensorrt_logger.h"
 #include "NvInfer.h"
+#include "litert/vendors/nvidia/windows_compat.h"
 #include "tflite/schema/schema_generated.h"
 
 namespace litert::nvidia {
@@ -604,15 +616,15 @@ TEST(RotatedLinearGraphTest, ProloguePluginReplacesRotationAndQuantizerLayers) {
               prologue_on ? 1u : 0u)
         << layers;
     if (prologue_on) {
-      EXPECT_EQ(layers.find("rotated_linear_rot_d"), std::string::npos)
-          << layers;
-      EXPECT_EQ(layers.find("rotated_linear_rot_m"), std::string::npos)
-          << layers;
-      EXPECT_EQ(layers.find("rotated_linear_prologue_scale"), std::string::npos)
-          << layers;
-      EXPECT_EQ(layers.find("rotated_linear_prologue_sum"), std::string::npos)
-          << layers;
+      // IEngineInspector under default kLAYER_NAMES_ONLY reports layer names
+      // (not tensor names); verify the prologue replaced all TRT/Myelin
+      // rotation matmul, reduction, and rounding layers.
+      EXPECT_EQ(layers.find("Reduce"), std::string::npos) << layers;
+      EXPECT_EQ(layers.find("Minr"), std::string::npos) << layers;
+      EXPECT_EQ(layers.find("Maxr"), std::string::npos) << layers;
+      EXPECT_EQ(layers.find("Roun"), std::string::npos) << layers;
       if (expect_cuda_product) {
+        EXPECT_EQ(CountSubstring(layers, "cuda_subbyte_gemv"), 3u) << layers;
         EXPECT_EQ(layers.find("MatrixMultiply"), std::string::npos) << layers;
         EXPECT_EQ(layers.find("[Matrix Multiply]"), std::string::npos)
             << layers;
@@ -621,7 +633,9 @@ TEST(RotatedLinearGraphTest, ProloguePluginReplacesRotationAndQuantizerLayers) {
   }
 
   // 2. Two sibling centered INT2 2-stage rotated composites sharing one x:
-  // one prologue layer feeds both activation and row_sum (and no dead scale).
+  // one prologue layer feeds both activation and row_sum without emitting any
+  // TRT/Myelin Reduce/Sum/Minr/Maxr/Roun layers (1/2/3-output structural
+  // contracts are verified directly in rotated_linear_prologue_plugin_test).
   {
     const std::vector<Case> shared = rotated_linear_cases::SharedCases();
     std::string layers;
@@ -631,10 +645,17 @@ TEST(RotatedLinearGraphTest, ProloguePluginReplacesRotationAndQuantizerLayers) {
               prologue_on ? 1u : 0u)
         << layers;
     if (prologue_on) {
-      EXPECT_EQ(layers.find("rotated_linear_prologue_scale"), std::string::npos)
-          << layers;
-      EXPECT_NE(layers.find("rotated_linear_prologue_sum"), std::string::npos)
-          << layers;
+      EXPECT_EQ(layers.find("Reduce"), std::string::npos) << layers;
+      EXPECT_EQ(layers.find("Minr"), std::string::npos) << layers;
+      EXPECT_EQ(layers.find("Maxr"), std::string::npos) << layers;
+      EXPECT_EQ(layers.find("Roun"), std::string::npos) << layers;
+      EXPECT_EQ(layers.find("Sum"), std::string::npos) << layers;
+      if (expect_cuda_product) {
+        EXPECT_EQ(CountSubstring(layers, "cuda_subbyte_gemv"), 2u) << layers;
+        EXPECT_EQ(layers.find("MatrixMultiply"), std::string::npos) << layers;
+        EXPECT_EQ(layers.find("[Matrix Multiply]"), std::string::npos)
+            << layers;
+      }
     }
   }
 
@@ -957,10 +978,11 @@ TEST(RotatedLinearGraphTest,
             expected_prologues)
       << layers;
   if (prologue_on) {
-    EXPECT_EQ(layers.find("rotated_linear_prologue_scale"), std::string::npos)
-        << layers;
-    EXPECT_NE(layers.find("rotated_linear_prologue_sum"), std::string::npos)
-        << layers;
+    EXPECT_EQ(layers.find("Reduce"), std::string::npos) << layers;
+    EXPECT_EQ(layers.find("Minr"), std::string::npos) << layers;
+    EXPECT_EQ(layers.find("Maxr"), std::string::npos) << layers;
+    EXPECT_EQ(layers.find("Roun"), std::string::npos) << layers;
+    EXPECT_EQ(layers.find("Sum"), std::string::npos) << layers;
   }
 
   const std::vector<float>& got = results[0];
@@ -970,6 +992,513 @@ TEST(RotatedLinearGraphTest,
   const float max_diff = LargestDifference(got, ref_cur);
   EXPECT_LE(max_diff, 0.05f * scale_mag)
       << "max_diff=" << max_diff << " scale_mag=" << scale_mag;
+}
+
+struct MappedDummyFile {
+  std::string path;
+  void* mapping = nullptr;
+  size_t size = 0;
+
+  bool Create(const std::string& prefix) {
+    constexpr size_t kSize = 4096;
+    const std::vector<uint8_t> zeros(kSize, 0);
+    path = ::testing::TempDir() + "/" + prefix + ".XXXXXX";
+    const int fd = mkstemp(path.data());
+    if (fd < 0) return false;
+#ifdef _WIN32
+    const ssize_t wrote =
+        _write(fd, zeros.data(), static_cast<unsigned>(zeros.size()));
+#else
+    const ssize_t wrote = write(fd, zeros.data(), zeros.size());
+#endif
+    if (wrote != static_cast<ssize_t>(zeros.size())) {
+#ifdef _WIN32
+      _close(fd);
+#else
+      close(fd);
+#endif
+      return false;
+    }
+    void* mapped =
+        mmap(nullptr, zeros.size(), PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+#ifdef _WIN32
+    _close(fd);
+#else
+    close(fd);
+#endif
+    if (mapped == MAP_FAILED) return false;
+    mapping = mapped;
+    size = zeros.size();
+    return true;
+  }
+
+  ~MappedDummyFile() {
+    if (mapping != nullptr) munmap(mapping, size);
+    if (!path.empty()) {
+#ifdef _WIN32
+      NvidiaUnlink(path.c_str());
+#else
+      unlink(path.c_str());
+#endif
+    }
+  }
+};
+
+struct ScopedDeviceBuffer {
+  void* ptr = nullptr;
+  ~ScopedDeviceBuffer() {
+    if (ptr != nullptr) cudaFree(ptr);
+  }
+  bool Allocate(size_t bytes) { return cudaMalloc(&ptr, bytes) == cudaSuccess; }
+};
+
+struct ScopedStream {
+  cudaStream_t stream = nullptr;
+  ~ScopedStream() {
+    if (stream != nullptr) cudaStreamDestroy(stream);
+    (void)cudaGetLastError();
+  }
+  bool Create() {
+    return cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) ==
+           cudaSuccess;
+  }
+};
+
+// Explicitly non-symmetric dense orthogonal matrix [n, n] (even n >= 4).
+std::vector<float> MakeNonSymmetricOrthogonal(int n, uint32_t seed) {
+  std::vector<double> q(static_cast<size_t>(n) * n, 0.0);
+  q[1] = -1.0;
+  q[static_cast<size_t>(n)] = 1.0;
+  for (int k = 1; k < n / 2; ++k) {
+    const double theta = 0.5 + 0.37 * k;
+    const double c = std::cos(theta);
+    const double s = std::sin(theta);
+    const size_t i = static_cast<size_t>(2 * k);
+    q[i * n + i] = c;
+    q[i * n + i + 1] = -s;
+    q[(i + 1) * n + i] = s;
+    q[(i + 1) * n + i + 1] = c;
+  }
+  uint32_t state = seed;
+  auto next_unit = [&]() -> double {
+    state = state * 1664525u + 1013904223u;
+    return (static_cast<double>(state >> 8) / static_cast<double>(1u << 24)) *
+               2.0 -
+           1.0;
+  };
+  for (int step = 0; step < 4; ++step) {
+    std::vector<double> v(n - 2);
+    double norm2 = 0.0;
+    for (int i = 0; i < n - 2; ++i) {
+      v[i] = next_unit();
+      norm2 += v[i] * v[i];
+    }
+    if (norm2 < 1e-12) continue;
+    for (int col = 0; col < n; ++col) {
+      double dot = 0.0;
+      for (int r = 0; r < n - 2; ++r) {
+        dot += v[r] * q[static_cast<size_t>(r + 2) * n + col];
+      }
+      const double scale = 2.0 * dot / norm2;
+      for (int r = 0; r < n - 2; ++r) {
+        q[static_cast<size_t>(r + 2) * n + col] -= scale * v[r];
+      }
+    }
+    for (int row = 0; row < n; ++row) {
+      double dot = 0.0;
+      for (int c = 0; c < n - 2; ++c) {
+        dot += q[static_cast<size_t>(row) * n + (c + 2)] * v[c];
+      }
+      const double scale = 2.0 * dot / norm2;
+      for (int c = 0; c < n - 2; ++c) {
+        q[static_cast<size_t>(row) * n + (c + 2)] -= scale * v[c];
+      }
+    }
+  }
+  const double c = std::cos(0.35);
+  const double s = std::sin(0.35);
+  const int pairs[2][2] = {{0, 2}, {1, 3}};
+  for (const auto& pair : pairs) {
+    const int a = pair[0];
+    const int b = pair[1];
+    if (b >= n) continue;
+    for (int col = 0; col < n; ++col) {
+      const double qa = q[static_cast<size_t>(a) * n + col];
+      const double qb = q[static_cast<size_t>(b) * n + col];
+      q[static_cast<size_t>(a) * n + col] = c * qa - s * qb;
+      q[static_cast<size_t>(b) * n + col] = s * qa + c * qb;
+    }
+    for (int row = 0; row < n; ++row) {
+      const double qa = q[static_cast<size_t>(row) * n + a];
+      const double qb = q[static_cast<size_t>(row) * n + b];
+      q[static_cast<size_t>(row) * n + a] = c * qa - s * qb;
+      q[static_cast<size_t>(row) * n + b] = s * qa + c * qb;
+    }
+  }
+  std::vector<float> out(q.size());
+  for (size_t i = 0; i < q.size(); ++i) out[i] = static_cast<float>(q[i]);
+  return out;
+}
+
+Factor QuantizePerRowInt8Factor(const std::vector<float>& values, int rows,
+                                int cols, std::vector<float>* dequantized) {
+  Factor f = Int8PerRow();
+  f.bytes.resize(static_cast<size_t>(rows) * cols);
+  f.scales.resize(rows);
+  dequantized->resize(static_cast<size_t>(rows) * cols);
+  for (int r = 0; r < rows; ++r) {
+    float max_abs = 0.0f;
+    for (int c = 0; c < cols; ++c) {
+      max_abs = std::max(max_abs,
+                         std::abs(values[static_cast<size_t>(r) * cols + c]));
+    }
+    const float scale = std::max(max_abs, 1e-6f) / 127.0f;
+    f.scales[r] = scale;
+    for (int c = 0; c < cols; ++c) {
+      const float v = values[static_cast<size_t>(r) * cols + c];
+      const int q = std::max(
+          -127, std::min(127, static_cast<int>(std::round(v / scale))));
+      f.bytes[static_cast<size_t>(r) * cols + c] =
+          static_cast<uint8_t>(static_cast<int8_t>(q));
+      (*dequantized)[static_cast<size_t>(r) * cols + c] =
+          static_cast<float>(q) * scale;
+    }
+  }
+  return f;
+}
+
+// Builds `model` with a mapped weight-store builder (so small prefill CUDA
+// GEMMs stay enabled while weights remain embedded in the plan), runs once
+// uncaptured, then runs 3x under CudaGraphStrategy::kWHOLE_GRAPH_CAPTURE and
+// asserts exact byte-for-byte parity.
+void RunEngineWithStoreAndCapture(const Model& model,
+                                  const std::vector<float>& x,
+                                  std::vector<float>* uncaptured_out,
+                                  std::string* layers_out) {
+  const auto* context = LrtGetCompilerContext();
+  const litert::compiler::Subgraph subgraph(context, &model.model->Subgraph(0));
+
+  MappedDummyFile dummy_store_file;
+  ASSERT_TRUE(dummy_store_file.Create("rotated_linear_concat_store"));
+  auto weight_store = TensorRtWeightStoreBuilder::Create(
+      dummy_store_file.path, /*granule=*/4096, /*segment_bytes=*/1u << 20);
+  ASSERT_TRUE(weight_store.HasValue()) << weight_store.Error().Message();
+
+  auto built = BuildTensorRtEngine(
+      subgraph, /*read_only_value_cache_inputs=*/{}, weight_store->get());
+  ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+  EXPECT_TRUE(built->weight_holders.empty());
+  ASSERT_EQ(built->input_names.size(), 1u);
+  ASSERT_EQ(built->output_names.size(), 1u);
+
+  TensorRtLogger logger;
+  std::unique_ptr<nvinfer1::IRuntime> runtime(
+      nvinfer1::createInferRuntime(logger));
+  ASSERT_NE(runtime, nullptr);
+  std::unique_ptr<nvinfer1::ICudaEngine> engine(runtime->deserializeCudaEngine(
+      built->engine.data(), built->engine.size()));
+  ASSERT_NE(engine, nullptr);
+  if (layers_out != nullptr) {
+    std::unique_ptr<nvinfer1::IEngineInspector> inspector(
+        engine->createEngineInspector());
+    ASSERT_NE(inspector, nullptr);
+    *layers_out = inspector->getEngineInformation(
+        nvinfer1::LayerInformationFormat::kONELINE);
+  }
+
+  const auto count_of = [&](const std::string& name) {
+    const auto dims = engine->getTensorShape(name.c_str());
+    size_t count = 1;
+    for (int i = 0; i < dims.nbDims; ++i) count *= dims.d[i];
+    return count;
+  };
+  const std::string& input_name = built->input_names[0];
+  const std::string& output_name = built->output_names[0];
+  const nvinfer1::DataType input_type =
+      engine->getTensorDataType(input_name.c_str());
+  const nvinfer1::DataType output_type =
+      engine->getTensorDataType(output_name.c_str());
+  const std::vector<uint8_t> input_bytes = ToEngineBytes(x, input_type);
+  ASSERT_FALSE(input_bytes.empty());
+  ASSERT_EQ(count_of(input_name), x.size());
+  ASSERT_TRUE(output_type == nvinfer1::DataType::kFLOAT ||
+              output_type == nvinfer1::DataType::kBF16);
+  const size_t output_byte_count =
+      count_of(output_name) *
+      (output_type == nvinfer1::DataType::kFLOAT ? 4u : 2u);
+
+  ScopedDeviceBuffer d_in;
+  ScopedDeviceBuffer d_out;
+  ASSERT_TRUE(d_in.Allocate(input_bytes.size()));
+  ASSERT_TRUE(d_out.Allocate(output_byte_count));
+  ASSERT_EQ(cudaMemcpy(d_in.ptr, input_bytes.data(), input_bytes.size(),
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+
+  ScopedStream stream;
+  ASSERT_TRUE(stream.Create());
+
+  std::vector<uint8_t> uncaptured_bytes(output_byte_count, 0);
+  {
+    std::unique_ptr<nvinfer1::IExecutionContext> plain(
+        engine->createExecutionContext());
+    ASSERT_NE(plain, nullptr);
+    ASSERT_TRUE(plain->setTensorAddress(input_name.c_str(), d_in.ptr));
+    ASSERT_TRUE(plain->setTensorAddress(output_name.c_str(), d_out.ptr));
+    ASSERT_EQ(cudaMemsetAsync(d_out.ptr, 0, output_byte_count, stream.stream),
+              cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream.stream), cudaSuccess);
+    ASSERT_TRUE(plain->enqueueV3(stream.stream));
+    ASSERT_EQ(cudaStreamSynchronize(stream.stream), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(uncaptured_bytes.data(), d_out.ptr, output_byte_count,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+  }
+  *uncaptured_out = FromEngineBytes(uncaptured_bytes, output_type);
+  ASSERT_FALSE(uncaptured_out->empty());
+
+  std::vector<uint8_t> captured_bytes(output_byte_count, 0);
+  {
+    absl::LeakCheckDisabler leak_disabler;
+    std::unique_ptr<nvinfer1::IRuntimeConfig> runtime_config(
+        engine->createRuntimeConfig());
+    ASSERT_NE(runtime_config, nullptr);
+    ASSERT_TRUE(runtime_config->setCudaGraphStrategy(
+        nvinfer1::CudaGraphStrategy::kWHOLE_GRAPH_CAPTURE));
+    std::unique_ptr<nvinfer1::IExecutionContext> captured(
+        engine->createExecutionContext(runtime_config.get()));
+    ASSERT_NE(captured, nullptr);
+    ASSERT_TRUE(captured->setTensorAddress(input_name.c_str(), d_in.ptr));
+    ASSERT_TRUE(captured->setTensorAddress(output_name.c_str(), d_out.ptr));
+
+    for (int call = 0; call < 3; ++call) {
+      ASSERT_EQ(cudaMemsetAsync(d_out.ptr, 0, output_byte_count, stream.stream),
+                cudaSuccess)
+          << "before call " << call;
+      ASSERT_EQ(cudaStreamSynchronize(stream.stream), cudaSuccess)
+          << "before call " << call;
+      ASSERT_TRUE(captured->enqueueV3(stream.stream))
+          << "enqueueV3 failed on call " << call;
+      ASSERT_EQ(cudaStreamSynchronize(stream.stream), cudaSuccess)
+          << "cudaStreamSynchronize failed on call " << call;
+    }
+    ASSERT_EQ(cudaMemcpy(captured_bytes.data(), d_out.ptr, output_byte_count,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+  }
+  EXPECT_EQ(captured_bytes, uncaptured_bytes);
+}
+
+// Regression test for prefill (outer_rows > 1) last-axis TFL_CONCATENATION of
+// two non-centered odml.rotated_linear composites (INT4 + INT8, direct BF16
+// SubbyteGemvPlugin outputs when prologue or float form is active) feeding
+// both (a) a direct graph output and (b) odml.swiglu, with exact host
+// reference checks across all 128 rows, transpose controls, and 3x
+// kWHOLE_GRAPH_CAPTURE parity.
+TEST(RotatedLinearGraphTest, TwoWayNonCenteredConcatPrefillAndSwiglu) {
+  if (Declined()) GTEST_SKIP() << "the composite is switched off";
+
+  constexpr int kRows = 128;
+  constexpr int kInDim = 128;
+  constexpr int kD = 16;
+  constexpr int kM = kInDim / kD;
+  constexpr int kOutEach = 64;
+
+  uint32_t rng_state = 20260409u;
+  auto next_int = [&](int lo, int hi) {
+    rng_state = rng_state * 1664525u + 1013904223u;
+    const uint32_t span = static_cast<uint32_t>(hi - lo + 1);
+    return lo + static_cast<int>((rng_state >> 16) % span);
+  };
+
+  std::vector<float> rd_deq;
+  std::vector<float> rm_deq;
+  const Factor rd = QuantizePerRowInt8Factor(
+      MakeNonSymmetricOrthogonal(kD, 7101u), kD, kD, &rd_deq);
+  const Factor rm = QuantizePerRowInt8Factor(
+      MakeNonSymmetricOrthogonal(kM, 7102u), kM, kM, &rm_deq);
+
+  // Distinct per-row signs and scales so any row scrambling blows past tol.
+  std::vector<float> x(static_cast<size_t>(kRows) * kInDim);
+  for (int r = 0; r < kRows; ++r) {
+    const float row_scale = 0.5f + 0.5f * (static_cast<float>(r % 5) / 4.0f);
+    const float bias = (r & 1) != 0 ? 0.35f : -0.35f;
+    for (int k = 0; k < kInDim; ++k) {
+      x[static_cast<size_t>(r) * kInDim + k] = RoundToBf16(
+          row_scale * (bias + static_cast<float>(next_int(-64, 64)) / 64.0f));
+    }
+  }
+
+  Factor w0 = Int4PerRow();
+  w0.scale = 1.0f / 128.0f;
+  w0.bytes.assign(static_cast<size_t>(kOutEach) * kInDim / 2, 0);
+  for (size_t i = 0; i < static_cast<size_t>(kOutEach) * kInDim; ++i) {
+    const int code = next_int(-7, 7);
+    w0.bytes[i / 2] |= static_cast<uint8_t>((code & 0xf) << ((i & 1) * 4));
+  }
+
+  Factor w1 = Int8PerRow();
+  w1.scale = 1.0f / 2048.0f;
+  w1.bytes.resize(static_cast<size_t>(kOutEach) * kInDim);
+  for (size_t i = 0; i < w1.bytes.size(); ++i) {
+    w1.bytes[i] =
+        static_cast<uint8_t>(static_cast<int8_t>(next_int(-127, 127)));
+  }
+
+  auto make_linear = [&](const Factor& w, int bits,
+                         const std::vector<float>& rd_vals,
+                         const std::vector<float>& rm_vals) {
+    reference::Linear lin;
+    lin.in_features = kInDim;
+    lin.out_features = kOutEach;
+    lin.d = kD;
+    lin.act_quant = reference::ActQuant::kDynamicInt8;
+    lin.centered = false;
+    lin.weight = reference::UnpackCodes(
+        w.bytes.data(), static_cast<size_t>(kOutEach) * kInDim, bits);
+    lin.scales.resize(kOutEach);
+    for (int r = 0; r < kOutEach; ++r) {
+      lin.scales[r] = rotated_linear_test::RowScale(w, r);
+    }
+    lin.rot_d = rd_vals;
+    lin.rot_m = rm_vals;
+    return lin;
+  };
+
+  auto eval_ref = [&](bool with_swiglu, const std::vector<float>& rd_vals,
+                      const std::vector<float>& rm_vals) {
+    const std::vector<float> y0 = reference::Evaluate(
+        make_linear(w0, 4, rd_vals, rm_vals), x, kRows, ProcessForm());
+    const std::vector<float> y1 = reference::Evaluate(
+        make_linear(w1, 8, rd_vals, rm_vals), x, kRows, ProcessForm());
+    if (!with_swiglu) {
+      std::vector<float> cat(static_cast<size_t>(kRows) * 2 * kOutEach);
+      for (int r = 0; r < kRows; ++r) {
+        std::copy_n(y0.data() + static_cast<size_t>(r) * kOutEach, kOutEach,
+                    cat.data() + static_cast<size_t>(r) * 2 * kOutEach);
+        std::copy_n(
+            y1.data() + static_cast<size_t>(r) * kOutEach, kOutEach,
+            cat.data() + static_cast<size_t>(r) * 2 * kOutEach + kOutEach);
+      }
+      return cat;
+    }
+    std::vector<float> sw(static_cast<size_t>(kRows) * kOutEach);
+    for (size_t i = 0; i < sw.size(); ++i) {
+      const float g = y0[i];
+      const float silu_g = g / (1.0f + std::exp(-g));
+      sw[i] = silu_g * y1[i];
+    }
+    return sw;
+  };
+
+  const bool prologue_on = RotatedLinearPrologueEnabled();
+  const bool expect_cuda_product = ProcessUsesCudaInt2Gemm();
+  const bool expect_concat_plugin =
+      expect_cuda_product &&
+      (prologue_on || ProcessForm() == reference::Form::kFloat);
+
+  for (const bool with_swiglu : {false, true}) {
+    SCOPED_TRACE(with_swiglu ? "concat_to_swiglu" : "concat_direct_output");
+    artifact::Builder b;
+    const int32_t main_graph = b.NewSubgraph("main");
+    const int32_t dummy_body = b.NewSubgraph("dummy_body");
+    b.Select(dummy_body);
+    const int32_t dummy_x =
+        b.Input(b.Tensor("bx", tflite::TensorType_FLOAT32, {1, kRows, kInDim}));
+    b.Output(dummy_x);
+
+    b.Select(main_graph);
+    const int32_t x_t =
+        b.Input(b.Tensor("x", tflite::TensorType_FLOAT32, {1, kRows, kInDim}));
+    const int32_t rd_t =
+        rotated_linear_test::internal::AddFactor(b, "rd", rd, kD, kD);
+    const int32_t rm_t =
+        rotated_linear_test::internal::AddFactor(b, "rm", rm, kM, kM);
+    const int32_t w0_t = rotated_linear_test::internal::AddFactor(
+        b, "w_int4", w0, kOutEach, kInDim);
+    const int32_t w1_t = rotated_linear_test::internal::AddFactor(
+        b, "w_int8", w1, kOutEach, kInDim);
+
+    const int32_t y0_t =
+        b.Tensor("y0", tflite::TensorType_FLOAT32, {1, kRows, kOutEach});
+    const int32_t y1_t =
+        b.Tensor("y1", tflite::TensorType_FLOAT32, {1, kRows, kOutEach});
+    b.Composite("odml.rotated_linear", dummy_body,
+                [](flexbuffers::Builder* f) {
+                  f->String("act_quant", "dynamic_int8");
+                  f->Int("rot_d_idx", 2);
+                  f->Int("rot_m_idx", 3);
+                },
+                {x_t, w0_t, rd_t, rm_t}, {y0_t});
+    b.Composite("odml.rotated_linear", dummy_body,
+                [](flexbuffers::Builder* f) {
+                  f->String("act_quant", "dynamic_int8");
+                  f->Int("rot_d_idx", 2);
+                  f->Int("rot_m_idx", 3);
+                },
+                {x_t, w1_t, rd_t, rm_t}, {y1_t});
+
+    const int32_t concat_t =
+        b.Concat({y0_t, y1_t}, /*axis=*/2, {1, kRows, 2 * kOutEach});
+    int32_t out_t = concat_t;
+    if (with_swiglu) {
+      out_t = b.Tensor("swiglu_y", tflite::TensorType_FLOAT32,
+                       {1, kRows, kOutEach});
+      b.Composite("odml.swiglu", dummy_body,
+                  [&](flexbuffers::Builder* f) {
+                    f->Int("gate_size", kOutEach);
+                    f->String("activation", "silu");
+                  },
+                  {concat_t}, {out_t});
+    }
+    b.Output(out_t);
+
+    Model model;
+    model.bytes = b.Pack();
+    auto loaded = litert::internal::LoadModelFromBuffer(
+        litert::BufferRef<uint8_t>(model.bytes.data(), model.bytes.size()));
+    ASSERT_TRUE(loaded.HasValue());
+    model.model = std::move(*loaded);
+
+    std::vector<float> got;
+    std::string layers;
+    RunEngineWithStoreAndCapture(model, x, &got, &layers);
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+
+    EXPECT_EQ(CountSubstring(layers, "LiteRtNvidiaRotatedLinearPrologue"),
+              prologue_on ? 1u : 0u)
+        << layers;
+    if (expect_cuda_product) {
+      EXPECT_EQ(CountSubstring(layers, "cuda_subbyte_gemv"), 2u) << layers;
+      if (prologue_on) {
+        EXPECT_EQ(layers.find("MatrixMultiply"), std::string::npos) << layers;
+        EXPECT_EQ(layers.find("[Matrix Multiply]"), std::string::npos)
+            << layers;
+        EXPECT_EQ(layers.find("Reduce"), std::string::npos) << layers;
+      }
+    }
+    if (expect_concat_plugin) {
+      EXPECT_EQ(CountSubstring(layers, "LiteRtNvidiaConcatLastAxis"), 1u)
+          << layers;
+    }
+
+    const std::vector<float> expected = eval_ref(with_swiglu, rd_deq, rm_deq);
+    ASSERT_EQ(got.size(), expected.size());
+    const float scale_mag = LargestMagnitude(expected);
+    ASSERT_GT(scale_mag, 0.5f);
+    const float tolerance = 0.05f * scale_mag;
+    for (size_t i = 0; i < got.size(); ++i) {
+      ASSERT_NEAR(got[i], expected[i], tolerance)
+          << "row=" << (i / (with_swiglu ? kOutEach : 2 * kOutEach))
+          << " col=" << (i % (with_swiglu ? kOutEach : 2 * kOutEach));
+    }
+    EXPECT_GT(LargestDifference(
+                  got, eval_ref(with_swiglu, Transposed(rd_deq, kD), rm_deq)),
+              4.0f * tolerance);
+    EXPECT_GT(LargestDifference(
+                  got, eval_ref(with_swiglu, rd_deq, Transposed(rm_deq, kM))),
+              4.0f * tolerance);
+  }
 }
 
 }  // namespace
