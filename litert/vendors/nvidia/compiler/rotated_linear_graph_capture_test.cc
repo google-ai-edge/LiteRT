@@ -160,7 +160,8 @@ std::vector<float> FromEngineBytes(const std::vector<uint8_t>& bytes,
 // uncaptured float output via `uncaptured_out` on success.
 void RunWholeGraphCaptureOnModel(const Model& model,
                                  const std::vector<float>& x,
-                                 std::vector<float>* uncaptured_out) {
+                                 std::vector<float>* uncaptured_out,
+                                 std::string* layers_out = nullptr) {
   const auto* context = LrtGetCompilerContext();
   auto built = BuildTensorRtEngine(
       litert::compiler::Subgraph(context, &model.model->Subgraph(0)));
@@ -175,6 +176,13 @@ void RunWholeGraphCaptureOnModel(const Model& model,
   std::unique_ptr<nvinfer1::ICudaEngine> engine(runtime->deserializeCudaEngine(
       built->engine.data(), built->engine.size()));
   ASSERT_NE(engine, nullptr);
+  if (layers_out != nullptr) {
+    std::unique_ptr<nvinfer1::IEngineInspector> inspector(
+        engine->createEngineInspector());
+    ASSERT_NE(inspector, nullptr);
+    *layers_out = inspector->getEngineInformation(
+        nvinfer1::LayerInformationFormat::kONELINE);
+  }
 
   const auto count_of = [&](const std::string& name) {
     const auto dims = engine->getTensorShape(name.c_str());
@@ -275,7 +283,8 @@ void RunWholeGraphCaptureOnModel(const Model& model,
 // then runs three times (plain, capture, replay) on a context configured with
 // CudaGraphStrategy::kWHOLE_GRAPH_CAPTURE and asserts every call succeeds and
 // the replayed result matches the uncaptured result byte-for-byte.
-void VerifyWholeGraphCapture(const Case& c, bool check_reference = true) {
+void VerifyWholeGraphCapture(const Case& c, bool check_reference = true,
+                             std::string* layers_out = nullptr) {
   SCOPED_TRACE(c.name);
   const Model model = Build(c.spec);
   ASSERT_TRUE(model.ok());
@@ -289,7 +298,7 @@ void VerifyWholeGraphCapture(const Case& c, bool check_reference = true) {
   }
 
   std::vector<float> uncaptured;
-  RunWholeGraphCaptureOnModel(model, c.x, &uncaptured);
+  RunWholeGraphCaptureOnModel(model, c.x, &uncaptured, layers_out);
   ASSERT_FALSE(::testing::Test::HasFatalFailure());
   if (!check_reference) {
     return;
@@ -333,7 +342,27 @@ TEST(RotatedLinearGraphCaptureTest, UnrotatedTensorRtInt4Product128Rows) {
 }
 
 TEST(RotatedLinearGraphCaptureTest, CenteredInt2Unrotated128Rows) {
-  VerifyWholeGraphCapture(rotated_linear_cases::CaptureCenteredInt2128Rows());
+  std::string layers;
+  VerifyWholeGraphCapture(rotated_linear_cases::CaptureCenteredInt2128Rows(),
+                          /*check_reference=*/true, &layers);
+  EXPECT_NE(layers.find("cuda_subbyte_gemv_int2_as_int4_"), std::string::npos)
+      << layers;
+}
+
+TEST(RotatedLinearGraphCaptureTest, CenteredInt2GemmRowsK64) {
+  std::string layers;
+  VerifyWholeGraphCapture(rotated_linear_cases::CaptureCenteredInt2GemmK64(),
+                          /*check_reference=*/true, &layers);
+  EXPECT_NE(layers.find("cuda_subbyte_gemv_int2_as_int4_"), std::string::npos)
+      << layers;
+}
+
+TEST(RotatedLinearGraphCaptureTest, CenteredInt2GemmRowsK128) {
+  std::string layers;
+  VerifyWholeGraphCapture(rotated_linear_cases::CaptureCenteredInt2GemmK128(),
+                          /*check_reference=*/true, &layers);
+  EXPECT_NE(layers.find("cuda_subbyte_gemv_int2_as_int4_"), std::string::npos)
+      << layers;
 }
 
 TEST(RotatedLinearGraphCaptureTest, RotatedOneRow) {

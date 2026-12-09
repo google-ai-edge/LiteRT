@@ -397,22 +397,153 @@ Expected<nvinfer1::ITensor*> RotatedLinearRowSum(
   return activation->row_sum;
 }
 
+// Widens packed INT2 weights [out_features, in_features] (four signed 2-bit
+// codes per byte, low bits first) to signed 4-bit nibbles (two per byte, low
+// nibble first) in an engine-private constant buffer and emits the CUDA INT4
+// GEMM plugin (bit_width = 4, per-channel BF16 scales). The centered-INT2
+// +0.5 * scale * row_sum term remains in step 4. Returns an error without
+// adding anything to the network if the CUDA INT4 GEMM does not support the
+// shape.
+Expected<nvinfer1::ITensor*> AddRotatedLinearWidenedInt2Gemm(
+    const Tensor& weight, const RotatedLinearOp& parsed,
+    nvinfer1::ITensor* activation) {
+  if (!CudaGemmTakes(parsed.rows, parsed.in_features, /*bit_width=*/4,
+                     /*scale_block=*/0)) {
+    return Error(kLiteRtStatusErrorUnsupported,
+                 "The CUDA INT4 GEMM does not take these rows");
+  }
+  const LiteRtNvidiaGemmShape shape = {static_cast<int32_t>(parsed.rows),
+                                       parsed.in_features,
+                                       parsed.out_features,
+                                       kLiteRtNvidiaGemmGateNone,
+                                       /*scale_block=*/0,
+                                       /*weight_bits=*/4};
+  if (!LiteRtNvidiaSubbyteGemmSupports(&shape)) {
+    return Error(kLiteRtStatusErrorUnsupported,
+                 "The CUDA INT4 GEMM does not support this INT2 shape");
+  }
+  LITERT_RETURN_IF_ERROR(ValidateSubbyteGemvActivation(
+      activation, nvinfer1::DataType::kBF16, parsed.in_features,
+      /*bit_width=*/4));
+  const size_t num_elements = static_cast<size_t>(parsed.out_features) *
+                              static_cast<size_t>(parsed.in_features);
+  const auto src = weight.Weights().Bytes();
+  if (num_elements % 4 != 0 || src.size() != num_elements / 4) {
+    return Error(kLiteRtStatusErrorInvalidArgument,
+                 "Unexpected INT2 weight byte count for CUDA INT4 GEMM");
+  }
+  const size_t widened_bytes = num_elements / 2;
+  if (widened_bytes >
+          static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
+      LiteRtNvidiaSubbyteGemmWeightBytes(&shape) != widened_bytes) {
+    return Error(kLiteRtStatusErrorCompilation,
+                 "Unexpected widened INT4 weight byte count for CUDA GEMM");
+  }
+  std::vector<float> scales;
+  if (!RotatedLinearRowScales(weight, parsed.out_features, &scales)) {
+    return Error(kLiteRtStatusErrorUnsupported,
+                 "Cannot read INT2 scales for CUDA INT4 GEMM");
+  }
+  for (const float scale : scales) {
+    if (!(scale > 0.0f)) {
+      return Error(kLiteRtStatusErrorUnsupported,
+                   "CUDA INT4 GEMM requires positive scales");
+    }
+  }
+
+  // Signed 2-bit two's-complement codes {0, 1, -2, -1} -> signed 4-bit
+  // two's-complement nibbles {0x0, 0x1, 0xE, 0xF}.
+  constexpr uint8_t kInt2ToInt4[4] = {0x0u, 0x1u, 0xEu, 0xFu};
+  owned_weights_.emplace_back(widened_bytes);
+  auto& widened = owned_weights_.back();
+  for (size_t i = 0; i < src.size(); ++i) {
+    const uint8_t byte = src[i];
+    widened[2 * i] = static_cast<uint8_t>(
+        kInt2ToInt4[byte & 0x3u] | (kInt2ToInt4[(byte >> 2) & 0x3u] << 4));
+    widened[2 * i + 1] =
+        static_cast<uint8_t>(kInt2ToInt4[(byte >> 4) & 0x3u] |
+                             (kInt2ToInt4[(byte >> 6) & 0x3u] << 4));
+  }
+
+  const std::string suffix = "_" + std::to_string(weight.TensorIndex());
+  nvinfer1::Dims packed_dims{};
+  packed_dims.nbDims = 1;
+  packed_dims.d[0] = static_cast<int32_t>(widened.size());
+  nvinfer1::Weights packed_weights{nvinfer1::DataType::kINT8, widened.data(),
+                                   static_cast<int64_t>(widened.size())};
+  auto* packed_constant = network_->addConstant(packed_dims, packed_weights);
+  if (packed_constant == nullptr || packed_constant->getOutput(0) == nullptr) {
+    return Error(kLiteRtStatusErrorCompilation,
+                 "Failed to add widened INT2-to-INT4 CUDA GEMM weights");
+  }
+  LITERT_RETURN_IF_ERROR(RegisterRefitWeight(
+      packed_weights, "cuda_subbyte_gemv_int2_as_int4_weights" + suffix));
+  nvinfer1::ITensor* packed_tensor = packed_constant->getOutput(0);
+
+  nvinfer1::Dims scale_dims{};
+  scale_dims.nbDims = 1;
+  scale_dims.d[0] = parsed.out_features;
+  LITERT_ASSIGN_OR_RETURN(
+      nvinfer1::ITensor * scale_tensor,
+      AddFloatConstant(absl::MakeConstSpan(scales), scale_dims,
+                       "cuda_subbyte_gemv_int2_as_int4_scales" + suffix,
+                       nvinfer1::DataType::kBF16));
+
+  const bool row_positions = row_positions_ != nullptr &&
+                             row_positions_count_ == parsed.rows &&
+                             LiteRtNvidiaInt8GemmSupports(&shape);
+  TrtPtr<nvinfer1::IPluginV3> plugin(CreateSubbyteGemvPlugin(
+      /*bit_width=*/4, parsed.out_features, parsed.in_features, /*gate=*/0,
+      /*gemm=*/true, /*weight_offset=*/0, /*holder_granule=*/0,
+      /*scale_block=*/0, /*scale_offset=*/-1, /*norm_eps=*/-1.0f,
+      /*norm_multiplier=*/1.0f, row_positions, /*int8_blockwise=*/false));
+  if (!plugin) {
+    return Error(kLiteRtStatusErrorCompilation,
+                 "Failed to create widened INT2-to-INT4 CUDA GEMM plugin");
+  }
+  std::vector<nvinfer1::ITensor*> inputs = {activation, packed_tensor,
+                                            scale_tensor};
+  if (row_positions) {
+    inputs.push_back(row_positions_);
+  }
+  auto* layer = tensorrt_rtx_1_5_0_99::AddPluginV3(
+      *network_, inputs.data(), static_cast<int32_t>(inputs.size()), *plugin);
+  if (layer == nullptr || layer->getOutput(0) == nullptr) {
+    return Error(kLiteRtStatusErrorCompilation,
+                 "Failed to add widened INT2-to-INT4 CUDA GEMM plugin layer");
+  }
+  const std::string output_name = "cuda_subbyte_gemv_int2_as_int4" + suffix;
+  layer->setName(KeepName(UniqueName(output_name)));
+  layer->getOutput(0)->setName(KeepName(UniqueName(output_name)));
+  owned_plugins_.push_back(std::move(plugin));
+  uses_cuda_subbyte_gemv_ = true;
+  return layer->getOutput(0);
+}
+
 // The product of `activation` [rows, I], in BF16, with the quantized
 // `weight` on the CUDA GEMV (a few rows) or GEMM (many rows): the kernels of
-// a FULLY_CONNECTED with such a weight. An error if they do not take the
+// a FULLY_CONNECTED with such a weight, plus INT2 over GEMM rows widened to
+// INT4 nibbles for the CUDA INT4 GEMM. An error if they do not take the
 // product; nothing is added to the network then.
 Expected<nvinfer1::ITensor*> AddRotatedLinearCudaProduct(
     const Tensor& weight, const RotatedLinearOp& parsed,
     nvinfer1::ITensor* activation) {
   const bool blocks =
       parsed.weight_quantization == RotatedLinearQuantization::kBlocksOf32;
-  // The choice LowerFullyConnected makes.
+  const bool widened_int2_gemm =
+      parsed.weight_bits == 2 && !blocks && !BatchedGemvTakes(parsed.rows);
+  const int gemm_bits = widened_int2_gemm ? 4 : parsed.weight_bits;
+  // The choice LowerFullyConnected makes (with INT2 over GEMM rows widened to
+  // INT4 nibbles).
   if (!BatchedGemvTakes(parsed.rows) &&
-      !(CudaGemmTakes(parsed.rows, parsed.in_features, parsed.weight_bits,
+      !(CudaGemmTakes(parsed.rows, parsed.in_features, gemm_bits,
                       blocks ? 32 : 0) &&
         (GetCudaGemmMode() == CudaGemmMode::kAll || blocks))) {
     return Error(kLiteRtStatusErrorUnsupported,
                  "The CUDA kernels do not take these rows");
+  }
+  if (widened_int2_gemm) {
+    return AddRotatedLinearWidenedInt2Gemm(weight, parsed, activation);
   }
   if (parsed.weight_quantization != RotatedLinearQuantization::kPerTensor) {
     return AddCudaSubbyteGemv(weight, activation, nvinfer1::DataType::kBF16);

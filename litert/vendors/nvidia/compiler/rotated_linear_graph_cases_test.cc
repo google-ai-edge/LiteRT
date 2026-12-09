@@ -264,6 +264,33 @@ TEST(RotatedLinearGraphCasesTest, TheExactCenteredCaseTellsItsTerm) {
   }
 }
 
+TEST(RotatedLinearGraphCasesTest, ExactCenteredInt2GemmCaseIsExactAndDistinct) {
+  const Case exact = ExactCenteredInt2GemmCase();
+  const rotated_linear_test::Model model =
+      rotated_linear_test::Build(exact.spec);
+  ASSERT_TRUE(model.ok());
+  const ScopedDecompositionSource source(model.Get());
+  RotatedLinearOp op;
+  ASSERT_STREQ(ParseRotatedLinear(model.Composite(), {}, &op), nullptr);
+  ASSERT_STREQ(RotatedLinearDecompositionReason(model.Composite(), op),
+               nullptr);
+  EXPECT_EQ(op.rows, 128);
+  EXPECT_TRUE(op.CenteredWeight());
+
+  const reference::Linear linear = ReferenceOf(exact.spec);
+  reference::Linear symmetric = linear;
+  symmetric.centered = false;
+  const std::vector<float> expected = exact.Expected(reference::Form::kSpec);
+  const std::vector<float> without =
+      reference::Evaluate(symmetric, exact.x, 128, reference::Form::kSpec);
+  ASSERT_EQ(expected.size(), 128u * 16u);
+  for (size_t i = 0; i < expected.size(); ++i) {
+    ASSERT_EQ(expected[i], RoundToBf16(expected[i])) << i;
+    EXPECT_NE(expected[i], 0.0f) << i;
+    EXPECT_GE(std::fabs(expected[i] - without[i]), 1.0f) << i;
+  }
+}
+
 TEST(RotatedLinearGraphCasesTest, Rank4PlainRotationChainLoadsCleanly) {
   Random random(508);
   const auto make_int8_factor = [&](int n) {

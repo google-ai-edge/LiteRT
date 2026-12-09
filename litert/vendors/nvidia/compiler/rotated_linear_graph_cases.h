@@ -360,6 +360,25 @@ inline std::vector<Case> MatrixCases() {
   return cases;
 }
 
+// Centered INT2 non-GEMM fallback cases (rows % 128 != 0 and K % 64 != 0).
+inline Case CenteredInt2NonGemmRows() {
+  Spec spec = Base(/*rotation=*/1, /*rows=*/16);
+  spec.weight = Int2PerRow();
+  return MakeCase("centered int2 fallback non-gemm rows=16", spec, 513);
+}
+
+inline Case CenteredInt2NonGemmK() {
+  Spec spec = Base(/*rotation=*/1, /*rows=*/128);
+  spec.x_shape = {1, 128, 32};
+  spec.d = 8;
+  spec.weight = Int2PerRow();
+  Case c = MakeCase("centered int2 fallback non-gemm k=32", spec, 512);
+  for (float& value : c.x) {
+    value += 0.5f;
+  }
+  return c;
+}
+
 // INT2 weights, which the plugin takes as centered.
 inline std::vector<Case> CenteredCases() {
   std::vector<Case> cases;
@@ -374,6 +393,8 @@ inline std::vector<Case> CenteredCases() {
                                spec, ++seed));
     }
   }
+  cases.push_back(CenteredInt2NonGemmRows());
+  cases.push_back(CenteredInt2NonGemmK());
   return cases;
 }
 
@@ -522,6 +543,25 @@ inline Case CaptureCenteredInt2128Rows() {
   return MakeCase("capture centered int2 unrotated 128 rows", spec, 504);
 }
 
+inline Case CaptureCenteredInt2GemmK64() {
+  Spec spec = Base(/*rotation=*/1, /*rows=*/128);
+  spec.x_shape = {1, 128, 64};
+  spec.out_features = 32;
+  spec.d = 16;
+  spec.weight = Int2PerRow();
+  return MakeCase("capture centered int2 gemm k=64 n=32 rows=128", spec, 509);
+}
+
+inline Case CaptureCenteredInt2GemmK128() {
+  Spec spec = Base(/*rotation=*/2, /*rows=*/128);
+  spec.x_shape = {1, 128, 128};
+  spec.out_features = 32;
+  spec.d = 16;
+  spec.rot_m = true;
+  spec.weight = Int2PerRow();
+  return MakeCase("capture centered int2 gemm k=128 n=32 rows=128", spec, 510);
+}
+
 inline Case CaptureRotatedOneRow() {
   return MakeCase("capture rot_d+rot_m 1 row", Base(2, 1), 505);
 }
@@ -538,6 +578,7 @@ inline std::vector<Case> CaptureCases() {
   return {
       CaptureControlOneRow(),       CaptureControl128Rows(),
       CaptureTensorRtInt4128Rows(), CaptureCenteredInt2128Rows(),
+      CaptureCenteredInt2GemmK64(), CaptureCenteredInt2GemmK128(),
       CaptureRotatedOneRow(),       CaptureRotated128Rows(),
   };
 }
@@ -602,6 +643,45 @@ inline Case ExactCase(const Factor& weight) {
         exact.x.push_back(i == 0 || i >= 5 ? block[i] + row : block[i]);
       }
     }
+  }
+  return exact;
+}
+
+// Exact centered INT2 case at GEMM rows (rows=128, K=64, N=16, unrotated,
+// act_quant="dynamic_int8"): places all four signed 2-bit codes {-2, -1, 0, +1}
+// in all four 2-bit positions of a packed byte (low/high nibbles of both
+// widened INT4 bytes) with every row on the [-64, 63.5] grid (step 0.5, zp 0)
+// so every result is exact in BF16 across all three dynamic_int8 forms.
+inline Case ExactCenteredInt2GemmCase() {
+  Case exact;
+  exact.name = "exact centered int2 gemm rows=128 k=64 n=16";
+  Spec& spec = exact.spec;
+  spec.x_shape = {1, 128, 64};
+  spec.out_features = 16;
+  spec.weight = Int2PerRow();
+  spec.weight.scales.assign(16, 0.125f);
+  std::vector<int> codes(16 * 64, 0);
+  constexpr int kCodes[4] = {-2, -1, 0, 1};
+  for (int o = 0; o < 16; ++o) {
+    const int g = o % 14;
+    for (int slot = 0; slot < 4; ++slot) {
+      codes[o * 64 + 4 * g + slot] = kCodes[(o + slot) % 4];
+    }
+  }
+  spec.weight.bytes = PackCodes(codes, 2);
+  exact.x.assign(128 * 64, 0.0f);
+  for (int row = 0; row < 128; ++row) {
+    const int g = row % 14;
+    exact.x[row * 64 + 4 * g + 0] = 1.0f;
+    exact.x[row * 64 + 4 * g + 1] = 2.0f;
+    exact.x[row * 64 + 4 * g + 2] = 4.0f;
+    exact.x[row * 64 + 4 * g + 3] = 8.0f;
+    exact.x[row * 64 + 4 * ((g + 1) % 14)] =
+        static_cast<float>(2 + 2 * ((row / 14) % 3));
+    // Anchor each row's range to [-64, 63.5] (columns 60..62 have 0 weights).
+    exact.x[row * 64 + 60] = -64.0f;
+    exact.x[row * 64 + 61] = 63.5f;
+    exact.x[row * 64 + 62] = 1.5f;
   }
   return exact;
 }

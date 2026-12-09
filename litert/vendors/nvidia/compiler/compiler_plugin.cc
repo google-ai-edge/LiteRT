@@ -758,11 +758,17 @@ std::string BuildCompilerSdkVersion() {
       // How that composite quantizes its activations for act_quant
       // "dynamic_int8": spec (the default), reference or float.
       "LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_DYNAMIC_INT8",
+      // =0: keep odml.rotated_linear's rotation and dynamic_int8 quantizer as
+      // TensorRT layers instead of the fused CUDA prologue plugin.
+      "LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_PROLOGUE",
       // =0: leave to the CPU the "moe" ops with INT2 experts, with hidden
       // rotation inputs, with INT8 experts (moe_sbr_op.h).
       "LITERT_NVIDIA_TENSORRT_MOE_CINT2",
       "LITERT_NVIDIA_TENSORRT_MOE_HIDDEN_ROTATION",
       "LITERT_NVIDIA_TENSORRT_MOE_INT8",
+      // =0: lower top-level Kronecker rotation chains ahead of "moe" ops as
+      // separate TensorRT ops instead of the CUDA Kronecker rotation plugin.
+      "LITERT_NVIDIA_TENSORRT_MOE_INPUT_ROTATION",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {

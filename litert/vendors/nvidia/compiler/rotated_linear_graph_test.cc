@@ -28,6 +28,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -83,6 +84,18 @@ reference::Form ProcessForm() {
 }
 
 bool Declined() { return !RotatedLinearEnvSwitches().enabled; }
+
+bool ProcessUsesCudaInt2Gemm() {
+  const char* predeq =
+      std::getenv("LITERT_NVIDIA_TENSORRT_PREDEQUANTIZE_FC_WEIGHTS");
+  if (predeq != nullptr && std::strcmp(predeq, "0") == 0) return false;
+  const char* gemm = std::getenv("LITERT_NVIDIA_TENSORRT_CUDA_GEMM");
+  if (gemm != nullptr &&
+      (std::strcmp(gemm, "0") == 0 || std::strcmp(gemm, "gated") == 0)) {
+    return false;
+  }
+  return true;
+}
 
 // The IEEE 754 FLOAT16 bits nearest to `value` (ties to even).
 uint16_t FloatToHalf(float value) {
@@ -167,9 +180,11 @@ std::vector<float> FromEngineBytes(const std::vector<uint8_t>& bytes,
 
 // Compiles the main graph of `model` and runs it on `x` (the values of x in
 // its order). The results of the graph in its order, as floats: empty after
-// a failure, which fails the test.
+// a failure, which fails the test. When `layers_out` is non-null, writes the
+// engine inspector's one-line layer list to it.
 std::vector<std::vector<float>> RunEngine(const Model& model,
-                                          const std::vector<float>& x) {
+                                          const std::vector<float>& x,
+                                          std::string* layers_out = nullptr) {
   const auto* context = LrtGetCompilerContext();
   auto built = BuildTensorRtEngine(
       litert::compiler::Subgraph(context, &model.model->Subgraph(0)));
@@ -189,6 +204,16 @@ std::vector<std::vector<float>> RunEngine(const Model& model,
   if (engine == nullptr) {
     ADD_FAILURE() << "the engine does not load";
     return {};
+  }
+  if (layers_out != nullptr) {
+    std::unique_ptr<nvinfer1::IEngineInspector> inspector(
+        engine->createEngineInspector());
+    if (inspector == nullptr) {
+      ADD_FAILURE() << "no TensorRT engine inspector";
+      return {};
+    }
+    *layers_out = inspector->getEngineInformation(
+        nvinfer1::LayerInformationFormat::kONELINE);
   }
   std::unique_ptr<nvinfer1::IExecutionContext> execution(
       engine->createExecutionContext());
@@ -451,6 +476,97 @@ TEST(RotatedLinearGraphTest, ACenteredWeightIsExactToABf16Unit) {
     // these units.
     const float unit = std::fabs(RoundToBf16(expected[i])) / 128.0f;
     EXPECT_NEAR(y[i], expected[i], unit) << "at " << i;
+  }
+}
+
+// Centered INT2 weights over GEMM rows (rows % 128 == 0, K % 64 == 0,
+// N % 2 == 0) widen to INT4 nibbles and run through the CUDA INT4 GEMM
+// (FP16 tensor-core path at K=64, INT8 tensor-core path at K=128) while
+// non-GEMM shapes (rows=16 or K=32) continue to fall back cleanly.
+TEST(RotatedLinearGraphTest, CenteredInt2GemmRowsUseCudaInt4Gemm) {
+  if (Declined()) GTEST_SKIP() << "the composite is switched off";
+  const bool expect_cuda_gemm = ProcessUsesCudaInt2Gemm();
+
+  for (const Case& c : {rotated_linear_cases::CaptureCenteredInt2128Rows(),
+                        rotated_linear_cases::CaptureCenteredInt2GemmK64(),
+                        rotated_linear_cases::CaptureCenteredInt2GemmK128()}) {
+    SCOPED_TRACE(c.name);
+    const Model model = Build(c.spec);
+    ASSERT_TRUE(model.ok());
+    std::string layers;
+    const std::vector<std::vector<float>> results =
+        RunEngine(model, c.x, &layers);
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_EQ(
+        layers.find("cuda_subbyte_gemv_int2_as_int4_") != std::string::npos,
+        expect_cuda_gemm)
+        << layers;
+    const std::vector<float>& y = results[0];
+    const std::vector<float> expected = c.Expected(ProcessForm());
+    ASSERT_EQ(y.size(), expected.size());
+    const float tolerance = c.tolerance() * LargestMagnitude(expected);
+    for (size_t i = 0; i < y.size(); ++i) {
+      ASSERT_NEAR(y[i], expected[i], tolerance) << "at " << i;
+    }
+    const reference::Linear linear = ReferenceOf(c.spec);
+    if (linear.d > 1) {
+      reference::Linear other = linear;
+      other.rot_d = Transposed(linear.rot_d, linear.d);
+      EXPECT_GT(LargestDifference(y, reference::Evaluate(other, c.x, c.rows(),
+                                                         ProcessForm())),
+                4.0f * tolerance);
+    }
+    if (!linear.rot_m.empty() && linear.m > 1) {
+      reference::Linear other = linear;
+      other.rot_m = Transposed(linear.rot_m, linear.m);
+      EXPECT_GT(LargestDifference(y, reference::Evaluate(other, c.x, c.rows(),
+                                                         ProcessForm())),
+                4.0f * tolerance);
+    }
+  }
+
+  // Exactness check across all 4 INT2 codes {-2, -1, 0, +1} in all 4 2-bit
+  // positions of a byte on the widened INT2->INT4 GEMM path.
+  {
+    const Case exact = rotated_linear_cases::ExactCenteredInt2GemmCase();
+    SCOPED_TRACE(exact.name);
+    const Model model = Build(exact.spec);
+    ASSERT_TRUE(model.ok());
+    std::string layers;
+    const std::vector<std::vector<float>> results =
+        RunEngine(model, exact.x, &layers);
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_EQ(
+        layers.find("cuda_subbyte_gemv_int2_as_int4_") != std::string::npos,
+        expect_cuda_gemm)
+        << layers;
+    const std::vector<float>& y = results[0];
+    const std::vector<float> expected = exact.Expected(ProcessForm());
+    ASSERT_EQ(y.size(), expected.size());
+    for (size_t i = 0; i < y.size(); ++i) {
+      EXPECT_EQ(y[i], expected[i]) << "at " << i;
+    }
+  }
+
+  // Non-GEMM shapes (rows % 128 != 0 and K % 64 != 0) must fall back cleanly.
+  for (const Case& c : {rotated_linear_cases::CenteredInt2NonGemmRows(),
+                        rotated_linear_cases::CenteredInt2NonGemmK()}) {
+    SCOPED_TRACE(c.name);
+    const Model model = Build(c.spec);
+    ASSERT_TRUE(model.ok());
+    std::string layers;
+    const std::vector<std::vector<float>> results =
+        RunEngine(model, c.x, &layers);
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_EQ(layers.find("cuda_subbyte_gemv_int2_as_int4_"), std::string::npos)
+        << layers;
+    const std::vector<float>& y = results[0];
+    const std::vector<float> expected = c.Expected(ProcessForm());
+    ASSERT_EQ(y.size(), expected.size());
+    const float tolerance = c.tolerance() * LargestMagnitude(expected);
+    for (size_t i = 0; i < y.size(); ++i) {
+      ASSERT_NEAR(y[i], expected[i], tolerance) << "at " << i;
+    }
   }
 }
 
