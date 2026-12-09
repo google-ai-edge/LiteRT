@@ -23,6 +23,7 @@ limitations under the License.
 
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/functional/any_invocable.h"  // from @com_google_absl
 #include "absl/log/absl_check.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
@@ -70,6 +71,16 @@ struct MlDriftBuildContext {
   // decode) to skip redundant CPU weight unpacking and rearrangement.
   absl::flat_hash_map<std::string, ml_drift::TensorDescriptor>*
       shared_weight_descriptors = nullptr;
+
+  // Optional callback invoked by custom ops (such as `SparseMoeGatedMlp`) to
+  // register a new shared constant weight descriptor: streams it to an active
+  // persistent weight cache (`on_pack_move`) or uploads it immediately to GPU
+  // (`UploadAndCachePackedWeight`), dropping host bytes right away, inserting
+  // `{name, handle}` into `weight_name_to_handle` when `name` is non-empty,
+  // and returning a dataless `TensorHandle`.
+  absl::AnyInvocable<absl::StatusOr<ml_drift::GpuModelBuilder::TensorHandle>(
+      const std::string&, ml_drift::TensorDescriptor)>
+      upload_or_store_shared_weight;
 
   // True when the weights packed into `shared_weight_descriptors` by this
   // compilation are also persisted for later runs (a persistent weight cache
