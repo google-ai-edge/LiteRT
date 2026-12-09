@@ -457,7 +457,7 @@ TEST(MoeHiddenRotationTest, Int4MoeHooksDecodeVerifyAndPrefill) {
   };
   const std::vector<RunConfig> configs = {
       {1, 0},    // decode FP32
-      {4, 0},    // verify FP32 (tests GroupsRows guard too)
+      {4, 0},    // verify FP32 (plain scales; compact+group_rows tested below)
       {128, 0},  // prefill BF16 padded
       {128, 1},  // prefill BF16 unique_rows
   };
@@ -466,7 +466,7 @@ TEST(MoeHiddenRotationTest, Int4MoeHooksDecodeVerifyAndPrefill) {
     const LiteRtNvidiaMoeShape shape = {cfg.rows,       kTopK,      kExperts,
                                         kModelDim,      kHiddenDim, /*gate=*/1,
                                         cfg.unique_rows};
-    if (!LiteRtNvidiaMoeSupports(&shape)) continue;
+    ASSERT_TRUE(LiteRtNvidiaMoeSupports(&shape));
 
     const std::vector<float> act_f = MakeRandomFloats(
         static_cast<size_t>(cfg.rows) * kModelDim, 800 + cfg.rows, -0.5f, 0.5f);
@@ -617,6 +617,123 @@ TEST(MoeHiddenRotationTest, Int4MoeHooksDecodeVerifyAndPrefill) {
         EXPECT_GT(max_diff_q1, tol);
       }
     }
+  }
+
+  // Exercise GroupsRows guard directly: compact_scales = 1 and group_rows = 1
+  // at rows = 4 must bypass the grouped MMA path so rotation is applied.
+  {
+    auto compact_piece = [](const std::vector<float>& fp32, int32_t rows_p,
+                            int32_t blocks_p) {
+      std::vector<uint8_t> fracs(static_cast<size_t>(rows_p) * blocks_p);
+      std::vector<uint16_t> maxima(static_cast<size_t>(rows_p));
+      for (int32_t r = 0; r < rows_p; ++r) {
+        LiteRtNvidiaCompactScaleRow(
+            fp32.data() + static_cast<size_t>(r) * blocks_p, blocks_p,
+            fracs.data() + static_cast<size_t>(r) * blocks_p, &maxima[r]);
+      }
+      return std::make_pair(std::move(fracs), std::move(maxima));
+    };
+    auto [g_frac, g_max] = compact_piece(gate_s32, gate_rows, model_blocks);
+    auto [u_frac, u_max] = compact_piece(up_s32, gate_rows, model_blocks);
+    auto [d_frac, d_max] = compact_piece(down_s32, down_rows, hidden_blocks);
+    auto d_g_frac = UploadCuda(g_frac);
+    auto d_u_frac = UploadCuda(u_frac);
+    auto d_d_frac = UploadCuda(d_frac);
+    auto d_g_max = UploadCuda(g_max);
+    auto d_u_max = UploadCuda(u_max);
+    auto d_d_max = UploadCuda(d_max);
+
+    constexpr int32_t kVerifyRows = 4;
+    const LiteRtNvidiaMoeShape shape = {
+        kVerifyRows,      kTopK, kExperts, kModelDim, kHiddenDim, /*gate=*/1,
+        /*unique_rows=*/0};
+    ASSERT_TRUE(LiteRtNvidiaMoeSupports(&shape));
+    const std::vector<float> act_f =
+        MakeRandomFloats(kVerifyRows * kModelDim, 955, -0.5f, 0.5f);
+    std::vector<uint16_t> act_bf16(act_f.size());
+    std::vector<float> act_rounded(act_f.size());
+    for (size_t i = 0; i < act_f.size(); ++i) {
+      act_bf16[i] = ref::FloatToBf16Bits(act_f[i]);
+      act_rounded[i] = ref::Bf16BitsToFloat(act_bf16[i]);
+    }
+    std::vector<int32_t> top_idx(kVerifyRows * kTopK);
+    std::vector<float> top_w(kVerifyRows * kTopK);
+    for (int32_t r = 0; r < kVerifyRows; ++r) {
+      top_idx[r * kTopK + 0] = r % kExperts;
+      top_idx[r * kTopK + 1] = (r + 1) % kExperts;
+      top_w[r * kTopK + 0] = 0.6f;
+      top_w[r * kTopK + 1] = 0.4f;
+    }
+    auto d_act = UploadCuda(act_bf16);
+    auto d_idx = UploadCuda(top_idx);
+    auto d_w = UploadCuda(top_w);
+    auto d_ws = AllocateCuda(LiteRtNvidiaMoeWorkspaceBytes(&shape));
+    auto d_out = AllocateCuda(kVerifyRows * kModelDim * sizeof(uint16_t));
+
+    LiteRtNvidiaMoeArena compact_arena = {};
+    compact_arena.gate = static_cast<const uint8_t*>(d_gate.get());
+    compact_arena.up = static_cast<const uint8_t*>(d_up.get());
+    compact_arena.down = static_cast<const uint8_t*>(d_down.get());
+    compact_arena.gate_scales = d_g_frac.get();
+    compact_arena.up_scales = d_u_frac.get();
+    compact_arena.down_scales = d_d_frac.get();
+    compact_arena.gate_scale_max = d_g_max.get();
+    compact_arena.up_scale_max = d_u_max.get();
+    compact_arena.down_scale_max = d_d_max.get();
+    compact_arena.compact_scales = 1;
+    compact_arena.group_rows = 1;
+    compact_arena.hidden_rot_q2 = static_cast<const float*>(d_rot_q2.get());
+    compact_arena.hidden_rot_q1 = static_cast<const float*>(d_rot_q1.get());
+    compact_arena.hidden_rot_d = kD;
+    ASSERT_EQ(
+        LiteRtNvidiaLaunchMoeInt4Block(&shape, &compact_arena, d_act.get(),
+                                       static_cast<const int32_t*>(d_idx.get()),
+                                       static_cast<const float*>(d_w.get()),
+                                       static_cast<const float*>(d_pes.get()),
+                                       d_ws.get(), d_out.get(), nullptr),
+        cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    std::vector<uint16_t> out(kVerifyRows * kModelDim);
+    ASSERT_EQ(cudaMemcpy(out.data(), d_out.get(), out.size() * sizeof(uint16_t),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+
+    ref::MoeRefParams rp;
+    rp.rows = kVerifyRows;
+    rp.top_k = kTopK;
+    rp.experts = kExperts;
+    rp.model_dim = kModelDim;
+    rp.hidden_dim = kHiddenDim;
+    rp.gate_mode = 1;
+    rp.weight_encoding = ref::WeightEncoding::kInt4;
+    rp.gate_scale_cols = model_blocks;
+    rp.up_scale_cols = model_blocks;
+    rp.down_scale_cols = hidden_blocks;
+    rp.hidden_rot_d = kD;
+    rp.hidden_rot_q2 = rot_q2.data();
+    rp.hidden_rot_q1 = rot_q1.data();
+    const std::vector<float> expected =
+        ref::EvalMoeOp(rp, act_rounded, top_idx, top_w, gate_w.data(),
+                       gate_s32.data(), up_w.data(), up_s32.data(),
+                       down_w.data(), down_s32.data(), per_expert_scale.data());
+    ref::MoeRefParams rp_unrot = rp;
+    rp_unrot.hidden_rot_d = 0;
+    rp_unrot.hidden_rot_q2 = nullptr;
+    rp_unrot.hidden_rot_q1 = nullptr;
+    const std::vector<float> unrot =
+        ref::EvalMoeOp(rp_unrot, act_rounded, top_idx, top_w, gate_w.data(),
+                       gate_s32.data(), up_w.data(), up_s32.data(),
+                       down_w.data(), down_s32.data(), per_expert_scale.data());
+    float max_abs = 0.0f;
+    for (float v : expected) max_abs = std::max(max_abs, std::fabs(v));
+    const float tol = std::max(0.05f, 0.05f * max_abs);
+    float max_diff_unrot = 0.0f;
+    for (size_t i = 0; i < expected.size(); ++i) {
+      const float v = ref::Bf16BitsToFloat(out[i]);
+      EXPECT_NEAR(v, expected[i], tol) << "idx=" << i;
+      max_diff_unrot = std::max(max_diff_unrot, std::fabs(v - unrot[i]));
+    }
+    EXPECT_GT(max_diff_unrot, tol);
   }
 }
 

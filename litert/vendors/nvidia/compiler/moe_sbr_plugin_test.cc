@@ -499,7 +499,7 @@ TEST(MoeSbrPluginTest, CenteredAndSymmetricInt2BitIdenticalToEquivalentInt4) {
         for (int32_t rows : {1, 4, 128}) {
           const LiteRtNvidiaMoeShape shape = {
               rows, e.top_k, e.experts, e.model_dim, e.hidden_dim, e.gate};
-          if (!LiteRtNvidiaMoeSupports(&shape)) continue;
+          ASSERT_TRUE(LiteRtNvidiaMoeSupports(&shape));
 
           std::mt19937 rng(500 + rows);
           std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
@@ -566,10 +566,10 @@ TEST(MoeSbrPluginTest, HiddenRotationIdentityAndNonSymmetricOrthogonal) {
   const std::vector<float> rot_q1_t = TransposeMatrix(rot_q1, kM);
   const std::vector<float> per_expert_scale = {1.0f, 0.8f, 1.15f, 0.6f};
 
-  for (int32_t rows : {1, 128}) {
+  for (int32_t rows : {1, 4, 8, 128}) {
     const LiteRtNvidiaMoeShape shape = {rows,        e.top_k,      e.experts,
                                         e.model_dim, e.hidden_dim, e.gate};
-    if (!LiteRtNvidiaMoeSupports(&shape)) continue;
+    ASSERT_TRUE(LiteRtNvidiaMoeSupports(&shape));
 
     std::mt19937 rng(1200 + rows);
     std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
@@ -774,10 +774,24 @@ TEST(MoeSbrPluginTest, SerializationInvariantsAndCreatorRoundTrip) {
     const std::vector<float> pes = {1.0f, 1.0f, 1.0f, 1.0f};
     const std::vector<float> q2 = MakeOrthogonal(32, 41);
     const std::vector<float> q1 = MakeOrthogonal(4, 42);
-    EXPECT_EQ(RunLogitsPlugin(orig.get(), 1, e.model_dim, e.experts,
-                              e.hidden_dim, x, logits, pes, 32, &q2, &q1),
+    ExpectNonSymmetric(q2, 32);
+    ExpectNonSymmetric(q1, 4);
+    const std::vector<float> q2_t = TransposeMatrix(q2, 32);
+    const std::vector<float> q1_t = TransposeMatrix(q1, 4);
+    const std::vector<uint16_t> orig_out =
+        RunLogitsPlugin(orig.get(), 1, e.model_dim, e.experts, e.hidden_dim, x,
+                        logits, pes, 32, &q2, &q1);
+    const std::vector<uint16_t> restored_out =
+        RunLogitsPlugin(restored.get(), 1, e.model_dim, e.experts, e.hidden_dim,
+                        x, logits, pes, 32, &q2, &q1);
+    EXPECT_EQ(orig_out, restored_out);
+    // Transpose controls on the restored plugin.
+    EXPECT_NE(restored_out,
               RunLogitsPlugin(restored.get(), 1, e.model_dim, e.experts,
-                              e.hidden_dim, x, logits, pes, 32, &q2, &q1));
+                              e.hidden_dim, x, logits, pes, 32, &q2_t, &q1));
+    EXPECT_NE(restored_out,
+              RunLogitsPlugin(restored.get(), 1, e.model_dim, e.experts,
+                              e.hidden_dim, x, logits, pes, 32, &q2, &q1_t));
   }
 
   // Invalid configurations are rejected.
@@ -800,6 +814,14 @@ TEST(MoeSbrPluginTest, SerializationInvariantsAndCreatorRoundTrip) {
     bad.hidden_rot_d = 7;  // does not divide 128
     EXPECT_EQ(CreateMoePlugin(e.experts, e.top_k, e.model_dim, e.hidden_dim,
                               e.gate, bad),
+              nullptr);
+  }
+  {
+    // Extensions cannot be combined with fused-router / block forms.
+    MoeExpertSource bad = src_i2_rot;
+    bad.router_scale_type = 0;
+    EXPECT_EQ(CreateMoePlugin(e.experts, e.top_k, e.model_dim, e.hidden_dim,
+                              e.gate, bad, /*routed=*/true, /*norm_eps=*/1e-6f),
               nullptr);
   }
 }

@@ -137,62 +137,19 @@ inline bool ReadRotationIndex(flexbuffers::Reference ref, int32_t num_inputs,
   return true;
 }
 
-// Checks whether a tensor is a single-element constant equal to 1.0f.
-inline bool IsUnitScalarConstant(const litert::compiler::Tensor& tensor) {
-  if (!tensor.HasWeights() || tensor.DefiningOp().has_value()) return false;
-  const auto type = tensor.RankedTensorType();
-  if (!type) return false;
-  const auto elems = type->Layout().NumElements();
-  if (!elems || *elems != 1) return false;
-  const auto bytes = tensor.Weights().Bytes();
-  if (tensor.ElementType() == litert::ElementType::Float32) {
-    if (bytes.size() != sizeof(float)) return false;
-    float v = 0.0f;
-    std::memcpy(&v, bytes.data(), sizeof(v));
-    return v == 1.0f;
-  }
-  if (tensor.ElementType() == litert::ElementType::Float16) {
-    if (bytes.size() != sizeof(uint16_t)) return false;
-    uint16_t bits = 0;
-    std::memcpy(&bits, bytes.data(), sizeof(bits));
-    return MoeHalfBitsToFloat(bits) == 1.0f;
-  }
-  return false;
-}
-
-// Validates a weight tensor's quantization record and extracts its effective
-// float zero point `z` (0.0f or -0.5f for INT2). Returns nullptr on success or
-// a reject token.
+// Extracts the effective float zero point `z` (0.0f or -0.5f for INT2) from a
+// weight tensor's blockwise quantization record without consulting its scale
+// tensor (the piece's scales always come from inputs[4,6,8]). For per-tensor,
+// per-axis, or absent records nothing is read and z = 0.0f. Returns nullptr on
+// success or a reject token (`zero_point_tensor` / `zero_point_value`).
 inline const char* ValidateWeightRecord(const litert::compiler::Tensor& weights,
-                                        const litert::compiler::Tensor& scales,
                                         const std::string& weight_type,
                                         float* zp_out) {
   *zp_out = 0.0f;
-  const LiteRtQuantizationTypeId qtype = weights.QTypeId();
-  if (qtype == kLiteRtQuantizationNone) {
+  if (weights.QTypeId() != kLiteRtQuantizationBlockWise) {
     return nullptr;
   }
-  if (qtype == kLiteRtQuantizationPerTensor) {
-    const LiteRtQuantizationPerTensor q = weights.PerTensorQuantization();
-    return (q.scale == 1.0f && q.zero_point == 0) ? nullptr : "weight_record";
-  }
-  if (qtype != kLiteRtQuantizationBlockWise) {
-    return "weight_record";
-  }
-  // INT8 experts allow only no record or unit per-tensor (1.0, 0).
-  if (weight_type == "int8") {
-    return "weight_record";
-  }
   const LiteRtQuantizationBlockWise bw = weights.BlockWiseQuantization();
-  if (bw.scales == nullptr) {
-    return "weight_record";
-  }
-  if (bw.scales != scales.Get()) {
-    const litert::compiler::Tensor rec_scale(weights.Context(), bw.scales);
-    if (!IsUnitScalarConstant(rec_scale)) {
-      return "weight_record";
-    }
-  }
   if (bw.zero_points == nullptr) {
     return nullptr;
   }
@@ -294,6 +251,36 @@ inline bool ReadMoeRotationMatrix(const litert::compiler::Tensor& tensor,
     (*values)[i] = MoeHalfBitsToFloat(bits);
   }
   return true;
+}
+
+// Returns true when a CUSTOM "moe" op uses any extension beyond HEAD's plain
+// 10-input INT4 form: input count != 10, a non-"int4" weight_type string, or
+// either hidden rotation input index key present. Ops whose custom options do
+// not decode return false so HEAD's parser decides.
+inline bool MoeOpHasNewForm(const litert::compiler::Op& op) {
+  if (op.Code() != kLiteRtOpCodeTflCustom) return false;
+  const auto code = op.CustomCode();
+  if (!code || *code != kMoeCustomCode) return false;
+  if (op.Inputs().size() != 10) return true;
+  const auto options = op.CustomOptions();
+  if (!options || options->empty() ||
+      !flexbuffers::VerifyBuffer(options->data(), options->size())) {
+    return false;
+  }
+  const flexbuffers::Reference root =
+      flexbuffers::GetRoot(options->data(), options->size());
+  if (!root.IsMap()) return false;
+  const flexbuffers::Map map = root.AsMap();
+  if (map.IsTheEmptyMap()) return false;
+  const flexbuffers::Reference wt = map["weight_type"];
+  if (!wt.IsNull() && wt.IsString() && wt.AsString().str() != "int4") {
+    return true;
+  }
+  if (!map["hidden_rot_q2_input_index"].IsNull() ||
+      !map["hidden_rot_q1_input_index"].IsNull()) {
+    return true;
+  }
+  return false;
 }
 
 // Parses and validates a CUSTOM "moe" op (pure CPU, no TensorRT/CUDA).
@@ -531,7 +518,7 @@ inline const char* ParseMoeSbr(const litert::compiler::Op& op,
 
     float piece_zp = 0.0f;
     if (const char* rec_err = moe_sbr_internal::ValidateWeightRecord(
-            weights, scales, weight_type, &piece_zp);
+            weights, weight_type, &piece_zp);
         rec_err != nullptr) {
       return rec_err;
     }

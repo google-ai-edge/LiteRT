@@ -519,14 +519,13 @@ TEST(MoeSbrOpTest, AcceptsAndRejectsInt8Forms) {
     sw.int8 = false;
     EXPECT_STREQ(ParseMoeSbr(f.Build(), sw, nullptr), "switch_off_int8");
   }
-  // INT8 rejects blockwise and non-unit per-tensor records.
-  for (RecordKind bad :
-       {RecordKind::kBlockWiseSpec, RecordKind::kBlockWiseOneUnit,
-        RecordKind::kPerTensorBadScale, RecordKind::kPerTensorBadZp}) {
+  // INT8 rejects blockwise non-zero zero points.
+  {
     MoeFixture f;
-    f.SetInt8Defaults(bad);
+    f.SetInt8Defaults(RecordKind::kBlockWiseSpec);
+    for (int p = 0; p < 3; ++p) f.zp[p] = FloatZp({-0.5f});
     EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
-                 "weight_record");
+                 "zero_point_value");
   }
 }
 
@@ -719,15 +718,21 @@ TEST(MoeSbrOpTest, RejectsInvalidZeroPointsRecordsDtypesAndOptions) {
     EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
                  "zero_point_mismatch");
   }
-  // Bad weight records.
-  for (RecordKind bad :
+  // Record scales are ignored (real scales come from inputs[4,6,8]); even
+  // non-unit or separate record scale tensors are accepted when zp is valid.
+  for (RecordKind rec :
        {RecordKind::kPerTensorBadScale, RecordKind::kPerTensorBadZp,
         RecordKind::kPerChannel, RecordKind::kBlockWiseOneBad,
         RecordKind::kBlockWiseNullScale, RecordKind::kBlockWiseTwoElemScale}) {
     MoeFixture f;
-    f.SetInt2Defaults(bad, -0.5f);
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
-                 "weight_record");
+    f.SetInt2Defaults(rec, -0.5f);
+    ParsedMoeOp parsed;
+    EXPECT_EQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, &parsed), nullptr);
+    const bool is_blockwise = rec == RecordKind::kBlockWiseOneBad ||
+                              rec == RecordKind::kBlockWiseNullScale ||
+                              rec == RecordKind::kBlockWiseTwoElemScale;
+    EXPECT_EQ(parsed.weight_encoding,
+              is_blockwise ? kMoeWeightsCenteredInt2 : kMoeWeightsInt2);
   }
   // weight_type and tensor dtype disagree; mixed piece dtypes.
   {
@@ -836,13 +841,21 @@ TEST(MoeSbrOpTest, Int2ReencodingLutGoldenVectorRandomAndScaleHalving) {
   EXPECT_EQ(out[0], 0x31u);
   EXPECT_EQ(out[1], 0xFDu);
 
-  // All 256 bytes for both centered and symmetric tables vs scalar definition.
+  // All 256 bytes for both centered and symmetric tables derived independently
+  // per 2-bit input and 4-bit output nibble from the spec definition.
   for (bool centered : {false, true}) {
     const auto& table = MoeInt2ToInt4Table(centered);
     for (int b = 0; b < 256; ++b) {
-      const uint16_t expected =
-          MoeReencodeInt2ByteScalar(static_cast<uint8_t>(b), centered);
-      EXPECT_EQ(table[b], expected);
+      const uint16_t word = table[b];
+      for (int lane = 0; lane < 4; ++lane) {
+        const int bits2 = (b >> (2 * lane)) & 0x3;
+        const int q = bits2 >= 2 ? bits2 - 4 : bits2;
+        const int expected_code = centered ? (2 * q + 1) : q;
+        const int nib = (word >> (4 * lane)) & 0xf;
+        const int decoded = nib >= 8 ? nib - 16 : nib;
+        EXPECT_EQ(decoded, expected_code)
+            << "centered=" << centered << " byte=" << b << " lane=" << lane;
+      }
     }
   }
 
@@ -900,6 +913,149 @@ TEST(MoeSbrOpTest, ReadMoeRotationMatrixFloat32AndFloat16) {
       litert::compiler::Tensor(LrtGetCompilerContext(), &t16), &got16));
   ASSERT_EQ(got16.size(), 4u);
   for (int i = 0; i < 4; ++i) EXPECT_EQ(got16[i], f32_vals[i]);
+}
+
+TEST(MoeSbrOpTest,
+     AcceptsClonedOpsAcrossAllRecordFormsAndRejectsModifiedScale) {
+  auto clone_op_into_new_subgraph = [](MoeFixture& f) -> litert::compiler::Op {
+    auto& cloned_sg = f.model.EmplaceSubgraph();
+    auto& cloned_op = litert::internal::MakeClone(cloned_sg, *f.op);
+    for (LiteRtTensorT* in : f.op->Inputs()) {
+      auto cloned_in = litert::internal::MakeClone(cloned_sg, *in);
+      EXPECT_TRUE(cloned_in.HasValue());
+      litert::internal::AttachInput(*cloned_in, cloned_op);
+    }
+    for (LiteRtTensorT* out : f.op->Outputs()) {
+      auto cloned_out = litert::internal::MakeClone(cloned_sg, *out);
+      EXPECT_TRUE(cloned_out.HasValue());
+      litert::internal::AttachOutput(*cloned_out, cloned_op);
+    }
+    return litert::compiler::Op(LrtGetCompilerContext(), &cloned_op);
+  };
+
+  // Spec-form INT4 with FP16 blockwise-32 scales (the public-file form):
+  // MakeClone creates distinct scale tensor handles for bw.scales vs op inputs.
+  {
+    MoeFixture f;
+    f.per_row_scales = false;
+    for (int p = 0; p < 3; ++p) {
+      f.scale_dtype[p] = kLiteRtElementTypeFloat16;
+      f.record[p] = RecordKind::kBlockWiseSpec;
+    }
+    const litert::compiler::Op orig = f.Build();
+    EXPECT_EQ(ParseMoeSbr(orig, MoeSbrSwitches{}, nullptr), nullptr);
+    const litert::compiler::Op cloned = clone_op_into_new_subgraph(f);
+    ASSERT_NE(cloned.Inputs()[3].BlockWiseQuantization().scales,
+              cloned.Inputs()[4].Get());
+    ParsedMoeOp parsed;
+    EXPECT_EQ(ParseMoeSbr(cloned, MoeSbrSwitches{}, &parsed), nullptr);
+    EXPECT_EQ(parsed.weight_encoding, kMoeWeightsInt4);
+    EXPECT_EQ(parsed.scale_type, 1);
+  }
+
+  // Spec-form centered INT2 survives MakeClone.
+  {
+    MoeFixture f;
+    f.SetInt2Defaults(RecordKind::kBlockWiseSpec, -0.5f);
+    const litert::compiler::Op orig = f.Build();
+    EXPECT_EQ(ParseMoeSbr(orig, MoeSbrSwitches{}, nullptr), nullptr);
+    const litert::compiler::Op cloned = clone_op_into_new_subgraph(f);
+    ASSERT_NE(cloned.Inputs()[3].BlockWiseQuantization().scales,
+              cloned.Inputs()[4].Get());
+    ParsedMoeOp parsed;
+    EXPECT_EQ(ParseMoeSbr(cloned, MoeSbrSwitches{}, &parsed), nullptr);
+    EXPECT_EQ(parsed.weight_encoding, kMoeWeightsCenteredInt2);
+  }
+
+  // One-block unit record, per-tensor unit, and none survive MakeClone.
+  for (RecordKind rec : {RecordKind::kNone, RecordKind::kPerTensorUnit,
+                         RecordKind::kBlockWiseOneUnit}) {
+    MoeFixture f;
+    if (rec == RecordKind::kBlockWiseOneUnit) {
+      f.SetInt2Defaults(rec, -0.5f);
+    } else {
+      for (int p = 0; p < 3; ++p) f.record[p] = rec;
+    }
+    EXPECT_EQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr), nullptr);
+    EXPECT_EQ(
+        ParseMoeSbr(clone_op_into_new_subgraph(f), MoeSbrSwitches{}, nullptr),
+        nullptr);
+  }
+
+  // Cloned blockwise record whose zero point is invalid still rejects.
+  {
+    MoeFixture f;
+    f.SetInt2Defaults(RecordKind::kBlockWiseSpec, -0.5f);
+    EXPECT_EQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr), nullptr);
+    auto& cloned_sg = f.model.EmplaceSubgraph();
+    auto& cloned_op = litert::internal::MakeClone(cloned_sg, *f.op);
+    for (LiteRtTensorT* in : f.op->Inputs()) {
+      auto cloned_in = litert::internal::MakeClone(cloned_sg, *in);
+      ASSERT_TRUE(cloned_in.HasValue());
+      litert::internal::AttachInput(*cloned_in, cloned_op);
+    }
+    for (LiteRtTensorT* out : f.op->Outputs()) {
+      auto cloned_out = litert::internal::MakeClone(cloned_sg, *out);
+      ASSERT_TRUE(cloned_out.HasValue());
+      litert::internal::AttachOutput(*cloned_out, cloned_op);
+    }
+    LiteRtTensorT* cloned_zp =
+        cloned_op.Inputs()[3]->Qparams().second.block_wise.zero_points;
+    const float bad_zp = 0.5f;
+    SetWeightsFromOwnedBuffer(
+        cloned_zp->Weights(),
+        litert::OwningBufferRef<uint8_t>(
+            reinterpret_cast<const uint8_t*>(&bad_zp), sizeof(bad_zp)));
+    const litert::compiler::Op cloned(LrtGetCompilerContext(), &cloned_op);
+    EXPECT_STREQ(ParseMoeSbr(cloned, MoeSbrSwitches{}, nullptr),
+                 "zero_point_value");
+  }
+}
+
+TEST(MoeSbrOpTest, MoeOpHasNewFormDistinguishesPlainInt4FromExtensions) {
+  // Plain 10-input INT4 (and corrupt options) stay on HEAD's parse path.
+  {
+    MoeFixture f;
+    EXPECT_FALSE(MoeOpHasNewForm(f.Build()));
+  }
+  {
+    MoeFixture f;
+    f.corrupt_options = true;
+    EXPECT_FALSE(MoeOpHasNewForm(f.Build()));
+  }
+  {
+    MoeFixture f;
+    f.empty_options = true;
+    EXPECT_FALSE(MoeOpHasNewForm(f.Build()));
+  }
+  // INT2, INT8, 11-/12-input rotation, and unindexed extra inputs take new
+  // path.
+  {
+    MoeFixture f;
+    f.SetInt2Defaults();
+    EXPECT_TRUE(MoeOpHasNewForm(f.Build()));
+  }
+  {
+    MoeFixture f;
+    f.SetInt8Defaults();
+    EXPECT_TRUE(MoeOpHasNewForm(f.Build()));
+  }
+  {
+    MoeFixture f;
+    f.extra_inputs = 1;
+    f.q2_index = 10;
+    EXPECT_TRUE(MoeOpHasNewForm(f.Build()));
+  }
+  {
+    MoeFixture f;
+    f.extra_inputs = 1;  // 11 inputs without index
+    EXPECT_TRUE(MoeOpHasNewForm(f.Build()));
+  }
+  {
+    MoeFixture f;
+    f.q1_index = 10;  // rotation key present on 10-input op
+    EXPECT_TRUE(MoeOpHasNewForm(f.Build()));
+  }
 }
 
 }  // namespace

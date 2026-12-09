@@ -293,6 +293,10 @@ TEST(MoeSbrReferenceTest,
   const std::vector<float> per_expert_scale = {1.1f, 0.9f, 1.25f, 0.8f};
   const std::vector<float> q2 = MakeRandomMatrix(kD, kD, 22);
   const std::vector<float> q1 = MakeRandomMatrix(kM, kM, 33);
+  ExpectNonSymmetric(q2, kD);
+  ExpectNonSymmetric(q1, kM);
+  const std::vector<float> q2_t = TransposeMatrix(q2, kD);
+  const std::vector<float> q1_t = TransposeMatrix(q1, kM);
 
   std::vector<uint8_t> gate_w2(kHiddenDim * kExperts * kModelDim / 4);
   std::vector<uint8_t> up_w2(kHiddenDim * kExperts * kModelDim / 4);
@@ -403,6 +407,20 @@ TEST(MoeSbrReferenceTest,
     for (size_t i = 0; i < brute.size(); ++i) {
       EXPECT_NEAR(out_int2[i], brute[i], 1e-4f);
     }
+
+    // Control: transposing q2 or q1 must change EvalMoeOp output.
+    MoeRefParams p_q2_t = p_int2;
+    p_q2_t.hidden_rot_q2 = q2_t.data();
+    EXPECT_NE(out_int2, EvalMoeOp(p_q2_t, act, top_indices, top_weights,
+                                  gate_w2.data(), gate_s.data(), up_w2.data(),
+                                  up_s.data(), down_w2.data(), down_s.data(),
+                                  per_expert_scale.data()));
+    MoeRefParams p_q1_t = p_int2;
+    p_q1_t.hidden_rot_q1 = q1_t.data();
+    EXPECT_NE(out_int2, EvalMoeOp(p_q1_t, act, top_indices, top_weights,
+                                  gate_w2.data(), gate_s.data(), up_w2.data(),
+                                  up_s.data(), down_w2.data(), down_s.data(),
+                                  per_expert_scale.data()));
   }
 }
 

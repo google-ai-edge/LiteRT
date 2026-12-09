@@ -120,6 +120,7 @@ constexpr char kHiddenRotQ1Field[] = "hidden_rot_q1";
 constexpr int kMaxExtraFields = 7;
 constexpr int kCreatorFields = kFields + 8;
 constexpr int kPieces = 14;
+static_assert(kMoeHiddenRotationMaxDim == kLiteRtNvidiaMoeHiddenRotationMaxDim);
 
 constexpr size_t kArenaAlignment = 256;
 // A loading thread's two page-locked buffers, and the block scales it reads
