@@ -5,7 +5,7 @@ same CLI invocation, the same run directory (meta.json, cli.log, gpu.tsv; time.j
 of GNU time), so report/tables.tool reads both alike.
 
 usage: bench.tool --model e2b|e4b|12b|26b|qwen27b|FILE --out DIR [options]
-  --workload short|8k|16k|30k|32k|128k|256k   (default short; workloads.json)
+  --workload short|4k|8k|16k|30k|32k|64k|128k|256k   (default short; workloads.json)
   --metric latency|memory|verify|cold         (default latency)
   --mtp                                       speculative decoding with the model's drafter
   --prompt-file FILE                          real text instead of synthetic tokens

@@ -67,10 +67,11 @@
 //     QUANTIZE (INT8, the scale out_scale, zero point 0), DEQUANTIZE
 //
 // A FULLY_CONNECTED reads its factor, an operand of the composite, in one of
-// two ways. With act_quant dynamic_int8, a quantized factor directly, with
-// asymmetric_quantize_inputs: the hybrid product, which quantizes its input
-// rows. With the other values of act_quant, a quantized factor through a
-// DEQUANTIZE: a float product. A float factor directly, with either.
+// two ways. With act_quant dynamic_int8, a quantized factor directly (with
+// asymmetric_quantize_inputs either true for asymmetric dynamic INT8 or false
+// for symmetric dynamic INT8, both hybrid products in TFLite). With the other
+// values of act_quant, a quantized factor through a DEQUANTIZE: a float
+// product. A float factor directly, with either.
 //
 // Every model with the composite that the plugin was written against has
 // act_quant dynamic_int8 without bias and out_scale; the forms of the other
@@ -255,21 +256,16 @@ inline bool IsPlainProduct(const litert::compiler::Op& fc, size_t num_inputs) {
 inline bool ProductReadsOperand(const litert::compiler::Op& fc,
                                 const litert::compiler::Tensor& operand,
                                 bool dynamic_int8, size_t* ops) {
-  const LiteRtCompilerContext* ctx = fc.ctx();
   const litert::compiler::Tensor factor = fc.Inputs()[1];
   const bool quantized = !IsFloatType(operand.ElementType());
   if (factor.Get() == operand.Get()) {
     if (!quantized) {
       return true;
     }
-    bool asymmetric = false;
-    return dynamic_int8 &&
-           LITERT_ABI_HAS_API(
-               ctx, /*req_major=*/1,
-               get_fully_connected_asymmetric_quantize_input_option) &&
-           ctx->get_fully_connected_asymmetric_quantize_input_option(
-               fc.Get(), &asymmetric) == kLiteRtStatusOk &&
-           asymmetric;
+    // A direct quantized factor on a float-input FULLY_CONNECTED is TFLite's
+    // hybrid dynamic-INT8 product (asymmetric when asymmetric_quantize_inputs
+    // is true, symmetric when false).
+    return dynamic_int8;
   }
   const auto dequantize = Producer(factor, kLiteRtOpCodeTflDequantize);
   if (!dequantize || !quantized || dynamic_int8 ||
@@ -384,12 +380,14 @@ inline const char* MatchRotatedLinearDecomposition(
     return detail::kDecompositionForm;
   }
 
-  // The term of a centered weight: required of an INT2 weight, and of no
-  // other.
+  // The term of a centered weight: required when an INT2 weight declares zero
+  // points of 0, and forbidden otherwise (including when the weight's own
+  // blockwise record already declares zero_point = -0.5).
+  const bool expect_tail = op.CenteredWeight() && !op.weight_centered_record;
   std::optional<Tensor> summed;
   if (const auto add = detail::Producer(value, kLiteRtOpCodeTflAdd);
       add.has_value()) {
-    if (!op.CenteredWeight() || !dynamic_int8 || op.bias_input >= 0 ||
+    if (!expect_tail || !dynamic_int8 || op.bias_input >= 0 ||
         op.out_scale > 0.0f || add->Inputs().size() != 2 ||
         !detail::NoFusedActivation(*add,
                                    ctx->get_add_fused_activation_option)) {
@@ -435,7 +433,7 @@ inline const char* MatchRotatedLinearDecomposition(
       return detail::kDecompositionTail;
     }
     out->centered_tail = true;
-  } else if (op.CenteredWeight()) {
+  } else if (expect_tail) {
     return detail::kDecompositionTail;
   }
 
@@ -464,7 +462,10 @@ inline const char* MatchRotatedLinearDecomposition(
     return detail::kDecompositionForm;
   }
 
-  // The rotation, from its last op back to x.
+  // The rotation, from its last op back to x. Both the flattened rank-2 form
+  // (RESHAPE around each rotation FC) and the rank-4 form (keep_num_dims
+  // rotation FCs directly on [.., m, d] / [.., d, m] without intermediate
+  // RESHAPEs) are accepted.
   if (op.rot_d_input >= 0) {
     const int32_t d = op.rot_d;
     const int32_t m = op.rot_m;
@@ -475,17 +476,23 @@ inline const char* MatchRotatedLinearDecomposition(
     if (op.rot_m_input >= 0) {
       if (!detail::EndsWith(detail::StaticDims(value), m, d) ||
           !detail::StepBackOverSwap(&value, &ops) ||
-          !detail::EndsWith(detail::StaticDims(value), d, m) ||
-          !detail::StepBackOverReshape(&value, &ops) ||
-          !detail::StepBackOverRotation(&value, operands[op.rot_m_input], m,
-                                        dynamic_int8, &ops) ||
-          !detail::StepBackOverReshape(&value, &ops) ||
-          !detail::EndsWith(detail::StaticDims(value), d, m) ||
-          !detail::StepBackOverSwap(&value, &ops) ||
-          !detail::EndsWith(detail::StaticDims(value), m, d) ||
-          !detail::StepBackOverReshape(&value, &ops)) {
+          !detail::EndsWith(detail::StaticDims(value), d, m)) {
         return detail::kDecompositionForm;
       }
+      const bool flat_m = detail::StepBackOverReshape(&value, &ops);
+      if (!detail::StepBackOverRotation(&value, operands[op.rot_m_input], m,
+                                        dynamic_int8, &ops)) {
+        return detail::kDecompositionForm;
+      }
+      if (flat_m && !detail::StepBackOverReshape(&value, &ops)) {
+        return detail::kDecompositionForm;
+      }
+      if (!detail::EndsWith(detail::StaticDims(value), d, m) ||
+          !detail::StepBackOverSwap(&value, &ops) ||
+          !detail::EndsWith(detail::StaticDims(value), m, d)) {
+        return detail::kDecompositionForm;
+      }
+      detail::StepBackOverReshape(&value, &ops);
     }
     if (!detail::StepBackOverRotation(&value, operands[op.rot_d_input], d,
                                       dynamic_int8, &ops) ||
@@ -510,7 +517,7 @@ inline const char* RotatedLinearDecompositionReason(
     const litert::compiler::Op& composite, const RotatedLinearOp& op) {
   const auto body = CompositeDecomposition(composite);
   if (!body.has_value()) {
-    return op.CenteredWeight()
+    return (op.CenteredWeight() && !op.weight_centered_record)
                ? rotated_linear_internal::kDecompositionUnavailable
                : nullptr;
   }

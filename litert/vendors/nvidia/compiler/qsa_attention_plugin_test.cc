@@ -188,20 +188,22 @@ TEST(QsaAttentionPluginTest, AnEngineKeepsTheScalesAndOneBuiltBeforeHasNone) {
   const auto source = OfInt8Caches();
   ASSERT_NE(source, nullptr);
   const nvinfer1::PluginFieldCollection* fields = Fields(source.get());
-  ASSERT_EQ(fields->nbFields, 5);
+  ASSERT_EQ(fields->nbFields, 6);
   EXPECT_STREQ(fields->fields[2].name, "k_scale_bits");
   EXPECT_STREQ(fields->fields[3].name, "v_scale_bits");
   EXPECT_STREQ(fields->fields[4].name, "int8_tiled");
+  EXPECT_STREQ(fields->fields[5].name, "has_mask_rows");
   EXPECT_EQ(Field(fields, 2), Bits(kKeyScale));
   EXPECT_EQ(Field(fields, 3), Bits(kValueScale));
   EXPECT_EQ(Field(fields, 4), 0);
+  EXPECT_EQ(Field(fields, 5), 0);
 
   const std::unique_ptr<nvinfer1::IPluginV3> copy(
       creator->createPlugin("copy", fields, nvinfer1::TensorRTPhase::kRUNTIME));
   ASSERT_NE(copy, nullptr);
   const nvinfer1::PluginFieldCollection* copied = Fields(copy.get());
-  ASSERT_EQ(copied->nbFields, 5);
-  for (int i = 0; i < 5; ++i) {
+  ASSERT_EQ(copied->nbFields, 6);
+  for (int i = 0; i < 6; ++i) {
     EXPECT_STREQ(copied->fields[i].name, fields->fields[i].name);
     EXPECT_EQ(Field(copied, i), Field(fields, i)) << fields->fields[i].name;
   }
@@ -209,7 +211,7 @@ TEST(QsaAttentionPluginTest, AnEngineKeepsTheScalesAndOneBuiltBeforeHasNone) {
   EXPECT_FALSE(Takes(copy.get(), nvinfer1::DataType::kHALF));
 
   // An engine built before the scales existed has the first two fields
-  // alone: float caches, int8_tiled = 0.
+  // alone: float caches, int8_tiled = 0, has_mask_rows = 0.
   const nvinfer1::PluginFieldCollection before{2, fields->fields};
   const std::unique_ptr<nvinfer1::IPluginV3> old(
       creator->createPlugin("old", &before, nvinfer1::TensorRTPhase::kRUNTIME));
@@ -219,6 +221,7 @@ TEST(QsaAttentionPluginTest, AnEngineKeepsTheScalesAndOneBuiltBeforeHasNone) {
   EXPECT_EQ(Field(Fields(old.get()), 2), 0);
   EXPECT_EQ(Field(Fields(old.get()), 3), 0);
   EXPECT_EQ(Field(Fields(old.get()), 4), 0);
+  EXPECT_EQ(Field(Fields(old.get()), 5), 0);
   EXPECT_TRUE(Takes(old.get(), nvinfer1::DataType::kHALF));
   EXPECT_FALSE(Takes(old.get(), nvinfer1::DataType::kINT8));
 
@@ -232,9 +235,10 @@ TEST(QsaAttentionPluginTest, AnEngineKeepsTheScalesAndOneBuiltBeforeHasNone) {
   ASSERT_NE(tiled_fast, nullptr);
   const nvinfer1::PluginFieldCollection* tiled_fast_fields =
       Fields(tiled_fast.get());
-  ASSERT_EQ(tiled_fast_fields->nbFields, 5);
+  ASSERT_EQ(tiled_fast_fields->nbFields, 6);
   EXPECT_EQ(Field(tiled_fast_fields, 1), 0);
   EXPECT_EQ(Field(tiled_fast_fields, 4), 1);
+  EXPECT_EQ(Field(tiled_fast_fields, 5), 0);
 
   const std::unique_ptr<nvinfer1::IPluginV3> tiled_fast_copy(
       creator->createPlugin("tiled_fast_copy", tiled_fast_fields,
@@ -248,9 +252,10 @@ TEST(QsaAttentionPluginTest, AnEngineKeepsTheScalesAndOneBuiltBeforeHasNone) {
   ASSERT_NE(tiled_high, nullptr);
   const nvinfer1::PluginFieldCollection* tiled_high_fields =
       Fields(tiled_high.get());
-  ASSERT_EQ(tiled_high_fields->nbFields, 5);
+  ASSERT_EQ(tiled_high_fields->nbFields, 6);
   EXPECT_EQ(Field(tiled_high_fields, 1), 0);
   EXPECT_EQ(Field(tiled_high_fields, 4), 2);
+  EXPECT_EQ(Field(tiled_high_fields, 5), 0);
 
   const std::unique_ptr<nvinfer1::IPluginV3> tiled_high_copy(
       creator->createPlugin("tiled_high_copy", tiled_high_fields,
@@ -326,6 +331,90 @@ TEST(QsaAttentionPluginTest, AnEngineKeepsTheScalesAndOneBuiltBeforeHasNone) {
   EXPECT_EQ(
       Build(legacy_int8.get())->getWorkspaceSize(multi.data(), 5, &multi[5], 1),
       legacy_ws);
+}
+
+TEST(QsaAttentionPluginTest, MaskRowsPluginAndOptionalTrailingInputCompat) {
+  // MaskRows plugin: 1 BOOL/FP32 input -> 1 INT32 output, 0 fields, 0 ws.
+  auto* mr_creator = static_cast<nvinfer1::IPluginCreatorV3One*>(
+      getPluginRegistry()->getCreator("LiteRtNvidiaQsaMaskRows", "1", ""));
+  ASSERT_NE(mr_creator, nullptr);
+  const std::unique_ptr<nvinfer1::IPluginV3> mr(CreateQsaMaskRowsPlugin());
+  ASSERT_NE(mr, nullptr);
+  EXPECT_EQ(Fields(mr.get())->nbFields, 0);
+  std::array<nvinfer1::DynamicPluginTensorDesc, 2> mr_desc{};
+  mr_desc[0].desc.type = nvinfer1::DataType::kBOOL;
+  mr_desc[0].desc.format = nvinfer1::TensorFormat::kLINEAR;
+  mr_desc[0].desc.dims = nvinfer1::Dims4{1, 1, 64, 4096};
+  mr_desc[0].min = mr_desc[0].opt = mr_desc[0].max = mr_desc[0].desc.dims;
+  mr_desc[1].desc.type = nvinfer1::DataType::kINT32;
+  mr_desc[1].desc.format = nvinfer1::TensorFormat::kLINEAR;
+  mr_desc[1].desc.dims = nvinfer1::Dims3{1, 64, 4};
+  mr_desc[1].min = mr_desc[1].opt = mr_desc[1].max = mr_desc[1].desc.dims;
+  EXPECT_TRUE(
+      Build(mr.get())->supportsFormatCombination(0, mr_desc.data(), 1, 1));
+  EXPECT_TRUE(
+      Build(mr.get())->supportsFormatCombination(1, mr_desc.data(), 1, 1));
+  EXPECT_EQ(Build(mr.get())->getWorkspaceSize(&mr_desc[0], 1, &mr_desc[1], 1),
+            0u);
+  nvinfer1::DataType mr_out = nvinfer1::DataType::kFLOAT;
+  const nvinfer1::DataType mr_in = nvinfer1::DataType::kBOOL;
+  EXPECT_EQ(Build(mr.get())->getOutputDataTypes(&mr_out, 1, &mr_in, 1), 0);
+  EXPECT_EQ(mr_out, nvinfer1::DataType::kINT32);
+
+  // QsaAttention with has_mask_rows=true takes 6 inputs (5 + INT32 mask_rows)
+  // and rejects 5 inputs; an older 5-field blob deserializes with 5 inputs.
+  auto* att_creator = static_cast<nvinfer1::IPluginCreatorV3One*>(
+      getPluginRegistry()->getCreator("LiteRtNvidiaQsaAttention", "1", ""));
+  ASSERT_NE(att_creator, nullptr);
+  const std::unique_ptr<nvinfer1::IPluginV3> att_mr(CreateQsaAttentionPlugin(
+      kScale, /*value_columns=*/true, 0.0f, 0.0f, 0, /*has_mask_rows=*/true));
+  ASSERT_NE(att_mr, nullptr);
+  const nvinfer1::PluginFieldCollection* att_fields = Fields(att_mr.get());
+  ASSERT_EQ(att_fields->nbFields, 6);
+  EXPECT_EQ(Field(att_fields, 5), 1);
+  const std::unique_ptr<nvinfer1::IPluginV3> att_mr_copy(
+      att_creator->createPlugin("att_mr_copy", att_fields,
+                                nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_NE(att_mr_copy, nullptr);
+  EXPECT_EQ(Field(Fields(att_mr_copy.get()), 5), 1);
+  Descriptors base = StepDescriptors(nvinfer1::DataType::kHALF);
+  std::array<nvinfer1::DynamicPluginTensorDesc, 7> ext{};
+  for (int i = 0; i < 5; ++i) ext[i] = base[i];
+  ext[5] = mr_desc[1];
+  ext[6] = base[5];
+  for (int i = 0; i < 7; ++i) {
+    EXPECT_TRUE(Build(att_mr_copy.get())
+                    ->supportsFormatCombination(i, ext.data(), 6, 1))
+        << i;
+  }
+  EXPECT_FALSE(Build(att_mr_copy.get())
+                   ->supportsFormatCombination(0, base.data(), 5, 1));
+  const nvinfer1::PluginFieldCollection legacy5{5, att_fields->fields};
+  const std::unique_ptr<nvinfer1::IPluginV3> att_legacy(
+      att_creator->createPlugin("att_legacy", &legacy5,
+                                nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_NE(att_legacy, nullptr);
+  EXPECT_EQ(Field(Fields(att_legacy.get()), 5), 0);
+  EXPECT_TRUE(Takes(att_legacy.get(), nvinfer1::DataType::kHALF));
+
+  // QsaIndexer with has_mask_rows=true serializes 4 fields and takes 10 inputs;
+  // an older 3-field blob deserializes with has_mask_rows=0 (9 inputs).
+  auto* idx_creator = static_cast<nvinfer1::IPluginCreatorV3One*>(
+      getPluginRegistry()->getCreator("LiteRtNvidiaQsaIndexer", "1", ""));
+  ASSERT_NE(idx_creator, nullptr);
+  const std::unique_ptr<nvinfer1::IPluginV3> idx_mr(
+      CreateQsaIndexerPlugin(64, 1e-6f, kScale, /*has_mask_rows=*/true));
+  ASSERT_NE(idx_mr, nullptr);
+  const nvinfer1::PluginFieldCollection* idx_fields = Fields(idx_mr.get());
+  ASSERT_EQ(idx_fields->nbFields, 4);
+  EXPECT_STREQ(idx_fields->fields[3].name, "has_mask_rows");
+  EXPECT_EQ(Field(idx_fields, 3), 1);
+  const nvinfer1::PluginFieldCollection legacy3{3, idx_fields->fields};
+  const std::unique_ptr<nvinfer1::IPluginV3> idx_legacy(
+      idx_creator->createPlugin("idx_legacy", &legacy3,
+                                nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_NE(idx_legacy, nullptr);
+  EXPECT_EQ(Field(Fields(idx_legacy.get()), 3), 0);
 }
 
 }  // namespace

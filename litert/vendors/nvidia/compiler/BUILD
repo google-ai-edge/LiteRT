@@ -211,6 +211,20 @@ cc_library(
 )
 
 cc_library(
+    name = "rotated_linear_gemm_group_plugin",
+    srcs = ["rotated_linear_gemm_group_plugin.cc"],
+    hdrs = ["rotated_linear_gemm_group_plugin.h"],
+    tags = ["manual"],
+    deps = [
+        ":subbyte_gemv_plugin",
+        "//litert/vendors/nvidia/trtllm:rotated_linear_gemm",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
+cc_library(
     name = "concat_last_axis_plugin",
     srcs = ["concat_last_axis_plugin.cc"],
     hdrs = ["concat_last_axis_plugin.h"],
@@ -275,6 +289,99 @@ cc_library(
     ],
 )
 
+# Pure host matcher for multi-stream residual injection and grouped RMS norm
+# subgraphs lowered to LiteRtNvidiaHcInjectNorm, without TensorRT or CUDA.
+cc_library(
+    name = "hc_inject_norm_match",
+    hdrs = ["hc_inject_norm_match.h"],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context_header",
+        "//litert/cc:litert_element_type",
+        "//litert/cc/internal:litert_tfl_types",
+        "//litert/compiler/cc:litert_model",
+        "//litert/compiler/cc:litert_op_options",
+        "@flatbuffers",
+    ],
+)
+
+cc_test(
+    name = "hc_inject_norm_match_test",
+    srcs = ["hc_inject_norm_match_test.cc"],
+    deps = [
+        ":hc_inject_norm_match",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+    ],
+)
+
+[
+    cc_test(
+        name = "hc_inject_norm_graph" + suffix + "_test",
+        srcs = ["hc_inject_norm_graph_test.cc"],
+        env = env,
+        local_defines = defines,
+        tags = [
+            "exclusive",
+            "manual",
+            "requires-gpu",
+        ],
+        target_compatible_with = select({
+            "//litert:linux_x86_64": [],
+            "//litert:windows": [],
+            "//litert:linux_aarch64": [],
+            "//conditions:default": ["@platforms//:incompatible"],
+        }),
+        deps = [
+            ":hyper_connection_plugin",
+            ":tensorrt_graph_builder",
+            "//litert/c:litert_model_types",
+            "//litert/c:litert_op_code",
+            "//litert/c/internal:litert_compiler_context",
+            "//litert/cc:litert_buffer_ref",
+            "//litert/compiler/cc:litert_model",
+            "//litert/core/model",
+            "//litert/vendors/nvidia:tensorrt_logger",
+            "//litert/vendors/nvidia/trtllm:hc_inject_norm_reference",
+            "//tflite/schema:schema_fbs",
+            "@com_google_googletest//:gtest_main",
+            "@flatbuffers",
+            "@local_cuda//:cuda_headers",
+            "@local_cuda//:cuda_runtime",
+            "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+            "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+        ],
+    )
+    for suffix, env, defines in [
+        (
+            "",
+            {
+                "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+                "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+            },
+            [],
+        ),
+        (
+            "_off",
+            {
+                "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+                "LITERT_NVIDIA_TENSORRT_FUSE_HC_INJECT_NORM": "0",
+                "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+            },
+            ["HC_INJECT_NORM_SWITCH_OFF=1"],
+        ),
+    ]
+]
+
 cc_library(
     name = "ple_tail_plugin",
     srcs = ["ple_tail_plugin.cc"],
@@ -324,6 +431,20 @@ cc_test(
     srcs = ["moe_scale_blocks_test.cc"],
     deps = [
         ":moe_scale_blocks",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "moe_placement",
+    hdrs = ["moe_placement.h"],
+)
+
+cc_test(
+    name = "moe_placement_test",
+    srcs = ["moe_placement_test.cc"],
+    deps = [
+        ":moe_placement",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -693,6 +814,7 @@ cc_test(
         "//litert/vendors/nvidia:tensorrt_logger",
         "//litert/vendors/nvidia:windows_compat",
         "//litert/vendors/nvidia/tools:tflite_builder",
+        "//litert/vendors/nvidia/trtllm:rotated_linear_gemm",
         "//tflite/schema:schema_fbs",
         "@com_google_absl//absl/debugging:leak_check",
         "@com_google_googletest//:gtest_main",
@@ -744,6 +866,7 @@ cc_library(
     deps = [
         ":kronecker_rotation_plugin",
         ":moe_ext_encoding",
+        ":moe_placement",
         ":moe_scale_blocks",
         "//litert/vendors/nvidia:windows_compat",
         "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
@@ -921,6 +1044,34 @@ cc_test(
         "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
         "//litert/vendors/nvidia/trtllm:rotated_linear_prologue_reference",
         "@com_google_absl//absl/debugging:leak_check",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+cc_test(
+    name = "rotated_linear_gemm_group_plugin_test",
+    srcs = ["rotated_linear_gemm_group_plugin_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":rotated_linear_gemm_group_plugin",
+        ":subbyte_gemv_plugin",
+        "//litert/vendors/nvidia/trtllm:rotated_linear_gemm",
+        "//litert/vendors/nvidia/trtllm:rotated_linear_gemm_reference",
+        "//litert/vendors/nvidia/trtllm:rotated_linear_prologue_reference",
         "@com_google_googletest//:gtest_main",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",
@@ -1185,6 +1336,7 @@ cc_test(
             "//litert/core/model",
             "//litert/vendors/nvidia:tensorrt_logger",
             "//litert/vendors/nvidia:windows_compat",
+            "//litert/vendors/nvidia/trtllm:rotated_linear_gemm",
             "//tflite/schema:schema_fbs",
             "@com_google_absl//absl/debugging:leak_check",
             "@com_google_googletest//:gtest_main",
@@ -1245,6 +1397,50 @@ cc_test(
     ]
 ]
 
+cc_test(
+    name = "rotated_linear_gemm_group_graph_test",
+    srcs = ["rotated_linear_gemm_group_graph_test.cc"],
+    env = {
+        "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+        "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+    },
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":rotated_linear_gemm_group_plugin",
+        ":rotated_linear_graph_cases",
+        ":rotated_linear_reference",
+        ":rotated_linear_test_model",
+        ":tensorrt_graph_builder",
+        ":weight_store_builder",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//litert/core/model:model_load",
+        "//litert/vendors/nvidia:tensorrt_logger",
+        "//litert/vendors/nvidia:windows_compat",
+        "//litert/vendors/nvidia/trtllm:rotated_linear_gemm",
+        "//tflite/schema:schema_fbs",
+        "@com_google_absl//absl/debugging:leak_check",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
 # Whole-graph CUDA graph capture tests for odml.rotated_linear, isolating each
 # lowered construct under TensorRT-RTX's kWHOLE_GRAPH_CAPTURE strategy.
 [
@@ -1275,6 +1471,7 @@ cc_test(
             "//litert/compiler/cc:litert_model",
             "//litert/core/model",
             "//litert/vendors/nvidia:tensorrt_logger",
+            "//litert/vendors/nvidia/trtllm:rotated_linear_gemm",
             "//tflite/schema:schema_fbs",
             "@com_google_absl//absl/debugging:leak_check",
             "@com_google_googletest//:gtest_main",
@@ -1315,6 +1512,7 @@ cc_library(
     ],
     tags = ["manual"],
     textual_hdrs = [
+        "hc_inject_norm_lowering.inc",
         "moe_ext_lowering.inc",
         "rotated_linear_lowering.inc",
     ],
@@ -1324,6 +1522,7 @@ cc_library(
         ":decode_attention_plugin",
         ":gated_delta_plugin",
         ":gated_delta_rotated_join",
+        ":hc_inject_norm_match",
         ":hyper_connection_plugin",
         ":int8_cache_write_plugin",
         ":kronecker_rotation_plugin",
@@ -1339,6 +1538,7 @@ cc_library(
         ":quant_attention_plugin",
         ":quant_linear_plugin",
         ":rotated_linear_decomposition",
+        ":rotated_linear_gemm_group_plugin",
         ":rotated_linear_op",
         ":rotated_linear_prologue_plugin",
         ":slot_plugins",
@@ -1364,6 +1564,8 @@ cc_library(
         "//litert/vendors/nvidia/experimental/megakernel:megakernel_plugin",
         "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
         "//litert/vendors/nvidia/trtllm:qsa_kernels",
+        "//litert/vendors/nvidia/trtllm:rotated_linear_gemm",
+        "//litert/vendors/nvidia/trtllm:rotated_linear_gemm_reference",
         "@com_google_absl//absl/types:span",
         "@local_cuda//:cuda_headers",
         "@local_tensorrt_rtx//:tensorrt_rtx_headers",

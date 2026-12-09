@@ -103,6 +103,19 @@ extern "C" bool LiteRtNvidiaQsaIndexerSupports(
 extern "C" size_t LiteRtNvidiaQsaIndexerWorkspaceBytes(
     const LiteRtNvidiaQsaIndexerParams* params);
 
+// Summarizes each row of a QSA mask [rows, mask_len] (kLiteRtNvidiaQsaMaskBool
+// or kLiteRtNvidiaQsaMaskFloat) into [rows, 4] int32 entries
+// {lo, hi, is_interval, 0}: when is_interval != 0, the row's visible columns
+// (nonzero bool, or float == 0 with no entry disagreeing with the diagonal
+// > -1 rule) are exactly [lo, hi) (with lo = hi = 0 for an empty row). Rows
+// with is_interval == 0 fall back to reading the mask directly.
+extern "C" bool LiteRtNvidiaQsaMaskRowsSupports(int32_t rows, int32_t mask_len,
+                                                int32_t mask_type);
+
+extern "C" cudaError_t LiteRtNvidiaLaunchQsaMaskRows(
+    int32_t rows, int32_t mask_len, int32_t mask_type, const void* mask,
+    int32_t* mask_rows, cudaStream_t stream);
+
 // q [rows, index_heads, index_dim] and k_new [rows, index_dim] in q_type;
 // norm_weight [index_dim], cos and sin [max_blocks, rotary_dim] in FP32;
 // start_pos a device int32 (negative counts as 0); mask [rows, mask_len].
@@ -111,6 +124,16 @@ extern "C" cudaError_t LiteRtNvidiaLaunchQsaIndexerUpdate(
     const void* k_new, void* ring, void* pool, const float* norm_weight,
     const float* cos, const float* sin, const int32_t* start_pos,
     const void* mask, int32_t* topk, void* workspace, cudaStream_t stream);
+
+// Same as LiteRtNvidiaLaunchQsaIndexerUpdate, taking an optional [rows, 4]
+// int32 mask_rows table from LiteRtNvidiaLaunchQsaMaskRows (null reads `mask`
+// directly).
+extern "C" cudaError_t LiteRtNvidiaLaunchQsaIndexerUpdateWithMaskRows(
+    const LiteRtNvidiaQsaIndexerParams* params, const void* q,
+    const void* k_new, void* ring, void* pool, const float* norm_weight,
+    const float* cos, const float* sin, const int32_t* start_pos,
+    const void* mask, const int32_t* mask_rows, int32_t* topk, void* workspace,
+    cudaStream_t stream);
 
 // The indexer for the rows of the row model (LiteRtNvidiaQsaRows): the
 // batched and tree steps. Row r is the token at position context_len[r] + n
