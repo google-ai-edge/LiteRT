@@ -41,6 +41,7 @@
 
 #include "cuda_runtime_api.h"
 #include "driver_types.h"
+#include "litert/vendors/nvidia/compiler/kronecker_rotation_plugin.h"
 #include "litert/vendors/nvidia/compiler/moe_sbr_encoding.h"
 #include "litert/vendors/nvidia/compiler/moe_scale_blocks.h"
 #include "NvInferRuntime.h"
@@ -2086,7 +2087,9 @@ nvinfer1::IPluginV3* MoeSlotRowsPlugin(nvinfer1::IPluginV3& plugin) noexcept {
                                          nvinfer1::TensorRTPhase::kBUILD);
 }
 
-void EnsureMoePluginRegistered() noexcept {}
+void EnsureMoePluginRegistered() noexcept {
+  EnsureKroneckerRotationPluginRegistered();
+}
 
 void SetMoeArenaLoadingEnabled(bool enabled) noexcept {
   g_loading_enabled.store(enabled);

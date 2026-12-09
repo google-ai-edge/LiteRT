@@ -29,10 +29,127 @@ struct MoeSbrSummary {
   int routing_logits = 0;
   int routing_fused = 0;
   int block = 0;
+  int input_rotation = 0;
 };
 
 MoeSbrSummary moe_sbr_summary_;
 std::unordered_map<LiteRtTensor, nvinfer1::ITensor*> moe_rot_constants_;
+std::unordered_map<LiteRtOp, KroneckerRotationChain> moe_input_rot_anchors_;
+std::unordered_map<LiteRtTensor, nvinfer1::ITensor*> moe_input_rot_constants_;
+
+Expected<void> FindMoeInputRotations(const Subgraph& subgraph) {
+  int chains = 0;
+  int two_stage = 0;
+  if (MoeSbrEnvSwitches().input_rotation && Fp16ActivationsEnabled() &&
+      ModeFloatType() == nvinfer1::DataType::kBF16) {
+    std::unordered_set<LiteRtTensor> subgraph_outputs;
+    for (const auto& output : subgraph.Outputs()) {
+      subgraph_outputs.insert(output.Get());
+    }
+    for (const auto& op : subgraph.Ops()) {
+      if (op.Code() != kLiteRtOpCodeTflReshape ||
+          op_order_.count(op.Get()) == 0 ||
+          unlowered_ops_.count(op.Get()) != 0 ||
+          moe_input_rot_anchors_.count(op.Get()) != 0) {
+        continue;
+      }
+      auto matched = MatchKroneckerRotationChain(op, &subgraph_outputs);
+      if (!matched.has_value()) continue;
+      bool conflict = false;
+      for (LiteRtOp member : matched->ops) {
+        if (op_order_.count(member) == 0 || unlowered_ops_.count(member) != 0 ||
+            moe_input_rot_anchors_.count(member) != 0 ||
+            fused_attention_ops_.count(member) != 0 ||
+            gdn_anchor_ops_.count(member) != 0 ||
+            fused_gdb_anchor_ops_.count(member) != 0 ||
+            hc_mix_anchor_ops_.count(member) != 0 ||
+            ple_tail_anchor_ops_.count(member) != 0 ||
+            quant_regions_.count(member) != 0) {
+          conflict = true;
+          break;
+        }
+      }
+      if (conflict) continue;
+      for (size_t i = 0; i + 1 < matched->ops.size(); ++i) {
+        unlowered_ops_.insert(matched->ops[i]);
+      }
+      const LiteRtOp anchor = matched->ops.back();
+      if (matched->two_stage) ++two_stage;
+      ++chains;
+      moe_input_rot_anchors_.emplace(anchor, std::move(*matched));
+    }
+  }
+  LITERT_LOG(LITERT_INFO,
+             "NVIDIA TensorRT-RTX moe input rotation: chains=%d two_stage=%d",
+             chains, two_stage);
+  return {};
+}
+
+Expected<nvinfer1::ITensor*> AddMoeInputRotationConstant(const Tensor& tensor,
+                                                         int32_t dim,
+                                                         const char* prefix) {
+  if (const auto it = moe_input_rot_constants_.find(tensor.Get());
+      it != moe_input_rot_constants_.end()) {
+    return it->second;
+  }
+  int32_t actual_dim = 0;
+  std::vector<float> values;
+  if (!ReadKroneckerFactorMatrix(tensor, &actual_dim, &values) ||
+      actual_dim != dim) {
+    return Error(kLiteRtStatusErrorUnsupported,
+                 "Failed to read moe input rotation factor matrix");
+  }
+  nvinfer1::Dims dims{};
+  dims.nbDims = 2;
+  dims.d[0] = dim;
+  dims.d[1] = dim;
+  LITERT_ASSIGN_OR_RETURN(
+      auto* constant, AddFloatConstant(values, dims,
+                                       std::string(prefix) +
+                                           std::to_string(tensor.TensorIndex()),
+                                       nvinfer1::DataType::kFLOAT));
+  moe_input_rot_constants_[tensor.Get()] = constant;
+  return constant;
+}
+
+Expected<void> LowerMoeInputRotation(const Op& anchor_op,
+                                     const KroneckerRotationChain& chain) {
+  const Tensor in_tensor(anchor_op.ctx(), chain.input);
+  const Tensor out_tensor(anchor_op.ctx(), chain.output);
+  LITERT_ASSIGN_OR_RETURN(auto* x, GetTensor(in_tensor));
+  LITERT_ASSIGN_OR_RETURN(x, AddCastTensor(x, nvinfer1::DataType::kBF16));
+  const Tensor q2_tensor(anchor_op.ctx(), chain.q2);
+  LITERT_ASSIGN_OR_RETURN(
+      auto* q2,
+      AddMoeInputRotationConstant(q2_tensor, chain.d, "moe_input_rot_q2_"));
+  std::vector<nvinfer1::ITensor*> inputs = {x, q2};
+  if (chain.two_stage) {
+    const Tensor q1_tensor(anchor_op.ctx(), chain.q1);
+    LITERT_ASSIGN_OR_RETURN(
+        auto* q1,
+        AddMoeInputRotationConstant(q1_tensor, chain.m, "moe_input_rot_q1_"));
+    inputs.push_back(q1);
+  }
+  TrtPtr<nvinfer1::IPluginV3> plugin(
+      CreateKroneckerRotationPlugin(chain.d, chain.two_stage));
+  if (!plugin) {
+    return Error(kLiteRtStatusErrorCompilation,
+                 "Failed to create the Kronecker rotation plugin");
+  }
+  auto* layer = tensorrt_rtx_1_5_0_99::AddPluginV3(
+      *network_, inputs.data(), static_cast<int32_t>(inputs.size()), *plugin);
+  if (layer == nullptr || layer->getOutput(0) == nullptr) {
+    return Error(kLiteRtStatusErrorCompilation,
+                 "Failed to add the Kronecker rotation plugin layer");
+  }
+  const std::string name =
+      "cuda_kronecker_rotation_" + std::to_string(q2_tensor.TensorIndex());
+  layer->setName(KeepName(UniqueName(name)));
+  layer->getOutput(0)->setName(KeepName(UniqueName(name)));
+  owned_plugins_.push_back(std::move(plugin));
+  ++moe_sbr_summary_.input_rotation;
+  return SetOutputTensor(out_tensor, layer->getOutput(0));
+}
 
 Expected<nvinfer1::ITensor*> AddMoeHiddenRotationConstant(const Tensor& tensor,
                                                           int32_t dim,
@@ -115,17 +232,18 @@ void RecordMoeSbrLowered(const MoeCustomOp& moe, bool has_block,
   }
 }
 
-// Logs, once per partition that lowered a "moe" op, how many of each form it
-// lowered.
+// Logs, once per partition that lowered a "moe" op or input rotation chain,
+// how many of each form it lowered.
 void LogMoeSbrSummary() const {
-  if (moe_sbr_summary_.ops == 0) return;
+  if (moe_sbr_summary_.ops == 0 && moe_sbr_summary_.input_rotation == 0) return;
   LITERT_LOG(LITERT_INFO,
              "NVIDIA TensorRT-RTX moe summary: ops=%d int4=%d int2=%d cint2=%d "
              "int8=%d hidden_rot_q2=%d hidden_rot_q2q1=%d routing_plain=%d "
-             "routing_logits=%d routing_fused=%d block=%d",
+             "routing_logits=%d routing_fused=%d block=%d input_rotation=%d",
              moe_sbr_summary_.ops, moe_sbr_summary_.int4, moe_sbr_summary_.int2,
              moe_sbr_summary_.cint2, moe_sbr_summary_.int8,
              moe_sbr_summary_.hidden_rot_q2, moe_sbr_summary_.hidden_rot_q2q1,
              moe_sbr_summary_.routing_plain, moe_sbr_summary_.routing_logits,
-             moe_sbr_summary_.routing_fused, moe_sbr_summary_.block);
+             moe_sbr_summary_.routing_fused, moe_sbr_summary_.block,
+             moe_sbr_summary_.input_rotation);
 }

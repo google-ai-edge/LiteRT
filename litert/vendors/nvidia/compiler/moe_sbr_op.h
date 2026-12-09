@@ -50,6 +50,9 @@ struct MoeSbrSwitches {
   bool hidden_rotation = true;
   // LITERT_NVIDIA_TENSORRT_MOE_INT8: experts of INT8 weights.
   bool int8 = true;
+  // LITERT_NVIDIA_TENSORRT_MOE_INPUT_ROTATION: top-level Kronecker rotation
+  // chains fused into LiteRtNvidiaKroneckerRotation.
+  bool input_rotation = true;
 };
 
 // The switches as the environment sets them, read once per process.
@@ -63,6 +66,7 @@ inline const MoeSbrSwitches& MoeSbrEnvSwitches() {
     result.cint2 = on("LITERT_NVIDIA_TENSORRT_MOE_CINT2");
     result.hidden_rotation = on("LITERT_NVIDIA_TENSORRT_MOE_HIDDEN_ROTATION");
     result.int8 = on("LITERT_NVIDIA_TENSORRT_MOE_INT8");
+    result.input_rotation = on("LITERT_NVIDIA_TENSORRT_MOE_INPUT_ROTATION");
     return result;
   }();
   return switches;

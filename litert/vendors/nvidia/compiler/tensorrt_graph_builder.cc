@@ -59,7 +59,9 @@
 #include "litert/vendors/nvidia/compiler/general_attention_plugin.h"
 #include "litert/vendors/nvidia/compiler/hyper_connection_plugin.h"
 #include "litert/vendors/nvidia/compiler/int8_cache_write_plugin.h"
+#include "litert/vendors/nvidia/compiler/kronecker_rotation_plugin.h"
 #include "litert/vendors/nvidia/compiler/lut_linear_plugin.h"
+#include "litert/vendors/nvidia/compiler/moe_input_rotation.h"
 #include "litert/vendors/nvidia/compiler/moe_plugin.h"
 #include "litert/vendors/nvidia/compiler/moe_sbr_op.h"
 #include "litert/vendors/nvidia/compiler/moe_scale_blocks.h"
@@ -5072,6 +5074,7 @@ class TensorRtGraphBuilder {
     LITERT_RETURN_IF_ERROR(FindFusedGatedDeltaBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindPleTailBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindQuantRegions(subgraph));
+    LITERT_RETURN_IF_ERROR(FindMoeInputRotations(subgraph));
     if (megakernel_body_) {
       LITERT_RETURN_IF_ERROR(LowerMegakernel(subgraph));
     }
@@ -19029,6 +19032,10 @@ class TensorRtGraphBuilder {
     if (auto region = quant_regions_.find(op.Get());
         region != quant_regions_.end()) {
       return LowerQuantRegion(region->second);
+    }
+    if (auto rot = moe_input_rot_anchors_.find(op.Get());
+        rot != moe_input_rot_anchors_.end()) {
+      return LowerMoeInputRotation(op, rot->second);
     }
     if (unlowered_ops_.count(op.Get()) != 0) {
       return {};
