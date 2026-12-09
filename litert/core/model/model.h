@@ -97,6 +97,13 @@ namespace litert::internal {
 
 // OP
 
+// LINT.IfChange(op_code_max_value)
+// The largest value in `LiteRtOpCode`. Update it when appending to the enum.
+// Declared internally (not in `litert_op_code.h`) to avoid exposing an
+// ABI-unstable max value in the public C API.
+inline constexpr LiteRtOpCode kLiteRtOpCodeMaxValue = kLiteRtOpCodeShloCase;
+// LINT.ThenChange(../../c/litert_op_code.h:op_codes)
+
 // Placeholder for the ind of the dispatch op code added during serialization.
 static constexpr auto kDispatchOpCodeTflInd = -1;
 
