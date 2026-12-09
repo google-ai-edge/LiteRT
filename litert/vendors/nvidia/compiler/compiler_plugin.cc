@@ -56,8 +56,10 @@
 #include "litert/vendors/c/litert_compiler_plugin_api.h"
 #include "litert/vendors/nvidia/bytecode.h"
 #include "litert/vendors/nvidia/cache_layout.h"
+#include "litert/vendors/nvidia/compiler/decomposition_source.h"
 #include "litert/vendors/nvidia/compiler/qsa_position_preamble.h"
 #include "litert/vendors/nvidia/compiler/tensorrt_graph_builder.h"
+#include "litert/vendors/nvidia/compiler/tracked_ops_log.h"
 #include "litert/vendors/nvidia/compiler/weight_holder_calibration.h"
 #include "litert/vendors/nvidia/compiler/weight_store_builder.h"
 #include "litert/vendors/nvidia/cuda_vmm.h"
@@ -750,6 +752,17 @@ std::string BuildCompilerSdkVersion() {
       "LITERT_NVIDIA_TENSORRT_FUSE_MOE_LOGITS_ROUTING",
       // =0: keep BF16 QkvNormRope outputs and patch-based ring CacheUpdate.
       "LITERT_NVIDIA_TENSORRT_LOCAL_KV_FAST_WRITE",
+      // =0: decline the odml.rotated_linear composite, whose decomposition
+      // LiteRT then inlines (rotated_linear_op.h).
+      "LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR",
+      // How that composite quantizes its activations for act_quant
+      // "dynamic_int8": spec (the default), reference or float.
+      "LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_DYNAMIC_INT8",
+      // =0: leave to the CPU the "moe" ops with INT2 experts, with hidden
+      // rotation inputs, with INT8 experts (moe_sbr_op.h).
+      "LITERT_NVIDIA_TENSORRT_MOE_CINT2",
+      "LITERT_NVIDIA_TENSORRT_MOE_HIDDEN_ROTATION",
+      "LITERT_NVIDIA_TENSORRT_MOE_INT8",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {
@@ -1741,6 +1754,45 @@ std::vector<OpWithPartitionIndex> FilterSmallPartitions(
   return filtered;
 }
 
+// An op of a kind the compile log counts per signature (tracked_ops_log.h)
+// and why the partition function's scan left it out, null if it did not.
+struct TrackedOpFate {
+  LiteRtOp op = nullptr;
+  const char* kind = nullptr;
+  const char* reject_reason = nullptr;
+};
+
+// Logs, for each tracked kind with an op in the signature `graph`, how many
+// of its ops are in the final selection `selected_ops` and why the others
+// are not, and the islands of that selection. `pass` counts the partition
+// calls on the signature.
+void LogTrackedOps(const litert::compiler::Subgraph& graph, int pass,
+                   const std::vector<TrackedOpFate>& tracked_ops,
+                   const std::vector<OpWithPartitionIndex>& selected_ops) {
+  if (tracked_ops.empty()) {
+    return;
+  }
+  std::unordered_set<LiteRtOp> selected;
+  for (const auto& selected_op : selected_ops) {
+    selected.insert(selected_op.first);
+  }
+  std::vector<litert::nvidia::TrackedOpTally> tallies;
+  for (const auto& tracked : tracked_ops) {
+    // An op the scan kept and the selection lacks was in an island that the
+    // filter dropped.
+    const char* reason = tracked.reject_reason;
+    if (reason == nullptr && selected.count(tracked.op) == 0) {
+      reason = litert::nvidia::kTrackedOpSmallIsland;
+    }
+    litert::nvidia::CountTrackedOp(tallies, tracked.kind, reason);
+  }
+  const size_t partitions = GroupIslands(selected_ops, graph).size();
+  for (const auto& line : litert::nvidia::TrackedOpsLogLines(
+           std::string(graph.Name()), pass, partitions, tallies)) {
+    LITERT_LOG(LITERT_INFO, "%s", line.c_str());
+  }
+}
+
 // Qwen 4's PLE n-gram hash (BITWISE_XOR of token products, FLOOR_MOD by the
 // table sizes, offsets, and the table GATHERs) runs on LiteRT's CPU, or with
 // LITERT_NVIDIA_TENSORRT_ENGINE_NGRAM_HASH in the engine (IsHashOp) but for
@@ -1849,6 +1901,10 @@ struct LiteRtCompilerPluginT {
   std::string sdk_version;
   std::vector<std::string> read_only_value_cache_inputs;
   std::vector<std::string> shared_cache_inputs;
+  // How many times the partition function scanned each signature, by name,
+  // for the tracked-ops lines of the compile log: LiteRT calls it again on a
+  // signature after it inlines the composites the plugin declined.
+  std::map<std::string, int> partition_passes;
 };
 
 LiteRtStatus LiteRtGetCompilerPluginVersion(LiteRtApiVersion* api_version) {
@@ -2101,6 +2157,7 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
           ? litert::nvidia::QsaPositionPreambleOps(graph)
           : std::unordered_set<LiteRtOp>();
   int position_preamble_op_count = 0;
+  std::vector<TrackedOpFate> tracked_ops;
   for (const auto& op : graph.Ops()) {
     ++total_ops;
     const bool supported = litert::nvidia::IsTensorRtOpSupported(op);
@@ -2108,6 +2165,24 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
     const bool policy_allowed =
         listed || position_preamble.count(op.Get()) != 0;
     const bool env_disabled = IsEnvDisabledOp(op);
+    if (const auto tracked = litert::nvidia::DescribeTrackedTensorRtOp(op);
+        tracked.kind != nullptr) {
+      // The first of the scan's conditions below that leaves the op out.
+      const char* reason = tracked.reject_reason;
+      if (reason == nullptr) {
+        if (!supported) {
+          reason = litert::nvidia::kTrackedOpBuilderDeclined;
+        } else if (!policy_allowed) {
+          reason = litert::nvidia::kTrackedOpPartitionPolicy;
+        } else if (env_disabled) {
+          reason = litert::nvidia::kTrackedOpEnvDisabledOps;
+        } else if (max_selected_ops != 0 &&
+                   candidate_ops.size() >= max_selected_ops) {
+          reason = litert::nvidia::kTrackedOpSelectedOpCap;
+        }
+      }
+      tracked_ops.push_back({op.Get(), tracked.kind, reason});
+    }
     if (supported && policy_allowed && !env_disabled) {
       if (max_selected_ops == 0 || candidate_ops.size() < max_selected_ops) {
         candidate_ops.push_back({op.Get(), 0});
@@ -2164,6 +2239,9 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
   candidate_ops = KeepIntegerChainsOnCpu(graph, candidate_ops);
   auto filtered_ops = FilterSmallPartitions(compiler_plugin->ctx, candidate_ops,
                                             subgraph, policy);
+  LogTrackedOps(graph,
+                ++compiler_plugin->partition_passes[std::string(graph.Name())],
+                tracked_ops, filtered_ops);
   for (const auto& op : filtered_ops) {
     LITERT_RETURN_IF_ERROR(
         compiler_plugin->ctx->push_op(selected_ops, op.first, op.second));
@@ -2783,14 +2861,32 @@ LiteRtStatus LiteRtCompilerPluginCheckCompilerCompatibility(
 
 namespace {
 
+// The partition function for a LiteRT runtime that passes the model
+// (compiler_plugin_partition_v2): the same selection, made while the
+// predicates over an op can read the decomposition of a composite
+// (decomposition_source.h).
+LiteRtStatus LiteRtCompilerPluginPartitionV2(
+    LiteRtCompilerPlugin compiler_plugin, const char* soc_model,
+    LiteRtModel model, LiteRtParamIndex subgraph_index,
+    LiteRtOpList selected_ops) {
+  if (!compiler_plugin || !model || !selected_ops) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  LiteRtSubgraph subgraph = nullptr;
+  LITERT_RETURN_IF_ERROR(compiler_plugin->ctx->get_model_subgraph(
+      model, subgraph_index, &subgraph));
+  const litert::nvidia::ScopedDecompositionSource decompositions(model);
+  return LiteRtCompilerPluginPartition(compiler_plugin, soc_model, subgraph,
+                                       selected_ops);
+}
+
 static const LiteRtCompilerPluginInterface_V1 NvidiaCompilerPluginInterface = {
-    .abi_header =
-        {
-            .struct_size = sizeof(LiteRtCompilerPluginInterface_V1),
-            .major_version = 1,
-            .minor_version = 0,
-            .reserved = 0,
-        },
+    .abi_header = {
+        .struct_size = sizeof(LiteRtCompilerPluginInterface_V1),
+        .major_version = 1,
+        .minor_version = 0,
+        .reserved = 0,
+    },
     .get_compiler_plugin_version = LiteRtGetCompilerPluginVersion,
     .get_compiler_plugin_soc_manufacturer =
         LiteRtGetCompilerPluginSocManufacturer,
@@ -2815,6 +2911,7 @@ static const LiteRtCompilerPluginInterface_V1 NvidiaCompilerPluginInterface = {
     .get_compiled_result_handle = nullptr,
     .check_compiler_compatibility =
         LiteRtCompilerPluginCheckCompilerCompatibility,
+    .compiler_plugin_partition_v2 = LiteRtCompilerPluginPartitionV2,
 };
 
 }  // namespace

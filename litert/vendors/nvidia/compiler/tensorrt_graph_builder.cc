@@ -60,6 +60,7 @@
 #include "litert/vendors/nvidia/compiler/int8_cache_write_plugin.h"
 #include "litert/vendors/nvidia/compiler/lut_linear_plugin.h"
 #include "litert/vendors/nvidia/compiler/moe_plugin.h"
+#include "litert/vendors/nvidia/compiler/moe_sbr_op.h"
 #include "litert/vendors/nvidia/compiler/moe_scale_blocks.h"
 #include "litert/vendors/nvidia/compiler/ple_tail_plugin.h"
 #include "litert/vendors/nvidia/compiler/qkv_norm_rope_plugin.h"
@@ -67,6 +68,7 @@
 #include "litert/vendors/nvidia/compiler/qsa_position_preamble.h"
 #include "litert/vendors/nvidia/compiler/quant_attention_plugin.h"
 #include "litert/vendors/nvidia/compiler/quant_linear_plugin.h"
+#include "litert/vendors/nvidia/compiler/rotated_linear_op.h"
 #include "litert/vendors/nvidia/compiler/slot_network.h"
 #include "litert/vendors/nvidia/compiler/subbyte_gemv_plugin.h"
 #include "litert/vendors/nvidia/compiler/tensorrt_rtx_plugin_compat.h"
@@ -2785,23 +2787,36 @@ std::optional<SparseSdpaOp> ParseSparseSdpaTransposed(const Op& op) {
   return result;
 }
 
-// The experts stay in the model file until the engine runs: the plugin needs
-// the file the weight store maps (LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH).
+// Why the builder does not take a "moe" custom op, as a stable token for the
+// compile log (tracked_ops_log.h), or null if it takes it. The experts stay
+// in the model file until the engine runs: the plugin needs the file the
+// weight store maps (LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH).
+const char* MoeRejectReason(const Op& op) {
+  if (!ParseMoeCustomOp(op).has_value()) {
+    return "unsupported_form";
+  }
+  const char* model_path = std::getenv("LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH");
+  if (model_path == nullptr || model_path[0] == '\0') {
+    return "model_path_unset";
+  }
+  return BlockwiseFcPathEnabled() ? nullptr : "blockwise_path_disabled";
+}
+
 Expected<bool> IsCustomOpSupported(const Op& op) {
   if (ParseGatedDeltaUpdate(op).has_value()) {
     return true;
   }
-  if (!ParseMoeCustomOp(op).has_value()) {
+  const auto code = op.CustomCode();
+  if (!code || *code != kMoeCustomCode) {
     return false;
   }
-  const char* model_path = std::getenv("LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH");
-  if (model_path == nullptr || model_path[0] == '\0') {
+  const char* reason = MoeRejectReason(op);
+  if (reason != nullptr && std::strcmp(reason, "model_path_unset") == 0) {
     LITERT_LOG(LITERT_INFO,
                "NVIDIA TensorRT-RTX: the moe op needs the model path "
                "(LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH) for its experts");
-    return false;
   }
-  return BlockwiseFcPathEnabled();
+  return reason == nullptr;
 }
 
 // The GPU cache composite has a different contract from its fallback DUS:
@@ -3252,10 +3267,33 @@ std::optional<QuantFactorizedMlpComposite> ParseQuantFactorizedMlpComposite(
   return parsed;
 }
 
+// Why the builder does not take an odml.rotated_linear composite, as a stable
+// token for the compile log (tracked_ops_log.h), or null if it takes it.
+const char* RotatedLinearRejectReason(const Op& /*op*/) {
+  const RotatedLinearSwitches& switches = RotatedLinearEnvSwitches();
+  static const bool warned = [&switches] {
+    if (switches.dynamic_int8_unknown) {
+      LITERT_LOG(LITERT_WARNING,
+                 "NVIDIA TensorRT-RTX: unknown value of "
+                 "LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_DYNAMIC_INT8 (expected "
+                 "spec, reference or float); using spec");
+    }
+    return true;
+  }();
+  static_cast<void>(warned);
+  if (!switches.enabled) {
+    return "switch_off";
+  }
+  return "lowering_pending";
+}
+
 Expected<bool> IsCompositeSupported(const Op& op) {
   const std::string name = CompositeOpName(op);
   if (name.empty() || !NativeCompositeEnabled(name)) {
     return false;
+  }
+  if (name == kRotatedLinearCompositeName) {
+    return RotatedLinearRejectReason(op) == nullptr;
   }
   if (name == "odml.rms_norm") {
     if (op.Inputs().size() < 1 || op.Inputs().size() > 2 ||
@@ -4992,6 +5030,8 @@ class TensorRtGraphBuilder {
     }
     LITERT_RETURN_IF_ERROR(AddUnjoinedQuantCacheUpdates());
     LITERT_RETURN_IF_ERROR(MarkOutputs(subgraph, trtllm_head));
+    LogRotatedLinearSummary();
+    LogMoeSbrSummary();
     LITERT_RETURN_IF_ERROR(MarkDebugTensors(subgraph));
     memory_profiler_.Log("graph_lowered");
 
@@ -18748,6 +18788,9 @@ class TensorRtGraphBuilder {
 
   Expected<void> LowerComposite(const Op& op) {
     const std::string name = CompositeOpName(op);
+    if (name == kRotatedLinearCompositeName) {
+      return LowerCompositeRotatedLinear(op);
+    }
     if (name == "odml.rms_norm") {
       return LowerCompositeRmsNorm(op);
     }
@@ -19143,6 +19186,11 @@ class TensorRtGraphBuilder {
   // Experimental, inert unless LITERT_NVIDIA_MEGAKERNEL is set: the decode
   // megakernel's lowering, as members of this builder.
 #include "litert/vendors/nvidia/experimental/megakernel/megakernel_lowering.inc"
+
+  // The lowerings of the odml.rotated_linear composite and of the forms of
+  // the "moe" custom op of moe_sbr_op.h, as members of this builder.
+#include "litert/vendors/nvidia/compiler/moe_sbr_lowering.inc"
+#include "litert/vendors/nvidia/compiler/rotated_linear_lowering.inc"
 };
 
 }  // namespace
@@ -19305,6 +19353,26 @@ bool IsTensorRtOpSupported(const Op& op) {
       return false;
   }
   return result.HasValue() && result.Value();
+}
+
+TensorRtTrackedOp DescribeTrackedTensorRtOp(const Op& op) {
+  if (op.Code() == kLiteRtOpCodeShloComposite) {
+    const std::string name = CompositeOpName(op);
+    if (name != kRotatedLinearCompositeName) {
+      return {};
+    }
+    return {kRotatedLinearCompositeName, NativeCompositeEnabled(name)
+                                             ? RotatedLinearRejectReason(op)
+                                             : "native_composites_env"};
+  }
+  if (op.Code() == kLiteRtOpCodeTflCustom) {
+    const auto code = op.CustomCode();
+    if (!code || *code != kMoeCustomCode) {
+      return {};
+    }
+    return {kMoeCustomCode, MoeRejectReason(op)};
+  }
+  return {};
 }
 
 Expected<TensorRtBuildResult> BuildTensorRtEngine(

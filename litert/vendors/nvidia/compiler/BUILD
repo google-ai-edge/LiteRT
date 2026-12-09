@@ -300,6 +300,13 @@ cc_test(
     ],
 )
 
+# The forms of the "moe" custom op beyond blockwise INT4 experts: what the
+# plugin decides about them without TensorRT.
+cc_library(
+    name = "moe_sbr_op",
+    hdrs = ["moe_sbr_op.h"],
+)
+
 # The ops of the position preamble of a graph with QSA composites that the
 # default partition policy takes into the engine: predicates over the graph,
 # without TensorRT.
@@ -538,6 +545,42 @@ cc_test(
     ],
 )
 
+# The lines of the compile log that count, per signature, the ops of the kinds
+# that share an op code with others (a composite name, a custom code).
+cc_library(
+    name = "tracked_ops_log",
+    hdrs = ["tracked_ops_log.h"],
+)
+
+cc_test(
+    name = "tracked_ops_log_test",
+    srcs = ["tracked_ops_log_test.cc"],
+    deps = [
+        ":tracked_ops_log",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# The model of the partition call in progress, through which a predicate over
+# a composite reads its decomposition.
+cc_library(
+    name = "decomposition_source",
+    hdrs = ["decomposition_source.h"],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context_header",
+        "//litert/compiler/cc:litert_model",
+    ],
+)
+
+# The odml.rotated_linear composite: what the plugin decides about it without
+# TensorRT.
+cc_library(
+    name = "rotated_linear_op",
+    hdrs = ["rotated_linear_op.h"],
+)
+
 cc_library(
     name = "tensorrt_graph_builder",
     srcs = [
@@ -549,6 +592,10 @@ cc_library(
         "tensorrt_graph_builder.h",
     ],
     tags = ["manual"],
+    textual_hdrs = [
+        "moe_sbr_lowering.inc",
+        "rotated_linear_lowering.inc",
+    ],
     deps = [
         ":cache_update_plugin",
         ":decode_attention_plugin",
@@ -557,6 +604,7 @@ cc_library(
         ":int8_cache_write_plugin",
         ":lut_linear_plugin",
         ":moe_plugin",
+        ":moe_sbr_op",
         ":moe_scale_blocks",
         ":ple_tail_plugin",
         ":qkv_norm_rope_plugin",
@@ -564,6 +612,7 @@ cc_library(
         ":qsa_position_preamble",
         ":quant_attention_plugin",
         ":quant_linear_plugin",
+        ":rotated_linear_op",
         ":slot_plugins",
         ":subbyte_gemv_plugin",
         ":weight_store_builder",
@@ -828,8 +877,10 @@ litert_dynamic_lib(
         "//litert:litert_friends",
     ],
     deps = [
+        ":decomposition_source",
         ":qsa_position_preamble",
         ":tensorrt_graph_builder",
+        ":tracked_ops_log",
         ":weight_holder_calibration",
         ":weight_store_builder",
         "@com_google_absl//absl/container:flat_hash_map",
