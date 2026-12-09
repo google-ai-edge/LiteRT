@@ -54,7 +54,7 @@ environment.
 
     Found possible Python library paths:
       /usr/lib/python3/dist-packages
-      /usr/local/lib/python3.10/dist-packages
+      /usr/local/lib/python3.11/dist-packages
     Please input the desired Python library path to use.  Default is [/usr/lib/python3/dist-packages]
 
     Do you wish to build TensorFlow with ROCm support? [y/N]: N
