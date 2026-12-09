@@ -649,8 +649,9 @@ TEST(RotatedLinearGraphTest, ProloguePluginReplacesRotationAndQuantizerLayers) {
       EXPECT_EQ(layers.find("Minr"), std::string::npos) << layers;
       EXPECT_EQ(layers.find("Maxr"), std::string::npos) << layers;
       EXPECT_EQ(layers.find("Roun"), std::string::npos) << layers;
-      EXPECT_EQ(layers.find("Sum"), std::string::npos) << layers;
       if (expect_cuda_product) {
+        // Myelin lowers TRT matmuls to MulSum when PREDEQUANTIZE_FC_WEIGHTS=0.
+        EXPECT_EQ(layers.find("Sum"), std::string::npos) << layers;
         EXPECT_EQ(CountSubstring(layers, "cuda_subbyte_gemv"), 2u) << layers;
         EXPECT_EQ(layers.find("MatrixMultiply"), std::string::npos) << layers;
         EXPECT_EQ(layers.find("[Matrix Multiply]"), std::string::npos)
@@ -972,6 +973,7 @@ TEST(RotatedLinearGraphTest,
   ASSERT_EQ(results.size(), 1u);
 
   const bool prologue_on = RotatedLinearPrologueEnabled();
+  const bool expect_cuda_product = ProcessUsesCudaInt2Gemm();
   const size_t expected_prologues =
       !prologue_on ? 0u : (ProcessForm() == reference::Form::kFloat ? 7u : 12u);
   EXPECT_EQ(CountSubstring(layers, "LiteRtNvidiaRotatedLinearPrologue"),
@@ -982,7 +984,10 @@ TEST(RotatedLinearGraphTest,
     EXPECT_EQ(layers.find("Minr"), std::string::npos) << layers;
     EXPECT_EQ(layers.find("Maxr"), std::string::npos) << layers;
     EXPECT_EQ(layers.find("Roun"), std::string::npos) << layers;
-    EXPECT_EQ(layers.find("Sum"), std::string::npos) << layers;
+    if (expect_cuda_product) {
+      // Myelin lowers TRT matmuls to MulSum when PREDEQUANTIZE_FC_WEIGHTS=0.
+      EXPECT_EQ(layers.find("Sum"), std::string::npos) << layers;
+    }
   }
 
   const std::vector<float>& got = results[0];
