@@ -431,6 +431,7 @@ cc_library(
     deps = [
         ":sdpa_transposed_parser",
         ":sdpa_transposed_support",
+        "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
