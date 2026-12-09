@@ -16,6 +16,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <string>
@@ -24,6 +25,7 @@
 
 #include <gtest/gtest.h>
 #include "flatbuffers/flexbuffers.h"  // from @flatbuffers
+#include "litert/vendors/nvidia/compiler/rotated_linear_reference.h"
 #include "litert/vendors/nvidia/compiler/rotated_linear_test_model.h"
 #include "tflite/schema/schema_generated.h"
 
@@ -824,6 +826,198 @@ TEST(ParseRotatedLinearTest, DeclinesBadRotationFactors) {
        },
        "rot_m_tensor"},
   });
+}
+
+// The bytes of a factor of `count` values with every bit pattern in turn.
+std::vector<uint8_t> CountingBytes(tflite::TensorType type, size_t count) {
+  std::vector<uint8_t> bytes(rotated_linear_test::PackedBytes(type, count));
+  for (size_t i = 0; i < bytes.size(); ++i) {
+    bytes[i] = static_cast<uint8_t>(i * 29 + 3);
+  }
+  return bytes;
+}
+
+TEST(RotatedLinearConstantValuesTest, DequantizesIntegerCodesPerRow) {
+  namespace reference = rotated_linear_reference;
+  for (const auto type : {tflite::TensorType_INT8, tflite::TensorType_INT4,
+                          tflite::TensorType_INT2}) {
+    const int bits = type == tflite::TensorType_INT8
+                         ? 8
+                         : (type == tflite::TensorType_INT4 ? 4 : 2);
+    Spec spec;
+    spec.x_shape = {1, 2, 24};
+    spec.out_features = 7;  // 168 values: whole bytes for every type.
+    spec.weight = {type, Record::kPerRow};
+    spec.weight.bytes = CountingBytes(type, 7 * 24);
+    const Model model = Build(spec);
+    ASSERT_TRUE(model.ok());
+    const auto weight = model.Composite().Inputs()[1];
+    std::vector<float> values;
+    ASSERT_TRUE(RotatedLinearConstantValues(weight, 7, 24, &values)) << bits;
+    std::vector<float> scales;
+    for (int row = 0; row < 7; ++row) {
+      scales.push_back(rotated_linear_test::RowScale(spec.weight, row));
+    }
+    EXPECT_EQ(values,
+              reference::Dequantize(reference::UnpackCodes(
+                                        spec.weight.bytes.data(), 7 * 24, bits),
+                                    7, 24, scales, {}))
+        << bits;
+    std::vector<float> row_scales;
+    ASSERT_TRUE(RotatedLinearRowScales(weight, 7, &row_scales));
+    EXPECT_EQ(row_scales, scales);
+    EXPECT_FALSE(RotatedLinearRowScales(weight, 6, &row_scales));
+    // Another shape than the tensor's.
+    EXPECT_FALSE(RotatedLinearConstantValues(weight, 7, 23, &values));
+    EXPECT_FALSE(RotatedLinearConstantValues(weight, 0, 24, &values));
+  }
+}
+
+TEST(RotatedLinearConstantValuesTest, DequantizesFactorsWithZeroPoints) {
+  namespace reference = rotated_linear_reference;
+  for (const Record record : {Record::kPerRow, Record::kPerTensor}) {
+    for (const auto type : {tflite::TensorType_INT8, tflite::TensorType_INT4}) {
+      Spec spec = Rotated();
+      spec.rot = {type, record, 0.03125f, /*zero_point=*/-3};
+      spec.rot.bytes = CountingBytes(type, 16 * 16);
+      spec.rot_m_bytes = CountingBytes(type, 4 * 4);
+      const Model model = Build(spec);
+      ASSERT_TRUE(model.ok());
+      const int bits = type == tflite::TensorType_INT8 ? 8 : 4;
+      const auto inputs = model.Composite().Inputs();
+      const std::pair<int, const std::vector<uint8_t>*> factors[] = {
+          {16, &spec.rot.bytes}, {4, &spec.rot_m_bytes}};
+      for (int which = 0; which < 2; ++which) {
+        const int n = factors[which].first;
+        std::vector<float> scales;
+        for (int row = 0; row < (record == Record::kPerTensor ? 1 : n); ++row) {
+          scales.push_back(rotated_linear_test::RowScale(spec.rot, row));
+        }
+        std::vector<float> values;
+        ASSERT_TRUE(
+            RotatedLinearConstantValues(inputs[2 + which], n, n, &values));
+        EXPECT_EQ(values,
+                  reference::Dequantize(
+                      reference::UnpackCodes(factors[which].second->data(),
+                                             static_cast<size_t>(n) * n, bits),
+                      n, n, scales, {-3}))
+            << n << " " << bits;
+      }
+    }
+  }
+}
+
+TEST(RotatedLinearConstantValuesTest, ReadsFloatFactorsAndBiases) {
+  namespace reference = rotated_linear_reference;
+  const std::vector<float> wanted = {0.0f, 1.0f,   -2.0f,  0.5f,
+                                     1.5f, -0.25f, 100.0f, -65504.0f};
+  // FLOAT32 as it is.
+  Spec spec;
+  spec.x_shape = {1, 1, 4};
+  spec.out_features = 2;
+  spec.weight = Float32();
+  spec.weight.bytes.resize(wanted.size() * sizeof(float));
+  std::memcpy(spec.weight.bytes.data(), wanted.data(),
+              spec.weight.bytes.size());
+  spec.bias = true;
+  spec.bias_values = {0.75f, -3.0f};
+  Model model = Build(spec);
+  ASSERT_TRUE(model.ok());
+  std::vector<float> values;
+  ASSERT_TRUE(RotatedLinearConstantValues(model.Composite().Inputs()[1], 2, 4,
+                                          &values));
+  EXPECT_EQ(values, wanted);
+  ASSERT_TRUE(RotatedLinearConstantValues(model.Composite().Inputs()[2], 1, 2,
+                                          &values));
+  EXPECT_EQ(values, spec.bias_values);
+  std::vector<float> scales;
+  EXPECT_FALSE(
+      RotatedLinearRowScales(model.Composite().Inputs()[1], 2, &scales));
+
+  // FLOAT16 by its bits: 0, 1, -2, 0.5, 1.5, -0.25, 100, -65504.
+  const std::vector<uint16_t> halves = {0x0000, 0x3c00, 0xc000, 0x3800,
+                                        0x3e00, 0xb400, 0x5640, 0xfbff};
+  spec.weight = Float16();
+  spec.weight.bytes.resize(halves.size() * sizeof(uint16_t));
+  std::memcpy(spec.weight.bytes.data(), halves.data(),
+              spec.weight.bytes.size());
+  model = Build(spec);
+  ASSERT_TRUE(model.ok());
+  ASSERT_TRUE(RotatedLinearConstantValues(model.Composite().Inputs()[1], 2, 4,
+                                          &values));
+  EXPECT_EQ(values, wanted);
+  for (size_t i = 0; i < halves.size(); ++i) {
+    EXPECT_EQ(reference::HalfToFloat(halves[i]), wanted[i]) << i;
+  }
+}
+
+TEST(RotatedLinearConstantValuesTest, DequantizesBlocksOf32Columns) {
+  namespace reference = rotated_linear_reference;
+  Spec spec;
+  spec.out_features = 3;
+  spec.weight = {tflite::TensorType_INT4, Record::kBlocksOf32};
+  spec.weight.bytes = CountingBytes(tflite::TensorType_INT4, 3 * 64);
+  const Model model = Build(spec);
+  ASSERT_TRUE(model.ok());
+  std::vector<float> values;
+  ASSERT_TRUE(RotatedLinearConstantValues(model.Composite().Inputs()[1], 3, 64,
+                                          &values));
+  // The test model's block scales are 1.
+  EXPECT_EQ(values,
+            reference::UnpackCodes(spec.weight.bytes.data(), 3 * 64, 4));
+  std::vector<float> scales;
+  EXPECT_FALSE(
+      RotatedLinearRowScales(model.Composite().Inputs()[1], 3, &scales));
+}
+
+TEST(RotatedLinearSummaryTest, CountsEachCompositeOnce) {
+  RotatedLinearCounts counts;
+  RotatedLinearOp op;
+
+  Spec plain;
+  plain.weight = Int8PerRow();
+  ASSERT_EQ(Token(plain, &op), "");
+  CountRotatedLinear(op, &counts);
+
+  Spec one = Rotated();
+  one.rot_m = false;
+  one.act_quant = "none";
+  one.bias = true;
+  ASSERT_EQ(Token(one, &op), "");
+  CountRotatedLinear(op, &counts);
+
+  Spec two = Rotated();
+  two.weight = Int2PerRow();
+  ASSERT_EQ(Token(two, &op), "");
+  CountRotatedLinear(op, &counts);
+  CountRotatedLinear(op, &counts);
+
+  Spec fixed = Rotated();
+  fixed.weight = Float32();
+  fixed.act_quant = "static_int8";
+  fixed.in_scale = 0.5f;
+  fixed.out_scale = 0.25f;
+  ASSERT_EQ(Token(fixed, &op), "");
+  CountRotatedLinear(op, &counts);
+
+  counts.product_gemv = 3;
+  counts.product_gemm = 1;
+  counts.product_tensorrt = 1;
+  counts.memo_hits = 2;
+  EXPECT_EQ(
+      RotatedLinearSummaryLine(counts, RotatedLinearDynamicInt8::kReference),
+      "NVIDIA TensorRT-RTX odml.rotated_linear summary: ops=5 "
+      "rot_none=1 rot_d=1 rot_dm=3 act_none=1 act_dynamic_int8=3 "
+      "act_static_int8=1 form=reference out_scale=1 bias=1 w_int2=2 "
+      "w_int4=1 w_int8=1 w_float=1 w_centered=2 product_gemv=3 "
+      "product_gemm=1 product_tensorrt=1 memo_hits=2");
+  EXPECT_EQ(RotatedLinearSummaryLine(RotatedLinearCounts(),
+                                     RotatedLinearDynamicInt8::kSpec),
+            "NVIDIA TensorRT-RTX odml.rotated_linear summary: ops=0 "
+            "rot_none=0 rot_d=0 rot_dm=0 act_none=0 act_dynamic_int8=0 "
+            "act_static_int8=0 form=spec out_scale=0 bias=0 w_int2=0 w_int4=0 "
+            "w_int8=0 w_float=0 w_centered=0 product_gemv=0 product_gemm=0 "
+            "product_tensorrt=0 memo_hits=0");
 }
 
 }  // namespace

@@ -23,6 +23,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -64,6 +65,12 @@ struct Factor {
   float scale = 0.015625f;
   int64_t zero_point = 0;
   int32_t quantized_dimension = 0;
+  // The packed codes (or float values) of the factor, where a test gives
+  // them; else bytes of no meaning.
+  std::vector<uint8_t> bytes;
+  // The scale of each row (of the tensor, for a record per tensor), where a
+  // test gives them in place of the pattern above.
+  std::vector<float> scales;
 };
 
 inline Factor Int8PerRow() {
@@ -79,6 +86,12 @@ inline Factor Float32() { return {tflite::TensorType_FLOAT32, Record::kNone}; }
 inline Factor Float16() { return {tflite::TensorType_FLOAT16, Record::kNone}; }
 
 inline float RowScale(const Factor& factor, int row) {
+  if (!factor.scales.empty()) {
+    return factor.scales[factor.scales.size() == 1 ? 0 : row];
+  }
+  if (factor.record == Record::kPerTensor) {
+    return factor.scale;
+  }
   return factor.scale * static_cast<float>(1 + row % 5);
 }
 
@@ -164,17 +177,28 @@ struct Spec {
   tflite::TensorType x_type = tflite::TensorType_FLOAT32;
   int out_features = 16;
   Factor weight = Int4PerRow();
+  // The codes (or values) of the weights of more composites of the main
+  // graph, one each: they read the same x and the same optional operands as
+  // the first, have its attributes and decomposition, and each gives a
+  // result of its own.
+  std::vector<std::vector<uint8_t>> more_weights;
   // The weight's columns, 0 for the last dimension of x.
   int weight_columns = 0;
   // The rotation: rot_d [d, d] if d is not 0, and rot_m [I / d, I / d].
   int d = 0;
   bool rot_m = false;
   Factor rot = Int8PerRow();
+  // The codes and scales of rot_m, where a test gives them (`rot` gives the
+  // type and record of both factors and the codes and scales of rot_d).
+  std::vector<uint8_t> rot_m_bytes;
+  std::vector<float> rot_m_scales;
   // The shapes of the rotation factors where they are not those.
   Shape rot_d_shape;
   Shape rot_m_shape;
   bool bias = false;
   tflite::TensorType bias_type = tflite::TensorType_FLOAT32;
+  // The values of a FLOAT32 bias; zeros without.
+  std::vector<float> bias_values;
   // The bias has this many values, 0 for out_features.
   int bias_size = 0;
   std::string act_quant = "dynamic_int8";
@@ -207,12 +231,19 @@ struct Model {
 
   // The composite of the main graph (a null op if it has none).
   litert::compiler::Op Composite() const {
+    const auto composites = Composites();
+    return composites.empty() ? litert::compiler::Op() : composites.front();
+  }
+
+  // The composites of the main graph, in its order.
+  std::vector<litert::compiler::Op> Composites() const {
+    std::vector<litert::compiler::Op> composites;
     for (LiteRtOp op : model->Subgraph(0).Ops()) {
       if (op->OpCode() == kLiteRtOpCodeShloComposite) {
-        return litert::compiler::Op(LrtGetCompilerContext(), op);
+        composites.emplace_back(LrtGetCompilerContext(), op);
       }
     }
-    return litert::compiler::Op();
+    return composites;
   }
 
   // The decomposition, the second subgraph.
@@ -228,7 +259,7 @@ inline std::unique_ptr<tflite::QuantizationParametersT> MakeRecord(
     const Factor& factor, int rows) {
   auto quantization = std::make_unique<tflite::QuantizationParametersT>();
   if (factor.record == Record::kPerTensor) {
-    quantization->scale = {factor.scale};
+    quantization->scale = {RowScale(factor, 0)};
     quantization->zero_point = {factor.zero_point};
   } else {
     for (int row = 0; row < rows; ++row) {
@@ -248,6 +279,9 @@ inline int32_t AddFactor(Builder& b, const std::string& name,
   std::vector<uint8_t> bytes(PackedBytes(factor.type, count));
   for (size_t i = 0; i < bytes.size(); ++i) {
     bytes[i] = static_cast<uint8_t>(i * 37 + 11);
+  }
+  if (factor.bytes.size() == bytes.size()) {
+    bytes = factor.bytes;
   }
   if (factor.record == Record::kBlocksOf32) {
     const std::vector<uint16_t> scales(
@@ -322,6 +356,9 @@ inline Model Build(const Spec& spec) {
   const Shape rot_m_shape =
       spec.rot_m_shape.empty() ? Shape{m, m} : spec.rot_m_shape;
   const int bias_size = spec.bias_size != 0 ? spec.bias_size : outputs;
+  Factor rot_m_factor = spec.rot;
+  rot_m_factor.bytes = spec.rot_m_bytes;
+  rot_m_factor.scales = spec.rot_m_scales;
   Shape y_shape = spec.y_shape;
   if (y_shape.empty()) {
     y_shape = spec.x_shape;
@@ -345,8 +382,11 @@ inline Model Build(const Spec& spec) {
   for (const char which : spec.order) {
     const int index = static_cast<int>(operands.size());
     if (which == 'b' && spec.bias) {
-      const std::vector<uint8_t> zeros(
+      std::vector<uint8_t> zeros(
           PackedBytes(spec.bias_type, static_cast<size_t>(bias_size)));
+      if (spec.bias_values.size() * sizeof(float) == zeros.size()) {
+        std::memcpy(zeros.data(), spec.bias_values.data(), zeros.size());
+      }
       main.bias = b.Constant("bias", spec.bias_type, {bias_size}, zeros);
       operands.push_back(main.bias);
       bias_index = index;
@@ -356,7 +396,7 @@ inline Model Build(const Spec& spec) {
       operands.push_back(main.rot_d);
       rot_d_index = index;
     } else if (which == 'm' && d != 0 && spec.rot_m) {
-      main.rot_m = internal::AddFactor(b, "rot_m", spec.rot, rot_m_shape[0],
+      main.rot_m = internal::AddFactor(b, "rot_m", rot_m_factor, rot_m_shape[0],
                                        rot_m_shape[1]);
       operands.push_back(main.rot_m);
       rot_m_index = index;
@@ -379,7 +419,7 @@ inline Model Build(const Spec& spec) {
         body.rot_d = internal::AddFactorInput(b, "rot_d", spec.rot,
                                               rot_d_shape[0], rot_d_shape[1]);
       } else if (which == 'm' && d != 0 && spec.rot_m) {
-        body.rot_m = internal::AddFactorInput(b, "rot_m", spec.rot,
+        body.rot_m = internal::AddFactorInput(b, "rot_m", rot_m_factor,
                                               rot_m_shape[0], rot_m_shape[1]);
       }
     }
@@ -449,9 +489,7 @@ inline Model Build(const Spec& spec) {
     if (tail) {
       std::vector<float> half_scales(static_cast<size_t>(outputs));
       for (int row = 0; row < outputs; ++row) {
-        half_scales[row] = 0.5f * (spec.weight.record == Record::kPerTensor
-                                       ? spec.weight.scale
-                                       : RowScale(spec.weight, row));
+        half_scales[row] = 0.5f * RowScale(spec.weight, row);
       }
       if (spec.body.edit_half_scales) spec.body.edit_half_scales(half_scales);
       Shape half_shape = spec.body.half_scales_shape;
@@ -501,6 +539,16 @@ inline Model Build(const Spec& spec) {
   b.Composite("odml.rotated_linear", body_graph, attrs, operands, {main.y});
   b.Output(main.y);
   if (spec.edit) spec.edit(b, main);
+  for (size_t i = 0; i < spec.more_weights.size(); ++i) {
+    Factor weight = spec.weight;
+    weight.bytes = spec.more_weights[i];
+    std::vector<int32_t> more_operands = operands;
+    more_operands[1] = internal::AddFactor(b, "weight_" + std::to_string(i + 1),
+                                           weight, outputs, columns);
+    const int32_t y = b.Tensor("y_" + std::to_string(i + 1), y_type, y_shape);
+    b.Composite("odml.rotated_linear", body_graph, attrs, more_operands, {y});
+    b.Output(y);
+  }
 
   Model model;
   model.bytes = b.Pack();

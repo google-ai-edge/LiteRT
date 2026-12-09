@@ -30,6 +30,7 @@
 #include <numeric>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -3297,8 +3298,7 @@ const char* RotatedLinearRejectReason(const Op& op) {
       reason != nullptr) {
     return reason;
   }
-  // The composite is one the plugin will lower; its lowering is not written.
-  return "lowering_pending";
+  return nullptr;
 }
 
 Expected<bool> IsCompositeSupported(const Op& op) {

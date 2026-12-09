@@ -21,6 +21,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <string>
+#include <vector>
 
 #include "flatbuffers/flexbuffers.h"  // from @flatbuffers
 #include "litert/c/litert_common.h"
@@ -635,6 +637,212 @@ inline const char* ParseRotatedLinear(
     }
   }
   return nullptr;
+}
+
+namespace rotated_linear_internal {
+
+// The value of the FLOAT16 bits `half`.
+inline float HalfBitsToFloat(uint16_t half) {
+  const int exponent = (half >> 10) & 0x1f;
+  const int mantissa = half & 0x3ff;
+  const float sign = (half & 0x8000) != 0 ? -1.0f : 1.0f;
+  if (exponent == 0) {
+    return sign * std::ldexp(static_cast<float>(mantissa), -24);
+  }
+  if (exponent == 31) {
+    return mantissa == 0 ? sign * std::numeric_limits<float>::infinity()
+                         : std::numeric_limits<float>::quiet_NaN();
+  }
+  return sign * std::ldexp(1.0f + static_cast<float>(mantissa) / 1024.0f,
+                           exponent - 15);
+}
+
+// The `count` float values in `bytes`, FLOAT32 or FLOAT16.
+inline void ReadFloats(const uint8_t* bytes, litert::ElementType type,
+                       size_t count, float* values) {
+  if (type == litert::ElementType::Float32) {
+    std::memcpy(values, bytes, count * sizeof(float));
+    return;
+  }
+  for (size_t i = 0; i < count; ++i) {
+    uint16_t half = 0;
+    std::memcpy(&half, bytes + i * sizeof(half), sizeof(half));
+    values[i] = HalfBitsToFloat(half);
+  }
+}
+
+// The code `index` of `bits` bits (8, 4 or 2) in densely packed `bytes`:
+// two's complement, the first code in the low bits of the first byte.
+inline int PackedCode(const uint8_t* bytes, size_t index, int bits) {
+  const int per_byte = 8 / bits;
+  const int raw = (bytes[index / per_byte] >> ((index % per_byte) * bits)) &
+                  ((1 << bits) - 1);
+  const int sign = 1 << (bits - 1);
+  return (raw ^ sign) - sign;
+}
+
+}  // namespace rotated_linear_internal
+
+// The values of a constant operand [rows, columns] that ParseRotatedLinear
+// took, dequantized on the host: a rotation factor, a bias (one row), or a
+// weight, each (code - zero_point) * scale with the scale and zero point of
+// its row, of the tensor, or of its row and block of 32 columns. A centered
+// weight gives its symmetric part, code * scale. False if the tensor is not
+// such an operand.
+inline bool RotatedLinearConstantValues(const litert::compiler::Tensor& tensor,
+                                        int32_t rows, int32_t columns,
+                                        std::vector<float>* values) {
+  namespace detail = rotated_linear_internal;
+  using litert::ElementType;
+  const size_t count = static_cast<size_t>(rows) * columns;
+  const ElementType type = tensor.ElementType();
+  const auto bytes = tensor.Weights().Bytes();
+  if (rows <= 0 || columns <= 0 ||
+      bytes.size() != detail::PackedBytes(type, count) || bytes.empty()) {
+    return false;
+  }
+  values->resize(count);
+  if (detail::IsFloatType(type)) {
+    detail::ReadFloats(bytes.data(), type, count, values->data());
+    return true;
+  }
+  const int bits =
+      type == ElementType::Int8 ? 8 : (type == ElementType::Int4 ? 4 : 2);
+  if (tensor.QTypeId() == kLiteRtQuantizationBlockWise) {
+    if (!detail::BlocksOf32Record(tensor, rows, columns)) {
+      return false;
+    }
+    const litert::compiler::Tensor scales(
+        tensor.Context(), tensor.BlockWiseQuantization().scales);
+    const int32_t blocks = columns / 32;
+    std::vector<float> block_scales(static_cast<size_t>(rows) * blocks);
+    detail::ReadFloats(scales.Weights().Bytes().data(), scales.ElementType(),
+                       block_scales.size(), block_scales.data());
+    for (size_t i = 0; i < count; ++i) {
+      (*values)[i] =
+          static_cast<float>(detail::PackedCode(bytes.data(), i, bits)) *
+          block_scales[(i / columns) * blocks + (i % columns) / 32];
+    }
+    return true;
+  }
+  RotatedLinearQuantization quantization = RotatedLinearQuantization::kFloat;
+  bool positive_scales = false;
+  bool zero = false;
+  if (!detail::AffineRecord(tensor, rows, &quantization, &positive_scales,
+                            &zero)) {
+    return false;
+  }
+  const bool per_tensor = quantization == RotatedLinearQuantization::kPerTensor;
+  for (int32_t row = 0; row < rows; ++row) {
+    const float scale = per_tensor
+                            ? tensor.PerTensorQuantization().scale
+                            : tensor.PerChannelQuantization().scales[row];
+    const int64_t zero_point =
+        per_tensor ? tensor.PerTensorQuantization().zero_point
+                   : tensor.PerChannelQuantization().zero_points[row];
+    for (int32_t column = 0; column < columns; ++column) {
+      const size_t i = static_cast<size_t>(row) * columns + column;
+      (*values)[i] =
+          static_cast<float>(detail::PackedCode(bytes.data(), i, bits) -
+                             zero_point) *
+          scale;
+    }
+  }
+  return true;
+}
+
+// The scale of each row of a weight with a record per row or per tensor.
+// False for another weight.
+inline bool RotatedLinearRowScales(const litert::compiler::Tensor& weight,
+                                   int32_t rows, std::vector<float>* scales) {
+  if (weight.QTypeId() == kLiteRtQuantizationPerTensor) {
+    scales->assign(rows, weight.PerTensorQuantization().scale);
+    return true;
+  }
+  if (weight.QTypeId() != kLiteRtQuantizationPerChannel) {
+    return false;
+  }
+  const auto q = weight.PerChannelQuantization();
+  if (q.scales == nullptr || q.num_channels != static_cast<uint64_t>(rows)) {
+    return false;
+  }
+  scales->assign(q.scales, q.scales + rows);
+  return true;
+}
+
+// What the composites that a partition lowered are, for one line of the
+// compile log.
+struct RotatedLinearCounts {
+  int ops = 0;
+  // By rotation: none, rot_d alone, rot_d and rot_m.
+  int rot_none = 0;
+  int rot_d = 0;
+  int rot_dm = 0;
+  int act_none = 0;
+  int act_dynamic_int8 = 0;
+  int act_static_int8 = 0;
+  int out_scale = 0;
+  int bias = 0;
+  // By the weight's type; centered weights are also in w_int2.
+  int w_int2 = 0;
+  int w_int4 = 0;
+  int w_int8 = 0;
+  int w_float = 0;
+  int w_centered = 0;
+  // By the product: the CUDA GEMV over a few rows, the CUDA GEMM over many,
+  // TensorRT's layers.
+  int product_gemv = 0;
+  int product_gemm = 0;
+  int product_tensorrt = 0;
+  // The composites that read the rotated and quantized activations another
+  // one had computed.
+  int memo_hits = 0;
+};
+
+// Counts `op` in every field of `counts` but the products and the memo hits.
+inline void CountRotatedLinear(const RotatedLinearOp& op,
+                               RotatedLinearCounts* counts) {
+  ++counts->ops;
+  ++(op.rot_d_input < 0
+         ? counts->rot_none
+         : (op.rot_m_input < 0 ? counts->rot_d : counts->rot_dm));
+  ++(op.act_quant == RotatedLinearActQuant::kNone
+         ? counts->act_none
+         : (op.act_quant == RotatedLinearActQuant::kDynamicInt8
+                ? counts->act_dynamic_int8
+                : counts->act_static_int8));
+  counts->out_scale += op.out_scale > 0.0f ? 1 : 0;
+  counts->bias += op.bias_input >= 0 ? 1 : 0;
+  ++(op.weight_bits == 2
+         ? counts->w_int2
+         : (op.weight_bits == 4
+                ? counts->w_int4
+                : (op.weight_bits == 8 ? counts->w_int8 : counts->w_float)));
+  counts->w_centered += op.CenteredWeight() ? 1 : 0;
+}
+
+// The line of the compile log for the composites of a partition, lowered in
+// the form `form` of dynamic_int8.
+inline std::string RotatedLinearSummaryLine(const RotatedLinearCounts& counts,
+                                            RotatedLinearDynamicInt8 form) {
+  const auto field = [](const char* name, int value) {
+    return std::string(" ") + name + "=" + std::to_string(value);
+  };
+  return "NVIDIA TensorRT-RTX odml.rotated_linear summary:" +
+         field("ops", counts.ops) + field("rot_none", counts.rot_none) +
+         field("rot_d", counts.rot_d) + field("rot_dm", counts.rot_dm) +
+         field("act_none", counts.act_none) +
+         field("act_dynamic_int8", counts.act_dynamic_int8) +
+         field("act_static_int8", counts.act_static_int8) +
+         " form=" + RotatedLinearDynamicInt8Name(form) +
+         field("out_scale", counts.out_scale) + field("bias", counts.bias) +
+         field("w_int2", counts.w_int2) + field("w_int4", counts.w_int4) +
+         field("w_int8", counts.w_int8) + field("w_float", counts.w_float) +
+         field("w_centered", counts.w_centered) +
+         field("product_gemv", counts.product_gemv) +
+         field("product_gemm", counts.product_gemm) +
+         field("product_tensorrt", counts.product_tensorrt) +
+         field("memo_hits", counts.memo_hits);
 }
 
 }  // namespace litert::nvidia

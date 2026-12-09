@@ -631,6 +631,7 @@ cc_test(
     srcs = ["rotated_linear_op_test.cc"],
     deps = [
         ":rotated_linear_op",
+        ":rotated_linear_reference",
         ":rotated_linear_test_model",
         "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest_main",
@@ -667,6 +668,116 @@ cc_test(
         "@com_google_googletest//:gtest_main",
     ],
 )
+
+# The models and inputs of rotated_linear_graph_test and what the reference
+# expects of them, without TensorRT.
+cc_library(
+    name = "rotated_linear_graph_cases",
+    testonly = True,
+    hdrs = ["rotated_linear_graph_cases.h"],
+    deps = [
+        ":rotated_linear_reference",
+        ":rotated_linear_test_model",
+        "//tflite/schema:schema_fbs",
+    ],
+)
+
+cc_test(
+    name = "rotated_linear_graph_cases_test",
+    srcs = ["rotated_linear_graph_cases_test.cc"],
+    deps = [
+        ":decomposition_source",
+        ":rotated_linear_decomposition",
+        ":rotated_linear_graph_cases",
+        ":rotated_linear_op",
+        ":rotated_linear_reference",
+        ":rotated_linear_test_model",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# The lowering of the odml.rotated_linear composite, run on a GPU. Its
+# switches are read once per process, hence a target for each setting: the
+# three forms of dynamic_int8, the product in TensorRT's layers in place of
+# the CUDA kernels, and the composite declined.
+[
+    cc_test(
+        name = "rotated_linear_graph" + suffix + "_test",
+        srcs = ["rotated_linear_graph_test.cc"],
+        env = env,
+        tags = [
+            "exclusive",
+            "manual",
+            "requires-gpu",
+        ],
+        target_compatible_with = select({
+            "//litert:linux_x86_64": [],
+            "//litert:windows": [],
+            "//litert:linux_aarch64": [],
+            "//conditions:default": ["@platforms//:incompatible"],
+        }),
+        deps = [
+            ":decomposition_source",
+            ":rotated_linear_graph_cases",
+            ":rotated_linear_op",
+            ":rotated_linear_reference",
+            ":rotated_linear_test_model",
+            ":tensorrt_graph_builder",
+            "//litert/c/internal:litert_compiler_context",
+            "//litert/compiler/cc:litert_model",
+            "//litert/core/model",
+            "//litert/vendors/nvidia:tensorrt_logger",
+            "//tflite/schema:schema_fbs",
+            "@com_google_googletest//:gtest_main",
+            "@local_cuda//:cuda_headers",
+            "@local_cuda//:cuda_runtime",
+            "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+            "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+        ],
+    )
+    for suffix, env in [
+        (
+            "",
+            {
+                "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+                "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+            },
+        ),
+        (
+            "_reference_form",
+            {
+                "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+                "LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_DYNAMIC_INT8": "reference",
+                "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+            },
+        ),
+        (
+            "_float_form",
+            {
+                "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+                "LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_DYNAMIC_INT8": "float",
+                "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+            },
+        ),
+        (
+            "_tensorrt_product",
+            {
+                "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+                "LITERT_NVIDIA_TENSORRT_PREDEQUANTIZE_FC_WEIGHTS": "0",
+                "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+            },
+        ),
+        (
+            "_off",
+            {
+                "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+                "LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR": "0",
+                "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+            },
+        ),
+    ]
+]
 
 cc_library(
     name = "tensorrt_graph_builder",
