@@ -15,6 +15,7 @@
 #include "litert/vendors/intel_openvino/dispatch/npudsl_dispatch.h"
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -174,9 +175,11 @@ struct Invocation {
 
 struct Registry {
   std::mutex mu;
+  std::condition_variable cv;
   std::set<const Invocation*> invocations;
   std::map<std::pair<const void*, const void*>, std::weak_ptr<Session>>
       sessions;   // (device, bytecode) -> session
+  std::set<std::pair<const void*, const void*>> opening;   // single-flight keys
   std::map<std::pair<const void*, LiteRtTensorBufferHandle>,
            LiteRtTensorBuffer>
       buffers;
@@ -195,10 +198,26 @@ std::shared_ptr<Session> OpenSession(const void* device,
                                      const std::uint8_t* bytes,
                                      std::uint64_t size, std::string& why) {
   auto& r = registry();
+  const std::pair<const void*, const void*> key{device, bytes};
   {
-    std::lock_guard<std::mutex> lock(r.mu);
-    if (auto s = r.sessions[{device, bytes}].lock()) return s;
+    std::unique_lock<std::mutex> lock(r.mu);
+    for (;;) {
+      if (auto s = r.sessions[key].lock()) return s;
+      if (r.opening.insert(key).second) break;
+      r.cv.wait(lock);
+    }
   }
+  struct Finish {
+    Registry& r;
+    std::pair<const void*, const void*> key;
+    std::shared_ptr<Session> session;
+    ~Finish() {
+      std::lock_guard<std::mutex> lock(r.mu);
+      if (session) r.sessions[key] = session;
+      r.opening.erase(key);
+      r.cv.notify_all();
+    }
+  } finish{r, key, nullptr};
   const npudsl_host_api* api = HostApi(why);
   if (!api) return nullptr;
   npudsl_catalog* catalog = api->catalog_create();
@@ -231,8 +250,7 @@ std::shared_ptr<Session> OpenSession(const void* device,
   LITERT_LOG(LITERT_INFO, "NPU DSL: running %s from %s (vocabulary %u, context %u)",
              info->name, api->lm_origin(session->lm), info->vocab,
              api->lm_n_ctx(session->lm));
-  std::lock_guard<std::mutex> lock(r.mu);
-  r.sessions[{device, bytes}] = session;
+  finish.session = session;
   return session;
 }
 
