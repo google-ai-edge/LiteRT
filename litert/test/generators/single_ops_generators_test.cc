@@ -37,9 +37,11 @@
 #include "litert/test/generators/arg_min_max.h"
 #include "litert/test/generators/arithmetic_ops.h"
 #include "litert/test/generators/common.h"
+#include "litert/test/generators/graph_helpers.h"
 #include "litert/test/generators/logical_bitwise.h"
 #include "litert/test/generators/quantize_cast.h"
 #include "litert/test/generators/reduction.h"
+#include "litert/test/generators/shape_manip.h"
 #include "litert/test/matchers.h"
 #include "litert/test/simple_buffer.h"
 #include "tflite/converter/schema/schema_generated.h"
@@ -55,6 +57,7 @@ using ::testing::Ge;
 using ::testing::Le;
 using ::testing::litert::IsError;
 using ::testing::litert::IsOk;
+using ::testing::litert::IsOkAndHolds;
 
 // Creates a `SimpleBuffer` with shape `dims`, checking that `values.size()`
 // matches the tensor element count (unlike `SimpleBuffer::Write`, which
@@ -629,6 +632,35 @@ TEST(SingleOpsGeneratorsTest, LogicalOrExportsOpAndBroadcastsReference) {
   LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
                               RunSingleOutputReference(*gen, inputs));
   EXPECT_THAT(output.AsView<bool>().data, ElementsAre(true, true, false, true));
+}
+
+TEST(SingleOpsGeneratorsTest, BroadcastToExportsVersion2Op) {
+  using Gen = BroadcastTo<SizeC<1>, SizeC<2>, int32_t>;
+  typename Gen::Params params;
+  params.input_shape = {2};
+  params.output_shape = {2, 2};
+
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+
+  const LiteRtSubgraphT& sg = gen->Graph().Subgraph(0);
+  ASSERT_EQ(sg.Ops().size(), 1);
+  EXPECT_EQ(sg.Op(0).OpCode(), kLiteRtOpCodeTflBroadcastTo);
+  EXPECT_THAT(GetOpVersion(gen->Graph(), sg.Op(0)), IsOkAndHolds(2));
+}
+
+TEST(SingleOpsGeneratorsTest, BroadcastToReferenceRepeatsInputAcrossRows) {
+  using Gen = BroadcastTo<SizeC<1>, SizeC<2>, int32_t>;
+  typename Gen::Params params;
+  params.input_shape = {2};
+  params.output_shape = {2, 2};
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+  VarBuffers inputs;
+  inputs.push_back(MakeBuffer<int32_t>({2}, {7, 9}));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                              RunSingleOutputReference(*gen, inputs));
+
+  EXPECT_THAT(output.AsView<int32_t>().data, ElementsAre(7, 9, 7, 9));
 }
 
 TEST(SingleOpsGeneratorsTest, LogicalBinaryDerivesOmittedOutputShape) {
@@ -1237,5 +1269,134 @@ TEST(SingleOpsGeneratorsTest, RandomizedCreateMakeInputsReferenceRoundTrips) {
               IsOk());
 }
 
+TEST(SingleOpsGeneratorsTest, ExpandDimsExportsCopiesDataAndValidatesBounds) {
+  using Gen = ExpandDims<SizeC<2>, int32_t>;
+  typename Gen::Params params;
+  params.input_shape = {2, 3};
+  params.axis = 1;
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+  VarBuffers inputs;
+  inputs.push_back(MakeBuffer<int32_t>({2, 3}, {1, 2, 3, 4, 5, 6}));
+
+  const LiteRtSubgraphT& sg = gen->Graph().Subgraph(0);
+  ASSERT_EQ(sg.Ops().size(), 1);
+  EXPECT_EQ(sg.Op(0).OpCode(), kLiteRtOpCodeTflExpandDims);
+  const LiteRtLayout& out_layout =
+      sg.Outputs()[0]->Type().second.ranked_tensor_type.layout;
+  EXPECT_THAT(absl::MakeConstSpan(out_layout.dimensions, out_layout.rank),
+              ElementsAre(2, 1, 3));
+  LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                              RunSingleOutputReference(*gen, inputs));
+  EXPECT_THAT(output.AsView<int32_t>().data, ElementsAre(1, 2, 3, 4, 5, 6));
+
+  typename Gen::Params bad_axis = params;
+  bad_axis.axis = 3;
+  EXPECT_THAT(Gen::Create(bad_axis),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+
+  VarBuffers bad_outputs;
+  bad_outputs.push_back(MakeBuffer<int32_t>({2}, {0, 0}));
+  EXPECT_THAT(gen->Reference(inputs, bad_outputs),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+}
+
+TEST(SingleOpsGeneratorsTest, SqueezeExportsCopiesDataAndValidatesAxis) {
+  using Gen = Squeeze<SizeC<3>, int32_t>;
+  typename Gen::Params params;
+  params.input_shape = {2, 1, 3};
+  params.axis = 1;
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+  VarBuffers inputs;
+  inputs.push_back(MakeBuffer<int32_t>({2, 1, 3}, {1, 2, 3, 4, 5, 6}));
+
+  const LiteRtSubgraphT& sg = gen->Graph().Subgraph(0);
+  ASSERT_EQ(sg.Ops().size(), 1);
+  EXPECT_EQ(sg.Op(0).OpCode(), kLiteRtOpCodeTflSqueeze);
+  const LiteRtLayout& out_layout =
+      sg.Outputs()[0]->Type().second.ranked_tensor_type.layout;
+  EXPECT_THAT(absl::MakeConstSpan(out_layout.dimensions, out_layout.rank),
+              ElementsAre(2, 3));
+  LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                              RunSingleOutputReference(*gen, inputs));
+  EXPECT_THAT(output.AsView<int32_t>().data, ElementsAre(1, 2, 3, 4, 5, 6));
+
+  typename Gen::Params non_unit = params;
+  non_unit.axis = 0;
+  EXPECT_THAT(Gen::Create(non_unit),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+
+  VarBuffers bad_outputs;
+  bad_outputs.push_back(MakeBuffer<int32_t>({2}, {0, 0}));
+  EXPECT_THAT(gen->Reference(inputs, bad_outputs),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+}
+
+TEST(SingleOpsGeneratorsTest, TileExportsRepeatsTensorAndRejectsZeroMultiple) {
+  using Gen = Tile<SizeC<2>, int32_t>;
+  typename Gen::Params params;
+  params.input_shape = {1, 2};
+  params.multiples = {2, 3};
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+  VarBuffers inputs;
+  inputs.push_back(MakeBuffer<int32_t>({1, 2}, {7, 8}));
+
+  const LiteRtSubgraphT& sg = gen->Graph().Subgraph(0);
+  ASSERT_EQ(sg.Ops().size(), 1);
+  EXPECT_EQ(sg.Op(0).OpCode(), kLiteRtOpCodeTflTile);
+  LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                              RunSingleOutputReference(*gen, inputs));
+  EXPECT_THAT(output.AsView<int32_t>().data,
+              ElementsAre(7, 8, 7, 8, 7, 8, 7, 8, 7, 8, 7, 8));
+
+  typename Gen::Params bad = params;
+  bad.multiples = {0, 2};
+  EXPECT_THAT(Gen::Create(bad), IsError(kLiteRtStatusErrorInvalidArgument));
+}
+
+TEST(SingleOpsGeneratorsTest, ReverseV2ExportsReversesAxisAndValidatesBounds) {
+  using Gen = ReverseV2<SizeC<2>, int32_t>;
+  typename Gen::Params params;
+  params.input_shape = {2, 3};
+  params.axis = 1;
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+  VarBuffers inputs;
+  inputs.push_back(MakeBuffer<int32_t>({2, 3}, {1, 2, 3, 4, 5, 6}));
+
+  const LiteRtSubgraphT& sg = gen->Graph().Subgraph(0);
+  ASSERT_EQ(sg.Ops().size(), 1);
+  EXPECT_EQ(sg.Op(0).OpCode(), kLiteRtOpCodeTflReverseV2);
+  LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                              RunSingleOutputReference(*gen, inputs));
+  EXPECT_THAT(output.AsView<int32_t>().data, ElementsAre(3, 2, 1, 6, 5, 4));
+
+  typename Gen::Params bad = params;
+  bad.axis = 2;
+  EXPECT_THAT(Gen::Create(bad), IsError(kLiteRtStatusErrorInvalidArgument));
+}
+
+TEST(SingleOpsGeneratorsTest, BroadcastToInt8ExportsVersion3Op) {
+  using Gen = BroadcastTo<SizeC<1>, SizeC<2>, int8_t>;
+  typename Gen::Params params;
+  params.input_shape = {2};
+  params.output_shape = {2, 2};
+
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+
+  const LiteRtSubgraphT& sg = gen->Graph().Subgraph(0);
+  ASSERT_EQ(sg.Ops().size(), 1);
+  EXPECT_EQ(sg.Op(0).OpCode(), kLiteRtOpCodeTflBroadcastTo);
+  EXPECT_THAT(GetOpVersion(gen->Graph(), sg.Op(0)), IsOkAndHolds(3));
+}
+
+TEST(SingleOpsGeneratorsTest, RandomizedRoundTripsCoverShapeManip) {
+  EXPECT_THAT((RunRandomizedRoundTrip<ExpandDims<SizeC<2>, float>>(41)),
+              IsOk());
+  EXPECT_THAT((RunRandomizedRoundTrip<Squeeze<SizeC<3>, float>>(42)), IsOk());
+  EXPECT_THAT((RunRandomizedRoundTrip<Tile<SizeC<2>, float>>(43)), IsOk());
+  EXPECT_THAT((RunRandomizedRoundTrip<ReverseV2<SizeC<2>, float>>(44)), IsOk());
+  EXPECT_THAT(
+      (RunRandomizedRoundTrip<BroadcastTo<SizeC<1>, SizeC<3>, int8_t>>(45)),
+      IsOk());
+}
 }  // namespace
 }  // namespace litert::testing

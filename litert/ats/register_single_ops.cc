@@ -40,6 +40,7 @@
 #include "litert/ats/register_reduction.h"
 #include "litert/ats/register_reshape.h"
 #include "litert/ats/register_select_v2.h"
+#include "litert/ats/register_shape_manip.h"
 #include "litert/ats/register_slice.h"
 #include "litert/ats/register_softmax.h"
 #include "litert/ats/register_transpose.h"
@@ -73,6 +74,7 @@ void RegisterSingleOpsImpl(const AtsConf& options, size_t& test_id,
   RegisterPooling(options, test_id, /*iters=*/10, cap);
   RegisterOneHot(options, test_id, /*iters=*/10, cap);
   RegisterReshape(options, test_id, /*iters=*/10, cap);
+  RegisterShapeManip(options, test_id, /*iters=*/10, cap);
   RegisterPad(options, test_id, /*iters=*/10, cap);
   RegisterDequantize(options, test_id, /*iters=*/10, cap);
   RegisterQuantizeCast(options, test_id, /*iters=*/10, cap);
