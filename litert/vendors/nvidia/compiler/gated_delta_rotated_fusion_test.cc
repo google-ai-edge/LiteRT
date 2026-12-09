@@ -460,6 +460,7 @@ struct FusionModelConfig {
   int32_t tokens = 1;
   bool runtime_mask = false;
   bool three_way_zba = false;
+  bool three_way_non_centered = false;
   bool sigmoid_gate = false;
   bool transpose_rot_d = false;
   uint32_t seed = 101;
@@ -509,16 +510,21 @@ LoadedModel BuildFusionModel(const FusionModelConfig& cfg) {
   b.graph().tensors[rot_m]->quantization = PerRowRecord(rot_m_q.scales);
 
   const tflite::TensorType conv_w_type =
-      cfg.three_way_zba ? tflite::TensorType_INT8 : tflite::TensorType_INT4;
+      (cfg.three_way_zba && !cfg.three_way_non_centered)
+          ? tflite::TensorType_INT8
+          : tflite::TensorType_INT4;
   const int32_t conv_in = AddRotatedLinearComposite(
       b, main_graph, x, rot_d, rot_m, "conv_proj", conv_w_type, cfg.tokens,
       kChannels, rot_d_q.scales, rot_m_q.scales, &rng);
 
   int32_t zba = -1;
   if (cfg.three_way_zba) {
+    const tflite::TensorType z_w_type = cfg.three_way_non_centered
+                                            ? tflite::TensorType_INT4
+                                            : tflite::TensorType_INT2;
     const int32_t z_part = AddRotatedLinearComposite(
-        b, main_graph, x, rot_d, rot_m, "z_proj", tflite::TensorType_INT2,
-        cfg.tokens, kValues, rot_d_q.scales, rot_m_q.scales, &rng);
+        b, main_graph, x, rot_d, rot_m, "z_proj", z_w_type, cfg.tokens, kValues,
+        rot_d_q.scales, rot_m_q.scales, &rng);
     const int32_t b_part = AddRotatedLinearComposite(
         b, main_graph, x, rot_d, rot_m, "b_proj", tflite::TensorType_INT4,
         cfg.tokens, kValueHeads, rot_d_q.scales, rot_m_q.scales, &rng);
@@ -854,8 +860,17 @@ void VerifyFusedVsUnfused(const FusionModelConfig& cfg, int32_t num_valid) {
   EXPECT_NE(fused.layers.find("cuda_fused_gated_delta_block_"),
             std::string::npos);
   EXPECT_EQ(fused.layers.find("cuda_short_conv_"), std::string::npos);
-  if (cfg.three_way_zba && cfg.tokens > 1) {
+  EXPECT_EQ(fused.layers.find("fused_gdb_proj_concat_"), std::string::npos);
+  if (!cfg.three_way_zba) {
+    EXPECT_EQ(fused.layers.find("Concatenation"), std::string::npos);
+    EXPECT_EQ(fused.layers.find("Conc"), std::string::npos);
+  }
+  if (cfg.three_way_zba && !cfg.three_way_non_centered && cfg.tokens > 1) {
     EXPECT_NE(fused.layers.find("cuda_subbyte_gemv_int2_as_int4_"),
+              std::string::npos);
+  }
+  if (cfg.three_way_non_centered) {
+    EXPECT_EQ(fused.layers.find("cuda_subbyte_gemv_int2_as_int4_"),
               std::string::npos);
   }
 
@@ -941,6 +956,17 @@ TEST(GatedDeltaRotatedFusionTest, ThreeWayMixedBitwidthConcatPrefill) {
   cfg.sigmoid_gate = false;
   cfg.seed = 404;
   VerifyFusedVsUnfused(cfg, /*num_valid=*/80);
+}
+
+TEST(GatedDeltaRotatedFusionTest, ThreeWayAllNonCenteredConcatPrefill) {
+  FusionModelConfig cfg;
+  cfg.tokens = 128;
+  cfg.runtime_mask = true;
+  cfg.three_way_zba = true;
+  cfg.three_way_non_centered = true;
+  cfg.sigmoid_gate = false;
+  cfg.seed = 505;
+  VerifyFusedVsUnfused(cfg, /*num_valid=*/96);
 }
 
 }  // namespace

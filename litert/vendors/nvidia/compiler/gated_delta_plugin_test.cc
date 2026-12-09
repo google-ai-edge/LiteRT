@@ -82,6 +82,11 @@ nvinfer1::IPluginV3OneBuild* Build(nvinfer1::IPluginV3* plugin) {
       plugin->getCapabilityInterface(nvinfer1::PluginCapabilityType::kBUILD));
 }
 
+nvinfer1::IPluginV3OneRuntime* Runtime(nvinfer1::IPluginV3* plugin) {
+  return static_cast<nvinfer1::IPluginV3OneRuntime*>(
+      plugin->getCapabilityInterface(nvinfer1::PluginCapabilityType::kRUNTIME));
+}
+
 const nvinfer1::PluginFieldCollection* Fields(nvinfer1::IPluginV3* plugin) {
   return static_cast<nvinfer1::IPluginV3OneRuntime*>(
              plugin->getCapabilityInterface(
@@ -353,8 +358,8 @@ TEST(FusedGatedDeltaBlockPluginTest, WorkspaceAndSerializationRoundTrip) {
         << tokens;
   }
   const nvinfer1::PluginFieldCollection* fields = Fields(source.get());
-  ASSERT_EQ(fields->nbFields, 14);
-  const int32_t want[14] = {kKeyHeads,
+  ASSERT_EQ(fields->nbFields, 15);
+  const int32_t want[15] = {kKeyHeads,
                             kValueHeads,
                             kDim,
                             kDim,
@@ -367,18 +372,254 @@ TEST(FusedGatedDeltaBlockPluginTest, WorkspaceAndSerializationRoundTrip) {
                             p.conv_offset,
                             p.zba_offset,
                             1,
-                            1};
-  for (int i = 0; i < 14; ++i) {
+                            1,
+                            0};
+  for (int i = 0; i < 15; ++i) {
     EXPECT_EQ(Field(fields, i), want[i]) << fields->fields[i].name;
   }
   const std::unique_ptr<nvinfer1::IPluginV3> copy(
       creator->createPlugin("copy", fields, nvinfer1::TensorRTPhase::kRUNTIME));
   ASSERT_NE(copy, nullptr);
   const nvinfer1::PluginFieldCollection* copied = Fields(copy.get());
-  ASSERT_EQ(copied->nbFields, 14);
-  for (int i = 0; i < 14; ++i) {
+  ASSERT_EQ(copied->nbFields, 15);
+  for (int i = 0; i < 15; ++i) {
     EXPECT_STREQ(copied->fields[i].name, fields->fields[i].name);
     EXPECT_EQ(Field(copied, i), want[i]) << fields->fields[i].name;
+  }
+
+  // Legacy 14-field collections omitting split_proj must still deserialize
+  // cleanly with split_proj defaulting to 0.
+  const nvinfer1::PluginFieldCollection legacy_fields{14, fields->fields};
+  const std::unique_ptr<nvinfer1::IPluginV3> legacy(creator->createPlugin(
+      "legacy", &legacy_fields, nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_NE(legacy, nullptr);
+  const nvinfer1::PluginFieldCollection* legacy_out = Fields(legacy.get());
+  ASSERT_EQ(legacy_out->nbFields, 15);
+  EXPECT_EQ(Field(legacy_out, 14), 0);
+}
+
+TEST(FusedGatedDeltaBlockPluginTest,
+     SplitProjFormatsWorkspaceRoundTripAndEnqueueChecks) {
+  auto* creator = Creator("LiteRtNvidiaFusedGatedDeltaBlock");
+  ASSERT_NE(creator, nullptr);
+  constexpr int32_t kChannels = 2 * kKeys + kValues;
+  constexpr int32_t kZbaWidth = kValues + 2 * kValueHeads;
+
+  {
+    auto bad = FusedBlockParams(1);
+    bad.taps = 1;
+    EXPECT_EQ(CreateFusedGatedDeltaBlockPlugin(bad, false, false, true),
+              nullptr);
+  }
+  {
+    auto bad = FusedBlockParams(1);
+    bad.block.value_heads = 20;
+    EXPECT_EQ(CreateFusedGatedDeltaBlockPlugin(bad, false, false, true),
+              nullptr);
+  }
+
+  for (const bool has_valid_len : {false, true}) {
+    for (const bool has_mask : {false, true}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "valid_len=" << has_valid_len << " mask=" << has_mask);
+      auto p = FusedBlockParams(1);
+      p.proj_stride = kChannels;
+      p.conv_offset = 0;
+      p.zba_offset = 0;
+      const std::unique_ptr<nvinfer1::IPluginV3> plugin(
+          CreateFusedGatedDeltaBlockPlugin(p, has_valid_len, has_mask,
+                                           /*split_proj=*/true));
+      ASSERT_NE(plugin, nullptr);
+      const int inputs = 6 + (has_valid_len ? 1 : 0) + (has_mask ? 1 : 0);
+      std::array<nvinfer1::DynamicPluginTensorDesc, 11> d{};
+      std::array<nvinfer1::DataType, 8> in_types{};
+      const auto set = [&](int i, nvinfer1::DataType type,
+                           const nvinfer1::Dims& dims) {
+        d[i].desc.type = type;
+        d[i].desc.format = nvinfer1::TensorFormat::kLINEAR;
+        d[i].desc.dims = dims;
+        d[i].min = d[i].opt = d[i].max = dims;
+        if (i < inputs) in_types[i] = type;
+      };
+      nvinfer1::Dims constants{};
+      constants.nbDims = 1;
+      constants.d[0] = 2 * kValueHeads + kDim;
+      nvinfer1::Dims valid_dims{};
+      valid_dims.nbDims = 1;
+      valid_dims.d[0] = 1;
+      set(0, nvinfer1::DataType::kBF16, nvinfer1::Dims2{16, kChannels});
+      set(1, nvinfer1::DataType::kBF16, nvinfer1::Dims2{16, kZbaWidth});
+      set(2, nvinfer1::DataType::kFLOAT,
+          nvinfer1::Dims3{1, p.taps - 1, kChannels});
+      set(3, nvinfer1::DataType::kFLOAT, nvinfer1::Dims3{1, p.taps, kChannels});
+      set(4, nvinfer1::DataType::kFLOAT, constants);
+      set(5, nvinfer1::DataType::kFLOAT,
+          nvinfer1::Dims4{1, kValueHeads, kDim, kDim});
+      int idx = 6;
+      if (has_valid_len) {
+        set(idx++, nvinfer1::DataType::kINT32, valid_dims);
+      }
+      if (has_mask) {
+        set(idx++, nvinfer1::DataType::kFLOAT, nvinfer1::Dims2{1, 16});
+      }
+      set(idx++, nvinfer1::DataType::kBF16, nvinfer1::Dims2{16, kValues});
+      set(idx++, nvinfer1::DataType::kFLOAT,
+          nvinfer1::Dims3{1, p.taps - 1, kChannels});
+      set(idx++, nvinfer1::DataType::kFLOAT,
+          nvinfer1::Dims4{1, kValueHeads, kDim, kDim});
+      for (int i = 0; i < inputs + 3; ++i) {
+        EXPECT_TRUE(Build(plugin.get())
+                        ->supportsFormatCombination(i, d.data(), inputs, 3))
+            << "tensor " << i;
+      }
+      // Reject FP32 on conv_proj, zba_proj, or output[0].
+      d[0].desc.type = nvinfer1::DataType::kFLOAT;
+      EXPECT_FALSE(Build(plugin.get())
+                       ->supportsFormatCombination(0, d.data(), inputs, 3));
+      d[0].desc.type = nvinfer1::DataType::kBF16;
+      d[1].desc.type = nvinfer1::DataType::kFLOAT;
+      EXPECT_FALSE(Build(plugin.get())
+                       ->supportsFormatCombination(1, d.data(), inputs, 3));
+      d[1].desc.type = nvinfer1::DataType::kBF16;
+      d[inputs].desc.type = nvinfer1::DataType::kFLOAT;
+      EXPECT_FALSE(
+          Build(plugin.get())
+              ->supportsFormatCombination(inputs, d.data(), inputs, 3));
+      d[inputs].desc.type = nvinfer1::DataType::kBF16;
+
+      // configurePlugin validates expected last dimensions on both projections.
+      EXPECT_EQ(
+          Build(plugin.get())->configurePlugin(d.data(), inputs, &d[inputs], 3),
+          0);
+      auto bad_conv = d;
+      bad_conv[0].desc.dims.d[1] = kChannels + 1;
+      EXPECT_NE(
+          Build(plugin.get())
+              ->configurePlugin(bad_conv.data(), inputs, &bad_conv[inputs], 3),
+          0);
+      auto bad_zba = d;
+      bad_zba[1].desc.dims.d[1] = kZbaWidth + 1;
+      EXPECT_NE(
+          Build(plugin.get())
+              ->configurePlugin(bad_zba.data(), inputs, &bad_zba[inputs], 3),
+          0);
+
+      std::array<nvinfer1::DataType, 3> out_types = {nvinfer1::DataType::kINT8,
+                                                     nvinfer1::DataType::kINT8,
+                                                     nvinfer1::DataType::kINT8};
+      EXPECT_EQ(Build(plugin.get())
+                    ->getOutputDataTypes(out_types.data(), 3, in_types.data(),
+                                         inputs),
+                0);
+      EXPECT_EQ(out_types[0], nvinfer1::DataType::kBF16);
+      EXPECT_EQ(out_types[1], nvinfer1::DataType::kFLOAT);
+      EXPECT_EQ(out_types[2], nvinfer1::DataType::kFLOAT);
+    }
+  }
+
+  // Workspace, serialization round-trip (15 fields with split_proj=1), and
+  // enqueue pointer-aliasing / shape sanity rejections.
+  auto p = FusedBlockParams(1);
+  p.block.sigmoid_gate = 1;
+  p.proj_stride = kChannels;
+  p.conv_offset = 0;
+  p.zba_offset = 0;
+  const std::unique_ptr<nvinfer1::IPluginV3> source(
+      CreateFusedGatedDeltaBlockPlugin(p, /*has_valid_len=*/true,
+                                       /*has_mask=*/true,
+                                       /*split_proj=*/true));
+  ASSERT_NE(source, nullptr);
+  for (const int32_t tokens : {1, 16, 1024}) {
+    LiteRtNvidiaFusedGatedDeltaBlockSplitParams sp = {
+        BlockParams(tokens), p.taps, p.silu,    p.channels_last,
+        kChannels,           0,      kZbaWidth, 0};
+    sp.block.sigmoid_gate = 1;
+    std::array<nvinfer1::DynamicPluginTensorDesc, 11> d{};
+    const nvinfer1::Dims2 conv_dims{tokens, kChannels};
+    d[0].desc.dims = d[0].min = d[0].opt = d[0].max = conv_dims;
+    EXPECT_EQ(Build(source.get())->getWorkspaceSize(d.data(), 8, &d[8], 3),
+              LiteRtNvidiaFusedGatedDeltaBlockSplitWorkspaceBytes(&sp))
+        << tokens;
+  }
+
+  const nvinfer1::PluginFieldCollection* fields = Fields(source.get());
+  ASSERT_EQ(fields->nbFields, 15);
+  EXPECT_STREQ(fields->fields[14].name, "split_proj");
+  EXPECT_EQ(Field(fields, 14), 1);
+  const std::unique_ptr<nvinfer1::IPluginV3> copy(creator->createPlugin(
+      "split_copy", fields, nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_NE(copy, nullptr);
+  const nvinfer1::PluginFieldCollection* copied = Fields(copy.get());
+  ASSERT_EQ(copied->nbFields, 15);
+  EXPECT_EQ(Field(copied, 14), 1);
+
+  std::array<nvinfer1::PluginTensorDesc, 8> in_desc{};
+  std::array<nvinfer1::PluginTensorDesc, 3> out_desc{};
+  in_desc[0].dims = nvinfer1::Dims2{16, kChannels};
+  in_desc[1].dims = nvinfer1::Dims2{16, kZbaWidth};
+  uint8_t dummy_in[8] = {};
+  uint8_t dummy_out[3] = {};
+  std::array<const void*, 8> in_ptrs = {
+      &dummy_in[0], &dummy_in[1], &dummy_in[2], &dummy_in[3],
+      &dummy_in[4], &dummy_in[5], &dummy_in[6], &dummy_in[7]};
+  std::array<void*, 3> out_ptrs = {&dummy_out[0], &dummy_out[1], &dummy_out[2]};
+  auto* rt = Runtime(copy.get());
+  ASSERT_NE(rt, nullptr);
+
+  // Reject null outputs and overlapping output buffers.
+  {
+    auto bad_out = out_ptrs;
+    bad_out[0] = nullptr;
+    EXPECT_NE(rt->enqueue(in_desc.data(), out_desc.data(), in_ptrs.data(),
+                          bad_out.data(), nullptr, nullptr),
+              0);
+  }
+  {
+    auto bad_out = out_ptrs;
+    bad_out[1] = bad_out[0];
+    EXPECT_NE(rt->enqueue(in_desc.data(), out_desc.data(), in_ptrs.data(),
+                          bad_out.data(), nullptr, nullptr),
+              0);
+  }
+  // Reject outputs[0] aliasing conv_proj, zba_proj, conv_state, or state.
+  for (int i : {0, 1, 2, 5}) {
+    auto aliased_ptrs = in_ptrs;
+    aliased_ptrs[i] = out_ptrs[0];
+    EXPECT_NE(rt->enqueue(in_desc.data(), out_desc.data(), aliased_ptrs.data(),
+                          out_ptrs.data(), nullptr, nullptr),
+              0)
+        << "input " << i << " aliasing outputs[0]";
+  }
+  // Reject outputs[1] aliasing non-conv_state input, and outputs[2] aliasing
+  // non-state input.
+  {
+    auto aliased_ptrs = in_ptrs;
+    aliased_ptrs[0] = out_ptrs[1];
+    EXPECT_NE(rt->enqueue(in_desc.data(), out_desc.data(), aliased_ptrs.data(),
+                          out_ptrs.data(), nullptr, nullptr),
+              0);
+  }
+  {
+    auto aliased_ptrs = in_ptrs;
+    aliased_ptrs[1] = out_ptrs[2];
+    EXPECT_NE(rt->enqueue(in_desc.data(), out_desc.data(), aliased_ptrs.data(),
+                          out_ptrs.data(), nullptr, nullptr),
+              0);
+  }
+  // Reject mismatched row count or projection width in enqueue.
+  {
+    auto bad_desc = in_desc;
+    bad_desc[1].dims = nvinfer1::Dims2{8, kZbaWidth};
+    EXPECT_NE(rt->enqueue(bad_desc.data(), out_desc.data(), in_ptrs.data(),
+                          out_ptrs.data(), nullptr, nullptr),
+              0);
+  }
+  {
+    auto bad_desc = in_desc;
+    bad_desc[0].dims = nvinfer1::Dims2{16, kChannels + 1};
+    EXPECT_NE(rt->enqueue(bad_desc.data(), out_desc.data(), in_ptrs.data(),
+                          out_ptrs.data(), nullptr, nullptr),
+              0);
   }
 }
 

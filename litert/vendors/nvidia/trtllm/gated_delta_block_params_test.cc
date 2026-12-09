@@ -284,6 +284,55 @@ TEST(FusedGatedDeltaBlockParamsTest, RefusesInvalidParamsAndNullOperands) {
                 &operand, nullptr, nullptr, &operand, &operand, &operand,
                 &operand, nullptr),
             cudaErrorInvalidValue);
+
+  LiteRtNvidiaFusedGatedDeltaBlockSplitParams sp = {};
+  sp.block = DecodeParams();
+  const int32_t channels = 2 * sp.block.key_heads * sp.block.key_dim +
+                           sp.block.value_heads * sp.block.value_dim;
+  const int32_t zba = sp.block.value_heads * (sp.block.value_dim + 2);
+  sp.taps = 4;
+  sp.silu = 1;
+  sp.channels_last = 1;
+  sp.conv_stride = channels + 32;
+  sp.conv_offset = 16;
+  sp.zba_stride = zba + 24;
+  sp.zba_offset = 8;
+  EXPECT_TRUE(LiteRtNvidiaFusedGatedDeltaBlockSplitSupports(&sp));
+  EXPECT_EQ(LiteRtNvidiaFusedGatedDeltaBlockSplitWorkspaceBytes(&sp),
+            LiteRtNvidiaGatedDeltaBlockWorkspaceBytes(&sp.block));
+  EXPECT_FALSE(LiteRtNvidiaFusedGatedDeltaBlockSplitSupports(nullptr));
+  EXPECT_EQ(LiteRtNvidiaFusedGatedDeltaBlockSplitWorkspaceBytes(nullptr), 0u);
+  {
+    auto bad = sp;
+    bad.conv_offset = bad.conv_stride - channels + 1;
+    EXPECT_FALSE(LiteRtNvidiaFusedGatedDeltaBlockSplitSupports(&bad));
+    EXPECT_EQ(LiteRtNvidiaFusedGatedDeltaBlockSplitWorkspaceBytes(&bad), 0u);
+  }
+  {
+    auto bad = sp;
+    bad.zba_offset = bad.zba_stride - zba + 1;
+    EXPECT_FALSE(LiteRtNvidiaFusedGatedDeltaBlockSplitSupports(&bad));
+  }
+  {
+    auto bad = sp;
+    bad.zba_stride = 0;
+    EXPECT_FALSE(LiteRtNvidiaFusedGatedDeltaBlockSplitSupports(&bad));
+  }
+  EXPECT_EQ(LiteRtNvidiaLaunchFusedGatedDeltaBlockSplit(
+                &sp, nullptr, &operand, &operand, &operand, &operand, &operand,
+                &operand, &operand, nullptr, nullptr, &operand, &operand,
+                &operand, &operand, nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaLaunchFusedGatedDeltaBlockSplit(
+                &sp, &operand, nullptr, &operand, &operand, &operand, &operand,
+                &operand, &operand, nullptr, nullptr, &operand, &operand,
+                &operand, &operand, nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaLaunchFusedGatedDeltaBlockSplit(
+                &sp, &operand, &operand, &operand, &operand, &operand, &operand,
+                &operand, &operand, nullptr, nullptr, nullptr, &operand,
+                &operand, &operand, nullptr),
+            cudaErrorInvalidValue);
 }
 
 }  // namespace

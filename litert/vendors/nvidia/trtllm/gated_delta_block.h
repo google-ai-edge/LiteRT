@@ -105,4 +105,39 @@ extern "C" cudaError_t LiteRtNvidiaLaunchFusedGatedDeltaBlock(
     float* new_conv_state, float* new_state, void* workspace,
     cudaStream_t stream);
 
+// Split-projection variant reading separate BF16 `conv_proj`
+// [.., tokens, conv_stride] at `conv_offset` (C = 2 * Hk * Dk + Hv * Dv
+// channels) and `zba_proj` [.., tokens, zba_stride] at `zba_offset`
+// (Hv * (Dv + 2) elements), avoiding concatenation prior to launch.
+struct LiteRtNvidiaFusedGatedDeltaBlockSplitParams {
+  LiteRtNvidiaGatedDeltaBlockParams block;
+  int32_t taps;           // 2 to 16
+  int32_t silu;           // short conv SiLU activation
+  int32_t channels_last;  // layout of conv_state and conv_weight
+  int32_t conv_stride;    // elements per BF16 row of conv_proj
+  int32_t conv_offset;    // start column of short conv input in conv_proj
+  int32_t zba_stride;     // elements per BF16 row of zba_proj
+  int32_t zba_offset;     // start column of zba in zba_proj
+};
+
+extern "C" bool LiteRtNvidiaFusedGatedDeltaBlockSplitSupports(
+    const LiteRtNvidiaFusedGatedDeltaBlockSplitParams* params);
+
+// The bytes of `workspace` a split fused launch needs, 0 for unsupported
+// params.
+extern "C" size_t LiteRtNvidiaFusedGatedDeltaBlockSplitWorkspaceBytes(
+    const LiteRtNvidiaFusedGatedDeltaBlockSplitParams* params);
+
+// Split-projection variant of LiteRtNvidiaLaunchFusedGatedDeltaBlock.
+// `conv_proj`, `zba_proj`, and `out` are BF16 (`conv_proj` and `zba_proj` may
+// alias for a contiguous packed buffer). `new_conv_state` may alias
+// `conv_state` and `new_state` may alias `state`.
+extern "C" cudaError_t LiteRtNvidiaLaunchFusedGatedDeltaBlockSplit(
+    const LiteRtNvidiaFusedGatedDeltaBlockSplitParams* params,
+    const void* conv_proj, const void* zba_proj, const float* conv_state,
+    const float* conv_weight, const float* a_log, const float* dt_bias,
+    const float* norm_weight, const float* state, const int32_t* valid_len,
+    const float* mask, void* out, float* new_conv_state, float* new_state,
+    void* workspace, cudaStream_t stream);
+
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_GATED_DELTA_BLOCK_H_
