@@ -1015,10 +1015,13 @@ std::optional<Pow2ScaleInfo> CreatePow2RescaledFp16ScaleTensor(
 }
 
 // Emits a quantized FullyConnected layer that runs on FP16-dequantized weights
-// (not on INT8-quantized activations). With FP32-promoted (FP16-subnormal)
-// scales, multi-token inputs run through `AddQuantizedFullyConnected`'s
-// FullyConnected / tiled / convolution kernels on power-of-two rescaled FP16
-// scales, and single-token decode through `HoistedQuantizedFullyConnected`.
+// (not on INT8-quantized activations). On Apple Metal, `b == h == 1` inputs
+// with `w` in `[1..4]` (including FP32-promoted scales) are lowered first via
+// `TryAddMetalDecodeQuantizedFullyConnected`. Remaining multi-token inputs with
+// FP32-promoted (FP16-subnormal) scales run through
+// `AddQuantizedFullyConnected`'s FullyConnected / tiled / convolution kernels
+// on power-of-two rescaled FP16 scales, and single-token decode falls back to
+// `HoistedQuantizedFullyConnected`.
 ml_drift::GpuModelBuilder::TensorHandle AddDequantizedQuantizedFullyConnected(
     MlDriftBuildContext& ctx, const graph::Tensor& weights_tensor,
     const ml_drift::GpuModelBuilder::TensorHandle& input,
@@ -1036,6 +1039,14 @@ ml_drift::GpuModelBuilder::TensorHandle AddDequantizedQuantizedFullyConnected(
   const bool scale_is_f32_in_f16 =
       float_type == ml_drift::DataType::kFloat16 &&
       scale_handle.tensor_desc.GetDataType() == ml_drift::DataType::kFloat32;
+  const ml_drift::GpuModelBuilder::Weights external_weights =
+      CreateExternalWeights(weights, weights_desc, weights_ohwi, scale_zp_shape,
+                            &scale_handle, zp_ptr);
+  if (auto metal_out = TryAddMetalDecodeQuantizedFullyConnected(
+          ctx.gpu_model_builder, input, external_weights, bias_ptr, op_name);
+      metal_out.has_value()) {
+    return *metal_out;
+  }
   if (scale_is_f32_in_f16 && total_spatial > 1 && bias_ptr == nullptr) {
     if (std::optional<Pow2ScaleInfo> pow2 = CreatePow2RescaledFp16ScaleTensor(
             ctx, weights_tensor, scale_zp_shape);
@@ -1050,14 +1061,6 @@ ml_drift::GpuModelBuilder::TensorHandle AddDequantizedQuantizedFullyConnected(
       return ctx.gpu_model_builder->Multiplication(
           out, std::ldexp(1.0f, -pow2->shift));
     }
-  }
-  const ml_drift::GpuModelBuilder::Weights external_weights =
-      CreateExternalWeights(weights, weights_desc, weights_ohwi, scale_zp_shape,
-                            &scale_handle, zp_ptr);
-  if (auto metal_out = TryAddMetalDecodeQuantizedFullyConnected(
-          ctx.gpu_model_builder, input, external_weights, bias_ptr, op_name);
-      metal_out.has_value()) {
-    return *metal_out;
   }
   if (auto hoisted = TryAddHoistedQuantizedFullyConnected(
           ctx.gpu_model_builder, input, external_weights, bias_ptr, op_name,
