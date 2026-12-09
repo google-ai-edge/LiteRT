@@ -54,6 +54,9 @@ enum class Record {
   kPerTensor,
   // INT4 only: an FP16 scale per row and block of 32 columns.
   kBlocksOf32,
+  // INT2 only: per-row blockwise_v2 (block_size=0, FP32 scales [rows, 1],
+  // FP32 zero_points [1, 1] = -0.5).
+  kCenteredInt2Blockwise,
 };
 
 // A weight or a rotation factor.
@@ -65,6 +68,8 @@ struct Factor {
   float scale = 0.015625f;
   int64_t zero_point = 0;
   int32_t quantized_dimension = 0;
+  // Float zero point for kCenteredInt2Blockwise (defaults to -0.5f).
+  float float_zero_point = -0.5f;
   // The packed codes (or float values) of the factor, where a test gives
   // them; else bytes of no meaning.
   std::vector<uint8_t> bytes;
@@ -81,6 +86,9 @@ inline Factor Int4PerRow() {
 }
 inline Factor Int2PerRow() {
   return {tflite::TensorType_INT2, Record::kPerRow};
+}
+inline Factor Int2CenteredBlockwise() {
+  return {tflite::TensorType_INT2, Record::kCenteredInt2Blockwise};
 }
 inline Factor Float32() { return {tflite::TensorType_FLOAT32, Record::kNone}; }
 inline Factor Float16() { return {tflite::TensorType_FLOAT16, Record::kNone}; }
@@ -168,6 +176,9 @@ struct Body {
   bool swap_mul = false;
   // No FULLY_CONNECTED reads its factor through a DEQUANTIZE.
   bool direct_factors = false;
+  // Use rank-4 rotation FCs directly on [.., m, d] and [.., d, m] without
+  // intermediate rank-2 RESHAPEs.
+  bool rank4_rotation = false;
   // Called on the body when it is complete.
   std::function<void(Builder&, const Tensors&)> edit;
 };
@@ -295,6 +306,26 @@ inline int32_t AddFactor(Builder& b, const std::string& name,
     blockwise.scales = scales_tensor;
     blockwise.zero_points = -1;
     blockwise.block_size = 32;
+    auto quantization = std::make_unique<tflite::QuantizationParametersT>();
+    quantization->details.Set(std::move(blockwise));
+    b.graph().tensors[tensor]->quantization = std::move(quantization);
+    return tensor;
+  }
+  if (factor.record == Record::kCenteredInt2Blockwise) {
+    std::vector<float> scales(static_cast<size_t>(rows));
+    for (int row = 0; row < rows; ++row) {
+      scales[row] = RowScale(factor, row);
+    }
+    const int32_t scales_tensor =
+        b.ConstF32(name + "_scales", {rows, 1}, scales);
+    const int32_t zp_tensor =
+        b.ConstF32(name + "_zp", {1, 1}, {factor.float_zero_point});
+    const int32_t tensor =
+        b.Constant(name, factor.type, {rows, columns}, bytes);
+    tflite::BlockwiseQuantizationT blockwise;
+    blockwise.scales = scales_tensor;
+    blockwise.zero_points = zp_tensor;
+    blockwise.block_size = 0;
     auto quantization = std::make_unique<tflite::QuantizationParametersT>();
     quantization->details.Set(std::move(blockwise));
     b.graph().tensors[tensor]->quantization = std::move(quantization);
@@ -451,20 +482,34 @@ inline Model Build(const Spec& spec) {
       if (spec.body.rot_d_from_constant) {
         rot_d = internal::AddFactor(b, "own_rot_d", spec.rot, d, d);
       }
-      value = b.Reshape(value, {rows * m, d});
-      value = internal::AddProduct(b, value, rot_d, -1, {rows * m, d},
-                                   asymmetric, spec.body.keep_num_dims);
-      if (spec.rot_m) {
+      if (spec.body.rank4_rotation) {
         value = b.Reshape(value, with({m, d}));
-        value = b.Transpose(value, perm, with({d, m}));
-        value = b.Reshape(value, {rows * d, m});
-        value = internal::AddProduct(b, value, factor_of(body.rot_m, spec.rot),
-                                     -1, {rows * d, m}, asymmetric,
-                                     spec.body.keep_num_dims);
-        value = b.Reshape(value, with({d, m}));
-        value = b.Transpose(value, perm, with({m, d}));
+        value = internal::AddProduct(b, value, rot_d, -1, with({m, d}),
+                                     asymmetric, spec.body.keep_num_dims);
+        if (spec.rot_m) {
+          value = b.Transpose(value, perm, with({d, m}));
+          value = internal::AddProduct(
+              b, value, factor_of(body.rot_m, spec.rot), -1, with({d, m}),
+              asymmetric, spec.body.keep_num_dims);
+          value = b.Transpose(value, perm, with({m, d}));
+        }
+        value = b.Reshape(value, spec.x_shape);
+      } else {
+        value = b.Reshape(value, {rows * m, d});
+        value = internal::AddProduct(b, value, rot_d, -1, {rows * m, d},
+                                     asymmetric, spec.body.keep_num_dims);
+        if (spec.rot_m) {
+          value = b.Reshape(value, with({m, d}));
+          value = b.Transpose(value, perm, with({d, m}));
+          value = b.Reshape(value, {rows * d, m});
+          value = internal::AddProduct(
+              b, value, factor_of(body.rot_m, spec.rot), -1, {rows * d, m},
+              asymmetric, spec.body.keep_num_dims);
+          value = b.Reshape(value, with({d, m}));
+          value = b.Transpose(value, perm, with({m, d}));
+        }
+        value = b.Reshape(value, spec.x_shape);
       }
-      value = b.Reshape(value, spec.x_shape);
     }
     if (spec.act_quant == "static_int8") {
       value = b.Dequantize(
@@ -483,9 +528,11 @@ inline Model Build(const Spec& spec) {
       b.Unary(tflite::BuiltinOperator_NEG, product_input, spec.x_type,
               spec.x_shape);
     }
-    const bool tail = spec.body.tail < 0
-                          ? spec.weight.type == tflite::TensorType_INT2
-                          : spec.body.tail != 0;
+    const bool tail =
+        spec.body.tail < 0
+            ? (spec.weight.type == tflite::TensorType_INT2 &&
+               spec.weight.record != Record::kCenteredInt2Blockwise)
+            : spec.body.tail != 0;
     if (tail) {
       std::vector<float> half_scales(static_cast<size_t>(outputs));
       for (int row = 0; row < outputs; ++row) {

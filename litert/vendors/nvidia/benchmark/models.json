@@ -78,9 +78,11 @@
     "sampler": "model",
     "workloads": [
       "short",
+      "4k",
       "8k",
       "16k",
-      "32k"
+      "32k",
+      "64k"
     ],
     "long_context": [
       "128k",

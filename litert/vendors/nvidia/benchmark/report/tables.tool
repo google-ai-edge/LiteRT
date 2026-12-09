@@ -23,7 +23,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
 RUNS = None  # runs.tool, loaded in main()
 # A row is named by its context capacity; its prefill is that less 1,024 tokens (30k: the earlier 31,744 capacity).
-CONTEXT_NAME = {'short': '2k', '8k': '8k', '16k': '16k', '30k': '31k', '32k': '32k', '128k': '128k', '256k': '256k'}
+CONTEXT_NAME = {'short': '2k', '4k': '4k', '8k': '8k', '16k': '16k', '30k': '31k', '32k': '32k', '64k': '64k', '128k': '128k', '256k': '256k'}
 
 
 def fmt(value, digits=1, unit=''):
