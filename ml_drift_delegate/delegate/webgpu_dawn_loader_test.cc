@@ -136,6 +136,8 @@ TEST(WebGpuDawnLoaderTest, DynamicLoaderHandlesMissingIncompleteAndValidLibs) {
   EXPECT_EQ(wgpuDeviceCreateComputePipeline(nullptr, nullptr), nullptr);
   EXPECT_EQ(wgpuDeviceCreateBuffer(nullptr, nullptr), nullptr);
   EXPECT_EQ(wgpuDeviceGetQueue(nullptr), nullptr);
+  // Optional procs omitted by older Dawn libraries must fall back safely.
+  EXPECT_EQ(wgpuDeviceGetLostFuture(nullptr).id, 0u);
 
   void* loaded_dawn = dlopen(valid_so.c_str(), RTLD_LAZY | RTLD_NOLOAD);
   ASSERT_NE(loaded_dawn, nullptr);

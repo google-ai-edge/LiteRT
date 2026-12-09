@@ -179,6 +179,31 @@ cc_library(
 )
 
 cc_library(
+    name = "webgpu_util",
+    hdrs = ["webgpu_util.h"],
+    visibility = ["//ml_drift_delegate:__subpackages__"],
+    deps = [
+        "@ml_drift//ml_drift/webgpu:webgpu_headers",
+    ],
+)
+
+cc_library(
+    name = "webgpu_oom_check",
+    srcs = ["webgpu_oom_check.cc"],
+    hdrs = ["webgpu_oom_check.h"],
+    visibility = ["//ml_drift_delegate:__subpackages__"],
+    deps = [
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/time",
+        "@ml_drift//ml_drift/webgpu:instance",
+        "@ml_drift//ml_drift/webgpu:webgpu_headers",
+    ],
+)
+
+cc_library(
     name = "gpu_backend_webgpu",
     srcs = ["gpu_backend_webgpu.cc"],
     hdrs = ["gpu_backend_webgpu.h"],
@@ -188,6 +213,9 @@ cc_library(
         ":gpu_backend",
         ":shared_webgpu_env",
         ":unowned_tensor_desc",
+        ":webgpu_oom_check",
+        ":webgpu_util",
+        "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/log:absl_log",
@@ -224,6 +252,7 @@ cc_library(
         "//ml_drift_delegate/delegate/shared_memory_manager",
         "//ml_drift_delegate/delegate/shared_memory_manager:graph_adapter",
         "//ml_drift_delegate/delegate/shared_memory_manager:shared_memory_manager_webgpu",
+        "//ml_drift_delegate/delegate/shared_memory_manager:shared_memory_manager_webgpu_common",
         "//weight_loader:external_weight_loader",
         "//tflite/c:common",
     ] + select({
@@ -232,6 +261,31 @@ cc_library(
             "@dawn//:dawn_headers",
         ],
     }),
+)
+
+cc_test(
+    name = "gpu_backend_webgpu_oom_test",
+    srcs = ["gpu_backend_webgpu_oom_test.cc"],
+    deps = [
+        ":gpu_backend",
+        ":gpu_backend_webgpu",
+        ":webgpu_oom_check",
+        "//ml_drift_delegate/delegate/shared_memory_manager:shared_memory_manager_webgpu_common",
+        "@com_google_absl//absl/functional:any_invocable",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
+        "@com_google_googletest//:gtest_main",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:gpu_model",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common/task:profiling_info",
+        "@ml_drift//ml_drift/common/task:tensor_desc",
+        "@ml_drift//ml_drift/webgpu:execution_environment",
+        "@ml_drift//ml_drift/webgpu:spatial_tensor",
+        "@ml_drift//ml_drift/webgpu:webgpu_headers",
+    ],
 )
 
 cc_test(
@@ -1515,6 +1569,8 @@ cc_library(
     hdrs = ["buffer_handler_webgpu.h"],
     deps = [
         ":buffer_handler_utils",
+        ":webgpu_oom_check",
+        ":webgpu_util",
         "//litert/c:litert_common",
         "//litert/c:litert_custom_tensor_buffer",
         "//litert/c:litert_model_types",
@@ -1524,11 +1580,28 @@ cc_library(
         "//litert/runtime:tensor_buffer_lockstate",
         "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/log:absl_log",
+        "@com_google_absl//absl/status",
         "@dawn//:webgpu_headers",
         "@ml_drift//ml_drift/common:util",
         "@ml_drift//ml_drift/webgpu:buffer",
         "@ml_drift//ml_drift/webgpu:spatial_tensor",
         "@ml_drift//ml_drift/webgpu:webgpu_api_util",
+        "@ml_drift//ml_drift/webgpu:webgpu_headers",
+    ],
+)
+
+cc_test(
+    name = "buffer_handler_webgpu_test",
+    srcs = ["buffer_handler_webgpu_test.cc"],
+    deps = [
+        ":buffer_handler_webgpu",
+        "//litert/c:litert_common",
+        "//litert/c:litert_custom_tensor_buffer",
+        "//litert/c:litert_layout",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_tensor_buffer_types",
+        "@com_google_googletest//:gtest_main",
+        "@ml_drift//ml_drift/webgpu:environment",
         "@ml_drift//ml_drift/webgpu:webgpu_headers",
     ],
 )
