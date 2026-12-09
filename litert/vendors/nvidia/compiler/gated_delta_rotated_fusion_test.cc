@@ -18,6 +18,14 @@
 // projections), comparing the fused path against
 // LITERT_NVIDIA_TENSORRT_FUSE_GATED_DELTA_BLOCK=0 across decode and prefill.
 
+#include <fcntl.h>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -41,6 +49,7 @@
 #include "litert/core/model/model_load.h"
 #include "litert/vendors/nvidia/compiler/decomposition_source.h"
 #include "litert/vendors/nvidia/compiler/tensorrt_graph_builder.h"
+#include "litert/vendors/nvidia/compiler/weight_store_builder.h"
 #include "litert/vendors/nvidia/tensorrt_logger.h"
 #include "NvInfer.h"
 #include "litert/vendors/nvidia/tools/tflite_builder.h"
@@ -55,7 +64,7 @@ using artifact::Shape;
 
 // Reduced synthetic mixer geometry: 4 value heads of 32 on 2 key heads of 64,
 // 4-tap depthwise conv over 384 channels, zba width 136 = 128 + 4 + 4, fed by
-// a 64-dim input rotated with asymmetric Kronecker factors (d = 16, m = 4).
+// a 128-dim input rotated with asymmetric Kronecker factors (d = 16, m = 8).
 constexpr int32_t kKeyHeads = 2;
 constexpr int32_t kValueHeads = 4;
 constexpr int32_t kKeyDim = 64;
@@ -65,9 +74,9 @@ constexpr int32_t kValues = kValueHeads * kValueDim;
 constexpr int32_t kChannels = 2 * kKeys + kValues;
 constexpr int32_t kGates = kValues + 2 * kValueHeads;
 constexpr int32_t kTaps = 4;
-constexpr int32_t kInDim = 64;
+constexpr int32_t kInDim = 128;
 constexpr int32_t kRotD = 16;
-constexpr int32_t kRotM = 4;
+constexpr int32_t kRotM = 8;
 constexpr float kEps = 1e-6f;
 constexpr float kNormEps = 1e-5f;
 
@@ -140,34 +149,127 @@ struct ScopedStream {
   }
 };
 
-// Explicitly non-symmetric orthogonal matrix [n, n]: starts from a cyclic
-// shift permutation (asymmetry > 1 for all n >= 3) followed by 4 Householder
-// reflections so a transpose error always changes outputs materially.
+struct MappedDummyFile {
+  std::string path;
+  void* mapping = nullptr;
+  size_t size = 0;
+
+  bool Create(const std::string& prefix) {
+    constexpr size_t kSize = 4096;
+    const std::vector<uint8_t> zeros(kSize, 0);
+    path = ::testing::TempDir() + "/" + prefix + ".XXXXXX";
+    const int fd = mkstemp(path.data());
+    if (fd < 0) return false;
+#ifdef _WIN32
+    const ssize_t wrote =
+        _write(fd, zeros.data(), static_cast<unsigned>(zeros.size()));
+#else
+    const ssize_t wrote = write(fd, zeros.data(), zeros.size());
+#endif
+    if (wrote != static_cast<ssize_t>(zeros.size())) {
+#ifdef _WIN32
+      _close(fd);
+#else
+      close(fd);
+#endif
+      return false;
+    }
+    void* mapped =
+        mmap(nullptr, zeros.size(), PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+#ifdef _WIN32
+    _close(fd);
+#else
+    close(fd);
+#endif
+    if (mapped == MAP_FAILED) return false;
+    mapping = mapped;
+    size = zeros.size();
+    return true;
+  }
+
+  ~MappedDummyFile() {
+    if (mapping != nullptr) munmap(mapping, size);
+    if (!path.empty()) {
+#ifdef _WIN32
+      NvidiaUnlink(path.c_str());
+#else
+      unlink(path.c_str());
+#endif
+    }
+  }
+};
+
+// Explicitly non-symmetric dense orthogonal matrix [n, n] (even n >= 4):
+// starts from a 90-degree skew block on (0, 1) and general Givens blocks on
+// the remaining pairs, conjugates coordinates [2..n-1] by 4 Householder
+// reflections, then mixes (0, 2) and (1, 3) by a 0.35 rad Givens conjugation.
+// Guarantees exact orthogonality, general non-symmetry (R^T != +-R), and
+// |R[0, 1] - R[1, 0]| >= 2*(cos^2(0.35) - sin^2(0.35)) > 1.52 for every seed.
 std::vector<float> MakeNonSymmetricOrthogonal(int n, uint32_t seed) {
   std::vector<double> q(static_cast<size_t>(n) * n, 0.0);
-  if (n >= 3) {
-    for (int r = 0; r < n; ++r) {
-      q[static_cast<size_t>(r) * n + ((r + 1) % n)] = 1.0;
-    }
-  } else {
-    for (int i = 0; i < n; ++i) q[static_cast<size_t>(i) * n + i] = 1.0;
+  q[1] = -1.0;
+  q[static_cast<size_t>(n)] = 1.0;
+  for (int k = 1; k < n / 2; ++k) {
+    const double theta = 0.5 + 0.37 * k;
+    const double c = std::cos(theta);
+    const double s = std::sin(theta);
+    const size_t i = static_cast<size_t>(2 * k);
+    q[i * n + i] = c;
+    q[i * n + i + 1] = -s;
+    q[(i + 1) * n + i] = s;
+    q[(i + 1) * n + i + 1] = c;
   }
   Random rng(seed);
-  for (int step = 0; step < 4; ++step) {
-    std::vector<double> v(n);
-    double norm2 = 0.0;
-    for (int i = 0; i < n; ++i) {
-      v[i] = static_cast<double>(rng.Next());
-      norm2 += v[i] * v[i];
+  if (n > 2) {
+    for (int step = 0; step < 4; ++step) {
+      std::vector<double> v(n - 2);
+      double norm2 = 0.0;
+      for (int i = 0; i < n - 2; ++i) {
+        v[i] = static_cast<double>(rng.Next());
+        norm2 += v[i] * v[i];
+      }
+      if (norm2 < 1e-12) continue;
+      // q = H * q * H^T on coordinates [2..n-1].
+      for (int col = 0; col < n; ++col) {
+        double dot = 0.0;
+        for (int r = 0; r < n - 2; ++r) {
+          dot += v[r] * q[static_cast<size_t>(r + 2) * n + col];
+        }
+        const double scale = 2.0 * dot / norm2;
+        for (int r = 0; r < n - 2; ++r) {
+          q[static_cast<size_t>(r + 2) * n + col] -= scale * v[r];
+        }
+      }
+      for (int row = 0; row < n; ++row) {
+        double dot = 0.0;
+        for (int c = 0; c < n - 2; ++c) {
+          dot += q[static_cast<size_t>(row) * n + (c + 2)] * v[c];
+        }
+        const double scale = 2.0 * dot / norm2;
+        for (int c = 0; c < n - 2; ++c) {
+          q[static_cast<size_t>(row) * n + (c + 2)] -= scale * v[c];
+        }
+      }
     }
-    if (norm2 < 1e-12) continue;
-    for (int r = 0; r < n; ++r) {
-      double dot = 0.0;
-      for (int c = 0; c < n; ++c)
-        dot += q[static_cast<size_t>(r) * n + c] * v[c];
-      const double scale = 2.0 * dot / norm2;
-      for (int c = 0; c < n; ++c) {
-        q[static_cast<size_t>(r) * n + c] -= scale * v[c];
+  }
+  if (n >= 4) {
+    const double c = std::cos(0.35);
+    const double s = std::sin(0.35);
+    constexpr int kPairs[2][2] = {{0, 2}, {1, 3}};
+    for (int p = 0; p < 2; ++p) {
+      const int a = kPairs[p][0];
+      const int b = kPairs[p][1];
+      for (int col = 0; col < n; ++col) {
+        const double qa = q[static_cast<size_t>(a) * n + col];
+        const double qb = q[static_cast<size_t>(b) * n + col];
+        q[static_cast<size_t>(a) * n + col] = c * qa - s * qb;
+        q[static_cast<size_t>(b) * n + col] = s * qa + c * qb;
+      }
+      for (int row = 0; row < n; ++row) {
+        const double qa = q[static_cast<size_t>(row) * n + a];
+        const double qb = q[static_cast<size_t>(row) * n + b];
+        q[static_cast<size_t>(row) * n + a] = c * qa - s * qb;
+        q[static_cast<size_t>(row) * n + b] = s * qa + c * qb;
       }
     }
   }
@@ -374,8 +476,8 @@ LoadedModel BuildFusionModel(const FusionModelConfig& cfg) {
       MakeNonSymmetricOrthogonal(kRotD, cfg.seed + 1);
   const std::vector<float> rot_m_vals =
       MakeNonSymmetricOrthogonal(kRotM, cfg.seed + 2);
-  EXPECT_GT(MaxAsymmetry(rot_d_vals, kRotD), 1.0f);
-  EXPECT_GT(MaxAsymmetry(rot_m_vals, kRotM), 1.0f);
+  EXPECT_GT(MaxAsymmetry(rot_d_vals, kRotD), 1.2f);
+  EXPECT_GT(MaxAsymmetry(rot_m_vals, kRotM), 1.2f);
   if (cfg.transpose_rot_d) {
     rot_d_vals = TransposeSquare(rot_d_vals, kRotD);
   }
@@ -505,7 +607,7 @@ RunInputs MakeRunInputs(int32_t tokens, bool runtime_mask, int32_t num_valid,
                         uint32_t seed) {
   Random rng(seed);
   RunInputs in;
-  in.x = rng.Values(static_cast<size_t>(tokens) * kInDim, 0.5f);
+  in.x = rng.Values(static_cast<size_t>(tokens) * kInDim, 0.35f);
   in.conv_state = rng.Values(static_cast<size_t>(kTaps - 1) * kChannels, 0.25f);
   in.state =
       rng.Values(static_cast<size_t>(kValueHeads) * kKeyDim * kValueDim, 0.1f);
@@ -543,8 +645,20 @@ void RunEngine(const LoadedModel& loaded, const RunInputs& in,
       ASSERT_TRUE(IsTensorRtOpSupported(op)) << "unsupported op " << op.Code();
     }
   }
-  auto built = BuildTensorRtEngine(subgraph);
+  // Supply a mapped weight-store builder so CudaGemmTakesSmallProducts() stays
+  // enabled for synthetic prefill widths (matching production compilation where
+  // product_tensorrt == 0), while keeping packed weights embedded in the plan
+  // (model buffers live outside the dummy file, so weight_holders is empty).
+  MappedDummyFile dummy_store_file;
+  ASSERT_TRUE(dummy_store_file.Create("gated_delta_rotated_store"));
+  auto weight_store = TensorRtWeightStoreBuilder::Create(
+      dummy_store_file.path, /*granule=*/4096, /*segment_bytes=*/1u << 20);
+  ASSERT_TRUE(weight_store.HasValue()) << weight_store.Error().Message();
+
+  auto built = BuildTensorRtEngine(
+      subgraph, /*read_only_value_cache_inputs=*/{}, weight_store->get());
   ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+  EXPECT_TRUE(built->weight_holders.empty());
   const size_t expected_inputs = runtime_mask ? 5u : 3u;
   ASSERT_EQ(built->input_names.size(), expected_inputs);
   ASSERT_EQ(built->output_names.size(), 3u);
@@ -562,6 +676,13 @@ void RunEngine(const LoadedModel& loaded, const RunInputs& in,
   ASSERT_NE(inspector, nullptr);
   result->layers =
       inspector->getEngineInformation(nvinfer1::LayerInformationFormat::kJSON);
+  EXPECT_NE(result->layers.find("cuda_subbyte_gemv"), std::string::npos);
+  EXPECT_EQ(result->layers.find("Dequantize"), std::string::npos);
+  if (result->layers.find("LiteRtNvidiaRotatedLinearPrologue") !=
+      std::string::npos) {
+    EXPECT_EQ(result->layers.find("MatrixMultiply"), std::string::npos);
+    EXPECT_EQ(result->layers.find("[Matrix Multiply]"), std::string::npos);
+  }
 
   const auto tensor_bytes = [&](const std::string& name) -> size_t {
     const auto dims = engine->getTensorShape(name.c_str());
@@ -733,6 +854,10 @@ void VerifyFusedVsUnfused(const FusionModelConfig& cfg, int32_t num_valid) {
   EXPECT_NE(fused.layers.find("cuda_fused_gated_delta_block_"),
             std::string::npos);
   EXPECT_EQ(fused.layers.find("cuda_short_conv_"), std::string::npos);
+  if (cfg.three_way_zba && cfg.tokens > 1) {
+    EXPECT_NE(fused.layers.find("cuda_subbyte_gemv_int2_as_int4_"),
+              std::string::npos);
+  }
 
   // Confirm states actually updated from their initial values.
   EXPECT_GT(MaxAbsDiff(fused.conv_state_out, inputs.conv_state), 1e-4f);

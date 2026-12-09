@@ -669,6 +669,7 @@ cc_test(
     deps = [
         ":decomposition_source",
         ":tensorrt_graph_builder",
+        ":weight_store_builder",
         "//litert/c:litert_op_code",
         "//litert/c/internal:litert_compiler_context",
         "//litert/cc:litert_buffer_ref",
