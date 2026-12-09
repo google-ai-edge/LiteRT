@@ -991,6 +991,34 @@ class CompiledMlDriftModelRunner {
     conversion_ctx_.external_weight_names = external_weights;
     conversion_ctx_.persists_shared_weights =
         shared_weights_ != nullptr && shared_weights_->on_upload != nullptr;
+    if (shared_weights_ != nullptr) {
+      conversion_ctx_.upload_or_store_shared_weight =
+          [this](const std::string& name, ml_drift::TensorDescriptor desc)
+          -> absl::StatusOr<ml_drift::GpuModelBuilder::TensorHandle> {
+        if (name.empty()) {
+          return model_builder_->AddConstantTensor(std::move(desc));
+        }
+        // Idempotent per name: reuse the handle bound on the first call
+        // instead of adding a second, dataless constant tensor.
+        if (auto it = conversion_ctx_.weight_name_to_handle.find(name);
+            it != conversion_ctx_.weight_name_to_handle.end()) {
+          return it->second;
+        }
+        ml_drift::GpuModelBuilder::TensorHandle handle;
+        if (!HasOnPack() && (!shared_weights_->release_fused_host_buffers ||
+                             env_ptr_ == nullptr)) {
+          handle = model_builder_->AddConstantTensor(
+              StoreSharedWeightDescriptor(name, std::move(desc)));
+        } else {
+          LRT_TENSOR_RETURN_IF_ERROR(
+              UploadAndCachePackedWeight(name, std::move(desc), &handle));
+        }
+        conversion_ctx_.weight_name_to_handle.insert({name, handle});
+        return handle;
+      };
+    } else {
+      conversion_ctx_.upload_or_store_shared_weight = nullptr;
+    }
     name_to_tensor_map_.clear();
     const absl::Time rearrange_start = absl::Now();
     const absl::Duration upload_before = compile_timing_.upload_shared_weights;
@@ -1004,10 +1032,17 @@ class CompiledMlDriftModelRunner {
                                             ? (total_rearrange - eager_upload)
                                             : absl::ZeroDuration();
     const absl::Time lower_start = absl::Now();
+    const absl::Duration upload_before_lower =
+        compile_timing_.upload_shared_weights;
     LRT_TENSOR_ASSIGN_OR_RETURN(
         auto tensor_to_handle,
         AppendGpuModelBuilder(conversion_ctx_, flat_outputs_));
-    compile_timing_.lower_ops = absl::Now() - lower_start;
+    const absl::Duration eager_upload_lower =
+        compile_timing_.upload_shared_weights - upload_before_lower;
+    const absl::Duration total_lower = absl::Now() - lower_start;
+    compile_timing_.lower_ops = total_lower > eager_upload_lower
+                                    ? (total_lower - eager_upload_lower)
+                                    : absl::ZeroDuration();
     ReleasePreparedConstantHostBuffers(absl::MakeSpan(prepared_weights));
 
     conversion_ctx_.graph_tensor_to_handle = std::move(tensor_to_handle);
@@ -2700,6 +2735,74 @@ class CompiledMlDriftModelRunner {
             LRT_TENSOR_RETURN_IF_ERROR(UploadAndCachePackedWeight(
                 info.name, std::move(local_shared_desc),
                 /*out_handle=*/nullptr));
+            if (shared_weights_->release_fused_host_buffers) {
+              // Evict already-packed FC host buffers (e.g. INT8 lm_head)
+              // during `RearrangeAndMapConstantWeights()` so their host RAM
+              // does not overlap with subsequent MoE weight packing in
+              // `AppendGpuModelBuilder()` and `BuildModel()`. This does not
+              // load MoE weights eagerly; it only drops host bytes after the
+              // packed GPU weight is cached. To avoid re-materializing or
+              // failing later passes, eviction is gated on:
+              // - `only_fc_consumers`: non-FC consumers (such as embeddings)
+              //   still need the raw host buffer.
+              // - `quant_ready`: quantization parameters must already be
+              //   cached in `shared_weight_descriptors` (blockwise) or absent;
+              //   per-channel weights keep their buffer until
+              //   `ReleasePreparedConstantHostBuffers()` because
+              //   `AppendGpuModelBuilder()` still lowers their scales and
+              //   zero points from it.
+              bool only_fc_consumers =
+                  op->GetName() == "FullyConnected" &&
+                  info.name != "model.embed_tokens.weight" &&
+                  info.name != "token_embd.weight";
+              if (only_fc_consumers) {
+                for (const std::weak_ptr<graph::Operation>& weak_op :
+                     info.consumers) {
+                  if (std::shared_ptr<graph::Operation> consumer =
+                          weak_op.lock();
+                      consumer != nullptr &&
+                      consumer->GetName() != "FullyConnected") {
+                    only_fc_consumers = false;
+                    break;
+                  }
+                }
+              }
+              bool quant_ready = info.quantization == nullptr;
+              if (only_fc_consumers && info.quantization != nullptr) {
+                if (auto bwq =
+                        info.quantization->As<const BlockwiseQuantization>();
+                    bwq.ok()) {
+                  if (conversion_ctx_.shared_weight_descriptors != nullptr &&
+                      !info.name.empty()) {
+                    const ml_drift::DataType float_type =
+                        conversion_ctx_.default_float_type;
+                    const std::string scale_key = absl::StrCat(
+                        info.name, ":scale:", static_cast<int>(float_type));
+                    const std::string f32_scale_key = absl::StrCat(
+                        info.name, ":scale:",
+                        static_cast<int>(ml_drift::DataType::kFloat32));
+                    const std::string zp_key = absl::StrCat(
+                        info.name, ":zp:", static_cast<int>(float_type));
+                    const bool has_scale =
+                        conversion_ctx_.shared_weight_descriptors->contains(
+                            scale_key) ||
+                        (float_type == ml_drift::DataType::kFloat16 &&
+                         conversion_ctx_.shared_weight_descriptors->contains(
+                             f32_scale_key));
+                    const bool has_zp =
+                        (bwq->zero_points.IsSymmetric() &&
+                         !bwq->MayHaveFloatZeroPoints()) ||
+                        conversion_ctx_.shared_weight_descriptors->contains(
+                            zp_key);
+                    quant_ready = has_scale && has_zp;
+                  }
+                }
+              }
+              if (only_fc_consumers && quant_ready && info.buffer != nullptr) {
+                info.buffer->ReleaseMaterializedData();
+                MaybeReleaseFusedHostBuffer(weights_tensor, info);
+              }
+            }
           }
           if (sum_i.has_value()) {
             LRT_TENSOR_RETURN_IF_ERROR(
@@ -3255,6 +3358,7 @@ class CompiledMlDriftModelRunner {
     graph_output_ids_.shrink_to_fit();
     conversion_ctx_.gpu_model_builder = nullptr;
     conversion_ctx_.shared_weight_descriptors = nullptr;
+    conversion_ctx_.upload_or_store_shared_weight = nullptr;
     conversion_ctx_.graph_tensor_to_handle.clear();
     conversion_ctx_.constant_handles_in_tensor_layout.clear();
     conversion_ctx_.weight_name_to_handle.clear();
