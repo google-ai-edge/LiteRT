@@ -378,7 +378,7 @@ std::unique_ptr<::ml_drift::GPUOperation> CreateScaleWithBatchIds(
     const ::ml_drift::TensorDescriptor& active_ids,
     const ::ml_drift::TensorDescriptor& active_scales,
     const ::ml_drift::TensorDescriptor& scales,
-    const ::ml_drift::TensorDescriptor& dst) {
+    const ::ml_drift::TensorDescriptor& dst, bool transposed_ae_s) {
   ScaleWithBatchIdsOp op;
   op.AddSrcTensor("input", input);
   op.AddSrcTensor("active_ids", active_ids);
@@ -386,6 +386,11 @@ std::unique_ptr<::ml_drift::GPUOperation> CreateScaleWithBatchIds(
   op.AddSrcTensor("scales", scales);
   op.AddDstTensor("dst", dst);
   op.tensor_to_grid_ = ::ml_drift::TensorToGrid::kWBToX_HDToY_SToZ;
+  const std::string loop_bound =
+      transposed_ae_s ? "args.input.Height()" : "args.input.Width()";
+  const std::string read_expr = transposed_ae_s
+                                    ? "args.input.Read(x, ae_id, s, b)"
+                                    : "args.input.Read(ae_id, x, s, b)";
   op.code_ = R"(
 MAIN_FUNCTION($0) {
   int linear_id = ucl::GetGlobalId<0>();
@@ -398,12 +403,14 @@ MAIN_FUNCTION($0) {
     return;
   }
   float4 sum = ucl::Init<float4>(0.0f);
-  for (int ae_id = 0; ae_id < args.input.Width(); ++ae_id) {
+  for (int ae_id = 0; ae_id < )" +
+             loop_bound + R"(; ++ae_id) {
     int expert_id;
     args.active_ids.ReadPerChannel<int>(expert_id, x, 0, ae_id, b);
     float scale_value;
     args.scales.ReadPerChannel<float>(scale_value, 0, 0, expert_id, 0);
-    float4 in_value = ucl::Convert<float4>(args.input.Read(ae_id, x, s, b));
+    float4 in_value = ucl::Convert<float4>()" +
+             read_expr + R"();
     float active_scale;
     args.active_scales.ReadPerChannel<float>(active_scale, x, 0, ae_id, b);
     sum += in_value * (scale_value * active_scale);
@@ -452,26 +459,28 @@ absl::StatusOr<::ml_drift::GpuModelBuilder::TensorHandle> ScaleWithBatchIds(
     const ::ml_drift::GpuModelBuilder::TensorHandle& input,
     const ::ml_drift::GpuModelBuilder::TensorHandle& active_ids,
     const ::ml_drift::GpuModelBuilder::TensorHandle& active_scales,
-    const ::ml_drift::GpuModelBuilder::TensorHandle& scales) {
+    const ::ml_drift::GpuModelBuilder::TensorHandle& scales,
+    bool transposed_ae_s) {
   const ::ml_drift::BHWC input_shape = input.tensor_desc.GetBHWCShape();
   const ::ml_drift::BHWC ids_shape = active_ids.tensor_desc.GetBHWCShape();
   const ::ml_drift::BHWC weights_shape =
       active_scales.tensor_desc.GetBHWCShape();
-  if (input_shape.h != ids_shape.w || input_shape.w != ids_shape.c ||
+  const int input_seq = transposed_ae_s ? input_shape.w : input_shape.h;
+  const int input_ae = transposed_ae_s ? input_shape.h : input_shape.w;
+  if (input_seq != ids_shape.w || input_ae != ids_shape.c ||
       ids_shape != weights_shape) {
     return absl::InvalidArgumentError(
-        "MoE ScaleWithBatchIds requires input [B, S, AE, D] and active_ids / "
-        "active_scales [B, 1, S, AE].");
+        "MoE ScaleWithBatchIds requires input [B, S, AE, D] (or [B, AE, S, D] "
+        "when transposed) and active_ids / active_scales [B, 1, S, AE].");
   }
-  const ::ml_drift::BHWC dst_shape(input_shape.b, 1, input_shape.h,
-                                   input_shape.c);
+  const ::ml_drift::BHWC dst_shape(input_shape.b, 1, input_seq, input_shape.c);
   ::ml_drift::GpuModelBuilder::TensorHandle dst =
       model_builder->AddTensor(dst_shape, input.tensor_desc.GetDataType());
   model_builder->AddGpuOperation(
       {input, active_ids, active_scales, scales}, {dst},
       CreateScaleWithBatchIds(input.tensor_desc, active_ids.tensor_desc,
                               active_scales.tensor_desc, scales.tensor_desc,
-                              dst.tensor_desc),
+                              dst.tensor_desc, transposed_ae_s),
       "moe_scale_with_batch_ids");
   return dst;
 }
@@ -720,6 +729,7 @@ absl::Status BuildMoeExpertsGpuGraph(
             num_dispatches, num_active_experts),
         "moe_scale_with_batch_ids_from_packed");
   } else {
+    bool scale_transposed_ae_s = false;
     if (use_packed_groups) {
       const ::ml_drift::BHWC shape = expert_outputs.tensor_desc.GetBHWCShape();
       auto remapped_dst = model_builder->AddTensor(
@@ -735,6 +745,12 @@ absl::Status BuildMoeExpertsGpuGraph(
                                      "experts_remap_from");
       expert_outputs =
           model_builder->Transpose(remapped_dst, ::ml_drift::BHWC(0, 2, 1, 3));
+    } else if (sequence_size == 1 &&
+               expert_outputs.tensor_desc.GetBHWCShape() ==
+                   ::ml_drift::BHWC(1, num_active_experts, 1, model_dim)) {
+      // Decode (`sequence_size == 1`) already outputs `[1, AE, 1, D]`; feed it
+      // directly into ScaleWithBatchIds without a no-op reshape dispatch.
+      scale_transposed_ae_s = true;
     } else {
       expert_outputs = MaybeReshape(
           model_builder, expert_outputs,
@@ -742,8 +758,9 @@ absl::Status BuildMoeExpertsGpuGraph(
     }
 
     ABSL_ASSIGN_OR_RETURN(
-        combined, ScaleWithBatchIds(model_builder, expert_outputs, active_ids,
-                                    active_scales, expert_scales));
+        combined,
+        ScaleWithBatchIds(model_builder, expert_outputs, active_ids,
+                          active_scales, expert_scales, scale_transposed_ae_s));
   }
   combined = MaybeReshape(model_builder, combined, output_shape);
   return model_builder->UpdateOutputTensor(combined, output_id);

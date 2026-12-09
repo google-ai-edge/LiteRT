@@ -675,6 +675,7 @@ TEST(MoeExpertsKernelTest,
     EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "moe_scale_with_batch_ids"));
     EXPECT_FALSE(HasNodeWithSubstring(gpu_model,
                                       "moe_scale_with_batch_ids_from_packed"));
+    EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "reshape"));
   }
 
   // 2. Int8 blockwise (num_blocks = 2) decode.
@@ -689,6 +690,7 @@ TEST(MoeExpertsKernelTest,
     EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "moe_scale_with_batch_ids"));
     EXPECT_FALSE(HasNodeWithSubstring(gpu_model,
                                       "moe_scale_with_batch_ids_from_packed"));
+    EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "reshape"));
   }
 
   // 3. Int4 blockwise (num_blocks = 2) prefill (packed groups).
