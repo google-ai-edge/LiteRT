@@ -1695,6 +1695,344 @@ TEST(MoeExtGraphTest, BuilderLevelRejectionsReportStableTokens) {
   }
 }
 
+// End-to-end test of D7b FP32 router logits for both plain FULLY_CONNECTED and
+// odml.rotated_linear routers: sub-BF16 router logits (16.00 vs 16.055, both
+// rounding to 16.0 in BF16) select distinct top-k experts under FP32 vs BF16,
+// LITERT_NVIDIA_TENSORRT_FP32_LOGITS=0 rolls back to BF16 routing, and
+// multi-consumer or graph-output router logits stay BF16.
+TEST(MoeExtGraphTest, Fp32RouterLogitsDiscriminatesAndRollsBack) {
+  constexpr int32_t kRows = 1;
+  LayerData l = MakeLayer(709, /*is_int2=*/true, /*has_q2=*/true,
+                          /*has_q1=*/true);
+  // Strongly opposite scales on expert 0 vs expert 2 so choosing {1, 2} (FP32)
+  // vs {1, 0} (BF16 tie-break) produces a large output separation.
+  l.per_expert_scale = {4.0f, 1.0f, -4.0f, 1.0f};
+
+  std::vector<uint8_t> file_bytes;
+  AppendLayerToFile(&l, &file_bytes);
+  MappedModelFile mapped;
+  ASSERT_TRUE(mapped.Create("moe_ext_fp32_router", file_bytes));
+  ScopedEnv env_path("LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH",
+                     mapped.path.c_str());
+
+  // Half 1.0, half 0.0: exact in BF16 and exact in asymmetric dynamic_int8
+  // (rmin=0, rmax=1, scale=1/255, zp=-128 -> q in {-128, +127}).
+  std::vector<float> act(l.model_dim, 0.0f);
+  for (int32_t k = 0; k < l.model_dim; k += 2) {
+    act[k] = 1.0f;
+  }
+
+  // Weight codes are +2 (experts 0..2) and -2 (expert 3) so the unscaled dot
+  // product with `act` (32 ones) is exact +/-64.0f.
+  // Scales give FP32 logits {16.000, 16.500, 16.055, -8.000}:
+  //   - FP32: 16.500 > 16.055 > 16.000 -> selects experts {1, 2}.
+  //   - BF16: RoundToBf16(16.055) == 16.000 ties expert 0 -> selects {1, 0}.
+  const std::vector<float> router_scales = {
+      16.000f / 64.0f,
+      16.500f / 64.0f,
+      16.055f / 64.0f,
+      8.000f / 64.0f,
+  };
+  const std::vector<float> fp32_logits_ref = {16.000f, 16.500f, 16.055f,
+                                              -8.000f};
+  const std::vector<float> bf16_logits_ref = {
+      ref::RoundToBf16(16.000f), ref::RoundToBf16(16.500f),
+      ref::RoundToBf16(16.055f), ref::RoundToBf16(-8.000f)};
+  ASSERT_EQ(bf16_logits_ref[0], bf16_logits_ref[2]);
+
+  auto eval_expected = [&](const std::vector<float>& logits_vals) {
+    std::vector<int32_t> top_idx;
+    std::vector<float> top_w;
+    ref::RouteFromLogits(logits_vals, kRows, l.experts, l.top_k,
+                         /*renormalize=*/true, /*select_bf16_prob=*/true,
+                         top_idx, top_w);
+    ref::MoeRefParams rp;
+    rp.rows = kRows;
+    rp.top_k = l.top_k;
+    rp.experts = l.experts;
+    rp.model_dim = l.model_dim;
+    rp.hidden_dim = l.hidden_dim;
+    rp.gate_mode = 3;
+    rp.weight_encoding = ref::WeightEncoding::kCenteredInt2;
+    rp.hidden_rot_d = l.rot_d;
+    rp.hidden_rot_q2 = l.q2.data();
+    rp.hidden_rot_q1 = l.q1.data();
+    return ref::EvalMoeOp(rp, act, top_idx, top_w, l.gate_w.data(),
+                          l.gate_s.data(), l.up_w.data(), l.up_s.data(),
+                          l.down_w.data(), l.down_s.data(),
+                          l.per_expert_scale.data());
+  };
+
+  const std::vector<float> expected_fp32 = eval_expected(fp32_logits_ref);
+  const std::vector<float> expected_bf16 = eval_expected(bf16_logits_ref);
+  float max_abs = 0.0f;
+  for (float v : expected_fp32) max_abs = std::max(max_abs, std::fabs(v));
+  for (float v : expected_bf16) max_abs = std::max(max_abs, std::fabs(v));
+  const float tol = std::max(0.05f, 0.05f * max_abs);
+  float ref_sep = 0.0f;
+  for (size_t i = 0; i < expected_fp32.size(); ++i) {
+    ref_sep = std::max(ref_sep, std::fabs(expected_fp32[i] - expected_bf16[i]));
+  }
+  ASSERT_GT(ref_sep, 4.0f * tol);
+
+  enum class GuardMode { kNone, kGraphOutput, kExtraConsumer };
+  struct Case {
+    const char* name;
+    bool rotated_linear;
+    bool fp32_switch;
+    GuardMode guard;
+    bool expect_fp32;
+  };
+  const std::vector<Case> cases = {
+      {"plain_fc_fp32_on", false, true, GuardMode::kNone, true},
+      {"plain_fc_fp32_off", false, false, GuardMode::kNone, false},
+      {"rotated_linear_fp32_on", true, true, GuardMode::kNone, true},
+      {"rotated_linear_fp32_off", true, false, GuardMode::kNone, false},
+      {"rotated_linear_graph_output_guard", true, true, GuardMode::kGraphOutput,
+       false},
+      {"plain_fc_extra_consumer_guard", false, true, GuardMode::kExtraConsumer,
+       false},
+  };
+
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    LiteRtModelT model;
+    auto& graph = model.EmplaceSubgraph();
+    auto make_t = [&](const std::string& name, LiteRtElementType ty,
+                      std::vector<int32_t> dims) -> LiteRtTensorT& {
+      auto& t = graph.EmplaceTensor();
+      t.SetName(name);
+      t.SetType(MakeRankedTensorType(ty, std::move(dims)));
+      return t;
+    };
+    auto make_op =
+        [&](LiteRtOpCode code, std::initializer_list<LiteRtTensorT*> ins,
+            std::initializer_list<LiteRtTensorT*> outs) -> LiteRtOpT& {
+      auto& o = graph.EmplaceOp();
+      o.SetOpCode(code);
+      for (auto* in : ins) litert::internal::AttachInput(in, o);
+      for (auto* out : outs) litert::internal::AttachOutput(out, o);
+      return o;
+    };
+
+    auto& x = make_t("x", kLiteRtElementTypeFloat32, {1, kRows, l.model_dim});
+    graph.Inputs() = {&x};
+
+    std::vector<std::vector<uint8_t>> owned;
+    auto& logits = make_t("router_logits", kLiteRtElementTypeFloat32,
+                          {1, kRows, l.experts});
+    const std::vector<int64_t> zero_points(l.experts, 0);
+    if (c.rotated_linear) {
+      std::vector<uint8_t> w_bytes(static_cast<size_t>(l.experts) * l.model_dim,
+                                   0);
+      for (int32_t e = 0; e < l.experts; ++e) {
+        const int8_t code = (e == 3) ? -2 : 2;
+        for (int32_t k = 0; k < l.model_dim; ++k) {
+          w_bytes[static_cast<size_t>(e) * l.model_dim + k] =
+              static_cast<uint8_t>(code);
+        }
+      }
+      owned.push_back(std::move(w_bytes));
+      auto& rw =
+          make_t("router_w", kLiteRtElementTypeInt8, {l.experts, l.model_dim});
+      SetWeightsFromUnownedBuffer(
+          rw.Weights(),
+          litert::BufferRef<uint8_t>(owned.back().data(), owned.back().size()));
+      rw.SetQarams(MakePerChannelQuantization(router_scales, zero_points,
+                                              /*quantized_dimension=*/0, rw));
+      auto& router_op =
+          make_op(kLiteRtOpCodeShloComposite, {&x, &rw}, {&logits});
+      tflite::StableHLOCompositeOptionsT comp;
+      comp.name = "odml.rotated_linear";
+      flexbuffers::Builder attrs;
+      const auto attr_map = attrs.StartMap();
+      attrs.String("act_quant", "dynamic_int8");
+      attrs.EndMap(attr_map);
+      attrs.Finish();
+      comp.composite_attributes = attrs.GetBuffer();
+      tflite::BuiltinOptions2Union opts2;
+      opts2.Set(std::move(comp));
+      litert::internal::SetTflOptions2(router_op, std::move(opts2));
+    } else {
+      std::vector<uint8_t> w_bytes(
+          static_cast<size_t>(l.experts) * l.model_dim / 2, 0);
+      for (int32_t e = 0; e < l.experts; ++e) {
+        const int8_t code = (e == 3) ? -2 : 2;
+        const uint8_t nib = static_cast<uint8_t>(code) & 0x0f;
+        for (int32_t k = 0; k < l.model_dim; k += 2) {
+          w_bytes[static_cast<size_t>(e) * (l.model_dim / 2) + (k / 2)] =
+              static_cast<uint8_t>(nib | (nib << 4));
+        }
+      }
+      owned.push_back(std::move(w_bytes));
+      auto& rw =
+          make_t("router_w", kLiteRtElementTypeInt4, {l.experts, l.model_dim});
+      SetWeightsFromUnownedBuffer(
+          rw.Weights(),
+          litert::BufferRef<uint8_t>(owned.back().data(), owned.back().size()));
+      rw.SetQarams(MakePerChannelQuantization(router_scales, zero_points,
+                                              /*quantized_dimension=*/0, rw));
+      auto& fc_op =
+          make_op(kLiteRtOpCodeTflFullyConnected, {&x, &rw}, {&logits});
+      tflite::FullyConnectedOptionsT fc_opts;
+      fc_opts.keep_num_dims = true;
+      tflite::BuiltinOptionsUnion u;
+      u.Set(std::move(fc_opts));
+      litert::internal::SetTflOptions(fc_op, std::move(u));
+    }
+
+    auto& probs =
+        make_t("probs", kLiteRtElementTypeFloat32, {1, kRows, l.experts});
+    auto& sm = make_op(kLiteRtOpCodeTflSoftmax, {&logits}, {&probs});
+    {
+      tflite::SoftmaxOptionsT opts;
+      opts.beta = 1.0f;
+      tflite::BuiltinOptionsUnion u;
+      u.Set(std::move(opts));
+      litert::internal::SetTflOptions(sm, std::move(u));
+    }
+    const int32_t k_val = l.top_k;
+    auto& k_t = make_t("k", kLiteRtElementTypeInt32, {});
+    SetWeightsFromUnownedBuffer(
+        k_t.Weights(),
+        litert::BufferRef<uint8_t>(reinterpret_cast<const uint8_t*>(&k_val),
+                                   sizeof(k_val)));
+    auto& top_vals =
+        make_t("top_vals", kLiteRtElementTypeFloat32, {1, kRows, l.top_k});
+    auto& top_idx_t =
+        make_t("top_idx", kLiteRtElementTypeInt32, {1, kRows, l.top_k});
+    auto& topk = make_op(kLiteRtOpCodeTflTopkV2, {&probs, &k_t},
+                         {&top_vals, &top_idx_t});
+    {
+      tflite::BuiltinOptionsUnion u;
+      u.Set(tflite::TopKV2OptionsT{});
+      litert::internal::SetTflOptions(topk, std::move(u));
+    }
+    const int32_t sum_axis = 2;
+    auto& axis_t = make_t("axis", kLiteRtElementTypeInt32, {1});
+    SetWeightsFromUnownedBuffer(
+        axis_t.Weights(),
+        litert::BufferRef<uint8_t>(reinterpret_cast<const uint8_t*>(&sum_axis),
+                                   sizeof(sum_axis)));
+    auto& total = make_t("total", kLiteRtElementTypeFloat32, {1, kRows, 1});
+    auto& sum = make_op(kLiteRtOpCodeTflSum, {&top_vals, &axis_t}, {&total});
+    {
+      tflite::ReducerOptionsT opts;
+      opts.keep_dims = true;
+      tflite::BuiltinOptionsUnion u;
+      u.Set(std::move(opts));
+      litert::internal::SetTflOptions(sum, std::move(u));
+    }
+    auto& top_w_t =
+        make_t("top_w", kLiteRtElementTypeFloat32, {1, kRows, l.top_k});
+    auto& div = make_op(kLiteRtOpCodeTflDiv, {&top_vals, &total}, {&top_w_t});
+    {
+      tflite::BuiltinOptionsUnion u;
+      u.Set(tflite::DivOptionsT{});
+      litert::internal::SetTflOptions(div, std::move(u));
+    }
+
+    auto& out = AddMoeLayerToSubgraph(graph, mapped, l, "fp32r", x, top_w_t,
+                                      top_idx_t, kRows, &owned);
+    if (c.guard == GuardMode::kGraphOutput) {
+      graph.Outputs() = {&out, &logits};
+    } else if (c.guard == GuardMode::kExtraConsumer) {
+      auto& aux = make_t("aux_logits", kLiteRtElementTypeFloat32,
+                         {1, kRows, l.experts});
+      make_op(kLiteRtOpCodeTflAbs, {&logits}, {&aux});
+      graph.Outputs() = {&out, &aux};
+    } else {
+      graph.Outputs() = {&out};
+    }
+
+    constexpr size_t kGranule = 4096;
+    auto store = TensorRtWeightStoreBuilder::Create(mapped.path, kGranule,
+                                                    /*segment_bytes=*/kGranule);
+    ASSERT_TRUE(store.HasValue()) << store.Error().Message();
+    ScopedEnv env_fc("LITERT_NVIDIA_TENSORRT_PREDEQUANTIZE_FC_WEIGHTS",
+                     "cuda_gemv");
+    ScopedEnv env_grp("LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_GROUPS", "1");
+    ScopedEnv env_fp32("LITERT_NVIDIA_TENSORRT_FP32_LOGITS",
+                       c.fp32_switch ? "1" : "0");
+    auto built = BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(), &graph), {},
+        store->get());
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+
+    SetMoeArenaLoadingEnabled(true);
+    TensorRtLogger logger;
+    std::unique_ptr<nvinfer1::IRuntime> runtime(
+        nvinfer1::createInferRuntime(logger));
+    ASSERT_NE(runtime, nullptr);
+    std::unique_ptr<nvinfer1::ICudaEngine> engine(
+        runtime->deserializeCudaEngine(built->engine.data(),
+                                       built->engine.size()));
+    ASSERT_NE(engine, nullptr);
+    std::unique_ptr<nvinfer1::IEngineInspector> inspector(
+        engine->createEngineInspector());
+    ASSERT_NE(inspector, nullptr);
+    const std::string layers = inspector->getEngineInformation(
+        nvinfer1::LayerInformationFormat::kONELINE);
+    EXPECT_NE(layers.find("cuda_moe_"), std::string::npos) << layers;
+    EXPECT_FALSE(ContainsIgnoreCase(layers, "topk")) << layers;
+    if (c.rotated_linear) {
+      EXPECT_NE(layers.find("LiteRtNvidiaRotatedLinearGroup"),
+                std::string::npos)
+          << layers;
+    } else {
+      EXPECT_NE(layers.find("cuda_subbyte_gemv_"), std::string::npos) << layers;
+    }
+
+    std::unique_ptr<nvinfer1::IExecutionContext> ctx(
+        engine->createExecutionContext());
+    ASSERT_NE(ctx, nullptr);
+    void* d_x = nullptr;
+    void* d_out = nullptr;
+    void* d_extra = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_x, act.size() * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_out, act.size() * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_x, act.data(), act.size() * sizeof(float),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(built->input_names.size(), 1u);
+    ASSERT_TRUE(ctx->setTensorAddress(built->input_names[0].c_str(), d_x));
+    ASSERT_TRUE(ctx->setTensorAddress(built->output_names[0].c_str(), d_out));
+    if (built->output_names.size() == 2u) {
+      ASSERT_EQ(cudaMalloc(&d_extra, static_cast<size_t>(kRows) * l.experts *
+                                         sizeof(float)),
+                cudaSuccess);
+      ASSERT_TRUE(
+          ctx->setTensorAddress(built->output_names[1].c_str(), d_extra));
+    }
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+    ASSERT_TRUE(ctx->enqueueV3(stream));
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    std::vector<float> got(act.size());
+    ASSERT_EQ(cudaMemcpy(got.data(), d_out, got.size() * sizeof(float),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+    if (d_extra != nullptr) EXPECT_EQ(cudaFree(d_extra), cudaSuccess);
+    EXPECT_EQ(cudaFree(d_out), cudaSuccess);
+    EXPECT_EQ(cudaFree(d_x), cudaSuccess);
+
+    const std::vector<float>& expected =
+        c.expect_fp32 ? expected_fp32 : expected_bf16;
+    const std::vector<float>& opposite =
+        c.expect_fp32 ? expected_bf16 : expected_fp32;
+    float max_err = 0.0f;
+    float max_diff_opposite = 0.0f;
+    for (size_t i = 0; i < got.size(); ++i) {
+      max_err = std::max(max_err, std::fabs(got[i] - expected[i]));
+      max_diff_opposite =
+          std::max(max_diff_opposite, std::fabs(got[i] - opposite[i]));
+    }
+    EXPECT_LT(max_err, tol);
+    EXPECT_GT(max_diff_opposite, 2.0f * tol);
+  }
+}
+
 #else
 
 TEST(MoeExtGraphSwitchesOffTest, SwitchesDeclineExtensionsWithTokens) {

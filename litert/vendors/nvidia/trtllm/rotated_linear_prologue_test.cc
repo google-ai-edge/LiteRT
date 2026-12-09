@@ -14,6 +14,7 @@
 
 #include "litert/vendors/nvidia/trtllm/rotated_linear_prologue.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +24,7 @@
 
 #include <gtest/gtest.h>
 #include "cuda_runtime_api.h"
+#include "litert/vendors/nvidia/trtllm/int2_gemv.h"
 #include "litert/vendors/nvidia/trtllm/rotated_linear_prologue_reference.h"
 
 namespace litert::nvidia {
@@ -581,10 +583,15 @@ TEST(RotatedLinearPrologueTest, BenchmarkPowerOfTwoShapes) {
 
   ScopedDeviceBuffer d_x;
   ScopedDeviceBuffer d_act;
+  ScopedDeviceBuffer d_rot_out;
+  ScopedDeviceBuffer d_tile_ranges;
   ScopedDeviceBuffer d_rot_d;
   ScopedDeviceBuffer d_rot_m;
   ASSERT_TRUE(d_x.Allocate(kMaxElems * sizeof(uint16_t)));
   ASSERT_TRUE(d_act.Allocate(kMaxElems * sizeof(uint16_t)));
+  ASSERT_TRUE(d_rot_out.Allocate(kMaxElems * sizeof(float)));
+  ASSERT_TRUE(d_tile_ranges.Allocate(static_cast<size_t>(1024) * 64 * 2 *
+                                     sizeof(float)));
   ASSERT_TRUE(d_rot_d.Allocate(kMaxRotElems * sizeof(float)));
   ASSERT_TRUE(d_rot_m.Allocate(kMaxRotElems * sizeof(float)));
 
@@ -662,13 +669,678 @@ TEST(RotatedLinearPrologueTest, BenchmarkPowerOfTwoShapes) {
                 cudaSuccess);
       const float us_per_launch =
           (elapsed_ms * 1000.0f) / static_cast<float>(kTimedIters);
-      std::printf(
-          "  rows=%4d I=%4d d=%3d m=%3d two_stage=%d : %7.2f us/launch\n", rows,
-          bc.input_size, bc.d, bc.d > 0 ? (bc.input_size / bc.d) : 0,
-          bc.two_stage, us_per_launch);
+      std::printf("  rows=%4d I=%4d d=%3d m=%3d two_stage=%d : %7.2f us/launch",
+                  rows, bc.input_size, bc.d,
+                  bc.d > 0 ? (bc.input_size / bc.d) : 0, bc.two_stage,
+                  us_per_launch);
+      if (bc.d > 0) {
+        const LiteRtNvidiaRotatedLinearRotationShape rot_shape = {
+            rows, bc.input_size, bc.d, bc.two_stage,
+            kLiteRtNvidiaRotatedLinearRotationOutFp32};
+        const int32_t auto_tiles =
+            LiteRtNvidiaRotatedLinearRotationTiles(&rot_shape);
+        auto time_launch_a = [&](int32_t tile_count) -> float {
+          for (int i = 0; i < kWarmupIters; ++i) {
+            EXPECT_EQ(LiteRtNvidiaLaunchRotatedLinearRotation(
+                          &rot_shape, d_x.ptr, rd_ptr, rm_ptr, d_rot_out.ptr,
+                          static_cast<float*>(d_tile_ranges.ptr), tile_count,
+                          stream.stream),
+                      cudaSuccess);
+          }
+          EXPECT_EQ(cudaStreamSynchronize(stream.stream), cudaSuccess);
+          EXPECT_EQ(cudaEventRecord(start.event, stream.stream), cudaSuccess);
+          for (int i = 0; i < kTimedIters; ++i) {
+            EXPECT_EQ(LiteRtNvidiaLaunchRotatedLinearRotation(
+                          &rot_shape, d_x.ptr, rd_ptr, rm_ptr, d_rot_out.ptr,
+                          static_cast<float*>(d_tile_ranges.ptr), tile_count,
+                          stream.stream),
+                      cudaSuccess);
+          }
+          EXPECT_EQ(cudaEventRecord(stop.event, stream.stream), cudaSuccess);
+          EXPECT_EQ(cudaEventSynchronize(stop.event), cudaSuccess);
+          float ms = 0.0f;
+          EXPECT_EQ(cudaEventElapsedTime(&ms, start.event, stop.event),
+                    cudaSuccess);
+          return (ms * 1000.0f) / static_cast<float>(kTimedIters);
+        };
+        const float auto_us = time_launch_a(auto_tiles);
+        std::printf(" | launchA(t=%2d)=%7.2f us", auto_tiles, auto_us);
+        if (auto_tiles > 1) {
+          const float one_us = time_launch_a(1);
+          std::printf(" | launchA(t= 1)=%7.2f us", one_us);
+        }
+      }
+      std::printf("\n");
     }
   }
   std::fflush(stdout);
+}
+
+struct ScopedForcedRotationTiles {
+  explicit ScopedForcedRotationTiles(int32_t tiles) {
+    LiteRtNvidiaSetRotatedLinearRotationTilesForTest(tiles);
+  }
+  ~ScopedForcedRotationTiles() {
+    LiteRtNvidiaSetRotatedLinearRotationTilesForTest(0);
+  }
+};
+
+TEST(RotatedLinearPrologueTest, TiledRotationSupportsAndValidationContract) {
+  EXPECT_FALSE(LiteRtNvidiaRotatedLinearRotationSupports(nullptr));
+  const LiteRtNvidiaRotatedLinearRotationShape valid = {
+      1, 2048, 64, 1, kLiteRtNvidiaRotatedLinearRotationOutFp32};
+  EXPECT_TRUE(LiteRtNvidiaRotatedLinearRotationSupports(&valid));
+  EXPECT_GT(LiteRtNvidiaRotatedLinearRotationTiles(&valid), 1);
+
+  LiteRtNvidiaRotatedLinearRotationShape bad = valid;
+  bad.d = 0;
+  EXPECT_FALSE(LiteRtNvidiaRotatedLinearRotationSupports(&bad));
+  EXPECT_EQ(LiteRtNvidiaRotatedLinearRotationTiles(&bad), 0);
+  bad = valid;
+  bad.rows = 0;
+  EXPECT_FALSE(LiteRtNvidiaRotatedLinearRotationSupports(&bad));
+  bad = valid;
+  bad.out_format = 2;
+  EXPECT_FALSE(LiteRtNvidiaRotatedLinearRotationSupports(&bad));
+  bad = valid;
+  bad.input_size = 8192;
+  bad.d = 16;
+  bad.two_stage = 1;  // m = 512 > 256
+  EXPECT_FALSE(LiteRtNvidiaRotatedLinearRotationSupports(&bad));
+  bad.two_stage = 0;
+  EXPECT_TRUE(LiteRtNvidiaRotatedLinearRotationSupports(&bad));
+
+  // Rows > 8 automatically uses 1 tile.
+  LiteRtNvidiaRotatedLinearRotationShape many_rows = valid;
+  many_rows.rows = 9;
+  EXPECT_EQ(LiteRtNvidiaRotatedLinearRotationTiles(&many_rows), 1);
+
+  if (!HaveGpu()) return;
+  ScopedDeviceBuffer d_x, d_out, d_rot, d_ranges;
+  ASSERT_TRUE(d_x.Allocate(1024));
+  ASSERT_TRUE(d_out.Allocate(1024));
+  ASSERT_TRUE(d_rot.Allocate(1024));
+  ASSERT_TRUE(d_ranges.Allocate(1024));
+  ASSERT_EQ(cudaMemset(d_x.ptr, 0, 1024), cudaSuccess);
+  ASSERT_EQ(cudaMemset(d_rot.ptr, 0, 1024), cudaSuccess);
+  auto* fp_rot = static_cast<const float*>(d_rot.ptr);
+  auto* fp_ranges = static_cast<float*>(d_ranges.ptr);
+  const LiteRtNvidiaRotatedLinearRotationShape small_bf16 = {
+      1, 64, 8, 1, kLiteRtNvidiaRotatedLinearRotationOutBf16};
+  const LiteRtNvidiaRotatedLinearRotationShape small_fp32 = {
+      1, 64, 8, 1, kLiteRtNvidiaRotatedLinearRotationOutFp32};
+  // Out-of-place only: reject output == x.
+  EXPECT_EQ(
+      LiteRtNvidiaLaunchRotatedLinearRotation(
+          &small_bf16, d_x.ptr, fp_rot, fp_rot, d_x.ptr, nullptr, 0, nullptr),
+      cudaErrorInvalidValue);
+  // tile_ranges must be nullptr in BF16 mode.
+  EXPECT_EQ(LiteRtNvidiaLaunchRotatedLinearRotation(&small_bf16, d_x.ptr,
+                                                    fp_rot, fp_rot, d_out.ptr,
+                                                    fp_ranges, 0, nullptr),
+            cudaErrorInvalidValue);
+  // Missing rot_m when two_stage == 1.
+  EXPECT_EQ(LiteRtNvidiaLaunchRotatedLinearRotation(&small_bf16, d_x.ptr,
+                                                    fp_rot, nullptr, d_out.ptr,
+                                                    nullptr, 0, nullptr),
+            cudaErrorInvalidValue);
+  // Explicit tiles bounds check: d = 8 -> max_tiles = 2.
+  EXPECT_EQ(LiteRtNvidiaLaunchRotatedLinearRotation(&small_fp32, d_x.ptr,
+                                                    fp_rot, fp_rot, d_out.ptr,
+                                                    fp_ranges, -1, nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaLaunchRotatedLinearRotation(&small_fp32, d_x.ptr,
+                                                    fp_rot, fp_rot, d_out.ptr,
+                                                    fp_ranges, 3, nullptr),
+            cudaErrorInvalidValue);
+  // Valid explicit tiles (without global override).
+  EXPECT_EQ(LiteRtNvidiaLaunchRotatedLinearRotation(&small_fp32, d_x.ptr,
+                                                    fp_rot, fp_rot, d_out.ptr,
+                                                    fp_ranges, 2, nullptr),
+            cudaSuccess);
+  EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+}
+
+// The plan is host arithmetic over the shape, the tile count, the operands'
+// alignment and the shared-memory budget; it reads none of the operands.
+TEST(RotatedLinearPrologueTest, TiledRotationPlanContract) {
+  alignas(16) static unsigned char storage[64];
+  const void* x = storage;
+  const float* rot = reinterpret_cast<const float*>(storage + 16);
+  const void* out = storage + 32;
+  constexpr size_t kMax = size_t{64} * 1024;
+  constexpr int32_t kFp32 = kLiteRtNvidiaRotatedLinearRotationOutFp32;
+  constexpr int32_t kBf16 = kLiteRtNvidiaRotatedLinearRotationOutBf16;
+  LiteRtNvidiaRotatedLinearRotationPlan plan = {};
+
+  // I = 2048 = 32 x 64 in 10 tiles: 16 float4 columns, a tile at most 2 of
+  // them. Row and stage-d tile: 32 * (16 + 3) float4; this tile's rot_d rows:
+  // 8 * 17; rot_m: 32 * 9.
+  const LiteRtNvidiaRotatedLinearRotationShape two_stage = {1, 2048, 64, 1,
+                                                            kFp32};
+  ASSERT_TRUE(LiteRtNvidiaPlanRotatedLinearRotation(&two_stage, x, rot, rot,
+                                                    out, 10, kMax, &plan));
+  EXPECT_EQ(plan.swizzle, 1);
+  EXPECT_EQ(plan.small_cta, 1);
+  EXPECT_EQ(plan.x_stride4, 16);
+  EXPECT_EQ(plan.tile_stride4, 3);
+  EXPECT_EQ(plan.rd_stride4, 17);
+  EXPECT_EQ(plan.rm_stride4, 9);
+  EXPECT_EQ(plan.smem_bytes, 16512u);
+
+  // A smaller budget drops rot_m, then rot_d, then the stride padding.
+  ASSERT_TRUE(LiteRtNvidiaPlanRotatedLinearRotation(&two_stage, x, rot, rot,
+                                                    out, 10, 11904, &plan));
+  EXPECT_EQ(plan.rd_stride4, 17);
+  EXPECT_EQ(plan.rm_stride4, 0);
+  EXPECT_EQ(plan.smem_bytes, 11904u);
+  ASSERT_TRUE(LiteRtNvidiaPlanRotatedLinearRotation(&two_stage, x, rot, rot,
+                                                    out, 10, 9728, &plan));
+  EXPECT_EQ(plan.tile_stride4, 3);
+  EXPECT_EQ(plan.rd_stride4, 0);
+  EXPECT_EQ(plan.rm_stride4, 0);
+  EXPECT_EQ(plan.smem_bytes, 9728u);
+  ASSERT_TRUE(LiteRtNvidiaPlanRotatedLinearRotation(&two_stage, x, rot, rot,
+                                                    out, 10, 9727, &plan));
+  EXPECT_EQ(plan.tile_stride4, 2);
+  EXPECT_EQ(plan.rd_stride4, 0);
+  EXPECT_EQ(plan.smem_bytes, 9216u);
+  // The row and the tile alone exceed the budget; the plan is left as it was.
+  EXPECT_FALSE(LiteRtNvidiaPlanRotatedLinearRotation(&two_stage, x, rot, rot,
+                                                     out, 10, 9215, &plan));
+  EXPECT_EQ(plan.smem_bytes, 9216u);
+
+  // One stage: no stage-d tile and no rot_m; one tile is not a small CTA.
+  const LiteRtNvidiaRotatedLinearRotationShape one_stage = {1, 2048, 64, 0,
+                                                            kFp32};
+  ASSERT_TRUE(LiteRtNvidiaPlanRotatedLinearRotation(&one_stage, x, rot, nullptr,
+                                                    out, 1, kMax, &plan));
+  EXPECT_EQ(plan.small_cta, 0);
+  EXPECT_EQ(plan.tile_stride4, 0);
+  EXPECT_EQ(plan.rd_stride4, 17);
+  EXPECT_EQ(plan.rm_stride4, 0);
+  EXPECT_EQ(plan.smem_bytes, size_t{32} * 16 * 16 + size_t{64} * 17 * 16);
+
+  // d = 24 is not a multiple of 32: odd strides instead of the swizzle.
+  const LiteRtNvidiaRotatedLinearRotationShape unswizzled = {1, 240, 24, 0,
+                                                             kFp32};
+  ASSERT_TRUE(LiteRtNvidiaPlanRotatedLinearRotation(
+      &unswizzled, x, rot, nullptr, out, 2, kMax, &plan));
+  EXPECT_EQ(plan.swizzle, 0);
+  EXPECT_EQ(plan.x_stride4, 7);
+
+  // The budget is clamped to the kernels' maximum: the largest shape fits it
+  // exactly without padding or staged matrices, and not the default 44 KiB.
+  const LiteRtNvidiaRotatedLinearRotationShape largest = {1, 8192, 128, 1,
+                                                          kFp32};
+  ASSERT_TRUE(LiteRtNvidiaPlanRotatedLinearRotation(
+      &largest, x, rot, rot, out, 1, static_cast<size_t>(-1), &plan));
+  EXPECT_EQ(plan.x_stride4, 32);
+  EXPECT_EQ(plan.tile_stride4, 32);
+  EXPECT_EQ(plan.rd_stride4, 0);
+  EXPECT_EQ(plan.rm_stride4, 0);
+  EXPECT_EQ(plan.smem_bytes, kMax);
+  EXPECT_FALSE(LiteRtNvidiaPlanRotatedLinearRotation(
+      &largest, x, rot, rot, out, 1, size_t{44} * 1024, &plan));
+
+  // Where the vectorized body does not apply.
+  EXPECT_FALSE(LiteRtNvidiaPlanRotatedLinearRotation(&two_stage, x, rot, rot,
+                                                     out, 10, kMax, nullptr));
+  EXPECT_FALSE(LiteRtNvidiaPlanRotatedLinearRotation(nullptr, x, rot, rot, out,
+                                                     10, kMax, &plan));
+  EXPECT_FALSE(LiteRtNvidiaPlanRotatedLinearRotation(
+      &two_stage, x, rot, nullptr, out, 10, kMax, &plan));
+  EXPECT_FALSE(LiteRtNvidiaPlanRotatedLinearRotation(&two_stage, x, rot, rot,
+                                                     out, 0, kMax, &plan));
+  EXPECT_FALSE(LiteRtNvidiaPlanRotatedLinearRotation(&two_stage, x, rot, rot,
+                                                     out, 17, kMax, &plan));
+  EXPECT_FALSE(LiteRtNvidiaPlanRotatedLinearRotation(
+      &two_stage, storage + 4, rot, rot, out, 10, kMax, &plan));
+  EXPECT_FALSE(LiteRtNvidiaPlanRotatedLinearRotation(
+      &two_stage, x, reinterpret_cast<const float*>(storage + 8), rot, out, 10,
+      kMax, &plan));
+  EXPECT_FALSE(LiteRtNvidiaPlanRotatedLinearRotation(
+      &two_stage, x, rot, reinterpret_cast<const float*>(storage + 8), out, 10,
+      kMax, &plan));
+  // FP32 rows are stored as float4, BF16 rows as four values in 8 bytes.
+  EXPECT_FALSE(LiteRtNvidiaPlanRotatedLinearRotation(
+      &two_stage, x, rot, rot, storage + 40, 10, kMax, &plan));
+  LiteRtNvidiaRotatedLinearRotationShape bf16 = two_stage;
+  bf16.out_format = kBf16;
+  EXPECT_TRUE(LiteRtNvidiaPlanRotatedLinearRotation(
+      &bf16, x, rot, rot, storage + 40, 10, kMax, &plan));
+  const LiteRtNvidiaRotatedLinearRotationShape odd_d = {1, 60, 6, 0, kFp32};
+  EXPECT_FALSE(LiteRtNvidiaPlanRotatedLinearRotation(&odd_d, x, rot, nullptr,
+                                                     out, 1, kMax, &plan));
+  const LiteRtNvidiaRotatedLinearRotationShape odd_m = {1, 384, 64, 1, kFp32};
+  EXPECT_FALSE(LiteRtNvidiaPlanRotatedLinearRotation(&odd_m, x, rot, rot, out,
+                                                     1, kMax, &plan));
+}
+
+TEST(RotatedLinearPrologueTest, TiledRotationFp32MatchesReferenceBitForBit) {
+  if (!HaveGpu()) GTEST_SKIP() << "No CUDA device available.";
+  struct DimCase {
+    int32_t input_size;
+    int32_t d;
+    int32_t two_stage;
+  };
+  const DimCase dim_cases[] = {
+      {64, 1, 1},      // 2-stage, d == 1 (max_tiles == 1)
+      {64, 64, 0},     // 1-stage, m == 1, d % 32 == 0
+      {96, 16, 0},     // 1-stage, d % 4 == 0, non-swizzled
+      {128, 16, 1},    // 2-stage, d % 4 == 0, m % 4 == 0
+      {108, 12, 1},    // 2-stage, d % 4 == 0, m = 9 (not % 4 -> general path)
+      {15, 5, 1},      // 2-stage, odd d and m
+      {35, 7, 0},      // 1-stage, odd d and m
+      {60, 10, 1},     // 2-stage, even non-%4 d and m
+      {1600, 40, 0},   // 1-stage, non-swizzled 256-thread vector path
+      {1600, 40, 1},   // 2-stage, non-swizzled 256-thread vector path
+      {1785, 35, 1},   // 2-stage, 256-thread scalar general path
+      {2048, 64, 1},   // multi-tile decode swizzled (d=64, m=32)
+      {2048, 256, 1},  // 2-stage, d == 256 (max factor)
+      {4096, 64, 1},   // multi-tile decode swizzled (d=64, m=64)
+      {8192, 128, 0},  // 1-stage max I
+      {8192, 128, 1},  // 2-stage max I (d=128, m=64)
+  };
+  const int32_t row_counts[] = {1, 2, 8};
+
+  DeterministicRng rng(202607u);
+  for (const DimCase& dc : dim_cases) {
+    const int32_t m = dc.input_size / dc.d;
+    const std::vector<float> rot_d = MakeNonSymmetricMatrix(dc.d, 6100u + dc.d);
+    const std::vector<float> rot_m = dc.two_stage != 0
+                                         ? MakeNonSymmetricMatrix(m, 6200u + m)
+                                         : std::vector<float>{};
+    ScopedDeviceBuffer d_rd;
+    ScopedDeviceBuffer d_rm;
+    ASSERT_TRUE(d_rd.Allocate(rot_d.size() * sizeof(float)));
+    ASSERT_EQ(cudaMemcpy(d_rd.ptr, rot_d.data(), rot_d.size() * sizeof(float),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    if (!rot_m.empty()) {
+      ASSERT_TRUE(d_rm.Allocate(rot_m.size() * sizeof(float)));
+      ASSERT_EQ(cudaMemcpy(d_rm.ptr, rot_m.data(), rot_m.size() * sizeof(float),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+    }
+
+    for (const int32_t rows : row_counts) {
+      if (dc.input_size >= 4096 && rows == 2) continue;
+      const size_t total =
+          static_cast<size_t>(rows) * static_cast<size_t>(dc.input_size);
+      std::vector<uint16_t> h_x(total);
+      for (uint16_t& v : h_x) {
+        v = ref::FloatToBf16Bits(rng.NextSigned() * 3.0f + 0.5f);
+      }
+      ScopedDeviceBuffer d_x;
+      ScopedDeviceBuffer d_out;
+      ASSERT_TRUE(d_x.Allocate(total * sizeof(uint16_t)));
+      ASSERT_TRUE(d_out.Allocate(total * sizeof(float)));
+      ASSERT_EQ(cudaMemcpy(d_x.ptr, h_x.data(), total * sizeof(uint16_t),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+
+      // Test 1 tile, automatic tiling, and explicit multi-tile splits
+      // including > 16 tiles (both non-multiple and multiple of 16).
+      const int32_t tile_modes[] = {0, 1, 2, 7, 20, 32};
+      const int32_t max_tiles = (dc.d & 3) == 0 ? (dc.d / 4) : dc.d;
+      for (const int32_t forced : tile_modes) {
+        const LiteRtNvidiaRotatedLinearRotationShape shape = {
+            rows, dc.input_size, dc.d, dc.two_stage,
+            kLiteRtNvidiaRotatedLinearRotationOutFp32};
+        ASSERT_TRUE(LiteRtNvidiaRotatedLinearRotationSupports(&shape));
+        const int32_t explicit_tiles =
+            forced > 0 ? std::min(forced, max_tiles) : 0;
+        const int32_t tiles =
+            explicit_tiles > 0 ? explicit_tiles
+                               : LiteRtNvidiaRotatedLinearRotationTiles(&shape);
+        ASSERT_GE(tiles, 1);
+        const int32_t padded_tiles =
+            (tiles + kLiteRtNvidiaRotatedLinearTileRangePad - 1) &
+            ~(kLiteRtNvidiaRotatedLinearTileRangePad - 1);
+
+        SCOPED_TRACE(::testing::Message()
+                     << "rows=" << rows << " I=" << dc.input_size
+                     << " d=" << dc.d << " two_stage=" << dc.two_stage
+                     << " forced=" << forced << " tiles=" << tiles);
+
+        ScopedDeviceBuffer d_ranges;
+        const size_t range_count =
+            static_cast<size_t>(rows) * static_cast<size_t>(padded_tiles) * 2;
+        ASSERT_TRUE(d_ranges.Allocate(range_count * sizeof(float)));
+        ASSERT_EQ(cudaMemset(d_out.ptr, 0xa5, total * sizeof(float)),
+                  cudaSuccess);
+        ASSERT_EQ(cudaMemset(d_ranges.ptr, 0xa5, range_count * sizeof(float)),
+                  cudaSuccess);
+
+        ASSERT_EQ(LiteRtNvidiaLaunchRotatedLinearRotation(
+                      &shape, d_x.ptr, static_cast<const float*>(d_rd.ptr),
+                      dc.two_stage != 0 ? static_cast<const float*>(d_rm.ptr)
+                                        : nullptr,
+                      d_out.ptr, static_cast<float*>(d_ranges.ptr),
+                      explicit_tiles, nullptr),
+                  cudaSuccess);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        std::vector<float> got_out(total);
+        std::vector<float> got_ranges(range_count);
+        ASSERT_EQ(cudaMemcpy(got_out.data(), d_out.ptr, total * sizeof(float),
+                             cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        ASSERT_EQ(
+            cudaMemcpy(got_ranges.data(), d_ranges.ptr,
+                       range_count * sizeof(float), cudaMemcpyDeviceToHost),
+            cudaSuccess);
+
+        const ref::RotationShape ref_shape = {
+            rows, dc.input_size, dc.d, dc.two_stage, ref::kRotationOutFp32};
+        const ref::RotationOutput expected = ref::RunRotation(
+            ref_shape, h_x.data(), rot_d.data(),
+            dc.two_stage != 0 ? rot_m.data() : nullptr, forced);
+        ASSERT_EQ(expected.tiles, tiles);
+        for (size_t i = 0; i < total; ++i) {
+          ASSERT_EQ(FloatBits(got_out[i]), FloatBits(expected.output_fp32[i]))
+              << "output mismatch at " << i;
+        }
+        for (size_t i = 0; i < range_count; ++i) {
+          ASSERT_EQ(FloatBits(got_ranges[i]),
+                    FloatBits(expected.tile_ranges[i]))
+              << "tile_range mismatch at " << i;
+        }
+        // Verify reducing tile ranges across tiles covers exact row (min, max).
+        for (int32_t r = 0; r < rows; ++r) {
+          float rmin = 0.0f;
+          float rmax = 0.0f;
+          for (int32_t k = 0; k < dc.input_size; ++k) {
+            const float v = got_out[static_cast<size_t>(r) * dc.input_size + k];
+            rmin = std::fmin(rmin, v);
+            rmax = std::fmax(rmax, v);
+          }
+          float tmin = 0.0f;
+          float tmax = 0.0f;
+          for (int32_t t = 0; t < padded_tiles; ++t) {
+            const size_t idx = (static_cast<size_t>(r) * padded_tiles + t) * 2;
+            if (t >= tiles) {
+              EXPECT_EQ(FloatBits(got_ranges[idx + 0]), 0u)
+                  << "row=" << r << " pad=" << t;
+              EXPECT_EQ(FloatBits(got_ranges[idx + 1]), 0u)
+                  << "row=" << r << " pad=" << t;
+            }
+            tmin = std::fmin(tmin, got_ranges[idx + 0]);
+            tmax = std::fmax(tmax, got_ranges[idx + 1]);
+          }
+          EXPECT_EQ(FloatBits(tmin), FloatBits(rmin)) << "row=" << r;
+          EXPECT_EQ(FloatBits(tmax), FloatBits(rmax)) << "row=" << r;
+        }
+
+        // Also check nullable tile_ranges works cleanly.
+        if (forced == 0) {
+          ASSERT_EQ(
+              LiteRtNvidiaLaunchRotatedLinearRotation(
+                  &shape, d_x.ptr, static_cast<const float*>(d_rd.ptr),
+                  dc.two_stage != 0 ? static_cast<const float*>(d_rm.ptr)
+                                    : nullptr,
+                  d_out.ptr, /*tile_ranges=*/nullptr, /*tiles=*/0, nullptr),
+              cudaSuccess);
+          ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        }
+      }
+    }
+  }
+}
+
+TEST(RotatedLinearPrologueTest, TiledRotationBf16MatchesPrologueBitForBit) {
+  if (!HaveGpu()) GTEST_SKIP() << "No CUDA device available.";
+  struct DimCase {
+    int32_t rows;
+    int32_t input_size;
+    int32_t d;
+    int32_t two_stage;
+  };
+  const DimCase cases[] = {
+      {1, 64, 16, 0},    {2, 128, 16, 1},  {8, 108, 12, 1},
+      {1, 15, 5, 1},     {2, 2048, 64, 1}, {1, 4096, 64, 0},
+      {1, 8192, 128, 1}, {16, 256, 32, 1},  // rows > 8
+  };
+
+  DeterministicRng rng(998877u);
+  for (const DimCase& dc : cases) {
+    const int32_t m = dc.input_size / dc.d;
+    const size_t total =
+        static_cast<size_t>(dc.rows) * static_cast<size_t>(dc.input_size);
+    std::vector<uint16_t> h_x(total);
+    for (uint16_t& v : h_x) {
+      v = ref::FloatToBf16Bits(rng.NextSigned() * 3.5f);
+    }
+    const std::vector<float> rot_d = MakeNonSymmetricMatrix(dc.d, 7100u + dc.d);
+    const std::vector<float> rot_m = dc.two_stage != 0
+                                         ? MakeNonSymmetricMatrix(m, 7200u + m)
+                                         : std::vector<float>{};
+
+    ScopedDeviceBuffer d_x, d_rd, d_rm, d_pro_out, d_rot_out;
+    ASSERT_TRUE(d_x.Allocate(total * sizeof(uint16_t)));
+    ASSERT_TRUE(d_rd.Allocate(rot_d.size() * sizeof(float)));
+    ASSERT_TRUE(d_pro_out.Allocate(total * sizeof(uint16_t)));
+    ASSERT_TRUE(d_rot_out.Allocate(total * sizeof(uint16_t)));
+    ASSERT_EQ(cudaMemcpy(d_x.ptr, h_x.data(), total * sizeof(uint16_t),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_rd.ptr, rot_d.data(), rot_d.size() * sizeof(float),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    if (!rot_m.empty()) {
+      ASSERT_TRUE(d_rm.Allocate(rot_m.size() * sizeof(float)));
+      ASSERT_EQ(cudaMemcpy(d_rm.ptr, rot_m.data(), rot_m.size() * sizeof(float),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+    }
+
+    const LiteRtNvidiaRotatedLinearPrologueShape pro_shape = {
+        dc.rows,
+        dc.input_size,
+        dc.d,
+        dc.two_stage,
+        kLiteRtNvidiaRotatedLinearQuantNone,
+        kLiteRtNvidiaRotatedLinearEmitDequantized};
+    ASSERT_EQ(
+        LiteRtNvidiaLaunchRotatedLinearPrologue(
+            &pro_shape, d_x.ptr, static_cast<const float*>(d_rd.ptr),
+            dc.two_stage != 0 ? static_cast<const float*>(d_rm.ptr) : nullptr,
+            d_pro_out.ptr, nullptr, nullptr, nullptr),
+        cudaSuccess);
+
+    for (const int32_t forced : {0, 1, 5}) {
+      ScopedForcedRotationTiles guard(forced);
+      const LiteRtNvidiaRotatedLinearRotationShape rot_shape = {
+          dc.rows, dc.input_size, dc.d, dc.two_stage,
+          kLiteRtNvidiaRotatedLinearRotationOutBf16};
+      ASSERT_EQ(cudaMemset(d_rot_out.ptr, 0x5a, total * sizeof(uint16_t)),
+                cudaSuccess);
+      ASSERT_EQ(
+          LiteRtNvidiaLaunchRotatedLinearRotation(
+              &rot_shape, d_x.ptr, static_cast<const float*>(d_rd.ptr),
+              dc.two_stage != 0 ? static_cast<const float*>(d_rm.ptr) : nullptr,
+              d_rot_out.ptr, nullptr, /*tiles=*/0, nullptr),
+          cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+      std::vector<uint16_t> h_pro(total);
+      std::vector<uint16_t> h_rot(total);
+      ASSERT_EQ(cudaMemcpy(h_pro.data(), d_pro_out.ptr,
+                           total * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(h_rot.data(), d_rot_out.ptr,
+                           total * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      ASSERT_EQ(h_rot, h_pro)
+          << "rows=" << dc.rows << " I=" << dc.input_size << " d=" << dc.d
+          << " two_stage=" << dc.two_stage << " forced=" << forced;
+    }
+  }
+}
+
+TEST(RotatedLinearPrologueTest, LaunchAIntoLaunchBEndToEndMatchesReference) {
+  if (!HaveGpu()) GTEST_SKIP() << "No CUDA device available.";
+  // End-to-end kernel pipeline test: Launch A (column-tiled 2-stage
+  // rotation -> FP32 workspace + tile_ranges) feeding Launch B (mixed-bit
+  // INT2 centered + INT4 + INT8 quantizing group GEMV).
+  constexpr int32_t kRows = 2;
+  constexpr int32_t kInput = 2048;
+  constexpr int32_t kD = 64;
+  constexpr int32_t kM = kInput / kD;
+  constexpr int32_t kOut0 = 13;  // INT2 centered
+  constexpr int32_t kOut1 = 19;  // INT4
+  constexpr int32_t kOut2 = 9;   // INT8
+  constexpr int32_t kTotalOut = kOut0 + kOut1 + kOut2;
+
+  DeterministicRng rng(202699u);
+  std::vector<uint16_t> h_x(static_cast<size_t>(kRows) * kInput);
+  for (uint16_t& v : h_x) {
+    v = ref::FloatToBf16Bits(rng.NextSigned() * 2.5f + 0.8f);
+  }
+  const std::vector<float> rot_d = MakeNonSymmetricMatrix(kD, 8101u);
+  const std::vector<float> rot_m = MakeNonSymmetricMatrix(kM, 8102u);
+
+  const int32_t bits[3] = {2, 4, 8};
+  const int32_t outs[3] = {kOut0, kOut1, kOut2};
+  const int32_t centered[3] = {1, 0, 0};
+  std::vector<std::vector<uint8_t>> h_w(3);
+  std::vector<std::vector<float>> h_s(3);
+  ScopedDeviceBuffer d_w[3], d_s[3];
+  uint32_t wstate = 424242u;
+  auto next_byte = [&]() {
+    wstate = wstate * 1664525u + 1013904223u;
+    return static_cast<uint8_t>(wstate >> 24);
+  };
+  for (int i = 0; i < 3; ++i) {
+    h_w[i].resize(static_cast<size_t>(outs[i]) * kInput * bits[i] / 8);
+    for (uint8_t& b : h_w[i]) b = next_byte();
+    h_s[i].resize(outs[i]);
+    for (int o = 0; o < outs[i]; ++o) {
+      h_s[i][o] = 0.0053f + 0.0019f * static_cast<float>(o % 5);
+    }
+    ASSERT_TRUE(d_w[i].Allocate(h_w[i].size()));
+    ASSERT_TRUE(d_s[i].Allocate(h_s[i].size() * sizeof(float)));
+    ASSERT_EQ(cudaMemcpy(d_w[i].ptr, h_w[i].data(), h_w[i].size(),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_s[i].ptr, h_s[i].data(),
+                         h_s[i].size() * sizeof(float), cudaMemcpyHostToDevice),
+              cudaSuccess);
+  }
+
+  const LiteRtNvidiaRotatedLinearRotationShape rot_shape = {
+      kRows, kInput, kD, 1, kLiteRtNvidiaRotatedLinearRotationOutFp32};
+  const int32_t tiles = LiteRtNvidiaRotatedLinearRotationTiles(&rot_shape);
+  ASSERT_GT(tiles, 1);
+  const int32_t padded_tiles =
+      (tiles + kLiteRtNvidiaRotatedLinearTileRangePad - 1) &
+      ~(kLiteRtNvidiaRotatedLinearTileRangePad - 1);
+
+  ScopedDeviceBuffer d_x, d_rd, d_rm, d_ws_rot, d_ws_ranges, d_out;
+  ASSERT_TRUE(d_x.Allocate(h_x.size() * sizeof(uint16_t)));
+  ASSERT_TRUE(d_rd.Allocate(rot_d.size() * sizeof(float)));
+  ASSERT_TRUE(d_rm.Allocate(rot_m.size() * sizeof(float)));
+  ASSERT_TRUE(
+      d_ws_rot.Allocate(static_cast<size_t>(kRows) * kInput * sizeof(float)));
+  ASSERT_TRUE(d_ws_ranges.Allocate(static_cast<size_t>(kRows) * padded_tiles *
+                                   2 * sizeof(float)));
+  ASSERT_TRUE(d_out.Allocate(static_cast<size_t>(kRows) * kTotalOut *
+                             sizeof(uint16_t)));
+  ASSERT_EQ(cudaMemcpy(d_x.ptr, h_x.data(), h_x.size() * sizeof(uint16_t),
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(d_rd.ptr, rot_d.data(), rot_d.size() * sizeof(float),
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(d_rm.ptr, rot_m.data(), rot_m.size() * sizeof(float),
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+
+  // Launch A: column-tiled rotation.
+  ASSERT_EQ(LiteRtNvidiaLaunchRotatedLinearRotation(
+                &rot_shape, d_x.ptr, static_cast<const float*>(d_rd.ptr),
+                static_cast<const float*>(d_rm.ptr), d_ws_rot.ptr,
+                static_cast<float*>(d_ws_ranges.ptr), tiles, nullptr),
+            cudaSuccess);
+
+  // Launch B: 3-member mixed-bit group GEMV writing directly into one
+  // concatenated output buffer.
+  LiteRtNvidiaSubbyteGemvGroupMember members[3] = {};
+  int32_t col_offset = 0;
+  for (int i = 0; i < 3; ++i) {
+    members[i].activation = d_ws_rot.ptr;
+    members[i].tile_ranges = static_cast<const float*>(d_ws_ranges.ptr);
+    members[i].num_tiles = tiles;
+    members[i].act_mode = kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8;
+    members[i].packed_weights = static_cast<const uint8_t*>(d_w[i].ptr);
+    members[i].scales = d_s[i].ptr;
+    members[i].output = d_out.ptr;
+    members[i].bit_width = bits[i];
+    members[i].output_size = outs[i];
+    members[i].output_stride = kTotalOut;
+    members[i].output_offset = col_offset;
+    members[i].centered = centered[i];
+    col_offset += outs[i];
+  }
+  ASSERT_EQ(LiteRtNvidiaLaunchBf16SubbyteGemvGroup(members, 3, kRows, kInput,
+                                                   nullptr),
+            cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+  std::vector<uint16_t> got(static_cast<size_t>(kRows) * kTotalOut);
+  ASSERT_EQ(cudaMemcpy(got.data(), d_out.ptr, got.size() * sizeof(uint16_t),
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+
+  // Check against double-precision reference (RotateRowInKernelOrder ->
+  // QuantizeDynamicInt8 -> exact dot + centered row_sum).
+  const ref::Shape pro_ref_shape = {kRows, kInput,          kD,
+                                    1,     ref::kQuantMain, ref::kEmitInteger};
+  int32_t off = 0;
+  for (int i = 0; i < 3; ++i) {
+    const int per_byte = 8 / bits[i];
+    const int mask = (1 << bits[i]) - 1;
+    const int sign = 1 << (bits[i] - 1);
+    for (int r = 0; r < kRows; ++r) {
+      const std::vector<float> rotated = ref::RotateRowInKernelOrder(
+          h_x.data() + static_cast<size_t>(r) * kInput, rot_d.data(),
+          rot_m.data(), pro_ref_shape);
+      const ref::DynamicInt8 q =
+          ref::QuantizeDynamicInt8(rotated.data(), kInput);
+      double row_sum = 0.0;
+      for (float v : rotated) row_sum += static_cast<double>(v);
+      for (int o = 0; o < outs[i]; ++o) {
+        double sum = 0.0;
+        for (int k = 0; k < kInput; ++k) {
+          const size_t idx = static_cast<size_t>(o) * kInput + k;
+          const int raw =
+              (h_w[i][idx / per_byte] >> ((idx % per_byte) * bits[i])) & mask;
+          const int w = (raw ^ sign) - sign;
+          sum += static_cast<double>(q.integers[k]) * static_cast<double>(w) *
+                 static_cast<double>(h_s[i][o]);
+        }
+        double expected = sum * static_cast<double>(q.scale);
+        if (centered[i] != 0) {
+          expected += 0.5 * static_cast<double>(h_s[i][o]) * row_sum;
+        }
+        const uint16_t got_bits =
+            got[static_cast<size_t>(r) * kTotalOut + off + o];
+        const uint16_t exp_bits =
+            ref::FloatToBf16Bits(static_cast<float>(expected));
+        auto to_ord = [](uint16_t b) -> int32_t {
+          if ((b & 0x7fffu) == 0u) return 0;
+          return (b & 0x8000u) ? -static_cast<int32_t>(b & 0x7fffu)
+                               : static_cast<int32_t>(b & 0x7fffu);
+        };
+        const int32_t ulp = std::abs(to_ord(got_bits) - to_ord(exp_bits));
+        EXPECT_LE(ulp, 1) << "member=" << i << " r=" << r << " o=" << o
+                          << " got=" << ref::Bf16BitsToFloat(got_bits)
+                          << " exp=" << expected;
+      }
+    }
+    off += outs[i];
+  }
 }
 
 }  // namespace

@@ -7,7 +7,7 @@
 #   environment: llama/env.sh; LLAMA_GROUPS="context mtp init" selects the groups
 #   LLAMA_REPETITIONS=N overrides measured latency repetitions; text adds one warm-up
 #
-#   context  llama-bench at 1k/8k/16k/30k (12B also 128k): prefill of the whole prompt, decode
+#   context  llama-bench at 2k/8k/16k/32k (12B also 128k): prefill of the whole prompt, decode
 #            at that depth (latency), and one prefill+decode pass under GPU sampling (memory)
 #   mtp      llama-server completions of the real prompts of those lengths, plain and with the
 #            MTP drafter: decode tok/s and draft acceptance
@@ -27,9 +27,9 @@ if [[ -n ${LLAMA_REPETITIONS:-} ]]; then
 fi
 mkdir -p "$out"
 bench() { "$LLAMA_DIR/bench.sh" --out "$out" "$@" || echo "FAILED: $*"; }
-prompt_of() { case "$1" in short) echo prompt_1024 ;; 8k) echo prompt_8k ;; 16k) echo prompt_16k ;; 30k) echo prompt_30k ;; 128k) echo prompt_128k ;; esac; }
+prompt_of() { case "$1" in short) echo prompt_1k ;; 8k) echo prompt_7k ;; 16k) echo prompt_15k ;; 32k) echo prompt_31k ;; 128k) echo prompt_127k ;; esac; }
 for model in "${models[@]}"; do
-  workloads=(short 8k 16k 30k); [[ $model != 12b ]] || workloads=(short 8k 16k 30k 128k)
+  workloads=(short 8k 16k 32k); [[ $model != 12b ]] || workloads=(short 8k 16k 32k 128k)
   # The model files into the page cache first, as bench/matrix.sh does for the LiteRT files.
   cat "$(lb_model_file "$model")" > /dev/null
   for group in $groups; do
