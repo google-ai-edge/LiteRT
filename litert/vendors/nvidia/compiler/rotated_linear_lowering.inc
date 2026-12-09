@@ -714,6 +714,7 @@ Expected<nvinfer1::ITensor*> AddRotatedLinearWidenedInt2Gemm(
   layer->getOutput(0)->setName(KeepName(UniqueName(output_name)));
   owned_plugins_.push_back(std::move(plugin));
   uses_cuda_subbyte_gemv_ = true;
+  plugin_backed_tensors_.insert(layer->getOutput(0));
   return layer->getOutput(0);
 }
 

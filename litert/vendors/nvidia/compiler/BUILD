@@ -188,6 +188,7 @@ cc_library(
     ],
     tags = ["manual"],
     deps = [
+        ":concat_last_axis_plugin",
         ":rotated_linear_prologue_plugin",
         "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
         "@local_cuda//:cuda_headers",
@@ -200,6 +201,19 @@ cc_library(
     name = "rotated_linear_prologue_plugin",
     srcs = ["rotated_linear_prologue_plugin.cc"],
     hdrs = ["rotated_linear_prologue_plugin.h"],
+    tags = ["manual"],
+    deps = [
+        "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
+cc_library(
+    name = "concat_last_axis_plugin",
+    srcs = ["concat_last_axis_plugin.cc"],
+    hdrs = ["concat_last_axis_plugin.h"],
     tags = ["manual"],
     deps = [
         "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
@@ -915,6 +929,33 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "concat_last_axis_plugin_test",
+    srcs = ["concat_last_axis_plugin_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":concat_last_axis_plugin",
+        ":subbyte_gemv_plugin",
+        "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
+        "@com_google_absl//absl/debugging:leak_check",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
 cc_library(
     name = "weight_store_builder",
     srcs = ["weight_store_builder.cc"],
@@ -1276,6 +1317,7 @@ cc_library(
     ],
     deps = [
         ":cache_update_plugin",
+        ":concat_last_axis_plugin",
         ":decode_attention_plugin",
         ":gated_delta_plugin",
         ":gated_delta_rotated_join",

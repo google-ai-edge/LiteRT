@@ -34,6 +34,7 @@ exports_files(
 cuda_library(
     name = "gemma4_head_kernels_cuda",
     srcs = [
+        "concat_last_axis.cu",
         "decode_attention.cu",
         "gated_delta.cu",
         "gated_delta_block.cu",
@@ -57,6 +58,7 @@ cuda_library(
         "tiled_attention.cu",
     ],
     hdrs = [
+        "concat_last_axis.h",
         "decode_attention.h",
         "gated_delta.h",
         "gated_delta_block.h",
@@ -103,6 +105,7 @@ cc_import(
 cc_library(
     name = "gemma4_head_kernels",
     hdrs = [
+        "concat_last_axis.h",
         "decode_attention.h",
         "gated_delta.h",
         "gated_delta_block.h",
@@ -1090,6 +1093,28 @@ cc_test(
     deps = [
         ":gemma4_head_kernels",
         ":rotated_linear_prologue_reference",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
+cc_test(
+    name = "concat_last_axis_test",
+    srcs = ["concat_last_axis_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":gemma4_head_kernels",
         "@com_google_googletest//:gtest_main",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",

@@ -25,6 +25,7 @@
 
 #include "cuda_runtime_api.h"
 #include "driver_types.h"
+#include "litert/vendors/nvidia/compiler/concat_last_axis_plugin.h"
 #include "litert/vendors/nvidia/compiler/rotated_linear_prologue_plugin.h"
 #include "NvInferRuntime.h"
 #include "litert/vendors/nvidia/trtllm/int2_gemv.h"
@@ -758,6 +759,7 @@ nvinfer1::IPluginV3* CreateSubbyteGemvPlugin(
 
 void EnsureSubbyteGemvPluginRegistered() noexcept {
   EnsureRotatedLinearProloguePluginRegistered();
+  EnsureConcatLastAxisPluginRegistered();
 }
 
 REGISTER_TENSORRT_PLUGIN(SubbyteGemvPluginCreator);
