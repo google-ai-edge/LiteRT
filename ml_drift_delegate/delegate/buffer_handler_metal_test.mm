@@ -1271,4 +1271,134 @@
     }
   }
 }
+
+- (void)testSharedPackedMetalBufferZeroCopyLockUnlock {
+  if (!_device) return;
+
+  constexpr int kNumElements = 1024 * 1024;  // 4 MB
+  LiteRtRankedTensorType tensorType;
+  tensorType.element_type = kLiteRtElementTypeFloat32;
+  tensorType.layout.rank = 4;
+  tensorType.layout.dimensions[0] = 1;
+  tensorType.layout.dimensions[1] = 1;
+  tensorType.layout.dimensions[2] = kNumElements / 4;
+  tensorType.layout.dimensions[3] = 4;
+  tensorType.layout.has_strides = false;
+
+  const size_t bytes = kNumElements * sizeof(float);
+  HwMemoryInfoPtr memoryInfo = nullptr;
+  LiteRtStatus status =
+      LiteRtCreateMetalMemory((__bridge void*)_device, (__bridge void*)_commandQueue, &tensorType,
+                              kLiteRtTensorBufferTypeMetalBufferPacked, bytes, bytes, &memoryInfo);
+  XCTAssertEqual(status, kLiteRtStatusOk);
+  XCTAssertTrue(memoryInfo != nullptr);
+
+  id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)memoryInfo->raw_handle;
+  XCTAssertNotNil(buffer);
+  XCTAssertEqual(buffer.storageMode, MTLStorageModeShared);
+
+  malloc_statistics_t statsBefore = {};
+  malloc_zone_statistics(nullptr, &statsBefore);
+
+  // Write-lock should expose `[buffer contents]` directly without allocating a shadow buffer.
+  void* hostMemory = nullptr;
+  status = LiteRtLockMetalMemory(memoryInfo, kLiteRtTensorBufferLockModeWrite, &hostMemory);
+  XCTAssertEqual(status, kLiteRtStatusOk);
+  XCTAssertEqual(hostMemory, [buffer contents]);
+
+  float* floatMemory = static_cast<float*>(hostMemory);
+  floatMemory[0] = 1.5f;
+  floatMemory[kNumElements / 2] = -2.25f;
+  floatMemory[kNumElements - 1] = 42.0f;
+
+  status = LiteRtUnlockMetalMemory(memoryInfo);
+  XCTAssertEqual(status, kLiteRtStatusOk);
+
+  // Read-lock should expose the same direct pointer and written values.
+  hostMemory = nullptr;
+  status = LiteRtLockMetalMemory(memoryInfo, kLiteRtTensorBufferLockModeRead, &hostMemory);
+  XCTAssertEqual(status, kLiteRtStatusOk);
+  XCTAssertEqual(hostMemory, [buffer contents]);
+  const float* readMemory = static_cast<const float*>(hostMemory);
+  XCTAssertEqual(readMemory[0], 1.5f);
+  XCTAssertEqual(readMemory[kNumElements / 2], -2.25f);
+  XCTAssertEqual(readMemory[kNumElements - 1], 42.0f);
+  status = LiteRtUnlockMetalMemory(memoryInfo);
+  XCTAssertEqual(status, kLiteRtStatusOk);
+
+  // Repeated lock/unlock cycles on the shared packed buffer should not grow malloc usage.
+  for (int i = 0; i < 10; ++i) {
+    void* ptr = nullptr;
+    XCTAssertEqual(LiteRtLockMetalMemory(memoryInfo, kLiteRtTensorBufferLockModeRead, &ptr),
+                   kLiteRtStatusOk);
+    XCTAssertEqual(ptr, [buffer contents]);
+    XCTAssertEqual(LiteRtUnlockMetalMemory(memoryInfo), kLiteRtStatusOk);
+  }
+
+  malloc_statistics_t statsAfterLoop = {};
+  malloc_zone_statistics(nullptr, &statsAfterLoop);
+  XCTAssertLessThanOrEqual(statsAfterLoop.size_in_use, statsBefore.size_in_use + bytes / 4);
+
+  XCTAssertEqual(LiteRtDestroyMetalMemory(memoryInfo), kLiteRtStatusOk);
+}
+
+- (void)testUndersizedImportedSharedMetalBufferFailsSafely {
+  if (!_device) return;
+
+  // Tensor requires 16 bytes (4 floats), while the imported MTLBuffer is only 8 bytes.
+  LiteRtRankedTensorType tensorType;
+  tensorType.element_type = kLiteRtElementTypeFloat32;
+  tensorType.layout.rank = 4;
+  tensorType.layout.dimensions[0] = 1;
+  tensorType.layout.dimensions[1] = 1;
+  tensorType.layout.dimensions[2] = 1;
+  tensorType.layout.dimensions[3] = 4;
+  tensorType.layout.has_strides = false;
+  const size_t fullBytes = 4 * sizeof(float);
+
+  id<MTLBuffer> tinyBuffer = [_device newBufferWithLength:8 options:MTLResourceStorageModeShared];
+  XCTAssertNotNil(tinyBuffer);
+
+  // Unpacked shared Metal buffer: read-lock must fail without leaving stale shadow state
+  // that would allow a subsequent write-lock to bypass validation.
+  {
+    HwMemoryInfoPtr memoryInfo = nullptr;
+    XCTAssertEqual(
+        LiteRtImportMetalMemory((__bridge void*)_device, (__bridge void*)_commandQueue, &tensorType,
+                                kLiteRtTensorBufferTypeMetalBuffer, (__bridge void*)tinyBuffer,
+                                fullBytes, fullBytes, &memoryInfo),
+        kLiteRtStatusOk);
+    void* hostMemory = nullptr;
+    XCTAssertNotEqual(
+        LiteRtLockMetalMemory(memoryInfo, kLiteRtTensorBufferLockModeRead, &hostMemory),
+        kLiteRtStatusOk);
+    XCTAssertTrue(hostMemory == nullptr);
+    XCTAssertNotEqual(
+        LiteRtLockMetalMemory(memoryInfo, kLiteRtTensorBufferLockModeWrite, &hostMemory),
+        kLiteRtStatusOk);
+    XCTAssertTrue(hostMemory == nullptr);
+    XCTAssertEqual(LiteRtDestroyMetalMemory(memoryInfo), kLiteRtStatusOk);
+  }
+
+  // Packed shared Metal buffer: lock must reject the undersized buffer instead of exposing an
+  // out-of-bounds `[buffer contents]` pointer or retaining stale shadow memory across retries.
+  {
+    HwMemoryInfoPtr memoryInfo = nullptr;
+    XCTAssertEqual(
+        LiteRtImportMetalMemory((__bridge void*)_device, (__bridge void*)_commandQueue, &tensorType,
+                                kLiteRtTensorBufferTypeMetalBufferPacked,
+                                (__bridge void*)tinyBuffer, fullBytes, fullBytes, &memoryInfo),
+        kLiteRtStatusOk);
+    void* hostMemory = nullptr;
+    XCTAssertNotEqual(
+        LiteRtLockMetalMemory(memoryInfo, kLiteRtTensorBufferLockModeWrite, &hostMemory),
+        kLiteRtStatusOk);
+    XCTAssertTrue(hostMemory == nullptr);
+    XCTAssertNotEqual(
+        LiteRtLockMetalMemory(memoryInfo, kLiteRtTensorBufferLockModeWrite, &hostMemory),
+        kLiteRtStatusOk);
+    XCTAssertTrue(hostMemory == nullptr);
+    XCTAssertEqual(LiteRtDestroyMetalMemory(memoryInfo), kLiteRtStatusOk);
+  }
+}
 @end
