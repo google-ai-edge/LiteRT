@@ -2185,18 +2185,18 @@ TEST(ModelLoadTest, ExternalBufferKeepsReferenceAndSerializesIt) {
   EXPECT_EQ(reloaded_context.get().external->id, kExternalBufferId);
 }
 
-TEST(ModelLoadTest, AcceptsOperatorCodesUpToMaxValue) {
-  static_assert(kLiteRtOpCodeMaxValue <= tflite::BuiltinOperator_MAX);
+TEST(ModelLoadTest, AcceptsOperatorCodesUpToMaxLiteRtOpCode) {
+  static_assert(kMaxLiteRtOpCode <= tflite::BuiltinOperator_MAX);
   auto flatbuffer =
       FlatbufferWrapper::CreateFromTflFile(GetTestFilePath(kAddSimple));
   auto tfl_model = flatbuffer->get()->Unpack();
   tfl_model->operator_codes[0]->deprecated_builtin_code =
       tflite::BuiltinOperator_PLACEHOLDER_FOR_GREATER_OP_CODES;
   tfl_model->operator_codes[0]->builtin_code =
-      static_cast<tflite::BuiltinOperator>(kLiteRtOpCodeMaxValue);
+      static_cast<tflite::BuiltinOperator>(kMaxLiteRtOpCode);
   auto serialized = SerializeFlatbuffer(*tfl_model);
   LITERT_ASSERT_OK_AND_ASSIGN(auto loaded, LoadModelFromBuffer(serialized));
-  EXPECT_EQ(loaded->Subgraph(0).Op(0).OpCode(), kLiteRtOpCodeMaxValue);
+  EXPECT_EQ(loaded->Subgraph(0).Op(0).OpCode(), kMaxLiteRtOpCode);
 }
 
 struct InvalidOperatorCodeCase {
@@ -2231,10 +2231,10 @@ INSTANTIATE_TEST_SUITE_P(
         InvalidOperatorCodeCase{"NegativeMismatchedDeprecatedCode", -1,
                                 tflite::BuiltinOperator_ADD},
         InvalidOperatorCodeCase{
-            "AboveLiteRtOpCodeMaxValue",
+            "AboveMaxLiteRtOpCode",
             static_cast<int8_t>(
                 tflite::BuiltinOperator_PLACEHOLDER_FOR_GREATER_OP_CODES),
-            static_cast<tflite::BuiltinOperator>(kLiteRtOpCodeMaxValue + 1)}),
+            static_cast<tflite::BuiltinOperator>(kMaxLiteRtOpCode + 1)}),
     [](const ::testing::TestParamInfo<InvalidOperatorCodeCase>& info) {
       return info.param.test_name;
     });

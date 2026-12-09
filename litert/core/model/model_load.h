@@ -19,12 +19,19 @@
 #include <memory>
 
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "litert/c/litert_op_code.h"
 #include "litert/cc/litert_buffer_ref.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/core/model/model.h"
 #include "tflite/converter/allocation.h"
 
 namespace litert::internal {
+
+// The largest `LiteRtOpCode` value. The loader and the verifier reject larger
+// operator codes.
+// LINT.IfChange(max_op_code)
+inline constexpr LiteRtOpCode kMaxLiteRtOpCode = kLiteRtOpCodeShloCase;
+// LINT.ThenChange(../../c/litert_op_code.h:op_codes)
 
 // Loads a model from a file. If allow_modifications is true, then the model
 // can be modified in place, for example, model would be mmap'ed with writable

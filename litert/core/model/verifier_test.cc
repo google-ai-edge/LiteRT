@@ -26,6 +26,7 @@
 #include "flatbuffers/buffer.h"  // from @flatbuffers
 #include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
 #include "litert/c/litert_op_code.h"
+#include "litert/core/model/model_load.h"
 #include "tflite/schema/schema_generated.h"
 #include "tflite/stderr_reporter.h"
 #include "tflite/version.h"
@@ -36,6 +37,7 @@ namespace {
 using ::absl_testing::IsOk;
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
+using ::litert::internal::kMaxLiteRtOpCode;
 using ::testing::HasSubstr;
 
 template <typename T>
@@ -1242,17 +1244,17 @@ INSTANTIATE_TEST_SUITE_P(
             absl::StatusCode::kOk,
         },
         OperatorCodeVerifierCase{
-            "ValidLiteRtOpCodeMaxValue",
+            "ValidMaxLiteRtOpCode",
             static_cast<int8_t>(
                 tflite::BuiltinOperator_PLACEHOLDER_FOR_GREATER_OP_CODES),
-            static_cast<tflite::BuiltinOperator>(kLiteRtOpCodeMaxValue),
+            static_cast<tflite::BuiltinOperator>(kMaxLiteRtOpCode),
             absl::StatusCode::kOk,
         },
         OperatorCodeVerifierCase{
-            "AboveLiteRtOpCodeMaxValue",
+            "AboveMaxLiteRtOpCode",
             static_cast<int8_t>(
                 tflite::BuiltinOperator_PLACEHOLDER_FOR_GREATER_OP_CODES),
-            static_cast<tflite::BuiltinOperator>(kLiteRtOpCodeMaxValue + 1),
+            static_cast<tflite::BuiltinOperator>(kMaxLiteRtOpCode + 1),
             absl::StatusCode::kInvalidArgument,
         }),
     [](const ::testing::TestParamInfo<OperatorCodeVerifierCase>& info) {
