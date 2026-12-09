@@ -22,16 +22,12 @@
 #include <functional>
 #include <limits>
 #include <memory>
-#if __has_include(<span>)
-#include <span>
-#endif
 #include <string>
 #include <utility>
 
-#include "absl/base/const_init.h"  // from @com_google_absl
+#include "absl/base/call_once.h"  // from @com_google_absl
 #include "absl/base/thread_annotations.h"  // from @com_google_absl
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
-#include "absl/log/absl_check.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
@@ -52,7 +48,6 @@
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_environment_options.h"
 #include "litert/cc/litert_any.h"
-#include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
 #include "ml_drift_delegate/delegate/cache/simple_cache.h"
 #include "ml_drift_delegate/delegate/cache/webgpu_pipeline_cache.h"
@@ -67,13 +62,22 @@
 #include "ml_drift_delegate/delegate/serialization_weight_cache/file_util.h"
 #include "ml_drift_delegate/delegate/task_executor.h"
 #include "ml_drift_delegate/tflite/model_builder.h"
-#if defined(ML_DRIFT_USE_DAWN_PROC)
-#include "dawn/dawn_proc.h"  // from @dawn
-#endif  // defined(ML_DRIFT_USE_DAWN_PROC)
 #include "tflite/builtin_ops.h"
 #include "tflite/c/c_api_types.h"
 #include "tflite/core/c/common.h"
 #include "farmhash.h"
+
+#if __has_include(<span>)
+#include <span>
+#endif
+#if defined(ML_DRIFT_USE_DAWN_PROC)
+#include "dawn/dawn_proc.h"  // from @dawn
+#endif  // defined(ML_DRIFT_USE_DAWN_PROC)
+#ifdef __EMSCRIPTEN__
+#include <webgpu/webgpu.h>
+#else
+#include "webgpu/webgpu.h"  // from @dawn
+#endif  // __EMSCRIPTEN__
 
 using ::litert::ml_drift::DelegateKernelLiteRt;
 using ::litert::ml_drift::GpuBackendWebGpuLitert;
@@ -105,6 +109,25 @@ struct DelegateEnvironment {
   std::unique_ptr<litert::ml_drift::WebGpuPipelineCache> pipeline_cache
       ABSL_GUARDED_BY(pipeline_cache_mutex);
   int pipeline_cache_ref_count ABSL_GUARDED_BY(pipeline_cache_mutex) = 0;
+
+#if !defined(__EMSCRIPTEN__)
+  absl::once_flag compile_executor_once;
+
+  // Initializes the shared `WGPU_Compile` executor at most once per
+  // `DelegateEnvironment` so creating additional delegates on the same
+  // `LiteRtEnvironment` reuses the existing compile thread pool instead of
+  // destroying it and abandoning queued shader compilations.
+  void EnsureCompileExecutor(int num_threads) {
+    if (num_threads <= 0) {
+      return;
+    }
+    absl::call_once(compile_executor_once, [this, num_threads]() {
+      webgpu_env->GetComputePipelineCache()->set_executor(
+          std::make_unique<litert::ml_drift::TaskExecutor>("WGPU_Compile",
+                                                           num_threads));
+    });
+  }
+#endif  // !defined(__EMSCRIPTEN__)
 
   bool HasPipelineCache() {
     absl::MutexLock lock(pipeline_cache_mutex);
@@ -762,12 +785,8 @@ TfLiteDelegatePtr CreateMlDriftWebGpuDelegate(MlDriftDelegateOptionsPtr options,
 
   ABSL_LOG(INFO) << "# of threads to compile kernels = "
                  << delegate_data->options->num_threads_to_compile;
-  if (delegate_data->options->num_threads_to_compile > 0) {
-    (*delegate_env)
-        ->webgpu_env->GetComputePipelineCache()
-        ->set_executor(std::make_unique<TaskExecutor>(
-            "WGPU_Compile", delegate_data->options->num_threads_to_compile));
-  }
+  (*delegate_env)
+      ->EnsureCompileExecutor(delegate_data->options->num_threads_to_compile);
 #endif  // !defined(__EMSCRIPTEN__)
 
   switch (delegate_data->options->precision) {
