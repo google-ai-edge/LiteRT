@@ -690,7 +690,7 @@ litert_define_ats(
 #
 # GOOGLE_TENSOR_RUN_DONT_REGISTER = [
 #     "BinaryNoBroadcast.*tfl[.]div.*i32",  # Google Tensor NPU rounds integer div towards -inf (floor_div) instead of truncating towards zero
-#     "tfl[.]floor_div",  # Google Tensor NPU executes f32 floor_div in BF16 precision
+#     "tfl[.]floor_div.*f32",  # Google Tensor NPU executes f32 floor_div in BF16 precision
 #     "tfl[.]pow",  # Google Tensor NPU executes f32 pow in BF16 precision
 #     "Comparison",  # Google Tensor NPU executes f32 comparisons in BF16 precision, rounding close inputs under kExact
 #     "tfl[.]arg_(min|max).*f32",  # Google Tensor NPU executes f32 ArgMin/ArgMax in BF16 precision, causing tie-break mismatches under kExact
@@ -1379,6 +1379,13 @@ SAMSUNG_DONT_REGISTER = [
     "tfl.round",
     "tfl.sign",
     "tfl[.]arg_min",  # Samsung compiler does not support ArgMin
+    "tfl[.]add_n",  # Samsung compiler does not support AddN
+    "tfl[.]floor_mod",  # Samsung compiler does not support FloorMod
+    "tfl[.]logical_not",  # Samsung compiler does not support LogicalNot
+    "tfl[.]logical_or",  # Samsung compiler does not support LogicalOr
+    "tfl[.]bitwise_xor",  # Samsung compiler does not support BitwiseXor
+    "tfl[.]right_shift",  # Samsung compiler does not support RightShift
+    "tfl[.]floor_div[{][}][(][34]d_i32<",  # Exynos AI LiteCore lacks Permute legalization for 3D/4D INT32 FloorDiv
 ]
 
 SAMSUNG_SOC_MODELS = {
