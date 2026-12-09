@@ -3652,6 +3652,130 @@ TEST_P(LSTMOpTest, TestWithAuxInputNoAuxWeightsMismatchedBatchSize) {
       "Cannot allocate tensors");
 }
 
+class InputGateBiasBidirectionalLSTMOpModel : public SingleOpModel {
+ public:
+  InputGateBiasBidirectionalLSTMOpModel(
+      int n_batch, int n_input, int n_cell, int n_output,
+      const std::vector<std::vector<int>>& input_shapes,
+      bool omit_fw_input_gate_bias, bool omit_bw_input_gate_bias) {
+    AddInput(TensorType_FLOAT32);  // input
+    auto add_cell_inputs = [&](bool omit_input_gate_bias) {
+      for (int i = 0; i < 8; ++i) {
+        AddInput(TensorType_FLOAT32);  // input/recurrent gate weights
+      }
+      for (int i = 0; i < 3; ++i) {
+        AddNullInput();  // peephole weights
+      }
+      if (omit_input_gate_bias) {
+        AddNullInput();
+      } else {
+        AddInput(TensorType_FLOAT32);
+      }
+      for (int i = 0; i < 3; ++i) {
+        AddInput(TensorType_FLOAT32);  // forget/cell/output gate biases
+      }
+      AddNullInput();  // projection weights
+      AddNullInput();  // projection bias
+    };
+    add_cell_inputs(omit_fw_input_gate_bias);
+    add_cell_inputs(omit_bw_input_gate_bias);
+    AddVariableInput(TensorData{TensorType_FLOAT32, {n_output * n_batch}});
+    AddVariableInput(TensorData{TensorType_FLOAT32, {n_cell * n_batch}});
+    AddVariableInput(TensorData{TensorType_FLOAT32, {n_output * n_batch}});
+    AddVariableInput(TensorData{TensorType_FLOAT32, {n_cell * n_batch}});
+    AddOutput(TensorType_FLOAT32);
+    AddOutput(TensorType_FLOAT32);
+    for (int i = 0; i < 9; ++i) {
+      AddNullInput();  // auxiliary input and weights
+    }
+    SetBuiltinOp(BuiltinOperator_BIDIRECTIONAL_SEQUENCE_LSTM,
+                 BuiltinOptions_BidirectionalSequenceLSTMOptions,
+                 CreateBidirectionalSequenceLSTMOptions(
+                     builder_, ActivationFunctionType_TANH, /*cell_clip=*/0.0f,
+                     /*proj_clip=*/0.0f, /*merge_outputs=*/false,
+                     /*time_major=*/true, /*asymmetric_quantize_inputs=*/false)
+                     .Union());
+    BuildInterpreter(input_shapes, /*num_threads=*/-1,
+                     /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/true, /*allocate_and_delegate=*/false);
+  }
+};
+
+// Prepare must reject a missing forward or backward input-gate bias when CIFG
+// is disabled.
+TEST(LSTMOpTest, MissingInputGateBiasWithoutCifgFailsPrepare) {
+  const int n_batch = 1;
+  const int n_input = 2;
+  const int n_cell = 4;
+  const int n_output = 4;
+  const int sequence_length = 3;
+  const std::vector<std::vector<int>> valid_input_shapes = {
+      {sequence_length, n_batch, n_input},  // input tensor
+
+      // Forward cell
+      {n_cell, n_input},   // input_to_input_weight tensor
+      {n_cell, n_input},   // input_to_forget_weight tensor
+      {n_cell, n_input},   // input_to_cell_weight tensor
+      {n_cell, n_input},   // input_to_output_weight tensor
+      {n_cell, n_output},  // recurrent_to_input_weight tensor
+      {n_cell, n_output},  // recurrent_to_forget_weight tensor
+      {n_cell, n_output},  // recurrent_to_cell_weight tensor
+      {n_cell, n_output},  // recurrent_to_output_weight tensor
+      {0},                 // cell_to_input_weight tensor
+      {0},                 // cell_to_forget_weight tensor
+      {0},                 // cell_to_output_weight tensor
+      {n_cell},            // input_gate_bias tensor
+      {n_cell},            // forget_gate_bias tensor
+      {n_cell},            // cell_gate_bias tensor
+      {n_cell},            // output_gate_bias tensor
+      {0, 0},              // projection_weight tensor
+      {0},                 // projection_bias tensor
+
+      // Backward cell
+      {n_cell, n_input},   // input_to_input_weight tensor
+      {n_cell, n_input},   // input_to_forget_weight tensor
+      {n_cell, n_input},   // input_to_cell_weight tensor
+      {n_cell, n_input},   // input_to_output_weight tensor
+      {n_cell, n_output},  // recurrent_to_input_weight tensor
+      {n_cell, n_output},  // recurrent_to_forget_weight tensor
+      {n_cell, n_output},  // recurrent_to_cell_weight tensor
+      {n_cell, n_output},  // recurrent_to_output_weight tensor
+      {0},                 // cell_to_input_weight tensor
+      {0},                 // cell_to_forget_weight tensor
+      {0},                 // cell_to_output_weight tensor
+      {n_cell},            // input_gate_bias tensor
+      {n_cell},            // forget_gate_bias tensor
+      {n_cell},            // cell_gate_bias tensor
+      {n_cell},            // output_gate_bias tensor
+      {0, 0},              // projection_weight tensor
+      {0},                 // projection_bias tensor
+
+      {n_batch, n_output},  // fw activation_state tensor
+      {n_batch, n_cell},    // fw cell_state tensor
+      {n_batch, n_output},  // bw activation_state tensor
+      {n_batch, n_cell},    // bw cell_state tensor
+  };
+
+  InputGateBiasBidirectionalLSTMOpModel valid_model(
+      n_batch, n_input, n_cell, n_output, valid_input_shapes,
+      /*omit_fw_input_gate_bias=*/false, /*omit_bw_input_gate_bias=*/false);
+  ASSERT_EQ(valid_model.AllocateTensors(), kTfLiteOk);
+
+  std::vector<std::vector<int>> fw_missing_shapes = valid_input_shapes;
+  fw_missing_shapes[12] = {0};
+  InputGateBiasBidirectionalLSTMOpModel missing_fw_bias(
+      n_batch, n_input, n_cell, n_output, fw_missing_shapes,
+      /*omit_fw_input_gate_bias=*/true, /*omit_bw_input_gate_bias=*/false);
+  EXPECT_EQ(missing_fw_bias.AllocateTensors(), kTfLiteError);
+
+  std::vector<std::vector<int>> bw_missing_shapes = valid_input_shapes;
+  bw_missing_shapes[29] = {0};
+  InputGateBiasBidirectionalLSTMOpModel missing_bw_bias(
+      n_batch, n_input, n_cell, n_output, bw_missing_shapes,
+      /*omit_fw_input_gate_bias=*/false, /*omit_bw_input_gate_bias=*/true);
+  EXPECT_EQ(missing_bw_bias.AllocateTensors(), kTfLiteError);
+}
+
 // Prepare must reject rank-0 input-to-output weights in either direction
 // before it reads their first dimension.
 TEST(LSTMOpTest, RankZeroInputToOutputWeightsFailsPrepare) {
