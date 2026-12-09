@@ -1460,8 +1460,8 @@ cc_test(
     name = "verifier_test",
     srcs = ["verifier_test.cc"],
     deps = [
+        ":model",
         ":verifier",
-        "//litert/c:litert_op_code",
         "//tflite:stderr_reporter",
         "//tflite:version",
         "//tflite/schema:schema_fbs",
