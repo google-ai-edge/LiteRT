@@ -1117,13 +1117,7 @@ litert_device_test(
 cc_binary(
     name = "extract_bytecode",
     srcs = ["extract_bytecode.cc"],
-    visibility = [
-        "//litert:litert_internal_users",
-        # copybara:uncomment_begin(google-only)
-        # # Bundled in the LiteRT converter MPM (//third_party/qairt/google:litert_converter_mpm).
-        # "@qairt//:__pkg__",
-        # copybara:uncomment_end
-    ],
+    visibility = ["//litert:litert_public"],
     deps = [
         ":tool_display",
         "//litert/c:litert_common",
