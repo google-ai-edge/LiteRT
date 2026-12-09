@@ -426,6 +426,19 @@ struct GeluAttributes {
   bool approximate = false;
 };
 
+struct BatchedMatMulAttributes {
+  bool adj_x = false;
+  bool adj_y = false;
+};
+
+// @return true when the dedicated GPU batched-matmul kernel supports the
+// given operand shapes. The kernel treats the two innermost dimensions of
+// each operand as the (possibly transposed) matrix and requires the batch
+// coordinates to match exactly (no broadcasting) and the reduction extent
+// to be a multiple of 4 (the kernel reduces over vec4 blocks).
+bool IsBatchedMatMulSupported(const BHWC& first_shape, const BHWC& second_shape,
+                              bool adj_x, bool adj_y);
+
 struct ReduceAttributes {
   std::set<Axis> dims;
 };

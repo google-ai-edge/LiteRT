@@ -645,6 +645,43 @@ cc_library(
 )
 
 cc_library(
+    name = "batched_matmul",
+    srcs = ["batched_matmul.cc"],
+    hdrs = ["batched_matmul.h"],
+    deps = [
+        "//tflite/delegates/gpu/common:gpu_info",
+        "//tflite/delegates/gpu/common:kernel_info",
+        "//tflite/delegates/gpu/common:operations",
+        "//tflite/delegates/gpu/common:precision",
+        "//tflite/delegates/gpu/common:shape",
+        "//tflite/delegates/gpu/common:status",
+        "//tflite/delegates/gpu/common:task:gpu_operation",
+        "//tflite/delegates/gpu/common:task:tensor_desc",
+        "//tflite/delegates/gpu/common:types",
+        "//tflite/delegates/gpu/common:util",
+    ],
+)
+
+cc_library(
+    name = "batched_matmul_test_util",
+    testonly = 1,
+    srcs = ["batched_matmul_test_util.cc"],
+    hdrs = ["batched_matmul_test_util.h"],
+    deps = [
+        ":batched_matmul",
+        "//tflite/delegates/gpu/common:data_type",
+        "//tflite/delegates/gpu/common:operations",
+        "//tflite/delegates/gpu/common:precision",
+        "//tflite/delegates/gpu/common:shape",
+        "//tflite/delegates/gpu/common:status",
+        "//tflite/delegates/gpu/common:tensor",
+        "//tflite/delegates/gpu/common:types",
+        "//tflite/delegates/gpu/common/task:gpu_operation",
+        "//tflite/delegates/gpu/common/task:testing_util",
+    ],
+)
+
+cc_library(
     name = "lstm",
     srcs = ["lstm.cc"],
     hdrs = ["lstm.h"],
