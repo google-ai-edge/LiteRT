@@ -285,6 +285,136 @@ inline Output RunPrologue(const Shape& shape, const uint16_t* x_bf16,
   return out;
 }
 
+inline constexpr int32_t kRotationOutFp32 = 0;
+inline constexpr int32_t kRotationOutBf16 = 1;
+inline constexpr int32_t kRotationTileRangePad = 16;
+
+struct RotationShape {
+  int32_t rows = 0;
+  int32_t input_size = 0;
+  int32_t d = 0;
+  int32_t two_stage = 0;
+  int32_t out_format = kRotationOutFp32;
+};
+
+struct RotationOutput {
+  std::vector<float> output_fp32;     // [rows, input_size] when Fp32
+  std::vector<uint16_t> output_bf16;  // [rows, input_size] when Bf16
+  // [rows, padded_tiles, 2] when Fp32, padded with (0, 0) to multiple of 16.
+  std::vector<float> tile_ranges;
+  int32_t tiles = 0;
+  int32_t padded_tiles = 0;
+};
+
+inline bool RotationSupports(const RotationShape& shape) {
+  if (shape.rows < 1 || shape.input_size < 1 ||
+      shape.input_size > kMaxInputSize || shape.d < 1 || shape.d > kMaxFactor ||
+      shape.input_size % shape.d != 0 ||
+      (shape.two_stage != 0 && shape.two_stage != 1) ||
+      (shape.out_format != kRotationOutFp32 &&
+       shape.out_format != kRotationOutBf16)) {
+    return false;
+  }
+  const int32_t m = shape.input_size / shape.d;
+  if (shape.two_stage != 0 && m > kMaxFactor) {
+    return false;
+  }
+  return true;
+}
+
+inline int32_t RotationTiles(const RotationShape& shape,
+                             int32_t forced_tiles = 0) {
+  if (!RotationSupports(shape)) {
+    return 0;
+  }
+  if (forced_tiles > 0) {
+    const int32_t max_tiles = (shape.d & 3) == 0 ? (shape.d / 4) : shape.d;
+    return forced_tiles < max_tiles ? forced_tiles : max_tiles;
+  }
+  if (shape.rows > 8) {
+    return 1;
+  }
+  const int32_t m = shape.input_size / shape.d;
+  const int32_t max_auto_tiles = shape.d >= 4 ? (shape.d / 4) : 1;
+  const int64_t work = static_cast<int64_t>(shape.input_size) * (shape.d + m);
+  const int64_t raw = (work + 19999) / 20000;
+  if (raw <= 1) return 1;
+  if (raw >= max_auto_tiles) return max_auto_tiles;
+  return static_cast<int32_t>(raw);
+}
+
+// Host reference matching LiteRtNvidiaLaunchRotatedLinearRotation bit-for-bit
+// on both FP32/BF16 rotated outputs and per-tile (min, max) ranges.
+inline RotationOutput RunRotation(const RotationShape& shape,
+                                  const uint16_t* x_bf16, const float* rot_d,
+                                  const float* rot_m,
+                                  int32_t forced_tiles = 0) {
+  RotationOutput out;
+  const int32_t tiles = RotationTiles(shape, forced_tiles);
+  const int32_t padded_tiles =
+      (tiles + kRotationTileRangePad - 1) & ~(kRotationTileRangePad - 1);
+  out.tiles = tiles;
+  out.padded_tiles = padded_tiles;
+  const size_t total =
+      static_cast<size_t>(shape.rows) * static_cast<size_t>(shape.input_size);
+  const int32_t d = shape.d;
+  const int32_t m = shape.input_size / d;
+  if (shape.out_format == kRotationOutFp32) {
+    out.output_fp32.resize(total);
+    out.tile_ranges.resize(
+        static_cast<size_t>(shape.rows) * static_cast<size_t>(padded_tiles) * 2,
+        0.0f);
+  } else {
+    out.output_bf16.resize(total);
+  }
+  const Shape pro_shape = {shape.rows,      shape.input_size, shape.d,
+                           shape.two_stage, kQuantNone,       kEmitDequantized};
+  for (int32_t r = 0; r < shape.rows; ++r) {
+    const size_t row_offset =
+        static_cast<size_t>(r) * static_cast<size_t>(shape.input_size);
+    const std::vector<float> rotated =
+        RotateRowInKernelOrder(x_bf16 + row_offset, rot_d, rot_m, pro_shape);
+    if (shape.out_format == kRotationOutBf16) {
+      for (int32_t k = 0; k < shape.input_size; ++k) {
+        out.output_bf16[row_offset + k] =
+            FloatToBf16Bits(rotated[static_cast<size_t>(k)]);
+      }
+    } else {
+      for (int32_t k = 0; k < shape.input_size; ++k) {
+        out.output_fp32[row_offset + k] = rotated[static_cast<size_t>(k)];
+      }
+      for (int32_t t = 0; t < tiles; ++t) {
+        int32_t col_begin = 0;
+        int32_t col_end = 0;
+        if ((d & 3) == 0) {
+          const int32_t d4 = d >> 2;
+          col_begin = ((t * d4) / tiles) << 2;
+          col_end = (((t + 1) * d4) / tiles) << 2;
+        } else {
+          col_begin = (t * d) / tiles;
+          col_end = ((t + 1) * d) / tiles;
+        }
+        float tmin = 0.0f;
+        float tmax = 0.0f;
+        for (int32_t p = 0; p < m; ++p) {
+          for (int32_t c = col_begin; c < col_end; ++c) {
+            const float v = rotated[static_cast<size_t>(p) * d + c];
+            tmin = std::fmin(tmin, v);
+            tmax = std::fmax(tmax, v);
+          }
+        }
+        const size_t idx =
+            (static_cast<size_t>(r) * static_cast<size_t>(padded_tiles) +
+             static_cast<size_t>(t)) *
+            2;
+        out.tile_ranges[idx + 0] = tmin;
+        out.tile_ranges[idx + 1] = tmax;
+      }
+    }
+  }
+  return out;
+}
+
 }  // namespace litert::nvidia::rotated_linear_prologue_reference
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_ROTATED_LINEAR_PROLOGUE_REFERENCE_H_
