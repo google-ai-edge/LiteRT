@@ -14,6 +14,9 @@
 
 #include "ml_drift_delegate/tflite/support/support_pad.h"
 
+#include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <string>
 
 #include "absl/base/nullability.h"  // from @com_google_absl
@@ -27,12 +30,77 @@
 #include "tflite/c/builtin_op_data.h"
 #include "tflite/c/common.h"
 #include "tflite/kernels/kernel_util.h"
+#include "tflite/util.h"
 
 namespace litert::ml_drift::ir {
+namespace {
 
 constexpr int kMaxDims = 4;
 
-using ::tflite::NumElements;
+bool IsScalarDims(const TfLiteIntArray* dims) {
+  if (dims == nullptr) {
+    return false;
+  }
+  for (int i = 0; i < dims->size; ++i) {
+    if (dims->data[i] != 1) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool HasValidAffineQuantization(const TfLiteTensor& tensor,
+                                bool allow_per_channel) {
+  if (tensor.quantization.type != kTfLiteAffineQuantization) {
+    return false;
+  }
+  const auto* quant_params =
+      static_cast<const TfLiteAffineQuantization*>(tensor.quantization.params);
+  if (quant_params == nullptr || quant_params->scale == nullptr ||
+      quant_params->scale->size <= 0 || quant_params->zero_point == nullptr ||
+      quant_params->zero_point->size <= 0) {
+    return false;
+  }
+  if (quant_params->scale->size == 1) {
+    return quant_params->zero_point->size == 1;
+  }
+  if (!allow_per_channel || tensor.dims == nullptr ||
+      quant_params->quantized_dimension < 0 ||
+      quant_params->quantized_dimension >= tensor.dims->size) {
+    return false;
+  }
+  return quant_params->scale->size ==
+             tensor.dims->data[quant_params->quantized_dimension] &&
+         (quant_params->zero_point->size == 1 ||
+          quant_params->zero_point->size == quant_params->scale->size);
+}
+
+bool HasExpectedConstBytes(const TfLiteTensor& tensor) {
+  if (tensor.data.raw_const == nullptr || tensor.dims == nullptr) {
+    return false;
+  }
+  size_t elem_size = 0;
+  if (::tflite::GetSizeOfType(/*context=*/nullptr, tensor.type, &elem_size) !=
+          kTfLiteOk ||
+      elem_size == 0) {
+    return false;
+  }
+  size_t expected_bytes = elem_size;
+  for (int i = 0; i < tensor.dims->size; ++i) {
+    const int dim = tensor.dims->data[i];
+    if (dim <= 0) {
+      return false;
+    }
+    if (expected_bytes >
+        std::numeric_limits<size_t>::max() / static_cast<size_t>(dim)) {
+      return false;
+    }
+    expected_bytes *= static_cast<size_t>(dim);
+  }
+  return tensor.bytes == expected_bytes;
+}
+
+}  // namespace
 
 bool IsPadSupported(const TfLiteContext* absl_nonnull context,
                     const TfLiteNode* absl_nonnull node,
@@ -116,14 +184,46 @@ bool IsPadSupported(const TfLiteContext* absl_nonnull context,
                         *error)) {
     return false;
   }
-  if (::tflite::IsConstantTensor(&input_tensor)) {
-    const auto* quant_params = static_cast<const TfLiteAffineQuantization*>(
-        input_tensor.quantization.params);
+  const bool is_const_input = ::tflite::IsConstantTensor(&input_tensor);
+  if (input_tensor.type != output_tensor.type &&
+      !(is_const_input && input_tensor.type == kTfLiteFloat16 &&
+        output_tensor.type == kTfLiteFloat32)) {
+    *error = "Input and output types must match for Pad.";
+    return false;
+  }
+  const TfLiteTensor& paddings_tensor = context->tensors[paddings_id];
+  if (!CheckTensorDtype(paddings_tensor, {kTfLiteInt32}, "inputs[1]", *error)) {
+    return false;
+  }
+
+  // Validate tensor ranks/dims before accessing `.dims` or populating tensors.
+  if (!CheckTensorDims(input_tensor, /*min_dims=*/1, /*max_dims=*/kMaxDims,
+                       "inputs[0]", *error)) {
+    return false;
+  }
+  const int rank = input_tensor.dims->size;
+  if (output_tensor.dims == nullptr || output_tensor.dims->size != rank) {
+    *error = "Pad output dimensions must match input rank.";
+    return false;
+  }
+  if (!CheckTensorDims(paddings_tensor, /*min_dims=*/2, /*max_dims=*/2,
+                       "inputs[1]", *error)) {
+    return false;
+  }
+  if (paddings_tensor.dims->data[1] != 2) {
+    *error = "Paddings tensor second dimension must be 2";
+    return false;
+  }
+  if (paddings_tensor.dims->data[0] != rank) {
+    *error = "Paddings tensor first dimension must be equal to input rank.";
+    return false;
+  }
+
+  if (is_const_input) {
     const bool valid_quantized =
-        input_tensor.quantization.type == kTfLiteAffineQuantization &&
-        quant_params != nullptr && quant_params->scale != nullptr &&
-        quant_params->zero_point != nullptr &&
-        (input_tensor.type == kTfLiteInt8 || input_tensor.type == kTfLiteUInt8);
+        (input_tensor.type == kTfLiteInt8 ||
+         input_tensor.type == kTfLiteUInt8) &&
+        HasValidAffineQuantization(input_tensor, /*allow_per_channel=*/true);
     const absl::flat_hash_set<TfLiteType> supported_const_dtypes = {
         kTfLiteBool,
         kTfLiteFloat16,
@@ -136,39 +236,9 @@ bool IsPadSupported(const TfLiteContext* absl_nonnull context,
                             TfLiteTypeGetName(input_tensor.type));
       return false;
     }
-    if (input_tensor.type != output_tensor.type &&
-        !(input_tensor.type == kTfLiteFloat16 &&
-          output_tensor.type == kTfLiteFloat32)) {
-      *error = "Input and output types must match for Pad.";
-      return false;
-    }
-  }
-  const TfLiteTensor& paddings_tensor = context->tensors[paddings_id];
-  if (!CheckTensorDtype(paddings_tensor, {kTfLiteInt32}, "inputs[1]", *error)) {
-    return false;
-  }
-  const absl::Status status =
-      CheckPopulateTensor<::ml_drift::HW, ::ml_drift::DataType::kInt32>(
-          &paddings_tensor);
-  if (!status.ok()) {
-    *error = status.message();
-    return false;
-  }
-  if (inputs->size == 3) {
-    const TfLiteTensor& const_val_tensor = context->tensors[inputs->data[2]];
-    if (!CheckTensorDtype(const_val_tensor, {input_tensor.type}, "inputs[2]",
-                          *error)) {
-      return false;
-    }
-    if (NumElements(&const_val_tensor) != 1) {
-      *error = "constant_values tensor must be scalar.";
-      return false;
-    }
-    const absl::Status status =
-        CheckPopulateTensor<::ml_drift::Scalar, ::ml_drift::DataType::kFloat32>(
-            &const_val_tensor);
-    if (!status.ok()) {
-      *error = status.message();
+    if (!HasExpectedConstBytes(input_tensor)) {
+      *error =
+          "Constant inputs[0] data is missing or has unexpected byte size.";
       return false;
     }
   }
@@ -177,27 +247,91 @@ bool IsPadSupported(const TfLiteContext* absl_nonnull context,
   if (!CheckIsConstant(paddings_tensor, "inputs[1]", *error)) {
     return false;
   }
-  if (inputs->size == 3 && !CheckIsConstant(context->tensors[inputs->data[2]],
-                                            "inputs[2]", *error)) {
+  const absl::Status paddings_status =
+      CheckPopulateTensor<::ml_drift::HW, ::ml_drift::DataType::kInt32>(
+          &paddings_tensor);
+  if (!paddings_status.ok()) {
+    *error = paddings_status.message();
     return false;
+  }
+  if (inputs->size == 3) {
+    const TfLiteTensor& const_val_tensor = context->tensors[inputs->data[2]];
+    if (!CheckIsConstant(const_val_tensor, "inputs[2]", *error)) {
+      return false;
+    }
+    if (!CheckTensorDtype(const_val_tensor, {input_tensor.type}, "inputs[2]",
+                          *error)) {
+      return false;
+    }
+    if (!IsScalarDims(const_val_tensor.dims)) {
+      *error = "constant_values tensor must be scalar.";
+      return false;
+    }
+    const bool valid_quantized_const_val =
+        (const_val_tensor.type == kTfLiteInt8 ||
+         const_val_tensor.type == kTfLiteUInt8) &&
+        HasValidAffineQuantization(const_val_tensor,
+                                   /*allow_per_channel=*/false);
+    if (const_val_tensor.type != kTfLiteFloat32 &&
+        const_val_tensor.type != kTfLiteFloat16 && !valid_quantized_const_val) {
+      *error = absl::StrCat("Unsupported constant_values dtype for inputs[2]: ",
+                            TfLiteTypeGetName(const_val_tensor.type));
+      return false;
+    }
+    if (!HasExpectedConstBytes(const_val_tensor)) {
+      *error =
+          "constant_values tensor data is missing or has unexpected byte size.";
+      return false;
+    }
+    const absl::Status const_val_status =
+        CheckPopulateTensor<::ml_drift::Scalar, ::ml_drift::DataType::kFloat32>(
+            &const_val_tensor);
+    if (!const_val_status.ok()) {
+      *error = const_val_status.message();
+      return false;
+    }
   }
 
-  // Paddings shape
-  if (!CheckTensorDims(paddings_tensor, /*min_dims=*/2, /*max_dims=*/2,
-                       "inputs[1]", *error)) {
+  // Validate paddings values.
+  if (paddings_tensor.data.i32 == nullptr ||
+      paddings_tensor.bytes !=
+          static_cast<size_t>(rank) * 2 * sizeof(int32_t)) {
+    *error = "Paddings tensor data is missing or has unexpected byte size.";
     return false;
   }
-  if (paddings_tensor.dims->data[1] != 2) {
-    *error = "Paddings tensor second dimension must be 2";
-    return false;
+  const int32_t* paddings_data = paddings_tensor.data.i32;
+  for (int i = 0; i < rank; ++i) {
+    const int32_t pad_before = paddings_data[2 * i];
+    const int32_t pad_after = paddings_data[2 * i + 1];
+    if (pad_before < 0 || pad_after < 0) {
+      *error = "Padding values must be non-negative.";
+      return false;
+    }
+    const int32_t input_dim = input_tensor.dims->data[i];
+    if (input_dim <= 0) {
+      *error = "Input dimensions must be positive.";
+      return false;
+    }
+    if (output_tensor.dims->data[i] !=
+        static_cast<int64_t>(input_dim) + pad_before + pad_after) {
+      *error =
+          "Pad output dimensions must match input dimensions plus paddings.";
+      return false;
+    }
+    if (registration->builtin_code == kTfLiteBuiltinMirrorPad &&
+        (pad_before >= input_dim || pad_after >= input_dim)) {
+      *error =
+          "MirrorPad padding values must be strictly less than input "
+          "dimensions.";
+      return false;
+    }
   }
-  if (paddings_tensor.dims->data[0] != input_tensor.dims->size) {
-    *error = "Paddings tensor first dimension must be equal to input rank.";
-    return false;
-  }
-
-  if (!CheckTensorDims(input_tensor, /*min_dims=*/1, /*max_dims=*/kMaxDims,
-                       "inputs[0]", *error)) {
+  // ML Drift's padding kernel gates batch bounds checks on the source tensor
+  // having Axis::kBatch (b > 1), so padding dim 0 from 1 to > 1 replicates
+  // slice 0 instead of padding. Fall back to CPU for this case.
+  if (input_tensor.dims->data[0] == 1 &&
+      (paddings_data[0] > 0 || paddings_data[1] > 0)) {
+    *error = "Padding dimension 0 from size 1 to > 1 is not supported.";
     return false;
   }
 

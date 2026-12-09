@@ -488,6 +488,7 @@ cc_library(
     deps = [
         ":support_aux",
         "//tflite:builtin_ops",
+        "//tflite:util",
         "//tflite/c:common",
         "//tflite/core/c:private_common",
         "//tflite/kernels:kernel_util",
