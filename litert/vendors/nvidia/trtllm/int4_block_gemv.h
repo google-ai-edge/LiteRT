@@ -126,6 +126,13 @@ struct LiteRtNvidiaMoeArena {
   // not fit the device), which the prefill's grouped GEMM reads in whole
   // tiles (LiteRtNvidiaGroupedGemmWeights::host_memory).
   int32_t host_memory;
+  // Optional in-place hidden Kronecker rotation between the gated hidden
+  // projection and the down projection (LiteRtNvidiaLaunchMoeHiddenRotation).
+  // Null hidden_rot_q2 disables rotation; hidden_rot_q1 may be null for stage
+  // 1 only.
+  const float* hidden_rot_q2;
+  const float* hidden_rot_q1;
+  int32_t hidden_rot_d;
 };
 
 // A loader's step from the model's order to an expert-major arena: copies

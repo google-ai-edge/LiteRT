@@ -27,6 +27,7 @@
 #include <cuda_runtime.h>
 #include "litert/vendors/nvidia/trtllm/int4_block_gemv.cuh"
 #include "litert/vendors/nvidia/trtllm/int4_block_gemv.h"
+#include "litert/vendors/nvidia/trtllm/moe_hidden_rotation.h"
 #include "litert/vendors/nvidia/trtllm/subbyte_gemm.h"
 
 namespace litert::nvidia::int4_block {
@@ -2182,7 +2183,8 @@ MoeWorkspace LayoutWorkspace(const LiteRtNvidiaMoeShape& shape,
 bool GroupsRows(const LiteRtNvidiaMoeShape& shape,
                 const LiteRtNvidiaMoeArena& arena) {
   return arena.group_rows != 0 && arena.compact_scales != 0 &&
-         shape.rows >= 2 && shape.rows <= kLiteRtNvidiaInt4BlockGemvMaxRows &&
+         arena.hidden_rot_q2 == nullptr && shape.rows >= 2 &&
+         shape.rows <= kLiteRtNvidiaInt4BlockGemvMaxRows &&
          static_cast<size_t>(shape.rows) * shape.top_k * sizeof(MoeGroup) <=
              RoundUp256(static_cast<size_t>(shape.rows) * shape.experts *
                         sizeof(uint16_t));
@@ -2305,6 +2307,13 @@ cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
       }
       status = cudaPeekAtLastError();
       if (status != cudaSuccess) return status;
+      if (arena.hidden_rot_q2 != nullptr) {
+        status = LiteRtNvidiaLaunchMoeHiddenRotation(
+            hidden, kLiteRtNvidiaMoeHiddenFp32, shape.rows * shape.top_k,
+            shape.hidden_dim, arena.hidden_rot_d, arena.hidden_rot_q2,
+            arena.hidden_rot_q1, stream);
+        if (status != cudaSuccess) return status;
+      }
       if (moe_opt && shape.top_k <= 8) {
         const dim3 fused_down_grid(model_tiles, shape.rows);
         const int fused_threads = shape.top_k * kWarpSize;
@@ -2466,6 +2475,13 @@ cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
   status = LiteRtNvidiaLaunchBf16Int4GroupedGemm(
       &gate_shape, &gate_up, scaled_x, row_scale, gemm_hidden, stream);
   if (status != cudaSuccess) return status;
+  if (arena.hidden_rot_q2 != nullptr) {
+    status = LiteRtNvidiaLaunchMoeHiddenRotation(
+        gemm_hidden, kLiteRtNvidiaMoeHiddenBf16, unique_rows ? pairs : padded,
+        shape.hidden_dim, arena.hidden_rot_d, arena.hidden_rot_q2,
+        arena.hidden_rot_q1, stream);
+    if (status != cudaSuccess) return status;
+  }
   // The down projection over the hidden rows (zero rows stay zero): the
   // pairs' rows, each scaled where the GEMM gathers it by its pair (a pair
   // without an expert has no hidden row: what its place holds is scaled and
@@ -2671,7 +2687,11 @@ cudaError_t LaunchMoeChecked(
       activation == nullptr || top_indices == nullptr ||
       top_weights == nullptr || per_expert_scale == nullptr ||
       workspace == nullptr || output == nullptr ||
-      (norm_scale != nullptr && norm_eps < 0.0f)) {
+      (norm_scale != nullptr && norm_eps < 0.0f) ||
+      (arena->hidden_rot_q1 != nullptr && arena->hidden_rot_q2 == nullptr) ||
+      (arena->hidden_rot_q2 != nullptr &&
+       !LiteRtNvidiaMoeHiddenRotationSupports(shape->hidden_dim,
+                                              arena->hidden_rot_d))) {
     return cudaErrorInvalidValue;
   }
   const auto* typed_activation = static_cast<const __nv_bfloat16*>(activation);

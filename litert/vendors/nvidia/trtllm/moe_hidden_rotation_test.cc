@@ -1,0 +1,623 @@
+// Copyright 2026 Google LLC.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "litert/vendors/nvidia/trtllm/moe_hidden_rotation.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <random>
+#include <utility>
+#include <vector>
+
+#include <gtest/gtest.h>
+#include "cuda_runtime_api.h"
+#include "litert/vendors/nvidia/trtllm/int4_block_gemv.h"
+#include "litert/vendors/nvidia/trtllm/moe_sbr_reference.h"
+
+namespace {
+
+namespace ref = litert::nvidia::moe_sbr_reference;
+
+struct CudaDeleter {
+  void operator()(void* ptr) const { cudaFree(ptr); }
+};
+using CudaPtr = std::unique_ptr<void, CudaDeleter>;
+
+CudaPtr AllocateCuda(size_t bytes) {
+  void* ptr = nullptr;
+  const cudaError_t status = cudaMalloc(&ptr, bytes);
+  if (status != cudaSuccess) {
+    ADD_FAILURE() << "cudaMalloc(" << bytes
+                  << ") failed: " << cudaGetErrorString(status);
+  }
+  return CudaPtr(ptr);
+}
+
+template <typename T>
+CudaPtr UploadCuda(const std::vector<T>& host) {
+  auto ptr = AllocateCuda(host.size() * sizeof(T));
+  EXPECT_EQ(cudaMemcpy(ptr.get(), host.data(), host.size() * sizeof(T),
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+  return ptr;
+}
+
+uint32_t FloatBits(float v) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &v, sizeof(bits));
+  return bits;
+}
+
+float BitsToFloat(uint32_t bits) {
+  float v = 0.0f;
+  std::memcpy(&v, &bits, sizeof(v));
+  return v;
+}
+
+std::vector<float> MakeRandomFloats(size_t n, uint32_t seed, float lo = -1.5f,
+                                    float hi = 1.5f) {
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<float> dist(lo, hi);
+  std::vector<float> out(n);
+  for (float& v : out) v = dist(rng);
+  return out;
+}
+
+// Builds a deterministic orthogonal matrix as a product of 3 Householder
+// reflections so norms stay well-conditioned.
+std::vector<float> MakeOrthogonal(int32_t n, uint32_t seed) {
+  std::mt19937 rng(seed);
+  std::normal_distribution<double> dist(0.0, 1.0);
+  std::vector<double> q(static_cast<size_t>(n) * n, 0.0);
+  for (int32_t i = 0; i < n; ++i) q[static_cast<size_t>(i) * n + i] = 1.0;
+  for (int step = 0; step < 3; ++step) {
+    std::vector<double> v(n);
+    double norm_sq = 0.0;
+    for (int32_t i = 0; i < n; ++i) {
+      v[i] = dist(rng);
+      norm_sq += v[i] * v[i];
+    }
+    if (norm_sq < 1e-12) continue;
+    const double scale = 2.0 / norm_sq;
+    std::vector<double> next(q.size(), 0.0);
+    for (int32_t r = 0; r < n; ++r) {
+      double dot = 0.0;
+      for (int32_t k = 0; k < n; ++k) dot += q[r * n + k] * v[k];
+      for (int32_t c = 0; c < n; ++c) {
+        next[r * n + c] = q[r * n + c] - scale * dot * v[c];
+      }
+    }
+    q = std::move(next);
+  }
+  std::vector<float> out(q.size());
+  for (size_t i = 0; i < q.size(); ++i) out[i] = static_cast<float>(q[i]);
+  return out;
+}
+
+std::vector<float> MakeIdentity(int32_t n) {
+  std::vector<float> mat(static_cast<size_t>(n) * n, 0.0f);
+  for (int32_t i = 0; i < n; ++i) mat[static_cast<size_t>(i) * n + i] = 1.0f;
+  return mat;
+}
+
+std::vector<float> TransposeMatrix(const std::vector<float>& mat, int32_t n) {
+  std::vector<float> out(mat.size());
+  for (int32_t r = 0; r < n; ++r) {
+    for (int32_t c = 0; c < n; ++c) {
+      out[static_cast<size_t>(c) * n + r] = mat[static_cast<size_t>(r) * n + c];
+    }
+  }
+  return out;
+}
+
+void ExpectNonSymmetric(const std::vector<float>& mat, int32_t n) {
+  if (n <= 1) return;
+  float max_asym = 0.0f;
+  for (int32_t r = 0; r < n; ++r) {
+    for (int32_t c = r + 1; c < n; ++c) {
+      max_asym =
+          std::max(max_asym, std::fabs(mat[static_cast<size_t>(r) * n + c] -
+                                       mat[static_cast<size_t>(c) * n + r]));
+    }
+  }
+  EXPECT_GT(max_asym, 1e-2f);
+}
+
+TEST(MoeHiddenRotationTest, SupportsBoundaries) {
+  EXPECT_TRUE(LiteRtNvidiaMoeHiddenRotationSupports(96, 32));
+  EXPECT_TRUE(LiteRtNvidiaMoeHiddenRotationSupports(96, 8));
+  EXPECT_TRUE(LiteRtNvidiaMoeHiddenRotationSupports(96, 96));
+  EXPECT_TRUE(LiteRtNvidiaMoeHiddenRotationSupports(4096, 4096));
+  EXPECT_TRUE(LiteRtNvidiaMoeHiddenRotationSupports(4096, 1));
+  EXPECT_TRUE(LiteRtNvidiaMoeHiddenRotationSupports(4096 * 4096, 4096));
+
+  EXPECT_FALSE(LiteRtNvidiaMoeHiddenRotationSupports(0, 32));
+  EXPECT_FALSE(LiteRtNvidiaMoeHiddenRotationSupports(-96, 32));
+  EXPECT_FALSE(LiteRtNvidiaMoeHiddenRotationSupports(96, 0));
+  EXPECT_FALSE(LiteRtNvidiaMoeHiddenRotationSupports(96, -8));
+  EXPECT_FALSE(LiteRtNvidiaMoeHiddenRotationSupports(96, 7));
+  EXPECT_FALSE(LiteRtNvidiaMoeHiddenRotationSupports(4097, 4097));
+  EXPECT_FALSE(LiteRtNvidiaMoeHiddenRotationSupports(4097, 1));
+}
+
+TEST(MoeHiddenRotationTest, RejectsInvalidLaunchArguments) {
+  auto d_hidden = AllocateCuda(96 * sizeof(float));
+  auto d_q2 = AllocateCuda(32 * 32 * sizeof(float));
+  EXPECT_EQ(LiteRtNvidiaLaunchMoeHiddenRotation(
+                nullptr, kLiteRtNvidiaMoeHiddenFp32, 1, 96, 32,
+                static_cast<const float*>(d_q2.get()), nullptr, nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaLaunchMoeHiddenRotation(
+                d_hidden.get(), kLiteRtNvidiaMoeHiddenFp32, 1, 96, 32, nullptr,
+                nullptr, nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaLaunchMoeHiddenRotation(
+                d_hidden.get(), /*type=*/99, 1, 96, 32,
+                static_cast<const float*>(d_q2.get()), nullptr, nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaLaunchMoeHiddenRotation(
+                d_hidden.get(), kLiteRtNvidiaMoeHiddenFp32, /*rows=*/0, 96, 32,
+                static_cast<const float*>(d_q2.get()), nullptr, nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaLaunchMoeHiddenRotation(
+                d_hidden.get(), kLiteRtNvidiaMoeHiddenFp32, 1, 96, /*d=*/7,
+                static_cast<const float*>(d_q2.get()), nullptr, nullptr),
+            cudaErrorInvalidValue);
+}
+
+TEST(MoeHiddenRotationTest, Fp32BitExactMatchesReferenceAndPreservesGuards) {
+  struct ShapeCase {
+    int32_t rows;
+    int32_t d;
+    int32_t m;
+  };
+  const std::vector<ShapeCase> cases = {
+      {1, 32, 3},   {3, 32, 3},  {8, 32, 3},   {257, 32, 3},
+      {1, 8, 12},   {8, 8, 12},  {257, 8, 12}, {1, 96, 1},
+      {257, 96, 1}, {2, 128, 2}, {2, 64, 256},  // multi-chunk stage 2
+  };
+  constexpr uint32_t kGuardBits = 0x3f812345u;
+  const float kGuardVal = BitsToFloat(kGuardBits);
+
+  for (const ShapeCase& c : cases) {
+    const int32_t hidden_dim = c.d * c.m;
+    const std::vector<float> q2 =
+        MakeRandomFloats(static_cast<size_t>(c.d) * c.d, 10 + c.d + c.m);
+    const std::vector<float> q1 =
+        MakeRandomFloats(static_cast<size_t>(c.m) * c.m, 50 + c.d + c.m);
+    ExpectNonSymmetric(q2, c.d);
+    ExpectNonSymmetric(q1, c.m);
+    const std::vector<float> input = MakeRandomFloats(
+        static_cast<size_t>(c.rows) * hidden_dim, 90 + c.rows + c.d);
+
+    auto d_q2 = UploadCuda(q2);
+    auto d_q1 = UploadCuda(q1);
+
+    for (bool with_q1 : {false, true}) {
+      // Surround the active buffer with one guard row on each side.
+      const size_t total = static_cast<size_t>(c.rows + 2) * hidden_dim;
+      std::vector<float> padded(total, kGuardVal);
+      std::copy(input.begin(), input.end(), padded.begin() + hidden_dim);
+      auto d_buf = UploadCuda(padded);
+
+      ASSERT_EQ(LiteRtNvidiaLaunchMoeHiddenRotation(
+                    static_cast<float*>(d_buf.get()) + hidden_dim,
+                    kLiteRtNvidiaMoeHiddenFp32, c.rows, hidden_dim, c.d,
+                    static_cast<const float*>(d_q2.get()),
+                    with_q1 ? static_cast<const float*>(d_q1.get()) : nullptr,
+                    /*stream=*/nullptr),
+                cudaSuccess)
+          << "rows=" << c.rows << " d=" << c.d << " m=" << c.m
+          << " with_q1=" << with_q1;
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+      std::vector<float> got(total);
+      ASSERT_EQ(cudaMemcpy(got.data(), d_buf.get(), total * sizeof(float),
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+
+      std::vector<float> expected = input;
+      ref::RotateHiddenFp32(expected.data(), c.rows, hidden_dim, c.d, q2.data(),
+                            with_q1 ? q1.data() : nullptr);
+
+      for (int32_t i = 0; i < hidden_dim; ++i) {
+        ASSERT_EQ(FloatBits(got[i]), kGuardBits);
+        ASSERT_EQ(
+            FloatBits(got[static_cast<size_t>(c.rows + 1) * hidden_dim + i]),
+            kGuardBits);
+      }
+      for (size_t i = 0; i < expected.size(); ++i) {
+        ASSERT_EQ(FloatBits(got[hidden_dim + i]), FloatBits(expected[i]))
+            << "rows=" << c.rows << " d=" << c.d << " m=" << c.m
+            << " with_q1=" << with_q1 << " idx=" << i;
+      }
+      // Control: transposing q2 (or q1 when m > 1) must produce a different
+      // reference output so transpose bugs cannot hide behind symmetry.
+      const std::vector<float> q2_t = TransposeMatrix(q2, c.d);
+      std::vector<float> expected_q2_t = input;
+      ref::RotateHiddenFp32(expected_q2_t.data(), c.rows, hidden_dim, c.d,
+                            q2_t.data(), with_q1 ? q1.data() : nullptr);
+      EXPECT_NE(expected, expected_q2_t);
+      if (with_q1 && c.m > 1) {
+        const std::vector<float> q1_t = TransposeMatrix(q1, c.m);
+        std::vector<float> expected_q1_t = input;
+        ref::RotateHiddenFp32(expected_q1_t.data(), c.rows, hidden_dim, c.d,
+                              q2.data(), q1_t.data());
+        EXPECT_NE(expected, expected_q1_t);
+      }
+    }
+  }
+}
+
+TEST(MoeHiddenRotationTest, Bf16BitExactMatchesReferenceAndPreservesGuards) {
+  struct ShapeCase {
+    int32_t rows;
+    int32_t d;
+    int32_t m;
+  };
+  const std::vector<ShapeCase> cases = {
+      {1, 32, 3},   {3, 32, 3},  {8, 32, 3},   {257, 32, 3},
+      {1, 8, 12},   {8, 8, 12},  {257, 8, 12}, {1, 96, 1},
+      {257, 96, 1}, {2, 128, 2}, {2, 64, 256},
+  };
+  constexpr uint16_t kGuardBits = 0x5a3cu;
+
+  for (const ShapeCase& c : cases) {
+    const int32_t hidden_dim = c.d * c.m;
+    const std::vector<float> q2 =
+        MakeRandomFloats(static_cast<size_t>(c.d) * c.d, 210 + c.d + c.m);
+    const std::vector<float> q1 =
+        MakeRandomFloats(static_cast<size_t>(c.m) * c.m, 250 + c.d + c.m);
+    ExpectNonSymmetric(q2, c.d);
+    ExpectNonSymmetric(q1, c.m);
+    const std::vector<float> input_f = MakeRandomFloats(
+        static_cast<size_t>(c.rows) * hidden_dim, 290 + c.rows + c.d);
+    std::vector<uint16_t> input_bf16(input_f.size());
+    for (size_t i = 0; i < input_f.size(); ++i) {
+      input_bf16[i] = ref::FloatToBf16Bits(input_f[i]);
+    }
+
+    auto d_q2 = UploadCuda(q2);
+    auto d_q1 = UploadCuda(q1);
+
+    for (bool with_q1 : {false, true}) {
+      const size_t total = static_cast<size_t>(c.rows + 2) * hidden_dim;
+      std::vector<uint16_t> padded(total, kGuardBits);
+      std::copy(input_bf16.begin(), input_bf16.end(),
+                padded.begin() + hidden_dim);
+      auto d_buf = UploadCuda(padded);
+
+      ASSERT_EQ(LiteRtNvidiaLaunchMoeHiddenRotation(
+                    static_cast<uint16_t*>(d_buf.get()) + hidden_dim,
+                    kLiteRtNvidiaMoeHiddenBf16, c.rows, hidden_dim, c.d,
+                    static_cast<const float*>(d_q2.get()),
+                    with_q1 ? static_cast<const float*>(d_q1.get()) : nullptr,
+                    /*stream=*/nullptr),
+                cudaSuccess)
+          << "rows=" << c.rows << " d=" << c.d << " m=" << c.m
+          << " with_q1=" << with_q1;
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+      std::vector<uint16_t> got(total);
+      ASSERT_EQ(cudaMemcpy(got.data(), d_buf.get(), total * sizeof(uint16_t),
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+
+      std::vector<uint16_t> expected = input_bf16;
+      ref::RotateHiddenBf16(expected.data(), c.rows, hidden_dim, c.d, q2.data(),
+                            with_q1 ? q1.data() : nullptr);
+
+      for (int32_t i = 0; i < hidden_dim; ++i) {
+        ASSERT_EQ(got[i], kGuardBits);
+        ASSERT_EQ(got[static_cast<size_t>(c.rows + 1) * hidden_dim + i],
+                  kGuardBits);
+      }
+      for (size_t i = 0; i < expected.size(); ++i) {
+        ASSERT_EQ(got[hidden_dim + i], expected[i])
+            << "rows=" << c.rows << " d=" << c.d << " m=" << c.m
+            << " with_q1=" << with_q1 << " idx=" << i;
+      }
+      const std::vector<float> q2_t = TransposeMatrix(q2, c.d);
+      std::vector<uint16_t> expected_q2_t = input_bf16;
+      ref::RotateHiddenBf16(expected_q2_t.data(), c.rows, hidden_dim, c.d,
+                            q2_t.data(), with_q1 ? q1.data() : nullptr);
+      EXPECT_NE(expected, expected_q2_t);
+      if (with_q1 && c.m > 1) {
+        const std::vector<float> q1_t = TransposeMatrix(q1, c.m);
+        std::vector<uint16_t> expected_q1_t = input_bf16;
+        ref::RotateHiddenBf16(expected_q1_t.data(), c.rows, hidden_dim, c.d,
+                              q2.data(), q1_t.data());
+        EXPECT_NE(expected, expected_q1_t);
+      }
+    }
+  }
+}
+
+TEST(MoeHiddenRotationTest, Int4MoeHooksDecodeVerifyAndPrefill) {
+  constexpr int32_t kExperts = 4;
+  constexpr int32_t kTopK = 2;
+  constexpr int32_t kModelDim = 64;
+  constexpr int32_t kHiddenDim = 128;
+  constexpr int32_t kD = 32;
+  constexpr int32_t kM = 4;
+
+  std::mt19937 rng(4242);
+  std::uniform_int_distribution<int> byte_dist(0, 255);
+  std::uniform_real_distribution<float> scale_dist(0.05f, 0.25f);
+
+  const int32_t gate_rows = kHiddenDim * kExperts;
+  const int32_t down_rows = kModelDim * kExperts;
+  const int32_t model_blocks = kModelDim / 32;
+  const int32_t hidden_blocks = kHiddenDim / 32;
+
+  std::vector<uint8_t> gate_w(static_cast<size_t>(gate_rows) * kModelDim / 2);
+  std::vector<uint8_t> up_w(static_cast<size_t>(gate_rows) * kModelDim / 2);
+  std::vector<uint8_t> down_w(static_cast<size_t>(down_rows) * kHiddenDim / 2);
+  for (uint8_t& b : gate_w) b = static_cast<uint8_t>(byte_dist(rng));
+  for (uint8_t& b : up_w) b = static_cast<uint8_t>(byte_dist(rng));
+  for (uint8_t& b : down_w) b = static_cast<uint8_t>(byte_dist(rng));
+
+  // Use exact FP16-representable scales so GPU FP16 and host FP32 match.
+  auto make_scales = [&](size_t count) {
+    std::vector<uint16_t> half(count);
+    std::vector<float> fp32(count);
+    for (size_t i = 0; i < count; ++i) {
+      half[i] = ref::FloatToHalfBits(scale_dist(rng));
+      fp32[i] = ref::HalfBitsToFloat(half[i]);
+    }
+    return std::make_pair(std::move(half), std::move(fp32));
+  };
+  auto [gate_s16, gate_s32] =
+      make_scales(static_cast<size_t>(gate_rows) * model_blocks);
+  auto [up_s16, up_s32] =
+      make_scales(static_cast<size_t>(gate_rows) * model_blocks);
+  auto [down_s16, down_s32] =
+      make_scales(static_cast<size_t>(down_rows) * hidden_blocks);
+
+  std::vector<float> per_expert_scale = {1.0f, 0.75f, 1.25f, 0.5f};
+
+  auto d_gate = UploadCuda(gate_w);
+  auto d_up = UploadCuda(up_w);
+  auto d_down = UploadCuda(down_w);
+  auto d_gate_s = UploadCuda(gate_s16);
+  auto d_up_s = UploadCuda(up_s16);
+  auto d_down_s = UploadCuda(down_s16);
+  auto d_pes = UploadCuda(per_expert_scale);
+
+  const std::vector<float> id_q2 = MakeIdentity(kD);
+  const std::vector<float> id_q1 = MakeIdentity(kM);
+  const std::vector<float> rot_q2 = MakeOrthogonal(kD, 701);
+  const std::vector<float> rot_q1 = MakeOrthogonal(kM, 702);
+  ExpectNonSymmetric(rot_q2, kD);
+  ExpectNonSymmetric(rot_q1, kM);
+  const std::vector<float> rot_q2_t = TransposeMatrix(rot_q2, kD);
+  const std::vector<float> rot_q1_t = TransposeMatrix(rot_q1, kM);
+  auto d_id_q2 = UploadCuda(id_q2);
+  auto d_id_q1 = UploadCuda(id_q1);
+  auto d_rot_q2 = UploadCuda(rot_q2);
+  auto d_rot_q1 = UploadCuda(rot_q1);
+
+  // Invalid arena rotation configs are rejected before launch.
+  {
+    const LiteRtNvidiaMoeShape shape = {1,
+                                        kTopK,
+                                        kExperts,
+                                        kModelDim,
+                                        kHiddenDim,
+                                        /*gate=*/1,
+                                        /*unique_rows=*/0};
+    auto d_act = AllocateCuda(kModelDim * sizeof(uint16_t));
+    auto d_idx = AllocateCuda(kTopK * sizeof(int32_t));
+    auto d_w = AllocateCuda(kTopK * sizeof(float));
+    auto d_ws = AllocateCuda(LiteRtNvidiaMoeWorkspaceBytes(&shape));
+    auto d_out = AllocateCuda(kModelDim * sizeof(uint16_t));
+    LiteRtNvidiaMoeArena bad = {static_cast<const uint8_t*>(d_gate.get()),
+                                static_cast<const uint8_t*>(d_up.get()),
+                                static_cast<const uint8_t*>(d_down.get()),
+                                d_gate_s.get(),
+                                d_up_s.get(),
+                                d_down_s.get()};
+    bad.hidden_rot_q1 = static_cast<const float*>(d_id_q1.get());
+    EXPECT_EQ(
+        LiteRtNvidiaLaunchMoeInt4Block(&shape, &bad, d_act.get(),
+                                       static_cast<const int32_t*>(d_idx.get()),
+                                       static_cast<const float*>(d_w.get()),
+                                       static_cast<const float*>(d_pes.get()),
+                                       d_ws.get(), d_out.get(), nullptr),
+        cudaErrorInvalidValue);
+    bad.hidden_rot_q2 = static_cast<const float*>(d_id_q2.get());
+    bad.hidden_rot_d = 7;  // does not divide 128
+    EXPECT_EQ(
+        LiteRtNvidiaLaunchMoeInt4Block(&shape, &bad, d_act.get(),
+                                       static_cast<const int32_t*>(d_idx.get()),
+                                       static_cast<const float*>(d_w.get()),
+                                       static_cast<const float*>(d_pes.get()),
+                                       d_ws.get(), d_out.get(), nullptr),
+        cudaErrorInvalidValue);
+  }
+
+  struct RunConfig {
+    int32_t rows;
+    int32_t unique_rows;
+  };
+  const std::vector<RunConfig> configs = {
+      {1, 0},    // decode FP32
+      {4, 0},    // verify FP32 (tests GroupsRows guard too)
+      {128, 0},  // prefill BF16 padded
+      {128, 1},  // prefill BF16 unique_rows
+  };
+
+  for (const RunConfig& cfg : configs) {
+    const LiteRtNvidiaMoeShape shape = {cfg.rows,       kTopK,      kExperts,
+                                        kModelDim,      kHiddenDim, /*gate=*/1,
+                                        cfg.unique_rows};
+    if (!LiteRtNvidiaMoeSupports(&shape)) continue;
+
+    const std::vector<float> act_f = MakeRandomFloats(
+        static_cast<size_t>(cfg.rows) * kModelDim, 800 + cfg.rows, -0.5f, 0.5f);
+    std::vector<uint16_t> act_bf16(act_f.size());
+    std::vector<float> act_rounded(act_f.size());
+    for (size_t i = 0; i < act_f.size(); ++i) {
+      act_bf16[i] = ref::FloatToBf16Bits(act_f[i]);
+      act_rounded[i] = ref::Bf16BitsToFloat(act_bf16[i]);
+    }
+    std::vector<int32_t> top_idx(static_cast<size_t>(cfg.rows) * kTopK);
+    std::vector<float> top_w(static_cast<size_t>(cfg.rows) * kTopK);
+    for (int32_t r = 0; r < cfg.rows; ++r) {
+      top_idx[r * kTopK + 0] = r % kExperts;
+      top_idx[r * kTopK + 1] = (r + 2) % kExperts;
+      top_w[r * kTopK + 0] = 0.65f;
+      top_w[r * kTopK + 1] = 0.35f;
+    }
+
+    auto d_act = UploadCuda(act_bf16);
+    auto d_idx = UploadCuda(top_idx);
+    auto d_w = UploadCuda(top_w);
+    auto d_ws = AllocateCuda(LiteRtNvidiaMoeWorkspaceBytes(&shape));
+    auto d_out_base =
+        AllocateCuda(static_cast<size_t>(cfg.rows) * kModelDim * 2);
+    auto d_out_id = AllocateCuda(static_cast<size_t>(cfg.rows) * kModelDim * 2);
+    auto d_out_rot =
+        AllocateCuda(static_cast<size_t>(cfg.rows) * kModelDim * 2);
+
+    LiteRtNvidiaMoeArena base_arena = {
+        static_cast<const uint8_t*>(d_gate.get()),
+        static_cast<const uint8_t*>(d_up.get()),
+        static_cast<const uint8_t*>(d_down.get()),
+        d_gate_s.get(),
+        d_up_s.get(),
+        d_down_s.get()};
+    ASSERT_EQ(
+        LiteRtNvidiaLaunchMoeInt4Block(&shape, &base_arena, d_act.get(),
+                                       static_cast<const int32_t*>(d_idx.get()),
+                                       static_cast<const float*>(d_w.get()),
+                                       static_cast<const float*>(d_pes.get()),
+                                       d_ws.get(), d_out_base.get(), nullptr),
+        cudaSuccess);
+
+    // Identity rotation must match unrotated bit-for-bit.
+    LiteRtNvidiaMoeArena id_arena = base_arena;
+    id_arena.hidden_rot_q2 = static_cast<const float*>(d_id_q2.get());
+    id_arena.hidden_rot_q1 = static_cast<const float*>(d_id_q1.get());
+    id_arena.hidden_rot_d = kD;
+    ASSERT_EQ(
+        LiteRtNvidiaLaunchMoeInt4Block(&shape, &id_arena, d_act.get(),
+                                       static_cast<const int32_t*>(d_idx.get()),
+                                       static_cast<const float*>(d_w.get()),
+                                       static_cast<const float*>(d_pes.get()),
+                                       d_ws.get(), d_out_id.get(), nullptr),
+        cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    std::vector<uint16_t> out_base(static_cast<size_t>(cfg.rows) * kModelDim);
+    std::vector<uint16_t> out_id(out_base.size());
+    ASSERT_EQ(
+        cudaMemcpy(out_base.data(), d_out_base.get(),
+                   out_base.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(out_id.data(), d_out_id.get(),
+                   out_id.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    EXPECT_EQ(out_id, out_base)
+        << "rows=" << cfg.rows << " unique_rows=" << cfg.unique_rows;
+
+    // Orthogonal rotation (both q2-only and q2+q1) vs host reference.
+    for (bool with_q1 : {false, true}) {
+      LiteRtNvidiaMoeArena rot_arena = base_arena;
+      rot_arena.hidden_rot_q2 = static_cast<const float*>(d_rot_q2.get());
+      rot_arena.hidden_rot_q1 =
+          with_q1 ? static_cast<const float*>(d_rot_q1.get()) : nullptr;
+      rot_arena.hidden_rot_d = kD;
+      ASSERT_EQ(LiteRtNvidiaLaunchMoeInt4Block(
+                    &shape, &rot_arena, d_act.get(),
+                    static_cast<const int32_t*>(d_idx.get()),
+                    static_cast<const float*>(d_w.get()),
+                    static_cast<const float*>(d_pes.get()), d_ws.get(),
+                    d_out_rot.get(), nullptr),
+                cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+      std::vector<uint16_t> out_rot(out_base.size());
+      ASSERT_EQ(
+          cudaMemcpy(out_rot.data(), d_out_rot.get(),
+                     out_rot.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+          cudaSuccess);
+
+      ref::MoeRefParams rp;
+      rp.rows = cfg.rows;
+      rp.top_k = kTopK;
+      rp.experts = kExperts;
+      rp.model_dim = kModelDim;
+      rp.hidden_dim = kHiddenDim;
+      rp.gate_mode = 1;
+      rp.weight_encoding = ref::WeightEncoding::kInt4;
+      rp.gate_scale_cols = model_blocks;
+      rp.up_scale_cols = model_blocks;
+      rp.down_scale_cols = hidden_blocks;
+      rp.hidden_rot_d = kD;
+      rp.hidden_rot_q2 = rot_q2.data();
+      rp.hidden_rot_q1 = with_q1 ? rot_q1.data() : nullptr;
+
+      const std::vector<float> expected = ref::EvalMoeOp(
+          rp, act_rounded, top_idx, top_w, gate_w.data(), gate_s32.data(),
+          up_w.data(), up_s32.data(), down_w.data(), down_s32.data(),
+          per_expert_scale.data());
+      float max_abs = 0.0f;
+      for (float v : expected) max_abs = std::max(max_abs, std::fabs(v));
+      const float tol = std::max(0.05f, 0.05f * max_abs);
+      for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_NEAR(ref::Bf16BitsToFloat(out_rot[i]), expected[i], tol)
+            << "rows=" << cfg.rows << " unique_rows=" << cfg.unique_rows
+            << " with_q1=" << with_q1 << " idx=" << i;
+      }
+      // Control: transposed q2 (and q1) must yield a meaningfully different
+      // MoE output than the GPU output.
+      ref::MoeRefParams rp_q2_t = rp;
+      rp_q2_t.hidden_rot_q2 = rot_q2_t.data();
+      const std::vector<float> expected_q2_t = ref::EvalMoeOp(
+          rp_q2_t, act_rounded, top_idx, top_w, gate_w.data(), gate_s32.data(),
+          up_w.data(), up_s32.data(), down_w.data(), down_s32.data(),
+          per_expert_scale.data());
+      float max_diff_q2 = 0.0f;
+      for (size_t i = 0; i < expected.size(); ++i) {
+        max_diff_q2 = std::max(
+            max_diff_q2,
+            std::fabs(ref::Bf16BitsToFloat(out_rot[i]) - expected_q2_t[i]));
+      }
+      EXPECT_GT(max_diff_q2, tol);
+      if (with_q1) {
+        ref::MoeRefParams rp_q1_t = rp;
+        rp_q1_t.hidden_rot_q1 = rot_q1_t.data();
+        const std::vector<float> expected_q1_t = ref::EvalMoeOp(
+            rp_q1_t, act_rounded, top_idx, top_w, gate_w.data(),
+            gate_s32.data(), up_w.data(), up_s32.data(), down_w.data(),
+            down_s32.data(), per_expert_scale.data());
+        float max_diff_q1 = 0.0f;
+        for (size_t i = 0; i < expected.size(); ++i) {
+          max_diff_q1 = std::max(
+              max_diff_q1,
+              std::fabs(ref::Bf16BitsToFloat(out_rot[i]) - expected_q1_t[i]));
+        }
+        EXPECT_GT(max_diff_q1, tol);
+      }
+    }
+  }
+}
+
+}  // namespace

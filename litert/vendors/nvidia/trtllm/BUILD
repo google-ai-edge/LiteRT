@@ -43,6 +43,7 @@ cuda_library(
         "hyper_connection.cu",
         "int2_gemv.cu",
         "int4_block_gemv.cu",
+        "moe_hidden_rotation.cu",
         "ple_tail.cu",
         "qkv_norm_rope.cu",
         "quant_cache.cu",
@@ -64,6 +65,7 @@ cuda_library(
         "int2_gemv.h",
         "int4_block_gemv.cuh",
         "int4_block_gemv.h",
+        "moe_hidden_rotation.h",
         "ple_tail.h",
         "qkv_norm_rope.h",
         "quant_cache.h",
@@ -106,6 +108,7 @@ cc_library(
         "hyper_connection.h",
         "int2_gemv.h",
         "int4_block_gemv.h",
+        "moe_hidden_rotation.h",
         "ple_tail.h",
         "qkv_norm_rope.h",
         "quant_cache.h",
@@ -1002,6 +1005,46 @@ cc_test(
     deps = [
         ":gemma4_head_kernels",
         ":slot_test_util",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
+# Host references for MoE subbyte weight re-encoding, Kronecker hidden
+# rotation, and brute-force MoE evaluation (no CUDA dependency).
+cc_library(
+    name = "moe_sbr_reference",
+    testonly = 1,
+    hdrs = ["moe_sbr_reference.h"],
+)
+
+cc_test(
+    name = "moe_sbr_reference_test",
+    srcs = ["moe_sbr_reference_test.cc"],
+    deps = [
+        ":moe_sbr_reference",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "moe_hidden_rotation_test",
+    srcs = ["moe_hidden_rotation_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":gemma4_head_kernels",
+        ":moe_sbr_reference",
         "@com_google_googletest//:gtest_main",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",
