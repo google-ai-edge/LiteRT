@@ -74,24 +74,29 @@ LiteRtStatus LiteRtDispatchGraphT::Create(
 
   // The returned instance must be allocated with `new`, as it will be
   // deallocated via `delete` in `Destroy`.
-  graph = new LiteRtDispatchGraphT(device_context, thr_graph);
-  absl::Cleanup graph_cleanup = [graph] { graph->Destroy(); };
+  LiteRtDispatchGraph new_graph =
+      new LiteRtDispatchGraphT(device_context, thr_graph);
+  absl::Cleanup graph_cleanup = [new_graph] { new_graph->Destroy(); };
+
+  const auto& gt_options = device_context->GetGoogleTensorOptions();
+  const bool has_performance_mode =
+      gt_options.has_value() && gt_options->performance_mode.has_value();
 
 #if LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
   LITERT_RETURN_IF_ERROR(gt::ApplyGoogleTensorPrivilegedOptionsToGraph(
-      graph, device_context->GetGoogleTensorPrivilegedOptions()));
+      new_graph, device_context->GetGoogleTensorPrivilegedOptions(),
+      /*has_performance_mode=*/has_performance_mode));
 #endif  // LITERT_HAS_GOOGLE_TENSOR_PRIVILEGED_OPTIONS_SUPPORT
 
   // Apply Google Tensor specific options.
-  if (const auto& options = device_context->GetGoogleTensorOptions();
-      options.has_value() && options->performance_mode.has_value()) {
+  if (has_performance_mode) {
     if (GoogleTensorSouthBoundFeatureSupported(
             GoogleTensorSouthBoundFeature::kPerformanceModeAnnotation)) {
       // TODO: b/520090381 - Use warning status/log macro on failure when
       // available.
-      if (graph->AnnotateGraph(
+      if (new_graph->AnnotateGraph(
               kPerformanceModeKey,
-              std::to_string(static_cast<int>(*options->performance_mode))
+              std::to_string(static_cast<int>(*gt_options->performance_mode))
                   .c_str()) != kLiteRtStatusOk) {
         LITERT_LOG(LITERT_WARNING, "Failed to apply edgetpu_performance_mode.");
       }
@@ -101,16 +106,18 @@ LiteRtStatus LiteRtDispatchGraphT::Create(
           "Skipped applying edgetpu_performance_mode (%s) - unsupported "
           "feature on older southbound runtime version (got: %d.%d, "
           "requires: >=0.18).",
-          std::to_string(static_cast<int>(*options->performance_mode)).c_str(),
+          std::to_string(static_cast<int>(*gt_options->performance_mode))
+              .c_str(),
           GoogleTensorSouthBoundMajorVersion(),
           GoogleTensorSouthBoundMinorVersion());
     }
   }
 
-  LITERT_RETURN_IF_ERROR(device_context->RegisterGraph(graph));
-  graph->registered_with_device_context_ = true;
+  LITERT_RETURN_IF_ERROR(device_context->RegisterGraph(new_graph));
+  new_graph->registered_with_device_context_ = true;
 
   std::move(graph_cleanup).Cancel();
+  graph = new_graph;
   return kLiteRtStatusOk;
 }
 
