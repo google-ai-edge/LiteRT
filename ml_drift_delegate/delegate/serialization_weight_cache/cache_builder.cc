@@ -16,6 +16,10 @@
 
 #include <fcntl.h>  // IWYU pragma: keep b/332641196
 
+#if defined(__APPLE__)
+#include <sys/mman.h>
+#endif
+
 #include <cerrno>  // IWYU pragma: keep
 #include <cstddef>
 #include <cstdint>
@@ -67,10 +71,23 @@ bool IsInMemoryCachePath(absl::string_view path) {
   return IsInMemoryCachePath(path.data());
 }
 
+void CacheBuilder::StagingBufferDeleter::operator()(uint8_t* ptr) const {
+  if (ptr == nullptr) {
+    return;
+  }
+#if defined(__APPLE__)
+  munmap(ptr, alloc_size);
+#else
+  delete[] ptr;
+#endif
+}
+
+CacheBuilder::~CacheBuilder() = default;
+
 CacheBuilder::CacheBuilder(CacheBuilder&& other)
     : data_(std::move(other.data_)),
       header_base_offset_(std::move(other.header_base_offset_)),
-      capacity_(std::move(other.capacity_)),
+      capacity_(std::exchange(other.capacity_, 0)),
       build_segment_size_(std::move(other.build_segment_size_)),
       build_segment_start_(std::move(other.build_segment_start_)),
       first_write_done_(std::move(other.first_write_done_)),
@@ -78,9 +95,12 @@ CacheBuilder::CacheBuilder(CacheBuilder&& other)
       file_path_(std::move(other.file_path_)) {}
 
 CacheBuilder& CacheBuilder::operator=(CacheBuilder&& other) {
+  if (this == &other) {
+    return *this;
+  }
   data_ = std::move(other.data_);
   header_base_offset_ = std::move(other.header_base_offset_);
-  capacity_ = std::move(other.capacity_);
+  capacity_ = std::exchange(other.capacity_, 0);
   build_segment_size_ = std::move(other.build_segment_size_);
   build_segment_start_ = std::move(other.build_segment_start_);
   first_write_done_ = std::move(other.first_write_done_);
@@ -292,17 +312,46 @@ absl::Status CacheBuilder::StartBuildStep(uint64_t unique_model_identifier) {
 void* CacheBuilder::Reserve(size_t size) {
   if (size > capacity_) {
     // We don't care about the data when we are reserving space. We save memory
-    // by deleting the existing buffer first.
-    data_.reset(nullptr);
-    uint8_t* ptr = new (std::nothrow) uint8_t[size + kMinAlignment];
+    // by releasing the existing buffer first.
+    data_.reset();
+    capacity_ = 0;
+#if defined(__APPLE__)
+    // Use anonymous mmap/munmap on Apple platforms so large temporary staging
+    // buffers (for example, 128 MiB weight tensors) return immediately to the
+    // OS on StopBuildStep() instead of lingering in libmalloc's large-block
+    // cache. mmap returns page-aligned memory, which satisfies kMinAlignment.
+    void* mapped = mmap(nullptr, size, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, /*fd=*/-1, /*offset=*/0);
+    if (mapped == MAP_FAILED) {
+      return nullptr;
+    }
+    data_ = std::unique_ptr<uint8_t, StagingBufferDeleter>(
+        static_cast<uint8_t*>(mapped), StagingBufferDeleter{size});
+    capacity_ = size;
+    return mapped;
+#else
+    if (size > SIZE_MAX - kMinAlignment) {
+      return nullptr;
+    }
+    const size_t alloc_size = size + kMinAlignment;
+    uint8_t* ptr = new (std::nothrow) uint8_t[alloc_size];
     if (ptr == nullptr) {
       return nullptr;
     }
-    data_.reset(ptr);
+    data_ = std::unique_ptr<uint8_t, StagingBufferDeleter>(
+        ptr, StagingBufferDeleter{alloc_size});
     capacity_ = size;
+#endif
   }
+  if (data_ == nullptr) {
+    return nullptr;
+  }
+#if defined(__APPLE__)
+  return data_.get();
+#else
   return reinterpret_cast<void*>(
       Align(reinterpret_cast<size_t>(data_.get()), kMinAlignment));
+#endif
 }
 
 absl::Status CacheBuilder::Append(uint32_t global_tensor_id,
