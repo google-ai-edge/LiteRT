@@ -512,8 +512,9 @@ TEST(MoeInt8Test, EndToEndMatchesReferenceWithinOneBf16Ulp) {
 
       const ref::Weights ref_w{gate_w.data(), up_w.data(), down_w.data(),
                                gate_s.data(), up_s.data(), down_s.data()};
+      std::vector<float> half_gu;
       const std::vector<float> expected_hidden = ref::MoeInt8Hidden(
-          ToRefShape(shape), ref_w, act.data(), top_indices.data());
+          ToRefShape(shape), ref_w, act.data(), top_indices.data(), &half_gu);
       const std::vector<uint16_t> expected_out = ref::MoeInt8DownBf16(
           ToRefShape(shape), ref_w, expected_hidden.data(), top_indices.data(),
           top_weights.data(), expert_scale.data());
@@ -531,12 +532,19 @@ TEST(MoeInt8Test, EndToEndMatchesReferenceWithinOneBf16Ulp) {
         }
       }
       // Hidden rows match host-libm reference within FP32 transcendental ULP
-      // tolerance (device __expf/tanhf/erff vs host std::exp/tanh/erf).
+      // tolerance (device __expf/tanhf/erff vs host std::exp/tanh/erf). When
+      // g < 0, (1 + erf(g / sqrt(2))) or (1 + tanh(inner)) cancels near zero
+      // while a 1-2 ULP (2^-24..2^-23) difference in erff/tanhf scales by
+      // 0.5 * |g * u| (`half_gu[i]`). Bounding each element with `half_gu[i]`
+      // stays tight when |g * u| is small and exact under tail cancellation.
+      const float kFp32Ulp = std::ldexp(1.0f, -24);
       ASSERT_EQ(got_hidden.size(), expected_hidden.size());
+      ASSERT_EQ(half_gu.size(), expected_hidden.size());
       for (size_t i = 0; i < got_hidden.size(); ++i) {
-        EXPECT_NEAR(got_hidden[i], expected_hidden[i],
-                    1e-5f * std::fabs(expected_hidden[i]) + 1e-6f)
-            << "hidden i=" << i;
+        const float tol = 1e-5f * std::fabs(expected_hidden[i]) +
+                          4.0f * half_gu[i] * kFp32Ulp + 1e-6f;
+        EXPECT_NEAR(got_hidden[i], expected_hidden[i], tol)
+            << "hidden i=" << i << " half_gu=" << half_gu[i];
       }
       // Down + weighted combine matches the device hidden bit-for-bit, and
       // matches the host-libm end-to-end reference within 1 BF16 ULP (with a

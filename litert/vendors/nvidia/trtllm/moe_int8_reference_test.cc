@@ -284,19 +284,26 @@ TEST(MoeInt8ReferenceTest, OutOfRangeExpertIndicesZeroHiddenAndSkipCombine) {
   const Weights weights{gate_w.data(), up_w.data(), down_w.data(),
                         gate_s.data(), up_s.data(), down_s.data()};
 
+  std::vector<float> half_gu;
   const std::vector<float> hidden =
-      MoeInt8Hidden(shape, weights, act.data(), top_indices.data());
+      MoeInt8Hidden(shape, weights, act.data(), top_indices.data(), &half_gu);
+  ASSERT_EQ(half_gu.size(), hidden.size());
+  const float expected_valid_half_gu =
+      0.5f * std::fabs((16.0f * 127.0f * 0.01f) * (16.0f * -128.0f * 0.01f));
   for (int pair : {0, 1, 3, 4}) {
     for (int o = 0; o < shape.hidden_dim; ++o) {
-      EXPECT_EQ(
-          FloatBits(hidden[static_cast<size_t>(pair) * shape.hidden_dim + o]),
-          0x00000000u)
+      const size_t idx = static_cast<size_t>(pair) * shape.hidden_dim + o;
+      EXPECT_EQ(FloatBits(hidden[idx]), 0x00000000u)
+          << "pair=" << pair << " o=" << o;
+      EXPECT_EQ(FloatBits(half_gu[idx]), 0x00000000u)
           << "pair=" << pair << " o=" << o;
     }
   }
   for (int pair : {2, 5}) {
     for (int o = 0; o < shape.hidden_dim; ++o) {
-      EXPECT_NE(hidden[static_cast<size_t>(pair) * shape.hidden_dim + o], 0.0f)
+      const size_t idx = static_cast<size_t>(pair) * shape.hidden_dim + o;
+      EXPECT_NE(hidden[idx], 0.0f) << "pair=" << pair << " o=" << o;
+      EXPECT_FLOAT_EQ(half_gu[idx], expected_valid_half_gu)
           << "pair=" << pair << " o=" << o;
     }
   }

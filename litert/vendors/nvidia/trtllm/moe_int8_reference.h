@@ -134,14 +134,21 @@ inline float DotProductInt8InKernelOrder(const float* x, const int8_t* w,
 
 // Reference for LiteRtNvidiaLaunchMoeInt8Hidden: returns FP32 hidden
 // [rows * top_k, hidden_dim]. Out-of-range expert indices produce zero rows.
+// When `half_gu` is non-null, populates 0.5f * |g * u| per element (0.0f for
+// out-of-range rows), which bounds the sensitivity of Gelu(g, gate) * u to
+// FP32 ULP differences in erff/tanhf under negative-tail cancellation.
 inline std::vector<float> MoeInt8Hidden(const Shape& shape,
                                         const Weights& weights,
                                         const uint16_t* activation_bf16,
-                                        const int32_t* top_indices) {
+                                        const int32_t* top_indices,
+                                        std::vector<float>* half_gu = nullptr) {
   const size_t pairs =
       static_cast<size_t>(shape.rows) * static_cast<size_t>(shape.top_k);
-  std::vector<float> hidden(pairs * static_cast<size_t>(shape.hidden_dim),
-                            0.0f);
+  const size_t total = pairs * static_cast<size_t>(shape.hidden_dim);
+  std::vector<float> hidden(total, 0.0f);
+  if (half_gu != nullptr) {
+    half_gu->assign(total, 0.0f);
+  }
   std::vector<float> x_row(static_cast<size_t>(shape.model_dim));
   for (int r = 0; r < shape.rows; ++r) {
     const size_t act_base =
@@ -158,6 +165,10 @@ inline std::vector<float> MoeInt8Hidden(const Shape& shape,
       }
       float* out_row =
           hidden.data() + pair * static_cast<size_t>(shape.hidden_dim);
+      float* half_gu_row =
+          half_gu != nullptr
+              ? half_gu->data() + pair * static_cast<size_t>(shape.hidden_dim)
+              : nullptr;
       for (int o = 0; o < shape.hidden_dim; ++o) {
         const size_t weight_row =
             static_cast<size_t>(o) * shape.experts + expert;
@@ -172,6 +183,9 @@ inline std::vector<float> MoeInt8Hidden(const Shape& shape,
         const float g = g_sum * weights.gate_scale[weight_row];
         const float u = u_sum * weights.up_scale[weight_row];
         out_row[o] = Gelu(g, shape.gate) * u;
+        if (half_gu_row != nullptr) {
+          half_gu_row[o] = 0.5f * std::fabs(g * u);
+        }
       }
     }
   }
