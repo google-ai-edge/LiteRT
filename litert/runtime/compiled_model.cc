@@ -51,6 +51,19 @@
 #include <unistd.h>
 #endif  // !defined(LITERT_WINDOWS_OS)
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#include <malloc/malloc.h>
+#if TARGET_OS_OSX
+#include <fcntl.h>
+#include <libproc.h>
+#include <mach/vm_prot.h>
+#include <sys/mman.h>
+#include <sys/proc_info.h>
+#include <sys/stat.h>
+#endif  // TARGET_OS_OSX
+#endif  // defined(__APPLE__)
+
 #include "absl/functional/any_invocable.h"  // from @com_google_absl
 #include "litert/c/litert_layout.h"
 #include "litert/cc/internal/litert_consts.h"
@@ -65,6 +78,7 @@
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "flatbuffers/base.h"  // from @flatbuffers
 #include "litert/c/internal/litert_accelerator.h"
 #include "litert/c/internal/litert_delegate_wrapper.h"
 #include "litert/c/internal/litert_logging.h"
@@ -154,6 +168,182 @@ using litert::internal::ParseLiteRtRuntimeOptions;
 using litert::internal::TfLiteTensorIdentifier;
 
 namespace {
+#if defined(__APPLE__) && TARGET_OS_OSX
+// Tears down resident hardware PTEs for strictly interior page-aligned spans of
+// read-only FlatBuffer quantization parameter vectors (e.g. multi-hundred-MiB
+// per-channel scale / zero_point arrays in large embedding models) once
+// `InterpreterBuilder` has copied or compressed them onto the TFLite
+// interpreter. Uses `MAP_FIXED | MAP_PRIVATE` remap on verified private
+// file-backed mappings so virtual addresses remain valid for any future
+// re-fault without reverting COW modifications on unrelated pages.
+void EvictFlatBufferQuantizationPages(const tflite::Model* fb_model) {
+  if (fb_model == nullptr || fb_model->subgraphs() == nullptr) {
+    return;
+  }
+  const size_t page_size = static_cast<size_t>(getpagesize());
+  if (page_size == 0) {
+    return;
+  }
+  constexpr size_t kMinEvictBytes = 1024 * 1024;  // 1 MiB.
+
+  std::vector<std::pair<uintptr_t, uintptr_t>> intervals;
+  for (const auto* subgraph : *fb_model->subgraphs()) {
+    if (subgraph == nullptr || subgraph->tensors() == nullptr) {
+      continue;
+    }
+    for (const auto* tensor : *subgraph->tensors()) {
+      if (tensor == nullptr || tensor->quantization() == nullptr) {
+        continue;
+      }
+      const auto* quant = tensor->quantization();
+      if (quant->scale() != nullptr && quant->scale()->size() > 0) {
+        const size_t bytes =
+            static_cast<size_t>(quant->scale()->size()) * sizeof(float);
+        if (bytes >= page_size) {
+          const uintptr_t start =
+              reinterpret_cast<uintptr_t>(quant->scale()->data());
+          if (bytes <= std::numeric_limits<uintptr_t>::max() - start) {
+            intervals.emplace_back(start, start + bytes);
+          }
+        }
+      }
+      if (quant->zero_point() != nullptr && quant->zero_point()->size() > 0) {
+        const size_t bytes =
+            static_cast<size_t>(quant->zero_point()->size()) * sizeof(int64_t);
+        if (bytes >= page_size) {
+          const uintptr_t start =
+              reinterpret_cast<uintptr_t>(quant->zero_point()->data());
+          if (bytes <= std::numeric_limits<uintptr_t>::max() - start) {
+            intervals.emplace_back(start, start + bytes);
+          }
+        }
+      }
+    }
+  }
+  if (intervals.empty()) {
+    return;
+  }
+
+  absl::c_sort(intervals);
+  std::vector<std::pair<uintptr_t, uintptr_t>> merged;
+  merged.reserve(intervals.size());
+  for (const auto& interval : intervals) {
+    if (!merged.empty() && interval.first <= merged.back().second) {
+      merged.back().second = std::max(merged.back().second, interval.second);
+    } else {
+      merged.push_back(interval);
+    }
+  }
+
+  int cached_fd = -1;
+  uint64_t region_start = 0;
+  uint64_t region_end = 0;
+  uint64_t region_file_offset = 0;
+  int cached_prot = 0;
+  auto close_cached_fd = absl::MakeCleanup([&]() {
+    if (cached_fd >= 0) {
+      close(cached_fd);
+      cached_fd = -1;
+    }
+  });
+
+  size_t total_evicted_bytes = 0;
+  for (const auto& [raw_start, raw_end] : merged) {
+    const size_t rem = static_cast<size_t>(raw_start % page_size);
+    const size_t leading = rem == 0 ? 0 : page_size - rem;
+    if (leading >= raw_end - raw_start) {
+      continue;
+    }
+    const uintptr_t aligned_start = raw_start + leading;
+    const size_t aligned_len =
+        ((raw_end - aligned_start) / page_size) * page_size;
+    if (aligned_len < kMinEvictBytes) {
+      continue;
+    }
+    void* aligned_ptr = reinterpret_cast<void*>(aligned_start);
+    const uint64_t target_start = static_cast<uint64_t>(aligned_start);
+    const uint64_t target_end = target_start + aligned_len;
+
+    if (cached_fd >= 0 && target_start >= region_start &&
+        target_end <= region_end) {
+      const off_t file_offset = static_cast<off_t>(
+          region_file_offset + (target_start - region_start));
+      if (mmap(aligned_ptr, aligned_len, cached_prot, MAP_FIXED | MAP_PRIVATE,
+               cached_fd, file_offset) != MAP_FAILED) {
+        total_evicted_bytes += aligned_len;
+        continue;
+      }
+      close(cached_fd);
+      cached_fd = -1;
+    }
+
+    proc_regionwithpathinfo region_info{};
+    const int info_bytes =
+        proc_pidinfo(getpid(), PROC_PIDREGIONPATHINFO, target_start,
+                     &region_info, sizeof(region_info));
+    const uint32_t share_mode = region_info.prp_prinfo.pri_share_mode;
+    const bool is_private_mapping = share_mode != SM_SHARED &&
+                                    share_mode != SM_TRUESHARED &&
+                                    share_mode != SM_SHARED_ALIASED;
+    if (info_bytes != static_cast<int>(sizeof(region_info)) ||
+        region_info.prp_vip.vip_path[0] == '\0' || !is_private_mapping ||
+        target_start < region_info.prp_prinfo.pri_address ||
+        aligned_len > region_info.prp_prinfo.pri_size ||
+        target_start - region_info.prp_prinfo.pri_address >
+            region_info.prp_prinfo.pri_size - aligned_len) {
+      continue;
+    }
+    int new_prot = 0;
+    if (region_info.prp_prinfo.pri_protection & VM_PROT_READ) {
+      new_prot |= PROT_READ;
+    }
+    if (region_info.prp_prinfo.pri_protection & VM_PROT_WRITE) {
+      new_prot |= PROT_WRITE;
+    }
+    if (new_prot == 0) {
+      continue;
+    }
+    const int new_fd = open(region_info.prp_vip.vip_path, O_RDONLY);
+    if (new_fd < 0) {
+      continue;
+    }
+    struct stat file_stat{};
+    if (fstat(new_fd, &file_stat) != 0 ||
+        static_cast<uint32_t>(file_stat.st_dev) !=
+            region_info.prp_vip.vip_vi.vi_stat.vst_dev ||
+        static_cast<uint64_t>(file_stat.st_ino) !=
+            region_info.prp_vip.vip_vi.vi_stat.vst_ino) {
+      close(new_fd);
+      continue;
+    }
+    const off_t file_offset =
+        static_cast<off_t>(region_info.prp_prinfo.pri_offset +
+                           (target_start - region_info.prp_prinfo.pri_address));
+    if (mmap(aligned_ptr, aligned_len, new_prot, MAP_FIXED | MAP_PRIVATE,
+             new_fd, file_offset) == MAP_FAILED) {
+      close(new_fd);
+      continue;
+    }
+    if (cached_fd >= 0) {
+      close(cached_fd);
+    }
+    cached_fd = new_fd;
+    region_start = region_info.prp_prinfo.pri_address;
+    region_end =
+        region_info.prp_prinfo.pri_address + region_info.prp_prinfo.pri_size;
+    region_file_offset = region_info.prp_prinfo.pri_offset;
+    cached_prot = new_prot;
+    total_evicted_bytes += aligned_len;
+  }
+
+  if (total_evicted_bytes > 0) {
+    LITERT_LOG(LITERT_INFO,
+               "Evicted %zu MiB of parsed FlatBuffer quantization pages.",
+               total_evicted_bytes / (1024 * 1024));
+  }
+}
+#endif  // defined(__APPLE__) && TARGET_OS_OSX
+
 struct ModelSourceInfo {
   int fd = -1;
   size_t file_offset = 0;
@@ -573,11 +763,160 @@ LiteRtCompiledModelT::LiteRtCompiledModelT(LiteRtEnvironmentT* env)
     : env_(env) {}
 
 LiteRtCompiledModelT::~LiteRtCompiledModelT() {
+  DetachBorrowedFlatBufferScales();
   if (profiler_ != nullptr) {
     profiler_->TriggerHook(kLiteRtHookTypeStopAndProcess, nullptr, 0);
     delete profiler_;
     profiler_ = nullptr;
   }
+}
+
+void LiteRtCompiledModelT::BorrowLargeFlatBufferQuantizationScales() {
+#if (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) || \
+    defined(_WIN32)
+  static_assert(sizeof(flatbuffers::uoffset_t) == sizeof(int),
+                "flatbuffers::uoffset_t and TfLiteFloatArray::size must match");
+  static_assert(offsetof(TfLiteFloatArray, size) == 0,
+                "TfLiteFloatArray::size must be at offset 0");
+  static_assert(offsetof(TfLiteFloatArray, data) == sizeof(int),
+                "TfLiteFloatArray::data must immediately follow size");
+
+  if (fb_model_ == nullptr || interp_ == nullptr) {
+    return;
+  }
+  const tflite::Model* fb_model = fb_model_->GetModel();
+  if (fb_model == nullptr || fb_model->subgraphs() == nullptr) {
+    return;
+  }
+  const auto* fb_subgraphs = fb_model->subgraphs();
+  if (interp_->subgraphs_size() != fb_subgraphs->size()) {
+    return;
+  }
+
+  // Only borrow large per-channel scale tables (>= 256 KiB, e.g. multi-million
+  // row embedding tables) so small tensors keep their normal heap copies.
+  constexpr size_t kMinBorrowScaleElements = 65536;
+  size_t total_freed_bytes = 0;
+
+  for (size_t sg_idx = 0; sg_idx < fb_subgraphs->size(); ++sg_idx) {
+    const auto* fb_subgraph = fb_subgraphs->Get(sg_idx);
+    tflite::Subgraph* tfl_subgraph =
+        interp_->subgraph(static_cast<int>(sg_idx));
+    if (fb_subgraph == nullptr || fb_subgraph->tensors() == nullptr ||
+        tfl_subgraph == nullptr) {
+      continue;
+    }
+    const auto* fb_tensors = fb_subgraph->tensors();
+    if (tfl_subgraph->tensors_size() < fb_tensors->size()) {
+      continue;
+    }
+    for (size_t t_idx = 0; t_idx < fb_tensors->size(); ++t_idx) {
+      const auto* fb_tensor = fb_tensors->Get(t_idx);
+      if (fb_tensor == nullptr || fb_tensor->quantization() == nullptr) {
+        continue;
+      }
+      if (fb_tensor->buffer() == 0 && fb_tensor->external_buffer() == 0) {
+        continue;
+      }
+      const auto* fb_quant = fb_tensor->quantization();
+      const auto* fb_scale = fb_quant->scale();
+      if (fb_scale == nullptr || fb_scale->size() < kMinBorrowScaleElements ||
+          fb_scale->size() >
+              static_cast<size_t>(std::numeric_limits<int>::max())) {
+        continue;
+      }
+      if (reinterpret_cast<uintptr_t>(fb_scale) % alignof(TfLiteFloatArray) !=
+          0) {
+        continue;
+      }
+      if (reinterpret_cast<const uint8_t*>(fb_scale->data()) !=
+          reinterpret_cast<const uint8_t*>(fb_scale) +
+              offsetof(TfLiteFloatArray, data)) {
+        continue;
+      }
+
+      TfLiteTensor* tfl_tensor = tfl_subgraph->tensor(static_cast<int>(t_idx));
+      if (tfl_tensor == nullptr ||
+          tfl_tensor->quantization.type != kTfLiteAffineQuantization ||
+          tfl_tensor->quantization.params == nullptr) {
+        continue;
+      }
+      if (tfl_tensor->name != nullptr && fb_tensor->name() != nullptr &&
+          std::strcmp(tfl_tensor->name, fb_tensor->name()->c_str()) != 0) {
+        continue;
+      }
+      auto* affine = reinterpret_cast<TfLiteAffineQuantization*>(
+          tfl_tensor->quantization.params);
+      const int expected_size = static_cast<int>(fb_scale->size());
+      if (affine->scale == nullptr || affine->scale->size != expected_size ||
+          affine->quantized_dimension != fb_quant->quantized_dimension()) {
+        continue;
+      }
+      const float first_fb = fb_scale->Get(0);
+      const float last_fb = fb_scale->Get(expected_size - 1);
+      if (std::memcmp(&affine->scale->data[0], &first_fb, sizeof(float)) != 0 ||
+          std::memcmp(&affine->scale->data[expected_size - 1], &last_fb,
+                      sizeof(float)) != 0) {
+        continue;
+      }
+
+      auto* borrowed = const_cast<TfLiteFloatArray*>(
+          reinterpret_cast<const TfLiteFloatArray*>(fb_scale));
+      if (borrowed->size != expected_size) {
+        continue;
+      }
+      TfLiteFloatArray* old_scale = affine->scale;
+      affine->scale = borrowed;
+      borrowed_flatbuffer_scales_.push_back(BorrowedFlatBufferScale{
+          .subgraph_index = static_cast<int>(sg_idx),
+          .tensor_index = static_cast<int>(t_idx),
+          .borrowed_scale = borrowed,
+      });
+      TfLiteFloatArrayFree(old_scale);
+      total_freed_bytes += static_cast<size_t>(expected_size) * sizeof(float);
+    }
+  }
+
+  if (total_freed_bytes > 0) {
+#if defined(__APPLE__)
+    malloc_zone_pressure_relief(nullptr, 0);
+#endif  // defined(__APPLE__)
+    LITERT_LOG(LITERT_INFO,
+               "Borrowed %zu KiB of FlatBuffer quantization scales zero-copy "
+               "(%zu tensors).",
+               total_freed_bytes / 1024, borrowed_flatbuffer_scales_.size());
+  }
+#endif  // little-endian
+}
+
+void LiteRtCompiledModelT::DetachBorrowedFlatBufferScales() {
+  if (interp_ == nullptr) {
+    borrowed_flatbuffer_scales_.clear();
+    return;
+  }
+  for (const BorrowedFlatBufferScale& entry : borrowed_flatbuffer_scales_) {
+    if (entry.subgraph_index < 0 ||
+        entry.subgraph_index >= interp_->subgraphs_size()) {
+      continue;
+    }
+    tflite::Subgraph* subgraph = interp_->subgraph(entry.subgraph_index);
+    if (subgraph == nullptr || entry.tensor_index < 0 ||
+        entry.tensor_index >= subgraph->tensors_size()) {
+      continue;
+    }
+    TfLiteTensor* tensor = subgraph->tensor(entry.tensor_index);
+    if (tensor == nullptr ||
+        tensor->quantization.type != kTfLiteAffineQuantization ||
+        tensor->quantization.params == nullptr) {
+      continue;
+    }
+    auto* affine = reinterpret_cast<TfLiteAffineQuantization*>(
+        tensor->quantization.params);
+    if (affine->scale == entry.borrowed_scale) {
+      affine->scale = nullptr;
+    }
+  }
+  borrowed_flatbuffer_scales_.clear();
 }
 
 LiteRtProfilerT* LiteRtCompiledModelT::GetOrCreateProfiler() {
@@ -771,6 +1110,10 @@ Expected<void> LiteRtCompiledModelT::InitializeRuntime(
     return Unexpected(kLiteRtStatusErrorRuntimeFailure,
                       "Failed to build TFL interpreter");
   }
+  BorrowLargeFlatBufferQuantizationScales();
+#if defined(__APPLE__) && TARGET_OS_OSX
+  EvictFlatBufferQuantizationPages(fb_model_->GetModel());
+#endif  // defined(__APPLE__) && TARGET_OS_OSX
   interp_->SetNumThreads(num_threads);
 
   if (jit_compilation_options) {
