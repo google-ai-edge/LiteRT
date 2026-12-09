@@ -84,6 +84,19 @@ TEST(CpuOptions, SetAndGetEnableYNNPackWorks) {
   EXPECT_THAT(options.GetEnableYNNPack(), IsOkAndHolds(true));
 }
 
+TEST(CpuOptions, CheckYNNPackStaticShapeDefaultValue) {
+  LITERT_ASSERT_OK_AND_ASSIGN(CpuOptions options, CpuOptions::Create());
+
+  EXPECT_THAT(options.GetYNNPackStaticShape(), IsOkAndHolds(true));
+}
+
+TEST(CpuOptions, SetAndGetYNNPackStaticShapeWorks) {
+  LITERT_ASSERT_OK_AND_ASSIGN(CpuOptions options, CpuOptions::Create());
+
+  LITERT_EXPECT_OK(options.SetYNNPackStaticShape(false));
+  EXPECT_THAT(options.GetYNNPackStaticShape(), IsOkAndHolds(false));
+}
+
 TEST(CpuOptions, SetAndGetNumThreadsWorks) {
   LITERT_ASSERT_OK_AND_ASSIGN(CpuOptions options, CpuOptions::Create());
 
