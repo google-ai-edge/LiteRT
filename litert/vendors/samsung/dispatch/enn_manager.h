@@ -43,6 +43,8 @@ class EnnManager {
   EnnManager& operator=(EnnManager&&) = delete;
 
   static Expected<EnnManager::UniquePtr> Create();
+  // Dependency-injection entry point for custom ENN API tables.
+  static EnnManager::UniquePtr CreateWithApi(PublicApi api);
 
   const PublicApi& Api() const;
   ~EnnManager();
