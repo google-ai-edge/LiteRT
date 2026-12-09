@@ -343,4 +343,155 @@ BuildSubgraphsWithSpecializedShapes(
   return results;
 }
 
+namespace {
+
+// A signature to append: what is needed from its source and its shapes.
+struct NewSignature {
+  std::string key;
+  std::vector<std::string> input_names;
+  std::vector<std::string> output_names;
+  std::vector<const LiteRtTensorT*> source_input_tensors;
+  std::vector<const LiteRtTensorT*> source_output_tensors;
+  std::vector<std::vector<int32_t>> input_dims;
+  std::vector<std::vector<int32_t>> output_dims;
+};
+
+// Whether MakeClone() can copy the quantization parameters of `tensor`.
+bool HasSupportedQuantization(const LiteRtTensorT& tensor) {
+  switch (tensor.Qparams().first) {
+    case kLiteRtQuantizationNone:
+    case kLiteRtQuantizationPerTensor:
+    case kLiteRtQuantizationPerChannel:
+      return true;
+    case kLiteRtQuantizationBlockWise: {
+      // Its scales and zero points are tensors, which are copied as well.
+      const auto& block_wise = tensor.Qparams().second.block_wise;
+      return (block_wise.scales == nullptr ||
+              HasSupportedQuantization(*block_wise.scales)) &&
+             (block_wise.zero_points == nullptr ||
+              HasSupportedQuantization(*block_wise.zero_points));
+    }
+    default:
+      return false;
+  }
+}
+
+// Checks that a copy of `source` can get the shape `dims`.
+Expected<void> CheckTensorWithShape(absl::string_view new_key,
+                                    const LiteRtTensorT& source,
+                                    absl::Span<const int32_t> dims) {
+  if (source.Type().first != kLiteRtRankedTensorType &&
+      source.Type().first != kLiteRtUnrankedTensorType) {
+    return Fail(kLiteRtStatusErrorUnsupported, new_key,
+                "unsupported tensor type of ", source.Name());
+  }
+  if (!HasSupportedQuantization(source)) {
+    return Fail(kLiteRtStatusErrorUnsupported, new_key,
+                "unsupported quantization of ", source.Name());
+  }
+  if (dims.size() > LITERT_TENSOR_MAX_RANK) {
+    return Invalid(new_key, "the rank is too high for ", source.Name());
+  }
+  return {};
+}
+
+// Adds to `subgraph` a copy of `source`, which CheckTensorWithShape() accepted,
+// that has the shape `dims`. The copy owns its quantization parameters.
+Expected<LiteRtTensor> AddTensorWithShape(LiteRtSubgraphT& subgraph,
+                                          const LiteRtTensorT& source,
+                                          absl::Span<const int32_t> dims) {
+  const LiteRtElementType element_type =
+      source.Type().first == kLiteRtRankedTensorType
+          ? source.Type().second.ranked_tensor_type.element_type
+          : source.Type().second.unranked_tensor_type.element_type;
+  LITERT_ASSIGN_OR_RETURN(LiteRtTensorT * tensor, MakeClone(subgraph, source));
+  tensor->SetType(MakeRankedTensorType(element_type, dims));
+  return tensor;
+}
+
+}  // namespace
+
+Expected<void> AppendSignaturesWithSpecializedShapes(
+    LiteRtModelT& model,
+    const std::vector<SubgraphWithSpecializedShapes>& specializations,
+    SpecializedShapeFn shape_of) {
+  // Everything that can fail is done before `model` is changed, so that a
+  // failure leaves it as it was.
+  std::vector<NewSignature> new_signatures;
+  new_signatures.reserve(specializations.size());
+  for (const SubgraphWithSpecializedShapes& specialization : specializations) {
+    const tflite::InterpreterBuilder::SubgraphSpecialization& spec =
+        specialization.subgraph;
+    NewSignature new_signature;
+    new_signature.key = spec.signature_key;
+    if (new_signature.key.empty()) {
+      return Invalid(new_signature.key, "the new signature key is empty");
+    }
+    bool key_is_taken = model.FindSignature(new_signature.key).HasValue();
+    for (const NewSignature& other : new_signatures) {
+      key_is_taken |= other.key == new_signature.key;
+    }
+    if (key_is_taken) {
+      return Invalid(new_signature.key,
+                     "there already is a signature with this key");
+    }
+    LITERT_ASSIGN_OR_RETURN(const LiteRtSignatureT& source_signature,
+                            model.FindSignature(spec.source_signature_key));
+    new_signature.input_names = source_signature.InputNames();
+    new_signature.output_names = source_signature.OutputNames();
+    for (size_t i = 0; i < new_signature.input_names.size(); ++i) {
+      const LiteRtTensorT* source_tensor = source_signature.GetInputTensor(i);
+      LITERT_ASSIGN_OR_RETURN(
+          std::vector<int32_t> specialized_dims,
+          shape_of(new_signature.key, new_signature.input_names[i],
+                   /*is_input=*/true));
+      LITERT_RETURN_IF_ERROR(CheckTensorWithShape(
+          new_signature.key, *source_tensor, specialized_dims));
+      new_signature.source_input_tensors.push_back(source_tensor);
+      new_signature.input_dims.push_back(std::move(specialized_dims));
+    }
+    for (size_t i = 0; i < new_signature.output_names.size(); ++i) {
+      const LiteRtTensorT* source_tensor = source_signature.GetOutputTensor(i);
+      LITERT_ASSIGN_OR_RETURN(
+          std::vector<int32_t> specialized_dims,
+          shape_of(new_signature.key, new_signature.output_names[i],
+                   /*is_input=*/false));
+      LITERT_RETURN_IF_ERROR(CheckTensorWithShape(
+          new_signature.key, *source_tensor, specialized_dims));
+      new_signature.source_output_tensors.push_back(source_tensor);
+      new_signature.output_dims.push_back(std::move(specialized_dims));
+    }
+    new_signatures.push_back(std::move(new_signature));
+  }
+
+  for (NewSignature& new_signature : new_signatures) {
+    LiteRtSubgraphT& subgraph = model.EmplaceSubgraph();
+    std::vector<LiteRtTensor> input_tensors;
+    input_tensors.reserve(new_signature.input_names.size());
+    for (size_t i = 0; i < new_signature.input_names.size(); ++i) {
+      LITERT_ASSIGN_OR_RETURN(
+          LiteRtTensor tensor,
+          AddTensorWithShape(subgraph, *new_signature.source_input_tensors[i],
+                             new_signature.input_dims[i]));
+      subgraph.Inputs().push_back(tensor);
+      input_tensors.push_back(tensor);
+    }
+    std::vector<LiteRtTensor> output_tensors;
+    output_tensors.reserve(new_signature.output_names.size());
+    for (size_t i = 0; i < new_signature.output_names.size(); ++i) {
+      LITERT_ASSIGN_OR_RETURN(
+          LiteRtTensor tensor,
+          AddTensorWithShape(subgraph, *new_signature.source_output_tensors[i],
+                             new_signature.output_dims[i]));
+      subgraph.Outputs().push_back(tensor);
+      output_tensors.push_back(tensor);
+    }
+    model.EmplaceSignature(
+        &subgraph, std::move(new_signature.input_names),
+        std::move(input_tensors), std::move(new_signature.output_names),
+        std::move(output_tensors), std::move(new_signature.key));
+  }
+  return {};
+}
+
 }  // namespace litert::internal
