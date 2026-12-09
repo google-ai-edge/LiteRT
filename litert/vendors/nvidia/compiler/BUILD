@@ -959,6 +959,61 @@ cc_test(
     ]
 ]
 
+# Whole-graph CUDA graph capture tests for odml.rotated_linear, isolating each
+# lowered construct under TensorRT-RTX's kWHOLE_GRAPH_CAPTURE strategy.
+[
+    cc_test(
+        name = "rotated_linear_graph_capture" + suffix + "_test",
+        srcs = ["rotated_linear_graph_capture_test.cc"],
+        env = env,
+        tags = [
+            "exclusive",
+            "manual",
+            "requires-gpu",
+        ],
+        target_compatible_with = select({
+            "//litert:linux_x86_64": [],
+            "//litert:windows": [],
+            "//litert:linux_aarch64": [],
+            "//conditions:default": ["@platforms//:incompatible"],
+        }),
+        deps = [
+            ":decomposition_source",
+            ":rotated_linear_graph_cases",
+            ":rotated_linear_op",
+            ":rotated_linear_reference",
+            ":rotated_linear_test_model",
+            ":tensorrt_graph_builder",
+            "//litert/c/internal:litert_compiler_context",
+            "//litert/compiler/cc:litert_model",
+            "//litert/core/model",
+            "//litert/vendors/nvidia:tensorrt_logger",
+            "@com_google_googletest//:gtest_main",
+            "@local_cuda//:cuda_headers",
+            "@local_cuda//:cuda_runtime",
+            "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+            "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+        ],
+    )
+    for suffix, env in [
+        (
+            "",
+            {
+                "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+                "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+            },
+        ),
+        (
+            "_float_form",
+            {
+                "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+                "LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_DYNAMIC_INT8": "float",
+                "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+            },
+        ),
+    ]
+]
+
 cc_library(
     name = "tensorrt_graph_builder",
     srcs = [

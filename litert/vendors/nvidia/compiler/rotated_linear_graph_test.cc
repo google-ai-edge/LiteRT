@@ -24,7 +24,9 @@
 // TensorRT's layers (LITERT_NVIDIA_TENSORRT_PREDEQUANTIZE_FC_WEIGHTS=0), and
 // the composite declined (LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR=0).
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -294,8 +296,26 @@ void RunAndCompare(const Case& c) {
     const std::vector<float> expected = c.Expected(ProcessForm(), copy);
     ASSERT_EQ(y.size(), expected.size());
     const float tolerance = c.tolerance() * LargestMagnitude(expected);
-    for (size_t i = 0; i < y.size(); ++i) {
-      ASSERT_NEAR(y[i], expected[i], tolerance) << "at " << i;
+    if (c.spec.out_scale > 0.0f) {
+      reference::Linear unquantized = ReferenceOf(c.spec, copy);
+      unquantized.out_scale = 0.0f;
+      const std::vector<float> v =
+          reference::Evaluate(unquantized, c.x, c.rows(), ProcessForm());
+      ASSERT_EQ(v.size(), y.size());
+      const float step = c.spec.out_scale;
+      for (size_t i = 0; i < y.size(); ++i) {
+        const float grid = y[i] / step;
+        ASSERT_NEAR(grid, std::round(grid), 1e-3f) << "off grid at " << i;
+        ASSERT_GE(std::round(grid), -128.0f) << "at " << i;
+        ASSERT_LE(std::round(grid), 127.0f) << "at " << i;
+        const float clamped =
+            std::min(std::max(v[i], -128.0f * step), 127.0f * step);
+        ASSERT_NEAR(y[i], clamped, 0.5f * step + tolerance) << "at " << i;
+      }
+    } else {
+      for (size_t i = 0; i < y.size(); ++i) {
+        ASSERT_NEAR(y[i], expected[i], tolerance) << "at " << i;
+      }
     }
     const reference::Linear linear = ReferenceOf(c.spec, copy);
     if (linear.d > 1) {

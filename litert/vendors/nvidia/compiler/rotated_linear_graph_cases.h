@@ -501,10 +501,51 @@ inline std::vector<Case> SharedCases() {
   return cases;
 }
 
+inline Case CaptureControlOneRow() {
+  return MakeCase("capture control int4 unrotated 1 row", Base(0, 1), 501);
+}
+
+inline Case CaptureControl128Rows() {
+  Spec spec = Base(0, 128);
+  spec.weight = {tflite::TensorType_INT4, Record::kBlocksOf32};
+  return MakeCase("capture control int4 block32 unrotated 128 rows", spec, 502);
+}
+
+inline Case CaptureTensorRtInt4128Rows() {
+  return MakeCase("capture tensorrt int4 unrotated 128 rows", Base(0, 128),
+                  503);
+}
+
+inline Case CaptureCenteredInt2128Rows() {
+  Spec spec = Base(0, 128);
+  spec.weight = Int2PerRow();
+  return MakeCase("capture centered int2 unrotated 128 rows", spec, 504);
+}
+
+inline Case CaptureRotatedOneRow() {
+  return MakeCase("capture rot_d+rot_m 1 row", Base(2, 1), 505);
+}
+
+inline Case CaptureRotated128Rows() {
+  Spec spec = Base(2, 128);
+  spec.weight = {tflite::TensorType_INT4, Record::kBlocksOf32};
+  return MakeCase("capture rot_d+rot_m 128 rows", spec, 506);
+}
+
+// Isolated single-construct cases for CUDA graph capture diagnostics and
+// regression testing.
+inline std::vector<Case> CaptureCases() {
+  return {
+      CaptureControlOneRow(),       CaptureControl128Rows(),
+      CaptureTensorRtInt4128Rows(), CaptureCenteredInt2128Rows(),
+      CaptureRotatedOneRow(),       CaptureRotated128Rows(),
+  };
+}
+
 inline std::vector<Case> AllCases() {
   std::vector<Case> cases = MatrixCases();
-  for (auto more :
-       {CenteredCases(), OperandCases(), ShapeCases(), SharedCases()}) {
+  for (auto more : {CenteredCases(), OperandCases(), ShapeCases(),
+                    SharedCases(), CaptureCases()}) {
     cases.insert(cases.end(), more.begin(), more.end());
   }
   return cases;
