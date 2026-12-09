@@ -53,18 +53,12 @@
 #include "common/bstorm_util_litert.h"
 #include "flatbuf/bstorm_flatbuf.h"
 
-template <typename TensorContainer>
-static unsigned bstorm_LiteRt_update_max_blob(const TensorContainer& tensors,
-                                              unsigned max_blob) {
-  for (unsigned i = 0; i < (unsigned)tensors.size(); i++) {
-    uint32_t tensor_index;
-    LiteRtTensor tensor = tensors[i].Get();
-    LiteRtGetTensorIndex(tensor, &tensor_index);
-    if (tensor_index > 0 && tensor_index > (int)max_blob) {
-      max_blob = tensor_index;
-    }
-  }
-  return max_blob;
+// Tensor indices are local to their source subgraph and can overlap after
+// composite subgraphs are inlined.
+int bstorm_LiteRt_compiler_graph::blob_id(LiteRtTensor tensor) {
+  return blob_ids_
+      .try_emplace(tensor, static_cast<int>(blob_ids_.size()))
+      .first->second;
 }
 
 bstorm_LiteRt_compiler_graph::~bstorm_LiteRt_compiler_graph() {
@@ -82,21 +76,27 @@ bstorm_result bstorm_LiteRt_compiler_graph::create_graph(
     LiteRtSubgraph subgraph) {
   bstorm_result rc = BSTORM_RESULT_INITIALIZER();
   const litert::Subgraph sg(subgraph);
-  uint32_t tensor_index;
   unsigned nodes_count = 0;
-  unsigned max_blob = 0;
+
+  const auto index_tensors = [this](const auto& tensors) {
+    for (const auto& tensor : tensors) {
+      blob_id(tensor.Get());
+    }
+  };
 
   B_STORM_PRECONDITION(rc, subgraph_ == nullptr, err_exists);
 
   // Discover number of nodes/tensors for bstorm graph
   for (const auto& op : sg.Ops()) {
     nodes_count++;
-    max_blob = bstorm_LiteRt_update_max_blob(op.Inputs(), max_blob);
-    max_blob = bstorm_LiteRt_update_max_blob(op.Outputs(), max_blob);
+    index_tensors(op.Inputs());
+    index_tensors(op.Outputs());
   }
+  index_tensors(sg.Inputs());
+  index_tensors(sg.Outputs());
 
   // Create Bstorm graph
-  org_blobs_count_ = max_blob + 1;
+  org_blobs_count_ = static_cast<unsigned>(blob_ids_.size());
   B_STORM_CHECKED_NULL_CALL(rc, bstorm_graph_, bstorm_Graph_Create,
                             (nodes_count, org_blobs_count_), err_create);
   B_STORM_DEBUG("BstormGraph:%p nodes:%u blobs:%u", (void*)bstorm_graph_,
@@ -113,14 +113,10 @@ bstorm_result bstorm_LiteRt_compiler_graph::create_graph(
     std::vector<int> output_indices;
 
     for (const auto& input : sg.Inputs()) {
-      B_STORM_CHECKED_LITERT_CALL(rc, LiteRtGetTensorIndex,
-                                  (input.Get(), &tensor_index), err_convert);
-      input_indices.push_back(tensor_index);
+      input_indices.push_back(blob_id(input.Get()));
     }
     for (const auto& output : sg.Outputs()) {
-      B_STORM_CHECKED_LITERT_CALL(rc, LiteRtGetTensorIndex,
-                                  (output.Get(), &tensor_index), err_convert);
-      output_indices.push_back(tensor_index);
+      output_indices.push_back(blob_id(output.Get()));
     }
     B_STORM_CHECKED_CALL(
         rc, bstorm_Graph_SetInputAndOutput,

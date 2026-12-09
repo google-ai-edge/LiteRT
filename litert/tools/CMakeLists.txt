@@ -379,6 +379,32 @@ else()
     )
 endif()
 
+# dump_model_simple: lists signatures, inputs and outputs using the C++ API.
+add_executable(dump_model_simple
+    dump_model_simple.cc
+)
+
+target_include_directories(dump_model_simple
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/..
+        ${CMAKE_CURRENT_SOURCE_DIR}/../..
+        ${TENSORFLOW_SOURCE_DIR}
+)
+
+target_link_libraries(dump_model_simple
+    PRIVATE
+        Threads::Threads
+        tensorflow-lite
+        "-Wl,--start-group"
+        ${ABSEIL_TOOL_LIBS}
+        litert_cc_api
+        litert_c_api
+        litert_core
+        litert_core_model
+        "-Wl,--end-group"
+        ${CMAKE_DL_LIBS}
+)
+
 # apply_plugin
 add_executable(apply_plugin_main
     apply_plugin_main.cc
@@ -484,6 +510,31 @@ else()
             ${CMAKE_DL_LIBS}
     )
 endif()
+
+# apply_input_shapes_main
+add_executable(apply_input_shapes_main
+    apply_input_shapes_main.cc
+)
+
+target_include_directories(apply_input_shapes_main
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/..
+        ${CMAKE_CURRENT_SOURCE_DIR}/../..
+        ${TENSORFLOW_SOURCE_DIR}
+)
+
+target_link_libraries(apply_input_shapes_main
+    PRIVATE
+        "-Wl,--start-group"
+        litert_core
+        litert_core_model
+        ${ABSEIL_TOOL_LIBS}
+        ${LITERT_TOOL_COMMON_LIBS}
+        "-Wl,--end-group"
+        tensorflow-lite
+        Threads::Threads
+        ${CMAKE_DL_LIBS}
+)
 
 # extract_bytecode
 add_executable(extract_bytecode
@@ -593,6 +644,6 @@ if(LITERT_PLATFORM_ANDROID)
 endif()
 
 # Install targets
-install(TARGETS run_model analyze_model apply_plugin_main extract_bytecode
+install(TARGETS run_model analyze_model apply_plugin_main apply_input_shapes_main extract_bytecode dump_model_simple
     RUNTIME DESTINATION bin
 )
