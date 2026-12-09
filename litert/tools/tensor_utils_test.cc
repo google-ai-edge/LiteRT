@@ -491,7 +491,9 @@ TEST(TensorUtilsTest, FillInputBuffersWithCustomDataMismatchedBufferCount) {
               IsError(kLiteRtStatusErrorInvalidArgument));
 }
 
-TEST(TensorUtilsTest, WriteOutputBuffersToFilesSuccess) {
+class WriteOutputBuffersTest : public ::testing::TestWithParam<bool> {};
+
+TEST_P(WriteOutputBuffersTest, WritesOnlyPackedTensorBytes) {
   LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
   LITERT_ASSERT_OK_AND_ASSIGN(
       auto compiled_model,
@@ -511,10 +513,34 @@ TEST(TensorUtilsTest, WriteOutputBuffersToFilesSuccess) {
   // Fill each output buffer with a distinct known byte pattern.
   std::vector<std::vector<char>> expected_bytes(output_buffers.size());
   for (size_t i = 0; i < output_buffers.size(); ++i) {
-    LITERT_ASSERT_OK_AND_ASSIGN(size_t size, output_buffers[i].Size());
-    expected_bytes[i].assign(size, static_cast<char>(i + 1));
-    LITERT_EXPECT_OK(
-        FillBufferWithCustomData(output_buffers[i], expected_bytes[i]));
+    LITERT_ASSERT_OK_AND_ASSIGN(size_t packed_size,
+                                output_buffers[i].PackedSize());
+    expected_bytes[i].assign(packed_size, static_cast<char>(i + 1));
+
+    if (GetParam()) {
+      LITERT_ASSERT_OK_AND_ASSIGN(auto tensor_type,
+                                  output_buffers[i].TensorType());
+      LITERT_ASSERT_OK_AND_ASSIGN(
+          output_buffers[i],
+          TensorBuffer::CreateManaged(env, TensorBufferType::kHostMemory,
+                                      tensor_type, packed_size + 64));
+      LITERT_ASSERT_OK_AND_ASSIGN(size_t allocation_size,
+                                  output_buffers[i].Size());
+      ASSERT_GT(allocation_size, packed_size);
+      LITERT_ASSERT_OK_AND_ASSIGN(size_t padded_packed_size,
+                                  output_buffers[i].PackedSize());
+      ASSERT_EQ(padded_packed_size, packed_size);
+      std::vector<char> storage(allocation_size, 0);
+      std::copy(expected_bytes[i].begin(), expected_bytes[i].end(),
+                storage.begin());
+      LITERT_ASSERT_OK_AND_ASSIGN(
+          auto* data, output_buffers[i].Lock(TensorBuffer::LockMode::kWrite));
+      std::memcpy(data, storage.data(), storage.size());
+      LITERT_ASSERT_OK(output_buffers[i].Unlock());
+    } else {
+      LITERT_EXPECT_OK(
+          FillBufferWithCustomData(output_buffers[i], expected_bytes[i]));
+    }
   }
 
   LITERT_ASSERT_OK_AND_ASSIGN(auto temp_dir,
@@ -522,7 +548,7 @@ TEST(TensorUtilsTest, WriteOutputBuffersToFilesSuccess) {
   LITERT_EXPECT_OK(WriteOutputBuffersToFiles(
       compiled_model, /*signature_index=*/0, output_buffers, temp_dir.Str()));
 
-  // Every output must ba a "<name>.raw" file with the exact bytes.
+  // Every output must be a "<name>.raw" file with the exact bytes.
   for (size_t i = 0; i < output_names.size(); ++i) {
     const auto& name = output_names[i];
     std::string file_path =
@@ -534,6 +560,9 @@ TEST(TensorUtilsTest, WriteOutputBuffersToFilesSuccess) {
     EXPECT_EQ(read_bytes, expected_bytes[i]);
   }
 }
+
+INSTANTIATE_TEST_SUITE_P(HostBuffers, WriteOutputBuffersTest,
+                         ::testing::Bool());
 
 TEST(TensorUtilsTest, WriteOutputBuffersToFilesUnwritableDir) {
   LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));

@@ -331,7 +331,7 @@ Expected<void> WriteOutputBuffersToFiles(
   for (size_t i = 0; i < output_names.size(); ++i) {
     const auto output_name = output_names[i];
     auto& output_buffer = output_buffers[i];
-    LITERT_ASSIGN_OR_RETURN(size_t buffer_size, output_buffer.Size());
+    LITERT_ASSIGN_OR_RETURN(size_t buffer_size, output_buffer.PackedSize());
     LITERT_ASSIGN_OR_RETURN(void* host_mem_addr,
                             output_buffer.Lock(TensorBuffer::LockMode::kRead));
     absl::Cleanup unlock = [&output_buffer] { output_buffer.Unlock(); };
