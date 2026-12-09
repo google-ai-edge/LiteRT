@@ -27,6 +27,7 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+#include "absl/debugging/leak_check.h"  // from @com_google_absl
 #include "cuda_runtime_api.h"
 #include "litert/c/internal/litert_compiler_context.h"
 #include "litert/compiler/cc/litert_model.h"
@@ -238,33 +239,40 @@ void VerifyWholeGraphCapture(const Case& c) {
 
   // 2. Whole-graph CUDA graph capture execution (as dispatch configures it):
   // call 0 = plain, call 1 = capture, call 2 = replay.
-  std::unique_ptr<nvinfer1::IRuntimeConfig> runtime_config(
-      engine->createRuntimeConfig());
-  ASSERT_NE(runtime_config, nullptr);
-  ASSERT_TRUE(runtime_config->setCudaGraphStrategy(
-      nvinfer1::CudaGraphStrategy::kWHOLE_GRAPH_CAPTURE));
-  std::unique_ptr<nvinfer1::IExecutionContext> captured(
-      engine->createExecutionContext(runtime_config.get()));
-  ASSERT_NE(captured, nullptr);
-  ASSERT_TRUE(captured->setTensorAddress(input_name.c_str(), d_in.ptr));
-  ASSERT_TRUE(captured->setTensorAddress(output_name.c_str(), d_out.ptr));
-
-  for (int call = 0; call < 3; ++call) {
-    ASSERT_EQ(cudaMemsetAsync(d_out.ptr, 0, output_byte_count, stream.stream),
-              cudaSuccess)
-        << "before call " << call;
-    ASSERT_EQ(cudaStreamSynchronize(stream.stream), cudaSuccess)
-        << "before call " << call;
-    ASSERT_TRUE(captured->enqueueV3(stream.stream))
-        << "enqueueV3 failed on call " << call;
-    ASSERT_EQ(cudaStreamSynchronize(stream.stream), cudaSuccess)
-        << "cudaStreamSynchronize failed on call " << call;
-  }
-
   std::vector<uint8_t> captured_bytes(output_byte_count, 0);
-  ASSERT_EQ(cudaMemcpy(captured_bytes.data(), d_out.ptr, output_byte_count,
-                       cudaMemcpyDeviceToHost),
-            cudaSuccess);
+  {
+    // TensorRT-RTX / CUDA runtime whole-graph capture (kWHOLE_GRAPH_CAPTURE)
+    // leaves internal 200-byte host allocations that whole-program
+    // HeapLeakChecker flags as leaks; scope the disabler strictly to the
+    // capture context so graph building and plain execution remain checked.
+    absl::LeakCheckDisabler leak_disabler;
+    std::unique_ptr<nvinfer1::IRuntimeConfig> runtime_config(
+        engine->createRuntimeConfig());
+    ASSERT_NE(runtime_config, nullptr);
+    ASSERT_TRUE(runtime_config->setCudaGraphStrategy(
+        nvinfer1::CudaGraphStrategy::kWHOLE_GRAPH_CAPTURE));
+    std::unique_ptr<nvinfer1::IExecutionContext> captured(
+        engine->createExecutionContext(runtime_config.get()));
+    ASSERT_NE(captured, nullptr);
+    ASSERT_TRUE(captured->setTensorAddress(input_name.c_str(), d_in.ptr));
+    ASSERT_TRUE(captured->setTensorAddress(output_name.c_str(), d_out.ptr));
+
+    for (int call = 0; call < 3; ++call) {
+      ASSERT_EQ(cudaMemsetAsync(d_out.ptr, 0, output_byte_count, stream.stream),
+                cudaSuccess)
+          << "before call " << call;
+      ASSERT_EQ(cudaStreamSynchronize(stream.stream), cudaSuccess)
+          << "before call " << call;
+      ASSERT_TRUE(captured->enqueueV3(stream.stream))
+          << "enqueueV3 failed on call " << call;
+      ASSERT_EQ(cudaStreamSynchronize(stream.stream), cudaSuccess)
+          << "cudaStreamSynchronize failed on call " << call;
+    }
+
+    ASSERT_EQ(cudaMemcpy(captured_bytes.data(), d_out.ptr, output_byte_count,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+  }
   EXPECT_EQ(captured_bytes, uncaptured_bytes);
 }
 
