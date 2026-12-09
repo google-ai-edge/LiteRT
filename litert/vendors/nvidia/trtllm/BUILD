@@ -44,6 +44,7 @@ cuda_library(
         "int2_gemv.cu",
         "int4_block_gemv.cu",
         "moe_hidden_rotation.cu",
+        "moe_int8.cu",
         "ple_tail.cu",
         "qkv_norm_rope.cu",
         "quant_cache.cu",
@@ -66,6 +67,7 @@ cuda_library(
         "int4_block_gemv.cuh",
         "int4_block_gemv.h",
         "moe_hidden_rotation.h",
+        "moe_int8.h",
         "ple_tail.h",
         "qkv_norm_rope.h",
         "quant_cache.h",
@@ -109,6 +111,7 @@ cc_library(
         "int2_gemv.h",
         "int4_block_gemv.h",
         "moe_hidden_rotation.h",
+        "moe_int8.h",
         "ple_tail.h",
         "qkv_norm_rope.h",
         "quant_cache.h",
@@ -1045,6 +1048,45 @@ cc_test(
     deps = [
         ":gemma4_head_kernels",
         ":moe_sbr_reference",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
+# Host reference of the INT8 MoE kernels (moe_int8.h), zero CUDA dependency.
+cc_library(
+    name = "moe_int8_reference",
+    testonly = 1,
+    hdrs = ["moe_int8_reference.h"],
+)
+
+cc_test(
+    name = "moe_int8_reference_test",
+    srcs = ["moe_int8_reference_test.cc"],
+    deps = [
+        ":moe_int8_reference",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "moe_int8_test",
+    srcs = ["moe_int8_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":gemma4_head_kernels",
+        ":moe_int8_reference",
         "@com_google_googletest//:gtest_main",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",
