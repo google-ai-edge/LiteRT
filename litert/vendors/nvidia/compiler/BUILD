@@ -616,6 +616,79 @@ cc_test(
     ],
 )
 
+# Pure host predicates recognizing odml.rotated_linear projections (single or
+# last-axis CONCATENATION) feeding fused gated-delta blocks, without TensorRT.
+cc_library(
+    name = "gated_delta_rotated_join",
+    hdrs = ["gated_delta_rotated_join.h"],
+    deps = [
+        ":rotated_linear_op",
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context_header",
+        "//litert/cc:litert_element_type",
+        "//litert/cc/internal:litert_tfl_types",
+        "//litert/compiler/cc:litert_model",
+    ],
+)
+
+cc_test(
+    name = "gated_delta_rotated_join_test",
+    srcs = ["gated_delta_rotated_join_test.cc"],
+    deps = [
+        ":gated_delta_rotated_join",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "gated_delta_rotated_fusion_test",
+    srcs = ["gated_delta_rotated_fusion_test.cc"],
+    env = {
+        "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+        "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+    },
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":decomposition_source",
+        ":tensorrt_graph_builder",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//litert/core/model:model_load",
+        "//litert/vendors/nvidia:tensorrt_logger",
+        "//litert/vendors/nvidia:windows_compat",
+        "//litert/vendors/nvidia/tools:tflite_builder",
+        "//tflite/schema:schema_fbs",
+        "@com_google_absl//absl/debugging:leak_check",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
 # The ops of the position preamble of a graph with QSA composites that the
 # default partition policy takes into the engine: predicates over the graph,
 # without TensorRT.
@@ -1204,6 +1277,7 @@ cc_library(
         ":cache_update_plugin",
         ":decode_attention_plugin",
         ":gated_delta_plugin",
+        ":gated_delta_rotated_join",
         ":hyper_connection_plugin",
         ":int8_cache_write_plugin",
         ":kronecker_rotation_plugin",
