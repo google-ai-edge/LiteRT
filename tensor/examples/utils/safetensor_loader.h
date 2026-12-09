@@ -32,6 +32,7 @@ limitations under the License.
 #include "tensor/datatypes.h"
 #include "tensor/examples/utils/safetensors.h"
 #include "tensor/tensor.h"
+#include "tensor/utils/mapped_file.h"
 
 namespace litert::tensor::examples {
 
@@ -39,6 +40,11 @@ struct TensorStorageInfo {
   std::shared_ptr<void> file_data;
   const std::byte* data_base = nullptr;
   size_t data_size = 0;
+  // Read-only file mapping holding the data, or null when the data is not
+  // file-backed. Only pages inside it may be evicted.
+  std::shared_ptr<const MappedFile> mapped_file;
+  // Byte offset of `data_base` inside `mapped_file`.
+  size_t data_base_offset = 0;
 };
 
 // Tensor metadata from safetensor file.

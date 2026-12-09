@@ -180,10 +180,10 @@ void MappedFile::Reset() {
 
 void MappedFile::AdviseDontNeed(size_t offset, size_t length) const {
   if (data_ == nullptr || length == 0 || offset >= size_) return;
-  const size_t page_size = SystemPageSize();
   const size_t len = std::min(length, size_ - offset);
-  // Only whole pages inside the range are released, so that the pages it
-  // shares with its neighbors stay resident.
+  // Only whole pages inside the range are released, so that pages shared with
+  // neighboring data stay resident. `data_` is page-aligned.
+  const size_t page_size = SystemPageSize();
   const size_t aligned_start = AlignUp(offset, page_size);
   const size_t aligned_end = AlignDown(offset + len, page_size);
   if (aligned_end <= aligned_start) return;
@@ -194,6 +194,23 @@ void MappedFile::AdviseDontNeed(size_t offset, size_t length) const {
   (void)VirtualUnlock(start, aligned_len);
 #else
   (void)madvise(start, aligned_len, MADV_DONTNEED);
+#endif
+}
+
+void MappedFile::AdviseRandom(size_t offset, size_t length) const {
+  if (data_ == nullptr || length == 0 || offset >= size_) return;
+#if !defined(_WIN32)
+  const size_t page_size = SystemPageSize();
+  const size_t len = std::min(length, size_ - offset);
+  const size_t aligned_start = AlignDown(offset, page_size);
+  const size_t aligned_end = std::min(size_, AlignUp(offset + len, page_size));
+  if (aligned_end <= aligned_start) return;
+  void* start = const_cast<uint8_t*>(data_) + aligned_start;
+  const size_t aligned_len = aligned_end - aligned_start;
+  (void)madvise(start, aligned_len, MADV_RANDOM);
+#else
+  (void)offset;
+  (void)length;
 #endif
 }
 

@@ -483,6 +483,10 @@ absl::Status ModelFactory::Build() {
       } else if (auto bwq = tensor_info.quantization
                                 ->As<const BlockwiseQuantization>();
                  bwq.ok()) {
+        // Lazily created parameters (e.g. large groupwise safetensors
+        // weights) must be materialized before reading `scales` /
+        // `zero_points`.
+        bwq->EnsureMaterialized();
         t.quantization = std::make_unique<tflite::QuantizationParametersT>();
         t.quantization->quantized_dimension = bwq->quantized_dimension;
         tflite::BlockwiseQuantizationT q_details;

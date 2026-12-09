@@ -773,6 +773,9 @@ TEST(SafetensorLoaderTest, LoadsAndReadsUnalignedContiguousTensors) {
                                   loader.LoadTensor("aligned_f32"));
   LRT_TENSOR_ASSERT_OK_AND_ASSIGN(Buffer & aligned_buf, aligned.GetBuffer());
   EXPECT_TRUE(aligned_buf.IsA(SpanCpuBuffer::TypeId()));
+  // ... but not plain `SpanCpuBuffer`s that callers may rebind to other memory
+  // (`ResetSpan`), which `ReleaseMaterializedData()` must never evict.
+  EXPECT_NE(aligned_buf.GetTypeId(), SpanCpuBuffer::TypeId());
   EXPECT_THAT(aligned_buf.Lock().As<const float>(),
               ElementsAre(FloatEq(1.25f), FloatEq(-2.5f)));
 
@@ -907,6 +910,109 @@ TEST(SafetensorLoaderTest, RejectsAPerChannelScaleCountOfNoChannelAxis) {
   LRT_TENSOR_ASSERT_OK_AND_ASSIGN(SafetensorLoader loader,
                                   SafetensorLoader::Load(file.GetPath()));
   EXPECT_THAT(loader.LoadTensor("model.layers.0.mlp.block_w"),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(SafetensorLoaderTest, LazyBlockwiseQuantizationAndMappedRelease) {
+  constexpr int kRows = 256;
+  constexpr int kGroupsPerRow = 16;
+  constexpr int kGroupSize = 32;
+  constexpr int kNumBlocks = kRows * kGroupsPerRow;  // 4096 (>= lazy threshold)
+  constexpr int kCols = kGroupsPerRow * kGroupSize;  // 512
+
+  std::vector<int8_t> weight_bytes(kRows * kCols / 2, 0x21);
+  std::vector<float> scale_vals(kNumBlocks);
+  std::vector<float> zp_vals(kNumBlocks);
+  for (int i = 0; i < kNumBlocks; ++i) {
+    scale_vals[i] = 0.25f + static_cast<float>(i % 7) * 0.125f;
+    zp_vals[i] = -1.0f + static_cast<float>(i % 5) * 0.5f;
+  }
+
+  std::string json = R"({
+    "quant_method": "compressed-tensors",
+    "format": "int-quantized",
+    "config_groups": {
+      "group_0": {
+        "weights": { "num_bits": 4, "strategy": "group", "group_size": 32 },
+        "targets": ["re:.*proj.*"]
+      }
+    }
+  })";
+  SafetensorFileGuard file = CreateTempSafetensor(
+      {
+          {.name = "model.layers.0.proj.weight",
+           .type = Type::kI8,
+           .shape = {kRows, kCols / 2},
+           .buffer = OwningCpuBuffer::Copy<Type::kI8>(weight_bytes)},
+          {.name = "model.layers.0.proj.weight_scale",
+           .type = Type::kFP32,
+           .shape = {kRows, kGroupsPerRow},
+           .buffer = OwningCpuBuffer::Copy<Type::kFP32>(scale_vals)},
+          {.name = "model.layers.0.proj.weight_zero_point",
+           .type = Type::kFP32,
+           .shape = {kRows, kGroupsPerRow},
+           .buffer = OwningCpuBuffer::Copy<Type::kFP32>(zp_vals)},
+      },
+      json);
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(SafetensorLoader loader,
+                                  SafetensorLoader::Load(file.GetPath()));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      TensorHandle tensor, loader.LoadTensor("model.layers.0.proj.weight"));
+
+  ASSERT_NE(tensor.GetQuantization(), nullptr);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      const BlockwiseQuantization& bwq,
+      tensor.GetQuantization()->As<const BlockwiseQuantization>());
+  EXPECT_TRUE(bwq.HasLazySpec());
+  EXPECT_FALSE(bwq.IsMaterialized());
+  EXPECT_EQ(bwq.NumBlocks(), static_cast<size_t>(kNumBlocks));
+  EXPECT_TRUE(bwq.MayHaveFloatZeroPoints());
+
+  bwq.EnsureMaterialized();
+  EXPECT_TRUE(bwq.IsMaterialized());
+  EXPECT_THAT(bwq.scales, ElementsAreArray(scale_vals));
+  EXPECT_THAT(bwq.zero_points.Data<float>(),
+              IsOkAndHolds(ElementsAreArray(zp_vals)));
+
+  // Releasing materialized data on the mapped buffer advises DONTNEED while
+  // keeping the mmap'd weight bytes readable.
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(Buffer & buf, tensor.GetBuffer());
+  EXPECT_TRUE(buf.HasStableAddressAfterRelease());
+  EXPECT_TRUE(buf.SupportsConcatMemoization());
+  buf.ReleaseMaterializedData();
+  const LockedBufferSpan<const int8_t> locked = buf.Lock().As<const int8_t>();
+  ASSERT_EQ(locked.size(), weight_bytes.size());
+  EXPECT_EQ(locked.data()[0], 0x21);
+  EXPECT_EQ(locked.data()[locked.size() - 1], 0x21);
+}
+
+TEST(SafetensorLoaderTest, RejectsUnsupportedF64ZeroPointsAboveLazyThreshold) {
+  constexpr size_t kNumBlocks = 4096;
+  const size_t weight_bytes = kNumBlocks;
+  const size_t scale_bytes = kNumBlocks * sizeof(float);
+  const size_t zp_bytes = kNumBlocks * sizeof(double);
+  std::vector<uint8_t> payload(weight_bytes + scale_bytes + zp_bytes, 0);
+
+  const std::string quant_cfg =
+      R"(\"quant_method\":\"compressed-tensors\",\"format\":\"int-quantized\",)"
+      R"(\"config_groups\":{\"g0\":{\"weights\":{\"num_bits\":4,)"
+      R"(\"strategy\":\"group\",\"group_size\":32},)"
+      R"(\"targets\":[\"re:.*w.*\"]}})";
+  const std::string header = absl::StrCat(
+      R"({"__metadata__":{"quantization_config":"{)", quant_cfg, R"(}"},)",
+      R"("m.w":{"dtype":"I8","shape":[4096,1],"data_offsets":[0,)",
+      weight_bytes, R"(]},)",
+      R"("m.w.weight_scale":{"dtype":"F32","shape":[4096],"data_offsets":[)",
+      weight_bytes, ",", weight_bytes + scale_bytes, R"(]},)",
+      R"("m.w.weight_zero_point":{"dtype":"F64","shape":[4096],)",
+      R"("data_offsets":[)", weight_bytes + scale_bytes, ",",
+      weight_bytes + scale_bytes + zp_bytes, R"(]}})");
+
+  SafetensorFileGuard file = WriteRawSafetensorFile(header, payload);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(SafetensorLoader loader,
+                                  SafetensorLoader::Load(file.GetPath()));
+  EXPECT_THAT(loader.LoadTensor("m.w"),
               StatusIs(absl::StatusCode::kInvalidArgument));
 }
 

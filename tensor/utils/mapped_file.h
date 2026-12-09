@@ -52,6 +52,11 @@ class MappedFile {
   // from the file if accessed again. Out-of-range bytes are ignored.
   void AdviseDontNeed(size_t offset, size_t length) const;
 
+  // Hints the OS that pages covering `[offset, offset + length)` will be read
+  // in random order (`MADV_RANDOM` on POSIX, no-op on Windows) so cold page
+  // faults skip kernel sequential readahead. Out-of-range bytes are ignored.
+  void AdviseRandom(size_t offset, size_t length) const;
+
   // Unmaps the file, if mapped.
   void Reset();
 
