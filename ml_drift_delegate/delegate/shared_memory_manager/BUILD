@@ -129,6 +129,7 @@ cc_test(
         ":gf32_graph_adapter",
         ":shared_memory_manager",
         "//ml_drift_delegate/delegate:unowned_tensor_desc",
+        "//ml_drift_delegate/delegate/serialization_weight_cache",
         "//ml_drift_delegate/tflite:shared_const_tensor_map",
         "//tflite/c:common",
         "@com_google_absl//absl/container:flat_hash_map",

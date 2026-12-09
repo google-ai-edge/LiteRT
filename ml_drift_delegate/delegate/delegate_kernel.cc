@@ -26,6 +26,7 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -434,10 +435,12 @@ absl::Status DelegateKernel::InitializeExternalSharedConstantTensors(
 #else
   bool prepare_weights_in_batches = true;
 #endif
+  std::optional<uint64_t> unique_model_identifier;
   ABSL_ASSIGN_OR_RETURN(
       shared_memory_serialization_cache,
       TryInitializingExternalTensorsSerialization(context, delegate_params,
-                                                  prepare_weights_in_batches));
+                                                  prepare_weights_in_batches,
+                                                  &unique_model_identifier));
 
   ABSL_ASSIGN_OR_RETURN(
       auto shared_mem_manager,
@@ -623,7 +626,8 @@ absl::Status DelegateKernel::InitializeExternalSharedConstantTensors(
         ABSL_ASSIGN_OR_RETURN(
             shared_memory_serialization_cache,
             TryInitializingExternalTensorsSerialization(
-                context, delegate_params, prepare_weights_in_batches));
+                context, delegate_params, prepare_weights_in_batches,
+                &unique_model_identifier));
 
         for (const auto& main_model_id : prepared_tensor_ids) {
           ::ml_drift::SharedMemoryManager::GlobalId global_id =
@@ -1100,7 +1104,8 @@ absl::Status DelegateKernel::InitInferenceContext(
 absl::StatusOr<::ml_drift::SerializationWeightCache*>
 DelegateKernel::TryInitializingExternalTensorsSerialization(
     TfLiteContext* context, const TfLiteDelegateParams* delegate_params,
-    bool prepare_weights_in_batches) {
+    bool prepare_weights_in_batches,
+    std::optional<uint64_t>* unique_model_identifier_cache) {
   bool has_valid_fd = delegate_data_->options->weight_cache_fd > 0;
   bool has_valid_path = !delegate_data_->model_token.empty() &&
                         !delegate_data_->serialization_dir.empty();
@@ -1116,23 +1121,46 @@ DelegateKernel::TryInitializingExternalTensorsSerialization(
         std::make_unique<::ml_drift::SerializationWeightCache>();
   }
 
-  // Create a unique identifier for this subgraph.
-  ::ml_drift::ModelIdentifierOptions identifier_options;
-  identifier_options.precision = delegate_data_->options->precision;
-  identifier_options.prefer_texture_weights =
-      delegate_data_->options->prefer_texture_weights;
-  identifier_options.allow_src_quantized_fc_conv_ops =
-      delegate_data_->options->allow_src_quantized_fc_conv_ops;
-  identifier_options.prepare_weights_in_batches = prepare_weights_in_batches;
-  identifier_options.serialize_external_tensors =
-      delegate_data_->options->serialize_external_tensors;
-  identifier_options.ordered_by_size = true;
-  identifier_options.use_ir_model = delegate_data_->options->use_ir_model;
+  // Create or reuse a unique identifier for this subgraph.
+  uint64_t unique_model_identifier = 0;
+  if (unique_model_identifier_cache != nullptr &&
+      unique_model_identifier_cache->has_value()) {
+    unique_model_identifier = **unique_model_identifier_cache;
+  } else {
+    ::ml_drift::ModelIdentifierOptions identifier_options;
+    identifier_options.precision = delegate_data_->options->precision;
+    identifier_options.prefer_texture_weights =
+        delegate_data_->options->prefer_texture_weights;
+    identifier_options.allow_src_quantized_fc_conv_ops =
+        delegate_data_->options->allow_src_quantized_fc_conv_ops;
+    identifier_options.prepare_weights_in_batches = prepare_weights_in_batches;
+    identifier_options.serialize_external_tensors =
+        delegate_data_->options->serialize_external_tensors;
+    identifier_options.ordered_by_size = true;
+    identifier_options.use_ir_model = delegate_data_->options->use_ir_model;
 
-  uint64_t unique_model_identifier =
-      ::ml_drift::SerializationWeightCache::GenerateUniqueModelIdentifier(
-          delegate_data_->model_token, context, delegate_params,
-          backend_->GetSerializedDataPrefix(), identifier_options);
+    const auto* external_buffer_ids =
+        (context != nullptr && context->impl_ != nullptr)
+            ? &(reinterpret_cast<const tflite::Subgraph*>(context->impl_)
+                    ->GetExternalTensorBufferIdentifiers())
+            : nullptr;
+    auto is_external_weight = [external_buffer_ids](size_t tensor_idx) {
+      if (external_buffer_ids == nullptr) {
+        return false;
+      }
+      const auto it = external_buffer_ids->find(tensor_idx);
+      return it != external_buffer_ids->end() && it->second != 0 &&
+             it->second != kTfLiteNoBufferIdentifier;
+    };
+    unique_model_identifier =
+        ::ml_drift::SerializationWeightCache::GenerateUniqueModelIdentifier(
+            delegate_data_->model_token, context, delegate_params,
+            backend_->GetSerializedDataPrefix(), identifier_options,
+            is_external_weight);
+    if (unique_model_identifier_cache != nullptr) {
+      *unique_model_identifier_cache = unique_model_identifier;
+    }
+  }
 
   // Try loading from the cache.
   absl::Status load_status;

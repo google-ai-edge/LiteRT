@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <set>
 #include <vector>
 
@@ -255,11 +256,15 @@ class DelegateKernel {
 
   // Creates a new SerializationWeightCache and returns it. If the serialization
   // is disabled, it will return a nullptr. If there is an error, it will return
-  // the error status.
+  // the error status. If `unique_model_identifier` already holds a value, it is
+  // reused instead of recomputing the fingerprint (avoiding drift if external
+  // tensor registration mutates `TfLiteTensor::allocation_type`); otherwise the
+  // computed identifier is stored into `*unique_model_identifier`.
   absl::StatusOr<::ml_drift::SerializationWeightCache*>
   TryInitializingExternalTensorsSerialization(
       TfLiteContext* context, const TfLiteDelegateParams* delegate_params,
-      bool prepare_weights_in_batches);
+      bool prepare_weights_in_batches,
+      std::optional<uint64_t>* unique_model_identifier = nullptr);
 
   // Cleans up the external tensors serialization cache. If the cache was never
   // initialized, this is a no-op.

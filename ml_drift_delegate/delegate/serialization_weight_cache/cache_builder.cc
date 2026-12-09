@@ -128,6 +128,19 @@ absl::Status CacheBuilder::StartInternal(uint64_t unique_model_identifier,
     return absl::OkStatus();
   }
 
+  // Rewind and truncate before writing the invalid header so FD-backed caches
+  // opened at a non-zero offset or containing a larger stale cache are cleanly
+  // replaced in place rather than appended to or left with trailing bytes.
+  if (fd_.SetPos(0) == -1) {
+    return absl::InternalError(absl::StrCat(
+        "could not seek to start of cache file ", file_path_, ": ",
+        strerror(errno)));
+  }
+  if (!fd_.Truncate(0)) {
+    return absl::InternalError(absl::StrCat(
+        "could not truncate cache file ", file_path_, ": ", strerror(errno)));
+  }
+
   // Write data in the header, this will be overwritten in the `Finalize` call.
   // We explicitly set the header as invalid. If any error happens during
   // the build, reloading the cache file will fail.

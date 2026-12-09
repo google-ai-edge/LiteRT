@@ -28,6 +28,7 @@
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "testing/base/public/gmock.h"
@@ -601,6 +602,74 @@ TEST(CacheBuilderTest, FlatBufferDoesNotGrowUnnecessarilyAcrossSteps) {
     }
     previous_size = header.buffer_list_size;
   }
+}
+
+TEST(CacheBuilderTest, StartWithFdNonAppendRewindsAndTruncates) {
+  std::string tmp_file_path =
+      absl::StrCat(::testing::TempDir(), "/weight_cache_fd_reset.XXXXXX");
+  TempFileDesc tmp_file{tmp_file_path, TempFileDesc::kAutoClose};
+
+  constexpr uint64_t kOldIdentifier = 11111;
+  constexpr uint64_t kNewIdentifier = 22222;
+  const std::string large_payload(64 * 1024, 'A');
+  const std::string small_payload = "tiny";
+  const ml_drift::TensorDescriptor tensor_desc(
+      ml_drift::DataType::kFloat32, ml_drift::TensorStorageType::kImageBuffer,
+      ml_drift::Layout::kLinear);
+
+  // Seed a large cache file with kOldIdentifier.
+  {
+    ml_drift::CacheBuilder seed_builder;
+    ASSERT_OK(seed_builder.Start(tmp_file.GetCPath(), kOldIdentifier));
+    ASSERT_OK(seed_builder.StartBuildStep(kOldIdentifier));
+    ml_drift::BufferLocation loc;
+    ASSERT_OK(seed_builder.Append(/*global_tensor_id=*/1,
+                                  /*is_quantization_param_tensor=*/false,
+                                  tensor_desc, large_payload.data(),
+                                  large_payload.size(), loc));
+    ASSERT_OK(seed_builder.StopBuildStep());
+  }
+
+  MMapHandle old_handle;
+  ASSERT_OK(old_handle.Map(tmp_file.GetCPath()));
+  const size_t old_size = old_handle.size();
+  ASSERT_GT(old_size, large_payload.size());
+  old_handle.UnMap();
+
+  // Reopen as an FD, seek past the header, and rebuild with append=false and a
+  // much smaller payload.
+  {
+    ml_drift::FileDescriptor fd = ml_drift::FileDescriptor::Open(
+        tmp_file.GetCPath(), O_RDWR);  // NOLINT: b/332641196
+    ASSERT_TRUE(fd.IsValid());
+    ASSERT_EQ(fd.SetPos(128), 128);
+
+    ml_drift::CacheBuilder builder;
+    ASSERT_OK(builder.Start(std::move(fd), kNewIdentifier, /*append=*/false));
+    ASSERT_OK(builder.StartBuildStep(kNewIdentifier));
+    ml_drift::BufferLocation loc;
+    ASSERT_OK(builder.Append(/*global_tensor_id=*/2,
+                             /*is_quantization_param_tensor=*/false,
+                             tensor_desc, small_payload.data(),
+                             small_payload.size(), loc));
+    ASSERT_OK(builder.StopBuildStep());
+  }
+
+  MMapHandle new_handle;
+  ASSERT_OK(new_handle.Map(tmp_file.GetCPath()));
+  EXPECT_LT(new_handle.size(), old_size / 4);
+
+  const ml_drift::MLDriftCacheHeader& header =
+      *reinterpret_cast<const ml_drift::MLDriftCacheHeader*>(new_handle.data());
+  ASSERT_EQ(header.version, ml_drift::MLDriftCacheHeader::kVersion);
+  const ml_drift::cache::schema::ModelCache* model_cache =
+      ml_drift::cache::schema::GetModelCache(new_handle.data() +
+                                             header.buffer_list_offset);
+  ASSERT_NE(model_cache, nullptr);
+  ASSERT_NE(model_cache->subgraphs(), nullptr);
+  ASSERT_EQ(model_cache->subgraphs()->size(), 1);
+  EXPECT_EQ(model_cache->subgraphs()->Get(0)->unique_model_identifier(),
+            kNewIdentifier);
 }
 
 }  // namespace
