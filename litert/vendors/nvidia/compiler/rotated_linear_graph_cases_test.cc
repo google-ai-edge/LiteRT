@@ -264,5 +264,49 @@ TEST(RotatedLinearGraphCasesTest, TheExactCenteredCaseTellsItsTerm) {
   }
 }
 
+TEST(RotatedLinearGraphCasesTest, Rank4PlainRotationChainLoadsCleanly) {
+  Random random(508);
+  const auto make_int8_factor = [&](int n) {
+    Factor factor = {tflite::TensorType_INT8, Record::kPerRow, 0.03125f};
+    std::vector<int> codes(static_cast<size_t>(n) * n);
+    for (int& code : codes) code = random.Int(-4, 4);
+    factor.bytes = PackCodes(codes, 8);
+    return factor;
+  };
+  const Factor rot_d = make_int8_factor(24);
+  const Factor rot_m = make_int8_factor(12);
+  const rotated_linear_test::Model model =
+      rotated_linear_test::BuildRank4PlainRotationChain(1, 24, 12, rot_d,
+                                                        rot_m);
+  ASSERT_TRUE(model.ok());
+  EXPECT_EQ(model.model->Subgraph(0).Ops().size(), 6u);
+  reference::Linear linear;
+  linear.in_features = 24 * 12;
+  linear.d = 24;
+  linear.m = 12;
+  linear.rot_d = RotationValues(rot_d, 24);
+  linear.rot_m = RotationValues(rot_m, 12);
+  std::vector<float> x(24 * 12);
+  for (float& value : x) {
+    value = static_cast<float>(random.Int(-100, 100)) / 16.0f;
+  }
+  const std::vector<float> expected =
+      reference::Rotate(linear, x, 1, reference::Form::kSpec);
+  const float tolerance = 0.02f * LargestMagnitude(expected);
+  ASSERT_GT(tolerance, 0.0f);
+  reference::Linear other_d = linear;
+  other_d.rot_d = Transposed(linear.rot_d, 24);
+  EXPECT_GT(
+      LargestDifference(
+          expected, reference::Rotate(other_d, x, 1, reference::Form::kSpec)),
+      5.0f * tolerance);
+  reference::Linear other_m = linear;
+  other_m.rot_m = Transposed(linear.rot_m, 12);
+  EXPECT_GT(
+      LargestDifference(
+          expected, reference::Rotate(other_m, x, 1, reference::Form::kSpec)),
+      5.0f * tolerance);
+}
+
 }  // namespace
 }  // namespace litert::nvidia::rotated_linear_cases

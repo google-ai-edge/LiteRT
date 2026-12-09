@@ -988,6 +988,7 @@ cc_test(
             "//litert/compiler/cc:litert_model",
             "//litert/core/model",
             "//litert/vendors/nvidia:tensorrt_logger",
+            "//tflite/schema:schema_fbs",
             "@com_google_absl//absl/debugging:leak_check",
             "@com_google_googletest//:gtest_main",
             "@local_cuda//:cuda_headers",

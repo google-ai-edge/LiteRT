@@ -560,6 +560,44 @@ inline Model Build(const Spec& spec) {
   return model;
 }
 
+// A top-level rank-4 two-stage plain FULLY_CONNECTED rotation chain:
+//   RESHAPE [1, rows, m*d] -> [1, rows, m, d]
+//   -> FULLY_CONNECTED(rot_d, keep_num_dims=true, asymmetric=false)
+//   -> TRANSPOSE [0, 1, 3, 2] -> [1, rows, d, m]
+//   -> FULLY_CONNECTED(rot_m, keep_num_dims=true, asymmetric=false)
+//   -> TRANSPOSE [0, 1, 3, 2] -> [1, rows, m, d]
+//   -> RESHAPE -> [1, rows, m*d].
+inline Model BuildRank4PlainRotationChain(int rows, int d, int m,
+                                          const Factor& rot_d,
+                                          const Factor& rot_m) {
+  Builder b;
+  b.NewSubgraph("main");
+  const int32_t x =
+      b.Input(b.Tensor("x", tflite::TensorType_FLOAT32, {1, rows, m * d}));
+  const int32_t rot_d_tensor = internal::AddFactor(b, "rot_d", rot_d, d, d);
+  const int32_t rot_m_tensor = internal::AddFactor(b, "rot_m", rot_m, m, m);
+  int32_t value = b.Reshape(x, {1, rows, m, d});
+  value = internal::AddProduct(b, value, rot_d_tensor, /*bias=*/-1,
+                               {1, rows, m, d}, /*asymmetric=*/false,
+                               /*keep_num_dims=*/true);
+  value = b.Transpose(value, {0, 1, 3, 2}, {1, rows, d, m});
+  value = internal::AddProduct(b, value, rot_m_tensor, /*bias=*/-1,
+                               {1, rows, d, m}, /*asymmetric=*/false,
+                               /*keep_num_dims=*/true);
+  value = b.Transpose(value, {0, 1, 3, 2}, {1, rows, m, d});
+  value = b.Reshape(value, {1, rows, m * d});
+  b.Output(value);
+
+  Model model;
+  model.bytes = b.Pack();
+  auto loaded = litert::internal::LoadModelFromBuffer(
+      litert::BufferRef<uint8_t>(model.bytes.data(), model.bytes.size()));
+  if (loaded.HasValue()) {
+    model.model = std::move(*loaded);
+  }
+  return model;
+}
+
 }  // namespace litert::nvidia::rotated_linear_test
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_ROTATED_LINEAR_TEST_MODEL_H_

@@ -21,7 +21,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -40,20 +42,43 @@
 #include "litert/vendors/nvidia/compiler/tensorrt_graph_builder.h"
 #include "litert/vendors/nvidia/tensorrt_logger.h"
 #include "NvInfer.h"
+#include "tflite/schema/schema_generated.h"
 
 namespace litert::nvidia {
 namespace {
 
 namespace reference = rotated_linear_reference;
 
+using rotated_linear_cases::Base;
 using rotated_linear_cases::Case;
 using rotated_linear_cases::LargestDifference;
 using rotated_linear_cases::LargestMagnitude;
+using rotated_linear_cases::MakeCase;
+using rotated_linear_cases::PackCodes;
+using rotated_linear_cases::Random;
 using rotated_linear_cases::ReferenceOf;
+using rotated_linear_cases::RotationValues;
 using rotated_linear_cases::RoundToBf16;
 using rotated_linear_cases::Transposed;
 using rotated_linear_test::Build;
+using rotated_linear_test::BuildRank4PlainRotationChain;
+using rotated_linear_test::Factor;
+using rotated_linear_test::Int4PerRow;
 using rotated_linear_test::Model;
+using rotated_linear_test::Record;
+using rotated_linear_test::Spec;
+
+int EnvInt(const char* name, int fallback) {
+  const char* value = std::getenv(name);
+  if (value == nullptr || value[0] == '\0') return fallback;
+  char* end = nullptr;
+  const long parsed = std::strtol(value, &end, 10);
+  if (end == value || *end != '\0' || parsed <= 0 ||
+      parsed > std::numeric_limits<int>::max()) {
+    return fallback;
+  }
+  return static_cast<int>(parsed);
+}
 
 reference::Form ProcessForm() {
   switch (RotatedLinearEnvSwitches().dynamic_int8) {
@@ -129,23 +154,13 @@ std::vector<float> FromEngineBytes(const std::vector<uint8_t>& bytes,
   return values;
 }
 
-// Compiles `c`, runs once uncaptured and verifies against the host reference,
-// then runs three times (plain, capture, replay) on a context configured with
-// CudaGraphStrategy::kWHOLE_GRAPH_CAPTURE and asserts every call succeeds and
-// the replayed result matches the uncaptured result byte-for-byte.
-void VerifyWholeGraphCapture(const Case& c) {
-  SCOPED_TRACE(c.name);
-  const Model model = Build(c.spec);
-  ASSERT_TRUE(model.ok());
-  {
-    const ScopedDecompositionSource source(model.Get());
-    const TensorRtTrackedOp tracked =
-        DescribeTrackedTensorRtOp(model.Composite());
-    ASSERT_STREQ(tracked.kind, kRotatedLinearCompositeName);
-    ASSERT_STREQ(tracked.reject_reason, nullptr);
-    ASSERT_TRUE(IsTensorRtOpSupported(model.Composite()));
-  }
-
+// Builds, runs once uncaptured, then runs three times (plain, capture, replay)
+// under CudaGraphStrategy::kWHOLE_GRAPH_CAPTURE and asserts every call succeeds
+// and the third result equals the uncaptured result byte-for-byte. Returns the
+// uncaptured float output via `uncaptured_out` on success.
+void RunWholeGraphCaptureOnModel(const Model& model,
+                                 const std::vector<float>& x,
+                                 std::vector<float>* uncaptured_out) {
   const auto* context = LrtGetCompilerContext();
   auto built = BuildTensorRtEngine(
       litert::compiler::Subgraph(context, &model.model->Subgraph(0)));
@@ -174,9 +189,9 @@ void VerifyWholeGraphCapture(const Case& c) {
       engine->getTensorDataType(input_name.c_str());
   const nvinfer1::DataType output_type =
       engine->getTensorDataType(output_name.c_str());
-  const std::vector<uint8_t> input_bytes = ToEngineBytes(c.x, input_type);
+  const std::vector<uint8_t> input_bytes = ToEngineBytes(x, input_type);
   ASSERT_FALSE(input_bytes.empty());
-  ASSERT_EQ(count_of(input_name), c.x.size());
+  ASSERT_EQ(count_of(input_name), x.size());
   ASSERT_TRUE(output_type == nvinfer1::DataType::kFLOAT ||
               output_type == nvinfer1::DataType::kBF16);
   const size_t output_byte_count =
@@ -211,30 +226,10 @@ void VerifyWholeGraphCapture(const Case& c) {
                          cudaMemcpyDeviceToHost),
               cudaSuccess);
   }
-  const std::vector<float> uncaptured =
-      FromEngineBytes(uncaptured_bytes, output_type);
-  const std::vector<float> expected = c.Expected(ProcessForm());
-  ASSERT_EQ(uncaptured.size(), expected.size());
-  const float tolerance = c.tolerance() * LargestMagnitude(expected);
-  for (size_t i = 0; i < uncaptured.size(); ++i) {
-    ASSERT_NEAR(uncaptured[i], expected[i], tolerance) << "at " << i;
-  }
-  const reference::Linear linear = ReferenceOf(c.spec);
-  if (linear.d > 1) {
-    reference::Linear other = linear;
-    other.rot_d = Transposed(linear.rot_d, linear.d);
-    EXPECT_GT(
-        LargestDifference(uncaptured, reference::Evaluate(other, c.x, c.rows(),
-                                                          ProcessForm())),
-        4.0f * tolerance);
-  }
-  if (!linear.rot_m.empty() && linear.m > 1) {
-    reference::Linear other = linear;
-    other.rot_m = Transposed(linear.rot_m, linear.m);
-    EXPECT_GT(
-        LargestDifference(uncaptured, reference::Evaluate(other, c.x, c.rows(),
-                                                          ProcessForm())),
-        4.0f * tolerance);
+  *uncaptured_out = FromEngineBytes(uncaptured_bytes, output_type);
+  ASSERT_FALSE(uncaptured_out->empty());
+  for (size_t i = 0; i < uncaptured_out->size(); ++i) {
+    ASSERT_TRUE(std::isfinite((*uncaptured_out)[i])) << "at " << i;
   }
 
   // 2. Whole-graph CUDA graph capture execution (as dispatch configures it):
@@ -276,6 +271,55 @@ void VerifyWholeGraphCapture(const Case& c) {
   EXPECT_EQ(captured_bytes, uncaptured_bytes);
 }
 
+// Compiles `c`, runs once uncaptured and verifies against the host reference,
+// then runs three times (plain, capture, replay) on a context configured with
+// CudaGraphStrategy::kWHOLE_GRAPH_CAPTURE and asserts every call succeeds and
+// the replayed result matches the uncaptured result byte-for-byte.
+void VerifyWholeGraphCapture(const Case& c, bool check_reference = true) {
+  SCOPED_TRACE(c.name);
+  const Model model = Build(c.spec);
+  ASSERT_TRUE(model.ok());
+  {
+    const ScopedDecompositionSource source(model.Get());
+    const TensorRtTrackedOp tracked =
+        DescribeTrackedTensorRtOp(model.Composite());
+    ASSERT_STREQ(tracked.kind, kRotatedLinearCompositeName);
+    ASSERT_STREQ(tracked.reject_reason, nullptr);
+    ASSERT_TRUE(IsTensorRtOpSupported(model.Composite()));
+  }
+
+  std::vector<float> uncaptured;
+  RunWholeGraphCaptureOnModel(model, c.x, &uncaptured);
+  ASSERT_FALSE(::testing::Test::HasFatalFailure());
+  if (!check_reference) {
+    return;
+  }
+
+  const std::vector<float> expected = c.Expected(ProcessForm());
+  ASSERT_EQ(uncaptured.size(), expected.size());
+  const float tolerance = c.tolerance() * LargestMagnitude(expected);
+  for (size_t i = 0; i < uncaptured.size(); ++i) {
+    ASSERT_NEAR(uncaptured[i], expected[i], tolerance) << "at " << i;
+  }
+  const reference::Linear linear = ReferenceOf(c.spec);
+  if (linear.d > 1) {
+    reference::Linear other = linear;
+    other.rot_d = Transposed(linear.rot_d, linear.d);
+    EXPECT_GT(
+        LargestDifference(uncaptured, reference::Evaluate(other, c.x, c.rows(),
+                                                          ProcessForm())),
+        4.0f * tolerance);
+  }
+  if (!linear.rot_m.empty() && linear.m > 1) {
+    reference::Linear other = linear;
+    other.rot_m = Transposed(linear.rot_m, linear.m);
+    EXPECT_GT(
+        LargestDifference(uncaptured, reference::Evaluate(other, c.x, c.rows(),
+                                                          ProcessForm())),
+        4.0f * tolerance);
+  }
+}
+
 TEST(RotatedLinearGraphCaptureTest, ControlInt4UnrotatedOneRow) {
   VerifyWholeGraphCapture(rotated_linear_cases::CaptureControlOneRow());
 }
@@ -298,6 +342,111 @@ TEST(RotatedLinearGraphCaptureTest, RotatedOneRow) {
 
 TEST(RotatedLinearGraphCaptureTest, Rotated128Rows) {
   VerifyWholeGraphCapture(rotated_linear_cases::CaptureRotated128Rows());
+}
+
+// Env-parameterized rotated_linear capture probe (defaults to small synthetic
+// dimensions; override LITERT_TEST_ROT_{D,M,O,ROWS} to test any shape under
+// kWHOLE_GRAPH_CAPTURE).
+TEST(RotatedLinearGraphCaptureTest, RotatedEnvParameterized) {
+  const int d = EnvInt("LITERT_TEST_ROT_D", 16);
+  const int m = EnvInt("LITERT_TEST_ROT_M", 8);
+  const int out_features = EnvInt("LITERT_TEST_ROT_O", 32);
+  const int rows = EnvInt("LITERT_TEST_ROT_ROWS", 1);
+  Spec spec = Base(/*rotation=*/2, rows);
+  spec.x_shape = {1, rows, d * m};
+  spec.out_features = out_features;
+  spec.d = d;
+  spec.rot_m = true;
+  spec.rot = {tflite::TensorType_INT8, Record::kPerRow, 0.0625f};
+  spec.weight = Int4PerRow();
+  const Case c = MakeCase("env parameterized d=" + std::to_string(d) +
+                              " m=" + std::to_string(m) +
+                              " o=" + std::to_string(out_features) +
+                              " rows=" + std::to_string(rows),
+                          spec, 507);
+  const int64_t macs =
+      static_cast<int64_t>(rows) * out_features * static_cast<int64_t>(d) * m;
+  VerifyWholeGraphCapture(c, /*check_reference=*/macs <= 4000000);
+}
+
+// Top-level rank-4 two-stage plain FULLY_CONNECTED rotation chain
+// (RESHAPE -> FC(INT8 per-axis, keep_num_dims=true, asymmetric=false) ->
+// TRANSPOSE -> FC(INT8 per-axis) -> TRANSPOSE -> RESHAPE) under
+// kWHOLE_GRAPH_CAPTURE. Defaults to synthetic (d=24, m=12, rows=1) so both
+// FCs take the TensorRT INT8 DQ + matmul fallback; override via
+// LITERT_TEST_ROT_{D,M,ROWS}.
+TEST(RotatedLinearGraphCaptureTest, Rank4TwoStagePlainFcChain) {
+  const int d = EnvInt("LITERT_TEST_ROT_D", 24);
+  const int m = EnvInt("LITERT_TEST_ROT_M", 12);
+  const int rows = EnvInt("LITERT_TEST_ROT_ROWS", 1);
+  SCOPED_TRACE("rank4 plain fc chain d=" + std::to_string(d) +
+               " m=" + std::to_string(m) + " rows=" + std::to_string(rows));
+
+  Random random(508);
+  const auto make_int8_factor = [&](int n) {
+    Factor factor = {tflite::TensorType_INT8, Record::kPerRow, 0.03125f};
+    std::vector<int> codes(static_cast<size_t>(n) * n);
+    for (int& code : codes) code = random.Int(-4, 4);
+    if (n == 1) codes[0] = 3;
+    factor.bytes = PackCodes(codes, 8);
+    return factor;
+  };
+  const Factor rot_d = make_int8_factor(d);
+  const Factor rot_m = make_int8_factor(m);
+  const Model model = BuildRank4PlainRotationChain(rows, d, m, rot_d, rot_m);
+  ASSERT_TRUE(model.ok());
+
+  const auto* context = LrtGetCompilerContext();
+  const litert::compiler::Subgraph subgraph(context, &model.model->Subgraph(0));
+  ASSERT_EQ(subgraph.Ops().size(), 6u);
+  for (const auto& op : subgraph.Ops()) {
+    ASSERT_TRUE(IsTensorRtOpSupported(op));
+  }
+
+  std::vector<float> x(static_cast<size_t>(rows) * d * m);
+  for (float& value : x) {
+    value = static_cast<float>(random.Int(-100, 100)) / 16.0f;
+  }
+
+  std::vector<float> uncaptured;
+  RunWholeGraphCaptureOnModel(model, x, &uncaptured);
+  ASSERT_FALSE(::testing::Test::HasFatalFailure());
+
+  const int64_t macs = static_cast<int64_t>(rows) * d * m * (d + m);
+  if (macs > 4000000) {
+    return;
+  }
+
+  reference::Linear linear;
+  linear.in_features = d * m;
+  linear.d = d;
+  linear.m = m;
+  linear.rot_d = RotationValues(rot_d, d);
+  linear.rot_m = RotationValues(rot_m, m);
+  const std::vector<float> expected =
+      reference::Rotate(linear, x, rows, reference::Form::kSpec);
+  ASSERT_EQ(uncaptured.size(), expected.size());
+  const float tolerance = 0.02f * LargestMagnitude(expected);
+  ASSERT_GT(tolerance, 0.0f);
+  for (size_t i = 0; i < uncaptured.size(); ++i) {
+    ASSERT_NEAR(uncaptured[i], expected[i], tolerance) << "at " << i;
+  }
+  if (d > 1) {
+    reference::Linear other = linear;
+    other.rot_d = Transposed(linear.rot_d, d);
+    EXPECT_GT(LargestDifference(
+                  uncaptured,
+                  reference::Rotate(other, x, rows, reference::Form::kSpec)),
+              4.0f * tolerance);
+  }
+  if (m > 1) {
+    reference::Linear other = linear;
+    other.rot_m = Transposed(linear.rot_m, m);
+    EXPECT_GT(LargestDifference(
+                  uncaptured,
+                  reference::Rotate(other, x, rows, reference::Form::kSpec)),
+              4.0f * tolerance);
+  }
 }
 
 }  // namespace
