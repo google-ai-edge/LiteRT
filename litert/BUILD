@@ -464,15 +464,32 @@ config_setting(
 # and unreleased hardware references (aligned with
 # //third_party/mediapipe/tasks:build_for_3p).
 config_setting(
-    name = "build_for_3p",
+    name = "build_for_3p_define",
     define_values = {"BUILD_FOR_3P": "1"},
+)
+
+config_setting(
+    name = "build_for_3p_flag",
+    flag_values = {
+        "//litert/build_common:build_for_3p": "true",
+    },
+)
+
+# Matches when 3P release mode is enabled via either `--define=BUILD_FOR_3P=1`
+# or `--//litert/build_common:build_for_3p=true`.
+selects.config_setting_group(
+    name = "build_for_3p",
+    match_any = [
+        ":build_for_3p_define",
+        ":build_for_3p_flag",
+    ],
     visibility = ["//visibility:public"],
 )
 
 # Strictly specializes :android so select() blocks can combine :android and
 # :build_for_3p without ambiguity.
 config_setting(
-    name = "android_build_for_3p",
+    name = "android_build_for_3p_define",
     constraint_values = if_google(
         ["@platforms//os:android"],
         [],
@@ -482,5 +499,28 @@ config_setting(
         {"crosstool_top": "//external:android/crosstool"},
         {},
     ),
+)
+
+config_setting(
+    name = "android_build_for_3p_flag",
+    constraint_values = if_google(
+        ["@platforms//os:android"],
+        [],
+    ),
+    flag_values = {
+        "//litert/build_common:build_for_3p": "true",
+    },
+    values = if_oss(
+        {"crosstool_top": "//external:android/crosstool"},
+        {},
+    ),
+)
+
+selects.config_setting_group(
+    name = "android_build_for_3p",
+    match_any = [
+        ":android_build_for_3p_define",
+        ":android_build_for_3p_flag",
+    ],
     visibility = ["//visibility:public"],
 )
