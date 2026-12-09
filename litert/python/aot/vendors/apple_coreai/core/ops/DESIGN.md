@@ -207,6 +207,9 @@ the default) selects:
 
 - `HARD_SWISH=composite|primitive`: the cached `hard_sigmoid` composite, or
   inline arithmetic.
+- `SOFTMAX=guarded|primitive`: `guarded` appends `maximum(y, 0.0)` (an exact
+  identity on softmax output) to block buggy `MPSGraph` SDPA fusion on macOS
+  27.2.1 / Xcode 27.2; `primitive` emits bare `softmax`.
 - `DEQUANTIZE=dequantize|blockwise_shift_scale`.
 - `AVERAGE_POOL_2D=primitive|composite`: the composite wraps the computation
   in the `avg_pool_2d` composite (`AVG_POOL_2D_COMPOSITE`).

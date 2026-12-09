@@ -83,6 +83,7 @@ class CompilerOptionsTest(parameterized.TestCase):
         dict(options.LOWERING_CHOICES),
         {
             "HARD_SWISH": ("composite", "primitive"),
+            "SOFTMAX": ("guarded", "primitive"),
             "AVERAGE_POOL_2D": ("primitive", "composite"),
             "DEPTH_TO_SPACE": ("primitive", "composite"),
             "FULLY_CONNECTED": ("matmul", "conv"),
@@ -121,6 +122,14 @@ class CompilerOptionsTest(parameterized.TestCase):
       self.assertEqual(opts.lowering("EMBEDDING_LOOKUP"), choice)
     with self.assertRaisesRegex(ValueError, "Unsupported lowering"):
       CompilerOptions(lowerings={"EMBEDDING_LOOKUP": "matmul"})
+
+  def test_softmax_lowering_choices(self):
+    self.assertEqual(CompilerOptions().lowering("SOFTMAX"), "guarded")
+    for choice in ("guarded", "primitive"):
+      opts = CompilerOptions(lowerings={"SOFTMAX": choice})
+      self.assertEqual(opts.lowering("SOFTMAX"), choice)
+    with self.assertRaisesRegex(ValueError, "Unsupported lowering"):
+      CompilerOptions(lowerings={"SOFTMAX": "composite"})
 
   def test_lowering_of_unconfigurable_operator_raises(self):
     with self.assertRaises(KeyError):
