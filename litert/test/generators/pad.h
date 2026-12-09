@@ -50,6 +50,7 @@ template <typename Rank, typename T, typename MaxTensorSize = SizeC<1024>>
 class Pad : public TestGraph {
  private:
   static constexpr size_t kRank = Rank::value;
+  static_assert(kRank >= 1, "Pad rank must be at least 1");
   static constexpr size_t kMaxTensorSize = MaxTensorSize::value;
   static constexpr ElementType kElementType = GetElementType<T>();
 
@@ -84,6 +85,14 @@ class Pad : public TestGraph {
     }
 
     return Create(std::move(p));
+  }
+
+  template <typename Rng>
+  static Expected<Pad::Ptr> Create(Rng& rng, size_t iter) {
+    if (iter == 0) {
+      return CreateUnitBatchDim0(rng);
+    }
+    return Create(rng);
   }
 
   static Expected<Pad::Ptr> Create(Params params) {
@@ -172,6 +181,35 @@ class Pad : public TestGraph {
       : TestGraph(std::move(model)), params_(std::move(params)) {}
 
  private:
+  // Generates a unit-batch (dim0 == 1) Pad case with guaranteed non-zero
+  // prepend and append dim0 padding so dim0 grows from 1 to >= 3, exercising
+  // unit-batch-to-batched layout transitions (other dims and pad sizes remain
+  // sampled from `rng`).
+  template <typename Rng>
+  static Expected<Pad::Ptr> CreateUnitBatchDim0(Rng& rng) {
+    RandomTensorType<kRank, kMaxTensorSize, LiteRtElementType(kElementType)>
+        type;
+    typename decltype(type)::ShapeSpec spec;
+    for (size_t i = 0; i < kRank; ++i) {
+      spec[i] = typename decltype(type)::RandDim();
+    }
+    spec[0] = 1;
+    LITERT_ASSIGN_OR_RETURN(const auto tensor_type, type(rng, spec));
+
+    Params p;
+    std::copy(std::cbegin(tensor_type.layout.dimensions),
+              std::cbegin(tensor_type.layout.dimensions) + kRank,
+              std::begin(p.input_shape));
+
+    p.paddings[0] = 1 + (rng() % 2);
+    p.paddings[1] = 1 + (rng() % 2);
+    for (size_t i = 1; i < kRank; ++i) {
+      p.paddings[2 * i] = rng() % 3;
+      p.paddings[2 * i + 1] = rng() % 3;
+    }
+    return Create(std::move(p));
+  }
+
   static Expected<LiteRtModelT::Ptr> BuildGraph(const Params& params) {
     std::vector<int32_t> input_dims(params.input_shape.begin(),
                                     params.input_shape.end());
