@@ -243,7 +243,7 @@ def litert_define_ats(
         if platform not in ("macos", "windows") and resolved_models.device_paths:
             init_run_args.append("--extra_models={}".format(",".join(resolved_models.device_paths)))
 
-        if is_npu_backend(b) and platform not in ("macos", "windows"):
+        if is_npu_backend(b) and platform != "macos":
             init_run_args += [
                 "--dispatch_dir=\"{}\"".format(dispatch_device_rlocation(b, platform = platform)),
                 "--plugin_dir=\"{}\"".format(plugin_device_rlocation(b, platform = platform)),
