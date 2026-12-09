@@ -317,6 +317,36 @@ litert_test(
     ] + _OPENVINO_DEPS,
 )
 
+litert_lib(
+    name = "npudsl_compiler",
+    srcs = ["npudsl_compiler.cc"],
+    hdrs = ["npudsl_compiler.h"],
+    copts = _EXCEPTIONS_COPTS,
+    features = ["-use_header_modules"],  # Incompatible with -fexceptions.
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/c/internal:litert_logging",
+        "//litert/cc:litert_element_type",
+        "//litert/cc:litert_expected",
+        "//litert/compiler/cc:litert_model",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+litert_test(
+    name = "npudsl_compiler_test",
+    srcs = ["npudsl_compiler_test.cc"],
+    copts = _EXCEPTIONS_COPTS,
+    features = ["-use_header_modules"],  # Incompatible with -fexceptions.
+    # No OpenVINO runtime dependency (pure subgraph matching & bundle packing).
+    deps = [
+        ":npudsl_compiler",
+        "//litert/c:litert_common",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
 litert_dynamic_lib(
     name = "openvino_compiler_plugin",
     srcs = [
@@ -350,6 +380,7 @@ litert_dynamic_lib(
         ":encoded_weights_store",
         ":global_graph",
         ":graph_iterator",
+        ":npudsl_compiler",
         ":openvino_compile_context",
         ":openvino_soc_config",
         ":weight_bank",
@@ -407,6 +438,7 @@ litert_bin(
         ":encoded_weights_store",
         ":global_graph",
         ":graph_iterator",
+        ":npudsl_compiler",
         ":litert_compiler_plugin_c_api",
         ":openvino_compile_context",
         ":openvino_soc_config",

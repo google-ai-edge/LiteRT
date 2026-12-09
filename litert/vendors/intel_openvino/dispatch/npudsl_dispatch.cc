@@ -168,6 +168,9 @@ struct Invocation {
   const LiteRtRuntimeContext* runtime_context = nullptr;
   const void* device = nullptr;
   bool decode = false;
+  int token_ids_index = 0;
+  int positions_index = 1;
+  int logits_index = 0;
   std::shared_ptr<Session> session;
   std::vector<LiteRtTensorBufferHandle> inputs, outputs;
   std::vector<bool> has_input, has_output;
@@ -305,6 +308,42 @@ std::size_t ElementBytes(LiteRtElementType t) {
   }
 }
 
+// Parses "decode" / "prefill[_N]" with optional ";tok,pos[,out]" index map.
+bool ParseFunctionName(const std::string& name, bool* decode, int* tok_idx,
+                       int* pos_idx, int* logits_idx) {
+  const auto semi = name.find(';');
+  const std::string base = semi == std::string::npos ? name : name.substr(0, semi);
+  if (base == "decode") {
+    *decode = true;
+  } else if (base.rfind("prefill", 0) == 0) {
+    *decode = false;
+  } else {
+    return false;
+  }
+  *tok_idx = 0;
+  *pos_idx = 1;
+  *logits_idx = 0;
+  if (semi == std::string::npos) return true;
+  const std::string rest = name.substr(semi + 1);
+  int vals[3] = {0, 1, 0};
+  int count = 0;
+  std::size_t at = 0;
+  while (at <= rest.size() && count < 3) {
+    const std::size_t comma = std::min(rest.find(',', at), rest.size());
+    if (comma == at) return false;
+    char* end = nullptr;
+    const long v = std::strtol(rest.substr(at, comma - at).c_str(), &end, 10);
+    if (!end || *end != '\0' || v < 0) return false;
+    vals[count++] = static_cast<int>(v);
+    at = comma + 1;
+  }
+  if (count < 2 || (*decode && count < 3)) return false;
+  *tok_idx = vals[0];
+  *pos_idx = vals[1];
+  if (count >= 3) *logits_idx = vals[2];
+  return true;
+}
+
 }  // namespace
 
 bool IsNpuDslBytecode(const LiteRtMemBuffer* bytecode) {
@@ -324,18 +363,21 @@ LiteRtStatus InvocationContextCreate(
     int num_inputs, int num_outputs,
     LiteRtDispatchInvocationContext* invocation_context) {
   const std::string name = function_name ? function_name : "";
-  const bool decode = name == "decode";
-  if (!decode && name.rfind("prefill", 0) != 0) {
+  bool decode = false;
+  int tok_idx = 0, pos_idx = 1, logits_idx = 0;
+  if (!ParseFunctionName(name, &decode, &tok_idx, &pos_idx, &logits_idx)) {
     LITERT_LOG(LITERT_ERROR,
                "NPU DSL: function \"%s\" is neither prefill nor decode",
                name.c_str());
     return kLiteRtStatusErrorUnsupported;
   }
-  if (num_inputs < 2 || (decode && num_outputs < 1)) {
+  if (tok_idx >= num_inputs || pos_idx >= num_inputs ||
+      (decode && logits_idx >= num_outputs)) {
     LITERT_LOG(LITERT_ERROR,
-               "NPU DSL: %s takes token_ids and positions (and decode gives "
-               "logits); the op has %d inputs, %d outputs",
-               name.c_str(), num_inputs, num_outputs);
+               "NPU DSL: %s needs inputs (%d, %d)%s; the op has %d inputs, %d "
+               "outputs",
+               name.c_str(), tok_idx, pos_idx,
+               decode ? " and logits output" : "", num_inputs, num_outputs);
     return kLiteRtStatusErrorInvalidArgument;
   }
   std::string why;
@@ -350,6 +392,9 @@ LiteRtStatus InvocationContextCreate(
   inv->runtime_context = runtime_context;
   inv->device = device;
   inv->decode = decode;
+  inv->token_ids_index = tok_idx;
+  inv->positions_index = pos_idx;
+  inv->logits_index = logits_idx;
   inv->session = std::move(session);
   inv->inputs.assign(num_inputs, 0);
   inv->has_input.assign(num_inputs, false);
@@ -442,16 +487,23 @@ LiteRtStatus DetachOutput(LiteRtDispatchInvocationContext invocation_context,
 
 LiteRtStatus Invoke(LiteRtDispatchInvocationContext invocation_context) {
   Invocation* inv = AsInvocation(invocation_context);
-  if (!inv->has_input[0] || !inv->has_input[1] ||
-      (inv->decode && !inv->has_output[0])) {
+  if (!inv->has_input[inv->token_ids_index] ||
+      !inv->has_input[inv->positions_index] ||
+      (inv->decode && !inv->has_output[inv->logits_index])) {
     LITERT_LOG(LITERT_ERROR, "NPU DSL: token_ids, positions%s not attached",
                inv->decode ? " or logits" : "");
     return kLiteRtStatusErrorInvalidArgument;
   }
   std::uint8_t *tok = nullptr, *pos = nullptr;
   std::size_t tok_bytes = 0, pos_bytes = 0;
-  if (auto st = HostMemory(*inv, inv->inputs[0], &tok, &tok_bytes); st != kLiteRtStatusOk) return st;
-  if (auto st = HostMemory(*inv, inv->inputs[1], &pos, &pos_bytes); st != kLiteRtStatusOk) return st;
+  if (auto st = HostMemory(*inv, inv->inputs[inv->token_ids_index], &tok,
+                           &tok_bytes);
+      st != kLiteRtStatusOk)
+    return st;
+  if (auto st = HostMemory(*inv, inv->inputs[inv->positions_index], &pos,
+                           &pos_bytes);
+      st != kLiteRtStatusOk)
+    return st;
   const std::size_t slots = std::min(tok_bytes, pos_bytes) / 4;
   if (!slots) return kLiteRtStatusErrorInvalidArgument;
   std::vector<int32_t> ids(slots), at(slots);
@@ -508,7 +560,10 @@ LiteRtStatus Invoke(LiteRtDispatchInvocationContext invocation_context) {
   }
   std::uint8_t* out = nullptr;
   std::size_t out_bytes = 0;
-  if (auto st = HostMemory(*inv, inv->outputs[0], &out, &out_bytes); st != kLiteRtStatusOk) return st;
+  if (auto st = HostMemory(*inv, inv->outputs[inv->logits_index], &out,
+                           &out_bytes);
+      st != kLiteRtStatusOk)
+    return st;
   const std::size_t vocab = api->lm_info(s.lm)->vocab;
   if (out_bytes < vocab * sizeof(float)) {
     LITERT_LOG(LITERT_ERROR,

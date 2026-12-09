@@ -60,11 +60,18 @@ Notes:
 
 ## NPU DSL bytecode
 
-The dispatch library also runs NPU DSL models: a DISPATCH_OP whose bytecode starts with `NPUDSL\0\0` carries NPU DSL
-model packages (whole-model fused kernels, their weights and `model.json`, one package per NPU). Its invocation context
-is made by `dispatch/npudsl_dispatch.cc`, which does not touch OpenVINO: it loads the NPU DSL library (`npudsl.dll` /
-`libnpudsl.so`, looked for in `NPUDSL_LIBRARY`, then next to this library, then on the system path) at run time and
-evaluates the op's `token_ids` / `positions` inputs into its `logits` output. Every other bytecode (`LRTOVHDR`,
-`OVGLOBAL`) takes the OpenVINO path unchanged, so OpenVINO models and NPU DSL models share this one Intel NPU dispatch
-library. The two C headers of the NPU DSL host API are vendored in `dispatch/npudsl/`; the `.litertlm` packer and the
-format are in the NPU DSL repository (`eng/model_runner/tools/pack_litertlm.py`, `eng/model_runner/LITERT_LM.md`).
+Both the compiler plugin and the dispatch library support NPU DSL models alongside OpenVINO:
+
+- **Compiler plugin** (`compiler/npudsl_compiler.cc`): when `NPUDSL_MODELS` is set to one or more NPU DSL package
+  directories (`;` separated on Windows, `:` on POSIX), generic LLM `prefill` / `decode` subgraphs (`token_ids` +
+  `positions` inputs) are partitioned as a single `DISPATCH_OP` per signature and compiled into one shared `NPUDSL\0\0`
+  bundle without invoking OpenVINO. When `NPUDSL_MODELS` is unset or a subgraph is not an LLM prefill/decode graph,
+  the OpenVINO compiler path runs unchanged.
+- **Dispatch library** (`dispatch/npudsl_dispatch.cc`): a `DISPATCH_OP` whose bytecode starts with `NPUDSL\0\0` carries
+  NPU DSL model packages (whole-model fused kernels, their weights and `model.json`, one package per NPU). Its
+  invocation context does not touch OpenVINO: it loads the NPU DSL library (`npudsl.dll` / `libnpudsl.so`, looked for
+  in `NPUDSL_LIBRARY`, then next to this library, then on the system path) at run time and evaluates the op's
+  `token_ids` / `positions` inputs into its `logits` output. Every other bytecode (`LRTOVHDR`, `OVGLOBAL`) takes the
+  OpenVINO path unchanged, so OpenVINO models and NPU DSL models share this one Intel NPU plugin pair. The two C
+  headers of the NPU DSL host API are vendored in `dispatch/npudsl/`; the `.litertlm` packer and the format are in the
+  NPU DSL repository (`eng/model_runner/tools/pack_litertlm.py`, `eng/model_runner/LITERT_LM.md`).
