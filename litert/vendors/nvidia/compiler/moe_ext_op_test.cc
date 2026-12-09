@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "litert/vendors/nvidia/compiler/moe_sbr_op.h"
+#include "litert/vendors/nvidia/compiler/moe_ext_op.h"
 
 #include <cmath>
 #include <cstddef>
@@ -347,14 +347,14 @@ struct MoeFixture {
   }
 };
 
-TEST(MoeSbrOpTest, AcceptsPlainInt4WithNoExtensions) {
+TEST(MoeExtOpTest, AcceptsPlainInt4WithNoExtensions) {
   for (RecordKind rec :
        {RecordKind::kNone, RecordKind::kPerTensorUnit,
         RecordKind::kBlockWiseSpec, RecordKind::kBlockWiseOneUnit}) {
     MoeFixture f;
     for (int p = 0; p < 3; ++p) f.record[p] = rec;
     ParsedMoeOp parsed;
-    EXPECT_EQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, &parsed), nullptr);
+    EXPECT_EQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, &parsed), nullptr);
     EXPECT_EQ(parsed.weight_encoding, kMoeWeightsInt4);
     EXPECT_FALSE(parsed.HasHiddenRotation());
     EXPECT_FALSE(parsed.HasExtensions());
@@ -367,13 +367,13 @@ TEST(MoeSbrOpTest, AcceptsPlainInt4WithNoExtensions) {
   }
 }
 
-TEST(MoeSbrOpTest, AcceptsCenteredAndSymmetricInt2RecordForms) {
+TEST(MoeExtOpTest, AcceptsCenteredAndSymmetricInt2RecordForms) {
   // One-block [1,1,1,1] FP32 1.0f scale + -0.5f zp.
   {
     MoeFixture f;
     f.SetInt2Defaults(RecordKind::kBlockWiseOneUnit, -0.5f);
     ParsedMoeOp parsed;
-    EXPECT_EQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, &parsed), nullptr);
+    EXPECT_EQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, &parsed), nullptr);
     EXPECT_EQ(parsed.weight_encoding, kMoeWeightsCenteredInt2);
     EXPECT_TRUE(parsed.HasExtensions());
   }
@@ -382,7 +382,7 @@ TEST(MoeSbrOpTest, AcceptsCenteredAndSymmetricInt2RecordForms) {
     MoeFixture f;
     f.SetInt2Defaults(RecordKind::kBlockWiseSpec, -0.5f);
     ParsedMoeOp parsed;
-    EXPECT_EQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, &parsed), nullptr);
+    EXPECT_EQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, &parsed), nullptr);
     EXPECT_EQ(parsed.weight_encoding, kMoeWeightsCenteredInt2);
   }
   // One-block FP16 1.0f scale + -0.5f zp.
@@ -390,7 +390,7 @@ TEST(MoeSbrOpTest, AcceptsCenteredAndSymmetricInt2RecordForms) {
     MoeFixture f;
     f.SetInt2Defaults(RecordKind::kBlockWiseOneHalf, -0.5f);
     ParsedMoeOp parsed;
-    EXPECT_EQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, &parsed), nullptr);
+    EXPECT_EQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, &parsed), nullptr);
     EXPECT_EQ(parsed.weight_encoding, kMoeWeightsCenteredInt2);
   }
   // Symmetric INT2: no zero-point tensor.
@@ -398,7 +398,7 @@ TEST(MoeSbrOpTest, AcceptsCenteredAndSymmetricInt2RecordForms) {
     MoeFixture f;
     f.SetInt2Defaults(RecordKind::kBlockWiseSpec, std::nullopt);
     ParsedMoeOp parsed;
-    EXPECT_EQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, &parsed), nullptr);
+    EXPECT_EQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, &parsed), nullptr);
     EXPECT_EQ(parsed.weight_encoding, kMoeWeightsInt2);
   }
   // Symmetric INT2: all-zero FLOAT32 and INT8 and INT32 zero-point tensors.
@@ -406,7 +406,7 @@ TEST(MoeSbrOpTest, AcceptsCenteredAndSymmetricInt2RecordForms) {
     MoeFixture f;
     f.SetInt2Defaults(RecordKind::kBlockWiseSpec, 0.0f);
     ParsedMoeOp parsed;
-    EXPECT_EQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, &parsed), nullptr);
+    EXPECT_EQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, &parsed), nullptr);
     EXPECT_EQ(parsed.weight_encoding, kMoeWeightsInt2);
   }
   {
@@ -414,7 +414,7 @@ TEST(MoeSbrOpTest, AcceptsCenteredAndSymmetricInt2RecordForms) {
     f.SetInt2Defaults(RecordKind::kBlockWiseSpec, std::nullopt);
     for (int p = 0; p < 3; ++p) f.zp[p] = Int8Zp({0, 0}, {2});
     ParsedMoeOp parsed;
-    EXPECT_EQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, &parsed), nullptr);
+    EXPECT_EQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, &parsed), nullptr);
     EXPECT_EQ(parsed.weight_encoding, kMoeWeightsInt2);
   }
   {
@@ -422,7 +422,7 @@ TEST(MoeSbrOpTest, AcceptsCenteredAndSymmetricInt2RecordForms) {
     f.SetInt2Defaults(RecordKind::kBlockWiseSpec, std::nullopt);
     for (int p = 0; p < 3; ++p) f.zp[p] = Int32Zp({0, 0}, {2});
     ParsedMoeOp parsed;
-    EXPECT_EQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, &parsed), nullptr);
+    EXPECT_EQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, &parsed), nullptr);
     EXPECT_EQ(parsed.weight_encoding, kMoeWeightsInt2);
   }
   // Explicit zero softcaps are allowed.
@@ -431,18 +431,18 @@ TEST(MoeSbrOpTest, AcceptsCenteredAndSymmetricInt2RecordForms) {
     f.SetInt2Defaults();
     f.gate_softcap = 0.0f;
     f.up_softcap = 0.0f;
-    EXPECT_EQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr), nullptr);
+    EXPECT_EQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr), nullptr);
   }
 }
 
-TEST(MoeSbrOpTest, AcceptsHiddenRotationFormsAndInt2PlusRotation) {
+TEST(MoeExtOpTest, AcceptsHiddenRotationFormsAndInt2PlusRotation) {
   // 11 inputs: q2 at 10.
   {
     MoeFixture f;
     f.extra_inputs = 1;
     f.q2_index = 10;
     ParsedMoeOp parsed;
-    EXPECT_EQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, &parsed), nullptr);
+    EXPECT_EQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, &parsed), nullptr);
     EXPECT_TRUE(parsed.HasHiddenRotation());
     EXPECT_EQ(parsed.hidden_rot_q2_index, 10);
     EXPECT_EQ(parsed.hidden_rot_q1_index, -1);
@@ -456,7 +456,7 @@ TEST(MoeSbrOpTest, AcceptsHiddenRotationFormsAndInt2PlusRotation) {
     f.q2_index = 10;
     f.q1_index = 11;
     ParsedMoeOp parsed;
-    EXPECT_EQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, &parsed), nullptr);
+    EXPECT_EQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, &parsed), nullptr);
     EXPECT_EQ(parsed.hidden_rot_q2_index, 10);
     EXPECT_EQ(parsed.hidden_rot_q1_index, 11);
     EXPECT_EQ(parsed.hidden_rot_d, 32);
@@ -470,7 +470,7 @@ TEST(MoeSbrOpTest, AcceptsHiddenRotationFormsAndInt2PlusRotation) {
     f.q2_index = 11;
     f.q1_index = 10;
     ParsedMoeOp parsed;
-    EXPECT_EQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, &parsed), nullptr);
+    EXPECT_EQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, &parsed), nullptr);
     EXPECT_EQ(parsed.hidden_rot_q2_index, 11);
     EXPECT_EQ(parsed.hidden_rot_q1_index, 10);
   }
@@ -483,19 +483,19 @@ TEST(MoeSbrOpTest, AcceptsHiddenRotationFormsAndInt2PlusRotation) {
     f.q1_index = 11;
     f.rot_dtype = kLiteRtElementTypeFloat16;
     ParsedMoeOp parsed;
-    EXPECT_EQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, &parsed), nullptr);
+    EXPECT_EQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, &parsed), nullptr);
     EXPECT_EQ(parsed.weight_encoding, kMoeWeightsCenteredInt2);
     EXPECT_EQ(parsed.hidden_rot_d, 32);
     EXPECT_EQ(parsed.hidden_rot_m, 3);
   }
 }
 
-TEST(MoeSbrOpTest, AcceptsAndRejectsInt8Forms) {
+TEST(MoeExtOpTest, AcceptsAndRejectsInt8Forms) {
   for (RecordKind rec : {RecordKind::kNone, RecordKind::kPerTensorUnit}) {
     MoeFixture f;
     f.SetInt8Defaults(rec);
     ParsedMoeOp parsed;
-    EXPECT_EQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, &parsed), nullptr);
+    EXPECT_EQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, &parsed), nullptr);
     EXPECT_EQ(parsed.weight_encoding, kMoeWeightsInt8);
     EXPECT_TRUE(parsed.HasExtensions());
   }
@@ -507,7 +507,7 @@ TEST(MoeSbrOpTest, AcceptsAndRejectsInt8Forms) {
     f.q2_index = 10;
     f.q1_index = 11;
     ParsedMoeOp parsed;
-    EXPECT_EQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, &parsed), nullptr);
+    EXPECT_EQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, &parsed), nullptr);
     EXPECT_EQ(parsed.weight_encoding, kMoeWeightsInt8);
     EXPECT_TRUE(parsed.HasHiddenRotation());
   }
@@ -515,27 +515,27 @@ TEST(MoeSbrOpTest, AcceptsAndRejectsInt8Forms) {
   {
     MoeFixture f;
     f.SetInt8Defaults();
-    MoeSbrSwitches sw;
+    MoeExtSwitches sw;
     sw.int8 = false;
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), sw, nullptr), "switch_off_int8");
+    EXPECT_STREQ(ParseMoeExt(f.Build(), sw, nullptr), "switch_off_int8");
   }
   // INT8 rejects blockwise non-zero zero points.
   {
     MoeFixture f;
     f.SetInt8Defaults(RecordKind::kBlockWiseSpec);
     for (int p = 0; p < 3; ++p) f.zp[p] = FloatZp({-0.5f});
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "zero_point_value");
   }
 }
 
-TEST(MoeSbrOpTest, RejectsInvalidRotationOptionsAndTensors) {
+TEST(MoeExtOpTest, RejectsInvalidRotationOptionsAndTensors) {
   // q1 without q2.
   {
     MoeFixture f;
     f.extra_inputs = 1;
     f.q1_index = 10;
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "rotation_q1_without_q2");
   }
   // Index below 10.
@@ -543,7 +543,7 @@ TEST(MoeSbrOpTest, RejectsInvalidRotationOptionsAndTensors) {
     MoeFixture f;
     f.extra_inputs = 1;
     f.q2_index = 9;
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "rotation_index_range");
   }
   // Index at or past input count.
@@ -551,7 +551,7 @@ TEST(MoeSbrOpTest, RejectsInvalidRotationOptionsAndTensors) {
     MoeFixture f;
     f.extra_inputs = 1;
     f.q2_index = 11;
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "rotation_index_range");
   }
   // Duplicate q1 == q2.
@@ -560,14 +560,14 @@ TEST(MoeSbrOpTest, RejectsInvalidRotationOptionsAndTensors) {
     f.extra_inputs = 2;
     f.q2_index = 10;
     f.q1_index = 10;
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "rotation_index_duplicate");
   }
   // 11 inputs without an index.
   {
     MoeFixture f;
     f.extra_inputs = 1;
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "input_count");
   }
   // 12 inputs with one index.
@@ -575,7 +575,7 @@ TEST(MoeSbrOpTest, RejectsInvalidRotationOptionsAndTensors) {
     MoeFixture f;
     f.extra_inputs = 2;
     f.q2_index = 10;
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "input_count");
   }
   // 13 inputs with two indices.
@@ -584,7 +584,7 @@ TEST(MoeSbrOpTest, RejectsInvalidRotationOptionsAndTensors) {
     f.extra_inputs = 3;
     f.q2_index = 10;
     f.q1_index = 11;
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "input_count");
   }
   // Rotation tensor not constant.
@@ -593,7 +593,7 @@ TEST(MoeSbrOpTest, RejectsInvalidRotationOptionsAndTensors) {
     f.extra_inputs = 1;
     f.q2_index = 10;
     f.rot_non_constant = true;
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "rotation_tensor");
   }
   // Rotation tensor integer dtype.
@@ -602,7 +602,7 @@ TEST(MoeSbrOpTest, RejectsInvalidRotationOptionsAndTensors) {
     f.extra_inputs = 1;
     f.q2_index = 10;
     f.rot_dtype = kLiteRtElementTypeInt8;
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "rotation_tensor");
   }
   // Rotation tensor not rank 2.
@@ -611,7 +611,7 @@ TEST(MoeSbrOpTest, RejectsInvalidRotationOptionsAndTensors) {
     f.extra_inputs = 1;
     f.q2_index = 10;
     f.rot_rank3 = true;
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "rotation_dims");
   }
   // Rotation tensor not square.
@@ -621,7 +621,7 @@ TEST(MoeSbrOpTest, RejectsInvalidRotationOptionsAndTensors) {
     f.q2_index = 10;
     f.q2_rows = 32;
     f.q2_cols = 16;
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "rotation_dims");
   }
   // d does not divide hidden_dim (96 % 20 != 0).
@@ -631,7 +631,7 @@ TEST(MoeSbrOpTest, RejectsInvalidRotationOptionsAndTensors) {
     f.q2_index = 10;
     f.q2_rows = 20;
     f.q2_cols = 20;
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "rotation_dims");
   }
   // q1 not [m, m] (m = 96 / 32 = 3, give 4).
@@ -642,7 +642,7 @@ TEST(MoeSbrOpTest, RejectsInvalidRotationOptionsAndTensors) {
     f.q1_index = 11;
     f.q1_rows = 4;
     f.q1_cols = 4;
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "rotation_dims");
   }
   // Switch off hidden rotation.
@@ -650,34 +650,34 @@ TEST(MoeSbrOpTest, RejectsInvalidRotationOptionsAndTensors) {
     MoeFixture f;
     f.extra_inputs = 1;
     f.q2_index = 10;
-    MoeSbrSwitches sw;
+    MoeExtSwitches sw;
     sw.hidden_rotation = false;
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), sw, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), sw, nullptr),
                  "switch_off_hidden_rotation");
   }
 }
 
-TEST(MoeSbrOpTest, RejectsInvalidZeroPointsRecordsDtypesAndOptions) {
+TEST(MoeExtOpTest, RejectsInvalidZeroPointsRecordsDtypesAndOptions) {
   // Invalid INT2 zero-point values: +0.5, -0.25, non-uniform, NaN, non-zero
   // INT8.
   for (float bad_zp : {0.5f, -0.25f, std::numeric_limits<float>::quiet_NaN()}) {
     MoeFixture f;
     f.SetInt2Defaults(RecordKind::kBlockWiseSpec, bad_zp);
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "zero_point_value");
   }
   {
     MoeFixture f;
     f.SetInt2Defaults(RecordKind::kBlockWiseSpec, std::nullopt);
     for (int p = 0; p < 3; ++p) f.zp[p] = FloatZp({-0.5f, 0.0f}, {2});
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "zero_point_value");
   }
   {
     MoeFixture f;
     f.SetInt2Defaults(RecordKind::kBlockWiseSpec, std::nullopt);
     for (int p = 0; p < 3; ++p) f.zp[p] = Int8Zp({0, 1}, {2});
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "zero_point_value");
   }
   // Non-zero zero point on INT4 rejects.
@@ -687,7 +687,7 @@ TEST(MoeSbrOpTest, RejectsInvalidZeroPointsRecordsDtypesAndOptions) {
       f.record[p] = RecordKind::kBlockWiseSpec;
       f.zp[p] = FloatZp({-0.5f});
     }
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "zero_point_value");
   }
   // Non-constant and FLOAT16 zero-point tensors reject.
@@ -695,7 +695,7 @@ TEST(MoeSbrOpTest, RejectsInvalidZeroPointsRecordsDtypesAndOptions) {
     MoeFixture f;
     f.SetInt2Defaults(RecordKind::kBlockWiseSpec, -0.5f);
     f.zp[0].non_constant = true;
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "zero_point_tensor");
   }
   {
@@ -707,7 +707,7 @@ TEST(MoeSbrOpTest, RejectsInvalidZeroPointsRecordsDtypesAndOptions) {
       f.zp[p].dims = {1};
       f.zp[p].bytes = {0, 0};
     }
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "zero_point_tensor");
   }
   // Pieces disagreeing on zero point.
@@ -715,7 +715,7 @@ TEST(MoeSbrOpTest, RejectsInvalidZeroPointsRecordsDtypesAndOptions) {
     MoeFixture f;
     f.SetInt2Defaults(RecordKind::kBlockWiseSpec, -0.5f);
     f.zp[2] = FloatZp({0.0f});
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "zero_point_mismatch");
   }
   // Record scales are ignored (real scales come from inputs[4,6,8]); even
@@ -727,7 +727,7 @@ TEST(MoeSbrOpTest, RejectsInvalidZeroPointsRecordsDtypesAndOptions) {
     MoeFixture f;
     f.SetInt2Defaults(rec, -0.5f);
     ParsedMoeOp parsed;
-    EXPECT_EQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, &parsed), nullptr);
+    EXPECT_EQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, &parsed), nullptr);
     const bool is_blockwise = rec == RecordKind::kBlockWiseOneBad ||
                               rec == RecordKind::kBlockWiseNullScale ||
                               rec == RecordKind::kBlockWiseTwoElemScale;
@@ -738,83 +738,83 @@ TEST(MoeSbrOpTest, RejectsInvalidZeroPointsRecordsDtypesAndOptions) {
   {
     MoeFixture f;
     f.weight_type = "int2";  // tensors are INT4
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "weight_dtype_mismatch");
   }
   {
     MoeFixture f;
     f.SetInt2Defaults();
     f.piece_dtype[2] = kLiteRtElementTypeInt4;
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "weight_dtype_mismatch");
   }
   // weight_type fp32 and unknown.
   {
     MoeFixture f;
     f.weight_type = "fp32";
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "weight_type_fp32");
   }
   {
     MoeFixture f;
     f.weight_type = "fp8";
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "weight_type_unknown");
   }
   // INT2 switch off.
   {
     MoeFixture f;
     f.SetInt2Defaults();
-    MoeSbrSwitches sw;
+    MoeExtSwitches sw;
     sw.cint2 = false;
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), sw, nullptr), "switch_off_cint2");
+    EXPECT_STREQ(ParseMoeExt(f.Build(), sw, nullptr), "switch_off_cint2");
   }
   // Bad INT2 byte count.
   {
     MoeFixture f;
     f.SetInt2Defaults();
     f.bad_weight_bytes = true;
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "weight_bytes");
   }
   // Non-zero softcap.
   {
     MoeFixture f;
     f.gate_softcap = 30.0f;
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "softcap_unsupported");
   }
   // Unsupported activation.
   {
     MoeFixture f;
     f.activation = "relu";
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "activation_unsupported");
   }
   // Missing / corrupt options.
   {
     MoeFixture f;
     f.empty_options = true;
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "options_missing");
   }
   {
     MoeFixture f;
     f.corrupt_options = true;
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "options_missing");
   }
   // Bad per_expert_scale and mixed scale dtypes.
   {
     MoeFixture f;
     f.bad_expert_scale = true;
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "expert_scale_tensor");
   }
   {
     MoeFixture f;
     f.scale_dtype[1] = kLiteRtElementTypeFloat16;
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "scale_tensor");
   }
   // Kernel shape limit (model_dim not multiple of 32).
@@ -822,18 +822,18 @@ TEST(MoeSbrOpTest, RejectsInvalidZeroPointsRecordsDtypesAndOptions) {
     MoeFixture f;
     f.model_dim = 48;
     f.per_row_scales = true;
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "scale_tensor");
   }
   {
     MoeFixture f;
     f.experts = 1025;
-    EXPECT_STREQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr),
                  "kernel_shape");
   }
 }
 
-TEST(MoeSbrOpTest, Int2ReencodingLutGoldenVectorRandomAndScaleHalving) {
+TEST(MoeExtOpTest, Int2ReencodingLutGoldenVectorRandomAndScaleHalving) {
   // Golden vector: 0xE4 (0, 1, -2, -1) centered -> 0x31, 0xFD.
   const uint8_t golden = 0xE4;
   uint8_t out[2] = {};
@@ -883,7 +883,7 @@ TEST(MoeSbrOpTest, Int2ReencodingLutGoldenVectorRandomAndScaleHalving) {
   }
 }
 
-TEST(MoeSbrOpTest, ReadMoeRotationMatrixFloat32AndFloat16) {
+TEST(MoeExtOpTest, ReadMoeRotationMatrixFloat32AndFloat16) {
   LiteRtModelT model;
   auto& sg = model.EmplaceSubgraph();
   // Float32 [2, 2]
@@ -915,7 +915,7 @@ TEST(MoeSbrOpTest, ReadMoeRotationMatrixFloat32AndFloat16) {
   for (int i = 0; i < 4; ++i) EXPECT_EQ(got16[i], f32_vals[i]);
 }
 
-TEST(MoeSbrOpTest,
+TEST(MoeExtOpTest,
      AcceptsClonedOpsAcrossAllRecordFormsAndRejectsModifiedScale) {
   auto clone_op_into_new_subgraph = [](MoeFixture& f) -> litert::compiler::Op {
     auto& cloned_sg = f.model.EmplaceSubgraph();
@@ -943,12 +943,12 @@ TEST(MoeSbrOpTest,
       f.record[p] = RecordKind::kBlockWiseSpec;
     }
     const litert::compiler::Op orig = f.Build();
-    EXPECT_EQ(ParseMoeSbr(orig, MoeSbrSwitches{}, nullptr), nullptr);
+    EXPECT_EQ(ParseMoeExt(orig, MoeExtSwitches{}, nullptr), nullptr);
     const litert::compiler::Op cloned = clone_op_into_new_subgraph(f);
     ASSERT_NE(cloned.Inputs()[3].BlockWiseQuantization().scales,
               cloned.Inputs()[4].Get());
     ParsedMoeOp parsed;
-    EXPECT_EQ(ParseMoeSbr(cloned, MoeSbrSwitches{}, &parsed), nullptr);
+    EXPECT_EQ(ParseMoeExt(cloned, MoeExtSwitches{}, &parsed), nullptr);
     EXPECT_EQ(parsed.weight_encoding, kMoeWeightsInt4);
     EXPECT_EQ(parsed.scale_type, 1);
   }
@@ -958,12 +958,12 @@ TEST(MoeSbrOpTest,
     MoeFixture f;
     f.SetInt2Defaults(RecordKind::kBlockWiseSpec, -0.5f);
     const litert::compiler::Op orig = f.Build();
-    EXPECT_EQ(ParseMoeSbr(orig, MoeSbrSwitches{}, nullptr), nullptr);
+    EXPECT_EQ(ParseMoeExt(orig, MoeExtSwitches{}, nullptr), nullptr);
     const litert::compiler::Op cloned = clone_op_into_new_subgraph(f);
     ASSERT_NE(cloned.Inputs()[3].BlockWiseQuantization().scales,
               cloned.Inputs()[4].Get());
     ParsedMoeOp parsed;
-    EXPECT_EQ(ParseMoeSbr(cloned, MoeSbrSwitches{}, &parsed), nullptr);
+    EXPECT_EQ(ParseMoeExt(cloned, MoeExtSwitches{}, &parsed), nullptr);
     EXPECT_EQ(parsed.weight_encoding, kMoeWeightsCenteredInt2);
   }
 
@@ -976,9 +976,9 @@ TEST(MoeSbrOpTest,
     } else {
       for (int p = 0; p < 3; ++p) f.record[p] = rec;
     }
-    EXPECT_EQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr), nullptr);
+    EXPECT_EQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr), nullptr);
     EXPECT_EQ(
-        ParseMoeSbr(clone_op_into_new_subgraph(f), MoeSbrSwitches{}, nullptr),
+        ParseMoeExt(clone_op_into_new_subgraph(f), MoeExtSwitches{}, nullptr),
         nullptr);
   }
 
@@ -986,7 +986,7 @@ TEST(MoeSbrOpTest,
   {
     MoeFixture f;
     f.SetInt2Defaults(RecordKind::kBlockWiseSpec, -0.5f);
-    EXPECT_EQ(ParseMoeSbr(f.Build(), MoeSbrSwitches{}, nullptr), nullptr);
+    EXPECT_EQ(ParseMoeExt(f.Build(), MoeExtSwitches{}, nullptr), nullptr);
     auto& cloned_sg = f.model.EmplaceSubgraph();
     auto& cloned_op = litert::internal::MakeClone(cloned_sg, *f.op);
     for (LiteRtTensorT* in : f.op->Inputs()) {
@@ -1007,12 +1007,12 @@ TEST(MoeSbrOpTest,
         litert::OwningBufferRef<uint8_t>(
             reinterpret_cast<const uint8_t*>(&bad_zp), sizeof(bad_zp)));
     const litert::compiler::Op cloned(LrtGetCompilerContext(), &cloned_op);
-    EXPECT_STREQ(ParseMoeSbr(cloned, MoeSbrSwitches{}, nullptr),
+    EXPECT_STREQ(ParseMoeExt(cloned, MoeExtSwitches{}, nullptr),
                  "zero_point_value");
   }
 }
 
-TEST(MoeSbrOpTest, MoeOpHasNewFormDistinguishesPlainInt4FromExtensions) {
+TEST(MoeExtOpTest, MoeOpHasNewFormDistinguishesPlainInt4FromExtensions) {
   // Plain 10-input INT4 (and corrupt options) stay on HEAD's parse path.
   {
     MoeFixture f;

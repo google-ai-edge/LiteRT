@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#ifndef THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_MOE_SBR_REFERENCE_H_
-#define THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_MOE_SBR_REFERENCE_H_
+#ifndef THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_MOE_EXT_REFERENCE_H_
+#define THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_MOE_EXT_REFERENCE_H_
 
 // Pure host C++ references (no CUDA dependency) for MoE subbyte weight
 // unpacking, INT2->INT4 re-encoding, Kronecker hidden rotation (exact fmaf
@@ -27,7 +27,7 @@
 #include <numeric>
 #include <vector>
 
-namespace litert::nvidia::moe_sbr_reference {
+namespace litert::nvidia::moe_ext_reference {
 
 enum class WeightEncoding : int32_t {
   kInt4 = 0,
@@ -423,6 +423,6 @@ inline void RouteFromLogits(const std::vector<float>& logits, int32_t rows,
   }
 }
 
-}  // namespace litert::nvidia::moe_sbr_reference
+}  // namespace litert::nvidia::moe_ext_reference
 
-#endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_MOE_SBR_REFERENCE_H_
+#endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_MOE_EXT_REFERENCE_H_

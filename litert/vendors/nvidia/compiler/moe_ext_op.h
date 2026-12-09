@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#ifndef THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_MOE_SBR_OP_H_
-#define THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_MOE_SBR_OP_H_
+#ifndef THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_MOE_EXT_OP_H_
+#define THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_MOE_EXT_OP_H_
 
 #include <cmath>
 #include <cstddef>
@@ -29,7 +29,7 @@
 #include "litert/c/litert_op_code.h"
 #include "litert/cc/litert_element_type.h"
 #include "litert/compiler/cc/litert_model.h"
-#include "litert/vendors/nvidia/compiler/moe_sbr_encoding.h"
+#include "litert/vendors/nvidia/compiler/moe_ext_encoding.h"
 #include "litert/vendors/nvidia/compiler/moe_scale_blocks.h"
 
 namespace litert::nvidia {
@@ -43,7 +43,7 @@ inline constexpr char kMoeCustomCode[] = "moe";
 
 // Each switch is on unless its variable is "0". Off, the plugin declines the
 // ops of that form and they run on the CPU.
-struct MoeSbrSwitches {
+struct MoeExtSwitches {
   // LITERT_NVIDIA_TENSORRT_MOE_CINT2: experts of INT2 weights.
   bool cint2 = true;
   // LITERT_NVIDIA_TENSORRT_MOE_HIDDEN_ROTATION: the hidden rotation inputs.
@@ -56,13 +56,13 @@ struct MoeSbrSwitches {
 };
 
 // The switches as the environment sets them, read once per process.
-inline const MoeSbrSwitches& MoeSbrEnvSwitches() {
-  static const MoeSbrSwitches switches = [] {
+inline const MoeExtSwitches& MoeExtEnvSwitches() {
+  static const MoeExtSwitches switches = [] {
     const auto on = [](const char* name) {
       const char* value = std::getenv(name);
       return value == nullptr || std::strcmp(value, "0") != 0;
     };
-    MoeSbrSwitches result;
+    MoeExtSwitches result;
     result.cint2 = on("LITERT_NVIDIA_TENSORRT_MOE_CINT2");
     result.hidden_rotation = on("LITERT_NVIDIA_TENSORRT_MOE_HIDDEN_ROTATION");
     result.int8 = on("LITERT_NVIDIA_TENSORRT_MOE_INT8");
@@ -94,7 +94,7 @@ struct ParsedMoeOp {
   }
 };
 
-namespace moe_sbr_internal {
+namespace moe_ext_internal {
 
 inline bool IsFloatLike(litert::ElementType type) {
   return type == litert::ElementType::Float32 ||
@@ -232,14 +232,14 @@ inline const char* ValidateRotationTensor(const litert::compiler::Tensor& t,
   return nullptr;
 }
 
-}  // namespace moe_sbr_internal
+}  // namespace moe_ext_internal
 
 // Reads a validated constant 2D FLOAT32 or FLOAT16 rotation tensor into FP32.
 inline bool ReadMoeRotationMatrix(const litert::compiler::Tensor& tensor,
                                   std::vector<float>* values) {
   int32_t dim = 0;
   if (values == nullptr ||
-      moe_sbr_internal::ValidateRotationTensor(tensor, &dim) != nullptr) {
+      moe_ext_internal::ValidateRotationTensor(tensor, &dim) != nullptr) {
     return false;
   }
   const size_t count = static_cast<size_t>(dim) * static_cast<size_t>(dim);
@@ -290,8 +290,8 @@ inline bool MoeOpHasNewForm(const litert::compiler::Op& op) {
 // Parses and validates a CUSTOM "moe" op (pure CPU, no TensorRT/CUDA).
 // Returns nullptr and populates `*out` (if non-null) on success; otherwise
 // returns a stable reject token for the compile log.
-inline const char* ParseMoeSbr(const litert::compiler::Op& op,
-                               const MoeSbrSwitches& switches,
+inline const char* ParseMoeExt(const litert::compiler::Op& op,
+                               const MoeExtSwitches& switches,
                                ParsedMoeOp* out) {
   if (op.Code() != kLiteRtOpCodeTflCustom) {
     return "options_missing";
@@ -327,10 +327,10 @@ inline const char* ParseMoeSbr(const litert::compiler::Op& op,
       hidden_dim_ref.IsNull()) {
     return "options_missing";
   }
-  if (!moe_sbr_internal::ReadPositiveInt32(experts_ref, &moe.experts) ||
-      !moe_sbr_internal::ReadPositiveInt32(topk_ref, &moe.top_k) ||
-      !moe_sbr_internal::ReadPositiveInt32(model_dim_ref, &moe.model_dim) ||
-      !moe_sbr_internal::ReadPositiveInt32(hidden_dim_ref, &moe.hidden_dim)) {
+  if (!moe_ext_internal::ReadPositiveInt32(experts_ref, &moe.experts) ||
+      !moe_ext_internal::ReadPositiveInt32(topk_ref, &moe.top_k) ||
+      !moe_ext_internal::ReadPositiveInt32(model_dim_ref, &moe.model_dim) ||
+      !moe_ext_internal::ReadPositiveInt32(hidden_dim_ref, &moe.hidden_dim)) {
     return "io_shapes";
   }
 
@@ -352,8 +352,8 @@ inline const char* ParseMoeSbr(const litert::compiler::Op& op,
   }
 
   // Softcaps (unsupported if present and non-zero).
-  if (!moe_sbr_internal::IsZeroOrAbsentSoftcap(map["gate_softcap"]) ||
-      !moe_sbr_internal::IsZeroOrAbsentSoftcap(map["up_softcap"])) {
+  if (!moe_ext_internal::IsZeroOrAbsentSoftcap(map["gate_softcap"]) ||
+      !moe_ext_internal::IsZeroOrAbsentSoftcap(map["up_softcap"])) {
     return "softcap_unsupported";
   }
 
@@ -393,11 +393,11 @@ inline const char* ParseMoeSbr(const litert::compiler::Op& op,
     return "switch_off_hidden_rotation";
   }
   const int32_t num_inputs = static_cast<int32_t>(inputs.size());
-  if (has_q2 && !moe_sbr_internal::ReadRotationIndex(
+  if (has_q2 && !moe_ext_internal::ReadRotationIndex(
                     q2_ref, num_inputs, &moe.hidden_rot_q2_index)) {
     return "rotation_index_range";
   }
-  if (has_q1 && !moe_sbr_internal::ReadRotationIndex(
+  if (has_q1 && !moe_ext_internal::ReadRotationIndex(
                     q1_ref, num_inputs, &moe.hidden_rot_q1_index)) {
     return "rotation_index_range";
   }
@@ -415,10 +415,10 @@ inline const char* ParseMoeSbr(const litert::compiler::Op& op,
   const auto i_type = inputs[2].RankedTensorType();
   const auto o_type = op.Outputs()[0].RankedTensorType();
   if (!x_type || !w_type || !i_type || !o_type ||
-      !moe_sbr_internal::IsFloatLike(inputs[0].ElementType()) ||
-      !moe_sbr_internal::IsFloatLike(inputs[1].ElementType()) ||
+      !moe_ext_internal::IsFloatLike(inputs[0].ElementType()) ||
+      !moe_ext_internal::IsFloatLike(inputs[1].ElementType()) ||
       inputs[2].ElementType() != litert::ElementType::Int32 ||
-      !moe_sbr_internal::IsFloatLike(op.Outputs()[0].ElementType()) ||
+      !moe_ext_internal::IsFloatLike(op.Outputs()[0].ElementType()) ||
       x_type->Layout().Rank() < 2 || inputs[0].HasWeights()) {
     return "io_shapes";
   }
@@ -521,7 +521,7 @@ inline const char* ParseMoeSbr(const litert::compiler::Op& op,
     moe.scale_type = type_code;
 
     float piece_zp = 0.0f;
-    if (const char* rec_err = moe_sbr_internal::ValidateWeightRecord(
+    if (const char* rec_err = moe_ext_internal::ValidateWeightRecord(
             weights, weight_type, &piece_zp);
         rec_err != nullptr) {
       return rec_err;
@@ -554,7 +554,7 @@ inline const char* ParseMoeSbr(const litert::compiler::Op& op,
   // Rotation matrices: constant 2D square float tensors matching hidden_dim.
   if (has_q2) {
     int32_t d = 0;
-    if (const char* err = moe_sbr_internal::ValidateRotationTensor(
+    if (const char* err = moe_ext_internal::ValidateRotationTensor(
             inputs[moe.hidden_rot_q2_index], &d);
         err != nullptr) {
       return err;
@@ -565,7 +565,7 @@ inline const char* ParseMoeSbr(const litert::compiler::Op& op,
     const int32_t m = moe.hidden_dim / d;
     if (has_q1) {
       int32_t q1_dim = 0;
-      if (const char* err = moe_sbr_internal::ValidateRotationTensor(
+      if (const char* err = moe_ext_internal::ValidateRotationTensor(
               inputs[moe.hidden_rot_q1_index], &q1_dim);
           err != nullptr) {
         return err;
@@ -602,4 +602,4 @@ inline const char* ParseMoeSbr(const litert::compiler::Op& op,
 
 }  // namespace litert::nvidia
 
-#endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_MOE_SBR_OP_H_
+#endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_MOE_EXT_OP_H_

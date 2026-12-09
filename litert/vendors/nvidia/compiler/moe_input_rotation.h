@@ -39,7 +39,7 @@
 #include "litert/cc/internal/litert_tfl_types.h"
 #include "litert/cc/litert_element_type.h"
 #include "litert/compiler/cc/litert_model.h"
-#include "litert/vendors/nvidia/compiler/moe_sbr_encoding.h"
+#include "litert/vendors/nvidia/compiler/moe_ext_encoding.h"
 
 namespace litert::nvidia {
 

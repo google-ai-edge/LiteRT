@@ -27,11 +27,11 @@
 #include <gtest/gtest.h>
 #include "cuda_runtime_api.h"
 #include "litert/vendors/nvidia/trtllm/int4_block_gemv.h"
-#include "litert/vendors/nvidia/trtllm/moe_sbr_reference.h"
+#include "litert/vendors/nvidia/trtllm/moe_ext_reference.h"
 
 namespace {
 
-namespace ref = litert::nvidia::moe_sbr_reference;
+namespace ref = litert::nvidia::moe_ext_reference;
 
 struct CudaDeleter {
   void operator()(void* ptr) const { cudaFree(ptr); }

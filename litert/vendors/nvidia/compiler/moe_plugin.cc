@@ -42,7 +42,7 @@
 #include "cuda_runtime_api.h"
 #include "driver_types.h"
 #include "litert/vendors/nvidia/compiler/kronecker_rotation_plugin.h"
-#include "litert/vendors/nvidia/compiler/moe_sbr_encoding.h"
+#include "litert/vendors/nvidia/compiler/moe_ext_encoding.h"
 #include "litert/vendors/nvidia/compiler/moe_scale_blocks.h"
 #include "NvInferRuntime.h"
 #include "litert/vendors/nvidia/trtllm/int4_block_gemv.h"

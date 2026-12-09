@@ -62,9 +62,9 @@
 #include "litert/vendors/nvidia/compiler/int8_cache_write_plugin.h"
 #include "litert/vendors/nvidia/compiler/kronecker_rotation_plugin.h"
 #include "litert/vendors/nvidia/compiler/lut_linear_plugin.h"
+#include "litert/vendors/nvidia/compiler/moe_ext_op.h"
 #include "litert/vendors/nvidia/compiler/moe_input_rotation.h"
 #include "litert/vendors/nvidia/compiler/moe_plugin.h"
-#include "litert/vendors/nvidia/compiler/moe_sbr_op.h"
 #include "litert/vendors/nvidia/compiler/moe_scale_blocks.h"
 #include "litert/vendors/nvidia/compiler/ple_tail_plugin.h"
 #include "litert/vendors/nvidia/compiler/qkv_norm_rope_plugin.h"
@@ -2067,7 +2067,7 @@ struct MoeCustomOp {
 std::optional<MoeCustomOp> ParseMoeNewForm(
     const Op& op, const char** reject_reason = nullptr) {
   ParsedMoeOp parsed;
-  const char* reason = ParseMoeSbr(op, MoeSbrEnvSwitches(), &parsed);
+  const char* reason = ParseMoeExt(op, MoeExtEnvSwitches(), &parsed);
   if (reason != nullptr) {
     if (reject_reason != nullptr) *reject_reason = reason;
     return std::nullopt;
@@ -5103,7 +5103,7 @@ class TensorRtGraphBuilder {
     LITERT_RETURN_IF_ERROR(AddUnjoinedQuantCacheUpdates());
     LITERT_RETURN_IF_ERROR(MarkOutputs(subgraph, trtllm_head));
     LogRotatedLinearSummary();
-    LogMoeSbrSummary();
+    LogMoeExtSummary();
     LITERT_RETURN_IF_ERROR(MarkDebugTensors(subgraph));
     memory_profiler_.Log("graph_lowered");
 
@@ -16685,16 +16685,16 @@ class TensorRtGraphBuilder {
     layer->setName(KeepName(UniqueName(name)));
     layer->getOutput(0)->setName(KeepName(UniqueName(name)));
     owned_plugins_.push_back(std::move(plugin));
-    std::string sbr_suffix;
+    std::string ext_suffix;
     if (moe->weight_encoding == kMoeWeightsCenteredInt2) {
-      sbr_suffix += " cint2";
+      ext_suffix += " cint2";
     } else if (moe->weight_encoding == kMoeWeightsInt2) {
-      sbr_suffix += " int2";
+      ext_suffix += " int2";
     } else if (moe->weight_encoding == kMoeWeightsInt8) {
-      sbr_suffix += " int8";
+      ext_suffix += " int8";
     }
     if (moe->HasHiddenRotation()) {
-      sbr_suffix += " hidden_rot=" + std::to_string(moe->hidden_rot_d) + "x" +
+      ext_suffix += " hidden_rot=" + std::to_string(moe->hidden_rot_d) + "x" +
                     std::to_string(moe->hidden_rot_m);
     }
     LITERT_LOG(
@@ -16707,8 +16707,8 @@ class TensorRtGraphBuilder {
         : routing.has_value()        ? " (router fused)"
         : logits_routing.has_value() ? " (logits routed)"
                                      : "",
-        sbr_suffix.c_str());
-    RecordMoeSbrLowered(*moe, block.has_value(), routing.has_value(),
+        ext_suffix.c_str());
+    RecordMoeExtLowered(*moe, block.has_value(), routing.has_value(),
                         logits_routing.has_value());
     if (block.has_value()) {
       // The ops the block replaced never lower; its output is the next
@@ -19396,8 +19396,8 @@ class TensorRtGraphBuilder {
 #include "litert/vendors/nvidia/experimental/megakernel/megakernel_lowering.inc"
 
   // The lowerings of the odml.rotated_linear composite and of the forms of
-  // the "moe" custom op of moe_sbr_op.h, as members of this builder.
-#include "litert/vendors/nvidia/compiler/moe_sbr_lowering.inc"
+  // the "moe" custom op of moe_ext_op.h, as members of this builder.
+#include "litert/vendors/nvidia/compiler/moe_ext_lowering.inc"
 #include "litert/vendors/nvidia/compiler/rotated_linear_lowering.inc"
 };
 

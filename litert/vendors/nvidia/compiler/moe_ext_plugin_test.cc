@@ -27,18 +27,18 @@
 
 #include <gtest/gtest.h>
 #include "cuda_runtime_api.h"
+#include "litert/vendors/nvidia/compiler/moe_ext_encoding.h"
 #include "litert/vendors/nvidia/compiler/moe_plugin.h"
-#include "litert/vendors/nvidia/compiler/moe_sbr_encoding.h"
 #include "NvInferRuntime.h"
 #include "litert/vendors/nvidia/trtllm/int4_block_gemv.h"
+#include "litert/vendors/nvidia/trtllm/moe_ext_reference.h"
 #include "litert/vendors/nvidia/trtllm/moe_int8.h"
-#include "litert/vendors/nvidia/trtllm/moe_sbr_reference.h"
 #include "litert/vendors/nvidia/windows_compat.h"
 
 namespace litert::nvidia {
 namespace {
 
-namespace ref = litert::nvidia::moe_sbr_reference;
+namespace ref = litert::nvidia::moe_ext_reference;
 
 struct CudaFree {
   void operator()(void* p) const { cudaFree(p); }
@@ -430,7 +430,7 @@ std::vector<uint16_t> RunLogitsPlugin(
   return out;
 }
 
-TEST(MoeSbrPluginTest, CenteredAndSymmetricInt2BitIdenticalToEquivalentInt4) {
+TEST(MoeExtPluginTest, CenteredAndSymmetricInt2BitIdenticalToEquivalentInt4) {
   SetMoeArenaLoadingEnabled(true);
   EnsureMoePluginRegistered();
 
@@ -464,9 +464,9 @@ TEST(MoeSbrPluginTest, CenteredAndSymmetricInt2BitIdenticalToEquivalentInt4) {
         const std::string tag = std::string(centered ? "cen_" : "sym_") +
                                 placement + "_em" + expert_major;
         const std::string path_i2 =
-            ::testing::TempDir() + "/moe_sbr_i2_" + tag + ".bin";
+            ::testing::TempDir() + "/moe_ext_i2_" + tag + ".bin";
         const std::string path_i4 =
-            ::testing::TempDir() + "/moe_sbr_i4_" + tag + ".bin";
+            ::testing::TempDir() + "/moe_ext_i4_" + tag + ".bin";
 
         const MoeExpertSource src_i2 =
             WriteExpertFile(path_i2, e.gate_w2, e.up_w2, e.down_w2, e.gate_s,
@@ -528,7 +528,7 @@ TEST(MoeSbrPluginTest, CenteredAndSymmetricInt2BitIdenticalToEquivalentInt4) {
   }
 }
 
-TEST(MoeSbrPluginTest, HiddenRotationIdentityAndNonSymmetricOrthogonal) {
+TEST(MoeExtPluginTest, HiddenRotationIdentityAndNonSymmetricOrthogonal) {
   SetMoeArenaLoadingEnabled(true);
   EnsureMoePluginRegistered();
 
@@ -546,8 +546,8 @@ TEST(MoeSbrPluginTest, HiddenRotationIdentityAndNonSymmetricOrthogonal) {
   MoeHalveScales(up_s4.data(), up_s4.size());
   MoeHalveScales(down_s4.data(), down_s4.size());
 
-  const std::string path_i2 = ::testing::TempDir() + "/moe_sbr_rot_i2.bin";
-  const std::string path_i4 = ::testing::TempDir() + "/moe_sbr_rot_i4.bin";
+  const std::string path_i2 = ::testing::TempDir() + "/moe_ext_rot_i2.bin";
+  const std::string path_i4 = ::testing::TempDir() + "/moe_ext_rot_i4.bin";
   const MoeExpertSource base_i2 =
       WriteExpertFile(path_i2, e.gate_w2, e.up_w2, e.down_w2, e.gate_s, e.up_s,
                       e.down_s, kMoeWeightsCenteredInt2);
@@ -559,9 +559,9 @@ TEST(MoeSbrPluginTest, HiddenRotationIdentityAndNonSymmetricOrthogonal) {
   // both that identity rotation bypasses GroupsRows identically to group_rows=0
   // and that identity rotation is bit-exact against unrotated on the same path.
   const std::string path_i2_nogrp =
-      ::testing::TempDir() + "/moe_sbr_rot_i2_nogrp.bin";
+      ::testing::TempDir() + "/moe_ext_rot_i2_nogrp.bin";
   const std::string path_i4_nogrp =
-      ::testing::TempDir() + "/moe_sbr_rot_i4_nogrp.bin";
+      ::testing::TempDir() + "/moe_ext_rot_i4_nogrp.bin";
   const MoeExpertSource base_i2_nogrp =
       WriteExpertFile(path_i2_nogrp, e.gate_w2, e.up_w2, e.down_w2, e.gate_s,
                       e.up_s, e.down_s, kMoeWeightsCenteredInt2);
@@ -825,7 +825,7 @@ SyntheticInt8Experts MakeInt8Experts(uint32_t seed, int32_t gate = 3) {
   return e;
 }
 
-TEST(MoeSbrPluginTest, Int8ExpertsAndHiddenRotationDeviceAndHost) {
+TEST(MoeExtPluginTest, Int8ExpertsAndHiddenRotationDeviceAndHost) {
   SetMoeArenaLoadingEnabled(true);
   EnsureMoePluginRegistered();
 
@@ -847,7 +847,7 @@ TEST(MoeSbrPluginTest, Int8ExpertsAndHiddenRotationDeviceAndHost) {
     ScopedEnv env_em("LITERT_NVIDIA_MOE_EXPERT_MAJOR", "1");
 
     const std::string path =
-        ::testing::TempDir() + "/moe_sbr_int8_" + placement + ".bin";
+        ::testing::TempDir() + "/moe_ext_int8_" + placement + ".bin";
     const MoeExpertSource base_src =
         WriteExpertFile(path, e.gate_w, e.up_w, e.down_w, e.gate_s, e.up_s,
                         e.down_s, kMoeWeightsInt8);
@@ -991,7 +991,7 @@ TEST(MoeSbrPluginTest, Int8ExpertsAndHiddenRotationDeviceAndHost) {
   }
 }
 
-TEST(MoeSbrPluginTest, MixedInt4Int2AndInt8LayersInOneProcess) {
+TEST(MoeExtPluginTest, MixedInt4Int2AndInt8LayersInOneProcess) {
   SetMoeArenaLoadingEnabled(true);
   EnsureMoePluginRegistered();
 
@@ -1005,9 +1005,9 @@ TEST(MoeSbrPluginTest, MixedInt4Int2AndInt8LayersInOneProcess) {
   const SyntheticExperts e2 = MakeExperts(1502, /*per_row_scales=*/true);
   const SyntheticInt8Experts e8 = MakeInt8Experts(1503, /*gate=*/2);
 
-  const std::string p4_path = ::testing::TempDir() + "/moe_sbr_mix_i4.bin";
-  const std::string p2_path = ::testing::TempDir() + "/moe_sbr_mix_i2.bin";
-  const std::string p8_path = ::testing::TempDir() + "/moe_sbr_mix_i8.bin";
+  const std::string p4_path = ::testing::TempDir() + "/moe_ext_mix_i4.bin";
+  const std::string p2_path = ::testing::TempDir() + "/moe_ext_mix_i2.bin";
+  const std::string p8_path = ::testing::TempDir() + "/moe_ext_mix_i8.bin";
   const MoeExpertSource src4 = WriteExpertFile(
       p4_path, g4, u4, d4, e4.gate_s, e4.up_s, e4.down_s, kMoeWeightsInt4);
   const MoeExpertSource src2 =
@@ -1113,7 +1113,7 @@ TEST(MoeSbrPluginTest, MixedInt4Int2AndInt8LayersInOneProcess) {
   EXPECT_GT(dev_bytes + host_bytes, 0u);
 }
 
-TEST(MoeSbrPluginTest, SerializationInvariantsAndCreatorRoundTrip) {
+TEST(MoeExtPluginTest, SerializationInvariantsAndCreatorRoundTrip) {
   SetMoeArenaLoadingEnabled(true);
   EnsureMoePluginRegistered();
 
@@ -1124,8 +1124,8 @@ TEST(MoeSbrPluginTest, SerializationInvariantsAndCreatorRoundTrip) {
       ref::ReencodeInt2ToInt4(e.up_w2.data(), e.up_w2.size(), true);
   const std::vector<uint8_t> down_w4 =
       ref::ReencodeInt2ToInt4(e.down_w2.data(), e.down_w2.size(), true);
-  const std::string path_i4 = ::testing::TempDir() + "/moe_sbr_ser_i4.bin";
-  const std::string path_i2 = ::testing::TempDir() + "/moe_sbr_ser_i2.bin";
+  const std::string path_i4 = ::testing::TempDir() + "/moe_ext_ser_i4.bin";
+  const std::string path_i2 = ::testing::TempDir() + "/moe_ext_ser_i2.bin";
   const MoeExpertSource src_i4 =
       WriteExpertFile(path_i4, gate_w4, up_w4, down_w4, e.gate_s, e.up_s,
                       e.down_s, kMoeWeightsInt4);
@@ -1213,7 +1213,7 @@ TEST(MoeSbrPluginTest, SerializationInvariantsAndCreatorRoundTrip) {
   // INT8 + q2 + q1 (plain form only): 23 fields, round-trips cleanly.
   {
     const SyntheticInt8Experts e8 = MakeInt8Experts(322, /*gate=*/1);
-    const std::string path_i8 = ::testing::TempDir() + "/moe_sbr_ser_i8.bin";
+    const std::string path_i8 = ::testing::TempDir() + "/moe_ext_ser_i8.bin";
     MoeExpertSource src_i8_rot =
         WriteExpertFile(path_i8, e8.gate_w, e8.up_w, e8.down_w, e8.gate_s,
                         e8.up_s, e8.down_s, kMoeWeightsInt8);

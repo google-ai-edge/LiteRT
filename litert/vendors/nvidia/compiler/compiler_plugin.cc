@@ -762,7 +762,7 @@ std::string BuildCompilerSdkVersion() {
       // TensorRT layers instead of the fused CUDA prologue plugin.
       "LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_PROLOGUE",
       // =0: leave to the CPU the "moe" ops with INT2 experts, with hidden
-      // rotation inputs, with INT8 experts (moe_sbr_op.h).
+      // rotation inputs, with INT8 experts (moe_ext_op.h).
       "LITERT_NVIDIA_TENSORRT_MOE_CINT2",
       "LITERT_NVIDIA_TENSORRT_MOE_HIDDEN_ROTATION",
       "LITERT_NVIDIA_TENSORRT_MOE_INT8",

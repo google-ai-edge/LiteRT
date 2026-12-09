@@ -315,19 +315,19 @@ cc_test(
 )
 
 # Pure C++ MoE weight encoding IDs and INT2->INT4 re-encoding tables (shared by
-# moe_sbr_op and moe_plugin without pulling FlatBuffers into dispatch_api_so).
+# moe_ext_op and moe_plugin without pulling FlatBuffers into dispatch_api_so).
 cc_library(
-    name = "moe_sbr_encoding",
-    hdrs = ["moe_sbr_encoding.h"],
+    name = "moe_ext_encoding",
+    hdrs = ["moe_ext_encoding.h"],
 )
 
 # The forms of the "moe" custom op beyond blockwise INT4 experts: what the
 # plugin decides about them without TensorRT.
 cc_library(
-    name = "moe_sbr_op",
-    hdrs = ["moe_sbr_op.h"],
+    name = "moe_ext_op",
+    hdrs = ["moe_ext_op.h"],
     deps = [
-        ":moe_sbr_encoding",
+        ":moe_ext_encoding",
         ":moe_scale_blocks",
         "//litert/c:litert_model_types",
         "//litert/c:litert_op_code",
@@ -338,10 +338,10 @@ cc_library(
 )
 
 cc_test(
-    name = "moe_sbr_op_test",
-    srcs = ["moe_sbr_op_test.cc"],
+    name = "moe_ext_op_test",
+    srcs = ["moe_ext_op_test.cc"],
     deps = [
-        ":moe_sbr_op",
+        ":moe_ext_op",
         "//litert/c:litert_model_types",
         "//litert/c:litert_op_code",
         "//litert/c/internal:litert_compiler_context",
@@ -354,8 +354,8 @@ cc_test(
 )
 
 cc_test(
-    name = "moe_sbr_plugin_test",
-    srcs = ["moe_sbr_plugin_test.cc"],
+    name = "moe_ext_plugin_test",
+    srcs = ["moe_ext_plugin_test.cc"],
     tags = [
         "exclusive",
         "manual",
@@ -368,11 +368,11 @@ cc_test(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     deps = [
+        ":moe_ext_encoding",
         ":moe_plugin",
-        ":moe_sbr_encoding",
         "//litert/vendors/nvidia:windows_compat",
         "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
-        "//litert/vendors/nvidia/trtllm:moe_sbr_reference",
+        "//litert/vendors/nvidia/trtllm:moe_ext_reference",
         "@com_google_googletest//:gtest_main",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",
@@ -382,8 +382,8 @@ cc_test(
 )
 
 cc_test(
-    name = "moe_sbr_plugin_gathered_prefill_test",
-    srcs = ["moe_sbr_plugin_test.cc"],
+    name = "moe_ext_plugin_gathered_prefill_test",
+    srcs = ["moe_ext_plugin_test.cc"],
     env = {
         "LITERT_NVIDIA_MOE_PREFILL_UNIQUE_ROWS": "0",
     },
@@ -399,11 +399,11 @@ cc_test(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     deps = [
+        ":moe_ext_encoding",
         ":moe_plugin",
-        ":moe_sbr_encoding",
         "//litert/vendors/nvidia:windows_compat",
         "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
-        "//litert/vendors/nvidia/trtllm:moe_sbr_reference",
+        "//litert/vendors/nvidia/trtllm:moe_ext_reference",
         "@com_google_googletest//:gtest_main",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",
@@ -413,8 +413,8 @@ cc_test(
 )
 
 cc_test(
-    name = "moe_sbr_graph_test",
-    srcs = ["moe_sbr_graph_test.cc"],
+    name = "moe_ext_graph_test",
+    srcs = ["moe_ext_graph_test.cc"],
     env = {
         "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
         "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
@@ -431,8 +431,8 @@ cc_test(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     deps = [
+        ":moe_ext_encoding",
         ":moe_plugin",
-        ":moe_sbr_encoding",
         ":tensorrt_graph_builder",
         ":weight_store_builder",
         "//litert/c:litert_model_types",
@@ -443,7 +443,7 @@ cc_test(
         "//litert/core/model",
         "//litert/vendors/nvidia:tensorrt_logger",
         "//litert/vendors/nvidia:windows_compat",
-        "//litert/vendors/nvidia/trtllm:moe_sbr_reference",
+        "//litert/vendors/nvidia/trtllm:moe_ext_reference",
         "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest_main",
         "@flatbuffers",
@@ -455,8 +455,8 @@ cc_test(
 )
 
 cc_test(
-    name = "moe_sbr_graph_switches_off_test",
-    srcs = ["moe_sbr_graph_test.cc"],
+    name = "moe_ext_graph_switches_off_test",
+    srcs = ["moe_ext_graph_test.cc"],
     env = {
         "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
         "LITERT_NVIDIA_TENSORRT_MOE_CINT2": "0",
@@ -464,7 +464,7 @@ cc_test(
         "LITERT_NVIDIA_TENSORRT_MOE_INT8": "0",
         "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
     },
-    local_defines = ["MOE_SBR_SWITCHES_OFF=1"],
+    local_defines = ["MOE_EXT_SWITCHES_OFF=1"],
     tags = [
         "exclusive",
         "manual",
@@ -477,8 +477,8 @@ cc_test(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     deps = [
+        ":moe_ext_encoding",
         ":moe_plugin",
-        ":moe_sbr_encoding",
         ":tensorrt_graph_builder",
         ":weight_store_builder",
         "//litert/c:litert_model_types",
@@ -489,7 +489,7 @@ cc_test(
         "//litert/core/model",
         "//litert/vendors/nvidia:tensorrt_logger",
         "//litert/vendors/nvidia:windows_compat",
-        "//litert/vendors/nvidia/trtllm:moe_sbr_reference",
+        "//litert/vendors/nvidia/trtllm:moe_ext_reference",
         "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest_main",
         "@flatbuffers",
@@ -507,7 +507,7 @@ cc_library(
     name = "moe_input_rotation",
     hdrs = ["moe_input_rotation.h"],
     deps = [
-        ":moe_sbr_encoding",
+        ":moe_ext_encoding",
         "//litert/c:litert_common",
         "//litert/c:litert_model_types",
         "//litert/c:litert_op_code",
@@ -529,7 +529,7 @@ cc_test(
         "//litert/cc:litert_buffer_ref",
         "//litert/compiler/cc:litert_model",
         "//litert/core/model",
-        "//litert/vendors/nvidia/trtllm:moe_sbr_reference",
+        "//litert/vendors/nvidia/trtllm:moe_ext_reference",
         "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest_main",
     ],
@@ -565,7 +565,7 @@ cc_test(
     deps = [
         ":kronecker_rotation_plugin",
         ":moe_plugin",
-        "//litert/vendors/nvidia/trtllm:moe_sbr_reference",
+        "//litert/vendors/nvidia/trtllm:moe_ext_reference",
         "@com_google_googletest//:gtest_main",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",
@@ -575,8 +575,8 @@ cc_test(
 )
 
 cc_test(
-    name = "moe_sbr_graph_capture_test",
-    srcs = ["moe_sbr_graph_capture_test.cc"],
+    name = "moe_ext_graph_capture_test",
+    srcs = ["moe_ext_graph_capture_test.cc"],
     env = {
         "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
         "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
@@ -604,7 +604,7 @@ cc_test(
         "//litert/core/model",
         "//litert/vendors/nvidia:tensorrt_logger",
         "//litert/vendors/nvidia:windows_compat",
-        "//litert/vendors/nvidia/trtllm:moe_sbr_reference",
+        "//litert/vendors/nvidia/trtllm:moe_ext_reference",
         "//tflite/schema:schema_fbs",
         "@com_google_absl//absl/debugging:leak_check",
         "@com_google_googletest//:gtest_main",
@@ -729,7 +729,7 @@ cc_library(
     tags = ["manual"],
     deps = [
         ":kronecker_rotation_plugin",
-        ":moe_sbr_encoding",
+        ":moe_ext_encoding",
         ":moe_scale_blocks",
         "//litert/vendors/nvidia:windows_compat",
         "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
@@ -1271,7 +1271,7 @@ cc_library(
     ],
     tags = ["manual"],
     textual_hdrs = [
-        "moe_sbr_lowering.inc",
+        "moe_ext_lowering.inc",
         "rotated_linear_lowering.inc",
     ],
     deps = [
@@ -1283,9 +1283,9 @@ cc_library(
         ":int8_cache_write_plugin",
         ":kronecker_rotation_plugin",
         ":lut_linear_plugin",
+        ":moe_ext_op",
         ":moe_input_rotation",
         ":moe_plugin",
-        ":moe_sbr_op",
         ":moe_scale_blocks",
         ":ple_tail_plugin",
         ":qkv_norm_rope_plugin",

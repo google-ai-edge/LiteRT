@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#ifndef THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_MOE_SBR_ENCODING_H_
-#define THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_MOE_SBR_ENCODING_H_
+#ifndef THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_MOE_EXT_ENCODING_H_
+#define THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_MOE_EXT_ENCODING_H_
 
 // Pure C++ constants and INT2->INT4 re-encoding helpers shared between the
-// "moe" op parser (moe_sbr_op.h) and the runtime plugin loader (moe_plugin.cc)
+// "moe" op parser (moe_ext_op.h) and the runtime plugin loader (moe_plugin.cc)
 // without pulling FlatBuffers or LiteRT compiler headers into the dispatch
 // shared library.
 
@@ -132,4 +132,4 @@ inline float MoeHalfBitsToFloat(uint16_t bits) {
 
 }  // namespace litert::nvidia
 
-#endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_MOE_SBR_ENCODING_H_
+#endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_MOE_EXT_ENCODING_H_

@@ -1020,16 +1020,16 @@ cc_test(
 # Host references for MoE subbyte weight re-encoding, Kronecker hidden
 # rotation, and brute-force MoE evaluation (no CUDA dependency).
 cc_library(
-    name = "moe_sbr_reference",
+    name = "moe_ext_reference",
     testonly = 1,
-    hdrs = ["moe_sbr_reference.h"],
+    hdrs = ["moe_ext_reference.h"],
 )
 
 cc_test(
-    name = "moe_sbr_reference_test",
-    srcs = ["moe_sbr_reference_test.cc"],
+    name = "moe_ext_reference_test",
+    srcs = ["moe_ext_reference_test.cc"],
     deps = [
-        ":moe_sbr_reference",
+        ":moe_ext_reference",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -1050,7 +1050,7 @@ cc_test(
     }),
     deps = [
         ":gemma4_head_kernels",
-        ":moe_sbr_reference",
+        ":moe_ext_reference",
         "@com_google_googletest//:gtest_main",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",

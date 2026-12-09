@@ -54,14 +54,14 @@
 #include "litert/vendors/nvidia/compiler/weight_store_builder.h"
 #include "litert/vendors/nvidia/tensorrt_logger.h"
 #include "NvInfer.h"
-#include "litert/vendors/nvidia/trtllm/moe_sbr_reference.h"
+#include "litert/vendors/nvidia/trtllm/moe_ext_reference.h"
 #include "litert/vendors/nvidia/windows_compat.h"
 #include "tflite/schema/schema_generated.h"
 
 namespace litert::nvidia {
 namespace {
 
-namespace ref = litert::nvidia::moe_sbr_reference;
+namespace ref = litert::nvidia::moe_ext_reference;
 
 int32_t EnvPositiveInt(const char* name, int32_t fallback) {
   const char* value = std::getenv(name);
@@ -671,7 +671,7 @@ LiteRtTensorT& AddPlainRoutedInt8Moe(LiteRtSubgraphT& graph,
   return out;
 }
 
-TEST(MoeSbrGraphCaptureTest, PlainRoutedInt8MoeWholeGraphCapture) {
+TEST(MoeExtGraphCaptureTest, PlainRoutedInt8MoeWholeGraphCapture) {
   for (int32_t rows : {1, 128}) {
     SCOPED_TRACE(::testing::Message() << "rows=" << rows);
     Int8MoeGraphData d = MakeInt8MoeData(1100 + rows);
@@ -789,7 +789,7 @@ TEST(MoeSbrGraphCaptureTest, PlainRoutedInt8MoeWholeGraphCapture) {
   }
 }
 
-TEST(MoeSbrGraphCaptureTest, MoeInputKroneckerChainWholeGraphCapture) {
+TEST(MoeExtGraphCaptureTest, MoeInputKroneckerChainWholeGraphCapture) {
   const int32_t d = EnvPositiveInt("LITERT_TEST_ROT_D", 16);
   const int32_t m = EnvPositiveInt("LITERT_TEST_ROT_M", 8);
   const int32_t rows = EnvPositiveInt("LITERT_TEST_ROT_ROWS", 1);
@@ -874,7 +874,7 @@ TEST(MoeSbrGraphCaptureTest, MoeInputKroneckerChainWholeGraphCapture) {
   }
 }
 
-TEST(MoeSbrGraphCaptureTest,
+TEST(MoeExtGraphCaptureTest,
      MoeInputKroneckerChainFeedingInt8MoeWholeGraphCapture) {
   constexpr int32_t kRows = 1;
   constexpr int32_t kInD = 16;

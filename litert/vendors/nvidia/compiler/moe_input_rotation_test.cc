@@ -34,13 +34,13 @@
 #include "litert/cc/litert_buffer_ref.h"
 #include "litert/compiler/cc/litert_model.h"
 #include "litert/core/model/model.h"
-#include "litert/vendors/nvidia/trtllm/moe_sbr_reference.h"
+#include "litert/vendors/nvidia/trtllm/moe_ext_reference.h"
 #include "tflite/schema/schema_generated.h"
 
 namespace litert::nvidia {
 namespace {
 
-namespace ref = litert::nvidia::moe_sbr_reference;
+namespace ref = litert::nvidia::moe_ext_reference;
 
 std::vector<float> MakeOrthogonal(int32_t n, uint32_t seed) {
   if (n <= 1) return std::vector<float>(static_cast<size_t>(n) * n, 1.0f);

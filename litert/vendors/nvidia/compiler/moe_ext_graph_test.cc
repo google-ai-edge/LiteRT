@@ -43,20 +43,20 @@
 #include "litert/cc/litert_buffer_ref.h"
 #include "litert/compiler/cc/litert_model.h"
 #include "litert/core/model/model.h"
+#include "litert/vendors/nvidia/compiler/moe_ext_encoding.h"
 #include "litert/vendors/nvidia/compiler/moe_plugin.h"
-#include "litert/vendors/nvidia/compiler/moe_sbr_encoding.h"
 #include "litert/vendors/nvidia/compiler/tensorrt_graph_builder.h"
 #include "litert/vendors/nvidia/compiler/weight_store_builder.h"
 #include "litert/vendors/nvidia/tensorrt_logger.h"
 #include "NvInfer.h"
-#include "litert/vendors/nvidia/trtllm/moe_sbr_reference.h"
+#include "litert/vendors/nvidia/trtllm/moe_ext_reference.h"
 #include "litert/vendors/nvidia/windows_compat.h"
 #include "tflite/schema/schema_generated.h"
 
 namespace litert::nvidia {
 namespace {
 
-namespace ref = litert::nvidia::moe_sbr_reference;
+namespace ref = litert::nvidia::moe_ext_reference;
 
 class ScopedEnv {
  public:
@@ -503,9 +503,9 @@ std::vector<float> BuildAndExecuteGraph(LiteRtSubgraphT& graph,
   return out;
 }
 
-#ifndef MOE_SBR_SWITCHES_OFF
+#ifndef MOE_EXT_SWITCHES_OFF
 
-TEST(MoeSbrGraphTest, Lowers10_11_12InputCenteredInt2AndRotatedForms) {
+TEST(MoeExtGraphTest, Lowers10_11_12InputCenteredInt2AndRotatedForms) {
   struct Case {
     const char* name;
     int32_t rows;
@@ -531,7 +531,7 @@ TEST(MoeSbrGraphTest, Lowers10_11_12InputCenteredInt2AndRotatedForms) {
     std::vector<uint8_t> file_bytes;
     AppendLayerToFile(&l, &file_bytes);
     MappedModelFile mapped;
-    ASSERT_TRUE(mapped.Create(std::string("moe_sbr_") + c.name, file_bytes));
+    ASSERT_TRUE(mapped.Create(std::string("moe_ext_") + c.name, file_bytes));
     ScopedEnv env_path("LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH",
                        mapped.path.c_str());
 
@@ -639,7 +639,7 @@ TEST(MoeSbrGraphTest, Lowers10_11_12InputCenteredInt2AndRotatedForms) {
   }
 }
 
-TEST(MoeSbrGraphTest, MixedInt4AndCenteredInt2RotatedLayersInOneGraph) {
+TEST(MoeExtGraphTest, MixedInt4AndCenteredInt2RotatedLayersInOneGraph) {
   constexpr int32_t kRows = 1;
   LayerData l0 = MakeLayer(301, /*is_int2=*/false, /*has_q2=*/false,
                            /*has_q1=*/false);
@@ -649,7 +649,7 @@ TEST(MoeSbrGraphTest, MixedInt4AndCenteredInt2RotatedLayersInOneGraph) {
   AppendLayerToFile(&l0, &file_bytes);
   AppendLayerToFile(&l1, &file_bytes);
   MappedModelFile mapped;
-  ASSERT_TRUE(mapped.Create("moe_sbr_mixed", file_bytes));
+  ASSERT_TRUE(mapped.Create("moe_ext_mixed", file_bytes));
   ScopedEnv env_path("LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH",
                      mapped.path.c_str());
 
@@ -750,7 +750,7 @@ TEST(MoeSbrGraphTest, MixedInt4AndCenteredInt2RotatedLayersInOneGraph) {
 
 // Plain 10-input spec-form INT4 moe with FP16 blockwise-32 scales through
 // partition -> MakeClone outlining -> BuildTensorRtEngine + execution.
-TEST(MoeSbrGraphTest,
+TEST(MoeExtGraphTest,
      SpecFormPlainInt4BlockwiseFp16ThroughMakeCloneAndCompile) {
   constexpr int32_t kRows = 1;
   constexpr int32_t kExperts = 4;
@@ -804,7 +804,7 @@ TEST(MoeSbrGraphTest,
   append(5, ds16.data(), ds16.size() * sizeof(uint16_t));
 
   MappedModelFile mapped;
-  ASSERT_TRUE(mapped.Create("moe_sbr_pub_clone", file_bytes));
+  ASSERT_TRUE(mapped.Create("moe_ext_pub_clone", file_bytes));
   ScopedEnv env_path("LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH",
                      mapped.path.c_str());
 
@@ -931,14 +931,14 @@ TEST(MoeSbrGraphTest,
 
 // Builder-level test of logits-routed lowering combined with centered INT2 and
 // 12-input hidden Kronecker rotation.
-TEST(MoeSbrGraphTest, LowersLogitsRoutedCenteredInt2WithHiddenRotation) {
+TEST(MoeExtGraphTest, LowersLogitsRoutedCenteredInt2WithHiddenRotation) {
   constexpr int32_t kRows = 1;
   LayerData l = MakeLayer(707, /*is_int2=*/true, /*has_q2=*/true,
                           /*has_q1=*/true);
   std::vector<uint8_t> file_bytes;
   AppendLayerToFile(&l, &file_bytes);
   MappedModelFile mapped;
-  ASSERT_TRUE(mapped.Create("moe_sbr_logits_rot", file_bytes));
+  ASSERT_TRUE(mapped.Create("moe_ext_logits_rot", file_bytes));
   ScopedEnv env_path("LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH",
                      mapped.path.c_str());
 
@@ -1146,7 +1146,7 @@ TEST(MoeSbrGraphTest, LowersLogitsRoutedCenteredInt2WithHiddenRotation) {
   EXPECT_GT(max_diff_q1, tol);
 }
 
-TEST(MoeSbrGraphTest, LowersInt8PlainAndRotatedForms) {
+TEST(MoeExtGraphTest, LowersInt8PlainAndRotatedForms) {
   struct Case {
     const char* name;
     int32_t rows;
@@ -1173,7 +1173,7 @@ TEST(MoeSbrGraphTest, LowersInt8PlainAndRotatedForms) {
     std::vector<uint8_t> file_bytes;
     AppendLayerToFile(&l, &file_bytes);
     MappedModelFile mapped;
-    ASSERT_TRUE(mapped.Create(std::string("moe_sbr_") + c.name, file_bytes));
+    ASSERT_TRUE(mapped.Create(std::string("moe_ext_") + c.name, file_bytes));
     ScopedEnv env_path("LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH",
                        mapped.path.c_str());
 
@@ -1279,7 +1279,7 @@ TEST(MoeSbrGraphTest, LowersInt8PlainAndRotatedForms) {
   }
 }
 
-TEST(MoeSbrGraphTest, MixedInt4CenteredInt2AndInt8RotatedLayersInOneGraph) {
+TEST(MoeExtGraphTest, MixedInt4CenteredInt2AndInt8RotatedLayersInOneGraph) {
   constexpr int32_t kRows = 1;
   LayerData l0 = MakeLayerWithEncoding(311, kMoeWeightsInt4, false, false);
   LayerData l1 =
@@ -1290,7 +1290,7 @@ TEST(MoeSbrGraphTest, MixedInt4CenteredInt2AndInt8RotatedLayersInOneGraph) {
   AppendLayerToFile(&l1, &file_bytes);
   AppendLayerToFile(&l2, &file_bytes);
   MappedModelFile mapped;
-  ASSERT_TRUE(mapped.Create("moe_sbr_mixed3", file_bytes));
+  ASSERT_TRUE(mapped.Create("moe_ext_mixed3", file_bytes));
   ScopedEnv env_path("LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH",
                      mapped.path.c_str());
 
@@ -1444,14 +1444,14 @@ TEST(MoeSbrGraphTest, MixedInt4CenteredInt2AndInt8RotatedLayersInOneGraph) {
 
 // An INT8 moe op behind SOFTMAX -> TOPK_V2 -> SUM -> DIV stays in plain form:
 // FindMoeBlocks skips INT8 so routing remains in TensorRT layers (TopK stays).
-TEST(MoeSbrGraphTest, Int8BehindLogitsChainStaysPlainNeverLogitsRouted) {
+TEST(MoeExtGraphTest, Int8BehindLogitsChainStaysPlainNeverLogitsRouted) {
   constexpr int32_t kRows = 1;
   LayerData l = MakeLayerWithEncoding(708, kMoeWeightsInt8, /*has_q2=*/true,
                                       /*has_q1=*/true);
   std::vector<uint8_t> file_bytes;
   AppendLayerToFile(&l, &file_bytes);
   MappedModelFile mapped;
-  ASSERT_TRUE(mapped.Create("moe_sbr_int8_plain_route", file_bytes));
+  ASSERT_TRUE(mapped.Create("moe_ext_int8_plain_route", file_bytes));
   ScopedEnv env_path("LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH",
                      mapped.path.c_str());
 
@@ -1658,13 +1658,13 @@ TEST(MoeSbrGraphTest, Int8BehindLogitsChainStaysPlainNeverLogitsRouted) {
   EXPECT_GT(max_diff_q1, tol);
 }
 
-TEST(MoeSbrGraphTest, BuilderLevelRejectionsReportStableTokens) {
+TEST(MoeExtGraphTest, BuilderLevelRejectionsReportStableTokens) {
   LayerData l = MakeLayer(505, /*is_int2=*/true, /*has_q2=*/true,
                           /*has_q1=*/true);
   std::vector<uint8_t> file_bytes;
   AppendLayerToFile(&l, &file_bytes);
   MappedModelFile mapped;
-  ASSERT_TRUE(mapped.Create("moe_sbr_rej", file_bytes));
+  ASSERT_TRUE(mapped.Create("moe_ext_rej", file_bytes));
 
   LiteRtModelT model;
   auto& graph = model.EmplaceSubgraph();
@@ -1697,7 +1697,7 @@ TEST(MoeSbrGraphTest, BuilderLevelRejectionsReportStableTokens) {
 
 #else
 
-TEST(MoeSbrGraphSwitchesOffTest, SwitchesDeclineExtensionsWithTokens) {
+TEST(MoeExtGraphSwitchesOffTest, SwitchesDeclineExtensionsWithTokens) {
   LayerData l_int4 = MakeLayer(601, /*is_int2=*/false, false, false);
   LayerData l_cint2 = MakeLayer(602, /*is_int2=*/true, false, false);
   LayerData l_rot = MakeLayer(603, /*is_int2=*/false, true, false);
@@ -1708,7 +1708,7 @@ TEST(MoeSbrGraphSwitchesOffTest, SwitchesDeclineExtensionsWithTokens) {
   AppendLayerToFile(&l_rot, &file_bytes);
   AppendLayerToFile(&l_int8, &file_bytes);
   MappedModelFile mapped;
-  ASSERT_TRUE(mapped.Create("moe_sbr_off", file_bytes));
+  ASSERT_TRUE(mapped.Create("moe_ext_off", file_bytes));
   ScopedEnv set_path("LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH",
                      mapped.path.c_str());
 
@@ -1752,7 +1752,7 @@ TEST(MoeSbrGraphSwitchesOffTest, SwitchesDeclineExtensionsWithTokens) {
                "switch_off_int8");
 }
 
-#endif  // MOE_SBR_SWITCHES_OFF
+#endif  // MOE_EXT_SWITCHES_OFF
 
 }  // namespace
 }  // namespace litert::nvidia

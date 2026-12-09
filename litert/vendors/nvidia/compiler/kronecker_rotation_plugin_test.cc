@@ -27,12 +27,12 @@
 #include "cuda_runtime_api.h"
 #include "litert/vendors/nvidia/compiler/moe_plugin.h"
 #include "NvInferRuntime.h"
-#include "litert/vendors/nvidia/trtllm/moe_sbr_reference.h"
+#include "litert/vendors/nvidia/trtllm/moe_ext_reference.h"
 
 namespace litert::nvidia {
 namespace {
 
-namespace ref = litert::nvidia::moe_sbr_reference;
+namespace ref = litert::nvidia::moe_ext_reference;
 
 struct CudaFree {
   void operator()(void* p) const { cudaFree(p); }

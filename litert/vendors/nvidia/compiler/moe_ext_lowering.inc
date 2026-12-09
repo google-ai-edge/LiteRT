@@ -14,10 +14,10 @@
 
 // Members of TensorRtGraphBuilder (compiler/tensorrt_graph_builder.cc), which
 // includes this file inside the class: what the lowering of the "moe" custom
-// op needs for the forms of moe_sbr_op.h.
+// op needs for the forms of moe_ext_op.h.
 
 private:
-struct MoeSbrSummary {
+struct MoeExtSummary {
   int ops = 0;
   int int4 = 0;
   int int2 = 0;
@@ -32,7 +32,7 @@ struct MoeSbrSummary {
   int input_rotation = 0;
 };
 
-MoeSbrSummary moe_sbr_summary_;
+MoeExtSummary moe_ext_summary_;
 std::unordered_map<LiteRtTensor, nvinfer1::ITensor*> moe_rot_constants_;
 std::unordered_map<LiteRtOp, KroneckerRotationChain> moe_input_rot_anchors_;
 std::unordered_map<LiteRtTensor, nvinfer1::ITensor*> moe_input_rot_constants_;
@@ -40,7 +40,7 @@ std::unordered_map<LiteRtTensor, nvinfer1::ITensor*> moe_input_rot_constants_;
 Expected<void> FindMoeInputRotations(const Subgraph& subgraph) {
   int chains = 0;
   int two_stage = 0;
-  if (MoeSbrEnvSwitches().input_rotation && Fp16ActivationsEnabled() &&
+  if (MoeExtEnvSwitches().input_rotation && Fp16ActivationsEnabled() &&
       ModeFloatType() == nvinfer1::DataType::kBF16) {
     std::unordered_set<LiteRtTensor> subgraph_outputs;
     for (const auto& output : subgraph.Outputs()) {
@@ -147,7 +147,7 @@ Expected<void> LowerMoeInputRotation(const Op& anchor_op,
   layer->setName(KeepName(UniqueName(name)));
   layer->getOutput(0)->setName(KeepName(UniqueName(name)));
   owned_plugins_.push_back(std::move(plugin));
-  ++moe_sbr_summary_.input_rotation;
+  ++moe_ext_summary_.input_rotation;
   return SetOutputTensor(out_tensor, layer->getOutput(0));
 }
 
@@ -195,55 +195,55 @@ Expected<void> AddMoeHiddenRotationConstants(
   return {};
 }
 
-void RecordMoeSbrLowered(const MoeCustomOp& moe, bool has_block,
+void RecordMoeExtLowered(const MoeCustomOp& moe, bool has_block,
                          bool has_routing, bool has_logits_routing) {
-  ++moe_sbr_summary_.ops;
+  ++moe_ext_summary_.ops;
   switch (moe.weight_encoding) {
     case kMoeWeightsInt4:
-      ++moe_sbr_summary_.int4;
+      ++moe_ext_summary_.int4;
       break;
     case kMoeWeightsInt2:
-      ++moe_sbr_summary_.int2;
+      ++moe_ext_summary_.int2;
       break;
     case kMoeWeightsCenteredInt2:
-      ++moe_sbr_summary_.cint2;
+      ++moe_ext_summary_.cint2;
       break;
     case kMoeWeightsInt8:
-      ++moe_sbr_summary_.int8;
+      ++moe_ext_summary_.int8;
       break;
     default:
       break;
   }
   if (moe.HasHiddenRotation()) {
     if (moe.hidden_rot_q1_index >= 0) {
-      ++moe_sbr_summary_.hidden_rot_q2q1;
+      ++moe_ext_summary_.hidden_rot_q2q1;
     } else {
-      ++moe_sbr_summary_.hidden_rot_q2;
+      ++moe_ext_summary_.hidden_rot_q2;
     }
   }
   if (has_block) {
-    ++moe_sbr_summary_.block;
+    ++moe_ext_summary_.block;
   } else if (has_routing) {
-    ++moe_sbr_summary_.routing_fused;
+    ++moe_ext_summary_.routing_fused;
   } else if (has_logits_routing) {
-    ++moe_sbr_summary_.routing_logits;
+    ++moe_ext_summary_.routing_logits;
   } else {
-    ++moe_sbr_summary_.routing_plain;
+    ++moe_ext_summary_.routing_plain;
   }
 }
 
 // Logs, once per partition that lowered a "moe" op or input rotation chain,
 // how many of each form it lowered.
-void LogMoeSbrSummary() const {
-  if (moe_sbr_summary_.ops == 0 && moe_sbr_summary_.input_rotation == 0) return;
+void LogMoeExtSummary() const {
+  if (moe_ext_summary_.ops == 0 && moe_ext_summary_.input_rotation == 0) return;
   LITERT_LOG(LITERT_INFO,
              "NVIDIA TensorRT-RTX moe summary: ops=%d int4=%d int2=%d cint2=%d "
              "int8=%d hidden_rot_q2=%d hidden_rot_q2q1=%d routing_plain=%d "
              "routing_logits=%d routing_fused=%d block=%d input_rotation=%d",
-             moe_sbr_summary_.ops, moe_sbr_summary_.int4, moe_sbr_summary_.int2,
-             moe_sbr_summary_.cint2, moe_sbr_summary_.int8,
-             moe_sbr_summary_.hidden_rot_q2, moe_sbr_summary_.hidden_rot_q2q1,
-             moe_sbr_summary_.routing_plain, moe_sbr_summary_.routing_logits,
-             moe_sbr_summary_.routing_fused, moe_sbr_summary_.block,
-             moe_sbr_summary_.input_rotation);
+             moe_ext_summary_.ops, moe_ext_summary_.int4, moe_ext_summary_.int2,
+             moe_ext_summary_.cint2, moe_ext_summary_.int8,
+             moe_ext_summary_.hidden_rot_q2, moe_ext_summary_.hidden_rot_q2q1,
+             moe_ext_summary_.routing_plain, moe_ext_summary_.routing_logits,
+             moe_ext_summary_.routing_fused, moe_ext_summary_.block,
+             moe_ext_summary_.input_rotation);
 }

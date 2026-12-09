@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "litert/vendors/nvidia/trtllm/moe_sbr_reference.h"
+#include "litert/vendors/nvidia/trtllm/moe_ext_reference.h"
 
 #include <cmath>
 #include <cstddef>
@@ -24,7 +24,7 @@
 
 #include <gtest/gtest.h>
 
-namespace litert::nvidia::moe_sbr_reference {
+namespace litert::nvidia::moe_ext_reference {
 namespace {
 
 uint32_t FloatBits(float v) {
@@ -72,7 +72,7 @@ void ExpectNonSymmetric(const std::vector<float>& mat, int32_t n) {
   EXPECT_GT(max_asym, 1e-2f);
 }
 
-TEST(MoeSbrReferenceTest, CenteredInt2GoldenVectorAndAllBytes) {
+TEST(MoeExtReferenceTest, CenteredInt2GoldenVectorAndAllBytes) {
   // Golden vector: 0xE4 = 0b11_10_01_00 -> values 0, 1, -2, -1
   // Centered INT4 codes 2q + 1: 1, 3, -3 (0xD), -1 (0xF) -> bytes 0x31, 0xFD.
   const uint8_t golden = 0xE4;
@@ -97,7 +97,7 @@ TEST(MoeSbrReferenceTest, CenteredInt2GoldenVectorAndAllBytes) {
   }
 }
 
-TEST(MoeSbrReferenceTest, CenteredInt2WeightsEqualReencodedInt4BitForBit) {
+TEST(MoeExtReferenceTest, CenteredInt2WeightsEqualReencodedInt4BitForBit) {
   constexpr size_t kRows = 16;
   constexpr size_t kCols = 64;
   constexpr size_t kScaleCols = 2;
@@ -143,7 +143,7 @@ TEST(MoeSbrReferenceTest, CenteredInt2WeightsEqualReencodedInt4BitForBit) {
   }
 }
 
-TEST(MoeSbrReferenceTest, IdentityRotationIsNoOp) {
+TEST(MoeExtReferenceTest, IdentityRotationIsNoOp) {
   constexpr int32_t kRows = 3;
   constexpr int32_t kD = 8;
   constexpr int32_t kM = 4;
@@ -173,7 +173,7 @@ TEST(MoeSbrReferenceTest, IdentityRotationIsNoOp) {
   EXPECT_EQ(bf16_rot, bf16_src);
 }
 
-TEST(MoeSbrReferenceTest, PermutationRotationPermutesHiddenVector) {
+TEST(MoeExtReferenceTest, PermutationRotationPermutesHiddenVector) {
   constexpr int32_t kD = 4;
   constexpr int32_t kM = 3;
   constexpr int32_t kHidden = kD * kM;
@@ -223,7 +223,7 @@ TEST(MoeSbrReferenceTest, PermutationRotationPermutesHiddenVector) {
   EXPECT_NE(z_both, z_q1_t);
 }
 
-TEST(MoeSbrReferenceTest, TwoStageEqualsExplicitKroneckerMatrix) {
+TEST(MoeExtReferenceTest, TwoStageEqualsExplicitKroneckerMatrix) {
   const std::vector<std::pair<int32_t, int32_t>> cases = {
       {32, 3}, {8, 12}, {96, 1}, {4, 6}};
   for (const auto& [d, m] : cases) {
@@ -273,7 +273,7 @@ TEST(MoeSbrReferenceTest, TwoStageEqualsExplicitKroneckerMatrix) {
   }
 }
 
-TEST(MoeSbrReferenceTest,
+TEST(MoeExtReferenceTest,
      EvalMoeOpMatchesBruteForceAndCenteredInt2Equivalence) {
   constexpr int32_t kRows = 2;
   constexpr int32_t kTopK = 2;
@@ -424,7 +424,7 @@ TEST(MoeSbrReferenceTest,
   }
 }
 
-TEST(MoeSbrReferenceTest, RouteFromLogitsSelectsTopKAndRenormalizes) {
+TEST(MoeExtReferenceTest, RouteFromLogitsSelectsTopKAndRenormalizes) {
   const std::vector<float> logits = {
       1.0f,  3.0f, 2.0f, 3.0f,  // tie at indices 1 and 3 -> 1 before 3
       -1.0f, 0.5f, 4.0f, 0.0f,
@@ -445,4 +445,4 @@ TEST(MoeSbrReferenceTest, RouteFromLogitsSelectsTopKAndRenormalizes) {
 }
 
 }  // namespace
-}  // namespace litert::nvidia::moe_sbr_reference
+}  // namespace litert::nvidia::moe_ext_reference
