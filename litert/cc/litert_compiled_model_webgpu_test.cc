@@ -861,5 +861,55 @@ TEST(CompiledModelWebGpuTest, ExternalWeightsWithDefaultConstantTensorSharing) {
                  {12.0f, 24.0f, 36.0f, 48.0f});
 }
 
+// Verifies that creating multiple WebGPU CompiledModels with background shader
+// compilation enabled on a shared Environment reuses the compile executor
+// without disrupting earlier models.
+TEST(CompiledModelWebGpuTest, MultipleModelsShareCompileExecutor) {
+  // To workaround the memory leak in Nvidia's driver.
+  absl::LeakCheckDisabler disable_leak_check;
+  LITERT_ASSERT_OK_AND_ASSIGN(Environment env, Environment::Create({}));
+
+  auto make_options = []() -> Expected<Options> {
+    LITERT_ASSIGN_OR_RETURN(Options options, Options::Create());
+    options.SetHardwareAccelerators(HwAccelerators::kGpu);
+    LITERT_ASSIGN_OR_RETURN(GpuOptions & gpu_options, options.GetGpuOptions());
+    LITERT_RETURN_IF_ERROR(gpu_options.SetNumThreadsToCompile(2));
+    return std::move(options);
+  };
+
+  LITERT_ASSERT_OK_AND_ASSIGN(Options options_first, make_options());
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      CompiledModel model_first,
+      CompiledModel::Create(env, testing::GetTestFilePath(kModelFileName),
+                            options_first));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(Options options_second, make_options());
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      CompiledModel model_second,
+      CompiledModel::Create(env, testing::GetTestFilePath(kModelFileName),
+                            options_second));
+
+  auto run_and_check = [](CompiledModel& model) {
+    LITERT_ASSERT_OK_AND_ASSIGN(std::vector<TensorBuffer> input_buffers,
+                                model.CreateInputBuffers());
+    LITERT_ASSERT_OK_AND_ASSIGN(std::vector<TensorBuffer> output_buffers,
+                                model.CreateOutputBuffers());
+    ASSERT_TRUE(input_buffers[0].Write<float>(
+        absl::MakeConstSpan(kTestInput0Tensor, kTestInput0Size)));
+    ASSERT_TRUE(input_buffers[1].Write<float>(
+        absl::MakeConstSpan(kTestInput1Tensor, kTestInput1Size)));
+    ASSERT_TRUE(model.Run(input_buffers, output_buffers));
+
+    auto lock_and_addr = TensorBufferScopedLock::Create<const float>(
+        output_buffers[0], TensorBuffer::LockMode::kRead);
+    ASSERT_TRUE(lock_and_addr);
+    auto output = absl::MakeSpan(lock_and_addr->second, kTestOutputSize);
+    EXPECT_THAT(output, Pointwise(FloatNear(1e-5), kTestOutputTensor));
+  };
+
+  run_and_check(model_first);
+  run_and_check(model_second);
+}
+
 }  // namespace
 }  // namespace litert
