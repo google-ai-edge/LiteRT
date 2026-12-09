@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -345,14 +346,14 @@ ConvertToLinearFloat32Tensor(const TfLiteTensor* tfl_tensor) {
 // Specialization of TfLIteTensorToTensor<Tensor<::ml_drift::BHWC,
 // DataType::FLOAT32>>.
 ::ml_drift::Tensor<::ml_drift::BHWC, ::ml_drift::DataType::kFloat32>
-ConvertToBhwcFloat32Tensor(const TfLiteTensor* tfl_tensor) {
+ConvertToBhwcFloat32Tensor(const TfLiteTensor* tfl_tensor, int target_rank) {
   ::ml_drift::Tensor<::ml_drift::BHWC, ::ml_drift::DataType::kFloat32>
       mld_tensor;
   mld_tensor.data.resize(tflite::NumElements(tfl_tensor));
   CopyFloat32Data(tfl_tensor, &mld_tensor.data[0]);
-  const TfLiteIntArray* dims = tfl_tensor->dims;
-  std::vector<int32_t> shape(dims->data, dims->data + dims->size);
-  mld_tensor.shape = GetRightAlignedBHWC(shape, 1);
+  const ::ml_drift::BHWDC shape =
+      ExtractTensorShapeWithTfLiteBroadcast(tfl_tensor, target_rank);
+  mld_tensor.shape = ::ml_drift::BHWC(shape.b, shape.h, shape.w, shape.c);
   return mld_tensor;
 }
 
@@ -368,11 +369,56 @@ ConvertToBhwdcFloat32Tensor(const TfLiteTensor* tfl_tensor) {
   return mld_tensor;
 }
 
+// When a lower-rank runtime input broadcasts against a higher-rank constant,
+// inserts a kReshape op to align the runtime input's axes with the output rank
+// under TFLite right-aligned broadcasting rules.
+std::optional<::ml_drift::ir::IrTensorId>
+MaybeReshapeRuntimeInputForConstBroadcast(
+    const TfLiteContext& context, const TfLiteNode& tflite_node,
+    ::ml_drift::OperationType op_type,
+    const absl::flat_hash_map<int, ::ml_drift::ir::IrTensorId>& tensor_map,
+    ::ml_drift::ir::IrModel& ir_model) {
+  if (!IsBinaryOp(op_type)) return std::nullopt;
+  const TfLiteTensor* input0 = context.tensors + tflite_node.inputs->data[0];
+  const TfLiteTensor* input1 = context.tensors + tflite_node.inputs->data[1];
+  if (!(::tflite::IsConstantTensor(input0) ^
+        ::tflite::IsConstantTensor(input1))) {
+    return std::nullopt;
+  }
+  const int runtime_idx = ::tflite::IsConstantTensor(input0) ? 1 : 0;
+  const TfLiteTensor* runtime_tensor =
+      context.tensors + tflite_node.inputs->data[runtime_idx];
+  const int output_rank =
+      (context.tensors + tflite_node.outputs->data[0])->dims->size;
+  if (runtime_tensor->dims->size >= output_rank) return std::nullopt;
+
+  const ::ml_drift::ir::IrTensorId runtime_ir_id =
+      tensor_map.at(tflite_node.inputs->data[runtime_idx]);
+  const ::ml_drift::BHWDC aligned_shape =
+      ExtractTensorShapeWithTfLiteBroadcast(runtime_tensor, output_rank);
+  if (ir_model.tensor(runtime_ir_id)->desc.GetBHWDCShape() == aligned_shape) {
+    return std::nullopt;
+  }
+
+  ::ml_drift::ir::IrOp* reshape_op = ir_model.add_op();
+  reshape_op->name = ToString(::ml_drift::OperationType::kReshape);
+  ::ml_drift::Reshape3DAttributes reshape_attr;
+  reshape_attr.new_shape = aligned_shape;
+  reshape_op->attr = std::move(reshape_attr);
+  ir_model.AddConsumer(runtime_ir_id, reshape_op->id);
+  ::ml_drift::ir::IrTensor* reshaped_tensor = ir_model.add_tensor(
+      ir_model.tensor(runtime_ir_id)->desc.GetDataType(), aligned_shape);
+  ir_model.SetProducer(reshaped_tensor->id, reshape_op->id);
+  return reshaped_tensor->id;
+}
+
 void ParseInputsWithConstTensor(
     const TfLiteNode& tflite_node, ::ml_drift::ir::IrOp* op,
     const TfLiteContext& context, ::ml_drift::ir::IrModel& ir_model,
     absl::flat_hash_map<int, ::ml_drift::ir::IrTensorId>& tensor_map,
-    ::ml_drift::TensorOrScalar* tensor_or_scalar) {
+    ::ml_drift::TensorOrScalar* tensor_or_scalar,
+    std::optional<::ml_drift::ir::IrTensorId> runtime_ir_id_override =
+        std::nullopt) {
   // Determine runtime/constant tensors.
   const TfLiteTensor* input0 = context.tensors + tflite_node.inputs->data[0];
   const TfLiteTensor* input1 = context.tensors + tflite_node.inputs->data[1];
@@ -393,7 +439,9 @@ void ParseInputsWithConstTensor(
   }
 
   ir_model.AddConsumer(
-      tensor_map[tflite_node.inputs->data[runtime_tensor_index]], op->id);
+      runtime_ir_id_override.value_or(
+          tensor_map[tflite_node.inputs->data[runtime_tensor_index]]),
+      op->id);
   const TfLiteIntArray* constant_dims = constant_tensor->dims;
   const bool convertible_to_f32 =
       constant_tensor->type == kTfLiteFloat32 ||
@@ -426,22 +474,24 @@ void ParseInputsWithConstTensor(
     ir_model.AddConsumer(const_ir_tensor->id, op->id);
     return;
   }
-  if (IsLinearConvertible(constant_dims)) {
+  const int output_rank =
+      (context.tensors + tflite_node.outputs->data[0])->dims->size;
+  // Tensor<Linear> indexes C, which matches the last TFLite dim only when
+  // output rank >= 2 (1D tensors map their sole dimension to B, with C = 1).
+  if (output_rank >= 2 && IsLinearConvertible(constant_dims)) {
     ::ml_drift::Tensor<::ml_drift::Linear, ::ml_drift::DataType::kFloat32>
         tensor = ConvertToLinearFloat32Tensor(constant_tensor);
     *tensor_or_scalar = std::move(tensor);
     return;
   }
   if (constant_dims->size <= 5) {
-    const TfLiteTensor* output_tensor =
-        context.tensors + tflite_node.outputs->data[0];
-    if (output_tensor->dims->size == 5) {
+    if (output_rank == 5) {
       ::ml_drift::Tensor<::ml_drift::BHWDC, ::ml_drift::DataType::kFloat32>
           tensor = ConvertToBhwdcFloat32Tensor(constant_tensor);
       *tensor_or_scalar = std::move(tensor);
     } else {
       ::ml_drift::Tensor<::ml_drift::BHWC, ::ml_drift::DataType::kFloat32>
-          tensor = ConvertToBhwcFloat32Tensor(constant_tensor);
+          tensor = ConvertToBhwcFloat32Tensor(constant_tensor, output_rank);
       *tensor_or_scalar = std::move(tensor);
     }
   }
@@ -555,6 +605,9 @@ void ConvertElementwise(
                               ir_model);
     return;
   }
+  const std::optional<::ml_drift::ir::IrTensorId> reshaped_runtime_id =
+      MaybeReshapeRuntimeInputForConstBroadcast(context, tflite_node, op_type,
+                                                tensor_map, ir_model);
   ::ml_drift::ir::IrOp* op = ir_model.add_op();
   op->name = ToString(op_type);
 
@@ -616,7 +669,7 @@ void ConvertElementwise(
     } else {  // binary with one constant input
       ::ml_drift::ElementwiseAttributes attr;
       ParseInputsWithConstTensor(tflite_node, op, context, ir_model, tensor_map,
-                                 &attr.param);
+                                 &attr.param, reshaped_runtime_id);
       attr.runtime_tensor_is_second = tflite::IsConstantTensor(input0);
       op->attr = std::move(attr);
     }

@@ -762,5 +762,148 @@ TEST_F(ConvertElementwiseTest, SubIdenticalInputs) {
   EXPECT_NE(ir_model->op(1)->inputs[0], ir_model->op(1)->inputs[1]);
 }
 
+std::vector<uint8_t> FloatVectorToBytes(const std::vector<float>& values) {
+  const auto* begin = reinterpret_cast<const uint8_t*>(values.data());
+  return std::vector<uint8_t>(begin, begin + values.size() * sizeof(float));
+}
+
+TEST_F(ConvertElementwiseTest, ConstantInput1DOutputUsesBhwcNotLinear) {
+  // 1D tensors map their sole dimension to batch B (with C = 1), so a 1D
+  // constant [4] added to [1] -> [4] must be folded as Tensor<BHWC>(4,1,1,1)
+  // rather than Tensor<Linear>(4) (which indexes C).
+  std::vector<float> const_data = {0.0f, 1.0f, 2.0f, 3.0f};
+  std::vector<uint8_t> const_bytes = FloatVectorToBytes(const_data);
+
+  SingleOpInterpreterBuilder model(kTfLiteBuiltinAdd);
+  model.AddInput(kTfLiteFloat32, {1});
+  model.AddConstInput(kTfLiteFloat32, {4}, const_bytes);
+  model.AddOutput(kTfLiteFloat32, {4});
+  model.SetParameters(calloc(1, sizeof(TfLiteAddParams)));
+
+  const ::ml_drift::ir::IrModel* ir_model = GetIrModelFromBuilder(model);
+  ASSERT_TRUE(ir_model);
+  ASSERT_EQ(ir_model->ops().size(), 1);
+  const ::ml_drift::ir::IrOp* op = ir_model->op(0);
+  EXPECT_EQ(op->name, "add");
+
+  const auto* attr =
+      std::any_cast<::ml_drift::ElementwiseAttributes>(&op->attr);
+  ASSERT_TRUE(attr);
+  const bool is_linear = std::holds_alternative<
+      ::ml_drift::Tensor<::ml_drift::Linear, ::ml_drift::DataType::kFloat32>>(
+      attr->param);
+  EXPECT_FALSE(is_linear);
+  const auto* t = std::get_if<
+      ::ml_drift::Tensor<::ml_drift::BHWC, ::ml_drift::DataType::kFloat32>>(
+      &attr->param);
+  ASSERT_TRUE(t);
+  EXPECT_EQ(t->shape, ::ml_drift::BHWC(4, 1, 1, 1));
+  EXPECT_EQ(t->data, const_data);
+}
+
+TEST_F(ConvertElementwiseTest, ConstantInput2DSameRankMatchesOutputLayout) {
+  // 2D tensors map to BHWC(B, 1, 1, C). A 2D constant [4, 8] added to a 2D
+  // runtime input [4, 8] -> [4, 8] must preserve BHWC(4, 1, 1, 8) instead of
+  // right-aligning to BHWC(1, 1, 4, 8).
+  std::vector<float> const_data(4 * 8, 1.5f);
+  std::vector<uint8_t> const_bytes = FloatVectorToBytes(const_data);
+
+  SingleOpInterpreterBuilder model(kTfLiteBuiltinAdd);
+  model.AddInput(kTfLiteFloat32, {4, 8});
+  model.AddConstInput(kTfLiteFloat32, {4, 8}, const_bytes);
+  model.AddOutput(kTfLiteFloat32, {4, 8});
+  model.SetParameters(calloc(1, sizeof(TfLiteAddParams)));
+
+  const ::ml_drift::ir::IrModel* ir_model = GetIrModelFromBuilder(model);
+  ASSERT_TRUE(ir_model);
+  ASSERT_EQ(ir_model->ops().size(), 1);
+  const ::ml_drift::ir::IrOp* op = ir_model->op(0);
+  EXPECT_EQ(op->name, "add");
+
+  const auto* attr =
+      std::any_cast<::ml_drift::ElementwiseAttributes>(&op->attr);
+  ASSERT_TRUE(attr);
+  const auto* t = std::get_if<
+      ::ml_drift::Tensor<::ml_drift::BHWC, ::ml_drift::DataType::kFloat32>>(
+      &attr->param);
+  ASSERT_TRUE(t);
+  EXPECT_EQ(t->shape, ::ml_drift::BHWC(4, 1, 1, 8));
+}
+
+TEST_F(ConvertElementwiseTest, ConstantInputHigherRankBroadcastsRuntimeInput) {
+  // Runtime [4, 8] (BHWC(4,1,1,8)) + Const [1, 4, 8] (BHWC(1,1,4,8)) ->
+  // [1, 4, 8] must reshape the runtime input to BHWDC(1,1,4,1,8) before add.
+  std::vector<float> const_data(4 * 8, 2.0f);
+  std::vector<uint8_t> const_bytes = FloatVectorToBytes(const_data);
+
+  SingleOpInterpreterBuilder model(kTfLiteBuiltinAdd);
+  model.AddInput(kTfLiteFloat32, {4, 8});
+  model.AddConstInput(kTfLiteFloat32, {1, 4, 8}, const_bytes);
+  model.AddOutput(kTfLiteFloat32, {1, 4, 8});
+  model.SetParameters(calloc(1, sizeof(TfLiteAddParams)));
+
+  const ::ml_drift::ir::IrModel* ir_model = GetIrModelFromBuilder(model);
+  ASSERT_TRUE(ir_model);
+  ASSERT_EQ(ir_model->ops().size(), 2);
+
+  const ::ml_drift::ir::IrOp* reshape_op = ir_model->op(0);
+  const ::ml_drift::ir::IrOp* add_op = ir_model->op(1);
+  EXPECT_EQ(reshape_op->name, ToString(::ml_drift::OperationType::kReshape));
+  EXPECT_EQ(add_op->name, ToString(::ml_drift::OperationType::kAdd));
+  ASSERT_EQ(reshape_op->outputs.size(), 1);
+  ASSERT_EQ(add_op->inputs.size(), 1);
+  EXPECT_EQ(add_op->inputs[0], reshape_op->outputs[0]);
+  EXPECT_EQ(ir_model->tensor(reshape_op->outputs[0])->desc.GetBHWDCShape(),
+            ::ml_drift::BHWDC(1, 1, 4, 1, 8));
+
+  const auto* attr =
+      std::any_cast<::ml_drift::ElementwiseAttributes>(&add_op->attr);
+  ASSERT_TRUE(attr);
+  EXPECT_FALSE(attr->runtime_tensor_is_second);
+  const auto* t = std::get_if<
+      ::ml_drift::Tensor<::ml_drift::BHWC, ::ml_drift::DataType::kFloat32>>(
+      &attr->param);
+  ASSERT_TRUE(t);
+  EXPECT_EQ(t->shape, ::ml_drift::BHWC(1, 1, 4, 8));
+}
+
+TEST_F(ConvertElementwiseTest,
+       ConstantInputHigherRankFirstBroadcastsRuntimeInput) {
+  // Const [1, 4, 8] - Runtime [4, 8] -> [1, 4, 8] must reshape runtime input
+  // and keep runtime_tensor_is_second == true.
+  std::vector<float> const_data(4 * 8, 2.0f);
+  std::vector<uint8_t> const_bytes = FloatVectorToBytes(const_data);
+
+  SingleOpInterpreterBuilder model(kTfLiteBuiltinSub);
+  model.AddConstInput(kTfLiteFloat32, {1, 4, 8}, const_bytes);
+  model.AddInput(kTfLiteFloat32, {4, 8});
+  model.AddOutput(kTfLiteFloat32, {1, 4, 8});
+  model.SetParameters(calloc(1, sizeof(TfLiteSubParams)));
+
+  const ::ml_drift::ir::IrModel* ir_model = GetIrModelFromBuilder(model);
+  ASSERT_TRUE(ir_model);
+  ASSERT_EQ(ir_model->ops().size(), 2);
+
+  const ::ml_drift::ir::IrOp* reshape_op = ir_model->op(0);
+  const ::ml_drift::ir::IrOp* sub_op = ir_model->op(1);
+  EXPECT_EQ(reshape_op->name, ToString(::ml_drift::OperationType::kReshape));
+  EXPECT_EQ(sub_op->name, ToString(::ml_drift::OperationType::kSub));
+  ASSERT_EQ(reshape_op->outputs.size(), 1);
+  ASSERT_EQ(sub_op->inputs.size(), 1);
+  EXPECT_EQ(sub_op->inputs[0], reshape_op->outputs[0]);
+  EXPECT_EQ(ir_model->tensor(reshape_op->outputs[0])->desc.GetBHWDCShape(),
+            ::ml_drift::BHWDC(1, 1, 4, 1, 8));
+
+  const auto* attr =
+      std::any_cast<::ml_drift::ElementwiseAttributes>(&sub_op->attr);
+  ASSERT_TRUE(attr);
+  EXPECT_TRUE(attr->runtime_tensor_is_second);
+  const auto* t = std::get_if<
+      ::ml_drift::Tensor<::ml_drift::BHWC, ::ml_drift::DataType::kFloat32>>(
+      &attr->param);
+  ASSERT_TRUE(t);
+  EXPECT_EQ(t->shape, ::ml_drift::BHWC(1, 1, 4, 8));
+}
+
 }  // namespace
 }  // namespace litert::ml_drift::ir

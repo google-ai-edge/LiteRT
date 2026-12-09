@@ -3453,6 +3453,169 @@ TEST(ArithmeticBinaryElementwiseOperationParserTest,
           .ok());
 }
 
+TEST(ArithmeticBinaryElementwiseOperationParserTest,
+     ConstantInput1DOutputUsesBhwcNotLinear) {
+  auto context =
+      std::make_unique<StubTfLiteContext>(kTfLiteBuiltinAdd,
+                                          /*op_version=*/2,
+                                          /*num_inputs=*/2,
+                                          /*shape=*/std::vector<int>({1}));
+  context->ChangeTensorShape(1, {1});
+  context->ChangeTensorShape(2, {4});
+  context->ChangeTensorShape(3, {4});
+  context->SetTensorType(2, kTfLiteFloat32, kTfLiteMmapRo);
+  for (int i = 0; i < 4; ++i) {
+    context->tensors[2].data.f[i] = static_cast<float>(i);
+  }
+  auto parser = NewOperationParser(context->node(), context->registration());
+  EXPECT_OK(parser->IsSupported(context.get(), context->node(),
+                                context->registration()));
+
+  ::ml_drift::GraphFloat32 graph;
+  absl::flat_hash_map<int, ::ml_drift::Value*> tensor_to_value;
+  ObjectReader reader(&graph, context.get(), context->node(), &tensor_to_value,
+                      /*quant_conversion_map=*/nullptr,
+                      /*tensor_to_buffer_id_map=*/nullptr,
+                      /*shared_tensor_map=*/nullptr);
+  parser->Parse(context->node(), context->registration(), &graph, &reader);
+  ASSERT_EQ(graph.nodes().size(), 1);
+  EXPECT_EQ(graph.nodes()[0]->operation.type,
+            ToString(::ml_drift::OperationType::kAdd));
+  const auto& attr = std::any_cast<const ::ml_drift::ElementwiseAttributes&>(
+      graph.nodes()[0]->operation.attributes);
+  const bool is_linear = std::holds_alternative<
+      ::ml_drift::Tensor<::ml_drift::Linear, ::ml_drift::DataType::kFloat32>>(
+      attr.param);
+  EXPECT_FALSE(is_linear);
+  const auto* t = std::get_if<
+      ::ml_drift::Tensor<::ml_drift::BHWC, ::ml_drift::DataType::kFloat32>>(
+      &attr.param);
+  ASSERT_TRUE(t);
+  EXPECT_EQ(t->shape, ::ml_drift::BHWC(4, 1, 1, 1));
+  EXPECT_THAT(t->data, ElementsAre(0.0f, 1.0f, 2.0f, 3.0f));
+}
+
+TEST(ArithmeticBinaryElementwiseOperationParserTest,
+     ConstantInput2DSameRankMatchesOutputLayout) {
+  auto context =
+      std::make_unique<StubTfLiteContext>(kTfLiteBuiltinAdd,
+                                          /*op_version=*/2,
+                                          /*num_inputs=*/2,
+                                          /*shape=*/std::vector<int>({4, 8}));
+  context->SetTensorType(2, kTfLiteFloat32, kTfLiteMmapRo);
+  auto parser = NewOperationParser(context->node(), context->registration());
+  EXPECT_OK(parser->IsSupported(context.get(), context->node(),
+                                context->registration()));
+
+  ::ml_drift::GraphFloat32 graph;
+  absl::flat_hash_map<int, ::ml_drift::Value*> tensor_to_value;
+  ObjectReader reader(&graph, context.get(), context->node(), &tensor_to_value,
+                      /*quant_conversion_map=*/nullptr,
+                      /*tensor_to_buffer_id_map=*/nullptr,
+                      /*shared_tensor_map=*/nullptr);
+  parser->Parse(context->node(), context->registration(), &graph, &reader);
+  ASSERT_EQ(graph.nodes().size(), 1);
+  EXPECT_EQ(graph.nodes()[0]->operation.type,
+            ToString(::ml_drift::OperationType::kAdd));
+  const auto& attr = std::any_cast<const ::ml_drift::ElementwiseAttributes&>(
+      graph.nodes()[0]->operation.attributes);
+  const auto* t = std::get_if<
+      ::ml_drift::Tensor<::ml_drift::BHWC, ::ml_drift::DataType::kFloat32>>(
+      &attr.param);
+  ASSERT_TRUE(t);
+  EXPECT_EQ(t->shape, ::ml_drift::BHWC(4, 1, 1, 8));
+}
+
+TEST(ArithmeticBinaryElementwiseOperationParserTest,
+     ConstantInputHigherRankBroadcastsRuntimeInput) {
+  // Runtime [4, 8] + Const [1, 4, 8] -> [1, 4, 8] must reshape runtime input
+  // from BHWC(4,1,1,8) to BHWC(1,1,4,8) before add.
+  auto context = std::make_unique<StubTfLiteContext>(
+      kTfLiteBuiltinAdd,
+      /*op_version=*/2,
+      /*num_inputs=*/2,
+      /*shape=*/std::vector<int>({1, 4, 8}));
+  context->ChangeTensorShape(1, {4, 8});
+  context->ChangeTensorShape(2, {1, 4, 8});
+  context->ChangeTensorShape(3, {1, 4, 8});
+  context->SetTensorType(2, kTfLiteFloat32, kTfLiteMmapRo);
+  auto parser = NewOperationParser(context->node(), context->registration());
+  EXPECT_OK(parser->IsSupported(context.get(), context->node(),
+                                context->registration()));
+
+  ::ml_drift::GraphFloat32 graph;
+  absl::flat_hash_map<int, ::ml_drift::Value*> tensor_to_value;
+  ObjectReader reader(&graph, context.get(), context->node(), &tensor_to_value,
+                      /*quant_conversion_map=*/nullptr,
+                      /*tensor_to_buffer_id_map=*/nullptr,
+                      /*shared_tensor_map=*/nullptr);
+  parser->Parse(context->node(), context->registration(), &graph, &reader);
+  ASSERT_EQ(graph.nodes().size(), 2);
+  EXPECT_EQ(graph.nodes()[0]->operation.type,
+            ToString(::ml_drift::OperationType::kReshape));
+  EXPECT_EQ(graph.nodes()[1]->operation.type,
+            ToString(::ml_drift::OperationType::kAdd));
+  const auto reshape_outputs = graph.FindOutputs(graph.nodes()[0]->id);
+  const auto add_inputs = graph.FindInputs(graph.nodes()[1]->id);
+  ASSERT_EQ(reshape_outputs.size(), 1);
+  ASSERT_EQ(add_inputs.size(), 1);
+  EXPECT_EQ(add_inputs[0]->id, reshape_outputs[0]->id);
+  EXPECT_EQ(reshape_outputs[0]->tensor.shape, ::ml_drift::BHWC(1, 1, 4, 8));
+  const auto& attr = std::any_cast<const ::ml_drift::ElementwiseAttributes&>(
+      graph.nodes()[1]->operation.attributes);
+  EXPECT_FALSE(attr.runtime_tensor_is_second);
+  const auto* t = std::get_if<
+      ::ml_drift::Tensor<::ml_drift::BHWC, ::ml_drift::DataType::kFloat32>>(
+      &attr.param);
+  ASSERT_TRUE(t);
+  EXPECT_EQ(t->shape, ::ml_drift::BHWC(1, 1, 4, 8));
+}
+
+TEST(ArithmeticBinaryElementwiseOperationParserTest,
+     ConstantInputHigherRankFirstBroadcastsRuntimeInput) {
+  // Const [1, 4, 8] - Runtime [4, 8] -> [1, 4, 8] must reshape runtime input
+  // and set runtime_tensor_is_second == true.
+  auto context = std::make_unique<StubTfLiteContext>(
+      kTfLiteBuiltinSub,
+      /*op_version=*/2,
+      /*num_inputs=*/2,
+      /*shape=*/std::vector<int>({1, 4, 8}));
+  context->ChangeTensorShape(1, {1, 4, 8});
+  context->ChangeTensorShape(2, {4, 8});
+  context->ChangeTensorShape(3, {1, 4, 8});
+  context->SetTensorType(1, kTfLiteFloat32, kTfLiteMmapRo);
+  auto parser = NewOperationParser(context->node(), context->registration());
+  EXPECT_OK(parser->IsSupported(context.get(), context->node(),
+                                context->registration()));
+
+  ::ml_drift::GraphFloat32 graph;
+  absl::flat_hash_map<int, ::ml_drift::Value*> tensor_to_value;
+  ObjectReader reader(&graph, context.get(), context->node(), &tensor_to_value,
+                      /*quant_conversion_map=*/nullptr,
+                      /*tensor_to_buffer_id_map=*/nullptr,
+                      /*shared_tensor_map=*/nullptr);
+  parser->Parse(context->node(), context->registration(), &graph, &reader);
+  ASSERT_EQ(graph.nodes().size(), 2);
+  EXPECT_EQ(graph.nodes()[0]->operation.type,
+            ToString(::ml_drift::OperationType::kReshape));
+  EXPECT_EQ(graph.nodes()[1]->operation.type,
+            ToString(::ml_drift::OperationType::kSub));
+  const auto reshape_outputs = graph.FindOutputs(graph.nodes()[0]->id);
+  const auto sub_inputs = graph.FindInputs(graph.nodes()[1]->id);
+  ASSERT_EQ(reshape_outputs.size(), 1);
+  ASSERT_EQ(sub_inputs.size(), 1);
+  EXPECT_EQ(sub_inputs[0]->id, reshape_outputs[0]->id);
+  EXPECT_EQ(reshape_outputs[0]->tensor.shape, ::ml_drift::BHWC(1, 1, 4, 8));
+  const auto& attr = std::any_cast<const ::ml_drift::ElementwiseAttributes&>(
+      graph.nodes()[1]->operation.attributes);
+  EXPECT_TRUE(attr.runtime_tensor_is_second);
+  const auto* t = std::get_if<
+      ::ml_drift::Tensor<::ml_drift::BHWC, ::ml_drift::DataType::kFloat32>>(
+      &attr.param);
+  ASSERT_TRUE(t);
+  EXPECT_EQ(t->shape, ::ml_drift::BHWC(1, 1, 4, 8));
+}
+
 class FullyConnectedOperationParserTest : public testing::Test {
   void SetUp() override {
     context_ = std::make_unique<StubTfLiteContext>(
