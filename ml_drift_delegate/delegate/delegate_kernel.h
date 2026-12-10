@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <set>
 #include <vector>
 
@@ -194,16 +195,17 @@ class DelegateKernel {
       ::ml_drift::GpuModel* gpu_model, LiteRtOpSelector& op_selector);
 
   // Computes the program-cache fingerprint contribution of the delegate
-  // options. Every option that can change the structure of the resulting
-  // GpuModel -- its node set, its tensor set, or its tensor storage classes --
-  // must be included here, otherwise a cache entry built with one
-  // configuration can be restored for another. The restored context would then
-  // be missing tensor ids that the freshly parsed model still lists in
-  // `output_ids_`, and `GetSpatialTensor()` would fail to find them.
+  // options and external immutable tensor bindings. Every option or external
+  // tensor binding that can change the structure or ValueId layout of the
+  // resulting GpuModel -- its node set, its tensor set, or its tensor storage
+  // classes -- must be included here, otherwise a cache entry built with one
+  // configuration can be restored for another and silently misbind shifted
+  // ValueIds or miss tensors listed in `output_ids_`.
   //
   // Shared by both the GraphFloat32 and the IrModel initialization paths so
   // that the two cannot disagree on what identifies a cache entry.
-  std::string ComputeOptionsFingerprint() const;
+  std::string ComputeOptionsFingerprint(
+      const ::ml_drift::CreateGpuModelInfo& create_info) const;
 
   // Restores inference context from the serialized data.
   absl::Status InitInferenceContextFromSerializedData(
@@ -255,11 +257,15 @@ class DelegateKernel {
 
   // Creates a new SerializationWeightCache and returns it. If the serialization
   // is disabled, it will return a nullptr. If there is an error, it will return
-  // the error status.
+  // the error status. If `unique_model_identifier` already holds a value, it is
+  // reused instead of recomputing the fingerprint (avoiding drift if external
+  // tensor registration mutates `TfLiteTensor::allocation_type`); otherwise the
+  // computed identifier is stored into `*unique_model_identifier`.
   absl::StatusOr<::ml_drift::SerializationWeightCache*>
   TryInitializingExternalTensorsSerialization(
       TfLiteContext* context, const TfLiteDelegateParams* delegate_params,
-      bool prepare_weights_in_batches);
+      bool prepare_weights_in_batches,
+      std::optional<uint64_t>* unique_model_identifier = nullptr);
 
   // Cleans up the external tensors serialization cache. If the cache was never
   // initialized, this is a no-op.

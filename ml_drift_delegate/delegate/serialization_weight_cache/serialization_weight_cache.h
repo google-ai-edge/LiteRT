@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -193,12 +194,19 @@ class SerializationWeightCache {
   // A general helper function for generating a unique model + runtime options
   // for the cache. Users may choose to use this function to generate a unique
   // identifier for their cache or they may choose to use their own custom
-  // logic.
+  // logic. When `is_extra_constant_tensor` is provided, any tensor index for
+  // which it returns true has its byte size included in the cache identifier
+  // hash as a constant weight regardless of its current `allocation_type` (for
+  // example, externalized weights whose `allocation_type` may transition across
+  // `kTfLiteArenaRw`, `kTfLiteMmapRo`, and `kTfLiteCustom` during
+  // initialization).
   static uint64_t GenerateUniqueModelIdentifier(
       absl::string_view model_token, TfLiteContext* context,
       const TfLiteDelegateParams* delegate_params,
       absl::string_view serialization_prefix,
-      const ModelIdentifierOptions& options);
+      const ModelIdentifierOptions& options,
+      std::optional<absl::FunctionRef<bool(size_t)>> is_extra_constant_tensor =
+          std::nullopt);
 
  private:
   friend class SerializationWeightCacheTestPeer;
