@@ -566,11 +566,11 @@ def create_random_dataset(
           )
       elif dtype in (np.float32, ml_dtypes.bfloat16):
         if min_max_range is None:
-          new_data = _create_random_normal(rng, shape, dtype)
+          new_data = _create_random_normal(rng, shape, dtype)  # pyrefly: ignore[bad-argument-type]
         else:
           min_value, max_value = min_max_range
           new_data = _create_random_uniform(
-              rng, shape, dtype, min_value, max_value
+              rng, shape, dtype, min_value, max_value  # pyrefly: ignore[bad-argument-type]
           )
       elif dtype == np.bool:
         new_data = _create_random_bool(rng, shape, dtype)
