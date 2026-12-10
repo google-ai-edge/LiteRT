@@ -36,6 +36,7 @@
 #include <GLES3/gl31.h>
 #include <GLES3/gl32.h>
 
+#include <functional>
 #include <vector>
 
 #include "absl/status/status.h"  // from @com_google_absl
@@ -337,6 +338,53 @@ Expected<void> GlBuffer::Unlock() {
 #else
   return Unexpected(kLiteRtStatusErrorRuntimeFailure,
                     "GlBuffer::Unlock() is not supported");
+#endif  // LITERT_HAS_OPENGL_SUPPORT
+}
+
+Expected<void> GlBuffer::CopyFrom(GlBuffer& src, size_t size_bytes) {
+#if LITERT_HAS_OPENGL_SUPPORT
+  if (&src == this) {
+    return Expected<void>();
+  }
+  if (gpu_env_ != src.gpu_env_) {
+    return Unexpected(kLiteRtStatusErrorUnsupported,
+                      "Cross-environment GL buffer copy is unsupported");
+  }
+  if (id_ == src.id_ && offset_ == src.offset_) {
+    return Expected<void>();
+  }
+  if (size_bytes == 0) {
+    return Expected<void>();
+  }
+  // Acquire both mutexes in pointer-address order to avoid AB/BA deadlock.
+  const bool lock_dst_first = std::less<absl::Mutex*>{}(&mutex_, &src.mutex_);
+  absl::MutexLock first_lock(lock_dst_first ? &mutex_ : &src.mutex_);
+  absl::MutexLock second_lock(lock_dst_first ? &src.mutex_ : &mutex_);
+  if (size_bytes > size_bytes_ || size_bytes > src.size_bytes_) {
+    return Unexpected(kLiteRtStatusErrorInvalidArgument,
+                      "GL buffer copy size exceeds buffer bounds");
+  }
+  if (id_ == src.id_ && offset_ < src.offset_ + size_bytes &&
+      src.offset_ < offset_ + size_bytes) {
+    return Unexpected(kLiteRtStatusErrorUnsupported,
+                      "Overlapping GL subbuffer copy is unsupported");
+  }
+  ML_DRIFT_CALL_GL(glBindBuffer, GL_COPY_READ_BUFFER, src.id_).IgnoreError();
+  ML_DRIFT_CALL_GL(glBindBuffer, GL_COPY_WRITE_BUFFER, id_).IgnoreError();
+  absl::Status status = ML_DRIFT_CALL_GL(
+      glCopyBufferSubData, GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER,
+      src.offset_, offset_, size_bytes);
+  ML_DRIFT_CALL_GL(glBindBuffer, GL_COPY_READ_BUFFER, 0).IgnoreError();
+  ML_DRIFT_CALL_GL(glBindBuffer, GL_COPY_WRITE_BUFFER, 0).IgnoreError();
+  if (!status.ok()) {
+    return Unexpected(
+        kLiteRtStatusErrorRuntimeFailure,
+        absl::StrCat("Failed to copy GL buffer: ", status.message()));
+  }
+  return Expected<void>();
+#else
+  return Unexpected(kLiteRtStatusErrorUnsupported,
+                    "GlBuffer::CopyFrom() is not supported");
 #endif  // LITERT_HAS_OPENGL_SUPPORT
 }
 

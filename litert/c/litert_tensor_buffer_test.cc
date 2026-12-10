@@ -70,8 +70,12 @@ constexpr const LiteRtRankedTensorType kTensorType = {
 // through `import_func` don't.
 struct FakeHostMemoryInfo : HwMemoryInfo {
   void* data;
+  size_t bytes;
   bool owns_data;
 };
+
+int g_fake_lock_count = 0;
+int g_fake_copy_count = 0;
 
 LiteRtStatus CreateFakeHostMemory(LiteRtGpuDeviceId device_id,
                                   LiteRtGpuQueueId queue_id,
@@ -81,6 +85,7 @@ LiteRtStatus CreateFakeHostMemory(LiteRtGpuDeviceId device_id,
                                   HwMemoryInfoPtr* hw_memory_info) {
   auto* info = new FakeHostMemoryInfo();
   info->data = std::calloc(bytes, 1);
+  info->bytes = bytes;
   info->owns_data = true;
   info->memory_handle = info->data;
   *hw_memory_info = info;
@@ -99,6 +104,7 @@ LiteRtStatus ImportFakeHostMemory(LiteRtGpuDeviceId device_id,
   }
   auto* info = new FakeHostMemoryInfo();
   info->data = hw_buffer_handle;
+  info->bytes = bytes;
   info->owns_data = false;
   info->memory_handle = hw_buffer_handle;
   *hw_memory_info = info;
@@ -117,6 +123,7 @@ LiteRtStatus DestroyFakeHostMemory(HwMemoryInfoPtr hw_memory_info) {
 LiteRtStatus LockFakeHostMemory(HwMemoryInfoPtr hw_memory_info,
                                 LiteRtTensorBufferLockMode mode,
                                 void** host_memory_ptr) {
+  ++g_fake_lock_count;
   *host_memory_ptr = static_cast<FakeHostMemoryInfo*>(hw_memory_info)->data;
   return kLiteRtStatusOk;
 }
@@ -125,14 +132,30 @@ LiteRtStatus UnlockFakeHostMemory(HwMemoryInfoPtr hw_memory_info) {
   return kLiteRtStatusOk;
 }
 
+LiteRtStatus CopyFakeHostMemory(HwMemoryInfoPtr dst_memory_info,
+                                HwMemoryInfoPtr src_memory_info) {
+  if (dst_memory_info == nullptr || src_memory_info == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  auto* dst = static_cast<FakeHostMemoryInfo*>(dst_memory_info);
+  auto* src = static_cast<FakeHostMemoryInfo*>(src_memory_info);
+  if (dst->bytes < src->bytes) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  ++g_fake_copy_count;
+  std::memcpy(dst->data, src->data, src->bytes);
+  return kLiteRtStatusOk;
+}
+
 constexpr auto kFakeBufferType = kLiteRtTensorBufferTypeUserCustomBuffer;
 
-LiteRtStatus RegisterFakeHostMemory(LiteRtEnvironment env,
-                                    ImportCustomTensorBuffer import_func) {
-  return LiteRtRegisterTensorBufferHandlers(
+LiteRtStatus RegisterFakeHostMemory(
+    LiteRtEnvironment env, ImportCustomTensorBuffer import_func,
+    CopyCustomTensorBuffer copy_func = nullptr) {
+  return LiteRtRegisterTensorBufferHandlersWithCopy(
       env, kFakeBufferType, CreateFakeHostMemory, DestroyFakeHostMemory,
       LockFakeHostMemory, UnlockFakeHostMemory, /*clear_func=*/nullptr,
-      import_func, kLiteRtEnvOptionTagNull, kLiteRtEnvOptionTagNull);
+      import_func, copy_func, kLiteRtEnvOptionTagNull, kLiteRtEnvOptionTagNull);
 }
 
 }  // namespace
@@ -348,6 +371,101 @@ TEST(TensorBuffer, EmptyScalarBuffer) {
 }
 
 TEST(TensorBuffer, DestroyNullIsNoOp) { LiteRtDestroyTensorBuffer(nullptr); }
+
+TEST(TensorBuffer, CopyHostMemoryAndCustomBuffer) {
+  LiteRtEnvironment env;
+  LITERT_ASSERT_OK(
+      LiteRtCreateEnvironment(/*num_options=*/0, /*options=*/nullptr, &env));
+  LITERT_ASSERT_OK(
+      RegisterFakeHostMemory(env, ImportFakeHostMemory, CopyFakeHostMemory));
+
+  // 1. Host-to-host copy.
+  LiteRtTensorBuffer host_src = nullptr;
+  LiteRtTensorBuffer host_dst = nullptr;
+  LITERT_ASSERT_OK(LiteRtCreateManagedTensorBuffer(
+      env, kLiteRtTensorBufferTypeHostMemory, &kTensorType, sizeof(kTensorData),
+      &host_src));
+  LITERT_ASSERT_OK(LiteRtCreateManagedTensorBuffer(
+      env, kLiteRtTensorBufferTypeHostMemory, &kTensorType, sizeof(kTensorData),
+      &host_dst));
+
+  void* addr = nullptr;
+  LITERT_ASSERT_OK(LiteRtLockTensorBuffer(host_src, &addr,
+                                          kLiteRtTensorBufferLockModeWrite));
+  std::memcpy(addr, kTensorData, sizeof(kTensorData));
+  LITERT_ASSERT_OK(LiteRtUnlockTensorBuffer(host_src));
+
+  LITERT_ASSERT_OK(LiteRtCopyTensorBuffer(host_dst, host_src));
+
+  LITERT_ASSERT_OK(
+      LiteRtLockTensorBuffer(host_dst, &addr, kLiteRtTensorBufferLockModeRead));
+  EXPECT_EQ(std::memcmp(addr, kTensorData, sizeof(kTensorData)), 0);
+  LITERT_ASSERT_OK(LiteRtUnlockTensorBuffer(host_dst));
+
+  // 2. Custom device-to-device copy invokes copy_func with 0 host locks.
+  LiteRtTensorBuffer dev_src = nullptr;
+  LiteRtTensorBuffer dev_dst = nullptr;
+  LITERT_ASSERT_OK(LiteRtCreateManagedTensorBuffer(
+      env, kFakeBufferType, &kTensorType, sizeof(kTensorData), &dev_src));
+  LITERT_ASSERT_OK(LiteRtCreateManagedTensorBuffer(
+      env, kFakeBufferType, &kTensorType, sizeof(kTensorData), &dev_dst));
+
+  LITERT_ASSERT_OK(
+      LiteRtLockTensorBuffer(dev_src, &addr, kLiteRtTensorBufferLockModeWrite));
+  std::memcpy(addr, kTensorData, sizeof(kTensorData));
+  LITERT_ASSERT_OK(LiteRtUnlockTensorBuffer(dev_src));
+
+  g_fake_lock_count = 0;
+  g_fake_copy_count = 0;
+  LITERT_ASSERT_OK(LiteRtCopyTensorBuffer(dev_dst, dev_src));
+  EXPECT_EQ(g_fake_copy_count, 1);
+  EXPECT_EQ(g_fake_lock_count, 0);
+
+  LITERT_ASSERT_OK(
+      LiteRtLockTensorBuffer(dev_dst, &addr, kLiteRtTensorBufferLockModeRead));
+  EXPECT_EQ(std::memcmp(addr, kTensorData, sizeof(kTensorData)), 0);
+  LITERT_ASSERT_OK(LiteRtUnlockTensorBuffer(dev_dst));
+
+  // 3. Cross-device copy returns kLiteRtStatusErrorUnsupported at C API level.
+  EXPECT_EQ(LiteRtCopyTensorBuffer(dev_dst, host_src),
+            kLiteRtStatusErrorUnsupported);
+  EXPECT_EQ(LiteRtCopyTensorBuffer(host_dst, dev_src),
+            kLiteRtStatusErrorUnsupported);
+
+  // 4. Null handles return kLiteRtStatusErrorInvalidArgument.
+  EXPECT_EQ(LiteRtCopyTensorBuffer(nullptr, host_src),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(LiteRtCopyTensorBuffer(host_dst, nullptr),
+            kLiteRtStatusErrorInvalidArgument);
+
+  LiteRtDestroyTensorBuffer(dev_dst);
+  LiteRtDestroyTensorBuffer(dev_src);
+  LiteRtDestroyTensorBuffer(host_dst);
+  LiteRtDestroyTensorBuffer(host_src);
+  LiteRtDestroyEnvironment(env);
+}
+
+TEST(TensorBuffer, CopyCustomBufferWithoutCopyHandlerReturnsUnsupported) {
+  LiteRtEnvironment env;
+  LITERT_ASSERT_OK(
+      LiteRtCreateEnvironment(/*num_options=*/0, /*options=*/nullptr, &env));
+  LITERT_ASSERT_OK(RegisterFakeHostMemory(env, ImportFakeHostMemory,
+                                          /*copy_func=*/nullptr));
+
+  LiteRtTensorBuffer dev_src = nullptr;
+  LiteRtTensorBuffer dev_dst = nullptr;
+  LITERT_ASSERT_OK(LiteRtCreateManagedTensorBuffer(
+      env, kFakeBufferType, &kTensorType, sizeof(kTensorData), &dev_src));
+  LITERT_ASSERT_OK(LiteRtCreateManagedTensorBuffer(
+      env, kFakeBufferType, &kTensorType, sizeof(kTensorData), &dev_dst));
+
+  EXPECT_EQ(LiteRtCopyTensorBuffer(dev_dst, dev_src),
+            kLiteRtStatusErrorUnsupported);
+
+  LiteRtDestroyTensorBuffer(dev_dst);
+  LiteRtDestroyTensorBuffer(dev_src);
+  LiteRtDestroyEnvironment(env);
+}
 
 TEST(TensorBuffer, Ahwb) {
   if (!LiteRtHasAhwbSupport()) {
