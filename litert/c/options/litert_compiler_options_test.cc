@@ -172,6 +172,44 @@ TEST(LiteRtCompilerOptionsTest, RejectPartialCompilation) {
   payload_deleter(payload);
 }
 
+TEST(LiteRtCompilerOptionsTest, SplitCacheAttention) {
+  LrtCompilerOptions* options;
+  LITERT_ASSERT_OK(LrtCreateCompilerOptions(&options));
+  auto options_cleanup =
+      absl::MakeCleanup([options] { LrtDestroyCompilerOptions(options); });
+
+  LiteRtCompilerOptionsSplitCacheAttention mode;
+  EXPECT_EQ(LrtGetCompilerOptionsSplitCacheAttention(options, &mode),
+            kLiteRtStatusErrorNotFound);
+
+  LITERT_ASSERT_OK(LrtSetCompilerOptionsSplitCacheAttention(
+      options, kLiteRtCompilerOptionsSplitCacheAttentionAdaptive));
+  LITERT_ASSERT_OK(LrtGetCompilerOptionsSplitCacheAttention(options, &mode));
+  EXPECT_EQ(mode, kLiteRtCompilerOptionsSplitCacheAttentionAdaptive);
+
+  // 3 is representable by the enum type but is not a defined mode.
+  EXPECT_EQ(LrtSetCompilerOptionsSplitCacheAttention(
+                options,
+                static_cast<LiteRtCompilerOptionsSplitCacheAttention>(3)),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(LrtSetCompilerOptionsSplitCacheAttention(
+                nullptr, kLiteRtCompilerOptionsSplitCacheAttentionStandard),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(LrtGetCompilerOptionsSplitCacheAttention(nullptr, &mode),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(LrtGetCompilerOptionsSplitCacheAttention(options, nullptr),
+            kLiteRtStatusErrorInvalidArgument);
+
+  const char* id = nullptr;
+  void* payload = nullptr;
+  void (*payload_deleter)(void*) = nullptr;
+  LITERT_ASSERT_OK(LrtGetOpaqueCompilerOptionsData(options, &id, &payload,
+                                                   &payload_deleter));
+  EXPECT_STREQ(static_cast<const char*>(payload),
+               "split_cache_attention = 2\n");
+  payload_deleter(payload);
+}
+
 TEST(LiteRtCompilerOptionsTest, GetDefaultPartitionStrategy) {
   LrtCompilerOptions* options;
   LITERT_ASSERT_OK(LrtCreateCompilerOptions(&options));
