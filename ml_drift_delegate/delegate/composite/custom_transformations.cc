@@ -19,11 +19,13 @@
 #include "ml_drift/common/gpu_info.h"  // from @ml_drift
 #include "ml_drift/common/ir_model.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
+#include "ml_drift_delegate/delegate/composite/decode_reshapes.h"
 #include "ml_drift_delegate/delegate/composite/fuse_fp32_sin_cos.h"
 #include "ml_drift_delegate/delegate/composite/fuse_qkv_norm_rope.h"
 #include "ml_drift_delegate/delegate/composite/fuse_sdpa_transposed_reshape.h"
 #include "ml_drift_delegate/delegate/composite/fuse_short_conv_step.h"
 #include "ml_drift_delegate/delegate/composite/fuse_split_sdpa_cache_update.h"
+#include "ml_drift_delegate/delegate/composite/router_topk.h"
 #include "ml_drift_delegate/delegate/delegate_options.h"
 
 namespace litert::ml_drift {
@@ -57,6 +59,14 @@ absl::Status ApplyCustomTransformations(
   if (SupportsSplitSdpaCacheUpdateFusion(context.gpu_info)) {
     ABSL_RETURN_IF_ERROR(
         FuseSplitSdpaCacheUpdate(graph, context.is_buffer_storage_tensor));
+  }
+  if (context.gpu_info && context.gpu_info->IsApiMetal() &&
+      context.gpu_info->apple_info.IsMSeries() &&
+      context.gpu_info->IsWaveSizeEqualTo32()) {
+    ABSL_RETURN_IF_ERROR(FuseRouterTopK(graph));
+  }
+  if (context.gpu_info != nullptr && context.gpu_info->IsApiMetal()) {
+    ABSL_RETURN_IF_ERROR(FuseDecodeReshapes(graph));
   }
   return absl::OkStatus();
 }
