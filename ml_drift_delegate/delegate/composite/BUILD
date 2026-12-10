@@ -880,10 +880,46 @@ cc_test(
 )
 
 cc_library(
+    name = "channel_group_mean",
+    srcs = ["channel_group_mean.cc"],
+    hdrs = ["channel_group_mean.h"],
+    deps = [
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:gpu_model_builder",
+        "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common:operations",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common:types",
+        "@ml_drift//ml_drift/common/task:gpu_operation",
+        "@ml_drift//ml_drift/common/task:tensor_desc",
+    ],
+)
+
+cc_test(
+    name = "channel_group_mean_test",
+    srcs = ["channel_group_mean_test.cc"],
+    deps = [
+        ":channel_group_mean",
+        "@com_google_absl//absl/status",
+        "@com_google_googletest//:gtest_main",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:gpu_info",
+        "@ml_drift//ml_drift/common:gpu_model_builder",
+        "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common:operations",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common/task:tensor_desc",
+    ],
+)
+
+cc_library(
     name = "custom_transformations",
     srcs = ["custom_transformations.cc"],
     hdrs = ["custom_transformations.h"],
     deps = [
+        ":channel_group_mean",
         ":fuse_qkv_norm_rope",
         ":fuse_sdpa_transposed_reshape",
         ":fuse_short_conv_step",
@@ -1844,6 +1880,7 @@ cc_library(
         ":add_values_to_cache_parser",
         ":block_ffw_kernel",
         ":block_ffw_parser",
+        ":channel_group_mean",
         ":fused_sdpa_cache_update_kernel",
         ":fused_sdpa_cache_update_parser",
         ":gated_delta_update_kernel",

@@ -19,6 +19,7 @@
 #include "ml_drift/common/gpu_info.h"  // from @ml_drift
 #include "ml_drift/common/ir_model.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
+#include "ml_drift_delegate/delegate/composite/channel_group_mean.h"
 #include "ml_drift_delegate/delegate/composite/fuse_qkv_norm_rope.h"
 #include "ml_drift_delegate/delegate/composite/fuse_sdpa_transposed_reshape.h"
 #include "ml_drift_delegate/delegate/composite/fuse_short_conv_step.h"
@@ -56,6 +57,7 @@ absl::Status ApplyCustomTransformations(
     ABSL_RETURN_IF_ERROR(
         FuseSplitSdpaCacheUpdate(graph, context.is_buffer_storage_tensor));
   }
+  ABSL_RETURN_IF_ERROR(FuseChannelGroupMean(graph));
   return absl::OkStatus();
 }
 
