@@ -423,9 +423,6 @@ WEBGPU_BASE_DONT_REGISTER = [
     "6d",
     "7d",
     "8d",
-    # TODO(b/481055324): Remove once ML Drift padding kernel supports unit-batch
-    # (dim0 == 1) padded to > 1.
-    "Pad.*[(][1-4]d_f(16|32)<1[x>].*->[(][1-4]d_f(16|32)<(?!1[x>])",
     "Swiglu.*3d_f(16|32)<(?!1x)",  # WebGPU accelerator does not support SwiGLU with batch > 1
     "QkvNormRope.*4d_f(16|32)<(?!1x)",  # WebGPU accelerator does not support QkvNormRope with batch > 1
     "SelectV2",
@@ -1291,9 +1288,6 @@ litert_define_ats(
         "6d",  # OpenCL delegate only supports up to 4D tensor layouts
         "7d",  # OpenCL delegate only supports up to 4D tensor layouts
         "8d",  # OpenCL delegate only supports up to 4D tensor layouts
-        # TODO(b/481055324): Remove once ML Drift padding kernel supports
-        # unit-batch (dim0 == 1) padded to > 1.
-        "Pad.*[(][1-4]d_f(16|32)<1[x>].*->[(][1-4]d_f(16|32)<(?!1[x>])",
         "Transpose[^d].*[(]1d_",  # OpenCL Transpose requires multidimensional tensors (rank >= 2)
         "Transpose[^d].*[(][1-8]d_(f32|i1|i4|i8|u8|i16|u16|i32|u32|i64|u64)<",  # OpenCL Transpose executes in FP16 texture buffers; only explicit FP16 Transpose is supported
         "FullyConnected.*(i4|i8|u8)",  # OpenCL delegate does not support quantized INT4/INT8/UINT8 GEMM
@@ -1780,9 +1774,6 @@ litert_define_ats(
         "6d",
         "7d",
         "8d",
-        # TODO(b/481055324): Remove once ML Drift padding kernel supports
-        # unit-batch (dim0 == 1) padded to > 1.
-        "Pad.*[(][1-4]d_f(16|32)<1[x>].*->[(][1-4]d_f(16|32)<(?!1[x>])",
         "Swiglu.*3d_f(16|32)<(?!1x)",  # Metal accelerator does not support SwiGLU with batch > 1
         "QkvNormRope.*4d_f(16|32)<(?!1x)",  # Metal accelerator does not support QkvNormRope with batch > 1
         "SelectV2",
