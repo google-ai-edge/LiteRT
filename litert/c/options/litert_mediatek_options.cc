@@ -13,6 +13,7 @@
 // limitations under the License.
 #include "litert/c/options/litert_mediatek_options.h"
 
+#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -27,6 +28,8 @@
 // has not overridden them.
 constexpr char kDefaultOptionBundleDecode[] = "gemma-decode-accuracy";
 constexpr char kDefaultOptionBundlePrefill[] = "gemma-prefill-accuracy";
+constexpr int32_t kMinBoostHint = 0;
+constexpr int32_t kMaxBoostHint = 100;
 
 struct LrtMediatekOptions {
   std::optional<LiteRtMediatekOptionsNeronSDKVersionType> neron_sdk_version;
@@ -44,6 +47,7 @@ struct LrtMediatekOptions {
   std::optional<bool> use_get_supported_operations;
   std::string mediatek_dla_dir;
   std::string aot_compilation_options;
+  std::optional<int32_t> boost_hint;
 };
 
 LiteRtStatus LrtCreateMediatekOptions(LrtMediatekOptions** options) {
@@ -134,6 +138,15 @@ LiteRtStatus LrtCreateMediatekOptionsFromToml(const char* toml_payload,
           return LrtSetMediatekOptionsAotCompilationOptions(
               *options, std::string(value).c_str());
         }
+        if (key == "boost_hint") {
+          LITERT_ASSIGN_OR_RETURN(auto boost_hint,
+                                  ::litert::internal::ParseTomlInt(value));
+          if (boost_hint < kMinBoostHint || boost_hint > kMaxBoostHint) {
+            return kLiteRtStatusErrorInvalidArgument;
+          }
+          return LrtSetMediatekOptionsBoostHint(
+              *options, static_cast<int32_t>(boost_hint));
+        }
 
         // Ignore unknown keys to allow for forward compatibility.
         return kLiteRtStatusOk;
@@ -205,6 +218,10 @@ LiteRtStatus LrtGetOpaqueMediatekOptionsData(const LrtMediatekOptions* options,
   if (!options->aot_compilation_options.empty()) {
     LITERT_RETURN_IF_ERROR(encoder.EncodeString(
         "aot_compilation_options", options->aot_compilation_options));
+  }
+  if (options->boost_hint.has_value()) {
+    LITERT_RETURN_IF_ERROR(
+        encoder.EncodeInt("boost_hint", *options->boost_hint));
   }
 
   *identifier = "mediatek";
@@ -344,6 +361,15 @@ LiteRtStatus LrtGetMediatekOptionsPerformanceMode(
   return kLiteRtStatusOk;
 }
 
+LiteRtStatus LrtHasMediatekOptionsPerformanceMode(
+    const LrtMediatekOptions* options, bool* has_performance_mode) {
+  if (options == nullptr || has_performance_mode == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  *has_performance_mode = options->performance_mode.has_value();
+  return kLiteRtStatusOk;
+}
+
 // l1_cache_optimizations ----------------------------------------------------
 LiteRtStatus LrtSetMediatekOptionsL1CacheOptimizations(
     LrtMediatekOptions* options, bool l1_cache_optimizations) {
@@ -470,5 +496,30 @@ LiteRtStatus LrtGetMediatekOptionsAotCompilationOptions(
     return kLiteRtStatusErrorInvalidArgument;
   }
   *aot_compilation_options = options->aot_compilation_options.c_str();
+  return kLiteRtStatusOk;
+}
+
+// DISPATCH OPTIONS ////////////////////////////////////////////////////////////
+
+// boost_hint ------------------------------------------------------------------
+LiteRtStatus LrtSetMediatekOptionsBoostHint(LrtMediatekOptions* options,
+                                            int32_t boost_hint) {
+  if (options == nullptr || boost_hint < kMinBoostHint ||
+      boost_hint > kMaxBoostHint) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  options->boost_hint = boost_hint;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtGetMediatekOptionsBoostHint(const LrtMediatekOptions* options,
+                                            int32_t* boost_hint) {
+  if (options == nullptr || boost_hint == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (!options->boost_hint.has_value()) {
+    return kLiteRtStatusErrorNotFound;
+  }
+  *boost_hint = *options->boost_hint;
   return kLiteRtStatusOk;
 }
