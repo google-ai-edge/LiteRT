@@ -46,6 +46,8 @@ namespace litert::ml_drift {
 // - Unmasked MHA shapes already handled by ML Drift's tuned `ConvSoftmaxConv`
 //   kernel (`T >= 1024`, `H <= 40`, `kF16`) return `false` so they continue to
 //   use `ConvSoftmaxConv`.
+// - Unmasked MHA with `H > 64` and `T * S <= 1024 * 1024` returns `false` to
+//   use the `BatchedMatMul + SoftmaxBatchedMatMul` fallback.
 // - Optional `mask_desc` has shape `[B_m, N_m, T_m, S]` covering all `S` keys
 //   and broadcasting across batch (`B_m` is `1` or `B`), heads (`N_m` is `1`
 //   or `N_q`), and query tokens (`T_m` is `1` or `T`).
