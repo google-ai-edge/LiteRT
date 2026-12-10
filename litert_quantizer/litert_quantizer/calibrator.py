@@ -504,6 +504,61 @@ class _InferenceOnlyCalibrator(Calibrator):
     )
 
 
+def _composite_boundary_pairs(
+    parent_sg: qtyping.SubGraphT,
+    op: qtyping.OperatorT,
+    decomp_sg: qtyping.SubGraphT,
+) -> list[tuple[qtyping.TensorT, str, str]]:
+  """Returns `(parent_tensor, parent_name, decomp_name)` for composite I/O."""
+  pairs = []
+  for parent_ids, decomp_ids in (
+      (op.inputs, decomp_sg.inputs),
+      (op.outputs, decomp_sg.outputs),
+  ):
+    if parent_ids is None or decomp_ids is None:
+      continue
+    for parent_idx, decomp_idx in zip(parent_ids, decomp_ids):
+      if parent_idx == -1 or decomp_idx == -1:
+        continue
+      parent_tensor = parent_sg.tensors[parent_idx]
+      parent_name = tfl_flatbuffer_utils.get_tensor_name(parent_tensor)
+      decomp_name = tfl_flatbuffer_utils.get_tensor_name(
+          decomp_sg.tensors[decomp_idx]
+      )
+      if parent_name and decomp_name:
+        pairs.append((parent_tensor, parent_name, decomp_name))
+  return pairs
+
+
+def _qsv_from_constant(
+    data: np.ndarray, collect_histogram: bool
+) -> qtyping.QSV | None:
+  """Computes a profiler-format QSV from a constant numeric tensor."""
+  if data.size == 0:
+    return None
+  is_float = (
+      np.issubdtype(data.dtype, np.floating) or data.dtype.name == "bfloat16"
+  )
+  if not is_float and not np.issubdtype(data.dtype, np.integer):
+    return None
+  values = data
+  if is_float:
+    lo, hi = naive_min_max_quantize.DEFAULT_VALID_RANGE
+    in_range = data[(data > lo) & (data < hi)]
+    values = in_range if in_range.size else data[~np.isnan(data)]
+    if not values.size:
+      return None
+  qsv: qtyping.QSV = {
+      "min": np.array([float(np.min(values))]),
+      "max": np.array([float(np.max(values))]),
+  }
+  if collect_histogram and is_float:
+    hist = naive_min_max_quantize.compute_activation_histogram(data)
+    if hist is not None:
+      qsv["histogram"] = hist
+  return qsv
+
+
 class _PreserveAllTensorsCalibrator(Calibrator):
   """Calibrator using the preserve_all_tensors interpreter mode."""
 
@@ -547,14 +602,23 @@ class _PreserveAllTensorsCalibrator(Calibrator):
 
     # Step2: go through each op in subgraph to update quantization
     # statistic values.
-    subgraphs_inds = [subgraph_idx]
-    while subgraphs_inds:
-      subgraph_ind = subgraphs_inds.pop()
-      self._tensor_content_map.update(
-          tfl_interpreter_utils.get_tensor_name_to_content_map(
-              self._tfl_interpreter, subgraph_ind
-          )
-      )
+    subgraphs_to_visit: list[tuple[int, dict[str, np.ndarray] | None]] = [
+        (subgraph_idx, None)
+    ]
+    while subgraphs_to_visit:
+      subgraph_ind, fallback_contents = subgraphs_to_visit.pop()
+      try:
+        self._tensor_content_map.update(
+            tfl_interpreter_utils.get_tensor_name_to_content_map(
+                self._tfl_interpreter, subgraph_ind
+            )
+        )
+      except ValueError as e:
+        if fallback_contents is None or "Tensor data is null" not in str(e):
+          raise
+        # Delegated composite ops skip executing and allocating their
+        # decomposition subgraph; fall back to the parent boundary tensors.
+        self._tensor_content_map.update(fallback_contents)
       subgraph = self._flatbuffer_model.subgraphs[subgraph_ind]
       graph_info = qtyping.GraphInfo(
           subgraph.tensors, self._flatbuffer_model.buffers
@@ -623,9 +687,24 @@ class _PreserveAllTensorsCalibrator(Calibrator):
         updated_tensor_names.update(op_updated_tensor_name)
 
         # Step4: Invoke any subgraphs invoked as a side effect of the op.
-        subgraphs_inds.extend(
+        for side_effect_sg_ind in (
             tfl_flatbuffer_utils.get_op_side_effect_subgraphs(op)
-        )
+        ):
+          fallback_map = None
+          if (
+              op_code_obj is not None
+              and op_code_obj.builtinCode
+              == qtyping.BuiltinOperator.STABLEHLO_COMPOSITE
+          ):
+            decomp_sg = self._flatbuffer_model.subgraphs[side_effect_sg_ind]
+            fallback_map = {
+                decomp_name: self._tensor_content_map[parent_name]
+                for _, parent_name, decomp_name in _composite_boundary_pairs(
+                    subgraph, op, decomp_sg
+                )
+                if parent_name in self._tensor_content_map
+            }
+          subgraphs_to_visit.append((side_effect_sg_ind, fallback_map))
 
 
 def _histogram_dict(stats: Any) -> dict[str, Any]:
@@ -758,4 +837,84 @@ class _ProfilerBasedCalibrator(Calibrator):
       if collect_histogram and stats.histogram is not None:
         qsv["histogram"] = _histogram_dict(stats)
       op_qsvs[tensor_name] = qsv
+    self._propagate_delegated_composite_qsvs(
+        subgraph_index, op_qsvs, collect_histogram
+    )
     self._update_qsvs(op_qsvs, set(), self._qsv_update_func)
+
+  def _propagate_delegated_composite_qsvs(
+      self,
+      subgraph_index: int,
+      op_qsvs: dict[str, qtyping.QSV],
+      collect_histogram: bool,
+  ) -> None:
+    """Propagates parent QSVs to unprofiled composite decomposition I/O."""
+    profiled_tensors = set(op_qsvs)
+    op_codes = self._flatbuffer_model.operatorCodes
+    subgraph_inds = [subgraph_index]
+    visited: set[int] = set()
+    while subgraph_inds:
+      sg_ind = subgraph_inds.pop()
+      if sg_ind in visited:
+        continue
+      visited.add(sg_ind)
+      subgraph = self._flatbuffer_model.subgraphs[sg_ind]
+      for op in subgraph.operators:
+        if (
+            isinstance(op, qtyping.IOOperator)
+            or op_codes[op.opcodeIndex].builtinCode
+            != qtyping.BuiltinOperator.STABLEHLO_COMPOSITE
+            or policy.is_non_quantizable_composite_op(op)
+        ):
+          continue
+        decomp_sgs = tfl_flatbuffer_utils.get_op_side_effect_subgraphs(op)
+        if not decomp_sgs:
+          continue
+        decomp_sg_ind = decomp_sgs[0]
+        subgraph_inds.append(decomp_sg_ind)
+        self._copy_composite_boundary_qsvs(
+            subgraph,
+            op,
+            decomp_sg_ind,
+            op_qsvs,
+            profiled_tensors,
+            collect_histogram,
+        )
+
+  def _copy_composite_boundary_qsvs(
+      self,
+      parent_sg: qtyping.SubGraphT,
+      op: qtyping.OperatorT,
+      decomp_sg_ind: int,
+      op_qsvs: dict[str, qtyping.QSV],
+      profiled_tensors: set[str],
+      collect_histogram: bool,
+  ) -> None:
+    """Copies parent QSVs or constant ranges into unprofiled composite I/O."""
+    decomp_sg = self._flatbuffer_model.subgraphs[decomp_sg_ind]
+    for parent_tensor, parent_name, decomp_name in _composite_boundary_pairs(
+        parent_sg, op, decomp_sg
+    ):
+      if decomp_name in profiled_tensors:
+        continue
+      if parent_name in op_qsvs:
+        parent_qsv = copy.deepcopy(op_qsvs[parent_name])
+      else:
+        parent_data = tfl_flatbuffer_utils.get_tensor_data(
+            parent_tensor, self._flatbuffer_model.buffers
+        )
+        parent_qsv = (
+            _qsv_from_constant(parent_data, collect_histogram)
+            if parent_data is not None
+            else None
+        )
+      if parent_qsv is None:
+        continue
+      if decomp_name in op_qsvs:
+        merged = qsv_utils.min_max_update(op_qsvs[decomp_name], parent_qsv)
+        hist = qsv_utils.merge_histograms(op_qsvs[decomp_name], parent_qsv)
+        if hist is not None:
+          merged["histogram"] = hist
+        op_qsvs[decomp_name] = merged
+      else:
+        op_qsvs[decomp_name] = parent_qsv

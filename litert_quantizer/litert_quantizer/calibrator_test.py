@@ -27,6 +27,7 @@ import numpy as np
 
 import os
 import io
+from ai_edge_litert.tools import flatbuffer_utils
 from litert_quantizer import calibrator
 from litert_quantizer import qtyping
 from litert_quantizer import recipe
@@ -577,6 +578,32 @@ class CalibrationInterpreterProfilerBasedTest(CalibrationInterpreterTestBase):
   mode = _CalibrationMode.CALIBRATION_PROFILER_BASED
 
 
+def _make_delegated_rms_norm_model(simple_composite_path: str) -> bytes:
+  """Converts `simple_composite.tflite` into an XNNPACK-delegated rms_norm."""
+  model = flatbuffer_utils.read_model(simple_composite_path)
+  main_sg = model.subgraphs[0]
+  composite_op = main_sg.operators[0]
+  composite_op.builtinOptions2.name = b"odml.rms_norm"
+  composite_op.builtinOptions2.decompositionAttributes = None
+
+  # Turn `arg1` into a constant weight in the parent subgraph while keeping
+  # `decomp_arg1` a non-constant subgraph input, matching exported RMSNorm ops.
+  input_idx, weight_idx = composite_op.inputs
+  weight_tensor = main_sg.tensors[weight_idx]
+  weight_data = np.linspace(
+      0.5, 2.0, int(np.prod(weight_tensor.shape)), dtype=np.float32
+  ).reshape(weight_tensor.shape)
+  weight_buffer = qtyping.BufferT()
+  weight_buffer.data = np.frombuffer(weight_data.tobytes(), dtype=np.uint8)
+  model.buffers.append(weight_buffer)
+  weight_tensor.buffer = len(model.buffers) - 1
+  main_sg.inputs = np.array([input_idx], dtype=np.int32)
+  if model.signatureDefs:
+    sig = model.signatureDefs[0]
+    sig.inputs = [inp for inp in sig.inputs if inp.tensorIndex != weight_idx]
+  return bytes(flatbuffer_utils.convert_object_to_bytearray(model))
+
+
 class CalibrationModesComparisonTest(parameterized.TestCase):
 
   def setUp(self):
@@ -1058,6 +1085,97 @@ class CalibrationModesComparisonTest(parameterized.TestCase):
     cached_output = calib_nosig.get_cached_output()
     self.assertLen(cached_output, 1)
     self.assertEqual(list(cached_output[0]), ["StatefulPartitionedCall:0"])
+
+  @parameterized.named_parameters(
+      dict(testcase_name="min_max", range_method=None),
+      dict(testcase_name="histogram_mse", range_method="histogram_mse"),
+  )
+  def test_delegated_composite_propagates_boundary_qsvs(
+      self, range_method: str | None
+  ):
+    if range_method is not None and not _HAS_HISTOGRAM_SUPPORT:
+      self.skipTest("Requires _pywrap_tfl_calibration.TensorHistogram")
+    model_path = str(
+        pathlib.Path(TEST_DATA_PREFIX_PATH)
+        / "tests/models/simple_composite.tflite"
+    )
+    rms_norm_model = _make_delegated_rms_norm_model(model_path)
+    # Confirm XNNPACK actually delegates `odml.rms_norm`, leaving subgraph 1
+    # unallocated so this test exercises the delegated-composite path.
+    raw_interpreter = tfl_interpreter_utils.create_tfl_interpreter(
+        rms_norm_model, use_xnnpack=True, preserve_all_tensors=True
+    )
+    input_shape = tuple(raw_interpreter.get_input_details()[0]["shape"])
+    input_data = np.linspace(
+        -2.0, 4.0, int(np.prod(input_shape)), dtype=np.float32
+    ).reshape(input_shape)
+    tfl_interpreter_utils.invoke_interpreter_signature(
+        raw_interpreter, {"arg0": input_data}
+    )
+    with self.assertRaisesRegex(ValueError, "Tensor data is null"):
+      tfl_interpreter_utils.get_tensor_name_to_content_map(
+          raw_interpreter, subgraph_index=1
+      )
+
+    # Quantize only the composite boundary (INPUT/OUTPUT/STABLEHLO_COMPOSITE)
+    # and leave internal decomposition ops unquantized, matching NPU recipes.
+    rm = recipe_manager.RecipeManager()
+    act_params = {"range_method": range_method} if range_method else None
+    rm.load_quantization_recipe(
+        recipe.static_wi8_ai8(activation_algorithm_params=act_params)
+    )
+    rm.add_quantization_config(
+        regex=".*tfl\\.add.*",
+        operation_name=qtyping.TFLOperationName.ADD,
+        algorithm_key=_AlgorithmName.NO_QUANTIZE,
+    )
+
+    calib_data = {
+        tfl_interpreter_utils.DEFAULT_SIGNATURE_KEY: [{"arg0": input_data}]
+    }
+    calib_preserve = calibrator.Calibrator(
+        rms_norm_model, mode=_CalibrationMode.CALIBRATION_PRESERVE_ALL_TENSORS
+    )
+    calib_profiler = calibrator.Calibrator(
+        rms_norm_model, mode=_CalibrationMode.CALIBRATION_PROFILER_BASED
+    )
+    calib_preserve.calibrate(calib_data, rm)
+    calib_profiler.calibrate(calib_data, rm)
+
+    qsvs_preserve = calib_preserve.get_model_qsvs()
+    qsvs_profiler = calib_profiler.get_model_qsvs()
+    self._compare_qsvs(qsvs_preserve, qsvs_profiler)
+
+    # Parent activation input, constant weight input, and output must all be
+    # propagated to the decomposition subgraph's boundary tensors.
+    for qsvs in (qsvs_preserve, qsvs_profiler):
+      self.assertSequenceAlmostEqual(
+          qsvs["decomp_arg0"]["min"].flatten(), [-2.0], delta=1e-5
+      )
+      self.assertSequenceAlmostEqual(
+          qsvs["decomp_arg0"]["max"].flatten(), [4.0], delta=1e-5
+      )
+      self.assertSequenceAlmostEqual(
+          qsvs["decomp_arg1"]["min"].flatten(), [0.5], delta=1e-5
+      )
+      self.assertSequenceAlmostEqual(
+          qsvs["decomp_arg1"]["max"].flatten(), [2.0], delta=1e-5
+      )
+      np.testing.assert_allclose(
+          qsvs["tfl.add"]["min"].flatten(),
+          qsvs["output"]["min"].flatten(),
+          rtol=1e-5,
+          atol=1e-5,
+      )
+      np.testing.assert_allclose(
+          qsvs["tfl.add"]["max"].flatten(),
+          qsvs["output"]["max"].flatten(),
+          rtol=1e-5,
+          atol=1e-5,
+      )
+      if range_method is not None:
+        for tensor_name in ("decomp_arg0", "decomp_arg1", "tfl.add"):
+          self.assertIn("histogram", qsvs[tensor_name])
 
 
 class CalibrationInterpreterInferenceModeTest(absltest.TestCase):
