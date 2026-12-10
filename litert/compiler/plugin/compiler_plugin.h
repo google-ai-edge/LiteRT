@@ -11,6 +11,11 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
+//
 
 #ifndef ODML_LITERT_LITERT_COMPILER_PLUGIN_COMPILER_PLUGIN_H_
 #define ODML_LITERT_LITERT_COMPILER_PLUGIN_COMPILER_PLUGIN_H_
@@ -171,7 +176,8 @@ class CompilerPlugin {
   // Register all transformations to the builder object owned by this plugin.
   Expected<void> RegisterAllTransformations();
 
-  Expected<void> GreedyPatternMatchAndRewrite(LiteRtModelT& model);
+  Expected<void> GreedyPatternMatchAndRewrite(LiteRtModelT& model,
+                                              bool* model_modified = nullptr);
 
   // Search for shared library files with prefix "libLiteRtCompilerPlugin" in
   // the directories passed through "lib_search_paths". Populates

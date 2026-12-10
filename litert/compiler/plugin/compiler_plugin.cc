@@ -11,6 +11,11 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
+//
 
 #include "litert/compiler/plugin/compiler_plugin.h"
 
@@ -183,6 +188,12 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI CompiledResult& CompiledResult::operator=(
 //
 
 namespace {
+
+void MarkModified(bool* model_modified) {
+  if (model_modified != nullptr) {
+    *model_modified = true;
+  }
+}
 
 ABSL_ATTRIBUTE_NO_SANITIZE_CFI LiteRtStatus InvokeQueryInterface(
     LiteRtCompilerPluginQueryInterfaceT query_interface,
@@ -524,7 +535,8 @@ CompilerPlugin::RegisterAllTransformations() {
 }
 
 ABSL_ATTRIBUTE_NO_SANITIZE_CFI Expected<void>
-CompilerPlugin::GreedyPatternMatchAndRewrite(LiteRtModelT& model) {
+CompilerPlugin::GreedyPatternMatchAndRewrite(LiteRtModelT& model,
+                                             bool* model_modified) {
   LITERT_LOG(LITERT_DEBUG, "GreedyPatternMatchAndRewrite, total patterns: %d",
              transformations_.size());
   for (auto& subgraph : model.Subgraphs()) {
@@ -565,6 +577,7 @@ CompilerPlugin::GreedyPatternMatchAndRewrite(LiteRtModelT& model) {
                        transformation.name);
 
             builder.ApplyChanges(subgraph);
+            MarkModified(model_modified);
             subgraph_modified = true;
             // Break from the inner transformation loop since the graph changed.
             break;
@@ -765,12 +778,6 @@ bool IsControlFlowOp(LiteRtOpCode code) {
       return true;
     default:
       return false;
-  }
-}
-
-void MarkModified(bool* model_modified) {
-  if (model_modified != nullptr) {
-    *model_modified = true;
   }
 }
 
@@ -1889,15 +1896,8 @@ Expected<void> TransformModel(CompilerPlugin& compiler_plugin,
   }
   LITERT_LOG(LITERT_INFO, "Registered %d transformations.",
              compiler_plugin.GetNumTransformations());
-  if (compiler_plugin.GetNumTransformations() > 0) {
-    MarkModified(model_modified);
-  }
-
-  status = compiler_plugin.GreedyPatternMatchAndRewrite(model);
-
-  if (!status) {
-    return status;
-  }
+  LITERT_RETURN_IF_ERROR(
+      compiler_plugin.GreedyPatternMatchAndRewrite(model, model_modified));
   LITERT_LOG(LITERT_INFO, "Applied transformations.");
   return {};
 }
