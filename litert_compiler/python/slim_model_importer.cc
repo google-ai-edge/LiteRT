@@ -1,0 +1,482 @@
+/* Copyright 2026 The TensorFlow Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include "litert_compiler/python/slim_model_importer.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <fstream>
+#include <ios>
+#include <iosfwd>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#if defined(__linux__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+#include "absl/log/log.h"  // from @com_google_absl
+#include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/str_join.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
+#include "llvm/Support/Error.h"
+#include "llvm/Support/JSON.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Path.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/AsmState.h"
+#include "mlir/IR/AttrTypeSubElements.h"
+#include "mlir/IR/Attributes.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/BuiltinTypeInterfaces.h"
+#include "mlir/IR/Location.h"
+#include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/OwningOpRef.h"
+#include "mlir/IR/SymbolTable.h"
+#include "mlir/IR/Types.h"
+#include "mlir/IR/Value.h"
+#include "mlir/Parser/Parser.h"
+#include "mlir/Pass/PassManager.h"
+#include "mlir/Support/LLVM.h"
+#include "litert_compiler/stablehlo/transforms/stablehlo_passes.h"
+#include "stablehlo/dialect/StablehloOps.h"
+#include "stablehlo/transforms/Passes.h"
+
+namespace mlir::litert_compiler {
+namespace {
+
+using ::mlir::ModuleOp;
+using ::mlir::OwningOpRef;
+using ::mlir::func::FuncOp;
+
+absl::Status ReadFileSlice(std::ifstream& file, int fadvise_fd, char* dst,
+                           size_t count, uint64_t offset) {
+  file.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+  if (!file) {
+    return absl::InternalError(
+        absl::StrCat("Failed to seek in weights file to offset ", offset));
+  }
+  size_t total_read = 0;
+  while (total_read < count) {
+    // Read in chunks of at most 1GB to avoid signed streamsize overflow limits.
+    size_t chunk_size =
+        std::min<size_t>(count - total_read, 1024 * 1024 * 1024);
+    file.read(dst + total_read, static_cast<std::streamsize>(chunk_size));
+    if (!file) {
+      return absl::InternalError(absl::StrCat(
+          "Failed to read ", chunk_size, " bytes from weights file at offset ",
+          offset + total_read));
+    }
+    total_read += chunk_size;
+  }
+#if defined(__linux__)
+  if (fadvise_fd >= 0 && count >= (1ULL << 20)) {
+    posix_fadvise(fadvise_fd, static_cast<off_t>(offset),
+                  static_cast<off_t>(count), POSIX_FADV_DONTNEED);
+  }
+#else
+  (void)fadvise_fd;
+#endif
+  return absl::OkStatus();
+}
+
+// Weights with up to this many elements are inlined as dense attributes, larger
+// ones are stored as dense resources.
+//
+// Do not raise this threshold to make optimizations apply: passes and patterns
+// must handle resource-backed constants (`DenseResourceElementsAttr`) as well
+// as dense ones.
+constexpr size_t kMaxDenseWeightElements = 64;
+
+absl::Status InjectMappedArg(FuncOp func, int arg_idx, size_t offset,
+                             std::ifstream& weights_file, int fadvise_fd,
+                             uint64_t file_size,
+                             llvm::DenseMap<uint64_t, mlir::Attribute>& cache) {
+  if (arg_idx < 0 || arg_idx >= (int)func.getNumArguments()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Argument index out of bounds: arg_idx=", arg_idx,
+                     ", func.getNumArguments()=", func.getNumArguments(),
+                     ", func=", func.getSymName().str()));
+  }
+  mlir::BlockArgument arg = func.getArgument(arg_idx);
+  auto shaped_type = mlir::dyn_cast<mlir::ShapedType>(arg.getType());
+  if (!shaped_type || !shaped_type.hasStaticShape()) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Argument ", arg_idx, " in function '", func.getSymName().str(),
+        "' must have a statically shaped type for weight injection."));
+  }
+
+  mlir::Attribute attr;
+  auto it = cache.find(offset);
+  if (it != cache.end()) {
+    attr = it->second;
+  } else {
+    size_t num_elements = shaped_type.getNumElements();
+    size_t bit_width = shaped_type.getElementTypeBitWidth();
+    size_t packed_bytes = (num_elements * bit_width + 7) / 8;
+    if (offset + packed_bytes > file_size) {
+      return absl::InvalidArgumentError("Weight offset out of bounds.");
+    }
+
+    if (num_elements > kMaxDenseWeightElements) {
+      auto blob = mlir::HeapAsmResourceBlob::allocate(
+          packed_bytes, /*align=*/64, /*dataIsMutable=*/true);
+      absl::Status status = ReadFileSlice(
+          weights_file, fadvise_fd, const_cast<char*>(blob.getData().data()),
+          packed_bytes, offset);
+      if (!status.ok()) return status;
+      std::string blob_name = absl::StrCat("dense_resource_off_", offset);
+      attr = mlir::DenseResourceElementsAttr::get(shaped_type, blob_name,
+                                                  std::move(blob));
+    } else {
+      std::vector<char> small_buf(packed_bytes);
+      absl::Status status = ReadFileSlice(
+          weights_file, fadvise_fd, small_buf.data(), packed_bytes, offset);
+      if (!status.ok()) return status;
+      attr = mlir::DenseElementsAttr::getFromRawBuffer(
+          shaped_type, llvm::ArrayRef<char>(small_buf.data(), packed_bytes));
+    }
+    cache[offset] = attr;
+  }
+
+  mlir::OpBuilder builder(func.getContext());
+  builder.setInsertionPointToStart(&func.getBody().front());
+  auto constant =
+      builder.create<mlir::stablehlo::ConstantOp>(func.getLoc(), attr);
+  arg.replaceAllUsesWith(constant);
+  return absl::OkStatus();
+}
+
+absl::Status InjectWeights(ModuleOp module, std::ifstream& weights_file,
+                           int fadvise_fd, uint64_t file_size,
+                           const llvm::json::Object& metadata) {
+  llvm::DenseMap<uint64_t, mlir::Attribute> cache;
+
+  const auto* signatures = metadata.getObject("signatures");
+  if (!signatures) {
+    return absl::InvalidArgumentError("Metadata JSON missing 'signatures'.");
+  }
+
+  for (const auto& sig : *signatures) {
+    std::string sig_name = sig.first.str();
+    const auto* args = sig.second.getAsArray();
+    if (!args) continue;
+
+    auto func = module.lookupSymbol<FuncOp>(sig_name);
+    if (!func) {
+      LOG(WARNING) << "Function " << sig_name << " not found in module.";
+      continue;
+    }
+
+    std::vector<int> args_to_erase;
+    for (const auto& arg_val : *args) {
+      const auto* arg_obj = arg_val.getAsObject();
+      if (!arg_obj) continue;
+
+      std::optional<int> arg_index = arg_obj->getInteger("arg_index");
+      std::optional<int64_t> offset = arg_obj->getInteger("offset");
+
+      if (arg_index && offset) {
+        absl::Status status =
+            InjectMappedArg(func, *arg_index, static_cast<size_t>(*offset),
+                            weights_file, fadvise_fd, file_size, cache);
+        if (!status.ok()) return status;
+        args_to_erase.push_back(*arg_index);
+      }
+    }
+
+    std::sort(args_to_erase.begin(), args_to_erase.end());
+    args_to_erase.erase(std::unique(args_to_erase.begin(), args_to_erase.end()),
+                        args_to_erase.end());
+    for (auto it = args_to_erase.rbegin(); it != args_to_erase.rend(); ++it) {
+      (void)func.eraseArgument(*it);
+    }
+  }
+  return absl::OkStatus();
+}
+
+// Drops the scope of the function JAX exported (e.g. `jit(forward_slim)` of a
+// module named `jit_forward_slim`) from the locations of `module`. It is the
+// converter's own wrapper, so that tensor names start with the scopes of the
+// converted code instead.
+void StripExportedFunctionScope(ModuleOp module) {
+  const std::optional<llvm::StringRef> module_name = module.getName();
+  if (!module_name.has_value() || !module_name->starts_with("jit_")) return;
+  const std::string scope =
+      absl::StrCat("jit(", module_name->drop_front(4).str(), ")");
+  const std::string prefix = absl::StrCat(scope, "/");
+  mlir::AttrTypeReplacer replacer;
+  replacer.addReplacement(
+      [&](mlir::NameLoc loc) -> std::optional<mlir::Attribute> {
+        llvm::StringRef name = loc.getName().strref();
+        if (name.starts_with(prefix)) {
+          name = name.drop_front(prefix.size());
+        } else if (name.split('@').first == scope) {
+          // Keep JAX's `@...` suffix, if any.
+          name = name.drop_front(scope.size());
+        } else {
+          return std::nullopt;
+        }
+        return mlir::NameLoc::get(
+            mlir::StringAttr::get(loc.getContext(), name), loc.getChildLoc());
+      });
+  replacer.recursivelyReplaceElementsIn(module, /*replaceAttrs=*/false,
+                                        /*replaceLocs=*/true,
+                                        /*replaceTypes=*/false);
+}
+
+}  // namespace
+
+absl::StatusOr<OwningOpRef<ModuleOp>> LoadSlimModel(absl::string_view model_dir,
+                                                    mlir::MLIRContext* context,
+                                                    bool tf_tensor_names) {
+  llvm::SmallString<128> metadata_path_buf(
+      llvm::StringRef(model_dir.data(), model_dir.size()));
+  llvm::sys::path::append(metadata_path_buf, "weights_metadata.json");
+  std::string metadata_path = std::string(metadata_path_buf.str());
+  auto buffer_or_err = llvm::MemoryBuffer::getFile(metadata_path);
+  if (!buffer_or_err) {
+    return absl::NotFoundError(
+        absl::StrCat("Failed to read metadata file: ", metadata_path));
+  }
+  std::string json_data = buffer_or_err.get()->getBuffer().str();
+  auto json_val = llvm::json::parse(json_data);
+  if (!json_val) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Failed to parse metadata JSON: ",
+                     llvm::toString(json_val.takeError())));
+  }
+  const auto* metadata_obj = json_val->getAsObject();
+  if (!metadata_obj) {
+    return absl::InvalidArgumentError("Metadata root must be a JSON object.");
+  }
+
+  OwningOpRef<ModuleOp> combined_module =
+      ModuleOp::create(mlir::UnknownLoc::get(context));
+  mlir::OpBuilder combined_builder(combined_module->getBodyRegion());
+  combined_module.get()->setAttr("tf_saved_model.semantics",
+                                 mlir::UnitAttr::get(context));
+
+  const auto* signatures = metadata_obj->getObject("signatures");
+  if (!signatures) {
+    return absl::InvalidArgumentError("Metadata JSON missing 'signatures'.");
+  }
+
+  for (const auto& sig : *signatures) {
+    std::string sig_name = sig.first.str();
+    llvm::SmallString<128> mlirbc_path_buf(
+        llvm::StringRef(model_dir.data(), model_dir.size()));
+    llvm::sys::path::append(mlirbc_path_buf, absl::StrCat(sig_name, ".mlirbc"));
+    std::string mlirbc_path = std::string(mlirbc_path_buf.str());
+
+    mlir::ParserConfig config(context);
+    auto module = mlir::parseSourceFile<ModuleOp>(mlirbc_path, config);
+    if (!module) {
+      return absl::InternalError(absl::StrCat("Failed to parse ", mlirbc_path));
+    }
+
+    mlir::PassManager pm(context);
+    pm.addPass(mlir::litert_compiler::CreateDropShapeAssertionsPass());
+    pm.addPass(mlir::litert_compiler::CreateLegalizeVhloQuantCustomCallsPass());
+    // Upgrade VHLO to the current version, then legalize to StableHLO.
+    mlir::stablehlo::createStablehloDeserializePipeline(pm);
+    if (mlir::failed(pm.run(*module))) {
+      return absl::InternalError("Failed to legalize VHLO to StableHLO.");
+    }
+    StripExportedFunctionScope(*module);
+
+    FuncOp main_func = module->lookupSymbol<FuncOp>("main");
+    if (!main_func) {
+      module->walk([&](FuncOp func) {
+        if (func.getSymName() == "main") {
+          main_func = func;
+          return mlir::WalkResult::interrupt();
+        }
+        return mlir::WalkResult::advance();
+      });
+    }
+
+    if (!main_func) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Could not find 'main' function for signature '",
+                       sig_name, "' in ", mlirbc_path));
+    }
+
+    mlir::SymbolTable sym_table(*module);
+    llvm::SmallVector<FuncOp, 4> funcs_to_move;
+    for (auto func : module->getOps<FuncOp>()) {
+      funcs_to_move.push_back(func);
+    }
+    for (auto func : funcs_to_move) {
+      if (func == main_func) {
+        if (func.getSymName() != sig_name) {
+          if (mlir::failed(sym_table.rename(func, sig_name))) {
+            return absl::InternalError("Failed to rename main function.");
+          }
+        }
+        func->setAttr("sym_visibility",
+                      combined_builder.getStringAttr("public"));
+      } else {
+        std::string new_name =
+            absl::StrCat(sig_name, "_", func.getSymName().str());
+        if (func.getSymName() != new_name) {
+          if (mlir::failed(sym_table.rename(func, new_name))) {
+            return absl::InternalError("Failed to rename helper function.");
+          }
+        }
+        func->setAttr("sym_visibility",
+                      combined_builder.getStringAttr("private"));
+      }
+    }
+    for (auto func : funcs_to_move) {
+      func->remove();
+      combined_module->getBody()->push_back(func);
+    }
+  }
+
+  llvm::SmallString<128> weights_path_buf(
+      llvm::StringRef(model_dir.data(), model_dir.size()));
+  llvm::sys::path::append(weights_path_buf, "params.bin");
+  std::string weights_path = std::string(weights_path_buf.str());
+  std::ifstream weights_file(weights_path, std::ios::binary);
+  if (weights_file) {
+    weights_file.rdbuf()->pubsetbuf(nullptr, 0);
+    weights_file.seekg(0, std::ios::end);
+    std::streampos end_pos = weights_file.tellg();
+    if (end_pos < 0) {
+      return absl::InternalError(absl::StrCat(
+          "Failed to determine size of weights file '", weights_path, "'"));
+    }
+    uint64_t file_size = static_cast<uint64_t>(end_pos);
+    int fadvise_fd = -1;
+#if defined(__linux__)
+    fadvise_fd = open(weights_path.c_str(), O_RDONLY | O_CLOEXEC);
+#endif
+    absl::Status status = InjectWeights(*combined_module, weights_file,
+                                        fadvise_fd, file_size, *metadata_obj);
+#if defined(__linux__)
+    if (fadvise_fd >= 0) {
+      posix_fadvise(fadvise_fd, 0, 0, POSIX_FADV_DONTNEED);
+      close(fadvise_fd);
+    }
+#endif
+    if (!status.ok()) return status;
+  }
+
+  const auto* sig_inputs = metadata_obj->getObject("signature_inputs");
+  const auto* sig_outputs = metadata_obj->getObject("signature_outputs");
+
+  int signature_index = 0;
+  for (auto func : combined_module.get().getOps<FuncOp>()) {
+    std::string sig_name = func.getName().str();
+    if (!signatures || !signatures->get(sig_name)) continue;
+    func->setAttr("tf_saved_model.exported_names",
+                  combined_builder.getArrayAttr(
+                      {combined_builder.getStringAttr(sig_name)}));
+
+    std::vector<std::string> arg_names;
+    arg_names.reserve(func.getNumArguments());
+    const llvm::json::Array* custom_arg_names = nullptr;
+    if (sig_inputs) custom_arg_names = sig_inputs->getArray(sig_name);
+
+    for (int i = 0; i < func.getNumArguments(); ++i) {
+      std::string arg_name;
+      if (custom_arg_names && i < custom_arg_names->size()) {
+        if (auto str_val = (*custom_arg_names)[i].getAsString()) {
+          arg_name = str_val->str();
+        }
+      }
+      if (arg_name.empty()) {
+        arg_name = absl::StrCat("args_", i);
+      }
+      arg_names.push_back(arg_name);
+      func.setArgAttr(i, "tf_saved_model.index_path",
+                      combined_builder.getArrayAttr(
+                          {combined_builder.getStringAttr(arg_name)}));
+    }
+
+    std::vector<std::string> res_names;
+    res_names.reserve(func.getNumResults());
+    const llvm::json::Array* custom_res_names = nullptr;
+    if (sig_outputs) custom_res_names = sig_outputs->getArray(sig_name);
+
+    for (int i = 0; i < func.getNumResults(); ++i) {
+      std::string res_name;
+      if (custom_res_names && i < custom_res_names->size()) {
+        if (auto str_val = (*custom_res_names)[i].getAsString()) {
+          res_name = str_val->str();
+        }
+      }
+      if (res_name.empty()) {
+        res_name = absl::StrCat("output_", i);
+      }
+      res_names.push_back(res_name);
+      func.setResultAttr(i, "tf_saved_model.index_path",
+                         combined_builder.getArrayAttr(
+                             {combined_builder.getStringAttr(res_name)}));
+    }
+
+    // With `tf_tensor_names`, tensors are named like the TF SavedModel
+    // converter names them: inputs `<signature>_<input>:0` and outputs
+    // `StatefulPartitionedCall:<index>` (`StatefulPartitionedCall_<n>:<index>`
+    // for the n-th further signature, as tensor names are unique across the
+    // model).
+    const std::string output_prefix =
+        signature_index == 0
+            ? std::string("StatefulPartitionedCall")
+            : absl::StrCat("StatefulPartitionedCall_", signature_index);
+    ++signature_index;
+    std::vector<std::string> entry_input_names;
+    entry_input_names.reserve(arg_names.size());
+    for (const auto& arg_name : arg_names) {
+      entry_input_names.push_back(
+          absl::StrCat(sig_name, "_", arg_name, tf_tensor_names ? ":0" : ""));
+    }
+    std::vector<std::string> entry_output_names;
+    entry_output_names.reserve(res_names.size());
+    for (size_t i = 0; i < res_names.size(); ++i) {
+      entry_output_names.push_back(
+          tf_tensor_names
+              ? absl::StrCat(output_prefix, ":", i)
+              : absl::StrCat(sig_name, "_", res_names[i], "_output"));
+    }
+    std::string inputs_str = absl::StrJoin(entry_input_names, ",");
+    std::string outputs_str = absl::StrJoin(entry_output_names, ",");
+    llvm::SmallVector<mlir::NamedAttribute, 2> entry_function_attrs;
+    entry_function_attrs.push_back(combined_builder.getNamedAttr(
+        "inputs", combined_builder.getStringAttr(inputs_str)));
+    entry_function_attrs.push_back(combined_builder.getNamedAttr(
+        "outputs", combined_builder.getStringAttr(outputs_str)));
+    func->setAttr("tf.entry_function",
+                  combined_builder.getDictionaryAttr(entry_function_attrs));
+  }
+
+  return combined_module;
+}
+
+}  // namespace mlir::litert_compiler
