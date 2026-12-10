@@ -720,3 +720,129 @@ LiteRtStatus LiteRtCopyKvCacheMetal(void* src_buffer_ptr, void* dst_buffer_ptr,
   }
   return kLiteRtStatusOk;
 }
+
+LiteRtStatus LiteRtCopyMetalMemory(HwMemoryInfoPtr dst_memory_info,
+                                   HwMemoryInfoPtr src_memory_info) {
+  if (dst_memory_info == nullptr || src_memory_info == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+
+  MetalMemoryInfo* dst_info = static_cast<MetalMemoryInfo*>(dst_memory_info);
+  MetalMemoryInfo* src_info = static_cast<MetalMemoryInfo*>(src_memory_info);
+
+  if (dst_info->lock_state != LockState::kUnlocked ||
+      src_info->lock_state != LockState::kUnlocked) {
+    return kLiteRtStatusErrorRuntimeFailure;
+  }
+
+  if (dst_info->buffer_type != src_info->buffer_type ||
+      (dst_info->metal_device != nil && src_info->metal_device != nil &&
+       dst_info->metal_device != src_info->metal_device)) {
+    return kLiteRtStatusErrorUnsupported;
+  }
+
+  if (dst_info == src_info) {
+    return kLiteRtStatusOk;
+  }
+
+  if (dst_info->host_memory != nullptr) {
+    litert_aligned_free(dst_info->host_memory);
+    dst_info->host_memory = nullptr;
+  }
+
+  @autoreleasepool {
+    id<MTLCommandQueue> command_queue = dst_info->command_queue != nil
+                                            ? dst_info->command_queue
+                                            : src_info->command_queue;
+    if (command_queue == nil) {
+      ABSL_LOG(ERROR) << "Metal command queue is missing for copying memory";
+      return kLiteRtStatusErrorRuntimeFailure;
+    }
+
+    if (id<MTLBuffer> dst_buffer = dst_info->metal_tensor.GetBufferHandle();
+        dst_buffer != nil) {
+      id<MTLBuffer> src_buffer = src_info->metal_tensor.GetBufferHandle();
+      if (src_buffer == nil) {
+        return kLiteRtStatusErrorInvalidArgument;
+      }
+
+      size_t copy_bytes = 0;
+      if (dst_info->buffer_type == kLiteRtTensorBufferTypeMetalBufferPacked) {
+        if (dst_info->packed_bytes != src_info->packed_bytes) {
+          return kLiteRtStatusErrorInvalidArgument;
+        }
+        copy_bytes = dst_info->packed_bytes;
+      } else {
+        if (dst_info->metal_tensor.GetMemorySizeInBytes() !=
+            src_info->metal_tensor.GetMemorySizeInBytes()) {
+          return kLiteRtStatusErrorInvalidArgument;
+        }
+        copy_bytes = dst_info->metal_tensor.GetMemorySizeInBytes();
+      }
+
+      if (copy_bytes == 0 || src_buffer == dst_buffer) {
+        return kLiteRtStatusOk;
+      }
+
+      id<MTLCommandBuffer> command_buffer = [command_queue commandBuffer];
+      id<MTLBlitCommandEncoder> blit_encoder =
+          [command_buffer blitCommandEncoder];
+      [blit_encoder copyFromBuffer:src_buffer
+                      sourceOffset:0
+                          toBuffer:dst_buffer
+                 destinationOffset:0
+                              size:copy_bytes];
+#if TARGET_OS_OSX
+      if (dst_buffer.storageMode == MTLStorageModeManaged) {
+        [blit_encoder synchronizeResource:dst_buffer];
+      }
+#endif
+      [blit_encoder endEncoding];
+      [command_buffer commit];
+      [command_buffer waitUntilCompleted];
+      return kLiteRtStatusOk;
+    }
+
+    if (id<MTLTexture> dst_texture = dst_info->metal_tensor.GetTextureHandle();
+        dst_texture != nil) {
+      id<MTLTexture> src_texture = src_info->metal_tensor.GetTextureHandle();
+      if (src_texture == nil || dst_texture.width != src_texture.width ||
+          dst_texture.height != src_texture.height ||
+          dst_texture.depth != src_texture.depth ||
+          dst_texture.arrayLength != src_texture.arrayLength ||
+          dst_texture.pixelFormat != src_texture.pixelFormat) {
+        return kLiteRtStatusErrorInvalidArgument;
+      }
+
+      if (src_texture == dst_texture || dst_texture.width == 0 ||
+          dst_texture.height == 0 || dst_texture.depth == 0 ||
+          dst_texture.arrayLength == 0) {
+        return kLiteRtStatusOk;
+      }
+
+      id<MTLCommandBuffer> command_buffer = [command_queue commandBuffer];
+      id<MTLBlitCommandEncoder> blit_encoder =
+          [command_buffer blitCommandEncoder];
+      const MTLSize copy_size =
+          MTLSizeMake(dst_texture.width, dst_texture.height, dst_texture.depth);
+      const MTLOrigin zero_origin = MTLOriginMake(0, 0, 0);
+      for (NSUInteger slice = 0; slice < dst_texture.arrayLength; ++slice) {
+        [blit_encoder copyFromTexture:src_texture
+                          sourceSlice:slice
+                          sourceLevel:0
+                         sourceOrigin:zero_origin
+                           sourceSize:copy_size
+                            toTexture:dst_texture
+                     destinationSlice:slice
+                     destinationLevel:0
+                    destinationOrigin:zero_origin];
+      }
+      [blit_encoder endEncoding];
+      [command_buffer commit];
+      [command_buffer waitUntilCompleted];
+      return kLiteRtStatusOk;
+    }
+
+    return kLiteRtStatusErrorUnsupported;
+  }
+}
