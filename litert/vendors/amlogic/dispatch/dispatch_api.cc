@@ -19,6 +19,7 @@
 #include <utility>
 
 #include "litert/c/internal/litert_logging.h"
+#include "litert/c/internal/litert_runtime_context.h"
 #include "litert/c/internal/litert_scheduling_info.h"
 #include "litert/c/litert_any.h"
 #include "litert/c/litert_common.h"
@@ -27,12 +28,11 @@
 #include "litert/c/litert_model.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
-#include "litert/vendors/c/litert_dispatch.h"
-#include "litert/vendors/c/litert_dispatch_api.h"
-
 #include "litert/vendors/amlogic/core/nnsdk_func.h"
 #include "litert/vendors/amlogic/dispatch/litert_dispatch_device_context.h"
 #include "litert/vendors/amlogic/dispatch/litert_dispatch_invocation_context.h"
+#include "litert/vendors/c/litert_dispatch.h"
+#include "litert/vendors/c/litert_dispatch_api.h"
 
 namespace {
 
@@ -44,17 +44,21 @@ char BuildId[256];
 
 LiteRtStatus Initialize(const LiteRtRuntimeContext* runtime_context,
                         LiteRtEnvironment environment, LiteRtOptions options) {
-  (void)runtime_context;
   (void)options;
   LITERT_LOG(LITERT_DEBUG, "[AML] LiteRtDispatchInitialize enter");
+  if (runtime_context == nullptr ||
+      runtime_context->get_environment_options == nullptr ||
+      runtime_context->get_environment_options_value == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
   LiteRtEnvironmentOptions environment_options = nullptr;
   if (environment != nullptr) {
-    LiteRtGetEnvironmentOptions(environment, &environment_options);
+    runtime_context->get_environment_options(environment, &environment_options);
   }
 
   if (environment_options != nullptr) {
     LiteRtAny dispatch_lib_dir_any;
-    auto status = LiteRtGetEnvironmentOptionsValue(
+    auto status = runtime_context->get_environment_options_value(
         environment_options, kLiteRtEnvOptionTagDispatchLibraryDir,
         &dispatch_lib_dir_any);
     if (status == kLiteRtStatusOk &&
@@ -74,28 +78,31 @@ LiteRtStatus Initialize(const LiteRtRuntimeContext* runtime_context,
   return kLiteRtStatusOk;
 }
 
-LiteRtStatus GetVendorId(const char **vendor_id) {
+LiteRtStatus GetVendorId(const char** vendor_id) {
   *vendor_id = "Amlogic";
   return kLiteRtStatusOk;
 }
 
-LiteRtStatus GetBuildId(const char **build_id) {
+LiteRtStatus GetBuildId(const char** build_id) {
   *build_id = BuildId;
   return kLiteRtStatusOk;
 }
 
-LiteRtStatus GetCapabilities(int *capabilities) {
+LiteRtStatus GetCapabilities(int* capabilities) {
   *capabilities = kLiteRtDispatchCapabilitiesBasic;
   return kLiteRtStatusOk;
 }
 
 LiteRtStatus DeviceContextCreate(const LiteRtRuntimeContext* runtime_context,
-                                  LiteRtOptions options,
-                                  LiteRtDispatchDeviceContext *device_context) {
-  (void)runtime_context;
+                                 LiteRtOptions options,
+                                 LiteRtDispatchDeviceContext* device_context) {
   (void)options;
   LITERT_LOG(LITERT_DEBUG, "[AML] DeviceContextCreate Enter");
-  if (auto context = LiteRtDispatchDeviceContextT::Create(); context) {
+  if (runtime_context == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (auto context = LiteRtDispatchDeviceContextT::Create(runtime_context);
+      context) {
     *device_context = context->release();
     return kLiteRtStatusOk;
   } else {
@@ -112,8 +119,8 @@ LiteRtStatus DeviceContextDestroy(LiteRtDispatchDeviceContext device_context) {
 
 LiteRtStatus GetInputRequirements(
     LiteRtDispatchInvocationContext invocation_context, int input_index,
-    const LiteRtRankedTensorType *tensor_type,
-    LiteRtTensorBufferRequirements *tensor_buffer_requirements) {
+    const LiteRtRankedTensorType* tensor_type,
+    LiteRtTensorBufferRequirements* tensor_buffer_requirements) {
   LITERT_LOG(LITERT_DEBUG, "[AML] GetInputRequirements Enter");
   if (auto requirements =
           invocation_context->GetInputRequirements(input_index, *tensor_type);
@@ -129,8 +136,8 @@ LiteRtStatus GetInputRequirements(
 
 LiteRtStatus GetOutputRequirements(
     LiteRtDispatchInvocationContext invocation_context, int output_index,
-    const LiteRtRankedTensorType *tensor_type,
-    LiteRtTensorBufferRequirements *tensor_buffer_requirements) {
+    const LiteRtRankedTensorType* tensor_type,
+    LiteRtTensorBufferRequirements* tensor_buffer_requirements) {
   LITERT_LOG(LITERT_DEBUG, "[AML] GetOutputRequirements Enter");
   if (auto requirements =
           invocation_context->GetOutputRequirements(output_index, *tensor_type);
@@ -146,7 +153,7 @@ LiteRtStatus GetOutputRequirements(
 
 LiteRtStatus RegisterTensorBuffer(
     LiteRtDispatchDeviceContext device_context, LiteRtTensorBuffer buffer,
-    LiteRtTensorBufferHandle *tensor_buffer_handle) {
+    LiteRtTensorBufferHandle* tensor_buffer_handle) {
   LITERT_LOG(LITERT_DEBUG, "[AML] RegisterTensorBuffer Enter");
   if (auto status = device_context->RegisterTensorBuffer(buffer); !status) {
     LITERT_LOG(LITERT_ERROR, "Failed to register buffer: %s",
@@ -173,16 +180,19 @@ LiteRtStatus InvocationContextCreate(
     const LiteRtRuntimeContext* runtime_context,
     LiteRtDispatchDeviceContext device_context,
     LiteRtDispatchExecutableType exec_type,
-    const LiteRtMemBuffer *exec_bytecode_buffer, const char *function_name,
+    const LiteRtMemBuffer* exec_bytecode_buffer, const char* function_name,
     int num_inputs, int num_outputs,
-    LiteRtDispatchInvocationContext *invocation_context) {
-  (void)runtime_context;
+    LiteRtDispatchInvocationContext* invocation_context) {
   (void)exec_type;
+  if (runtime_context == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
   LITERT_LOG(LITERT_DEBUG,
              "[AML] InvocationContextCreate num_inputs=%d num_outputs=%d",
              num_inputs, num_outputs);
   auto context = LiteRtDispatchInvocationContextT::Create(
-      *device_context, exec_bytecode_buffer, function_name, num_inputs, num_outputs);
+      *device_context, exec_bytecode_buffer, function_name, num_inputs,
+      num_outputs);
   if (!context) {
     LITERT_LOG(LITERT_ERROR,
                "Failed to create context from context binary: %s for function "
@@ -203,7 +213,7 @@ LiteRtStatus InvocationContextDestroy(
 
 LiteRtStatus InvocationContextSetSchedulingInfo(
     LiteRtDispatchInvocationContext invocation_context,
-    const LiteRtSchedulingInfo *scheduling_info) {
+    const LiteRtSchedulingInfo* scheduling_info) {
   if (invocation_context == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
   }
@@ -276,16 +286,16 @@ LiteRtStatus StartMetricsCollection(
 
 LiteRtStatus StopMetricsCollection(
     LiteRtDispatchInvocationContext invocation_context,
-    LiteRtDispatchMetrics *metrics) {
+    LiteRtDispatchMetrics* metrics) {
   return kLiteRtStatusErrorUnsupported;
 }
 
-LiteRtStatus GetNumMetrics(LiteRtDispatchMetrics metrics, int *num_metrics) {
+LiteRtStatus GetNumMetrics(LiteRtDispatchMetrics metrics, int* num_metrics) {
   return kLiteRtStatusErrorUnsupported;
 }
 
 LiteRtStatus GetMetric(LiteRtDispatchMetrics metrics, int metric_index,
-                       LiteRtMetric *metric) {
+                       LiteRtMetric* metric) {
   return kLiteRtStatusErrorUnsupported;
 }
 
@@ -296,10 +306,25 @@ LiteRtStatus DestroyMetrics(LiteRtDispatchMetrics metrics) {
 LiteRtStatus CheckRuntimeCompatibility(LiteRtApiVersion api_version,
                                        LiteRtEnvironmentOptions env,
                                        LiteRtOptions options) {
+  // Local implementation: the dispatch DSO must not reference runtime C API
+  // symbols; all runtime services arrive through LiteRtRuntimeContext.
   static constexpr LiteRtApiVersion kApiVersion{LITERT_API_VERSION_MAJOR,
-                                                 LITERT_API_VERSION_MINOR,
-                                                 LITERT_API_VERSION_PATCH};
-  if (LiteRtCompareApiVersion(api_version, kApiVersion) > 0) {
+                                                LITERT_API_VERSION_MINOR,
+                                                LITERT_API_VERSION_PATCH};
+  const auto compare = [](const LiteRtApiVersion& v1,
+                          const LiteRtApiVersion& v2) {
+    if (v1.major != v2.major) {
+      return v1.major < v2.major ? -1 : 1;
+    }
+    if (v1.minor != v2.minor) {
+      return v1.minor < v2.minor ? -1 : 1;
+    }
+    if (v1.patch != v2.patch) {
+      return v1.patch < v2.patch ? -1 : 1;
+    }
+    return 0;
+  };
+  if (compare(api_version, kApiVersion) > 0) {
     return kLiteRtStatusErrorUnsupportedRuntimeVersion;
   }
   return kLiteRtStatusOk;
@@ -307,11 +332,11 @@ LiteRtStatus CheckRuntimeCompatibility(LiteRtApiVersion api_version,
 
 // /////////////////////////////////////////////////////////////////////////////
 
-LiteRtDispatchInterface_V1 TheInterface = {
-    /*.abi_header=*/ {
+const LiteRtDispatchInterface_V1 TheInterface = {
+    /*.abi_header=*/{
         /*.struct_size=*/sizeof(LiteRtDispatchInterface_V1),
-        /*.major_version=*/1,
-        /*.minor_version=*/0,
+        /*.major_version=*/LITERT_DISPATCH_ABI_VERSION_MAJOR,
+        /*.minor_version=*/LITERT_DISPATCH_ABI_VERSION_MINOR,
         /*.reserved=*/0,
     },
     /*.initialize=*/Initialize,
@@ -345,11 +370,11 @@ LiteRtDispatchInterface_V1 TheInterface = {
     /*.detach_edge_buffer=*/nullptr,
 };
 
-} // namespace
+}  // namespace
 
 extern "C" LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchQueryInterface(
     LiteRtDispatchInterfaceId interface_id,
-    LiteRtApiVersion litert_runtime_version, LiteRtInterface *out_interface) {
+    LiteRtApiVersion litert_runtime_version, LiteRtInterface* out_interface) {
   if (out_interface == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
   }

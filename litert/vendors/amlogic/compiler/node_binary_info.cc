@@ -12,21 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "node_binary_info.h"
+#include "litert/vendors/amlogic/compiler/node_binary_info.h"
 
 #include <cstdio>
+#include <string>
+#include <vector>
 
-#include "litert/core/model/model.h"
+#include "litert/c/internal/litert_logging.h"
 #include "litert/vendors/amlogic/core/aml_compiler_core_loader.h"
 
 namespace {
 
-LiteRtStatus InitOpts(litert::OpOptions& opts, LiteRtOp op) {
-  return opts.InitFromOp(op);
+LiteRtStatus InitOpts(litert::compiler::OpOptions& opts,
+                      const LiteRtCompilerContext* ctx, LiteRtOp op) {
+  return opts.InitFromOp(ctx, op);
 }
 
-LiteRtStatus SetI(AmlNode node, const char* key, int value) {
-  const aml_compiler_core::FuncTable* api = aml_compiler_core::Funcs(true);
+LiteRtStatus SetI(const aml_compiler_core::FuncTable* api, AmlNode node,
+                  const char* key, int value) {
   if (api == nullptr ||
       api->AmlNodeSetParamI(node, key, value) != kAmlCompilerStatusOk) {
     return kLiteRtStatusErrorRuntimeFailure;
@@ -34,8 +37,8 @@ LiteRtStatus SetI(AmlNode node, const char* key, int value) {
   return kLiteRtStatusOk;
 }
 
-LiteRtStatus SetF(AmlNode node, const char* key, float value) {
-  const aml_compiler_core::FuncTable* api = aml_compiler_core::Funcs(true);
+LiteRtStatus SetF(const aml_compiler_core::FuncTable* api, AmlNode node,
+                  const char* key, float value) {
   if (api == nullptr ||
       api->AmlNodeSetParamF(node, key, value) != kAmlCompilerStatusOk) {
     return kLiteRtStatusErrorRuntimeFailure;
@@ -45,502 +48,612 @@ LiteRtStatus SetF(AmlNode node, const char* key, float value) {
 
 }  // namespace
 
-LiteRtStatus ParseOpParams(AmlNode node, int op_code, LiteRtOp c_op) {
+LiteRtStatus ToLiteRtStatus(AmlCompilerStatus status) {
+  switch (status) {
+    case kAmlCompilerStatusOk:
+      return kLiteRtStatusOk;
+    case kAmlCompilerStatusErrorInvalidArgument:
+      return kLiteRtStatusErrorInvalidArgument;
+    case kAmlCompilerStatusErrorRuntimeFailure:
+    default:
+      return kLiteRtStatusErrorRuntimeFailure;
+  }
+}
+
+LiteRtStatus CheckIr(AmlCompilerStatus status, const char* what) {
+  if (status == kAmlCompilerStatusOk) {
+    return kLiteRtStatusOk;
+  }
+  LITERT_LOG(LITERT_ERROR, "%s failed status=%d", what,
+             static_cast<int>(status));
+  return ToLiteRtStatus(status);
+}
+
+int ToTfLiteType(litert::ElementType element_type) {
+  return static_cast<int>(element_type);
+}
+
+LiteRtStatus FillAmlogicTensor(const aml_compiler_core::FuncTable* api,
+                               AmlTensor t,
+                               const litert::compiler::Tensor& tensor,
+                               bool copy_const_weights, int aml_index) {
+  if (api == nullptr) {
+    return kLiteRtStatusErrorRuntimeFailure;
+  }
+  LiteRtStatus st =
+      CheckIr(api->AmlTensorSetName(t, std::string(tensor.Name()).c_str()),
+              "AmlTensorSetName");
+  if (st != kLiteRtStatusOk) {
+    return st;
+  }
+  st = CheckIr(api->AmlTensorSetDtype(t, ToTfLiteType(tensor.ElementType())),
+               "AmlTensorSetDtype");
+  if (st != kLiteRtStatusOk) {
+    return st;
+  }
+  // Do not use LiteRT TensorIndex(): CloneTo copies decomp-local indices
+  // (0/1/2) into the inlined main graph, so multiple tensors collide.
+  st = CheckIr(api->AmlTensorSetIndex(t, aml_index), "AmlTensorSetIndex");
+  if (st != kLiteRtStatusOk) {
+    return st;
+  }
+  auto ranked_type_or = tensor.RankedTensorType();
+  if (ranked_type_or) {
+    auto dims = ranked_type_or->Layout().Dimensions();
+    std::vector<int> dim_vec(dims.begin(), dims.end());
+    if (!dim_vec.empty()) {
+      st = CheckIr(api->AmlTensorSetDims(t, dim_vec.data(),
+                                         static_cast<uint32_t>(dim_vec.size())),
+                   "AmlTensorSetDims");
+      if (st != kLiteRtStatusOk) {
+        return st;
+      }
+    }
+  }
+  std::vector<int> zp;
+  std::vector<float> scale;
+  if (tensor.QTypeId() == kLiteRtQuantizationPerTensor) {
+    LiteRtQuantizationPerTensor per_tensor = tensor.PerTensorQuantization();
+    zp.push_back(static_cast<int>(per_tensor.zero_point));
+    scale.push_back(per_tensor.scale);
+  } else if (tensor.QTypeId() == kLiteRtQuantizationPerChannel) {
+    LiteRtQuantizationPerChannel per_channel = tensor.PerChannelQuantization();
+    for (size_t num = 0; num < per_channel.num_channels; num++) {
+      zp.push_back(static_cast<int>(per_channel.zero_points[num]));
+      scale.push_back(per_channel.scales[num]);
+    }
+  }
+  if (!zp.empty() || !scale.empty()) {
+    st = CheckIr(api->AmlTensorSetQuant(t, zp.empty() ? nullptr : zp.data(),
+                                        static_cast<uint32_t>(zp.size()),
+                                        scale.empty() ? nullptr : scale.data(),
+                                        static_cast<uint32_t>(scale.size())),
+                 "AmlTensorSetQuant");
+    if (st != kLiteRtStatusOk) {
+      return st;
+    }
+  }
+  if (copy_const_weights && !tensor.DefiningOp().has_value() &&
+      tensor.HasWeights()) {
+    auto bytes = tensor.Weights().Bytes();
+    st = CheckIr(api->AmlTensorSetConstData(t, bytes.data(), bytes.size()),
+                 "AmlTensorSetConstData");
+    if (st != kLiteRtStatusOk) {
+      return st;
+    }
+  }
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus ParseOpParams(const LiteRtCompilerContext* ctx, AmlNode node,
+                           int op_code, LiteRtOp c_op) {
+  return ParseOpParams(ctx, aml_compiler_core::Funcs(true), node, op_code,
+                       c_op);
+}
+
+LiteRtStatus ParseOpParams(const LiteRtCompilerContext* ctx,
+                           const aml_compiler_core::FuncTable* api,
+                           AmlNode node, int op_code, LiteRtOp c_op) {
+  if (ctx == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
   switch (op_code) {
     case kLiteRtOpCodeTflAdd: {
-      litert::AddOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::AddOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      LiteRtStatus st =
-          SetI(node, "activation",
-               static_cast<int>(opts.fused_activation_function));
+      LiteRtStatus st = SetI(api, node, "activation",
+                             static_cast<int>(opts.fused_activation_function));
       if (st != kLiteRtStatusOk) {
         return st;
       }
       // Public op-options API no longer exposes PotScaleInt16.
-      return SetI(node, "pot_scale_int16", 0);
+      return SetI(api, node, "pot_scale_int16", 0);
     }
 
     case kLiteRtOpCodeTflConcatenation: {
-      litert::ConcatenationOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::ConcatenationOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      LiteRtStatus st =
-          SetI(node, "activation",
-               static_cast<int>(opts.fused_activation_function));
+      LiteRtStatus st = SetI(api, node, "activation",
+                             static_cast<int>(opts.fused_activation_function));
       if (st != kLiteRtStatusOk) {
         return st;
       }
-      return SetI(node, "axis", static_cast<int>(opts.axis));
+      return SetI(api, node, "axis", static_cast<int>(opts.axis));
     }
 
     case kLiteRtOpCodeTflDiv: {
-      litert::DivOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::DivOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      return SetI(node, "activation",
+      return SetI(api, node, "activation",
                   static_cast<int>(opts.fused_activation_function));
     }
 
     case kLiteRtOpCodeTflFullyConnected: {
-      litert::FullyConnectedOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::FullyConnectedOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      if (SetI(node, "activation",
+      if (SetI(api, node, "activation",
                static_cast<int>(opts.fused_activation_function)) !=
               kLiteRtStatusOk ||
-          SetI(node, "keep_num_dims", static_cast<int>(opts.keep_num_dims)) !=
-              kLiteRtStatusOk ||
-          SetI(node, "asymmetric_quantize_input",
+          SetI(api, node, "keep_num_dims",
+               static_cast<int>(opts.keep_num_dims)) != kLiteRtStatusOk ||
+          SetI(api, node, "asymmetric_quantize_input",
                static_cast<int>(opts.asymmetric_quantize_input)) !=
               kLiteRtStatusOk ||
-          SetI(node, "quantized_bias_type",
+          SetI(api, node, "quantized_bias_type",
                static_cast<int>(opts.quantized_bias_type)) != kLiteRtStatusOk) {
         return kLiteRtStatusErrorRuntimeFailure;
       }
-      return SetI(node, "weights_format",
+      return SetI(api, node, "weights_format",
                   static_cast<int>(opts.weights_format));
     }
 
     case kLiteRtOpCodeTflMul: {
-      litert::MulOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::MulOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      return SetI(node, "activation",
+      return SetI(api, node, "activation",
                   static_cast<int>(opts.fused_activation_function));
     }
 
     case kLiteRtOpCodeTflSoftmax: {
-      litert::SoftmaxOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::SoftmaxOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      return SetF(node, "beta", static_cast<float>(opts.beta));
+      return SetF(api, node, "beta", static_cast<float>(opts.beta));
     }
 
     case kLiteRtOpCodeTflStridedSlice: {
-      litert::StridedSliceOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::StridedSliceOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      if (SetI(node, "begin_mask", static_cast<int>(opts.begin_mask)) !=
+      if (SetI(api, node, "begin_mask", static_cast<int>(opts.begin_mask)) !=
               kLiteRtStatusOk ||
-          SetI(node, "end_mask", static_cast<int>(opts.end_mask)) !=
+          SetI(api, node, "end_mask", static_cast<int>(opts.end_mask)) !=
               kLiteRtStatusOk ||
-          SetI(node, "ellipsis_mask", static_cast<int>(opts.ellipsis_mask)) !=
-              kLiteRtStatusOk ||
-          SetI(node, "new_axis_mask", static_cast<int>(opts.new_axis_mask)) !=
-              kLiteRtStatusOk ||
-          SetI(node, "shrink_axis_mask",
+          SetI(api, node, "ellipsis_mask",
+               static_cast<int>(opts.ellipsis_mask)) != kLiteRtStatusOk ||
+          SetI(api, node, "new_axis_mask",
+               static_cast<int>(opts.new_axis_mask)) != kLiteRtStatusOk ||
+          SetI(api, node, "shrink_axis_mask",
                static_cast<int>(opts.shrink_axis_mask)) != kLiteRtStatusOk) {
         return kLiteRtStatusErrorRuntimeFailure;
       }
-      return SetI(node, "offset", static_cast<int>(opts.offset));
+      return SetI(api, node, "offset", static_cast<int>(opts.offset));
     }
 
     case kLiteRtOpCodeTflSub: {
-      litert::SubOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::SubOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      if (SetI(node, "activation",
+      if (SetI(api, node, "activation",
                static_cast<int>(opts.fused_activation_function)) !=
           kLiteRtStatusOk) {
         return kLiteRtStatusErrorRuntimeFailure;
       }
       // Public op-options API no longer exposes PotScaleInt16.
-      return SetI(node, "pot_scale_int16", 0);
+      return SetI(api, node, "pot_scale_int16", 0);
     }
 
     case kLiteRtOpCodeTflSum: {
-      litert::SumOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::SumOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      return SetI(node, "keep_dims", static_cast<int>(opts.keep_dims));
+      return SetI(api, node, "keep_dims", static_cast<int>(opts.keep_dims));
     }
 
     case kLiteRtOpCodeTflReduceMax: {
-      litert::ReduceMaxOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::ReduceMaxOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      return SetI(node, "keep_dims", static_cast<int>(opts.keep_dims));
+      return SetI(api, node, "keep_dims", static_cast<int>(opts.keep_dims));
     }
 
     case kLiteRtOpCodeTflReduceMin: {
-      litert::ReduceMinOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::ReduceMinOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      return SetI(node, "keep_dims", static_cast<int>(opts.keep_dims));
+      return SetI(api, node, "keep_dims", static_cast<int>(opts.keep_dims));
     }
 
     case kLiteRtOpCodeTflReduceAny: {
-      litert::ReduceAnyOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::ReduceAnyOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      return SetI(node, "keep_dims", static_cast<int>(opts.keep_dims));
+      return SetI(api, node, "keep_dims", static_cast<int>(opts.keep_dims));
     }
 
     case kLiteRtOpCodeTflReduceAll: {
-      litert::ReduceAllOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::ReduceAllOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      return SetI(node, "keep_dims", static_cast<int>(opts.keep_dims));
+      return SetI(api, node, "keep_dims", static_cast<int>(opts.keep_dims));
     }
 
     case kLiteRtOpCodeTflPack: {
-      litert::PackOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::PackOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      if (SetI(node, "axis", static_cast<int>(opts.axis)) != kLiteRtStatusOk) {
+      if (SetI(api, node, "axis", static_cast<int>(opts.axis)) !=
+          kLiteRtStatusOk) {
         return kLiteRtStatusErrorRuntimeFailure;
       }
       int32_t values_count = 0;
-      if (LiteRtGetPackValuesCountOption(c_op, &values_count) ==
-          kLiteRtStatusOk) {
-        return SetI(node, "values_count", static_cast<int>(values_count));
+      if (ctx->get_pack_values_count_option != nullptr &&
+          ctx->get_pack_values_count_option(c_op, &values_count) ==
+              kLiteRtStatusOk) {
+        return SetI(api, node, "values_count", static_cast<int>(values_count));
       }
       return kLiteRtStatusOk;
     }
 
     case kLiteRtOpCodeTflUnpack: {
-      litert::UnpackOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::UnpackOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      if (SetI(node, "axis", static_cast<int>(opts.axis)) != kLiteRtStatusOk) {
+      if (SetI(api, node, "axis", static_cast<int>(opts.axis)) !=
+          kLiteRtStatusOk) {
         return kLiteRtStatusErrorRuntimeFailure;
       }
-      return SetI(node, "num", static_cast<int>(opts.num));
+      return SetI(api, node, "num", static_cast<int>(opts.num));
     }
 
     case kLiteRtOpCodeTflGather: {
-      litert::GatherOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::GatherOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      if (SetI(node, "axis", static_cast<int>(opts.axis)) != kLiteRtStatusOk) {
+      if (SetI(api, node, "axis", static_cast<int>(opts.axis)) !=
+          kLiteRtStatusOk) {
         return kLiteRtStatusErrorRuntimeFailure;
       }
-      return SetI(node, "batch_dims", static_cast<int>(opts.batch_dims));
+      return SetI(api, node, "batch_dims", static_cast<int>(opts.batch_dims));
     }
 
     case kLiteRtOpCodeTflMean: {
-      litert::MeanOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::MeanOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      return SetI(node, "keep_dims", static_cast<int>(opts.keep_dims));
+      return SetI(api, node, "keep_dims", static_cast<int>(opts.keep_dims));
     }
 
     case kLiteRtOpCodeTflConv2d: {
-      litert::Conv2dOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::Conv2dOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      if (SetI(node, "padding", static_cast<int>(opts.padding)) !=
+      if (SetI(api, node, "padding", static_cast<int>(opts.padding)) !=
               kLiteRtStatusOk ||
-          SetI(node, "stride_w", static_cast<int>(opts.stride_w)) !=
+          SetI(api, node, "stride_w", static_cast<int>(opts.stride_w)) !=
               kLiteRtStatusOk ||
-          SetI(node, "stride_h", static_cast<int>(opts.stride_h)) !=
+          SetI(api, node, "stride_h", static_cast<int>(opts.stride_h)) !=
               kLiteRtStatusOk ||
-          SetI(node, "dilation_w", static_cast<int>(opts.dilation_w_factor)) !=
-              kLiteRtStatusOk ||
-          SetI(node, "dilation_h", static_cast<int>(opts.dilation_h_factor)) !=
-              kLiteRtStatusOk) {
+          SetI(api, node, "dilation_w",
+               static_cast<int>(opts.dilation_w_factor)) != kLiteRtStatusOk ||
+          SetI(api, node, "dilation_h",
+               static_cast<int>(opts.dilation_h_factor)) != kLiteRtStatusOk) {
         return kLiteRtStatusErrorRuntimeFailure;
       }
-      return SetI(node, "activation",
+      return SetI(api, node, "activation",
                   static_cast<int>(opts.fused_activation_function));
     }
 
     case kLiteRtOpCodeTflConv3d: {
-      litert::Conv3dOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::Conv3dOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      if (SetI(node, "padding", static_cast<int>(opts.padding)) !=
+      if (SetI(api, node, "padding", static_cast<int>(opts.padding)) !=
               kLiteRtStatusOk ||
-          SetI(node, "stride_w", static_cast<int>(opts.stride_w)) !=
+          SetI(api, node, "stride_w", static_cast<int>(opts.stride_w)) !=
               kLiteRtStatusOk ||
-          SetI(node, "stride_h", static_cast<int>(opts.stride_h)) !=
+          SetI(api, node, "stride_h", static_cast<int>(opts.stride_h)) !=
               kLiteRtStatusOk ||
-          SetI(node, "stride_d", static_cast<int>(opts.stride_d)) !=
+          SetI(api, node, "stride_d", static_cast<int>(opts.stride_d)) !=
               kLiteRtStatusOk ||
-          SetI(node, "dilation_w", static_cast<int>(opts.dilation_w_factor)) !=
-              kLiteRtStatusOk ||
-          SetI(node, "dilation_h", static_cast<int>(opts.dilation_h_factor)) !=
-              kLiteRtStatusOk ||
-          SetI(node, "dilation_d", static_cast<int>(opts.dilation_d_factor)) !=
-              kLiteRtStatusOk) {
+          SetI(api, node, "dilation_w",
+               static_cast<int>(opts.dilation_w_factor)) != kLiteRtStatusOk ||
+          SetI(api, node, "dilation_h",
+               static_cast<int>(opts.dilation_h_factor)) != kLiteRtStatusOk ||
+          SetI(api, node, "dilation_d",
+               static_cast<int>(opts.dilation_d_factor)) != kLiteRtStatusOk) {
         return kLiteRtStatusErrorRuntimeFailure;
       }
-      return SetI(node, "activation",
+      return SetI(api, node, "activation",
                   static_cast<int>(opts.fused_activation_function));
     }
 
     case kLiteRtOpCodeTflAveragePool2d: {
-      litert::AveragePool2dOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::AveragePool2dOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      if (SetI(node, "padding", static_cast<int>(opts.padding)) !=
+      if (SetI(api, node, "padding", static_cast<int>(opts.padding)) !=
               kLiteRtStatusOk ||
-          SetI(node, "stride_w", static_cast<int>(opts.stride_w)) !=
+          SetI(api, node, "stride_w", static_cast<int>(opts.stride_w)) !=
               kLiteRtStatusOk ||
-          SetI(node, "stride_h", static_cast<int>(opts.stride_h)) !=
+          SetI(api, node, "stride_h", static_cast<int>(opts.stride_h)) !=
               kLiteRtStatusOk ||
-          SetI(node, "filter_w", static_cast<int>(opts.filter_width)) !=
+          SetI(api, node, "filter_w", static_cast<int>(opts.filter_width)) !=
               kLiteRtStatusOk ||
-          SetI(node, "filter_h", static_cast<int>(opts.filter_height)) !=
+          SetI(api, node, "filter_h", static_cast<int>(opts.filter_height)) !=
               kLiteRtStatusOk) {
         return kLiteRtStatusErrorRuntimeFailure;
       }
-      return SetI(node, "activation",
+      return SetI(api, node, "activation",
                   static_cast<int>(opts.fused_activation_function));
     }
 
     case kLiteRtOpCodeTflDepthwiseConv2d: {
-      litert::DepthwiseConv2dOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::DepthwiseConv2dOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      if (SetI(node, "padding", static_cast<int>(opts.padding)) !=
+      if (SetI(api, node, "padding", static_cast<int>(opts.padding)) !=
               kLiteRtStatusOk ||
-          SetI(node, "stride_w", static_cast<int>(opts.stride_w)) !=
+          SetI(api, node, "stride_w", static_cast<int>(opts.stride_w)) !=
               kLiteRtStatusOk ||
-          SetI(node, "stride_h", static_cast<int>(opts.stride_h)) !=
+          SetI(api, node, "stride_h", static_cast<int>(opts.stride_h)) !=
               kLiteRtStatusOk ||
-          SetI(node, "dilation_w", static_cast<int>(opts.dilation_w_factor)) !=
-              kLiteRtStatusOk ||
-          SetI(node, "dilation_h", static_cast<int>(opts.dilation_h_factor)) !=
-              kLiteRtStatusOk ||
-          SetI(node, "multiplier", static_cast<int>(opts.depth_multiplier)) !=
-              kLiteRtStatusOk) {
+          SetI(api, node, "dilation_w",
+               static_cast<int>(opts.dilation_w_factor)) != kLiteRtStatusOk ||
+          SetI(api, node, "dilation_h",
+               static_cast<int>(opts.dilation_h_factor)) != kLiteRtStatusOk ||
+          SetI(api, node, "multiplier",
+               static_cast<int>(opts.depth_multiplier)) != kLiteRtStatusOk) {
         return kLiteRtStatusErrorRuntimeFailure;
       }
-      return SetI(node, "activation",
+      return SetI(api, node, "activation",
                   static_cast<int>(opts.fused_activation_function));
     }
 
     case kLiteRtOpCodeTflMaxPool2d: {
-      litert::MaxPool2dOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::MaxPool2dOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      if (SetI(node, "padding", static_cast<int>(opts.padding)) !=
+      if (SetI(api, node, "padding", static_cast<int>(opts.padding)) !=
               kLiteRtStatusOk ||
-          SetI(node, "stride_w", static_cast<int>(opts.stride_w)) !=
+          SetI(api, node, "stride_w", static_cast<int>(opts.stride_w)) !=
               kLiteRtStatusOk ||
-          SetI(node, "stride_h", static_cast<int>(opts.stride_h)) !=
+          SetI(api, node, "stride_h", static_cast<int>(opts.stride_h)) !=
               kLiteRtStatusOk ||
-          SetI(node, "filter_w", static_cast<int>(opts.filter_width)) !=
+          SetI(api, node, "filter_w", static_cast<int>(opts.filter_width)) !=
               kLiteRtStatusOk ||
-          SetI(node, "filter_h", static_cast<int>(opts.filter_height)) !=
+          SetI(api, node, "filter_h", static_cast<int>(opts.filter_height)) !=
               kLiteRtStatusOk) {
         return kLiteRtStatusErrorRuntimeFailure;
       }
-      return SetI(node, "activation",
+      return SetI(api, node, "activation",
                   static_cast<int>(opts.fused_activation_function));
     }
 
     case kLiteRtOpCodeTflResizeBilinear: {
-      litert::ResizeBilinearOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::ResizeBilinearOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      if (SetI(node, "align_corners", static_cast<int>(opts.align_corners)) !=
-          kLiteRtStatusOk) {
+      if (SetI(api, node, "align_corners",
+               static_cast<int>(opts.align_corners)) != kLiteRtStatusOk) {
         return kLiteRtStatusErrorRuntimeFailure;
       }
-      return SetI(node, "half_pixel_centers",
+      return SetI(api, node, "half_pixel_centers",
                   static_cast<int>(opts.half_pixel_centers));
     }
 
     case kLiteRtOpCodeTflLeakyRelu: {
-      litert::LeakyReluOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::LeakyReluOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      return SetF(node, "alpha", static_cast<float>(opts.alpha));
+      return SetF(api, node, "alpha", static_cast<float>(opts.alpha));
     }
 
     case kLiteRtOpCodeTflSpaceToDepth: {
-      litert::SpaceToDepthOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::SpaceToDepthOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      return SetI(node, "block_size", static_cast<int>(opts.block_size));
+      return SetI(api, node, "block_size", static_cast<int>(opts.block_size));
     }
 
     case kLiteRtOpCodeTflDepthToSpace: {
-      litert::DepthToSpaceOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::DepthToSpaceOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      return SetI(node, "block_size", static_cast<int>(opts.block_size));
+      return SetI(api, node, "block_size", static_cast<int>(opts.block_size));
     }
 
     case kLiteRtOpCodeTflResizeNearestNeighbor: {
-      litert::ResizeNearestNeighborOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::ResizeNearestNeighborOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      if (SetI(node, "align_corners", static_cast<int>(opts.align_corners)) !=
-          kLiteRtStatusOk) {
+      if (SetI(api, node, "align_corners",
+               static_cast<int>(opts.align_corners)) != kLiteRtStatusOk) {
         return kLiteRtStatusErrorRuntimeFailure;
       }
-      return SetI(node, "half_pixel_centers",
+      return SetI(api, node, "half_pixel_centers",
                   static_cast<int>(opts.half_pixel_centers));
     }
 
     case kLiteRtOpCodeTflCumsum: {
-      litert::CumSumOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::CumSumOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      if (SetI(node, "exclusive", static_cast<int>(opts.exclusive)) !=
+      if (SetI(api, node, "exclusive", static_cast<int>(opts.exclusive)) !=
           kLiteRtStatusOk) {
         return kLiteRtStatusErrorRuntimeFailure;
       }
-      return SetI(node, "reverse", static_cast<int>(opts.reverse));
+      return SetI(api, node, "reverse", static_cast<int>(opts.reverse));
     }
 
     case kLiteRtOpCodeTflGelu: {
-      litert::GeluOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::GeluOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      return SetI(node, "approximate", static_cast<int>(opts.approximate));
+      return SetI(api, node, "approximate", static_cast<int>(opts.approximate));
     }
 
     case kLiteRtOpCodeTflMirrorPad: {
-      litert::MirrorPadOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::MirrorPadOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      return SetI(node, "mode", static_cast<int>(opts.mode));
+      return SetI(api, node, "mode", static_cast<int>(opts.mode));
     }
 
     case kLiteRtOpCodeTflSplit: {
-      litert::SplitOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::SplitOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      return SetI(node, "num_split", static_cast<int>(opts.num_splits));
+      return SetI(api, node, "num_split", static_cast<int>(opts.num_splits));
     }
 
     case kLiteRtOpCodeTflTransposeConv: {
-      litert::TransposeConvOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::TransposeConvOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      if (SetI(node, "padding", static_cast<int>(opts.padding)) !=
+      if (SetI(api, node, "padding", static_cast<int>(opts.padding)) !=
               kLiteRtStatusOk ||
-          SetI(node, "stride_w", static_cast<int>(opts.stride_w)) !=
+          SetI(api, node, "stride_w", static_cast<int>(opts.stride_w)) !=
               kLiteRtStatusOk ||
-          SetI(node, "stride_h", static_cast<int>(opts.stride_h)) !=
+          SetI(api, node, "stride_h", static_cast<int>(opts.stride_h)) !=
               kLiteRtStatusOk) {
         return kLiteRtStatusErrorRuntimeFailure;
       }
-      return SetI(node, "activation",
+      return SetI(api, node, "activation",
                   static_cast<int>(opts.fused_activation_function));
     }
 
     case kLiteRtOpCodeTflBatchMatmul: {
-      litert::BatchMatmulOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::BatchMatmulOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      if (SetI(node, "adj_x", static_cast<int>(opts.adj_x)) !=
+      if (SetI(api, node, "adj_x", static_cast<int>(opts.adj_x)) !=
               kLiteRtStatusOk ||
-          SetI(node, "adj_y", static_cast<int>(opts.adj_y)) !=
+          SetI(api, node, "adj_y", static_cast<int>(opts.adj_y)) !=
               kLiteRtStatusOk) {
         return kLiteRtStatusErrorRuntimeFailure;
       }
-      return SetI(node, "asymmetric_quantize_inputs",
+      return SetI(api, node, "asymmetric_quantize_inputs",
                   static_cast<int>(opts.asymmetric_quantize_input));
     }
 
     case kLiteRtOpCodeTflL2Pool2d: {
-      litert::L2Pool2dOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::L2Pool2dOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      if (SetI(node, "padding", static_cast<int>(opts.padding)) !=
+      if (SetI(api, node, "padding", static_cast<int>(opts.padding)) !=
               kLiteRtStatusOk ||
-          SetI(node, "stride_w", static_cast<int>(opts.stride_w)) !=
+          SetI(api, node, "stride_w", static_cast<int>(opts.stride_w)) !=
               kLiteRtStatusOk ||
-          SetI(node, "stride_h", static_cast<int>(opts.stride_h)) !=
+          SetI(api, node, "stride_h", static_cast<int>(opts.stride_h)) !=
               kLiteRtStatusOk ||
-          SetI(node, "filter_w", static_cast<int>(opts.filter_width)) !=
+          SetI(api, node, "filter_w", static_cast<int>(opts.filter_width)) !=
               kLiteRtStatusOk ||
-          SetI(node, "filter_h", static_cast<int>(opts.filter_height)) !=
+          SetI(api, node, "filter_h", static_cast<int>(opts.filter_height)) !=
               kLiteRtStatusOk) {
         return kLiteRtStatusErrorRuntimeFailure;
       }
-      return SetI(node, "activation",
+      return SetI(api, node, "activation",
                   static_cast<int>(opts.fused_activation_function));
     }
 
     case kLiteRtOpCodeTflSqueeze: {
-      litert::SqueezeOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::SqueezeOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      if (SetI(node, "num", static_cast<int>(opts.squeeze_dims.size())) !=
+      if (SetI(api, node, "num", static_cast<int>(opts.squeeze_dims.size())) !=
           kLiteRtStatusOk) {
         return kLiteRtStatusErrorRuntimeFailure;
       }
       for (size_t i = 0; i < opts.squeeze_dims.size(); ++i) {
         char key[32];
         std::snprintf(key, sizeof(key), "squeeze_dim_%zu", i);
-        if (SetI(node, key, static_cast<int>(opts.squeeze_dims[i])) !=
+        if (SetI(api, node, key, static_cast<int>(opts.squeeze_dims[i])) !=
             kLiteRtStatusOk) {
           return kLiteRtStatusErrorRuntimeFailure;
         }
@@ -548,211 +661,102 @@ LiteRtStatus ParseOpParams(AmlNode node, int op_code, LiteRtOp c_op) {
       return kLiteRtStatusOk;
     }
 
-    case kLiteRtOpCodeTflReduceProd: {
-      const auto* reducer =
-          litert::internal::GetTflOptions(*c_op).AsReducerOptions();
-      const bool keep_dims = reducer != nullptr && reducer->keep_dims;
-      return SetI(node, "keep_dims", keep_dims ? 1 : 0);
-    }
-
-    case kLiteRtOpCodeTflArgMax: {
-      const auto* arg_max =
-          litert::internal::GetTflOptions(*c_op).AsArgMaxOptions();
-      const int output_type =
-          arg_max != nullptr ? static_cast<int>(arg_max->output_type) : 0;
-      return SetI(node, "output_type", output_type);
-    }
-
-    case kLiteRtOpCodeTflArgMin: {
-      const auto* arg_min =
-          litert::internal::GetTflOptions(*c_op).AsArgMinOptions();
-      const int output_type =
-          arg_min != nullptr ? static_cast<int>(arg_min->output_type) : 0;
-      return SetI(node, "output_type", output_type);
-    }
-
-    case kLiteRtOpCodeTflLstm: {
-      const auto* lstm = litert::internal::GetTflOptions(*c_op).AsLSTMOptions();
-      const int activation =
-          lstm != nullptr ? static_cast<int>(lstm->fused_activation_function)
-                          : 0;
-      const float cell_clip = lstm != nullptr ? lstm->cell_clip : 0.0f;
-      const float proj_clip = lstm != nullptr ? lstm->proj_clip : 0.0f;
-      const int asymmetric =
-          lstm != nullptr && lstm->asymmetric_quantize_inputs ? 1 : 0;
-      if (SetI(node, "activation", activation) != kLiteRtStatusOk ||
-          SetF(node, "cell_clip", cell_clip) != kLiteRtStatusOk ||
-          SetF(node, "proj_clip", proj_clip) != kLiteRtStatusOk) {
-        return kLiteRtStatusErrorRuntimeFailure;
-      }
-      return SetI(node, "asymmetric_quantize_inputs", asymmetric);
-    }
-
-    case kLiteRtOpCodeTflRnn: {
-      const auto* rnn = litert::internal::GetTflOptions(*c_op).AsRNNOptions();
-      const int activation =
-          rnn != nullptr ? static_cast<int>(rnn->fused_activation_function) : 0;
-      const int asymmetric =
-          rnn != nullptr && rnn->asymmetric_quantize_inputs ? 1 : 0;
-      if (SetI(node, "activation", activation) != kLiteRtStatusOk) {
-        return kLiteRtStatusErrorRuntimeFailure;
-      }
-      return SetI(node, "asymmetric_quantize_inputs", asymmetric);
-    }
-
-    case kLiteRtOpCodeTflUnidirectionalSequenceRnn: {
-      const auto* rnn =
-          litert::internal::GetTflOptions(*c_op).AsSequenceRNNOptions();
-      const int activation =
-          rnn != nullptr ? static_cast<int>(rnn->fused_activation_function) : 0;
-      const int time_major = rnn != nullptr && rnn->time_major ? 1 : 0;
-      const int asymmetric =
-          rnn != nullptr && rnn->asymmetric_quantize_inputs ? 1 : 0;
-      if (SetI(node, "activation", activation) != kLiteRtStatusOk ||
-          SetI(node, "time_major", time_major) != kLiteRtStatusOk) {
-        return kLiteRtStatusErrorRuntimeFailure;
-      }
-      return SetI(node, "asymmetric_quantize_inputs", asymmetric);
-    }
-
-    case kLiteRtOpCodeTflBidirectionalSequenceRnn: {
-      const auto* rnn = litert::internal::GetTflOptions(*c_op)
-                            .AsBidirectionalSequenceRNNOptions();
-      const int activation =
-          rnn != nullptr ? static_cast<int>(rnn->fused_activation_function) : 0;
-      const int time_major = rnn != nullptr && rnn->time_major ? 1 : 0;
-      const int merge_outputs = rnn != nullptr && rnn->merge_outputs ? 1 : 0;
-      const int asymmetric =
-          rnn != nullptr && rnn->asymmetric_quantize_inputs ? 1 : 0;
-      if (SetI(node, "activation", activation) != kLiteRtStatusOk ||
-          SetI(node, "time_major", time_major) != kLiteRtStatusOk ||
-          SetI(node, "merge_outputs", merge_outputs) != kLiteRtStatusOk) {
-        return kLiteRtStatusErrorRuntimeFailure;
-      }
-      return SetI(node, "asymmetric_quantize_inputs", asymmetric);
-    }
-
-    case kLiteRtOpCodeTflUnidirectionalSequenceLstm: {
-      const auto* lstm = litert::internal::GetTflOptions(*c_op)
-                             .AsUnidirectionalSequenceLSTMOptions();
-      const int activation =
-          lstm != nullptr ? static_cast<int>(lstm->fused_activation_function)
-                          : 0;
-      const float cell_clip = lstm != nullptr ? lstm->cell_clip : 0.0f;
-      const float proj_clip = lstm != nullptr ? lstm->proj_clip : 0.0f;
-      const int time_major = lstm != nullptr && lstm->time_major ? 1 : 0;
-      const int asymmetric =
-          lstm != nullptr && lstm->asymmetric_quantize_inputs ? 1 : 0;
-      if (SetI(node, "activation", activation) != kLiteRtStatusOk ||
-          SetF(node, "cell_clip", cell_clip) != kLiteRtStatusOk ||
-          SetF(node, "proj_clip", proj_clip) != kLiteRtStatusOk ||
-          SetI(node, "time_major", time_major) != kLiteRtStatusOk) {
-        return kLiteRtStatusErrorRuntimeFailure;
-      }
-      return SetI(node, "asymmetric_quantize_inputs", asymmetric);
-    }
-
-    case kLiteRtOpCodeTflBidirectionalSequenceLstm: {
-      const auto* lstm = litert::internal::GetTflOptions(*c_op)
-                             .AsBidirectionalSequenceLSTMOptions();
-      const int activation =
-          lstm != nullptr ? static_cast<int>(lstm->fused_activation_function)
-                          : 0;
-      const float cell_clip = lstm != nullptr ? lstm->cell_clip : 0.0f;
-      const float proj_clip = lstm != nullptr ? lstm->proj_clip : 0.0f;
-      const int time_major = lstm != nullptr && lstm->time_major ? 1 : 0;
-      const int merge_outputs = lstm != nullptr && lstm->merge_outputs ? 1 : 0;
-      const int asymmetric =
-          lstm != nullptr && lstm->asymmetric_quantize_inputs ? 1 : 0;
-      if (SetI(node, "activation", activation) != kLiteRtStatusOk ||
-          SetF(node, "cell_clip", cell_clip) != kLiteRtStatusOk ||
-          SetF(node, "proj_clip", proj_clip) != kLiteRtStatusOk ||
-          SetI(node, "time_major", time_major) != kLiteRtStatusOk ||
-          SetI(node, "merge_outputs", merge_outputs) != kLiteRtStatusOk) {
-        return kLiteRtStatusErrorRuntimeFailure;
-      }
-      return SetI(node, "asymmetric_quantize_inputs", asymmetric);
-    }
+    // No compiler-context option getters upstream yet for these opcodes;
+    // they are rejected in Partition (kAmlogicRejectedOpcodes) until the
+    // getters land. Fail loudly here in case one ever reaches the node
+    // builder anyway. Cast, ArgMax, ArgMin, Shape, Unique and
+    // L2Normalization are handled below without getters: their option
+    // fields are tensor types, derived from the tensors.
+    case kLiteRtOpCodeTflReduceProd:
+    case kLiteRtOpCodeTflLstm:
+    case kLiteRtOpCodeTflRnn:
+    case kLiteRtOpCodeTflUnidirectionalSequenceRnn:
+    case kLiteRtOpCodeTflBidirectionalSequenceRnn:
+    case kLiteRtOpCodeTflUnidirectionalSequenceLstm:
+    case kLiteRtOpCodeTflBidirectionalSequenceLstm:
+      return kLiteRtStatusErrorInvalidArgument;
 
     case kLiteRtOpCodeTflLocalResponseNormalization: {
-      int32_t radius = 0;
-      float bias = 0.f;
-      float alpha = 0.f;
-      float beta = 0.f;
-      if (LiteRtGetLocalResponseNormalizationRadiusOption(c_op, &radius) !=
+      litert::compiler::LocalResponseNormalizationOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
+          init_status != kLiteRtStatusOk) {
+        return init_status;
+      }
+      if (SetI(api, node, "radius", static_cast<int>(opts.radius)) !=
               kLiteRtStatusOk ||
-          LiteRtGetLocalResponseNormalizationBiasOption(c_op, &bias) !=
-              kLiteRtStatusOk ||
-          LiteRtGetLocalResponseNormalizationAlphaOption(c_op, &alpha) !=
-              kLiteRtStatusOk ||
-          LiteRtGetLocalResponseNormalizationBetaOption(c_op, &beta) !=
-              kLiteRtStatusOk) {
+          SetF(api, node, "bias", opts.bias) != kLiteRtStatusOk ||
+          SetF(api, node, "alpha", opts.alpha) != kLiteRtStatusOk) {
         return kLiteRtStatusErrorRuntimeFailure;
       }
-      if (SetI(node, "radius", radius) != kLiteRtStatusOk ||
-          SetF(node, "bias", bias) != kLiteRtStatusOk ||
-          SetF(node, "alpha", alpha) != kLiteRtStatusOk) {
-        return kLiteRtStatusErrorRuntimeFailure;
-      }
-      return SetF(node, "beta", beta);
+      return SetF(api, node, "beta", opts.beta);
     }
 
-    case kLiteRtOpCodeTflL2Normalization: {
-      const auto* opts =
-          litert::internal::GetTflOptions(*c_op).AsL2NormOptions();
-      const int activation =
-          opts != nullptr ? static_cast<int>(opts->fused_activation_function)
-                          : 0;
-      return SetI(node, "activation", activation);
-    }
+    // L2NormalizationOptions is empty; nothing to forward.
+    case kLiteRtOpCodeTflL2Normalization:
+      return kLiteRtStatusOk;
 
+    // The remaining op options here are TensorType fields only, so they are
+    // derived from the tensor element types through the litert::compiler
+    // wrappers instead of compiler-context getters (none exist upstream).
     case kLiteRtOpCodeTflShape: {
-      const auto* opts =
-          litert::internal::GetTflOptions(*c_op).AsShapeOptions();
-      const int out_type =
-          opts != nullptr ? static_cast<int>(opts->out_type)
-                          : static_cast<int>(tflite::TensorType_INT32);
-      return SetI(node, "out_type", out_type);
+      const litert::compiler::Op op(ctx, c_op);
+      if (op.Outputs().size() != 1) {
+        return kLiteRtStatusErrorInvalidArgument;
+      }
+      return SetI(api, node, "out_type",
+                  ToTfLiteType(op.Outputs()[0].ElementType()));
     }
 
     case kLiteRtOpCodeTflUnique: {
-      const auto* opts =
-          litert::internal::GetTflOptions(*c_op).AsUniqueOptions();
-      const int idx_out_type =
-          opts != nullptr ? static_cast<int>(opts->idx_out_type)
-                          : static_cast<int>(tflite::TensorType_INT32);
-      return SetI(node, "idx_out_type", idx_out_type);
+      const litert::compiler::Op op(ctx, c_op);
+      // Outputs: {unique values, indices}; idx_out_type is the indices type.
+      if (op.Outputs().size() != 2) {
+        return kLiteRtStatusErrorInvalidArgument;
+      }
+      return SetI(api, node, "idx_out_type",
+                  ToTfLiteType(op.Outputs()[1].ElementType()));
+    }
+
+    case kLiteRtOpCodeTflArgMax:
+    case kLiteRtOpCodeTflArgMin: {
+      const litert::compiler::Op op(ctx, c_op);
+      if (op.Outputs().size() != 1) {
+        return kLiteRtStatusErrorInvalidArgument;
+      }
+      return SetI(api, node, "output_type",
+                  ToTfLiteType(op.Outputs()[0].ElementType()));
     }
 
     case kLiteRtOpCodeTflOneHot: {
-      litert::OneHotOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::OneHotOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      return SetI(node, "axis", static_cast<int>(opts.axis));
+      return SetI(api, node, "axis", static_cast<int>(opts.axis));
     }
 
     case kLiteRtOpCodeTflCast: {
-      const auto* opts =
-          litert::internal::GetTflOptions(*c_op).AsCastOptions();
-      if (opts == nullptr) {
-        return kLiteRtStatusOk;
+      const litert::compiler::Op op(ctx, c_op);
+      if (op.Inputs().size() != 1 || op.Outputs().size() != 1) {
+        return kLiteRtStatusErrorInvalidArgument;
       }
-      if (SetI(node, "in_data_type", static_cast<int>(opts->in_data_type)) !=
-          kLiteRtStatusOk) {
-        return kLiteRtStatusErrorRuntimeFailure;
+      if (LiteRtStatus st = SetI(api, node, "in_data_type",
+                                 ToTfLiteType(op.Inputs()[0].ElementType()));
+          st != kLiteRtStatusOk) {
+        return st;
       }
-      return SetI(node, "out_data_type", static_cast<int>(opts->out_data_type));
+      return SetI(api, node, "out_data_type",
+                  ToTfLiteType(op.Outputs()[0].ElementType()));
     }
 
     case kLiteRtOpCodeTflSplitV: {
-      litert::SplitVOptions opts;
-      if (const LiteRtStatus init_status = InitOpts(opts, c_op);
+      litert::compiler::SplitVOptions opts;
+      if (const LiteRtStatus init_status = InitOpts(opts, ctx, c_op);
           init_status != kLiteRtStatusOk) {
         return init_status;
       }
-      return SetI(node, "num_splits", static_cast<int>(opts.num_splits));
+      return SetI(api, node, "num_splits", static_cast<int>(opts.num_splits));
     }
 
     // Builtin options carry no scalar fields. TOPK k, GATHER_ND indices, and

@@ -20,40 +20,6 @@ package(
 )
 
 # ---------------------------------------------------------------------------
-# Compatibility aliases.
-# Compiler core / nnsdk: @aml_npu_nn_runtime (GitHub nn_runtime / LITERT_AML_NN_RUNTIME).
-# ---------------------------------------------------------------------------
-alias(
-    name = "Aml_common_lib",
-    actual = "@aml_npu_nn_runtime//:aml_compiler_core_lib",
-    visibility = [
-        "//ci/tools/python/wheel:__subpackages__",
-        "//litert:__subpackages__",
-    ],
-)
-
-alias(
-    name = "aml_compiler_core_lib",
-    actual = "@aml_npu_nn_runtime//:aml_compiler_core_lib",
-    visibility = [
-        "//ci/tools/python/wheel:__subpackages__",
-        "//litert:__subpackages__",
-    ],
-)
-
-alias(
-    name = "aml_compiler_core",
-    actual = "@aml_npu_nn_runtime//:aml_compiler_core",
-    visibility = ["//visibility:public"],
-)
-
-alias(
-    name = "Aml_common",
-    actual = "@aml_npu_nn_runtime//:aml_compiler_core_lib",
-    visibility = ["//visibility:public"],
-)
-
-# ---------------------------------------------------------------------------
 # Runtime-only pieces used by LiteRtDispatch_Amlogic (inference).
 # Must NOT depend on libcompiler_adla.so.
 # ---------------------------------------------------------------------------
@@ -72,6 +38,7 @@ cc_library(
 # never map libaml_compiler_core.so / its libcompiler_adla.so dependency.
 cc_library(
     name = "aml_compiler_core_loader",
+    tags = ["manual"],  # Needs @aml_npu_nn_runtime headers.
     srcs = ["aml_compiler_core_loader.cc"],
     hdrs = ["aml_compiler_core_loader.h"],
     deps = [
@@ -85,7 +52,8 @@ cc_library(
 )
 
 cc_library(
-    name = "Amlogic_runtime_lib",
+    name = "amlogic_runtime_lib",
+    tags = ["manual"],  # Needs @aml_npu_nn_runtime headers.
     srcs = [
         "nnsdk_func.cc",
     ],
@@ -93,7 +61,6 @@ cc_library(
         "nnsdk_func.h",
     ],
     deps = [
-        "//litert/c:litert_runtime_c_api_shared_lib",
         "//litert/c/internal:litert_logging",
         "//litert/c/options:litert_amlogic_options",
         "//litert/cc:litert_element_type",

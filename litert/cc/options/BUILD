@@ -252,6 +252,17 @@ cc_library(
     alwayslink = True,
 )
 
+cc_test(
+    name = "litert_amlogic_options_test",
+    srcs = ["litert_amlogic_options_test.cc"],
+    deps = [
+        ":litert_amlogic_options",
+        "//litert/c:litert_common",
+        "//litert/c/options:litert_amlogic_options",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cc_library(
     name = "litert_runtime_options",
     hdrs = ["litert_runtime_options.h"],

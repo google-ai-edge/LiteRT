@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "nnsdk_func.h"
+#include "litert/vendors/amlogic/core/nnsdk_func.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -71,15 +71,36 @@ bool LoadNnsdk2Symbols() {
   nnsdk2_func.select_subgraph = reinterpret_cast<amlnn_select_subgraph_func>(
       LoadOptionalSymbol("amlnn_select_subgraph"));
 
-  LITERT_LOG(LITERT_INFO, "NNSDK2 symbols loaded (select_subgraph=%p)",
-            reinterpret_cast<void*>(nnsdk2_func.select_subgraph));
+  // ADLA DMA memory APIs (optional on older SDKs).
+  // alloc/bind/free: (context, amlnn_dma_memory*, amlnn_dma_config*).
+  // unbind: (context) only; releases every binding of the context.
+  nnsdk2_func.alloc_dma_mem = reinterpret_cast<amlnn_alloc_dma_mem_func>(
+      LoadOptionalSymbol("amlnn_alloc_dma_mem"));
+  nnsdk2_func.bind_dma_mem = reinterpret_cast<amlnn_bind_dma_mem_func>(
+      LoadOptionalSymbol("amlnn_bind_dma_mem"));
+  nnsdk2_func.unbind_dma_mem = reinterpret_cast<amlnn_unbind_dma_mem_func>(
+      LoadOptionalSymbol("amlnn_unbind_dma_mem"));
+  nnsdk2_func.free_dma_mem = reinterpret_cast<amlnn_free_dma_mem_func>(
+      LoadOptionalSymbol("amlnn_free_dma_mem"));
+
+  const bool dma_ok = nnsdk2_func.alloc_dma_mem != nullptr &&
+                      nnsdk2_func.bind_dma_mem != nullptr &&
+                      nnsdk2_func.unbind_dma_mem != nullptr &&
+                      nnsdk2_func.free_dma_mem != nullptr;
+
+  LITERT_LOG(LITERT_INFO,
+             "NNSDK2 symbols loaded (select_subgraph=%p, dma_symbols=%d)",
+             reinterpret_cast<void*>(nnsdk2_func.select_subgraph),
+             static_cast<int>(dma_ok));
   return true;
 }
 
 AML_NN load_nnsdk_func() {
   std::lock_guard<std::mutex> lock(nnsdk_load_mu);
-  AML_NN aml_nn;
-  memset(&aml_nn, 0, sizeof(AML_NN));
+  // Aggregate initialization zeroes every member (NSDMI + POD func table);
+  // memset on a type with default member initializers trips GCC's
+  // -Wclass-memaccess.
+  AML_NN aml_nn{};
   if (handle == nullptr) {
     std::string nnsdk_path = "libnnsdk.so";
     if (!nnsdk_library_dir.empty()) {
@@ -93,8 +114,8 @@ AML_NN load_nnsdk_func() {
     handle = dlopen(nnsdk_path.c_str(), RTLD_LAZY | RTLD_LOCAL);
     if (!handle) {
       const char* err = dlerror();
-      LITERT_LOG(LITERT_ERROR, "open libnnsdk failed path=%s err=%s", nnsdk_path.c_str(),
-                err != nullptr ? err : "unknown");
+      LITERT_LOG(LITERT_ERROR, "open libnnsdk failed path=%s err=%s",
+                 nnsdk_path.c_str(), err != nullptr ? err : "unknown");
       return {};
     }
     nnsdk2_available = LoadNnsdk2Symbols();
@@ -129,12 +150,6 @@ void release_nnsdk_locked() {
 
 }  // namespace
 
-AML_NN* AML_NNImplementation() {
-  // Does not dlopen. Callers that need symbols use CreateAmlNn/ReleaseNnsdk.
-  static AML_NN aml_nn;
-  return &aml_nn;
-}
-
 AML_NN CreateAmlNn() {
   AML_NN aml_nn = load_nnsdk_func();
   aml_nn.qcontext = nullptr;
@@ -160,6 +175,15 @@ bool IsNnsdk2Available(const AML_NN* aml_nn) {
   return aml_nn != nullptr && aml_nn->available;
 }
 
+bool DmaSymbolsAvailable(const AML_NN* aml_nn) {
+  if (aml_nn == nullptr) {
+    return false;
+  }
+  const NNSDK2_FUNC_PTR& func = aml_nn->nnsdk2_func_ptr;
+  return func.alloc_dma_mem != nullptr && func.bind_dma_mem != nullptr &&
+         func.unbind_dma_mem != nullptr && func.free_dma_mem != nullptr;
+}
+
 int Nnsdk2QuerySubgraphNum(const AML_NN* aml_nn, void* context,
                            int* subgraph_num) {
   if (subgraph_num == nullptr) {
@@ -177,14 +201,16 @@ int Nnsdk2QuerySubgraphNum(const AML_NN* aml_nn, void* context,
       context, AMLNN_QUERY_SUBGRAPH_NUM, &info, sizeof(info));
   if (ret != AMLNN_SUCCESS) {
     // Older SDK / single-subgraph model: treat as one subgraph.
-    LITERT_LOG(LITERT_INFO, "[AML Dispatch] AMLNN_QUERY_SUBGRAPH_NUM unsupported ret=%d; "
-              "assume n_subgraph=1",
-              ret);
+    LITERT_LOG(LITERT_INFO,
+               "[AML Dispatch] AMLNN_QUERY_SUBGRAPH_NUM unsupported ret=%d; "
+               "assume n_subgraph=1",
+               ret);
     *subgraph_num = 1;
     return 0;
   }
   if (info.n_subgraph == 0) {
-    LITERT_LOG(LITERT_ERROR, "[AML Dispatch] AMLNN_QUERY_SUBGRAPH_NUM returned 0");
+    LITERT_LOG(LITERT_ERROR,
+               "[AML Dispatch] AMLNN_QUERY_SUBGRAPH_NUM returned 0");
     return -1;
   }
   *subgraph_num = static_cast<int>(info.n_subgraph);
@@ -204,21 +230,25 @@ int Nnsdk2SelectSubgraphIfNeeded(const AML_NN* aml_nn, void* context,
     return 0;
   }
   if (subgraph_idx >= subgraph_num) {
-    LITERT_LOG(LITERT_ERROR, "[AML Dispatch] subgraph_idx=%d out of range (n_subgraph=%d)",
-              subgraph_idx, subgraph_num);
+    LITERT_LOG(LITERT_ERROR,
+               "[AML Dispatch] subgraph_idx=%d out of range (n_subgraph=%d)",
+               subgraph_idx, subgraph_num);
     return -1;
   }
   if (aml_nn->nnsdk2_func_ptr.select_subgraph == nullptr) {
-    LITERT_LOG(LITERT_ERROR, "[AML Dispatch] multi-subgraph model needs amlnn_select_subgraph "
-              "(idx=%d, n=%d)",
-              subgraph_idx, subgraph_num);
+    LITERT_LOG(
+        LITERT_ERROR,
+        "[AML Dispatch] multi-subgraph model needs amlnn_select_subgraph "
+        "(idx=%d, n=%d)",
+        subgraph_idx, subgraph_num);
     return -1;
   }
   const int ret = aml_nn->nnsdk2_func_ptr.select_subgraph(
       context, static_cast<uint32_t>(subgraph_idx));
   if (ret != AMLNN_SUCCESS) {
-    LITERT_LOG(LITERT_ERROR, "[AML Dispatch] amlnn_select_subgraph fail idx=%d ret=%d",
-              subgraph_idx, ret);
+    LITERT_LOG(LITERT_ERROR,
+               "[AML Dispatch] amlnn_select_subgraph fail idx=%d ret=%d",
+               subgraph_idx, ret);
     return ret;
   }
   return 0;

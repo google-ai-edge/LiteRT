@@ -17,6 +17,7 @@
 #define INCLUDE_INTEL_OPENVINO_COMPILE_FLAGS
 #define INCLUDE_GOOGLE_TENSOR_COMPILE_FLAGS
 #define INCLUDE_SAMSUNG_COMPILE_FLAGS
+#define INCLUDE_AMLOGIC_COMPILE_FLAGS
 
 #include <memory>
 #include <string>
@@ -44,6 +45,7 @@
 #include "litert/tools/flags/vendors/mediatek_flags.h"  // IWYU pragma: keep
 #include "litert/tools/flags/vendors/qualcomm_flags.h"  // IWYU pragma: keep
 #include "litert/tools/flags/vendors/samsung_flags.h"  // IWYU pragma: keep
+#include "litert/tools/flags/vendors/amlogic_flags.h"  // IWYU pragma: keep
 #include "litert/tools/outstream.h"
 
 namespace {

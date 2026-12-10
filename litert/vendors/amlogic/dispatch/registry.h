@@ -12,29 +12,39 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#ifndef LITERT_LITERT_VENDORS_AML_DISPATCH_REGISTRY_H_
-#define LITERT_LITERT_VENDORS_AML_DISPATCH_REGISTRY_H_
+#ifndef LITERT_VENDORS_AMLOGIC_DISPATCH_REGISTRY_H_
+#define LITERT_VENDORS_AMLOGIC_DISPATCH_REGISTRY_H_
 
+#include <cstddef>
 #include <vector>
 
 #include "litert/cc/litert_expected.h"
 
 namespace litert::amlogic {
 
+// Handle table for dispatch resources such as tensor buffers. A handle is
+// the identity of its registered value: registering an equal value again
+// returns the existing handle instead of a new slot, so one Unregister of
+// that handle frees the slot for every holder of the same value. Callers
+// must therefore register and unregister in matched pairs per value; the
+// only caller, the LiteRt runtime dispatch path, already does so — it reuses
+// a buffer's existing handle instead of re-registering and releases a handle
+// only once no tensor binding or user registration still refers to it.
 template <typename H, typename V>
 class Registry {
-public:
-  Expected<H> Register(const V &value) {
-    // Check if the value is already registered.
-    for (auto i = 0; i < entries_.size(); ++i) {
+ public:
+  Expected<H> Register(const V& value) {
+    // Dedup by value: an already-registered value keeps its handle, so the
+    // handle stays the stable identity of the registered resource.
+    for (size_t i = 0; i < entries_.size(); ++i) {
       if (entries_[i].used && (entries_[i].value == value)) {
         return static_cast<H>(i);
       }
     }
     // TODO: improve this linear search by keeping an index to the first unused
     // element.
-    for (auto i = 0; i < entries_.size(); ++i) {
-      auto &entry = entries_[i];
+    for (size_t i = 0; i < entries_.size(); ++i) {
+      auto& entry = entries_[i];
       if (!entry.used) {
         entry.value = value;
         entry.used = true;
@@ -48,30 +58,33 @@ public:
   }
 
   Expected<void> Unregister(H handle) {
-    if (handle < 0 || handle >= entries_.size()) {
+    if (static_cast<std::ptrdiff_t>(handle) < 0 ||
+        static_cast<size_t>(handle) >= entries_.size()) {
       return Unexpected(kLiteRtStatusErrorNotFound, "Unexpected handle");
     }
     entries_[handle].used = false;
     return {};
   }
 
-  Expected<V *> Get(H handle) {
-    if (handle < 0 || handle >= entries_.size() || !entries_[handle].used) {
+  Expected<V*> Get(H handle) {
+    if (static_cast<std::ptrdiff_t>(handle) < 0 ||
+        static_cast<size_t>(handle) >= entries_.size() ||
+        !entries_[handle].used) {
       return Unexpected(kLiteRtStatusErrorNotFound, "Unexpected handle");
     }
     return &entries_[handle].value;
   }
 
-private:
+ private:
   struct Entry {
     V value;
     bool used;
-    explicit Entry(const V &v) : value(v), used(true) {}
+    explicit Entry(const V& v) : value(v), used(true) {}
   };
 
   std::vector<Entry> entries_;
 };
 
-} // namespace litert::amlogic
+}  // namespace litert::amlogic
 
-#endif // LITERT_LITERT_VENDORS_AML_DISPATCH_REGISTRY_H_
+#endif  // LITERT_VENDORS_AMLOGIC_DISPATCH_REGISTRY_H_

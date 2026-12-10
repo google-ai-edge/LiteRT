@@ -1113,9 +1113,7 @@ SELECT_LITERT_RUNTIME_C_API_SHARED_LIB = select({
 filegroup(
     name = "libLiteRt.so",
     srcs = SELECT_LITERT_RUNTIME_C_API_SHARED_LIB,
-    # Public so MediaPipe can DT_NEEDED the same libLiteRt.so that AML
-    # Dispatch links against (avoids dual-runtime TensorBuffer crashes).
-    visibility = ["//visibility:public"],
+    visibility = ["//litert:litert_public"],
 )
 
 filegroup(
@@ -1145,9 +1143,8 @@ cc_library(
         "//conditions:default": [],
     }),
     linkstatic = 1,
-    # Public so MediaPipe Tasks can link the same libLiteRt.so used by
-    # libLiteRtDispatch_Amlogic.so (single runtime for TensorBuffer create/get).
-    visibility = ["//visibility:public"],
+    # Make the target public to allow clients to bundle libLiteRt.so
+    visibility = ["//litert:litert_public"],
     deps = [
         ":litert_common",
         ":litert_opencl_types",

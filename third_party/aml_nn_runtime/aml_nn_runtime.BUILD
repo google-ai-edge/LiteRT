@@ -18,9 +18,8 @@ cc_library(
         ["nnsdk/include/**/*.h"],
         allow_empty = True,
     ),
-    includes = [
-        "nnsdk/include",
-    ],
+    # Quote include is the path inside the fetched nn_runtime tree.
+    includes = ["."],
 )
 
 # GitHub: nnsdk/android/lib64|lib32; also accept arm64-v8a / armeabi-v7a if present.

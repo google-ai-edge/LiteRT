@@ -12,21 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-/**
- * @file    nnsdk_func.h
- * @module  amlogic_runtime
- * @brief   dlopen wrappers for libnnsdk.so (NNSDK2 / amlnn_* APIs) used by dispatch.
- * @note    Runtime only; not part of aml_compiler_core. NNSDK1 (module_*) removed.
- */
-
-#ifndef NNSDK_FUNC_H__
-#define NNSDK_FUNC_H__
+#ifndef LITERT_VENDORS_AMLOGIC_CORE_NNSDK_FUNC_H_
+#define LITERT_VENDORS_AMLOGIC_CORE_NNSDK_FUNC_H_
 
 #include <dlfcn.h>
 
 #include <cstdint>
 
-#include "nnsdk2.h"
+#include "nnsdk/include/nnsdk2.h"
+
+/// @file
+/// @module amlogic_core
+/// @brief dlopen wrappers for libnnsdk.so (NNSDK2 / amlnn_* APIs) used by
+/// dispatch.
+///
+/// Runtime only; not part of aml_compiler_core. NNSDK1 (module_*) removed.
 
 namespace aml_nnsdk {
 
@@ -49,8 +49,28 @@ typedef int (*amlnn_select_subgraph_func)(void* context,
                                           uint32_t subgraph_index);
 
 /**
+ * @brief Optional ADLA DMA memory APIs (amlnn_*_dma_mem).
+ * @note Present only in newer SDKs; when any symbol is missing the DMA output
+ *       path stays disabled and dispatch falls back to amlnn_outputs_get.
+ * @note Virtual-address mode requires allocation via amlnn_alloc_dma_mem
+ *       (nnsdk2.h usage rule); unbind_dma_mem releases every binding of the
+ *       context (1-arg form per nnsdk2.h).
+ */
+typedef int (*amlnn_alloc_dma_mem_func)(void* context,
+                                        amlnn_dma_memory* dma_memory,
+                                        amlnn_dma_config* dma_config);
+typedef int (*amlnn_bind_dma_mem_func)(void* context,
+                                       amlnn_dma_memory* dma_memory,
+                                       amlnn_dma_config* dma_config);
+typedef int (*amlnn_unbind_dma_mem_func)(void* context);
+typedef int (*amlnn_free_dma_mem_func)(void* context,
+                                       amlnn_dma_memory* dma_memory,
+                                       amlnn_dma_config* dma_config);
+
+/**
  * @brief Function-pointer table for NNSDK2 (amlnn_* APIs).
- * @note select_subgraph is optional (dlsym); older SDKs may omit it.
+ * @note select_subgraph and the dma_mem group are optional (dlsym); older
+ *       SDKs may omit them.
  */
 typedef struct _nnsdk2_func_api {
   amlnn_init_func init;
@@ -60,20 +80,11 @@ typedef struct _nnsdk2_func_api {
   amlnn_run_func run;
   amlnn_outputs_get_func outputs_get;
   amlnn_select_subgraph_func select_subgraph;
+  amlnn_alloc_dma_mem_func alloc_dma_mem;
+  amlnn_bind_dma_mem_func bind_dma_mem;
+  amlnn_unbind_dma_mem_func unbind_dma_mem;
+  amlnn_free_dma_mem_func free_dma_mem;
 } NNSDK2_FUNC_PTR;
-
-/**
- * @brief Simple NHWC tensor descriptor used by some host helpers.
- */
-typedef struct {
-  uint32_t batches;
-  uint32_t height;
-  uint32_t width;
-  uint32_t depth;
-  uint8_t* data;
-  uint32_t dataLen;
-  uint32_t data_valid_len;
-} aml_nn_tensordef;
 
 /**
  * @brief NNSDK2 runtime state for one loaded ADLA model.
@@ -86,11 +97,6 @@ struct AML_NN {
   NNSDK2_FUNC_PTR nnsdk2_func_ptr = {};
   bool available = false;
 };
-
-/**
- * @brief Process-wide symbol cache. Do not store a model qcontext here.
- */
-AML_NN* AML_NNImplementation();
 
 /**
  * @brief AML_NN for one ADLA model: same function table, its own qcontext.
@@ -119,6 +125,13 @@ void SetNnsdkLibraryDir(const char* dir);
 bool IsNnsdk2Available(const AML_NN* aml_nn);
 
 /**
+ * @brief True if the optional DMA memory symbols resolved in this table.
+ * @note False on older SDKs or when libnnsdk.so is not loaded; callers must
+ *       keep the non-DMA output path as fallback.
+ */
+bool DmaSymbolsAvailable(const AML_NN* aml_nn);
+
+/**
  * @brief Query subgraph count via AMLNN_QUERY_SUBGRAPH_NUM.
  * @param[out] subgraph_num Receives n_subgraph; set to 1 if query unsupported.
  * @return 0 on success (including fallback to 1); <0 on hard failure.
@@ -128,7 +141,7 @@ int Nnsdk2QuerySubgraphNum(const AML_NN* aml_nn, void* context,
 
 /**
  * @brief Select active subgraph when multi-subgraph APIs are present.
- * @param subgraph_idx Partition index from AML_Dispatch_Info.
+ * @param subgraph_idx Partition index from AmlDispatchInfo.
  * @param subgraph_num Queried count from Nnsdk2QuerySubgraphNum().
  * @return 0 on success / not needed; <0 on select failure.
  * @note Matches NNSDK sample: select then query IO / run.

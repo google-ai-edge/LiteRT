@@ -43,6 +43,7 @@ package(
 # previously inherited the plugin soname and shadowed the real .so).
 litert_lib(
     name = "amlogic_compiler_plugin",
+    tags = ["manual"],  # Needs @aml_npu_nn_runtime headers; see core/BUILD.
     srcs = [
         "amlogic_compiler_plugin.cc",
         "node_binary_info.cc",
@@ -75,7 +76,6 @@ litert_lib(
         "//litert/vendors/amlogic/core:amlogic_dispatch_info",
         "//litert/vendors/c:litert_compiler_plugin_api",
         "@aml_npu_nn_runtime//:headers",
-        "//litert/c:litert_runtime_c_api_shared_lib",
         "//litert/c/internal:litert_logging",
         "//litert/c/internal:litert_logging_helper_with_compiler_context",
         "//litert/c:litert_common",
@@ -90,9 +90,8 @@ litert_lib(
         "//litert/cc:litert_model",
         "//litert/cc:litert_model_types",
         "//litert/compiler/cc:litert_model",
-        "//litert/core/model",
+        "//litert/compiler/cc:litert_op_options",
         "//litert/cc/internal:litert_handle",
-        "//litert/cc/internal:litert_op_options",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
@@ -101,6 +100,7 @@ litert_lib(
 
 cc_shared_library(
     name = "amlogic_compiler_plugin_so",
+    tags = ["manual"],  # Needs @aml_npu_nn_runtime headers; see core/BUILD.
     shared_lib_name = "libLiteRtCompilerPlugin_Amlogic.so",
     user_link_flags = export_lrt_only_linkopt() + [
         # libc++ is linked statically. Keep it out of .dynsym so
@@ -121,6 +121,7 @@ cc_shared_library(
 
 filegroup(
     name = "libLiteRtCompilerPlugin_Amlogic.so",
+    tags = ["manual"],  # Matches amlogic_compiler_plugin_so.
     srcs = [":amlogic_compiler_plugin_so"],
     visibility = [
         "//ci/tools/python/wheel:__subpackages__",
@@ -130,11 +131,27 @@ filegroup(
 
 litert_test(
     name = "amlogic_compiler_plugin_test",
-    srcs = ["compiler_plugin_test.cc"],
+    srcs = ["amlogic_compiler_plugin_test.cc"],
+    # Needs the AML SDK; keep wildcard //litert/... from fetching it.
+    tags = ["manual"],
+    # Link statically like qnn_compiler_plugin_test: the dlopened ADLA blob
+    # must bind its libstdc++ symbols to one consistent instance, not to
+    # whichever dynamic LiteRT .so exports them first.
+    linkstatic = True,
+    # Ship the dlopened SDK libs with the test (core lib's RUNPATH is
+    # $ORIGIN, so libcompiler_adla.so next to it resolves).
+    data = [
+        "@aml_npu_nn_runtime//:aml_compiler_core_so_x86",
+        "@aml_npu_nn_runtime//:compiler_adla_so_x86",
+        "//litert/test:tflite_test_data",
+    ],
     linkopts = select({
         "@org_tensorflow//tensorflow:linux_x86_64": [
             make_rpaths([
+                # bazel run / execroot layout.
                 "external/aml_npu_nn_runtime/aml_compiler_core/libs/linux/x86_64",
+                # bazel test runfiles layout (cwd = runfiles root).
+                "aml_npu_nn_runtime/aml_compiler_core/libs/linux/x86_64",
             ]),
         ],
         "//conditions:default": [],
@@ -147,8 +164,14 @@ litert_test(
     deps = [
         ":amlogic_compiler_plugin",
         "//litert/c:litert_common",
+        "//litert/c:litert_op_code",
         "//litert/c/internal:litert_abi_header",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/core/model",
+        "//litert/test:load_test_model",
+        "//litert/vendors/amlogic/core:aml_compiler_core_loader",
         "//litert/vendors/c:litert_compiler_plugin",
         "//litert/vendors/c:litert_compiler_plugin_api",
+        "//tflite/schema:schema_fbs",
     ],
 )

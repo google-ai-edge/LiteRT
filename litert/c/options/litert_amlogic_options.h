@@ -30,14 +30,15 @@ LiteRtStatus LrtCreateAmlogicOptions(LrtAmlogicOptions* options);
 
 #ifdef __cplusplus
 LiteRtStatus LrtCreateAmlogicOptionsFromToml(const char* toml_payload,
-                                         LrtAmlogicOptions* options);
+                                             LrtAmlogicOptions* options);
 #endif  // __cplusplus
 
 void LrtDestroyAmlogicOptions(LrtAmlogicOptions options);
 
 LiteRtStatus LrtGetOpaqueAmlogicOptionsData(LrtAmlogicOptions options,
-                                        const char** identifier, void** payload,
-                                        void (**payload_deleter)(void*));
+                                            const char** identifier,
+                                            void** payload,
+                                            void (**payload_deleter)(void*));
 
 // Public log level. The compiler plugin maps this onto ADLA_LogLevel
 // (VERBOSE=2 .. FATAL=7). These enumerator values are not ADLA's numbers.
@@ -52,19 +53,19 @@ typedef enum LrtAmlogicOptionsLogLevel {
 } LrtAmlogicOptionsLogLevel;
 
 LiteRtStatus LrtAmlogicOptionsSetLogLevel(LrtAmlogicOptions options,
-                                      LrtAmlogicOptionsLogLevel log_level);
+                                          LrtAmlogicOptionsLogLevel log_level);
 LiteRtStatus LrtAmlogicOptionsGetLogLevel(LrtAmlogicOptions options,
-                                      LrtAmlogicOptionsLogLevel* log_level);
+                                          LrtAmlogicOptionsLogLevel* log_level);
 
 LiteRtStatus LrtAmlogicOptionsSetModelPath(LrtAmlogicOptions options,
-                                       const char* model_path);
+                                           const char* model_path);
 LiteRtStatus LrtAmlogicOptionsGetModelPath(LrtAmlogicOptions options,
-                                       const char** model_path);
+                                           const char** model_path);
 
 LiteRtStatus LrtAmlogicOptionsSetModelName(LrtAmlogicOptions options,
-                                       const char* model_name);
+                                           const char* model_name);
 LiteRtStatus LrtAmlogicOptionsGetModelName(LrtAmlogicOptions options,
-                                       const char** model_name);
+                                           const char** model_name);
 
 #ifdef __cplusplus
 }

@@ -18,60 +18,47 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <tuple>
 #include <utility>
 #include <vector>
-#include <dlfcn.h>
 
-#include "absl/container/flat_hash_map.h" // from @com_google_absl
-#include "absl/container/flat_hash_set.h" // from @com_google_absl
-#include "absl/strings/str_format.h"      // from @com_google_absl
-#include "absl/strings/string_view.h"     // from @com_google_absl
+#include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
+#include "absl/strings/str_format.h"       // from @com_google_absl
+#include "absl/strings/string_view.h"      // from @com_google_absl
 #include "litert/c/internal/litert_compiler_context.h"
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/internal/litert_logging_helper_with_compiler_context.h"
 #include "litert/c/litert_common.h"
-#include "litert/c/litert_opaque_options.h"
-#include "litert/c/litert_options.h"
+#include "litert/c/litert_model_types.h"
 #include "litert/c/litert_op_code.h"
 #include "litert/c/litert_op_options.h"
-#include "litert/c/litert_model_types.h"
+#include "litert/c/litert_opaque_options.h"
+#include "litert/c/litert_options.h"
 #include "litert/c/options/litert_amlogic_options.h"  // IWYU pragma: keep
-#include "litert/compiler/cc/litert_model.h"
-#include "litert/cc/internal/litert_handle.h"
-#include "litert/cc/internal/litert_op_options.h"
 #include "litert/cc/litert_element_type.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
-#include "litert/vendors/c/litert_compiler_plugin.h"
-#include "litert/vendors/c/litert_compiler_plugin_api.h"
+#include "litert/compiler/cc/litert_model.h"
+#include "litert/vendors/amlogic/compiler/node_binary_info.h"
 #include "litert/vendors/amlogic/core/aml_compiler_core_loader.h"
 #include "litert/vendors/amlogic/core/amlogic_dispatch_info.h"
-#include "litert/vendors/amlogic/compiler/node_binary_info.h"
-
-using LiteRtBufferId = uint32_t;
-using LiteRtContextHandleIdx = uint32_t;
-using WeightSharingMap =
-    absl::flat_hash_map<LiteRtBufferId, LiteRtContextHandleIdx>;
+#include "litert/vendors/c/litert_compiler_plugin.h"
+#include "litert/vendors/c/litert_compiler_plugin_api.h"
 
 namespace {
 
 constexpr char kPluginManufacturer[] = "Amlogic";
 constexpr LiteRtParamIndex kDefaultPartitionIndex = 0;
 
-// ADLA compile targets exposed via --soc_model / apply_plugin.
-// Keep this list aligned with aml_adla_get_chip_info() and
-// kCompileTargetSpecs (axi_sram_size) in tflite_to_convert.cc.
-constexpr std::pair<const char *, const char *> kPluginSocModels[] = {
-    {"c3", "c3"},
-    {"s5", "s5"},
-    {"t7c", "t7c"},
-    {"t3x", "t3x"},
-    {"s6", "s6"},
-    {"c4", "c4"},
-    {"a9", "a9"},
-    {"c5_0", "c5_0"},
-    {"c5_1", "c5_1"},
+// Amlogic product model names exposed via --soc_model / apply_plugin, mapped
+// to the internal ADLA compile targets (kCompileTargetSpecs in
+// tflite_to_convert.cc). Only the product names leave this file; the internal
+// target names are SDK-private. One internal target may serve several
+// products (e.g. C308L and C302X both compile for c3).
+constexpr std::pair<const char*, const char*> kPluginSocModels[] = {
+    {"A311D2", "t7c"},  {"S905X5", "s6"},   {"T968D4", "t3x"},
+    {"C308L", "c3"},    {"C302X", "c3"},    {"C302X2", "c4"},
+    {"C305X2", "c5_0"}, {"A311Y3", "a9"}, {"S928X", "s5"}
 };
 
 constexpr auto kNumPluginSocModels =
@@ -79,15 +66,16 @@ constexpr auto kNumPluginSocModels =
 
 // ADLA_LogLevel: VERBOSE=2, DEBUG=3, INFO=4, WARN=5, ERROR=6, FATAL=7.
 // 0 means compiler core reads AML_DELEGATE_LOG_LEVEL itself.
-// LiteRT Debug is more verbose than LiteRT Verbose, so the names do not line up.
-// Public option -> ADLA_LogLevel. off is FATAL so the core does not fall
-// back to the environment variable.
+// Preserve the LiteRT severity order: LiteRT Debug (-1) is MORE verbose than
+// Verbose (0), and lower ADLA_LogLevel values are more verbose (7 = off). So
+// Debug must map below Verbose. Off is FATAL so the core does not fall back to
+// the environment variable.
 uint32_t AdlaLogLevelFromAmlogicOption(LrtAmlogicOptionsLogLevel level) {
   switch (level) {
     case kLrtAmlogicLogLevelDebug:
-      return 3;
-    case kLrtAmlogicLogLevelVerbose:
       return 2;
+    case kLrtAmlogicLogLevelVerbose:
+      return 3;
     case kLrtAmlogicLogLevelInfo:
       return 4;
     case kLrtAmlogicLogLevelWarn:
@@ -131,52 +119,38 @@ int ToTfLiteBuiltinOp(LiteRtOpCode op_code) {
   return static_cast<int>(op_code);
 }
 
-int ToTfLiteType(litert::ElementType element_type) {
-  return static_cast<int>(element_type);
-}
-
-LiteRtStatus ToLiteRtStatus(AmlCompilerStatus status) {
-  switch (status) {
-  case kAmlCompilerStatusOk:
-    return kLiteRtStatusOk;
-  case kAmlCompilerStatusErrorInvalidArgument:
-    return kLiteRtStatusErrorInvalidArgument;
-  case kAmlCompilerStatusErrorRuntimeFailure:
-  default:
-    return kLiteRtStatusErrorRuntimeFailure;
-  }
-}
-
 // Reasons AML Partition will not select an op for NPU.
-// Add new enumerators here and handle them in GetAmlogicPartitionRejectReason().
+// Add new enumerators here and handle them in
+// GetAmlogicPartitionRejectReason().
 enum class AmlogicPartitionRejectReason {
   kNone = 0,
-  kUnsupportedOpcode,      // opcode denylist, leave on CPU
-  kNotInAllowlist,         // neither denylist nor ADLA allowlist
-  kDynamicTensorShape,     // unranked, or any dim < 0
+  kUnsupportedOpcode,   // opcode denylist, leave on CPU
+  kNotInAllowlist,      // neither denylist nor ADLA allowlist
+  kDynamicTensorShape,  // unranked, or any dim < 0
   kUnsupportedElementType,
-  kNonConstWeight,         // conv/fc filter is not a constant
+  kNonConstWeight,  // conv/fc filter is not a constant
 };
 
-const char *AmlogicPartitionRejectReasonName(AmlogicPartitionRejectReason reason) {
+const char* AmlogicPartitionRejectReasonName(
+    AmlogicPartitionRejectReason reason) {
   switch (reason) {
-  case AmlogicPartitionRejectReason::kNone:
-    return "none";
-  case AmlogicPartitionRejectReason::kUnsupportedOpcode:
-    return "unsupported_opcode";
-  case AmlogicPartitionRejectReason::kNotInAllowlist:
-    return "opcode_not_in_allowlist";
-  case AmlogicPartitionRejectReason::kDynamicTensorShape:
-    return "dynamic_tensor_shape";
-  case AmlogicPartitionRejectReason::kUnsupportedElementType:
-    return "unsupported_element_type";
-  case AmlogicPartitionRejectReason::kNonConstWeight:
-    return "non_const_weight";
+    case AmlogicPartitionRejectReason::kNone:
+      return "none";
+    case AmlogicPartitionRejectReason::kUnsupportedOpcode:
+      return "unsupported_opcode";
+    case AmlogicPartitionRejectReason::kNotInAllowlist:
+      return "opcode_not_in_allowlist";
+    case AmlogicPartitionRejectReason::kDynamicTensorShape:
+      return "dynamic_tensor_shape";
+    case AmlogicPartitionRejectReason::kUnsupportedElementType:
+      return "unsupported_element_type";
+    case AmlogicPartitionRejectReason::kNonConstWeight:
+      return "non_const_weight";
   }
   return "unknown";
 }
 
-bool OpcodeInList(LiteRtOpCode code, const LiteRtOpCode *ops, size_t n) {
+bool OpcodeInList(LiteRtOpCode code, const LiteRtOpCode* ops, size_t n) {
   for (size_t i = 0; i < n; ++i) {
     if (ops[i] == code) {
       return true;
@@ -191,6 +165,18 @@ constexpr LiteRtOpCode kAmlogicRejectedOpcodes[] = {
     kLiteRtOpCodeTflConv3dTranspose,
     // CUSTOM stays off NPU until custom code and custom options are forwarded.
     kLiteRtOpCodeTflCustom,
+    // No compiler-context option getters upstream yet; leave on CPU until
+    // LiteRtCompilerContext grows the getters (then re-add ParseOpParams).
+    // Cast, ArgMax, ArgMin, Shape, Unique and L2Normalization need no
+    // getters: their option fields are tensor types, derived in
+    // node_binary_info.cc from the tensors.
+    kLiteRtOpCodeTflReduceProd,
+    kLiteRtOpCodeTflLstm,
+    kLiteRtOpCodeTflRnn,
+    kLiteRtOpCodeTflUnidirectionalSequenceRnn,
+    kLiteRtOpCodeTflBidirectionalSequenceRnn,
+    kLiteRtOpCodeTflUnidirectionalSequenceLstm,
+    kLiteRtOpCodeTflBidirectionalSequenceLstm,
 };
 
 // ADLA TFLite allowlist from Amlogic_NPU_Support_Operator_List CN v0.1
@@ -312,20 +298,20 @@ constexpr LiteRtOpCode kAmlogicSupportedOpcodes[] = {
 };
 
 bool IsAmlogicRejectedOpcode(LiteRtOpCode code) {
-  return OpcodeInList(code, kAmlogicRejectedOpcodes,
-                      sizeof(kAmlogicRejectedOpcodes) /
-                          sizeof(kAmlogicRejectedOpcodes[0]));
+  return OpcodeInList(
+      code, kAmlogicRejectedOpcodes,
+      sizeof(kAmlogicRejectedOpcodes) / sizeof(kAmlogicRejectedOpcodes[0]));
 }
 
 bool IsAmlogicSupportedOpcode(LiteRtOpCode code) {
-  return OpcodeInList(code, kAmlogicSupportedOpcodes,
-                      sizeof(kAmlogicSupportedOpcodes) /
-                          sizeof(kAmlogicSupportedOpcodes[0]));
+  return OpcodeInList(
+      code, kAmlogicSupportedOpcodes,
+      sizeof(kAmlogicSupportedOpcodes) / sizeof(kAmlogicSupportedOpcodes[0]));
 }
 
 // True if the tensor is unranked or has a dynamic dimension (typically -1).
 // Rank-0 scalars have an empty dim list and are not treated as dynamic.
-bool TensorHasDynamicDims(const litert::compiler::Tensor &tensor) {
+bool TensorHasDynamicDims(const litert::compiler::Tensor& tensor) {
   if (tensor.TypeId() != kLiteRtRankedTensorType) {
     return true;
   }
@@ -342,8 +328,8 @@ bool TensorHasDynamicDims(const litert::compiler::Tensor &tensor) {
 }
 
 template <typename TensorList>
-bool AnyTensorHasDynamicDims(const TensorList &tensors) {
-  for (const auto &tensor : tensors) {
+bool AnyTensorHasDynamicDims(const TensorList& tensors) {
+  for (const auto& tensor : tensors) {
     if (TensorHasDynamicDims(tensor)) {
       return true;
     }
@@ -354,7 +340,7 @@ bool AnyTensorHasDynamicDims(const TensorList &tensors) {
 // CONV_2D, DEPTHWISE_CONV_2D, TRANSPOSE_CONV and FULLY_CONNECTED share one
 // filter slot (input 1). NPU compile bakes that filter with
 // AmlTensorSetConstData. If it is not constant, leave the op on CPU.
-bool FilterWeightIsNonConstant(const litert::compiler::Op &op) {
+bool FilterWeightIsNonConstant(const litert::compiler::Op& op) {
   switch (op.Code()) {
     case kLiteRtOpCodeTflConv2d:
     case kLiteRtOpCodeTflDepthwiseConv2d:
@@ -389,8 +375,8 @@ bool IsAmlogicSupportedElementType(litert::ElementType element_type) {
 }
 
 template <typename TensorList>
-bool AnyUnsupportedElementType(const TensorList &tensors) {
-  for (const auto &tensor : tensors) {
+bool AnyUnsupportedElementType(const TensorList& tensors) {
+  for (const auto& tensor : tensors) {
     if (TensorHasDynamicDims(tensor)) {
       continue;
     }
@@ -404,7 +390,8 @@ bool AnyUnsupportedElementType(const TensorList &tensors) {
 // Extension window for NPU-unsupported ops. First match wins; do not PushOp.
 // Opcode support: denylist first, then ADLA allowlist. Unknown opcodes log
 // and stay on CPU.
-AmlogicPartitionRejectReason GetAmlogicPartitionRejectReason(const litert::compiler::Op &op) {
+AmlogicPartitionRejectReason GetAmlogicPartitionRejectReason(
+    const litert::compiler::Op& op) {
   const LiteRtOpCode opcode = op.Code();
   if (IsAmlogicRejectedOpcode(opcode)) {
     return AmlogicPartitionRejectReason::kUnsupportedOpcode;
@@ -426,8 +413,8 @@ AmlogicPartitionRejectReason GetAmlogicPartitionRejectReason(const litert::compi
   return AmlogicPartitionRejectReason::kNone;
 }
 
-std::optional<const char *> FindSocModel(absl::string_view soc_model_name) {
-  for (auto i = 0; i < kNumPluginSocModels; ++i) {
+std::optional<const char*> FindSocModel(absl::string_view soc_model_name) {
+  for (size_t i = 0; i < kNumPluginSocModels; ++i) {
     if (soc_model_name == kPluginSocModels[i].first) {
       return kPluginSocModels[i].second;
     }
@@ -435,92 +422,11 @@ std::optional<const char *> FindSocModel(absl::string_view soc_model_name) {
   return std::nullopt;
 }
 
-LiteRtStatus CheckIr(AmlCompilerStatus status, const char *what) {
-  if (status == kAmlCompilerStatusOk) {
-    return kLiteRtStatusOk;
-  }
-  LITERT_LOG(LITERT_ERROR, "%s failed status=%d", what,
-             static_cast<int>(status));
-  return ToLiteRtStatus(status);
-}
-
 using AmlogicTensorMap = absl::flat_hash_map<LiteRtTensor, AmlTensor>;
 
-LiteRtStatus FillAmlogicTensor(AmlTensor t, const litert::compiler::Tensor &tensor,
-                           bool copy_const_weights, int aml_index) {
-  const aml_compiler_core::FuncTable* api = aml_compiler_core::Funcs(true);
-  if (api == nullptr) {
-    return kLiteRtStatusErrorRuntimeFailure;
-  }
-  LiteRtStatus st =
-      CheckIr(api->AmlTensorSetName(t, std::string(tensor.Name()).c_str()),
-              "AmlTensorSetName");
-  if (st != kLiteRtStatusOk) {
-    return st;
-  }
-  st =       CheckIr(api->AmlTensorSetDtype(t, ToTfLiteType(tensor.ElementType())),
-               "AmlTensorSetDtype");
-  if (st != kLiteRtStatusOk) {
-    return st;
-  }
-  // Do not use LiteRT TensorIndex(): CloneTo copies decomp-local indices
-  // (0/1/2) into the inlined main graph, so multiple tensors collide.
-  st =       CheckIr(api->AmlTensorSetIndex(t, aml_index), "AmlTensorSetIndex");
-  if (st != kLiteRtStatusOk) {
-    return st;
-  }
-  auto ranked_type_or = tensor.RankedTensorType();
-  if (ranked_type_or) {
-    auto dims = ranked_type_or->Layout().Dimensions();
-    std::vector<int> dim_vec(dims.begin(), dims.end());
-    if (!dim_vec.empty()) {
-      st =       CheckIr(api->AmlTensorSetDims(t, dim_vec.data(),
-                                    static_cast<uint32_t>(dim_vec.size())),
-                   "AmlTensorSetDims");
-      if (st != kLiteRtStatusOk) {
-        return st;
-      }
-    }
-  }
-  std::vector<int> zp;
-  std::vector<float> scale;
-  if (tensor.QTypeId() == kLiteRtQuantizationPerTensor) {
-    LiteRtQuantizationPerTensor per_tensor = tensor.PerTensorQuantization();
-    zp.push_back(static_cast<int>(per_tensor.zero_point));
-    scale.push_back(per_tensor.scale);
-  } else if (tensor.QTypeId() == kLiteRtQuantizationPerChannel) {
-    LiteRtQuantizationPerChannel per_channel =
-        tensor.PerChannelQuantization();
-    for (int num = 0; num < per_channel.num_channels; num++) {
-      zp.push_back(static_cast<int>(per_channel.zero_points[num]));
-      scale.push_back(per_channel.scales[num]);
-    }
-  }
-  if (!zp.empty() || !scale.empty()) {
-    st =     CheckIr(api->AmlTensorSetQuant(t, zp.empty() ? nullptr : zp.data(),
-                                   static_cast<uint32_t>(zp.size()),
-                                   scale.empty() ? nullptr : scale.data(),
-                                   static_cast<uint32_t>(scale.size())),
-                 "AmlTensorSetQuant");
-    if (st != kLiteRtStatusOk) {
-      return st;
-    }
-  }
-  if (copy_const_weights && !tensor.DefiningOp().has_value() &&
-      tensor.HasWeights()) {
-    auto bytes = tensor.Weights().Bytes();
-    st = CheckIr(api->AmlTensorSetConstData(t, bytes.data(), bytes.size()),
-                 "AmlTensorSetConstData");
-    if (st != kLiteRtStatusOk) {
-      return st;
-    }
-  }
-  return kLiteRtStatusOk;
-}
-
-LiteRtStatus EnsureTensor(AmlGraph graph, AmlogicTensorMap *tensors,
-                          const litert::compiler::Tensor &tensor,
-                          bool copy_const_weights, AmlTensor *out) {
+LiteRtStatus EnsureTensor(AmlGraph graph, AmlogicTensorMap* tensors,
+                          const litert::compiler::Tensor& tensor,
+                          bool copy_const_weights, AmlTensor* out) {
   const aml_compiler_core::FuncTable* api = aml_compiler_core::Funcs(true);
   if (api == nullptr) {
     return kLiteRtStatusErrorRuntimeFailure;
@@ -531,9 +437,9 @@ LiteRtStatus EnsureTensor(AmlGraph graph, AmlogicTensorMap *tensors,
     if (copy_const_weights && !tensor.DefiningOp().has_value() &&
         tensor.HasWeights()) {
       auto bytes = tensor.Weights().Bytes();
-      LiteRtStatus st =
-          CheckIr(api->AmlTensorSetConstData(it->second, bytes.data(), bytes.size()),
-                  "AmlTensorSetConstData");
+      LiteRtStatus st = CheckIr(
+          api->AmlTensorSetConstData(it->second, bytes.data(), bytes.size()),
+          "AmlTensorSetConstData");
       if (st != kLiteRtStatusOk) {
         return st;
       }
@@ -542,12 +448,12 @@ LiteRtStatus EnsureTensor(AmlGraph graph, AmlogicTensorMap *tensors,
     return kLiteRtStatusOk;
   }
   AmlTensor t = nullptr;
-  LiteRtStatus st =       CheckIr(api->AmlTensorCreate(graph, &t), "AmlTensorCreate");
+  LiteRtStatus st = CheckIr(api->AmlTensorCreate(graph, &t), "AmlTensorCreate");
   if (st != kLiteRtStatusOk) {
     return st;
   }
   const int aml_index = static_cast<int>(tensors->size());
-  st = FillAmlogicTensor(t, tensor, copy_const_weights, aml_index);
+  st = FillAmlogicTensor(api, t, tensor, copy_const_weights, aml_index);
   if (st != kLiteRtStatusOk) {
     return st;
   }
@@ -556,32 +462,32 @@ LiteRtStatus EnsureTensor(AmlGraph graph, AmlogicTensorMap *tensors,
   return kLiteRtStatusOk;
 }
 
-LiteRtStatus FillAmlogicGraphIo(const litert::compiler::Subgraph &subgraph, AmlGraph graph,
-                            AmlogicTensorMap *tensors) {
+LiteRtStatus FillAmlogicGraphIo(const litert::compiler::Subgraph& subgraph,
+                                AmlGraph graph, AmlogicTensorMap* tensors) {
   const aml_compiler_core::FuncTable* api = aml_compiler_core::Funcs(true);
   if (api == nullptr) {
     return kLiteRtStatusErrorRuntimeFailure;
   }
-  for (const auto &tensor : subgraph.Inputs()) {
+  for (const auto& tensor : subgraph.Inputs()) {
     AmlTensor t = nullptr;
     LiteRtStatus st =
         EnsureTensor(graph, tensors, tensor, /*copy_const_weights=*/false, &t);
     if (st != kLiteRtStatusOk) {
       return st;
     }
-    st =       CheckIr(api->AmlGraphAddInput(graph, t), "AmlGraphAddInput");
+    st = CheckIr(api->AmlGraphAddInput(graph, t), "AmlGraphAddInput");
     if (st != kLiteRtStatusOk) {
       return st;
     }
   }
-  for (const auto &tensor : subgraph.Outputs()) {
+  for (const auto& tensor : subgraph.Outputs()) {
     AmlTensor t = nullptr;
     LiteRtStatus st =
         EnsureTensor(graph, tensors, tensor, /*copy_const_weights=*/false, &t);
     if (st != kLiteRtStatusOk) {
       return st;
     }
-    st =       CheckIr(api->AmlGraphAddOutput(graph, t), "AmlGraphAddOutput");
+    st = CheckIr(api->AmlGraphAddOutput(graph, t), "AmlGraphAddOutput");
     if (st != kLiteRtStatusOk) {
       return st;
     }
@@ -593,8 +499,8 @@ LiteRtStatus FillAmlogicGraphIo(const litert::compiler::Subgraph &subgraph, AmlG
 // dense payload (see ExpandSparseConstant). Attach those bytes to the output
 // tensor and do not emit a DENSIFY node, so the next op receives
 // element_count * element_size (float16 = element_count * 2).
-LiteRtStatus FoldDensifyConst(const litert::compiler::Op &op, AmlGraph graph,
-                              AmlogicTensorMap *tensors) {
+LiteRtStatus FoldDensifyConst(const litert::compiler::Op& op, AmlGraph graph,
+                              AmlogicTensorMap* tensors) {
   const aml_compiler_core::FuncTable* api = aml_compiler_core::Funcs(true);
   if (api == nullptr) {
     return kLiteRtStatusErrorRuntimeFailure;
@@ -606,8 +512,8 @@ LiteRtStatus FoldDensifyConst(const litert::compiler::Op &op, AmlGraph graph,
                "DENSIFY requires one constant input and one output");
     return kLiteRtStatusErrorInvalidArgument;
   }
-  const auto &in = inputs[0];
-  const auto &out = outputs[0];
+  const auto& in = inputs[0];
+  const auto& out = outputs[0];
   auto out_type = out.RankedTensorType();
   if (!out_type) {
     return out_type.Error().Status();
@@ -619,8 +525,7 @@ LiteRtStatus FoldDensifyConst(const litert::compiler::Op &op, AmlGraph graph,
   const absl::Span<const uint8_t> bytes = in.Weights().Bytes();
   if (bytes.size() != *dense_size) {
     const std::string tensor_name(out.Name());
-    LITERT_LOG(LITERT_ERROR,
-               "DENSIFY '%s' const size %zu != dense size %zu",
+    LITERT_LOG(LITERT_ERROR, "DENSIFY '%s' const size %zu != dense size %zu",
                tensor_name.c_str(), bytes.size(), *dense_size);
     return kLiteRtStatusErrorInvalidArgument;
   }
@@ -636,14 +541,15 @@ LiteRtStatus FoldDensifyConst(const litert::compiler::Op &op, AmlGraph graph,
     return st;
   }
   const std::string tensor_name(out.Name());
-  LITERT_LOG(LITERT_INFO,
-             "DENSIFY folded to const '%s': data_size=%zu",
+  LITERT_LOG(LITERT_INFO, "DENSIFY folded to const '%s': data_size=%zu",
              tensor_name.c_str(), bytes.size());
   return kLiteRtStatusOk;
 }
 
-LiteRtStatus ConvertOpToAmlogicNode(const litert::compiler::Op &op, int node_index,
-                                AmlGraph graph, AmlogicTensorMap *tensors) {
+LiteRtStatus ConvertOpToAmlogicNode(const litert::compiler::Op& op,
+                                    int node_index,
+                                    const LiteRtCompilerContext* ctx,
+                                    AmlGraph graph, AmlogicTensorMap* tensors) {
   const aml_compiler_core::FuncTable* api = aml_compiler_core::Funcs(true);
   if (api == nullptr) {
     return kLiteRtStatusErrorRuntimeFailure;
@@ -654,15 +560,15 @@ LiteRtStatus ConvertOpToAmlogicNode(const litert::compiler::Op &op, int node_ind
   }
   AmlNode node = nullptr;
   LiteRtStatus st =
-      CheckIr(api->AmlNodeCreate(graph, ToTfLiteBuiltinOp(op.Code()), node_index,
-                            &node),
+      CheckIr(api->AmlNodeCreate(graph, ToTfLiteBuiltinOp(op.Code()),
+                                 node_index, &node),
               "AmlNodeCreate");
   if (st != kLiteRtStatusOk) {
     return st;
   }
 
   LiteRtStatus parse_status =
-      ParseOpParams(node, ToTfLiteBuiltinOp(op.Code()), op.Get());
+      ParseOpParams(ctx, node, ToTfLiteBuiltinOp(op.Code()), op.Get());
   if (parse_status != kLiteRtStatusOk) {
     LITERT_LOG(LITERT_ERROR,
                "ParseOpParams failed for op_code=%d node_index=%d status=%d",
@@ -677,13 +583,13 @@ LiteRtStatus ConvertOpToAmlogicNode(const litert::compiler::Op &op, int node_ind
   bool quant_dim_set = false;
   int32_t fallback_quant_dim = 0;
   bool have_fallback_quant_dim = false;
-  for (const auto &tensor : op.Inputs()) {
+  for (const auto& tensor : op.Inputs()) {
     AmlTensor t = nullptr;
     st = EnsureTensor(graph, tensors, tensor, /*copy_const_weights=*/true, &t);
     if (st != kLiteRtStatusOk) {
       return st;
     }
-    st =       CheckIr(api->AmlNodeAddInput(node, t), "AmlNodeAddInput");
+    st = CheckIr(api->AmlNodeAddInput(node, t), "AmlNodeAddInput");
     if (st != kLiteRtStatusOk) {
       return st;
     }
@@ -694,7 +600,7 @@ LiteRtStatus ConvertOpToAmlogicNode(const litert::compiler::Op &op, int node_ind
         tensor.PerChannelQuantization().quantized_dimension;
     if (tensor.HasWeights() && !quant_dim_set) {
       st = CheckIr(api->AmlNodeSetParamI(node, "quantized_dimension",
-                                    static_cast<int>(quantized_dimension)),
+                                         static_cast<int>(quantized_dimension)),
                    "AmlNodeSetParamI quantized_dimension");
       if (st != kLiteRtStatusOk) {
         return st;
@@ -707,19 +613,19 @@ LiteRtStatus ConvertOpToAmlogicNode(const litert::compiler::Op &op, int node_ind
   }
   if (!quant_dim_set && have_fallback_quant_dim) {
     st = CheckIr(api->AmlNodeSetParamI(node, "quantized_dimension",
-                                  static_cast<int>(fallback_quant_dim)),
+                                       static_cast<int>(fallback_quant_dim)),
                  "AmlNodeSetParamI quantized_dimension");
     if (st != kLiteRtStatusOk) {
       return st;
     }
   }
-  for (const auto &tensor : op.Outputs()) {
+  for (const auto& tensor : op.Outputs()) {
     AmlTensor t = nullptr;
     st = EnsureTensor(graph, tensors, tensor, /*copy_const_weights=*/false, &t);
     if (st != kLiteRtStatusOk) {
       return st;
     }
-    st =       CheckIr(api->AmlNodeAddOutput(node, t), "AmlNodeAddOutput");
+    st = CheckIr(api->AmlNodeAddOutput(node, t), "AmlNodeAddOutput");
     if (st != kLiteRtStatusOk) {
       return st;
     }
@@ -727,12 +633,12 @@ LiteRtStatus ConvertOpToAmlogicNode(const litert::compiler::Op &op, int node_ind
   return kLiteRtStatusOk;
 }
 
-LiteRtStatus FillAmlogicGraphNodes(const litert::compiler::Subgraph &subgraph, AmlGraph graph,
-                               AmlogicTensorMap *tensors) {
+LiteRtStatus FillAmlogicGraphNodes(const litert::compiler::Subgraph& subgraph,
+                                   AmlGraph graph, AmlogicTensorMap* tensors) {
   int node_index = 0;
-  for (const auto &op : subgraph.Ops()) {
-    LiteRtStatus status =
-        ConvertOpToAmlogicNode(op, node_index++, graph, tensors);
+  for (const auto& op : subgraph.Ops()) {
+    LiteRtStatus status = ConvertOpToAmlogicNode(
+        op, node_index++, subgraph.Context(), graph, tensors);
     if (status != kLiteRtStatusOk) {
       return status;
     }
@@ -740,13 +646,17 @@ LiteRtStatus FillAmlogicGraphNodes(const litert::compiler::Subgraph &subgraph, A
   return kLiteRtStatusOk;
 }
 
-}
+}  // namespace
 
 // Plugins can hold state.
 //
 // Configurations
 //
-struct LiteRtCompiledResultT {
+// class (not struct) to match the `typedef class LiteRtCompiledResultT*`
+// forward declaration that LITERT_DEFINE_HANDLE expands to; -Wmismatched-tags
+// otherwise fires. broadcom's plugin does the same.
+class LiteRtCompiledResultT {
+ public:
   std::vector<std::vector<char>> context_bin;
   std::vector<std::string> graph_names;
   // byte_code_index[i] is the bytecode module for call i. AML emits one module.
@@ -773,8 +683,8 @@ class LiteRtCompilerPluginT {
     }
 
     LiteRtOpaqueOptions opaque_options = nullptr;
-    if (compiler_context_->get_opaque_options(litert_options, &opaque_options) !=
-            kLiteRtStatusOk ||
+    if (compiler_context_->get_opaque_options(
+            litert_options, &opaque_options) != kLiteRtStatusOk ||
         opaque_options == nullptr) {
       return;
     }
@@ -787,7 +697,7 @@ class LiteRtCompilerPluginT {
       return;
     }
     if (LrtCreateAmlogicOptionsFromToml(static_cast<const char*>(payload),
-                                    &aml_options_) != kLiteRtStatusOk) {
+                                        &aml_options_) != kLiteRtStatusOk) {
       aml_options_ = nullptr;
     }
   }
@@ -804,15 +714,15 @@ class LiteRtCompilerPluginT {
       }
     }
     // Unnamed models must not share one default, or later compiles overwrite
-    // earlier ADLA files.
-    static std::atomic<int> next_id{0};
-    return absl::StrFormat("aml_model_%d", next_id.fetch_add(1));
+    // earlier ADLA files. The counter is per plugin instance, not global.
+    return absl::StrFormat("aml_model_%d", next_default_model_id_.fetch_add(1));
   }
 
   uint32_t GetCompilerLogLevel() const {
     if (aml_options_ != nullptr) {
       LrtAmlogicOptionsLogLevel level;
-      if (LrtAmlogicOptionsGetLogLevel(aml_options_, &level) == kLiteRtStatusOk) {
+      if (LrtAmlogicOptionsGetLogLevel(aml_options_, &level) ==
+          kLiteRtStatusOk) {
         return AdlaLogLevelFromAmlogicOption(level);
       }
     }
@@ -847,8 +757,19 @@ class LiteRtCompilerPluginT {
   LrtAmlogicOptions aml_options_ = nullptr;
   absl::flat_hash_set<LiteRtSubgraph> partitioned_subgraphs_;
   int partition_subgraph_count_ = 0;
+  mutable std::atomic<int> next_default_model_id_{0};
 };
-extern "C" LiteRtStatus LiteRtGetCompilerPluginVersion(LiteRtApiVersion *api_version) {
+
+// All plugin entry points except LiteRtCompilerPluginQueryInterface are plain
+// C++ functions inside this anonymous namespace: the host resolves them
+// through the function table returned by QueryInterface (whose typedefs carry
+// the C language linkage), so they must not leak from the .so. Note they must
+// NOT be declared `extern "C"`: compilers keep C-language-linkage symbols
+// external even inside an anonymous namespace. intel/mediatek/qualcomm plugins
+// use the same plain-C++ entry style.
+namespace {
+
+LiteRtStatus LiteRtGetCompilerPluginVersion(LiteRtApiVersion* api_version) {
   if (api_version == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
   }
@@ -858,13 +779,13 @@ extern "C" LiteRtStatus LiteRtGetCompilerPluginVersion(LiteRtApiVersion *api_ver
   return kLiteRtStatusOk;
 }
 
-extern "C" const char *LiteRtGetCompilerPluginSocManufacturer() {
+const char* LiteRtGetCompilerPluginSocManufacturer() {
   return kPluginManufacturer;
 }
 
-extern "C" LiteRtStatus LiteRtGetCompilerPluginSupportedHardware(
+LiteRtStatus LiteRtGetCompilerPluginSupportedHardware(
     LiteRtCompilerPlugin compiler_plugin,
-    LiteRtHwAccelerators *supported_hardware) {
+    LiteRtHwAccelerators* supported_hardware) {
   if (!compiler_plugin || !supported_hardware) {
     return kLiteRtStatusErrorInvalidArgument;
   }
@@ -872,9 +793,9 @@ extern "C" LiteRtStatus LiteRtGetCompilerPluginSupportedHardware(
   return kLiteRtStatusOk;
 }
 
-extern "C" LiteRtStatus LiteRtGetNumCompilerPluginSupportedSocModels(
+LiteRtStatus LiteRtGetNumCompilerPluginSupportedSocModels(
     LiteRtCompilerPlugin compiler_plugin,
-    LiteRtParamIndex *num_supported_soc_models) {
+    LiteRtParamIndex* num_supported_soc_models) {
   LITERT_LOG(LITERT_DEBUG,
              "[AML] LiteRtGetNumCompilerPluginSupportedSocModels enter");
   if (!compiler_plugin || !num_supported_soc_models) {
@@ -884,22 +805,23 @@ extern "C" LiteRtStatus LiteRtGetNumCompilerPluginSupportedSocModels(
   return kLiteRtStatusOk;
 }
 
-extern "C" LiteRtStatus LiteRtGetCompilerPluginSupportedSocModel(
+LiteRtStatus LiteRtGetCompilerPluginSupportedSocModel(
     LiteRtCompilerPlugin compiler_plugin, LiteRtParamIndex soc_model_idx,
-    const char **soc_model_name) {
+    const char** soc_model_name) {
   LITERT_LOG(LITERT_DEBUG,
              "[AML] LiteRtGetCompilerPluginSupportedSocModel enter");
   if (!compiler_plugin || !soc_model_name) {
     return kLiteRtStatusErrorInvalidArgument;
   }
-  if (soc_model_idx < 0 || soc_model_idx >= kNumPluginSocModels) {
+  // LiteRtParamIndex is size_t; only the upper bound needs checking.
+  if (soc_model_idx >= kNumPluginSocModels) {
     return kLiteRtStatusErrorInvalidArgument;
   }
   *soc_model_name = kPluginSocModels[soc_model_idx].first;
   return kLiteRtStatusOk;
 }
 
-extern "C" LiteRtStatus LiteRtGetCompilerPluginSDKVersion(
+LiteRtStatus LiteRtGetCompilerPluginSDKVersion(
     LiteRtCompilerPlugin compiler_plugin, const char** sdk_version) {
   if (compiler_plugin == nullptr || sdk_version == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
@@ -925,9 +847,9 @@ extern "C" LiteRtStatus LiteRtGetCompilerPluginSDKVersion(
 // Compiled Result Definition
 //
 
-extern "C" LiteRtStatus LiteRtGetCompiledResultByteCode(
+LiteRtStatus LiteRtGetCompiledResultByteCode(
     LiteRtCompiledResult compiled_result, LiteRtParamIndex byte_code_idx,
-    const void **byte_code, size_t *byte_code_size) {
+    const void** byte_code, size_t* byte_code_size) {
   LITERT_LOG(LITERT_DEBUG, "[AML] LiteRtGetCompiledResultByteCode enter");
   if (!compiled_result || !byte_code || !byte_code_size) {
     return kLiteRtStatusErrorInvalidArgument;
@@ -941,10 +863,10 @@ extern "C" LiteRtStatus LiteRtGetCompiledResultByteCode(
   return kLiteRtStatusOk;
 }
 
-extern "C" LiteRtStatus LiteRtGetCompiledResultCallInfo(
+LiteRtStatus LiteRtGetCompiledResultCallInfo(
     LiteRtCompiledResult compiled_result, LiteRtParamIndex call_idx,
-    const void **call_info, size_t *call_info_size,
-    LiteRtParamIndex *byte_code_idx) {
+    const void** call_info, size_t* call_info_size,
+    LiteRtParamIndex* byte_code_idx) {
   if (!compiled_result || !call_info || !call_info_size || !byte_code_idx) {
     return kLiteRtStatusErrorInvalidArgument;
   }
@@ -960,8 +882,8 @@ extern "C" LiteRtStatus LiteRtGetCompiledResultCallInfo(
   return kLiteRtStatusOk;
 }
 
-extern "C" LiteRtStatus LiteRtGetNumCompiledResultCalls(
-    LiteRtCompiledResult compiled_result, LiteRtParamIndex *num_calls) {
+LiteRtStatus LiteRtGetNumCompiledResultCalls(
+    LiteRtCompiledResult compiled_result, LiteRtParamIndex* num_calls) {
   if (!compiled_result || !num_calls) {
     return kLiteRtStatusErrorInvalidArgument;
   }
@@ -969,12 +891,12 @@ extern "C" LiteRtStatus LiteRtGetNumCompiledResultCalls(
   return kLiteRtStatusOk;
 }
 
-extern "C" void LiteRtDestroyCompiledResult(LiteRtCompiledResult compiled_result) {
+void LiteRtDestroyCompiledResult(LiteRtCompiledResult compiled_result) {
   delete compiled_result;
 }
 
-extern "C" LiteRtStatus LiteRtCompiledResultNumByteCodeModules(
-    LiteRtCompiledResult compiled_result, LiteRtParamIndex *num_byte_code) {
+LiteRtStatus LiteRtCompiledResultNumByteCodeModules(
+    LiteRtCompiledResult compiled_result, LiteRtParamIndex* num_byte_code) {
   if (!compiled_result || !num_byte_code) {
     return kLiteRtStatusErrorInvalidArgument;
   }
@@ -982,7 +904,7 @@ extern "C" LiteRtStatus LiteRtCompiledResultNumByteCodeModules(
   return kLiteRtStatusOk;
 }
 
-extern "C" LiteRtStatus LiteRtCreateCompilerPlugin(
+LiteRtStatus LiteRtCreateCompilerPlugin(
     const LiteRtCompilerContext* compiler_context,
     LiteRtCompilerPlugin* compiler_plugin, LiteRtEnvironmentOptions env,
     LiteRtOptions options) {
@@ -996,14 +918,14 @@ extern "C" LiteRtStatus LiteRtCreateCompilerPlugin(
   return kLiteRtStatusOk;
 }
 
-extern "C" void LiteRtDestroyCompilerPlugin(LiteRtCompilerPlugin compiler_plugin) {
+void LiteRtDestroyCompilerPlugin(LiteRtCompilerPlugin compiler_plugin) {
   delete compiler_plugin;
 }
 
-extern "C" LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
-                                                      const char *soc_model,
-                                                      LiteRtSubgraph subgraph,
-                                                      LiteRtOpList selected_ops) {
+LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
+                                           const char* soc_model,
+                                           LiteRtSubgraph subgraph,
+                                           LiteRtOpList selected_ops) {
   if (compiler_plugin == nullptr || compiler_plugin->ctx() == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
   }
@@ -1011,32 +933,33 @@ extern "C" LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compi
 
   litert::compiler::Subgraph graph(compiler_plugin->ctx(), subgraph);
 
-  LITERT_LOG(LITERT_INFO, "Starting AML Partitioning");
+  LITERT_LOG(LITERT_DEBUG, "Starting AML Partitioning");
 
-  for (const auto &op : graph.Ops()) {
+  for (const auto& op : graph.Ops()) {
     // odml.npu_call is owned by PartitionModel. Vendor code cannot rename it
     // without LiteRT Core, so leave every composite on the framework path.
     if (op.Is(kLiteRtOpCodeShloComposite)) {
       continue;
     }
-    const AmlogicPartitionRejectReason reject = GetAmlogicPartitionRejectReason(op);
+    const AmlogicPartitionRejectReason reject =
+        GetAmlogicPartitionRejectReason(op);
     if (reject != AmlogicPartitionRejectReason::kNone) {
-      LITERT_LOG(LITERT_DEBUG,
-                 "AML skip op_code=%d reason=%s (leave on CPU)",
+      LITERT_LOG(LITERT_DEBUG, "AML skip op_code=%d reason=%s (leave on CPU)",
                  static_cast<int>(op.Code()),
                  AmlogicPartitionRejectReasonName(reject));
       continue;
     }
-    LiteRtPushOp(selected_ops, op.Get(), kDefaultPartitionIndex);
+    LITERT_RETURN_IF_ERROR(compiler_plugin->ctx()->push_op(
+        selected_ops, op.Get(), kDefaultPartitionIndex));
   }
 
   return kLiteRtStatusOk;
 }
 
-extern "C" LiteRtStatus LiteRtCompilerPluginCompile(
-    LiteRtCompilerPlugin compiler_plugin, const char *soc_model,
-    LiteRtModel partitions, LiteRtCompiledResult *compiled_result) {
-  auto *plugin = compiler_plugin;
+LiteRtStatus LiteRtCompilerPluginCompile(
+    LiteRtCompilerPlugin compiler_plugin, const char* soc_model,
+    LiteRtModel partitions, LiteRtCompiledResult* compiled_result) {
+  auto* plugin = compiler_plugin;
   if (plugin == nullptr || plugin->ctx() == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
   }
@@ -1057,7 +980,7 @@ extern "C" LiteRtStatus LiteRtCompilerPluginCompile(
 
   // Online: soc_model is often unset → keep empty so FinalizeAndCompile /
   // ApplyCompileTargetConfig queries the device via aml_adla_get_chip_info().
-  // Do NOT default to kPluginSocModels[0] ("c3").
+  // Do NOT default to kPluginSocModels[0] ("A311D2").
   std::string compile_target;
   if (soc_model != nullptr && soc_model[0] != '\0') {
     auto resolved_target = FindSocModel(soc_model);
@@ -1067,7 +990,7 @@ extern "C" LiteRtStatus LiteRtCompilerPluginCompile(
     }
     compile_target = *resolved_target;
   }
-  LITERT_LOG(LITERT_INFO, "AML compile target (soc_model): %s",
+  LITERT_LOG(LITERT_DEBUG, "AML compile target (soc_model): %s",
              compile_target.empty() ? "(empty, device query)"
                                     : compile_target.c_str());
 
@@ -1082,7 +1005,8 @@ extern "C" LiteRtStatus LiteRtCompilerPluginCompile(
     return kLiteRtStatusErrorRuntimeFailure;
   }
 
-  for (int partition_idx = 0; partition_idx < num_partitions; ++partition_idx) {
+  for (LiteRtParamIndex partition_idx = 0; partition_idx < num_partitions;
+       ++partition_idx) {
     auto subgraph_or = model.Subgraph(partition_idx);
     if (!subgraph_or) {
       api->AmlContextDestroy(ctx);
@@ -1090,12 +1014,15 @@ extern "C" LiteRtStatus LiteRtCompilerPluginCompile(
     }
     auto subgraph = std::move(*subgraph_or);
     LITERT_LOG(LITERT_DEBUG, "==============================");
-    LITERT_LOG(LITERT_DEBUG, "Subgraph index: %d", partition_idx);
-    std::string &entry_point_name = result->graph_names.emplace_back();
-    entry_point_name = absl::StrFormat(kAmlogicPartitionCallInfoFmt, partition_idx);
+    LITERT_LOG(LITERT_DEBUG, "Subgraph index: %d",
+               static_cast<int>(partition_idx));
+    std::string& entry_point_name = result->graph_names.emplace_back();
+    entry_point_name = absl::StrFormat(kAmlogicPartitionCallInfoFmt,
+                                       static_cast<int>(partition_idx));
 
     AmlGraph graph = nullptr;
-    LiteRtStatus       ir_status = CheckIr(api->AmlGraphCreate(ctx, &graph), "AmlGraphCreate");
+    LiteRtStatus ir_status =
+        CheckIr(api->AmlGraphCreate(ctx, &graph), "AmlGraphCreate");
     if (ir_status == kLiteRtStatusOk) {
       ir_status = CheckIr(api->AmlGraphSetTarget(graph, compile_target.c_str()),
                           "AmlGraphSetTarget");
@@ -1115,15 +1042,13 @@ extern "C" LiteRtStatus LiteRtCompilerPluginCompile(
       api->AmlContextDestroy(ctx);
       return ir_status;
     }
-
   }
 
   AmlCompilerExternalOptions external_options;
   api->AmlCompilerExternalOptionsInitDefaults(&external_options);
-  external_options.log_level =
-      plugin != nullptr ? plugin->GetCompilerLogLevel()
-                        : AdlaLogLevelFromLiteRt();
-  LITERT_LOG(LITERT_INFO, "AML compiler core log_level=%u",
+  external_options.log_level = plugin != nullptr ? plugin->GetCompilerLogLevel()
+                                                 : AdlaLogLevelFromLiteRt();
+  LITERT_LOG(LITERT_DEBUG, "AML compiler core log_level=%u",
              external_options.log_level);
 
   AmlCompilerCoreOptions options = {};
@@ -1149,20 +1074,20 @@ extern "C" LiteRtStatus LiteRtCompilerPluginCompile(
                               : kAmlCompilerStatusErrorRuntimeFailure);
   }
 
-  const void *adla_bin_ptr = nullptr;
+  const void* adla_bin_ptr = nullptr;
   size_t adla_bin_size = 0;
-  const char *adla_path_cstr = nullptr;
-  const char *fp_cstr = nullptr;
+  const char* adla_path_cstr = nullptr;
+  const char* fp_cstr = nullptr;
   int cache_hit = 0;
   api->AmlCompilerCoreGetCompiledArtifactAdlaBinary(artifact, &adla_bin_ptr,
                                                     &adla_bin_size);
   api->AmlCompilerCoreGetCompiledArtifactAdlaPath(artifact, &adla_path_cstr);
   api->AmlCompilerCoreGetCompiledArtifactFingerprint(artifact, &fp_cstr);
   api->AmlCompilerCoreGetCompiledArtifactCacheHit(artifact, &cache_hit);
-  LITERT_LOG(LITERT_INFO,
+  LITERT_LOG(LITERT_DEBUG,
              "compiler core done path=%s fp=%s cache_hit=%d embed_size=%zu",
-             adla_path_cstr ? adla_path_cstr : "",
-             fp_cstr ? fp_cstr : "", cache_hit, adla_bin_size);
+             adla_path_cstr ? adla_path_cstr : "", fp_cstr ? fp_cstr : "",
+             cache_hit, adla_bin_size);
 
   if (adla_bin_ptr == nullptr || adla_bin_size == 0) {
     LITERT_LOG(LITERT_ERROR,
@@ -1173,9 +1098,9 @@ extern "C" LiteRtStatus LiteRtCompilerPluginCompile(
 
   // One bytecode module: the raw ADLA binary. Call info carries subgraph index.
   result->context_bin.resize(1);
-  const auto *adla_bytes = static_cast<const char *>(adla_bin_ptr);
+  const auto* adla_bytes = static_cast<const char*>(adla_bin_ptr);
   result->context_bin[0].assign(adla_bytes, adla_bytes + adla_bin_size);
-  LITERT_LOG(LITERT_INFO,
+  LITERT_LOG(LITERT_DEBUG,
              "embedded one ADLA bytecode module size=%zu partitions=%d",
              adla_bin_size, num_partitions);
 
@@ -1185,9 +1110,9 @@ extern "C" LiteRtStatus LiteRtCompilerPluginCompile(
   return kLiteRtStatusOk;
 }
 
-extern "C" LiteRtStatus LiteRtCompilerPluginRegisterAllTransformations(
+LiteRtStatus LiteRtCompilerPluginRegisterAllTransformations(
     LiteRtCompilerPlugin compiler_plugin,
-    LiteRtTransformation **transformations, LiteRtParamIndex *num_patterns) {
+    LiteRtTransformation** transformations, LiteRtParamIndex* num_patterns) {
   if (compiler_plugin == nullptr || transformations == nullptr ||
       num_patterns == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
@@ -1198,10 +1123,10 @@ extern "C" LiteRtStatus LiteRtCompilerPluginRegisterAllTransformations(
   return kLiteRtStatusOk;
 }
 
-extern "C" LiteRtStatus LiteRtCompilerPluginCheckCompilerCompatibility(
+LiteRtStatus LiteRtCompilerPluginCheckCompilerCompatibility(
     LiteRtApiVersion api_version, LiteRtCompilerPlugin compiler_plugin,
     LiteRtEnvironmentOptions env, LiteRtOptions options,
-    const char *soc_model_name) {
+    const char* soc_model_name) {
   static constexpr LiteRtApiVersion kApiVersion{LITERT_API_VERSION_MAJOR,
                                                 LITERT_API_VERSION_MINOR,
                                                 LITERT_API_VERSION_PATCH};
@@ -1219,9 +1144,9 @@ extern "C" LiteRtStatus LiteRtCompilerPluginCheckCompilerCompatibility(
   return kLiteRtStatusOk;
 }
 
-extern "C" LiteRtStatus LiteRtGetCompiledResultHandle(
-    LiteRtCompiledResult compiled_result, LiteRtParamIndex call_idx,
-    LiteRtJitExecutable* handle) {
+LiteRtStatus LiteRtGetCompiledResultHandle(LiteRtCompiledResult compiled_result,
+                                           LiteRtParamIndex call_idx,
+                                           LiteRtJitExecutable* handle) {
   (void)compiled_result;
   (void)call_idx;
   if (handle == nullptr) {
@@ -1231,13 +1156,12 @@ extern "C" LiteRtStatus LiteRtGetCompiledResultHandle(
   return kLiteRtStatusErrorUnsupported;
 }
 
-namespace {
-
 static const LiteRtCompilerPluginInterface_V1 AmlogicCompilerPluginInterface = {
-    .abi_header = {
+    .abi_header =
+        {
             .struct_size = sizeof(LiteRtCompilerPluginInterface_V1),
-            .major_version = 1,
-            .minor_version = 0,
+            .major_version = LITERT_COMPILER_PLUGIN_ABI_VERSION_MAJOR,
+            .minor_version = LITERT_COMPILER_PLUGIN_ABI_VERSION_MINOR,
             .reserved = 0,
         },
     .get_compiler_plugin_version = LiteRtGetCompilerPluginVersion,

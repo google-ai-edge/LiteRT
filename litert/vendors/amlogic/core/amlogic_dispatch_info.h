@@ -12,20 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-/**
- * @file    amlogic_dispatch_info.h
- * @module  amlogic_compiler_plugin / aml_dispatch
- * @brief   Per-call metadata shared by the AML plugin and dispatch runtime.
- * @note    Not owned by aml_compiler_core. The ADLA binary itself is the single
- *          shared bytecode module; this header only describes per-call info.
- */
-
 #ifndef ODML_LITERT_LITERT_VENDORS_AMLOGIC_CORE_AMLOGIC_DISPATCH_INFO_H_
 #define ODML_LITERT_LITERT_VENDORS_AMLOGIC_CORE_AMLOGIC_DISPATCH_INFO_H_
 
 #include <cstdint>
 #include <string>
 #include <vector>
+
+/// @file
+/// @module amlogic_core
+/// @brief Per-call metadata shared by the AML plugin and dispatch runtime.
+///
+/// Not owned by aml_compiler_core. The ADLA binary itself is the single
+/// shared bytecode module; this header only describes per-call info.
 
 /**
  * @brief Call-info text. Every compiled call uses this name.
@@ -60,7 +59,7 @@ bool ParseAmlogicPartitionCallInfo(const char* call_info, int* subgraph_idx);
  * @var adla_bin      Not used as the compiled bytecode. Left empty.
  * @var adla_bin_size Byte size of @c adla_bin when populated.
  */
-struct AML_Dispatch_Info {
+struct AmlDispatchInfo {
   std::string model_path;
   std::string model_names;
   std::string graph_names;
@@ -70,19 +69,5 @@ struct AML_Dispatch_Info {
   std::vector<uint8_t> adla_bin;
   size_t adla_bin_size = 0;
 };
-
-/**
- * @brief Serialize AML_Dispatch_Info to bytes for LiteRT context_bin.
- * @param dispatch_info Source payload.
- * @return Opaque byte buffer.
- */
-std::string SerializeDispatchInfo(const AML_Dispatch_Info& dispatch_info);
-
-/**
- * @brief Deserialize buffer produced by SerializeDispatchInfo().
- * @param buffer Serialized bytes.
- * @return Reconstructed AML_Dispatch_Info.
- */
-AML_Dispatch_Info DeserializeDispatchInfo(const std::string& buffer);
 
 #endif  // ODML_LITERT_LITERT_VENDORS_AMLOGIC_CORE_AMLOGIC_DISPATCH_INFO_H_

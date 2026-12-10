@@ -25,8 +25,8 @@ get_filename_component(AML_REPO_ROOT "${AML_ROOT}/../../.." ABSOLUTE)
 # One GitHub fetch: amlnn-toolkit/amlnn_runtime/nn_runtime
 # (nnsdk + aml_compiler_core). Same pin as Bazel @aml_npu_nn_runtime.
 # https://github.com/Amlogic-NN/amlnn-toolkit/tree/main/amlnn_runtime/nn_runtime
-set(_AML_TOOLKIT_COMMIT "11410d28ff079656e13a702b9ed8e8ed7d7f381b")
-set(_AML_TOOLKIT_SHA256 "49dd665d1d1e51f7a701b8881f3c9b77356136a3ea15c125a3329e4bfca82b09")
+set(_AML_TOOLKIT_COMMIT "a1e625f9c842cff3949b036deb85b2570022bbea")
+set(_AML_TOOLKIT_SHA256 "fc420b01f10cc523f58daa70ac25050d4d27eba309a341002f2d3fbc3fa1a64a")
 
 # Resolve nn_runtime root (contains nnsdk/ + aml_compiler_core/).
 if(NOT AML_NN_RUNTIME_ROOT)
@@ -130,10 +130,10 @@ if(NOT AML_NNSDK_INCLUDE_DIRS)
     )
   endif()
   list(APPEND _aml_nnsdk_candidates
-    "${AML_NN_RUNTIME_ROOT}/nnsdk/include"
+    "${AML_NN_RUNTIME_ROOT}"
   )
   foreach(_cand IN LISTS _aml_nnsdk_candidates)
-    if(EXISTS "${_cand}/nnsdk2.h")
+    if(EXISTS "${_cand}/nnsdk/include/nnsdk2.h" OR EXISTS "${_cand}/nnsdk2.h")
       set(AML_NNSDK_INCLUDE_DIRS "${_cand}")
       set(AML_NNSDK_INCLUDE_DIR "${_cand}")
       message(STATUS "AML nnsdk headers at: ${_cand}")
@@ -145,8 +145,8 @@ if(NOT AML_NNSDK_INCLUDE_DIRS)
   message(FATAL_ERROR "nnsdk headers not found under ${AML_NN_RUNTIME_ROOT}/nnsdk/include")
 endif()
 
-# Optional: Linux packaging dir (compiler_adla / nnsdk .so next to binaries).
-# Prefer libs from the fetched nn_runtime; fall back to legacy aml_npu.
+# Optional: Linux packaging dir (compiler_adla next to binaries).
+# Taken from the fetched GitHub nn_runtime. No local aml_npu tree.
 if(NOT AML_LINUX_LIB_DIR)
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|ARM64|arm64")
     if(DEFINED ENV{OECORE_TARGET_SYSROOT} OR DEFINED ENV{OE_CMAKE_TOOLCHAIN_FILE})
@@ -160,18 +160,6 @@ if(NOT AML_LINUX_LIB_DIR)
   if(EXISTS "${_aml_pack_dir}")
     set(AML_NPU_RUNTIME_LIB_DIR "${_aml_pack_dir}")
   endif()
-endif()
-if(NOT AML_NPU_ROOT)
-  if(DEFINED ENV{AML_NPU_ROOT} AND NOT "$ENV{AML_NPU_ROOT}" STREQUAL "")
-    set(AML_NPU_ROOT "$ENV{AML_NPU_ROOT}")
-  else()
-    get_filename_component(AML_NPU_ROOT "${AML_REPO_ROOT}/../../aml_npu" ABSOLUTE)
-  endif()
-endif()
-set(AML_NPU_ROOT "${AML_NPU_ROOT}" CACHE PATH
-  "Optional legacy aml_npu (extra packaging)" FORCE)
-if(NOT AML_NPU_RUNTIME_LIB_DIR AND EXISTS "${AML_NPU_ROOT}/runtime_lib/cmake/AmlNpuRuntime.cmake")
-  include("${AML_NPU_ROOT}/runtime_lib/cmake/AmlNpuRuntime.cmake")
 endif()
 if(AML_NPU_RUNTIME_LIB_DIR)
   set(AML_LINUX_LIB_DIR "${AML_NPU_RUNTIME_LIB_DIR}" CACHE PATH
@@ -191,6 +179,7 @@ set(AML_COMMON_INCLUDES
   ${TFLITE_BUILD_DIR}/flatbuffers/include
   ${AML_COMPILER_CORE_INCLUDE_DIRS}
   ${AML_CORE_DIR}
+  ${AML_NN_RUNTIME_ROOT}
   ${AML_NNSDK_INCLUDE_DIRS}
   ${CMAKE_SOURCE_DIR}
   ${CMAKE_SOURCE_DIR}/..
@@ -209,22 +198,16 @@ target_include_directories(amlogic_dispatch_info PUBLIC
 )
 
 # Runtime-only (LiteRtDispatch_Amlogic). Must NOT link libcompiler_adla.so.
+# Must NOT link or embed the LiteRT runtime either: all runtime services reach
+# the dispatch DSO through the LiteRtRuntimeContext function table (A4), so
+# this .so stays self-contained (only logging + dlopen loader).
 add_library(amlogic_runtime STATIC
   ${AML_CORE_DIR}/nnsdk_func.cc
 )
 target_include_directories(amlogic_runtime PUBLIC ${AML_COMMON_INCLUDES})
 target_link_libraries(amlogic_runtime
   PUBLIC
-    amlogic_dispatch_info
-    tensorflow-lite
-    litert_runtime_c_api_static
-    litert_cc_api
-    litert_cc_options
-    litert_c_options
-    litert_compiler_plugin
-    absl::strings
-    absl::status
-    absl::statusor
+    litert_logging
 )
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "Android")
   target_link_libraries(amlogic_runtime PUBLIC dl)
@@ -260,8 +243,9 @@ target_include_directories(amlogic_dispatch_so
 
 target_link_libraries(amlogic_dispatch_so
   PUBLIC
+    amlogic_dispatch_info
     amlogic_runtime
-    litert_runtime_c_api_static
+    litert_logging
     absl::log
     absl::str_format
     absl::strings
@@ -279,17 +263,17 @@ set_target_properties(amlogic_dispatch_so PROPERTIES
   POSITION_INDEPENDENT_CODE ON
 )
 if(UNIX AND NOT APPLE)
+  # Export the LiteRT C dispatch ABI only. No LiteRT runtime linkage here:
+  # tensor-buffer/environment services come in via LiteRtRuntimeContext, so
+  # the DSO must not embed a second runtime or DT_NEEDED libLiteRt.so.
   target_link_options(amlogic_dispatch_so PRIVATE
-    "-Wl,-soname=libLiteRtDispatch_Amlogic.so")
+    "-Wl,-soname=libLiteRtDispatch_Amlogic.so"
+    "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/../../build_common/export_litert_only_linux.lds"
+    "-Wl,--exclude-libs,libc++_static.a"
+    "-Wl,--exclude-libs,libc++abi.a"
+  )
   target_link_libraries(amlogic_dispatch_so PRIVATE
-    "-Wl,--start-group"
-    litert_runtime_c_api_shared_lib
-    litert_compiler_plugin
-    litert_cc_api
-    litert_cc_options
-    tensorflow-lite
     Threads::Threads
-    "-Wl,--end-group"
   )
 endif()
 
@@ -327,6 +311,8 @@ set_target_properties(amlogic_compiler_plugin_so PROPERTIES
   OUTPUT_NAME "LiteRtCompilerPlugin_Amlogic"
   POSITION_INDEPENDENT_CODE ON
 )
+# Compiler context only. Do not link the LiteRT runtime, TFLite, or the CC
+# runtime API; unresolved runtime symbols must not be papered over.
 if(UNIX AND NOT APPLE)
   target_link_options(amlogic_compiler_plugin_so PRIVATE
     "-Wl,-soname=libLiteRtCompilerPlugin_Amlogic.so"
@@ -336,17 +322,6 @@ if(UNIX AND NOT APPLE)
     "-Wl,--exclude-libs,libc++abi.a"
     "LINKER:-rpath,$ORIGIN"
     "LINKER:--disable-new-dtags"
-    "LINKER:--allow-shlib-undefined"
-  )
-  target_link_libraries(amlogic_compiler_plugin_so PRIVATE
-    "-Wl,--start-group"
-    litert_runtime_c_api_shared_lib
-    tensorflow-lite
-    Threads::Threads
-    litert_compiler_plugin
-    litert_cc_api
-    litert_cc_options
-    "-Wl,--end-group"
   )
 endif()
 
@@ -382,7 +357,7 @@ if(TARGET GTest::gtest_main)
   endif()
 
   add_executable(amlogic_compiler_plugin_test
-    ${AML_COMPILER_DIR}/compiler_plugin_test.cc
+    ${AML_COMPILER_DIR}/amlogic_compiler_plugin_test.cc
   )
   target_link_libraries(amlogic_compiler_plugin_test PRIVATE
     amlogic_compiler_plugin_so

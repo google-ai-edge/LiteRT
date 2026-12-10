@@ -405,6 +405,7 @@ if(ANDROID)
             litert_tool_flags_mediatek
             litert_tool_flags_qualcomm
             litert_tool_flags_samsung
+            litert_tool_flags_amlogic
             "-Wl,--no-whole-archive"
             ${LITERT_TOOL_COMMON_LIBS}
             tensorflow-lite
@@ -424,6 +425,7 @@ elseif(APPLE)
             litert_tool_flags_mediatek
             litert_tool_flags_qualcomm
             litert_tool_flags_samsung
+            litert_tool_flags_amlogic
             ${LITERT_TOOL_COMMON_LIBS}
             tensorflow-lite
             ${ABSEIL_TOOL_LIBS}
@@ -442,6 +444,7 @@ elseif(WIN32)
             litert_tool_flags_mediatek
             litert_tool_flags_qualcomm
             litert_tool_flags_samsung
+            litert_tool_flags_amlogic
             ${LITERT_TOOL_COMMON_LIBS}
             tensorflow-lite
             ${ABSEIL_TOOL_LIBS}
@@ -455,8 +458,9 @@ elseif(WIN32)
                 litert_tool_flags_intel_openvino
                 litert_tool_flags_mediatek
                 litert_tool_flags_qualcomm
-                litert_tool_flags_samsung)
-            target_link_options(apply_plugin_main PRIVATE
+                litert_tool_flags_samsung
+                litert_tool_flags_amlogic)
+            target_link_options(apply_plugin_main PRIVATE)
                 "/WHOLEARCHIVE:$<TARGET_FILE:${_litert_tool_flag_lib}>")
         endforeach()
     endif()
@@ -471,6 +475,7 @@ else()
             litert_tool_flags_mediatek
             litert_tool_flags_qualcomm
             litert_tool_flags_samsung
+            litert_tool_flags_amlogic
             "-Wl,--no-whole-archive"
             Threads::Threads
             tensorflow-lite

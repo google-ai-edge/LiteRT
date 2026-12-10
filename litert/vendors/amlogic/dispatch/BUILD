@@ -12,7 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("//litert/build_common:litert_build_defs.bzl", "litert_dispatch_api")
+load(
+    "//litert/build_common:litert_build_defs.bzl",
+    "litert_dispatch_api",
+    "litert_test",
+)
 load("//litert/build_common:special_rule.bzl", "litert_android_linkopts")
 
 package(
@@ -22,6 +26,7 @@ package(
 
 litert_dispatch_api(
     name = "dispatch_api",
+    tags = ["manual"],  # Needs @aml_npu_nn_runtime headers; see core/BUILD.
     srcs = [
         "dispatch_api.cc",
         "litert_dispatch_device_context.cc",
@@ -42,14 +47,65 @@ litert_dispatch_api(
     so_name = "libLiteRtDispatch_Amlogic.so",
     visibility = ["//litert:__subpackages__"],
     deps = [
+        "//litert/c:litert_any",
         "//litert/c:litert_common",
-        "//litert/c:litert_runtime_c_api_shared_lib",
+        "//litert/c:litert_environment_header",
+        "//litert/c:litert_environment_options_header",
+        "//litert/c:litert_model_header",
+        "//litert/c:litert_options_header",
+        "//litert/c:litert_tensor_buffer_header",
+        "//litert/c:litert_tensor_buffer_types",
         "//litert/c/internal:litert_logging",
+        "//litert/c/internal:litert_runtime_context_header",
+        "//litert/c/internal:litert_scheduling_info",
         "//litert/cc:litert_element_type",
         "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
-        "//litert/cc:litert_ranked_tensor_type",
-        "//litert/vendors/amlogic/core:Amlogic_runtime_lib",
+        "//litert/vendors/amlogic/core:amlogic_dispatch_info",
+        "//litert/vendors/amlogic/core:amlogic_runtime_lib",
+        "//litert/vendors/c:litert_dispatch_c_api",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+# NNSDK-free logic tests: registry, call-info parsing, device/invocation
+# boundary checks, tensor-buffer requirements, and the C-API smoke tests.
+# Runs on x86_64 hosts; never loads libnnsdk.so.
+litert_test(
+    name = "dispatch_api_amlogic_test",
+    tags = ["manual"],  # Needs @aml_npu_nn_runtime headers; see core/BUILD.
+    srcs = [
+        "dispatch_api_amlogic_test.cc",
+        "dispatch_api.cc",
+        "litert_dispatch_device_context.cc",
+        "litert_dispatch_device_context.h",
+        "litert_dispatch_invocation_context.cc",
+        "litert_dispatch_invocation_context.h",
+        "registry.h",
+    ],
+    target_compatible_with = select({
+        "//litert:android": [],
+        "//litert:linux_x86_64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        "//litert/c:litert_any",
+        "//litert/c:litert_common",
+        "//litert/c:litert_environment_header",
+        "//litert/c:litert_environment_options_header",
+        "//litert/c:litert_model_header",
+        "//litert/c:litert_options_header",
+        "//litert/c:litert_tensor_buffer_header",
+        "//litert/c:litert_tensor_buffer_types",
+        "//litert/c/internal:litert_logging",
+        "//litert/c/internal:litert_runtime_context_header",
+        "//litert/c/internal:litert_scheduling_info",
+        "//litert/cc:litert_element_type",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_macros",
+        "//litert/vendors/amlogic/core:amlogic_dispatch_info",
+        "//litert/vendors/amlogic/core:amlogic_runtime_lib",
         "//litert/vendors/c:litert_dispatch_c_api",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",

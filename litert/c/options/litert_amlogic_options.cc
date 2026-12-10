@@ -15,12 +15,12 @@
 #include "litert/c/options/litert_amlogic_options.h"
 
 #include <cstddef>
-#include <cstring>
 #include <optional>
 #include <string>
 
-#include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"      // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "litert/c/internal/litert_options_helper.h"
 #include "litert/c/litert_common.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/core/litert_toml_parser.h"
@@ -33,6 +33,12 @@ struct LrtAmlogicOptionsT {
 
 namespace {
 
+// Not OptionsEncoder. This PR's litert_samsung_options.cc uses
+// litert::internal::OptionsEncoder (EncodeInt / EncodeString), which rejects
+// quotes and newlines. That helper is gone on current LiteRT main, where
+// Samsung options are appended as raw strings. Amlogic model_path and
+// model_name must round-trip quotes, newlines and backslashes, so this file
+// follows main: MakeCStringPayload plus the escape helpers below.
 // LiteRT's TOML parser splits on newlines and strips quotes, but does not
 // unescape. Encode the characters that would break a single-line quoted value.
 std::string EscapeTomlString(absl::string_view value) {
@@ -106,7 +112,7 @@ LiteRtStatus LrtCreateAmlogicOptions(LrtAmlogicOptions* options) {
 void LrtDestroyAmlogicOptions(LrtAmlogicOptions options) { delete options; }
 
 LiteRtStatus LrtCreateAmlogicOptionsFromToml(const char* toml_payload,
-                                         LrtAmlogicOptions* options) {
+                                             LrtAmlogicOptions* options) {
   if (options == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
   }
@@ -123,11 +129,11 @@ LiteRtStatus LrtCreateAmlogicOptionsFromToml(const char* toml_payload,
         if (key == "log_level") {
           LITERT_ASSIGN_OR_RETURN(const int64_t parsed,
                                   litert::internal::ParseTomlInt(value));
-          if (parsed < kLrtAmlogicLogOff ||
-              parsed > kLrtAmlogicLogLevelDebug) {
+          if (parsed < kLrtAmlogicLogOff || parsed > kLrtAmlogicLogLevelDebug) {
             return kLiteRtStatusErrorInvalidArgument;
           }
-          options_ref.log_level = static_cast<LrtAmlogicOptionsLogLevel>(parsed);
+          options_ref.log_level =
+              static_cast<LrtAmlogicOptionsLogLevel>(parsed);
           return kLiteRtStatusOk;
         }
         if (key == "model_path" || key == "model_name") {
@@ -151,8 +157,9 @@ LiteRtStatus LrtCreateAmlogicOptionsFromToml(const char* toml_payload,
 }
 
 LiteRtStatus LrtGetOpaqueAmlogicOptionsData(LrtAmlogicOptions options,
-                                        const char** identifier, void** payload,
-                                        void (**payload_deleter)(void*)) {
+                                            const char** identifier,
+                                            void** payload,
+                                            void (**payload_deleter)(void*)) {
   if (options == nullptr || identifier == nullptr || payload == nullptr ||
       payload_deleter == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
@@ -160,8 +167,8 @@ LiteRtStatus LrtGetOpaqueAmlogicOptionsData(LrtAmlogicOptions options,
   *identifier = LrtAmlogicOptionsGetIdentifier();
   std::string toml_str;
   if (options->log_level.has_value()) {
-    absl::StrAppend(&toml_str, "log_level = ",
-                    static_cast<int>(*options->log_level), "\n");
+    absl::StrAppend(
+        &toml_str, "log_level = ", static_cast<int>(*options->log_level), "\n");
   }
   if (options->model_path.has_value()) {
     absl::StrAppend(&toml_str, "model_path = \"",
@@ -171,14 +178,12 @@ LiteRtStatus LrtGetOpaqueAmlogicOptionsData(LrtAmlogicOptions options,
     absl::StrAppend(&toml_str, "model_name = \"",
                     EscapeTomlString(*options->model_name), "\"\n");
   }
-  *payload = new char[toml_str.size() + 1];
-  memcpy(*payload, toml_str.c_str(), toml_str.size() + 1);
-  *payload_deleter = [](void* p) { delete[] static_cast<char*>(p); };
+  litert::internal::MakeCStringPayload(toml_str, payload, payload_deleter);
   return kLiteRtStatusOk;
 }
 
 LiteRtStatus LrtAmlogicOptionsSetLogLevel(LrtAmlogicOptions options,
-                                      LrtAmlogicOptionsLogLevel log_level) {
+                                          LrtAmlogicOptionsLogLevel log_level) {
   if (options == nullptr || log_level < kLrtAmlogicLogOff ||
       log_level > kLrtAmlogicLogLevelDebug) {
     return kLiteRtStatusErrorInvalidArgument;
@@ -187,8 +192,8 @@ LiteRtStatus LrtAmlogicOptionsSetLogLevel(LrtAmlogicOptions options,
   return kLiteRtStatusOk;
 }
 
-LiteRtStatus LrtAmlogicOptionsGetLogLevel(LrtAmlogicOptions options,
-                                      LrtAmlogicOptionsLogLevel* log_level) {
+LiteRtStatus LrtAmlogicOptionsGetLogLevel(
+    LrtAmlogicOptions options, LrtAmlogicOptionsLogLevel* log_level) {
   if (options == nullptr || log_level == nullptr ||
       !options->log_level.has_value()) {
     return kLiteRtStatusErrorInvalidArgument;
@@ -198,7 +203,7 @@ LiteRtStatus LrtAmlogicOptionsGetLogLevel(LrtAmlogicOptions options,
 }
 
 LiteRtStatus LrtAmlogicOptionsSetModelPath(LrtAmlogicOptions options,
-                                       const char* model_path) {
+                                           const char* model_path) {
   if (options == nullptr || model_path == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
   }
@@ -207,7 +212,7 @@ LiteRtStatus LrtAmlogicOptionsSetModelPath(LrtAmlogicOptions options,
 }
 
 LiteRtStatus LrtAmlogicOptionsGetModelPath(LrtAmlogicOptions options,
-                                       const char** model_path) {
+                                           const char** model_path) {
   if (options == nullptr || model_path == nullptr ||
       !options->model_path.has_value()) {
     return kLiteRtStatusErrorInvalidArgument;
@@ -217,7 +222,7 @@ LiteRtStatus LrtAmlogicOptionsGetModelPath(LrtAmlogicOptions options,
 }
 
 LiteRtStatus LrtAmlogicOptionsSetModelName(LrtAmlogicOptions options,
-                                       const char* model_name) {
+                                           const char* model_name) {
   if (options == nullptr || model_name == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
   }
@@ -226,7 +231,7 @@ LiteRtStatus LrtAmlogicOptionsSetModelName(LrtAmlogicOptions options,
 }
 
 LiteRtStatus LrtAmlogicOptionsGetModelName(LrtAmlogicOptions options,
-                                       const char** model_name) {
+                                           const char** model_name) {
   if (options == nullptr || model_name == nullptr ||
       !options->model_name.has_value()) {
     return kLiteRtStatusErrorInvalidArgument;

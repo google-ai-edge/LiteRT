@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "aml_compiler_core_loader.h"
+#include "litert/vendors/amlogic/core/aml_compiler_core_loader.h"
 
 #include <dlfcn.h>
 
@@ -37,8 +37,7 @@ bool ResolveRequiredSymbols(void* handle, FuncTable* funcs) {
       {"AmlGraphSetTarget",
        reinterpret_cast<void**>(&funcs->AmlGraphSetTarget)},
       {"AmlGraphSetName", reinterpret_cast<void**>(&funcs->AmlGraphSetName)},
-      {"AmlGraphAddInput",
-       reinterpret_cast<void**>(&funcs->AmlGraphAddInput)},
+      {"AmlGraphAddInput", reinterpret_cast<void**>(&funcs->AmlGraphAddInput)},
       {"AmlGraphAddOutput",
        reinterpret_cast<void**>(&funcs->AmlGraphAddOutput)},
       {"AmlTensorCreate", reinterpret_cast<void**>(&funcs->AmlTensorCreate)},
@@ -54,8 +53,7 @@ bool ResolveRequiredSymbols(void* handle, FuncTable* funcs) {
        reinterpret_cast<void**>(&funcs->AmlTensorSetConstData)},
       {"AmlNodeCreate", reinterpret_cast<void**>(&funcs->AmlNodeCreate)},
       {"AmlNodeAddInput", reinterpret_cast<void**>(&funcs->AmlNodeAddInput)},
-      {"AmlNodeAddOutput",
-       reinterpret_cast<void**>(&funcs->AmlNodeAddOutput)},
+      {"AmlNodeAddOutput", reinterpret_cast<void**>(&funcs->AmlNodeAddOutput)},
       {"AmlNodeSetParamI", reinterpret_cast<void**>(&funcs->AmlNodeSetParamI)},
       {"AmlNodeSetParamF", reinterpret_cast<void**>(&funcs->AmlNodeSetParamF)},
       {"AmlCompilerCoreOptionsInitDefaults",
@@ -63,7 +61,8 @@ bool ResolveRequiredSymbols(void* handle, FuncTable* funcs) {
       {"AmlCompilerExternalOptionsInitDefaults",
        reinterpret_cast<void**>(
            &funcs->AmlCompilerExternalOptionsInitDefaults)},
-      {"AmlContextCompile", reinterpret_cast<void**>(&funcs->AmlContextCompile)},
+      {"AmlContextCompile",
+       reinterpret_cast<void**>(&funcs->AmlContextCompile)},
       {"AmlCompilerCoreDestroyCompiledArtifact",
        reinterpret_cast<void**>(
            &funcs->AmlCompilerCoreDestroyCompiledArtifact)},
@@ -115,8 +114,8 @@ const FuncTable* Funcs(bool allow_dlopen) {
     return nullptr;
   }
   dlerror();
-  void* handle =
-      dlopen(kSoName, RTLD_LAZY | RTLD_LOCAL | (allow_dlopen ? 0 : RTLD_NOLOAD));
+  void* handle = dlopen(
+      kSoName, RTLD_LAZY | RTLD_LOCAL | (allow_dlopen ? 0 : RTLD_NOLOAD));
   if (handle == nullptr) {
     if (allow_dlopen) {
       const char* err = dlerror();

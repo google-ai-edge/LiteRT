@@ -12,16 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-/**
- * @file    aml_compiler_core_loader.h
- * @module  amlogic_compiler_plugin
- * @brief   Run-time function table for the dlopen'ed aml_compiler_core SDK.
- */
-
 #ifndef AML_COMPILER_CORE_LOADER_H_
 #define AML_COMPILER_CORE_LOADER_H_
 
-#include "aml_npu/compiler_core/compiler_core_context.h" // from @aml_npu_nn_runtime
+#include "aml_npu/compiler_core/compiler_core_context.h"  // from @aml_npu_nn_runtime
+
+/// @file
+/// @module amlogic_core
+/// @brief Run-time function table for the dlopen'ed aml_compiler_core SDK.
 
 namespace aml_compiler_core {
 
@@ -50,11 +48,9 @@ struct FuncTable {
   AmlCompilerStatus (*AmlTensorSetDims)(AmlTensor tensor, const int* dims,
                                         uint32_t dims_count);
   AmlCompilerStatus (*AmlTensorSetQuant)(AmlTensor tensor, const int* zp,
-                                         uint32_t zp_count,
-                                         const float* scale,
+                                         uint32_t zp_count, const float* scale,
                                          uint32_t scale_count);
-  AmlCompilerStatus (*AmlTensorSetConstData)(AmlTensor tensor,
-                                             const void* data,
+  AmlCompilerStatus (*AmlTensorSetConstData)(AmlTensor tensor, const void* data,
                                              size_t data_size);
   AmlCompilerStatus (*AmlNodeCreate)(AmlGraph graph, int op_type,
                                      int node_index, AmlNode* node);
@@ -74,8 +70,8 @@ struct FuncTable {
   void (*AmlCompilerCoreDestroyCompiledArtifact)(
       AmlCompilerCoreCompiledArtifact compiled_artifact);
   AmlCompilerStatus (*AmlCompilerCoreGetCompiledArtifactAdlaBinary)(
-      AmlCompilerCoreCompiledArtifact compiled_artifact,
-      const void** adla_bin, size_t* adla_bin_size);
+      AmlCompilerCoreCompiledArtifact compiled_artifact, const void** adla_bin,
+      size_t* adla_bin_size);
   AmlCompilerStatus (*AmlCompilerCoreGetCompiledArtifactAdlaPath)(
       AmlCompilerCoreCompiledArtifact compiled_artifact,
       const char** adla_path);
