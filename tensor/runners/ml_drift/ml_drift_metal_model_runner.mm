@@ -25,6 +25,7 @@ limitations under the License.
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -33,6 +34,7 @@ limitations under the License.
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/numbers.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/gpu_info.h"  // from @ml_drift
@@ -54,23 +56,28 @@ limitations under the License.
 // `MetalSpatialTensor::WriteData`).
 @interface LRTTrackingCommandQueue : NSProxy
 - (instancetype)initWithQueue:(id<MTLCommandQueue>)queue
+                   unretained:(BOOL)unretained
                      onCreate:(void (^)(id<MTLCommandBuffer>))onCreate;
 @end
 
 @implementation LRTTrackingCommandQueue {
   id<MTLCommandQueue> _queue;
+  BOOL _unretained;
   void (^_onCreate)(id<MTLCommandBuffer>);
 }
 
 - (instancetype)initWithQueue:(id<MTLCommandQueue>)queue
+                   unretained:(BOOL)unretained
                      onCreate:(void (^)(id<MTLCommandBuffer>))onCreate {
   _queue = queue;
+  _unretained = unretained;
   _onCreate = [onCreate copy];
   return self;
 }
 
 - (id<MTLCommandBuffer>)commandBuffer {
-  id<MTLCommandBuffer> commandBuffer = [_queue commandBuffer];
+  id<MTLCommandBuffer> commandBuffer =
+      _unretained ? [_queue commandBufferWithUnretainedReferences] : [_queue commandBuffer];
   if (commandBuffer != nil && _onCreate != nil) _onCreate(commandBuffer);
   return commandBuffer;
 }
@@ -135,6 +142,30 @@ MlDriftMetalEnvironment::MlDriftMetalEnvironment() {
       flush_period_ = value;
     }
   }
+  if (const char* env = std::getenv("LRT_METAL_DECODE_FLUSH_PERIOD")) {
+    int value = 0;
+    if (absl::SimpleAtoi(env, &value) && value >= 0) {
+      decode_flush_period_ = value;
+    }
+  }
+  if (const char* env = std::getenv("LRT_METAL_DECODE_TASKS_PER_ENCODER")) {
+    int value = 0;
+    if (absl::SimpleAtoi(env, &value) && value > 0) {
+      decode_tasks_per_encoder_ = value;
+    }
+  }
+  if (const char* env = std::getenv("LRT_METAL_UNRETAINED_CB")) {
+    unretained_cb_ = std::string_view(env) != "0" && std::string_view(env) != "false";
+  }
+  if (const char* env = std::getenv("LRT_METAL_RESIDENCY_SET")) {
+    use_residency_set_ = std::string_view(env) != "0" && std::string_view(env) != "false";
+  }
+  if (const char* env = std::getenv("LRT_METAL_SPIN_WAIT")) {
+    spin_wait_ = std::string_view(env) != "0" && std::string_view(env) != "false";
+  }
+  if (const char* env = std::getenv("LRT_METAL_DIRECT_TOKEN_WRITE")) {
+    direct_token_write_ = std::string_view(env) != "0" && std::string_view(env) != "false";
+  }
 }
 
 MlDriftMetalEnvironment::~MlDriftMetalEnvironment() {
@@ -143,6 +174,16 @@ MlDriftMetalEnvironment::~MlDriftMetalEnvironment() {
       // Do not destroy resources that are still referenced by in-flight GPU
       // work.
       WaitForCompletion().IgnoreError();
+    }
+    if (@available(macOS 15.0, iOS 18.0, *)) {
+      absl::MutexLock lock(residency_set_mutex_);
+      if (residency_set_ != nil) {
+        if (queue_ != nil && residency_set_attached_) {
+          [queue_ removeResidencySet:(id<MTLResidencySet>)residency_set_];
+        }
+        residency_set_ = nil;
+        residency_set_attached_ = false;
+      }
     }
     open_command_buffer_ = nil;
     last_committed_command_buffer_ = nil;
@@ -179,11 +220,33 @@ absl::Status MlDriftMetalEnvironment::Init() {
       gpu_info_.metal_info.image2d_max_height = 16384;
     }
     queue_ = queue;
+    if (use_residency_set_) {
+      if (@available(macOS 15.0, iOS 18.0, *)) {
+        MTLResidencySetDescriptor* rs_desc = [[MTLResidencySetDescriptor alloc] init];
+        rs_desc.initialCapacity = 16;
+        NSError* rs_err = nil;
+        id<MTLResidencySet> rs = [device newResidencySetWithDescriptor:rs_desc error:&rs_err];
+        if (rs != nil) {
+          absl::MutexLock lock(residency_set_mutex_);
+          residency_set_ = rs;
+        } else {
+          ABSL_LOG(WARNING) << "MTLResidencySet creation failed: "
+                            << SafeUtf8String([rs_err localizedDescription], "unknown");
+          use_residency_set_ = false;
+        }
+      } else {
+        use_residency_set_ = false;
+      }
+    }
     // `this` outlives the proxy, which only it references.
     tracking_queue_ = (id<MTLCommandQueue>)[[LRTTrackingCommandQueue alloc]
         initWithQueue:queue
+           unretained:unretained_cb_ ? YES : NO
              onCreate:^(id<MTLCommandBuffer> cb) {
                tracked_command_buffers_.push_back(cb);
+               if (active_step_cbs_ != nullptr) {
+                 active_step_cbs_->push_back(cb);
+               }
              }];
     ABSL_LOG(INFO) << "Initialized ML Drift Metal device: '"
                    << SafeUtf8String([device name], "unknown")
@@ -191,9 +254,154 @@ absl::Status MlDriftMetalEnvironment::Init() {
                    << ", gpu_family=" << static_cast<int>(gpu_info_.apple_info.gpu_family)
                    << ", compute_units=" << gpu_info_.GetComputeUnitsCount()
                    << ", tasks_per_encoder=" << tasks_per_encoder_
-                   << ", flush_period=" << flush_period_ << ")";
+                   << ", flush_period=" << flush_period_
+                   << ", decode_flush_period=" << decode_flush_period()
+                   << ", decode_tasks_per_encoder=" << decode_tasks_per_encoder()
+                   << ", unretained_cb=" << (unretained_cb_ ? 1 : 0)
+                   << ", residency_set=" << (use_residency_set_ ? 1 : 0)
+                   << ", spin_wait=" << (spin_wait_ ? 1 : 0)
+                   << ", direct_token_write=" << (direct_token_write_ ? 1 : 0) << ")";
   }
   return absl::OkStatus();
+}
+
+MlDriftMetalEnvironment::ScopedResidencySet::ScopedResidencySet(MlDriftMetalEnvironment* env) {
+  if (env == nullptr || !env->use_residency_set() || env->device() == nil || env->queue_ == nil) {
+    return;
+  }
+  if (@available(macOS 15.0, iOS 18.0, *)) {
+    @autoreleasepool {
+      MTLResidencySetDescriptor* rs_desc = [[MTLResidencySetDescriptor alloc] init];
+      rs_desc.initialCapacity = 1024;
+      NSError* rs_err = nil;
+      id<MTLResidencySet> rs = [env->device() newResidencySetWithDescriptor:rs_desc error:&rs_err];
+      if (rs != nil) {
+        env_ = env;
+        residency_set_ = rs;
+      } else {
+        ABSL_LOG(WARNING) << "Pass MTLResidencySet creation failed: "
+                          << SafeUtf8String([rs_err localizedDescription], "unknown");
+      }
+    }
+  }
+}
+
+MlDriftMetalEnvironment::ScopedResidencySet::~ScopedResidencySet() { Reset(); }
+
+MlDriftMetalEnvironment::ScopedResidencySet::ScopedResidencySet(ScopedResidencySet&& other) noexcept
+    : env_(other.env_), residency_set_(other.residency_set_), attached_(other.attached_) {
+  other.env_ = nullptr;
+  other.residency_set_ = nil;
+  other.attached_ = false;
+}
+
+MlDriftMetalEnvironment::ScopedResidencySet& MlDriftMetalEnvironment::ScopedResidencySet::operator=(
+    ScopedResidencySet&& other) noexcept {
+  if (this != &other) {
+    Reset();
+    env_ = other.env_;
+    residency_set_ = other.residency_set_;
+    attached_ = other.attached_;
+    other.env_ = nullptr;
+    other.residency_set_ = nil;
+    other.attached_ = false;
+  }
+  return *this;
+}
+
+void MlDriftMetalEnvironment::ScopedResidencySet::AddInferenceContextResources(
+    const ml_drift::metal::InferenceContext& ctx) {
+  if (residency_set_ == nil) return;
+  if (@available(macOS 15.0, iOS 18.0, *)) {
+    @autoreleasepool {
+      id<MTLResidencySet> rs = (id<MTLResidencySet>)residency_set_;
+      ctx.AddConstantsToResidencySet(rs);
+      ctx.AddIntermediatesToResidencySet(rs);
+      ctx.AddExternalImmutableToResidencySet(rs);
+      ctx.AddExternalMutableToResidencySet(rs);
+    }
+  }
+}
+
+void MlDriftMetalEnvironment::ScopedResidencySet::AddBuffer(id<MTLBuffer> buffer) {
+  if (residency_set_ == nil || buffer == nil) return;
+  if (@available(macOS 15.0, iOS 18.0, *)) {
+    @autoreleasepool {
+      id<MTLResidencySet> rs = (id<MTLResidencySet>)residency_set_;
+      [rs addAllocation:buffer];
+    }
+  }
+}
+
+void MlDriftMetalEnvironment::ScopedResidencySet::Commit() {
+  if (env_ == nullptr || residency_set_ == nil || env_->queue_ == nil) return;
+  if (@available(macOS 15.0, iOS 18.0, *)) {
+    @autoreleasepool {
+      id<MTLResidencySet> rs = (id<MTLResidencySet>)residency_set_;
+      [rs commit];
+      if (!attached_) {
+        absl::MutexLock lock(env_->residency_set_mutex_);
+        [env_->queue_ addResidencySet:rs];
+        attached_ = true;
+      }
+    }
+  }
+}
+
+void MlDriftMetalEnvironment::ScopedResidencySet::Reset() {
+  if (@available(macOS 15.0, iOS 18.0, *)) {
+    if (residency_set_ != nil) {
+      @autoreleasepool {
+        if (attached_ && env_ != nullptr && env_->queue_ != nil) {
+          absl::MutexLock lock(env_->residency_set_mutex_);
+          [env_->queue_ removeResidencySet:(id<MTLResidencySet>)residency_set_];
+        }
+        residency_set_ = nil;
+      }
+    }
+  }
+  attached_ = false;
+  env_ = nullptr;
+}
+
+void MlDriftMetalEnvironment::RegisterMetalBuffer(id<MTLBuffer> buffer) {
+  if (!use_residency_set_ || buffer == nil) return;
+  if (@available(macOS 15.0, iOS 18.0, *)) {
+    absl::MutexLock lock(residency_set_mutex_);
+    if (residency_set_ == nil) return;
+    @autoreleasepool {
+      id<MTLResidencySet> rs = (id<MTLResidencySet>)residency_set_;
+      [rs addAllocation:buffer];
+    }
+  }
+}
+
+void MlDriftMetalEnvironment::UnregisterMetalBuffer(id<MTLBuffer> buffer) {
+  if (!use_residency_set_ || buffer == nil) return;
+  if (@available(macOS 15.0, iOS 18.0, *)) {
+    absl::MutexLock lock(residency_set_mutex_);
+    if (residency_set_ == nil) return;
+    @autoreleasepool {
+      id<MTLResidencySet> rs = (id<MTLResidencySet>)residency_set_;
+      [rs removeAllocation:buffer];
+    }
+  }
+}
+
+void MlDriftMetalEnvironment::CommitResidencySet() {
+  if (!use_residency_set_ || queue_ == nil) return;
+  if (@available(macOS 15.0, iOS 18.0, *)) {
+    absl::MutexLock lock(residency_set_mutex_);
+    if (residency_set_ == nil) return;
+    @autoreleasepool {
+      id<MTLResidencySet> rs = (id<MTLResidencySet>)residency_set_;
+      [rs commit];
+      if (!residency_set_attached_) {
+        [queue_ addResidencySet:rs];
+        residency_set_attached_ = true;
+      }
+    }
+  }
 }
 
 id<MTLDevice> MlDriftMetalEnvironment::device() const {
@@ -205,7 +413,11 @@ const ml_drift::GpuInfo& MlDriftMetalEnvironment::GetInfo() const { return gpu_i
 id<MTLCommandBuffer> MlDriftMetalEnvironment::command_buffer() {
   if (open_command_buffer_ == nil) {
     @autoreleasepool {
-      open_command_buffer_ = [queue_ commandBuffer];
+      open_command_buffer_ =
+          unretained_cb_ ? [queue_ commandBufferWithUnretainedReferences] : [queue_ commandBuffer];
+      if (open_command_buffer_ != nil && active_step_cbs_ != nullptr) {
+        active_step_cbs_->push_back(open_command_buffer_);
+      }
     }
   }
   return open_command_buffer_;
@@ -477,12 +689,14 @@ absl::Status MlDriftMetalBackend::UploadTensorDescriptorData(
         " bytes, tensor needs ", tensor->GetMemorySizeInBytes()));
   }
   // `UploadDescriptorData` commits its own (blit) command buffer to the
-  // queue.
+  // queue. When `unretained_cb_` is enabled, wait for the blit to finish so
+  // `UploadDescriptorData`'s temporary staging buffer stays alive until the
+  // unretained command buffer completes.
+  const bool wait_for_completion = env->unretained_cb();
   return env->CommitDirectlyToQueue([&](id<MTLCommandQueue> queue)
                                         -> absl::Status {
     @autoreleasepool {
-      return tensor->UploadDescriptorData(desc, queue,
-                                          /*wait_for_completion=*/false);
+      return tensor->UploadDescriptorData(desc, queue, wait_for_completion);
     }
   });
 }
@@ -501,17 +715,17 @@ absl::Status MlDriftMetalBackend::AddToQueue(InferenceContext* ctx,
     return absl::FailedPreconditionError(
         "MlDriftMetalBackend: environment is not initialized");
   }
-  if (env->flush_period() > 0) {
+  const int flush_period = env->active_flush_period();
+  if (flush_period > 0) {
     return env->CommitDirectlyToQueue([&](id<MTLCommandQueue> queue) -> absl::Status {
       @autoreleasepool {
-        ctx->EncodeWithCommandQueue(queue, env->flush_period());
+        ctx->EncodeWithCommandQueue(queue, flush_period);
       }
       return absl::OkStatus();
     });
   }
   @autoreleasepool {
-    ctx->EncodeWithCommandBuffer(env->command_buffer(),
-                                 env->tasks_per_encoder());
+    ctx->EncodeWithCommandBuffer(env->command_buffer(), env->active_tasks_per_encoder());
   }
   return absl::OkStatus();
 }

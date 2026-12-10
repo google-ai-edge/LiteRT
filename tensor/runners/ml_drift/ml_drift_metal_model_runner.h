@@ -43,8 +43,10 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/base/thread_annotations.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/gpu_info.h"  // from @ml_drift
@@ -141,6 +143,121 @@ class MlDriftMetalEnvironment {
   // encodes the whole model into the open command buffer.
   int flush_period() const { return flush_period_; }
 
+  // Optional decode-only overrides (env `LRT_METAL_DECODE_FLUSH_PERIOD` and
+  // `LRT_METAL_DECODE_TASKS_PER_ENCODER`, default -1 = inherit global values)
+  // so pipelined decode steps (whose CPU encoding already overlaps with the
+  // prior GPU step) can run in a single command buffer without affecting
+  // prefill chunk flushing.
+  int decode_flush_period() const {
+    return decode_flush_period_ >= 0 ? decode_flush_period_ : flush_period_;
+  }
+  int decode_tasks_per_encoder() const {
+    return decode_tasks_per_encoder_ > 0 ? decode_tasks_per_encoder_
+                                         : tasks_per_encoder_;
+  }
+  int active_flush_period() const {
+    return override_flush_period_ >= 0 ? override_flush_period_ : flush_period_;
+  }
+  int active_tasks_per_encoder() const {
+    return override_tasks_per_encoder_ > 0 ? override_tasks_per_encoder_
+                                           : tasks_per_encoder_;
+  }
+  bool unretained_cb() const { return unretained_cb_; }
+  bool use_residency_set() const { return use_residency_set_; }
+  bool spin_wait() const { return spin_wait_; }
+  bool direct_token_write() const { return direct_token_write_; }
+
+  // RAII guard that temporarily overrides `active_flush_period()` and
+  // `active_tasks_per_encoder()` on `env` (e.g., to use decode-tuned command
+  // buffer batching during single-token decode) and restores the previous
+  // values on destruction.
+  class ScopedEncodeOverrides {
+   public:
+    ScopedEncodeOverrides(MlDriftMetalEnvironment* env, int flush_period,
+                          int tasks_per_encoder)
+        : env_(env),
+          prev_flush_(env->override_flush_period_),
+          prev_tasks_(env->override_tasks_per_encoder_) {
+      env_->override_flush_period_ = flush_period;
+      env_->override_tasks_per_encoder_ = tasks_per_encoder;
+    }
+    ~ScopedEncodeOverrides() {
+      env_->override_flush_period_ = prev_flush_;
+      env_->override_tasks_per_encoder_ = prev_tasks_;
+    }
+
+    ScopedEncodeOverrides(const ScopedEncodeOverrides&) = delete;
+    ScopedEncodeOverrides& operator=(const ScopedEncodeOverrides&) = delete;
+    ScopedEncodeOverrides(ScopedEncodeOverrides&&) = delete;
+    ScopedEncodeOverrides& operator=(ScopedEncodeOverrides&&) = delete;
+
+   private:
+    MlDriftMetalEnvironment* env_;
+    int prev_flush_;
+    int prev_tasks_;
+  };
+
+  // RAII handle for a pass-scoped `MTLResidencySet` (macOS 15+ / iOS 18+)
+  // attached to `env->queue()`. Destroying or calling `Reset()` on the handle
+  // detaches the residency set from the queue and releases its strong
+  // references so pass-owned constants, intermediates, and scratch buffers are
+  // freed as soon as the pass is destroyed, while allocations shared with other
+  // live passes remain resident via their own residency sets. Callers must wait
+  // for in-flight GPU work to complete before destroying or resetting the
+  // handle, and must ensure `env` outlives the handle.
+  class ScopedResidencySet {
+   public:
+    ScopedResidencySet() = default;
+    explicit ScopedResidencySet(MlDriftMetalEnvironment* env);
+    ~ScopedResidencySet();
+
+    ScopedResidencySet(const ScopedResidencySet&) = delete;
+    ScopedResidencySet& operator=(const ScopedResidencySet&) = delete;
+    ScopedResidencySet(ScopedResidencySet&& other) noexcept;
+    ScopedResidencySet& operator=(ScopedResidencySet&& other) noexcept;
+
+    void AddInferenceContextResources(
+        const ml_drift::metal::InferenceContext& ctx);
+    void AddBuffer(id<MTLBuffer> buffer);
+    void Commit();
+    void Reset();
+
+   private:
+    MlDriftMetalEnvironment* env_ = nullptr;
+    id residency_set_ = nil;
+    bool attached_ = false;
+  };
+
+  // Registers or unregisters an environment-lifetime `MTLBuffer` in the
+  // environment's `MTLResidencySet` (macOS 15+ / iOS 18+) when
+  // `use_residency_set()` is enabled. Call `CommitResidencySet()` after
+  // updates to apply them to subsequent command buffers on `queue()`.
+  void RegisterMetalBuffer(id<MTLBuffer> buffer);
+  void UnregisterMetalBuffer(id<MTLBuffer> buffer);
+  void CommitResidencySet();
+
+  // Optional capture hook: while non-null, every `MTLCommandBuffer` created via
+  // `command_buffer()` or `CommitDirectlyToQueue()` is appended to `out` in
+  // chronological order for zero-overhead GPU timestamp inspection.
+  class ScopedStepCapture {
+   public:
+    ScopedStepCapture(MlDriftMetalEnvironment* env,
+                      std::vector<id<MTLCommandBuffer>>* out)
+        : env_(env), prev_(env->active_step_cbs_) {
+      env_->active_step_cbs_ = out;
+    }
+    ~ScopedStepCapture() { env_->active_step_cbs_ = prev_; }
+
+    ScopedStepCapture(const ScopedStepCapture&) = delete;
+    ScopedStepCapture& operator=(const ScopedStepCapture&) = delete;
+    ScopedStepCapture(ScopedStepCapture&&) = delete;
+    ScopedStepCapture& operator=(ScopedStepCapture&&) = delete;
+
+   private:
+    MlDriftMetalEnvironment* env_;
+    std::vector<id<MTLCommandBuffer>>* prev_;
+  };
+
  private:
   // Sets `last_committed_command_buffer_` to the last committed one of the
   // command buffers tracked from `first_tracked` on.
@@ -160,9 +277,24 @@ class MlDriftMetalEnvironment {
   // Forwards to `queue_` and appends to `tracked_command_buffers_` (so it is
   // declared, and destroyed, after it); see `CommitDirectlyToQueue()`.
   id<MTLCommandQueue> tracking_queue_ = nil;
+  // Optional `id<MTLResidencySet>` (macOS 15+ / iOS 18+) attached to `queue_`.
+  // Guarded because parallel Metal pass compilation registers and commits
+  // resources concurrently from worker threads.
+  absl::Mutex residency_set_mutex_;
+  id residency_set_ ABSL_GUARDED_BY(residency_set_mutex_) = nil;
+  bool residency_set_attached_ ABSL_GUARDED_BY(residency_set_mutex_) = false;
+  std::vector<id<MTLCommandBuffer>>* active_step_cbs_ = nullptr;
   std::string first_error_;
   int tasks_per_encoder_ = 32;
   int flush_period_ = 64;
+  int decode_flush_period_ = -1;
+  int decode_tasks_per_encoder_ = -1;
+  int override_flush_period_ = -1;
+  int override_tasks_per_encoder_ = -1;
+  bool unretained_cb_ = false;
+  bool use_residency_set_ = true;
+  bool spin_wait_ = false;
+  bool direct_token_write_ = true;
 };
 
 // `ml_drift::metal::InferenceContext` with a status-returning `Profile()` so
