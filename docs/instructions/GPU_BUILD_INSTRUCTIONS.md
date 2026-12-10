@@ -12,7 +12,7 @@ Before starting, ensure your build machine has the following tools installed:
 - **Bazel** (or [Bazelisk](https://github.com/bazelbuild/bazelisk))
 - **Git**
 - **C++ Compiler**: Clang 16+ or GCC 11+ with C++17 support
-- **Python**: 3.10+
+- **Python**: 3.11+
 - **Android SDK & NDK**: Android NDK r26b (`26.3.11579264`) or r21+ recommended
   for Android builds
 
