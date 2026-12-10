@@ -51,6 +51,7 @@
 #include "ml_drift_delegate/delegate/composite/qkv_norm_rope_parser.h"
 #include "ml_drift_delegate/delegate/composite/qsa_indexer_update_kernel.h"
 #include "ml_drift_delegate/delegate/composite/qsa_indexer_update_parser.h"
+#include "ml_drift_delegate/delegate/composite/rms_norm_flatten.h"
 #include "ml_drift_delegate/delegate/composite/runtime_batched_matmul_kernel.h"
 #include "ml_drift_delegate/delegate/composite/runtime_batched_matmul_parser.h"
 #include "ml_drift_delegate/delegate/composite/sdpa_kernel.h"
@@ -273,6 +274,9 @@ absl::Status LiteRtOpSelector::GPUOperationFromNode(
   }
   if (node.operation.type == kL2ClipType) {
     return CreateL2ClipFromNode(inputs, outputs, node, model_builder);
+  }
+  if (node.operation.type == kRmsNormFlattenType) {
+    return CreateRmsNormFlattenFromNode(inputs, outputs, node, model_builder);
   }
   if (node.operation.type == kQsaIndexerUpdateType) {
     int param_index = inputs.size() > kQsaIndexerStartPosGpuInput
