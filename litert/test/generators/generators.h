@@ -27,6 +27,7 @@
 #include "litert/test/generators/unary.h"  // IWYU pragma: export
 #include "litert/test/generators/reduction.h"  // IWYU pragma: export
 #include "litert/test/generators/pooling.h"  // IWYU pragma: export
+#include "litert/test/generators/max_pool_unpool_2d.h"  // IWYU pragma: export
 #include "litert/test/generators/binary_broadcast.h"  // IWYU pragma: export
 #include "litert/test/generators/reshape.h"  // IWYU pragma: export
 #include "litert/test/generators/transformer_layer.h"  // IWYU pragma: export
