@@ -1384,7 +1384,8 @@ CreateGatedDeltaUpdate(const ::ml_drift::OperationDef& definition, int mode,
 //        per-value-head (beta, decay, mask) into `gates`, avoiding redundant
 //        L2-norm reductions and transcendental ops across v_slice workgroups
 //        inside the sequential token loop.
-//     2. `kGatedDeltaNetPrefillShader` (32-lane wave shuffles, V_TILE = 4) or
+//     2. `kGatedDeltaNetPackedPrefillShader` (four lanes per value row),
+//        `kGatedDeltaNetPrefillShader` (32-lane wave shuffles, V_TILE = 4) or
 //        `kGatedDeltaNetSharedMemShader` (64-thread workgroup-memory
 //        reductions, V_TILE = 2, double-buffered 2 barriers per token) updates
 //        the recurrent state and writes the un-normalized output in float32.
@@ -1718,6 +1719,114 @@ SIMD_REDUCE_ATTN_OUT
     }
   }
 STATE_WRITE_OUT_STEP
+}
+)";
+
+// Two SIMD-groups each update eight value rows. Four lanes share one row,
+// with each lane accumulating the K blocks of two adjacent generic wave lanes.
+//
+// Metal only. Although written with UCL wrappers, this shader uses constructs
+// that only the Metal lowering accepts: inline helper functions (the GLSL and
+// WebGPU lowerings cannot lower C function declarations), [] indexing on
+// float4 and float2 (not valid OpenCL C) and #pragma unroll (rejected by
+// WebGPU). CreateGatedDeltaNetRecurrence selects it only when
+// gpu_info.IsApiMetal(); port these constructs before relaxing that check.
+constexpr char kGatedDeltaNetPackedPrefillShader[] = R"(
+#pragma OPENCL EXTENSION ucl_wave_simd: enable
+// Exchange four K components for four V components (or vice versa).
+// The four row owners are spaced four lanes apart within this SIMD-group.
+inline float4 TransposeStateTile(float4 value, uint first, int component) {
+  return ucl::Init<float4>(
+      ucl::WaveShuffle(value, first)[component],
+      ucl::WaveShuffle(value, first + 4u)[component],
+      ucl::WaveShuffle(value, first + 8u)[component],
+      ucl::WaveShuffle(value, first + 12u)[component]);
+}
+
+inline float ReducePackedRow(float2 partial) {
+  float sum = partial.x + partial.y;
+  sum += ucl::WaveShuffleXor(sum, 1u);
+  sum += ucl::WaveShuffleXor(sum, 2u);
+  return sum;
+}
+
+MAIN_FUNCTION($0) {
+  int lane = ucl::GetSubGroupLocalId();
+  int wave = ucl::GetSubGroupId();
+  int k_lane = lane % 4;
+  int row = lane / 4;
+  int component = row % 4;
+  uint first = ucl::Convert<uint>(lane - 4 * component);
+  int v_slice = ucl::GetGroupId<0>() * 4 + wave * 2 + row / 4;
+  int h = ucl::GetGroupId<1>();
+  int b = ucl::GetGroupId<2>();
+  int q_base = (h / GQA_RATIO) * HEAD_K_DIM_SLICES;
+  int out_slice = h * HEAD_V_DIM_SLICES + v_slice;
+
+  float4 state[4][2];
+  #pragma unroll
+  for (int block = 0; block < 4; ++block) {
+    #pragma unroll
+    for (int side = 0; side < 2; ++side) {
+      int ks = block * 8 + 2 * k_lane + side;
+      float4 value = args.recurrent_state_out.Read(
+          4 * ks + component, h, v_slice, b);
+      state[block][side] = TransposeStateTile(value, first, component);
+    }
+  }
+
+  for (int t = 0; t < SEQ_LEN; ++t) {
+    float4 gate = args.gates.Read(t, 0, h, b);
+    float readout = 0.0f;
+    if (gate.z != 0.0f) {
+      float4 v = ucl::Convert<float4>(args.conv_out.Read(t, 0, V_SLICE_OFFSET + out_slice, b));
+      // All eight rows use the same four K slices at each inner iteration.
+      float2 kv = ucl::Init<float2>(0.0f);
+      #pragma unroll
+      for (int block = 0; block < 4; ++block) {
+        #pragma unroll
+        for (int side = 0; side < 2; ++side) {
+          int qs = q_base + block * 8 + 2 * k_lane + side;
+          float4 key = args.qk_norm.Read(t, 0, K_SLICE_OFFSET + qs, b);
+          state[block][side] *= gate.y;
+          float4 p = state[block][side] * key;
+          kv[side] += p.x + p.y + p.z + p.w;
+        }
+      }
+      float delta = (v[component] - ReducePackedRow(kv)) * gate.x;
+      float2 attn = ucl::Init<float2>(0.0f);
+      #pragma unroll
+      for (int block = 0; block < 4; ++block) {
+        #pragma unroll
+        for (int side = 0; side < 2; ++side) {
+          int qs = q_base + block * 8 + 2 * k_lane + side;
+          float4 key = args.qk_norm.Read(t, 0, K_SLICE_OFFSET + qs, b);
+          float4 query = args.qk_norm.Read(t, 0, qs, b);
+          state[block][side] += delta * key;
+          float4 p = state[block][side] * query;
+          attn[side] += p.x + p.y + p.z + p.w;
+        }
+      }
+      readout = ReducePackedRow(attn);
+    }
+    float4 output_vec = ucl::Init<float4>(
+        readout, ucl::WaveShuffle(readout, first + 4u),
+        ucl::WaveShuffle(readout, first + 8u),
+        ucl::WaveShuffle(readout, first + 12u));
+    if (k_lane == 0 && component == 0) {
+      args.raw_out.Write(output_vec, t, 0, out_slice, b);
+    }
+  }
+
+  #pragma unroll
+  for (int block = 0; block < 4; ++block) {
+    #pragma unroll
+    for (int side = 0; side < 2; ++side) {
+      int ks = block * 8 + 2 * k_lane + side;
+      float4 value = TransposeStateTile(state[block][side], first, component);
+      args.recurrent_state_out.Write(value, 4 * ks + component, h, v_slice, b);
+    }
+  }
 }
 )";
 
@@ -2270,7 +2379,8 @@ absl::StatusOr<std::unique_ptr<::ml_drift::GPUOperation>>
 CreateGatedDeltaNetRecurrence(const ::ml_drift::OperationDef& definition,
                               const GatedDeltaNetAttributes& attr,
                               const ::ml_drift::GpuInfo& gpu_info,
-                              bool use_wave_ops) {
+                              bool use_wave_ops,
+                              GdnPrefillWaveKernel wave_kernel) {
   if (use_wave_ops && !SupportsWave32Vec4Shuffle(gpu_info)) {
     return absl::UnimplementedError(
         "gated_delta_update: the GPU has no 32-lane wave shuffles.");
@@ -2314,12 +2424,27 @@ CreateGatedDeltaNetRecurrence(const ::ml_drift::OperationDef& definition,
         "value_dim].");
   }
 
-  // Wave: one 32-lane workgroup per (4 v_slices, value head).
+  // The packed shader is Metal only: see kGatedDeltaNetPackedPrefillShader.
+  const bool packed_supported =
+      use_wave_ops && dims.seq_len > 1 && gpu_info.IsApiMetal() &&
+      gpu_info.IsWaveSizeEqualTo32() &&
+      (conv_out.GetDataType() == ::ml_drift::DataType::kFloat32 ||
+       conv_out.GetDataType() == ::ml_drift::DataType::kFloat16) &&
+      attr.head_k_dim == 128 && attr.head_v_dim == 128;
+  if ((!use_wave_ops && wave_kernel == GdnPrefillWaveKernel::kGeneric) ||
+      (!packed_supported && wave_kernel == GdnPrefillWaveKernel::kPacked)) {
+    return absl::UnimplementedError(
+        "Requested prefill wave kernel is unsupported.");
+  }
+  const bool use_packed =
+      packed_supported && wave_kernel != GdnPrefillWaveKernel::kGeneric;
+  // Wave: four v_slices per group, with one generic wave or two packed waves.
   // Shared memory: one 64-thread workgroup per (2 v_slices, value head).
   const int v_groups = use_wave_ops ? dims.v_slices / kGdnVTile
                                     : dims.v_slices / kGdnSharedVTile;
+  const int wave_group_size = use_packed ? 2 * kSubgroupSize : kSubgroupSize;
   const int work_group_size_x =
-      use_wave_ops ? kSubgroupSize : kSubgroupSize * kGdnSharedVTile;
+      use_wave_ops ? wave_group_size : kSubgroupSize * kGdnSharedVTile;
   auto op = std::make_unique<GatedDeltaUpdateOp>(
       /*batch_size=*/1, attr.num_v_heads, v_groups, work_group_size_x);
   op->AddSrcTensor("conv_out", conv_out);
@@ -2330,14 +2455,17 @@ CreateGatedDeltaNetRecurrence(const ::ml_drift::OperationDef& definition,
 
   std::string code;
   GdnWaveStateCode state_code;
-  if (use_wave_ops) {
+  if (use_packed) {
+    code = kGatedDeltaNetPackedPrefillShader;
+  } else if (use_wave_ops) {
     code = kGatedDeltaNetPrefillShader;
     state_code = BuildGdnWaveStateCode(dims.q_slices / kGdnKThreads,
                                        /*indent=*/"      ");
   } else {
     code = kGatedDeltaNetSharedMemShader;
   }
-  SubstituteGdnCommonDims(attr, dims, use_wave_ops ? &state_code : nullptr,
+  SubstituteGdnCommonDims(attr, dims,
+                          use_wave_ops && !use_packed ? &state_code : nullptr,
                           raw_out.GetDataType(), &code);
   if (use_wave_ops) {
     ResolveWaveSimd(gpu_info, &code);

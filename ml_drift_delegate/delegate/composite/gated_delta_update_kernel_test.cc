@@ -85,6 +85,7 @@ enum class GdnKernels {
 };
 
 struct GdnTestCase {
+  int num_k_heads = kNumKHeads;
   int num_v_heads = 4;
   int head_v_dim = 128;
   int seq_len = 1;
@@ -135,6 +136,7 @@ struct GdnInputs {
 };
 
 struct GdnOutputs {
+  std::vector<float> raw;     // Before gated normalization.
   std::vector<float> output;  // [T, H_v * D_v]
   std::vector<float> state;   // [H_v, D_k, D_v]
 };
@@ -155,6 +157,7 @@ GdnOutputs ComputeReference(const GatedDeltaNetAttributes& attr, int seq_len,
   std::vector<double> s(in.state.begin(), in.state.end());
   GdnOutputs ref;
   ref.output.assign(seq_len * value_dim, 0.0f);
+  ref.raw.resize(ref.output.size());
   std::vector<double> delta(dv);
   std::vector<double> o(dv);
   for (int t = 0; t < seq_len; ++t) {
@@ -203,6 +206,7 @@ GdnOutputs ComputeReference(const GatedDeltaNetAttributes& attr, int seq_len,
           acc += sh[i * dv + j] * q[i] * q_scale;
         }
         o[j] = acc;
+        ref.raw[t * value_dim + h * dv + j] = static_cast<float>(acc);
         sumsq += acc * acc;
       }
       const double inv_rms = 1.0 / std::sqrt(sumsq / dv + attr.norm_eps);
@@ -232,6 +236,11 @@ GdnOutputs ComputeReference(const GatedDeltaNetAttributes& attr, int seq_len,
 absl::Status CheckAllNear(absl::string_view name,
                           const std::vector<float>& expected,
                           const std::vector<float>& actual, float tol) {
+  if (expected.size() != actual.size()) {
+    return absl::InternalError(absl::StrCat(name, ": expected ",
+                                            expected.size(), " elements, got ",
+                                            actual.size()));
+  }
   int num_mismatches = 0;
   float max_diff = 0.0f;
   std::string first_mismatches;
@@ -254,22 +263,21 @@ absl::Status CheckAllNear(absl::string_view name,
   return absl::OkStatus();
 }
 
-// Runs `kernels` on `test_case` and compares the output and the new state with
-// the reference. Returns an Unimplemented error if the GPU lacks the features
-// of `kernels`.
-absl::Status RunGatedDeltaNetTest(::ml_drift::TestExecutionEnvironment& env,
-                                  ::ml_drift::CalculationsPrecision precision,
-                                  ::ml_drift::TensorStorageType storage,
-                                  GdnKernels kernels,
-                                  const GdnTestCase& test_case) {
+GatedDeltaNetAttributes MakeAttributes(const GdnTestCase& test_case) {
   GatedDeltaNetAttributes attr;
-  attr.num_k_heads = kNumKHeads;
+  attr.num_k_heads = test_case.num_k_heads;
   attr.num_v_heads = test_case.num_v_heads;
   attr.head_k_dim = kHeadKDim;
   attr.head_v_dim = test_case.head_v_dim;
   attr.eps = 1e-6f;
   attr.norm_eps = 1e-6f;
   attr.output_gate_type = test_case.output_gate_type;
+  return attr;
+}
+
+GdnInputs MakeInputs(const GdnTestCase& test_case,
+                     ::ml_drift::DataType data_type) {
+  const auto attr = MakeAttributes(test_case);
   const int seq_len = test_case.seq_len;
   const int hv = attr.num_v_heads;
   const int dk = attr.head_k_dim;
@@ -277,11 +285,6 @@ absl::Status RunGatedDeltaNetTest(::ml_drift::TestExecutionEnvironment& env,
   const int value_dim = hv * dv;
   const int conv_dim = 2 * attr.num_k_heads * dk + value_dim;
   const int zba_dim = value_dim + 2 * hv;
-  const bool has_mask = !test_case.mask.empty();
-  const bool is_decode = kernels == GdnKernels::kWaveDecode ||
-                         kernels == GdnKernels::kSharedMemoryDecode;
-  const ::ml_drift::DataType data_type =
-      ::ml_drift::DeduceDataTypeFromPrecision(precision);
   const bool is_f16 = data_type == ::ml_drift::DataType::kFloat16;
 
   // float16 runs compare with the reference of the float16-rounded inputs. The
@@ -305,7 +308,27 @@ absl::Status RunGatedDeltaNetTest(::ml_drift::TestExecutionEnvironment& env,
   in.norm_weight = make_data(4, dv, 0.5f, 1.5f, is_f16);
   in.state = make_data(5, hv * dk * dv, -0.5f, 0.5f, /*round_to_half=*/false);
   in.mask = test_case.mask;
-  const GdnOutputs ref = ComputeReference(attr, seq_len, in);
+  return in;
+}
+
+absl::Status ExecuteGatedDeltaNet(
+    ::ml_drift::TestExecutionEnvironment& env,
+    ::ml_drift::CalculationsPrecision precision,
+    ::ml_drift::TensorStorageType storage, GdnKernels kernels,
+    const GdnTestCase& test_case, const GdnInputs& in, GdnOutputs* gpu,
+    GdnPrefillWaveKernel wave_kernel = GdnPrefillWaveKernel::kAuto) {
+  const auto attr = MakeAttributes(test_case);
+  const int seq_len = test_case.seq_len;
+  const int hv = attr.num_v_heads;
+  const int dk = attr.head_k_dim;
+  const int dv = attr.head_v_dim;
+  const int value_dim = hv * dv;
+  const int conv_dim = 2 * attr.num_k_heads * dk + value_dim;
+  const int zba_dim = value_dim + 2 * hv;
+  const bool has_mask = !in.mask.empty();
+  const bool is_decode = kernels == GdnKernels::kWaveDecode ||
+                         kernels == GdnKernels::kSharedMemoryDecode;
+  const auto data_type = ::ml_drift::DeduceDataTypeFromPrecision(precision);
 
   // The shapes follow how the delegate maps the composite operands to BHWC:
   // [1, T, C] -> (1, 1, T, C), [1, T] -> (1, 1, 1, T), [N] -> (N, 1, 1, 1) and
@@ -370,7 +393,8 @@ absl::Status RunGatedDeltaNetTest(::ml_drift::TestExecutionEnvironment& env,
     ABSL_ASSIGN_OR_RETURN(
         op, CreateGatedDeltaNetRecurrence(
                 rec_def, attr, env.GetGpuInfo(),
-                /*use_wave_ops=*/kernels == GdnKernels::kWaveRecurrence));
+                /*use_wave_ops=*/kernels == GdnKernels::kWaveRecurrence,
+                wave_kernel));
     ::ml_drift::OperationDef norm_def;
     norm_def.src_tensors = {raw_desc, zba_desc, norm_weight_desc};
     norm_def.dst_tensors = {output_desc};
@@ -410,17 +434,43 @@ absl::Status RunGatedDeltaNetTest(::ml_drift::TestExecutionEnvironment& env,
                                 {&output_desc}, std::move(norm_op)));
   }
 
-  GdnOutputs gpu;
-  gpu.output.resize(seq_len * value_dim);
-  output_desc.DownloadData(gpu.output.data());
-  gpu.state.resize(hv * dk * dv);
-  state_desc.DownloadData(gpu.state.data());
-  const float output_tol = is_f16 ? 5e-3f : 1e-3f;
-  ABSL_RETURN_IF_ERROR(
-      CheckAllNear("recurrent_state", ref.state, gpu.state, 1e-3f));
-  ABSL_RETURN_IF_ERROR(
-      CheckAllNear("output", ref.output, gpu.output, output_tol));
+  if (!is_decode) {
+    gpu->raw.resize(seq_len * value_dim);
+    raw_desc.DownloadData(gpu->raw.data());
+  }
+  gpu->output.resize(seq_len * value_dim);
+  output_desc.DownloadData(gpu->output.data());
+  gpu->state.resize(hv * dk * dv);
+  state_desc.DownloadData(gpu->state.data());
   return absl::OkStatus();
+}
+
+// Compare every observable tensor. Fused decode only exposes output and state.
+absl::Status CheckOutputs(const GdnOutputs& expected, const GdnOutputs& actual,
+                          bool check_raw, float output_tol) {
+  if (check_raw) {
+    ABSL_RETURN_IF_ERROR(CheckAllNear("raw", expected.raw, actual.raw, 1e-3f));
+  }
+  ABSL_RETURN_IF_ERROR(
+      CheckAllNear("recurrent_state", expected.state, actual.state, 1e-3f));
+  return CheckAllNear("output", expected.output, actual.output, output_tol);
+}
+
+absl::Status RunGatedDeltaNetTest(::ml_drift::TestExecutionEnvironment& env,
+                                  ::ml_drift::CalculationsPrecision precision,
+                                  ::ml_drift::TensorStorageType storage,
+                                  GdnKernels kernels,
+                                  const GdnTestCase& test_case) {
+  const auto data_type = ::ml_drift::DeduceDataTypeFromPrecision(precision);
+  const auto in = MakeInputs(test_case, data_type);
+  const auto ref =
+      ComputeReference(MakeAttributes(test_case), test_case.seq_len, in);
+  GdnOutputs gpu;
+  ABSL_RETURN_IF_ERROR(ExecuteGatedDeltaNet(env, precision, storage, kernels,
+                                            test_case, in, &gpu));
+  const float output_tol =
+      data_type == ::ml_drift::DataType::kFloat16 ? 5e-3f : 1e-3f;
+  return CheckOutputs(ref, gpu, /*check_raw=*/false, output_tol);
 }
 
 // Runs all test cases; the first failure names its case.
@@ -495,6 +545,79 @@ TEST_P(GatedDeltaNetTest, WaveRecurrenceAndNorm) {
     GTEST_SKIP() << status.message();
   }
   ASSERT_OK(status);
+}
+
+TEST_P(GatedDeltaNetTest, PackedPrefillAndFollowingDecode) {
+  const auto& info = exec_env->GetGpuInfo();
+  if (!info.IsApiMetal() || !info.IsWaveSizeEqualTo32()) {
+    GTEST_SKIP() << "Requires 32-lane Metal SIMD-groups.";
+  }
+
+  const auto type = ::ml_drift::DeduceDataTypeFromPrecision(precision());
+  // The reference uses half-rounded inputs; only the gated output rounds again.
+  const float output_tol =
+      type == ::ml_drift::DataType::kFloat16 ? 5e-3f : 1e-3f;
+  std::vector<float> mask(1024, 1.0f);
+  mask[0] = mask[511] = mask.back() = 0.0f;
+  const std::vector<GdnTestCase> cases = {
+      {.seq_len = 8},
+      {.seq_len = 4, .mask = {0, 0, 0, 0}},
+      {.num_k_heads = 16, .num_v_heads = 32, .seq_len = 1024, .mask = mask},
+  };
+  for (const auto& prefill : cases) {
+    SCOPED_TRACE(Describe(prefill));
+    const auto attr = MakeAttributes(prefill);
+    const auto in = MakeInputs(prefill, type);
+    const auto ref = ComputeReference(attr, prefill.seq_len, in);
+
+    GdnTestCase decode = prefill;
+    decode.seq_len = 1;
+    decode.mask.clear();
+    auto next = MakeInputs(decode, type);
+    next.state = ref.state;
+    const auto decode_ref = ComputeReference(attr, 1, next);
+
+    GdnOutputs generic, generic_decode;
+    for (auto kernel :
+         {GdnPrefillWaveKernel::kGeneric, GdnPrefillWaveKernel::kPacked}) {
+      SCOPED_TRACE(kernel == GdnPrefillWaveKernel::kGeneric ? "generic"
+                                                            : "packed");
+      GdnOutputs gpu, gpu_decode;
+      ASSERT_OK(ExecuteGatedDeltaNet(*exec_env, precision(), storage(),
+                                     GdnKernels::kWaveRecurrence, prefill, in,
+                                     &gpu, kernel));
+      ASSERT_OK(CheckOutputs(ref, gpu, /*check_raw=*/true, output_tol));
+      const int channels = attr.num_v_heads * attr.head_v_dim;
+      for (size_t t = 0; t < prefill.mask.size(); ++t) {
+        if (prefill.mask[t] != 0.0f) continue;
+        for (const auto* tensor : {&gpu.raw, &gpu.output}) {
+          const auto first = tensor->begin() + t * channels;
+          ASSERT_TRUE(std::all_of(first, first + channels,
+                                  [](float x) { return x == 0.0f; }))
+              << "masked token " << t;
+        }
+      }
+      if (!prefill.mask.empty() &&
+          std::all_of(prefill.mask.begin(), prefill.mask.end(),
+                      [](float m) { return m == 0.0f; })) {
+        ASSERT_OK(CheckAllNear("masked state", in.state, gpu.state, 0.0f));
+      }
+      next.state = gpu.state;
+      ASSERT_OK(ExecuteGatedDeltaNet(*exec_env, precision(), storage(),
+                                     GdnKernels::kWaveDecode, decode, next,
+                                     &gpu_decode));
+      ASSERT_OK(CheckOutputs(decode_ref, gpu_decode, /*check_raw=*/false,
+                             output_tol));
+      if (kernel == GdnPrefillWaveKernel::kGeneric) {
+        generic = std::move(gpu);
+        generic_decode = std::move(gpu_decode);
+      } else {
+        ASSERT_OK(CheckOutputs(generic, gpu, /*check_raw=*/true, output_tol));
+        ASSERT_OK(CheckOutputs(generic_decode, gpu_decode, /*check_raw=*/false,
+                               output_tol));
+      }
+    }
+  }
 }
 
 TEST_P(GatedDeltaNetTest, SharedMemoryRecurrenceAndNorm) {
@@ -627,6 +750,66 @@ std::vector<::ml_drift::GpuInfo> MakeAllBackendWave32GpuInfos() {
   infos.push_back(webgpu);
 
   return infos;
+}
+
+// The old Metal wave kernel also accepts an unspecified wave width. The
+// packed kernel requires an explicitly supported width of 32.
+TEST(GatedDeltaNetCodegenTest, PrefillWaveSelection) {
+  auto infos = MakeAllBackendWave32GpuInfos();
+  auto unspecified = infos.front();
+  unspecified.supported_wave_sizes.clear();
+  infos.push_back(unspecified);
+  for (const auto& info : infos) {
+    for (const auto type :
+         {::ml_drift::DataType::kFloat32, ::ml_drift::DataType::kFloat16}) {
+      for (int tokens : {1, 2}) {
+        for (int dv : {64, 128}) {
+          const GdnTestCase test_case{.head_v_dim = dv, .seq_len = tokens};
+          const auto attr = MakeAttributes(test_case);
+          const int key_dim = attr.num_k_heads * attr.head_k_dim;
+          const int value_dim = attr.num_v_heads * dv;
+          const auto storage = ::ml_drift::TensorStorageType::kBuffer;
+          const auto f32 = ::ml_drift::DataType::kFloat32;
+          auto tensor = [&](::ml_drift::DataType dtype, int channels) {
+            return MakeDesc(dtype, storage,
+                            ::ml_drift::BHWC(1, 1, tokens, channels));
+          };
+          ::ml_drift::OperationDef def;
+          def.src_tensors = {tensor(type, 2 * key_dim + value_dim),
+                             tensor(f32, 2 * key_dim),
+                             tensor(f32, 4 * attr.num_v_heads)};
+          def.dst_tensors = {tensor(f32, value_dim),
+                             MakeDesc(f32, storage,
+                                      ::ml_drift::BHWC(1, attr.num_v_heads,
+                                                       attr.head_k_dim, dv))};
+          ASSERT_OK_AND_ASSIGN(auto automatic, CreateGatedDeltaNetRecurrence(
+                                                   def, attr, info, true));
+          ASSERT_OK_AND_ASSIGN(
+              auto generic,
+              CreateGatedDeltaNetRecurrence(def, attr, info, true,
+                                            GdnPrefillWaveKernel::kGeneric));
+          const auto packed = CreateGatedDeltaNetRecurrence(
+              def, attr, info, true, GdnPrefillWaveKernel::kPacked);
+          if (info.IsApiMetal() && info.IsWaveSizeEqualTo32() && tokens > 1 &&
+              dv == 128) {
+            ASSERT_OK(packed.status());
+            EXPECT_EQ(automatic->code_, (*packed)->code_);
+            EXPECT_NE((*packed)->code_, generic->code_);
+            // Only the packed shader has this helper; empty code passes the
+            // two comparisons above and AssembleCode.
+            EXPECT_TRUE(
+                absl::StrContains((*packed)->code_, "TransposeStateTile"));
+            ASSERT_OK((*packed)->AssembleCode(info));
+            EXPECT_EQ(automatic->work_group_size_.x, 64);
+          } else {
+            EXPECT_TRUE(absl::IsUnimplemented(packed.status()));
+            EXPECT_EQ(automatic->code_, generic->code_);
+            EXPECT_EQ(automatic->work_group_size_.x, 32);
+          }
+        }
+      }
+    }
+  }
 }
 
 TEST(GatedDeltaNetCodegenTest, LinkedElementwiseOutput) {
