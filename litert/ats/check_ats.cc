@@ -647,6 +647,21 @@ Expected<void> CheckAts() {
     LITERT_ENSURE(!aot_npu_inference_options.LoadAotModel("nonexistent_model"),
                   Error(kLiteRtStatusErrorRuntimeFailure),
                   "Expected error loading nonexistent AOT model.");
+    const auto out_basename = [&out_file]() -> absl::string_view {
+      const size_t pos = out_file.find_last_of("/\\");
+      return pos == std::string::npos
+                 ? absl::string_view(out_file)
+                 : absl::string_view(out_file).substr(pos + 1);
+    }();
+    LITERT_ASSIGN_OR_RETURN(
+        auto win_path_model,
+        aot_npu_inference_options.LoadAotModel(
+            std::string("C:\\temp\\aiedge_shared_models\\") +
+            std::string(out_basename)));
+    LITERT_ENSURE(
+        internal::IsFullyCompiled(*win_path_model),
+        Error(kLiteRtStatusErrorRuntimeFailure),
+        "Expected Windows-path report_id to load compiled AOT model.");
   }
 
   return {};
