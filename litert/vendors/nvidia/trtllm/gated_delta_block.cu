@@ -41,6 +41,8 @@ constexpr int64_t kMaxRowElements = int64_t{1} << 30;
 // chunk one after another. A segment of few rows: a chunk of few heads has
 // few warps, and waits on each for the rows of its segment in turn.
 constexpr int kRowsThreads = 32;
+constexpr int kPrologueRowsWarps = 2;
+constexpr int kPrologueRowsThreads = kPrologueRowsWarps * kRowsThreads;
 constexpr int kSegmentTokens = 8;
 // key_dim is at most 256: 8 elements of a row of q or k per lane of that warp.
 constexpr int kMaxKeyElemsPerLane = 8;
@@ -468,31 +470,69 @@ __global__ void __launch_bounds__(kThreads) FusedPrologueKernel(
   }
 }
 
-// grid (ceil(tokens / segment_tokens), 2 * key_heads + value_heads), a warp a
-// block: FusedPrologueKernel of a chunk of several rows (no conv_state
-// update), with the rows of a segment of one head computed by one warp, one
-// after another, without shared memory or a barrier, instead of a block each.
+// Preloads the `kHistory` short-convolution inputs before row `first` of
+// channel `c` into registers, reading directly from `conv_proj` once `first`
+// is past the initial `conv_state` prefix.
+template <int kHistory>
+__device__ __forceinline__ void PreloadConvWindow(
+    const __nv_bfloat16* conv_proj, const float* conv_state,
+    const LiteRtNvidiaFusedGatedDeltaBlockSplitParams& p, int32_t channels,
+    int32_t c, int32_t first, float (&win)[kHistory]) {
+  if (first >= kHistory) {
+    const __nv_bfloat16* ptr =
+        conv_proj + static_cast<size_t>(first - kHistory) * p.conv_stride +
+        p.conv_offset + c;
+#pragma unroll
+    for (int j = 0; j < kHistory; ++j) {
+      win[j] = __bfloat162float(ptr[static_cast<size_t>(j) * p.conv_stride]);
+    }
+    return;
+  }
+#pragma unroll
+  for (int j = 0; j < kHistory; ++j) {
+    win[j] = FusedConvWindow(conv_proj, conv_state, p, channels, c, first + j);
+  }
+}
+
+// grid (ceil(segments / kPrologueRowsWarps), 2 * key_heads + value_heads),
+// kPrologueRowsWarps independent warps a block (no shared memory, no barrier):
+// FusedPrologueKernel of a chunk of several rows (no conv_state update), with
+// the rows of a segment of one head computed by one warp, one after another.
+// When kTaps > 0, each lane holds the kTaps - 1 prior inputs of its channel(s)
+// in registers and loads one conv_proj value per token, evaluating the
+// convolution with EvalShortConv in the same tap order so the bits match.
 // Lane l has the elements l + 32 m of a row: those of thread l of warp m of
-// that kernel's block and, for a key_dim of 256, also those 128 further. Each
-// value is that kernel's expression, and a row's sum of squares adds as its
-// BlockSum does: a thread's two values in order, the threads of each of its
-// four warps by the same shuffles, then the warps' sums in order. So the bits
-// are the same. The warp of segment 0 of group 0 writes the mask's valid
-// length into valid_out[0] when that is not null.
-__global__ void __launch_bounds__(kRowsThreads) FusedPrologueRowsKernel(
-    const __nv_bfloat16* conv_proj, const __nv_bfloat16* zba_proj,
-    const float* conv_state, const float* __restrict__ conv_weight,
-    const float* __restrict__ a_log, const float* __restrict__ dt_bias,
-    const float* __restrict__ mask,
-    LiteRtNvidiaFusedGatedDeltaBlockSplitParams p, float* __restrict__ q,
-    float* __restrict__ k, float* __restrict__ v, float* __restrict__ beta,
-    float* __restrict__ g, int32_t* __restrict__ valid_out,
-    int32_t segment_tokens) {
-  const int lane = threadIdx.x;
+// FusedPrologueKernel's block and, for a key_dim of 256, also those 128
+// further. Each value is that kernel's expression, and a row's sum of squares
+// adds as its BlockSum does: a thread's two values in order, the threads of
+// each of its four warps by the same shuffles, then the warps' sums in order.
+// So the bits are the same. The warp of segment 0 of group 0 writes the mask's
+// valid length into valid_out[0] when that is not null.
+template <int kTaps, int kKeyElems,
+          int kMinBlocks =
+              (kTaps > 0 && kTaps <= 4 && kKeyElems > 0 && kKeyElems <= 4) ? 16
+                                                                           : 8>
+__global__ void __launch_bounds__(kPrologueRowsThreads, kMinBlocks)
+    FusedPrologueRowsKernel(
+        const __nv_bfloat16* conv_proj, const __nv_bfloat16* zba_proj,
+        const float* conv_state, const float* __restrict__ conv_weight,
+        const float* __restrict__ a_log, const float* __restrict__ dt_bias,
+        const float* __restrict__ mask,
+        LiteRtNvidiaFusedGatedDeltaBlockSplitParams p, float* __restrict__ q,
+        float* __restrict__ k, float* __restrict__ v, float* __restrict__ beta,
+        float* __restrict__ g, int32_t* __restrict__ valid_out,
+        int32_t segment_tokens) {
+  const int lane = threadIdx.x & (kRowsThreads - 1);
+  const int warp = threadIdx.x / kRowsThreads;
   const int group = blockIdx.y;
   const auto& bp = p.block;
-  const int first = blockIdx.x * segment_tokens;
-  const int end = min(first + segment_tokens, bp.tokens);
+  const int64_t first64 =
+      static_cast<int64_t>(blockIdx.x * kPrologueRowsWarps + warp) *
+      segment_tokens;
+  if (first64 >= bp.tokens) return;
+  const int first = static_cast<int>(first64);
+  const int end = static_cast<int>(
+      min(first64 + segment_tokens, static_cast<int64_t>(bp.tokens)));
   if (valid_out != nullptr && first == 0 && group == 0) {
     // A maximum, which the order of its operands does not change.
     float last = -FLT_MAX;
@@ -513,38 +553,113 @@ __global__ void __launch_bounds__(kRowsThreads) FusedPrologueRowsKernel(
     const bool is_q = group < bp.key_heads;
     const int head = is_q ? group : group - bp.key_heads;
     const int32_t c_base = group * bp.key_dim + lane;
-    const int elems = bp.key_dim / kRowsThreads;
     float* normed_head =
         (is_q ? q : k) + static_cast<size_t>(head) * bp.tokens * bp.key_dim;
-    for (int t = first; t < end; ++t) {
-      const float kept = mask != nullptr ? mask[t] : 1.0f;
-      const float scale = is_q ? kept : 1.0f;
-      float vals[kMaxKeyElemsPerLane];
-      // The sums of thread `lane` of each warp of FusedPrologueKernel's block.
-      float squares[kThreads / 32] = {};
+    if constexpr (kTaps > 0 && kKeyElems > 0) {
+      constexpr int kHistory = kTaps > 1 ? kTaps - 1 : 1;
+      constexpr int kTapsBound = kTaps > 0 ? kTaps : 1;
+      constexpr int kElems = kKeyElems > 0 ? kKeyElems : 1;
+      constexpr int kUsedWarps =
+          kElems < (kThreads / 32) ? kElems : (kThreads / 32);
+      float win[kElems][kHistory];
+      float w_reg[kElems][kTapsBound];
 #pragma unroll
-      for (int m = 0; m < kMaxKeyElemsPerLane; ++m) {
-        if (m < elems) {
-          const float conv_y =
-              FusedConvRow(conv_proj, conv_state, conv_weight, p, channels,
-                           c_base + kRowsThreads * m, t);
+      for (int m = 0; m < kElems; ++m) {
+        const int32_t c = c_base + kRowsThreads * m;
+        PreloadConvWindow<kHistory>(conv_proj, conv_state, p, channels, c,
+                                    first, win[m]);
+#pragma unroll
+        for (int j = 0; j < kTapsBound; ++j) {
+          w_reg[m][j] =
+              conv_weight[litert_nvidia_gated_delta_detail::ShortConvIndex(
+                  p.channels_last, channels, kTapsBound, c, j)];
+        }
+      }
+      const __nv_bfloat16* x_row =
+          conv_proj + static_cast<size_t>(first) * p.conv_stride +
+          p.conv_offset + c_base;
+#pragma unroll 1
+      for (int t = first; t < end; ++t) {
+        const float kept = mask != nullptr ? mask[t] : 1.0f;
+        const float scale = is_q ? kept : 1.0f;
+        float x_cur[kElems];
+#pragma unroll
+        for (int m = 0; m < kElems; ++m) {
+          x_cur[m] = __bfloat162float(x_row[kRowsThreads * m]);
+        }
+        x_row += p.conv_stride;
+        float vals[kElems];
+        // The sums of thread `lane` of each warp of FusedPrologueKernel's
+        // block.
+        float squares[kThreads / 32] = {};
+#pragma unroll
+        for (int m = 0; m < kElems; ++m) {
+          const float cur = x_cur[m];
+          const float y = litert_nvidia_gated_delta_detail::EvalShortConv(
+              w_reg[m], /*channels_last=*/0, /*channels=*/1, kTapsBound, p.silu,
+              /*c=*/0, [&](int32_t j) -> float {
+                return j < kHistory ? win[m][j] : cur;
+              });
+          if constexpr (kHistory > 1) {
+#pragma unroll
+            for (int j = 0; j < kHistory - 1; ++j) {
+              win[m][j] = win[m][j + 1];
+            }
+          }
+          win[m][kHistory - 1] = cur;
+          const float conv_y = RoundToBf16(y);
           vals[m] = conv_y;
           squares[m % (kThreads / 32)] =
               AddKeySquare(squares[m % (kThreads / 32)], conv_y, scale);
         }
-      }
 #pragma unroll
-      for (int w = 0; w < kThreads / 32; ++w) {
-        squares[w] = WarpSum(squares[w]);
-      }
-      const float factor =
-          KeyFactor(squares[0] + squares[1] + squares[2] + squares[3], bp.eps,
-                    is_q, bp.key_dim);
-      float* normed = normed_head + static_cast<size_t>(t) * bp.key_dim + lane;
+        for (int w = 0; w < kUsedWarps; ++w) {
+          squares[w] = WarpSum(squares[w]);
+        }
+        const float factor =
+            KeyFactor(squares[0] + squares[1] + squares[2] + squares[3], bp.eps,
+                      is_q, bp.key_dim);
+        float* normed =
+            normed_head + static_cast<size_t>(t) * bp.key_dim + lane;
 #pragma unroll
-      for (int m = 0; m < kMaxKeyElemsPerLane; ++m) {
-        if (m < elems) {
+        for (int m = 0; m < kElems; ++m) {
           normed[kRowsThreads * m] = NormedKey(vals[m], scale, factor);
+        }
+      }
+    } else {
+      const int elems = bp.key_dim / kRowsThreads;
+      for (int t = first; t < end; ++t) {
+        const float kept = mask != nullptr ? mask[t] : 1.0f;
+        const float scale = is_q ? kept : 1.0f;
+        float vals[kMaxKeyElemsPerLane];
+        // The sums of thread `lane` of each warp of FusedPrologueKernel's
+        // block.
+        float squares[kThreads / 32] = {};
+#pragma unroll
+        for (int m = 0; m < kMaxKeyElemsPerLane; ++m) {
+          if (m < elems) {
+            const float conv_y =
+                FusedConvRow(conv_proj, conv_state, conv_weight, p, channels,
+                             c_base + kRowsThreads * m, t);
+            vals[m] = conv_y;
+            squares[m % (kThreads / 32)] =
+                AddKeySquare(squares[m % (kThreads / 32)], conv_y, scale);
+          }
+        }
+#pragma unroll
+        for (int w = 0; w < kThreads / 32; ++w) {
+          squares[w] = WarpSum(squares[w]);
+        }
+        const float factor =
+            KeyFactor(squares[0] + squares[1] + squares[2] + squares[3], bp.eps,
+                      is_q, bp.key_dim);
+        float* normed =
+            normed_head + static_cast<size_t>(t) * bp.key_dim + lane;
+#pragma unroll
+        for (int m = 0; m < kMaxKeyElemsPerLane; ++m) {
+          if (m < elems) {
+            normed[kRowsThreads * m] = NormedKey(vals[m], scale, factor);
+          }
         }
       }
     }
@@ -553,25 +668,161 @@ __global__ void __launch_bounds__(kRowsThreads) FusedPrologueRowsKernel(
 
   const int head = group - 2 * bp.key_heads;
   const int32_t c_base = static_cast<int32_t>(2 * keys) + head * bp.value_dim;
-  for (int t = first; t < end; ++t) {
-    float* value =
-        v + (static_cast<size_t>(head) * bp.tokens + t) * bp.value_dim;
+  float* v_head = v + static_cast<size_t>(head) * bp.tokens * bp.value_dim;
+  if constexpr (kTaps > 0) {
+    constexpr int kHistory = kTaps > 1 ? kTaps - 1 : 1;
+    constexpr int kTapsBound = kTaps > 0 ? kTaps : 1;
+#pragma unroll 1
     for (int i = lane; i < bp.value_dim; i += kRowsThreads) {
-      value[i] = FusedConvRow(conv_proj, conv_state, conv_weight, p, channels,
-                              c_base + i, t);
+      const int32_t c = c_base + i;
+      float win[kHistory];
+      float w_reg[kTapsBound];
+      PreloadConvWindow<kHistory>(conv_proj, conv_state, p, channels, c, first,
+                                  win);
+#pragma unroll
+      for (int j = 0; j < kTapsBound; ++j) {
+        w_reg[j] = conv_weight[litert_nvidia_gated_delta_detail::ShortConvIndex(
+            p.channels_last, channels, kTapsBound, c, j)];
+      }
+      const __nv_bfloat16* x_ptr =
+          conv_proj + static_cast<size_t>(first) * p.conv_stride +
+          p.conv_offset + c;
+      float* v_ptr = v_head + static_cast<size_t>(first) * bp.value_dim + i;
+#pragma unroll 1
+      for (int t = first; t < end; ++t) {
+        const float x_cur = __bfloat162float(*x_ptr);
+        x_ptr += p.conv_stride;
+        const float y = litert_nvidia_gated_delta_detail::EvalShortConv(
+            w_reg, /*channels_last=*/0, /*channels=*/1, kTapsBound, p.silu,
+            /*c=*/0, [&](int32_t j) -> float {
+              return j < kHistory ? win[j] : x_cur;
+            });
+        if constexpr (kHistory > 1) {
+#pragma unroll
+          for (int j = 0; j < kHistory - 1; ++j) {
+            win[j] = win[j + 1];
+          }
+        }
+        win[kHistory - 1] = x_cur;
+        *v_ptr = RoundToBf16(y);
+        v_ptr += bp.value_dim;
+      }
     }
-    if (lane == 0) {
-      const float kept = mask != nullptr ? mask[t] : 1.0f;
-      const __nv_bfloat16* gates = zba_proj +
-                                   static_cast<size_t>(t) * p.zba_stride +
-                                   p.zba_offset + values;
-      const float b = __bfloat162float(gates[head]);
-      const float a =
-          __bfloat162float(gates[bp.value_heads + head]) + dt_bias[head];
-      const size_t at = static_cast<size_t>(head) * bp.tokens + t;
-      beta[at] = ComputeBeta(b, kept);
-      g[at] = ComputeDecayG(a_log[head], a, kept);
+  } else {
+    for (int t = first; t < end; ++t) {
+      float* value = v_head + static_cast<size_t>(t) * bp.value_dim;
+      for (int i = lane; i < bp.value_dim; i += kRowsThreads) {
+        value[i] = FusedConvRow(conv_proj, conv_state, conv_weight, p, channels,
+                                c_base + i, t);
+      }
     }
+  }
+  const float head_a_log = a_log[head];
+  const float head_dt_bias = dt_bias[head];
+  for (int t = first + lane; t < end; t += kRowsThreads) {
+    const float kept = mask != nullptr ? mask[t] : 1.0f;
+    const __nv_bfloat16* gates = zba_proj +
+                                 static_cast<size_t>(t) * p.zba_stride +
+                                 p.zba_offset + values;
+    const float b = __bfloat162float(gates[head]);
+    const float a =
+        __bfloat162float(gates[bp.value_heads + head]) + head_dt_bias;
+    const size_t at = static_cast<size_t>(head) * bp.tokens + t;
+    beta[at] = ComputeBeta(b, kept);
+    g[at] = ComputeDecayG(head_a_log, a, kept);
+  }
+}
+
+template <int kTaps>
+void LaunchFusedPrologueRowsForTaps(
+    dim3 rows_grid, const __nv_bfloat16* conv_proj,
+    const __nv_bfloat16* zba_proj, const float* conv_state,
+    const float* conv_weight, const float* a_log, const float* dt_bias,
+    const float* mask, const LiteRtNvidiaFusedGatedDeltaBlockSplitParams& p,
+    float* q, float* k, float* v, float* beta, float* g, int32_t* valid,
+    int32_t segment_tokens, cudaStream_t stream) {
+  if (p.block.key_dim == 64) {
+    FusedPrologueRowsKernel<kTaps, 2>
+        <<<rows_grid, kPrologueRowsThreads, 0, stream>>>(
+            conv_proj, zba_proj, conv_state, conv_weight, a_log, dt_bias, mask,
+            p, q, k, v, beta, g, valid, segment_tokens);
+  } else if (p.block.key_dim == 128) {
+    FusedPrologueRowsKernel<kTaps, 4>
+        <<<rows_grid, kPrologueRowsThreads, 0, stream>>>(
+            conv_proj, zba_proj, conv_state, conv_weight, a_log, dt_bias, mask,
+            p, q, k, v, beta, g, valid, segment_tokens);
+  } else if constexpr (kTaps <= 4) {
+    FusedPrologueRowsKernel<kTaps, 8>
+        <<<rows_grid, kPrologueRowsThreads, 0, stream>>>(
+            conv_proj, zba_proj, conv_state, conv_weight, a_log, dt_bias, mask,
+            p, q, k, v, beta, g, valid, segment_tokens);
+  } else {
+    FusedPrologueRowsKernel<kTaps, 0>
+        <<<rows_grid, kPrologueRowsThreads, 0, stream>>>(
+            conv_proj, zba_proj, conv_state, conv_weight, a_log, dt_bias, mask,
+            p, q, k, v, beta, g, valid, segment_tokens);
+  }
+}
+
+void LaunchFusedPrologueRows(
+    int32_t segments, const __nv_bfloat16* conv_proj,
+    const __nv_bfloat16* zba_proj, const float* conv_state,
+    const float* conv_weight, const float* a_log, const float* dt_bias,
+    const float* mask, const LiteRtNvidiaFusedGatedDeltaBlockSplitParams& p,
+    float* q, float* k, float* v, float* beta, float* g, int32_t* valid,
+    int32_t segment_tokens, cudaStream_t stream) {
+  const int32_t row_blocks =
+      (segments + kPrologueRowsWarps - 1) / kPrologueRowsWarps;
+  const dim3 rows_grid(row_blocks, 2 * p.block.key_heads + p.block.value_heads);
+  switch (p.taps) {
+    case 2:
+      LaunchFusedPrologueRowsForTaps<2>(rows_grid, conv_proj, zba_proj,
+                                        conv_state, conv_weight, a_log, dt_bias,
+                                        mask, p, q, k, v, beta, g, valid,
+                                        segment_tokens, stream);
+      return;
+    case 3:
+      LaunchFusedPrologueRowsForTaps<3>(rows_grid, conv_proj, zba_proj,
+                                        conv_state, conv_weight, a_log, dt_bias,
+                                        mask, p, q, k, v, beta, g, valid,
+                                        segment_tokens, stream);
+      return;
+    case 4:
+      LaunchFusedPrologueRowsForTaps<4>(rows_grid, conv_proj, zba_proj,
+                                        conv_state, conv_weight, a_log, dt_bias,
+                                        mask, p, q, k, v, beta, g, valid,
+                                        segment_tokens, stream);
+      return;
+    case 5:
+      LaunchFusedPrologueRowsForTaps<5>(rows_grid, conv_proj, zba_proj,
+                                        conv_state, conv_weight, a_log, dt_bias,
+                                        mask, p, q, k, v, beta, g, valid,
+                                        segment_tokens, stream);
+      return;
+    case 6:
+      LaunchFusedPrologueRowsForTaps<6>(rows_grid, conv_proj, zba_proj,
+                                        conv_state, conv_weight, a_log, dt_bias,
+                                        mask, p, q, k, v, beta, g, valid,
+                                        segment_tokens, stream);
+      return;
+    case 7:
+      LaunchFusedPrologueRowsForTaps<7>(rows_grid, conv_proj, zba_proj,
+                                        conv_state, conv_weight, a_log, dt_bias,
+                                        mask, p, q, k, v, beta, g, valid,
+                                        segment_tokens, stream);
+      return;
+    case 8:
+      LaunchFusedPrologueRowsForTaps<8>(rows_grid, conv_proj, zba_proj,
+                                        conv_state, conv_weight, a_log, dt_bias,
+                                        mask, p, q, k, v, beta, g, valid,
+                                        segment_tokens, stream);
+      return;
+    default:
+      FusedPrologueRowsKernel<0, 0>
+          <<<rows_grid, kPrologueRowsThreads, 0, stream>>>(
+              conv_proj, zba_proj, conv_state, conv_weight, a_log, dt_bias,
+              mask, p, q, k, v, beta, g, valid, segment_tokens);
+      return;
   }
 }
 
@@ -872,10 +1123,9 @@ extern "C" cudaError_t LiteRtNvidiaLaunchFusedGatedDeltaBlockSplit(
     int32_t* valid =
         mask != nullptr ? reinterpret_cast<int32_t*>(base + w.valid) : nullptr;
     if (prologue_rows) {
-      const dim3 rows_grid(segments, 2 * bp.key_heads + bp.value_heads);
-      FusedPrologueRowsKernel<<<rows_grid, kRowsThreads, 0, stream>>>(
-          typed_conv_proj, typed_zba_proj, conv_state, conv_weight, a_log,
-          dt_bias, mask, p, q, k, v, beta, g, valid, segment_tokens);
+      LaunchFusedPrologueRows(segments, typed_conv_proj, typed_zba_proj,
+                              conv_state, conv_weight, a_log, dt_bias, mask, p,
+                              q, k, v, beta, g, valid, segment_tokens, stream);
     } else {
       FusedPrologueKernel<false, 1><<<prologue_grid, kThreads, 0, stream>>>(
           typed_conv_proj, typed_zba_proj, conv_state, conv_weight, a_log,

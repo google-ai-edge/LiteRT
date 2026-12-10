@@ -163,4 +163,13 @@ extern "C" cudaError_t LiteRtNvidiaLaunchQsaIndexerRows(
     void* ring, void* pool, const float* norm_weight, const float* cos,
     const float* sin, int32_t* topk, void* workspace, cudaStream_t stream);
 
+// Test-only override for the head-resident FP16 indexer score kernel:
+// 0 disables it (falls back to QsaScoreResidentHalfKernel); non-zero (default)
+// enables it for eligible shapes.
+extern "C" void LiteRtNvidiaSetQsaScoreHeadResidentForTest(int32_t enabled);
+
+// Test-only override for register-pipelined score prefetching in
+// QsaSelectStreamKernel: 0 disables prefetching; non-zero (default) enables it.
+extern "C" void LiteRtNvidiaSetQsaSelectPrefetchForTest(int32_t enabled);
+
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_QSA_INDEXER_H_

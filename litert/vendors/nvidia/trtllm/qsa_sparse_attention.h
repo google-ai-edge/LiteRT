@@ -166,4 +166,9 @@ extern "C" void LiteRtNvidiaSetQsaTileFetchForTest(int32_t mode);
 extern "C" void LiteRtNvidiaSetQsaFoldQueryCastForTest(int32_t enabled);
 extern "C" bool LiteRtNvidiaQsaFoldQueryCastEnabled();
 
+// Test-only override for skipping tile chunks that none of a compute warp's
+// vectors sees in QsaAttendTileKernel: 0 disables skipping; non-zero (default)
+// enables it.
+extern "C" void LiteRtNvidiaSetQsaTileSkipForTest(int32_t enabled);
+
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_QSA_SPARSE_ATTENTION_H_
