@@ -172,6 +172,7 @@ cc_library(
         "//tflite/delegates/gpu/common/task:gpu_object_desc",
         "//tflite/delegates/gpu/common/task:gpu_operation",
         "//tflite/delegates/gpu/common/task:gpu_tensor",
+        "@com_google_absl//absl/status",
     ],
 )
 
