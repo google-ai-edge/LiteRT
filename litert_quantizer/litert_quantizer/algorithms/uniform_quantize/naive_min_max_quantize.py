@@ -227,6 +227,10 @@ def get_tensor_quant_params(
       op_info, tensor_content, tensor_quant_config.granularity  # pyrefly: ignore[bad-argument-type]
   )
   is_multi_axis = isinstance(quantized_dim, (list, tuple))
+  if is_multi_axis:
+    scale = uniform_quantize_tensor.cast_multi_axis_scale(
+        scale, tensor_quant_config.algorithm_params
+    )
   quant_params = qtyping.UniformQuantParams(
       scale=scale,
       zero_point=zp,
