@@ -1776,6 +1776,123 @@ TEST(SubbyteGemmTest, ScaleRowsFastMatchesSwitchOffBitForBit) {
   }
 }
 
+TEST(SubbyteGemmTest, ScaleSourceRowsFastMatchesSwitchOffBitForBit) {
+  // The source-row pre-pass of a gathering grouped GEMM: any row count, a
+  // block per row. It takes the register-cached kernel where the gathered
+  // pre-pass does (rows of at most 4096 values), and writes the bits the
+  // two-pass kernel writes, where LiteRtNvidiaLaunchGemmScaleRowsNormed puts
+  // the same rows.
+  struct SourceCase {
+    int rows;
+    int input_size;
+    bool normed;
+  };
+  const SourceCase cases[] = {
+      {1, 704, false},   {100, 704, true},   {128, 2048, false},
+      {200, 2816, true}, {1000, 2112, true}, {129, 4096, false},
+      {257, 4096, true}, {72, 4160, true},   {300, 6144, false},
+  };
+  for (const SourceCase& c : cases) {
+    SCOPED_TRACE(::testing::Message()
+                 << "rows=" << c.rows << " input_size=" << c.input_size
+                 << " normed=" << c.normed);
+    const int padded = (c.rows + 127) / 128 * 128;
+    uint32_t state = 192837465u + c.rows + c.input_size + (c.normed ? 17u : 0u);
+    const auto next_float = [&]() -> float {
+      state ^= state << 13;
+      state ^= state >> 17;
+      state ^= state << 5;
+      return static_cast<float>(state >> 8) / 8388608.0f - 1.0f;
+    };
+    std::vector<uint16_t> activation(static_cast<size_t>(c.rows) *
+                                     c.input_size);
+    for (size_t i = 0; i < activation.size(); ++i) {
+      float v = next_float() * 4.0f;
+      if (i % 199 == 0) v *= 32.0f;
+      if ((i / c.input_size) == 7) v = 0.0f;  // a row of zeros
+      activation[i] = FloatToBf16Bits(v);
+    }
+    std::vector<float> norm_scale;
+    if (c.normed) {
+      norm_scale.resize(c.input_size);
+      for (int i = 0; i < c.input_size; ++i) {
+        norm_scale[i] = 0.7f + 0.6f * std::fabs(next_float());
+      }
+    }
+    // The identity over the rows, the rest of the last tile left untouched.
+    std::vector<int32_t> indices(padded, -2);
+    for (int r = 0; r < c.rows; ++r) indices[r] = r;
+    auto d_act = Upload(activation);
+    auto d_idx = Upload(indices);
+    auto d_norm = c.normed ? Upload(norm_scale) : CudaAllocation();
+    const size_t scale_bytes = static_cast<size_t>(padded) * sizeof(float);
+    const size_t scaled_bytes =
+        static_cast<size_t>(padded) * c.input_size * sizeof(uint16_t);
+    auto d_scale = AllocateCuda(scale_bytes);
+    auto d_scaled = AllocateCuda(scaled_bytes);
+
+    // variant 0: source rows, two-pass kernel; 1: source rows, register-cached
+    // kernel; 2: the gathered pre-pass over the identity.
+    const auto run_variant = [&](int variant, std::vector<uint8_t>* s_raw,
+                                 std::vector<uint8_t>* a_raw) {
+      ScopedScaleRowsFast guard(variant == 0 ? 0 : 1);
+      ASSERT_EQ(cudaMemset(d_scale.get(), 0xa5, scale_bytes), cudaSuccess);
+      ASSERT_EQ(cudaMemset(d_scaled.get(), 0xa5, scaled_bytes), cudaSuccess);
+      const float* norm =
+          c.normed ? static_cast<const float*>(d_norm.get()) : nullptr;
+      const float multiplier = c.normed ? 1.5f : 1.0f;
+      if (variant == 2) {
+        ASSERT_EQ(
+            LiteRtNvidiaLaunchGemmScaleRowsNormed(
+                d_act.get(), static_cast<const int32_t*>(d_idx.get()), padded,
+                c.input_size, norm, 1e-6f, multiplier,
+                static_cast<float*>(d_scale.get()), d_scaled.get(), nullptr),
+            cudaSuccess);
+      } else {
+        ASSERT_EQ(
+            LiteRtNvidiaLaunchGemmScaleSourceRowsNormed(
+                d_act.get(), c.rows, c.input_size, norm, 1e-6f, multiplier,
+                static_cast<float*>(d_scale.get()), d_scaled.get(), nullptr),
+            cudaSuccess);
+      }
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      s_raw->resize(scale_bytes);
+      a_raw->resize(scaled_bytes);
+      ASSERT_EQ(cudaMemcpy(s_raw->data(), d_scale.get(), scale_bytes,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(a_raw->data(), d_scaled.get(), scaled_bytes,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+    };
+
+    std::vector<uint8_t> scale[3];
+    std::vector<uint8_t> scaled[3];
+    for (int variant = 0; variant < 3; ++variant) {
+      ASSERT_NO_FATAL_FAILURE(
+          run_variant(variant, &scale[variant], &scaled[variant]));
+    }
+    EXPECT_EQ(std::memcmp(scale[1].data(), scale[0].data(), scale_bytes), 0);
+    EXPECT_EQ(std::memcmp(scaled[1].data(), scaled[0].data(), scaled_bytes), 0);
+    EXPECT_EQ(std::memcmp(scale[2].data(), scale[0].data(), scale_bytes), 0);
+    EXPECT_EQ(std::memcmp(scaled[2].data(), scaled[0].data(), scaled_bytes), 0);
+    // The rows past the source rows keep what the buffers held.
+    bool untouched = true;
+    for (size_t i = static_cast<size_t>(c.rows) * sizeof(float);
+         i < scale_bytes; ++i) {
+      untouched = untouched && scale[1][i] == 0xa5;
+    }
+    EXPECT_TRUE(untouched);
+    // A row of zeros scales by one.
+    if (c.rows > 7) {
+      float zero_row_scale = 0.0f;
+      std::memcpy(&zero_row_scale, scale[1].data() + 7 * sizeof(float),
+                  sizeof(float));
+      EXPECT_EQ(zero_row_scale, 1.0f);
+    }
+  }
+}
+
 TEST(SubbyteGemmTest, TimesScaleRowsShapes) {
   if (std::getenv("SUBBYTE_GEMM_TIMING") == nullptr ||
       !LiteRtNvidiaSubbyteGemmAvailable()) {
@@ -1793,6 +1910,8 @@ TEST(SubbyteGemmTest, TimesScaleRowsShapes) {
       {"[24576,2816] gathered normed", 24576, 2816, true, true},
       {"[24576,704] gathered", 24576, 704, true, false},
       {"[40960,2048] gathered normed", 40960, 2048, true, true},
+      {"[1024,4096] normed", 1024, 4096, false, true},
+      {"[1024,4096]", 1024, 4096, false, false},
   };
   for (const BenchCase& c : cases) {
     const int src_rows = c.gathered ? 1024 : c.rows;

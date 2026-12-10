@@ -15,8 +15,11 @@
 #include "litert/vendors/nvidia/trtllm/moe_hidden_rotation.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -112,16 +115,94 @@ __global__ void __launch_bounds__(kMaxThreads)
   }
 }
 
+// Both stages in one launch: one CTA per row keeps the row (`in`) and the
+// stage-1 result (`mid`) in shared memory as FP32, 2 * hidden_dim floats.
+//   mid[b * d + o] = sum_{i=0..d-1} in[b * d + i] * q2[o * d + i]
+//   out[p * d + j] = sum_{k=0..m-1} q1[p * m + k] * mid[k * d + j]
+// The sums are the fmaf chains of the two kernels above, in the same
+// ascending order from 0.0f. The whole row is read before any of it is
+// written, so rotating in place is safe, and nothing is rounded between the
+// stages: an FP32 row gets the bits the two kernels give it, a BF16 row is
+// rounded once, at the end.
+template <typename T>
+__global__ void __launch_bounds__(kMaxThreads)
+    MoeHiddenRotateFusedKernel(T* __restrict__ hidden,
+                               const float* __restrict__ q2,
+                               const float* __restrict__ q1, int32_t hidden_dim,
+                               int32_t m, int32_t d) {
+  extern __shared__ float smem[];
+  float* in = smem;
+  float* mid = smem + hidden_dim;
+  T* row_ptr = hidden + static_cast<size_t>(blockIdx.x) *
+                            static_cast<size_t>(hidden_dim);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t threads = static_cast<int32_t>(blockDim.x);
+  for (int32_t idx = tid; idx < hidden_dim; idx += threads) {
+    in[idx] = HiddenTraits<T>::Load(row_ptr[idx]);
+  }
+  __syncthreads();
+  for (int32_t idx = tid; idx < hidden_dim; idx += threads) {
+    const int32_t b = idx / d;
+    const int32_t o = idx - b * d;
+    const float* block = in + static_cast<size_t>(b) * d;
+    const float* q2_row = q2 + static_cast<size_t>(o) * d;
+    float acc = 0.0f;
+    for (int32_t i = 0; i < d; ++i) {
+      acc = fmaf(block[i], q2_row[i], acc);
+    }
+    mid[idx] = acc;
+  }
+  __syncthreads();
+  for (int32_t idx = tid; idx < hidden_dim; idx += threads) {
+    const int32_t p = idx / d;
+    const int32_t j = idx - p * d;
+    const float* q1_row = q1 + static_cast<size_t>(p) * m;
+    float acc = 0.0f;
+    for (int32_t k = 0; k < m; ++k) {
+      acc = fmaf(q1_row[k], mid[static_cast<size_t>(k) * d + j], acc);
+    }
+    row_ptr[idx] = HiddenTraits<T>::Store(acc);
+  }
+}
+
 int SelectThreads(int32_t work) {
   if (work <= 32) return 32;
   if (work >= kMaxThreads) return kMaxThreads;
   return ((work + 31) / 32) * 32;
 }
 
+// LITERT_NVIDIA_MOE_ROTATION_FUSED=0 keeps the two kernels (read once);
+// LiteRtNvidiaSetMoeHiddenRotationFusedForTest overrides it.
+std::atomic<int32_t> g_fused_override{-1};
+
+bool FusedFromEnvironment() {
+  const char* value = std::getenv("LITERT_NVIDIA_MOE_ROTATION_FUSED");
+  return value == nullptr || std::strcmp(value, "0") != 0;
+}
+
+bool FusedEnabled() {
+  const int32_t override_value =
+      g_fused_override.load(std::memory_order_relaxed);
+  if (override_value >= 0) return override_value != 0;
+  static const bool enabled = FusedFromEnvironment();
+  return enabled;
+}
+
 template <typename T>
 cudaError_t LaunchTyped(T* hidden, int32_t rows, int32_t hidden_dim, int32_t d,
                         const float* q2, const float* q1, cudaStream_t stream) {
   const int32_t m = hidden_dim / d;
+  // One stage is one launch already, of m CTAs a row.
+  if (q1 != nullptr &&
+      hidden_dim <= kLiteRtNvidiaMoeHiddenRotationFusedMaxDim &&
+      FusedEnabled()) {
+    const size_t fused_smem =
+        2 * static_cast<size_t>(hidden_dim) * sizeof(float);
+    MoeHiddenRotateFusedKernel<T><<<static_cast<unsigned>(rows),
+                                    SelectThreads(hidden_dim), fused_smem,
+                                    stream>>>(hidden, q2, q1, hidden_dim, m, d);
+    return cudaPeekAtLastError();
+  }
   const dim3 stage1_grid(static_cast<unsigned>(rows), static_cast<unsigned>(m));
   const int stage1_threads = SelectThreads(d);
   const size_t stage1_smem = static_cast<size_t>(d) * sizeof(float);
@@ -176,4 +257,13 @@ extern "C" cudaError_t LiteRtNvidiaLaunchMoeHiddenRotation(
                                       hidden_dim, d, q2, q1, stream);
   }
   return cudaErrorInvalidValue;
+}
+
+extern "C" bool LiteRtNvidiaMoeHiddenRotationFused(void) {
+  return litert::nvidia::moe_hidden_rotation::FusedEnabled();
+}
+
+extern "C" void LiteRtNvidiaSetMoeHiddenRotationFusedForTest(int32_t mode) {
+  litert::nvidia::moe_hidden_rotation::g_fused_override.store(
+      mode, std::memory_order_relaxed);
 }

@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -26,6 +27,7 @@
 #include "cuda_runtime_api.h"
 #include "driver_types.h"
 #include "litert/vendors/nvidia/trtllm/decode_attention.h"
+#include "litert/vendors/nvidia/trtllm/tiled_attention.h"
 
 namespace {
 
@@ -1007,6 +1009,370 @@ TEST(GlobalAttentionTest, HighPrecisionReducesSoftmaxError) {
     const ScopedHighPrecision precision_scope(high_precision);
     RunTokenCase({8, 6, 3000, 1500, 7, -1, false, -1.0e4f, true});
     RunTokenCase({8, 6, 3000, 1500, 7, -1, false, -1.0e4f, false});
+  }
+}
+
+// Verifies precision parity between the tiled prefill path
+// (`LiteRtNvidiaLaunchGlobalAttention` with rows=128 -> `tiled_attention.cu`),
+// streaming global attention, FP32 `decode_attention.cu`, and FP64 reference:
+//   Mode 1: kProbScale = 2^14 softmax dynamic range (sc - max < -11.78)
+//   Mode 2: FP32 Q@K^T score cancellation & overflow protection (BF16)
+//   Mode 3: FP32 P@V multi-tile accumulation & opposing-value rounding
+TEST(GlobalAttentionTest, TiledPathDriftVsStreamingAndDecode) {
+  if (!HasComputeCapability80() || !LiteRtNvidiaTiledAttentionAvailable()) {
+    GTEST_SKIP() << "Requires compute capability 8.0+ and tiled attention.";
+  }
+
+  constexpr int kRows = 128;
+  constexpr int kDecodeRows = 16;
+
+  struct ErrorStats {
+    double max_abs = 0.0;
+    double rel_rms = 0.0;
+    double max_vs_decode = 0.0;
+    int non_finite = 0;
+  };
+
+  auto evaluate = [&](const char* label, int seq, bool bf16,
+                      const std::vector<uint16_t>& q_bits,
+                      const std::vector<float>& q_ref,
+                      const std::vector<uint16_t>& k_bits,
+                      const std::vector<float>& k_ref,
+                      const std::vector<uint16_t>& v_bits,
+                      const std::vector<float>& v_ref, ErrorStats* tiled_stats,
+                      ErrorStats* stream_lp_stats, ErrorStats* stream_hp_stats,
+                      ErrorStats* decode_stats) {
+    const std::vector<uint8_t> mask(static_cast<size_t>(kRows) * seq, 1);
+    const std::vector<uint8_t> mask_decode(
+        static_cast<size_t>(kDecodeRows) * seq, 1);
+    const Case ref_case = {kRows, kRows, seq, seq - 1, 0, -1, -1.0e4f, bf16};
+    const std::vector<double> expected =
+        Reference(ref_case, q_ref, k_ref, v_ref, mask, /*row=*/0);
+
+    auto d_q = Upload(q_bits);
+    auto d_k = Upload(k_bits);
+    auto d_v = Upload(v_bits);
+    auto d_mask = Upload(mask);
+    auto d_mask_decode = Upload(mask_decode);
+
+    const size_t out_bytes = q_bits.size() * sizeof(uint16_t);
+    const size_t decode_out_bytes =
+        static_cast<size_t>(kDecodeRows) * kDepth * sizeof(uint16_t);
+    auto d_out_tiled = AllocateCuda(out_bytes);
+    auto d_out_stream_lp = AllocateCuda(out_bytes);
+    auto d_out_stream_hp = AllocateCuda(out_bytes);
+    auto d_out_decode = AllocateCuda(decode_out_bytes);
+
+    auto ws_tiled = AllocateCuda(
+        LiteRtNvidiaGlobalAttentionWorkspaceBytes(kRows, kRows, seq, kDepth));
+    auto ws_stream =
+        AllocateCuda(LiteRtNvidiaGlobalAttentionTokensWorkspaceBytes(
+            kRows, kRows, kRows, seq, kDepth));
+    auto ws_decode = AllocateCuda(
+        LiteRtNvidiaDecodeAttentionWorkspaceBytes(1, kDecodeRows, seq, kDepth));
+
+    ASSERT_EQ(cudaMemset(d_out_tiled.get(), 0xff, out_bytes), cudaSuccess);
+    ASSERT_EQ(cudaMemset(d_out_stream_lp.get(), 0xff, out_bytes), cudaSuccess);
+    ASSERT_EQ(cudaMemset(d_out_stream_hp.get(), 0xff, out_bytes), cudaSuccess);
+    ASSERT_EQ(cudaMemset(d_out_decode.get(), 0xff, decode_out_bytes),
+              cudaSuccess);
+
+    // 1) Tiled path via LiteRtNvidiaLaunchGlobalAttention (rows=128 >= 128).
+    ASSERT_EQ(LiteRtNvidiaLaunchGlobalAttention(
+                  d_q.get(), bf16, d_k.get(), d_v.get(),
+                  static_cast<const bool*>(d_mask.get()), kRows, kRows, seq,
+                  kDepth, -1.0e4f, d_out_tiled.get(), ws_tiled.get(), nullptr),
+              cudaSuccess);
+
+    // 2) Streaming path, single-FP16 kProbScale=2^14 + FP32 MMA (low-prec).
+    {
+      const ScopedHighPrecision hp(0);
+      ASSERT_EQ(
+          LiteRtNvidiaLaunchGlobalAttentionTokens(
+              d_q.get(), bf16, d_k.get(), d_v.get(),
+              static_cast<const bool*>(d_mask.get()), kRows, kRows, kRows, seq,
+              kDepth, -1.0e4f, d_out_stream_lp.get(), ws_stream.get(), nullptr),
+          cudaSuccess);
+    }
+
+    // 3) Streaming path, dual-half kProbScale=2^14 + FP32 MMA + expf (hi-prec).
+    {
+      const ScopedHighPrecision hp(1);
+      ASSERT_EQ(
+          LiteRtNvidiaLaunchGlobalAttentionTokens(
+              d_q.get(), bf16, d_k.get(), d_v.get(),
+              static_cast<const bool*>(d_mask.get()), kRows, kRows, kRows, seq,
+              kDepth, -1.0e4f, d_out_stream_hp.get(), ws_stream.get(), nullptr),
+          cudaSuccess);
+    }
+
+    // 4) Pure FP32 decode path on the first 16 rows.
+    ASSERT_EQ(LiteRtNvidiaLaunchDecodeAttention(
+                  d_q.get(), bf16, d_k.get(), d_v.get(),
+                  static_cast<const bool*>(d_mask_decode.get()), kDecodeRows,
+                  /*heads=*/1, kDecodeRows, seq, kDepth, -1.0e4f,
+                  d_out_decode.get(), ws_decode.get(), nullptr),
+              cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    std::vector<uint16_t> h_tiled(q_bits.size());
+    std::vector<uint16_t> h_stream_lp(q_bits.size());
+    std::vector<uint16_t> h_stream_hp(q_bits.size());
+    std::vector<uint16_t> h_decode(static_cast<size_t>(kDecodeRows) * kDepth);
+    ASSERT_EQ(cudaMemcpy(h_tiled.data(), d_out_tiled.get(), out_bytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(h_stream_lp.data(), d_out_stream_lp.get(), out_bytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(h_stream_hp.data(), d_out_stream_hp.get(), out_bytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(h_decode.data(), d_out_decode.get(), decode_out_bytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+
+    auto to_double = [bf16](uint16_t bits) -> double {
+      return bf16 ? static_cast<double>(Bf16BitsToFloat(bits))
+                  : static_cast<double>(HalfBitsToFloat(bits));
+    };
+
+    auto compute_stats = [&](const std::vector<uint16_t>& got,
+                             int eval_rows) -> ErrorStats {
+      ErrorStats s;
+      double err_sq = 0.0;
+      double ref_sq = 0.0;
+      for (int r = 0; r < eval_rows; ++r) {
+        for (int d = 0; d < kDepth; ++d) {
+          const size_t idx = static_cast<size_t>(r) * kDepth + d;
+          const double v = to_double(got[idx]);
+          const double e = expected[d];
+          ref_sq += e * e;
+          if (!std::isfinite(v)) {
+            ++s.non_finite;
+            continue;
+          }
+          const double diff = std::fabs(v - e);
+          s.max_abs = std::max(s.max_abs, diff);
+          err_sq += diff * diff;
+          if (r < kDecodeRows) {
+            const double dec = to_double(h_decode[idx]);
+            if (std::isfinite(dec)) {
+              s.max_vs_decode = std::max(s.max_vs_decode, std::fabs(v - dec));
+            }
+          }
+        }
+      }
+      s.rel_rms = ref_sq > 0.0 ? std::sqrt(err_sq / ref_sq) : std::sqrt(err_sq);
+      return s;
+    };
+
+    *tiled_stats = compute_stats(h_tiled, kRows);
+    *stream_lp_stats = compute_stats(h_stream_lp, kRows);
+    *stream_hp_stats = compute_stats(h_stream_hp, kRows);
+    *decode_stats = compute_stats(h_decode, kDecodeRows);
+    SCOPED_TRACE(::testing::Message()
+                 << label << " seq=" << seq << " bf16=" << bf16);
+  };
+
+  // Mode 1: Subnormal softmax flush/bias from kUnit = 1/128.
+  // Anchor key 0 has score 0 (V = 0); remaining keys have score = bg_score
+  // with V = 4.0 + 0.125 * (d % 8). At bg_score = -12.5 (< -11.78),
+  // exp(-12.5) / 128 = 2.91e-8 < 2^-25 flushes to exact 0 in FP16.
+  for (const float bg_score : {-9.0f, -12.5f}) {
+    for (const int seq : {8192, 32768}) {
+      for (const bool bf16 : {false, true}) {
+        std::vector<uint16_t> q_bits(static_cast<size_t>(kRows) * kDepth, 0);
+        std::vector<float> q_ref(q_bits.size(), 0.0f);
+        for (int r = 0; r < kRows; ++r) {
+          q_bits[static_cast<size_t>(r) * kDepth] =
+              bf16 ? FloatToBf16Bits(1.0f) : FloatToHalfBits(1.0f);
+          q_ref[static_cast<size_t>(r) * kDepth] = 1.0f;
+        }
+        std::vector<uint16_t> k_bits(static_cast<size_t>(seq) * kDepth, 0);
+        std::vector<uint16_t> v_bits(k_bits.size(), 0);
+        std::vector<float> k_ref(k_bits.size(), 0.0f);
+        std::vector<float> v_ref(k_bits.size(), 0.0f);
+        const uint16_t bg_h = FloatToHalfBits(bg_score);
+        const float bg_f = HalfBitsToFloat(bg_h);
+        for (int j = 1; j < seq; ++j) {
+          k_bits[static_cast<size_t>(j) * kDepth] = bg_h;
+          k_ref[static_cast<size_t>(j) * kDepth] = bg_f;
+          for (int d = 0; d < kDepth; ++d) {
+            const uint16_t vh =
+                FloatToHalfBits(4.0f + 0.125f * static_cast<float>(d % 8));
+            v_bits[static_cast<size_t>(j) * kDepth + d] = vh;
+            v_ref[static_cast<size_t>(j) * kDepth + d] = HalfBitsToFloat(vh);
+          }
+        }
+        char label[64];
+        std::snprintf(label, sizeof(label), "M1_subnormal_sc%.1f", bg_score);
+        ErrorStats tiled_s, lp_s, hp_s, dec_s;
+        evaluate(label, seq, bf16, q_bits, q_ref, k_bits, k_ref, v_bits, v_ref,
+                 &tiled_s, &lp_s, &hp_s, &dec_s);
+        const double tol = bf16 ? 1.5e-2 : 2.0e-3;
+        EXPECT_EQ(tiled_s.non_finite, 0) << label;
+        EXPECT_LE(tiled_s.rel_rms, tol)
+            << label << " seq=" << seq << " bf16=" << bf16;
+        EXPECT_LE(tiled_s.max_vs_decode, tol * 5.0)
+            << label << " seq=" << seq << " bf16=" << bf16;
+      }
+    }
+  }
+
+  // Mode 2a: kHalfScores = true FP16 score accumulation cancellation (BF16).
+  // Dims 1..63 contribute +16128 (FP16 ULP = 8.0), dims 64..126 contribute
+  // -16128; dim 0 carries +/-1.5 signal, completely erased by FP16 rounding.
+  {
+    constexpr int kSeq = 64;
+    std::vector<uint16_t> q_bits(static_cast<size_t>(kRows) * kDepth, 0);
+    std::vector<float> q_ref(q_bits.size(), 0.0f);
+    for (int r = 0; r < kRows; ++r) {
+      const size_t base = static_cast<size_t>(r) * kDepth;
+      q_bits[base] = FloatToBf16Bits(1.0f);
+      q_ref[base] = 1.0f;
+      for (int d = 1; d < 127; ++d) {
+        q_bits[base + d] = FloatToBf16Bits(16.0f);
+        q_ref[base + d] = 16.0f;
+      }
+    }
+    std::vector<uint16_t> k_bits(static_cast<size_t>(kSeq) * kDepth, 0);
+    std::vector<uint16_t> v_bits(k_bits.size(), 0);
+    std::vector<float> k_ref(k_bits.size(), 0.0f);
+    std::vector<float> v_ref(k_bits.size(), 0.0f);
+    for (int j = 0; j < kSeq; ++j) {
+      const bool pos = (j % 2) == 0;
+      const size_t base = static_cast<size_t>(j) * kDepth;
+      const float sig = pos ? 1.5f : -1.5f;
+      k_bits[base] = FloatToHalfBits(sig);
+      k_ref[base] = sig;
+      for (int d = 1; d <= 63; ++d) {
+        k_bits[base + d] = FloatToHalfBits(16.0f);
+        k_ref[base + d] = 16.0f;
+      }
+      for (int d = 64; d <= 126; ++d) {
+        k_bits[base + d] = FloatToHalfBits(-16.0f);
+        k_ref[base + d] = -16.0f;
+      }
+      const float val = pos ? 4.0f : -4.0f;
+      for (int d = 0; d < kDepth; ++d) {
+        v_bits[base + d] = FloatToHalfBits(val);
+        v_ref[base + d] = val;
+      }
+    }
+    ErrorStats tiled_s, lp_s, hp_s, dec_s;
+    evaluate("M2a_half_score_cancel", kSeq, /*bf16=*/true, q_bits, q_ref,
+             k_bits, k_ref, v_bits, v_ref, &tiled_s, &lp_s, &hp_s, &dec_s);
+    EXPECT_EQ(tiled_s.non_finite, 0);
+    EXPECT_LE(tiled_s.rel_rms, 1.5e-2);
+  }
+
+  // Mode 2b: kHalfScores = true FP16 score partial-sum overflow to NaN (BF16).
+  // Dims 0..63 sum to +65536 (> FP16 max 65504 -> +inf), dims 64..127 sum to
+  // -65536 (-inf), yielding NaN even though true dot product is exact 0.0.
+  {
+    constexpr int kSeq = 64;
+    std::vector<uint16_t> q_bits(static_cast<size_t>(kRows) * kDepth, 0);
+    std::vector<float> q_ref(q_bits.size(), 0.0f);
+    for (int r = 0; r < kRows; ++r) {
+      const size_t base = static_cast<size_t>(r) * kDepth;
+      for (int d = 0; d < 128; ++d) {
+        q_bits[base + d] = FloatToBf16Bits(32.0f);
+        q_ref[base + d] = 32.0f;
+      }
+    }
+    std::vector<uint16_t> k_bits(static_cast<size_t>(kSeq) * kDepth, 0);
+    std::vector<uint16_t> v_bits(k_bits.size(), 0);
+    std::vector<float> k_ref(k_bits.size(), 0.0f);
+    std::vector<float> v_ref(k_bits.size(), 0.0f);
+    for (int j = 0; j < kSeq; ++j) {
+      const size_t base = static_cast<size_t>(j) * kDepth;
+      for (int d = 0; d < 64; ++d) {
+        k_bits[base + d] = FloatToHalfBits(32.0f);
+        k_ref[base + d] = 32.0f;
+      }
+      for (int d = 64; d < 128; ++d) {
+        k_bits[base + d] = FloatToHalfBits(-32.0f);
+        k_ref[base + d] = -32.0f;
+      }
+      for (int d = 0; d < kDepth; ++d) {
+        v_bits[base + d] = FloatToHalfBits(1.5f);
+        v_ref[base + d] = 1.5f;
+      }
+    }
+    ErrorStats tiled_s, lp_s, hp_s, dec_s;
+    evaluate("M2b_half_score_overflow_nan", kSeq, /*bf16=*/true, q_bits, q_ref,
+             k_bits, k_ref, v_bits, v_ref, &tiled_s, &lp_s, &hp_s, &dec_s);
+    EXPECT_EQ(tiled_s.non_finite, 0);
+    EXPECT_LE(tiled_s.rel_rms, 1.5e-2);
+  }
+
+  // Mode 3a: FP32 P@V accumulation across multi-tile splits (seq = 1024 -> 64
+  // tiles = 8 tiles per split at max splits = 8; exact equal scores = 0.0 ->
+  // weights are bit-exact in FP16, isolating P@V accumulation precision).
+  {
+    constexpr int kSeq = 1024;
+    std::vector<uint16_t> q_bits(static_cast<size_t>(kRows) * kDepth, 0);
+    std::vector<float> q_ref(q_bits.size(), 0.0f);
+    std::vector<uint16_t> k_bits(static_cast<size_t>(kSeq) * kDepth, 0);
+    std::vector<float> k_ref(k_bits.size(), 0.0f);
+    std::vector<uint16_t> v_bits(k_bits.size(), 0);
+    std::vector<float> v_ref(k_bits.size(), 0.0f);
+    for (int j = 0; j < kSeq; ++j) {
+      const float val = j < (kSeq / 2) ? 4096.0f : -4095.0f;
+      const uint16_t vh = FloatToHalfBits(val);
+      const float vf = HalfBitsToFloat(vh);
+      for (int d = 0; d < kDepth; ++d) {
+        v_bits[static_cast<size_t>(j) * kDepth + d] = vh;
+        v_ref[static_cast<size_t>(j) * kDepth + d] = vf;
+      }
+    }
+    ErrorStats tiled_s, lp_s, hp_s, dec_s;
+    evaluate("M3a_pv_chain_half_cancel", kSeq, /*bf16=*/false, q_bits, q_ref,
+             k_bits, k_ref, v_bits, v_ref, &tiled_s, &lp_s, &hp_s, &dec_s);
+    EXPECT_EQ(tiled_s.non_finite, 0);
+    EXPECT_LE(tiled_s.rel_rms, 2.0e-3);
+    EXPECT_LE(tiled_s.max_vs_decode, 2.0e-3);
+  }
+
+  // Mode 3b: Adversarial opposing-value softmax cancellation (same structure as
+  // HighPrecisionReducesSoftmaxError Part A). Single-FP16 kProbScale=2^14 tiled
+  // attention matches single-FP16 streaming (`stream_lp`).
+  {
+    constexpr int kSeq = 4096;
+    constexpr float kScorePos = -1.34375f;
+    constexpr float kScoreNeg = -0.64501953125f;
+    std::vector<uint16_t> q_bits(static_cast<size_t>(kRows) * kDepth, 0);
+    std::vector<float> q_ref(q_bits.size(), 0.0f);
+    for (int r = 0; r < kRows; ++r) {
+      q_bits[static_cast<size_t>(r) * kDepth] = FloatToHalfBits(1.0f);
+      q_ref[static_cast<size_t>(r) * kDepth] = 1.0f;
+    }
+    std::vector<uint16_t> k_bits(static_cast<size_t>(kSeq) * kDepth, 0);
+    std::vector<uint16_t> v_bits(k_bits.size(), 0);
+    std::vector<float> k_ref(k_bits.size(), 0.0f);
+    std::vector<float> v_ref(k_bits.size(), 0.0f);
+    for (int j = 0; j < kSeq; ++j) {
+      const int lane = j % 64;
+      if (lane < 2) continue;
+      const bool positive = (lane % 2) == 0;
+      const uint16_t score_h =
+          FloatToHalfBits(positive ? kScorePos : kScoreNeg);
+      k_bits[static_cast<size_t>(j) * kDepth] = score_h;
+      k_ref[static_cast<size_t>(j) * kDepth] = HalfBitsToFloat(score_h);
+      const float base_v = positive ? 128.0f : -63.65625f;
+      for (int d = 0; d < kDepth; ++d) {
+        const uint16_t vh =
+            FloatToHalfBits(base_v + 1.0f + 0.125f * static_cast<float>(d % 8));
+        v_bits[static_cast<size_t>(j) * kDepth + d] = vh;
+        v_ref[static_cast<size_t>(j) * kDepth + d] = HalfBitsToFloat(vh);
+      }
+    }
+    ErrorStats tiled_s, lp_s, hp_s, dec_s;
+    evaluate("M3b_opposing_prob_rounding", kSeq, /*bf16=*/false, q_bits, q_ref,
+             k_bits, k_ref, v_bits, v_ref, &tiled_s, &lp_s, &hp_s, &dec_s);
+    EXPECT_EQ(tiled_s.non_finite, 0);
+    EXPECT_LE(tiled_s.rel_rms, std::max(lp_s.rel_rms * 1.05, 2.0e-3));
   }
 }
 

@@ -803,6 +803,10 @@ struct RotatedLinearCounts {
   int memo_hits = 0;
   // The prologue plugin launches emitted for rotated or dynamic-INT8 inputs.
   int prologue = 0;
+  // The rotated-linear group plugins emitted and the composites lowered inside
+  // them.
+  int groups = 0;
+  int group_members = 0;
 };
 
 // Counts `op` in every field of `counts` but the products and the memo hits.
@@ -834,22 +838,27 @@ inline std::string RotatedLinearSummaryLine(const RotatedLinearCounts& counts,
   const auto field = [](const char* name, int value) {
     return std::string(" ") + name + "=" + std::to_string(value);
   };
-  return "NVIDIA TensorRT-RTX odml.rotated_linear summary:" +
-         field("ops", counts.ops) + field("rot_none", counts.rot_none) +
-         field("rot_d", counts.rot_d) + field("rot_dm", counts.rot_dm) +
-         field("act_none", counts.act_none) +
-         field("act_dynamic_int8", counts.act_dynamic_int8) +
-         field("act_static_int8", counts.act_static_int8) +
-         " form=" + RotatedLinearDynamicInt8Name(form) +
-         field("out_scale", counts.out_scale) + field("bias", counts.bias) +
-         field("w_int2", counts.w_int2) + field("w_int4", counts.w_int4) +
-         field("w_int8", counts.w_int8) + field("w_float", counts.w_float) +
-         field("w_centered", counts.w_centered) +
-         field("product_gemv", counts.product_gemv) +
-         field("product_gemm", counts.product_gemm) +
-         field("product_tensorrt", counts.product_tensorrt) +
-         field("memo_hits", counts.memo_hits) +
-         field("prologue", counts.prologue);
+  std::string line =
+      "NVIDIA TensorRT-RTX odml.rotated_linear summary:" +
+      field("ops", counts.ops) + field("rot_none", counts.rot_none) +
+      field("rot_d", counts.rot_d) + field("rot_dm", counts.rot_dm) +
+      field("act_none", counts.act_none) +
+      field("act_dynamic_int8", counts.act_dynamic_int8) +
+      field("act_static_int8", counts.act_static_int8) +
+      " form=" + RotatedLinearDynamicInt8Name(form) +
+      field("out_scale", counts.out_scale) + field("bias", counts.bias) +
+      field("w_int2", counts.w_int2) + field("w_int4", counts.w_int4) +
+      field("w_int8", counts.w_int8) + field("w_float", counts.w_float) +
+      field("w_centered", counts.w_centered) +
+      field("product_gemv", counts.product_gemv) +
+      field("product_gemm", counts.product_gemm) +
+      field("product_tensorrt", counts.product_tensorrt) +
+      field("memo_hits", counts.memo_hits) + field("prologue", counts.prologue);
+  if (counts.groups > 0) {
+    line += field("groups", counts.groups) +
+            field("group_members", counts.group_members);
+  }
+  return line;
 }
 
 }  // namespace litert::nvidia

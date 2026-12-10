@@ -154,6 +154,13 @@ struct LiteRtNvidiaGroupedGemmWeights {
   // Optional: rows per tile indexed by tile_experts (0 defaults to 128; 64 or
   // 128 are valid; 64 requires host_memory == 0).
   int32_t grouped_tile_rows;
+  // Optional: 0 or 4 = signed INT4 weights (two nibbles per byte); 2 = INT2
+  // weights (four crumbs per byte, blockwise scales in device memory only).
+  int32_t weight_bits;
+  // With weight_bits == 2: 0 = two's-complement crumbs {-2, -1, 0, 1};
+  // 1 = centered odd values 2q + 1 ({-3, -1, 1, 3}) with halved scales. Must
+  // be 0 for INT4.
+  int32_t centered;
 };
 
 // The rows of a block of the grouped GEMM: half a tile.

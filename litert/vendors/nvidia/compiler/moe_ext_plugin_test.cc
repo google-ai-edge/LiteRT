@@ -150,8 +150,11 @@ struct SyntheticExperts {
   std::vector<float> gate_s, up_s, down_s;
 };
 
-SyntheticExperts MakeExperts(uint32_t seed, bool per_row_scales = true) {
+SyntheticExperts MakeExperts(uint32_t seed, bool per_row_scales = true,
+                             int32_t model_dim = 64, int32_t hidden_dim = 128) {
   SyntheticExperts e;
+  e.model_dim = model_dim;
+  e.hidden_dim = hidden_dim;
   e.per_row_scales = per_row_scales;
   std::mt19937 rng(seed);
   std::uniform_int_distribution<int> byte_dist(0, 255);
@@ -229,6 +232,24 @@ uint64_t Fnv1a(const std::vector<uint8_t>& data) {
     h *= 0x100000001b3ull;
   }
   return h;
+}
+
+std::vector<uint8_t> OrderPieceRows(const std::vector<uint8_t>& model_order,
+                                    int32_t experts, int32_t channels,
+                                    bool expert_major) {
+  if (!expert_major) return model_order;
+  const size_t total_rows = static_cast<size_t>(channels) * experts;
+  const size_t row_bytes = model_order.size() / total_rows;
+  std::vector<uint8_t> out(model_order.size());
+  for (int32_t ch = 0; ch < channels; ++ch) {
+    for (int32_t ex = 0; ex < experts; ++ex) {
+      const size_t src_row = static_cast<size_t>(ch) * experts + ex;
+      const size_t dst_row = static_cast<size_t>(ex) * channels + ch;
+      std::memcpy(out.data() + dst_row * row_bytes,
+                  model_order.data() + src_row * row_bytes, row_bytes);
+    }
+  }
+  return out;
 }
 
 uint64_t ArenaPiecesChecksum(const LiteRtNvidiaMoeArena& a, bool on_device,
@@ -430,6 +451,88 @@ std::vector<uint16_t> RunLogitsPlugin(
   return out;
 }
 
+std::vector<uint16_t> RunLogitsFp32Plugin(
+    nvinfer1::IPluginV3* plugin, int32_t rows, int32_t model_dim,
+    int32_t experts, int32_t hidden_dim, const std::vector<uint16_t>& x_bf16,
+    const std::vector<float>& logits_fp32,
+    const std::vector<float>& per_expert_scale, int32_t rot_d = 0,
+    const std::vector<float>* q2 = nullptr,
+    const std::vector<float>* q1 = nullptr) {
+  auto* build = static_cast<nvinfer1::IPluginV3OneBuild*>(
+      plugin->getCapabilityInterface(nvinfer1::PluginCapabilityType::kBUILD));
+  auto* rt = static_cast<nvinfer1::IPluginV3OneRuntime*>(
+      plugin->getCapabilityInterface(nvinfer1::PluginCapabilityType::kRUNTIME));
+  std::unique_ptr<nvinfer1::IPluginV3> attached(rt->attachToContext(nullptr));
+  EXPECT_NE(attached, nullptr);
+  auto* art = static_cast<nvinfer1::IPluginV3OneRuntime*>(
+      attached->getCapabilityInterface(
+          nvinfer1::PluginCapabilityType::kRUNTIME));
+
+  const int num_in = 3 + (q2 != nullptr ? 1 : 0) + (q1 != nullptr ? 1 : 0);
+  std::vector<nvinfer1::DynamicPluginTensorDesc> dyn_in(num_in);
+  dyn_in[0].desc.dims = nvinfer1::Dims3{1, rows, model_dim};
+  dyn_in[0].desc.type = nvinfer1::DataType::kBF16;
+  dyn_in[0].max = dyn_in[0].desc.dims;
+  dyn_in[1].desc.dims = nvinfer1::Dims3{1, rows, experts};
+  dyn_in[1].desc.type = nvinfer1::DataType::kFLOAT;
+  dyn_in[1].max = dyn_in[1].desc.dims;
+  dyn_in[2].desc.dims = nvinfer1::Dims{1, {experts}};
+  dyn_in[2].desc.type = nvinfer1::DataType::kFLOAT;
+  dyn_in[2].max = dyn_in[2].desc.dims;
+  if (q2 != nullptr) {
+    dyn_in[3].desc.dims = nvinfer1::Dims2{rot_d, rot_d};
+    dyn_in[3].desc.type = nvinfer1::DataType::kFLOAT;
+    dyn_in[3].max = dyn_in[3].desc.dims;
+  }
+  if (q1 != nullptr) {
+    const int32_t m = hidden_dim / rot_d;
+    dyn_in[4].desc.dims = nvinfer1::Dims2{m, m};
+    dyn_in[4].desc.type = nvinfer1::DataType::kFLOAT;
+    dyn_in[4].max = dyn_in[4].desc.dims;
+  }
+  nvinfer1::DynamicPluginTensorDesc dyn_out{};
+  dyn_out.desc = dyn_in[0].desc;
+  dyn_out.max = dyn_in[0].max;
+  EXPECT_EQ(build->configurePlugin(dyn_in.data(), num_in, &dyn_out, 1), 0);
+
+  std::vector<nvinfer1::PluginTensorDesc> descs(num_in);
+  for (int i = 0; i < num_in; ++i) descs[i] = dyn_in[i].desc;
+  EXPECT_EQ(art->onShapeChange(descs.data(), num_in, &dyn_out.desc, 1), 0);
+
+  const size_t ws_bytes =
+      build->getWorkspaceSize(dyn_in.data(), num_in, &dyn_out, 1);
+  EXPECT_GT(ws_bytes, 0u);
+
+  auto d_x = ToDevice(x_bf16.data(), x_bf16.size() * sizeof(uint16_t));
+  auto d_l = ToDevice(logits_fp32.data(), logits_fp32.size() * sizeof(float));
+  auto d_pes = ToDevice(per_expert_scale.data(),
+                        per_expert_scale.size() * sizeof(float));
+  DeviceBytes d_q2 = q2 != nullptr
+                         ? ToDevice(q2->data(), q2->size() * sizeof(float))
+                         : nullptr;
+  DeviceBytes d_q1 = q1 != nullptr
+                         ? ToDevice(q1->data(), q1->size() * sizeof(float))
+                         : nullptr;
+  auto d_ws = ToDevice(nullptr, ws_bytes);
+  auto d_out = ToDevice(nullptr, x_bf16.size() * sizeof(uint16_t));
+
+  std::vector<const void*> ptrs = {d_x.get(), d_l.get(), d_pes.get()};
+  if (q2 != nullptr) ptrs.push_back(d_q2.get());
+  if (q1 != nullptr) ptrs.push_back(d_q1.get());
+  void* outs[1] = {d_out.get()};
+
+  EXPECT_EQ(art->enqueue(descs.data(), &dyn_out.desc, ptrs.data(), outs,
+                         d_ws.get(), nullptr),
+            0);
+  EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+  std::vector<uint16_t> out(x_bf16.size());
+  EXPECT_EQ(cudaMemcpy(out.data(), d_out.get(), out.size() * sizeof(uint16_t),
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  return out;
+}
+
 TEST(MoeExtPluginTest, CenteredAndSymmetricInt2BitIdenticalToEquivalentInt4) {
   SetMoeArenaLoadingEnabled(true);
   EnsureMoePluginRegistered();
@@ -475,7 +578,9 @@ TEST(MoeExtPluginTest, CenteredAndSymmetricInt2BitIdenticalToEquivalentInt4) {
             WriteExpertFile(path_i4, gate_w4, up_w4, down_w4, gate_s4, up_s4,
                             down_s4, kMoeWeightsInt4);
 
-        // Verify loaded arenas have identical checksums and placement.
+        // Verify loaded arenas: native INT2 on device (raw file bytes in arena
+        // order and matching scale pieces), widened INT4 on host (matching
+        // checksums).
         LiteRtNvidiaMoeArena arena_i2{}, arena_i4{};
         bool dev_i2 = false, dev_i4 = false;
         ASSERT_TRUE(LoadMoeArena(src_i2, e.experts, e.model_dim, e.hidden_dim,
@@ -484,11 +589,59 @@ TEST(MoeExtPluginTest, CenteredAndSymmetricInt2BitIdenticalToEquivalentInt4) {
                                  &arena_i4, &dev_i4));
         EXPECT_EQ(dev_i2, std::strcmp(placement, "device") == 0);
         EXPECT_EQ(dev_i4, dev_i2);
-        EXPECT_EQ(ArenaPiecesChecksum(arena_i2, dev_i2, e.experts, e.model_dim,
-                                      e.hidden_dim),
-                  ArenaPiecesChecksum(arena_i4, dev_i4, e.experts, e.model_dim,
-                                      e.hidden_dim))
-            << tag;
+        EXPECT_EQ(arena_i4.weight_bits, 4) << tag;
+        EXPECT_EQ(arena_i4.centered, 0) << tag;
+        if (dev_i2) {
+          const bool em = std::strcmp(expert_major, "1") == 0;
+          const size_t gate_rows =
+              static_cast<size_t>(e.hidden_dim) * e.experts;
+          const size_t down_rows = static_cast<size_t>(e.model_dim) * e.experts;
+          EXPECT_EQ(arena_i2.weight_bits, 2) << tag;
+          EXPECT_EQ(arena_i2.centered, centered ? 1 : 0) << tag;
+          EXPECT_EQ(ReadArenaPiece(arena_i2.gate, e.gate_w2.size(), true),
+                    OrderPieceRows(e.gate_w2, e.experts, e.hidden_dim, em))
+              << tag;
+          EXPECT_EQ(ReadArenaPiece(arena_i2.up, e.up_w2.size(), true),
+                    OrderPieceRows(e.up_w2, e.experts, e.hidden_dim, em))
+              << tag;
+          EXPECT_EQ(ReadArenaPiece(arena_i2.down, e.down_w2.size(), true),
+                    OrderPieceRows(e.down_w2, e.experts, e.model_dim, em))
+              << tag;
+          EXPECT_EQ(ReadArenaPiece(arena_i2.gate_scales,
+                                   gate_rows * (e.model_dim / 32), true),
+                    ReadArenaPiece(arena_i4.gate_scales,
+                                   gate_rows * (e.model_dim / 32), true))
+              << tag;
+          EXPECT_EQ(ReadArenaPiece(arena_i2.up_scales,
+                                   gate_rows * (e.model_dim / 32), true),
+                    ReadArenaPiece(arena_i4.up_scales,
+                                   gate_rows * (e.model_dim / 32), true))
+              << tag;
+          EXPECT_EQ(ReadArenaPiece(arena_i2.down_scales,
+                                   down_rows * (e.hidden_dim / 32), true),
+                    ReadArenaPiece(arena_i4.down_scales,
+                                   down_rows * (e.hidden_dim / 32), true))
+              << tag;
+          EXPECT_EQ(
+              ReadArenaPiece(arena_i2.gate_scale_max, gate_rows * 2, true),
+              ReadArenaPiece(arena_i4.gate_scale_max, gate_rows * 2, true))
+              << tag;
+          EXPECT_EQ(ReadArenaPiece(arena_i2.up_scale_max, gate_rows * 2, true),
+                    ReadArenaPiece(arena_i4.up_scale_max, gate_rows * 2, true))
+              << tag;
+          EXPECT_EQ(
+              ReadArenaPiece(arena_i2.down_scale_max, down_rows * 2, true),
+              ReadArenaPiece(arena_i4.down_scale_max, down_rows * 2, true))
+              << tag;
+        } else {
+          EXPECT_EQ(arena_i2.weight_bits, 4) << tag;
+          EXPECT_EQ(arena_i2.centered, 0) << tag;
+          EXPECT_EQ(ArenaPiecesChecksum(arena_i2, dev_i2, e.experts,
+                                        e.model_dim, e.hidden_dim),
+                    ArenaPiecesChecksum(arena_i4, dev_i4, e.experts,
+                                        e.model_dim, e.hidden_dim))
+              << tag;
+        }
 
         std::unique_ptr<nvinfer1::IPluginV3> p_i2(CreateMoePlugin(
             e.experts, e.top_k, e.model_dim, e.hidden_dim, e.gate, src_i2));
@@ -1314,6 +1467,469 @@ TEST(MoeExtPluginTest, SerializationInvariantsAndCreatorRoundTrip) {
                               e.gate, bad, /*routed=*/true, /*norm_eps=*/1e-6f),
               nullptr);
   }
+}
+
+TEST(MoeExtPluginTest, NativeInt2ArenaBytes) {
+  SetMoeArenaLoadingEnabled(true);
+  EnsureMoePluginRegistered();
+  ScopedEnv env_place("LITERT_NVIDIA_MOE_PLACEMENT", "device");
+  ScopedEnv env_native("LITERT_NVIDIA_MOE_NATIVE_INT2", "1");
+
+  const SyntheticExperts e =
+      MakeExperts(881, /*per_row_scales=*/false, /*model_dim=*/128,
+                  /*hidden_dim=*/256);
+  const std::string path =
+      ::testing::TempDir() + "/moe_ext_native_bytes_i2.bin";
+  const MoeExpertSource src =
+      WriteExpertFile(path, e.gate_w2, e.up_w2, e.down_w2, e.gate_s, e.up_s,
+                      e.down_s, kMoeWeightsCenteredInt2);
+
+  size_t dev_before = 0;
+  size_t host_before = 0;
+  MoeArenaBytes(&dev_before, &host_before);
+
+  LiteRtNvidiaMoeArena arena{};
+  bool on_device = false;
+  ASSERT_TRUE(LoadMoeArena(src, e.experts, e.model_dim, e.hidden_dim, &arena,
+                           &on_device));
+  ASSERT_TRUE(on_device);
+  EXPECT_EQ(arena.weight_bits, 2);
+  EXPECT_EQ(arena.centered, 1);
+
+  size_t dev_after = 0;
+  size_t host_after = 0;
+  MoeArenaBytes(&dev_after, &host_after);
+
+  constexpr size_t kAlign = 256;
+  const auto round_up = [](size_t n) {
+    return (n + kAlign - 1) / kAlign * kAlign;
+  };
+  const auto expected_total = [&](bool native_int2) {
+    size_t total = 0;
+    for (int p = 0; p < 3; ++p) {
+      total = round_up(total);
+      total += static_cast<size_t>(
+          MoeArenaWeightBytes(p, e.experts, e.model_dim, e.hidden_dim,
+                              kMoeWeightsCenteredInt2, native_int2));
+    }
+    const size_t gate_rows = static_cast<size_t>(e.hidden_dim) * e.experts;
+    const size_t down_rows = static_cast<size_t>(e.model_dim) * e.experts;
+    for (int p = 3; p < 6; ++p) {
+      const size_t rows = p < 5 ? gate_rows : down_rows;
+      const size_t blocks =
+          static_cast<size_t>(p < 5 ? e.model_dim : e.hidden_dim) / 32;
+      total = round_up(total);
+      total += round_up(rows * blocks) + rows * sizeof(uint16_t);
+    }
+    return round_up(total);
+  };
+
+  EXPECT_EQ(host_after, host_before);
+  EXPECT_EQ(dev_after - dev_before, expected_total(/*native_int2=*/true));
+  EXPECT_LT(dev_after - dev_before, expected_total(/*native_int2=*/false));
+}
+
+TEST(MoeExtPluginTest, NativeInt2SwitchOff) {
+  SetMoeArenaLoadingEnabled(true);
+  EnsureMoePluginRegistered();
+  ScopedEnv env_place("LITERT_NVIDIA_MOE_PLACEMENT", "device");
+
+  const SyntheticExperts e =
+      MakeExperts(882, /*per_row_scales=*/false, /*model_dim=*/64,
+                  /*hidden_dim=*/128);
+  const std::string path_native =
+      ::testing::TempDir() + "/moe_ext_switch_native_i2.bin";
+  const std::string path_wide =
+      ::testing::TempDir() + "/moe_ext_switch_wide_i2.bin";
+  MoeExpertSource src_native =
+      WriteExpertFile(path_native, e.gate_w2, e.up_w2, e.down_w2, e.gate_s,
+                      e.up_s, e.down_s, kMoeWeightsCenteredInt2);
+  MoeExpertSource src_wide =
+      WriteExpertFile(path_wide, e.gate_w2, e.up_w2, e.down_w2, e.gate_s,
+                      e.up_s, e.down_s, kMoeWeightsCenteredInt2);
+  src_native.hidden_rot_d = 32;
+  src_native.hidden_rot_q1 = 1;
+  src_wide.hidden_rot_d = 32;
+  src_wide.hidden_rot_q1 = 1;
+
+  LiteRtNvidiaMoeArena arena_native{};
+  bool dev_native = false;
+  {
+    ScopedEnv env_on("LITERT_NVIDIA_MOE_NATIVE_INT2", "1");
+    ASSERT_TRUE(LoadMoeArena(src_native, e.experts, e.model_dim, e.hidden_dim,
+                             &arena_native, &dev_native));
+  }
+  ASSERT_TRUE(dev_native);
+  EXPECT_EQ(arena_native.weight_bits, 2);
+  EXPECT_EQ(arena_native.centered, 1);
+
+  LiteRtNvidiaMoeArena arena_wide{};
+  bool dev_wide = false;
+  {
+    ScopedEnv env_off("LITERT_NVIDIA_MOE_NATIVE_INT2", "0");
+    ASSERT_TRUE(LoadMoeArena(src_wide, e.experts, e.model_dim, e.hidden_dim,
+                             &arena_wide, &dev_wide));
+  }
+  ASSERT_TRUE(dev_wide);
+  EXPECT_EQ(arena_wide.weight_bits, 4);
+  EXPECT_EQ(arena_wide.centered, 0);
+
+  std::unique_ptr<nvinfer1::IPluginV3> p_native(CreateMoePlugin(
+      e.experts, e.top_k, e.model_dim, e.hidden_dim, e.gate, src_native,
+      /*routed=*/false, /*norm_eps=*/-1.0f, /*router_multiplier=*/1.0f,
+      /*block=*/false, /*dense_gate=*/0, /*residual_multiplier=*/1.0f,
+      /*slot_rows=*/false, /*logits_routed=*/true));
+  std::unique_ptr<nvinfer1::IPluginV3> p_wide(CreateMoePlugin(
+      e.experts, e.top_k, e.model_dim, e.hidden_dim, e.gate, src_wide,
+      /*routed=*/false, /*norm_eps=*/-1.0f, /*router_multiplier=*/1.0f,
+      /*block=*/false, /*dense_gate=*/0, /*residual_multiplier=*/1.0f,
+      /*slot_rows=*/false, /*logits_routed=*/true));
+  ASSERT_NE(p_native, nullptr);
+  ASSERT_NE(p_wide, nullptr);
+
+  const std::vector<float> pes = {1.0f, 0.85f, 1.15f, 0.65f};
+  const std::vector<float> q2 = MakeOrthogonal(32, 81);
+  const std::vector<float> q1 = MakeOrthogonal(4, 82);
+  for (int32_t rows : {1, 3, 128}) {
+    std::mt19937 rng(900 + rows);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    std::vector<uint16_t> x_bf16(static_cast<size_t>(rows) * e.model_dim);
+    for (uint16_t& v : x_bf16) v = ref::FloatToBf16Bits(dist(rng));
+    std::vector<uint16_t> logits_bf16(static_cast<size_t>(rows) * e.experts);
+    for (uint16_t& v : logits_bf16) v = ref::FloatToBf16Bits(3.0f * dist(rng));
+
+    const std::vector<uint16_t> out_native =
+        RunLogitsPlugin(p_native.get(), rows, e.model_dim, e.experts,
+                        e.hidden_dim, x_bf16, logits_bf16, pes, 32, &q2, &q1);
+    const std::vector<uint16_t> out_wide =
+        RunLogitsPlugin(p_wide.get(), rows, e.model_dim, e.experts,
+                        e.hidden_dim, x_bf16, logits_bf16, pes, 32, &q2, &q1);
+    EXPECT_EQ(out_native, out_wide) << "rows=" << rows;
+  }
+}
+
+TEST(MoeExtPluginTest, Int2NonMultipleOf64DimLoadsWidened) {
+  SetMoeArenaLoadingEnabled(true);
+  EnsureMoePluginRegistered();
+  ScopedEnv env_place("LITERT_NVIDIA_MOE_PLACEMENT", "device");
+  ScopedEnv env_native("LITERT_NVIDIA_MOE_NATIVE_INT2", "1");
+
+  const std::pair<int32_t, int32_t> shapes[] = {{96, 64}, {64, 96}};
+  for (const auto& [model_dim, hidden_dim] : shapes) {
+    const SyntheticExperts e = MakeExperts(
+        883 + model_dim, /*per_row_scales=*/false, model_dim, hidden_dim);
+    const std::vector<uint8_t> gate_w4 =
+        ref::ReencodeInt2ToInt4(e.gate_w2.data(), e.gate_w2.size(), true);
+    const std::vector<uint8_t> up_w4 =
+        ref::ReencodeInt2ToInt4(e.up_w2.data(), e.up_w2.size(), true);
+    const std::vector<uint8_t> down_w4 =
+        ref::ReencodeInt2ToInt4(e.down_w2.data(), e.down_w2.size(), true);
+    std::vector<float> gate_s4 = e.gate_s;
+    std::vector<float> up_s4 = e.up_s;
+    std::vector<float> down_s4 = e.down_s;
+    MoeHalveScales(gate_s4.data(), gate_s4.size());
+    MoeHalveScales(up_s4.data(), up_s4.size());
+    MoeHalveScales(down_s4.data(), down_s4.size());
+
+    const std::string tag =
+        std::to_string(model_dim) + "x" + std::to_string(hidden_dim);
+    const MoeExpertSource src_i2 = WriteExpertFile(
+        ::testing::TempDir() + "/moe_ext_mod32_i2_" + tag + ".bin", e.gate_w2,
+        e.up_w2, e.down_w2, e.gate_s, e.up_s, e.down_s,
+        kMoeWeightsCenteredInt2);
+    const MoeExpertSource src_i4 = WriteExpertFile(
+        ::testing::TempDir() + "/moe_ext_mod32_i4_" + tag + ".bin", gate_w4,
+        up_w4, down_w4, gate_s4, up_s4, down_s4, kMoeWeightsInt4);
+
+    LiteRtNvidiaMoeArena arena_i2{};
+    bool dev_i2 = false;
+    ASSERT_TRUE(LoadMoeArena(src_i2, e.experts, e.model_dim, e.hidden_dim,
+                             &arena_i2, &dev_i2))
+        << tag;
+    ASSERT_TRUE(dev_i2) << tag;
+    EXPECT_EQ(arena_i2.weight_bits, 4) << tag;
+    EXPECT_EQ(arena_i2.centered, 0) << tag;
+
+    std::unique_ptr<nvinfer1::IPluginV3> p_i2(CreateMoePlugin(
+        e.experts, e.top_k, e.model_dim, e.hidden_dim, e.gate, src_i2));
+    std::unique_ptr<nvinfer1::IPluginV3> p_i4(CreateMoePlugin(
+        e.experts, e.top_k, e.model_dim, e.hidden_dim, e.gate, src_i4));
+    ASSERT_NE(p_i2, nullptr) << tag;
+    ASSERT_NE(p_i4, nullptr) << tag;
+
+    const std::vector<float> pes = {1.0f, 0.75f, 1.25f, 0.5f};
+    for (int32_t rows : {1, 4}) {
+      std::mt19937 rng(950 + rows + model_dim);
+      std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+      std::vector<uint16_t> x_bf16(static_cast<size_t>(rows) * e.model_dim);
+      for (uint16_t& v : x_bf16) v = ref::FloatToBf16Bits(dist(rng));
+      std::vector<int32_t> top_idx(static_cast<size_t>(rows) * e.top_k);
+      std::vector<float> top_w(static_cast<size_t>(rows) * e.top_k);
+      for (int32_t r = 0; r < rows; ++r) {
+        top_idx[r * e.top_k + 0] = r % e.experts;
+        top_idx[r * e.top_k + 1] = (r + 1) % e.experts;
+        top_w[r * e.top_k + 0] = 0.6f;
+        top_w[r * e.top_k + 1] = 0.4f;
+      }
+      const std::vector<uint16_t> out_i2 =
+          RunPlainPlugin(p_i2.get(), rows, e.model_dim, e.top_k, e.experts,
+                         e.hidden_dim, x_bf16, top_w, top_idx, pes);
+      const std::vector<uint16_t> out_i4 =
+          RunPlainPlugin(p_i4.get(), rows, e.model_dim, e.top_k, e.experts,
+                         e.hidden_dim, x_bf16, top_w, top_idx, pes);
+      EXPECT_EQ(out_i2, out_i4) << tag << " rows=" << rows;
+    }
+  }
+}
+
+TEST(MoeExtPluginTest, Fp32RouterLogitsSerializationAndExecution) {
+  SetMoeArenaLoadingEnabled(true);
+  EnsureMoePluginRegistered();
+
+  const SyntheticExperts e =
+      MakeExperts(885, /*per_row_scales=*/false, /*model_dim=*/64,
+                  /*hidden_dim=*/128);
+  const std::string path = ::testing::TempDir() + "/moe_ext_fp32_logits.bin";
+  MoeExpertSource src =
+      WriteExpertFile(path, e.gate_w2, e.up_w2, e.down_w2, e.gate_s, e.up_s,
+                      e.down_s, kMoeWeightsCenteredInt2);
+  src.hidden_rot_d = 32;
+  src.hidden_rot_q1 = 1;
+
+  // logits_fp32 without logits_routed must be rejected.
+  EXPECT_EQ(CreateMoePlugin(e.experts, e.top_k, e.model_dim, e.hidden_dim,
+                            e.gate, src, /*routed=*/false, /*norm_eps=*/-1.0f,
+                            /*router_multiplier=*/1.0f, /*block=*/false,
+                            /*dense_gate=*/0, /*residual_multiplier=*/1.0f,
+                            /*slot_rows=*/false, /*logits_routed=*/false,
+                            /*logits_offset=*/0, /*logits_renormalize=*/true,
+                            /*select_bf16_prob=*/false, /*logits_fp32=*/true),
+            nullptr);
+
+  std::unique_ptr<nvinfer1::IPluginV3> p_bf16(CreateMoePlugin(
+      e.experts, e.top_k, e.model_dim, e.hidden_dim, e.gate, src,
+      /*routed=*/false, /*norm_eps=*/-1.0f, /*router_multiplier=*/1.0f,
+      /*block=*/false, /*dense_gate=*/0, /*residual_multiplier=*/1.0f,
+      /*slot_rows=*/false, /*logits_routed=*/true, /*logits_offset=*/0,
+      /*logits_renormalize=*/true, /*select_bf16_prob=*/true,
+      /*logits_fp32=*/false));
+  std::unique_ptr<nvinfer1::IPluginV3> p_fp32(CreateMoePlugin(
+      e.experts, e.top_k, e.model_dim, e.hidden_dim, e.gate, src,
+      /*routed=*/false, /*norm_eps=*/-1.0f, /*router_multiplier=*/1.0f,
+      /*block=*/false, /*dense_gate=*/0, /*residual_multiplier=*/1.0f,
+      /*slot_rows=*/false, /*logits_routed=*/true, /*logits_offset=*/0,
+      /*logits_renormalize=*/true, /*select_bf16_prob=*/true,
+      /*logits_fp32=*/true));
+  std::unique_ptr<nvinfer1::IPluginV3> p_plain(CreateMoePlugin(
+      e.experts, e.top_k, e.model_dim, e.hidden_dim, e.gate, src));
+  ASSERT_NE(p_bf16, nullptr);
+  ASSERT_NE(p_fp32, nullptr);
+  ASSERT_NE(p_plain, nullptr);
+
+  auto fields_of = [](nvinfer1::IPluginV3* p) {
+    return static_cast<nvinfer1::IPluginV3OneRuntime*>(
+               p->getCapabilityInterface(
+                   nvinfer1::PluginCapabilityType::kRUNTIME))
+        ->getFieldsToSerialize();
+  };
+  // BF16 omits logits_fp32 (27 fields); FP32 writes it (28 fields) and
+  // round-trips cleanly through the creator.
+  EXPECT_EQ(fields_of(p_bf16.get())->nbFields, 27);
+  const auto* fc_fp32 = fields_of(p_fp32.get());
+  ASSERT_EQ(fc_fp32->nbFields, 28);
+  auto* creator = static_cast<nvinfer1::IPluginCreatorV3One*>(
+      getPluginRegistry()->getCreator("LiteRtNvidiaMoe", "1", ""));
+  ASSERT_NE(creator, nullptr);
+  std::unique_ptr<nvinfer1::IPluginV3> restored(
+      creator->createPlugin("moe", fc_fp32, nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_NE(restored, nullptr);
+  EXPECT_EQ(fields_of(restored.get())->nbFields, 28);
+
+  // Format check: input 1 accepts kFLOAT and rejects kBF16.
+  auto* build = static_cast<nvinfer1::IPluginV3OneBuild*>(
+      restored->getCapabilityInterface(nvinfer1::PluginCapabilityType::kBUILD));
+  nvinfer1::DynamicPluginTensorDesc io[6]{};
+  for (auto& d : io) d.desc.format = nvinfer1::TensorFormat::kLINEAR;
+  io[0].desc.type = nvinfer1::DataType::kBF16;
+  io[1].desc.type = nvinfer1::DataType::kFLOAT;
+  io[2].desc.type = nvinfer1::DataType::kFLOAT;
+  io[3].desc.type = nvinfer1::DataType::kFLOAT;
+  io[4].desc.type = nvinfer1::DataType::kFLOAT;
+  io[5].desc.type = nvinfer1::DataType::kBF16;
+  EXPECT_TRUE(build->supportsFormatCombination(1, io, 5, 1));
+  io[1].desc.type = nvinfer1::DataType::kBF16;
+  EXPECT_FALSE(build->supportsFormatCombination(1, io, 5, 1));
+
+  const std::vector<float> pes = {1.0f, 0.85f, 1.15f, 0.65f};
+  const std::vector<float> q2 = MakeOrthogonal(32, 85);
+  const std::vector<float> q1 = MakeOrthogonal(4, 86);
+  // Exact-BF16 FP32 logits match BF16 plugin bit-for-bit across decode/verify/
+  // prefill.
+  for (int32_t rows : {1, 4, 128}) {
+    std::mt19937 rng(980 + rows);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    std::vector<uint16_t> x_bf16(static_cast<size_t>(rows) * e.model_dim);
+    for (uint16_t& v : x_bf16) v = ref::FloatToBf16Bits(dist(rng));
+    std::vector<uint16_t> logits_bf16(static_cast<size_t>(rows) * e.experts);
+    std::vector<float> logits_fp32(logits_bf16.size());
+    for (size_t i = 0; i < logits_bf16.size(); ++i) {
+      logits_bf16[i] = ref::FloatToBf16Bits(3.0f * dist(rng));
+      logits_fp32[i] = ref::Bf16BitsToFloat(logits_bf16[i]);
+    }
+    const std::vector<uint16_t> out_bf16 =
+        RunLogitsPlugin(p_bf16.get(), rows, e.model_dim, e.experts,
+                        e.hidden_dim, x_bf16, logits_bf16, pes, 32, &q2, &q1);
+    const std::vector<uint16_t> out_fp32 = RunLogitsFp32Plugin(
+        restored.get(), rows, e.model_dim, e.experts, e.hidden_dim, x_bf16,
+        logits_fp32, pes, 32, &q2, &q1);
+    EXPECT_EQ(out_fp32, out_bf16) << "rows=" << rows;
+  }
+
+  // Sub-BF16 FP32 logits route according to FP32 precision, not BF16 ties.
+  {
+    const std::vector<uint16_t> x_bf16(e.model_dim,
+                                       ref::FloatToBf16Bits(0.35f));
+    const std::vector<float> fp32_logits = {16.00f, 16.01f, 16.05f, 16.03f};
+    std::vector<uint16_t> bf16_logits(e.experts);
+    for (int i = 0; i < e.experts; ++i) {
+      bf16_logits[i] = ref::FloatToBf16Bits(fp32_logits[i]);
+    }
+    std::vector<int32_t> ref_idx;
+    std::vector<float> ref_w;
+    ref::RouteFromLogits(fp32_logits, /*rows=*/1, e.experts, e.top_k,
+                         /*renormalize=*/true, /*select_bf16_prob=*/true,
+                         ref_idx, ref_w);
+    const std::vector<uint16_t> out_fp32 = RunLogitsFp32Plugin(
+        restored.get(), /*rows=*/1, e.model_dim, e.experts, e.hidden_dim,
+        x_bf16, fp32_logits, pes, 32, &q2, &q1);
+    const std::vector<uint16_t> out_bf16 =
+        RunLogitsPlugin(p_bf16.get(), /*rows=*/1, e.model_dim, e.experts,
+                        e.hidden_dim, x_bf16, bf16_logits, pes, 32, &q2, &q1);
+    const std::vector<uint16_t> out_plain = RunPlainPlugin(
+        p_plain.get(), /*rows=*/1, e.model_dim, e.top_k, e.experts,
+        e.hidden_dim, x_bf16, ref_w, ref_idx, pes, 32, &q2, &q1);
+    EXPECT_NE(out_fp32, out_bf16);
+    EXPECT_EQ(out_fp32, out_plain);
+  }
+}
+
+TEST(MoeExtPluginTest, Int2AutomaticReserveAndAllocFallbackReencodeToHost) {
+  SetMoeArenaLoadingEnabled(true);
+  EnsureMoePluginRegistered();
+  ScopedEnv env_native("LITERT_NVIDIA_MOE_NATIVE_INT2", "1");
+
+  const SyntheticExperts e =
+      MakeExperts(889, /*per_row_scales=*/false, /*model_dim=*/64,
+                  /*hidden_dim=*/128);
+  const MoeExpertSource src_dev = WriteExpertFile(
+      ::testing::TempDir() + "/moe_ext_int2_auto_dev.bin", e.gate_w2, e.up_w2,
+      e.down_w2, e.gate_s, e.up_s, e.down_s, kMoeWeightsCenteredInt2);
+  const MoeExpertSource src_host = WriteExpertFile(
+      ::testing::TempDir() + "/moe_ext_int2_auto_host_ref.bin", e.gate_w2,
+      e.up_w2, e.down_w2, e.gate_s, e.up_s, e.down_s, kMoeWeightsCenteredInt2);
+  const MoeExpertSource src_reserve = WriteExpertFile(
+      ::testing::TempDir() + "/moe_ext_int2_auto_reserve.bin", e.gate_w2,
+      e.up_w2, e.down_w2, e.gate_s, e.up_s, e.down_s, kMoeWeightsCenteredInt2);
+  const MoeExpertSource src_fallback = WriteExpertFile(
+      ::testing::TempDir() + "/moe_ext_int2_alloc_fallback.bin", e.gate_w2,
+      e.up_w2, e.down_w2, e.gate_s, e.up_s, e.down_s, kMoeWeightsCenteredInt2);
+
+  LiteRtNvidiaMoeArena arena_dev{};
+  bool on_device = false;
+  {
+    ScopedEnv env_place("LITERT_NVIDIA_MOE_PLACEMENT", "device");
+    ASSERT_TRUE(LoadMoeArena(src_dev, e.experts, e.model_dim, e.hidden_dim,
+                             &arena_dev, &on_device));
+  }
+  ASSERT_TRUE(on_device);
+  EXPECT_EQ(arena_dev.weight_bits, 2);
+  EXPECT_EQ(arena_dev.centered, 1);
+
+  LiteRtNvidiaMoeArena arena_host{};
+  {
+    ScopedEnv env_place("LITERT_NVIDIA_MOE_PLACEMENT", "host");
+    ASSERT_TRUE(LoadMoeArena(src_host, e.experts, e.model_dim, e.hidden_dim,
+                             &arena_host, &on_device));
+  }
+  ASSERT_FALSE(on_device);
+  const uint64_t host_checksum = ArenaPiecesChecksum(
+      arena_host, /*on_device=*/false, e.experts, e.model_dim, e.hidden_dim);
+
+  // Automatic placement with a 1 TiB reserve re-lays out a native-eligible
+  // INT2 arena as widened INT4 in pinned host memory.
+  LiteRtNvidiaMoeArena arena_reserve{};
+  {
+    ScopedEnv env_place("LITERT_NVIDIA_MOE_PLACEMENT", "");
+    ScopedEnv env_reserve("LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB", "1048576");
+    ASSERT_TRUE(LoadMoeArena(src_reserve, e.experts, e.model_dim, e.hidden_dim,
+                             &arena_reserve, &on_device));
+  }
+  EXPECT_FALSE(on_device);
+  EXPECT_EQ(arena_reserve.host_memory, 1);
+  EXPECT_EQ(arena_reserve.weight_bits, 4);
+  EXPECT_EQ(arena_reserve.centered, 0);
+  EXPECT_EQ(ArenaPiecesChecksum(arena_reserve, /*on_device=*/false, e.experts,
+                                e.model_dim, e.hidden_dim),
+            host_checksum);
+
+  // A failed device cudaMalloc falls back to host memory and widens INT2->INT4.
+  LiteRtNvidiaMoeArena arena_fallback{};
+  {
+    ScopedEnv env_place("LITERT_NVIDIA_MOE_PLACEMENT", "");
+    ScopedEnv env_reserve("LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB", "0");
+    struct ScopedFailDeviceAlloc {
+      ScopedFailDeviceAlloc() { SetMoeFailDeviceAllocForTest(true); }
+      ~ScopedFailDeviceAlloc() { SetMoeFailDeviceAllocForTest(false); }
+    } fail_alloc;
+    ASSERT_TRUE(LoadMoeArena(src_fallback, e.experts, e.model_dim, e.hidden_dim,
+                             &arena_fallback, &on_device));
+  }
+  EXPECT_FALSE(on_device);
+  EXPECT_EQ(arena_fallback.host_memory, 1);
+  EXPECT_EQ(arena_fallback.weight_bits, 4);
+  EXPECT_EQ(arena_fallback.centered, 0);
+  EXPECT_EQ(ArenaPiecesChecksum(arena_fallback, /*on_device=*/false, e.experts,
+                                e.model_dim, e.hidden_dim),
+            host_checksum);
+
+  std::unique_ptr<nvinfer1::IPluginV3> p_dev(CreateMoePlugin(
+      e.experts, e.top_k, e.model_dim, e.hidden_dim, e.gate, src_dev,
+      /*routed=*/false, /*norm_eps=*/-1.0f, /*router_multiplier=*/1.0f,
+      /*block=*/false, /*dense_gate=*/0, /*residual_multiplier=*/1.0f,
+      /*slot_rows=*/false, /*logits_routed=*/true));
+  std::unique_ptr<nvinfer1::IPluginV3> p_reserve(CreateMoePlugin(
+      e.experts, e.top_k, e.model_dim, e.hidden_dim, e.gate, src_reserve,
+      /*routed=*/false, /*norm_eps=*/-1.0f, /*router_multiplier=*/1.0f,
+      /*block=*/false, /*dense_gate=*/0, /*residual_multiplier=*/1.0f,
+      /*slot_rows=*/false, /*logits_routed=*/true));
+  std::unique_ptr<nvinfer1::IPluginV3> p_fallback(CreateMoePlugin(
+      e.experts, e.top_k, e.model_dim, e.hidden_dim, e.gate, src_fallback,
+      /*routed=*/false, /*norm_eps=*/-1.0f, /*router_multiplier=*/1.0f,
+      /*block=*/false, /*dense_gate=*/0, /*residual_multiplier=*/1.0f,
+      /*slot_rows=*/false, /*logits_routed=*/true));
+  ASSERT_NE(p_dev, nullptr);
+  ASSERT_NE(p_reserve, nullptr);
+  ASSERT_NE(p_fallback, nullptr);
+
+  const std::vector<float> pes = {1.0f, 0.85f, 1.15f, 0.65f};
+  std::mt19937 rng(991);
+  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+  std::vector<uint16_t> x_bf16(e.model_dim);
+  for (uint16_t& v : x_bf16) v = ref::FloatToBf16Bits(dist(rng));
+  std::vector<uint16_t> logits_bf16(e.experts);
+  for (uint16_t& v : logits_bf16) v = ref::FloatToBf16Bits(3.0f * dist(rng));
+
+  const std::vector<uint16_t> out_dev =
+      RunLogitsPlugin(p_dev.get(), /*rows=*/1, e.model_dim, e.experts,
+                      e.hidden_dim, x_bf16, logits_bf16, pes);
+  const std::vector<uint16_t> out_reserve =
+      RunLogitsPlugin(p_reserve.get(), /*rows=*/1, e.model_dim, e.experts,
+                      e.hidden_dim, x_bf16, logits_bf16, pes);
+  const std::vector<uint16_t> out_fallback =
+      RunLogitsPlugin(p_fallback.get(), /*rows=*/1, e.model_dim, e.experts,
+                      e.hidden_dim, x_bf16, logits_bf16, pes);
+  EXPECT_EQ(out_reserve, out_dev);
+  EXPECT_EQ(out_fallback, out_dev);
 }
 
 }  // namespace

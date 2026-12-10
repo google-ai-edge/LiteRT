@@ -408,6 +408,8 @@ void LaunchScaleRows(const void* activation, const int32_t* row_indices,
   const __nv_bfloat16* act_ptr =
       static_cast<const __nv_bfloat16*>(activation);
   __half* out_ptr = static_cast<__half*>(scaled);
+  // Rows wider than 4096 keep the two-pass kernel: caching 16 pairs per thread
+  // measured slower than it (83 to 128 us for [1024, 6144] on an H100).
   if (!GemmScaleRowsFastEnabled() || input_size > 4096) {
     ScaleRowsKernel<<<rows, kThreads, 0, stream>>>(
         act_ptr, row_indices, input_size, norm_scale, norm_eps,
@@ -465,6 +467,10 @@ struct WeightAddressing {
   // Nonzero: skip inactive 16-row groups in Int4GroupedGemmKernel (requires
   // row_source != nullptr).
   int32_t row_gating;
+  // 0 or 4: INT4 nibbles; 2: INT2 crumbs (Int4GroupedGemmKernel, blockwise).
+  int32_t weight_bits;
+  // With weight_bits == 2: 0 = two's-complement q; 1 = centered 2q + 1.
+  int32_t centered;
 };
 
 // The dense GEMM. Its grid is (rows / kBlockRows, column tiles): the blocks
@@ -1035,35 +1041,105 @@ __global__ void __launch_bounds__(kThreads, 1)
 // its products are the same bit for bit, while the rows that many of the
 // GEMM's rows share (a token's row under each of its experts) stay in the L2
 // cache instead of being written and read back once per GEMM row.
-template <int kActiveRgs, typename CopyActivationFn, typename CopyWeightFn,
-          typename ScaleBitsFn, typename ScaleOfFn, typename ConvertFn>
-__device__ __forceinline__ void RunGroupedGemmChunks(
-    int chunks, const unsigned char* activation_lane,
-    const unsigned char* packed_lane, __half2 scales[kWarpColGroups][2],
-    uint32_t next_bits[kWarpColGroups][2],
-    float acc[kWarpRowGroups][kWarpColGroups][4],
-    CopyActivationFn&& copy_activation, CopyWeightFn&& copy_weight,
-    ScaleBitsFn&& scale_bits, ScaleOfFn&& scale_of, ConvertFn&& convert) {
-  struct Operands {
-    uint32_t a[kActiveRgs][4];
-    uint32_t b[kWarpColGroups][2];
-  };
-  uint32_t sums[kActiveRgs][kWarpColGroups][2];
+// Two INT2 crumbs from `word` as an FP16 pair times `scale`, exact to the bits
+// of the widened INT4 nibbles converted by Int4GroupedGemmKernel.
+__device__ __forceinline__ uint32_t ConvertCrumbs(uint32_t word, uint32_t sel,
+                                                  uint32_t mask, uint32_t flip,
+                                                  __half2 bias, __half2 scale) {
+  const uint32_t bits = (__byte_perm(word, 0u, sel) & mask) ^ flip;
+  __half2 value = __hsub2(*reinterpret_cast<const __half2*>(&bits), bias);
+  value = __hmul2(value, scale);
+  return *reinterpret_cast<const uint32_t*>(&value);
+}
+
+// Per-thread constants for ConvertCrumbs from pair index t (0..3) and
+// `centered` (0 or 1).
+struct GroupedInt2Converter {
+  uint32_t sel[2];
+  uint32_t mask;
+  uint32_t flip;
+  __half2 bias;
+
+  __device__ __forceinline__ void Init(int t, int centered) {
+    const int off = 4 * (t & 1);
+    const int p_lo = off == 0 ? 8 : 4;
+    const int p_hi = off + 2;
+    const uint32_t base_lo =
+        static_cast<uint32_t>(25 - p_lo + centered) << 10;
+    const uint32_t base_hi =
+        static_cast<uint32_t>(25 - p_hi + centered) << 10;
+    const uint32_t flip_lo = base_lo | (2u << p_lo);
+    const uint32_t flip_hi = base_hi | (2u << p_hi);
+    const uint32_t bias_lo =
+        centered != 0 ? (base_lo | (3u << (p_lo - 1))) : flip_lo;
+    const uint32_t bias_hi =
+        centered != 0 ? (base_hi | (3u << (p_hi - 1))) : flip_hi;
+    mask = (3u << p_lo) | (3u << (16 + p_hi));
+    flip = flip_lo | (flip_hi << 16);
+    bias = __halves2half2(
+        __ushort_as_half(static_cast<unsigned short>(bias_lo)),
+        __ushort_as_half(static_cast<unsigned short>(bias_hi)));
 #pragma unroll
-  for (int rg = 0; rg < kActiveRgs; ++rg) {
-#pragma unroll
-    for (int cg = 0; cg < kWarpColGroups; ++cg) {
-      sums[rg][cg][0] = sums[rg][cg][1] = 0;
+    for (int h = 0; h < 2; ++h) {
+      const uint32_t byte = static_cast<uint32_t>(2 * h + (t >> 1));
+      sel[h] = off == 0 ? (0x4004u | (byte << 8) | (byte << 4))
+                        : (0x4040u | (byte << 8) | byte);
     }
   }
-  auto load_operands = [&](int stage, int slice, Operands& operands) {
-    const unsigned char* a_slice =
-        activation_lane + stage * kGroupedActivationBytes + slice * 32;
+
+  __device__ __forceinline__ uint32_t Convert(uint32_t word, int h,
+                                              __half2 scale) const {
+    return ConvertCrumbs(word, sel[h], mask, flip, bias, scale);
+  }
+};
+
+template <int kBits>
+__device__ __forceinline__ void CopyGroupedWeight(unsigned char* packed_thread,
+                                                  const uint8_t* weight_row,
+                                                  int chunk, int stage) {
+  if constexpr (kBits == 2) {
+    const uint8_t* source =
+        weight_row + static_cast<size_t>(chunk) * (kChunk / 4);
+    CopyAsync16Ahead(packed_thread + stage * kGroupedPackedBytes, source);
+  } else {
+    const uint8_t* source =
+        weight_row + static_cast<size_t>(chunk) * (kChunk / 2);
+    CopyAsync16Ahead(packed_thread + stage * kGroupedPackedBytes, source);
+    CopyAsync16Ahead(packed_thread + stage * kGroupedPackedBytes + 16,
+                     source + 16);
+  }
+}
+
+template <int kActiveRgs>
+struct GroupedOperands {
+  uint32_t a[kActiveRgs][4];
+  uint32_t b[kWarpColGroups][2];
+};
+
+template <int kActiveRgs, int kBits, typename ConvertFn>
+__device__ __forceinline__ void LoadGroupedOperands(
+    const unsigned char* activation_lane, const unsigned char* packed_lane,
+    const __half2 scales[kWarpColGroups][2], int stage, int slice,
+    ConvertFn&& convert, const GroupedInt2Converter& int2_conv,
+    GroupedOperands<kActiveRgs>& operands) {
+  const unsigned char* a_slice =
+      activation_lane + stage * kGroupedActivationBytes + slice * 32;
 #pragma unroll
-    for (int rg = 0; rg < kActiveRgs; ++rg) {
-      LoadMatrixX4(operands.a[rg][0], operands.a[rg][1], operands.a[rg][2],
-                   operands.a[rg][3], a_slice + rg * 16 * kRowBytes);
+  for (int rg = 0; rg < kActiveRgs; ++rg) {
+    LoadMatrixX4(operands.a[rg][0], operands.a[rg][1], operands.a[rg][2],
+                 operands.a[rg][3], a_slice + rg * 16 * kRowBytes);
+  }
+  if constexpr (kBits == 2) {
+    const unsigned char* b_slice =
+        packed_lane + stage * kGroupedPackedBytes + slice * 4;
+#pragma unroll
+    for (int cg = 0; cg < kWarpColGroups; ++cg) {
+      const uint32_t word = *reinterpret_cast<const uint32_t*>(
+          b_slice + cg * 8 * kPackedRowBytes);
+      operands.b[cg][0] = int2_conv.Convert(word, 0, scales[cg][slice / 2]);
+      operands.b[cg][1] = int2_conv.Convert(word, 1, scales[cg][slice / 2]);
     }
+  } else {
     const unsigned char* b_slice =
         packed_lane + stage * kGroupedPackedBytes + slice * 8;
 #pragma unroll
@@ -1073,7 +1149,28 @@ __device__ __forceinline__ void RunGroupedGemmChunks(
       operands.b[cg][0] = convert(words.x, scales[cg][slice / 2]);
       operands.b[cg][1] = convert(words.y, scales[cg][slice / 2]);
     }
-  };
+  }
+}
+
+template <int kActiveRgs, int kBits, typename CopyActivationFn,
+          typename ScaleBitsFn, typename ScaleOfFn, typename ConvertFn>
+__device__ __forceinline__ void RunGroupedGemmChunks(
+    int chunks, const unsigned char* activation_lane,
+    const unsigned char* packed_lane, unsigned char* packed_thread,
+    const uint8_t* weight_row, __half2 scales[kWarpColGroups][2],
+    uint32_t next_bits[kWarpColGroups][2],
+    float acc[kWarpRowGroups][kWarpColGroups][4],
+    CopyActivationFn&& copy_activation, ScaleBitsFn&& scale_bits,
+    ScaleOfFn&& scale_of, ConvertFn&& convert,
+    const GroupedInt2Converter& int2_conv) {
+  uint32_t sums[kActiveRgs][kWarpColGroups][2];
+#pragma unroll
+  for (int rg = 0; rg < kActiveRgs; ++rg) {
+#pragma unroll
+    for (int cg = 0; cg < kWarpColGroups; ++cg) {
+      sums[rg][cg][0] = sums[rg][cg][1] = 0;
+    }
+  }
   int stage = 0;
   for (int chunk = 0; chunk < chunks; ++chunk) {
     // Chunk + 2 goes where chunk - 1 was, which every warp has finished
@@ -1084,16 +1181,21 @@ __device__ __forceinline__ void RunGroupedGemmChunks(
       for (int j = 0; j < kActiveRgs; ++j) {
         copy_activation(chunk + 2, next_stage, j);
       }
-      copy_weight(chunk + 2, next_stage);
+      CopyGroupedWeight<kBits>(packed_thread, weight_row, chunk + 2,
+                               next_stage);
     }
     CommitAsync();
-    Operands operands;
-    load_operands(stage, 0, operands);
+    GroupedOperands<kActiveRgs> operands;
+    LoadGroupedOperands<kActiveRgs, kBits>(activation_lane, packed_lane, scales,
+                                           stage, 0, convert, int2_conv,
+                                           operands);
 #pragma unroll
     for (int slice = 0; slice < kSlices; ++slice) {
-      Operands next;
+      GroupedOperands<kActiveRgs> next;
       if (slice + 1 < kSlices) {
-        load_operands(stage, slice + 1, next);
+        LoadGroupedOperands<kActiveRgs, kBits>(activation_lane, packed_lane,
+                                               scales, stage, slice + 1,
+                                               convert, int2_conv, next);
       }
 #pragma unroll
       for (int cg = 0; cg < kWarpColGroups; ++cg) {
@@ -1139,7 +1241,7 @@ __device__ __forceinline__ void RunGroupedGemmChunks(
   WaitAsync();
 }
 
-template <bool kBlockwise, bool kGather>
+template <bool kBlockwise, bool kGather, int kBits = 4>
 __global__ void __launch_bounds__(kGroupedThreads, 2)
     Int4GroupedGemmKernel(const __half* __restrict__ activation,
                    const WeightAddressing addressing,
@@ -1148,6 +1250,8 @@ __global__ void __launch_bounds__(kGroupedThreads, 2)
                    __nv_bfloat16* __restrict__ output) {
   static_assert(kGroupedRows == 64 && kGroupedThreads == 128 &&
                 kWarpRowGroups == 4);
+  static_assert(kBits == 4 || (kBits == 2 && kBlockwise),
+                "INT2 grouped GEMM requires blockwise scales");
   extern __shared__ __align__(16) unsigned char smem[];
   __shared__ uint32_t active_mask_s[2];
   unsigned char* activation_s = smem;
@@ -1238,20 +1342,6 @@ __global__ void __launch_bounds__(kGroupedThreads, 2)
                       j * kGroupedThreads * 8);
     }
   };
-  auto copy_weight = [&](int chunk, int stage) {
-    const uint8_t* source =
-        weight_row + static_cast<size_t>(chunk) * (kChunk / 2);
-    CopyAsync16Ahead(packed_thread + stage * kGroupedPackedBytes, source);
-    CopyAsync16Ahead(packed_thread + stage * kGroupedPackedBytes + 16,
-                     source + 16);
-  };
-  auto copy_all_chunk = [&](int chunk, int stage) {
-#pragma unroll
-    for (int j = 0; j < kThreadVectors; ++j) {
-      copy_activation(chunk, stage, j);
-    }
-    copy_weight(chunk, stage);
-  };
 
   // The lane's weight rows are 32 warp + 8 cg + g. A "B" operand of
   // m16n8k16 holds, for weight row g of an 8-row group, the dims {2t, 2t + 1}
@@ -1321,6 +1411,10 @@ __global__ void __launch_bounds__(kGroupedThreads, 2)
     }
     return *reinterpret_cast<const uint32_t*>(&value);
   };
+  GroupedInt2Converter int2_conv;
+  if constexpr (kBits == 2) {
+    int2_conv.Init(t, addressing.centered);
+  }
 
   float acc[kWarpRowGroups][kWarpColGroups][4];
 #pragma unroll
@@ -1340,10 +1434,18 @@ __global__ void __launch_bounds__(kGroupedThreads, 2)
 
   // Chunks 0 and 1 in flight; the scales of chunk 0 now, of chunk 1 a chunk
   // ahead.
-  copy_all_chunk(0, 0);
+#pragma unroll
+  for (int j = 0; j < kThreadVectors; ++j) {
+    copy_activation(0, 0, j);
+  }
+  CopyGroupedWeight<kBits>(packed_thread, weight_row, 0, 0);
   CommitAsync();
   if (chunks > 1) {
-    copy_all_chunk(1, 1);
+#pragma unroll
+    for (int j = 0; j < kThreadVectors; ++j) {
+      copy_activation(1, 1, j);
+    }
+    CopyGroupedWeight<kBits>(packed_thread, weight_row, 1, 1);
   }
   CommitAsync();
   uint32_t next_bits[kWarpColGroups][2];
@@ -1377,24 +1479,28 @@ __global__ void __launch_bounds__(kGroupedThreads, 2)
   }
   switch (valid_groups) {
     case 1:
-      RunGroupedGemmChunks<1>(chunks, activation_lane, packed_lane, scales,
-                              next_bits, acc, copy_activation, copy_weight,
-                              scale_bits, scale_of, convert);
+      RunGroupedGemmChunks<1, kBits>(chunks, activation_lane, packed_lane,
+                                     packed_thread, weight_row, scales,
+                                     next_bits, acc, copy_activation,
+                                     scale_bits, scale_of, convert, int2_conv);
       break;
     case 2:
-      RunGroupedGemmChunks<2>(chunks, activation_lane, packed_lane, scales,
-                              next_bits, acc, copy_activation, copy_weight,
-                              scale_bits, scale_of, convert);
+      RunGroupedGemmChunks<2, kBits>(chunks, activation_lane, packed_lane,
+                                     packed_thread, weight_row, scales,
+                                     next_bits, acc, copy_activation,
+                                     scale_bits, scale_of, convert, int2_conv);
       break;
     case 3:
-      RunGroupedGemmChunks<3>(chunks, activation_lane, packed_lane, scales,
-                              next_bits, acc, copy_activation, copy_weight,
-                              scale_bits, scale_of, convert);
+      RunGroupedGemmChunks<3, kBits>(chunks, activation_lane, packed_lane,
+                                     packed_thread, weight_row, scales,
+                                     next_bits, acc, copy_activation,
+                                     scale_bits, scale_of, convert, int2_conv);
       break;
     default:
-      RunGroupedGemmChunks<4>(chunks, activation_lane, packed_lane, scales,
-                              next_bits, acc, copy_activation, copy_weight,
-                              scale_bits, scale_of, convert);
+      RunGroupedGemmChunks<4, kBits>(chunks, activation_lane, packed_lane,
+                                     packed_thread, weight_row, scales,
+                                     next_bits, acc, copy_activation,
+                                     scale_bits, scale_of, convert, int2_conv);
       break;
   }
 
@@ -1781,10 +1887,10 @@ extern "C" cudaError_t LiteRtNvidiaLaunchGemmScaleSourceRowsNormed(
       (norm_scale != nullptr && norm_eps < 0.0f)) {
     return cudaErrorInvalidValue;
   }
-  ScaleRowsKernel<<<rows, kThreads, 0, stream>>>(
-      static_cast<const __nv_bfloat16*>(activation), nullptr, input_size,
-      norm_scale, norm_eps, norm_multiplier, row_scale,
-      static_cast<__half*>(scaled));
+  // One block per source row, as LiteRtNvidiaLaunchGemmScaleRowsNormed without
+  // row indices: the register-cached kernel where it applies, the same bits.
+  LaunchScaleRows(activation, nullptr, rows, input_size, norm_scale, norm_eps,
+                  norm_multiplier, row_scale, scaled, stream);
   return cudaGetLastError();
 }
 
@@ -1809,19 +1915,33 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GroupedGemm(
       (weights->host_memory != 0 && grouped_tile_rows == kGroupedRows)) {
     return cudaErrorInvalidValue;
   }
+  const int32_t weight_bits =
+      weights->weight_bits == 0 ? 4 : weights->weight_bits;
+  if (weight_bits != 4 && weight_bits != 2) {
+    return cudaErrorInvalidValue;
+  }
+  if (weight_bits == 2) {
+    if (weights->host_memory != 0 || shape->scale_block != 32 ||
+        (weights->centered != 0 && weights->centered != 1)) {
+      return cudaErrorInvalidValue;
+    }
+  } else if (weights->centered != 0) {
+    return cudaErrorInvalidValue;
+  }
   const int32_t row_gating =
       (PrefillRowGatingEnabled() && weights->row_source != nullptr) ? 1 : 0;
   const bool blockwise = shape->scale_block == 32;
   const WeightAddressing addressing = {
-      weights->gate,           weights->up,
-      weights->gate_scales,    weights->up_scales,
-      weights->channel_stride, weights->scale_channel_stride,
-      weights->expert_stride,  weights->expert_scale_stride,
-      weights->tile_experts,   weights->gate_scale_max,
-      weights->up_scale_max,   weights->max_channel_stride,
+      weights->gate,              weights->up,
+      weights->gate_scales,       weights->up_scales,
+      weights->channel_stride,    weights->scale_channel_stride,
+      weights->expert_stride,     weights->expert_scale_stride,
+      weights->tile_experts,      weights->gate_scale_max,
+      weights->up_scale_max,      weights->max_channel_stride,
       weights->max_expert_stride, weights->compact_scales,
-      weights->row_source,     weights->row_target,
-      grouped_tile_rows,       row_gating};
+      weights->row_source,        weights->row_target,
+      grouped_tile_rows,          row_gating,
+      weight_bits,                weights->centered};
   const bool gather = weights->gather_rows != 0;
   if (weights->host_memory != 0) {
     // Whole tiles through the dense GEMM's kernel: the same products in the
@@ -1839,6 +1959,22 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GroupedGemm(
                         static_cast<__nv_bfloat16*>(output), stream);
   }
   const dim3 grid(ColumnTiles(*shape), shape->rows / kGroupedRows);
+  if (weight_bits == 2) {
+    if (gather) {
+      Int4GroupedGemmKernel<true, true, 2>
+          <<<grid, kGroupedThreads, kGroupedSharedBytes, stream>>>(
+              static_cast<const __half*>(scaled), addressing, row_scale,
+              shape->input_size, shape->output_size, shape->gate,
+              static_cast<__nv_bfloat16*>(output));
+    } else {
+      Int4GroupedGemmKernel<true, false, 2>
+          <<<grid, kGroupedThreads, kGroupedSharedBytes, stream>>>(
+              static_cast<const __half*>(scaled), addressing, row_scale,
+              shape->input_size, shape->output_size, shape->gate,
+              static_cast<__nv_bfloat16*>(output));
+    }
+    return cudaGetLastError();
+  }
   if (gather) {
     if (blockwise) {
       Int4GroupedGemmKernel<true, true>

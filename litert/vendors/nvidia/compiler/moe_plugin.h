@@ -100,11 +100,13 @@ struct MoeExpertSource {
 // output. The plugin serializes which, and the workspace it asks for is that
 // way's.
 // `logits_routed` (mutually exclusive with `routed`, `block`, and `slot_rows`):
-// the plugin routes directly from BF16 router logits
-// (LiteRtNvidiaLaunchMoeInt4BlockLogits). Its inputs are then x BF16, logits
-// BF16 [..., stride] (reading columns [logits_offset, logits_offset + experts)
-// per row), and per_expert_scale FP32 [experts]. The logits routing fields are
-// serialized only when `logits_routed` is set.
+// the plugin routes directly from router logits (BF16, or FP32 when
+// `logits_fp32` is true; LiteRtNvidiaLaunchMoeInt4BlockLogits /
+// LiteRtNvidiaLaunchMoeInt4BlockLogitsFp32). Its inputs are then x BF16,
+// logits [..., stride] (reading columns [logits_offset, logits_offset +
+// experts) per row), and per_expert_scale FP32 [experts]. The logits routing
+// fields are serialized only when `logits_routed` is set (`logits_fp32` only
+// when true).
 nvinfer1::IPluginV3* CreateMoePlugin(
     int32_t experts, int32_t top_k, int32_t model_dim, int32_t hidden_dim,
     int32_t gate, const MoeExpertSource& source, bool routed = false,
@@ -112,7 +114,7 @@ nvinfer1::IPluginV3* CreateMoePlugin(
     int32_t dense_gate = 0, float residual_multiplier = 1.0f,
     bool slot_rows = false, bool logits_routed = false,
     int32_t logits_offset = 0, bool logits_renormalize = true,
-    bool select_bf16_prob = false) noexcept;
+    bool select_bf16_prob = false, bool logits_fp32 = false) noexcept;
 
 // The slot-rows form of `plugin`, a layer block of this file, sharing its
 // expert arena; null for any other plugin.
@@ -137,6 +139,10 @@ void MoeArenaBytes(size_t* device_bytes, size_t* host_bytes) noexcept;
 bool LoadMoeArena(const MoeExpertSource& source, int32_t experts,
                   int32_t model_dim, int32_t hidden_dim,
                   LiteRtNvidiaMoeArena* pieces, bool* on_device) noexcept;
+
+// Makes device arena allocations fail so tests can exercise the host-memory
+// fallback without exhausting the GPU. For tests.
+void SetMoeFailDeviceAllocForTest(bool fail) noexcept;
 
 }  // namespace litert::nvidia
 

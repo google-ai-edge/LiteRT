@@ -47,6 +47,40 @@ inline bool IsMoeInt2Encoding(int32_t weight_encoding) {
          weight_encoding == kMoeWeightsCenteredInt2;
 }
 
+// Whether the arena of INT2 experts keeps the model file's bytes instead of
+// widening to INT4: enabled, on the device, INT2 encoding, and both dims
+// multiples of 64 (so native row bytes are multiples of 16 for the transpose
+// and prefill kernels).
+inline bool MoeNativeInt2Arena(int32_t weight_encoding, int32_t model_dim,
+                               int32_t hidden_dim, bool on_device,
+                               bool enabled) {
+  return enabled && on_device && IsMoeInt2Encoding(weight_encoding) &&
+         model_dim > 0 && hidden_dim > 0 && model_dim % 64 == 0 &&
+         hidden_dim % 64 == 0;
+}
+
+// The arena bytes of weight piece `piece` (0 gate, 1 up, 2 down). When
+// `native_int2` is true and `weight_encoding` is INT2, returns the native 2-bit
+// byte count (matching the model file); otherwise INT4 (or INT8 for INT8).
+inline uint64_t MoeArenaWeightBytes(int piece, int32_t experts,
+                                    int32_t model_dim, int32_t hidden_dim,
+                                    int32_t weight_encoding, bool native_int2) {
+  if (piece < 0 || piece > 2 || experts <= 0 || model_dim <= 0 ||
+      hidden_dim <= 0) {
+    return 0;
+  }
+  const uint64_t rows =
+      static_cast<uint64_t>(piece == 2 ? model_dim : hidden_dim) *
+      static_cast<uint64_t>(experts);
+  const uint64_t cols =
+      static_cast<uint64_t>(piece == 2 ? hidden_dim : model_dim);
+  const uint64_t bits =
+      weight_encoding == kMoeWeightsInt8
+          ? 8
+          : (native_int2 && IsMoeInt2Encoding(weight_encoding) ? 2 : 4);
+  return rows * cols * bits / 8;
+}
+
 // Re-encodes one packed INT2 byte (4 signed 2-bit values, LSB-first) into two
 // packed INT4 bytes stored little-endian in a uint16_t (even element in low
 // nibble). When `centered` is true, maps q in {-2,-1,0,1} to 2q + 1 in
