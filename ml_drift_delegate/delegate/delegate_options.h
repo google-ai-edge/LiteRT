@@ -372,6 +372,14 @@ struct MlDriftDelegateOptions {
   // If true, forces host pointer I/O buffer allocation regardless of GPU
   // architecture (used for testing and CI validation on heterogeneous devices).
   bool force_host_ptr_io_buffers = false;
+
+  // WebGPU only.
+  //
+  // If true, the delegate only partitions the graph: the nodes it supports are
+  // replaced with delegate nodes as usual, but no GPU environment, backend or
+  // kernel is created. Use it on a host without a GPU (driver) to tell whether
+  // a model can be fully delegated. The delegated graph can't be invoked.
+  bool partition_only = false;
 };
 
 namespace litert::ml_drift {

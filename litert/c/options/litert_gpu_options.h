@@ -290,6 +290,15 @@ LiteRtStatus LrtSetGpuOptionsDebugFirstDelegateNodeIndex(
 LiteRtStatus LrtSetGpuOptionsDebugLastDelegateNodeIndex(
     LrtGpuOptions* gpu_options, int debug_last_delegate_node_index);
 
+// If true, the accelerator only partitions the graph: the nodes it supports
+// are replaced with delegate nodes as usual, but nothing is initialized on the
+// GPU. Use it on a host without a GPU (driver) to tell whether a model can be
+// fully delegated. The compiled model can't be run.
+//
+// NOTE: Only supported by the WebGPU backend.
+LiteRtStatus LrtSetGpuOptionsPartitionOnly(LrtGpuOptions* gpu_options,
+                                           bool partition_only);
+
 // Declarations below this point are meant to be used by accelerator code.
 
 const char* LrtGetGpuOptionsIdentifier();
@@ -474,6 +483,9 @@ LiteRtStatus LrtGetGpuOptionsDebugFirstDelegateNodeIndex(
 LiteRtStatus LrtGetGpuOptionsDebugLastDelegateNodeIndex(
     int* debug_last_delegate_node_index, const LrtGpuOptions* options);
 
+// Returns kLiteRtStatusErrorNotFound if not set.
+LiteRtStatus LrtGetGpuOptionsPartitionOnly(bool* enabled,
+                                           const LrtGpuOptions* options);
 
 #ifdef __cplusplus
 }  // extern "C"

@@ -36,6 +36,17 @@ run_model --graph=<model_path>
         run_model --graph=model.tflite --accelerator=gpu
         ```
 
+-   **`--gpu_delegation_check_only`** (bool, default: false): Reports whether
+    the model is fully delegated to the GPU instead of running it
+
+    -   With the WebGPU backend the check needs no GPU, so it also works on
+        hosts without one
+    -   Requires `--accelerator=gpu`
+
+        ```bash
+        run_model --graph=model.tflite --accelerator=gpu --gpu_delegation_check_only
+        ```
+
 -   **`--dispatch_library_dir`** (string): Path to dispatch library directory
     (required for NPU)
 

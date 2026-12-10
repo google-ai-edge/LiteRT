@@ -221,6 +221,9 @@ LiteRtStatus CreateDelegate(
         &gpu_delegate_options->debug_last_delegate_node_index,
         gpu_options_payload);
 
+    LrtGetGpuOptionsPartitionOnly(&gpu_delegate_options->partition_only,
+                                  gpu_options_payload);
+
 #ifdef __APPLE__
     LrtGetGpuOptionsUseMetalArgumentBuffers(
         &gpu_delegate_options->use_metal_argument_buffers, gpu_options_payload);

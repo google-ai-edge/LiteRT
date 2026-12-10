@@ -1732,6 +1732,34 @@ objc_library(
 # )
 # copybara:uncomment_end(google-only)
 
+# Has no GPU requirement on purpose: a partition-only delegate needs no GPU.
+cc_test(
+    name = "delegate_partition_only_test",
+    srcs = ["delegate_partition_only_test.cc"],
+    data = [
+        "//litert/test:testdata/simple_add_op.tflite",
+        "//litert/test:testdata/simple_cast_and_add_op.tflite",
+    ],
+    deps = [
+        ":delegate_options",
+        ":delegate_types",
+        ":delegate_webgpu",
+        "//litert/c:litert_common",
+        "//litert/cc:litert_common",
+        "//litert/cc:litert_compiled_model",
+        "//litert/cc:litert_environment",
+        "//litert/cc:litert_options",
+        "//litert/cc/options:litert_gpu_options",
+        "//litert/runtime/accelerators/gpu:ml_drift_webgpu_accelerator",  # buildcleaner: keep
+        "//litert/test:common",
+        "//tflite:builtin_ops",
+        "//tflite:framework",
+        "//tflite/c:common",
+        "//tflite/kernels:builtin_ops",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cc_test(
     name = "task_executor_test",
     srcs = ["task_executor_test.cc"],

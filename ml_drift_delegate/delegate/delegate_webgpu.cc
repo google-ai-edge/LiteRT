@@ -660,8 +660,22 @@ TfLiteStatus DelegatePrepare(TfLiteContext* context, TfLiteDelegate* delegate) {
       .registration_external = nullptr,
       .async_kernel = nullptr,
   };
+  // In partition-only mode, the delegate nodes get no kernel since creating it
+  // needs a GPU: the graph shows how it is partitioned, but can't be invoked.
+  const TfLiteRegistration kPartitionOnlyRegistration = {
+      .invoke =
+          [](TfLiteContext*, TfLiteNode*) {
+            ABSL_LOG(ERROR) << "A partition-only delegate can't be invoked.";
+            return kTfLiteError;
+          },
+      .custom_name = "LITERT_WEBGPU",
+      .version = 1,
+  };
   const TfLiteStatus status = context->ReplaceNodeSubsetsWithDelegateKernels(
-      context, kRegistration, ops_to_replace, delegate);
+      context,
+      delegate_options->partition_only ? kPartitionOnlyRegistration
+                                       : kRegistration,
+      ops_to_replace, delegate);
   TfLiteIntArrayFree(ops_to_replace);
   return status;
 }
@@ -735,6 +749,23 @@ TfLiteDelegatePtr CreateMlDriftWebGpuDelegate(MlDriftDelegateOptionsPtr options,
   }
   if (delegate_data->options->model_token) {
     delegate_data->model_token = delegate_data->options->model_token;
+  }
+
+  if (delegate_data->options->partition_only) {
+    // Partitioning the graph needs neither a WebGPU environment nor a backend,
+    // so that it also works on hosts without a GPU. The calculation precision,
+    // which would depend on the GPU, is left value-initialized: the
+    // partitioning doesn't depend on it.
+    TfLiteDelegatePtr delegate(new TfLiteDelegate(TfLiteDelegateCreate()),
+                               LiteRtDeleteMlDriftWebGpuDelegate);
+    // The hint changes which graphs TFLite lets the delegate partition, so it
+    // is passed on as in the regular path below.
+    if (delegate_data->options->hint_fully_delegated_to_single_delegate) {
+      delegate->flags |= kTfLiteDelegateFlagsHintFullyDelegatedToSingleDelegate;
+    }
+    delegate->data_ = delegate_data.release();
+    delegate->Prepare = DelegatePrepare;
+    return delegate;
   }
 
   litert::ml_drift::SimpleCache compiled_cache;
