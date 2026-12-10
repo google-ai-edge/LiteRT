@@ -165,6 +165,25 @@ def _is_scalar_float_const(tensor: ir.Tensor, value: float) -> bool:
   return arr.size == 1 and float(arr.reshape(-1)[0]) == value
 
 
+def _is_scalar_float_close(tensor: ir.Tensor, expected: float) -> bool:
+  """Whether `tensor` is a 1-element float constant close to `expected`."""
+  if (
+      not tensor.is_constant
+      or ir_utils.is_quantized(tensor)
+      or tensor.element_type not in ir_utils.FLOAT_TYPES
+  ):
+    return False
+  arr = ir_utils.constant_array(tensor).reshape(-1)
+  if arr.size != 1:
+    return False
+  val = float(arr[0])
+  if not math.isfinite(val):
+    return False
+  if tensor.element_type == ElementType.FLOAT16:
+    return val == float(np.float16(expected))
+  return math.isclose(val, expected, rel_tol=1e-5, abs_tol=0.0)
+
+
 def _is_nan_scalar_const(tensor: ir.Tensor) -> bool:
   """Whether `tensor` is a 1-element floating `NaN` constant."""
   if not tensor.is_constant or tensor.element_type not in ir_utils.FLOAT_TYPES:
@@ -1671,6 +1690,110 @@ def _add_rms_norm_decomposition(
   return decomp
 
 
+def _match_rms_norm_variance_op(
+    var: ir.Tensor,
+    add_op: ir.Op,
+    var_pos: int,
+    stat_shape: tuple[int, ...],
+    last_dim: int,
+    expected_keep_dims: bool,
+    element_type: ir.ElementType,
+) -> tuple[ir.Op, ir.Op | None] | None:
+  """Matches `MEAN(sq, -1)` or `SUM(sq, -1) * (1 / D)` / `DIV(., D)`.
+
+  Args:
+    var: Variance tensor feeding `add_op` at `var_pos`.
+    add_op: The `ADD(var, eps)` op.
+    var_pos: Input position of `var` in `add_op`.
+    stat_shape: Expected shape of `var` and reduction output.
+    last_dim: Size of the reduced trailing dimension `D`.
+    expected_keep_dims: Required `keepDims` attribute on the reduction op.
+    element_type: Expected floating element type.
+
+  Returns:
+    `(reduce_op, scale_div_op)` on match (`scale_div_op` is `None` for `MEAN`),
+    or `None` if `var` does not match a standard variance reduction.
+  """
+  defining = var.defining_op
+  if (
+      defining is None
+      or not _is_single_internal_use(var, add_op, var_pos)
+      or not _is_static(var)
+      or var.quantization is not None
+      or var.element_type != element_type
+      or ir_utils.shape(var) != stat_shape
+  ):
+    return None
+
+  if defining.code == OpCode.MEAN:
+    reduce_op = defining
+    scale_div_op = None
+  elif defining.code in (OpCode.MUL, OpCode.DIV):
+    scale_div_op = defining
+    if (
+        len(scale_div_op.inputs) != 2
+        or len(scale_div_op.outputs) != 1
+        or not _no_fused_activation(scale_div_op)
+    ):
+      return None
+    if scale_div_op.code == OpCode.MUL:
+      if (
+          scale_div_op.inputs[1].is_constant
+          and not scale_div_op.inputs[0].is_constant
+      ):
+        sum_out, factor_t, sum_pos = (
+            scale_div_op.inputs[0],
+            scale_div_op.inputs[1],
+            0,
+        )
+      elif (
+          scale_div_op.inputs[0].is_constant
+          and not scale_div_op.inputs[1].is_constant
+      ):
+        sum_out, factor_t, sum_pos = (
+            scale_div_op.inputs[1],
+            scale_div_op.inputs[0],
+            1,
+        )
+      else:
+        return None
+      if not _is_scalar_float_close(factor_t, 1.0 / last_dim):
+        return None
+    else:
+      sum_out, factor_t, sum_pos = (
+          scale_div_op.inputs[0],
+          scale_div_op.inputs[1],
+          0,
+      )
+      if sum_out.is_constant or not _is_scalar_float_close(
+          factor_t, float(last_dim)
+      ):
+        return None
+    reduce_op = sum_out.defining_op
+    if (
+        reduce_op is None
+        or not _is_single_internal_use(sum_out, scale_div_op, sum_pos)
+        or reduce_op.code != OpCode.SUM
+        or not _is_static(sum_out)
+        or sum_out.quantization is not None
+        or sum_out.element_type != element_type
+        or ir_utils.shape(sum_out) != stat_shape
+    ):
+      return None
+  else:
+    return None
+
+  if (
+      len(reduce_op.inputs) != 2
+      or len(reduce_op.outputs) != 1
+      or not _no_fused_activation(reduce_op)
+      or bool(getattr(reduce_op.builtin_options, "keepDims", False))
+      != expected_keep_dims
+  ):
+    return None
+  return reduce_op, scale_div_op
+
+
 def _try_rewrite_rms_norm(
     model: ir.Model, subgraph: ir.Subgraph, op: ir.Op
 ) -> bool:
@@ -1722,14 +1845,51 @@ def _try_rewrite_rms_norm(
   ):
     return False
 
-  add_op = var_eps.defining_op
+  var_shape = (*x_shape[:-1], 1)
+  if ir_utils.shape(var_eps) != var_shape or ir_utils.shape(inv) != var_shape:
+    return False
+
+  reshape_op: ir.Op | None = None
+  add_out = var_eps
+  add_consumer = op
+  add_consumer_pos = 0
+  if (
+      var_eps.defining_op is not None
+      and var_eps.defining_op.code == OpCode.RESHAPE
+  ):
+    cand_reshape = var_eps.defining_op
+    if (
+        not _is_single_internal_use(var_eps, op, 0)
+        or not cand_reshape.inputs
+        or len(cand_reshape.outputs) != 1
+        or not _no_fused_activation(cand_reshape)
+    ):
+      return False
+    pre_reshape = cand_reshape.inputs[0]
+    if (
+        not _is_static(pre_reshape)
+        or pre_reshape.quantization is not None
+        or pre_reshape.element_type != x.element_type
+        or ir_utils.shape(pre_reshape) != x_shape[:-1]
+    ):
+      return False
+    reshape_op = cand_reshape
+    add_out = pre_reshape
+    add_consumer = reshape_op
+    add_consumer_pos = 0
+
+  stat_shape = x_shape[:-1] if reshape_op is not None else var_shape
+  expected_keep_dims = reshape_op is None
+
+  add_op = add_out.defining_op
   if (
       add_op is None
-      or not _is_single_internal_use(var_eps, op, 0)
+      or not _is_single_internal_use(add_out, add_consumer, add_consumer_pos)
       or add_op.code != OpCode.ADD
       or len(add_op.inputs) != 2
       or len(add_op.outputs) != 1
       or not _no_fused_activation(add_op)
+      or ir_utils.shape(add_out) != stat_shape
   ):
     return False
   if add_op.inputs[1].is_constant and not add_op.inputs[0].is_constant:
@@ -1747,23 +1907,20 @@ def _try_rewrite_rms_norm(
   if not math.isfinite(eps) or eps <= 0.0:
     return False
 
-  mean_op = var.defining_op
-  var_shape = (*x_shape[:-1], 1)
-  if (
-      mean_op is None
-      or not _is_single_internal_use(var, add_op, var_pos)
-      or mean_op.code != OpCode.MEAN
-      or len(mean_op.inputs) != 2
-      or len(mean_op.outputs) != 1
-      or not _no_fused_activation(mean_op)
-      or not bool(getattr(mean_op.builtin_options, "keepDims", False))
-      or not _is_static(var)
-      or ir_utils.shape(var) != var_shape
-      or ir_utils.shape(var_eps) != var_shape
-      or ir_utils.shape(inv) != var_shape
-  ):
+  matched_var = _match_rms_norm_variance_op(
+      var,
+      add_op,
+      var_pos,
+      stat_shape,
+      x_shape[-1],
+      expected_keep_dims,
+      x.element_type,
+  )
+  if matched_var is None:
     return False
-  sq, axes_tensor = mean_op.inputs
+  reduce_op, scale_div_op = matched_var
+
+  sq, axes_tensor = reduce_op.inputs
   if (
       not axes_tensor.is_constant
       or axes_tensor.element_type not in ir_utils.INTEGER_TYPES
@@ -1776,7 +1933,7 @@ def _try_rewrite_rms_norm(
   sq_op = sq.defining_op
   if (
       sq_op is None
-      or not _is_single_internal_use(sq, mean_op, 0)
+      or not _is_single_internal_use(sq, reduce_op, 0)
       or len(sq_op.inputs) != 2
       or len(sq_op.outputs) != 1
       or not _no_fused_activation(sq_op)
@@ -1798,9 +1955,15 @@ def _try_rewrite_rms_norm(
   )
   if not (is_mul_sq or is_pow_sq):
     return False
-  if not (
-      sq_op.index < mean_op.index < add_op.index < op.index < norm_mul_op.index
-  ):
+
+  chain = [sq_op, reduce_op]
+  if scale_div_op is not None:
+    chain.append(scale_div_op)
+  chain.append(add_op)
+  if reshape_op is not None:
+    chain.append(reshape_op)
+  chain.extend((op, norm_mul_op))
+  if not all(prev.index < nxt.index for prev, nxt in zip(chain, chain[1:])):
     return False
 
   scale_mul_op: ir.Op | None = None
@@ -1855,12 +2018,12 @@ def _try_rewrite_rms_norm(
     )
 
   if scale_mul_op is not None:
-    for dead in (sq_op, mean_op, add_op, op, norm_mul_op):
+    for dead in chain:
       subgraph.remove_op(dead)
     cursor = scale_mul_op.index
     subgraph.remove_op(scale_mul_op)
   else:
-    for dead in (sq_op, mean_op, add_op, op):
+    for dead in chain[:-1]:
       subgraph.remove_op(dead)
     cursor = norm_mul_op.index
     subgraph.remove_op(norm_mul_op)

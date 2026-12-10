@@ -34,6 +34,7 @@ decomposition subgraph in place:
 from __future__ import annotations
 
 from collections.abc import Callable
+import math
 import warnings
 
 import numpy as np
@@ -54,8 +55,10 @@ MAX_INLINE_DEPTH = 8
 
 _ALLOWED_RMS_NORM_OPS = frozenset({
     OpCode.MUL,
+    OpCode.DIV,
     OpCode.POW,
     OpCode.MEAN,
+    OpCode.SUM,
     OpCode.ADD,
     OpCode.RSQRT,
     OpCode.RESHAPE,
@@ -216,6 +219,94 @@ def _is_scalar_constant(tensor: ir.Tensor, value: float | None = None) -> bool:
   return value is None or float(values[0]) == value
 
 
+def _is_scalar_close(tensor: ir.Tensor, expected: float) -> bool:
+  """Whether `tensor` is a one-element float constant close to `expected`."""
+  source = _rms_norm_source(tensor)
+  if (
+      not source.is_constant
+      or ir_utils.is_quantized(source)
+      or source.element_type not in ir_utils.FLOAT_TYPES
+  ):
+    return False
+  values = ir_utils.constant_array(source).reshape(-1)
+  if values.size != 1:
+    return False
+  val = float(values[0])
+  if not math.isfinite(val):
+    return False
+  if source.element_type == ir.ElementType.FLOAT16:
+    return val == float(np.float16(expected))
+  return math.isclose(val, expected, rel_tol=1e-5, abs_tol=0.0)
+
+
+def _match_rms_norm_variance_reduction(
+    variance: ir.Tensor,
+    means: list[ir.Op],
+    sums: list[ir.Op],
+    divs: list[ir.Op],
+    x: ir.Tensor,
+    rsqrt_op: ir.Op,
+) -> ir.Op | None:
+  """Returns the `MEAN` or scaled `SUM` producing `variance`, or `None`."""
+  if means:
+    if divs or variance.defining_op != means[0]:
+      return None
+    return means[0]
+
+  (sum_op,) = sums
+  if len(sum_op.inputs) != 2:
+    return None
+  in_shape = sum_op.inputs[0].shape or x.shape
+  if not in_shape or in_shape[-1] <= 0:
+    return None
+  last_dim = int(in_shape[-1])
+  scale_op = variance.defining_op
+  if (
+      scale_op is None
+      or len(scale_op.inputs) != 2
+      or _has_fused_activation(scale_op)
+  ):
+    return None
+  lhs, rhs = scale_op.inputs
+  if scale_op.code == OpCode.MUL:
+    if divs:
+      return None
+    if _rms_norm_source(lhs).defining_op == sum_op and _is_scalar_close(
+        rhs, 1.0 / last_dim
+    ):
+      pass
+    elif _rms_norm_source(rhs).defining_op == sum_op and _is_scalar_close(
+        lhs, 1.0 / last_dim
+    ):
+      pass
+    else:
+      return None
+  elif scale_op.code == OpCode.DIV:
+    if len(divs) != 1 or scale_op != divs[0]:
+      return None
+    if not (
+        _rms_norm_source(lhs).defining_op == sum_op
+        and _is_scalar_close(rhs, float(last_dim))
+    ):
+      return None
+  else:
+    return None
+
+  keep_dims = bool(getattr(sum_op.builtin_options, "keepDims", False))
+  if not keep_dims and len(in_shape) > 1:
+    expected_var_shape = (*in_shape[:-1], 1)
+    rsqrt_out = rsqrt_op.outputs[0]
+    has_trailing_unit = rsqrt_out.shape == expected_var_shape or any(
+        user.code == OpCode.RESHAPE
+        and bool(user.outputs)
+        and user.outputs[0].shape == expected_var_shape
+        for user, _ in rsqrt_out.users
+    )
+    if not has_trailing_unit:
+      return None
+  return sum_op
+
+
 def _product_factors(tensor: ir.Tensor, factors: list[ir.Tensor]) -> None:
   """Appends the factors of the `MUL` tree that computes `tensor`."""
   source = _rms_norm_source(tensor)
@@ -242,10 +333,12 @@ def _is_supported_rms_norm_decomposition(decomp: ir.Subgraph) -> bool:
   *   the output is a product of exactly `x`, `rsqrt(...)` and `scale` (in any
       `MUL` order; constant all-ones factors are ignored);
   *   the `RSQRT` reads `mean(square(x)) [+ eps]`, where `square(x)` is
-      `MUL(x, x)` or `POW(x, 2)`, the `MEAN` reduces the last axis and `eps`
-      is a one-element constant;
-  *   there is exactly one `MEAN` and one `RSQRT`, and at most one `ADD` (the
-      `eps` addition), so `scale` and `x` feed no other addition.
+      `MUL(x, x)` or `POW(x, 2)`, `mean(...)` is either `MEAN(..., -1)` or
+      `SUM(..., -1) * (1 / D)` / `SUM(..., -1) / D` over the last axis of size
+      `D`, and `eps` is a one-element constant;
+  *   there is exactly one reduction (`MEAN` or `SUM`) and one `RSQRT`, and at
+      most one `ADD` (the `eps` addition), so `scale` and `x` feed no other
+      addition.
 
   Tensors may pass through `RESHAPE`, `CAST` and `DEQUANTIZE` anywhere along
   these paths (e.g. `CAST(x)` to FLOAT32, a `DEQUANTIZE`d INT8 `scale`).
@@ -269,11 +362,17 @@ def _is_supported_rms_norm_decomposition(decomp: ir.Subgraph) -> bool:
   for op in ops:
     by_code.setdefault(op.code, []).append(op)
   means = by_code.get(OpCode.MEAN, [])
+  sums = by_code.get(OpCode.SUM, [])
+  divs = by_code.get(OpCode.DIV, [])
   rsqrts = by_code.get(OpCode.RSQRT, [])
   adds = by_code.get(OpCode.ADD, [])
-  if len(means) != 1 or len(rsqrts) != 1 or len(adds) > 1:
+  if (
+      len(means) + len(sums) != 1
+      or len(rsqrts) != 1
+      or len(adds) > 1
+      or len(divs) > 1
+  ):
     return False
-  (mean_op,) = means
   (rsqrt_op,) = rsqrts
 
   # out = x * rsqrt(...) * scale.
@@ -309,25 +408,28 @@ def _is_supported_rms_norm_decomposition(decomp: ir.Subgraph) -> bool:
       variance = _rms_norm_source(rhs)
     else:
       return False
-  if variance.defining_op != mean_op:
+  reduce_op = _match_rms_norm_variance_reduction(
+      variance, means, sums, divs, x, rsqrt_op
+  )
+  if reduce_op is None:
     return False
 
-  # mean(square(x), last axis).
-  if len(mean_op.inputs) != 2 or not mean_op.inputs[1].is_constant:
+  # mean(square(x), last axis) or sum(square(x), last axis) / D.
+  if len(reduce_op.inputs) != 2 or not reduce_op.inputs[1].is_constant:
     return False
   axes = [
-      int(a) for a in ir_utils.constant_array(mean_op.inputs[1]).reshape(-1)
+      int(a) for a in ir_utils.constant_array(reduce_op.inputs[1]).reshape(-1)
   ]
   if len(axes) != 1:
     return False
   axis = axes[0]
-  in_shape = mean_op.inputs[0].shape or x.shape
+  in_shape = reduce_op.inputs[0].shape or x.shape
   if in_shape is not None and len(in_shape) > 0:
     if axis not in (-1, len(in_shape) - 1):
       return False
   elif axis != -1:
     return False
-  square_op = _rms_norm_source(mean_op.inputs[0]).defining_op
+  square_op = _rms_norm_source(reduce_op.inputs[0]).defining_op
   if square_op is None or len(square_op.inputs) != 2:
     return False
   base, other = square_op.inputs
