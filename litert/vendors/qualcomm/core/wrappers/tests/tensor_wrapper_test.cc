@@ -267,6 +267,30 @@ TEST(TensorWrapperTest, SetQuantParams) {
             kQnnOffset);
 }
 
+TEST(TensorWrapperTest, IsPerChannelQuantBwAxisScaleOffset) {
+  static constexpr int kQuantizationAxis = 0;
+  static constexpr std::array<float, 2> kScales{0.25f, 0.5f};
+  static constexpr std::array<std::int32_t, 2> kZeroPoints{0, 0};
+
+  TensorWrapper per_channel_int4{
+      "",
+      QNN_TENSOR_TYPE_STATIC,
+      QNN_DATATYPE_SFIXED_POINT_8,
+      BwAxisScaleOffsetQuantizeParamsWrapper(kQuantBitWidth4, kQuantizationAxis,
+                                             kScales, kZeroPoints),
+      {2, 2}};
+  EXPECT_TRUE(per_channel_int4.IsPerChannelQuant());
+  EXPECT_TRUE(per_channel_int4.IsQuantBitwidth(kQuantBitWidth4));
+
+  TensorWrapper per_tensor_int4{
+      "",
+      QNN_TENSOR_TYPE_STATIC,
+      QNN_DATATYPE_SFIXED_POINT_8,
+      BwScaleOffsetQuantizeParamsWrapper(kQuantBitWidth4, 0.25f, 0),
+      {2, 2}};
+  EXPECT_FALSE(per_tensor_int4.IsPerChannelQuant());
+}
+
 TEST(TensorWrapperTest, StaticTensorTest) {
   TensorWrapper tensor_wrapper{"",
                                QNN_TENSOR_TYPE_STATIC,
