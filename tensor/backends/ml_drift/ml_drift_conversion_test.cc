@@ -3021,4 +3021,137 @@ TEST_F(MlDriftConversionTest, BroadcastMulAndResidualAddLinkIntoProducer) {
   }
 }
 
+#ifndef _WIN32
+TEST(MlDriftDesktopOpenClHoistedFcTest, RoutesSmallBatchVerifyAndNarrowDecode) {
+  struct ScopedEnv {
+    const char* key;
+    std::string prev;
+    bool had_prev = false;
+    explicit ScopedEnv(const char* k, const char* val) : key(k) {
+      if (const char* old = std::getenv(key); old != nullptr) {
+        had_prev = true;
+        prev = old;
+      }
+      if (val != nullptr) {
+        setenv(key, val, 1);
+      } else {
+        unsetenv(key);
+      }
+    }
+    ~ScopedEnv() {
+      if (had_prev) {
+        setenv(key, prev.c_str(), 1);
+      } else {
+        unsetenv(key);
+      }
+    }
+  };
+
+  auto has_hoisted_node = [](const std::string& device_desc, int seq_len,
+                             int out_ch, int in_ch,
+                             bool use_fp16) -> absl::StatusOr<bool> {
+    ml_drift::GpuInfo gpu_info;
+    ml_drift::GetGpuInfoFromDeviceDescription(
+        device_desc, ml_drift::GpuApi::kOpenCl, &gpu_info);
+    gpu_info.opencl_info.compute_units_count = 16;
+    if (use_fp16) {
+      gpu_info.opencl_info.extensions.push_back("cl_khr_fp16");
+      gpu_info.opencl_info.supports_fp16 = true;
+    }
+    ml_drift::GpuModelBuilder builder(
+        gpu_info, ml_drift::ModelHints(),
+        use_fp16 ? ml_drift::CalculationsPrecision::kF16
+                 : ml_drift::CalculationsPrecision::kF32,
+        ml_drift::TensorStorageType::kBuffer);
+    MlDriftBuildContext ctx;
+    ctx.gpu_model_builder = &builder;
+    ctx.default_float_type =
+        use_fp16 ? ml_drift::DataType::kFloat16 : ml_drift::DataType::kFloat32;
+    MlDriftDummyWeightCreator weight_creator(&builder);
+
+    const int num_blocks = out_ch * (in_ch / 32);
+    auto bwq = std::make_shared<BlockwiseQuantization>(
+        std::vector<float>(num_blocks, 0.05f), ZeroPoints(),
+        /*block_size=*/32, /*quantized_dimension=*/0);
+    std::vector<int8_t> q_vals(static_cast<size_t>(out_ch) * in_ch, int8_t{1});
+    TensorMLD x(
+        {.name = "x", .type = Type::kFP32, .shape = {1, seq_len, in_ch}});
+    TensorMLD w({.name = "w",
+                 .type = Type::kI8,
+                 .shape = {out_ch, in_ch},
+                 .buffer = OwningCpuBuffer::Copy<Type::kI8>(q_vals),
+                 .quantization = bwq});
+    TensorMLD out = FullyConnected(x, w);
+    LRT_TENSOR_ASSIGN_OR_RETURN(
+        ctx.graph_tensor_to_handle[TensorHandle(w).GetRaw()],
+        weight_creator.CreateFcWeights<int8_t>(w, absl::MakeConstSpan(q_vals),
+                                               ctx.default_float_type));
+    LRT_TENSOR_ASSIGN_OR_RETURN(auto map, AppendGpuModelBuilder(ctx, {out}));
+    ml_drift::GpuModel model;
+    LRT_TENSOR_RETURN_IF_ERROR(builder.GetGpuModel(
+        {map.at(x.GetRaw()).id}, {map.at(out.GetRaw()).id}, &model));
+    for (const auto& node : model.nodes) {
+      if (absl::StrContains(node.name, "_hoisted")) return true;
+    }
+    return false;
+  };
+
+  {
+    ScopedEnv unset_env("LRT_OPENCL_HOISTED_FC", nullptr);
+    // Desktop OpenCL small-batch verify (`W=4, 5`) routes to hoisted FC.
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+        bool h_w4, has_hoisted_node("NVIDIA H100", /*seq_len=*/4,
+                                    /*out_ch=*/2048, /*in_ch=*/256,
+                                    /*use_fp16=*/false));
+    EXPECT_TRUE(h_w4);
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+        bool h_w5, has_hoisted_node("NVIDIA H100", /*seq_len=*/5,
+                                    /*out_ch=*/2048, /*in_ch=*/256,
+                                    /*use_fp16=*/false));
+    EXPECT_TRUE(h_w5);
+    // Narrow `W=1` (`dst_slices = 65 <= 128`) routes to hoisted FC, while wide
+    // `W=1` (`dst_slices = 512 > 128`) stays on native `FullyConnected`.
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+        bool h_w1_narrow, has_hoisted_node("NVIDIA H100", /*seq_len=*/1,
+                                           /*out_ch=*/260, /*in_ch=*/256,
+                                           /*use_fp16=*/false));
+    EXPECT_TRUE(h_w1_narrow);
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+        bool h_w1_wide, has_hoisted_node("NVIDIA H100", /*seq_len=*/1,
+                                         /*out_ch=*/2048, /*in_ch=*/256,
+                                         /*use_fp16=*/false));
+    EXPECT_FALSE(h_w1_wide);
+    // Prefill (`W=16 > 8`) and mobile Adreno (`W=4`, normal scales) stay off.
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+        bool h_prefill, has_hoisted_node("NVIDIA H100", /*seq_len=*/16,
+                                         /*out_ch=*/2048, /*in_ch=*/256,
+                                         /*use_fp16=*/false));
+    EXPECT_FALSE(h_prefill);
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+        bool h_adreno,
+        has_hoisted_node("QUALCOMM Adreno(TM) 750", /*seq_len=*/4,
+                         /*out_ch=*/2048, /*in_ch=*/256, /*use_fp16=*/true));
+    EXPECT_FALSE(h_adreno);
+  }
+  {
+    // Explicit `LRT_OPENCL_HOISTED_FC=0` opts out even on desktop verify.
+    ScopedEnv opt_out("LRT_OPENCL_HOISTED_FC", "0");
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+        bool h_w4, has_hoisted_node("NVIDIA H100", /*seq_len=*/4,
+                                    /*out_ch=*/2048, /*in_ch=*/256,
+                                    /*use_fp16=*/false));
+    EXPECT_FALSE(h_w4);
+  }
+  {
+    // Explicit `LRT_OPENCL_HOISTED_FC=1` opts in on wide `W=1`.
+    ScopedEnv opt_in("LRT_OPENCL_HOISTED_FC", "1");
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+        bool h_w1_wide, has_hoisted_node("NVIDIA H100", /*seq_len=*/1,
+                                         /*out_ch=*/2048, /*in_ch=*/256,
+                                         /*use_fp16=*/false));
+    EXPECT_TRUE(h_w1_wide);
+  }
+}
+#endif  // _WIN32
+
 }  // namespace litert::tensor
