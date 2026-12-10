@@ -23,10 +23,14 @@ limitations under the License.
 
 namespace litert::tensor {
 
-// Attempts to lower a single-token or small-batch (`b == h == 1`, `w` in
-// `[1..4]`) quantized `FullyConnected` op (linear `kOSpatialIOGroupI4O4`
-// INT2 / INT4 / INT8 weights, including FP32-promoted scales) using an Apple
-// Metal decode-optimized kernel with:
+// Attempts to lower a single-token (`b == h == w == 1`) or small-batch
+// speculative-verify (`b == h == 1, 1 <= w <= 5`, covering MTP K=1..3 and
+// DFlash block-4/5) quantized `FullyConnected` op (linear
+// `kOSpatialIOGroupI4O4` INT2 / INT4 / INT8 weights) using an Apple Metal
+// decode-optimized kernel with:
+// - single weight load & unpack reused across all `w` tokens in registers for
+//   small-batch verification (`LRT_METAL_DECODE_FC_MAX_W` overrides the max
+//   `w`, default 5),
 // - hoisted per-block / chunked per-channel scale and zero-point application
 //   (flushing every 8 slices for INT4/INT8 and 32 slices for INT2 to avoid
 //   inner-loop scale/bias FMAs while preventing FP16 accumulator overflow at
