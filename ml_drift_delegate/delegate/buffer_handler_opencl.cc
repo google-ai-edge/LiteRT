@@ -14,35 +14,39 @@
 
 #include "ml_drift_delegate/delegate/buffer_handler_opencl.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/base/attributes.h"  // from @com_google_absl
+#include "absl/base/no_destructor.h"  // from @com_google_absl
 #include "absl/cleanup/cleanup.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "ml_drift/cl/cl_command_queue.h"  // from @ml_drift
 #include "ml_drift/cl/cl_context.h"  // from @ml_drift
-#include "ml_drift/cl/cl_memory.h"  // from @ml_drift
 #if LITERT_HAS_OPENGL_SUPPORT
+#include "ml_drift/cl/cl_memory.h"  // from @ml_drift
 #include "ml_drift/cl/gl_interop.h"  // from @ml_drift
+#include "ml_drift/common/access_type.h"  // from @ml_drift
 #endif
 #include "ml_drift/cl/opencl_wrapper.h"  // from @ml_drift
 #include "ml_drift/cl/tensor.h"  // from @ml_drift
-#include "ml_drift/common/access_type.h"  // from @ml_drift
-#include "litert/c/litert_any.h"
+#include "ml_drift/common/gpu_info.h"  // from @ml_drift
+#include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_custom_tensor_buffer.h"
-#include "litert/c/litert_environment.h"
-#include "litert/c/litert_environment_options.h"
 #include "litert/c/litert_model_types.h"
 #include "litert/c/litert_tensor_buffer_types.h"
 #include "litert/cc/internal/litert_tensor_buffer_utils.h"
-#include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/runtime/tensor_buffer_lockstate.h"
 #include "ml_drift_delegate/delegate/buffer_handler_utils.h"
@@ -74,6 +78,110 @@ template <typename Fn, typename... Args>
 ABSL_ATTRIBUTE_NO_SANITIZE_CFI decltype(auto) CallOpenCl(Fn fn,
                                                          Args&&... args) {
   return fn(std::forward<Args>(args)...);
+}
+
+std::string GetClDeviceStringInfo(cl_device_id device, cl_device_info info) {
+  constexpr size_t kMaxDeviceInfoBytes = 4096;
+  size_t value_size = 0;
+  if (CallOpenCl(::ml_drift::cl::clGetDeviceInfo, device, info, 0, nullptr,
+                 &value_size) != CL_SUCCESS ||
+      value_size == 0 || value_size > kMaxDeviceInfoBytes) {
+    return "";
+  }
+  std::string result(value_size, '\0');
+  if (CallOpenCl(::ml_drift::cl::clGetDeviceInfo, device, info, result.size(),
+                 result.data(), nullptr) != CL_SUCCESS) {
+    return "";
+  }
+  while (!result.empty() && result.back() == '\0') {
+    result.pop_back();
+  }
+  return result;
+}
+
+bool SupportsHostAllocPackedBuffer(cl_context context) {
+  if (context == nullptr || ::ml_drift::cl::clGetContextInfo == nullptr ||
+      ::ml_drift::cl::clGetDeviceInfo == nullptr) {
+    return false;
+  }
+  cl_device_id device = nullptr;
+  size_t returned_size = 0;
+  if (CallOpenCl(::ml_drift::cl::clGetContextInfo, context, CL_CONTEXT_DEVICES,
+                 sizeof(device), &device, &returned_size) != CL_SUCCESS ||
+      returned_size < sizeof(device) || device == nullptr) {
+    return false;
+  }
+  cl_device_id parent_device = nullptr;
+  if (CallOpenCl(::ml_drift::cl::clGetDeviceInfo, device,
+                 CL_DEVICE_PARENT_DEVICE, sizeof(parent_device), &parent_device,
+                 nullptr) == CL_SUCCESS &&
+      parent_device != nullptr) {
+    device = parent_device;
+  }
+  struct CachedDeviceEntry {
+    cl_device_id device = nullptr;
+    bool use_host_alloc = false;
+  };
+  static absl::NoDestructor<absl::Mutex> cache_mu;
+  static CachedDeviceEntry cached_device;
+  {
+    absl::MutexLock lock(*cache_mu);
+    if (cached_device.device == device) {
+      return cached_device.use_host_alloc;
+    }
+  }
+  const std::string name = GetClDeviceStringInfo(device, CL_DEVICE_NAME);
+  const std::string vendor = GetClDeviceStringInfo(device, CL_DEVICE_VENDOR);
+  const std::string opencl_c_version =
+      GetClDeviceStringInfo(device, CL_DEVICE_OPENCL_C_VERSION);
+  ::ml_drift::GpuInfo gpu_info;
+  ::ml_drift::GetGpuInfoFromDeviceDescription(
+      absl::StrCat(name, " ", vendor, " ", opencl_c_version),
+      ::ml_drift::GpuApi::kOpenCl, &gpu_info);
+  // Gate to verified PowerVR generations (D-Series DXT and C-Series CXT/CXTP)
+  // where CL_MEM_ALLOC_HOST_PTR allocates CPU Write-Back cached memory with
+  // coherent map/unmap cache maintenance.
+  const bool use_host_alloc =
+      gpu_info.IsPowerVR() &&
+      (gpu_info.powervr_info.IsImgDxx() || gpu_info.powervr_info.IsImgCxx());
+  {
+    absl::MutexLock lock(*cache_mu);
+    cached_device = {device, use_host_alloc};
+  }
+  return use_host_alloc;
+}
+
+bool TryCreateHostAllocPackedTensor(
+    cl_context cl_ctx_handle, LiteRtTensorBufferType buffer_type,
+    const ::ml_drift::TensorDescriptor& tensor_desc, size_t desc_bytes,
+    size_t bytes, size_t packed_bytes, ::ml_drift::cl::Tensor* out_tensor) {
+  // On verified PowerVR GPUs (DXT and CXT/CXTP), standard
+  // `clCreateBuffer(CL_MEM_READ_WRITE)` maps with uncached Write-Combined CPU
+  // page attributes on `clEnqueueMapBuffer`, making CPU readback expensive.
+  // `CL_MEM_ALLOC_HOST_PTR` allocates zero-copy Write-Back CPU-cached pages on
+  // those drivers while avoiding regressions on other vendors (e.g. Adreno) or
+  // unverified PowerVR generations.
+  if (buffer_type != kLiteRtTensorBufferTypeOpenClBufferPacked ||
+      !SupportsHostAllocPackedBuffer(cl_ctx_handle)) {
+    return false;
+  }
+  const size_t alloc_bytes =
+      std::max({bytes, packed_bytes, desc_bytes, size_t{1}});
+  cl_int err = CL_SUCCESS;
+  cl_mem mem = CallOpenCl(::ml_drift::cl::clCreateBuffer, cl_ctx_handle,
+                          CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR,
+                          alloc_bytes, nullptr, &err);
+  if (err == CL_SUCCESS && mem != nullptr) {
+    *out_tensor =
+        ::ml_drift::cl::Tensor(mem, /*memory_owner=*/true, tensor_desc);
+    return true;
+  }
+  if (mem != nullptr && ::ml_drift::cl::clReleaseMemObject != nullptr) {
+    CallOpenCl(::ml_drift::cl::clReleaseMemObject, mem);
+  }
+  ABSL_LOG(WARNING) << "clCreateBuffer(CL_MEM_ALLOC_HOST_PTR) failed (" << err
+                    << "); falling back to standard allocation.";
+  return false;
 }
 
 }  // namespace
@@ -122,13 +230,28 @@ LiteRtStatus LiteRtLockOpenClMemory(HwMemoryInfoPtr hw_memory_info,
 
   if (memory_info->buffer_type == kLiteRtTensorBufferTypeOpenClBufferPacked) {
     if (memory_info->host_memory == nullptr) {
-      // Fallback in case it wasn't mapped at creation
+      if (memory_info->command_queue == nullptr ||
+          ::ml_drift::cl::clEnqueueMapBuffer == nullptr) {
+        ABSL_LOG(ERROR)
+            << "OpenCL command queue is null; cannot map OpenClBufferPacked.";
+        return kLiteRtStatusErrorRuntimeFailure;
+      }
+      cl_map_flags map_flags = CL_MAP_READ | CL_MAP_WRITE;
+      if (mode == kLiteRtTensorBufferLockModeRead) {
+        map_flags = CL_MAP_READ;
+      } else if (mode == kLiteRtTensorBufferLockModeWrite) {
+        // Use CL_MAP_WRITE (not CL_MAP_WRITE_INVALIDATE_REGION) so OpenCL
+        // drivers that gate unmap CPU cache clean on
+        // `map_flags & CL_MAP_WRITE` flush dirty CPU cache lines to DRAM/GPU.
+        map_flags = CL_MAP_WRITE;
+      }
+      const size_t map_bytes = std::max<size_t>(memory_info->packed_bytes, 1);
       cl_int error_code = CL_SUCCESS;
       void* mapped_ptr = CallOpenCl(
           ::ml_drift::cl::clEnqueueMapBuffer, memory_info->command_queue,
-          gpu_tensor.GetMemoryPtr(), CL_TRUE, CL_MAP_READ | CL_MAP_WRITE, 0,
-          memory_info->packed_bytes, 0, nullptr, nullptr, &error_code);
-      if (error_code != CL_SUCCESS) {
+          gpu_tensor.GetMemoryPtr(), CL_TRUE, map_flags, 0, map_bytes, 0,
+          nullptr, nullptr, &error_code);
+      if (error_code != CL_SUCCESS || mapped_ptr == nullptr) {
         ABSL_LOG(ERROR) << "clEnqueueMapBuffer failed with: " << error_code;
         return kLiteRtStatusErrorRuntimeFailure;
       }
@@ -190,10 +313,21 @@ LiteRtStatus LiteRtUnlockOpenClMemory(HwMemoryInfoPtr hw_memory_info) {
   auto& gpu_tensor = memory_info->cl_tensor;
 
   if (memory_info->buffer_type == kLiteRtTensorBufferTypeOpenClBufferPacked) {
-    CallOpenCl(::ml_drift::cl::clEnqueueUnmapMemObject,
-               memory_info->command_queue, gpu_tensor.GetMemoryPtr(),
-               memory_info->host_memory, 0, nullptr, nullptr);
+    if (memory_info->command_queue == nullptr ||
+        ::ml_drift::cl::clEnqueueUnmapMemObject == nullptr) {
+      ABSL_LOG(ERROR)
+          << "OpenCL command queue is null; cannot unmap OpenClBufferPacked.";
+      return kLiteRtStatusErrorRuntimeFailure;
+    }
+    void* mapped_ptr = memory_info->host_memory;
     memory_info->host_memory = nullptr;
+    const cl_int error_code = CallOpenCl(
+        ::ml_drift::cl::clEnqueueUnmapMemObject, memory_info->command_queue,
+        gpu_tensor.GetMemoryPtr(), mapped_ptr, 0, nullptr, nullptr);
+    if (error_code != CL_SUCCESS) {
+      ABSL_LOG(ERROR) << "clEnqueueUnmapMemObject failed with: " << error_code;
+      return kLiteRtStatusErrorRuntimeFailure;
+    }
     return kLiteRtStatusOk;
   }
 
@@ -225,30 +359,42 @@ LiteRtStatus LiteRtClearOpenClMemory(HwMemoryInfoPtr hw_memory_info) {
     return kLiteRtStatusErrorInvalidArgument;
   }
 
-  // Not implemented natively by OpenCL 1.2 commands. We will enqueue write /
-  // fill instead. Note: clEnqueueFillBuffer is available in OpenCL 1.2
-  // clEnqueueFillImage is available in OpenCL 1.2
-  // For ML Drift tensor which does not expose that directly, we'll write a
-  // zero'd block.
   auto* memory_info = reinterpret_cast<OpenClMemoryInfo*>(hw_memory_info);
+  LITERT_RETURN_IF_ERROR(
+      memory_info->lock_state == LockState::kUnlocked,
+      litert::ErrorStatusBuilder(kLiteRtStatusErrorRuntimeFailure)
+          << "Cannot clear OpenCL memory while it is locked.");
+
+  if (memory_info->buffer_type == kLiteRtTensorBufferTypeOpenClBufferPacked) {
+    if (memory_info->packed_bytes == 0) {
+      return kLiteRtStatusOk;
+    }
+    void* mapped_ptr = nullptr;
+    LITERT_RETURN_IF_ERROR(LiteRtLockOpenClMemory(
+        hw_memory_info, kLiteRtTensorBufferLockModeWrite, &mapped_ptr));
+    std::memset(mapped_ptr, 0, memory_info->packed_bytes);
+    LITERT_RETURN_IF_ERROR(LiteRtUnlockOpenClMemory(hw_memory_info));
+    if (::ml_drift::cl::clFinish != nullptr) {
+      const cl_int error_code =
+          CallOpenCl(::ml_drift::cl::clFinish, memory_info->command_queue);
+      if (error_code != CL_SUCCESS) {
+        ABSL_LOG(ERROR) << "clFinish for Clear failed with: " << error_code;
+        return kLiteRtStatusErrorRuntimeFailure;
+      }
+    }
+    return kLiteRtStatusOk;
+  }
+
   auto& gpu_tensor = memory_info->cl_tensor;
   ::ml_drift::cl::CLCommandQueue queue(memory_info->command_queue,
                                        /*has_ownership=*/false);
-
-  if (memory_info->buffer_type == kLiteRtTensorBufferTypeOpenClBufferPacked) {
-    std::vector<uint8_t> zeros(memory_info->packed_bytes, 0);
-    LITERT_RETURN_IF_ERROR(queue.EnqueueWriteBuffer(
-        gpu_tensor.GetMemoryPtr(), memory_info->packed_bytes, zeros.data(),
-        /*async=*/false));
-  } else {
-    // Write via ML drift tensor API
-    // Need a descriptor for uploading.
-    auto desc_with_data = gpu_tensor.GetDescriptor();
-    std::vector<uint8_t> zeros(desc_with_data.GetMemorySizeInBytes(), 0);
-    desc_with_data.SetData(std::move(zeros));
-    LITERT_RETURN_IF_ERROR(
-        gpu_tensor.UploadDescriptorData(desc_with_data, &queue));
-  }
+  // Write via ML drift tensor API
+  // Need a descriptor for uploading.
+  auto desc_with_data = gpu_tensor.GetDescriptor();
+  std::vector<uint8_t> zeros(desc_with_data.GetMemorySizeInBytes(), 0);
+  desc_with_data.SetData(std::move(zeros));
+  LITERT_RETURN_IF_ERROR(
+      gpu_tensor.UploadDescriptorData(desc_with_data, &queue));
 
   return kLiteRtStatusOk;
 }
@@ -259,16 +405,26 @@ LiteRtStatus LiteRtCreateOpenClMemory(LiteRtGpuDeviceId device_id,
                                       LiteRtTensorBufferType buffer_type,
                                       size_t bytes, size_t packed_bytes,
                                       HwMemoryInfoPtr* opencl_memory_info) {
-  int fp16_scale = IsGpuFloat16Memory(buffer_type) ? 2 : 1;
+  if (tensor_type == nullptr || opencl_memory_info == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  const uint64_t fp16_scale = IsGpuFloat16Memory(buffer_type) ? 2 : 1;
   auto tensor_desc =
       ::litert::ml_drift::CreateTensorDescriptor(*tensor_type, buffer_type);
   if (!tensor_desc.ok()) {
     ABSL_LOG(ERROR) << "Failed to create tensor descriptor: "
                     << tensor_desc.status();
     return kLiteRtStatusErrorUnsupported;
-  } else if (tensor_desc->GetMemorySizeInBytes() * fp16_scale < packed_bytes) {
-    ABSL_LOG(ERROR) << "Too big memory requested: max_size="
-                    << tensor_desc->GetMemorySizeInBytes()
+  }
+  const uint64_t desc_bytes = tensor_desc->GetMemorySizeInBytes();
+  if (desc_bytes > std::numeric_limits<size_t>::max() ||
+      desc_bytes > std::numeric_limits<uint64_t>::max() / fp16_scale) {
+    ABSL_LOG(ERROR) << "Tensor descriptor memory size overflows size_t: "
+                    << desc_bytes;
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (desc_bytes * fp16_scale < static_cast<uint64_t>(packed_bytes)) {
+    ABSL_LOG(ERROR) << "Too big memory requested: max_size=" << desc_bytes
                     << " vs requested=" << packed_bytes;
     return kLiteRtStatusErrorInvalidArgument;
   }
@@ -278,6 +434,12 @@ LiteRtStatus LiteRtCreateOpenClMemory(LiteRtGpuDeviceId device_id,
   }
   cl_context cl_ctx_handle = static_cast<cl_context>(device_id);
   ::ml_drift::cl::CLContext context(cl_ctx_handle, /*has_ownership=*/false);
+
+  if (buffer_type == kLiteRtTensorBufferTypeOpenClBufferPacked &&
+      ::ml_drift::cl::clCreateBuffer == nullptr) {
+    ABSL_LOG(ERROR) << "clCreateBuffer is null; cannot allocate OpenCL buffer.";
+    return kLiteRtStatusErrorRuntimeFailure;
+  }
 
   auto memory_info = std::make_unique<OpenClMemoryInfo>(OpenClMemoryInfo{
       .cl_tensor = {},
@@ -290,8 +452,13 @@ LiteRtStatus LiteRtCreateOpenClMemory(LiteRtGpuDeviceId device_id,
       .context = cl_ctx_handle,
       .command_queue = static_cast<cl_command_queue>(queue_id)});
 
-  LITERT_RETURN_IF_ERROR(::ml_drift::cl::CreateTensor(context, *tensor_desc,
-                                                      &memory_info->cl_tensor));
+  if (!TryCreateHostAllocPackedTensor(
+          cl_ctx_handle, buffer_type, *tensor_desc,
+          static_cast<size_t>(desc_bytes), bytes, packed_bytes,
+          &memory_info->cl_tensor)) {
+    LITERT_RETURN_IF_ERROR(::ml_drift::cl::CreateTensor(
+        context, *tensor_desc, &memory_info->cl_tensor));
+  }
 
   // Returns `Tensor*` as the `memory_handle`.
   memory_info->memory_handle = &memory_info->cl_tensor;
@@ -308,7 +475,8 @@ LiteRtStatus LiteRtImportOpenClMemory(LiteRtGpuDeviceId device_id,
                                       HwMemoryHandle hw_buffer_handle,
                                       size_t bytes, size_t packed_bytes,
                                       HwMemoryInfoPtr* hw_memory_info) {
-  if (hw_buffer_handle == nullptr || hw_memory_info == nullptr) {
+  if (tensor_type == nullptr || hw_buffer_handle == nullptr ||
+      hw_memory_info == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
   }
 
