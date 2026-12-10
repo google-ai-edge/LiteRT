@@ -46,7 +46,7 @@ Nightly Colab      | [![Nightly Colab Status Badge](https://github.com/google-ai
 
 ### Requirements and Dependencies
 
- * Python versions: 3.10, 3.11, 3.12, 3.13
+ * Python versions: 3.11, 3.12, 3.13, 3.14
  * Operating system: Linux, MacOS
  * LiteRT: `ai-edge-litert` (stable) or `ai-edge-litert-nightly` (nightly)
 
