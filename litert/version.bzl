@@ -16,7 +16,7 @@ LITERT_EXPERIMENTAL_VERSION = "2.5.0"
 # `binaries/<its version>/litert_prebuilts.zip` at install time.
 
 # The next version of LiteRT SDK for Qualcomm.
-# It contains QAIRT 2.52.1.261105
+# It contains QAIRT 2.53.0.261127
 LITERT_SDK_QUALCOMM_FULL_VERSION = LITERT_EXPERIMENTAL_VERSION
 
 # The next version of LiteRT SDK for MediaTek version.
