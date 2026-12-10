@@ -14,6 +14,7 @@
 #include "litert/vendors/qualcomm/core/builders/pack_op_builder.h"
 #include "litert/vendors/qualcomm/core/op_code.h"
 #include "litert/vendors/qualcomm/core/wrappers/op_wrapper.h"
+#include "litert/vendors/qualcomm/core/wrappers/quantize_params_wrapper.h"
 #include "litert/vendors/qualcomm/qnn_backend_test/test_utils.h"
 
 namespace litert::qnn {
@@ -21,8 +22,7 @@ namespace {
 using testing::FloatNear;
 using testing::Pointwise;
 
-// Returns the value of the QNN Pack op's "axis" scalar param, or std::nullopt
-// if the op is not a Pack with an axis param.
+// Returns the value of the Pack or Concat op's "axis" scalar param.
 std::optional<std::uint32_t> GetPackAxisParam(const ::qnn::OpWrapper& op) {
   const auto scalar_param = op.GetScalarParam(0);
   if (!scalar_param.has_value()) return std::nullopt;
@@ -55,7 +55,11 @@ TEST_P(QnnModelTest, PackNegativeAxisResolvesToOutputRank) {
 
   auto ops = ::qnn::BuildPackOp(tensor_pool_, {input0_tensor, input1_tensor},
                                 {output_tensor}, kAxis);
-  ASSERT_FALSE(ops.empty());
+  ASSERT_EQ(ops.size(), 2);
+  EXPECT_TRUE(ops.front().IsOpCode(::qnn::QnnOpCode::kConcat));
+  EXPECT_TRUE(ops.back().IsOpCode(::qnn::QnnOpCode::kReshape));
+  EXPECT_EQ(ops.front().GetOutputTensor(0).GetDimensions(),
+            (std::vector<std::uint32_t>{1, 4, 3, 10}));
 
   // The stacked dimension (size 2) lives at output index 3.
   const auto axis_param = GetPackAxisParam(ops.front());
@@ -81,7 +85,8 @@ TEST_P(QnnModelTest, PackPositiveAxisIsUnchanged) {
 
   auto ops = ::qnn::BuildPackOp(tensor_pool_, {input0_tensor, input1_tensor},
                                 {output_tensor}, kAxis);
-  ASSERT_FALSE(ops.empty());
+  ASSERT_EQ(ops.size(), 1);
+  EXPECT_TRUE(ops.front().IsOpCode(::qnn::QnnOpCode::kPack));
   const auto axis_param = GetPackAxisParam(ops.front());
   ASSERT_TRUE(axis_param.has_value());
   EXPECT_EQ(*axis_param, static_cast<std::uint32_t>(kAxis));
@@ -129,6 +134,53 @@ TEST_P(QnnModelTest, PackSingleInputBecomesReshape) {
                                 /*axis=*/kAxis);
   ASSERT_EQ(ops.size(), 1);
   EXPECT_TRUE(ops.front().IsOpCode(::qnn::QnnOpCode::kReshape));
+}
+
+TEST_P(QnnModelTest, PackLlama2QuantUsesConcatReshape) {
+  const ::qnn::QuantizeParamsWrapperVariant quant_params{
+      std::in_place_type<::qnn::ScaleOffsetQuantizeParamsWrapper>,
+      0.05f, 3};
+  auto& input0 = tensor_pool_.CreateInputTensorWithName(
+      "input0", QNN_DATATYPE_SFIXED_POINT_8, quant_params, {1, 100, 4, 32});
+  auto& input1 = tensor_pool_.CreateInputTensorWithName(
+      "input1", QNN_DATATYPE_SFIXED_POINT_8, quant_params, {1, 100, 4, 32});
+  auto& output = tensor_pool_.CreateOutputTensorWithName(
+      "output", QNN_DATATYPE_SFIXED_POINT_8, quant_params, {1, 100, 4, 2, 32});
+  static constexpr int32_t kAxis = -2;
+  auto ops = ::qnn::BuildPackOp(tensor_pool_, {input0, input1}, {output}, kAxis);
+  ASSERT_EQ(ops.size(), 2);
+  EXPECT_TRUE(ops.front().IsOpCode(::qnn::QnnOpCode::kConcat));
+  EXPECT_TRUE(ops.back().IsOpCode(::qnn::QnnOpCode::kReshape));
+  EXPECT_EQ(GetPackAxisParam(ops.front()), 3);
+  EXPECT_EQ(ops.front().GetOutputTensor(0).GetDimensions(),
+            (std::vector<std::uint32_t>{1, 100, 4, 64}));
+  EXPECT_EQ(ops.front().GetOutputTensor(0).GetQuantParams(), quant_params);
+  qnn_model_.MoveOpsToGraph(std::move(ops));
+  ASSERT_TRUE(qnn_model_.Finalize());
+
+  static constexpr int kChannels = 32;
+  static constexpr int kInputElements = 100 * 4 * kChannels;
+  std::vector<std::int8_t> input0_data(kInputElements);
+  std::vector<std::int8_t> input1_data(kInputElements);
+  std::vector<std::int8_t> expected(kInputElements * 2);
+  for (int i = 0; i < kInputElements; ++i) {
+    input0_data[i] = i % 256 - 128;
+    input1_data[i] = 127 - i % 256;
+    // PACK inserts the two-input dimension before the 32-channel dimension.
+    const auto output_offset = (i / kChannels) * (2 * kChannels) + i % kChannels;
+    expected[output_offset] = input0_data[i];
+    expected[output_offset + kChannels] = input1_data[i];
+  }
+  const auto input0_idx = qnn_model_.AddInputTensor(input0);
+  const auto input1_idx = qnn_model_.AddInputTensor(input1);
+  const auto output_idx = qnn_model_.AddOutputTensor(output);
+  ASSERT_TRUE(qnn_model_.SetInputData<std::int8_t>(input0_idx, input0_data));
+  ASSERT_TRUE(qnn_model_.SetInputData<std::int8_t>(input1_idx, input1_data));
+  ASSERT_TRUE(qnn_model_.Execute());
+  const auto data = qnn_model_.GetOutputData<std::int8_t>(output_idx);
+  ASSERT_TRUE(data.has_value());
+  // Identical input/output quantization makes PACK an exact reorder of bytes.
+  EXPECT_THAT(data.value(), testing::ElementsAreArray(expected));
 }
 
 }  // namespace
