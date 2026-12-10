@@ -18,13 +18,16 @@
 #include "litert/vendors/nvidia/trtllm/int2_gemv.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -396,6 +399,523 @@ TEST(Int2GemvTest, AdaptiveTilesMatchDefaultBitForBit) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// The one-launch rotated group (LiteRtNvidiaLaunchRotatedGroupFused) against
+// the launches it replaces: the rotation of each key
+// (LiteRtNvidiaLaunchRotatedLinearRotation) and the group GEMV.
+
+struct ScopedRotatedGroupFused {
+  explicit ScopedRotatedGroupFused(int32_t enabled) {
+    LiteRtNvidiaSetRotatedGroupFusedForTest(enabled);
+  }
+  ~ScopedRotatedGroupFused() { LiteRtNvidiaSetRotatedGroupFusedForTest(-1); }
+};
+
+struct ScopedRotatedGroupFusedDebug {
+  ScopedRotatedGroupFusedDebug(int32_t help_after, uint32_t skip_tile_mask) {
+    LiteRtNvidiaSetRotatedGroupFusedDebugForTest(help_after, skip_tile_mask);
+  }
+  ~ScopedRotatedGroupFusedDebug() {
+    LiteRtNvidiaSetRotatedGroupFusedDebugForTest(-1, 0);
+  }
+};
+
+struct FusedKeySpec {
+  int d;
+  int two_stage;
+  int tiles;  // 0: LiteRtNvidiaRotatedLinearRotationTiles
+};
+
+struct FusedMemberSpec {
+  int key;
+  int bit_width;
+  int output_size;
+  int centered;
+  int output_fp32;
+};
+
+constexpr size_t kFusedSmemBudget = size_t{44} * 1024;
+constexpr int kFusedStateWords = 4;
+
+// A rotated group of one activation row on the device. Everything a launch
+// writes exists twice: for the separate launches ("two") and for the fused
+// launch, whose rotated rows, tile ranges and outputs can be filled with NaN
+// bits first so that anything read too early, or not written, shows.
+class FusedGroup {
+ public:
+  FusedGroup(int input_size, const std::vector<FusedKeySpec>& keys,
+             const std::vector<FusedMemberSpec>& members, uint32_t seed,
+             void* shared_state = nullptr)
+      : input_size_(input_size) {
+    Random random{seed};
+    x_two_ = AllocateCuda(XBytes());
+    x_fused_ = AllocateCuda(XBytes());
+    for (const FusedKeySpec& spec : keys) {
+      Key key;
+      key.d = spec.d;
+      key.two_stage = spec.two_stage;
+      const LiteRtNvidiaRotatedLinearRotationShape shape = Shape(key);
+      key.tiles = spec.tiles > 0
+                      ? spec.tiles
+                      : LiteRtNvidiaRotatedLinearRotationTiles(&shape);
+      key.padded_tiles =
+          (key.tiles + kLiteRtNvidiaSubbyteGemvTileRangePad - 1) &
+          ~(kLiteRtNvidiaSubbyteGemvTileRangePad - 1);
+      const int m = input_size / spec.d;
+      key.rot_d =
+          Upload(RandomFloats(random, static_cast<size_t>(spec.d) * spec.d,
+                              std::sqrt(3.0f / spec.d)));
+      if (spec.two_stage != 0) {
+        key.rot_m = Upload(RandomFloats(random, static_cast<size_t>(m) * m,
+                                        std::sqrt(3.0f / m)));
+      }
+      key.rotated_two = AllocateCuda(RotatedBytes());
+      key.rotated_fused = AllocateCuda(RotatedBytes());
+      key.ranges_two = AllocateCuda(RangeBytes(key));
+      key.ranges_fused = AllocateCuda(RangeBytes(key));
+      keys_.push_back(std::move(key));
+    }
+    for (const FusedMemberSpec& spec : members) {
+      Member member;
+      member.spec = spec;
+      std::vector<uint8_t> weights(static_cast<size_t>(spec.output_size) *
+                                   input_size * spec.bit_width / 8);
+      for (uint8_t& byte : weights) {
+        random.Next();
+        byte = static_cast<uint8_t>(random.state >> 11);
+      }
+      member.weights = Upload(weights);
+      std::vector<float> scales(spec.output_size);
+      for (float& scale : scales) {
+        scale = (0.5f + 0.5f * std::fabs(random.Next())) /
+                (4.0f * std::sqrt(static_cast<float>(input_size)));
+      }
+      member.scales = Upload(scales);
+      member.out_bytes =
+          static_cast<size_t>(spec.output_size) *
+          (spec.output_fp32 != 0 ? sizeof(float) : sizeof(uint16_t));
+      member.out_two = AllocateCuda(member.out_bytes);
+      member.out_fused = AllocateCuda(member.out_bytes);
+      members_.push_back(std::move(member));
+    }
+    own_state_ = AllocateCuda(kFusedStateWords * sizeof(uint32_t));
+    EXPECT_EQ(
+        cudaMemset(own_state_.get(), 0, kFusedStateWords * sizeof(uint32_t)),
+        cudaSuccess);
+    state_ = shared_state != nullptr ? shared_state : own_state_.get();
+    EXPECT_EQ(LiteRtNvidiaRotatedGroupFusedStateBytes(),
+              kFusedStateWords * sizeof(uint32_t));
+
+    for (const Key& key : keys_) {
+      LiteRtNvidiaRotatedGroupKey fused = {};
+      fused.rot_d = static_cast<const float*>(key.rot_d.get());
+      fused.rot_m = static_cast<const float*>(key.rot_m.get());
+      fused.rotated = static_cast<float*>(key.rotated_fused.get());
+      fused.tile_ranges = static_cast<float*>(key.ranges_fused.get());
+      fused.d = key.d;
+      fused.two_stage = key.two_stage;
+      fused.tiles = key.tiles;
+      keys_fused_.push_back(fused);
+    }
+    for (const Member& member : members_) {
+      const Key& key = keys_[member.spec.key];
+      LiteRtNvidiaSubbyteGemvGroupMember gm = {};
+      gm.num_tiles = key.tiles;
+      gm.act_mode = kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8;
+      gm.packed_weights = static_cast<const uint8_t*>(member.weights.get());
+      gm.scales = member.scales.get();
+      gm.bit_width = member.spec.bit_width;
+      gm.output_size = member.spec.output_size;
+      gm.output_stride = member.spec.output_size;
+      gm.output_offset = 0;
+      gm.centered = member.spec.centered;
+      gm.output_fp32 = member.spec.output_fp32;
+      gm.activation = key.rotated_two.get();
+      gm.tile_ranges = static_cast<const float*>(key.ranges_two.get());
+      gm.output = member.out_two.get();
+      members_two_.push_back(gm);
+      gm.activation = key.rotated_fused.get();
+      gm.tile_ranges = static_cast<const float*>(key.ranges_fused.get());
+      gm.output = member.out_fused.get();
+      members_fused_.push_back(gm);
+    }
+    SetInput(seed * 2654435761u + 1u);
+  }
+
+  int input_size() const { return input_size_; }
+  int num_keys() const { return static_cast<int>(keys_.size()); }
+  int num_members() const { return static_cast<int>(members_.size()); }
+  int tiles() const {
+    int tiles = 0;
+    for (const Key& key : keys_) tiles += key.tiles;
+    return tiles;
+  }
+  size_t XBytes() const { return static_cast<size_t>(input_size_) * 2; }
+  void* x_two() const { return x_two_.get(); }
+  void* x_fused() const { return x_fused_.get(); }
+  void* out_two(int member) const { return members_[member].out_two.get(); }
+  void* out_fused(int member) const { return members_[member].out_fused.get(); }
+  size_t out_bytes(int member) const { return members_[member].out_bytes; }
+  void* state() const { return state_; }
+  const LiteRtNvidiaRotatedGroupKey* fused_keys() const {
+    return keys_fused_.data();
+  }
+  const LiteRtNvidiaSubbyteGemvGroupMember* fused_members() const {
+    return members_fused_.data();
+  }
+
+  // Whether the fused launch takes the group: at most 4 keys and 32 tiles,
+  // every key the vectorized swizzled rotation within the shared memory.
+  bool Supported() const {
+    if (keys_.size() > 4 || tiles() > 32) return false;
+    for (const Key& key : keys_) {
+      const LiteRtNvidiaRotatedLinearRotationShape shape = Shape(key);
+      LiteRtNvidiaRotatedLinearRotationPlan plan = {};
+      if (!LiteRtNvidiaPlanRotatedLinearRotation(
+              &shape, x_fused_.get(),
+              static_cast<const float*>(key.rot_d.get()),
+              static_cast<const float*>(key.rot_m.get()),
+              key.rotated_fused.get(), key.tiles, kFusedSmemBudget, &plan) ||
+          plan.swizzle == 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // The same row for both sets.
+  void SetInputBits(const std::vector<uint16_t>& bits) {
+    ASSERT_EQ(bits.size(), static_cast<size_t>(input_size_));
+    ASSERT_EQ(
+        cudaMemcpy(x_two_.get(), bits.data(), XBytes(), cudaMemcpyHostToDevice),
+        cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(x_fused_.get(), bits.data(), XBytes(),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+  }
+
+  void SetInput(uint32_t seed) {
+    Random random{seed | 1u};
+    std::vector<uint16_t> bits(input_size_);
+    for (uint16_t& value : bits) value = FloatToBf16Bits(2.0f * random.Next());
+    SetInputBits(bits);
+  }
+
+  // NaN bits into everything the fused launch is to write.
+  void Poison() {
+    for (const Key& key : keys_) {
+      ASSERT_EQ(cudaMemset(key.rotated_fused.get(), 0xff, RotatedBytes()),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemset(key.ranges_fused.get(), 0xff, RangeBytes(key)),
+                cudaSuccess);
+    }
+    for (const Member& member : members_) {
+      ASSERT_EQ(cudaMemset(member.out_fused.get(), 0xff, member.out_bytes),
+                cudaSuccess);
+    }
+  }
+
+  cudaError_t LaunchA(cudaStream_t stream) const {
+    for (const Key& key : keys_) {
+      const LiteRtNvidiaRotatedLinearRotationShape shape = Shape(key);
+      const cudaError_t status = LiteRtNvidiaLaunchRotatedLinearRotation(
+          &shape, x_two_.get(), static_cast<const float*>(key.rot_d.get()),
+          static_cast<const float*>(key.rot_m.get()), key.rotated_two.get(),
+          static_cast<float*>(key.ranges_two.get()), key.tiles, stream);
+      if (status != cudaSuccess) return status;
+    }
+    return cudaSuccess;
+  }
+
+  cudaError_t LaunchB(cudaStream_t stream) const {
+    return LiteRtNvidiaLaunchBf16SubbyteGemvGroup(
+        members_two_.data(), num_members(), 1, input_size_, stream);
+  }
+
+  cudaError_t LaunchTwo(cudaStream_t stream) const {
+    const cudaError_t status = LaunchA(stream);
+    if (status != cudaSuccess) return status;
+    return LaunchB(stream);
+  }
+
+  cudaError_t LaunchFused(cudaStream_t stream) const {
+    return LiteRtNvidiaLaunchRotatedGroupFused(
+        x_fused_.get(), keys_fused_.data(), num_keys(), members_fused_.data(),
+        num_members(), 1, input_size_, state_, stream);
+  }
+
+  std::vector<uint32_t> State() const {
+    std::vector<uint32_t> words(kFusedStateWords, 0xdeadbeefu);
+    EXPECT_EQ(
+        cudaMemcpy(words.data(), state_, kFusedStateWords * sizeof(uint32_t),
+                   cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    return words;
+  }
+
+  // The fused launch's rotated rows, tile ranges and outputs are those of
+  // the separate launches, bit for bit. Waits for the device first.
+  void ExpectFusedMatchesTwo() const {
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    for (size_t k = 0; k < keys_.size(); ++k) {
+      const Key& key = keys_[k];
+      EXPECT_TRUE(SameBytes(key.rotated_two.get(), key.rotated_fused.get(),
+                            RotatedBytes()))
+          << "rotated row of key " << k;
+      EXPECT_TRUE(SameBytes(key.ranges_two.get(), key.ranges_fused.get(),
+                            RangeBytes(key)))
+          << "tile ranges of key " << k;
+    }
+    for (size_t m = 0; m < members_.size(); ++m) {
+      const Member& member = members_[m];
+      EXPECT_TRUE(SameBytes(member.out_two.get(), member.out_fused.get(),
+                            member.out_bytes))
+          << "output of member " << m;
+    }
+  }
+
+  // The outputs of member `member` from the separate launches.
+  std::vector<uint8_t> OutTwoBytes(int member) const {
+    return Download(members_[member].out_two.get(), members_[member].out_bytes);
+  }
+
+ private:
+  struct Key {
+    int d = 0;
+    int two_stage = 0;
+    int tiles = 0;
+    int padded_tiles = 0;
+    CudaAllocation rot_d;
+    CudaAllocation rot_m;
+    CudaAllocation rotated_two;
+    CudaAllocation rotated_fused;
+    CudaAllocation ranges_two;
+    CudaAllocation ranges_fused;
+  };
+  struct Member {
+    FusedMemberSpec spec = {};
+    CudaAllocation weights;
+    CudaAllocation scales;
+    size_t out_bytes = 0;
+    CudaAllocation out_two;
+    CudaAllocation out_fused;
+  };
+
+  LiteRtNvidiaRotatedLinearRotationShape Shape(const Key& key) const {
+    return {1, input_size_, key.d, key.two_stage,
+            kLiteRtNvidiaRotatedLinearRotationOutFp32};
+  }
+  size_t RotatedBytes() const {
+    return static_cast<size_t>(input_size_) * sizeof(float);
+  }
+  static size_t RangeBytes(const Key& key) {
+    return static_cast<size_t>(key.padded_tiles) * 2 * sizeof(float);
+  }
+  static std::vector<float> RandomFloats(Random& random, size_t count,
+                                         float scale) {
+    std::vector<float> values(count);
+    for (float& value : values) value = scale * random.Next();
+    return values;
+  }
+  template <typename T>
+  static CudaAllocation Upload(const std::vector<T>& values) {
+    CudaAllocation device = AllocateCuda(values.size() * sizeof(T));
+    EXPECT_EQ(cudaMemcpy(device.get(), values.data(), values.size() * sizeof(T),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    return device;
+  }
+  static std::vector<uint8_t> Download(const void* device, size_t bytes) {
+    std::vector<uint8_t> host(bytes);
+    EXPECT_EQ(cudaMemcpy(host.data(), device, bytes, cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    return host;
+  }
+  static bool SameBytes(const void* a, const void* b, size_t bytes) {
+    return Download(a, bytes) == Download(b, bytes);
+  }
+
+  int input_size_;
+  CudaAllocation x_two_;
+  CudaAllocation x_fused_;
+  std::vector<Key> keys_;
+  std::vector<Member> members_;
+  CudaAllocation own_state_;
+  void* state_ = nullptr;
+  std::vector<LiteRtNvidiaRotatedGroupKey> keys_fused_;
+  std::vector<LiteRtNvidiaSubbyteGemvGroupMember> members_two_;
+  std::vector<LiteRtNvidiaSubbyteGemvGroupMember> members_fused_;
+};
+
+// Waits for the streams' work. Past the deadline the process ends with a
+// message instead of the test hanging until its timeout: launches that never
+// finish cannot be cancelled.
+void AwaitStreamsOrDie(const std::vector<cudaStream_t>& streams,
+                       std::chrono::steady_clock::time_point deadline) {
+  for (;;) {
+    bool busy = false;
+    for (cudaStream_t stream : streams) {
+      const cudaError_t status = cudaStreamQuery(stream);
+      if (status == cudaErrorNotReady) {
+        busy = true;
+      } else {
+        ASSERT_EQ(status, cudaSuccess);
+      }
+    }
+    if (!busy) return;
+    if (std::chrono::steady_clock::now() > deadline) {
+      std::fprintf(stderr,
+                   "Fused launches did not finish before the deadline.\n");
+      std::fflush(stderr);
+      std::abort();
+    }
+    std::this_thread::sleep_for(std::chrono::microseconds(200));
+  }
+}
+
+// Microseconds per call of `launch`: stream launches, and the same calls
+// replayed in a CUDA graph (as TensorRT-RTX runs an engine).
+struct FusedTiming {
+  float stream_us = 0.0f;
+  float graph_us = 0.0f;
+};
+
+FusedTiming TimeLaunches(
+    const std::function<cudaError_t(cudaStream_t)>& launch) {
+  FusedTiming timing;
+  cudaStream_t stream = nullptr;
+  EXPECT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  for (int i = 0; i < 50; ++i) EXPECT_EQ(launch(stream), cudaSuccess);
+  EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  cudaEvent_t start = nullptr;
+  cudaEvent_t stop = nullptr;
+  EXPECT_EQ(cudaEventCreate(&start), cudaSuccess);
+  EXPECT_EQ(cudaEventCreate(&stop), cudaSuccess);
+  constexpr int kIterations = 200;
+  EXPECT_EQ(cudaEventRecord(start, stream), cudaSuccess);
+  for (int i = 0; i < kIterations; ++i) {
+    EXPECT_EQ(launch(stream), cudaSuccess);
+  }
+  EXPECT_EQ(cudaEventRecord(stop, stream), cudaSuccess);
+  EXPECT_EQ(cudaEventSynchronize(stop), cudaSuccess);
+  float ms = 0.0f;
+  EXPECT_EQ(cudaEventElapsedTime(&ms, start, stop), cudaSuccess);
+  timing.stream_us = ms * 1000.0f / kIterations;
+
+  constexpr int kGraphCalls = 20;
+  cudaGraph_t graph = nullptr;
+  EXPECT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal),
+            cudaSuccess);
+  cudaError_t captured = cudaSuccess;
+  for (int i = 0; i < kGraphCalls && captured == cudaSuccess; ++i) {
+    captured = launch(stream);
+  }
+  EXPECT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+  EXPECT_EQ(captured, cudaSuccess);
+  cudaGraphExec_t exec = nullptr;
+  EXPECT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+  for (int i = 0; i < 5; ++i) {
+    EXPECT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+  }
+  EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  constexpr int kGraphIterations = 20;
+  EXPECT_EQ(cudaEventRecord(start, stream), cudaSuccess);
+  for (int i = 0; i < kGraphIterations; ++i) {
+    EXPECT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+  }
+  EXPECT_EQ(cudaEventRecord(stop, stream), cudaSuccess);
+  EXPECT_EQ(cudaEventSynchronize(stop), cudaSuccess);
+  float graph_ms = 0.0f;
+  EXPECT_EQ(cudaEventElapsedTime(&graph_ms, start, stop), cudaSuccess);
+  timing.graph_us = graph_ms * 1000.0f / (kGraphIterations * kGraphCalls);
+  EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+  EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  EXPECT_EQ(cudaEventDestroy(start), cudaSuccess);
+  EXPECT_EQ(cudaEventDestroy(stop), cudaSuccess);
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+  return timing;
+}
+
+// The fused launch of decode-shaped groups against the rotation launch and
+// the group GEMV launch it replaces, in three rounds (the order of a round
+// alternates). `helped` is the count of column tiles that GEMV blocks computed
+// in place of tile CTAs: 0 unless the device left tile CTAs waiting.
+void TimeFusedGroups() {
+  struct TimedGroup {
+    const char* name;
+    int input_size;
+    std::vector<FusedKeySpec> keys;
+    std::vector<FusedMemberSpec> members;
+  };
+  const TimedGroup groups[] = {
+      {"[2048] 2st d64 -> i4 2048", 2048, {{64, 1, 0}}, {{0, 4, 2048, 0, 0}}},
+      {"[2048] 2st d64 -> i4 128", 2048, {{64, 1, 0}}, {{0, 4, 128, 0, 0}}},
+      {"[2048] 2st d64 -> i4 256", 2048, {{64, 1, 0}}, {{0, 4, 256, 0, 0}}},
+      {"[2048] 2st d64 -> i8 1280", 2048, {{64, 1, 0}}, {{0, 8, 1280, 0, 0}}},
+      {"[2048] 2st d64 -> i2c 4096", 2048, {{64, 1, 0}}, {{0, 2, 4096, 1, 0}}},
+      {"[2048] 1st d64 -> i4 2048", 2048, {{64, 0, 0}}, {{0, 4, 2048, 0, 0}}},
+      {"[2048] 2st d64 -> 3 mixed",
+       2048,
+       {{64, 1, 0}},
+       {{0, 2, 1024, 1, 0}, {0, 4, 512, 0, 0}, {0, 8, 256, 0, 0}}},
+      {"[4096] 2st d64 -> i4 1024", 4096, {{64, 1, 0}}, {{0, 4, 1024, 0, 0}}},
+      {"[4096] 2st d64 -> i8 264", 4096, {{64, 1, 0}}, {{0, 8, 264, 0, 0}}},
+      {"[1024] 2st d32 -> i4 4096", 1024, {{32, 1, 0}}, {{0, 4, 4096, 0, 0}}},
+      {"[2048] 2 keys -> 2 x i4",
+       2048,
+       {{64, 1, 0}, {64, 0, 0}},
+       {{0, 4, 1024, 0, 0}, {1, 4, 1024, 0, 0}}},
+  };
+  std::printf(
+      "fused rotated group, us per group (stream / graph), 3 rounds:\n");
+  uint32_t seed = 777u;
+  for (const TimedGroup& g : groups) {
+    FusedGroup group(g.input_size, g.keys, g.members, ++seed);
+    ASSERT_TRUE(group.Supported()) << g.name;
+    const uint32_t helped_before = group.State()[2];
+    const auto only_a = [&](cudaStream_t stream) {
+      return group.LaunchA(stream);
+    };
+    const auto only_b = [&](cudaStream_t stream) {
+      return group.LaunchB(stream);
+    };
+    const FusedTiming t_a = TimeLaunches(only_a);
+    const FusedTiming t_b = TimeLaunches(only_b);
+    std::printf("fused_group %-28s A=%5.2f/%5.2f  B=%5.2f/%5.2f\n", g.name,
+                t_a.stream_us, t_a.graph_us, t_b.stream_us, t_b.graph_us);
+    const auto two = [&](cudaStream_t stream) {
+      return group.LaunchTwo(stream);
+    };
+    const auto fused = [&](cudaStream_t stream) {
+      return group.LaunchFused(stream);
+    };
+    for (int round = 0; round < 3; ++round) {
+      FusedTiming t_two;
+      FusedTiming t_fused;
+      if (round % 2 == 0) {
+        t_two = TimeLaunches(two);
+        t_fused = TimeLaunches(fused);
+      } else {
+        t_fused = TimeLaunches(fused);
+        t_two = TimeLaunches(two);
+      }
+      std::printf(
+          "fused_group %-28s tiles=%2d A+B %7.2f / %7.2f  fused %7.2f / %7.2f"
+          "  ratio %.2f / %.2f\n",
+          g.name, group.tiles(), t_two.stream_us, t_two.graph_us,
+          t_fused.stream_us, t_fused.graph_us,
+          t_fused.stream_us / t_two.stream_us,
+          t_fused.graph_us / t_two.graph_us);
+    }
+    group.ExpectFusedMatchesTwo();
+    const std::vector<uint32_t> state = group.State();
+    EXPECT_EQ(state[0], 0u);
+    EXPECT_EQ(state[1], 0u);
+    std::printf("fused_group %-28s helped=%u\n", g.name,
+                state[2] - helped_before);
+  }
+}
+
 TEST(Int2GemvTest, TimesSubbyteGemvShapes) {
   if (std::getenv("INT2_GEMV_TIMING") == nullptr) {
     GTEST_SKIP() << "Set INT2_GEMV_TIMING=1 on a capable GPU.";
@@ -648,6 +1168,8 @@ TEST(Int2GemvTest, TimesSubbyteGemvShapes) {
                                                     nullptr);
     });
   }
+
+  ASSERT_NO_FATAL_FAILURE(TimeFusedGroups());
 }
 
 TEST(Int2GemvTest, GroupGemvPlainMatchesSingleLaunchesBitForBit) {
@@ -2251,6 +2773,563 @@ TEST(Int2GemvTest, GroupGemvDynamicInt8Fp32OutputMatchesPreRoundingBitForBit) {
         LiteRtNvidiaLaunchBf16SubbyteGemvGroup(&bad, 1, rows, kInput, nullptr),
         cudaErrorInvalidValue);
   }
+}
+
+// Runs the separate launches and the fused launch of `group` on `stream` for
+// the row it holds and compares everything they write; the state is left
+// zero.
+void CheckFusedGroup(FusedGroup& group, cudaStream_t stream) {
+  ASSERT_NO_FATAL_FAILURE(group.Poison());
+  ASSERT_EQ(group.LaunchTwo(stream), cudaSuccess);
+  ASSERT_EQ(group.LaunchFused(stream), cudaSuccess);
+  ASSERT_NO_FATAL_FAILURE(group.ExpectFusedMatchesTwo());
+  const std::vector<uint32_t> state = group.State();
+  EXPECT_EQ(state[0], 0u) << "done mask";
+  EXPECT_EQ(state[1], 0u) << "exit count";
+}
+
+TEST(Int2GemvTest, RotatedGroupFusedMatchesTwoLaunchesBitForBit) {
+  ScopedRotatedGroupFused enabled(1);
+  int supported = 0;
+  int declined = 0;
+  uint32_t seed = 20261u;
+
+  // Every rotation shape with one- and two-stage keys, the default tiles, and
+  // members of all three widths (a centered INT2 one, an FP32 output).
+  for (const int input_size : {256, 1024, 2048, 4096, 8192}) {
+    for (const int d : {32, 64, 128, 256}) {
+      if (input_size % d != 0) continue;
+      for (const int two_stage : {0, 1}) {
+        const LiteRtNvidiaRotatedLinearRotationShape shape = {
+            1, input_size, d, two_stage,
+            kLiteRtNvidiaRotatedLinearRotationOutFp32};
+        if (!LiteRtNvidiaRotatedLinearRotationSupports(&shape)) continue;
+        SCOPED_TRACE(::testing::Message() << "in=" << input_size << " d=" << d
+                                          << " two_stage=" << two_stage);
+        FusedGroup group(
+            input_size, {{d, two_stage, 0}},
+            {{0, 2, 257, 1, 0}, {0, 4, 96, 0, 1}, {0, 8, 40, 0, 0}}, ++seed);
+        if (!group.Supported()) {
+          ++declined;
+          EXPECT_EQ(group.LaunchFused(nullptr), cudaErrorNotSupported);
+          continue;
+        }
+        ++supported;
+        ASSERT_NO_FATAL_FAILURE(CheckFusedGroup(group, nullptr));
+      }
+    }
+  }
+  // The default tiles of d = 256 at 8192 inputs are 64, beyond the done
+  // mask; an odd m of a two-stage key is not the vectorized rotation.
+  EXPECT_GE(supported, 24);
+  EXPECT_GE(declined, 1);
+
+  // 128- and 256-thread blocks: every block width, every uniform weight
+  // width (centered for INT2), one tile, the default and the most.
+  for (const int input_size : {2048, 4096}) {
+    for (const int opb : {1, 2, 4, 8}) {
+      ScopedOutputsPerBlock forced(opb);
+      for (const int bits : {2, 4, 8}) {
+        for (const int tiles : {1, 0, 16}) {
+          SCOPED_TRACE(::testing::Message()
+                       << "in=" << input_size << " opb=" << opb
+                       << " bits=" << bits << " tiles=" << tiles);
+          FusedGroup group(
+              input_size, {{64, input_size == 2048 ? 1 : 0, tiles}},
+              {{0, bits, 523, bits == 2 ? 1 : 0, bits == 4 ? 1 : 0}}, ++seed);
+          ASSERT_TRUE(group.Supported());
+          ASSERT_NO_FATAL_FAILURE(CheckFusedGroup(group, nullptr));
+        }
+      }
+    }
+  }
+
+  // Two to four keys of one row, members over each; 32 tiles fill the mask.
+  {
+    SCOPED_TRACE("2 keys");
+    FusedGroup group(2048, {{64, 1, 0}, {32, 0, 0}},
+                     {{0, 4, 300, 0, 0}, {1, 2, 200, 1, 0}, {1, 8, 64, 0, 1}},
+                     ++seed);
+    ASSERT_TRUE(group.Supported());
+    ASSERT_NO_FATAL_FAILURE(CheckFusedGroup(group, nullptr));
+  }
+  {
+    SCOPED_TRACE("3 keys");
+    FusedGroup group(4096, {{64, 1, 5}, {128, 0, 7}, {256, 1, 3}},
+                     {{2, 4, 130, 0, 0}, {0, 4, 70, 0, 0}, {1, 4, 9, 0, 0}},
+                     ++seed);
+    ASSERT_TRUE(group.Supported());
+    ASSERT_NO_FATAL_FAILURE(CheckFusedGroup(group, nullptr));
+  }
+  {
+    SCOPED_TRACE("4 keys, 32 tiles");
+    FusedGroup group(2048, {{64, 1, 8}, {32, 0, 8}, {128, 1, 8}, {64, 0, 8}},
+                     {{3, 2, 100, 1, 0},
+                      {2, 4, 100, 0, 0},
+                      {1, 8, 100, 0, 0},
+                      {0, 4, 100, 0, 1}},
+                     ++seed);
+    ASSERT_EQ(group.tiles(), 32);
+    ASSERT_TRUE(group.Supported());
+    ASSERT_NO_FATAL_FAILURE(CheckFusedGroup(group, nullptr));
+  }
+  // More members than a launch holds: the rest are a group launch behind it.
+  {
+    SCOPED_TRACE("11 members");
+    std::vector<FusedMemberSpec> members;
+    for (int i = 0; i < 11; ++i) {
+      const int bits = i % 3 == 0 ? 2 : (i % 3 == 1 ? 4 : 8);
+      members.push_back(
+          {i % 2, bits, 33 + 17 * i, bits == 2 ? 1 : 0, i % 4 == 3});
+    }
+    FusedGroup group(2048, {{64, 1, 0}, {128, 0, 0}}, members, ++seed);
+    ASSERT_TRUE(group.Supported());
+    ASSERT_NO_FATAL_FAILURE(CheckFusedGroup(group, nullptr));
+  }
+
+  // Rows whose quantizer is degenerate or whose values are not finite.
+  {
+    FusedGroup group(2048, {{64, 1, 0}},
+                     {{0, 2, 257, 1, 0}, {0, 4, 96, 0, 1}, {0, 8, 40, 0, 0}},
+                     ++seed);
+    ASSERT_TRUE(group.Supported());
+    std::vector<uint16_t> row(2048, 0);
+    {
+      SCOPED_TRACE("all-zero row");
+      group.SetInputBits(row);
+      ASSERT_NO_FATAL_FAILURE(CheckFusedGroup(group, nullptr));
+    }
+    {
+      SCOPED_TRACE("negative zeros");
+      for (size_t i = 0; i < row.size(); i += 3) row[i] = 0x8000u;
+      group.SetInputBits(row);
+      ASSERT_NO_FATAL_FAILURE(CheckFusedGroup(group, nullptr));
+    }
+    {
+      SCOPED_TRACE("an infinity and a NaN");
+      Random random{99u};
+      for (uint16_t& value : row) value = FloatToBf16Bits(random.Next());
+      row[17] = 0x7f80u;
+      row[1033] = 0x7fc0u;
+      group.SetInputBits(row);
+      ASSERT_NO_FATAL_FAILURE(CheckFusedGroup(group, nullptr));
+    }
+  }
+}
+
+// GEMV blocks compute the tiles of tile CTAs that are not running, and the
+// result is that of the separate launches whoever computes a tile.
+TEST(Int2GemvTest, RotatedGroupFusedHelpPathBitExact) {
+  ScopedRotatedGroupFused enabled(1);
+  uint32_t seed = 4242u;
+  struct HelpCase {
+    int input_size;
+    std::vector<FusedKeySpec> keys;
+    std::vector<FusedMemberSpec> members;
+  };
+  const HelpCase cases[] = {
+      {2048, {{64, 1, 0}}, {{0, 4, 2048, 0, 0}, {0, 2, 300, 1, 0}}},
+      {4096,
+       {{64, 1, 0}, {128, 0, 8}},
+       {{0, 8, 264, 0, 0}, {1, 4, 1024, 0, 1}}},
+      {1024, {{32, 0, 0}}, {{0, 4, 9, 0, 0}}},
+  };
+  for (const HelpCase& c : cases) {
+    FusedGroup group(c.input_size, c.keys, c.members, ++seed);
+    ASSERT_TRUE(group.Supported());
+    const uint32_t all =
+        group.tiles() == 32 ? 0xffffffffu : (1u << group.tiles()) - 1u;
+    // No tile CTA runs, one does not, every other one does not.
+    for (const uint32_t skip :
+         {all, 1u << (group.tiles() / 2), 0x55555555u & all}) {
+      for (const int32_t help_after : {0, 3, -1}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "in=" << c.input_size << " skip=" << skip
+                     << " help_after=" << help_after);
+        ScopedRotatedGroupFusedDebug debug(help_after, skip);
+        const uint32_t helped_before = group.State()[2];
+        group.SetInput(++seed);
+        ASSERT_NO_FATAL_FAILURE(CheckFusedGroup(group, nullptr));
+        uint32_t skipped = 0;
+        for (uint32_t bits = skip; bits != 0; bits &= bits - 1) ++skipped;
+        EXPECT_GE(group.State()[2] - helped_before, skipped);
+      }
+    }
+    // Blocks that do not wait at all compute tiles alongside the tile CTAs.
+    {
+      SCOPED_TRACE(::testing::Message() << "in=" << c.input_size << " eager");
+      ScopedRotatedGroupFusedDebug debug(0, 0);
+      for (int i = 0; i < 20; ++i) {
+        group.SetInput(++seed);
+        ASSERT_NO_FATAL_FAILURE(CheckFusedGroup(group, nullptr));
+      }
+    }
+  }
+}
+
+// A thousand launches on one state without a wait in between: each leaves the
+// mask and the exit count zero for the next.
+TEST(Int2GemvTest, RotatedGroupFusedStateSelfResets) {
+  ScopedRotatedGroupFused enabled(1);
+  FusedGroup group(2048, {{64, 1, 0}, {64, 0, 0}},
+                   {{0, 4, 700, 0, 0}, {1, 2, 300, 1, 0}}, 31337u);
+  ASSERT_TRUE(group.Supported());
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  ASSERT_NO_FATAL_FAILURE(group.Poison());
+  ASSERT_EQ(group.LaunchTwo(stream), cudaSuccess);
+  for (int i = 0; i < 1000; ++i) {
+    ASSERT_EQ(group.LaunchFused(stream), cudaSuccess);
+  }
+  ASSERT_NO_FATAL_FAILURE(group.ExpectFusedMatchesTwo());
+  const std::vector<uint32_t> state = group.State();
+  EXPECT_EQ(state[0], 0u);
+  EXPECT_EQ(state[1], 0u);
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+// A chain of fused launches captured in a CUDA graph, each group's first
+// output the next group's row, replayed with a new row each time: every
+// replay is the chain of separate launches, bit for bit. The last two groups
+// share one state, in sequence.
+TEST(Int2GemvTest, RotatedGroupFusedGraphCaptureMultiReplay) {
+  ScopedRotatedGroupFused enabled(1);
+  constexpr int kInput = 1024;
+  constexpr int kGroups = 10;
+  constexpr int kReplays = 200;
+  CudaAllocation shared_state =
+      AllocateCuda(kFusedStateWords * sizeof(uint32_t));
+  ASSERT_EQ(
+      cudaMemset(shared_state.get(), 0, kFusedStateWords * sizeof(uint32_t)),
+      cudaSuccess);
+  std::vector<std::unique_ptr<FusedGroup>> groups;
+  for (int i = 0; i < kGroups; ++i) {
+    // Member 0 is the BF16 row of the next group.
+    const std::vector<FusedKeySpec> keys =
+        i % 3 == 2
+            ? std::vector<FusedKeySpec>{{64, 1, 0}, {32, 0, 0}}
+            : std::vector<FusedKeySpec>{{i % 2 == 0 ? 64 : 32, i % 2, 0}};
+    std::vector<FusedMemberSpec> members = {
+        {0, i % 2 == 0 ? 4 : 8, kInput, 0, 0}};
+    if (i % 3 == 2) members.push_back({1, 2, 77, 1, 0});
+    groups.push_back(std::make_unique<FusedGroup>(
+        kInput, keys, members, 5000u + i,
+        i >= kGroups - 2 ? shared_state.get() : nullptr));
+    ASSERT_TRUE(groups.back()->Supported()) << i;
+  }
+
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  const auto chain = [&](bool fused) -> cudaError_t {
+    for (int i = 0; i < kGroups; ++i) {
+      FusedGroup& group = *groups[i];
+      cudaError_t status =
+          fused ? group.LaunchFused(stream) : group.LaunchTwo(stream);
+      if (status != cudaSuccess) return status;
+      if (i + 1 < kGroups) {
+        FusedGroup& next = *groups[i + 1];
+        status =
+            cudaMemcpyAsync(fused ? next.x_fused() : next.x_two(),
+                            fused ? group.out_fused(0) : group.out_two(0),
+                            next.XBytes(), cudaMemcpyDeviceToDevice, stream);
+        if (status != cudaSuccess) return status;
+      }
+    }
+    return cudaSuccess;
+  };
+
+  cudaGraph_t graph = nullptr;
+  ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal),
+            cudaSuccess);
+  const cudaError_t captured = chain(/*fused=*/true);
+  ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+  ASSERT_EQ(captured, cudaSuccess);
+  cudaGraphExec_t exec = nullptr;
+  ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+
+  for (int replay = 0; replay < kReplays; ++replay) {
+    SCOPED_TRACE(::testing::Message() << "replay " << replay);
+    for (const auto& group : groups) {
+      ASSERT_NO_FATAL_FAILURE(group->Poison());
+    }
+    groups[0]->SetInput(900u + replay);
+    ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+    ASSERT_EQ(chain(/*fused=*/false), cudaSuccess);
+    for (const auto& group : groups) {
+      ASSERT_NO_FATAL_FAILURE(group->ExpectFusedMatchesTwo());
+      const std::vector<uint32_t> state = group->State();
+      ASSERT_EQ(state[0], 0u);
+      ASSERT_EQ(state[1], 0u);
+    }
+  }
+  // The chain carried values, not NaN or infinities, to its end.
+  const std::vector<uint8_t> last = groups.back()->OutTwoBytes(0);
+  int finite = 0;
+  int distinct = 0;
+  for (size_t i = 0; i + 1 < last.size(); i += 2) {
+    const uint16_t bits = static_cast<uint16_t>(last[i] | (last[i + 1] << 8));
+    if (std::isfinite(Bf16BitsToFloat(bits))) ++finite;
+    if (i >= 2 && (last[i] != last[i - 2] || last[i + 1] != last[i - 1])) {
+      ++distinct;
+    }
+  }
+  EXPECT_EQ(finite, kInput);
+  EXPECT_GT(distinct, kInput / 2);
+
+  EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+  EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+// Fused launches on two streams at once, their grids together far more CTAs
+// than the device holds, with long launches of another kernel on a third
+// stream: nothing waits for a CTA that is not running, so everything
+// finishes (the test ends the process after 60 seconds instead of hanging),
+// and the results are those of the separate launches. Then the same from two
+// captured graphs.
+TEST(Int2GemvTest, RotatedGroupFusedConcurrentStreamsNoHang) {
+  ScopedRotatedGroupFused enabled(1);
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  // 256-thread CTAs: 16 + 768 and 20 + 1024 of them.
+  FusedGroup a(4096, {{64, 1, 0}}, {{0, 4, 4096, 0, 0}, {0, 8, 2048, 0, 0}},
+               1u);
+  FusedGroup b(4096, {{64, 1, 0}, {128, 0, 4}},
+               {{0, 2, 4096, 1, 0}, {1, 4, 4096, 0, 1}}, 2u);
+  ASSERT_TRUE(a.Supported());
+  ASSERT_TRUE(b.Supported());
+  ASSERT_NO_FATAL_FAILURE(a.Poison());
+  ASSERT_NO_FATAL_FAILURE(b.Poison());
+  ASSERT_EQ(a.LaunchTwo(nullptr), cudaSuccess);
+  ASSERT_EQ(b.LaunchTwo(nullptr), cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+  // The long launches: the unfused prologue over 1024 rows of 8192.
+  constexpr int kLongRows = 1024;
+  constexpr int kLongInput = 8192;
+  CudaAllocation long_x = AllocateCuda(size_t{kLongRows} * kLongInput * 2);
+  CudaAllocation long_out = AllocateCuda(size_t{kLongRows} * kLongInput * 2);
+  CudaAllocation long_rot = AllocateCuda(size_t{256} * 256 * 4);
+  ASSERT_EQ(cudaMemset(long_x.get(), 0x3c, size_t{kLongRows} * kLongInput * 2),
+            cudaSuccess);
+  ASSERT_EQ(cudaMemset(long_rot.get(), 0, size_t{256} * 256 * 4), cudaSuccess);
+  const LiteRtNvidiaRotatedLinearPrologueShape long_shape = {
+      kLongRows,
+      kLongInput,
+      256,
+      0,
+      kLiteRtNvidiaRotatedLinearQuantMain,
+      kLiteRtNvidiaRotatedLinearEmitDequantized};
+
+  cudaStream_t stream_a = nullptr;
+  cudaStream_t stream_b = nullptr;
+  cudaStream_t stream_long = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream_a), cudaSuccess);
+  ASSERT_EQ(cudaStreamCreate(&stream_b), cudaSuccess);
+  ASSERT_EQ(cudaStreamCreate(&stream_long), cudaSuccess);
+  const std::vector<cudaStream_t> streams = {stream_a, stream_b, stream_long};
+
+  constexpr int kBatches = 50;
+  constexpr int kPerBatch = 100;
+  for (int batch = 0; batch < kBatches; ++batch) {
+    ASSERT_EQ(LiteRtNvidiaLaunchRotatedLinearPrologue(
+                  &long_shape, long_x.get(),
+                  static_cast<const float*>(long_rot.get()), nullptr,
+                  long_out.get(), nullptr, nullptr, stream_long),
+              cudaSuccess);
+    for (int i = 0; i < kPerBatch; ++i) {
+      ASSERT_EQ(a.LaunchFused(stream_a), cudaSuccess);
+      ASSERT_EQ(b.LaunchFused(stream_b), cudaSuccess);
+    }
+    ASSERT_NO_FATAL_FAILURE(AwaitStreamsOrDie(streams, deadline));
+  }
+  ASSERT_NO_FATAL_FAILURE(a.ExpectFusedMatchesTwo());
+  ASSERT_NO_FATAL_FAILURE(b.ExpectFusedMatchesTwo());
+
+  // Two captured graphs of fused launches, launched on the two streams.
+  constexpr int kGraphCalls = 10;
+  cudaGraph_t graphs[2] = {nullptr, nullptr};
+  cudaGraphExec_t execs[2] = {nullptr, nullptr};
+  FusedGroup* const groups[2] = {&a, &b};
+  for (int g = 0; g < 2; ++g) {
+    ASSERT_EQ(cudaStreamBeginCapture(streams[g], cudaStreamCaptureModeGlobal),
+              cudaSuccess);
+    cudaError_t captured = cudaSuccess;
+    for (int i = 0; i < kGraphCalls && captured == cudaSuccess; ++i) {
+      captured = groups[g]->LaunchFused(streams[g]);
+    }
+    ASSERT_EQ(cudaStreamEndCapture(streams[g], &graphs[g]), cudaSuccess);
+    ASSERT_EQ(captured, cudaSuccess);
+    ASSERT_EQ(cudaGraphInstantiate(&execs[g], graphs[g], 0), cudaSuccess);
+  }
+  ASSERT_NO_FATAL_FAILURE(a.Poison());
+  ASSERT_NO_FATAL_FAILURE(b.Poison());
+  for (int batch = 0; batch < 20; ++batch) {
+    ASSERT_EQ(LiteRtNvidiaLaunchRotatedLinearPrologue(
+                  &long_shape, long_x.get(),
+                  static_cast<const float*>(long_rot.get()), nullptr,
+                  long_out.get(), nullptr, nullptr, stream_long),
+              cudaSuccess);
+    for (int i = 0; i < 10; ++i) {
+      ASSERT_EQ(cudaGraphLaunch(execs[0], stream_a), cudaSuccess);
+      ASSERT_EQ(cudaGraphLaunch(execs[1], stream_b), cudaSuccess);
+    }
+    ASSERT_NO_FATAL_FAILURE(AwaitStreamsOrDie(streams, deadline));
+  }
+  ASSERT_NO_FATAL_FAILURE(a.ExpectFusedMatchesTwo());
+  ASSERT_NO_FATAL_FAILURE(b.ExpectFusedMatchesTwo());
+  for (FusedGroup* group : groups) {
+    const std::vector<uint32_t> state = group->State();
+    EXPECT_EQ(state[0], 0u);
+    EXPECT_EQ(state[1], 0u);
+    std::printf("concurrent fused launches: %d tiles, helped=%u\n",
+                group->tiles(), state[2]);
+  }
+  for (int g = 0; g < 2; ++g) {
+    EXPECT_EQ(cudaGraphExecDestroy(execs[g]), cudaSuccess);
+    EXPECT_EQ(cudaGraphDestroy(graphs[g]), cudaSuccess);
+  }
+  for (cudaStream_t stream : streams) {
+    EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+  }
+}
+
+// Where the fused launch does not apply it launches nothing and says so.
+TEST(Int2GemvTest, RotatedGroupFusedDeclinesWithoutLaunching) {
+  ScopedRotatedGroupFused enabled(1);
+  const std::vector<FusedMemberSpec> members = {{0, 4, 64, 0, 0}};
+
+  // Nothing was launched: what the launch would write still holds the NaN
+  // bits, and the state is zero.
+  const auto expect_untouched = [](FusedGroup& group) {
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    for (int m = 0; m < group.num_members(); ++m) {
+      std::vector<uint8_t> out(group.out_bytes(m));
+      ASSERT_EQ(cudaMemcpy(out.data(), group.out_fused(m), out.size(),
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      EXPECT_EQ(std::count(out.begin(), out.end(), 0xff),
+                static_cast<std::ptrdiff_t>(out.size()));
+    }
+    const std::vector<uint32_t> state = group.State();
+    EXPECT_EQ(state[0], 0u);
+    EXPECT_EQ(state[1], 0u);
+    EXPECT_EQ(state[2], 0u);
+  };
+  const auto launch =
+      [](FusedGroup& group, const LiteRtNvidiaRotatedGroupKey* keys,
+         int num_keys, const LiteRtNvidiaSubbyteGemvGroupMember* group_members,
+         int num_members, int rows, void* state) {
+        return LiteRtNvidiaLaunchRotatedGroupFused(
+            group.x_fused(), keys, num_keys, group_members, num_members, rows,
+            group.input_size(), state, nullptr);
+      };
+
+  FusedGroup group(1024, {{64, 1, 0}}, members, 11u);
+  ASSERT_TRUE(group.Supported());
+  ASSERT_NO_FATAL_FAILURE(group.Poison());
+  const LiteRtNvidiaRotatedGroupKey* keys = group.fused_keys();
+  const LiteRtNvidiaSubbyteGemvGroupMember* gm = group.fused_members();
+
+  // More rows than one, no state, the switch off.
+  for (int rows = 2; rows <= kLiteRtNvidiaSubbyteGemvMaxRows; ++rows) {
+    EXPECT_EQ(launch(group, keys, 1, gm, 1, rows, group.state()),
+              cudaErrorNotSupported);
+  }
+  EXPECT_EQ(launch(group, keys, 1, gm, 1, 1, nullptr), cudaErrorNotSupported);
+  {
+    ScopedRotatedGroupFused disabled(0);
+    EXPECT_EQ(group.LaunchFused(nullptr), cudaErrorNotSupported);
+  }
+  LiteRtNvidiaSetRotatedGroupFusedForTest(1);
+
+  // Operands the vectorized rotation does not take.
+  {
+    LiteRtNvidiaRotatedGroupKey key = keys[0];
+    key.rot_d = keys[0].rot_d + 1;
+    EXPECT_EQ(launch(group, &key, 1, gm, 1, 1, group.state()),
+              cudaErrorNotSupported);
+    key = keys[0];
+    key.rot_m = keys[0].rot_m + 1;
+    EXPECT_EQ(launch(group, &key, 1, gm, 1, 1, group.state()),
+              cudaErrorNotSupported);
+    key = keys[0];
+    key.tiles = 17;  // more than d / 4
+    LiteRtNvidiaSubbyteGemvGroupMember member = gm[0];
+    member.num_tiles = 17;
+    EXPECT_EQ(launch(group, &key, 1, &member, 1, 1, group.state()),
+              cudaErrorNotSupported);
+    key = keys[0];
+    key.d = 0;  // an unrotated key
+    EXPECT_EQ(launch(group, &key, 1, gm, 1, 1, group.state()),
+              cudaErrorNotSupported);
+  }
+  // A member that is not over a key: an unrotated BF16 one, another row,
+  // another key's tile ranges or tile count.
+  {
+    LiteRtNvidiaSubbyteGemvGroupMember member = gm[0];
+    member.activation = group.x_fused();
+    member.act_mode = kLiteRtNvidiaSubbyteGemvActBf16DynamicInt8;
+    member.tile_ranges = nullptr;
+    member.num_tiles = 0;
+    EXPECT_EQ(launch(group, keys, 1, &member, 1, 1, group.state()),
+              cudaErrorNotSupported);
+    LiteRtNvidiaSubbyteGemvGroupMember both[2] = {gm[0], member};
+    EXPECT_EQ(launch(group, keys, 1, both, 2, 1, group.state()),
+              cudaErrorNotSupported);
+    member = gm[0];
+    member.num_tiles = gm[0].num_tiles - 1;
+    EXPECT_EQ(launch(group, keys, 1, &member, 1, 1, group.state()),
+              cudaErrorNotSupported);
+  }
+  ASSERT_NO_FATAL_FAILURE(expect_untouched(group));
+
+  // d = 16 is not the swizzled rotation; five keys; 40 tiles.
+  {
+    FusedGroup narrow(1024, {{16, 0, 0}}, members, 12u);
+    EXPECT_FALSE(narrow.Supported());
+    ASSERT_NO_FATAL_FAILURE(narrow.Poison());
+    EXPECT_EQ(narrow.LaunchFused(nullptr), cudaErrorNotSupported);
+    ASSERT_NO_FATAL_FAILURE(expect_untouched(narrow));
+    // The separate launches take it.
+    EXPECT_EQ(narrow.LaunchTwo(nullptr), cudaSuccess);
+  }
+  {
+    FusedGroup many(
+        1024, {{64, 0, 2}, {64, 1, 2}, {32, 0, 2}, {32, 1, 2}, {128, 0, 2}},
+        members, 13u);
+    ASSERT_NO_FATAL_FAILURE(many.Poison());
+    EXPECT_EQ(many.LaunchFused(nullptr), cudaErrorNotSupported);
+    ASSERT_NO_FATAL_FAILURE(expect_untouched(many));
+  }
+  {
+    FusedGroup wide(2048, {{128, 0, 20}, {128, 1, 20}}, members, 14u);
+    ASSERT_NO_FATAL_FAILURE(wide.Poison());
+    EXPECT_EQ(wide.LaunchFused(nullptr), cudaErrorNotSupported);
+    ASSERT_NO_FATAL_FAILURE(expect_untouched(wide));
+  }
+
+  // Arguments that no launch takes.
+  EXPECT_EQ(LiteRtNvidiaLaunchRotatedGroupFused(nullptr, keys, 1, gm, 1, 1,
+                                                group.input_size(),
+                                                group.state(), nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(launch(group, nullptr, 1, gm, 1, 1, group.state()),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(launch(group, keys, 1, nullptr, 1, 1, group.state()),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(launch(group, keys, 1, gm, 1, 0, group.state()),
+            cudaErrorInvalidValue);
+  {
+    LiteRtNvidiaSubbyteGemvGroupMember member = gm[0];
+    member.bit_width = 3;
+    EXPECT_EQ(launch(group, keys, 1, &member, 1, 1, group.state()),
+              cudaErrorInvalidValue);
+  }
+  ASSERT_NO_FATAL_FAILURE(expect_untouched(group));
+
+  // And with nothing in the way it launches.
+  ASSERT_NO_FATAL_FAILURE(CheckFusedGroup(group, nullptr));
 }
 
 }  // namespace

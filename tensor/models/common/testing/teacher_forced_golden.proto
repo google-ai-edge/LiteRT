@@ -1,0 +1,52 @@
+// Copyright 2026 Google LLC.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package litert.tensor.models.common.testing;
+
+// Checked-in teacher-forced logit goldens of a `TextDecoderRuntime` on a tiny
+// synthetic configuration (`text_decoder_golden_test_suite.h`). Stored as
+// textproto under `models/<family>/testdata/`, one logit row per line.
+
+message TeacherForcedGoldens {
+  // One row of logits, `[vocab_size]`.
+  message LogitRow {
+    repeated float logits = 1;
+  }
+
+  // The logits of one load-time weight quantization mode.
+  message TeacherForcedCase {
+    // `WeightQuantizationName()` of the mode (`none`, `int8_channel`,
+    // `q4_0`).
+    string weight_quantization = 1;
+    // `[prompt length]`: the logits of every prompt position.
+    repeated LogitRow prefill_logits = 2;
+    // `[continuation length]`: `decode_logits[i]` are the logits after
+    // appending `continuation_ids[i]` to the prompt and
+    // `continuation_ids[..i)`.
+    repeated LogitRow decode_logits = 3;
+  }
+
+  // Free-form provenance (the test and backend that produced the file).
+  string generator = 1;
+  // Fingerprint of the configuration the goldens were produced for, so a
+  // changed fixture configuration fails before the logits do.
+  int32 vocab_size = 2;
+  int32 num_weight_tensors = 3;
+  int32 max_seq_len = 4;
+  repeated int32 prompt_ids = 5;
+  repeated int32 continuation_ids = 6;
+  repeated TeacherForcedCase cases = 7;
+}
