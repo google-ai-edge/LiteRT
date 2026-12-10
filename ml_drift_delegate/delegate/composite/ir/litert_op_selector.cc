@@ -38,6 +38,7 @@
 #include "ml_drift_delegate/delegate/composite/add_values_to_cache_kernel.h"
 #include "ml_drift_delegate/delegate/composite/block_ffw_kernel.h"
 #include "ml_drift_delegate/delegate/composite/block_ffw_parser.h"
+#include "ml_drift_delegate/delegate/composite/fp32_sin_cos_kernel.h"
 #include "ml_drift_delegate/delegate/composite/fused_sdpa_cache_update_kernel.h"
 #include "ml_drift_delegate/delegate/composite/gated_delta_update_kernel.h"
 #include "ml_drift_delegate/delegate/composite/glu_kernel.h"
@@ -221,6 +222,8 @@ absl::Status LiteRtOpSelector::GPUOperationFromNode(
     return CreateShortConvStepFromIrOp(inputs, outputs, op, model_builder);
   } else if (op.name == "l2_clip") {
     return CreateL2ClipFromIrOp(inputs, outputs, op, model_builder);
+  } else if (op.name == kFp32SinCosType) {
+    return CreateFp32SinCosFromIrOp(inputs, outputs, op, model_builder);
   } else if (op.name == "qsa_indexer_update") {
     int param_index = inputs.size() > kQsaIndexerStartPosGpuInput
                           ? kQsaIndexerStartPosGpuInput

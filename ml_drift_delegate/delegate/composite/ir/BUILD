@@ -332,6 +332,7 @@ cc_library(
         "//ml_drift_delegate/delegate/composite:add_values_to_cache_kernel",
         "//ml_drift_delegate/delegate/composite:block_ffw_kernel",
         "//ml_drift_delegate/delegate/composite:block_ffw_parser",
+        "//ml_drift_delegate/delegate/composite:fp32_sin_cos_kernel",
         "//ml_drift_delegate/delegate/composite:fused_sdpa_cache_update_kernel",
         "//ml_drift_delegate/delegate/composite:gated_delta_update_kernel",
         "//ml_drift_delegate/delegate/composite:glu_kernel",

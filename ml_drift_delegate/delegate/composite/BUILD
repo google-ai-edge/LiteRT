@@ -880,10 +880,152 @@ cc_test(
 )
 
 cc_library(
+    name = "fp32_sin_cos_kernel",
+    srcs = ["fp32_sin_cos_kernel.cc"],
+    hdrs = ["fp32_sin_cos_kernel.h"],
+    deps = [
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:gpu_info",
+        "@ml_drift//ml_drift/common:gpu_model_builder",
+        "@ml_drift//ml_drift/common:ir_model",
+        "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common:tensor",
+        "@ml_drift//ml_drift/common/task:gpu_operation",
+        "@ml_drift//ml_drift/common/task:tensor_desc",
+    ],
+)
+
+cc_library(
+    name = "fuse_fp32_sin_cos",
+    srcs = ["fuse_fp32_sin_cos.cc"],
+    hdrs = ["fuse_fp32_sin_cos.h"],
+    deps = [
+        ":fp32_sin_cos_kernel",
+        ":graph_transform_utils",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/log:absl_log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:ir_model",
+        "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common:operations",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common:tensor",
+    ],
+)
+
+cc_test(
+    name = "fuse_fp32_sin_cos_test",
+    srcs = ["fuse_fp32_sin_cos_test.cc"],
+    deps = [
+        ":custom_transformations",
+        ":fp32_sin_cos_kernel",
+        ":fuse_fp32_sin_cos",
+        ":litert_op_selector",
+        "//ml_drift_delegate/delegate:delegate_options",
+        "//ml_drift_delegate/delegate/composite/ir:litert_op_selector",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_googletest//:gtest_main",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:gpu_info",
+        "@ml_drift//ml_drift/common:gpu_model",
+        "@ml_drift//ml_drift/common:gpu_model_util",
+        "@ml_drift//ml_drift/common:ir_model",
+        "@ml_drift//ml_drift/common:ir_model_util",
+        "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common:operations",
+        "@ml_drift//ml_drift/common:precision",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common:tensor",
+        "@ml_drift//ml_drift/common:types",
+        "@ml_drift//ml_drift/common/task:tensor_desc",
+    ],
+)
+
+mld_kernel_test(
+    name = "fp32_sin_cos_kernel_test",
+    srcs = ["fp32_sin_cos_kernel_test.cc"],
+    platforms = [
+        "opencl",
+        "pelong",
+        # copybara:uncomment "vulkan",
+        "webgpu",
+    ],
+    deps = [
+        ":fp32_sin_cos_kernel",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:gpu_model",
+        "@ml_drift//ml_drift/common:gpu_model_builder",
+        "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common:precision",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common:tensor",
+        "@ml_drift//ml_drift/common/task:tensor_desc",
+        "@ml_drift//ml_drift/common/task:testing_util",
+    ],
+)
+
+objc_library(
+    name = "fp32_sin_cos_kernel_test_objc_lib",
+    testonly = True,
+    srcs = [
+        "fp32_sin_cos_kernel_test.cc",
+        "@ml_drift//ml_drift/common/kernels/tests:kernel_test.h",
+        "@ml_drift//ml_drift/common/kernels/tests:metal_kernel_test.mm",
+    ],
+    tags = [
+        "manual",
+        "nobuilder",
+        "notap",
+    ],
+    deps = [
+        ":fp32_sin_cos_kernel",
+        "@com_google_googletest//:gtest",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        # Dependency placeholder: apple_frameworks Metal,
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:gpu_model",
+        "@ml_drift//ml_drift/common:gpu_model_builder",
+        "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common:precision",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common:tensor",
+        "@ml_drift//ml_drift/common/task:tensor_desc",
+        "@ml_drift//ml_drift/common/task:testing_util",
+        "@ml_drift//ml_drift/metal/testing:test_util",
+    ],
+)
+
+cc_test(
+    name = "fp32_sin_cos_kernel_test_mac",
+    tags = [
+        "mac",
+        "manual",
+        "nobuilder",
+        "notap",
+        "nozapfhahn",
+    ],
+    deps = [
+        ":fp32_sin_cos_kernel_test_objc_lib",
+    ],
+)
+
+cc_library(
     name = "custom_transformations",
     srcs = ["custom_transformations.cc"],
     hdrs = ["custom_transformations.h"],
     deps = [
+        ":fuse_fp32_sin_cos",
         ":fuse_qkv_norm_rope",
         ":fuse_sdpa_transposed_reshape",
         ":fuse_short_conv_step",
@@ -1844,6 +1986,7 @@ cc_library(
         ":add_values_to_cache_parser",
         ":block_ffw_kernel",
         ":block_ffw_parser",
+        ":fp32_sin_cos_kernel",
         ":fused_sdpa_cache_update_kernel",
         ":fused_sdpa_cache_update_parser",
         ":gated_delta_update_kernel",
