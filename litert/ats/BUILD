@@ -138,8 +138,10 @@ XNNPACK_DONT_REGISTER = [
     "tfl\\.gather([{]|_nd)",
     "tfl\\.leaky_relu.*_i16",  # XNNPACK LeakyRelu supports FP32 and INT8, not INT16
     "tfl\\.logical_",  # XNNPACK does not support LogicalAnd / LogicalOr / LogicalNot
+    "tfl\\.mirror_pad",  # XNNPACK does not support MirrorPad
     # TODO(b/595281016): Re-enable once XNNPACK supports Pack.
     "tfl\\.pack[{]",
+    "tfl\\.pad_v2",  # XNNPACK does not support Padv2
     "tfl\\.quantize.*_i16",  # XNNPACK Quantize does not support INT16
     "tfl\\.reduce_(all|any)",  # XNNPACK does not support ReduceAll / ReduceAny
     "tfl\\.reverse_v2",  # XNNPACK does not support ReverseV2
@@ -231,8 +233,10 @@ YNNPACK_DONT_REGISTER = [
     "tfl\\.floor_mod",  # YNNPACK does not support FloorMod
     "tfl\\.leaky_relu.*_i16",  # YNNPACK LeakyRelu does not support INT16
     "tfl\\.logical_",  # YNNPACK does not support LogicalAnd / LogicalOr / LogicalNot
+    "tfl\\.mirror_pad",  # YNNPACK does not support MirrorPad
     # TODO(b/595281267): Re-enable once YNNPACK supports Pack.
     "tfl\\.pack[{]",
+    "tfl\\.pad_v2.*_i16",  # YNNPACK Padv2 does not support INT16
     "tfl\\.prelu.*_i16",  # YNNPACK PRelu does not support INT16
     "tfl\\.quantize.*(_i16|[(][^)]*_i8[^)]*[)]->[(][^)]*_i8)",  # YNNPACK Quantize only supports f32->i8
     "tfl\\.reduce_(all|any)",  # YNNPACK does not support ReduceAll / ReduceAny
@@ -407,6 +411,14 @@ WEBGPU_BASE_DONT_REGISTER = [
     "tfl[.]unpack[{].*_i16<",
     "tfl[.]split[{]",
     "tfl[.]split_v",
+    "tfl[.]pad_v2.*f32",  # ML Drift GPU executes f32 Padv2 in FP16 precision, failing kExact byte comparison
+    # TODO(b/594077382): Re-enable once ML Drift GPU Padv2 uses constant_values instead of 0 for INT8.
+    "tfl[.]pad_v2.*_i8<",
+    # TODO(b/594076959): Re-enable once ML Drift GPU Padv2 supports or cleanly rejects INT16 constant_values without aborting.
+    "tfl[.]pad_v2.*_i16<",
+    "tfl[.]mirror_pad.*f32",  # ML Drift GPU executes f32 MirrorPad in FP16 precision, failing kExact byte comparison
+    # TODO(b/568341769): Re-enable once ML Drift GPU delegates support SYMMETRIC MirrorPad.
+    "tfl[.]mirror_pad[{]mode=SYMMETRIC[}]",
     "5d",
     "6d",
     "7d",
@@ -578,6 +590,7 @@ QUALCOMM_DONT_REGISTER = [
     "tfl[.]floor_div.*[(][1-8]d_i32<",  # Qualcomm QNN does not support INT32 FloorDiv
     # TODO(b/595281153): Re-enable once Qualcomm QNN Pack supports INT16.
     "tfl[.]pack.*_i16<",
+    "tfl[.]pad_v2.*_i16<",  # Qualcomm QNN Padv2 does not support INT16
     "tfl[.]squeeze.*_i16<",  # Qualcomm QNN Squeeze does not support INT16
     "tfl[.]tile.*_i16<",  # Qualcomm QNN Tile does not support INT16
 ]
@@ -601,6 +614,10 @@ QUALCOMM_RUN_DONT_REGISTER = [
     "tfl[.]tile.*f32",  # Qualcomm QNN executes f32 Tile in FP16 precision, failing kExact byte comparison
     "tfl[.]reverse_v2.*f32",  # Qualcomm QNN executes f32 ReverseV2 in FP16 precision, failing kExact byte comparison
     "tfl[.]broadcast_to.*f32",  # Qualcomm QNN executes f32 BroadcastTo in FP16 precision, failing kExact byte comparison
+    "tfl[.]pad_v2.*f32",  # Qualcomm QNN executes f32 Padv2 in FP16 precision, failing kExact byte comparison
+    "tfl[.]mirror_pad.*f32",  # Qualcomm QNN executes f32 MirrorPad in FP16 precision, failing kExact byte comparison
+    # TODO(b/593862740): Re-enable once Qualcomm QNN Padv2 no longer corrupts padded bytes on quantized INT8 tensors.
+    "tfl[.]pad_v2.*_i8<",
     # TODO(b/593863252): Re-enable once Qualcomm QNN Cast fixes INT32->BOOL and INT32->FP32 accuracy.
     "tfl[.]cast.*[(][1-8]d_i32<[^>]*>[)]->[(][1-8]d_(i1|f32)<",
     # TODO(b/594868609): Re-enable once Qualcomm QNN FP32 ArgMin/ArgMax avoids FP16 tie-break mismatches under kExact.
@@ -746,6 +763,7 @@ litert_define_ats(
 #     "OneHot",  # Google Tensor compiler does not support OneHot
 #     "tfl[.]prelu",  # Google Tensor compiler requires PRelu alpha to be statically allocated
 #     "tfl[.]reduce_prod",  # Google Tensor compiler does not support ReduceProd
+#     "tfl[.]mirror_pad",  # Google Tensor compiler does not support MirrorPad
 #     # TODO(b/595243172): Re-enable once Google Tensor compiler accepts ATS StridedSlice configurations.
 #     "tfl[.]strided_slice",
 #     "Conv2d.*f16",  # Google Tensor compiler does not support FP16 Conv2d/DepthwiseConv2d
@@ -785,6 +803,7 @@ litert_define_ats(
 #     "tfl[.]pack[{].*f32",
 #     "tfl[.]unpack[{].*f32",
 #     "tfl[.]split(_v)?[{].*f32",
+#     "tfl[.]pad_v2.*f32",  # Google Tensor NPU executes f32 Padv2 in BF16 precision, failing kExact byte comparison
 #     "average_pool_2d.*padding=SAME",  # Google Tensor NPU SAME-padded AveragePool2d border divisor / BF16 rounding divergence
 # ]
 #
@@ -796,6 +815,8 @@ litert_define_ats(
 #     "tfl[.]arg_min.*_(i8|i16)<",
 #     # TODO(b/593862701): Re-enable once preinstalled Pixel 11 compiler succeeds at runtime on Gather (axis=0) with 2D constant indices.
 #     "tfl[.]gather[{]axis=0,batch_dims=0[}][(](1d_i32|3d_i8),2d_i32_cst[)]",
+#     # TODO(b/593862576): Re-enable once preinstalled Pixel 11 compiler fixes 2D-4D quantized (i8/i16) Padv2 mismatches.
+#     "tfl[.]pad_v2.*[(][234]d_(i8|i16)<",
 #     "tfl[.]mean.*4d_f(16|32)",  # Preinstalled on-device compiler 4D Mean reduction precision divergence
 #     "BatchMatmul.*[23]d_f16,4d_f16",  # Preinstalled on-device compiler rank-asymmetric 4D FP16 BatchMatmul divergence
 #     "FullyConnected.*[23]d_i8",  # Preinstalled on-device compiler does not offload 2D/3D INT8 FullyConnected
@@ -981,6 +1002,7 @@ MEDIATEK_DONT_REGISTER = [
     # TODO(b/595284397): Re-enable once MediaTek NeuroPilot supports Pack and SplitV.
     "tfl[.]pack",
     "tfl[.]split_v",
+    "tfl[.]mirror_pad",  # MediaTek NeuroPilot does not support MirrorPad
     "tfl[.]expand_dims",  # MediaTek NeuroPilot does not support ExpandDims
     "tfl[.]squeeze",  # MediaTek NeuroPilot does not support Squeeze
     "tfl[.]reverse_v2",  # MediaTek NeuroPilot does not support ReverseV2
@@ -1015,6 +1037,7 @@ MEDIATEK_RUN_DONT_REGISTER = [
     # TODO(b/595281943): Re-enable once MediaTek NeuroPilot FP32 Unpack/Split meets kExact under FP16 execution.
     "tfl[.]unpack[{].*f32",
     "tfl[.]split[{].*f32",
+    "tfl[.]pad_v2.*f32",  # MediaTek NeuroPilot relaxes FP32 to FP16 on device, failing kExact byte comparison
     "Softmax.*[234]d_f16",  # MediaTek APU FP16 Softmax numerical precision divergence
     "DequantizePerChannel",  # MediaTek APU per-channel Dequantize produces numerical mismatches at runtime
 ]
@@ -1250,6 +1273,14 @@ litert_define_ats(
         "tfl[.]unpack[{].*_i16<",
         "tfl[.]split[{]",
         "tfl[.]split_v",
+        "tfl[.]pad_v2.*f32",  # ML Drift GPU executes f32 Padv2 in FP16 precision, failing kExact byte comparison
+        # TODO(b/594077382): Re-enable once ML Drift GPU Padv2 uses constant_values instead of 0 for INT8.
+        "tfl[.]pad_v2.*_i8<",
+        # TODO(b/594076959): Re-enable once ML Drift GPU Padv2 supports or cleanly rejects INT16 constant_values without aborting.
+        "tfl[.]pad_v2.*_i16<",
+        "tfl[.]mirror_pad.*f32",  # ML Drift GPU executes f32 MirrorPad in FP16 precision, failing kExact byte comparison
+        # TODO(b/568341769): Re-enable once ML Drift GPU delegates support SYMMETRIC MirrorPad.
+        "tfl[.]mirror_pad[{]mode=SYMMETRIC[}]",
         "5d",  # OpenCL delegate only supports up to 4D tensor layouts
         "6d",  # OpenCL delegate only supports up to 4D tensor layouts
         "7d",  # OpenCL delegate only supports up to 4D tensor layouts
@@ -1317,6 +1348,10 @@ INTEL_OPENVINO_DONT_REGISTER = [
     "tfl[.]split_v",
     # TODO(b/593862994): Re-enable once OpenVINO NPU vpux-compiler compiles 4D INT16 Unpack (axis=0) without 0x78000004.
     "tfl[.]unpack[{]num=2,axis=0[}][(]4d_i16[)]",
+    # TODO(b/593863123): Re-enable once OpenVINO compiler plugin reads MIRROR_PAD mode instead of hardcoding REFLECT.
+    "tfl[.]mirror_pad[{]mode=SYMMETRIC[}]",
+    # TODO(b/593863630): Re-enable once OpenVINO NPU4000 (LNL) vpux-compiler compiles 2D FP32 Padv2 without 0x78000004.
+    "tfl[.]pad_v2.*[(]2d_f32<",
     "tfl[.]right_shift",  # OpenVINO plugin does not support RightShift
     "tfl[.]squeeze",  # OpenVINO plugin does not support Squeeze
     "hf_all_minilm_l6_v2",
@@ -1338,6 +1373,7 @@ INTEL_OPENVINO_RUN_DONT_REGISTER = [
     "tfl[.]gather(_nd)?[{].*f32",
     # TODO(b/595280998): Re-enable once Intel OpenVINO NPU FP32 Pack/Unpack/Split meets kExact under FP16 execution.
     "tfl[.](pack|unpack|split)[{].*f32",
+    "tfl[.](pad_v2|mirror_pad).*f32",  # Intel NPU executes f32 Padv2/MirrorPad in FP16 precision, failing kExact byte comparison
     "FullyConnected.*(i4|i8)",  # Intel NPU quantized INT4/INT8 FullyConnected exhibits dequantization rounding divergence
     "Pooling.*padding=SAME",  # Intel NPU SAME-padded pooling exhibits boundary padding rounding divergence
     # TODO(b/593534503): Re-enable once Intel OpenVINO NPU JIT/runtime handles quantized LeakyRelu (i8/i16) and Prelu accurately.
@@ -1478,6 +1514,8 @@ litert_define_ats(
 #     "tfl[.]expand_dims",  # Apple CoreAI compiler does not support EXPAND_DIMS
 #     # TODO(b/595242710): Re-enable once Apple CoreAI compiler supports GATHER and STRIDED_SLICE.
 #     "tfl[.]gather[{]",
+#     "tfl[.]mirror_pad",  # Apple CoreAI compiler does not support MIRROR_PAD
+#     "tfl[.]pad_v2.*[(][1-8]d_(i8|i16)",  # Apple CoreAI compiler dequantizes quantized Padv2 constant_values into a non-constant tensor
 #     "tfl[.]prelu",  # Apple CoreAI compiler does not support PRELU
 #     # TODO(b/595281268): Re-enable once Apple CoreAI compiler supports SPLIT and SPLIT_V.
 #     "tfl[.]split[{]",
@@ -1724,6 +1762,14 @@ litert_define_ats(
         "tfl[.]unpack[{].*_i16<",
         "tfl[.]split[{]",
         "tfl[.]split_v",
+        "tfl[.]pad_v2.*f32",  # ML Drift GPU executes f32 Padv2 in FP16 precision, failing kExact byte comparison
+        # TODO(b/594077382): Re-enable once ML Drift GPU Padv2 uses constant_values instead of 0 for INT8.
+        "tfl[.]pad_v2.*_i8<",
+        # TODO(b/594076959): Re-enable once ML Drift GPU Padv2 supports or cleanly rejects INT16 constant_values without aborting.
+        "tfl[.]pad_v2.*_i16<",
+        "tfl[.]mirror_pad.*f32",  # ML Drift GPU executes f32 MirrorPad in FP16 precision, failing kExact byte comparison
+        # TODO(b/568341769): Re-enable once ML Drift GPU delegates support SYMMETRIC MirrorPad.
+        "tfl[.]mirror_pad[{]mode=SYMMETRIC[}]",
         "5d",
         "6d",
         "7d",
@@ -2328,6 +2374,7 @@ cc_library(
         "//litert/cc/internal:litert_detail",
         "//litert/test/generators:common",
         "//litert/test/generators:pad",
+        "//tflite/converter/schema:schema_fbs",
         "//tflite/types:half",
     ],
 )

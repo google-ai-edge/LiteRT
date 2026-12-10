@@ -42,6 +42,7 @@
 #include "litert/test/generators/indexing.h"
 #include "litert/test/generators/logical_bitwise.h"
 #include "litert/test/generators/pack_split.h"
+#include "litert/test/generators/pad.h"
 #include "litert/test/generators/quantize_cast.h"
 #include "litert/test/generators/reduction.h"
 #include "litert/test/generators/shape_manip.h"
@@ -646,6 +647,97 @@ TEST(SingleOpsGeneratorsTest, LogicalOrExportsOpAndBroadcastsReference) {
   LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
                               RunSingleOutputReference(*gen, inputs));
   EXPECT_THAT(output.AsView<bool>().data, ElementsAre(true, true, false, true));
+}
+
+TEST(SingleOpsGeneratorsTest, Padv2Int8ExportsQuantizedThreeInputOp) {
+  using Gen = Padv2<SizeC<1>, int8_t>;
+  typename Gen::Params params;
+  params.input_shape = {2};
+  params.paddings = {1, 2};
+  params.constant_value = -7;
+
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+
+  const LiteRtSubgraphT& sg = gen->Graph().Subgraph(0);
+  ASSERT_EQ(sg.Ops().size(), 1);
+  EXPECT_EQ(sg.Op(0).OpCode(), kLiteRtOpCodeTflPadv2);
+  ASSERT_EQ(sg.Inputs().size(), 1);
+  ASSERT_EQ(sg.Outputs().size(), 1);
+  EXPECT_EQ(sg.Op(0).NumInputs(), 3);
+  EXPECT_EQ(sg.Inputs()[0]->Qparams().first, kLiteRtQuantizationPerTensor);
+  EXPECT_EQ(sg.Outputs()[0]->Qparams().first, kLiteRtQuantizationPerTensor);
+}
+
+TEST(SingleOpsGeneratorsTest, Padv2Int8ReferencePadsWithConstantValue) {
+  using Gen = Padv2<SizeC<1>, int8_t>;
+  typename Gen::Params params;
+  params.input_shape = {2};
+  params.paddings = {1, 2};
+  params.constant_value = -7;
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+  VarBuffers inputs;
+  inputs.push_back(MakeBuffer<int8_t>({2}, {10, 20}));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                              RunSingleOutputReference(*gen, inputs));
+
+  EXPECT_THAT(output.AsView<int8_t>().data, ElementsAre(-7, 10, 20, -7, -7));
+}
+
+TEST(SingleOpsGeneratorsTest, MirrorPadReflectExportsSingleMirrorPadOp) {
+  using Gen = MirrorPad<SizeC<1>, float,
+                        std::integral_constant<tflite::MirrorPadMode,
+                                               tflite::MirrorPadMode_REFLECT>>;
+  typename Gen::Params params;
+  params.input_shape = {3};
+  params.paddings = {1, 1};
+
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+
+  const LiteRtSubgraphT& sg = gen->Graph().Subgraph(0);
+  ASSERT_EQ(sg.Ops().size(), 1);
+  EXPECT_EQ(sg.Op(0).OpCode(), kLiteRtOpCodeTflMirrorPad);
+  EXPECT_THAT(GetOpVersion(gen->Graph(), sg.Op(0)), IsOkAndHolds(1));
+}
+
+TEST(SingleOpsGeneratorsTest, MirrorPadOpVersionMatchesElementType) {
+  auto check_version = [](auto tag, int32_t expected_version) {
+    using T = decltype(tag);
+    using Gen =
+        MirrorPad<SizeC<1>, T,
+                  std::integral_constant<tflite::MirrorPadMode,
+                                         tflite::MirrorPadMode_REFLECT>>;
+    typename Gen::Params params;
+    params.input_shape = {3};
+    params.paddings = {1, 1};
+    LITERT_ASSERT_OK_AND_ASSIGN(typename Gen::Ptr gen, Gen::Create(params));
+    const LiteRtSubgraphT& sg = gen->Graph().Subgraph(0);
+    ASSERT_EQ(sg.Ops().size(), 1);
+    EXPECT_EQ(sg.Op(0).OpCode(), kLiteRtOpCodeTflMirrorPad);
+    EXPECT_THAT(GetOpVersion(gen->Graph(), sg.Op(0)),
+                IsOkAndHolds(expected_version));
+  };
+  check_version(float{}, 1);
+  check_version(int8_t{}, 2);
+  check_version(int16_t{}, 3);
+}
+
+TEST(SingleOpsGeneratorsTest, MirrorPadReflectReferenceReflectsBorders) {
+  using Gen = MirrorPad<SizeC<1>, float,
+                        std::integral_constant<tflite::MirrorPadMode,
+                                               tflite::MirrorPadMode_REFLECT>>;
+  typename Gen::Params params;
+  params.input_shape = {3};
+  params.paddings = {1, 1};
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+  VarBuffers inputs;
+  inputs.push_back(MakeBuffer<float>({3}, {1.0f, 2.0f, 3.0f}));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                              RunSingleOutputReference(*gen, inputs));
+
+  EXPECT_THAT(output.AsView<float>().data,
+              ElementsAre(2.0f, 1.0f, 2.0f, 3.0f, 2.0f));
 }
 
 TEST(SingleOpsGeneratorsTest, PackPreservesExplicitInputNames) {
@@ -1468,6 +1560,40 @@ TEST(SingleOpsGeneratorsTest, StridedSliceShrinkDropsShrunkAxis) {
   EXPECT_THAT(output.AsView<int32_t>().data, ElementsAre(40, 50, 60));
 }
 
+TEST(SingleOpsGeneratorsTest, MirrorPadSymmetricIncludesBorderAndValidatesPad) {
+  using SymGen =
+      MirrorPad<SizeC<1>, float,
+                std::integral_constant<tflite::MirrorPadMode,
+                                       tflite::MirrorPadMode_SYMMETRIC>>;
+  typename SymGen::Params params;
+  params.input_shape = {3};
+  params.paddings = {2, 1};
+  LITERT_ASSERT_OK_AND_ASSIGN(SymGen::Ptr gen, SymGen::Create(params));
+  VarBuffers inputs;
+  inputs.push_back(MakeBuffer<float>({3}, {1.0f, 2.0f, 3.0f}));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                              RunSingleOutputReference(*gen, inputs));
+  EXPECT_THAT(output.AsView<float>().data,
+              ElementsAre(2.0f, 1.0f, 1.0f, 2.0f, 3.0f, 3.0f));
+
+  typename SymGen::Params sym_oob;
+  sym_oob.input_shape = {2};
+  sym_oob.paddings = {3, 0};
+  EXPECT_THAT(SymGen::Create(sym_oob),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+
+  using RefGen =
+      MirrorPad<SizeC<1>, float,
+                std::integral_constant<tflite::MirrorPadMode,
+                                       tflite::MirrorPadMode_REFLECT>>;
+  typename RefGen::Params ref_oob;
+  ref_oob.input_shape = {2};
+  ref_oob.paddings = {2, 0};
+  EXPECT_THAT(RefGen::Create(ref_oob),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+}
+
 TEST(SingleOpsGeneratorsTest, UnpackExportsTwoOutputsAndValidatesAxisSize) {
   using Gen = Unpack<SizeC<2>, int32_t, SizeC<0>>;
   typename Gen::Params params;
@@ -1722,6 +1848,17 @@ TEST(SingleOpsGeneratorsTest, RandomizedRoundTripsCoverPackSplit) {
               IsOk());
   EXPECT_THAT((RunRandomizedRoundTrip<SplitV<SizeC<2>, float, SizeC<1>>>(40)),
               IsOk());
+}
+
+TEST(SingleOpsGeneratorsTest, RandomizedRoundTripsCoverPad) {
+  EXPECT_THAT((RunRandomizedRoundTrip<Padv2<SizeC<2>, float>>(35)), IsOk());
+  EXPECT_THAT(
+      (RunRandomizedRoundTrip<
+          MirrorPad<SizeC<2>, float,
+                    std::integral_constant<tflite::MirrorPadMode,
+                                           tflite::MirrorPadMode_SYMMETRIC>>>(
+          36)),
+      IsOk());
 }
 }  // namespace
 }  // namespace litert::testing
