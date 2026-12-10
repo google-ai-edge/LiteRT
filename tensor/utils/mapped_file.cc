@@ -64,6 +64,11 @@ size_t AlignUp(size_t value, size_t alignment) {
 }  // namespace
 
 absl::StatusOr<MappedFile> MappedFile::OpenReadOnly(absl::string_view path) {
+  return OpenReadOnly(path, MappedFileOptions{});
+}
+
+absl::StatusOr<MappedFile> MappedFile::OpenReadOnly(absl::string_view path,
+                                                    MappedFileOptions options) {
   const std::string path_str(path);
 #if defined(_WIN32)
   const DWORD attributes = GetFileAttributesA(path_str.c_str());
@@ -72,9 +77,12 @@ absl::StatusOr<MappedFile> MappedFile::OpenReadOnly(absl::string_view path) {
     return absl::InvalidArgumentError(
         absl::StrCat("Not a regular file: ", path));
   }
+  const DWORD file_flags =
+      options.random_access ? (FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS)
+                            : FILE_ATTRIBUTE_NORMAL;
   HANDLE file = CreateFileA(path_str.c_str(), GENERIC_READ, FILE_SHARE_READ,
                             /*lpSecurityAttributes=*/nullptr, OPEN_EXISTING,
-                            FILE_ATTRIBUTE_NORMAL, /*hTemplateFile=*/nullptr);
+                            file_flags, /*hTemplateFile=*/nullptr);
   if (file == INVALID_HANDLE_VALUE) {
     return absl::NotFoundError(absl::StrCat("Could not open file: ", path,
                                             " (error ", GetLastError(), ")"));
@@ -143,10 +151,20 @@ absl::StatusOr<MappedFile> MappedFile::OpenReadOnly(absl::string_view path) {
         absl::StrCat("File too large to map: ", path));
   }
   const size_t file_size = static_cast<size_t>(sb.st_size);
-  void* mapped = mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+  int map_flags = MAP_PRIVATE;
+#if defined(__APPLE__) && defined(MAP_NOCACHE)
+  if (options.bypass_os_cache &&
+      file_size >= options.min_bytes_for_cache_bypass) {
+    map_flags |= MAP_NOCACHE;
+  }
+#endif
+  void* mapped = mmap(nullptr, file_size, PROT_READ, map_flags, fd, 0);
   close(fd);
   if (mapped == MAP_FAILED) {
     return absl::InternalError(absl::StrCat("Could not mmap file: ", path));
+  }
+  if (options.random_access) {
+    (void)madvise(mapped, file_size, MADV_RANDOM);
   }
   return MappedFile(static_cast<const uint8_t*>(mapped), file_size);
 #endif
@@ -208,6 +226,23 @@ void MappedFile::AdviseRandom(size_t offset, size_t length) const {
   void* start = const_cast<uint8_t*>(data_) + aligned_start;
   const size_t aligned_len = aligned_end - aligned_start;
   (void)madvise(start, aligned_len, MADV_RANDOM);
+#else
+  (void)offset;
+  (void)length;
+#endif
+}
+
+void MappedFile::AdviseWillNeed(size_t offset, size_t length) const {
+  if (data_ == nullptr || length == 0 || offset >= size_) return;
+#if !defined(_WIN32) && defined(MADV_WILLNEED)
+  const size_t page_size = SystemPageSize();
+  const size_t len = std::min(length, size_ - offset);
+  const size_t aligned_start = AlignDown(offset, page_size);
+  const size_t aligned_end = std::min(size_, AlignUp(offset + len, page_size));
+  if (aligned_end <= aligned_start) return;
+  void* start = const_cast<uint8_t*>(data_) + aligned_start;
+  const size_t aligned_len = aligned_end - aligned_start;
+  (void)madvise(start, aligned_len, MADV_WILLNEED);
 #else
   (void)offset;
   (void)length;

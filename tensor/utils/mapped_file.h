@@ -25,6 +25,19 @@ limitations under the License.
 
 namespace litert::tensor {
 
+// Options controlling OS page-cache / readahead hints when mapping a file.
+struct MappedFileOptions {
+  // Hint random access (`MADV_RANDOM` on POSIX, `FILE_FLAG_RANDOM_ACCESS` on
+  // Windows) to suppress kernel sequential readahead.
+  bool random_access = false;
+  // Bypass the OS unified buffer cache (`MAP_NOCACHE` on macOS/iOS) when the
+  // file size is at least `min_bytes_for_cache_bypass`. Keeps multi-GB
+  // random-access tables (e.g. host-only PLE n-gram tables) from growing
+  // resident RAM.
+  bool bypass_os_cache = false;
+  size_t min_bytes_for_cache_bypass = 0;
+};
+
 // A read-only memory mapping of a whole regular file, portable across POSIX
 // (`mmap`) and Windows (`CreateFileMapping` / `MapViewOfFile`). The mapping is
 // released on destruction; the file handle is closed once the file is mapped.
@@ -33,6 +46,8 @@ class MappedFile {
   // Maps the whole file at `path`. Fails if the file does not exist, is not a
   // regular file, is empty, or cannot be mapped.
   static absl::StatusOr<MappedFile> OpenReadOnly(absl::string_view path);
+  static absl::StatusOr<MappedFile> OpenReadOnly(absl::string_view path,
+                                                 MappedFileOptions options);
 
   MappedFile() = default;
   MappedFile(MappedFile&& other) noexcept;
@@ -56,6 +71,11 @@ class MappedFile {
   // in random order (`MADV_RANDOM` on POSIX, no-op on Windows) so cold page
   // faults skip kernel sequential readahead. Out-of-range bytes are ignored.
   void AdviseRandom(size_t offset, size_t length) const;
+
+  // Hints the OS that pages covering `[offset, offset + length)` will be read
+  // sequentially soon (`MADV_WILLNEED` on POSIX, no-op on Windows) to issue
+  // asynchronous readahead during cold streaming passes.
+  void AdviseWillNeed(size_t offset, size_t length) const;
 
   // Unmaps the file, if mapped.
   void Reset();

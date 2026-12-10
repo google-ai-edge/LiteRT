@@ -99,6 +99,38 @@ TEST(MappedFileTest, AdviseRandomKeepsMappingReadable) {
   EXPECT_EQ(count, contents.size());
 }
 
+TEST(MappedFileTest, OpenReadOnlyWithOptionsMapsAndStaysReadable) {
+  const std::string contents(128 * 1024, 'o');
+  const std::string path = WriteTempFile("options.bin", contents);
+
+  absl::StatusOr<MappedFile> mapped = MappedFile::OpenReadOnly(
+      path, MappedFileOptions{.random_access = true,
+                              .bypass_os_cache = true,
+                              .min_bytes_for_cache_bypass = 1024});
+  ASSERT_THAT(mapped, IsOk());
+  EXPECT_TRUE(mapped->is_mapped());
+  ASSERT_EQ(mapped->size(), contents.size());
+  size_t count = 0;
+  for (uint8_t byte : mapped->span()) count += byte == 'o';
+  EXPECT_EQ(count, contents.size());
+}
+
+TEST(MappedFileTest, AdviseWillNeedKeepsMappingReadable) {
+  const std::string contents(128 * 1024, 'w');
+  const std::string path = WriteTempFile("advise_willneed.bin", contents);
+  absl::StatusOr<MappedFile> mapped = MappedFile::OpenReadOnly(path);
+  ASSERT_THAT(mapped, IsOk());
+
+  mapped->AdviseWillNeed(/*offset=*/0, /*length=*/contents.size());
+  mapped->AdviseWillNeed(/*offset=*/4096, /*length=*/16384);
+  mapped->AdviseWillNeed(/*offset=*/0, /*length=*/0);
+  mapped->AdviseWillNeed(/*offset=*/contents.size(), /*length=*/16);
+  mapped->AdviseWillNeed(/*offset=*/contents.size() + 1, /*length=*/1);
+  size_t count = 0;
+  for (uint8_t byte : mapped->span()) count += byte == 'w';
+  EXPECT_EQ(count, contents.size());
+}
+
 TEST(MappedFileTest, MissingFileIsNotFound) {
   EXPECT_THAT(MappedFile::OpenReadOnly(
                   absl::StrCat(testing::TempDir(), "/missing.bin")),
