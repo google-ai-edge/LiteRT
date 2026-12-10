@@ -24,6 +24,9 @@
 /opensource_only/third_party/tensorflow_shim/llvm_project/BUILD:
 /opensource_only/third_party/tensorflow_shim/llvm_project/mlir/BUILD:
 /opensource_only/third_party/tensorflow_shim/llvm_project/mlir/tblgen.bzl:
+/opensource_only/third_party/tensorflow_shim/llvm_raw/BUILD:
+/opensource_only/third_party/tensorflow_shim/llvm_raw/utils/bazel/BUILD:
+/opensource_only/third_party/tensorflow_shim/llvm_raw/utils/bazel/configure.bzl:
 /opensource_only/third_party/tensorflow_shim/org_tensorflow/BUILD:
 /opensource_only/third_party/tensorflow_shim/org_tensorflow/tensorflow/BUILD:
 /opensource_only/third_party/tensorflow_shim/org_tensorflow/tensorflow/core/example/BUILD:

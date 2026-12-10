@@ -154,29 +154,37 @@ _tensorflow_shim_repository = repository_rule(
 
 def _litert_tf_config_impl(ctx):
     value = ctx.os.environ.get("LITERT_WITH_TENSORFLOW", "").strip().lower()
+    compiler_value = ctx.os.environ.get("LITERT_WITH_COMPILER", "").strip().lower()
     ctx.file("BUILD", "")
     ctx.file(
         "config.bzl",
-        "# Generated from LITERT_WITH_TENSORFLOW.\nWITH_TENSORFLOW = %s\n" %
-        (value in ["1", "true", "yes"]),
+        "# Generated from LITERT_WITH_TENSORFLOW and LITERT_WITH_COMPILER.\n" +
+        "WITH_TENSORFLOW = %s\n" % (value in ["1", "true", "yes"]) +
+        "WITH_COMPILER = %s\n" % (compiler_value in ["1", "true", "yes"]),
     )
 
-# Exposes `WITH_TENSORFLOW` from the LITERT_WITH_TENSORFLOW environment variable
-# so that the WORKSPACE can choose between the shim and the real TensorFlow.
+# Exposes `WITH_TENSORFLOW` and `WITH_COMPILER` from environment variables so
+# that the WORKSPACE can choose between shims, standalone compiler deps
+# (@llvm-project + @stablehlo), and the real TensorFlow.
 litert_tf_config = repository_rule(
     implementation = _litert_tf_config_impl,
-    environ = ["LITERT_WITH_TENSORFLOW"],
+    environ = [
+        "LITERT_WITH_TENSORFLOW",
+        "LITERT_WITH_COMPILER",
+    ],
     local = True,
 )
 
-def tensorflow_shim_repositories(with_tensorflow = False):
-    """Defines the `@org_tensorflow`, `@xla` and `@llvm-project` repositories.
+def tensorflow_shim_repositories(with_tensorflow = False, with_compiler = False):
+    """Defines the `@org_tensorflow`, `@xla`, `@llvm-raw`, and `@llvm-project` repos.
 
     Args:
       with_tensorflow: If True, `@org_tensorflow` is the real TensorFlow source
-        tree, which the converter needs. TensorFlow's workspace macros then
-        define `@xla`, `@llvm-project` and the other dependencies. Otherwise
-        the three repositories are the shims.
+        tree, which the legacy converter needs. TensorFlow's workspace macros
+        then define `@xla`, `@llvm-project` and the other dependencies.
+      with_compiler: If True (and `with_tensorflow` is False), skips the
+        `@llvm-project` and `@llvm-raw` shims so standalone `llvm-project` and
+        `stablehlo` can be configured without TensorFlow.
     """
     if with_tensorflow:
         tensorflow_source_repo(
@@ -198,10 +206,66 @@ def tensorflow_shim_repositories(with_tensorflow = False):
         files = _XLA_FILES,
         shim_dir = "xla",
     )
-    _tensorflow_shim_repository(
-        name = "llvm-project",
-        shim_dir = "llvm_project",
-    )
+    if with_compiler:
+        http_archive(
+            name = "llvm-raw",
+            build_file_content = "# empty",
+            sha256 = "8217b52dc9a9712f2d7ae45fbfc17ae74da05ae5d9479c93a34232c76e04a701",
+            strip_prefix = "llvm-project-9501cb78d3ea01d4979c712564c4d7e056a20462",
+            urls = [
+                "https://storage.googleapis.com/mirror.tensorflow.org/github.com/llvm/llvm-project/archive/9501cb78d3ea01d4979c712564c4d7e056a20462.tar.gz",
+                "https://github.com/llvm/llvm-project/archive/9501cb78d3ea01d4979c712564c4d7e056a20462.tar.gz",
+            ],
+        )
+        http_archive(
+            name = "stablehlo",
+            sha256 = "fd2eabe393145f69a91e32ce7cd252ff249f6ad2d2267703092a51237915a65e",
+            strip_prefix = "stablehlo-5baa6fc8607c42462b42b208daabb40766961b11",
+            urls = [
+                "https://storage.googleapis.com/mirror.tensorflow.org/github.com/openxla/stablehlo/archive/5baa6fc8607c42462b42b208daabb40766961b11.zip",
+                "https://github.com/openxla/stablehlo/archive/5baa6fc8607c42462b42b208daabb40766961b11.zip",
+            ],
+        )
+        http_archive(
+            name = "robin_map",
+            build_file = Label("//third_party/robin_map:robin_map.BUILD"),
+            sha256 = "a8424ad3b0affd4c57ed26f0f3d8a29604f0e1f2ef2089f497f614b1c94c7236",
+            strip_prefix = "robin-map-1.3.0",
+            urls = [
+                "https://storage.googleapis.com/mirror.tensorflow.org/github.com/Tessil/robin-map/archive/refs/tags/v1.3.0.tar.gz",
+                "https://github.com/Tessil/robin-map/archive/refs/tags/v1.3.0.tar.gz",
+            ],
+        )
+        http_archive(
+            name = "nanobind",
+            build_file = Label("//third_party/nanobind:nanobind.BUILD"),
+            sha256 = "3b24ad20ce0429b1a501151eeaeff723451b9e9b812887b7f9cb8575fa5e7ec7",
+            strip_prefix = "nanobind-da42c8a5890eff09e672e7cfd953627655aa3e28",
+            urls = [
+                "https://storage.googleapis.com/mirror.tensorflow.org/github.com/wjakob/nanobind/archive/da42c8a5890eff09e672e7cfd953627655aa3e28.tar.gz",
+                "https://github.com/wjakob/nanobind/archive/da42c8a5890eff09e672e7cfd953627655aa3e28.tar.gz",
+            ],
+        )
+    else:
+        _tensorflow_shim_repository(
+            name = "llvm-raw",
+            shim_dir = "llvm_raw",
+        )
+        _tensorflow_shim_repository(
+            name = "llvm-project",
+            shim_dir = "llvm_project",
+        )
+
+def litert_llvm_configure(llvm_configure_fn, with_compiler = False, with_tensorflow = False):
+    """Configures standalone `@llvm-project` only in TF-free compiler mode."""
+    if with_compiler and not with_tensorflow:
+        llvm_configure_fn(
+            name = "llvm-project",
+            repo_mapping = {
+                "@python_runtime": "@local_config_python",
+            },
+            targets = [],
+        )
 
 def _archive_with_build_files_impl(ctx):
     ctx.download_and_extract(

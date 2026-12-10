@@ -49,6 +49,7 @@ jobs:
               - '!litert/objc/**'
               - '!litert/swift/**'
               - '!litert_quantizer/**'
+              - '!litert_compiler/**'
       - name: Determine if build should run
         id: check
         shell: bash

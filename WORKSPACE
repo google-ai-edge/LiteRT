@@ -21,6 +21,7 @@ load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 # no-ops.
 load(
     "//third_party:tensorflow_shim.bzl",
+    "litert_llvm_configure",
     "litert_tf_config",
     "tensorflow_shim_dependencies",
     "tensorflow_shim_repositories",
@@ -28,9 +29,12 @@ load(
 
 litert_tf_config(name = "litert_tf_config")
 
-load("@litert_tf_config//:config.bzl", "WITH_TENSORFLOW")
+load("@litert_tf_config//:config.bzl", "WITH_COMPILER", "WITH_TENSORFLOW")
 
-tensorflow_shim_repositories(with_tensorflow = WITH_TENSORFLOW)
+tensorflow_shim_repositories(
+    with_compiler = WITH_COMPILER,
+    with_tensorflow = WITH_TENSORFLOW,
+)
 
 tensorflow_shim_dependencies(with_tensorflow = WITH_TENSORFLOW)
 
@@ -224,6 +228,16 @@ tf_workspace0()
 load("@rules_ml_toolchain//py:python_configure.bzl", "python_configure")
 
 python_configure(name = "local_config_python")
+
+# Standalone @llvm-project overlay for TF-free `litert_compiler` builds
+# (LITERT_WITH_COMPILER=1 / `--config=litert_compiler`). No-op otherwise.
+load("@llvm-raw//utils/bazel:configure.bzl", "llvm_configure")
+
+litert_llvm_configure(
+    llvm_configure,
+    with_compiler = WITH_COMPILER,
+    with_tensorflow = WITH_TENSORFLOW,
+)
 
 load("@com_google_protobuf//python/dist:system_python.bzl", "system_python")
 
