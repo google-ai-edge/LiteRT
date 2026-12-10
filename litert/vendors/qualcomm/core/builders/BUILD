@@ -60,8 +60,11 @@ cc_library(
     srcs = ["cast_op_builder.cc"],
     hdrs = ["cast_op_builder.h"],
     deps = [
+        ":elementwise_op_builder",
         ":op_builder",
+        "//litert/vendors/qualcomm/core:common",
         "//litert/vendors/qualcomm/core:op_code",
+        "//litert/vendors/qualcomm/core:tensor_pool",
         "//litert/vendors/qualcomm/core/wrappers:op_wrapper",
         "//litert/vendors/qualcomm/core/wrappers:tensor_wrapper",
         "@qairt//:qnn_lib_headers",
