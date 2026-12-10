@@ -314,7 +314,6 @@ setuptools.setup(
     include_package_data=True,
     has_ext_modules=lambda: True,
     keywords='litert tflite tensorflow tensor machine learning',
-    # TODO(b/475410468): Revisit Python version support: 3.8, 3.9, 3.10, 3.12.
     classifiers=[
         'Development Status :: 5 - Production/Stable',
         'Intended Audience :: Developers',
@@ -322,10 +321,10 @@ setuptools.setup(
         'Intended Audience :: Science/Research',
         'License :: OSI Approved :: Apache Software License',
         'Programming Language :: Python :: 3',
-        'Programming Language :: Python :: 3.8',
-        'Programming Language :: Python :: 3.9',
-        'Programming Language :: Python :: 3.10',
         'Programming Language :: Python :: 3.11',
+        'Programming Language :: Python :: 3.12',
+        'Programming Language :: Python :: 3.13',
+        'Programming Language :: Python :: 3.14',
         'Topic :: Scientific/Engineering',
         'Topic :: Scientific/Engineering :: Mathematics',
         'Topic :: Scientific/Engineering :: Artificial Intelligence',
@@ -337,6 +336,7 @@ setuptools.setup(
     package_dir={
         'ai_edge_litert_sdk_google_tensor': 'ai_edge_litert_sdk_google_tensor'
     },
+    python_requires='>=3.11',
     # Use the custom command for the build_py step
     cmdclass={
         'build_py': CustomBuildPy,
