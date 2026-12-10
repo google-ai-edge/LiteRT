@@ -114,6 +114,13 @@ class TensorWrapper final {
 
   bool IsPerChannelQuant() const {
     return std::holds_alternative<AxisScaleOffsetQuantizeParamsWrapper>(
+               quantize_params_) ||
+           std::holds_alternative<BwAxisScaleOffsetQuantizeParamsWrapper>(
+               quantize_params_);
+  }
+
+  bool IsFloatBlockQuant() const {
+    return std::holds_alternative<BwFloatBlockQuantizeParamsWrapper>(
         quantize_params_);
   }
 
