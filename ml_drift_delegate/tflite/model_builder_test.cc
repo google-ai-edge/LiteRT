@@ -28,11 +28,12 @@
 #include <variant>
 #include <vector>
 
-#include "testing/base/public/gmock.h"
-#include "testing/base/public/gunit.h"
+#include <gmock/gmock.h>  // copybara:comment_replace(gmock) #include "testing/base/public/gmock.h"
+#include <gtest/gtest.h>  // copybara:comment_replace(gunit) #include "testing/base/public/gunit.h"
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/status_matchers.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "flatbuffers/flexbuffers.h"  // from @flatbuffers
 #include "ml_drift/common/data_type.h"  // from @ml_drift
@@ -51,6 +52,14 @@
 #include "tflite/core/c/builtin_op_data.h"
 #include "tflite/core/subgraph.h"
 #include "tflite/interpreter.h"
+
+// The open-source gtest/gmock don't provide these status macros.
+#if !defined(EXPECT_OK)
+#define EXPECT_OK(status) EXPECT_THAT(status, ::absl_testing::IsOk())
+#endif  // !defined(EXPECT_OK)
+#if !defined(ASSERT_OK)
+#define ASSERT_OK(status) ASSERT_THAT(status, ::absl_testing::IsOk())
+#endif  // !defined(ASSERT_OK)
 
 namespace litert::ml_drift {
 namespace {
@@ -3800,6 +3809,142 @@ TEST_F(FullyConnectedOperationParserTest, ParseSrc3dDst2d) {
   ASSERT_EQ(fc_output->tensor.shape, ::ml_drift::BHWC(1, 1, 16, 8));
   ASSERT_EQ(graph_.inputs()[0]->tensor.shape, ::ml_drift::BHWC(1, 1, 16, 4));
   ASSERT_EQ(graph_.outputs()[0]->tensor.shape, ::ml_drift::BHWC(16, 1, 1, 8));
+}
+
+// Expects `type` then a RESHAPE from BHWC(1, 1, 16, 8) to BHWC(16, 1, 1, 8).
+void ExpectFullyConnectedOutputReshape(const ::ml_drift::GraphFloat32& graph,
+                                       ::ml_drift::OperationType type) {
+  ASSERT_GE(graph.nodes().size(), 2);
+  EXPECT_EQ(
+      ::ml_drift::OperationTypeFromString(graph.nodes()[0]->operation.type),
+      type);
+  EXPECT_EQ(
+      ::ml_drift::OperationTypeFromString(graph.nodes()[1]->operation.type),
+      ::ml_drift::OperationType::kReshape);
+  EXPECT_EQ(graph.FindOutputs(graph.nodes()[0]->id)[0]->tensor.shape,
+            ::ml_drift::BHWC(1, 1, 16, 8));
+  EXPECT_EQ(graph.FindInputs(graph.nodes()[1]->id)[0],
+            graph.FindOutputs(graph.nodes()[0]->id)[0]);
+  EXPECT_EQ(std::any_cast<const ::ml_drift::ReshapeAttributes&>(
+                graph.nodes()[1]->operation.attributes)
+                .new_shape,
+            ::ml_drift::BHWC(16, 1, 1, 8));
+  ASSERT_EQ(graph.outputs().size(), 1);
+  EXPECT_EQ(graph.outputs()[0]->tensor.shape, ::ml_drift::BHWC(16, 1, 1, 8));
+}
+
+TEST_F(FullyConnectedOperationParserTest, ParseInt8WeightsSrc3dDst2d) {
+  context_->ChangeTensorShape(1, std::vector<int>({1, 16, 4}));
+  context_->ChangeTensorShape(2, std::vector<int>({8, 4}));
+  context_->ChangeTensorShape(3, std::vector<int>({16, 8}));
+  context_->QuantizeTensor(2, kTfLiteInt8);
+  context_->SetTensorType(2, kTfLiteInt8, kTfLiteMmapRo);
+  ASSERT_TRUE(parser_
+                  ->IsSupported(context_.get(), context_->node(),
+                                context_->registration())
+                  .ok());
+
+  ObjectReader reader(&graph_, context_.get(), context_->node(),
+                      &tensor_to_value_,
+                      /*quant_conversion_map=*/nullptr,
+                      /*tensor_to_buffer_id_map=*/nullptr,
+                      /*shared_tensor_map=*/nullptr);
+  parser_->Parse(context_->node(), context_->registration(), &graph_, &reader);
+
+  ASSERT_EQ(graph_.nodes().size(), 2);
+  ASSERT_NO_FATAL_FAILURE(ExpectFullyConnectedOutputReshape(
+      graph_, ::ml_drift::OperationType::kFullyConnectedInt8));
+}
+
+TEST_F(FullyConnectedOperationParserTest, ParseInt4BlockwiseWeightsSrc3dDst2d) {
+  context_->ChangeTensorShape(1, std::vector<int>({1, 16, 64}));
+  context_->ChangeTensorShape(2, std::vector<int>({8, 64}));
+  context_->ChangeTensorShape(3, std::vector<int>({16, 8}));
+  // The blockwise scales, one per block of 32 inputs (8 x 2), in the stub's
+  // otherwise unused tensor 0.
+  context_->ChangeTensorShape(0, std::vector<int>({8, 2}));
+  TfLiteTensor* weights_tensor = context_->tensor(2);
+  weights_tensor->type = kTfLiteInt4;
+  weights_tensor->allocation_type = kTfLiteMmapRo;
+  weights_tensor->quantization.type = kTfLiteBlockwiseQuantization;
+  auto quant_params = std::make_unique<TfLiteBlockwiseQuantization>();
+  quant_params->scale = 0;
+  quant_params->zero_point = -1;
+  quant_params->blocksize = 32;
+  quant_params->quantized_dimension = 0;
+  weights_tensor->quantization.params = quant_params.release();
+
+  ASSERT_TRUE(parser_
+                  ->IsSupported(context_.get(), context_->node(),
+                                context_->registration())
+                  .ok());
+
+  ObjectReader reader(&graph_, context_.get(), context_->node(),
+                      &tensor_to_value_,
+                      /*quant_conversion_map=*/nullptr,
+                      /*tensor_to_buffer_id_map=*/nullptr,
+                      /*shared_tensor_map=*/nullptr);
+  parser_->Parse(context_->node(), context_->registration(), &graph_, &reader);
+
+  ASSERT_EQ(graph_.nodes().size(), 2);
+  ASSERT_NO_FATAL_FAILURE(ExpectFullyConnectedOutputReshape(
+      graph_, ::ml_drift::OperationType::kFullyConnectedInt4));
+}
+
+// Parses a [1, 16, 4] x [8, 4] -> [16, 8] FULLY_CONNECTED (the caller sets
+// the weights) with a fused RELU and expects the RELU after the output
+// RESHAPE, reading its output and writing the graph output.
+void ExpectFusedReluAfterOutputReshape(StubTfLiteContext* context,
+                                       TFLiteOperationParser* parser,
+                                       ::ml_drift::OperationType type) {
+  context->ChangeTensorShape(1, std::vector<int>({1, 16, 4}));
+  context->ChangeTensorShape(3, std::vector<int>({16, 8}));
+  static_cast<TfLiteFullyConnectedParams*>(context->node()->builtin_data)
+      ->activation = kTfLiteActRelu;
+  ASSERT_TRUE(
+      parser->IsSupported(context, context->node(), context->registration())
+          .ok());
+  ::ml_drift::GraphFloat32 graph;
+  absl::flat_hash_map<int, ::ml_drift::Value*> tensor_to_value;
+  ObjectReader reader(&graph, context, context->node(), &tensor_to_value,
+                      /*quant_conversion_map=*/nullptr,
+                      /*tensor_to_buffer_id_map=*/nullptr,
+                      /*shared_tensor_map=*/nullptr);
+  parser->Parse(context->node(), context->registration(), &graph, &reader);
+
+  ASSERT_EQ(graph.nodes().size(), 3);
+  ASSERT_NO_FATAL_FAILURE(ExpectFullyConnectedOutputReshape(graph, type));
+  EXPECT_EQ(
+      ::ml_drift::OperationTypeFromString(graph.nodes()[2]->operation.type),
+      ::ml_drift::OperationType::kRelu);
+  EXPECT_EQ(graph.FindInputs(graph.nodes()[2]->id)[0],
+            graph.FindOutputs(graph.nodes()[1]->id)[0]);
+  EXPECT_EQ(graph.FindOutputs(graph.nodes()[2]->id)[0], graph.outputs()[0]);
+}
+
+TEST_F(FullyConnectedOperationParserTest,
+       ParseRuntimeWeightsSrc3dDst2dWithFusedRelu) {
+  context_->ChangeTensorShape(2, std::vector<int>({8, 4}));
+  ExpectFusedReluAfterOutputReshape(context_.get(), parser_.get(),
+                                    ::ml_drift::OperationType::kFullyConnected);
+}
+
+TEST_F(FullyConnectedOperationParserTest,
+       ParseInt8WeightsSrc3dDst2dWithFusedRelu) {
+  context_->ChangeTensorShape(2, std::vector<int>({8, 4}));
+  context_->QuantizeTensor(2, kTfLiteInt8);
+  context_->SetTensorType(2, kTfLiteInt8, kTfLiteMmapRo);
+  ExpectFusedReluAfterOutputReshape(
+      context_.get(), parser_.get(),
+      ::ml_drift::OperationType::kFullyConnectedInt8);
+}
+
+TEST_F(FullyConnectedOperationParserTest,
+       ParseFloatWeightsSrc3dDst2dWithFusedRelu) {
+  context_->ChangeTensorShape(2, std::vector<int>({8, 4}));
+  context_->SetTensorType(2, kTfLiteFloat32, kTfLiteMmapRo);
+  ExpectFusedReluAfterOutputReshape(context_.get(), parser_.get(),
+                                    ::ml_drift::OperationType::kConvolution2D);
 }
 
 TEST(GatherOperationParserTest, TestNumInputs) {
