@@ -18,6 +18,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -33,6 +34,7 @@ constexpr int kRowBlock = 16;
 constexpr int kTargetCtas = 160;
 constexpr int kMaxDepth = 512;
 constexpr int kMaxSplits = 256;
+constexpr int kMaxDevices = 64;
 
 bool IsFloatType(int32_t type) {
   return type == kLiteRtNvidiaGeneralFloat32 ||
@@ -702,15 +704,26 @@ extern "C" cudaError_t LiteRtNvidiaLaunchGeneralAttention(
         static_cast<const bool*>(mask), p.cache_len + p.new_len, sees);
   }
   const size_t shared = SharedBytes(p, layout.key_tile);
-  static bool configured = false;
-  if (!configured) {
+  static std::atomic<bool> configured[kMaxDevices] = {};
+  int device = -1;
+  const bool have_device = cudaGetDevice(&device) == cudaSuccess &&
+                           device >= 0 && device < kMaxDevices;
+  if (!have_device || !configured[device].load(std::memory_order_acquire)) {
+    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+    const bool swapped =
+        cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess;
     const cudaError_t status = cudaFuncSetAttribute(
         GeneralAttendKernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
         static_cast<int>(SharedBytes(
             LiteRtNvidiaGeneralAttentionParams{1, 1, kMaxDepth},
             KeyTile(kMaxDepth))));
+    if (swapped) {
+      static_cast<void>(cudaThreadExchangeStreamCaptureMode(&mode));
+    }
     if (status != cudaSuccess) return status;
-    configured = true;
+    if (have_device) {
+      configured[device].store(true, std::memory_order_release);
+    }
   }
   const dim3 grid(layout.splits, p.kv_heads, layout.row_blocks);
   GeneralAttendKernel<<<grid, kThreads, shared, stream>>>(

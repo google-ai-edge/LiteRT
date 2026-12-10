@@ -1725,7 +1725,16 @@ __global__ void __launch_bounds__(kQuantThreads)
   __threadfence();
   __syncthreads();
   if (tid == 0) {
-    last_s = atomicAdd(blocks_done + blockIdx.y, 1u) + 1 == gridDim.x;
+    unsigned int done = 0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;\n"
+                 : "=r"(done)
+                 : "l"(blocks_done + blockIdx.y)
+                 : "memory");
+#else
+    done = atomicAdd(blocks_done + blockIdx.y, 1u);
+#endif
+    last_s = done + 1 == gridDim.x;
   }
   __syncthreads();
   if (!last_s) {
@@ -1736,10 +1745,13 @@ __global__ void __launch_bounds__(kQuantThreads)
   }
   // The combine, as DecodeAttentionCombine's eight warps fold the splits:
   // warp w the splits w, w + 8, ..., then the warps' sums in their order.
+  // Partials were written by other CTAs and ws_m/ws_l interleave rows across
+  // shared 32B sectors, so bypass this SM's non-coherent L1 cache.
   constexpr int kFolds = kCombineThreads / 32;
   float m_row = -INFINITY;
   for (int split = 0; split < splits; ++split) {
-    m_row = fmaxf(m_row, ws_m[row_parts + static_cast<size_t>(split) * rows]);
+    m_row = fmaxf(m_row,
+                  __ldcg(ws_m + row_parts + static_cast<size_t>(split) * rows));
   }
   float l_fold[kFolds];
   float acc_fold[kFolds];
@@ -1753,10 +1765,11 @@ __global__ void __launch_bounds__(kQuantThreads)
     for (int w = 0; w < kFolds; ++w) {
       if (first + w < splits) {
         const size_t at = row_parts + static_cast<size_t>(first + w) * rows;
-        const float m = ws_m[at];
+        const float m = __ldcg(ws_m + at);
         const float weight = m == -INFINITY ? 0.0f : __expf(m - m_row);
-        l_fold[w] = fmaf(weight, ws_l[at], l_fold[w]);
-        acc_fold[w] = fmaf(weight, ws_acc[at * kQuantDepth + tid], acc_fold[w]);
+        l_fold[w] = fmaf(weight, __ldcg(ws_l + at), l_fold[w]);
+        acc_fold[w] =
+            fmaf(weight, __ldcg(ws_acc + at * kQuantDepth + tid), acc_fold[w]);
       }
     }
   }

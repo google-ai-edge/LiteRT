@@ -39,11 +39,9 @@
 // the tiles none of its rows can see. Keys no row can see must therefore not
 // matter to the result, which holds when exp(fill - max score) underflows (any
 // customary mask fill does); a row that sees no key at all still gets the
-// softmax over all keys. The value products accumulate in FP16 over at most
-// eight tiles, with weights relative to the largest score of their row so
-// far, and in FP32 beyond. The scores of FP16 queries accumulate in FP32;
-// those of BF16 queries, which are only precise to 8 bits, accumulate in FP16
-// over at most 128 dims and in FP32 beyond.
+// softmax over all keys. Both score and value products accumulate in FP32;
+// probabilities are stored in FP16 scaled by 2^14 so small weights retain
+// dynamic range.
 struct LiteRtNvidiaAttentionShape {
   int32_t heads;
   int32_t rows;  // per head
@@ -109,10 +107,11 @@ extern "C" cudaError_t LiteRtNvidiaLaunchTiledAttentionInt8(
 // as stored (INT8, or INT4 two per byte when params->cache_bits is 4), and
 // k_new and v_new are the INT8 rows [heads, new_len, depth] of the chunk's
 // keys and values (LiteRtNvidiaLaunchQuantizeRows), with the scales of the
-// cache, or null when new_len is 0. out is FP16 and the mask is required. A
-// block dequantizes each tile to FP16 as it stages it and reads only the
-// tiles some row of the block can see. A row that sees no key gets zero,
-// whatever the fill: the graphs replace it, or never read it.
+// cache, or null when new_len is 0. out is FP16 (`out_bf16` false) or BF16
+// (`out_bf16` true), and the mask is required. A block dequantizes each tile
+// to FP16 as it stages it and reads only the tiles some row of the block can
+// see. A row that sees no key gets zero, whatever the fill: the graphs replace
+// it, or never read it.
 //
 // Depth 256 and cache_len a multiple of 16 besides the conditions of
 // LiteRtNvidiaTiledAttentionSupports.
@@ -127,7 +126,7 @@ extern "C" cudaError_t LiteRtNvidiaLaunchTiledQuantAttention(
     const LiteRtNvidiaAttentionShape* shape,
     const LiteRtNvidiaQuantAttentionParams* params, const void* q,
     const void* k, const void* v, const void* k_new, const void* v_new,
-    const bool* mask, float fill, void* out, void* workspace,
+    const bool* mask, float fill, void* out, bool out_bf16, void* workspace,
     cudaStream_t stream);
 
 // Overrides LITERT_NVIDIA_TILED_ATTN_FAST_MASK for tests: 0 disables the

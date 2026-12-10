@@ -39,10 +39,16 @@ using litert::nvidia::qsa::kBlock;
 using litert::nvidia::qsa::kKeysPerThread;
 using litert::nvidia::qsa::kSelectThreads;
 using litert::nvidia::qsa::kStageKeys;
+using litert::nvidia::qsa::kStreamBuf;
+using litert::nvidia::qsa::kStreamGroups;
+using litert::nvidia::qsa::kStreamMaxBlocks;
+using litert::nvidia::qsa::kStreamMaxTopk;
+using litert::nvidia::qsa::kStreamThreads;
 using litert::nvidia::qsa::LoadAsFloat;
 using litert::nvidia::qsa::LoadEightAsFloat;
 using litert::nvidia::qsa::SelectListKeys;
 using litert::nvidia::qsa::SelectRun;
+using litert::nvidia::qsa::SelectsByStream;
 using litert::nvidia::qsa::SelectThreads;
 using litert::nvidia::qsa::StoreFromFloat;
 using litert::nvidia::qsa::ToFloat;
@@ -84,15 +90,153 @@ __device__ __forceinline__ bool BlockComplete(const void* mask, int32_t type,
   return m[0] == 0.0f && m[1] == 0.0f && m[2] == 0.0f && m[3] == 0.0f;
 }
 
+// The diagonal entry of a mask row: whether the step's row t holds a real
+// token (right padding hides its own key). Uses precomputed [rows, 4] interval
+// bounds when available for the row, falling back to `mask` otherwise.
+__device__ __forceinline__ bool DiagonalVisibleRow(
+    const void* mask, int32_t type, int32_t mask_len,
+    const int32_t* mask_rows, int32_t row, int64_t column) {
+  if (mask_rows != nullptr) {
+    const int32_t* mr = mask_rows + int64_t{row} * 4;
+    if (mr[2] != 0) {
+      return column >= mr[0] && column < mr[1];
+    }
+  }
+  return DiagonalVisible(mask, type, int64_t{row} * mask_len + column);
+}
+
+// Whether all four keys of block `block` are visible to row `row`. Uses
+// precomputed [rows, 4] interval bounds when available for the row, falling
+// back to `mask` otherwise.
+__device__ __forceinline__ bool BlockCompleteRow(
+    const void* mask, int32_t type, int32_t mask_len,
+    const int32_t* mask_rows, int32_t row, int32_t block) {
+  if (mask_rows != nullptr) {
+    const int32_t* mr = mask_rows + int64_t{row} * 4;
+    if (mr[2] != 0) {
+      const int32_t base = 4 * block;
+      return base >= mr[0] && base + 4 <= mr[1];
+    }
+  }
+  return BlockComplete(mask, type, int64_t{row} * mask_len, block);
+}
+
+// Summarizes each row of `mask` [rows, mask_len] into [rows, 4] int32 entries
+// {lo, hi, is_interval, 0} once per chunk so downstream QSA kernels skip
+// repeated full-mask reads on interval rows.
+__global__ void __launch_bounds__(kBlock) QsaMaskRowsKernel(
+    int32_t rows, int32_t mask_len, int32_t mask_type,
+    const void* __restrict__ mask, int32_t* __restrict__ mask_rows) {
+  constexpr int kWarps = kBlock / 32;
+  __shared__ int32_t s_count[kWarps];
+  __shared__ int32_t s_lo[kWarps];
+  __shared__ int32_t s_hi[kWarps];
+  __shared__ int32_t s_ambig[kWarps];
+
+  const int32_t row = static_cast<int32_t>(blockIdx.x);
+  if (row >= rows) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid % 32;
+  const int warp = tid / 32;
+
+  int32_t count = 0;
+  int32_t lo = mask_len;
+  int32_t hi = 0;
+  int32_t ambig = 0;
+
+  if (mask_type == kLiteRtNvidiaQsaMaskBool) {
+    const uint8_t* m =
+        static_cast<const uint8_t*>(mask) + int64_t{row} * mask_len;
+    const bool aligned16 = (reinterpret_cast<uintptr_t>(m) & 15u) == 0u;
+    const int32_t vec_end = aligned16 ? (mask_len & ~15) : 0;
+    for (int32_t c = tid * 16; c < vec_end; c += kBlock * 16) {
+      const uint4 raw = *reinterpret_cast<const uint4*>(m + c);
+      if ((raw.x | raw.y | raw.z | raw.w) == 0u) continue;
+      const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+      for (int wi = 0; wi < 4; ++wi) {
+        const uint32_t w = words[wi];
+        const int32_t col = c + wi * 4;
+        if (w == 0u) continue;
+        if (w == 0x01010101u) {
+          count += 4;
+          lo = min(lo, col);
+          hi = max(hi, col + 4);
+        } else {
+#pragma unroll
+          for (int b = 0; b < 4; ++b) {
+            if (((w >> (8 * b)) & 0xFFu) != 0u) {
+              ++count;
+              lo = min(lo, col + b);
+              hi = max(hi, col + b + 1);
+            }
+          }
+        }
+      }
+    }
+    for (int32_t c = vec_end + tid; c < mask_len; c += kBlock) {
+      if (m[c] != 0) {
+        ++count;
+        lo = min(lo, c);
+        hi = max(hi, c + 1);
+      }
+    }
+  } else {
+    const float* m = static_cast<const float*>(mask) + int64_t{row} * mask_len;
+    for (int32_t c = tid; c < mask_len; c += kBlock) {
+      const float v = m[c];
+      const bool vis = v == 0.0f;
+      if (vis) {
+        ++count;
+        lo = min(lo, c);
+        hi = max(hi, c + 1);
+      }
+      if ((v > -1.0f) != vis) ambig = 1;
+    }
+  }
+
+  count = __reduce_add_sync(0xffffffffu, count);
+  lo = __reduce_min_sync(0xffffffffu, lo);
+  hi = __reduce_max_sync(0xffffffffu, hi);
+  ambig = __reduce_or_sync(0xffffffffu, ambig);
+  if (lane == 0) {
+    s_count[warp] = count;
+    s_lo[warp] = lo;
+    s_hi[warp] = hi;
+    s_ambig[warp] = ambig;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    const bool has_w = lane < kWarps;
+    const int32_t total =
+        __reduce_add_sync(0xffffffffu, has_w ? s_count[lane] : 0);
+    const int32_t min_lo =
+        __reduce_min_sync(0xffffffffu, has_w ? s_lo[lane] : mask_len);
+    const int32_t max_hi =
+        __reduce_max_sync(0xffffffffu, has_w ? s_hi[lane] : 0);
+    const int32_t any_ambig =
+        __reduce_or_sync(0xffffffffu, has_w ? s_ambig[lane] : 0);
+    if (lane == 0) {
+      int32_t* out = mask_rows + int64_t{row} * 4;
+      out[0] = total > 0 ? min_lo : 0;
+      out[1] = total > 0 ? max_hi : 0;
+      out[2] =
+          (any_ambig == 0 && (total == 0 || max_hi - min_lo == total)) ? 1 : 0;
+      out[3] = 0;
+    }
+  }
+}
+
 // The step's tokens up to the last one whose own key the mask shows.
 __device__ int32_t ValidRows(const LiteRtNvidiaQsaIndexerParams& p,
-                             const void* mask, int32_t pos0, float* scratch) {
+                             const void* mask, const int32_t* mask_rows,
+                             int32_t pos0, float* scratch) {
   int32_t valid = 0;
   for (int32_t t = threadIdx.x; t < p.rows; t += blockDim.x) {
     const int64_t column = int64_t{pos0} + t;
     if (column < p.mask_len &&
-        DiagonalVisible(mask, p.mask_type,
-                        int64_t{t} * p.mask_len + column)) {
+        DiagonalVisibleRow(mask, p.mask_type, p.mask_len, mask_rows, t,
+                           column)) {
       valid = t + 1;
     }
   }
@@ -124,9 +268,10 @@ __device__ void UpdateRingAndPool(
     State* ring, State* pool, const float* __restrict__ norm_weight,
     const float* __restrict__ cos, const float* __restrict__ sin,
     const int32_t* __restrict__ start_pos, const void* __restrict__ mask,
-    const LiteRtNvidiaQsaRows& model, int64_t ring_stride,
-    int64_t pool_stride, int32_t candidate, int32_t first_row,
-    float (*old_ring)[kMaxIndexDim], float* pooled, float* scratch) {
+    const int32_t* __restrict__ mask_rows, const LiteRtNvidiaQsaRows& model,
+    int64_t ring_stride, int64_t pool_stride, int32_t candidate,
+    int32_t first_row, float (*old_ring)[kMaxIndexDim], float* pooled,
+    float* scratch) {
   const int32_t dim = p.index_dim;
   const bool row_model = model.context_len != nullptr;
   if (row_model && !FirstOfSlot(model, first_row)) return;
@@ -156,7 +301,7 @@ __device__ void UpdateRingAndPool(
     }
     __syncthreads();
   } else {
-    valid = ValidRows(p, mask, pos0, scratch);  // synchronizes
+    valid = ValidRows(p, mask, mask_rows, pos0, scratch);  // synchronizes
   }
   const int32_t end_pos = pos0 + valid;
   const int32_t end_blk = end_pos / kLiteRtNvidiaQsaBlockTokens;
@@ -225,12 +370,13 @@ __global__ void __launch_bounds__(kBlock) QsaPoolUpdateKernel(
     State* ring, State* pool, const float* __restrict__ norm_weight,
     const float* __restrict__ cos, const float* __restrict__ sin,
     const int32_t* __restrict__ start_pos, const void* __restrict__ mask,
-    LiteRtNvidiaQsaRows model, int64_t ring_stride, int64_t pool_stride) {
+    const int32_t* __restrict__ mask_rows, LiteRtNvidiaQsaRows model,
+    int64_t ring_stride, int64_t pool_stride) {
   __shared__ float old_ring[kLiteRtNvidiaQsaBlockTokens][kMaxIndexDim];
   __shared__ float pooled[kMaxIndexDim];
   __shared__ float scratch[32];
   UpdateRingAndPool(p, k_new, ring, pool, norm_weight, cos, sin, start_pos,
-                    mask, model, ring_stride, pool_stride,
+                    mask, mask_rows, model, ring_stride, pool_stride,
                     static_cast<int32_t>(blockIdx.x),
                     static_cast<int32_t>(blockIdx.y), old_ring, pooled,
                     scratch);
@@ -346,6 +492,11 @@ __device__ __forceinline__ void TileReluProducts(
 
 // Steps of at least this many rows (prefill chunks) score on tensor cores.
 constexpr int32_t kTensorScoreRows = 64;
+// Resident-pool score kernel geometry (64 rows per CTA, pool tile stays in
+// static shared memory <= 48 KB across all index heads for index_dim <= 128).
+constexpr int kResidentRows = 64;
+constexpr int kResidentMaxDim = 128;
+constexpr int kResidentPoolLd = kResidentMaxDim + 8;  // 16-byte aligned halves
 // Floats of the score kernels' shared memory: the FP32 tiles, or the FP16
 // tiles of the tensor-core product (queries and pool, each in a high and a
 // low part); the relu'd products [kTileVectors][kTileBlocks] reuse it.
@@ -354,16 +505,170 @@ constexpr int kScoreShared =
     std::max(2 * kTileDims * (kTileVectors + kTilePad),
              (2 * kTileVectors + 2 * kTileBlocks) * kTensorLd / 2);
 
-// TileReluProducts on tensor cores, for long steps: FP16 products with FP32
-// accumulation of the queries and the pool each split into an FP16 high part
-// and the FP16 rounding of the rest (a BF16 or FP16 query has no rest), so
-// a product carries about 22 bits of each operand: the scores agree with the
-// FP32 product to about 1e-6 of their size. index_dim a multiple of 16.
+// Eight floats split into a high and a low FP16 part, 16 bytes each.
+__device__ __forceinline__ void SplitEightToHalf(const float (&eight)[8],
+                                                 __half* hi, __half* lo) {
+  __align__(16) __half h[8];
+  __align__(16) __half l[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    h[j] = __float2half(eight[j]);
+    l[j] = __float2half(eight[j] - __half2float(h[j]));
+  }
+  *reinterpret_cast<uint4*>(hi) = *reinterpret_cast<const uint4*>(h);
+  *reinterpret_cast<uint4*>(lo) = *reinterpret_cast<const uint4*>(l);
+}
+
+// Eight floats split into two BF16 parts (exact for every finite FP16 value).
+__device__ __forceinline__ void SplitEightToBf16Pair(const float (&eight)[8],
+                                                     __nv_bfloat16* hi,
+                                                     __nv_bfloat16* lo) {
+  __align__(16) __nv_bfloat16 h[8];
+  __align__(16) __nv_bfloat16 l[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    h[j] = __float2bfloat16_rn(eight[j]);
+    l[j] = __float2bfloat16_rn(eight[j] - __bfloat162float(h[j]));
+  }
+  *reinterpret_cast<uint4*>(hi) = *reinterpret_cast<const uint4*>(h);
+  *reinterpret_cast<uint4*>(lo) = *reinterpret_cast<const uint4*>(l);
+}
+
+// Eight floats split into three BF16 parts (24-bit FP32 precision across the
+// full FP32 exponent range).
+__device__ __forceinline__ void SplitEightToBf16Triple(const float (&eight)[8],
+                                                       __nv_bfloat16* hi,
+                                                       __nv_bfloat16* mid,
+                                                       __nv_bfloat16* lo) {
+  __align__(16) __nv_bfloat16 h[8];
+  __align__(16) __nv_bfloat16 m[8];
+  __align__(16) __nv_bfloat16 l[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    h[j] = __float2bfloat16_rn(eight[j]);
+    const float r1 = eight[j] - __bfloat162float(h[j]);
+    m[j] = __float2bfloat16_rn(r1);
+    l[j] = __float2bfloat16_rn(r1 - __bfloat162float(m[j]));
+  }
+  *reinterpret_cast<uint4*>(hi) = *reinterpret_cast<const uint4*>(h);
+  *reinterpret_cast<uint4*>(mid) = *reinterpret_cast<const uint4*>(m);
+  *reinterpret_cast<uint4*>(lo) = *reinterpret_cast<const uint4*>(l);
+}
+
+// Native BF16 tensor-core products for BF16 queries: queries stay exact across
+// the full FP32 exponent range without FP16 overflow/underflow, while FP16
+// pools split exactly into 2 BF16 parts and FP32 pools split into 3 BF16 parts
+// (24-bit precision, reusing the unused second query tile in shared memory).
+template <typename State>
+__device__ __forceinline__ void TileReluProductsTensorBf16(
+    const LiteRtNvidiaQsaIndexerParams& p, const void* __restrict__ q,
+    int64_t q_vector0, int32_t vectors, const State* __restrict__ pool,
+    int32_t block0, int32_t bound, float* shared) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+  namespace wmma = nvcuda::wmma;
+  static_assert(kTileVectors == kTileBlocks,
+                "BF16 triple pool split reuses the second query tile");
+  constexpr bool kFp16State = sizeof(State) == 2;
+  __nv_bfloat16* q_tile = reinterpret_cast<__nv_bfloat16*>(shared);
+  __nv_bfloat16* p_hi = q_tile + kTileVectors * kTensorLd;
+  __nv_bfloat16* p_mid = p_hi + kTileBlocks * kTensorLd;
+  __nv_bfloat16* p_lo = p_mid + kTileBlocks * kTensorLd;
+  float* products = shared;  // [kTileVectors][kTileBlocks]
+  const int32_t dim = p.index_dim;
+  const int warp = threadIdx.x / 32;
+  const int vector0 = (warp / 2) * 16;  // 8 warps: 4 x 2 of 16 x 32
+  const int column0 = (warp % 2) * 32;
+  wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2];
+  wmma::fill_fragment(acc[0], 0.0f);
+  wmma::fill_fragment(acc[1], 0.0f);
+  const uint16_t* q_bits = static_cast<const uint16_t*>(q);
+  for (int32_t d0 = 0; d0 < dim; d0 += kTileDims) {
+    for (int i = threadIdx.x * 8; i < kTileVectors * kTileDims;
+         i += kBlock * 8) {
+      const int v = i / kTileDims;
+      const int d = i % kTileDims;
+      uint4 raw = make_uint4(0, 0, 0, 0);
+      if (v < vectors && d0 + d < dim) {
+        raw = *reinterpret_cast<const uint4*>(
+            q_bits + (q_vector0 + v) * dim + d0 + d);
+      }
+      *reinterpret_cast<uint4*>(q_tile + v * kTensorLd + d) = raw;
+    }
+    for (int i = threadIdx.x * 8; i < kTileBlocks * kTileDims;
+         i += kBlock * 8) {
+      const int b = i / kTileDims;
+      const int d = i % kTileDims;
+      const int32_t block = block0 + b;
+      float eight[8] = {};
+      if (block < bound && d0 + d < dim) {
+        LoadEightAsFloat(pool, StateType<State>(),
+                         int64_t{block} * dim + d0 + d, eight);
+      }
+      if constexpr (kFp16State) {
+        SplitEightToBf16Pair(eight, p_hi + b * kTensorLd + d,
+                             p_mid + b * kTensorLd + d);
+      } else {
+        SplitEightToBf16Triple(eight, p_hi + b * kTensorLd + d,
+                               p_mid + b * kTensorLd + d,
+                               p_lo + b * kTensorLd + d);
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int kk = 0; kk < kTileDims; kk += 16) {
+      wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16,
+                     wmma::row_major>
+          a;
+      wmma::load_matrix_sync(a, q_tile + vector0 * kTensorLd + kk, kTensorLd);
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const int column = column0 + 16 * j;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16,
+                       wmma::col_major>
+            b;
+        if constexpr (!kFp16State) {
+          wmma::load_matrix_sync(b, p_lo + column * kTensorLd + kk, kTensorLd);
+          wmma::mma_sync(acc[j], a, b, acc[j]);
+        }
+        wmma::load_matrix_sync(b, p_mid + column * kTensorLd + kk, kTensorLd);
+        wmma::mma_sync(acc[j], a, b, acc[j]);
+        wmma::load_matrix_sync(b, p_hi + column * kTensorLd + kk, kTensorLd);
+        wmma::mma_sync(acc[j], a, b, acc[j]);
+      }
+    }
+    __syncthreads();
+  }
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    wmma::store_matrix_sync(products + vector0 * kTileBlocks + column0 + 16 * j,
+                            acc[j], kTileBlocks, wmma::mem_row_major);
+  }
+  __syncthreads();
+  for (int i = threadIdx.x; i < kTileVectors * kTileBlocks; i += kBlock) {
+    products[i] = fmaxf(products[i], 0.0f);
+  }
+  __syncthreads();
+#else
+  TileReluProducts<State>(p, q, q_vector0, vectors, pool, block0, bound,
+                          shared);
+#endif
+}
+
+// TileReluProducts on tensor cores, for long steps: BF16 queries run on native
+// BF16 tensor cores (exact query dynamic range, pool split into 2 or 3 BF16
+// parts); FP16 and FP32 queries run on FP16 tensor cores with FP32
+// accumulation (FP32 queries and pool split into FP16 high and low parts).
+// index_dim a multiple of 16.
 template <typename State>
 __device__ __forceinline__ void TileReluProductsTensor(
     const LiteRtNvidiaQsaIndexerParams& p, const void* __restrict__ q,
     int64_t q_vector0, int32_t vectors, const State* __restrict__ pool,
     int32_t block0, int32_t bound, float* shared) {
+  if (p.q_type == kLiteRtNvidiaQsaBFloat16) {
+    TileReluProductsTensorBf16<State>(p, q, q_vector0, vectors, pool, block0,
+                                      bound, shared);
+    return;
+  }
   namespace wmma = nvcuda::wmma;
   __half* q_hi = reinterpret_cast<__half*>(shared);
   __half* q_lo = q_hi + kTileVectors * kTensorLd;
@@ -378,18 +683,6 @@ __device__ __forceinline__ void TileReluProductsTensor(
   wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2];
   wmma::fill_fragment(acc[0], 0.0f);
   wmma::fill_fragment(acc[1], 0.0f);
-  // Eight values in a high and a low FP16 part, 16 bytes each.
-  const auto split = [](const float (&eight)[8], __half* hi, __half* lo) {
-    __align__(16) __half h[8];
-    __align__(16) __half l[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      h[j] = __float2half(eight[j]);
-      l[j] = __float2half(eight[j] - __half2float(h[j]));
-    }
-    *reinterpret_cast<uint4*>(hi) = *reinterpret_cast<const uint4*>(h);
-    *reinterpret_cast<uint4*>(lo) = *reinterpret_cast<const uint4*>(l);
-  };
   for (int32_t d0 = 0; d0 < dim; d0 += kTileDims) {
     for (int i = threadIdx.x * 8; i < kTileVectors * kTileDims;
          i += kBlock * 8) {
@@ -399,7 +692,8 @@ __device__ __forceinline__ void TileReluProductsTensor(
       if (v < vectors && d0 + d < dim) {
         LoadEightAsFloat(q, p.q_type, (q_vector0 + v) * dim + d0 + d, eight);
       }
-      split(eight, q_hi + v * kTensorLd + d, q_lo + v * kTensorLd + d);
+      SplitEightToHalf(eight, q_hi + v * kTensorLd + d,
+                       q_lo + v * kTensorLd + d);
     }
     for (int i = threadIdx.x * 8; i < kTileBlocks * kTileDims;
          i += kBlock * 8) {
@@ -411,7 +705,8 @@ __device__ __forceinline__ void TileReluProductsTensor(
         LoadEightAsFloat(pool, StateType<State>(),
                          int64_t{block} * dim + d0 + d, eight);
       }
-      split(eight, p_hi + b * kTensorLd + d, p_lo + b * kTensorLd + d);
+      SplitEightToHalf(eight, p_hi + b * kTensorLd + d,
+                       p_lo + b * kTensorLd + d);
     }
     __syncthreads();
 #pragma unroll
@@ -453,9 +748,10 @@ __device__ __forceinline__ void TileReluProductsTensor(
 
 template <typename State, bool kTensorCores>
 __global__ void __launch_bounds__(kBlock) QsaScoreKernel(
-    LiteRtNvidiaQsaIndexerParams p, int32_t row0, int32_t group_rows,
-    const void* __restrict__ q, const State* __restrict__ pool,
-    const int32_t* __restrict__ start_pos, const void* __restrict__ mask,
+    LiteRtNvidiaQsaIndexerParams p, int32_t row0, int32_t chunk_rows,
+    int32_t group_rows, const void* __restrict__ q,
+    const State* __restrict__ pool, const int32_t* __restrict__ start_pos,
+    const void* __restrict__ mask, const int32_t* __restrict__ mask_rows,
     float* __restrict__ scores) {
   // The staged operands, then the relu'd products [vector][block].
   __shared__ __align__(32) float shared[kTensorCores ? kScoreShared
@@ -477,7 +773,7 @@ __global__ void __launch_bounds__(kBlock) QsaScoreKernel(
   const bool dense = bound <= p.block_topk;
   const int32_t block0 = static_cast<int32_t>(blockIdx.x) * kTileBlocks;
   const int32_t first = row0 + static_cast<int32_t>(blockIdx.y) * group_rows;
-  const int32_t rows = min(group_rows, p.rows - first);
+  const int32_t rows = min(group_rows, row0 + chunk_rows - first);
   if (block0 >= bound || rows <= 0) return;
   const int32_t vectors = rows * heads;
   const int tid = threadIdx.x;
@@ -566,12 +862,365 @@ __global__ void __launch_bounds__(kBlock) QsaScoreKernel(
     if (block >= bound) continue;
     const int32_t row = first + r;
     float score = kHiddenScore;
-    if (BlockComplete(mask, p.mask_type, int64_t{row} * p.mask_len, block)) {
+    if (BlockCompleteRow(mask, p.mask_type, p.mask_len, mask_rows, row,
+                         block)) {
       float sum = 0.0f;
       if (!dense) {
         for (int32_t h = 0; h < heads; ++h) sum += products[r * heads + h][b];
       }
       score = sum * p.scale;
+    }
+    scores[int64_t{row - row0} * p.max_blocks + block] = score;
+  }
+}
+
+// 64-row resident-pool tensor-core score kernel for BF16 queries (index_dim
+// multiple of 16, at most kResidentMaxDim): splits one pool tile of
+// kPoolBlocks blocks into 2 (FP16 state, 64 blocks, 39 KB) or 3 (FP32 state,
+// 32 blocks, 30.5 KB) BF16 parts once into static shared memory, loops heads
+// inside with the exact MMA sequence and part order of
+// TileReluProductsTensorBf16, accumulates relu(acc) in registers in head order,
+// and writes masked scores once.
+template <typename State, int kPoolBlocks>
+__global__ void __launch_bounds__(kBlock) QsaScoreResidentBf16Kernel(
+    LiteRtNvidiaQsaIndexerParams p, int32_t row0, int32_t chunk_rows,
+    const void* __restrict__ q, const State* __restrict__ pool,
+    const int32_t* __restrict__ start_pos, const void* __restrict__ mask,
+    const int32_t* __restrict__ mask_rows, float* __restrict__ scores) {
+  constexpr bool kFp16State = sizeof(State) == 2;
+  constexpr int kPoolParts = kFp16State ? 2 : 3;
+  constexpr int kColFrags = kPoolBlocks / 32;
+  constexpr int kSharedHalves =
+      kPoolParts * kPoolBlocks * kResidentPoolLd + kResidentRows * kTensorLd;
+  static_assert(kPoolBlocks == 32 || kPoolBlocks == 64,
+                "32 or 64 pool blocks per CTA");
+  static_assert(kSharedHalves * sizeof(__nv_bfloat16) <= 49152,
+                "resident BF16 score shared memory fits static 48 KB");
+  static_assert(kSharedHalves * sizeof(__nv_bfloat16) >=
+                    kResidentRows * kPoolBlocks * sizeof(float),
+                "shared memory holds final FP32 totals");
+
+  __shared__ __align__(32) __nv_bfloat16 shared_buf[kSharedHalves];
+
+  const int32_t heads = p.index_heads;
+  const int32_t dim = p.index_dim;
+  const int32_t pos0 = max(start_pos[0], 0);
+  const int32_t bound = min(
+      max((pos0 + p.rows) / kLiteRtNvidiaQsaBlockTokens, 0), p.max_blocks);
+  const bool dense = bound <= p.block_topk;
+  const int32_t block0 = static_cast<int32_t>(blockIdx.x) * kPoolBlocks;
+  const int32_t first = row0 + static_cast<int32_t>(blockIdx.y) * kResidentRows;
+  const int32_t cta_rows = min(kResidentRows, row0 + chunk_rows - first);
+  if (block0 >= bound || cta_rows <= 0) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  float* totals = reinterpret_cast<float*>(shared_buf);
+
+  if (!dense) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    namespace wmma = nvcuda::wmma;
+    __nv_bfloat16* p_hi = shared_buf;
+    __nv_bfloat16* p_mid = p_hi + kPoolBlocks * kResidentPoolLd;
+    __nv_bfloat16* p_lo =
+        kFp16State ? nullptr : (p_mid + kPoolBlocks * kResidentPoolLd);
+    __nv_bfloat16* q_tile =
+        shared_buf + kPoolParts * kPoolBlocks * kResidentPoolLd;
+
+    const int32_t dim_padded =
+        (dim + kTileDims - 1) / kTileDims * kTileDims;
+    for (int i = tid * 8; i < kPoolBlocks * dim_padded; i += kBlock * 8) {
+      const int b = i / dim_padded;
+      const int d = i % dim_padded;
+      const int32_t block = block0 + b;
+      float eight[8] = {};
+      if (block < bound && d < dim) {
+        LoadEightAsFloat(pool, StateType<State>(), int64_t{block} * dim + d,
+                         eight);
+      }
+      if constexpr (kFp16State) {
+        SplitEightToBf16Pair(eight, p_hi + b * kResidentPoolLd + d,
+                             p_mid + b * kResidentPoolLd + d);
+      } else {
+        SplitEightToBf16Triple(eight, p_hi + b * kResidentPoolLd + d,
+                               p_mid + b * kResidentPoolLd + d,
+                               p_lo + b * kResidentPoolLd + d);
+      }
+    }
+
+    const int warp = tid / 32;
+    const int row0_warp = (warp / 2) * 16;  // 8 warps: 4 x 2 tiles
+    const int column0 = (warp % 2) * (16 * kColFrags);
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> total[kColFrags];
+#pragma unroll
+    for (int j = 0; j < kColFrags; ++j) wmma::fill_fragment(total[j], 0.0f);
+
+    const uint16_t* q_bits = static_cast<const uint16_t*>(q);
+    for (int32_t h = 0; h < heads; ++h) {
+      wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[kColFrags];
+#pragma unroll
+      for (int j = 0; j < kColFrags; ++j) wmma::fill_fragment(acc[j], 0.0f);
+      for (int32_t d0 = 0; d0 < dim; d0 += kTileDims) {
+        for (int i = tid * 8; i < kResidentRows * kTileDims; i += kBlock * 8) {
+          const int r = i / kTileDims;
+          const int d = i % kTileDims;
+          uint4 raw = make_uint4(0, 0, 0, 0);
+          if (r < cta_rows && d0 + d < dim) {
+            raw = *reinterpret_cast<const uint4*>(
+                q_bits + (int64_t{first + r} * heads + h) * dim + d0 + d);
+          }
+          *reinterpret_cast<uint4*>(q_tile + r * kTensorLd + d) = raw;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < kTileDims; kk += 16) {
+          wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16,
+                         wmma::row_major>
+              a;
+          wmma::load_matrix_sync(a, q_tile + row0_warp * kTensorLd + kk,
+                                 kTensorLd);
+#pragma unroll
+          for (int j = 0; j < kColFrags; ++j) {
+            const int column = column0 + 16 * j;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16,
+                           wmma::col_major>
+                b;
+            if constexpr (!kFp16State) {
+              wmma::load_matrix_sync(
+                  b, p_lo + column * kResidentPoolLd + d0 + kk,
+                  kResidentPoolLd);
+              wmma::mma_sync(acc[j], a, b, acc[j]);
+            }
+            wmma::load_matrix_sync(
+                b, p_mid + column * kResidentPoolLd + d0 + kk,
+                kResidentPoolLd);
+            wmma::mma_sync(acc[j], a, b, acc[j]);
+            wmma::load_matrix_sync(
+                b, p_hi + column * kResidentPoolLd + d0 + kk,
+                kResidentPoolLd);
+            wmma::mma_sync(acc[j], a, b, acc[j]);
+          }
+        }
+        __syncthreads();
+      }
+#pragma unroll
+      for (int j = 0; j < kColFrags; ++j) {
+#pragma unroll
+        for (int e = 0; e < acc[j].num_elements; ++e) {
+          total[j].x[e] += fmaxf(acc[j].x[e], 0.0f);
+        }
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < kColFrags; ++j) {
+      wmma::store_matrix_sync(
+          totals + row0_warp * kPoolBlocks + column0 + 16 * j, total[j],
+          kPoolBlocks, wmma::mem_row_major);
+    }
+    __syncthreads();
+#else
+    for (int i = tid; i < cta_rows * kPoolBlocks; i += kBlock) {
+      const int r = i / kPoolBlocks;
+      const int b = i % kPoolBlocks;
+      const int32_t block = block0 + b;
+      float sum = 0.0f;
+      if (block < bound) {
+        for (int32_t h = 0; h < heads; ++h) {
+          float dot = 0.0f;
+          for (int32_t d = 0; d < dim; ++d) {
+            dot = fmaf(
+                LoadAsFloat(q, p.q_type,
+                            (int64_t{first + r} * heads + h) * dim + d),
+                ToFloat(pool[int64_t{block} * dim + d]), dot);
+          }
+          sum += fmaxf(dot, 0.0f);
+        }
+      }
+      totals[i] = sum;
+    }
+    __syncthreads();
+#endif
+  }
+
+  for (int i = tid; i < cta_rows * kPoolBlocks; i += kBlock) {
+    const int r = i / kPoolBlocks;
+    const int b = i % kPoolBlocks;
+    const int32_t block = block0 + b;
+    if (block >= bound) continue;
+    const int32_t row = first + r;
+    float score = kHiddenScore;
+    if (BlockCompleteRow(mask, p.mask_type, p.mask_len, mask_rows, row,
+                         block)) {
+      score = (dense ? 0.0f : totals[r * kPoolBlocks + b]) * p.scale;
+    }
+    scores[int64_t{row - row0} * p.max_blocks + block] = score;
+  }
+}
+
+// 64-row resident-pool FP16 tensor-core score kernel for FP16/FP32 queries
+// (64 pool blocks per CTA; 27 KB for FP16 state where the low pool part is
+// identically zero and dropped, 44 KB for FP32 state).
+template <typename State>
+__global__ void __launch_bounds__(kBlock) QsaScoreResidentHalfKernel(
+    LiteRtNvidiaQsaIndexerParams p, int32_t row0, int32_t chunk_rows,
+    const void* __restrict__ q, const State* __restrict__ pool,
+    const int32_t* __restrict__ start_pos, const void* __restrict__ mask,
+    const int32_t* __restrict__ mask_rows, float* __restrict__ scores) {
+  namespace wmma = nvcuda::wmma;
+  constexpr bool kFp16State = sizeof(State) == 2;
+  constexpr int kPoolBlocks = 64;
+  constexpr int kPoolParts = kFp16State ? 1 : 2;
+  constexpr int kSharedHalves = kPoolParts * kPoolBlocks * kResidentPoolLd +
+                                2 * kResidentRows * kTensorLd;
+  static_assert(kSharedHalves * sizeof(__half) <= 49152,
+                "resident FP16 score shared memory fits static 48 KB");
+  static_assert(kSharedHalves * sizeof(__half) >=
+                    kResidentRows * kPoolBlocks * sizeof(float),
+                "shared memory holds final FP32 totals");
+
+  __shared__ __align__(32) __half shared_buf[kSharedHalves];
+
+  const int32_t heads = p.index_heads;
+  const int32_t dim = p.index_dim;
+  const int32_t pos0 = max(start_pos[0], 0);
+  const int32_t bound = min(
+      max((pos0 + p.rows) / kLiteRtNvidiaQsaBlockTokens, 0), p.max_blocks);
+  const bool dense = bound <= p.block_topk;
+  const int32_t block0 = static_cast<int32_t>(blockIdx.x) * kPoolBlocks;
+  const int32_t first = row0 + static_cast<int32_t>(blockIdx.y) * kResidentRows;
+  const int32_t cta_rows = min(kResidentRows, row0 + chunk_rows - first);
+  if (block0 >= bound || cta_rows <= 0) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  float* totals = reinterpret_cast<float*>(shared_buf);
+
+  if (!dense) {
+    __half* p_hi = shared_buf;
+    __half* p_lo =
+        kFp16State ? nullptr : (p_hi + kPoolBlocks * kResidentPoolLd);
+    __half* q_hi = shared_buf + kPoolParts * kPoolBlocks * kResidentPoolLd;
+    __half* q_lo = q_hi + kResidentRows * kTensorLd;
+
+    const int32_t dim_padded =
+        (dim + kTileDims - 1) / kTileDims * kTileDims;
+    for (int i = tid * 8; i < kPoolBlocks * dim_padded; i += kBlock * 8) {
+      const int b = i / dim_padded;
+      const int d = i % dim_padded;
+      const int32_t block = block0 + b;
+      if constexpr (kFp16State) {
+        uint4 raw = make_uint4(0, 0, 0, 0);
+        if (block < bound && d < dim) {
+          raw = *reinterpret_cast<const uint4*>(
+              reinterpret_cast<const uint16_t*>(pool) +
+              int64_t{block} * dim + d);
+        }
+        *reinterpret_cast<uint4*>(p_hi + b * kResidentPoolLd + d) = raw;
+      } else {
+        float eight[8] = {};
+        if (block < bound && d < dim) {
+          LoadEightAsFloat(pool, StateType<State>(), int64_t{block} * dim + d,
+                           eight);
+        }
+        SplitEightToHalf(eight, p_hi + b * kResidentPoolLd + d,
+                         p_lo + b * kResidentPoolLd + d);
+      }
+    }
+
+    const bool q_split = p.q_type == kLiteRtNvidiaQsaFloat32;
+    const uint16_t* q_bits = static_cast<const uint16_t*>(q);
+    const int warp = tid / 32;
+    const int row0_warp = (warp / 2) * 16;
+    const int column0 = (warp % 2) * 32;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> total[2];
+    wmma::fill_fragment(total[0], 0.0f);
+    wmma::fill_fragment(total[1], 0.0f);
+
+    for (int32_t h = 0; h < heads; ++h) {
+      wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2];
+      wmma::fill_fragment(acc[0], 0.0f);
+      wmma::fill_fragment(acc[1], 0.0f);
+      for (int32_t d0 = 0; d0 < dim; d0 += kTileDims) {
+        for (int i = tid * 8; i < kResidentRows * kTileDims; i += kBlock * 8) {
+          const int r = i / kTileDims;
+          const int d = i % kTileDims;
+          if (!q_split) {
+            uint4 raw = make_uint4(0, 0, 0, 0);
+            if (r < cta_rows && d0 + d < dim) {
+              raw = *reinterpret_cast<const uint4*>(
+                  q_bits + (int64_t{first + r} * heads + h) * dim + d0 + d);
+            }
+            *reinterpret_cast<uint4*>(q_hi + r * kTensorLd + d) = raw;
+          } else {
+            float eight[8] = {};
+            if (r < cta_rows && d0 + d < dim) {
+              LoadEightAsFloat(q, p.q_type,
+                               (int64_t{first + r} * heads + h) * dim + d0 + d,
+                               eight);
+            }
+            SplitEightToHalf(eight, q_hi + r * kTensorLd + d,
+                             q_lo + r * kTensorLd + d);
+          }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < kTileDims; kk += 16) {
+          wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major>
+              a_hi;
+          wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major>
+              a_lo;
+          wmma::load_matrix_sync(a_hi, q_hi + row0_warp * kTensorLd + kk,
+                                 kTensorLd);
+          if (q_split) {
+            wmma::load_matrix_sync(a_lo, q_lo + row0_warp * kTensorLd + kk,
+                                   kTensorLd);
+          }
+#pragma unroll
+          for (int j = 0; j < 2; ++j) {
+            const int column = column0 + 16 * j;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major>
+                b;
+            if constexpr (!kFp16State) {
+              wmma::load_matrix_sync(
+                  b, p_lo + column * kResidentPoolLd + d0 + kk,
+                  kResidentPoolLd);
+              wmma::mma_sync(acc[j], a_hi, b, acc[j]);
+            }
+            wmma::load_matrix_sync(
+                b, p_hi + column * kResidentPoolLd + d0 + kk, kResidentPoolLd);
+            if (q_split) {
+              wmma::mma_sync(acc[j], a_lo, b, acc[j]);
+            }
+            wmma::mma_sync(acc[j], a_hi, b, acc[j]);
+          }
+        }
+        __syncthreads();
+      }
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+#pragma unroll
+        for (int e = 0; e < acc[j].num_elements; ++e) {
+          total[j].x[e] += fmaxf(acc[j].x[e], 0.0f);
+        }
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      wmma::store_matrix_sync(
+          totals + row0_warp * kPoolBlocks + column0 + 16 * j, total[j],
+          kPoolBlocks, wmma::mem_row_major);
+    }
+    __syncthreads();
+  }
+
+  for (int i = tid; i < cta_rows * kPoolBlocks; i += kBlock) {
+    const int r = i / kPoolBlocks;
+    const int b = i % kPoolBlocks;
+    const int32_t block = block0 + b;
+    if (block >= bound) continue;
+    const int32_t row = first + r;
+    float score = kHiddenScore;
+    if (BlockCompleteRow(mask, p.mask_type, p.mask_len, mask_rows, row,
+                         block)) {
+      score = (dense ? 0.0f : totals[r * kPoolBlocks + b]) * p.scale;
     }
     scores[int64_t{row - row0} * p.max_blocks + block] = score;
   }
@@ -635,6 +1284,34 @@ bool QsaDecodeFastEnabled() {
   return from_environment;
 }
 
+std::atomic<int> qsa_select_stream{-1};
+
+bool QsaSelectStreamEnabled() {
+  const int forced = qsa_select_stream.load(std::memory_order_relaxed);
+  if (forced >= 0) {
+    return forced != 0;
+  }
+  static const bool from_environment = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_QSA_SELECT_STREAM");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+  }();
+  return from_environment;
+}
+
+std::atomic<int> qsa_score_resident{-1};
+
+bool QsaScoreResidentEnabled() {
+  const int forced = qsa_score_resident.load(std::memory_order_relaxed);
+  if (forced >= 0) {
+    return forced != 0;
+  }
+  static const bool from_environment = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_QSA_SCORE_RESIDENT");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+  }();
+  return from_environment;
+}
+
 // Bytes of a group's slot record: 16-byte loads read it.
 __host__ __device__ constexpr int32_t GroupOrderStride(int32_t slots) {
   return slots < 16 ? 16 : slots;
@@ -661,8 +1338,8 @@ __global__ void __launch_bounds__(kBlock) QsaRowScoreKernel(
     const void* __restrict__ k_new, State* ring, State* pool,
     const float* __restrict__ norm_weight, const float* __restrict__ cos,
     const float* __restrict__ sin, const int32_t* __restrict__ start_pos,
-    const void* __restrict__ mask, uint32_t* __restrict__ keys,
-    uint8_t* __restrict__ order) {
+    const void* __restrict__ mask, const int32_t* __restrict__ mask_rows,
+    uint32_t* __restrict__ keys, uint8_t* __restrict__ order) {
   // Elements of a 16-byte copy; a row's stride keeps the lanes' reads of
   // their rows on different banks.
   constexpr int kChunk = 16 / sizeof(State);
@@ -712,6 +1389,10 @@ __global__ void __launch_bounds__(kBlock) QsaRowScoreKernel(
     const int32_t s = at_round * kRowScoreRows + row;
     return (s % slots) * kGroups + s / slots;
   };
+  const bool row0_interval = mask_rows != nullptr && mask_rows[2] != 0;
+  const int32_t row0_lo = row0_interval ? mask_rows[0] : 0;
+  const int32_t row0_hi = row0_interval ? mask_rows[1] : 0;
+
   // Starts the copies of a round's rows and of their mask entries.
   const auto fetch = [&](int32_t at_round, int buffer) {
     const int row = tid / kThreadsPerRow;
@@ -725,7 +1406,7 @@ __global__ void __launch_bounds__(kBlock) QsaRowScoreKernel(
           CopyAsync16(to + c, from + c);
         }
       }
-      if (part == 0) {
+      if (part == 0 && !row0_interval) {
         if (p.mask_type == kLiteRtNvidiaQsaMaskBool) {
           CopyAsync4(&mask_s[buffer][row * 4],
                      static_cast<const uint8_t*>(mask) + int64_t{4} * block);
@@ -750,8 +1431,8 @@ __global__ void __launch_bounds__(kBlock) QsaRowScoreKernel(
       completing_round % static_cast<int32_t>(gridDim.x) == round;
   const auto update = [&]() {
     UpdateRingAndPool(p, k_new, ring, pool, norm_weight, cos, sin, start_pos,
-                      mask, LiteRtNvidiaQsaRows{}, 0, 0, 0, 0, old_ring, pooled,
-                      scratch);
+                      mask, mask_rows, LiteRtNvidiaQsaRows{}, 0, 0, 0, 0,
+                      old_ring, pooled, scratch);
     __syncthreads();
   };
   if (updates && completing_round == round) update();
@@ -803,7 +1484,10 @@ __global__ void __launch_bounds__(kBlock) QsaRowScoreKernel(
         const uint32_t* m = &mask_s[buffer][lane * 4];
         bool complete = false;
         if (block < bound) {
-          if (p.mask_type == kLiteRtNvidiaQsaMaskBool) {
+          if (row0_interval) {
+            const int32_t base = 4 * block;
+            complete = base >= row0_lo && base + 4 <= row0_hi;
+          } else if (p.mask_type == kLiteRtNvidiaQsaMaskBool) {
             const uint32_t bytes = m[0];
             complete = (bytes & 0xFFu) != 0 && (bytes & 0xFF00u) != 0 &&
                        (bytes & 0xFF0000u) != 0 && (bytes & 0xFF000000u) != 0;
@@ -1257,6 +1941,31 @@ __device__ __forceinline__ void BlockSumThreeAlternating(int32_t* a,
   *a = static_cast<int32_t>(__reduce_add_sync(0xffffffffu, ab_lane & 0xFFFFu));
   *b = static_cast<int32_t>(__reduce_add_sync(0xffffffffu, ab_lane >> 16));
   *c = static_cast<int32_t>(__reduce_add_sync(0xffffffffu, c_lane));
+}
+
+// Sums three 32-bit counts over a CTA of at most 512 threads (16 warps),
+// behind one barrier; `sums` holds 128 ints (alternate halves of 64 ints
+// separate consecutive calls).
+__device__ __forceinline__ void BlockSumThree32(int32_t* a, int32_t* b,
+                                                int32_t* c, int32_t* sums,
+                                                int parity) {
+  const int lane = static_cast<int>(threadIdx.x) % 32;
+  const int warp = static_cast<int>(threadIdx.x) / 32;
+  const int warps = static_cast<int>(blockDim.x) / 32;
+  const int32_t sa = __reduce_add_sync(0xffffffffu, *a);
+  const int32_t sb = __reduce_add_sync(0xffffffffu, *b);
+  const int32_t sc = __reduce_add_sync(0xffffffffu, *c);
+  int32_t* half = sums + parity * 64;
+  if (lane == 0) {
+    half[warp] = sa;
+    half[16 + warp] = sb;
+    half[32 + warp] = sc;
+  }
+  __syncthreads();
+  const bool mine = lane < warps;
+  *a = __reduce_add_sync(0xffffffffu, mine ? half[lane] : 0);
+  *b = __reduce_add_sync(0xffffffffu, mine ? half[16 + lane] : 0);
+  *c = __reduce_add_sync(0xffffffffu, mine ? half[32 + lane] : 0);
 }
 
 // QsaSelectKernel for rows of at most kKeys blocks per thread, with the
@@ -1785,6 +2494,421 @@ __global__ void __launch_bounds__(kSelectThreads) QsaSelectRowKernel(
   }
 }
 
+// One-CTA streaming exact selection for long rows (4,096 < max_blocks <=
+// 65,536, block_topk <= 1,024). Replaces the two-stage pair and the 1,024-
+// thread QsaSelectRowKernel with a 512-thread CTA using ~25 KB of static
+// shared memory (multi-CTA per SM) whose loops stop at the device-side `bound`:
+//  1. Stream [0, bound) in 2,048-block strides (4 strided groups per thread)
+//     to record group maxima, valid count, global min/max, and find the exact
+//     target-th largest group maximum L (a lower bound of the true threshold).
+//  2. Stream [0, bound) against L, collecting keys > L into a 2,048-entry
+//     shared buffer and writing the key == L bitmap directly without atomics.
+//  3. If survivors <= target, threshold is L (no pass 3). If survivors fit in
+//     the buffer, find exact threshold in registers over the buffer. On buffer
+//     overflow, find exact threshold via 32-bit counting passes over memory.
+//  4. Emit ascending block indices via the shared above/equal bitmaps and
+//     exclusive scan, padded with -1.
+__global__ void __launch_bounds__(kStreamThreads) QsaSelectStreamKernel(
+    LiteRtNvidiaQsaIndexerParams p, int32_t row0,
+    const int32_t* __restrict__ start_pos, const int32_t* __restrict__ bounds,
+    const float* __restrict__ scores, int32_t* __restrict__ topk) {
+  constexpr int kWarps = kStreamThreads / 32;
+  constexpr int kPerThread = kStreamGroups / kStreamThreads;
+  constexpr int kWords = kStreamMaxBlocks / 32;
+  constexpr int kWordsPerThread = kWords / kStreamThreads;
+  static_assert(kPerThread == 4 && kStreamBuf == kStreamGroups,
+                "4 groups and 4 buffer slots per thread");
+  static_assert(kWarps == 16 && kWordsPerThread == 4,
+                "512 threads over 65,536 blocks");
+
+  __shared__ uint32_t surv_key[kStreamBuf];     // reused as above_map[kWords]
+  __shared__ int32_t surv_blk[kStreamBuf];
+  __shared__ uint32_t equal_map[kWords];
+  __shared__ int32_t sums[128];
+  __shared__ uint32_t warp_u32[32];
+  __shared__ int32_t surv_count_s;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid % 32;
+  const int warp = tid / 32;
+  const int32_t row = row0 + static_cast<int32_t>(blockIdx.x);
+  const int32_t bound =
+      bounds != nullptr
+          ? bounds[row]
+          : min(max((max(start_pos[0], 0) + p.rows) /
+                        kLiteRtNvidiaQsaBlockTokens,
+                    0),
+                p.max_blocks);
+  const float* s = scores + int64_t{blockIdx.x} * p.max_blocks;
+  int32_t* out = topk + int64_t{row} * p.block_topk;
+
+  if (bound <= 0) {
+    for (int32_t i = tid; i < p.block_topk; i += kStreamThreads) out[i] = -1;
+    return;
+  }
+
+  const bool aligned4 = (reinterpret_cast<uintptr_t>(s) & 15u) == 0u;
+  const int32_t words = (bound + 31) / 32;
+  uint32_t* above_map = surv_key;
+
+  const auto load_four_keys = [&](int32_t b0, uint32_t (&keys)[4]) {
+    float vals[4];
+    if (aligned4 && b0 + 3 < bound) {
+      const float4 v = *reinterpret_cast<const float4*>(s + b0);
+      vals[0] = v.x;
+      vals[1] = v.y;
+      vals[2] = v.z;
+      vals[3] = v.w;
+    } else {
+      vals[0] = b0 < bound ? s[b0] : kHiddenScore;
+      vals[1] = b0 + 1 < bound ? s[b0 + 1] : kHiddenScore;
+      vals[2] = b0 + 2 < bound ? s[b0 + 2] : kHiddenScore;
+      vals[3] = b0 + 3 < bound ? s[b0 + 3] : kHiddenScore;
+    }
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      keys[e] = vals[e] > kHiddenBelow ? ScoreKey(vals[e]) : 0u;
+    }
+  };
+
+  // Packs 4 block bits per lane (128 consecutive blocks per warp) into 4
+  // bitmap words without atomics.
+  const auto store_warp_bits = [&](uint32_t* map, int32_t base,
+                                   uint32_t bits4) {
+    uint32_t word = bits4 << (4 * (lane & 7));
+    word |= __shfl_xor_sync(0xffffffffu, word, 1);
+    word |= __shfl_xor_sync(0xffffffffu, word, 2);
+    word |= __shfl_xor_sync(0xffffffffu, word, 4);
+    if ((lane & 7) == 0) {
+      const int32_t widx = (base + warp * 128) / 32 + (lane >> 3);
+      if (widx < words) map[widx] = word;
+    }
+  };
+
+  // Pass 1: group maxima across 2,048 strided groups, valid count, min/max.
+  uint32_t gmax[kPerThread] = {0u, 0u, 0u, 0u};
+  uint32_t least_local = 0xFFFFFFFFu;
+  int32_t valid_local = 0;
+  for (int32_t base = 0; base < bound; base += kStreamGroups) {
+    uint32_t keys[4];
+    load_four_keys(base + 4 * tid, keys);
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      const uint32_t k = keys[e];
+      if (k != 0u) {
+        gmax[e] = max(gmax[e], k);
+        least_local = min(least_local, k);
+        ++valid_local;
+      }
+    }
+  }
+  uint32_t high_local = max(max(gmax[0], gmax[1]), max(gmax[2], gmax[3]));
+  int32_t nonempty_local = (gmax[0] != 0u ? 1 : 0) + (gmax[1] != 0u ? 1 : 0) +
+                           (gmax[2] != 0u ? 1 : 0) + (gmax[3] != 0u ? 1 : 0);
+
+  const int32_t w_valid = __reduce_add_sync(0xffffffffu, valid_local);
+  const int32_t w_nonempty = __reduce_add_sync(0xffffffffu, nonempty_local);
+  const uint32_t w_high = __reduce_max_sync(0xffffffffu, high_local);
+  const uint32_t w_least = __reduce_min_sync(0xffffffffu, least_local);
+  if (lane == 0) {
+    sums[warp] = w_valid;
+    sums[16 + warp] = w_nonempty;
+    warp_u32[warp] = w_high;
+    warp_u32[16 + warp] = w_least;
+  }
+  __syncthreads();
+  const bool has_warp = lane < kWarps;
+  const int32_t valid =
+      __reduce_add_sync(0xffffffffu, has_warp ? sums[lane] : 0);
+  const int32_t nonempty_groups =
+      __reduce_add_sync(0xffffffffu, has_warp ? sums[16 + lane] : 0);
+  const uint32_t high =
+      __reduce_max_sync(0xffffffffu, has_warp ? warp_u32[lane] : 0u);
+  const uint32_t least = __reduce_min_sync(
+      0xffffffffu, has_warp ? warp_u32[16 + lane] : 0xFFFFFFFFu);
+
+  const int32_t target = min(valid, p.block_topk);
+  if (target == 0) {
+    for (int32_t i = tid; i < p.block_topk; i += kStreamThreads) out[i] = -1;
+    return;
+  }
+
+  if (valid <= p.block_topk) {
+    // Every valid block is taken.
+    for (int32_t base = 0; base < bound; base += kStreamGroups) {
+      uint32_t keys[4];
+      load_four_keys(base + 4 * tid, keys);
+      const uint32_t bits4 =
+          (keys[0] != 0u ? 1u : 0u) | (keys[1] != 0u ? 2u : 0u) |
+          (keys[2] != 0u ? 4u : 0u) | (keys[3] != 0u ? 8u : 0u);
+      store_warp_bits(above_map, base, bits4);
+      store_warp_bits(equal_map, base, 0u);
+    }
+    __syncthreads();
+  } else {
+    // Pass 1b: exact target-th largest of the 2,048 group maxima (lower bound
+    // of the true threshold). Starts at parity = 1 because Pass 1 just read
+    // sums[0..31].
+    uint32_t low = 0u;
+    if (nonempty_groups >= target) {
+      low = high;
+      const uint32_t differ = least ^ high;
+      if (differ != 0u) {
+        int bit = (31 - __clz(static_cast<int>(differ))) & ~1;
+        low = bit == 30 ? 0u : (high & ~((uint32_t{4} << bit) - 1u));
+        int parity = 1;
+        for (; bit >= 0; bit -= 2) {
+          const uint32_t c1 = low | (1u << bit);
+          const uint32_t c2 = low | (2u << bit);
+          const uint32_t c3 = low | (3u << bit);
+          int32_t n1 = 0;
+          int32_t n2 = 0;
+          int32_t n3 = 0;
+#pragma unroll
+          for (int e = 0; e < kPerThread; ++e) {
+            n1 += gmax[e] >= c1 ? 1 : 0;
+            n2 += gmax[e] >= c2 ? 1 : 0;
+            n3 += gmax[e] >= c3 ? 1 : 0;
+          }
+          BlockSumThree32(&n1, &n2, &n3, sums, parity);
+          parity ^= 1;
+          low = n3 >= target   ? c3
+                : n2 >= target ? c2
+                : n1 >= target ? c1
+                               : low;
+        }
+      }
+    }
+
+    // Pass 2: collect keys strictly above `low` into (surv_key, surv_blk) and
+    // record keys equal to `low` in equal_map.
+    if (tid == 0) surv_count_s = 0;
+    __syncthreads();
+    for (int32_t base = 0; base < bound; base += kStreamGroups) {
+      const int32_t b0 = base + 4 * tid;
+      uint32_t keys[4];
+      load_four_keys(b0, keys);
+      uint32_t eq4 = 0u;
+      uint32_t ab4 = 0u;
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        if (keys[e] > low) {
+          ++ab4;
+        } else if (low != 0u && keys[e] == low) {
+          eq4 |= (1u << e);
+        }
+      }
+      store_warp_bits(equal_map, base, eq4);
+
+      uint32_t warp_inc = ab4;
+#pragma unroll
+      for (int offset = 1; offset < 32; offset <<= 1) {
+        const uint32_t other = __shfl_up_sync(0xffffffffu, warp_inc, offset);
+        if (lane >= offset) warp_inc += other;
+      }
+      const uint32_t warp_total = __shfl_sync(0xffffffffu, warp_inc, 31);
+      if (warp_total != 0u) {
+        int32_t warp_base = 0;
+        if (lane == 31) {
+          warp_base =
+              atomicAdd(&surv_count_s, static_cast<int32_t>(warp_total));
+        }
+        warp_base = __shfl_sync(0xffffffffu, warp_base, 31);
+        int32_t pos = warp_base + static_cast<int32_t>(warp_inc - ab4);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          if (keys[e] > low) {
+            if (pos < kStreamBuf) {
+              surv_key[pos] = keys[e];
+              surv_blk[pos] = b0 + e;
+            }
+            ++pos;
+          }
+        }
+      }
+    }
+    __syncthreads();
+
+    const int32_t count_above = surv_count_s;
+    if (count_above <= target) {
+      // Case A: threshold is `low`. All count_above survivors fit in surv_blk
+      // (target <= kStreamMaxTopk <= kStreamBuf); equal_map is already built.
+      for (int32_t w = tid; w < words; w += kStreamThreads) above_map[w] = 0u;
+      __syncthreads();
+      for (int32_t i = tid; i < count_above; i += kStreamThreads) {
+        const int32_t b = surv_blk[i];
+        atomicOr(&above_map[b >> 5], 1u << (b & 31));
+      }
+      __syncthreads();
+    } else if (count_above <= kStreamBuf) {
+      // Case B1: threshold > low and all survivors sit in shared memory.
+      uint32_t sk[kPerThread];
+      int32_t sb[kPerThread];
+#pragma unroll
+      for (int i = 0; i < kPerThread; ++i) {
+        const int32_t idx = i * kStreamThreads + tid;
+        if (idx < count_above) {
+          sk[i] = surv_key[idx];
+          sb[i] = surv_blk[idx];
+        } else {
+          sk[i] = 0u;
+          sb[i] = -1;
+        }
+      }
+      const uint32_t floor = max(low + 1u, least);
+      const uint32_t differ = floor ^ high;
+      uint32_t threshold = high;
+      if (differ != 0u) {
+        int bit = (31 - __clz(static_cast<int>(differ))) & ~1;
+        threshold = bit == 30 ? 0u : (high & ~((uint32_t{4} << bit) - 1u));
+        int parity = 0;
+        for (; bit >= 0; bit -= 2) {
+          const uint32_t c1 = threshold | (1u << bit);
+          const uint32_t c2 = threshold | (2u << bit);
+          const uint32_t c3 = threshold | (3u << bit);
+          int32_t n1 = 0;
+          int32_t n2 = 0;
+          int32_t n3 = 0;
+#pragma unroll
+          for (int i = 0; i < kPerThread; ++i) {
+            n1 += sk[i] >= c1 ? 1 : 0;
+            n2 += sk[i] >= c2 ? 1 : 0;
+            n3 += sk[i] >= c3 ? 1 : 0;
+          }
+          BlockSumThree32(&n1, &n2, &n3, sums, parity);
+          parity ^= 1;
+          int32_t reached = -1;
+          if (n3 >= target) {
+            threshold = c3;
+            reached = n3;
+          } else if (n2 >= target) {
+            threshold = c2;
+            reached = n2;
+          } else if (n1 >= target) {
+            threshold = c1;
+            reached = n1;
+          }
+          if (reached == target) break;
+        }
+      }
+      // Ensure every thread finished reading surv_key before aliasing it as
+      // above_map (required when differ == 0 ran no counting passes).
+      __syncthreads();
+      for (int32_t w = tid; w < words; w += kStreamThreads) {
+        above_map[w] = 0u;
+        equal_map[w] = 0u;
+      }
+      __syncthreads();
+#pragma unroll
+      for (int i = 0; i < kPerThread; ++i) {
+        if (sb[i] >= 0) {
+          if (sk[i] > threshold) {
+            atomicOr(&above_map[sb[i] >> 5], 1u << (sb[i] & 31));
+          } else if (sk[i] == threshold) {
+            atomicOr(&equal_map[sb[i] >> 5], 1u << (sb[i] & 31));
+          }
+        }
+      }
+      __syncthreads();
+    } else {
+      // Case B2: survivor buffer overflowed; exact 2-bit counting fallback
+      // directly over scores in memory, then one pass to build bitmaps.
+      const uint32_t floor = max(low + 1u, least);
+      const uint32_t differ = floor ^ high;
+      uint32_t threshold = high;
+      if (differ != 0u) {
+        int bit = (31 - __clz(static_cast<int>(differ))) & ~1;
+        threshold = bit == 30 ? 0u : (high & ~((uint32_t{4} << bit) - 1u));
+        int parity = 0;
+        for (; bit >= 0; bit -= 2) {
+          const uint32_t c1 = threshold | (1u << bit);
+          const uint32_t c2 = threshold | (2u << bit);
+          const uint32_t c3 = threshold | (3u << bit);
+          int32_t n1 = 0;
+          int32_t n2 = 0;
+          int32_t n3 = 0;
+          for (int32_t base = 0; base < bound; base += kStreamGroups) {
+            uint32_t keys[4];
+            load_four_keys(base + 4 * tid, keys);
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+              n1 += keys[e] >= c1 ? 1 : 0;
+              n2 += keys[e] >= c2 ? 1 : 0;
+              n3 += keys[e] >= c3 ? 1 : 0;
+            }
+          }
+          BlockSumThree32(&n1, &n2, &n3, sums, parity);
+          parity ^= 1;
+          int32_t reached = -1;
+          if (n3 >= target) {
+            threshold = c3;
+            reached = n3;
+          } else if (n2 >= target) {
+            threshold = c2;
+            reached = n2;
+          } else if (n1 >= target) {
+            threshold = c1;
+            reached = n1;
+          }
+          if (reached == target) break;
+        }
+      }
+      for (int32_t base = 0; base < bound; base += kStreamGroups) {
+        uint32_t keys[4];
+        load_four_keys(base + 4 * tid, keys);
+        uint32_t ab4 = 0u;
+        uint32_t eq4 = 0u;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          if (keys[e] > threshold) {
+            ab4 |= (1u << e);
+          } else if (keys[e] == threshold && keys[e] != 0u) {
+            eq4 |= (1u << e);
+          }
+        }
+        store_warp_bits(above_map, base, ab4);
+        store_warp_bits(equal_map, base, eq4);
+      }
+      __syncthreads();
+    }
+  }
+
+  // Unified bitmap scan and ascending block-order emission.
+  uint32_t above_bits[kWordsPerThread];
+  uint32_t equal_bits[kWordsPerThread];
+  uint32_t counts = 0u;  // above in low 16 bits, equal in high 16 bits
+#pragma unroll
+  for (int i = 0; i < kWordsPerThread; ++i) {
+    const int32_t w = tid * kWordsPerThread + i;
+    above_bits[i] = w < words ? above_map[w] : 0u;
+    equal_bits[i] = w < words ? equal_map[w] : 0u;
+    counts += static_cast<uint32_t>(__popc(above_bits[i])) +
+              (static_cast<uint32_t>(__popc(equal_bits[i])) << 16);
+  }
+  uint32_t totals = 0u;
+  const uint32_t before = BlockExclusiveScan(counts, warp_u32, &totals);
+  const int32_t remaining = target - static_cast<int32_t>(totals & 0xFFFFu);
+  const int32_t equal_before = static_cast<int32_t>(before >> 16);
+  int32_t offset =
+      static_cast<int32_t>(before & 0xFFFFu) + min(equal_before, remaining);
+  int32_t equal_left = max(remaining - equal_before, 0);
+#pragma unroll
+  for (int i = 0; i < kWordsPerThread; ++i) {
+    const int32_t w = tid * kWordsPerThread + i;
+    uint32_t bits = above_bits[i] | equal_bits[i];
+    while (bits != 0u) {
+      const int bit = __ffs(static_cast<int>(bits)) - 1;
+      bits &= bits - 1u;
+      if (((above_bits[i] >> bit) & 1u) != 0u || equal_left-- > 0) {
+        out[offset++] = w * 32 + bit;
+      }
+    }
+  }
+  for (int32_t i = target + tid; i < p.block_topk; i += kStreamThreads) {
+    out[i] = -1;
+  }
+}
+
 // The selection of a step of one row from its groups' sorted keys
 // (QsaRowScoreKernel), in one CTA of a thread per group. One multiprocessor
 // runs all of it, so what counts is the instructions a thread executes, and
@@ -2176,6 +3300,12 @@ void LaunchSelect(const LiteRtNvidiaQsaIndexerParams& p, int32_t row0,
                   int32_t rows, const int32_t* start_pos,
                   const int32_t* bounds, const float* scores, int32_t* list,
                   int32_t* topk, cudaStream_t stream) {
+  if (QsaSelectStreamEnabled() &&
+      SelectsByStream(p.max_blocks, p.block_topk)) {
+    QsaSelectStreamKernel<<<rows, kStreamThreads, 0, stream>>>(
+        p, row0, start_pos, bounds, scores, topk);
+    return;
+  }
   if (SelectsByRow(p)) {
     QsaSelectRowKernel<kRowSelectKeys><<<rows, kSelectThreads, 0, stream>>>(
         p, row0, start_pos, bounds, scores, topk);
@@ -2243,8 +3373,9 @@ template <typename State>
 cudaError_t Launch(const LiteRtNvidiaQsaIndexerParams& p, const void* q,
                    const void* k_new, State* ring, State* pool,
                    const float* norm_weight, const float* cos, const float* sin,
-                   const int32_t* start_pos, const void* mask, int32_t* topk,
-                   float* scores, int32_t* list, cudaStream_t stream) {
+                   const int32_t* start_pos, const void* mask,
+                   const int32_t* mask_rows, int32_t* topk, float* scores,
+                   int32_t* list, cudaStream_t stream) {
   if (const GroupPlan plan = PlanGroups<State>(p, ExtendedGroupsEnabled());
       plan.slots != 0) {
     // One row: the update and the groups' sorted keys, then the selection
@@ -2257,13 +3388,13 @@ cudaError_t Launch(const LiteRtNvidiaQsaIndexerParams& p, const void* q,
     if (plan.groups == kBaseGroups) {
       QsaRowScoreKernel<State, kBaseGroups><<<ctas, kBlock, 0, stream>>>(
           p, plan.slots, q, k_new, ring, pool, norm_weight, cos, sin, start_pos,
-          mask, keys, order);
+          mask, mask_rows, keys, order);
       QsaSelectGroupsKernel<1><<<1, kSelectThreads, 0, stream>>>(
           p, plan.slots, keys, order, topk);
     } else {
       QsaRowScoreKernel<State, kExtendedGroups><<<ctas, kBlock, 0, stream>>>(
           p, plan.slots, q, k_new, ring, pool, norm_weight, cos, sin, start_pos,
-          mask, keys, order);
+          mask, mask_rows, keys, order);
       QsaSelectGroupsKernel<2><<<1, kSelectThreads, 0, stream>>>(
           p, plan.slots, keys, order, topk);
     }
@@ -2272,7 +3403,7 @@ cudaError_t Launch(const LiteRtNvidiaQsaIndexerParams& p, const void* q,
   const int32_t candidates = std::max(
       1, std::min(p.max_blocks, p.rows / kLiteRtNvidiaQsaBlockTokens + 2));
   QsaPoolUpdateKernel<State><<<candidates, kBlock, 0, stream>>>(
-      p, k_new, ring, pool, norm_weight, cos, sin, start_pos, mask,
+      p, k_new, ring, pool, norm_weight, cos, sin, start_pos, mask, mask_rows,
       LiteRtNvidiaQsaRows{}, 0, 0);
   const int32_t chunk = ChunkRows(p);
   const int32_t group = GroupRows(p);
@@ -2281,13 +3412,30 @@ cudaError_t Launch(const LiteRtNvidiaQsaIndexerParams& p, const void* q,
   const int32_t tiles = (p.max_blocks + kTileBlocks - 1) / kTileBlocks;
   for (int32_t row0 = 0; row0 < p.rows; row0 += chunk) {
     const int32_t rows = std::min(chunk, p.rows - row0);
-    const dim3 grid(tiles, (rows + group - 1) / group);
-    if (p.rows >= kTensorScoreRows && p.index_dim % 16 == 0) {
+    if (p.rows >= kTensorScoreRows && p.index_dim % 16 == 0 &&
+        p.index_dim <= kResidentMaxDim && QsaScoreResidentEnabled()) {
+      const int32_t row_tiles = (rows + kResidentRows - 1) / kResidentRows;
+      if (p.q_type == kLiteRtNvidiaQsaBFloat16) {
+        constexpr int kPoolBlocks = sizeof(State) == 2 ? 64 : 32;
+        const int32_t res_tiles =
+            (p.max_blocks + kPoolBlocks - 1) / kPoolBlocks;
+        QsaScoreResidentBf16Kernel<State, kPoolBlocks>
+            <<<dim3(res_tiles, row_tiles), kBlock, 0, stream>>>(
+                p, row0, rows, q, pool, start_pos, mask, mask_rows, scores);
+      } else {
+        const int32_t res_tiles = (p.max_blocks + 64 - 1) / 64;
+        QsaScoreResidentHalfKernel<State>
+            <<<dim3(res_tiles, row_tiles), kBlock, 0, stream>>>(
+                p, row0, rows, q, pool, start_pos, mask, mask_rows, scores);
+      }
+    } else if (p.rows >= kTensorScoreRows && p.index_dim % 16 == 0) {
+      const dim3 grid(tiles, (rows + group - 1) / group);
       QsaScoreKernel<State, true><<<grid, kBlock, 0, stream>>>(
-          p, row0, group, q, pool, start_pos, mask, scores);
+          p, row0, rows, group, q, pool, start_pos, mask, mask_rows, scores);
     } else {
+      const dim3 grid(tiles, (rows + group - 1) / group);
       QsaScoreKernel<State, false><<<grid, kBlock, 0, stream>>>(
-          p, row0, group, q, pool, start_pos, mask, scores);
+          p, row0, rows, group, q, pool, start_pos, mask, mask_rows, scores);
     }
     LaunchSelect(p, row0, rows, start_pos, nullptr, scores, list, topk,
                  stream);
@@ -2323,8 +3471,8 @@ cudaError_t LaunchRows(const LiteRtNvidiaQsaIndexerParams& p,
     const int32_t candidates = std::max(
         1, std::min(p.max_blocks, p.rows / kLiteRtNvidiaQsaBlockTokens + 2));
     QsaPoolUpdateKernel<State><<<dim3(candidates, p.rows), kBlock, 0, stream>>>(
-        p, k_new, ring, pool, norm_weight, cos, sin, nullptr, nullptr, model,
-        ring_stride, pool_stride);
+        p, k_new, ring, pool, norm_weight, cos, sin, nullptr, nullptr, nullptr,
+        model, ring_stride, pool_stride);
   }
   return cudaPeekAtLastError();
 }
@@ -2373,11 +3521,31 @@ extern "C" size_t LiteRtNvidiaQsaIndexerWorkspaceBytes(
                           SelectCandidates(*params) * sizeof(int32_t));
 }
 
-extern "C" cudaError_t LiteRtNvidiaLaunchQsaIndexerUpdate(
+extern "C" bool LiteRtNvidiaQsaMaskRowsSupports(int32_t rows, int32_t mask_len,
+                                                int32_t mask_type) {
+  return rows >= 1 && mask_len >= 1 &&
+         (mask_type == kLiteRtNvidiaQsaMaskBool ||
+          mask_type == kLiteRtNvidiaQsaMaskFloat);
+}
+
+extern "C" cudaError_t LiteRtNvidiaLaunchQsaMaskRows(
+    int32_t rows, int32_t mask_len, int32_t mask_type, const void* mask,
+    int32_t* mask_rows, cudaStream_t stream) {
+  if (!LiteRtNvidiaQsaMaskRowsSupports(rows, mask_len, mask_type) ||
+      mask == nullptr || mask_rows == nullptr) {
+    return cudaErrorInvalidValue;
+  }
+  QsaMaskRowsKernel<<<rows, kBlock, 0, stream>>>(rows, mask_len, mask_type,
+                                                 mask, mask_rows);
+  return cudaPeekAtLastError();
+}
+
+extern "C" cudaError_t LiteRtNvidiaLaunchQsaIndexerUpdateWithMaskRows(
     const LiteRtNvidiaQsaIndexerParams* params, const void* q,
     const void* k_new, void* ring, void* pool, const float* norm_weight,
     const float* cos, const float* sin, const int32_t* start_pos,
-    const void* mask, int32_t* topk, void* workspace, cudaStream_t stream) {
+    const void* mask, const int32_t* mask_rows, int32_t* topk, void* workspace,
+    cudaStream_t stream) {
   if (!LiteRtNvidiaQsaIndexerSupports(params) || q == nullptr ||
       k_new == nullptr || ring == nullptr || pool == nullptr ||
       norm_weight == nullptr || cos == nullptr || sin == nullptr ||
@@ -2392,11 +3560,21 @@ extern "C" cudaError_t LiteRtNvidiaLaunchQsaIndexerUpdate(
   if (params->state_type == kLiteRtNvidiaQsaFloat16) {
     return Launch(*params, q, k_new, static_cast<__half*>(ring),
                   static_cast<__half*>(pool), norm_weight, cos, sin, start_pos,
-                  mask, topk, scores, list, stream);
+                  mask, mask_rows, topk, scores, list, stream);
   }
   return Launch(*params, q, k_new, static_cast<float*>(ring),
                 static_cast<float*>(pool), norm_weight, cos, sin, start_pos,
-                mask, topk, scores, list, stream);
+                mask, mask_rows, topk, scores, list, stream);
+}
+
+extern "C" cudaError_t LiteRtNvidiaLaunchQsaIndexerUpdate(
+    const LiteRtNvidiaQsaIndexerParams* params, const void* q,
+    const void* k_new, void* ring, void* pool, const float* norm_weight,
+    const float* cos, const float* sin, const int32_t* start_pos,
+    const void* mask, int32_t* topk, void* workspace, cudaStream_t stream) {
+  return LiteRtNvidiaLaunchQsaIndexerUpdateWithMaskRows(
+      params, q, k_new, ring, pool, norm_weight, cos, sin, start_pos, mask,
+      /*mask_rows=*/nullptr, topk, workspace, stream);
 }
 
 extern "C" bool LiteRtNvidiaQsaIndexerRowsSupports(
@@ -2455,4 +3633,12 @@ extern "C" cudaError_t LiteRtNvidiaLaunchQsaIndexerRows(
 
 extern "C" void LiteRtNvidiaSetQsaIndexerDecodeFast(int32_t enabled) {
   qsa_decode_fast.store(enabled, std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaSetQsaIndexerSelectStream(int32_t enabled) {
+  qsa_select_stream.store(enabled, std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaSetQsaIndexerScoreResident(int32_t enabled) {
+  qsa_score_resident.store(enabled, std::memory_order_relaxed);
 }

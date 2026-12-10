@@ -43,6 +43,7 @@
 #include "litert/vendors/nvidia/compiler/tensorrt_graph_builder.h"
 #include "litert/vendors/nvidia/tensorrt_logger.h"
 #include "NvInfer.h"
+#include "litert/vendors/nvidia/trtllm/rotated_linear_gemm.h"
 #include "tflite/schema/schema_generated.h"
 
 namespace litert::nvidia {
@@ -330,12 +331,45 @@ void VerifyWholeGraphCapture(const Case& c, bool check_reference = true,
   }
 }
 
+bool CaptureExpectRotatedLinearGroup() {
+  const char* groups =
+      std::getenv("LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_GROUPS");
+  const bool groups_on = groups == nullptr || std::strcmp(groups, "0") != 0;
+  const char* slots = std::getenv("LITERT_NVIDIA_DISPATCH_SLOTS");
+  const bool slots_on = slots != nullptr && std::atoi(slots) >= 2;
+  const char* pre =
+      std::getenv("LITERT_NVIDIA_TENSORRT_PREDEQUANTIZE_FC_WEIGHTS");
+  const bool cuda_gemv = pre == nullptr || std::strcmp(pre, "0") != 0;
+  return RotatedLinearPrologueEnabled() && groups_on && !slots_on &&
+         cuda_gemv && ProcessForm() == reference::Form::kSpec;
+}
+
+bool CaptureExpectRotatedLinearGemmGroup() {
+  const char* gemm_groups =
+      std::getenv("LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_GEMM_GROUPS");
+  const bool gemm_groups_on =
+      gemm_groups == nullptr || std::strcmp(gemm_groups, "0") != 0;
+  const char* slots = std::getenv("LITERT_NVIDIA_DISPATCH_SLOTS");
+  const bool slots_on = slots != nullptr && std::atoi(slots) >= 2;
+  const char* pre =
+      std::getenv("LITERT_NVIDIA_TENSORRT_PREDEQUANTIZE_FC_WEIGHTS");
+  const bool cuda_gemv = pre == nullptr || std::strcmp(pre, "0") != 0;
+  return RotatedLinearPrologueEnabled() && gemm_groups_on && !slots_on &&
+         cuda_gemv && ProcessForm() == reference::Form::kSpec &&
+         LiteRtNvidiaRotatedLinearGemmAvailable();
+}
+
 TEST(RotatedLinearGraphCaptureTest, ControlInt4UnrotatedOneRow) {
   std::string layers;
   VerifyWholeGraphCapture(rotated_linear_cases::CaptureControlOneRow(),
                           /*check_reference=*/true, &layers);
+  const bool expect_group = CaptureExpectRotatedLinearGroup();
   const bool expect_prologue = RotatedLinearPrologueEnabled() &&
+                               !expect_group &&
                                ProcessForm() != reference::Form::kFloat;
+  EXPECT_EQ(layers.find("LiteRtNvidiaRotatedLinearGroup") != std::string::npos,
+            expect_group)
+      << layers;
   EXPECT_EQ(
       layers.find("LiteRtNvidiaRotatedLinearPrologue") != std::string::npos,
       expect_prologue)
@@ -374,21 +408,36 @@ TEST(RotatedLinearGraphCaptureTest, CenteredInt2GemmRowsK128) {
   std::string layers;
   VerifyWholeGraphCapture(rotated_linear_cases::CaptureCenteredInt2GemmK128(),
                           /*check_reference=*/true, &layers);
-  EXPECT_NE(layers.find("cuda_subbyte_gemv_int2_as_int4_"), std::string::npos)
-      << layers;
-  EXPECT_EQ(
-      layers.find("LiteRtNvidiaRotatedLinearPrologue") != std::string::npos,
-      RotatedLinearPrologueEnabled())
-      << layers;
+  if (CaptureExpectRotatedLinearGemmGroup()) {
+    EXPECT_NE(layers.find("LiteRtNvidiaRotatedLinearGemmGroup"),
+              std::string::npos)
+        << layers;
+    EXPECT_EQ(layers.find("cuda_subbyte_gemv_int2_as_int4_"), std::string::npos)
+        << layers;
+    EXPECT_EQ(layers.find("LiteRtNvidiaRotatedLinearPrologue"),
+              std::string::npos)
+        << layers;
+  } else {
+    EXPECT_NE(layers.find("cuda_subbyte_gemv_int2_as_int4_"), std::string::npos)
+        << layers;
+    EXPECT_EQ(
+        layers.find("LiteRtNvidiaRotatedLinearPrologue") != std::string::npos,
+        RotatedLinearPrologueEnabled())
+        << layers;
+  }
 }
 
 TEST(RotatedLinearGraphCaptureTest, RotatedOneRow) {
   std::string layers;
   VerifyWholeGraphCapture(rotated_linear_cases::CaptureRotatedOneRow(),
                           /*check_reference=*/true, &layers);
+  const bool expect_group = CaptureExpectRotatedLinearGroup();
+  EXPECT_EQ(layers.find("LiteRtNvidiaRotatedLinearGroup") != std::string::npos,
+            expect_group)
+      << layers;
   EXPECT_EQ(
       layers.find("LiteRtNvidiaRotatedLinearPrologue") != std::string::npos,
-      RotatedLinearPrologueEnabled())
+      RotatedLinearPrologueEnabled() && !expect_group)
       << layers;
   if (RotatedLinearPrologueEnabled()) {
     EXPECT_EQ(layers.find("rotated_linear_rot_d"), std::string::npos) << layers;

@@ -63,6 +63,14 @@ namespace {
 
 namespace ref = litert::nvidia::moe_ext_reference;
 
+// Whether LiteRtNvidiaLaunchMoeHiddenRotation runs two stages in one launch
+// (LITERT_NVIDIA_MOE_ROTATION_FUSED is not 0): which rounding the plugin's
+// output has (ref::RotateHiddenBf16AsLaunched).
+bool RotationFusedFromEnvironment() {
+  const char* value = std::getenv("LITERT_NVIDIA_MOE_ROTATION_FUSED");
+  return value == nullptr || std::strcmp(value, "0") != 0;
+}
+
 int32_t EnvPositiveInt(const char* name, int32_t fallback) {
   const char* value = std::getenv(name);
   if (value == nullptr || value[0] == '\0') return fallback;
@@ -846,11 +854,18 @@ TEST(MoeExtGraphCaptureTest, MoeInputKroneckerChainWholeGraphCapture) {
     const int64_t work = static_cast<int64_t>(rows) * dim * (d + m);
     if (work <= 4'000'000) {
       std::vector<uint16_t> exp_bf16 = act_bf16;
-      ref::RotateHiddenBf16(exp_bf16.data(), rows, dim, d, q_d.decoded.data(),
-                            two_stage ? q_m.decoded.data() : nullptr);
+      ref::RotateHiddenBf16AsLaunched(exp_bf16.data(), rows, dim, d,
+                                      q_d.decoded.data(),
+                                      two_stage ? q_m.decoded.data() : nullptr,
+                                      RotationFusedFromEnvironment());
       ASSERT_EQ(got.size(), exp_bf16.size());
+      // Up to this width every way the plugin rotates a row rounds it as
+      // the reference does; a wider row's rounding depends on the kernel
+      // that takes its shape.
+      const bool bitwise =
+          fused_expected && dim <= ref::kHiddenRotationFusedMaxDim;
       for (size_t i = 0; i < got.size(); ++i) {
-        if (fused_expected) {
+        if (bitwise) {
           EXPECT_EQ(ref::FloatToBf16Bits(got[i]), exp_bf16[i]) << "idx=" << i;
         } else {
           EXPECT_NEAR(got[i], ref::Bf16BitsToFloat(exp_bf16[i]), 0.05f)
@@ -860,14 +875,17 @@ TEST(MoeExtGraphCaptureTest, MoeInputKroneckerChainWholeGraphCapture) {
 
       const std::vector<float> q2_t = TransposeMatrix(q_d.decoded, d);
       std::vector<uint16_t> exp_q2_t = act_bf16;
-      ref::RotateHiddenBf16(exp_q2_t.data(), rows, dim, d, q2_t.data(),
-                            two_stage ? q_m.decoded.data() : nullptr);
+      ref::RotateHiddenBf16AsLaunched(exp_q2_t.data(), rows, dim, d,
+                                      q2_t.data(),
+                                      two_stage ? q_m.decoded.data() : nullptr,
+                                      RotationFusedFromEnvironment());
       EXPECT_NE(exp_bf16, exp_q2_t);
       if (two_stage && m > 1) {
         const std::vector<float> q1_t = TransposeMatrix(q_m.decoded, m);
         std::vector<uint16_t> exp_q1_t = act_bf16;
-        ref::RotateHiddenBf16(exp_q1_t.data(), rows, dim, d, q_d.decoded.data(),
-                              q1_t.data());
+        ref::RotateHiddenBf16AsLaunched(exp_q1_t.data(), rows, dim, d,
+                                        q_d.decoded.data(), q1_t.data(),
+                                        RotationFusedFromEnvironment());
         EXPECT_NE(exp_bf16, exp_q1_t);
       }
     }
@@ -957,8 +975,9 @@ TEST(MoeExtGraphCaptureTest,
   EXPECT_NE(layers.find("cuda_moe_"), std::string::npos) << layers;
 
   std::vector<uint16_t> rot_bf16 = act_bf16;
-  ref::RotateHiddenBf16(rot_bf16.data(), kRows, kModelDim, kInD,
-                        in_q_d.decoded.data(), in_q_m.decoded.data());
+  ref::RotateHiddenBf16AsLaunched(rot_bf16.data(), kRows, kModelDim, kInD,
+                                  in_q_d.decoded.data(), in_q_m.decoded.data(),
+                                  RotationFusedFromEnvironment());
   std::vector<float> rot_f32(kModelDim);
   for (int i = 0; i < kModelDim; ++i) {
     rot_f32[i] = ref::Bf16BitsToFloat(rot_bf16[i]);
@@ -993,8 +1012,9 @@ TEST(MoeExtGraphCaptureTest,
   // Transpose control on input rotation q2.
   const std::vector<float> in_q2_t = TransposeMatrix(in_q_d.decoded, kInD);
   std::vector<uint16_t> rot_t_bf16 = act_bf16;
-  ref::RotateHiddenBf16(rot_t_bf16.data(), kRows, kModelDim, kInD,
-                        in_q2_t.data(), in_q_m.decoded.data());
+  ref::RotateHiddenBf16AsLaunched(rot_t_bf16.data(), kRows, kModelDim, kInD,
+                                  in_q2_t.data(), in_q_m.decoded.data(),
+                                  RotationFusedFromEnvironment());
   std::vector<float> rot_t_f32(kModelDim);
   for (int i = 0; i < kModelDim; ++i) {
     rot_t_f32[i] = ref::Bf16BitsToFloat(rot_t_bf16[i]);

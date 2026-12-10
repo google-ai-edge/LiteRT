@@ -14,11 +14,13 @@
 
 #include "litert/vendors/nvidia/trtllm/moe_ext_reference.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <random>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -97,6 +99,93 @@ TEST(MoeExtReferenceTest, CenteredInt2GoldenVectorAndAllBytes) {
   }
 }
 
+// The weight the INT2 experts' kernels form from a code and its block's scale
+// has the bits of the widened nibble times that scale, for both mappings:
+// over the scales the compact format holds with a finite maximum (an FP16
+// maximum times a count of 255ths, as the kernels multiply them), zeros of
+// both signs, subnormals, negative scales and random FP32 ones. The centered
+// form doubles the scale, so it holds up to half the largest float, far past
+// any compact scale (at most the largest FP16 value).
+TEST(MoeExtReferenceTest, Int2WeightIsTheWidenedNibbleTimesTheScale) {
+  int nibble[2][4];
+  for (int centered = 0; centered < 2; ++centered) {
+    for (int code = 0; code < 4; ++code) {
+      const uint16_t widened =
+          ReencodeInt2ByteToInt4(static_cast<uint8_t>(code), centered != 0);
+      const uint8_t bytes[2] = {static_cast<uint8_t>(widened & 0xffu),
+                                static_cast<uint8_t>(widened >> 8)};
+      nibble[centered][code] = UnpackInt4(bytes, 0);
+    }
+  }
+  EXPECT_EQ(nibble[0][2], -2);
+  EXPECT_EQ(nibble[1][2], -3);
+  EXPECT_EQ(nibble[1][0], 1);
+
+  size_t checked = 0;
+  size_t mismatches = 0;
+  float first_scale = 0.0f;
+  const auto check = [&](float s) {
+    for (int centered = 0; centered < 2; ++centered) {
+      // Scales the identity is not about: not finite, or centered with a
+      // double that is not.
+      if (!std::isfinite(s) || (centered != 0 && !std::isfinite(s + s))) {
+        continue;
+      }
+      for (int code = 0; code < 4; ++code) {
+        const float got = Int2Weight(code, centered != 0, s);
+        const float want = static_cast<float>(nibble[centered][code]) * s;
+        ++checked;
+        if (FloatBits(got) != FloatBits(want) && mismatches++ == 0) {
+          first_scale = s;
+        }
+      }
+    }
+  };
+  const auto from_bits = [](uint32_t bits) {
+    float value = 0.0f;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+  };
+
+  // Compact scales: every FP16 maximum with the ends and the middle of the
+  // 255ths, and every count of 255ths for a spread of maxima.
+  float largest_compact = 0.0f;
+  for (uint32_t max_bits = 0; max_bits < 0x10000u; ++max_bits) {
+    const float row_max = HalfBitsToFloat(static_cast<uint16_t>(max_bits));
+    if (std::isfinite(row_max)) {
+      largest_compact = std::max(largest_compact, std::fabs(row_max));
+    }
+    const bool every_fraction = max_bits % 251 == 0;
+    for (int fraction = 0; fraction < 256; ++fraction) {
+      if (!every_fraction && fraction > 3 && fraction < 252 &&
+          fraction != 127 && fraction != 128) {
+        continue;
+      }
+      check(row_max * (1.0f / 255.0f) * static_cast<float>(fraction));
+    }
+  }
+  // Zeros, subnormals, the smallest and largest normal scales whose double
+  // is finite, of both signs.
+  for (uint32_t bits : {0x00000000u, 0x00000001u, 0x00000002u, 0x007fffffu,
+                        0x00800000u, 0x00800001u, 0x7effffffu, 0x7f000000u}) {
+    check(from_bits(bits));
+    check(from_bits(bits | 0x80000000u));
+  }
+  std::mt19937 rng(20261210);
+  for (int i = 0; i < 2000000; ++i) {
+    check(from_bits(static_cast<uint32_t>(rng())));
+  }
+  EXPECT_GT(checked, 10000000u);
+  EXPECT_EQ(mismatches, 0u) << "first at scale " << first_scale;
+
+  // Where the identity ends: the first float whose double is infinite, with
+  // the centered code whose nibble is 1.
+  const float past = from_bits(0x7f000001u);
+  EXPECT_NE(FloatBits(Int2Weight(0, /*centered=*/true, past)),
+            FloatBits(1.0f * past));
+  EXPECT_LT(largest_compact, 0.001f * past);
+}
+
 TEST(MoeExtReferenceTest, CenteredInt2WeightsEqualReencodedInt4BitForBit) {
   constexpr size_t kRows = 16;
   constexpr size_t kCols = 64;
@@ -171,6 +260,130 @@ TEST(MoeExtReferenceTest, IdentityRotationIsNoOp) {
   RotateHiddenBf16(bf16_rot.data(), kRows, kHidden, kD, id_d.data(),
                    id_m.data());
   EXPECT_EQ(bf16_rot, bf16_src);
+}
+
+// RotateHiddenBf16Fused is RotateHiddenFp32 on the row's BF16 values, rounded
+// once. With one stage that is RotateHiddenBf16; with two it differs from it
+// and is not further from the rotation in double precision.
+TEST(MoeExtReferenceTest, FusedBf16RotationRoundsOnce) {
+  const std::vector<std::pair<int32_t, int32_t>> cases = {
+      {32, 3}, {8, 12}, {96, 1}, {4, 6}, {1, 24}, {7, 5}};
+  constexpr int32_t kRows = 16;
+  double fused_squares = 0.0;
+  double staged_squares = 0.0;
+  double fused_max = 0.0;
+  double staged_max = 0.0;
+  for (const auto& [d, m] : cases) {
+    SCOPED_TRACE(testing::Message() << "d=" << d << " m=" << m);
+    const int32_t hidden_dim = d * m;
+    const std::vector<float> q2 = MakeRandomMatrix(d, d, 500 + d);
+    const std::vector<float> q1 = MakeRandomMatrix(m, m, 600 + m);
+    const std::vector<float> x = MakeRandomMatrix(kRows, hidden_dim, 700 + d);
+    std::vector<uint16_t> src(x.size());
+    std::vector<float> src_f(x.size());
+    for (size_t i = 0; i < x.size(); ++i) {
+      src[i] = FloatToBf16Bits(x[i]);
+      src_f[i] = Bf16BitsToFloat(src[i]);
+    }
+
+    const std::vector<float> id_d = MakeIdentity(d);
+    const std::vector<float> id_m = MakeIdentity(m);
+    std::vector<uint16_t> identity = src;
+    RotateHiddenBf16Fused(identity.data(), kRows, hidden_dim, d, id_d.data(),
+                          id_m.data());
+    EXPECT_EQ(identity, src);
+
+    std::vector<uint16_t> fused_q2 = src;
+    RotateHiddenBf16Fused(fused_q2.data(), kRows, hidden_dim, d, q2.data(),
+                          nullptr);
+    std::vector<uint16_t> staged_q2 = src;
+    RotateHiddenBf16(staged_q2.data(), kRows, hidden_dim, d, q2.data(),
+                     nullptr);
+    EXPECT_EQ(fused_q2, staged_q2);
+
+    std::vector<uint16_t> fused = src;
+    RotateHiddenBf16Fused(fused.data(), kRows, hidden_dim, d, q2.data(),
+                          q1.data());
+    std::vector<float> wide = src_f;
+    RotateHiddenFp32(wide.data(), kRows, hidden_dim, d, q2.data(), q1.data());
+    for (size_t i = 0; i < wide.size(); ++i) {
+      ASSERT_EQ(fused[i], FloatToBf16Bits(wide[i])) << "idx=" << i;
+    }
+    std::vector<uint16_t> staged = src;
+    RotateHiddenBf16(staged.data(), kRows, hidden_dim, d, q2.data(), q1.data());
+    EXPECT_NE(fused, staged);
+
+    // What the launch computes: one rounding for two stages when enabled.
+    for (bool enabled : {false, true}) {
+      std::vector<uint16_t> launched = src;
+      RotateHiddenBf16AsLaunched(launched.data(), kRows, hidden_dim, d,
+                                 q2.data(), q1.data(), enabled);
+      EXPECT_EQ(launched, enabled ? fused : staged);
+      std::vector<uint16_t> launched_q2 = src;
+      RotateHiddenBf16AsLaunched(launched_q2.data(), kRows, hidden_dim, d,
+                                 q2.data(), nullptr, enabled);
+      EXPECT_EQ(launched_q2, staged_q2);
+    }
+
+    std::vector<double> mid(static_cast<size_t>(hidden_dim));
+    for (int32_t r = 0; r < kRows; ++r) {
+      const size_t base = static_cast<size_t>(r) * hidden_dim;
+      for (int32_t b = 0; b < m; ++b) {
+        for (int32_t o = 0; o < d; ++o) {
+          double acc = 0.0;
+          for (int32_t i = 0; i < d; ++i) {
+            acc += static_cast<double>(src_f[base + b * d + i]) *
+                   static_cast<double>(q2[static_cast<size_t>(o) * d + i]);
+          }
+          mid[static_cast<size_t>(b) * d + o] = acc;
+        }
+      }
+      for (int32_t p = 0; p < m; ++p) {
+        for (int32_t j = 0; j < d; ++j) {
+          double exact = 0.0;
+          for (int32_t k = 0; k < m; ++k) {
+            exact += static_cast<double>(q1[static_cast<size_t>(p) * m + k]) *
+                     mid[static_cast<size_t>(k) * d + j];
+          }
+          const size_t at = base + static_cast<size_t>(p) * d + j;
+          const double fused_error = std::fabs(
+              static_cast<double>(Bf16BitsToFloat(fused[at])) - exact);
+          const double staged_error = std::fabs(
+              static_cast<double>(Bf16BitsToFloat(staged[at])) - exact);
+          fused_squares += fused_error * fused_error;
+          staged_squares += staged_error * staged_error;
+          fused_max = std::max(fused_max, fused_error);
+          staged_max = std::max(staged_max, staged_error);
+        }
+      }
+    }
+  }
+  // A row too wide for one launch is rounded after each stage.
+  {
+    constexpr int32_t kD = 32;
+    constexpr int32_t kM = kHiddenRotationFusedMaxDim / kD + 1;
+    constexpr int32_t kWide = kD * kM;
+    const std::vector<float> q2 = MakeRandomMatrix(kD, kD, 801);
+    const std::vector<float> q1 = MakeRandomMatrix(kM, kM, 802);
+    const std::vector<float> x = MakeRandomMatrix(1, kWide, 803);
+    std::vector<uint16_t> src(x.size());
+    for (size_t i = 0; i < x.size(); ++i) src[i] = FloatToBf16Bits(x[i]);
+    std::vector<uint16_t> staged = src;
+    RotateHiddenBf16(staged.data(), 1, kWide, kD, q2.data(), q1.data());
+    std::vector<uint16_t> fused = src;
+    RotateHiddenBf16Fused(fused.data(), 1, kWide, kD, q2.data(), q1.data());
+    EXPECT_NE(fused, staged);
+    std::vector<uint16_t> launched = src;
+    RotateHiddenBf16AsLaunched(launched.data(), 1, kWide, kD, q2.data(),
+                               q1.data(), /*fused=*/true);
+    EXPECT_EQ(launched, staged);
+  }
+  RecordProperty("fused_squares", std::to_string(fused_squares));
+  RecordProperty("staged_squares", std::to_string(staged_squares));
+  RecordProperty("fused_max", std::to_string(fused_max));
+  RecordProperty("staged_max", std::to_string(staged_max));
+  EXPECT_LE(fused_squares, staged_squares);
+  EXPECT_LE(fused_max, staged_max);
 }
 
 TEST(MoeExtReferenceTest, PermutationRotationPermutesHiddenVector) {

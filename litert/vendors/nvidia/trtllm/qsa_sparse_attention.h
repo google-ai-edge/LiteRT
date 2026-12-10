@@ -63,9 +63,9 @@ inline constexpr int32_t kLiteRtNvidiaQsaCacheInt8 = 3;
 // and tiles of up to 16 rows and 64 query vectors (with the row model,
 // consecutive rows of one slot, each slot's rows consecutive) walk the union
 // of their blocks in one pass, each key and value read once for all of
-// them, with the queries and the weights in FP16, FP32 accumulation and an
-// online softmax; other steps on CUDA cores in FP32. The result does not
-// depend on the device.
+// them, with high-precision online softmax (exact expf, exact chunk max, split
+// (hi, lo) FP16 weights) and FP32 accumulation; other steps on CUDA cores in
+// FP32. The result does not depend on the device.
 //
 // INT8 caches (kLiteRtNvidiaQsaCacheInt8) are read where they are, a key or
 // a value times its scale as it is loaded, on the CUDA cores: the result is
@@ -113,6 +113,15 @@ extern "C" cudaError_t LiteRtNvidiaLaunchQsaAttention(
     const void* v, const int32_t* topk, const void* mask,
     const LiteRtNvidiaQsaRows* row_model, void* out, void* workspace,
     cudaStream_t stream);
+
+// Same as LiteRtNvidiaLaunchQsaAttention, taking an optional [rows, 4] int32
+// mask_rows table from LiteRtNvidiaLaunchQsaMaskRows (null reads `mask`
+// directly; ignored when mask_type is kLiteRtNvidiaQsaMaskRows).
+extern "C" cudaError_t LiteRtNvidiaLaunchQsaAttentionWithMaskRows(
+    const LiteRtNvidiaQsaAttentionParams* params, const void* q, const void* k,
+    const void* v, const int32_t* topk, const void* mask,
+    const int32_t* mask_rows, const LiteRtNvidiaQsaRows* row_model, void* out,
+    void* workspace, cudaStream_t stream);
 
 // Overrides LITERT_NVIDIA_QSA_DECODE_FAST for tests: 0 disables the O(1)
 // single-row row-model visibility fast path, parallel list bitmap scan, and

@@ -43,6 +43,7 @@
 #include "driver_types.h"
 #include "litert/vendors/nvidia/compiler/kronecker_rotation_plugin.h"
 #include "litert/vendors/nvidia/compiler/moe_ext_encoding.h"
+#include "litert/vendors/nvidia/compiler/moe_placement.h"
 #include "litert/vendors/nvidia/compiler/moe_scale_blocks.h"
 #include "NvInferRuntime.h"
 #include "litert/vendors/nvidia/trtllm/int4_block_gemv.h"
@@ -116,11 +117,12 @@ constexpr char kLogitsRoutedField[] = "logits_routed";
 constexpr char kLogitsOffsetField[] = "logits_offset";
 constexpr char kLogitsRenormalizeField[] = "logits_renormalize";
 constexpr char kSelectBf16ProbField[] = "select_bf16_prob";
+constexpr char kLogitsFp32Field[] = "logits_fp32";
 constexpr char kWeightEncodingField[] = "weight_encoding";
 constexpr char kHiddenRotDField[] = "hidden_rot_d";
 constexpr char kHiddenRotQ1Field[] = "hidden_rot_q1";
-constexpr int kMaxExtraFields = 7;
-constexpr int kCreatorFields = kFields + 8;
+constexpr int kMaxExtraFields = 8;
+constexpr int kCreatorFields = kFields + 9;
 constexpr int kPieces = 14;
 static_assert(kMoeHiddenRotationMaxDim == kLiteRtNvidiaMoeHiddenRotationMaxDim);
 
@@ -136,6 +138,7 @@ constexpr size_t kStagingBytes = 4u << 20;
 constexpr size_t kScaleChunkBytes = 1u << 20;
 
 std::atomic<bool> g_loading_enabled{false};
+std::atomic<bool> g_fail_device_alloc_for_test{false};
 
 // Round-to-nearest-even FP32 -> FP16.
 float HalfBitsToFloat(uint16_t bits) {
@@ -268,6 +271,9 @@ struct ArenaLayout {
   // The rows of the experts' pieces (0-5) expert by expert instead of in the
   // model's order, which interleaves the experts.
   bool expert_major = false;
+  // Native INT2 weight pieces (0-2) kept at 2 bits per weight instead of
+  // widened to INT4.
+  bool native_int2 = false;
   size_t total = 0;
 };
 
@@ -291,17 +297,20 @@ bool ConvertsPiece(const MoeExpertSource& source, int i) {
 
 bool LayoutArena(const MoeExpertSource& source, int32_t experts,
                  int32_t model_dim, int32_t hidden_dim, bool compact,
-                 ArenaLayout* layout) {
+                 bool native_int2, ArenaLayout* layout) {
   const size_t gate_rows = static_cast<size_t>(hidden_dim) * experts;
   const size_t down_rows = static_cast<size_t>(model_dim) * experts;
   const bool routed = source.router_scale_type >= 0;
   const bool dense = source.dense_scale_type >= 0;
   if (source.weight_encoding == kMoeWeightsInt8) {
-    if (source.scale_type != 0 || routed || dense) return false;
+    if (source.scale_type != 0 || routed || dense || native_int2) return false;
     const std::array<size_t, kPieces> expected = {
-        gate_rows * model_dim,
-        gate_rows * model_dim,
-        down_rows * hidden_dim,
+        static_cast<size_t>(MoeArenaWeightBytes(
+            0, experts, model_dim, hidden_dim, source.weight_encoding, false)),
+        static_cast<size_t>(MoeArenaWeightBytes(
+            1, experts, model_dim, hidden_dim, source.weight_encoding, false)),
+        static_cast<size_t>(MoeArenaWeightBytes(
+            2, experts, model_dim, hidden_dim, source.weight_encoding, false)),
         gate_rows * sizeof(float),
         gate_rows * sizeof(float),
         down_rows * sizeof(float),
@@ -316,6 +325,7 @@ bool LayoutArena(const MoeExpertSource& source, int32_t experts,
     };
     layout->compact = false;
     layout->expert_major = false;
+    layout->native_int2 = false;
     layout->scale_repeat = {1, 1, 1};
     layout->max_offsets = {};
     size_t total = 0;
@@ -329,15 +339,25 @@ bool LayoutArena(const MoeExpertSource& source, int32_t experts,
     layout->total = RoundUp(total, kArenaAlignment);
     return true;
   }
+  const bool is_int2 = IsMoeInt2Encoding(source.weight_encoding);
+  if (native_int2 && (!is_int2 || !compact || routed || dense)) {
+    return false;
+  }
   const size_t scale_in = source.scale_type == 0 ? 4 : 2;
   const size_t router_scale_in = source.router_scale_type == 0 ? 4 : 2;
   const size_t dense_rows =
       dense ? static_cast<size_t>(source.dense_hidden) : 0;
   const size_t dense_scale_in = source.dense_scale_type == 0 ? 4 : 2;
   const std::array<size_t, kPieces> expected = {
-      gate_rows * model_dim / 2,
-      gate_rows * model_dim / 2,
-      down_rows * hidden_dim / 2,
+      static_cast<size_t>(MoeArenaWeightBytes(0, experts, model_dim, hidden_dim,
+                                              source.weight_encoding,
+                                              native_int2)),
+      static_cast<size_t>(MoeArenaWeightBytes(1, experts, model_dim, hidden_dim,
+                                              source.weight_encoding,
+                                              native_int2)),
+      static_cast<size_t>(MoeArenaWeightBytes(2, experts, model_dim, hidden_dim,
+                                              source.weight_encoding,
+                                              native_int2)),
       gate_rows * (model_dim / 32) * scale_in,
       gate_rows * (model_dim / 32) * scale_in,
       down_rows * (hidden_dim / 32) * scale_in,
@@ -353,8 +373,8 @@ bool LayoutArena(const MoeExpertSource& source, int32_t experts,
           ? static_cast<size_t>(model_dim) * (dense_rows / 32) * dense_scale_in
           : 0,
   };
-  const bool is_int2 = IsMoeInt2Encoding(source.weight_encoding);
   layout->compact = compact;
+  layout->native_int2 = native_int2;
   size_t total = 0;
   for (int i = 0; i < kPieces; ++i) {
     if (i >= 3 && i < 6) {
@@ -368,7 +388,10 @@ bool LayoutArena(const MoeExpertSource& source, int32_t experts,
       }
     } else {
       const size_t expected_in =
-          (i < 3 && is_int2) ? expected[i] / 2 : expected[i];
+          i < 3 ? static_cast<size_t>(MoeArenaWeightBytes(
+                      i, experts, model_dim, hidden_dim, source.weight_encoding,
+                      /*native_int2=*/is_int2))
+                : expected[i];
       if (source.sizes[i] != expected_in) {
         return false;
       }
@@ -695,6 +718,12 @@ struct LoadContext {
 // Allocates the arena: device memory, or page-locked host memory the device
 // maps.
 bool AllocateArena(Arena* arena, std::string* error) {
+  if (arena->on_device &&
+      g_fail_device_alloc_for_test.load(std::memory_order_relaxed)) {
+    arena->memory = nullptr;
+    *error = "cudaMalloc failed: simulated out of memory";
+    return false;
+  }
   const cudaError_t status =
       arena->on_device
           ? cudaMalloc(&arena->memory, arena->bytes)
@@ -718,14 +747,15 @@ bool FillArena(const MoeExpertSource& source, const ArenaLayout& layout,
   if (!file.Open(source, error)) return false;
   const bool on_device = arena->on_device;
   const bool is_int2 = IsMoeInt2Encoding(source.weight_encoding);
+  const bool widen_int2 = is_int2 && !layout.native_int2;
   const bool centered_int2 = source.weight_encoding == kMoeWeightsCenteredInt2;
   Staging& staging = context->staging;
-  // Reads `arena_bytes` of INT4-formatted expert weights into `dst`: directly
-  // from the file for INT4, or reading half as many INT2 bytes into scratch
-  // and expanding through the lookup table.
+  // Reads `arena_bytes` of expert weights into `dst`: directly from the file
+  // for INT4 or native INT2, or reading half as many INT2 bytes into scratch
+  // and expanding through the lookup table when widening to INT4.
   const auto read_weights = [&](uint64_t offset, uint8_t* dst,
                                 size_t arena_bytes) -> bool {
-    if (!is_int2) {
+    if (!widen_int2) {
       return file.Read(offset, dst, arena_bytes, error);
     }
     const size_t raw_bytes = arena_bytes / 2;
@@ -877,7 +907,7 @@ bool FillArena(const MoeExpertSource& source, const ArenaLayout& layout,
               target + ArenaRow(layout, c0 * experts + row, experts, channels) *
                            arena_row_bytes;
           const uint8_t* src = file_bytes + row * file_row_bytes;
-          if (is_int2) {
+          if (widen_int2) {
             MoeExpandInt2ToInt4(src, file_row_bytes, centered_int2, dst);
           } else {
             std::memcpy(dst, src, arena_row_bytes);
@@ -886,7 +916,7 @@ bool FillArena(const MoeExpertSource& source, const ArenaLayout& layout,
       }
       continue;
     }
-    if (i < 3 && is_int2) {
+    if (i < 3 && widen_int2) {
       const size_t arena_bytes = layout.bytes[i];
       for (size_t done = 0; done < arena_bytes;) {
         const size_t chunk = std::min(arena_bytes - done, kStagingBytes);
@@ -976,6 +1006,11 @@ bool SetArenaPointers(const MoeExpertSource& source, const ArenaLayout& layout,
       layout.expert_major ? 1 : 0,
       (group_rows && source.weight_encoding != kMoeWeightsInt8) ? 1 : 0,
       arena->on_device ? 0 : 1};
+  arena->pointers.weight_bits = layout.native_int2 ? 2 : 4;
+  arena->pointers.centered =
+      (layout.native_int2 && source.weight_encoding == kMoeWeightsCenteredInt2)
+          ? 1
+          : 0;
   return true;
 }
 
@@ -1024,6 +1059,14 @@ bool GroupRows() {
   return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
 }
 
+// Whether eligible INT2 expert arenas on the device keep the model file's
+// 2-bit weights instead of widening to INT4. LITERT_NVIDIA_MOE_NATIVE_INT2=0
+// restores widening for comparison.
+bool NativeInt2Arenas() {
+  const char* value = std::getenv("LITERT_NVIDIA_MOE_NATIVE_INT2");
+  return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
+}
+
 // How the plugins of an engine being built have prefill's tokens reach the
 // experts' GEMM (LiteRtNvidiaMoeShape::unique_rows): each token's row scaled
 // once and gathered by the GEMM, where it used to be scaled and written once
@@ -1044,7 +1087,8 @@ nvinfer1::IPluginV3* NewMoePlugin(
     float router_multiplier, bool block, int32_t dense_gate,
     float residual_multiplier, bool slot_rows, bool unique_rows,
     bool logits_routed = false, int32_t logits_offset = 0,
-    bool logits_renormalize = true, bool select_bf16_prob = false) noexcept;
+    bool logits_renormalize = true, bool select_bf16_prob = false,
+    bool logits_fp32 = false) noexcept;
 
 // Loads the arenas of `loads`, several at a time, and returns the number of
 // threads that loaded them.
@@ -1057,21 +1101,24 @@ int LoadArenas(std::vector<ArenaLoad>& loads) {
   // only keeps the last layers off a nearly full device;
   // LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB raises it for cards where the model
   // cannot fit whole, LITERT_NVIDIA_MOE_PLACEMENT=host|device forces a side.
-  const uint64_t reserve = static_cast<uint64_t>(EnvInt64(
-                               "LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB", 512))
-                           << 20;
-  const char* placement = std::getenv("LITERT_NVIDIA_MOE_PLACEMENT");
-  const bool to_host =
-      placement != nullptr && std::strcmp(placement, "host") == 0;
-  const bool to_device =
-      placement != nullptr && std::strcmp(placement, "device") == 0;
+  const int64_t reserve_mb = EnvInt64("LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB",
+                                      kMoeDefaultDeviceReserveMb);
+  const MoePlacementForce force =
+      ParseMoePlacementForce(std::getenv("LITERT_NVIDIA_MOE_PLACEMENT"));
   const bool expert_major = ExpertMajorArenas();
   const bool group_rows = GroupRows();
-  // Placement: device while a reserve stays free, pinned host otherwise.
-  // Decided for one arena after the other, in the order given, each seeing
-  // the device memory the ones before it took, before anything is loaded.
-  size_t placed = 0;
-  for (ArenaLoad& load : loads) {
+  const bool native_int2_enabled = NativeInt2Arenas();
+  // Lay out every arena first so PlanMoePlacement can decide placement over the
+  // batch with one initial cudaMemGetInfo query; a per-arena cudaMemGetInfo
+  // guard still checks fresh free memory before each device allocation, and a
+  // failed device cudaMalloc falls back to host memory instead of dropping the
+  // layer.
+  std::vector<size_t> valid_indices;
+  std::vector<uint64_t> arena_bytes;
+  valid_indices.reserve(loads.size());
+  arena_bytes.reserve(loads.size());
+  for (size_t i = 0; i < loads.size(); ++i) {
+    ArenaLoad& load = loads[i];
     // The experts' block scales are stored compact for INT4/INT2: a byte per
     // block as the fraction of the row's FP16 maximum, half the bytes of FP16
     // scales (the 26B: 1.43 GB to 0.72, reproduced to 0.3% at the 99th
@@ -1079,10 +1126,95 @@ int LoadArenas(std::vector<ArenaLoad>& loads) {
     // choice of the kernels. INT8 experts keep raw weights and FP32 per-row
     // scales in the model's row order.
     const bool is_int8 = load.source.weight_encoding == kMoeWeightsInt8;
+    const bool routed = load.source.router_scale_type >= 0;
+    const bool dense = load.source.dense_scale_type >= 0;
+    const bool try_native_int2 =
+        force != MoePlacementForce::kHost && !routed && !dense &&
+        MoeNativeInt2Arena(load.source.weight_encoding, load.model_dim,
+                           load.hidden_dim, /*on_device=*/true,
+                           native_int2_enabled);
     if (!LayoutArena(load.source, load.experts, load.model_dim, load.hidden_dim,
-                     /*compact=*/!is_int8, &load.layout)) {
+                     /*compact=*/!is_int8, /*native_int2=*/try_native_int2,
+                     &load.layout)) {
       load.error = "the expert pieces do not match the layer's shape";
       continue;
+    }
+    valid_indices.push_back(i);
+    arena_bytes.push_back(static_cast<uint64_t>(load.layout.total));
+  }
+
+  size_t initial_free = 0;
+  size_t initial_total = 0;
+  if (!valid_indices.empty() &&
+      cudaMemGetInfo(&initial_free, &initial_total) != cudaSuccess) {
+    cudaGetLastError();
+    if (force == MoePlacementForce::kNone) {
+      for (const size_t i : valid_indices) {
+        loads[i].error = "cudaMemGetInfo failed";
+      }
+      valid_indices.clear();
+      arena_bytes.clear();
+    }
+  }
+
+  const MoePlacementBudget budget{
+      static_cast<uint64_t>(initial_free),
+      static_cast<uint64_t>(initial_total),
+      MoePlacementMbToBytes(reserve_mb),
+      /*need_after_bytes=*/0,
+  };
+  uint64_t planned_free_after = budget.free_bytes;
+  const std::vector<uint8_t> planned_on_device =
+      PlanMoePlacement(budget, force, arena_bytes, &planned_free_after);
+
+  size_t placed = 0;
+  size_t device_arenas = 0;
+  size_t host_arenas = 0;
+  uint64_t device_bytes = 0;
+  uint64_t host_bytes = 0;
+  for (size_t idx = 0; idx < valid_indices.size(); ++idx) {
+    ArenaLoad& load = loads[valid_indices[idx]];
+    const bool is_int8 = load.source.weight_encoding == kMoeWeightsInt8;
+    bool on_device = planned_on_device[idx] != 0;
+    if (force == MoePlacementForce::kNone && on_device) {
+      size_t cur_free = 0;
+      size_t cur_total = 0;
+      if (cudaMemGetInfo(&cur_free, &cur_total) != cudaSuccess) {
+        cudaGetLastError();
+        load.error = "cudaMemGetInfo failed";
+        continue;
+      }
+      if (!MoeArenaFitsOnDevice(static_cast<uint64_t>(cur_free),
+                                static_cast<uint64_t>(load.layout.total),
+                                budget.headroom_bytes,
+                                budget.need_after_bytes)) {
+        on_device = false;
+      }
+    }
+    auto arena = std::make_shared<Arena>();
+    if (on_device) {
+      arena->bytes = load.layout.total;
+      arena->on_device = true;
+      std::string alloc_error;
+      if (!AllocateArena(arena.get(), &alloc_error)) {
+        cudaGetLastError();
+        std::fprintf(stderr,
+                     "[LiteRtNvidiaMoe] experts at offset %llu: device "
+                     "allocation (%.1f MB) failed (%s); falling back to host "
+                     "memory\n",
+                     static_cast<unsigned long long>(load.source.offsets[0]),
+                     arena->bytes / 1048576.0, alloc_error.c_str());
+        on_device = false;
+        arena->on_device = false;
+      }
+    }
+    if (!on_device && load.layout.native_int2) {
+      if (!LayoutArena(load.source, load.experts, load.model_dim,
+                       load.hidden_dim, /*compact=*/!is_int8,
+                       /*native_int2=*/false, &load.layout)) {
+        load.error = "the expert pieces do not match the layer's shape";
+        continue;
+      }
     }
     if (is_int8) {
       load.layout.expert_major = false;
@@ -1104,26 +1236,52 @@ int LoadArenas(std::vector<ArenaLoad>& loads) {
                      channel_bytes / 1048576.0);
       }
     }
-    bool on_device = !to_host;
-    if (!to_host && !to_device) {
-      size_t free_bytes = 0;
-      size_t total_bytes = 0;
-      if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
-        load.error = "cudaMemGetInfo failed";
-        continue;
-      }
-      on_device = free_bytes >= load.layout.total + reserve;
-    }
-    auto arena = std::make_shared<Arena>();
-    arena->bytes = load.layout.total;
-    arena->on_device = on_device;
     // A host arena is allocated by the thread that fills it: page-locking it
     // takes time, and the placement of the arenas after it does not depend
     // on it (where host memory is the device's, the arenas after a host
     // arena are host arenas with or without it).
-    if (on_device && !AllocateArena(arena.get(), &load.error)) continue;
+    arena->bytes = load.layout.total;
+    arena->on_device = on_device;
+    if (on_device) {
+      ++device_arenas;
+      device_bytes =
+          MoePlacementSatAdd(device_bytes, static_cast<uint64_t>(arena->bytes));
+    } else {
+      ++host_arenas;
+      host_bytes =
+          MoePlacementSatAdd(host_bytes, static_cast<uint64_t>(arena->bytes));
+    }
     load.arena = std::move(arena);
     ++placed;
+  }
+  if (!valid_indices.empty()) {
+    size_t after_free = 0;
+    size_t after_total = 0;
+    uint64_t free_after = planned_free_after;
+    if (cudaMemGetInfo(&after_free, &after_total) == cudaSuccess) {
+      free_after = static_cast<uint64_t>(after_free);
+    } else {
+      cudaGetLastError();
+    }
+    const uint64_t total_placed_bytes =
+        MoePlacementSatAdd(device_bytes, host_bytes);
+    const uint64_t reserve_bytes = MoePlacementReserveBytes(budget);
+    const char* force_note =
+        force == MoePlacementForce::kHost
+            ? " [forced host]"
+            : (force == MoePlacementForce::kDevice ? " [forced device]" : "");
+    std::fprintf(
+        stderr,
+        "[LiteRtNvidiaMoe] placement%s: device total %.1f MiB, free %.1f MiB; "
+        "reserve %.1f MiB (headroom %.1f + after-arena need %.1f); "
+        "%zu arenas, %.1f MiB: %zu on the device (%.1f MiB), "
+        "%zu in host memory (%.1f MiB); %.1f MiB free after\n",
+        force_note, budget.total_bytes / 1048576.0,
+        budget.free_bytes / 1048576.0, reserve_bytes / 1048576.0,
+        budget.headroom_bytes / 1048576.0, budget.need_after_bytes / 1048576.0,
+        device_arenas + host_arenas, total_placed_bytes / 1048576.0,
+        device_arenas, device_bytes / 1048576.0, host_arenas,
+        host_bytes / 1048576.0, free_after / 1048576.0);
   }
   const int threads = static_cast<int>(
       std::min<size_t>(LoadThreads(), std::max<size_t>(placed, 1)));
@@ -1240,7 +1398,8 @@ std::shared_ptr<Arena> AcquireArena(const MoeExpertSource& source,
         arena.bytes;
     const char* encoding_note =
         IsMoeInt2Encoding(load.source.weight_encoding)
-            ? " (INT2 re-encoded)"
+            ? (load.layout.native_int2 ? " (INT2 native)"
+                                       : " (INT2 re-encoded)")
             : (load.source.weight_encoding == kMoeWeightsInt8 ? " (INT8)" : "");
     std::fprintf(stderr,
                  "[LiteRtNvidiaMoe] experts at offset %llu: %.1f MB in %s "
@@ -1297,7 +1456,7 @@ class MoePlugin final : public nvinfer1::IPluginV3,
             int32_t block, int32_t dense_gate, float residual_multiplier,
             int32_t slot_rows, int32_t unique_rows, int32_t logits_routed,
             int32_t logits_offset, int32_t logits_renormalize,
-            int32_t select_bf16_prob) noexcept
+            int32_t select_bf16_prob, int32_t logits_fp32) noexcept
       : experts_(experts),
         top_k_(top_k),
         model_dim_(model_dim),
@@ -1316,6 +1475,7 @@ class MoePlugin final : public nvinfer1::IPluginV3,
         logits_offset_(logits_offset),
         logits_renormalize_(logits_renormalize),
         select_bf16_prob_(select_bf16_prob),
+        logits_fp32_(logits_fp32),
         model_size_(static_cast<int64_t>(source_.model_size)) {
     for (int i = 0; i < kPieces; ++i) {
       offsets_[i] = static_cast<int64_t>(source_.offsets[i]);
@@ -1366,6 +1526,10 @@ class MoePlugin final : public nvinfer1::IPluginV3,
                                 nvinfer1::PluginFieldType::kINT32, 1};
       fields_[field_count++] = {kSelectBf16ProbField, &select_bf16_prob_,
                                 nvinfer1::PluginFieldType::kINT32, 1};
+      if (logits_fp32_ != 0) {
+        fields_[field_count++] = {kLogitsFp32Field, &logits_fp32_,
+                                  nvinfer1::PluginFieldType::kINT32, 1};
+      }
     }
     if (source_.weight_encoding != kMoeWeightsInt4) {
       fields_[field_count++] = {kWeightEncodingField, &source_.weight_encoding,
@@ -1400,7 +1564,7 @@ class MoePlugin final : public nvinfer1::IPluginV3,
         experts_, top_k_, model_dim_, hidden_dim_, gate_, source_, routed_,
         norm_eps_, router_multiplier_, block_, dense_gate_,
         residual_multiplier_, slot_rows_, unique_rows_, logits_routed_,
-        logits_offset_, logits_renormalize_, select_bf16_prob_);
+        logits_offset_, logits_renormalize_, select_bf16_prob_, logits_fp32_);
     if (copy != nullptr) {
       copy->arena_ = arena_;
     }
@@ -1629,10 +1793,19 @@ class MoePlugin final : public nvinfer1::IPluginV3,
       if (!LogitsStride(input_desc[1].dims, rows, &logits_stride)) {
         return 1;
       }
-      status = LiteRtNvidiaLaunchMoeInt4BlockLogits(
-          &shape, &arena_ptrs, inputs[0], inputs[1], logits_offset_,
-          logits_stride, logits_renormalize_, select_bf16_prob_,
-          static_cast<const float*>(inputs[2]), workspace, outputs[0], stream);
+      status =
+          logits_fp32_ != 0
+              ? LiteRtNvidiaLaunchMoeInt4BlockLogitsFp32(
+                    &shape, &arena_ptrs, inputs[0],
+                    static_cast<const float*>(inputs[1]), logits_offset_,
+                    logits_stride, logits_renormalize_, select_bf16_prob_,
+                    static_cast<const float*>(inputs[2]), workspace, outputs[0],
+                    stream)
+              : LiteRtNvidiaLaunchMoeInt4BlockLogits(
+                    &shape, &arena_ptrs, inputs[0], inputs[1], logits_offset_,
+                    logits_stride, logits_renormalize_, select_bf16_prob_,
+                    static_cast<const float*>(inputs[2]), workspace, outputs[0],
+                    stream);
     } else {
       status = LiteRtNvidiaLaunchMoeInt4Block(
           &shape, &arena_ptrs, inputs[0],
@@ -1695,8 +1868,11 @@ class MoePlugin final : public nvinfer1::IPluginV3,
     if (position >= BaseInputCount()) return nvinfer1::DataType::kFLOAT;
     if (position == 0) return nvinfer1::DataType::kBF16;
     if (logits_routed_ != 0) {
-      return position == 1 ? nvinfer1::DataType::kBF16
-                           : nvinfer1::DataType::kFLOAT;
+      if (position == 1) {
+        return logits_fp32_ != 0 ? nvinfer1::DataType::kFLOAT
+                                 : nvinfer1::DataType::kBF16;
+      }
+      return nvinfer1::DataType::kFLOAT;
     }
     if (position == 2 && routed_ == 0) return nvinfer1::DataType::kINT32;
     return nvinfer1::DataType::kFLOAT;
@@ -1773,6 +1949,7 @@ class MoePlugin final : public nvinfer1::IPluginV3,
   int32_t logits_offset_;
   int32_t logits_renormalize_;
   int32_t select_bf16_prob_;
+  int32_t logits_fp32_;
   cudaStream_t side_stream_ = nullptr;
   cudaEvent_t fork_ = nullptr;
   cudaEvent_t join_ = nullptr;
@@ -1820,6 +1997,7 @@ class MoePluginCreator final : public nvinfer1::IPluginCreatorV3One {
              nvinfer1::PluginFieldType::kINT32, 1},
             {kSelectBf16ProbField, nullptr, nvinfer1::PluginFieldType::kINT32,
              1},
+            {kLogitsFp32Field, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
             {kWeightEncodingField, nullptr, nvinfer1::PluginFieldType::kINT32,
              1},
             {kHiddenRotDField, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
@@ -1852,6 +2030,7 @@ class MoePluginCreator final : public nvinfer1::IPluginCreatorV3One {
     int32_t logits_offset = 0;
     int32_t logits_renormalize = 1;
     int32_t select_bf16_prob = 0;
+    int32_t logits_fp32 = 0;
     MoeExpertSource source;
     for (int32_t i = 0; i < fields->nbFields; ++i) {
       const auto& field = fields->fields[i];
@@ -1936,6 +2115,8 @@ class MoePluginCreator final : public nvinfer1::IPluginCreatorV3One {
         logits_renormalize = value;
       } else if (std::strcmp(field.name, kSelectBf16ProbField) == 0) {
         select_bf16_prob = value;
+      } else if (std::strcmp(field.name, kLogitsFp32Field) == 0) {
+        logits_fp32 = value;
       } else if (std::strcmp(field.name, kWeightEncodingField) == 0) {
         source.weight_encoding = value;
       } else if (std::strcmp(field.name, kHiddenRotDField) == 0) {
@@ -1944,12 +2125,12 @@ class MoePluginCreator final : public nvinfer1::IPluginCreatorV3One {
         source.hidden_rot_q1 = value;
       }
     }
-    nvinfer1::IPluginV3* plugin =
-        NewMoePlugin(experts, top_k, model_dim, hidden_dim, gate, source,
-                     routed != 0, norm_eps, router_multiplier, block != 0,
-                     dense_gate, residual_multiplier, slot_rows != 0,
-                     unique_rows != 0, logits_routed != 0, logits_offset,
-                     logits_renormalize != 0, select_bf16_prob != 0);
+    nvinfer1::IPluginV3* plugin = NewMoePlugin(
+        experts, top_k, model_dim, hidden_dim, gate, source, routed != 0,
+        norm_eps, router_multiplier, block != 0, dense_gate,
+        residual_multiplier, slot_rows != 0, unique_rows != 0,
+        logits_routed != 0, logits_offset, logits_renormalize != 0,
+        select_bf16_prob != 0, logits_fp32 != 0);
     if (plugin != nullptr && phase == nvinfer1::TensorRTPhase::kRUNTIME &&
         MoeArenaLoadingEnabled()) {
       // An engine being deserialized: its layers' arenas are wanted together
@@ -1982,13 +2163,13 @@ nvinfer1::IPluginV3* CreateMoePlugin(
     int32_t gate, const MoeExpertSource& source, bool routed, float norm_eps,
     float router_multiplier, bool block, int32_t dense_gate,
     float residual_multiplier, bool slot_rows, bool logits_routed,
-    int32_t logits_offset, bool logits_renormalize,
-    bool select_bf16_prob) noexcept {
+    int32_t logits_offset, bool logits_renormalize, bool select_bf16_prob,
+    bool logits_fp32) noexcept {
   return NewMoePlugin(experts, top_k, model_dim, hidden_dim, gate, source,
                       routed, norm_eps, router_multiplier, block, dense_gate,
                       residual_multiplier, slot_rows, PrefillUniqueRows(),
                       logits_routed, logits_offset, logits_renormalize,
-                      select_bf16_prob);
+                      select_bf16_prob, logits_fp32);
 }
 
 namespace {
@@ -1999,7 +2180,7 @@ nvinfer1::IPluginV3* NewMoePlugin(
     float router_multiplier, bool block, int32_t dense_gate,
     float residual_multiplier, bool slot_rows, bool unique_rows,
     bool logits_routed, int32_t logits_offset, bool logits_renormalize,
-    bool select_bf16_prob) noexcept {
+    bool select_bf16_prob, bool logits_fp32) noexcept {
   const LiteRtNvidiaMoeShape shape = {
       1, top_k, experts, model_dim, hidden_dim, gate, unique_rows ? 1 : 0};
   const bool is_int8 = source.weight_encoding == kMoeWeightsInt8;
@@ -2027,7 +2208,8 @@ nvinfer1::IPluginV3* NewMoePlugin(
       source.dense_scale_type < -1 || source.dense_scale_type > 1 ||
       block != (source.dense_scale_type >= 0) || (slot_rows && !block) ||
       (logits_routed && (routed || block || slot_rows || logits_offset < 0)) ||
-      (!logits_routed && (logits_offset != 0 || select_bf16_prob)) ||
+      (!logits_routed &&
+       (logits_offset != 0 || select_bf16_prob || logits_fp32)) ||
       (block &&
        (!routed || source.dense_hidden < 32 || source.dense_hidden % 32 != 0 ||
         (dense_gate != 1 && dense_gate != 2) ||
@@ -2037,7 +2219,8 @@ nvinfer1::IPluginV3* NewMoePlugin(
     return nullptr;
   }
   ArenaLayout layout;
-  if (!LayoutArena(source, experts, model_dim, hidden_dim, false, &layout)) {
+  if (!LayoutArena(source, experts, model_dim, hidden_dim, false, false,
+                   &layout)) {
     return nullptr;
   }
   for (int i = 0; i < kPieces; ++i) {
@@ -2046,12 +2229,12 @@ nvinfer1::IPluginV3* NewMoePlugin(
       return nullptr;
     }
   }
-  return new (std::nothrow)
-      MoePlugin(experts, top_k, model_dim, hidden_dim, gate, source,
-                routed ? 1 : 0, norm_eps, router_multiplier, block ? 1 : 0,
-                dense_gate, residual_multiplier, slot_rows ? 1 : 0,
-                unique_rows ? 1 : 0, logits_routed ? 1 : 0, logits_offset,
-                logits_renormalize ? 1 : 0, select_bf16_prob ? 1 : 0);
+  return new (std::nothrow) MoePlugin(
+      experts, top_k, model_dim, hidden_dim, gate, source, routed ? 1 : 0,
+      norm_eps, router_multiplier, block ? 1 : 0, dense_gate,
+      residual_multiplier, slot_rows ? 1 : 0, unique_rows ? 1 : 0,
+      logits_routed ? 1 : 0, logits_offset, logits_renormalize ? 1 : 0,
+      select_bf16_prob ? 1 : 0, logits_fp32 ? 1 : 0);
 }
 
 }  // namespace
@@ -2114,6 +2297,10 @@ bool LoadMoeArena(const MoeExpertSource& source, int32_t experts,
   if (pieces != nullptr) *pieces = arena->pointers;
   if (on_device != nullptr) *on_device = arena->on_device;
   return true;
+}
+
+void SetMoeFailDeviceAllocForTest(bool fail) noexcept {
+  g_fail_device_alloc_for_test.store(fail, std::memory_order_relaxed);
 }
 
 void MoeArenaBytes(size_t* device_bytes, size_t* host_bytes) noexcept {

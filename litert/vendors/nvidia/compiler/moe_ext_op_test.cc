@@ -1058,5 +1058,70 @@ TEST(MoeExtOpTest, MoeOpHasNewFormDistinguishesPlainInt4FromExtensions) {
   }
 }
 
+TEST(MoeExtOpTest, NativeInt2ArenaHelpersTruthTableAndWeightBytes) {
+  const int32_t encodings[] = {kMoeWeightsInt4, kMoeWeightsInt2,
+                               kMoeWeightsCenteredInt2, kMoeWeightsInt8, 99};
+  const std::pair<int32_t, int32_t> dims[] = {
+      {64, 64}, {256, 128}, {96, 64}, {64, 96},  {96, 96},  {32, 64},
+      {64, 32}, {0, 64},    {64, 0},  {-64, 64}, {64, -64},
+  };
+  for (int32_t enc : encodings) {
+    const bool is_int2 =
+        enc == kMoeWeightsInt2 || enc == kMoeWeightsCenteredInt2;
+    for (const auto& [m, h] : dims) {
+      const bool dims_ok = m > 0 && h > 0 && (m % 64 == 0) && (h % 64 == 0);
+      for (bool on_device : {false, true}) {
+        for (bool enabled : {false, true}) {
+          const bool want = is_int2 && dims_ok && on_device && enabled;
+          EXPECT_EQ(MoeNativeInt2Arena(enc, m, h, on_device, enabled), want)
+              << "enc=" << enc << " m=" << m << " h=" << h
+              << " on_device=" << on_device << " enabled=" << enabled;
+        }
+      }
+    }
+  }
+
+  constexpr int32_t kExperts = 32;
+  constexpr int32_t kModel = 256;
+  constexpr int32_t kHidden = 128;
+  for (int piece : {0, 1, 2}) {
+    const uint64_t rows =
+        static_cast<uint64_t>(piece == 2 ? kModel : kHidden) * kExperts;
+    const uint64_t cols = static_cast<uint64_t>(piece == 2 ? kHidden : kModel);
+    const uint64_t file_int2 = rows * cols / 4;
+    const uint64_t int4_bytes = rows * cols / 2;
+    const uint64_t int8_bytes = rows * cols;
+    for (int32_t enc : {kMoeWeightsInt2, kMoeWeightsCenteredInt2}) {
+      const uint64_t native =
+          MoeArenaWeightBytes(piece, kExperts, kModel, kHidden, enc, true);
+      const uint64_t widened =
+          MoeArenaWeightBytes(piece, kExperts, kModel, kHidden, enc, false);
+      EXPECT_EQ(native, file_int2);
+      EXPECT_EQ(widened, int4_bytes);
+      EXPECT_EQ(native * 2, widened);
+    }
+    EXPECT_EQ(MoeArenaWeightBytes(piece, kExperts, kModel, kHidden,
+                                  kMoeWeightsInt4, false),
+              int4_bytes);
+    EXPECT_EQ(MoeArenaWeightBytes(piece, kExperts, kModel, kHidden,
+                                  kMoeWeightsInt4, true),
+              int4_bytes);
+    EXPECT_EQ(MoeArenaWeightBytes(piece, kExperts, kModel, kHidden,
+                                  kMoeWeightsInt8, false),
+              int8_bytes);
+    EXPECT_EQ(MoeArenaWeightBytes(piece, kExperts, kModel, kHidden,
+                                  kMoeWeightsInt8, true),
+              int8_bytes);
+  }
+  EXPECT_EQ(
+      MoeArenaWeightBytes(-1, kExperts, kModel, kHidden, kMoeWeightsInt2, true),
+      0u);
+  EXPECT_EQ(
+      MoeArenaWeightBytes(3, kExperts, kModel, kHidden, kMoeWeightsInt2, true),
+      0u);
+  EXPECT_EQ(MoeArenaWeightBytes(0, 0, kModel, kHidden, kMoeWeightsInt2, true),
+            0u);
+}
+
 }  // namespace
 }  // namespace litert::nvidia

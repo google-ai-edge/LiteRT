@@ -133,6 +133,15 @@ struct LiteRtNvidiaMoeArena {
   const float* hidden_rot_q2;
   const float* hidden_rot_q1;
   int32_t hidden_rot_d;
+  // The experts' weight codes: 0 or 4, INT4 nibbles (two per byte); 2, INT2
+  // crumbs (four per byte, least-significant first), the model file's bytes.
+  // INT2 experts take compact scales and device memory, and neither a fused
+  // norm nor a layer block.
+  int32_t weight_bits;
+  // INT2 only. The value of a crumb c is ((c ^ 2) << centered) - (2 +
+  // centered): 0, the two's-complement code q; 1, 2q + 1 (centered INT2,
+  // whose scales in the arena are half the model's).
+  int32_t centered;
 };
 
 // A loader's step from the model's order to an expert-major arena: copies
@@ -205,6 +214,16 @@ extern "C" cudaError_t LiteRtNvidiaLaunchMoeInt4BlockLogits(
     const float* per_expert_scale, void* workspace, void* output,
     cudaStream_t stream);
 
+// Same as LiteRtNvidiaLaunchMoeInt4BlockLogits, reading FP32 router logits
+// [..., logits_stride] at column slice [logits_offset, logits_offset +
+// experts).
+extern "C" cudaError_t LiteRtNvidiaLaunchMoeInt4BlockLogitsFp32(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
+    const void* activation, const float* logits, int32_t logits_offset,
+    int32_t logits_stride, int renormalize, int select_bf16_prob,
+    const float* per_expert_scale, void* workspace, void* output,
+    cudaStream_t stream);
+
 // The whole mixture-of-experts block of a layer from the residual stream
 // `activation` [rows, model_dim]: the router's RMS norm (router_norm_scale,
 // times router_multiplier), the router's logits from the arena's router
@@ -269,5 +288,15 @@ extern "C" cudaError_t LiteRtNvidiaLaunchMoeLayerBlockSlotRows(
     const float* expert_norm_scale, float norm_eps, int renormalize,
     const LiteRtNvidiaMoeBlockParams* block, void* workspace, void* output,
     cudaStream_t stream);
+
+// Test-only override for the 64-thread (two-warp) decode hidden tier for
+// 33..64 input blocks: 0 forces the 96-thread tier, >0 forces 64 threads,
+// <0 restores the default (enabled).
+extern "C" void LiteRtNvidiaSetMoeTwoWarpTierOverrideForTest(int32_t mode);
+
+// Test-only override for the single-pass gate+up INT2 hidden kernel
+// (LITERT_NVIDIA_MOE_INT2_DUAL): 0 forces the two-pass kernel, >0 forces the
+// single-pass dual kernel, <0 restores the environment setting (default on).
+extern "C" void LiteRtNvidiaSetMoeInt2DualOverrideForTest(int32_t mode);
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_INT4_BLOCK_GEMV_H_

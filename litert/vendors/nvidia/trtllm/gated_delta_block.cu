@@ -31,7 +31,6 @@ namespace {
 // head however many those are.
 constexpr int kThreads = 128;
 constexpr int kValidThreads = 256;
-constexpr int kConvStateThreads = 256;
 constexpr int kMaxConvTaps = 16;
 // key_dim is 64, 128 or 256 with kThreads = 128: at most 2 elements per thread.
 constexpr int kMaxKeyElemsPerThread = 2;
@@ -235,7 +234,9 @@ __device__ __forceinline__ float FusedConvWindow(
 // rounding to match TensorRT's CastCast) and gated delta block prologue. When
 // kUpdateConvState (tokens == 1), each channel belongs to exactly one thread
 // in the grid, so that thread updates conv_state in place after reading all
-// history taps into registers.
+// history taps into registers. When !kUpdateConvState and valid_out != nullptr
+// (masked multi-row chunks), CTA (0, 0) also writes the mask's valid length
+// into valid_out[0] for the subsequent gated delta update.
 template <bool kUpdateConvState, int kKept>
 __global__ void __launch_bounds__(kThreads) FusedPrologueKernel(
     const __nv_bfloat16* conv_proj, const __nv_bfloat16* zba_proj,
@@ -244,11 +245,33 @@ __global__ void __launch_bounds__(kThreads) FusedPrologueKernel(
     const int32_t* __restrict__ valid_len, const float* __restrict__ mask,
     LiteRtNvidiaFusedGatedDeltaBlockSplitParams p, float* __restrict__ q,
     float* __restrict__ k, float* __restrict__ v, float* __restrict__ beta,
-    float* __restrict__ g, float* new_conv_state) {
+    float* __restrict__ g, float* new_conv_state,
+    int32_t* __restrict__ valid_out) {
   __shared__ float scratch[kThreads / 32];
+  __shared__ float valid_scratch[kThreads / 32];
   const int t = blockIdx.x;
   const int group = blockIdx.y;
   const auto& bp = p.block;
+  if constexpr (!kUpdateConvState) {
+    if (valid_out != nullptr && t == 0 && group == 0) {
+      float last = -FLT_MAX;
+      for (int row = threadIdx.x; row < bp.tokens; row += kThreads) {
+        last = fmaxf(last, mask[row] * static_cast<float>(row + 1));
+      }
+#pragma unroll
+      for (int offset = 16; offset > 0; offset >>= 1) {
+        last = fmaxf(last, __shfl_xor_sync(0xffffffffu, last, offset));
+      }
+      if (threadIdx.x % 32 == 0) valid_scratch[threadIdx.x / 32] = last;
+      __syncthreads();
+      if (threadIdx.x == 0) {
+        for (int w = 1; w < kThreads / 32; ++w) {
+          last = fmaxf(last, valid_scratch[w]);
+        }
+        valid_out[0] = static_cast<int32_t>(last);
+      }
+    }
+  }
   const size_t keys = static_cast<size_t>(bp.key_heads) * bp.key_dim;
   const size_t values = static_cast<size_t>(bp.value_heads) * bp.value_dim;
   const int32_t channels = static_cast<int32_t>(2 * keys + values);
@@ -341,41 +364,23 @@ __global__ void __launch_bounds__(kThreads) FusedPrologueKernel(
   }
 }
 
-// Multi-row conv state update reading BF16 conv_proj (in-place safe; runs after
-// FusedPrologueKernel).
-template <int kKept>
-__global__ void __launch_bounds__(kConvStateThreads)
-    FusedConvStateKernel(const __nv_bfloat16* __restrict__ conv_proj,
-                         const float* conv_state,
-                         const int32_t* __restrict__ valid_len,
-                         LiteRtNvidiaFusedGatedDeltaBlockSplitParams p,
-                         int32_t channels, float* new_conv_state) {
-  const int32_t c = blockIdx.x * kConvStateThreads + threadIdx.x;
-  if (c >= channels) return;
-  const int32_t history = p.taps - 1;
-  int32_t valid = p.block.tokens;
-  if (valid_len != nullptr) {
-    valid = min(max(valid_len[0], 0), p.block.tokens);
-  }
-  float kept[kKept];
-  for (int32_t j = 0; j < history; ++j) {
-    kept[j] = FusedConvWindow(conv_proj, conv_state, p, channels, c, valid + j);
-  }
-  for (int32_t j = 0; j < history; ++j) {
-    new_conv_state[litert_nvidia_gated_delta_detail::ShortConvIndex(
-        p.channels_last, channels, history, c, j)] = kept[j];
-  }
-}
-
 // grid (tokens, value_heads): gated norm reading BF16 z from zba_proj and
-// writing BF16 out with round-to-nearest-even.
+// writing BF16 out with round-to-nearest-even. When kUpdateConvState
+// (tokens > 1), the token-0 CTAs also update new_conv_state in place (each
+// channel is read into registers before writing, stream-ordered after
+// FusedPrologueKernel finished reading the old conv_state).
+template <bool kUpdateConvState, int kKept>
 __global__ void __launch_bounds__(kThreads)
     FusedEpilogueKernel(const float* __restrict__ o,
-                        const __nv_bfloat16* __restrict__ zba_proj,
+                        const __nv_bfloat16* conv_proj,
+                        const __nv_bfloat16* zba_proj,
+                        const float* conv_state,
                         const float* __restrict__ norm_weight,
+                        const int32_t* __restrict__ valid_len,
                         const float* __restrict__ mask,
                         LiteRtNvidiaFusedGatedDeltaBlockSplitParams p,
-                        __nv_bfloat16* __restrict__ out) {
+                        __nv_bfloat16* __restrict__ out,
+                        float* new_conv_state) {
   __shared__ float scratch[kThreads / 32];
   const int t = blockIdx.x;
   const int head = blockIdx.y;
@@ -400,6 +405,30 @@ __global__ void __launch_bounds__(kThreads)
         ComputeGatedOutput(x[i], factor, norm_weight[i], __bfloat162float(z[i]),
                            bp.sigmoid_gate, kept);
     gated[i] = __float2bfloat16_rn(value);
+  }
+  if constexpr (kUpdateConvState) {
+    if (t == 0) {
+      const size_t keys = static_cast<size_t>(bp.key_heads) * bp.key_dim;
+      const int32_t channels = static_cast<int32_t>(2 * keys + values);
+      const int32_t history = p.taps - 1;
+      int32_t valid = bp.tokens;
+      if (valid_len != nullptr) {
+        valid = min(max(valid_len[0], 0), bp.tokens);
+      }
+      const int32_t total_threads = bp.value_heads * kThreads;
+      for (int32_t c = head * kThreads + static_cast<int32_t>(threadIdx.x);
+           c < channels; c += total_threads) {
+        float kept_hist[kKept];
+        for (int32_t j = 0; j < history; ++j) {
+          kept_hist[j] = FusedConvWindow(conv_proj, conv_state, p, channels, c,
+                                         valid + j);
+        }
+        for (int32_t j = 0; j < history; ++j) {
+          new_conv_state[litert_nvidia_gated_delta_detail::ShortConvIndex(
+              p.channels_last, channels, history, c, j)] = kept_hist[j];
+        }
+      }
+    }
   }
 }
 
@@ -525,41 +554,28 @@ extern "C" cudaError_t LiteRtNvidiaLaunchFusedGatedDeltaBlockSplit(
   float* o = reinterpret_cast<float*>(base + w.o);
   const auto* typed_conv_proj = static_cast<const __nv_bfloat16*>(conv_proj);
   const auto* typed_zba_proj = static_cast<const __nv_bfloat16*>(zba_proj);
-  const int32_t channels =
-      2 * bp.key_heads * bp.key_dim + bp.value_heads * bp.value_dim;
   const dim3 prologue_grid(bp.tokens, 2 * bp.key_heads + bp.value_heads);
   const int32_t* valid_out = nullptr;
   if (bp.tokens == 1) {
     if (p.taps <= 8) {
       FusedPrologueKernel<true, 8><<<prologue_grid, kThreads, 0, stream>>>(
           typed_conv_proj, typed_zba_proj, conv_state, conv_weight, a_log,
-          dt_bias, valid_len, mask, p, q, k, v, beta, g, new_conv_state);
+          dt_bias, valid_len, mask, p, q, k, v, beta, g, new_conv_state,
+          /*valid_out=*/nullptr);
     } else {
       FusedPrologueKernel<true, kMaxConvTaps>
           <<<prologue_grid, kThreads, 0, stream>>>(
               typed_conv_proj, typed_zba_proj, conv_state, conv_weight, a_log,
-              dt_bias, valid_len, mask, p, q, k, v, beta, g, new_conv_state);
+              dt_bias, valid_len, mask, p, q, k, v, beta, g, new_conv_state,
+              /*valid_out=*/nullptr);
     }
   } else {
+    int32_t* valid =
+        mask != nullptr ? reinterpret_cast<int32_t*>(base + w.valid) : nullptr;
     FusedPrologueKernel<false, 1><<<prologue_grid, kThreads, 0, stream>>>(
         typed_conv_proj, typed_zba_proj, conv_state, conv_weight, a_log,
-        dt_bias, valid_len, mask, p, q, k, v, beta, g, new_conv_state);
-    if (mask != nullptr) {
-      int32_t* valid = reinterpret_cast<int32_t*>(base + w.valid);
-      ValidLengthKernel<<<1, kValidThreads, 0, stream>>>(mask, bp.tokens,
-                                                         valid);
-      valid_out = valid;
-    }
-    const int blocks = (channels + kConvStateThreads - 1) / kConvStateThreads;
-    if (p.taps <= 8) {
-      FusedConvStateKernel<8><<<blocks, kConvStateThreads, 0, stream>>>(
-          typed_conv_proj, conv_state, valid_len, p, channels, new_conv_state);
-    } else {
-      FusedConvStateKernel<kMaxConvTaps>
-          <<<blocks, kConvStateThreads, 0, stream>>>(typed_conv_proj,
-                                                     conv_state, valid_len, p,
-                                                     channels, new_conv_state);
-    }
+        dt_bias, valid_len, mask, p, q, k, v, beta, g, new_conv_state, valid);
+    valid_out = valid;
   }
   cudaError_t status = cudaPeekAtLastError();
   if (status != cudaSuccess) return status;
@@ -568,9 +584,22 @@ extern "C" cudaError_t LiteRtNvidiaLaunchFusedGatedDeltaBlockSplit(
   status = LiteRtNvidiaLaunchGatedDeltaUpdate(&update, q, k, v, beta, g, state,
                                               valid_out, o, new_state, stream);
   if (status != cudaSuccess) return status;
-  FusedEpilogueKernel<<<dim3(bp.tokens, bp.value_heads), kThreads, 0, stream>>>(
-      o, typed_zba_proj, norm_weight, mask, p,
-      static_cast<__nv_bfloat16*>(out));
+  const dim3 epilogue_grid(bp.tokens, bp.value_heads);
+  if (bp.tokens == 1) {
+    FusedEpilogueKernel<false, 1><<<epilogue_grid, kThreads, 0, stream>>>(
+        o, typed_conv_proj, typed_zba_proj, conv_state, norm_weight, valid_len,
+        mask, p, static_cast<__nv_bfloat16*>(out), new_conv_state);
+  } else if (p.taps <= 8) {
+    FusedEpilogueKernel<true, 8><<<epilogue_grid, kThreads, 0, stream>>>(
+        o, typed_conv_proj, typed_zba_proj, conv_state, norm_weight, valid_len,
+        mask, p, static_cast<__nv_bfloat16*>(out), new_conv_state);
+  } else {
+    FusedEpilogueKernel<true, kMaxConvTaps>
+        <<<epilogue_grid, kThreads, 0, stream>>>(
+            o, typed_conv_proj, typed_zba_proj, conv_state, norm_weight,
+            valid_len, mask, p, static_cast<__nv_bfloat16*>(out),
+            new_conv_state);
+  }
   return cudaPeekAtLastError();
 }
 

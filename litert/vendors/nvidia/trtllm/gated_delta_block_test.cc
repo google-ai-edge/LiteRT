@@ -818,4 +818,232 @@ TEST(GatedDeltaBlockTest, ChunkedPrefillBlockShapesAndMasks) {
   RunBlock({48, 2, 4, 128, 128, kEps, kEps, 1}, holed, /*in_place=*/true);
 }
 
+// Exercises folded valid_len reduction in FusedPrologueKernel and folded
+// conv_state update in FusedEpilogueKernel across WY-eligible shapes
+// (tokens >= 16, key_dim = 128), in-place conv_state shifts (0 < valid_len <
+// taps - 1), multi-iteration channel loops (channels > value_heads * 128 and
+// non-multiple), trailing-zero masks, and all-zero masks.
+TEST(FusedGatedDeltaBlockTest, PrefillInPlaceConvStateAndMasksAtWyShapes) {
+  for (const int channels_last : {0, 1}) {
+    const auto sp = MakeSplitParams(
+        /*tokens=*/32, /*kh=*/2, /*vh=*/2, /*dk=*/128, /*dv=*/128, /*taps=*/10,
+        /*silu=*/1, channels_last, /*sigmoid_gate=*/0, /*conv_offset=*/16,
+        /*conv_tail=*/8, /*zba_offset=*/8, /*zba_tail=*/12);
+    const auto in = RandomNonProjInputs(sp, 901 + channels_last * 10);
+    const auto conv_proj =
+        RandomBf16(static_cast<size_t>(sp.block.tokens) * sp.conv_stride, 902);
+    const auto zba_proj =
+        RandomBf16(static_cast<size_t>(sp.block.tokens) * sp.zba_stride, 903);
+    // valid_len = 3 < taps - 1 = 9: in-place conv_state shifts history inside
+    // itself while channels (768) > value_heads * 128 (256).
+    ExpectSplitFusedMatchesChain(sp, in, conv_proj, zba_proj, 3,
+                                 RightPadded(32, 19), /*in_place=*/true);
+    ExpectSplitFusedMatchesChain(sp, in, conv_proj, zba_proj, 3,
+                                 RightPadded(32, 0), /*in_place=*/true);
+    ExpectSplitFusedMatchesChain(sp, in, conv_proj, zba_proj, 0,
+                                 RightPadded(32, 0), /*in_place=*/true);
+    ExpectSplitFusedMatchesChain(sp, in, conv_proj, zba_proj, 19,
+                                 RightPadded(32, 19), /*in_place=*/true);
+    ExpectSplitFusedMatchesChain(sp, in, conv_proj, zba_proj, std::nullopt,
+                                 std::nullopt, /*in_place=*/true);
+  }
+  // channels (736) not a multiple of value_heads * 128 (384).
+  {
+    const auto sp = MakeSplitParams(
+        /*tokens=*/32, /*kh=*/1, /*vh=*/3, /*dk=*/128, /*dv=*/160, /*taps=*/4,
+        /*silu=*/1, /*channels_last=*/1, /*sigmoid_gate=*/1,
+        /*conv_offset=*/0, /*conv_tail=*/0, /*zba_offset=*/0, /*zba_tail=*/0);
+    const auto in = RandomNonProjInputs(sp, 921);
+    const auto conv_proj =
+        RandomBf16(static_cast<size_t>(sp.block.tokens) * sp.conv_stride, 922);
+    const auto zba_proj =
+        RandomBf16(static_cast<size_t>(sp.block.tokens) * sp.zba_stride, 923);
+    ExpectSplitFusedMatchesChain(sp, in, conv_proj, zba_proj, 2,
+                                 RightPadded(32, 17), /*in_place=*/true);
+    ExpectSplitFusedMatchesChain(sp, in, conv_proj, zba_proj, 2,
+                                 RightPadded(32, 0), /*in_place=*/true);
+  }
+  // 1024-token prefill chunk with in-place conv_state, trailing-zero mask, and
+  // all-zero mask.
+  {
+    const auto sp = MakeSplitParams(
+        /*tokens=*/1024, /*kh=*/2, /*vh=*/4, /*dk=*/128, /*dv=*/128, /*taps=*/4,
+        /*silu=*/1, /*channels_last=*/1, /*sigmoid_gate=*/0,
+        /*conv_offset=*/0, /*conv_tail=*/0, /*zba_offset=*/0, /*zba_tail=*/0);
+    const auto in = RandomNonProjInputs(sp, 931);
+    const auto conv_proj =
+        RandomBf16(static_cast<size_t>(sp.block.tokens) * sp.conv_stride, 932);
+    const auto zba_proj =
+        RandomBf16(static_cast<size_t>(sp.block.tokens) * sp.zba_stride, 933);
+    ExpectSplitFusedMatchesChain(sp, in, conv_proj, zba_proj, 2,
+                                 RightPadded(1024, 600), /*in_place=*/true);
+    ExpectSplitFusedMatchesChain(sp, in, conv_proj, zba_proj, 0,
+                                 RightPadded(1024, 0), /*in_place=*/true);
+    ExpectSplitFusedMatchesChain(sp, in, conv_proj, zba_proj, std::nullopt,
+                                 std::nullopt, /*in_place=*/true);
+  }
+}
+
+// Capturing a masked multi-row fused launch produces exactly 3 kernel nodes
+// (prologue+valid, update, epilogue+conv_state) and replays bit-identically on
+// changed inputs, valid_len, and masks.
+TEST(FusedGatedDeltaBlockTest,
+     PrefillGraphCaptureLaunchesThreeKernelsAndReplays) {
+  const auto sp = MakeSplitParams(
+      /*tokens=*/32, /*kh=*/2, /*vh=*/4, /*dk=*/128, /*dv=*/128, /*taps=*/4,
+      /*silu=*/1, /*channels_last=*/1, /*sigmoid_gate=*/0,
+      /*conv_offset=*/16, /*conv_tail=*/8, /*zba_offset=*/8, /*zba_tail=*/12);
+  const auto& b = sp.block;
+  const size_t values = static_cast<size_t>(b.value_heads) * b.value_dim;
+  const size_t ws_bytes =
+      LiteRtNvidiaFusedGatedDeltaBlockSplitWorkspaceBytes(&sp);
+  ASSERT_GT(ws_bytes, 0u);
+  void* ws_raw = nullptr;
+  ASSERT_EQ(cudaMalloc(&ws_raw, ws_bytes), cudaSuccess);
+  const CudaAllocation d_ws(ws_raw);
+
+  const auto in0 = RandomNonProjInputs(sp, 951);
+  const auto conv_proj0 =
+      RandomBf16(static_cast<size_t>(b.tokens) * sp.conv_stride, 952);
+  const auto zba_proj0 =
+      RandomBf16(static_cast<size_t>(b.tokens) * sp.zba_stride, 953);
+  const auto mask0 = RightPadded(b.tokens, 19);
+
+  auto d_conv_proj = UploadRaw(conv_proj0);
+  auto d_zba_proj = UploadRaw(zba_proj0);
+  auto d_conv_state = Upload(in0.conv_state);
+  auto d_conv_weight = Upload(in0.conv_weight);
+  auto d_a_log = Upload(in0.a_log);
+  auto d_dt_bias = Upload(in0.dt_bias);
+  auto d_norm = Upload(in0.norm_weight);
+  auto d_state = Upload(in0.state);
+  auto d_valid = UploadRaw(std::vector<int32_t>{19});
+  auto d_mask = Upload(mask0);
+  auto d_out = UploadRaw(
+      std::vector<uint16_t>(static_cast<size_t>(b.tokens) * values, 0x3c00u));
+
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+            cudaSuccess);
+  ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+            cudaSuccess);
+  ASSERT_EQ(LiteRtNvidiaLaunchFusedGatedDeltaBlockSplit(
+                &sp, d_conv_proj.get(), d_zba_proj.get(),
+                static_cast<const float*>(d_conv_state.get()),
+                static_cast<const float*>(d_conv_weight.get()),
+                static_cast<const float*>(d_a_log.get()),
+                static_cast<const float*>(d_dt_bias.get()),
+                static_cast<const float*>(d_norm.get()),
+                static_cast<const float*>(d_state.get()),
+                static_cast<const int32_t*>(d_valid.get()),
+                static_cast<const float*>(d_mask.get()), d_out.get(),
+                static_cast<float*>(d_conv_state.get()),
+                static_cast<float*>(d_state.get()), ws_raw, stream),
+            cudaSuccess);
+  cudaGraph_t graph = nullptr;
+  ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+  size_t num_nodes = 0;
+  ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &num_nodes), cudaSuccess);
+  EXPECT_EQ(num_nodes, 3u);
+
+  cudaGraphExec_t exec = nullptr;
+  ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+
+  // Replay 1 (valid_len=19, trailing-zero mask) and Replay 2 (valid_len=2,
+  // all-zero mask) with new inputs, each compared bit-for-bit to eager launch.
+  struct ReplayCase {
+    uint32_t seed;
+    int32_t valid_len;
+    std::vector<float> mask;
+  };
+  const ReplayCase replays[] = {
+      {961, 19, RightPadded(b.tokens, 19)},
+      {971, 2, RightPadded(b.tokens, 0)},
+  };
+  for (const ReplayCase& r : replays) {
+    const auto in = RandomNonProjInputs(sp, r.seed);
+    const auto conv_proj =
+        RandomBf16(static_cast<size_t>(b.tokens) * sp.conv_stride, r.seed + 1);
+    const auto zba_proj =
+        RandomBf16(static_cast<size_t>(b.tokens) * sp.zba_stride, r.seed + 2);
+    ASSERT_EQ(
+        cudaMemcpy(d_conv_proj.get(), conv_proj.data(),
+                   conv_proj.size() * sizeof(uint16_t), cudaMemcpyHostToDevice),
+        cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(d_zba_proj.get(), zba_proj.data(),
+                   zba_proj.size() * sizeof(uint16_t), cudaMemcpyHostToDevice),
+        cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_conv_state.get(), in.conv_state.data(),
+                         in.conv_state.size() * sizeof(float),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_conv_weight.get(), in.conv_weight.data(),
+                         in.conv_weight.size() * sizeof(float),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(d_a_log.get(), in.a_log.data(),
+                   in.a_log.size() * sizeof(float), cudaMemcpyHostToDevice),
+        cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(d_dt_bias.get(), in.dt_bias.data(),
+                   in.dt_bias.size() * sizeof(float), cudaMemcpyHostToDevice),
+        cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_norm.get(), in.norm_weight.data(),
+                         in.norm_weight.size() * sizeof(float),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(d_state.get(), in.state.data(),
+                   in.state.size() * sizeof(float), cudaMemcpyHostToDevice),
+        cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_valid.get(), &r.valid_len, sizeof(int32_t),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_mask.get(), r.mask.data(),
+                         r.mask.size() * sizeof(float), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    const auto got_out = DownloadRaw<uint16_t>(
+        d_out.get(), static_cast<size_t>(b.tokens) * values);
+    const auto got_conv = Download(d_conv_state.get(), in.conv_state.size());
+    const auto got_state = Download(d_state.get(), in.state.size());
+
+    // Eager reference run on the same inputs.
+    auto e_conv_state = Upload(in.conv_state);
+    auto e_state = Upload(in.state);
+    auto e_out = UploadRaw(
+        std::vector<uint16_t>(static_cast<size_t>(b.tokens) * values, 0x3c00u));
+    ASSERT_EQ(LiteRtNvidiaLaunchFusedGatedDeltaBlockSplit(
+                  &sp, d_conv_proj.get(), d_zba_proj.get(),
+                  static_cast<const float*>(e_conv_state.get()),
+                  static_cast<const float*>(d_conv_weight.get()),
+                  static_cast<const float*>(d_a_log.get()),
+                  static_cast<const float*>(d_dt_bias.get()),
+                  static_cast<const float*>(d_norm.get()),
+                  static_cast<const float*>(e_state.get()),
+                  static_cast<const int32_t*>(d_valid.get()),
+                  static_cast<const float*>(d_mask.get()), e_out.get(),
+                  static_cast<float*>(e_conv_state.get()),
+                  static_cast<float*>(e_state.get()), ws_raw, nullptr),
+              cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    ExpectU16BitsEqual(got_out,
+                       DownloadRaw<uint16_t>(
+                           e_out.get(), static_cast<size_t>(b.tokens) * values),
+                       "graph_out_bf16");
+    ExpectFloatBitsEqual(got_conv,
+                         Download(e_conv_state.get(), in.conv_state.size()),
+                         "graph_conv_state");
+    ExpectFloatBitsEqual(got_state, Download(e_state.get(), in.state.size()),
+                         "graph_state");
+  }
+
+  EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+  EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
 }  // namespace

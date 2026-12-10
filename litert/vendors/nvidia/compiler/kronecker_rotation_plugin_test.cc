@@ -18,6 +18,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <random>
 #include <utility>
@@ -46,6 +48,14 @@ DeviceBytes ToDevice(const void* data, size_t bytes) {
     EXPECT_EQ(cudaMemcpy(p, data, bytes, cudaMemcpyHostToDevice), cudaSuccess);
   }
   return DeviceBytes(p);
+}
+
+// Whether LiteRtNvidiaLaunchMoeHiddenRotation runs two stages in one launch
+// (LITERT_NVIDIA_MOE_ROTATION_FUSED is not 0): which rounding the plugin's
+// output has (ref::RotateHiddenBf16AsLaunched).
+bool RotationFusedFromEnvironment() {
+  const char* value = std::getenv("LITERT_NVIDIA_MOE_ROTATION_FUSED");
+  return value == nullptr || std::strcmp(value, "0") != 0;
 }
 
 std::vector<float> MakeIdentity(int32_t n) {
@@ -114,11 +124,14 @@ void ExpectNonSymmetric(const std::vector<float>& mat, int32_t n) {
   EXPECT_GT(max_asym, 1e-2f);
 }
 
+// Runs the plugin on x_bf16 [rows, dim]; with `in_place` its output is its
+// input's buffer.
 std::vector<uint16_t> RunPlugin(nvinfer1::IPluginV3* plugin, int32_t rows,
                                 int32_t dim, int32_t d,
                                 const std::vector<uint16_t>& x_bf16,
                                 const std::vector<float>& q2,
-                                const std::vector<float>* q1 = nullptr) {
+                                const std::vector<float>* q1 = nullptr,
+                                bool in_place = false) {
   auto* build = static_cast<nvinfer1::IPluginV3OneBuild*>(
       plugin->getCapabilityInterface(nvinfer1::PluginCapabilityType::kBUILD));
   auto* rt = static_cast<nvinfer1::IPluginV3OneRuntime*>(
@@ -165,7 +178,7 @@ std::vector<uint16_t> RunPlugin(nvinfer1::IPluginV3* plugin, int32_t rows,
 
   std::vector<const void*> ptrs = {d_x.get(), d_q2.get()};
   if (q1 != nullptr) ptrs.push_back(d_q1.get());
-  void* outs[1] = {d_out.get()};
+  void* outs[1] = {in_place ? d_x.get() : d_out.get()};
 
   EXPECT_EQ(art->enqueue(descs.data(), &dyn_out.desc, ptrs.data(), outs,
                          nullptr, nullptr),
@@ -178,6 +191,7 @@ std::vector<uint16_t> RunPlugin(nvinfer1::IPluginV3* plugin, int32_t rows,
       cudaMemcpy(x_after.data(), d_x.get(), x_after.size() * sizeof(uint16_t),
                  cudaMemcpyDeviceToHost),
       cudaSuccess);
+  if (in_place) return x_after;
   EXPECT_EQ(x_after, x_bf16);
 
   std::vector<uint16_t> out(x_bf16.size());
@@ -195,7 +209,11 @@ TEST(KroneckerRotationPluginTest, BitExactAgainstReferenceOneAndTwoStage) {
     int32_t d;
     int32_t m;
   };
-  const std::vector<ShapeCase> shapes = {{32, 4}, {16, 8}, {64, 1}};
+  // The last two have a block size and a block count beyond what the kernel
+  // that rotates out of place in one launch takes: those rows are copied and
+  // rotated in place.
+  const std::vector<ShapeCase> shapes = {
+      {32, 4}, {16, 8}, {64, 1}, {320, 4}, {4, 320}};
   for (const ShapeCase& sc : shapes) {
     const int32_t dim = sc.d * sc.m;
     const std::vector<float> id_q2 = MakeIdentity(sc.d);
@@ -227,10 +245,18 @@ TEST(KroneckerRotationPluginTest, BitExactAgainstReferenceOneAndTwoStage) {
         const std::vector<uint16_t> got = RunPlugin(
             p.get(), rows, dim, sc.d, x_bf16, q2, two_stage ? &q1 : nullptr);
         std::vector<uint16_t> expected = x_bf16;
-        ref::RotateHiddenBf16(expected.data(), rows, dim, sc.d, q2.data(),
-                              two_stage ? q1.data() : nullptr);
+        ref::RotateHiddenBf16AsLaunched(
+            expected.data(), rows, dim, sc.d, q2.data(),
+            two_stage ? q1.data() : nullptr, RotationFusedFromEnvironment());
         EXPECT_EQ(got, expected) << "rows=" << rows << " d=" << sc.d
                                  << " m=" << sc.m << " two_stage=" << two_stage;
+
+        // Rotating a buffer in place gives the same bits.
+        EXPECT_EQ(RunPlugin(p.get(), rows, dim, sc.d, x_bf16, q2,
+                            two_stage ? &q1 : nullptr, /*in_place=*/true),
+                  got)
+            << "rows=" << rows << " d=" << sc.d << " m=" << sc.m
+            << " two_stage=" << two_stage;
 
         // Transpose controls.
         EXPECT_NE(got, RunPlugin(p.get(), rows, dim, sc.d, x_bf16, q2_t,
