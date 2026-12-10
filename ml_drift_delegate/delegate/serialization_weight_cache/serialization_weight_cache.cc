@@ -36,6 +36,7 @@ inline uint64_t Fingerprint64(const char* s, size_t len) {
 #include <unistd.h>
 #endif  // defined(_WIN32)
 
+#include <algorithm>
 #include <cerrno>  // IWYU pragma: keep
 #include <cstddef>
 #include <cstdint>
@@ -43,6 +44,7 @@ inline uint64_t Fingerprint64(const char* s, size_t len) {
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -63,7 +65,6 @@ inline uint64_t Fingerprint64(const char* s, size_t len) {
 #include "ml_drift_delegate/delegate/serialization_weight_cache/file_util.h"
 #include "ml_drift_delegate/delegate/serialization_weight_cache/mmap_handle.h"
 #include "ml_drift_delegate/delegate/serialization_weight_cache/serialization_schema_generated.h"
-#include "tflite/delegates/serialization.h"
 
 namespace ml_drift {
 
@@ -99,6 +100,93 @@ uint64_t CombineFingerprints(uint64_t l, uint64_t h) {
   b ^= (b >> 41);
   b *= kMul;
   return b;
+}
+
+bool IsConstantTensor(
+    size_t tensor_idx, const TfLiteTensor& tensor,
+    std::optional<absl::FunctionRef<bool(size_t)>> is_extra_constant_tensor) {
+  if (tensor.allocation_type == kTfLiteMmapRo ||
+      tensor.allocation_type == kTfLitePersistentRo) {
+    return true;
+  }
+  return is_extra_constant_tensor.has_value() &&
+         (*is_extra_constant_tensor)(tensor_idx);
+}
+
+uint64_t ComputeContextFingerprint(
+    const TfLiteContext& context,
+    std::optional<absl::FunctionRef<bool(size_t)>> is_extra_constant_tensor) {
+  // Cap the number of tensors hashed from the context table to match TFLite's
+  // default model-fingerprint heuristic while keeping hashing O(1).
+  constexpr size_t kMaxTensorsToConsider = 100;
+  const size_t num_tensors_to_consider =
+      context.tensors != nullptr
+          ? std::min<size_t>(context.tensors_size, kMaxTensorsToConsider)
+          : 0;
+  std::vector<uint64_t> context_data;
+  context_data.reserve(1 + 2 * num_tensors_to_consider);
+  context_data.push_back(static_cast<uint64_t>(context.tensors_size));
+  for (size_t i = 0; i < num_tensors_to_consider; ++i) {
+    const TfLiteTensor& tensor = context.tensors[i];
+    context_data.push_back(static_cast<uint64_t>(tensor.type));
+    context_data.push_back(IsConstantTensor(i, tensor, is_extra_constant_tensor)
+                               ? static_cast<uint64_t>(tensor.bytes)
+                               : 0);
+  }
+  return Fingerprint64(reinterpret_cast<const char*>(context_data.data()),
+                       context_data.size() * sizeof(uint64_t));
+}
+
+uint64_t ComputePartitionFingerprint(
+    const TfLiteContext* context, const TfLiteDelegateParams& delegate_params,
+    std::optional<absl::FunctionRef<bool(size_t)>> is_extra_constant_tensor) {
+  std::vector<uint64_t> partition_data;
+  const TfLiteIntArray* nodes = delegate_params.nodes_to_replace;
+  const TfLiteIntArray* input_tensors = delegate_params.input_tensors;
+  const TfLiteIntArray* output_tensors = delegate_params.output_tensors;
+  const size_t num_nodes = (nodes != nullptr && nodes->size > 0)
+                               ? static_cast<size_t>(nodes->size)
+                               : 0;
+  const size_t num_inputs =
+      (input_tensors != nullptr && input_tensors->size > 0)
+          ? static_cast<size_t>(input_tensors->size)
+          : 0;
+  const size_t num_outputs =
+      (output_tensors != nullptr && output_tensors->size > 0)
+          ? static_cast<size_t>(output_tensors->size)
+          : 0;
+  partition_data.reserve(num_nodes + 3 * num_inputs + 2 * num_outputs + 3);
+  partition_data.push_back(static_cast<uint64_t>(num_nodes));
+  for (size_t i = 0; i < num_nodes; ++i) {
+    partition_data.push_back(static_cast<uint64_t>(nodes->data[i]));
+  }
+  partition_data.push_back(static_cast<uint64_t>(num_inputs));
+  for (size_t i = 0; i < num_inputs; ++i) {
+    const int tensor_idx = input_tensors->data[i];
+    partition_data.push_back(static_cast<uint64_t>(tensor_idx));
+    if (context != nullptr && context->tensors != nullptr && tensor_idx >= 0 &&
+        static_cast<size_t>(tensor_idx) < context->tensors_size) {
+      const TfLiteTensor& tensor = context->tensors[tensor_idx];
+      partition_data.push_back(static_cast<uint64_t>(tensor.type));
+      partition_data.push_back(IsConstantTensor(static_cast<size_t>(tensor_idx),
+                                                tensor,
+                                                is_extra_constant_tensor)
+                                   ? static_cast<uint64_t>(tensor.bytes)
+                                   : 0);
+    }
+  }
+  partition_data.push_back(static_cast<uint64_t>(num_outputs));
+  for (size_t i = 0; i < num_outputs; ++i) {
+    const int tensor_idx = output_tensors->data[i];
+    partition_data.push_back(static_cast<uint64_t>(tensor_idx));
+    if (context != nullptr && context->tensors != nullptr && tensor_idx >= 0 &&
+        static_cast<size_t>(tensor_idx) < context->tensors_size) {
+      partition_data.push_back(
+          static_cast<uint64_t>(context->tensors[tensor_idx].type));
+    }
+  }
+  return Fingerprint64(reinterpret_cast<const char*>(partition_data.data()),
+                       partition_data.size() * sizeof(uint64_t));
 }
 
 }  // namespace
@@ -496,7 +584,8 @@ uint64_t SerializationWeightCache::GenerateUniqueModelIdentifier(
     absl::string_view model_token, TfLiteContext* context,
     const TfLiteDelegateParams* delegate_params,
     absl::string_view serialization_prefix,
-    const ModelIdentifierOptions& options) {
+    const ModelIdentifierOptions& options,
+    std::optional<absl::FunctionRef<bool(size_t)>> is_extra_constant_tensor) {
   // Generate fingerprints for the relevant delegate data options.
   uint64_t options_fingerprint = CombineFingerprints(
       Fingerprint64(reinterpret_cast<const char*>(&options), sizeof(options)),
@@ -507,9 +596,31 @@ uint64_t SerializationWeightCache::GenerateUniqueModelIdentifier(
   // tensors serialization.
   std::string custom_key = absl::StrCat(
       serialization_prefix, options_fingerprint, "_external_tensors");
-  // Generate a unique fingerprint for the model and runtime options.
-  return tflite::delegates::Serialization::GetFingerprint(
-      model_token.data(), custom_key, context, delegate_params);
+
+  // Compute a weight-cache fingerprint locally (rather than extending TFLite's
+  // `Serialization::GetFingerprint` across the separate `tensorflow` repo) so
+  // the key depends on model identity, delegate options, subgraph topology,
+  // tensor types, and 64-bit constant/external weight sizes while staying
+  // invariant to non-constant activation / KV-cache buffer sizes (e.g.
+  // `--max_num_tokens` resizing), allowing one packed weight cache across all
+  // context lengths.
+  uint64_t fingerprint =
+      CombineFingerprints(Fingerprint64(model_token.data(), model_token.size()),
+                          Fingerprint64(custom_key.data(), custom_key.size()));
+
+  if (context != nullptr) {
+    fingerprint = CombineFingerprints(
+        fingerprint,
+        ComputeContextFingerprint(*context, is_extra_constant_tensor));
+  }
+
+  if (delegate_params != nullptr) {
+    fingerprint = CombineFingerprints(
+        fingerprint, ComputePartitionFingerprint(context, *delegate_params,
+                                                 is_extra_constant_tensor));
+  }
+
+  return fingerprint;
 }
 
 }  // namespace ml_drift
