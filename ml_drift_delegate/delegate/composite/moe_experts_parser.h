@@ -66,6 +66,14 @@ struct MoeExpertsAttributes {
   std::optional<MoeScaleTensor> ff_gate_scale;
   std::optional<MoeScaleTensor> ff1_scale;
   std::optional<MoeScaleTensor> linear_scale;
+  // Optional Kronecker rotation factors applied to the intermediate hidden
+  // activation (`act(gate) * ff1`) before `linear_weight`: `q2` (`[d, 1, 1, d]`,
+  // storing `Q2^T`) and optional `q1` (`[m, 1, 1, m]`, storing `Q1`, where
+  // `m * d == hidden_dim`).
+  std::optional<MoeScaleTensor> hidden_rot_q2;
+  std::optional<MoeScaleTensor> hidden_rot_q1;
+  int hidden_rot_q2_input_index = -1;
+  int hidden_rot_q1_input_index = -1;
 };
 
 class MoeExpertsOperationParser : public TFLiteOperationParser {

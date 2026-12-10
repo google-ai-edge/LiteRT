@@ -85,7 +85,8 @@ void BuildAndVerifyMoeGpuModel(
     float gate_softcap = 0.0f, float up_softcap = 0.0f,
     ::ml_drift::TensorStorageType default_storage =
         ::ml_drift::TensorStorageType::kBuffer,
-    float weight_zero_point = 0.0f) {
+    float weight_zero_point = 0.0f, int hidden_rot_d = 0,
+    bool use_hidden_rot_q1 = false) {
   ::ml_drift::CreateGpuModelInfo create_info;
   create_info.precision = ::ml_drift::CalculationsPrecision::kF32;
   ::ml_drift::GpuModelBuilderOptions builder_options;
@@ -143,6 +144,19 @@ void BuildAndVerifyMoeGpuModel(
   attr.gate_softcap = gate_softcap;
   attr.up_softcap = up_softcap;
   attr.weight_zero_point = weight_zero_point;
+  if (hidden_rot_d > 0) {
+    MoeScaleTensor q2;
+    q2.shape = ::ml_drift::OHWI(hidden_rot_d, 1, 1, hidden_rot_d);
+    q2.data.assign(q2.shape.DimensionsProduct(), 0.25f);
+    attr.hidden_rot_q2 = std::move(q2);
+    if (use_hidden_rot_q1) {
+      const int m = hidden_dim / hidden_rot_d;
+      MoeScaleTensor q1;
+      q1.shape = ::ml_drift::OHWI(m, 1, 1, m);
+      q1.data.assign(q1.shape.DimensionsProduct(), 0.25f);
+      attr.hidden_rot_q1 = std::move(q1);
+    }
+  }
   if (weight_type != ir::MoeExpertsAttributes::WeightType::kFp32) {
     attr.ff_gate_scale = MakeMoeScale(hidden_dim, num_experts, num_blocks);
     attr.ff1_scale = MakeMoeScale(hidden_dim, num_experts, num_blocks);
@@ -738,6 +752,38 @@ TEST(MoeExpertsKernelTest,
                                        "moe_scale_with_batch_ids_from_packed"));
     }
     EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "transpose"));
+  }
+}
+
+TEST(MoeExpertsKernelTest, HiddenRotationQ2AndKroneckerAssembleDecodeAndPrefill) {
+  const ::ml_drift::GpuInfo gpu_info = MakeTestGpuInfo();
+  for (int seq_len : {1, 8}) {
+    for (bool use_q1 : {false, true}) {
+      ::ml_drift::GpuModel gpu_model;
+      BuildAndVerifyMoeGpuModel(
+          /*sequence_size=*/seq_len, /*num_experts=*/4,
+          /*num_active_experts=*/2, /*model_dim=*/16, /*hidden_dim=*/32,
+          ir::MoeExpertsAttributes::WeightType::kInt4, /*num_blocks=*/1,
+          &gpu_model, gpu_info, ir::MoeExpertsAttributes::Activation::kSilu,
+          /*gate_softcap=*/0.0f, /*up_softcap=*/0.0f,
+          ::ml_drift::TensorStorageType::kBuffer,
+          /*weight_zero_point=*/0.0f,
+          /*hidden_rot_d=*/use_q1 ? 8 : 16, /*use_hidden_rot_q1=*/use_q1);
+      EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "moe_scale_with_batch_ids"));
+      int rot_proj_nodes = 0;
+      int transpose_nodes = 0;
+      for (const auto& gpu_node : gpu_model.nodes) {
+        if (absl::StrContains(gpu_node.name, "fully_connected") ||
+            absl::StrContains(gpu_node.name, "convolution1x1")) {
+          ++rot_proj_nodes;
+        }
+        if (absl::StrContains(gpu_node.name, "transpose")) {
+          ++transpose_nodes;
+        }
+      }
+      EXPECT_EQ(rot_proj_nodes, use_q1 ? 2 : 1);
+      EXPECT_EQ(transpose_nodes, use_q1 ? 2 : 0);
+    }
   }
 }
 

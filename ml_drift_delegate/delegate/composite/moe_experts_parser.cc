@@ -29,8 +29,10 @@
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "flatbuffers/flexbuffers.h"  // from @flatbuffers
+#include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
+#include "ml_drift/common/tensor.h"  // from @ml_drift
 #include "ml_drift_delegate/tflite/model_builder_helper.h"
 #include "ml_drift_delegate/tflite/object_reader.h"
 #include "ml_drift_delegate/tflite/operation_parser.h"
@@ -388,6 +390,19 @@ absl::StatusOr<MoeExpertsAttributes> ReadAttributes(
   if (!IsMissing(map, "up_softcap")) {
     attr.up_softcap = map["up_softcap"].AsFloat();
   }
+  if (!IsMissing(map, "hidden_rot_q2_input_index")) {
+    attr.hidden_rot_q2_input_index =
+        map["hidden_rot_q2_input_index"].AsInt32();
+  }
+  if (!IsMissing(map, "hidden_rot_q1_input_index")) {
+    attr.hidden_rot_q1_input_index =
+        map["hidden_rot_q1_input_index"].AsInt32();
+  }
+  if (attr.hidden_rot_q1_input_index >= 0 &&
+      attr.hidden_rot_q2_input_index < 0) {
+    return absl::InvalidArgumentError(
+        "moe hidden_rot_q1_input_index requires hidden_rot_q2_input_index.");
+  }
   if (!std::isfinite(attr.gate_softcap) || attr.gate_softcap < 0.0f ||
       !std::isfinite(attr.up_softcap) || attr.up_softcap < 0.0f) {
     return absl::InvalidArgumentError(
@@ -599,13 +614,25 @@ absl::Status MoeExpertsOperationParser::IsSupported(
   ABSL_ASSIGN_OR_RETURN(
       const MoeExpertsAttributes attr,
       ReadAttributesOrInfer(context, tflite_node, registration));
-  const int expected_inputs =
+  const int base_inputs =
       attr.weight_type == MoeExpertsAttributes::WeightType::kFp32
           ? kFp32InputCount
           : kInt8InputCount;
+  const int q2_idx = attr.hidden_rot_q2_input_index;
+  const int q1_idx = attr.hidden_rot_q1_input_index;
+  const int expected_inputs =
+      base_inputs + (q2_idx >= 0 ? 1 : 0) + (q1_idx >= 0 ? 1 : 0);
   if (tflite_node->inputs->size != expected_inputs) {
     return absl::UnavailableError(
         absl::StrCat("moe expects ", expected_inputs, " inputs."));
+  }
+  if ((q2_idx >= 0 &&
+       (q2_idx < base_inputs || q2_idx >= tflite_node->inputs->size)) ||
+      (q1_idx >= 0 && (q1_idx < base_inputs ||
+                       q1_idx >= tflite_node->inputs->size ||
+                       q1_idx == q2_idx))) {
+    return absl::InvalidArgumentError(
+        "moe has out-of-range hidden_rot input indices.");
   }
   if (tflite_node->outputs->size != 1) {
     return absl::InvalidArgumentError("moe expects 1 output.");
@@ -775,6 +802,53 @@ absl::Status MoeExpertsOperationParser::IsSupported(
         ValidateScale(per_expert_scale, attr.num_experts, "per_expert_scale"));
   }
 
+  if (q2_idx >= 0) {
+    const TfLiteTensor* q2 = nullptr;
+    ABSL_RETURN_IF_ERROR(PreGetInputTensor(context, tflite_node, q2_idx, &q2));
+    if (!tflite::IsConstantTensor(q2) || q2->data.raw_const == nullptr ||
+        (q2->type != kTfLiteFloat32 && q2->type != kTfLiteFloat16) ||
+        q2->dims == nullptr || q2->dims->size != 2 ||
+        q2->dims->data[0] != q2->dims->data[1] || q2->dims->data[0] <= 0 ||
+        attr.hidden_dim % q2->dims->data[0] != 0) {
+      return absl::InvalidArgumentError(
+          "moe expects constant fp32/fp16 [d, d] hidden_rot_q2 dividing "
+          "hidden_dim.");
+    }
+    const int d = q2->dims->data[0];
+    const uint64_t q2_elem_size =
+        q2->type == kTfLiteFloat32 ? sizeof(float) : sizeof(uint16_t);
+    const uint64_t d_u64 = static_cast<uint64_t>(d);
+    if (d_u64 > std::numeric_limits<uint64_t>::max() / d_u64 ||
+        d_u64 * d_u64 > std::numeric_limits<uint64_t>::max() / q2_elem_size ||
+        static_cast<uint64_t>(q2->bytes) != d_u64 * d_u64 * q2_elem_size) {
+      return absl::InvalidArgumentError(
+          "moe hidden_rot_q2 byte size does not match [d, d] shape.");
+    }
+    if (q1_idx >= 0) {
+      const TfLiteTensor* q1 = nullptr;
+      ABSL_RETURN_IF_ERROR(
+          PreGetInputTensor(context, tflite_node, q1_idx, &q1));
+      const int expected_m = attr.hidden_dim / d;
+      if (!tflite::IsConstantTensor(q1) || q1->data.raw_const == nullptr ||
+          (q1->type != kTfLiteFloat32 && q1->type != kTfLiteFloat16) ||
+          q1->dims == nullptr || q1->dims->size != 2 ||
+          q1->dims->data[0] != expected_m || q1->dims->data[1] != expected_m) {
+        return absl::InvalidArgumentError(
+            "moe expects constant fp32/fp16 [m, m] hidden_rot_q1 with "
+            "m * d == hidden_dim.");
+      }
+      const uint64_t q1_elem_size =
+          q1->type == kTfLiteFloat32 ? sizeof(float) : sizeof(uint16_t);
+      const uint64_t m_u64 = static_cast<uint64_t>(expected_m);
+      if (m_u64 > std::numeric_limits<uint64_t>::max() / m_u64 ||
+          m_u64 * m_u64 > std::numeric_limits<uint64_t>::max() / q1_elem_size ||
+          static_cast<uint64_t>(q1->bytes) != m_u64 * m_u64 * q1_elem_size) {
+        return absl::InvalidArgumentError(
+            "moe hidden_rot_q1 byte size does not match [m, m] shape.");
+      }
+    }
+  }
+
   return absl::OkStatus();
 }
 
@@ -821,6 +895,22 @@ void MoeExpertsOperationParser::Parse(const TfLiteNode* tflite_node,
     AddBlockScaleConstInput(graph, reader, kInputInt8LinearScale, node,
                             &attr.linear_scale);
     AddConstInput(graph, reader, kInputInt8PerExpertScale, node);
+  }
+  auto read_rot_tensor = [&](int input_idx,
+                             std::optional<MoeScaleTensor>* dst) {
+    const TfLiteTensor* t = reader->GetInputTensor(input_idx);
+    const int d = t->dims->data[0];
+    ::ml_drift::Tensor<::ml_drift::HW, ::ml_drift::DataType::kFloat32> rot_2d;
+    reader->ReadTensor(input_idx, &rot_2d, ReadTensorFlags::kNoExtraBytes);
+    MoeScaleTensor& rot = dst->emplace();
+    rot.shape = ::ml_drift::OHWI(d, 1, 1, d);
+    rot.data = std::move(rot_2d.data);
+  };
+  if (attr.hidden_rot_q2_input_index >= 0) {
+    read_rot_tensor(attr.hidden_rot_q2_input_index, &attr.hidden_rot_q2);
+  }
+  if (attr.hidden_rot_q1_input_index >= 0) {
+    read_rot_tensor(attr.hidden_rot_q1_input_index, &attr.hidden_rot_q1);
   }
   reader->AddOutputs(node);
   node->operation.attributes = std::move(attr);

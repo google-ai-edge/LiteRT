@@ -50,6 +50,10 @@ struct MoeExpertsAttributes {
   std::optional<MoeScaleTensor> ff_gate_scale;
   std::optional<MoeScaleTensor> ff1_scale;
   std::optional<MoeScaleTensor> linear_scale;
+  std::optional<MoeScaleTensor> hidden_rot_q2;
+  std::optional<MoeScaleTensor> hidden_rot_q1;
+  int hidden_rot_q2_input_index = -1;
+  int hidden_rot_q1_input_index = -1;
 };
 
 CustomIrOpParser GetMoeExpertsParser();
