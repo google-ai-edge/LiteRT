@@ -22,6 +22,7 @@
 #include <vector>
 
 #include <gtest/gtest.h>  // NOLINT: Need when ANDROID_API_LEVEL >= 26
+#include "litert/c/internal/litert_custom_tensor_buffer_handlers_def.h"
 #include "litert/c/internal/litert_tensor_buffer_registry.h"  // NOLINT: Required for custom tensor buffer tests.
 #include "litert/c/litert_any.h"  // NOLINT
 #include "litert/c/litert_common.h"
@@ -45,6 +46,8 @@
 #endif  // LITERT_HAS_WEBGPU_SUPPORT
 
 #if LITERT_HAS_VULKAN_SUPPORT
+#include <memory>
+
 #include "ml_drift/syrtis/environment.h"  // from @ml_drift
 #include "ml_drift/syrtis/vulkan_wrapper.h"  // from @ml_drift
 #include "ml_drift_delegate/delegate/buffer_handler_vulkan.h"
@@ -71,8 +74,12 @@ constexpr const LiteRtRankedTensorType kTensorType = {
 // through `import_func` don't.
 struct FakeHostMemoryInfo : HwMemoryInfo {
   void* data;
+  size_t bytes;
   bool owns_data;
 };
+
+int g_fake_lock_count = 0;
+int g_fake_copy_count = 0;
 
 LiteRtStatus CreateFakeHostMemory(LiteRtGpuDeviceId device_id,
                                   LiteRtGpuQueueId queue_id,
@@ -82,6 +89,7 @@ LiteRtStatus CreateFakeHostMemory(LiteRtGpuDeviceId device_id,
                                   HwMemoryInfoPtr* hw_memory_info) {
   auto* info = new FakeHostMemoryInfo();
   info->data = std::calloc(bytes, 1);
+  info->bytes = bytes;
   info->owns_data = true;
   info->memory_handle = info->data;
   *hw_memory_info = info;
@@ -100,6 +108,7 @@ LiteRtStatus ImportFakeHostMemory(LiteRtGpuDeviceId device_id,
   }
   auto* info = new FakeHostMemoryInfo();
   info->data = hw_buffer_handle;
+  info->bytes = bytes;
   info->owns_data = false;
   info->memory_handle = hw_buffer_handle;
   *hw_memory_info = info;
@@ -118,6 +127,7 @@ LiteRtStatus DestroyFakeHostMemory(HwMemoryInfoPtr hw_memory_info) {
 LiteRtStatus LockFakeHostMemory(HwMemoryInfoPtr hw_memory_info,
                                 LiteRtTensorBufferLockMode mode,
                                 void** host_memory_ptr) {
+  ++g_fake_lock_count;
   *host_memory_ptr = static_cast<FakeHostMemoryInfo*>(hw_memory_info)->data;
   return kLiteRtStatusOk;
 }
@@ -126,14 +136,43 @@ LiteRtStatus UnlockFakeHostMemory(HwMemoryInfoPtr hw_memory_info) {
   return kLiteRtStatusOk;
 }
 
+LiteRtStatus CopyFakeHostMemory(HwMemoryInfoPtr dst_memory_info,
+                                HwMemoryInfoPtr src_memory_info) {
+  if (dst_memory_info == nullptr || src_memory_info == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  auto* dst = static_cast<FakeHostMemoryInfo*>(dst_memory_info);
+  auto* src = static_cast<FakeHostMemoryInfo*>(src_memory_info);
+  if (dst->bytes < src->bytes) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  ++g_fake_copy_count;
+  std::memcpy(dst->data, src->data, src->bytes);
+  return kLiteRtStatusOk;
+}
+
 constexpr auto kFakeBufferType = kLiteRtTensorBufferTypeUserCustomBuffer;
 
-LiteRtStatus RegisterFakeHostMemory(LiteRtEnvironment env,
-                                    ImportCustomTensorBuffer import_func) {
-  return LiteRtRegisterTensorBufferHandlers(
-      env, kFakeBufferType, CreateFakeHostMemory, DestroyFakeHostMemory,
-      LockFakeHostMemory, UnlockFakeHostMemory, /*clear_func=*/nullptr,
-      import_func, kLiteRtEnvOptionTagNull, kLiteRtEnvOptionTagNull);
+LiteRtStatus RegisterFakeHostMemory(
+    LiteRtEnvironment env, ImportCustomTensorBuffer import_func,
+    CopyCustomTensorBuffer copy_func = nullptr) {
+  LiteRtCustomTensorBufferHandlersDef def = {};
+  def.abi_header = {
+      .struct_size = sizeof(LiteRtCustomTensorBufferHandlersDef),
+      .major_version = 1,
+      .minor_version = 1,
+      .reserved = 0,
+  };
+  def.create_func = CreateFakeHostMemory;
+  def.destroy_func = DestroyFakeHostMemory;
+  def.lock_func = LockFakeHostMemory;
+  def.unlock_func = UnlockFakeHostMemory;
+  def.clear_func = nullptr;
+  def.import_func = import_func;
+  def.copy_func = copy_func;
+  return LiteRtRegisterTensorBufferHandlersFromDef(
+      env, kFakeBufferType, kLiteRtEnvOptionTagNull, kLiteRtEnvOptionTagNull,
+      &def);
 }
 
 }  // namespace
@@ -349,6 +388,123 @@ TEST(TensorBuffer, EmptyScalarBuffer) {
 }
 
 TEST(TensorBuffer, DestroyNullIsNoOp) { LiteRtDestroyTensorBuffer(nullptr); }
+
+TEST(TensorBuffer, CopyHostMemoryAndCustomBuffer) {
+  LiteRtEnvironment env;
+  LITERT_ASSERT_OK(
+      LiteRtCreateEnvironment(/*num_options=*/0, /*options=*/nullptr, &env));
+  LITERT_ASSERT_OK(
+      RegisterFakeHostMemory(env, ImportFakeHostMemory, CopyFakeHostMemory));
+
+  // 1. Host-to-host copy.
+  LiteRtTensorBuffer host_src = nullptr;
+  LiteRtTensorBuffer host_dst = nullptr;
+  LITERT_ASSERT_OK(LiteRtCreateManagedTensorBuffer(
+      env, kLiteRtTensorBufferTypeHostMemory, &kTensorType, sizeof(kTensorData),
+      &host_src));
+  LITERT_ASSERT_OK(LiteRtCreateManagedTensorBuffer(
+      env, kLiteRtTensorBufferTypeHostMemory, &kTensorType, sizeof(kTensorData),
+      &host_dst));
+
+  void* addr = nullptr;
+  LITERT_ASSERT_OK(LiteRtLockTensorBuffer(host_src, &addr,
+                                          kLiteRtTensorBufferLockModeWrite));
+  std::memcpy(addr, kTensorData, sizeof(kTensorData));
+  LITERT_ASSERT_OK(LiteRtUnlockTensorBuffer(host_src));
+
+  LITERT_ASSERT_OK(LiteRtCopyTensorBuffer(host_dst, host_src));
+
+  LITERT_ASSERT_OK(
+      LiteRtLockTensorBuffer(host_dst, &addr, kLiteRtTensorBufferLockModeRead));
+  EXPECT_EQ(std::memcmp(addr, kTensorData, sizeof(kTensorData)), 0);
+  LITERT_ASSERT_OK(LiteRtUnlockTensorBuffer(host_dst));
+
+  // 2. Custom device-to-device copy invokes copy_func with 0 host locks.
+  LiteRtTensorBuffer dev_src = nullptr;
+  LiteRtTensorBuffer dev_dst = nullptr;
+  LITERT_ASSERT_OK(LiteRtCreateManagedTensorBuffer(
+      env, kFakeBufferType, &kTensorType, sizeof(kTensorData), &dev_src));
+  LITERT_ASSERT_OK(LiteRtCreateManagedTensorBuffer(
+      env, kFakeBufferType, &kTensorType, sizeof(kTensorData), &dev_dst));
+
+  LITERT_ASSERT_OK(
+      LiteRtLockTensorBuffer(dev_src, &addr, kLiteRtTensorBufferLockModeWrite));
+  std::memcpy(addr, kTensorData, sizeof(kTensorData));
+  LITERT_ASSERT_OK(LiteRtUnlockTensorBuffer(dev_src));
+
+  g_fake_lock_count = 0;
+  g_fake_copy_count = 0;
+  LITERT_ASSERT_OK(LiteRtCopyTensorBuffer(dev_dst, dev_src));
+  EXPECT_EQ(g_fake_copy_count, 1);
+  EXPECT_EQ(g_fake_lock_count, 0);
+
+  LITERT_ASSERT_OK(
+      LiteRtLockTensorBuffer(dev_dst, &addr, kLiteRtTensorBufferLockModeRead));
+  EXPECT_EQ(std::memcmp(addr, kTensorData, sizeof(kTensorData)), 0);
+  LITERT_ASSERT_OK(LiteRtUnlockTensorBuffer(dev_dst));
+
+  // 3. Cross-device copy returns kLiteRtStatusErrorUnsupported at C API level.
+  EXPECT_EQ(LiteRtCopyTensorBuffer(dev_dst, host_src),
+            kLiteRtStatusErrorUnsupported);
+  EXPECT_EQ(LiteRtCopyTensorBuffer(host_dst, dev_src),
+            kLiteRtStatusErrorUnsupported);
+
+  // 4. Null handles return kLiteRtStatusErrorInvalidArgument.
+  EXPECT_EQ(LiteRtCopyTensorBuffer(nullptr, host_src),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(LiteRtCopyTensorBuffer(host_dst, nullptr),
+            kLiteRtStatusErrorInvalidArgument);
+
+  // 5. Self-copy succeeds as a no-op when unlocked, and locked buffers fail.
+  EXPECT_EQ(LiteRtCopyTensorBuffer(host_dst, host_dst), kLiteRtStatusOk);
+  LITERT_ASSERT_OK(
+      LiteRtLockTensorBuffer(host_dst, &addr, kLiteRtTensorBufferLockModeRead));
+  EXPECT_EQ(std::memcmp(addr, kTensorData, sizeof(kTensorData)), 0);
+  EXPECT_EQ(LiteRtCopyTensorBuffer(host_dst, host_src),
+            kLiteRtStatusErrorRuntimeFailure);
+  EXPECT_EQ(LiteRtCopyTensorBuffer(host_dst, host_dst),
+            kLiteRtStatusErrorRuntimeFailure);
+  LITERT_ASSERT_OK(LiteRtUnlockTensorBuffer(host_dst));
+
+  // 6. Incompatible tensor types return kLiteRtStatusErrorInvalidArgument.
+  LiteRtRankedTensorType int32_type = kTensorType;
+  int32_type.element_type = kLiteRtElementTypeInt32;
+  LiteRtTensorBuffer host_int32 = nullptr;
+  LITERT_ASSERT_OK(LiteRtCreateManagedTensorBuffer(
+      env, kLiteRtTensorBufferTypeHostMemory, &int32_type, sizeof(kTensorData),
+      &host_int32));
+  EXPECT_EQ(LiteRtCopyTensorBuffer(host_int32, host_src),
+            kLiteRtStatusErrorInvalidArgument);
+
+  LiteRtDestroyTensorBuffer(host_int32);
+  LiteRtDestroyTensorBuffer(dev_dst);
+  LiteRtDestroyTensorBuffer(dev_src);
+  LiteRtDestroyTensorBuffer(host_dst);
+  LiteRtDestroyTensorBuffer(host_src);
+  LiteRtDestroyEnvironment(env);
+}
+
+TEST(TensorBuffer, CopyCustomBufferWithoutCopyHandlerReturnsUnsupported) {
+  LiteRtEnvironment env;
+  LITERT_ASSERT_OK(
+      LiteRtCreateEnvironment(/*num_options=*/0, /*options=*/nullptr, &env));
+  LITERT_ASSERT_OK(RegisterFakeHostMemory(env, ImportFakeHostMemory,
+                                          /*copy_func=*/nullptr));
+
+  LiteRtTensorBuffer dev_src = nullptr;
+  LiteRtTensorBuffer dev_dst = nullptr;
+  LITERT_ASSERT_OK(LiteRtCreateManagedTensorBuffer(
+      env, kFakeBufferType, &kTensorType, sizeof(kTensorData), &dev_src));
+  LITERT_ASSERT_OK(LiteRtCreateManagedTensorBuffer(
+      env, kFakeBufferType, &kTensorType, sizeof(kTensorData), &dev_dst));
+
+  EXPECT_EQ(LiteRtCopyTensorBuffer(dev_dst, dev_src),
+            kLiteRtStatusErrorUnsupported);
+
+  LiteRtDestroyTensorBuffer(dev_dst);
+  LiteRtDestroyTensorBuffer(dev_src);
+  LiteRtDestroyEnvironment(env);
+}
 
 TEST(TensorBuffer, Ahwb) {
   if (!LiteRtHasAhwbSupport()) {
@@ -1004,6 +1160,148 @@ TEST(TensorBuffer, Vulkan) {
 
   LiteRtDestroyTensorBuffer(tensor_buffer);
   LiteRtDestroyEnvironment(env);
+}
+
+TEST(TensorBuffer, VulkanCopyMemory) {
+#if defined(MEMORY_SANITIZER) || defined(THREAD_SANITIZER)
+  GTEST_SKIP() << "GPU tests are not supported In msan or tsan";
+#endif
+
+  std::unique_ptr<litert::ml_drift::SharedVulkanEnv> vk_env =
+      litert::ml_drift::SharedVulkanEnv::Create();
+  ASSERT_NE(vk_env, nullptr);
+
+  struct ScopedVulkanMem {
+    HwMemoryInfoPtr ptr = nullptr;
+    ~ScopedVulkanMem() {
+      if (ptr != nullptr) {
+        EXPECT_EQ(LiteRtDestroyVulkanMemory(ptr), kLiteRtStatusOk);
+      }
+    }
+  };
+
+  auto verify_copy = [&](LiteRtTensorBufferType buf_type,
+                         const LiteRtRankedTensorType& type,
+                         const std::vector<float>& values,
+                         bool submit_upload_before_copy) {
+    const size_t bytes = values.size() * sizeof(float);
+    ScopedVulkanMem src;
+    ScopedVulkanMem dst;
+    ASSERT_EQ(LiteRtCreateVulkanMemory(vk_env.get(), /*queue_id=*/nullptr,
+                                       &type, buf_type, bytes, bytes, &src.ptr),
+              kLiteRtStatusOk);
+    ASSERT_EQ(LiteRtCreateVulkanMemory(vk_env.get(), /*queue_id=*/nullptr,
+                                       &type, buf_type, bytes, bytes, &dst.ptr),
+              kLiteRtStatusOk);
+
+    void* mapped = nullptr;
+    ASSERT_EQ(LiteRtLockVulkanMemory(src.ptr, kLiteRtTensorBufferLockModeWrite,
+                                     &mapped),
+              kLiteRtStatusOk);
+    std::memcpy(mapped, values.data(), bytes);
+    ASSERT_EQ(LiteRtUnlockVulkanMemory(src.ptr), kLiteRtStatusOk);
+    if (submit_upload_before_copy) {
+      LITERT_ASSERT_OK(
+          vk_env->SubmitCommandBuffer(/*wait_for_completion=*/true));
+    }
+
+    ASSERT_EQ(LiteRtCopyVulkanMemory(dst.ptr, src.ptr), kLiteRtStatusOk);
+
+    mapped = nullptr;
+    ASSERT_EQ(LiteRtLockVulkanMemory(dst.ptr, kLiteRtTensorBufferLockModeRead,
+                                     &mapped),
+              kLiteRtStatusOk);
+    EXPECT_EQ(std::memcmp(mapped, values.data(), bytes), 0);
+    ASSERT_EQ(LiteRtUnlockVulkanMemory(dst.ptr), kLiteRtStatusOk);
+  };
+
+  const std::vector<float> vals4 = {10.0f, 20.0f, 30.0f, 40.0f};
+  verify_copy(kLiteRtTensorBufferTypeVulkanBuffer, kTensorType, vals4,
+              /*submit_upload_before_copy=*/true);
+  verify_copy(kLiteRtTensorBufferTypeVulkanBufferFp16, kTensorType, vals4,
+              /*submit_upload_before_copy=*/true);
+  verify_copy(kLiteRtTensorBufferTypeVulkanBufferPacked, kTensorType, vals4,
+              /*submit_upload_before_copy=*/false);
+
+  constexpr int32_t kTexDims[] = {1, 2, 2, 4};
+  const LiteRtRankedTensorType tex_type = {kLiteRtElementTypeFloat32,
+                                           litert::BuildLayout(kTexDims)};
+  std::vector<float> vals16(16);
+  for (int i = 0; i < 16; ++i) {
+    vals16[i] = static_cast<float>(i + 1) * 0.5f;
+  }
+  // Copy texture immediately after an unsubmitted LiteRtUnlockVulkanMemory
+  // upload on src.
+  verify_copy(kLiteRtTensorBufferTypeVulkanTexture, tex_type, vals16,
+              /*submit_upload_before_copy=*/false);
+  verify_copy(kLiteRtTensorBufferTypeVulkanTextureFp16, tex_type, vals16,
+              /*submit_upload_before_copy=*/false);
+  verify_copy(kLiteRtTensorBufferTypeVulkanImageBuffer, tex_type, vals16,
+              /*submit_upload_before_copy=*/false);
+  verify_copy(kLiteRtTensorBufferTypeVulkanImageBufferFp16, tex_type, vals16,
+              /*submit_upload_before_copy=*/false);
+
+  // Strided tensors must be rejected as Unsupported.
+  LiteRtRankedTensorType strided_type = kTensorType;
+  strided_type.layout.has_strides = true;
+  strided_type.layout.strides[0] = 1;
+  ScopedVulkanMem strided_src;
+  ScopedVulkanMem strided_dst;
+  ASSERT_EQ(LiteRtCreateVulkanMemory(
+                vk_env.get(), /*queue_id=*/nullptr, &strided_type,
+                kLiteRtTensorBufferTypeVulkanBuffer, sizeof(kTensorData),
+                sizeof(kTensorData), &strided_src.ptr),
+            kLiteRtStatusOk);
+  ASSERT_EQ(LiteRtCreateVulkanMemory(
+                vk_env.get(), /*queue_id=*/nullptr, &strided_type,
+                kLiteRtTensorBufferTypeVulkanBuffer, sizeof(kTensorData),
+                sizeof(kTensorData), &strided_dst.ptr),
+            kLiteRtStatusOk);
+  EXPECT_EQ(LiteRtCopyVulkanMemory(strided_dst.ptr, strided_src.ptr),
+            kLiteRtStatusErrorUnsupported);
+
+  // Buffer-type mismatch returns Unsupported.
+  ScopedVulkanMem buf_mem;
+  ScopedVulkanMem packed_mem;
+  ASSERT_EQ(LiteRtCreateVulkanMemory(
+                vk_env.get(), /*queue_id=*/nullptr, &kTensorType,
+                kLiteRtTensorBufferTypeVulkanBuffer, sizeof(kTensorData),
+                sizeof(kTensorData), &buf_mem.ptr),
+            kLiteRtStatusOk);
+  ASSERT_EQ(LiteRtCreateVulkanMemory(
+                vk_env.get(), /*queue_id=*/nullptr, &kTensorType,
+                kLiteRtTensorBufferTypeVulkanBufferPacked, sizeof(kTensorData),
+                sizeof(kTensorData), &packed_mem.ptr),
+            kLiteRtStatusOk);
+  EXPECT_EQ(LiteRtCopyVulkanMemory(packed_mem.ptr, buf_mem.ptr),
+            kLiteRtStatusErrorUnsupported);
+
+  // Element-type mismatch on equal-byte packed buffers returns InvalidArgument.
+  LiteRtRankedTensorType int32_type = kTensorType;
+  int32_type.element_type = kLiteRtElementTypeInt32;
+  ScopedVulkanMem i32_packed;
+  ASSERT_EQ(LiteRtCreateVulkanMemory(
+                vk_env.get(), /*queue_id=*/nullptr, &int32_type,
+                kLiteRtTensorBufferTypeVulkanBufferPacked, sizeof(kTensorData),
+                sizeof(kTensorData), &i32_packed.ptr),
+            kLiteRtStatusOk);
+  EXPECT_EQ(LiteRtCopyVulkanMemory(i32_packed.ptr, packed_mem.ptr),
+            kLiteRtStatusErrorInvalidArgument);
+
+  // Cross-SharedVulkanEnv copy returns Unsupported.
+  std::unique_ptr<litert::ml_drift::SharedVulkanEnv> other_vk_env =
+      litert::ml_drift::SharedVulkanEnv::Create();
+  ASSERT_NE(other_vk_env, nullptr);
+  {
+    ScopedVulkanMem other_buf;
+    ASSERT_EQ(LiteRtCreateVulkanMemory(
+                  other_vk_env.get(), /*queue_id=*/nullptr, &kTensorType,
+                  kLiteRtTensorBufferTypeVulkanBuffer, sizeof(kTensorData),
+                  sizeof(kTensorData), &other_buf.ptr),
+              kLiteRtStatusOk);
+    EXPECT_EQ(LiteRtCopyVulkanMemory(other_buf.ptr, buf_mem.ptr),
+              kLiteRtStatusErrorUnsupported);
+  }
 }
 #endif  // LITERT_HAS_VULKAN_SUPPORT
 #endif  // LITERT_CUSTOM_TENSOR_BUFFER_TEST

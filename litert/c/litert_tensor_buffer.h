@@ -390,6 +390,28 @@ LiteRtStatus LiteRtUnlockTensorBuffer(LiteRtTensorBuffer buffer);
 // synchronously.
 LiteRtStatus LiteRtClearTensorBuffer(LiteRtTensorBuffer buffer);
 
+// Copy data from `src` into `dst` directly (e.g. host-to-host or
+// device-to-device on GPU) when `dst` and `src` have the same buffer type and
+// the backend supports direct copying.
+//
+// Performs a blocking wait on any attached events on `src` and `dst` before
+// copying. When this returns `kLiteRtStatusOk`, either the copy has completed
+// or (for backends with a single strictly in-order device queue, such as
+// WebGPU) the copy is ordered before any subsequent LiteRT operation on that
+// device. Passing `dst == src` is a no-op returning `kLiteRtStatusOk` when the
+// buffer is unlocked.
+//
+// Returns `kLiteRtStatusErrorRuntimeFailure` if `dst` or `src` is locked.
+// Returns `kLiteRtStatusErrorInvalidArgument` if `dst` or `src` is null or has
+// incompatible tensor types, mismatched strides, or mismatched packed byte
+// sizes. Returns `kLiteRtStatusErrorUnsupported` if `dst` and `src` have
+// different buffer types, belong to different environments/devices, use
+// unsupported strided layouts (e.g., strided host or GL buffers), or the
+// underlying buffer type does not support direct copy, in which case callers
+// may fall back to `LiteRtLockTensorBuffer` / `LiteRtUnlockTensorBuffer`.
+LiteRtStatus LiteRtCopyTensorBuffer(LiteRtTensorBuffer dst,
+                                    LiteRtTensorBuffer src);
+
 // Destroy an owned tensor buffer. If the tensor buffer is managed, the number
 // of references to it is decreased and released the underlying TensorBufferT
 // when the last reference is removed.

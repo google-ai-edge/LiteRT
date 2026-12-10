@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #import <Metal/Metal.h>
+#include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "ml_drift/metal/buffer.h"  // from @ml_drift
 #include "ml_drift/metal/common.h"  // from @ml_drift
 #include "ml_drift/metal/metal_device.h"  // from @ml_drift
@@ -36,6 +37,7 @@
 #include "litert/c/litert_custom_tensor_buffer.h"
 #include "litert/c/litert_environment.h"
 #include "litert/c/litert_environment_options.h"
+#include "litert/c/litert_layout.h"
 #include "litert/c/litert_model_types.h"
 #include "litert/c/litert_tensor_buffer.h"
 #include "litert/c/litert_tensor_buffer_types.h"
@@ -90,7 +92,176 @@ absl::Status WaitForPendingClear(MetalMemoryInfo& memory_info) {
   return absl::OkStatus();
 }
 
+bool HasSameRankedTensorType(const LiteRtRankedTensorType& a, const LiteRtRankedTensorType& b) {
+  if (a.element_type != b.element_type || a.layout.rank != b.layout.rank ||
+      a.layout.rank > LITERT_TENSOR_MAX_RANK) {
+    return false;
+  }
+  for (uint32_t i = 0; i < a.layout.rank; ++i) {
+    if (a.layout.dimensions[i] != b.layout.dimensions[i]) {
+      return false;
+    }
+  }
+  return true;
+}
 
+LiteRtStatus SyncMetalSourceQueue(const MetalMemoryInfo& src_info,
+                                  id<MTLCommandQueue> target_queue) {
+  if (src_info.command_queue != nil && src_info.command_queue != target_queue) {
+    id<MTLCommandBuffer> src_barrier = [src_info.command_queue commandBuffer];
+    if (src_barrier == nil) {
+      ABSL_LOG(ERROR) << "Failed to create Metal command buffer to sync source queue.";
+      return kLiteRtStatusErrorRuntimeFailure;
+    }
+    [src_barrier commit];
+    [src_barrier waitUntilCompleted];
+    if (src_barrier.status == MTLCommandBufferStatusError) {
+      const char* err_msg = src_barrier.error && src_barrier.error.localizedDescription.UTF8String
+                                ? src_barrier.error.localizedDescription.UTF8String
+                                : "unknown error";
+      ABSL_LOG(ERROR) << "Failed waiting for Metal source command queue: " << err_msg;
+      return kLiteRtStatusErrorRuntimeFailure;
+    }
+  }
+  return kLiteRtStatusOk;
+}
+
+template <typename EncodeFn>
+LiteRtStatus RunMetalBlit(id<MTLCommandQueue> command_queue, id<MTLResource> dst_resource,
+                          const char* op_name, EncodeFn&& encode_copy) {
+  (void)dst_resource;
+  id<MTLCommandBuffer> command_buffer = [command_queue commandBuffer];
+  id<MTLBlitCommandEncoder> blit_encoder = [command_buffer blitCommandEncoder];
+  if (command_buffer == nil || blit_encoder == nil) {
+    ABSL_LOG(ERROR) << "Failed to create Metal command buffer or blit encoder.";
+    return kLiteRtStatusErrorRuntimeFailure;
+  }
+  encode_copy(blit_encoder);
+#if TARGET_OS_OSX
+  if (dst_resource.storageMode == MTLStorageModeManaged) {
+    [blit_encoder synchronizeResource:dst_resource];
+  }
+#endif
+  [blit_encoder endEncoding];
+  [command_buffer commit];
+  [command_buffer waitUntilCompleted];
+  if (command_buffer.status == MTLCommandBufferStatusError) {
+    const char* err_msg =
+        command_buffer.error && command_buffer.error.localizedDescription.UTF8String
+            ? command_buffer.error.localizedDescription.UTF8String
+            : "unknown error";
+    ABSL_LOG(ERROR) << "Metal blit " << op_name << " command buffer failed: " << err_msg;
+    return kLiteRtStatusErrorRuntimeFailure;
+  }
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus CopyMetalBuffer(const MetalMemoryInfo& dst_info, const MetalMemoryInfo& src_info,
+                             id<MTLCommandQueue> command_queue, id<MTLBuffer> dst_buffer) {
+  id<MTLBuffer> src_buffer = src_info.metal_tensor.GetBufferHandle();
+  if (src_buffer == nil) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (dst_buffer.device != command_queue.device || src_buffer.device != command_queue.device) {
+    return kLiteRtStatusErrorUnsupported;
+  }
+
+  size_t copy_bytes = 0;
+  if (dst_info.buffer_type == kLiteRtTensorBufferTypeMetalBufferPacked) {
+    if (dst_info.packed_bytes != src_info.packed_bytes) {
+      return kLiteRtStatusErrorInvalidArgument;
+    }
+    copy_bytes = dst_info.packed_bytes;
+  } else {
+    if (dst_info.metal_tensor.GetMemorySizeInBytes() !=
+        src_info.metal_tensor.GetMemorySizeInBytes()) {
+      return kLiteRtStatusErrorInvalidArgument;
+    }
+    copy_bytes = dst_info.metal_tensor.GetMemorySizeInBytes();
+  }
+
+  if (src_buffer.length < copy_bytes || dst_buffer.length < copy_bytes) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+
+  if (copy_bytes == 0) {
+    return kLiteRtStatusOk;
+  }
+  if (LiteRtStatus sync_status = SyncMetalSourceQueue(src_info, command_queue);
+      sync_status != kLiteRtStatusOk) {
+    return sync_status;
+  }
+  if (src_buffer == dst_buffer) {
+    return kLiteRtStatusOk;
+  }
+
+  return RunMetalBlit(command_queue, dst_buffer, "copy",
+                      [&](id<MTLBlitCommandEncoder> blit_encoder) {
+                        [blit_encoder copyFromBuffer:src_buffer
+                                        sourceOffset:0
+                                            toBuffer:dst_buffer
+                                   destinationOffset:0
+                                                size:copy_bytes];
+                      });
+}
+
+LiteRtStatus CopyMetalTexture(const MetalMemoryInfo& src_info, id<MTLCommandQueue> command_queue,
+                              id<MTLTexture> dst_texture) {
+  id<MTLTexture> src_texture = src_info.metal_tensor.GetTextureHandle();
+  if (src_texture == nil) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (dst_texture.device != command_queue.device || src_texture.device != command_queue.device) {
+    return kLiteRtStatusErrorUnsupported;
+  }
+  if (dst_texture.textureType != src_texture.textureType ||
+      dst_texture.width != src_texture.width || dst_texture.height != src_texture.height ||
+      dst_texture.depth != src_texture.depth ||
+      dst_texture.arrayLength != src_texture.arrayLength ||
+      dst_texture.pixelFormat != src_texture.pixelFormat ||
+      dst_texture.sampleCount != src_texture.sampleCount) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (src_texture.framebufferOnly || dst_texture.framebufferOnly ||
+      src_texture.mipmapLevelCount != 1 || dst_texture.mipmapLevelCount != 1 ||
+      dst_texture.sampleCount != 1 || dst_texture.textureType == MTLTextureTypeCube ||
+      dst_texture.textureType == MTLTextureTypeCubeArray ||
+      dst_texture.textureType == MTLTextureTypeTextureBuffer ||
+      src_texture.storageMode == MTLStorageModeMemoryless ||
+      dst_texture.storageMode == MTLStorageModeMemoryless) {
+    return kLiteRtStatusErrorUnsupported;
+  }
+
+  if (dst_texture.width == 0 || dst_texture.height == 0 || dst_texture.depth == 0 ||
+      dst_texture.arrayLength == 0) {
+    return kLiteRtStatusOk;
+  }
+  if (LiteRtStatus sync_status = SyncMetalSourceQueue(src_info, command_queue);
+      sync_status != kLiteRtStatusOk) {
+    return sync_status;
+  }
+  if (src_texture == dst_texture) {
+    return kLiteRtStatusOk;
+  }
+
+  return RunMetalBlit(command_queue, dst_texture, "texture copy",
+                      [&](id<MTLBlitCommandEncoder> blit_encoder) {
+                        const MTLSize copy_size =
+                            MTLSizeMake(dst_texture.width, dst_texture.height, dst_texture.depth);
+                        const MTLOrigin zero_origin = MTLOriginMake(0, 0, 0);
+                        for (NSUInteger slice = 0; slice < dst_texture.arrayLength; ++slice) {
+                          [blit_encoder copyFromTexture:src_texture
+                                            sourceSlice:slice
+                                            sourceLevel:0
+                                           sourceOrigin:zero_origin
+                                             sourceSize:copy_size
+                                              toTexture:dst_texture
+                                       destinationSlice:slice
+                                       destinationLevel:0
+                                      destinationOrigin:zero_origin];
+                        }
+                      });
+}
 
 void UpdateRawHandle(MetalMemoryInfo* memory_info) {
   if (memory_info->metal_tensor.GetBufferHandle() != nil) {
@@ -766,4 +937,66 @@ LiteRtStatus LiteRtCopyKvCacheMetal(void* src_buffer_ptr, void* dst_buffer_ptr,
     [command_buffer waitUntilCompleted];
   }
   return kLiteRtStatusOk;
+}
+
+LiteRtStatus LiteRtCopyMetalMemory(HwMemoryInfoPtr dst_memory_info,
+                                   HwMemoryInfoPtr src_memory_info) {
+  if (dst_memory_info == nullptr || src_memory_info == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+
+  MetalMemoryInfo* dst_info = static_cast<MetalMemoryInfo*>(dst_memory_info);
+  MetalMemoryInfo* src_info = static_cast<MetalMemoryInfo*>(src_memory_info);
+
+  if (dst_info->lock_state != LockState::kUnlocked ||
+      src_info->lock_state != LockState::kUnlocked) {
+    return kLiteRtStatusErrorRuntimeFailure;
+  }
+
+  if (dst_info->tensor_type.layout.has_strides || src_info->tensor_type.layout.has_strides) {
+    return kLiteRtStatusErrorUnsupported;
+  }
+
+  if (dst_info->buffer_type != src_info->buffer_type ||
+      (dst_info->metal_device != nil && src_info->metal_device != nil &&
+       dst_info->metal_device != src_info->metal_device)) {
+    return kLiteRtStatusErrorUnsupported;
+  }
+
+  if (dst_info == src_info) {
+    return kLiteRtStatusOk;
+  }
+
+  if (!HasSameRankedTensorType(dst_info->tensor_type, src_info->tensor_type)) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+
+  const ::ml_drift::TensorDescriptor dst_desc = dst_info->metal_tensor.GetDescriptor();
+  const ::ml_drift::TensorDescriptor src_desc = src_info->metal_tensor.GetDescriptor();
+  if (dst_desc != src_desc || dst_desc.GetBHWDCShape() != src_desc.GetBHWDCShape()) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+
+  @autoreleasepool {
+    id<MTLCommandQueue> command_queue = dst_info->command_queue != nil
+                                            ? dst_info->command_queue
+                                            : src_info->command_queue;
+    if (command_queue == nil) {
+      ABSL_LOG(ERROR) << "Metal command queue is missing for copying memory";
+      return kLiteRtStatusErrorRuntimeFailure;
+    }
+
+    LITERT_RETURN_IF_ERROR(WaitForPendingClear(*src_info));
+    LITERT_RETURN_IF_ERROR(WaitForPendingClear(*dst_info));
+
+    if (id<MTLBuffer> dst_buffer = dst_info->metal_tensor.GetBufferHandle(); dst_buffer != nil) {
+      return CopyMetalBuffer(*dst_info, *src_info, command_queue, dst_buffer);
+    }
+    if (id<MTLTexture> dst_texture = dst_info->metal_tensor.GetTextureHandle();
+        dst_texture != nil) {
+      return CopyMetalTexture(*src_info, command_queue, dst_texture);
+    }
+
+    return kLiteRtStatusErrorUnsupported;
+  }
 }
