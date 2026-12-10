@@ -105,6 +105,8 @@ std::atomic<const LiteRtDispatchGraphInterface_V1*> TheGraphInterface_V1{
     nullptr};
 std::atomic<const LiteRtCustomTensorBufferHandlersDef_V1*>
     TheCustomTensorBufferHandlers_V1{nullptr};
+std::atomic<const LiteRtCustomTensorBufferHandlersDef_V2*>
+    TheCustomTensorBufferHandlers_V2{nullptr};
 
 LiteRtStatus RegisterCustomTensorBufferHandlers(
     const LiteRtCustomTensorBufferHandlersDef_V1* handlers_def,
@@ -140,6 +142,40 @@ LiteRtStatus RegisterCustomTensorBufferHandlers(
           handlers_def->lock_func, handlers_def->unlock_func, clear_func,
           import_func, handlers_def->device_tag, handlers_def->queue_tag));
     }
+  }
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus RegisterCustomTensorBufferHandlersV2(
+    const LiteRtCustomTensorBufferHandlersDef_V2* handlers_def,
+    LiteRtEnvironment env) {
+  if (handlers_def == nullptr) {
+    return kLiteRtStatusOk;
+  }
+  if (!LITERT_ABI_HAS_MEMBER(handlers_def, /*req_major=*/1, device_tag) ||
+      !LITERT_ABI_HAS_MEMBER(handlers_def, /*req_major=*/1, queue_tag) ||
+      !LITERT_ABI_HAS_MEMBER(handlers_def, /*req_major=*/1,
+                             num_supported_buffer_types) ||
+      !LITERT_ABI_HAS_MEMBER(handlers_def, /*req_major=*/1,
+                             supported_buffer_types) ||
+      !LITERT_ABI_HAS_API(handlers_def, /*req_major=*/1, create_func) ||
+      !LITERT_ABI_HAS_API(handlers_def, /*req_major=*/1, destroy_func) ||
+      !LITERT_ABI_HAS_API(handlers_def, /*req_major=*/1, lock_func) ||
+      !LITERT_ABI_HAS_API(handlers_def, /*req_major=*/1, unlock_func)) {
+    return kLiteRtStatusErrorWrongVersion;
+  }
+  ClearCustomTensorBuffer clear_func =
+      LITERT_ABI_HAS_API(handlers_def, /*req_major=*/1, clear_func)
+          ? handlers_def->clear_func
+          : nullptr;
+  for (size_t i = 0;
+       i < handlers_def->num_supported_buffer_types &&
+       i < LITERT_CUSTOM_BUFFER_HANDLERS_DEF_MAX_SUPPORTED_BUFFER_TYPES; ++i) {
+    LITERT_RETURN_IF_ERROR(litert::internal::RegisterTensorBufferHandlersV2(
+        env, handlers_def->supported_buffer_types[i],
+        handlers_def->create_func, handlers_def->destroy_func,
+        handlers_def->lock_func, handlers_def->unlock_func, clear_func,
+        handlers_def->device_tag, handlers_def->queue_tag));
   }
   return kLiteRtStatusOk;
 }
@@ -193,8 +229,10 @@ LiteRtStatus LiteRtDispatchInitialize(
                    TheLoadedLibraryPath->c_str(), requested_path->c_str());
       }
     }
-    return RegisterCustomTensorBufferHandlers(
-        TheCustomTensorBufferHandlers_V1.load(std::memory_order_acquire), env);
+    LITERT_RETURN_IF_ERROR(RegisterCustomTensorBufferHandlers(
+        TheCustomTensorBufferHandlers_V1.load(std::memory_order_acquire), env));
+    return RegisterCustomTensorBufferHandlersV2(
+        TheCustomTensorBufferHandlers_V2.load(std::memory_order_acquire), env);
   }
 
   // 1. Resolve QueryInterface function (static or dynamic)
@@ -286,9 +324,22 @@ LiteRtStatus LiteRtDispatchInitialize(
             handlers_iface);
   }
 
+  const LiteRtCustomTensorBufferHandlersDef_V2* local_handlers_v2 = nullptr;
+  LiteRtInterface handlers_v2_iface = nullptr;
+  if (litert::internal::NegotiateInterface(
+          query_interface, kLiteRtInterfaceCustomTensorBufferHandlersV2,
+          runtime_ver, /*expected_abi_major=*/LITERT_DISPATCH_ABI_VERSION_MAJOR,
+          &handlers_v2_iface) == kLiteRtStatusOk) {
+    local_handlers_v2 =
+        reinterpret_cast<const LiteRtCustomTensorBufferHandlersDef_V2*>(
+            handlers_v2_iface);
+  }
+
   // 4. Register custom tensor buffer handlers and initialize the environment.
   LITERT_RETURN_IF_ERROR(
       RegisterCustomTensorBufferHandlers(local_handlers, env));
+  LITERT_RETURN_IF_ERROR(
+      RegisterCustomTensorBufferHandlersV2(local_handlers_v2, env));
 
   status = local_basic->initialize(runtime_context, env, options);
   if (status != kLiteRtStatusOk) {
@@ -309,6 +360,8 @@ LiteRtStatus LiteRtDispatchInitialize(
   TheGraphInterface_V1.store(local_graph, std::memory_order_release);
   TheCustomTensorBufferHandlers_V1.store(local_handlers,
                                          std::memory_order_release);
+  TheCustomTensorBufferHandlers_V2.store(local_handlers_v2,
+                                        std::memory_order_release);
   TheBasicInterface_V1.store(local_basic, std::memory_order_release);
   IsTheApiInitialized.store(true, std::memory_order_release);
   return kLiteRtStatusOk;
@@ -322,6 +375,7 @@ void ResetDispatchForTest() {
   TheAsyncInterface_V1.store(nullptr, std::memory_order_release);
   TheGraphInterface_V1.store(nullptr, std::memory_order_release);
   TheCustomTensorBufferHandlers_V1.store(nullptr, std::memory_order_release);
+  TheCustomTensorBufferHandlers_V2.store(nullptr, std::memory_order_release);
   TheQueryInterface = nullptr;
   LiteRtStaticLinkedDispatchQueryInterface = nullptr;
   if (DispatchSharedLibrary) {

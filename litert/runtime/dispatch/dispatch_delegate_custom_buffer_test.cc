@@ -263,5 +263,140 @@ TEST(DispatchDelegateCustomBufferTest,
   }
 }
 
+LiteRtStatus DummyCreateV2(LiteRtGpuDeviceId device_id,
+                           LiteRtGpuQueueId queue_id,
+                           const LiteRtCustomTensorBufferEndpoint* endpoints,
+                           size_t num_endpoints,
+                           const LiteRtRankedTensorType* tensor_type,
+                           LiteRtTensorBufferType buffer_type, size_t bytes,
+                           size_t packed_bytes,
+                           HwMemoryInfoPtr* hw_memory_info) {
+  return kLiteRtStatusErrorUnsupported;
+}
+
+const LiteRtCustomTensorBufferHandlersDef_V2 CustomBufferHandlersDefV2 = {
+    /*.abi_header=*/
+    {
+        /*.struct_size=*/sizeof(LiteRtCustomTensorBufferHandlersDef_V2),
+        /*.major_version=*/1,
+        /*.minor_version=*/0,
+        /*.reserved=*/0,
+    },
+    /*.create_func=*/DummyCreateV2,
+    /*.destroy_func=*/DummyDestroy,
+    /*.lock_func=*/DummyLock,
+    /*.unlock_func=*/DummyUnlock,
+    /*.clear_func=*/nullptr,
+    /*.device_tag=*/kLiteRtEnvOptionTagNull,
+    /*.queue_tag=*/kLiteRtEnvOptionTagNull,
+    /*.num_supported_buffer_types=*/1,
+    /*.supported_buffer_types=*/{kLiteRtTensorBufferTypeUserCustomBuffer},
+};
+
+LiteRtStatus QueryCustomBufferV2TestInterface(
+    LiteRtDispatchInterfaceId interface_id,
+    LiteRtApiVersion litert_runtime_version, LiteRtInterface* out_interface) {
+  if (out_interface == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (litert_runtime_version.major >= 1) {
+    if (interface_id == kLiteRtInterfaceBasic) {
+      *out_interface = &CustomBufferTestInterface;
+      return kLiteRtStatusOk;
+    } else if (interface_id == kLiteRtInterfaceCustomTensorBufferHandlersV2) {
+      *out_interface = &CustomBufferHandlersDefV2;
+      return kLiteRtStatusOk;
+    }
+  }
+  return kLiteRtStatusErrorUnsupported;
+}
+
+const LiteRtCustomTensorBufferHandlersDef_V2
+    IncompatibleCustomBufferHandlersDefV2 = {
+        /*.abi_header=*/
+        {
+            /*.struct_size=*/sizeof(LiteRtAbiHeader),
+            /*.major_version=*/1,
+            /*.minor_version=*/0,
+            /*.reserved=*/0,
+        },
+        /*.create_func=*/DummyCreateV2,
+        /*.destroy_func=*/DummyDestroy,
+        /*.lock_func=*/DummyLock,
+        /*.unlock_func=*/DummyUnlock,
+        /*.clear_func=*/nullptr,
+        /*.device_tag=*/kLiteRtEnvOptionTagNull,
+        /*.queue_tag=*/kLiteRtEnvOptionTagNull,
+        /*.num_supported_buffer_types=*/1,
+        /*.supported_buffer_types=*/{kLiteRtTensorBufferTypeUserCustomBuffer},
+    };
+
+LiteRtStatus QueryIncompatibleCustomBufferV2Interface(
+    LiteRtDispatchInterfaceId interface_id,
+    LiteRtApiVersion litert_runtime_version, LiteRtInterface* out_interface) {
+  if (out_interface == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (litert_runtime_version.major >= 1) {
+    if (interface_id == kLiteRtInterfaceBasic) {
+      *out_interface = &CustomBufferTestInterface;
+      return kLiteRtStatusOk;
+    } else if (interface_id == kLiteRtInterfaceCustomTensorBufferHandlersV2) {
+      *out_interface = &IncompatibleCustomBufferHandlersDefV2;
+      return kLiteRtStatusOk;
+    }
+  }
+  return kLiteRtStatusErrorUnsupported;
+}
+
+TEST(DispatchDelegateCustomBufferTest,
+     IncompatibleCustomBufferHandlersDefV2Rejected) {
+  StaticLinkedDispatchApiScope static_dispatch_api(
+      QueryIncompatibleCustomBufferV2Interface);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
+  EXPECT_EQ(LiteRtDispatchInitialize(LrtGetRuntimeContext(), env.Get(),
+                                     /*options=*/nullptr),
+            kLiteRtStatusErrorWrongVersion);
+}
+
+TEST(DispatchDelegateCustomBufferTest,
+     RegistersCustomBufferHandlersV2OnEveryEnvironment) {
+  StaticLinkedDispatchApiScope static_dispatch_api(
+      QueryCustomBufferV2TestInterface);
+  InitializeCount = 0;
+
+  // 1. First environment: the V2 table is negotiated and registered as an
+  // endpoint-aware handler only.
+  {
+    LITERT_ASSERT_OK_AND_ASSIGN(auto env1, Environment::Create({}));
+    ASSERT_EQ(LiteRtDispatchInitialize(LrtGetRuntimeContext(), env1.Get(),
+                                       /*options=*/nullptr),
+              kLiteRtStatusOk);
+    EXPECT_EQ(InitializeCount, 1);
+
+    auto handlers_or = env1.Get()->GetTensorBufferRegistry().GetCustomHandlers(
+        kLiteRtTensorBufferTypeUserCustomBuffer);
+    ASSERT_TRUE(handlers_or.HasValue());
+    EXPECT_EQ(handlers_or->create_func, nullptr);
+    EXPECT_EQ(handlers_or->create_func_v2, DummyCreateV2);
+  }
+
+  // 2. Second environment: the cached V2 table is registered again without
+  // re-invoking the vendor initialize callback.
+  {
+    LITERT_ASSERT_OK_AND_ASSIGN(auto env2, Environment::Create({}));
+    ASSERT_EQ(LiteRtDispatchInitialize(LrtGetRuntimeContext(), env2.Get(),
+                                       /*options=*/nullptr),
+              kLiteRtStatusOk);
+    EXPECT_EQ(InitializeCount, 1);
+
+    auto handlers_or = env2.Get()->GetTensorBufferRegistry().GetCustomHandlers(
+        kLiteRtTensorBufferTypeUserCustomBuffer);
+    ASSERT_TRUE(handlers_or.HasValue());
+    EXPECT_EQ(handlers_or->create_func_v2, DummyCreateV2);
+  }
+}
+
 }  // namespace
 }  // namespace litert

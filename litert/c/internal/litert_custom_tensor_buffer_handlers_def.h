@@ -57,6 +57,25 @@ typedef struct LiteRtCustomTensorBufferHandlersDef_V1 {
 typedef LiteRtCustomTensorBufferHandlersDef_V1
     LiteRtCustomTensorBufferHandlersDef;
 
+/// Custom TensorBuffer handlers whose create function receives the dispatch
+/// endpoints. Published through kLiteRtInterfaceCustomTensorBufferHandlersV2.
+typedef struct LiteRtCustomTensorBufferHandlersDef_V2 {
+  LiteRtAbiHeader abi_header;
+
+  CreateCustomTensorBufferV2 create_func;
+  DestroyCustomTensorBuffer destroy_func;
+  LockCustomTensorBuffer lock_func;
+  UnlockCustomTensorBuffer unlock_func;
+  ClearCustomTensorBuffer clear_func;
+
+  LiteRtEnvOptionTag device_tag;
+  LiteRtEnvOptionTag queue_tag;
+
+  size_t num_supported_buffer_types;
+  LiteRtTensorBufferType supported_buffer_types
+      [LITERT_CUSTOM_BUFFER_HANDLERS_DEF_MAX_SUPPORTED_BUFFER_TYPES];
+} LiteRtCustomTensorBufferHandlersDef_V2;
+
 #if defined(__cplusplus) && defined(__SIZEOF_POINTER__) && \
     __SIZEOF_POINTER__ == 8
 static_assert(sizeof(LiteRtCustomTensorBufferHandlersDef_V1) == 136,
@@ -78,6 +97,26 @@ static_assert(
 static_assert(offsetof(LiteRtCustomTensorBufferHandlersDef_V1,
                        supported_buffer_types) == 72,
               "LiteRtCustomTensorBufferHandlersDef_V1 supported_buffer_types "
+              "offset mismatch");
+static_assert(sizeof(LiteRtCustomTensorBufferHandlersDef_V2) == 128,
+              "LiteRtCustomTensorBufferHandlersDef_V2 size mismatch");
+static_assert(
+    offsetof(LiteRtCustomTensorBufferHandlersDef_V2, abi_header) == 0,
+    "LiteRtCustomTensorBufferHandlersDef_V2 abi_header offset mismatch");
+static_assert(
+    offsetof(LiteRtCustomTensorBufferHandlersDef_V2, device_tag) == 48,
+    "LiteRtCustomTensorBufferHandlersDef_V2 device_tag offset mismatch");
+static_assert(
+    offsetof(LiteRtCustomTensorBufferHandlersDef_V2, queue_tag) == 52,
+    "LiteRtCustomTensorBufferHandlersDef_V2 queue_tag offset mismatch");
+static_assert(
+    offsetof(LiteRtCustomTensorBufferHandlersDef_V2,
+             num_supported_buffer_types) == 56,
+    "LiteRtCustomTensorBufferHandlersDef_V2 num_supported_buffer_types "
+    "offset mismatch");
+static_assert(offsetof(LiteRtCustomTensorBufferHandlersDef_V2,
+                       supported_buffer_types) == 64,
+              "LiteRtCustomTensorBufferHandlersDef_V2 supported_buffer_types "
               "offset mismatch");
 #endif  // __cplusplus
 

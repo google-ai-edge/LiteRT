@@ -693,6 +693,26 @@ LiteRtTensorBufferT::CreateManagedCustomTensorBuffer(
   return tensor_buffer;
 }
 
+Expected<LiteRtTensorBufferT::Ptr>
+LiteRtTensorBufferT::CreateManagedCustomTensorBufferV2(
+    LiteRtEnvironment env,
+    const std::vector<LiteRtCustomTensorBufferEndpoint>& endpoints,
+    const LiteRtRankedTensorType& tensor_type,
+    LiteRtTensorBufferType buffer_type, size_t buffer_size) {
+  LITERT_ASSIGN_OR_RETURN(size_t packed_size,
+                          litert::internal::GetNumPackedBytes(tensor_type));
+  LITERT_ASSIGN_OR_RETURN(
+      auto buffer,
+      litert::internal::CustomBuffer::Alloc(
+          env, endpoints, tensor_type, buffer_type, buffer_size, packed_size));
+
+  Ptr tensor_buffer(
+      new LiteRtTensorBufferT(env, tensor_type, buffer_type, buffer_size));
+  tensor_buffer->buffer_.emplace<litert::internal::CustomBuffer>(
+      std::move(buffer));
+  return tensor_buffer;
+}
+
 Expected<LiteRtTensorBufferT::Ptr> LiteRtTensorBufferT::CreateManaged(
     LiteRtEnvironment env, LiteRtTensorBufferType buffer_type,
     const LiteRtRankedTensorType& tensor_type, size_t buffer_size) {

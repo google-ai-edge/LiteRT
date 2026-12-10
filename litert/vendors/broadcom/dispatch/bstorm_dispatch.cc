@@ -43,11 +43,14 @@
  *
  ******************************************************************************/
 /* #define BSTORM_DEBUG_LEVEL_VERBOSE 1 */
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "bstorm_core_internal.h"
 #include "bstorm_common.h"
@@ -60,12 +63,30 @@
 #include "common/bstorm_util_litert.h"
 
 #include "litert/c/litert_common.h"
+#include "litert/c/litert_custom_tensor_buffer.h"
+#include "litert/c/internal/litert_custom_tensor_buffer_handlers_def.h"
 #include "litert/c/litert_tensor_buffer_requirements.h"
 #include "litert/c/litert_tensor_buffer_types.h"
 #include "litert/cc/litert_tensor_buffer.h"
 #include "litert/cc/litert_tensor_buffer_requirements.h"
 #include "litert/vendors/c/litert_dispatch.h"
 #include "litert/vendors/c/litert_dispatch_api.h"
+
+namespace {
+
+// User-defined buffer types use values 100-199.
+constexpr LiteRtTensorBufferType kBstmTensorBufferType =
+    static_cast<LiteRtTensorBufferType>(101);
+
+// Broadcom dispatch serializes model and buffer callbacks on one thread.
+struct BstmPayloadSlot {
+  void* payload = nullptr;
+  size_t size = 0;
+  bool claimed = false;
+  bool alive = true;
+};
+
+}  // namespace
 
 //==============================================================================
 // Device Context Class Implementation
@@ -395,6 +416,8 @@ class bstorm_dispatch_precompiled_graph {
 
   void unload_model() {
     if (model_loaded_) {
+      B_STORM_DEBUG("I/O blobs: inputs direct=%u copied=%u, outputs direct=%u copied=%u",
+                    in_direct_, in_copied_, out_direct_, out_copied_);
       bstorm_bstm_precompiled_model_release(precompiled_model_);
       precompiled_model_ = NULL;
       model_loaded_ = false;
@@ -411,10 +434,17 @@ class bstorm_dispatch_precompiled_graph {
     for (i = 0; i < input_blobs.count; i++) {
       const struct bstorm_Blob* blob = bstorm_Blobs_GetBlob(&input_blobs, i);
       if (blob && blob->data) {
-        B_STORM_CHECKED_CALL(rc, bstorm_bstm_precompiled_write_input,
-                             (precompiled_model_, i, blob->data,
-                              bstorm_BlobShape_Size(&blob->shape)),
-                             err_write);
+        const size_t blob_size = bstorm_BlobShape_Size(&blob->shape);
+        struct bstorm_bstm_precompiled_blob payload = {};
+        if (!(get_direct_payload(/*is_input=*/true, i, payload) &&
+              payload.payload == blob->data && payload.size >= blob_size)) {
+          B_STORM_CHECKED_CALL(rc, bstorm_bstm_precompiled_write_input,
+                               (precompiled_model_, i, blob->data, blob_size),
+                               err_write);
+          in_copied_++;
+        } else {
+          in_direct_++;
+        }
       }
     }
     memset(&stats, 0, sizeof(stats));
@@ -427,10 +457,17 @@ class bstorm_dispatch_precompiled_graph {
     for (i = 0; i < output_blobs.count; i++) {
       const struct bstorm_Blob* blob = bstorm_Blobs_GetBlob(&output_blobs, i);
       if (blob && blob->data) {
-        B_STORM_CHECKED_CALL(rc, bstorm_bstm_precompiled_read_output,
-                             (precompiled_model_, i, blob->data,
-                              bstorm_BlobShape_Size(&blob->shape)),
-                             err_read);
+        const size_t blob_size = bstorm_BlobShape_Size(&blob->shape);
+        struct bstorm_bstm_precompiled_blob payload = {};
+        if (!(get_direct_payload(/*is_input=*/false, i, payload) &&
+              payload.payload == blob->data && payload.size >= blob_size)) {
+          B_STORM_CHECKED_CALL(rc, bstorm_bstm_precompiled_read_output,
+                               (precompiled_model_, i, blob->data, blob_size),
+                               err_read);
+          out_copied_++;
+        } else {
+          out_direct_++;
+        }
       }
     }
     return rc;
@@ -444,6 +481,42 @@ class bstorm_dispatch_precompiled_graph {
 
   unsigned get_num_outputs() const { return num_outputs_; }
 
+  bool get_direct_payload(bool is_input, unsigned io_index,
+                          struct bstorm_bstm_precompiled_blob& payload) const {
+    if (!model_loaded_ || !direct_access_) {
+      return false;
+    }
+    const auto& blobs = is_input ? model_info_.input : model_info_.output;
+    if (io_index >= blobs.count || blobs.blobs == nullptr ||
+        blobs.blobs[io_index].payload == nullptr) {
+      return false;
+    }
+    payload = blobs.blobs[io_index];
+    return true;
+  }
+
+  std::shared_ptr<BstmPayloadSlot> get_payload_slot(bool is_input,
+                                                    unsigned io_index) const {
+    if (!model_loaded_ || !direct_access_) {
+      return nullptr;
+    }
+    const auto& slots = is_input ? input_slots_ : output_slots_;
+    return io_index < slots.size() ? slots[io_index] : nullptr;
+  }
+
+  void invalidate_payload_slots() {
+    for (auto& slot : input_slots_) {
+      if (slot) {
+        slot->alive = false;
+      }
+    }
+    for (auto& slot : output_slots_) {
+      if (slot) {
+        slot->alive = false;
+      }
+    }
+  }
+
  private:
   void init_load_config(struct bstorm_bstm_precompiled_model_config& config) {
     direct_access_ = device_context_->get_config().hw_remote.empty() &&
@@ -456,7 +529,7 @@ class bstorm_dispatch_precompiled_graph {
 
   bstorm_result finish_load(unsigned& num_inputs) {
     bstorm_result rc = BSTORM_RESULT_INITIALIZER();
-    struct bstorm_bstm_precompiled_model_info info;
+    struct bstorm_bstm_precompiled_model_info info = {};
 
     if (!precompiled_model_) {
       B_STORM_ERROR(rc, Unknown, err_load);
@@ -465,6 +538,28 @@ class bstorm_dispatch_precompiled_graph {
                          (precompiled_model_, &info), err_info);
     num_inputs = info.input.count;
     num_outputs_ = info.output.count;
+    model_info_ = info;
+    if (direct_access_) {
+      auto init_slots =
+          [](const auto& blob_list,
+             std::vector<std::shared_ptr<BstmPayloadSlot>>& slots) {
+            slots.clear();
+            slots.resize(blob_list.count);
+            if (blob_list.blobs == nullptr) {
+              return;
+            }
+            for (unsigned i = 0; i < blob_list.count; ++i) {
+              if (blob_list.blobs[i].payload != nullptr) {
+                auto slot = std::make_shared<BstmPayloadSlot>();
+                slot->payload = blob_list.blobs[i].payload;
+                slot->size = blob_list.blobs[i].size;
+                slots[i] = std::move(slot);
+              }
+            }
+          };
+      init_slots(info.input, input_slots_);
+      init_slots(info.output, output_slots_);
+    }
     model_loaded_ = true;
     B_STORM_DEBUG("Loaded precompiled model: inputs=%u, outputs=%u, size=%u",
                   num_inputs, num_outputs_, info.size);
@@ -478,9 +573,14 @@ class bstorm_dispatch_precompiled_graph {
   }
 
   bool model_loaded_ = false;
+  // Number of I/O blobs used in place (direct) versus copied.
+  unsigned in_direct_ = 0, in_copied_ = 0, out_direct_ = 0, out_copied_ = 0;
   bool direct_access_ = false;
   unsigned num_outputs_ = 0;
   struct bstorm_bstm_precompiled_model* precompiled_model_ = NULL;
+  struct bstorm_bstm_precompiled_model_info model_info_ = {};
+  std::vector<std::shared_ptr<BstmPayloadSlot>> input_slots_;
+  std::vector<std::shared_ptr<BstmPayloadSlot>> output_slots_;
   bstorm_device_context* device_context_;
 };
 
@@ -493,6 +593,9 @@ class bstorm_invocation_context {
   bstorm_invocation_context() {}
 
   ~bstorm_invocation_context() {
+    if (precompiled_graph_) {
+      precompiled_graph_->invalidate_payload_slots();
+    }
     if (input_blobs_allocated_) {
       bstorm_Blobs_Clear(&input_blobs_);
       bstorm_Blobs_Uninit(&input_blobs_);
@@ -501,6 +604,13 @@ class bstorm_invocation_context {
       bstorm_Blobs_Clear(&output_blobs_);
       bstorm_Blobs_Uninit(&output_blobs_);
     }
+  }
+
+  std::shared_ptr<BstmPayloadSlot> get_payload_slot(bool is_input,
+                                                    unsigned io_index) const {
+    return precompiled_graph_
+               ? precompiled_graph_->get_payload_slot(is_input, io_index)
+               : nullptr;
   }
 
   bstorm_result init(bstorm_device_context* device_context,
@@ -721,6 +831,146 @@ class LiteRtDispatchDeviceContextT : public bstorm_device_context {};
 class LiteRtDispatchInvocationContextT : public bstorm_invocation_context {};
 
 //==============================================================================
+// Context-aware BSTM TensorBuffer
+//==============================================================================
+
+struct BstmBufferContext {
+  std::shared_ptr<BstmPayloadSlot> slot;
+  size_t logical_size = 0;
+  bool writable = false;
+  bool locked = false;
+
+  ~BstmBufferContext() {
+    if (slot) {
+      slot->claimed = false;
+    }
+  }
+};
+
+static LiteRtStatus CreateBstmTensorBufferV2(
+    LiteRtGpuDeviceId /*device_id*/, LiteRtGpuQueueId /*queue_id*/,
+    const LiteRtCustomTensorBufferEndpoint* endpoints, size_t num_endpoints,
+    const LiteRtRankedTensorType* tensor_type,
+    LiteRtTensorBufferType buffer_type, size_t bytes, size_t packed_bytes,
+    HwMemoryInfoPtr* hw_memory_info) {
+  if (!endpoints || num_endpoints == 0 || !tensor_type || !hw_memory_info ||
+      buffer_type != kBstmTensorBufferType || packed_bytes > bytes) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+
+  std::shared_ptr<BstmPayloadSlot> input_slot;
+  std::shared_ptr<BstmPayloadSlot> output_slot;
+  for (size_t i = 0; i < num_endpoints; ++i) {
+    const auto& endpoint = endpoints[i];
+    if (!endpoint.invocation_context || endpoint.io_index < 0 ||
+        (endpoint.io_type != kLiteRtCustomTensorBufferInput &&
+         endpoint.io_type != kLiteRtCustomTensorBufferOutput)) {
+      return kLiteRtStatusErrorInvalidArgument;
+    }
+    const bool is_input =
+        endpoint.io_type == kLiteRtCustomTensorBufferInput;
+    // Reject fan-out across multiple inputs or multiple outputs sharing one
+    // tensor, as separate precompiled slots cannot execute zero-copy in place.
+    if ((is_input && input_slot) || (!is_input && output_slot)) {
+      B_STORM_DEBUG("Custom buffer rejected (fan-out): %zu bytes, %zu endpoints",
+                    bytes, num_endpoints);
+      return kLiteRtStatusErrorUnsupported;
+    }
+    auto* invocation = static_cast<LiteRtDispatchInvocationContextT*>(
+        endpoint.invocation_context);
+    auto slot = invocation->get_payload_slot(
+        is_input, static_cast<unsigned>(endpoint.io_index));
+    if (!slot || slot->size < bytes) {
+      B_STORM_DEBUG("Custom buffer rejected (%s): %zu bytes",
+                    !slot ? "no payload slot" : "payload slot too small", bytes);
+      return kLiteRtStatusErrorUnsupported;
+    }
+    (is_input ? input_slot : output_slot) = std::move(slot);
+  }
+
+  // Back the buffer with the consumer's payload when there is one.
+  const bool backing_is_input = (input_slot != nullptr);
+  auto& backing = backing_is_input ? input_slot : output_slot;
+
+  if (!backing->alive || backing->claimed) {
+    B_STORM_DEBUG("Custom buffer rejected (%s): %zu bytes",
+                  !backing->alive ? "payload not alive" : "payload already claimed",
+                  bytes);
+    return kLiteRtStatusErrorUnsupported;
+  }
+
+  auto context = std::make_unique<BstmBufferContext>();
+  backing->claimed = true;
+  context->slot = backing;
+  context->logical_size = bytes;
+  context->writable = backing_is_input;
+
+  auto info = std::make_unique<HwMemoryInfo>();
+  info->memory_handle = context.get();
+  info->raw_handle = backing->payload;
+  B_STORM_DEBUG("Custom buffer bound: %zu bytes, %zu endpoints", bytes,
+                num_endpoints);
+  *hw_memory_info = info.release();
+  context.release();
+  return kLiteRtStatusOk;
+}
+
+static LiteRtStatus DestroyBstmTensorBuffer(HwMemoryInfoPtr info) {
+  if (!info) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  delete static_cast<BstmBufferContext*>(info->memory_handle);
+  delete info;
+  return kLiteRtStatusOk;
+}
+
+static LiteRtStatus LockBstmTensorBuffer(HwMemoryInfoPtr info,
+                                         LiteRtTensorBufferLockMode mode,
+                                         void** host_memory_ptr) {
+  if (!info || !info->memory_handle || !host_memory_ptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  auto* context = static_cast<BstmBufferContext*>(info->memory_handle);
+  if (!context->writable && mode != kLiteRtTensorBufferLockModeRead) {
+    return kLiteRtStatusErrorUnsupported;
+  }
+  if (context->locked || !context->slot) {
+    return kLiteRtStatusErrorRuntimeFailure;
+  }
+  if (!context->slot->alive) {
+    return kLiteRtStatusErrorRuntimeFailure;
+  }
+  context->locked = true;
+  *host_memory_ptr = context->slot->payload;
+  return kLiteRtStatusOk;
+}
+
+static LiteRtStatus UnlockBstmTensorBuffer(HwMemoryInfoPtr info) {
+  if (!info || !info->memory_handle) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  auto* context = static_cast<BstmBufferContext*>(info->memory_handle);
+  if (!context->locked) {
+    return kLiteRtStatusErrorRuntimeFailure;
+  }
+  context->locked = false;
+  return kLiteRtStatusOk;
+}
+
+static LiteRtStatus ClearBstmTensorBuffer(HwMemoryInfoPtr info) {
+  if (!info || !info->memory_handle) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  auto* context = static_cast<BstmBufferContext*>(info->memory_handle);
+  if (context->locked || !context->slot) {
+    return kLiteRtStatusErrorRuntimeFailure;
+  }
+  if (!context->slot->alive) {
+    return kLiteRtStatusErrorRuntimeFailure;
+  }
+  std::memset(context->slot->payload, 0, context->logical_size);
+  return kLiteRtStatusOk;
+}
 // LiteRT API Implementation
 //==============================================================================
 
@@ -771,13 +1021,13 @@ static LiteRtStatus bstorm_LiteRt_get_tensor_buffer_requirements(
     LiteRtTensorBufferRequirements* tensor_buffer_requirements) {
   litert::RankedTensorType t(tensor_type);
   static constexpr LiteRtTensorBufferType types[] = {
-      kLiteRtTensorBufferTypeHostMemory};
+      kBstmTensorBufferType, kLiteRtTensorBufferTypeHostMemory};
   auto size_result = t.Bytes();
   if (!size_result) {
     return kLiteRtStatusErrorRuntimeFailure;
   }
   return LiteRtCreateTensorBufferRequirements(
-      1, types, *size_result, 0, nullptr, tensor_buffer_requirements);
+      2, types, *size_result, 0, nullptr, tensor_buffer_requirements);
 }
 
 static LiteRtStatus bstorm_LiteRt_get_input_requirements(
@@ -1010,6 +1260,25 @@ static const LiteRtDispatchGraphInterface_V1 bstorm_LiteRt_graph_interface = {
     bstorm_LiteRt_invocation_context_get_graph,
 };
 
+static const LiteRtCustomTensorBufferHandlersDef_V2
+    bstorm_LiteRt_tensor_buffer_handlers_v2 = {
+        /*.abi_header=*/{
+            .struct_size = sizeof(LiteRtCustomTensorBufferHandlersDef_V2),
+            .major_version = 1,
+            .minor_version = 0,
+            .reserved = 0,
+        },
+        /*.create_func=*/CreateBstmTensorBufferV2,
+        /*.destroy_func=*/DestroyBstmTensorBuffer,
+        /*.lock_func=*/LockBstmTensorBuffer,
+        /*.unlock_func=*/UnlockBstmTensorBuffer,
+        /*.clear_func=*/ClearBstmTensorBuffer,
+        /*.device_tag=*/kLiteRtEnvOptionTagNull,
+        /*.queue_tag=*/kLiteRtEnvOptionTagNull,
+        /*.num_supported_buffer_types=*/1,
+        /*.supported_buffer_types=*/{kBstmTensorBufferType},
+};
+
 }  // namespace
 
 extern "C" LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchQueryInterface(
@@ -1024,6 +1293,10 @@ extern "C" LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchQueryInterface(
       return kLiteRtStatusOk;
     } else if (interface_id == kLiteRtInterfaceGraph) {
       *out_interface = &bstorm_LiteRt_graph_interface;
+      return kLiteRtStatusOk;
+    } else if (interface_id ==
+               kLiteRtInterfaceCustomTensorBufferHandlersV2) {
+      *out_interface = &bstorm_LiteRt_tensor_buffer_handlers_v2;
       return kLiteRtStatusOk;
     }
   }

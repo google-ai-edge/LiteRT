@@ -28,6 +28,26 @@
 #include "litert/c/litert_options.h"
 #include "litert/c/litert_tensor_buffer.h"
 #include "litert/c/litert_tensor_buffer_requirements.h"
+#include "litert/cc/litert_macros.h"
+#include "litert/runtime/compiled_model.h"
+
+namespace {
+
+// Creates a model I/O buffer through the compiled model's buffer context.
+LiteRtStatus CompiledModelCreateBufferForIoTensor(
+    LiteRtCompiledModel compiled_model, LiteRtParamIndex signature_index,
+    const char* tensor_name, bool is_input, LiteRtTensorBuffer* tensor_buffer) {
+  if (!compiled_model || !tensor_name || !tensor_buffer) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  LITERT_ASSIGN_OR_RETURN(
+      auto buffer, compiled_model->CreateBufferForIoTensor(
+                       signature_index, tensor_name, is_input));
+  *tensor_buffer = buffer.release();
+  return kLiteRtStatusOk;
+}
+
+}  // namespace
 
 extern "C" LITERT_CAPI_EXPORT const LiteRtRuntimeCApiStruct
     kLiteRtRuntimeBuiltin = {
@@ -290,5 +310,7 @@ extern "C" LITERT_CAPI_EXPORT const LiteRtRuntimeCApiStruct
         .litert_get_compiled_model_last_inference_duration =
             LiteRtGetCompiledModelLastInferenceDuration,
         .litert_set_op_resolver_option = LiteRtSetOpResolverOption,
+        .litert_compiled_model_create_buffer_for_io_tensor =
+            CompiledModelCreateBufferForIoTensor,
         // Google-internal LINT.ThenChange()
     };

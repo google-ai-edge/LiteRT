@@ -120,6 +120,12 @@ class LiteRtTensorBufferT {
       LiteRtTensorBufferType buffer_type, HwMemoryHandle handle,
       size_t buffer_size);
 
+  static litert::Expected<Ptr> CreateManagedCustomTensorBufferV2(
+      LiteRtEnvironment env,
+      const std::vector<LiteRtCustomTensorBufferEndpoint>& endpoints,
+      const LiteRtRankedTensorType& tensor_type,
+      LiteRtTensorBufferType buffer_type, size_t buffer_size);
+
 #if LITERT_HAS_OPENCL_SUPPORT
   static litert::Expected<Ptr> CreateFromOpenClMemory(
       LiteRtEnvironment env, const LiteRtRankedTensorType& tensor_type,

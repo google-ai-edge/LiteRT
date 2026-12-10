@@ -127,6 +127,10 @@ LITERT_NO_CFI_CHECK Expected<CustomBuffer> CustomBuffer::Alloc(
   LITERT_ASSIGN_OR_RETURN(auto registry, GetTensorBufferRegistry(env));
   LITERT_ASSIGN_OR_RETURN(auto custom_buffer_handlers,
                           registry->GetCustomHandlers(buffer_type));
+  if (custom_buffer_handlers.create_func == nullptr) {
+    return Unexpected(kLiteRtStatusErrorUnsupported,
+                      "No non-contextual custom buffer handler.");
+  }
   LITERT_ASSIGN_OR_RETURN(auto gpu_resource,
                           GetCustomGpuResource(env, custom_buffer_handlers));
 
@@ -136,6 +140,38 @@ LITERT_NO_CFI_CHECK Expected<CustomBuffer> CustomBuffer::Alloc(
       buffer_size, packed_buffer_size, &hw_memory_info);
   if (status != kLiteRtStatusOk) {
     return Unexpected(status, "Failed to create custom tensor buffer.");
+  }
+  return CustomBuffer(env, tensor_type, buffer_type, hw_memory_info);
+}
+
+LITERT_NO_CFI_CHECK Expected<CustomBuffer> CustomBuffer::Alloc(
+    LiteRtEnvironment env,
+    const std::vector<LiteRtCustomTensorBufferEndpoint>& endpoints,
+    const LiteRtRankedTensorType& tensor_type,
+    LiteRtTensorBufferType buffer_type, size_t buffer_size,
+    size_t packed_buffer_size) {
+  if (endpoints.empty()) {
+    return Unexpected(kLiteRtStatusErrorInvalidArgument,
+                      "No dispatch endpoints for contextual allocation.");
+  }
+  LITERT_ASSIGN_OR_RETURN(auto registry, GetTensorBufferRegistry(env));
+  LITERT_ASSIGN_OR_RETURN(auto handlers,
+                          registry->GetCustomHandlers(buffer_type));
+  if (handlers.create_func_v2 == nullptr) {
+    return Unexpected(kLiteRtStatusErrorUnsupported,
+                      "No endpoint-aware custom buffer handler.");
+  }
+  LITERT_ASSIGN_OR_RETURN(auto gpu_resource,
+                          GetCustomGpuResource(env, handlers));
+
+  HwMemoryInfoPtr hw_memory_info = nullptr;
+  auto status = handlers.create_func_v2(
+      gpu_resource.first, gpu_resource.second, endpoints.data(),
+      endpoints.size(), &tensor_type, buffer_type, buffer_size,
+      packed_buffer_size, &hw_memory_info);
+  if (status != kLiteRtStatusOk) {
+    return Unexpected(status,
+                      "Failed to create endpoint-aware custom buffer.");
   }
   return CustomBuffer(env, tensor_type, buffer_type, hw_memory_info);
 }

@@ -36,6 +36,9 @@ struct CustomTensorBufferHandlers {
   // TODO(b/446717438): Merge this with the create function.
   ::ImportCustomTensorBuffer import_func;
 
+  // Optional endpoint-aware allocator.
+  ::CreateCustomTensorBufferV2 create_func_v2 = nullptr;
+
   // The tag of the environment option that holds the GPU device.
   LiteRtEnvOptionTag device_tag;
   // The tag of the environment option that holds the GPU queue.
