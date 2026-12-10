@@ -37,6 +37,7 @@ struct MoeExpertsAttributes {
     kFp32,
     kInt8,
     kInt4,
+    kInt2,
   };
   enum class Activation {
     kGeluTanh,
@@ -55,6 +56,7 @@ struct MoeExpertsAttributes {
   // `tanh(gate / gate_softcap) * gate_softcap * sigmoid(gate)`.
   float gate_softcap = 0.0f;
   float up_softcap = 0.0f;
+  float weight_zero_point = 0.0f;
   // Per-expert (blockwise) weight scales, shaped
   // [out_channels, experts, 1, blocks_per_row]. When a scale tensor is shared
   // across subgraphs it is converted to the GPU scale layout once by
