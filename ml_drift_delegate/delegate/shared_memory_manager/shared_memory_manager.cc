@@ -522,7 +522,8 @@ SharedMemoryManager::SharedMemoryManager(
 
 absl::Status SharedMemoryManager::TryRestoringSerializedTensor(
     const uint32_t global_tensor_id,
-    std::unique_ptr<GpuSpatialTensor>& gpu_spatial_tensor) {
+    std::unique_ptr<GpuSpatialTensor>& gpu_spatial_tensor,
+    const bool is_quantization_param_tensor) {
   if (!serialization_cache_) {
     return absl::FailedPreconditionError("Serialization is not supported.");
   }
@@ -535,12 +536,12 @@ absl::Status SharedMemoryManager::TryRestoringSerializedTensor(
   // continue using the old path because it does not support mmaping.
   UnownedDataTensorDescriptor tensor_desc;
   ABSL_RETURN_IF_ERROR(serialization_cache_->LookUp(
-      global_tensor_id, /*is_quantization_param_tensor=*/false, tensor_desc,
+      global_tensor_id, is_quantization_param_tensor, tensor_desc,
       page_adjusted_offset, release_data_callback));
 #else
   TensorDescriptor tensor_desc;
   ABSL_RETURN_IF_ERROR(serialization_cache_->LookUp(
-      global_tensor_id, /*is_quantization_param_tensor=*/false, tensor_desc));
+      global_tensor_id, is_quantization_param_tensor, tensor_desc));
 #endif
 
   // If the tensor was prepacked and serialized previously, restore it from
@@ -551,12 +552,17 @@ absl::Status SharedMemoryManager::TryRestoringSerializedTensor(
 }
 
 absl::Status SharedMemoryManager::TryStoringSerializedTensor(
-    const uint32_t global_tensor_id, const TensorDescriptor& tensor_desc) {
+    const uint32_t global_tensor_id, const TensorDescriptor& tensor_desc,
+    const bool is_quantization_param_tensor) {
   // If serialization is enabled, store the prepacked tensor descriptor.
   if (serialization_cache_ && serialization_cache_->IsReadyForInsert()) {
     ABSL_RETURN_IF_ERROR(serialization_cache_->Insert(
-        global_tensor_id,
-        /*is_quantization_param_tensor=*/false, tensor_desc));
+        global_tensor_id, is_quantization_param_tensor, tensor_desc));
+    if (is_quantization_param_tensor) {
+      stored_serialized_param_tensor_ids_.push_back(global_tensor_id);
+    } else {
+      stored_serialized_source_tensor_ids_.push_back(global_tensor_id);
+    }
   }
   return absl::OkStatus();
 }
@@ -794,27 +800,25 @@ absl::Status SharedMemoryManager::CreateAffineQuantizationParams(
       static_cast<TfLiteAffineQuantization*>(tflite_tensor.quantization.params);
   auto* shared_tensor = &buffer_id_to_spatial_tensor_.at(global_tensor_id);
 
-  // Copy scales and zero points.
-  std::vector<float> scales(
-      quant_params->scale->data,
-      quant_params->scale->data + quant_params->scale->size);
-  std::vector<int> zero_points(
-      quant_params->zero_point->data,
-      quant_params->zero_point->data + quant_params->zero_point->size);
-  if (zero_points.size() != scales.size()) {
-    zero_points.resize(scales.size(), zero_points[0]);
-  }
-
-  Linear scale_shape(scales.size());
-  RewriteDenormalScales(gpu_info_, create_info_, scales.data(), scales.size());
+  const int scale_size = quant_params->scale->size;
+  const Linear scale_shape(scale_size);
 
   shared_tensor->scale_global_tensor_id = ++next_const_tensor_id_;
   const uint32_t scale_global_id =
       shared_tensor->scale_global_tensor_id.value();
+  std::vector<float> scales;
+  if (!(serialization_cache_ && serialization_cache_->Contains(
+                                    scale_global_id,
+                                    /*is_quantization_param_tensor=*/true))) {
+    scales.assign(quant_params->scale->data,
+                  quant_params->scale->data + scale_size);
+    RewriteDenormalScales(gpu_info_, create_info_, scales.data(),
+                          scales.size());
+  }
   ABSL_ASSIGN_OR_RETURN(
       ValueId scale_value_id,
       AddInputWithData(scale_global_id, scale_shape, weight_consumers[0],
-                       scales.data(), data_type));
+                       scales.empty() ? nullptr : scales.data(), data_type));
   // We refresh the shared_tensor pointer as the object could have been moved
   // after AddInputWithData() call added a scale tensor to the
   // buffer_id_to_spatial_tensor_.
@@ -832,11 +836,23 @@ absl::Status SharedMemoryManager::CreateAffineQuantizationParams(
   shared_tensor->zero_point_global_tensor_id = ++next_const_tensor_id_;
   const uint32_t zp_global_id =
       shared_tensor->zero_point_global_tensor_id.value();
-  Linear zero_point_shape(zero_points.size());
+  const Linear zero_point_shape(scale_size);
+  std::vector<int> zero_points;
+  if (!(serialization_cache_ && serialization_cache_->Contains(
+                                    zp_global_id,
+                                    /*is_quantization_param_tensor=*/true))) {
+    zero_points.assign(
+        quant_params->zero_point->data,
+        quant_params->zero_point->data + quant_params->zero_point->size);
+    if (zero_points.size() != static_cast<size_t>(scale_size)) {
+      zero_points.resize(scale_size, zero_points[0]);
+    }
+  }
   ABSL_ASSIGN_OR_RETURN(
       ValueId zero_point_value_id,
       AddInputWithData(zp_global_id, zero_point_shape, weight_consumers[0],
-                       zero_points.data(), data_type));
+                       zero_points.empty() ? nullptr : zero_points.data(),
+                       data_type));
   shared_tensor = &buffer_id_to_spatial_tensor_.at(global_tensor_id);
   (*external_tensors)[zero_point_value_id] =
       GlobalId::BuildParamId(zp_global_id);
@@ -864,7 +880,7 @@ absl::Status SharedMemoryManager::CreateAffineQuantizationParams(
     ValueId weights_sum_i_value_id;
 
     TensorDescriptor serialized_tensor_desc;
-    bool serialized_tensor_found =
+    const bool serialized_tensor_found =
         serialization_cache_ &&
         serialization_cache_
             ->LookUp(sum_i_global_id,
@@ -962,68 +978,41 @@ absl::Status SharedMemoryManager::CreateBlockwiseQuantizationParams(
   int num_channels = tflite_tensor.dims->data[0];
   int num_blocks = tflite_tensor.dims->data[1] / quant_params->blocksize;
   size_t scale_size = num_channels * num_blocks;
-
-  // Prepare scale data. The scales are copied, never rewritten in place: the
-  // tensor data is the model buffer, which may be a read-only file view
-  // (KeepModelBufferReadOnlyUntilWritten on Windows).
-  float* scale_data = nullptr;
-  TfLiteTensor* scale_tensor = &context_->tensors[quant_params->scale];
-  std::vector<float> converted_scales;
-  if (scale_tensor->type == kTfLiteFloat32) {
-    converted_scales.assign(scale_tensor->data.f,
-                            scale_tensor->data.f + scale_size);
-    scale_data = converted_scales.data();
-  } else if (scale_tensor->type == kTfLiteFloat16) {
-    const auto* scale_f16 =
-        reinterpret_cast<TfLiteFloat16*>(scale_tensor->data.f16);
-    converted_scales.resize(scale_size);
-    for (int i = 0; i < scale_size; ++i) {
-      converted_scales[i] = fp16_ieee_to_fp32_value(scale_f16[i].data);
-    }
-    scale_data = converted_scales.data();
-  } else {
-    return absl::InternalError(
-        absl::StrCat("Unimplemented scale dtype: ", scale_tensor->type));
-  }
-  RewriteDenormalScales(gpu_info_, create_info_, scale_data, scale_size);
-
-  // Prepare zero point data when an explicit zero-point tensor is provided.
-  // Symmetric blockwise weights set `zero_point < 0`, in which case downstream
-  // kernels consume `weights_zero_point = nullptr` without a zero buffer.
-  std::vector<int> zero_points;
-  const int* zero_point_data = nullptr;
-  if (quant_params->zero_point < context_->tensors_size &&
-      quant_params->zero_point >= 0) {
-    TfLiteTensor* zero_point_tensor =
-        &context_->tensors[quant_params->zero_point];
-    if (zero_point_tensor->type != kTfLiteInt32) {
-      return absl::InternalError(absl::StrCat(
-          "Unimplemented zero point dtype: ", zero_point_tensor->type,
-          ". Only Int32 is supported."));
-    }
-    const int32_t* zp_data = zero_point_tensor->data.i32;
-    if (zp_data == nullptr) {
-      return absl::InternalError("Zero point tensor data is null.");
-    }
-    zero_points.resize(scale_size);
-    int zp_size = zero_point_tensor->bytes / sizeof(int32_t);
-    if (zp_size == 1) {
-      std::fill(zero_points.begin(), zero_points.end(), zp_data[0]);
-    } else if (zp_size == scale_size) {
-      std::copy(zp_data, zp_data + scale_size, zero_points.begin());
-    } else {
-      return absl::InternalError(
-          absl::StrCat("Invalid zero point tensor size: ", zp_size,
-                       ", expected 1 or ", scale_size));
-    }
-    zero_point_data = zero_points.data();
-  }
-
   const BHWC bhwc_scale_shape =
       BHWC(1, 1, DivideRoundUp(num_channels, 4), 4 * num_blocks);
+
   shared_tensor->scale_global_tensor_id = ++next_const_tensor_id_;
   const uint32_t scale_global_id =
       shared_tensor->scale_global_tensor_id.value();
+
+  float* scale_data = nullptr;
+  std::vector<float> converted_scales;
+  if (!(serialization_cache_ && serialization_cache_->Contains(
+                                    scale_global_id,
+                                    /*is_quantization_param_tensor=*/true))) {
+    // Prepare scale data. The scales are copied, never rewritten in place: the
+    // tensor data is the model buffer, which may be a read-only file view
+    // (KeepModelBufferReadOnlyUntilWritten on Windows).
+    TfLiteTensor* scale_tensor = &context_->tensors[quant_params->scale];
+    if (scale_tensor->type == kTfLiteFloat32) {
+      converted_scales.assign(scale_tensor->data.f,
+                              scale_tensor->data.f + scale_size);
+      scale_data = converted_scales.data();
+    } else if (scale_tensor->type == kTfLiteFloat16) {
+      const auto* scale_f16 =
+          reinterpret_cast<TfLiteFloat16*>(scale_tensor->data.f16);
+      converted_scales.resize(scale_size);
+      for (int i = 0; i < scale_size; ++i) {
+        converted_scales[i] = fp16_ieee_to_fp32_value(scale_f16[i].data);
+      }
+      scale_data = converted_scales.data();
+    } else {
+      return absl::InternalError(
+          absl::StrCat("Unimplemented scale dtype: ", scale_tensor->type));
+    }
+    RewriteDenormalScales(gpu_info_, create_info_, scale_data, scale_size);
+  }
+
   ABSL_ASSIGN_OR_RETURN(
       ValueId scale_value_id,
       AddScaleNodeWithData(scale_global_id, weight_consumers[0], scale_data,
@@ -1038,10 +1027,43 @@ absl::Status SharedMemoryManager::CreateBlockwiseQuantizationParams(
         GlobalId::BuildParamId(scale_global_id);
   }
 
-  if (zero_point_data != nullptr) {
+  // Prepare zero point data when an explicit zero-point tensor is provided.
+  // Symmetric blockwise weights set `zero_point < 0`, in which case downstream
+  // kernels consume `weights_zero_point = nullptr` without a zero buffer.
+  if (quant_params->zero_point < context_->tensors_size &&
+      quant_params->zero_point >= 0) {
     shared_tensor->zero_point_global_tensor_id = ++next_const_tensor_id_;
     const uint32_t zp_global_id =
         shared_tensor->zero_point_global_tensor_id.value();
+    std::vector<int> zero_points;
+    const int* zero_point_data = nullptr;
+    if (!(serialization_cache_ &&
+          serialization_cache_->Contains(
+              zp_global_id, /*is_quantization_param_tensor=*/true))) {
+      TfLiteTensor* zero_point_tensor =
+          &context_->tensors[quant_params->zero_point];
+      if (zero_point_tensor->type != kTfLiteInt32) {
+        return absl::InternalError(absl::StrCat(
+            "Unimplemented zero point dtype: ", zero_point_tensor->type,
+            ". Only Int32 is supported."));
+      }
+      const int32_t* zp_data = zero_point_tensor->data.i32;
+      if (zp_data == nullptr) {
+        return absl::InternalError("Zero point tensor data is null.");
+      }
+      zero_points.resize(scale_size);
+      int zp_size = zero_point_tensor->bytes / sizeof(int32_t);
+      if (zp_size == 1) {
+        std::fill(zero_points.begin(), zero_points.end(), zp_data[0]);
+      } else if (zp_size == scale_size) {
+        std::copy(zp_data, zp_data + scale_size, zero_points.begin());
+      } else {
+        return absl::InternalError(
+            absl::StrCat("Invalid zero point tensor size: ", zp_size,
+                         ", expected 1 or ", scale_size));
+      }
+      zero_point_data = zero_points.data();
+    }
     ABSL_ASSIGN_OR_RETURN(
         ValueId zero_point_value_id,
         AddScaleNodeWithData(zp_global_id, weight_consumers[0], zero_point_data,
@@ -1202,38 +1224,46 @@ absl::Status SharedMemoryManager::AddBlockwiseV2QuantizationParam(
     return absl::InternalError(
         "Expected at least one consumer for blockwise v2 quantization param.");
   }
-  // The zero points are uploaded as floats, as they may be fractional.
-  Tensor<OHWI, DataType::kFloat32> values;
-  values.shape = info.scale_shape;
-  values.data = ::litert::ml_drift::ReadBlockwiseV2WeightsParam(tflite_tensor,
-                                                                param, info);
-  if (is_scale) {
-    RewriteDenormalScales(gpu_info_, create_info_, values.data.data(),
-                          values.data.size());
-  }
-  TensorDescriptor tensor_desc =
-      ScaleOrZeroPointToTensorDesc(gpu_info_, values, data_type);
-  const BHWC param_shape = tensor_desc.GetBHWCShape();
-
   param_global_id = ++next_const_tensor_id_;
   auto [tensor_it, tensor_inserted] =
       quant_param_id_to_spatial_tensor_.try_emplace(*param_global_id);
   if (!tensor_inserted) {
     return absl::InternalError("Could not insert an input tensor.");
   }
-  ABSL_ASSIGN_OR_RETURN(ValueId value_id,
-                        AddInputNode(*param_global_id, param_shape,
-                                     weight_consumers[0], data_type));
-  ABSL_RETURN_IF_ERROR(create_tensor_func_(
-      tensor_desc, /*page_adjusted_offset=*/0,
-      /*release_data_callback=*/nullptr, tensor_it->second.weights));
-  (*external_tensors)[value_id] = GlobalId::BuildParamId(*param_global_id);
-  for (size_t i = 1; i < weight_consumers.size(); ++i) {
-    ABSL_ASSIGN_OR_RETURN(ValueId extra_value_id,
-                          AddInputNode(*param_global_id, param_shape,
-                                       weight_consumers[i], data_type));
-    (*external_tensors)[extra_value_id] =
-        GlobalId::BuildParamId(*param_global_id);
+
+  BHWC param_shape;
+  if (TryRestoringSerializedTensor(*param_global_id, tensor_it->second.weights,
+                                   /*is_quantization_param_tensor=*/true)
+          .ok()) {
+    const TensorDescriptor& restored_desc =
+        tensor_it->second.weights->GetDescriptor();
+    param_shape = restored_desc.GetBHWCShape();
+    data_type = restored_desc.GetDataType();
+  } else {
+    // The zero points are uploaded as floats, as they may be fractional.
+    Tensor<OHWI, DataType::kFloat32> values;
+    values.shape = info.scale_shape;
+    values.data = ::litert::ml_drift::ReadBlockwiseV2WeightsParam(tflite_tensor,
+                                                                  param, info);
+    if (is_scale) {
+      RewriteDenormalScales(gpu_info_, create_info_, values.data.data(),
+                            values.data.size());
+    }
+    TensorDescriptor tensor_desc =
+        ScaleOrZeroPointToTensorDesc(gpu_info_, values, data_type);
+    param_shape = tensor_desc.GetBHWCShape();
+    ABSL_RETURN_IF_ERROR(create_tensor_func_(
+        tensor_desc, /*page_adjusted_offset=*/0,
+        /*release_data_callback=*/nullptr, tensor_it->second.weights));
+    ABSL_RETURN_IF_ERROR(TryStoringSerializedTensor(
+        *param_global_id, tensor_desc, /*is_quantization_param_tensor=*/true));
+  }
+
+  for (uint32_t consumer_op_id : weight_consumers) {
+    ABSL_ASSIGN_OR_RETURN(
+        ValueId value_id,
+        AddInputNode(*param_global_id, param_shape, consumer_op_id, data_type));
+    (*external_tensors)[value_id] = GlobalId::BuildParamId(*param_global_id);
   }
   return absl::OkStatus();
 }
@@ -1412,30 +1442,26 @@ absl::StatusOr<ValueId> SharedMemoryManager::AddInputWithData(
 
   const BHWC bhwc_shape(1, 1, 1, shape.v);
   std::unique_ptr<GpuSpatialTensor> weights;
-  TensorDescriptor tensor_desc;
-  bool should_insert_into_cache = false;
-  if (data == nullptr) {
-    TensorDescriptor serialized_tensor_desc;
-    bool serialized_tensor_found =
-        serialization_cache_ &&
-        serialization_cache_
-            ->LookUp(global_tensor_id,
-                     /*is_quantization_param_tensor=*/true,
-                     serialized_tensor_desc)
-            .ok();
-    if (!serialized_tensor_found) {
+  bool restored = false;
+  if (TryRestoringSerializedTensor(global_tensor_id, weights,
+                                   /*is_quantization_param_tensor=*/true)
+          .ok()) {
+    if (weights != nullptr &&
+        weights->GetDescriptor().GetDataType() == data_type &&
+        weights->GetDescriptor().GetBHWCShape() == bhwc_shape) {
+      restored = true;
+    } else {
+      weights.reset();
+    }
+  }
+  if (!restored) {
+    if (data == nullptr) {
       return absl::InvalidArgumentError(
           "Tensor was not found in the cache and the data pointer is null so "
           "there is nothing to upload.");
     }
-    // If the tensor was prepacked and serialized previously, restore it from
-    // the serialized data.
-    ABSL_RETURN_IF_ERROR(
-        create_tensor_func_(serialized_tensor_desc, /*page_adjusted_offset=*/0,
-                            /*release_data_callback=*/nullptr, weights));
-  } else {
-    tensor_desc =
-        TensorDescriptor(data_type, create_info_.storage_type, Layout::kLinear);
+    TensorDescriptor tensor_desc(data_type, create_info_.storage_type,
+                                 Layout::kLinear);
     tensor_desc.SetBHWCShape(bhwc_shape);
     ABSL_RETURN_IF_ERROR(tensor_desc.UpdateToSupportedStorageType(
         gpu_info_, tensor_desc.GetBHWCShape()));
@@ -1444,15 +1470,9 @@ absl::StatusOr<ValueId> SharedMemoryManager::AddInputWithData(
     ABSL_RETURN_IF_ERROR(
         create_tensor_func_(tensor_desc, /*page_adjusted_offset=*/0,
                             /*release_data_callback=*/nullptr, weights));
-    should_insert_into_cache = !weights_manager_ && serialization_cache_ &&
-                               serialization_cache_->IsReadyForInsert();
-  }
-
-  // If serialization is enabled, store the prepacked tensor descriptor.
-  if (should_insert_into_cache) {
-    ABSL_RETURN_IF_ERROR(serialization_cache_->Insert(
-        global_tensor_id,
-        /*is_quantization_param_tensor=*/true, tensor_desc));
+    // If serialization is enabled, store the prepacked tensor descriptor.
+    ABSL_RETURN_IF_ERROR(TryStoringSerializedTensor(
+        global_tensor_id, tensor_desc, /*is_quantization_param_tensor=*/true));
   }
 
   // Defer graph mutation and map insertion until lookup/creation succeeds so a
@@ -1487,6 +1507,18 @@ absl::StatusOr<ValueId> SharedMemoryManager::AddScaleNodeWithData(
       ValueId local_value_id,
       AddInputNode(global_tensor_id, bhwc_shape, consumer_op_id, data_type));
 
+  if (TryRestoringSerializedTensor(global_tensor_id, tensor_it->second.weights,
+                                   /*is_quantization_param_tensor=*/true)
+          .ok()) {
+    return local_value_id;
+  }
+
+  if (data == nullptr) {
+    return absl::InvalidArgumentError(
+        "Blockwise scale tensor was not found in the cache and the data "
+        "pointer is null so there is nothing to upload.");
+  }
+
   Tensor<OHWI, DataType::kFloat32> scale_values;
   scale_values.data.resize(shape.DimensionsProduct());
   for (int i = 0; i < shape.DimensionsProduct(); ++i) {
@@ -1499,6 +1531,8 @@ absl::StatusOr<ValueId> SharedMemoryManager::AddScaleNodeWithData(
   ABSL_RETURN_IF_ERROR(create_tensor_func_(
       tensor_desc, /*page_adjusted_offset=*/0,
       /*release_data_callback=*/nullptr, tensor_it->second.weights));
+  ABSL_RETURN_IF_ERROR(TryStoringSerializedTensor(
+      global_tensor_id, tensor_desc, /*is_quantization_param_tensor=*/true));
   return local_value_id;
 }
 
@@ -1633,7 +1667,24 @@ absl::Status SharedMemoryManager::RetrieveTensorWithScaleAndZeroPoint(
           const uint32_t sum_i_global_id = next_const_tensor_id_ + 1;
 
           ValueId weights_sum_i_value_id;
-          if (weights_manager_) {
+          TensorDescriptor serialized_tensor_desc;
+          const bool serialized_tensor_found =
+              serialization_cache_ &&
+              serialization_cache_
+                  ->LookUp(sum_i_global_id,
+                           /*is_quantization_param_tensor=*/true,
+                           serialized_tensor_desc)
+                  .ok() &&
+              serialized_tensor_desc.GetDataType() == DataType::kInt32 &&
+              serialized_tensor_desc.GetBHWCShape() == weights_sum_i_bhwc_shape;
+          if (serialized_tensor_found) {
+            next_const_tensor_id_ = sum_i_global_id;
+            shared_tensor.weights_sum_i_global_tensor_id = sum_i_global_id;
+            ABSL_ASSIGN_OR_RETURN(
+                weights_sum_i_value_id,
+                AddInputWithData<int32_t>(sum_i_global_id, weights_sum_i_shape,
+                                          fc_op_id, nullptr, DataType::kInt32));
+          } else if (weights_manager_) {
             next_const_tensor_id_ = sum_i_global_id;
             shared_tensor.weights_sum_i_global_tensor_id = sum_i_global_id;
             ABSL_ASSIGN_OR_RETURN(
@@ -1657,19 +1708,8 @@ absl::Status SharedMemoryManager::RetrieveTensorWithScaleAndZeroPoint(
                 tflite_tensor.data.int8);
 
           } else {
-            TensorDescriptor serialized_tensor_desc;
-            bool serialized_tensor_found =
-                serialization_cache_ &&
-                serialization_cache_
-                    ->LookUp(sum_i_global_id,
-                             /*is_quantization_param_tensor=*/true,
-                             serialized_tensor_desc)
-                    .ok() &&
-                serialized_tensor_desc.GetDataType() == DataType::kInt32 &&
-                serialized_tensor_desc.GetBHWCShape() ==
-                    weights_sum_i_bhwc_shape;
             if (shared_tensor.weights_sum_i.data.empty() &&
-                !serialized_tensor_found && !has_prepacked_tflite_tensors_ &&
+                !has_prepacked_tflite_tensors_ &&
                 tflite_tensor.data.int8 != nullptr) {
               // If we do not have the weights_sum_i cached in RAM and it was
               // not serialized, calculate it here.
@@ -1677,20 +1717,16 @@ absl::Status SharedMemoryManager::RetrieveTensorWithScaleAndZeroPoint(
                   CalculateWeightsSumI(tflite_tensor, shared_const_shape,
                                        &shared_tensor.weights_sum_i));
             }
-            if (!serialized_tensor_found &&
-                shared_tensor.weights_sum_i.data.empty()) {
+            if (shared_tensor.weights_sum_i.data.empty()) {
               continue;
             }
             next_const_tensor_id_ = sum_i_global_id;
             shared_tensor.weights_sum_i_global_tensor_id = sum_i_global_id;
-            const int32_t* weights_sum_i_data =
-                serialized_tensor_found
-                    ? nullptr
-                    : shared_tensor.weights_sum_i.data.data();
             ABSL_ASSIGN_OR_RETURN(
                 weights_sum_i_value_id,
                 AddInputWithData(sum_i_global_id, weights_sum_i_shape, fc_op_id,
-                                 weights_sum_i_data, DataType::kInt32));
+                                 shared_tensor.weights_sum_i.data.data(),
+                                 DataType::kInt32));
           }
           (*external_tensors)[weights_sum_i_value_id] = GlobalId::BuildParamId(
               shared_tensor.weights_sum_i_global_tensor_id.value());
@@ -1884,6 +1920,21 @@ absl::Status SharedMemoryManager::CreateSharedTensor(
         shared_tflite_tensor.oi_transposed);
   }
 
+  if ((tensor.quantization.type ==
+           TfLiteQuantizationType::kTfLiteBlockwiseQuantization ||
+       tensor.quantization.type ==
+           TfLiteQuantizationType::kTfLiteBlockwiseQuantizationV2) &&
+      shared_tflite_tensor.dequant_forced) {
+    return absl::UnimplementedError(
+        "Enforce dequant Block-wise quantized weights is not supported yet.");
+  }
+
+  if (TryRestoringSerializedTensor(global_tensor_id, gpu_spatial_tensor).ok()) {
+    graph_adapter_->SetValueType(
+        shared_tensor_id, gpu_spatial_tensor->GetDescriptor().GetDataType());
+    return absl::OkStatus();
+  }
+
   // If weights tensor is quantized, dequantize it. Otherwise it is float and we
   // just grab the pointer.
   std::vector<float> dequantized_weight;
@@ -1894,13 +1945,6 @@ absl::Status SharedMemoryManager::CreateSharedTensor(
     dequantized_weight.resize(tflite::NumElements(&tensor));
     ::litert::ml_drift::CopyData(tensor, &dequantized_weight[0]);
     weights_data_ptr = dequantized_weight.data();
-  } else if ((tensor.quantization.type ==
-                  TfLiteQuantizationType::kTfLiteBlockwiseQuantization ||
-              tensor.quantization.type ==
-                  TfLiteQuantizationType::kTfLiteBlockwiseQuantizationV2) &&
-             shared_tflite_tensor.dequant_forced) {
-    return absl::UnimplementedError(
-        "Enforce dequant Block-wise quantized weights is not supported yet.");
   }
 
   // Initialize tensor descriptor and upload data.
@@ -1933,9 +1977,11 @@ absl::Status SharedMemoryManager::CreateSharedTensor(
   }
 
   graph_adapter_->UploadTensorData(tensor, weights_data_ptr, tensor_desc);
-  return create_tensor_func_(tensor_desc, /*page_adjusted_offset=*/0,
-                             /*release_data_callback=*/nullptr,
-                             gpu_spatial_tensor);
+  ABSL_RETURN_IF_ERROR(create_tensor_func_(tensor_desc,
+                                           /*page_adjusted_offset=*/0,
+                                           /*release_data_callback=*/nullptr,
+                                           gpu_spatial_tensor));
+  return TryStoringSerializedTensor(global_tensor_id, tensor_desc);
 }
 
 absl::Status SharedMemoryManager::CreateMoeExpertsBlockScaleTensor(
