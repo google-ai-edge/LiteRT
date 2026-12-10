@@ -1246,6 +1246,34 @@ cc_library(
 )
 
 cc_library(
+    name = "pack_split",
+    testonly = True,
+    hdrs = ["pack_split.h"],
+    deps = [
+        ":common",
+        ":graph_helpers",
+        "//litert/c:litert_common",
+        "//litert/c:litert_op_code",
+        "//litert/cc:litert_element_type",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_layout",
+        "//litert/cc:litert_macros",
+        "//litert/cc/internal:litert_detail",
+        "//litert/cc/internal:litert_rng",
+        "//litert/core/model",
+        "//litert/core/model:ops_pack",
+        "//litert/core/model:ops_split",
+        "//litert/core/model:ops_unpack",
+        "//tensor",
+        "//tensor:arithmetic",
+        "//tensor:datatypes",
+        "//tensor/backends/tflite:arithmetic_tflite",
+        "//tflite/converter/schema:schema_fbs",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_library(
     name = "quantize_cast",
     testonly = True,
     hdrs = ["quantize_cast.h"],
@@ -1314,6 +1342,7 @@ cc_test(
         ":graph_helpers",
         ":indexing",
         ":logical_bitwise",
+        ":pack_split",
         ":quantize_cast",
         ":reduction",
         ":shape_manip",
@@ -1362,6 +1391,7 @@ cc_library(
         ":logical_bitwise",
         ":mean",
         ":moe_experts",
+        ":pack_split",
         ":pad",
         ":pooling",
         ":qkv_norm_rope",

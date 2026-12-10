@@ -35,6 +35,7 @@
 #include "litert/ats/register_logical_bitwise.h"
 #include "litert/ats/register_mean.h"
 #include "litert/ats/register_one_hot.h"
+#include "litert/ats/register_pack_split.h"
 #include "litert/ats/register_pad.h"
 #include "litert/ats/register_pooling.h"
 #include "litert/ats/register_quantize_cast.h"
@@ -75,6 +76,7 @@ void RegisterSingleOpsImpl(const AtsConf& options, size_t& test_id,
   RegisterLogicalBitwise(options, test_id, /*iters=*/10, cap);
   RegisterPooling(options, test_id, /*iters=*/10, cap);
   RegisterOneHot(options, test_id, /*iters=*/10, cap);
+  RegisterPackSplit(options, test_id, /*iters=*/10, cap);
   RegisterReshape(options, test_id, /*iters=*/10, cap);
   RegisterShapeManip(options, test_id, /*iters=*/10, cap);
   RegisterPad(options, test_id, /*iters=*/10, cap);

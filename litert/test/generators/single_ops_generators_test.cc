@@ -41,6 +41,7 @@
 #include "litert/test/generators/graph_helpers.h"
 #include "litert/test/generators/indexing.h"
 #include "litert/test/generators/logical_bitwise.h"
+#include "litert/test/generators/pack_split.h"
 #include "litert/test/generators/quantize_cast.h"
 #include "litert/test/generators/reduction.h"
 #include "litert/test/generators/shape_manip.h"
@@ -76,12 +77,26 @@ SimpleBuffer MakeBuffer(absl::Span<const Layout::Dim> dims,
 }
 
 // Allocates output buffers matching `gen`'s signature, executes
-// `gen.Reference(inputs, outputs)`, and returns the single output buffer.
-Expected<SimpleBuffer> RunSingleOutputReference(const TestGraph& gen,
-                                                const VarBuffers& inputs) {
+// `gen.Reference(inputs, outputs)`, and returns all output buffers.
+Expected<VarBuffers> RunMultiOutputReference(const TestGraph& gen,
+                                             const VarBuffers& inputs) {
   const LiteRtSubgraphT& sg = gen.Graph().Subgraph(0);
   Expected<VarBuffers> outputs =
       SimpleBuffer::LikeSignature(sg.Outputs().begin(), sg.Outputs().end());
+  if (!outputs) {
+    return outputs.Error();
+  }
+  if (Expected<void> status = gen.Reference(inputs, *outputs); !status) {
+    return status.Error();
+  }
+  return outputs;
+}
+
+// Allocates output buffers matching `gen`'s signature, executes
+// `gen.Reference(inputs, outputs)`, and returns the single output buffer.
+Expected<SimpleBuffer> RunSingleOutputReference(const TestGraph& gen,
+                                                const VarBuffers& inputs) {
+  Expected<VarBuffers> outputs = RunMultiOutputReference(gen, inputs);
   if (!outputs) {
     return outputs.Error();
   }
@@ -89,14 +104,11 @@ Expected<SimpleBuffer> RunSingleOutputReference(const TestGraph& gen,
     return Unexpected(kLiteRtStatusErrorInvalidArgument,
                       "Expected a single output tensor.");
   }
-  if (Expected<void> status = gen.Reference(inputs, *outputs); !status) {
-    return status.Error();
-  }
   return std::move((*outputs)[0]);
 }
 
 // Smoke-tests `Gen::Create(rng)` -> `MakeInputs` -> `Reference` with a fixed
-// seed.
+// seed (works for both single-output and multi-output generators).
 template <typename Gen>
 Expected<void> RunRandomizedRoundTrip(int seed) {
   std::mt19937 rng(seed);
@@ -110,9 +122,9 @@ Expected<void> RunRandomizedRoundTrip(int seed) {
   if (!inputs) {
     return inputs.Error();
   }
-  Expected<SimpleBuffer> output = RunSingleOutputReference(**gen, *inputs);
-  if (!output) {
-    return output.Error();
+  Expected<VarBuffers> outputs = RunMultiOutputReference(**gen, *inputs);
+  if (!outputs) {
+    return outputs.Error();
   }
   return {};
 }
@@ -634,6 +646,36 @@ TEST(SingleOpsGeneratorsTest, LogicalOrExportsOpAndBroadcastsReference) {
   LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
                               RunSingleOutputReference(*gen, inputs));
   EXPECT_THAT(output.AsView<bool>().data, ElementsAre(true, true, false, true));
+}
+
+TEST(SingleOpsGeneratorsTest, PackPreservesExplicitInputNames) {
+  using Gen = Pack<SizeC<1>, int32_t, SizeC<0>>;
+  typename Gen::Params params;
+  params.input_shape = {2};
+
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+
+  const LiteRtSubgraphT& sg = gen->Graph().Subgraph(0);
+  ASSERT_EQ(sg.Ops().size(), 1);
+  EXPECT_EQ(sg.Op(0).OpCode(), kLiteRtOpCodeTflPack);
+  ASSERT_EQ(sg.Inputs().size(), 2);
+  EXPECT_EQ(sg.Inputs()[0]->Name(), "input_0");
+  EXPECT_EQ(sg.Inputs()[1]->Name(), "input_1");
+}
+
+TEST(SingleOpsGeneratorsTest, PackReferenceStacksInputsAlongAxisZero) {
+  using Gen = Pack<SizeC<1>, int32_t, SizeC<0>>;
+  typename Gen::Params params;
+  params.input_shape = {2};
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+  VarBuffers inputs;
+  inputs.push_back(MakeBuffer<int32_t>({2}, {10, 20}));
+  inputs.push_back(MakeBuffer<int32_t>({2}, {30, 40}));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(SimpleBuffer output,
+                              RunSingleOutputReference(*gen, inputs));
+
+  EXPECT_THAT(output.AsView<int32_t>().data, ElementsAre(10, 20, 30, 40));
 }
 
 TEST(SingleOpsGeneratorsTest, BroadcastToExportsVersion2Op) {
@@ -1426,6 +1468,106 @@ TEST(SingleOpsGeneratorsTest, StridedSliceShrinkDropsShrunkAxis) {
   EXPECT_THAT(output.AsView<int32_t>().data, ElementsAre(40, 50, 60));
 }
 
+TEST(SingleOpsGeneratorsTest, UnpackExportsTwoOutputsAndValidatesAxisSize) {
+  using Gen = Unpack<SizeC<2>, int32_t, SizeC<0>>;
+  typename Gen::Params params;
+  params.input_shape = {2, 3};
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+  VarBuffers inputs;
+  inputs.push_back(MakeBuffer<int32_t>({2, 3}, {1, 2, 3, 4, 5, 6}));
+
+  const LiteRtSubgraphT& sg = gen->Graph().Subgraph(0);
+  ASSERT_EQ(sg.Ops().size(), 1);
+  EXPECT_EQ(sg.Op(0).OpCode(), kLiteRtOpCodeTflUnpack);
+  ASSERT_EQ(sg.Outputs().size(), 2);
+  LITERT_ASSERT_OK_AND_ASSIGN(VarBuffers outputs,
+                              RunMultiOutputReference(*gen, inputs));
+  ASSERT_EQ(outputs.size(), 2);
+  EXPECT_THAT(outputs[0].AsView<int32_t>().data, ElementsAre(1, 2, 3));
+  EXPECT_THAT(outputs[1].AsView<int32_t>().data, ElementsAre(4, 5, 6));
+
+  typename Gen::Params bad;
+  bad.input_shape = {3, 3};
+  EXPECT_THAT(Gen::Create(bad), IsError(kLiteRtStatusErrorInvalidArgument));
+
+  typename Gen::Params unit_axis;
+  unit_axis.input_shape = {1, 4};
+  Gen direct_gen(unit_axis, nullptr);
+  VarBuffers bad_inputs;
+  bad_inputs.push_back(MakeBuffer<int32_t>({1, 4}, {1, 2, 3, 4}));
+  VarBuffers bad_outputs;
+  bad_outputs.push_back(MakeBuffer<int32_t>({2}, {0, 0}));
+  bad_outputs.push_back(MakeBuffer<int32_t>({2}, {0, 0}));
+  EXPECT_THAT(direct_gen.Reference(bad_inputs, bad_outputs),
+              IsError(kLiteRtStatusErrorInvalidArgument));
+}
+
+TEST(SingleOpsGeneratorsTest, SplitExportsTwoEqualOutputsAndRejectsOddAxis) {
+  using Gen = Split<SizeC<2>, int32_t, SizeC<1>>;
+  typename Gen::Params params;
+  params.input_shape = {2, 4};
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+  VarBuffers inputs;
+  inputs.push_back(MakeBuffer<int32_t>({2, 4}, {1, 2, 3, 4, 5, 6, 7, 8}));
+
+  const LiteRtSubgraphT& sg = gen->Graph().Subgraph(0);
+  ASSERT_EQ(sg.Ops().size(), 1);
+  EXPECT_EQ(sg.Op(0).OpCode(), kLiteRtOpCodeTflSplit);
+  LITERT_ASSERT_OK_AND_ASSIGN(VarBuffers outputs,
+                              RunMultiOutputReference(*gen, inputs));
+  ASSERT_EQ(outputs.size(), 2);
+  EXPECT_THAT(outputs[0].AsView<int32_t>().data, ElementsAre(1, 2, 5, 6));
+  EXPECT_THAT(outputs[1].AsView<int32_t>().data, ElementsAre(3, 4, 7, 8));
+
+  typename Gen::Params bad;
+  bad.input_shape = {2, 3};
+  EXPECT_THAT(Gen::Create(bad), IsError(kLiteRtStatusErrorInvalidArgument));
+}
+
+TEST(SingleOpsGeneratorsTest, SplitVExportsUnequalSplitsAndValidatesSum) {
+  using Gen = SplitV<SizeC<2>, int32_t, SizeC<1>>;
+  typename Gen::Params params;
+  params.input_shape = {2, 3};
+  params.split_sizes = {1, 2};
+  LITERT_ASSERT_OK_AND_ASSIGN(Gen::Ptr gen, Gen::Create(params));
+  VarBuffers inputs;
+  inputs.push_back(MakeBuffer<int32_t>({2, 3}, {1, 2, 3, 4, 5, 6}));
+
+  const LiteRtSubgraphT& sg = gen->Graph().Subgraph(0);
+  ASSERT_EQ(sg.Ops().size(), 1);
+  EXPECT_EQ(sg.Op(0).OpCode(), kLiteRtOpCodeTflSplitV);
+  EXPECT_THAT(GetOpVersion(gen->Graph(), sg.Op(0)), IsOkAndHolds(1));
+  LITERT_ASSERT_OK_AND_ASSIGN(VarBuffers outputs,
+                              RunMultiOutputReference(*gen, inputs));
+  ASSERT_EQ(outputs.size(), 2);
+  EXPECT_THAT(outputs[0].AsView<int32_t>().data, ElementsAre(1, 4));
+  EXPECT_THAT(outputs[1].AsView<int32_t>().data, ElementsAre(2, 3, 5, 6));
+
+  typename Gen::Params bad;
+  bad.input_shape = {2, 3};
+  bad.split_sizes = {2, 2};
+  EXPECT_THAT(Gen::Create(bad), IsError(kLiteRtStatusErrorInvalidArgument));
+}
+
+TEST(SingleOpsGeneratorsTest, SplitVOpVersionMatchesElementType) {
+  auto check_version = [](auto tag, int32_t expected_version) {
+    using T = decltype(tag);
+    using Gen = SplitV<SizeC<2>, T, SizeC<1>>;
+    typename Gen::Params params;
+    params.input_shape = {2, 3};
+    params.split_sizes = {1, 2};
+    LITERT_ASSERT_OK_AND_ASSIGN(typename Gen::Ptr gen, Gen::Create(params));
+    const LiteRtSubgraphT& sg = gen->Graph().Subgraph(0);
+    ASSERT_EQ(sg.Ops().size(), 1);
+    EXPECT_EQ(sg.Op(0).OpCode(), kLiteRtOpCodeTflSplitV);
+    EXPECT_THAT(GetOpVersion(gen->Graph(), sg.Op(0)),
+                IsOkAndHolds(expected_version));
+  };
+  check_version(float{}, 1);
+  check_version(int8_t{}, 2);
+  check_version(int16_t{}, 1);
+}
+
 TEST(SingleOpsGeneratorsTest, ExpandDimsExportsCopiesDataAndValidatesBounds) {
   using Gen = ExpandDims<SizeC<2>, int32_t>;
   typename Gen::Params params;
@@ -1569,6 +1711,17 @@ TEST(SingleOpsGeneratorsTest, RandomizedRoundTripsCoverIndexing) {
   EXPECT_THAT(
       (RunRandomizedRoundTrip<StridedSlice<SizeC<2>, float, SizeC<1>>>(34)),
       IsOk());
+}
+
+TEST(SingleOpsGeneratorsTest, RandomizedRoundTripsCoverPackSplit) {
+  EXPECT_THAT((RunRandomizedRoundTrip<Pack<SizeC<2>, float, SizeC<1>>>(37)),
+              IsOk());
+  EXPECT_THAT((RunRandomizedRoundTrip<Unpack<SizeC<2>, float, SizeC<0>>>(38)),
+              IsOk());
+  EXPECT_THAT((RunRandomizedRoundTrip<Split<SizeC<2>, float, SizeC<1>>>(39)),
+              IsOk());
+  EXPECT_THAT((RunRandomizedRoundTrip<SplitV<SizeC<2>, float, SizeC<1>>>(40)),
+              IsOk());
 }
 }  // namespace
 }  // namespace litert::testing

@@ -138,16 +138,23 @@ XNNPACK_DONT_REGISTER = [
     "tfl\\.gather([{]|_nd)",
     "tfl\\.leaky_relu.*_i16",  # XNNPACK LeakyRelu supports FP32 and INT8, not INT16
     "tfl\\.logical_",  # XNNPACK does not support LogicalAnd / LogicalOr / LogicalNot
+    # TODO(b/595281016): Re-enable once XNNPACK supports Pack.
+    "tfl\\.pack[{]",
     "tfl\\.quantize.*_i16",  # XNNPACK Quantize does not support INT16
     "tfl\\.reduce_(all|any)",  # XNNPACK does not support ReduceAll / ReduceAny
     "tfl\\.reverse_v2",  # XNNPACK does not support ReverseV2
     "tfl\\.right_shift",  # XNNPACK does not support RightShift
+    # TODO(b/595281016): Re-enable once XNNPACK supports INT16 Split and SplitV.
+    "tfl\\.split[{].*_i16",
+    "tfl\\.split_v",
     "tfl\\.squeeze",  # XNNPACK does not support Squeeze
     # TODO(b/595243346): Re-enable once XNNPACK StridedSlice supports non-unit strides, shrink_axis_mask != 0, and INT16.
     "StridedSliceNonUnit",
     "StridedSliceShrink",
     "StridedSliceUnitStride.*_i16",
     "tfl\\.tile",  # XNNPACK does not support Tile
+    # TODO(b/595281016): Re-enable once XNNPACK supports Unpack.
+    "tfl\\.unpack",
 ]
 
 YNNPACK_MODELS_DONT_REGISTER = [
@@ -224,14 +231,21 @@ YNNPACK_DONT_REGISTER = [
     "tfl\\.floor_mod",  # YNNPACK does not support FloorMod
     "tfl\\.leaky_relu.*_i16",  # YNNPACK LeakyRelu does not support INT16
     "tfl\\.logical_",  # YNNPACK does not support LogicalAnd / LogicalOr / LogicalNot
+    # TODO(b/595281267): Re-enable once YNNPACK supports Pack.
+    "tfl\\.pack[{]",
     "tfl\\.prelu.*_i16",  # YNNPACK PRelu does not support INT16
     "tfl\\.quantize.*(_i16|[(][^)]*_i8[^)]*[)]->[(][^)]*_i8)",  # YNNPACK Quantize only supports f32->i8
     "tfl\\.reduce_(all|any)",  # YNNPACK does not support ReduceAll / ReduceAny
     "tfl\\.reverse_v2",  # YNNPACK does not support ReverseV2
     "tfl\\.right_shift",  # YNNPACK does not support RightShift
+    # TODO(b/595281267): Re-enable once YNNPACK supports INT16 Split and SplitV.
+    "tfl\\.split[{].*_i16",
+    "tfl\\.split_v",
     "tfl\\.squeeze",  # YNNPACK does not support Squeeze
     # TODO(b/595243681): Re-enable once YNNPACK StridedSlice supports INT16 and shrink_axis_mask=1.
     "tfl\\.strided_slice.*(_i16|shrink_axis_mask=1)",
+    # TODO(b/595281267): Re-enable once YNNPACK supports Unpack.
+    "tfl\\.unpack",
 ]
 
 BUILTIN_MODELS_DONT_REGISTER = [
@@ -387,6 +401,12 @@ WEBGPU_BASE_DONT_REGISTER = [
     "tfl[.]gather_nd",
     "tfl[.]strided_slice.*shrink_axis_mask=1",
     "tfl[.]strided_slice.*f32",
+    # TODO(b/595280761): Re-enable once ML Drift GPU supports INT16 Unpack, quantized Split/SplitV, and FP32 Pack/Unpack/Split/SplitV under kExact.
+    "tfl[.]pack[{].*f32",
+    "tfl[.]unpack[{].*f32",
+    "tfl[.]unpack[{].*_i16<",
+    "tfl[.]split[{]",
+    "tfl[.]split_v",
     "5d",
     "6d",
     "7d",
@@ -556,6 +576,8 @@ QUALCOMM_DONT_REGISTER = [
     "tfl[.]arg_min[{][^}]*[}][(][1-8]d_(i16|i32)<",  # Qualcomm QNN ArgMin does not support INT16 or INT32 inputs
     "tfl[.]cast.*_i8<",  # Qualcomm QNN Cast does not support INT8 conversions
     "tfl[.]floor_div.*[(][1-8]d_i32<",  # Qualcomm QNN does not support INT32 FloorDiv
+    # TODO(b/595281153): Re-enable once Qualcomm QNN Pack supports INT16.
+    "tfl[.]pack.*_i16<",
     "tfl[.]squeeze.*_i16<",  # Qualcomm QNN Squeeze does not support INT16
     "tfl[.]tile.*_i16<",  # Qualcomm QNN Tile does not support INT16
 ]
@@ -570,6 +592,10 @@ QUALCOMM_RUN_DONT_REGISTER = [
     "tfl[.]gather[{]axis=2,batch_dims=0[}][(]3d_i8,2d_i32_cst[)]",
     # TODO(b/595243314): Re-enable once Qualcomm QNN FP32 Gather/GatherNd meets kExact under FP16 execution.
     "tfl[.]gather.*f32",
+    # TODO(b/595281153): Re-enable once Qualcomm QNN FP32 Pack/Unpack/Split/SplitV meets kExact under FP16 execution.
+    "tfl[.]pack.*f32",
+    "tfl[.]unpack.*f32",
+    "tfl[.]split(_v)?[{].*f32",
     "tfl[.]expand_dims.*f32",  # Qualcomm QNN executes f32 ExpandDims in FP16 precision, failing kExact byte comparison
     "tfl[.]squeeze.*f32",  # Qualcomm QNN executes f32 Squeeze in FP16 precision, failing kExact byte comparison
     "tfl[.]tile.*f32",  # Qualcomm QNN executes f32 Tile in FP16 precision, failing kExact byte comparison
@@ -755,6 +781,10 @@ litert_define_ats(
 #     "tfl[.]broadcast_to.*f32",  # Google Tensor NPU executes f32 BroadcastTo in BF16 precision, failing kExact byte comparison
 #     # TODO(b/595243172): Re-enable once Google Tensor NPU FP32 Gather/GatherNd meets kExact under BF16 execution.
 #     "tfl[.]gather(_nd)?[{].*f32",
+#     # TODO(b/595280000): Re-enable once Google Tensor NPU FP32 Pack/Unpack/Split/SplitV meets kExact under BF16 execution.
+#     "tfl[.]pack[{].*f32",
+#     "tfl[.]unpack[{].*f32",
+#     "tfl[.]split(_v)?[{].*f32",
 #     "average_pool_2d.*padding=SAME",  # Google Tensor NPU SAME-padded AveragePool2d border divisor / BF16 rounding divergence
 # ]
 #
@@ -948,6 +978,9 @@ MEDIATEK_DONT_REGISTER = [
     # TODO(b/595243959): Re-enable once MediaTek NeuroPilot supports Gather, GatherNd, and ATS StridedSlice configurations.
     "tfl[.]gather(_nd)?[{]",
     "tfl[.]strided_slice",
+    # TODO(b/595284397): Re-enable once MediaTek NeuroPilot supports Pack and SplitV.
+    "tfl[.]pack",
+    "tfl[.]split_v",
     "tfl[.]expand_dims",  # MediaTek NeuroPilot does not support ExpandDims
     "tfl[.]squeeze",  # MediaTek NeuroPilot does not support Squeeze
     "tfl[.]reverse_v2",  # MediaTek NeuroPilot does not support ReverseV2
@@ -979,6 +1012,9 @@ MEDIATEK_RUN_DONT_REGISTER = [
     "Transpose.*f32",  # MediaTek NeuroPilot relaxes FP32 to FP16 on device, failing kExact byte comparison
     "Slice.*f32",  # MediaTek NeuroPilot relaxes FP32 to FP16 on device, failing kExact byte comparison
     "tfl[.]tile.*f32",  # MediaTek NeuroPilot relaxes FP32 to FP16 on device, failing kExact byte comparison
+    # TODO(b/595281943): Re-enable once MediaTek NeuroPilot FP32 Unpack/Split meets kExact under FP16 execution.
+    "tfl[.]unpack[{].*f32",
+    "tfl[.]split[{].*f32",
     "Softmax.*[234]d_f16",  # MediaTek APU FP16 Softmax numerical precision divergence
     "DequantizePerChannel",  # MediaTek APU per-channel Dequantize produces numerical mismatches at runtime
 ]
@@ -1205,6 +1241,15 @@ litert_define_ats(
         "tfl[.]strided_slice.*f32",
         # TODO(b/595255999): Re-enable once ML Drift OpenCL no longer hangs on INT16 StridedSlice on Qualcomm S24 (Adreno 750) (see also b/593837003, b/593863207).
         "tfl[.]strided_slice.*_i16",
+        # TODO(b/595280761): Re-enable once ML Drift GPU supports INT16 Unpack, quantized Split/SplitV, and FP32 Pack/Unpack/Split/SplitV under kExact.
+        "tfl[.]pack[{].*f32",
+        # TODO(b/593863207): Re-enable once ML Drift OpenCL no longer hangs on INT16 Pack on Qualcomm S22/S24 (Adreno 730/750).
+        "tfl[.]pack[{].*_i16<",
+        # TODO(b/595280761): Re-enable once ML Drift GPU supports INT16 Unpack, quantized Split/SplitV, and FP32 Unpack/Split/SplitV under kExact.
+        "tfl[.]unpack[{].*f32",
+        "tfl[.]unpack[{].*_i16<",
+        "tfl[.]split[{]",
+        "tfl[.]split_v",
         "5d",  # OpenCL delegate only supports up to 4D tensor layouts
         "6d",  # OpenCL delegate only supports up to 4D tensor layouts
         "7d",  # OpenCL delegate only supports up to 4D tensor layouts
@@ -1268,6 +1313,10 @@ INTEL_OPENVINO_DONT_REGISTER = [
     "tfl[.]reverse_v2.*[(]4d_f32<",
     # TODO(b/593862995): Re-enable once OpenVINO NPU vpux-compiler compiles 3D INT32 Gather (axis=1) without 0x78000004.
     "tfl[.]gather[{]axis=1,batch_dims=0[}][(]3d_i32,1d_i32_cst[)]",
+    # TODO(b/595280998): Re-enable once Intel OpenVINO plugin supports SplitV.
+    "tfl[.]split_v",
+    # TODO(b/593862994): Re-enable once OpenVINO NPU vpux-compiler compiles 4D INT16 Unpack (axis=0) without 0x78000004.
+    "tfl[.]unpack[{]num=2,axis=0[}][(]4d_i16[)]",
     "tfl[.]right_shift",  # OpenVINO plugin does not support RightShift
     "tfl[.]squeeze",  # OpenVINO plugin does not support Squeeze
     "hf_all_minilm_l6_v2",
@@ -1287,6 +1336,8 @@ INTEL_OPENVINO_RUN_DONT_REGISTER = [
     "tfl[.]broadcast_to.*f32",  # Intel NPU executes f32 BroadcastTo in FP16 precision, failing kExact byte comparison
     # TODO(b/595243606): Re-enable once Intel OpenVINO NPU FP32 Gather/GatherNd meets kExact under FP16 execution.
     "tfl[.]gather(_nd)?[{].*f32",
+    # TODO(b/595280998): Re-enable once Intel OpenVINO NPU FP32 Pack/Unpack/Split meets kExact under FP16 execution.
+    "tfl[.](pack|unpack|split)[{].*f32",
     "FullyConnected.*(i4|i8)",  # Intel NPU quantized INT4/INT8 FullyConnected exhibits dequantization rounding divergence
     "Pooling.*padding=SAME",  # Intel NPU SAME-padded pooling exhibits boundary padding rounding divergence
     # TODO(b/593534503): Re-enable once Intel OpenVINO NPU JIT/runtime handles quantized LeakyRelu (i8/i16) and Prelu accurately.
@@ -1428,6 +1479,9 @@ litert_define_ats(
 #     # TODO(b/595242710): Re-enable once Apple CoreAI compiler supports GATHER and STRIDED_SLICE.
 #     "tfl[.]gather[{]",
 #     "tfl[.]prelu",  # Apple CoreAI compiler does not support PRELU
+#     # TODO(b/595281268): Re-enable once Apple CoreAI compiler supports SPLIT and SPLIT_V.
+#     "tfl[.]split[{]",
+#     "tfl[.]split_v",
 #     "tfl[.]squeeze",  # Apple CoreAI compiler does not support SQUEEZE
 #     # TODO(b/595242710): Re-enable once Apple CoreAI compiler supports STRIDED_SLICE.
 #     "tfl[.]strided_slice",
@@ -1491,6 +1545,9 @@ SAMSUNG_DONT_REGISTER = [
     "tfl[.]expand_dims",  # Samsung Exynos plugin does not support ExpandDims
     "tfl[.]squeeze",  # Samsung Exynos plugin does not support Squeeze
     "tfl[.]tile",  # Samsung Exynos plugin does not support Tile
+    # TODO(b/595280241): Re-enable once Samsung Exynos plugin supports Pack and SplitV.
+    "tfl[.]pack[{]",
+    "tfl[.]split_v",
 ]
 
 SAMSUNG_SOC_MODELS = {
@@ -1661,6 +1718,12 @@ litert_define_ats(
         "tfl[.]gather_nd",
         "tfl[.]strided_slice.*shrink_axis_mask=1",
         "tfl[.]strided_slice.*f32",
+        # TODO(b/595280761): Re-enable once ML Drift GPU supports INT16 Unpack, quantized Split/SplitV, and FP32 Pack/Unpack/Split/SplitV under kExact.
+        "tfl[.]pack[{].*f32",
+        "tfl[.]unpack[{].*f32",
+        "tfl[.]unpack[{].*_i16<",
+        "tfl[.]split[{]",
+        "tfl[.]split_v",
         "5d",
         "6d",
         "7d",
@@ -2000,6 +2063,7 @@ cc_library(
         ":register_logical_bitwise",
         ":register_mean",
         ":register_one_hot",
+        ":register_pack_split",
         ":register_pad",
         ":register_pooling",
         ":register_quantize_cast",
@@ -2406,6 +2470,23 @@ cc_library(
         "//litert/c:litert_op_code",
         "//litert/test/generators:common",
         "//litert/test/generators:logical_bitwise",
+    ],
+)
+
+cc_library(
+    name = "register_pack_split",
+    testonly = True,
+    srcs = ["register_pack_split.cc"],
+    hdrs = ["register_pack_split.h"],
+    copts = commandline_flag_copts(),
+    deps = [
+        ":compile_fixture",
+        ":configure",
+        ":inference_fixture",
+        ":register",
+        "//litert/cc/internal:litert_detail",
+        "//litert/test/generators:common",
+        "//litert/test/generators:pack_split",
     ],
 )
 
