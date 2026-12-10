@@ -15,7 +15,7 @@
 load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
 load("@build_bazel_rules_apple//apple:ios.bzl", "ios_framework")
 load("@build_bazel_rules_apple//apple:macos.bzl", "macos_dylib")
-load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library")
+load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library", "swift_test")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 
@@ -286,5 +286,22 @@ cc_test(
         ":dispatch_api_cc",
         "@com_google_absl//absl/cleanup",
         "@com_google_googletest//:gtest_main",
+    ],
+)
+
+swift_test(
+    name = "coreai_runtime_wrapper_test",
+    srcs = ["coreai_runtime_wrapper_test.swift"],
+    tags = [
+        "manual",
+        "nobuilder",
+        "notap",
+        "requires-mac-inputs:hard",
+    ],
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [
+        ":coreai_runtime_wrapper_swift",
+        # Dependency placeholder: apple_frameworks Foundation,
+        # Dependency placeholder: apple_frameworks XCTest,
     ],
 )

@@ -17,7 +17,7 @@ import Darwin
 import Foundation
 import IOSurface
 
-private struct BridgeError: Error, CustomStringConvertible {
+internal struct BridgeError: Error, CustomStringConvertible {
   let description: String
   init(_ description: String) { self.description = description }
 }
@@ -83,6 +83,166 @@ private func releaseHandle(_ handle: OpaquePointer?) {
   autoreleasepool {
     Unmanaged<AnyObject>.fromOpaque(UnsafeRawPointer(handle)).release()
   }
+}
+
+// Generic synchronized reference box for opaque C handles whose boxed value
+// may be updated in place (e.g., reloading a CoreAI model after cache
+// eviction). Like `HandleBox<T>`, being an unspecialized generic class keeps
+// concrete stubs out of `__DATA,__objc_classlist` for weak-linked `CoreAI`.
+internal final class LockedHandleBox<T>: @unchecked Sendable {
+  private let condition = NSCondition()
+  private var state: T
+  private var activeReaders = 0
+  private var reloading = false
+  private var lastReloadError: Error?
+  private let onDeinit: (@Sendable (inout T) -> Void)?
+
+  init(_ state: T, onDeinit: (@Sendable (inout T) -> Void)? = nil) {
+    self.state = state
+    self.onDeinit = onDeinit
+  }
+
+  func withLock<R>(_ body: (inout T) throws -> R) rethrows -> R {
+    condition.lock()
+    defer { condition.unlock() }
+    return try body(&state)
+  }
+
+  // Acquires a reader slot once no reload is in progress. Only increments
+  // `activeReaders` if `body` succeeds so callers only call `endRead()` after
+  // a successful `beginRead`.
+  func beginRead<R>(_ body: (inout T, Error?) throws -> R) rethrows -> R {
+    condition.lock()
+    defer { condition.unlock() }
+    while reloading {
+      condition.wait()
+    }
+    let result = try body(&state, lastReloadError)
+    activeReaders += 1
+    return result
+  }
+
+  func endRead() {
+    condition.lock()
+    activeReaders -= 1
+    if activeReaders == 0 {
+      condition.broadcast()
+    }
+    condition.unlock()
+  }
+
+  // Exclusive barrier for cache eviction and reload: blocks new readers and
+  // waits for all in-flight readers to exit their `autoreleasepool` (dropping
+  // any live `AIModel` references) before executing `body`.
+  func withReloadBarrier<R>(_ body: (inout T, inout Error?) throws -> R) rethrows -> R {
+    condition.lock()
+    while reloading {
+      condition.wait()
+    }
+    reloading = true
+    while activeReaders > 0 {
+      condition.wait()
+    }
+    defer {
+      reloading = false
+      condition.broadcast()
+      condition.unlock()
+    }
+    return try body(&state, &lastReloadError)
+  }
+
+  deinit {
+    onDeinit?(&state)
+  }
+}
+
+internal func loadFunctionWithEvictAndRetry<State, Model, Function>(
+  box: LockedHandleBox<State>,
+  getModel: (State) -> Model?,
+  getGeneration: (State) -> UInt64,
+  loadFunction: (Model) throws -> Function?,
+  notFoundError: @autoclosure () -> Error,
+  evictAndReload: (inout State, Error) throws -> Model,
+  onRetrySuccess: (() -> Void)? = nil
+) throws -> Function {
+  var initialGeneration: UInt64 = 0
+  do {
+    var didBeginRead = false
+    defer {
+      if didBeginRead {
+        box.endRead()
+      }
+    }
+    return try autoreleasepool {
+      let model: Model = try box.beginRead { state, lastReloadError in
+        initialGeneration = getGeneration(state)
+        if let model = getModel(state) {
+          return model
+        }
+        if let lastReloadError {
+          throw lastReloadError
+        }
+        throw BridgeError("CoreAI model is not loaded")
+      }
+      didBeginRead = true
+      guard let function = try loadFunction(model) else {
+        throw notFoundError()
+      }
+      return function
+    }
+  } catch let firstError {
+    if firstError is BridgeError { throw firstError }
+    // Both the inner `autoreleasepool` and `box.endRead()` have completed, so
+    // this thread no longer holds a live `AIModel` reference. Wait for any
+    // sibling readers to drain and block new readers until reload completes.
+    let reloadedModel: Model = try box.withReloadBarrier { state, lastReloadError in
+      if getGeneration(state) != initialGeneration {
+        if let currentModel = getModel(state) {
+          return currentModel
+        }
+        if let lastReloadError {
+          throw lastReloadError
+        }
+        throw firstError
+      }
+      if getGeneration(state) > 0 {
+        throw lastReloadError ?? firstError
+      }
+      do {
+        let reloaded = try evictAndReload(&state, firstError)
+        lastReloadError = nil
+        return reloaded
+      } catch let reloadError {
+        lastReloadError = reloadError
+        throw reloadError
+      }
+    }
+    guard let function = try loadFunction(reloadedModel) else {
+      throw notFoundError()
+    }
+    onRetrySuccess?()
+    return function
+  }
+}
+
+private func retainLockedHandle<T>(
+  _ state: T,
+  onDeinit: (@Sendable (inout T) -> Void)? = nil
+) -> OpaquePointer {
+  OpaquePointer(Unmanaged.passRetained(LockedHandleBox(state, onDeinit: onDeinit)).toOpaque())
+}
+
+private func borrowLockedHandle<T>(
+  _ handle: OpaquePointer,
+  as _: T.Type = T.self
+) throws -> LockedHandleBox<T> {
+  guard
+    let box = Unmanaged<AnyObject>.fromOpaque(UnsafeRawPointer(handle)).takeUnretainedValue()
+      as? LockedHandleBox<T>
+  else {
+    throw BridgeError("Invalid CoreAI handle type")
+  }
+  return box
 }
 
 // Box used to transfer a result across a detached async task boundary.
@@ -678,6 +838,62 @@ private func copyOutput(_ array: NDArray, to buffer: BufferWrapper) throws {
   }
 }
 
+@available(macOS 27.0, iOS 27.0, *)
+private struct ModelState: @unchecked Sendable {
+  var model: AIModel?
+  var bookmark: Data
+  let url: URL
+  let options: SpecializationOptions
+  var reloadGeneration: UInt64 = 0
+}
+
+@available(macOS 27.0, iOS 27.0, *)
+@discardableResult
+private func evictModelCache(
+  bookmark: Data,
+  url: URL,
+  options: SpecializationOptions,
+  logErrors: Bool = false,
+  verifyEvicted: Bool = false
+) -> Bool {
+  do {
+    try AIModelCache.deleteEntry(referencedBy: bookmark)
+  } catch {
+    if logErrors {
+      NSLog("%@", "[LiteRT AppleCoreAI] AIModelCache.deleteEntry(referencedBy:) error: \(error)")
+    }
+  }
+  do {
+    try AIModelCache.default.deleteEntry(for: url, options: options)
+  } catch {
+    if logErrors {
+      NSLog("%@", "[LiteRT AppleCoreAI] AIModelCache.default.deleteEntry(for:options:) error: \(error)")
+    }
+  }
+  do {
+    try AIModelCache.default.deleteEntries(for: url)
+  } catch {
+    if logErrors {
+      NSLog("%@", "[LiteRT AppleCoreAI] AIModelCache.default.deleteEntries(for:) error: \(error)")
+    }
+  }
+  if !verifyEvicted {
+    return true
+  }
+  let stillPresent = autoreleasepool {
+    (try? AIModel(resolvingBookmark: bookmark)) != nil
+  }
+  if stillPresent {
+    NSLog(
+      "%@",
+      "[LiteRT AppleCoreAI] WARNING: AIModelCache.default entry for '\(url.lastPathComponent)' "
+        + "is still present after deleteEntry"
+    )
+    return false
+  }
+  return true
+}
+
 // `@inline(never)` keeps `CoreAI` metadata access inside the `@available` frame.
 @available(macOS 27.0, iOS 27.0, *)
 @inline(never)
@@ -712,17 +928,26 @@ private func coreAiModelLoadImpl(
       let loaded = try await AIModel(contentsOf: url, options: options)
       return (loaded, loaded.bookmarkData)
     }
-    let onDeinit: (@Sendable () -> Void)?
+    let state = ModelState(model: model, bookmark: bookmark, url: url, options: options)
+    let onDeinit: (@Sendable (inout ModelState) -> Void)?
     if keepModelCache == 0 {
-      onDeinit = {
-        try? AIModelCache.deleteEntry(referencedBy: bookmark)
-        try? AIModelCache.default.deleteEntry(for: url, options: options)
-        try? AIModelCache.default.deleteEntries(for: url)
+      onDeinit = { finalState in
+        // Release `AIModel` inside an `autoreleasepool` before deleting so
+        // CoreAI does not keep the cache entry pinned open during eviction.
+        autoreleasepool {
+          finalState.model = nil
+        }
+        evictModelCache(
+          bookmark: finalState.bookmark,
+          url: finalState.url,
+          options: finalState.options,
+          verifyEvicted: true
+        )
       }
     } else {
       onDeinit = nil
     }
-    return retainHandle(model, onDeinit: onDeinit)
+    return retainLockedHandle(state, onDeinit: onDeinit)
   } catch {
     setError(errorMsg, "CoreAI load error: \(error)")
     return nil
@@ -767,11 +992,73 @@ private func coreAiModelLoadFunctionImpl(
     guard let modelHandle, let functionName else {
       throw BridgeError("Null model handle or function name")
     }
-    let model = try borrowHandle(modelHandle, as: AIModel.self)
+    let box = try borrowLockedHandle(modelHandle, as: ModelState.self)
     let nameString = String(cString: functionName)
-    guard let function = try model.loadFunction(named: nameString) else {
-      throw BridgeError("Function not found: \(nameString)")
-    }
+    // `AIModelCache.default` (`~/Library/Caches/coreai-cache/`) and `aned`'s
+    // precompiled ANE cache (`/Library/Caches/com.apple.aned/`) can get out
+    // of sync when macOS evicts `aned`'s cache under disk pressure while
+    // `AIModelCache.default` still retains the specialized `.aimodelx` entry.
+    // In that state `loadFunction` fails with `nilError` instead of
+    // recompiling. Evict the `AIModelCache.default` entry and reload
+    // `AIModel` once so CoreAI re-invokes `ANECompilerService` to repopulate
+    // `aned`'s cache, then retry `loadFunction`.
+    let function = try loadFunctionWithEvictAndRetry(
+      box: box,
+      getModel: { $0.model },
+      getGeneration: { $0.reloadGeneration },
+      loadFunction: { try $0.loadFunction(named: nameString) },
+      notFoundError: BridgeError("Function not found: \(nameString)"),
+      evictAndReload: { state, firstError in
+        NSLog(
+          "%@",
+          "[LiteRT AppleCoreAI] loadFunction('\(nameString)') failed (\(firstError)); "
+            + "evicting AIModelCache.default entry for '\(state.url.lastPathComponent)' "
+            + "and reloading model to repopulate ANE cache"
+        )
+        let url = state.url
+        let options = state.options
+        let oldBookmark = state.bookmark
+        // Advance `reloadGeneration` even if reloading throws so subsequent
+        // calls surface the recorded reload error instead of retrying a nil
+        // model.
+        state.reloadGeneration &+= 1
+        autoreleasepool {
+          state.model = nil
+        }
+        let evicted = evictModelCache(
+          bookmark: oldBookmark,
+          url: url,
+          options: options,
+          logErrors: true,
+          verifyEvicted: true
+        )
+        if !evicted {
+          NSLog(
+            "%@",
+            "[LiteRT AppleCoreAI] WARNING: single-entry eviction left '\(url.lastPathComponent)' "
+              + "in AIModelCache.default; falling back to AIModelCache.default.deleteAll()"
+          )
+          do {
+            try AIModelCache.default.deleteAll()
+          } catch {
+            NSLog("%@", "[LiteRT AppleCoreAI] AIModelCache.default.deleteAll() error: \(error)")
+          }
+        }
+        let (reloaded, newBookmark) = try runBlocking {
+          let loaded = try await AIModel(contentsOf: url, options: options)
+          return (loaded, loaded.bookmarkData)
+        }
+        state.model = reloaded
+        state.bookmark = newBookmark
+        return reloaded
+      },
+      onRetrySuccess: {
+        NSLog(
+          "%@",
+          "[LiteRT AppleCoreAI] loadFunction('\(nameString)') succeeded after cache eviction and reload"
+        )
+      }
+    )
     let wrapper = try InferenceFunctionWrapper(function)
     return retainHandle(wrapper)
   } catch {

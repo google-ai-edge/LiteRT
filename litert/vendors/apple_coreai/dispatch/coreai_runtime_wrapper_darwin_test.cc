@@ -132,6 +132,24 @@ TEST(CoreAiRuntimeWrapperDarwinTest,
   }
 }
 
+TEST(CoreAiRuntimeWrapperDarwinTest,
+     ModelLoadFunctionChecksAvailabilityAndHandleType) {
+  ScopedErrorMsg error_msg;
+  CoreAiModelHandle foreign_handle =
+      reinterpret_cast<CoreAiModelHandle>(objc_getClass("NSObject"));
+  CoreAiFunctionHandle fn =
+      CoreAiModelLoadFunction(foreign_handle, "main", error_msg.out());
+  absl::Cleanup destroy_fn = [fn] { CoreAiFunctionDestroy(fn); };
+
+  EXPECT_EQ(fn, nullptr);
+  ASSERT_NE(error_msg.get(), nullptr);
+  if (__builtin_available(macOS 27.0, iOS 27.0, *)) {
+    EXPECT_THAT(error_msg.get(), HasSubstr("Invalid CoreAI handle type"));
+  } else {
+    EXPECT_THAT(error_msg.get(), HasSubstr("requires macOS 27.0"));
+  }
+}
+
 TEST(CoreAiRuntimeWrapperDarwinTest, DestroyNullHandlesIsNoOp) {
   CoreAiModelDestroy(nullptr);
   CoreAiFunctionDestroy(nullptr);
