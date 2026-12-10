@@ -858,9 +858,9 @@ absl::Status SharedMemoryManager::CreateAffineQuantizationParams(
   }
   if (first_sum_i_idx < weight_consumers.size()) {
     const uint32_t first_sum_op_id = weight_consumers[first_sum_i_idx];
-    const uint32_t sum_i_global_id = next_const_tensor_id_ + 1;
-    const Linear weights_sum_i_shape(weights_shape.o);
-    const BHWC weights_sum_i_bhwc_shape(1, 1, 1, weights_sum_i_shape.v);
+    shared_tensor->weights_sum_i_global_tensor_id = ++next_const_tensor_id_;
+    const uint32_t sum_i_global_id =
+        shared_tensor->weights_sum_i_global_tensor_id.value();
     ValueId weights_sum_i_value_id;
 
     TensorDescriptor serialized_tensor_desc;
@@ -870,21 +870,19 @@ absl::Status SharedMemoryManager::CreateAffineQuantizationParams(
             ->LookUp(sum_i_global_id,
                      /*is_quantization_param_tensor=*/true,
                      serialized_tensor_desc)
-            .ok() &&
-        serialized_tensor_desc.GetDataType() == DataType::kInt32 &&
-        serialized_tensor_desc.GetBHWCShape() == weights_sum_i_bhwc_shape;
+            .ok();
 
     if (serialized_tensor_found) {
-      next_const_tensor_id_ = sum_i_global_id;
       ABSL_ASSIGN_OR_RETURN(weights_sum_i_value_id,
                             AddInputWithData<int32_t>(
-                                sum_i_global_id, weights_sum_i_shape,
-                                first_sum_op_id, nullptr, DataType::kInt32));
+                                sum_i_global_id, scale_shape, first_sum_op_id,
+                                nullptr, DataType::kInt32));
     } else if (weights_manager_) {
-      next_const_tensor_id_ = sum_i_global_id;
+      BHWC scale_or_zero_point_shape = BHWC(
+          1, 1, 1, tflite_tensor.dims->data[quant_params->quantized_dimension]);
       ABSL_ASSIGN_OR_RETURN(
           weights_sum_i_value_id,
-          AddInputNode(sum_i_global_id, weights_sum_i_bhwc_shape,
+          AddInputNode(sum_i_global_id, scale_or_zero_point_shape,
                        first_sum_op_id, DataType::kInt32));
       DataType src_data_type = DataType::kInt4;
       if (tflite_tensor.type == TfLiteType::kTfLiteInt8) {
@@ -898,33 +896,26 @@ absl::Status SharedMemoryManager::CreateAffineQuantizationParams(
           {weights_sum_i_value_id}, weights_shape, src_data_type,
           tflite_tensor.data.int8);
     } else {
-      // When a read-only cache restored packed weights without caching
-      // `weights_sum_i`, compute it on demand from the source TFLite tensor
-      // (matching `RetrieveTensorWithScaleAndZeroPoint`).
-      if (shared_tensor->weights_sum_i.data.empty() &&
-          !has_prepacked_tflite_tensors_ &&
-          tflite_tensor.data.int8 != nullptr) {
-        ABSL_RETURN_IF_ERROR(
-            CalculateWeightsSumI(tflite_tensor,
-                                 BHWC(weights_shape.o, weights_shape.h,
-                                      weights_shape.w, weights_shape.i),
-                                 &shared_tensor->weights_sum_i));
+      auto* weights_sum_i_data = shared_tensor->weights_sum_i.data.empty()
+                                     ? nullptr
+                                     : shared_tensor->weights_sum_i.data.data();
+      absl::StatusOr<ValueId> status_or_value_id =
+          AddInputWithData(sum_i_global_id, scale_shape, first_sum_op_id,
+                           weights_sum_i_data, DataType::kInt32);
+
+      // If the weights_sum_i is empty and there is no entry in the cache, we
+      // will get an error when trying to add the input. In this case, we
+      // should just skip adding the input.
+      if (!status_or_value_id.ok()) {
+        if (shared_tensor->weights_sum_i.data.empty()) {
+          return absl::OkStatus();
+        } else {
+          return status_or_value_id.status();
+        }
       }
-      if (shared_tensor->weights_sum_i.data.empty()) {
-        // Skip adding `weights_sum_i` when unavailable (e.g., prepacked TFLite
-        // weights without a cached entry) before mutating graph inputs or
-        // `quant_param_id_to_spatial_tensor_`.
-        return absl::OkStatus();
-      }
-      next_const_tensor_id_ = sum_i_global_id;
-      ABSL_ASSIGN_OR_RETURN(
-          weights_sum_i_value_id,
-          AddInputWithData(
-              sum_i_global_id, weights_sum_i_shape, first_sum_op_id,
-              shared_tensor->weights_sum_i.data.data(), DataType::kInt32));
+      weights_sum_i_value_id = status_or_value_id.value();
     }
     shared_tensor = &buffer_id_to_spatial_tensor_.at(global_tensor_id);
-    shared_tensor->weights_sum_i_global_tensor_id = sum_i_global_id;
     (*external_tensors)[weights_sum_i_value_id] =
         GlobalId::BuildParamId(sum_i_global_id);
     for (size_t i = first_sum_i_idx + 1; i < weight_consumers.size(); ++i) {
@@ -933,7 +924,7 @@ absl::Status SharedMemoryManager::CreateAffineQuantizationParams(
       }
       ABSL_ASSIGN_OR_RETURN(
           ValueId extra_sum_i_id,
-          AddInputNode(sum_i_global_id, weights_sum_i_bhwc_shape,
+          AddInputNode(sum_i_global_id, BHWC(1, 1, 1, scale_shape.v),
                        weight_consumers[i], DataType::kInt32));
       (*external_tensors)[extra_sum_i_id] =
           GlobalId::BuildParamId(sum_i_global_id);
@@ -1335,14 +1326,10 @@ absl::Status SharedMemoryManager::CreateQuantizedTensorWithScaleAndZeroPoint(
         //   the second InferenceContext for LLMs' weights preparation, as the
         //   first InferenceContext for weights preparation already covers all
         //   the weights preparation requests.
-        // When serialization caching is enabled, also compute and cache
-        // `weights_sum_i` whenever ConvInt8 is supported so quantization param
-        // IDs and cached entries stay invariant across input-shape changes
-        // (e.g., resizing `--max_num_tokens`).
         const bool is_conv_int8_recommended =
             IsConvInt8KernelRecommendedForFullyConnectedOp(
                 create_info_, gpu_info_, fc_src_shape) ||
-            weights_manager_ || serialization_cache_ != nullptr;
+            weights_manager_;
 
         if (is_conv_int8_supported && is_conv_int8_recommended) {
           consumer_needs_weight_sum_i[i] = true;
@@ -1406,14 +1393,16 @@ template <typename InputDataType>
 absl::StatusOr<ValueId> SharedMemoryManager::AddInputWithData(
     uint32_t global_tensor_id, const Linear& shape, uint32_t consumer_op_id,
     const InputDataType* data, DataType data_type) {
-  if (quant_param_id_to_spatial_tensor_.contains(global_tensor_id)) {
+  auto [tensor_it, tensor_inserted] =
+      quant_param_id_to_spatial_tensor_.try_emplace(global_tensor_id);
+  if (!tensor_inserted) {
     return absl::InternalError("Could not insert an input tensor.");
   }
 
-  const BHWC bhwc_shape(1, 1, 1, shape.v);
-  std::unique_ptr<GpuSpatialTensor> weights;
-  TensorDescriptor tensor_desc;
-  bool should_insert_into_cache = false;
+  ABSL_ASSIGN_OR_RETURN(ValueId local_value_id,
+                        AddInputNode(global_tensor_id, BHWC(1, 1, 1, shape.v),
+                                     consumer_op_id, data_type));
+
   if (data == nullptr) {
     TensorDescriptor serialized_tensor_desc;
     bool serialized_tensor_found =
@@ -1423,49 +1412,40 @@ absl::StatusOr<ValueId> SharedMemoryManager::AddInputWithData(
                      /*is_quantization_param_tensor=*/true,
                      serialized_tensor_desc)
             .ok();
-    if (!serialized_tensor_found) {
+    if (serialized_tensor_found) {
+      // If the tensor was prepacked and serialized previously, restore it from
+      // the serialized data.
+      ABSL_RETURN_IF_ERROR(create_tensor_func_(
+          serialized_tensor_desc, /*page_adjusted_offset=*/0,
+          /*release_data_callback=*/nullptr, tensor_it->second.weights));
+      return local_value_id;
+    } else {
       return absl::InvalidArgumentError(
           "Tensor was not found in the cache and the data pointer is null so "
           "there is nothing to upload.");
     }
-    // If the tensor was prepacked and serialized previously, restore it from
-    // the serialized data.
-    ABSL_RETURN_IF_ERROR(
-        create_tensor_func_(serialized_tensor_desc, /*page_adjusted_offset=*/0,
-                            /*release_data_callback=*/nullptr, weights));
-  } else {
-    tensor_desc =
-        TensorDescriptor(data_type, create_info_.storage_type, Layout::kLinear);
-    tensor_desc.SetBHWCShape(bhwc_shape);
-    ABSL_RETURN_IF_ERROR(tensor_desc.UpdateToSupportedStorageType(
-        gpu_info_, tensor_desc.GetBHWCShape()));
-
-    tensor_desc.UploadData(data);
-    ABSL_RETURN_IF_ERROR(
-        create_tensor_func_(tensor_desc, /*page_adjusted_offset=*/0,
-                            /*release_data_callback=*/nullptr, weights));
-    should_insert_into_cache = !weights_manager_ && serialization_cache_ &&
-                               serialization_cache_->IsReadyForInsert();
   }
+
+  TensorDescriptor tensor_desc =
+      TensorDescriptor(data_type, create_info_.storage_type, Layout::kLinear);
+  tensor_desc.SetBHWCShape(graph_adapter_->GetValueShape(local_value_id));
+  ABSL_RETURN_IF_ERROR(tensor_desc.UpdateToSupportedStorageType(
+      gpu_info_, tensor_desc.GetBHWCShape()));
+
+  tensor_desc.UploadData(data);
+  ABSL_RETURN_IF_ERROR(create_tensor_func_(
+      tensor_desc, /*page_adjusted_offset=*/0,
+      /*release_data_callback=*/nullptr, tensor_it->second.weights));
 
   // If serialization is enabled, store the prepacked tensor descriptor.
-  if (should_insert_into_cache) {
-    ABSL_RETURN_IF_ERROR(serialization_cache_->Insert(
-        global_tensor_id,
-        /*is_quantization_param_tensor=*/true, tensor_desc));
+  if (!weights_manager_) {
+    if (serialization_cache_ && serialization_cache_->IsReadyForInsert()) {
+      ABSL_RETURN_IF_ERROR(serialization_cache_->Insert(
+          global_tensor_id,
+          /*is_quantization_param_tensor=*/true, tensor_desc));
+    }
   }
 
-  // Defer graph mutation and map insertion until lookup/creation succeeds so a
-  // failed call never leaves a dangling input node or null tensor entry.
-  ABSL_ASSIGN_OR_RETURN(
-      ValueId local_value_id,
-      AddInputNode(global_tensor_id, bhwc_shape, consumer_op_id, data_type));
-  auto [tensor_it, tensor_inserted] =
-      quant_param_id_to_spatial_tensor_.try_emplace(global_tensor_id);
-  if (!tensor_inserted) {
-    return absl::InternalError("Could not insert an input tensor.");
-  }
-  tensor_it->second.weights = std::move(weights);
   return local_value_id;
 }
 
@@ -1560,8 +1540,6 @@ absl::Status SharedMemoryManager::RetrieveTensorWithScaleAndZeroPoint(
   if (!shared_tensor.scale_global_tensor_id.has_value()) {
     return absl::InternalError("Expected scale tensor id to be set.");
   }
-  const bool is_streamed =
-      IsValidExternalBufferId(MaybeGetExternalBufferId(shared_tensor_id));
   for (uint32_t fc_op_id : weight_consumers) {
     DataType data_type = data_type_;
     if (data_type_ == DataType::kFloat32) {
@@ -1570,22 +1548,18 @@ absl::Status SharedMemoryManager::RetrieveTensorWithScaleAndZeroPoint(
       }
     }
     bool is_weight_sum_i_required = false;
-    // Streamed external weights carry sentinel/null data pointers and skip
-    // `weights_sum_i` (matching `CreateQuantizedTensorWithScaleAndZeroPoint`).
-    if (!is_streamed && (graph_adapter_->GetOpTypeName(fc_op_id) ==
-                             ToString(OperationType::kFullyConnectedInt8) ||
-                         graph_adapter_->GetOpTypeName(fc_op_id) ==
-                             ToString(OperationType::kFullyConnectedInt4))) {
+    if (graph_adapter_->GetOpTypeName(fc_op_id) ==
+            ToString(OperationType::kFullyConnectedInt8) ||
+        graph_adapter_->GetOpTypeName(fc_op_id) ==
+            ToString(OperationType::kFullyConnectedInt4)) {
       const BHWC fc_src_shape = graph_adapter_->GetOpFirstInputShape(fc_op_id);
       const bool is_conv_int8_supported =
           IsConvInt8Supported(create_info_, gpu_info_, fc_src_shape) &&
           tflite_tensor.quantization.type ==
               TfLiteQuantizationType::kTfLiteAffineQuantization;
-      is_weight_sum_i_required =
-          is_conv_int8_supported &&
-          (IsConvInt8KernelRecommendedForFullyConnectedOp(
-               create_info_, gpu_info_, fc_src_shape) ||
-           weights_manager_ || serialization_cache_ != nullptr);
+      is_weight_sum_i_required = is_conv_int8_supported &&
+                                 IsConvInt8KernelRecommendedForFullyConnectedOp(
+                                     create_info_, gpu_info_, fc_src_shape);
     }
 
     if (tflite_tensor.quantization.type ==
@@ -1614,15 +1588,13 @@ absl::Status SharedMemoryManager::RetrieveTensorWithScaleAndZeroPoint(
           shared_tensor.zero_point_global_tensor_id.value());
 
       if (is_weight_sum_i_required) {
-        const Linear weights_sum_i_shape(shared_const_shape.b);
-        const BHWC weights_sum_i_bhwc_shape(1, 1, 1, weights_sum_i_shape.v);
         if (shared_tensor.weights_sum_i_global_tensor_id.has_value()) {
           // If the weights_sum_i is already populated, call AddInputNode() for
           // it.
           ABSL_ASSIGN_OR_RETURN(
               ValueId weights_sum_i_value_id,
               AddInputNode(shared_tensor.weights_sum_i_global_tensor_id.value(),
-                           weights_sum_i_bhwc_shape, fc_op_id,
+                           scale_or_zero_point_shape, fc_op_id,
                            DataType::kInt32));
           (*external_tensors)[weights_sum_i_value_id] = GlobalId::BuildParamId(
               shared_tensor.weights_sum_i_global_tensor_id.value());
@@ -1630,16 +1602,16 @@ absl::Status SharedMemoryManager::RetrieveTensorWithScaleAndZeroPoint(
           // If the weights_sum_i is not already populated, and we can support,
           // create it here. This can happen in the case the shared weight
           // creator was an op that didn't support weights_sum_i.
-          const uint32_t sum_i_global_id = next_const_tensor_id_ + 1;
+          shared_tensor.weights_sum_i_global_tensor_id =
+              ++next_const_tensor_id_;
 
           ValueId weights_sum_i_value_id;
           if (weights_manager_) {
-            next_const_tensor_id_ = sum_i_global_id;
-            shared_tensor.weights_sum_i_global_tensor_id = sum_i_global_id;
             ABSL_ASSIGN_OR_RETURN(
                 weights_sum_i_value_id,
-                AddInputNode(sum_i_global_id, weights_sum_i_bhwc_shape,
-                             fc_op_id, DataType::kInt32));
+                AddInputNode(
+                    shared_tensor.weights_sum_i_global_tensor_id.value(),
+                    scale_or_zero_point_shape, fc_op_id, DataType::kInt32));
 
             OHWI weights_shape =
                 OHWI(shared_const_shape.b, shared_const_shape.h,
@@ -1657,40 +1629,39 @@ absl::Status SharedMemoryManager::RetrieveTensorWithScaleAndZeroPoint(
                 tflite_tensor.data.int8);
 
           } else {
-            TensorDescriptor serialized_tensor_desc;
-            bool serialized_tensor_found =
-                serialization_cache_ &&
-                serialization_cache_
-                    ->LookUp(sum_i_global_id,
-                             /*is_quantization_param_tensor=*/true,
-                             serialized_tensor_desc)
-                    .ok() &&
-                serialized_tensor_desc.GetDataType() == DataType::kInt32 &&
-                serialized_tensor_desc.GetBHWCShape() ==
-                    weights_sum_i_bhwc_shape;
-            if (shared_tensor.weights_sum_i.data.empty() &&
-                !serialized_tensor_found && !has_prepacked_tflite_tensors_ &&
-                tflite_tensor.data.int8 != nullptr) {
+            if (shared_tensor.weights_sum_i.data.empty()) {
+              // Check if serialized or need to calculate.
+              TensorDescriptor serialized_tensor_desc;
+              bool serialized_tensor_found =
+                  serialization_cache_ &&
+                  serialization_cache_
+                      ->LookUp(
+                          shared_tensor.weights_sum_i_global_tensor_id.value(),
+                          /*is_quantization_param_tensor=*/true,
+                          serialized_tensor_desc)
+                      .ok();
               // If we do not have the weights_sum_i cached in RAM and it was
               // not serialized, calculate it here.
-              ABSL_RETURN_IF_ERROR(
-                  CalculateWeightsSumI(tflite_tensor, shared_const_shape,
-                                       &shared_tensor.weights_sum_i));
+              if (!serialized_tensor_found) {
+                ABSL_RETURN_IF_ERROR(
+                    CalculateWeightsSumI(tflite_tensor, shared_const_shape,
+                                         &shared_tensor.weights_sum_i));
+              }
             }
-            if (!serialized_tensor_found &&
-                shared_tensor.weights_sum_i.data.empty()) {
-              continue;
-            }
-            next_const_tensor_id_ = sum_i_global_id;
-            shared_tensor.weights_sum_i_global_tensor_id = sum_i_global_id;
-            const int32_t* weights_sum_i_data =
-                serialized_tensor_found
+            auto* weights_sum_i_data =
+                (shared_tensor.weights_sum_i.data.empty())
                     ? nullptr
                     : shared_tensor.weights_sum_i.data.data();
-            ABSL_ASSIGN_OR_RETURN(
-                weights_sum_i_value_id,
-                AddInputWithData(sum_i_global_id, weights_sum_i_shape, fc_op_id,
-                                 weights_sum_i_data, DataType::kInt32));
+            Linear weights_sum_i_shape = Linear(
+                tflite_tensor.dims->data[quant_params->quantized_dimension]);
+            absl::StatusOr<ValueId> status_or_value_id = AddInputWithData(
+                shared_tensor.weights_sum_i_global_tensor_id.value(),
+                weights_sum_i_shape, fc_op_id, weights_sum_i_data,
+                DataType::kInt32);
+            if (!status_or_value_id.ok()) {
+              return status_or_value_id.status();
+            }
+            weights_sum_i_value_id = status_or_value_id.value();
           }
           (*external_tensors)[weights_sum_i_value_id] = GlobalId::BuildParamId(
               shared_tensor.weights_sum_i_global_tensor_id.value());

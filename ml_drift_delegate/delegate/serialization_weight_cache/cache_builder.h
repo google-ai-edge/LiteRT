@@ -63,9 +63,7 @@ inline constexpr size_t kMaxSupportedSubgraphs = 100;
 // When reading a cache file, the cache should be rejected if `version`
 // doesn't match `kVersion`.
 struct MLDriftCacheHeader {
-  // v4: weight-cache identifiers ignore non-constant tensor sizes (replacing
-  // v3 caches on upgrade rather than appending a second copy of weights).
-  enum : uint64_t { kInvalidHeader = 0, kVersion = 4 };
+  enum : uint64_t { kInvalidHeader = 0, kVersion = 3 };
   // The version of the cache file header. If this doesn't match
   // `kVersion` then the cache file needs to be rebuilt.
   uint64_t version;
