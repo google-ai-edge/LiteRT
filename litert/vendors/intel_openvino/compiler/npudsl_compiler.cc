@@ -483,7 +483,7 @@ std::optional<LlmSubgraphInfo> MatchLlmSubgraph(
     if (absl::StartsWith(lower, "decode")) has_decode_name = true;
 
     if (info.logits_index < 0 && IsFloatLogitsTensor(outputs[i]) &&
-        NameMatches(name, "logits")) {
+        (NameMatches(name, "logits") || NameMatches(name, "logits_output"))) {
       info.logits_index = i;
       if (auto rt = outputs[i].RankedTensorType(); rt.HasValue()) {
         const auto dims = rt.Value().Layout().Dimensions();
