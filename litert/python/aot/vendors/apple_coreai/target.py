@@ -20,7 +20,6 @@ from typing import Any
 
 from litert.python.aot.core import aot_types
 
-# The ai-edge-litert wheel supports Python 3.10.
 # pylint: disable=g-import-not-at-top,g-importing-member
 if sys.version_info >= (3, 11):
   from enum import StrEnum
