@@ -115,6 +115,7 @@ cc_library(
         ":event",
         "//litert/c:litert_common",
         "//litert/c:litert_event_type",
+        "//litert/c:litert_tensor_buffer_types",
         "//litert/c/internal:litert_logging",
         "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
@@ -139,6 +140,7 @@ cc_test(
         ":event",
         "//litert/c:litert_common",
         "//litert/c:litert_event_type",
+        "//litert/c:litert_tensor_buffer_types",
     ] + gtest_main_no_heapcheck_deps(),
 )
 

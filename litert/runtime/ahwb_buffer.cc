@@ -20,6 +20,7 @@
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_event_type.h"
+#include "litert/c/litert_tensor_buffer_types.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/runtime/ahwb_wrapper.h"
@@ -109,7 +110,33 @@ Expected<size_t> AhwbBuffer::GetSize(AHardwareBuffer* ahwb) {
          ahwb_desc.layers * bytes_per_pixel;
 }
 
-Expected<void*> AhwbBuffer::Lock(AHardwareBuffer* ahwb, LiteRtEventT* event) {
+uint64_t AhwbBuffer::ResolveLockUsage(uint64_t alloc_usage,
+                                      LiteRtTensorBufferLockMode mode) {
+  constexpr uint64_t kCpuUsageMask =
+      AHARDWAREBUFFER_USAGE_CPU_READ_MASK | AHARDWAREBUFFER_USAGE_CPU_WRITE_MASK;
+  const uint64_t alloc_cpu = alloc_usage & kCpuUsageMask;
+  uint64_t mode_mask = kCpuUsageMask;
+  if (mode == kLiteRtTensorBufferLockModeRead) {
+    mode_mask = AHARDWAREBUFFER_USAGE_CPU_READ_MASK;
+  } else if (mode == kLiteRtTensorBufferLockModeWrite) {
+    mode_mask = AHARDWAREBUFFER_USAGE_CPU_WRITE_MASK;
+  }
+  const uint64_t lock_usage = alloc_cpu & mode_mask;
+  if (lock_usage != 0) {
+    return lock_usage;
+  }
+  if (mode == kLiteRtTensorBufferLockModeRead) {
+    return AHARDWAREBUFFER_USAGE_CPU_READ_RARELY;
+  }
+  if (mode == kLiteRtTensorBufferLockModeWrite) {
+    return AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY;
+  }
+  return AHARDWAREBUFFER_USAGE_CPU_READ_RARELY |
+         AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY;
+}
+
+Expected<void*> AhwbBuffer::Lock(AHardwareBuffer* ahwb, LiteRtEventT* event,
+                                 LiteRtTensorBufferLockMode mode) {
   if (!IsSupported()) {
     return Unexpected(kLiteRtStatusErrorRuntimeFailure,
                       "AHardwareBuffers are not supported on this platform");
@@ -124,12 +151,13 @@ Expected<void*> AhwbBuffer::Lock(AHardwareBuffer* ahwb, LiteRtEventT* event) {
     // dispatch invocation).
     LITERT_ASSIGN_OR_RETURN(fence, event->DupFd());
   }
+  AHardwareBuffer_Desc lock_desc;
+  AhwbWrapper().Describe(ahwb, &lock_desc);
+  const uint64_t lock_usage = ResolveLockUsage(lock_desc.usage, mode);
   void* host_addr;
   LITERT_RETURN_IF_ERROR(
-      AhwbWrapper().Lock(ahwb,
-                         AHARDWAREBUFFER_USAGE_CPU_READ_RARELY |
-                             AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY,
-                         fence, /*rect=*/nullptr, &host_addr) == 0,
+      AhwbWrapper().Lock(ahwb, lock_usage, fence, /*rect=*/nullptr,
+                         &host_addr) == 0,
       Unexpected(kLiteRtStatusErrorRuntimeFailure, "Failed to lock AHWB"));
   return host_addr;
 }

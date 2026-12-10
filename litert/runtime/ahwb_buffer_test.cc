@@ -15,10 +15,13 @@
 #include "litert/runtime/ahwb_buffer.h"
 
 #include <cstddef>
+#include <cstdint>
 
 #include <gtest/gtest.h>
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_event_type.h"
+#include "litert/c/litert_tensor_buffer_types.h"
+#include "litert/runtime/ahwb_wrapper.h"
 #include "litert/runtime/event.h"
 
 #if LITERT_HAS_SYNC_FENCE_SUPPORT
@@ -86,6 +89,50 @@ TEST(AhwbBufferTest, LockWithNoFenceEventSucceeds) {
   EXPECT_TRUE(AhwbBuffer::Unlock(buffer->ahwb).HasValue());
 
   AhwbBuffer::Free(buffer->ahwb);
+}
+
+TEST(AhwbBufferTest, ResolveLockUsagePreservesCachedUsageAndDirection) {
+  const uint64_t cached_rw = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+                             AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN |
+                             AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER;
+  EXPECT_EQ(
+      AhwbBuffer::ResolveLockUsage(cached_rw, kLiteRtTensorBufferLockModeRead),
+      static_cast<uint64_t>(AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN));
+  EXPECT_EQ(
+      AhwbBuffer::ResolveLockUsage(cached_rw, kLiteRtTensorBufferLockModeWrite),
+      static_cast<uint64_t>(AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN));
+  EXPECT_EQ(AhwbBuffer::ResolveLockUsage(cached_rw,
+                                         kLiteRtTensorBufferLockModeReadWrite),
+            static_cast<uint64_t>(AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+                                  AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN));
+}
+
+TEST(AhwbBufferTest, ResolveLockUsagePreservesRarelyUsageAndFallsBack) {
+  const uint64_t rarely_rw = AHARDWAREBUFFER_USAGE_CPU_READ_RARELY |
+                             AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY |
+                             AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER;
+  EXPECT_EQ(
+      AhwbBuffer::ResolveLockUsage(rarely_rw, kLiteRtTensorBufferLockModeRead),
+      static_cast<uint64_t>(AHARDWAREBUFFER_USAGE_CPU_READ_RARELY));
+  EXPECT_EQ(
+      AhwbBuffer::ResolveLockUsage(rarely_rw, kLiteRtTensorBufferLockModeWrite),
+      static_cast<uint64_t>(AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY));
+  EXPECT_EQ(AhwbBuffer::ResolveLockUsage(rarely_rw,
+                                         kLiteRtTensorBufferLockModeReadWrite),
+            static_cast<uint64_t>(AHARDWAREBUFFER_USAGE_CPU_READ_RARELY |
+                                  AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY));
+
+  const uint64_t gpu_only = AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER;
+  EXPECT_EQ(
+      AhwbBuffer::ResolveLockUsage(gpu_only, kLiteRtTensorBufferLockModeRead),
+      static_cast<uint64_t>(AHARDWAREBUFFER_USAGE_CPU_READ_RARELY));
+  EXPECT_EQ(
+      AhwbBuffer::ResolveLockUsage(gpu_only, kLiteRtTensorBufferLockModeWrite),
+      static_cast<uint64_t>(AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY));
+  EXPECT_EQ(AhwbBuffer::ResolveLockUsage(gpu_only,
+                                         kLiteRtTensorBufferLockModeReadWrite),
+            static_cast<uint64_t>(AHARDWAREBUFFER_USAGE_CPU_READ_RARELY |
+                                  AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY));
 }
 
 }  // namespace
