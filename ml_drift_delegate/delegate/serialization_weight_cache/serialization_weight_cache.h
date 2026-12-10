@@ -173,6 +173,15 @@ class SerializationWeightCache {
                       bool is_quantization_param_tensor,
                       const TensorDescriptor& tensor_desc);
 
+  // Like Insert(), but writes `data` directly to the cache file without
+  // allocating or copying into the staging buffer. `tensor_desc`'s own data is
+  // ignored. Useful when the caller already holds a CPU-readable view of the
+  // tensor bytes (for example a shared unified-memory GPU buffer).
+  absl::Status InsertFromSpan(uint32_t global_tensor_id,
+                              bool is_quantization_param_tensor,
+                              const TensorDescriptor& tensor_desc,
+                              absl::Span<const uint8_t> data);
+
   // Like Insert(), but the tensor data isn't taken from `tensor_desc`, whose
   // data is ignored. Instead, `write_data` is called with a staging buffer of
   // `size` bytes to fill with the tensor data. The staging buffer is reused

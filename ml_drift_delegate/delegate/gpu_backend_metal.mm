@@ -330,6 +330,28 @@ absl::Status GpuBackendMetal::ReadSpatialTensorToDescriptor(::ml_drift::GpuSpati
   return metal_tensor->ToDescriptor(&desc, device_->device());
 }
 
+absl::StatusOr<absl::Span<const uint8_t>> GpuBackendMetal::GetSpatialTensorHostSpan(
+    ::ml_drift::GpuSpatialTensor& tensor) {
+  auto* metal_tensor = static_cast<::ml_drift::metal::MetalSpatialTensor*>(&tensor);
+  const ::ml_drift::TensorStorageType storage_type = metal_tensor->GetStorageType();
+  id<MTLBuffer> buffer = metal_tensor->GetBufferHandle();
+  if ((storage_type != ::ml_drift::TensorStorageType::kBuffer &&
+       storage_type != ::ml_drift::TensorStorageType::kImageBuffer) ||
+      buffer == nil || buffer.storageMode != MTLStorageModeShared) {
+    return absl::UnimplementedError(
+        "GetSpatialTensorHostSpan only supports shared Metal buffer tensors.");
+  }
+  const uint64_t size = metal_tensor->GetMemorySizeInBytes();
+  if (size == 0) {
+    return absl::Span<const uint8_t>();
+  }
+  const void* ptr = metal_tensor->GetBufferPointer();
+  if (ptr == nullptr) {
+    return absl::UnimplementedError("Metal buffer has null CPU pointer.");
+  }
+  return absl::MakeConstSpan(static_cast<const uint8_t*>(ptr), static_cast<size_t>(size));
+}
+
 absl::Status GpuBackendMetal::ReadSpatialTensorData(::ml_drift::GpuSpatialTensor& tensor,
                                                     absl::Span<uint8_t> dst) {
   auto* metal_tensor = static_cast<::ml_drift::metal::MetalSpatialTensor*>(&tensor);
@@ -360,9 +382,7 @@ absl::Status GpuBackendMetal::UpdateSpatialTensor(::ml_drift::GpuSpatialTensor* 
   auto* metal_tensor = static_cast<::ml_drift::metal::MetalSpatialTensor*>(tensor);
 
   if (release_data_callback && desc.GetStorageType() == ::ml_drift::TensorStorageType::kBuffer &&
-      (desc.GetDataType() == ::ml_drift::DataType::kUint8 ||
-       desc.GetDataType() == ::ml_drift::DataType::kUint4 ||
-       desc.GetDataType() == ::ml_drift::DataType::kUint2)) {
+      !desc.GetData().empty()) {
     const uint8_t* data = desc.GetData().data();
     size_t size = desc.GetData().size();
     const uint8_t* raw_data = data - page_adjusted_offset;
@@ -400,8 +420,10 @@ absl::Status GpuBackendMetal::UpdateSpatialTensor(::ml_drift::GpuSpatialTensor* 
 }
 
 absl::Status GpuBackendMetal::ReleaseSpatialTensorMemory(::ml_drift::GpuSpatialTensor* tensor) {
-  auto* metal_tensor = static_cast<::ml_drift::metal::MetalSpatialTensor*>(tensor);
-  metal_tensor->Release();
+  @autoreleasepool {
+    auto* metal_tensor = static_cast<::ml_drift::metal::MetalSpatialTensor*>(tensor);
+    metal_tensor->Release();
+  }
   return absl::OkStatus();
 }
 

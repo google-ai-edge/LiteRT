@@ -121,6 +121,8 @@ class GpuBackendMetal : public GpuBackend {
   absl::Status ReadSpatialTensorToDescriptor(
       ::ml_drift::GpuSpatialTensor& tensor,
       ::ml_drift::TensorDescriptor& desc) override;
+  absl::StatusOr<absl::Span<const uint8_t>> GetSpatialTensorHostSpan(
+      ::ml_drift::GpuSpatialTensor& tensor) override;
   absl::Status ReadSpatialTensorData(::ml_drift::GpuSpatialTensor& tensor,
                                      absl::Span<uint8_t> dst) override;
   absl::Status UpdateSpatialTensor(

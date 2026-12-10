@@ -70,6 +70,9 @@ class SerializationWeightCacheTestPeer {
                                 size_t offset) {
     cache.mmap_buffer_base_offset_ = offset;
   }
+  static const CacheBuilder& GetBuilder(const SerializationWeightCache& cache) {
+    return cache.builder_;
+  }
 };
 }  // namespace ml_drift
 
@@ -465,11 +468,39 @@ TEST_P(SerializationWeightCacheTest, InsertHandlesOOMGracefully) {
   OOMTensorDescriptor tensor_desc;
 
   EXPECT_THAT(
-      cache.Insert(global_tensor_id, GetQuantizationParamTensor(), tensor_desc),
+      cache.InsertWithWriter(
+          global_tensor_id, GetQuantizationParamTensor(), tensor_desc,
+          tensor_desc.GetData().size(),
+          [](absl::Span<uint8_t>) { return absl::OkStatus(); }),
       StatusIs(
           ::util::error::RESOURCE_EXHAUSTED,
           HasSubstr("Failed to allocate memory for cache staging buffer.")));
   EXPECT_OK(cache.StopBuild());
+}
+
+TEST_P(SerializationWeightCacheTest,
+       InsertFromSpanLookUpSucceedsWithoutStagingAllocation) {
+  const uint64_t unique_model_identifier = 1234;
+  ASSERT_OK(cache.StartBuild(tmp_dir, "insert_from_span_model",
+                             unique_model_identifier));
+  for (const auto& [id, tensor_desc] : tensor_descs) {
+    ml_drift::TensorDescriptor desc_without_data;
+    tensor_desc.CopyWithoutData(&desc_without_data);
+    ASSERT_OK(cache.InsertFromSpan(id, GetQuantizationParamTensor(),
+                                   desc_without_data, tensor_desc.GetData()));
+  }
+  EXPECT_EQ(
+      ml_drift::SerializationWeightCacheTestPeer::GetBuilder(cache).capacity(),
+      0u);
+  ASSERT_OK(cache.StopBuild());
+
+  ASSERT_OK(
+      cache.Load(tmp_dir, "insert_from_span_model", unique_model_identifier));
+  for (const auto& [id, expected_desc] : tensor_descs) {
+    ml_drift::TensorDescriptor loaded_desc;
+    ASSERT_OK(cache.LookUp(id, GetQuantizationParamTensor(), loaded_desc));
+    EXPECT_EQ(loaded_desc, expected_desc);
+  }
 }
 
 TEST_P(SerializationWeightCacheTest, ExceedsMaxSupportedSubgraphsFails) {
