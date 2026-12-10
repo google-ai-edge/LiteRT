@@ -107,10 +107,11 @@ TEST(SharedLibraryTest, LoadPathWorks) {
   EXPECT_THAT(lib.Path(), StrEq(lib_path));
   EXPECT_THAT(lib.Handle(), NotNull());
 
-  using TestFunctionSignature = char* (*)();
+  using TestFunctionSignature = const char* (*)();
 
-  LITERT_ASSERT_OK_AND_ASSIGN(TestFunctionSignature test_function,
-                              lib.LookupSymbol<char* (*)()>("TestFunction"));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      TestFunctionSignature test_function,
+      lib.LookupSymbol<TestFunctionSignature>("TestFunction"));
   ASSERT_NE(test_function, nullptr);
   EXPECT_THAT(test_function(), StrEq("test_shared_library"));
 
