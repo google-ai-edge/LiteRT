@@ -218,8 +218,9 @@ inline void RotateHiddenFp32(float* hidden, int32_t rows, int32_t hidden_dim,
 }
 
 // Exact fmaf in-place BF16 hidden rotation reference matching
-// LiteRtNvidiaLaunchMoeHiddenRotation(..., kLiteRtNvidiaMoeHiddenBf16, ...),
-// including BF16 rounding between stage 1 and stage 2.
+// LiteRtNvidiaLaunchMoeHiddenRotation(..., kLiteRtNvidiaMoeHiddenBf16, ...)
+// when it runs one launch per stage, including BF16 rounding between stage 1
+// and stage 2.
 inline void RotateHiddenBf16(uint16_t* hidden_bf16, int32_t rows,
                              int32_t hidden_dim, int32_t d, const float* q2,
                              const float* q1) {
@@ -255,6 +256,47 @@ inline void RotateHiddenBf16(uint16_t* hidden_bf16, int32_t rows,
         row[static_cast<size_t>(o) * d + j] = FloatToBf16Bits(acc);
       }
     }
+  }
+}
+
+// Exact fmaf in-place BF16 hidden rotation reference matching
+// LiteRtNvidiaLaunchMoeHiddenRotation(..., kLiteRtNvidiaMoeHiddenBf16, ...)
+// when it runs both stages in one launch: the stages of RotateHiddenFp32 on
+// the row's FP32 values, rounded to BF16 once at the end.
+inline void RotateHiddenBf16Fused(uint16_t* hidden_bf16, int32_t rows,
+                                  int32_t hidden_dim, int32_t d,
+                                  const float* q2, const float* q1) {
+  std::vector<float> wide(static_cast<size_t>(hidden_dim));
+  for (int32_t r = 0; r < rows; ++r) {
+    uint16_t* row = hidden_bf16 + static_cast<size_t>(r) * hidden_dim;
+    for (int32_t idx = 0; idx < hidden_dim; ++idx) {
+      wide[idx] = Bf16BitsToFloat(row[idx]);
+    }
+    RotateHiddenFp32(wide.data(), /*rows=*/1, hidden_dim, d, q2, q1);
+    for (int32_t idx = 0; idx < hidden_dim; ++idx) {
+      row[idx] = FloatToBf16Bits(wide[idx]);
+    }
+  }
+}
+
+// The widest row whose two stages LiteRtNvidiaLaunchMoeHiddenRotation runs in
+// one launch: kLiteRtNvidiaMoeHiddenRotationFusedMaxDim of
+// trtllm/moe_hidden_rotation.h, which a host-only header cannot include.
+inline constexpr int32_t kHiddenRotationFusedMaxDim = 5632;
+
+// The BF16 rotation with the rounding of the launches that
+// LiteRtNvidiaLaunchMoeHiddenRotation(..., kLiteRtNvidiaMoeHiddenBf16, ...)
+// makes: RotateHiddenBf16Fused for two stages over a row that fits one launch
+// when `fused` (LiteRtNvidiaMoeHiddenRotationFused()), RotateHiddenBf16
+// otherwise.
+inline void RotateHiddenBf16AsLaunched(uint16_t* hidden_bf16, int32_t rows,
+                                       int32_t hidden_dim, int32_t d,
+                                       const float* q2, const float* q1,
+                                       bool fused) {
+  if (fused && q1 != nullptr && hidden_dim <= kHiddenRotationFusedMaxDim) {
+    RotateHiddenBf16Fused(hidden_bf16, rows, hidden_dim, d, q2, q1);
+  } else {
+    RotateHiddenBf16(hidden_bf16, rows, hidden_dim, d, q2, q1);
   }
 }
 

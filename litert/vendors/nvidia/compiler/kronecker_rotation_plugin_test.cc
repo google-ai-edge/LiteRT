@@ -18,6 +18,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <random>
 #include <utility>
@@ -46,6 +48,14 @@ DeviceBytes ToDevice(const void* data, size_t bytes) {
     EXPECT_EQ(cudaMemcpy(p, data, bytes, cudaMemcpyHostToDevice), cudaSuccess);
   }
   return DeviceBytes(p);
+}
+
+// Whether LiteRtNvidiaLaunchMoeHiddenRotation runs two stages in one launch
+// (LITERT_NVIDIA_MOE_ROTATION_FUSED is not 0): which rounding the plugin's
+// output has (ref::RotateHiddenBf16AsLaunched).
+bool RotationFusedFromEnvironment() {
+  const char* value = std::getenv("LITERT_NVIDIA_MOE_ROTATION_FUSED");
+  return value == nullptr || std::strcmp(value, "0") != 0;
 }
 
 std::vector<float> MakeIdentity(int32_t n) {
@@ -227,8 +237,9 @@ TEST(KroneckerRotationPluginTest, BitExactAgainstReferenceOneAndTwoStage) {
         const std::vector<uint16_t> got = RunPlugin(
             p.get(), rows, dim, sc.d, x_bf16, q2, two_stage ? &q1 : nullptr);
         std::vector<uint16_t> expected = x_bf16;
-        ref::RotateHiddenBf16(expected.data(), rows, dim, sc.d, q2.data(),
-                              two_stage ? q1.data() : nullptr);
+        ref::RotateHiddenBf16AsLaunched(
+            expected.data(), rows, dim, sc.d, q2.data(),
+            two_stage ? q1.data() : nullptr, RotationFusedFromEnvironment());
         EXPECT_EQ(got, expected) << "rows=" << rows << " d=" << sc.d
                                  << " m=" << sc.m << " two_stage=" << two_stage;
 

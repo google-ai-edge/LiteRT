@@ -14,11 +14,13 @@
 
 #include "litert/vendors/nvidia/trtllm/moe_ext_reference.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <random>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -171,6 +173,130 @@ TEST(MoeExtReferenceTest, IdentityRotationIsNoOp) {
   RotateHiddenBf16(bf16_rot.data(), kRows, kHidden, kD, id_d.data(),
                    id_m.data());
   EXPECT_EQ(bf16_rot, bf16_src);
+}
+
+// RotateHiddenBf16Fused is RotateHiddenFp32 on the row's BF16 values, rounded
+// once. With one stage that is RotateHiddenBf16; with two it differs from it
+// and is not further from the rotation in double precision.
+TEST(MoeExtReferenceTest, FusedBf16RotationRoundsOnce) {
+  const std::vector<std::pair<int32_t, int32_t>> cases = {
+      {32, 3}, {8, 12}, {96, 1}, {4, 6}, {1, 24}, {7, 5}};
+  constexpr int32_t kRows = 16;
+  double fused_squares = 0.0;
+  double staged_squares = 0.0;
+  double fused_max = 0.0;
+  double staged_max = 0.0;
+  for (const auto& [d, m] : cases) {
+    SCOPED_TRACE(testing::Message() << "d=" << d << " m=" << m);
+    const int32_t hidden_dim = d * m;
+    const std::vector<float> q2 = MakeRandomMatrix(d, d, 500 + d);
+    const std::vector<float> q1 = MakeRandomMatrix(m, m, 600 + m);
+    const std::vector<float> x = MakeRandomMatrix(kRows, hidden_dim, 700 + d);
+    std::vector<uint16_t> src(x.size());
+    std::vector<float> src_f(x.size());
+    for (size_t i = 0; i < x.size(); ++i) {
+      src[i] = FloatToBf16Bits(x[i]);
+      src_f[i] = Bf16BitsToFloat(src[i]);
+    }
+
+    const std::vector<float> id_d = MakeIdentity(d);
+    const std::vector<float> id_m = MakeIdentity(m);
+    std::vector<uint16_t> identity = src;
+    RotateHiddenBf16Fused(identity.data(), kRows, hidden_dim, d, id_d.data(),
+                          id_m.data());
+    EXPECT_EQ(identity, src);
+
+    std::vector<uint16_t> fused_q2 = src;
+    RotateHiddenBf16Fused(fused_q2.data(), kRows, hidden_dim, d, q2.data(),
+                          nullptr);
+    std::vector<uint16_t> staged_q2 = src;
+    RotateHiddenBf16(staged_q2.data(), kRows, hidden_dim, d, q2.data(),
+                     nullptr);
+    EXPECT_EQ(fused_q2, staged_q2);
+
+    std::vector<uint16_t> fused = src;
+    RotateHiddenBf16Fused(fused.data(), kRows, hidden_dim, d, q2.data(),
+                          q1.data());
+    std::vector<float> wide = src_f;
+    RotateHiddenFp32(wide.data(), kRows, hidden_dim, d, q2.data(), q1.data());
+    for (size_t i = 0; i < wide.size(); ++i) {
+      ASSERT_EQ(fused[i], FloatToBf16Bits(wide[i])) << "idx=" << i;
+    }
+    std::vector<uint16_t> staged = src;
+    RotateHiddenBf16(staged.data(), kRows, hidden_dim, d, q2.data(), q1.data());
+    EXPECT_NE(fused, staged);
+
+    // What the launch computes: one rounding for two stages when enabled.
+    for (bool enabled : {false, true}) {
+      std::vector<uint16_t> launched = src;
+      RotateHiddenBf16AsLaunched(launched.data(), kRows, hidden_dim, d,
+                                 q2.data(), q1.data(), enabled);
+      EXPECT_EQ(launched, enabled ? fused : staged);
+      std::vector<uint16_t> launched_q2 = src;
+      RotateHiddenBf16AsLaunched(launched_q2.data(), kRows, hidden_dim, d,
+                                 q2.data(), nullptr, enabled);
+      EXPECT_EQ(launched_q2, staged_q2);
+    }
+
+    std::vector<double> mid(static_cast<size_t>(hidden_dim));
+    for (int32_t r = 0; r < kRows; ++r) {
+      const size_t base = static_cast<size_t>(r) * hidden_dim;
+      for (int32_t b = 0; b < m; ++b) {
+        for (int32_t o = 0; o < d; ++o) {
+          double acc = 0.0;
+          for (int32_t i = 0; i < d; ++i) {
+            acc += static_cast<double>(src_f[base + b * d + i]) *
+                   static_cast<double>(q2[static_cast<size_t>(o) * d + i]);
+          }
+          mid[static_cast<size_t>(b) * d + o] = acc;
+        }
+      }
+      for (int32_t p = 0; p < m; ++p) {
+        for (int32_t j = 0; j < d; ++j) {
+          double exact = 0.0;
+          for (int32_t k = 0; k < m; ++k) {
+            exact += static_cast<double>(q1[static_cast<size_t>(p) * m + k]) *
+                     mid[static_cast<size_t>(k) * d + j];
+          }
+          const size_t at = base + static_cast<size_t>(p) * d + j;
+          const double fused_error = std::fabs(
+              static_cast<double>(Bf16BitsToFloat(fused[at])) - exact);
+          const double staged_error = std::fabs(
+              static_cast<double>(Bf16BitsToFloat(staged[at])) - exact);
+          fused_squares += fused_error * fused_error;
+          staged_squares += staged_error * staged_error;
+          fused_max = std::max(fused_max, fused_error);
+          staged_max = std::max(staged_max, staged_error);
+        }
+      }
+    }
+  }
+  // A row too wide for one launch is rounded after each stage.
+  {
+    constexpr int32_t kD = 32;
+    constexpr int32_t kM = kHiddenRotationFusedMaxDim / kD + 1;
+    constexpr int32_t kWide = kD * kM;
+    const std::vector<float> q2 = MakeRandomMatrix(kD, kD, 801);
+    const std::vector<float> q1 = MakeRandomMatrix(kM, kM, 802);
+    const std::vector<float> x = MakeRandomMatrix(1, kWide, 803);
+    std::vector<uint16_t> src(x.size());
+    for (size_t i = 0; i < x.size(); ++i) src[i] = FloatToBf16Bits(x[i]);
+    std::vector<uint16_t> staged = src;
+    RotateHiddenBf16(staged.data(), 1, kWide, kD, q2.data(), q1.data());
+    std::vector<uint16_t> fused = src;
+    RotateHiddenBf16Fused(fused.data(), 1, kWide, kD, q2.data(), q1.data());
+    EXPECT_NE(fused, staged);
+    std::vector<uint16_t> launched = src;
+    RotateHiddenBf16AsLaunched(launched.data(), 1, kWide, kD, q2.data(),
+                               q1.data(), /*fused=*/true);
+    EXPECT_EQ(launched, staged);
+  }
+  RecordProperty("fused_squares", std::to_string(fused_squares));
+  RecordProperty("staged_squares", std::to_string(staged_squares));
+  RecordProperty("fused_max", std::to_string(fused_max));
+  RecordProperty("staged_max", std::to_string(staged_max));
+  EXPECT_LE(fused_squares, staged_squares);
+  EXPECT_LE(fused_max, staged_max);
 }
 
 TEST(MoeExtReferenceTest, PermutationRotationPermutesHiddenVector) {
