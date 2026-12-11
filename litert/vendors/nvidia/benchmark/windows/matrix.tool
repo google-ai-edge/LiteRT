@@ -78,11 +78,14 @@ def main():
       failed.append(' '.join(extra))
 
   def long_context(spec, workload):
-    """A long-context run's real text, context expansion and host-placed experts."""
+    """A long-context run's real text, context expansion and host-placed experts. The device
+    reserve that decides how many layers of experts stay on the GPU is models.json's, unless the
+    machine's config.json names its own ("long_context_args": {"128k": [...]}): what the device
+    holds beside the context depends on its memory."""
     prompt = prompts / (workloads['text']['prompts'].get(workload, 'prompt_' + workload) + '.txt')
+    extra = config.get('long_context_args', {}).get(workload) or spec.get('long_context_args', {}).get(workload, [])
     # --cli-arg=VALUE: argparse reads a separate value that starts with -- as another option.
-    return ['--prompt-file', str(prompt), '--cli-arg=--allow_context_length_expansion=true',
-            *spec.get('long_context_args', {}).get(workload, [])]
+    return ['--prompt-file', str(prompt), '--cli-arg=--allow_context_length_expansion=true', *extra]
 
   for model in models:
     spec = registry[model]
