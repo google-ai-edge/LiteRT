@@ -19837,6 +19837,105 @@ class TensorRtGraphBuilder {
     const auto& p = parsed->params;
     const auto& in = op.Inputs();
     LITERT_ASSIGN_OR_RETURN(auto* q, GetTensor(in[0]));
+    int32_t out_type = kLiteRtNvidiaQsaTypeDefault;
+    int32_t q_round_type = kLiteRtNvidiaQsaTypeDefault;
+    const nvinfer1::DataType orig_q_type = q->getType();
+    bool folded_query_cast = false;
+    const auto orig_q_def = in[0].GetDefiningOp();
+    const int orig_q_producer_code =
+        orig_q_def ? static_cast<int>(orig_q_def->Code()) : -1;
+    if (LiteRtNvidiaQsaFoldQueryCastEnabled() &&
+        (orig_q_type == nvinfer1::DataType::kHALF ||
+         orig_q_type == nvinfer1::DataType::kFLOAT)) {
+      Tensor cursor = in[0];
+      nvinfer1::ITensor* folded_q = nullptr;
+      bool saw_cast = false;
+      bool saw_half = (orig_q_type == nvinfer1::DataType::kHALF);
+      for (int hop = 0; hop < 6; ++hop) {
+        const auto producer = cursor.GetDefiningOp();
+        if (!producer || producer->Inputs().empty() ||
+            producer->Outputs().size() != 1) {
+          break;
+        }
+        const LiteRtOpCode code = producer->Code();
+        const Tensor src = producer->Inputs()[0];
+        if (src.HasWeights()) break;
+        const auto src_it = tensor_map_.find(src.Get());
+        if (src_it == tensor_map_.end() || src_it->second == nullptr) break;
+        const nvinfer1::DataType src_type = src_it->second->getType();
+        if (src_type != nvinfer1::DataType::kBF16 &&
+            src_type != nvinfer1::DataType::kHALF &&
+            src_type != nvinfer1::DataType::kFLOAT) {
+          break;
+        }
+        if (code == kLiteRtOpCodeTflCast) {
+          if (producer->Inputs().size() != 1 ||
+              !IsFloatLike(src.ElementType()) ||
+              !IsFloatLike(cursor.ElementType()) ||
+              src.QTypeId() != kLiteRtQuantizationNone) {
+            break;
+          }
+          saw_cast = true;
+          const auto cur_type_exp = ConvertDataType(cursor.ElementType());
+          if (!cur_type_exp.HasValue()) break;
+          if (*cur_type_exp == nvinfer1::DataType::kHALF) saw_half = true;
+          const auto cur_it = tensor_map_.find(cursor.Get());
+          if (cur_it != tensor_map_.end() && cur_it->second != nullptr &&
+              cur_it->second->getType() == nvinfer1::DataType::kHALF) {
+            saw_half = true;
+          }
+        } else if (code == kLiteRtOpCodeTflReshape) {
+          if (!IsFloatLike(src.ElementType()) ||
+              !IsFloatLike(cursor.ElementType())) {
+            break;
+          }
+        } else if (code == kLiteRtOpCodeTflDequantize) {
+          if (!Fp16ActivationsEnabled() || producer->Inputs().size() != 1) {
+            break;
+          }
+          if (src_type == nvinfer1::DataType::kFLOAT &&
+              ModeFloatType() == nvinfer1::DataType::kHALF) {
+            saw_half = true;
+          }
+        } else if (code == kLiteRtOpCodeTflQuantize) {
+          if (!Fp16ActivationsEnabled() || producer->Inputs().size() != 1 ||
+              cursor.QTypeId() == kLiteRtQuantizationPerTensor) {
+            break;
+          }
+          if (src_type == nvinfer1::DataType::kFLOAT &&
+              ModeFloatType() == nvinfer1::DataType::kHALF) {
+            saw_half = true;
+          }
+        } else {
+          break;
+        }
+        if (src_type == nvinfer1::DataType::kBF16 && saw_cast) {
+          folded_q = src_it->second;
+          break;
+        }
+        cursor = src;
+      }
+      if (folded_q != nullptr) {
+        const nvinfer1::Dims q_dims = q->getDimensions();
+        const nvinfer1::Dims src_dims = folded_q->getDimensions();
+        bool same_dims = q_dims.nbDims == src_dims.nbDims;
+        for (int d = 0; same_dims && d < q_dims.nbDims; ++d) {
+          same_dims = q_dims.d[d] == src_dims.d[d];
+        }
+        if (same_dims) {
+          if (orig_q_type == nvinfer1::DataType::kHALF) {
+            out_type = kLiteRtNvidiaQsaTypeFloat16;
+            q_round_type = kLiteRtNvidiaQsaTypeFloat16;
+          } else {
+            out_type = kLiteRtNvidiaQsaTypeFloat32;
+            q_round_type = saw_half ? kLiteRtNvidiaQsaTypeFloat16
+                                    : kLiteRtNvidiaQsaTypeFloat32;
+          }
+          q = folded_q;
+          folded_query_cast = true;
+        }
+      }
+    }
     nvinfer1::ITensor* caches[2] = {nullptr, nullptr};
     for (int i = 0; i < 2; ++i) {
       const Tensor cache = in[1 + i];
@@ -19889,9 +19988,9 @@ class TensorRtGraphBuilder {
     const bool has_mask_rows = mask_rows != nullptr;
     const int32_t int8_tiled =
         (parsed->int8_caches && rows) ? QsaInt8TiledMode() : 0;
-    TrtPtr<nvinfer1::IPluginV3> plugin(
-        CreateQsaAttentionPlugin(p.scale, /*value_columns=*/!rows, p.k_scale,
-                                 p.v_scale, int8_tiled, has_mask_rows));
+    TrtPtr<nvinfer1::IPluginV3> plugin(CreateQsaAttentionPlugin(
+        p.scale, /*value_columns=*/!rows, p.k_scale, p.v_scale, int8_tiled,
+        has_mask_rows, out_type, q_round_type));
     if (!plugin) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to create the QSA attention plugin");
@@ -19916,11 +20015,27 @@ class TensorRtGraphBuilder {
                    ? ", INT8 caches (tiled, high precision)"
                    : (int8_tiled == 1 ? ", INT8 caches (tiled, fast)"
                                       : ", INT8 caches"));
+    const auto trt_dtype_name = [](nvinfer1::DataType dt) {
+      switch (dt) {
+        case nvinfer1::DataType::kFLOAT:
+          return "fp32";
+        case nvinfer1::DataType::kHALF:
+          return "fp16";
+        case nvinfer1::DataType::kBF16:
+          return "bf16";
+        default:
+          return "other";
+      }
+    };
     LITERT_LOG(LITERT_INFO,
                "NVIDIA TensorRT-RTX QSA attention: %d rows, %d heads on %d of "
-               "%d, %d keys, top %d blocks, values as %s%s",
+               "%d, %d keys, top %d blocks, values as %s%s, q=%s->%s "
+               "(def_op=%d, folded=%d, out=%d, round=%d)",
                p.rows, p.q_heads, p.kv_heads, p.head_dim, p.cache_len,
-               p.block_topk, rows ? "rows" : "columns", int8_mode);
+               p.block_topk, rows ? "rows" : "columns", int8_mode,
+               trt_dtype_name(orig_q_type), trt_dtype_name(q->getType()),
+               orig_q_producer_code, folded_query_cast ? 1 : 0, out_type,
+               q_round_type);
     return SetOutputTensor(op.Outputs()[0], layer->getOutput(0));
   }
 

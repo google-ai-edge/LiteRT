@@ -886,11 +886,12 @@ TEST(FusedGatedDeltaBlockTest, PrefillInPlaceConvStateAndMasksAtWyShapes) {
   }
 }
 
-// Capturing a masked multi-row fused launch produces exactly 3 kernel nodes
-// (prologue+valid, update, epilogue+conv_state) and replays bit-identically on
-// changed inputs, valid_len, and masks.
+// Capturing a masked multi-row fused launch produces exactly 4 kernel nodes
+// (prologue+valid, the update's chunks' key products, update,
+// epilogue+conv_state) and replays bit-identically on changed inputs,
+// valid_len, and masks.
 TEST(FusedGatedDeltaBlockTest,
-     PrefillGraphCaptureLaunchesThreeKernelsAndReplays) {
+     PrefillGraphCaptureLaunchesFourKernelsAndReplays) {
   const auto sp = MakeSplitParams(
       /*tokens=*/32, /*kh=*/2, /*vh=*/4, /*dk=*/128, /*dv=*/128, /*taps=*/4,
       /*silu=*/1, /*channels_last=*/1, /*sigmoid_gate=*/0,
@@ -946,7 +947,7 @@ TEST(FusedGatedDeltaBlockTest,
   ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
   size_t num_nodes = 0;
   ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &num_nodes), cudaSuccess);
-  EXPECT_EQ(num_nodes, 3u);
+  EXPECT_EQ(num_nodes, 4u);
 
   cudaGraphExec_t exec = nullptr;
   ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
@@ -1052,11 +1053,13 @@ TEST(FusedGatedDeltaBlockTest,
 constexpr int32_t kRowsAuto = 0;
 constexpr int32_t kRowsOff = 1;
 constexpr int32_t kRowsOn = 2;
+constexpr int32_t kRowsAll = 3;
 
 // Restores the launch's own choice of its kernels at scope exit.
 struct RestoreRowsKernels {
   ~RestoreRowsKernels() {
     LiteRtNvidiaSetGatedDeltaBlockRowsKernelsForTest(kRowsAuto);
+    LiteRtNvidiaSetGatedDeltaBlockRowsSegmentForTest(0);
   }
 };
 
@@ -1254,6 +1257,8 @@ TEST(FusedGatedDeltaBlockTest, RowsKernelsMatchPerRowKernelsBitForBit) {
   struct Shape {
     int tokens, key_heads, value_heads, key_dim, value_dim, taps;
     int channels_last;
+    // What of the mask and valid length below, or by the shape's place.
+    int masking = -1;
   };
   std::vector<Shape> shapes;
   for (const int tokens : {2, 17, 33, 64}) {
@@ -1271,6 +1276,18 @@ TEST(FusedGatedDeltaBlockTest, RowsKernelsMatchPerRowKernelsBitForBit) {
   shapes.push_back({1024, 1, 2, 64, 32, 4, 0});
   shapes.push_back({1024, 2, 4, 128, 128, 4, 1});
   shapes.push_back({1000, 1, 2, 256, 64, 3, 1});
+  // Rows of a value head of several values per thread of a block of the
+  // kernels of a block per row, and of a count its warps do not divide.
+  shapes.push_back({40, 1, 2, 64, 288, 5, 1});
+  shapes.push_back({33, 2, 2, 128, 544, 4, 0});
+  shapes.push_back({19, 1, 3, 64, 416, 2, 1});
+  shapes.push_back({25, 1, 2, 128, 96, 6, 1});
+  shapes.push_back({25, 1, 2, 64, 64, 7, 0});
+  // Prefill chunks that keep every row, of rows with values for every warp of
+  // a block of those kernels: the outputs are rounded to BF16, and it takes
+  // this many for the order of a row's sum of squares to show in them.
+  shapes.push_back({1024, 2, 4, 128, 160, 4, 1, /*masking=*/0});
+  shapes.push_back({1024, 1, 4, 64, 288, 2, 0, /*masking=*/4});
   const int shape_count = static_cast<int>(shapes.size());
   for (int variant = 0; variant < shape_count; ++variant) {
     const Shape& s = shapes[variant];
@@ -1283,7 +1300,7 @@ TEST(FusedGatedDeltaBlockTest, RowsKernelsMatchPerRowKernelsBitForBit) {
         /*zba_tail=*/padded ? 12 : 0);
     FusedCase c = RandomFusedCase(sp, 1000 + 10 * variant);
     const int tokens = s.tokens;
-    switch (variant % 7) {
+    switch (s.masking >= 0 ? s.masking : variant % 7) {
       case 0:
         break;
       case 1:
@@ -1322,21 +1339,53 @@ TEST(FusedGatedDeltaBlockTest, RowsKernelsMatchPerRowKernelsBitForBit) {
     ASSERT_TRUE(LiteRtNvidiaFusedGatedDeltaBlockSplitSupports(&sp));
     const FusedResults per_row = RunFused(sp, c, in_place, kRowsOff);
     const FusedResults rows = RunFused(sp, c, in_place, kRowsOn);
+    const FusedResults all_rows = RunFused(sp, c, in_place, kRowsAll);
     const FusedResults chosen = RunFused(sp, c, in_place, kRowsAuto);
     ASSERT_NO_FATAL_FAILURE(ExpectSameFusedResults(rows, per_row));
+    ASSERT_NO_FATAL_FAILURE(ExpectSameFusedResults(all_rows, per_row));
     ASSERT_NO_FATAL_FAILURE(ExpectSameFusedResults(chosen, per_row));
+    // Nor do the bits depend on the rows a warp takes: one, a count that
+    // divides no chunk here, and more than the default.
+    for (const int32_t segment : {1, 5, 32}) {
+      SCOPED_TRACE(::testing::Message() << "segment=" << segment);
+      LiteRtNvidiaSetGatedDeltaBlockRowsSegmentForTest(segment);
+      const FusedResults segmented = RunFused(sp, c, in_place, kRowsAll);
+      LiteRtNvidiaSetGatedDeltaBlockRowsSegmentForTest(0);
+      ASSERT_NO_FATAL_FAILURE(ExpectSameFusedResults(segmented, per_row));
+    }
     // A launch that computes something: not the values Upload left.
     EXPECT_NE(per_row.out, std::vector<uint16_t>(per_row.out.size(), 0x3c00u));
   }
+  // Zero inputs with negative convolution weights: checks that unrolled
+  // register-window evaluation matches the runtime loop's signed-zero bits.
+  for (const int taps : {2, 4, 8}) {
+    for (const int silu : {0, 1}) {
+      const auto sp = MakeSplitParams(
+          /*tokens=*/24, /*kh=*/1, /*vh=*/2, /*dk=*/128, /*dv=*/64, taps, silu,
+          /*channels_last=*/silu, /*sigmoid_gate=*/0, /*conv_offset=*/0,
+          /*conv_tail=*/0, /*zba_offset=*/0, /*zba_tail=*/0);
+      FusedCase c = RandomFusedCase(sp, 1900 + 10 * taps + silu);
+      std::fill(c.conv_proj.begin(), c.conv_proj.end(), uint16_t{0});
+      std::fill(c.in.conv_state.begin(), c.in.conv_state.end(), 0.0f);
+      std::fill(c.in.conv_weight.begin(), c.in.conv_weight.end(), -1.5f);
+      SCOPED_TRACE(::testing::Message()
+                   << "zero_inputs taps=" << taps << " silu=" << silu);
+      const FusedResults per_row =
+          RunFused(sp, c, /*in_place=*/false, kRowsOff);
+      const FusedResults rows = RunFused(sp, c, /*in_place=*/false, kRowsOn);
+      ASSERT_NO_FATAL_FAILURE(ExpectSameFusedResults(rows, per_row));
+    }
+  }
 }
 
-// With either kind of kernels a masked chunk's launch is three nodes of a
-// graph captured under either mode, and every replay gives the bits of the
+// With either kind of kernels a masked chunk's launch is four nodes of a
+// graph captured under either mode (its update is two: the chunks' key
+// products go ahead of it), and every replay gives the bits of the
 // same launch enqueued on a stream, for the inputs, valid length and mask
 // that the buffers hold at that replay.
-TEST(FusedGatedDeltaBlockTest, RowsKernelsCaptureAsThreeNodesAndReplay) {
+TEST(FusedGatedDeltaBlockTest, RowsKernelsCaptureAsFourNodesAndReplay) {
   const RestoreRowsKernels restore;
-  // A segment of rows and half of one.
+  // Several segments of rows.
   const auto sp = MakeSplitParams(
       /*tokens=*/48, /*kh=*/2, /*vh=*/4, /*dk=*/128, /*dv=*/128, /*taps=*/4,
       /*silu=*/1, /*channels_last=*/1, /*sigmoid_gate=*/0,
@@ -1356,7 +1405,7 @@ TEST(FusedGatedDeltaBlockTest, RowsKernelsCaptureAsThreeNodesAndReplay) {
   cudaStream_t stream = nullptr;
   ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
             cudaSuccess);
-  for (const int32_t rows_mode : {kRowsOn, kRowsOff}) {
+  for (const int32_t rows_mode : {kRowsAuto, kRowsOn, kRowsAll, kRowsOff}) {
     for (const cudaStreamCaptureMode capture_mode :
          {cudaStreamCaptureModeThreadLocal, cudaStreamCaptureModeGlobal}) {
       SCOPED_TRACE(::testing::Message()
@@ -1371,7 +1420,7 @@ TEST(FusedGatedDeltaBlockTest, RowsKernelsCaptureAsThreeNodesAndReplay) {
       ASSERT_EQ(launch_status, cudaSuccess);
       size_t num_nodes = 0;
       ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &num_nodes), cudaSuccess);
-      EXPECT_EQ(num_nodes, 3u);
+      EXPECT_EQ(num_nodes, 4u);
       cudaGraphExec_t exec = nullptr;
       ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
       for (const Replay& r : replays) {
@@ -1396,12 +1445,18 @@ TEST(FusedGatedDeltaBlockTest, RowsKernelsCaptureAsThreeNodesAndReplay) {
 // enqueued back to back on a stream and replayed from a CUDA graph, with the
 // kernels of a block per row and with the rows kernels.
 // GATED_DELTA_BLOCK_BENCH_SHAPE=tokens,key_heads,value_heads,key_dim,
-// value_dim,taps sets the shape.
+// value_dim,taps sets the shape, and GATED_DELTA_BLOCK_BENCH_SEGMENT the rows
+// a warp of the rows kernels takes (0, the default, in the output).
 TEST(FusedGatedDeltaBlockTest, TimesPrefillLaunches) {
   if (std::getenv("GATED_DELTA_BLOCK_TIMING") == nullptr) {
     GTEST_SKIP() << "Set GATED_DELTA_BLOCK_TIMING=1.";
   }
   const RestoreRowsKernels restore;
+  int segment = 0;
+  if (const char* text = std::getenv("GATED_DELTA_BLOCK_BENCH_SEGMENT")) {
+    segment = std::atoi(text);
+    LiteRtNvidiaSetGatedDeltaBlockRowsSegmentForTest(segment);
+  }
   int tokens = 1024, key_heads = 8, value_heads = 16;
   int key_dim = 128, value_dim = 128, taps = 4;
   if (const char* text = std::getenv("GATED_DELTA_BLOCK_BENCH_SHAPE")) {
@@ -1471,11 +1526,11 @@ TEST(FusedGatedDeltaBlockTest, TimesPrefillLaunches) {
     EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
     std::printf(
         "gated_delta_block tokens=%d key_heads=%d value_heads=%d key_dim=%d "
-        "value_dim=%d taps=%d rows_kernels=%s: %.2f us per launch, %.2f us in "
-        "a graph\n",
+        "value_dim=%d taps=%d rows_kernels=%s segment=%d: %.2f us per launch, "
+        "%.2f us in a graph\n",
         tokens, key_heads, value_heads, key_dim, value_dim, taps,
-        rows_mode == kRowsOn ? "on" : "off", 1000.0f * direct_ms / kLaunches,
-        1000.0f * graph_ms / kLaunches);
+        rows_mode == kRowsOn ? "on" : "off", segment,
+        1000.0f * direct_ms / kLaunches, 1000.0f * graph_ms / kLaunches);
   }
   EXPECT_EQ(cudaEventDestroy(start), cudaSuccess);
   EXPECT_EQ(cudaEventDestroy(stop), cudaSuccess);

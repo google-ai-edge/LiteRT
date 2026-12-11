@@ -182,4 +182,36 @@ TEST(QsaAttentionParamsTest, Int8TiledUsesTiledWorkspaceForMultiRowRowsOnly) {
   EXPECT_EQ(int8_tiled_1024, LiteRtNvidiaQsaAttentionWorkspaceBytes(&fp16));
 }
 
+TEST(QsaAttentionParamsTest,
+     OutTypeAndQueryRoundTypeValidationAndWorkspaceInvariance) {
+  const LiteRtNvidiaQsaAttentionParams base = Int8Params();
+  const size_t base_ws = LiteRtNvidiaQsaAttentionWorkspaceBytes(&base);
+  ASSERT_GT(base_ws, 0u);
+  for (int32_t out_type :
+       {kLiteRtNvidiaQsaTypeDefault, kLiteRtNvidiaQsaTypeFloat32,
+        kLiteRtNvidiaQsaTypeFloat16, kLiteRtNvidiaQsaTypeBFloat16}) {
+    for (int32_t q_round_type :
+         {kLiteRtNvidiaQsaTypeDefault, kLiteRtNvidiaQsaTypeFloat32,
+          kLiteRtNvidiaQsaTypeFloat16, kLiteRtNvidiaQsaTypeBFloat16}) {
+      LiteRtNvidiaQsaAttentionParams p = base;
+      p.out_type = out_type;
+      p.q_round_type = q_round_type;
+      EXPECT_TRUE(LiteRtNvidiaQsaAttentionSupports(&p))
+          << "out_type=" << out_type << " q_round_type=" << q_round_type;
+      EXPECT_EQ(LiteRtNvidiaQsaAttentionWorkspaceBytes(&p), base_ws);
+    }
+  }
+  for (int32_t bad : {-1, 4, 99}) {
+    LiteRtNvidiaQsaAttentionParams p = base;
+    p.out_type = bad;
+    EXPECT_FALSE(LiteRtNvidiaQsaAttentionSupports(&p)) << "out_type=" << bad;
+    EXPECT_EQ(LiteRtNvidiaQsaAttentionWorkspaceBytes(&p), 0u);
+    p = base;
+    p.q_round_type = bad;
+    EXPECT_FALSE(LiteRtNvidiaQsaAttentionSupports(&p))
+        << "q_round_type=" << bad;
+    EXPECT_EQ(LiteRtNvidiaQsaAttentionWorkspaceBytes(&p), 0u);
+  }
+}
+
 }  // namespace

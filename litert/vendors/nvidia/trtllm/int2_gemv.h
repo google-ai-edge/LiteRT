@@ -82,6 +82,11 @@ extern "C" void LiteRtNvidiaSetSubbyteGemvAdaptiveTiles(int32_t enabled);
 extern "C" void LiteRtNvidiaSetSubbyteGemvOutputsPerBlock(
     int32_t outputs_per_block);
 
+// Overrides LITERT_NVIDIA_SUBBYTE_GEMV_FLAT for tests: 0 disables the flat
+// dynamic-INT8 group GEMV body, > 0 enables it, < 0 restores the environment
+// variable (default on).
+extern "C" void LiteRtNvidiaSetSubbyteGemvFlatForTest(int32_t enabled);
+
 // Maximum members dispatched in one group GEMV kernel launch. Calls with more
 // members split into multiple launches of at most this many members.
 constexpr int kLiteRtNvidiaSubbyteGemvGroupMaxMembers = 8;
@@ -212,5 +217,40 @@ extern "C" void LiteRtNvidiaSetRotatedGroupFusedForTest(int32_t enabled);
 // nothing, as if they were not running.
 extern "C" void LiteRtNvidiaSetRotatedGroupFusedDebugForTest(
     int32_t help_after, uint32_t skip_tile_mask);
+
+// One key of an inline-rotated decode group: a Kronecker rotation of the
+// group's input row computed inside each GEMV block with no global workspace.
+struct LiteRtNvidiaRotatedGroupInlineKey {
+  const float* rot_d;  // FP32 [d, d] row-major
+  const float* rot_m;  // FP32 [m, m] row-major, m = input_size / d (two-stage)
+  int32_t d;
+  int32_t two_stage;  // 0 or 1
+};
+
+// Computes each rotated key and the dynamic-INT8 group GEMV over `members` in
+// one launch per chunk of up to kLiteRtNvidiaSubbyteGemvGroupMaxMembers
+// members, recomputing each block's key in shared memory with no global
+// workspace or cross-CTA synchronization. `x` is the BF16 input row
+// [input_size]; `member_keys[i]` selects the key in [0, num_keys) for
+// `members[i]`. Every member's output is bit-identical to
+// LiteRtNvidiaLaunchRotatedLinearRotation followed by
+// LiteRtNvidiaLaunchBf16SubbyteGemvGroup.
+//
+// Returns cudaErrorNotSupported, having launched nothing, when the inline
+// launch does not apply: rows != 1, input_size > 512, num_keys > 4, any
+// unrotated key, any key rejected by LiteRtNvidiaPlanRotatedLinearRotation
+// with tiles = 1 and a 16 KiB budget, any non-FP32-dynamic-INT8 member, more
+// than 2048 total blocks across all chunks, or
+// LITERT_NVIDIA_ROTATED_GROUP_INLINE != 1 (default off).
+extern "C" cudaError_t LiteRtNvidiaLaunchRotatedGroupInline(
+    const void* x, const LiteRtNvidiaRotatedGroupInlineKey* keys, int num_keys,
+    const LiteRtNvidiaSubbyteGemvGroupMember* members,
+    const int32_t* member_keys, int num_members, int rows, int input_size,
+    cudaStream_t stream);
+
+// Overrides LITERT_NVIDIA_ROTATED_GROUP_INLINE for tests: 0 disables the
+// inline rotation launch, > 0 enables it, < 0 restores the environment
+// variable (default off).
+extern "C" void LiteRtNvidiaSetRotatedGroupInlineForTest(int32_t enabled);
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_INT2_GEMV_H_

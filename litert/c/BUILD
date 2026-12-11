@@ -532,8 +532,6 @@ cc_test(
 #         ":litert_tensor_buffer",
 #         ":litert_tensor_buffer_types",
 #         "@com_google_googletest//:gtest_main",
-#         "@ml_drift//ml_drift/syrtis:environment",
-#         "@ml_drift//ml_drift/syrtis:vulkan_wrapper",
 #         "@ml_drift//ml_drift/webgpu:environment",
 #         "//litert/c/internal:litert_tensor_buffer_registry",
 #         "//litert/cc:litert_any",

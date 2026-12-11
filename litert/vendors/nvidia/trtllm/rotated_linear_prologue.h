@@ -84,6 +84,17 @@ extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearPrologue(
     const float* rot_d, const float* rot_m, void* activation, float* row_scale,
     float* row_sum, cudaStream_t stream);
 
+// Controls whether LiteRtNvidiaLaunchRotatedLinearPrologue delegates
+// small-batch out-of-place BF16 rotations (quant == None, row_scale == nullptr,
+// row_sum == nullptr, activation != x, and automatic tile count > 1) to
+// LiteRtNvidiaLaunchRotatedLinearRotation. On by default unless the environment
+// has LITERT_NVIDIA_ROTATED_LINEAR_PROLOGUE_TILED=0 (read once per process).
+// For tests: 1 turns delegation on and 0 off whatever the environment says; a
+// negative value goes back to the environment's choice. Output bits are
+// identical either way.
+extern "C" void LiteRtNvidiaSetRotatedLinearPrologueTiledForTest(
+    int32_t enabled);
+
 // Output format of LiteRtNvidiaLaunchRotatedLinearRotation.
 enum LiteRtNvidiaRotatedLinearRotationOut : int32_t {
   // FP32 [rows, input_size] rotated rows plus optional per-tile (min, max)
@@ -175,5 +186,129 @@ extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearRotation(
     const LiteRtNvidiaRotatedLinearRotationShape* shape, const void* x,
     const float* rot_d, const float* rot_m, void* output, float* tile_ranges,
     int32_t tiles, cudaStream_t stream);
+
+// The layout of a key's int8 codes as the prefill GEMM reads them
+// (rotated_linear_gemm.h): by tile of 128 rows, then by chunk of 128 input
+// dims, then by row of the tile, so that a block of the GEMM copies contiguous
+// tiles.
+inline constexpr int32_t kLiteRtNvidiaRotatedLinearCodesTileRows = 128;
+inline constexpr int32_t kLiteRtNvidiaRotatedLinearCodesChunk = 128;
+
+// Byte offset of the code of (row, k) in a key's codes buffer of
+// [rows * input_size] bytes (rows and input_size multiples of 128).
+inline constexpr size_t LiteRtNvidiaRotatedLinearCodesOffset(
+    int32_t row, int32_t k, int32_t input_size) {
+  return static_cast<size_t>(row / kLiteRtNvidiaRotatedLinearCodesTileRows) *
+             static_cast<size_t>(kLiteRtNvidiaRotatedLinearCodesTileRows) *
+             static_cast<size_t>(input_size) +
+         static_cast<size_t>(k / kLiteRtNvidiaRotatedLinearCodesChunk) *
+             static_cast<size_t>(kLiteRtNvidiaRotatedLinearCodesTileRows *
+                                 kLiteRtNvidiaRotatedLinearCodesChunk) +
+         static_cast<size_t>(row % kLiteRtNvidiaRotatedLinearCodesTileRows) *
+             static_cast<size_t>(kLiteRtNvidiaRotatedLinearCodesChunk) +
+         static_cast<size_t>(k % kLiteRtNvidiaRotatedLinearCodesChunk);
+}
+
+// One key's outputs of LiteRtNvidiaLaunchRotatedLinearPrologueCodes: what the
+// prefill GEMM reads of the key. With q the dynamic INT8 code of a value and
+// zp the row's zero point (the q - zp of
+// LiteRtNvidiaLaunchRotatedLinearPrologue with emit == Integer),
+//   sum_k q[k] * w[k] - zp * sum_k w[k] = sum_k (q[k] - zp) * w[k]
+// exactly, so the codes are q itself and the row's offset is zp.
+struct LiteRtNvidiaRotatedLinearCodesOutput {
+  // [rows * input_size] at LiteRtNvidiaRotatedLinearCodesOffset: q in
+  // [-128, 127]; 4-byte aligned.
+  int8_t* codes;
+  int32_t* row_offset;  // [rows]: zp
+  float* row_scale;     // [rows]: the row's dynamic INT8 scale
+  // [rows] or nullptr: the sum of the row's float values, in the order of
+  // LiteRtNvidiaLaunchRotatedLinearPrologue for the rotated key and in the
+  // order of the prefill GEMM's prep kernel for the unrotated key (256
+  // threads, each adding the quads tid, tid + 256, ... of the row value by
+  // value; a shuffle-down reduction per warp; the warps in ascending order).
+  float* row_sum;
+  // FP32 [rows, input_size] row-major or nullptr: the rotated rows the
+  // quantizer read, for tests; 16-byte aligned. Must be nullptr for the
+  // unrotated key.
+  float* rotated_fp32;
+};
+
+// The arithmetic of the rotation of
+// LiteRtNvidiaLaunchRotatedLinearPrologueCodes.
+enum LiteRtNvidiaRotatedLinearCodesMath : int32_t {
+  // The launch chooses: the tensor cores where they are enabled and take the
+  // shape (see LiteRtNvidiaSetRotatedLinearPrologueTensorCoresForTest), else
+  // Fp32.
+  kLiteRtNvidiaRotatedLinearCodesMathAuto = 0,
+  // The exact ascending fmaf chains of LiteRtNvidiaLaunchRotatedLinearPrologue:
+  // every output is bit-identical to that launch followed by the GEMM's prep.
+  kLiteRtNvidiaRotatedLinearCodesMathFp32 = 1,
+};
+
+// LiteRtNvidiaLaunchRotatedLinearPrologue for a rotated key (shape->d > 0,
+// shape->quant == Main; shape->emit is not read) of the prefill GEMM, storing
+// the GEMM's operands directly: the key's int8 codes in the GEMM's layout, the
+// rows' offsets, scales and (optionally) sums. One launch, no workspace, no
+// host state: it can be captured in a CUDA graph.
+//
+// With `unrotated` != nullptr the launch also stores the same for the
+// unrotated key of the same x, the dynamic INT8 quantization of the rows of x
+// themselves (a row is in the block's shared memory for the rotation): what
+// the prefill GEMM's prep kernel stores for an unrotated key, bit for bit,
+// without its launch.
+//
+// Returns cudaErrorInvalidValue for arguments outside the contract, and
+// cudaErrorNotSupported, having launched nothing, for a shape or operands the
+// fused kernels do not take: rows or input_size not a multiple of 128, d or
+// (two-stage) m not a multiple of 4, x not 8-byte aligned, rot_d or rot_m not
+// 16-byte aligned, or a row that does not fit the kernels' shared memory.
+// The caller then runs LiteRtNvidiaLaunchRotatedLinearPrologue and the GEMM's
+// prep instead.
+extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearPrologueCodes(
+    const LiteRtNvidiaRotatedLinearPrologueShape* shape, const void* x,
+    const float* rot_d, const float* rot_m,
+    const LiteRtNvidiaRotatedLinearCodesOutput* rotated,
+    const LiteRtNvidiaRotatedLinearCodesOutput* unrotated, int32_t math,
+    cudaStream_t stream);
+
+// The rotation of LiteRtNvidiaLaunchRotatedLinearPrologueCodes on the tensor
+// cores, for the wide two-stage shapes (m, d) in {(64, 128), (64, 64),
+// (32, 64)}, on a device of compute capability 8.0 or newer whose blocks have
+// the shared memory for a row and rot_d. Every product is a TF32 (m16n8k8)
+// tensor-core product of operands split into two TF32 halves, hi(v) + lo(v) =
+// v to 2^-22:
+//   hi(v) = v rounded to TF32's 11 significant bits, half away from zero
+//           (non-finite values kept unchanged so NaN is not lost)
+//   lo(v) = hi(v - hi(v))
+//   stage d, y[b][o]: for each 8 input dims in turn, the products with
+//     hi(rot_d), then those with lo(rot_d), added to one accumulator (x is
+//     BF16, which TF32 holds exactly)
+//   stage m, z[p][j]: for each 8 rows in turn, hi(rot_m) hi(y), then
+//     hi(rot_m) lo(y), then lo(rot_m) hi(y), added to one accumulator
+// The rotated rows are therefore those of the FP32 chains to about 1e-6 of a
+// row's values and not to the bit: an INT8 code in some tens of thousands
+// differs by one from Fp32's. The quantizer, the row sum and everything
+// after them are exact on the rows the kernel rotated. The unrotated key does
+// not depend on the rotation: it keeps its bits.
+//
+// On by default unless the environment has
+// LITERT_NVIDIA_ROTATED_LINEAR_PROLOGUE_TC=0 (read once per process). For
+// tests: 1 turns the tensor cores on and 0 off whatever the environment says,
+// a negative value goes back to the environment's choice. Shapes and devices
+// they do not take run Fp32.
+extern "C" void LiteRtNvidiaSetRotatedLinearPrologueTensorCoresForTest(
+    int32_t enabled);
+
+// The blocks of a tensor-core launch, each of which takes every `blocks`-th
+// row, for tests: > 0 forces min(blocks, rows); <= 0 restores the device's
+// number of concurrent blocks. A row's results do not depend on it.
+extern "C" void LiteRtNvidiaSetRotatedLinearPrologueTensorCoreBlocksForTest(
+    int32_t blocks);
+
+// Whether a launch of `shape` with math == Auto would run on the tensor cores
+// of the current device as the switch stands (operands aligned as the launch
+// documents).
+extern "C" bool LiteRtNvidiaRotatedLinearPrologueUsesTensorCores(
+    const LiteRtNvidiaRotatedLinearPrologueShape* shape);
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_ROTATED_LINEAR_PROLOGUE_H_

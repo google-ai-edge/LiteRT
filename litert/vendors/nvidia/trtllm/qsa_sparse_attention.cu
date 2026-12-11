@@ -59,6 +59,40 @@ constexpr int kMaxDevices = 64;
 
 std::atomic<int> qsa_decode_fast{-1};
 std::atomic<int> qsa_int8_decode_row{-1};
+std::atomic<int32_t> qsa_tile_fetch_for_test{0};
+std::atomic<int32_t> qsa_tile_skip_for_test{1};
+std::atomic<int32_t> qsa_fold_query_cast_for_test{1};
+
+__host__ __device__ __forceinline__ int32_t EffectiveOutType(
+    const LiteRtNvidiaQsaAttentionParams& p) {
+  return p.out_type == kLiteRtNvidiaQsaTypeDefault ? p.q_type : p.out_type - 1;
+}
+
+__host__ __device__ __forceinline__ int32_t EffectiveQueryType(
+    const LiteRtNvidiaQsaAttentionParams& p) {
+  return p.q_round_type == kLiteRtNvidiaQsaTypeDefault ? p.q_type
+                                                       : p.q_round_type - 1;
+}
+
+inline bool ValidOptionalType(int32_t encoded) {
+  return encoded >= kLiteRtNvidiaQsaTypeDefault &&
+         encoded <= kLiteRtNvidiaQsaTypeBFloat16;
+}
+
+__device__ __forceinline__ void RoundQueryEight(int32_t q_round_type,
+                                                float (&eight)[8]) {
+  if (q_round_type == kLiteRtNvidiaQsaTypeFloat16) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      eight[j] = __half2float(__float2half(eight[j]));
+    }
+  } else if (q_round_type == kLiteRtNvidiaQsaTypeBFloat16) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      eight[j] = __bfloat162float(__float2bfloat16(eight[j]));
+    }
+  }
+}
 
 bool QsaDecodeFastEnabled() {
   const int forced = qsa_decode_fast.load(std::memory_order_relaxed);
@@ -772,6 +806,7 @@ __global__ void __launch_bounds__(kThreads) QsaAttendKernel(
     if (r < p.rows && h < heads) {
       LoadEightAsFloat(q, p.q_type,
                        (int64_t{head0 + h} * p.rows + r) * kDim + d, eight);
+      RoundQueryEight(p.q_round_type, eight);
     }
 #pragma unroll
     for (int j = 0; j < 8; ++j) staged[i + j] = eight[j];
@@ -957,15 +992,16 @@ __global__ void __launch_bounds__(kThreads) QsaAttendKernel(
   for (int h = 0; h < heads && h < kHeads; ++h) {
     const int32_t q_head = head0 + h;
     if (splits == 1) {
+      const int32_t out_type = EffectiveOutType(p);
       const float inv = l[h] > 0.0f ? 1.0f / l[h] : 0.0f;
       const int64_t base = (int64_t{row} * p.q_heads + q_head) * kDim +
                            lane * kPerLane;
 #pragma unroll
       for (int j = 0; j < kPerLane; ++j) {
         const float value = acc[h][j] * inv;
-        if (p.q_type == kLiteRtNvidiaQsaFloat16) {
+        if (out_type == kLiteRtNvidiaQsaFloat16) {
           StoreFromFloat(value, static_cast<__half*>(out) + base + j);
-        } else if (p.q_type == kLiteRtNvidiaQsaBFloat16) {
+        } else if (out_type == kLiteRtNvidiaQsaBFloat16) {
           StoreFromFloat(value, static_cast<__nv_bfloat16*>(out) + base + j);
         } else {
           StoreFromFloat(value, static_cast<float*>(out) + base + j);
@@ -1090,6 +1126,7 @@ __global__ void __launch_bounds__(
     float eight[8] = {};
     if (h < heads) {
       LoadEightAsFloat(q, p.q_type, int64_t{head0 + h} * kDim + d, eight);
+      RoundQueryEight(p.q_round_type, eight);
     }
     float* at = q_s + (h * kKeyParts + d / kPart) * kPartStride + d % kPart;
     *reinterpret_cast<float4*>(at) =
@@ -1466,15 +1503,16 @@ __global__ void __launch_bounds__(
   if (warp >= heads || lane >= kDim / 8) return;
   const int32_t q_head = head0 + warp;
   if (splits == 1) {
+    const int32_t out_type = EffectiveOutType(p);
     const float inv = run_l > 0.0f ? 1.0f / run_l : 0.0f;
     const int64_t base = int64_t{q_head} * kDim + 8 * lane;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
       float value = run[j] * inv;
       if constexpr (kInt8Cache) value *= p.v_scale;
-      if (p.q_type == kLiteRtNvidiaQsaFloat16) {
+      if (out_type == kLiteRtNvidiaQsaFloat16) {
         StoreFromFloat(value, static_cast<__half*>(out) + base + j);
-      } else if (p.q_type == kLiteRtNvidiaQsaBFloat16) {
+      } else if (out_type == kLiteRtNvidiaQsaBFloat16) {
         StoreFromFloat(value, static_cast<__nv_bfloat16*>(out) + base + j);
       } else {
         StoreFromFloat(value, static_cast<float*>(out) + base + j);
@@ -1527,9 +1565,10 @@ __global__ void __launch_bounds__(
 constexpr int kChunkTokens = 16;
 constexpr int kMaxTileVectors = 64;
 constexpr int kMaxTileRows = 16;
-// Warps that prepare besides the ones that compute.
-constexpr int kTileHelpers = 2;
-constexpr int kTileMaxThreads = (kMaxTileVectors / 16 + kTileHelpers) * 32;
+// Warps that prepare besides the ones that compute (2 for FP16 caches, 4 for
+// INT8 caches to distribute byte conversion across all four sub-cores).
+constexpr int kTileHelpersFp16 = 2;
+constexpr int kTileHelpersInt8 = 4;
 // CTAs a launch aims for: one per multiprocessor of a desktop GPU (a CTA's
 // buffers and queries leave no room for a second one, and a second wave of
 // a few CTAs costs more than the splits save). A constant, as kTargetCtas.
@@ -1607,11 +1646,47 @@ __device__ __forceinline__ void StoreInt8AsHalf16(__half* to, uint4 raw) {
   *reinterpret_cast<uint4*>(to + 8) = out[1];
 }
 
+// Unpacks 16 signed INT8 values (exact integers in [-128, 127]) into 16 FP16
+// values stored to a 16-byte-aligned shared-memory row slice, using byte
+// permutation into [1024, 1279] and exact half2 subtraction by 1152.
+__device__ __forceinline__ void StoreInt8AsHalf16Fast(__half* to, uint4 raw) {
+  const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+  __align__(16) __half2 pairs[8];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 530
+  constexpr uint32_t kSignFlip = 0x80808080u;
+  constexpr uint32_t kExp1024 = 0x64006400u;  // half2(1024.0h, 1024.0h)
+  const uint32_t bias_bits = 0x64806480u;     // half2(1152.0h, 1152.0h)
+  const __half2 bias = *reinterpret_cast<const __half2*>(&bias_bits);
+#pragma unroll
+  for (int w = 0; w < 4; ++w) {
+    const uint32_t u = words[w] ^ kSignFlip;
+    const uint32_t p0 = __byte_perm(u, kExp1024, 0x5150u);
+    const uint32_t p1 = __byte_perm(u, kExp1024, 0x5352u);
+    pairs[2 * w + 0] = __hsub2(*reinterpret_cast<const __half2*>(&p0), bias);
+    pairs[2 * w + 1] = __hsub2(*reinterpret_cast<const __half2*>(&p1), bias);
+  }
+#else
+#pragma unroll
+  for (int w = 0; w < 4; ++w) {
+    const uint32_t x = words[w];
+    pairs[2 * w + 0] = __floats2half2_rn(
+        static_cast<float>(static_cast<int8_t>(x)),
+        static_cast<float>(static_cast<int8_t>(x >> 8)));
+    pairs[2 * w + 1] = __floats2half2_rn(
+        static_cast<float>(static_cast<int8_t>(x >> 16)),
+        static_cast<float>(static_cast<int8_t>(x >> 24)));
+  }
+#endif
+  const uint4* out = reinterpret_cast<const uint4*>(pairs);
+  *reinterpret_cast<uint4*>(to) = out[0];
+  *reinterpret_cast<uint4*>(to + 8) = out[1];
+}
+
 // Unpacks 16 signed INT8 values (exact integers in [-128, 127]) into 16
 // MmaType (__half or __nv_bfloat16) values stored to a 16-byte-aligned
 // shared-memory row slice. Every integer in [-128, 127] converts exactly in
 // both FP16 and BF16.
-template <typename MmaType>
+template <typename MmaType, bool kFastConvert>
 __device__ __forceinline__ void StoreInt8AsMma16(MmaType* to, uint4 raw) {
   if constexpr (std::is_same_v<MmaType, __nv_bfloat16>) {
     const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
@@ -1629,6 +1704,8 @@ __device__ __forceinline__ void StoreInt8AsMma16(MmaType* to, uint4 raw) {
     const uint4* out = reinterpret_cast<const uint4*>(pairs);
     *reinterpret_cast<uint4*>(to) = out[0];
     *reinterpret_cast<uint4*>(to + 8) = out[1];
+  } else if constexpr (kFastConvert) {
+    StoreInt8AsHalf16Fast(to, raw);
   } else {
     StoreInt8AsHalf16(to, raw);
   }
@@ -1638,8 +1715,9 @@ __device__ __forceinline__ void StoreInt8AsMma16(MmaType* to, uint4 raw) {
 // reports the failed transformation at the kernel's declaration.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wpass-failed"
-template <int kDim, typename Cache, typename MmaType, bool kHighPrecision>
-__global__ void __launch_bounds__(kTileMaxThreads)
+template <int kDim, typename Cache, typename MmaType, bool kHighPrecision,
+          int kHelpers, bool kFastConvert, bool kAsyncInt8>
+__global__ void __launch_bounds__((kMaxTileVectors / 16 + kHelpers) * 32)
     QsaAttendTileKernel(LiteRtNvidiaQsaAttentionParams p, int32_t tile_rows,
                         const int32_t* __restrict__ tile_map,
                         int32_t m_pad, int32_t splits,
@@ -1650,9 +1728,11 @@ __global__ void __launch_bounds__(kTileMaxThreads)
                         const int32_t* __restrict__ tile_lists,
                         const int32_t* __restrict__ tile_counts,
                         int32_t tile_capacity, Visibility visibility,
-                        void* __restrict__ out, float* __restrict__ partial) {
+                        bool skip_unseen, void* __restrict__ out,
+                        float* __restrict__ partial) {
   static_assert(sizeof(MmaType) == 2, "MmaType must be a 16-bit tensor type");
   constexpr bool kInt8 = std::is_same_v<Cache, int8_t>;
+  static_assert(!kAsyncInt8 || kInt8, "kAsyncInt8 requires INT8 cache");
   // 16-bit elements per staged row: the eight rows of an ldmatrix fall in
   // different banks.
   constexpr int kLd = kDim + 8;
@@ -1667,14 +1747,21 @@ __global__ void __launch_bounds__(kTileMaxThreads)
   constexpr float kLn2 = 0.6931471805599453f;
   constexpr float kHeadroom = 11.0f;
   extern __shared__ __align__(32) unsigned char shared_bytes[];
-  __shared__ int32_t slot_block_s[2][kChunkBlocks];
-  __shared__ uint32_t slot_members_s[2][kChunkBlocks];
+  constexpr int kSlotRing = kAsyncInt8 ? 4 : 2;
+  __shared__ int32_t slot_block_s[kSlotRing][kChunkBlocks];
+  __shared__ uint32_t slot_members_s[kSlotRing][kChunkBlocks];
   // The keys of a chunk each row sees (a bit per key), and those some row
   // sees.
   __shared__ uint16_t allowed_s[2][kMaxTileRows];
   __shared__ uint32_t seen_s[2];
   MmaType* q_s = reinterpret_cast<MmaType*>(shared_bytes);
   MmaType* kv_s = q_s + m_pad * kLd;
+  // Two raw INT8 staging buffers (K then V, 16 tokens * kDim bytes each) placed
+  // past kv_s when kAsyncInt8 is enabled.
+  constexpr int kRawHalf = kChunkTokens * kDim;
+  constexpr int kRawBuffer = 2 * kRawHalf;
+  unsigned char* raw_s =
+      reinterpret_cast<unsigned char*>(kv_s + 2 * kBuffer);
 
   const int tid = threadIdx.x;
   const int warp = tid / 32;
@@ -1696,9 +1783,12 @@ __global__ void __launch_bounds__(kTileMaxThreads)
 
   // Stage queries in MmaType: matching 16-bit inputs (or BF16 destined for
   // in-place FP16 conversion) are copied without a wait.
-  const bool copied = std::is_same_v<MmaType, __nv_bfloat16>
-                          ? (p.q_type == kLiteRtNvidiaQsaBFloat16)
-                          : (p.q_type != kLiteRtNvidiaQsaFloat32);
+  const bool copied =
+      std::is_same_v<MmaType, __nv_bfloat16>
+          ? (p.q_type == kLiteRtNvidiaQsaBFloat16)
+          : (p.q_type != kLiteRtNvidiaQsaFloat32 &&
+             (p.q_round_type != kLiteRtNvidiaQsaTypeBFloat16 ||
+              p.q_type == kLiteRtNvidiaQsaBFloat16));
 #pragma unroll 2
   for (int32_t i = tid * 8; i < m_pad * kDim; i += blockDim.x * 8) {
     const int32_t vector = i / kDim;
@@ -1715,6 +1805,7 @@ __global__ void __launch_bounds__(kTileMaxThreads)
     } else {
       float eight[8];
       LoadEightAsFloat(q, p.q_type, q_row * kDim + d, eight);
+      RoundQueryEight(p.q_round_type, eight);
       __align__(16) MmaType staged[8];
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
@@ -1749,56 +1840,194 @@ __global__ void __launch_bounds__(kTileMaxThreads)
   constexpr int kElemPerPiece = kInt8 ? 16 : 8;  // 16-byte global piece
   constexpr int kPieces = kDim / kElemPerPiece;
   constexpr int kChunkPieces = kChunkTokens * kPieces;
-  constexpr int kCopyRounds = kChunkPieces / (kTileHelpers * 32);
-  static_assert(kChunkPieces % (kTileHelpers * 32) == 0, "a piece a round");
+  constexpr int kHelperThreads = kHelpers * 32;
+  static_assert((kInt8 ? (2 * kChunkPieces) : kChunkPieces) % kHelperThreads ==
+                    0,
+                "a piece a round");
   // The blocks of chunk `c` (none past the last one) into the slots of
-  // `buffer`, with the rows that see each.
-  const auto prepare = [&](int32_t c, int buffer) {
+  // `slot`, with the rows that see each.
+  const auto prepare = [&](int32_t c, int slot) {
     if (prepares && lane < kChunkBlocks) {
       const int32_t entry = lo + c * kChunkBlocks + lane;
-      slot_block_s[buffer][lane] = entry < hi ? list[entry] : -1;
-      slot_members_s[buffer][lane] = entry < hi ? members[entry] : 0u;
+      slot_block_s[slot][lane] = entry < hi ? list[entry] : -1;
+      slot_members_s[slot][lane] = entry < hi ? members[entry] : 0u;
+    }
+  };
+  const auto compute_mask = [&](int kv_buf, int slot) {
+    if (!prepares) return;
+    // A lane per block and row, eight rows at a time: whole, or what the
+    // mask says of a block the row sees partly.
+    uint32_t seen_by_some = 0;
+#pragma unroll
+    for (int i = 0; i < kMaxTileRows / 8; ++i) {
+      const int r = lane / kChunkBlocks + 8 * i;
+      const int j = lane % kChunkBlocks;
+      uint32_t seen = 0;
+      if (r < rows) {
+        const uint32_t rows_in = slot_members_s[slot][j];
+        seen = ((rows_in >> r) & 1u) != 0 ? 0xFu : 0u;
+        if (((rows_in >> (16 + r)) & 1u) != 0) {
+          seen = visibility.Block(row0 + r, slot_block_s[slot][j]);
+        }
+      }
+      uint32_t row_sees = seen << (4 * j);
+      row_sees |= __shfl_xor_sync(0xffffffffu, row_sees, 1);
+      row_sees |= __shfl_xor_sync(0xffffffffu, row_sees, 2);
+      if (j == 0) allowed_s[kv_buf][r] = static_cast<uint16_t>(row_sees);
+      seen_by_some |= row_sees;
+      if (row_sees != 0u) seen_by_some |= (1u << (16 + r));
+    }
+#pragma unroll
+    for (int offset = 16; offset >= kChunkBlocks; offset >>= 1) {
+      seen_by_some |= __shfl_xor_sync(0xffffffffu, seen_by_some, offset);
+    }
+    if (lane == 0) seen_s[kv_buf] = seen_by_some;
+  };
+  // Asynchronous raw INT8 staging (`kAsyncInt8`): helper warps copy raw 16-byte
+  // INT8 K/V pieces into `raw_s[raw_buf]` without waiting on global loads, and
+  // unpack completed pieces from `raw_s[raw_buf]` into `kv_s[kv_buf]`.
+  const auto stage_raw = [&](int raw_buf, int slot) {
+    if constexpr (kAsyncInt8) {
+      unsigned char* rk = raw_s + raw_buf * kRawBuffer;
+      unsigned char* rv = rk + kRawHalf;
+      if (copier >= 0) {
+        if constexpr (kChunkPieces >= kHelperThreads) {
+          constexpr int kPairRounds = kChunkPieces / kHelperThreads;
+#pragma unroll
+          for (int j = 0; j < kPairRounds; ++j) {
+            const int i = copier + j * kHelperThreads;
+            const int t = i / kPieces;
+            const int32_t block = slot_block_s[slot][t / 4];
+            const int32_t token = block * 4 + t % 4;
+            if (block >= 0 && token < p.cache_len) {
+              const int64_t at =
+                  head + int64_t{token} * kDim + (i % kPieces) * 16;
+              CopyAsync16(rk + i * 16, k + at);
+              CopyAsync16(rv + i * 16, v + at);
+            }
+          }
+        } else {
+          static_assert(2 * kChunkPieces == kHelperThreads,
+                        "half helpers per K and V");
+          const bool is_v = copier >= kChunkPieces;
+          const int i = is_v ? (copier - kChunkPieces) : copier;
+          const int t = i / kPieces;
+          const int32_t block = slot_block_s[slot][t / 4];
+          const int32_t token = block * 4 + t % 4;
+          if (block >= 0 && token < p.cache_len) {
+            const int64_t at =
+                head + int64_t{token} * kDim + (i % kPieces) * 16;
+            CopyAsync16((is_v ? rv : rk) + i * 16, (is_v ? v : k) + at);
+          }
+        }
+      }
+      CommitAsync();
+    }
+  };
+  const auto unpack_raw = [&](int raw_buf, int kv_buf, int slot) {
+    if constexpr (kAsyncInt8) {
+      const unsigned char* rk = raw_s + raw_buf * kRawBuffer;
+      const unsigned char* rv = rk + kRawHalf;
+      MmaType* k_to = kv_s + kv_buf * kBuffer;
+      MmaType* v_to = k_to + kChunkTokens * kLd;
+      if (copier >= 0) {
+        if constexpr (kChunkPieces >= kHelperThreads) {
+          constexpr int kPairRounds = kChunkPieces / kHelperThreads;
+#pragma unroll
+          for (int j = 0; j < kPairRounds; ++j) {
+            const int i = copier + j * kHelperThreads;
+            const int t = i / kPieces;
+            const int32_t block = slot_block_s[slot][t / 4];
+            const int32_t token = block * 4 + t % 4;
+            if (block >= 0 && token < p.cache_len) {
+              const int offset = t * kLd + (i % kPieces) * 16;
+              const uint4 k_raw = *reinterpret_cast<const uint4*>(rk + i * 16);
+              const uint4 v_raw = *reinterpret_cast<const uint4*>(rv + i * 16);
+              StoreInt8AsMma16<MmaType, kFastConvert>(k_to + offset, k_raw);
+              StoreInt8AsMma16<MmaType, kFastConvert>(v_to + offset, v_raw);
+            }
+          }
+        } else {
+          static_assert(2 * kChunkPieces == kHelperThreads,
+                        "half helpers per K and V");
+          const bool is_v = copier >= kChunkPieces;
+          const int i = is_v ? (copier - kChunkPieces) : copier;
+          const int t = i / kPieces;
+          const int32_t block = slot_block_s[slot][t / 4];
+          const int32_t token = block * 4 + t % 4;
+          if (block >= 0 && token < p.cache_len) {
+            const uint4 raw =
+                *reinterpret_cast<const uint4*>((is_v ? rv : rk) + i * 16);
+            StoreInt8AsMma16<MmaType, kFastConvert>(
+                (is_v ? v_to : k_to) + t * kLd + (i % kPieces) * 16, raw);
+          }
+        }
+      }
+      compute_mask(kv_buf, slot);
     }
   };
   // Starts the copies of the keys and values of the slots of `buffer` (past
   // a barrier behind prepare) as a group of their own (for FP16), or loads
-  // and unpacks INT8 rows into FP16 shared memory (ordinary loads by the
+  // and unpacks INT8 rows into MmaType shared memory (ordinary loads by the
   // helper warps only), and finds what each row sees of them.
   const auto fetch = [&](int buffer) {
     MmaType* k_to = kv_s + buffer * kBuffer;
     MmaType* v_to = k_to + kChunkTokens * kLd;
     if (copier >= 0) {
       if constexpr (kInt8) {
-        uint4 k_raw[kCopyRounds];
-        uint4 v_raw[kCopyRounds];
-        bool valid[kCopyRounds];
-        int offsets[kCopyRounds];
+        if constexpr (kChunkPieces >= kHelperThreads) {
+          constexpr int kPairRounds = kChunkPieces / kHelperThreads;
+          uint4 k_raw[kPairRounds];
+          uint4 v_raw[kPairRounds];
+          bool valid[kPairRounds];
+          int offsets[kPairRounds];
 #pragma unroll
-        for (int j = 0; j < kCopyRounds; ++j) {
-          const int i = copier + j * kTileHelpers * 32;
+          for (int j = 0; j < kPairRounds; ++j) {
+            const int i = copier + j * kHelperThreads;
+            const int t = i / kPieces;
+            const int32_t block = slot_block_s[buffer][t / 4];
+            const int32_t token = block * 4 + t % 4;
+            valid[j] = block >= 0 && token < p.cache_len;
+            offsets[j] = t * kLd + (i % kPieces) * 16;
+            if (valid[j]) {
+              const int64_t at =
+                  head + int64_t{token} * kDim + (i % kPieces) * 16;
+              k_raw[j] = *reinterpret_cast<const uint4*>(k + at);
+              v_raw[j] = *reinterpret_cast<const uint4*>(v + at);
+            }
+          }
+#pragma unroll
+          for (int j = 0; j < kPairRounds; ++j) {
+            if (valid[j]) {
+              StoreInt8AsMma16<MmaType, kFastConvert>(k_to + offsets[j],
+                                                      k_raw[j]);
+              StoreInt8AsMma16<MmaType, kFastConvert>(v_to + offsets[j],
+                                                      v_raw[j]);
+            }
+          }
+        } else {
+          // kDim == 64 with 4 helper warps: first half loads K, second loads V.
+          static_assert(2 * kChunkPieces == kHelperThreads,
+                        "half helpers per K and V");
+          const bool is_v = copier >= kChunkPieces;
+          const int i = is_v ? (copier - kChunkPieces) : copier;
           const int t = i / kPieces;
           const int32_t block = slot_block_s[buffer][t / 4];
           const int32_t token = block * 4 + t % 4;
-          valid[j] = block >= 0 && token < p.cache_len;
-          offsets[j] = t * kLd + (i % kPieces) * 16;
-          if (valid[j]) {
+          if (block >= 0 && token < p.cache_len) {
             const int64_t at =
                 head + int64_t{token} * kDim + (i % kPieces) * 16;
-            k_raw[j] = *reinterpret_cast<const uint4*>(k + at);
-            v_raw[j] = *reinterpret_cast<const uint4*>(v + at);
-          }
-        }
-#pragma unroll
-        for (int j = 0; j < kCopyRounds; ++j) {
-          if (valid[j]) {
-            StoreInt8AsMma16(k_to + offsets[j], k_raw[j]);
-            StoreInt8AsMma16(v_to + offsets[j], v_raw[j]);
+            const uint4 raw =
+                *reinterpret_cast<const uint4*>((is_v ? v : k) + at);
+            StoreInt8AsMma16<MmaType, kFastConvert>(
+                (is_v ? v_to : k_to) + t * kLd + (i % kPieces) * 16, raw);
           }
         }
       } else {
+        constexpr int kCopyRounds = kChunkPieces / kHelperThreads;
 #pragma unroll
         for (int j = 0; j < kCopyRounds; ++j) {
-          const int i = copier + j * kTileHelpers * 32;
+          const int i = copier + j * kHelperThreads;
           const int t = i / kPieces;
           const int32_t block = slot_block_s[buffer][t / 4];
           const int32_t token = block * 4 + t % 4;
@@ -1813,43 +2042,35 @@ __global__ void __launch_bounds__(kTileMaxThreads)
     if constexpr (!kInt8) {
       CommitAsync();
     }
-    if (!prepares) return;
-    // A lane per block and row, eight rows at a time: whole, or what the
-    // mask says of a block the row sees partly.
-    uint32_t seen_by_some = 0;
-#pragma unroll
-    for (int i = 0; i < kMaxTileRows / 8; ++i) {
-      const int r = lane / kChunkBlocks + 8 * i;
-      const int j = lane % kChunkBlocks;
-      uint32_t seen = 0;
-      if (r < rows) {
-        const uint32_t rows_in = slot_members_s[buffer][j];
-        seen = ((rows_in >> r) & 1u) != 0 ? 0xFu : 0u;
-        if (((rows_in >> (16 + r)) & 1u) != 0) {
-          seen = visibility.Block(row0 + r, slot_block_s[buffer][j]);
-        }
-      }
-      uint32_t row_sees = seen << (4 * j);
-      row_sees |= __shfl_xor_sync(0xffffffffu, row_sees, 1);
-      row_sees |= __shfl_xor_sync(0xffffffffu, row_sees, 2);
-      if (j == 0) allowed_s[buffer][r] = static_cast<uint16_t>(row_sees);
-      seen_by_some |= row_sees;
-    }
-#pragma unroll
-    for (int offset = 16; offset >= kChunkBlocks; offset >>= 1) {
-      seen_by_some |= __shfl_xor_sync(0xffffffffu, seen_by_some, offset);
-    }
-    if (lane == 0) seen_s[buffer] = seen_by_some;
+    compute_mask(buffer, buffer);
   };
 
   prepare(0, 0);
   prepare(1, 1);
+  if constexpr (kAsyncInt8) {
+    prepare(2, 2);
+    prepare(3, 3);
+  }
   __syncthreads();
-  fetch(0);
-  if constexpr (kInt8) {
-    WaitAsync();  // the queries; INT8 fetch uses ordinary loads
+  if constexpr (kAsyncInt8) {
+    if (!computes) {
+      if (chunks > 0) stage_raw(0, 0);
+      if (chunks > 1) stage_raw(1, 1);
+      if (chunks >= 2) {
+        WaitAsyncButOne();  // queries and chunk 0 raw bytes; chunk 1 in flight
+      } else {
+        WaitAsync();  // queries (and chunk 0 raw bytes if chunks == 1)
+      }
+    } else {
+      WaitAsync();  // the queries
+    }
   } else {
-    WaitAsyncButOne();  // the queries; the first chunk stays in flight
+    fetch(0);
+    if constexpr (kInt8) {
+      WaitAsync();  // the queries; INT8 fetch uses ordinary loads
+    } else {
+      WaitAsyncButOne();  // the queries; the first chunk stays in flight
+    }
   }
   if constexpr (std::is_same_v<MmaType, __half>) {
     if (p.q_type == kLiteRtNvidiaQsaBFloat16) {
@@ -1865,6 +2086,12 @@ __global__ void __launch_bounds__(kTileMaxThreads)
         }
         *reinterpret_cast<uint4*>(at) = *reinterpret_cast<const uint4*>(halves);
       }
+    }
+  }
+  if constexpr (kAsyncInt8) {
+    if (!computes && chunks > 0) {
+      unpack_raw(0, 0, 0);
+      if (chunks > 2) stage_raw(0, 2);
     }
   }
 
@@ -1892,6 +2119,15 @@ __global__ void __launch_bounds__(kTileMaxThreads)
     reference[e] = -INFINITY;
     weight_sum[e] = 0.0f;
   }
+  static_assert(kMaxTileRows <= 16 && kChunkTokens <= 16,
+                "seen_s packs 16 key bits (low) and 16 active-row bits (high)");
+  uint32_t warp_rows_mask =
+      (real[0] ? (1u << (16 + row_of[0])) : 0u) |
+      (real[1] ? (1u << (16 + row_of[1])) : 0u);
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    warp_rows_mask |= __shfl_xor_sync(0xffffffffu, warp_rows_mask, offset);
+  }
   // The sums of 8 dims: [0] and [1] dims `column` and `column + 1` of vector
   // `first`, [2] and [3] of vector `first + 8`.
   float o[kDim / 8][4];
@@ -1912,13 +2148,17 @@ __global__ void __launch_bounds__(kTileMaxThreads)
     // The values of keys no row sees may hold anything, and nothing times
     // not-a-number is not nothing: they are zero here. (Nothing was copied
     // for the slots past the list either.)
-    const uint32_t hidden = ~seen_s[buffer] & ((1u << kChunkTokens) - 1u);
+    const uint32_t seen_packed = seen_s[buffer];
+    const uint32_t hidden = ~seen_packed & ((1u << kChunkTokens) - 1u);
     if constexpr (kInt8) {
       if (hidden != 0) {
         if (copier >= 0) {
+          constexpr int kHiddenRounds =
+              (kChunkPieces + kHelperThreads - 1) / kHelperThreads;
 #pragma unroll
-          for (int j = 0; j < kCopyRounds; ++j) {
-            const int i = copier + j * kTileHelpers * 32;
+          for (int j = 0; j < kHiddenRounds; ++j) {
+            const int i = copier + j * kHelperThreads;
+            if (i >= kChunkPieces) break;
             const int t = i / kPieces;
             if (((hidden >> t) & 1u) == 0) continue;
             MmaType* dst = v_s + t * kLd + (i % kPieces) * 16;
@@ -1929,8 +2169,23 @@ __global__ void __launch_bounds__(kTileMaxThreads)
         __syncthreads();
       }
       if (!computes) {
-        if (c + 1 < chunks) fetch(buffer ^ 1);
-        prepare(c + 2, buffer);
+        if constexpr (kAsyncInt8) {
+          prepare(c + 4, c & 3);
+          if (c + 1 < chunks) {
+            if (c + 2 < chunks) {
+              WaitAsyncButOne();
+            } else {
+              WaitAsync();
+            }
+            unpack_raw(buffer ^ 1, buffer ^ 1, (c + 1) & 3);
+            if (c + 3 < chunks) {
+              stage_raw(buffer ^ 1, (c + 3) & 3);
+            }
+          }
+        } else {
+          if (c + 1 < chunks) fetch(buffer ^ 1);
+          prepare(c + 2, buffer);
+        }
         continue;
       }
     } else {
@@ -1939,9 +2194,10 @@ __global__ void __launch_bounds__(kTileMaxThreads)
       prepare(c + 2, buffer);
       if (hidden != 0) {
         if (copier >= 0) {
+          constexpr int kCopyRounds = kChunkPieces / kHelperThreads;
 #pragma unroll
           for (int j = 0; j < kCopyRounds; ++j) {
-            const int i = copier + j * kTileHelpers * 32;
+            const int i = copier + j * kHelperThreads;
             const int t = i / kPieces;
             if (((hidden >> t) & 1u) == 0) continue;
             *reinterpret_cast<uint4*>(v_s + t * kLd + (i % kPieces) * 8) =
@@ -1952,6 +2208,12 @@ __global__ void __launch_bounds__(kTileMaxThreads)
       }
       if (!computes) continue;
     }
+
+    // If none of this compute warp's rows sees any key in this chunk (checked
+    // via the high 16 active-row bits packed into seen_s[buffer]), all scores
+    // would be -infinity and weights 0, leaving o/reference/weight_sum
+    // bit-identical; skip the chunk's score MMAs, softmax, and value MMAs.
+    if (skip_unseen && (seen_packed & warp_rows_mask) == 0u) continue;
 
     // The scores of this warp's 16 vectors with the chunk's keys, the first
     // eight keys and the last: [0], [1] keys `column` and the next of
@@ -2119,6 +2381,7 @@ __global__ void __launch_bounds__(kTileMaxThreads)
     }
     return;
   }
+  const int32_t out_type = EffectiveOutType(p);
   for (int32_t i = tid; i < vectors * (kDim / 8); i += blockDim.x) {
     const int32_t vector = i / (kDim / 8);
     const int32_t d = (i % (kDim / 8)) * 8;
@@ -2135,7 +2398,7 @@ __global__ void __launch_bounds__(kTileMaxThreads)
                         kv_head * group + vector % group) *
                            kDim +
                        d;
-    if (p.q_type == kLiteRtNvidiaQsaFloat32) {
+    if (out_type == kLiteRtNvidiaQsaFloat32) {
       float* to = static_cast<float*>(out) + at;
       *reinterpret_cast<float4*>(to) =
           make_float4(result[0], result[1], result[2], result[3]);
@@ -2145,7 +2408,7 @@ __global__ void __launch_bounds__(kTileMaxThreads)
       __align__(16) uint16_t bits[8];
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
-        bits[j] = p.q_type == kLiteRtNvidiaQsaFloat16
+        bits[j] = out_type == kLiteRtNvidiaQsaFloat16
                       ? __half_as_ushort(__float2half(result[j]))
                       : __bfloat16_as_ushort(__float2bfloat16(result[j]));
       }
@@ -2203,6 +2466,7 @@ __global__ void QsaCombineKernel(LiteRtNvidiaQsaAttentionParams p,
     if (lane == 0) inv_total = total_l > 0.0f ? 1.0f / total_l : 0.0f;
   }
   __syncthreads();
+  const int32_t out_type = EffectiveOutType(p);
   const int64_t base = (int64_t{row} * p.q_heads + q_head) * dim;
   for (int32_t d = threadIdx.x; d < dim; d += blockDim.x) {
     float sum = 0.0f;
@@ -2212,9 +2476,9 @@ __global__ void QsaCombineKernel(LiteRtNvidiaQsaAttentionParams p,
     }
     float value = sum * inv_total;
     if (out_scale != 1.0f) value *= out_scale;
-    if (p.q_type == kLiteRtNvidiaQsaFloat16) {
+    if (out_type == kLiteRtNvidiaQsaFloat16) {
       StoreFromFloat(value, static_cast<__half*>(out) + base + d);
-    } else if (p.q_type == kLiteRtNvidiaQsaBFloat16) {
+    } else if (out_type == kLiteRtNvidiaQsaBFloat16) {
       StoreFromFloat(value, static_cast<__nv_bfloat16*>(out) + base + d);
     } else {
       StoreFromFloat(value, static_cast<float*>(out) + base + d);
@@ -2299,10 +2563,11 @@ __global__ void __launch_bounds__(kCombineThreads) QsaCombineRowKernel(
   }
   float value = sum * inv_total;
   if (out_scale != 1.0f) value *= out_scale;
+  const int32_t out_type = EffectiveOutType(p);
   const int64_t at = int64_t{q_head} * dim + d;
-  if (p.q_type == kLiteRtNvidiaQsaFloat16) {
+  if (out_type == kLiteRtNvidiaQsaFloat16) {
     StoreFromFloat(value, static_cast<__half*>(out) + at);
-  } else if (p.q_type == kLiteRtNvidiaQsaBFloat16) {
+  } else if (out_type == kLiteRtNvidiaQsaBFloat16) {
     StoreFromFloat(value, static_cast<__nv_bfloat16*>(out) + at);
   } else {
     StoreFromFloat(value, static_cast<float*>(out) + at);
@@ -2463,12 +2728,15 @@ size_t PartialBytes(const LiteRtNvidiaQsaAttentionParams& p,
 }
 
 // Of QsaAttendTileKernel: the queries and two chunks of keys and values (the
-// vectors' records take their place).
-template <int kDim>
+// vectors' records take their place), plus two raw INT8 staging buffers when
+// kAsyncInt8 is enabled.
+template <int kDim, bool kAsyncInt8>
 size_t TileSharedBytes(int32_t m_pad) {
   const size_t ld = kDim + 8;
-  return static_cast<size_t>(m_pad) * ld * 2 +
-         2 * 2 * static_cast<size_t>(kChunkTokens) * ld * 2;
+  const size_t base = static_cast<size_t>(m_pad) * ld * 2 +
+                      2 * 2 * static_cast<size_t>(kChunkTokens) * ld * 2;
+  return base + (kAsyncInt8 ? 2 * 2 * static_cast<size_t>(kChunkTokens) * kDim
+                            : 0);
 }
 
 template <typename Kernel>
@@ -2502,6 +2770,34 @@ cudaError_t EnsureDynamicSharedMemory(
   return err;
 }
 
+template <int kDim, typename Cache, typename MmaType, bool kHighPrecision,
+          int kHelpers, bool kFastConvert, bool kAsyncInt8>
+cudaError_t LaunchTileImpl(
+    const LiteRtNvidiaQsaAttentionParams& p, const Plan& plan, const void* q,
+    const void* k, const void* v, const int32_t* tile_map,
+    const uint32_t* tile_members, const int32_t* tile_lists,
+    const int32_t* tile_counts, const Visibility& visibility, void* out,
+    float* partial, cudaStream_t stream) {
+  const size_t shared = TileSharedBytes<kDim, kAsyncInt8>(plan.m_pad);
+  auto kernel = QsaAttendTileKernel<kDim, Cache, MmaType, kHighPrecision,
+                                    kHelpers, kFastConvert, kAsyncInt8>;
+  static std::atomic<size_t> configured[kMaxDevices] = {};
+  const cudaError_t attr_err =
+      EnsureDynamicSharedMemory(kernel, shared, configured);
+  if (attr_err != cudaSuccess) return attr_err;
+  const bool skip_unseen =
+      qsa_tile_skip_for_test.load(std::memory_order_relaxed) != 0;
+  // The warps that compute and those that prepare.
+  const int threads = (plan.m_pad / 16 + kHelpers) * 32;
+  const dim3 grid(p.kv_heads, plan.tiles, plan.splits);
+  kernel<<<grid, threads, shared, stream>>>(
+      p, plan.tile_rows, tile_map, plan.m_pad, plan.splits, q,
+      static_cast<const Cache*>(k), static_cast<const Cache*>(v), tile_members,
+      tile_lists, tile_counts, plan.tile_capacity, visibility, skip_unseen, out,
+      partial);
+  return cudaSuccess;
+}
+
 template <int kDim, typename Cache, typename MmaType, bool kHighPrecision>
 cudaError_t LaunchTile(const LiteRtNvidiaQsaAttentionParams& p,
                        const Plan& plan, const void* q, const void* k,
@@ -2509,20 +2805,31 @@ cudaError_t LaunchTile(const LiteRtNvidiaQsaAttentionParams& p,
                        const uint32_t* tile_members, const int32_t* tile_lists,
                        const int32_t* tile_counts, const Visibility& visibility,
                        void* out, float* partial, cudaStream_t stream) {
-  const size_t shared = TileSharedBytes<kDim>(plan.m_pad);
-  auto kernel = QsaAttendTileKernel<kDim, Cache, MmaType, kHighPrecision>;
-  static std::atomic<size_t> configured[kMaxDevices] = {};
-  const cudaError_t attr_err =
-      EnsureDynamicSharedMemory(kernel, shared, configured);
-  if (attr_err != cudaSuccess) return attr_err;
-  // The warps that compute and those that prepare.
-  const int threads = (plan.m_pad / 16 + kTileHelpers) * 32;
-  const dim3 grid(p.kv_heads, plan.tiles, plan.splits);
-  kernel<<<grid, threads, shared, stream>>>(
-      p, plan.tile_rows, tile_map, plan.m_pad, plan.splits, q,
-      static_cast<const Cache*>(k), static_cast<const Cache*>(v), tile_members,
-      tile_lists, tile_counts, plan.tile_capacity, visibility, out, partial);
-  return cudaSuccess;
+  if constexpr (std::is_same_v<Cache, int8_t>) {
+    const int32_t mode =
+        qsa_tile_fetch_for_test.load(std::memory_order_relaxed);
+    if (mode == 1) {
+      return LaunchTileImpl<kDim, Cache, MmaType, kHighPrecision,
+                            kTileHelpersFp16, false, false>(
+          p, plan, q, k, v, tile_map, tile_members, tile_lists, tile_counts,
+          visibility, out, partial, stream);
+    }
+    if (mode == 2) {
+      return LaunchTileImpl<kDim, Cache, MmaType, kHighPrecision,
+                            kTileHelpersInt8, true, false>(
+          p, plan, q, k, v, tile_map, tile_members, tile_lists, tile_counts,
+          visibility, out, partial, stream);
+    }
+    return LaunchTileImpl<kDim, Cache, MmaType, kHighPrecision,
+                          kTileHelpersInt8, true, true>(
+        p, plan, q, k, v, tile_map, tile_members, tile_lists, tile_counts,
+        visibility, out, partial, stream);
+  } else {
+    return LaunchTileImpl<kDim, Cache, MmaType, kHighPrecision,
+                          kTileHelpersFp16, false, false>(
+        p, plan, q, k, v, tile_map, tile_members, tile_lists, tile_counts,
+        visibility, out, partial, stream);
+  }
 }
 
 template <typename Cache, typename MmaType, bool kHighPrecision>
@@ -2638,6 +2945,7 @@ extern "C" bool LiteRtNvidiaQsaAttentionSupports(
          (p.q_type == kLiteRtNvidiaQsaFloat32 ||
           p.q_type == kLiteRtNvidiaQsaFloat16 ||
           p.q_type == kLiteRtNvidiaQsaBFloat16) &&
+         ValidOptionalType(p.out_type) && ValidOptionalType(p.q_round_type) &&
          CacheTypeSupported(p) &&
          (p.mask_type == kLiteRtNvidiaQsaMaskBool ||
           p.mask_type == kLiteRtNvidiaQsaMaskFloat ||
@@ -2800,7 +3108,7 @@ extern "C" cudaError_t LiteRtNvidiaLaunchQsaAttentionWithMaskRows(
         attend_err = LaunchTileForDim<int8_t, __half, false>(
             p, plan, q, k, v, tile_map, tile_members, tile_lists, tile_counts,
             visibility, out, partial, stream);
-      } else if (p.q_type == kLiteRtNvidiaQsaBFloat16) {
+      } else if (EffectiveQueryType(p) == kLiteRtNvidiaQsaBFloat16) {
         attend_err = LaunchTileForDim<int8_t, __nv_bfloat16, true>(
             p, plan, q, k, v, tile_map, tile_members, tile_lists, tile_counts,
             visibility, out, partial, stream);
@@ -2871,4 +3179,21 @@ extern "C" void LiteRtNvidiaSetQsaDecodeFast(int32_t enabled) {
 
 extern "C" void LiteRtNvidiaSetQsaInt8DecodeRow(int32_t enabled) {
   qsa_int8_decode_row.store(enabled, std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaSetQsaTileFetchForTest(int32_t mode) {
+  qsa_tile_fetch_for_test.store(mode, std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaSetQsaFoldQueryCastForTest(int32_t enabled) {
+  qsa_fold_query_cast_for_test.store(enabled != 0 ? 1 : 0,
+                                     std::memory_order_relaxed);
+}
+
+extern "C" bool LiteRtNvidiaQsaFoldQueryCastEnabled() {
+  return qsa_fold_query_cast_for_test.load(std::memory_order_relaxed) != 0;
+}
+
+extern "C" void LiteRtNvidiaSetQsaTileSkipForTest(int32_t enabled) {
+  qsa_tile_skip_for_test.store(enabled != 0 ? 1 : 0, std::memory_order_relaxed);
 }
