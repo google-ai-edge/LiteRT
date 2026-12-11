@@ -249,4 +249,33 @@ void MappedFile::AdviseWillNeed(size_t offset, size_t length) const {
 #endif
 }
 
+void PrefetchMappedRange(const void* data, size_t length) {
+  if (data == nullptr || length == 0) return;
+#if defined(_WIN32)
+  // `PrefetchVirtualMemory` (Windows 8+) is resolved at run time because the
+  // SDK only declares it for `_WIN32_WINNT >= 0x0602`.
+  struct RangeEntry {
+    void* virtual_address;
+    SIZE_T number_of_bytes;
+  };
+  using PrefetchFn = BOOL(WINAPI*)(HANDLE, ULONG_PTR, RangeEntry*, ULONG);
+  static const PrefetchFn prefetch = []() -> PrefetchFn {
+    HMODULE kernel32 = GetModuleHandleA("kernel32.dll");
+    return kernel32 == nullptr
+               ? nullptr
+               : reinterpret_cast<PrefetchFn>(reinterpret_cast<void*>(
+                     GetProcAddress(kernel32, "PrefetchVirtualMemory")));
+  }();
+  if (prefetch == nullptr) return;
+  RangeEntry entry{const_cast<void*>(data), length};
+  (void)prefetch(GetCurrentProcess(), 1, &entry, 0);
+#elif defined(MADV_WILLNEED)
+  const size_t page_size = SystemPageSize();
+  const uintptr_t begin = reinterpret_cast<uintptr_t>(data);
+  const uintptr_t aligned_begin = AlignDown(begin, page_size);
+  (void)madvise(reinterpret_cast<void*>(aligned_begin),
+                begin + length - aligned_begin, MADV_WILLNEED);
+#endif
+}
+
 }  // namespace litert::tensor
