@@ -279,4 +279,9 @@ extern "C" cudaError_t LiteRtNvidiaLaunchMoeLayerBlockSlotRows(
     const LiteRtNvidiaMoeBlockParams* block, void* workspace, void* output,
     cudaStream_t stream);
 
+// Test-only override for the 64-thread (two-warp) decode hidden tier for
+// 33..64 input blocks: 0 forces the 96-thread tier, >0 forces 64 threads,
+// <0 restores the default (enabled).
+extern "C" void LiteRtNvidiaSetMoeTwoWarpTierOverrideForTest(int32_t mode);
+
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_INT4_BLOCK_GEMV_H_

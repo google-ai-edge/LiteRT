@@ -214,6 +214,14 @@ bool MoeDecodeOptEnabled() {
   return enabled;
 }
 
+// Test-only override for the 64-thread (two-warp) decode hidden tier for
+// 33..64 input blocks (default enabled; 0 forces the 96-thread tier).
+std::atomic<int32_t> g_moe_two_warp_tier_override{-1};
+
+bool MoeTwoWarpTierEnabled() {
+  return g_moe_two_warp_tier_override.load(std::memory_order_relaxed) != 0;
+}
+
 // Adaptive CTA TileRows for single-row decode projections (default ON;
 // LITERT_NVIDIA_GEMV_ADAPTIVE_TILES=0 reverts to baseline TileRows). Read once
 // at init.
@@ -2769,6 +2777,17 @@ cudaError_t LaunchMoeChecked(
                          block, logits, renormalize, logits_offset,
                          logits_stride, select_bf16_prob);
   }
+  // Up to 64 input blocks: 64-thread (two-warp) hidden blocks. Threads without
+  // a block stay at +0.0f and warp reductions start at +0.0f, so the third
+  // warp of the 96-thread tier adds +0.0f and the output bits are identical,
+  // while up to 8 CTAs fit a multiprocessor instead of 5.
+  if (MoeTwoWarpTierEnabled() && shape->model_dim / kBlock <= 2 * kWarpSize) {
+    return LaunchMoe<64>(*shape, *arena, typed_activation, top_indices,
+                         top_weights, per_expert_scale, norm_scale, norm_eps,
+                         static_cast<char*>(workspace), typed_output, stream,
+                         block, logits, renormalize, logits_offset,
+                         logits_stride, select_bf16_prob);
+  }
   // Up to 96 input blocks (the 26B's 88): 96-thread hidden blocks. A thread
   // still takes one input block as with 128, and the fourth warp would only
   // add zeros after the others to sums that start at +0, so the bits are the
@@ -3166,6 +3185,11 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4BlockGemvRowsNormed(
 // Test-only runtime override (`mode < 0` clears to the init env setting).
 extern "C" void LiteRtNvidiaSetMoeDecodeOptOverrideForTest(int32_t mode) {
   litert::nvidia::int4_block::g_moe_decode_opt_override.store(
+      mode, std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaSetMoeTwoWarpTierOverrideForTest(int32_t mode) {
+  litert::nvidia::int4_block::g_moe_two_warp_tier_override.store(
       mode, std::memory_order_relaxed);
 }
 

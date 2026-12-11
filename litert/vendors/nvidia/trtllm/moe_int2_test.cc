@@ -72,6 +72,11 @@ struct RestoreDecodeOpt {
   ~RestoreDecodeOpt() { LiteRtNvidiaSetMoeDecodeOptOverrideForTest(-1); }
 };
 
+// Restores the 64-thread decode hidden tier override at scope exit.
+struct RestoreTwoWarpTier {
+  ~RestoreTwoWarpTier() { LiteRtNvidiaSetMoeTwoWarpTierOverrideForTest(-1); }
+};
+
 // One projection of the experts: INT2 rows as in a model file, the same rows
 // widened to INT4, and compact scales (a byte per block of 32 columns, in
 // 255ths of the row's FP16 maximum), which both arenas share.
@@ -1029,6 +1034,142 @@ TEST(MoeInt2Test, RefusesFusedNormOverInt2) {
   };
   EXPECT_EQ(launch(data.Arena(4)), cudaSuccess);
   EXPECT_EQ(launch(data.Arena(2)), cudaErrorInvalidValue);
+}
+
+// The 64-thread (two-warp) decode hidden tier for 33..64 input blocks gives
+// the exact bits of the forced 96-thread tier at 33, 34, and 64 input blocks,
+// for INT4 with both compact and FP16 blockwise scales (including fused norm)
+// and for INT2 (both mappings, both row orders, plain and logits-routed).
+TEST(MoeInt2Test, TwoWarpTierMatchesNinetySixThreadsBitForBit) {
+  const RestoreDecodeOpt restore_opt;
+  const RestoreTwoWarpTier restore_tier;
+
+  const auto make_fp16_scales = [](const Projection& p) {
+    const int blocks = p.cols / 32;
+    std::vector<uint16_t> out(p.fractions.size());
+    for (int r = 0; r < p.rows; ++r) {
+      const float row_max = ref::HalfBitsToFloat(p.maxima[r]) * (1.0f / 255.0f);
+      for (int b = 0; b < blocks; ++b) {
+        const size_t idx = static_cast<size_t>(r) * blocks + b;
+        out[idx] = ref::FloatToHalfBits(row_max *
+                                        static_cast<float>(p.fractions[idx]));
+      }
+    }
+    return UploadCuda(out);
+  };
+
+  // 33 blocks (1056), 34 blocks (1088), and 64 blocks (2048).
+  const std::vector<MoeInt2Case> cases = {
+      {1, 4, 16, 33 * 32, 128, 3, 1, 1, 0, 0, 0},
+      {4, 2, 16, 33 * 32, 128, 1, 0, 0, 0, 0, 1},
+      {1, 4, 16, 34 * 32, 128, 2, 1, 0, 16, 2, 1},
+      {1, 8, 32, 64 * 32, 256, 3, 1, 1, 32, 2, 1},
+      {4, 2, 16, 64 * 32, 128, 1, 0, 1, 0, 0, 0},
+  };
+  for (const MoeInt2Case& c : cases) {
+    SCOPED_TRACE(Describe(c));
+    const MoeData data(c);
+    const CudaPtr d_gate_fp16 = make_fp16_scales(data.gate);
+    const CudaPtr d_up_fp16 = make_fp16_scales(data.up);
+    const CudaPtr d_down_fp16 = make_fp16_scales(data.down);
+
+    LiteRtNvidiaMoeArena int4_fp16 = data.Arena(4);
+    int4_fp16.compact_scales = 0;
+    int4_fp16.gate_scales = d_gate_fp16.get();
+    int4_fp16.up_scales = d_up_fp16.get();
+    int4_fp16.down_scales = d_down_fp16.get();
+    int4_fp16.gate_scale_max = nullptr;
+    int4_fp16.up_scale_max = nullptr;
+    int4_fp16.down_scale_max = nullptr;
+
+    const LiteRtNvidiaMoeArena arenas[3] = {data.Arena(4), int4_fp16,
+                                            data.Arena(2)};
+    for (int kind = 0; kind < 3; ++kind) {
+      for (int32_t decode_opt : {1, 0}) {
+        SCOPED_TRACE("kind=" + std::to_string(kind) +
+                     " decode_opt=" + std::to_string(decode_opt));
+        LiteRtNvidiaSetMoeDecodeOptOverrideForTest(decode_opt);
+        LiteRtNvidiaSetMoeTwoWarpTierOverrideForTest(0);
+        const std::vector<uint16_t> out_96 = data.Run(arenas[kind]);
+        LiteRtNvidiaSetMoeTwoWarpTierOverrideForTest(1);
+        const std::vector<uint16_t> out_64 = data.Run(arenas[kind]);
+        ExpectWritten(out_96);
+        ExpectWritten(out_64);
+        ExpectSameBits(out_64, out_96);
+      }
+    }
+  }
+
+  // Also verify fused-norm INT4 launch (exercises MoeHiddenSinglePassKernel<64>
+  // when top_k * hidden_dim >= 2048 and MoeHiddenKernel<64> with norm_scale).
+  for (int32_t model_dim : {33 * 32, 64 * 32}) {
+    const MoeInt2Case c = {1, 8, 16, model_dim, 256, 1, 0, 1, 0, 0, 0};
+    const MoeData data(c);
+    std::mt19937 rng(91 + model_dim);
+    std::uniform_int_distribution<int> byte(0, 255);
+    std::vector<uint8_t> router(static_cast<size_t>(c.experts) * c.model_dim /
+                                2);
+    for (uint8_t& b : router) b = static_cast<uint8_t>(byte(rng));
+    const std::vector<uint16_t> router_scales(
+        static_cast<size_t>(c.experts) * c.model_dim / 32,
+        ref::FloatToHalfBits(0.05f));
+    const std::vector<float> norm_scale(c.model_dim, 1.0f);
+    const CudaPtr d_router = UploadCuda(router);
+    const CudaPtr d_router_scales = UploadCuda(router_scales);
+    const CudaPtr d_norm_scale = UploadCuda(norm_scale);
+    const CudaPtr d_gate_fp16 = make_fp16_scales(data.gate);
+    const CudaPtr d_up_fp16 = make_fp16_scales(data.up);
+    const CudaPtr d_down_fp16 = make_fp16_scales(data.down);
+
+    for (bool compact : {true, false}) {
+      LiteRtNvidiaMoeArena arena = data.Arena(4);
+      arena.router = static_cast<const uint8_t*>(d_router.get());
+      arena.router_scales = d_router_scales.get();
+      if (!compact) {
+        arena.compact_scales = 0;
+        arena.gate_scales = d_gate_fp16.get();
+        arena.up_scales = d_up_fp16.get();
+        arena.down_scales = d_down_fp16.get();
+        arena.gate_scale_max = nullptr;
+        arena.up_scale_max = nullptr;
+        arena.down_scale_max = nullptr;
+      }
+      const auto run_fused = [&]() {
+        EXPECT_EQ(cudaMemset(data.d_output.get(), 0xff,
+                             data.OutputValues() * sizeof(uint16_t)),
+                  cudaSuccess);
+        EXPECT_EQ(LiteRtNvidiaLaunchMoeInt4BlockFused(
+                      &data.shape, &arena, data.d_activation.get(),
+                      static_cast<const float*>(data.d_expert_scale.get()),
+                      static_cast<const float*>(d_norm_scale.get()),
+                      /*router_multiplier=*/1.0f,
+                      static_cast<const float*>(d_norm_scale.get()),
+                      /*norm_eps=*/1e-6f, /*renormalize=*/1,
+                      data.d_workspace.get(), data.d_output.get(),
+                      /*stream=*/nullptr),
+                  cudaSuccess);
+        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        std::vector<uint16_t> out(data.OutputValues());
+        EXPECT_EQ(
+            cudaMemcpy(out.data(), data.d_output.get(),
+                       out.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+            cudaSuccess);
+        return out;
+      };
+      for (int32_t decode_opt : {1, 0}) {
+        SCOPED_TRACE("fused model_dim=" + std::to_string(model_dim) +
+                     " compact=" + std::to_string(compact) +
+                     " decode_opt=" + std::to_string(decode_opt));
+        LiteRtNvidiaSetMoeDecodeOptOverrideForTest(decode_opt);
+        LiteRtNvidiaSetMoeTwoWarpTierOverrideForTest(0);
+        const std::vector<uint16_t> out_96 = run_fused();
+        LiteRtNvidiaSetMoeTwoWarpTierOverrideForTest(1);
+        const std::vector<uint16_t> out_64 = run_fused();
+        ExpectWritten(out_96);
+        ExpectSameBits(out_64, out_96);
+      }
+    }
+  }
 }
 
 // Microseconds per decode launch over the widened and the INT2 arena, for a
