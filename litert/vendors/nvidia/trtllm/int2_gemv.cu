@@ -48,6 +48,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 #include "litert/vendors/nvidia/trtllm/int2_gemv.h"
 
@@ -97,29 +98,22 @@ int SelectOutputsPerBlock(int rows, int output_size) {
   return kOutputsPerBlock;
 }
 
-// One CTA computes OutputsPerBlock output channels (default 8, adaptive for
-// single-row decode). Each thread loads a weight word once and reuses it across
-// the Rows activation rows, and loads an activation word once and reuses it
-// across all OutputsPerBlock channels, following Edge-LLM's small-M GEMV
-// mapping. Accumulation and the block reduction stay FP32 for BF16 accuracy.
-// Rows is the batch of activation rows (1 for decode, the draft tokens plus one
-// for a verify step).
-// With kNormed the product includes an RMS norm of each activation row:
-// y = (x * rsqrt(mean(x^2) + norm_eps) * norm_scale * norm_multiplier) . w,
-// as the blockwise kernels' fused norm (int4_block_gemv.cuh): activation k
-// is multiplied by norm_scale[k] on the way in, the raw sum of squares is
-// reduced over the block, and the row's factor multiplies the sums.
+// Shared device body computing OutputsPerBlock output channels of a
+// per-channel subbyte GEMV. Used by both Bf16SubbytePerChannelGemvKernel and
+// Bf16SubbyteGroupGemvKernel so the product arithmetic exists once.
 template <int BitWidth, int Rows, int BlockSize, bool kNormed,
-          int OutputsPerBlock = kOutputsPerBlock>
-__global__ void Bf16SubbytePerChannelGemvKernel(
+          int OutputsPerBlock, int SmemOutputs>
+__device__ __forceinline__ void Bf16SubbytePerChannelGemvBody(
     const __nv_bfloat16* __restrict__ activation,
     const uint8_t* __restrict__ packed_weights,
     const __nv_bfloat16* __restrict__ scales,
     const float* __restrict__ norm_scale, float norm_eps, float norm_multiplier,
-    __nv_bfloat16* __restrict__ output, int input_size, int output_size) {
+    __nv_bfloat16* __restrict__ output, int input_size, int output_size,
+    int output_stride, int output_offset, int first_output_channel,
+    float (*warp_sums)[SmemOutputs][BlockSize / kWarpSize],
+    float (*warp_squares)[BlockSize / kWarpSize]) {
   const int lane = threadIdx.x % kWarpSize;
   const int warp = threadIdx.x / kWarpSize;
-  const int first_output_channel = blockIdx.x * OutputsPerBlock;
   if (first_output_channel >= output_size) {
     return;
   }
@@ -199,8 +193,6 @@ __global__ void Bf16SubbytePerChannelGemvKernel(
   }
 
   constexpr int kWarpsPerBlock = BlockSize / kWarpSize;
-  __shared__ float warp_sums[Rows][OutputsPerBlock][kWarpsPerBlock];
-  __shared__ float warp_squares[Rows][kWarpsPerBlock];
 #pragma unroll
   for (int offset = kWarpSize / 2; offset > 0; offset /= 2) {
 #pragma unroll
@@ -257,10 +249,136 @@ __global__ void Bf16SubbytePerChannelGemvKernel(
                           norm_eps) *
                    norm_multiplier;
         }
-        output[static_cast<int64_t>(r) * output_size + output_channel] =
-            __float2bfloat16_rn(value);
+        output[static_cast<int64_t>(r) * output_stride + output_offset +
+               output_channel] = __float2bfloat16_rn(value);
       }
     }
+  }
+}
+
+// One CTA computes OutputsPerBlock output channels (default 8, adaptive for
+// single-row decode). Each thread loads a weight word once and reuses it across
+// the Rows activation rows, and loads an activation word once and reuses it
+// across all OutputsPerBlock channels, following Edge-LLM's small-M GEMV
+// mapping. Accumulation and the block reduction stay FP32 for BF16 accuracy.
+// Rows is the batch of activation rows (1 for decode, the draft tokens plus one
+// for a verify step).
+// With kNormed the product includes an RMS norm of each activation row:
+// y = (x * rsqrt(mean(x^2) + norm_eps) * norm_scale * norm_multiplier) . w,
+// as the blockwise kernels' fused norm (int4_block_gemv.cuh): activation k
+// is multiplied by norm_scale[k] on the way in, the raw sum of squares is
+// reduced over the block, and the row's factor multiplies the sums.
+template <int BitWidth, int Rows, int BlockSize, bool kNormed,
+          int OutputsPerBlock = kOutputsPerBlock>
+__global__ void Bf16SubbytePerChannelGemvKernel(
+    const __nv_bfloat16* __restrict__ activation,
+    const uint8_t* __restrict__ packed_weights,
+    const __nv_bfloat16* __restrict__ scales,
+    const float* __restrict__ norm_scale, float norm_eps, float norm_multiplier,
+    __nv_bfloat16* __restrict__ output, int input_size, int output_size) {
+  constexpr int kWarpsPerBlock = BlockSize / kWarpSize;
+  __shared__ float warp_sums[Rows][OutputsPerBlock][kWarpsPerBlock];
+  __shared__ float warp_squares[Rows][kWarpsPerBlock];
+  Bf16SubbytePerChannelGemvBody<BitWidth, Rows, BlockSize, kNormed,
+                                OutputsPerBlock, OutputsPerBlock>(
+      activation, packed_weights, scales, norm_scale, norm_eps, norm_multiplier,
+      output, input_size, output_size, /*output_stride=*/output_size,
+      /*output_offset=*/0,
+      /*first_output_channel=*/static_cast<int>(blockIdx.x) * OutputsPerBlock,
+      warp_sums, warp_squares);
+}
+
+struct GroupMemberDesc {
+  const void* activation;
+  const uint8_t* packed_weights;
+  const void* scales;
+  void* output;
+  int32_t bit_width;
+  int32_t output_size;
+  int32_t output_stride;
+  int32_t output_offset;
+  int32_t first_block;
+  int32_t num_blocks;
+  int32_t outputs_per_block;
+};
+
+struct GroupLaunchArgs {
+  GroupMemberDesc members[kLiteRtNvidiaSubbyteGemvGroupMaxMembers];
+  int32_t num_members;
+  int32_t input_size;
+};
+
+template <int Rows, int BlockSize, int OutputsPerBlock>
+__device__ __forceinline__ void DispatchGroupMemberBits(
+    const GroupMemberDesc& member, int input_size, int first_output_channel,
+    float (*warp_sums)[kOutputsPerBlock][BlockSize / kWarpSize]) {
+  const auto* activation =
+      static_cast<const __nv_bfloat16*>(member.activation);
+  const auto* scales = static_cast<const __nv_bfloat16*>(member.scales);
+  auto* output = static_cast<__nv_bfloat16*>(member.output);
+  if (member.bit_width == 2) {
+    Bf16SubbytePerChannelGemvBody<2, Rows, BlockSize, false, OutputsPerBlock,
+                                  kOutputsPerBlock>(
+        activation, member.packed_weights, scales, nullptr, 0.0f, 1.0f, output,
+        input_size, member.output_size, member.output_stride,
+        member.output_offset, first_output_channel, warp_sums, nullptr);
+  } else if (member.bit_width == 4) {
+    Bf16SubbytePerChannelGemvBody<4, Rows, BlockSize, false, OutputsPerBlock,
+                                  kOutputsPerBlock>(
+        activation, member.packed_weights, scales, nullptr, 0.0f, 1.0f, output,
+        input_size, member.output_size, member.output_stride,
+        member.output_offset, first_output_channel, warp_sums, nullptr);
+  } else {
+    Bf16SubbytePerChannelGemvBody<8, Rows, BlockSize, false, OutputsPerBlock,
+                                  kOutputsPerBlock>(
+        activation, member.packed_weights, scales, nullptr, 0.0f, 1.0f, output,
+        input_size, member.output_size, member.output_stride,
+        member.output_offset, first_output_channel, warp_sums, nullptr);
+  }
+}
+
+template <int Rows, int BlockSize>
+__global__ void Bf16SubbyteGroupGemvKernel(GroupLaunchArgs args) {
+  constexpr int kWarpsPerBlock = BlockSize / kWarpSize;
+  __shared__ float warp_sums[Rows][kOutputsPerBlock][kWarpsPerBlock];
+
+  const int32_t block = static_cast<int32_t>(blockIdx.x);
+  int32_t member_index = -1;
+  for (int32_t i = 0; i < args.num_members; ++i) {
+    if (block < args.members[i].first_block + args.members[i].num_blocks) {
+      member_index = i;
+      break;
+    }
+  }
+  if (member_index < 0) {
+    return;
+  }
+  const GroupMemberDesc& member = args.members[member_index];
+  const int local_block = static_cast<int>(block - member.first_block);
+  const int first_output_channel = local_block * member.outputs_per_block;
+
+  if constexpr (Rows == 1) {
+    switch (member.outputs_per_block) {
+      case 1:
+        DispatchGroupMemberBits<Rows, BlockSize, 1>(
+            member, args.input_size, first_output_channel, warp_sums);
+        return;
+      case 2:
+        DispatchGroupMemberBits<Rows, BlockSize, 2>(
+            member, args.input_size, first_output_channel, warp_sums);
+        return;
+      case 4:
+        DispatchGroupMemberBits<Rows, BlockSize, 4>(
+            member, args.input_size, first_output_channel, warp_sums);
+        return;
+      default:
+        DispatchGroupMemberBits<Rows, BlockSize, kOutputsPerBlock>(
+            member, args.input_size, first_output_channel, warp_sums);
+        return;
+    }
+  } else {
+    DispatchGroupMemberBits<Rows, BlockSize, kOutputsPerBlock>(
+        member, args.input_size, first_output_channel, warp_sums);
   }
 }
 
@@ -340,6 +458,49 @@ bool InvalidArguments(const void* activation, const uint8_t* packed_weights,
          input_size % 16 != 0 || output_size <= 0 || rows <= 0 ||
          rows > kLiteRtNvidiaSubbyteGemvMaxRows ||
          (bit_width != 2 && bit_width != 4 && bit_width != 8);
+}
+
+template <int BlockSize>
+cudaError_t LaunchGroupChunk(const GroupLaunchArgs& args, int total_blocks,
+                             int rows, cudaStream_t stream) {
+  switch (rows) {
+#define LITERT_NVIDIA_GROUP_GEMV_ROWS_CASE(n)                             \
+  case n:                                                                 \
+    Bf16SubbyteGroupGemvKernel<n, BlockSize>                              \
+        <<<total_blocks, BlockSize, 0, stream>>>(args);                   \
+    return cudaPeekAtLastError();
+    LITERT_NVIDIA_GROUP_GEMV_ROWS_CASE(1)
+    LITERT_NVIDIA_GROUP_GEMV_ROWS_CASE(2)
+    LITERT_NVIDIA_GROUP_GEMV_ROWS_CASE(3)
+    LITERT_NVIDIA_GROUP_GEMV_ROWS_CASE(4)
+    LITERT_NVIDIA_GROUP_GEMV_ROWS_CASE(5)
+    LITERT_NVIDIA_GROUP_GEMV_ROWS_CASE(6)
+    LITERT_NVIDIA_GROUP_GEMV_ROWS_CASE(7)
+    LITERT_NVIDIA_GROUP_GEMV_ROWS_CASE(8)
+#undef LITERT_NVIDIA_GROUP_GEMV_ROWS_CASE
+    default:
+      return cudaErrorInvalidValue;
+  }
+}
+
+bool ValidateGroupMember(const LiteRtNvidiaSubbyteGemvGroupMember& m) {
+  if (m.activation == nullptr || m.packed_weights == nullptr ||
+      m.scales == nullptr || m.output == nullptr) {
+    return false;
+  }
+  if (m.bit_width != 2 && m.bit_width != 4 && m.bit_width != 8) {
+    return false;
+  }
+  if (m.output_size <= 0 || m.output_offset < 0 ||
+      static_cast<int64_t>(m.output_stride) <
+          static_cast<int64_t>(m.output_offset) + m.output_size) {
+    return false;
+  }
+  if (m.act_mode != kLiteRtNvidiaSubbyteGemvActBf16Plain || m.centered != 0 ||
+      m.tile_ranges != nullptr || m.num_tiles != 0) {
+    return false;
+  }
+  return true;
 }
 
 }  // namespace
@@ -446,4 +607,62 @@ extern "C" void LiteRtNvidiaSetSubbyteGemvOutputsPerBlock(
     int32_t outputs_per_block) {
   subbyte_gemv_forced_outputs_per_block.store(outputs_per_block,
                                               std::memory_order_relaxed);
+}
+
+extern "C" cudaError_t LiteRtNvidiaLaunchBf16SubbyteGemvGroup(
+    const LiteRtNvidiaSubbyteGemvGroupMember* members, int num_members,
+    int rows, int input_size, cudaStream_t stream) {
+  if (members == nullptr || num_members <= 0 || rows <= 0 ||
+      rows > kLiteRtNvidiaSubbyteGemvMaxRows || input_size <= 0 ||
+      input_size % 16 != 0) {
+    return cudaErrorInvalidValue;
+  }
+  for (int i = 0; i < num_members; ++i) {
+    if (!ValidateGroupMember(members[i])) {
+      return cudaErrorInvalidValue;
+    }
+  }
+
+  for (int base = 0; base < num_members;
+       base += kLiteRtNvidiaSubbyteGemvGroupMaxMembers) {
+    const int chunk =
+        (num_members - base) < kLiteRtNvidiaSubbyteGemvGroupMaxMembers
+            ? (num_members - base)
+            : kLiteRtNvidiaSubbyteGemvGroupMaxMembers;
+    GroupLaunchArgs args = {};
+    args.num_members = chunk;
+    args.input_size = input_size;
+    int64_t total_blocks = 0;
+    for (int i = 0; i < chunk; ++i) {
+      const LiteRtNvidiaSubbyteGemvGroupMember& src = members[base + i];
+      const int32_t opb = SelectOutputsPerBlock(rows, src.output_size);
+      const int32_t num_blocks = (src.output_size + opb - 1) / opb;
+      if (total_blocks + num_blocks > std::numeric_limits<int32_t>::max()) {
+        return cudaErrorInvalidValue;
+      }
+      GroupMemberDesc& dst = args.members[i];
+      dst.activation = src.activation;
+      dst.packed_weights = src.packed_weights;
+      dst.scales = src.scales;
+      dst.output = src.output;
+      dst.bit_width = src.bit_width;
+      dst.output_size = src.output_size;
+      dst.output_stride = src.output_stride;
+      dst.output_offset = src.output_offset;
+      dst.first_block = static_cast<int32_t>(total_blocks);
+      dst.num_blocks = num_blocks;
+      dst.outputs_per_block = opb;
+      total_blocks += num_blocks;
+    }
+    const cudaError_t status =
+        input_size >= kLongInputThreshold
+            ? LaunchGroupChunk<256>(args, static_cast<int>(total_blocks), rows,
+                                    stream)
+            : LaunchGroupChunk<128>(args, static_cast<int>(total_blocks), rows,
+                                    stream);
+    if (status != cudaSuccess) {
+      return status;
+    }
+  }
+  return cudaSuccess;
 }

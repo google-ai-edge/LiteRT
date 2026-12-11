@@ -69,4 +69,49 @@ extern "C" void LiteRtNvidiaSetSubbyteGemvAdaptiveTiles(int32_t enabled);
 extern "C" void LiteRtNvidiaSetSubbyteGemvOutputsPerBlock(
     int32_t outputs_per_block);
 
+// Maximum members dispatched in one group GEMV kernel launch. Calls with more
+// members split into multiple launches of at most this many members.
+constexpr int kLiteRtNvidiaSubbyteGemvGroupMaxMembers = 8;
+
+// Activation representation and epilogue mode for one member of a group GEMV.
+enum LiteRtNvidiaSubbyteGemvActMode : int32_t {
+  // Plain BF16 activation [rows, input_size] and BF16 per-channel scales
+  // [output_size], bit-identical to
+  // LiteRtNvidiaLaunchBf16SubbytePerChannelGemvRows.
+  kLiteRtNvidiaSubbyteGemvActBf16Plain = 0,
+};
+
+// Descriptor for one member projection of
+// LiteRtNvidiaLaunchBf16SubbyteGemvGroup.
+struct LiteRtNvidiaSubbyteGemvGroupMember {
+  // Activation buffer [rows, input_size].
+  const void* activation;
+  // Optional per-tile (min, max) pairs [rows, num_tiles, 2] for FP32 rotated
+  // activations; nullptr when unused.
+  const float* tile_ranges;
+  int32_t num_tiles;
+  int32_t act_mode;  // LiteRtNvidiaSubbyteGemvActMode
+  // Raw TFLite row-major packed weights [output_size, input_size * bit_width /
+  // 8].
+  const uint8_t* packed_weights;
+  // Per-channel scales [output_size]: BF16 for Plain.
+  const void* scales;
+  // Output buffer base; row r, channel n writes at
+  // output[r * output_stride + output_offset + n].
+  void* output;
+  int32_t bit_width;      // 2, 4, or 8
+  int32_t output_size;    // >= 1
+  int32_t output_stride;  // elements per row (>= output_offset + output_size)
+  int32_t output_offset;  // column offset (>= 0)
+  int32_t centered;       // 0 in plain mode
+};
+
+// Computes `num_members` mixed-bit-width per-channel subbyte GEMVs sharing
+// `rows` and `input_size` in ceil(num_members / 8) launches. In Plain mode,
+// every member's output is bit-identical to a standalone
+// LiteRtNvidiaLaunchBf16SubbytePerChannelGemvRows launch.
+extern "C" cudaError_t LiteRtNvidiaLaunchBf16SubbyteGemvGroup(
+    const LiteRtNvidiaSubbyteGemvGroupMember* members, int num_members,
+    int rows, int input_size, cudaStream_t stream);
+
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_INT2_GEMV_H_
