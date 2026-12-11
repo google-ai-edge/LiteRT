@@ -82,6 +82,11 @@ extern "C" void LiteRtNvidiaSetSubbyteGemvAdaptiveTiles(int32_t enabled);
 extern "C" void LiteRtNvidiaSetSubbyteGemvOutputsPerBlock(
     int32_t outputs_per_block);
 
+// Overrides LITERT_NVIDIA_SUBBYTE_GEMV_FLAT for tests: 0 disables the flat
+// dynamic-INT8 group GEMV body, > 0 enables it, < 0 restores the environment
+// variable (default on).
+extern "C" void LiteRtNvidiaSetSubbyteGemvFlatForTest(int32_t enabled);
+
 // Maximum members dispatched in one group GEMV kernel launch. Calls with more
 // members split into multiple launches of at most this many members.
 constexpr int kLiteRtNvidiaSubbyteGemvGroupMaxMembers = 8;

@@ -64,6 +64,7 @@ constexpr int kLongInputThreshold = 4096;
 
 std::atomic<int> subbyte_gemv_adaptive_tiles{-1};
 std::atomic<int> subbyte_gemv_forced_outputs_per_block{0};
+std::atomic<int> subbyte_gemv_flat{-1};
 
 // The one-launch rotated group (LiteRtNvidiaLaunchRotatedGroupFused): forced
 // on or off by a test (< 0: the environment), and its debug knobs (< 0 polls:
@@ -94,6 +95,18 @@ bool AdaptiveTilesEnabled() {
   static const bool from_environment = [] {
     const char* value =
         std::getenv("LITERT_NVIDIA_SUBBYTE_GEMV_ADAPTIVE_TILES");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+  }();
+  return from_environment;
+}
+
+bool SubbyteGemvFlatEnabled() {
+  const int forced = subbyte_gemv_flat.load(std::memory_order_relaxed);
+  if (forced >= 0) {
+    return forced != 0;
+  }
+  static const bool from_environment = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_SUBBYTE_GEMV_FLAT");
     return value == nullptr || std::strcmp(value, "0") != 0;
   }();
   return from_environment;
@@ -966,6 +979,420 @@ __global__ void Bf16SubbyteDynamicGroupGemvKernel(GroupLaunchArgs args) {
   }
 }
 
+constexpr int kFlatMaxTotalBlocks = 256;
+
+__host__ __device__ constexpr int FlatMaxSteps(int bit_width) {
+  return bit_width == 8 ? 8 : (bit_width == 4 ? 4 : (bit_width == 2 ? 2 : 0));
+}
+
+__device__ __forceinline__ uint32_t LoadWeightWord(const uint32_t* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  return __ldg(ptr);
+#else
+  return *ptr;
+#endif
+}
+
+__device__ __forceinline__ float2 UnpackBf16Pair(uint32_t bits) {
+  return make_float2(__uint_as_float(bits << 16),
+                     __uint_as_float(bits & 0xffff0000u));
+}
+
+// Flat K-unrolled single-row dynamic-INT8 group GEMV body. Issues all weight,
+// activation, and scale loads up front before the quantizer and product phases
+// so tiny low-CTA launches overlap all memory round trips instead of taking
+// serial load round trips per loop step. Every arithmetic operation and
+// reduction executes in the exact same order as Bf16SubbytePerChannelGemvBody,
+// so outputs are bit-identical.
+template <int BitWidth, int BlockSize, int OutputsPerBlock, bool kIsFp32>
+__device__ __forceinline__ void Bf16SubbyteDynamicGroupGemvFlatBody(
+    const void* __restrict__ activation, const float* __restrict__ tile_ranges,
+    int num_tiles, const uint8_t* __restrict__ packed_weights,
+    const void* __restrict__ scales, void* __restrict__ output, int input_size,
+    int output_size, int output_offset, int first_output_channel, int centered,
+    int output_fp32,
+    float (*warp_sums)[OutputsPerBlock][BlockSize / kWarpSize],
+    float (*warp_min)[BlockSize / kWarpSize],
+    float (*warp_max)[BlockSize / kWarpSize],
+    float (*warp_row_sums)[BlockSize / kWarpSize]) {
+  static_assert(OutputsPerBlock == 1 || OutputsPerBlock == 2,
+                "Flat dynamic-INT8 group GEMV supports 1 or 2 outputs/block");
+  static_assert(BitWidth == 2 || BitWidth == 4 || BitWidth == 8,
+                "Flat dynamic-INT8 group GEMV supports 2, 4, or 8 bits");
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid % kWarpSize;
+  const int warp = tid / kWarpSize;
+  if (first_output_channel >= output_size) {
+    return;
+  }
+
+  constexpr int kWeightsPerWord = 32 / BitWidth;
+  constexpr int kPairsPerWord = kWeightsPerWord / 2;
+  constexpr int kMaxSteps = FlatMaxSteps(BitWidth);
+  constexpr uint32_t kMask = (1u << BitWidth) - 1;
+  constexpr uint32_t kSignBit = 1u << (BitWidth - 1);
+  constexpr int kWarpsPerBlock = BlockSize / kWarpSize;
+  const int packed_words_per_row = input_size / kWeightsPerWord;
+
+  const uint32_t* weight_ptrs[OutputsPerBlock];
+#pragma unroll
+  for (int row = 0; row < OutputsPerBlock; ++row) {
+    const int output_channel = first_output_channel + row;
+    weight_ptrs[row] =
+        (output_channel < output_size)
+            ? reinterpret_cast<const uint32_t*>(
+                  packed_weights +
+                  static_cast<int64_t>(output_channel) * input_size * BitWidth /
+                      8)
+            : nullptr;
+  }
+
+  // Phase A: issue all activation, weight, and per-channel scale loads up
+  // front in straight-line predicated code (no loop-exit branches between
+  // loads) so every memory request overlaps in flight. For BF16 activations,
+  // issue activations first since Phase B consumes them before weights.
+  float channel_scale = 0.0f;
+  if (warp == 0 && lane < OutputsPerBlock) {
+    const int output_channel = first_output_channel + lane;
+    if (output_channel < output_size) {
+      channel_scale =
+          __ldg(static_cast<const float*>(scales) + output_channel);
+    }
+  }
+
+  uint32_t raw_bf16[kIsFp32 ? 1 : kMaxSteps][kIsFp32 ? 1 : kPairsPerWord];
+  float2 raw_fp32[kIsFp32 ? kMaxSteps : 1][kIsFp32 ? kPairsPerWord : 1];
+  uint32_t weights[kMaxSteps][OutputsPerBlock];
+
+  if constexpr (!kIsFp32) {
+    constexpr uintptr_t kBf16VecAlignMask = BitWidth == 8 ? 7u : 15u;
+    const bool bf16_aligned_vec =
+        (reinterpret_cast<uintptr_t>(activation) & kBf16VecAlignMask) == 0u;
+    if (bf16_aligned_vec) {
+#pragma unroll
+      for (int step = 0; step < kMaxSteps; ++step) {
+        const int packed_word = tid + step * BlockSize;
+        if (packed_word < packed_words_per_row) {
+          const int64_t word_base =
+              static_cast<int64_t>(packed_word) * kWeightsPerWord;
+          const __nv_bfloat16* ptr =
+              static_cast<const __nv_bfloat16*>(activation) + word_base;
+          if constexpr (BitWidth == 8) {
+            const uint2 v = __ldg(reinterpret_cast<const uint2*>(ptr));
+            raw_bf16[step][0] = v.x;
+            raw_bf16[step][1] = v.y;
+          } else if constexpr (BitWidth == 4) {
+            const uint4 v = __ldg(reinterpret_cast<const uint4*>(ptr));
+            raw_bf16[step][0] = v.x;
+            raw_bf16[step][1] = v.y;
+            raw_bf16[step][2] = v.z;
+            raw_bf16[step][3] = v.w;
+          } else {
+            const auto* vecs = reinterpret_cast<const uint4*>(ptr);
+            const uint4 v0 = __ldg(vecs + 0);
+            const uint4 v1 = __ldg(vecs + 1);
+            raw_bf16[step][0] = v0.x;
+            raw_bf16[step][1] = v0.y;
+            raw_bf16[step][2] = v0.z;
+            raw_bf16[step][3] = v0.w;
+            raw_bf16[step][4] = v1.x;
+            raw_bf16[step][5] = v1.y;
+            raw_bf16[step][6] = v1.z;
+            raw_bf16[step][7] = v1.w;
+          }
+        }
+      }
+    } else {
+#pragma unroll
+      for (int step = 0; step < kMaxSteps; ++step) {
+        const int packed_word = tid + step * BlockSize;
+        if (packed_word < packed_words_per_row) {
+          const int64_t word_base =
+              static_cast<int64_t>(packed_word) * kWeightsPerWord;
+          const auto* pairs = reinterpret_cast<const uint32_t*>(
+              static_cast<const __nv_bfloat16*>(activation) + word_base);
+#pragma unroll
+          for (int p = 0; p < kPairsPerWord; ++p) {
+            raw_bf16[step][p] = __ldg(pairs + p);
+          }
+        }
+      }
+    }
+  }
+
+#pragma unroll
+  for (int step = 0; step < kMaxSteps; ++step) {
+    const int packed_word = tid + step * BlockSize;
+    if (packed_word < packed_words_per_row) {
+      weights[step][0] = LoadWeightWord(weight_ptrs[0] + packed_word);
+      if constexpr (OutputsPerBlock == 2) {
+        weights[step][1] = weight_ptrs[1] != nullptr
+                               ? LoadWeightWord(weight_ptrs[1] + packed_word)
+                               : 0u;
+      }
+    }
+  }
+
+  if constexpr (kIsFp32) {
+    const bool fp32_aligned16 =
+        (reinterpret_cast<uintptr_t>(activation) & 15u) == 0u;
+    const bool fp32_aligned8 =
+        (reinterpret_cast<uintptr_t>(activation) & 7u) == 0u;
+    if (fp32_aligned16) {
+#pragma unroll
+      for (int step = 0; step < kMaxSteps; ++step) {
+        const int packed_word = tid + step * BlockSize;
+        if (packed_word < packed_words_per_row) {
+          const int64_t word_base =
+              static_cast<int64_t>(packed_word) * kWeightsPerWord;
+          const auto* quads = reinterpret_cast<const float4*>(
+              static_cast<const float*>(activation) + word_base);
+#pragma unroll
+          for (int q = 0; q < kPairsPerWord / 2; ++q) {
+            const float4 v = __ldg(quads + q);
+            raw_fp32[step][2 * q] = make_float2(v.x, v.y);
+            raw_fp32[step][2 * q + 1] = make_float2(v.z, v.w);
+          }
+        }
+      }
+    } else if (fp32_aligned8) {
+#pragma unroll
+      for (int step = 0; step < kMaxSteps; ++step) {
+        const int packed_word = tid + step * BlockSize;
+        if (packed_word < packed_words_per_row) {
+          const int64_t word_base =
+              static_cast<int64_t>(packed_word) * kWeightsPerWord;
+          const auto* pairs = reinterpret_cast<const float2*>(
+              static_cast<const float*>(activation) + word_base);
+#pragma unroll
+          for (int p = 0; p < kPairsPerWord; ++p) {
+            raw_fp32[step][p] = __ldg(pairs + p);
+          }
+        }
+      }
+    } else {
+#pragma unroll
+      for (int step = 0; step < kMaxSteps; ++step) {
+        const int packed_word = tid + step * BlockSize;
+        if (packed_word < packed_words_per_row) {
+          const int64_t word_base =
+              static_cast<int64_t>(packed_word) * kWeightsPerWord;
+          const float* ptr = static_cast<const float*>(activation) + word_base;
+#pragma unroll
+          for (int p = 0; p < kPairsPerWord; ++p) {
+            raw_fp32[step][p] =
+                make_float2(__ldg(ptr + 2 * p), __ldg(ptr + 2 * p + 1));
+          }
+        }
+      }
+    }
+  }
+
+  // Phase B: quantizer (exact same reduction and formulas as the looped body).
+  float row_scale0 = 0.0f;
+  float row_inv0 = 0.0f;
+  float row_zp0 = 0.0f;
+  if constexpr (kIsFp32) {
+    const int padded_tiles =
+        (num_tiles + kLiteRtNvidiaSubbyteGemvTileRangePad - 1) &
+        ~(kLiteRtNvidiaSubbyteGemvTileRangePad - 1);
+    const bool ranges_aligned16 =
+        (reinterpret_cast<uintptr_t>(tile_ranges) & 15u) == 0u;
+    float rmin = 0.0f;
+    float rmax = 0.0f;
+    for (int base = 0; base < padded_tiles;
+         base += kLiteRtNvidiaSubbyteGemvTileRangePad) {
+      const float* p = tile_ranges + static_cast<int64_t>(base) * 2;
+      if (ranges_aligned16) {
+        const auto* p4 = reinterpret_cast<const float4*>(p);
+#pragma unroll
+        for (int k = 0; k < kLiteRtNvidiaSubbyteGemvTileRangePad / 2; ++k) {
+          const float4 v = __ldg(p4 + k);
+          rmin = fminf(rmin, fminf(v.x, v.z));
+          rmax = fmaxf(rmax, fmaxf(v.y, v.w));
+        }
+      } else {
+#pragma unroll
+        for (int k = 0; k < kLiteRtNvidiaSubbyteGemvTileRangePad; ++k) {
+          rmin = fminf(rmin, __ldg(p + 2 * k));
+          rmax = fmaxf(rmax, __ldg(p + 2 * k + 1));
+        }
+      }
+    }
+    const float range = __fsub_rn(rmax, rmin);
+    const float inv = __fdiv_rn(255.0f, fmaxf(range, 1e-30f));
+    row_scale0 = __fdiv_rn(range, 255.0f);
+    row_inv0 = inv;
+    row_zp0 = ClampInt8(RoundHalfToEven(fmaf(-rmin, inv, -128.0f)));
+  } else {
+    float t_min = 0.0f;
+    float t_max = 0.0f;
+#pragma unroll
+    for (int step = 0; step < kMaxSteps; ++step) {
+      const int packed_word = tid + step * BlockSize;
+      if (packed_word < packed_words_per_row) {
+#pragma unroll
+        for (int pair_index = 0; pair_index < kPairsPerWord; ++pair_index) {
+          const float2 v = UnpackBf16Pair(raw_bf16[step][pair_index]);
+          t_min = fminf(t_min, fminf(v.x, v.y));
+          t_max = fmaxf(t_max, fmaxf(v.x, v.y));
+        }
+      }
+    }
+#pragma unroll
+    for (int offset = kWarpSize / 2; offset > 0; offset /= 2) {
+      t_min = fminf(t_min, __shfl_down_sync(kFullWarpMask, t_min, offset));
+      t_max = fmaxf(t_max, __shfl_down_sync(kFullWarpMask, t_max, offset));
+    }
+    if (lane == 0) {
+      warp_min[0][warp] = t_min;
+      warp_max[0][warp] = t_max;
+    }
+    __syncthreads();
+    float rmin = 0.0f;
+    float rmax = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kWarpsPerBlock; ++w) {
+      rmin = fminf(rmin, warp_min[0][w]);
+      rmax = fmaxf(rmax, warp_max[0][w]);
+    }
+    const float range = __fsub_rn(rmax, rmin);
+    const float inv = __fdiv_rn(255.0f, fmaxf(range, 1e-30f));
+    row_scale0 = __fdiv_rn(range, 255.0f);
+    row_inv0 = inv;
+    row_zp0 = ClampInt8(RoundHalfToEven(fmaf(-rmin, inv, -128.0f)));
+  }
+
+  // Phase C: product in exact looped order (step ascending, pair ascending,
+  // row inner); invalid steps are skipped.
+  float accumulators[OutputsPerBlock] = {};
+  float row_sum = 0.0f;
+#pragma unroll
+  for (int step = 0; step < kMaxSteps; ++step) {
+    const int packed_word = tid + step * BlockSize;
+    if (packed_word >= packed_words_per_row) {
+      break;
+    }
+#pragma unroll
+    for (int pair_index = 0; pair_index < kPairsPerWord; ++pair_index) {
+      float2 raw;
+      if constexpr (kIsFp32) {
+        raw = raw_fp32[step][pair_index];
+      } else {
+        raw = UnpackBf16Pair(raw_bf16[step][pair_index]);
+      }
+      if (centered != 0) {
+        row_sum = __fadd_rn(row_sum, raw.x);
+        row_sum = __fadd_rn(row_sum, raw.y);
+      }
+      const float qx = __fsub_rn(
+          ClampInt8(RoundHalfToEven(fmaf(raw.x, row_inv0, row_zp0))), row_zp0);
+      const float qy = __fsub_rn(
+          ClampInt8(RoundHalfToEven(fmaf(raw.y, row_inv0, row_zp0))), row_zp0);
+#pragma unroll
+      for (int row = 0; row < OutputsPerBlock; ++row) {
+        const uint32_t bits0 = weights[step][row] & kMask;
+        const float weight0 = static_cast<float>(
+            static_cast<int>((bits0 ^ kSignBit) - kSignBit));
+        weights[step][row] >>= BitWidth;
+        const uint32_t bits1 = weights[step][row] & kMask;
+        const float weight1 = static_cast<float>(
+            static_cast<int>((bits1 ^ kSignBit) - kSignBit));
+        weights[step][row] >>= BitWidth;
+        accumulators[row] = fmaf(qx, weight0, accumulators[row]);
+        accumulators[row] = fmaf(qy, weight1, accumulators[row]);
+      }
+    }
+  }
+
+  // Phase D: reduction and epilogue (unchanged statements and order).
+#pragma unroll
+  for (int offset = kWarpSize / 2; offset > 0; offset /= 2) {
+#pragma unroll
+    for (int row = 0; row < OutputsPerBlock; ++row) {
+      const float peer =
+          __shfl_down_sync(kFullWarpMask, accumulators[row], offset);
+      accumulators[row] = __fadd_rn(accumulators[row], peer);
+    }
+    if (centered != 0) {
+      row_sum =
+          __fadd_rn(row_sum, __shfl_down_sync(kFullWarpMask, row_sum, offset));
+    }
+  }
+  if (lane == 0) {
+#pragma unroll
+    for (int row = 0; row < OutputsPerBlock; ++row) {
+      warp_sums[0][row][warp] = accumulators[row];
+    }
+    if (centered != 0) {
+      warp_row_sums[0][warp] = row_sum;
+    }
+  }
+  __syncthreads();
+
+  if (warp == 0 && lane < OutputsPerBlock) {
+    const int output_channel = first_output_channel + lane;
+    if (output_channel < output_size) {
+      float accumulator = 0.0f;
+#pragma unroll
+      for (int source_warp = 0; source_warp < kWarpsPerBlock; ++source_warp) {
+        accumulator = __fadd_rn(accumulator, warp_sums[0][lane][source_warp]);
+      }
+      float value = __fmul_rn(__fmul_rn(accumulator, row_scale0), channel_scale);
+      if (centered != 0) {
+        float total_row_sum = 0.0f;
+#pragma unroll
+        for (int source_warp = 0; source_warp < kWarpsPerBlock; ++source_warp) {
+          total_row_sum =
+              __fadd_rn(total_row_sum, warp_row_sums[0][source_warp]);
+        }
+        value = fmaf(__fmul_rn(0.5f, channel_scale), total_row_sum, value);
+      }
+      const int64_t out_index =
+          static_cast<int64_t>(output_offset) + output_channel;
+      if (output_fp32 != 0) {
+        static_cast<float*>(output)[out_index] = value;
+      } else {
+        static_cast<__nv_bfloat16*>(output)[out_index] =
+            __float2bfloat16_rn(value);
+      }
+    }
+  }
+}
+
+template <int BlockSize, int OutputsPerBlock, int kActKind, int kUniformBits>
+__global__ void Bf16SubbyteDynamicGroupGemvFlatKernel(GroupLaunchArgs args) {
+  constexpr int kWarpsPerBlock = BlockSize / kWarpSize;
+  __shared__ float warp_sums[1][OutputsPerBlock][kWarpsPerBlock];
+  __shared__ float warp_min[1][kWarpsPerBlock];
+  __shared__ float warp_max[1][kWarpsPerBlock];
+  __shared__ float warp_row_sums[1][kWarpsPerBlock];
+
+  const int32_t block = static_cast<int32_t>(blockIdx.x);
+  int32_t member_index = -1;
+  for (int32_t i = 0; i < args.num_members; ++i) {
+    if (block < args.members[i].first_block + args.members[i].num_blocks) {
+      member_index = i;
+      break;
+    }
+  }
+  if (member_index < 0) {
+    return;
+  }
+  const GroupMemberDesc& member = args.members[member_index];
+  const int local_block = static_cast<int>(block - member.first_block);
+  const int first_output_channel = local_block * OutputsPerBlock;
+
+  Bf16SubbyteDynamicGroupGemvFlatBody<kUniformBits, BlockSize, OutputsPerBlock,
+                                      kActKind == 1>(
+      member.activation, member.tile_ranges, member.num_tiles,
+      member.packed_weights, member.scales, member.output, args.input_size,
+      member.output_size, member.output_offset, first_output_channel,
+      member.centered, member.output_fp32, warp_sums,
+      kActKind == 1 ? nullptr : warp_min, kActKind == 1 ? nullptr : warp_max,
+      warp_row_sums);
+}
+
 // ---------------------------------------------------------------------------
 // One launch per rotated group: the column-tiled rotation of the group's keys
 // (rotated_linear_rotation_tile.inc) and the dynamic-INT8 group GEMV over the
@@ -1447,11 +1874,73 @@ cudaError_t LaunchDynamicGroupMultiRow(const GroupLaunchArgs& args,
   }
 }
 
+template <int BlockSize, int OutputsPerBlock, int kActKind>
+cudaError_t LaunchDynamicGroupRow1FlatBits(const GroupLaunchArgs& args,
+                                           int total_blocks, int uniform_bits,
+                                           cudaStream_t stream) {
+  switch (uniform_bits) {
+    case 2:
+      Bf16SubbyteDynamicGroupGemvFlatKernel<BlockSize, OutputsPerBlock,
+                                            kActKind, 2>
+          <<<total_blocks, BlockSize, 0, stream>>>(args);
+      return cudaPeekAtLastError();
+    case 4:
+      Bf16SubbyteDynamicGroupGemvFlatKernel<BlockSize, OutputsPerBlock,
+                                            kActKind, 4>
+          <<<total_blocks, BlockSize, 0, stream>>>(args);
+      return cudaPeekAtLastError();
+    default:
+      Bf16SubbyteDynamicGroupGemvFlatKernel<BlockSize, OutputsPerBlock,
+                                            kActKind, 8>
+          <<<total_blocks, BlockSize, 0, stream>>>(args);
+      return cudaPeekAtLastError();
+  }
+}
+
+template <int BlockSize, int OutputsPerBlock>
+cudaError_t LaunchDynamicGroupRow1FlatAct(const GroupLaunchArgs& args,
+                                          int total_blocks, int act_kind,
+                                          int uniform_bits,
+                                          cudaStream_t stream) {
+  if (act_kind == 0) {
+    return LaunchDynamicGroupRow1FlatBits<BlockSize, OutputsPerBlock, 0>(
+        args, total_blocks, uniform_bits, stream);
+  }
+  return LaunchDynamicGroupRow1FlatBits<BlockSize, OutputsPerBlock, 1>(
+      args, total_blocks, uniform_bits, stream);
+}
+
+template <int BlockSize>
+bool CanUseFlatDynamicGroup(int input_size, int total_blocks, int rows, int opb,
+                            int act_kind, int uniform_bits) {
+  if (!SubbyteGemvFlatEnabled() || rows != 1 || total_blocks <= 0 ||
+      total_blocks > kFlatMaxTotalBlocks || (opb != 1 && opb != 2) ||
+      (act_kind != 0 && act_kind != 1)) {
+    return false;
+  }
+  const int max_steps = FlatMaxSteps(uniform_bits);
+  if (max_steps == 0) {
+    return false;
+  }
+  const int weights_per_word = 32 / uniform_bits;
+  const int packed_words_per_row = input_size / weights_per_word;
+  return packed_words_per_row <= max_steps * BlockSize;
+}
+
 template <int BlockSize>
 cudaError_t LaunchDynamicGroupChunk(const GroupLaunchArgs& args,
                                     int total_blocks, int rows, int opb,
                                     int act_kind, int uniform_bits,
                                     cudaStream_t stream) {
+  if (CanUseFlatDynamicGroup<BlockSize>(args.input_size, total_blocks, rows,
+                                        opb, act_kind, uniform_bits)) {
+    if (opb == 1) {
+      return LaunchDynamicGroupRow1FlatAct<BlockSize, 1>(
+          args, total_blocks, act_kind, uniform_bits, stream);
+    }
+    return LaunchDynamicGroupRow1FlatAct<BlockSize, 2>(
+        args, total_blocks, act_kind, uniform_bits, stream);
+  }
   if (rows == 1) {
     switch (opb) {
       case 1:
@@ -1756,6 +2245,10 @@ extern "C" void LiteRtNvidiaSetSubbyteGemvOutputsPerBlock(
     int32_t outputs_per_block) {
   subbyte_gemv_forced_outputs_per_block.store(outputs_per_block,
                                               std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaSetSubbyteGemvFlatForTest(int32_t enabled) {
+  subbyte_gemv_flat.store(enabled, std::memory_order_relaxed);
 }
 
 extern "C" cudaError_t LiteRtNvidiaLaunchBf16SubbyteGemvGroup(
