@@ -561,30 +561,23 @@ litert::Expected<void> LiteRtDispatchInvocationContextT::ImportLocked() {
       // Hand the deduplicated pool to NPUW. Two ways, preferred first:
       //
       //  1. Straight out of the model file: the bank gives NPUW a descriptor
-      //     seeked to the pool's offset, NPUW reads that position back and
-      //     maps [pool, EOF). Nothing is copied, nothing is written to disk,
-      //     and the pool is paged in by NPUW's own per-weight mappings.
+      //     (Windows: a HANDLE) seeked to the pool's offset, NPUW reads that
+      //     position back and maps [pool, EOF). Nothing is copied, nothing is
+      //     written to disk, and the pool is paged in by NPUW's own
+      //     per-weight mappings.
       //  2. Staged to a temp file via ov::weights_path, when (1) is not
-      //     possible -- a model loaded from memory, or Windows, where the
-      //     model fd belongs to another module's C runtime. The temp file is
-      //     a byte-for-byte copy of the pool starting at byte 0.
+      //     possible -- a model loaded from memory, or on Windows a runtime
+      //     older than Dispatch ABI 1.1, which passes no OS file handle. The
+      //     temp file is a byte-for-byte copy of the pool starting at byte 0,
+      //     written in chunks from the in-memory pool.
       //
       // Either way the mapping NPUW ends up with starts at the pool, so each
       // Constant's pool-relative bin_offset resolves as data() + bin_offset.
       // The bank is owned by this device context, i.e. by the CompiledModel,
       // and shared by all of its partitions: it resolves once per model.
-      litert::openvino::PoolSource pool_source;
-      pool_source.data = pool_ptr;
-      pool_source.size = pool_size;
-      if (exec_bytecode_buffer->fd >= 0) {
-        const auto* buf_base =
-            static_cast<const uint8_t*>(exec_bytecode_buffer->base_addr);
-        pool_source.fd = exec_bytecode_buffer->fd;
-        pool_source.file_offset =
-            static_cast<uint64_t>(
-                exec_bytecode_buffer->alloc_base_file_offset) +
-            static_cast<uint64_t>(pool_ptr - buf_base);
-      }
+      const litert::openvino::PoolSource pool_source =
+          litert::openvino::MakePoolSource(*exec_bytecode_buffer, pool_ptr,
+                                           pool_size);
       // NPU_USE_NPUW is required or the plain NPU plugin rejects the NPUW blob;
       // a weight source (handle provider or WEIGHTS_PATH) + ENABLE_WEIGHTLESS
       // are required or NPUW asserts "Blob is weightless but no WEIGHTS_PATH
