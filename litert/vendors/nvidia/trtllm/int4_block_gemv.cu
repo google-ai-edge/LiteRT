@@ -2213,15 +2213,14 @@ bool Int4Experts(const LiteRtNvidiaMoeArena& arena) {
 }
 
 // Whether a launch takes the arena's weight codes: INT4, or INT2 crumbs with
-// compact scales in device memory, for decode or verify rows, with neither a
-// fused norm (`normed`) nor a layer block (`block`).
-bool WeightCodesValid(const LiteRtNvidiaMoeShape& shape,
-                      const LiteRtNvidiaMoeArena& arena, bool normed,
+// compact scales in device memory, with neither a fused norm (`normed`) nor a
+// layer block (`block`).
+bool WeightCodesValid(const LiteRtNvidiaMoeArena& arena, bool normed,
                       bool block) {
   if (arena.weight_bits != 2) return Int4Experts(arena);
   return (arena.centered == 0 || arena.centered == 1) &&
          arena.compact_scales != 0 && arena.host_memory == 0 && !normed &&
-         !block && shape.rows <= kLiteRtNvidiaInt4BlockGemvMaxRows;
+         !block;
 }
 
 template <int Threads>
@@ -2507,7 +2506,9 @@ cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
       arena.expert_major != 0 ? shape.hidden_dim : 1;
   const uint64_t down_expert_rows =
       arena.expert_major != 0 ? shape.model_dim : 1;
-  const uint64_t model_row_bytes = static_cast<uint64_t>(shape.model_dim) / 2;
+  const uint64_t weight_bits = arena.weight_bits == 2 ? 2 : 4;
+  const uint64_t model_row_bytes =
+      static_cast<uint64_t>(shape.model_dim) * weight_bits / 8;
   const uint64_t model_scales = static_cast<uint64_t>(shape.model_dim) / kBlock;
   const LiteRtNvidiaGroupedGemmWeights gate_up = {
       arena.gate,
@@ -2528,7 +2529,9 @@ cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
       arena.host_memory,
       unique_rows ? 1 : 0,
       unique_rows ? row_self : nullptr,
-      tile_rows};
+      tile_rows,
+      arena.weight_bits,
+      arena.centered};
   const LiteRtNvidiaGemmShape gate_shape = {padded, shape.model_dim,
                                             shape.hidden_dim, shape.gate, 32};
   status = LiteRtNvidiaLaunchBf16Int4GroupedGemm(
@@ -2552,7 +2555,8 @@ cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
                              gemm_hidden, row_self, padded, shape.hidden_dim,
                              row_scale, scaled_hidden, stream);
   if (status != cudaSuccess) return status;
-  const uint64_t hidden_row_bytes = static_cast<uint64_t>(shape.hidden_dim) / 2;
+  const uint64_t hidden_row_bytes =
+      static_cast<uint64_t>(shape.hidden_dim) * weight_bits / 8;
   const uint64_t hidden_scales =
       static_cast<uint64_t>(shape.hidden_dim) / kBlock;
   const LiteRtNvidiaGroupedGemmWeights down_weights = {
@@ -2574,7 +2578,9 @@ cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
       arena.host_memory,
       unique_rows ? 1 : 0,
       unique_rows ? row_self : nullptr,
-      tile_rows};
+      tile_rows,
+      arena.weight_bits,
+      arena.centered};
   const LiteRtNvidiaGemmShape down_shape = {
       padded, shape.hidden_dim, shape.model_dim, kLiteRtNvidiaGemmGateNone, 32};
   status = LiteRtNvidiaLaunchBf16Int4GroupedGemm(
@@ -2751,8 +2757,7 @@ cudaError_t LaunchMoeChecked(
       (arena->hidden_rot_q2 != nullptr &&
        !LiteRtNvidiaMoeHiddenRotationSupports(shape->hidden_dim,
                                               arena->hidden_rot_d)) ||
-      !WeightCodesValid(*shape, *arena, norm_scale != nullptr,
-                        block != nullptr)) {
+      !WeightCodesValid(*arena, norm_scale != nullptr, block != nullptr)) {
     return cudaErrorInvalidValue;
   }
   const auto* typed_activation = static_cast<const __nv_bfloat16*>(activation);
@@ -2813,7 +2818,7 @@ extern "C" cudaError_t LiteRtNvidiaLaunchMoeInt4BlockLogits(
       output == nullptr || logits_offset < 0 ||
       logits_stride < shape->experts ||
       logits_offset > logits_stride - shape->experts ||
-      !WeightCodesValid(*shape, *arena, /*normed=*/false, /*block=*/false)) {
+      !WeightCodesValid(*arena, /*normed=*/false, /*block=*/false)) {
     return cudaErrorInvalidValue;
   }
   const MoeWorkspace w = LayoutWorkspace(*shape);

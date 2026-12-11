@@ -33,6 +33,7 @@
 #include "cuda_runtime_api.h"
 #include "litert/vendors/nvidia/trtllm/int4_block_gemv.h"
 #include "litert/vendors/nvidia/trtllm/moe_ext_reference.h"
+#include "litert/vendors/nvidia/trtllm/subbyte_gemm.h"
 
 extern "C" void LiteRtNvidiaSetMoeDecodeOptOverrideForTest(int32_t mode);
 
@@ -137,6 +138,7 @@ struct MoeInt2Case {
   int32_t rot_d;         // hidden rotation block size, 0 without a rotation
   int32_t rot_stages;    // 1: q2; 2: q2 and q1
   int32_t routing;       // 0: given; 1: from logits; 2: and BF16 probabilities
+  int32_t unique_rows = 0;  // prefill: 0 gathered ahead, 1 gathered on the fly
 };
 
 std::string Describe(const MoeInt2Case& c) {
@@ -144,9 +146,10 @@ std::string Describe(const MoeInt2Case& c) {
   std::snprintf(text, sizeof(text),
                 "rows=%d top_k=%d experts=%d model_dim=%d hidden_dim=%d "
                 "gate=%d centered=%d expert_major=%d rot_d=%d rot_stages=%d "
-                "routing=%d",
+                "routing=%d unique_rows=%d",
                 c.rows, c.top_k, c.experts, c.model_dim, c.hidden_dim, c.gate,
-                c.centered, c.expert_major, c.rot_d, c.rot_stages, c.routing);
+                c.centered, c.expert_major, c.rot_d, c.rot_stages, c.routing,
+                c.unique_rows);
   return text;
 }
 
@@ -181,8 +184,8 @@ struct MoeData {
 
   explicit MoeData(const MoeInt2Case& c)
       : c(c),
-        shape{c.rows,       c.top_k, c.experts,        c.model_dim,
-              c.hidden_dim, c.gate,  /*unique_rows=*/0},
+        shape{c.rows,       c.top_k, c.experts,    c.model_dim,
+              c.hidden_dim, c.gate,  c.unique_rows},
         gate(c.hidden_dim * c.experts, c.model_dim, c.centered != 0, 11),
         up(c.hidden_dim * c.experts, c.model_dim, c.centered != 0, 12),
         down(c.model_dim * c.experts, c.hidden_dim, c.centered != 0, 13) {
@@ -648,14 +651,346 @@ TEST(MoeInt2Test, RefusesWhatHasNoInt2Kernel) {
     arena.weight_bits = 3;
     EXPECT_EQ(routed_data.Launch(arena, &output), cudaErrorInvalidValue);
   }
-  // More rows than a verify step (prefill): no INT2 kernel yet.
+  // Prefill with INT2 weights in host memory is refused; INT4 host memory runs.
   {
     MoeInt2Case prefill = base;
     prefill.rows = 128;
     const MoeData prefill_data(prefill);
-    EXPECT_EQ(prefill_data.Launch(prefill_data.Arena(2), &output),
-              cudaErrorInvalidValue);
-    EXPECT_EQ(prefill_data.Launch(prefill_data.Arena(4), &output), cudaSuccess);
+    LiteRtNvidiaMoeArena arena = prefill_data.Arena(2);
+    arena.host_memory = 1;
+    EXPECT_EQ(prefill_data.Launch(arena, &output), cudaErrorInvalidValue);
+    arena = prefill_data.Arena(4);
+    arena.host_memory = 1;
+    EXPECT_EQ(prefill_data.Launch(arena, &output), cudaSuccess);
+  }
+}
+
+// Direct grouped prefill GEMM (LiteRtNvidiaLaunchBf16Int4GroupedGemm): INT2
+// crumbs match widened INT4 bit for bit over gather on/off, row_target on/off,
+// tile rows 64 and 128, row gating on/off (including 1..4 active 16-row groups,
+// skipped blocks, and unused tiles), gate modes 0 and 3, compact and FP16
+// blockwise scales, both mappings, and input sizes 64, 128, 704, 1088.
+TEST(MoeInt2Test, GroupedGemmInt2MatchesWidenedInt4) {
+  constexpr int32_t kExperts = 4;
+  constexpr int32_t kSourceRows = 192;
+  constexpr int32_t kPaddedRows = 512;  // 8 blocks of 64 / 4 tiles of 128
+
+  std::vector<int32_t> sources(kPaddedRows, -1);
+  // Blocks 0..3 exercise 1, 2, 3, and 4 active 16-row groups.
+  for (int r = 0; r < 10; ++r) sources[0 * 64 + r] = r % kSourceRows;
+  for (int r = 0; r < 26; ++r) sources[1 * 64 + r] = (20 + r) % kSourceRows;
+  for (int r = 0; r < 42; ++r) sources[2 * 64 + r] = (50 + r) % kSourceRows;
+  for (int r = 0; r < 64; ++r) sources[3 * 64 + r] = (100 + r) % kSourceRows;
+  // Block 4 has no active rows (first index < 0): skipped, leaving sentinels.
+  for (int r = 0; r < 64; ++r) sources[4 * 64 + r] = -2;
+  // Block 5 has 18 active rows plus a zero row at offset 50 with a target.
+  for (int r = 0; r < 18; ++r) sources[5 * 64 + r] = (160 + r) % kSourceRows;
+  // Block 6 has 34 active rows; block 7 sits in an unused tile (-1 expert).
+  for (int r = 0; r < 34; ++r) sources[6 * 64 + r] = (10 + r) % kSourceRows;
+  for (int r = 0; r < 16; ++r) sources[7 * 64 + r] = (30 + r) % kSourceRows;
+
+  std::vector<int32_t> targets(kPaddedRows, -1);
+  int32_t stored_rows = 0;
+  for (int m = 0; m < kPaddedRows; ++m) {
+    if (sources[m] >= 0 || m == 5 * 64 + 50) {
+      targets[m] = stored_rows++;
+    } else if (sources[m] == -2) {
+      targets[m] = -2;
+    }
+  }
+  const std::vector<int32_t> tile_experts_64 = {0, 1, 2, 3, 1, 2, 0, -1};
+  const std::vector<int32_t> tile_experts_128 = {0, 1, 2, -1};
+  const CudaPtr d_sources = UploadCuda(sources);
+  const CudaPtr d_targets = UploadCuda(targets);
+  const CudaPtr d_tile_64 = UploadCuda(tile_experts_64);
+  const CudaPtr d_tile_128 = UploadCuda(tile_experts_128);
+
+  struct GemmCase {
+    int32_t input_size;
+    int32_t output_size;
+    int32_t gate;
+    int32_t centered;
+    int32_t compact;
+  };
+  const std::vector<GemmCase> cases = {
+      {64, 128, kLiteRtNvidiaGemmGateNone, 1, 1},
+      {128, 192, kLiteRtNvidiaGemmGateSilu, 0, 1},
+      {704, 128, kLiteRtNvidiaGemmGateSilu, 1, 0},
+      {1088, 130, kLiteRtNvidiaGemmGateNone, 0, 0},
+  };
+  const auto make_fp16_scales = [](const Projection& p) {
+    const int blocks = p.cols / 32;
+    std::vector<uint16_t> out(p.fractions.size());
+    for (int r = 0; r < p.rows; ++r) {
+      const float row_max = ref::HalfBitsToFloat(p.maxima[r]) * (1.0f / 255.0f);
+      for (int b = 0; b < blocks; ++b) {
+        const size_t idx = static_cast<size_t>(r) * blocks + b;
+        out[idx] = ref::FloatToHalfBits(row_max *
+                                        static_cast<float>(p.fractions[idx]));
+      }
+    }
+    return UploadCuda(out);
+  };
+
+  for (const GemmCase& gc : cases) {
+    const LiteRtNvidiaGemmShape shape = {kPaddedRows, gc.input_size,
+                                         gc.output_size, gc.gate, 32};
+    ASSERT_TRUE(LiteRtNvidiaSubbyteGemmSupports(&shape));
+    const Projection gate(kExperts * gc.output_size, gc.input_size,
+                          gc.centered != 0, 41 + gc.input_size);
+    const Projection up(kExperts * gc.output_size, gc.input_size,
+                        gc.centered != 0, 42 + gc.input_size);
+    const CudaPtr d_gate_fp16 =
+        gc.compact == 0 ? make_fp16_scales(gate) : CudaPtr{};
+    const CudaPtr d_up_fp16 =
+        gc.compact == 0 ? make_fp16_scales(up) : CudaPtr{};
+
+    std::mt19937 rng(700 + gc.input_size);
+    std::uniform_real_distribution<float> value(-1.0f, 1.0f);
+    std::vector<uint16_t> activation(static_cast<size_t>(kPaddedRows) *
+                                     gc.input_size);
+    for (uint16_t& a : activation) a = ref::FloatToBf16Bits(value(rng));
+    const CudaPtr d_activation = UploadCuda(activation);
+
+    const size_t source_tiles_rows =
+        ((static_cast<size_t>(kSourceRows) + 127) / 128) * 128;
+    const CudaPtr d_source_scale =
+        AllocateCuda(static_cast<size_t>(kSourceRows) * sizeof(float));
+    const CudaPtr d_source_scaled =
+        AllocateCuda(source_tiles_rows * gc.input_size * sizeof(uint16_t));
+    ASSERT_EQ(LiteRtNvidiaLaunchGemmScaleSourceRowsNormed(
+                  d_activation.get(), kSourceRows, gc.input_size, nullptr, 0.0f,
+                  1.0f, static_cast<float*>(d_source_scale.get()),
+                  d_source_scaled.get(), nullptr),
+              cudaSuccess);
+
+    const CudaPtr d_ahead_scale =
+        AllocateCuda(static_cast<size_t>(kPaddedRows) * sizeof(float));
+    const CudaPtr d_ahead_scaled = AllocateCuda(
+        static_cast<size_t>(kPaddedRows) * gc.input_size * sizeof(uint16_t));
+    ASSERT_EQ(LiteRtNvidiaLaunchGemmScaleRows(
+                  d_activation.get(),
+                  static_cast<const int32_t*>(d_sources.get()), kPaddedRows,
+                  gc.input_size, static_cast<float*>(d_ahead_scale.get()),
+                  d_ahead_scaled.get(), nullptr),
+              cudaSuccess);
+
+    const CudaPtr d_plain_scale =
+        AllocateCuda(static_cast<size_t>(kPaddedRows) * sizeof(float));
+    const CudaPtr d_plain_scaled = AllocateCuda(
+        static_cast<size_t>(kPaddedRows) * gc.input_size * sizeof(uint16_t));
+    ASSERT_EQ(LiteRtNvidiaLaunchGemmScaleRows(
+                  d_activation.get(), nullptr, kPaddedRows, gc.input_size,
+                  static_cast<float*>(d_plain_scale.get()),
+                  d_plain_scaled.get(), nullptr),
+              cudaSuccess);
+
+    const auto make_weights = [&](int32_t bits, int32_t tile_rows,
+                                  int32_t gather, bool with_source,
+                                  bool with_target) {
+      const bool native = bits == 2;
+      const uint64_t row_bytes =
+          static_cast<uint64_t>(gc.input_size) * bits / 8;
+      const uint64_t row_scales = static_cast<uint64_t>(gc.input_size) / 32;
+      const bool has_gate = gc.gate != kLiteRtNvidiaGemmGateNone;
+      LiteRtNvidiaGroupedGemmWeights w = {};
+      w.gate = static_cast<const uint8_t*>(
+          (native ? gate.d_int2 : gate.d_int4).get());
+      w.up = has_gate ? static_cast<const uint8_t*>(
+                            (native ? up.d_int2 : up.d_int4).get())
+                      : nullptr;
+      w.gate_scales =
+          gc.compact != 0 ? gate.d_fractions.get() : d_gate_fp16.get();
+      w.up_scales =
+          has_gate ? (gc.compact != 0 ? up.d_fractions.get() : d_up_fp16.get())
+                   : nullptr;
+      w.channel_stride = row_bytes;
+      w.scale_channel_stride = row_scales;
+      w.expert_stride = row_bytes * gc.output_size;
+      w.expert_scale_stride = row_scales * gc.output_size;
+      w.tile_experts = static_cast<const int32_t*>(
+          tile_rows == kLiteRtNvidiaGroupedGemmBlockRows ? d_tile_64.get()
+                                                         : d_tile_128.get());
+      w.gate_scale_max = gc.compact != 0 ? gate.d_maxima.get() : nullptr;
+      w.up_scale_max =
+          (has_gate && gc.compact != 0) ? up.d_maxima.get() : nullptr;
+      w.max_channel_stride = gc.compact != 0 ? 1 : 0;
+      w.max_expert_stride = gc.compact != 0 ? gc.output_size : 0;
+      w.compact_scales = gc.compact;
+      w.row_source =
+          with_source ? static_cast<const int32_t*>(d_sources.get()) : nullptr;
+      w.host_memory = 0;
+      w.gather_rows = gather;
+      w.row_target =
+          with_target ? static_cast<const int32_t*>(d_targets.get()) : nullptr;
+      w.grouped_tile_rows = tile_rows;
+      w.weight_bits = bits;
+      w.centered = native ? gc.centered : 0;
+      return w;
+    };
+
+    struct Mode {
+      int32_t tile_rows;
+      int32_t gather;
+      bool with_source;
+      bool with_target;
+    };
+    const std::vector<Mode> modes = {
+        {64, 0, false, false},  // row gating off
+        {64, 0, true, false},   // row gating on, 64-row tiles
+        {128, 0, true, false},  // row gating on, 128-row tiles
+        {64, 1, true, false},   // gather on, no row_target
+        {64, 1, true, true},    // gather on, with row_target, 64-row tiles
+        {128, 1, true, true},   // gather on, with row_target, 128-row tiles
+    };
+    for (const Mode& mode : modes) {
+      SCOPED_TRACE("input=" + std::to_string(gc.input_size) +
+                   " output=" + std::to_string(gc.output_size) +
+                   " gate=" + std::to_string(gc.gate) +
+                   " centered=" + std::to_string(gc.centered) +
+                   " compact=" + std::to_string(gc.compact) +
+                   " tile_rows=" + std::to_string(mode.tile_rows) +
+                   " gather=" + std::to_string(mode.gather) +
+                   " with_source=" + std::to_string(mode.with_source) +
+                   " with_target=" + std::to_string(mode.with_target));
+      const size_t out_rows = mode.with_target
+                                  ? static_cast<size_t>(stored_rows + 1)
+                                  : static_cast<size_t>(kPaddedRows);
+      const size_t out_values = out_rows * gc.output_size;
+      const size_t out_bytes = out_values * sizeof(uint16_t);
+      const void* scaled = mode.gather != 0
+                               ? d_source_scaled.get()
+                               : (mode.with_source ? d_ahead_scaled.get()
+                                                   : d_plain_scaled.get());
+      const float* rscale = static_cast<const float*>(
+          mode.gather != 0
+              ? d_source_scale.get()
+              : (mode.with_source ? d_ahead_scale.get() : d_plain_scale.get()));
+      const auto run_gemm = [&](const LiteRtNvidiaGroupedGemmWeights& w) {
+        CudaPtr d_out = AllocateCuda(out_bytes);
+        EXPECT_EQ(cudaMemset(d_out.get(), 0xff, out_bytes), cudaSuccess);
+        EXPECT_EQ(LiteRtNvidiaLaunchBf16Int4GroupedGemm(
+                      &shape, &w, scaled, rscale, d_out.get(), nullptr),
+                  cudaSuccess);
+        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        std::vector<uint16_t> host(out_values);
+        EXPECT_EQ(cudaMemcpy(host.data(), d_out.get(), out_bytes,
+                             cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        return host;
+      };
+      const LiteRtNvidiaGroupedGemmWeights w4 = make_weights(
+          4, mode.tile_rows, mode.gather, mode.with_source, mode.with_target);
+      const LiteRtNvidiaGroupedGemmWeights w2 = make_weights(
+          2, mode.tile_rows, mode.gather, mode.with_source, mode.with_target);
+      const std::vector<uint16_t> out_w = run_gemm(w4);
+      const std::vector<uint16_t> out_n = run_gemm(w2);
+      // Row 0 is active in every mode and must be finite (not 0xffff sentinel).
+      ASSERT_TRUE(std::isfinite(ref::Bf16BitsToFloat(out_n[0])));
+      ExpectSameBits(out_n, out_w);
+      if (mode.with_target) {
+        // Trailing sentinel row past stored_rows must stay untouched.
+        for (int n = 0; n < gc.output_size; ++n) {
+          ASSERT_EQ(
+              out_n[static_cast<size_t>(stored_rows) * gc.output_size + n],
+              0xffffu);
+        }
+      } else if (mode.with_source) {
+        // Skipped block 4 must stay untouched at 0xffff.
+        ASSERT_EQ(out_n[static_cast<size_t>(4 * 64) * gc.output_size], 0xffffu);
+      }
+      // Control: flipping centered changes the output.
+      LiteRtNvidiaGroupedGemmWeights w2_other = w2;
+      w2_other.centered ^= 1;
+      EXPECT_NE(run_gemm(w2_other), out_n);
+    }
+
+    // Rejections on LiteRtNvidiaLaunchBf16Int4GroupedGemm for INT2.
+    if (gc.input_size == 64) {
+      const size_t out_bytes =
+          static_cast<size_t>(kPaddedRows) * gc.output_size * sizeof(uint16_t);
+      CudaPtr d_out = AllocateCuda(out_bytes);
+      // host_memory != 0 refused for INT2, accepted for INT4 (128-row tiles).
+      LiteRtNvidiaGroupedGemmWeights w = make_weights(2, 128, 0, true, false);
+      w.host_memory = 1;
+      EXPECT_EQ(LiteRtNvidiaLaunchBf16Int4GroupedGemm(
+                    &shape, &w, d_ahead_scaled.get(),
+                    static_cast<const float*>(d_ahead_scale.get()), d_out.get(),
+                    nullptr),
+                cudaErrorInvalidValue);
+      LiteRtNvidiaGroupedGemmWeights w4_host =
+          make_weights(4, 128, 0, true, false);
+      w4_host.host_memory = 1;
+      EXPECT_EQ(LiteRtNvidiaLaunchBf16Int4GroupedGemm(
+                    &shape, &w4_host, d_ahead_scaled.get(),
+                    static_cast<const float*>(d_ahead_scale.get()), d_out.get(),
+                    nullptr),
+                cudaSuccess);
+      EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      // Non-blockwise scales (scale_block == 0) refused for INT2.
+      LiteRtNvidiaGemmShape non_block = shape;
+      non_block.scale_block = 0;
+      w = make_weights(2, 64, 0, true, false);
+      EXPECT_EQ(LiteRtNvidiaLaunchBf16Int4GroupedGemm(
+                    &non_block, &w, d_ahead_scaled.get(),
+                    static_cast<const float*>(d_ahead_scale.get()), d_out.get(),
+                    nullptr),
+                cudaErrorInvalidValue);
+      // Invalid weight_bits and centered values refused.
+      w.weight_bits = 3;
+      EXPECT_EQ(LiteRtNvidiaLaunchBf16Int4GroupedGemm(
+                    &shape, &w, d_ahead_scaled.get(),
+                    static_cast<const float*>(d_ahead_scale.get()), d_out.get(),
+                    nullptr),
+                cudaErrorInvalidValue);
+      w.weight_bits = 2;
+      w.centered = 2;
+      EXPECT_EQ(LiteRtNvidiaLaunchBf16Int4GroupedGemm(
+                    &shape, &w, d_ahead_scaled.get(),
+                    static_cast<const float*>(d_ahead_scale.get()), d_out.get(),
+                    nullptr),
+                cudaErrorInvalidValue);
+      w = make_weights(4, 64, 0, true, false);
+      w.centered = 1;
+      EXPECT_EQ(LiteRtNvidiaLaunchBf16Int4GroupedGemm(
+                    &shape, &w, d_ahead_scaled.get(),
+                    static_cast<const float*>(d_ahead_scale.get()), d_out.get(),
+                    nullptr),
+                cudaErrorInvalidValue);
+      static_cast<void>(cudaGetLastError());
+    }
+  }
+}
+
+// Prefill rows (40, 128, 130, 1024) through the full MoE launch: INT2 gives
+// the bits of widened INT4 over unique_rows 0/1, both row orders, both
+// mappings, with and without BF16 hidden rotation, and plain/logits routing.
+TEST(MoeInt2Test, PrefillArenaMatchesWidenedInt4BitForBit) {
+  const std::vector<MoeInt2Case> cases = {
+      // rows=40: unique_rows 0 and 1, model-order and expert-major, no rot.
+      {40, 2, 16, 128, 128, 1, 1, 1, 0, 0, 0, 0},
+      {40, 4, 16, 128, 128, 3, 0, 0, 0, 0, 1, 1},
+      // rows=128: 2-stage BF16 hidden rotation, logits routing, unique_rows 0/1
+      {128, 4, 32, 256, 128, 2, 1, 1, 16, 2, 1, 1},
+      {128, 2, 16, 256, 128, 1, 0, 0, 16, 1, 2, 0},
+      // rows=130 (non-multiple of 128): wider dims, 2-stage hidden rotation.
+      {130, 4, 32, 512, 256, 3, 1, 1, 32, 2, 1, 1},
+      {130, 2, 16, 256, 128, 1, 0, 1, 0, 0, 0, 0},
+      // rows=1024: full prefill chunk, unique_rows 1 and 0, with rotation.
+      {1024, 4, 32, 256, 128, 1, 1, 1, 16, 2, 1, 1},
+      {1024, 2, 16, 128, 128, 3, 0, 0, 0, 0, 0, 0},
+  };
+  for (const MoeInt2Case& c : cases) {
+    SCOPED_TRACE(Describe(c));
+    const MoeData data(c);
+    const std::vector<uint16_t> out_w = data.Run(data.Arena(4));
+    const std::vector<uint16_t> out_n = data.Run(data.Arena(2));
+    ExpectWritten(out_w);
+    ExpectWritten(out_n);
+    ExpectSameBits(out_n, out_w);
+    LiteRtNvidiaMoeArena other = data.Arena(2);
+    other.centered ^= 1;
+    EXPECT_NE(data.Run(other), out_n);
   }
 }
 
@@ -711,10 +1046,15 @@ TEST(MoeInt2Test, TimesDecodeLaunches) {
   int hidden_dim = 256;
   int rot_d = 32;
   if (const char* text = std::getenv("MOE_INT2_BENCH_SHAPE")) {
-    ASSERT_EQ(std::sscanf(text, "%d,%d,%d,%d,%d", &experts, &top_k, &model_dim,
-                          &hidden_dim, &rot_d),
-              5)
-        << "MOE_INT2_BENCH_SHAPE=experts,top_k,model_dim,hidden_dim,rot_d";
+    int rot_m = 0;
+    const int parsed = std::sscanf(text, "%d,%d,%d,%d,%d,%d", &experts, &top_k,
+                                   &model_dim, &hidden_dim, &rot_d, &rot_m);
+    ASSERT_TRUE(parsed == 5 || parsed == 6)
+        << "MOE_INT2_BENCH_SHAPE=experts,top_k,model_dim,hidden_dim,rot_d[,rot_"
+           "m]";
+    if (parsed == 6 && rot_d > 0) {
+      ASSERT_EQ(rot_d * rot_m, hidden_dim);
+    }
   }
   constexpr int kLaunches = 200;
   constexpr int kRoutings = 16;
@@ -766,6 +1106,81 @@ TEST(MoeInt2Test, TimesDecodeLaunches) {
     cudaEventDestroy(start);
     cudaEventDestroy(stop);
   }
+}
+
+// Milliseconds per 2048-row prefill launch (the two grouped GEMMs, routing,
+// scaling, and hidden rotation) over the widened INT4 and native INT2 arenas.
+TEST(MoeInt2Test, TimesPrefillGemm) {
+  if (std::getenv("MOE_INT2_TIMING") == nullptr) {
+    GTEST_SKIP() << "Set MOE_INT2_TIMING=1.";
+  }
+  int experts = 64;
+  int top_k = 8;
+  int model_dim = 512;
+  int hidden_dim = 256;
+  int rot_d = 32;
+  if (const char* text = std::getenv("MOE_INT2_BENCH_SHAPE")) {
+    int rot_m = 0;
+    const int parsed = std::sscanf(text, "%d,%d,%d,%d,%d,%d", &experts, &top_k,
+                                   &model_dim, &hidden_dim, &rot_d, &rot_m);
+    ASSERT_TRUE(parsed == 5 || parsed == 6)
+        << "MOE_INT2_BENCH_SHAPE=experts,top_k,model_dim,hidden_dim,rot_d[,rot_"
+           "m]";
+    if (parsed == 6 && rot_d > 0) {
+      ASSERT_EQ(rot_d * rot_m, hidden_dim);
+    }
+  }
+  constexpr int32_t kRows = 2048;
+  constexpr int kLaunches = 20;
+  const MoeInt2Case c = {
+      kRows, top_k, experts, model_dim,         hidden_dim, 1,
+      1,     1,     rot_d,   rot_d > 0 ? 2 : 0, 1,          /*unique_rows=*/1};
+  const LiteRtNvidiaMoeShape shape = {
+      kRows, top_k, experts, model_dim, hidden_dim, 1, /*unique_rows=*/1};
+  ASSERT_TRUE(LiteRtNvidiaMoeSupports(&shape)) << Describe(c);
+  const MoeData data(c);
+  cudaEvent_t start;
+  cudaEvent_t stop;
+  ASSERT_EQ(cudaEventCreate(&start), cudaSuccess);
+  ASSERT_EQ(cudaEventCreate(&stop), cudaSuccess);
+  for (int bits : {4, 2}) {
+    const LiteRtNvidiaMoeArena arena = data.Arena(bits);
+    // Warm up once before timing.
+    ASSERT_EQ(
+        LiteRtNvidiaLaunchMoeInt4BlockLogits(
+            &data.shape, &arena, data.d_activation.get(), data.d_logits.get(),
+            MoeData::kLogitsOffset, data.LogitsStride(), /*renormalize=*/1,
+            /*select_bf16_prob=*/0,
+            static_cast<const float*>(data.d_expert_scale.get()),
+            data.d_workspace.get(), data.d_output.get(),
+            /*stream=*/nullptr),
+        cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    float best_ms = 0.0f;
+    for (int pass = 0; pass < 3; ++pass) {
+      ASSERT_EQ(cudaEventRecord(start), cudaSuccess);
+      for (int i = 0; i < kLaunches; ++i) {
+        ASSERT_EQ(LiteRtNvidiaLaunchMoeInt4BlockLogits(
+                      &data.shape, &arena, data.d_activation.get(),
+                      data.d_logits.get(), MoeData::kLogitsOffset,
+                      data.LogitsStride(), /*renormalize=*/1,
+                      /*select_bf16_prob=*/0,
+                      static_cast<const float*>(data.d_expert_scale.get()),
+                      data.d_workspace.get(), data.d_output.get(),
+                      /*stream=*/nullptr),
+                  cudaSuccess);
+      }
+      ASSERT_EQ(cudaEventRecord(stop), cudaSuccess);
+      ASSERT_EQ(cudaEventSynchronize(stop), cudaSuccess);
+      float ms = 0.0f;
+      ASSERT_EQ(cudaEventElapsedTime(&ms, start, stop), cudaSuccess);
+      if (pass == 0 || ms < best_ms) best_ms = ms;
+    }
+    std::printf("moe_int2 prefill rows=%d weight_bits=%d: %.3f ms per launch\n",
+                kRows, bits, best_ms / kLaunches);
+  }
+  cudaEventDestroy(start);
+  cudaEventDestroy(stop);
 }
 
 }  // namespace
