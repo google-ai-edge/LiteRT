@@ -35,6 +35,16 @@ LiteRtStatus LiteRtRegisterTensorBufferHandlers(
     ImportCustomTensorBuffer import_func, LiteRtEnvOptionTag device_tag,
     LiteRtEnvOptionTag queue_tag);
 
+// Registers custom tensor buffer handlers including an optional
+// device-to-device `copy_func` for the given buffer type.
+LiteRtStatus LiteRtRegisterTensorBufferHandlersWithCopy(
+    LiteRtEnvironment env, LiteRtTensorBufferType buffer_type,
+    CreateCustomTensorBuffer create_func,
+    DestroyCustomTensorBuffer destroy_func, LockCustomTensorBuffer lock_func,
+    UnlockCustomTensorBuffer unlock_func, ClearCustomTensorBuffer clear_func,
+    ImportCustomTensorBuffer import_func, CopyCustomTensorBuffer copy_func,
+    LiteRtEnvOptionTag device_tag, LiteRtEnvOptionTag queue_tag);
+
 // Retrieves a singleton instance of the tensor buffer registry.
 LiteRtStatus LiteRtGetTensorBufferRegistry(LiteRtEnvironment env,
                                            void** registry);
