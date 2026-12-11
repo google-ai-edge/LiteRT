@@ -1799,6 +1799,16 @@ class ScopedPrefillCodes {
   ScopedPrefillCodes& operator=(const ScopedPrefillCodes&) = delete;
 };
 
+class ScopedSplitK {
+ public:
+  explicit ScopedSplitK(int32_t mode) {
+    LiteRtNvidiaSetRotatedLinearGemmSplitKForTest(mode);
+  }
+  ~ScopedSplitK() { LiteRtNvidiaSetRotatedLinearGemmSplitKForTest(-1); }
+  ScopedSplitK(const ScopedSplitK&) = delete;
+  ScopedSplitK& operator=(const ScopedSplitK&) = delete;
+};
+
 // A pipeline case whose keys are not computed on the host, for comparing
 // launches with each other: keys two-stage, unrotated, one-stage and so on
 // (`d` the rotated keys' factor), members of mixed widths side by side in a
@@ -1852,10 +1862,12 @@ void RunPipeline(const PipelineCase& pc, const DevicePipeline& device,
 }
 
 // The graph nodes (kernel launches) of the pipeline, the codes path on or
-// off.
+// off (with split-K disabled so prologue/prep node counts do not depend on SM
+// count).
 void CountPipelineNodes(const PipelineCase& pc, const DevicePipeline& device,
                         const void* x, int32_t codes, size_t* num_nodes) {
   const ScopedPrefillCodes scoped(codes);
+  const ScopedSplitK split_off(kLiteRtNvidiaRotatedLinearGemmSplitKOff);
   cudaStream_t stream = nullptr;
   ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
   cudaGraph_t graph = nullptr;

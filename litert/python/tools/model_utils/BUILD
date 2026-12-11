@@ -34,6 +34,7 @@ py_library(
         ],
     ),
     # copybara:uncomment strict_deps = False,
+    # copybara:uncomment type_checking = False,
     deps = [
         # Dependency placeholder: gfile,
         "//litert/python/mlir/_mlir_libs:converter_api_ext",
