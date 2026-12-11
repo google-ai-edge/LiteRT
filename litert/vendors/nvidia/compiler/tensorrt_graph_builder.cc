@@ -312,6 +312,28 @@ bool DecodeAttentionPluginEnabled() {
                     /*default_value=*/true);
 }
 
+// Fused decode attention for blocks with relative-position score bias and/or
+// a softmax sink logit (q @ K^T [+ rel_bias] -> select(mask, fill)
+// -> [concat(sink)] -> softmax -> [slice] -> probs @ V over FP16 in-place
+// KV caches), optionally skipping keys outside a dynamic sliding window.
+// Set LITERT_NVIDIA_TENSORRT_FUSE_SINK_REL_POS_DECODE_ATTENTION=0 to keep
+// the unfused TensorRT lowering.
+bool FuseSinkRelPosDecodeAttentionEnabled() {
+  return EnvEnabled("LITERT_NVIDIA_TENSORRT_FUSE_SINK_REL_POS_DECODE_ATTENTION",
+                    /*default_value=*/true);
+}
+
+// Fused tiled prefill attention (D=128) for blocks with relative-position
+// score bias and/or a softmax sink logit over FP16 in-place KV caches,
+// eliminating intermediate [1, Hq, T, S] score/bias/prob tensors.
+// Set LITERT_NVIDIA_TENSORRT_FUSE_SINK_REL_POS_PREFILL_ATTENTION=0 to keep
+// the unfused TensorRT lowering.
+bool FuseSinkRelPosPrefillAttentionEnabled() {
+  return EnvEnabled(
+      "LITERT_NVIDIA_TENSORRT_FUSE_SINK_REL_POS_PREFILL_ATTENTION",
+      /*default_value=*/true);
+}
+
 // Decode attention over INT8 per-tensor KV caches (Gemma 4 E4B) runs on the
 // same CUDA plugin, which dequantizes the caches as it reads them. On by
 // default: Myelin fuses the dequantize, both products (M = the query heads
@@ -350,6 +372,15 @@ bool Int8CacheWriteEnabled() {
 // single-consumer local sliding-window decode/verify steps.
 bool LocalKvFastWriteEnabled() {
   return EnvEnabled("LITERT_NVIDIA_TENSORRT_LOCAL_KV_FAST_WRITE",
+                    /*default_value=*/true);
+}
+// Rewrites large (>= 32 MiB) low-rank fan-out BATCH_MATMULs ([..., N, K] @
+// [..., K, D] with small K <= 4) whose sole consumers are static single-slice
+// SLICE ops along N into lazy K-term weighted sums emitted at each consumer,
+// avoiding holding the materialized fan-out tensor live across downstream
+// layers.
+bool LazySliceFanoutBmmEnabled() {
+  return EnvEnabled("LITERT_NVIDIA_TENSORRT_LAZY_SLICE_FANOUT_BMM",
                     /*default_value=*/true);
 }
 
@@ -5345,6 +5376,8 @@ class TensorRtGraphBuilder {
     LITERT_RETURN_IF_ERROR(FindInPlaceCacheUpdates(subgraph));
     LITERT_RETURN_IF_ERROR(FindTransposedInt8ValueCaches(subgraph));
     LITERT_RETURN_IF_ERROR(FindDecodeAttentionBlocks(subgraph));
+    LITERT_RETURN_IF_ERROR(FindSinkRelPosDecodeAttentionBlocks(subgraph));
+    LITERT_RETURN_IF_ERROR(FindSinkRelPosPrefillAttentionBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindWindowedCacheReads(subgraph));
     LITERT_RETURN_IF_ERROR(FindInt8CacheAttentionBlocks(subgraph));
     FindPackedInt4Caches(subgraph);
@@ -5366,6 +5399,7 @@ class TensorRtGraphBuilder {
     LITERT_RETURN_IF_ERROR(FindQuantRegions(subgraph));
     LITERT_RETURN_IF_ERROR(FindMoeInputRotations(subgraph));
     LITERT_RETURN_IF_ERROR(FindHcInjectNormBlocks(subgraph));
+    LITERT_RETURN_IF_ERROR(FindLazySliceFanoutBmmBlocks(subgraph));
     CountSharedFcWeights(subgraph);
     FindFp32LogitsHead(subgraph, trtllm_head);
     FindFp32RouterLogits(subgraph);
@@ -8701,6 +8735,10 @@ class TensorRtGraphBuilder {
       tensor_map_[tensor.Get()] = view;
       return view;
     }
+    if (auto lazy = lazy_fanout_slices_.find(tensor.Get());
+        lazy != lazy_fanout_slices_.end()) {
+      return MaterializeLazyFanoutSlice(tensor, lazy->second);
+    }
     if (!tensor.HasWeights()) {
       return Error(kLiteRtStatusErrorCompilation,
                    "TensorRT tensor is not available");
@@ -10190,6 +10228,16 @@ class TensorRtGraphBuilder {
     // Set when the block is a sliding-window read (windowed_reads_): the
     // plugin takes the window's slices of the caches and the mask.
     std::optional<size_t> window;
+    // Optional relative-position bias table ([1, H, rows, rel_len] or
+    // [1, 1, H * rows, rel_len] for decode; [1, tokens, H * group, rel_len]
+    // for prefill), softmax sink logit ([1, H, rows, 1] or [1, H * group,
+    // tokens, 1]), position ([1] for decode; [tokens] for prefill), and
+    // dynamic sliding window width (0 for global / mask-only).
+    std::optional<Tensor> rel_bias;
+    std::optional<Tensor> sink;
+    std::optional<Tensor> pos;
+    int32_t pos_window = 0;
+    bool prefill_bias = false;
     // Query heads per KV head of an odml.sdpa_transposed block: q
     // [1, Hq, n, D] runs as [1, H, group * n, D].
     int32_t group = 1;
@@ -11112,6 +11160,1328 @@ class TensorRtGraphBuilder {
     return {};
   }
 
+  static std::optional<int32_t> ReadInt32Scalar(const Tensor& tensor) {
+    auto values = ReadInt32Constant(tensor);
+    if (!values || values->size() != 1) {
+      return std::nullopt;
+    }
+    return (*values)[0];
+  }
+
+  static bool IsArangeConstant(const Tensor& tensor, int32_t seq) {
+    auto values = ReadInt32Constant(tensor);
+    if (!values || values->size() != static_cast<size_t>(seq)) {
+      return false;
+    }
+    for (int32_t j = 0; j < seq; ++j) {
+      if ((*values)[static_cast<size_t>(j)] != j) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static bool IsScalarInt32Tensor(const Tensor& tensor) {
+    if (tensor.ElementType() != litert::ElementType::Int32 ||
+        tensor.QTypeId() != kLiteRtQuantizationNone) {
+      return false;
+    }
+    auto type = tensor.RankedTensorType();
+    if (!type) {
+      return false;
+    }
+    int64_t count = 1;
+    for (int32_t d : type->Layout().Dimensions()) {
+      if (d <= 0) {
+        return false;
+      }
+      count *= d;
+    }
+    return count == 1;
+  }
+
+  // Matches `dist = SUB(pos_expr, arange(0..seq-1))` and returns the int32
+  // position tensor:
+  //   - tokens == 1: dist is [1, seq] or [seq], returns scalar int32 pos
+  //     (unwrapping a single shape-only RESHAPE when present).
+  //   - tokens > 1: dist is [tokens, seq], pos_expr is [tokens, 1], returns
+  //     [tokens] or [tokens, 1] int32 pos (unwrapping RESHAPE [tokens]->
+  //     [tokens, 1] when present).
+  static std::optional<Tensor> MatchPosDist(const Tensor& dist, int32_t seq,
+                                            int32_t tokens = 1) {
+    if (dist.ElementType() != litert::ElementType::Int32 ||
+        dist.QTypeId() != kLiteRtQuantizationNone || tokens < 1) {
+      return std::nullopt;
+    }
+    if (tokens == 1) {
+      if (!TensorHasShape(dist, {1, seq}) && !TensorHasShape(dist, {seq})) {
+        return std::nullopt;
+      }
+    } else {
+      if (!TensorHasShape(dist, {tokens, seq})) {
+        return std::nullopt;
+      }
+    }
+    auto sub = dist.GetDefiningOp();
+    if (!sub || sub->Code() != kLiteRtOpCodeTflSub ||
+        sub->Inputs().size() != 2 || !HasNoFusedActivation(*sub) ||
+        (!TensorHasShape(sub->Inputs()[1], {1, seq}) &&
+         !TensorHasShape(sub->Inputs()[1], {seq})) ||
+        !IsArangeConstant(sub->Inputs()[1], seq)) {
+      return std::nullopt;
+    }
+    Tensor pos = sub->Inputs()[0];
+    if (tokens == 1) {
+      if (!IsScalarInt32Tensor(pos)) {
+        return std::nullopt;
+      }
+      if (auto reshape = pos.GetDefiningOp();
+          reshape && reshape->Code() == kLiteRtOpCodeTflReshape &&
+          !reshape->Inputs().empty() &&
+          IsScalarInt32Tensor(reshape->Inputs()[0])) {
+        pos = reshape->Inputs()[0];
+      }
+      return pos;
+    }
+    if (pos.ElementType() != litert::ElementType::Int32 ||
+        pos.QTypeId() != kLiteRtQuantizationNone ||
+        !TensorHasShape(pos, {tokens, 1})) {
+      return std::nullopt;
+    }
+    if (auto reshape = pos.GetDefiningOp();
+        reshape && reshape->Code() == kLiteRtOpCodeTflReshape &&
+        !reshape->Inputs().empty() &&
+        reshape->Inputs()[0].ElementType() == litert::ElementType::Int32 &&
+        reshape->Inputs()[0].QTypeId() == kLiteRtQuantizationNone &&
+        TensorHasShape(reshape->Inputs()[0], {tokens})) {
+      pos = reshape->Inputs()[0];
+    }
+    return pos;
+  }
+
+  struct RelPosBiasMatch {
+    Tensor rel_table;
+    Tensor pos;
+    Tensor dist;
+    int32_t rel_len = 0;
+    std::vector<LiteRtOp> prune_ops;
+  };
+
+  // Matches a relative-position bias tensor [1, heads, rows, seq] produced by:
+  //   rel_idx   = [RESHAPE](clamp(dist, 0, rel_len - 1))
+  //   rel_valid = [RESHAPE]((dist >= 0) && (dist < rel_len))
+  //   gathered  = GATHER(rel_table, rel_idx, axis=3)
+  //   selected  = SELECT_V2(rel_valid, gathered, 0.0f)
+  //   bias_4d   = [RESHAPE](selected)
+  // where dist = SUB(pos, arange(0..seq-1)) and rel_table has shape
+  // [1, 1, heads * rows, rel_len] or [1, heads, rows, rel_len].
+  static std::optional<RelPosBiasMatch> MatchRelPosBias(const Tensor& bias_4d,
+                                                        int32_t heads,
+                                                        int32_t rows,
+                                                        int32_t seq) {
+    std::vector<LiteRtOp> prune_ops;
+    Tensor sel_out = bias_4d;
+    if (auto reshape = SingleUseProducer(bias_4d);
+        reshape && reshape->Code() == kLiteRtOpCodeTflReshape &&
+        !reshape->Inputs().empty()) {
+      sel_out = reshape->Inputs()[0];
+      prune_ops.push_back(reshape->Get());
+    }
+    auto sel = SingleUseProducer(sel_out);
+    if (!sel || sel->Code() != kLiteRtOpCodeTflSelectV2 ||
+        sel->Inputs().size() != 3 ||
+        ReadFloatScalar(sel->Inputs()[2]) != 0.0f) {
+      return std::nullopt;
+    }
+    const Tensor rel_valid = sel->Inputs()[0];
+    const Tensor gathered = sel->Inputs()[1];
+    if (rel_valid.ElementType() != litert::ElementType::Bool) {
+      return std::nullopt;
+    }
+    prune_ops.push_back(sel->Get());
+
+    auto gather = SingleUseProducer(gathered);
+    if (!gather || gather->Code() != kLiteRtOpCodeTflGather ||
+        gather->Inputs().size() != 2) {
+      return std::nullopt;
+    }
+    int32_t axis = 0;
+    int32_t batch_dims = 0;
+    if (gather->ctx()->get_gather_axis_option(gather->Get(), &axis) !=
+            kLiteRtStatusOk ||
+        gather->ctx()->get_gather_batch_dims_option(
+            gather->Get(), &batch_dims) != kLiteRtStatusOk ||
+        batch_dims != 0 || (axis != 3 && axis != -1)) {
+      return std::nullopt;
+    }
+    const Tensor rel_table = gather->Inputs()[0];
+    const Tensor rel_idx = gather->Inputs()[1];
+    if (!IsFloatLike(rel_table.ElementType()) ||
+        rel_table.QTypeId() != kLiteRtQuantizationNone) {
+      return std::nullopt;
+    }
+    auto table_type = rel_table.RankedTensorType();
+    if (!table_type || table_type->Layout().Rank() != 4) {
+      return std::nullopt;
+    }
+    const auto t_dims = table_type->Layout().Dimensions();
+    const bool packed_heads = t_dims[1] == 1 && t_dims[2] == heads * rows;
+    const bool split_heads = t_dims[1] == heads && t_dims[2] == rows;
+    if (t_dims[0] != 1 || (!packed_heads && !split_heads) || t_dims[3] <= 0) {
+      return std::nullopt;
+    }
+    const int32_t rel_len = t_dims[3];
+    if (!TensorHasShape(gathered, {1, t_dims[1], t_dims[2], seq}) ||
+        !TensorHasShape(sel_out, {1, t_dims[1], t_dims[2], seq})) {
+      return std::nullopt;
+    }
+    if (!TensorHasShape(rel_idx, {seq}) && !TensorHasShape(rel_idx, {1, seq})) {
+      return std::nullopt;
+    }
+    prune_ops.push_back(gather->Get());
+
+    // Match rel_idx = [RESHAPE](clamp(dist, 0, rel_len - 1)).
+    Tensor clamped = rel_idx;
+    if (auto idx_reshape = clamped.GetDefiningOp();
+        idx_reshape && idx_reshape->Code() == kLiteRtOpCodeTflReshape &&
+        !idx_reshape->Inputs().empty()) {
+      prune_ops.push_back(idx_reshape->Get());
+      clamped = idx_reshape->Inputs()[0];
+    }
+    auto outer_clamp = clamped.GetDefiningOp();
+    if (!outer_clamp || outer_clamp->Inputs().size() != 2 ||
+        (outer_clamp->Code() != kLiteRtOpCodeTflMinimum &&
+         outer_clamp->Code() != kLiteRtOpCodeTflMaximum)) {
+      return std::nullopt;
+    }
+    const bool outer_is_min = outer_clamp->Code() == kLiteRtOpCodeTflMinimum;
+    const int32_t outer_expected = outer_is_min ? (rel_len - 1) : 0;
+    const int32_t inner_expected = outer_is_min ? 0 : (rel_len - 1);
+    const LiteRtOpCode inner_code =
+        outer_is_min ? kLiteRtOpCodeTflMaximum : kLiteRtOpCodeTflMinimum;
+    auto split_binary_scalar = [](const Op& op,
+                                  int32_t expected) -> std::optional<Tensor> {
+      if (ReadInt32Scalar(op.Inputs()[1]) == expected) {
+        return op.Inputs()[0];
+      }
+      if (ReadInt32Scalar(op.Inputs()[0]) == expected) {
+        return op.Inputs()[1];
+      }
+      return std::nullopt;
+    };
+    auto mid_tensor = split_binary_scalar(*outer_clamp, outer_expected);
+    if (!mid_tensor) {
+      return std::nullopt;
+    }
+    auto inner_clamp = mid_tensor->GetDefiningOp();
+    if (!inner_clamp || inner_clamp->Code() != inner_code ||
+        inner_clamp->Inputs().size() != 2) {
+      return std::nullopt;
+    }
+    auto dist = split_binary_scalar(*inner_clamp, inner_expected);
+    if (!dist) {
+      return std::nullopt;
+    }
+    auto pos = MatchPosDist(*dist, seq);
+    if (!pos) {
+      return std::nullopt;
+    }
+    prune_ops.push_back(outer_clamp->Get());
+    prune_ops.push_back(inner_clamp->Get());
+
+    // Match rel_valid = [RESHAPE]((dist >= 0) && (dist < rel_len)) on the
+    // exact same `dist` tensor.
+    Tensor valid_cond = rel_valid;
+    if (auto valid_reshape = valid_cond.GetDefiningOp();
+        valid_reshape && valid_reshape->Code() == kLiteRtOpCodeTflReshape &&
+        !valid_reshape->Inputs().empty()) {
+      prune_ops.push_back(valid_reshape->Get());
+      valid_cond = valid_reshape->Inputs()[0];
+    }
+    auto logic_and = valid_cond.GetDefiningOp();
+    if (!logic_and || logic_and->Code() != kLiteRtOpCodeTflLogicalAnd ||
+        logic_and->Inputs().size() != 2) {
+      return std::nullopt;
+    }
+    auto is_ge_zero = [&](const Tensor& t) -> std::optional<LiteRtOp> {
+      auto cmp = t.GetDefiningOp();
+      if (!cmp || cmp->Inputs().size() != 2) return std::nullopt;
+      if (cmp->Code() == kLiteRtOpCodeTflGreaterEqual &&
+          cmp->Inputs()[0].Get() == dist->Get() &&
+          ReadInt32Scalar(cmp->Inputs()[1]) == 0) {
+        return cmp->Get();
+      }
+      if (cmp->Code() == kLiteRtOpCodeTflLessEqual &&
+          cmp->Inputs()[1].Get() == dist->Get() &&
+          ReadInt32Scalar(cmp->Inputs()[0]) == 0) {
+        return cmp->Get();
+      }
+      return std::nullopt;
+    };
+    auto is_lt_rel = [&](const Tensor& t) -> std::optional<LiteRtOp> {
+      auto cmp = t.GetDefiningOp();
+      if (!cmp || cmp->Inputs().size() != 2) return std::nullopt;
+      if (cmp->Code() == kLiteRtOpCodeTflLess &&
+          cmp->Inputs()[0].Get() == dist->Get() &&
+          ReadInt32Scalar(cmp->Inputs()[1]) == rel_len) {
+        return cmp->Get();
+      }
+      if (cmp->Code() == kLiteRtOpCodeTflGreater &&
+          cmp->Inputs()[1].Get() == dist->Get() &&
+          ReadInt32Scalar(cmp->Inputs()[0]) == rel_len) {
+        return cmp->Get();
+      }
+      return std::nullopt;
+    };
+    std::optional<LiteRtOp> ge_op = is_ge_zero(logic_and->Inputs()[0]);
+    std::optional<LiteRtOp> lt_op = is_lt_rel(logic_and->Inputs()[1]);
+    if (!ge_op || !lt_op) {
+      ge_op = is_ge_zero(logic_and->Inputs()[1]);
+      lt_op = is_lt_rel(logic_and->Inputs()[0]);
+    }
+    if (!ge_op || !lt_op) {
+      return std::nullopt;
+    }
+    prune_ops.push_back(logic_and->Get());
+    prune_ops.push_back(*ge_op);
+    prune_ops.push_back(*lt_op);
+
+    return RelPosBiasMatch{rel_table, *pos, *dist, rel_len,
+                           std::move(prune_ops)};
+  }
+
+  // Detects whether `bool_mask` enforces a sliding window `0 <= dist < W` via:
+  //   out_of_win   = [RESHAPE]((dist < 0) || (dist >= W))
+  //   sliding_mask = SELECT_V2(out_of_win, fill <= thresh, base_mask)
+  //   bool_mask    = GREATER(sliding_mask, thresh)
+  // Returns {W, pos} when matched (verifying `dist == expected_dist` if
+  // provided), or std::nullopt for global / non-windowed masks.
+  static std::optional<std::pair<int32_t, Tensor>>
+  MatchSlidingWindowFromBoolMask(const Tensor& bool_mask,
+                                 LiteRtTensor expected_dist, int32_t seq,
+                                 int32_t tokens = 1) {
+    auto gt = bool_mask.GetDefiningOp();
+    if (!gt || gt->Code() != kLiteRtOpCodeTflGreater ||
+        gt->Inputs().size() != 2) {
+      return std::nullopt;
+    }
+    const auto thresh = ReadFloatScalar(gt->Inputs()[1]);
+    if (!thresh.has_value()) {
+      return std::nullopt;
+    }
+    auto sel = gt->Inputs()[0].GetDefiningOp();
+    if (!sel || sel->Code() != kLiteRtOpCodeTflSelectV2 ||
+        sel->Inputs().size() != 3) {
+      return std::nullopt;
+    }
+    const auto win_fill = ReadFloatScalar(sel->Inputs()[1]);
+    if (!win_fill.has_value() || *win_fill > *thresh) {
+      return std::nullopt;
+    }
+    Tensor cond = sel->Inputs()[0];
+    if (auto reshape = cond.GetDefiningOp();
+        reshape && reshape->Code() == kLiteRtOpCodeTflReshape &&
+        !reshape->Inputs().empty()) {
+      cond = reshape->Inputs()[0];
+    }
+    auto logic_or = cond.GetDefiningOp();
+    if (!logic_or || logic_or->Code() != kLiteRtOpCodeTflLogicalOr ||
+        logic_or->Inputs().size() != 2) {
+      return std::nullopt;
+    }
+    auto match_lt_zero = [](const Tensor& t) -> std::optional<Tensor> {
+      auto cmp = t.GetDefiningOp();
+      if (!cmp || cmp->Inputs().size() != 2) return std::nullopt;
+      if (cmp->Code() == kLiteRtOpCodeTflLess &&
+          ReadInt32Scalar(cmp->Inputs()[1]) == 0) {
+        return cmp->Inputs()[0];
+      }
+      if (cmp->Code() == kLiteRtOpCodeTflGreater &&
+          ReadInt32Scalar(cmp->Inputs()[0]) == 0) {
+        return cmp->Inputs()[1];
+      }
+      return std::nullopt;
+    };
+    auto match_ge_win =
+        [](const Tensor& t) -> std::optional<std::pair<Tensor, int32_t>> {
+      auto cmp = t.GetDefiningOp();
+      if (!cmp || cmp->Inputs().size() != 2) return std::nullopt;
+      if (cmp->Code() == kLiteRtOpCodeTflGreaterEqual) {
+        if (auto w = ReadInt32Scalar(cmp->Inputs()[1]); w && *w > 0) {
+          return std::make_pair(cmp->Inputs()[0], *w);
+        }
+      }
+      if (cmp->Code() == kLiteRtOpCodeTflLessEqual) {
+        if (auto w = ReadInt32Scalar(cmp->Inputs()[0]); w && *w > 0) {
+          return std::make_pair(cmp->Inputs()[1], *w);
+        }
+      }
+      return std::nullopt;
+    };
+    auto d_lt = match_lt_zero(logic_or->Inputs()[0]);
+    auto d_ge = match_ge_win(logic_or->Inputs()[1]);
+    if (!d_lt || !d_ge) {
+      d_lt = match_lt_zero(logic_or->Inputs()[1]);
+      d_ge = match_ge_win(logic_or->Inputs()[0]);
+    }
+    if (!d_lt || !d_ge || d_lt->Get() != d_ge->first.Get()) {
+      return std::nullopt;
+    }
+    if (expected_dist != nullptr && d_lt->Get() != expected_dist) {
+      return std::nullopt;
+    }
+    auto pos = MatchPosDist(*d_lt, seq, tokens);
+    if (!pos) {
+      return std::nullopt;
+    }
+    return std::make_pair(d_ge->second, *pos);
+  }
+
+  // Matches decode attention blocks over FP16 in-place KV caches that carry a
+  // relative-position score bias and/or a softmax sink logit:
+  //   scores = runtime_bmm(q, k_out)
+  //   [biased = ADD(scores, rel_bias_4d)]
+  //   masked = SELECT_V2(bool_mask, biased_or_scores, fill <= -1e4)
+  //   [with_sink = CONCATENATION(masked, sink [1, H, rows, 1], axis=3)]
+  //   probs = SOFTMAX(with_sink_or_masked, beta=1)
+  //   [probs = SLICE(probs, [0,0,0,0], [1, H, rows, S])]
+  //   out = runtime_bmm(probs, v_out)
+  // Fuses the block into DecodeAttentionPlugin with optional rel_bias, sink,
+  // and pos inputs (plus dynamic sliding window skipping when detected), and
+  // drops dead rel-bias gather/select/preamble ops.
+  Expected<void> FindSinkRelPosDecodeAttentionBlocks(const Subgraph& subgraph) {
+    if (!DecodeAttentionPluginEnabled() ||
+        !FuseSinkRelPosDecodeAttentionEnabled() || !Fp16ActivationsEnabled() ||
+        RuntimeBmmContextLimit() != 0) {
+      return {};
+    }
+    std::vector<LiteRtOp> prune_candidates;
+    std::unordered_set<LiteRtOp> seen_candidates;
+    size_t num_fused = 0;
+    size_t num_sliding = 0;
+    size_t num_global = 0;
+    const size_t initial_unlowered = unlowered_ops_.size();
+
+    for (const auto& update : subgraph.Ops()) {
+      const bool composite_update =
+          update.Code() == kLiteRtOpCodeShloComposite &&
+          update.Inputs().size() == 7 && update.Outputs().size() == 2 &&
+          CompositeOpName(update) == "odml.cache_update";
+      if (update.Code() != kLiteRtOpCodeTflDynamicUpdateSlice &&
+          !composite_update) {
+        continue;
+      }
+      const Tensor k_cache = update.Inputs()[composite_update ? 3 : 0];
+      const auto info = in_place_caches_.find(k_cache.Get());
+      if (info == in_place_caches_.end() || info->second.op != update.Get() ||
+          info->second.partial_axis != 2 ||
+          !IsFp16StoredCacheType(k_cache.ElementType()) ||
+          k_cache.QTypeId() != kLiteRtQuantizationNone) {
+        continue;
+      }
+      const Tensor k_out = update.Outputs()[0];
+      const auto scores_op = SingleUser(k_out, 1);
+      if (!scores_op || !IsRuntimeBmm(*scores_op) ||
+          fused_attention_ops_.count(scores_op->Get()) != 0) {
+        continue;
+      }
+      const Tensor q = scores_op->Inputs()[0];
+      const Tensor scores = scores_op->Outputs()[0];
+      if (graph_outputs_.count(scores.Get()) != 0) {
+        continue;
+      }
+      auto q_type = q.RankedTensorType();
+      auto k_type = k_out.RankedTensorType();
+      auto scores_type = scores.RankedTensorType();
+      if (!q_type || !k_type || !scores_type) {
+        continue;
+      }
+      const auto q_dims = q_type->Layout().Dimensions();
+      const auto k_dims = k_type->Layout().Dimensions();
+      const auto scores_dims = scores_type->Layout().Dimensions();
+      if (q_dims.size() != 4 || k_dims.size() != 4 || scores_dims.size() != 4) {
+        continue;
+      }
+      const int32_t heads = q_dims[1];
+      const int32_t rows = q_dims[2];
+      const int32_t depth = q_dims[3];
+      const int32_t seq = k_dims[2];
+      if (q_dims[0] != 1 || heads < 1 || rows < 1 || rows > 16 ||
+          (depth != 128 && depth != 256 && depth != 512) || seq < 1 ||
+          k_dims[0] != 1 || k_dims[1] != heads || k_dims[3] != depth ||
+          scores_dims[0] != 1 || scores_dims[1] != heads ||
+          scores_dims[2] != rows || scores_dims[3] != seq) {
+        continue;
+      }
+
+      // Optional ADD(scores, rel_bias_4d).
+      Tensor pre_select = scores;
+      std::optional<Op> add_op;
+      std::optional<RelPosBiasMatch> rel_match;
+      const auto score_uses = scores.Uses();
+      if (score_uses.size() != 1) {
+        continue;
+      }
+      if (score_uses[0].user.Code() == kLiteRtOpCodeTflAdd) {
+        const Op candidate = score_uses[0].user;
+        if (candidate.Inputs().size() != 2 || candidate.Outputs().size() != 1 ||
+            !HasNoFusedActivation(candidate) ||
+            graph_outputs_.count(candidate.Outputs()[0].Get()) != 0) {
+          continue;
+        }
+        const size_t bias_arg = score_uses[0].user_arg_ind == 0 ? 1 : 0;
+        const Tensor bias_4d = candidate.Inputs()[bias_arg];
+        if (!TensorHasShape(bias_4d, {1, heads, rows, seq})) {
+          continue;
+        }
+        rel_match = MatchRelPosBias(bias_4d, heads, rows, seq);
+        if (!rel_match.has_value()) {
+          continue;
+        }
+        add_op = candidate;
+        pre_select = add_op->Outputs()[0];
+      }
+
+      // SELECT_V2(bool_mask, pre_select, fill <= -1e4).
+      const auto select_op = SingleUser(pre_select, 1);
+      if (!select_op || select_op->Code() != kLiteRtOpCodeTflSelectV2 ||
+          select_op->Inputs().size() != 3 || select_op->Outputs().size() != 1 ||
+          graph_outputs_.count(select_op->Outputs()[0].Get()) != 0 ||
+          !TensorHasShape(select_op->Outputs()[0], {1, heads, rows, seq})) {
+        continue;
+      }
+      const Tensor mask = select_op->Inputs()[0];
+      const auto fill = ReadFloatScalar(select_op->Inputs()[2]);
+      if (!fill.has_value() || *fill > -1e4f ||
+          mask.ElementType() != litert::ElementType::Bool) {
+        continue;
+      }
+      auto mask_type = mask.RankedTensorType();
+      if (!mask_type) {
+        continue;
+      }
+      const auto mask_dims = mask_type->Layout().Dimensions();
+      if (mask_dims.size() != 4 || mask_dims[0] != 1 || mask_dims[1] != 1 ||
+          (mask_dims[2] != 1 && mask_dims[2] != rows) || mask_dims[3] != seq) {
+        continue;
+      }
+
+      // Optional CONCATENATION(masked, sink [1, H, rows, 1], axis=3).
+      Tensor pre_softmax = select_op->Outputs()[0];
+      std::optional<Op> concat_op;
+      std::optional<Tensor> sink_tensor;
+      if (auto concat = SingleUser(pre_softmax, 0);
+          concat && concat->Code() == kLiteRtOpCodeTflConcatenation) {
+        int32_t axis = 0;
+        if (concat->Inputs().size() != 2 || concat->Outputs().size() != 1 ||
+            !HasNoFusedActivation(*concat) ||
+            concat->ctx()->get_concatenation_axis_option(
+                concat->Get(), &axis) != kLiteRtStatusOk ||
+            (axis != 3 && axis != -1) ||
+            graph_outputs_.count(concat->Outputs()[0].Get()) != 0) {
+          continue;
+        }
+        const Tensor sink_cand = concat->Inputs()[1];
+        if (!IsFloatLike(sink_cand.ElementType()) ||
+            sink_cand.QTypeId() != kLiteRtQuantizationNone ||
+            !TensorHasShape(sink_cand, {1, heads, rows, 1}) ||
+            !TensorHasShape(concat->Outputs()[0], {1, heads, rows, seq + 1})) {
+          continue;
+        }
+        concat_op = *concat;
+        sink_tensor = sink_cand;
+        pre_softmax = concat_op->Outputs()[0];
+      }
+
+      if (!rel_match.has_value() && !sink_tensor.has_value()) {
+        continue;
+      }
+
+      // SOFTMAX(beta == 1.0f).
+      const auto softmax_op = SingleUser(pre_softmax, 0);
+      float beta = 1.0f;
+      if (!softmax_op || softmax_op->Code() != kLiteRtOpCodeTflSoftmax ||
+          softmax_op->Outputs().size() != 1 ||
+          graph_outputs_.count(softmax_op->Outputs()[0].Get()) != 0 ||
+          softmax_op->ctx()->get_softmax_beta_option(
+              softmax_op->Get(), &beta) != kLiteRtStatusOk ||
+          beta != 1.0f) {
+        continue;
+      }
+
+      // SLICE([0,0,0,0], [1, H, rows, seq]) when sink was concatenated.
+      Tensor probs = softmax_op->Outputs()[0];
+      std::optional<Op> slice_op;
+      if (concat_op.has_value()) {
+        slice_op = SingleUser(probs, 0);
+        if (!slice_op ||
+            !IsLastAxisSlice(*slice_op, static_cast<int32_t>(heads),
+                             static_cast<int32_t>(rows), /*begin=*/0,
+                             static_cast<int32_t>(seq)) ||
+            graph_outputs_.count(slice_op->Outputs()[0].Get()) != 0) {
+          continue;
+        }
+        probs = slice_op->Outputs()[0];
+      }
+
+      // values_op = runtime_bmm(probs, v_out).
+      const auto values_op = SingleUser(probs, 0);
+      if (!values_op || !IsRuntimeBmm(*values_op)) {
+        continue;
+      }
+      const Tensor v_out = values_op->Inputs()[1];
+      const Tensor output = values_op->Outputs()[0];
+      const auto value_info = in_place_outputs_.find(v_out.Get());
+      if (value_info == in_place_outputs_.end() ||
+          value_info->second.partial_axis != 3 ||
+          !value_info->second.transposed ||
+          !IsFp16StoredCacheType(v_out.ElementType()) ||
+          v_out.QTypeId() != kLiteRtQuantizationNone ||
+          !TensorHasShape(output, {1, heads, rows, depth})) {
+        continue;
+      }
+
+      int32_t pos_window = 0;
+      std::optional<Tensor> pos_tensor;
+      if (rel_match.has_value()) {
+        pos_tensor = rel_match->pos;
+      }
+      if (auto win = MatchSlidingWindowFromBoolMask(
+              mask, rel_match.has_value() ? rel_match->dist.Get() : nullptr,
+              seq);
+          win.has_value()) {
+        pos_window = win->first;
+        if (!pos_tensor.has_value()) {
+          pos_tensor = win->second;
+        }
+      }
+
+      DecodeAttentionBlock block;
+      block.q = q.Get();
+      block.k_out = k_out.Get();
+      block.v_out = v_out.Get();
+      block.mask = mask.Get();
+      block.output = output;
+      block.fill = *fill;
+      if (rel_match.has_value()) {
+        block.rel_bias = rel_match->rel_table;
+      }
+      if (sink_tensor.has_value()) {
+        block.sink = *sink_tensor;
+      }
+      if (pos_tensor.has_value()) {
+        block.pos = *pos_tensor;
+      }
+      block.pos_window = pos_window;
+
+      const size_t index = attention_blocks_.size();
+      attention_blocks_.push_back(block);
+      fused_attention_ops_[scores_op->Get()] = index;
+      if (add_op.has_value()) {
+        fused_attention_ops_[add_op->Get()] = index;
+      }
+      fused_attention_ops_[select_op->Get()] = index;
+      if (concat_op.has_value()) {
+        fused_attention_ops_[concat_op->Get()] = index;
+      }
+      fused_attention_ops_[softmax_op->Get()] = index;
+      if (slice_op.has_value()) {
+        fused_attention_ops_[slice_op->Get()] = index;
+      }
+      fused_attention_ops_[values_op->Get()] = index;
+
+      if (rel_match.has_value()) {
+        for (LiteRtOp cand : rel_match->prune_ops) {
+          if (seen_candidates.insert(cand).second) {
+            prune_candidates.push_back(cand);
+          }
+        }
+      }
+      ++num_fused;
+      if (pos_window > 0) {
+        ++num_sliding;
+      } else {
+        ++num_global;
+      }
+    }
+
+    // Drop rel-bias gather/select/reshape and shared index/validity preamble
+    // ops when all of their consumers are fused or dropped.
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (LiteRtOp candidate : prune_candidates) {
+        if (unlowered_ops_.count(candidate) != 0) {
+          continue;
+        }
+        const Op op(subgraph.Context(), candidate);
+        if (op.Outputs().size() != 1 ||
+            graph_outputs_.count(op.Outputs()[0].Get()) != 0) {
+          continue;
+        }
+        bool dead = true;
+        for (const auto& use : op.Outputs()[0].Uses()) {
+          if (fused_attention_ops_.count(use.user.Get()) == 0 &&
+              unlowered_ops_.count(use.user.Get()) == 0) {
+            dead = false;
+            break;
+          }
+        }
+        if (dead) {
+          unlowered_ops_.insert(candidate);
+          changed = true;
+        }
+      }
+    }
+
+    if (num_fused != 0) {
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA TensorRT-RTX fusing %zu sink/rel-pos decode attention "
+                 "blocks into the CUDA attention plugin (%zu sliding, %zu "
+                 "global, %zu bias/preamble ops dropped)",
+                 num_fused, num_sliding, num_global,
+                 unlowered_ops_.size() - initial_unlowered);
+    }
+    return {};
+  }
+
+  static bool IsTransposePerm(const Tensor& perm_tensor,
+                              std::initializer_list<int32_t> expected) {
+    auto values = ReadInt32Constant(perm_tensor);
+    if (!values || values->size() != expected.size()) {
+      return false;
+    }
+    size_t i = 0;
+    for (int32_t e : expected) {
+      if ((*values)[i++] != e) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static bool IsTokenOffsetsConstant(const Tensor& tensor, int32_t tokens,
+                                     int32_t stride) {
+    if (!TensorHasShape(tensor, {tokens, 1})) {
+      return false;
+    }
+    auto values = ReadInt32Constant(tensor);
+    if (!values || values->size() != static_cast<size_t>(tokens)) {
+      return false;
+    }
+    for (int32_t t = 0; t < tokens; ++t) {
+      if (static_cast<int64_t>((*values)[static_cast<size_t>(t)]) !=
+          static_cast<int64_t>(t) * stride) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Matches a prefill relative-position bias tensor [1, num_q_heads, tokens,
+  // seq] produced by:
+  //   tr1       = TRANSPOSE(rel_table [1, T, Hq, rel_len], perm={0, 1, 3, 2})
+  //   rsh1      = RESHAPE(tr1, [T * rel_len, Hq])
+  //   gathered  = GATHER(rsh1, rel_idx [T * S], axis=0, batch_dims=0)
+  //   rsh2      = RESHAPE(gathered, [1, T, S, Hq])
+  //   tr2       = TRANSPOSE(rsh2, perm={0, 3, 1, 2})
+  //   bias_4d   = SELECT_V2(rel_valid [1, 1, T, S], tr2, 0.0f)
+  // where:
+  //   rel_idx   = RESHAPE(ADD(clamp(dist, 0, rel_len - 1), [0, W, 2W, ...]))
+  //   rel_valid = RESHAPE((dist >= 0) && (dist < rel_len))
+  //   dist      = SUB(pos [T, 1], arange(0..S-1) [1, S]).
+  static std::optional<RelPosBiasMatch> MatchPrefillRelPosBias(
+      const Tensor& bias_4d, int32_t num_q_heads, int32_t tokens, int32_t seq) {
+    if (tokens <= 1 || num_q_heads < 1 || seq < 1 ||
+        static_cast<int64_t>(tokens) * seq >
+            std::numeric_limits<int32_t>::max()) {
+      return std::nullopt;
+    }
+    const int32_t ts = tokens * seq;
+    std::vector<LiteRtOp> prune_ops;
+
+    auto sel = SingleUseProducer(bias_4d);
+    if (!sel || sel->Code() != kLiteRtOpCodeTflSelectV2 ||
+        sel->Inputs().size() != 3 ||
+        ReadFloatScalar(sel->Inputs()[2]) != 0.0f) {
+      return std::nullopt;
+    }
+    const Tensor rel_valid = sel->Inputs()[0];
+    const Tensor tr2_out = sel->Inputs()[1];
+    if (rel_valid.ElementType() != litert::ElementType::Bool ||
+        !TensorHasShape(rel_valid, {1, 1, tokens, seq}) ||
+        !TensorHasShape(tr2_out, {1, num_q_heads, tokens, seq})) {
+      return std::nullopt;
+    }
+    prune_ops.push_back(sel->Get());
+
+    auto tr2 = SingleUseProducer(tr2_out);
+    if (!tr2 || tr2->Code() != kLiteRtOpCodeTflTranspose ||
+        tr2->Inputs().size() != 2 ||
+        !IsTransposePerm(tr2->Inputs()[1], {0, 3, 1, 2})) {
+      return std::nullopt;
+    }
+    const Tensor rsh2_out = tr2->Inputs()[0];
+    if (!TensorHasShape(rsh2_out, {1, tokens, seq, num_q_heads})) {
+      return std::nullopt;
+    }
+    prune_ops.push_back(tr2->Get());
+
+    auto rsh2 = SingleUseProducer(rsh2_out);
+    if (!rsh2 || rsh2->Code() != kLiteRtOpCodeTflReshape ||
+        rsh2->Inputs().empty()) {
+      return std::nullopt;
+    }
+    const Tensor gathered = rsh2->Inputs()[0];
+    if (!TensorHasShape(gathered, {ts, num_q_heads})) {
+      return std::nullopt;
+    }
+    prune_ops.push_back(rsh2->Get());
+
+    auto gather = SingleUseProducer(gathered);
+    if (!gather || gather->Code() != kLiteRtOpCodeTflGather ||
+        gather->Inputs().size() != 2) {
+      return std::nullopt;
+    }
+    int32_t axis = 0;
+    int32_t batch_dims = 0;
+    if (gather->ctx()->get_gather_axis_option(gather->Get(), &axis) !=
+            kLiteRtStatusOk ||
+        gather->ctx()->get_gather_batch_dims_option(
+            gather->Get(), &batch_dims) != kLiteRtStatusOk ||
+        batch_dims != 0 || axis != 0) {
+      return std::nullopt;
+    }
+    const Tensor rsh1_out = gather->Inputs()[0];
+    const Tensor rel_idx = gather->Inputs()[1];
+    if (!TensorHasShape(rel_idx, {ts})) {
+      return std::nullopt;
+    }
+    prune_ops.push_back(gather->Get());
+
+    auto rsh1 = SingleUseProducer(rsh1_out);
+    if (!rsh1 || rsh1->Code() != kLiteRtOpCodeTflReshape ||
+        rsh1->Inputs().empty()) {
+      return std::nullopt;
+    }
+    const Tensor tr1_out = rsh1->Inputs()[0];
+    prune_ops.push_back(rsh1->Get());
+
+    auto tr1 = SingleUseProducer(tr1_out);
+    if (!tr1 || tr1->Code() != kLiteRtOpCodeTflTranspose ||
+        tr1->Inputs().size() != 2 ||
+        !IsTransposePerm(tr1->Inputs()[1], {0, 1, 3, 2})) {
+      return std::nullopt;
+    }
+    const Tensor rel_table = tr1->Inputs()[0];
+    if (!IsFloatLike(rel_table.ElementType()) ||
+        rel_table.QTypeId() != kLiteRtQuantizationNone) {
+      return std::nullopt;
+    }
+    auto table_type = rel_table.RankedTensorType();
+    if (!table_type || table_type->Layout().Rank() != 4) {
+      return std::nullopt;
+    }
+    const auto t_dims = table_type->Layout().Dimensions();
+    if (t_dims[0] != 1 || t_dims[1] != tokens || t_dims[2] != num_q_heads ||
+        t_dims[3] <= 0 ||
+        static_cast<int64_t>(tokens) * t_dims[3] >
+            std::numeric_limits<int32_t>::max()) {
+      return std::nullopt;
+    }
+    const int32_t rel_len = t_dims[3];
+    if (!TensorHasShape(tr1_out, {1, tokens, rel_len, num_q_heads}) ||
+        !TensorHasShape(rsh1_out, {tokens * rel_len, num_q_heads})) {
+      return std::nullopt;
+    }
+    prune_ops.push_back(tr1->Get());
+
+    // Match rel_idx = RESHAPE(ADD(clamp(dist, 0, rel_len - 1), token_offsets)).
+    Tensor added = rel_idx;
+    if (auto idx_reshape = added.GetDefiningOp();
+        idx_reshape && idx_reshape->Code() == kLiteRtOpCodeTflReshape &&
+        !idx_reshape->Inputs().empty()) {
+      prune_ops.push_back(idx_reshape->Get());
+      added = idx_reshape->Inputs()[0];
+    }
+    if (!TensorHasShape(added, {tokens, seq})) {
+      return std::nullopt;
+    }
+    auto offset_add = added.GetDefiningOp();
+    if (!offset_add || offset_add->Code() != kLiteRtOpCodeTflAdd ||
+        offset_add->Inputs().size() != 2 ||
+        !HasNoFusedActivation(*offset_add)) {
+      return std::nullopt;
+    }
+    std::optional<Tensor> clamped;
+    if (IsTokenOffsetsConstant(offset_add->Inputs()[1], tokens, rel_len)) {
+      clamped = offset_add->Inputs()[0];
+    } else if (IsTokenOffsetsConstant(offset_add->Inputs()[0], tokens,
+                                      rel_len)) {
+      clamped = offset_add->Inputs()[1];
+    } else {
+      return std::nullopt;
+    }
+    prune_ops.push_back(offset_add->Get());
+
+    auto outer_clamp = clamped->GetDefiningOp();
+    if (!outer_clamp || outer_clamp->Inputs().size() != 2 ||
+        (outer_clamp->Code() != kLiteRtOpCodeTflMinimum &&
+         outer_clamp->Code() != kLiteRtOpCodeTflMaximum)) {
+      return std::nullopt;
+    }
+    const bool outer_is_min = outer_clamp->Code() == kLiteRtOpCodeTflMinimum;
+    const int32_t outer_expected = outer_is_min ? (rel_len - 1) : 0;
+    const int32_t inner_expected = outer_is_min ? 0 : (rel_len - 1);
+    const LiteRtOpCode inner_code =
+        outer_is_min ? kLiteRtOpCodeTflMaximum : kLiteRtOpCodeTflMinimum;
+    auto split_binary_scalar = [](const Op& op,
+                                  int32_t expected) -> std::optional<Tensor> {
+      if (ReadInt32Scalar(op.Inputs()[1]) == expected) {
+        return op.Inputs()[0];
+      }
+      if (ReadInt32Scalar(op.Inputs()[0]) == expected) {
+        return op.Inputs()[1];
+      }
+      return std::nullopt;
+    };
+    auto mid_tensor = split_binary_scalar(*outer_clamp, outer_expected);
+    if (!mid_tensor) {
+      return std::nullopt;
+    }
+    auto inner_clamp = mid_tensor->GetDefiningOp();
+    if (!inner_clamp || inner_clamp->Code() != inner_code ||
+        inner_clamp->Inputs().size() != 2) {
+      return std::nullopt;
+    }
+    auto dist = split_binary_scalar(*inner_clamp, inner_expected);
+    if (!dist) {
+      return std::nullopt;
+    }
+    auto pos = MatchPosDist(*dist, seq, tokens);
+    if (!pos) {
+      return std::nullopt;
+    }
+    prune_ops.push_back(outer_clamp->Get());
+    prune_ops.push_back(inner_clamp->Get());
+
+    // Match rel_valid = [RESHAPE]((dist >= 0) && (dist < rel_len)) on the
+    // exact same `dist` tensor.
+    Tensor valid_cond = rel_valid;
+    if (auto valid_reshape = valid_cond.GetDefiningOp();
+        valid_reshape && valid_reshape->Code() == kLiteRtOpCodeTflReshape &&
+        !valid_reshape->Inputs().empty()) {
+      prune_ops.push_back(valid_reshape->Get());
+      valid_cond = valid_reshape->Inputs()[0];
+    }
+    auto logic_and = valid_cond.GetDefiningOp();
+    if (!logic_and || logic_and->Code() != kLiteRtOpCodeTflLogicalAnd ||
+        logic_and->Inputs().size() != 2) {
+      return std::nullopt;
+    }
+    auto is_ge_zero = [&](const Tensor& t) -> std::optional<LiteRtOp> {
+      auto cmp = t.GetDefiningOp();
+      if (!cmp || cmp->Inputs().size() != 2) return std::nullopt;
+      if (cmp->Code() == kLiteRtOpCodeTflGreaterEqual &&
+          cmp->Inputs()[0].Get() == dist->Get() &&
+          ReadInt32Scalar(cmp->Inputs()[1]) == 0) {
+        return cmp->Get();
+      }
+      if (cmp->Code() == kLiteRtOpCodeTflLessEqual &&
+          cmp->Inputs()[1].Get() == dist->Get() &&
+          ReadInt32Scalar(cmp->Inputs()[0]) == 0) {
+        return cmp->Get();
+      }
+      return std::nullopt;
+    };
+    auto is_lt_rel = [&](const Tensor& t) -> std::optional<LiteRtOp> {
+      auto cmp = t.GetDefiningOp();
+      if (!cmp || cmp->Inputs().size() != 2) return std::nullopt;
+      if (cmp->Code() == kLiteRtOpCodeTflLess &&
+          cmp->Inputs()[0].Get() == dist->Get() &&
+          ReadInt32Scalar(cmp->Inputs()[1]) == rel_len) {
+        return cmp->Get();
+      }
+      if (cmp->Code() == kLiteRtOpCodeTflGreater &&
+          cmp->Inputs()[1].Get() == dist->Get() &&
+          ReadInt32Scalar(cmp->Inputs()[0]) == rel_len) {
+        return cmp->Get();
+      }
+      return std::nullopt;
+    };
+    std::optional<LiteRtOp> ge_op = is_ge_zero(logic_and->Inputs()[0]);
+    std::optional<LiteRtOp> lt_op = is_lt_rel(logic_and->Inputs()[1]);
+    if (!ge_op || !lt_op) {
+      ge_op = is_ge_zero(logic_and->Inputs()[1]);
+      lt_op = is_lt_rel(logic_and->Inputs()[0]);
+    }
+    if (!ge_op || !lt_op) {
+      return std::nullopt;
+    }
+    prune_ops.push_back(logic_and->Get());
+    prune_ops.push_back(*ge_op);
+    prune_ops.push_back(*lt_op);
+
+    return RelPosBiasMatch{rel_table, *pos, *dist, rel_len,
+                           std::move(prune_ops)};
+  }
+
+  // Matches prefill attention blocks (D=128) over FP16 in-place KV caches that
+  // carry a relative-position score bias and/or a softmax sink logit:
+  //   scores = runtime_bmm(q [1, H, G*T, 128], k_out [1, H, S, 128])
+  //   [scores_4d = RESHAPE(scores, [1, H*G, T, S])]
+  //   [biased = ADD(scores_4d, rel_bias_4d)]
+  //   masked = SELECT_V2(bool_mask [1, 1, T, S], biased_or_scores, fill <=
+  //   -1e4) [with_sink = CONCATENATION(masked, sink [1, H*G, T, 1], axis=3)]
+  //   probs = SOFTMAX(with_sink_or_masked, beta=1)
+  //   [probs = SLICE(probs, [0,0,0,0], [1, H*G, T, S])]
+  //   [probs_3d = RESHAPE(probs, [1, H, G*T, S])]
+  //   out = runtime_bmm(probs_3d, v_out [1, H, 128, S])
+  // Fuses the block into DecodeAttentionPlugin's zero-workspace tiled depth-128
+  // prefill bias kernel and drops dead rel-bias transpose/gather/select ops.
+  Expected<void> FindSinkRelPosPrefillAttentionBlocks(
+      const Subgraph& subgraph) {
+    if (!DecodeAttentionPluginEnabled() ||
+        !FuseSinkRelPosPrefillAttentionEnabled() || !Fp16ActivationsEnabled() ||
+        RuntimeBmmContextLimit() != 0) {
+      return {};
+    }
+    std::vector<LiteRtOp> prune_candidates;
+    std::unordered_set<LiteRtOp> seen_candidates;
+    size_t num_fused = 0;
+    size_t num_sliding = 0;
+    size_t num_global = 0;
+    const size_t initial_unlowered = unlowered_ops_.size();
+
+    for (const auto& update : subgraph.Ops()) {
+      const bool composite_update =
+          update.Code() == kLiteRtOpCodeShloComposite &&
+          update.Inputs().size() == 7 && update.Outputs().size() == 2 &&
+          CompositeOpName(update) == "odml.cache_update";
+      if (update.Code() != kLiteRtOpCodeTflDynamicUpdateSlice &&
+          !composite_update) {
+        continue;
+      }
+      const Tensor k_cache = update.Inputs()[composite_update ? 3 : 0];
+      const auto info = in_place_caches_.find(k_cache.Get());
+      if (info == in_place_caches_.end() || info->second.op != update.Get() ||
+          info->second.partial_axis != 2 ||
+          !IsFp16StoredCacheType(k_cache.ElementType()) ||
+          k_cache.QTypeId() != kLiteRtQuantizationNone) {
+        continue;
+      }
+      const Tensor k_out = update.Outputs()[0];
+      const auto scores_op = SingleUser(k_out, 1);
+      if (!scores_op || !IsRuntimeBmm(*scores_op) ||
+          fused_attention_ops_.count(scores_op->Get()) != 0) {
+        continue;
+      }
+      const Tensor q = scores_op->Inputs()[0];
+      const Tensor scores = scores_op->Outputs()[0];
+      if (graph_outputs_.count(scores.Get()) != 0) {
+        continue;
+      }
+      auto q_type = q.RankedTensorType();
+      auto k_type = k_out.RankedTensorType();
+      auto scores_type = scores.RankedTensorType();
+      if (!q_type || !k_type || !scores_type) {
+        continue;
+      }
+      const auto q_dims = q_type->Layout().Dimensions();
+      const auto k_dims = k_type->Layout().Dimensions();
+      const auto scores_dims = scores_type->Layout().Dimensions();
+      if (q_dims.size() != 4 || k_dims.size() != 4 || scores_dims.size() != 4) {
+        continue;
+      }
+      const int32_t heads = q_dims[1];
+      const int32_t rows = q_dims[2];
+      const int32_t depth = q_dims[3];
+      const int32_t seq = k_dims[2];
+      if (q_dims[0] != 1 || heads < 1 || rows <= 16 || depth != 128 ||
+          seq < 1 || k_dims[0] != 1 || k_dims[1] != heads ||
+          k_dims[3] != depth || scores_dims[0] != 1 ||
+          scores_dims[1] != heads || scores_dims[2] != rows ||
+          scores_dims[3] != seq) {
+        continue;
+      }
+
+      // Optional RESHAPE([1, H, G*T, S] -> [1, H*G, T, S]).
+      Tensor cur = scores;
+      int32_t score_heads = heads;
+      int32_t tokens = rows;
+      std::optional<Op> scores_reshape_op;
+      const auto scores_uses = scores.Uses();
+      if (scores_uses.size() != 1) {
+        continue;
+      }
+      if (scores_uses[0].user.Code() == kLiteRtOpCodeTflReshape) {
+        const Op candidate = scores_uses[0].user;
+        if (candidate.Outputs().size() != 1 ||
+            graph_outputs_.count(candidate.Outputs()[0].Get()) != 0) {
+          continue;
+        }
+        auto rs_type = candidate.Outputs()[0].RankedTensorType();
+        if (!rs_type || rs_type->Layout().Rank() != 4) {
+          continue;
+        }
+        const auto rs_dims = rs_type->Layout().Dimensions();
+        if (rs_dims[0] != 1 || rs_dims[1] < heads || rs_dims[1] % heads != 0 ||
+            rs_dims[2] <= 1 || rs_dims[3] != seq ||
+            static_cast<int64_t>(rs_dims[1] / heads) * rs_dims[2] != rows) {
+          continue;
+        }
+        score_heads = rs_dims[1];
+        tokens = rs_dims[2];
+        scores_reshape_op = candidate;
+        cur = candidate.Outputs()[0];
+      }
+
+      // Optional ADD(cur, rel_bias_4d).
+      std::optional<Op> add_op;
+      std::optional<RelPosBiasMatch> rel_match;
+      const auto cur_uses = cur.Uses();
+      if (cur_uses.size() != 1) {
+        continue;
+      }
+      if (cur_uses[0].user.Code() == kLiteRtOpCodeTflAdd) {
+        const Op candidate = cur_uses[0].user;
+        if (candidate.Inputs().size() != 2 || candidate.Outputs().size() != 1 ||
+            !HasNoFusedActivation(candidate) ||
+            graph_outputs_.count(candidate.Outputs()[0].Get()) != 0) {
+          continue;
+        }
+        const size_t bias_arg = cur_uses[0].user_arg_ind == 0 ? 1 : 0;
+        const Tensor bias_4d = candidate.Inputs()[bias_arg];
+        if (!TensorHasShape(bias_4d, {1, score_heads, tokens, seq})) {
+          continue;
+        }
+        rel_match = MatchPrefillRelPosBias(bias_4d, score_heads, tokens, seq);
+        if (!rel_match.has_value()) {
+          continue;
+        }
+        add_op = candidate;
+        cur = candidate.Outputs()[0];
+      }
+
+      // SELECT_V2(bool_mask [1, 1, T, S], cur, fill <= -1e4).
+      const auto select_op = SingleUser(cur, 1);
+      if (!select_op || select_op->Code() != kLiteRtOpCodeTflSelectV2 ||
+          select_op->Inputs().size() != 3 || select_op->Outputs().size() != 1 ||
+          graph_outputs_.count(select_op->Outputs()[0].Get()) != 0 ||
+          !TensorHasShape(select_op->Outputs()[0],
+                          {1, score_heads, tokens, seq})) {
+        continue;
+      }
+      const Tensor mask = select_op->Inputs()[0];
+      const auto fill = ReadFloatScalar(select_op->Inputs()[2]);
+      if (!fill.has_value() || *fill > -1e4f ||
+          mask.ElementType() != litert::ElementType::Bool ||
+          !TensorHasShape(mask, {1, 1, tokens, seq})) {
+        continue;
+      }
+      cur = select_op->Outputs()[0];
+
+      // Optional CONCATENATION(cur, sink [1, H*G, T, 1], axis=3).
+      std::optional<Op> concat_op;
+      std::optional<Tensor> sink_tensor;
+      if (auto concat = SingleUser(cur, 0);
+          concat && concat->Code() == kLiteRtOpCodeTflConcatenation) {
+        int32_t axis = 0;
+        if (concat->Inputs().size() != 2 || concat->Outputs().size() != 1 ||
+            !HasNoFusedActivation(*concat) ||
+            concat->ctx()->get_concatenation_axis_option(
+                concat->Get(), &axis) != kLiteRtStatusOk ||
+            (axis != 3 && axis != -1) ||
+            graph_outputs_.count(concat->Outputs()[0].Get()) != 0) {
+          continue;
+        }
+        const Tensor sink_cand = concat->Inputs()[1];
+        if (!IsFloatLike(sink_cand.ElementType()) ||
+            sink_cand.QTypeId() != kLiteRtQuantizationNone ||
+            !TensorHasShape(sink_cand, {1, score_heads, tokens, 1}) ||
+            !TensorHasShape(concat->Outputs()[0],
+                            {1, score_heads, tokens, seq + 1})) {
+          continue;
+        }
+        concat_op = *concat;
+        sink_tensor = sink_cand;
+        cur = concat_op->Outputs()[0];
+      }
+
+      if (!rel_match.has_value() && !sink_tensor.has_value()) {
+        continue;
+      }
+
+      // SOFTMAX(beta == 1.0f).
+      const auto softmax_op = SingleUser(cur, 0);
+      float beta = 1.0f;
+      if (!softmax_op || softmax_op->Code() != kLiteRtOpCodeTflSoftmax ||
+          softmax_op->Outputs().size() != 1 ||
+          graph_outputs_.count(softmax_op->Outputs()[0].Get()) != 0 ||
+          softmax_op->ctx()->get_softmax_beta_option(
+              softmax_op->Get(), &beta) != kLiteRtStatusOk ||
+          beta != 1.0f) {
+        continue;
+      }
+      cur = softmax_op->Outputs()[0];
+
+      // SLICE([0,0,0,0], [1, H*G, T, seq]) when sink was concatenated.
+      std::optional<Op> slice_op;
+      if (concat_op.has_value()) {
+        slice_op = SingleUser(cur, 0);
+        if (!slice_op ||
+            !IsLastAxisSlice(*slice_op, score_heads, tokens, /*begin=*/0,
+                             seq) ||
+            graph_outputs_.count(slice_op->Outputs()[0].Get()) != 0) {
+          continue;
+        }
+        cur = slice_op->Outputs()[0];
+      }
+
+      // RESHAPE([1, H*G, T, S] -> [1, H, G*T, S]) when scores were reshaped.
+      std::optional<Op> probs_reshape_op;
+      if (scores_reshape_op.has_value()) {
+        probs_reshape_op = SingleUser(cur, 0);
+        if (!probs_reshape_op ||
+            probs_reshape_op->Code() != kLiteRtOpCodeTflReshape ||
+            probs_reshape_op->Outputs().size() != 1 ||
+            graph_outputs_.count(probs_reshape_op->Outputs()[0].Get()) != 0 ||
+            !TensorHasShape(probs_reshape_op->Outputs()[0],
+                            {1, heads, rows, seq})) {
+          continue;
+        }
+        cur = probs_reshape_op->Outputs()[0];
+      }
+
+      // values_op = runtime_bmm(probs, v_out).
+      const auto values_op = SingleUser(cur, 0);
+      if (!values_op || !IsRuntimeBmm(*values_op)) {
+        continue;
+      }
+      const Tensor v_out = values_op->Inputs()[1];
+      const Tensor output = values_op->Outputs()[0];
+      const auto value_info = in_place_outputs_.find(v_out.Get());
+      if (value_info == in_place_outputs_.end() ||
+          value_info->second.partial_axis != 3 ||
+          !value_info->second.transposed ||
+          !IsFp16StoredCacheType(v_out.ElementType()) ||
+          v_out.QTypeId() != kLiteRtQuantizationNone ||
+          !TensorHasShape(v_out, {1, heads, depth, seq}) ||
+          !TensorHasShape(output, {1, heads, rows, depth})) {
+        continue;
+      }
+
+      int32_t pos_window = 0;
+      std::optional<Tensor> pos_tensor;
+      if (rel_match.has_value()) {
+        pos_tensor = rel_match->pos;
+      }
+      if (auto win = MatchSlidingWindowFromBoolMask(
+              mask, rel_match.has_value() ? rel_match->dist.Get() : nullptr,
+              seq, tokens);
+          win.has_value()) {
+        pos_window = win->first;
+        if (!pos_tensor.has_value()) {
+          pos_tensor = win->second;
+        }
+      }
+
+      DecodeAttentionBlock block;
+      block.q = q.Get();
+      block.k_out = k_out.Get();
+      block.v_out = v_out.Get();
+      block.mask = mask.Get();
+      block.output = output;
+      block.fill = *fill;
+      if (rel_match.has_value()) {
+        block.rel_bias = rel_match->rel_table;
+      }
+      if (sink_tensor.has_value()) {
+        block.sink = *sink_tensor;
+      }
+      if (pos_tensor.has_value()) {
+        block.pos = *pos_tensor;
+      }
+      block.pos_window = pos_window;
+      block.prefill_bias = true;
+
+      const size_t index = attention_blocks_.size();
+      attention_blocks_.push_back(block);
+      fused_attention_ops_[scores_op->Get()] = index;
+      if (scores_reshape_op.has_value()) {
+        fused_attention_ops_[scores_reshape_op->Get()] = index;
+      }
+      if (add_op.has_value()) {
+        fused_attention_ops_[add_op->Get()] = index;
+      }
+      fused_attention_ops_[select_op->Get()] = index;
+      if (concat_op.has_value()) {
+        fused_attention_ops_[concat_op->Get()] = index;
+      }
+      fused_attention_ops_[softmax_op->Get()] = index;
+      if (slice_op.has_value()) {
+        fused_attention_ops_[slice_op->Get()] = index;
+      }
+      if (probs_reshape_op.has_value()) {
+        fused_attention_ops_[probs_reshape_op->Get()] = index;
+      }
+      fused_attention_ops_[values_op->Get()] = index;
+
+      if (rel_match.has_value()) {
+        for (LiteRtOp cand : rel_match->prune_ops) {
+          if (seen_candidates.insert(cand).second) {
+            prune_candidates.push_back(cand);
+          }
+        }
+      }
+      ++num_fused;
+      if (pos_window > 0) {
+        ++num_sliding;
+      } else {
+        ++num_global;
+      }
+    }
+
+    // Drop rel-bias transpose/reshape/gather/select and shared index/validity
+    // preamble ops when all of their consumers are fused or dropped.
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (LiteRtOp candidate : prune_candidates) {
+        if (unlowered_ops_.count(candidate) != 0) {
+          continue;
+        }
+        const Op op(subgraph.Context(), candidate);
+        if (op.Outputs().size() != 1 ||
+            graph_outputs_.count(op.Outputs()[0].Get()) != 0) {
+          continue;
+        }
+        bool dead = true;
+        for (const auto& use : op.Outputs()[0].Uses()) {
+          if (fused_attention_ops_.count(use.user.Get()) == 0 &&
+              unlowered_ops_.count(use.user.Get()) == 0) {
+            dead = false;
+            break;
+          }
+        }
+        if (dead) {
+          unlowered_ops_.insert(candidate);
+          changed = true;
+        }
+      }
+    }
+
+    if (num_fused != 0) {
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA TensorRT-RTX fusing %zu sink/rel-pos prefill "
+                 "attention blocks into the CUDA prefill attention plugin "
+                 "(%zu sliding, %zu global, %zu bias/preamble ops dropped)",
+                 num_fused, num_sliding, num_global,
+                 unlowered_ops_.size() - initial_unlowered);
+    }
+    return {};
+  }
+
   // The op that computes `tensor`, if `tensor` has no other reader than the
   // op's consumer.
   static std::optional<Op> SingleUseProducer(const Tensor& tensor) {
@@ -11816,6 +13186,12 @@ class TensorRtGraphBuilder {
         return {};
       }
     }
+    for (const auto& opt : {block.rel_bias, block.sink, block.pos}) {
+      if (opt.has_value() && !opt->HasWeights() &&
+          tensor_map_.find(opt->Get()) == tensor_map_.end()) {
+        return {};
+      }
+    }
     nvinfer1::ITensor* q = tensor_map_[block.q];
     if (q->getType() != nvinfer1::DataType::kHALF &&
         q->getType() != nvinfer1::DataType::kBF16) {
@@ -11844,6 +13220,63 @@ class TensorRtGraphBuilder {
                        tensor_map_[block.params], tokens,
                        static_cast<int32_t>(k_cache->getDimensions().d[2]),
                        block.causal));
+    }
+    const bool has_rel_bias = block.rel_bias.has_value();
+    const bool has_sink = block.sink.has_value();
+    const bool has_pos = block.pos.has_value();
+    const bool bias_mode = has_rel_bias || has_sink || has_pos;
+    nvinfer1::ITensor* rel_bias_tensor = nullptr;
+    if (has_rel_bias) {
+      LITERT_ASSIGN_OR_RETURN(rel_bias_tensor, GetTensor(*block.rel_bias));
+      if (rel_bias_tensor->getType() != q->getType()) {
+        LITERT_ASSIGN_OR_RETURN(rel_bias_tensor,
+                                AddCastTensor(rel_bias_tensor, q->getType()));
+      }
+      if (!block.prefill_bias) {
+        const nvinfer1::Dims rb_dims = rel_bias_tensor->getDimensions();
+        if (rb_dims.nbDims != 4 || rb_dims.d[0] != 1 ||
+            rb_dims.d[1] != q_dims_in.d[1] || rb_dims.d[2] != q_dims_in.d[2]) {
+          const nvinfer1::Dims target{4,
+                                      {1, q_dims_in.d[1], q_dims_in.d[2],
+                                       rb_dims.d[rb_dims.nbDims - 1]}};
+          LITERT_ASSIGN_OR_RETURN(rel_bias_tensor,
+                                  ReshapeTensor(rel_bias_tensor, target));
+        }
+      }
+    }
+    nvinfer1::ITensor* sink_tensor = nullptr;
+    if (has_sink) {
+      LITERT_ASSIGN_OR_RETURN(sink_tensor, GetTensor(*block.sink));
+      if (sink_tensor->getType() != q->getType()) {
+        LITERT_ASSIGN_OR_RETURN(sink_tensor,
+                                AddCastTensor(sink_tensor, q->getType()));
+      }
+      if (block.prefill_bias) {
+        const nvinfer1::Dims s_dims = sink_tensor->getDimensions();
+        if (s_dims.nbDims != 4 || s_dims.d[0] != 1 ||
+            s_dims.d[1] != q_dims_in.d[1] || s_dims.d[2] != q_dims_in.d[2] ||
+            s_dims.d[3] != 1) {
+          const nvinfer1::Dims target{4,
+                                      {1, q_dims_in.d[1], q_dims_in.d[2], 1}};
+          LITERT_ASSIGN_OR_RETURN(sink_tensor,
+                                  ReshapeTensor(sink_tensor, target));
+        }
+      }
+    }
+    nvinfer1::ITensor* pos_tensor = nullptr;
+    if (has_pos) {
+      LITERT_ASSIGN_OR_RETURN(pos_tensor, GetTensor(*block.pos));
+      if (pos_tensor->getType() != nvinfer1::DataType::kINT32) {
+        LITERT_ASSIGN_OR_RETURN(
+            pos_tensor, AddCastTensor(pos_tensor, nvinfer1::DataType::kINT32));
+      }
+      const int64_t expected_pos_len =
+          block.prefill_bias ? mask_in->getDimensions().d[2] : 1;
+      const nvinfer1::Dims p_dims = pos_tensor->getDimensions();
+      if (p_dims.nbDims != 1 || p_dims.d[0] != expected_pos_len) {
+        const nvinfer1::Dims target{1, {expected_pos_len}};
+        LITERT_ASSIGN_OR_RETURN(pos_tensor, ReshapeTensor(pos_tensor, target));
+      }
     }
     // A windowed block keeps the full caches and mask: the plugin reads
     // `window` keys from the start it is handed as a fifth input.
@@ -11882,25 +13315,39 @@ class TensorRtGraphBuilder {
         LITERT_ASSIGN_OR_RETURN(
             mask, ConcatTensors(std::move(copies), 2, "the attention mask"));
       }
+      const int32_t plugin_window = bias_mode ? block.pos_window : window;
       TrtPtr<nvinfer1::IPluginV3> plugin(CreateDecodeAttentionPlugin(
           block.fill, new_keys,
-          block.int8_cache.has_value() ? &*block.int8_cache : nullptr, window,
-          /*row_tokens=*/shared ? t : 0));
+          block.int8_cache.has_value() ? &*block.int8_cache : nullptr,
+          plugin_window, /*row_tokens=*/shared ? t : 0, has_rel_bias, has_sink,
+          has_pos));
       if (!plugin) {
         return Error(kLiteRtStatusErrorCompilation,
                      "Failed to create CUDA decode attention plugin");
       }
       std::vector<nvinfer1::ITensor*> inputs = {grouped_q, k_cache, v_cache,
                                                 mask};
-      if (window_start != nullptr) {
-        inputs.push_back(window_start);
-      }
-      if (new_keys) {
-        for (LiteRtTensor fresh : {block.k_new, block.v_new}) {
-          LITERT_ASSIGN_OR_RETURN(
-              auto* rows,
-              AddCastTensor(tensor_map_[fresh], nvinfer1::DataType::kHALF));
-          inputs.push_back(rows);
+      if (bias_mode) {
+        if (rel_bias_tensor != nullptr) {
+          inputs.push_back(rel_bias_tensor);
+        }
+        if (sink_tensor != nullptr) {
+          inputs.push_back(sink_tensor);
+        }
+        if (pos_tensor != nullptr) {
+          inputs.push_back(pos_tensor);
+        }
+      } else {
+        if (window_start != nullptr) {
+          inputs.push_back(window_start);
+        }
+        if (new_keys) {
+          for (LiteRtTensor fresh : {block.k_new, block.v_new}) {
+            LITERT_ASSIGN_OR_RETURN(
+                auto* rows,
+                AddCastTensor(tensor_map_[fresh], nvinfer1::DataType::kHALF));
+            inputs.push_back(rows);
+          }
         }
       }
       auto* layer = tensorrt_rtx_1_5_0_99::AddPluginV3(*network_, inputs.data(),
@@ -11909,8 +13356,9 @@ class TensorRtGraphBuilder {
         return Error(kLiteRtStatusErrorCompilation,
                      "Failed to add CUDA decode attention plugin layer");
       }
-      const char* name =
-          new_keys ? "cuda_prefill_attention" : "cuda_decode_attention";
+      const char* name = (new_keys || block.prefill_bias)
+                             ? "cuda_prefill_attention"
+                             : "cuda_decode_attention";
       layer->setName(KeepName(UniqueName(name)));
       auto* out = layer->getOutput(0);
       out->setName(KeepName(UniqueName(name)));
@@ -11924,8 +13372,8 @@ class TensorRtGraphBuilder {
     };
 
     nvinfer1::ITensor* out = nullptr;
-    const bool plain_block =
-        !new_keys && !block.int8_cache.has_value() && !block.window.has_value();
+    const bool plain_block = !new_keys && !block.int8_cache.has_value() &&
+                             !block.window.has_value() && !bias_mode;
     std::optional<AttentionRowPlan> plan;
     if (plain_block && block.group * tokens > 16) {
       plan = PlanAttentionRows(
@@ -21140,6 +22588,550 @@ class TensorRtGraphBuilder {
     }
   }
 
+  struct LazyFanoutBmmGroup {
+    std::optional<Tensor> weights;  // [..., N, K]
+    std::optional<Tensor> basis;    // [..., K, D]
+    int64_t n = 0;
+    int64_t k = 0;
+    int64_t d = 0;
+    nvinfer1::DataType out_type = nvinfer1::DataType::kFLOAT;
+    // Shape of a single N-slice right before any post-BMM TRANSPOSE.
+    nvinfer1::Dims pre_transpose_slice_dims{};
+    bool has_transpose = false;
+    nvinfer1::Permutation transpose_perm{};
+  };
+
+  struct LazyFanoutSlice {
+    size_t group_index = 0;
+    int64_t slice_index = 0;
+    nvinfer1::Dims output_dims{};
+  };
+
+  bool IsOpClaimedByPriorPass(LiteRtOp op) const {
+    return unlowered_ops_.count(op) != 0 ||
+           fused_attention_ops_.count(op) != 0 ||
+           gdn_anchor_ops_.count(op) != 0 ||
+           fused_gdb_anchor_ops_.count(op) != 0 ||
+           hc_mix_anchor_ops_.count(op) != 0 ||
+           ple_tail_anchor_ops_.count(op) != 0 ||
+           quant_regions_.count(op) != 0 || moe_plans_.count(op) != 0 ||
+           gemv_group_slices_.count(op) != 0 ||
+           windowed_by_scores_.count(op) != 0 ||
+           windowed_by_select_.count(op) != 0 ||
+           windowed_by_values_.count(op) != 0;
+  }
+
+  // Matches large (>= 32 MiB) low-rank fan-out BATCH_MATMULs ([..., N, K] @
+  // [..., K, D] with 1 <= K <= 4, !adj_x, !adj_y) followed by optional
+  // single-consumer RESHAPE/TRANSPOSE ops and ONLY static single-slice SLICE
+  // consumers along N (each optionally followed by a single-consumer RESHAPE).
+  // Marks the BMM, intermediates, and slices unlowered so GetTensor emits each
+  // slice lazily at its actual downstream consumer as an FP32-accumulated
+  // K-term weighted sum.
+  Expected<void> FindLazySliceFanoutBmmBlocks(const Subgraph& subgraph) {
+    if (!LazySliceFanoutBmmEnabled()) {
+      return {};
+    }
+    constexpr int64_t kMaxFanoutK = 4;
+    constexpr int64_t kMinFanoutBytes = int64_t{32} << 20;
+
+    size_t matched_blocks = 0;
+    size_t matched_slices = 0;
+    for (const auto& op : subgraph.Ops()) {
+      if (op_order_.count(op.Get()) == 0 || IsOpClaimedByPriorPass(op.Get()) ||
+          op.Code() != kLiteRtOpCodeTflBatchMatmul || op.Inputs().size() != 2 ||
+          op.Outputs().size() != 1) {
+        continue;
+      }
+      if (IsOneHotTableLookupProduct(op)) {
+        continue;
+      }
+      bool adj_x = false;
+      bool adj_y = false;
+      LITERT_RETURN_IF_ERROR(
+          op.ctx()->get_batch_matmul_adj_x_option(op.Get(), &adj_x));
+      LITERT_RETURN_IF_ERROR(
+          op.ctx()->get_batch_matmul_adj_y_option(op.Get(), &adj_y));
+      if (adj_x || adj_y) {
+        continue;
+      }
+
+      const Tensor lhs = op.Inputs()[0];
+      const Tensor rhs = op.Inputs()[1];
+      const Tensor bmm_out = op.Outputs()[0];
+      if (transposed_caches_.count(lhs.Get()) != 0 ||
+          transposed_caches_.count(rhs.Get()) != 0 ||
+          quant_outputs_.count(lhs.Get()) != 0 ||
+          quant_outputs_.count(rhs.Get()) != 0 ||
+          graph_outputs_.count(bmm_out.Get()) != 0 ||
+          !IsFloatLike(lhs.ElementType()) || !IsFloatLike(rhs.ElementType()) ||
+          !IsFloatLike(bmm_out.ElementType()) ||
+          lhs.QTypeId() != kLiteRtQuantizationNone ||
+          rhs.QTypeId() != kLiteRtQuantizationNone ||
+          bmm_out.QTypeId() != kLiteRtQuantizationNone) {
+        continue;
+      }
+
+      auto lhs_type = lhs.RankedTensorType();
+      auto rhs_type = rhs.RankedTensorType();
+      auto out_type = bmm_out.RankedTensorType();
+      if (!lhs_type || !rhs_type || !out_type) {
+        continue;
+      }
+      const auto lhs_dims = lhs_type->Layout().Dimensions();
+      const auto rhs_dims = rhs_type->Layout().Dimensions();
+      const auto out_dims = out_type->Layout().Dimensions();
+      const int lhs_rank = static_cast<int>(lhs_dims.size());
+      const int rhs_rank = static_cast<int>(rhs_dims.size());
+      const int out_rank = static_cast<int>(out_dims.size());
+      if (lhs_rank < 2 || rhs_rank < 2 ||
+          out_rank != std::max(lhs_rank, rhs_rank) ||
+          out_rank > nvinfer1::Dims::MAX_DIMS) {
+        continue;
+      }
+      auto all_positive = [](absl::Span<const int32_t> dims) {
+        for (int32_t d : dims) {
+          if (d <= 0) return false;
+        }
+        return true;
+      };
+      if (!all_positive(lhs_dims) || !all_positive(rhs_dims) ||
+          !all_positive(out_dims)) {
+        continue;
+      }
+      const int64_t n = lhs_dims[lhs_rank - 2];
+      const int64_t k = lhs_dims[lhs_rank - 1];
+      const int64_t d = rhs_dims[rhs_rank - 1];
+      if (k < 1 || k > kMaxFanoutK || n < 2 || rhs_dims[rhs_rank - 2] != k ||
+          out_dims[out_rank - 2] != n || out_dims[out_rank - 1] != d) {
+        continue;
+      }
+      bool batch_ok = true;
+      int64_t batch_product = 1;
+      for (int b = 0; b < out_rank - 2; ++b) {
+        const int64_t lb =
+            b < out_rank - lhs_rank ? 1 : lhs_dims[b - (out_rank - lhs_rank)];
+        const int64_t rb =
+            b < out_rank - rhs_rank ? 1 : rhs_dims[b - (out_rank - rhs_rank)];
+        if ((lb != rb && lb != 1 && rb != 1) ||
+            std::max(lb, rb) != out_dims[b]) {
+          batch_ok = false;
+          break;
+        }
+        if (batch_product > std::numeric_limits<int64_t>::max() / out_dims[b]) {
+          batch_ok = false;
+          break;
+        }
+        batch_product *= out_dims[b];
+      }
+      if (!batch_ok) {
+        continue;
+      }
+
+      auto elem_bytes_or = ElementByteSize(bmm_out.ElementType());
+      auto trt_out_type = ConvertDataType(bmm_out.ElementType());
+      if (!elem_bytes_or || !trt_out_type) {
+        continue;
+      }
+      const int64_t active_elem_bytes =
+          Fp16ActivationsEnabled() ? 2 : static_cast<int64_t>(*elem_bytes_or);
+      const int64_t nd = n * d;
+      if (batch_product >
+              std::numeric_limits<int64_t>::max() / std::max<int64_t>(nd, 1) ||
+          batch_product * nd >
+              std::numeric_limits<int64_t>::max() / active_elem_bytes) {
+        continue;
+      }
+      const int64_t out_bytes = batch_product * nd * active_elem_bytes;
+      if (out_bytes < kMinFanoutBytes) {
+        continue;
+      }
+
+      // Walk optional single-consumer RESHAPE (before any TRANSPOSE) and
+      // TRANSPOSE ops on the fan-out tensor.
+      Tensor cur_tensor = bmm_out;
+      std::vector<int32_t> cur_dims(out_dims.begin(), out_dims.end());
+      int n_axis = out_rank - 2;
+      bool has_transpose = false;
+      nvinfer1::Permutation transpose_perm{};
+      nvinfer1::Dims pre_transpose_slice_dims{};
+      pre_transpose_slice_dims.nbDims = out_rank;
+      for (int a = 0; a < out_rank; ++a) {
+        pre_transpose_slice_dims.d[a] = (a == n_axis) ? 1 : cur_dims[a];
+      }
+      std::vector<LiteRtOp> ops_to_unlower = {op.Get()};
+      while (true) {
+        const auto uses = cur_tensor.Uses();
+        if (uses.size() != 1) {
+          break;
+        }
+        const Op next_op = uses[0].user;
+        if (uses[0].user_arg_ind != 0 || op_order_.count(next_op.Get()) == 0 ||
+            IsOpClaimedByPriorPass(next_op.Get()) ||
+            next_op.Outputs().size() != 1) {
+          break;
+        }
+        const Tensor next_out = next_op.Outputs()[0];
+        if (graph_outputs_.count(next_out.Get()) != 0) {
+          break;
+        }
+        auto next_type = next_out.RankedTensorType();
+        if (!next_type) {
+          break;
+        }
+        const auto next_dims = next_type->Layout().Dimensions();
+        const int next_rank = static_cast<int>(next_dims.size());
+        if (next_rank < 2 || next_rank > nvinfer1::Dims::MAX_DIMS ||
+            !all_positive(next_dims)) {
+          break;
+        }
+        if (next_op.Code() == kLiteRtOpCodeTflReshape && !has_transpose) {
+          if (next_dims[next_rank - 2] != n || next_dims[next_rank - 1] != d) {
+            break;
+          }
+          int64_t next_batch = 1;
+          bool overflow = false;
+          for (int b = 0; b < next_rank - 2; ++b) {
+            if (next_batch >
+                std::numeric_limits<int64_t>::max() / next_dims[b]) {
+              overflow = true;
+              break;
+            }
+            next_batch *= next_dims[b];
+          }
+          if (overflow || next_batch != batch_product) {
+            break;
+          }
+          cur_dims.assign(next_dims.begin(), next_dims.end());
+          n_axis = next_rank - 2;
+          pre_transpose_slice_dims.nbDims = next_rank;
+          for (int a = 0; a < next_rank; ++a) {
+            pre_transpose_slice_dims.d[a] = (a == n_axis) ? 1 : cur_dims[a];
+          }
+          ops_to_unlower.push_back(next_op.Get());
+          cur_tensor = next_out;
+          continue;
+        }
+        if (next_op.Code() == kLiteRtOpCodeTflTranspose &&
+            next_op.Inputs().size() == 2) {
+          auto perm = ReadInt32Constant(next_op.Inputs()[1]);
+          const int cur_rank = static_cast<int>(cur_dims.size());
+          if (!perm || static_cast<int>(perm->size()) != cur_rank ||
+              next_rank != cur_rank) {
+            break;
+          }
+          std::array<bool, nvinfer1::Dims::MAX_DIMS> seen{};
+          bool perm_ok = true;
+          int new_n_axis = -1;
+          for (int a = 0; a < cur_rank; ++a) {
+            const int p = (*perm)[a];
+            if (p < 0 || p >= cur_rank || seen[p] ||
+                next_dims[a] != cur_dims[p]) {
+              perm_ok = false;
+              break;
+            }
+            seen[p] = true;
+            if (p == n_axis) {
+              new_n_axis = a;
+            }
+          }
+          if (!perm_ok || new_n_axis < 0) {
+            break;
+          }
+          nvinfer1::Permutation composed{};
+          if (!has_transpose) {
+            for (int a = 0; a < cur_rank; ++a) {
+              composed.order[a] = (*perm)[a];
+            }
+          } else {
+            for (int a = 0; a < cur_rank; ++a) {
+              composed.order[a] = transpose_perm.order[(*perm)[a]];
+            }
+          }
+          transpose_perm = composed;
+          has_transpose = true;
+          cur_dims.assign(next_dims.begin(), next_dims.end());
+          n_axis = new_n_axis;
+          ops_to_unlower.push_back(next_op.Get());
+          cur_tensor = next_out;
+          continue;
+        }
+        break;
+      }
+
+      // Every consumer of `cur_tensor` must be a static single-slice SLICE
+      // along `n_axis`, with no graph-output or direct-tensor_map consumers.
+      const auto fanout_uses = cur_tensor.Uses();
+      if (fanout_uses.empty() || graph_outputs_.count(cur_tensor.Get()) != 0) {
+        continue;
+      }
+      struct PendingSlice {
+        LiteRtTensor target_tensor = nullptr;
+        int64_t slice_index = 0;
+        nvinfer1::Dims output_dims{};
+        std::vector<LiteRtOp> slice_ops;
+      };
+      std::vector<PendingSlice> pending_slices;
+      pending_slices.reserve(fanout_uses.size());
+      bool all_slices_ok = true;
+      const int cur_rank = static_cast<int>(cur_dims.size());
+      for (const auto& use : fanout_uses) {
+        const Op slice_op = use.user;
+        if (use.user_arg_ind != 0 || op_order_.count(slice_op.Get()) == 0 ||
+            IsOpClaimedByPriorPass(slice_op.Get()) ||
+            slice_op.Code() != kLiteRtOpCodeTflSlice ||
+            slice_op.Inputs().size() != 3 || slice_op.Outputs().size() != 1) {
+          all_slices_ok = false;
+          break;
+        }
+        auto begin = ReadInt32Constant(slice_op.Inputs()[1]);
+        auto size = ReadInt32Constant(slice_op.Inputs()[2]);
+        const Tensor slice_out = slice_op.Outputs()[0];
+        auto slice_out_type = slice_out.RankedTensorType();
+        if (!begin || static_cast<int>(begin->size()) != cur_rank || !size ||
+            static_cast<int>(size->size()) != cur_rank || !slice_out_type ||
+            graph_outputs_.count(slice_out.Get()) != 0) {
+          all_slices_ok = false;
+          break;
+        }
+        const auto slice_out_dims = slice_out_type->Layout().Dimensions();
+        if (static_cast<int>(slice_out_dims.size()) != cur_rank) {
+          all_slices_ok = false;
+          break;
+        }
+        bool slice_dims_ok = true;
+        for (int a = 0; a < cur_rank; ++a) {
+          if ((*begin)[a] < 0 || (*begin)[a] >= cur_dims[a]) {
+            slice_dims_ok = false;
+            break;
+          }
+          const int32_t resolved_size =
+              (*size)[a] == -1 ? cur_dims[a] - (*begin)[a] : (*size)[a];
+          if (resolved_size != slice_out_dims[a]) {
+            slice_dims_ok = false;
+            break;
+          }
+          if (a == n_axis) {
+            if ((*begin)[a] >= n || slice_out_dims[a] != 1) {
+              slice_dims_ok = false;
+              break;
+            }
+          } else {
+            if ((*begin)[a] != 0 || slice_out_dims[a] != cur_dims[a]) {
+              slice_dims_ok = false;
+              break;
+            }
+          }
+        }
+        if (!slice_dims_ok) {
+          all_slices_ok = false;
+          break;
+        }
+
+        // Fold an optional single-consumer post-slice RESHAPE (e.g.
+        // [1, T, 1, D] -> [1, T, D]) so lazy materialization happens at the
+        // actual downstream layer rather than immediately after SLICE.
+        Tensor target_tensor = slice_out;
+        auto target_dims_or = ConvertDims(*slice_out_type);
+        if (!target_dims_or) {
+          all_slices_ok = false;
+          break;
+        }
+        nvinfer1::Dims target_dims = *target_dims_or;
+        std::vector<LiteRtOp> slice_ops = {slice_op.Get()};
+        const auto slice_uses = slice_out.Uses();
+        if (slice_uses.size() == 1 && slice_uses[0].user_arg_ind == 0) {
+          const Op post_op = slice_uses[0].user;
+          if (post_op.Code() == kLiteRtOpCodeTflReshape &&
+              op_order_.count(post_op.Get()) != 0 &&
+              !IsOpClaimedByPriorPass(post_op.Get()) &&
+              post_op.Outputs().size() == 1 &&
+              graph_outputs_.count(post_op.Outputs()[0].Get()) == 0) {
+            auto post_type = post_op.Outputs()[0].RankedTensorType();
+            if (post_type && all_positive(post_type->Layout().Dimensions())) {
+              auto post_dims = ConvertDims(*post_type);
+              if (post_dims) {
+                target_tensor = post_op.Outputs()[0];
+                target_dims = *post_dims;
+                slice_ops.push_back(post_op.Get());
+              }
+            }
+          }
+        }
+        // Ensure no consumer reads `tensor_map_` directly (bypassing GetTensor)
+        // and the target tensor is not already registered or a graph output.
+        if (graph_outputs_.count(target_tensor.Get()) != 0 ||
+            lazy_fanout_slices_.count(target_tensor.Get()) != 0) {
+          all_slices_ok = false;
+          break;
+        }
+        for (const auto& consumer : target_tensor.Uses()) {
+          if (fused_attention_ops_.count(consumer.user.Get()) != 0 ||
+              gdn_anchor_ops_.count(consumer.user.Get()) != 0) {
+            all_slices_ok = false;
+            break;
+          }
+        }
+        if (!all_slices_ok) {
+          break;
+        }
+        pending_slices.push_back({target_tensor.Get(), (*begin)[n_axis],
+                                  target_dims, std::move(slice_ops)});
+      }
+      if (!all_slices_ok || pending_slices.empty()) {
+        continue;
+      }
+
+      const size_t group_index = lazy_fanout_bmm_groups_.size();
+      LazyFanoutBmmGroup group;
+      group.weights = lhs;
+      group.basis = rhs;
+      group.n = n;
+      group.k = k;
+      group.d = d;
+      group.out_type =
+          Fp16ActivationsEnabled() ? ModeFloatType() : *trt_out_type;
+      group.pre_transpose_slice_dims = pre_transpose_slice_dims;
+      group.has_transpose = has_transpose;
+      group.transpose_perm = transpose_perm;
+      lazy_fanout_bmm_groups_.push_back(std::move(group));
+
+      unlowered_ops_.insert(ops_to_unlower.begin(), ops_to_unlower.end());
+      for (const PendingSlice& s : pending_slices) {
+        unlowered_ops_.insert(s.slice_ops.begin(), s.slice_ops.end());
+        lazy_fanout_slices_.emplace(
+            s.target_tensor,
+            LazyFanoutSlice{group_index, s.slice_index, s.output_dims});
+      }
+      ++matched_blocks;
+      matched_slices += pending_slices.size();
+    }
+    if (matched_blocks > 0) {
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA TensorRT-RTX lazy-slice fan-out BATCH_MATMUL: "
+                 "deferred %zu blocks (%zu slices)",
+                 matched_blocks, matched_slices);
+    }
+    return {};
+  }
+
+  Expected<nvinfer1::ITensor*> MaterializeLazyFanoutSlice(
+      const Tensor& tensor, const LazyFanoutSlice& entry) {
+    const LazyFanoutBmmGroup& group =
+        lazy_fanout_bmm_groups_[entry.group_index];
+    LITERT_ASSIGN_OR_RETURN(auto* lhs, GetTensor(*group.weights));
+    LITERT_ASSIGN_OR_RETURN(auto* rhs, GetTensor(*group.basis));
+    const int target_rank =
+        std::max(lhs->getDimensions().nbDims, rhs->getDimensions().nbDims);
+    LITERT_ASSIGN_OR_RETURN(lhs, ExpandRankForElementwise(lhs, target_rank));
+    LITERT_ASSIGN_OR_RETURN(rhs, ExpandRankForElementwise(rhs, target_rank));
+
+    const nvinfer1::Dims lhs_dims = lhs->getDimensions();
+    const nvinfer1::Dims rhs_dims = rhs->getDimensions();
+    nvinfer1::Dims stride{};
+    stride.nbDims = target_rank;
+    for (int a = 0; a < target_rank; ++a) {
+      stride.d[a] = 1;
+    }
+
+    nvinfer1::ITensor* acc = nullptr;
+    for (int64_t k = 0; k < group.k; ++k) {
+      nvinfer1::Dims w_start{};
+      nvinfer1::Dims w_size{};
+      w_start.nbDims = target_rank;
+      w_size.nbDims = target_rank;
+      for (int a = 0; a < target_rank - 2; ++a) {
+        w_start.d[a] = 0;
+        w_size.d[a] = lhs_dims.d[a];
+      }
+      w_start.d[target_rank - 2] = entry.slice_index;
+      w_size.d[target_rank - 2] = 1;
+      w_start.d[target_rank - 1] = k;
+      w_size.d[target_rank - 1] = 1;
+
+      auto* w_slice = network_->addSlice(*lhs, w_start, w_size, stride);
+      if (w_slice == nullptr || w_slice->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add lazy fan-out weight slice layer");
+      }
+
+      nvinfer1::Dims b_start{};
+      nvinfer1::Dims b_size{};
+      b_start.nbDims = target_rank;
+      b_size.nbDims = target_rank;
+      for (int a = 0; a < target_rank - 2; ++a) {
+        b_start.d[a] = 0;
+        b_size.d[a] = rhs_dims.d[a];
+      }
+      b_start.d[target_rank - 2] = k;
+      b_size.d[target_rank - 2] = 1;
+      b_start.d[target_rank - 1] = 0;
+      b_size.d[target_rank - 1] = group.d;
+
+      auto* b_slice = network_->addSlice(*rhs, b_start, b_size, stride);
+      if (b_slice == nullptr || b_slice->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add lazy fan-out basis slice layer");
+      }
+
+      // Accumulate the K-term dot product in FP32 to match matrix-multiply
+      // accumulation precision; Myelin fuses the casts into one pointwise
+      // kernel with no FP32 activation buffer.
+      LITERT_ASSIGN_OR_RETURN(
+          auto* w_f32,
+          AddCastTensor(w_slice->getOutput(0), nvinfer1::DataType::kFLOAT));
+      LITERT_ASSIGN_OR_RETURN(
+          auto* b_f32,
+          AddCastTensor(b_slice->getOutput(0), nvinfer1::DataType::kFLOAT));
+      auto* prod = network_->addElementWise(
+          *w_f32, *b_f32, nvinfer1::ElementWiseOperation::kPROD);
+      if (prod == nullptr || prod->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add lazy fan-out product layer");
+      }
+      if (acc == nullptr) {
+        acc = prod->getOutput(0);
+      } else {
+        auto* sum = network_->addElementWise(
+            *acc, *prod->getOutput(0), nvinfer1::ElementWiseOperation::kSUM);
+        if (sum == nullptr || sum->getOutput(0) == nullptr) {
+          return Error(kLiteRtStatusErrorCompilation,
+                       "Failed to add lazy fan-out sum layer");
+        }
+        acc = sum->getOutput(0);
+      }
+    }
+
+    LITERT_ASSIGN_OR_RETURN(acc, AddCastTensor(acc, group.out_type));
+
+    auto dims_equal = [](const nvinfer1::Dims& a, const nvinfer1::Dims& b) {
+      if (a.nbDims != b.nbDims) return false;
+      for (int i = 0; i < a.nbDims; ++i) {
+        if (a.d[i] != b.d[i]) return false;
+      }
+      return true;
+    };
+    if (group.has_transpose) {
+      if (!dims_equal(acc->getDimensions(), group.pre_transpose_slice_dims)) {
+        LITERT_ASSIGN_OR_RETURN(
+            acc, ReshapeTensor(acc, group.pre_transpose_slice_dims));
+      }
+      auto* transpose = network_->addShuffle(*acc);
+      if (transpose == nullptr || transpose->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add lazy fan-out transpose layer");
+      }
+      transpose->setFirstTranspose(group.transpose_perm);
+      acc = transpose->getOutput(0);
+    }
+    if (!dims_equal(acc->getDimensions(), entry.output_dims)) {
+      LITERT_ASSIGN_OR_RETURN(acc, ReshapeTensor(acc, entry.output_dims));
+    }
+    LITERT_RETURN_IF_ERROR(SetOutputTensor(tensor, acc));
+    return lowering_exact_fp32_ ? exact_fp32_map_[tensor.Get()]
+                                : tensor_map_[tensor.Get()];
+  }
+
   Expected<void> LowerOp(const Op& op) {
     const bool prev_fp32_chain = lowering_fp32_chain_;
     if (Fp16ActivationsEnabled() && fp32_chain_ops_.count(op.Get()) != 0) {
@@ -21613,6 +23605,10 @@ class TensorRtGraphBuilder {
   std::vector<QuantGlue> quant_glues_;
   std::vector<QuantQkvRope> quant_qkv_ropes_;
   std::vector<QuantHead> quant_heads_;
+  // Large low-rank fan-out BATCH_MATMULs whose single-slice consumers are
+  // materialized lazily at each consumer (FindLazySliceFanoutBmmBlocks).
+  std::vector<LazyFanoutBmmGroup> lazy_fanout_bmm_groups_;
+  std::unordered_map<LiteRtTensor, LazyFanoutSlice> lazy_fanout_slices_;
 
   // Experimental, inert unless LITERT_NVIDIA_MEGAKERNEL is set: the decode
   // megakernel's lowering, as members of this builder.

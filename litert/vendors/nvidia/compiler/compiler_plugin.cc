@@ -91,7 +91,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 59;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 62;
 
 enum class PartitionPolicy {
   kDefault,
@@ -810,6 +810,15 @@ std::string BuildCompilerSdkVersion() {
       litert::nvidia::kAdaptiveAuxStreamsVariable,
       // =0: keep BF16 MoE router chain instead of FP32.
       "LITERT_NVIDIA_TENSORRT_FP32_ROUTER",
+      // =0: keep unfused decode attention for blocks with relative-position
+      // bias and/or softmax sink logits.
+      "LITERT_NVIDIA_TENSORRT_FUSE_SINK_REL_POS_DECODE_ATTENTION",
+      // =0: keep unfused prefill attention for depth-128 blocks with
+      // relative-position bias and/or softmax sink logits.
+      "LITERT_NVIDIA_TENSORRT_FUSE_SINK_REL_POS_PREFILL_ATTENTION",
+      // =0: materialize large low-rank fan-out BATCH_MATMULs upfront instead
+      // of computing single-slice consumers lazily.
+      "LITERT_NVIDIA_TENSORRT_LAZY_SLICE_FANOUT_BMM",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {

@@ -61,10 +61,24 @@ namespace litert::nvidia {
 // kernel for the KV heads, which reads each cache once
 // (LiteRtNvidiaLaunchGlobalAttentionHeads in trtllm/global_attention.h). Its
 // workspace is that of the 16-row launches such tokens used to take.
+// With `has_rel_bias`, `has_sink`, or `has_pos` (FP16 caches only, mutually
+// exclusive with `new_keys`, `int8_cache`, and `row_tokens`) the plugin
+// accepts optional trailing inputs in fixed order after `mask`:
+//   - Decode mode (`rows <= 16`, `D in {128, 256, 512}`, `pos` [1]):
+//     `rel_bias` [1, H, rows, rel_len], `sink` [1, H, rows, 1], `pos` [1].
+//   - Prefill tiled mode (`rows > 16` or `pos` [tokens] with `tokens > 1`,
+//     `D == 128`, `rows % tokens == 0`, 0 bytes workspace):
+//     `rel_bias` [1, tokens, H * (rows / tokens), rel_len],
+//     `sink` [1, H, rows, 1], `pos` [tokens] int32.
+//   In both modes `pos` is required when `has_rel_bias` or `window != 0` is
+//   set; with `window != 0`, keys outside
+//   `[max(0, pos[t] - window + 1), min(S, max(0, pos[t] + 1)))` are skipped
+//   before reading the caches or bias table.
 nvinfer1::IPluginV3* CreateDecodeAttentionPlugin(
     float fill, bool new_keys = false,
     const LiteRtNvidiaInt8CacheParams* int8_cache = nullptr, int32_t window = 0,
-    int32_t row_tokens = 0) noexcept;
+    int32_t row_tokens = 0, bool has_rel_bias = false, bool has_sink = false,
+    bool has_pos = false) noexcept;
 
 // Whether the KV heads of a block that runs the tiled kernel share one launch
 // where they can: 1 yes, 0 no, -1 (the initial state) what

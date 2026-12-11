@@ -1175,5 +1175,192 @@ TEST_F(DecodeAttentionPluginTest, RejectsNewKeyInputs) {
   EXPECT_NE(runtime_->onShapeChange(inputs.data(), 6, &output_, 1), 0);
 }
 
+TEST_F(DecodeAttentionPluginTest, BiasSinkAndPosModeDescriptorsAndWorkspace) {
+  const LiteRtNvidiaInt8CacheParams int8 = {0.01f, 0, 0.02f, 0,
+                                            /*value_columns=*/true};
+  // Invalid combinations must be rejected at creation time.
+  EXPECT_EQ(CreateDecodeAttentionPlugin(-1.0e4f, /*new_keys=*/false, nullptr,
+                                        /*window=*/0, /*row_tokens=*/0,
+                                        /*has_rel_bias=*/true,
+                                        /*has_sink=*/false, /*has_pos=*/false),
+            nullptr);
+  EXPECT_EQ(CreateDecodeAttentionPlugin(-1.0e4f, false, nullptr, /*window=*/64,
+                                        0, false, /*has_sink=*/true,
+                                        /*has_pos=*/false),
+            nullptr);
+  EXPECT_EQ(CreateDecodeAttentionPlugin(-1.0e4f, /*new_keys=*/true, nullptr, 0,
+                                        0, false, /*has_sink=*/true, false),
+            nullptr);
+  EXPECT_EQ(CreateDecodeAttentionPlugin(-1.0e4f, false, &int8, 0, 0, false,
+                                        /*has_sink=*/true, false),
+            nullptr);
+  EXPECT_EQ(CreateDecodeAttentionPlugin(-1.0e4f, false, nullptr, 0,
+                                        /*row_tokens=*/4, false,
+                                        /*has_sink=*/true, false),
+            nullptr);
+  EXPECT_EQ(CreateDecodeAttentionPlugin(-1.0e4f, false, nullptr, /*window=*/-1,
+                                        0, false, false, /*has_pos=*/true),
+            nullptr);
+
+  // Full Inkling sliding mode: rel_bias + sink + pos + window=1024.
+  plugin_.reset(CreateDecodeAttentionPlugin(
+      -1.0e4f, /*new_keys=*/false, nullptr, /*window=*/1024, /*row_tokens=*/0,
+      /*has_rel_bias=*/true, /*has_sink=*/true, /*has_pos=*/true));
+  ASSERT_NE(plugin_, nullptr);
+  runtime_ = static_cast<nvinfer1::IPluginV3OneRuntime*>(
+      plugin_->getCapabilityInterface(
+          nvinfer1::PluginCapabilityType::kRUNTIME));
+  auto* build = static_cast<nvinfer1::IPluginV3OneBuild*>(
+      plugin_->getCapabilityInterface(nvinfer1::PluginCapabilityType::kBUILD));
+  ASSERT_NE(runtime_, nullptr);
+  ASSERT_NE(build, nullptr);
+
+  std::array<nvinfer1::PluginTensorDesc, 7> inputs{};
+  inputs[0].dims = nvinfer1::Dims4{1, 8, 3, 128};
+  inputs[0].type = nvinfer1::DataType::kBF16;
+  inputs[1].dims = nvinfer1::Dims4{1, 8, 4096, 128};
+  inputs[1].type = nvinfer1::DataType::kHALF;
+  inputs[2] = inputs[1];
+  inputs[3].dims = nvinfer1::Dims4{1, 1, 1, 4096};
+  inputs[3].type = nvinfer1::DataType::kBOOL;
+  inputs[4].dims = nvinfer1::Dims4{1, 8, 3, 1024};
+  inputs[4].type = nvinfer1::DataType::kBF16;
+  inputs[5].dims = nvinfer1::Dims4{1, 8, 3, 1};
+  inputs[5].type = nvinfer1::DataType::kBF16;
+  inputs[6].dims.nbDims = 1;
+  inputs[6].dims.d[0] = 1;
+  inputs[6].type = nvinfer1::DataType::kINT32;
+  for (auto& input : inputs) input.format = nvinfer1::TensorFormat::kLINEAR;
+  output_ = inputs[0];
+
+  EXPECT_EQ(runtime_->onShapeChange(inputs.data(), inputs.size(), &output_, 1),
+            0);
+  // Workspace must be sized for full seq (4096), NOT window (1024).
+  std::array<nvinfer1::DynamicPluginTensorDesc, 7> dynamic{};
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    dynamic[i].desc = inputs[i];
+    dynamic[i].min = dynamic[i].opt = dynamic[i].max = inputs[i].dims;
+  }
+  nvinfer1::DynamicPluginTensorDesc dynamic_output{};
+  dynamic_output.desc = output_;
+  EXPECT_EQ(build->getWorkspaceSize(dynamic.data(), inputs.size(),
+                                    &dynamic_output, 1),
+            LiteRtNvidiaDecodeAttentionWorkspaceBytes(8, 3, 4096, 128));
+
+  // Type and shape mismatches on optional inputs must be rejected.
+  inputs[4].type = nvinfer1::DataType::kHALF;
+  EXPECT_NE(runtime_->onShapeChange(inputs.data(), inputs.size(), &output_, 1),
+            0);
+  inputs[4].type = nvinfer1::DataType::kBF16;
+  inputs[5].dims.d[3] = 2;
+  EXPECT_NE(runtime_->onShapeChange(inputs.data(), inputs.size(), &output_, 1),
+            0);
+  inputs[5].dims.d[3] = 1;
+  inputs[6].type = nvinfer1::DataType::kHALF;
+  EXPECT_NE(runtime_->onShapeChange(inputs.data(), inputs.size(), &output_, 1),
+            0);
+  inputs[6].type = nvinfer1::DataType::kINT32;
+  EXPECT_NE(runtime_->onShapeChange(inputs.data(), 6, &output_, 1), 0);
+
+  // Missing buffers rejected before launch.
+  uint16_t sentinel = 0;
+  std::array<const void*, 7> input_buffers;
+  input_buffers.fill(&sentinel);
+  void* output_buffer = &sentinel;
+  for (size_t i = 4; i < input_buffers.size(); ++i) {
+    input_buffers[i] = nullptr;
+    EXPECT_NE(runtime_->enqueue(inputs.data(), &output_, input_buffers.data(),
+                                &output_buffer, &sentinel, nullptr),
+              0)
+        << "input=" << i;
+    input_buffers[i] = &sentinel;
+  }
+}
+
+TEST_F(DecodeAttentionPluginTest,
+       PrefillBiasModeDescriptorsZeroWorkspaceAndNullWorkspaceValidation) {
+  plugin_.reset(CreateDecodeAttentionPlugin(
+      -1.0e4f, /*new_keys=*/false, nullptr, /*window=*/1024, /*row_tokens=*/0,
+      /*has_rel_bias=*/true, /*has_sink=*/true, /*has_pos=*/true));
+  ASSERT_NE(plugin_, nullptr);
+  runtime_ = static_cast<nvinfer1::IPluginV3OneRuntime*>(
+      plugin_->getCapabilityInterface(
+          nvinfer1::PluginCapabilityType::kRUNTIME));
+  auto* build = static_cast<nvinfer1::IPluginV3OneBuild*>(
+      plugin_->getCapabilityInterface(nvinfer1::PluginCapabilityType::kBUILD));
+  ASSERT_NE(runtime_, nullptr);
+  ASSERT_NE(build, nullptr);
+
+  std::array<nvinfer1::PluginTensorDesc, 7> inputs{};
+  inputs[0].dims = nvinfer1::Dims4{1, 8, 1536, 128};
+  inputs[0].type = nvinfer1::DataType::kBF16;
+  inputs[1].dims = nvinfer1::Dims4{1, 8, 4096, 128};
+  inputs[1].type = nvinfer1::DataType::kHALF;
+  inputs[2] = inputs[1];
+  inputs[3].dims = nvinfer1::Dims4{1, 1, 512, 4096};
+  inputs[3].type = nvinfer1::DataType::kBOOL;
+  inputs[4].dims = nvinfer1::Dims4{1, 512, 24, 1024};
+  inputs[4].type = nvinfer1::DataType::kBF16;
+  inputs[5].dims = nvinfer1::Dims4{1, 8, 1536, 1};
+  inputs[5].type = nvinfer1::DataType::kBF16;
+  inputs[6].dims.nbDims = 1;
+  inputs[6].dims.d[0] = 512;
+  inputs[6].type = nvinfer1::DataType::kINT32;
+  for (auto& input : inputs) input.format = nvinfer1::TensorFormat::kLINEAR;
+  output_ = inputs[0];
+
+  EXPECT_EQ(runtime_->onShapeChange(inputs.data(), inputs.size(), &output_, 1),
+            0);
+  std::array<nvinfer1::DynamicPluginTensorDesc, 7> dynamic{};
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    dynamic[i].desc = inputs[i];
+    dynamic[i].min = dynamic[i].opt = dynamic[i].max = inputs[i].dims;
+  }
+  nvinfer1::DynamicPluginTensorDesc dynamic_output{};
+  dynamic_output.desc = output_;
+  dynamic_output.min = dynamic_output.opt = dynamic_output.max = output_.dims;
+  EXPECT_EQ(build->getWorkspaceSize(dynamic.data(), inputs.size(),
+                                    &dynamic_output, 1),
+            0u);
+
+  // Reject mismatched rel_bias token dim, pos length, and unsupported depth.
+  inputs[4].dims.d[1] = 128;
+  EXPECT_NE(runtime_->onShapeChange(inputs.data(), inputs.size(), &output_, 1),
+            0);
+  inputs[4].dims.d[1] = 512;
+  inputs[6].dims.d[0] = 128;
+  EXPECT_NE(runtime_->onShapeChange(inputs.data(), inputs.size(), &output_, 1),
+            0);
+  inputs[6].dims.d[0] = 512;
+  inputs[0].dims.d[3] = 256;
+  inputs[1].dims.d[3] = 256;
+  inputs[2].dims.d[3] = 256;
+  output_.dims.d[3] = 256;
+  EXPECT_NE(runtime_->onShapeChange(inputs.data(), inputs.size(), &output_, 1),
+            0);
+  inputs[0].dims.d[3] = 128;
+  inputs[1].dims.d[3] = 128;
+  inputs[2].dims.d[3] = 128;
+  output_.dims.d[3] = 128;
+
+  // Prefill bias allows workspace==nullptr, but still rejects null I/O buffers.
+  uint16_t sentinel = 0;
+  std::array<const void*, 7> input_buffers;
+  input_buffers.fill(&sentinel);
+  void* output_buffer = &sentinel;
+  for (size_t i = 0; i < input_buffers.size(); ++i) {
+    input_buffers[i] = nullptr;
+    EXPECT_NE(runtime_->enqueue(inputs.data(), &output_, input_buffers.data(),
+                                &output_buffer, /*workspace=*/nullptr, nullptr),
+              0)
+        << "input=" << i;
+    input_buffers[i] = &sentinel;
+  }
+  void* null_out = nullptr;
+  EXPECT_NE(runtime_->enqueue(inputs.data(), &output_, input_buffers.data(),
+                              &null_out, /*workspace=*/nullptr, nullptr),
+            0);
+}
+
 }  // namespace
 }  // namespace litert::nvidia
