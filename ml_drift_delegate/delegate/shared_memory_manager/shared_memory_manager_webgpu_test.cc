@@ -24,26 +24,34 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <initializer_list>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "testing/base/public/gmock.h"
 #include "testing/base/public/gunit.h"
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/time/time.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/gpu_model.h"  // from @ml_drift
+#include "ml_drift/common/gpu_model_builder.h"  // from @ml_drift
 #include "ml_drift/common/ir_model.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
 #include "ml_drift/common/precision.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
 #include "ml_drift/common/task/gpu_tensor.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
+#include "ml_drift/common/types.h"  // from @ml_drift
 #include "ml_drift/common/util.h"  // from @ml_drift
 #include "ml_drift/webgpu/execution_environment.h"  // from @ml_drift
+#include "ml_drift/webgpu/inference_context.h"  // from @ml_drift
 #include "ml_drift/webgpu/spatial_tensor.h"  // from @ml_drift
 #include "ml_drift/webgpu/testing/webgpu_test.h"  // from @ml_drift
+#include "ml_drift/webgpu/webgpu_api_util.h"  // from @ml_drift
 #include "ml_drift/webgpu/webgpu_headers.h"  // from @ml_drift
 #include "ml_drift_delegate/delegate/shared_memory_manager/gf32_graph_adapter.h"
 #include "ml_drift_delegate/delegate/shared_memory_manager/ir_graph_adapter.h"
@@ -930,5 +938,253 @@ TEST_P(TightlyPackedTextureUploadTest,
 // bytes (already aligned).
 INSTANTIATE_TEST_SUITE_P(Widths, TightlyPackedTextureUploadTest,
                          ::testing::Values(1, 5, 12, 32, 320));
+
+class DeferredExternalFloatConversionTest
+    : public webgpu::WebGpuOperationTest,
+      public ::testing::WithParamInterface<CalculationsPrecision> {};
+
+TEST_P(DeferredExternalFloatConversionTest, ConvertsBhwcHwcAndLinearOnGpu) {
+  const CalculationsPrecision precision = GetParam();
+  const DataType expected_dst_type =
+      precision == CalculationsPrecision::kF16 ? DataType::kFloat16
+                                               : DataType::kFloat32;
+  const webgpu::ExecutionEnvironment& env = exec_env_.GetEnv();
+  if (expected_dst_type == DataType::kFloat16 &&
+      !env.GetInfo().SupportsFP16()) {
+    GTEST_SKIP() << "WebGPU device does not support f16.";
+  }
+
+  CreateGpuModelInfo create_info;
+  create_info.precision = precision;
+  create_info.storage_type = TensorStorageType::kBuffer;
+
+  GraphFloat32 graph;
+  Node* consumer = graph.NewNode();
+  Value* out = graph.NewValue();
+  graph.SetProducer(consumer->id, out->id);
+
+  // 0: FLOAT32 [4, 6] -> BHWC(4, 1, 1, 6) (unaligned C, 2D weight)
+  // 1: FLOAT32 [1, 2, 3, 5] -> HWC(1, 2, 3, 5)
+  // 2: FLOAT32 [7] -> Linear(1, 1, 1, 7)
+  // 3: FLOAT16 [4, 6] -> BHWC(4, 1, 1, 6)
+  Value* v_bhwc_f32 = graph.NewValue();
+  v_bhwc_f32->tensor.shape = BHWC(4, 1, 1, 6);
+  v_bhwc_f32->tensor.type = DataType::kFloat32;
+  graph.AddConsumer(consumer->id, v_bhwc_f32->id);
+
+  Value* v_hwc_f32 = graph.NewValue();
+  v_hwc_f32->tensor.shape = BHWC(1, 2, 3, 5);
+  v_hwc_f32->tensor.type = DataType::kFloat32;
+  graph.AddConsumer(consumer->id, v_hwc_f32->id);
+
+  Value* v_linear_f32 = graph.NewValue();
+  v_linear_f32->tensor.shape = BHWC(1, 1, 1, 7);
+  v_linear_f32->tensor.type = DataType::kFloat32;
+  graph.AddConsumer(consumer->id, v_linear_f32->id);
+
+  Value* v_bhwc_f16 = graph.NewValue();
+  v_bhwc_f16->tensor.shape = BHWC(4, 1, 1, 6);
+  v_bhwc_f16->tensor.type = DataType::kFloat16;
+  graph.AddConsumer(consumer->id, v_bhwc_f16->id);
+
+  std::vector<float> bhwc_f32_data(24);
+  for (int i = 0; i < 24; ++i) bhwc_f32_data[i] = (i - 12) * 0.25f;
+  std::vector<float> hwc_f32_data(30);
+  for (int i = 0; i < 30; ++i) hwc_f32_data[i] = (i - 15) * 0.5f;
+  std::vector<float> linear_f32_data(7);
+  for (int i = 0; i < 7; ++i) linear_f32_data[i] = (i + 1) * 0.125f;
+  std::vector<half> bhwc_f16_data(24);
+  for (int i = 0; i < 24; ++i) bhwc_f16_data[i] = half((i - 10) * 0.25f);
+
+  std::vector<TfLiteTensor> tflite_tensors(4);
+  std::vector<std::unique_ptr<TfLiteIntArray, decltype(&TfLiteIntArrayFree)>>
+      dims_guards;
+  auto init_tensor = [&](TfLiteTensor& t, TfLiteType type,
+                         std::initializer_list<int> shape, size_t bytes,
+                         uint32_t dummy_id) {
+    t = {};
+    t.type = type;
+    t.quantization.type = kTfLiteNoQuantization;
+    t.bytes = bytes;
+    dims_guards.emplace_back(TfLiteIntArrayCreate(shape.size()),
+                             &TfLiteIntArrayFree);
+    t.dims = dims_guards.back().get();
+    int idx = 0;
+    for (int d : shape) t.dims->data[idx++] = d;
+    // Use an intentionally invalid pointer to verify CPU upload is never used.
+    t.data.raw = reinterpret_cast<char*>(static_cast<uintptr_t>(dummy_id));
+    t.data.raw_const = t.data.raw;
+  };
+  init_tensor(tflite_tensors[0], kTfLiteFloat32, {4, 6}, 24 * sizeof(float),
+              101);
+  init_tensor(tflite_tensors[1], kTfLiteFloat32, {1, 2, 3, 5},
+              30 * sizeof(float), 102);
+  init_tensor(tflite_tensors[2], kTfLiteFloat32, {7}, 7 * sizeof(float), 103);
+  init_tensor(tflite_tensors[3], kTfLiteFloat16, {4, 6}, 24 * sizeof(half),
+              104);
+
+  TfLiteContext context = {};
+  context.tensors = tflite_tensors.data();
+  context.tensors_size = tflite_tensors.size();
+
+  ValueIdToSharedTensorMap buffer_map;
+  ValueIdToSharedTensorMap param_map;
+  SharedMemoryManager manager(
+      env.GetInfo(), create_info, std::make_unique<GraphFloat32Adapter>(graph),
+      [&env](TensorDescriptor& tensor_desc, size_t page_adjusted_offset,
+             ::litert::ml_drift::ReleaseDataCallback release_data_callback,
+             std::unique_ptr<GpuSpatialTensor>& tensor) {
+        return webgpu_internal::CreateSharedWebGpuTensor(
+            env, tensor_desc, page_adjusted_offset,
+            std::move(release_data_callback),
+            /*has_prepacked_tflite_tensors=*/false, /*upload_executor=*/nullptr,
+            webgpu_internal::UploadScheduling::kAllowInline, tensor);
+      },
+      &context, buffer_map, param_map, /*has_prepacked_tflite_tensors=*/false,
+      /*serialization_cache=*/nullptr, /*madvise_original_tensors=*/false,
+      /*experimental_int4_unpacking=*/false,
+      /*experimental_int2_unpacking=*/false,
+      /*create_tensor_from_device_buffer_func=*/nullptr,
+      /*maybe_bind_tensor_data_func=*/nullptr,
+      /*packing_lookup_func=*/nullptr,
+      /*maybe_get_external_buffer_id_func=*/
+      [](int tflite_tensor_id) -> absl::StatusOr<uint32_t> {
+        return static_cast<uint32_t>(101 + tflite_tensor_id);
+      });
+  manager.SetWeightsManager(std::make_shared<WeightsManager>());
+  manager.EnableDeferredExternalFloatTensors();
+
+  auto make_shared = [](int tflite_id, uint32_t global_id,
+                        std::optional<Layout> layout = std::nullopt) {
+    ::litert::ml_drift::SharedTfliteTensor info;
+    info.tflite_tensor_id = tflite_id;
+    info.global_id = global_id;
+    info.layout = layout;
+    return info;
+  };
+
+  absl::flat_hash_map<ValueId, SharedMemoryManager::GlobalId> local_to_global;
+  ASSERT_OK(manager.RegisterExternalConstantTensors(
+      v_bhwc_f32->id, make_shared(0, 101), local_to_global));
+  ASSERT_OK(manager.RegisterExternalConstantTensors(
+      v_hwc_f32->id, make_shared(1, 102), local_to_global));
+  ASSERT_OK(manager.RegisterExternalConstantTensors(
+      v_linear_f32->id, make_shared(2, 103, Layout::kLinear), local_to_global));
+  ASSERT_OK(manager.RegisterExternalConstantTensors(
+      v_bhwc_f16->id, make_shared(3, 104), local_to_global));
+
+  GpuModel conversion_model;
+  absl::flat_hash_map<ValueId, ValueId> io_mapping;
+  std::vector<WeightsManager::UploadWeightsInfo> upload_infos;
+  ASSERT_OK(manager.GetWeightsManager()->CreateConversionGpuModel(
+      env.GetInfo(), &conversion_model, &io_mapping, &upload_infos));
+  ASSERT_OK(manager.AppendDeferredFloatTensorConversions(
+      &conversion_model, &io_mapping, &upload_infos));
+  ASSERT_EQ(upload_infos.size(), 4);
+
+  webgpu::InferenceContext conversion_ctx;
+  ASSERT_OK(conversion_ctx.InitFromGpuModel(env, create_info,
+                                            &conversion_model));
+
+  // Upload raw external buffer bytes directly into each input wgpu::Buffer,
+  // matching UploadWeightsOnWeb's queue.WriteBuffer behavior.
+  const std::vector<absl::Span<const uint8_t>> raw_buffers = {
+      absl::MakeConstSpan(
+          reinterpret_cast<const uint8_t*>(bhwc_f32_data.data()),
+          bhwc_f32_data.size() * sizeof(float)),
+      absl::MakeConstSpan(reinterpret_cast<const uint8_t*>(hwc_f32_data.data()),
+                          hwc_f32_data.size() * sizeof(float)),
+      absl::MakeConstSpan(
+          reinterpret_cast<const uint8_t*>(linear_f32_data.data()),
+          linear_f32_data.size() * sizeof(float)),
+      absl::MakeConstSpan(
+          reinterpret_cast<const uint8_t*>(bhwc_f16_data.data()),
+          bhwc_f16_data.size() * sizeof(half)),
+  };
+  for (size_t i = 0; i < upload_infos.size(); ++i) {
+    webgpu::SpatialTensor* src_tensor =
+        conversion_ctx.GetTensor(upload_infos[i].input_id);
+    ASSERT_NE(src_tensor, nullptr);
+    const size_t aligned_size = (raw_buffers[i].size() + 3) & ~size_t{3};
+    std::vector<uint8_t> aligned_bytes(aligned_size, 0);
+    std::memcpy(aligned_bytes.data(), raw_buffers[i].data(),
+                raw_buffers[i].size());
+    env.queue().WriteBuffer(src_tensor->GetBufferHandle(), 0,
+                            aligned_bytes.data(), aligned_bytes.size());
+  }
+
+  ASSERT_OK(conversion_ctx.AddToQueue(env));
+  ASSERT_OK(webgpu::WaitUntilCompleted(env.queue(), env.device(),
+                                       absl::Seconds(10)));
+
+  auto verify_output = [&](ValueId main_model_id,
+                           const TensorDescriptor& expected) {
+    ValueId converted_id = 0;
+    bool found = false;
+    for (const auto& [dst_id, mapped_main_id] : io_mapping) {
+      if (mapped_main_id == main_model_id) {
+        converted_id = dst_id;
+        found = true;
+        break;
+      }
+    }
+    ASSERT_TRUE(found);
+    webgpu::SpatialTensor* gpu_out = conversion_ctx.GetTensor(converted_id);
+    ASSERT_NE(gpu_out, nullptr);
+    TensorDescriptor actual;
+    ASSERT_OK(gpu_out->ToDescriptor(env.device(), &actual));
+    EXPECT_EQ(actual.GetDataType(), expected.GetDataType());
+    EXPECT_EQ(actual.GetLayout(), expected.GetLayout());
+    EXPECT_EQ(actual.GetBHWCShape(), expected.GetBHWCShape());
+    EXPECT_THAT(actual.GetData(),
+                ::testing::ElementsAreArray(expected.GetData()));
+  };
+
+  auto build_expected_from_f32 = [&](const BHWC& shape, Layout layout,
+                                     const std::vector<float>& src) {
+    TensorDescriptor desc(expected_dst_type, TensorStorageType::kBuffer,
+                          layout);
+    desc.SetBHWCShape(shape);
+    if (expected_dst_type == DataType::kFloat16) {
+      std::vector<half> h(src.size());
+      for (size_t i = 0; i < src.size(); ++i) h[i] = half(src[i]);
+      desc.UploadData<half>(h.data());
+    } else {
+      desc.UploadData<float>(src.data());
+    }
+    return desc;
+  };
+  auto build_expected_from_f16 = [&](const BHWC& shape, Layout layout,
+                                     const std::vector<half>& src) {
+    TensorDescriptor desc(expected_dst_type, TensorStorageType::kBuffer,
+                          layout);
+    desc.SetBHWCShape(shape);
+    if (expected_dst_type == DataType::kFloat16) {
+      desc.UploadData<half>(src.data());
+    } else {
+      std::vector<float> f(src.size());
+      for (size_t i = 0; i < src.size(); ++i) f[i] = static_cast<float>(src[i]);
+      desc.UploadData<float>(f.data());
+    }
+    return desc;
+  };
+
+  verify_output(v_bhwc_f32->id,
+                build_expected_from_f32(BHWC(4, 1, 1, 6), Layout::kBHWC,
+                                        bhwc_f32_data));
+  verify_output(v_hwc_f32->id,
+                build_expected_from_f32(BHWC(1, 2, 3, 5), Layout::kHWC,
+                                        hwc_f32_data));
+  verify_output(v_linear_f32->id,
+                build_expected_from_f32(BHWC(1, 1, 1, 7), Layout::kLinear,
+                                        linear_f32_data));
+  verify_output(v_bhwc_f16->id,
+                build_expected_from_f16(BHWC(4, 1, 1, 6), Layout::kBHWC,
+                                        bhwc_f16_data));
+}
+
+INSTANTIATE_TEST_SUITE_P(Precisions, DeferredExternalFloatConversionTest,
+                         ::testing::Values(CalculationsPrecision::kF16,
+                                           CalculationsPrecision::kF32));
 
 }  // namespace ml_drift

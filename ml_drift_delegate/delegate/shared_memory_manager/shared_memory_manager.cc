@@ -53,11 +53,16 @@
 #include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/gpu_info.h"  // from @ml_drift
 #include "ml_drift/common/gpu_model.h"  // from @ml_drift
+#include "ml_drift/common/gpu_model_builder.h"  // from @ml_drift
+#include "ml_drift/common/kernels/conversion.h"  // from @ml_drift
 #include "ml_drift/common/kernels/fully_connected.h"  // from @ml_drift
 #include "ml_drift/common/model_hints.h"  // from @ml_drift
 #include "ml_drift/common/operations.h"  // from @ml_drift
 #include "ml_drift/common/precision.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
+#include "ml_drift/common/task/buffer_desc.h"  // from @ml_drift
+#include "ml_drift/common/task/gpu_object_desc.h"  // from @ml_drift
+#include "ml_drift/common/task/gpu_operation.h"  // from @ml_drift
 #include "ml_drift/common/task/gpu_tensor.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "ml_drift/common/task/weights_conversion.h"  // from @ml_drift
@@ -1910,10 +1915,130 @@ absl::Status SharedMemoryManager::CreateSharedTensor(
     return absl::OkStatus();
   }
 
+  const uint32_t external_buffer_id =
+      MaybeGetExternalBufferId(shared_tensor_id);
+  if (defer_external_float_tensors_ && !shared_tflite_tensor.dequant_forced &&
+      IsValidExternalBufferId(external_buffer_id)) {
+    if (!weights_manager_) {
+      return absl::FailedPreconditionError(
+          "Externalized float weights are not supported without weights "
+          "manager.");
+    }
+    DataType src_data_type;
+    if (tensor.type == TfLiteType::kTfLiteFloat32) {
+      src_data_type = DataType::kFloat32;
+    } else if (tensor.type == TfLiteType::kTfLiteFloat16) {
+      src_data_type = DataType::kFloat16;
+    } else {
+      return absl::UnimplementedError(absl::StrCat(
+          "Unsupported deferred external float tensor type: ", tensor.type));
+    }
+    const int64_t num_elements = tflite::NumElements(&tensor);
+    if (num_elements != tensor_desc.GetBHWCShape().DimensionsProduct()) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "External float tensor element count (", num_elements,
+          ") does not match descriptor shape product (",
+          tensor_desc.GetBHWCShape().DimensionsProduct(), ")."));
+    }
+    weight_id_to_external_buffer_id_[shared_tensor_id] = external_buffer_id;
+    deferred_float_tensor_conversions_.push_back(DeferredFloatTensorConversion{
+        .main_model_weight_id = shared_tensor_id,
+        .external_buffer_id = external_buffer_id,
+        .src_data_type = src_data_type,
+        .num_elements = static_cast<size_t>(num_elements),
+        .src_data_ptr = tensor.data.raw_const,
+        .dst_desc = std::move(tensor_desc),
+    });
+    return absl::OkStatus();
+  }
+
   graph_adapter_->UploadTensorData(tensor, weights_data_ptr, tensor_desc);
   return create_tensor_func_(tensor_desc, /*page_adjusted_offset=*/0,
                              /*release_data_callback=*/nullptr,
                              gpu_spatial_tensor);
+}
+
+absl::Status SharedMemoryManager::AppendDeferredFloatTensorConversions(
+    GpuModel* gpu_model, absl::flat_hash_map<ValueId, ValueId>* io_mapping,
+    std::vector<WeightsManager::UploadWeightsInfo>* upload_weights_infos)
+    const {
+  if (deferred_float_tensor_conversions_.empty()) {
+    return absl::OkStatus();
+  }
+  ValueId next_id = 0;
+  auto bump_next_id = [&next_id](ValueId existing_id) {
+    if (existing_id >= next_id) {
+      next_id = existing_id + 1;
+    }
+  };
+  for (const auto& [id, _] : gpu_model->tensors) bump_next_id(id);
+  for (const auto& [id, _] : gpu_model->const_tensors) bump_next_id(id);
+  for (const auto& [id, _] : gpu_model->input_ids_and_refs) bump_next_id(id);
+  for (const auto& [id, _] : gpu_model->output_ids_and_refs) bump_next_id(id);
+
+  for (const auto& req : deferred_float_tensor_conversions_) {
+    TensorDescriptor src_desc(req.src_data_type, TensorStorageType::kBuffer,
+                              Layout::kLinear);
+    src_desc.SetBHWCShape(BHWC(1, 1, 1, req.num_elements));
+
+    std::unique_ptr<GPUOperation> gpu_op;
+    if (req.dst_desc.GetLayout() == Layout::kLinear) {
+      auto op = std::make_unique<GPUOperation>();
+      op->AddSrcTensor("src_tensor", src_desc);
+      op->AddDstTensor("dst_tensor", req.dst_desc);
+      op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+      op->code_ = R"(MAIN_FUNCTION($0) {
+  int s = ucl::GetGlobalId<2>();
+  if (s >= args.dst_tensor.Slices()) return;
+  int c = s * 4;
+  args.src_tensor::type in_value = args.src_tensor.Read(s);
+  args.dst_tensor::type out_value = args.dst_tensor::zero_value;
+  out_value.x = ucl::Convert<args.dst_tensor::scalar_type>(in_value.x);
+  if (c + 1 < args.dst_tensor.Channels()) {
+    out_value.y = ucl::Convert<args.dst_tensor::scalar_type>(in_value.y);
+  }
+  if (c + 2 < args.dst_tensor.Channels()) {
+    out_value.z = ucl::Convert<args.dst_tensor::scalar_type>(in_value.z);
+  }
+  if (c + 3 < args.dst_tensor.Channels()) {
+    out_value.w = ucl::Convert<args.dst_tensor::scalar_type>(in_value.w);
+  }
+  args.dst_tensor.WriteLinear(out_value, s);
+})";
+      gpu_op = std::move(op);
+    } else {
+      BufferDescriptor buf_desc;
+      buf_desc.element_type = req.src_data_type;
+      buf_desc.element_size = 1;
+      buf_desc.memory_type = MemoryType::kGlobal;
+      gpu_op = std::make_unique<BhwcBufferToTensor>(
+          CreateBhwcBufferAlignedToTensorOp(gpu_info_, buf_desc, req.dst_desc));
+    }
+    ABSL_RETURN_IF_ERROR(gpu_op->AssembleCode(gpu_info_));
+
+    const ValueId src_id = next_id++;
+    const ValueId dst_id = next_id++;
+    gpu_model->tensors.emplace(src_id, src_desc);
+    gpu_model->tensors.emplace(dst_id, req.dst_desc);
+    gpu_model->input_ids_and_refs.emplace_back(src_id, src_id);
+    gpu_model->output_ids_and_refs.emplace_back(dst_id, dst_id);
+
+    GpuNode node;
+    node.gpu_operation = std::move(gpu_op);
+    node.inputs = {src_id};
+    node.outputs = {dst_id};
+    node.name = absl::StrCat("external_float_", ToString(req.src_data_type),
+                             "_to_", ToString(req.dst_desc.GetDataType()));
+    gpu_model->nodes.push_back(std::move(node));
+
+    (*io_mapping)[dst_id] = req.main_model_weight_id;
+    upload_weights_infos->push_back(WeightsManager::UploadWeightsInfo{
+        .input_id = src_id,
+        .data = req.src_data_ptr,
+        .size = req.num_elements * SizeOf(req.src_data_type),
+    });
+  }
+  return absl::OkStatus();
 }
 
 absl::Status SharedMemoryManager::CreateMoeExpertsBlockScaleTensor(
