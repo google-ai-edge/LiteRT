@@ -26,8 +26,8 @@ namespace litert::tensor {
 // Attempts to lower a single-token (`b == h == w == 1`) or small-batch
 // speculative-verify (`b == h == 1, 1 <= w <= 5`, covering MTP K=1..3 and
 // DFlash block-4/5) quantized `FullyConnected` op (linear
-// `kOSpatialIOGroupI4O4` INT2 / INT4 / INT8 weights) using an Apple Metal
-// decode-optimized kernel with:
+// `kOSpatialIOGroupI4O4` INT2 / INT4 / INT8 weights, including FP32-promoted
+// scales) using an Apple Metal decode-optimized kernel with:
 // - single weight load & unpack reused across all `w` tokens in registers for
 //   small-batch verification (`LRT_METAL_DECODE_FC_MAX_W` overrides the max
 //   `w`, default 5),

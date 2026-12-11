@@ -2892,4 +2892,133 @@ TEST_F(MlDriftConversionTest, AppleInlineInt8MppForNarrowPerChannelPrefillFc) {
 #endif
 }
 
+TEST_F(MlDriftConversionTest, BroadcastMulAndResidualAddLinkIntoProducer) {
+  // Models gated shared-expert MoE epilogue: `routed + Mul(shared_down, gate)`
+  // where `gate` (`[1, 1, 1]`) and `routed` (`[1, 1, 64]`) are ready before
+  // `shared_down` (`[1, 1, 64]`). Both broadcast `Mul` and residual `Add` must
+  // fuse into the producer kernel (`1` total node).
+  TensorMLD routed({.type = Type::kFP32, .shape = {1, 1, 64}});
+  TensorMLD gate({.type = Type::kFP32, .shape = {1, 1, 1}});
+  TensorMLD x({.type = Type::kFP32, .shape = {1, 1, 32}});
+  TensorMLD w(
+      {.name = "shared_down.weight", .type = Type::kFP32, .shape = {64, 32}});
+  context_.graph_tensor_to_handle[w.GetRaw()] =
+      model_builder_->AddConstantTensor(
+          CreateDummyFCWeight(*model_builder_, w, context_.default_float_type));
+  TensorMLD shared_down = FullyConnected(x, w);
+  TensorMLD scaled = Mul(shared_down, gate);
+  TensorMLD out = Add(routed, scaled);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(auto map,
+                                  AppendGpuModelBuilder(context_, {out}));
+
+  ml_drift::GpuModel model;
+  ASSERT_OK(context_.gpu_model_builder->GetGpuModel(
+      {map.at(routed.GetRaw()).id, map.at(gate.GetRaw()).id,
+       map.at(x.GetRaw()).id},
+      {map.at(out.GetRaw()).id}, &model));
+  ASSERT_EQ(model.nodes.size(), 1);
+  EXPECT_THAT(model.nodes[0].name, HasSubstr("mul"));
+  EXPECT_THAT(model.nodes[0].name, HasSubstr("add"));
+
+  // Swapped broadcast operand order `Mul(gate, shared_down)` also links.
+  {
+    MlDriftBuildContext ctx;
+    ml_drift::GpuModelBuilder builder(env_.device().GetInfo(), {},
+                                      ml_drift::CalculationsPrecision::kF32,
+                                      ml_drift::TensorStorageType::kBuffer);
+    ctx.gpu_model_builder = &builder;
+    ctx.default_float_type = ml_drift::DataType::kFloat32;
+    TensorMLD g({.type = Type::kFP32, .shape = {1, 1, 1}});
+    TensorMLD inp({.type = Type::kFP32, .shape = {1, 1, 32}});
+    TensorMLD wt(
+        {.name = "swap.weight", .type = Type::kFP32, .shape = {64, 32}});
+    ctx.graph_tensor_to_handle[wt.GetRaw()] = builder.AddConstantTensor(
+        CreateDummyFCWeight(builder, wt, ctx.default_float_type));
+    TensorMLD prod = Mul(g, FullyConnected(inp, wt));
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(auto m, AppendGpuModelBuilder(ctx, {prod}));
+    ml_drift::GpuModel gm;
+    ASSERT_OK(builder.GetGpuModel({m.at(g.GetRaw()).id, m.at(inp.GetRaw()).id},
+                                  {m.at(prod.GetRaw()).id}, &gm));
+    EXPECT_EQ(gm.nodes.size(), 1);
+  }
+
+  // Non-commutative `Sub(shared_down, gate)` links into FC (1 node), while
+  // `Sub(gate, shared_down)` does NOT swap operands and stays on the broadcast
+  // fallback (2 nodes), preserving operand order.
+  for (bool gate_first : {false, true}) {
+    MlDriftBuildContext ctx;
+    ml_drift::GpuModelBuilder builder(env_.device().GetInfo(), {},
+                                      ml_drift::CalculationsPrecision::kF32,
+                                      ml_drift::TensorStorageType::kBuffer);
+    ctx.gpu_model_builder = &builder;
+    ctx.default_float_type = ml_drift::DataType::kFloat32;
+    TensorMLD g({.type = Type::kFP32, .shape = {1, 1, 1}});
+    TensorMLD inp({.type = Type::kFP32, .shape = {1, 1, 32}});
+    TensorMLD wt(
+        {.name = "sub.weight", .type = Type::kFP32, .shape = {64, 32}});
+    ctx.graph_tensor_to_handle[wt.GetRaw()] = builder.AddConstantTensor(
+        CreateDummyFCWeight(builder, wt, ctx.default_float_type));
+    TensorMLD fc = FullyConnected(inp, wt);
+    TensorMLD diff = gate_first ? Sub(g, fc) : Sub(fc, g);
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(auto m, AppendGpuModelBuilder(ctx, {diff}));
+    ml_drift::GpuModel gm;
+    ASSERT_OK(builder.GetGpuModel({m.at(g.GetRaw()).id, m.at(inp.GetRaw()).id},
+                                  {m.at(diff.GetRaw()).id}, &gm));
+    if (gate_first) {
+      EXPECT_EQ(gm.nodes.size(), 2);
+    } else {
+      ASSERT_EQ(gm.nodes.size(), 1);
+      EXPECT_THAT(gm.nodes[0].name, HasSubstr("sub"));
+    }
+  }
+
+  // Multi-consumer fan-out on `scaled` prevents `Add` from merging into FC.
+  {
+    MlDriftBuildContext ctx;
+    ml_drift::GpuModelBuilder builder(env_.device().GetInfo(), {},
+                                      ml_drift::CalculationsPrecision::kF32,
+                                      ml_drift::TensorStorageType::kBuffer);
+    ctx.gpu_model_builder = &builder;
+    ctx.default_float_type = ml_drift::DataType::kFloat32;
+    TensorMLD r({.type = Type::kFP32, .shape = {1, 1, 64}});
+    TensorMLD g({.type = Type::kFP32, .shape = {1, 1, 1}});
+    TensorMLD inp({.type = Type::kFP32, .shape = {1, 1, 32}});
+    TensorMLD wt(
+        {.name = "fanout.weight", .type = Type::kFP32, .shape = {64, 32}});
+    ctx.graph_tensor_to_handle[wt.GetRaw()] = builder.AddConstantTensor(
+        CreateDummyFCWeight(builder, wt, ctx.default_float_type));
+    TensorMLD sc = Mul(FullyConnected(inp, wt), g);
+    TensorMLD sum = Add(r, sc);
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(auto m,
+                                    AppendGpuModelBuilder(ctx, {sc, sum}));
+    ml_drift::GpuModel gm;
+    ASSERT_OK(builder.GetGpuModel(
+        {m.at(r.GetRaw()).id, m.at(g.GetRaw()).id, m.at(inp.GetRaw()).id},
+        {m.at(sc.GetRaw()).id, m.at(sum.GetRaw()).id}, &gm));
+    EXPECT_GT(gm.nodes.size(), 1);
+  }
+
+  // Two-sided broadcast (`[1, 4, 1]` with `[1, 1, 64]`) stays on fallback.
+  {
+    MlDriftBuildContext ctx;
+    ml_drift::GpuModelBuilder builder(env_.device().GetInfo(), {},
+                                      ml_drift::CalculationsPrecision::kF32,
+                                      ml_drift::TensorStorageType::kBuffer);
+    ctx.gpu_model_builder = &builder;
+    ctx.default_float_type = ml_drift::DataType::kFloat32;
+    TensorMLD a({.type = Type::kFP32, .shape = {1, 4, 1}});
+    TensorMLD inp({.type = Type::kFP32, .shape = {1, 1, 32}});
+    TensorMLD wt(
+        {.name = "twoside.weight", .type = Type::kFP32, .shape = {64, 32}});
+    ctx.graph_tensor_to_handle[wt.GetRaw()] = builder.AddConstantTensor(
+        CreateDummyFCWeight(builder, wt, ctx.default_float_type));
+    TensorMLD prod = Mul(FullyConnected(inp, wt), a);
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(auto m, AppendGpuModelBuilder(ctx, {prod}));
+    ml_drift::GpuModel gm;
+    ASSERT_OK(builder.GetGpuModel({m.at(a.GetRaw()).id, m.at(inp.GetRaw()).id},
+                                  {m.at(prod.GetRaw()).id}, &gm));
+    EXPECT_GT(gm.nodes.size(), 1);
+  }
+}
+
 }  // namespace litert::tensor

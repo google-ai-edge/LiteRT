@@ -467,14 +467,28 @@ absl::Status CreateBinaryElementwiseOp(MlDriftBuildContext& ctx,
     }
   }
 
+  const bool lhs_existed =
+      ctx.graph_tensor_to_handle.contains(operation.inputs[0]);
+  const bool rhs_existed =
+      ctx.graph_tensor_to_handle.contains(operation.inputs[1]);
   LRT_TENSOR_ASSIGN_OR_RETURN(auto lhs,
                               GetTensorHandle(ctx, operation.inputs[0]));
   LRT_TENSOR_ASSIGN_OR_RETURN(auto rhs,
                               GetTensorHandle(ctx, operation.inputs[1]));
-  if ((op_type == ml_drift::OperationType::kMul ||
-       op_type == ml_drift::OperationType::kAdd) &&
-      lhs.tensor_desc.GetBHWCShape() == rhs.tensor_desc.GetBHWCShape()) {
-    if (lhs.id < rhs.id) {
+  const ml_drift::BHWC out_shape = out.tensor_desc.GetBHWCShape();
+  if (op_type == ml_drift::OperationType::kMul ||
+      op_type == ml_drift::OperationType::kAdd) {
+    const bool lhs_matches = lhs.tensor_desc.GetBHWCShape() == out_shape;
+    const bool rhs_matches = rhs.tensor_desc.GetBHWCShape() == out_shape;
+    // Prefer putting the full-shape operand first, and when both match prefer
+    // the already-produced op output (or the later-produced one when both
+    // already exist) so `CreateElementwiseTwoInput` links into its producer via
+    // `LinkNodes` even when the other operand is a lazily-registered input.
+    const bool prefer_rhs_same_shape =
+        (!lhs_existed && rhs_existed) ||
+        (lhs_existed == rhs_existed && lhs.id < rhs.id);
+    if ((!lhs_matches && rhs_matches) ||
+        (lhs_matches && rhs_matches && prefer_rhs_same_shape)) {
       std::swap(lhs, rhs);
     }
   }
@@ -493,14 +507,19 @@ absl::Status CreateBinaryElementwiseOp(MlDriftBuildContext& ctx,
       .src_tensors = {lhs.tensor_desc, rhs.tensor_desc},
       .dst_tensors = {out.tensor_desc}};
   ml_drift::GPUOperation elementwise;
-  if (lhs.tensor_desc.GetBHWCShape() == rhs.tensor_desc.GetBHWCShape()) {
-    elementwise = ml_drift::CreateElementwiseTwoInput(
-        gpu_info, op_def, op_type, rhs.tensor_desc.GetBHWCShape(),
-        out.tensor_desc.GetBHWCShape());
+  const ml_drift::BHWC lhs_shape = lhs.tensor_desc.GetBHWCShape();
+  const ml_drift::BHWC rhs_shape = rhs.tensor_desc.GetBHWCShape();
+  const bool rhs_unit_broadcast =
+      (rhs_shape.b == 1 || rhs_shape.b == out_shape.b) &&
+      (rhs_shape.h == 1 || rhs_shape.h == out_shape.h) &&
+      (rhs_shape.w == 1 || rhs_shape.w == out_shape.w) &&
+      (rhs_shape.c == 1 || rhs_shape.c == out_shape.c);
+  if (lhs_shape == out_shape && rhs_unit_broadcast) {
+    elementwise = ml_drift::CreateElementwiseTwoInput(gpu_info, op_def, op_type,
+                                                      rhs_shape, out_shape);
   } else {
     elementwise = ml_drift::CreateElementwiseTwoInputWithBroadcast(
-        gpu_info, op_def, op_type, lhs.tensor_desc.GetBHWCShape(),
-        rhs.tensor_desc.GetBHWCShape(), out.tensor_desc.GetBHWCShape(),
+        gpu_info, op_def, op_type, lhs_shape, rhs_shape, out_shape,
         ml_drift::ElementwiseAttributes());
   }
   ctx.gpu_model_builder->AddGpuOperation(
@@ -1223,7 +1242,7 @@ TryAddAppleInlineInt8MppFullyConnected(
 
 // Emits a quantized FullyConnected layer that runs on FP16-dequantized weights
 // (not on INT8-quantized activations). On Apple Metal, `b == h == 1` inputs
-// with `w` in `[1..4]` (including FP32-promoted scales) are lowered first via
+// with `w` in `[1..5]` (including FP32-promoted scales) are lowered first via
 // `TryAddMetalDecodeQuantizedFullyConnected`. Remaining multi-token inputs with
 // FP32-promoted (FP16-subnormal) scales run through
 // `AddQuantizedFullyConnected`'s FullyConnected / tiled / convolution kernels
