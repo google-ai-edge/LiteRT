@@ -1676,6 +1676,92 @@ void SelectRandomBlocks(AttentionCase& c, int pos0, uint32_t seed) {
   }
 }
 
+// Runs first in QsaAttentionTest so a fresh process captures under
+// cudaStreamCaptureModeGlobal before any uncaptured launch caches dynamic
+// shared-memory attributes (both the >48 KB tiled path and CUDA-core path).
+TEST(QsaAttentionTest, WorksUnderCudaGraphCapture) {
+  for (int32_t cache_type :
+       {kLiteRtNvidiaQsaFloat16, kLiteRtNvidiaQsaFloat32}) {
+    SCOPED_TRACE("cache_type=" + std::to_string(cache_type));
+    ref::AttentionShape shape;
+    shape.rows = 16;
+    shape.q_heads = 24;
+    shape.kv_heads = 4;
+    shape.head_dim = 256;
+    shape.cache_len = 256;
+    shape.block_topk = 32;
+    shape.scale = 1.0f / 16.0f;
+    shape.value_columns = false;
+
+    AttentionCase c = MakeAttentionCase(shape, 41 + cache_type);
+    c.q_type = kLiteRtNvidiaQsaBFloat16;
+    c.cache_type = cache_type;
+    c.bool_mask = true;
+    const int pos0 = 200;
+    c.mask.Causal(pos0, shape.rows);
+    SelectRandomBlocks(c, pos0, 42 + cache_type);
+
+    LiteRtNvidiaQsaAttentionParams params = {};
+    params.rows = shape.rows;
+    params.q_heads = shape.q_heads;
+    params.kv_heads = shape.kv_heads;
+    params.head_dim = shape.head_dim;
+    params.cache_len = shape.cache_len;
+    params.block_topk = shape.block_topk;
+    params.q_type = c.q_type;
+    params.cache_type = c.cache_type;
+    params.mask_type = kLiteRtNvidiaQsaMaskBool;
+    params.scale = shape.scale;
+    ASSERT_TRUE(LiteRtNvidiaQsaAttentionSupports(&params));
+
+    const Typed q = AsType(c.q, c.q_type);
+    const Typed k = AsType(c.k, c.cache_type);
+    const Typed v = AsType(c.v, c.cache_type);
+    Device q_d = Upload(q.bytes), k_d = Upload(k.bytes), v_d = Upload(v.bytes);
+    Device topk_d = Upload(c.topk);
+    Device mask_d = c.mask.Upload(true);
+    const size_t out_bytes =
+        static_cast<size_t>(shape.rows) * shape.q_heads * shape.head_dim * 2;
+    Device out_captured = Allocate(out_bytes);
+    Device out_direct = Allocate(out_bytes);
+    const size_t work_bytes = LiteRtNvidiaQsaAttentionWorkspaceBytes(&params);
+    Device work_d = work_bytes != 0 ? Allocate(work_bytes) : nullptr;
+
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+              cudaSuccess);
+    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal),
+              cudaSuccess);
+    const cudaError_t capture_launch = LiteRtNvidiaLaunchQsaAttention(
+        &params, q_d.get(), k_d.get(), v_d.get(),
+        static_cast<const int32_t*>(topk_d.get()), mask_d.get(), nullptr,
+        out_captured.get(), work_d.get(), stream);
+    cudaGraph_t graph = nullptr;
+    const cudaError_t capture_end = cudaStreamEndCapture(stream, &graph);
+    ASSERT_EQ(capture_launch, cudaSuccess);
+    ASSERT_EQ(capture_end, cudaSuccess);
+    ASSERT_NE(graph, nullptr);
+
+    cudaGraphExec_t exec = nullptr;
+    ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+    ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    cudaGraphExecDestroy(exec);
+    cudaGraphDestroy(graph);
+    cudaStreamDestroy(stream);
+
+    ASSERT_EQ(LiteRtNvidiaLaunchQsaAttention(
+                  &params, q_d.get(), k_d.get(), v_d.get(),
+                  static_cast<const int32_t*>(topk_d.get()), mask_d.get(),
+                  nullptr, out_direct.get(), work_d.get(), nullptr),
+              cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    EXPECT_EQ(Download<uint8_t>(out_captured, out_bytes),
+              Download<uint8_t>(out_direct, out_bytes));
+  }
+}
+
 // The GPU delegate's SparseSdpaSplitKvGqa4VerifyAndPrefillMatchesCpu: depth
 // 256, 4 query heads per KV head, NaN in masked values, one selection past
 // the visible keys.

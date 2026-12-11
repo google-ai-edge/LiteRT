@@ -353,6 +353,79 @@ void RunAttention(const Case& c) {
   ::testing::Test::RecordProperty("max_error", std::to_string(max_error));
 }
 
+// Runs first so a fresh process captures under cudaStreamCaptureModeGlobal
+// before any uncaptured launch caches dynamic shared-memory attributes.
+TEST(GeneralAttentionTest, WorksUnderCudaGraphCapture) {
+  if (!HasGpu()) GTEST_SKIP() << "no CUDA device";
+  LiteRtNvidiaGeneralAttentionParams p{};
+  p.kv_heads = 1;
+  p.rows = 4;
+  p.depth = 512;
+  p.cache_len = 64;
+  p.new_len = 0;
+  p.mask_rows = 1;
+  p.mask_type = kLiteRtNvidiaGeneralMaskBool;
+  p.q = {kLiteRtNvidiaGeneralFloat32, 0.0f};
+  p.caches = {kLiteRtNvidiaGeneralInt8, 0.02f, 0.03f};
+  p.new_kv = {kLiteRtNvidiaGeneralFloat16, 0.0f};
+  p.scale = 1.0f / std::sqrt(512.0f);
+  ASSERT_TRUE(LiteRtNvidiaGeneralAttentionSupports(&p));
+
+  const size_t q_count = static_cast<size_t>(p.kv_heads) * p.rows * p.depth;
+  const size_t kv_count =
+      static_cast<size_t>(p.kv_heads) * p.cache_len * p.depth;
+  std::vector<float> q(q_count);
+  for (size_t i = 0; i < q_count; ++i) {
+    q[i] = 0.25f * std::sin(0.13f * static_cast<float>(i + 1));
+  }
+  std::vector<int8_t> k(kv_count), v(kv_count);
+  for (size_t i = 0; i < kv_count; ++i) {
+    k[i] = static_cast<int8_t>(static_cast<int>(i * 7 % 201) - 100);
+    v[i] = static_cast<int8_t>(static_cast<int>(i * 11 % 201) - 100);
+  }
+  std::vector<uint8_t> mask(p.cache_len, 1);
+
+  DeviceBuffer d_q(q);
+  DeviceBuffer d_k(k);
+  DeviceBuffer d_v(v);
+  DeviceBuffer d_mask(mask);
+  DeviceBuffer workspace(LiteRtNvidiaGeneralAttentionWorkspaceBytes(&p));
+  DeviceBuffer d_captured(q_count * sizeof(float));
+  DeviceBuffer d_direct(q_count * sizeof(float));
+
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+            cudaSuccess);
+  ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal),
+            cudaSuccess);
+  const cudaError_t capture_launch = LiteRtNvidiaLaunchGeneralAttention(
+      &p, d_q.get(), d_k.get(), d_v.get(), nullptr, nullptr, d_mask.get(),
+      d_captured.get(), workspace.get(), stream);
+  cudaGraph_t graph = nullptr;
+  const cudaError_t capture_end = cudaStreamEndCapture(stream, &graph);
+  ASSERT_EQ(capture_launch, cudaSuccess);
+  ASSERT_EQ(capture_end, cudaSuccess);
+  ASSERT_NE(graph, nullptr);
+
+  cudaGraphExec_t exec = nullptr;
+  ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+  ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  cudaGraphExecDestroy(exec);
+  cudaGraphDestroy(graph);
+  cudaStreamDestroy(stream);
+
+  ASSERT_EQ(LiteRtNvidiaLaunchGeneralAttention(
+                &p, d_q.get(), d_k.get(), d_v.get(), nullptr, nullptr,
+                d_mask.get(), d_direct.get(), workspace.get(), nullptr),
+            cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+  const auto captured = d_captured.Read<float>(q_count);
+  const auto direct = d_direct.Read<float>(q_count);
+  EXPECT_EQ(captured, direct);
+}
+
 TEST(GeneralAttentionTest, Int8CachesFloatQueryWithScale) {
   Case c;
   c.rows = 4;

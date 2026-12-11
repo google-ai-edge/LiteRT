@@ -55,6 +55,7 @@ constexpr int kThreads = kWarps * 32;
 // device.
 constexpr int kTargetCtas = 256;
 constexpr int kMinBlocksPerSplit = 16;
+constexpr int kMaxDevices = 64;
 
 std::atomic<int> qsa_decode_fast{-1};
 std::atomic<int> qsa_int8_decode_row{-1};
@@ -2342,40 +2343,50 @@ size_t TileSharedBytes(int32_t m_pad) {
          2 * 2 * static_cast<size_t>(kChunkTokens) * ld * 2;
 }
 
+template <typename Kernel>
+cudaError_t EnsureDynamicSharedMemory(
+    Kernel kernel, size_t shared,
+    std::atomic<size_t> (&configured)[kMaxDevices]) {
+  if (shared <= 48 * 1024) return cudaSuccess;
+  int device = -1;
+  const bool has_device = cudaGetDevice(&device) == cudaSuccess &&
+                          device >= 0 && device < kMaxDevices;
+  if (has_device &&
+      configured[device].load(std::memory_order_acquire) >= shared) {
+    return cudaSuccess;
+  }
+  cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+  const bool swapped =
+      cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess;
+  const cudaError_t err = cudaFuncSetAttribute(
+      kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+      static_cast<int>(shared));
+  if (swapped) {
+    static_cast<void>(cudaThreadExchangeStreamCaptureMode(&mode));
+  }
+  if (err == cudaSuccess && has_device) {
+    size_t prev = configured[device].load(std::memory_order_relaxed);
+    while (prev < shared &&
+           !configured[device].compare_exchange_weak(
+               prev, shared, std::memory_order_release,
+               std::memory_order_relaxed)) {}
+  }
+  return err;
+}
+
 template <int kDim, typename Cache, typename MmaType, bool kHighPrecision>
-void LaunchTile(const LiteRtNvidiaQsaAttentionParams& p, const Plan& plan,
-                const void* q, const void* k, const void* v,
-                const int32_t* tile_map, const uint32_t* tile_members,
-                const int32_t* tile_lists, const int32_t* tile_counts,
-                const Visibility& visibility, void* out, float* partial,
-                cudaStream_t stream) {
+cudaError_t LaunchTile(const LiteRtNvidiaQsaAttentionParams& p,
+                       const Plan& plan, const void* q, const void* k,
+                       const void* v, const int32_t* tile_map,
+                       const uint32_t* tile_members, const int32_t* tile_lists,
+                       const int32_t* tile_counts, const Visibility& visibility,
+                       void* out, float* partial, cudaStream_t stream) {
   const size_t shared = TileSharedBytes<kDim>(plan.m_pad);
   auto kernel = QsaAttendTileKernel<kDim, Cache, MmaType, kHighPrecision>;
-  if (shared > 48 * 1024) {
-    static std::atomic<size_t> configured[64] = {};
-    int device = -1;
-    const bool has_device = cudaGetDevice(&device) == cudaSuccess &&
-                            device >= 0 && device < 64;
-    if (!has_device ||
-        configured[device].load(std::memory_order_acquire) < shared) {
-      cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-      const bool swapped =
-          cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess;
-      const cudaError_t err = cudaFuncSetAttribute(
-          kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-          static_cast<int>(shared));
-      if (swapped) {
-        cudaThreadExchangeStreamCaptureMode(&mode);
-      }
-      if (err == cudaSuccess && has_device) {
-        size_t prev = configured[device].load(std::memory_order_relaxed);
-        while (prev < shared &&
-               !configured[device].compare_exchange_weak(
-                   prev, shared, std::memory_order_release,
-                   std::memory_order_relaxed)) {}
-      }
-    }
-  }
+  static std::atomic<size_t> configured[kMaxDevices] = {};
+  const cudaError_t attr_err =
+      EnsureDynamicSharedMemory(kernel, shared, configured);
+  if (attr_err != cudaSuccess) return attr_err;
   // The warps that compute and those that prepare.
   const int threads = (plan.m_pad / 16 + kTileHelpers) * 32;
   const dim3 grid(p.kv_heads, plan.tiles, plan.splits);
@@ -2383,15 +2394,18 @@ void LaunchTile(const LiteRtNvidiaQsaAttentionParams& p, const Plan& plan,
       p, plan.tile_rows, tile_map, plan.m_pad, plan.splits, q,
       static_cast<const Cache*>(k), static_cast<const Cache*>(v), tile_members,
       tile_lists, tile_counts, plan.tile_capacity, visibility, out, partial);
+  return cudaSuccess;
 }
 
 template <typename Cache, typename MmaType, bool kHighPrecision>
-void LaunchTileForDim(const LiteRtNvidiaQsaAttentionParams& p, const Plan& plan,
-                      const void* q, const void* k, const void* v,
-                      const int32_t* tile_map, const uint32_t* tile_members,
-                      const int32_t* tile_lists, const int32_t* tile_counts,
-                      const Visibility& visibility, void* out, float* partial,
-                      cudaStream_t stream) {
+cudaError_t LaunchTileForDim(const LiteRtNvidiaQsaAttentionParams& p,
+                             const Plan& plan, const void* q, const void* k,
+                             const void* v, const int32_t* tile_map,
+                             const uint32_t* tile_members,
+                             const int32_t* tile_lists,
+                             const int32_t* tile_counts,
+                             const Visibility& visibility, void* out,
+                             float* partial, cudaStream_t stream) {
   switch (p.head_dim) {
     case 64:
       return LaunchTile<64, Cache, MmaType, kHighPrecision>(
@@ -2409,34 +2423,35 @@ void LaunchTileForDim(const LiteRtNvidiaQsaAttentionParams& p, const Plan& plan,
 }
 
 template <int kDim, int kHeads, typename Cache>
-void LaunchAttend(const LiteRtNvidiaQsaAttentionParams& p, const Plan& plan,
-                  const void* q, const void* k, const void* v,
-                  const int32_t* lists, const int32_t* counts,
-                  const Visibility& visibility, void* out, float* partial,
-                  cudaStream_t stream) {
+cudaError_t LaunchAttend(const LiteRtNvidiaQsaAttentionParams& p,
+                         const Plan& plan, const void* q, const void* k,
+                         const void* v, const int32_t* lists,
+                         const int32_t* counts, const Visibility& visibility,
+                         void* out, float* partial, cudaStream_t stream) {
   const size_t staged = static_cast<size_t>(plan.rows_per_cta) * kHeads *
                         kDim * sizeof(float);
   const size_t merge =
       static_cast<size_t>(kWarps) * kHeads * (kDim + 2) * sizeof(float);
   const size_t shared = std::max(staged, merge);
   auto kernel = QsaAttendKernel<kDim, kHeads, Cache>;
-  if (shared > 48 * 1024) {
-    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         static_cast<int>(shared));
-  }
+  static std::atomic<size_t> configured[kMaxDevices] = {};
+  const cudaError_t attr_err =
+      EnsureDynamicSharedMemory(kernel, shared, configured);
+  if (attr_err != cudaSuccess) return attr_err;
   const dim3 grid(p.kv_heads * plan.head_chunks, plan.row_groups, plan.splits);
   kernel<<<grid, kThreads, shared, stream>>>(
       p, plan.head_chunks, plan.rows_per_cta, plan.splits, q,
       static_cast<const Cache*>(k), static_cast<const Cache*>(v), lists,
       counts, plan.capacity, visibility, out, partial);
+  return cudaSuccess;
 }
 
 template <int kDim, typename Cache>
-void LaunchForHeads(const LiteRtNvidiaQsaAttentionParams& p, const Plan& plan,
-                    const void* q, const void* k, const void* v,
-                    const int32_t* lists, const int32_t* counts,
-                    const Visibility& visibility, void* out, float* partial,
-                    cudaStream_t stream) {
+cudaError_t LaunchForHeads(const LiteRtNvidiaQsaAttentionParams& p,
+                           const Plan& plan, const void* q, const void* k,
+                           const void* v, const int32_t* lists,
+                           const int32_t* counts, const Visibility& visibility,
+                           void* out, float* partial, cudaStream_t stream) {
   switch (plan.heads_per_cta) {
     case 2:
       return LaunchAttend<kDim, 2, Cache>(p, plan, q, k, v, lists, counts,
@@ -2451,11 +2466,11 @@ void LaunchForHeads(const LiteRtNvidiaQsaAttentionParams& p, const Plan& plan,
 }
 
 template <typename Cache>
-void LaunchForDim(const LiteRtNvidiaQsaAttentionParams& p, const Plan& plan,
-                  const void* q, const void* k, const void* v,
-                  const int32_t* lists, const int32_t* counts,
-                  const Visibility& visibility, void* out, float* partial,
-                  cudaStream_t stream) {
+cudaError_t LaunchForDim(const LiteRtNvidiaQsaAttentionParams& p,
+                         const Plan& plan, const void* q, const void* k,
+                         const void* v, const int32_t* lists,
+                         const int32_t* counts, const Visibility& visibility,
+                         void* out, float* partial, cudaStream_t stream) {
   switch (p.head_dim) {
     case 64:
       return LaunchForHeads<64, Cache>(p, plan, q, k, v, lists, counts,
@@ -2606,16 +2621,22 @@ extern "C" cudaError_t LiteRtNvidiaLaunchQsaAttention(
                                             ListBytes(p, plan));
   const size_t bitmap_bytes = static_cast<size_t>(Words(p)) * sizeof(uint32_t);
   if (bitmap_bytes > 48 * 1024) {
-    cudaFuncSetAttribute(QsaListKernel,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         static_cast<int>(bitmap_bytes));
-    cudaFuncSetAttribute(QsaListCompactKernel,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         static_cast<int>(bitmap_bytes));
-    cudaFuncSetAttribute(QsaTileListKernel,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         static_cast<int>(bitmap_bytes));
+    static std::atomic<size_t> list_configured[kMaxDevices] = {};
+    static std::atomic<size_t> compact_configured[kMaxDevices] = {};
+    static std::atomic<size_t> tile_list_configured[kMaxDevices] = {};
+    cudaError_t attr_err = EnsureDynamicSharedMemory(
+        QsaListKernel, bitmap_bytes, list_configured);
+    if (attr_err == cudaSuccess) {
+      attr_err = EnsureDynamicSharedMemory(QsaListCompactKernel, bitmap_bytes,
+                                           compact_configured);
+    }
+    if (attr_err == cudaSuccess) {
+      attr_err = EnsureDynamicSharedMemory(QsaTileListKernel, bitmap_bytes,
+                                           tile_list_configured);
+    }
+    if (attr_err != cudaSuccess) return attr_err;
   }
+  cudaError_t attend_err = cudaSuccess;
   if (plan.row) {
     if (p.cache_type == kLiteRtNvidiaQsaCacheInt8) {
       LaunchRowKernel<int8_t>(p, plan, q, k, v, topk, visibility, out, partial,
@@ -2647,48 +2668,46 @@ extern "C" cudaError_t LiteRtNvidiaLaunchQsaAttention(
         tile_members, tile_counts);
     if (p.cache_type == kLiteRtNvidiaQsaCacheInt8) {
       if (p.int8_tiled == 1) {
-        LaunchTileForDim<int8_t, __half, false>(p, plan, q, k, v, tile_map,
-                                                tile_members, tile_lists,
-                                                tile_counts, visibility, out,
-                                                partial, stream);
+        attend_err = LaunchTileForDim<int8_t, __half, false>(
+            p, plan, q, k, v, tile_map, tile_members, tile_lists, tile_counts,
+            visibility, out, partial, stream);
       } else if (p.q_type == kLiteRtNvidiaQsaBFloat16) {
-        LaunchTileForDim<int8_t, __nv_bfloat16, true>(
+        attend_err = LaunchTileForDim<int8_t, __nv_bfloat16, true>(
             p, plan, q, k, v, tile_map, tile_members, tile_lists, tile_counts,
             visibility, out, partial, stream);
       } else {
-        LaunchTileForDim<int8_t, __half, true>(p, plan, q, k, v, tile_map,
-                                               tile_members, tile_lists,
-                                               tile_counts, visibility, out,
-                                               partial, stream);
+        attend_err = LaunchTileForDim<int8_t, __half, true>(
+            p, plan, q, k, v, tile_map, tile_members, tile_lists, tile_counts,
+            visibility, out, partial, stream);
       }
     } else {
-      LaunchTileForDim<__half, __half, false>(p, plan, q, k, v, tile_map,
-                                              tile_members, tile_lists,
-                                              tile_counts, visibility, out,
-                                              partial, stream);
+      attend_err = LaunchTileForDim<__half, __half, false>(
+          p, plan, q, k, v, tile_map, tile_members, tile_lists, tile_counts,
+          visibility, out, partial, stream);
     }
   } else if (p.cache_type == kLiteRtNvidiaQsaFloat16) {
     int32_t* lists = static_cast<int32_t*>(workspace);
     int32_t* counts = lists + static_cast<size_t>(p.rows) * plan.capacity;
     LaunchRowList(p, plan, topk, visibility, bitmap_bytes, lists, counts,
                   partial, stream);
-    LaunchForDim<__half>(p, plan, q, k, v, lists, counts, visibility, out,
-                         partial, stream);
+    attend_err = LaunchForDim<__half>(p, plan, q, k, v, lists, counts,
+                                      visibility, out, partial, stream);
   } else if (p.cache_type == kLiteRtNvidiaQsaCacheInt8) {
     int32_t* lists = static_cast<int32_t*>(workspace);
     int32_t* counts = lists + static_cast<size_t>(p.rows) * plan.capacity;
     LaunchRowList(p, plan, topk, visibility, bitmap_bytes, lists, counts,
                   partial, stream);
-    LaunchForDim<int8_t>(p, plan, q, k, v, lists, counts, visibility, out,
-                         partial, stream);
+    attend_err = LaunchForDim<int8_t>(p, plan, q, k, v, lists, counts,
+                                      visibility, out, partial, stream);
   } else {
     int32_t* lists = static_cast<int32_t*>(workspace);
     int32_t* counts = lists + static_cast<size_t>(p.rows) * plan.capacity;
     LaunchRowList(p, plan, topk, visibility, bitmap_bytes, lists, counts,
                   partial, stream);
-    LaunchForDim<float>(p, plan, q, k, v, lists, counts, visibility, out,
-                        partial, stream);
+    attend_err = LaunchForDim<float>(p, plan, q, k, v, lists, counts,
+                                     visibility, out, partial, stream);
   }
+  if (attend_err != cudaSuccess) return attend_err;
   if (plan.splits > 1 && plan.row) {
     const float out_scale =
         p.cache_type == kLiteRtNvidiaQsaCacheInt8 ? p.v_scale : 1.0f;
