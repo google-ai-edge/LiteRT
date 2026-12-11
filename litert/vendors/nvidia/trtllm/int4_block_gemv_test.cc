@@ -4188,4 +4188,724 @@ TEST(Int4BlockGemvTest, DenseSlotTileOverridesAndMmaSplitKMatchReference) {
   }
 }
 
+// --- The single-pass gate+up hidden kernel (MoeHiddenDualKernel) ------------
+
+// Restores the environment's choice of the decode kernels at scope exit.
+struct RestoreMoeHiddenKernels {
+  ~RestoreMoeHiddenKernels() {
+    LiteRtNvidiaSetMoeDecodeOptOverrideForTest(-1);
+    LiteRtNvidiaSetMoeTwoWarpTierOverrideForTest(-1);
+    LiteRtNvidiaSetMoeInt2DualOverrideForTest(-1);
+    LiteRtNvidiaSetMoeInt4DualOverrideForTest(-1);
+    LiteRtNvidiaSetMoeDualSubTilesOverrideForTest(-1);
+  }
+};
+
+// A deterministic generator (xorshift64*), the same on every platform.
+class TestRandom {
+ public:
+  explicit TestRandom(uint64_t seed)
+      : state_(seed * 0x9e3779b97f4a7c15ULL + 0x2545f4914f6cdd1dULL) {
+    if (state_ == 0) state_ = 1;
+  }
+  uint64_t Next() {
+    state_ ^= state_ >> 12;
+    state_ ^= state_ << 25;
+    state_ ^= state_ >> 27;
+    return state_ * 0x2545f4914f6cdd1dULL;
+  }
+  uint32_t Below(uint32_t count) {
+    return static_cast<uint32_t>((Next() >> 33) % count);
+  }
+  float Uniform(float low, float high) {
+    return low +
+           (high - low) * (static_cast<float>(Next() >> 40) / 16777216.0f);
+  }
+  std::vector<uint8_t> Bytes(size_t count) {
+    std::vector<uint8_t> bytes(count);
+    for (size_t i = 0; i < count; i += sizeof(uint64_t)) {
+      const uint64_t value = Next();
+      std::memcpy(bytes.data() + i, &value,
+                  std::min(sizeof(uint64_t), count - i));
+    }
+    return bytes;
+  }
+
+ private:
+  uint64_t state_;
+};
+
+template <typename T>
+CudaAllocation UploadVector(const std::vector<T>& host) {
+  auto device = AllocateCuda(std::max<size_t>(host.size(), 1) * sizeof(T));
+  if (device && !host.empty()) {
+    EXPECT_EQ(cudaMemcpy(device.get(), host.data(), host.size() * sizeof(T),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+  }
+  return device;
+}
+
+// Experts for the hidden kernels' tests: the three projections as INT4 codes
+// and as INT2 codes (random bytes: every code, in whichever row order the
+// arena then claims), compact scales, which both codes take, and FP16 scales
+// for the INT4 ones, with zero scales among them.
+struct DualExperts {
+  struct Projection {
+    CudaAllocation int4;       // [rows, cols / 2]
+    CudaAllocation int2;       // [rows, cols / 4]
+    CudaAllocation fractions;  // [rows, cols / 32] bytes
+    CudaAllocation maxima;     // [rows] FP16
+    CudaAllocation halves;     // [rows, cols / 32] FP16
+  };
+  Projection gate;
+  Projection up;
+  Projection down;
+
+  DualExperts(int experts, int model_dim, int hidden_dim, uint64_t seed) {
+    TestRandom random(seed);
+    Fill(&gate, static_cast<size_t>(hidden_dim) * experts, model_dim, &random);
+    Fill(&up, static_cast<size_t>(hidden_dim) * experts, model_dim, &random);
+    Fill(&down, static_cast<size_t>(model_dim) * experts, hidden_dim, &random);
+  }
+
+  static void Fill(Projection* p, size_t rows, size_t cols,
+                   TestRandom* random) {
+    const size_t blocks = cols / 32;
+    p->int4 = UploadVector(random->Bytes(rows * cols / 2));
+    p->int2 = UploadVector(random->Bytes(rows * cols / 4));
+    std::vector<uint8_t> fractions = random->Bytes(rows * blocks);
+    std::vector<uint16_t> maxima(rows);
+    for (uint16_t& m : maxima) {
+      m = FloatToHalfBits(random->Uniform(0.02f, 0.2f));
+    }
+    std::vector<uint16_t> halves(rows * blocks);
+    for (uint16_t& h : halves) {
+      h = FloatToHalfBits(random->Uniform(0.003f, 0.02f));
+    }
+    // A row of zero scales, and a zero block in rows that have others.
+    maxima[rows / 2] = 0;
+    for (size_t b = 0; b < blocks; ++b) halves[(rows / 2) * blocks + b] = 0;
+    for (size_t row = 1; row < rows; row += 5) {
+      fractions[row * blocks + row % blocks] = 0;
+      halves[row * blocks + row % blocks] = 0;
+    }
+    p->fractions = UploadVector(fractions);
+    p->maxima = UploadVector(maxima);
+    p->halves = UploadVector(halves);
+  }
+
+  // 0: INT4 codes with compact scales; 1: INT4 with FP16 scales; 2: INT2;
+  // 3: centered INT2.
+  static constexpr int kKinds = 4;
+  LiteRtNvidiaMoeArena Arena(int kind, int expert_major) const {
+    LiteRtNvidiaMoeArena arena = {};
+    const bool int2 = kind >= 2;
+    arena.gate =
+        static_cast<const uint8_t*>((int2 ? gate.int2 : gate.int4).get());
+    arena.up = static_cast<const uint8_t*>((int2 ? up.int2 : up.int4).get());
+    arena.down =
+        static_cast<const uint8_t*>((int2 ? down.int2 : down.int4).get());
+    if (kind == 1) {
+      arena.gate_scales = gate.halves.get();
+      arena.up_scales = up.halves.get();
+      arena.down_scales = down.halves.get();
+    } else {
+      arena.gate_scales = gate.fractions.get();
+      arena.up_scales = up.fractions.get();
+      arena.down_scales = down.fractions.get();
+      arena.gate_scale_max = gate.maxima.get();
+      arena.up_scale_max = up.maxima.get();
+      arena.down_scale_max = down.maxima.get();
+      arena.compact_scales = 1;
+    }
+    arena.expert_major = expert_major;
+    arena.weight_bits = int2 ? 2 : 4;
+    arena.centered = kind == 3 ? 1 : 0;
+    return arena;
+  }
+};
+
+// What a launch left: the output's BF16 words and the whole workspace (the
+// routing a logits launch wrote, the FP32 hidden values, the partial sums).
+struct DualResult {
+  std::vector<uint16_t> output;
+  std::vector<uint8_t> workspace;
+};
+
+// A decode launch's inputs on the device, which Rewrite replaces in place
+// (a captured graph reads the same addresses), and a workspace and an
+// output for it.
+struct DualInputs {
+  static constexpr int kLogitsOffset = 3;
+  static constexpr size_t kGuard = 4096;
+  LiteRtNvidiaMoeShape shape;
+  int rot_d = 0;
+  size_t workspace_bytes = 0;
+  std::vector<uint16_t> activation;   // BF16 [rows, model_dim]
+  std::vector<int32_t> indices;       // [rows, top_k], some of no expert
+  std::vector<float> weights;         // [rows, top_k]
+  std::vector<uint16_t> logits_bf16;  // [rows, LogitsStride()]
+  std::vector<float> logits_fp32;     // [rows, LogitsStride()]
+  CudaAllocation d_activation;
+  CudaAllocation d_indices;
+  CudaAllocation d_weights;
+  CudaAllocation d_logits_bf16;
+  CudaAllocation d_logits_fp32;
+  CudaAllocation d_expert_scale;
+  CudaAllocation d_q2;
+  CudaAllocation d_q1;
+  CudaAllocation d_workspace;
+  CudaAllocation d_output;
+
+  DualInputs(const LiteRtNvidiaMoeShape& shape, int rot_d, uint64_t seed)
+      : shape(shape), rot_d(rot_d) {
+    workspace_bytes = LiteRtNvidiaMoeWorkspaceBytes(&shape);
+    EXPECT_GT(workspace_bytes, 0u);
+    TestRandom random(seed);
+    std::vector<float> expert_scale(shape.experts);
+    for (float& s : expert_scale) s = random.Uniform(0.9f, 1.1f);
+    const int m = shape.hidden_dim / rot_d;
+    std::vector<float> q2(static_cast<size_t>(rot_d) * rot_d);
+    for (float& v : q2) v = random.Uniform(-0.3f, 0.3f);
+    std::vector<float> q1(static_cast<size_t>(m) * m);
+    for (float& v : q1) v = random.Uniform(-0.3f, 0.3f);
+    d_expert_scale = UploadVector(expert_scale);
+    d_q2 = UploadVector(q2);
+    d_q1 = UploadVector(q1);
+    const size_t pairs = static_cast<size_t>(shape.rows) * shape.top_k;
+    const size_t logits = static_cast<size_t>(shape.rows) * LogitsStride();
+    d_activation = AllocateCuda(OutputBytes());
+    d_indices = AllocateCuda(pairs * sizeof(int32_t));
+    d_weights = AllocateCuda(pairs * sizeof(float));
+    d_logits_bf16 = AllocateCuda(logits * sizeof(uint16_t));
+    d_logits_fp32 = AllocateCuda(logits * sizeof(float));
+    d_workspace = AllocateCuda(workspace_bytes + kGuard);
+    d_output = AllocateCuda(OutputBytes());
+    Rewrite(seed + 1, /*activations=*/true, /*routing=*/true);
+  }
+
+  int LogitsStride() const { return shape.experts + 5; }
+  size_t OutputBytes() const {
+    return static_cast<size_t>(shape.rows) * shape.model_dim * sizeof(uint16_t);
+  }
+
+  // New activations and a new routing (indices, weights and logits) in the
+  // device buffers the launches read.
+  void Rewrite(uint64_t seed, bool activations, bool routing) {
+    TestRandom random(seed);
+    if (activations) {
+      activation.resize(static_cast<size_t>(shape.rows) * shape.model_dim);
+      for (uint16_t& a : activation) {
+        a = FloatToBf16Bits(random.Uniform(-1.0f, 1.0f));
+      }
+      Write(d_activation, activation);
+    }
+    if (!routing) return;
+    const int experts = shape.experts;
+    indices.resize(static_cast<size_t>(shape.rows) * shape.top_k);
+    weights.resize(indices.size());
+    for (int r = 0; r < shape.rows; ++r) {
+      // A row's experts a step apart, some rows meeting an expert twice.
+      const int first = static_cast<int>(random.Below(experts));
+      const int step =
+          experts > 2
+              ? 1 + 2 * static_cast<int>(random.Below((experts - 1) / 2))
+              : 1;
+      for (int j = 0; j < shape.top_k; ++j) {
+        const size_t pair = static_cast<size_t>(r) * shape.top_k + j;
+        indices[pair] = (first + j * step) % experts;
+        weights[pair] = random.Uniform(0.05f, 0.6f);
+      }
+    }
+    // Pairs of no expert: below the range in a row that has other pairs, and
+    // above it.
+    if (shape.top_k > 1) indices[shape.top_k - 1] = -1;
+    if (shape.rows > 1) indices.back() = experts;
+    const int stride = LogitsStride();
+    logits_bf16.resize(static_cast<size_t>(shape.rows) * stride);
+    logits_fp32.resize(logits_bf16.size());
+    for (int r = 0; r < shape.rows; ++r) {
+      for (int i = 0; i < stride; ++i) {
+        const size_t at = static_cast<size_t>(r) * stride + i;
+        // Columns that are no expert's would win every round.
+        const bool expert = i >= kLogitsOffset && i < kLogitsOffset + experts;
+        logits_bf16[at] =
+            FloatToBf16Bits(expert ? random.Uniform(-4.0f, 4.0f) : 30.0f);
+        logits_fp32[at] = expert ? random.Uniform(-4.0f, 4.0f) : 30.0f;
+      }
+    }
+    Write(d_indices, indices);
+    Write(d_weights, weights);
+    Write(d_logits_bf16, logits_bf16);
+    Write(d_logits_fp32, logits_fp32);
+  }
+
+  template <typename T>
+  static void Write(const CudaAllocation& device, const std::vector<T>& host) {
+    ASSERT_EQ(cudaMemcpy(device.get(), host.data(), host.size() * sizeof(T),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+  }
+
+  // `arena` with the hidden rotation of `stages` stages (0: none).
+  LiteRtNvidiaMoeArena Rotated(LiteRtNvidiaMoeArena arena, int stages) const {
+    if (stages > 0) {
+      arena.hidden_rot_q2 = static_cast<const float*>(d_q2.get());
+      arena.hidden_rot_q1 =
+          stages > 1 ? static_cast<const float*>(d_q1.get()) : nullptr;
+      arena.hidden_rot_d = rot_d;
+    }
+    return arena;
+  }
+
+  // The launch routed by the indices (routing 0), by the BF16 logits (1) or
+  // by the FP32 logits (2), at a nonzero offset of a wider row.
+  cudaError_t Launch(const LiteRtNvidiaMoeShape& launch_shape,
+                     const LiteRtNvidiaMoeArena& arena, int routing,
+                     int renormalize, int select_bf16_prob, void* workspace,
+                     void* output, cudaStream_t stream) const {
+    const auto* expert_scale = static_cast<const float*>(d_expert_scale.get());
+    if (routing == 0) {
+      return LiteRtNvidiaLaunchMoeInt4Block(
+          &launch_shape, &arena, d_activation.get(),
+          static_cast<const int32_t*>(d_indices.get()),
+          static_cast<const float*>(d_weights.get()), expert_scale, workspace,
+          output, stream);
+    }
+    if (routing == 1) {
+      return LiteRtNvidiaLaunchMoeInt4BlockLogits(
+          &launch_shape, &arena, d_activation.get(), d_logits_bf16.get(),
+          kLogitsOffset, LogitsStride(), renormalize, select_bf16_prob,
+          expert_scale, workspace, output, stream);
+    }
+    return LiteRtNvidiaLaunchMoeInt4BlockLogitsFp32(
+        &launch_shape, &arena, d_activation.get(),
+        static_cast<const float*>(d_logits_fp32.get()), kLogitsOffset,
+        LogitsStride(), renormalize, select_bf16_prob, expert_scale, workspace,
+        output, stream);
+  }
+
+  // The same bytes in a workspace and an output before every launch, which
+  // are no launch's: what a launch did not write shows.
+  void Prepare(void* workspace, void* output) const {
+    ASSERT_EQ(cudaMemset(workspace, 0x5a, workspace_bytes), cudaSuccess);
+    ASSERT_EQ(cudaMemset(static_cast<char*>(workspace) + workspace_bytes, 0xa5,
+                         kGuard),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemset(output, 0xff, OutputBytes()), cudaSuccess);
+  }
+
+  void Read(const void* workspace, const void* output,
+            DualResult* result) const {
+    std::vector<uint8_t> guarded(workspace_bytes + kGuard);
+    ASSERT_EQ(cudaMemcpy(guarded.data(), workspace, guarded.size(),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_EQ(
+        std::count(guarded.begin() + workspace_bytes, guarded.end(), 0xa5),
+        static_cast<std::ptrdiff_t>(kGuard))
+        << "the launch wrote past its workspace";
+    guarded.resize(workspace_bytes);
+    result->workspace = std::move(guarded);
+    result->output.resize(OutputBytes() / sizeof(uint16_t));
+    ASSERT_EQ(cudaMemcpy(result->output.data(), output, OutputBytes(),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+  }
+
+  // An eager launch in the inputs' own workspace and output.
+  DualResult Run(const LiteRtNvidiaMoeShape& launch_shape,
+                 const LiteRtNvidiaMoeArena& arena, int routing,
+                 int renormalize, int select_bf16_prob) const {
+    DualResult result;
+    Prepare(d_workspace.get(), d_output.get());
+    EXPECT_EQ(Launch(launch_shape, arena, routing, renormalize,
+                     select_bf16_prob, d_workspace.get(), d_output.get(),
+                     /*stream=*/nullptr),
+              cudaSuccess);
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    Read(d_workspace.get(), d_output.get(), &result);
+    return result;
+  }
+};
+
+// Every output value written (finite: not the fill), and outputs and
+// workspaces the same bit for bit.
+void ExpectSameDualResult(const DualResult& got, const DualResult& want) {
+  ASSERT_FALSE(got.output.empty());
+  ASSERT_EQ(got.output.size(), want.output.size());
+  ASSERT_EQ(got.workspace.size(), want.workspace.size());
+  size_t unwritten = 0;
+  size_t mismatches = 0;
+  size_t first = 0;
+  for (size_t i = 0; i < got.output.size(); ++i) {
+    unwritten += std::isfinite(Bf16BitsToFloat(got.output[i])) ? 0 : 1;
+    if (got.output[i] != want.output[i] && mismatches++ == 0) first = i;
+  }
+  EXPECT_EQ(unwritten, 0u) << "of " << got.output.size();
+  EXPECT_EQ(mismatches, 0u)
+      << "output words of " << got.output.size() << ", first at " << first;
+  const auto difference = std::mismatch(
+      got.workspace.begin(), got.workspace.end(), want.workspace.begin());
+  EXPECT_TRUE(difference.first == got.workspace.end())
+      << "the workspaces differ from byte "
+      << (difference.first - got.workspace.begin()) << " of "
+      << got.workspace.size();
+}
+
+// The bounds of the sub-tiles a grid sized to the device takes, from the
+// device's multiprocessors alone: each holds 1 to 32 blocks at once.
+void ExpectDeviceSizedSubTiles(const LiteRtNvidiaMoeShape& shape,
+                               int32_t sub_tiles) {
+  int device = 0;
+  int multiprocessors = 0;
+  ASSERT_EQ(cudaGetDevice(&device), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&multiprocessors,
+                                   cudaDevAttrMultiProcessorCount, device),
+            cudaSuccess);
+  ASSERT_GT(multiprocessors, 0);
+  const int64_t blocks =
+      static_cast<int64_t>(shape.hidden_dim / 4) * shape.rows * shape.top_k;
+  const auto waves = [blocks](int64_t slots) {
+    return static_cast<int32_t>(std::min<int64_t>(
+        4, std::max<int64_t>(1, (blocks + slots - 1) / slots)));
+  };
+  EXPECT_GE(sub_tiles, waves(static_cast<int64_t>(multiprocessors) * 32));
+  EXPECT_LE(sub_tiles, waves(multiprocessors));
+}
+
+// The single-pass hidden kernel gives the two-pass kernel's bits: the BF16
+// outputs and every byte of the workspace (the routing, the FP32 hidden
+// values), for INT4 experts with compact and with FP16 scales and for INT2
+// experts of both mappings, with 1 to 4 tiles a block and with the grid sized
+// to the device, over hidden dims whose last block is short of its tiles
+// (64 and 96 with 3 tiles a block; 512), rows 1, 3 and 8, top_k 1, 4 and 8,
+// model dims of 8, 32 and 64 input blocks (the 32- and 64-thread tiers), the
+// three gates, both row orders, a routing given with pairs of no expert, BF16
+// and FP32 logits at an offset of a wider row with and without BF16
+// probabilities and renormalization, and no, one and two stages of hidden
+// rotation.
+TEST(Int4BlockGemvTest, MoeDualHiddenMatchesTwoPassBitForBit) {
+  const RestoreMoeHiddenKernels restore;
+  constexpr int kExperts = 12;
+  constexpr int kRotD = 16;
+  int covered_routing[DualExperts::kKinds][3] = {};
+  int covered_rotation[DualExperts::kKinds][3] = {};
+  int covered_logits[2][2] = {};
+  int covered_gate[4] = {};
+  int covered_order[2] = {};
+  int device_sized[5] = {};
+  uint64_t variant = 0;
+  for (const int hidden_dim : {64, 96, 512}) {
+    for (const int model_dim : {256, 1024, 2048}) {
+      const DualExperts experts(kExperts, model_dim, hidden_dim,
+                                7 * hidden_dim + model_dim);
+      for (const int rows : {1, 3, 8}) {
+        for (const int top_k : {1, 4, 8}) {
+          LiteRtNvidiaMoeShape shape = {rows,
+                                        top_k,
+                                        kExperts,
+                                        model_dim,
+                                        hidden_dim,
+                                        /*gate=*/1,
+                                        /*unique_rows=*/0};
+          const DualInputs inputs(shape, kRotD, 1000 + variant);
+          for (int kind = 0; kind < DualExperts::kKinds; ++kind) {
+            // The rest of the matrix, drawn per launch; the counts below
+            // hold every combination to have been drawn.
+            TestRandom pick(++variant);
+            const int routing = static_cast<int>(pick.Below(3));
+            const int renormalize = static_cast<int>(pick.Below(2));
+            const int select_bf16_prob = static_cast<int>(pick.Below(2));
+            const int rotation = static_cast<int>(pick.Below(3));
+            const int expert_major = static_cast<int>(pick.Below(2));
+            shape.gate = 1 + static_cast<int>(pick.Below(3));
+            SCOPED_TRACE(
+                ::testing::Message()
+                << "rows=" << rows << " top_k=" << top_k
+                << " model_dim=" << model_dim << " hidden_dim=" << hidden_dim
+                << " gate=" << shape.gate << " kind=" << kind
+                << " expert_major=" << expert_major << " routing=" << routing
+                << " renormalize=" << renormalize << " select_bf16_prob="
+                << select_bf16_prob << " rotation=" << rotation);
+            ++covered_routing[kind][routing];
+            ++covered_rotation[kind][rotation];
+            if (routing != 0) ++covered_logits[renormalize][select_bf16_prob];
+            ++covered_gate[shape.gate];
+            ++covered_order[expert_major];
+            const LiteRtNvidiaMoeArena arena =
+                inputs.Rotated(experts.Arena(kind, expert_major), rotation);
+            LiteRtNvidiaSetMoeInt2DualOverrideForTest(0);
+            LiteRtNvidiaSetMoeInt4DualOverrideForTest(0);
+            ASSERT_EQ(LiteRtNvidiaMoeDualHiddenSubTilesForTest(&shape, &arena,
+                                                               /*normed=*/0),
+                      0);
+            const DualResult two_pass = inputs.Run(
+                shape, arena, routing, renormalize, select_bf16_prob);
+            LiteRtNvidiaSetMoeInt2DualOverrideForTest(1);
+            LiteRtNvidiaSetMoeInt4DualOverrideForTest(1);
+            for (const int32_t setting : {1, 2, 3, 4, 0}) {
+              SCOPED_TRACE(::testing::Message() << "sub_tiles=" << setting);
+              LiteRtNvidiaSetMoeDualSubTilesOverrideForTest(setting);
+              const int32_t sub_tiles =
+                  LiteRtNvidiaMoeDualHiddenSubTilesForTest(&shape, &arena,
+                                                           /*normed=*/0);
+              if (setting != 0) {
+                ASSERT_EQ(sub_tiles, setting);
+              } else {
+                ASSERT_GE(sub_tiles, 1);
+                ASSERT_LE(sub_tiles, 4);
+                ExpectDeviceSizedSubTiles(shape, sub_tiles);
+                ++device_sized[sub_tiles];
+              }
+              const DualResult dual = inputs.Run(shape, arena, routing,
+                                                 renormalize, select_bf16_prob);
+              ExpectSameDualResult(dual, two_pass);
+            }
+            LiteRtNvidiaSetMoeDualSubTilesOverrideForTest(-1);
+          }
+        }
+      }
+    }
+  }
+  for (int kind = 0; kind < DualExperts::kKinds; ++kind) {
+    for (int i = 0; i < 3; ++i) {
+      EXPECT_GT(covered_routing[kind][i], 0) << "kind=" << kind << " " << i;
+      EXPECT_GT(covered_rotation[kind][i], 0) << "kind=" << kind << " " << i;
+    }
+  }
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_GT(covered_logits[i / 2][i % 2], 0) << i;
+  }
+  for (int gate = 1; gate <= 3; ++gate) EXPECT_GT(covered_gate[gate], 0);
+  EXPECT_GT(covered_order[0], 0);
+  EXPECT_GT(covered_order[1], 0);
+  // 16 blocks are one wave on any device.
+  EXPECT_GT(device_sized[1], 0);
+  std::printf(
+      "device-sized sub-tiles over the matrix: 1: %d, 2: %d, 3: %d, "
+      "4: %d launches\n",
+      device_sized[1], device_sized[2], device_sized[3], device_sized[4]);
+}
+
+// Which launches take the single-pass hidden kernel, and its bits on the
+// wider tiers: INT4 experts on the 32- and 64-thread tiers by default and on
+// the 96- and 128-thread ones only when asked (2), never with a fused norm;
+// INT2 experts on every tier, as before. With the decode kernels'
+// optimizations off (the down kernel per pair and its combine) as with them.
+TEST(Int4BlockGemvTest, MoeDualHiddenTiersAndSwitches) {
+  const RestoreMoeHiddenKernels restore;
+  constexpr int kExperts = 12;
+  struct Case {
+    int rows;
+    int top_k;
+    int model_dim;
+    int hidden_dim;
+    int two_warp_tier;  // 0: 33 to 64 input blocks take 96 threads
+    int threads;        // of a hidden block
+  };
+  const Case cases[] = {
+      {1, 8, 1024, 96, 1, 32},  {2, 4, 2048, 96, 1, 64},
+      {1, 4, 2048, 64, 0, 96},  {3, 2, 2816, 96, 1, 96},
+      {1, 8, 4096, 64, 1, 128}, {8, 9, 3200, 96, 1, 128},
+  };
+  const bool default_environment =
+      std::getenv("LITERT_NVIDIA_MOE_INT4_DUAL") == nullptr &&
+      std::getenv("LITERT_NVIDIA_MOE_INT2_DUAL") == nullptr;
+  uint64_t variant = 0;
+  for (const Case& c : cases) {
+    LiteRtNvidiaMoeShape shape = {c.rows,           c.top_k,      kExperts,
+                                  c.model_dim,      c.hidden_dim, /*gate=*/3,
+                                  /*unique_rows=*/0};
+    const DualExperts experts(kExperts, c.model_dim, c.hidden_dim,
+                              c.model_dim + c.threads);
+    const DualInputs inputs(shape, /*rot_d=*/32, 5000 + variant);
+    LiteRtNvidiaSetMoeTwoWarpTierOverrideForTest(c.two_warp_tier);
+    const bool narrow = c.threads <= 64;
+    for (int kind = 0; kind < DualExperts::kKinds; ++kind) {
+      for (const int32_t decode_opt : {1, 0}) {
+        TestRandom pick(++variant);
+        const int routing = static_cast<int>(pick.Below(3));
+        const int rotation = static_cast<int>(pick.Below(3));
+        const int expert_major = static_cast<int>(pick.Below(2));
+        SCOPED_TRACE(::testing::Message()
+                     << "rows=" << c.rows << " top_k=" << c.top_k
+                     << " model_dim=" << c.model_dim << " hidden_dim="
+                     << c.hidden_dim << " threads=" << c.threads
+                     << " kind=" << kind << " decode_opt=" << decode_opt
+                     << " routing=" << routing << " rotation=" << rotation
+                     << " expert_major=" << expert_major);
+        LiteRtNvidiaSetMoeDecodeOptOverrideForTest(decode_opt);
+        const LiteRtNvidiaMoeArena arena =
+            inputs.Rotated(experts.Arena(kind, expert_major), rotation);
+        const bool int2 = kind >= 2;
+        const auto planned = [&](int32_t normed) {
+          return LiteRtNvidiaMoeDualHiddenSubTilesForTest(&shape, &arena,
+                                                          normed);
+        };
+        LiteRtNvidiaSetMoeDualSubTilesOverrideForTest(-1);
+        LiteRtNvidiaSetMoeInt2DualOverrideForTest(-1);
+        LiteRtNvidiaSetMoeInt4DualOverrideForTest(-1);
+        if (default_environment) {
+          // The defaults: INT2 on every tier, INT4 on the narrow ones.
+          EXPECT_EQ(planned(0) > 0, int2 || narrow);
+        }
+        LiteRtNvidiaSetMoeInt2DualOverrideForTest(0);
+        LiteRtNvidiaSetMoeInt4DualOverrideForTest(0);
+        ASSERT_EQ(planned(0), 0);
+        const DualResult two_pass =
+            inputs.Run(shape, arena, routing, /*renormalize=*/1,
+                       /*select_bf16_prob=*/0);
+        LiteRtNvidiaSetMoeInt2DualOverrideForTest(1);
+        LiteRtNvidiaSetMoeInt4DualOverrideForTest(1);
+        EXPECT_EQ(planned(0) > 0, int2 || narrow);
+        LiteRtNvidiaSetMoeInt4DualOverrideForTest(2);
+        // A fused norm keeps its own kernels (INT2 experts take no norm).
+        if (!int2) EXPECT_EQ(planned(1), 0);
+        for (const int32_t setting : {1, 3, 4, 0}) {
+          SCOPED_TRACE(::testing::Message() << "sub_tiles=" << setting);
+          LiteRtNvidiaSetMoeDualSubTilesOverrideForTest(setting);
+          const int32_t sub_tiles = planned(0);
+          if (setting != 0) {
+            ASSERT_EQ(sub_tiles, setting);
+          } else {
+            ASSERT_GE(sub_tiles, 1);
+            ExpectDeviceSizedSubTiles(shape, sub_tiles);
+          }
+          const DualResult dual =
+              inputs.Run(shape, arena, routing, /*renormalize=*/1,
+                         /*select_bf16_prob=*/0);
+          ExpectSameDualResult(dual, two_pass);
+        }
+      }
+    }
+  }
+  // A prefill's shape and a verify step's grouped rows run other kernels.
+  LiteRtNvidiaSetMoeInt2DualOverrideForTest(1);
+  LiteRtNvidiaSetMoeInt4DualOverrideForTest(2);
+  LiteRtNvidiaSetMoeDualSubTilesOverrideForTest(2);
+  const DualExperts experts(kExperts, 256, 64, 3);
+  LiteRtNvidiaMoeArena arena = experts.Arena(/*kind=*/0, /*expert_major=*/1);
+  LiteRtNvidiaMoeShape shape = {4, 4, kExperts, 256, 64, 1, 0};
+  EXPECT_EQ(LiteRtNvidiaMoeDualHiddenSubTilesForTest(&shape, &arena, 0), 2);
+  arena.group_rows = 1;
+  EXPECT_EQ(LiteRtNvidiaMoeDualHiddenSubTilesForTest(&shape, &arena, 0), 0);
+  arena.group_rows = 0;
+  shape.rows = 128;
+  EXPECT_EQ(LiteRtNvidiaMoeDualHiddenSubTilesForTest(&shape, &arena, 0), 0);
+  EXPECT_EQ(LiteRtNvidiaMoeDualHiddenSubTilesForTest(nullptr, &arena, 0), 0);
+  EXPECT_EQ(LiteRtNvidiaMoeDualHiddenSubTilesForTest(&shape, nullptr, 0), 0);
+}
+
+// The decode launch with the single-pass hidden kernel captured into a CUDA
+// graph (cudaStreamCaptureModeThreadLocal, the mode in which a query of the
+// device that is not relaxed invalidates the capture) and replayed three
+// times while the activations and the routing (logits, or indices and
+// weights) are rewritten in place: every replay gives the bits of an eager
+// launch over the same inputs. The first capture is of a launch that has yet
+// to ask the device for the kernel's occupancy, the second of one that has:
+// both hold the same nodes.
+TEST(Int4BlockGemvTest, MoeDualDecodeCapturedReplayBitExact) {
+  const RestoreMoeHiddenKernels restore;
+  constexpr int kExperts = 12;
+  struct Case {
+    int rows;
+    int top_k;
+    int model_dim;
+    int hidden_dim;
+    int gate;
+    int kind;  // DualExperts::Arena's
+    int routing;
+    int renormalize;
+    int select_bf16_prob;
+    int rotation;
+    int32_t sub_tiles;  // 0: sized to the device
+  };
+  const Case cases[] = {
+      // A decode step of INT4 experts: 64 input blocks, 512 hidden dims.
+      {1, 8, 2048, 512, 1, 0, 1, 1, 0, 2, 0},
+      // The same of centered INT2 experts, FP32 logits.
+      {1, 8, 2048, 512, 3, 3, 2, 1, 1, 2, 0},
+      // Rows that take several waves of blocks on any device.
+      {8, 8, 2048, 512, 1, 2, 1, 0, 1, 0, 0},
+      // A verify step's rows, a short last block, the routing given.
+      {4, 4, 1024, 96, 2, 1, 0, 1, 0, 1, 3},
+      {3, 1, 256, 64, 3, 0, 2, 0, 0, 0, 4},
+  };
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  uint64_t seed = 9000;
+  for (const Case& c : cases) {
+    SCOPED_TRACE(::testing::Message()
+                 << "rows=" << c.rows << " top_k=" << c.top_k << " model_dim="
+                 << c.model_dim << " hidden_dim=" << c.hidden_dim
+                 << " kind=" << c.kind << " routing=" << c.routing
+                 << " rotation=" << c.rotation << " sub_tiles=" << c.sub_tiles);
+    const LiteRtNvidiaMoeShape shape = {
+        c.rows,           c.top_k, kExperts, c.model_dim, c.hidden_dim, c.gate,
+        /*unique_rows=*/0};
+    const DualExperts experts(kExperts, c.model_dim, c.hidden_dim, ++seed);
+    DualInputs inputs(shape, /*rot_d=*/16, ++seed);
+    const LiteRtNvidiaMoeArena arena =
+        inputs.Rotated(experts.Arena(c.kind, /*expert_major=*/1), c.rotation);
+    LiteRtNvidiaSetMoeInt2DualOverrideForTest(1);
+    LiteRtNvidiaSetMoeInt4DualOverrideForTest(1);
+    LiteRtNvidiaSetMoeDualSubTilesOverrideForTest(c.sub_tiles);
+    ASSERT_GT(LiteRtNvidiaMoeDualHiddenSubTilesForTest(&shape, &arena, 0), 0);
+    // The graph's own workspace and output; the eager launches take the
+    // inputs'.
+    auto graph_workspace =
+        AllocateCuda(inputs.workspace_bytes + DualInputs::kGuard);
+    auto graph_output = AllocateCuda(inputs.OutputBytes());
+    ASSERT_TRUE(graph_workspace && graph_output);
+    const auto capture = [&](cudaGraph_t* graph, size_t* nodes) {
+      ASSERT_EQ(
+          cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+          cudaSuccess);
+      const cudaError_t launched = inputs.Launch(
+          shape, arena, c.routing, c.renormalize, c.select_bf16_prob,
+          graph_workspace.get(), graph_output.get(), stream);
+      ASSERT_EQ(cudaStreamEndCapture(stream, graph), cudaSuccess);
+      ASSERT_EQ(launched, cudaSuccess);
+      ASSERT_NE(*graph, nullptr);
+      ASSERT_EQ(cudaGraphGetNodes(*graph, nullptr, nodes), cudaSuccess);
+    };
+    cudaGraph_t graph = nullptr;
+    size_t nodes = 0;
+    LiteRtNvidiaResetMoeDualOccupancyForTest();
+    capture(&graph, &nodes);
+    ASSERT_NE(graph, nullptr);
+    cudaGraph_t warm_graph = nullptr;
+    size_t warm_nodes = 0;
+    capture(&warm_graph, &warm_nodes);
+    ASSERT_NE(warm_graph, nullptr);
+    EXPECT_GT(nodes, 0u);
+    EXPECT_EQ(nodes, warm_nodes);
+    EXPECT_EQ(cudaGraphDestroy(warm_graph), cudaSuccess);
+    cudaGraphExec_t exec = nullptr;
+    ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+    std::vector<uint16_t> previous;
+    for (int replay = 0; replay < 3; ++replay) {
+      SCOPED_TRACE(::testing::Message() << "replay=" << replay);
+      // The second replay changes the routing alone.
+      inputs.Rewrite(++seed, /*activations=*/replay != 1, /*routing=*/true);
+      const DualResult eager = inputs.Run(shape, arena, c.routing,
+                                          c.renormalize, c.select_bf16_prob);
+      DualResult replayed;
+      inputs.Prepare(graph_workspace.get(), graph_output.get());
+      ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      inputs.Read(graph_workspace.get(), graph_output.get(), &replayed);
+      ExpectSameDualResult(replayed, eager);
+      // The graph read what was rewritten.
+      EXPECT_TRUE(replayed.output != previous);
+      previous = replayed.output;
+    }
+    EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+    EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  }
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
 }  // namespace

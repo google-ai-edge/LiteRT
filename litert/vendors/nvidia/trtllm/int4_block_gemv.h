@@ -299,4 +299,34 @@ extern "C" void LiteRtNvidiaSetMoeTwoWarpTierOverrideForTest(int32_t mode);
 // single-pass dual kernel, <0 restores the environment setting (default on).
 extern "C" void LiteRtNvidiaSetMoeInt2DualOverrideForTest(int32_t mode);
 
+// Test-only override for the single-pass gate+up hidden kernel over INT4
+// experts without a fused norm (LITERT_NVIDIA_MOE_INT4_DUAL): 0 forces the
+// two-pass kernel, 1 the single-pass kernel on the 32- and 64-thread tiers
+// (up to 64 input blocks; the default), 2 on every tier, <0 restores the
+// environment setting.
+extern "C" void LiteRtNvidiaSetMoeInt4DualOverrideForTest(int32_t mode);
+
+// Test-only override for the tiles of four hidden channels a block of the
+// single-pass hidden kernel takes (LITERT_NVIDIA_MOE_DUAL_SUB_TILES): 0 sizes
+// the grid to the device (the default: as many as bring one tile a block
+// within the blocks its multiprocessors hold at once, 1 to 4), 1 to 4 forces
+// that many, <0 restores the environment setting. The output bits do not
+// depend on it.
+extern "C" void LiteRtNvidiaSetMoeDualSubTilesOverrideForTest(
+    int32_t sub_tiles);
+
+// Test-only: forgets what the device said of the single-pass hidden kernel's
+// occupancy, so that the next launch asks again (as the first launch of a
+// process does, which may be one a stream capture records).
+extern "C" void LiteRtNvidiaResetMoeDualOccupancyForTest(void);
+
+// Test-only: the tiles a block of the single-pass hidden kernel takes in a
+// decode launch of `shape` over `arena` on the current device (1 to 4), or 0
+// where the launch runs another hidden kernel (the two-pass one, a normed
+// launch's own, a verify step's grouped rows) or `shape` is a prefill's.
+// `normed` nonzero: a launch with a fused norm.
+extern "C" int32_t LiteRtNvidiaMoeDualHiddenSubTilesForTest(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
+    int32_t normed);
+
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_INT4_BLOCK_GEMV_H_

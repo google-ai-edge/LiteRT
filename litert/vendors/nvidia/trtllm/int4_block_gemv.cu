@@ -238,6 +238,55 @@ bool MoeInt2DualEnabled() {
   return enabled;
 }
 
+// The single-pass gate+up hidden kernel over INT4 experts, where no norm is
+// fused into the projection (LITERT_NVIDIA_MOE_INT4_DUAL): 1, the default,
+// the 32- and 64-thread tiers (up to 64 input blocks, a model_dim of up to
+// 2048), whose wider siblings keep the two-pass kernel they were measured
+// with; 2, every tier; 0, the two-pass kernel. Read once at init unless
+// overridden for tests.
+std::atomic<int32_t> g_moe_int4_dual_override{-1};
+
+int32_t MoeInt4DualMode() {
+  const int32_t override_value =
+      g_moe_int4_dual_override.load(std::memory_order_relaxed);
+  if (override_value >= 0) return std::min<int32_t>(override_value, 2);
+  static const int32_t mode = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_MOE_INT4_DUAL");
+    if (value == nullptr) return 1;
+    if (std::strcmp(value, "0") == 0) return 0;
+    if (std::strcmp(value, "2") == 0) return 2;
+    return 1;
+  }();
+  return mode;
+}
+
+// The tiles of four hidden channels a block of the single-pass hidden kernel
+// takes one after the other (LITERT_NVIDIA_MOE_DUAL_SUB_TILES): 0, the
+// default, as many as bring the grid within the blocks the device holds at
+// once (DualSubTiles); 1 to kDualMaxSubTiles, that many on every device.
+// Read once at init unless overridden for tests.
+constexpr int32_t kDualMaxSubTiles = 4;
+std::atomic<int32_t> g_moe_dual_sub_tiles_override{-1};
+
+int32_t MoeDualSubTilesSetting() {
+  const int32_t override_value =
+      g_moe_dual_sub_tiles_override.load(std::memory_order_relaxed);
+  if (override_value >= 0) return std::min(override_value, kDualMaxSubTiles);
+  static const int32_t setting = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_MOE_DUAL_SUB_TILES");
+    if (value == nullptr || value[0] < '1' ||
+        value[0] > '0' + kDualMaxSubTiles || value[1] != '\0') {
+      return 0;
+    }
+    return value[0] - '0';
+  }();
+  return setting;
+}
+
+// Bumped by LiteRtNvidiaResetMoeDualOccupancyForTest: what
+// DualBlocksPerMultiProcessor holds from an epoch before is asked for again.
+std::atomic<uint32_t> g_moe_dual_occupancy_epoch{0};
+
 // Adaptive CTA TileRows for single-row decode projections (default ON;
 // LITERT_NVIDIA_GEMV_ADAPTIVE_TILES=0 reverts to baseline TileRows). Read once
 // at init.
@@ -1140,13 +1189,67 @@ __device__ __forceinline__ void AccumulateInt2Word(
   }
 }
 
-// Single-pass TileRows=4 INT2 hidden projection: loads 4 gate and 4 up rows
-// (8 weight rows total, matching MoeHiddenKernel's register footprint with zero
+// A block's INT4 words and scales of a tile's rows, as AccumulateTile loads
+// them (compact scales take the rows' maxima, row_max): a row past the tile
+// has zero words and a zero scale.
+template <int TileRows, bool kCompact>
+__device__ __forceinline__ void LoadInt4Block(const WeightTile& tile,
+                                              const __half (&row_max)[TileRows],
+                                              int b, uint4 (&words)[TileRows],
+                                              float (&scales)[TileRows]) {
+#pragma unroll
+  for (int i = 0; i < TileRows; ++i) {
+    if (i < tile.valid_rows) {
+      words[i] = __ldg(reinterpret_cast<const uint4*>(
+          tile.weights + i * tile.weight_stride + b * (kBlock / 2)));
+      if constexpr (kCompact) {
+        scales[i] = __half2float(row_max[i]) * (1.0f / 255.0f) *
+                    static_cast<float>(
+                        __ldg(tile.fractions + i * tile.scale_stride + b));
+      } else {
+        scales[i] = __half2float(tile.scales[i * tile.scale_stride + b]);
+      }
+    } else {
+      words[i] = make_uint4(0, 0, 0, 0);
+      scales[i] = 0.0f;
+    }
+  }
+}
+
+// Word `w` of a row's block (columns 8w to 8w + 7) times the activations'
+// pairs of those columns into `acc`: AccumulateTile's products in its order.
+__device__ __forceinline__ void AccumulateInt4Word(const uint4& words,
+                                                   float scale,
+                                                   const float2 (&pairs)[4],
+                                                   int w, float& acc) {
+  const uint32_t word = w == 0   ? words.x
+                        : w == 1 ? words.y
+                        : w == 2 ? words.z
+                                 : words.w;
+#pragma unroll
+  for (int n = 0; n < 4; ++n) {
+    const float w0 = Nibble(word, 2 * n) * scale;
+    const float w1 = Nibble(word, 2 * n + 1) * scale;
+    acc = fmaf(pairs[n].x, w0, acc);
+    acc = fmaf(pairs[n].y, w1, acc);
+  }
+}
+
+// Single-pass TileRows=4 hidden projection: loads 4 gate and 4 up rows (8
+// weight rows total, matching MoeHiddenKernel's register footprint with zero
 // spills while doubling CTA concurrency), reads the activation row once per
 // 4 output channels, accumulates in the exact FP32 fmaf order of
-// AccumulateTile, and reduces both tiles with one ReduceTile2 barrier. Routing
-// stays folded in as in MoeHiddenKernel.
-template <int Threads, int kBits = 2>
+// AccumulateTile, and reduces both tiles with one ReduceTile2 barrier, so
+// each output has the two-pass kernel's bits. Routing stays folded in as in
+// MoeHiddenKernel. kBits 2: INT2 experts (compact scales); 4: INT4 experts,
+// compact or FP16 scales. No norm is fused.
+//
+// Grid (ceil(hidden_dim / (kDualTileRows * sub_tiles)), rows * top_k): a
+// block takes `sub_tiles` tiles of kDualTileRows channels one after the
+// other, routing once and carrying nothing from one tile to the next, so
+// that a device with fewer multiprocessors runs the grid in one wave
+// (DualSubTiles) with the same bits.
+template <int Threads, bool kCompact, int kBits>
 __global__ void __launch_bounds__(Threads)
     MoeHiddenDualKernel(const __nv_bfloat16* __restrict__ activation,
                         const int32_t* __restrict__ top_indices,
@@ -1156,8 +1259,9 @@ __global__ void __launch_bounds__(Threads)
                         int32_t* __restrict__ route_indices,
                         float* __restrict__ route_weights,
                         LiteRtNvidiaMoeArena arena, LiteRtNvidiaMoeShape shape,
-                        float* __restrict__ hidden) {
-  static_assert(kBits == 2, "MoeHiddenDualKernel is for INT2 compact experts");
+                        float* __restrict__ hidden, int sub_tiles) {
+  static_assert(kBits == 4 || (kBits == 2 && kCompact),
+                "INT2 experts carry compact scales");
   static_assert(kBlock % kDualTileRows == 0,
                 "kDualTileRows must divide hidden_dim");
   constexpr int kWarps = Threads / kWarpSize;
@@ -1185,65 +1289,166 @@ __global__ void __launch_bounds__(Threads)
   } else {
     expert = top_indices[pair];
   }
-  const int o0 = blockIdx.x * kDualTileRows;
   if (expert < 0 || expert >= shape.experts) return;
-
-  const WeightTile gate_tile = ExpertTile(
-      arena.gate, arena.gate_scales, arena.gate_scale_max, arena.compact_scales,
-      arena.expert_major, shape.experts, expert, o0, shape.hidden_dim,
-      shape.model_dim, kDualTileRows, kBits);
-  const WeightTile up_tile = ExpertTile(
-      arena.up, arena.up_scales, arena.up_scale_max, arena.compact_scales,
-      arena.expert_major, shape.experts, expert, o0, shape.hidden_dim,
-      shape.model_dim, kDualTileRows, kBits);
-  const int valid = gate_tile.valid_rows;
-
-  __half gate_max[kDualTileRows];
-  __half up_max[kDualTileRows];
-#pragma unroll
-  for (int i = 0; i < kDualTileRows; ++i) {
-    gate_max[i] = i < valid
-                      ? __ldg(gate_tile.scale_max + i * gate_tile.max_stride)
-                      : __float2half(0.0f);
-    up_max[i] = i < valid ? __ldg(up_tile.scale_max + i * up_tile.max_stride)
-                          : __float2half(0.0f);
-  }
 
   const __nv_bfloat16* act_row =
       activation + static_cast<size_t>(row) * shape.model_dim;
   const int blocks = shape.model_dim / kBlock;
-  float gate[1][kDualTileRows] = {};
-  float up[1][kDualTileRows] = {};
-  for (int b = threadIdx.x; b < blocks; b += Threads) {
-    uint2 gate_words[kDualTileRows];
-    float gate_mul[kDualTileRows];
-    float gate_add[kDualTileRows];
-    uint2 up_words[kDualTileRows];
-    float up_mul[kDualTileRows];
-    float up_add[kDualTileRows];
-    LoadInt2Block<kDualTileRows>(gate_tile, gate_max, b, arena.centered,
-                                 gate_words, gate_mul, gate_add);
-    LoadInt2Block<kDualTileRows>(up_tile, up_max, b, arena.centered, up_words,
-                                 up_mul, up_add);
+  for (int t = 0; t < sub_tiles; ++t) {
+    const int o0 = (blockIdx.x * sub_tiles + t) * kDualTileRows;
+    if (o0 >= shape.hidden_dim) break;
+    const WeightTile gate_tile = ExpertTile(
+        arena.gate, arena.gate_scales, arena.gate_scale_max,
+        arena.compact_scales, arena.expert_major, shape.experts, expert, o0,
+        shape.hidden_dim, shape.model_dim, kDualTileRows, kBits);
+    const WeightTile up_tile = ExpertTile(
+        arena.up, arena.up_scales, arena.up_scale_max, arena.compact_scales,
+        arena.expert_major, shape.experts, expert, o0, shape.hidden_dim,
+        shape.model_dim, kDualTileRows, kBits);
+    const int valid = gate_tile.valid_rows;
+
+    __half gate_max[kDualTileRows];
+    __half up_max[kDualTileRows];
+    if constexpr (kCompact) {
 #pragma unroll
-    for (int w = 0; w < 4; ++w) {
-      float2 pairs[4];
-      LoadPairs<__nv_bfloat16>(act_row + b * kBlock + w * 8, pairs);
-      AccumulateInt2Word<kDualTileRows>(gate_words, gate_mul, gate_add, pairs,
-                                        w, gate);
-      AccumulateInt2Word<kDualTileRows>(up_words, up_mul, up_add, pairs, w, up);
-    }
-  }
-  ReduceTile2<1, Threads, kDualTileRows>(gate, up, warp_sums);
-  if (threadIdx.x == 0) {
-    float* out = hidden + static_cast<size_t>(pair) * shape.hidden_dim + o0;
-#pragma unroll
-    for (int i = 0; i < kDualTileRows; ++i) {
-      if (i < valid) {
-        out[i] = Gelu(gate[0][i], shape.gate) * up[0][i];
+      for (int i = 0; i < kDualTileRows; ++i) {
+        gate_max[i] =
+            i < valid ? __ldg(gate_tile.scale_max + i * gate_tile.max_stride)
+                      : __float2half(0.0f);
+        up_max[i] = i < valid
+                        ? __ldg(up_tile.scale_max + i * up_tile.max_stride)
+                        : __float2half(0.0f);
       }
     }
+
+    float gate[1][kDualTileRows] = {};
+    float up[1][kDualTileRows] = {};
+    for (int b = threadIdx.x; b < blocks; b += Threads) {
+      if constexpr (kBits == 2) {
+        uint2 gate_words[kDualTileRows];
+        float gate_mul[kDualTileRows];
+        float gate_add[kDualTileRows];
+        uint2 up_words[kDualTileRows];
+        float up_mul[kDualTileRows];
+        float up_add[kDualTileRows];
+        LoadInt2Block<kDualTileRows>(gate_tile, gate_max, b, arena.centered,
+                                     gate_words, gate_mul, gate_add);
+        LoadInt2Block<kDualTileRows>(up_tile, up_max, b, arena.centered,
+                                     up_words, up_mul, up_add);
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+          float2 pairs[4];
+          LoadPairs<__nv_bfloat16>(act_row + b * kBlock + w * 8, pairs);
+          AccumulateInt2Word<kDualTileRows>(gate_words, gate_mul, gate_add,
+                                            pairs, w, gate);
+          AccumulateInt2Word<kDualTileRows>(up_words, up_mul, up_add, pairs, w,
+                                            up);
+        }
+      } else {
+        uint4 gate_words[kDualTileRows];
+        float gate_scales[kDualTileRows];
+        uint4 up_words[kDualTileRows];
+        float up_scales[kDualTileRows];
+        LoadInt4Block<kDualTileRows, kCompact>(gate_tile, gate_max, b,
+                                               gate_words, gate_scales);
+        LoadInt4Block<kDualTileRows, kCompact>(up_tile, up_max, b, up_words,
+                                               up_scales);
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+          float2 pairs[4];
+          LoadPairs<__nv_bfloat16>(act_row + b * kBlock + w * 8, pairs);
+#pragma unroll
+          for (int i = 0; i < kDualTileRows; ++i) {
+            AccumulateInt4Word(gate_words[i], gate_scales[i], pairs, w,
+                               gate[0][i]);
+            AccumulateInt4Word(up_words[i], up_scales[i], pairs, w, up[0][i]);
+          }
+        }
+      }
+    }
+    ReduceTile2<1, Threads, kDualTileRows>(gate, up, warp_sums);
+    if (threadIdx.x == 0) {
+      float* out = hidden + static_cast<size_t>(pair) * shape.hidden_dim + o0;
+#pragma unroll
+      for (int i = 0; i < kDualTileRows; ++i) {
+        if (i < valid) {
+          out[i] = Gelu(gate[0][i], shape.gate) * up[0][i];
+        }
+      }
+    }
+    // Thread 0 has read the warps' sums before the next tile's are written.
+    if constexpr (kWarps > 1) {
+      if (t + 1 < sub_tiles) __syncthreads();
+    }
   }
+}
+
+// The blocks of MoeHiddenDualKernel<Threads, kCompact, kBits> a
+// multiprocessor of the current device holds at once: asked once per device
+// and instantiation, under the relaxed capture mode that makes the queries
+// legal while the calling thread captures a stream (QueryDeviceMultiProcessors
+// likewise); 512 / Threads where the device does not say.
+template <int Threads, bool kCompact, int kBits>
+int DualBlocksPerMultiProcessor() {
+  static constexpr int kMaxDevices = 64;
+  // The epoch of the answer plus one in the high half, the answer in the low.
+  static std::atomic<uint64_t> cached_blocks[kMaxDevices]{};
+  const uint64_t epoch =
+      static_cast<uint64_t>(
+          g_moe_dual_occupancy_epoch.load(std::memory_order_acquire)) +
+      1;
+  int device = -1;
+  const bool indexed = cudaGetDevice(&device) == cudaSuccess && device >= 0 &&
+                       device < kMaxDevices;
+  if (indexed) {
+    const uint64_t entry =
+        cached_blocks[device].load(std::memory_order_acquire);
+    if ((entry >> 32) == epoch) {
+      return static_cast<int>(entry & 0xffffffffu);
+    }
+  }
+  cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+  const bool relaxed =
+      cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess;
+  int blocks = 0;
+  const cudaError_t status = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+      &blocks, MoeHiddenDualKernel<Threads, kCompact, kBits>, Threads,
+      /*dynamicSMemSize=*/0);
+  if (relaxed) {
+    static_cast<void>(cudaThreadExchangeStreamCaptureMode(&mode));
+  }
+  if (status != cudaSuccess || blocks <= 0) {
+    static_cast<void>(cudaGetLastError());
+    blocks = 512 / Threads;
+  }
+  if (indexed) {
+    cached_blocks[device].store((epoch << 32) | static_cast<uint64_t>(blocks),
+                                std::memory_order_release);
+  }
+  return blocks;
+}
+
+// The sub-tiles of a block of MoeHiddenDualKernel<Threads, kCompact, kBits>
+// for the shape: the setting's, or as many (1 to kDualMaxSubTiles) as bring
+// the grid of one tile a block within the blocks the device holds at once,
+// so that the launch is one wave of blocks instead of several. One on a
+// device that does not tell its multiprocessors. A function of the shape and
+// of constants of the device only: a launch captured into a graph and the
+// same launch run eagerly take the same grid.
+template <int Threads, bool kCompact, int kBits>
+int DualSubTiles(const LiteRtNvidiaMoeShape& shape) {
+  const int32_t forced = MoeDualSubTilesSetting();
+  if (forced > 0) return forced;
+  const int multiprocessors = QueryDeviceMultiProcessors();
+  if (multiprocessors <= 0) return 1;
+  const int64_t slots =
+      static_cast<int64_t>(multiprocessors) *
+      DualBlocksPerMultiProcessor<Threads, kCompact, kBits>();
+  const int64_t blocks =
+      static_cast<int64_t>(shape.hidden_dim / kDualTileRows) * shape.rows *
+      shape.top_k;
+  return static_cast<int>(
+      std::clamp<int64_t>((blocks + slots - 1) / slots, 1, kDualMaxSubTiles));
 }
 
 // Single-pass TileRows=4 hidden projection for large routed workloads: loads
@@ -1292,29 +1497,6 @@ __global__ void __launch_bounds__(Threads)
     }
   }
 
-  auto load_tile = [&](const WeightTile& tile,
-                       const __half(&row_max)[kSinglePassTileRows], int b,
-                       uint4(&words)[kSinglePassTileRows],
-                       float (&scales)[kSinglePassTileRows]) {
-#pragma unroll
-    for (int i = 0; i < kSinglePassTileRows; ++i) {
-      if (i < tile.valid_rows) {
-        words[i] = __ldg(reinterpret_cast<const uint4*>(
-            tile.weights + i * tile.weight_stride + b * (kBlock / 2)));
-        if constexpr (kCompact) {
-          scales[i] = __half2float(row_max[i]) * (1.0f / 255.0f) *
-                      static_cast<float>(
-                          __ldg(tile.fractions + i * tile.scale_stride + b));
-        } else {
-          scales[i] = __half2float(tile.scales[i * tile.scale_stride + b]);
-        }
-      } else {
-        words[i] = make_uint4(0, 0, 0, 0);
-        scales[i] = 0.0f;
-      }
-    }
-  };
-
   const __nv_bfloat16* act_row =
       activation + static_cast<size_t>(row) * shape.model_dim;
   const int blocks = shape.model_dim / kBlock;
@@ -1326,8 +1508,10 @@ __global__ void __launch_bounds__(Threads)
     float gate_scales[kSinglePassTileRows];
     uint4 up_words[kSinglePassTileRows];
     float up_scales[kSinglePassTileRows];
-    load_tile(gate_tile, gate_max, b, gate_words, gate_scales);
-    load_tile(up_tile, up_max, b, up_words, up_scales);
+    LoadInt4Block<kSinglePassTileRows, kCompact>(gate_tile, gate_max, b,
+                                                 gate_words, gate_scales);
+    LoadInt4Block<kSinglePassTileRows, kCompact>(up_tile, up_max, b, up_words,
+                                                 up_scales);
 #pragma unroll
     for (int w = 0; w < 4; ++w) {
       float2 pairs[4];
@@ -1345,21 +1529,8 @@ __global__ void __launch_bounds__(Threads)
       }
 #pragma unroll
       for (int i = 0; i < kSinglePassTileRows; ++i) {
-        auto accum = [&](const uint4& word_vec, float scale, float& out_acc) {
-          const uint32_t word = w == 0   ? word_vec.x
-                                : w == 1 ? word_vec.y
-                                : w == 2 ? word_vec.z
-                                         : word_vec.w;
-#pragma unroll
-          for (int n = 0; n < 4; ++n) {
-            const float w0 = Nibble(word, 2 * n) * scale;
-            const float w1 = Nibble(word, 2 * n + 1) * scale;
-            out_acc = fmaf(pairs[n].x, w0, out_acc);
-            out_acc = fmaf(pairs[n].y, w1, out_acc);
-          }
-        };
-        accum(gate_words[i], gate_scales[i], gate[0][i]);
-        accum(up_words[i], up_scales[i], up[0][i]);
+        AccumulateInt4Word(gate_words[i], gate_scales[i], pairs, w, gate[0][i]);
+        AccumulateInt4Word(up_words[i], up_scales[i], pairs, w, up[0][i]);
       }
     }
   }
@@ -2416,6 +2587,57 @@ bool WeightCodesValid(const LiteRtNvidiaMoeArena& arena, bool normed,
          !block;
 }
 
+// The threads of a decode hidden block, a thread per input block of 32 dims
+// where they reach: a warp up to 32 input blocks, and above that as
+// LaunchMoeChecked says.
+int MoeHiddenThreads(int model_dim) {
+  const int blocks = model_dim / kBlock;
+  if (blocks <= kWarpSize) return kWarpSize;
+  if (MoeTwoWarpTierEnabled() && blocks <= 2 * kWarpSize) return 2 * kWarpSize;
+  if (blocks <= 3 * kWarpSize) return 3 * kWarpSize;
+  return 4 * kWarpSize;
+}
+
+// The hidden kernel of a decode launch that does not group its rows by
+// expert (LaunchMoe<Threads>).
+struct DecodeHiddenPlan {
+  // MoeHiddenSinglePassKernel over a routing of its own launch: splitting
+  // route selection from a 4-row-tiled single-pass hidden kernel eliminates
+  // a second norm_scale/RMS pass when a norm is fused; without one it adds a
+  // serial launch and doubles hidden waves.
+  bool single_pass = false;
+  // Otherwise MoeHiddenDualKernel with this many tiles a block, or with 0
+  // the two-pass MoeHiddenKernel. INT2 experts take the dual kernel unless
+  // LITERT_NVIDIA_MOE_INT2_DUAL is off; INT4 experts where no norm is fused
+  // and LITERT_NVIDIA_MOE_INT4_DUAL allows the tier.
+  int dual_sub_tiles = 0;
+};
+
+template <int Threads>
+DecodeHiddenPlan PlanDecodeHidden(const LiteRtNvidiaMoeShape& shape,
+                                  const LiteRtNvidiaMoeArena& arena,
+                                  bool normed) {
+  DecodeHiddenPlan plan;
+  plan.single_pass = MoeDecodeOptEnabled() && normed &&
+                     shape.top_k * shape.hidden_dim >= 2048 &&
+                     shape.hidden_dim % kSinglePassTileRows == 0;
+  if (plan.single_pass) return plan;
+  if (arena.weight_bits == 2) {
+    if (MoeInt2DualEnabled()) {
+      plan.dual_sub_tiles = DualSubTiles<Threads, true, 2>(shape);
+    }
+    return plan;
+  }
+  const int32_t mode = MoeInt4DualMode();
+  if (normed || mode == 0 || (mode == 1 && Threads > 2 * kWarpSize)) {
+    return plan;
+  }
+  plan.dual_sub_tiles = arena.compact_scales != 0
+                            ? DualSubTiles<Threads, true, 4>(shape)
+                            : DualSubTiles<Threads, false, 4>(shape);
+  return plan;
+}
+
 template <int Threads>
 cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
                       const LiteRtNvidiaMoeArena& arena,
@@ -2497,14 +2719,9 @@ cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
       if (status != cudaSuccess) return status;
     } else {
       const void* hidden_logits = logits;
-      // Splitting route selection from a 4-row-tiled single-pass hidden kernel
-      // eliminates a second norm_scale/RMS pass when norm_scale != nullptr;
-      // without norm_scale it adds a serial launch and doubles hidden waves.
-      const bool prefer_single_pass =
-          moe_opt && norm_scale != nullptr &&
-          shape.top_k * shape.hidden_dim >= 2048 &&
-          shape.hidden_dim % kSinglePassTileRows == 0;
-      if (logits != nullptr && prefer_single_pass) {
+      const DecodeHiddenPlan plan =
+          PlanDecodeHidden<Threads>(shape, arena, norm_scale != nullptr);
+      if (logits != nullptr && plan.single_pass) {
         // Callers passing logits != nullptr also pass top_indices ==
         // route_indices and top_weights == route_weights.
         LaunchRouteSelectKernel(logits, logits_fp32, shape.rows, shape.experts,
@@ -2515,8 +2732,7 @@ cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
         if (status != cudaSuccess) return status;
         hidden_logits = nullptr;
       }
-      const bool single_pass = prefer_single_pass && hidden_logits == nullptr;
-      if (single_pass) {
+      if (plan.single_pass) {
         const dim3 single_grid(shape.hidden_dim / kSinglePassTileRows,
                                shape.rows * shape.top_k);
         if (arena.compact_scales != 0) {
@@ -2530,20 +2746,38 @@ cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
                                                     norm_scale, norm_eps, arena,
                                                     shape, hidden);
         }
-      } else if (arena.weight_bits == 2) {
-        if (MoeInt2DualEnabled()) {
-          const dim3 dual_grid(shape.hidden_dim / kDualTileRows,
-                               shape.rows * shape.top_k);
-          MoeHiddenDualKernel<Threads, 2><<<dual_grid, Threads, 0, stream>>>(
-              activation, top_indices, hidden_logits, logits_fp32, renormalize,
-              logits_offset, effective_stride, select_bf16_prob, route_indices,
-              route_weights, arena, shape, hidden);
+      } else if (plan.dual_sub_tiles > 0) {
+        const int sub_tiles = plan.dual_sub_tiles;
+        const dim3 dual_grid(
+            (shape.hidden_dim / kDualTileRows + sub_tiles - 1) / sub_tiles,
+            shape.rows * shape.top_k);
+        if (arena.weight_bits == 2) {
+          MoeHiddenDualKernel<Threads, true, 2>
+              <<<dual_grid, Threads, 0, stream>>>(
+                  activation, top_indices, hidden_logits, logits_fp32,
+                  renormalize, logits_offset, effective_stride,
+                  select_bf16_prob, route_indices, route_weights, arena, shape,
+                  hidden, sub_tiles);
+        } else if (arena.compact_scales != 0) {
+          MoeHiddenDualKernel<Threads, true, 4>
+              <<<dual_grid, Threads, 0, stream>>>(
+                  activation, top_indices, hidden_logits, logits_fp32,
+                  renormalize, logits_offset, effective_stride,
+                  select_bf16_prob, route_indices, route_weights, arena, shape,
+                  hidden, sub_tiles);
         } else {
-          MoeHiddenKernel<Threads, true, 2><<<hidden_grid, Threads, 0, stream>>>(
-              activation, top_indices, hidden_logits, logits_fp32, renormalize,
-              logits_offset, effective_stride, select_bf16_prob, route_indices,
-              route_weights, norm_scale, norm_eps, arena, shape, hidden);
+          MoeHiddenDualKernel<Threads, false, 4>
+              <<<dual_grid, Threads, 0, stream>>>(
+                  activation, top_indices, hidden_logits, logits_fp32,
+                  renormalize, logits_offset, effective_stride,
+                  select_bf16_prob, route_indices, route_weights, arena, shape,
+                  hidden, sub_tiles);
         }
+      } else if (arena.weight_bits == 2) {
+        MoeHiddenKernel<Threads, true, 2><<<hidden_grid, Threads, 0, stream>>>(
+            activation, top_indices, hidden_logits, logits_fp32, renormalize,
+            logits_offset, effective_stride, select_bf16_prob, route_indices,
+            route_weights, norm_scale, norm_eps, arena, shape, hidden);
       } else if (arena.compact_scales != 0) {
         MoeHiddenKernel<Threads, true><<<hidden_grid, Threads, 0, stream>>>(
             activation, top_indices, hidden_logits, logits_fp32, renormalize,
@@ -2965,7 +3199,8 @@ cudaError_t LaunchMoeChecked(
   }
   const auto* typed_activation = static_cast<const __nv_bfloat16*>(activation);
   auto* typed_output = static_cast<__nv_bfloat16*>(output);
-  if (shape->model_dim / kBlock <= kWarpSize) {
+  const int hidden_threads = MoeHiddenThreads(shape->model_dim);
+  if (hidden_threads == kWarpSize) {
     return LaunchMoe<32>(*shape, *arena, typed_activation, top_indices,
                          top_weights, per_expert_scale, norm_scale, norm_eps,
                          static_cast<char*>(workspace), typed_output, stream,
@@ -2976,7 +3211,7 @@ cudaError_t LaunchMoeChecked(
   // a block stay at +0.0f and warp reductions start at +0.0f, so the third
   // warp of the 96-thread tier adds +0.0f and the output bits are identical,
   // while up to 8 CTAs fit a multiprocessor instead of 5.
-  if (MoeTwoWarpTierEnabled() && shape->model_dim / kBlock <= 2 * kWarpSize) {
+  if (hidden_threads == 2 * kWarpSize) {
     return LaunchMoe<64>(*shape, *arena, typed_activation, top_indices,
                          top_weights, per_expert_scale, norm_scale, norm_eps,
                          static_cast<char*>(workspace), typed_output, stream,
@@ -2990,7 +3225,7 @@ cudaError_t LaunchMoeChecked(
   // a multiprocessor where four of 128 did, and the 26B's 704 blocks of a
   // decode step take 1.7 waves on the 5080 instead of 2.1 (expert launch
   // 39.0 to 37.2 us).
-  if (shape->model_dim / kBlock <= 3 * kWarpSize) {
+  if (hidden_threads == 3 * kWarpSize) {
     return LaunchMoe<96>(*shape, *arena, typed_activation, top_indices,
                          top_weights, per_expert_scale, norm_scale, norm_eps,
                          static_cast<char*>(workspace), typed_output, stream,
@@ -3416,6 +3651,43 @@ extern "C" void LiteRtNvidiaSetMoeTwoWarpTierOverrideForTest(int32_t mode) {
 extern "C" void LiteRtNvidiaSetMoeInt2DualOverrideForTest(int32_t mode) {
   litert::nvidia::int4_block::g_moe_int2_dual_override.store(
       mode, std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaSetMoeInt4DualOverrideForTest(int32_t mode) {
+  litert::nvidia::int4_block::g_moe_int4_dual_override.store(
+      mode, std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaSetMoeDualSubTilesOverrideForTest(
+    int32_t sub_tiles) {
+  litert::nvidia::int4_block::g_moe_dual_sub_tiles_override.store(
+      sub_tiles, std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaResetMoeDualOccupancyForTest(void) {
+  litert::nvidia::int4_block::g_moe_dual_occupancy_epoch.fetch_add(
+      1, std::memory_order_acq_rel);
+}
+
+extern "C" int32_t LiteRtNvidiaMoeDualHiddenSubTilesForTest(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
+    int32_t normed) {
+  using namespace litert::nvidia::int4_block;
+  if (!LiteRtNvidiaMoeSupports(shape) || arena == nullptr ||
+      shape->rows > kLiteRtNvidiaInt4BlockGemvMaxRows ||
+      GroupsRows(*shape, *arena)) {
+    return 0;
+  }
+  switch (MoeHiddenThreads(shape->model_dim)) {
+    case 32:
+      return PlanDecodeHidden<32>(*shape, *arena, normed != 0).dual_sub_tiles;
+    case 64:
+      return PlanDecodeHidden<64>(*shape, *arena, normed != 0).dual_sub_tiles;
+    case 96:
+      return PlanDecodeHidden<96>(*shape, *arena, normed != 0).dual_sub_tiles;
+    default:
+      return PlanDecodeHidden<128>(*shape, *arena, normed != 0).dual_sub_tiles;
+  }
 }
 
 extern "C" void LiteRtNvidiaSetGemvAdaptiveTilesOverrideForTest(int32_t mode) {
