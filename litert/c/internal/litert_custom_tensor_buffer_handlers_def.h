@@ -52,6 +52,9 @@ typedef struct LiteRtCustomTensorBufferHandlersDef_V1 {
   size_t num_supported_buffer_types;
   LiteRtTensorBufferType supported_buffer_types
       [LITERT_CUSTOM_BUFFER_HANDLERS_DEF_MAX_SUPPORTED_BUFFER_TYPES];
+
+  // Added in minor version 1. Appended at the end to preserve ABI layout.
+  CopyCustomTensorBuffer copy_func;
 } LiteRtCustomTensorBufferHandlersDef_V1;
 
 typedef LiteRtCustomTensorBufferHandlersDef_V1
@@ -59,7 +62,7 @@ typedef LiteRtCustomTensorBufferHandlersDef_V1
 
 #if defined(__cplusplus) && defined(__SIZEOF_POINTER__) && \
     __SIZEOF_POINTER__ == 8
-static_assert(sizeof(LiteRtCustomTensorBufferHandlersDef_V1) == 136,
+static_assert(sizeof(LiteRtCustomTensorBufferHandlersDef_V1) == 144,
               "LiteRtCustomTensorBufferHandlersDef_V1 size mismatch");
 static_assert(
     offsetof(LiteRtCustomTensorBufferHandlersDef_V1, abi_header) == 0,
@@ -79,6 +82,9 @@ static_assert(offsetof(LiteRtCustomTensorBufferHandlersDef_V1,
                        supported_buffer_types) == 72,
               "LiteRtCustomTensorBufferHandlersDef_V1 supported_buffer_types "
               "offset mismatch");
+static_assert(
+    offsetof(LiteRtCustomTensorBufferHandlersDef_V1, copy_func) == 136,
+    "LiteRtCustomTensorBufferHandlersDef_V1 copy_func offset mismatch");
 #endif  // __cplusplus
 
 #ifdef __cplusplus

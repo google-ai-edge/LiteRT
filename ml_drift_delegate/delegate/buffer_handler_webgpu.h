@@ -40,6 +40,8 @@ LiteRtStatus LiteRtLockWebGpuMemory(HwMemoryInfoPtr hw_memory_info,
                                     void** host_memory_ptr);
 LiteRtStatus LiteRtUnlockWebGpuMemory(HwMemoryInfoPtr hw_memory_info);
 LiteRtStatus LiteRtClearWebGpuMemory(HwMemoryInfoPtr hw_memory_info);
+LiteRtStatus LiteRtCopyWebGpuMemory(HwMemoryInfoPtr dst_memory_info,
+                                    HwMemoryInfoPtr src_memory_info);
 LiteRtStatus LiteRtImportWebGpuMemory(LiteRtGpuDeviceId device_id,
                                       LiteRtGpuQueueId queue_id,
                                       const LiteRtRankedTensorType* tensor_type,
