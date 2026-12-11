@@ -4559,7 +4559,10 @@ TEST(TensorRtGraphBuilderTest, SdpaTransposedRowsOfAFewTokens) {
   // odml.sdpa_transposed with several query heads per KV head over the caches
   // an odml.cache_update writes in place (Gemma 4 26B's global layers: 16
   // query heads on 2 KV heads of depth 512). Up to 16 rows per KV head are one
-  // launch of the CUDA attention plugin. More rows of a few tokens (the verify
+  // launch of the CUDA attention plugin; fewer than 16 (one token) are a
+  // launch of tokens on the tensor-core kernel unless
+  // LITERT_NVIDIA_TENSORRT_GLOBAL_DECODE_TOKENS=0 keeps the decode kernel's.
+  // More rows of a few tokens (the verify
   // step's five) are one launch too, which reads each cache once for all of
   // them. With LITERT_NVIDIA_TENSORRT_FUSE_ATTENTION_TOKENS=0 they run in
   // chunks of 16 rows as before: the full chunks as one launch, a last partial
@@ -4583,20 +4586,28 @@ TEST(TensorRtGraphBuilderTest, SdpaTransposedRowsOfAFewTokens) {
   // How often the engine's layer list names one launch (the first case's).
   int names_per_launch = 0;
   // The params tensor's causal mask takes linear positions, not a ring's.
+  // Each form with both switches on (the default) and off (the plan before
+  // them); the masked form also with one of them off.
   struct Form {
     bool from_params;
     bool ring;
     bool fuse_tokens;
+    bool decode_tokens;
   };
-  const Form forms[] = {{false, false, true}, {true, false, true},
-                        {false, true, true},  {false, false, false},
-                        {true, false, false}, {false, true, false}};
-  for (const auto& [from_params, ring, fuse_tokens] : forms)
+  const Form forms[] = {
+      {false, false, true, true},  {true, false, true, true},
+      {false, true, true, true},   {false, false, false, false},
+      {true, false, false, false}, {false, true, false, false},
+      {false, false, true, false}, {false, false, false, true}};
+  for (const auto& [from_params, ring, fuse_tokens, decode_tokens] : forms)
     for (const Case test_case : {Case{1, 1, 1}, Case{2, 1, 1}, Case{3, 1, 2},
                                  Case{4, 1, 1}, Case{5, 1, 2}}) {
       const ScopedTestEnv fuse_tokens_env(
           "LITERT_NVIDIA_TENSORRT_FUSE_ATTENTION_TOKENS",
           fuse_tokens ? nullptr : "0");
+      const ScopedTestEnv decode_tokens_env(
+          "LITERT_NVIDIA_TENSORRT_GLOBAL_DECODE_TOKENS",
+          decode_tokens ? nullptr : "0");
       const int tokens = test_case.tokens;
       // The tokens' keys cross a 64-key tile of the tensor-core kernel; in a
       // ring they cross its end.
@@ -4605,7 +4616,8 @@ TEST(TensorRtGraphBuilderTest, SdpaTransposedRowsOfAFewTokens) {
       const auto slot = [&](int t) { return (position + t) % kSeq; };
       SCOPED_TRACE(::testing::Message()
                    << "tokens=" << tokens << " from_params=" << from_params
-                   << " ring=" << ring << " fuse_tokens=" << fuse_tokens);
+                   << " ring=" << ring << " fuse_tokens=" << fuse_tokens
+                   << " decode_tokens=" << decode_tokens);
       uint32_t state = 4711u + tokens;
       const auto next = [&]() -> float {
         state = state * 1664525u + 1013904223u;

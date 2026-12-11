@@ -11474,8 +11474,9 @@ class TensorRtGraphBuilder {
     // One plugin launch over `t` tokens: q [1, Hq, t, D] and a mask of 1 or
     // t rows; the group's query heads become rows of their KV head
     // ([1, Hq, t, D] -> [1, H, group * t, D], head-major within the group)
-    // and the result comes back as [1, Hq, t, D]. `shared`: the tokens are
-    // chunks that share the launch (AttentionRowPlan).
+    // and the result comes back as [1, Hq, t, D]. `shared`: the launch is
+    // one of tokens (the chunks of an AttentionRowPlan that share it, or a
+    // decode step's tokens), which takes a mask row per token.
     const auto launch = [&](nvinfer1::ITensor* q_part,
                             nvinfer1::ITensor* mask_part, int32_t t,
                             bool shared) -> Expected<nvinfer1::ITensor*> {
@@ -11487,10 +11488,11 @@ class TensorRtGraphBuilder {
         LITERT_ASSIGN_OR_RETURN(grouped_q, ReshapeTensor(q_part, grouped));
       }
       nvinfer1::ITensor* mask = mask_part;
-      if (block.group > 1 && t > 1 && mask->getDimensions().d[2] == t &&
-          t * block.group <= 16) {
+      if (!shared && block.group > 1 && t > 1 &&
+          mask->getDimensions().d[2] == t && t * block.group <= 16) {
         // The decode kernel wants one mask row per query row: repeat the t
         // rows for each head of the group, in the rows' head-major order.
+        // A launch of tokens takes a row per token.
         std::vector<nvinfer1::ITensor*> copies(block.group, mask);
         LITERT_ASSIGN_OR_RETURN(
             mask, ConcatTensors(std::move(copies), 2, "the attention mask"));
@@ -11609,6 +11611,23 @@ class TensorRtGraphBuilder {
           auto* padded_out,
           launch(padded_q, padded_mask, padded_tokens, /*shared=*/false));
       LITERT_ASSIGN_OR_RETURN(out, SliceTensorAxis(padded_out, 2, 0, tokens));
+    } else if (plain_block && block.group > 1 && block.group * tokens < 16 &&
+               EnvEnabled("LITERT_NVIDIA_TENSORRT_GLOBAL_DECODE_TOKENS",
+                          true) &&
+               LiteRtNvidiaGlobalAttentionHeadsSupports(
+                   static_cast<int32_t>(k_cache->getDimensions().d[1]),
+                   block.group * tokens, tokens,
+                   static_cast<int32_t>(mask_in->getDimensions().d[2]),
+                   depth)) {
+      // A decode step's tokens of several query heads over caches of depth
+      // 512 that give a KV head fewer than 16 rows, which the launch below
+      // runs on the decode kernel. As a launch of tokens all the KV heads
+      // share one launch of the tensor-core kernel, which reads each cache
+      // once, with the rows padded to 16
+      // (LiteRtNvidiaLaunchGlobalAttentionHeads). 16 rows keep the launch
+      // below, the tensor-core kernel a KV head at a time.
+      // LITERT_NVIDIA_TENSORRT_GLOBAL_DECODE_TOKENS=0 keeps it for all.
+      LITERT_ASSIGN_OR_RETURN(out, launch(q, mask_in, tokens, /*shared=*/true));
     } else {
       LITERT_ASSIGN_OR_RETURN(out,
                               launch(q, mask_in, tokens, /*shared=*/false));
