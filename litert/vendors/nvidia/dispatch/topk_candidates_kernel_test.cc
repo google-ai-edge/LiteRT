@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <numeric>
 #include <random>
@@ -305,6 +306,100 @@ TEST(TopKCandidatesKernelTest, RejectsBadArguments) {
   EXPECT_EQ(RunGpu(values, 1, 65).status, cudaErrorInvalidValue);
   EXPECT_EQ(RunGpu(values, 1, 64).status, cudaSuccess);
   EXPECT_EQ(LiteRtNvidiaTopKCandidatesMaxK(), 1024);
+}
+
+TEST(TopKCandidatesKernelTest, ReportsLaunchTime) {
+  constexpr size_t kVocab = 262144;
+  constexpr int kK = 64;
+  constexpr int kWarmup = 20;
+  constexpr int kIters = 200;
+  std::mt19937 gen(20261211);
+
+  cudaStream_t stream = nullptr;
+  cudaEvent_t start = nullptr;
+  cudaEvent_t stop = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+            cudaSuccess);
+  ASSERT_EQ(cudaEventCreate(&start), cudaSuccess);
+  ASSERT_EQ(cudaEventCreate(&stop), cudaSuccess);
+
+  for (bool fp16 : {false, true}) {
+    for (size_t rows : {size_t{1}, size_t{5}}) {
+      const std::vector<float> values = RandomLogits(rows * kVocab, gen);
+      std::vector<__half> half_values;
+      if (fp16) {
+        half_values.reserve(values.size());
+        for (float value : values)
+          half_values.push_back(__float2half_rn(value));
+      }
+      const size_t input_bytes =
+          values.size() * (fp16 ? sizeof(__half) : sizeof(float));
+      const void* host_input =
+          fp16 ? static_cast<const void*>(half_values.data())
+               : static_cast<const void*>(values.data());
+      const size_t slots = rows * static_cast<size_t>(kK);
+
+      void* device_values = nullptr;
+      int32_t* device_ids = nullptr;
+      float* device_out = nullptr;
+      int32_t* device_flags = nullptr;
+      ASSERT_EQ(cudaMalloc(&device_values, input_bytes), cudaSuccess);
+      ASSERT_EQ(cudaMalloc(reinterpret_cast<void**>(&device_ids),
+                           slots * sizeof(int32_t)),
+                cudaSuccess);
+      ASSERT_EQ(cudaMalloc(reinterpret_cast<void**>(&device_out),
+                           slots * sizeof(float)),
+                cudaSuccess);
+      ASSERT_EQ(cudaMalloc(reinterpret_cast<void**>(&device_flags),
+                           rows * sizeof(int32_t)),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(device_values, host_input, input_bytes,
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+      auto launch_single_block = [&]() -> cudaError_t {
+        return fp16
+                   ? LiteRtNvidiaLaunchF16TopKCandidateRows(
+                         static_cast<const uint16_t*>(device_values), rows,
+                         kVocab, kK, device_ids, device_out, device_flags,
+                         stream)
+                   : LiteRtNvidiaLaunchF32TopKCandidateRows(
+                         static_cast<const float*>(device_values), rows, kVocab,
+                         kK, device_ids, device_out, device_flags, stream);
+      };
+
+      for (int i = 0; i < kWarmup; ++i) {
+        ASSERT_EQ(launch_single_block(), cudaSuccess);
+      }
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      ASSERT_EQ(cudaEventRecord(start, stream), cudaSuccess);
+      for (int i = 0; i < kIters; ++i) {
+        ASSERT_EQ(launch_single_block(), cudaSuccess);
+      }
+      ASSERT_EQ(cudaEventRecord(stop, stream), cudaSuccess);
+      ASSERT_EQ(cudaEventSynchronize(stop), cudaSuccess);
+
+      float elapsed_ms = 0.0f;
+      ASSERT_EQ(cudaEventElapsedTime(&elapsed_ms, start, stop), cudaSuccess);
+      const double us_per_launch =
+          static_cast<double>(elapsed_ms) * 1000.0 / kIters;
+      std::printf(
+          "TopKCandidatesKernel single_block dtype=%s rows=%zu count=%zu "
+          "k=%d: %.2f us/launch (%d iters)\n",
+          fp16 ? "fp16" : "fp32", rows, kVocab, kK, us_per_launch, kIters);
+      std::fflush(stdout);
+
+      cudaFree(device_values);
+      cudaFree(device_ids);
+      cudaFree(device_out);
+      cudaFree(device_flags);
+    }
+  }
+
+  cudaEventDestroy(stop);
+  cudaEventDestroy(start);
+  cudaStreamDestroy(stream);
 }
 
 }  // namespace
