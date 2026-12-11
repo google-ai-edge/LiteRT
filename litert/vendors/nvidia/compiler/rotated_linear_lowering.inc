@@ -147,13 +147,12 @@ static bool RotatedLinearGroupsEnabled() {
 }
 
 // Whether many-row odml.rotated_linear ops sharing one source x lower as a
-// LiteRtNvidiaRotatedLinearGemmGroup plugin. Off by default ("1" enables);
-// read per build so tests can compare grouped and ungrouped engines in one
-// process.
+// LiteRtNvidiaRotatedLinearGemmGroup plugin. On unless =0; read per build so
+// tests can compare grouped and ungrouped engines in one process.
 static bool RotatedLinearGemmGroupsEnabled() {
   const char* value =
       std::getenv("LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_GEMM_GROUPS");
-  return value != nullptr && std::strcmp(value, "1") == 0;
+  return value == nullptr || std::strcmp(value, "0") != 0;
 }
 
 bool CanUseRotatedLinearGroup(const RotatedLinearOp& parsed,
