@@ -41,6 +41,26 @@ cudaError_t LiteRtNvidiaLaunchF16TopKCandidateRows(
     const uint16_t* logits, size_t rows, size_t count, int k, int32_t* ids,
     float* values, int32_t* flags, cudaStream_t stream);
 
+// Workspace bytes required by LiteRtNvidiaLaunch{F32,F16}TopKCandidateRowsTiled
+// for `rows` x `count` logits and `k` candidates (0 on invalid arguments).
+size_t LiteRtNvidiaTopKCandidatesTiledWorkspaceBytes(size_t rows, size_t count,
+                                                     int k);
+
+// Two-stage tiled top-k candidate selection, bit-exact with the single-block
+// kernels above (logit descending, index ascending; ties resolved by lowest
+// index; negative zero equals zero; NaN sets kLiteRtNvidiaTopKCandidatesNaN).
+// `workspace` must hold at least
+// LiteRtNvidiaTopKCandidatesTiledWorkspaceBytes(rows, count, k) device bytes.
+cudaError_t LiteRtNvidiaLaunchF32TopKCandidateRowsTiled(
+    const float* logits, size_t rows, size_t count, int k, int32_t* ids,
+    float* values, int32_t* flags, void* workspace, size_t workspace_bytes,
+    cudaStream_t stream);
+
+cudaError_t LiteRtNvidiaLaunchF16TopKCandidateRowsTiled(
+    const uint16_t* logits, size_t rows, size_t count, int k, int32_t* ids,
+    float* values, int32_t* flags, void* workspace, size_t workspace_bytes,
+    cudaStream_t stream);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

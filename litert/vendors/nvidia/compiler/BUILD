@@ -1533,6 +1533,7 @@ cc_library(
         "rotated_linear_lowering.inc",
     ],
     deps = [
+        ":aux_stream_policy",
         ":cache_update_plugin",
         ":concat_last_axis_plugin",
         ":decode_attention_plugin",
@@ -1823,6 +1824,7 @@ litert_dynamic_lib(
         "//litert:litert_friends",
     ],
     deps = [
+        ":aux_stream_policy",
         ":decomposition_source",
         ":qsa_position_preamble",
         ":tensorrt_graph_builder",

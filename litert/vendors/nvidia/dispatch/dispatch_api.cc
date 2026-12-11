@@ -91,9 +91,12 @@
 #include "litert/vendors/nvidia/decode_slots.h"
 #include "litert/vendors/nvidia/dispatch/aot_artifact.h"
 #include "litert/vendors/nvidia/dispatch/dispatch_profiler.h"
+#include "litert/vendors/nvidia/dispatch/draft_chain.h"
+#include "litert/vendors/nvidia/dispatch/fused_topk_registry.h"
 #include "litert/vendors/nvidia/dispatch/greedy_sampler_c_api.h"
 #include "litert/vendors/nvidia/dispatch/greedy_sampler_kernel.h"
 #include "litert/vendors/nvidia/dispatch/in_place_state.h"
+#include "litert/vendors/nvidia/dispatch/logits_snapshot.h"
 #include "litert/vendors/nvidia/dispatch/mask_fill_kernel.h"
 #include "litert/vendors/nvidia/dispatch/runtime_cache.h"
 #include "litert/vendors/nvidia/dispatch/step_feed_kernel.h"
@@ -770,11 +773,10 @@ struct CudaTensorBufferInfo : HwMemoryInfo {
   LiteRtTensorBufferLockMode lock_mode = kLiteRtTensorBufferLockModeRead;
   bool locked = false;
   bool owns_handle = true;
-  // The host wrote host_cache after the device copy was last current.
-  bool host_dirty = false;
-  // host_cache holds the device copy as of the last step (the dispatch
-  // copied it): a read lock needs no download.
-  bool host_current = false;
+  // Coherence state among host_cache, any active device snapshot, and the live
+  // device buffer (logits_snapshot.h). Guarded by CudaTensorBufferRegistry's
+  // mutex.
+  litert::nvidia::BufferCopyState copy_state;
   // Optional 4D [1, 1, rows, cols] bool attention mask shape hints from
   // buffer creation/import (when tensor_type is provided).
   bool is_bool_tensor = false;
@@ -1042,20 +1044,193 @@ class CudaTensorBufferRegistry {
 
   void MarkHostWrite(CudaTensorBufferInfo* info) {
     std::lock_guard<std::mutex> lock(mutex_);
-    info->host_dirty = true;
-    info->host_current = false;
+    auto range = buffers_.equal_range(info->memory_handle);
+    for (auto it = range.first; it != range.second; ++it) {
+      if (it->second != info) {
+        it->second->copy_state.ClearSnapshot();
+      }
+    }
+    info->copy_state.MarkHostWrite();
   }
 
   // Whether the host copy is newer than the device copy.
   bool HostIsNewer(CudaTensorBufferInfo* info) {
     std::lock_guard<std::mutex> lock(mutex_);
-    return info->host_dirty;
+    return info->copy_state.host_newer();
   }
 
   // Whether the host copy holds the device copy (a read needs no download).
   bool HostIsCurrent(CudaTensorBufferInfo* info) {
     std::lock_guard<std::mutex> lock(mutex_);
-    return info->host_current;
+    return info->copy_state.host_current();
+  }
+
+  // Decides where a read lock of `info` gets `copy_bytes` (host copy, active
+  // device snapshot, or live device buffer). When returning kDeviceSnapshot,
+  // fills `snapshot_out` with the snapshot reference.
+  litert::nvidia::BufferReadSource ResolveRead(
+      CudaTensorBufferInfo* info, size_t copy_bytes,
+      litert::nvidia::DeviceSnapshotRef* snapshot_out) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const litert::nvidia::BufferReadSource source =
+        info->copy_state.ResolveRead(copy_bytes);
+    if (source == litert::nvidia::BufferReadSource::kDeviceSnapshot &&
+        snapshot_out != nullptr) {
+      *snapshot_out = info->copy_state.snapshot();
+    }
+    return source;
+  }
+
+  void RecordSnapshotRead(const void* owner) {
+    if (owner == nullptr) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto& stats = owner_stats_[owner];
+    ++stats.snapshot_downloads;
+    ++stats.snapshot_host_reads;
+  }
+
+  // Publishes a completed device snapshot for every buffer at `handle`,
+  // marking any existing host copy not current so reads come from the
+  // snapshot rather than the live buffer or stale host memory.
+  void SetDeviceSnapshot(void* handle, const void* snapshot_ptr,
+                         size_t snapshot_bytes, const void* owner) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto range = buffers_.equal_range(handle);
+    for (auto it = range.first; it != range.second; ++it) {
+      it->second->copy_state.SetDeviceSnapshot(snapshot_ptr, snapshot_bytes,
+                                               owner);
+    }
+  }
+
+  // Clears every buffer snapshot owned by `owner` without touching device
+  // memory (called before freeing/reallocating snapshot buffers).
+  void ClearDeviceSnapshotOwner(const void* owner) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto& kv : buffers_) {
+      kv.second->copy_state.ClearSnapshotOwner(owner);
+    }
+  }
+
+  // Restores any live buffer still pointing at a device snapshot owned by
+  // `owner` back into its live device allocation before clearing the owner's
+  // snapshot references and returning its transfer stats. Called on feed
+  // teardown or buffer rebind before freeing or reusing snapshot buffers.
+  void RestoreAndClearDeviceSnapshotOwner(
+      const void* owner, cudaStream_t stream, bool* restored_out,
+      litert::nvidia::LogitsTransferStats* stats_out) {
+    bool restored = false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stats_out != nullptr) {
+      auto stats_it = owner_stats_.find(owner);
+      if (stats_it != owner_stats_.end()) {
+        *stats_out = stats_it->second;
+        owner_stats_.erase(stats_it);
+      } else {
+        *stats_out = litert::nvidia::LogitsTransferStats{};
+      }
+    }
+    std::vector<void*> restored_handles;
+    for (auto& kv : buffers_) {
+      CudaTensorBufferInfo* info = kv.second;
+      if (!info->copy_state.has_snapshot() ||
+          info->copy_state.snapshot().owner != owner) {
+        continue;
+      }
+      const size_t copy_bytes = CopyBytes(*info);
+      bool any_dirty = false;
+      auto range = buffers_.equal_range(info->memory_handle);
+      for (auto it = range.first; it != range.second; ++it) {
+        if (it->second->copy_state.host_newer()) {
+          any_dirty = true;
+          break;
+        }
+      }
+      const bool already_restored =
+          std::find(restored_handles.begin(), restored_handles.end(),
+                    info->memory_handle) != restored_handles.end();
+      if (!any_dirty && !already_restored && copy_bytes > 0 &&
+          info->copy_state.ResolveRestore(info->host_cache != nullptr,
+                                          copy_bytes) ==
+              litert::nvidia::BufferRestoreAction::kRestoreDeviceSnapshot) {
+        const void* src = info->copy_state.snapshot().ptr;
+        const cudaError_t status =
+            stream != nullptr
+                ? cudaMemcpyAsync(info->memory_handle, src, copy_bytes,
+                                  cudaMemcpyDeviceToDevice, stream)
+                : cudaMemcpy(info->memory_handle, src, copy_bytes,
+                             cudaMemcpyDeviceToDevice);
+        if (status == cudaSuccess) {
+          restored = true;
+          restored_handles.push_back(info->memory_handle);
+        } else {
+          LITERT_LOG(LITERT_WARNING,
+                     "cudaMemcpy device snapshot restore failed: %s",
+                     cudaGetErrorString(status));
+          static_cast<void>(cudaGetLastError());
+        }
+      }
+      info->copy_state.ClearSnapshotOwner(owner);
+    }
+    if (restored_out != nullptr) *restored_out = restored;
+  }
+
+  // Restores any active device snapshot owned by `owner` into its live device
+  // allocation on `stream` without clearing the snapshot reference (used when
+  // yielding to another context on the same device).
+  void RestoreDeviceSnapshotOwnerForYield(const void* owner,
+                                          cudaStream_t stream,
+                                          bool* restored_out) {
+    bool restored = false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<void*> restored_handles;
+    for (auto& kv : buffers_) {
+      CudaTensorBufferInfo* info = kv.second;
+      if (!info->copy_state.has_snapshot() ||
+          info->copy_state.snapshot().owner != owner) {
+        continue;
+      }
+      const size_t copy_bytes = CopyBytes(*info);
+      const bool already_restored =
+          std::find(restored_handles.begin(), restored_handles.end(),
+                    info->memory_handle) != restored_handles.end();
+      if (already_restored || copy_bytes == 0) continue;
+      bool any_dirty = false;
+      auto range = buffers_.equal_range(info->memory_handle);
+      for (auto it = range.first; it != range.second; ++it) {
+        if (it->second->copy_state.host_newer()) {
+          any_dirty = true;
+          break;
+        }
+      }
+      if (!any_dirty &&
+          info->copy_state.ResolveRestore(info->host_cache != nullptr,
+                                          copy_bytes) ==
+              litert::nvidia::BufferRestoreAction::kRestoreDeviceSnapshot) {
+        const cudaError_t status = cudaMemcpyAsync(
+            info->memory_handle, info->copy_state.snapshot().ptr, copy_bytes,
+            cudaMemcpyDeviceToDevice, stream);
+        if (status == cudaSuccess) {
+          restored = true;
+          restored_handles.push_back(info->memory_handle);
+        } else {
+          LITERT_LOG(LITERT_WARNING,
+                     "cudaMemcpyAsync yield snapshot restore failed: %s",
+                     cudaGetErrorString(status));
+          static_cast<void>(cudaGetLastError());
+        }
+      }
+    }
+    if (restored_out != nullptr) *restored_out = restored;
+  }
+
+  // A non-deferred host unlock wrote straight to device memory: invalidate any
+  // device snapshot or host_current mark for `handle`.
+  void OnImmediateHostWrite(void* handle) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto range = buffers_.equal_range(handle);
+    for (auto it = range.first; it != range.second; ++it) {
+      it->second->copy_state.OnImmediateHostWrite();
+    }
   }
 
   // The host copy of the buffer at `handle` with at least `bytes` bytes, or
@@ -1066,7 +1241,7 @@ class CudaTensorBufferRegistry {
     auto range = buffers_.equal_range(handle);
     for (auto it = range.first; it != range.second; ++it) {
       CudaTensorBufferInfo* info = it->second;
-      if (info->host_cache != nullptr && !info->host_dirty &&
+      if (info->host_cache != nullptr && !info->copy_state.host_newer() &&
           CopyBytes(*info) >= bytes) {
         if (pinned != nullptr) *pinned = info->host_cache_pinned;
         return info->host_cache;
@@ -1082,7 +1257,8 @@ class CudaTensorBufferRegistry {
     auto range = buffers_.equal_range(handle);
     if (range.first == range.second) return false;
     for (auto it = range.first; it != range.second; ++it) {
-      if (!it->second->host_current || !it->second->host_cache_pinned) {
+      if (!it->second->copy_state.host_current() ||
+          !it->second->host_cache_pinned) {
         return false;
       }
     }
@@ -1094,9 +1270,7 @@ class CudaTensorBufferRegistry {
     std::lock_guard<std::mutex> lock(mutex_);
     auto range = buffers_.equal_range(handle);
     for (auto it = range.first; it != range.second; ++it) {
-      if (!it->second->host_dirty) {
-        it->second->host_current = true;
-      }
+      it->second->copy_state.MarkHostCurrent();
     }
   }
 
@@ -1109,7 +1283,7 @@ class CudaTensorBufferRegistry {
     auto range = buffers_.equal_range(handle);
     for (auto it = range.first; it != range.second; ++it) {
       CudaTensorBufferInfo* info = it->second;
-      if (!info->host_dirty || info->host_cache == nullptr) {
+      if (!info->copy_state.host_newer() || info->host_cache == nullptr) {
         continue;
       }
       const size_t copy_bytes = CopyBytes(*info);
@@ -1133,7 +1307,7 @@ class CudaTensorBufferRegistry {
           return sparse_uploaded.Error().Status();
         }
         if (*sparse_uploaded) {
-          info->host_dirty = false;
+          info->copy_state.OnHostUploadComplete();
           continue;
         }
       }
@@ -1148,7 +1322,7 @@ class CudaTensorBufferRegistry {
                    cudaGetErrorString(status));
         return kLiteRtStatusErrorRuntimeFailure;
       }
-      info->host_dirty = false;
+      info->copy_state.OnHostUploadComplete();
       if (bytes != nullptr) {
         *bytes += copy_bytes;
       }
@@ -1161,7 +1335,7 @@ class CudaTensorBufferRegistry {
     std::lock_guard<std::mutex> lock(mutex_);
     auto range = buffers_.equal_range(handle);
     for (auto it = range.first; it != range.second; ++it) {
-      if (it->second->host_dirty) {
+      if (it->second->copy_state.host_newer()) {
         return true;
       }
     }
@@ -1173,8 +1347,7 @@ class CudaTensorBufferRegistry {
     std::lock_guard<std::mutex> lock(mutex_);
     auto range = buffers_.equal_range(handle);
     for (auto it = range.first; it != range.second; ++it) {
-      it->second->host_dirty = false;
-      it->second->host_current = false;
+      it->second->copy_state.Discard();
     }
   }
 
@@ -1195,6 +1368,36 @@ class CudaTensorBufferRegistry {
     return false;
   }
 
+  // Copies the first `bytes` bytes of the host-visible step's contents of
+  // `handle` to `out` (for miss diagnostics): prefers a current or dirty host
+  // copy, then an active device snapshot (D2H), and falls back to ReadHostCopy.
+  bool ReadCurrentOrSnapshot(void* handle, void* out, size_t bytes) {
+    litert::nvidia::DeviceSnapshotRef snapshot;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      auto range = buffers_.equal_range(handle);
+      for (auto it = range.first; it != range.second; ++it) {
+        CudaTensorBufferInfo* info = it->second;
+        const litert::nvidia::BufferReadSource source =
+            info->copy_state.ResolveDiagnosticRead(info->host_cache != nullptr,
+                                                   CopyBytes(*info), bytes);
+        if (source == litert::nvidia::BufferReadSource::kHostCopy) {
+          std::memcpy(out, info->host_cache, bytes);
+          return true;
+        }
+        if (source == litert::nvidia::BufferReadSource::kDeviceSnapshot &&
+            !snapshot.valid()) {
+          snapshot = info->copy_state.snapshot();
+        }
+      }
+    }
+    if (snapshot.valid()) {
+      return cudaMemcpy(out, snapshot.ptr, bytes, cudaMemcpyDeviceToHost) ==
+             cudaSuccess;
+    }
+    return ReadHostCopy(handle, out, bytes);
+  }
+
   // Whether every host write pending on the buffers at `handle` holds the
   // `bytes` expected (the first `bytes` of the host copy are compared).
   // Nothing is marked: ConfirmHostWrite does, once every input of a step has
@@ -1204,7 +1407,7 @@ class CudaTensorBufferRegistry {
     auto range = buffers_.equal_range(handle);
     for (auto it = range.first; it != range.second; ++it) {
       CudaTensorBufferInfo* info = it->second;
-      if (!info->host_dirty) {
+      if (!info->copy_state.host_newer()) {
         continue;
       }
       if (info->host_cache == nullptr || CopyBytes(*info) < bytes ||
@@ -1221,7 +1424,7 @@ class CudaTensorBufferRegistry {
     std::lock_guard<std::mutex> lock(mutex_);
     auto range = buffers_.equal_range(handle);
     for (auto it = range.first; it != range.second; ++it) {
-      it->second->host_dirty = false;
+      it->second->copy_state.ConfirmHostWrite();
     }
   }
 
@@ -1233,34 +1436,73 @@ class CudaTensorBufferRegistry {
     auto range = buffers_.equal_range(handle);
     for (auto it = range.first; it != range.second; ++it) {
       CudaTensorBufferInfo* info = it->second;
-      if (info->host_cache != nullptr) {
-        info->host_dirty = true;
-        info->host_current = false;
-      }
+      info->copy_state.MarkHostStale(info->host_cache != nullptr);
     }
   }
 
-  // Uploads the host copy of the buffers at `handle` whether the host wrote
-  // it or it mirrors what the device held (a prefetched output), in `stream`
-  // order: for a reader of the buffer after the device moved on.
+  // Restores the host-visible step's bytes into the live device buffer at
+  // `handle` in `stream` order, for a GPU reader after steps ahead overwrote
+  // the live buffer: host writes upload from host_cache (H2D), prefetched host
+  // copies upload from host_cache (H2D), and lazy device snapshots restore D2D.
   LiteRtStatus UploadHostCopy(void* handle, cudaStream_t stream) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto range = buffers_.equal_range(handle);
+    bool any_dirty = false;
+    for (auto it = range.first; it != range.second; ++it) {
+      if (it->second->copy_state.host_newer()) {
+        any_dirty = true;
+        break;
+      }
+    }
+    if (any_dirty) {
+      for (auto it = range.first; it != range.second; ++it) {
+        CudaTensorBufferInfo* info = it->second;
+        if (info->host_cache == nullptr || !info->copy_state.host_newer()) {
+          continue;
+        }
+        const cudaError_t status =
+            cudaMemcpyAsync(info->memory_handle, info->host_cache,
+                            CopyBytes(*info), cudaMemcpyHostToDevice, stream);
+        if (status != cudaSuccess) {
+          LITERT_LOG(LITERT_ERROR, "cudaMemcpyAsync host copy failed: %s",
+                     cudaGetErrorString(status));
+          return kLiteRtStatusErrorRuntimeFailure;
+        }
+        info->copy_state.OnHostUploadComplete();
+      }
+      return kLiteRtStatusOk;
+    }
+    bool restored_snapshot = false;
     for (auto it = range.first; it != range.second; ++it) {
       CudaTensorBufferInfo* info = it->second;
-      if (info->host_cache == nullptr ||
-          (!info->host_dirty && !info->host_current)) {
-        continue;
+      const size_t copy_bytes = CopyBytes(*info);
+      const litert::nvidia::BufferRestoreAction action =
+          info->copy_state.ResolveRestore(info->host_cache != nullptr,
+                                          copy_bytes);
+      if (action == litert::nvidia::BufferRestoreAction::kUploadHostCopy) {
+        const cudaError_t status =
+            cudaMemcpyAsync(info->memory_handle, info->host_cache, copy_bytes,
+                            cudaMemcpyHostToDevice, stream);
+        if (status != cudaSuccess) {
+          LITERT_LOG(LITERT_ERROR, "cudaMemcpyAsync host copy failed: %s",
+                     cudaGetErrorString(status));
+          return kLiteRtStatusErrorRuntimeFailure;
+        }
+        info->copy_state.OnHostUploadComplete();
+      } else if (action == litert::nvidia::BufferRestoreAction::
+                               kRestoreDeviceSnapshot &&
+                 !restored_snapshot) {
+        const cudaError_t status = cudaMemcpyAsync(
+            info->memory_handle, info->copy_state.snapshot().ptr, copy_bytes,
+            cudaMemcpyDeviceToDevice, stream);
+        if (status != cudaSuccess) {
+          LITERT_LOG(LITERT_ERROR,
+                     "cudaMemcpyAsync device snapshot restore failed: %s",
+                     cudaGetErrorString(status));
+          return kLiteRtStatusErrorRuntimeFailure;
+        }
+        restored_snapshot = true;
       }
-      const cudaError_t status =
-          cudaMemcpyAsync(info->memory_handle, info->host_cache,
-                          CopyBytes(*info), cudaMemcpyHostToDevice, stream);
-      if (status != cudaSuccess) {
-        LITERT_LOG(LITERT_ERROR, "cudaMemcpyAsync host copy failed: %s",
-                   cudaGetErrorString(status));
-        return kLiteRtStatusErrorRuntimeFailure;
-      }
-      info->host_dirty = false;
     }
     return kLiteRtStatusOk;
   }
@@ -1289,6 +1531,8 @@ class CudaTensorBufferRegistry {
  private:
   std::mutex mutex_;
   std::unordered_multimap<void*, CudaTensorBufferInfo*> buffers_;
+  std::unordered_map<const void*, litert::nvidia::LogitsTransferStats>
+      owner_stats_;
 };
 
 // Greedy sampling fused into the invocation. Once a sampler has read a logits
@@ -1305,6 +1549,19 @@ bool FusedSamplingEnabled() {
     return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
   }();
   return enabled;
+}
+
+// Multi-row top-k candidate selection fused into the invocation that writes
+// the logits (fused_topk_registry.h). Read per selector context so tests can
+// toggle it in-process. LITERT_NVIDIA_DISPATCH_FUSED_TOPK=0 turns it off.
+bool FusedTopKEnabled() {
+  const char* value = std::getenv("LITERT_NVIDIA_DISPATCH_FUSED_TOPK");
+  return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
+}
+
+litert::nvidia::FusedTopKRegistry& GlobalFusedTopKRegistry() {
+  static auto* registry = new litert::nvidia::FusedTopKRegistry;
+  return *registry;
 }
 
 struct FusedGreedyEntry {
@@ -1656,6 +1913,7 @@ LiteRtStatus DestroyCudaTensorBuffer(HwMemoryInfoPtr hw_memory_info) {
     // A sampler that still reads another view of the allocation registers
     // again on its next call.
     FusedGreedyRegistry::Get().ForgetRange(info->memory_handle, info->bytes);
+    GlobalFusedTopKRegistry().ForgetRange(info->memory_handle, info->bytes);
     DraftFeedRegistry::Get().ForgetRange(info->memory_handle, info->bytes);
   }
   LiteRtStatus status = kLiteRtStatusOk;
@@ -1697,18 +1955,29 @@ LiteRtStatus LockCudaTensorBuffer(HwMemoryInfoPtr hw_memory_info,
     LITERT_RETURN_IF_ERROR(AllocateHostCache(info));
   }
   // A host copy that is newer than the device copy, or that already holds
-  // it, is what the host reads.
-  if (copy_bytes > 0 &&
-      (mode == kLiteRtTensorBufferLockModeRead ||
-       mode == kLiteRtTensorBufferLockModeReadWrite) &&
-      !CudaTensorBufferRegistry::Get().HostIsNewer(info) &&
-      !CudaTensorBufferRegistry::Get().HostIsCurrent(info)) {
-    LiteRtStatus status =
-        CudaStatus(cudaMemcpy(info->host_cache, info->memory_handle, copy_bytes,
-                              cudaMemcpyDeviceToHost),
-                   "cudaMemcpy CUDA tensor buffer D2H lock");
-    if (status != kLiteRtStatusOk) {
-      return status;
+  // it, is what the host reads; otherwise a completed device snapshot is read
+  // in place of the live buffer that steps ahead may overwrite.
+  if (copy_bytes > 0 && (mode == kLiteRtTensorBufferLockModeRead ||
+                         mode == kLiteRtTensorBufferLockModeReadWrite)) {
+    litert::nvidia::DeviceSnapshotRef snapshot;
+    const litert::nvidia::BufferReadSource source =
+        CudaTensorBufferRegistry::Get().ResolveRead(info, copy_bytes,
+                                                    &snapshot);
+    if (source != litert::nvidia::BufferReadSource::kHostCopy) {
+      const bool from_snapshot =
+          source == litert::nvidia::BufferReadSource::kDeviceSnapshot;
+      const void* src_ptr = from_snapshot ? snapshot.ptr : info->memory_handle;
+      LiteRtStatus status = CudaStatus(
+          cudaMemcpy(info->host_cache, src_ptr, copy_bytes,
+                     cudaMemcpyDeviceToHost),
+          from_snapshot ? "cudaMemcpy CUDA tensor buffer D2H snapshot lock"
+                        : "cudaMemcpy CUDA tensor buffer D2H lock");
+      if (status != kLiteRtStatusOk) {
+        return status;
+      }
+      if (from_snapshot) {
+        CudaTensorBufferRegistry::Get().RecordSnapshotRead(snapshot.owner);
+      }
     }
   }
   info->lock_mode = mode;
@@ -1738,6 +2007,9 @@ LiteRtStatus UnlockCudaTensorBuffer(HwMemoryInfoPtr hw_memory_info) {
       // of them can be fresh (a deferred write says so through host_dirty).
       FusedGreedyRegistry::Get().ForgetRange(info->memory_handle,
                                              std::max(info->bytes, copy_bytes));
+      GlobalFusedTopKRegistry().ForgetRange(info->memory_handle,
+                                            std::max(info->bytes, copy_bytes));
+      CudaTensorBufferRegistry::Get().OnImmediateHostWrite(info->memory_handle);
       status = CudaStatus(cudaMemcpy(info->memory_handle, info->host_cache,
                                      copy_bytes, cudaMemcpyHostToDevice),
                           "cudaMemcpy CUDA tensor buffer H2D unlock");
@@ -1763,6 +2035,7 @@ LiteRtStatus ClearCudaTensorBuffer(HwMemoryInfoPtr hw_memory_info) {
   // The device contents change without an invocation: no fused argmax of them
   // can be fresh.
   FusedGreedyRegistry::Get().ForgetRange(info->memory_handle, info->bytes);
+  GlobalFusedTopKRegistry().ForgetRange(info->memory_handle, info->bytes);
   // A runtime clears its states when a conversation starts over, while a
   // step the previous one ran ahead may still be writing them on its own
   // (non-blocking) stream: the zeros go in after every such write, or a
@@ -1948,13 +2221,16 @@ LiteRtStatus EnsureNvidiaGreedySamplerResources(
 // sampler's first, direct call set the context's device and registered the
 // entry; a resource failure leaves the entry stale and the sampler on its own
 // path, a launch failure is an error of the invocation.
-// `host_destination` (null: the sampler's own host result) takes the ids and
-// `keep_fresh` leaves the sampler's result as it is: a step run ahead of the
-// host (StepFeed) must not stale the result the host is about to take.
+// `host_destination` (null: the sampler's own host result) takes the ids,
+// `device_destination` (null: the sampler's own device result) takes the
+// device argmax output, and `keep_fresh` leaves the sampler's result as it is:
+// a step run ahead of the host (StepFeed / DraftFeed) must not stale the
+// result the host is about to take or clobber the sampler's device result.
 Expected<void> EnqueueFusedGreedy(void* device_ptr, cudaStream_t stream,
                                   std::vector<const void*>* enqueued,
                                   int32_t* host_destination = nullptr,
-                                  bool keep_fresh = false) {
+                                  bool keep_fresh = false,
+                                  int32_t* device_destination = nullptr) {
   FusedGreedyEntry entry;
   if (device_ptr == nullptr ||
       !FusedGreedyRegistry::Get().Find(device_ptr, &entry) ||
@@ -1969,22 +2245,24 @@ Expected<void> EnqueueFusedGreedy(void* device_ptr, cudaStream_t stream,
                                          entry.rows) != kLiteRtStatusOk) {
     return {};
   }
+  int32_t* const device_result = device_destination != nullptr
+                                     ? device_destination
+                                     : context->device_result;
   const cudaError_t launch_status =
-      entry.fp16
-          ? LiteRtNvidiaLaunchF16ArgMaxRows(
-                static_cast<const uint16_t*>(device_ptr), entry.rows,
-                entry.count, context->workspace, context->workspace_bytes,
-                context->device_result, stream)
-          : LiteRtNvidiaLaunchF32ArgMaxRows(
-                static_cast<const float*>(device_ptr), entry.rows, entry.count,
-                context->workspace, context->workspace_bytes,
-                context->device_result, stream);
+      entry.fp16 ? LiteRtNvidiaLaunchF16ArgMaxRows(
+                       static_cast<const uint16_t*>(device_ptr), entry.rows,
+                       entry.count, context->workspace,
+                       context->workspace_bytes, device_result, stream)
+                 : LiteRtNvidiaLaunchF32ArgMaxRows(
+                       static_cast<const float*>(device_ptr), entry.rows,
+                       entry.count, context->workspace,
+                       context->workspace_bytes, device_result, stream);
   LITERT_RETURN_IF_ERROR(CudaOk(launch_status, "Launch fused greedy argmax"));
   LITERT_RETURN_IF_ERROR(CudaOk(
       cudaMemcpyAsync(
           host_destination != nullptr ? host_destination : context->host_result,
-          context->device_result, entry.rows * sizeof(int32_t),
-          cudaMemcpyDeviceToHost, stream),
+          device_result, entry.rows * sizeof(int32_t), cudaMemcpyDeviceToHost,
+          stream),
       "cudaMemcpyAsync fused greedy result"));
   enqueued->push_back(device_ptr);
   return {};
@@ -2005,6 +2283,25 @@ float __half2float_host(uint16_t bits) {
                        static_cast<int>(exponent) - 25);
   }
   return sign ? -value : value;
+}
+
+// Lazy device-side logits snapshots for fed steps (logits_snapshot.h): keeps
+// logits on device via a D2D copy into per-handoff snapshot slots instead of
+// downloading logits to pinned host memory every step. Read per context so
+// tests can toggle it in-process. LITERT_NVIDIA_DISPATCH_LAZY_LOGITS=0 takes
+// the legacy pinned-host prefetch path.
+bool LazyLogitsEnabled() {
+  return litert::nvidia::ParseLazyLogitsEnv(
+      std::getenv("LITERT_NVIDIA_DISPATCH_LAZY_LOGITS"));
+}
+
+// Maximum number of MTP drafter steps chained ahead per round (draft_chain.h).
+// Read per context so tests can toggle it in-process. Unset chains the full
+// learned round (up to kDraftFeedDepth = 7); =1 keeps the legacy single-step
+// chain; =0 disables draft chaining.
+int DraftChainDepth() {
+  return litert::nvidia::ParseDraftChainDepth(
+      std::getenv("LITERT_NVIDIA_DISPATCH_DRAFT_CHAIN_DEPTH"));
 }
 
 // The step feed (bytecode.h, TensorRtStepFeed): a decode step run on the
@@ -2156,6 +2453,39 @@ LiteRtStatus ResolveSamplerLogits(const LiteRtRuntimeContext* runtime_context,
   return kLiteRtStatusOk;
 }
 
+// Two-stage tiled top-k candidate selection (topk_candidates_kernel.h).
+// LITERT_NVIDIA_DISPATCH_TILED_TOPK=0 keeps the single-block kernel.
+bool TiledTopKEnabled() {
+  const char* value = std::getenv("LITERT_NVIDIA_DISPATCH_TILED_TOPK");
+  return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
+}
+
+cudaError_t LaunchTopKCandidateRows(const void* logits, bool fp16, size_t rows,
+                                    size_t count, int32_t k,
+                                    int32_t* device_ids, float* device_values,
+                                    int32_t* device_flags, void* workspace,
+                                    size_t workspace_bytes, bool tiled,
+                                    cudaStream_t stream) {
+  if (tiled && workspace != nullptr &&
+      workspace_bytes >=
+          LiteRtNvidiaTopKCandidatesTiledWorkspaceBytes(rows, count, k)) {
+    return fp16 ? LiteRtNvidiaLaunchF16TopKCandidateRowsTiled(
+                      static_cast<const uint16_t*>(logits), rows, count, k,
+                      device_ids, device_values, device_flags, workspace,
+                      workspace_bytes, stream)
+                : LiteRtNvidiaLaunchF32TopKCandidateRowsTiled(
+                      static_cast<const float*>(logits), rows, count, k,
+                      device_ids, device_values, device_flags, workspace,
+                      workspace_bytes, stream);
+  }
+  return fp16 ? LiteRtNvidiaLaunchF16TopKCandidateRows(
+                    static_cast<const uint16_t*>(logits), rows, count, k,
+                    device_ids, device_values, device_flags, stream)
+              : LiteRtNvidiaLaunchF32TopKCandidateRows(
+                    static_cast<const float*>(logits), rows, count, k,
+                    device_ids, device_values, device_flags, stream);
+}
+
 // The k largest logits of every row (topk_candidates_c_api.h).
 struct NvidiaTopKCandidatesContext {
   const LiteRtRuntimeContext* runtime_context = nullptr;
@@ -2167,10 +2497,16 @@ struct NvidiaTopKCandidatesContext {
   int32_t* host_ids = nullptr;
   float* host_values = nullptr;
   int32_t* host_flags = nullptr;
+  void* workspace = nullptr;
+  size_t workspace_bytes = 0;
+  bool tiled = false;
+  bool fused = false;
   // Candidate slots (rows * k) and row slots the buffers hold.
   size_t slots = 0;
   size_t row_slots = 0;
   uint64_t calls = 0;
+  uint64_t fused_taken = 0;
+  uint64_t fused_fallbacks = 0;
 };
 
 void FreeNvidiaTopKCandidatesBuffers(NvidiaTopKCandidatesContext* context) {
@@ -2180,12 +2516,15 @@ void FreeNvidiaTopKCandidatesBuffers(NvidiaTopKCandidatesContext* context) {
   if (context->host_ids != nullptr) cudaFreeHost(context->host_ids);
   if (context->host_values != nullptr) cudaFreeHost(context->host_values);
   if (context->host_flags != nullptr) cudaFreeHost(context->host_flags);
+  if (context->workspace != nullptr) cudaFree(context->workspace);
   context->device_ids = nullptr;
   context->device_values = nullptr;
   context->device_flags = nullptr;
   context->host_ids = nullptr;
   context->host_values = nullptr;
   context->host_flags = nullptr;
+  context->workspace = nullptr;
+  context->workspace_bytes = 0;
   context->slots = 0;
   context->row_slots = 0;
 }
@@ -2195,6 +2534,7 @@ void DestroyNvidiaTopKCandidatesResources(
   if (context == nullptr) {
     return;
   }
+  GlobalFusedTopKRegistry().ForgetContext(context);
   int previous_device = -1;
   const bool restore_device = context->device >= 0 &&
                               cudaGetDevice(&previous_device) == cudaSuccess &&
@@ -2215,13 +2555,17 @@ void DestroyNvidiaTopKCandidatesResources(
   }
   if (context->calls > 0) {
     LITERT_LOG(LITERT_INFO,
-               "NVIDIA CUDA top-k candidate selection completed %llu calls",
-               static_cast<unsigned long long>(context->calls));
+               "NVIDIA CUDA top-k candidate selection completed %llu calls "
+               "(fused top-k: %llu taken, %llu fallbacks)",
+               static_cast<unsigned long long>(context->calls),
+               static_cast<unsigned long long>(context->fused_taken),
+               static_cast<unsigned long long>(context->fused_fallbacks));
   }
 }
 
 LiteRtStatus EnsureNvidiaTopKCandidatesResources(
-    NvidiaTopKCandidatesContext* context, int device, size_t rows, size_t k) {
+    NvidiaTopKCandidatesContext* context, int device, size_t rows, size_t count,
+    size_t k) {
   if (context->device >= 0 && context->device != device) {
     return kLiteRtStatusErrorUnsupported;
   }
@@ -2273,7 +2617,78 @@ LiteRtStatus EnsureNvidiaTopKCandidatesResources(
     context->slots = slots;
     context->row_slots = rows;
   }
+  if (context->tiled) {
+    const size_t required = LiteRtNvidiaTopKCandidatesTiledWorkspaceBytes(
+        rows, count, static_cast<int>(k));
+    if (required > 0 && context->workspace_bytes < required) {
+      if (context->workspace != nullptr) {
+        LITERT_RETURN_IF_ERROR(
+            CudaStatus(cudaFree(context->workspace),
+                       "cudaFree CUDA top-k candidates workspace"));
+        context->workspace = nullptr;
+        context->workspace_bytes = 0;
+      }
+      LITERT_RETURN_IF_ERROR(
+          CudaStatus(cudaMalloc(&context->workspace, required),
+                     "cudaMalloc CUDA top-k candidates workspace"));
+      context->workspace_bytes = required;
+    }
+  }
   return kLiteRtStatusOk;
+}
+
+// If a selector context registered multi-row top-k candidates for `device_ptr`,
+// enqueues the candidate kernel and its three D2H copies on `stream` before
+// the invocation synchronizes. A resource failure leaves the entry stale so
+// the selector falls back cleanly; a launch/copy failure is an invocation
+// error.
+Expected<void> EnqueueFusedTopK(
+    void* device_ptr, size_t output_bytes, bool step_feed_logits_port,
+    cudaStream_t stream,
+    std::vector<std::pair<const void*, const void*>>* enqueued) {
+  litert::nvidia::FusedTopKEntry entry;
+  if (device_ptr == nullptr ||
+      !GlobalFusedTopKRegistry().BeginEnqueue(
+          device_ptr, output_bytes, step_feed_logits_port,
+          LiteRtNvidiaTopKCandidatesMaxK(), &entry)) {
+    return {};
+  }
+  auto* context = static_cast<NvidiaTopKCandidatesContext*>(entry.context);
+  if (context == nullptr || !context->fused || context->device < 0) {
+    return {};
+  }
+  int current_device = -1;
+  if (cudaGetDevice(&current_device) != cudaSuccess ||
+      current_device != context->device) {
+    return {};
+  }
+  if (EnsureNvidiaTopKCandidatesResources(
+          context, context->device, entry.rows, entry.count,
+          static_cast<size_t>(entry.k)) != kLiteRtStatusOk) {
+    return {};
+  }
+  const cudaError_t launch_status = LaunchTopKCandidateRows(
+      device_ptr, entry.fp16, entry.rows, entry.count, entry.k,
+      context->device_ids, context->device_values, context->device_flags,
+      context->workspace, context->workspace_bytes, context->tiled, stream);
+  LITERT_RETURN_IF_ERROR(
+      CudaOk(launch_status, "Launch fused top-k candidates"));
+  const size_t slots = entry.rows * static_cast<size_t>(entry.k);
+  LITERT_RETURN_IF_ERROR(CudaOk(
+      cudaMemcpyAsync(context->host_ids, context->device_ids,
+                      slots * sizeof(int32_t), cudaMemcpyDeviceToHost, stream),
+      "cudaMemcpyAsync fused top-k candidate ids"));
+  LITERT_RETURN_IF_ERROR(CudaOk(
+      cudaMemcpyAsync(context->host_values, context->device_values,
+                      slots * sizeof(float), cudaMemcpyDeviceToHost, stream),
+      "cudaMemcpyAsync fused top-k candidate values"));
+  LITERT_RETURN_IF_ERROR(
+      CudaOk(cudaMemcpyAsync(context->host_flags, context->device_flags,
+                             entry.rows * sizeof(int32_t),
+                             cudaMemcpyDeviceToHost, stream),
+             "cudaMemcpyAsync fused top-k candidate flags"));
+  enqueued->emplace_back(device_ptr, context);
+  return {};
 }
 
 LiteRtStatus SelectNvidiaTopKCandidates(NvidiaTopKCandidatesContext* context,
@@ -2315,6 +2730,46 @@ LiteRtStatus SelectNvidiaTopKCandidates(NvidiaTopKCandidatesContext* context,
     ++context->calls;
     return kLiteRtStatusOk;
   }
+  const bool host_newer =
+      CudaTensorBufferRegistry::Get().AnyHostNewer(resolved.handle);
+  if (context->fused && !fed) {
+    const size_t slots = rows * static_cast<size_t>(k);
+    bool inconsistent = context->host_ids == nullptr ||
+                        context->host_values == nullptr ||
+                        context->host_flags == nullptr ||
+                        context->slots < slots || context->row_slots < rows;
+    if (!inconsistent) {
+      for (size_t row = 0; row < rows; ++row) {
+        if ((context->host_flags[row] &
+             kLiteRtNvidiaTopKCandidatesInconsistent) != 0) {
+          inconsistent = true;
+          break;
+        }
+      }
+    }
+    const litert::nvidia::FusedTopKTakeResult take =
+        GlobalFusedTopKRegistry().TakeFresh(resolved.device_logits, context,
+                                            rows, count, k, resolved.fp16,
+                                            host_newer, inconsistent);
+    if (take == litert::nvidia::FusedTopKTakeResult::kTaken) {
+      // The invocation that wrote these logits ran top-k selection and the
+      // three downloads on its stream before synchronizing.
+      std::copy_n(context->host_ids, slots, ids);
+      std::copy_n(context->host_values, slots, values);
+      for (size_t row = 0; row < rows; ++row) {
+        row_flags[row] =
+            (context->host_flags[row] & kLiteRtNvidiaTopKCandidatesNaN)
+                ? LITERT_DISPATCH_NVIDIA_TOPK_CANDIDATES_NAN
+                : 0;
+      }
+      ++context->calls;
+      ++context->fused_taken;
+      return kLiteRtStatusOk;
+    }
+    if (take == litert::nvidia::FusedTopKTakeResult::kFallback) {
+      ++context->fused_fallbacks;
+    }
+  }
   int previous_device = -1;
   LITERT_RETURN_IF_ERROR(CudaStatus(cudaGetDevice(&previous_device),
                                     "cudaGetDevice top-k candidates"));
@@ -2323,10 +2778,12 @@ LiteRtStatus SelectNvidiaTopKCandidates(NvidiaTopKCandidatesContext* context,
     LITERT_RETURN_IF_ERROR(CudaStatus(cudaSetDevice(resolved.device),
                                       "cudaSetDevice top-k candidates"));
   }
+  // A direct call is about to reuse or reallocate this context's host result
+  // buffers: any fresh fused entry this context held for another logits buffer
+  // is no longer valid.
+  GlobalFusedTopKRegistry().InvalidateContext(context);
   LiteRtStatus status = EnsureNvidiaTopKCandidatesResources(
-      context, resolved.device, rows, static_cast<size_t>(k));
-  const bool host_newer =
-      CudaTensorBufferRegistry::Get().AnyHostNewer(resolved.handle);
+      context, resolved.device, rows, count, static_cast<size_t>(k));
   if (status == kLiteRtStatusOk && fed) {
     // The steps ahead overwrite the logits buffer on their own stream: the
     // reader waits for the newest, then puts the host's copy of the step's
@@ -2353,19 +2810,16 @@ LiteRtStatus SelectNvidiaTopKCandidates(NvidiaTopKCandidatesContext* context,
     if (status == kLiteRtStatusOk && host_newer) {
       FusedGreedyRegistry::Get().ForgetRange(resolved.handle,
                                              resolved.allocation_size);
+      GlobalFusedTopKRegistry().ForgetRange(resolved.handle,
+                                            resolved.allocation_size);
     }
   }
   if (status == kLiteRtStatusOk) {
-    const cudaError_t launch_status =
-        resolved.fp16
-            ? LiteRtNvidiaLaunchF16TopKCandidateRows(
-                  static_cast<const uint16_t*>(resolved.device_logits), rows,
-                  count, k, context->device_ids, context->device_values,
-                  context->device_flags, context->stream)
-            : LiteRtNvidiaLaunchF32TopKCandidateRows(
-                  static_cast<const float*>(resolved.device_logits), rows,
-                  count, k, context->device_ids, context->device_values,
-                  context->device_flags, context->stream);
+    const cudaError_t launch_status = LaunchTopKCandidateRows(
+        resolved.device_logits, resolved.fp16, rows, count, k,
+        context->device_ids, context->device_values, context->device_flags,
+        context->workspace, context->workspace_bytes, context->tiled,
+        context->stream);
     status = CudaStatus(launch_status, "Launch CUDA top-k candidates");
   }
   const size_t slots = rows * static_cast<size_t>(k);
@@ -2422,6 +2876,16 @@ LiteRtStatus SelectNvidiaTopKCandidates(NvidiaTopKCandidatesContext* context,
               : 0;
     }
     ++context->calls;
+    if (litert::nvidia::ShouldRegisterFusedTopK(context->fused, rows, fed)) {
+      litert::nvidia::FusedTopKEntry entry;
+      entry.context = context;
+      entry.rows = rows;
+      entry.count = count;
+      entry.k = k;
+      entry.fp16 = resolved.fp16;
+      entry.fresh = false;
+      GlobalFusedTopKRegistry().Register(resolved.device_logits, entry);
+    }
   }
   if (restore_device) {
     const LiteRtStatus restore_status =
@@ -2490,6 +2954,7 @@ LiteRtStatus SampleNvidiaGreedy(NvidiaGreedySamplerContext* context,
   }
   LiteRtStatus status =
       EnsureNvidiaGreedySamplerResources(context, resolved.device, count, rows);
+  const bool host_newer = CudaTensorBufferRegistry::Get().AnyHostNewer(handle);
   if (status == kLiteRtStatusOk && fed) {
     // The steps ahead overwrite the logits buffer on their own stream: the
     // reader waits for the newest, then puts the host's copy of the step's
@@ -2510,6 +2975,11 @@ LiteRtStatus SampleNvidiaGreedy(NvidiaGreedySamplerContext* context,
     // invocation read them.
     status = CudaTensorBufferRegistry::Get().Upload(handle, context->stream,
                                                     nullptr);
+    if (status == kLiteRtStatusOk && host_newer) {
+      // Upload cleared host_dirty, which the fused top-k path checks to decline
+      // pre-write candidates: forget any fused top-k entry for this buffer.
+      GlobalFusedTopKRegistry().ForgetRange(handle, resolved.allocation_size);
+    }
   }
   if (status == kLiteRtStatusOk) {
     // Every row in one launch pair; only the small ID array is copied back.
@@ -4656,10 +5126,11 @@ class LiteRtDispatchInvocationContextT {
                    static_cast<unsigned long long>(steps));
       }
     }
-    if (draft_.in_flight) {
-      // The drafter's next step ran ahead (DraftFeed): this is it when the
-      // host's input is the one it used.
-      LITERT_RETURN_IF_ERROR(CudaOk(cudaEventSynchronize(draft_.slot.feed_done),
+    if (draft_.chain.in_flight() > 0) {
+      // One or more drafter steps ran ahead (DraftFeed): the oldest slot is
+      // this step when the host's input matches its mirror.
+      const StepFeedSlot& head_slot = draft_.slots[draft_.chain.head()];
+      LITERT_RETURN_IF_ERROR(CudaOk(cudaEventSynchronize(head_slot.feed_done),
                                     "cudaEventSynchronize draft feed"));
       LITERT_ASSIGN_OR_RETURN(const bool matched, VerifyDraftInputs());
       if (matched) {
@@ -4681,7 +5152,7 @@ class LiteRtDispatchInvocationContextT {
       if (draft_.logits != nullptr) {
         StepHandoffRegistry::Get().Clear(draft_.logits);
       }
-      if (!draft_.stopped) LITERT_RETURN_IF_ERROR(CountDraftRound());
+      if (!draft_.chain.stopped()) LITERT_RETURN_IF_ERROR(CountDraftRound());
     }
     LITERT_RETURN_IF_ERROR(device_context_->WaitStepAhead(this, stream_));
 
@@ -4796,6 +5267,9 @@ class LiteRtDispatchInvocationContextT {
       if (record->direct_cuda_buffer) {
         // The invocation overwrites the buffer, host writes included.
         CudaTensorBufferRegistry::Get().Discard(record->cuda_handle);
+      }
+      if (record->device_ptr != nullptr) {
+        GlobalFusedTopKRegistry().Invalidate(record->device_ptr);
       }
       if (bytecode_.output_names[i].empty()) {
         // The external W2 vocabulary head writes this LiteRT output after the
@@ -4951,18 +5425,55 @@ class LiteRtDispatchInvocationContextT {
       }
     }
 
-    LITERT_RETURN_IF_ERROR(EnqueueFeedToken(0, nullptr));
-    // The prefetch of this step's logits lands in their pinned host copy,
-    // which the steps ahead will need current: made before the prefetch,
-    // not at the speculation after it (the first speculating step of a
-    // session read the live buffer otherwise).
-    EnsureFeedLogitsPinned();
-    if (draft_.enabled && !draft_.stopped) {
-      // The drafter's projected activations are read by the host after the
-      // round's next step ran ahead: from their host copy, prefetched here.
-      LITERT_RETURN_IF_ERROR(RegisterDraftLogits());
+    // Multi-row top-k candidates of the logits a selector reads, on this
+    // stream before synchronization (FusedTopKRegistry). Skipped on the step
+    // feed's logits port while the feed runs (StepHandoff serves single-row).
+    std::vector<std::pair<const void*, const void*>> fused_topk_logits;
+    const bool step_feed_active =
+        feed_.enabled && !feed_.stopped && bytecode_.step_feed.has_value();
+    const size_t step_feed_logits_port =
+        step_feed_active ? bytecode_.step_feed->logits_output_port
+                         : std::numeric_limits<size_t>::max();
+    for (int i = 0; i < static_cast<int>(output_handles_.size()); ++i) {
+      LITERT_ASSIGN_OR_RETURN(auto* record,
+                              device_context_->GetRecord(output_handles_[i]));
+      LITERT_RETURN_IF_ERROR(EnqueueFusedTopK(
+          record->device_ptr, record->size,
+          step_feed_active && static_cast<size_t>(i) == step_feed_logits_port,
+          stream_, &fused_topk_logits));
     }
-    LITERT_RETURN_IF_ERROR(PrefetchReadOutputs(nullptr));
+
+    LITERT_RETURN_IF_ERROR(EnqueueFeedToken(0, nullptr));
+    bool feed_logits_snapshotted = false;
+    if (feed_.enabled && !feed_.stopped && feed_.lazy_logits) {
+      if (feed_.argmax_ready) {
+        LITERT_ASSIGN_OR_RETURN(feed_logits_snapshotted,
+                                EnqueueFeedLogitsSnapshot(feed_.host_handoff));
+      }
+    } else {
+      // The prefetch of this step's logits lands in their pinned host copy,
+      // which the steps ahead will need current: made before the prefetch,
+      // not at the speculation after it (the first speculating step of a
+      // session read the live buffer otherwise).
+      EnsureFeedLogitsPinned();
+    }
+    bool draft_logits_snapshotted = false;
+    int draft_host_handoff = -1;
+    if (draft_.enabled && !draft_.chain.stopped()) {
+      // The drafter's projected activations are read by the host after the
+      // round's next steps ran ahead: from their host copy, prefetched here.
+      // Step 1's logits are snapshotted on device so a later host read lock
+      // never observes logits overwritten by chained steps ahead.
+      LITERT_RETURN_IF_ERROR(RegisterDraftLogits());
+      if (!draft_.chain.stopped()) {
+        draft_host_handoff = draft_.chain.AcquireHostHandoff();
+        LITERT_ASSIGN_OR_RETURN(draft_logits_snapshotted,
+                                EnqueueDraftLogitsSnapshot(draft_host_handoff));
+      }
+    }
+    LITERT_RETURN_IF_ERROR(PrefetchReadOutputs(
+        nullptr, /*skip_feed_logits=*/feed_logits_snapshotted,
+        /*skip_draft_logits=*/draft_logits_snapshotted));
     DispatchCpuTimer sync_timer(profile);
     const char* sync_context =
         bytecode_.trtllm_head.has_value()
@@ -4974,7 +5485,22 @@ class LiteRtDispatchInvocationContextT {
     for (const void* logits : fused_logits) {
       FusedGreedyRegistry::Get().SetFresh(logits, true);
     }
+    for (const auto& [logits, context] : fused_topk_logits) {
+      GlobalFusedTopKRegistry().MarkFresh(logits, context);
+    }
     MarkPrefetched();
+    if (feed_logits_snapshotted) {
+      PublishFeedLogitsSnapshot(feed_.host_handoff);
+      feed_.host_snapshot_ready = true;
+    } else if (feed_.lazy_logits) {
+      feed_.host_snapshot_ready = false;
+    }
+    if (draft_logits_snapshotted) {
+      PublishDraftLogitsSnapshot(draft_host_handoff);
+      draft_.host_snapshot_ready = true;
+    } else if (draft_.enabled) {
+      draft_.host_snapshot_ready = false;
+    }
     // The feed selected this step's token, or not: the handoff is published
     // after the speculation below, which names the newest step ahead.
     const bool host_selected = feed_.argmax_ready;
@@ -5715,6 +6241,8 @@ class LiteRtDispatchInvocationContextT {
     cudaEvent_t step_done = nullptr;
     int32_t position = 0;  // the step's position
     int handoff = 0;       // the set its token selection went to
+    bool logits_snapshotted = false;
+    bool token_enqueued = false;
     // The ring cache rows this step overwrites, saved before it (device),
     // and the cache buffers they came from: a restore goes only into those.
     void* backup = nullptr;
@@ -5792,6 +6320,9 @@ class LiteRtDispatchInvocationContextT {
     int32_t* candidate_ids = nullptr;    // device [max k]
     float* candidate_values = nullptr;   // device [max k]
     int32_t* candidate_flags = nullptr;  // device [1]
+    void* candidate_workspace = nullptr;
+    size_t candidate_workspace_bytes = 0;
+    bool tiled_topk = false;
     // The token selections handed to the host (StepHandoff), pinned sets
     // taken in turn: the one the host reads, the steps ahead's, the one
     // being enqueued.
@@ -5804,6 +6335,13 @@ class LiteRtDispatchInvocationContextT {
     Handoff handoff[kStepFeedDepth + 2];
     int next_handoff = 0;
     int host_handoff = 0;       // the set of the step the host invoked
+    // Lazy device-side logits snapshots indexed identically to `handoff`.
+    bool lazy_logits = false;
+    bool host_snapshot_ready = false;
+    void* logits_snapshots[kStepFeedDepth + 2] = {};
+    size_t logits_snapshot_bytes = 0;
+    void* snapshot_handle = nullptr;
+    uint64_t logits_prefetch_downloads = 0;
     uint64_t sampled = 0;       // tokens sampled on the device, not argmaxed
     bool argmax_ready = false;  // the token of the last step is enqueued
     uint64_t speculated = 0;
@@ -5835,8 +6373,12 @@ class LiteRtDispatchInvocationContextT {
   // step runs past a round's end. LITERT_NVIDIA_DISPATCH_STEP_FEED=0 turns it
   // off with the decode feed.
   struct DraftFeed {
+    struct Handoff {
+      int32_t* ids = nullptr;
+      float* values = nullptr;
+      int32_t* flags = nullptr;
+    };
     bool enabled = false;      // a drafter's engine, set up
-    bool stopped = false;      // too many misses, or the table cannot be had
     size_t input_port = 0;     // FP32 [1, 1, 2 * dim]: embedding, activations
     size_t position_port = 0;  // INT32 [1]
     size_t activations_port = 0;  // output FP32 [1, 1, dim]
@@ -5844,26 +6386,22 @@ class LiteRtDispatchInvocationContextT {
     uint32_t vocab = 0;
     uint32_t dim = 0;
     std::optional<RegisteredTokenTable> table;  // on the device
-    // The step ahead: its input's mirror (the token, then the 2 * dim
-    // floats), its events, its staged outputs.
-    StepFeedSlot slot;
-    // The step ahead's argmax for the host's sampler (StepHandoff), pinned.
-    int32_t* handoff_ids = nullptr;
-    float* handoff_values = nullptr;
-    int32_t* handoff_flags = nullptr;
+    // Ring bookkeeping: slot ring, handoff/snapshot set ring, round learning,
+    // miss handling, and stop rules (draft_chain.h).
+    litert::nvidia::DraftChainState chain;
+    // Steps ahead (up to chain.chain_depth() <= kDraftFeedDepth): each has its
+    // input's mirror (token + 2 * dim floats), events, staging, and flags.
+    StepFeedSlot slots[litert::nvidia::kDraftFeedDepth];
+    // Per-set pinned argmax handoff, device token, and device logits snapshot
+    // (chain.handoff_count() = chain_depth + 2 sets).
+    Handoff handoff[litert::nvidia::kDraftHandoffCount];
+    int32_t* device_tokens = nullptr;
+    void* logits_snapshots[litert::nvidia::kDraftHandoffCount] = {};
+    size_t logits_snapshot_bytes = 0;
+    void* snapshot_handle = nullptr;
+    bool host_snapshot_ready = false;
     const void* logits = nullptr;  // the device pointer it is registered by
-    bool in_flight = false;
-    bool token_enqueued = false;  // the step ahead's argmax is enqueued
-    // The steps of the round under way (the host's write of the position
-    // starts one), the length of the last round, the length learned from
-    // two equal rounds in a row (0: none).
-    uint32_t round_steps = 0;
-    uint32_t last_round = 0;
-    uint32_t round_length = 0;
     bool logged_ready = false;
-    uint64_t speculated = 0;
-    uint64_t hits = 0;
-    uint64_t misses = 0;
   };
   DraftFeed draft_;
 
@@ -6065,6 +6603,18 @@ class LiteRtDispatchInvocationContextT {
     status = cudaMalloc(reinterpret_cast<void**>(&feed_.candidate_flags),
                         sizeof(int32_t));
     if (status != cudaSuccess) return fail("candidates", status);
+    feed_.tiled_topk = TiledTopKEnabled();
+    feed_.lazy_logits = LazyLogitsEnabled();
+    if (feed_.tiled_topk && feed.vocab > 0) {
+      const int ws_k = static_cast<int>(std::min<size_t>(feed.vocab, max_k));
+      const size_t ws_bytes =
+          LiteRtNvidiaTopKCandidatesTiledWorkspaceBytes(1, feed.vocab, ws_k);
+      if (ws_bytes > 0) {
+        status = cudaMalloc(&feed_.candidate_workspace, ws_bytes);
+        if (status != cudaSuccess) return fail("candidate workspace", status);
+        feed_.candidate_workspace_bytes = ws_bytes;
+      }
+    }
     for (StepFeed::Handoff& handoff : feed_.handoff) {
       status = cudaHostAlloc(reinterpret_cast<void**>(&handoff.ids),
                              max_k * sizeof(int32_t), cudaHostAllocDefault);
@@ -6136,12 +6686,13 @@ class LiteRtDispatchInvocationContextT {
     LITERT_LOG(LITERT_INFO,
                "NVIDIA dispatch %s: step feed ready (table [%u, %u] INT%u %zu "
                "bytes from %s, %s scales, multiplier %g, %s, ring %u, window "
-               "%u, %d steps ahead)",
+               "%u, %d steps ahead, lazy logits %s)",
                bytecode_.function_name.c_str(), feed.vocab, feed.dim,
                feed_.bits,
                static_cast<size_t>(feed.vocab) * feed.dim * feed_.bits / 8,
                table_source.c_str(), scales_text.c_str(), feed_.multiplier,
-               per_layer_text.c_str(), feed.ring, feed.window, kStepFeedDepth);
+               per_layer_text.c_str(), feed.ring, feed.window, kStepFeedDepth,
+               feed_.lazy_logits ? "on" : "off");
     return {};
   }
 
@@ -6318,6 +6869,12 @@ class LiteRtDispatchInvocationContextT {
         restored = true;
       }
     }
+    if (feed_.lazy_logits) {
+      bool logits_restored = false;
+      CudaTensorBufferRegistry::Get().RestoreDeviceSnapshotOwnerForYield(
+          this, stream_, &logits_restored);
+      restored = restored || logits_restored;
+    }
     cudaEvent_t done = LastStepAheadEvent();
     if (restored && feed_.yield_done != nullptr) {
       LITERT_RETURN_IF_ERROR(CudaOk(cudaEventRecord(feed_.yield_done, stream_),
@@ -6345,20 +6902,44 @@ class LiteRtDispatchInvocationContextT {
       cudaEventSynchronize(last);
     }
     feed_.in_flight = 0;
-    device_context_->ClearStepAhead(this);
-    if (feed_.enabled || feed_.speculated != 0) {
-      LITERT_LOG(LITERT_INFO,
-                 "NVIDIA dispatch %s: step feed ran %llu steps ahead: %llu "
-                 "taken, %llu missed, %llu yielded to another context, %llu "
-                 "sampled on the device%s",
-                 bytecode_.function_name.c_str(),
-                 static_cast<unsigned long long>(feed_.speculated),
-                 static_cast<unsigned long long>(feed_.hits),
-                 static_cast<unsigned long long>(feed_.misses),
-                 static_cast<unsigned long long>(feed_.yields),
-                 static_cast<unsigned long long>(feed_.sampled),
-                 feed_.stopped ? " (stopped)" : "");
+    litert::nvidia::LogitsTransferStats logits_stats;
+    if (feed_.enabled || feed_.speculated != 0 ||
+        feed_.snapshot_handle != nullptr) {
+      device_context_->ClearStepAhead(this);
+      bool snapshot_restored = false;
+      CudaTensorBufferRegistry::Get().RestoreAndClearDeviceSnapshotOwner(
+          this, stream_, &snapshot_restored, &logits_stats);
+      if (snapshot_restored && stream_ != nullptr) {
+        cudaStreamSynchronize(stream_);
+      }
     }
+    logits_stats.prefetch_downloads = feed_.logits_prefetch_downloads;
+    if (feed_.enabled || feed_.speculated != 0) {
+      LITERT_LOG(
+          LITERT_INFO,
+          "NVIDIA dispatch %s: step feed ran %llu steps ahead: %llu "
+          "taken, %llu missed, %llu yielded to another context, %llu "
+          "sampled on the device, lazy logits %s (%llu logits "
+          "downloads, %llu logits host reads)%s",
+          bytecode_.function_name.c_str(),
+          static_cast<unsigned long long>(feed_.speculated),
+          static_cast<unsigned long long>(feed_.hits),
+          static_cast<unsigned long long>(feed_.misses),
+          static_cast<unsigned long long>(feed_.yields),
+          static_cast<unsigned long long>(feed_.sampled),
+          feed_.lazy_logits ? "on" : "off",
+          static_cast<unsigned long long>(logits_stats.total_downloads()),
+          static_cast<unsigned long long>(logits_stats.snapshot_host_reads),
+          feed_.stopped ? " (stopped)" : "");
+    }
+    for (void*& ptr : feed_.logits_snapshots) {
+      if (ptr != nullptr) {
+        cudaFree(ptr);
+        ptr = nullptr;
+      }
+    }
+    feed_.logits_snapshot_bytes = 0;
+    feed_.snapshot_handle = nullptr;
     for (StepFeedSlot& slot : feed_.slots) {
       if (slot.feed_done != nullptr) cudaEventDestroy(slot.feed_done);
       if (slot.step_done != nullptr) cudaEventDestroy(slot.step_done);
@@ -6386,6 +6967,9 @@ class LiteRtDispatchInvocationContextT {
     if (feed_.candidate_ids != nullptr) cudaFree(feed_.candidate_ids);
     if (feed_.candidate_values != nullptr) cudaFree(feed_.candidate_values);
     if (feed_.candidate_flags != nullptr) cudaFree(feed_.candidate_flags);
+    if (feed_.candidate_workspace != nullptr) {
+      cudaFree(feed_.candidate_workspace);
+    }
     for (StepFeed::Handoff& handoff : feed_.handoff) {
       if (handoff.ids != nullptr) cudaFreeHost(handoff.ids);
       if (handoff.values != nullptr) cudaFreeHost(handoff.values);
@@ -6478,7 +7062,7 @@ class LiteRtDispatchInvocationContextT {
     if (!record.HasValue()) return;
     const size_t count = feed.vocab;
     std::vector<uint8_t> host((*record)->size);
-    if (!CudaTensorBufferRegistry::Get().ReadHostCopy(
+    if (!CudaTensorBufferRegistry::Get().ReadCurrentOrSnapshot(
             (*record)->cuda_handle, host.data(), host.size())) {
       return;
     }
@@ -6675,11 +7259,24 @@ class LiteRtDispatchInvocationContextT {
     return enabled;
   }
 
-  Expected<void> PrefetchReadOutputs(StepFeedSlot* slot) {
+  Expected<void> PrefetchReadOutputs(StepFeedSlot* slot,
+                                     bool skip_feed_logits = false,
+                                     bool skip_draft_logits = false) {
     if (slot == nullptr) prefetched_.clear();
     if (!PrefetchOutputsEnabled()) return {};
     constexpr size_t kMaxPrefetchBytes = 8u << 20;
     for (size_t i = 0; i < output_handles_.size(); ++i) {
+      if (bytecode_.step_feed.has_value() &&
+          litert::nvidia::ShouldSkipLogitsPrefetch(
+              feed_.enabled && !feed_.stopped && feed_.lazy_logits, i,
+              bytecode_.step_feed->logits_output_port, skip_feed_logits)) {
+        continue;
+      }
+      if (litert::nvidia::ShouldSkipLogitsPrefetch(
+              draft_.enabled && !draft_.chain.stopped(), i, draft_.logits_port,
+              skip_draft_logits)) {
+        continue;
+      }
       // Never prefetch state outputs (in-place aliased KV caches, outputs
       // staged because they share an input's memory, and states a plugin
       // updates in the input's buffer): a one-time host read such as
@@ -6727,6 +7324,10 @@ class LiteRtDispatchInvocationContextT {
           CudaOk(cudaMemcpyAsync(destination, record->device_ptr, record->size,
                                  cudaMemcpyDeviceToHost, stream_),
                  "cudaMemcpyAsync output prefetch"));
+      if (feed_.enabled && !feed_.stopped && bytecode_.step_feed.has_value() &&
+          i == bytecode_.step_feed->logits_output_port) {
+        ++feed_.logits_prefetch_downloads;
+      }
       if (slot == nullptr) {
         prefetched_.push_back(record->cuda_handle);
       } else {
@@ -6828,15 +7429,11 @@ class LiteRtDispatchInvocationContextT {
     }
     if (k > 1 && k <= LiteRtNvidiaTopKCandidatesMaxK() && (f32 || f16) &&
         static_cast<size_t>(k) <= count) {
-      const cudaError_t selected =
-          f32 ? LiteRtNvidiaLaunchF32TopKCandidateRows(
-                    static_cast<const float*>(logits->device_ptr), 1, count, k,
-                    feed_.candidate_ids, feed_.candidate_values,
-                    feed_.candidate_flags, stream_)
-              : LiteRtNvidiaLaunchF16TopKCandidateRows(
-                    static_cast<const uint16_t*>(logits->device_ptr), 1, count,
-                    k, feed_.candidate_ids, feed_.candidate_values,
-                    feed_.candidate_flags, stream_);
+      const cudaError_t selected = LaunchTopKCandidateRows(
+          logits->device_ptr, f16, /*rows=*/1, count, k, feed_.candidate_ids,
+          feed_.candidate_values, feed_.candidate_flags,
+          feed_.candidate_workspace, feed_.candidate_workspace_bytes,
+          feed_.tiled_topk, stream_);
       LITERT_RETURN_IF_ERROR(CudaOk(selected, "Launch step feed candidates"));
       LITERT_RETURN_IF_ERROR(
           CudaOk(LiteRtNvidiaLaunchStepSample(
@@ -6884,6 +7481,111 @@ class LiteRtDispatchInvocationContextT {
     handoff.k = 1;
     feed_.argmax_ready = true;
     return {};
+  }
+
+  // Allocates the kStepFeedDepth + 2 device snapshot buffers for the step
+  // feed's logits (indexed identically to feed_.handoff) when needed.
+  bool EnsureFeedLogitsSnapshots(size_t bytes) {
+    if (bytes == 0) return false;
+    if (feed_.logits_snapshot_bytes >= bytes &&
+        feed_.logits_snapshots[0] != nullptr) {
+      return true;
+    }
+    if (stream_ != nullptr && cudaStreamSynchronize(stream_) != cudaSuccess) {
+      static_cast<void>(cudaGetLastError());
+      return false;
+    }
+    CudaTensorBufferRegistry::Get().ClearDeviceSnapshotOwner(this);
+    for (void*& ptr : feed_.logits_snapshots) {
+      if (ptr != nullptr) {
+        cudaFree(ptr);
+        ptr = nullptr;
+      }
+    }
+    feed_.logits_snapshot_bytes = 0;
+    for (void*& ptr : feed_.logits_snapshots) {
+      if (cudaMalloc(&ptr, bytes) != cudaSuccess) {
+        static_cast<void>(cudaGetLastError());
+        for (void*& cleanup : feed_.logits_snapshots) {
+          if (cleanup != nullptr) {
+            cudaFree(cleanup);
+            cleanup = nullptr;
+          }
+        }
+        return false;
+      }
+    }
+    feed_.logits_snapshot_bytes = bytes;
+    return true;
+  }
+
+  // Enqueues a device-to-device copy of the step feed's logits into snapshot
+  // set `set` on `stream_`. Returns false (and stops the feed on allocation
+  // failure) if the logits cannot be snapshotted.
+  Expected<bool> EnqueueFeedLogitsSnapshot(int set) {
+    if (!feed_.enabled || feed_.stopped || !feed_.lazy_logits ||
+        !bytecode_.step_feed.has_value() || set < 0 ||
+        set >= kStepFeedDepth + 2) {
+      return false;
+    }
+    const auto& feed = *bytecode_.step_feed;
+    if (feed.logits_output_port >= output_handles_.size() ||
+        output_handles_[feed.logits_output_port] == 0) {
+      return false;
+    }
+    auto logits_or =
+        device_context_->GetRecord(output_handles_[feed.logits_output_port]);
+    if (!logits_or.HasValue()) return false;
+    auto* logits = *logits_or;
+    if (!logits->direct_cuda_buffer || logits->device_ptr == nullptr ||
+        logits->device_ptr != logits->cuda_handle || logits->size == 0) {
+      return false;
+    }
+    if (feed_.snapshot_handle != nullptr &&
+        feed_.snapshot_handle != logits->cuda_handle) {
+      CudaTensorBufferRegistry::Get().RestoreAndClearDeviceSnapshotOwner(
+          this, stream_, nullptr, nullptr);
+      feed_.snapshot_handle = nullptr;
+    }
+    if (!EnsureFeedLogitsSnapshots(logits->size)) {
+      feed_.stopped = true;
+      LITERT_LOG(LITERT_WARNING,
+                 "NVIDIA dispatch %s: cannot allocate %zu-byte device logits "
+                 "snapshots: step feed off",
+                 bytecode_.function_name.c_str(), logits->size);
+      return false;
+    }
+    LITERT_RETURN_IF_ERROR(
+        CudaOk(cudaMemcpyAsync(feed_.logits_snapshots[set], logits->device_ptr,
+                               logits->size, cudaMemcpyDeviceToDevice, stream_),
+               "cudaMemcpyAsync step feed logits snapshot"));
+    return true;
+  }
+
+  // Publishes snapshot `set` as the logits buffer's active device snapshot
+  // after its producing step has synchronized.
+  void PublishFeedLogitsSnapshot(int set) {
+    if (!bytecode_.step_feed.has_value() || set < 0 ||
+        set >= kStepFeedDepth + 2 || feed_.logits_snapshots[set] == nullptr) {
+      return;
+    }
+    const auto& feed = *bytecode_.step_feed;
+    if (feed.logits_output_port >= output_handles_.size() ||
+        output_handles_[feed.logits_output_port] == 0) {
+      return;
+    }
+    auto logits_or =
+        device_context_->GetRecord(output_handles_[feed.logits_output_port]);
+    if (!logits_or.HasValue()) return;
+    auto* logits = *logits_or;
+    if (!logits->direct_cuda_buffer ||
+        logits->device_ptr != logits->cuda_handle ||
+        feed_.logits_snapshot_bytes < logits->size) {
+      return;
+    }
+    CudaTensorBufferRegistry::Get().SetDeviceSnapshot(
+        logits->cuda_handle, feed_.logits_snapshots[set], logits->size, this);
+    feed_.snapshot_handle = logits->cuda_handle;
   }
 
   // Runs the steps ahead the slots allow, each over the greedy token of the
@@ -7035,11 +7737,14 @@ class LiteRtDispatchInvocationContextT {
       }
       window = feed_.learned_window != 0 ? feed_.learned_window : feed.ring;
     }
-    // The host reads the step's outputs from their prefetched host copies
-    // while the steps ahead overwrite the buffers: the logits' copy is
-    // pinned (EnsureFeedLogitsPinned, before this step's prefetch), or the
-    // feed stays off.
-    if (!EnsureFeedLogitsPinned()) return {};
+    // The host reads the step's logits from their device snapshot (when lazy
+    // logits are enabled) or prefetched pinned host copy while the steps ahead
+    // overwrite the live buffer.
+    if (feed_.lazy_logits) {
+      if (!feed_.host_snapshot_ready) return {};
+    } else {
+      if (!EnsureFeedLogitsPinned()) return {};
+    }
     feed_.restores_rows = local_mask != nullptr && feed.ring != 0 &&
                           window != 0 && feed.ring <= window;
     if (feed_.restores_rows && !feed_.cache_rows_found) {
@@ -7068,7 +7773,7 @@ class LiteRtDispatchInvocationContextT {
                  "budget of %u (%d in flight)",
                  bytecode_.function_name.c_str(), budget, feed_.in_flight);
     }
-    while (feed_.in_flight < kStepFeedDepth &&
+    while (!feed_.stopped && feed_.in_flight < kStepFeedDepth &&
            static_cast<uint32_t>(feed_.in_flight) < budget) {
       StepFeedSlot& slot =
           feed_.slots[(feed_.head + feed_.in_flight) % kStepFeedDepth];
@@ -7151,8 +7856,19 @@ class LiteRtDispatchInvocationContextT {
       LITERT_ASSIGN_OR_RETURN(const bool batched, StepWithSlots());
       if (!batched) LITERT_RETURN_IF_ERROR(EnqueueStep());
       LITERT_RETURN_IF_ERROR(EnqueueFeedToken(feed_.in_flight + 1, &slot));
+      slot.logits_snapshotted = false;
+      if (feed_.lazy_logits) {
+        if (feed_.argmax_ready) {
+          LITERT_ASSIGN_OR_RETURN(slot.logits_snapshotted,
+                                  EnqueueFeedLogitsSnapshot(slot.handoff));
+        }
+        if (!slot.logits_snapshotted) {
+          feed_.stopped = true;
+        }
+      }
       slot.prefetched.clear();
-      LITERT_RETURN_IF_ERROR(PrefetchReadOutputs(&slot));
+      LITERT_RETURN_IF_ERROR(PrefetchReadOutputs(
+          &slot, /*skip_feed_logits=*/slot.logits_snapshotted));
       LITERT_RETURN_IF_ERROR(CudaOk(cudaEventRecord(slot.step_done, stream_),
                                     "cudaEventRecord step ahead"));
       ++feed_.in_flight;
@@ -7195,6 +7911,22 @@ class LiteRtDispatchInvocationContextT {
     LITERT_RETURN_IF_ERROR(WaitStepAheadDone(slot.step_done));
     profile_metrics.cpu_sync_ms = sync_timer.ElapsedMs();
     TakePrefetched(slot);
+    if (feed_.lazy_logits) {
+      if (slot.logits_snapshotted) {
+        PublishFeedLogitsSnapshot(slot.handoff);
+        feed_.host_handoff = slot.handoff;
+        feed_.host_snapshot_ready = true;
+      } else {
+        feed_.host_snapshot_ready = false;
+        if (bytecode_.step_feed.has_value()) {
+          auto logits = device_context_->GetRecord(
+              output_handles_[bytecode_.step_feed->logits_output_port]);
+          if (logits.HasValue() && (*logits)->direct_cuda_buffer) {
+            CudaTensorBufferRegistry::Get().Discard((*logits)->cuda_handle);
+          }
+        }
+      }
+    }
     slot.backed_up = false;  // its cache rows are the real ones now
     const int handoff = slot.handoff;
     feed_.head = (feed_.head + 1) % kStepFeedDepth;
@@ -7239,12 +7971,107 @@ class LiteRtDispatchInvocationContextT {
     return {};
   }
 
+  // The newest in-flight draft step's completion event, or null if none.
+  cudaEvent_t LastDraftAheadEvent() const {
+    const int tail = draft_.chain.tail();
+    return tail >= 0 ? draft_.slots[tail].step_done : nullptr;
+  }
+
+  // Allocates the chain.handoff_count() device snapshot buffers for the draft
+  // feed's logits when needed.
+  bool EnsureDraftLogitsSnapshots(size_t bytes) {
+    const int count = draft_.chain.handoff_count();
+    if (bytes == 0 || count <= 0) return false;
+    if (draft_.logits_snapshot_bytes >= bytes &&
+        draft_.logits_snapshots[0] != nullptr) {
+      return true;
+    }
+    if (stream_ != nullptr && cudaStreamSynchronize(stream_) != cudaSuccess) {
+      static_cast<void>(cudaGetLastError());
+      return false;
+    }
+    CudaTensorBufferRegistry::Get().ClearDeviceSnapshotOwner(this);
+    for (int i = 0; i < litert::nvidia::kDraftHandoffCount; ++i) {
+      if (draft_.logits_snapshots[i] != nullptr) {
+        cudaFree(draft_.logits_snapshots[i]);
+        draft_.logits_snapshots[i] = nullptr;
+      }
+    }
+    draft_.logits_snapshot_bytes = 0;
+    for (int i = 0; i < count; ++i) {
+      if (cudaMalloc(&draft_.logits_snapshots[i], bytes) != cudaSuccess) {
+        static_cast<void>(cudaGetLastError());
+        for (int j = 0; j < i; ++j) {
+          if (draft_.logits_snapshots[j] != nullptr) {
+            cudaFree(draft_.logits_snapshots[j]);
+            draft_.logits_snapshots[j] = nullptr;
+          }
+        }
+        return false;
+      }
+    }
+    draft_.logits_snapshot_bytes = bytes;
+    return true;
+  }
+
+  // Enqueues a D2D copy of the drafter's logits into snapshot `set` on
+  // `stream_`. Returns false (and stops chaining on allocation failure) if the
+  // logits cannot be snapshotted.
+  Expected<bool> EnqueueDraftLogitsSnapshot(int set) {
+    if (!draft_.enabled || draft_.chain.stopped() || set < 0 ||
+        set >= draft_.chain.handoff_count()) {
+      return false;
+    }
+    auto* logits = DraftRecord(true, draft_.logits_port);
+    if (logits == nullptr || logits->device_ptr != logits->cuda_handle ||
+        logits->size == 0) {
+      return false;
+    }
+    if (draft_.snapshot_handle != nullptr &&
+        draft_.snapshot_handle != logits->cuda_handle) {
+      CudaTensorBufferRegistry::Get().RestoreAndClearDeviceSnapshotOwner(
+          this, stream_, nullptr, nullptr);
+      draft_.snapshot_handle = nullptr;
+    }
+    if (!EnsureDraftLogitsSnapshots(logits->size)) {
+      draft_.chain.SetStopped();
+      LITERT_LOG(LITERT_WARNING,
+                 "NVIDIA dispatch %s: cannot allocate %zu-byte draft logits "
+                 "snapshots: drafter chaining off",
+                 bytecode_.function_name.c_str(), logits->size);
+      return false;
+    }
+    LITERT_RETURN_IF_ERROR(
+        CudaOk(cudaMemcpyAsync(draft_.logits_snapshots[set], logits->device_ptr,
+                               logits->size, cudaMemcpyDeviceToDevice, stream_),
+               "cudaMemcpyAsync draft logits snapshot"));
+    return true;
+  }
+
+  // Publishes snapshot `set` as the drafter logits buffer's active device
+  // snapshot after its producing step has synchronized.
+  void PublishDraftLogitsSnapshot(int set) {
+    if (set < 0 || set >= draft_.chain.handoff_count() ||
+        draft_.logits_snapshots[set] == nullptr) {
+      return;
+    }
+    auto* logits = DraftRecord(true, draft_.logits_port);
+    if (logits == nullptr || logits->device_ptr != logits->cuda_handle ||
+        draft_.logits_snapshot_bytes < logits->size) {
+      return;
+    }
+    CudaTensorBufferRegistry::Get().SetDeviceSnapshot(
+        logits->cuda_handle, draft_.logits_snapshots[set], logits->size, this);
+    draft_.snapshot_handle = logits->cuda_handle;
+  }
+
   // The drafter's engine (DraftFeed): two float outputs [1, 1, n], the
   // smaller one's width doubled being an input's [1, 1, 2 * dim], one INT32
   // [1] input (the position), no cache written. Nothing else is fed.
   Expected<void> InitDraftFeed() {
-    if (bytecode_.step_feed.has_value() || !StepFeedEnabled() ||
-        aot_residency_ || DispatchDumpIoEnabled() ||
+    const int chain_depth = DraftChainDepth();
+    if (chain_depth <= 0 || bytecode_.step_feed.has_value() ||
+        !StepFeedEnabled() || aot_residency_ || DispatchDumpIoEnabled() ||
         DumpOutputsSpec() != nullptr || !PrefetchOutputsEnabled() ||
         !FusedSamplingEnabled() || bytecode_.output_names.size() != 2 ||
         engine_ == nullptr) {
@@ -7293,6 +8120,7 @@ class LiteRtDispatchInvocationContextT {
     draft_.logits_port = first < second ? 1 : 0;
     draft_.dim = static_cast<uint32_t>(dim);
     draft_.vocab = static_cast<uint32_t>(std::max(first, second));
+    draft_.chain.Configure(chain_depth);
     const auto fail = [&](const char* what, cudaError_t status) {
       LITERT_LOG(LITERT_WARNING, "NVIDIA dispatch %s: the draft feed's %s: %s",
                  bytecode_.function_name.c_str(), what,
@@ -7301,71 +8129,115 @@ class LiteRtDispatchInvocationContextT {
       static_cast<void>(cudaGetLastError());
       return Expected<void>();
     };
-    StepFeedSlot& slot = draft_.slot;
     const size_t mirror_bytes =
         16 + 2 * static_cast<size_t>(dim) * sizeof(float);
-    cudaError_t status =
-        cudaHostAlloc(&slot.mirror, mirror_bytes,
-                      cudaHostAllocMapped | cudaHostAllocPortable);
-    if (status != cudaSuccess) return fail("mirror", status);
-    std::memset(slot.mirror, 0, mirror_bytes);
-    slot.token_mirror = static_cast<int32_t*>(slot.mirror);
-    slot.embeddings_mirror =
-        reinterpret_cast<float*>(static_cast<uint8_t*>(slot.mirror) + 16);
-    status = cudaEventCreateWithFlags(&slot.feed_done, cudaEventDisableTiming);
-    if (status != cudaSuccess) return fail("event", status);
-    status = cudaEventCreateWithFlags(&slot.step_done, cudaEventDisableTiming);
-    if (status != cudaSuccess) return fail("event", status);
-    slot.staging.assign(output_handles_.size(), nullptr);
-    slot.staging_bytes.assign(output_handles_.size(), 0);
-    status = cudaHostAlloc(reinterpret_cast<void**>(&draft_.handoff_ids),
-                           sizeof(int32_t), cudaHostAllocDefault);
-    if (status != cudaSuccess) return fail("handoff", status);
-    status = cudaHostAlloc(reinterpret_cast<void**>(&draft_.handoff_values),
-                           sizeof(float), cudaHostAllocDefault);
-    if (status != cudaSuccess) return fail("handoff", status);
-    status = cudaHostAlloc(reinterpret_cast<void**>(&draft_.handoff_flags),
-                           sizeof(int32_t), cudaHostAllocDefault);
-    if (status != cudaSuccess) return fail("handoff", status);
-    // An argmax, not a selection: a top-k reader makes its own.
-    draft_.handoff_values[0] = 0.0f;
-    draft_.handoff_flags[0] = kLiteRtNvidiaTopKCandidatesInconsistent;
+    cudaError_t status = cudaSuccess;
+    for (int i = 0; i < draft_.chain.chain_depth(); ++i) {
+      StepFeedSlot& slot = draft_.slots[i];
+      status = cudaHostAlloc(&slot.mirror, mirror_bytes,
+                             cudaHostAllocMapped | cudaHostAllocPortable);
+      if (status != cudaSuccess) return fail("mirror", status);
+      std::memset(slot.mirror, 0, mirror_bytes);
+      slot.token_mirror = static_cast<int32_t*>(slot.mirror);
+      slot.embeddings_mirror =
+          reinterpret_cast<float*>(static_cast<uint8_t*>(slot.mirror) + 16);
+      status =
+          cudaEventCreateWithFlags(&slot.feed_done, cudaEventDisableTiming);
+      if (status != cudaSuccess) return fail("event", status);
+      status =
+          cudaEventCreateWithFlags(&slot.step_done, cudaEventDisableTiming);
+      if (status != cudaSuccess) return fail("event", status);
+      slot.staging.assign(output_handles_.size(), nullptr);
+      slot.staging_bytes.assign(output_handles_.size(), 0);
+    }
+    const int handoff_count = draft_.chain.handoff_count();
+    for (int i = 0; i < handoff_count; ++i) {
+      DraftFeed::Handoff& handoff = draft_.handoff[i];
+      status = cudaHostAlloc(reinterpret_cast<void**>(&handoff.ids),
+                             sizeof(int32_t), cudaHostAllocDefault);
+      if (status != cudaSuccess) return fail("handoff", status);
+      status = cudaHostAlloc(reinterpret_cast<void**>(&handoff.values),
+                             sizeof(float), cudaHostAllocDefault);
+      if (status != cudaSuccess) return fail("handoff", status);
+      status = cudaHostAlloc(reinterpret_cast<void**>(&handoff.flags),
+                             sizeof(int32_t), cudaHostAllocDefault);
+      if (status != cudaSuccess) return fail("handoff", status);
+      // An argmax, not a selection: a top-k reader makes its own.
+      handoff.values[0] = 0.0f;
+      handoff.flags[0] = kLiteRtNvidiaTopKCandidatesInconsistent;
+    }
+    status = cudaMalloc(reinterpret_cast<void**>(&draft_.device_tokens),
+                        static_cast<size_t>(handoff_count) * sizeof(int32_t));
+    if (status != cudaSuccess) return fail("device tokens", status);
     draft_.enabled = true;
-    LITERT_LOG(LITERT_INFO,
-               "NVIDIA dispatch %s: an MTP drafter's step (input port %d "
-               "[1, 1, %lld], position port %d, vocabulary %u): its steps "
-               "chain on the device once a round's length is learned",
-               bytecode_.function_name.c_str(), input_port,
-               static_cast<long long>(2 * dim), position_port, draft_.vocab);
+    LITERT_LOG(
+        LITERT_INFO,
+        "NVIDIA dispatch %s: an MTP drafter's step (input port %d "
+        "[1, 1, %lld], position port %d, vocabulary %u, chain depth %d): "
+        "its steps chain on the device once a round's length is learned",
+        bytecode_.function_name.c_str(), input_port,
+        static_cast<long long>(2 * dim), position_port, draft_.vocab,
+        draft_.chain.chain_depth());
     return {};
   }
 
   void DestroyDraftFeed() {
-    if (draft_.in_flight) cudaEventSynchronize(draft_.slot.step_done);
+    if (cudaEvent_t last = LastDraftAheadEvent(); last != nullptr) {
+      cudaEventSynchronize(last);
+    }
+    litert::nvidia::LogitsTransferStats logits_stats;
+    if (draft_.enabled || draft_.chain.speculated() != 0 ||
+        draft_.snapshot_handle != nullptr) {
+      device_context_->ClearStepAhead(this);
+      bool snapshot_restored = false;
+      CudaTensorBufferRegistry::Get().RestoreAndClearDeviceSnapshotOwner(
+          this, stream_, &snapshot_restored, &logits_stats);
+      if (snapshot_restored && stream_ != nullptr) {
+        cudaStreamSynchronize(stream_);
+      }
+    }
     if (draft_.logits != nullptr) {
       DraftFeedRegistry::Get().Clear(draft_.logits);
       StepHandoffRegistry::Get().Clear(draft_.logits);
     }
-    if (draft_.enabled || draft_.speculated != 0) {
-      LITERT_LOG(LITERT_INFO,
-                 "NVIDIA dispatch %s: the drafter ran %llu steps ahead: %llu "
-                 "taken, %llu missed%s",
-                 bytecode_.function_name.c_str(),
-                 static_cast<unsigned long long>(draft_.speculated),
-                 static_cast<unsigned long long>(draft_.hits),
-                 static_cast<unsigned long long>(draft_.misses),
-                 draft_.stopped ? " (stopped)" : "");
+    if (draft_.enabled || draft_.chain.speculated() != 0) {
+      LITERT_LOG(
+          LITERT_INFO,
+          "NVIDIA dispatch %s: the drafter ran %llu steps ahead (depth %d): "
+          "%llu taken, %llu missed (%llu logits downloads, %llu logits host "
+          "reads)%s",
+          bytecode_.function_name.c_str(),
+          static_cast<unsigned long long>(draft_.chain.speculated()),
+          draft_.chain.chain_depth(),
+          static_cast<unsigned long long>(draft_.chain.hits()),
+          static_cast<unsigned long long>(draft_.chain.misses()),
+          static_cast<unsigned long long>(logits_stats.total_downloads()),
+          static_cast<unsigned long long>(logits_stats.snapshot_host_reads),
+          draft_.chain.stopped() ? " (stopped)" : "");
     }
-    StepFeedSlot& slot = draft_.slot;
-    if (slot.feed_done != nullptr) cudaEventDestroy(slot.feed_done);
-    if (slot.step_done != nullptr) cudaEventDestroy(slot.step_done);
-    if (slot.mirror != nullptr) cudaFreeHost(slot.mirror);
-    for (void* staging : slot.staging) {
-      if (staging != nullptr) cudaFreeHost(staging);
+    for (StepFeedSlot& slot : draft_.slots) {
+      if (slot.feed_done != nullptr) cudaEventDestroy(slot.feed_done);
+      if (slot.step_done != nullptr) cudaEventDestroy(slot.step_done);
+      if (slot.mirror != nullptr) cudaFreeHost(slot.mirror);
+      for (void* staging : slot.staging) {
+        if (staging != nullptr) cudaFreeHost(staging);
+      }
+      slot = StepFeedSlot();
     }
-    if (draft_.handoff_ids != nullptr) cudaFreeHost(draft_.handoff_ids);
-    if (draft_.handoff_values != nullptr) cudaFreeHost(draft_.handoff_values);
-    if (draft_.handoff_flags != nullptr) cudaFreeHost(draft_.handoff_flags);
+    for (DraftFeed::Handoff& handoff : draft_.handoff) {
+      if (handoff.ids != nullptr) cudaFreeHost(handoff.ids);
+      if (handoff.values != nullptr) cudaFreeHost(handoff.values);
+      if (handoff.flags != nullptr) cudaFreeHost(handoff.flags);
+    }
+    if (draft_.device_tokens != nullptr) {
+      cudaFree(draft_.device_tokens);
+    }
+    for (void*& ptr : draft_.logits_snapshots) {
+      if (ptr != nullptr) {
+        cudaFree(ptr);
+        ptr = nullptr;
+      }
+    }
     draft_ = DraftFeed();
   }
 
@@ -7375,24 +8247,16 @@ class LiteRtDispatchInvocationContextT {
   Expected<void> CountDraftRound() {
     auto* position = DraftRecord(false, draft_.position_port);
     if (position == nullptr) {
-      draft_.stopped = true;
+      draft_.chain.SetStopped();
       LITERT_LOG(LITERT_INFO,
                  "NVIDIA dispatch %s: the drafter's position is not a device "
                  "buffer: its steps do not chain",
                  bytecode_.function_name.c_str());
       return {};
     }
-    if (!CudaTensorBufferRegistry::Get().AnyHostNewer(position->cuda_handle)) {
-      ++draft_.round_steps;
-      return {};
-    }
-    const uint32_t steps = draft_.round_steps;
-    if (steps != 0) {
-      draft_.round_length =
-          steps >= 2 && steps == draft_.last_round ? steps : 0;
-      draft_.last_round = steps;
-    }
-    draft_.round_steps = 1;
+    const bool position_written =
+        CudaTensorBufferRegistry::Get().AnyHostNewer(position->cuda_handle);
+    draft_.chain.OnHostStep(position_written);
     return {};
   }
 
@@ -7405,7 +8269,7 @@ class LiteRtDispatchInvocationContextT {
     if (activations == nullptr || logits == nullptr ||
         !CudaTensorBufferRegistry::Get().EnsurePinnedHostCache(
             activations->cuda_handle)) {
-      draft_.stopped = true;
+      draft_.chain.SetStopped();
       LITERT_LOG(LITERT_INFO,
                  "NVIDIA dispatch %s: the drafter's outputs have no device "
                  "buffers with pinned host copies: its steps do not chain",
@@ -7440,14 +8304,16 @@ class LiteRtDispatchInvocationContextT {
     return *record;
   }
 
-  // The sampler took the token of the step this context ran last, from its
-  // argmax on the device (`sampler`'s device result): the round's next step
-  // runs now, ahead of the host. A failure stops the feed; the host's step
-  // then runs as asked.
+  // The sampler took the token of the step this context ran last: bursts the
+  // remaining steps of the learned round (up to chain_depth in flight) back to
+  // back on the device stream. Each step feeds from the prior step's device
+  // token and activations, runs the engine, enqueues its fused argmax into its
+  // own device token and pinned handoff set, snapshots its logits D2D, and
+  // prefetches its activations into slot staging. A failure stops chaining.
   void LaunchDraftStep(const NvidiaGreedySamplerContext* sampler) {
-    if (!draft_.enabled || draft_.stopped || draft_.in_flight ||
-        draft_.round_length == 0 || draft_.round_steps >= draft_.round_length ||
-        sampler == nullptr || sampler->device_result == nullptr) {
+    if (!draft_.enabled || !draft_.chain.CanLaunch() ||
+        !draft_.host_snapshot_ready || sampler == nullptr ||
+        sampler->device_result == nullptr) {
       return;
     }
     if (!draft_.table.has_value()) {
@@ -7455,7 +8321,7 @@ class LiteRtDispatchInvocationContextT {
           this, device_context_->serial(), {{0, draft_.vocab, draft_.dim, 0}},
           /*upload=*/true, /*adopt=*/true);
       if (states[0].failed) {
-        draft_.stopped = true;
+        draft_.chain.SetStopped();
         LITERT_LOG(LITERT_INFO,
                    "NVIDIA dispatch %s: the drafter's token table [%u, %u] "
                    "cannot be had: its steps do not chain",
@@ -7473,70 +8339,111 @@ class LiteRtDispatchInvocationContextT {
     auto* logits = DraftRecord(true, draft_.logits_port);
     auto& registry = CudaTensorBufferRegistry::Get();
     const size_t dim_bytes = static_cast<size_t>(draft_.dim) * sizeof(float);
+    FusedGreedyEntry greedy_entry;
     if (activations == nullptr || logits == nullptr ||
         input->size < 2 * dim_bytes || activations->size < dim_bytes ||
         logits->size < static_cast<size_t>(draft_.vocab) * sizeof(float) ||
         logits->device_ptr != draft_.logits ||
+        logits->device_ptr != logits->cuda_handle ||
         registry.AnyHostNewer(logits->cuda_handle) ||
         // The host reads the step's activations from the host copy the step
-        // prefetched, not from the device's the step ahead overwrites.
-        !registry.PinnedHostCurrent(activations->cuda_handle)) {
+        // prefetched, not from the device's the steps ahead overwrite.
+        !registry.PinnedHostCurrent(activations->cuda_handle) ||
+        !FusedGreedyRegistry::Get().Find(logits->device_ptr, &greedy_entry) ||
+        greedy_entry.rows != 1 || greedy_entry.count != draft_.vocab ||
+        greedy_entry.fp16) {
       return;
     }
     if (!draft_.logged_ready) {
       draft_.logged_ready = true;
       LITERT_LOG(LITERT_INFO,
                  "NVIDIA dispatch %s: the drafter's steps chain on the device "
-                 "(rounds of %u steps, token table [%u, %u] INT%u)",
-                 bytecode_.function_name.c_str(), draft_.round_length,
-                 draft_.table->vocab, draft_.table->dim, draft_.table->bits);
+                 "(rounds of %u steps, depth %d, token table [%u, %u] INT%u)",
+                 bytecode_.function_name.c_str(), draft_.chain.round_length(),
+                 draft_.chain.chain_depth(), draft_.table->vocab,
+                 draft_.table->dim, draft_.table->bits);
     }
+    bool launched_any = false;
     const auto launched = [&]() -> Expected<void> {
-      StepFeedSlot& slot = draft_.slot;
       const RegisteredTokenTable& table = *draft_.table;
-      LiteRtNvidiaStepFeedParams params{};
-      params.token = sampler->device_result;
-      params.table = static_cast<const uint8_t*>(table.table);
-      params.bits = static_cast<int32_t>(table.bits);
-      if (table.scale_block == 0) {
-        params.row_scales = static_cast<const float*>(table.scales);
-      } else {
-        params.block_scales = static_cast<const uint16_t*>(table.scales);
-        params.scale_block = static_cast<int32_t>(table.scale_block);
+      while (draft_.chain.CanLaunch()) {
+        const litert::nvidia::DraftLaunchPlan plan =
+            draft_.chain.PrepareLaunch();
+        StepFeedSlot& slot = draft_.slots[plan.slot_index];
+        DraftFeed::Handoff& handoff = draft_.handoff[plan.handoff_set];
+        int32_t* const dst_device_token =
+            draft_.device_tokens + plan.handoff_set;
+        const int32_t* const src_token =
+            plan.source_token_set >= 0
+                ? draft_.device_tokens + plan.source_token_set
+                : sampler->device_result;
+
+        LiteRtNvidiaStepFeedParams params{};
+        params.token = src_token;
+        params.table = static_cast<const uint8_t*>(table.table);
+        params.bits = static_cast<int32_t>(table.bits);
+        if (table.scale_block == 0) {
+          params.row_scales = static_cast<const float*>(table.scales);
+        } else {
+          params.block_scales = static_cast<const uint16_t*>(table.scales);
+          params.scale_block = static_cast<int32_t>(table.scale_block);
+        }
+        params.multiplier = table.multiplier;
+        params.vocab = static_cast<int32_t>(draft_.vocab);
+        params.dim = static_cast<int32_t>(draft_.dim);
+        params.embeddings = static_cast<float*>(input->device_ptr);
+        params.token_mirror = slot.token_mirror;
+        params.embeddings_mirror = slot.embeddings_mirror;
+        params.tail = static_cast<const float*>(activations->device_ptr);
+        params.tail_count = static_cast<int32_t>(draft_.dim);
+        LITERT_RETURN_IF_ERROR(
+            CudaOk(LiteRtNvidiaLaunchStepFeed(&params, stream_),
+                   "LaunchStepFeed draft"));
+        slot.handoff = plan.handoff_set;
+        slot.token_enqueued = false;
+        slot.logits_snapshotted = false;
+        LITERT_RETURN_IF_ERROR(CudaOk(cudaEventRecord(slot.feed_done, stream_),
+                                      "cudaEventRecord draft feed"));
+        if (!aux_streams_.empty()) {
+          execution_context_->setAuxStreams(
+              aux_streams_.data(), static_cast<int32_t>(aux_streams_.size()));
+        }
+        LITERT_RETURN_IF_ERROR(EnqueueStep());
+        std::vector<const void*> enqueued;
+        LITERT_RETURN_IF_ERROR(EnqueueFusedGreedy(
+            logits->device_ptr, stream_, &enqueued, handoff.ids,
+            /*keep_fresh=*/true, dst_device_token));
+        slot.token_enqueued = !enqueued.empty();
+        LITERT_ASSIGN_OR_RETURN(slot.logits_snapshotted,
+                                EnqueueDraftLogitsSnapshot(plan.handoff_set));
+        if (!slot.logits_snapshotted) {
+          return Error(kLiteRtStatusErrorRuntimeFailure,
+                       "draft logits snapshot unavailable");
+        }
+        slot.prefetched.clear();
+        LITERT_RETURN_IF_ERROR(
+            PrefetchReadOutputs(&slot, /*skip_feed_logits=*/false,
+                                /*skip_draft_logits=*/slot.logits_snapshotted));
+        LITERT_RETURN_IF_ERROR(CudaOk(cudaEventRecord(slot.step_done, stream_),
+                                      "cudaEventRecord draft step"));
+        draft_.chain.CommitLaunch(plan, slot.token_enqueued);
+        device_context_->SetStepAhead(this, slot.step_done);
+        launched_any = true;
       }
-      params.multiplier = table.multiplier;
-      params.vocab = static_cast<int32_t>(draft_.vocab);
-      params.dim = static_cast<int32_t>(draft_.dim);
-      params.embeddings = static_cast<float*>(input->device_ptr);
-      params.token_mirror = slot.token_mirror;
-      params.embeddings_mirror = slot.embeddings_mirror;
-      params.tail = static_cast<const float*>(activations->device_ptr);
-      params.tail_count = static_cast<int32_t>(draft_.dim);
-      LITERT_RETURN_IF_ERROR(
-          CudaOk(LiteRtNvidiaLaunchStepFeed(&params, stream_),
-                 "LaunchStepFeed draft"));
-      // From here on the input on the device is the step ahead's.
-      draft_.in_flight = true;
-      draft_.token_enqueued = false;
-      LITERT_RETURN_IF_ERROR(CudaOk(cudaEventRecord(slot.feed_done, stream_),
-                                    "cudaEventRecord draft feed"));
-      if (!aux_streams_.empty()) {
-        execution_context_->setAuxStreams(
-            aux_streams_.data(), static_cast<int32_t>(aux_streams_.size()));
+      if (launched_any) {
+        const int host_set = draft_.chain.host_handoff();
+        if (host_set >= 0 && host_set < draft_.chain.handoff_count()) {
+          const DraftFeed::Handoff& host_handoff = draft_.handoff[host_set];
+          StepHandoffRegistry::Get().Set(
+              draft_.logits,
+              StepHandoff{host_handoff.ids, host_handoff.values,
+                          host_handoff.flags,
+                          draft_.chain.host_has_device_token() ? 1 : 0,
+                          LastDraftAheadEvent()});
+        }
+        // The launches reach the device now, not at the next synchronization.
+        static_cast<void>(cudaStreamQuery(stream_));
       }
-      LITERT_RETURN_IF_ERROR(EnqueueStep());
-      std::vector<const void*> enqueued;
-      LITERT_RETURN_IF_ERROR(EnqueueFusedGreedy(logits->device_ptr, stream_,
-                                                &enqueued, draft_.handoff_ids,
-                                                /*keep_fresh=*/true));
-      draft_.token_enqueued = !enqueued.empty();
-      slot.prefetched.clear();
-      LITERT_RETURN_IF_ERROR(PrefetchReadOutputs(&slot));
-      LITERT_RETURN_IF_ERROR(CudaOk(cudaEventRecord(slot.step_done, stream_),
-                                    "cudaEventRecord draft step"));
-      ++draft_.speculated;
-      // The launches reach the device now, not at the next synchronization.
-      static_cast<void>(cudaStreamQuery(stream_));
       return {};
     }();
     if (!launched) {
@@ -7546,15 +8453,28 @@ class LiteRtDispatchInvocationContextT {
                  bytecode_.function_name.c_str(),
                  launched.Error().Message().c_str());
       static_cast<void>(cudaGetLastError());
-      draft_.stopped = true;
+      if (stream_ != nullptr) {
+        static_cast<void>(cudaStreamSynchronize(stream_));
+      }
+      for (int i = 0; i < draft_.chain.chain_depth(); ++i) {
+        draft_.slots[i].prefetched.clear();
+        draft_.slots[i].token_enqueued = false;
+        draft_.slots[i].logits_snapshotted = false;
+      }
+      draft_.chain.OnLaunchError();
+      device_context_->ClearStepAhead(this);
+      if (input != nullptr) {
+        registry.MarkHostStale(input->cuda_handle);
+      }
     }
   }
 
-  // Whether the host's inputs for this step are the step ahead's: the
+  // Whether the host's inputs for this step are the oldest step ahead's: the
   // bindings, no host write to the logits, the host's write of the input
   // matching the mirror, no other input written.
   Expected<bool> VerifyDraftInputs() {
-    if (!draft_.token_enqueued) return false;
+    const StepFeedSlot& slot = draft_.slots[draft_.chain.head()];
+    if (!slot.token_enqueued) return false;
     for (size_t i = 0; i < input_handles_.size(); ++i) {
       auto* record = DraftRecord(false, i);
       if (record == nullptr || record->device_ptr != bound_input_ptrs_[i]) {
@@ -7573,14 +8493,14 @@ class LiteRtDispatchInvocationContextT {
     if (registry.AnyHostNewer(logits->cuda_handle)) return false;
     const size_t bytes = 2 * static_cast<size_t>(draft_.dim) * sizeof(float);
     if (!registry.AnyHostNewer(input->cuda_handle) ||
-        !registry.VerifyHostWrite(input->cuda_handle,
-                                  draft_.slot.embeddings_mirror, bytes)) {
-      if (draft_.misses < 4) {
+        !registry.VerifyHostWrite(input->cuda_handle, slot.embeddings_mirror,
+                                  bytes)) {
+      if (draft_.chain.misses() < 4) {
         std::vector<float> host(bytes / sizeof(float));
         size_t at = host.size();
         if (registry.ReadHostCopy(input->cuda_handle, host.data(), bytes)) {
           for (size_t i = 0; i < host.size(); ++i) {
-            if (std::memcmp(&host[i], &draft_.slot.embeddings_mirror[i],
+            if (std::memcmp(&host[i], &slot.embeddings_mirror[i],
                             sizeof(float)) != 0) {
               at = i;
               break;
@@ -7590,8 +8510,8 @@ class LiteRtDispatchInvocationContextT {
         LITERT_LOG(LITERT_INFO,
                    "NVIDIA dispatch %s: the drafter's step ahead (token %d) "
                    "is not the host's: its input differs at float %zu of %zu",
-                   bytecode_.function_name.c_str(), draft_.slot.token_mirror[0],
-                   at, host.size());
+                   bytecode_.function_name.c_str(), slot.token_mirror[0], at,
+                   host.size());
       }
       return false;
     }
@@ -7605,49 +8525,63 @@ class LiteRtDispatchInvocationContextT {
     return true;
   }
 
-  // The host asks for the step ahead: its outputs are in place, the staged
-  // one goes to its host copy (the others' are stale), its token to the
-  // sampler.
+  // The host asks for the oldest step ahead: its outputs are in place, the
+  // staged activations go to their host copy, its device logits snapshot is
+  // published, and its token goes to the sampler with the newest remaining
+  // step-ahead event.
   Expected<void> TakeDraftStep() {
-    StepFeedSlot& slot = draft_.slot;
+    StepFeedSlot& slot = draft_.slots[draft_.chain.head()];
     LITERT_RETURN_IF_ERROR(WaitStepAheadDone(slot.step_done));
     auto& registry = CudaTensorBufferRegistry::Get();
     for (size_t i = 0; i < output_handles_.size(); ++i) {
       registry.Discard(DraftRecord(true, i)->cuda_handle);
     }
     TakePrefetched(slot);
-    draft_.in_flight = false;
-    ++draft_.hits;
-    ++draft_.round_steps;
+    const bool logits_snapshotted = slot.logits_snapshotted;
+    slot.token_enqueued = false;
+    slot.logits_snapshotted = false;
+    const int set = draft_.chain.OnTaken();
+    if (logits_snapshotted) {
+      PublishDraftLogitsSnapshot(set);
+      draft_.host_snapshot_ready = true;
+    } else {
+      draft_.host_snapshot_ready = false;
+    }
+    if (draft_.chain.in_flight() == 0) {
+      device_context_->ClearStepAhead(this);
+    }
+    const DraftFeed::Handoff& handoff = draft_.handoff[set];
     StepHandoffRegistry::Get().Set(
-        draft_.logits, StepHandoff{draft_.handoff_ids, draft_.handoff_values,
-                                   draft_.handoff_flags, 1, nullptr});
+        draft_.logits, StepHandoff{handoff.ids, handoff.values, handoff.flags,
+                                   1, LastDraftAheadEvent()});
     return {};
   }
 
-  // The host's inputs are not the step ahead's: it ran for nothing. Its input
-  // on the device goes back to the host's copy before the host's step, which
-  // overwrites its outputs.
+  // The host's inputs are not the oldest step ahead's: every step ahead in
+  // flight ran for nothing. Wait for the newest step ahead, drop the entire
+  // chain as one miss, mark the input stale so the host's copy uploads before
+  // the real step, and relearn the round length.
   Expected<void> DropDraftStep() {
-    LITERT_RETURN_IF_ERROR(WaitStepAheadDone(draft_.slot.step_done));
-    draft_.slot.prefetched.clear();
-    draft_.in_flight = false;
+    if (cudaEvent_t last = LastDraftAheadEvent(); last != nullptr) {
+      LITERT_RETURN_IF_ERROR(WaitStepAheadDone(last));
+    }
+    for (int i = 0; i < draft_.chain.chain_depth(); ++i) {
+      draft_.slots[i].prefetched.clear();
+      draft_.slots[i].token_enqueued = false;
+      draft_.slots[i].logits_snapshotted = false;
+    }
+    const bool stopped = draft_.chain.OnMiss();
+    device_context_->ClearStepAhead(this);
     if (auto* input = DraftRecord(false, draft_.input_port)) {
       CudaTensorBufferRegistry::Get().MarkHostStale(input->cuda_handle);
     }
-    ++draft_.misses;
-    // A round shorter than learned is learned again.
-    draft_.round_length = 0;
-    const uint64_t steps = draft_.hits + draft_.misses;
-    if ((draft_.misses >= kStepFeedMaxMisses && draft_.hits < draft_.misses) ||
-        (steps >= kStepFeedMissWindow &&
-         draft_.misses * 100 > steps * kStepFeedMissPercent)) {
-      draft_.stopped = true;
+    if (stopped) {
+      const uint64_t steps = draft_.chain.hits() + draft_.chain.misses();
       LITERT_LOG(LITERT_INFO,
                  "NVIDIA dispatch %s: the drafter's steps stop chaining after "
                  "%llu of %llu steps ahead the host did not confirm",
                  bytecode_.function_name.c_str(),
-                 static_cast<unsigned long long>(draft_.misses),
+                 static_cast<unsigned long long>(draft_.chain.misses()),
                  static_cast<unsigned long long>(steps));
     }
     return {};
@@ -9859,6 +10793,8 @@ extern "C" LiteRtStatus LiteRtDispatchNvidiaTopKCandidatesCreate(
     return kLiteRtStatusErrorUnsupported;
   }
   context->runtime_context = static_runtime_context;
+  context->tiled = TiledTopKEnabled();
+  context->fused = FusedTopKEnabled();
   *selector = context;
   return kLiteRtStatusOk;
 }
