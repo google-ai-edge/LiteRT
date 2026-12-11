@@ -53,6 +53,7 @@
 #include "litert/compiler/cc/litert_op_options.h"
 #include "litert/vendors/nvidia/bytecode.h"
 #include "litert/vendors/nvidia/cache_layout.h"
+#include "litert/vendors/nvidia/compiler/aux_stream_policy.h"
 #include "litert/vendors/nvidia/compiler/cache_update_plugin.h"
 #include "litert/vendors/nvidia/compiler/concat_last_axis_plugin.h"
 #include "litert/vendors/nvidia/compiler/decode_attention_plugin.h"
@@ -151,37 +152,31 @@ bool EnvEnabled(const char* name, bool default_value) {
   return std::strcmp(value, "0") != 0;
 }
 
-// The most auxiliary streams TensorRT may run an engine's parallel branches on
-// (IBuilderConfig::setMaxAuxStreams), or nullopt to leave the number to
-// TensorRT's own heuristic. LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS: unset, 2;
-// an integer in [0, 8], that many (0 is single-stream inference); "auto" or
-// "-1", the heuristic, which is what engines were built with before the
-// variable. Any other value is ignored and logged. It is a maximum: an engine
-// uses fewer where it has less to run in parallel or TensorRT finds no gain,
-// and the dispatch provides as many streams as the engine reports. The value
-// changes the engine, so the variable is part of the AOT cache key
-// (kCompileEnvironmentVariables in compiler_plugin.cc).
-std::optional<int32_t> TensorRtMaxAuxStreams() {
-  constexpr int32_t kDefaultMaxAuxStreams = 2;
-  constexpr int32_t kLargestMaxAuxStreams = 8;
-  const char* value = std::getenv("LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS");
-  if (value == nullptr || value[0] == '\0') {
-    return kDefaultMaxAuxStreams;
-  }
-  if (std::strcmp(value, "auto") == 0 || std::strcmp(value, "-1") == 0) {
-    return std::nullopt;
-  }
-  char* end = nullptr;
-  const long long parsed = std::strtoll(value, &end, 10);
-  if (end == value || *end != '\0' || parsed < 0 ||
-      parsed > kLargestMaxAuxStreams) {
+// The most auxiliary streams TensorRT may run the parallel branches of
+// `engine` on (IBuilderConfig::setMaxAuxStreams), with where the number came
+// from; no number leaves it to TensorRT's own heuristic, which is what
+// engines were built with before the variables. The policy
+// (aux_stream_policy.h) chooses by the engine: the variable of its kind,
+// LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS_{PREFILL,DECODE,VERIFY,DRAFTER},
+// then LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS, then its table of defaults
+// (the 2 of every engine before the table with
+// LITERT_NVIDIA_TENSORRT_ADAPTIVE_AUX_STREAMS=0). A variable holds an integer
+// in [0, 8] (0 is single-stream inference), "auto" or "-1"; any other value
+// is ignored and logged. The number is a maximum: an engine uses fewer where
+// it has less to run in parallel or TensorRT finds no gain, and the dispatch
+// provides as many streams as the engine reports. It changes the engine, so
+// the variables and the table's version are part of the AOT cache key
+// (compiler_plugin.cc).
+AuxStreamChoice TensorRtMaxAuxStreams(const AuxStreamEngine& engine) {
+  AuxStreamChoice choice = ResolveMaxAuxStreams(
+      engine,
+      [](const char* name) -> const char* { return std::getenv(name); });
+  for (const auto& [name, value] : choice.ignored) {
     LITERT_LOG(LITERT_WARNING,
-               "Ignoring LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS=%s: expected "
-               "an integer in [0, %d], auto or -1",
-               value, kLargestMaxAuxStreams);
-    return kDefaultMaxAuxStreams;
+               "Ignoring %s=%s: expected an integer in [0, %d], auto or -1",
+               name.c_str(), value.c_str(), kLargestMaxAuxStreams);
   }
-  return static_cast<int32_t>(parsed);
+  return choice;
 }
 
 // The type of the activations inside an island
@@ -5039,13 +5034,31 @@ class TensorRtGraphBuilder {
         config_->setBuilderOptimizationLevel(static_cast<int32_t>(parsed));
       }
     }
-    if (const std::optional<int32_t> max_aux_streams = TensorRtMaxAuxStreams();
-        max_aux_streams.has_value() &&
-        !config_->setMaxAuxStreams(*max_aux_streams)) {
+    const std::optional<int> compute_capability =
+        CurrentCudaComputeCapability();
+    const AuxStreamEngine aux_stream_engine = AuxStreamEngineOf(
+        subgraph, /*reads_shared_caches=*/!shared_cache_inputs.empty(),
+        compute_capability);
+    const AuxStreamChoice aux_streams =
+        TensorRtMaxAuxStreams(aux_stream_engine);
+    const std::string max_aux_streams =
+        aux_streams.max_aux_streams.has_value()
+            ? std::to_string(*aux_streams.max_aux_streams)
+            : "auto";
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX auxiliary streams: engine=%s rows=%lld "
+               "context=%lld sm=%d max=%s source=%s policy=%d",
+               AuxStreamEngineKindName(aux_stream_engine.kind),
+               static_cast<long long>(aux_stream_engine.rows),
+               static_cast<long long>(aux_stream_engine.context),
+               aux_stream_engine.compute_capability, max_aux_streams.c_str(),
+               aux_streams.source.c_str(), kAuxStreamPolicyVersion);
+    if (aux_streams.max_aux_streams.has_value() &&
+        !config_->setMaxAuxStreams(*aux_streams.max_aux_streams)) {
       LITERT_LOG(LITERT_WARNING,
                  "NVIDIA TensorRT-RTX declined %d auxiliary streams; the "
                  "engine keeps TensorRT's own number",
-                 *max_aux_streams);
+                 *aux_streams.max_aux_streams);
     }
     // TensorRT derives the tactic-DRAM budget from free device memory, which
     // is unreliable under WSL; allow pinning it explicitly.
@@ -5082,8 +5095,6 @@ class TensorRtGraphBuilder {
 
     const auto ops = subgraph.Ops();
     std::optional<TensorRtLlmHeadBuildData> trtllm_head;
-    const std::optional<int> compute_capability =
-        CurrentCudaComputeCapability();
     // The external head carries a private copy of the vocabulary weights in
     // the shard of its engine. With a weight store the head's fully connected
     // op runs on the CUDA subbyte GEMV plugin instead, so every graph of the
@@ -5326,6 +5337,55 @@ class TensorRtGraphBuilder {
       if (name.rfind("verify_", 0) == 0) return true;
     }
     return false;
+  }
+
+  // What the auxiliary stream policy tells engines apart by
+  // (aux_stream_policy.h), read off the network's inputs: the kind from
+  // their names, a drafter being the engine that reads shared caches; the
+  // token rows of an invocation from the positions input (input_pos,
+  // positions), else from the embeddings input ([.., rows, dim], not the
+  // per-layer embeddings, whose rows are layers); the
+  // context from the rank-4 inputs, which are the KV caches ([B, H, S, D], or
+  // [B, H, D, S] transposed) and the attention masks ([.., rows, S]): the
+  // largest of their last two dimensions. What the inputs do not give is 0.
+  static AuxStreamEngine AuxStreamEngineOf(
+      const Subgraph& subgraph, bool reads_shared_caches,
+      std::optional<int> compute_capability) {
+    AuxStreamEngine engine;
+    engine.compute_capability = compute_capability.value_or(0);
+    std::vector<std::string> names;
+    int64_t position_rows = 0;
+    int64_t embedding_rows = 0;
+    for (const auto& input : subgraph.Inputs()) {
+      names.emplace_back(input.Name());
+      const auto type = input.RankedTensorType();
+      if (!type) continue;
+      const auto dims = type->Layout().Dimensions();
+      bool is_static = !dims.empty();
+      for (const auto dim : dims) is_static &= dim > 0;
+      if (!is_static) continue;
+      if (dims.size() == 4) {
+        engine.context = std::max<int64_t>(engine.context,
+                                           std::max<int64_t>(dims[2], dims[3]));
+      }
+      const std::string& name = names.back();
+      if (input.ElementType() == litert::ElementType::Int32 &&
+          (HasSignatureKey(name, "input_pos") ||
+           HasSignatureKey(name, "positions"))) {
+        int64_t count = 1;
+        for (const auto dim : dims) count *= dim;
+        position_rows = std::max(position_rows, count);
+      } else if (input.ElementType() == litert::ElementType::Float32 &&
+                 HasSignatureKey(name, "embeddings") &&
+                 !HasSignatureKey(name, "per_layer_embeddings")) {
+        int64_t count = 1;
+        for (size_t d = 0; d + 1 < dims.size(); ++d) count *= dims[d];
+        embedding_rows = std::max(embedding_rows, count);
+      }
+    }
+    engine.kind = AuxStreamEngineKindOf(names, reads_shared_caches);
+    engine.rows = position_rows > 0 ? position_rows : embedding_rows;
+    return engine;
   }
 
   // The batched decode engine of `slots` slots built from the step's network

@@ -56,6 +56,7 @@
 #include "litert/vendors/c/litert_compiler_plugin_api.h"
 #include "litert/vendors/nvidia/bytecode.h"
 #include "litert/vendors/nvidia/cache_layout.h"
+#include "litert/vendors/nvidia/compiler/aux_stream_policy.h"
 #include "litert/vendors/nvidia/compiler/decomposition_source.h"
 #include "litert/vendors/nvidia/compiler/qsa_position_preamble.h"
 #include "litert/vendors/nvidia/compiler/tensorrt_graph_builder.h"
@@ -680,8 +681,9 @@ std::string BuildCompilerSdkVersion() {
       "LITERT_NVIDIA_TENSORRT_INT8_BLOCKWISE_GEMM",
       "LITERT_NVIDIA_TENSORRT_INT8_CUDA_GEMM",
       "LITERT_NVIDIA_TENSORRT_JIT_HANDLE",
-      // The most auxiliary streams an engine may use (2 when unset;
-      // tensorrt_graph_builder.cc).
+      // The most auxiliary streams an engine may use, for every engine
+      // without a variable of its kind (kSwitchEnvironmentVariables has
+      // those; aux_stream_policy.h).
       "LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS",
       "LITERT_NVIDIA_TENSORRT_MAX_FC_WEIGHT_BYTES",
       "LITERT_NVIDIA_TENSORRT_MAX_FILL_BYTES",
@@ -789,6 +791,14 @@ std::string BuildCompilerSdkVersion() {
       // =0: lower multi-stream residual inject and grouped RMS norm subgraphs
       // as separate TensorRT ops instead of LiteRtNvidiaHcInjectNorm.
       "LITERT_NVIDIA_TENSORRT_FUSE_HC_INJECT_NORM",
+      // The most auxiliary streams of the engines of one kind (an integer in
+      // [0, 8], auto or -1; the raw value is in the key), and =0 for the 2
+      // every engine had before the table of defaults (aux_stream_policy.h).
+      litert::nvidia::kAuxStreamsPrefillVariable,
+      litert::nvidia::kAuxStreamsDecodeVariable,
+      litert::nvidia::kAuxStreamsVerifyVariable,
+      litert::nvidia::kAuxStreamsDrafterVariable,
+      litert::nvidia::kAdaptiveAuxStreamsVariable,
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {
@@ -798,6 +808,9 @@ std::string BuildCompilerSdkVersion() {
       configuration += '\n';
     }
   }
+  // The table of the per-engine auxiliary streams: nothing for its first
+  // version, whose engines are those built before it.
+  configuration += litert::nvidia::AuxStreamPolicyCacheKeyToken();
 
   int device = -1;
   cudaDeviceProp properties{};
