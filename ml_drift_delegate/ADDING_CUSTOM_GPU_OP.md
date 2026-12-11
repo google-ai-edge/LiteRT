@@ -11,6 +11,11 @@ The running example is `litert_custom_scale`, a made-up operator that computes
 `y = alpha * x`. The snippets are taken from a test that runs it on a GPU:
 [`delegate/ml_drift_custom_op_registry_gpu_test.cc`](delegate/ml_drift_custom_op_registry_gpu_test.cc).
 
+<!-- disableFinding(LINK_RELATIVE_G3DOC) -->
+
+A complete application that does this is in
+[`litert/samples/gpu_custom_op/`](../litert/samples/gpu_custom_op/).
+
 If you are adding GPU support for a TFLite built-in operator instead, see
 [`ADDING_BUILTIN_GPU_OP.md`](ADDING_BUILTIN_GPU_OP.md).
 
