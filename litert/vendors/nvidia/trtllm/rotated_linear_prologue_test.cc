@@ -3140,5 +3140,356 @@ TEST(RotatedLinearPrologueTest, TcTf32SplitEdgeCasesOnDevice) {
   EXPECT_EQ(FloatBits(got_tie.rotated[0]), FloatBits(rna_expected));
 }
 
+class ScopedPrologueTiled {
+ public:
+  explicit ScopedPrologueTiled(int32_t enabled) {
+    LiteRtNvidiaSetRotatedLinearPrologueTiledForTest(enabled);
+  }
+  ~ScopedPrologueTiled() {
+    LiteRtNvidiaSetRotatedLinearPrologueTiledForTest(-1);
+  }
+  ScopedPrologueTiled(const ScopedPrologueTiled&) = delete;
+  ScopedPrologueTiled& operator=(const ScopedPrologueTiled&) = delete;
+};
+
+TEST(RotatedLinearPrologueTest,
+     PrologueTiledDelegationMatchesPrologueBitForBit) {
+  if (!HaveGpu()) GTEST_SKIP() << "No CUDA device available.";
+  // All shapes from MoeHiddenRotationTest plus power-of-two wide shapes,
+  // tested across rows 1..8 and both 1-stage and 2-stage rotations: tiled
+  // delegation (on) vs direct prologue (off) must be memcmp-identical.
+  struct ShapeDim {
+    int32_t d;
+    int32_t m;
+  };
+  const ShapeDim shapes[] = {
+      {32, 4},   {16, 8},   {16, 32}, {64, 1},   {8, 12},
+      {7, 5},    {1, 24},   {33, 3},  {256, 32}, {32, 256},
+      {32, 176}, {32, 177}, {64, 32}, {64, 64},  {128, 64},
+  };
+  for (const ShapeDim& sd : shapes) {
+    const int32_t dim = sd.d * sd.m;
+    const std::vector<float> rot_d =
+        MakeNonSymmetricMatrix(sd.d, 8100u + static_cast<uint32_t>(sd.d));
+    const std::vector<float> rot_m =
+        MakeNonSymmetricMatrix(sd.m, 8200u + static_cast<uint32_t>(sd.m));
+    DeterministicRng rng(8300u + static_cast<uint32_t>(dim + sd.d));
+    constexpr int32_t kMaxRows = 8;
+    std::vector<uint16_t> x(static_cast<size_t>(kMaxRows) * dim);
+    for (uint16_t& v : x) {
+      v = ref::FloatToBf16Bits(rng.NextSigned() * 3.0f);
+    }
+    ScopedDeviceBuffer d_x, d_rd, d_rm, d_out_off, d_out_on;
+    ASSERT_TRUE(d_x.Allocate(x.size() * sizeof(uint16_t)));
+    ASSERT_TRUE(d_rd.Allocate(rot_d.size() * sizeof(float)));
+    ASSERT_TRUE(d_rm.Allocate(rot_m.size() * sizeof(float)));
+    ASSERT_TRUE(d_out_off.Allocate(x.size() * sizeof(uint16_t)));
+    ASSERT_TRUE(d_out_on.Allocate(x.size() * sizeof(uint16_t)));
+    ASSERT_EQ(cudaMemcpy(d_x.ptr, x.data(), x.size() * sizeof(uint16_t),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_rd.ptr, rot_d.data(), rot_d.size() * sizeof(float),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_rm.ptr, rot_m.data(), rot_m.size() * sizeof(float),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    for (const int32_t two_stage : {0, 1}) {
+      for (int32_t rows = 1; rows <= kMaxRows; ++rows) {
+        SCOPED_TRACE(::testing::Message()
+                     << "rows=" << rows << " d=" << sd.d << " m=" << sd.m
+                     << " two_stage=" << two_stage);
+        const LiteRtNvidiaRotatedLinearPrologueShape shape = {
+            rows,
+            dim,
+            sd.d,
+            two_stage,
+            kLiteRtNvidiaRotatedLinearQuantNone,
+            kLiteRtNvidiaRotatedLinearEmitDequantized};
+        const size_t bytes = static_cast<size_t>(rows) *
+                             static_cast<size_t>(dim) * sizeof(uint16_t);
+        ASSERT_EQ(cudaMemset(d_out_off.ptr, 0xA5, bytes), cudaSuccess);
+        ASSERT_EQ(cudaMemset(d_out_on.ptr, 0x5A, bytes), cudaSuccess);
+        {
+          const ScopedPrologueTiled off(0);
+          ASSERT_EQ(LiteRtNvidiaLaunchRotatedLinearPrologue(
+                        &shape, d_x.ptr, static_cast<const float*>(d_rd.ptr),
+                        two_stage != 0 ? static_cast<const float*>(d_rm.ptr)
+                                       : nullptr,
+                        d_out_off.ptr, nullptr, nullptr, nullptr),
+                    cudaSuccess);
+        }
+        {
+          const ScopedPrologueTiled on(1);
+          ASSERT_EQ(LiteRtNvidiaLaunchRotatedLinearPrologue(
+                        &shape, d_x.ptr, static_cast<const float*>(d_rd.ptr),
+                        two_stage != 0 ? static_cast<const float*>(d_rm.ptr)
+                                       : nullptr,
+                        d_out_on.ptr, nullptr, nullptr, nullptr),
+                    cudaSuccess);
+        }
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        std::vector<uint16_t> h_off(static_cast<size_t>(rows) * dim);
+        std::vector<uint16_t> h_on(static_cast<size_t>(rows) * dim);
+        ASSERT_EQ(cudaMemcpy(h_off.data(), d_out_off.ptr, bytes,
+                             cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(h_on.data(), d_out_on.ptr, bytes,
+                             cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        ASSERT_EQ(std::memcmp(h_off.data(), h_on.data(), bytes), 0);
+      }
+    }
+  }
+}
+
+TEST(RotatedLinearPrologueTest,
+     PrologueTiledDelegationKernelIdentityAndGraphCapture) {
+  if (!HaveGpu()) GTEST_SKIP() << "No CUDA device available.";
+  constexpr int32_t kInput = 2048;
+  constexpr int32_t kD = 64;
+  constexpr int32_t kM = kInput / kD;
+  constexpr int32_t kMaxRows = 16;
+  const std::vector<float> rot_d = MakeNonSymmetricMatrix(kD, 8501u);
+  const std::vector<float> rot_m = MakeNonSymmetricMatrix(kM, 8502u);
+  DeterministicRng rng(8503u);
+  std::vector<uint16_t> x(static_cast<size_t>(kMaxRows) * kInput);
+  for (uint16_t& v : x) v = ref::FloatToBf16Bits(rng.NextSigned() * 2.0f);
+
+  ScopedDeviceBuffer d_x, d_out, d_rd, d_rm, d_scale, d_sum;
+  ASSERT_TRUE(d_x.Allocate(x.size() * sizeof(uint16_t)));
+  ASSERT_TRUE(d_out.Allocate(x.size() * sizeof(uint16_t)));
+  ASSERT_TRUE(d_rd.Allocate(rot_d.size() * sizeof(float)));
+  ASSERT_TRUE(d_rm.Allocate(rot_m.size() * sizeof(float)));
+  ASSERT_TRUE(d_scale.Allocate(kMaxRows * sizeof(float)));
+  ASSERT_TRUE(d_sum.Allocate(kMaxRows * sizeof(float)));
+  ASSERT_EQ(cudaMemcpy(d_x.ptr, x.data(), x.size() * sizeof(uint16_t),
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(d_rd.ptr, rot_d.data(), rot_d.size() * sizeof(float),
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(d_rm.ptr, rot_m.data(), rot_m.size() * sizeof(float),
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+            cudaSuccess);
+
+  auto capture_one = [&](auto launch_fn, void** func_out,
+                         dim3* grid_out) -> void {
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+              cudaSuccess);
+    const cudaError_t status = launch_fn(stream);
+    ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+    ASSERT_EQ(status, cudaSuccess);
+    size_t n = 0;
+    ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &n), cudaSuccess);
+    ASSERT_EQ(n, 1u);
+    cudaGraphNode_t node = nullptr;
+    ASSERT_EQ(cudaGraphGetNodes(graph, &node, &n), cudaSuccess);
+    cudaKernelNodeParams params = {};
+    ASSERT_EQ(cudaGraphKernelNodeGetParams(node, &params), cudaSuccess);
+    *func_out = params.func;
+    *grid_out = params.gridDim;
+    ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  };
+
+  void* tiled_func = nullptr;
+  dim3 tiled_grid = {};
+  {
+    const LiteRtNvidiaRotatedLinearRotationShape rs = {
+        1, kInput, kD, 1, kLiteRtNvidiaRotatedLinearRotationOutBf16};
+    ASSERT_GT(LiteRtNvidiaRotatedLinearRotationTiles(&rs), 1);
+    ASSERT_NO_FATAL_FAILURE(capture_one(
+        [&](cudaStream_t s) {
+          return LiteRtNvidiaLaunchRotatedLinearRotation(
+              &rs, d_x.ptr, static_cast<const float*>(d_rd.ptr),
+              static_cast<const float*>(d_rm.ptr), d_out.ptr, nullptr, 0, s);
+        },
+        &tiled_func, &tiled_grid));
+    EXPECT_GT(tiled_grid.y, 1u);
+  }
+
+  void* prologue_func = nullptr;
+  dim3 prologue_grid = {};
+  {
+    const ScopedPrologueTiled off(0);
+    const LiteRtNvidiaRotatedLinearPrologueShape ps = {
+        1,
+        kInput,
+        kD,
+        1,
+        kLiteRtNvidiaRotatedLinearQuantNone,
+        kLiteRtNvidiaRotatedLinearEmitDequantized};
+    ASSERT_NO_FATAL_FAILURE(capture_one(
+        [&](cudaStream_t s) {
+          return LiteRtNvidiaLaunchRotatedLinearPrologue(
+              &ps, d_x.ptr, static_cast<const float*>(d_rd.ptr),
+              static_cast<const float*>(d_rm.ptr), d_out.ptr, nullptr, nullptr,
+              s);
+        },
+        &prologue_func, &prologue_grid));
+    EXPECT_EQ(prologue_grid.y, 1u);
+  }
+  ASSERT_NE(tiled_func, prologue_func);
+
+  // Default (unset env) delegates to tiled for rows <= 8.
+  if (std::getenv("LITERT_NVIDIA_ROTATED_LINEAR_PROLOGUE_TILED") == nullptr) {
+    const LiteRtNvidiaRotatedLinearPrologueShape ps = {
+        1,
+        kInput,
+        kD,
+        1,
+        kLiteRtNvidiaRotatedLinearQuantNone,
+        kLiteRtNvidiaRotatedLinearEmitDequantized};
+    void* func = nullptr;
+    dim3 grid = {};
+    ASSERT_NO_FATAL_FAILURE(capture_one(
+        [&](cudaStream_t s) {
+          return LiteRtNvidiaLaunchRotatedLinearPrologue(
+              &ps, d_x.ptr, static_cast<const float*>(d_rd.ptr),
+              static_cast<const float*>(d_rm.ptr), d_out.ptr, nullptr, nullptr,
+              s);
+        },
+        &func, &grid));
+    EXPECT_EQ(func, tiled_func);
+    EXPECT_GT(grid.y, 1u);
+  }
+
+  // Explicit on delegates for rows <= 8.
+  for (const int32_t rows : {1, 4, 8}) {
+    const ScopedPrologueTiled on(1);
+    const LiteRtNvidiaRotatedLinearPrologueShape ps = {
+        rows,
+        kInput,
+        kD,
+        1,
+        kLiteRtNvidiaRotatedLinearQuantNone,
+        kLiteRtNvidiaRotatedLinearEmitDequantized};
+    void* func = nullptr;
+    dim3 grid = {};
+    ASSERT_NO_FATAL_FAILURE(capture_one(
+        [&](cudaStream_t s) {
+          return LiteRtNvidiaLaunchRotatedLinearPrologue(
+              &ps, d_x.ptr, static_cast<const float*>(d_rd.ptr),
+              static_cast<const float*>(d_rm.ptr), d_out.ptr, nullptr, nullptr,
+              s);
+        },
+        &func, &grid));
+    EXPECT_EQ(func, tiled_func) << "rows=" << rows;
+    EXPECT_GT(grid.y, 1u) << "rows=" << rows;
+  }
+
+  // Rows > 8 stay on the prologue kernel.
+  for (const int32_t rows : {9, 16}) {
+    const ScopedPrologueTiled on(1);
+    const LiteRtNvidiaRotatedLinearPrologueShape ps = {
+        rows,
+        kInput,
+        kD,
+        1,
+        kLiteRtNvidiaRotatedLinearQuantNone,
+        kLiteRtNvidiaRotatedLinearEmitDequantized};
+    void* func = nullptr;
+    dim3 grid = {};
+    ASSERT_NO_FATAL_FAILURE(capture_one(
+        [&](cudaStream_t s) {
+          return LiteRtNvidiaLaunchRotatedLinearPrologue(
+              &ps, d_x.ptr, static_cast<const float*>(d_rd.ptr),
+              static_cast<const float*>(d_rm.ptr), d_out.ptr, nullptr, nullptr,
+              s);
+        },
+        &func, &grid));
+    EXPECT_EQ(func, prologue_func) << "rows=" << rows;
+    EXPECT_EQ(grid.y, 1u) << "rows=" << rows;
+  }
+
+  // Any guard failing stays on the prologue kernel: quant != None, row_scale,
+  // row_sum, in-place (activation == x), tiles == 1 shape, or switch off.
+  {
+    const ScopedPrologueTiled on(1);
+    const LiteRtNvidiaRotatedLinearPrologueShape ps = {
+        1,
+        kInput,
+        kD,
+        1,
+        kLiteRtNvidiaRotatedLinearQuantNone,
+        kLiteRtNvidiaRotatedLinearEmitDequantized};
+    void* func = nullptr;
+    dim3 grid = {};
+
+    // row_scale != nullptr
+    ASSERT_NO_FATAL_FAILURE(capture_one(
+        [&](cudaStream_t s) {
+          return LiteRtNvidiaLaunchRotatedLinearPrologue(
+              &ps, d_x.ptr, static_cast<const float*>(d_rd.ptr),
+              static_cast<const float*>(d_rm.ptr), d_out.ptr,
+              static_cast<float*>(d_scale.ptr), nullptr, s);
+        },
+        &func, &grid));
+    EXPECT_EQ(func, prologue_func);
+
+    // row_sum != nullptr
+    ASSERT_NO_FATAL_FAILURE(capture_one(
+        [&](cudaStream_t s) {
+          return LiteRtNvidiaLaunchRotatedLinearPrologue(
+              &ps, d_x.ptr, static_cast<const float*>(d_rd.ptr),
+              static_cast<const float*>(d_rm.ptr), d_out.ptr, nullptr,
+              static_cast<float*>(d_sum.ptr), s);
+        },
+        &func, &grid));
+    EXPECT_EQ(func, prologue_func);
+
+    // in-place (activation == x)
+    ASSERT_NO_FATAL_FAILURE(capture_one(
+        [&](cudaStream_t s) {
+          return LiteRtNvidiaLaunchRotatedLinearPrologue(
+              &ps, d_x.ptr, static_cast<const float*>(d_rd.ptr),
+              static_cast<const float*>(d_rm.ptr), d_x.ptr, nullptr, nullptr,
+              s);
+        },
+        &func, &grid));
+    EXPECT_EQ(func, prologue_func);
+
+    // quant != None
+    LiteRtNvidiaRotatedLinearPrologueShape ps_quant = ps;
+    ps_quant.quant = kLiteRtNvidiaRotatedLinearQuantMain;
+    ASSERT_NO_FATAL_FAILURE(capture_one(
+        [&](cudaStream_t s) {
+          return LiteRtNvidiaLaunchRotatedLinearPrologue(
+              &ps_quant, d_x.ptr, static_cast<const float*>(d_rd.ptr),
+              static_cast<const float*>(d_rm.ptr), d_out.ptr,
+              static_cast<float*>(d_scale.ptr), nullptr, s);
+        },
+        &func, &grid));
+    EXPECT_NE(func, tiled_func);
+    EXPECT_EQ(grid.y, 1u);
+
+    // Small shape with tiles == 1 (I=128, d=32, m=4)
+    const LiteRtNvidiaRotatedLinearPrologueShape ps_small = {
+        1,
+        128,
+        32,
+        1,
+        kLiteRtNvidiaRotatedLinearQuantNone,
+        kLiteRtNvidiaRotatedLinearEmitDequantized};
+    ASSERT_NO_FATAL_FAILURE(capture_one(
+        [&](cudaStream_t s) {
+          return LiteRtNvidiaLaunchRotatedLinearPrologue(
+              &ps_small, d_x.ptr, static_cast<const float*>(d_rd.ptr),
+              static_cast<const float*>(d_rm.ptr), d_out.ptr, nullptr, nullptr,
+              s);
+        },
+        &func, &grid));
+    EXPECT_NE(func, tiled_func);
+    EXPECT_EQ(grid.y, 1u);
+  }
+
+  ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
 }  // namespace
 }  // namespace litert::nvidia

@@ -84,6 +84,17 @@ extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearPrologue(
     const float* rot_d, const float* rot_m, void* activation, float* row_scale,
     float* row_sum, cudaStream_t stream);
 
+// Controls whether LiteRtNvidiaLaunchRotatedLinearPrologue delegates
+// small-batch out-of-place BF16 rotations (quant == None, row_scale == nullptr,
+// row_sum == nullptr, activation != x, and automatic tile count > 1) to
+// LiteRtNvidiaLaunchRotatedLinearRotation. On by default unless the environment
+// has LITERT_NVIDIA_ROTATED_LINEAR_PROLOGUE_TILED=0 (read once per process).
+// For tests: 1 turns delegation on and 0 off whatever the environment says; a
+// negative value goes back to the environment's choice. Output bits are
+// identical either way.
+extern "C" void LiteRtNvidiaSetRotatedLinearPrologueTiledForTest(
+    int32_t enabled);
+
 // Output format of LiteRtNvidiaLaunchRotatedLinearRotation.
 enum LiteRtNvidiaRotatedLinearRotationOut : int32_t {
   // FP32 [rows, input_size] rotated rows plus optional per-tile (min, max)

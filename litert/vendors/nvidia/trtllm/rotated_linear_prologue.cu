@@ -2208,8 +2208,30 @@ bool IsAligned(const void* ptr, size_t alignment) {
   return (reinterpret_cast<std::uintptr_t>(ptr) & (alignment - 1)) == 0;
 }
 
+// LiteRtNvidiaSetRotatedLinearPrologueTiledForTest's value; negative: the
+// environment's choice.
+std::atomic<int32_t> prologue_tiled_override{-1};
+
+bool PrologueTiledEnabled() {
+  const int32_t forced =
+      prologue_tiled_override.load(std::memory_order_relaxed);
+  if (forced >= 0) return forced != 0;
+  static const bool enabled = [] {
+    const char* value =
+        std::getenv("LITERT_NVIDIA_ROTATED_LINEAR_PROLOGUE_TILED");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+  }();
+  return enabled;
+}
+
 }  // namespace
 }  // namespace litert::nvidia::rotated_linear_prologue
+
+extern "C" void LiteRtNvidiaSetRotatedLinearPrologueTiledForTest(
+    int32_t enabled) {
+  litert::nvidia::rotated_linear_prologue::prologue_tiled_override.store(
+      enabled < 0 ? -1 : (enabled != 0 ? 1 : 0), std::memory_order_relaxed);
+}
 
 extern "C" bool LiteRtNvidiaRotatedLinearPrologueSupports(
     const LiteRtNvidiaRotatedLinearPrologueShape* shape) {
@@ -2283,6 +2305,22 @@ extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearPrologue(
           shape->emit);
     }
     return cudaPeekAtLastError();
+  }
+
+  // R1: delegate small-batch out-of-place BF16 rotations (quant == None, no
+  // scale/sum, automatic tile count > 1 -> rows <= 8) to the column-tiled
+  // rotation kernel (same ascending fmaf chains and single BF16 rounding).
+  if (PrologueTiledEnabled() &&
+      shape->quant == kLiteRtNvidiaRotatedLinearQuantNone &&
+      row_scale == nullptr && row_sum == nullptr && activation != x) {
+    const LiteRtNvidiaRotatedLinearRotationShape rot_shape = {
+        shape->rows, shape->input_size, shape->d, shape->two_stage,
+        kLiteRtNvidiaRotatedLinearRotationOutBf16};
+    if (LiteRtNvidiaRotatedLinearRotationTiles(&rot_shape) > 1) {
+      return LiteRtNvidiaLaunchRotatedLinearRotation(
+          &rot_shape, x, rot_d, rot_m, activation, /*tile_ranges=*/nullptr,
+          /*tiles=*/0, stream);
+    }
   }
 
   const int32_t d = shape->d;
