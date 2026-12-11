@@ -352,6 +352,11 @@ __device__ __forceinline__ void TileReluProducts(
 
 // Steps of at least this many rows (prefill chunks) score on tensor cores.
 constexpr int32_t kTensorScoreRows = 64;
+// Resident-pool score kernel geometry (64 rows per CTA, pool tile stays in
+// static shared memory <= 48 KB across all index heads for index_dim <= 128).
+constexpr int kResidentRows = 64;
+constexpr int kResidentMaxDim = 128;
+constexpr int kResidentPoolLd = kResidentMaxDim + 8;  // 16-byte aligned halves
 // Floats of the score kernels' shared memory: the FP32 tiles, or the FP16
 // tiles of the tensor-core product (queries and pool, each in a high and a
 // low part); the relu'd products [kTileVectors][kTileBlocks] reuse it.
@@ -603,10 +608,10 @@ __device__ __forceinline__ void TileReluProductsTensor(
 
 template <typename State, bool kTensorCores>
 __global__ void __launch_bounds__(kBlock) QsaScoreKernel(
-    LiteRtNvidiaQsaIndexerParams p, int32_t row0, int32_t group_rows,
-    const void* __restrict__ q, const State* __restrict__ pool,
-    const int32_t* __restrict__ start_pos, const void* __restrict__ mask,
-    float* __restrict__ scores) {
+    LiteRtNvidiaQsaIndexerParams p, int32_t row0, int32_t chunk_rows,
+    int32_t group_rows, const void* __restrict__ q,
+    const State* __restrict__ pool, const int32_t* __restrict__ start_pos,
+    const void* __restrict__ mask, float* __restrict__ scores) {
   // The staged operands, then the relu'd products [vector][block].
   __shared__ __align__(32) float shared[kTensorCores ? kScoreShared
                                                      : 2 * kTileDims *
@@ -627,7 +632,7 @@ __global__ void __launch_bounds__(kBlock) QsaScoreKernel(
   const bool dense = bound <= p.block_topk;
   const int32_t block0 = static_cast<int32_t>(blockIdx.x) * kTileBlocks;
   const int32_t first = row0 + static_cast<int32_t>(blockIdx.y) * group_rows;
-  const int32_t rows = min(group_rows, p.rows - first);
+  const int32_t rows = min(group_rows, row0 + chunk_rows - first);
   if (block0 >= bound || rows <= 0) return;
   const int32_t vectors = rows * heads;
   const int tid = threadIdx.x;
@@ -727,6 +732,356 @@ __global__ void __launch_bounds__(kBlock) QsaScoreKernel(
   }
 }
 
+// 64-row resident-pool tensor-core score kernel for BF16 queries (index_dim
+// multiple of 16, at most kResidentMaxDim): splits one pool tile of
+// kPoolBlocks blocks into 2 (FP16 state, 64 blocks, 39 KB) or 3 (FP32 state,
+// 32 blocks, 30.5 KB) BF16 parts once into static shared memory, loops heads
+// inside with the exact MMA sequence and part order of
+// TileReluProductsTensorBf16, accumulates relu(acc) in registers in head order,
+// and writes masked scores once.
+template <typename State, int kPoolBlocks>
+__global__ void __launch_bounds__(kBlock) QsaScoreResidentBf16Kernel(
+    LiteRtNvidiaQsaIndexerParams p, int32_t row0, int32_t chunk_rows,
+    const void* __restrict__ q, const State* __restrict__ pool,
+    const int32_t* __restrict__ start_pos, const void* __restrict__ mask,
+    float* __restrict__ scores) {
+  constexpr bool kFp16State = sizeof(State) == 2;
+  constexpr int kPoolParts = kFp16State ? 2 : 3;
+  constexpr int kColFrags = kPoolBlocks / 32;
+  constexpr int kSharedHalves =
+      kPoolParts * kPoolBlocks * kResidentPoolLd + kResidentRows * kTensorLd;
+  static_assert(kPoolBlocks == 32 || kPoolBlocks == 64,
+                "32 or 64 pool blocks per CTA");
+  static_assert(kSharedHalves * sizeof(__nv_bfloat16) <= 49152,
+                "resident BF16 score shared memory fits static 48 KB");
+  static_assert(kSharedHalves * sizeof(__nv_bfloat16) >=
+                    kResidentRows * kPoolBlocks * sizeof(float),
+                "shared memory holds final FP32 totals");
+
+  __shared__ __align__(32) __nv_bfloat16 shared_buf[kSharedHalves];
+
+  const int32_t heads = p.index_heads;
+  const int32_t dim = p.index_dim;
+  const int32_t pos0 = max(start_pos[0], 0);
+  const int32_t bound = min(
+      max((pos0 + p.rows) / kLiteRtNvidiaQsaBlockTokens, 0), p.max_blocks);
+  const bool dense = bound <= p.block_topk;
+  const int32_t block0 = static_cast<int32_t>(blockIdx.x) * kPoolBlocks;
+  const int32_t first = row0 + static_cast<int32_t>(blockIdx.y) * kResidentRows;
+  const int32_t cta_rows = min(kResidentRows, row0 + chunk_rows - first);
+  if (block0 >= bound || cta_rows <= 0) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  float* totals = reinterpret_cast<float*>(shared_buf);
+
+  if (!dense) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    namespace wmma = nvcuda::wmma;
+    __nv_bfloat16* p_hi = shared_buf;
+    __nv_bfloat16* p_mid = p_hi + kPoolBlocks * kResidentPoolLd;
+    __nv_bfloat16* p_lo =
+        kFp16State ? nullptr : (p_mid + kPoolBlocks * kResidentPoolLd);
+    __nv_bfloat16* q_tile =
+        shared_buf + kPoolParts * kPoolBlocks * kResidentPoolLd;
+
+    const int32_t dim_padded =
+        (dim + kTileDims - 1) / kTileDims * kTileDims;
+    for (int i = tid * 8; i < kPoolBlocks * dim_padded; i += kBlock * 8) {
+      const int b = i / dim_padded;
+      const int d = i % dim_padded;
+      const int32_t block = block0 + b;
+      float eight[8] = {};
+      if (block < bound && d < dim) {
+        LoadEightAsFloat(pool, StateType<State>(), int64_t{block} * dim + d,
+                         eight);
+      }
+      if constexpr (kFp16State) {
+        SplitEightToBf16Pair(eight, p_hi + b * kResidentPoolLd + d,
+                             p_mid + b * kResidentPoolLd + d);
+      } else {
+        SplitEightToBf16Triple(eight, p_hi + b * kResidentPoolLd + d,
+                               p_mid + b * kResidentPoolLd + d,
+                               p_lo + b * kResidentPoolLd + d);
+      }
+    }
+
+    const int warp = tid / 32;
+    const int row0_warp = (warp / 2) * 16;  // 8 warps: 4 x 2 tiles
+    const int column0 = (warp % 2) * (16 * kColFrags);
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> total[kColFrags];
+#pragma unroll
+    for (int j = 0; j < kColFrags; ++j) wmma::fill_fragment(total[j], 0.0f);
+
+    const uint16_t* q_bits = static_cast<const uint16_t*>(q);
+    for (int32_t h = 0; h < heads; ++h) {
+      wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[kColFrags];
+#pragma unroll
+      for (int j = 0; j < kColFrags; ++j) wmma::fill_fragment(acc[j], 0.0f);
+      for (int32_t d0 = 0; d0 < dim; d0 += kTileDims) {
+        for (int i = tid * 8; i < kResidentRows * kTileDims; i += kBlock * 8) {
+          const int r = i / kTileDims;
+          const int d = i % kTileDims;
+          uint4 raw = make_uint4(0, 0, 0, 0);
+          if (r < cta_rows && d0 + d < dim) {
+            raw = *reinterpret_cast<const uint4*>(
+                q_bits + (int64_t{first + r} * heads + h) * dim + d0 + d);
+          }
+          *reinterpret_cast<uint4*>(q_tile + r * kTensorLd + d) = raw;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < kTileDims; kk += 16) {
+          wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16,
+                         wmma::row_major>
+              a;
+          wmma::load_matrix_sync(a, q_tile + row0_warp * kTensorLd + kk,
+                                 kTensorLd);
+#pragma unroll
+          for (int j = 0; j < kColFrags; ++j) {
+            const int column = column0 + 16 * j;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16,
+                           wmma::col_major>
+                b;
+            if constexpr (!kFp16State) {
+              wmma::load_matrix_sync(
+                  b, p_lo + column * kResidentPoolLd + d0 + kk,
+                  kResidentPoolLd);
+              wmma::mma_sync(acc[j], a, b, acc[j]);
+            }
+            wmma::load_matrix_sync(
+                b, p_mid + column * kResidentPoolLd + d0 + kk,
+                kResidentPoolLd);
+            wmma::mma_sync(acc[j], a, b, acc[j]);
+            wmma::load_matrix_sync(
+                b, p_hi + column * kResidentPoolLd + d0 + kk,
+                kResidentPoolLd);
+            wmma::mma_sync(acc[j], a, b, acc[j]);
+          }
+        }
+        __syncthreads();
+      }
+#pragma unroll
+      for (int j = 0; j < kColFrags; ++j) {
+#pragma unroll
+        for (int e = 0; e < acc[j].num_elements; ++e) {
+          total[j].x[e] += fmaxf(acc[j].x[e], 0.0f);
+        }
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < kColFrags; ++j) {
+      wmma::store_matrix_sync(
+          totals + row0_warp * kPoolBlocks + column0 + 16 * j, total[j],
+          kPoolBlocks, wmma::mem_row_major);
+    }
+    __syncthreads();
+#else
+    for (int i = tid; i < cta_rows * kPoolBlocks; i += kBlock) {
+      const int r = i / kPoolBlocks;
+      const int b = i % kPoolBlocks;
+      const int32_t block = block0 + b;
+      float sum = 0.0f;
+      if (block < bound) {
+        for (int32_t h = 0; h < heads; ++h) {
+          float dot = 0.0f;
+          for (int32_t d = 0; d < dim; ++d) {
+            dot = fmaf(
+                LoadAsFloat(q, p.q_type,
+                            (int64_t{first + r} * heads + h) * dim + d),
+                ToFloat(pool[int64_t{block} * dim + d]), dot);
+          }
+          sum += fmaxf(dot, 0.0f);
+        }
+      }
+      totals[i] = sum;
+    }
+    __syncthreads();
+#endif
+  }
+
+  for (int i = tid; i < cta_rows * kPoolBlocks; i += kBlock) {
+    const int r = i / kPoolBlocks;
+    const int b = i % kPoolBlocks;
+    const int32_t block = block0 + b;
+    if (block >= bound) continue;
+    const int32_t row = first + r;
+    float score = kHiddenScore;
+    if (BlockComplete(mask, p.mask_type, int64_t{row} * p.mask_len, block)) {
+      score = (dense ? 0.0f : totals[r * kPoolBlocks + b]) * p.scale;
+    }
+    scores[int64_t{row - row0} * p.max_blocks + block] = score;
+  }
+}
+
+// 64-row resident-pool FP16 tensor-core score kernel for FP16/FP32 queries
+// (64 pool blocks per CTA; 27 KB for FP16 state where the low pool part is
+// identically zero and dropped, 44 KB for FP32 state).
+template <typename State>
+__global__ void __launch_bounds__(kBlock) QsaScoreResidentHalfKernel(
+    LiteRtNvidiaQsaIndexerParams p, int32_t row0, int32_t chunk_rows,
+    const void* __restrict__ q, const State* __restrict__ pool,
+    const int32_t* __restrict__ start_pos, const void* __restrict__ mask,
+    float* __restrict__ scores) {
+  namespace wmma = nvcuda::wmma;
+  constexpr bool kFp16State = sizeof(State) == 2;
+  constexpr int kPoolBlocks = 64;
+  constexpr int kPoolParts = kFp16State ? 1 : 2;
+  constexpr int kSharedHalves = kPoolParts * kPoolBlocks * kResidentPoolLd +
+                                2 * kResidentRows * kTensorLd;
+  static_assert(kSharedHalves * sizeof(__half) <= 49152,
+                "resident FP16 score shared memory fits static 48 KB");
+  static_assert(kSharedHalves * sizeof(__half) >=
+                    kResidentRows * kPoolBlocks * sizeof(float),
+                "shared memory holds final FP32 totals");
+
+  __shared__ __align__(32) __half shared_buf[kSharedHalves];
+
+  const int32_t heads = p.index_heads;
+  const int32_t dim = p.index_dim;
+  const int32_t pos0 = max(start_pos[0], 0);
+  const int32_t bound = min(
+      max((pos0 + p.rows) / kLiteRtNvidiaQsaBlockTokens, 0), p.max_blocks);
+  const bool dense = bound <= p.block_topk;
+  const int32_t block0 = static_cast<int32_t>(blockIdx.x) * kPoolBlocks;
+  const int32_t first = row0 + static_cast<int32_t>(blockIdx.y) * kResidentRows;
+  const int32_t cta_rows = min(kResidentRows, row0 + chunk_rows - first);
+  if (block0 >= bound || cta_rows <= 0) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  float* totals = reinterpret_cast<float*>(shared_buf);
+
+  if (!dense) {
+    __half* p_hi = shared_buf;
+    __half* p_lo =
+        kFp16State ? nullptr : (p_hi + kPoolBlocks * kResidentPoolLd);
+    __half* q_hi = shared_buf + kPoolParts * kPoolBlocks * kResidentPoolLd;
+    __half* q_lo = q_hi + kResidentRows * kTensorLd;
+
+    const int32_t dim_padded =
+        (dim + kTileDims - 1) / kTileDims * kTileDims;
+    for (int i = tid * 8; i < kPoolBlocks * dim_padded; i += kBlock * 8) {
+      const int b = i / dim_padded;
+      const int d = i % dim_padded;
+      const int32_t block = block0 + b;
+      if constexpr (kFp16State) {
+        uint4 raw = make_uint4(0, 0, 0, 0);
+        if (block < bound && d < dim) {
+          raw = *reinterpret_cast<const uint4*>(
+              reinterpret_cast<const uint16_t*>(pool) +
+              int64_t{block} * dim + d);
+        }
+        *reinterpret_cast<uint4*>(p_hi + b * kResidentPoolLd + d) = raw;
+      } else {
+        float eight[8] = {};
+        if (block < bound && d < dim) {
+          LoadEightAsFloat(pool, StateType<State>(), int64_t{block} * dim + d,
+                           eight);
+        }
+        SplitEightToHalf(eight, p_hi + b * kResidentPoolLd + d,
+                         p_lo + b * kResidentPoolLd + d);
+      }
+    }
+
+    const bool q_split = p.q_type == kLiteRtNvidiaQsaFloat32;
+    const uint16_t* q_bits = static_cast<const uint16_t*>(q);
+    const int warp = tid / 32;
+    const int row0_warp = (warp / 2) * 16;
+    const int column0 = (warp % 2) * 32;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> total[2];
+    wmma::fill_fragment(total[0], 0.0f);
+    wmma::fill_fragment(total[1], 0.0f);
+
+    for (int32_t h = 0; h < heads; ++h) {
+      wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2];
+      wmma::fill_fragment(acc[0], 0.0f);
+      wmma::fill_fragment(acc[1], 0.0f);
+      for (int32_t d0 = 0; d0 < dim; d0 += kTileDims) {
+        for (int i = tid * 8; i < kResidentRows * kTileDims; i += kBlock * 8) {
+          const int r = i / kTileDims;
+          const int d = i % kTileDims;
+          if (!q_split) {
+            uint4 raw = make_uint4(0, 0, 0, 0);
+            if (r < cta_rows && d0 + d < dim) {
+              raw = *reinterpret_cast<const uint4*>(
+                  q_bits + (int64_t{first + r} * heads + h) * dim + d0 + d);
+            }
+            *reinterpret_cast<uint4*>(q_hi + r * kTensorLd + d) = raw;
+          } else {
+            float eight[8] = {};
+            if (r < cta_rows && d0 + d < dim) {
+              LoadEightAsFloat(q, p.q_type,
+                               (int64_t{first + r} * heads + h) * dim + d0 + d,
+                               eight);
+            }
+            SplitEightToHalf(eight, q_hi + r * kTensorLd + d,
+                             q_lo + r * kTensorLd + d);
+          }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < kTileDims; kk += 16) {
+          wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major>
+              a_hi;
+          wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major>
+              a_lo;
+          wmma::load_matrix_sync(a_hi, q_hi + row0_warp * kTensorLd + kk,
+                                 kTensorLd);
+          if (q_split) {
+            wmma::load_matrix_sync(a_lo, q_lo + row0_warp * kTensorLd + kk,
+                                   kTensorLd);
+          }
+#pragma unroll
+          for (int j = 0; j < 2; ++j) {
+            const int column = column0 + 16 * j;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major>
+                b;
+            if constexpr (!kFp16State) {
+              wmma::load_matrix_sync(
+                  b, p_lo + column * kResidentPoolLd + d0 + kk,
+                  kResidentPoolLd);
+              wmma::mma_sync(acc[j], a_hi, b, acc[j]);
+            }
+            wmma::load_matrix_sync(
+                b, p_hi + column * kResidentPoolLd + d0 + kk, kResidentPoolLd);
+            if (q_split) {
+              wmma::mma_sync(acc[j], a_lo, b, acc[j]);
+            }
+            wmma::mma_sync(acc[j], a_hi, b, acc[j]);
+          }
+        }
+        __syncthreads();
+      }
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+#pragma unroll
+        for (int e = 0; e < acc[j].num_elements; ++e) {
+          total[j].x[e] += fmaxf(acc[j].x[e], 0.0f);
+        }
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      wmma::store_matrix_sync(
+          totals + row0_warp * kPoolBlocks + column0 + 16 * j, total[j],
+          kPoolBlocks, wmma::mem_row_major);
+    }
+    __syncthreads();
+  }
+
+  for (int i = tid; i < cta_rows * kPoolBlocks; i += kBlock) {
+    const int r = i / kPoolBlocks;
+    const int b = i % kPoolBlocks;
+    const int32_t block = block0 + b;
+    if (block >= bound) continue;
+    const int32_t row = first + r;
+    float score = kHiddenScore;
+    if (BlockComplete(mask, p.mask_type, int64_t{row} * p.mask_len, block)) {
+      score = (dense ? 0.0f : totals[r * kPoolBlocks + b]) * p.scale;
+    }
+    scores[int64_t{row - row0} * p.max_blocks + block] = score;
+  }
+}
+
 // Four consecutive pool values from pool[index] (index a multiple of 4) as
 // FP32, in one load.
 __device__ __forceinline__ float4 LoadFour(const float* pool, int64_t index) {
@@ -794,6 +1149,20 @@ bool QsaSelectStreamEnabled() {
   }
   static const bool from_environment = [] {
     const char* value = std::getenv("LITERT_NVIDIA_QSA_SELECT_STREAM");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+  }();
+  return from_environment;
+}
+
+std::atomic<int> qsa_score_resident{-1};
+
+bool QsaScoreResidentEnabled() {
+  const int forced = qsa_score_resident.load(std::memory_order_relaxed);
+  if (forced >= 0) {
+    return forced != 0;
+  }
+  static const bool from_environment = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_QSA_SCORE_RESIDENT");
     return value == nullptr || std::strcmp(value, "0") != 0;
   }();
   return from_environment;
@@ -2891,13 +3260,30 @@ cudaError_t Launch(const LiteRtNvidiaQsaIndexerParams& p, const void* q,
   const int32_t tiles = (p.max_blocks + kTileBlocks - 1) / kTileBlocks;
   for (int32_t row0 = 0; row0 < p.rows; row0 += chunk) {
     const int32_t rows = std::min(chunk, p.rows - row0);
-    const dim3 grid(tiles, (rows + group - 1) / group);
-    if (p.rows >= kTensorScoreRows && p.index_dim % 16 == 0) {
+    if (p.rows >= kTensorScoreRows && p.index_dim % 16 == 0 &&
+        p.index_dim <= kResidentMaxDim && QsaScoreResidentEnabled()) {
+      const int32_t row_tiles = (rows + kResidentRows - 1) / kResidentRows;
+      if (p.q_type == kLiteRtNvidiaQsaBFloat16) {
+        constexpr int kPoolBlocks = sizeof(State) == 2 ? 64 : 32;
+        const int32_t res_tiles =
+            (p.max_blocks + kPoolBlocks - 1) / kPoolBlocks;
+        QsaScoreResidentBf16Kernel<State, kPoolBlocks>
+            <<<dim3(res_tiles, row_tiles), kBlock, 0, stream>>>(
+                p, row0, rows, q, pool, start_pos, mask, scores);
+      } else {
+        const int32_t res_tiles = (p.max_blocks + 64 - 1) / 64;
+        QsaScoreResidentHalfKernel<State>
+            <<<dim3(res_tiles, row_tiles), kBlock, 0, stream>>>(
+                p, row0, rows, q, pool, start_pos, mask, scores);
+      }
+    } else if (p.rows >= kTensorScoreRows && p.index_dim % 16 == 0) {
+      const dim3 grid(tiles, (rows + group - 1) / group);
       QsaScoreKernel<State, true><<<grid, kBlock, 0, stream>>>(
-          p, row0, group, q, pool, start_pos, mask, scores);
+          p, row0, rows, group, q, pool, start_pos, mask, scores);
     } else {
+      const dim3 grid(tiles, (rows + group - 1) / group);
       QsaScoreKernel<State, false><<<grid, kBlock, 0, stream>>>(
-          p, row0, group, q, pool, start_pos, mask, scores);
+          p, row0, rows, group, q, pool, start_pos, mask, scores);
     }
     LaunchSelect(p, row0, rows, start_pos, nullptr, scores, list, topk,
                  stream);
@@ -3069,4 +3455,8 @@ extern "C" void LiteRtNvidiaSetQsaIndexerDecodeFast(int32_t enabled) {
 
 extern "C" void LiteRtNvidiaSetQsaIndexerSelectStream(int32_t enabled) {
   qsa_select_stream.store(enabled, std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaSetQsaIndexerScoreResident(int32_t enabled) {
+  qsa_score_resident.store(enabled, std::memory_order_relaxed);
 }

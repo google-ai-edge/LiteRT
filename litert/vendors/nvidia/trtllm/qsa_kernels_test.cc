@@ -1416,6 +1416,7 @@ TEST(QsaIndexerTest, RowModelTreeScoresEachPathThenCommitsOne) {
 // modifying the test hook does not recompile sibling CUDA translation units.
 extern "C" void LiteRtNvidiaSetQsaIndexerDecodeFast(int32_t enabled);
 extern "C" void LiteRtNvidiaSetQsaIndexerSelectStream(int32_t enabled);
+extern "C" void LiteRtNvidiaSetQsaIndexerScoreResident(int32_t enabled);
 
 struct ScopedQsaIndexerDecodeFast {
   explicit ScopedQsaIndexerDecodeFast(int32_t enabled) {
@@ -1429,6 +1430,15 @@ struct ScopedQsaIndexerSelectStream {
     LiteRtNvidiaSetQsaIndexerSelectStream(enabled);
   }
   ~ScopedQsaIndexerSelectStream() { LiteRtNvidiaSetQsaIndexerSelectStream(-1); }
+};
+
+struct ScopedQsaIndexerScoreResident {
+  explicit ScopedQsaIndexerScoreResident(int32_t enabled) {
+    LiteRtNvidiaSetQsaIndexerScoreResident(enabled);
+  }
+  ~ScopedQsaIndexerScoreResident() {
+    LiteRtNvidiaSetQsaIndexerScoreResident(-1);
+  }
 };
 
 TEST(QsaIndexerTest, SelectInRegistersFastMatchesLegacyBitForBit) {
@@ -1981,6 +1991,226 @@ TEST(QsaIndexerTest, SelectStreamMatchesLegacyBitForBit) {
   }
 }
 
+TEST(QsaIndexerTest, ScoreResidentMatchesLegacyScoreWorkspaceBitForBit) {
+  constexpr size_t kScoreBytesLimit = size_t{32} << 20;
+  const auto compare_scores = [&](IndexerCase c, const std::string& label) {
+    SCOPED_TRACE(label);
+    HoldInTypes(c);
+    const int32_t state_type =
+        c.shape.fp16_state ? kLiteRtNvidiaQsaFloat16 : kLiteRtNvidiaQsaFloat32;
+    const Typed q = AsType(c.q, c.q_type);
+    const Typed k_new = AsType(c.k_new, c.q_type);
+    const Typed ring = AsType(c.ring, state_type);
+    const Typed pool = AsType(c.pool, state_type);
+    Device q_d = Upload(q.bytes), k_d = Upload(k_new.bytes);
+    Device norm_d = Upload(c.norm), cos_d = Upload(c.cos),
+           sin_d = Upload(c.sin);
+    Device pos_d = Upload(std::vector<int32_t>{c.start_pos});
+    Device mask_d = c.bool_mask ? Upload(c.mask.bools) : Upload(c.mask.floats);
+
+    LiteRtNvidiaQsaIndexerParams params = {};
+    params.rows = c.shape.rows;
+    params.index_heads = c.shape.index_heads;
+    params.index_dim = c.shape.index_dim;
+    params.rotary_dim = c.shape.rotary_dim;
+    params.max_blocks = c.shape.max_blocks;
+    params.block_topk = c.shape.block_topk;
+    params.mask_len = c.shape.mask_len;
+    params.q_type = c.q_type;
+    params.state_type = state_type;
+    params.mask_type =
+        c.bool_mask ? kLiteRtNvidiaQsaMaskBool : kLiteRtNvidiaQsaMaskFloat;
+    params.rms_norm_eps = c.shape.eps;
+    params.scale = c.shape.scale;
+    ASSERT_TRUE(LiteRtNvidiaQsaIndexerSupports(&params)) << label;
+
+    const size_t ws_bytes = LiteRtNvidiaQsaIndexerWorkspaceBytes(&params);
+    ASSERT_GT(ws_bytes, 0u);
+    const size_t row_bytes =
+        static_cast<size_t>(params.max_blocks) * sizeof(float);
+    const size_t chunk_rows =
+        std::min<size_t>(std::max<size_t>(1, kScoreBytesLimit / row_bytes),
+                         static_cast<size_t>(params.rows));
+    const size_t score_bytes = (chunk_rows * row_bytes + 255) / 256 * 256;
+    ASSERT_LE(score_bytes, ws_bytes);
+
+    struct Capture {
+      std::vector<uint8_t> scores;
+      std::vector<int32_t> topk;
+    };
+    const auto run_mode = [&](int32_t resident) {
+      ScopedQsaIndexerScoreResident guard(resident);
+      Device ring_d = Upload(ring.bytes), pool_d = Upload(pool.bytes);
+      Device topk_d = Allocate(static_cast<size_t>(params.rows) *
+                               params.block_topk * sizeof(int32_t));
+      Device work_d = Allocate(ws_bytes);
+      EXPECT_EQ(cudaMemset(work_d.get(), 0xA5, ws_bytes), cudaSuccess);
+      EXPECT_EQ(LiteRtNvidiaLaunchQsaIndexerUpdate(
+                    &params, q_d.get(), k_d.get(), ring_d.get(), pool_d.get(),
+                    static_cast<const float*>(norm_d.get()),
+                    static_cast<const float*>(cos_d.get()),
+                    static_cast<const float*>(sin_d.get()),
+                    static_cast<const int32_t*>(pos_d.get()), mask_d.get(),
+                    static_cast<int32_t*>(topk_d.get()), work_d.get(), nullptr),
+                cudaSuccess);
+      EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      Capture out;
+      out.scores.resize(score_bytes);
+      EXPECT_EQ(cudaMemcpy(out.scores.data(), work_d.get(), score_bytes,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      out.topk = Download<int32_t>(
+          topk_d, static_cast<size_t>(params.rows) * params.block_topk);
+      return out;
+    };
+
+    const Capture off = run_mode(0);
+    const Capture on = run_mode(1);
+    ASSERT_EQ(on.scores.size(), off.scores.size());
+    if (std::memcmp(on.scores.data(), off.scores.data(), score_bytes) != 0) {
+      const float* a = reinterpret_cast<const float*>(on.scores.data());
+      const float* b = reinterpret_cast<const float*>(off.scores.data());
+      const size_t n = score_bytes / sizeof(float);
+      for (size_t i = 0; i < n; ++i) {
+        uint32_t ba = 0, bb = 0;
+        std::memcpy(&ba, a + i, sizeof(uint32_t));
+        std::memcpy(&bb, b + i, sizeof(uint32_t));
+        if (ba != bb) {
+          ADD_FAILURE() << label << " first score diff at row="
+                        << (i / params.max_blocks)
+                        << " block=" << (i % params.max_blocks)
+                        << " on=" << a[i] << " (0x" << std::hex << ba
+                        << ") off=" << b[i] << " (0x" << bb << ")" << std::dec;
+          break;
+        }
+      }
+    }
+    EXPECT_EQ(std::memcmp(on.topk.data(), off.topk.data(),
+                          on.topk.size() * sizeof(int32_t)),
+              0)
+        << label << " topk";
+  };
+
+  // All 6 combinations of {FP16, FP32} state x {BF16, FP16, FP32} queries
+  // across rows {64, 65, 127, 1024} and {dense, partial last tile, start_pos
+  // inside block, non-32-multiple index_dim, float mask, right-padded}.
+  const int32_t q_types[] = {kLiteRtNvidiaQsaBFloat16, kLiteRtNvidiaQsaFloat16,
+                             kLiteRtNvidiaQsaFloat32};
+  for (const bool fp16_state : {true, false}) {
+    for (const int32_t q_type : q_types) {
+      const std::string tag =
+          std::string(fp16_state ? "fp16state" : "fp32state") + "_q" +
+          std::to_string(q_type);
+      // 1) rows=64, partial last pool tile (205 blocks), start_pos inside block
+      //    (pos % 4 == 3), non-32-multiple dim (112).
+      {
+        ref::IndexerShape s;
+        s.rows = 64;
+        s.index_heads = 8;
+        s.index_dim = 112;
+        s.rotary_dim = 64;
+        s.max_blocks = 205;
+        s.block_topk = 64;
+        s.mask_len = 4 * s.max_blocks;
+        s.scale = 1.0f / std::sqrt(112.0f);
+        s.fp16_state = fp16_state;
+        IndexerCase c = MakeIndexerCase(s, 4 * 180 + 3, 101 + q_type);
+        c.q_type = q_type;
+        c.bool_mask = true;
+        compare_scores(c, tag + "_rows64_partial_dim112");
+      }
+      // 2) rows=65, dense (bound <= block_topk), float additive mask.
+      {
+        ref::IndexerShape s;
+        s.rows = 65;
+        s.index_heads = 4;
+        s.index_dim = 64;
+        s.rotary_dim = 32;
+        s.max_blocks = 300;
+        s.block_topk = 256;
+        s.mask_len = 4 * s.max_blocks;
+        s.scale = 0.125f;
+        s.fp16_state = fp16_state;
+        IndexerCase c = MakeIndexerCase(s, 4 * 120 + 1, 131 + q_type);
+        c.q_type = q_type;
+        c.bool_mask = false;
+        compare_scores(c, tag + "_rows65_dense_floatmask");
+      }
+      // 3) rows=127, sparse, dim=128, start_pos inside block, right-padded.
+      {
+        ref::IndexerShape s;
+        s.rows = 127;
+        s.index_heads = 8;
+        s.index_dim = 128;
+        s.rotary_dim = 64;
+        s.max_blocks = 700;
+        s.block_topk = 128;
+        s.mask_len = 4 * s.max_blocks;
+        s.scale = 1.0f / std::sqrt(128.0f);
+        s.fp16_state = fp16_state;
+        IndexerCase c = MakeIndexerCase(s, 4 * 513 + 2, 161 + q_type);
+        c.q_type = q_type;
+        c.mask.Causal(c.start_pos, /*valid=*/91);
+        compare_scores(c, tag + "_rows127_dim128_padded");
+      }
+      // 4) rows=1024, dim=128 (or dim=48 for non-32-multiple check), single
+      //    chunk (all 1024 rows in score workspace).
+      {
+        ref::IndexerShape s;
+        s.rows = 1024;
+        s.index_heads = 8;
+        s.index_dim = (q_type == kLiteRtNvidiaQsaFloat16) ? 48 : 128;
+        s.rotary_dim = 32;
+        s.max_blocks = 1030;
+        s.block_topk = 256;
+        s.mask_len = 4 * s.max_blocks;
+        s.scale = 1.0f / std::sqrt(static_cast<float>(s.index_dim));
+        s.fp16_state = fp16_state;
+        IndexerCase c = MakeIndexerCase(s, 4 * 700 + 1, 191 + q_type);
+        c.q_type = q_type;
+        compare_scores(c, tag + "_rows1024_singlechunk");
+      }
+    }
+  }
+
+  // Non-multiple-of-64 ChunkRows (max_blocks=50000 -> ChunkRows=167, rows=200)
+  // verifying CTA row bounds never overrun chunk_rows into the candidate list.
+  {
+    ref::IndexerShape s;
+    s.rows = 200;
+    s.index_heads = 4;
+    s.index_dim = 64;
+    s.rotary_dim = 32;
+    s.max_blocks = 50000;
+    s.block_topk = 256;
+    s.mask_len = 4 * s.max_blocks;
+    s.scale = 0.125f;
+    s.fp16_state = true;
+    IndexerCase c = MakeIndexerCase(s, 4 * 49000 + 2, 223);
+    c.q_type = kLiteRtNvidiaQsaBFloat16;
+    compare_scores(c, "non_multiple_64_chunk_rows_167");
+  }
+
+  // Multi-chunk 1024-row prefill at 16,384 blocks (ChunkRows=512, 2 chunks)
+  // for both FP16 and FP32 state with BF16 queries.
+  for (const bool fp16_state : {true, false}) {
+    ref::IndexerShape s;
+    s.rows = 1024;
+    s.index_heads = 8;
+    s.index_dim = 128;
+    s.rotary_dim = 64;
+    s.max_blocks = 16384;
+    s.block_topk = 512;
+    s.mask_len = 4 * s.max_blocks;
+    s.scale = 1.0f / std::sqrt(128.0f);
+    s.fp16_state = fp16_state;
+    IndexerCase c = MakeIndexerCase(s, 4 * 16100 + 3, 251 + fp16_state);
+    c.q_type = kLiteRtNvidiaQsaBFloat16;
+    compare_scores(c, std::string("rows1024_16384_") +
+                          (fp16_state ? "fp16state" : "fp32state"));
+  }
+}
+
 TEST(QsaIndexerTest, TimesTwoStageSelectShapes) {
   if (std::getenv("QSA_INDEXER_TIMING") == nullptr) {
     GTEST_SKIP() << "Set QSA_INDEXER_TIMING=1 on a GPU.";
@@ -2099,33 +2329,39 @@ TEST(QsaIndexerTest, TimesTwoStageSelectShapes) {
     Device topk_d =
         Allocate(static_cast<size_t>(shape.rows) * 512 * sizeof(int32_t));
     Device work_d = Allocate(LiteRtNvidiaQsaIndexerWorkspaceBytes(&params));
-    for (const int32_t stream_mode : {0, 1}) {
-      ScopedQsaIndexerSelectStream guard(stream_mode);
-      const auto launch = [&]() {
-        return LiteRtNvidiaLaunchQsaIndexerUpdate(
-            &params, q_d.get(), k_d.get(), ring_d.get(), pool_d.get(),
-            static_cast<const float*>(norm_d.get()),
-            static_cast<const float*>(cos_d.get()),
-            static_cast<const float*>(sin_d.get()),
-            static_cast<const int32_t*>(pos_d.get()), mask_d.get(),
-            static_cast<int32_t*>(topk_d.get()), work_d.get(), nullptr);
-      };
-      ASSERT_EQ(launch(), cudaSuccess);
-      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-      cudaEvent_t start, stop;
-      cudaEventCreate(&start);
-      cudaEventCreate(&stop);
-      constexpr int kIters = 10;
-      cudaEventRecord(start);
-      for (int i = 0; i < kIters; ++i) ASSERT_EQ(launch(), cudaSuccess);
-      cudaEventRecord(stop);
-      ASSERT_EQ(cudaEventSynchronize(stop), cudaSuccess);
-      float ms = 0.0f;
-      cudaEventElapsedTime(&ms, start, stop);
-      std::printf("QsaPrefill B=%d rows=1024 stream=%d  %7.2f us\n", blocks,
-                  stream_mode, ms * 1000.0f / kIters);
-      cudaEventDestroy(start);
-      cudaEventDestroy(stop);
+    for (const int32_t resident_mode : {0, 1}) {
+      ScopedQsaIndexerScoreResident res_guard(resident_mode);
+      for (const int32_t stream_mode : {0, 1}) {
+        if (resident_mode == 1 && stream_mode == 0) continue;
+        ScopedQsaIndexerSelectStream guard(stream_mode);
+        const auto launch = [&]() {
+          return LiteRtNvidiaLaunchQsaIndexerUpdate(
+              &params, q_d.get(), k_d.get(), ring_d.get(), pool_d.get(),
+              static_cast<const float*>(norm_d.get()),
+              static_cast<const float*>(cos_d.get()),
+              static_cast<const float*>(sin_d.get()),
+              static_cast<const int32_t*>(pos_d.get()), mask_d.get(),
+              static_cast<int32_t*>(topk_d.get()), work_d.get(), nullptr);
+        };
+        ASSERT_EQ(launch(), cudaSuccess);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        cudaEvent_t start, stop;
+        cudaEventCreate(&start);
+        cudaEventCreate(&stop);
+        constexpr int kIters = 10;
+        cudaEventRecord(start);
+        for (int i = 0; i < kIters; ++i) ASSERT_EQ(launch(), cudaSuccess);
+        cudaEventRecord(stop);
+        ASSERT_EQ(cudaEventSynchronize(stop), cudaSuccess);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, start, stop);
+        std::printf(
+            "QsaPrefill B=%d rows=1024 resident=%d stream=%d  "
+            "%7.2f us\n",
+            blocks, resident_mode, stream_mode, ms * 1000.0f / kIters);
+        cudaEventDestroy(start);
+        cudaEventDestroy(stop);
+      }
     }
   }
 }
