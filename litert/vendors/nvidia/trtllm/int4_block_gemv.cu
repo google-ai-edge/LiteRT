@@ -3284,6 +3284,290 @@ cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
   return cudaPeekAtLastError();
 }
 
+// --- Staged decode: a host-resident arena's routed experts in device slots ---
+//
+// A decode step routes top_k of an arena's experts, and an arena that did not
+// fit the device lies in mapped host memory, where every weight a kernel reads
+// crosses the bus. A stage is a small arena in device memory for `slots`
+// experts, expert-major (LiteRtNvidiaMoeStage): a launch plans which slot
+// holds each routed expert (MoeStagePlanKernel), copies the experts no slot
+// holds from the source arena in 16-byte words (MoeStageGatherKernel), and
+// runs the ordinary decode launch over the stage with the slots as its
+// experts. The kernels of that launch only ever read device memory, so the
+// source may hold what they do not read from host memory (INT2 codes).
+//
+// The stage's buffer starts with this header, kStageHeaderBytes of it, then
+// holds the pieces of LayoutStage. What a slot holds outlives a launch (a
+// sticky stage skips the copy of an expert routed again); no output depends
+// on it, a slot's bytes being the source's whichever launch copied them.
+constexpr size_t kStageHeaderBytes = 4096;
+constexpr int kStagePieces = 9;
+constexpr int kStageThreads = 256;
+constexpr int kStageWordsPerThread = 4;
+constexpr int kStageBlockWords = kStageThreads * kStageWordsPerThread;
+
+struct StageHeader {
+  uint64_t epoch;      // plans since the buffer was zero-filled
+  uint64_t copy_mask;  // bit s: the last plan asks for slot s to be copied
+  uint64_t hits;       // routed pairs whose expert a slot held
+  uint64_t copies;     // slots copied
+  uint64_t age[kLiteRtNvidiaMoeStageMaxSlots];  // epoch of a slot's last use
+  int32_t tag[kLiteRtNvidiaMoeStageMaxSlots];   // its expert + 1; 0: empty
+  // The last plan's row: its pairs' slots (-1: a pair of no expert) and the
+  // slots' experts' scales, the launch's top_indices and per_expert_scale.
+  float slot_scale[kLiteRtNvidiaMoeStageMaxSlots];
+  int32_t slot_of[kMaxTopK];
+  // The row's routing from its logits (the logits launch).
+  int32_t route_index[kMaxTopK];
+  float route_weight[kMaxTopK];
+};
+static_assert(std::is_standard_layout_v<StageHeader> &&
+                  std::is_trivially_copyable_v<StageHeader>,
+              "zero bytes are an empty stage");
+static_assert(sizeof(StageHeader) <= kStageHeaderBytes,
+              "the header fits its place in the buffer");
+static_assert(kLiteRtNvidiaMoeStageMaxSlots <= 64,
+              "copy_mask holds a bit a slot");
+static_assert(offsetof(StageHeader, copies) ==
+                  offsetof(StageHeader, hits) + sizeof(uint64_t),
+              "LiteRtNvidiaMoeStageCounters reads both at once");
+
+// One of an expert's pieces (its gate, up and down weights, their scales,
+// and with compact scales their maxima): where the source arena holds it and
+// where the stage does.
+struct StagePiece {
+  const uint8_t* source;  // the arena's piece
+  uint64_t dest;          // bytes from the buffer to the piece of slot 0
+  uint64_t expert_bytes;  // of an expert's rows of the piece; 0: no piece
+  uint32_t first_word;    // the piece's first of an expert's 16-byte words
+  uint32_t row_bytes;     // of one of its rows
+  // Nonzero: the source's words are read 16 bytes at a time, their addresses
+  // being aligned to 16 bytes and a word lying within a row. Otherwise byte
+  // by byte.
+  uint32_t wordwise;
+  uint32_t unused;
+};
+
+struct StagePieces {
+  StagePiece piece[kStagePieces];
+  uint32_t words;        // 16-byte words of an expert, over its pieces
+  int32_t experts;       // of the source arena
+  int32_t expert_major;  // the source's row order
+  int32_t unused;
+};
+
+// Thread 0 plans a row's slots: `indices` are its top_k experts. A pair of no
+// expert gets no slot. A pair whose expert a slot holds (tag) takes that
+// slot, all of them before any slot is given away, so that no expert of the
+// row is evicted for another. Every other expert takes the slot used longest
+// ago that the row does not use (the lowest such slot among equals; an empty
+// slot was never used), which is then to be copied; an expert the row routes
+// twice finds the slot just taken. A stage that is not sticky forgets what
+// its slots hold first, so every slot the row uses is copied.
+__global__ void __launch_bounds__(kWarpSize)
+    MoeStagePlanKernel(const int32_t* indices, const float* per_expert_scale,
+                       int top_k, int experts, int slots, int sticky,
+                       StageHeader* header) {
+  if (threadIdx.x != 0) return;
+  const uint64_t epoch = header->epoch + 1;
+  header->epoch = epoch;
+  uint64_t hits = header->hits;
+  uint64_t copies = header->copies;
+  uint64_t copy_mask = 0;
+  if (sticky == 0) {
+    for (int s = 0; s < slots; ++s) header->tag[s] = 0;
+  }
+  for (int j = 0; j < top_k; ++j) {
+    const int expert = indices[j];
+    int slot = -1;
+    if (expert >= 0 && expert < experts) {
+      for (int s = 0; s < slots; ++s) {
+        if (header->tag[s] == expert + 1) slot = s;
+      }
+    }
+    if (slot >= 0) header->age[slot] = epoch;
+    header->slot_of[j] = slot;
+  }
+  for (int j = 0; j < top_k; ++j) {
+    const int expert = indices[j];
+    if (expert < 0 || expert >= experts) continue;
+    int slot = header->slot_of[j];
+    if (slot < 0) {
+      for (int s = 0; s < slots; ++s) {
+        if (header->tag[s] == expert + 1) slot = s;
+      }
+    }
+    if (slot >= 0) {
+      ++hits;
+    } else {
+      uint64_t least = ~0ULL;
+      for (int s = 0; s < slots; ++s) {
+        if (header->age[s] != epoch && header->age[s] < least) {
+          least = header->age[s];
+          slot = s;
+        }
+      }
+      // top_k <= slots (the launch checks): the row's other experts leave a
+      // slot. Without one the pair is dropped rather than a slot overwritten.
+      if (slot < 0) continue;
+      header->tag[slot] = expert + 1;
+      copy_mask |= 1ULL << slot;
+      ++copies;
+    }
+    header->age[slot] = epoch;
+    header->slot_of[j] = slot;
+    header->slot_scale[slot] = per_expert_scale[expert];
+  }
+  header->copy_mask = copy_mask;
+  header->hits = hits;
+  header->copies = copies;
+}
+
+// The address in the source arena of byte `at` of expert `expert`'s rows of a
+// piece: the rows follow each other (expert-major) or lie `experts` rows
+// apart, each among the rows of the other experts (the model's order).
+__device__ __forceinline__ const uint8_t* StageSource(const StagePieces& pieces,
+                                                     const StagePiece& piece,
+                                                     int expert, uint64_t at) {
+  if (pieces.expert_major != 0) {
+    return piece.source + static_cast<uint64_t>(expert) * piece.expert_bytes +
+           at;
+  }
+  const uint64_t row = at / piece.row_bytes;
+  return piece.source +
+         (row * static_cast<uint64_t>(pieces.experts) + expert) *
+             piece.row_bytes +
+         (at - row * piece.row_bytes);
+}
+
+// Grid (ceil(pieces.words / kStageBlockWords), slots): block (x, s) copies
+// kStageBlockWords of the 16-byte words of the expert the plan gave slot s,
+// or returns at once where the plan asks for no copy of the slot. A thread
+// loads its four words, then stores them.
+__global__ void __launch_bounds__(kStageThreads)
+    MoeStageGatherKernel(StagePieces pieces, uint8_t* buffer) {
+  const StageHeader* header = reinterpret_cast<const StageHeader*>(buffer);
+  const int slot = blockIdx.y;
+  if (((header->copy_mask >> slot) & 1ULL) == 0) return;
+  const int expert = header->tag[slot] - 1;
+  uint4 words[kStageWordsPerThread];
+  uint8_t* targets[kStageWordsPerThread];
+#pragma unroll
+  for (int k = 0; k < kStageWordsPerThread; ++k) {
+    targets[k] = nullptr;
+    const uint32_t word =
+        blockIdx.x * kStageBlockWords + k * kStageThreads + threadIdx.x;
+    if (word >= pieces.words) continue;
+    int p = 0;
+#pragma unroll
+    for (int i = 1; i < kStagePieces; ++i) {
+      if (pieces.piece[i].expert_bytes != 0 &&
+          word >= pieces.piece[i].first_word) {
+        p = i;
+      }
+    }
+    const StagePiece& piece = pieces.piece[p];
+    const uint64_t at = static_cast<uint64_t>(word - piece.first_word) * 16;
+    if (piece.wordwise != 0) {
+      words[k] = *reinterpret_cast<const uint4*>(
+          StageSource(pieces, piece, expert, at));
+    } else {
+      uint32_t parts[4] = {0, 0, 0, 0};
+      for (int i = 0; i < 16; ++i) {
+        parts[i / 4] |= static_cast<uint32_t>(
+                            *StageSource(pieces, piece, expert, at + i))
+                        << (8 * (i % 4));
+      }
+      words[k] = make_uint4(parts[0], parts[1], parts[2], parts[3]);
+    }
+    targets[k] = buffer + piece.dest +
+                 static_cast<uint64_t>(slot) * piece.expert_bytes + at;
+  }
+#pragma unroll
+  for (int k = 0; k < kStageWordsPerThread; ++k) {
+    if (targets[k] != nullptr) *reinterpret_cast<uint4*>(targets[k]) = words[k];
+  }
+}
+
+// The pieces of a stage of `slots` slots for the shape's experts in the
+// arena's codes and scales, and in *bytes the buffer's size: the header, then
+// each piece expert by expert for the slots, aligned to 256 bytes. Zero bytes
+// where no stage holds them: a shape or codes no decode launch takes, or
+// slots that are not top_k to the lesser of the experts and
+// kLiteRtNvidiaMoeStageMaxSlots. The rows of the shape do not enter.
+StagePieces LayoutStage(const LiteRtNvidiaMoeShape& shape,
+                        const LiteRtNvidiaMoeArena& arena, int32_t slots,
+                        size_t* bytes) {
+  StagePieces pieces = {};
+  *bytes = 0;
+  const bool int2 = arena.weight_bits == 2;
+  const bool codes = int2 ? (arena.centered == 0 || arena.centered == 1) &&
+                                arena.compact_scales != 0
+                          : Int4Experts(arena);
+  if (shape.top_k < 1 || shape.top_k > kMaxTopK || shape.experts < 1 ||
+      shape.experts > kMaxExperts || shape.model_dim < kBlock ||
+      shape.model_dim % kBlock != 0 || shape.hidden_dim < kBlock ||
+      shape.hidden_dim % kBlock != 0 || slots < shape.top_k ||
+      slots > std::min(shape.experts, kLiteRtNvidiaMoeStageMaxSlots) ||
+      !codes) {
+    return pieces;
+  }
+  const bool compact = arena.compact_scales != 0;
+  const uint64_t weight_bits = int2 ? 2 : 4;
+  const uint64_t scale_bytes = compact ? 1 : 2;
+  // The gate, up and down projections: their rows of an expert and the
+  // columns of a row.
+  const uint64_t rows[3] = {static_cast<uint64_t>(shape.hidden_dim),
+                            static_cast<uint64_t>(shape.hidden_dim),
+                            static_cast<uint64_t>(shape.model_dim)};
+  const uint64_t columns[3] = {static_cast<uint64_t>(shape.model_dim),
+                               static_cast<uint64_t>(shape.model_dim),
+                               static_cast<uint64_t>(shape.hidden_dim)};
+  const void* const weights[3] = {arena.gate, arena.up, arena.down};
+  const void* const scales[3] = {arena.gate_scales, arena.up_scales,
+                                 arena.down_scales};
+  const void* const maxima[3] = {arena.gate_scale_max, arena.up_scale_max,
+                                 arena.down_scale_max};
+  uint64_t row_bytes[kStagePieces] = {};
+  for (int i = 0; i < 3; ++i) {
+    pieces.piece[i].source = static_cast<const uint8_t*>(weights[i]);
+    row_bytes[i] = columns[i] * weight_bits / 8;
+    pieces.piece[i].expert_bytes = rows[i] * row_bytes[i];
+    pieces.piece[3 + i].source = static_cast<const uint8_t*>(scales[i]);
+    row_bytes[3 + i] = columns[i] / kBlock * scale_bytes;
+    pieces.piece[3 + i].expert_bytes = rows[i] * row_bytes[3 + i];
+    if (compact) {
+      pieces.piece[6 + i].source = static_cast<const uint8_t*>(maxima[i]);
+      row_bytes[6 + i] = sizeof(uint16_t);
+      pieces.piece[6 + i].expert_bytes = rows[i] * row_bytes[6 + i];
+    }
+  }
+  uint64_t offset = kStageHeaderBytes;
+  uint64_t words = 0;
+  for (int p = 0; p < kStagePieces; ++p) {
+    StagePiece& piece = pieces.piece[p];
+    // The dims are multiples of 32: an expert's bytes of a piece are whole
+    // words.
+    if (piece.expert_bytes % 16 != 0 ||
+        row_bytes[p] > std::numeric_limits<uint32_t>::max()) {
+      return pieces;
+    }
+    piece.dest = offset;
+    piece.first_word = static_cast<uint32_t>(words);
+    piece.row_bytes = static_cast<uint32_t>(row_bytes[p]);
+    words += piece.expert_bytes / 16;
+    offset += RoundUp256(static_cast<size_t>(slots) * piece.expert_bytes);
+    if (words > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+      return pieces;
+    }
+  }
+  pieces.words = static_cast<uint32_t>(words);
+  pieces.experts = shape.experts;
+  pieces.expert_major = arena.expert_major != 0 ? 1 : 0;
+  *bytes = static_cast<size_t>(offset);
+  return pieces;
+}
+
 }  // namespace
 }  // namespace litert::nvidia::int4_block
 
@@ -3559,6 +3843,224 @@ extern "C" cudaError_t LiteRtNvidiaLaunchMoeInt4BlockLogitsFp32(
                          logits_stride, renormalize, select_bf16_prob,
                          /*logits_fp32=*/1, per_expert_scale, workspace, output,
                          stream);
+}
+
+extern "C" size_t LiteRtNvidiaMoeStageBytes(const LiteRtNvidiaMoeShape* shape,
+                                            const LiteRtNvidiaMoeArena* arena,
+                                            int32_t slots) {
+  if (shape == nullptr || arena == nullptr) return 0;
+  size_t bytes = 0;
+  litert::nvidia::int4_block::LayoutStage(*shape, *arena, slots, &bytes);
+  return bytes;
+}
+
+extern "C" bool LiteRtNvidiaMoeStagedSupports(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
+    const LiteRtNvidiaMoeStage* stage) {
+  using namespace litert::nvidia::int4_block;
+  if (arena == nullptr || stage == nullptr || stage->buffer == nullptr ||
+      reinterpret_cast<uintptr_t>(stage->buffer) % 256 != 0 ||
+      !LiteRtNvidiaMoeSupports(shape) ||
+      shape->rows > kLiteRtNvidiaInt4BlockGemvMaxRows) {
+    return false;
+  }
+  if (LiteRtNvidiaMoeStageBytes(shape, arena, stage->slots) == 0) return false;
+  // The pieces a stage copies, and none of the launches' that take more than
+  // the experts.
+  if (arena->gate == nullptr || arena->up == nullptr ||
+      arena->down == nullptr || arena->gate_scales == nullptr ||
+      arena->up_scales == nullptr || arena->down_scales == nullptr ||
+      (arena->compact_scales != 0 &&
+       (arena->gate_scale_max == nullptr || arena->up_scale_max == nullptr ||
+        arena->down_scale_max == nullptr)) ||
+      arena->router != nullptr || arena->router_scales != nullptr ||
+      arena->dense_gate_up != nullptr ||
+      arena->dense_gate_up_scales != nullptr ||
+      arena->dense_down != nullptr || arena->dense_down_scales != nullptr) {
+    return false;
+  }
+  if ((arena->hidden_rot_q1 != nullptr && arena->hidden_rot_q2 == nullptr) ||
+      (arena->hidden_rot_q2 != nullptr &&
+       !LiteRtNvidiaMoeHiddenRotationSupports(shape->hidden_dim,
+                                              arena->hidden_rot_d))) {
+    return false;
+  }
+  // INT4 rows grouped by expert multiply on the tensor cores, which a row
+  // alone does not: that launch keeps its kernels.
+  return !(Int4Experts(*arena) && GroupsRows(*shape, *arena));
+}
+
+namespace {
+
+// The staged launch of both forms: `logits` null, the rows routed by
+// top_indices and top_weights; otherwise by the logits.
+cudaError_t LaunchMoeStaged(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
+    const LiteRtNvidiaMoeStage* stage, const void* activation,
+    const int32_t* top_indices, const float* top_weights, const void* logits,
+    int32_t logits_offset, int32_t logits_stride, int renormalize,
+    int select_bf16_prob, int logits_fp32, const float* per_expert_scale,
+    void* workspace, void* output, cudaStream_t stream) {
+  using namespace litert::nvidia::int4_block;
+  if (!LiteRtNvidiaMoeStagedSupports(shape, arena, stage) ||
+      activation == nullptr || per_expert_scale == nullptr ||
+      workspace == nullptr || output == nullptr) {
+    return cudaErrorInvalidValue;
+  }
+  if (logits == nullptr) {
+    if (top_indices == nullptr || top_weights == nullptr) {
+      return cudaErrorInvalidValue;
+    }
+  } else if (logits_offset < 0 || logits_stride < shape->experts ||
+             logits_offset > logits_stride - shape->experts) {
+    return cudaErrorInvalidValue;
+  }
+  size_t stage_bytes = 0;
+  StagePieces pieces = LayoutStage(*shape, *arena, stage->slots, &stage_bytes);
+  if (stage_bytes == 0) return cudaErrorInvalidValue;
+  for (int p = 0; p < kStagePieces; ++p) {
+    StagePiece& piece = pieces.piece[p];
+    piece.wordwise =
+        piece.expert_bytes != 0 &&
+                reinterpret_cast<uintptr_t>(piece.source) % 16 == 0 &&
+                (pieces.expert_major != 0 || piece.row_bytes % 16 == 0)
+            ? 1
+            : 0;
+  }
+  char* const buffer = static_cast<char*>(stage->buffer);
+  auto* const header = reinterpret_cast<StageHeader*>(buffer);
+  const auto* const slot_of = reinterpret_cast<const int32_t*>(
+      buffer + offsetof(StageHeader, slot_of));
+  const auto* const slot_scale = reinterpret_cast<const float*>(
+      buffer + offsetof(StageHeader, slot_scale));
+  auto* const route_index =
+      reinterpret_cast<int32_t*>(buffer + offsetof(StageHeader, route_index));
+  auto* const route_weight =
+      reinterpret_cast<float*>(buffer + offsetof(StageHeader, route_weight));
+  // The stage as the arena of a row's launch: its slots are the experts.
+  LiteRtNvidiaMoeArena view = {};
+  const auto piece_at = [&](int p) {
+    return pieces.piece[p].expert_bytes != 0
+               ? static_cast<const void*>(buffer + pieces.piece[p].dest)
+               : nullptr;
+  };
+  view.gate = static_cast<const uint8_t*>(piece_at(0));
+  view.up = static_cast<const uint8_t*>(piece_at(1));
+  view.down = static_cast<const uint8_t*>(piece_at(2));
+  view.gate_scales = piece_at(3);
+  view.up_scales = piece_at(4);
+  view.down_scales = piece_at(5);
+  view.gate_scale_max = piece_at(6);
+  view.up_scale_max = piece_at(7);
+  view.down_scale_max = piece_at(8);
+  view.compact_scales = arena->compact_scales;
+  view.expert_major = 1;
+  view.hidden_rot_q2 = arena->hidden_rot_q2;
+  view.hidden_rot_q1 = arena->hidden_rot_q1;
+  view.hidden_rot_d = arena->hidden_rot_d;
+  view.weight_bits = arena->weight_bits;
+  view.centered = arena->centered;
+  LiteRtNvidiaMoeShape row_shape = *shape;
+  row_shape.rows = 1;
+  row_shape.experts = stage->slots;
+  // A row's launch fits the workspace of the rows' (fewer rows and experts).
+  if (LayoutWorkspace(row_shape).total > LayoutWorkspace(*shape).total) {
+    return cudaErrorInvalidValue;
+  }
+  const dim3 gather_grid((pieces.words + kStageBlockWords - 1) /
+                             kStageBlockWords,
+                         stage->slots);
+  const size_t row_bytes =
+      static_cast<size_t>(shape->model_dim) * sizeof(uint16_t);
+  // Each row is its own launch over what its plan staged, so its bits are
+  // the ones the row gets alone; the next row's plan may give its slots away.
+  for (int r = 0; r < shape->rows; ++r) {
+    const int32_t* indices = nullptr;
+    const float* weights = nullptr;
+    if (logits != nullptr) {
+      // The row's routing as the folded routing of the hidden kernels takes
+      // it (RouteRow), into the header.
+      const size_t first = static_cast<size_t>(r) * logits_stride;
+      const void* row_logits =
+          logits_fp32 != 0
+              ? static_cast<const void*>(static_cast<const float*>(logits) +
+                                         first)
+              : static_cast<const void*>(
+                    static_cast<const uint16_t*>(logits) + first);
+      LaunchRouteSelectKernel(row_logits, logits_fp32, /*rows=*/1,
+                              shape->experts, shape->top_k, renormalize,
+                              logits_offset, logits_stride, select_bf16_prob,
+                              route_index, route_weight, stream);
+      indices = route_index;
+      weights = route_weight;
+    } else {
+      indices = top_indices + static_cast<size_t>(r) * shape->top_k;
+      weights = top_weights + static_cast<size_t>(r) * shape->top_k;
+    }
+    MoeStagePlanKernel<<<1, kWarpSize, 0, stream>>>(
+        indices, per_expert_scale, shape->top_k, shape->experts, stage->slots,
+        stage->sticky, header);
+    MoeStageGatherKernel<<<gather_grid, kStageThreads, 0, stream>>>(
+        pieces, static_cast<uint8_t*>(stage->buffer));
+    cudaError_t status = cudaPeekAtLastError();
+    if (status != cudaSuccess) return status;
+    status = LaunchMoeChecked(
+        &row_shape, &view, static_cast<const char*>(activation) + r * row_bytes,
+        slot_of, weights, slot_scale, /*norm_scale=*/nullptr, 0.0f, workspace,
+        static_cast<char*>(output) + r * row_bytes, stream);
+    if (status != cudaSuccess) return status;
+  }
+  return cudaSuccess;
+}
+
+}  // namespace
+
+extern "C" cudaError_t LiteRtNvidiaLaunchMoeInt4BlockStaged(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
+    const LiteRtNvidiaMoeStage* stage, const void* activation,
+    const int32_t* top_indices, const float* top_weights,
+    const float* per_expert_scale, void* workspace, void* output,
+    cudaStream_t stream) {
+  if (top_indices == nullptr || top_weights == nullptr) {
+    return cudaErrorInvalidValue;
+  }
+  return LaunchMoeStaged(shape, arena, stage, activation, top_indices,
+                         top_weights, /*logits=*/nullptr, 0, 0, 0, 0, 0,
+                         per_expert_scale, workspace, output, stream);
+}
+
+extern "C" cudaError_t LiteRtNvidiaLaunchMoeInt4BlockLogitsStaged(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
+    const LiteRtNvidiaMoeStage* stage, const void* activation,
+    const void* logits, int32_t logits_offset, int32_t logits_stride,
+    int renormalize, int select_bf16_prob, int logits_fp32,
+    const float* per_expert_scale, void* workspace, void* output,
+    cudaStream_t stream) {
+  if (logits == nullptr) return cudaErrorInvalidValue;
+  return LaunchMoeStaged(shape, arena, stage, activation, nullptr, nullptr,
+                         logits, logits_offset, logits_stride, renormalize,
+                         select_bf16_prob, logits_fp32, per_expert_scale,
+                         workspace, output, stream);
+}
+
+extern "C" cudaError_t LiteRtNvidiaMoeStageCounters(
+    const LiteRtNvidiaMoeStage* stage, uint64_t* hits, uint64_t* copies) {
+  using namespace litert::nvidia::int4_block;
+  if (stage == nullptr || stage->buffer == nullptr || hits == nullptr ||
+      copies == nullptr) {
+    return cudaErrorInvalidValue;
+  }
+  cudaError_t status = cudaDeviceSynchronize();
+  if (status != cudaSuccess) return status;
+  uint64_t counters[2] = {0, 0};
+  status = cudaMemcpy(
+      counters,
+      static_cast<const char*>(stage->buffer) + offsetof(StageHeader, hits),
+      sizeof(counters), cudaMemcpyDeviceToHost);
+  if (status != cudaSuccess) return status;
+  *hits = counters[0];
+  *copies = counters[1];
+  return cudaSuccess;
 }
 
 namespace {
