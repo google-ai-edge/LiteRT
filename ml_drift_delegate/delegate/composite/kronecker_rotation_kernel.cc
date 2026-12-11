@@ -1,0 +1,785 @@
+// Copyright 2026 Google LLC.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "ml_drift_delegate/delegate/composite/kronecker_rotation_kernel.h"
+
+#include <algorithm>
+#include <any>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/status_macros.h"  // from @com_google_absl
+#include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "ml_drift/common/data_type.h"  // from @ml_drift
+#include "ml_drift/common/gpu_info.h"  // from @ml_drift
+#include "ml_drift/common/gpu_model_builder.h"  // from @ml_drift
+#include "ml_drift/common/ir_model.h"  // from @ml_drift
+#include "ml_drift/common/kernel_info.h"  // from @ml_drift
+#include "ml_drift/common/model.h"  // from @ml_drift
+#include "ml_drift/common/shape.h"  // from @ml_drift
+#include "ml_drift/common/task/gpu_operation.h"  // from @ml_drift
+#include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
+#include "ml_drift/common/task/tuning_type.h"  // from @ml_drift
+#include "ml_drift/common/tensor.h"  // from @ml_drift
+#include "ml_drift/common/types.h"  // from @ml_drift
+
+namespace litert::ml_drift {
+namespace {
+
+using ::ml_drift::Axis;
+using ::ml_drift::BHWC;
+using ::ml_drift::GpuInfo;
+using ::ml_drift::GpuModelBuilder;
+using ::ml_drift::GPUOperation;
+using ::ml_drift::int3;
+using ::ml_drift::KernelInfo;
+using ::ml_drift::TensorDescriptor;
+using ::ml_drift::TensorFloat32;
+using ::ml_drift::TuningType;
+
+// Conservative shared-memory cap (8 KiB = 512 float4s) so the fused kernel
+// fits within WebGPU's 16 KiB minimum workgroup storage limit while keeping
+// high occupancy on 32 KiB Apple Silicon / mobile GPUs.
+constexpr int kMaxFusedSmemBytes = 8192;
+constexpr int kMaxFusedOuterSize = 256;
+constexpr int kMaxTokensPerWg = 8;
+
+// Lays out the `[inner_size, inner_size]` matrix of the inner stage as
+// `BHWC(1, inner_size / 4, inner_size, 4)`: the texel at
+// `(x = input channel, y = output slice)` holds the weights of that input
+// channel for the 4 output channels of the slice, so the kernel accumulates a
+// whole output slice from one uniform read per input channel.
+TensorFloat32 MakeInnerStageWeights(int inner_size,
+                                    const std::vector<float>& weights) {
+  TensorFloat32 tensor;
+  tensor.shape = BHWC(1, inner_size / 4, inner_size, 4);
+  tensor.data.resize(tensor.shape.DimensionsProduct());
+  for (int out_slice = 0; out_slice < inner_size / 4; ++out_slice) {
+    for (int in_channel = 0; in_channel < inner_size; ++in_channel) {
+      for (int lane = 0; lane < 4; ++lane) {
+        const int out_channel = 4 * out_slice + lane;
+        tensor.data[(static_cast<size_t>(out_slice) * inner_size + in_channel) *
+                        4 +
+                    lane] =
+            weights[static_cast<size_t>(out_channel) * inner_size + in_channel];
+      }
+    }
+  }
+  return tensor;
+}
+
+// Lays out the `[outer_size, outer_size]` matrix of the outer stage as
+// `BHWC(1, 1, outer_size, outer_size)`: row `x` holds the weights of output
+// block `x`, 4 input blocks per slice.
+TensorFloat32 MakeOuterStageWeights(int outer_size,
+                                    const std::vector<float>& weights) {
+  TensorFloat32 tensor;
+  tensor.shape = BHWC(1, 1, outer_size, outer_size);
+  tensor.data = weights;
+  return tensor;
+}
+
+int SafeLimit(int reported, int fallback) {
+  return reported > 0 ? reported : fallback;
+}
+
+uint32_t SafeGroupLimit(uint32_t reported, uint32_t fallback) {
+  return reported > 0 ? reported : fallback;
+}
+
+// Work groups that a kernel whose code is generated for exactly
+// `work_group_size` (it indexes by local id or uses work group memory, so it
+// cannot shrink) offers for dispatch. When the compiled kernel supports fewer
+// threads per work group, this is no dispatch, which fails tuning with an
+// error, rather than a work group that the kernel cannot be launched with.
+std::vector<int3> FixedWorkGroupIfSupported(const int3& work_group_size,
+                                            const KernelInfo& kernel_info) {
+  if (kernel_info.max_work_group_size > 0 &&
+      work_group_size.x * work_group_size.y * work_group_size.z >
+          kernel_info.max_work_group_size) {
+    return {};
+  }
+  return {work_group_size};
+}
+
+int ChooseTokensPerTile(int total_tokens, int max_tokens_allowed) {
+  int t = std::min(kMaxTokensPerWg, std::max(1, max_tokens_allowed));
+  while (t > 1 && t > total_tokens) {
+    t /= 2;
+  }
+  return t;
+}
+
+// Emits coordinate decoding from a linear token index `tok_var` in
+// `[0, total_tokens)` into `X_k`, `Y_k` (and `B_k` if `has_batch`).
+void AppendTokenCoords(std::string* c, int k, const std::string& tok_var,
+                       const BHWC& shape, bool has_batch) {
+  if (shape.b == 1 && shape.h == 1) {
+    absl::StrAppend(c, "  int X", k, " = ", tok_var, ";\n");
+    if (has_batch) {
+      absl::StrAppend(c, "  int B", k, " = 0;\n");
+    }
+    return;
+  }
+  if (shape.b == 1) {
+    absl::StrAppend(c, "  int Y", k, " = ", tok_var, " / args.src_w;\n");
+    absl::StrAppend(c, "  int X", k, " = ", tok_var, " - Y", k,
+                    " * args.src_w;\n");
+    if (has_batch) {
+      absl::StrAppend(c, "  int B", k, " = 0;\n");
+    }
+    return;
+  }
+  absl::StrAppend(c, "  int B", k, " = ", tok_var, " % args.src_b;\n");
+  absl::StrAppend(c, "  int rem", k, " = ", tok_var, " / args.src_b;\n");
+  absl::StrAppend(c, "  int Y", k, " = rem", k, " / args.src_w;\n");
+  absl::StrAppend(c, "  int X", k, " = rem", k, " - Y", k, " * args.src_w;\n");
+}
+
+std::string TokenCoordArgs(int k, const BHWC& shape) {
+  std::string y = (shape.b == 1 && shape.h == 1) ? "0" : absl::StrCat("Y", k);
+  return absl::StrCat("X", k, ", ", y);
+}
+
+std::string TokenBatchSuffix(int k, bool has_batch) {
+  return has_batch ? absl::StrCat(", B", k) : "";
+}
+
+struct FusedKernelConfig {
+  bool supported = false;
+  int slices_per_wg = 1;
+  int tokens_per_wg = 1;
+  int num_slice_groups = 0;
+  int num_token_tiles = 0;
+};
+
+FusedKernelConfig ChooseFusedKernelConfig(const BHWC& shape, int inner_size,
+                                          int outer_size,
+                                          const GpuInfo& gpu_info) {
+  FusedKernelConfig cfg;
+  const int max_wg_x = SafeLimit(gpu_info.GetMaxWorkGroupSizeForX(), 256);
+  const int max_wg_y = SafeLimit(gpu_info.GetMaxWorkGroupSizeForY(), 256);
+  const int max_wg_total = SafeLimit(gpu_info.GetMaxWorkGroupTotalSize(), 256);
+  const uint32_t max_groups_x =
+      SafeGroupLimit(gpu_info.GetMaxWorkGroupsCountForX(), 65535u);
+  const uint32_t max_groups_y =
+      SafeGroupLimit(gpu_info.GetMaxWorkGroupsCountForY(), 65535u);
+
+  const int block_slices = inner_size / 4;
+  if (outer_size < 4 || outer_size % 4 != 0 ||
+      outer_size > kMaxFusedOuterSize || outer_size > max_wg_x ||
+      outer_size > max_wg_total || outer_size * 16 > kMaxFusedSmemBytes) {
+    return cfg;
+  }
+
+  // Pack multiple output column slices into one workgroup when `outer_size` is
+  // smaller than a 32-lane SIMDgroup (e.g., `outer_size == 16`), so we do not
+  // waste half a SIMDgroup.
+  int slices_per_wg = 1;
+  while (outer_size * slices_per_wg < 32 &&
+         block_slices % (slices_per_wg * 2) == 0 &&
+         slices_per_wg * 2 <= max_wg_y &&
+         outer_size * (slices_per_wg * 2) <= max_wg_total &&
+         slices_per_wg * 2 * outer_size * 16 <= kMaxFusedSmemBytes) {
+    slices_per_wg *= 2;
+  }
+
+  const int64_t total_tokens_64 =
+      static_cast<int64_t>(shape.b) * shape.h * shape.w;
+  if (total_tokens_64 <= 0 ||
+      total_tokens_64 > std::numeric_limits<int>::max()) {
+    return cfg;
+  }
+  const int total_tokens = static_cast<int>(total_tokens_64);
+  const int max_tokens_by_smem =
+      kMaxFusedSmemBytes / (slices_per_wg * outer_size * 16);
+  const int tokens_per_wg =
+      ChooseTokensPerTile(total_tokens, max_tokens_by_smem);
+
+  const int num_slice_groups =
+      (block_slices + slices_per_wg - 1) / slices_per_wg;
+  const int num_token_tiles =
+      (total_tokens + tokens_per_wg - 1) / tokens_per_wg;
+  if (static_cast<uint32_t>(num_slice_groups) > max_groups_x ||
+      static_cast<uint32_t>(num_token_tiles) > max_groups_y) {
+    return cfg;
+  }
+
+  cfg.supported = true;
+  cfg.slices_per_wg = slices_per_wg;
+  cfg.tokens_per_wg = tokens_per_wg;
+  cfg.num_slice_groups = num_slice_groups;
+  cfg.num_token_tiles = num_token_tiles;
+  return cfg;
+}
+
+// Single-dispatch fused 2-stage Kronecker rotation:
+//   Y = rot_outer @ (X @ rot_inner^T)
+//
+// Each workgroup computes `slices_per_wg` output column slices across ALL
+// `outer_size` outer blocks for a tile of `tokens_per_wg` tokens:
+//   - `local_id<0>` = `tid_r` in `[0, outer_size)`
+//   - `local_id<1>` = `tid_s` in `[0, slices_per_wg)`
+//   - `group_id<0>` = `slice_group` in `[0, num_slice_groups)`
+//   - `group_id<1>` = `token_tile` in `[0, num_token_tiles)`
+//
+// Stage 1 accumulates `T[k, tid_r, s_out]` in FP32 while uniformly broadcasting
+// `inner_weights` across all `outer_size` threads and reusing each weight read
+// across all `tokens_per_wg` tokens, then writes `T` to `__local float4 smem`.
+// After one workgroup barrier (in unconditionally uniform control flow for
+// WebGPU WGSL), Stage 2 reads `outer_weights` coalesced across `tid_r` and
+// broadcasts `smem` with zero bank conflicts, writing `dst` directly in its
+// original `[..., C]` shape.
+class KroneckerRotationFusedOp : public GPUOperation {
+ public:
+  KroneckerRotationFusedOp(const BHWC& shape, int inner_size, int outer_size,
+                           const FusedKernelConfig& cfg, bool has_batch)
+      : outer_size_(outer_size), cfg_(cfg) {
+    tensor_to_grid_ = ::ml_drift::TensorToGrid::kCustom;
+    work_group_size_ = int3(outer_size, cfg.slices_per_wg, 1);
+
+    const int total_tokens = shape.b * shape.h * shape.w;
+    args_.AddInt("total_tokens", total_tokens);
+    if (!(shape.b == 1 && shape.h == 1)) {
+      args_.AddInt("src_w", shape.w);
+    }
+    if (shape.b > 1) {
+      args_.AddInt("src_b", shape.b);
+    }
+    code_ = GenerateCode(shape, inner_size, outer_size, cfg, has_batch);
+  }
+
+  int3 GetGridSize() const override {
+    return int3(outer_size_ * cfg_.num_slice_groups,
+                cfg_.slices_per_wg * cfg_.num_token_tiles, 1);
+  }
+
+  std::vector<int3> GetPossibleKernelWorkGroups(
+      TuningType, const GpuInfo&,
+      const KernelInfo& kernel_info) const override {
+    return FixedWorkGroupIfSupported(work_group_size_, kernel_info);
+  }
+
+ private:
+  static std::string GenerateCode(const BHWC& shape, int inner_size,
+                                  int outer_size, const FusedKernelConfig& cfg,
+                                  bool has_batch) {
+    const int block_slices = inner_size / 4;
+    const int t_tile = cfg.tokens_per_wg;
+    const int smem_size = cfg.slices_per_wg * t_tile * outer_size;
+
+    std::string c = "MAIN_FUNCTION($0) {\n";
+    absl::StrAppend(&c, "  __local float4 smem[", smem_size, "];\n");
+    c += "  int tid_r = ucl::GetLocalId<0>();\n";
+    if (cfg.slices_per_wg > 1) {
+      c += "  int tid_s = ucl::GetLocalId<1>();\n";
+      absl::StrAppend(&c, "  int s_out = ucl::GetGroupId<0>() * ",
+                      cfg.slices_per_wg, " + tid_s;\n");
+    } else {
+      c += "  int s_out = ucl::GetGroupId<0>();\n";
+    }
+    absl::StrAppend(&c, "  int safe_s_out = min(s_out, ", block_slices - 1,
+                    ");\n");
+    absl::StrAppend(&c, "  int tok_base = ucl::GetGroupId<1>() * ", t_tile,
+                    ";\n");
+    for (int k = 0; k < t_tile; ++k) {
+      absl::StrAppend(&c, "  int tok", k, " = min(tok_base + ", k,
+                      ", args.total_tokens - 1);\n");
+      AppendTokenCoords(&c, k, absl::StrCat("tok", k), shape, has_batch);
+    }
+
+    // Stage 1: inner block rotation T = X @ R_d^T.
+    for (int k = 0; k < t_tile; ++k) {
+      absl::StrAppend(&c, "  float4 acc", k, " = ucl::Init<float4>(0.0f);\n");
+    }
+    absl::StrAppend(&c, "  int src_slice_base = tid_r * ", block_slices, ";\n");
+    absl::StrAppend(&c, "  for (int i = 0; i < ", block_slices, "; ++i) {\n");
+    c += "    int in_c = 4 * i;\n";
+    for (int lane = 0; lane < 4; ++lane) {
+      absl::StrAppend(&c, "    float4 w", lane,
+                      " = ucl::Convert<float4>(args.inner_weights.Read(in_c + ",
+                      lane, ", safe_s_out, 0));\n");
+    }
+    c += "    int s_in = src_slice_base + i;\n";
+    for (int k = 0; k < t_tile; ++k) {
+      absl::StrAppend(&c, "    {\n");
+      absl::StrAppend(&c,
+                      "      float4 v = ucl::Convert<float4>("
+                      "args.src_tensor.Read(",
+                      TokenCoordArgs(k, shape), ", s_in",
+                      TokenBatchSuffix(k, has_batch), "));\n");
+      absl::StrAppend(&c, "      acc", k, " += ucl::Init<float4>(v.x) * w0;\n");
+      absl::StrAppend(&c, "      acc", k, " += ucl::Init<float4>(v.y) * w1;\n");
+      absl::StrAppend(&c, "      acc", k, " += ucl::Init<float4>(v.z) * w2;\n");
+      absl::StrAppend(&c, "      acc", k, " += ucl::Init<float4>(v.w) * w3;\n");
+      absl::StrAppend(&c, "    }\n");
+    }
+    c += "  }\n";
+
+    // Store Stage 1 outputs to shared memory and synchronize all threads.
+    if (cfg.slices_per_wg > 1) {
+      absl::StrAppend(&c, "  int smem_slice_base = tid_s * ",
+                      t_tile * outer_size, ";\n");
+    }
+    const std::string smem_prefix =
+        cfg.slices_per_wg > 1 ? "smem_slice_base + " : "";
+    for (int k = 0; k < t_tile; ++k) {
+      absl::StrAppend(&c, "  smem[", smem_prefix, k * outer_size,
+                      " + tid_r] = acc", k, ";\n");
+    }
+    c += "  ucl::SyncThreads<WorkGroup, Local>();\n";
+
+    // Stage 2: outer block rotation Y = R_m @ T from shared memory.
+    for (int k = 0; k < t_tile; ++k) {
+      absl::StrAppend(&c, "  float4 out", k, " = ucl::Init<float4>(0.0f);\n");
+    }
+    absl::StrAppend(&c, "  for (int j = 0; j < ", outer_size / 4, "; ++j) {\n");
+    c += "    float4 rw = "
+         "ucl::Convert<float4>(args.outer_weights.Read(tid_r, 0, j));\n";
+    c += "    int r0 = 4 * j;\n";
+    for (int k = 0; k < t_tile; ++k) {
+      absl::StrAppend(&c, "    {\n");
+      absl::StrAppend(&c, "      int sb = ", smem_prefix, k * outer_size,
+                      " + r0;\n");
+      absl::StrAppend(&c, "      out", k,
+                      " += ucl::Init<float4>(rw.x) * smem[sb + 0];\n");
+      absl::StrAppend(&c, "      out", k,
+                      " += ucl::Init<float4>(rw.y) * smem[sb + 1];\n");
+      absl::StrAppend(&c, "      out", k,
+                      " += ucl::Init<float4>(rw.z) * smem[sb + 2];\n");
+      absl::StrAppend(&c, "      out", k,
+                      " += ucl::Init<float4>(rw.w) * smem[sb + 3];\n");
+      absl::StrAppend(&c, "    }\n");
+    }
+    c += "  }\n";
+
+    // Write rotated outputs in original `[..., C]` layout.
+    absl::StrAppend(&c, "  if (s_out < ", block_slices, ") {\n");
+    c += "    int dst_s = src_slice_base + s_out;\n";
+    for (int k = 0; k < t_tile; ++k) {
+      absl::StrAppend(&c, "    if (tok_base + ", k,
+                      " < args.total_tokens) {\n");
+      // `Write` takes a plain identifier: a linked elementwise operation
+      // derives the name of its output variable from this argument.
+      absl::StrAppend(&c,
+                      "      args.dst_tensor::type res = "
+                      "ucl::Convert<args.dst_tensor::type>(out",
+                      k, ");\n");
+      absl::StrAppend(&c, "      args.dst_tensor.Write(res, ",
+                      TokenCoordArgs(k, shape), ", dst_s",
+                      TokenBatchSuffix(k, has_batch), ");\n");
+      c += "    }\n";
+    }
+    c += "  }\n";
+    c += "}\n";
+    return c;
+  }
+
+  int outer_size_;
+  FusedKernelConfig cfg_;
+};
+
+// Token-tiled single-stage inner rotation: Y = X @ rot_inner^T.
+// Used for 1-stage (R1-only) rotations and as Stage 1 of the 2-dispatch
+// fallback when `outer_size` exceeds device workgroup / shared-memory limits.
+class KroneckerRotationInnerOp : public GPUOperation {
+ public:
+  KroneckerRotationInnerOp(const BHWC& shape, int inner_size, int outer_size,
+                           int tokens_per_thread, int num_token_tiles,
+                           const int3& work_group_size, bool has_batch)
+      : total_slices_(outer_size * (inner_size / 4)),
+        num_token_tiles_(num_token_tiles) {
+    tensor_to_grid_ = ::ml_drift::TensorToGrid::kCustom;
+    work_group_size_ = work_group_size;
+
+    const int total_tokens = shape.b * shape.h * shape.w;
+    args_.AddInt("total_tokens", total_tokens);
+    if (!(shape.b == 1 && shape.h == 1)) {
+      args_.AddInt("src_w", shape.w);
+    }
+    if (shape.b > 1) {
+      args_.AddInt("src_b", shape.b);
+    }
+    code_ = GenerateCode(shape, inner_size, outer_size, tokens_per_thread,
+                         has_batch);
+  }
+
+  int3 GetGridSize() const override {
+    return int3(total_slices_, num_token_tiles_, 1);
+  }
+
+  std::vector<int3> GetPossibleKernelWorkGroups(
+      TuningType, const GpuInfo&,
+      const KernelInfo& kernel_info) const override {
+    // The kernel only uses global ids with bounds checks, so its work group
+    // shrinks along X to fit the limit of the compiled kernel.
+    int3 work_group_size = work_group_size_;
+    if (kernel_info.max_work_group_size > 0) {
+      const int max_x = kernel_info.max_work_group_size /
+                        (work_group_size.y * work_group_size.z);
+      if (max_x < 1) {
+        return {};
+      }
+      work_group_size.x = std::min(work_group_size.x, max_x);
+    }
+    return {work_group_size};
+  }
+
+ private:
+  static std::string GenerateCode(const BHWC& shape, int inner_size,
+                                  int outer_size, int t_tile, bool has_batch) {
+    const int block_slices = inner_size / 4;
+    const int total_slices = outer_size * block_slices;
+    std::string c = "MAIN_FUNCTION($0) {\n";
+    c += "  int S = ucl::GetGlobalId<0>();\n";
+    c += "  int t_tile = ucl::GetGlobalId<1>();\n";
+    absl::StrAppend(&c, "  int tok_base = t_tile * ", t_tile, ";\n");
+    absl::StrAppend(&c, "  if (S >= ", total_slices,
+                    " || tok_base >= args.total_tokens) return;\n");
+    for (int k = 0; k < t_tile; ++k) {
+      absl::StrAppend(&c, "  int tok", k, " = min(tok_base + ", k,
+                      ", args.total_tokens - 1);\n");
+      AppendTokenCoords(&c, k, absl::StrCat("tok", k), shape, has_batch);
+    }
+    absl::StrAppend(&c, "  int block_start = (S / ", block_slices, ") * ",
+                    block_slices, ";\n");
+    c += "  int out_slice = S - block_start;\n";
+    for (int k = 0; k < t_tile; ++k) {
+      absl::StrAppend(&c, "  float4 acc", k, " = ucl::Init<float4>(0.0f);\n");
+    }
+    absl::StrAppend(&c, "  for (int i = 0; i < ", block_slices, "; ++i) {\n");
+    c += "    int in_c = 4 * i;\n";
+    for (int lane = 0; lane < 4; ++lane) {
+      absl::StrAppend(&c, "    float4 w", lane,
+                      " = ucl::Convert<float4>(args.weights.Read(in_c + ", lane,
+                      ", out_slice, 0));\n");
+    }
+    c += "    int s_in = block_start + i;\n";
+    for (int k = 0; k < t_tile; ++k) {
+      absl::StrAppend(&c, "    {\n");
+      absl::StrAppend(&c,
+                      "      float4 v = ucl::Convert<float4>("
+                      "args.src_tensor.Read(",
+                      TokenCoordArgs(k, shape), ", s_in",
+                      TokenBatchSuffix(k, has_batch), "));\n");
+      absl::StrAppend(&c, "      acc", k, " += ucl::Init<float4>(v.x) * w0;\n");
+      absl::StrAppend(&c, "      acc", k, " += ucl::Init<float4>(v.y) * w1;\n");
+      absl::StrAppend(&c, "      acc", k, " += ucl::Init<float4>(v.z) * w2;\n");
+      absl::StrAppend(&c, "      acc", k, " += ucl::Init<float4>(v.w) * w3;\n");
+      absl::StrAppend(&c, "    }\n");
+    }
+    c += "  }\n";
+    for (int k = 0; k < t_tile; ++k) {
+      absl::StrAppend(&c, "  if (tok_base + ", k, " < args.total_tokens) {\n");
+      // `Write` takes a plain identifier: a linked elementwise operation
+      // derives the name of its output variable from this argument.
+      absl::StrAppend(&c,
+                      "    args.dst_tensor::type res = "
+                      "ucl::Convert<args.dst_tensor::type>(acc",
+                      k, ");\n");
+      absl::StrAppend(&c, "    args.dst_tensor.Write(res, ",
+                      TokenCoordArgs(k, shape), ", S",
+                      TokenBatchSuffix(k, has_batch), ");\n");
+      c += "  }\n";
+    }
+    c += "}\n";
+    return c;
+  }
+
+  int total_slices_;
+  int num_token_tiles_;
+};
+
+// Fallback outer stage used only when `outer_size` exceeds fused workgroup or
+// shared-memory limits.
+std::string GenerateOuterFallbackCode(int inner_size, int outer_size,
+                                      bool has_batch) {
+  const int block_slices = inner_size / 4;
+  const std::string batch = has_batch ? ", B" : "";
+  std::string c = "MAIN_FUNCTION($0) {\n";
+  c += "  int linear_wb = ucl::GetGlobalId<0>();\n";
+  c += "  int Y = ucl::GetGlobalId<1>();\n";
+  c += "  int S = ucl::GetGlobalId<2>();\n";
+  if (has_batch) {
+    c += "  int X = linear_wb / args.dst_tensor.Batch();\n";
+    c += "  int B = linear_wb % args.dst_tensor.Batch();\n";
+  } else {
+    c += "  int X = linear_wb;\n";
+  }
+  c += "  if (X >= args.dst_tensor.Width() || Y >= args.dst_tensor.Height() || "
+       "S >= args.dst_tensor.Slices()) return;\n";
+  c += "  float4 acc = ucl::Init<float4>(0.0f);\n";
+  absl::StrAppend(&c, "  int out_block = S / ", block_slices, ";\n");
+  absl::StrAppend(&c, "  int in_slice = S - out_block * ", block_slices, ";\n");
+  absl::StrAppend(&c, "  for (int j = 0; j < ", outer_size / 4, "; ++j) {\n");
+  c += "    float4 w = "
+       "ucl::Convert<float4>(args.weights.Read(out_block, 0, j));\n";
+  absl::StrAppend(&c, "    int s0 = j * ", 4 * block_slices, " + in_slice;\n");
+  static constexpr const char* kLanes[] = {"x", "y", "z", "w"};
+  for (int lane = 0; lane < 4; ++lane) {
+    absl::StrAppend(&c, "    acc += ucl::Init<float4>(w.", kLanes[lane],
+                    ") * ucl::Convert<float4>(args.src_tensor.Read(X, Y, s0 + ",
+                    lane * block_slices, batch, "));\n");
+  }
+  c += "  }\n";
+  // `Write` takes a plain identifier: a linked elementwise operation derives
+  // the name of its output variable from this argument.
+  c += "  args.dst_tensor::type res = "
+       "ucl::Convert<args.dst_tensor::type>(acc);\n";
+  absl::StrAppend(&c, "  args.dst_tensor.Write(res, X, Y, S", batch, ");\n");
+  c += "}\n";
+  return c;
+}
+
+// Chooses the work group size of `KroneckerRotationInnerOp` for a grid of
+// `total_slices` x `num_token_tiles`. The kernel only uses global ids with
+// bounds checks, so the work group grows along Y when the device cannot launch
+// `num_token_tiles` work groups in that dimension.
+absl::StatusOr<int3> ChooseInnerWorkGroupSize(int total_slices,
+                                              int num_token_tiles,
+                                              const GpuInfo& gpu_info) {
+  const int wg_x =
+      std::min(32, SafeLimit(gpu_info.GetMaxWorkGroupSizeForX(), 32));
+  const int max_wg_y =
+      std::min(SafeLimit(gpu_info.GetMaxWorkGroupSizeForY(), 1),
+               SafeLimit(gpu_info.GetMaxWorkGroupTotalSize(), wg_x) / wg_x);
+  const uint32_t max_groups_x =
+      SafeGroupLimit(gpu_info.GetMaxWorkGroupsCountForX(), 65535u);
+  const uint32_t max_groups_y =
+      SafeGroupLimit(gpu_info.GetMaxWorkGroupsCountForY(), 65535u);
+
+  int wg_y = 1;
+  while (static_cast<uint32_t>((num_token_tiles + wg_y - 1) / wg_y) >
+             max_groups_y &&
+         wg_y * 2 <= max_wg_y) {
+    wg_y *= 2;
+  }
+  const int groups_x = (total_slices + wg_x - 1) / wg_x;
+  const int groups_y = (num_token_tiles + wg_y - 1) / wg_y;
+  if (static_cast<uint32_t>(groups_x) > max_groups_x ||
+      static_cast<uint32_t>(groups_y) > max_groups_y) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Kronecker rotation needs ", groups_x, " x ", groups_y,
+        " work groups, but the device supports at most ", max_groups_x, " x ",
+        max_groups_y, "."));
+  }
+  return int3(wg_x, wg_y, 1);
+}
+
+absl::Status ValidateAttributes(const BHWC& shape,
+                                const KroneckerRotationAttributes& attr) {
+  const bool has_outer = !attr.outer_weights.empty();
+  if (!IsKroneckerRotationSupported(shape, attr.inner_size, attr.outer_size,
+                                    has_outer)) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Kronecker rotation does not support inner_size=", attr.inner_size,
+        " and outer_size=", attr.outer_size, " on a tensor of shape [", shape.b,
+        ", ", shape.h, ", ", shape.w, ", ", shape.c, "]."));
+  }
+  const size_t inner_n = static_cast<size_t>(attr.inner_size);
+  if (attr.inner_weights.size() != inner_n * inner_n) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Kronecker rotation inner stage expects ", inner_n * inner_n,
+        " weights, but got ", attr.inner_weights.size(), "."));
+  }
+  if (has_outer) {
+    const size_t outer_n = static_cast<size_t>(attr.outer_size);
+    if (attr.outer_weights.size() != outer_n * outer_n) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Kronecker rotation outer stage expects ", outer_n * outer_n,
+          " weights, but got ", attr.outer_weights.size(), "."));
+    }
+  }
+  return absl::OkStatus();
+}
+
+absl::Status BuildKroneckerRotationGpuGraph(::ml_drift::ValueId input_id,
+                                            ::ml_drift::ValueId output_id,
+                                            const std::any& attributes,
+                                            GpuModelBuilder* model_builder) {
+  if (model_builder == nullptr) {
+    return absl::InvalidArgumentError("Null GpuModelBuilder.");
+  }
+  const auto* attr = std::any_cast<KroneckerRotationAttributes>(&attributes);
+  if (attr == nullptr) {
+    return absl::InvalidArgumentError("Invalid KroneckerRotationAttributes.");
+  }
+  ABSL_ASSIGN_OR_RETURN(auto src, model_builder->GetTensor(input_id));
+  ABSL_ASSIGN_OR_RETURN(auto dst,
+                        AddKroneckerRotation(model_builder, src, *attr));
+  return model_builder->UpdateOutputTensor(dst, output_id);
+}
+
+}  // namespace
+
+bool IsKroneckerRotationSupported(const BHWC& shape, int inner_size,
+                                  int outer_size, bool has_outer_stage) {
+  if (inner_size <= 0 || outer_size <= 0 || inner_size % 4 != 0) {
+    return false;
+  }
+  if (has_outer_stage && outer_size % 4 != 0) {
+    return false;
+  }
+  // The kernels index tokens (`B * H * W`) with `int`.
+  if (shape.b <= 0 || shape.h <= 0 || shape.w <= 0) {
+    return false;
+  }
+  const int64_t max_tokens = std::numeric_limits<int>::max();
+  const int64_t batch_rows = static_cast<int64_t>(shape.b) * shape.h;
+  if (batch_rows > max_tokens || batch_rows * shape.w > max_tokens) {
+    return false;
+  }
+  return static_cast<int64_t>(shape.c) ==
+         static_cast<int64_t>(inner_size) * outer_size;
+}
+
+bool ShouldUseKroneckerRotationKernels(const BHWC& shape, int inner_size,
+                                       int outer_size, bool has_outer_stage) {
+  return IsKroneckerRotationSupported(shape, inner_size, outer_size,
+                                      has_outer_stage);
+}
+
+absl::StatusOr<GpuModelBuilder::TensorHandle> AddKroneckerRotation(
+    GpuModelBuilder* model_builder, const GpuModelBuilder::TensorHandle& src,
+    const KroneckerRotationAttributes& attr) {
+  if (model_builder == nullptr) {
+    return absl::InvalidArgumentError("Null GpuModelBuilder.");
+  }
+  const BHWC shape = src.tensor_desc.GetBHWCShape();
+  ABSL_RETURN_IF_ERROR(ValidateAttributes(shape, attr));
+  // The rotation weights are uploaded with the data type of `src`, which is
+  // only converted correctly for these two types.
+  const ::ml_drift::DataType data_type = src.tensor_desc.GetDataType();
+  if (data_type != ::ml_drift::DataType::kFloat32 &&
+      data_type != ::ml_drift::DataType::kFloat16) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Kronecker rotation requires a float32 or float16 tensor, but got ",
+        ::ml_drift::ToString(data_type), "."));
+  }
+
+  const bool has_outer = !attr.outer_weights.empty();
+  const bool has_batch = src.tensor_desc.HasAxis(Axis::kBatch);
+  const GpuInfo& gpu_info = model_builder->gpu_info();
+
+  const GpuModelBuilder::TensorHandle inner_weights =
+      model_builder->AddConstantTensor(
+          MakeInnerStageWeights(attr.inner_size, attr.inner_weights),
+          src.tensor_desc.GetDataType());
+
+  TensorDescriptor dst_desc;
+  src.tensor_desc.CopyWithoutData(&dst_desc);
+  const GpuModelBuilder::TensorHandle dst = model_builder->AddTensor(dst_desc);
+
+  if (has_outer) {
+    const FusedKernelConfig cfg = ChooseFusedKernelConfig(
+        shape, attr.inner_size, attr.outer_size, gpu_info);
+    if (cfg.supported) {
+      const GpuModelBuilder::TensorHandle outer_weights =
+          model_builder->AddConstantTensor(
+              MakeOuterStageWeights(attr.outer_size, attr.outer_weights),
+              src.tensor_desc.GetDataType());
+      auto op = std::make_unique<KroneckerRotationFusedOp>(
+          shape, attr.inner_size, attr.outer_size, cfg, has_batch);
+      op->AddSrcTensor("src_tensor", src.tensor_desc);
+      op->AddSrcTensor("inner_weights", inner_weights.tensor_desc);
+      op->AddSrcTensor("outer_weights", outer_weights.tensor_desc);
+      op->AddDstTensor("dst_tensor", dst_desc);
+      op->flops_ = static_cast<uint64_t>(shape.DimensionsProduct()) * 2 *
+                   (attr.inner_size + attr.outer_size);
+      model_builder->AddGpuOperation({src, inner_weights, outer_weights}, {dst},
+                                     std::move(op), "kronecker_rotation_fused");
+      return dst;
+    }
+  }
+
+  // Single-stage inner rotation (or Stage 1 of the 2-dispatch fallback when
+  // `outer_size` exceeds device workgroup / shared-memory limits).
+  const int total_tokens = shape.b * shape.h * shape.w;
+  const int tokens_per_thread =
+      ChooseTokensPerTile(total_tokens, kMaxTokensPerWg);
+  const int num_token_tiles = total_tokens / tokens_per_thread +
+                              (total_tokens % tokens_per_thread != 0 ? 1 : 0);
+  ABSL_ASSIGN_OR_RETURN(
+      const int3 inner_work_group_size,
+      ChooseInnerWorkGroupSize(attr.outer_size * (attr.inner_size / 4),
+                               num_token_tiles, gpu_info));
+  const GpuModelBuilder::TensorHandle inner_dst =
+      has_outer ? model_builder->AddTensor(dst_desc) : dst;
+  auto inner_op = std::make_unique<KroneckerRotationInnerOp>(
+      shape, attr.inner_size, attr.outer_size, tokens_per_thread,
+      num_token_tiles, inner_work_group_size, has_batch);
+  inner_op->AddSrcTensor("src_tensor", src.tensor_desc);
+  inner_op->AddSrcTensor("weights", inner_weights.tensor_desc);
+  inner_op->AddDstTensor("dst_tensor", dst_desc);
+  inner_op->flops_ =
+      static_cast<uint64_t>(shape.DimensionsProduct()) * 2 * attr.inner_size;
+  model_builder->AddGpuOperation({src, inner_weights}, {inner_dst},
+                                 std::move(inner_op),
+                                 "kronecker_rotation_inner");
+  if (!has_outer) {
+    return dst;
+  }
+
+  // Stage 2 fallback when `outer_size` does not fit the fused kernel.
+  const GpuModelBuilder::TensorHandle outer_weights =
+      model_builder->AddConstantTensor(
+          MakeOuterStageWeights(attr.outer_size, attr.outer_weights),
+          src.tensor_desc.GetDataType());
+  auto outer_op = std::make_unique<GPUOperation>();
+  outer_op->tensor_to_grid_ = ::ml_drift::TensorToGrid::kWBToX_HDToY_SToZ;
+  outer_op->AddSrcTensor("src_tensor", inner_dst.tensor_desc);
+  outer_op->AddSrcTensor("weights", outer_weights.tensor_desc);
+  outer_op->AddDstTensor("dst_tensor", dst_desc);
+  outer_op->code_ =
+      GenerateOuterFallbackCode(attr.inner_size, attr.outer_size, has_batch);
+  outer_op->flops_ =
+      static_cast<uint64_t>(shape.DimensionsProduct()) * 2 * attr.outer_size;
+  model_builder->AddGpuOperation({inner_dst, outer_weights}, {dst},
+                                 std::move(outer_op),
+                                 "kronecker_rotation_outer");
+  return dst;
+}
+
+absl::Status CreateKroneckerRotationFromNode(
+    const std::vector<::ml_drift::Value*>& inputs,
+    const std::vector<::ml_drift::Value*>& outputs,
+    const ::ml_drift::Node& node, GpuModelBuilder* model_builder) {
+  if (inputs.size() != 1 || outputs.size() != 1) {
+    return absl::InvalidArgumentError(
+        "Kronecker rotation expects 1 input and 1 output.");
+  }
+  return BuildKroneckerRotationGpuGraph(
+      inputs[0]->id, outputs[0]->id, node.operation.attributes, model_builder);
+}
+
+absl::Status CreateKroneckerRotationFromIrOp(
+    const std::vector<const ::ml_drift::ir::IrTensor*>& inputs,
+    const std::vector<const ::ml_drift::ir::IrTensor*>& outputs,
+    const ::ml_drift::ir::IrOp& op, GpuModelBuilder* model_builder) {
+  if (inputs.size() != 1 || outputs.size() != 1) {
+    return absl::InvalidArgumentError(
+        "Kronecker rotation expects 1 input and 1 output.");
+  }
+  return BuildKroneckerRotationGpuGraph(inputs[0]->id, outputs[0]->id, op.attr,
+                                        model_builder);
+}
+
+}  // namespace litert::ml_drift

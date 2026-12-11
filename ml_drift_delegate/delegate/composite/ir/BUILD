@@ -302,6 +302,7 @@ cc_library(
     srcs = ["rotated_linear_parser.cc"],
     hdrs = ["rotated_linear_parser.h"],
     deps = [
+        "//ml_drift_delegate/delegate/composite:kronecker_rotation_kernel",
         "//ml_drift_delegate/delegate/composite:rotated_linear_parser",
         "//ml_drift_delegate/tflite:custom_ir_operation_parser",
         "//ml_drift_delegate/tflite:ir_model_builder_helper",
@@ -359,6 +360,7 @@ cc_library(
         "//ml_drift_delegate/delegate/composite:fused_sdpa_cache_update_kernel",
         "//ml_drift_delegate/delegate/composite:gated_delta_update_kernel",
         "//ml_drift_delegate/delegate/composite:glu_kernel",
+        "//ml_drift_delegate/delegate/composite:kronecker_rotation_kernel",
         "//ml_drift_delegate/delegate/composite:l2_clip_kernel",
         "//ml_drift_delegate/delegate/composite:moe_experts_kernel",
         "//ml_drift_delegate/delegate/composite:qkv_norm_rope_kernel",
@@ -397,6 +399,7 @@ cc_test(
         ":litert_op_selector",
         "//ml_drift_delegate/delegate/composite:add_values_to_cache_parser",
         "//ml_drift_delegate/delegate/composite:block_ffw_parser",
+        "//ml_drift_delegate/delegate/composite:kronecker_rotation_kernel",
         "//ml_drift_delegate/delegate/composite:qsa_indexer_update_parser",
         "//ml_drift_delegate/delegate/composite:sdpa_transposed_parser",
         "//ml_drift_delegate/delegate/composite:short_conv_step_parser",

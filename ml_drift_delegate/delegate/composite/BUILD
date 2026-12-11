@@ -669,6 +669,31 @@ cc_library(
 )
 
 cc_library(
+    name = "kronecker_rotation_kernel",
+    srcs = ["kronecker_rotation_kernel.cc"],
+    hdrs = ["kronecker_rotation_kernel.h"],
+    deps = [
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:gpu_info",
+        "@ml_drift//ml_drift/common:gpu_model_builder",
+        "@ml_drift//ml_drift/common:ir_model",
+        "@ml_drift//ml_drift/common:kernel_info",
+        "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common:tensor",
+        "@ml_drift//ml_drift/common:types",
+        "@ml_drift//ml_drift/common/task:gpu_operation",
+        "@ml_drift//ml_drift/common/task:tensor_desc",
+        "@ml_drift//ml_drift/common/task:tuning_type",
+    ],
+)
+
+cc_library(
     name = "qkv_norm_rope_parser",
     srcs = ["qkv_norm_rope_parser.cc"],
     hdrs = ["qkv_norm_rope_parser.h"],
@@ -1796,6 +1821,7 @@ cc_library(
     srcs = ["rotated_linear_parser.cc"],
     hdrs = ["rotated_linear_parser.h"],
     deps = [
+        ":kronecker_rotation_kernel",
         "//ml_drift_delegate/tflite:model_builder_helper",
         "//ml_drift_delegate/tflite:object_reader",
         "//ml_drift_delegate/tflite:operation_parser",
@@ -1830,6 +1856,7 @@ cc_test(
     srcs = ["rotated_linear_parser_test.cc"],
     deps = [
         ":custom_parsers",
+        ":kronecker_rotation_kernel",
         ":rotated_linear_parser",
         "//ml_drift_delegate/delegate/composite/ir:custom_parsers",
         "//ml_drift_delegate/tflite:ir_model_builder_helper",
@@ -1953,6 +1980,34 @@ mld_kernel_test(
     ],
 )
 
+mld_kernel_test(
+    name = "kronecker_rotation_kernel_test",
+    srcs = ["kronecker_rotation_kernel_test.cc"],
+    platforms = [
+        "opencl",
+        "webgpu",
+    ],
+    deps = [
+        ":kronecker_rotation_kernel",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/strings",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:gpu_info",
+        "@ml_drift//ml_drift/common:gpu_model",
+        "@ml_drift//ml_drift/common:gpu_model_builder",
+        "@ml_drift//ml_drift/common:kernel_info",
+        "@ml_drift//ml_drift/common:operations",
+        "@ml_drift//ml_drift/common:precision",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common:tensor",
+        "@ml_drift//ml_drift/common/task:gpu_operation",
+        "@ml_drift//ml_drift/common/task:tensor_desc",
+        "@ml_drift//ml_drift/common/task:testing_util",
+        "@ml_drift//ml_drift/common/task:tuning_type",
+    ],
+)
+
 # The Mac test targets are defined separately from mld_kernel_test to tag the
 # objc_library and cc_test with "manual", "notap", and "nobuilder". This prevents
 # non-Apple presubmits (TAP on Linux) from failing during target analysis due to
@@ -2057,6 +2112,7 @@ cc_library(
         ":gated_delta_update_parser",
         ":glu_kernel",
         ":glu_parser",
+        ":kronecker_rotation_kernel",
         ":l2_clip_kernel",
         ":l2_clip_parser",
         ":moe_experts_kernel",
@@ -2099,6 +2155,7 @@ cc_test(
         ":add_values_to_cache_parser",
         ":block_ffw_parser",
         ":fused_sdpa_cache_update_parser",
+        ":kronecker_rotation_kernel",
         ":litert_op_selector",
         ":sdpa_transposed_parser",
         ":short_conv_step_parser",

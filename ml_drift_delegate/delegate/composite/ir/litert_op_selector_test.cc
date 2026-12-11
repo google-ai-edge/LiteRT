@@ -42,6 +42,7 @@
 #include "ml_drift/common/tensor.h"  // from @ml_drift
 #include "ml_drift_delegate/delegate/composite/add_values_to_cache_parser.h"
 #include "ml_drift_delegate/delegate/composite/block_ffw_parser.h"
+#include "ml_drift_delegate/delegate/composite/kronecker_rotation_kernel.h"
 #include "ml_drift_delegate/delegate/composite/qsa_indexer_update_parser.h"
 #include "ml_drift_delegate/delegate/composite/sdpa_transposed_parser.h"
 #include "ml_drift_delegate/delegate/composite/short_conv_step_parser.h"
@@ -787,6 +788,38 @@ TEST_F(LiteRtOpSelectorIrTest, ShortConvStepDynamicWeightsFromIrOp) {
                               BHWC(1, 1, kSeq, kHeads * kTaps + 4),
                               /*with_num_valid=*/false)
                    .ok());
+}
+
+TEST_F(LiteRtOpSelectorIrTest, KroneckerRotationUsesKroneckerRotationKernel) {
+  const BHWC shape(1, 1, 4, 16 * 4);
+  const IrTensor* src = AddTensor(shape);
+  const IrTensor* other = AddTensor(shape);
+  const IrTensor* dst = AddTensor(shape);
+
+  ::litert::ml_drift::KroneckerRotationAttributes attr;
+  attr.inner_size = 16;
+  attr.outer_size = 4;
+  attr.inner_weights.assign(16 * 16, 0.1f);
+  attr.outer_weights.assign(4 * 4, 0.1f);
+
+  // The rotation takes exactly one input.
+  EXPECT_EQ(SelectOp(::litert::ml_drift::kKroneckerRotationType, attr,
+                     {src, other}, {dst})
+                .code(),
+            absl::StatusCode::kInvalidArgument);
+  // Attributes of another operation are rejected.
+  EXPECT_EQ(SelectOp(::litert::ml_drift::kKroneckerRotationType,
+                     SliceAttributes(), {src}, {dst})
+                .code(),
+            absl::StatusCode::kInvalidArgument);
+  ASSERT_OK(SelectOp(::litert::ml_drift::kKroneckerRotationType, attr, {src},
+                     {dst}));
+
+  GpuModel gpu_model;
+  ASSERT_OK(BuildModel({src}, {dst}, &gpu_model));
+  ASSERT_EQ(gpu_model.nodes.size(), 1);
+  EXPECT_EQ(gpu_model.nodes[0].name, "kronecker_rotation_fused");
+  EXPECT_EQ(gpu_model.nodes[0].outputs[0], static_cast<ValueId>(dst->id));
 }
 
 }  // namespace

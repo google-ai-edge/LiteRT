@@ -40,6 +40,7 @@
 #include "ml_drift/common/operations.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
 #include "ml_drift/common/tensor.h"  // from @ml_drift
+#include "ml_drift_delegate/delegate/composite/kronecker_rotation_kernel.h"
 #include "ml_drift_delegate/tflite/model_builder_helper.h"
 #include "ml_drift_delegate/tflite/object_reader.h"
 #include "ml_drift_delegate/tflite/operation_parser.h"
@@ -761,6 +762,28 @@ Value* AddSwapWCTranspose(GraphFloat32* graph, Value* src) {
   return dst;
 }
 
+// Adds a Kronecker input rotation (`Y = rot_outer @ (X @ rot_inner^T)`, or
+// 1-stage `Y = X @ rot_inner^T` when `outer_weights` is empty) as a single node
+// that preserves the shape of `src`.
+Value* AddKroneckerRotationNode(GraphFloat32* graph, Value* src, int inner_size,
+                                int outer_size,
+                                std::vector<float> inner_weights,
+                                std::vector<float> outer_weights) {
+  Value* dst =
+      BuildIntermediateValue(graph, src->tensor.type, src->tensor.shape);
+  Node* node = graph->NewNode();
+  node->operation.type = std::string(kKroneckerRotationType);
+  KroneckerRotationAttributes attr;
+  attr.inner_size = inner_size;
+  attr.outer_size = outer_size;
+  attr.inner_weights = std::move(inner_weights);
+  attr.outer_weights = std::move(outer_weights);
+  node->operation.attributes = std::move(attr);
+  graph->AddConsumer(node->id, src->id);
+  graph->SetProducer(node->id, dst->id);
+  return dst;
+}
+
 void AddHostFloatFcOp(GraphFloat32* graph, Value* src, Value* dst,
                       const RotatedLinearWeightSpec& spec,
                       std::vector<float> host_fallback,
@@ -1223,7 +1246,17 @@ void RotatedLinearOperationParser::Parse(const TfLiteNode* tflite_node,
   const BHWC orig_shape = cur->tensor.shape;
 
   // Optional Kronecker input rotation: Y = rot_m @ (X @ rot_d^T).
-  if (rot_d_prepared.has_value()) {
+  if (rot_d_prepared.has_value() &&
+      ShouldUseKroneckerRotationKernels(orig_shape, plan->rot_d, plan->rot_m,
+                                        rot_m_prepared.has_value())) {
+    std::vector<float> outer_weights;
+    if (rot_m_prepared.has_value()) {
+      outer_weights = std::move(rot_m_prepared->host_fallback);
+    }
+    cur = AddKroneckerRotationNode(graph, cur, plan->rot_d, plan->rot_m,
+                                   std::move(rot_d_prepared->host_fallback),
+                                   std::move(outer_weights));
+  } else if (rot_d_prepared.has_value()) {
     const int tokens = orig_shape.b * orig_shape.h * orig_shape.w;
     if (plan->rot_m > 1) {
       cur = AddReshape(graph, cur, BHWC(1, tokens, plan->rot_m, plan->rot_d));

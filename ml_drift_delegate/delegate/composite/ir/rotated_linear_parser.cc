@@ -15,6 +15,7 @@
 #include "ml_drift_delegate/delegate/composite/ir/rotated_linear_parser.h"
 
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -28,6 +29,7 @@
 #include "ml_drift/common/operations.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
 #include "ml_drift/common/tensor.h"  // from @ml_drift
+#include "ml_drift_delegate/delegate/composite/kronecker_rotation_kernel.h"
 #include "ml_drift_delegate/delegate/composite/rotated_linear_parser.h"
 #include "ml_drift_delegate/tflite/custom_ir_operation_parser.h"
 #include "ml_drift_delegate/tflite/ir_model_builder_helper.h"
@@ -107,6 +109,31 @@ IrTensorId AddSwapWCTranspose(IrModel& ir_model, IrTensorId src_id) {
   IrOp* op = ir_model.add_op();
   op->name = ToString(OperationType::kTranspose);
   op->attr = TransposeAttributes{.perm = BHWC(0, 1, 3, 2)};
+  ir_model.AddConsumer(src_id, op->id);
+  ir_model.SetProducer(dst_id, op->id);
+  return dst_id;
+}
+
+// Adds a Kronecker input rotation (`Y = rot_outer @ (X @ rot_inner^T)`, or
+// 1-stage `Y = X @ rot_inner^T` when `outer_weights` is empty) as a single op
+// that preserves the shape of `src_id`.
+IrTensorId AddKroneckerRotationOp(IrModel& ir_model, IrTensorId src_id,
+                                  int inner_size, int outer_size,
+                                  std::vector<float> inner_weights,
+                                  std::vector<float> outer_weights) {
+  const IrTensor* src_tensor = ir_model.tensor(src_id);
+  const IrTensorId dst_id = ir_model
+                                .add_tensor(src_tensor->desc.GetDataType(),
+                                            src_tensor->desc.GetBHWCShape())
+                                ->id;
+  IrOp* op = ir_model.add_op();
+  op->name = std::string(::litert::ml_drift::kKroneckerRotationType);
+  ::litert::ml_drift::KroneckerRotationAttributes attr;
+  attr.inner_size = inner_size;
+  attr.outer_size = outer_size;
+  attr.inner_weights = std::move(inner_weights);
+  attr.outer_weights = std::move(outer_weights);
+  op->attr = std::move(attr);
   ir_model.AddConsumer(src_id, op->id);
   ir_model.SetProducer(dst_id, op->id);
   return dst_id;
@@ -252,7 +279,21 @@ void ConvertRotatedLinear(
   const BHWC orig_shape = ir_model.tensor(cur_id)->desc.GetBHWCShape();
 
   // Optional Kronecker input rotation: Y = rot_m @ (X @ rot_d^T).
-  if (plan->rot_d_weight.has_value()) {
+  if (plan->rot_d_weight.has_value() &&
+      ::litert::ml_drift::ShouldUseKroneckerRotationKernels(
+          orig_shape, plan->rot_d, plan->rot_m,
+          plan->rot_m_weight.has_value())) {
+    std::vector<float> outer_weights;
+    if (plan->rot_m_weight.has_value()) {
+      outer_weights = ExtractRotatedLinearHostWeight(
+          context.tensors, context.tensors_size, *plan->rot_m_weight);
+    }
+    cur_id = AddKroneckerRotationOp(
+        ir_model, cur_id, plan->rot_d, plan->rot_m,
+        ExtractRotatedLinearHostWeight(context.tensors, context.tensors_size,
+                                       *plan->rot_d_weight),
+        std::move(outer_weights));
+  } else if (plan->rot_d_weight.has_value()) {
     const int tokens = orig_shape.b * orig_shape.h * orig_shape.w;
     if (plan->rot_m > 1) {
       cur_id = AddReshape(ir_model, cur_id,

@@ -1,0 +1,664 @@
+// Copyright 2026 Google LLC.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "ml_drift_delegate/delegate/composite/kronecker_rotation_kernel.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+#include "testing/base/public/gmock.h"
+#include "testing/base/public/gunit.h"
+#include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/status_macros.h"  // from @com_google_absl
+#include "absl/strings/match.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/str_replace.h"  // from @com_google_absl
+#include "ml_drift/common/data_type.h"  // from @ml_drift
+#include "ml_drift/common/gpu_info.h"  // from @ml_drift
+#include "ml_drift/common/gpu_model.h"  // from @ml_drift
+#include "ml_drift/common/gpu_model_builder.h"  // from @ml_drift
+#include "ml_drift/common/kernel_info.h"  // from @ml_drift
+#include "ml_drift/common/kernels/tests/kernel_test.h"  // from @ml_drift
+#include "ml_drift/common/operations.h"  // from @ml_drift
+#include "ml_drift/common/precision.h"  // from @ml_drift
+#include "ml_drift/common/shape.h"  // from @ml_drift
+#include "ml_drift/common/task/gpu_operation.h"  // from @ml_drift
+#include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
+#include "ml_drift/common/task/testing_util.h"  // from @ml_drift
+#include "ml_drift/common/task/tuning_type.h"  // from @ml_drift
+#include "ml_drift/common/tensor.h"  // from @ml_drift
+
+namespace litert::ml_drift {
+namespace {
+
+using ::ml_drift::BHWC;
+using ::ml_drift::CalculationsPrecision;
+using ::ml_drift::DataType;
+using ::ml_drift::GpuInfo;
+using ::ml_drift::GpuModel;
+using ::ml_drift::GpuModelBuilder;
+using ::ml_drift::GPUOperation;
+using ::ml_drift::KernelInfo;
+using ::ml_drift::OHWI;
+using ::ml_drift::TensorDescriptor;
+using ::ml_drift::TensorFloat32;
+using ::ml_drift::TensorStorageType;
+using ::ml_drift::TuningType;
+using ::testing::Combine;
+using ::testing::TestParamInfo;
+using ::testing::ValuesIn;
+
+MATCHER_P2(FloatNearWithRelativeTolerance, abs_tolerance, rel_tolerance,
+           absl::StrCat("is within ", abs_tolerance, " + ", rel_tolerance,
+                        " * |expected| of expected")) {
+  const float actual = std::get<0>(arg);
+  const float expected = std::get<1>(arg);
+  const float diff = std::abs(actual - expected);
+  *result_listener << "which is " << diff << " from " << expected;
+  return diff <= abs_tolerance + rel_tolerance * std::abs(expected);
+}
+
+std::vector<float> FillSin(size_t size, float scale, float freq) {
+  std::vector<float> data(size);
+  for (size_t i = 0; i < size; ++i) {
+    data[i] = scale * std::sin(freq * static_cast<float>(i + 1));
+  }
+  return data;
+}
+
+// out[t, o, i'] = sum_i weights[i', i] * in[t, o, i].
+std::vector<float> ReferenceInner(const std::vector<float>& in, int tokens,
+                                  int outer_size, int inner_size,
+                                  const std::vector<float>& weights) {
+  std::vector<float> out(in.size());
+  for (int t = 0; t < tokens; ++t) {
+    for (int o = 0; o < outer_size; ++o) {
+      const size_t base =
+          (static_cast<size_t>(t) * outer_size + o) * inner_size;
+      for (int i_out = 0; i_out < inner_size; ++i_out) {
+        double acc = 0.0;
+        for (int i = 0; i < inner_size; ++i) {
+          acc += static_cast<double>(weights[i_out * inner_size + i]) *
+                 in[base + i];
+        }
+        out[base + i_out] = static_cast<float>(acc);
+      }
+    }
+  }
+  return out;
+}
+
+// out[t, o', i] = sum_o weights[o', o] * in[t, o, i].
+std::vector<float> ReferenceOuter(const std::vector<float>& in, int tokens,
+                                  int outer_size, int inner_size,
+                                  const std::vector<float>& weights) {
+  std::vector<float> out(in.size());
+  for (int t = 0; t < tokens; ++t) {
+    const size_t token_base = static_cast<size_t>(t) * outer_size * inner_size;
+    for (int o_out = 0; o_out < outer_size; ++o_out) {
+      for (int i = 0; i < inner_size; ++i) {
+        double acc = 0.0;
+        for (int o = 0; o < outer_size; ++o) {
+          acc += static_cast<double>(weights[o_out * outer_size + o]) *
+                 in[token_base + static_cast<size_t>(o) * inner_size + i];
+        }
+        out[token_base + static_cast<size_t>(o_out) * inner_size + i] =
+            static_cast<float>(acc);
+      }
+    }
+  }
+  return out;
+}
+
+KroneckerRotationAttributes MakeAttr(int inner_size, int outer_size,
+                                     std::vector<float> inner_weights,
+                                     std::vector<float> outer_weights) {
+  KroneckerRotationAttributes attr;
+  attr.inner_size = inner_size;
+  attr.outer_size = outer_size;
+  attr.inner_weights = std::move(inner_weights);
+  attr.outer_weights = std::move(outer_weights);
+  return attr;
+}
+
+// Tolerance of the comparison against the CPU reference. The kernels
+// accumulate in FP32, so in FP32 they match it to rounding.
+float ReferenceTolerance(CalculationsPrecision precision) {
+  return precision == CalculationsPrecision::kF16 ? 2e-2f : 1e-5f;
+}
+
+// Tolerance of the comparison against the generic operation chain.
+float ChainTolerance(CalculationsPrecision precision) {
+  return precision == CalculationsPrecision::kF16 ? 2e-2f : 1e-5f;
+}
+
+// The `Reshape -> FullyConnected -> Transpose -> FullyConnected -> Transpose ->
+// Reshape` chain that the kernel replaces.
+GpuModelBuilder::TensorHandle AddReferenceLowering(
+    GpuModelBuilder* builder, const GpuModelBuilder::TensorHandle& src,
+    int inner_size, int outer_size, const std::vector<float>& inner_weights,
+    const std::vector<float>& outer_weights) {
+  const BHWC shape = src.tensor_desc.GetBHWCShape();
+  const int tokens = shape.b * shape.h * shape.w;
+  // `FullyConnected` weights carry trailing padding for the weight packing.
+  constexpr size_t kWeightPadding = 16;
+  auto fc = [&](const GpuModelBuilder::TensorHandle& x, int n,
+                const std::vector<float>& weights) {
+    ::ml_drift::FullyConnectedAttributes attr;
+    attr.weights.shape = OHWI(n, 1, 1, n);
+    attr.weights.data = weights;
+    attr.weights.data.resize(weights.size() + kWeightPadding, 0.0f);
+    return builder->FullyConnected(x, attr);
+  };
+  auto x = builder->Reshape(src, BHWC(1, 1, tokens * outer_size, inner_size));
+  x = fc(x, inner_size, inner_weights);
+  if (!outer_weights.empty()) {
+    x = builder->Reshape(x, BHWC(1, tokens, outer_size, inner_size));
+    x = builder->Transpose(x, BHWC(0, 1, 3, 2));
+    x = builder->Reshape(x, BHWC(1, 1, tokens * inner_size, outer_size));
+    x = fc(x, outer_size, outer_weights);
+    x = builder->Reshape(x, BHWC(1, tokens, inner_size, outer_size));
+    x = builder->Transpose(x, BHWC(0, 1, 3, 2));
+  }
+  return builder->Reshape(x, shape);
+}
+
+class KroneckerRotationKernelTest
+    : public ::testing::Test,
+      public ::testing::WithParamInterface<
+          std::tuple<CalculationsPrecision, TensorStorageType>> {
+ public:
+  void SetUp() override {
+    if (!exec_env) {
+      GTEST_SKIP() << "TestExecutionEnvironment not initialized.";
+    }
+    const auto data_type = ::ml_drift::DeduceDataTypeFromPrecision(precision());
+    if (!exec_env->IsStorageSupported(storage(), data_type)) {
+      GTEST_SKIP() << "Unsupported data type: "
+                   << ::ml_drift::ToString(data_type)
+                   << " storage type: " << ::ml_drift::ToString(storage());
+    }
+  }
+
+ protected:
+  CalculationsPrecision precision() const { return std::get<0>(GetParam()); }
+  TensorStorageType storage() const { return std::get<1>(GetParam()); }
+
+  // Runs the Kronecker rotation kernel on a tensor of `shape`, verifies that
+  // `expected_rotation_nodes` GPU nodes are emitted (1, or 2 for the
+  // two-dispatch fallback), and checks the result against the CPU reference
+  // and against the generic operation chain. With `link_elementwise`, the
+  // addition of a scalar follows the rotation and must be linked into the last
+  // rotation kernel.
+  absl::Status RunRotationTest(const BHWC& shape, int inner_size,
+                               int outer_size, bool with_outer_stage = true,
+                               int expected_rotation_nodes = 1,
+                               bool link_elementwise = false) {
+    constexpr float kLinkedOffset = 1.0f;
+    const ::ml_drift::GpuInfo& gpu_info = exec_env->GetGpuInfo();
+    GpuModelBuilder builder(gpu_info, {}, precision(), storage());
+    const auto data_type = ::ml_drift::DeduceDataTypeFromPrecision(precision());
+    const int tokens = shape.b * shape.h * shape.w;
+    const bool has_outer = with_outer_stage;
+
+    const std::vector<float> inner_weights =
+        FillSin(static_cast<size_t>(inner_size) * inner_size, 0.25f, 0.37f);
+    // Outer stages wider than 64 blocks get proportionally smaller weights.
+    // Otherwise their partial sums grow so large that, in FP16, the
+    // accumulation error of the generic chain alone exceeds `ChainTolerance`
+    // (the kernels accumulate in FP32 and still match the CPU reference).
+    const float outer_scale =
+        0.25f * std::min(1.0f, 64.0f / static_cast<float>(outer_size));
+    const std::vector<float> outer_weights =
+        has_outer ? FillSin(static_cast<size_t>(outer_size) * outer_size,
+                            outer_scale, 0.53f)
+                  : std::vector<float>();
+
+    auto src = builder.AddTensor(shape, data_type);
+    ABSL_ASSIGN_OR_RETURN(
+        auto rotated,
+        AddKroneckerRotation(
+            &builder, src,
+            MakeAttr(inner_size, outer_size, inner_weights, outer_weights)));
+    auto lowered = AddReferenceLowering(&builder, src, inner_size, outer_size,
+                                        inner_weights, outer_weights);
+    if (link_elementwise) {
+      // The additions produce the model outputs, so that each kernel before
+      // them has a single consumer that it can be linked with.
+      rotated = builder.Add(rotated, kLinkedOffset);
+      lowered = builder.Add(lowered, kLinkedOffset);
+    }
+
+    GpuModel gpu_model;
+    ABSL_RETURN_IF_ERROR(builder.GetGpuModel(
+        {{src.id, 0}}, {{rotated.id, 0}, {lowered.id, 1}}, &gpu_model));
+
+    const std::string linked_suffix = absl::StrCat(
+        " -> ", ::ml_drift::ToString(::ml_drift::OperationType::kAdd));
+    int rotation_nodes = 0;
+    int linked_rotation_nodes = 0;
+    for (const auto& node : gpu_model.nodes) {
+      if (absl::StrContains(node.name, "kronecker_rotation")) {
+        ++rotation_nodes;
+        if (absl::EndsWith(node.name, linked_suffix)) {
+          ++linked_rotation_nodes;
+        }
+      }
+    }
+    EXPECT_EQ(rotation_nodes, expected_rotation_nodes);
+    EXPECT_EQ(linked_rotation_nodes, link_elementwise ? 1 : 0);
+
+    TensorFloat32 src_cpu;
+    src_cpu.shape = shape;
+    src_cpu.data = FillSin(shape.DimensionsProduct(), 0.5f, 0.13f);
+    std::vector<float> expected = ReferenceInner(
+        src_cpu.data, tokens, outer_size, inner_size, inner_weights);
+    if (has_outer) {
+      expected = ReferenceOuter(expected, tokens, outer_size, inner_size,
+                                outer_weights);
+    }
+    if (link_elementwise) {
+      for (float& value : expected) {
+        value += kLinkedOffset;
+      }
+    }
+
+    TensorFloat32 rotated_cpu;
+    TensorFloat32 lowered_cpu;
+    rotated_cpu.shape = shape;
+    rotated_cpu.data.resize(shape.DimensionsProduct(), 0.0f);
+    lowered_cpu.shape = shape;
+    lowered_cpu.data.resize(shape.DimensionsProduct(), 0.0f);
+    std::vector<TensorFloat32*> dst_cpu = {&rotated_cpu, &lowered_cpu};
+    ABSL_RETURN_IF_ERROR(
+        exec_env->ExecuteGpuModel({src_cpu}, dst_cpu, &gpu_model));
+
+    const float reference_tol = ReferenceTolerance(precision());
+    EXPECT_THAT(rotated_cpu.data,
+                ::testing::Pointwise(FloatNearWithRelativeTolerance(
+                                         reference_tol, reference_tol),
+                                     expected))
+        << "kernel vs. CPU reference";
+    const float chain_tol = ChainTolerance(precision());
+    EXPECT_THAT(rotated_cpu.data,
+                ::testing::Pointwise(
+                    FloatNearWithRelativeTolerance(chain_tol, chain_tol),
+                    lowered_cpu.data))
+        << "kernel vs. generic operation chain";
+    return absl::OkStatus();
+  }
+};
+
+TEST_P(KroneckerRotationKernelTest, DecodeSingleToken2048) {
+  ASSERT_OK(RunRotationTest(BHWC(1, 1, 1, 64 * 32), /*inner_size=*/64,
+                            /*outer_size=*/32));
+}
+
+TEST_P(KroneckerRotationKernelTest, DecodeSingleToken8192) {
+  ASSERT_OK(RunRotationTest(BHWC(1, 1, 1, 128 * 64), /*inner_size=*/128,
+                            /*outer_size=*/64));
+}
+
+TEST_P(KroneckerRotationKernelTest, DecodeSingleTokenSquareBlocks) {
+  ASSERT_OK(RunRotationTest(BHWC(1, 1, 1, 16 * 16), /*inner_size=*/16,
+                            /*outer_size=*/16));
+}
+
+TEST_P(KroneckerRotationKernelTest, DecodeSingleTokenInnerLargerThanOuter) {
+  ASSERT_OK(RunRotationTest(BHWC(1, 1, 1, 32 * 8), /*inner_size=*/32,
+                            /*outer_size=*/8));
+}
+
+TEST_P(KroneckerRotationKernelTest, InnerStageOnly) {
+  ASSERT_OK(RunRotationTest(BHWC(1, 1, 1, 32), /*inner_size=*/32,
+                            /*outer_size=*/1, /*with_outer_stage=*/false));
+}
+
+TEST_P(KroneckerRotationKernelTest, InnerStageOnlyMultiTokenOddTail) {
+  ASSERT_OK(RunRotationTest(BHWC(1, 1, 11, 16 * 3), /*inner_size=*/16,
+                            /*outer_size=*/3, /*with_outer_stage=*/false));
+}
+
+TEST_P(KroneckerRotationKernelTest, MultipleTokensOddTail) {
+  ASSERT_OK(RunRotationTest(BHWC(1, 1, 13, 16 * 8), /*inner_size=*/16,
+                            /*outer_size=*/8));
+}
+
+TEST_P(KroneckerRotationKernelTest, PrefillTokenTiled64x32) {
+  ASSERT_OK(RunRotationTest(BHWC(1, 1, 32, 64 * 32), /*inner_size=*/64,
+                            /*outer_size=*/32));
+}
+
+TEST_P(KroneckerRotationKernelTest, PrefillTokenTiled128x64) {
+  ASSERT_OK(RunRotationTest(BHWC(1, 1, 16, 128 * 64), /*inner_size=*/128,
+                            /*outer_size=*/64));
+}
+
+TEST_P(KroneckerRotationKernelTest, MultipleTokensAlongHeightAndWidth) {
+  ASSERT_OK(RunRotationTest(BHWC(1, 3, 5, 8 * 4), /*inner_size=*/8,
+                            /*outer_size=*/4));
+}
+
+TEST_P(KroneckerRotationKernelTest, BatchedTokens) {
+  ASSERT_OK(RunRotationTest(BHWC(3, 2, 3, 8 * 4), /*inner_size=*/8,
+                            /*outer_size=*/4));
+}
+
+// `outer_size` above the limit of the fused kernel lowers to the two-dispatch
+// fallback: the inner stage kernel followed by the outer stage kernel.
+TEST_P(KroneckerRotationKernelTest, TwoDispatchFallback) {
+  ASSERT_OK(RunRotationTest(BHWC(1, 1, 3, 4 * 260), /*inner_size=*/4,
+                            /*outer_size=*/260, /*with_outer_stage=*/true,
+                            /*expected_rotation_nodes=*/2));
+}
+
+TEST_P(KroneckerRotationKernelTest, TwoDispatchFallbackBatchedTokens) {
+  ASSERT_OK(RunRotationTest(BHWC(2, 2, 3, 4 * 260), /*inner_size=*/4,
+                            /*outer_size=*/260, /*with_outer_stage=*/true,
+                            /*expected_rotation_nodes=*/2));
+}
+
+TEST_P(KroneckerRotationKernelTest, FusedWithLinkedElementwise) {
+  ASSERT_OK(RunRotationTest(BHWC(1, 1, 13, 16 * 8), /*inner_size=*/16,
+                            /*outer_size=*/8, /*with_outer_stage=*/true,
+                            /*expected_rotation_nodes=*/1,
+                            /*link_elementwise=*/true));
+}
+
+TEST_P(KroneckerRotationKernelTest, FusedBatchedWithLinkedElementwise) {
+  ASSERT_OK(RunRotationTest(BHWC(3, 2, 3, 8 * 4), /*inner_size=*/8,
+                            /*outer_size=*/4, /*with_outer_stage=*/true,
+                            /*expected_rotation_nodes=*/1,
+                            /*link_elementwise=*/true));
+}
+
+TEST_P(KroneckerRotationKernelTest, InnerStageOnlyWithLinkedElementwise) {
+  ASSERT_OK(RunRotationTest(BHWC(1, 1, 11, 16 * 3), /*inner_size=*/16,
+                            /*outer_size=*/3, /*with_outer_stage=*/false,
+                            /*expected_rotation_nodes=*/1,
+                            /*link_elementwise=*/true));
+}
+
+TEST_P(KroneckerRotationKernelTest, TwoDispatchFallbackWithLinkedElementwise) {
+  ASSERT_OK(RunRotationTest(BHWC(2, 1, 3, 4 * 260), /*inner_size=*/4,
+                            /*outer_size=*/260, /*with_outer_stage=*/true,
+                            /*expected_rotation_nodes=*/2,
+                            /*link_elementwise=*/true));
+}
+
+// GPU info of a WebGPU device with the default limits, for tests that build
+// the GPU model without running it.
+GpuInfo MakeWebGpuInfo(uint32_t max_work_groups_per_dimension = 65535u) {
+  GpuInfo gpu_info;
+  gpu_info.gpu_api = ::ml_drift::GpuApi::kWebGpu;
+  gpu_info.webgpu_info.max_compute_workgroups_per_dimension =
+      max_work_groups_per_dimension;
+  return gpu_info;
+}
+
+// A tensor that is not registered in a `GpuModelBuilder`, for calls that are
+// rejected before the model is touched.
+GpuModelBuilder::TensorHandle MakeTensorHandle(const BHWC& shape,
+                                               DataType data_type) {
+  GpuModelBuilder::TensorHandle handle;
+  handle.tensor_desc = TensorDescriptor(
+      data_type, TensorStorageType::kBuffer,
+      shape.b == 1 ? ::ml_drift::Layout::kHWC : ::ml_drift::Layout::kBHWC);
+  handle.tensor_desc.SetBHWCShape(shape);
+  handle.id = 0;
+  return handle;
+}
+
+KroneckerRotationAttributes MakeConstantAttr(int inner_size, int outer_size,
+                                             bool with_outer_stage) {
+  return MakeAttr(
+      inner_size, outer_size,
+      std::vector<float>(static_cast<size_t>(inner_size) * inner_size, 0.1f),
+      with_outer_stage
+          ? std::vector<float>(static_cast<size_t>(outer_size) * outer_size,
+                               0.1f)
+          : std::vector<float>());
+}
+
+// Builds, without running it, the GPU model of the rotation of a float32
+// tensor of `shape`.
+absl::Status BuildRotationModel(const GpuInfo& gpu_info, const BHWC& shape,
+                                int inner_size, int outer_size,
+                                bool with_outer_stage, GpuModel* gpu_model) {
+  GpuModelBuilder builder(gpu_info, {}, CalculationsPrecision::kF32,
+                          TensorStorageType::kBuffer);
+  auto src = builder.AddTensor(shape, DataType::kFloat32);
+  ABSL_ASSIGN_OR_RETURN(
+      auto dst,
+      AddKroneckerRotation(
+          &builder, src,
+          MakeConstantAttr(inner_size, outer_size, with_outer_stage)));
+  return builder.GetGpuModel(std::vector<GpuModelBuilder::ValueId>{src.id},
+                             std::vector<GpuModelBuilder::ValueId>{dst.id},
+                             gpu_model);
+}
+
+// Dispatches that `op` offers when the compiled kernel supports work groups of
+// at most `max_work_group_size` threads (0 if the limit is unknown).
+std::vector<GPUOperation::DispatchInfo> GetDispatches(
+    const GpuInfo& gpu_info, int max_work_group_size, GPUOperation* op) {
+  op->RecalculateGridSize();
+  std::vector<GPUOperation::DispatchInfo> dispatches;
+  op->GetPossibleDispatches(
+      TuningType::kFast, gpu_info,
+      KernelInfo{/*private_memory_size=*/0, max_work_group_size},
+      &dispatches);
+  return dispatches;
+}
+
+TEST(KroneckerRotationDispatchTest, FusedKernelNeedsItsExactWorkGroup) {
+  const GpuInfo gpu_info = MakeWebGpuInfo();
+  GpuModel gpu_model;
+  ASSERT_OK(BuildRotationModel(gpu_info, BHWC(1, 1, 16, 64 * 32),
+                               /*inner_size=*/64, /*outer_size=*/32,
+                               /*with_outer_stage=*/true, &gpu_model));
+  ASSERT_EQ(gpu_model.nodes.size(), 1u);
+  ASSERT_EQ(gpu_model.nodes[0].name, "kronecker_rotation_fused");
+  GPUOperation* op = gpu_model.nodes[0].gpu_operation.get();
+  // One thread per outer block; 16 output slices by 2 tiles of 8 tokens.
+  EXPECT_EQ(op->work_group_size_.x, 32);
+  EXPECT_EQ(op->work_group_size_.y, 1);
+  EXPECT_EQ(op->work_group_size_.z, 1);
+
+  // The compiled kernel allows fewer threads than the work group: no dispatch.
+  EXPECT_THAT(GetDispatches(gpu_info, /*max_work_group_size=*/31, op),
+              ::testing::IsEmpty());
+  // A limit that fits, or no reported limit (0): the fixed work group.
+  for (const int max_work_group_size : {32, 1024, 0}) {
+    const auto dispatches = GetDispatches(gpu_info, max_work_group_size, op);
+    ASSERT_EQ(dispatches.size(), 1u) << max_work_group_size;
+    EXPECT_EQ(dispatches[0].work_group_size.x, 32);
+    EXPECT_EQ(dispatches[0].work_group_size.y, 1);
+    EXPECT_EQ(dispatches[0].work_group_size.z, 1);
+    EXPECT_EQ(dispatches[0].work_groups_count.x, 16);
+    EXPECT_EQ(dispatches[0].work_groups_count.y, 2);
+    EXPECT_EQ(dispatches[0].work_groups_count.z, 1);
+  }
+}
+
+TEST(KroneckerRotationDispatchTest, InnerKernelShrinksToKernelWorkGroupLimit) {
+  const GpuInfo gpu_info = MakeWebGpuInfo();
+  GpuModel gpu_model;
+  ASSERT_OK(BuildRotationModel(gpu_info, BHWC(1, 1, 11, 16 * 3),
+                               /*inner_size=*/16, /*outer_size=*/3,
+                               /*with_outer_stage=*/false, &gpu_model));
+  ASSERT_EQ(gpu_model.nodes.size(), 1u);
+  ASSERT_EQ(gpu_model.nodes[0].name, "kronecker_rotation_inner");
+  GPUOperation* op = gpu_model.nodes[0].gpu_operation.get();
+
+  // 12 output slices by 2 tiles of 8 tokens. A limit that fits, or no reported
+  // limit (0): the default work group.
+  for (const int max_work_group_size : {32, 1024, 0}) {
+    const auto dispatches = GetDispatches(gpu_info, max_work_group_size, op);
+    ASSERT_EQ(dispatches.size(), 1u) << max_work_group_size;
+    EXPECT_EQ(dispatches[0].work_group_size.x, 32);
+    EXPECT_EQ(dispatches[0].work_group_size.y, 1);
+    EXPECT_EQ(dispatches[0].work_group_size.z, 1);
+    EXPECT_EQ(dispatches[0].work_groups_count.x, 1);
+    EXPECT_EQ(dispatches[0].work_groups_count.y, 2);
+    EXPECT_EQ(dispatches[0].work_groups_count.z, 1);
+  }
+  // The kernel only uses global ids, so a smaller limit shrinks the work group.
+  const auto dispatches =
+      GetDispatches(gpu_info, /*max_work_group_size=*/8, op);
+  ASSERT_EQ(dispatches.size(), 1u);
+  EXPECT_EQ(dispatches[0].work_group_size.x, 8);
+  EXPECT_EQ(dispatches[0].work_group_size.y, 1);
+  EXPECT_EQ(dispatches[0].work_group_size.z, 1);
+  EXPECT_EQ(dispatches[0].work_groups_count.x, 2);
+  EXPECT_EQ(dispatches[0].work_groups_count.y, 2);
+  EXPECT_EQ(dispatches[0].work_groups_count.z, 1);
+}
+
+TEST(KroneckerRotationDispatchTest, InnerKernelFitsWorkGroupCountLimit) {
+  // 1024 tokens in tiles of 8 take 128 work groups along Y with the default
+  // work group of (32, 1, 1).
+  const BHWC shape(1, 1, 1024, 16);
+  {
+    const GpuInfo gpu_info = MakeWebGpuInfo();
+    GpuModel gpu_model;
+    ASSERT_OK(BuildRotationModel(gpu_info, shape, /*inner_size=*/16,
+                                 /*outer_size=*/1, /*with_outer_stage=*/false,
+                                 &gpu_model));
+    ASSERT_EQ(gpu_model.nodes.size(), 1u);
+    const auto dispatches =
+        GetDispatches(gpu_info, /*max_work_group_size=*/256,
+                      gpu_model.nodes[0].gpu_operation.get());
+    ASSERT_EQ(dispatches.size(), 1u);
+    EXPECT_EQ(dispatches[0].work_group_size.x, 32);
+    EXPECT_EQ(dispatches[0].work_group_size.y, 1);
+    EXPECT_EQ(dispatches[0].work_groups_count.x, 1);
+    EXPECT_EQ(dispatches[0].work_groups_count.y, 128);
+  }
+  // A device that launches at most 16 work groups per dimension: the work
+  // group grows to 8 along Y, the most that 256 threads allow.
+  const GpuInfo small_gpu_info =
+      MakeWebGpuInfo(/*max_work_groups_per_dimension=*/16);
+  {
+    GpuModel gpu_model;
+    ASSERT_OK(BuildRotationModel(small_gpu_info, shape, /*inner_size=*/16,
+                                 /*outer_size=*/1, /*with_outer_stage=*/false,
+                                 &gpu_model));
+    ASSERT_EQ(gpu_model.nodes.size(), 1u);
+    const auto dispatches =
+        GetDispatches(small_gpu_info, /*max_work_group_size=*/256,
+                      gpu_model.nodes[0].gpu_operation.get());
+    ASSERT_EQ(dispatches.size(), 1u);
+    EXPECT_EQ(dispatches[0].work_group_size.x, 32);
+    EXPECT_EQ(dispatches[0].work_group_size.y, 8);
+    EXPECT_EQ(dispatches[0].work_groups_count.x, 1);
+    EXPECT_EQ(dispatches[0].work_groups_count.y, 16);
+  }
+  // Twice the tokens do not fit even with the largest work group.
+  GpuModel gpu_model;
+  EXPECT_EQ(BuildRotationModel(small_gpu_info, BHWC(1, 1, 2048, 16),
+                               /*inner_size=*/16, /*outer_size=*/1,
+                               /*with_outer_stage=*/false, &gpu_model)
+                .code(),
+            absl::StatusCode::kInvalidArgument);
+}
+
+TEST(KroneckerRotationSupportTest, RequiresFloat32OrFloat16Tensor) {
+  const GpuInfo gpu_info = MakeWebGpuInfo();
+  GpuModelBuilder builder(gpu_info, {}, CalculationsPrecision::kF32,
+                          TensorStorageType::kBuffer);
+  const BHWC shape(1, 1, 1, 32);
+  const KroneckerRotationAttributes attr = MakeConstantAttr(
+      /*inner_size=*/32, /*outer_size=*/1, /*with_outer_stage=*/false);
+  for (const DataType data_type :
+       {DataType::kInt32, DataType::kInt8, DataType::kBfloat16,
+        DataType::kFloat64}) {
+    EXPECT_EQ(AddKroneckerRotation(&builder, MakeTensorHandle(shape, data_type),
+                                   attr)
+                  .status()
+                  .code(),
+              absl::StatusCode::kInvalidArgument)
+        << ::ml_drift::ToString(data_type);
+  }
+}
+
+TEST(KroneckerRotationSupportTest, RequiresPositiveTokenCountThatFitsInInt) {
+  for (const BHWC& shape :
+       {BHWC(1, 1, 0, 32), BHWC(1, 0, 4, 32), BHWC(0, 1, 4, 32),
+        BHWC(1, 1, -1, 32), BHWC(65536, 65536, 1, 32),
+        BHWC(1, 2, 1 << 30, 32), BHWC(65536, 65536, 65536, 32)}) {
+    EXPECT_FALSE(IsKroneckerRotationSupported(shape, 32, 1,
+                                              /*has_outer_stage=*/false))
+        << shape.b << "x" << shape.h << "x" << shape.w;
+  }
+  EXPECT_TRUE(IsKroneckerRotationSupported(
+      BHWC(1, 1, std::numeric_limits<int>::max(), 32), 32, 1,
+      /*has_outer_stage=*/false));
+
+  // `AddKroneckerRotation` rejects the same shapes.
+  const GpuInfo gpu_info = MakeWebGpuInfo();
+  GpuModelBuilder builder(gpu_info, {}, CalculationsPrecision::kF32,
+                          TensorStorageType::kBuffer);
+  EXPECT_EQ(AddKroneckerRotation(
+                &builder,
+                MakeTensorHandle(BHWC(1, 1, 0, 32), DataType::kFloat32),
+                MakeConstantAttr(/*inner_size=*/32, /*outer_size=*/1,
+                                 /*with_outer_stage=*/false))
+                .status()
+                .code(),
+            absl::StatusCode::kInvalidArgument);
+}
+
+TEST(KroneckerRotationSupportTest, RequiresBlocksAlignedToSlices) {
+  EXPECT_TRUE(IsKroneckerRotationSupported(BHWC(1, 1, 1, 2048), 64, 32,
+                                           /*has_outer_stage=*/true));
+  EXPECT_TRUE(IsKroneckerRotationSupported(BHWC(1, 1, 1024, 8192), 128, 64,
+                                           /*has_outer_stage=*/true));
+  EXPECT_TRUE(IsKroneckerRotationSupported(BHWC(1, 1, 1, 32), 32, 1,
+                                           /*has_outer_stage=*/false));
+  // Inner block is not a multiple of 4 channels.
+  EXPECT_FALSE(IsKroneckerRotationSupported(BHWC(1, 1, 1, 60), 6, 10,
+                                            /*has_outer_stage=*/false));
+  // The outer stage needs a number of blocks that is a multiple of 4; the
+  // inner stage alone does not.
+  EXPECT_FALSE(IsKroneckerRotationSupported(BHWC(1, 1, 1, 48), 16, 3,
+                                            /*has_outer_stage=*/true));
+  EXPECT_TRUE(IsKroneckerRotationSupported(BHWC(1, 1, 1, 48), 16, 3,
+                                           /*has_outer_stage=*/false));
+  // Channels do not match outer_size * inner_size.
+  EXPECT_FALSE(IsKroneckerRotationSupported(BHWC(1, 1, 1, 100), 16, 4,
+                                            /*has_outer_stage=*/true));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    KroneckerRotationKernelTestSuite, KroneckerRotationKernelTest,
+    Combine(
+        ValuesIn({CalculationsPrecision::kF32, CalculationsPrecision::kF16}),
+        ValuesIn({TensorStorageType::kBuffer, TensorStorageType::kTexture2D})),
+    [](const TestParamInfo<KroneckerRotationKernelTest::ParamType>& info) {
+      std::string name =
+          absl::StrCat(::ml_drift::ToString(std::get<0>(info.param)), "_",
+                       ::ml_drift::ToString(std::get<1>(info.param)));
+      return absl::StrReplaceAll(name, {{":", ""}});
+    });
+
+}  // namespace
+}  // namespace litert::ml_drift

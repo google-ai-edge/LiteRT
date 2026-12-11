@@ -41,6 +41,7 @@
 #include "ml_drift/common/tensor.h"  // from @ml_drift
 #include "ml_drift_delegate/delegate/composite/custom_parsers.h"
 #include "ml_drift_delegate/delegate/composite/ir/custom_parsers.h"
+#include "ml_drift_delegate/delegate/composite/kronecker_rotation_kernel.h"
 #include "ml_drift_delegate/tflite/ir_model_builder_helper.h"
 #include "ml_drift_delegate/tflite/object_reader.h"
 #include "ml_drift_delegate/tflite/shared_const_tensor_map.h"
@@ -62,7 +63,6 @@ using ::ml_drift::OperationType;
 using ::ml_drift::ir::IrModel;
 using ::ml_drift::ir::IrTensorId;
 using ::testing::ElementsAre;
-using ::testing::Eq;
 
 struct IntArrayHolder {
   IntArrayHolder(std::initializer_list<int> vals) {
@@ -754,15 +754,25 @@ TEST(RotatedLinearParserTest, RejectsInvalidAttributes) {
   }
 }
 
-TEST(RotatedLinearParserTest, ParsesR2RotatedSharedInt4OnGraphFloat32AndIr) {
-  // x: [1, 2, 16], weight: [8, 16] shared INT4 constant,
-  // bias: [8], rot_d: [4, 4] (d=4, m=4), rot_m: [4, 4], static_int8 + out_scale
+struct ParsedOpTypes {
+  std::vector<std::string> graph_float32;
+  std::vector<std::string> ir_model;
+};
+
+// Parses an `odml.rotated_linear` node on both paths and returns the op types
+// that each of them emitted. x: [1, 2, 16], weight: [8, 16] shared INT4
+// constant, bias: [8], rot_d: [d, d], rot_m: [16 / d, 16 / d], static_int8 +
+// out_scale.
+ParsedOpTypes ParseR2RotatedSharedInt4(int d) {
+  const int m = 16 / d;
   TestFixture fx;
   const int x_id = fx.AddActivation({1, 2, 16});
   const int w_id = fx.AddAffineInt4Weight(8, 16);
   const int bias_id = fx.AddFloatConst({8}, std::vector<float>(8, 0.5f));
-  const int rot_d_id = fx.AddFloatConst({4, 4}, std::vector<float>(16, 0.25f));
-  const int rot_m_id = fx.AddFloatConst({4, 4}, std::vector<float>(16, 0.25f));
+  const int rot_d_id =
+      fx.AddFloatConst({d, d}, std::vector<float>(d * d, 0.25f));
+  const int rot_m_id =
+      fx.AddFloatConst({m, m}, std::vector<float>(m * m, 0.25f));
   const int out_id = fx.AddActivation({1, 2, 8});
 
   IntArrayHolder inputs({x_id, w_id, bias_id, rot_d_id, rot_m_id});
@@ -784,6 +794,8 @@ TEST(RotatedLinearParserTest, ParsesR2RotatedSharedInt4OnGraphFloat32AndIr) {
   ctx.tensors_size = fx.tensors.size();
   TfLiteRegistration reg{};
 
+  ParsedOpTypes result;
+
   // GraphFloat32 path.
   RotatedLinearOperationParser parser;
   EXPECT_OK(parser.IsSupported(&ctx, &node, &reg));
@@ -798,22 +810,9 @@ TEST(RotatedLinearParserTest, ParsesR2RotatedSharedInt4OnGraphFloat32AndIr) {
                       /*tensor_to_buffer_id_map=*/nullptr, &external_buffer_ids,
                       &shared_tensors);
   parser.Parse(&node, &reg, &graph, &reader);
-
-  std::vector<std::string> op_types;
   for (const auto* n : graph.nodes()) {
-    op_types.push_back(n->operation.type);
+    result.graph_float32.push_back(n->operation.type);
   }
-  EXPECT_THAT(op_types,
-              ElementsAre(ToString(OperationType::kReshape),
-                          ToString(OperationType::kFullyConnected),
-                          ToString(OperationType::kTranspose),
-                          ToString(OperationType::kFullyConnected),
-                          ToString(OperationType::kTranspose),
-                          ToString(OperationType::kReshape),
-                          ToString(OperationType::kQuantizeAndDequantize),
-                          ToString(OperationType::kFullyConnectedInt4),
-                          ToString(OperationType::kAdd),
-                          ToString(OperationType::kQuantizeAndDequantize)));
 
   // IrModel path.
   auto ir_parsers = ir::GetCustomParsers();
@@ -832,23 +831,41 @@ TEST(RotatedLinearParserTest, ParsesR2RotatedSharedInt4OnGraphFloat32AndIr) {
 
   ir::IrModelBuilderOptions ir_options;
   ir_parser.convert(ctx, node, reg, tensor_map, ir_options, ir_model);
-
-  std::vector<std::string> ir_ops;
   for (const auto& op : ir_model.ops()) {
-    ir_ops.push_back(op->name);
+    result.ir_model.push_back(op->name);
   }
-  EXPECT_THAT(ir_ops,
-              ElementsAre(ToString(OperationType::kReshape),
-                          ToString(OperationType::kFullyConnected),
-                          ToString(OperationType::kTranspose),
-                          ToString(OperationType::kFullyConnected),
-                          ToString(OperationType::kTranspose),
-                          ToString(OperationType::kReshape),
-                          ToString(OperationType::kQuantizeAndDequantize),
-                          ToString(OperationType::kFullyConnectedInt4),
-                          ToString(OperationType::kAdd),
-                          ToString(OperationType::kQuantizeAndDequantize)));
-  EXPECT_THAT(ir_ops.size(), Eq(10));
+  return result;
+}
+
+TEST(RotatedLinearParserTest, ParsesR2RotatedSharedInt4OnGraphFloat32AndIr) {
+  // d = 4 and m = 4 start on slice boundaries: single fused rotation op.
+  const ParsedOpTypes ops = ParseR2RotatedSharedInt4(/*d=*/4);
+  const auto expected =
+      ElementsAre(std::string(kKroneckerRotationType),
+                  ToString(OperationType::kQuantizeAndDequantize),
+                  ToString(OperationType::kFullyConnectedInt4),
+                  ToString(OperationType::kAdd),
+                  ToString(OperationType::kQuantizeAndDequantize));
+  EXPECT_THAT(ops.graph_float32, expected);
+  EXPECT_THAT(ops.ir_model, expected);
+}
+
+TEST(RotatedLinearParserTest,
+     FallsBackToGenericChainWhenBlocksAreNotSliceAligned) {
+  // d = 2 does not start on slice boundaries: generic operation chain.
+  const ParsedOpTypes ops = ParseR2RotatedSharedInt4(/*d=*/2);
+  const auto expected = ElementsAre(
+      ToString(OperationType::kReshape),
+      ToString(OperationType::kFullyConnected),
+      ToString(OperationType::kTranspose),
+      ToString(OperationType::kFullyConnected),
+      ToString(OperationType::kTranspose), ToString(OperationType::kReshape),
+      ToString(OperationType::kQuantizeAndDequantize),
+      ToString(OperationType::kFullyConnectedInt4),
+      ToString(OperationType::kAdd),
+      ToString(OperationType::kQuantizeAndDequantize));
+  EXPECT_THAT(ops.graph_float32, expected);
+  EXPECT_THAT(ops.ir_model, expected);
 }
 
 TEST(RotatedLinearParserTest, RejectsNullHostDataAndNonConstantUnlessExternal) {

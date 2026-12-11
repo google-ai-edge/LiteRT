@@ -44,6 +44,7 @@
 #include "ml_drift_delegate/delegate/composite/gated_delta_update_parser.h"
 #include "ml_drift_delegate/delegate/composite/glu_kernel.h"
 #include "ml_drift_delegate/delegate/composite/glu_parser.h"
+#include "ml_drift_delegate/delegate/composite/kronecker_rotation_kernel.h"
 #include "ml_drift_delegate/delegate/composite/l2_clip_kernel.h"
 #include "ml_drift_delegate/delegate/composite/l2_clip_parser.h"
 #include "ml_drift_delegate/delegate/composite/moe_experts_kernel.h"
@@ -306,6 +307,10 @@ absl::Status LiteRtOpSelector::GPUOperationFromNode(
   }
   if (node.operation.type == kBlockFfwSiluType) {
     return CreateBlockFfwSiluFromNode(op_def, inputs, outputs, model_builder);
+  }
+  if (node.operation.type == kKroneckerRotationType) {
+    return CreateKroneckerRotationFromNode(inputs, outputs, node,
+                                           model_builder);
   }
   if (node.operation.type ==
       ToString(::ml_drift::OperationType::kScaledDotProductAttention)) {

@@ -42,6 +42,7 @@
 #include "ml_drift_delegate/delegate/composite/add_values_to_cache_parser.h"
 #include "ml_drift_delegate/delegate/composite/block_ffw_parser.h"
 #include "ml_drift_delegate/delegate/composite/fused_sdpa_cache_update_parser.h"
+#include "ml_drift_delegate/delegate/composite/kronecker_rotation_kernel.h"
 #include "ml_drift_delegate/delegate/composite/sdpa_transposed_parser.h"
 #include "ml_drift_delegate/delegate/composite/short_conv_step_parser.h"
 #include "ml_drift_delegate/delegate/composite/sparse_sdpa_transposed_parser.h"
@@ -1242,6 +1243,65 @@ TEST(LiteRtOpSelectorTest,
                   .code(),
               absl::StatusCode::kInvalidArgument);
   }
+}
+
+TEST(LiteRtOpSelectorTest, KroneckerRotationUsesKroneckerRotationKernel) {
+  const GpuInfo gpu_info = GetTestGpuInfo();
+  CreateGpuModelInfo create_info;
+  create_info.precision = CalculationsPrecision::kF32;
+  create_info.storage_type = TensorStorageType::kBuffer;
+
+  GpuModelBuilderOptions options;
+  options.storage = TensorStorageType::kBuffer;
+  GpuModelBuilder builder(gpu_info, options);
+
+  const BHWC shape(1, 1, 4, 16 * 4);
+  TensorDescriptor desc(DataType::kFloat32, TensorStorageType::kBuffer,
+                        Layout::kHWC);
+  desc.SetBHWCShape(shape);
+  auto src = builder.AddTensor(desc);
+  auto other = builder.AddTensor(desc);
+  auto dst = builder.AddTensor(desc);
+
+  Value v_src{src.id, {DataType::kFloat32, shape}};
+  Value v_other{other.id, {DataType::kFloat32, shape}};
+  Value v_dst{dst.id, {DataType::kFloat32, shape}};
+
+  OperationDef op_def;
+  op_def.src_tensors = {src.tensor_desc};
+  op_def.dst_tensors = {dst.tensor_desc};
+
+  GraphFloat32 graph;
+  Node* node = graph.NewNode();
+  node->operation.type = std::string(kKroneckerRotationType);
+  KroneckerRotationAttributes attr;
+  attr.inner_size = 16;
+  attr.outer_size = 4;
+  attr.inner_weights.assign(16 * 16, 0.1f);
+  attr.outer_weights.assign(4 * 4, 0.1f);
+  node->operation.attributes = attr;
+
+  LiteRtOpSelector selector(&create_info, &gpu_info);
+  // The rotation takes exactly one input.
+  EXPECT_THAT(selector.GPUOperationFromNode(op_def, {&v_src, &v_other},
+                                            {&v_dst}, *node, &builder),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  ASSERT_OK(selector.GPUOperationFromNode(op_def, {&v_src}, {&v_dst}, *node,
+                                          &builder));
+
+  GpuModel gpu_model;
+  ASSERT_OK(builder.GetGpuModel({src.id}, {dst.id}, &gpu_model));
+  ASSERT_EQ(gpu_model.nodes.size(), 1);
+  EXPECT_EQ(gpu_model.nodes[0].name, "kronecker_rotation_fused");
+  EXPECT_EQ(gpu_model.nodes[0].outputs[0], dst.id);
+
+  // Attributes of another operation are rejected.
+  Node* bad_node = graph.NewNode();
+  bad_node->operation.type = std::string(kKroneckerRotationType);
+  bad_node->operation.attributes = SliceAttributes();
+  EXPECT_THAT(selector.GPUOperationFromNode(op_def, {&v_src}, {&v_dst},
+                                            *bad_node, &builder),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 }
 }  // namespace
 }  // namespace litert::ml_drift
