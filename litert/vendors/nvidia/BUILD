@@ -68,6 +68,7 @@ cc_library(
         "//litert/c:litert_common",
         "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
+        "@com_google_absl//absl/base:core_headers",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",
     ],
