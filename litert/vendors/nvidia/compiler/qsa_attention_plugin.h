@@ -48,7 +48,8 @@ nvinfer1::IPluginV3* CreateQsaIndexerPlugin(
 //           [1, H_kv, D, L], topk [1, S, block_topk] INT32, mask [1, 1, S, L]
 //           (BOOL, or FP32 where 0 sees the key), and optional trailing
 //           mask_rows [1, S, 4] INT32 when `has_mask_rows` is true
-//   output  [1, S, H_q, D] in q's type
+//   output  [1, S, H_q, D] in q's type (or `out_type` when non-zero:
+//           1 = FP32, 2 = FP16, 3 = BF16; see kLiteRtNvidiaQsaType*)
 // With k_scale and v_scale (both positive) k and v are INT8 tensors of
 // symmetric per-tensor quantization instead, read as they are: a key is
 // k_scale times its value, a value v_scale times its. When int8_tiled is
@@ -56,11 +57,13 @@ nvinfer1::IPluginV3* CreateQsaIndexerPlugin(
 // steps run on the tensor-core tile path (1 = single-pass FP16 weights,
 // 2 = high-precision split weights and native BF16 tensor cores for BF16
 // queries); the mode is serialized so deserialized engines always run the plan
-// their workspace was sized for. Null for scales that are not both 0 or both
-// positive and finite.
+// their workspace was sized for. When `q_round_type` is non-zero (1 = FP32,
+// 2 = FP16, 3 = BF16), the plugin accepts BF16 queries directly and matches a
+// folded cast to that type bit for bit. Null for invalid scales or type codes.
 nvinfer1::IPluginV3* CreateQsaAttentionPlugin(
     float scale, bool value_columns, float k_scale = 0.0f, float v_scale = 0.0f,
-    int32_t int8_tiled = 0, bool has_mask_rows = false) noexcept;
+    int32_t int8_tiled = 0, bool has_mask_rows = false, int32_t out_type = 0,
+    int32_t q_round_type = 0) noexcept;
 
 // Referenced by the dispatch library so the creators' registration objects
 // are retained when linking the shared library used for engine

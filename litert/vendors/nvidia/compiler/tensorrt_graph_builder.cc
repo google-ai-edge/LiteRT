@@ -19837,6 +19837,49 @@ class TensorRtGraphBuilder {
     const auto& p = parsed->params;
     const auto& in = op.Inputs();
     LITERT_ASSIGN_OR_RETURN(auto* q, GetTensor(in[0]));
+    int32_t out_type = kLiteRtNvidiaQsaTypeDefault;
+    int32_t q_round_type = kLiteRtNvidiaQsaTypeDefault;
+    if (LiteRtNvidiaQsaFoldQueryCastEnabled() &&
+        (q->getType() == nvinfer1::DataType::kHALF ||
+         q->getType() == nvinfer1::DataType::kFLOAT)) {
+      Tensor cursor = in[0];
+      nvinfer1::ITensor* folded_q = nullptr;
+      for (int hop = 0; hop < 2; ++hop) {
+        const auto producer = cursor.GetDefiningOp();
+        if (!producer || producer->Code() != kLiteRtOpCodeTflCast ||
+            producer->Inputs().size() != 1 || producer->Outputs().size() != 1 ||
+            !IsFloatLike(producer->Inputs()[0].ElementType()) ||
+            !IsFloatLike(cursor.ElementType()) ||
+            producer->Inputs()[0].HasWeights() ||
+            producer->Inputs()[0].QTypeId() != kLiteRtQuantizationNone) {
+          break;
+        }
+        const auto src_it = tensor_map_.find(producer->Inputs()[0].Get());
+        if (src_it == tensor_map_.end() || src_it->second == nullptr) break;
+        const nvinfer1::DataType src_type = src_it->second->getType();
+        if (src_type == nvinfer1::DataType::kBF16) {
+          folded_q = src_it->second;
+          break;
+        }
+        if (src_type != nvinfer1::DataType::kFLOAT) break;
+        cursor = producer->Inputs()[0];
+      }
+      if (folded_q != nullptr) {
+        const nvinfer1::Dims q_dims = q->getDimensions();
+        const nvinfer1::Dims src_dims = folded_q->getDimensions();
+        bool same_dims = q_dims.nbDims == src_dims.nbDims;
+        for (int d = 0; same_dims && d < q_dims.nbDims; ++d) {
+          same_dims = q_dims.d[d] == src_dims.d[d];
+        }
+        if (same_dims) {
+          out_type = q->getType() == nvinfer1::DataType::kHALF
+                         ? kLiteRtNvidiaQsaTypeFloat16
+                         : kLiteRtNvidiaQsaTypeFloat32;
+          q_round_type = out_type;
+          q = folded_q;
+        }
+      }
+    }
     nvinfer1::ITensor* caches[2] = {nullptr, nullptr};
     for (int i = 0; i < 2; ++i) {
       const Tensor cache = in[1 + i];
@@ -19889,9 +19932,9 @@ class TensorRtGraphBuilder {
     const bool has_mask_rows = mask_rows != nullptr;
     const int32_t int8_tiled =
         (parsed->int8_caches && rows) ? QsaInt8TiledMode() : 0;
-    TrtPtr<nvinfer1::IPluginV3> plugin(
-        CreateQsaAttentionPlugin(p.scale, /*value_columns=*/!rows, p.k_scale,
-                                 p.v_scale, int8_tiled, has_mask_rows));
+    TrtPtr<nvinfer1::IPluginV3> plugin(CreateQsaAttentionPlugin(
+        p.scale, /*value_columns=*/!rows, p.k_scale, p.v_scale, int8_tiled,
+        has_mask_rows, out_type, q_round_type));
     if (!plugin) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to create the QSA attention plugin");

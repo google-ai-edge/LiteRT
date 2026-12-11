@@ -4898,4 +4898,471 @@ TEST(QsaAttentionTest, TiledInt8FetchWorksUnderCudaGraphCapture) {
   }
 }
 
+TEST(QsaSparseAttentionTest,
+     Bf16QueryWithOutTypeAndRoundingMatchesCastThenLaunchBitForBit) {
+  struct Case {
+    const char* name;
+    int32_t rows;
+    int32_t q_heads;
+    int32_t kv_heads;
+    int32_t head_dim;
+    int32_t cache_len;
+    int32_t block_topk;
+    int32_t cache_type;
+    int32_t value_columns;
+    int32_t int8_tiled;
+    bool bool_mask;
+    uint32_t seed;
+  };
+  const std::vector<Case> cases = {
+      // Single-row QsaAttendRowKernel: splits == 1 (block_topk <= kRowEntries
+      // = 14) and splits > 1 (QsaCombineRowKernel), INT8 and FP16 caches.
+      {"row_int8_1split", 1, 8, 2, 128, 256, 8, kLiteRtNvidiaQsaCacheInt8, 0, 2,
+       true, 1201},
+      {"row_fp16_1split", 1, 8, 2, 128, 256, 8, kLiteRtNvidiaQsaFloat16, 0, 0,
+       true, 1210},
+      {"row_int8_multi_split", 1, 16, 2, 256, 4096, 256,
+       kLiteRtNvidiaQsaCacheInt8, 0, 2, true, 1202},
+      {"row_fp16_multi_split", 1, 8, 2, 128, 4096, 256, kLiteRtNvidiaQsaFloat16,
+       0, 0, true, 1203},
+      // Multi-row QsaAttendTileKernel: splits == 1 (kv_heads * tiles = 16 * 6
+      // = 96 >= kTileTargetCtas = 84) and splits > 1 (QsaCombineKernel),
+      // INT8 fast/hp and FP16 caches.
+      {"tile_int8_hp_1split", 96, 16, 16, 64, 512, 32,
+       kLiteRtNvidiaQsaCacheInt8, 0, 2, true, 1204},
+      {"tile_int8_fast_1split", 96, 16, 16, 64, 512, 32,
+       kLiteRtNvidiaQsaCacheInt8, 0, 1, false, 1206},
+      {"tile_fp16_1split", 96, 16, 16, 64, 512, 32, kLiteRtNvidiaQsaFloat16, 0,
+       0, true, 1211},
+      {"tile_int8_hp_multi_split", 4, 16, 2, 256, 4096, 128,
+       kLiteRtNvidiaQsaCacheInt8, 0, 2, true, 1205},
+      {"tile_fp16_multi_split", 4, 8, 2, 128, 4096, 128,
+       kLiteRtNvidiaQsaFloat16, 0, 0, true, 1207},
+      // Generic CUDA-core QsaAttendKernel: splits == 1 (kv_heads * row_groups
+      // = 16 * 16 = 256 >= kTargetCtas = 256) and splits > 1
+      // (QsaCombineKernel).
+      {"generic_int8_cols_1split", 64, 16, 16, 64, 512, 32,
+       kLiteRtNvidiaQsaCacheInt8, 1, 0, true, 1208},
+      {"generic_int8_rows_1split", 64, 16, 16, 64, 512, 32,
+       kLiteRtNvidiaQsaCacheInt8, 0, 0, true, 1212},
+      {"generic_int8_multi_split", 2, 8, 2, 128, 4096, 128,
+       kLiteRtNvidiaQsaCacheInt8, 0, 0, true, 1209},
+  };
+
+  for (const Case& tc : cases) {
+    for (int32_t target_type :
+         {kLiteRtNvidiaQsaFloat16, kLiteRtNvidiaQsaFloat32}) {
+      SCOPED_TRACE(::testing::Message()
+                   << tc.name << " target_type=" << target_type);
+      ref::AttentionShape shape;
+      shape.rows = tc.rows;
+      shape.q_heads = tc.q_heads;
+      shape.kv_heads = tc.kv_heads;
+      shape.head_dim = tc.head_dim;
+      shape.cache_len = tc.cache_len;
+      shape.block_topk = tc.block_topk;
+      shape.scale = 1.0f / std::sqrt(static_cast<float>(tc.head_dim));
+      shape.value_columns = tc.value_columns != 0;
+
+      AttentionCase c = MakeAttentionCase(shape, tc.seed);
+      const int pos0 = std::max(0, tc.cache_len - tc.rows - 1);
+      c.mask.Causal(pos0, tc.rows);
+      SelectRandomBlocks(c, pos0, tc.seed + 100);
+      // Inject FP16 edge values (subnormals, underflow, ties, and FP16
+      // overflow > 65504) into head 0 while keeping the remaining heads in
+      // normal range, so both finite non-zero attention and BF16->FP16
+      // rounding/overflow parity are directly exercised.
+      const float edge_vals[] = {1e-5f,     -1e-5f,        1e-9f,
+                                 -1e-9f,    65504.0f,      -65504.0f,
+                                 3.140625f, -0.333984375f, 70144.0f};
+      for (size_t i = 0; i < std::min(c.q.size(), std::size(edge_vals)); ++i) {
+        c.q[i] = edge_vals[i];
+      }
+
+      const Typed q_bf16 = AsType(c.q, kLiteRtNvidiaQsaBFloat16);
+      const Typed q_cast = AsType(q_bf16.held, target_type);
+      const float k_scale =
+          tc.cache_type == kLiteRtNvidiaQsaCacheInt8 ? 0.0113f : 0.0f;
+      const float v_scale =
+          tc.cache_type == kLiteRtNvidiaQsaCacheInt8 ? 0.0179f : 0.0f;
+      const Typed k_buf = AsCache(c.k, tc.cache_type, k_scale);
+      const Typed v_buf = AsCache(c.v, tc.cache_type, v_scale);
+
+      Device q_bf16_d = Upload(q_bf16.bytes);
+      Device q_cast_d = Upload(q_cast.bytes);
+      Device k_d = Upload(k_buf.bytes);
+      Device v_d = Upload(v_buf.bytes);
+      Device topk_d = Upload(c.topk);
+      Device mask_d = c.mask.Upload(tc.bool_mask);
+
+      LiteRtNvidiaQsaAttentionParams cast_params = {};
+      cast_params.rows = shape.rows;
+      cast_params.q_heads = shape.q_heads;
+      cast_params.kv_heads = shape.kv_heads;
+      cast_params.head_dim = shape.head_dim;
+      cast_params.cache_len = shape.cache_len;
+      cast_params.block_topk = shape.block_topk;
+      cast_params.q_type = target_type;
+      cast_params.cache_type = tc.cache_type;
+      cast_params.value_columns = tc.value_columns;
+      cast_params.mask_type =
+          tc.bool_mask ? kLiteRtNvidiaQsaMaskBool : kLiteRtNvidiaQsaMaskFloat;
+      cast_params.scale = shape.scale;
+      cast_params.k_scale = k_scale;
+      cast_params.v_scale = v_scale;
+      cast_params.int8_tiled = tc.int8_tiled;
+      ASSERT_TRUE(LiteRtNvidiaQsaAttentionSupports(&cast_params));
+
+      LiteRtNvidiaQsaAttentionParams folded_params = cast_params;
+      folded_params.q_type = kLiteRtNvidiaQsaBFloat16;
+      folded_params.out_type = target_type + 1;
+      folded_params.q_round_type = target_type + 1;
+      ASSERT_TRUE(LiteRtNvidiaQsaAttentionSupports(&folded_params));
+
+      const size_t work_bytes =
+          LiteRtNvidiaQsaAttentionWorkspaceBytes(&cast_params);
+      ASSERT_EQ(LiteRtNvidiaQsaAttentionWorkspaceBytes(&folded_params),
+                work_bytes);
+      Device work_d = Allocate(work_bytes);
+      const size_t out_bytes = q_cast.bytes.size();
+      Device out_cast_d = Allocate(out_bytes);
+      Device out_folded_d = Allocate(out_bytes);
+
+      ASSERT_EQ(LiteRtNvidiaLaunchQsaAttention(
+                    &cast_params, q_cast_d.get(), k_d.get(), v_d.get(),
+                    static_cast<const int32_t*>(topk_d.get()), mask_d.get(),
+                    nullptr, out_cast_d.get(), work_d.get(), nullptr),
+                cudaSuccess);
+      ASSERT_EQ(LiteRtNvidiaLaunchQsaAttention(
+                    &folded_params, q_bf16_d.get(), k_d.get(), v_d.get(),
+                    static_cast<const int32_t*>(topk_d.get()), mask_d.get(),
+                    nullptr, out_folded_d.get(), work_d.get(), nullptr),
+                cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+      const auto out_cast = Download<uint8_t>(out_cast_d, out_bytes);
+      const auto out_folded = Download<uint8_t>(out_folded_d, out_bytes);
+      // Confirm non-trivial outputs (test is not vacuously comparing zeros).
+      const auto out_floats = FromType(out_folded, target_type);
+      bool has_nonzero_finite = false;
+      for (float val : out_floats) {
+        if (std::isfinite(val) && val != 0.0f) {
+          has_nonzero_finite = true;
+          break;
+        }
+      }
+      ASSERT_TRUE(has_nonzero_finite);
+      EXPECT_EQ(std::memcmp(out_folded.data(), out_cast.data(), out_bytes), 0);
+
+      // On row, CUDA-core, and tiled INT8 HP paths with BF16->FP16 overflow in
+      // q, omitting q_round_type must produce different bits (proving
+      // q_round_type is active and needed for bit-exact cast folding).
+      if (target_type == kLiteRtNvidiaQsaFloat16 &&
+          (tc.rows == 1 || tc.value_columns != 0 ||
+           (tc.cache_type == kLiteRtNvidiaQsaCacheInt8 &&
+            tc.int8_tiled != 1))) {
+        LiteRtNvidiaQsaAttentionParams unrounded_params = folded_params;
+        unrounded_params.q_round_type = kLiteRtNvidiaQsaTypeDefault;
+        Device out_unrounded_d = Allocate(out_bytes);
+        ASSERT_EQ(LiteRtNvidiaLaunchQsaAttention(
+                      &unrounded_params, q_bf16_d.get(), k_d.get(), v_d.get(),
+                      static_cast<const int32_t*>(topk_d.get()), mask_d.get(),
+                      nullptr, out_unrounded_d.get(), work_d.get(), nullptr),
+                  cudaSuccess);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto out_unrounded =
+            Download<uint8_t>(out_unrounded_d, out_bytes);
+        EXPECT_NE(std::memcmp(out_unrounded.data(), out_cast.data(), out_bytes),
+                  0);
+      }
+    }
+  }
+}
+
+TEST(QsaSparseAttentionTest,
+     SubnormalQueryRoundingMatchesCastThenLaunchBitForBit) {
+  // All query values lie strictly in +/-[2^-25, 2^-17) (no FP16 overflow/inf)
+  // while keys are scaled large enough that q.k moves softmax weights; this
+  // isolates FP16 subnormal/underflow rounding in RoundQueryEight below
+  // overflow across direct (splits == 1) and combined (splits > 1) paths.
+  struct Case {
+    const char* name;
+    int32_t rows;
+    int32_t q_heads;
+    int32_t kv_heads;
+    int32_t head_dim;
+    int32_t cache_len;
+    int32_t block_topk;
+    int32_t cache_type;
+    int32_t value_columns;
+    int32_t int8_tiled;
+    uint32_t seed;
+  };
+  const std::vector<Case> cases = {
+      {"row_int8_1split", 1, 8, 2, 128, 256, 8, kLiteRtNvidiaQsaCacheInt8, 0, 2,
+       1301},
+      {"row_int8_multi_split", 1, 8, 2, 128, 512, 64, kLiteRtNvidiaQsaCacheInt8,
+       0, 2, 1302},
+      {"row_fp16_1split", 1, 8, 2, 128, 256, 8, kLiteRtNvidiaQsaFloat16, 0, 0,
+       1303},
+      {"generic_int8_1split", 64, 16, 16, 64, 512, 32,
+       kLiteRtNvidiaQsaCacheInt8, 1, 0, 1304},
+      {"generic_int8_multi_split", 2, 8, 2, 128, 512, 64,
+       kLiteRtNvidiaQsaCacheInt8, 0, 0, 1305},
+      {"tile_int8_hp_1split", 96, 16, 16, 64, 512, 32,
+       kLiteRtNvidiaQsaCacheInt8, 0, 2, 1306},
+      {"tile_int8_hp_multi_split", 4, 8, 2, 128, 512, 64,
+       kLiteRtNvidiaQsaCacheInt8, 0, 2, 1307},
+  };
+
+  for (const Case& tc : cases) {
+    SCOPED_TRACE(tc.name);
+    ref::AttentionShape shape;
+    shape.rows = tc.rows;
+    shape.q_heads = tc.q_heads;
+    shape.kv_heads = tc.kv_heads;
+    shape.head_dim = tc.head_dim;
+    shape.cache_len = tc.cache_len;
+    shape.block_topk = tc.block_topk;
+    shape.scale = 1.0f / std::sqrt(static_cast<float>(tc.head_dim));
+    shape.value_columns = tc.value_columns != 0;
+
+    AttentionCase c = MakeAttentionCase(shape, tc.seed);
+    const int pos0 = std::max(0, tc.cache_len - tc.rows - 1);
+    c.mask.Causal(pos0, tc.rows);
+    SelectRandomBlocks(c, pos0, tc.seed + 100);
+
+    Random q_rng(tc.seed + 200);
+    for (float& qv : c.q) {
+      const int exp = q_rng.Int(-25, -18);
+      const float mag = std::ldexp(q_rng.Uniform(1.0f, 2.0f), exp);
+      qv = (q_rng.Int(0, 1) == 0) ? mag : -mag;
+    }
+    const Typed q_bf16 = AsType(c.q, kLiteRtNvidiaQsaBFloat16);
+    const Typed q_fp16 = AsType(q_bf16.held, kLiteRtNvidiaQsaFloat16);
+    size_t changed = 0;
+    for (size_t i = 0; i < q_bf16.held.size(); ++i) {
+      if (q_bf16.held[i] != q_fp16.held[i]) ++changed;
+    }
+    ASSERT_GT(changed * 2, q_bf16.held.size());
+
+    float k_scale = 0.0f;
+    float v_scale = 0.0f;
+    if (tc.cache_type == kLiteRtNvidiaQsaCacheInt8) {
+      // INT8 keys represent values up to +/-635000 while staying finite in FP32
+      // and moving q.k into O(1) for subnormal q.
+      k_scale = 5000.0f;
+      v_scale = 0.0179f;
+      for (float& kv : c.k) kv *= k_scale * 127.0f;
+    } else {
+      for (float& kv : c.k) kv *= 16000.0f;
+    }
+    const Typed k_buf = AsCache(c.k, tc.cache_type, k_scale);
+    const Typed v_buf = AsCache(c.v, tc.cache_type, v_scale);
+
+    Device q_bf16_d = Upload(q_bf16.bytes);
+    Device q_fp16_d = Upload(q_fp16.bytes);
+    Device k_d = Upload(k_buf.bytes);
+    Device v_d = Upload(v_buf.bytes);
+    Device topk_d = Upload(c.topk);
+    Device mask_d = c.mask.Upload(true);
+
+    LiteRtNvidiaQsaAttentionParams cast_params = {};
+    cast_params.rows = shape.rows;
+    cast_params.q_heads = shape.q_heads;
+    cast_params.kv_heads = shape.kv_heads;
+    cast_params.head_dim = shape.head_dim;
+    cast_params.cache_len = shape.cache_len;
+    cast_params.block_topk = shape.block_topk;
+    cast_params.q_type = kLiteRtNvidiaQsaFloat16;
+    cast_params.cache_type = tc.cache_type;
+    cast_params.value_columns = tc.value_columns;
+    cast_params.mask_type = kLiteRtNvidiaQsaMaskBool;
+    cast_params.scale = shape.scale;
+    cast_params.k_scale = k_scale;
+    cast_params.v_scale = v_scale;
+    cast_params.int8_tiled = tc.int8_tiled;
+
+    LiteRtNvidiaQsaAttentionParams folded_params = cast_params;
+    folded_params.q_type = kLiteRtNvidiaQsaBFloat16;
+    folded_params.out_type = kLiteRtNvidiaQsaTypeFloat16;
+    folded_params.q_round_type = kLiteRtNvidiaQsaTypeFloat16;
+
+    LiteRtNvidiaQsaAttentionParams unrounded_params = folded_params;
+    unrounded_params.q_round_type = kLiteRtNvidiaQsaTypeDefault;
+
+    const size_t work_bytes =
+        LiteRtNvidiaQsaAttentionWorkspaceBytes(&cast_params);
+    Device work_d = Allocate(work_bytes);
+    const size_t out_bytes = q_fp16.bytes.size();
+    Device out_cast_d = Allocate(out_bytes);
+    Device out_folded_d = Allocate(out_bytes);
+    Device out_unrounded_d = Allocate(out_bytes);
+
+    ASSERT_EQ(LiteRtNvidiaLaunchQsaAttention(
+                  &cast_params, q_fp16_d.get(), k_d.get(), v_d.get(),
+                  static_cast<const int32_t*>(topk_d.get()), mask_d.get(),
+                  nullptr, out_cast_d.get(), work_d.get(), nullptr),
+              cudaSuccess);
+    ASSERT_EQ(LiteRtNvidiaLaunchQsaAttention(
+                  &folded_params, q_bf16_d.get(), k_d.get(), v_d.get(),
+                  static_cast<const int32_t*>(topk_d.get()), mask_d.get(),
+                  nullptr, out_folded_d.get(), work_d.get(), nullptr),
+              cudaSuccess);
+    ASSERT_EQ(LiteRtNvidiaLaunchQsaAttention(
+                  &unrounded_params, q_bf16_d.get(), k_d.get(), v_d.get(),
+                  static_cast<const int32_t*>(topk_d.get()), mask_d.get(),
+                  nullptr, out_unrounded_d.get(), work_d.get(), nullptr),
+              cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto out_cast = Download<uint8_t>(out_cast_d, out_bytes);
+    const auto out_folded = Download<uint8_t>(out_folded_d, out_bytes);
+    const auto out_unrounded = Download<uint8_t>(out_unrounded_d, out_bytes);
+    const auto out_floats = FromType(out_folded, kLiteRtNvidiaQsaFloat16);
+    bool nonzero = false;
+    for (float val : out_floats) {
+      ASSERT_TRUE(std::isfinite(val));
+      if (val != 0.0f) nonzero = true;
+    }
+    ASSERT_TRUE(nonzero);
+    EXPECT_EQ(std::memcmp(out_folded.data(), out_cast.data(), out_bytes), 0);
+    EXPECT_NE(std::memcmp(out_unrounded.data(), out_cast.data(), out_bytes), 0);
+  }
+}
+
+TEST(QsaSparseAttentionTest,
+     AllQueryAndOutputTypePairsMatchCastThenLaunchBitForBit) {
+  // Exercise every supported (src_type, target_type) pair in {FP32, FP16, BF16}
+  // — including out_type/q_round_type == BF16 and FP16/FP32 queries with
+  // rounding — across 1-split direct writers and multi-split combine writers.
+  struct Case {
+    const char* name;
+    int32_t rows;
+    int32_t q_heads;
+    int32_t kv_heads;
+    int32_t head_dim;
+    int32_t cache_len;
+    int32_t block_topk;
+    int32_t cache_type;
+    int32_t value_columns;
+    int32_t int8_tiled;
+    uint32_t seed;
+  };
+  const std::vector<Case> cases = {
+      {"row_int8_1split", 1, 8, 2, 128, 256, 8, kLiteRtNvidiaQsaCacheInt8, 0, 2,
+       1401},
+      {"row_int8_multi_split", 1, 8, 2, 128, 512, 64, kLiteRtNvidiaQsaCacheInt8,
+       0, 2, 1402},
+      {"row_fp16_1split", 1, 8, 2, 128, 256, 8, kLiteRtNvidiaQsaFloat16, 0, 0,
+       1403},
+      {"tile_int8_hp_1split", 96, 16, 16, 64, 512, 32,
+       kLiteRtNvidiaQsaCacheInt8, 0, 2, 1404},
+      {"tile_int8_fast_1split", 96, 16, 16, 64, 512, 32,
+       kLiteRtNvidiaQsaCacheInt8, 0, 1, 1405},
+      {"tile_fp16_1split", 96, 16, 16, 64, 512, 32, kLiteRtNvidiaQsaFloat16, 0,
+       0, 1406},
+      {"tile_int8_hp_multi_split", 4, 8, 2, 128, 512, 64,
+       kLiteRtNvidiaQsaCacheInt8, 0, 2, 1407},
+      {"generic_int8_cols_1split", 64, 16, 16, 64, 512, 32,
+       kLiteRtNvidiaQsaCacheInt8, 1, 0, 1408},
+      {"generic_int8_multi_split", 2, 8, 2, 128, 512, 64,
+       kLiteRtNvidiaQsaCacheInt8, 0, 0, 1409},
+  };
+  const int32_t kTypes[3] = {kLiteRtNvidiaQsaFloat32, kLiteRtNvidiaQsaFloat16,
+                             kLiteRtNvidiaQsaBFloat16};
+
+  for (const Case& tc : cases) {
+    ref::AttentionShape shape;
+    shape.rows = tc.rows;
+    shape.q_heads = tc.q_heads;
+    shape.kv_heads = tc.kv_heads;
+    shape.head_dim = tc.head_dim;
+    shape.cache_len = tc.cache_len;
+    shape.block_topk = tc.block_topk;
+    shape.scale = 1.0f / std::sqrt(static_cast<float>(tc.head_dim));
+    shape.value_columns = tc.value_columns != 0;
+
+    AttentionCase c = MakeAttentionCase(shape, tc.seed);
+    const int pos0 = std::max(0, tc.cache_len - tc.rows - 1);
+    c.mask.Causal(pos0, tc.rows);
+    SelectRandomBlocks(c, pos0, tc.seed + 100);
+
+    const float k_scale =
+        tc.cache_type == kLiteRtNvidiaQsaCacheInt8 ? 0.0113f : 0.0f;
+    const float v_scale =
+        tc.cache_type == kLiteRtNvidiaQsaCacheInt8 ? 0.0179f : 0.0f;
+    const Typed k_buf = AsCache(c.k, tc.cache_type, k_scale);
+    const Typed v_buf = AsCache(c.v, tc.cache_type, v_scale);
+    Device k_d = Upload(k_buf.bytes);
+    Device v_d = Upload(v_buf.bytes);
+    Device topk_d = Upload(c.topk);
+    Device mask_d = c.mask.Upload(true);
+
+    for (int32_t src_type : kTypes) {
+      const Typed q_src = AsType(c.q, src_type);
+      Device q_src_d = Upload(q_src.bytes);
+      for (int32_t target_type : kTypes) {
+        if (src_type == target_type) continue;
+        SCOPED_TRACE(::testing::Message() << tc.name << " src=" << src_type
+                                          << " dst=" << target_type);
+        const Typed q_cast = AsType(q_src.held, target_type);
+        Device q_cast_d = Upload(q_cast.bytes);
+
+        LiteRtNvidiaQsaAttentionParams cast_params = {};
+        cast_params.rows = shape.rows;
+        cast_params.q_heads = shape.q_heads;
+        cast_params.kv_heads = shape.kv_heads;
+        cast_params.head_dim = shape.head_dim;
+        cast_params.cache_len = shape.cache_len;
+        cast_params.block_topk = shape.block_topk;
+        cast_params.q_type = target_type;
+        cast_params.cache_type = tc.cache_type;
+        cast_params.value_columns = tc.value_columns;
+        cast_params.mask_type = kLiteRtNvidiaQsaMaskBool;
+        cast_params.scale = shape.scale;
+        cast_params.k_scale = k_scale;
+        cast_params.v_scale = v_scale;
+        cast_params.int8_tiled = tc.int8_tiled;
+
+        LiteRtNvidiaQsaAttentionParams folded_params = cast_params;
+        folded_params.q_type = src_type;
+        folded_params.out_type = target_type + 1;
+        folded_params.q_round_type = target_type + 1;
+
+        const size_t work_bytes =
+            LiteRtNvidiaQsaAttentionWorkspaceBytes(&cast_params);
+        Device work_d = Allocate(work_bytes);
+        const size_t out_bytes = q_cast.bytes.size();
+        Device out_cast_d = Allocate(out_bytes);
+        Device out_folded_d = Allocate(out_bytes);
+
+        ASSERT_EQ(LiteRtNvidiaLaunchQsaAttention(
+                      &cast_params, q_cast_d.get(), k_d.get(), v_d.get(),
+                      static_cast<const int32_t*>(topk_d.get()), mask_d.get(),
+                      nullptr, out_cast_d.get(), work_d.get(), nullptr),
+                  cudaSuccess);
+        ASSERT_EQ(LiteRtNvidiaLaunchQsaAttention(
+                      &folded_params, q_src_d.get(), k_d.get(), v_d.get(),
+                      static_cast<const int32_t*>(topk_d.get()), mask_d.get(),
+                      nullptr, out_folded_d.get(), work_d.get(), nullptr),
+                  cudaSuccess);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        const auto out_cast = Download<uint8_t>(out_cast_d, out_bytes);
+        const auto out_folded = Download<uint8_t>(out_folded_d, out_bytes);
+        const auto out_floats = FromType(out_folded, target_type);
+        bool nonzero = false;
+        for (float val : out_floats) {
+          ASSERT_TRUE(std::isfinite(val));
+          if (val != 0.0f) nonzero = true;
+        }
+        ASSERT_TRUE(nonzero);
+        EXPECT_EQ(std::memcmp(out_folded.data(), out_cast.data(), out_bytes),
+                  0);
+      }
+    }
+  }
+}
+
 }  // namespace

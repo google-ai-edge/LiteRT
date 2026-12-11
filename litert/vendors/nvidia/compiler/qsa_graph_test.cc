@@ -1191,4 +1191,256 @@ TEST(QsaGraphTest, MaskIntervalsMatchesDirectMaskBitForBit) {
   }
 }
 
+class ScopedQsaFoldQueryCast {
+ public:
+  explicit ScopedQsaFoldQueryCast(int32_t enabled) {
+    LiteRtNvidiaSetQsaFoldQueryCastForTest(enabled);
+  }
+  ~ScopedQsaFoldQueryCast() { LiteRtNvidiaSetQsaFoldQueryCastForTest(1); }
+  ScopedQsaFoldQueryCast(const ScopedQsaFoldQueryCast&) = delete;
+  ScopedQsaFoldQueryCast& operator=(const ScopedQsaFoldQueryCast&) = delete;
+};
+
+// A float->float CAST between a BF16 query producer (odml.qkv_norm_rope) and
+// odml.sparse_sdpa_transposed is folded into QsaAttentionPlugin, eliminating
+// the Cast layer while matching the unfolded graph's output bit for bit.
+TEST(QsaGraphTest, FoldsBf16QueryCastIntoQsaAttentionBitForBit) {
+  struct Scenario {
+    const char* name;
+    int tokens;
+    bool int8_caches;
+    LiteRtElementType cast_target;
+    const char* fp16_activations_env;
+  };
+  const std::vector<Scenario> scenarios = {
+      {"decode_bf16_to_fp16_int8", 1, true, kLiteRtElementTypeFloat16, "bf16"},
+      {"prefill_bf16_to_fp16_int8", 16, true, kLiteRtElementTypeFloat16,
+       "bf16"},
+      {"decode_bf16_to_fp32_fp16cache", 1, false, kLiteRtElementTypeFloat32,
+       "0"},
+      {"prefill_bf16_to_fp32_fp16cache", 16, false, kLiteRtElementTypeFloat32,
+       "0"},
+  };
+
+  for (const Scenario& sc : scenarios) {
+    SCOPED_TRACE(sc.name);
+    ScopedEnvVar fp16_env("LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS",
+                          sc.fp16_activations_env);
+
+    Graph graph;
+    const auto f32 = kLiteRtElementTypeFloat32;
+    const auto i32 = kLiteRtElementTypeInt32;
+    const auto cache_elem = sc.int8_caches ? kLiteRtElementTypeInt8 : f32;
+    const float k_scale = sc.int8_caches ? kKeyScale : 0.0f;
+    const float v_scale = sc.int8_caches ? kValueScale : 0.0f;
+    const int qkv_width = (kQueryHeads + 2 * kKvHeads) * kDepth;
+
+    auto& x = graph.Input("x", f32, {1, sc.tokens, qkv_width});
+    auto& positions = graph.Input("positions", i32, {sc.tokens});
+    auto& k_cache = graph.Input("kv_cache_k_0", cache_elem,
+                                {1, kKvHeads, kCacheLen, kDepth}, k_scale);
+    auto& v_cache = graph.Input("kv_cache_v_0", cache_elem,
+                                {1, kKvHeads, kDepth, kCacheLen}, v_scale);
+    auto& topk = graph.Input("topk", i32, {1, sc.tokens, kTopk});
+    auto& mask = graph.Input("mask", kLiteRtElementTypeBool,
+                             {1, 1, sc.tokens, kCacheLen});
+
+    Random rand_weights(77 + sc.tokens);
+    std::vector<float> q_scale_vals = rand_weights.Values(kDepth, 0.5f);
+    for (float& w : q_scale_vals) w += 1.0f;
+    // Drive a couple of query dims into FP16 subnormal / overflow territory so
+    // BF16->FP16 rounding parity is directly checked.
+    q_scale_vals[0] = 1e-6f;
+    q_scale_vals[1] = 100000.0f;
+    std::vector<float> k_scale_vals = rand_weights.Values(kDepth, 0.5f);
+    for (float& w : k_scale_vals) w += 1.0f;
+
+    auto& q_scale_t = graph.Tensor("q_scale", f32, {kDepth});
+    SetWeightsFromUnownedBuffer(
+        q_scale_t.Weights(),
+        litert::BufferRef<uint8_t>(q_scale_vals.data(),
+                                   q_scale_vals.size() * sizeof(float)));
+    auto& k_scale_t = graph.Tensor("k_scale", f32, {kDepth});
+    SetWeightsFromUnownedBuffer(
+        k_scale_t.Weights(),
+        litert::BufferRef<uint8_t>(k_scale_vals.data(),
+                                   k_scale_vals.size() * sizeof(float)));
+
+    auto& q_rope =
+        graph.Tensor("q_rope", f32, {1, kQueryHeads, sc.tokens, kDepth});
+    auto& k_rope =
+        graph.Tensor("k_rope", f32, {1, kKvHeads, sc.tokens, kDepth});
+    auto& v_rope =
+        graph.Tensor("v_rope", f32, {1, kKvHeads, sc.tokens, kDepth});
+    graph.Composite("odml.qkv_norm_rope",
+                    [](flexbuffers::Builder* attributes) {
+                      attributes->Int("num_heads", kQueryHeads);
+                      attributes->Int("num_kv_heads", kKvHeads);
+                      attributes->Int("head_dim", kDepth);
+                      attributes->Bool("has_v_norm", true);
+                      attributes->Float("epsilon", 1e-6f);
+                      attributes->Float("min_timescale", 1.0f);
+                      attributes->Float("max_timescale", 10000.0f);
+                      attributes->Float("proportion", 1.0f);
+                    },
+                    {&x, &positions, &q_scale_t, &k_scale_t},
+                    {&q_rope, &k_rope, &v_rope});
+
+    auto& q_cast = graph.Tensor("q_cast", sc.cast_target,
+                                {1, kQueryHeads, sc.tokens, kDepth});
+    graph.Op(kLiteRtOpCodeTflCast, {&q_rope}, {&q_cast});
+
+    auto& attention = graph.Tensor("attention", sc.cast_target,
+                                   {1, sc.tokens, kQueryHeads, kDepth});
+    graph.Composite("odml.sparse_sdpa_transposed",
+                    [](flexbuffers::Builder* attributes) {
+                      attributes->Int("block_topk", kTopk);
+                      attributes->Int("compress_ratio", 4);
+                      attributes->Int("k_ts_idx", 2);
+                      attributes->Float("scale", kAttentionScale);
+                      attributes->Int("v_ts_idx", 3);
+                    },
+                    {&q_cast, &k_cache, &v_cache, &topk, &mask}, {&attention});
+    graph.Output(attention);
+
+    const litert::compiler::Subgraph subgraph(LrtGetCompilerContext(),
+                                              &graph.Get());
+    const std::vector<std::string> read_only_v =
+        sc.int8_caches ? std::vector<std::string>{"kv_cache_v_0"}
+                       : std::vector<std::string>{};
+    const std::vector<std::string> shared =
+        sc.int8_caches
+            ? std::vector<std::string>{"kv_cache_k_0", "kv_cache_v_0"}
+            : std::vector<std::string>{};
+
+    auto build_with_fold = [&](int32_t fold) {
+      ScopedQsaFoldQueryCast guard(fold);
+      return litert::nvidia::BuildTensorRtEngine(
+          subgraph, read_only_v, /*weight_store=*/nullptr, shared);
+    };
+    auto folded_built = build_with_fold(1);
+    ASSERT_TRUE(folded_built.HasValue()) << folded_built.Error().Message();
+    auto unfolded_built = build_with_fold(0);
+    ASSERT_TRUE(unfolded_built.HasValue()) << unfolded_built.Error().Message();
+
+    auto run_engine = [&](const litert::nvidia::TensorRtBuildResult& res,
+                          std::string* layers_out,
+                          int32_t* nb_layers_out) -> std::vector<uint8_t> {
+      litert::nvidia::TensorRtLogger logger;
+      std::unique_ptr<nvinfer1::IRuntime> runtime(
+          nvinfer1::createInferRuntime(logger));
+      std::unique_ptr<nvinfer1::ICudaEngine> engine(
+          runtime->deserializeCudaEngine(res.engine.data(), res.engine.size()));
+      EXPECT_NE(engine, nullptr);
+      *nb_layers_out = engine->getNbLayers();
+      const nvinfer1::DataType expected_out_dt =
+          sc.cast_target == kLiteRtElementTypeFloat16
+              ? nvinfer1::DataType::kHALF
+              : nvinfer1::DataType::kFLOAT;
+      EXPECT_EQ(engine->getTensorDataType(res.output_names[0].c_str()),
+                expected_out_dt);
+      std::unique_ptr<nvinfer1::IEngineInspector> inspector(
+          engine->createEngineInspector());
+      *layers_out = inspector->getEngineInformation(
+          nvinfer1::LayerInformationFormat::kJSON);
+
+      std::unique_ptr<nvinfer1::IExecutionContext> ctx(
+          engine->createExecutionContext());
+      EXPECT_NE(ctx, nullptr);
+
+      Random random(91 + sc.tokens);
+      const std::vector<float> x_host =
+          random.Values(static_cast<size_t>(sc.tokens) * qkv_width);
+      std::vector<int32_t> pos_host(sc.tokens);
+      for (int i = 0; i < sc.tokens; ++i) pos_host[i] = 100 + i;
+      const State state = RandomState(92 + sc.tokens);
+      std::vector<int32_t> topk_host(static_cast<size_t>(sc.tokens) * kTopk);
+      for (int r = 0; r < sc.tokens; ++r) {
+        for (int i = 0; i < kTopk; ++i) topk_host[r * kTopk + i] = i * 3 + r;
+      }
+      std::vector<uint8_t> mask_host(static_cast<size_t>(sc.tokens) * kCacheLen,
+                                     0);
+      for (int r = 0; r < sc.tokens; ++r) {
+        for (int c = 0; c <= 100 + r; ++c) mask_host[r * kCacheLen + c] = 1;
+      }
+      std::vector<uint16_t> k_fp16, v_fp16;
+      const void* k_ptr = state.k8.data();
+      const void* v_ptr = state.v8.data();
+      size_t cache_bytes = state.k8.size();
+      if (!sc.int8_caches) {
+        const nvinfer1::DataType cache_dt =
+            engine->getTensorDataType(res.input_names[2].c_str());
+        if (cache_dt == nvinfer1::DataType::kHALF) {
+          k_fp16 = HalfBits(state.k);
+          v_fp16 = HalfBits(state.v);
+          k_ptr = k_fp16.data();
+          v_ptr = v_fp16.data();
+          cache_bytes = k_fp16.size() * sizeof(uint16_t);
+        } else {
+          k_ptr = state.k.data();
+          v_ptr = state.v.data();
+          cache_bytes = state.k.size() * sizeof(float);
+        }
+      }
+
+      const std::array<size_t, 6> in_sizes = {
+          x_host.size() * sizeof(float),
+          pos_host.size() * sizeof(int32_t),
+          cache_bytes,
+          cache_bytes,
+          topk_host.size() * sizeof(int32_t),
+          mask_host.size()};
+      const std::array<const void*, 6> in_data = {
+          x_host.data(), pos_host.data(),  k_ptr,
+          v_ptr,         topk_host.data(), mask_host.data()};
+      std::array<void*, 6> d_in = {};
+      for (size_t i = 0; i < 6; ++i) {
+        EXPECT_EQ(cudaMalloc(&d_in[i], in_sizes[i]), cudaSuccess);
+        EXPECT_EQ(cudaMemcpy(d_in[i], in_data[i], in_sizes[i],
+                             cudaMemcpyHostToDevice),
+                  cudaSuccess);
+        EXPECT_TRUE(ctx->setTensorAddress(res.input_names[i].c_str(), d_in[i]));
+      }
+      const size_t elem_bytes =
+          sc.cast_target == kLiteRtElementTypeFloat16 ? 2 : 4;
+      const size_t out_bytes =
+          static_cast<size_t>(sc.tokens) * kQueryHeads * kDepth * elem_bytes;
+      void* d_out = nullptr;
+      EXPECT_EQ(cudaMalloc(&d_out, out_bytes), cudaSuccess);
+      EXPECT_TRUE(ctx->setTensorAddress(res.output_names[0].c_str(), d_out));
+      cudaStream_t stream = nullptr;
+      EXPECT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+      EXPECT_TRUE(ctx->enqueueV3(stream));
+      EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      std::vector<uint8_t> out_host(out_bytes);
+      EXPECT_EQ(
+          cudaMemcpy(out_host.data(), d_out, out_bytes, cudaMemcpyDeviceToHost),
+          cudaSuccess);
+      cudaStreamDestroy(stream);
+      cudaFree(d_out);
+      for (void* ptr : d_in) cudaFree(ptr);
+      return out_host;
+    };
+
+    std::string folded_layers;
+    std::string unfolded_layers;
+    int32_t folded_nb_layers = 0;
+    int32_t unfolded_nb_layers = 0;
+    const std::vector<uint8_t> folded_out =
+        run_engine(*folded_built, &folded_layers, &folded_nb_layers);
+    const std::vector<uint8_t> unfolded_out =
+        run_engine(*unfolded_built, &unfolded_layers, &unfolded_nb_layers);
+
+    EXPECT_NE(folded_layers.find("cuda_qsa_attention"), std::string::npos);
+    EXPECT_NE(folded_layers.find("cuda_qkv_norm_rope"), std::string::npos);
+    // Folding eliminates the Cast layer between qkv_norm_rope and
+    // qsa_attention while keeping bit-identical outputs.
+    EXPECT_LT(folded_nb_layers, unfolded_nb_layers)
+        << "folded:\n"
+        << folded_layers << "\nunfolded:\n"
+        << unfolded_layers;
+    EXPECT_EQ(folded_out, unfolded_out);
+  }
+}
+
 }  // namespace

@@ -188,22 +188,26 @@ TEST(QsaAttentionPluginTest, AnEngineKeepsTheScalesAndOneBuiltBeforeHasNone) {
   const auto source = OfInt8Caches();
   ASSERT_NE(source, nullptr);
   const nvinfer1::PluginFieldCollection* fields = Fields(source.get());
-  ASSERT_EQ(fields->nbFields, 6);
+  ASSERT_EQ(fields->nbFields, 8);
   EXPECT_STREQ(fields->fields[2].name, "k_scale_bits");
   EXPECT_STREQ(fields->fields[3].name, "v_scale_bits");
   EXPECT_STREQ(fields->fields[4].name, "int8_tiled");
   EXPECT_STREQ(fields->fields[5].name, "has_mask_rows");
+  EXPECT_STREQ(fields->fields[6].name, "out_type");
+  EXPECT_STREQ(fields->fields[7].name, "q_round_type");
   EXPECT_EQ(Field(fields, 2), Bits(kKeyScale));
   EXPECT_EQ(Field(fields, 3), Bits(kValueScale));
   EXPECT_EQ(Field(fields, 4), 0);
   EXPECT_EQ(Field(fields, 5), 0);
+  EXPECT_EQ(Field(fields, 6), 0);
+  EXPECT_EQ(Field(fields, 7), 0);
 
   const std::unique_ptr<nvinfer1::IPluginV3> copy(
       creator->createPlugin("copy", fields, nvinfer1::TensorRTPhase::kRUNTIME));
   ASSERT_NE(copy, nullptr);
   const nvinfer1::PluginFieldCollection* copied = Fields(copy.get());
-  ASSERT_EQ(copied->nbFields, 6);
-  for (int i = 0; i < 6; ++i) {
+  ASSERT_EQ(copied->nbFields, 8);
+  for (int i = 0; i < 8; ++i) {
     EXPECT_STREQ(copied->fields[i].name, fields->fields[i].name);
     EXPECT_EQ(Field(copied, i), Field(fields, i)) << fields->fields[i].name;
   }
@@ -235,10 +239,12 @@ TEST(QsaAttentionPluginTest, AnEngineKeepsTheScalesAndOneBuiltBeforeHasNone) {
   ASSERT_NE(tiled_fast, nullptr);
   const nvinfer1::PluginFieldCollection* tiled_fast_fields =
       Fields(tiled_fast.get());
-  ASSERT_EQ(tiled_fast_fields->nbFields, 6);
+  ASSERT_EQ(tiled_fast_fields->nbFields, 8);
   EXPECT_EQ(Field(tiled_fast_fields, 1), 0);
   EXPECT_EQ(Field(tiled_fast_fields, 4), 1);
   EXPECT_EQ(Field(tiled_fast_fields, 5), 0);
+  EXPECT_EQ(Field(tiled_fast_fields, 6), 0);
+  EXPECT_EQ(Field(tiled_fast_fields, 7), 0);
 
   const std::unique_ptr<nvinfer1::IPluginV3> tiled_fast_copy(
       creator->createPlugin("tiled_fast_copy", tiled_fast_fields,
@@ -252,7 +258,7 @@ TEST(QsaAttentionPluginTest, AnEngineKeepsTheScalesAndOneBuiltBeforeHasNone) {
   ASSERT_NE(tiled_high, nullptr);
   const nvinfer1::PluginFieldCollection* tiled_high_fields =
       Fields(tiled_high.get());
-  ASSERT_EQ(tiled_high_fields->nbFields, 6);
+  ASSERT_EQ(tiled_high_fields->nbFields, 8);
   EXPECT_EQ(Field(tiled_high_fields, 1), 0);
   EXPECT_EQ(Field(tiled_high_fields, 4), 2);
   EXPECT_EQ(Field(tiled_high_fields, 5), 0);
@@ -370,7 +376,7 @@ TEST(QsaAttentionPluginTest, MaskRowsPluginAndOptionalTrailingInputCompat) {
       kScale, /*value_columns=*/true, 0.0f, 0.0f, 0, /*has_mask_rows=*/true));
   ASSERT_NE(att_mr, nullptr);
   const nvinfer1::PluginFieldCollection* att_fields = Fields(att_mr.get());
-  ASSERT_EQ(att_fields->nbFields, 6);
+  ASSERT_EQ(att_fields->nbFields, 8);
   EXPECT_EQ(Field(att_fields, 5), 1);
   const std::unique_ptr<nvinfer1::IPluginV3> att_mr_copy(
       att_creator->createPlugin("att_mr_copy", att_fields,
@@ -415,6 +421,101 @@ TEST(QsaAttentionPluginTest, MaskRowsPluginAndOptionalTrailingInputCompat) {
                                 nvinfer1::TensorRTPhase::kRUNTIME));
   ASSERT_NE(idx_legacy, nullptr);
   EXPECT_EQ(Field(Fields(idx_legacy.get()), 3), 0);
+}
+
+TEST(QsaAttentionPluginTest, OutTypeAndQueryRoundingNegotiationAndCompat) {
+  auto* creator = static_cast<nvinfer1::IPluginCreatorV3One*>(
+      getPluginRegistry()->getCreator("LiteRtNvidiaQsaAttention", "1", ""));
+  ASSERT_NE(creator, nullptr);
+
+  // Invalid out_type or q_round_type codes are rejected.
+  EXPECT_EQ(CreateQsaAttentionPlugin(kScale, false, kKeyScale, kValueScale, 2,
+                                     false, /*out_type=*/4, 0),
+            nullptr);
+  EXPECT_EQ(CreateQsaAttentionPlugin(kScale, false, kKeyScale, kValueScale, 2,
+                                     false, /*out_type=*/0,
+                                     /*q_round_type=*/-1),
+            nullptr);
+
+  // Folded BF16 -> FP16 cast: requires BF16 query, emits FP16 output,
+  // round-trips through serialization, and keeps workspace size unchanged.
+  const std::unique_ptr<nvinfer1::IPluginV3> folded_fp16(
+      CreateQsaAttentionPlugin(kScale, /*value_columns=*/false, kKeyScale,
+                               kValueScale, /*int8_tiled=*/2,
+                               /*has_mask_rows=*/false,
+                               kLiteRtNvidiaQsaTypeFloat16,
+                               kLiteRtNvidiaQsaTypeFloat16));
+  ASSERT_NE(folded_fp16, nullptr);
+  const nvinfer1::PluginFieldCollection* fields = Fields(folded_fp16.get());
+  ASSERT_EQ(fields->nbFields, 8);
+  EXPECT_EQ(Field(fields, 6), kLiteRtNvidiaQsaTypeFloat16);
+  EXPECT_EQ(Field(fields, 7), kLiteRtNvidiaQsaTypeFloat16);
+
+  const std::unique_ptr<nvinfer1::IPluginV3> copy(
+      creator->createPlugin("copy", fields, nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_NE(copy, nullptr);
+  EXPECT_EQ(Field(Fields(copy.get()), 6), kLiteRtNvidiaQsaTypeFloat16);
+  EXPECT_EQ(Field(Fields(copy.get()), 7), kLiteRtNvidiaQsaTypeFloat16);
+
+  const std::array<nvinfer1::DataType, 5> in_types = {
+      nvinfer1::DataType::kBF16, nvinfer1::DataType::kINT8,
+      nvinfer1::DataType::kINT8, nvinfer1::DataType::kINT32,
+      nvinfer1::DataType::kBOOL};
+  nvinfer1::DataType out_type = nvinfer1::DataType::kFLOAT;
+  EXPECT_EQ(
+      Build(copy.get())->getOutputDataTypes(&out_type, 1, in_types.data(), 5),
+      0);
+  EXPECT_EQ(out_type, nvinfer1::DataType::kHALF);
+
+  Descriptors d = StepDescriptors(nvinfer1::DataType::kINT8);
+  d[0].desc.type = nvinfer1::DataType::kBF16;
+  d[5].desc.type = nvinfer1::DataType::kHALF;
+  for (int i = 0; i < 6; ++i) {
+    EXPECT_TRUE(Build(copy.get())->supportsFormatCombination(i, d.data(), 5, 1))
+        << i;
+  }
+  // Rejects non-BF16 query when q_round_type is set (prevents TRT from
+  // inserting a cast before the plugin) and rejects non-FP16 output.
+  d[0].desc.type = nvinfer1::DataType::kHALF;
+  EXPECT_FALSE(Build(copy.get())->supportsFormatCombination(0, d.data(), 5, 1));
+  d[0].desc.type = nvinfer1::DataType::kBF16;
+  d[5].desc.type = nvinfer1::DataType::kBF16;
+  EXPECT_FALSE(Build(copy.get())->supportsFormatCombination(5, d.data(), 5, 1));
+
+  // Explicit out_type with q_round_type == 0 accepts any activation query type.
+  const std::unique_ptr<nvinfer1::IPluginV3> out_fp32_only(
+      CreateQsaAttentionPlugin(kScale, /*value_columns=*/false, kKeyScale,
+                               kValueScale, /*int8_tiled=*/2,
+                               /*has_mask_rows=*/false,
+                               kLiteRtNvidiaQsaTypeFloat32,
+                               kLiteRtNvidiaQsaTypeDefault));
+  ASSERT_NE(out_fp32_only, nullptr);
+  d[5].desc.type = nvinfer1::DataType::kFLOAT;
+  for (nvinfer1::DataType qt :
+       {nvinfer1::DataType::kFLOAT, nvinfer1::DataType::kHALF,
+        nvinfer1::DataType::kBF16}) {
+    d[0].desc.type = qt;
+    EXPECT_TRUE(Build(out_fp32_only.get())
+                    ->supportsFormatCombination(0, d.data(), 5, 1));
+    EXPECT_TRUE(Build(out_fp32_only.get())
+                    ->supportsFormatCombination(5, d.data(), 5, 1));
+  }
+  d[5].desc.type = nvinfer1::DataType::kHALF;
+  EXPECT_FALSE(
+      Build(out_fp32_only.get())->supportsFormatCombination(5, d.data(), 5, 1));
+
+  // Legacy 6-field engine blob deserializes with out_type=0, q_round_type=0
+  // (output follows q's type).
+  const nvinfer1::PluginFieldCollection legacy6{6, fields->fields};
+  const std::unique_ptr<nvinfer1::IPluginV3> legacy(creator->createPlugin(
+      "legacy6", &legacy6, nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_NE(legacy, nullptr);
+  EXPECT_EQ(Field(Fields(legacy.get()), 6), 0);
+  EXPECT_EQ(Field(Fields(legacy.get()), 7), 0);
+  EXPECT_EQ(
+      Build(legacy.get())->getOutputDataTypes(&out_type, 1, in_types.data(), 5),
+      0);
+  EXPECT_EQ(out_type, nvinfer1::DataType::kBF16);
 }
 
 }  // namespace

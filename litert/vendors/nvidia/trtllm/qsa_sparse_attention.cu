@@ -60,6 +60,38 @@ constexpr int kMaxDevices = 64;
 std::atomic<int> qsa_decode_fast{-1};
 std::atomic<int> qsa_int8_decode_row{-1};
 std::atomic<int32_t> qsa_tile_fetch_for_test{0};
+std::atomic<int32_t> qsa_fold_query_cast_for_test{1};
+
+__host__ __device__ __forceinline__ int32_t EffectiveOutType(
+    const LiteRtNvidiaQsaAttentionParams& p) {
+  return p.out_type == kLiteRtNvidiaQsaTypeDefault ? p.q_type : p.out_type - 1;
+}
+
+__host__ __device__ __forceinline__ int32_t EffectiveQueryType(
+    const LiteRtNvidiaQsaAttentionParams& p) {
+  return p.q_round_type == kLiteRtNvidiaQsaTypeDefault ? p.q_type
+                                                       : p.q_round_type - 1;
+}
+
+inline bool ValidOptionalType(int32_t encoded) {
+  return encoded >= kLiteRtNvidiaQsaTypeDefault &&
+         encoded <= kLiteRtNvidiaQsaTypeBFloat16;
+}
+
+__device__ __forceinline__ void RoundQueryEight(int32_t q_round_type,
+                                                float (&eight)[8]) {
+  if (q_round_type == kLiteRtNvidiaQsaTypeFloat16) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      eight[j] = __half2float(__float2half(eight[j]));
+    }
+  } else if (q_round_type == kLiteRtNvidiaQsaTypeBFloat16) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      eight[j] = __bfloat162float(__float2bfloat16(eight[j]));
+    }
+  }
+}
 
 bool QsaDecodeFastEnabled() {
   const int forced = qsa_decode_fast.load(std::memory_order_relaxed);
@@ -773,6 +805,7 @@ __global__ void __launch_bounds__(kThreads) QsaAttendKernel(
     if (r < p.rows && h < heads) {
       LoadEightAsFloat(q, p.q_type,
                        (int64_t{head0 + h} * p.rows + r) * kDim + d, eight);
+      RoundQueryEight(p.q_round_type, eight);
     }
 #pragma unroll
     for (int j = 0; j < 8; ++j) staged[i + j] = eight[j];
@@ -958,15 +991,16 @@ __global__ void __launch_bounds__(kThreads) QsaAttendKernel(
   for (int h = 0; h < heads && h < kHeads; ++h) {
     const int32_t q_head = head0 + h;
     if (splits == 1) {
+      const int32_t out_type = EffectiveOutType(p);
       const float inv = l[h] > 0.0f ? 1.0f / l[h] : 0.0f;
       const int64_t base = (int64_t{row} * p.q_heads + q_head) * kDim +
                            lane * kPerLane;
 #pragma unroll
       for (int j = 0; j < kPerLane; ++j) {
         const float value = acc[h][j] * inv;
-        if (p.q_type == kLiteRtNvidiaQsaFloat16) {
+        if (out_type == kLiteRtNvidiaQsaFloat16) {
           StoreFromFloat(value, static_cast<__half*>(out) + base + j);
-        } else if (p.q_type == kLiteRtNvidiaQsaBFloat16) {
+        } else if (out_type == kLiteRtNvidiaQsaBFloat16) {
           StoreFromFloat(value, static_cast<__nv_bfloat16*>(out) + base + j);
         } else {
           StoreFromFloat(value, static_cast<float*>(out) + base + j);
@@ -1091,6 +1125,7 @@ __global__ void __launch_bounds__(
     float eight[8] = {};
     if (h < heads) {
       LoadEightAsFloat(q, p.q_type, int64_t{head0 + h} * kDim + d, eight);
+      RoundQueryEight(p.q_round_type, eight);
     }
     float* at = q_s + (h * kKeyParts + d / kPart) * kPartStride + d % kPart;
     *reinterpret_cast<float4*>(at) =
@@ -1467,15 +1502,16 @@ __global__ void __launch_bounds__(
   if (warp >= heads || lane >= kDim / 8) return;
   const int32_t q_head = head0 + warp;
   if (splits == 1) {
+    const int32_t out_type = EffectiveOutType(p);
     const float inv = run_l > 0.0f ? 1.0f / run_l : 0.0f;
     const int64_t base = int64_t{q_head} * kDim + 8 * lane;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
       float value = run[j] * inv;
       if constexpr (kInt8Cache) value *= p.v_scale;
-      if (p.q_type == kLiteRtNvidiaQsaFloat16) {
+      if (out_type == kLiteRtNvidiaQsaFloat16) {
         StoreFromFloat(value, static_cast<__half*>(out) + base + j);
-      } else if (p.q_type == kLiteRtNvidiaQsaBFloat16) {
+      } else if (out_type == kLiteRtNvidiaQsaBFloat16) {
         StoreFromFloat(value, static_cast<__nv_bfloat16*>(out) + base + j);
       } else {
         StoreFromFloat(value, static_cast<float*>(out) + base + j);
@@ -1737,9 +1773,12 @@ __global__ void __launch_bounds__((kMaxTileVectors / 16 + kHelpers) * 32)
 
   // Stage queries in MmaType: matching 16-bit inputs (or BF16 destined for
   // in-place FP16 conversion) are copied without a wait.
-  const bool copied = std::is_same_v<MmaType, __nv_bfloat16>
-                          ? (p.q_type == kLiteRtNvidiaQsaBFloat16)
-                          : (p.q_type != kLiteRtNvidiaQsaFloat32);
+  const bool copied =
+      std::is_same_v<MmaType, __nv_bfloat16>
+          ? (p.q_type == kLiteRtNvidiaQsaBFloat16)
+          : (p.q_type != kLiteRtNvidiaQsaFloat32 &&
+             (p.q_round_type != kLiteRtNvidiaQsaTypeBFloat16 ||
+              p.q_type == kLiteRtNvidiaQsaBFloat16));
 #pragma unroll 2
   for (int32_t i = tid * 8; i < m_pad * kDim; i += blockDim.x * 8) {
     const int32_t vector = i / kDim;
@@ -1756,6 +1795,7 @@ __global__ void __launch_bounds__((kMaxTileVectors / 16 + kHelpers) * 32)
     } else {
       float eight[8];
       LoadEightAsFloat(q, p.q_type, q_row * kDim + d, eight);
+      RoundQueryEight(p.q_round_type, eight);
       __align__(16) MmaType staged[8];
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
@@ -2189,6 +2229,7 @@ __global__ void __launch_bounds__((kMaxTileVectors / 16 + kHelpers) * 32)
     }
     return;
   }
+  const int32_t out_type = EffectiveOutType(p);
   for (int32_t i = tid; i < vectors * (kDim / 8); i += blockDim.x) {
     const int32_t vector = i / (kDim / 8);
     const int32_t d = (i % (kDim / 8)) * 8;
@@ -2205,7 +2246,7 @@ __global__ void __launch_bounds__((kMaxTileVectors / 16 + kHelpers) * 32)
                         kv_head * group + vector % group) *
                            kDim +
                        d;
-    if (p.q_type == kLiteRtNvidiaQsaFloat32) {
+    if (out_type == kLiteRtNvidiaQsaFloat32) {
       float* to = static_cast<float*>(out) + at;
       *reinterpret_cast<float4*>(to) =
           make_float4(result[0], result[1], result[2], result[3]);
@@ -2215,7 +2256,7 @@ __global__ void __launch_bounds__((kMaxTileVectors / 16 + kHelpers) * 32)
       __align__(16) uint16_t bits[8];
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
-        bits[j] = p.q_type == kLiteRtNvidiaQsaFloat16
+        bits[j] = out_type == kLiteRtNvidiaQsaFloat16
                       ? __half_as_ushort(__float2half(result[j]))
                       : __bfloat16_as_ushort(__float2bfloat16(result[j]));
       }
@@ -2273,6 +2314,7 @@ __global__ void QsaCombineKernel(LiteRtNvidiaQsaAttentionParams p,
     if (lane == 0) inv_total = total_l > 0.0f ? 1.0f / total_l : 0.0f;
   }
   __syncthreads();
+  const int32_t out_type = EffectiveOutType(p);
   const int64_t base = (int64_t{row} * p.q_heads + q_head) * dim;
   for (int32_t d = threadIdx.x; d < dim; d += blockDim.x) {
     float sum = 0.0f;
@@ -2282,9 +2324,9 @@ __global__ void QsaCombineKernel(LiteRtNvidiaQsaAttentionParams p,
     }
     float value = sum * inv_total;
     if (out_scale != 1.0f) value *= out_scale;
-    if (p.q_type == kLiteRtNvidiaQsaFloat16) {
+    if (out_type == kLiteRtNvidiaQsaFloat16) {
       StoreFromFloat(value, static_cast<__half*>(out) + base + d);
-    } else if (p.q_type == kLiteRtNvidiaQsaBFloat16) {
+    } else if (out_type == kLiteRtNvidiaQsaBFloat16) {
       StoreFromFloat(value, static_cast<__nv_bfloat16*>(out) + base + d);
     } else {
       StoreFromFloat(value, static_cast<float*>(out) + base + d);
@@ -2369,10 +2411,11 @@ __global__ void __launch_bounds__(kCombineThreads) QsaCombineRowKernel(
   }
   float value = sum * inv_total;
   if (out_scale != 1.0f) value *= out_scale;
+  const int32_t out_type = EffectiveOutType(p);
   const int64_t at = int64_t{q_head} * dim + d;
-  if (p.q_type == kLiteRtNvidiaQsaFloat16) {
+  if (out_type == kLiteRtNvidiaQsaFloat16) {
     StoreFromFloat(value, static_cast<__half*>(out) + at);
-  } else if (p.q_type == kLiteRtNvidiaQsaBFloat16) {
+  } else if (out_type == kLiteRtNvidiaQsaBFloat16) {
     StoreFromFloat(value, static_cast<__nv_bfloat16*>(out) + at);
   } else {
     StoreFromFloat(value, static_cast<float*>(out) + at);
@@ -2738,6 +2781,7 @@ extern "C" bool LiteRtNvidiaQsaAttentionSupports(
          (p.q_type == kLiteRtNvidiaQsaFloat32 ||
           p.q_type == kLiteRtNvidiaQsaFloat16 ||
           p.q_type == kLiteRtNvidiaQsaBFloat16) &&
+         ValidOptionalType(p.out_type) && ValidOptionalType(p.q_round_type) &&
          CacheTypeSupported(p) &&
          (p.mask_type == kLiteRtNvidiaQsaMaskBool ||
           p.mask_type == kLiteRtNvidiaQsaMaskFloat ||
@@ -2900,7 +2944,7 @@ extern "C" cudaError_t LiteRtNvidiaLaunchQsaAttentionWithMaskRows(
         attend_err = LaunchTileForDim<int8_t, __half, false>(
             p, plan, q, k, v, tile_map, tile_members, tile_lists, tile_counts,
             visibility, out, partial, stream);
-      } else if (p.q_type == kLiteRtNvidiaQsaBFloat16) {
+      } else if (EffectiveQueryType(p) == kLiteRtNvidiaQsaBFloat16) {
         attend_err = LaunchTileForDim<int8_t, __nv_bfloat16, true>(
             p, plan, q, k, v, tile_map, tile_members, tile_lists, tile_counts,
             visibility, out, partial, stream);
@@ -2975,4 +3019,13 @@ extern "C" void LiteRtNvidiaSetQsaInt8DecodeRow(int32_t enabled) {
 
 extern "C" void LiteRtNvidiaSetQsaTileFetchForTest(int32_t mode) {
   qsa_tile_fetch_for_test.store(mode, std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaSetQsaFoldQueryCastForTest(int32_t enabled) {
+  qsa_fold_query_cast_for_test.store(enabled != 0 ? 1 : 0,
+                                     std::memory_order_relaxed);
+}
+
+extern "C" bool LiteRtNvidiaQsaFoldQueryCastEnabled() {
+  return qsa_fold_query_cast_for_test.load(std::memory_order_relaxed) != 0;
 }
