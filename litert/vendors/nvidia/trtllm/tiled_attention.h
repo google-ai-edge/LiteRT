@@ -134,4 +134,10 @@ extern "C" cudaError_t LiteRtNvidiaLaunchTiledQuantAttention(
 // variable (default on).
 extern "C" void LiteRtNvidiaSetTiledAttnFastMask(int32_t enabled);
 
+// Overrides LITERT_NVIDIA_TILED_ATTN_REG_STAGE for tests: 0 disables the
+// register-staged FP16 tile loader, > 0 enables it, < 0 restores the
+// environment variable (default on, bit-identical to the legacy path).
+extern "C" void LiteRtNvidiaSetTiledAttnRegStage(int32_t enabled);
+extern "C" bool LiteRtNvidiaTiledAttnRegStageEnabled();
+
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_TILED_ATTENTION_H_

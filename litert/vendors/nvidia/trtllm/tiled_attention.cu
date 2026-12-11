@@ -26,6 +26,7 @@
 namespace {
 
 std::atomic<int> tiled_attn_fast_mask{-1};
+std::atomic<int> tiled_attn_reg_stage{-1};
 
 bool TiledAttnFastMaskEnabled() {
   const int forced = tiled_attn_fast_mask.load(std::memory_order_relaxed);
@@ -35,6 +36,19 @@ bool TiledAttnFastMaskEnabled() {
   static const bool from_environment = [] {
     const char* value = std::getenv("LITERT_NVIDIA_TILED_ATTN_FAST_MASK");
     return value == nullptr || std::strcmp(value, "0") != 0;
+  }();
+  return from_environment;
+}
+
+bool TiledAttnRegStageEnabled() {
+  const int forced = tiled_attn_reg_stage.load(std::memory_order_relaxed);
+  if (forced >= 0) {
+    return forced != 0;
+  }
+  static const bool from_environment = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_TILED_ATTN_REG_STAGE");
+    return value == nullptr || value[0] == '\0' ||
+           !(value[0] == '0' && value[1] == '\0');
   }();
   return from_environment;
 }
@@ -429,7 +443,8 @@ __device__ __forceinline__ void DequantizeNibbles(int lo, int hi, float scale,
 // INT8 sources (Int8Sources) stay quantized in the registers, half the bytes
 // of an FP16 tile, and are dequantized to FP16 on their way to shared memory;
 // so do the INT8 and INT4 caches and the INT8 new keys of QuantSources.
-template <typename QueryT, typename OutT, int kD, typename Src>
+template <typename QueryT, typename OutT, int kD, typename Src,
+          bool kRegStage = false>
 __global__ void __launch_bounds__(kThreads, 1)
     TiledAttentionKernel(const QueryT* __restrict__ q, Src src,
                          const bool* __restrict__ mask,
@@ -547,12 +562,32 @@ __global__ void __launch_bounds__(kThreads, 1)
   // of the values, which are stored as columns.
   constexpr int kInt8Vectors = G::kStageVectors / 2;
   constexpr int kInt8RowVectors = kD / 16;
-  int4 staged[Src::kInt8 ? kInt8Vectors : G::kStageVectors];
+  static_assert(!kRegStage || (!Src::kInt8 && Src::kQuantBits == 0),
+                "register staging applies to FP16 Sources only");
+  int4 staged[kRegStage ? 1 : (Src::kInt8 ? kInt8Vectors : G::kStageVectors)];
+  int staged_x[kRegStage ? G::kStageVectors : 1];
+  int staged_y[kRegStage ? G::kStageVectors : 1];
+  int staged_z[kRegStage ? G::kStageVectors : 1];
+  int staged_w[kRegStage ? G::kStageVectors : 1];
+  if constexpr (!Src::kInt8) {
+    static_cast<void>(kInt8RowVectors);
+  }
+  if constexpr (kRegStage) {
+    static_cast<void>(staged);
+  } else {
+    static_cast<void>(staged_x);
+    static_cast<void>(staged_y);
+    static_cast<void>(staged_z);
+    static_cast<void>(staged_w);
+  }
   // Quantized sources (QuantSources): whether the staged tile is one of new
   // keys, whose values are rows like their keys. A thread stages 16 dims of
   // a key (16 INT8 bytes, or 8 bytes of INT4), or 8 keys of two dims of the
   // values of the cache, which are stored as columns.
   bool staged_fresh = false;
+  if constexpr (Src::kQuantBits == 0) {
+    static_cast<void>(staged_fresh);
+  }
   auto load_tile = [&](bool values, int tile) {
     const int j0 = tile * kTile;
     if constexpr (Src::kQuantBits != 0) {
@@ -619,8 +654,17 @@ __global__ void __launch_bounds__(kThreads, 1)
       for (int j = 0; j < G::kStageVectors; ++j) {
         const int i = tid + j * kThreads;
         const int key = min(first + i / G::kVectorsPerRow, last);
-        staged[j] = reinterpret_cast<const int4*>(
-            base + static_cast<size_t>(key) * kD)[i % G::kVectorsPerRow];
+        if constexpr (kRegStage) {
+          const int4 loaded = reinterpret_cast<const int4*>(
+              base + static_cast<size_t>(key) * kD)[i % G::kVectorsPerRow];
+          staged_x[j] = loaded.x;
+          staged_y[j] = loaded.y;
+          staged_z[j] = loaded.z;
+          staged_w[j] = loaded.w;
+        } else {
+          staged[j] = reinterpret_cast<const int4*>(
+              base + static_cast<size_t>(key) * kD)[i % G::kVectorsPerRow];
+        }
       }
     }
   };
@@ -682,9 +726,16 @@ __global__ void __launch_bounds__(kThreads, 1)
 #pragma unroll
       for (int j = 0; j < G::kStageVectors; ++j) {
         const int i = tid + j * kThreads;
-        *reinterpret_cast<int4*>(cache_s +
-                                 (i / G::kVectorsPerRow) * G::kRowBytes +
-                                 (i % G::kVectorsPerRow) * 16) = staged[j];
+        if constexpr (kRegStage) {
+          *reinterpret_cast<int4*>(cache_s +
+                                   (i / G::kVectorsPerRow) * G::kRowBytes +
+                                   (i % G::kVectorsPerRow) * 16) =
+              make_int4(staged_x[j], staged_y[j], staged_z[j], staged_w[j]);
+        } else {
+          *reinterpret_cast<int4*>(cache_s +
+                                   (i / G::kVectorsPerRow) * G::kRowBytes +
+                                   (i % G::kVectorsPerRow) * 16) = staged[j];
+        }
       }
     }
   };
@@ -1196,7 +1247,8 @@ cudaError_t GetDeviceLimits(DeviceLimits* limits, int* out_device = nullptr) {
                                 device);
 }
 
-template <typename QueryT, typename OutT, int kD, typename Src>
+template <typename QueryT, typename OutT, int kD, typename Src,
+          bool kRegStage = false>
 cudaError_t LaunchBlocks(const LiteRtNvidiaAttentionShape& shape, int device,
                          const QueryT* q, const Src& src, const bool* mask,
                          const uint32_t* block_bits, float fill, int splits,
@@ -1211,7 +1263,7 @@ cudaError_t LaunchBlocks(const LiteRtNvidiaAttentionShape& shape, int device,
     const bool swapped =
         cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess;
     const cudaError_t status = cudaFuncSetAttribute(
-        TiledAttentionKernel<QueryT, OutT, kD, Src>,
+        TiledAttentionKernel<QueryT, OutT, kD, Src, kRegStage>,
         cudaFuncAttributeMaxDynamicSharedMemorySize,
         static_cast<int>(G::kBytes));
     if (swapped) {
@@ -1223,7 +1275,7 @@ cudaError_t LaunchBlocks(const LiteRtNvidiaAttentionShape& shape, int device,
     }
   }
   const int blocks = shape.heads * (shape.rows / G::kRows);
-  TiledAttentionKernel<QueryT, OutT, kD, Src>
+  TiledAttentionKernel<QueryT, OutT, kD, Src, kRegStage>
       <<<dim3(splits, blocks), kThreads, G::kBytes, stream>>>(
           q, src, mask, block_bits, shape.mask_rows, shape.rows, fill, ws_acc,
           ws_m, ws_l, out);
@@ -1278,13 +1330,23 @@ cudaError_t Launch(const LiteRtNvidiaAttentionShape& shape, const T* q,
   } else {
     block_bits = nullptr;
   }
+  const bool reg_stage = TiledAttnRegStageEnabled();
   if (shape.depth == 512) {
-    return LaunchBlocks<T, T, 512>(shape, device, q, src, mask, block_bits,
-                                   fill, splits, ws_acc, ws_m, ws_l, out,
-                                   stream);
+    return reg_stage
+               ? LaunchBlocks<T, T, 512, Sources, /*kRegStage=*/true>(
+                     shape, device, q, src, mask, block_bits, fill, splits,
+                     ws_acc, ws_m, ws_l, out, stream)
+               : LaunchBlocks<T, T, 512, Sources, /*kRegStage=*/false>(
+                     shape, device, q, src, mask, block_bits, fill, splits,
+                     ws_acc, ws_m, ws_l, out, stream);
   }
-  return LaunchBlocks<T, T, 256>(shape, device, q, src, mask, block_bits, fill,
-                                 splits, ws_acc, ws_m, ws_l, out, stream);
+  return reg_stage
+             ? LaunchBlocks<T, T, 256, Sources, /*kRegStage=*/true>(
+                   shape, device, q, src, mask, block_bits, fill, splits,
+                   ws_acc, ws_m, ws_l, out, stream)
+             : LaunchBlocks<T, T, 256, Sources, /*kRegStage=*/false>(
+                   shape, device, q, src, mask, block_bits, fill, splits,
+                   ws_acc, ws_m, ws_l, out, stream);
 }
 
 // The INT8 shapes of a whole prompt chunk fill the device with one split, and
@@ -1588,4 +1650,12 @@ extern "C" cudaError_t LiteRtNvidiaLaunchTiledQuantAttention(
 
 extern "C" void LiteRtNvidiaSetTiledAttnFastMask(int32_t enabled) {
   tiled_attn_fast_mask.store(enabled, std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaSetTiledAttnRegStage(int32_t enabled) {
+  tiled_attn_reg_stage.store(enabled, std::memory_order_relaxed);
+}
+
+extern "C" bool LiteRtNvidiaTiledAttnRegStageEnabled() {
+  return TiledAttnRegStageEnabled();
 }
