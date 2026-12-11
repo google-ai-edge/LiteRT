@@ -230,8 +230,29 @@ bool RotatesInOneLaunch(const ShapeCase& c, int32_t mode) {
 struct RestoreRotationKernels {
   ~RestoreRotationKernels() {
     LiteRtNvidiaSetMoeHiddenRotationFusedForTest(-1);
+    LiteRtNvidiaSetMoeHiddenRotationStagedForTest(-1);
   }
 };
+
+// A way of launching two stages: in a launch each, or in one launch with the
+// one-output-a-thread kernel or with the staged kernel where it takes the
+// shape.
+struct KernelChoice {
+  const char* label;
+  int32_t fused;   // LiteRtNvidiaSetMoeHiddenRotationFusedForTest
+  int32_t staged;  // LiteRtNvidiaSetMoeHiddenRotationStagedForTest
+};
+
+constexpr KernelChoice kKernelChoices[] = {
+    {"staged", 1, 1},
+    {"one_launch", 1, 0},
+    {"per_stage", 0, 1},
+};
+
+void SetKernelChoice(const KernelChoice& choice) {
+  LiteRtNvidiaSetMoeHiddenRotationFusedForTest(choice.fused);
+  LiteRtNvidiaSetMoeHiddenRotationStagedForTest(choice.staged);
+}
 
 // The rotation of BF16 rows in double precision: what the BF16 kernels
 // approximate.
@@ -334,11 +355,13 @@ std::vector<T> RotateOnDevice(const std::vector<T>& input, T guard,
 // source holds at that replay, so nothing of one replay reaches the next.
 TEST(MoeHiddenRotationTest, CapturedLaunchesReplayBitExact) {
   const RestoreRotationKernels restore;
-  // A decode step's rows, an odd shape, and a row too wide for one launch.
+  // A decode step's rows, an odd shape, a row too wide for one launch, and
+  // more rows than a staged launch has blocks.
   const std::vector<ShapeCase> cases = {
       {8, 32, 16},
       {3, 8, 12},
       {2, 32, kLiteRtNvidiaMoeHiddenRotationFusedMaxDim / 32 + 1},
+      {4099, 8, 4},
   };
   constexpr int kReplays = 3;
   cudaStream_t stream = nullptr;
@@ -356,11 +379,11 @@ TEST(MoeHiddenRotationTest, CapturedLaunchesReplayBitExact) {
          {kLiteRtNvidiaMoeHiddenFp32, kLiteRtNvidiaMoeHiddenBf16}) {
       const bool fp32 = type == kLiteRtNvidiaMoeHiddenFp32;
       const size_t bytes = count * (fp32 ? sizeof(float) : sizeof(uint16_t));
-      for (int32_t mode : {1, 0}) {
+      for (const KernelChoice& choice : kKernelChoices) {
         SCOPED_TRACE(testing::Message()
                      << "rows=" << c.rows << " d=" << c.d << " m=" << c.m
-                     << " fp32=" << fp32 << " mode=" << mode);
-        LiteRtNvidiaSetMoeHiddenRotationFusedForTest(mode);
+                     << " fp32=" << fp32 << " kernel=" << choice.label);
+        SetKernelChoice(choice);
         auto d_source = AllocateCuda(bytes);
         auto d_hidden = AllocateCuda(bytes);
         ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal),
@@ -415,7 +438,7 @@ TEST(MoeHiddenRotationTest, CapturedLaunchesReplayBitExact) {
             std::vector<uint16_t> expected = input;
             ref::RotateHiddenBf16AsLaunched(expected.data(), c.rows, hidden_dim,
                                             c.d, q2.data(), q1.data(),
-                                            mode != 0);
+                                            choice.fused != 0);
             for (size_t i = 0; i < count; ++i) {
               ASSERT_EQ(got[i], expected[i])
                   << "replay=" << replay << " idx=" << i;
@@ -1104,6 +1127,232 @@ TEST(MoeHiddenRotationTest, Int4MoeHooksDecodeVerifyAndPrefill) {
   }
 }
 
+// Without the test override the environment decides which kernel the one
+// launch takes: the staged one unless LITERT_NVIDIA_MOE_ROTATION_STAGED is 0.
+TEST(MoeHiddenRotationTest, TakesTheStagedKernelByDefault) {
+  const RestoreRotationKernels restore;
+  const char* value = std::getenv("LITERT_NVIDIA_MOE_ROTATION_STAGED");
+  const bool staged = value == nullptr || std::strcmp(value, "0") != 0;
+  LiteRtNvidiaSetMoeHiddenRotationStagedForTest(0);
+  EXPECT_FALSE(LiteRtNvidiaMoeHiddenRotationStaged());
+  LiteRtNvidiaSetMoeHiddenRotationStagedForTest(1);
+  EXPECT_TRUE(LiteRtNvidiaMoeHiddenRotationStaged());
+  LiteRtNvidiaSetMoeHiddenRotationStagedForTest(-1);
+  EXPECT_EQ(LiteRtNvidiaMoeHiddenRotationStaged(), staged);
+}
+
+// A shape of the staged kernel and what it keeps in shared memory
+// (LiteRtNvidiaMoeHiddenRotationStagedPlan).
+struct StagedCase {
+  int32_t d;
+  int32_t m;
+  int32_t plan;
+};
+
+constexpr int32_t kStagedAll = kLiteRtNvidiaMoeHiddenRotationStagedRows |
+                               kLiteRtNvidiaMoeHiddenRotationStagedQ2 |
+                               kLiteRtNvidiaMoeHiddenRotationStagedQ1;
+
+// Shapes with everything staged, with q1 and then q2 too read from global
+// memory, the smallest blocks, and shapes the kernel does not take: a block
+// size or count that is no multiple of 4, and rows whose padded copies
+// exceed its shared memory.
+const std::vector<StagedCase>& StagedCases() {
+  static const std::vector<StagedCase>* const cases =
+      new std::vector<StagedCase>({
+          {32, 16, kStagedAll},
+          {16, 32, kStagedAll},
+          {64, 32, kStagedAll},
+          {64, 8, kStagedAll},
+          {8, 12, kStagedAll},
+          {4, 4, kStagedAll},
+          {16, 128,
+           kLiteRtNvidiaMoeHiddenRotationStagedRows |
+               kLiteRtNvidiaMoeHiddenRotationStagedQ2},
+          {64, 64, kLiteRtNvidiaMoeHiddenRotationStagedRows},
+          {32, 156, kLiteRtNvidiaMoeHiddenRotationStagedRows},
+          {32, 3, 0},
+          {6, 8, 0},
+          {32, 160, 0},
+          {32, kLiteRtNvidiaMoeHiddenRotationFusedMaxDim / 32, 0},
+      });
+  return *cases;
+}
+
+TEST(MoeHiddenRotationTest, StagedPlanFollowsTheShape) {
+  for (const StagedCase& c : StagedCases()) {
+    EXPECT_EQ(LiteRtNvidiaMoeHiddenRotationStagedPlan(c.d * c.m, c.d), c.plan)
+        << "d=" << c.d << " m=" << c.m;
+  }
+  // No shape, and a row that takes a launch per stage.
+  EXPECT_EQ(LiteRtNvidiaMoeHiddenRotationStagedPlan(0, 32), 0);
+  EXPECT_EQ(LiteRtNvidiaMoeHiddenRotationStagedPlan(512, 0), 0);
+  EXPECT_EQ(LiteRtNvidiaMoeHiddenRotationStagedPlan(500, 32), 0);
+  EXPECT_EQ(LiteRtNvidiaMoeHiddenRotationStagedPlan(
+                kLiteRtNvidiaMoeHiddenRotationFusedMaxDim + 32, 32),
+            0);
+}
+
+// Whether two vectors hold the same bytes.
+template <typename T>
+bool SameBits(const std::vector<T>& a, const std::vector<T>& b) {
+  return a.size() == b.size() &&
+         std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0;
+}
+
+// The staged kernel gives rows the bits of the one-output-a-thread kernel,
+// FP32 and BF16: one row, a decode step's, a row more, rows that do not fill
+// their last warp of blocks, more rows than a launch has blocks (a block then
+// rotates several) and a prefill chunk's. The few rows are also the host
+// reference's. The shapes it does not take run the other kernel either way.
+TEST(MoeHiddenRotationTest, StagedKernelMatchesOneOutputAThreadBitForBit) {
+  const RestoreRotationKernels restore;
+  LiteRtNvidiaSetMoeHiddenRotationFusedForTest(1);
+  // The values of the largest case rotated: a prefill chunk's rows of 4096.
+  constexpr size_t kMaxValues = size_t{1} << 25;
+  const float kGuardVal = BitsToFloat(0x3f812345u);
+  constexpr uint16_t kGuardBits = 0x5a3cu;
+  size_t staged_cases = 0;
+  for (const StagedCase& s : StagedCases()) {
+    const int32_t hidden_dim = s.d * s.m;
+    const std::vector<float> q2 =
+        MakeRandomFloats(static_cast<size_t>(s.d) * s.d, 810 + s.d + s.m);
+    const std::vector<float> q1 =
+        MakeRandomFloats(static_cast<size_t>(s.m) * s.m, 850 + s.d + s.m);
+    auto d_q2 = UploadCuda(q2);
+    auto d_q1 = UploadCuda(q1);
+    const auto* q2_ptr = static_cast<const float*>(d_q2.get());
+    const auto* q1_ptr = static_cast<const float*>(d_q1.get());
+    for (int32_t rows : {1, 8, 9, 257, 2049, 8192}) {
+      const size_t count = static_cast<size_t>(rows) * hidden_dim;
+      if (count > kMaxValues) continue;
+      SCOPED_TRACE(testing::Message()
+                   << "rows=" << rows << " d=" << s.d << " m=" << s.m);
+      const ShapeCase c = {rows, s.d, s.m};
+      const std::vector<float> input =
+          MakeRandomFloats(count, 890 + rows + s.d);
+      {
+        LiteRtNvidiaSetMoeHiddenRotationStagedForTest(1);
+        const std::vector<float> staged = RotateOnDevice(
+            input, kGuardVal, kLiteRtNvidiaMoeHiddenFp32, c, q2_ptr, q1_ptr);
+        LiteRtNvidiaSetMoeHiddenRotationStagedForTest(0);
+        const std::vector<float> plain = RotateOnDevice(
+            input, kGuardVal, kLiteRtNvidiaMoeHiddenFp32, c, q2_ptr, q1_ptr);
+        EXPECT_TRUE(SameBits(staged, plain)) << "fp32";
+        if (rows <= 9) {
+          std::vector<float> expected = input;
+          ref::RotateHiddenFp32(expected.data(), rows, hidden_dim, s.d,
+                                q2.data(), q1.data());
+          EXPECT_TRUE(SameBits(staged, expected)) << "fp32 host reference";
+        }
+      }
+      {
+        std::vector<uint16_t> input_bf16(count);
+        for (size_t i = 0; i < count; ++i) {
+          input_bf16[i] = ref::FloatToBf16Bits(input[i]);
+        }
+        LiteRtNvidiaSetMoeHiddenRotationStagedForTest(1);
+        const std::vector<uint16_t> staged =
+            RotateOnDevice(input_bf16, kGuardBits, kLiteRtNvidiaMoeHiddenBf16,
+                           c, q2_ptr, q1_ptr);
+        LiteRtNvidiaSetMoeHiddenRotationStagedForTest(0);
+        const std::vector<uint16_t> plain =
+            RotateOnDevice(input_bf16, kGuardBits, kLiteRtNvidiaMoeHiddenBf16,
+                           c, q2_ptr, q1_ptr);
+        EXPECT_TRUE(SameBits(staged, plain)) << "bf16";
+        if (rows <= 9) {
+          std::vector<uint16_t> expected = input_bf16;
+          ref::RotateHiddenBf16Fused(expected.data(), rows, hidden_dim, s.d,
+                                     q2.data(), q1.data());
+          EXPECT_TRUE(SameBits(staged, expected)) << "bf16 host reference";
+        }
+      }
+      staged_cases += s.plan != 0;
+    }
+  }
+  EXPECT_GT(staged_cases, 0u);
+}
+
+// The staged kernel's float4 loads need the row aligned to four of its values
+// and the matrices to 16 bytes: buffers that are not keep the
+// one-output-a-thread kernel, and the bits of the host reference.
+TEST(MoeHiddenRotationTest, UnalignedBuffersRotateWithoutTheStagedKernel) {
+  const RestoreRotationKernels restore;
+  const ShapeCase c = {3, 32, 16};
+  const int32_t hidden_dim = c.d * c.m;
+  ASSERT_EQ(LiteRtNvidiaMoeHiddenRotationStagedPlan(hidden_dim, c.d),
+            kStagedAll);
+  const size_t count = static_cast<size_t>(c.rows) * hidden_dim;
+  const std::vector<float> q2 = MakeRandomFloats(c.d * c.d, 910);
+  const std::vector<float> q1 = MakeRandomFloats(c.m * c.m, 911);
+  const std::vector<float> input = MakeRandomFloats(count, 912);
+  // Each buffer one element past an allocation's start.
+  std::vector<float> q2_shifted(q2.size() + 1, 0.0f);
+  std::copy(q2.begin(), q2.end(), q2_shifted.begin() + 1);
+  std::vector<float> q1_shifted(q1.size() + 1, 0.0f);
+  std::copy(q1.begin(), q1.end(), q1_shifted.begin() + 1);
+  auto d_q2 = UploadCuda(q2);
+  auto d_q1 = UploadCuda(q1);
+  auto d_q2_shifted = UploadCuda(q2_shifted);
+  auto d_q1_shifted = UploadCuda(q1_shifted);
+  const auto* q2_aligned = static_cast<const float*>(d_q2.get());
+  const auto* q1_aligned = static_cast<const float*>(d_q1.get());
+  const float* q2_unaligned = static_cast<const float*>(d_q2_shifted.get()) + 1;
+  const float* q1_unaligned = static_cast<const float*>(d_q1_shifted.get()) + 1;
+
+  std::vector<float> expected = input;
+  ref::RotateHiddenFp32(expected.data(), c.rows, hidden_dim, c.d, q2.data(),
+                        q1.data());
+  std::vector<uint16_t> input_bf16(count);
+  for (size_t i = 0; i < count; ++i) {
+    input_bf16[i] = ref::FloatToBf16Bits(input[i]);
+  }
+  std::vector<uint16_t> expected_bf16 = input_bf16;
+  ref::RotateHiddenBf16Fused(expected_bf16.data(), c.rows, hidden_dim, c.d,
+                             q2.data(), q1.data());
+
+  // Rotates rows that start `shift` elements into an allocation.
+  const auto rotate = [&](int32_t type, const void* rows_host, size_t element,
+                          size_t shift, const float* d_q2_ptr,
+                          const float* d_q1_ptr, void* got) {
+    auto d_buf = AllocateCuda((count + shift) * element);
+    auto* d_rows = static_cast<char*>(d_buf.get()) + shift * element;
+    ASSERT_EQ(
+        cudaMemcpy(d_rows, rows_host, count * element, cudaMemcpyHostToDevice),
+        cudaSuccess);
+    ASSERT_EQ(LiteRtNvidiaLaunchMoeHiddenRotation(d_rows, type, c.rows,
+                                                  hidden_dim, c.d, d_q2_ptr,
+                                                  d_q1_ptr, /*stream=*/nullptr),
+              cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(got, d_rows, count * element, cudaMemcpyDeviceToHost),
+              cudaSuccess);
+  };
+  struct Placement {
+    const char* label;
+    size_t shift;
+    const float* q2;
+    const float* q1;
+  };
+  const Placement placements[] = {
+      {"aligned", 0, q2_aligned, q1_aligned},
+      {"rows", 1, q2_aligned, q1_aligned},
+      {"q2", 0, q2_unaligned, q1_aligned},
+      {"q1", 0, q2_aligned, q1_unaligned},
+  };
+  for (const Placement& p : placements) {
+    SCOPED_TRACE(p.label);
+    std::vector<float> got(count);
+    rotate(kLiteRtNvidiaMoeHiddenFp32, input.data(), sizeof(float), p.shift,
+           p.q2, p.q1, got.data());
+    EXPECT_TRUE(SameBits(got, expected)) << "fp32";
+    std::vector<uint16_t> got_bf16(count);
+    rotate(kLiteRtNvidiaMoeHiddenBf16, input_bf16.data(), sizeof(uint16_t),
+           p.shift, p.q2, p.q1, got_bf16.data());
+    EXPECT_TRUE(SameBits(got_bf16, expected_bf16)) << "bf16";
+  }
+}
+
 // The rows a rotation benchmark rotates: a decode step's routed pairs (FP32)
 // or a prefill chunk's (BF16).
 struct TimingCase {
@@ -1127,9 +1376,10 @@ cudaError_t EnqueueRotations(void* hidden, const TimingCase& t,
 
 // Microseconds per rotation launch (both stages), enqueued back to back on a
 // stream and replayed from a CUDA graph, for a decode step's rows (FP32) and
-// a prefill chunk's (BF16), with the stages in one launch and in a launch
-// each. The matrices are orthogonal, so the rows stay bounded over the
-// launches. MOE_HIDDEN_ROTATION_BENCH_SHAPE=rows,d,m adds a case of each type.
+// a prefill chunk's (BF16), with the stages in one launch of the staged
+// kernel, in one of the one-output-a-thread kernel, and in a launch each. The
+// matrices are orthogonal, so the rows stay bounded over the launches.
+// MOE_HIDDEN_ROTATION_BENCH_SHAPE=rows,d,m adds a case of each type.
 TEST(MoeHiddenRotationTest, TimesRotationLaunches) {
   if (std::getenv("MOE_HIDDEN_ROTATION_TIMING") == nullptr) {
     GTEST_SKIP() << "Set MOE_HIDDEN_ROTATION_TIMING=1.";
@@ -1160,6 +1410,14 @@ TEST(MoeHiddenRotationTest, TimesRotationLaunches) {
   }
   constexpr int kPasses = 3;
   constexpr int kGraphLaunches = 10;
+  // The device the numbers are of: a slice of a GPU has fewer multiprocessors.
+  int device = 0;
+  cudaDeviceProp properties = {};
+  ASSERT_EQ(cudaGetDevice(&device), cudaSuccess);
+  ASSERT_EQ(cudaGetDeviceProperties(&properties, device), cudaSuccess);
+  std::printf("moe_hidden_rotation device: %s, sm_%d%d, %d multiprocessors\n",
+              properties.name, properties.major, properties.minor,
+              properties.multiProcessorCount);
   cudaStream_t stream = nullptr;
   ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
   cudaEvent_t start;
@@ -1188,8 +1446,8 @@ TEST(MoeHiddenRotationTest, TimesRotationLaunches) {
     // Fewer launches of a prefill chunk's rows, a multiple of a graph's.
     const int launches = c.rows >= 1024 ? 20 : 200;
     const int replays = launches / kGraphLaunches;
-    for (int32_t mode : {1, 0}) {
-      LiteRtNvidiaSetMoeHiddenRotationFusedForTest(mode);
+    for (const KernelChoice& choice : kKernelChoices) {
+      SetKernelChoice(choice);
       float direct_ms = 0.0f;
       for (int pass = 0; pass < kPasses; ++pass) {
         ASSERT_EQ(cudaEventRecord(start, stream), cudaSuccess);
@@ -1228,8 +1486,7 @@ TEST(MoeHiddenRotationTest, TimesRotationLaunches) {
       std::printf(
           "moe_hidden_rotation %s %s rows=%d d=%d m=%d %s: %.2f us per launch, "
           "%.2f us in a graph\n",
-          t.label, fp32 ? "fp32" : "bf16", c.rows, c.d, c.m,
-          mode != 0 ? "one_launch" : "per_stage",
+          t.label, fp32 ? "fp32" : "bf16", c.rows, c.d, c.m, choice.label,
           1000.0f * direct_ms / launches,
           1000.0f * graph_ms / (replays * kGraphLaunches));
     }
