@@ -214,6 +214,16 @@ extern "C" cudaError_t LiteRtNvidiaLaunchMoeInt4BlockLogits(
     const float* per_expert_scale, void* workspace, void* output,
     cudaStream_t stream);
 
+// Same as LiteRtNvidiaLaunchMoeInt4BlockLogits, reading FP32 router logits
+// [..., logits_stride] at column slice [logits_offset, logits_offset +
+// experts).
+extern "C" cudaError_t LiteRtNvidiaLaunchMoeInt4BlockLogitsFp32(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
+    const void* activation, const float* logits, int32_t logits_offset,
+    int32_t logits_stride, int renormalize, int select_bf16_prob,
+    const float* per_expert_scale, void* workspace, void* output,
+    cudaStream_t stream);
+
 // The whole mixture-of-experts block of a layer from the residual stream
 // `activation` [rows, model_dim]: the router's RMS norm (router_norm_scale,
 // times router_multiplier), the router's logits from the arena's router

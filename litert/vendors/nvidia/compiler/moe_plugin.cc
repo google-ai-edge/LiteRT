@@ -116,11 +116,12 @@ constexpr char kLogitsRoutedField[] = "logits_routed";
 constexpr char kLogitsOffsetField[] = "logits_offset";
 constexpr char kLogitsRenormalizeField[] = "logits_renormalize";
 constexpr char kSelectBf16ProbField[] = "select_bf16_prob";
+constexpr char kLogitsFp32Field[] = "logits_fp32";
 constexpr char kWeightEncodingField[] = "weight_encoding";
 constexpr char kHiddenRotDField[] = "hidden_rot_d";
 constexpr char kHiddenRotQ1Field[] = "hidden_rot_q1";
-constexpr int kMaxExtraFields = 7;
-constexpr int kCreatorFields = kFields + 8;
+constexpr int kMaxExtraFields = 8;
+constexpr int kCreatorFields = kFields + 9;
 constexpr int kPieces = 14;
 static_assert(kMoeHiddenRotationMaxDim == kLiteRtNvidiaMoeHiddenRotationMaxDim);
 
@@ -1078,7 +1079,8 @@ nvinfer1::IPluginV3* NewMoePlugin(
     float router_multiplier, bool block, int32_t dense_gate,
     float residual_multiplier, bool slot_rows, bool unique_rows,
     bool logits_routed = false, int32_t logits_offset = 0,
-    bool logits_renormalize = true, bool select_bf16_prob = false) noexcept;
+    bool logits_renormalize = true, bool select_bf16_prob = false,
+    bool logits_fp32 = false) noexcept;
 
 // Loads the arenas of `loads`, several at a time, and returns the number of
 // threads that loaded them.
@@ -1349,7 +1351,7 @@ class MoePlugin final : public nvinfer1::IPluginV3,
             int32_t block, int32_t dense_gate, float residual_multiplier,
             int32_t slot_rows, int32_t unique_rows, int32_t logits_routed,
             int32_t logits_offset, int32_t logits_renormalize,
-            int32_t select_bf16_prob) noexcept
+            int32_t select_bf16_prob, int32_t logits_fp32) noexcept
       : experts_(experts),
         top_k_(top_k),
         model_dim_(model_dim),
@@ -1368,6 +1370,7 @@ class MoePlugin final : public nvinfer1::IPluginV3,
         logits_offset_(logits_offset),
         logits_renormalize_(logits_renormalize),
         select_bf16_prob_(select_bf16_prob),
+        logits_fp32_(logits_fp32),
         model_size_(static_cast<int64_t>(source_.model_size)) {
     for (int i = 0; i < kPieces; ++i) {
       offsets_[i] = static_cast<int64_t>(source_.offsets[i]);
@@ -1418,6 +1421,10 @@ class MoePlugin final : public nvinfer1::IPluginV3,
                                 nvinfer1::PluginFieldType::kINT32, 1};
       fields_[field_count++] = {kSelectBf16ProbField, &select_bf16_prob_,
                                 nvinfer1::PluginFieldType::kINT32, 1};
+      if (logits_fp32_ != 0) {
+        fields_[field_count++] = {kLogitsFp32Field, &logits_fp32_,
+                                  nvinfer1::PluginFieldType::kINT32, 1};
+      }
     }
     if (source_.weight_encoding != kMoeWeightsInt4) {
       fields_[field_count++] = {kWeightEncodingField, &source_.weight_encoding,
@@ -1452,7 +1459,7 @@ class MoePlugin final : public nvinfer1::IPluginV3,
         experts_, top_k_, model_dim_, hidden_dim_, gate_, source_, routed_,
         norm_eps_, router_multiplier_, block_, dense_gate_,
         residual_multiplier_, slot_rows_, unique_rows_, logits_routed_,
-        logits_offset_, logits_renormalize_, select_bf16_prob_);
+        logits_offset_, logits_renormalize_, select_bf16_prob_, logits_fp32_);
     if (copy != nullptr) {
       copy->arena_ = arena_;
     }
@@ -1681,10 +1688,19 @@ class MoePlugin final : public nvinfer1::IPluginV3,
       if (!LogitsStride(input_desc[1].dims, rows, &logits_stride)) {
         return 1;
       }
-      status = LiteRtNvidiaLaunchMoeInt4BlockLogits(
-          &shape, &arena_ptrs, inputs[0], inputs[1], logits_offset_,
-          logits_stride, logits_renormalize_, select_bf16_prob_,
-          static_cast<const float*>(inputs[2]), workspace, outputs[0], stream);
+      status =
+          logits_fp32_ != 0
+              ? LiteRtNvidiaLaunchMoeInt4BlockLogitsFp32(
+                    &shape, &arena_ptrs, inputs[0],
+                    static_cast<const float*>(inputs[1]), logits_offset_,
+                    logits_stride, logits_renormalize_, select_bf16_prob_,
+                    static_cast<const float*>(inputs[2]), workspace, outputs[0],
+                    stream)
+              : LiteRtNvidiaLaunchMoeInt4BlockLogits(
+                    &shape, &arena_ptrs, inputs[0], inputs[1], logits_offset_,
+                    logits_stride, logits_renormalize_, select_bf16_prob_,
+                    static_cast<const float*>(inputs[2]), workspace, outputs[0],
+                    stream);
     } else {
       status = LiteRtNvidiaLaunchMoeInt4Block(
           &shape, &arena_ptrs, inputs[0],
@@ -1747,8 +1763,11 @@ class MoePlugin final : public nvinfer1::IPluginV3,
     if (position >= BaseInputCount()) return nvinfer1::DataType::kFLOAT;
     if (position == 0) return nvinfer1::DataType::kBF16;
     if (logits_routed_ != 0) {
-      return position == 1 ? nvinfer1::DataType::kBF16
-                           : nvinfer1::DataType::kFLOAT;
+      if (position == 1) {
+        return logits_fp32_ != 0 ? nvinfer1::DataType::kFLOAT
+                                 : nvinfer1::DataType::kBF16;
+      }
+      return nvinfer1::DataType::kFLOAT;
     }
     if (position == 2 && routed_ == 0) return nvinfer1::DataType::kINT32;
     return nvinfer1::DataType::kFLOAT;
@@ -1825,6 +1844,7 @@ class MoePlugin final : public nvinfer1::IPluginV3,
   int32_t logits_offset_;
   int32_t logits_renormalize_;
   int32_t select_bf16_prob_;
+  int32_t logits_fp32_;
   cudaStream_t side_stream_ = nullptr;
   cudaEvent_t fork_ = nullptr;
   cudaEvent_t join_ = nullptr;
@@ -1872,6 +1892,7 @@ class MoePluginCreator final : public nvinfer1::IPluginCreatorV3One {
              nvinfer1::PluginFieldType::kINT32, 1},
             {kSelectBf16ProbField, nullptr, nvinfer1::PluginFieldType::kINT32,
              1},
+            {kLogitsFp32Field, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
             {kWeightEncodingField, nullptr, nvinfer1::PluginFieldType::kINT32,
              1},
             {kHiddenRotDField, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
@@ -1904,6 +1925,7 @@ class MoePluginCreator final : public nvinfer1::IPluginCreatorV3One {
     int32_t logits_offset = 0;
     int32_t logits_renormalize = 1;
     int32_t select_bf16_prob = 0;
+    int32_t logits_fp32 = 0;
     MoeExpertSource source;
     for (int32_t i = 0; i < fields->nbFields; ++i) {
       const auto& field = fields->fields[i];
@@ -1988,6 +2010,8 @@ class MoePluginCreator final : public nvinfer1::IPluginCreatorV3One {
         logits_renormalize = value;
       } else if (std::strcmp(field.name, kSelectBf16ProbField) == 0) {
         select_bf16_prob = value;
+      } else if (std::strcmp(field.name, kLogitsFp32Field) == 0) {
+        logits_fp32 = value;
       } else if (std::strcmp(field.name, kWeightEncodingField) == 0) {
         source.weight_encoding = value;
       } else if (std::strcmp(field.name, kHiddenRotDField) == 0) {
@@ -1996,12 +2020,12 @@ class MoePluginCreator final : public nvinfer1::IPluginCreatorV3One {
         source.hidden_rot_q1 = value;
       }
     }
-    nvinfer1::IPluginV3* plugin =
-        NewMoePlugin(experts, top_k, model_dim, hidden_dim, gate, source,
-                     routed != 0, norm_eps, router_multiplier, block != 0,
-                     dense_gate, residual_multiplier, slot_rows != 0,
-                     unique_rows != 0, logits_routed != 0, logits_offset,
-                     logits_renormalize != 0, select_bf16_prob != 0);
+    nvinfer1::IPluginV3* plugin = NewMoePlugin(
+        experts, top_k, model_dim, hidden_dim, gate, source, routed != 0,
+        norm_eps, router_multiplier, block != 0, dense_gate,
+        residual_multiplier, slot_rows != 0, unique_rows != 0,
+        logits_routed != 0, logits_offset, logits_renormalize != 0,
+        select_bf16_prob != 0, logits_fp32 != 0);
     if (plugin != nullptr && phase == nvinfer1::TensorRTPhase::kRUNTIME &&
         MoeArenaLoadingEnabled()) {
       // An engine being deserialized: its layers' arenas are wanted together
@@ -2034,13 +2058,13 @@ nvinfer1::IPluginV3* CreateMoePlugin(
     int32_t gate, const MoeExpertSource& source, bool routed, float norm_eps,
     float router_multiplier, bool block, int32_t dense_gate,
     float residual_multiplier, bool slot_rows, bool logits_routed,
-    int32_t logits_offset, bool logits_renormalize,
-    bool select_bf16_prob) noexcept {
+    int32_t logits_offset, bool logits_renormalize, bool select_bf16_prob,
+    bool logits_fp32) noexcept {
   return NewMoePlugin(experts, top_k, model_dim, hidden_dim, gate, source,
                       routed, norm_eps, router_multiplier, block, dense_gate,
                       residual_multiplier, slot_rows, PrefillUniqueRows(),
                       logits_routed, logits_offset, logits_renormalize,
-                      select_bf16_prob);
+                      select_bf16_prob, logits_fp32);
 }
 
 namespace {
@@ -2051,7 +2075,7 @@ nvinfer1::IPluginV3* NewMoePlugin(
     float router_multiplier, bool block, int32_t dense_gate,
     float residual_multiplier, bool slot_rows, bool unique_rows,
     bool logits_routed, int32_t logits_offset, bool logits_renormalize,
-    bool select_bf16_prob) noexcept {
+    bool select_bf16_prob, bool logits_fp32) noexcept {
   const LiteRtNvidiaMoeShape shape = {
       1, top_k, experts, model_dim, hidden_dim, gate, unique_rows ? 1 : 0};
   const bool is_int8 = source.weight_encoding == kMoeWeightsInt8;
@@ -2079,7 +2103,8 @@ nvinfer1::IPluginV3* NewMoePlugin(
       source.dense_scale_type < -1 || source.dense_scale_type > 1 ||
       block != (source.dense_scale_type >= 0) || (slot_rows && !block) ||
       (logits_routed && (routed || block || slot_rows || logits_offset < 0)) ||
-      (!logits_routed && (logits_offset != 0 || select_bf16_prob)) ||
+      (!logits_routed &&
+       (logits_offset != 0 || select_bf16_prob || logits_fp32)) ||
       (block &&
        (!routed || source.dense_hidden < 32 || source.dense_hidden % 32 != 0 ||
         (dense_gate != 1 && dense_gate != 2) ||
@@ -2099,12 +2124,12 @@ nvinfer1::IPluginV3* NewMoePlugin(
       return nullptr;
     }
   }
-  return new (std::nothrow)
-      MoePlugin(experts, top_k, model_dim, hidden_dim, gate, source,
-                routed ? 1 : 0, norm_eps, router_multiplier, block ? 1 : 0,
-                dense_gate, residual_multiplier, slot_rows ? 1 : 0,
-                unique_rows ? 1 : 0, logits_routed ? 1 : 0, logits_offset,
-                logits_renormalize ? 1 : 0, select_bf16_prob ? 1 : 0);
+  return new (std::nothrow) MoePlugin(
+      experts, top_k, model_dim, hidden_dim, gate, source, routed ? 1 : 0,
+      norm_eps, router_multiplier, block ? 1 : 0, dense_gate,
+      residual_multiplier, slot_rows ? 1 : 0, unique_rows ? 1 : 0,
+      logits_routed ? 1 : 0, logits_offset, logits_renormalize ? 1 : 0,
+      select_bf16_prob ? 1 : 0, logits_fp32 ? 1 : 0);
 }
 
 }  // namespace

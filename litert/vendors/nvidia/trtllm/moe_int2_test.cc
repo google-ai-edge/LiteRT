@@ -1223,6 +1223,266 @@ TEST(MoeInt2Test, DualHiddenKernelMatchesTwoPassBitForBit) {
   }
 }
 
+// FP32 router logits (LiteRtNvidiaLaunchMoeInt4BlockLogitsFp32):
+// (1) Exact-BF16 FP32 logits produce bit-identical outputs to the BF16 path
+//     across decode, grouped verify, ungrouped rotated verify, prefill, both
+//     INT4 and INT2 (dual and two-pass), select_bf16_prob 0/1, renormalize 0/1,
+//     non-zero logits_offset/stride, and >128 experts (RouteRow<8>).
+// (2) Sub-BF16 FP32 logits in [16.0, 16.06) that all collapse to 16.0 in BF16
+//     route according to their FP32 order (matching ref::RouteFromLogits on the
+//     FP32 values) rather than BF16 tie-breaking.
+TEST(MoeInt2Test, Fp32LogitsMatchBf16WhenExactAndUseFp32Precision) {
+  const RestoreInt2Dual restore_dual;
+  const auto launch_bf16 = [](const MoeData& data,
+                              const LiteRtNvidiaMoeArena& arena,
+                              const void* d_logits, int32_t offset,
+                              int32_t stride, int renormalize,
+                              int select_bf16_prob) {
+    EXPECT_EQ(cudaMemset(data.d_workspace.get(), 0x5a, data.workspace_bytes),
+              cudaSuccess);
+    EXPECT_EQ(cudaMemset(data.d_output.get(), 0xff,
+                         data.OutputValues() * sizeof(uint16_t)),
+              cudaSuccess);
+    EXPECT_EQ(LiteRtNvidiaLaunchMoeInt4BlockLogits(
+                  &data.shape, &arena, data.d_activation.get(), d_logits,
+                  offset, stride, renormalize, select_bf16_prob,
+                  static_cast<const float*>(data.d_expert_scale.get()),
+                  data.d_workspace.get(), data.d_output.get(),
+                  /*stream=*/nullptr),
+              cudaSuccess);
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    std::vector<uint16_t> out(data.OutputValues());
+    EXPECT_EQ(cudaMemcpy(out.data(), data.d_output.get(),
+                         out.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    return out;
+  };
+  const auto launch_fp32 = [](const MoeData& data,
+                              const LiteRtNvidiaMoeArena& arena,
+                              const float* d_logits, int32_t offset,
+                              int32_t stride, int renormalize,
+                              int select_bf16_prob) {
+    EXPECT_EQ(cudaMemset(data.d_workspace.get(), 0x5a, data.workspace_bytes),
+              cudaSuccess);
+    EXPECT_EQ(cudaMemset(data.d_output.get(), 0xff,
+                         data.OutputValues() * sizeof(uint16_t)),
+              cudaSuccess);
+    EXPECT_EQ(LiteRtNvidiaLaunchMoeInt4BlockLogitsFp32(
+                  &data.shape, &arena, data.d_activation.get(), d_logits,
+                  offset, stride, renormalize, select_bf16_prob,
+                  static_cast<const float*>(data.d_expert_scale.get()),
+                  data.d_workspace.get(), data.d_output.get(),
+                  /*stream=*/nullptr),
+              cudaSuccess);
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    std::vector<uint16_t> out(data.OutputValues());
+    EXPECT_EQ(cudaMemcpy(out.data(), data.d_output.get(),
+                         out.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    return out;
+  };
+
+  struct ParityCase {
+    MoeInt2Case base;
+    int group_rows;
+    int renormalize;
+    int select_bf16_prob;
+  };
+  const std::vector<ParityCase> parity_cases = {
+      // Decode: INT4 + INT2 (dual and two-pass), both renormalize/select modes.
+      {{1, 4, 16, 128, 128, 3, 1, 1, 16, 2, 1}, 0, 1, 0},
+      {{1, 4, 16, 128, 128, 1, 0, 0, 0, 0, 1}, 0, 0, 1},
+      // >128 experts exercises RouteRow<8>.
+      {{1, 4, 160, 64, 64, 3, 1, 1, 0, 0, 1}, 0, 1, 0},
+      // Grouped verify (tensor cores) and ungrouped rotated verify.
+      {{4, 4, 32, 128, 128, 1, 1, 1, 0, 0, 1}, 1, 1, 0},
+      {{4, 2, 16, 128, 128, 3, 1, 1, 16, 2, 1}, 0, 1, 1},
+      // Prefill with unique_rows=1 and 2-stage hidden rotation.
+      {{128, 4, 16, 128, 128, 3, 1, 1, 16, 2, 1, /*unique_rows=*/1}, 0, 1, 0},
+      {{128, 2, 16, 128, 128, 1, 0, 0, 0, 0, 1, /*unique_rows=*/1}, 0, 1, 1},
+  };
+  for (const ParityCase& pc : parity_cases) {
+    SCOPED_TRACE(Describe(pc.base) +
+                 " group_rows=" + std::to_string(pc.group_rows) +
+                 " renorm=" + std::to_string(pc.renormalize) +
+                 " bf16_prob=" + std::to_string(pc.select_bf16_prob));
+    const MoeData data(pc.base);
+    const int32_t offset = MoeData::kLogitsOffset;
+    const int32_t stride = data.LogitsStride();
+    // Exact BF16 values stored as FP32, with large sentinel garbage in padding
+    // columns outside [offset, offset + experts).
+    std::vector<float> fp32_logits(data.logits.size(), 999.0f);
+    for (int r = 0; r < pc.base.rows; ++r) {
+      for (int e = 0; e < pc.base.experts; ++e) {
+        const size_t idx = static_cast<size_t>(r) * stride + offset + e;
+        fp32_logits[idx] = ref::Bf16BitsToFloat(data.logits[idx]);
+      }
+    }
+    const CudaPtr d_fp32_logits = UploadCuda(fp32_logits);
+
+    for (int bits : {4, 2}) {
+      LiteRtNvidiaMoeArena arena = data.Arena(bits);
+      arena.group_rows = pc.group_rows;
+      for (int dual : {1, 0}) {
+        if (bits == 4 && dual == 0) continue;
+        LiteRtNvidiaSetMoeInt2DualOverrideForTest(dual);
+        const std::vector<uint16_t> out_bf16 =
+            launch_bf16(data, arena, data.d_logits.get(), offset, stride,
+                        pc.renormalize, pc.select_bf16_prob);
+        const std::vector<uint16_t> out_fp32 = launch_fp32(
+            data, arena, static_cast<const float*>(d_fp32_logits.get()), offset,
+            stride, pc.renormalize, pc.select_bf16_prob);
+        ExpectWritten(out_bf16);
+        ExpectSameBits(out_fp32, out_bf16);
+      }
+    }
+  }
+
+  // Sub-BF16 discrimination: four experts in [16.0, 16.06) all round to BF16
+  // 16.0 (0x4180), so BF16 tie-breaks to the lowest two indices while FP32
+  // selects the true highest two (matching ref::RouteFromLogits on FP32).
+  ASSERT_EQ(ref::FloatToBf16Bits(16.00f), ref::FloatToBf16Bits(16.05f));
+  ASSERT_EQ(ref::FloatToBf16Bits(16.00f), ref::FloatToBf16Bits(16.03f));
+  ASSERT_EQ(ref::FloatToBf16Bits(16.00f), ref::FloatToBf16Bits(16.01f));
+  struct PrecisionCase {
+    int32_t rows;
+    int group_rows;
+    int select_bf16_prob;
+  };
+  const std::vector<PrecisionCase> precision_cases = {
+      {1, 0, 1},
+      {1, 0, 0},
+      {4, 1, 1},
+      {128, 0, 1},
+  };
+  for (const PrecisionCase& pc : precision_cases) {
+    SCOPED_TRACE("rows=" + std::to_string(pc.rows) +
+                 " group_rows=" + std::to_string(pc.group_rows) +
+                 " bf16_prob=" + std::to_string(pc.select_bf16_prob));
+    const MoeInt2Case c = {pc.rows,
+                           2,
+                           16,
+                           128,
+                           128,
+                           3,
+                           1,
+                           1,
+                           0,
+                           0,
+                           0,
+                           /*unique_rows=*/pc.rows > 8 ? 1 : 0};
+    const MoeData data(c);
+    const int32_t offset = MoeData::kLogitsOffset;
+    const int32_t stride = data.LogitsStride();
+    std::vector<float> flat_fp32(static_cast<size_t>(c.rows) * c.experts,
+                                 -10.0f);
+    std::vector<float> padded_fp32(static_cast<size_t>(c.rows) * stride,
+                                   999.0f);
+    std::vector<uint16_t> padded_bf16(padded_fp32.size(),
+                                      ref::FloatToBf16Bits(999.0f));
+    for (int r = 0; r < c.rows; ++r) {
+      // Experts {b+0, b+1, b+2, b+3} get {16.00, 16.01, 16.05, 16.03}:
+      // BF16 picks {b+0, b+1}; FP32 strictly picks {b+2, b+3}.
+      const int b = (r * 3) % (c.experts - 4);
+      const float vals[4] = {16.00f, 16.01f, 16.05f, 16.03f};
+      for (int e = 0; e < c.experts; ++e) {
+        const float v = (e >= b && e < b + 4) ? vals[e - b] : -10.0f;
+        flat_fp32[static_cast<size_t>(r) * c.experts + e] = v;
+        padded_fp32[static_cast<size_t>(r) * stride + offset + e] = v;
+        padded_bf16[static_cast<size_t>(r) * stride + offset + e] =
+            ref::FloatToBf16Bits(v);
+      }
+    }
+    std::vector<int32_t> ref_indices;
+    std::vector<float> ref_weights;
+    ref::RouteFromLogits(flat_fp32, c.rows, c.experts, c.top_k,
+                         /*renormalize=*/true, pc.select_bf16_prob != 0,
+                         ref_indices, ref_weights);
+    for (int r = 0; r < c.rows; ++r) {
+      const int b = (r * 3) % (c.experts - 4);
+      ASSERT_EQ(ref_indices[static_cast<size_t>(r) * c.top_k + 0], b + 2);
+      ASSERT_EQ(ref_indices[static_cast<size_t>(r) * c.top_k + 1], b + 3);
+    }
+
+    const CudaPtr d_padded_fp32 = UploadCuda(padded_fp32);
+    const CudaPtr d_padded_bf16 = UploadCuda(padded_bf16);
+    const CudaPtr d_ref_idx = UploadCuda(ref_indices);
+    const CudaPtr d_ref_w = UploadCuda(ref_weights);
+
+    LiteRtNvidiaMoeArena arena = data.Arena(2);
+    arena.group_rows = pc.group_rows;
+    const std::vector<uint16_t> out_fp32 =
+        launch_fp32(data, arena, static_cast<const float*>(d_padded_fp32.get()),
+                    offset, stride, /*renormalize=*/1, pc.select_bf16_prob);
+    const std::vector<uint16_t> out_bf16 =
+        launch_bf16(data, arena, d_padded_bf16.get(), offset, stride,
+                    /*renormalize=*/1, pc.select_bf16_prob);
+    EXPECT_NE(out_fp32, out_bf16);
+
+    // Compare against explicit launch using ref::RouteFromLogits's indices &
+    // weights.
+    EXPECT_EQ(cudaMemset(data.d_workspace.get(), 0x5a, data.workspace_bytes),
+              cudaSuccess);
+    EXPECT_EQ(cudaMemset(data.d_output.get(), 0xff,
+                         data.OutputValues() * sizeof(uint16_t)),
+              cudaSuccess);
+    ASSERT_EQ(LiteRtNvidiaLaunchMoeInt4Block(
+                  &data.shape, &arena, data.d_activation.get(),
+                  static_cast<const int32_t*>(d_ref_idx.get()),
+                  static_cast<const float*>(d_ref_w.get()),
+                  static_cast<const float*>(data.d_expert_scale.get()),
+                  data.d_workspace.get(), data.d_output.get(),
+                  /*stream=*/nullptr),
+              cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    std::vector<uint16_t> out_ref(data.OutputValues());
+    ASSERT_EQ(
+        cudaMemcpy(out_ref.data(), data.d_output.get(),
+                   out_ref.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    if (pc.select_bf16_prob != 0) {
+      ExpectSameBits(out_fp32, out_ref);
+    } else {
+      float max_diff = 0.0f;
+      for (size_t i = 0; i < out_fp32.size(); ++i) {
+        max_diff =
+            std::max(max_diff, std::fabs(ref::Bf16BitsToFloat(out_fp32[i]) -
+                                         ref::Bf16BitsToFloat(out_ref[i])));
+      }
+      EXPECT_LE(max_diff, 1e-3f);
+    }
+  }
+
+  // Invalid argument rejections on LiteRtNvidiaLaunchMoeInt4BlockLogitsFp32.
+  {
+    const MoeInt2Case c = {1, 2, 4, 64, 64, 1, 1, 1, 0, 0, 1};
+    const MoeData data(c);
+    const std::vector<float> fp32(data.logits.size(), 0.0f);
+    const CudaPtr d_fp32 = UploadCuda(fp32);
+    LiteRtNvidiaMoeArena arena = data.Arena(2);
+    EXPECT_EQ(
+        LiteRtNvidiaLaunchMoeInt4BlockLogitsFp32(
+            &data.shape, &arena, data.d_activation.get(), nullptr, 0, c.experts,
+            1, 0, static_cast<const float*>(data.d_expert_scale.get()),
+            data.d_workspace.get(), data.d_output.get(), nullptr),
+        cudaErrorInvalidValue);
+    EXPECT_EQ(LiteRtNvidiaLaunchMoeInt4BlockLogitsFp32(
+                  &data.shape, &arena, data.d_activation.get(),
+                  static_cast<const float*>(d_fp32.get()), -1, c.experts, 1, 0,
+                  static_cast<const float*>(data.d_expert_scale.get()),
+                  data.d_workspace.get(), data.d_output.get(), nullptr),
+              cudaErrorInvalidValue);
+    arena.host_memory = 1;
+    EXPECT_EQ(LiteRtNvidiaLaunchMoeInt4BlockLogitsFp32(
+                  &data.shape, &arena, data.d_activation.get(),
+                  static_cast<const float*>(d_fp32.get()), 0, c.experts, 1, 0,
+                  static_cast<const float*>(data.d_expert_scale.get()),
+                  data.d_workspace.get(), data.d_output.get(), nullptr),
+              cudaErrorInvalidValue);
+    static_cast<void>(cudaGetLastError());
+  }
+}
+
 // Microseconds per decode launch over the widened and the INT2 arena, for a
 // shape from MOE_INT2_BENCH_SHAPE=experts,top_k,model_dim,hidden_dim,rot_d
 // (a small one by default): logits-routed, with a two-stage hidden rotation

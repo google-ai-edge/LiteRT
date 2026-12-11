@@ -451,6 +451,88 @@ std::vector<uint16_t> RunLogitsPlugin(
   return out;
 }
 
+std::vector<uint16_t> RunLogitsFp32Plugin(
+    nvinfer1::IPluginV3* plugin, int32_t rows, int32_t model_dim,
+    int32_t experts, int32_t hidden_dim, const std::vector<uint16_t>& x_bf16,
+    const std::vector<float>& logits_fp32,
+    const std::vector<float>& per_expert_scale, int32_t rot_d = 0,
+    const std::vector<float>* q2 = nullptr,
+    const std::vector<float>* q1 = nullptr) {
+  auto* build = static_cast<nvinfer1::IPluginV3OneBuild*>(
+      plugin->getCapabilityInterface(nvinfer1::PluginCapabilityType::kBUILD));
+  auto* rt = static_cast<nvinfer1::IPluginV3OneRuntime*>(
+      plugin->getCapabilityInterface(nvinfer1::PluginCapabilityType::kRUNTIME));
+  std::unique_ptr<nvinfer1::IPluginV3> attached(rt->attachToContext(nullptr));
+  EXPECT_NE(attached, nullptr);
+  auto* art = static_cast<nvinfer1::IPluginV3OneRuntime*>(
+      attached->getCapabilityInterface(
+          nvinfer1::PluginCapabilityType::kRUNTIME));
+
+  const int num_in = 3 + (q2 != nullptr ? 1 : 0) + (q1 != nullptr ? 1 : 0);
+  std::vector<nvinfer1::DynamicPluginTensorDesc> dyn_in(num_in);
+  dyn_in[0].desc.dims = nvinfer1::Dims3{1, rows, model_dim};
+  dyn_in[0].desc.type = nvinfer1::DataType::kBF16;
+  dyn_in[0].max = dyn_in[0].desc.dims;
+  dyn_in[1].desc.dims = nvinfer1::Dims3{1, rows, experts};
+  dyn_in[1].desc.type = nvinfer1::DataType::kFLOAT;
+  dyn_in[1].max = dyn_in[1].desc.dims;
+  dyn_in[2].desc.dims = nvinfer1::Dims{1, {experts}};
+  dyn_in[2].desc.type = nvinfer1::DataType::kFLOAT;
+  dyn_in[2].max = dyn_in[2].desc.dims;
+  if (q2 != nullptr) {
+    dyn_in[3].desc.dims = nvinfer1::Dims2{rot_d, rot_d};
+    dyn_in[3].desc.type = nvinfer1::DataType::kFLOAT;
+    dyn_in[3].max = dyn_in[3].desc.dims;
+  }
+  if (q1 != nullptr) {
+    const int32_t m = hidden_dim / rot_d;
+    dyn_in[4].desc.dims = nvinfer1::Dims2{m, m};
+    dyn_in[4].desc.type = nvinfer1::DataType::kFLOAT;
+    dyn_in[4].max = dyn_in[4].desc.dims;
+  }
+  nvinfer1::DynamicPluginTensorDesc dyn_out{};
+  dyn_out.desc = dyn_in[0].desc;
+  dyn_out.max = dyn_in[0].max;
+  EXPECT_EQ(build->configurePlugin(dyn_in.data(), num_in, &dyn_out, 1), 0);
+
+  std::vector<nvinfer1::PluginTensorDesc> descs(num_in);
+  for (int i = 0; i < num_in; ++i) descs[i] = dyn_in[i].desc;
+  EXPECT_EQ(art->onShapeChange(descs.data(), num_in, &dyn_out.desc, 1), 0);
+
+  const size_t ws_bytes =
+      build->getWorkspaceSize(dyn_in.data(), num_in, &dyn_out, 1);
+  EXPECT_GT(ws_bytes, 0u);
+
+  auto d_x = ToDevice(x_bf16.data(), x_bf16.size() * sizeof(uint16_t));
+  auto d_l = ToDevice(logits_fp32.data(), logits_fp32.size() * sizeof(float));
+  auto d_pes = ToDevice(per_expert_scale.data(),
+                        per_expert_scale.size() * sizeof(float));
+  DeviceBytes d_q2 = q2 != nullptr
+                         ? ToDevice(q2->data(), q2->size() * sizeof(float))
+                         : nullptr;
+  DeviceBytes d_q1 = q1 != nullptr
+                         ? ToDevice(q1->data(), q1->size() * sizeof(float))
+                         : nullptr;
+  auto d_ws = ToDevice(nullptr, ws_bytes);
+  auto d_out = ToDevice(nullptr, x_bf16.size() * sizeof(uint16_t));
+
+  std::vector<const void*> ptrs = {d_x.get(), d_l.get(), d_pes.get()};
+  if (q2 != nullptr) ptrs.push_back(d_q2.get());
+  if (q1 != nullptr) ptrs.push_back(d_q1.get());
+  void* outs[1] = {d_out.get()};
+
+  EXPECT_EQ(art->enqueue(descs.data(), &dyn_out.desc, ptrs.data(), outs,
+                         d_ws.get(), nullptr),
+            0);
+  EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+  std::vector<uint16_t> out(x_bf16.size());
+  EXPECT_EQ(cudaMemcpy(out.data(), d_out.get(), out.size() * sizeof(uint16_t),
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  return out;
+}
+
 TEST(MoeExtPluginTest, CenteredAndSymmetricInt2BitIdenticalToEquivalentInt4) {
   SetMoeArenaLoadingEnabled(true);
   EnsureMoePluginRegistered();
@@ -1597,6 +1679,137 @@ TEST(MoeExtPluginTest, Int2NonMultipleOf64DimLoadsWidened) {
                          e.hidden_dim, x_bf16, top_w, top_idx, pes);
       EXPECT_EQ(out_i2, out_i4) << tag << " rows=" << rows;
     }
+  }
+}
+
+TEST(MoeExtPluginTest, Fp32RouterLogitsSerializationAndExecution) {
+  SetMoeArenaLoadingEnabled(true);
+  EnsureMoePluginRegistered();
+
+  const SyntheticExperts e =
+      MakeExperts(885, /*per_row_scales=*/false, /*model_dim=*/64,
+                  /*hidden_dim=*/128);
+  const std::string path = ::testing::TempDir() + "/moe_ext_fp32_logits.bin";
+  MoeExpertSource src =
+      WriteExpertFile(path, e.gate_w2, e.up_w2, e.down_w2, e.gate_s, e.up_s,
+                      e.down_s, kMoeWeightsCenteredInt2);
+  src.hidden_rot_d = 32;
+  src.hidden_rot_q1 = 1;
+
+  // logits_fp32 without logits_routed must be rejected.
+  EXPECT_EQ(CreateMoePlugin(e.experts, e.top_k, e.model_dim, e.hidden_dim,
+                            e.gate, src, /*routed=*/false, /*norm_eps=*/-1.0f,
+                            /*router_multiplier=*/1.0f, /*block=*/false,
+                            /*dense_gate=*/0, /*residual_multiplier=*/1.0f,
+                            /*slot_rows=*/false, /*logits_routed=*/false,
+                            /*logits_offset=*/0, /*logits_renormalize=*/true,
+                            /*select_bf16_prob=*/false, /*logits_fp32=*/true),
+            nullptr);
+
+  std::unique_ptr<nvinfer1::IPluginV3> p_bf16(CreateMoePlugin(
+      e.experts, e.top_k, e.model_dim, e.hidden_dim, e.gate, src,
+      /*routed=*/false, /*norm_eps=*/-1.0f, /*router_multiplier=*/1.0f,
+      /*block=*/false, /*dense_gate=*/0, /*residual_multiplier=*/1.0f,
+      /*slot_rows=*/false, /*logits_routed=*/true, /*logits_offset=*/0,
+      /*logits_renormalize=*/true, /*select_bf16_prob=*/true,
+      /*logits_fp32=*/false));
+  std::unique_ptr<nvinfer1::IPluginV3> p_fp32(CreateMoePlugin(
+      e.experts, e.top_k, e.model_dim, e.hidden_dim, e.gate, src,
+      /*routed=*/false, /*norm_eps=*/-1.0f, /*router_multiplier=*/1.0f,
+      /*block=*/false, /*dense_gate=*/0, /*residual_multiplier=*/1.0f,
+      /*slot_rows=*/false, /*logits_routed=*/true, /*logits_offset=*/0,
+      /*logits_renormalize=*/true, /*select_bf16_prob=*/true,
+      /*logits_fp32=*/true));
+  std::unique_ptr<nvinfer1::IPluginV3> p_plain(CreateMoePlugin(
+      e.experts, e.top_k, e.model_dim, e.hidden_dim, e.gate, src));
+  ASSERT_NE(p_bf16, nullptr);
+  ASSERT_NE(p_fp32, nullptr);
+  ASSERT_NE(p_plain, nullptr);
+
+  auto fields_of = [](nvinfer1::IPluginV3* p) {
+    return static_cast<nvinfer1::IPluginV3OneRuntime*>(
+               p->getCapabilityInterface(
+                   nvinfer1::PluginCapabilityType::kRUNTIME))
+        ->getFieldsToSerialize();
+  };
+  // BF16 omits logits_fp32 (27 fields); FP32 writes it (28 fields) and
+  // round-trips cleanly through the creator.
+  EXPECT_EQ(fields_of(p_bf16.get())->nbFields, 27);
+  const auto* fc_fp32 = fields_of(p_fp32.get());
+  ASSERT_EQ(fc_fp32->nbFields, 28);
+  auto* creator = static_cast<nvinfer1::IPluginCreatorV3One*>(
+      getPluginRegistry()->getCreator("LiteRtNvidiaMoe", "1", ""));
+  ASSERT_NE(creator, nullptr);
+  std::unique_ptr<nvinfer1::IPluginV3> restored(
+      creator->createPlugin("moe", fc_fp32, nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_NE(restored, nullptr);
+  EXPECT_EQ(fields_of(restored.get())->nbFields, 28);
+
+  // Format check: input 1 accepts kFLOAT and rejects kBF16.
+  auto* build = static_cast<nvinfer1::IPluginV3OneBuild*>(
+      restored->getCapabilityInterface(nvinfer1::PluginCapabilityType::kBUILD));
+  nvinfer1::DynamicPluginTensorDesc io[6]{};
+  for (auto& d : io) d.desc.format = nvinfer1::TensorFormat::kLINEAR;
+  io[0].desc.type = nvinfer1::DataType::kBF16;
+  io[1].desc.type = nvinfer1::DataType::kFLOAT;
+  io[2].desc.type = nvinfer1::DataType::kFLOAT;
+  io[3].desc.type = nvinfer1::DataType::kFLOAT;
+  io[4].desc.type = nvinfer1::DataType::kFLOAT;
+  io[5].desc.type = nvinfer1::DataType::kBF16;
+  EXPECT_TRUE(build->supportsFormatCombination(1, io, 5, 1));
+  io[1].desc.type = nvinfer1::DataType::kBF16;
+  EXPECT_FALSE(build->supportsFormatCombination(1, io, 5, 1));
+
+  const std::vector<float> pes = {1.0f, 0.85f, 1.15f, 0.65f};
+  const std::vector<float> q2 = MakeOrthogonal(32, 85);
+  const std::vector<float> q1 = MakeOrthogonal(4, 86);
+  // Exact-BF16 FP32 logits match BF16 plugin bit-for-bit across decode/verify/
+  // prefill.
+  for (int32_t rows : {1, 4, 128}) {
+    std::mt19937 rng(980 + rows);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    std::vector<uint16_t> x_bf16(static_cast<size_t>(rows) * e.model_dim);
+    for (uint16_t& v : x_bf16) v = ref::FloatToBf16Bits(dist(rng));
+    std::vector<uint16_t> logits_bf16(static_cast<size_t>(rows) * e.experts);
+    std::vector<float> logits_fp32(logits_bf16.size());
+    for (size_t i = 0; i < logits_bf16.size(); ++i) {
+      logits_bf16[i] = ref::FloatToBf16Bits(3.0f * dist(rng));
+      logits_fp32[i] = ref::Bf16BitsToFloat(logits_bf16[i]);
+    }
+    const std::vector<uint16_t> out_bf16 =
+        RunLogitsPlugin(p_bf16.get(), rows, e.model_dim, e.experts,
+                        e.hidden_dim, x_bf16, logits_bf16, pes, 32, &q2, &q1);
+    const std::vector<uint16_t> out_fp32 = RunLogitsFp32Plugin(
+        restored.get(), rows, e.model_dim, e.experts, e.hidden_dim, x_bf16,
+        logits_fp32, pes, 32, &q2, &q1);
+    EXPECT_EQ(out_fp32, out_bf16) << "rows=" << rows;
+  }
+
+  // Sub-BF16 FP32 logits route according to FP32 precision, not BF16 ties.
+  {
+    const std::vector<uint16_t> x_bf16(e.model_dim,
+                                       ref::FloatToBf16Bits(0.35f));
+    const std::vector<float> fp32_logits = {16.00f, 16.01f, 16.05f, 16.03f};
+    std::vector<uint16_t> bf16_logits(e.experts);
+    for (int i = 0; i < e.experts; ++i) {
+      bf16_logits[i] = ref::FloatToBf16Bits(fp32_logits[i]);
+    }
+    std::vector<int32_t> ref_idx;
+    std::vector<float> ref_w;
+    ref::RouteFromLogits(fp32_logits, /*rows=*/1, e.experts, e.top_k,
+                         /*renormalize=*/true, /*select_bf16_prob=*/true,
+                         ref_idx, ref_w);
+    const std::vector<uint16_t> out_fp32 = RunLogitsFp32Plugin(
+        restored.get(), /*rows=*/1, e.model_dim, e.experts, e.hidden_dim,
+        x_bf16, fp32_logits, pes, 32, &q2, &q1);
+    const std::vector<uint16_t> out_bf16 =
+        RunLogitsPlugin(p_bf16.get(), /*rows=*/1, e.model_dim, e.experts,
+                        e.hidden_dim, x_bf16, bf16_logits, pes, 32, &q2, &q1);
+    const std::vector<uint16_t> out_plain = RunPlainPlugin(
+        p_plain.get(), /*rows=*/1, e.model_dim, e.top_k, e.experts,
+        e.hidden_dim, x_bf16, ref_w, ref_idx, pes, 32, &q2, &q1);
+    EXPECT_NE(out_fp32, out_bf16);
+    EXPECT_EQ(out_fp32, out_plain);
   }
 }
 
