@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstring>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -30,6 +31,7 @@ limitations under the License.
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/match.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "tensor/arithmetic.h"
@@ -1470,6 +1472,58 @@ TEST(SerializationTest, CanSerializePadV2) {
   ASSERT_EQ(interpreter->nodes_size(), 1);
   const auto* node_and_reg = interpreter->node_and_registration(0);
   EXPECT_EQ(node_and_reg->second.builtin_code, tflite::BuiltinOperator_PADV2);
+}
+
+TEST(SerializationTest, CanSerializeMirrorPad) {
+  for (const auto& [mode, expected_tfl_mode, expected_values] :
+       std::vector<std::tuple<MirrorPadMode, TfLiteMirrorPaddingMode,
+                              std::vector<float>>>{
+           {MirrorPadMode::kReflect,
+            TfLiteMirrorPaddingMode::kTfLiteMirrorPaddingReflect,
+            {3.0f, 2.0f, 1.0f, 2.0f, 3.0f, 2.0f, 1.0f}},
+           {MirrorPadMode::kSymmetric,
+            TfLiteMirrorPaddingMode::kTfLiteMirrorPaddingSymmetric,
+            {2.0f, 1.0f, 1.0f, 2.0f, 3.0f, 3.0f, 2.0f}},
+       }) {
+    const std::string model_path =
+        absl::StrCat(testing::TempDir(), "/mirror_pad_",
+                     static_cast<int>(expected_tfl_mode), ".tflite");
+    TensorTf a({.type = Type::kFP32, .shape = {3}});
+    TensorTf b(
+        {.type = Type::kI32,
+         .shape = {1, 2},
+         .buffer = OwningCpuBuffer::Copy<Type::kI32>({2, 2})});
+    TensorTf c = MirrorPad(a, b, mode);
+    ASSERT_THAT(Save({c}, model_path), IsOk());
+
+    auto model = tflite::FlatBufferModel::BuildFromFile(model_path.c_str());
+    ASSERT_NE(model, nullptr);
+    std::unique_ptr<tflite::Interpreter> interpreter;
+    tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates resolver;
+    ASSERT_EQ(tflite::InterpreterBuilder(*model, resolver)(&interpreter),
+              kTfLiteOk);
+    ASSERT_EQ(interpreter->AllocateTensors(), kTfLiteOk);
+
+    ASSERT_EQ(interpreter->nodes_size(), 1);
+    const auto* node_and_reg = interpreter->node_and_registration(0);
+    ASSERT_NE(node_and_reg, nullptr);
+    EXPECT_EQ(node_and_reg->second.builtin_code,
+              tflite::BuiltinOperator_MIRROR_PAD);
+    const auto* mirror_pad_options =
+        reinterpret_cast<const TfLiteMirrorPaddingParams*>(
+            node_and_reg->first.builtin_data);
+    ASSERT_NE(mirror_pad_options, nullptr);
+    EXPECT_EQ(mirror_pad_options->mode, expected_tfl_mode);
+
+    float* input_data = interpreter->typed_input_tensor<float>(0);
+    input_data[0] = 1.0f;
+    input_data[1] = 2.0f;
+    input_data[2] = 3.0f;
+    ASSERT_EQ(interpreter->Invoke(), kTfLiteOk);
+    const float* output_data = interpreter->typed_output_tensor<float>(0);
+    EXPECT_THAT(absl::MakeConstSpan(output_data, expected_values.size()),
+                ElementsAreArray(expected_values));
+  }
 }
 
 TEST(SerializationTest, CanSerializeBatchMatMul) {
@@ -3551,6 +3605,39 @@ TEST(SerializationTest, CanSerializeArgMax) {
       node_and_reg->first.builtin_data);
   ASSERT_NE(argmax_options, nullptr);
   EXPECT_EQ(argmax_options->output_type, kTfLiteInt64);
+}
+
+TEST(SerializationTest, CanSerializeArgMin) {
+  for (const auto& [output_type, expected_tfl_type] :
+       std::vector<std::pair<Type, TfLiteType>>{
+           {Type::kI64, kTfLiteInt64}, {Type::kI32, kTfLiteInt32}}) {
+    const std::string model_path =
+        absl::StrCat(testing::TempDir(), "/arg_min_",
+                     static_cast<int>(expected_tfl_type), ".tflite");
+    TensorTf a({.type = Type::kFP32, .shape = {2, 3}});
+    TensorTf b(
+        {.type = Type::kI32, .shape = {1}, .buffer = std::vector<int32_t>({1})});
+    TensorTf c = ArgMin(a, b, output_type);
+    ASSERT_THAT(Save({c}, model_path), IsOk());
+
+    auto model = tflite::FlatBufferModel::BuildFromFile(model_path.c_str());
+    ASSERT_NE(model, nullptr);
+    std::unique_ptr<tflite::Interpreter> interpreter;
+    tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates resolver;
+    ASSERT_EQ(tflite::InterpreterBuilder(*model, resolver)(&interpreter),
+              kTfLiteOk);
+    ASSERT_EQ(interpreter->AllocateTensors(), kTfLiteOk);
+
+    ASSERT_EQ(interpreter->nodes_size(), 1);
+    const auto* node_and_reg = interpreter->node_and_registration(0);
+    ASSERT_NE(node_and_reg, nullptr);
+    EXPECT_EQ(node_and_reg->second.builtin_code,
+              tflite::BuiltinOperator_ARG_MIN);
+    const auto* argmin_options = reinterpret_cast<const TfLiteArgMinParams*>(
+        node_and_reg->first.builtin_data);
+    ASSERT_NE(argmin_options, nullptr);
+    EXPECT_EQ(argmin_options->output_type, expected_tfl_type);
+  }
 }
 
 TEST(SerializationTest, MultipleSerializationsGiveTheSameFile) {
