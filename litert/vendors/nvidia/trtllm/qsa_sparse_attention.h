@@ -155,9 +155,10 @@ extern "C" void LiteRtNvidiaSetQsaDecodeFast(int32_t enabled);
 extern "C" void LiteRtNvidiaSetQsaInt8DecodeRow(int32_t enabled);
 
 // Overrides the INT8 tiled fetch path for tests:
-//   0: default (4 helper warps, fast exact INT8->FP16 unpack)
+//   0: default (4 helper warps, fast exact INT8->FP16 unpack, cp.async staging)
 //   1: legacy (2 helper warps, scalar INT8->FP16 unpack)
-//   2: 4 helper warps, fast exact INT8->FP16 unpack
+//   2: 4 helper warps, fast exact INT8->FP16 unpack (ordinary global loads)
+//   3: 4 helper warps, fast exact INT8->FP16 unpack, cp.async raw INT8 staging
 extern "C" void LiteRtNvidiaSetQsaTileFetchForTest(int32_t mode);
 
 // Test-only override for folding a query float->float CAST into the QSA
