@@ -59,6 +59,7 @@
 #include "litert/vendors/nvidia/compiler/gated_delta_plugin.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_rotated_join.h"
 #include "litert/vendors/nvidia/compiler/general_attention_plugin.h"
+#include "litert/vendors/nvidia/compiler/hc_inject_norm_match.h"
 #include "litert/vendors/nvidia/compiler/hyper_connection_plugin.h"
 #include "litert/vendors/nvidia/compiler/int8_cache_write_plugin.h"
 #include "litert/vendors/nvidia/compiler/kronecker_rotation_plugin.h"
@@ -5125,6 +5126,7 @@ class TensorRtGraphBuilder {
     LITERT_RETURN_IF_ERROR(FindPleTailBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindQuantRegions(subgraph));
     LITERT_RETURN_IF_ERROR(FindMoeInputRotations(subgraph));
+    LITERT_RETURN_IF_ERROR(FindHcInjectNormBlocks(subgraph));
     FindFp32LogitsHead(subgraph, trtllm_head);
     FindFp32RouterLogits(subgraph);
     if (megakernel_body_) {
@@ -20167,6 +20169,10 @@ class TensorRtGraphBuilder {
         rot != moe_input_rot_anchors_.end()) {
       return LowerMoeInputRotation(op, rot->second);
     }
+    if (auto hc = hc_inject_norm_anchor_ops_.find(op.Get());
+        hc != hc_inject_norm_anchor_ops_.end()) {
+      return LowerHcInjectNormBlock(op, hc->second);
+    }
     if (unlowered_ops_.count(op.Get()) != 0) {
       return {};
     }
@@ -20430,6 +20436,7 @@ class TensorRtGraphBuilder {
 
   // The lowerings of the odml.rotated_linear composite and of the forms of
   // the "moe" custom op of moe_ext_op.h, as members of this builder.
+#include "litert/vendors/nvidia/compiler/hc_inject_norm_lowering.inc"
 #include "litert/vendors/nvidia/compiler/moe_ext_lowering.inc"
 #include "litert/vendors/nvidia/compiler/rotated_linear_lowering.inc"
 };

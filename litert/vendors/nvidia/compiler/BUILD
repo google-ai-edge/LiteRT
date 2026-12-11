@@ -324,6 +324,64 @@ cc_test(
     ],
 )
 
+[
+    cc_test(
+        name = "hc_inject_norm_graph" + suffix + "_test",
+        srcs = ["hc_inject_norm_graph_test.cc"],
+        env = env,
+        local_defines = defines,
+        tags = [
+            "exclusive",
+            "manual",
+            "requires-gpu",
+        ],
+        target_compatible_with = select({
+            "//litert:linux_x86_64": [],
+            "//litert:windows": [],
+            "//litert:linux_aarch64": [],
+            "//conditions:default": ["@platforms//:incompatible"],
+        }),
+        deps = [
+            ":hyper_connection_plugin",
+            ":tensorrt_graph_builder",
+            "//litert/c:litert_model_types",
+            "//litert/c:litert_op_code",
+            "//litert/c/internal:litert_compiler_context",
+            "//litert/cc:litert_buffer_ref",
+            "//litert/compiler/cc:litert_model",
+            "//litert/core/model",
+            "//litert/vendors/nvidia:tensorrt_logger",
+            "//litert/vendors/nvidia/trtllm:hc_inject_norm_reference",
+            "//tflite/schema:schema_fbs",
+            "@com_google_googletest//:gtest_main",
+            "@flatbuffers",
+            "@local_cuda//:cuda_headers",
+            "@local_cuda//:cuda_runtime",
+            "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+            "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+        ],
+    )
+    for suffix, env, defines in [
+        (
+            "",
+            {
+                "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+                "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+            },
+            [],
+        ),
+        (
+            "_off",
+            {
+                "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+                "LITERT_NVIDIA_TENSORRT_FUSE_HC_INJECT_NORM": "0",
+                "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+            },
+            ["HC_INJECT_NORM_SWITCH_OFF=1"],
+        ),
+    ]
+]
+
 cc_library(
     name = "ple_tail_plugin",
     srcs = ["ple_tail_plugin.cc"],
@@ -1454,6 +1512,7 @@ cc_library(
     ],
     tags = ["manual"],
     textual_hdrs = [
+        "hc_inject_norm_lowering.inc",
         "moe_ext_lowering.inc",
         "rotated_linear_lowering.inc",
     ],
@@ -1463,6 +1522,7 @@ cc_library(
         ":decode_attention_plugin",
         ":gated_delta_plugin",
         ":gated_delta_rotated_join",
+        ":hc_inject_norm_match",
         ":hyper_connection_plugin",
         ":int8_cache_write_plugin",
         ":kronecker_rotation_plugin",
