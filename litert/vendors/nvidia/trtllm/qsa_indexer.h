@@ -76,10 +76,10 @@ inline constexpr int32_t kLiteRtNvidiaQsaBlockTokens = 4;
 //
 // ring and pool are updated in place (no other block of the launch reads
 // what one writes). Every float is accumulated in FP32. Steps of 64 rows or
-// more (prefill chunks) take the score products on tensor cores, the query
-// and the pool each split into two FP16 parts: their scores agree with FP32
-// products to about 1e-6 of their size. The result does not depend on the
-// device.
+// more (prefill chunks) take the score products on tensor cores: BF16 queries
+// run on native BF16 tensor cores with the pool split into 2 (FP16) or 3 (FP32)
+// BF16 parts, while FP16/FP32 queries split into FP16 parts. The result does
+// not depend on the device.
 struct LiteRtNvidiaQsaIndexerParams {
   int32_t rows;
   int32_t index_heads;  // at most 32

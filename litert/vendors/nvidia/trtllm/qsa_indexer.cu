@@ -354,16 +354,170 @@ constexpr int kScoreShared =
     std::max(2 * kTileDims * (kTileVectors + kTilePad),
              (2 * kTileVectors + 2 * kTileBlocks) * kTensorLd / 2);
 
-// TileReluProducts on tensor cores, for long steps: FP16 products with FP32
-// accumulation of the queries and the pool each split into an FP16 high part
-// and the FP16 rounding of the rest (a BF16 or FP16 query has no rest), so
-// a product carries about 22 bits of each operand: the scores agree with the
-// FP32 product to about 1e-6 of their size. index_dim a multiple of 16.
+// Eight floats split into a high and a low FP16 part, 16 bytes each.
+__device__ __forceinline__ void SplitEightToHalf(const float (&eight)[8],
+                                                 __half* hi, __half* lo) {
+  __align__(16) __half h[8];
+  __align__(16) __half l[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    h[j] = __float2half(eight[j]);
+    l[j] = __float2half(eight[j] - __half2float(h[j]));
+  }
+  *reinterpret_cast<uint4*>(hi) = *reinterpret_cast<const uint4*>(h);
+  *reinterpret_cast<uint4*>(lo) = *reinterpret_cast<const uint4*>(l);
+}
+
+// Eight floats split into two BF16 parts (exact for every finite FP16 value).
+__device__ __forceinline__ void SplitEightToBf16Pair(const float (&eight)[8],
+                                                     __nv_bfloat16* hi,
+                                                     __nv_bfloat16* lo) {
+  __align__(16) __nv_bfloat16 h[8];
+  __align__(16) __nv_bfloat16 l[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    h[j] = __float2bfloat16_rn(eight[j]);
+    l[j] = __float2bfloat16_rn(eight[j] - __bfloat162float(h[j]));
+  }
+  *reinterpret_cast<uint4*>(hi) = *reinterpret_cast<const uint4*>(h);
+  *reinterpret_cast<uint4*>(lo) = *reinterpret_cast<const uint4*>(l);
+}
+
+// Eight floats split into three BF16 parts (24-bit FP32 precision across the
+// full FP32 exponent range).
+__device__ __forceinline__ void SplitEightToBf16Triple(const float (&eight)[8],
+                                                       __nv_bfloat16* hi,
+                                                       __nv_bfloat16* mid,
+                                                       __nv_bfloat16* lo) {
+  __align__(16) __nv_bfloat16 h[8];
+  __align__(16) __nv_bfloat16 m[8];
+  __align__(16) __nv_bfloat16 l[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    h[j] = __float2bfloat16_rn(eight[j]);
+    const float r1 = eight[j] - __bfloat162float(h[j]);
+    m[j] = __float2bfloat16_rn(r1);
+    l[j] = __float2bfloat16_rn(r1 - __bfloat162float(m[j]));
+  }
+  *reinterpret_cast<uint4*>(hi) = *reinterpret_cast<const uint4*>(h);
+  *reinterpret_cast<uint4*>(mid) = *reinterpret_cast<const uint4*>(m);
+  *reinterpret_cast<uint4*>(lo) = *reinterpret_cast<const uint4*>(l);
+}
+
+// Native BF16 tensor-core products for BF16 queries: queries stay exact across
+// the full FP32 exponent range without FP16 overflow/underflow, while FP16
+// pools split exactly into 2 BF16 parts and FP32 pools split into 3 BF16 parts
+// (24-bit precision, reusing the unused second query tile in shared memory).
+template <typename State>
+__device__ __forceinline__ void TileReluProductsTensorBf16(
+    const LiteRtNvidiaQsaIndexerParams& p, const void* __restrict__ q,
+    int64_t q_vector0, int32_t vectors, const State* __restrict__ pool,
+    int32_t block0, int32_t bound, float* shared) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+  namespace wmma = nvcuda::wmma;
+  static_assert(kTileVectors == kTileBlocks,
+                "BF16 triple pool split reuses the second query tile");
+  constexpr bool kFp16State = sizeof(State) == 2;
+  __nv_bfloat16* q_tile = reinterpret_cast<__nv_bfloat16*>(shared);
+  __nv_bfloat16* p_hi = q_tile + kTileVectors * kTensorLd;
+  __nv_bfloat16* p_mid = p_hi + kTileBlocks * kTensorLd;
+  __nv_bfloat16* p_lo = p_mid + kTileBlocks * kTensorLd;
+  float* products = shared;  // [kTileVectors][kTileBlocks]
+  const int32_t dim = p.index_dim;
+  const int warp = threadIdx.x / 32;
+  const int vector0 = (warp / 2) * 16;  // 8 warps: 4 x 2 of 16 x 32
+  const int column0 = (warp % 2) * 32;
+  wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2];
+  wmma::fill_fragment(acc[0], 0.0f);
+  wmma::fill_fragment(acc[1], 0.0f);
+  const uint16_t* q_bits = static_cast<const uint16_t*>(q);
+  for (int32_t d0 = 0; d0 < dim; d0 += kTileDims) {
+    for (int i = threadIdx.x * 8; i < kTileVectors * kTileDims;
+         i += kBlock * 8) {
+      const int v = i / kTileDims;
+      const int d = i % kTileDims;
+      uint4 raw = make_uint4(0, 0, 0, 0);
+      if (v < vectors && d0 + d < dim) {
+        raw = *reinterpret_cast<const uint4*>(
+            q_bits + (q_vector0 + v) * dim + d0 + d);
+      }
+      *reinterpret_cast<uint4*>(q_tile + v * kTensorLd + d) = raw;
+    }
+    for (int i = threadIdx.x * 8; i < kTileBlocks * kTileDims;
+         i += kBlock * 8) {
+      const int b = i / kTileDims;
+      const int d = i % kTileDims;
+      const int32_t block = block0 + b;
+      float eight[8] = {};
+      if (block < bound && d0 + d < dim) {
+        LoadEightAsFloat(pool, StateType<State>(),
+                         int64_t{block} * dim + d0 + d, eight);
+      }
+      if constexpr (kFp16State) {
+        SplitEightToBf16Pair(eight, p_hi + b * kTensorLd + d,
+                             p_mid + b * kTensorLd + d);
+      } else {
+        SplitEightToBf16Triple(eight, p_hi + b * kTensorLd + d,
+                               p_mid + b * kTensorLd + d,
+                               p_lo + b * kTensorLd + d);
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int kk = 0; kk < kTileDims; kk += 16) {
+      wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16,
+                     wmma::row_major>
+          a;
+      wmma::load_matrix_sync(a, q_tile + vector0 * kTensorLd + kk, kTensorLd);
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const int column = column0 + 16 * j;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16,
+                       wmma::col_major>
+            b;
+        if constexpr (!kFp16State) {
+          wmma::load_matrix_sync(b, p_lo + column * kTensorLd + kk, kTensorLd);
+          wmma::mma_sync(acc[j], a, b, acc[j]);
+        }
+        wmma::load_matrix_sync(b, p_mid + column * kTensorLd + kk, kTensorLd);
+        wmma::mma_sync(acc[j], a, b, acc[j]);
+        wmma::load_matrix_sync(b, p_hi + column * kTensorLd + kk, kTensorLd);
+        wmma::mma_sync(acc[j], a, b, acc[j]);
+      }
+    }
+    __syncthreads();
+  }
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    wmma::store_matrix_sync(products + vector0 * kTileBlocks + column0 + 16 * j,
+                            acc[j], kTileBlocks, wmma::mem_row_major);
+  }
+  __syncthreads();
+  for (int i = threadIdx.x; i < kTileVectors * kTileBlocks; i += kBlock) {
+    products[i] = fmaxf(products[i], 0.0f);
+  }
+  __syncthreads();
+#else
+  TileReluProducts<State>(p, q, q_vector0, vectors, pool, block0, bound,
+                          shared);
+#endif
+}
+
+// TileReluProducts on tensor cores, for long steps: BF16 queries run on native
+// BF16 tensor cores (exact query dynamic range, pool split into 2 or 3 BF16
+// parts); FP16 and FP32 queries run on FP16 tensor cores with FP32
+// accumulation (FP32 queries and pool split into FP16 high and low parts).
+// index_dim a multiple of 16.
 template <typename State>
 __device__ __forceinline__ void TileReluProductsTensor(
     const LiteRtNvidiaQsaIndexerParams& p, const void* __restrict__ q,
     int64_t q_vector0, int32_t vectors, const State* __restrict__ pool,
     int32_t block0, int32_t bound, float* shared) {
+  if (p.q_type == kLiteRtNvidiaQsaBFloat16) {
+    TileReluProductsTensorBf16<State>(p, q, q_vector0, vectors, pool, block0,
+                                      bound, shared);
+    return;
+  }
   namespace wmma = nvcuda::wmma;
   __half* q_hi = reinterpret_cast<__half*>(shared);
   __half* q_lo = q_hi + kTileVectors * kTensorLd;
@@ -378,18 +532,6 @@ __device__ __forceinline__ void TileReluProductsTensor(
   wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2];
   wmma::fill_fragment(acc[0], 0.0f);
   wmma::fill_fragment(acc[1], 0.0f);
-  // Eight values in a high and a low FP16 part, 16 bytes each.
-  const auto split = [](const float (&eight)[8], __half* hi, __half* lo) {
-    __align__(16) __half h[8];
-    __align__(16) __half l[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      h[j] = __float2half(eight[j]);
-      l[j] = __float2half(eight[j] - __half2float(h[j]));
-    }
-    *reinterpret_cast<uint4*>(hi) = *reinterpret_cast<const uint4*>(h);
-    *reinterpret_cast<uint4*>(lo) = *reinterpret_cast<const uint4*>(l);
-  };
   for (int32_t d0 = 0; d0 < dim; d0 += kTileDims) {
     for (int i = threadIdx.x * 8; i < kTileVectors * kTileDims;
          i += kBlock * 8) {
@@ -399,7 +541,8 @@ __device__ __forceinline__ void TileReluProductsTensor(
       if (v < vectors && d0 + d < dim) {
         LoadEightAsFloat(q, p.q_type, (q_vector0 + v) * dim + d0 + d, eight);
       }
-      split(eight, q_hi + v * kTensorLd + d, q_lo + v * kTensorLd + d);
+      SplitEightToHalf(eight, q_hi + v * kTensorLd + d,
+                       q_lo + v * kTensorLd + d);
     }
     for (int i = threadIdx.x * 8; i < kTileBlocks * kTileDims;
          i += kBlock * 8) {
@@ -411,7 +554,8 @@ __device__ __forceinline__ void TileReluProductsTensor(
         LoadEightAsFloat(pool, StateType<State>(),
                          int64_t{block} * dim + d0 + d, eight);
       }
-      split(eight, p_hi + b * kTensorLd + d, p_lo + b * kTensorLd + d);
+      SplitEightToHalf(eight, p_hi + b * kTensorLd + d,
+                       p_lo + b * kTensorLd + d);
     }
     __syncthreads();
 #pragma unroll

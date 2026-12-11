@@ -2681,7 +2681,7 @@ extern "C" cudaError_t LiteRtNvidiaLaunchQsaAttention(
             visibility, out, partial, stream);
       }
     } else {
-      attend_err = LaunchTileForDim<__half, __half, false>(
+      attend_err = LaunchTileForDim<__half, __half, true>(
           p, plan, q, k, v, tile_map, tile_members, tile_lists, tile_counts,
           visibility, out, partial, stream);
     }
