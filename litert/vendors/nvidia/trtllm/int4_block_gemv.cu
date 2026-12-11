@@ -1942,6 +1942,174 @@ __global__ void __launch_bounds__(kMmaThreads)
   hidden_lo[at] = __float2bfloat16_rn(value - __bfloat162float(high));
 }
 
+// MoeHiddenGroupedKernel<true> computing the pre-expert RMS norm and BF16
+// hi/lo split inline instead of reading norm_hi/norm_lo/factors from `partial`.
+// Used by multi-wave staged layer-block launches where wave 0's down kernel
+// writes `partial` before later waves' hidden kernels run. Uses the same
+// __fmul_rn product, SplitPair, and warp/lane sum-of-squares order as
+// MoeRouteGroupKernel so outputs are bit-identical.
+__global__ void __launch_bounds__(kMmaThreads)
+    MoeHiddenGroupedInlineNormKernel(
+        const __nv_bfloat16* __restrict__ activation,
+        const MoeGroup* __restrict__ groups,
+        const float* __restrict__ norm_scale, float norm_eps,
+        LiteRtNvidiaMoeArena arena, LiteRtNvidiaMoeShape shape,
+        __nv_bfloat16* __restrict__ hidden_hi,
+        __nv_bfloat16* __restrict__ hidden_lo) {
+  __shared__ MmaStage<2> stages[kMmaWarps];
+  __shared__ float sums[kMmaWarps][2][kMmaTile][kMmaRows];
+  __shared__ float squares_s[kMmaWarps][kMmaRows];
+  __shared__ int32_t rows_s[kMmaRows];
+  const MoeGroup group = groups[blockIdx.y];
+  if (group.count == 0 || group.expert == kNoExpert) return;
+  if (threadIdx.x < kMmaRows) {
+    rows_s[threadIdx.x] =
+        group.pairs[threadIdx.x < group.count ? threadIdx.x : 0] / shape.top_k;
+  }
+  __syncthreads();
+  const int o0 = blockIdx.x * kMmaTile;
+  const WeightTile tiles[2] = {
+      ExpertTile(arena.gate, arena.gate_scales, arena.gate_scale_max,
+                 arena.compact_scales, arena.expert_major, shape.experts,
+                 group.expert, o0, shape.hidden_dim, shape.model_dim, kMmaTile,
+                 4),
+      ExpertTile(arena.up, arena.up_scales, arena.up_scale_max,
+                 arena.compact_scales, arena.expert_major, shape.experts,
+                 group.expert, o0, shape.hidden_dim, shape.model_dim, kMmaTile,
+                 4)};
+  float acc[2][4] = {};
+  float squares = 0.0f;
+  const int warp = threadIdx.x / kWarpSize;
+  const int lane = threadIdx.x % kWarpSize;
+  const int g = lane / 4;
+  const int c = lane % 4;
+  const int blocks = shape.model_dim / kBlock;
+  const __nv_bfloat16* row =
+      g < group.count
+          ? activation + static_cast<size_t>(rows_s[g]) * shape.model_dim
+          : nullptr;
+  float row_max[2][2] = {};
+#pragma unroll
+  for (int t = 0; t < 2; ++t) {
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      if (g + 8 * h < tiles[t].valid_rows) {
+        row_max[t][h] = __half2float(
+            __ldg(tiles[t].scale_max + (g + 8 * h) * tiles[t].max_stride));
+      }
+    }
+  }
+  int b0 = warp * kMmaUnroll;
+  uint4 chunk[2][2];
+  float scale[2][2];
+  if (b0 < blocks) {
+    LoadMmaChunk<2, /*kCompact=*/true, /*kBits=*/4>(tiles, row_max, blocks, b0,
+                                                    g, c, chunk, scale);
+  }
+  for (; b0 < blocks; b0 += kMmaWarps * kMmaUnroll) {
+#pragma unroll
+    for (int t = 0; t < 2; ++t) {
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        stages[warp].chunks[t][h][g][SwizzledBlock(g, c)] = chunk[t][h];
+      }
+    }
+    float scales[kMmaUnroll][2][2];
+#pragma unroll
+    for (int u = 0; u < kMmaUnroll; ++u) {
+#pragma unroll
+      for (int t = 0; t < 2; ++t) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          scales[u][t][h] =
+              __shfl_sync(kFullWarpMask, scale[t][h], (lane & ~3) | u);
+        }
+      }
+    }
+    const int next = b0 + kMmaWarps * kMmaUnroll;
+    if (next < blocks) {
+      LoadMmaChunk<2, /*kCompact=*/true, /*kBits=*/4>(tiles, row_max, blocks,
+                                                      next, g, c, chunk, scale);
+    }
+    __syncwarp();
+    uint32_t words[2][2][kMmaUnroll];
+#pragma unroll
+    for (int t = 0; t < 2; ++t) {
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int m = lane % 8;
+        LoadMatrixX4(words[t][h],
+                     &stages[warp].chunks[t][h][m][SwizzledBlock(m, lane / 8)]);
+      }
+    }
+    __syncwarp();
+#pragma unroll
+    for (int u = 0; u < kMmaUnroll; ++u) {
+      const int b = b0 + u;
+      if (b >= blocks) break;
+      ActivationFragment x = {};
+      if (row != nullptr) {
+        float2 raw[4];
+        float2 norm[4];
+        LoadPairs<__nv_bfloat16>(row + b * kBlock + 8 * c, raw);
+        LoadPairs<float>(norm_scale + b * kBlock + 8 * c, norm);
+        float v[8];
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+          squares = fmaf(raw[n].x, raw[n].x, squares);
+          squares = fmaf(raw[n].y, raw[n].y, squares);
+          v[2 * n] = __fmul_rn(raw[n].x, norm[n].x);
+          v[2 * n + 1] = __fmul_rn(raw[n].y, norm[n].y);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          SplitPair(v[j], v[j + 4], x.hi[j], x.lo[j]);
+        }
+      }
+#pragma unroll
+      for (int t = 0; t < 2; ++t) {
+        uint32_t lo[4];
+        uint32_t hi[4];
+        NibblePairs(words[t][0][u], lo);
+        NibblePairs(words[t][1][u], hi);
+        const uint32_t a0[4] = {lo[0], hi[0], lo[1], hi[1]};
+        const uint32_t a1[4] = {lo[2], hi[2], lo[3], hi[3]};
+        float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        MmaBf16(d, a0, x.hi[0], x.hi[1]);
+        MmaBf16(d, a1, x.hi[2], x.hi[3]);
+        MmaBf16(d, a0, x.lo[0], x.lo[1]);
+        MmaBf16(d, a1, x.lo[2], x.lo[3]);
+        acc[t][0] = fmaf(d[0], scales[u][t][0], acc[t][0]);
+        acc[t][1] = fmaf(d[1], scales[u][t][0], acc[t][1]);
+        acc[t][2] = fmaf(d[2], scales[u][t][1], acc[t][2]);
+        acc[t][3] = fmaf(d[3], scales[u][t][1], acc[t][3]);
+      }
+    }
+  }
+  StoreWarpSums<2>(acc, squares, /*norm=*/true, sums, squares_s);
+  __syncthreads();
+  const int channel = threadIdx.x / kMmaRows;
+  const int r = threadIdx.x % kMmaRows;
+  if (r >= group.count || channel >= tiles[0].valid_rows) return;
+  float gate = 0.0f;
+  float up = 0.0f;
+  float total_sq = 0.0f;
+#pragma unroll
+  for (int w = 0; w < kMmaWarps; ++w) {
+    gate += sums[w][0][channel][r];
+    up += sums[w][1][channel][r];
+    total_sq += squares_s[w][r];
+  }
+  const float factor =
+      rsqrtf(total_sq / static_cast<float>(shape.model_dim) + norm_eps);
+  const float value = __fmul_rn(Gelu(gate * factor, shape.gate) * up, factor);
+  const __nv_bfloat16 high = __float2bfloat16_rn(value);
+  const size_t at =
+      static_cast<size_t>(group.pairs[r]) * shape.hidden_dim + o0 + channel;
+  hidden_hi[at] = high;
+  hidden_lo[at] = __float2bfloat16_rn(value - __bfloat162float(high));
+}
+
 // partial[pair][o] = w_pair * (hidden[pair] . down_e[o]) for the pairs of a
 // group, on the tensor cores, from the hidden rows as the hidden kernel split
 // them. Grid (model_dim / kMmaTile, rows * top_k): block (tile, group slot).
@@ -3462,6 +3630,183 @@ __global__ void __launch_bounds__(kWarpSize)
   header->copies = copies;
 }
 
+__device__ __forceinline__ uint64_t ShflXorU64(uint64_t value, int offset) {
+  const uint32_t lo =
+      __shfl_xor_sync(kFullWarpMask, static_cast<uint32_t>(value), offset);
+  const uint32_t hi = __shfl_xor_sync(
+      kFullWarpMask, static_cast<uint32_t>(value >> 32), offset);
+  return (static_cast<uint64_t>(hi) << 32) | lo;
+}
+
+// One-warp multi-item stage plan step matching LiteRtNvidiaMoeStagePlanReference
+// for every input: hits before evictions, duplicate experts share one slot,
+// victims in least (age, slot) order with age != epoch.
+__device__ __forceinline__ void StagePlanStep(
+    const int32_t* item_expert, int32_t* item_slot, int count,
+    const float* per_expert_scale, int experts, int slots, int sticky,
+    StageHeader* header) {
+  static_assert(kLiteRtNvidiaMoeStageMaxSlots == 2 * kWarpSize,
+                "each warp lane holds two stage slots");
+  const int lane = threadIdx.x;
+  const int s0 = lane;
+  const int s1 = lane + kWarpSize;
+  const uint64_t epoch = header->epoch + 1;
+  uint64_t hits = header->hits;
+  uint64_t copies = header->copies;
+  uint64_t copy_mask = 0;
+  int32_t tag0 = (sticky != 0 && s0 < slots) ? header->tag[s0] : 0;
+  int32_t tag1 = (sticky != 0 && s1 < slots) ? header->tag[s1] : 0;
+  uint64_t age0 = s0 < slots ? header->age[s0] : 0;
+  uint64_t age1 = s1 < slots ? header->age[s1] : 0;
+
+  // Pass A: preserve all hits before evicting any slot.
+  for (int i = 0; i < count; ++i) {
+    const int expert = item_expert[i];
+    int slot = -1;
+    if (expert >= 0 && expert < experts) {
+      const int32_t want = expert + 1;
+      const uint32_t m0 =
+          __ballot_sync(kFullWarpMask, s0 < slots && tag0 == want);
+      const uint32_t m1 =
+          __ballot_sync(kFullWarpMask, s1 < slots && tag1 == want);
+      if (m0 != 0) {
+        slot = __ffs(static_cast<int>(m0)) - 1;
+      } else if (m1 != 0) {
+        slot = kWarpSize + __ffs(static_cast<int>(m1)) - 1;
+      }
+    }
+    if (slot == s0) age0 = epoch;
+    if (slot == s1) age1 = epoch;
+    if (lane == 0) item_slot[i] = slot;
+  }
+  __syncwarp();
+
+  // Pass B: assign slots for remaining valid items.
+  for (int i = 0; i < count; ++i) {
+    const int expert = item_expert[i];
+    if (expert < 0 || expert >= experts) continue;
+    int slot = item_slot[i];
+    if (slot < 0) {
+      const int32_t want = expert + 1;
+      const uint32_t m0 =
+          __ballot_sync(kFullWarpMask, s0 < slots && tag0 == want);
+      const uint32_t m1 =
+          __ballot_sync(kFullWarpMask, s1 < slots && tag1 == want);
+      if (m0 != 0) {
+        slot = __ffs(static_cast<int>(m0)) - 1;
+      } else if (m1 != 0) {
+        slot = kWarpSize + __ffs(static_cast<int>(m1)) - 1;
+      }
+    }
+    if (slot >= 0) {
+      ++hits;
+    } else {
+      uint64_t best_age = ~uint64_t{0};
+      int best_slot = -1;
+      if (s0 < slots && age0 != epoch) {
+        best_age = age0;
+        best_slot = s0;
+      }
+      if (s1 < slots && age1 != epoch && (best_slot < 0 || age1 < best_age)) {
+        best_age = age1;
+        best_slot = s1;
+      }
+#pragma unroll
+      for (int offset = 16; offset > 0; offset /= 2) {
+        const uint64_t other_age = ShflXorU64(best_age, offset);
+        const int other_slot =
+            __shfl_xor_sync(kFullWarpMask, best_slot, offset);
+        if (other_slot >= 0 &&
+            (best_slot < 0 || other_age < best_age ||
+             (other_age == best_age && other_slot < best_slot))) {
+          best_age = other_age;
+          best_slot = other_slot;
+        }
+      }
+      slot = best_slot;
+      if (slot < 0) {
+        if (lane == 0) item_slot[i] = -1;
+        continue;
+      }
+      if (slot == s0) tag0 = expert + 1;
+      if (slot == s1) tag1 = expert + 1;
+      copy_mask |= uint64_t{1} << slot;
+      ++copies;
+    }
+    if (slot == s0) age0 = epoch;
+    if (slot == s1) age1 = epoch;
+    if (lane == 0) {
+      item_slot[i] = slot;
+      if (per_expert_scale != nullptr) {
+        header->slot_scale[slot] = per_expert_scale[expert];
+      }
+    }
+  }
+  __syncwarp();
+  if (s0 < slots) {
+    header->tag[s0] = tag0;
+    header->age[s0] = age0;
+  }
+  if (s1 < slots) {
+    header->tag[s1] = tag1;
+    header->age[s1] = age1;
+  }
+  if (lane == 0) {
+    header->epoch = epoch;
+    header->copy_mask = copy_mask;
+    header->hits = hits;
+    header->copies = copies;
+  }
+}
+
+// Plans `count` (<= kGroupMaxPairs) routed pairs in place: reads every pair's
+// expert before writing any slot (-1 for invalid experts).
+__global__ void __launch_bounds__(kWarpSize)
+    MoeStagePlanPairsKernel(int32_t* indices, int count,
+                            const float* per_expert_scale, int experts,
+                            int slots, int sticky, StageHeader* header) {
+  __shared__ int32_t item_expert[kGroupMaxPairs];
+  __shared__ int32_t item_slot[kGroupMaxPairs];
+  const int lane = threadIdx.x;
+  for (int i = lane; i < count; i += kWarpSize) {
+    item_expert[i] = indices[i];
+  }
+  __syncwarp();
+  StagePlanStep(item_expert, item_slot, count, per_expert_scale, experts, slots,
+                sticky, header);
+  for (int i = lane; i < count; i += kWarpSize) {
+    indices[i] = item_slot[i];
+  }
+}
+
+// Plans `count` (<= kGroupMaxPairs) MoeGroup entries in place: reads every
+// group's expert before replacing valid groups' `expert` with their slot.
+// Empty groups and kNoExpert groups are left unchanged.
+__global__ void __launch_bounds__(kWarpSize)
+    MoeStagePlanGroupsKernel(MoeGroup* groups, int count,
+                             const float* per_expert_scale, int experts,
+                             int slots, int sticky, StageHeader* header) {
+  __shared__ int32_t item_expert[kGroupMaxPairs];
+  __shared__ int32_t item_slot[kGroupMaxPairs];
+  const int lane = threadIdx.x;
+  for (int i = lane; i < count; i += kWarpSize) {
+    const MoeGroup g = groups[i];
+    item_expert[i] = (g.count > 0 && g.expert != kNoExpert)
+                         ? static_cast<int32_t>(g.expert)
+                         : -1;
+  }
+  __syncwarp();
+  StagePlanStep(item_expert, item_slot, count, per_expert_scale, experts, slots,
+                sticky, header);
+  for (int i = lane; i < count; i += kWarpSize) {
+    if (item_expert[i] >= 0 && item_expert[i] < experts) {
+      const int32_t s = item_slot[i];
+      groups[i].expert =
+          s >= 0 ? static_cast<uint16_t>(s) : static_cast<uint16_t>(kNoExpert);
+    }
+  }
+}
+
 // The address in the source arena of byte `at` of expert `expert`'s rows of a
 // piece: the rows follow each other (expert-major) or lie `experts` rows
 // apart, each among the rows of the other experts (the model's order).
@@ -4102,6 +4447,183 @@ extern "C" cudaError_t LiteRtNvidiaMoeStageCounters(
   return cudaSuccess;
 }
 
+extern "C" int32_t LiteRtNvidiaMoeBlockStageWaves(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
+    int32_t slots, int32_t slot_rows) {
+  using namespace litert::nvidia::int4_block;
+  if (shape == nullptr || arena == nullptr) return 0;
+  const int32_t rows = shape->rows;
+  const int32_t top_k = shape->top_k;
+  const int32_t experts = shape->experts;
+  if (rows < 1 || rows > kLiteRtNvidiaInt4BlockGemvMaxRows || top_k < 1 ||
+      experts < 1 || slots < top_k ||
+      slots > std::min(experts, kLiteRtNvidiaMoeStageMaxSlots)) {
+    return 0;
+  }
+  const int32_t pairs = rows * top_k;
+  if (slots >= std::min(pairs, experts)) return 1;
+  const bool grouped = slot_rows == 0 && GroupsRows(*shape, *arena);
+  if (grouped) return (pairs + slots - 1) / slots;
+  const int32_t rows_per_wave = slots / top_k;
+  return (rows + rows_per_wave - 1) / rows_per_wave;
+}
+
+extern "C" bool LiteRtNvidiaMoeBlockStagedSupports(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
+    const LiteRtNvidiaMoeStage* stage) {
+  using namespace litert::nvidia::int4_block;
+  if (arena == nullptr || stage == nullptr || stage->buffer == nullptr ||
+      reinterpret_cast<uintptr_t>(stage->buffer) % 256 != 0 ||
+      !LiteRtNvidiaMoeSupports(shape) ||
+      shape->rows > kLiteRtNvidiaInt4BlockGemvMaxRows ||
+      shape->model_dim > kMaxRouteDim || shape->experts % 2 != 0 ||
+      !Int4Experts(*arena)) {
+    return false;
+  }
+  if (LiteRtNvidiaMoeStageBytes(shape, arena, stage->slots) == 0) return false;
+  if (arena->gate == nullptr || arena->up == nullptr ||
+      arena->down == nullptr || arena->gate_scales == nullptr ||
+      arena->up_scales == nullptr || arena->down_scales == nullptr ||
+      (arena->compact_scales != 0 &&
+       (arena->gate_scale_max == nullptr || arena->up_scale_max == nullptr ||
+        arena->down_scale_max == nullptr)) ||
+      arena->router == nullptr || arena->router_scales == nullptr ||
+      arena->dense_gate_up == nullptr ||
+      arena->dense_gate_up_scales == nullptr || arena->dense_down == nullptr ||
+      arena->dense_down_scales == nullptr || arena->hidden_rot_q2 != nullptr ||
+      arena->hidden_rot_q1 != nullptr) {
+    return false;
+  }
+  return true;
+}
+
+extern "C" void LiteRtNvidiaMoeStagePlanReference(
+    LiteRtNvidiaMoeStagePlanState* state, const int32_t* experts_in,
+    int32_t count, int32_t experts, int32_t slots, int32_t sticky,
+    int32_t* slots_out) {
+  using namespace litert::nvidia::int4_block;
+  if (state == nullptr || slots < 1 || slots > kLiteRtNvidiaMoeStageMaxSlots ||
+      count < 0 ||
+      (count > 0 && (experts_in == nullptr || slots_out == nullptr))) {
+    return;
+  }
+  int32_t copied_experts[kGroupMaxPairs];
+  const int32_t* src = experts_in;
+  if (count > 0 && experts_in == slots_out) {
+    if (count > kGroupMaxPairs) return;
+    std::memcpy(copied_experts, experts_in,
+                static_cast<size_t>(count) * sizeof(int32_t));
+    src = copied_experts;
+  }
+  const uint64_t epoch = state->epoch + 1;
+  state->epoch = epoch;
+  state->copy_mask = 0;
+  if (sticky == 0) {
+    for (int32_t s = 0; s < slots; ++s) state->tag[s] = 0;
+  }
+  for (int32_t i = 0; i < count; ++i) {
+    const int32_t e = src[i];
+    int32_t slot = -1;
+    if (e >= 0 && e < experts) {
+      for (int32_t s = 0; s < slots; ++s) {
+        if (state->tag[s] == e + 1) {
+          slot = s;
+          break;
+        }
+      }
+    }
+    if (slot >= 0) state->age[slot] = epoch;
+    slots_out[i] = slot;
+  }
+  for (int32_t i = 0; i < count; ++i) {
+    const int32_t e = src[i];
+    if (e < 0 || e >= experts) continue;
+    int32_t slot = slots_out[i];
+    if (slot < 0) {
+      for (int32_t s = 0; s < slots; ++s) {
+        if (state->tag[s] == e + 1) {
+          slot = s;
+          break;
+        }
+      }
+    }
+    if (slot >= 0) {
+      ++state->hits;
+    } else {
+      for (int32_t s = 0; s < slots; ++s) {
+        if (state->age[s] != epoch &&
+            (slot < 0 || state->age[s] < state->age[slot])) {
+          slot = s;
+        }
+      }
+      if (slot < 0) {
+        slots_out[i] = -1;
+        continue;
+      }
+      state->tag[slot] = e + 1;
+      state->copy_mask |= uint64_t{1} << slot;
+      ++state->copies;
+    }
+    state->age[slot] = epoch;
+    slots_out[i] = slot;
+  }
+}
+
+extern "C" cudaError_t LiteRtNvidiaMoeStagePlanForTest(
+    const LiteRtNvidiaMoeStage* stage, const int32_t* experts_in,
+    int32_t count, int32_t experts, int32_t* slots_out,
+    LiteRtNvidiaMoeStagePlanState* state_out) {
+  using namespace litert::nvidia::int4_block;
+  if (stage == nullptr || stage->buffer == nullptr ||
+      reinterpret_cast<uintptr_t>(stage->buffer) % 256 != 0 ||
+      stage->slots < 1 || stage->slots > kLiteRtNvidiaMoeStageMaxSlots ||
+      count < 0 || count > kGroupMaxPairs || experts < 1 ||
+      state_out == nullptr ||
+      (count > 0 && (experts_in == nullptr || slots_out == nullptr))) {
+    return cudaErrorInvalidValue;
+  }
+  int32_t* d_indices = nullptr;
+  cudaError_t status = cudaSuccess;
+  if (count > 0) {
+    status = cudaMalloc(&d_indices, static_cast<size_t>(count) * sizeof(int32_t));
+    if (status != cudaSuccess) return status;
+    status = cudaMemcpy(d_indices, experts_in,
+                        static_cast<size_t>(count) * sizeof(int32_t),
+                        cudaMemcpyHostToDevice);
+    if (status != cudaSuccess) {
+      static_cast<void>(cudaFree(d_indices));
+      return status;
+    }
+  }
+  auto* const header = static_cast<StageHeader*>(stage->buffer);
+  MoeStagePlanPairsKernel<<<1, kWarpSize, 0, nullptr>>>(
+      d_indices, count, /*per_expert_scale=*/nullptr, experts, stage->slots,
+      stage->sticky, header);
+  status = cudaPeekAtLastError();
+  if (status == cudaSuccess) status = cudaDeviceSynchronize();
+  if (status == cudaSuccess && count > 0) {
+    status = cudaMemcpy(slots_out, d_indices,
+                        static_cast<size_t>(count) * sizeof(int32_t),
+                        cudaMemcpyDeviceToHost);
+  }
+  if (d_indices != nullptr) {
+    const cudaError_t free_status = cudaFree(d_indices);
+    if (status == cudaSuccess) status = free_status;
+  }
+  if (status != cudaSuccess) return status;
+  StageHeader host_header = {};
+  status = cudaMemcpy(&host_header, stage->buffer, sizeof(StageHeader),
+                      cudaMemcpyDeviceToHost);
+  if (status != cudaSuccess) return status;
+  state_out->epoch = host_header.epoch;
+  state_out->hits = host_header.hits;
+  state_out->copies = host_header.copies;
+  state_out->copy_mask = host_header.copy_mask;
+  std::memcpy(state_out->age, host_header.age, sizeof(state_out->age));
+  std::memcpy(state_out->tag, host_header.tag, sizeof(state_out->tag));
+  return cudaSuccess;
+}
+
 namespace {
 
 // The routing of the fused launches: the router's logits into the
@@ -4181,44 +4703,281 @@ bool FusedArgumentsValid(const LiteRtNvidiaMoeShape* shape,
          shape->experts % 2 == 0;
 }
 
-}  // namespace
+template <int Threads>
+cudaError_t LaunchMoeBlockStaged(
+    const LiteRtNvidiaMoeShape& shape, const LiteRtNvidiaMoeArena& arena,
+    const LiteRtNvidiaMoeStage& stage, const __nv_bfloat16* activation,
+    const float* per_expert_scale, const float* norm_scale, float norm_eps,
+    int renormalize, bool slot_rows,
+    const litert::nvidia::int4_block::BlockEpilogue& block, char* workspace,
+    __nv_bfloat16* output, cudaStream_t stream) {
+  using namespace litert::nvidia::int4_block;
+  const MoeWorkspace w = LayoutWorkspace(shape);
+  auto* route_indices = reinterpret_cast<int32_t*>(workspace + w.top_indices);
+  auto* route_weights = reinterpret_cast<float*>(workspace + w.top_weights);
+  auto* logits = reinterpret_cast<const __nv_bfloat16*>(workspace + w.logits);
+  float* hidden = reinterpret_cast<float*>(workspace + w.hidden);
+  float* partial = reinterpret_cast<float*>(workspace + w.partial);
 
-extern "C" cudaError_t LiteRtNvidiaLaunchMoeInt4BlockFused(
+  size_t stage_bytes = 0;
+  StagePieces pieces = LayoutStage(shape, arena, stage.slots, &stage_bytes);
+  if (stage_bytes == 0) return cudaErrorInvalidValue;
+  for (int p = 0; p < kStagePieces; ++p) {
+    StagePiece& piece = pieces.piece[p];
+    piece.wordwise =
+        piece.expert_bytes != 0 &&
+                reinterpret_cast<uintptr_t>(piece.source) % 16 == 0 &&
+                (pieces.expert_major != 0 || piece.row_bytes % 16 == 0)
+            ? 1
+            : 0;
+  }
+  char* const buffer = static_cast<char*>(stage.buffer);
+  auto* const header = reinterpret_cast<StageHeader*>(buffer);
+  const auto* const slot_scale = reinterpret_cast<const float*>(
+      buffer + offsetof(StageHeader, slot_scale));
+  LiteRtNvidiaMoeArena view = {};
+  const auto piece_at = [&](int p) {
+    return pieces.piece[p].expert_bytes != 0
+               ? static_cast<const void*>(buffer + pieces.piece[p].dest)
+               : nullptr;
+  };
+  view.gate = static_cast<const uint8_t*>(piece_at(0));
+  view.up = static_cast<const uint8_t*>(piece_at(1));
+  view.down = static_cast<const uint8_t*>(piece_at(2));
+  view.gate_scales = piece_at(3);
+  view.up_scales = piece_at(4);
+  view.down_scales = piece_at(5);
+  view.gate_scale_max = piece_at(6);
+  view.up_scale_max = piece_at(7);
+  view.down_scale_max = piece_at(8);
+  view.compact_scales = arena.compact_scales;
+  view.expert_major = 1;
+  view.weight_bits = arena.weight_bits;
+  view.centered = arena.centered;
+
+  LiteRtNvidiaMoeShape view_shape = shape;
+  view_shape.experts = stage.slots;
+
+  const dim3 gather_grid(
+      (pieces.words + kStageBlockWords - 1) / kStageBlockWords, stage.slots);
+  const int hidden_tiles = (shape.hidden_dim + kTileRows - 1) / kTileRows;
+  const int model_tiles = (shape.model_dim + kTileRows - 1) / kTileRows;
+  constexpr int kDownThreads = 32;
+  const bool moe_opt = MoeDecodeOptEnabled();
+  const bool grouped = !slot_rows && GroupsRows(shape, arena);
+  const int32_t waves = LiteRtNvidiaMoeBlockStageWaves(
+      &shape, &arena, stage.slots, slot_rows ? 1 : 0);
+  if (waves <= 0) return cudaErrorInvalidValue;
+
+  bool block_pre_summed = false;
+  if (grouped) {
+    auto* groups = reinterpret_cast<MoeGroup*>(workspace + w.logits);
+    const int pairs = shape.rows * shape.top_k;
+    auto* norm_hi = reinterpret_cast<__nv_bfloat16*>(partial);
+    __nv_bfloat16* norm_lo =
+        norm_hi + static_cast<size_t>(shape.rows) * shape.model_dim;
+    auto* factors = reinterpret_cast<float*>(
+        norm_lo + static_cast<size_t>(shape.rows) * shape.model_dim);
+    auto* hidden_hi = reinterpret_cast<__nv_bfloat16*>(hidden);
+    __nv_bfloat16* hidden_lo =
+        hidden_hi + static_cast<size_t>(pairs) * shape.hidden_dim;
+    const bool pre_split_norm = waves == 1 && shape.top_k >= 2;
+    const int prologue_blocks = pre_split_norm ? 1 + shape.rows : 1;
+    LaunchRouteGroupKernel(
+        prologue_blocks, logits, /*logits_fp32=*/0, renormalize,
+        /*logits_offset=*/0, /*logits_stride=*/shape.experts,
+        /*select_bf16_prob=*/0, route_indices, route_weights, route_indices,
+        activation, norm_scale, norm_eps, shape, groups, norm_hi, norm_lo,
+        factors, moe_opt ? 1 : 0, stream);
+    cudaError_t status = cudaPeekAtLastError();
+    if (status != cudaSuccess) return status;
+    const int hidden_mma_tiles = (shape.hidden_dim + kMmaTile - 1) / kMmaTile;
+    const int model_mma_tiles = (shape.model_dim + kMmaTile - 1) / kMmaTile;
+    const int step = waves == 1 ? pairs : stage.slots;
+    for (int g0 = 0; g0 < pairs; g0 += step) {
+      const int n = std::min(step, pairs - g0);
+      MoeStagePlanGroupsKernel<<<1, kWarpSize, 0, stream>>>(
+          groups + g0, n, per_expert_scale, shape.experts, stage.slots,
+          stage.sticky, header);
+      MoeStageGatherKernel<<<gather_grid, kStageThreads, 0, stream>>>(
+          pieces, static_cast<uint8_t*>(stage.buffer));
+      const dim3 hidden_mma_grid(hidden_mma_tiles, n);
+      const dim3 down_mma_grid(model_mma_tiles, n);
+      if (pre_split_norm) {
+        MoeHiddenGroupedKernel<true>
+            <<<hidden_mma_grid, kMmaThreads, 0, stream>>>(
+                activation, groups + g0, norm_hi, norm_lo, factors, view,
+                view_shape, hidden_hi, hidden_lo);
+      } else {
+        MoeHiddenGroupedInlineNormKernel
+            <<<hidden_mma_grid, kMmaThreads, 0, stream>>>(
+                activation, groups + g0, norm_scale, norm_eps, view, view_shape,
+                hidden_hi, hidden_lo);
+      }
+      MoeDownGroupedKernel<4><<<down_mma_grid, kMmaThreads, 0, stream>>>(
+          hidden_hi, hidden_lo, groups + g0, route_weights, slot_scale, view,
+          view_shape, partial);
+      status = cudaPeekAtLastError();
+      if (status != cudaSuccess) return status;
+    }
+  } else {
+    const DecodeHiddenPlan plan =
+        PlanDecodeHidden<Threads>(shape, arena, /*normed=*/true);
+    LaunchRouteSelectKernel(logits, /*logits_fp32=*/0, shape.rows,
+                            shape.experts, shape.top_k, renormalize,
+                            /*logits_offset=*/0,
+                            /*logits_stride=*/shape.experts,
+                            /*select_bf16_prob=*/0, route_indices,
+                            route_weights, stream);
+    cudaError_t status = cudaPeekAtLastError();
+    if (status != cudaSuccess) return status;
+    const int rows_per_wave =
+        waves == 1 ? shape.rows : (stage.slots / shape.top_k);
+    for (int r0 = 0; r0 < shape.rows; r0 += rows_per_wave) {
+      const int n = std::min(rows_per_wave, shape.rows - r0);
+      int32_t* wave_indices =
+          route_indices + static_cast<size_t>(r0) * shape.top_k;
+      const float* wave_weights =
+          route_weights + static_cast<size_t>(r0) * shape.top_k;
+      const __nv_bfloat16* wave_act =
+          activation + static_cast<size_t>(r0) * shape.model_dim;
+      float* wave_hidden =
+          hidden + static_cast<size_t>(r0) * shape.top_k * shape.hidden_dim;
+      LiteRtNvidiaMoeShape wave_shape = view_shape;
+      wave_shape.rows = n;
+      MoeStagePlanPairsKernel<<<1, kWarpSize, 0, stream>>>(
+          wave_indices, n * shape.top_k, per_expert_scale, shape.experts,
+          stage.slots, stage.sticky, header);
+      MoeStageGatherKernel<<<gather_grid, kStageThreads, 0, stream>>>(
+          pieces, static_cast<uint8_t*>(stage.buffer));
+      if (plan.single_pass) {
+        const dim3 single_grid(shape.hidden_dim / kSinglePassTileRows,
+                               n * shape.top_k);
+        if (arena.compact_scales != 0) {
+          MoeHiddenSinglePassKernel<Threads, true>
+              <<<single_grid, Threads, 0, stream>>>(wave_act, wave_indices,
+                                                    norm_scale, norm_eps, view,
+                                                    wave_shape, wave_hidden);
+        } else {
+          MoeHiddenSinglePassKernel<Threads, false>
+              <<<single_grid, Threads, 0, stream>>>(wave_act, wave_indices,
+                                                    norm_scale, norm_eps, view,
+                                                    wave_shape, wave_hidden);
+        }
+      } else {
+        const dim3 hidden_grid(hidden_tiles, n * shape.top_k);
+        if (arena.compact_scales != 0) {
+          MoeHiddenKernel<Threads, true><<<hidden_grid, Threads, 0, stream>>>(
+              wave_act, wave_indices, /*logits=*/nullptr, 0, renormalize, 0,
+              shape.experts, 0, wave_indices, nullptr, norm_scale, norm_eps,
+              view, wave_shape, wave_hidden);
+        } else {
+          MoeHiddenKernel<Threads, false><<<hidden_grid, Threads, 0, stream>>>(
+              wave_act, wave_indices, /*logits=*/nullptr, 0, renormalize, 0,
+              shape.experts, 0, wave_indices, nullptr, norm_scale, norm_eps,
+              view, wave_shape, wave_hidden);
+        }
+      }
+      if (moe_opt && shape.top_k <= 8) {
+        const dim3 fused_down_grid(model_tiles, n);
+        const int fused_threads = shape.top_k * kWarpSize;
+        float* wave_partial =
+            partial + static_cast<size_t>(r0) * shape.model_dim;
+        if (arena.compact_scales != 0) {
+          MoeDownFusedKernel<true>
+              <<<fused_down_grid, fused_threads, 0, stream>>>(
+                  wave_hidden, wave_indices, wave_weights, slot_scale, view,
+                  wave_shape, wave_partial, /*output=*/nullptr);
+        } else {
+          MoeDownFusedKernel<false>
+              <<<fused_down_grid, fused_threads, 0, stream>>>(
+                  wave_hidden, wave_indices, wave_weights, slot_scale, view,
+                  wave_shape, wave_partial, /*output=*/nullptr);
+        }
+        block_pre_summed = true;
+      } else {
+        const dim3 down_grid(model_tiles, n * shape.top_k);
+        float* wave_partial =
+            partial + static_cast<size_t>(r0) * shape.top_k * shape.model_dim;
+        if (arena.compact_scales != 0) {
+          MoeDownKernel<kDownThreads, true>
+              <<<down_grid, kDownThreads, 0, stream>>>(
+                  wave_hidden, wave_indices, wave_weights, slot_scale, view,
+                  wave_shape, wave_partial);
+        } else {
+          MoeDownKernel<kDownThreads, false>
+              <<<down_grid, kDownThreads, 0, stream>>>(
+                  wave_hidden, wave_indices, wave_weights, slot_scale, view,
+                  wave_shape, wave_partial);
+        }
+      }
+      status = cudaPeekAtLastError();
+      if (status != cudaSuccess) return status;
+    }
+  }
+  if (block_pre_summed) {
+    return LaunchBlockEpilogue<false, /*kPreSummed=*/true, /*kDualSum=*/true>(
+        shape, block, partial, nullptr, nullptr, route_indices, route_weights,
+        per_expert_scale, output, stream);
+  }
+  if (moe_opt) {
+    return LaunchBlockEpilogue<false, /*kPreSummed=*/false, /*kDualSum=*/true>(
+        shape, block, partial, nullptr, nullptr, route_indices, route_weights,
+        per_expert_scale, output, stream);
+  }
+  return LaunchBlockEpilogue<false>(shape, block, partial, nullptr, nullptr,
+                                    route_indices, route_weights,
+                                    per_expert_scale, output, stream);
+}
+
+cudaError_t LaunchMoeBlockStagedChecked(
+    const LiteRtNvidiaMoeShape& shape, const LiteRtNvidiaMoeArena& arena,
+    const LiteRtNvidiaMoeStage& stage, const void* activation,
+    const float* per_expert_scale, const float* expert_norm_scale,
+    float norm_eps, int renormalize, bool slot_rows,
+    const litert::nvidia::int4_block::BlockEpilogue& epilogue, void* workspace,
+    void* output, cudaStream_t stream) {
+  using namespace litert::nvidia::int4_block;
+  const auto* typed_activation = static_cast<const __nv_bfloat16*>(activation);
+  auto* typed_output = static_cast<__nv_bfloat16*>(output);
+  auto* ws = static_cast<char*>(workspace);
+  const int hidden_threads = MoeHiddenThreads(shape.model_dim);
+  if (hidden_threads == kWarpSize) {
+    return LaunchMoeBlockStaged<32>(shape, arena, stage, typed_activation,
+                                    per_expert_scale, expert_norm_scale,
+                                    norm_eps, renormalize, slot_rows, epilogue,
+                                    ws, typed_output, stream);
+  }
+  if (hidden_threads == 2 * kWarpSize) {
+    return LaunchMoeBlockStaged<64>(shape, arena, stage, typed_activation,
+                                    per_expert_scale, expert_norm_scale,
+                                    norm_eps, renormalize, slot_rows, epilogue,
+                                    ws, typed_output, stream);
+  }
+  if (hidden_threads == 3 * kWarpSize) {
+    return LaunchMoeBlockStaged<96>(shape, arena, stage, typed_activation,
+                                    per_expert_scale, expert_norm_scale,
+                                    norm_eps, renormalize, slot_rows, epilogue,
+                                    ws, typed_output, stream);
+  }
+  return LaunchMoeBlockStaged<128>(shape, arena, stage, typed_activation,
+                                   per_expert_scale, expert_norm_scale,
+                                   norm_eps, renormalize, slot_rows, epilogue,
+                                   ws, typed_output, stream);
+}
+
+cudaError_t LaunchMoeLayerBlockImpl(
     const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
-    const void* activation, const float* per_expert_scale,
-    const float* router_norm_scale, float router_multiplier,
-    const float* expert_norm_scale, float norm_eps, int renormalize,
+    const LiteRtNvidiaMoeStage* stage, const void* activation,
+    const float* per_expert_scale, const float* router_norm_scale,
+    float router_multiplier, const float* expert_norm_scale, float norm_eps,
+    int renormalize, const LiteRtNvidiaMoeBlockParams* block, int slot_rows,
     void* workspace, void* output, cudaStream_t stream) {
   using namespace litert::nvidia::int4_block;
   if (!FusedArgumentsValid(shape, arena, activation, router_norm_scale,
-                           expert_norm_scale, norm_eps, workspace)) {
-    return cudaErrorInvalidValue;
-  }
-  const cudaError_t status = LaunchFusedRouting(
-      shape, arena, activation, router_norm_scale, router_multiplier, norm_eps,
-      renormalize, workspace, stream);
-  if (status != cudaSuccess) return status;
-  const MoeWorkspace w = LayoutWorkspace(*shape);
-  auto* bytes = static_cast<char*>(workspace);
-  return LaunchMoeChecked(
-      shape, arena, activation,
-      reinterpret_cast<const int32_t*>(bytes + w.top_indices),
-      reinterpret_cast<const float*>(bytes + w.top_weights), per_expert_scale,
-      expert_norm_scale, norm_eps, workspace, output, stream,
-      /*block=*/nullptr, DecodeRoutingLogits(*shape, bytes + w.logits),
-      renormalize);
-}
-
-extern "C" cudaError_t LiteRtNvidiaLaunchMoeLayerBlock(
-    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
-    const void* activation, const float* per_expert_scale,
-    const float* router_norm_scale, float router_multiplier,
-    const float* expert_norm_scale, float norm_eps, int renormalize,
-    const LiteRtNvidiaMoeBlockParams* block, void* workspace, void* output,
-    cudaStream_t stream) {
-  using namespace litert::nvidia::int4_block;
-  if (!FusedArgumentsValid(shape, arena, activation, router_norm_scale,
                            expert_norm_scale, norm_eps, workspace) ||
+      ((slot_rows != 0 || stage != nullptr) &&
+       shape->rows > kLiteRtNvidiaInt4BlockGemvMaxRows) ||
       block == nullptr || block->dense_norm_scale == nullptr ||
       block->dense_post_scale == nullptr || block->moe_post_scale == nullptr ||
       block->sum_post_scale == nullptr || block->side_stream == nullptr ||
@@ -4228,6 +4987,11 @@ extern "C" cudaError_t LiteRtNvidiaLaunchMoeLayerBlock(
       arena->dense_down_scales == nullptr ||
       LiteRtNvidiaMoeBlockWorkspaceBytes(shape, block->dense_hidden,
                                          block->dense_gate) == 0) {
+    return cudaErrorInvalidValue;
+  }
+  if (stage != nullptr &&
+      (!LiteRtNvidiaMoeBlockStagedSupports(shape, arena, stage) ||
+       per_expert_scale == nullptr || output == nullptr)) {
     return cudaErrorInvalidValue;
   }
   const MoeWorkspace w =
@@ -4240,7 +5004,19 @@ extern "C" cudaError_t LiteRtNvidiaLaunchMoeLayerBlock(
   if (status != cudaSuccess) return status;
   status = cudaStreamWaitEvent(block->side_stream, block->fork, 0);
   if (status != cudaSuccess) return status;
-  if (shape->rows <= kLiteRtNvidiaInt4BlockGemvMaxRows) {
+  if (slot_rows != 0) {
+    status = LiteRtNvidiaLaunchBf16Int4BlockGemvSlotRowsNormed(
+        activation, arena->dense_gate_up, arena->dense_gate_up_scales,
+        block->dense_norm_scale, norm_eps, 1.0f, dense_hidden, shape->rows,
+        shape->model_dim, block->dense_hidden, block->dense_gate,
+        block->side_stream);
+    if (status == cudaSuccess) {
+      status = LiteRtNvidiaLaunchBf16Int4BlockGemvSlotRowsNormed(
+          dense_hidden, arena->dense_down, arena->dense_down_scales, nullptr,
+          0.0f, 1.0f, dense_out, shape->rows, block->dense_hidden,
+          shape->model_dim, 0, block->side_stream);
+    }
+  } else if (shape->rows <= kLiteRtNvidiaInt4BlockGemvMaxRows) {
     status = LiteRtNvidiaLaunchBf16Int4BlockGemvRowsNormed(
         activation, arena->dense_gate_up, arena->dense_gate_up_scales,
         block->dense_norm_scale, norm_eps, 1.0f, dense_hidden, shape->rows,
@@ -4281,12 +5057,69 @@ extern "C" cudaError_t LiteRtNvidiaLaunchMoeLayerBlock(
   const BlockEpilogue epilogue{block,
                                static_cast<const __nv_bfloat16*>(activation),
                                dense_out, norm_eps};
+  if (stage != nullptr) {
+    return LaunchMoeBlockStagedChecked(
+        *shape, *arena, *stage, activation, per_expert_scale, expert_norm_scale,
+        norm_eps, renormalize, slot_rows != 0, epilogue, workspace, output,
+        stream);
+  }
+  if (slot_rows != 0) {
+    LiteRtNvidiaMoeArena row_arena = *arena;
+    row_arena.group_rows = 0;
+    return LaunchMoeChecked(
+        shape, &row_arena, activation,
+        reinterpret_cast<const int32_t*>(bytes + w.top_indices),
+        reinterpret_cast<const float*>(bytes + w.top_weights), per_expert_scale,
+        expert_norm_scale, norm_eps, workspace, output, stream, &epilogue,
+        DecodeRoutingLogits(*shape, bytes + w.logits), renormalize);
+  }
   return LaunchMoeChecked(
       shape, arena, activation,
       reinterpret_cast<const int32_t*>(bytes + w.top_indices),
       reinterpret_cast<const float*>(bytes + w.top_weights), per_expert_scale,
       expert_norm_scale, norm_eps, workspace, output, stream, &epilogue,
       DecodeRoutingLogits(*shape, bytes + w.logits), renormalize);
+}
+
+}  // namespace
+
+extern "C" cudaError_t LiteRtNvidiaLaunchMoeInt4BlockFused(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
+    const void* activation, const float* per_expert_scale,
+    const float* router_norm_scale, float router_multiplier,
+    const float* expert_norm_scale, float norm_eps, int renormalize,
+    void* workspace, void* output, cudaStream_t stream) {
+  using namespace litert::nvidia::int4_block;
+  if (!FusedArgumentsValid(shape, arena, activation, router_norm_scale,
+                           expert_norm_scale, norm_eps, workspace)) {
+    return cudaErrorInvalidValue;
+  }
+  const cudaError_t status = LaunchFusedRouting(
+      shape, arena, activation, router_norm_scale, router_multiplier, norm_eps,
+      renormalize, workspace, stream);
+  if (status != cudaSuccess) return status;
+  const MoeWorkspace w = LayoutWorkspace(*shape);
+  auto* bytes = static_cast<char*>(workspace);
+  return LaunchMoeChecked(
+      shape, arena, activation,
+      reinterpret_cast<const int32_t*>(bytes + w.top_indices),
+      reinterpret_cast<const float*>(bytes + w.top_weights), per_expert_scale,
+      expert_norm_scale, norm_eps, workspace, output, stream,
+      /*block=*/nullptr, DecodeRoutingLogits(*shape, bytes + w.logits),
+      renormalize);
+}
+
+extern "C" cudaError_t LiteRtNvidiaLaunchMoeLayerBlock(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
+    const void* activation, const float* per_expert_scale,
+    const float* router_norm_scale, float router_multiplier,
+    const float* expert_norm_scale, float norm_eps, int renormalize,
+    const LiteRtNvidiaMoeBlockParams* block, void* workspace, void* output,
+    cudaStream_t stream) {
+  return LaunchMoeLayerBlockImpl(
+      shape, arena, /*stage=*/nullptr, activation, per_expert_scale,
+      router_norm_scale, router_multiplier, expert_norm_scale, norm_eps,
+      renormalize, block, /*slot_rows=*/0, workspace, output, stream);
 }
 
 extern "C" cudaError_t LiteRtNvidiaLaunchMoeLayerBlockSlotRows(
@@ -4296,63 +5129,24 @@ extern "C" cudaError_t LiteRtNvidiaLaunchMoeLayerBlockSlotRows(
     const float* expert_norm_scale, float norm_eps, int renormalize,
     const LiteRtNvidiaMoeBlockParams* block, void* workspace, void* output,
     cudaStream_t stream) {
-  using namespace litert::nvidia::int4_block;
-  if (!FusedArgumentsValid(shape, arena, activation, router_norm_scale,
-                           expert_norm_scale, norm_eps, workspace) ||
-      shape->rows > kLiteRtNvidiaInt4BlockGemvMaxRows || block == nullptr ||
-      block->dense_norm_scale == nullptr ||
-      block->dense_post_scale == nullptr || block->moe_post_scale == nullptr ||
-      block->sum_post_scale == nullptr || block->side_stream == nullptr ||
-      block->fork == nullptr || block->join == nullptr ||
-      arena->dense_gate_up == nullptr ||
-      arena->dense_gate_up_scales == nullptr || arena->dense_down == nullptr ||
-      arena->dense_down_scales == nullptr ||
-      LiteRtNvidiaMoeBlockWorkspaceBytes(shape, block->dense_hidden,
-                                         block->dense_gate) == 0) {
-    return cudaErrorInvalidValue;
-  }
-  const MoeWorkspace w =
-      LayoutWorkspace(*shape, block->dense_hidden, block->dense_gate);
-  auto* bytes = static_cast<char*>(workspace);
-  auto* dense_hidden = reinterpret_cast<__nv_bfloat16*>(bytes + w.dense_hidden);
-  auto* dense_out = reinterpret_cast<__nv_bfloat16*>(bytes + w.dense_out);
-  // The dense feed-forward on the side stream as in the layer block, every
-  // row on the kernels a row alone runs on.
-  cudaError_t status = cudaEventRecord(block->fork, stream);
-  if (status != cudaSuccess) return status;
-  status = cudaStreamWaitEvent(block->side_stream, block->fork, 0);
-  if (status != cudaSuccess) return status;
-  status = LiteRtNvidiaLaunchBf16Int4BlockGemvSlotRowsNormed(
-      activation, arena->dense_gate_up, arena->dense_gate_up_scales,
-      block->dense_norm_scale, norm_eps, 1.0f, dense_hidden, shape->rows,
-      shape->model_dim, block->dense_hidden, block->dense_gate,
-      block->side_stream);
-  if (status != cudaSuccess) return status;
-  status = LiteRtNvidiaLaunchBf16Int4BlockGemvSlotRowsNormed(
-      dense_hidden, arena->dense_down, arena->dense_down_scales, nullptr, 0.0f,
-      1.0f, dense_out, shape->rows, block->dense_hidden, shape->model_dim, 0,
-      block->side_stream);
-  if (status != cudaSuccess) return status;
-  status = cudaEventRecord(block->join, block->side_stream);
-  if (status != cudaSuccess) return status;
-  // The router's logits come from the FP32 kernels at any of these row
-  // counts, and without the grouping a (row, expert) pair has its own blocks,
-  // the ones of a launch of that row alone.
-  status = LaunchFusedRouting(shape, arena, activation, router_norm_scale,
-                              router_multiplier, norm_eps, renormalize,
-                              workspace, stream);
-  if (status != cudaSuccess) return status;
-  LiteRtNvidiaMoeArena row_arena = *arena;
-  row_arena.group_rows = 0;
-  const BlockEpilogue epilogue{block,
-                               static_cast<const __nv_bfloat16*>(activation),
-                               dense_out, norm_eps};
-  return LaunchMoeChecked(
-      shape, &row_arena, activation,
-      reinterpret_cast<const int32_t*>(bytes + w.top_indices),
-      reinterpret_cast<const float*>(bytes + w.top_weights), per_expert_scale,
-      expert_norm_scale, norm_eps, workspace, output, stream, &epilogue,
-      DecodeRoutingLogits(*shape, bytes + w.logits), renormalize);
+  return LaunchMoeLayerBlockImpl(
+      shape, arena, /*stage=*/nullptr, activation, per_expert_scale,
+      router_norm_scale, router_multiplier, expert_norm_scale, norm_eps,
+      renormalize, block, /*slot_rows=*/1, workspace, output, stream);
+}
+
+extern "C" cudaError_t LiteRtNvidiaLaunchMoeLayerBlockStaged(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
+    const LiteRtNvidiaMoeStage* stage, const void* activation,
+    const float* per_expert_scale, const float* router_norm_scale,
+    float router_multiplier, const float* expert_norm_scale, float norm_eps,
+    int renormalize, const LiteRtNvidiaMoeBlockParams* block, int slot_rows,
+    void* workspace, void* output, cudaStream_t stream) {
+  if (stage == nullptr) return cudaErrorInvalidValue;
+  return LaunchMoeLayerBlockImpl(
+      shape, arena, stage, activation, per_expert_scale, router_norm_scale,
+      router_multiplier, expert_norm_scale, norm_eps, renormalize, block,
+      slot_rows, workspace, output, stream);
 }
 
 extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4BlockGemvRows(

@@ -366,6 +366,62 @@ extern "C" cudaError_t LiteRtNvidiaLaunchMoeInt4BlockLogitsStaged(
 extern "C" cudaError_t LiteRtNvidiaMoeStageCounters(
     const LiteRtNvidiaMoeStage* stage, uint64_t* hits, uint64_t* copies);
 
+// Waves of a staged layer-block launch over `shape` and `arena` with `slots`
+// slots (`slot_rows` nonzero: the slot-rows launch, which does not group its
+// rows). 0 for arguments no launch takes (rows outside 1..8, top_k < 1,
+// slots < top_k, slots > min(experts, kLiteRtNvidiaMoeStageMaxSlots)). Pure
+// host function.
+extern "C" int32_t LiteRtNvidiaMoeBlockStageWaves(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
+    int32_t slots, int32_t slot_rows);
+
+// Whether LiteRtNvidiaLaunchMoeLayerBlockStaged takes the shape, the arena
+// and the stage: rows 1 to kLiteRtNvidiaInt4BlockGemvMaxRows, INT4 experts,
+// router and dense pieces present, a stage LiteRtNvidiaMoeStageBytes() takes,
+// and no hidden rotation.
+extern "C" bool LiteRtNvidiaMoeBlockStagedSupports(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
+    const LiteRtNvidiaMoeStage* stage);
+
+// LiteRtNvidiaLaunchMoeLayerBlock (slot_rows 0) or
+// LiteRtNvidiaLaunchMoeLayerBlockSlotRows (nonzero) with the experts read
+// through `stage`: the arena's gate, up and down weights, scales and maxima
+// may be mapped host memory, while the router and dense pieces are read as
+// they are. `workspace` is the one of the unstaged launch
+// (LiteRtNvidiaMoeBlockWorkspaceBytes). cudaErrorInvalidValue, with nothing
+// launched, where LiteRtNvidiaMoeBlockStagedSupports is false or an argument
+// is invalid.
+extern "C" cudaError_t LiteRtNvidiaLaunchMoeLayerBlockStaged(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
+    const LiteRtNvidiaMoeStage* stage, const void* activation,
+    const float* per_expert_scale, const float* router_norm_scale,
+    float router_multiplier, const float* expert_norm_scale, float norm_eps,
+    int renormalize, const LiteRtNvidiaMoeBlockParams* block, int slot_rows,
+    void* workspace, void* output, cudaStream_t stream);
+
+// The stage plan policy on the host (the plan kernels' specification; pure
+// host function).
+struct LiteRtNvidiaMoeStagePlanState {
+  uint64_t epoch;
+  uint64_t hits;
+  uint64_t copies;
+  uint64_t copy_mask;
+  uint64_t age[kLiteRtNvidiaMoeStageMaxSlots];
+  int32_t tag[kLiteRtNvidiaMoeStageMaxSlots];
+};
+
+extern "C" void LiteRtNvidiaMoeStagePlanReference(
+    LiteRtNvidiaMoeStagePlanState* state, const int32_t* experts_in,
+    int32_t count, int32_t experts, int32_t slots, int32_t sticky,
+    int32_t* slots_out);
+
+// Test-only: one device plan step over `count` (<= 256) expert ids on the
+// stage, then writes the assigned slots and resulting state. Synchronizes.
+extern "C" cudaError_t LiteRtNvidiaMoeStagePlanForTest(
+    const LiteRtNvidiaMoeStage* stage, const int32_t* experts_in, int32_t count,
+    int32_t experts, int32_t* slots_out,
+    LiteRtNvidiaMoeStagePlanState* state_out);
+
 // Test-only override for the 64-thread (two-warp) decode hidden tier for
 // 33..64 input blocks: 0 forces the 96-thread tier, >0 forces 64 threads,
 // <0 restores the default (enabled).
