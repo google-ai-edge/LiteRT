@@ -516,6 +516,10 @@ size_t WebGpuPipelineDiskCache::num_stores() const {
 
 MlDriftWebGpuEnvironment::MlDriftWebGpuEnvironment() = default;
 
+MlDriftWebGpuEnvironment::MlDriftWebGpuEnvironment(
+    wgpu::BackendType preferred_backend_type)
+    : ml_drift::webgpu::Environment(preferred_backend_type) {}
+
 MlDriftWebGpuEnvironment::~MlDriftWebGpuEnvironment() {
   if (initialized_) {
     // Joins the compile threads (pipelines they did not start are compiled on
