@@ -2156,6 +2156,39 @@ LiteRtStatus ResolveSamplerLogits(const LiteRtRuntimeContext* runtime_context,
   return kLiteRtStatusOk;
 }
 
+// Two-stage tiled top-k candidate selection (topk_candidates_kernel.h).
+// LITERT_NVIDIA_DISPATCH_TILED_TOPK=0 keeps the single-block kernel.
+bool TiledTopKEnabled() {
+  const char* value = std::getenv("LITERT_NVIDIA_DISPATCH_TILED_TOPK");
+  return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
+}
+
+cudaError_t LaunchTopKCandidateRows(const void* logits, bool fp16, size_t rows,
+                                    size_t count, int32_t k,
+                                    int32_t* device_ids, float* device_values,
+                                    int32_t* device_flags, void* workspace,
+                                    size_t workspace_bytes, bool tiled,
+                                    cudaStream_t stream) {
+  if (tiled && workspace != nullptr &&
+      workspace_bytes >=
+          LiteRtNvidiaTopKCandidatesTiledWorkspaceBytes(rows, count, k)) {
+    return fp16 ? LiteRtNvidiaLaunchF16TopKCandidateRowsTiled(
+                      static_cast<const uint16_t*>(logits), rows, count, k,
+                      device_ids, device_values, device_flags, workspace,
+                      workspace_bytes, stream)
+                : LiteRtNvidiaLaunchF32TopKCandidateRowsTiled(
+                      static_cast<const float*>(logits), rows, count, k,
+                      device_ids, device_values, device_flags, workspace,
+                      workspace_bytes, stream);
+  }
+  return fp16 ? LiteRtNvidiaLaunchF16TopKCandidateRows(
+                    static_cast<const uint16_t*>(logits), rows, count, k,
+                    device_ids, device_values, device_flags, stream)
+              : LiteRtNvidiaLaunchF32TopKCandidateRows(
+                    static_cast<const float*>(logits), rows, count, k,
+                    device_ids, device_values, device_flags, stream);
+}
+
 // The k largest logits of every row (topk_candidates_c_api.h).
 struct NvidiaTopKCandidatesContext {
   const LiteRtRuntimeContext* runtime_context = nullptr;
@@ -2167,6 +2200,9 @@ struct NvidiaTopKCandidatesContext {
   int32_t* host_ids = nullptr;
   float* host_values = nullptr;
   int32_t* host_flags = nullptr;
+  void* workspace = nullptr;
+  size_t workspace_bytes = 0;
+  bool tiled = false;
   // Candidate slots (rows * k) and row slots the buffers hold.
   size_t slots = 0;
   size_t row_slots = 0;
@@ -2180,12 +2216,15 @@ void FreeNvidiaTopKCandidatesBuffers(NvidiaTopKCandidatesContext* context) {
   if (context->host_ids != nullptr) cudaFreeHost(context->host_ids);
   if (context->host_values != nullptr) cudaFreeHost(context->host_values);
   if (context->host_flags != nullptr) cudaFreeHost(context->host_flags);
+  if (context->workspace != nullptr) cudaFree(context->workspace);
   context->device_ids = nullptr;
   context->device_values = nullptr;
   context->device_flags = nullptr;
   context->host_ids = nullptr;
   context->host_values = nullptr;
   context->host_flags = nullptr;
+  context->workspace = nullptr;
+  context->workspace_bytes = 0;
   context->slots = 0;
   context->row_slots = 0;
 }
@@ -2221,7 +2260,8 @@ void DestroyNvidiaTopKCandidatesResources(
 }
 
 LiteRtStatus EnsureNvidiaTopKCandidatesResources(
-    NvidiaTopKCandidatesContext* context, int device, size_t rows, size_t k) {
+    NvidiaTopKCandidatesContext* context, int device, size_t rows, size_t count,
+    size_t k) {
   if (context->device >= 0 && context->device != device) {
     return kLiteRtStatusErrorUnsupported;
   }
@@ -2272,6 +2312,23 @@ LiteRtStatus EnsureNvidiaTopKCandidatesResources(
     }
     context->slots = slots;
     context->row_slots = rows;
+  }
+  if (context->tiled) {
+    const size_t required = LiteRtNvidiaTopKCandidatesTiledWorkspaceBytes(
+        rows, count, static_cast<int>(k));
+    if (required > 0 && context->workspace_bytes < required) {
+      if (context->workspace != nullptr) {
+        LITERT_RETURN_IF_ERROR(
+            CudaStatus(cudaFree(context->workspace),
+                       "cudaFree CUDA top-k candidates workspace"));
+        context->workspace = nullptr;
+        context->workspace_bytes = 0;
+      }
+      LITERT_RETURN_IF_ERROR(
+          CudaStatus(cudaMalloc(&context->workspace, required),
+                     "cudaMalloc CUDA top-k candidates workspace"));
+      context->workspace_bytes = required;
+    }
   }
   return kLiteRtStatusOk;
 }
@@ -2324,7 +2381,7 @@ LiteRtStatus SelectNvidiaTopKCandidates(NvidiaTopKCandidatesContext* context,
                                       "cudaSetDevice top-k candidates"));
   }
   LiteRtStatus status = EnsureNvidiaTopKCandidatesResources(
-      context, resolved.device, rows, static_cast<size_t>(k));
+      context, resolved.device, rows, count, static_cast<size_t>(k));
   const bool host_newer =
       CudaTensorBufferRegistry::Get().AnyHostNewer(resolved.handle);
   if (status == kLiteRtStatusOk && fed) {
@@ -2356,16 +2413,11 @@ LiteRtStatus SelectNvidiaTopKCandidates(NvidiaTopKCandidatesContext* context,
     }
   }
   if (status == kLiteRtStatusOk) {
-    const cudaError_t launch_status =
-        resolved.fp16
-            ? LiteRtNvidiaLaunchF16TopKCandidateRows(
-                  static_cast<const uint16_t*>(resolved.device_logits), rows,
-                  count, k, context->device_ids, context->device_values,
-                  context->device_flags, context->stream)
-            : LiteRtNvidiaLaunchF32TopKCandidateRows(
-                  static_cast<const float*>(resolved.device_logits), rows,
-                  count, k, context->device_ids, context->device_values,
-                  context->device_flags, context->stream);
+    const cudaError_t launch_status = LaunchTopKCandidateRows(
+        resolved.device_logits, resolved.fp16, rows, count, k,
+        context->device_ids, context->device_values, context->device_flags,
+        context->workspace, context->workspace_bytes, context->tiled,
+        context->stream);
     status = CudaStatus(launch_status, "Launch CUDA top-k candidates");
   }
   const size_t slots = rows * static_cast<size_t>(k);
@@ -5792,6 +5844,9 @@ class LiteRtDispatchInvocationContextT {
     int32_t* candidate_ids = nullptr;    // device [max k]
     float* candidate_values = nullptr;   // device [max k]
     int32_t* candidate_flags = nullptr;  // device [1]
+    void* candidate_workspace = nullptr;
+    size_t candidate_workspace_bytes = 0;
+    bool tiled_topk = false;
     // The token selections handed to the host (StepHandoff), pinned sets
     // taken in turn: the one the host reads, the steps ahead's, the one
     // being enqueued.
@@ -6065,6 +6120,17 @@ class LiteRtDispatchInvocationContextT {
     status = cudaMalloc(reinterpret_cast<void**>(&feed_.candidate_flags),
                         sizeof(int32_t));
     if (status != cudaSuccess) return fail("candidates", status);
+    feed_.tiled_topk = TiledTopKEnabled();
+    if (feed_.tiled_topk && feed.vocab > 0) {
+      const int ws_k = static_cast<int>(std::min<size_t>(feed.vocab, max_k));
+      const size_t ws_bytes =
+          LiteRtNvidiaTopKCandidatesTiledWorkspaceBytes(1, feed.vocab, ws_k);
+      if (ws_bytes > 0) {
+        status = cudaMalloc(&feed_.candidate_workspace, ws_bytes);
+        if (status != cudaSuccess) return fail("candidate workspace", status);
+        feed_.candidate_workspace_bytes = ws_bytes;
+      }
+    }
     for (StepFeed::Handoff& handoff : feed_.handoff) {
       status = cudaHostAlloc(reinterpret_cast<void**>(&handoff.ids),
                              max_k * sizeof(int32_t), cudaHostAllocDefault);
@@ -6386,6 +6452,9 @@ class LiteRtDispatchInvocationContextT {
     if (feed_.candidate_ids != nullptr) cudaFree(feed_.candidate_ids);
     if (feed_.candidate_values != nullptr) cudaFree(feed_.candidate_values);
     if (feed_.candidate_flags != nullptr) cudaFree(feed_.candidate_flags);
+    if (feed_.candidate_workspace != nullptr) {
+      cudaFree(feed_.candidate_workspace);
+    }
     for (StepFeed::Handoff& handoff : feed_.handoff) {
       if (handoff.ids != nullptr) cudaFreeHost(handoff.ids);
       if (handoff.values != nullptr) cudaFreeHost(handoff.values);
@@ -6828,15 +6897,11 @@ class LiteRtDispatchInvocationContextT {
     }
     if (k > 1 && k <= LiteRtNvidiaTopKCandidatesMaxK() && (f32 || f16) &&
         static_cast<size_t>(k) <= count) {
-      const cudaError_t selected =
-          f32 ? LiteRtNvidiaLaunchF32TopKCandidateRows(
-                    static_cast<const float*>(logits->device_ptr), 1, count, k,
-                    feed_.candidate_ids, feed_.candidate_values,
-                    feed_.candidate_flags, stream_)
-              : LiteRtNvidiaLaunchF16TopKCandidateRows(
-                    static_cast<const uint16_t*>(logits->device_ptr), 1, count,
-                    k, feed_.candidate_ids, feed_.candidate_values,
-                    feed_.candidate_flags, stream_);
+      const cudaError_t selected = LaunchTopKCandidateRows(
+          logits->device_ptr, f16, /*rows=*/1, count, k, feed_.candidate_ids,
+          feed_.candidate_values, feed_.candidate_flags,
+          feed_.candidate_workspace, feed_.candidate_workspace_bytes,
+          feed_.tiled_topk, stream_);
       LITERT_RETURN_IF_ERROR(CudaOk(selected, "Launch step feed candidates"));
       LITERT_RETURN_IF_ERROR(
           CudaOk(LiteRtNvidiaLaunchStepSample(
@@ -9859,6 +9924,7 @@ extern "C" LiteRtStatus LiteRtDispatchNvidiaTopKCandidatesCreate(
     return kLiteRtStatusErrorUnsupported;
   }
   context->runtime_context = static_runtime_context;
+  context->tiled = TiledTopKEnabled();
   *selector = context;
   return kLiteRtStatusOk;
 }
