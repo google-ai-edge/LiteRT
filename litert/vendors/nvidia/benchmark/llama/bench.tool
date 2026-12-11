@@ -4,7 +4,7 @@
 workloads, metrics and flags, the same run directory, so llama/report.tool reads both alike.
 
 usage: bench.tool --model e2b|e4b|12b|26b|qwen27b --out DIR [options]
-  --workload short|8k|16k|30k|32k|128k|256k   (default short)
+  --workload short|4k|8k|16k|30k|32k|64k|128k|256k   (default short)
   --metric latency|memory|cold       latency: llama-bench prefill of the whole prompt and decode
                                      at that depth, or with --prompt-file llama-server completions;
                                      memory: one prefill+decode pass (llama-bench -pg) under GPU
@@ -39,8 +39,8 @@ def load(name, directory):
 
 
 common = load('common', ROOT / 'windows')
-PRESETS = {'short': (1024, 256, 2048, 5), '8k': (7168, 256, 8192, 3), '16k': (15360, 256, 16384, 3),
-           '30k': (30720, 256, 31744, 3), '32k': (31744, 256, 32768, 3), '128k': (130048, 256, 131072, 2),
+PRESETS = {'short': (1024, 256, 2048, 5), '4k': (3072, 256, 4096, 3), '8k': (7168, 256, 8192, 3), '16k': (15360, 256, 16384, 3),
+           '30k': (30720, 256, 31744, 3), '32k': (31744, 256, 32768, 3), '64k': (64512, 256, 65536, 2), '128k': (130048, 256, 131072, 2),
            '256k': (261120, 256, 262144, 2)}
 
 

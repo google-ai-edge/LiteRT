@@ -5,6 +5,7 @@ bench.tool run (and, with --llama, each llama.cpp counterpart one llama/bench.to
 
 usage: matrix.tool OUT_DIR [MODEL...]          (default models: e2b e4b 12b 26b)
   BENCH_GROUPS="context mtp init verify" selects the groups (environment)
+  BENCH_WORKLOADS="4k 64k" keeps only these of a model's workloads (environment)
   --llama        also run the llama.cpp counterparts (llama/matrix.tool) into OUT_DIR_llama
   --cooldown C   each run starts with the GPU at most C degrees
 OUT_DIR under the state root's measured/ directory is what report/tables.tool reads.
@@ -58,6 +59,7 @@ def main():
   workloads = common.registry('workloads.json')
   models = args.models or ['e2b', 'e4b', '12b', '26b']
   groups = os.environ.get('BENCH_GROUPS', 'context mtp init verify').split()
+  only = os.environ.get('BENCH_WORKLOADS', '').split()
   out = pathlib.Path(args.out)
   out.mkdir(parents=True, exist_ok=True)
   snapshot = common.check(config)
@@ -84,6 +86,9 @@ def main():
 
   for model in models:
     spec = registry[model]
+    if only:  # BENCH_WORKLOADS: these of the model's workloads only
+      spec = dict(spec, workloads=[w for w in spec['workloads'] if w in only],
+                  long_context=[w for w in spec['long_context'] if w in only])
     path = common.model_file(config, model)
     prefetch(path)
     for group in groups:

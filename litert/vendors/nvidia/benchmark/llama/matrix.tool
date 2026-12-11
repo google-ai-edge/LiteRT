@@ -5,6 +5,7 @@ each one llama/bench.tool run.
 
 usage: matrix.tool OUT_DIR [MODEL...] [--cooldown C] [--config FILE]   (default models: e2b e4b 12b 26b)
   LLAMA_GROUPS="context mtp init" selects the groups (environment)
+  BENCH_WORKLOADS="4k 64k" keeps only these of a model's workloads (environment)
   context  llama-bench at the model's workloads: prefill of the whole prompt, decode at that
            depth (latency), one prefill+decode pass under GPU sampling (memory: with the model
            mapped, and without mmap for the host-memory column)
@@ -47,6 +48,7 @@ def main():
   prompts = common.prompts_dir(config)
   models = args.models or ['e2b', 'e4b', '12b', '26b']
   groups = os.environ.get('LLAMA_GROUPS', 'context mtp init').split()
+  only = os.environ.get('BENCH_WORKLOADS', '').split()
   out = pathlib.Path(args.out)
   out.mkdir(parents=True, exist_ok=True)
   failed = []
@@ -62,6 +64,9 @@ def main():
 
   for model in models:
     spec = registry[model]
+    if only:  # BENCH_WORKLOADS: these of the model's workloads only
+      spec = dict(spec, workloads=[w for w in spec['workloads'] if w in only],
+                  long_context=[w for w in spec['long_context'] if w in only])
     for group in groups:
       if group == 'init':
         bench('--model', model, '--metric', 'cold')
