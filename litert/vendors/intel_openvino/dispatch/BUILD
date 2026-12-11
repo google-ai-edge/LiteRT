@@ -116,6 +116,7 @@ litert_dynamic_lib(
         "//litert/c:litert_model_types",
         "//litert/c:litert_tensor_buffer_header",
         "//litert/c:litert_tensor_buffer_types",
+        "//litert/c/internal:litert_abi_header",
         "//litert/c/internal:litert_custom_tensor_buffer_handlers_def",
         "//litert/c/internal:litert_logging",
         "//litert/c/internal:litert_logging_helper_with_runtime_context",
@@ -187,6 +188,7 @@ litert_bin(
         "//litert/c:litert_model_types",
         "//litert/c:litert_tensor_buffer_header",
         "//litert/c:litert_tensor_buffer_types",
+        "//litert/c/internal:litert_abi_header",
         "//litert/c/internal:litert_custom_tensor_buffer_handlers_def",
         "//litert/c/internal:litert_logging",
         "//litert/c/internal:litert_logging_helper_with_runtime_context",
@@ -330,6 +332,22 @@ cc_test(
         "//litert/c/internal:litert_runtime_context_header",
         "//litert/cc:litert_layout",
         "//litert/vendors/c:litert_dispatch_c_api",
+        "@com_google_googletest//:gtest_main",
+        "@intel_openvino//:openvino",
+    ],
+)
+
+# Host-only: the NPU weight bank's handle provider and staging against a temp
+# file standing in for the model; no NPU needed.
+cc_test(
+    name = "weight_bank_runtime_test",
+    srcs = ["weight_bank_runtime_test.cc"],
+    copts = ["-fexceptions"],
+    features = ["-use_header_modules"],  # Incompatible with -fexceptions.
+    # Like dispatch_api_openvino_test, the OSS CI doesn't provide OpenVINO.
+    tags = ["no_oss"],
+    deps = [
+        ":dispatch_api",
         "@com_google_googletest//:gtest_main",
         "@intel_openvino//:openvino",
     ],

@@ -837,21 +837,33 @@ std::string BuildCompilerSdkVersion() {
       // =0: materialize large low-rank fan-out BATCH_MATMULs upfront instead
       // of computing single-slice consumers lazily.
       "LITERT_NVIDIA_TENSORRT_LAZY_SLICE_FANOUT_BMM",
-      // fp16 or bf16: the type of the products over blockwise INT4 weights
+      // fp16 (default), bf16, or fp32: the type of the diffusion FC products
       // under the diffusion partition policy (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_TYPE",
       // 0..8 (default 4): power-of-two pre/post shift around FP16 products
       // with FP32 activations under the diffusion policy
       // (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_SHIFT",
-      // =1 (default off): dequantize blockwise INT4 FC weights to dense FP16
-      // on the host under the diffusion policy with FP32 activations
-      // (diffusion_lowering.h).
-      "LITERT_NVIDIA_TENSORRT_DIFFUSION_DENSE_WEIGHTS",
-      // =1 (default off): run runtime FLOAT32 BATCH_MATMUL (QK^T, PV) in FP16
-      // with the N6b shift on the second operand under diffusion + FP32
-      // activations (diffusion_lowering.h).
+      // =0 (default on): keep runtime FLOAT32 BATCH_MATMUL (QK^T, PV) in FP32
+      // instead of FP16 with the N6b shift on the second operand under
+      // diffusion + FP32 activations (diffusion_lowering.h).
       "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ATTENTION",
+      // =1 (default off): emulate per-row dynamic int8 hybrid input
+      // quantization on integer-weight FCs under diffusion + FP32 activations
+      // (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_HYBRID_INPUTS",
+      // =0 (default on): keep constant per-channel INT8 FC weights as runtime
+      // Constant(INT8) -> Dequantize instead of folding to FLOAT32 on the host
+      // under diffusion + FP32 activations (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS",
+      // =1 (default off): fuse static FP8 activation QUANTIZE -> DEQUANTIZE
+      // feeding direct FP8 constant FCs into TensorRT Q/DQ FP8 matmul topology
+      // under diffusion + FP32 activations (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ",
+      // =1 (default off): lower FLOAT32 CONV_2D ops in FP16 (host-converted
+      // FP16 filter/bias, cast in/out) under diffusion + FP32 activations
+      // (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {
@@ -2906,11 +2918,17 @@ LiteRtStatus LiteRtCompilerPluginCompile(
       trtllm_head.bf16_scales_size = engine.trtllm_head->bf16_scales.size();
       trtllm_head_ptr = &trtllm_head;
     }
+    const uint32_t bytecode_flags =
+        (litert::nvidia::DiffusionPolicyRequested() &&
+         trtllm_head_ptr == nullptr)
+            ? litert::nvidia::kTensorRtBytecodeFlagShareProcessArena
+            : 0;
     LITERT_ASSIGN_OR_RETURN(
         auto packed,
         litert::nvidia::PackTensorRtBytecode(
             function_name, engine.input_names, engine.output_names,
-            engine.engine.data(), engine.engine.size(), trtllm_head_ptr));
+            engine.engine.data(), engine.engine.size(), trtllm_head_ptr,
+            bytecode_flags));
     total_bytecode_bytes += packed.size();
     LITERT_LOG(
         LITERT_INFO,

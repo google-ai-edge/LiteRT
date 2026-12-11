@@ -15,6 +15,7 @@
 #ifndef ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_DIFFUSION_LOWERING_H_
 #define ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_DIFFUSION_LOWERING_H_
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -68,7 +69,10 @@ inline bool DiffusionPolicyRequested() {
 //   2: default power-of-two pre/post shift (k=4) on FP16 products (N6b)
 //   3: FLOAT16 constant through DEQUANTIZE folded into FC products (N9)
 //   4: direct FLOAT8_E4M3FN constant FC weights (N10)
-inline constexpr int kDiffusionLoweringVersion = 4;
+//   5: bytecode share-process-arena flag for diffusion plans (N13)
+//   6: host-fold constant per-channel INT8 FC weights to FP32 by default (H3)
+//   7: FP16 runtime attention BATCH_MATMULs by default (H2)
+inline constexpr int kDiffusionLoweringVersion = 7;
 
 // `sdk_version`, the string LiteRT's compilation cache and the plugin's own
 // keys identify the plugin by, as the plugin reports it under `policy`: under
@@ -301,15 +305,16 @@ inline int64_t NearestResizeSourceIndex(const NearestResizePlan& plan,
 // only and need a GPU to build.
 
 // The element type the product is computed in
-// (LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_TYPE): "fp16" or "bf16". The
-// activation is cast to it, the weights dequantize into it, a bias is added in
-// it, and the result is cast back to the type of the activations. FP16 is the
-// more precise (11 significant bits against 8) and overflows above 65504;
-// BF16 has the range of FP32. Read under the diffusion policy only.
+// (LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_TYPE): "fp16", "bf16", or "fp32".
+// The activation is cast to it, the weights dequantize (or cast) into it, and
+// the result is cast back to the type of the activations. FP16 is the default
+// (11 significant bits, shifted by N6b); BF16 has FP32 range; FP32 is an
+// opt-in diagnostic mode with FP32/TF32 accumulation and no shift. Read under
+// the diffusion policy only.
 inline constexpr char kDiffusionGemmTypeEnv[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_TYPE";
 
-enum class DiffusionGemmType { kFp16, kBf16 };
+enum class DiffusionGemmType { kFp16, kBf16, kFp32 };
 
 struct DiffusionGemmTypeChoice {
   DiffusionGemmType type = DiffusionGemmType::kFp16;
@@ -331,6 +336,9 @@ inline DiffusionGemmTypeChoice ParseDiffusionGemmType(const char* value) {
     choice.is_set = true;
   } else if (std::strcmp(value, "bf16") == 0) {
     choice.type = DiffusionGemmType::kBf16;
+    choice.is_set = true;
+  } else if (std::strcmp(value, "fp32") == 0) {
+    choice.type = DiffusionGemmType::kFp32;
     choice.is_set = true;
   } else {
     choice.recognized = false;
@@ -392,7 +400,7 @@ inline DiffusionGemmShiftChoice ParseDiffusionGemmShift(const char* value) {
 }
 
 // Effective shift: applies only when the product is FP16 and activations are
-// FP32; 0 otherwise (BF16 product or 16-bit activations).
+// FP32; 0 otherwise (BF16/FP32 products or 16-bit activations).
 inline int ResolveDiffusionGemmShift(const DiffusionGemmShiftChoice& choice,
                                      DiffusionGemmType product_type,
                                      DiffusionActivations activations) {
@@ -616,18 +624,52 @@ inline float Fp8E4M3FnBitsToFloat(uint8_t bits) {
   return (bits & 0x80u) != 0 ? -magnitude : magnitude;
 }
 
-// Candidate switch (default OFF): under the diffusion policy with FP32
-// activations, setting LITERT_NVIDIA_TENSORRT_DIFFUSION_DENSE_WEIGHTS=1
-// dequantizes blockwise INT4 FC weights to dense FP16 on the host and lowers
-// them through the FP16 product path instead of TensorRT's block-scaled INT4
-// dequantize.
-inline constexpr char kDiffusionDenseWeightsEnv[] =
-    "LITERT_NVIDIA_TENSORRT_DIFFUSION_DENSE_WEIGHTS";
-
-inline bool UseDiffusionDenseWeights(const char* policy, bool fp16_activations,
-                                     const char* env_value) {
-  return IsDiffusionPartitionPolicy(policy) && !fp16_activations &&
-         env_value != nullptr && std::strcmp(env_value, "1") == 0;
+// Rounds `value` to IEEE/OFP8 E4M3FN (round-to-nearest-even, clamping finite
+// magnitudes >= 448 to +/-448, preserving -0.0 as 0x80). NaN maps to 0x7F/0xFF.
+inline uint8_t FloatToFp8E4M3FnBits(float value) {
+  const uint8_t sign = std::signbit(value) ? 0x80u : 0x00u;
+  if (std::isnan(value)) {
+    return static_cast<uint8_t>(sign | 0x7Fu);
+  }
+  const float mag = std::fabs(value);
+  if (mag >= 448.0f) {
+    return static_cast<uint8_t>(sign | 0x7Eu);
+  }
+  if (mag == 0.0f) {
+    return sign;
+  }
+  uint32_t bits = 0;
+  std::memcpy(&bits, &mag, sizeof(bits));
+  const int exp = static_cast<int>((bits >> 23) & 0xFFu) - 127;
+  const uint32_t man = bits & 0x7FFFFFu;
+  if (exp >= -6) {
+    uint32_t e4 = static_cast<uint32_t>(exp + 7);
+    uint32_t m3 = man >> 20;
+    const uint32_t rem = man & 0xFFFFFu;
+    if (rem > 0x80000u || (rem == 0x80000u && (m3 & 1u) != 0)) {
+      ++m3;
+      if (m3 == 8u) {
+        m3 = 0u;
+        ++e4;
+      }
+    }
+    if (e4 > 15u || (e4 == 15u && m3 >= 7u)) {
+      return static_cast<uint8_t>(sign | 0x7Eu);
+    }
+    return static_cast<uint8_t>(sign | (e4 << 3) | m3);
+  }
+  if (exp >= -10) {
+    const uint32_t sig = 0x800000u | man;
+    const int shift = 14 - exp;
+    uint32_t m3 = sig >> shift;
+    const uint32_t half_bit = uint32_t{1} << (shift - 1);
+    const uint32_t rem = sig & ((uint32_t{1} << shift) - 1u);
+    if (rem > half_bit || (rem == half_bit && (m3 & 1u) != 0)) {
+      ++m3;
+    }
+    return static_cast<uint8_t>(sign | m3);
+  }
+  return sign;
 }
 
 // Rounds `value` to IEEE-754 binary16 (FLOAT16) using round-to-nearest-even.
@@ -675,38 +717,9 @@ inline uint16_t FloatToHalfBits(float value) {
   return static_cast<uint16_t>(sign);
 }
 
-// Dequantizes packed TFLite signed INT4 weights [rows, columns] (low nibble
-// first) with per-block scales [rows, columns / block] into dense FP16 bits:
-// w[o, k] = round_nearest_even_fp16(scale[o, k / block] * float(q[o, k])).
-// `out` must point to at least `rows * columns` elements.
-inline void DequantizeBlockwiseInt4ToFp16(const uint8_t* packed, int64_t rows,
-                                          int64_t columns, int64_t block,
-                                          const std::vector<float>& scales,
-                                          uint16_t* out) {
-  const int64_t blocks_per_row = columns / block;
-  for (int64_t r = 0; r < rows; ++r) {
-    const size_t weight_row = static_cast<size_t>(r) * columns;
-    const size_t scale_row = static_cast<size_t>(r) * blocks_per_row;
-    for (int64_t blk = 0; blk < blocks_per_row; ++blk) {
-      const float scale = scales[scale_row + blk];
-      const int64_t k0 = blk * block;
-      const int64_t k1 = k0 + block;
-      for (int64_t k = k0; k < k1; ++k) {
-        const size_t idx = weight_row + k;
-        const uint8_t byte = packed[idx / 2];
-        const uint8_t nibble = (idx % 2 == 0) ? (byte & 0x0Fu) : (byte >> 4);
-        const int q = nibble >= 8 ? static_cast<int>(nibble) - 16
-                                  : static_cast<int>(nibble);
-        out[idx] = FloatToHalfBits(scale * static_cast<float>(q));
-      }
-    }
-  }
-}
-
-// Candidate switch (default OFF): under the diffusion policy with FP32
-// activations, setting LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ATTENTION=1
-// lowers runtime FLOAT32 BATCH_MATMUL ops (QK^T and PV) in FP16 with the N6b
-// shift on the second operand (rhs * 2^-k -> cast both to FP16 -> MatMul ->
+// Optimization switch (default ON under diffusion + FP32 activations; =0 rolls
+// back): lowers runtime FLOAT32 BATCH_MATMUL ops (QK^T and PV) in FP16 with the
+// N6b shift on the second operand (rhs * 2^-k -> cast both to FP16 -> MatMul ->
 // cast to FP32 -> * 2^k), keeping SOFTMAX, mask ADD, and other ops in FP32.
 inline constexpr char kDiffusionFp16AttentionEnv[] =
     "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ATTENTION";
@@ -721,10 +734,197 @@ struct Fp16AttentionBatchMatmulFacts {
 inline bool UseDiffusionFp16AttentionBatchMatmul(
     const char* policy, bool fp16_activations, const char* env_value,
     const Fp16AttentionBatchMatmulFacts& facts) {
+  if (!IsDiffusionPartitionPolicy(policy) || fp16_activations ||
+      !facts.lhs_runtime_float32 || !facts.rhs_runtime_float32 ||
+      !facts.output_float32) {
+    return false;
+  }
+  return env_value == nullptr || env_value[0] == '\0' ||
+         std::strcmp(env_value, "0") != 0;
+}
+
+// Opt-in diagnostic switch (default OFF): under the diffusion policy with FP32
+// activations, setting LITERT_NVIDIA_TENSORRT_DIFFUSION_HYBRID_INPUTS=1
+// emulates XNNPack's per-row dynamic int8 input quantization
+// (xnn_qd8_asymmetric_quantization_params) on FULLY_CONNECTED ops with FLOAT32
+// activations and integer constant weights (blockwise INT4 and per-channel
+// INT8), leaving FLOAT16 and FLOAT8 weight FCs untouched.
+inline constexpr char kDiffusionHybridInputsEnv[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_HYBRID_INPUTS";
+
+inline bool UseDiffusionHybridInputs(const char* policy, bool fp16_activations,
+                                     const char* env_value) {
   return IsDiffusionPartitionPolicy(policy) && !fp16_activations &&
-         env_value != nullptr && std::strcmp(env_value, "1") == 0 &&
-         facts.lhs_runtime_float32 && facts.rhs_runtime_float32 &&
-         facts.output_float32;
+         env_value != nullptr && std::strcmp(env_value, "1") == 0;
+}
+
+// IEEE-754 round-to-nearest-even for float, independent of FE_* rounding mode.
+inline float RoundHalfToEven(float value) {
+  if (!std::isfinite(value)) {
+    return value;
+  }
+  const float floored = std::floor(value);
+  const float frac = value - floored;
+  if (frac < 0.5f) {
+    return floored;
+  }
+  if (frac > 0.5f) {
+    return floored + 1.0f;
+  }
+  return std::fmod(floored, 2.0f) == 0.0f ? floored : floored + 1.0f;
+}
+
+struct HybridInputRowParams {
+  float inv_scale = 1.0f;
+  float scale = 1.0f;
+  float zero_point = 0.0f;
+};
+
+// Per-row dynamic int8 quantization parameters matching XNNPack's
+// xnn_qd8_asymmetric_quantization_params.
+inline HybridInputRowParams ComputeHybridInputRowParams(const float* row,
+                                                        size_t columns) {
+  HybridInputRowParams params;
+  if (columns == 0) {
+    return params;
+  }
+  float min_val = row[0];
+  float max_val = row[0];
+  for (size_t i = 1; i < columns; ++i) {
+    if (row[i] < min_val) min_val = row[i];
+    if (row[i] > max_val) max_val = row[i];
+  }
+  const float rmin = std::min(0.0f, min_val);
+  const float rmax = std::max(0.0f, max_val);
+  const float inv = (rmin == rmax) ? 1.0f : (255.0f / (rmax - rmin));
+  const float descaled_min = rmin * inv;
+  const float descaled_max = rmax * inv;
+  const float err_min = -128.0f + descaled_min;
+  const float err_max = 127.0f + descaled_max;
+  float zp = (err_min + err_max > 0.0f) ? (-128.0f - descaled_min)
+                                        : (127.0f - descaled_max);
+  zp = std::max(-128.0f, std::min(127.0f, zp));
+  zp = RoundHalfToEven(zp);
+  params.inv_scale = inv;
+  params.scale = 1.0f / inv;
+  params.zero_point = zp;
+  return params;
+}
+
+// Quantizes one FP32 activation row into integer-valued k[i] (|k[i]| <= 255,
+// exact in FP16 and FP32) such that the emulated hybrid activation is
+// k[i] * params.scale.
+inline HybridInputRowParams QuantizeHybridInputRow(const float* row,
+                                                   size_t columns,
+                                                   float* out_k) {
+  const HybridInputRowParams params = ComputeHybridInputRowParams(row, columns);
+  const float lo = -128.0f - params.zero_point;
+  const float hi = 127.0f - params.zero_point;
+  for (size_t i = 0; i < columns; ++i) {
+    const float rounded = RoundHalfToEven(row[i] * params.inv_scale);
+    out_k[i] = std::max(lo, std::min(hi, rounded));
+  }
+  return params;
+}
+
+// Optimization switch (default ON under diffusion + FP32 activations; =0
+// rolls back): dequantizes constant per-channel INT8 FULLY_CONNECTED weights
+// [rows, cols] on the host into a FLOAT32 constant (w[o, k] = scale[o] *
+// q[o, k], exact) instead of Constant(INT8) -> Dequantize at runtime.
+inline constexpr char kDiffusionFoldInt8WeightsEnv[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS";
+
+inline bool UseDiffusionFoldInt8Weights(const char* policy,
+                                        bool fp16_activations,
+                                        const char* env_value) {
+  if (!IsDiffusionPartitionPolicy(policy) || fp16_activations) {
+    return false;
+  }
+  return env_value == nullptr || env_value[0] == '\0' ||
+         std::strcmp(env_value, "0") != 0;
+}
+
+// Dequantizes per-channel (axis 0, symmetric zero-point 0) signed INT8 weights
+// [rows, columns] into exact FLOAT32 weights:
+// out[r, k] = scales[r] * float(quantized[r, k]).
+// `out` must point to at least `rows * columns` elements.
+inline void DequantizePerChannelInt8ToFp32(const int8_t* quantized,
+                                           int64_t rows, int64_t columns,
+                                           const float* scales, float* out) {
+  for (int64_t r = 0; r < rows; ++r) {
+    const float scale = scales[r];
+    const size_t base = static_cast<size_t>(r) * columns;
+    for (int64_t k = 0; k < columns; ++k) {
+      out[base + k] = scale * static_cast<float>(quantized[base + k]);
+    }
+  }
+}
+
+// Candidate switch (default OFF): under the diffusion policy with FP32
+// activations, setting LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ=1 fuses a
+// single-consumer QUANTIZE(FLOAT32 -> FLOAT8_E4M3FN per-tensor symmetric) ->
+// DEQUANTIZE(-> FLOAT32) activation chain feeding a direct FLOAT8_E4M3FN
+// constant FULLY_CONNECTED into TensorRT's Q/DQ FP8 matmul topology with no
+// layers between the activation/weight dequantizes and the MatrixMultiply.
+inline constexpr char kDiffusionFp8QdqEnv[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ";
+
+inline bool UseDiffusionFp8Qdq(const char* policy, bool fp16_activations,
+                               const char* env_value) {
+  return IsDiffusionPartitionPolicy(policy) && !fp16_activations &&
+         env_value != nullptr && std::strcmp(env_value, "1") == 0;
+}
+
+struct Fp8QdqActivationFacts {
+  bool input_runtime_float32 = false;
+  bool input_unquantized = false;
+  bool quant_is_fp8 = false;
+  bool quant_is_constant = false;
+  bool quant_per_tensor = false;
+  float scale = 0.0f;
+  int64_t zero_point = 0;
+  bool dequant_output_float32 = false;
+  bool dequant_output_unquantized = false;
+  size_t quant_uses = 0;
+  size_t dequant_uses = 0;
+  bool quant_is_subgraph_output = false;
+  bool dequant_is_subgraph_output = false;
+};
+
+inline bool AcceptsFp8QdqActivation(const char* policy, bool fp16_activations,
+                                    const char* env_value,
+                                    const Fp8QdqActivationFacts& facts) {
+  return UseDiffusionFp8Qdq(policy, fp16_activations, env_value) &&
+         facts.input_runtime_float32 && facts.input_unquantized &&
+         facts.quant_is_fp8 && !facts.quant_is_constant &&
+         facts.quant_per_tensor && facts.scale > 0.0f &&
+         std::isfinite(facts.scale) && facts.zero_point == 0 &&
+         facts.dequant_output_float32 && facts.dequant_output_unquantized &&
+         facts.quant_uses == 1 && facts.dequant_uses == 1 &&
+         !facts.quant_is_subgraph_output && !facts.dequant_is_subgraph_output;
+}
+
+// Candidate switch (default OFF): under the diffusion policy with FP32
+// activations, setting LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV=1 converts
+// constant FLOAT32 CONV_2D filter (and bias) weights to FLOAT16 on the host,
+// casts the NHWC-transposed input to FLOAT16 for the convolution, and casts
+// the output back to FLOAT32.
+inline constexpr char kDiffusionFp16ConvEnv[] =
+    "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV";
+
+inline bool UseDiffusionFp16Conv(const char* policy, bool fp16_activations,
+                                 const char* env_value) {
+  return IsDiffusionPartitionPolicy(policy) && !fp16_activations &&
+         env_value != nullptr && std::strcmp(env_value, "1") == 0;
+}
+
+// Converts `count` IEEE-754 float32 values to binary16 bits using
+// round-to-nearest-even (FloatToHalfBits).
+inline void ConvertFloat32ToFp16Bits(const float* src, size_t count,
+                                     uint16_t* dst) {
+  for (size_t i = 0; i < count; ++i) {
+    dst[i] = FloatToHalfBits(src[i]);
+  }
 }
 
 // Whether `scales` can scale a dequantize: every one finite and above zero.

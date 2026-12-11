@@ -22,6 +22,7 @@
 #include "openvino/core/except.hpp"
 #include "openvino/runtime/core.hpp"  // NOLINT
 #include "openvino/runtime/tensor.hpp"
+#include "litert/c/internal/litert_abi_header.h"
 #include "litert/c/internal/litert_custom_tensor_buffer_handlers_def.h"
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/internal/litert_logging_helper_with_runtime_context.h"
@@ -480,6 +481,21 @@ LiteRtStatus DispatchInvoke(
   }
 }
 
+LiteRtStatus DispatchDeviceContextSetModelFile(
+    LiteRtDispatchDeviceContext device_context,
+    const LiteRtDispatchModelFile* model_file) {
+  if (device_context == nullptr || model_file == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  // Only read what the caller's struct actually has.
+  if (!LITERT_ABI_HAS_MEMBER(model_file, /*req_major=*/1, file_offset)) {
+    return kLiteRtStatusOk;
+  }
+  device_context->NpuBank().SetModelFile(model_file->os_file_handle,
+                                         model_file->file_offset);
+  return kLiteRtStatusOk;
+}
+
 LiteRtStatus CheckRuntimeCompatibility(LiteRtApiVersion api_version,
                                        LiteRtEnvironmentOptions env,
                                        LiteRtOptions options) {
@@ -496,7 +512,7 @@ static const LiteRtDispatchInterface_V1 TheInterface = {
         {
             .struct_size = sizeof(LiteRtDispatchInterface_V1),
             .major_version = 1,
-            .minor_version = 0,
+            .minor_version = 1,
             .reserved = 0,
         },
     .initialize = litert::openvino::DispatchInitialize,
@@ -527,6 +543,9 @@ static const LiteRtDispatchInterface_V1 TheInterface = {
     .get_metric = nullptr,
     .destroy_metrics = nullptr,
     .check_runtime_compatibility = litert::openvino::CheckRuntimeCompatibility,
+    .device_context_set_expected_functions = nullptr,
+    .device_context_set_model_file =
+        litert::openvino::DispatchDeviceContextSetModelFile,
 };
 
 static const LiteRtCustomTensorBufferHandlersDef_V1 TheTensorBufferHandlers = {

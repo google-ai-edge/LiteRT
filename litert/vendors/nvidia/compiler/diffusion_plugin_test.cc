@@ -16,17 +16,27 @@
 // policy. The decisions behind it are tested without the plugin in
 // diffusion_lowering_test.
 
+#include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "litert/c/internal/litert_compiler_context.h"
 #include "litert/c/litert_common.h"
+#include "litert/c/litert_model_types.h"
+#include "litert/c/litert_op_code.h"
+#include "litert/core/model/model.h"
 #include "litert/vendors/c/litert_compiler_plugin.h"
 #include "litert/vendors/c/litert_compiler_plugin_api.h"
+#include "litert/vendors/nvidia/bytecode.h"
 #include "litert/vendors/nvidia/compiler/diffusion_lowering.h"
+#include "litert/vendors/nvidia/windows_compat.h"
+#include "tflite/schema/schema_generated.h"
 
 namespace {
 
@@ -105,6 +115,66 @@ class DiffusionPluginTest : public testing::Test {
     return version;
   }
 
+  std::vector<uint8_t> CompileSimpleAdd(const char* policy,
+                                        const char* shared_weights) {
+    ScopedEnv policy_env(kPartitionPolicyEnv, policy);
+    ScopedEnv aot_env(kAotCacheDir, nullptr);
+    ScopedEnv fp16_env("LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS", "0");
+    ScopedEnv shared_env("LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS",
+                         shared_weights);
+
+    LiteRtModelT model;
+    auto& graph = model.EmplaceSubgraph();
+    auto& lhs = graph.EmplaceTensor();
+    lhs.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 4}));
+    lhs.SetName("lhs");
+    graph.Inputs().push_back(&lhs);
+    auto& rhs = graph.EmplaceTensor();
+    rhs.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 4}));
+    rhs.SetName("rhs");
+    graph.Inputs().push_back(&rhs);
+    auto& out = graph.EmplaceTensor();
+    out.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 4}));
+    out.SetName("out");
+    graph.Outputs().push_back(&out);
+
+    auto& add = graph.EmplaceOp();
+    add.SetOpCode(kLiteRtOpCodeTflAdd);
+    tflite::BuiltinOptionsUnion options;
+    tflite::AddOptionsT add_opts;
+    add_opts.fused_activation_function = tflite::ActivationFunctionType_NONE;
+    options.Set(std::move(add_opts));
+    litert::internal::SetTflOptions(add, std::move(options));
+    litert::internal::AttachInput(&lhs, add);
+    litert::internal::AttachInput(&rhs, add);
+    litert::internal::AttachOutput(&out, add);
+
+    LiteRtCompilerPlugin plugin = nullptr;
+    EXPECT_EQ(api_->create_compiler_plugin(LrtGetCompilerContext(), &plugin,
+                                           nullptr, nullptr),
+              kLiteRtStatusOk);
+    if (plugin == nullptr) {
+      return {};
+    }
+    LiteRtCompiledResult result = nullptr;
+    EXPECT_EQ(api_->compiler_plugin_compile(plugin, nullptr, &model, &result),
+              kLiteRtStatusOk);
+    std::vector<uint8_t> bytecode;
+    if (result != nullptr) {
+      const void* data = nullptr;
+      size_t size = 0;
+      EXPECT_EQ(api_->get_compiled_result_byte_code(result, 0, &data, &size),
+                kLiteRtStatusOk);
+      if (data != nullptr && size > 0) {
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        bytecode.assign(bytes, bytes + size);
+      }
+      api_->destroy_compiled_result(result);
+    }
+    api_->destroy_compiler_plugin(plugin);
+    return bytecode;
+  }
+
   const LiteRtCompilerPluginInterface_V1* api_ = nullptr;
 };
 
@@ -161,28 +231,108 @@ TEST_F(DiffusionPluginTest, GemmShiftVariableChangesTheCacheKey) {
   EXPECT_NE(shift0, shift8);
 }
 
-TEST_F(DiffusionPluginTest, DenseWeightsVariableChangesTheCacheKey) {
-  const std::string aot_dir = testing::TempDir();
-  ScopedEnv unset_dense(litert::nvidia::kDiffusionDenseWeightsEnv, nullptr);
-  const std::string base = SdkVersion("diffusion", aot_dir.c_str());
-  std::string dense_on;
-  {
-    ScopedEnv s(litert::nvidia::kDiffusionDenseWeightsEnv, "1");
-    dense_on = SdkVersion("diffusion", aot_dir.c_str());
-  }
-  EXPECT_NE(base, dense_on);
-}
-
 TEST_F(DiffusionPluginTest, Fp16AttentionVariableChangesTheCacheKey) {
   const std::string aot_dir = testing::TempDir();
   ScopedEnv unset_attn(litert::nvidia::kDiffusionFp16AttentionEnv, nullptr);
   const std::string base = SdkVersion("diffusion", aot_dir.c_str());
+  std::string attn_off;
+  {
+    ScopedEnv s(litert::nvidia::kDiffusionFp16AttentionEnv, "0");
+    attn_off = SdkVersion("diffusion", aot_dir.c_str());
+  }
   std::string attn_on;
   {
     ScopedEnv s(litert::nvidia::kDiffusionFp16AttentionEnv, "1");
     attn_on = SdkVersion("diffusion", aot_dir.c_str());
   }
+  EXPECT_NE(base, attn_off);
   EXPECT_NE(base, attn_on);
+  EXPECT_NE(attn_off, attn_on);
+}
+
+TEST_F(DiffusionPluginTest, HybridInputsVariableChangesTheCacheKey) {
+  const std::string aot_dir = testing::TempDir();
+  ScopedEnv unset_hybrid(litert::nvidia::kDiffusionHybridInputsEnv, nullptr);
+  const std::string base = SdkVersion("diffusion", aot_dir.c_str());
+  std::string hybrid_on;
+  {
+    ScopedEnv s(litert::nvidia::kDiffusionHybridInputsEnv, "1");
+    hybrid_on = SdkVersion("diffusion", aot_dir.c_str());
+  }
+  EXPECT_NE(base, hybrid_on);
+}
+
+TEST_F(DiffusionPluginTest, FoldInt8WeightsVariableChangesTheCacheKey) {
+  const std::string aot_dir = testing::TempDir();
+  ScopedEnv unset_fold(litert::nvidia::kDiffusionFoldInt8WeightsEnv, nullptr);
+  const std::string base = SdkVersion("diffusion", aot_dir.c_str());
+  std::string fold_off;
+  {
+    ScopedEnv s(litert::nvidia::kDiffusionFoldInt8WeightsEnv, "0");
+    fold_off = SdkVersion("diffusion", aot_dir.c_str());
+  }
+  std::string fold_on;
+  {
+    ScopedEnv s(litert::nvidia::kDiffusionFoldInt8WeightsEnv, "1");
+    fold_on = SdkVersion("diffusion", aot_dir.c_str());
+  }
+  EXPECT_NE(base, fold_off);
+  EXPECT_NE(base, fold_on);
+  EXPECT_NE(fold_off, fold_on);
+}
+
+TEST_F(DiffusionPluginTest, Fp8QdqVariableChangesTheCacheKey) {
+  const std::string aot_dir = testing::TempDir();
+  ScopedEnv unset_qdq(litert::nvidia::kDiffusionFp8QdqEnv, nullptr);
+  const std::string base = SdkVersion("diffusion", aot_dir.c_str());
+  std::string qdq_on;
+  {
+    ScopedEnv s(litert::nvidia::kDiffusionFp8QdqEnv, "1");
+    qdq_on = SdkVersion("diffusion", aot_dir.c_str());
+  }
+  EXPECT_NE(base, qdq_on);
+}
+
+TEST_F(DiffusionPluginTest, Fp16ConvVariableChangesTheCacheKey) {
+  const std::string aot_dir = testing::TempDir();
+  ScopedEnv unset_conv(litert::nvidia::kDiffusionFp16ConvEnv, nullptr);
+  const std::string base = SdkVersion("diffusion", aot_dir.c_str());
+  std::string conv_on;
+  {
+    ScopedEnv s(litert::nvidia::kDiffusionFp16ConvEnv, "1");
+    conv_on = SdkVersion("diffusion", aot_dir.c_str());
+  }
+  EXPECT_NE(base, conv_on);
+}
+
+TEST_F(DiffusionPluginTest, DiffusionPolicyMarksBytecodeToShareProcessArena) {
+  const std::vector<uint8_t> diffusion_bytes =
+      CompileSimpleAdd("diffusion", nullptr);
+  ASSERT_FALSE(diffusion_bytes.empty());
+  auto diffusion_parsed = litert::nvidia::ParseTensorRtBytecode(
+      diffusion_bytes.data(), diffusion_bytes.size());
+  ASSERT_TRUE(diffusion_parsed.HasValue())
+      << diffusion_parsed.Error().Message();
+  EXPECT_TRUE(diffusion_parsed->ShareProcessArena());
+  EXPECT_EQ(diffusion_parsed->flags,
+            litert::nvidia::kTensorRtBytecodeFlagShareProcessArena);
+
+  for (const char* policy : {static_cast<const char*>(nullptr), "all"}) {
+    for (const char* shared_weights :
+         {static_cast<const char*>(nullptr), "0"}) {
+      SCOPED_TRACE(std::string(policy == nullptr ? "<unset>" : policy) +
+                   " shared=" +
+                   (shared_weights == nullptr ? "<unset>" : shared_weights));
+      const std::vector<uint8_t> bytes =
+          CompileSimpleAdd(policy, shared_weights);
+      ASSERT_FALSE(bytes.empty());
+      auto parsed =
+          litert::nvidia::ParseTensorRtBytecode(bytes.data(), bytes.size());
+      ASSERT_TRUE(parsed.HasValue()) << parsed.Error().Message();
+      EXPECT_FALSE(parsed->ShareProcessArena());
+      EXPECT_EQ(parsed->flags, 0u);
+    }
+  }
 }
 
 }  // namespace

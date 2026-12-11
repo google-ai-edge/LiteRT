@@ -52,15 +52,20 @@ using ::litert::nvidia::flux_test::Float16DequantizeNonFcGraph;
 using ::litert::nvidia::flux_test::Float16FcCase;
 using ::litert::nvidia::flux_test::Float16FullyConnectedReference;
 using ::litert::nvidia::flux_test::Fp16Bits;
+using ::litert::nvidia::flux_test::Fp8QdqFullyConnectedGraph;
+using ::litert::nvidia::flux_test::Int8PerChannelFullyConnectedGraph;
 using ::litert::nvidia::flux_test::kActivationModes;
 using ::litert::nvidia::flux_test::kActivations;
 using ::litert::nvidia::flux_test::kBlockwiseCases;
-using ::litert::nvidia::flux_test::kDenseWeights;
 using ::litert::nvidia::flux_test::kDirectFp8FcCases;
 using ::litert::nvidia::flux_test::kFloat16FcCases;
+using ::litert::nvidia::flux_test::kFoldInt8Weights;
 using ::litert::nvidia::flux_test::kFp16Attention;
+using ::litert::nvidia::flux_test::kFp16Conv;
+using ::litert::nvidia::flux_test::kFp8Qdq;
 using ::litert::nvidia::flux_test::kGemmShift;
 using ::litert::nvidia::flux_test::kGemmType;
+using ::litert::nvidia::flux_test::kHybridInputs;
 using ::litert::nvidia::flux_test::kPolicy;
 using ::litert::nvidia::flux_test::kResizeCases;
 using ::litert::nvidia::flux_test::kSquaredDifferenceCases;
@@ -391,12 +396,50 @@ TEST(FluxLoweringBuildTest, DiffusionGemmShiftBuilds) {
 TEST(FluxLoweringBuildTest, UnknownProductTypeBuildsWithTheDefault) {
   ScopedTestEnv policy(kPolicy, "diffusion");
   ScopedTestEnv activation_mode(kActivations, "0");
-  ScopedTestEnv product_type(kGemmType, "fp32");
+  ScopedTestEnv product_type(kGemmType, "fp64");
   BlockwiseFullyConnectedGraph graph(/*tokens=*/256, /*rows=*/1024,
                                      /*columns=*/2560, /*block=*/128);
   ASSERT_TRUE(graph.Supported());
   auto built = graph.Build();
   ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+}
+
+// Diagnostic LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_TYPE=fp32 builds packed
+// blockwise INT4 (block 32 and 128) without constant-folding weights to FP32,
+// and ignores shift (shift=0 and shift=8 are byte-identical).
+TEST(FluxLoweringBuildTest, DiagnosticFp32GemmTypeBuildsPackedAndIgnoresShift) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+  ScopedTestEnv gemm_env(kGemmType, "fp32");
+  for (const BlockwiseCase& c : {kBlockwiseCases[0], kBlockwiseCases[2]}) {
+    SCOPED_TRACE(c.name);
+    BlockwiseFullyConnectedGraph graph(c.tokens, c.rows, c.columns, c.block);
+    const size_t fp32_weight_bytes =
+        static_cast<size_t>(c.rows) * c.columns * sizeof(float);
+    std::vector<uint8_t> plan_0;
+    {
+      ScopedTestEnv shift_env(kGemmShift, "0");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      plan_0 = std::move(built->engine);
+    }
+    std::vector<uint8_t> plan_8;
+    {
+      ScopedTestEnv shift_env(kGemmShift, "8");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      plan_8 = std::move(built->engine);
+    }
+    EXPECT_EQ(plan_0, plan_8);
+    // Must stay packed (far below dense FP32 O*K*4 bytes).
+    EXPECT_LT(plan_0.size(), fp32_weight_bytes / 2)
+        << "plan_bytes=" << plan_0.size()
+        << " fp32_weight_bytes=" << fp32_weight_bytes;
+    std::printf("FLUX_FP32_GEMM_PLAN_BYTES case=\"%s\" plan_bytes=%zu "
+                "fp32_weight_bytes=%zu\n",
+                c.name, plan_0.size(), fp32_weight_bytes);
+    std::fflush(stdout);
+  }
 }
 
 // Blocks of 128 have no lowering under any other policy; blocks of 32 keep
@@ -678,57 +721,10 @@ TEST(FluxLoweringBuildTest, DirectFp8FullyConnectedDeclinesInvalidQuant) {
   }
 }
 
-// H1 candidate (LITERT_NVIDIA_TENSORRT_DIFFUSION_DENSE_WEIGHTS=1, default off):
-// dequantizes blockwise INT4 weights to dense FP16 on the host under diffusion
-// with FP32 activations (plan bytes ~ O*K*2); unset/0 and 16-bit activations
-// keep packed INT4.
-TEST(FluxLoweringBuildTest, DenseWeightsBuildsAtFp16Size) {
-  ScopedTestEnv policy(kPolicy, "diffusion");
-  for (const BlockwiseCase& c : {kBlockwiseCases[0], kBlockwiseCases[2]}) {
-    BlockwiseFullyConnectedGraph graph(c.tokens, c.rows, c.columns, c.block);
-    const size_t fp16_bytes =
-        static_cast<size_t>(c.rows) * c.columns * sizeof(uint16_t);
-    ScopedTestEnv act_env(kActivations, nullptr);
-
-    std::vector<uint8_t> packed_unset;
-    {
-      ScopedTestEnv dense_env(kDenseWeights, nullptr);
-      auto built = graph.Build();
-      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
-      packed_unset = std::move(built->engine);
-    }
-    {
-      ScopedTestEnv dense_env(kDenseWeights, "0");
-      auto built = graph.Build();
-      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
-      EXPECT_EQ(built->engine, packed_unset);
-    }
-    EXPECT_LT(packed_unset.size(), fp16_bytes * 3 / 4);
-
-    for (const char* gemm_type : {"fp16", "bf16"}) {
-      SCOPED_TRACE(std::string(c.name) + " dense=1 gemm=" + gemm_type);
-      ScopedTestEnv dense_env(kDenseWeights, "1");
-      ScopedTestEnv gemm_env(kGemmType, gemm_type);
-      auto built = graph.Build();
-      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
-      EXPECT_GT(built->engine.size(), fp16_bytes * 95 / 100);
-      EXPECT_LT(built->engine.size(), fp16_bytes + fp16_bytes / 4);
-    }
-
-    // 16-bit activation mode ignores DENSE_WEIGHTS=1 (stays packed).
-    {
-      ScopedTestEnv bf16_act(kActivations, "bf16");
-      ScopedTestEnv dense_env(kDenseWeights, "1");
-      auto built = graph.Build();
-      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
-      EXPECT_LT(built->engine.size(), fp16_bytes * 3 / 4);
-    }
-  }
-}
-
-// H2 candidate (LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ATTENTION=1, default
-// off): builds FP16 attention BATCH_MATMULs (QK^T, PV, and adj_y) under
-// diffusion + FP32 activations; unset/0 and constant-operand BMMs stay FP32.
+// H2 (LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ATTENTION, default on, =0 rolls
+// back): builds FP16 attention BATCH_MATMULs (QK^T, PV, and adj_y) under
+// diffusion + FP32 activations; unset is byte-identical to =1; =0 rolls back
+// to FP32; constant-operand BMMs stay FP32.
 TEST(FluxLoweringBuildTest, Fp16AttentionBatchMatmulBuilds) {
   ScopedTestEnv policy(kPolicy, "diffusion");
   ScopedTestEnv act_env(kActivations, nullptr);
@@ -748,21 +744,28 @@ TEST(FluxLoweringBuildTest, Fp16AttentionBatchMatmulBuilds) {
       unset_plan = std::move(built->engine);
     }
     {
-      ScopedTestEnv attn_env(kFp16Attention, "0");
+      ScopedTestEnv attn_env(kFp16Attention, "1");
       auto built = g->Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
       EXPECT_EQ(built->engine, unset_plan);
     }
-    for (const char* shift : {static_cast<const char*>(nullptr), "0"}) {
-      ScopedTestEnv attn_env(kFp16Attention, "1");
-      ScopedTestEnv shift_env(kGemmShift, shift);
+    {
+      ScopedTestEnv attn_env(kFp16Attention, "0");
+      auto built = g->Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_FALSE(built->engine.empty());
+      EXPECT_NE(built->engine, unset_plan);
+    }
+    {
+      ScopedTestEnv attn_env(kFp16Attention, nullptr);
+      ScopedTestEnv shift_env(kGemmShift, "0");
       auto built = g->Build();
       ASSERT_TRUE(built.HasValue()) << built.Error().Message();
       EXPECT_FALSE(built->engine.empty());
     }
   }
 
-  // Constant-operand BMM is unchanged when FP16_ATTENTION=1.
+  // Constant-operand BMM is unchanged between default and =0.
   BatchMatmulGraph const_rhs(/*heads=*/2, /*m=*/16, /*k=*/32, /*n=*/16,
                              /*adj_x=*/false, /*adj_y=*/false,
                              /*constant_rhs=*/true);
@@ -774,10 +777,383 @@ TEST(FluxLoweringBuildTest, Fp16AttentionBatchMatmulBuilds) {
     off_plan = std::move(built->engine);
   }
   {
-    ScopedTestEnv attn_env(kFp16Attention, "1");
+    ScopedTestEnv attn_env(kFp16Attention, nullptr);
     auto built = const_rhs.Build();
     ASSERT_TRUE(built.HasValue()) << built.Error().Message();
     EXPECT_EQ(built->engine, off_plan);
+  }
+}
+
+// N12 (AC C12): LITERT_NVIDIA_TENSORRT_DIFFUSION_HYBRID_INPUTS (default 0):
+// builds block 32, block 128, and INT8 per-channel FCs for both 0 and 1;
+// 0 is byte-identical to unset; N9 (FP16 const FC) and N10 (direct FP8 FC)
+// are unaffected when HYBRID_INPUTS=1.
+TEST(FluxLoweringBuildTest, HybridInputsBuildsAndLeavesNonIntegerFcsUntouched) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+
+  // Blockwise INT4: block 32 and block 128.
+  for (int32_t block : {32, 128}) {
+    SCOPED_TRACE("int4 block=" + std::to_string(block));
+    BlockwiseFullyConnectedGraph graph(/*tokens=*/16, /*rows=*/64,
+                                       /*columns=*/256, block,
+                                       /*with_bias=*/true);
+    std::vector<uint8_t> unset_plan;
+    {
+      ScopedTestEnv hybrid_env(kHybridInputs, nullptr);
+      ASSERT_TRUE(graph.Supported());
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      unset_plan = std::move(built->engine);
+    }
+    {
+      ScopedTestEnv hybrid_env(kHybridInputs, "0");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, unset_plan);
+    }
+    {
+      ScopedTestEnv hybrid_env(kHybridInputs, "1");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_FALSE(built->engine.empty());
+      EXPECT_NE(built->engine, unset_plan);
+    }
+  }
+
+  // INT8 per-channel FC.
+  {
+    Int8PerChannelFullyConnectedGraph graph(/*tokens=*/16, /*rows=*/64,
+                                            /*columns=*/256,
+                                            /*with_bias=*/true);
+    std::vector<uint8_t> unset_plan;
+    {
+      ScopedTestEnv hybrid_env(kHybridInputs, nullptr);
+      ASSERT_TRUE(graph.Supported());
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      unset_plan = std::move(built->engine);
+    }
+    {
+      ScopedTestEnv hybrid_env(kHybridInputs, "0");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, unset_plan);
+    }
+    {
+      ScopedTestEnv hybrid_env(kHybridInputs, "1");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_FALSE(built->engine.empty());
+      EXPECT_NE(built->engine, unset_plan);
+    }
+  }
+
+  // N9 (FP16 constant DEQUANTIZE -> FC) is untouched by HYBRID_INPUTS=1.
+  {
+    Float16DequantizeFullyConnectedGraph graph(/*tokens=*/16, /*rows=*/64,
+                                               /*columns=*/128);
+    std::vector<uint8_t> off_plan;
+    {
+      ScopedTestEnv hybrid_env(kHybridInputs, "0");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      off_plan = std::move(built->engine);
+    }
+    {
+      ScopedTestEnv hybrid_env(kHybridInputs, "1");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, off_plan);
+    }
+  }
+
+  // N10 (direct FP8 FC) is untouched by HYBRID_INPUTS=1.
+  {
+    DirectFp8FullyConnectedGraph graph(/*tokens=*/16, /*rows=*/64,
+                                       /*columns=*/128, /*per_channel=*/true);
+    std::vector<uint8_t> off_plan;
+    {
+      ScopedTestEnv hybrid_env(kHybridInputs, "0");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      off_plan = std::move(built->engine);
+    }
+    {
+      ScopedTestEnv hybrid_env(kHybridInputs, "1");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, off_plan);
+    }
+  }
+}
+
+// H3 (LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS, default on, =0 rolls
+// back): folds constant per-channel INT8 FC weights into exact FLOAT32
+// constants under diffusion + FP32 activations (plan bytes ~ O*K*4 vs ~ O*K
+// when =0); unset is byte-identical to =1; 16-bit activation mode ignores it;
+// composes cleanly with HYBRID_INPUTS=1.
+TEST(FluxLoweringBuildTest, FoldInt8WeightsBuildsAtFp32Size) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  constexpr int32_t kTokens = 16;
+  constexpr int32_t kRows = 1024;
+  constexpr int32_t kColumns = 1024;
+  const size_t fp32_bytes =
+      static_cast<size_t>(kRows) * kColumns * sizeof(float);
+  Int8PerChannelFullyConnectedGraph graph(kTokens, kRows, kColumns,
+                                          /*with_bias=*/true);
+
+  ScopedTestEnv act_env(kActivations, nullptr);
+  std::vector<uint8_t> unset_plan;
+  {
+    ScopedTestEnv fold_env(kFoldInt8Weights, nullptr);
+    ASSERT_TRUE(graph.Supported());
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    unset_plan = std::move(built->engine);
+  }
+  EXPECT_GT(unset_plan.size(), fp32_bytes * 95 / 100);
+  EXPECT_LT(unset_plan.size(), fp32_bytes + fp32_bytes / 4);
+
+  {
+    ScopedTestEnv fold_env(kFoldInt8Weights, "1");
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    EXPECT_EQ(built->engine, unset_plan);
+  }
+
+  {
+    ScopedTestEnv fold_env(kFoldInt8Weights, "0");
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    EXPECT_LT(built->engine.size(), fp32_bytes / 2);
+    EXPECT_NE(built->engine, unset_plan);
+  }
+
+  // Composes cleanly with HYBRID_INPUTS=1.
+  {
+    ScopedTestEnv fold_env(kFoldInt8Weights, nullptr);
+    ScopedTestEnv hybrid_env(kHybridInputs, "1");
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    EXPECT_GT(built->engine.size(), fp32_bytes * 95 / 100);
+  }
+
+  // 16-bit activation mode ignores FOLD_INT8_WEIGHTS (unset and =0 identical).
+  {
+    ScopedTestEnv bf16_act(kActivations, "bf16");
+    std::vector<uint8_t> bf16_off;
+    {
+      ScopedTestEnv fold_env(kFoldInt8Weights, "0");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      bf16_off = std::move(built->engine);
+    }
+    ScopedTestEnv fold_env(kFoldInt8Weights, nullptr);
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    EXPECT_EQ(built->engine, bf16_off);
+    EXPECT_LT(built->engine.size(), fp32_bytes / 2);
+  }
+}
+
+// N14 candidate (LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ=1, default off):
+// fuses single-consumer QUANTIZE(FP8) -> DEQUANTIZE -> FC(FP8 const) at
+// [3072, 3072] x 1536 rows (per-tensor and per-channel) under diffusion + FP32
+// activations; 0 matches unset; multi-consumer chains and 16-bit activations
+// stay unfused; NaN weights still fail at build time naming the tensor.
+TEST(FluxLoweringBuildTest, Fp8QdqFullyConnectedBuilds) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ScopedTestEnv act_env(kActivations, nullptr);
+
+  constexpr int32_t kTokens = 1536;
+  constexpr int32_t kRows = 3072;
+  constexpr int32_t kColumns = 3072;
+  const size_t fp8_bytes = static_cast<size_t>(kRows) * kColumns;
+
+  // Per-tensor FP8 weights: both unfused (unset / 0, byte-identical) and fused
+  // (FP8_QDQ=1) build cleanly on TensorRT-RTX 1.7 and 1.8.
+  {
+    SCOPED_TRACE("3072x3072x1536 per_tensor");
+    Fp8QdqFullyConnectedGraph graph(kTokens, kRows, kColumns,
+                                    /*per_channel=*/false);
+    ASSERT_TRUE(graph.AllOpsSupported());
+
+    std::vector<uint8_t> unset_plan;
+    {
+      ScopedTestEnv qdq_env(kFp8Qdq, nullptr);
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      unset_plan = std::move(built->engine);
+    }
+    {
+      ScopedTestEnv qdq_env(kFp8Qdq, "0");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_EQ(built->engine, unset_plan);
+    }
+    {
+      ScopedTestEnv qdq_env(kFp8Qdq, "1");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      EXPECT_FALSE(built->engine.empty());
+      EXPECT_NE(built->engine, unset_plan);
+      std::printf(
+          "FLUX_FP8_QDQ_PLAN_BYTES case=\"3072x3072x1536_per_tensor\" "
+          "weights_fp8_bytes=%zu unfused_bytes=%zu fused_bytes=%zu "
+          "ratio=%.3f\n",
+          fp8_bytes, unset_plan.size(), built->engine.size(),
+          static_cast<double>(built->engine.size()) /
+              static_cast<double>(fp8_bytes));
+      std::fflush(stdout);
+    }
+  }
+
+  // Per-channel FP8 weights: the fused Q/DQ topology (FP8_QDQ=1) builds
+  // cleanly at [3072, 3072] x 1536 in fp16 (default shift and shift=0) and
+  // bf16. (Unfused FP32-scale activation Q/DQ + per-channel FP8 weight DQ
+  // hits a TensorRT-RTX 1.7/1.8 Myelin exception when FP8_QDQ=0.)
+  {
+    SCOPED_TRACE("3072x3072x1536 per_channel");
+    Fp8QdqFullyConnectedGraph graph(kTokens, kRows, kColumns,
+                                    /*per_channel=*/true);
+    ASSERT_TRUE(graph.AllOpsSupported());
+    ScopedTestEnv qdq_env(kFp8Qdq, "1");
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    EXPECT_FALSE(built->engine.empty());
+    std::printf(
+        "FLUX_FP8_QDQ_PLAN_BYTES case=\"3072x3072x1536_per_channel\" "
+        "weights_fp8_bytes=%zu fused_bytes=%zu ratio=%.3f\n",
+        fp8_bytes, built->engine.size(),
+        static_cast<double>(built->engine.size()) /
+            static_cast<double>(fp8_bytes));
+    std::fflush(stdout);
+  }
+
+  // Biased, bf16 gemm type, shift=0, and 16-bit activations ignore FP8_QDQ=1.
+  {
+    Fp8QdqFullyConnectedGraph biased(/*tokens=*/64, /*rows=*/256,
+                                     /*columns=*/128, /*per_channel=*/true,
+                                     /*act_scale=*/0.25f, /*with_bias=*/true);
+    for (const char* gemm_type : {"fp16", "bf16"}) {
+      for (const char* shift : {static_cast<const char*>(nullptr), "0"}) {
+        ScopedTestEnv qdq_env(kFp8Qdq, "1");
+        ScopedTestEnv gemm_env(kGemmType, gemm_type);
+        ScopedTestEnv shift_env(kGemmShift, shift);
+        auto built = biased.Build();
+        ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      }
+    }
+    ScopedTestEnv bf16_act(kActivations, "bf16");
+    std::vector<uint8_t> bf16_off;
+    {
+      ScopedTestEnv qdq_env(kFp8Qdq, "0");
+      auto built = biased.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      bf16_off = std::move(built->engine);
+    }
+    ScopedTestEnv qdq_env(kFp8Qdq, "1");
+    auto built = biased.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    EXPECT_EQ(built->engine, bf16_off);
+  }
+
+  // Multi-consumer intermediate tensors stay unfused (byte-identical to =0).
+  for (bool extra_q : {true, false}) {
+    Fp8QdqFullyConnectedGraph multi(/*tokens=*/16, /*rows=*/64, /*columns=*/64,
+                                    /*per_channel=*/false, /*act_scale=*/0.25f,
+                                    /*with_bias=*/false, extra_q, !extra_q);
+    ASSERT_TRUE(multi.AllOpsSupported());
+    std::vector<uint8_t> off_plan;
+    {
+      ScopedTestEnv qdq_env(kFp8Qdq, "0");
+      auto built = multi.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      off_plan = std::move(built->engine);
+    }
+    ScopedTestEnv qdq_env(kFp8Qdq, "1");
+    auto built = multi.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    EXPECT_EQ(built->engine, off_plan);
+  }
+
+  // NaN weight byte still fails at build time naming the tensor under
+  // FP8_QDQ=1.
+  {
+    Fp8QdqFullyConnectedGraph nan_graph(
+        /*tokens=*/16, /*rows=*/32, /*columns=*/32, /*per_channel=*/false,
+        /*act_scale=*/0.25f, /*with_bias=*/false, /*extra_q=*/false,
+        /*extra_dq=*/false, /*inject_nan_byte=*/0x7F);
+    ScopedTestEnv qdq_env(kFp8Qdq, "1");
+    auto built = nan_graph.Build();
+    ASSERT_FALSE(built.HasValue());
+    EXPECT_THAT(built.Error().Message(), HasSubstr("weights_fp8"));
+    EXPECT_THAT(built.Error().Message(), HasSubstr("NaN"));
+  }
+}
+
+// H4 candidate (LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV=1, default off):
+// converts constant FLOAT32 CONV_2D filter/bias to FP16 on the host under
+// diffusion + FP32 activations (plan bytes shrink by ~half the filter bytes);
+// 0 is byte-identical to unset; 16-bit activation mode ignores =1; a
+// downstream FC still builds with FP32 activations restored.
+TEST(FluxLoweringBuildTest, Fp16ConvBuildsAtHalfWeightSize) {
+  ScopedTestEnv policy(kPolicy, "diffusion");
+  ConvolutionGraph graph(/*size=*/16, /*in_channels=*/256,
+                         /*out_channels=*/256);
+  const int64_t fp32_filter_bytes = 256 * 9 * 256 * sizeof(float);
+
+  ScopedTestEnv act_env(kActivations, nullptr);
+  std::vector<uint8_t> unset_plan;
+  {
+    ScopedTestEnv conv_env(kFp16Conv, nullptr);
+    ASSERT_TRUE(graph.ConvolutionSupported());
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    unset_plan = std::move(built->engine);
+  }
+  {
+    ScopedTestEnv conv_env(kFp16Conv, "0");
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    EXPECT_EQ(built->engine, unset_plan);
+  }
+  {
+    ScopedTestEnv conv_env(kFp16Conv, "1");
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    EXPECT_LT(static_cast<int64_t>(built->engine.size()) +
+                  fp32_filter_bytes / 4,
+              static_cast<int64_t>(unset_plan.size()))
+        << "fp16_conv_bytes=" << built->engine.size()
+        << " fp32_conv_bytes=" << unset_plan.size();
+  }
+
+  // Output returns to FP32: a downstream FC builds cleanly under FP16_CONV=1.
+  {
+    ConvolutionGraph with_fc(/*size=*/32, /*in_channels=*/32,
+                             /*out_channels=*/512,
+                             /*fully_connected_units=*/64);
+    ScopedTestEnv conv_env(kFp16Conv, "1");
+    auto built = with_fc.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+  }
+
+  // 16-bit activation mode ignores FP16_CONV=1.
+  {
+    ScopedTestEnv bf16_act(kActivations, "bf16");
+    std::vector<uint8_t> bf16_off;
+    {
+      ScopedTestEnv conv_env(kFp16Conv, "0");
+      auto built = graph.Build();
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      bf16_off = std::move(built->engine);
+    }
+    ScopedTestEnv conv_env(kFp16Conv, "1");
+    auto built = graph.Build();
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    EXPECT_EQ(built->engine, bf16_off);
   }
 }
 

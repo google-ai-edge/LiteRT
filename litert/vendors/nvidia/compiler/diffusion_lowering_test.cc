@@ -482,8 +482,14 @@ TEST(DiffusionGemmTypeTest, ParsesTheVariable) {
     EXPECT_TRUE(choice.is_set);
     EXPECT_TRUE(choice.recognized);
   }
+  {
+    const auto choice = ParseDiffusionGemmType("fp32");
+    EXPECT_EQ(choice.type, DiffusionGemmType::kFp32);
+    EXPECT_TRUE(choice.is_set);
+    EXPECT_TRUE(choice.recognized);
+  }
   // Anything else is not a type: the default, and the caller warns.
-  for (const char* other : {"FP16", "bf16 ", "fp32", "half", "1", "0"}) {
+  for (const char* other : {"FP16", "bf16 ", "fp64", "half", "1", "0"}) {
     const auto choice = ParseDiffusionGemmType(other);
     EXPECT_EQ(choice.type, DiffusionGemmType::kFp16) << other;
     EXPECT_FALSE(choice.is_set) << other;
@@ -500,7 +506,7 @@ TEST(DiffusionGemmTypeTest, VariableDecidesElseTheActivations) {
   EXPECT_EQ(ResolveDiffusionGemmType(unset, DiffusionActivations::kBf16),
             DiffusionGemmType::kBf16);
   // An unrecognized value behaves as unset.
-  const auto other = ParseDiffusionGemmType("fp32");
+  const auto other = ParseDiffusionGemmType("fp64");
   EXPECT_EQ(ResolveDiffusionGemmType(other, DiffusionActivations::kFloat32),
             DiffusionGemmType::kFp16);
   EXPECT_EQ(ResolveDiffusionGemmType(other, DiffusionActivations::kBf16),
@@ -514,6 +520,9 @@ TEST(DiffusionGemmTypeTest, VariableDecidesElseTheActivations) {
     EXPECT_EQ(
         ResolveDiffusionGemmType(ParseDiffusionGemmType("fp16"), activations),
         DiffusionGemmType::kFp16);
+    EXPECT_EQ(
+        ResolveDiffusionGemmType(ParseDiffusionGemmType("fp32"), activations),
+        DiffusionGemmType::kFp32);
   }
 }
 
@@ -554,8 +563,11 @@ TEST(DiffusionGemmShiftTest, AppliesOnlyToFp16ProductsWithFp32Activations) {
     EXPECT_EQ(ResolveDiffusionGemmShift(set, DiffusionGemmType::kFp16,
                                         DiffusionActivations::kFloat32),
               k);
-    // BF16 products and 16-bit activation modes ignore k.
+    // BF16/FP32 products and 16-bit activation modes ignore k.
     EXPECT_EQ(ResolveDiffusionGemmShift(set, DiffusionGemmType::kBf16,
+                                        DiffusionActivations::kFloat32),
+              0);
+    EXPECT_EQ(ResolveDiffusionGemmShift(set, DiffusionGemmType::kFp32,
                                         DiffusionActivations::kFloat32),
               0);
     EXPECT_EQ(ResolveDiffusionGemmShift(set, DiffusionGemmType::kFp16,
@@ -954,23 +966,7 @@ TEST(Fp8E4M3FnTest, DetectsNaNCodesAndDecodesAllValues) {
   }
 }
 
-TEST(DenseWeightsTest, EnabledOnlyUnderDiffusionFp32ActivationsWhenOne) {
-  EXPECT_STREQ(kDiffusionDenseWeightsEnv,
-               "LITERT_NVIDIA_TENSORRT_DIFFUSION_DENSE_WEIGHTS");
-  EXPECT_TRUE(UseDiffusionDenseWeights("diffusion", false, "1"));
-  for (const char* off :
-       {static_cast<const char*>(nullptr), "", "0", "true", "2", "1 "}) {
-    EXPECT_FALSE(UseDiffusionDenseWeights("diffusion", false, off))
-        << (off == nullptr ? "<null>" : off);
-  }
-  EXPECT_FALSE(UseDiffusionDenseWeights("diffusion", true, "1"));
-  for (const char* pol :
-       {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4"}) {
-    EXPECT_FALSE(UseDiffusionDenseWeights(pol, false, "1"));
-  }
-}
-
-TEST(DenseWeightsTest, FloatToHalfBitsRoundTripsAndTiesToEven) {
+TEST(FloatToHalfBitsTest, RoundTripsAndTiesToEven) {
   // Every non-NaN FP16 value round-trips bit-for-bit (including -0.0 and
   // subnormals).
   for (uint32_t bits = 0; bits < 0x10000; ++bits) {
@@ -1002,65 +998,7 @@ TEST(DenseWeightsTest, FloatToHalfBitsRoundTripsAndTiesToEven) {
       FloatToHalfBits(std::numeric_limits<float>::quiet_NaN()))));
 }
 
-TEST(DenseWeightsTest, DequantizesBlock32AndBlock128HandValues) {
-  auto pack = [](const std::vector<int8_t>& vals) {
-    std::vector<uint8_t> packed((vals.size() + 1) / 2, 0);
-    for (size_t i = 0; i < vals.size(); ++i) {
-      const uint8_t nib = static_cast<uint8_t>(vals[i]) & 0x0Fu;
-      packed[i / 2] |= (i % 2 == 0) ? nib : static_cast<uint8_t>(nib << 4);
-    }
-    return packed;
-  };
-  // Block 32, 2 rows x 64 cols (2 blocks per row): checks ties, negatives,
-  // and exact block boundary at k = 31 -> 32.
-  {
-    constexpr int64_t kRows = 2;
-    constexpr int64_t kCols = 64;
-    constexpr int64_t kBlock = 32;
-    std::vector<int8_t> q(kRows * kCols, 0);
-    q[0] = 1;   // row 0, blk 0: tie 1.0 + 2^-11 -> 0x3C00
-    q[1] = -8;  // row 0, blk 0: negative extreme
-    q[31] = 7;  // last element of blk 0
-    q[32] = 7;  // first element of blk 1 (different scale!)
-    q[kCols + 0] = -1;
-    q[kCols + 31] = 3;
-    q[kCols + 32] = -4;
-    const float tie_scale = 1.0f + std::ldexp(1.0f, -11);
-    const std::vector<float> scales = {tie_scale, 0.25f, 0.5f, 2.0f};
-    const auto packed = pack(q);
-    std::vector<uint16_t> out(kRows * kCols);
-    DequantizeBlockwiseInt4ToFp16(packed.data(), kRows, kCols, kBlock, scales,
-                                  out.data());
-    EXPECT_EQ(out[0], 0x3C00u);  // 1.0 + 2^-11 ties to even 1.0
-    EXPECT_EQ(out[1], FloatToHalfBits(-8.0f * tie_scale));
-    EXPECT_EQ(out[31], FloatToHalfBits(7.0f * tie_scale));
-    EXPECT_EQ(out[32], FloatToHalfBits(7.0f * 0.25f));
-    EXPECT_EQ(out[kCols + 0], FloatToHalfBits(-0.5f));
-    EXPECT_EQ(out[kCols + 31], FloatToHalfBits(1.5f));
-    EXPECT_EQ(out[kCols + 32], FloatToHalfBits(-8.0f));
-  }
-  // Block 128, 1 row x 256 cols: boundary at k = 127 -> 128.
-  {
-    constexpr int64_t kCols = 256;
-    constexpr int64_t kBlock = 128;
-    std::vector<int8_t> q(kCols, 0);
-    q[0] = -8;
-    q[127] = 5;
-    q[128] = 5;
-    q[255] = -3;
-    const std::vector<float> scales = {0.125f, 0.5f};
-    const auto packed = pack(q);
-    std::vector<uint16_t> out(kCols);
-    DequantizeBlockwiseInt4ToFp16(packed.data(), 1, kCols, kBlock, scales,
-                                  out.data());
-    EXPECT_EQ(out[0], FloatToHalfBits(-1.0f));
-    EXPECT_EQ(out[127], FloatToHalfBits(0.625f));
-    EXPECT_EQ(out[128], FloatToHalfBits(2.5f));
-    EXPECT_EQ(out[255], FloatToHalfBits(-1.5f));
-  }
-}
-
-TEST(Fp16AttentionTest, EnabledOnlyForRuntimeFp32BmmUnderDiffusionFp32Act) {
+TEST(Fp16AttentionTest, DefaultOnForRuntimeFp32BmmUnderDiffusionWithZeroOff) {
   EXPECT_STREQ(kDiffusionFp16AttentionEnv,
                "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ATTENTION");
   Fp16AttentionBatchMatmulFacts valid;
@@ -1068,21 +1006,24 @@ TEST(Fp16AttentionTest, EnabledOnlyForRuntimeFp32BmmUnderDiffusionFp32Act) {
   valid.rhs_runtime_float32 = true;
   valid.output_float32 = true;
 
-  EXPECT_TRUE(
-      UseDiffusionFp16AttentionBatchMatmul("diffusion", false, "1", valid));
-  // Switch off or unrecognized.
-  for (const char* off :
-       {static_cast<const char*>(nullptr), "", "0", "true", "2", "1 "}) {
-    EXPECT_FALSE(
-        UseDiffusionFp16AttentionBatchMatmul("diffusion", false, off, valid))
-        << (off == nullptr ? "<null>" : off);
+  for (const char* on :
+       {static_cast<const char*>(nullptr), "", "1", "true"}) {
+    EXPECT_TRUE(
+        UseDiffusionFp16AttentionBatchMatmul("diffusion", false, on, valid))
+        << (on == nullptr ? "<null>" : on);
   }
+  EXPECT_FALSE(
+      UseDiffusionFp16AttentionBatchMatmul("diffusion", false, "0", valid));
   // Other policies.
   for (const char* pol :
        {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4"}) {
+    EXPECT_FALSE(
+        UseDiffusionFp16AttentionBatchMatmul(pol, false, nullptr, valid));
     EXPECT_FALSE(UseDiffusionFp16AttentionBatchMatmul(pol, false, "1", valid));
   }
   // 16-bit activations.
+  EXPECT_FALSE(
+      UseDiffusionFp16AttentionBatchMatmul("diffusion", true, nullptr, valid));
   EXPECT_FALSE(
       UseDiffusionFp16AttentionBatchMatmul("diffusion", true, "1", valid));
   // Constant or non-FP32 operands/output.
@@ -1090,19 +1031,277 @@ TEST(Fp16AttentionTest, EnabledOnlyForRuntimeFp32BmmUnderDiffusionFp32Act) {
     auto f = valid;
     f.lhs_runtime_float32 = false;
     EXPECT_FALSE(
-        UseDiffusionFp16AttentionBatchMatmul("diffusion", false, "1", f));
+        UseDiffusionFp16AttentionBatchMatmul("diffusion", false, nullptr, f));
   }
   {
     auto f = valid;
     f.rhs_runtime_float32 = false;
     EXPECT_FALSE(
-        UseDiffusionFp16AttentionBatchMatmul("diffusion", false, "1", f));
+        UseDiffusionFp16AttentionBatchMatmul("diffusion", false, nullptr, f));
   }
   {
     auto f = valid;
     f.output_float32 = false;
     EXPECT_FALSE(
-        UseDiffusionFp16AttentionBatchMatmul("diffusion", false, "1", f));
+        UseDiffusionFp16AttentionBatchMatmul("diffusion", false, nullptr, f));
+  }
+}
+
+TEST(HybridInputsTest, EnabledOnlyUnderDiffusionFp32ActivationsWhenOne) {
+  EXPECT_STREQ(kDiffusionHybridInputsEnv,
+               "LITERT_NVIDIA_TENSORRT_DIFFUSION_HYBRID_INPUTS");
+  EXPECT_TRUE(UseDiffusionHybridInputs("diffusion", false, "1"));
+  for (const char* off :
+       {static_cast<const char*>(nullptr), "", "0", "true", "2", "1 "}) {
+    EXPECT_FALSE(UseDiffusionHybridInputs("diffusion", false, off))
+        << (off == nullptr ? "<null>" : off);
+  }
+  for (const char* pol :
+       {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4"}) {
+    EXPECT_FALSE(UseDiffusionHybridInputs(pol, false, "1"));
+  }
+  EXPECT_FALSE(UseDiffusionHybridInputs("diffusion", true, "1"));
+  // Policy toggle: unset -> diffusion -> unset.
+  EXPECT_FALSE(UseDiffusionHybridInputs(nullptr, false, "1"));
+  EXPECT_TRUE(UseDiffusionHybridInputs("diffusion", false, "1"));
+  EXPECT_FALSE(UseDiffusionHybridInputs(nullptr, false, "1"));
+}
+
+TEST(HybridInputsTest, QuantizeHybridInputRowHandlesEdgeCases) {
+  // All-zero row: rmin == rmax == 0 -> inv = 1, zp = 127, k = 0.
+  {
+    const std::vector<float> row = {0.0f, 0.0f, 0.0f, 0.0f};
+    std::vector<float> k(row.size());
+    const auto p = QuantizeHybridInputRow(row.data(), row.size(), k.data());
+    EXPECT_FLOAT_EQ(p.inv_scale, 1.0f);
+    EXPECT_FLOAT_EQ(p.scale, 1.0f);
+    EXPECT_FLOAT_EQ(p.zero_point, 127.0f);
+    for (float v : k) EXPECT_FLOAT_EQ(v, 0.0f);
+  }
+
+  // All-positive row: rmin = 0, rmax = 4 -> inv = 63.75, zp = -128.
+  {
+    const std::vector<float> row = {1.0f, 2.0f, 4.0f};
+    std::vector<float> k(row.size());
+    const auto p = QuantizeHybridInputRow(row.data(), row.size(), k.data());
+    EXPECT_FLOAT_EQ(p.inv_scale, 255.0f / 4.0f);
+    EXPECT_FLOAT_EQ(p.zero_point, -128.0f);
+    EXPECT_FLOAT_EQ(k[0], 64.0f);
+    EXPECT_FLOAT_EQ(k[1], 128.0f);
+    EXPECT_FLOAT_EQ(k[2], 255.0f);
+  }
+
+  // All-negative row: rmin = -4, rmax = 0 -> inv = 63.75, zp = 127.
+  {
+    const std::vector<float> row = {-4.0f, -2.0f, -1.0f};
+    std::vector<float> k(row.size());
+    const auto p = QuantizeHybridInputRow(row.data(), row.size(), k.data());
+    EXPECT_FLOAT_EQ(p.inv_scale, 255.0f / 4.0f);
+    EXPECT_FLOAT_EQ(p.zero_point, 127.0f);
+    EXPECT_FLOAT_EQ(k[0], -255.0f);
+    EXPECT_FLOAT_EQ(k[1], -128.0f);
+    EXPECT_FLOAT_EQ(k[2], -64.0f);
+  }
+
+  // Outlier row: one 1e4 among 0.02 values -> step ~39.2, all 0.02 round to 0.
+  {
+    std::vector<float> row(64, 0.02f);
+    row[7] = 1.0e4f;
+    std::vector<float> k(row.size());
+    const auto p = QuantizeHybridInputRow(row.data(), row.size(), k.data());
+    EXPECT_NEAR(p.scale, 1.0e4f / 255.0f, 1e-3f);
+    int zeros = 0;
+    for (size_t i = 0; i < row.size(); ++i) {
+      if (i == 7) {
+        EXPECT_FLOAT_EQ(k[i], 255.0f);
+      } else {
+        EXPECT_FLOAT_EQ(k[i], 0.0f);
+        ++zeros;
+      }
+    }
+    EXPECT_EQ(zeros, 63);
+  }
+
+  // Ties at .5 use round-half-to-even.
+  {
+    // Range [-128, 127] => inv = 1, zp = 0, exact integer steps.
+    const std::vector<float> row = {-128.0f, 127.0f, -2.5f, -1.5f,
+                                    -0.5f,   0.5f,   1.5f,  2.5f};
+    std::vector<float> k(row.size());
+    const auto p = QuantizeHybridInputRow(row.data(), row.size(), k.data());
+    EXPECT_FLOAT_EQ(p.inv_scale, 1.0f);
+    EXPECT_FLOAT_EQ(p.zero_point, 0.0f);
+    EXPECT_FLOAT_EQ(k[2], -2.0f);
+    EXPECT_FLOAT_EQ(k[3], -2.0f);
+    EXPECT_FLOAT_EQ(k[4], 0.0f);
+    EXPECT_FLOAT_EQ(k[5], 0.0f);
+    EXPECT_FLOAT_EQ(k[6], 2.0f);
+    EXPECT_FLOAT_EQ(k[7], 2.0f);
+  }
+
+  // Rows where the two zero_point branches differ after rounding:
+  // (a) err_min + err_max > 0 picks (-128 - rmin*inv) -> -102 (else -103).
+  {
+    const std::vector<float> row = {-0.01f, 0.09f};
+    std::vector<float> k(row.size());
+    const auto p = QuantizeHybridInputRow(row.data(), row.size(), k.data());
+    EXPECT_FLOAT_EQ(p.zero_point, -102.0f);
+    EXPECT_FLOAT_EQ(k[0], -26.0f);
+    EXPECT_FLOAT_EQ(k[1], 229.0f);
+  }
+  // (b) err_min + err_max <= 0 picks (127 - rmax*inv) -> 34 (else 33).
+  {
+    const std::vector<float> row = {-0.19f, 0.11f};
+    std::vector<float> k(row.size());
+    const auto p = QuantizeHybridInputRow(row.data(), row.size(), k.data());
+    EXPECT_FLOAT_EQ(p.zero_point, 34.0f);
+  }
+}
+
+TEST(FoldInt8WeightsTest, DefaultOnUnderDiffusionFp32ActivationsWithZeroOff) {
+  EXPECT_STREQ(kDiffusionFoldInt8WeightsEnv,
+               "LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS");
+  for (const char* on :
+       {static_cast<const char*>(nullptr), "", "1", "true"}) {
+    EXPECT_TRUE(UseDiffusionFoldInt8Weights("diffusion", false, on))
+        << (on == nullptr ? "<null>" : on);
+  }
+  EXPECT_FALSE(UseDiffusionFoldInt8Weights("diffusion", false, "0"));
+  for (const char* pol :
+       {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4"}) {
+    EXPECT_FALSE(UseDiffusionFoldInt8Weights(pol, false, nullptr));
+    EXPECT_FALSE(UseDiffusionFoldInt8Weights(pol, false, "1"));
+  }
+  EXPECT_FALSE(UseDiffusionFoldInt8Weights("diffusion", true, nullptr));
+  EXPECT_FALSE(UseDiffusionFoldInt8Weights("diffusion", true, "1"));
+}
+
+TEST(FoldInt8WeightsTest, DequantizePerChannelInt8ToFp32MatchesExactFormula) {
+  const std::vector<int8_t> q = {-128, -1, 0, 127, 64, -32, 15, -7};
+  const std::vector<float> scales = {0.25f, 0.125f};
+  std::vector<float> out(q.size(), 0.0f);
+  DequantizePerChannelInt8ToFp32(q.data(), /*rows=*/2, /*columns=*/4,
+                                 scales.data(), out.data());
+  EXPECT_FLOAT_EQ(out[0], -32.0f);
+  EXPECT_FLOAT_EQ(out[1], -0.25f);
+  EXPECT_FLOAT_EQ(out[2], 0.0f);
+  EXPECT_FLOAT_EQ(out[3], 31.75f);
+  EXPECT_FLOAT_EQ(out[4], 8.0f);
+  EXPECT_FLOAT_EQ(out[5], -4.0f);
+  EXPECT_FLOAT_EQ(out[6], 1.875f);
+  EXPECT_FLOAT_EQ(out[7], -0.875f);
+}
+
+TEST(Fp8QdqTest, FloatToFp8E4M3FnRoundTripsClampsAndTiesToEven) {
+  // Every non-NaN E4M3FN byte round-trips bit-for-bit (including -0.0).
+  for (uint32_t b = 0; b < 256; ++b) {
+    if ((b & 0x7Fu) == 0x7Fu) continue;
+    const float v = Fp8E4M3FnBitsToFloat(static_cast<uint8_t>(b));
+    ASSERT_EQ(FloatToFp8E4M3FnBits(v), static_cast<uint8_t>(b)) << b;
+  }
+  // Exact values from ka_fc_fp8_qdq_static (scale = 0.25):
+  EXPECT_EQ(FloatToFp8E4M3FnBits(1.0f / 0.25f), 0x48u);
+  EXPECT_EQ(FloatToFp8E4M3FnBits(0.5f / 0.25f), 0x40u);
+  // 0.265625 / 0.25 = 1.0625 (midpoint between 1.0 [even] and 1.125 [odd]).
+  EXPECT_EQ(FloatToFp8E4M3FnBits(0.265625f / 0.25f), 0x38u);
+  // 0.2734375 / 0.25 = 1.09375 -> 1.125.
+  EXPECT_EQ(FloatToFp8E4M3FnBits(0.2734375f / 0.25f), 0x39u);
+  // Midpoint between 1.125 (odd, 0x39) and 1.25 (even, 0x3A) -> 0x3A.
+  EXPECT_EQ(FloatToFp8E4M3FnBits(1.1875f), 0x3Au);
+  // Saturation clamp at +/-448 and -0.0 preservation.
+  EXPECT_EQ(FloatToFp8E4M3FnBits(300.0f / 0.25f), 0x7Eu);
+  EXPECT_EQ(FloatToFp8E4M3FnBits(-1000.0f), 0xFEu);
+  EXPECT_EQ(FloatToFp8E4M3FnBits(-0.0f), 0x80u);
+  // Subnormal ties to even: min subnormal is 2^-9, half is 2^-10.
+  EXPECT_EQ(FloatToFp8E4M3FnBits(std::ldexp(1.0f, -10)), 0x00u);
+  EXPECT_EQ(FloatToFp8E4M3FnBits(std::ldexp(1.0f, -10) + std::ldexp(1.0f, -20)),
+            0x01u);
+  EXPECT_EQ(FloatToFp8E4M3FnBits(std::ldexp(3.0f, -10)), 0x02u);
+  // Subnormal carry into normal 0x08 (2^-6).
+  EXPECT_EQ(FloatToFp8E4M3FnBits(7.5f * std::ldexp(1.0f, -9)), 0x08u);
+  // NaN maps to E4M3FN NaN encoding.
+  EXPECT_EQ(
+      FloatToFp8E4M3FnBits(std::numeric_limits<float>::quiet_NaN()) & 0x7Fu,
+      0x7Fu);
+}
+
+TEST(Fp8QdqTest, EnabledAndMatchedOnlyUnderValidSingleConsumerDiffusionChain) {
+  EXPECT_STREQ(kDiffusionFp8QdqEnv, "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ");
+  Fp8QdqActivationFacts valid;
+  valid.input_runtime_float32 = true;
+  valid.input_unquantized = true;
+  valid.quant_is_fp8 = true;
+  valid.quant_is_constant = false;
+  valid.quant_per_tensor = true;
+  valid.scale = 0.25f;
+  valid.zero_point = 0;
+  valid.dequant_output_float32 = true;
+  valid.dequant_output_unquantized = true;
+  valid.quant_uses = 1;
+  valid.dequant_uses = 1;
+  valid.quant_is_subgraph_output = false;
+  valid.dequant_is_subgraph_output = false;
+
+  EXPECT_TRUE(AcceptsFp8QdqActivation("diffusion", false, "1", valid));
+
+  // Switch off / other policies / 16-bit activations.
+  for (const char* off :
+       {static_cast<const char*>(nullptr), "", "0", "true", "2"}) {
+    EXPECT_FALSE(AcceptsFp8QdqActivation("diffusion", false, off, valid));
+  }
+  for (const char* pol :
+       {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4"}) {
+    EXPECT_FALSE(AcceptsFp8QdqActivation(pol, false, "1", valid));
+  }
+  EXPECT_FALSE(AcceptsFp8QdqActivation("diffusion", true, "1", valid));
+
+  // Invalid facts individually rejected.
+  auto reject = [&](auto mutate) {
+    auto f = valid;
+    mutate(f);
+    EXPECT_FALSE(AcceptsFp8QdqActivation("diffusion", false, "1", f));
+  };
+  reject([](auto& f) { f.input_runtime_float32 = false; });
+  reject([](auto& f) { f.input_unquantized = false; });
+  reject([](auto& f) { f.quant_is_fp8 = false; });
+  reject([](auto& f) { f.quant_is_constant = true; });
+  reject([](auto& f) { f.quant_per_tensor = false; });
+  reject([](auto& f) { f.scale = 0.0f; });
+  reject([](auto& f) { f.scale = -0.25f; });
+  reject([](auto& f) { f.scale = std::numeric_limits<float>::infinity(); });
+  reject([](auto& f) { f.scale = std::numeric_limits<float>::quiet_NaN(); });
+  reject([](auto& f) { f.zero_point = 1; });
+  reject([](auto& f) { f.dequant_output_float32 = false; });
+  reject([](auto& f) { f.dequant_output_unquantized = false; });
+  reject([](auto& f) { f.quant_uses = 2; });
+  reject([](auto& f) { f.dequant_uses = 2; });
+  reject([](auto& f) { f.quant_is_subgraph_output = true; });
+  reject([](auto& f) { f.dequant_is_subgraph_output = true; });
+}
+
+TEST(Fp16ConvTest, EnabledOnlyUnderDiffusionFp32ActivationsWhenOne) {
+  EXPECT_STREQ(kDiffusionFp16ConvEnv,
+               "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV");
+  EXPECT_TRUE(UseDiffusionFp16Conv("diffusion", false, "1"));
+  for (const char* off :
+       {static_cast<const char*>(nullptr), "", "0", "true", "2", "1 "}) {
+    EXPECT_FALSE(UseDiffusionFp16Conv("diffusion", false, off))
+        << (off == nullptr ? "<null>" : off);
+  }
+  for (const char* pol :
+       {static_cast<const char*>(nullptr), "", "all", "safe", "gemma4"}) {
+    EXPECT_FALSE(UseDiffusionFp16Conv(pol, false, "1"));
+  }
+  EXPECT_FALSE(UseDiffusionFp16Conv("diffusion", true, "1"));
+}
+
+TEST(Fp16ConvTest, ConvertFloat32ToFp16BitsMatchesFloatToHalfBits) {
+  const std::vector<float> src = {0.0f, -0.0f, 1.0f, -2.5f,
+                                  1.0f + std::ldexp(1.0f, -11), 65504.0f};
+  std::vector<uint16_t> dst(src.size(), 0);
+  ConvertFloat32ToFp16Bits(src.data(), src.size(), dst.data());
+  for (size_t i = 0; i < src.size(); ++i) {
+    EXPECT_EQ(dst[i], FloatToHalfBits(src[i])) << i;
   }
 }
 

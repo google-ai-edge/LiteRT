@@ -42,6 +42,17 @@ inline constexpr uint32_t kTensorRtBytecodeVersionWithPerLayerFeed = 7;
 // Version 7 plus, in the step feed, the token table's element width and zero
 // point: a table of centered INT2 weights (TensorRtStepFeed::table_bits).
 inline constexpr uint32_t kTensorRtBytecodeVersionWithFeedTableFormat = 8;
+// Single-engine version 1 plus a trailing uint32_t plan-flags word (not a
+// shared-weight bundle). Used only when flags != 0 so unflagged plans stay
+// byte-identical to version 1.
+inline constexpr uint32_t kTensorRtBytecodeVersionWithFlags = 9;
+
+// Plan-level flags carried in kTensorRtBytecodeVersionWithFlags bytecodes.
+// Bit 0: plain engine eligible to share the process-wide activation arena
+// instead of allocating a per-device-context activation arena.
+inline constexpr uint32_t kTensorRtBytecodeFlagShareProcessArena = 1u << 0;
+inline constexpr uint32_t kTensorRtBytecodeKnownFlags =
+    kTensorRtBytecodeFlagShareProcessArena;
 
 // Versioned POD payload behind LiteRtJitExecutable. The compiler plugin owns
 // the bytecode for the lifetime of the compiled result; dispatch reads it
@@ -318,12 +329,18 @@ struct TensorRtBytecode {
   std::vector<TensorRtRefitWeight> refit_weights;
   std::optional<TensorRtWeightStore> weight_store;
   std::optional<TensorRtStepFeed> step_feed;
+  uint32_t flags = 0;
+
+  bool ShareProcessArena() const {
+    return (flags & kTensorRtBytecodeFlagShareProcessArena) != 0;
+  }
 };
 
 Expected<std::vector<uint8_t>> PackTensorRtBytecode(
     const std::string& function_name, const std::vector<std::string>& inputs,
     const std::vector<std::string>& outputs, const void* engine_data,
-    size_t engine_size, const TensorRtLlmHead* trtllm_head = nullptr);
+    size_t engine_size, const TensorRtLlmHead* trtllm_head = nullptr,
+    uint32_t flags = 0);
 
 // Packs several stripped TensorRT plans and one deduplicated weight store into
 // a single bytecode module. LiteRT dispatch calls select an engine by their
