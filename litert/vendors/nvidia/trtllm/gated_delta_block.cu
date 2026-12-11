@@ -119,6 +119,18 @@ __device__ __forceinline__ float NormedKey(float conv_y, float scale,
   return conv_y * scale * factor;
 }
 
+// The same for the output's norm: a thread's sum of the squares of a row of
+// a value head with one more of its values, and the row's factor from the sum
+// over all of it.
+__device__ __forceinline__ float AddOutputSquare(float squares, float x) {
+  return squares + x * x;
+}
+
+__device__ __forceinline__ float OutputFactor(float squares, int32_t value_dim,
+                                              float norm_eps) {
+  return rsqrtf(squares / value_dim + norm_eps);
+}
+
 __device__ __forceinline__ float RoundToBf16(float x) {
   return __bfloat162float(__float2bfloat16_rn(x));
 }
@@ -527,6 +539,39 @@ __global__ void __launch_bounds__(kRowsThreads) FusedPrologueRowsKernel(
   }
 }
 
+// The short convolution's new state for the channels `first`, `first + step`
+// and on, in one thread: the taps - 1 rows from the valid length on of the
+// window (the old state, then the rows of conv_proj), each channel's read
+// into registers before any of it is written, so the new state may be the
+// old one's buffer.
+template <int kKept>
+__device__ __forceinline__ void FusedConvStateTail(
+    const __nv_bfloat16* conv_proj, const float* conv_state,
+    const int32_t* __restrict__ valid_len,
+    const LiteRtNvidiaFusedGatedDeltaBlockSplitParams& p, int32_t first,
+    int32_t step, float* new_conv_state) {
+  const auto& bp = p.block;
+  const size_t keys = static_cast<size_t>(bp.key_heads) * bp.key_dim;
+  const size_t values = static_cast<size_t>(bp.value_heads) * bp.value_dim;
+  const int32_t channels = static_cast<int32_t>(2 * keys + values);
+  const int32_t history = p.taps - 1;
+  int32_t valid = bp.tokens;
+  if (valid_len != nullptr) {
+    valid = min(max(valid_len[0], 0), bp.tokens);
+  }
+  for (int32_t c = first; c < channels; c += step) {
+    float kept_hist[kKept];
+    for (int32_t j = 0; j < history; ++j) {
+      kept_hist[j] =
+          FusedConvWindow(conv_proj, conv_state, p, channels, c, valid + j);
+    }
+    for (int32_t j = 0; j < history; ++j) {
+      new_conv_state[litert_nvidia_gated_delta_detail::ShortConvIndex(
+          p.channels_last, channels, history, c, j)] = kept_hist[j];
+    }
+  }
+}
+
 // grid (tokens, value_heads): gated norm reading BF16 z from zba_proj and
 // writing BF16 out with round-to-nearest-even. When kUpdateConvState
 // (tokens > 1), the token-0 CTAs also update new_conv_state in place (each
@@ -553,10 +598,10 @@ __global__ void __launch_bounds__(kThreads)
       o + (static_cast<size_t>(head) * bp.tokens + t) * bp.value_dim;
   float squares = 0.0f;
   for (int i = threadIdx.x; i < bp.value_dim; i += kThreads) {
-    squares += x[i] * x[i];
+    squares = AddOutputSquare(squares, x[i]);
   }
   squares = BlockSum(squares, scratch);
-  const float factor = rsqrtf(squares / bp.value_dim + bp.norm_eps);
+  const float factor = OutputFactor(squares, bp.value_dim, bp.norm_eps);
   const bool kept = mask == nullptr || mask[t] != 0.0f;
   const __nv_bfloat16* z = zba_proj + static_cast<size_t>(t) * p.zba_stride +
                            p.zba_offset +
@@ -571,27 +616,78 @@ __global__ void __launch_bounds__(kThreads)
   }
   if constexpr (kUpdateConvState) {
     if (t == 0) {
-      const size_t keys = static_cast<size_t>(bp.key_heads) * bp.key_dim;
-      const int32_t channels = static_cast<int32_t>(2 * keys + values);
-      const int32_t history = p.taps - 1;
-      int32_t valid = bp.tokens;
-      if (valid_len != nullptr) {
-        valid = min(max(valid_len[0], 0), bp.tokens);
-      }
-      const int32_t total_threads = bp.value_heads * kThreads;
-      for (int32_t c = head * kThreads + static_cast<int32_t>(threadIdx.x);
-           c < channels; c += total_threads) {
-        float kept_hist[kKept];
-        for (int32_t j = 0; j < history; ++j) {
-          kept_hist[j] = FusedConvWindow(conv_proj, conv_state, p, channels, c,
-                                         valid + j);
-        }
-        for (int32_t j = 0; j < history; ++j) {
-          new_conv_state[litert_nvidia_gated_delta_detail::ShortConvIndex(
-              p.channels_last, channels, history, c, j)] = kept_hist[j];
-        }
+      FusedConvStateTail<kKept>(
+          conv_proj, conv_state, valid_len, p,
+          head * kThreads + static_cast<int32_t>(threadIdx.x),
+          bp.value_heads * kThreads, new_conv_state);
+    }
+  }
+}
+
+// grid (ceil(tokens / kSegmentTokens), value_heads), a warp a block:
+// FusedEpilogueKernel<true, kKept> of a chunk of several rows, with the rows
+// of a segment of one head computed by one warp, one after another, without
+// shared memory or a barrier. Lane l has the elements l + 32 m of a row:
+// those of thread l of warp m mod 4 of that kernel's block. Each value is
+// that kernel's expression, and a row's sum of squares adds as its BlockSum
+// does: a thread's values in order, the threads of each of its four warps by
+// the same shuffles, then the warps' sums in order. So the bits are the same.
+// The warps of the first segment also write new_conv_state, a channel a
+// thread, as the blocks of row 0 of that kernel do.
+template <int kKept>
+__global__ void __launch_bounds__(kRowsThreads)
+    FusedEpilogueRowsKernel(const float* __restrict__ o,
+                            const __nv_bfloat16* conv_proj,
+                            const __nv_bfloat16* zba_proj,
+                            const float* conv_state,
+                            const float* __restrict__ norm_weight,
+                            const int32_t* __restrict__ valid_len,
+                            const float* __restrict__ mask,
+                            LiteRtNvidiaFusedGatedDeltaBlockSplitParams p,
+                            __nv_bfloat16* __restrict__ out,
+                            float* new_conv_state) {
+  const int lane = threadIdx.x;
+  const int head = blockIdx.y;
+  const auto& bp = p.block;
+  const int first = blockIdx.x * kSegmentTokens;
+  const int end = min(first + kSegmentTokens, bp.tokens);
+  const size_t values = static_cast<size_t>(bp.value_heads) * bp.value_dim;
+  for (int t = first; t < end; ++t) {
+    const float* x =
+        o + (static_cast<size_t>(head) * bp.tokens + t) * bp.value_dim;
+    // The sums of thread `lane` of each warp of FusedEpilogueKernel's block.
+    float squares[kThreads / 32] = {};
+    for (int base = lane; base < bp.value_dim; base += kThreads) {
+#pragma unroll
+      for (int w = 0; w < kThreads / 32; ++w) {
+        const int i = base + kRowsThreads * w;
+        if (i < bp.value_dim) squares[w] = AddOutputSquare(squares[w], x[i]);
       }
     }
+#pragma unroll
+    for (int w = 0; w < kThreads / 32; ++w) {
+      squares[w] = WarpSum(squares[w]);
+    }
+    const float factor =
+        OutputFactor(squares[0] + squares[1] + squares[2] + squares[3],
+                     bp.value_dim, bp.norm_eps);
+    const bool kept = mask == nullptr || mask[t] != 0.0f;
+    const __nv_bfloat16* z = zba_proj + static_cast<size_t>(t) * p.zba_stride +
+                             p.zba_offset +
+                             static_cast<size_t>(head) * bp.value_dim;
+    __nv_bfloat16* gated = out + static_cast<size_t>(t) * values +
+                           static_cast<size_t>(head) * bp.value_dim;
+    for (int i = lane; i < bp.value_dim; i += kRowsThreads) {
+      const float value = ComputeGatedOutput(
+          x[i], factor, norm_weight[i], __bfloat162float(z[i]),
+          bp.sigmoid_gate, kept);
+      gated[i] = __float2bfloat16_rn(value);
+    }
+  }
+  if (first == 0) {
+    FusedConvStateTail<kKept>(conv_proj, conv_state, valid_len, p,
+                              head * kRowsThreads + lane,
+                              bp.value_heads * kRowsThreads, new_conv_state);
   }
 }
 
@@ -761,6 +857,21 @@ extern "C" cudaError_t LiteRtNvidiaLaunchFusedGatedDeltaBlockSplit(
     FusedEpilogueKernel<false, 1><<<epilogue_grid, kThreads, 0, stream>>>(
         o, typed_conv_proj, typed_zba_proj, conv_state, norm_weight, valid_len,
         mask, p, static_cast<__nv_bfloat16*>(out), new_conv_state);
+  } else if (rows_kernels) {
+    const dim3 rows_grid((bp.tokens + kSegmentTokens - 1) / kSegmentTokens,
+                         bp.value_heads);
+    if (p.taps <= 8) {
+      FusedEpilogueRowsKernel<8><<<rows_grid, kRowsThreads, 0, stream>>>(
+          o, typed_conv_proj, typed_zba_proj, conv_state, norm_weight,
+          valid_len, mask, p, static_cast<__nv_bfloat16*>(out),
+          new_conv_state);
+    } else {
+      FusedEpilogueRowsKernel<kMaxConvTaps>
+          <<<rows_grid, kRowsThreads, 0, stream>>>(
+              o, typed_conv_proj, typed_zba_proj, conv_state, norm_weight,
+              valid_len, mask, p, static_cast<__nv_bfloat16*>(out),
+              new_conv_state);
+    }
   } else if (p.taps <= 8) {
     FusedEpilogueKernel<true, 8><<<epilogue_grid, kThreads, 0, stream>>>(
         o, typed_conv_proj, typed_zba_proj, conv_state, norm_weight, valid_len,

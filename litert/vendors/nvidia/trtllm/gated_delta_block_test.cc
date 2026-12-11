@@ -1254,6 +1254,8 @@ TEST(FusedGatedDeltaBlockTest, RowsKernelsMatchPerRowKernelsBitForBit) {
   struct Shape {
     int tokens, key_heads, value_heads, key_dim, value_dim, taps;
     int channels_last;
+    // What of the mask and valid length below, or by the shape's place.
+    int masking = -1;
   };
   std::vector<Shape> shapes;
   for (const int tokens : {2, 17, 33, 64}) {
@@ -1271,6 +1273,16 @@ TEST(FusedGatedDeltaBlockTest, RowsKernelsMatchPerRowKernelsBitForBit) {
   shapes.push_back({1024, 1, 2, 64, 32, 4, 0});
   shapes.push_back({1024, 2, 4, 128, 128, 4, 1});
   shapes.push_back({1000, 1, 2, 256, 64, 3, 1});
+  // Rows of a value head of several values per thread of a block of the
+  // kernels of a block per row, and of a count its warps do not divide.
+  shapes.push_back({40, 1, 2, 64, 288, 5, 1});
+  shapes.push_back({33, 2, 2, 128, 544, 4, 0});
+  shapes.push_back({19, 1, 3, 64, 416, 2, 1});
+  // Prefill chunks that keep every row, of rows with values for every warp of
+  // a block of those kernels: the outputs are rounded to BF16, and it takes
+  // this many for the order of a row's sum of squares to show in them.
+  shapes.push_back({1024, 2, 4, 128, 160, 4, 1, /*masking=*/0});
+  shapes.push_back({1024, 1, 4, 64, 288, 2, 0, /*masking=*/4});
   const int shape_count = static_cast<int>(shapes.size());
   for (int variant = 0; variant < shape_count; ++variant) {
     const Shape& s = shapes[variant];
@@ -1283,7 +1295,7 @@ TEST(FusedGatedDeltaBlockTest, RowsKernelsMatchPerRowKernelsBitForBit) {
         /*zba_tail=*/padded ? 12 : 0);
     FusedCase c = RandomFusedCase(sp, 1000 + 10 * variant);
     const int tokens = s.tokens;
-    switch (variant % 7) {
+    switch (s.masking >= 0 ? s.masking : variant % 7) {
       case 0:
         break;
       case 1:
