@@ -65,6 +65,12 @@ Expected<EnnManager::UniquePtr> EnnManager::Create() {
 #endif
 }
 
+EnnManager::UniquePtr EnnManager::CreateWithApi(PublicApi api) {
+  auto enn_manager = std::unique_ptr<EnnManager>(new EnnManager());
+  *enn_manager->api_ = api;
+  return enn_manager;
+}
+
 const EnnManager::PublicApi& EnnManager::Api() const { return *api_.get(); }
 
 EnnManager::~EnnManager() {
