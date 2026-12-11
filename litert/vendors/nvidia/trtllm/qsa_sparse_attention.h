@@ -134,4 +134,10 @@ extern "C" void LiteRtNvidiaSetQsaDecodeFast(int32_t enabled);
 // < 0 restores the environment variable (default on).
 extern "C" void LiteRtNvidiaSetQsaInt8DecodeRow(int32_t enabled);
 
+// Overrides the INT8 tiled fetch path for tests:
+//   0: default (4 helper warps, fast exact INT8->FP16 unpack)
+//   1: legacy (2 helper warps, scalar INT8->FP16 unpack)
+//   2: 4 helper warps, fast exact INT8->FP16 unpack
+extern "C" void LiteRtNvidiaSetQsaTileFetchForTest(int32_t mode);
+
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_QSA_SPARSE_ATTENTION_H_

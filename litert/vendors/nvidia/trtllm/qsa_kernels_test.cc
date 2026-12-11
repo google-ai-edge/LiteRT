@@ -4569,4 +4569,333 @@ TEST(QsaAttentionTest, MaskRowsIntervalMatchesDirectMaskBitForBit) {
   }
 }
 
+struct ScopedQsaTileFetch {
+  explicit ScopedQsaTileFetch(int32_t mode) {
+    LiteRtNvidiaSetQsaTileFetchForTest(mode);
+  }
+  ~ScopedQsaTileFetch() { LiteRtNvidiaSetQsaTileFetchForTest(0); }
+};
+
+TEST(QsaAttentionTest, TiledInt8UnpackExactForAll256Int8Values) {
+  ref::AttentionShape shape;
+  shape.rows = 2;
+  shape.q_heads = 1;
+  shape.kv_heads = 1;
+  shape.head_dim = 256;
+  shape.cache_len = 8;
+  shape.block_topk = 2;
+  shape.scale = 1.0f / 256.0f;
+  shape.value_columns = false;
+
+  AttentionCase c = MakeAttentionCase(shape, 2026);
+  c.cache_type = kLiteRtNvidiaQsaCacheInt8;
+  c.k_scale = 1.0f;
+  c.v_scale = 1.0f;
+  c.bool_mask = true;
+  // Token 0 holds every signed 8-bit integer [-128, 127] in K and V; token 1
+  // holds the reverse ordering so row 1 probes all 256 K values in Q*K^T.
+  for (int d = 0; d < 256; ++d) {
+    c.k[0 * 256 + d] = static_cast<float>(d - 128);
+    c.v[0 * 256 + d] = static_cast<float>(d - 128);
+    c.k[1 * 256 + d] = static_cast<float>(127 - d);
+    c.v[1 * 256 + d] = static_cast<float>(127 - d);
+  }
+  c.topk = {0, 1, 0, 1};
+  c.mask = HostMask(shape.rows, shape.cache_len);
+  // Row 0 sees only token 0 -> softmax weight is 1.0, output equals V[0].
+  c.mask.Set(0, 0, true);
+  // Row 1 sees tokens 0 and 1 -> softmax weights depend on all 256 K values.
+  c.mask.Set(1, 0, true);
+  c.mask.Set(1, 1, true);
+
+  for (int32_t int8_tiled : {1, 2}) {
+    for (int32_t q_type : {kLiteRtNvidiaQsaFloat32, kLiteRtNvidiaQsaFloat16,
+                           kLiteRtNvidiaQsaBFloat16}) {
+      c.int8_tiled = int8_tiled;
+      c.q_type = q_type;
+      std::vector<float> legacy_out, fast_out;
+      {
+        ScopedQsaTileFetch guard(1);
+        legacy_out = RunAttention(c);
+      }
+      {
+        ScopedQsaTileFetch guard(2);
+        fast_out = RunAttention(c);
+      }
+      ASSERT_EQ(fast_out.size(), legacy_out.size());
+      EXPECT_EQ(std::memcmp(fast_out.data(), legacy_out.data(),
+                            fast_out.size() * sizeof(float)),
+                0)
+          << "int8_tiled=" << int8_tiled << " q_type=" << q_type;
+      if (q_type == kLiteRtNvidiaQsaFloat32) {
+        for (int d = 0; d < 256; ++d) {
+          EXPECT_EQ(fast_out[d], static_cast<float>(d - 128))
+              << "exact int8 value d=" << d << " int8_tiled=" << int8_tiled;
+        }
+      }
+    }
+  }
+}
+
+TEST(QsaAttentionTest, TiledInt8FetchMatchesPreviousPathBitForBit) {
+  struct FetchCase {
+    int rows;
+    int q_heads;
+    int kv_heads;
+    int head_dim;
+    int cache_len;
+    int block_topk;
+    int32_t q_type;
+    int32_t int8_tiled;
+    int valid_rows;
+    bool bool_mask;
+  };
+  const FetchCase cases[] = {
+      // kDim=64 (half helpers per K/V), small cache, partly visible & hidden.
+      {2, 8, 2, 64, 64, 8, kLiteRtNvidiaQsaFloat16, 1, 2, true},
+      {16, 16, 2, 64, 67, 12, kLiteRtNvidiaQsaFloat16, 2, 13, false},
+      {17, 8, 2, 64, 4096, 64, kLiteRtNvidiaQsaBFloat16, 2, 15, true},
+      // kDim=128 (1 round per helper), splits > 1 and multi-tile.
+      {4, 16, 2, 128, 4096, 512, kLiteRtNvidiaQsaFloat16, 2, 4, true},
+      {16, 16, 2, 128, 4096, 256, kLiteRtNvidiaQsaFloat32, 2, 14, true},
+      {64, 16, 2, 128, 4096, 512, kLiteRtNvidiaQsaBFloat16, 1, 60, true},
+      // kDim=256 (2 rounds per helper), >48KB smem, splits > 1 & 64k context.
+      {2, 16, 2, 256, 64, 8, kLiteRtNvidiaQsaFloat16, 2, 2, true},
+      {4, 16, 2, 256, 4096, 512, kLiteRtNvidiaQsaFloat16, 2, 4, true},
+      {16, 16, 2, 256, 4096, 512, kLiteRtNvidiaQsaFloat16, 1, 13, true},
+      {17, 16, 2, 256, 4096, 512, kLiteRtNvidiaQsaFloat16, 2, 15, false},
+      {64, 16, 2, 256, 65536, 512, kLiteRtNvidiaQsaFloat16, 2, 61, true},
+      {16, 16, 2, 256, 65536, 512, kLiteRtNvidiaQsaBFloat16, 2, 16, true},
+  };
+  int seed = 2100;
+  for (const FetchCase& fc : cases) {
+    ++seed;
+    ref::AttentionShape shape;
+    shape.rows = fc.rows;
+    shape.q_heads = fc.q_heads;
+    shape.kv_heads = fc.kv_heads;
+    shape.head_dim = fc.head_dim;
+    shape.cache_len = fc.cache_len;
+    shape.block_topk = fc.block_topk;
+    shape.scale = 1.0f / std::sqrt(static_cast<float>(fc.head_dim));
+    shape.value_columns = false;
+
+    AttentionCase c = MakeAttentionCase(shape, seed);
+    c.q_type = fc.q_type;
+    c.cache_type = kLiteRtNvidiaQsaCacheInt8;
+    c.k_scale = 0.0079f;
+    c.v_scale = 0.0137f;
+    c.int8_tiled = fc.int8_tiled;
+    c.bool_mask = fc.bool_mask;
+    const int pos0 = fc.cache_len - fc.rows - 1;
+    c.mask.Causal(pos0, fc.valid_rows);
+    // Add a hidden key inside a visible block to exercise hidden != 0 zeroing.
+    if (pos0 >= 16) {
+      for (int r = 0; r < fc.valid_rows; ++r) {
+        c.mask.Set(r, 9, false);
+      }
+    }
+    SelectRandomBlocks(c, pos0, seed + 100);
+    if (fc.block_topk >= 4 && pos0 >= 16) {
+      c.topk[0] = 2;  // block containing hidden token 9
+    }
+
+    std::vector<float> legacy_out, fast_out, default_out;
+    {
+      ScopedQsaTileFetch guard(1);
+      legacy_out = RunAttention(c);
+    }
+    {
+      ScopedQsaTileFetch guard(2);
+      fast_out = RunAttention(c);
+    }
+    {
+      ScopedQsaTileFetch guard(0);
+      default_out = RunAttention(c);
+    }
+    const std::string what = "rows=" + std::to_string(fc.rows) +
+                             " dim=" + std::to_string(fc.head_dim) +
+                             " cache=" + std::to_string(fc.cache_len) +
+                             " tiled=" + std::to_string(fc.int8_tiled) +
+                             " q_type=" + std::to_string(fc.q_type);
+    ASSERT_EQ(fast_out.size(), legacy_out.size()) << what;
+    EXPECT_EQ(std::memcmp(fast_out.data(), legacy_out.data(),
+                          fast_out.size() * sizeof(float)),
+              0)
+        << what << " (mode 2 vs legacy)";
+    EXPECT_EQ(std::memcmp(default_out.data(), legacy_out.data(),
+                          default_out.size() * sizeof(float)),
+              0)
+        << what << " (default vs legacy)";
+  }
+}
+
+TEST(QsaAttentionTest, TiledInt8FetchWorksUnderCudaGraphCapture) {
+  ref::AttentionShape shape;
+  shape.rows = 16;
+  shape.q_heads = 16;
+  shape.kv_heads = 2;
+  shape.head_dim = 256;
+  shape.cache_len = 512;
+  shape.block_topk = 64;
+  shape.scale = 1.0f / 16.0f;
+  shape.value_columns = false;
+
+  AttentionCase c1 = MakeAttentionCase(shape, 2301);
+  c1.q_type = kLiteRtNvidiaQsaFloat16;
+  c1.cache_type = kLiteRtNvidiaQsaCacheInt8;
+  c1.k_scale = 0.008f;
+  c1.v_scale = 0.015f;
+  c1.int8_tiled = 2;
+  c1.bool_mask = true;
+  c1.mask.Causal(450, 14);
+  SelectRandomBlocks(c1, 450, 2302);
+
+  AttentionCase c2 = MakeAttentionCase(shape, 2303);
+  c2.q_type = c1.q_type;
+  c2.cache_type = c1.cache_type;
+  c2.k_scale = c1.k_scale;
+  c2.v_scale = c1.v_scale;
+  c2.int8_tiled = c1.int8_tiled;
+  c2.bool_mask = c1.bool_mask;
+  c2.mask = c1.mask;
+  c2.topk = c1.topk;
+
+  LiteRtNvidiaQsaAttentionParams params = {};
+  params.rows = shape.rows;
+  params.q_heads = shape.q_heads;
+  params.kv_heads = shape.kv_heads;
+  params.head_dim = shape.head_dim;
+  params.cache_len = shape.cache_len;
+  params.block_topk = shape.block_topk;
+  params.q_type = c1.q_type;
+  params.cache_type = c1.cache_type;
+  params.mask_type = kLiteRtNvidiaQsaMaskBool;
+  params.scale = shape.scale;
+  params.k_scale = c1.k_scale;
+  params.v_scale = c1.v_scale;
+  params.int8_tiled = c1.int8_tiled;
+  ASSERT_TRUE(LiteRtNvidiaQsaAttentionSupports(&params));
+
+  const Typed q1 = AsType(c1.q, c1.q_type);
+  const Typed k1 = AsCache(c1.k, c1.cache_type, c1.k_scale);
+  const Typed v1 = AsCache(c1.v, c1.cache_type, c1.v_scale);
+  const Typed q2 = AsType(c2.q, c2.q_type);
+  const Typed k2 = AsCache(c2.k, c2.cache_type, c2.k_scale);
+  const Typed v2 = AsCache(c2.v, c2.cache_type, c2.v_scale);
+
+  Device q_d = Upload(q1.bytes), k_d = Upload(k1.bytes), v_d = Upload(v1.bytes);
+  Device topk_d = Upload(c1.topk);
+  Device mask_d = c1.mask.Upload(true);
+  const size_t out_bytes = q1.bytes.size();
+  Device out_cap = Allocate(out_bytes), out_eager = Allocate(out_bytes);
+  const size_t work_bytes = LiteRtNvidiaQsaAttentionWorkspaceBytes(&params);
+  Device work_d = Allocate(work_bytes);
+
+  const auto capture_nodes = [&](int32_t fetch_mode,
+                                 cudaStreamCaptureMode cap_mode) -> size_t {
+    ScopedQsaTileFetch guard(fetch_mode);
+    cudaStream_t stream = nullptr;
+    EXPECT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+              cudaSuccess);
+    EXPECT_EQ(cudaStreamBeginCapture(stream, cap_mode), cudaSuccess);
+    const cudaError_t launch_err = LiteRtNvidiaLaunchQsaAttention(
+        &params, q_d.get(), k_d.get(), v_d.get(),
+        static_cast<const int32_t*>(topk_d.get()), mask_d.get(), nullptr,
+        out_cap.get(), work_d.get(), stream);
+    cudaGraph_t graph = nullptr;
+    const cudaError_t end_err = cudaStreamEndCapture(stream, &graph);
+    EXPECT_EQ(launch_err, cudaSuccess);
+    EXPECT_EQ(end_err, cudaSuccess);
+    size_t num_nodes = 0;
+    if (graph != nullptr) {
+      EXPECT_EQ(cudaGraphGetNodes(graph, nullptr, &num_nodes), cudaSuccess);
+      cudaGraphDestroy(graph);
+    }
+    cudaStreamDestroy(stream);
+    return num_nodes;
+  };
+
+  const size_t legacy_nodes = capture_nodes(1, cudaStreamCaptureModeGlobal);
+  ASSERT_GT(legacy_nodes, 0u);
+
+  for (cudaStreamCaptureMode cap_mode :
+       {cudaStreamCaptureModeGlobal, cudaStreamCaptureModeThreadLocal}) {
+    SCOPED_TRACE(cap_mode == cudaStreamCaptureModeGlobal ? "Global"
+                                                         : "ThreadLocal");
+    ScopedQsaTileFetch guard(0);
+    ASSERT_EQ(cudaMemcpy(q_d.get(), q1.bytes.data(), q1.bytes.size(),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(k_d.get(), k1.bytes.data(), k1.bytes.size(),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(v_d.get(), v1.bytes.data(), v1.bytes.size(),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+
+    // Eager run #1.
+    ASSERT_EQ(LiteRtNvidiaLaunchQsaAttention(
+                  &params, q_d.get(), k_d.get(), v_d.get(),
+                  static_cast<const int32_t*>(topk_d.get()), mask_d.get(),
+                  nullptr, out_eager.get(), work_d.get(), nullptr),
+              cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto eager1 = Download<uint8_t>(out_eager, out_bytes);
+
+    // Capture graph and check node count <= legacy.
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+              cudaSuccess);
+    ASSERT_EQ(cudaStreamBeginCapture(stream, cap_mode), cudaSuccess);
+    const cudaError_t cap_err = LiteRtNvidiaLaunchQsaAttention(
+        &params, q_d.get(), k_d.get(), v_d.get(),
+        static_cast<const int32_t*>(topk_d.get()), mask_d.get(), nullptr,
+        out_cap.get(), work_d.get(), stream);
+    cudaGraph_t graph = nullptr;
+    const cudaError_t end_err = cudaStreamEndCapture(stream, &graph);
+    ASSERT_EQ(cap_err, cudaSuccess);
+    ASSERT_EQ(end_err, cudaSuccess);
+    ASSERT_NE(graph, nullptr);
+    size_t new_nodes = 0;
+    ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &new_nodes), cudaSuccess);
+    EXPECT_LE(new_nodes, legacy_nodes);
+
+    cudaGraphExec_t exec = nullptr;
+    ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+    // Replay #1 on inputs 1.
+    ASSERT_EQ(cudaMemset(out_cap.get(), 0, out_bytes), cudaSuccess);
+    ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    EXPECT_EQ(Download<uint8_t>(out_cap, out_bytes), eager1);
+
+    // Update inputs in place with different data -> Replay #2 vs Eager #2.
+    ASSERT_EQ(cudaMemcpy(q_d.get(), q2.bytes.data(), q2.bytes.size(),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(k_d.get(), k2.bytes.data(), k2.bytes.size(),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(v_d.get(), v2.bytes.data(), v2.bytes.size(),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(LiteRtNvidiaLaunchQsaAttention(
+                  &params, q_d.get(), k_d.get(), v_d.get(),
+                  static_cast<const int32_t*>(topk_d.get()), mask_d.get(),
+                  nullptr, out_eager.get(), work_d.get(), nullptr),
+              cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto eager2 = Download<uint8_t>(out_eager, out_bytes);
+    ASSERT_NE(eager1, eager2);
+
+    ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    EXPECT_EQ(Download<uint8_t>(out_cap, out_bytes), eager2);
+
+    cudaGraphExecDestroy(exec);
+    cudaGraphDestroy(graph);
+    cudaStreamDestroy(stream);
+  }
+}
+
 }  // namespace
