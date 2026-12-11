@@ -887,6 +887,36 @@ TEST_F(CompilerAotTest, ThePerEngineAuxStreamSwitchesArePartOfTheCacheKey) {
   EXPECT_EQ(unset, sdk_version());
 }
 
+TEST_F(CompilerAotTest,
+       TheAttentionAndMoePostArenaHintSwitchesArePartOfTheCacheKey) {
+  const auto sdk_version = [&]() -> std::string {
+    LiteRtCompilerPlugin plugin = nullptr;
+    EXPECT_EQ(api_->create_compiler_plugin(LrtGetCompilerContext(), &plugin,
+                                           nullptr, nullptr),
+              kLiteRtStatusOk);
+    if (plugin == nullptr) return "";
+    const char* sdk = nullptr;
+    EXPECT_EQ(api_->get_compiler_plugin_sdk_version(plugin, &sdk),
+              kLiteRtStatusOk);
+    std::string version = sdk == nullptr ? "" : sdk;
+    api_->destroy_compiler_plugin(plugin);
+    return version;
+  };
+  for (const char* name : {
+           "LITERT_NVIDIA_MOE_POST_ARENA_HINT_NARROW",
+           "LITERT_NVIDIA_TENSORRT_FUSE_ATTENTION_TOKENS",
+           "LITERT_NVIDIA_TENSORRT_GLOBAL_DECODE_TOKENS",
+       }) {
+    SCOPED_TRACE(name);
+    ScopedTestEnv unset_guard(name, nullptr);
+    const std::string unset = sdk_version();
+    ScopedTestEnv disabled_guard(name, "0");
+    const std::string disabled = sdk_version();
+    EXPECT_FALSE(unset.empty());
+    EXPECT_NE(unset, disabled);
+  }
+}
+
 TEST_F(CompilerAotTest, ReadOnlyValueCacheOptionsAreCanonicalAndValidated) {
   std::vector<std::string> sdk_versions;
   for (const auto& names : std::vector<std::vector<std::string>>{
