@@ -84,6 +84,11 @@ struct SharedConstTensor {
   Tensor<Linear, DataType::kInt32> weights_sum_i;
   std::optional<uint32_t> scale_global_tensor_id;
   std::optional<uint32_t> zero_point_global_tensor_id;
+  // Zero points of blockwise v2 weights as the additive offsets
+  // `-scale * zero_point` that ML Drift's int8 convolution dequantization
+  // expects (`w = q * scale + offset`). Set once a consumer runs as an int8
+  // convolution.
+  std::optional<uint32_t> conv_zero_point_global_tensor_id;
   std::optional<uint32_t> weights_sum_i_global_tensor_id;
 
   // Consumer representation mode recorded on first registration so a later
@@ -378,15 +383,42 @@ class SharedMemoryManager {
       const TfLiteTensor& tflite_tensor, const OHWI& shape, bool oi_transposed,
       SharedConstTensor& shared_tensor);
 
-  // Converts a blockwise v2 scale or zero point `param` tensor to the layout
-  // expected by quantized FullyConnected kernels, uploads it, and adds it as an
-  // input of every consumer in `weight_consumers`.
-  absl::Status AddBlockwiseV2QuantizationParam(
-      const TfLiteTensor& tflite_tensor, const TfLiteTensor& param,
-      const ::litert::ml_drift::BlockwiseV2WeightsInfo& info, bool is_scale,
-      const std::vector<uint32_t>& weight_consumers, DataType data_type,
-      absl::flat_hash_map<ValueId, GlobalId>* external_tensors,
-      std::optional<uint32_t>& param_global_id);
+  // Uploads the blockwise v2 scales or zero points `values`, in the layout
+  // expected by quantized FullyConnected kernels, and returns their global id.
+  absl::StatusOr<uint32_t> CreateBlockwiseV2QuantizationParam(
+      Tensor<OHWI, DataType::kFloat32> values, DataType data_type);
+
+  // Returns true if the static op/weight/device preconditions allow running
+  // `consumer_op_id` over the blockwise v2 weights as an int8 convolution
+  // (independent of spatial token count).
+  bool SupportsInt8Convolution(
+      const ::litert::ml_drift::BlockwiseV2WeightsInfo& info,
+      uint32_t consumer_op_id, bool is_streamed) const;
+
+  // Returns true if ML Drift runs the quantized FullyConnected `consumer_op_id`
+  // over the blockwise v2 weights as an int8 convolution once it is given
+  // weights_sum_i.
+  bool RunsAsInt8Convolution(
+      const ::litert::ml_drift::BlockwiseV2WeightsInfo& info,
+      uint32_t consumer_op_id, bool is_streamed) const;
+
+  // Ensures `conv_zero_point_global_tensor_id` and
+  // `weights_sum_i_global_tensor_id` are populated for `shared_tensor` (from
+  // `serialization_cache_` or host weights). Returns false without mutating
+  // tensor IDs if neither cached nor host weights are available.
+  absl::StatusOr<bool> EnsureBlockwiseV2Int8ConvParams(
+      const TfLiteTensor& tflite_tensor,
+      const ::litert::ml_drift::BlockwiseV2Params& params,
+      const ::litert::ml_drift::BlockwiseV2WeightsInfo& info,
+      SharedConstTensor& shared_tensor);
+
+  // Adds the scales and zero points of the blockwise v2 `tflite_tensor` weights
+  // as inputs of `consumer_op_id`. A consumer that runs as an int8 convolution
+  // gets the zero points as additive offsets, followed by weights_sum_i.
+  absl::Status BindBlockwiseV2QuantizationParams(
+      const TfLiteTensor& tflite_tensor, uint32_t consumer_op_id,
+      bool is_streamed, SharedConstTensor& shared_tensor,
+      absl::flat_hash_map<ValueId, GlobalId>* external_tensors);
 
   // Creates scale and zero point tensors for N-D blockwise quantized weights
   // (kTfLiteBlockwiseQuantizationV2), whose zero points may be fractional.
@@ -394,7 +426,7 @@ class SharedMemoryManager {
       uint32_t global_tensor_id, const TfLiteTensor& tflite_tensor,
       absl::flat_hash_map<ValueId, GlobalId>* external_tensors,
       const std::vector<uint32_t>& weight_consumers, DataType data_type,
-      bool oi_transposed = true);
+      bool is_streamed, bool oi_transposed = true);
 
   // Creates a linear tensor with a given shape, adds it to the graph and sets
   // the memory provided by the data pointer.

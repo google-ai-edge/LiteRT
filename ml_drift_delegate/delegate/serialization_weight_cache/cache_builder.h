@@ -63,7 +63,11 @@ inline constexpr size_t kMaxSupportedSubgraphs = 100;
 // When reading a cache file, the cache should be rejected if `version`
 // doesn't match `kVersion`.
 struct MLDriftCacheHeader {
-  enum : uint64_t { kInvalidHeader = 0, kVersion = 3 };
+  // v4 was written by builds with a weight-cache identifier change that was
+  // rolled back; skipping it makes those caches rebuild rather than be read.
+  // v5: blockwise v2 INT2 weights add conv offset zero-point and weights_sum_i
+  // cache entries.
+  enum : uint64_t { kInvalidHeader = 0, kVersion = 5 };
   // The version of the cache file header. If this doesn't match
   // `kVersion` then the cache file needs to be rebuilt.
   uint64_t version;
