@@ -365,6 +365,7 @@ EXPORTS
   LiteRtPushOp
   LiteRtRegisterAccelerator
   LiteRtRegisterTensorBufferHandlers
+  LiteRtRegisterTensorBufferHandlersWithCopy
   LiteRtResetProfiler
   LiteRtRunCompiledModel
   LiteRtRunCompiledModelAsync
