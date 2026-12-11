@@ -17,6 +17,7 @@
 export * from './litert_web';
 export {getGlobalLiteRt, getGlobalLiteRtPromise, LiteRtNotLoadedError} from './global_litert';
 export * from './tensor';
+export {type ImageToTensorOptions, type PixelInput, type RawPixelData, type TensorToImageOptions} from './image_utils';
 export {type CompileOptions} from './model_types';
 export {CompiledModel} from './compiled_model';
 export {AuthoredModel, type PlaceholderSpec, type TensorFunction} from './authored_model';
