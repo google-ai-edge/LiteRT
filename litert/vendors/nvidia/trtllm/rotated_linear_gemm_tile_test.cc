@@ -89,6 +89,18 @@ class ScopedSmCount {
   ScopedSmCount& operator=(const ScopedSmCount&) = delete;
 };
 
+class ScopedMaxBlocksPerSm {
+ public:
+  explicit ScopedMaxBlocksPerSm(int32_t blocks) {
+    LiteRtNvidiaSetRotatedLinearGemmMaxBlocksPerSmForTest(blocks);
+  }
+  ~ScopedMaxBlocksPerSm() {
+    LiteRtNvidiaSetRotatedLinearGemmMaxBlocksPerSmForTest(0);
+  }
+  ScopedMaxBlocksPerSm(const ScopedMaxBlocksPerSm&) = delete;
+  ScopedMaxBlocksPerSm& operator=(const ScopedMaxBlocksPerSm&) = delete;
+};
+
 class Rng {
  public:
   explicit Rng(uint32_t seed) : state_(seed * 2654435761u + 0x9e3779b9u) {
@@ -379,6 +391,7 @@ void CaptureGemmKernelFuncs(const GroupCase& g, const DeviceGroup& dev,
 constexpr int32_t kGeometries[] = {
     kLiteRtNvidiaRotatedLinearGemmGeometryLegacy,
     kLiteRtNvidiaRotatedLinearGemmGeometryUniform,
+    kLiteRtNvidiaRotatedLinearGemmGeometryTwoBlocksPerSm,
 };
 
 TEST(RotatedLinearGemmTileTest, GeometryGraphCaptureFirstLaunch) {
@@ -589,6 +602,64 @@ TEST(RotatedLinearGemmTileTest, GeometriesMatchLegacyBitForBit) {
   }
 }
 
+TEST(RotatedLinearGemmTileTest, GeometryFallsBackWhenOccupancyIsOne) {
+  SKIP_WITHOUT_DEVICE();
+  constexpr int32_t kRows = 128;
+  constexpr int32_t kInput = 256;
+  for (const int32_t bits : {2, 4, 8}) {
+    SCOPED_TRACE(::testing::Message() << "bits=" << bits);
+    Rng rng(3100u + static_cast<uint32_t>(bits));
+    GroupCase g;
+    g.rows = kRows;
+    g.input_size = kInput;
+    g.keys.push_back(MakeKey(kRows, kInput, &rng));
+    g.members.push_back(
+        MakeMember(0, bits, 130, kInput, bits == 2, 0, 1, &rng));
+    g.members.push_back(MakeMember(0, bits, 17, kInput, false, 1, 2, &rng));
+    g.outputs.push_back({133, false});
+    g.outputs.push_back({21, true});
+    DeviceGroup dev;
+    ASSERT_NO_FATAL_FAILURE(UploadGroup(g, &dev));
+
+    Buffers legacy;
+    ASSERT_NO_FATAL_FAILURE(RunGroup(
+        g, dev, kLiteRtNvidiaRotatedLinearGemmGeometryLegacy, &legacy));
+
+    std::vector<void*> funcs_uniform;
+    std::vector<void*> funcs_two_block;
+    ASSERT_NO_FATAL_FAILURE(CaptureGemmKernelFuncs(
+        g, dev, kLiteRtNvidiaRotatedLinearGemmGeometryUniform, &funcs_uniform));
+    ASSERT_NO_FATAL_FAILURE(CaptureGemmKernelFuncs(
+        g, dev, kLiteRtNvidiaRotatedLinearGemmGeometryTwoBlocksPerSm,
+        &funcs_two_block));
+    ASSERT_EQ(funcs_uniform.size(), 1u);
+    ASSERT_EQ(funcs_two_block.size(), 1u);
+    EXPECT_NE(funcs_two_block[0], funcs_uniform[0]);
+
+    {
+      const ScopedMaxBlocksPerSm force_one(1);
+      std::vector<void*> funcs_fallback;
+      ASSERT_NO_FATAL_FAILURE(CaptureGemmKernelFuncs(
+          g, dev, kLiteRtNvidiaRotatedLinearGemmGeometryTwoBlocksPerSm,
+          &funcs_fallback));
+      ASSERT_EQ(funcs_fallback.size(), 1u);
+      EXPECT_EQ(funcs_fallback[0], funcs_uniform[0]);
+
+      Buffers got;
+      ASSERT_NO_FATAL_FAILURE(RunGroup(
+          g, dev, kLiteRtNvidiaRotatedLinearGemmGeometryTwoBlocksPerSm, &got));
+      ASSERT_NO_FATAL_FAILURE(ExpectSameBuffers(legacy, got));
+    }
+
+    std::vector<void*> funcs_restored;
+    ASSERT_NO_FATAL_FAILURE(CaptureGemmKernelFuncs(
+        g, dev, kLiteRtNvidiaRotatedLinearGemmGeometryTwoBlocksPerSm,
+        &funcs_restored));
+    ASSERT_EQ(funcs_restored.size(), 1u);
+    EXPECT_EQ(funcs_restored[0], funcs_two_block[0]);
+  }
+}
+
 // Extracts only the GEMM kernel node(s) of a group launch into a standalone
 // CUDA graph (codes prepared once ahead of timing) and reports average us per
 // launch over `iterations` replays.
@@ -706,10 +777,17 @@ TEST(RotatedLinearGemmTileTest, TimesGemmShapes) {
       {"I=512  O=2048 INT8", 512, 1, {{0, 8, 2048}}},
       {"I=2048 O=8192 INT2", 2048, 1, {{0, 2, 8192}}},
   };
+  int device = 0;
+  cudaDeviceProp prop = {};
+  if (cudaGetDevice(&device) == cudaSuccess) {
+    static_cast<void>(cudaGetDeviceProperties(&prop, device));
+  }
   std::printf(
-      "\n[RotatedLinearGemmTile] GEMM-only (codes prepared once), rows=%d, "
-      "us per launch (%d launches):\n",
-      kRows, kIterations);
+      "\n[RotatedLinearGemmTile] GEMM-only (codes prepared once), device=%s "
+      "(sm_%d%d, %d SMs, %zu KB smem/SM), rows=%d, us per launch (%d "
+      "launches):\n",
+      prop.name, prop.major, prop.minor, prop.multiProcessorCount,
+      prop.sharedMemPerMultiprocessor / 1024, kRows, kIterations);
   uint32_t seed = 5100u;
   for (const BenchCase& b : benches) {
     Rng rng(++seed);
@@ -734,8 +812,10 @@ TEST(RotatedLinearGemmTileTest, TimesGemmShapes) {
       ASSERT_NO_FATAL_FAILURE(
           TimeGemmOnly(g, dev, kGeometries[gi], kIterations, &us[gi]));
     }
-    std::printf("%-42s  legacy(0)=%7.1f  uniform(1)=%7.1f (%.2fx)\n", b.name,
-                us[0], us[1], us[1] / us[0]);
+    std::printf(
+        "%-42s  legacy(0)=%7.1f  uniform(1)=%7.1f (%.2fx)  2cta(2)=%7.1f "
+        "(%.2fx)\n",
+        b.name, us[0], us[1], us[1] / us[0], us[2], us[2] / us[0]);
   }
 }
 

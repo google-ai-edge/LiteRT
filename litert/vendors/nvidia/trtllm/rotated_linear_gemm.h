@@ -205,6 +205,9 @@ enum LiteRtNvidiaRotatedLinearGemmGeometry : int32_t {
   // batches ((rows / 128) * tiles <= SM count) stay on the combined kernel,
   // larger mixed-width batches split into one uniform launch per width.
   kLiteRtNvidiaRotatedLinearGemmGeometryUniform = 1,
+  // Per-width 2-CTA/SM stage geometry (INT4 64x3, INT2 128x2, INT8 64x2);
+  // falls back to Uniform if device occupancy is < 2 active blocks per SM.
+  kLiteRtNvidiaRotatedLinearGemmGeometryTwoBlocksPerSm = 2,
 };
 
 // Which geometry the GEMM launches run: Legacy (0) unless the environment has
@@ -217,5 +220,10 @@ extern "C" void LiteRtNvidiaSetRotatedLinearGemmGeometryForTest(int32_t mode);
 // split rule in tests: > 0 forces `sm_count`; <= 0 restores the device count.
 extern "C" void LiteRtNvidiaSetRotatedLinearGemmSmCountForTest(
     int32_t sm_count);
+
+// Overrides the active-blocks-per-SM occupancy queried for 2-CTA/SM GEMM
+// kernels in tests: > 0 forces `blocks`; <= 0 restores the device query.
+extern "C" void LiteRtNvidiaSetRotatedLinearGemmMaxBlocksPerSmForTest(
+    int32_t blocks);
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_ROTATED_LINEAR_GEMM_H_
