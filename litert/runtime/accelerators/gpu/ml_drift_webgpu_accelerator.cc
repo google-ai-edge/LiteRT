@@ -114,13 +114,12 @@ class GpuWebGpuAccelerator {
 // This object is used by the LiteRT environment constructor and the
 // object name is looked up by dlsym().
 extern "C" const LiteRtAcceleratorDef LiteRtAcceleratorImpl = {
-    .abi_header =
-        {
-            .struct_size = sizeof(LiteRtAcceleratorDefV1),
-            .major_version = 1,
-            .minor_version = 0,
-            .reserved = 0,
-        },
+    .abi_header = {
+        .struct_size = sizeof(LiteRtAcceleratorDefV1),
+        .major_version = 1,
+        .minor_version = 1,
+        .reserved = 0,
+    },
     .get_name = GpuWebGpuAccelerator::GetName,
     .get_version = GpuWebGpuAccelerator::GetVersion,
     .get_hardware_support = GpuWebGpuAccelerator::GetHardwareSupport,
@@ -129,28 +128,33 @@ extern "C" const LiteRtAcceleratorDef LiteRtAcceleratorImpl = {
     .create_delegate = GpuWebGpuAccelerator::CreateDelegate,
     .start_metrics_collection = litert::ml_drift::StartMetricsCollection,
     .stop_metrics_collection = litert::ml_drift::StopMetricsCollection,
-    .buffer_handlers =
-        {
-            .create_func = LiteRtCreateWebGpuMemory,
-            .destroy_func = LiteRtDestroyWebGpuMemory,
-            .lock_func = LiteRtLockWebGpuMemory,
-            .unlock_func = LiteRtUnlockWebGpuMemory,
-            .clear_func = LiteRtClearWebGpuMemory,
-            .import_func = LiteRtImportWebGpuMemory,
-            .device_tag = kLiteRtEnvOptionTagWebGpuDevice,
-            .queue_tag = kLiteRtEnvOptionTagWebGpuQueue,
-            .num_supported_buffer_types = 7,
-            .supported_buffer_types =
-                {
-                    kLiteRtTensorBufferTypeWebGpuBuffer,
-                    kLiteRtTensorBufferTypeWebGpuBufferFp16,
-                    kLiteRtTensorBufferTypeWebGpuTexture,
-                    kLiteRtTensorBufferTypeWebGpuTextureFp16,
-                    kLiteRtTensorBufferTypeWebGpuImageBuffer,
-                    kLiteRtTensorBufferTypeWebGpuImageBufferFp16,
-                    kLiteRtTensorBufferTypeWebGpuBufferPacked,
-                },
+    .buffer_handlers = {
+        .abi_header = {
+            .struct_size = sizeof(LiteRtAcceleratorDefV1::buffer_handlers),
+            .major_version = 1,
+            .minor_version = 1,
+            .reserved = 0,
         },
+        .create_func = LiteRtCreateWebGpuMemory,
+        .destroy_func = LiteRtDestroyWebGpuMemory,
+        .lock_func = LiteRtLockWebGpuMemory,
+        .unlock_func = LiteRtUnlockWebGpuMemory,
+        .clear_func = LiteRtClearWebGpuMemory,
+        .import_func = LiteRtImportWebGpuMemory,
+        .device_tag = kLiteRtEnvOptionTagWebGpuDevice,
+        .queue_tag = kLiteRtEnvOptionTagWebGpuQueue,
+        .num_supported_buffer_types = 7,
+        .supported_buffer_types = {
+            kLiteRtTensorBufferTypeWebGpuBuffer,
+            kLiteRtTensorBufferTypeWebGpuBufferFp16,
+            kLiteRtTensorBufferTypeWebGpuTexture,
+            kLiteRtTensorBufferTypeWebGpuTextureFp16,
+            kLiteRtTensorBufferTypeWebGpuImageBuffer,
+            kLiteRtTensorBufferTypeWebGpuImageBufferFp16,
+            kLiteRtTensorBufferTypeWebGpuBufferPacked,
+        },
+        .copy_func = LiteRtCopyWebGpuMemory,
+    },
 };
 
 #if defined(LITERT_USE_STATIC_LINKED_GPU_ACCELERATOR)
