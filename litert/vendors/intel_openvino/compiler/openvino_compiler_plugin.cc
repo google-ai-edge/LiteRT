@@ -69,6 +69,7 @@
 #include "litert/vendors/intel_openvino/compiler/encoded_weights_store.h"
 #include "litert/vendors/intel_openvino/compiler/global_graph.h"
 #include "litert/vendors/intel_openvino/compiler/graph_iterator.h"
+#include "litert/vendors/intel_openvino/compiler/npudsl_compiler.h"
 #include "litert/vendors/intel_openvino/compiler/openvino_compile_context.h"
 #include "litert/vendors/intel_openvino/compiler/openvino_soc_config.h"
 #include "litert/vendors/intel_openvino/compiler/weight_bank.h"
@@ -565,6 +566,14 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
                                            LiteRtOpList selected_ops) {
   litert::compiler::Subgraph graph(compiler_plugin->ctx(), subgraph);
 
+  // When NPUDSL_MODELS is set and this is an LLM prefill/decode subgraph,
+  // outline the entire subgraph as one DISPATCH_OP for the NPU DSL runtime.
+  LiteRtStatus npudsl_status = kLiteRtStatusOk;
+  if (litert::openvino::npudsl::TryPartition(graph, selected_ops,
+                                             &npudsl_status)) {
+    return npudsl_status;
+  }
+
   // Check if any subgraph input has dims.size() >= 6.
   auto subgraph_inputs = graph.Inputs();
   for (size_t i = 0; i < subgraph_inputs.size(); ++i) {
@@ -601,6 +610,15 @@ LiteRtStatus LiteRtCompilerPluginCompile(
     const auto num_partitions = model.NumSubgraphs();
 
     auto result = std::make_unique<LiteRtCompiledResultT>();
+    LiteRtStatus npudsl_status = kLiteRtStatusOk;
+    if (litert::openvino::npudsl::TryCompile(model, &result->byte_code,
+                                             &result->graph_names,
+                                             &npudsl_status)) {
+      if (npudsl_status != kLiteRtStatusOk) return npudsl_status;
+      *compiled_result = result.release();
+      return kLiteRtStatusOk;
+    }
+
     result->byte_code.resize(num_partitions);
     result->graph_names.resize(num_partitions);
     auto tflite_fe =

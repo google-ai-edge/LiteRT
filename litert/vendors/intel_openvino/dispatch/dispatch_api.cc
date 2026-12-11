@@ -40,6 +40,7 @@
 #include "litert/vendors/c/litert_dispatch_api.h"
 #include "litert/vendors/intel_openvino/dispatch/device_context.h"
 #include "litert/vendors/intel_openvino/dispatch/invocation_context.h"
+#include "litert/vendors/intel_openvino/dispatch/npudsl_dispatch.h"
 #include "absl/strings/str_format.h"  // from @com_google_absl
 #include "litert/vendors/intel_openvino/dispatch/openvino_tensor_buffer.h"
 #include "litert/vendors/intel_openvino/openvino_version_info.h"
@@ -265,6 +266,7 @@ LiteRtStatus DispatchDeviceContextCreate(
 // objects.
 LiteRtStatus DispatchDeviceContextDestroy(
     LiteRtDispatchDeviceContext device_context) {
+  npudsl::OnDeviceContextDestroyed(device_context);
   delete device_context;
   return kLiteRtStatusOk;
 }
@@ -276,6 +278,10 @@ LiteRtStatus DispatchGetInputRequirements(
     LiteRtDispatchInvocationContext invocation_context, int input_index,
     const LiteRtRankedTensorType* tensor_type,
     LiteRtTensorBufferRequirements* tensor_buffer_requirements) {
+  if (npudsl::Owns(invocation_context)) {
+    return npudsl::GetRequirements(invocation_context, tensor_type,
+                                   tensor_buffer_requirements);
+  }
   if (auto result =
           invocation_context->GetInputRequirements(input_index, *tensor_type);
       result) {
@@ -295,6 +301,10 @@ LiteRtStatus DispatchGetOutputRequirements(
     LiteRtDispatchInvocationContext invocation_context, int output_index,
     const LiteRtRankedTensorType* tensor_type,
     LiteRtTensorBufferRequirements* tensor_buffer_requirements) {
+  if (npudsl::Owns(invocation_context)) {
+    return npudsl::GetRequirements(invocation_context, tensor_type,
+                                   tensor_buffer_requirements);
+  }
   if (auto result =
           invocation_context->GetOutputRequirements(output_index, *tensor_type);
       result) {
@@ -322,6 +332,8 @@ LiteRtStatus DispatchRegisterTensorBuffer(
       return status.Error().Status();
     } else {
       *tensor_buffer_handle = *status;
+      npudsl::OnTensorBufferRegistered(device_context, tensor_buffer,
+                                       *tensor_buffer_handle);
       return kLiteRtStatusOk;
     }
   } catch (const ov::Exception& e) {
@@ -339,6 +351,7 @@ LiteRtStatus DispatchRegisterTensorBuffer(
 LiteRtStatus DispatchUnregisterTensorBuffer(
     LiteRtDispatchDeviceContext device_context,
     LiteRtTensorBufferHandle tensor_buffer_handle) {
+  npudsl::OnTensorBufferUnregistered(device_context, tensor_buffer_handle);
   try {
     if (auto status =
             device_context->UnregisterTensorBuffer(tensor_buffer_handle);
@@ -366,6 +379,12 @@ LiteRtStatus DispatchInvocationContextCreate(
     const LiteRtMemBuffer* exec_bytecode_buffer, const char* function_name,
     int num_inputs, int num_outputs,
     LiteRtDispatchInvocationContext* invocation_context) {
+  // NPU DSL packages run on the NPU DSL library, before anything of OpenVINO
+  if (npudsl::IsNpuDslBytecode(exec_bytecode_buffer)) {
+    return npudsl::InvocationContextCreate(
+        runtime_context, device_context, exec_bytecode_buffer, function_name,
+        num_inputs, num_outputs, invocation_context);
+  }
   try {
     auto context = LiteRtDispatchInvocationContextT::Create(
         *device_context, exec_type, exec_bytecode_buffer, function_name,
@@ -387,6 +406,9 @@ LiteRtStatus DispatchInvocationContextCreate(
 
 LiteRtStatus DispatchInvocationContextDestroy(
     LiteRtDispatchInvocationContext invocation_context) {
+  if (npudsl::Owns(invocation_context)) {
+    return npudsl::InvocationContextDestroy(invocation_context);
+  }
   delete invocation_context;
   return kLiteRtStatusOk;
 }
@@ -397,6 +419,9 @@ LiteRtStatus DispatchInvocationContextSetSchedulingInfo(
   if (invocation_context == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
   }
+  if (npudsl::Owns(invocation_context)) {
+    return kLiteRtStatusOk;   // one NPU DSL launch at a time: nothing to schedule
+  }
   invocation_context->SetSchedulingInfo(scheduling_info);
   return kLiteRtStatusOk;
 }
@@ -404,6 +429,10 @@ LiteRtStatus DispatchInvocationContextSetSchedulingInfo(
 LiteRtStatus DispatchAttachInput(
     LiteRtDispatchInvocationContext invocation_context, int graph_input_index,
     LiteRtTensorBufferHandle tensor_buffer_handle) {
+  if (npudsl::Owns(invocation_context)) {
+    return npudsl::AttachInput(invocation_context, graph_input_index,
+                               tensor_buffer_handle);
+  }
   try {
     if (auto status = invocation_context->AttachInput(graph_input_index,
                                                       tensor_buffer_handle);
@@ -423,6 +452,10 @@ LiteRtStatus DispatchAttachInput(
 LiteRtStatus DispatchAttachOutput(
     LiteRtDispatchInvocationContext invocation_context, int graph_output_index,
     LiteRtTensorBufferHandle tensor_buffer_handle) {
+  if (npudsl::Owns(invocation_context)) {
+    return npudsl::AttachOutput(invocation_context, graph_output_index,
+                                tensor_buffer_handle);
+  }
   try {
     if (auto status = invocation_context->AttachOutput(graph_output_index,
                                                        tensor_buffer_handle);
@@ -442,6 +475,10 @@ LiteRtStatus DispatchAttachOutput(
 LiteRtStatus DispatchDetachInput(
     LiteRtDispatchInvocationContext invocation_context, int graph_input_index,
     LiteRtTensorBufferHandle tensor_buffer_handle) {
+  if (npudsl::Owns(invocation_context)) {
+    return npudsl::DetachInput(invocation_context, graph_input_index,
+                               tensor_buffer_handle);
+  }
   if (auto status = invocation_context->DetachInput(graph_input_index,
                                                     tensor_buffer_handle);
       !status) {
@@ -455,6 +492,10 @@ LiteRtStatus DispatchDetachInput(
 LiteRtStatus DispatchDetachOutput(
     LiteRtDispatchInvocationContext invocation_context, int graph_output_index,
     LiteRtTensorBufferHandle tensor_buffer_handle) {
+  if (npudsl::Owns(invocation_context)) {
+    return npudsl::DetachOutput(invocation_context, graph_output_index,
+                                tensor_buffer_handle);
+  }
   if (auto status = invocation_context->DetachOutput(graph_output_index,
                                                      tensor_buffer_handle);
       !status) {
@@ -467,6 +508,9 @@ LiteRtStatus DispatchDetachOutput(
 
 LiteRtStatus DispatchInvoke(
     LiteRtDispatchInvocationContext invocation_context) {
+  if (npudsl::Owns(invocation_context)) {
+    return npudsl::Invoke(invocation_context);
+  }
   try {
     if (auto status = invocation_context->Invoke(); !status) {
       LITERT_LOG(LITERT_ERROR, "Failed to invoke context: %s",
