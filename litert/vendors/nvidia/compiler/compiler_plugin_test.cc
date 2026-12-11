@@ -803,6 +803,120 @@ TEST_F(CompilerAotTest, TheLocalKvFastWriteSwitchIsPartOfTheCacheKey) {
   EXPECT_NE(unset, disabled);
 }
 
+TEST_F(CompilerAotTest, TheFuseKvWriteSwitchIsPartOfTheCacheKey) {
+  // LITERT_NVIDIA_TENSORRT_FUSE_KV_WRITE=0 keeps the cache updates of decode
+  // and verify engines as layers of their own: an engine compiled under one
+  // setting must not be found under the other.
+  const auto sdk_version = [&]() -> std::string {
+    LiteRtCompilerPlugin plugin = nullptr;
+    EXPECT_EQ(api_->create_compiler_plugin(LrtGetCompilerContext(), &plugin,
+                                           nullptr, nullptr),
+              kLiteRtStatusOk);
+    if (plugin == nullptr) return "";
+    const char* sdk = nullptr;
+    EXPECT_EQ(api_->get_compiler_plugin_sdk_version(plugin, &sdk),
+              kLiteRtStatusOk);
+    std::string version = sdk == nullptr ? "" : sdk;
+    api_->destroy_compiler_plugin(plugin);
+    return version;
+  };
+  const char* const name = "LITERT_NVIDIA_TENSORRT_FUSE_KV_WRITE";
+  ASSERT_EQ(unsetenv(name), 0);
+  const std::string unset = sdk_version();
+  ASSERT_EQ(setenv(name, "0", 1), 0);
+  const std::string disabled = sdk_version();
+  ASSERT_EQ(setenv(name, "1", 1), 0);
+  const std::string enabled = sdk_version();
+  ASSERT_EQ(unsetenv(name), 0);
+  EXPECT_FALSE(unset.empty());
+  EXPECT_NE(unset, disabled);
+  EXPECT_NE(enabled, disabled);
+}
+
+TEST_F(CompilerAotTest, ThePerEngineAuxStreamSwitchesArePartOfTheCacheKey) {
+  // Each variable changes the engines of its kind (aux_stream_policy.h), by
+  // its value: an engine compiled under one value must not be found under
+  // another, nor under another variable's.
+  const auto sdk_version = [&]() -> std::string {
+    LiteRtCompilerPlugin plugin = nullptr;
+    EXPECT_EQ(api_->create_compiler_plugin(LrtGetCompilerContext(), &plugin,
+                                           nullptr, nullptr),
+              kLiteRtStatusOk);
+    if (plugin == nullptr) return "";
+    const char* sdk = nullptr;
+    EXPECT_EQ(api_->get_compiler_plugin_sdk_version(plugin, &sdk),
+              kLiteRtStatusOk);
+    std::string version = sdk == nullptr ? "" : sdk;
+    api_->destroy_compiler_plugin(plugin);
+    return version;
+  };
+  const std::vector<const char*> names = {
+      "LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS",
+      "LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS_PREFILL",
+      "LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS_DECODE",
+      "LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS_VERIFY",
+      "LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS_DRAFTER",
+      "LITERT_NVIDIA_TENSORRT_ADAPTIVE_AUX_STREAMS",
+  };
+  for (const char* name : names) {
+    ASSERT_EQ(unsetenv(name), 0);
+  }
+  const std::string unset = sdk_version();
+  EXPECT_FALSE(unset.empty());
+  // Nothing set: the key does not depend on when it is computed.
+  EXPECT_EQ(unset, sdk_version());
+
+  // Every (variable, value) has a key of its own.
+  std::vector<std::string> keys = {unset};
+  std::vector<std::string> labels = {"unset"};
+  for (const char* name : names) {
+    for (const char* value : {"0", "1", "3", "auto", "-1"}) {
+      ASSERT_EQ(setenv(name, value, 1), 0);
+      keys.push_back(sdk_version());
+      labels.push_back(std::string(name) + "=" + value);
+    }
+    ASSERT_EQ(unsetenv(name), 0);
+  }
+  for (size_t i = 0; i < keys.size(); ++i) {
+    EXPECT_FALSE(keys[i].empty()) << labels[i];
+    for (size_t j = i + 1; j < keys.size(); ++j) {
+      EXPECT_NE(keys[i], keys[j]) << labels[i] << " vs " << labels[j];
+    }
+  }
+  // And with them unset again, the key is the one from before.
+  EXPECT_EQ(unset, sdk_version());
+}
+
+TEST_F(CompilerAotTest,
+       TheAttentionAndMoePostArenaHintSwitchesArePartOfTheCacheKey) {
+  const auto sdk_version = [&]() -> std::string {
+    LiteRtCompilerPlugin plugin = nullptr;
+    EXPECT_EQ(api_->create_compiler_plugin(LrtGetCompilerContext(), &plugin,
+                                           nullptr, nullptr),
+              kLiteRtStatusOk);
+    if (plugin == nullptr) return "";
+    const char* sdk = nullptr;
+    EXPECT_EQ(api_->get_compiler_plugin_sdk_version(plugin, &sdk),
+              kLiteRtStatusOk);
+    std::string version = sdk == nullptr ? "" : sdk;
+    api_->destroy_compiler_plugin(plugin);
+    return version;
+  };
+  for (const char* name : {
+           "LITERT_NVIDIA_MOE_POST_ARENA_HINT_NARROW",
+           "LITERT_NVIDIA_TENSORRT_FUSE_ATTENTION_TOKENS",
+           "LITERT_NVIDIA_TENSORRT_GLOBAL_DECODE_TOKENS",
+       }) {
+    SCOPED_TRACE(name);
+    ScopedTestEnv unset_guard(name, nullptr);
+    const std::string unset = sdk_version();
+    ScopedTestEnv disabled_guard(name, "0");
+    const std::string disabled = sdk_version();
+    EXPECT_FALSE(unset.empty());
+    EXPECT_NE(unset, disabled);
+  }
+}
+
 TEST_F(CompilerAotTest, ReadOnlyValueCacheOptionsAreCanonicalAndValidated) {
   std::vector<std::string> sdk_versions;
   for (const auto& names : std::vector<std::vector<std::string>>{

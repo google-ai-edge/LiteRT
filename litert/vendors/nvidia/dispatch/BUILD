@@ -346,7 +346,10 @@ litert_dispatch_api(
     name = "dispatch_api",
     srcs = ["dispatch_api.cc"],
     hdrs = [
+        "draft_chain.h",
+        "fused_topk_registry.h",
         "in_place_state.h",
+        "logits_snapshot.h",
         "tensor_buffer_layout.h",
         "tensor_buffer_view.h",
         "//litert/vendors/c:litert_dispatch.h",
@@ -454,6 +457,42 @@ cc_test(
     ],
     deps = [
         "//litert/vendors/nvidia:cache_layout",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# Multi-row top-k fusion registry state machine: needs no GPU.
+cc_test(
+    name = "fused_topk_registry_test",
+    srcs = [
+        "fused_topk_registry.h",
+        "fused_topk_registry_test.cc",
+    ],
+    deps = [
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# Device logits snapshot buffer-coherence state machine: needs no GPU.
+cc_test(
+    name = "logits_snapshot_test",
+    srcs = [
+        "logits_snapshot.h",
+        "logits_snapshot_test.cc",
+    ],
+    deps = [
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# Round-deep MTP draft chain bookkeeping state machine: needs no GPU.
+cc_test(
+    name = "draft_chain_test",
+    srcs = [
+        "draft_chain.h",
+        "draft_chain_test.cc",
+    ],
+    deps = [
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -589,7 +628,9 @@ cc_test(
     }),
     deps = [
         ":dispatch_api",
+        ":greedy_sampler_c_api",
         ":token_table_c_api",
+        ":topk_candidates_c_api",
         "//litert/c:litert_common",
         "//litert/c:litert_custom_tensor_buffer",
         "//litert/c:litert_model_types",
