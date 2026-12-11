@@ -33,6 +33,7 @@
 #include "litert/ats/register_fully_connected.h"
 #include "litert/ats/register_indexing.h"
 #include "litert/ats/register_logical_bitwise.h"
+#include "litert/ats/register_max_pool_unpool_2d.h"
 #include "litert/ats/register_mean.h"
 #include "litert/ats/register_one_hot.h"
 #include "litert/ats/register_pack_split.h"
@@ -82,6 +83,7 @@ void RegisterSingleOpsImpl(const AtsConf& options, size_t& test_id,
   RegisterPad(options, test_id, /*iters=*/10, cap);
   RegisterDequantize(options, test_id, /*iters=*/10, cap);
   RegisterQuantizeCast(options, test_id, /*iters=*/10, cap);
+  RegisterMaxPoolUnpool2d(options, test_id, /*iters=*/10, cap);
 }
 
 }  // namespace

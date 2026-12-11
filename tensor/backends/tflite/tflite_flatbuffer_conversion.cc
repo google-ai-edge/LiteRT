@@ -27,7 +27,6 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <tuple>
-#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -650,8 +649,9 @@ absl::Status ModelFactory::Build() {
     }
   }
 
-  // Maps an operator code to its index in `model.operator_codes`.
-  std::unordered_map<tflite::BuiltinOperator, int> operator_codes;
+  // Maps `(builtin_code, custom_code)` to its index in `model.operator_codes`.
+  absl::flat_hash_map<std::pair<tflite::BuiltinOperator, std::string>, int>
+      operator_codes;
   for (const graph::Operation* operation : execution_plan_) {
     subgraph_scope_infos_[current_subgraph_idx].op_scope_ids.push_back(
         GetOrRegisterScopeId(operation->scope));
@@ -692,16 +692,25 @@ absl::Status ModelFactory::Build() {
     LRT_TENSOR_ASSIGN_OR_RETURN(graph::TfLiteOpBuildInfo build_info,
                                 tflite_op->ToTfLite(*operation));
 
-    auto [it, inserted] = operator_codes.emplace(build_info.builtin_code, -1);
+    std::string custom_code;
+    if (build_info.builtin_code == tflite::BuiltinOperator_CUSTOM &&
+        build_info.custom_code != nullptr) {
+      custom_code = *build_info.custom_code;
+    }
+    auto [it, inserted] = operator_codes.emplace(
+        std::make_pair(build_info.builtin_code, custom_code), -1);
     if (inserted) {
       it->second = model_.operator_codes.size();
       model_.operator_codes.push_back(
           std::make_unique<tflite::OperatorCodeT>());
       tflite::OperatorCodeT& operator_code = *model_.operator_codes.back();
-      operator_code.builtin_code = it->first;
-      operator_code.deprecated_builtin_code = it->first;
+      operator_code.builtin_code = build_info.builtin_code;
+      operator_code.deprecated_builtin_code =
+          static_cast<int8_t>(std::min<int32_t>(
+              build_info.builtin_code,
+              tflite::BuiltinOperator_PLACEHOLDER_FOR_GREATER_OP_CODES));
       if (build_info.builtin_code == tflite::BuiltinOperator_CUSTOM) {
-        operator_code.custom_code = *build_info.custom_code;
+        operator_code.custom_code = std::move(custom_code);
       }
     }
     subgraph.operators.push_back(std::make_unique<tflite::OperatorT>());
