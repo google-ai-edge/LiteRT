@@ -15,6 +15,7 @@ limitations under the License.
 #include "tensor/examples/utils/safetensor_loader.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -48,6 +49,7 @@ limitations under the License.
 #include "tensor/tensor.h"
 #include "tensor/utils/macros.h"
 #include "tensor/utils/mapped_file.h"
+#include "tensor/utils/parallel.h"
 
 #if defined(LITERT_TENSOR_ENABLE_PERFETTO)
 #include "tensor/examples/utils/perfetto_session.h"
@@ -325,17 +327,28 @@ absl::StatusOr<Container> ConvertTensorTo(const SafetensorTensorInfo& info) {
         return absl::InvalidArgumentError(#ST_TYPE                             \
                                           " tensor byte size mismatch");       \
       }                                                                        \
-      for (size_t i = 0; i < num_elements; ++i) {                              \
-        Storage src_val;                                                       \
-        std::memcpy(&src_val, data_ptr + i * sizeof(Storage),                  \
-                    sizeof(Storage));                                          \
-        if constexpr (HasBoundCheck<safetensors::dtype::k##ST_TYPE,            \
-                                    T>::value) {                               \
+      if constexpr (HasBoundCheck<safetensors::dtype::k##ST_TYPE, T>::value) { \
+        for (size_t i = 0; i < num_elements; ++i) {                            \
+          Storage src_val;                                                     \
+          std::memcpy(&src_val, data_ptr + i * sizeof(Storage),                \
+                      sizeof(Storage));                                        \
           LRT_TENSOR_RETURN_IF_ERROR(                                          \
               (ConvertBoundCheck<safetensors::dtype::k##ST_TYPE, T>::Check(    \
                   src_val)));                                                  \
+          values_data[i] = Info::Convert(src_val);                             \
         }                                                                      \
-        values_data[i] = Info::Convert(src_val);                               \
+      } else {                                                                 \
+        /* Large scale tensors (~1B FP16 scales for 35B-class checkpoints) */  \
+        /* convert, and fault in from the mapped file, on several threads. */  \
+        ParallelFor(num_elements, size_t{1} << 18,                             \
+                    [&](size_t begin, size_t end) {                            \
+                      for (size_t i = begin; i < end; ++i) {                   \
+                        Storage src_val;                                       \
+                        std::memcpy(&src_val, data_ptr + i * sizeof(Storage),  \
+                                    sizeof(Storage));                          \
+                        values_data[i] = Info::Convert(src_val);               \
+                      }                                                        \
+                    });                                                        \
       }                                                                        \
     } else {                                                                   \
       return absl::InvalidArgumentError(                                       \
@@ -431,15 +444,33 @@ std::shared_ptr<Quantization> MaybeCreateLazyBlockwiseQuantization(
     return nullptr;
   }
   const bool has_zp = zp_info.has_value();
+  // FP16 scales without zero points never exceed the FP16 range, so raising
+  // non-normal values while materializing (as `QuantizedScaleHooks` would)
+  // makes them pre-sanitized. The hooks then leave the scales lazy, and
+  // backends that read the raw blocks never hold FP32 copies of them.
+  const bool sanitize_on_materialize =
+      !has_zp && scale_info.dtype == safetensors::dtype::kFLOAT16;
   return BlockwiseQuantization::CreateLazily(
       group_size, /*quantized_dimension=*/0, num_scales,
-      [scale_info, zp_info]()
+      [scale_info, zp_info, sanitize_on_materialize]()
           -> BlockwiseQuantization::MaterializedBlockwiseParams {
         BlockwiseQuantization::MaterializedBlockwiseParams params;
         if (absl::StatusOr<std::vector<float>> scales =
                 ConvertTensorTo<std::vector<float>>(scale_info);
             scales.ok()) {
           params.scales = *std::move(scales);
+        }
+        if (sanitize_on_materialize) {
+          constexpr float kMinFp16Normal = 6.103515625e-5f;
+          float* s = params.scales.data();
+          ParallelFor(params.scales.size(), size_t{1} << 18,
+                      [s](size_t begin, size_t end) {
+                        for (size_t i = begin; i < end; ++i) {
+                          if (!std::isfinite(s[i]) || s[i] < kMinFp16Normal) {
+                            s[i] = kMinFp16Normal;
+                          }
+                        }
+                      });
         }
         AdviseTensorDontNeed(scale_info);
         if (zp_info.has_value()) {
@@ -456,6 +487,7 @@ std::shared_ptr<Quantization> MaybeCreateLazyBlockwiseQuantization(
           .zero_points =
               has_zp ? BlockwiseQuantization::ZeroPointPresence::kMayHaveFloat
                      : BlockwiseQuantization::ZeroPointPresence::kNone,
+          .pre_sanitized = sanitize_on_materialize,
       });
 }
 

@@ -131,6 +131,22 @@ TEST(MappedFileTest, AdviseWillNeedKeepsMappingReadable) {
   EXPECT_EQ(count, contents.size());
 }
 
+TEST(MappedFileTest, PrefetchMappedRangeKeepsMappingReadable) {
+  const std::string contents(128 * 1024, 'p');
+  const std::string path = WriteTempFile("prefetch_range.bin", contents);
+  absl::StatusOr<MappedFile> mapped = MappedFile::OpenReadOnly(path);
+  ASSERT_THAT(mapped, IsOk());
+
+  // Unaligned and empty ranges are accepted.
+  PrefetchMappedRange(mapped->data(), contents.size());
+  PrefetchMappedRange(mapped->data() + 1000, 5000);
+  PrefetchMappedRange(mapped->data(), 0);
+  PrefetchMappedRange(nullptr, 16);
+  size_t count = 0;
+  for (uint8_t byte : mapped->span()) count += byte == 'p';
+  EXPECT_EQ(count, contents.size());
+}
+
 TEST(MappedFileTest, MissingFileIsNotFound) {
   EXPECT_THAT(MappedFile::OpenReadOnly(
                   absl::StrCat(testing::TempDir(), "/missing.bin")),
