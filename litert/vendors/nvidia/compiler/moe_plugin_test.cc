@@ -23,6 +23,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -1894,6 +1895,783 @@ TEST_P(MoePluginTest, PlacementAndPromotionWithInjectedFreeMemory) {
     EXPECT_FALSE(on_device);
     EXPECT_EQ(info.host_memory, 1);
   }
+}
+
+// A layer block's inputs, output and workspace on the device, for up to
+// `max_rows` rows of the plugins made by MakePlugin (top_k 2), through their
+// enqueue.
+class BlockRig {
+ public:
+  BlockRig(const Shape& shape, int max_rows)
+      : shape_(shape), max_rows_(max_rows) {
+    std::vector<float> expert_scale(shape.experts), norm(shape.model_dim);
+    for (int e = 0; e < shape.experts; ++e) {
+      expert_scale[e] = 0.98f + 0.0003f * e;
+    }
+    for (int i = 0; i < shape.model_dim; ++i) {
+      norm[i] = 0.8f + 0.0005f * (i % 61);
+    }
+    d_scale_ = ToDevice(expert_scale.data(), expert_scale.size() * 4);
+    d_norm_ = ToDevice(norm.data(), norm.size() * 4);
+    d_x_ = ToDevice(nullptr, bytes(max_rows));
+    d_y_ = ToDevice(nullptr, bytes(max_rows));
+    // Either way prefill's rows reach the experts (the build's switch).
+    size_t workspace = 0;
+    for (int rows = 1; rows <= max_rows; ++rows) {
+      for (const int unique_rows : {0, 1}) {
+        const LiteRtNvidiaMoeShape launch = {
+            rows, 2,          shape.experts, shape.model_dim, shape.hidden_dim,
+            1,    unique_rows};
+        workspace = std::max(
+            workspace, LiteRtNvidiaMoeBlockWorkspaceBytes(
+                           &launch, shape.dense_hidden, /*dense_gate=*/1));
+      }
+    }
+    d_workspace_ = ToDevice(nullptr, workspace);
+    if (ok()) Fill(0);
+  }
+
+  bool ok() const {
+    return d_scale_ && d_norm_ && d_x_ && d_y_ && d_workspace_;
+  }
+  size_t bytes(int rows) const {
+    return static_cast<size_t>(rows) * shape_.model_dim * sizeof(uint16_t);
+  }
+
+  // BF16 rows of both signs near one, each row and each `seed` its own.
+  void Fill(int seed) {
+    std::vector<uint16_t> x(static_cast<size_t>(max_rows_) * shape_.model_dim);
+    for (int r = 0; r < max_rows_; ++r) {
+      for (int i = 0; i < shape_.model_dim; ++i) {
+        const float value =
+            static_cast<float>((i * 31 + r * 17 + seed * 7) % 103 - 51) / 37.0f;
+        uint32_t bits;
+        std::memcpy(&bits, &value, 4);
+        x[static_cast<size_t>(r) * shape_.model_dim + i] =
+            static_cast<uint16_t>(bits >> 16);
+      }
+    }
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_x_.get(), x.data(), bytes(max_rows_),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+  }
+
+  // Enqueues the block of `plugin` over the first `rows` rows on `stream`,
+  // writing `out` (the rig's own output where null). The enqueue's status.
+  int Enqueue(nvinfer1::IPluginV3* plugin, int rows, cudaStream_t stream,
+              void* out = nullptr) {
+    auto* runtime = static_cast<nvinfer1::IPluginV3OneRuntime*>(
+        plugin->getCapabilityInterface(
+            nvinfer1::PluginCapabilityType::kRUNTIME));
+    nvinfer1::PluginTensorDesc descs[8] = {};
+    descs[0].dims = nvinfer1::Dims3{rows, 1, shape_.model_dim};
+    descs[0].type = nvinfer1::DataType::kBF16;
+    nvinfer1::PluginTensorDesc out_desc = descs[0];
+    const void* inputs[8] = {d_x_.get(),    d_scale_.get(), d_norm_.get(),
+                             d_norm_.get(), d_norm_.get(),  d_norm_.get(),
+                             d_norm_.get(), d_norm_.get()};
+    void* outputs[1] = {out != nullptr ? out : d_y_.get()};
+    return runtime->enqueue(descs, &out_desc, inputs, outputs,
+                            d_workspace_.get(), stream);
+  }
+
+  // The `rows` rows of `out` (the rig's own output where null), once the
+  // device is idle.
+  std::vector<uint16_t> Output(int rows, const void* out = nullptr) {
+    std::vector<uint16_t> y(static_cast<size_t>(rows) * shape_.model_dim);
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    EXPECT_EQ(cudaMemcpy(y.data(), out != nullptr ? out : d_y_.get(),
+                         bytes(rows), cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    return y;
+  }
+
+  // The block of `plugin` over `rows` rows, eagerly.
+  std::vector<uint16_t> Run(nvinfer1::IPluginV3* plugin, int rows) {
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    EXPECT_EQ(cudaMemset(d_y_.get(), 0xff, bytes(rows)), cudaSuccess);
+    EXPECT_EQ(Enqueue(plugin, rows, nullptr), 0);
+    return Output(rows);
+  }
+
+ private:
+  const Shape shape_;
+  const int max_rows_;
+  DeviceBytes d_scale_, d_norm_, d_x_, d_y_, d_workspace_;
+};
+
+// The shape of the offload tests: an arena of about 9.0 MiB, nearly all of
+// it the experts' (0.14 MiB an expert), the rest its router and dense pieces.
+// At the 2 MiB granule of the plans: 10 MiB on the device, and as a hosted
+// arena 2 MiB for those pieces, 2 MiB for a stage of up to 14 slots (10 take
+// five rows of top_k 2 in one wave) and the 10 MiB prefetch buffer the hosted
+// arenas share.
+constexpr Shape kOffloadShape = {64, 704, 128, 96, 1};
+constexpr size_t kOffloadGranule = size_t{2} << 20;
+// Less than an arena, more than any other buffer of these tests.
+constexpr size_t kOffloadArenaAtLeast = size_t{8} << 20;
+
+// Restores what the offload tests override.
+struct ScopedOffloadOverrides {
+  ScopedOffloadOverrides() { Reset(); }
+  ~ScopedOffloadOverrides() { Reset(); }
+  static void Reset() {
+    SetMoePostArenaHintForBuild(0);
+    SetMoeDeviceFreeBytesForTest(-1);
+    SetMoePromoteOverrideForTest(-1);
+    SetMoeFinalFreeMbOverrideForTest(false, 0);
+    SetMoePostAllocMbOverrideForTest(-1);
+    SetMoeFailDeviceAllocForTest(false);
+    SetMoeFailHostAllocForTest(false);
+    SetMoeSafePromoteOverrideForTest(-1);
+    SetMoePromoteHeadroomMbOverrideForTest(-1);
+    SetMoePinDenseOverrideForTest(-1);
+    SetMoeBlockStagingOverrideForTest(-1);
+    SetMoeStageRowsOverrideForTest(-1);
+    SetMoeHostSpreadOverrideForTest(-1);
+    SetMoeHostPinnedBudgetBytesForTest(-1);
+    SetMoePrefillPrefetchOverrideForTest(-1);
+    SetMoeStageSlotsOverrideForTest(-1);
+    SetMoeHostStagingOverrideForTest(-1);
+  }
+};
+
+// A batch of layers of one shape (kOffloadShape unless given), as an
+// engine's: deserialized together and attached, which loads their arenas in
+// one plan.
+struct OffloadBatch {
+  std::vector<Layer> layers;
+  std::vector<std::unique_ptr<nvinfer1::IPluginV3>> plugins;
+  std::vector<std::unique_ptr<nvinfer1::IPluginV3>> attached;
+
+  void Load(const std::string& path, int count, int seed,
+            const Shape& shape = kOffloadShape) {
+    layers = WriteModel(path, shape, count, seed, /*odd_rows=*/false);
+    ASSERT_EQ(layers.size(), static_cast<size_t>(count));
+    for (const Layer& layer : layers) {
+      plugins.push_back(Deserialize(layer));
+      ASSERT_NE(plugins.back(), nullptr);
+    }
+    for (const auto& plugin : plugins) {
+      attached.push_back(Attach(plugin.get()));
+      ASSERT_NE(attached.back(), nullptr);
+    }
+  }
+
+  MoeArenaOffloadInfo Info(size_t i) const {
+    MoeArenaOffloadInfo info;
+    EXPECT_TRUE(GetMoeArenaOffloadInfoForTest(layers[i].source, &info)) << i;
+    return info;
+  }
+
+  // The layers whose arenas are on the device.
+  std::vector<int> OnDevice() const {
+    std::vector<int> on_device;
+    for (size_t i = 0; i < layers.size(); ++i) {
+      if (Info(i).on_device) on_device.push_back(static_cast<int>(i));
+    }
+    return on_device;
+  }
+};
+
+// Loads a layer of kOffloadShape in host memory with a stage. Its arena
+// stays loaded and keeps the shared prefetch buffer in use at an arena's
+// bytes or more, so that the plans of the batches after it share the buffer
+// at no cost whatever other tests of the process left of it.
+void HoldSharedPrefetchBuffer(const std::string& path, int seed) {
+  setenv("LITERT_NVIDIA_MOE_PLACEMENT", "host_staged", 1);
+  const std::vector<Layer> layers =
+      WriteModel(path, kOffloadShape, 1, seed, /*odd_rows=*/false);
+  ASSERT_EQ(layers.size(), 1u);
+  const auto plugin = MakePlugin(layers[0]);
+  ASSERT_NE(plugin, nullptr);
+  ASSERT_NE(Attach(plugin.get()), nullptr);
+  setenv("LITERT_NVIDIA_MOE_PLACEMENT", "", 1);
+  MoeArenaOffloadInfo info;
+  ASSERT_TRUE(GetMoeArenaOffloadInfoForTest(layers[0].source, &info));
+  ASSERT_FALSE(info.on_device);
+  ASSERT_GE(info.prefetch_bytes, kOffloadArenaAtLeast);
+}
+
+// Six layers placed with 632 MiB free and 600 MiB to stay free for what is
+// allocated after the arenas, the prefetch buffer shared at no cost: one
+// arena on the device (10 MiB) and five in host memory (4 MiB of the device
+// each) are 30 of the 32 MiB; a second device arena would make it 36.
+void LoadSpilledBatch(const std::string& path, int seed, OffloadBatch* batch) {
+  setenv("LITERT_NVIDIA_MOE_PLACEMENT", "", 1);
+  unsetenv("LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB");
+  SetMoePostAllocMbOverrideForTest(600);
+  SetMoeDeviceFreeBytesForTest(int64_t{632} << 20);
+  batch->Load(path, 6, seed);
+}
+
+// A hosted layer block's arena is planned with a stage sized for the rows of
+// a step, the prefetch buffer and its router and dense pieces on the device,
+// and its decode and verify steps read the experts from the stage: the bits
+// of the same layer in device memory, eagerly and from a captured graph.
+TEST_P(MoePluginTest, BlockArenaHostStagedMatchesDeviceBitForBit) {
+  ScopedOffloadOverrides overrides;
+  setenv("LITERT_NVIDIA_MOE_PLACEMENT", "device", 1);
+  const std::vector<Layer> device_layers =
+      WriteModel(Path("block_staged_device"), kOffloadShape, 1, 61,
+                 /*odd_rows=*/false);
+  ASSERT_EQ(device_layers.size(), 1u);
+  const auto device_plugin = MakePlugin(device_layers[0]);
+  ASSERT_NE(device_plugin, nullptr);
+  const std::unique_ptr<nvinfer1::IPluginV3> device_form(
+      MoeSlotRowsPlugin(*device_plugin));
+  ASSERT_NE(device_form, nullptr);
+  const auto device_block = Attach(device_plugin.get());
+  const auto device_rows = Attach(device_form.get());
+  ASSERT_NE(device_block, nullptr);
+  ASSERT_NE(device_rows, nullptr);
+
+  // The same weights from a file of its own, in host memory.
+  setenv("LITERT_NVIDIA_MOE_PLACEMENT", "host_staged", 1);
+  const std::vector<Layer> host_layers =
+      WriteModel(Path("block_staged_host"), kOffloadShape, 1, 61,
+                 /*odd_rows=*/false);
+  ASSERT_EQ(host_layers.size(), 1u);
+  const auto host_plugin = MakePlugin(host_layers[0]);
+  ASSERT_NE(host_plugin, nullptr);
+  const std::unique_ptr<nvinfer1::IPluginV3> host_form(
+      MoeSlotRowsPlugin(*host_plugin));
+  ASSERT_NE(host_form, nullptr);
+  const auto host_block = Attach(host_plugin.get());
+  const auto host_rows = Attach(host_form.get());
+  ASSERT_NE(host_block, nullptr);
+  ASSERT_NE(host_rows, nullptr);
+  setenv("LITERT_NVIDIA_MOE_PLACEMENT", "", 1);
+
+  MoeArenaOffloadInfo device_info;
+  ASSERT_TRUE(
+      GetMoeArenaOffloadInfoForTest(device_layers[0].source, &device_info));
+  EXPECT_TRUE(device_info.on_device);
+  EXPECT_EQ(device_info.stage_buffer, nullptr);
+  EXPECT_EQ(device_info.pinned_memory, nullptr);
+  MoeArenaOffloadInfo info;
+  ASSERT_TRUE(GetMoeArenaOffloadInfoForTest(host_layers[0].source, &info));
+  EXPECT_FALSE(info.on_device);
+  EXPECT_TRUE(info.multi_row_stage);
+  ASSERT_NE(info.stage_buffer, nullptr);
+  // Five rows of top_k 2 in one wave.
+  EXPECT_EQ(info.stage_slots, 10);
+  EXPECT_GE(info.prefetch_bytes, kOffloadArenaAtLeast);
+  EXPECT_NE(info.pinned_memory, nullptr);
+  const LiteRtNvidiaMoeStage stage = {info.stage_buffer, info.stage_slots,
+                                      info.stage_sticky};
+
+  BlockRig rig(kOffloadShape, 5);
+  ASSERT_TRUE(rig.ok());
+  uint64_t hits = 0;
+  uint64_t copies = 0;
+  // A decode step's row and a verify step's rows, each step twice so that
+  // the second finds its experts in the stage, and the slot-rows form.
+  for (const int rows : {1, 5}) {
+    for (int step = 0; step < 6; ++step) {
+      SCOPED_TRACE(::testing::Message() << rows << " rows, step " << step);
+      rig.Fill(rows * 100 + step / 2);
+      if (::testing::Test::HasFatalFailure()) return;
+      const std::vector<uint16_t> expected = rig.Run(device_block.get(), rows);
+      const std::vector<uint16_t> actual = rig.Run(host_block.get(), rows);
+      EXPECT_EQ(actual, expected);
+      int changed = 0;
+      for (const uint16_t value : actual) changed += value != 0xffff;
+      EXPECT_GT(changed, static_cast<int>(actual.size() / 2));
+    }
+  }
+  ASSERT_EQ(LiteRtNvidiaMoeStageCounters(&stage, &hits, &copies), cudaSuccess);
+  EXPECT_GT(hits, 0u);
+  EXPECT_GT(copies, 0u);
+  for (int step = 0; step < 3; ++step) {
+    SCOPED_TRACE(::testing::Message() << "slot rows, step " << step);
+    rig.Fill(700 + step);
+    if (::testing::Test::HasFatalFailure()) return;
+    EXPECT_EQ(rig.Run(host_rows.get(), 3), rig.Run(device_rows.get(), 3));
+  }
+
+  // A captured verify step, replayed over other rows: the stage carries on
+  // from what the step before left in it.
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+            cudaSuccess);
+  ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+            cudaSuccess);
+  EXPECT_EQ(rig.Enqueue(host_block.get(), 5, stream), 0);
+  cudaGraph_t graph = nullptr;
+  ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+  ASSERT_NE(graph, nullptr);
+  cudaGraphExec_t exec = nullptr;
+  ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+  uint64_t hits_before = 0;
+  uint64_t copies_before = 0;
+  ASSERT_EQ(LiteRtNvidiaMoeStageCounters(&stage, &hits_before, &copies_before),
+            cudaSuccess);
+  for (int rep = 0; rep < 3; ++rep) {
+    SCOPED_TRACE(::testing::Message() << "replay " << rep);
+    rig.Fill(900 + rep);
+    if (::testing::Test::HasFatalFailure()) break;
+    const std::vector<uint16_t> expected = rig.Run(device_block.get(), 5);
+    ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    EXPECT_EQ(rig.Output(5), expected);
+  }
+  ASSERT_EQ(LiteRtNvidiaMoeStageCounters(&stage, &hits, &copies), cudaSuccess);
+  EXPECT_GT(hits + copies, hits_before + copies_before);
+  cudaGraphExecDestroy(exec);
+  cudaGraphDestroy(graph);
+  cudaStreamDestroy(stream);
+}
+
+// Prefill over hosted layer blocks reads their experts from the shared
+// prefetch buffer and their router and dense pieces where the arenas keep
+// them: the bits of the same layers in device memory, with the copies inline
+// (a first pass) and from a captured pass, which copies a layer's experts on
+// the side stream after the layer before it.
+TEST_P(MoePluginTest, BlockArenaPrefillPrefetchMatchesDevice) {
+  ScopedOffloadOverrides overrides;
+  constexpr int kLayers = 3;
+  constexpr int kRows = 256;
+  // A shape whose block takes prefill's rows: the dense feed-forward's GEMMs
+  // read their inputs 64 dims at a time, which kOffloadShape's dense rows of
+  // 96 are not a multiple of.
+  constexpr Shape kPrefillShape = {64, 704, 128, 128, 1};
+  for (const int unique_rows : {0, 1}) {
+    const LiteRtNvidiaMoeShape launch = {kRows,
+                                         2,
+                                         kPrefillShape.experts,
+                                         kPrefillShape.model_dim,
+                                         kPrefillShape.hidden_dim,
+                                         1,
+                                         unique_rows};
+    ASSERT_GT(LiteRtNvidiaMoeBlockWorkspaceBytes(
+                  &launch, kPrefillShape.dense_hidden, /*dense_gate=*/1),
+              0u)
+        << "the layer block does not take " << kRows << " rows of this shape";
+  }
+  SetMoePrefillPrefetchOverrideForTest(1);
+  setenv("LITERT_NVIDIA_MOE_PLACEMENT", "device", 1);
+  OffloadBatch device;
+  device.Load(Path("block_prefill_device"), kLayers, 71, kPrefillShape);
+  if (::testing::Test::HasFatalFailure()) return;
+
+  setenv("LITERT_NVIDIA_MOE_PLACEMENT", "host_staged", 1);
+  OffloadBatch host;
+  host.layers = WriteModel(Path("block_prefill_host"), kPrefillShape, kLayers,
+                           71, /*odd_rows=*/false);
+  ASSERT_EQ(host.layers.size(), static_cast<size_t>(kLayers));
+  // One execution context for the layers: its identity only, as the plugins
+  // use it.
+  auto* const context = reinterpret_cast<nvinfer1::IPluginResourceContext*>(
+      static_cast<uintptr_t>(0x7101));
+  for (const Layer& layer : host.layers) {
+    host.plugins.push_back(Deserialize(layer));
+    ASSERT_NE(host.plugins.back(), nullptr);
+  }
+  for (const auto& plugin : host.plugins) {
+    auto* runtime = static_cast<nvinfer1::IPluginV3OneRuntime*>(
+        plugin->getCapabilityInterface(
+            nvinfer1::PluginCapabilityType::kRUNTIME));
+    host.attached.emplace_back(runtime->attachToContext(context));
+    ASSERT_NE(host.attached.back(), nullptr);
+  }
+  setenv("LITERT_NVIDIA_MOE_PLACEMENT", "", 1);
+  for (int i = 0; i < kLayers; ++i) {
+    EXPECT_TRUE(device.Info(i).on_device) << i;
+    const MoeArenaOffloadInfo info = host.Info(i);
+    EXPECT_FALSE(info.on_device) << i;
+    EXPECT_GE(info.prefetch_bytes, kOffloadArenaAtLeast) << i;
+    EXPECT_NE(info.pinned_memory, nullptr) << i;
+  }
+
+  BlockRig rig(kPrefillShape, kRows);
+  ASSERT_TRUE(rig.ok());
+  std::vector<DeviceBytes> outputs;
+  for (int i = 0; i < kLayers; ++i) {
+    outputs.push_back(ToDevice(nullptr, rig.bytes(kRows)));
+    ASSERT_TRUE(outputs.back());
+  }
+  const auto expected_of = [&](int layer) {
+    return rig.Run(device.attached[layer].get(), kRows);
+  };
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+            cudaSuccess);
+
+  // The first pass learns the order of the layers and copies inline. The
+  // layers in device memory first: what the rig asks of a block is theirs to
+  // refuse.
+  for (int i = 0; i < kLayers; ++i) {
+    SCOPED_TRACE(::testing::Message() << "inline, layer " << i);
+    const std::vector<uint16_t> expected = expected_of(i);
+    if (::testing::Test::HasFailure()) break;
+    ASSERT_EQ(
+        rig.Enqueue(host.attached[i].get(), kRows, stream, outputs[i].get()),
+        0);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    EXPECT_EQ(rig.Output(kRows, outputs[i].get()), expected);
+  }
+  if (::testing::Test::HasFailure()) {
+    cudaStreamDestroy(stream);
+    return;
+  }
+
+  // A captured pass, replayed over other rows.
+  ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+            cudaSuccess);
+  for (int i = 0; i < kLayers; ++i) {
+    EXPECT_EQ(
+        rig.Enqueue(host.attached[i].get(), kRows, stream, outputs[i].get()), 0)
+        << i;
+  }
+  cudaGraph_t graph = nullptr;
+  ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+  ASSERT_NE(graph, nullptr);
+  cudaGraphExec_t exec = nullptr;
+  ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+  for (int rep = 0; rep < 3; ++rep) {
+    rig.Fill(40 + rep);
+    if (::testing::Test::HasFatalFailure()) break;
+    std::vector<std::vector<uint16_t>> expected;
+    for (int i = 0; i < kLayers; ++i) expected.push_back(expected_of(i));
+    for (int i = 0; i < kLayers; ++i) {
+      ASSERT_EQ(cudaMemset(outputs[i].get(), 0xff, rig.bytes(kRows)),
+                cudaSuccess);
+    }
+    ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    for (int i = 0; i < kLayers; ++i) {
+      SCOPED_TRACE(::testing::Message()
+                   << "captured, replay " << rep << ", layer " << i);
+      EXPECT_EQ(rig.Output(kRows, outputs[i].get()), expected[i]);
+    }
+  }
+  cudaGraphExecDestroy(exec);
+  cudaGraphDestroy(graph);
+  cudaStreamDestroy(stream);
+}
+
+// The first run plans the hosted arenas of a batch of layer blocks again
+// from the free memory it measures, keeping the headroom free: it promotes
+// what fits with the buffers of the arenas that stay hosted, and gives those
+// a stage each, their router and dense pieces and, three or more of them,
+// the prefetch buffer. A promoted arena keeps no buffer.
+TEST_P(MoePluginTest, SafePromotionKeepsHeadroomAndAttachesBuffers) {
+  ScopedOffloadOverrides overrides;
+  HoldSharedPrefetchBuffer(Path("safe_promotion_hold"), 80);
+  if (::testing::Test::HasFatalFailure()) return;
+  BlockRig rig(kOffloadShape, 1);
+  ASSERT_TRUE(rig.ok());
+  // What the plan decides for the five hosted arenas (20 MiB of buffers
+  // given back) with 512 MiB to stay free:
+  //   524 MiB free: 32 MiB to plan: two arenas promoted (20 MiB) and three
+  //     hosted (12 MiB), which share the prefetch buffer;
+  //   530 MiB free: 38 MiB to plan: three promoted (30 MiB) and two hosted
+  //     (8 MiB): too few for the prefetch buffer.
+  // The promoted arenas are spaced among the five.
+  {
+    // A load with nothing free over the reserve hosts every arena and gives
+    // it nothing of the device: no stage, no prefetch buffer and no router
+    // and dense pieces either.
+    setenv("LITERT_NVIDIA_MOE_PLACEMENT", "", 1);
+    SetMoePostAllocMbOverrideForTest(600);
+    SetMoeDeviceFreeBytesForTest(int64_t{600} << 20);
+    OffloadBatch batch;
+    batch.Load(Path("safe_promotion_no_room"), 3, 79);
+    if (::testing::Test::HasFatalFailure()) return;
+    EXPECT_TRUE(batch.OnDevice().empty());
+    for (size_t i = 0; i < batch.layers.size(); ++i) {
+      SCOPED_TRACE(::testing::Message() << "layer without room " << i);
+      const MoeArenaOffloadInfo info = batch.Info(i);
+      EXPECT_TRUE(info.promotable);
+      EXPECT_EQ(info.stage_buffer, nullptr);
+      EXPECT_EQ(info.prefetch_bytes, 0u);
+      EXPECT_EQ(info.pinned_memory, nullptr);
+    }
+  }
+  struct Case {
+    const char* name;
+    int64_t first_run_free_mb;
+    std::vector<int> on_device;
+    bool prefetch;
+  };
+  const Case cases[] = {
+      {"three_hosted", 524, {0, 1, 3}, true},
+      {"two_hosted", 530, {0, 1, 2, 4}, false},
+  };
+  int seed = 81;
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    ScopedOffloadOverrides::Reset();
+    size_t device_before = 0;
+    size_t host_before = 0;
+    MoeArenaBytes(&device_before, &host_before);
+    OffloadBatch batch;
+    LoadSpilledBatch(Path(std::string("safe_promotion_") + c.name), seed++,
+                     &batch);
+    if (::testing::Test::HasFatalFailure()) return;
+
+    // The load: the first arena on the device, the others hosted with their
+    // buffers and to be planned again.
+    EXPECT_EQ(batch.OnDevice(), (std::vector<int>{0}));
+    for (size_t i = 1; i < batch.layers.size(); ++i) {
+      SCOPED_TRACE(::testing::Message() << "loaded layer " << i);
+      const MoeArenaOffloadInfo info = batch.Info(i);
+      EXPECT_TRUE(info.promotable);
+      EXPECT_TRUE(info.multi_row_stage);
+      EXPECT_NE(info.stage_buffer, nullptr);
+      EXPECT_GE(info.stage_slots, 10);
+      EXPECT_LE(info.stage_bytes, kOffloadGranule);
+      EXPECT_GE(info.prefetch_bytes, kOffloadArenaAtLeast);
+      EXPECT_NE(info.pinned_memory, nullptr);
+    }
+
+    // The first run, on a stream that is not capturing.
+    SetMoeDeviceFreeBytesForTest(c.first_run_free_mb << 20);
+    EXPECT_EQ(rig.Enqueue(batch.attached[0].get(), 1, nullptr), 0);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    EXPECT_EQ(batch.OnDevice(), c.on_device);
+    size_t device_bytes = 0;
+    size_t buffer_bytes = 0;
+    for (size_t i = 0; i < batch.layers.size(); ++i) {
+      SCOPED_TRACE(::testing::Message() << "layer " << i);
+      const MoeArenaOffloadInfo info = batch.Info(i);
+      if (info.on_device) {
+        // No buffer of a hosted arena is left with it.
+        EXPECT_EQ(info.stage_buffer, nullptr);
+        EXPECT_EQ(info.stage_slots, 0);
+        EXPECT_EQ(info.prefetch_bytes, 0u);
+        EXPECT_EQ(info.pinned_memory, nullptr);
+        if (i != 0) device_bytes += 5 * kOffloadGranule;
+        continue;
+      }
+      // A stage of the five rows' slots or more, and the pieces.
+      EXPECT_NE(info.stage_buffer, nullptr);
+      EXPECT_GE(info.stage_slots, 10);
+      EXPECT_LE(info.stage_slots, 64);
+      EXPECT_NE(info.pinned_memory, nullptr);
+      EXPECT_EQ(info.prefetch_bytes >= kOffloadArenaAtLeast, c.prefetch);
+      if (!c.prefetch) EXPECT_EQ(info.prefetch_bytes, 0u);
+      buffer_bytes += kOffloadGranule;
+      buffer_bytes += (info.stage_bytes + kOffloadGranule - 1) /
+                      kOffloadGranule * kOffloadGranule;
+    }
+    // The headroom: what the first run placed fits what it measured and
+    // what the hosted arenas gave back (five times 4 MiB), less 512 MiB.
+    const size_t free_mb = static_cast<size_t>(c.first_run_free_mb);
+    EXPECT_LE(device_bytes + buffer_bytes,
+              (free_mb + 20 - 512) * (size_t{1} << 20));
+
+    // The accounting follows the promotions: six arenas of one size.
+    size_t device_after = 0;
+    size_t host_after = 0;
+    MoeArenaBytes(&device_after, &host_after);
+    const size_t arena_bytes =
+        (device_after - device_before + host_after - host_before) / 6;
+    EXPECT_GT(arena_bytes, kOffloadArenaAtLeast);
+    EXPECT_LE(arena_bytes, 5 * kOffloadGranule);
+    EXPECT_EQ(device_after - device_before, c.on_device.size() * arena_bytes);
+    EXPECT_EQ(host_after - host_before,
+              (batch.layers.size() - c.on_device.size()) * arena_bytes);
+
+    // Every layer runs where it ended up.
+    for (size_t i = 0; i < batch.layers.size(); ++i) {
+      EXPECT_EQ(rig.Enqueue(batch.attached[i].get(), 1, nullptr), 0) << i;
+    }
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  }
+}
+
+// Each switch of the offload, off, gives what there was before it.
+TEST_P(MoePluginTest, OffloadSwitchesOffRevertToBaseline) {
+  ScopedOffloadOverrides overrides;
+  HoldSharedPrefetchBuffer(Path("switches_hold"), 90);
+  if (::testing::Test::HasFatalFailure()) return;
+  BlockRig rig(kOffloadShape, 1);
+  ASSERT_TRUE(rig.ok());
+  const auto load_hosted = [&](const std::string& name, int seed,
+                               MoeArenaOffloadInfo* info) {
+    setenv("LITERT_NVIDIA_MOE_PLACEMENT", "host_staged", 1);
+    const std::vector<Layer> layers =
+        WriteModel(Path(name), kOffloadShape, 1, seed, /*odd_rows=*/false);
+    ASSERT_EQ(layers.size(), 1u);
+    const auto plugin = MakePlugin(layers[0]);
+    ASSERT_NE(plugin, nullptr);
+    const auto attached = Attach(plugin.get());
+    ASSERT_NE(attached, nullptr);
+    setenv("LITERT_NVIDIA_MOE_PLACEMENT", "", 1);
+    ASSERT_TRUE(GetMoeArenaOffloadInfoForTest(layers[0].source, info));
+    // The layer runs either way.
+    EXPECT_EQ(rig.Enqueue(attached.get(), 1, nullptr), 0);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  };
+  {
+    // LITERT_NVIDIA_MOE_BLOCK_STAGING=0: a hosted layer block has neither
+    // a stage nor the prefetch buffer. Its pieces stay on the device.
+    SetMoeBlockStagingOverrideForTest(0);
+    MoeArenaOffloadInfo info;
+    load_hosted("switches_block_staging", 91, &info);
+    if (::testing::Test::HasFatalFailure()) return;
+    EXPECT_FALSE(info.on_device);
+    EXPECT_FALSE(info.multi_row_stage);
+    EXPECT_EQ(info.stage_buffer, nullptr);
+    EXPECT_EQ(info.stage_slots, 0);
+    EXPECT_EQ(info.prefetch_bytes, 0u);
+    EXPECT_NE(info.pinned_memory, nullptr);
+    SetMoeBlockStagingOverrideForTest(-1);
+  }
+  {
+    // LITERT_NVIDIA_MOE_PIN_DENSE=0: the router and dense pieces stay in
+    // host memory. The stage and the prefetch buffer are as with it on.
+    SetMoePinDenseOverrideForTest(0);
+    MoeArenaOffloadInfo info;
+    load_hosted("switches_pin_dense", 92, &info);
+    if (::testing::Test::HasFatalFailure()) return;
+    EXPECT_FALSE(info.on_device);
+    EXPECT_EQ(info.pinned_memory, nullptr);
+    EXPECT_EQ(info.pinned_bytes, 0u);
+    EXPECT_NE(info.stage_buffer, nullptr);
+    EXPECT_EQ(info.stage_slots, 10);
+    EXPECT_GE(info.prefetch_bytes, kOffloadArenaAtLeast);
+    SetMoePinDenseOverrideForTest(-1);
+  }
+  {
+    // LITERT_NVIDIA_MOE_STAGE_ROWS=1: a stage of top_k slots.
+    SetMoeStageRowsOverrideForTest(1);
+    MoeArenaOffloadInfo info;
+    load_hosted("switches_stage_rows", 93, &info);
+    if (::testing::Test::HasFatalFailure()) return;
+    EXPECT_NE(info.stage_buffer, nullptr);
+    EXPECT_EQ(info.stage_slots, 2);
+    SetMoeStageRowsOverrideForTest(-1);
+  }
+  {
+    // LITERT_NVIDIA_MOE_SAFE_PROMOTE=0: the first run promotes with the
+    // margin of before (64 MiB to stay free, or 128 MiB past what is free on
+    // Windows) and plans no buffer: with the 524 MiB free at which the safe
+    // first run promotes two of the five hosted arenas and keeps 512 MiB
+    // free, all five are promoted.
+    OffloadBatch batch;
+    LoadSpilledBatch(Path("switches_safe_promote"), 94, &batch);
+    if (::testing::Test::HasFatalFailure()) return;
+    EXPECT_EQ(batch.OnDevice(), (std::vector<int>{0}));
+    SetMoeSafePromoteOverrideForTest(0);
+    SetMoeDeviceFreeBytesForTest(int64_t{524} << 20);
+    EXPECT_EQ(rig.Enqueue(batch.attached[0].get(), 1, nullptr), 0);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    EXPECT_EQ(batch.OnDevice(), (std::vector<int>{0, 1, 2, 3, 4, 5}));
+    for (size_t i = 0; i < batch.layers.size(); ++i) {
+      const MoeArenaOffloadInfo info = batch.Info(i);
+      EXPECT_EQ(info.stage_buffer, nullptr) << i;
+      EXPECT_EQ(info.pinned_memory, nullptr) << i;
+    }
+  }
+  {
+    // LITERT_NVIDIA_MOE_HOST_SPREAD=0: the hosted arenas are the last ones.
+    // (Two device arenas of six take 20 + 16 of 36 MiB; spaced, they are the
+    // first and the fourth.)
+    for (const int spread : {0, 1}) {
+      SCOPED_TRACE(::testing::Message() << "spread " << spread);
+      ScopedOffloadOverrides::Reset();
+      SetMoeHostSpreadOverrideForTest(spread);
+      setenv("LITERT_NVIDIA_MOE_PLACEMENT", "", 1);
+      SetMoePostAllocMbOverrideForTest(600);
+      SetMoeDeviceFreeBytesForTest(int64_t{636} << 20);
+      OffloadBatch batch;
+      batch.Load(Path("switches_spread_" + std::to_string(spread)), 6,
+                 95 + spread);
+      if (::testing::Test::HasFatalFailure()) return;
+      EXPECT_EQ(batch.OnDevice(), spread != 0 ? (std::vector<int>{0, 3})
+                                              : (std::vector<int>{0, 1}));
+    }
+  }
+}
+
+// The hosted arenas of a load stay within the pinned host budget: the plan
+// gives up some of the reserve for what is allocated after the arenas, down
+// to the headroom at most, to keep more arenas on the device.
+TEST_P(MoePluginTest, HostPinnedBudgetMovesArenasToDevice) {
+  ScopedOffloadOverrides overrides;
+  HoldSharedPrefetchBuffer(Path("host_budget_hold"), 100);
+  if (::testing::Test::HasFatalFailure()) return;
+  {
+    // Without a budget in the way: one device arena and five hosted ones.
+    SetMoeHostPinnedBudgetBytesForTest(0);
+    OffloadBatch batch;
+    LoadSpilledBatch(Path("host_budget_off"), 101, &batch);
+    if (::testing::Test::HasFatalFailure()) return;
+    EXPECT_EQ(batch.OnDevice(), (std::vector<int>{0}));
+  }
+  {
+    // 20 MiB of pinned host memory over what is loaded take two arenas
+    // (9.02 MiB each), so four must be on the device: 40 MiB and the 8 MiB of
+    // the two hosted ones' buffers fit with 584 MiB reserved instead of 600.
+    size_t device_before = 0;
+    size_t host_before = 0;
+    MoeArenaBytes(&device_before, &host_before);
+    SetMoeHostPinnedBudgetBytesForTest(
+        static_cast<int64_t>(host_before + (size_t{20} << 20)));
+    OffloadBatch batch;
+    LoadSpilledBatch(Path("host_budget_on"), 102, &batch);
+    if (::testing::Test::HasFatalFailure()) return;
+    EXPECT_EQ(batch.OnDevice(), (std::vector<int>{0, 1, 3, 4}));
+    for (const int i : {2, 5}) {
+      const MoeArenaOffloadInfo info = batch.Info(i);
+      EXPECT_NE(info.stage_buffer, nullptr) << i;
+      EXPECT_GE(info.stage_slots, 2) << i;
+      EXPECT_GE(info.prefetch_bytes, kOffloadArenaAtLeast) << i;
+      EXPECT_NE(info.pinned_memory, nullptr) << i;
+    }
+    size_t device_after = 0;
+    size_t host_after = 0;
+    MoeArenaBytes(&device_after, &host_after);
+    EXPECT_EQ((host_after - host_before) * 2, device_after - device_before);
+    EXPECT_GT(host_after - host_before, 2 * kOffloadArenaAtLeast);
+    EXPECT_LE(host_after - host_before, size_t{20} << 20);
+  }
+}
+
+// The waves the kernels run a staged layer block in are those the planner
+// counts when it sizes a stage.
+TEST_P(MoePluginTest, StageWavesMatchThePlanner) {
+  if (std::strcmp(GetParam(), "") != 0) {
+    GTEST_SKIP() << "Runs once: no arena is loaded.";
+  }
+  struct Routing {
+    int32_t experts;
+    int32_t top_k;
+  };
+  int waved = 0;
+  for (const Routing layer :
+       {Routing{128, 8}, Routing{64, 2}, Routing{16, 2}}) {
+    for (int32_t rows = 0; rows <= 9; ++rows) {
+      for (int32_t slots = 0; slots <= 66; ++slots) {
+        for (const int group_rows : {0, 1}) {
+          for (const int slot_rows : {0, 1}) {
+            const LiteRtNvidiaMoeShape shape = {
+                rows, layer.top_k, layer.experts, 704, 128, 1};
+            LiteRtNvidiaMoeArena arena{};
+            arena.compact_scales = 1;
+            arena.group_rows = group_rows;
+            // The kernels group the rows of a launch of two or more.
+            const bool grouped = group_rows != 0 && slot_rows == 0 && rows >= 2;
+            const int32_t waves = LiteRtNvidiaMoeBlockStageWaves(
+                &shape, &arena, slots, slot_rows);
+            EXPECT_EQ(waves,
+                      MoeStageWavesForTest(rows, layer.top_k, layer.experts,
+                                           slots, grouped))
+                << rows << " rows, top_k " << layer.top_k << ", "
+                << layer.experts << " experts, " << slots << " slots, grouped "
+                << grouped;
+            waved += waves > 1;
+          }
+        }
+      }
+    }
+  }
+  EXPECT_GT(waved, 0);
 }
 
 }  // namespace

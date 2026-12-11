@@ -232,6 +232,28 @@ bool GetMoeArenaOffloadForTest(const MoeExpertSource& source,
 // (default on).
 void SetMoePinDenseOverrideForTest(int32_t mode) noexcept;
 
+// The waves the offload planner counts for a staged launch of `rows` rows
+// over a stage of `slots` slots (MoeStageWaves of moe_placement.h), for tests
+// to hold against the kernels' LiteRtNvidiaMoeBlockStageWaves.
+int32_t MoeStageWavesForTest(int32_t rows, int32_t top_k, int32_t experts,
+                             int32_t slots, bool grouped) noexcept;
+
+// Overrides LITERT_NVIDIA_MOE_BLOCK_STAGING for tests: 0 gives the hosted
+// arena of a layer block no decode stage and no prefill prefetch buffer, > 0
+// gives it both where the device has room, < 0 restores the environment
+// setting (default on).
+void SetMoeBlockStagingOverrideForTest(int32_t mode) noexcept;
+
+// Overrides LITERT_NVIDIA_MOE_STAGE_ROWS for tests: the rows of a step, 1 to
+// 8, a layer block's stage is sized to take in one wave (5 by default). Zero
+// or negative values restore the environment setting.
+void SetMoeStageRowsOverrideForTest(int32_t rows) noexcept;
+
+// Overrides LITERT_NVIDIA_MOE_HOST_SPREAD for tests: 0 hosts the last arenas
+// in load order, > 0 spaces the hosted arenas of an offload plan evenly, < 0
+// restores the environment setting (default on).
+void SetMoeHostSpreadOverrideForTest(int32_t mode) noexcept;
+
 // Where a loaded arena is and the device memory it holds as a hosted arena.
 struct MoeArenaOffloadInfo {
   bool on_device = false;
