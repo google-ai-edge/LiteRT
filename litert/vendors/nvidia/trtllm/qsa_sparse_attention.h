@@ -114,6 +114,15 @@ extern "C" cudaError_t LiteRtNvidiaLaunchQsaAttention(
     const LiteRtNvidiaQsaRows* row_model, void* out, void* workspace,
     cudaStream_t stream);
 
+// Same as LiteRtNvidiaLaunchQsaAttention, taking an optional [rows, 4] int32
+// mask_rows table from LiteRtNvidiaLaunchQsaMaskRows (null reads `mask`
+// directly; ignored when mask_type is kLiteRtNvidiaQsaMaskRows).
+extern "C" cudaError_t LiteRtNvidiaLaunchQsaAttentionWithMaskRows(
+    const LiteRtNvidiaQsaAttentionParams* params, const void* q, const void* k,
+    const void* v, const int32_t* topk, const void* mask,
+    const int32_t* mask_rows, const LiteRtNvidiaQsaRows* row_model, void* out,
+    void* workspace, cudaStream_t stream);
+
 // Overrides LITERT_NVIDIA_QSA_DECODE_FAST for tests: 0 disables the O(1)
 // single-row row-model visibility fast path, parallel list bitmap scan, and
 // vectorized INT8 cache loads; > 0 enables them; < 0 restores the environment

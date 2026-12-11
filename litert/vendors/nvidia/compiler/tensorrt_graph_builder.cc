@@ -59,6 +59,7 @@
 #include "litert/vendors/nvidia/compiler/gated_delta_plugin.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_rotated_join.h"
 #include "litert/vendors/nvidia/compiler/general_attention_plugin.h"
+#include "litert/vendors/nvidia/compiler/hc_inject_norm_match.h"
 #include "litert/vendors/nvidia/compiler/hyper_connection_plugin.h"
 #include "litert/vendors/nvidia/compiler/int8_cache_write_plugin.h"
 #include "litert/vendors/nvidia/compiler/kronecker_rotation_plugin.h"
@@ -74,6 +75,7 @@
 #include "litert/vendors/nvidia/compiler/quant_attention_plugin.h"
 #include "litert/vendors/nvidia/compiler/quant_linear_plugin.h"
 #include "litert/vendors/nvidia/compiler/rotated_linear_decomposition.h"
+#include "litert/vendors/nvidia/compiler/rotated_linear_gemm_group_plugin.h"
 #include "litert/vendors/nvidia/compiler/rotated_linear_op.h"
 #include "litert/vendors/nvidia/compiler/rotated_linear_prologue_plugin.h"
 #include "litert/vendors/nvidia/compiler/slot_network.h"
@@ -101,6 +103,8 @@
 #include "litert/vendors/nvidia/trtllm/qsa_indexer.h"
 #include "litert/vendors/nvidia/trtllm/qsa_sparse_attention.h"
 #include "litert/vendors/nvidia/trtllm/quant_linear.h"
+#include "litert/vendors/nvidia/trtllm/rotated_linear_gemm.h"
+#include "litert/vendors/nvidia/trtllm/rotated_linear_gemm_reference.h"
 #include "litert/vendors/nvidia/trtllm/rotated_linear_prologue.h"
 #include "litert/vendors/nvidia/trtllm/subbyte_gemm.h"
 #include "litert/vendors/nvidia/trtllm/tiled_attention.h"
@@ -145,6 +149,39 @@ bool EnvEnabled(const char* name, bool default_value) {
     return default_value;
   }
   return std::strcmp(value, "0") != 0;
+}
+
+// The most auxiliary streams TensorRT may run an engine's parallel branches on
+// (IBuilderConfig::setMaxAuxStreams), or nullopt to leave the number to
+// TensorRT's own heuristic. LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS: unset, 2;
+// an integer in [0, 8], that many (0 is single-stream inference); "auto" or
+// "-1", the heuristic, which is what engines were built with before the
+// variable. Any other value is ignored and logged. It is a maximum: an engine
+// uses fewer where it has less to run in parallel or TensorRT finds no gain,
+// and the dispatch provides as many streams as the engine reports. The value
+// changes the engine, so the variable is part of the AOT cache key
+// (kCompileEnvironmentVariables in compiler_plugin.cc).
+std::optional<int32_t> TensorRtMaxAuxStreams() {
+  constexpr int32_t kDefaultMaxAuxStreams = 2;
+  constexpr int32_t kLargestMaxAuxStreams = 8;
+  const char* value = std::getenv("LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS");
+  if (value == nullptr || value[0] == '\0') {
+    return kDefaultMaxAuxStreams;
+  }
+  if (std::strcmp(value, "auto") == 0 || std::strcmp(value, "-1") == 0) {
+    return std::nullopt;
+  }
+  char* end = nullptr;
+  const long long parsed = std::strtoll(value, &end, 10);
+  if (end == value || *end != '\0' || parsed < 0 ||
+      parsed > kLargestMaxAuxStreams) {
+    LITERT_LOG(LITERT_WARNING,
+               "Ignoring LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS=%s: expected "
+               "an integer in [0, %d], auto or -1",
+               value, kLargestMaxAuxStreams);
+    return kDefaultMaxAuxStreams;
+  }
+  return static_cast<int32_t>(parsed);
 }
 
 // The type of the activations inside an island
@@ -5002,6 +5039,14 @@ class TensorRtGraphBuilder {
         config_->setBuilderOptimizationLevel(static_cast<int32_t>(parsed));
       }
     }
+    if (const std::optional<int32_t> max_aux_streams = TensorRtMaxAuxStreams();
+        max_aux_streams.has_value() &&
+        !config_->setMaxAuxStreams(*max_aux_streams)) {
+      LITERT_LOG(LITERT_WARNING,
+                 "NVIDIA TensorRT-RTX declined %d auxiliary streams; the "
+                 "engine keeps TensorRT's own number",
+                 *max_aux_streams);
+    }
     // TensorRT derives the tactic-DRAM budget from free device memory, which
     // is unreliable under WSL; allow pinning it explicitly.
     const size_t tactic_dram_mb =
@@ -5081,6 +5126,7 @@ class TensorRtGraphBuilder {
     LITERT_RETURN_IF_ERROR(FindPleTailBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindQuantRegions(subgraph));
     LITERT_RETURN_IF_ERROR(FindMoeInputRotations(subgraph));
+    LITERT_RETURN_IF_ERROR(FindHcInjectNormBlocks(subgraph));
     FindFp32LogitsHead(subgraph, trtllm_head);
     FindFp32RouterLogits(subgraph);
     if (megakernel_body_) {
@@ -19667,6 +19713,43 @@ class TensorRtGraphBuilder {
     return GetQsaFp32Operand(mask, "qsa_mask_");
   }
 
+  // Optional [1, S, 4] INT32 interval summary for BOOL QSA masks, memoized
+  // once per distinct mask tensor (enabled by default; set
+  // LITERT_NVIDIA_QSA_MASK_INTERVALS=0 to disable).
+  static bool QsaMaskIntervalsEnabled() {
+    const char* value = std::getenv("LITERT_NVIDIA_QSA_MASK_INTERVALS");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+  }
+
+  Expected<nvinfer1::ITensor*> GetQsaMaskRows(nvinfer1::ITensor* mask) {
+    if (!QsaMaskIntervalsEnabled() || mask == nullptr ||
+        mask->getType() != nvinfer1::DataType::kBOOL) {
+      return nullptr;
+    }
+    if (const auto it = qsa_mask_rows_.find(mask); it != qsa_mask_rows_.end()) {
+      return it->second;
+    }
+    TrtPtr<nvinfer1::IPluginV3> plugin(CreateQsaMaskRowsPlugin());
+    if (!plugin) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to create the QSA mask rows plugin");
+    }
+    nvinfer1::ITensor* inputs[] = {mask};
+    auto* layer =
+        tensorrt_rtx_1_5_0_99::AddPluginV3(*network_, inputs, 1, *plugin);
+    if (layer == nullptr || layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add the QSA mask rows plugin layer");
+    }
+    const std::string name =
+        "cuda_qsa_mask_rows_" + std::to_string(qsa_mask_rows_.size());
+    layer->setName(KeepName(UniqueName(name)));
+    layer->getOutput(0)->setName(KeepName(UniqueName(name)));
+    owned_plugins_.push_back(std::move(plugin));
+    qsa_mask_rows_[mask] = layer->getOutput(0);
+    return layer->getOutput(0);
+  }
+
   // odml.qsa_indexer_update as the QSA indexer plugin (ParseQsaIndexerUpdate):
   // the ring and the pool enter and leave the network in the model's type.
   Expected<void> LowerCompositeQsaIndexer(const Op& op) {
@@ -19697,16 +19780,18 @@ class TensorRtGraphBuilder {
     LITERT_ASSIGN_OR_RETURN(auto* sin, GetQsaFp32Operand(in[6], "qsa_sin_"));
     LITERT_ASSIGN_OR_RETURN(auto* start_pos, GetTensor(in[7]));
     LITERT_ASSIGN_OR_RETURN(auto* mask, GetQsaMask(in[8]));
-    TrtPtr<nvinfer1::IPluginV3> plugin(
-        CreateQsaIndexerPlugin(p.block_topk, p.rms_norm_eps, p.scale));
+    LITERT_ASSIGN_OR_RETURN(auto* mask_rows, GetQsaMaskRows(mask));
+    const bool has_mask_rows = mask_rows != nullptr;
+    TrtPtr<nvinfer1::IPluginV3> plugin(CreateQsaIndexerPlugin(
+        p.block_topk, p.rms_norm_eps, p.scale, has_mask_rows));
     if (!plugin) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to create the QSA indexer plugin");
     }
     nvinfer1::ITensor* inputs[] = {q,   k_new, states[0], states[1], norm,
-                                   cos, sin,   start_pos, mask};
+                                   cos, sin,   start_pos, mask,      mask_rows};
     auto* layer = tensorrt_rtx_1_5_0_99::AddPluginV3(
-        *network_, inputs, std::size(inputs), *plugin);
+        *network_, inputs, has_mask_rows ? 10 : 9, *plugin);
     if (layer == nullptr || layer->getOutput(0) == nullptr ||
         layer->getOutput(1) == nullptr || layer->getOutput(2) == nullptr) {
       return Error(kLiteRtStatusErrorCompilation,
@@ -19800,17 +19885,21 @@ class TensorRtGraphBuilder {
     }
     LITERT_ASSIGN_OR_RETURN(auto* topk, GetTensor(in[3]));
     LITERT_ASSIGN_OR_RETURN(auto* mask, GetQsaMask(in[4]));
+    LITERT_ASSIGN_OR_RETURN(auto* mask_rows, GetQsaMaskRows(mask));
+    const bool has_mask_rows = mask_rows != nullptr;
     const int32_t int8_tiled =
         (parsed->int8_caches && rows) ? QsaInt8TiledMode() : 0;
-    TrtPtr<nvinfer1::IPluginV3> plugin(CreateQsaAttentionPlugin(
-        p.scale, /*value_columns=*/!rows, p.k_scale, p.v_scale, int8_tiled));
+    TrtPtr<nvinfer1::IPluginV3> plugin(
+        CreateQsaAttentionPlugin(p.scale, /*value_columns=*/!rows, p.k_scale,
+                                 p.v_scale, int8_tiled, has_mask_rows));
     if (!plugin) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to create the QSA attention plugin");
     }
-    nvinfer1::ITensor* inputs[] = {q, caches[0], caches[1], topk, mask};
+    nvinfer1::ITensor* inputs[] = {q,    caches[0], caches[1],
+                                   topk, mask,      mask_rows};
     auto* layer = tensorrt_rtx_1_5_0_99::AddPluginV3(
-        *network_, inputs, std::size(inputs), *plugin);
+        *network_, inputs, has_mask_rows ? 6 : 5, *plugin);
     if (layer == nullptr || layer->getOutput(0) == nullptr) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to add the QSA attention plugin layer");
@@ -20080,6 +20169,10 @@ class TensorRtGraphBuilder {
         rot != moe_input_rot_anchors_.end()) {
       return LowerMoeInputRotation(op, rot->second);
     }
+    if (auto hc = hc_inject_norm_anchor_ops_.find(op.Get());
+        hc != hc_inject_norm_anchor_ops_.end()) {
+      return LowerHcInjectNormBlock(op, hc->second);
+    }
     if (unlowered_ops_.count(op.Get()) != 0) {
       return {};
     }
@@ -20278,6 +20371,8 @@ class TensorRtGraphBuilder {
   // Value cache inputs and their updated outputs held as [B, H, S, D],
   // including read-only inputs explicitly shared from another compiled model.
   std::unordered_set<LiteRtTensor> transposed_caches_;
+  // Memoized [1, S, 4] INT32 interval summaries for distinct BOOL QSA masks.
+  std::unordered_map<nvinfer1::ITensor*, nvinfer1::ITensor*> qsa_mask_rows_;
   // Attention blocks fused into the CUDA plugin, by member op, and the mask
   // tilings that only fed them.
   std::vector<DecodeAttentionBlock> attention_blocks_;
@@ -20341,6 +20436,7 @@ class TensorRtGraphBuilder {
 
   // The lowerings of the odml.rotated_linear composite and of the forms of
   // the "moe" custom op of moe_ext_op.h, as members of this builder.
+#include "litert/vendors/nvidia/compiler/hc_inject_norm_lowering.inc"
 #include "litert/vendors/nvidia/compiler/moe_ext_lowering.inc"
 #include "litert/vendors/nvidia/compiler/rotated_linear_lowering.inc"
 };

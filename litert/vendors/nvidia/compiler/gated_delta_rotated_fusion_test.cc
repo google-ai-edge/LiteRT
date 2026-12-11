@@ -53,6 +53,7 @@
 #include "litert/vendors/nvidia/tensorrt_logger.h"
 #include "NvInfer.h"
 #include "litert/vendors/nvidia/tools/tflite_builder.h"
+#include "litert/vendors/nvidia/trtllm/rotated_linear_gemm.h"
 #include "litert/vendors/nvidia/windows_compat.h"
 #include "tflite/schema/schema_generated.h"
 
@@ -687,8 +688,22 @@ void RunEngine(const LoadedModel& loaded, const RunInputs& in,
       std::getenv("LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_GROUPS");
   const bool groups_on =
       groups_env == nullptr || std::strcmp(groups_env, "0") != 0;
+  const char* gemm_groups_env =
+      std::getenv("LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_GEMM_GROUPS");
+  const bool gemm_groups_on =
+      (gemm_groups_env == nullptr || std::strcmp(gemm_groups_env, "0") != 0) &&
+      LiteRtNvidiaRotatedLinearGemmAvailable();
   if (tokens <= 8 && groups_on) {
     EXPECT_NE(result->layers.find("LiteRtNvidiaRotatedLinearGroup"),
+              std::string::npos)
+        << result->layers;
+    EXPECT_EQ(result->layers.find("LiteRtNvidiaRotatedLinearPrologue"),
+              std::string::npos)
+        << result->layers;
+    EXPECT_EQ(result->layers.find("MatrixMultiply"), std::string::npos);
+    EXPECT_EQ(result->layers.find("[Matrix Multiply]"), std::string::npos);
+  } else if (tokens > 8 && tokens % 128 == 0 && gemm_groups_on) {
+    EXPECT_NE(result->layers.find("LiteRtNvidiaRotatedLinearGemmGroup"),
               std::string::npos)
         << result->layers;
     EXPECT_EQ(result->layers.find("LiteRtNvidiaRotatedLinearPrologue"),
@@ -881,7 +896,14 @@ void VerifyFusedVsUnfused(const FusionModelConfig& cfg, int32_t num_valid) {
       std::getenv("LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_GROUPS");
   const bool groups_on =
       groups_env == nullptr || std::strcmp(groups_env, "0") != 0;
-  if (!cfg.three_way_zba || (cfg.tokens <= 8 && groups_on)) {
+  const char* gemm_groups_env =
+      std::getenv("LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_GEMM_GROUPS");
+  const bool gemm_group_active =
+      cfg.tokens > 8 && cfg.tokens % 128 == 0 &&
+      (gemm_groups_env == nullptr || std::strcmp(gemm_groups_env, "0") != 0) &&
+      LiteRtNvidiaRotatedLinearGemmAvailable();
+  if (!cfg.three_way_zba || (cfg.tokens <= 8 && groups_on) ||
+      gemm_group_active) {
     EXPECT_EQ(fused.layers.find("Concatenation"), std::string::npos)
         << fused.layers;
     EXPECT_EQ(fused.layers.find("Conc"), std::string::npos) << fused.layers;
@@ -890,8 +912,17 @@ void VerifyFusedVsUnfused(const FusionModelConfig& cfg, int32_t num_valid) {
         << fused.layers;
   }
   if (cfg.three_way_zba && !cfg.three_way_non_centered && cfg.tokens > 8) {
-    EXPECT_NE(fused.layers.find("cuda_subbyte_gemv_int2_as_int4_"),
-              std::string::npos);
+    if (gemm_group_active) {
+      EXPECT_NE(fused.layers.find("LiteRtNvidiaRotatedLinearGemmGroup"),
+                std::string::npos)
+          << fused.layers;
+      EXPECT_EQ(fused.layers.find("cuda_subbyte_gemv_int2_as_int4_"),
+                std::string::npos)
+          << fused.layers;
+    } else {
+      EXPECT_NE(fused.layers.find("cuda_subbyte_gemv_int2_as_int4_"),
+                std::string::npos);
+    }
   }
   if (cfg.three_way_non_centered) {
     EXPECT_EQ(fused.layers.find("cuda_subbyte_gemv_int2_as_int4_"),
