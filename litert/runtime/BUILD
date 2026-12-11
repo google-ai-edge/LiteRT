@@ -874,6 +874,7 @@ cc_library(
         "//litert/cc/internal:litert_dispatch_delegate_vendor_options",
         "//litert/cc/internal:litert_handle",
         "//litert/cc/internal:litert_tensor_buffer_utils",
+        "//litert/compiler/plugin:litert_compiler_options",
         "//litert/core:buffer_error_reporter",
         "//litert/core:build_stamp",
         "//litert/core:dispatch_op_schema",
@@ -936,6 +937,7 @@ cc_library(
         ],
         "//conditions:default": [
             ":magic_number_utils",
+            ":shape_specialization_utils",
             "//tflite/c:c_api",
             "//tflite/c:c_api_opaque",
             "//tflite/kernels:builtin_ops",

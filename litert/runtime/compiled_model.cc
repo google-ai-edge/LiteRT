@@ -86,6 +86,7 @@
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/cc/litert_opaque_options.h"
+#include "litert/compiler/plugin/litert_compiler_options.h"
 #include "litert/core/buffer_error_reporter.h"
 #include "litert/core/build_stamp.h"
 #include "litert/core/dispatch_op_schema.h"
@@ -114,6 +115,7 @@
 #include "litert/runtime/litert_runtime_options.h"
 #if !defined(LITERT_NO_BUILTIN_OPS)
 #include "litert/runtime/magic_number_utils.h"
+#include "litert/runtime/shape_specialization_utils.h"
 #endif  // !defined(LITERT_NO_BUILTIN_OPS)
 #include "litert/runtime/metrics.h"
 #include "litert/runtime/model_buffer_writes.h"
@@ -763,6 +765,17 @@ Expected<void> LiteRtCompiledModelT::InitializeRuntime(
   tflite::InterpreterBuilder builder(
       fb_model_->GetModel(), *resolver, error_reporter_.get(),
       &interpreter_options, fb_model_->allocation());
+#if !defined(LITERT_NO_BUILTIN_OPS)
+  if (shape_specializations_ != nullptr) {
+    std::vector<tflite::InterpreterBuilder::SubgraphSpecialization> subgraphs;
+    subgraphs.reserve(shape_specializations_->size());
+    for (const litert::internal::SubgraphWithSpecializedShapes& specialization :
+         *shape_specializations_) {
+      subgraphs.push_back(specialization.subgraph);
+    }
+    builder.SetSubgraphSpecializations(std::move(subgraphs));
+  }
+#endif  // !defined(LITERT_NO_BUILTIN_OPS)
   {
     LITERT_PERFETTO_TRACE_EVENT("CompiledModel TFLite Graph Conversion");
     builder(&interp_);
@@ -1200,6 +1213,8 @@ Expected<void> LiteRtCompiledModelT::InitializeModel(
         litert::internal::GetTflFlatbuffer(model).Buf().Data());
   }
 #if !defined(LITERT_NO_BUILTIN_OPS)
+  // Shape specializations were computed from the magic numbers in Create(),
+  // which are replaced in place here.
   LITERT_RETURN_IF_ERROR(
       litert::internal::ReplaceMagicNumbersIfAny(env, model));
 #endif  // !defined(LITERT_NO_BUILTIN_OPS)
@@ -1381,6 +1396,69 @@ Expected<LiteRtCompiledModelT::Ptr> LiteRtCompiledModelT::Create(
         !runtime_options.selected_signature_keys.empty()) {
       jit_compilation_options->selected_signature_keys =
           std::move(runtime_options.selected_signature_keys);
+    }
+  }
+
+  // "Add" mode shape specializations. They are resolved here because they
+  // depend on the magic numbers of the model, which InitializeModel() replaces.
+  if (auto data = litert::FindOpaqueData<const char>(
+          opaque_options, LiteRtCompilerOptionsT::Identifier());
+      data && absl::StrContains(*data, "shape_specializations")) {
+    // A name in the options may contain that substring too, so they are
+    // parsed to tell.
+    LiteRtCompilerOptionsT compiler_options;
+    absl::string_view serialized_options(*data);
+    LITERT_RETURN_IF_ERROR(litert::internal::ParseLiteRtCompilerOptions(
+        serialized_options.data(), serialized_options.size(),
+        &compiler_options));
+    if (compiler_options.HasShapeSpecializations()) {
+#if !defined(LITERT_NO_BUILTIN_OPS)
+      // TODO: b/582311047 - Reject a source signature whose input shapes are
+      // also refined in place (`*_input_shapes`).
+      if (IsCompiled(*model)) {
+        // Its dispatch ops were compiled for the shapes of the model.
+        return Error(kLiteRtStatusErrorUnsupported,
+                     "Shape specializations are not supported for models "
+                     "compiled for NPU yet.");
+      }
+      const LiteRtMagicNumberConfigs* magic_number_configs = nullptr;
+      if (auto option =
+              env->GetOption(kLiteRtEnvOptionTagMagicNumberConfigs)) {
+        magic_number_configs =
+            reinterpret_cast<const LiteRtMagicNumberConfigs*>(
+                option->ptr_value);
+      }
+      LITERT_ASSIGN_OR_RETURN(
+          auto shape_specializations,
+          litert::internal::BuildSubgraphsWithSpecializedShapes(
+              *model, magic_number_configs,
+              compiler_options.shape_specializations));
+      // A new signature that is not selected could never be used. Checked
+      // here, before the model is changed and the interpreter is built.
+      const std::vector<std::string>& selected_keys =
+          jit_compilation_options->selected_signature_keys;
+      for (const litert::internal::SubgraphWithSpecializedShapes&
+               specialization : shape_specializations) {
+        const std::string& key = specialization.subgraph.signature_key;
+        if (!selected_keys.empty() &&
+            !absl::c_linear_search(selected_keys, key)) {
+          return Error(
+              kLiteRtStatusErrorInvalidArgument,
+              absl::StrCat("Shape specialization '", key,
+                           "' adds a signature that is not selected. Add it "
+                           "to the selected signatures or remove the shape "
+                           "specialization."));
+        }
+      }
+      if (!shape_specializations.empty()) {
+        compiled_model->shape_specializations_ = std::make_shared<
+            const std::vector<litert::internal::SubgraphWithSpecializedShapes>>(
+            std::move(shape_specializations));
+      }
+#else
+      return Error(kLiteRtStatusErrorUnsupported,
+                   "Shape specializations need the builtin ops.");
+#endif  // !defined(LITERT_NO_BUILTIN_OPS)
     }
   }
 
@@ -1671,6 +1749,14 @@ Expected<LiteRtCompiledModelT::Ptr> LiteRtCompiledModelT::Create(
         "Some ops are not accelerated. Add kLiteRtHwAcceleratorCpu to the "
         "compilation accelerator set to allow using the CPU to run those.");
   }
+#if !defined(LITERT_NO_BUILTIN_OPS)
+  if (compiled_model->shape_specializations_ != nullptr) {
+    LITERT_RETURN_IF_ERROR(
+        compiled_model->CheckSpecializationsFullyDelegated());
+    LITERT_RETURN_IF_ERROR(
+        compiled_model->AppendSignaturesWithSpecializedShapes(*model));
+  }
+#endif  // !defined(LITERT_NO_BUILTIN_OPS)
   compiled_model->CheckCpuTensors();
   return compiled_model;
 }
@@ -1956,6 +2042,110 @@ bool LiteRtCompiledModelT::HasNonDelegatedOps() const {
   return false;
 }
 
+#if !defined(LITERT_NO_BUILTIN_OPS)
+Expected<void> LiteRtCompiledModelT::CheckSpecializationsFullyDelegated() {
+  for (const litert::internal::SubgraphWithSpecializedShapes& specialization :
+       *shape_specializations_) {
+    if (!specialization.fully_delegated_only) {
+      continue;
+    }
+    const std::string& key = specialization.subgraph.signature_key;
+    const int subgraph_index =
+        interp_->GetSubgraphIndexFromSignature(key.c_str());
+    if (subgraph_index < 0 ||
+        !interp_->subgraph(subgraph_index)->IsFullyDelegated()) {
+      return Unexpected(
+          kLiteRtStatusErrorUnsupported,
+          absl::StrCat(
+              "Shape specialization '", key,
+              "' has a composite op whose decomposition depends on the "
+              "specialized shape, so it must be fully delegated to an "
+              "accelerator that implements the composite op (e.g. GPU)."));
+    }
+  }
+  return {};
+}
+
+namespace {
+
+// Whether the shapes of the outputs of `runner` are only known once its
+// tensors are allocated.
+bool OutputShapesNeedAllocation(tflite::SignatureRunner& runner) {
+  for (const char* name : runner.subgraph_output_names()) {
+    const TfLiteTensor* tensor = runner.output_tensor(name);
+    if (tensor == nullptr || tensor->dims == nullptr ||
+        tensor->dims->size == 0) {
+      return true;
+    }
+    const TfLiteIntArray* signature = tensor->dims_signature;
+    for (int i = 0; signature != nullptr && i < signature->size; ++i) {
+      if (signature->data[i] < 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+Expected<std::vector<int32_t>> LiteRtCompiledModelT::GetInterpreterTensorShape(
+    absl::string_view signature_key, absl::string_view name, bool is_input) {
+  tflite::SignatureRunner* runner = GetSignatureRunner(signature_key);
+  const std::string tensor_name(name);
+  const TfLiteTensor* tensor =
+      runner == nullptr ? nullptr
+      : is_input        ? runner->input_tensor(tensor_name.c_str())
+                        : runner->output_tensor(tensor_name.c_str());
+  if (tensor == nullptr || tensor->dims == nullptr) {
+    return Unexpected(
+        kLiteRtStatusErrorNotFound,
+        absl::StrCat("No tensor '", name, "' in signature '", signature_key,
+                     "'"));
+  }
+  return std::vector<int32_t>(tensor->dims->data,
+                              tensor->dims->data + tensor->dims->size);
+}
+
+Expected<void> LiteRtCompiledModelT::AppendSignaturesWithSpecializedShapes(
+    LiteRtModelT& model) {
+  for (const litert::internal::SubgraphWithSpecializedShapes& specialization :
+       *shape_specializations_) {
+    const tflite::InterpreterBuilder::SubgraphSpecialization& spec =
+        specialization.subgraph;
+    tflite::SignatureRunner* runner = GetSignatureRunner(spec.signature_key);
+    if (runner == nullptr) {
+      return Unexpected(kLiteRtStatusErrorNotFound,
+                        absl::StrCat("No signature runner of shape "
+                                     "specialization '",
+                                     spec.signature_key, "'"));
+    }
+    // New input shapes only reach the outputs once the tensors are allocated,
+    // even if the model does not mark the outputs as dynamic.
+    if (spec.input_dims.empty() && !OutputShapesNeedAllocation(*runner)) {
+      continue;
+    }
+    if (runner->AllocateTensors() != kTfLiteOk) {
+      return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                        absl::StrCat("Failed to allocate tensors of shape "
+                                     "specialization '",
+                                     spec.signature_key, "'"));
+    }
+    LITERT_RETURN_IF_ERROR(MarkSignatureAllocationUpToDate(runner));
+  }
+  // The new signatures report the shapes they have in the interpreter.
+  auto shape_of = [this](absl::string_view signature_key,
+                         absl::string_view name, bool is_input) {
+    return GetInterpreterTensorShape(signature_key, name, is_input);
+  };
+  LITERT_RETURN_IF_ERROR(
+      litert::internal::AppendSignaturesWithSpecializedShapes(
+          model, *shape_specializations_, shape_of));
+  shape_specializations_.reset();
+  return {};
+}
+#endif  // !defined(LITERT_NO_BUILTIN_OPS)
+
 void LiteRtCompiledModelT::CheckCpuTensors() {
   cpu_tensors_.clear();
   for (int subgraph_no : active_subgraph_indices_) {
@@ -2151,6 +2341,19 @@ Expected<bool> LiteRtCompiledModelT::ApplyPluginsWithCaching(
   // cache first.
   auto maybe_compiled_plugins =
       TryGetCompilerPlugins(options, env, hw_accelerators);
+  // Rejected before the model is pruned, compiled or cached. Only a plugin
+  // for the requested accelerators would be applied: an NPU plugin does not
+  // get in the way of the GPU.
+  if (shape_specializations_ != nullptr && maybe_compiled_plugins.HasValue()) {
+    for (const auto& plugin : *maybe_compiled_plugins) {
+      auto supported_hardware = plugin.SupportedHardware();
+      if (supported_hardware && (*supported_hardware & hw_accelerators) != 0) {
+        return Unexpected(kLiteRtStatusErrorUnsupported,
+                          "Shape specializations are not supported for models "
+                          "compiled by a compiler plugin yet.");
+      }
+    }
+  }
   // Keep caller-visible signatures consistent with the compiled FlatBuffer,
   // including when compilation is skipped because the cache already has it.
   if (maybe_compiled_plugins.HasValue() &&
@@ -2559,14 +2762,16 @@ tflite::SignatureRunner* LiteRtCompiledModelT::GetSignatureRunner(
   if (!interp_ || !ValidateSignatureIsActive(signature_key)) {
     return nullptr;
   }
-  if (signature_runners_.contains(signature_key)) {
-    return signature_runners_[signature_key];
+  if (auto it = signature_runners_.find(signature_key);
+      it != signature_runners_.end()) {
+    return it->second;
   }
   auto runner =
       interp_->GetSignatureRunner(signature_key == litert::kDefaultSignatureKey
                                       ? nullptr
                                       : std::string(signature_key).c_str());
-  signature_runners_[signature_key] = runner;
+  // The map owns its keys: `signature_key` may not outlive this call.
+  signature_runners_.emplace(signature_key, runner);
   return runner;
 }
 

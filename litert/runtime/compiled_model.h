@@ -77,6 +77,8 @@ class LiteRtDelegationMetricsT {
 
 namespace litert::internal {
 
+struct SubgraphWithSpecializedShapes;
+
 // `roots` plus, if one of their transitive callees in `call_graph` is in
 // `dispatch_subgraphs`, all of those callees. Falls back to `roots` if there
 // is no `call_graph` or it does not have `num_subgraphs` entries. Sorted.
@@ -484,6 +486,21 @@ class LiteRtCompiledModelT {
   // Checks the CPU Tensors and stores them in the `cpu_tensors_` set.
   void CheckCpuTensors();
 
+  // Checks, once the delegates are applied, that the new signatures of
+  // `shape_specializations_` that must be fully delegated are.
+  litert::Expected<void> CheckSpecializationsFullyDelegated();
+
+  // Adds the new signatures of `shape_specializations_` to `model` with the
+  // shapes they have in the interpreter, which must have its delegates applied.
+  // Resets `shape_specializations_`.
+  litert::Expected<void> AppendSignaturesWithSpecializedShapes(
+      LiteRtModelT& model);
+
+  // Returns the shape that the input (or the output) `name` of the signature
+  // `signature_key` has in the interpreter.
+  litert::Expected<std::vector<int32_t>> GetInterpreterTensorShape(
+      absl::string_view signature_key, absl::string_view name, bool is_input);
+
   litert::Expected<void> ResizeInputTensorImpl(size_t signature_index,
                                                size_t input_index,
                                                absl::Span<const int> dims,
@@ -569,6 +586,10 @@ class LiteRtCompiledModelT {
   // Recorded only if `record_call_graph_` (NPU with selected signatures).
   std::optional<litert::internal::SubgraphCallGraph> fb_call_graph_;
   bool record_call_graph_ = false;
+  // "Add" mode shape specializations, only set while the model is created.
+  std::shared_ptr<
+      const std::vector<litert::internal::SubgraphWithSpecializedShapes>>
+      shape_specializations_;
 
   // If JIT compilation hasn't happened, the flatbuffer fd belongs to the
   // incoming literal model. If JIT compilation has happened, the fd belongs to
@@ -638,8 +659,7 @@ class LiteRtCompiledModelT {
 
   // Map from signature key to SignatureRunner. This is used to lazy calling
   // GetSignatureRunner() which is expensive.
-  absl::flat_hash_map<absl::string_view, tflite::SignatureRunner*>
-      signature_runners_;
+  absl::flat_hash_map<std::string, tflite::SignatureRunner*> signature_runners_;
 
   // Map to track which signature needs allocation.
   absl::flat_hash_map<const tflite::SignatureRunner*, bool>
