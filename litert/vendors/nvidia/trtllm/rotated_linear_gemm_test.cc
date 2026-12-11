@@ -1951,8 +1951,10 @@ TEST(RotatedLinearGemmTest, PrefillCodesPathMatchesLegacyPathBitForBit) {
       ASSERT_NO_FATAL_FAILURE(ExpectSameBuffers(pc.group, expected, actual));
     }
   }
-  // Against each other, over the shapes and group sizes of prefill: past
-  // eight members the GEMM splits, past eight keys the prep does.
+  // Against each other on the FP32 path, over the shapes and group sizes of
+  // prefill: past eight members the GEMM splits, past eight keys the prep does.
+  // (The tensor-core path's output contract is checked in TcPipelineOutputs.)
+  const ScopedTensorCores fp32_codes(0);
   struct Dims {
     int input_size;
     int d;

@@ -280,10 +280,11 @@ extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearPrologueCodes(
 // after them are exact on the rows the kernel rotated. The unrotated key does
 // not depend on the rotation: it keeps its bits.
 //
-// Off unless the environment has LITERT_NVIDIA_ROTATED_LINEAR_PROLOGUE_TC=1
-// (read once per process). For tests: 1 turns the tensor cores on and 0 off
-// whatever the environment says, a negative value goes back to the
-// environment's choice. Shapes and devices they do not take run Fp32.
+// On by default unless the environment has
+// LITERT_NVIDIA_ROTATED_LINEAR_PROLOGUE_TC=0 (read once per process). For
+// tests: 1 turns the tensor cores on and 0 off whatever the environment says,
+// a negative value goes back to the environment's choice. Shapes and devices
+// they do not take run Fp32.
 extern "C" void LiteRtNvidiaSetRotatedLinearPrologueTensorCoresForTest(
     int32_t enabled);
 

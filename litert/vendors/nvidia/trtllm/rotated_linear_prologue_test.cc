@@ -1786,13 +1786,24 @@ TEST(RotatedLinearPrologueTest, PrologueCodesFp32MatchesReferenceBitForBit) {
           ASSERT_NO_FATAL_FAILURE(
               ExpectCodesEqual(expected, got, rows, dc.input_size));
           if (rows == 128 && want_sum) {
-            // Auto is Fp32's bits wherever no other arithmetic is enabled.
+            // Auto is Fp32's bits whenever the tensor cores are disabled (or
+            // do not take the shape).
+            LiteRtNvidiaSetRotatedLinearPrologueTensorCoresForTest(0);
             CodesRun automatic;
             ASSERT_NO_FATAL_FAILURE(
                 RunCodes(shape, device, want_sum, want_rotated,
                          kLiteRtNvidiaRotatedLinearCodesMathAuto, &automatic));
+            LiteRtNvidiaSetRotatedLinearPrologueTensorCoresForTest(-1);
             ASSERT_NO_FATAL_FAILURE(
                 ExpectCodesEqual(expected, automatic, rows, dc.input_size));
+            if (!LiteRtNvidiaRotatedLinearPrologueUsesTensorCores(&shape)) {
+              CodesRun default_auto;
+              ASSERT_NO_FATAL_FAILURE(RunCodes(
+                  shape, device, want_sum, want_rotated,
+                  kLiteRtNvidiaRotatedLinearCodesMathAuto, &default_auto));
+              ASSERT_NO_FATAL_FAILURE(ExpectCodesEqual(expected, default_auto,
+                                                       rows, dc.input_size));
+            }
           }
           // With the unrotated key: its codes, offsets, scales and sums (in
           // the prep kernel's order), and the rotated key's as without it.
@@ -2326,6 +2337,10 @@ TEST(RotatedLinearPrologueTest, TcSwitchAndShapesContract) {
     EXPECT_FALSE(LiteRtNvidiaRotatedLinearPrologueUsesTensorCores(nullptr));
   }
   if (!HaveTensorCores()) return;
+  if (std::getenv("LITERT_NVIDIA_ROTATED_LINEAR_PROLOGUE_TC") == nullptr) {
+    // On by default on capable devices when the env kill-switch is unset.
+    EXPECT_TRUE(LiteRtNvidiaRotatedLinearPrologueUsesTensorCores(&wide));
+  }
   const ScopedTensorCores on(1);
   for (const TcDims& dims : kTcDims) {
     const LiteRtNvidiaRotatedLinearPrologueShape shape = TcShape(dims, 1024);

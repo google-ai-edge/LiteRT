@@ -2475,7 +2475,7 @@ bool TcEnabled() {
   static const bool enabled = [] {
     const char* value =
         std::getenv("LITERT_NVIDIA_ROTATED_LINEAR_PROLOGUE_TC");
-    return value != nullptr && std::strcmp(value, "1") == 0;
+    return value == nullptr || std::strcmp(value, "0") != 0;
   }();
   return enabled;
 }
