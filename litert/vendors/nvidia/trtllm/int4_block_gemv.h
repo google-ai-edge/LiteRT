@@ -284,4 +284,9 @@ extern "C" cudaError_t LiteRtNvidiaLaunchMoeLayerBlockSlotRows(
 // <0 restores the default (enabled).
 extern "C" void LiteRtNvidiaSetMoeTwoWarpTierOverrideForTest(int32_t mode);
 
+// Test-only override for the single-pass gate+up INT2 hidden kernel
+// (LITERT_NVIDIA_MOE_INT2_DUAL): 0 forces the two-pass kernel, >0 forces the
+// single-pass dual kernel, <0 restores the environment setting (default on).
+extern "C" void LiteRtNvidiaSetMoeInt2DualOverrideForTest(int32_t mode);
+
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_INT4_BLOCK_GEMV_H_

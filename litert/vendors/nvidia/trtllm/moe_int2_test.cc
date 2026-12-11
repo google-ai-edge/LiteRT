@@ -33,6 +33,7 @@
 #include "cuda_runtime_api.h"
 #include "litert/vendors/nvidia/trtllm/int4_block_gemv.h"
 #include "litert/vendors/nvidia/trtllm/moe_ext_reference.h"
+#include "litert/vendors/nvidia/trtllm/moe_hidden_rotation.h"
 #include "litert/vendors/nvidia/trtllm/subbyte_gemm.h"
 
 extern "C" void LiteRtNvidiaSetMoeDecodeOptOverrideForTest(int32_t mode);
@@ -75,6 +76,16 @@ struct RestoreDecodeOpt {
 // Restores the 64-thread decode hidden tier override at scope exit.
 struct RestoreTwoWarpTier {
   ~RestoreTwoWarpTier() { LiteRtNvidiaSetMoeTwoWarpTierOverrideForTest(-1); }
+};
+
+// Restores the INT2 dual-hidden override at scope exit.
+struct RestoreInt2Dual {
+  ~RestoreInt2Dual() { LiteRtNvidiaSetMoeInt2DualOverrideForTest(-1); }
+};
+
+// Restores the fused hidden rotation override at scope exit.
+struct RestoreHiddenRotFused {
+  ~RestoreHiddenRotFused() { LiteRtNvidiaSetMoeHiddenRotationFusedForTest(-1); }
 };
 
 // One projection of the experts: INT2 rows as in a model file, the same rows
@@ -1172,6 +1183,46 @@ TEST(MoeInt2Test, TwoWarpTierMatchesNinetySixThreadsBitForBit) {
   }
 }
 
+// Single-pass gate+up INT2 hidden kernel (MoeHiddenDualKernel) matches both
+// the two-pass INT2 kernel and widened INT4 bit for bit over T1a's full grid
+// (all 4 thread tiers 32/64/96/128, rows 1/2/3/8, top_k 1/2/8/9, centered 0/1,
+// expert_major 0/1, all gates, plain & logits routing, 0/1/2-stage rotation).
+TEST(MoeInt2Test, DualHiddenKernelMatchesTwoPassBitForBit) {
+  const RestoreDecodeOpt restore_opt;
+  const RestoreInt2Dual restore_dual;
+  const std::vector<MoeInt2Case> cases = {
+      // 32-thread tier (<= 32 blocks), small shapes, both mappings/orders.
+      {1, 1, 8, 64, 64, 1, 0, 0, 0, 0, 0},
+      {1, 2, 16, 128, 128, 3, 1, 1, 16, 2, 1},
+      {3, 8, 32, 128, 128, 2, 1, 0, 16, 1, 2},
+      // top_k = 9 (MoeDownKernel + MoeCombineKernel), verify rows = 8.
+      {8, 9, 16, 64, 64, 3, 0, 1, 0, 0, 0},
+      // 64-thread tier (33..64 blocks).
+      {1, 4, 16, 1088, 128, 3, 1, 1, 0, 0, 1},
+      {2, 8, 32, 2048, 256, 1, 0, 0, 32, 2, 2},
+      // 96-thread tier (65..96 blocks) and wide hidden_dim = 704.
+      {1, 8, 32, 2816, 704, 1, 1, 1, 32, 2, 1},
+      // 128-thread tier (> 96 blocks).
+      {2, 2, 8, 4096, 128, 2, 0, 1, 16, 2, 0},
+  };
+  for (const MoeInt2Case& c : cases) {
+    for (int32_t decode_opt : {1, 0}) {
+      SCOPED_TRACE(Describe(c) + " decode_opt=" + std::to_string(decode_opt));
+      LiteRtNvidiaSetMoeDecodeOptOverrideForTest(decode_opt);
+      const MoeData data(c);
+      const std::vector<uint16_t> out_w = data.Run(data.Arena(4));
+      LiteRtNvidiaSetMoeInt2DualOverrideForTest(0);
+      const std::vector<uint16_t> out_two = data.Run(data.Arena(2));
+      LiteRtNvidiaSetMoeInt2DualOverrideForTest(1);
+      const std::vector<uint16_t> out_dual = data.Run(data.Arena(2));
+      ExpectWritten(out_two);
+      ExpectWritten(out_dual);
+      ExpectSameBits(out_dual, out_two);
+      ExpectSameBits(out_dual, out_w);
+    }
+  }
+}
+
 // Microseconds per decode launch over the widened and the INT2 arena, for a
 // shape from MOE_INT2_BENCH_SHAPE=experts,top_k,model_dim,hidden_dim,rot_d
 // (a small one by default): logits-routed, with a two-stage hidden rotation
@@ -1181,6 +1232,9 @@ TEST(MoeInt2Test, TimesDecodeLaunches) {
   if (std::getenv("MOE_INT2_TIMING") == nullptr) {
     GTEST_SKIP() << "Set MOE_INT2_TIMING=1.";
   }
+  const RestoreTwoWarpTier restore_tier;
+  const RestoreInt2Dual restore_dual;
+  const RestoreHiddenRotFused restore_rot;
   int experts = 64;
   int top_k = 8;
   int model_dim = 512;
@@ -1199,9 +1253,32 @@ TEST(MoeInt2Test, TimesDecodeLaunches) {
   }
   constexpr int kLaunches = 200;
   constexpr int kRoutings = 16;
+  const int blocks = model_dim / 32;
+  const bool has_two_warp_tier = blocks > 32 && blocks <= 64;
+  struct Variant {
+    const char* label;
+    int bits;
+    int dual;
+    int rot_fused;
+    int two_warp;
+  };
+  std::vector<Variant> variants = {
+      {"int4_widened", 4, 0, 1, 1},
+      {"int2_twopass", 2, 0, 1, 1},
+      {"int2_dual", 2, 1, 1, 1},
+  };
+  if (rot_d > 0) {
+    variants.push_back({"int2_dual_rot_unfused", 2, 1, 0, 1});
+  }
+  if (has_two_warp_tier) {
+    variants.push_back({"int4_tier96", 4, 0, 1, 0});
+    variants.push_back({"int2_twopass_tier96", 2, 0, 1, 0});
+    variants.push_back({"int2_dual_tier96", 2, 1, 1, 0});
+  }
   for (int32_t rows : {1, 4}) {
-    const MoeInt2Case c = {rows, top_k, experts, model_dim, hidden_dim, 1,
-                           1,    1,     rot_d,   2,         1};
+    const MoeInt2Case c = {rows, top_k, experts, model_dim, hidden_dim,
+                           1,    1,     1,       rot_d,     rot_d > 0 ? 2 : 0,
+                           1};
     const LiteRtNvidiaMoeShape shape = {rows,       top_k, experts, model_dim,
                                         hidden_dim, 1,     0};
     ASSERT_TRUE(LiteRtNvidiaMoeSupports(&shape)) << Describe(c);
@@ -1219,8 +1296,11 @@ TEST(MoeInt2Test, TimesDecodeLaunches) {
     cudaEvent_t stop;
     ASSERT_EQ(cudaEventCreate(&start), cudaSuccess);
     ASSERT_EQ(cudaEventCreate(&stop), cudaSuccess);
-    for (int bits : {4, 2}) {
-      const LiteRtNvidiaMoeArena arena = data.Arena(bits);
+    for (const Variant& v : variants) {
+      LiteRtNvidiaSetMoeInt2DualOverrideForTest(v.dual);
+      LiteRtNvidiaSetMoeHiddenRotationFusedForTest(v.rot_fused);
+      LiteRtNvidiaSetMoeTwoWarpTierOverrideForTest(v.two_warp);
+      const LiteRtNvidiaMoeArena arena = data.Arena(v.bits);
       float best_ms = 0.0f;
       for (int pass = 0; pass < 3; ++pass) {
         ASSERT_EQ(cudaEventRecord(start), cudaSuccess);
@@ -1241,8 +1321,8 @@ TEST(MoeInt2Test, TimesDecodeLaunches) {
         ASSERT_EQ(cudaEventElapsedTime(&ms, start, stop), cudaSuccess);
         if (pass == 0 || ms < best_ms) best_ms = ms;
       }
-      std::printf("moe_int2 rows=%d weight_bits=%d: %.2f us per launch\n", rows,
-                  bits, 1000.0f * best_ms / kLaunches);
+      std::printf("moe_int2 rows=%d %s: %.2f us per launch\n", rows, v.label,
+                  1000.0f * best_ms / kLaunches);
     }
     cudaEventDestroy(start);
     cudaEventDestroy(stop);
