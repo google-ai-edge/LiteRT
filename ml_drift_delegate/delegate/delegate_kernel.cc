@@ -22,8 +22,10 @@
 
 #include <algorithm>
 #include <any>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -56,6 +58,8 @@
 #include "ml_drift/common/task/profiling_info.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "ml_drift/common/tensor.h"  // from @ml_drift
+#include "litert/c/internal/litert_runtime_context.h"
+#include "litert/c/litert_common.h"
 #include "ml_drift_delegate/delegate/delegate_utils.h"
 #include "ml_drift_delegate/delegate/precision.h"
 // clang-format off
@@ -94,6 +98,61 @@
 
 namespace litert::ml_drift {
 namespace {
+
+// Builds a host-byte reader for constant TFLite tensors whose backing data
+// lives in `delegate_data->weight_loader` (`external_buffer != 0`) rather than
+// inline in the TFLite flatbuffer.
+std::function<absl::Span<const uint8_t>(int)> MakeReadExternalWeightBytes(
+    const TfLiteContext* context, const MlDriftDelegateData* delegate_data) {
+  if (context == nullptr || context->impl_ == nullptr ||
+      delegate_data == nullptr || delegate_data->weight_loader == nullptr ||
+      delegate_data->options == nullptr ||
+      delegate_data->options->runtime_context == nullptr) {
+    return nullptr;
+  }
+  const auto& external_buffer_id_map =
+      reinterpret_cast<const tflite::Subgraph*>(context->impl_)
+          ->GetExternalTensorBufferIdentifiers();
+  if (external_buffer_id_map.empty()) {
+    return nullptr;
+  }
+  const LiteRtRuntimeContext* runtime_context =
+      delegate_data->options->runtime_context;
+  weight_loader::WeightLoader* weight_loader = delegate_data->weight_loader;
+  return [runtime_context, weight_loader, &external_buffer_id_map](
+             int tflite_tensor_id) -> absl::Span<const uint8_t> {
+    if (tflite_tensor_id < 0) return {};
+    auto it =
+        external_buffer_id_map.find(static_cast<size_t>(tflite_tensor_id));
+    if (it == external_buffer_id_map.end() || it->second == 0) return {};
+    const uint32_t ext_id = static_cast<uint32_t>(it->second);
+    weight_loader::WeightAccessRequest request;
+    request.cpu = true;
+    if (weight_loader->PrepareAccessForBuffer(ext_id, request,
+                                              /*env=*/nullptr) !=
+        kLiteRtStatusOk) {
+      return {};
+    }
+    const auto* access = weight_loader->GetExternalWeightByBuffer(ext_id);
+    if (access == nullptr || access->GetHostBuffer() == nullptr) return {};
+    void* host_memory = nullptr;
+    size_t buffer_size = 0;
+    size_t buffer_offset = 0;
+    if (runtime_context->get_tensor_buffer_host_memory(
+            access->GetHostBuffer(), &host_memory) != kLiteRtStatusOk ||
+        host_memory == nullptr ||
+        runtime_context->get_tensor_buffer_size(
+            access->GetHostBuffer(), &buffer_size) != kLiteRtStatusOk ||
+        runtime_context->get_tensor_buffer_offset(
+            access->GetHostBuffer(), &buffer_offset) != kLiteRtStatusOk ||
+        buffer_offset > buffer_size) {
+      return {};
+    }
+    return absl::MakeConstSpan(
+        reinterpret_cast<const uint8_t*>(host_memory) + buffer_offset,
+        buffer_size - buffer_offset);
+  };
+}
 
 // When Perfetto tracing is enabled, it may be desirable to also force the
 // commands to complete (CPU sync) so the time taken by each command on the GPU
@@ -290,10 +349,13 @@ absl::Status DelegateKernel::InitializeGraphFloat32(
       &graph, *delegate_data_->options,
       CustomTransformationsContext{
           .gpu_info = &gpu_info,
-          .is_buffer_storage_tensor =
-              [this, context](int tflite_tensor_idx) {
-                return IsBufferStorageTensor(context, tflite_tensor_idx);
-              },
+          .is_buffer_storage_tensor = [this, context](int tflite_tensor_idx) {
+            return IsBufferStorageTensor(context, tflite_tensor_idx);
+          },
+          .tflite_context = context,
+          .shared_tensors = shared_tensors_ptr,
+          .read_external_weight_bytes =
+              MakeReadExternalWeightBytes(context, delegate_data_),
       }));
 
   const TfLiteIntArray* input_tensors = delegate_params->input_tensors;
@@ -503,12 +565,50 @@ absl::Status DelegateKernel::InitializeExternalSharedConstantTensors(
       local_to_global_id_map;
   // Register the constant weight tensors to be shared with other
   // DelegateKernel instances.
+  ABSL_ASSIGN_OR_RETURN(auto gpu_info_for_reg, backend_->GetInfo());
+  const bool release_cpu_serialized_tensors_immediately =
+      delegate_data_->options->convert_weights_on_gpu &&
+      delegate_data_->options->enable_constant_tensors_sharing &&
+      shared_memory_serialization_cache != nullptr &&
+      gpu_info_for_reg.IsApple() && gpu_info_for_reg.IsApiMetal() &&
+      prepare_weights_in_batches;
+  auto& reg_buffer_map = GetBufferIdToSpatialTensorMap(*delegate_data_);
+  auto& reg_quant_map = GetQuantParamIdToSpatialTensorMap(*delegate_data_);
+  size_t released_source_idx = 0;
+  size_t released_param_idx = 0;
   for (auto it = shared_tensor_ids_ordered_by_size.rbegin();
        it != shared_tensor_ids_ordered_by_size.rend(); ++it) {
     ::ml_drift::ValueId shared_tensor_id = *it;
     auto& shared_tflite_tensor = shared_tensors.find(shared_tensor_id)->second;
     ABSL_RETURN_IF_ERROR(shared_mem_manager->RegisterExternalConstantTensors(
         shared_tensor_id, shared_tflite_tensor, local_to_global_id_map));
+    if (release_cpu_serialized_tensors_immediately) {
+      // Release each CPU-prepared tensor's dirty GPU buffer immediately after
+      // serialization so tensors (e.g. MoE block scales) do not accumulate in
+      // RAM during registration before being remapped via mmap below.
+      const auto& stored_sources =
+          shared_mem_manager->GetStoredSerializedSourceTensorIds();
+      while (released_source_idx < stored_sources.size()) {
+        const uint32_t global_id = stored_sources[released_source_idx++];
+        if (auto entry_it = reg_buffer_map.find(global_id);
+            entry_it != reg_buffer_map.end() &&
+            entry_it->second.GetWeights() != nullptr) {
+          ABSL_RETURN_IF_ERROR(backend_->ReleaseSpatialTensorMemory(
+              entry_it->second.GetWeights()));
+        }
+      }
+      const auto& stored_params =
+          shared_mem_manager->GetStoredSerializedParamTensorIds();
+      while (released_param_idx < stored_params.size()) {
+        const uint32_t global_id = stored_params[released_param_idx++];
+        if (auto entry_it = reg_quant_map.find(global_id);
+            entry_it != reg_quant_map.end() &&
+            entry_it->second.GetWeights() != nullptr) {
+          ABSL_RETURN_IF_ERROR(backend_->ReleaseSpatialTensorMemory(
+              entry_it->second.GetWeights()));
+        }
+      }
+    }
   }
   // If GPU weights conversion is enabled, trigger the GPU conversion to produce
   // GPU tensors for weights.
@@ -526,6 +626,12 @@ absl::Status DelegateKernel::InitializeExternalSharedConstantTensors(
       // load to use the serialization cache.
       bool require_serialization_cache_on_first_load =
           use_serialization_cache && gpu_info.IsApple();
+      const bool remap_cpu_serialized_tensors =
+          require_serialization_cache_on_first_load && gpu_info.IsApiMetal();
+      const auto& stored_source_ids =
+          shared_mem_manager->GetStoredSerializedSourceTensorIds();
+      const auto& stored_param_ids =
+          shared_mem_manager->GetStoredSerializedParamTensorIds();
       absl::flat_hash_set<::ml_drift::ValueId> prepared_tensor_ids;
       size_t total_shared_tensor_size = 0;
       for (const auto& shared_tensor_id : shared_tensor_ids_ordered_by_size) {
@@ -614,7 +720,12 @@ absl::Status DelegateKernel::InitializeExternalSharedConstantTensors(
                "on every load, which increases load time and memory usage.";
       }
 
-      if (require_serialization_cache_on_first_load) {
+      const bool has_newly_serialized_tensors =
+          prepared_tensor_ids.size() > uncached_tensor_ids.size() ||
+          (remap_cpu_serialized_tensors &&
+           (!stored_source_ids.empty() || !stored_param_ids.empty()));
+      if (require_serialization_cache_on_first_load &&
+          has_newly_serialized_tensors) {
         // Flush the cache to disk.
         ABSL_RETURN_IF_ERROR(CleanupExternalTensorsSerialization(
             shared_memory_serialization_cache));
@@ -625,32 +736,58 @@ absl::Status DelegateKernel::InitializeExternalSharedConstantTensors(
             TryInitializingExternalTensorsSerialization(
                 context, delegate_params, prepare_weights_in_batches));
 
+        absl::flat_hash_set<uint32_t> reloaded_source_ids;
+        absl::flat_hash_set<uint32_t> reloaded_param_ids;
+        auto reload_from_cache =
+            [&](uint32_t global_value, bool is_param,
+                ::ml_drift::GpuSpatialTensor* spatial_tensor) -> absl::Status {
+          if (spatial_tensor == nullptr) {
+            return absl::OkStatus();
+          }
+          auto& reloaded_set =
+              is_param ? reloaded_param_ids : reloaded_source_ids;
+          if (!reloaded_set.insert(global_value).second) {
+            return absl::OkStatus();
+          }
+          UnownedDataTensorDescriptor unowned_data_tensor_desc;
+          size_t page_adjusted_offset;
+          ReleaseDataCallback release_data_callback;
+          ABSL_RETURN_IF_ERROR(shared_memory_serialization_cache->LookUp(
+              global_value, is_param, unowned_data_tensor_desc,
+              page_adjusted_offset, release_data_callback));
+          return backend_->UpdateSpatialTensor(
+              spatial_tensor, unowned_data_tensor_desc, page_adjusted_offset,
+              std::move(release_data_callback));
+        };
+
         for (const auto& main_model_id : prepared_tensor_ids) {
           ::ml_drift::SharedMemoryManager::GlobalId global_id =
               local_to_global_id_map[main_model_id];
           if (uncached_tensor_ids.contains(main_model_id)) {
             continue;
           }
-
-          // Read the descriptor from the cache.
-          ::ml_drift::TensorDescriptor descriptor;
-          UnownedDataTensorDescriptor unowned_data_tensor_desc;
-          size_t page_adjusted_offset;
-          ReleaseDataCallback release_data_callback;
-          ABSL_RETURN_IF_ERROR(shared_memory_serialization_cache->LookUp(
-              global_id.value, global_id.IsParamId(), unowned_data_tensor_desc,
-              page_adjusted_offset, release_data_callback));
-          ::ml_drift::GpuSpatialTensor* spatial_tensor = nullptr;
-          if (global_id.IsSourceId()) {
-            spatial_tensor = buffer_map[global_id.value].GetWeights();
-          } else {
-            spatial_tensor = quant_map[global_id.value].GetWeights();
+          ::ml_drift::GpuSpatialTensor* spatial_tensor =
+              global_id.IsSourceId() ? buffer_map[global_id.value].GetWeights()
+                                     : quant_map[global_id.value].GetWeights();
+          ABSL_RETURN_IF_ERROR(reload_from_cache(
+              global_id.value, global_id.IsParamId(), spatial_tensor));
+        }
+        if (remap_cpu_serialized_tensors) {
+          for (uint32_t global_id : stored_source_ids) {
+            if (auto entry_it = buffer_map.find(global_id);
+                entry_it != buffer_map.end()) {
+              ABSL_RETURN_IF_ERROR(reload_from_cache(
+                  global_id, /*is_param=*/false,
+                  entry_it->second.GetWeights()));
+            }
           }
-
-          // Update tensor from cached descriptor.
-          ABSL_RETURN_IF_ERROR(backend_->UpdateSpatialTensor(
-              spatial_tensor, unowned_data_tensor_desc, page_adjusted_offset,
-              std::move(release_data_callback)));
+          for (uint32_t global_id : stored_param_ids) {
+            if (auto entry_it = quant_map.find(global_id);
+                entry_it != quant_map.end()) {
+              ABSL_RETURN_IF_ERROR(reload_from_cache(
+                  global_id, /*is_param=*/true, entry_it->second.GetWeights()));
+            }
+          }
         }
       }
       // Flush the cache to disk.
@@ -1267,10 +1404,13 @@ absl::Status DelegateKernel::InitializeIrModel(
       ir_model.get(), *delegate_data_->options,
       CustomTransformationsContext{
           .gpu_info = &gpu_info,
-          .is_buffer_storage_tensor =
-              [this, context](int tflite_tensor_idx) {
-                return IsBufferStorageTensor(context, tflite_tensor_idx);
-              },
+          .is_buffer_storage_tensor = [this, context](int tflite_tensor_idx) {
+            return IsBufferStorageTensor(context, tflite_tensor_idx);
+          },
+          .tflite_context = context,
+          .shared_tensors = shared_tensors_ptr,
+          .read_external_weight_bytes =
+              MakeReadExternalWeightBytes(context, delegate_data_),
       }));
 
   input_indices_.reserve(input_tensors->size);

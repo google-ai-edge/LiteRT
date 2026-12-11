@@ -789,6 +789,8 @@ cc_library(
         "@ml_drift//ml_drift/common/task:gpu_tensor",
         "@ml_drift//ml_drift/common/task:profiling_info",
         "@ml_drift//ml_drift/common/task:tensor_desc",
+        "//litert/c:litert_common",
+        "//litert/c/internal:litert_runtime_context_header",
         "//ml_drift_delegate/delegate/composite:custom_parsers",
         "//ml_drift_delegate/delegate/composite:custom_transformations",
         "//ml_drift_delegate/delegate/composite:gated_delta_update_parser",

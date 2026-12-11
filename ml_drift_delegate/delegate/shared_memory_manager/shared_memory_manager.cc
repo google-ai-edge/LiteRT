@@ -560,6 +560,7 @@ absl::Status SharedMemoryManager::TryStoringSerializedTensor(
     ABSL_RETURN_IF_ERROR(serialization_cache_->Insert(
         global_tensor_id,
         /*is_quantization_param_tensor=*/false, tensor_desc));
+    stored_serialized_source_tensor_ids_.push_back(global_tensor_id);
   }
   return absl::OkStatus();
 }
@@ -1446,6 +1447,7 @@ absl::StatusOr<ValueId> SharedMemoryManager::AddInputWithData(
       ABSL_RETURN_IF_ERROR(serialization_cache_->Insert(
           global_tensor_id,
           /*is_quantization_param_tensor=*/true, tensor_desc));
+      stored_serialized_param_tensor_ids_.push_back(global_tensor_id);
     }
   }
 
