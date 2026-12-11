@@ -1319,11 +1319,36 @@ class ScopedCompilationOptionsModifier {
   int num_appended_options_ = 0;
 };
 
+LITERT_NO_CFI_CHECK LiteRtStatus
+GetAcceleratorHardwareSupport(LiteRtAcceleratorT* accelerator,
+                              LiteRtHwAcceleratorSet* supported_hardware) {
+  return accelerator->GetHardwareSupport(accelerator, supported_hardware);
+}
+
+LITERT_NO_CFI_CHECK LiteRtStatus
+GetAcceleratorName(LiteRtAcceleratorT* accelerator, const char** name) {
+  return accelerator->GetName(accelerator, name);
+}
+
+LITERT_NO_CFI_CHECK LiteRtStatus CreateAcceleratorDelegate(
+    LiteRtRuntimeContext* runtime_context, LiteRtEnvironmentT* env,
+    LiteRtAcceleratorT* accelerator, LiteRtOptions compilation_options,
+    LiteRtDelegateWrapper* delegate) {
+  return accelerator->CreateDelegate(runtime_context, env, accelerator,
+                                     compilation_options, delegate);
+}
+
+LITERT_NO_CFI_CHECK LiteRtStatus GetAcceleratorHooks(
+    LiteRtAcceleratorT* accelerator, LiteRtRuntimeContext* runtime_context,
+    LiteRtDelegateWrapper delegate, LiteRtHook* hook, void** user_data) {
+  return accelerator->GetHooks(runtime_context, delegate, hook, user_data);
+}
+
 }  // namespace
 
-LITERT_NO_CFI_CHECK Expected<LiteRtCompiledModelT::Ptr>
-LiteRtCompiledModelT::Create(LiteRtEnvironmentT* env, LiteRtModel model,
-                             LiteRtOptions jit_compilation_options) {
+Expected<LiteRtCompiledModelT::Ptr> LiteRtCompiledModelT::Create(
+    LiteRtEnvironmentT* env, LiteRtModel model,
+    LiteRtOptions jit_compilation_options) {
   LITERT_PERFETTO_TRACE_EVENT("CompiledModel Creation");
   if (!jit_compilation_options) {
     return litert::ErrorStatusBuilder::InvalidArgument()
@@ -1489,7 +1514,7 @@ LiteRtCompiledModelT::Create(LiteRtEnvironmentT* env, LiteRtModel model,
             accelerator.get(), &delegate_responsible_for_jit));
 
     LiteRtHwAcceleratorSet accelerator_supported_hardware;
-    LITERT_RETURN_IF_ERROR(accelerator->GetHardwareSupport(
+    LITERT_RETURN_IF_ERROR(GetAcceleratorHardwareSupport(
         accelerator.get(), &accelerator_supported_hardware));
     registered_hardware |= accelerator_supported_hardware;
 
@@ -1511,7 +1536,7 @@ LiteRtCompiledModelT::Create(LiteRtEnvironmentT* env, LiteRtModel model,
     }
 
     const char* accelerator_name = nullptr;
-    if (accelerator->GetName(accelerator.get(), &accelerator_name) !=
+    if (GetAcceleratorName(accelerator.get(), &accelerator_name) !=
             kLiteRtStatusOk ||
         !accelerator_name) {
       accelerator_name = "";
@@ -1523,7 +1548,7 @@ LiteRtCompiledModelT::Create(LiteRtEnvironmentT* env, LiteRtModel model,
     {
       LITERT_PERFETTO_TRACE_EVENT("CompiledModel Delegate Graph Conversion");
       LiteRtDelegateWrapper delegate_wrapper = nullptr;
-      LITERT_RETURN_IF_ERROR(accelerator->CreateDelegate(
+      LITERT_RETURN_IF_ERROR(CreateAcceleratorDelegate(
           LrtGetRuntimeContext(), env, accelerator.get(),
           jit_compilation_options, &delegate_wrapper));
       if (delegate_wrapper == nullptr) {
@@ -1540,8 +1565,9 @@ LiteRtCompiledModelT::Create(LiteRtEnvironmentT* env, LiteRtModel model,
       if (accelerator->GetHooks != nullptr) {
         LiteRtHook hook = nullptr;
         void* user_data = nullptr;
-        LiteRtStatus status = accelerator->GetHooks(
-            LrtGetRuntimeContext(), delegate_wrapper, &hook, &user_data);
+        LiteRtStatus status =
+            GetAcceleratorHooks(accelerator.get(), LrtGetRuntimeContext(),
+                                delegate_wrapper, &hook, &user_data);
         if (status == kLiteRtStatusOk && hook != nullptr) {
           LITERT_LOG(LITERT_INFO,
                      "Successfully retrieved and registered vendor hooks in "

@@ -214,7 +214,7 @@ class MatrixTest(unittest.TestCase):
               else (c[c.index('--label') + 1], prompt(c)) for c in commands}
 
   def test_windows_matrix(self):
-    standard = {(f'26b_{w}_{m}_text', f'prompt_{p}.txt') for w, p in (('short', '1k'), ('8k', '7k'), ('16k', '15k'), ('32k', '31k'))
+    standard = {(f'26b_{w}_{m}_text', f'prompt_{p}.txt') for w, p in (('short', '1k'), ('4k', '3k'), ('8k', '7k'), ('16k', '15k'), ('32k', '31k'), ('64k', '63k'))
                 for m in ('plain', 'mtp')}
     long = {('26b_128k_mtp_text', 'prompt_127k.txt', '--context', '131072', '--env', 'LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB=5120'),
             ('26b_256k_mtp_text', 'prompt_255k.txt', '--context', '262144', '--env', 'LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB=10240')}
@@ -224,7 +224,7 @@ class MatrixTest(unittest.TestCase):
 
   def test_llama_matrix(self):
     cells = lambda workloads: {(f'26b_{w}_{m}_text', f'prompt_{p}.txt') for w, p in workloads for m in ('plain', 'mtp')}
-    standard = (('short', '1k'), ('8k', '7k'), ('16k', '15k'), ('32k', '31k'))
+    standard = (('short', '1k'), ('4k', '3k'), ('8k', '7k'), ('16k', '15k'), ('32k', '31k'), ('64k', '63k'))
     self.assertEqual(self.labels('llama/matrix.tool', 'rtx_spark', True), cells(standard + (('128k', '127k'), ('256k', '255k'))))
     self.assertEqual(self.labels('llama/matrix.tool', '5080', True), cells(standard))
 

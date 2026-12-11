@@ -29,6 +29,15 @@ import {
 import {Environment, WithEnvironment} from './environment';
 import {getGlobalLiteRt} from './global_litert';
 import {
+  alignTo4,
+  type ImageToTensorOptions,
+  ingestPixelsRaw,
+  type PixelInput,
+  rawDataToImageData,
+  type TensorToImageOptions,
+  validateImageTensorShape,
+} from './image_utils';
+import {
   Deletable,
   ElementTypeName,
   LiteRtTensorBuffer,
@@ -327,6 +336,34 @@ export class Tensor implements Deletable, WithEnvironment {
     environment?: Environment,
   ): Tensor {
     return new Tensor(data, shape, environment);
+  }
+
+  /**
+   * Ingests an image, video frame, canvas, or `ImageData` into a `Tensor`.
+   */
+  static fromPixels(
+    source: PixelInput,
+    optionsOrNumChannels?: number | ImageToTensorOptions,
+  ): Tensor {
+    return fromPixels(source, optionsOrNumChannels);
+  }
+
+  /**
+   * Alias for `Tensor.fromPixels`.
+   */
+  static fromImage(
+    source: PixelInput,
+    optionsOrNumChannels?: number | ImageToTensorOptions,
+  ): Tensor {
+    return fromPixels(source, optionsOrNumChannels);
+  }
+
+  /**
+   * Reads multiple Tensors to CPU `TypedArray`s in a single batched WebGPU
+   * staging buffer copy and `mapAsync` call.
+   */
+  static readAll(tensors: readonly Tensor[]): Promise<TypedArray[]> {
+    return readAll(tensors);
   }
 
   static placeholderCounter = 0;
@@ -867,6 +904,158 @@ export class Tensor implements Deletable, WithEnvironment {
       this.liteRtTensorHandle.getWebGpuBuffer(),
     );
     return liteRtWasm.WebGPU.getJsObject(gpuBufferId);
+  }
+
+  /**
+   * Converts this 3D `[H, W, C]` or 4D `[1, H, W, C]` Tensor into an
+   * `ImageData` object.
+   */
+  toImageData(options?: TensorToImageOptions): Promise<ImageData> {
+    return tensorToImageData(this, options);
+  }
+
+  /**
+   * Renders this 3D `[H, W, C]` or 4D `[1, H, W, C]` Tensor onto a target
+   * `HTMLCanvasElement` or `OffscreenCanvas`.
+   */
+  renderToCanvas(
+    canvas: HTMLCanvasElement | OffscreenCanvas,
+    options?: TensorToImageOptions,
+  ): Promise<void> {
+    return renderTensorToCanvas(this, canvas, options);
+  }
+
+  /**
+   * Updates the underlying buffer of this Tensor in-place from a CPU
+   * `TypedArray` without allocating a new `GPUBuffer` or `LiteRtTensorHandle`.
+   *
+   * On WebGPU, uses `device.queue.writeBuffer` synchronously.
+   */
+  updateData(data: TypedArray | Uint8ClampedArray): this {
+    this.ensureNotDeleted();
+    const expectedCtor = getDataType(this.dtype).typedArrayConstructor;
+    const isCompatible =
+      (expectedCtor !== undefined && data instanceof expectedCtor) ||
+      ((this.dtype === 'uint8' || this.dtype === 'bool') &&
+        data instanceof Uint8ClampedArray);
+    if (!isCompatible) {
+      throw new Error(
+        `updateData: data type ${data.constructor.name} is not compatible with tensor dtype '${this.dtype}'.`,
+      );
+    }
+    const expectedBytes = unwrapWasmResult(
+      this.liteRtTensorHandle.packedSize(),
+    );
+    if (data.byteLength !== expectedBytes) {
+      throw new Error(
+        `updateData: data byteLength (${data.byteLength}) does not match tensor packed byte size (${expectedBytes}).`,
+      );
+    }
+    const liteRtWasm = getGlobalLiteRt().liteRtWasm;
+    if (unwrapWasmResult(this.liteRtTensorHandle.isWebGpuMemory())) {
+      const device = this.environment.webGpuDevice;
+      if (!device) {
+        throw new Error(
+          'updateData: Tensor is in WebGPU memory, but environment has no WebGPU device.',
+        );
+      }
+      const bufferTypeValue = unwrapWasmResult(
+        this.liteRtTensorHandle.bufferType(),
+      ).value;
+      if (
+        bufferTypeValue !==
+        liteRtWasm.LiteRtTensorBufferType.WEB_GPU_BUFFER_PACKED.value
+      ) {
+        throw new Error(
+          `updateData: Unsupported WebGPU buffer type ${
+            TensorBufferTypeName[bufferTypeValue] ?? bufferTypeValue
+          }.`,
+        );
+      }
+      if (expectedBytes === 0) {
+        return this;
+      }
+      const gpuBuffer = liteRtWasm.WebGPU.getJsObject(
+        unwrapWasmResult(this.liteRtTensorHandle.getWebGpuBuffer()),
+      );
+      if ((gpuBuffer.usage & GPUBufferUsage.COPY_DST) === 0) {
+        throw new Error(
+          'updateData: WebGPU tensor buffer is missing GPUBufferUsage.COPY_DST.',
+        );
+      }
+      const byteOffset = unwrapWasmResult(this.liteRtTensorHandle.offset());
+      if (
+        !Number.isSafeInteger(byteOffset) ||
+        byteOffset < 0 ||
+        byteOffset % 4 !== 0
+      ) {
+        throw new Error(
+          `updateData: WebGPU tensor buffer offset (${byteOffset}) must be a non-negative multiple of 4.`,
+        );
+      }
+      const paddedByteLength = alignTo4(expectedBytes);
+      if (byteOffset + paddedByteLength > gpuBuffer.size) {
+        throw new Error(
+          `updateData: write range [${byteOffset}, ${
+            byteOffset + paddedByteLength
+          }) exceeds WebGPU buffer size ${gpuBuffer.size}.`,
+        );
+      }
+      const srcBytes = new Uint8Array(
+        data.buffer,
+        data.byteOffset,
+        data.byteLength,
+      );
+      if (expectedBytes === paddedByteLength) {
+        device.queue.writeBuffer(
+          gpuBuffer,
+          byteOffset,
+          srcBytes as unknown as BufferSource,
+        );
+      } else {
+        const padded = new Uint8Array(paddedByteLength);
+        padded.set(srcBytes);
+        device.queue.writeBuffer(
+          gpuBuffer,
+          byteOffset,
+          padded as unknown as BufferSource,
+        );
+      }
+      return this;
+    }
+    if (
+      unwrapWasmResult(this.liteRtTensorHandle.bufferType()).value !==
+      liteRtWasm.LiteRtTensorBufferType.HOST_MEMORY.value
+    ) {
+      throw new Error(
+        'updateData: Cannot update a Tensor with non-host memory.',
+      );
+    }
+    if (
+      unwrapWasmResult(this.liteRtTensorHandle.size()) !== expectedBytes ||
+      unwrapWasmResult(this.liteRtTensorHandle.offset()) !== 0
+    ) {
+      throw new Error(
+        'updateData: Tensors with strides or padding are not yet supported.',
+      );
+    }
+    if (expectedBytes === 0) {
+      return this;
+    }
+    const dataPtr = unwrapWasmResult(
+      this.liteRtTensorHandle.lock(liteRtWasm.LiteRtTensorBufferLockMode.WRITE),
+    );
+    try {
+      const srcBytes = new Uint8Array(
+        data.buffer,
+        data.byteOffset,
+        data.byteLength,
+      );
+      liteRtWasm.HEAPU8.set(srcBytes, dataPtr);
+    } finally {
+      unwrapWasmResult(this.liteRtTensorHandle.unlock());
+    }
+    return this;
   }
 
   private getCopyFunctionSet(
@@ -2834,3 +3023,310 @@ export const floor: (a: Tensor) => Tensor = makeUnaryOp((wasm, a) =>
 export const round: (a: Tensor) => Tensor = makeUnaryOp((wasm, a) =>
   wasm.round(a),
 );
+
+/**
+ * Ingests an image, video frame, canvas, or `ImageData` into a LiteRT `Tensor`
+ * of shape `[H, W, C]` (or `[1, H, W, C]` when `expandBatch: true`).
+ *
+ * When `accelerator` is `'webgpu'` (the default if a WebGPU device is
+ * configured on the environment), uses `queue.copyExternalImageToTexture` + a
+ * cached WGSL compute shader to produce a GPU-resident `Tensor` synchronously
+ * without any CPU readback or `getImageData()` roundtrip.
+ */
+export function fromPixels(
+  source: PixelInput,
+  optionsOrNumChannels?: number | ImageToTensorOptions,
+): Tensor {
+  const res = ingestPixelsRaw(source, optionsOrNumChannels);
+  if (res.gpuBuffer) {
+    try {
+      return new Tensor(
+        res.gpuBuffer,
+        res.shape,
+        res.dtype,
+        res.environment,
+        res.onDelete,
+      );
+    } catch (err) {
+      res.onDelete?.();
+      throw err;
+    }
+  }
+  return new Tensor(res.typedArray!, res.shape, res.dtype, res.environment);
+}
+
+/**
+ * Alias for `fromPixels`.
+ */
+export const imageToTensor = fromPixels;
+
+/**
+ * Converts a 3D `[H, W, C]` or 4D `[1, H, W, C]` (`C` in `{1, 3, 4}`) `Tensor`
+ * into an `ImageData` object.
+ *
+ * The input `tensor` is not deleted or modified.
+ */
+export async function tensorToImageData(
+  tensor: Tensor,
+  options: TensorToImageOptions = {},
+): Promise<ImageData> {
+  tensor.ensureNotDeleted();
+  validateImageTensorShape(tensor.shape);
+  const data = await tensor.data();
+  return rawDataToImageData(data, tensor.shape, tensor.dtype, options);
+}
+
+/**
+ * Renders a 3D `[H, W, C]` or 4D `[1, H, W, C]` (`C` in `{1, 3, 4}`) `Tensor`
+ * onto a target `HTMLCanvasElement` or `OffscreenCanvas`.
+ */
+export async function renderTensorToCanvas(
+  tensor: Tensor,
+  canvas: HTMLCanvasElement | OffscreenCanvas,
+  options: TensorToImageOptions = {},
+): Promise<void> {
+  const imageData = await tensorToImageData(tensor, options);
+  if (canvas.width !== imageData.width) {
+    canvas.width = imageData.width;
+  }
+  if (canvas.height !== imageData.height) {
+    canvas.height = imageData.height;
+  }
+  const ctx = canvas.getContext('2d') as
+    | CanvasRenderingContext2D
+    | OffscreenCanvasRenderingContext2D
+    | null;
+  if (!ctx) {
+    throw new Error('renderTensorToCanvas: failed to get 2D canvas context.');
+  }
+  ctx.putImageData(imageData, 0, 0);
+}
+
+interface ReadAllStagingCache {
+  buffer: GPUBuffer;
+  size: number;
+  inUse: boolean;
+}
+
+const MAX_CACHED_READ_ALL_STAGING_BYTES = 16 * 1024 * 1024;
+const readAllStagingByDevice = new WeakMap<GPUDevice, ReadAllStagingCache>();
+
+/**
+ * Reads multiple `Tensor`s back to CPU `TypedArray`s in a single batched
+ * WebGPU staging buffer copy and `mapAsync` call.
+ *
+ * When reading `N` WebGPU output tensors from one or more model runs, calling
+ * `await readAll([t0, t1, ...])` performs only a single GPU->CPU sync instead
+ * of `N` separate `mapAsync` round-trips.
+ */
+export async function readAll(
+  tensors: readonly Tensor[],
+): Promise<TypedArray[]> {
+  if (tensors.length === 0) {
+    return [];
+  }
+  const results = new Array<TypedArray>(tensors.length);
+  const liteRtWasm = getGlobalLiteRt().liteRtWasm;
+
+  interface GpuReadEntry {
+    index: number;
+    gpuBuffer: GPUBuffer;
+    srcOffset: number;
+    dstOffset: number;
+    copySize: number;
+    numElements: number;
+    arrayConstructor: TypedArrayConstructor;
+  }
+
+  const byDevice = new Map<GPUDevice, {entries: GpuReadEntry[]; totalSize: number}>();
+
+  for (let i = 0; i < tensors.length; ++i) {
+    const t = tensors[i];
+    t.ensureNotDeleted();
+    const handle = t.liteRtTensorHandle;
+    if (!unwrapWasmResult(handle.isWebGpuMemory())) {
+      results[i] = t.toTypedArray();
+      continue;
+    }
+    const device = t.environment.webGpuDevice;
+    if (!device) {
+      throw new Error(
+        `readAll: Tensor at index ${i} is on WebGPU, but its environment has no WebGPU device.`,
+      );
+    }
+    const bufferTypeValue = unwrapWasmResult(handle.bufferType()).value;
+    if (
+      bufferTypeValue !==
+      liteRtWasm.LiteRtTensorBufferType.WEB_GPU_BUFFER_PACKED.value
+    ) {
+      throw new Error(
+        `readAll: Tensor at index ${i} has unsupported WebGPU buffer type ${
+          TensorBufferTypeName[bufferTypeValue] ?? bufferTypeValue
+        }.`,
+      );
+    }
+    const tensorType = unwrapWasmResult(handle.tensorType());
+    const layout = tensorType.layout();
+    let numElements: number;
+    let elementTypeVal: ReturnType<typeof tensorType.elementType>['value'];
+    let arrayConstructor: ReturnType<
+      typeof getDataType
+    >['typedArrayConstructor'];
+    try {
+      numElements = unwrapWasmResult(layout.numElements());
+      elementTypeVal = tensorType.elementType().value;
+      arrayConstructor = getDataType(elementTypeVal).typedArrayConstructor;
+    } finally {
+      layout.delete();
+      tensorType.delete();
+    }
+
+    if (arrayConstructor === undefined) {
+      throw new Error(
+        `readAll: DType ${ElementTypeName[elementTypeVal]} is not supported.`,
+      );
+    }
+    const byteLength = numElements * arrayConstructor.BYTES_PER_ELEMENT;
+    if (byteLength === 0) {
+      results[i] = new arrayConstructor(0);
+      continue;
+    }
+    const copySize = alignTo4(byteLength);
+    const gpuBuffer = liteRtWasm.WebGPU.getJsObject(
+      unwrapWasmResult(handle.getWebGpuBuffer()),
+    );
+    if ((gpuBuffer.usage & GPUBufferUsage.COPY_SRC) === 0) {
+      throw new Error(
+        `readAll: Tensor at index ${i} WebGPU buffer is missing GPUBufferUsage.COPY_SRC.`,
+      );
+    }
+    const srcOffset = unwrapWasmResult(handle.offset());
+    if (
+      !Number.isSafeInteger(srcOffset) ||
+      srcOffset < 0 ||
+      srcOffset % 4 !== 0
+    ) {
+      throw new Error(
+        `readAll: Tensor at index ${i} has invalid WebGPU buffer offset ${srcOffset} (must be a non-negative multiple of 4).`,
+      );
+    }
+    if (srcOffset + copySize > gpuBuffer.size) {
+      throw new Error(
+        `readAll: Tensor at index ${i} read range [${srcOffset}, ${
+          srcOffset + copySize
+        }) exceeds WebGPU buffer size ${gpuBuffer.size}.`,
+      );
+    }
+
+    let group = byDevice.get(device);
+    if (!group) {
+      group = {entries: [], totalSize: 0};
+      byDevice.set(device, group);
+    }
+    if (!Number.isSafeInteger(group.totalSize + copySize)) {
+      throw new Error(
+        `readAll: total batched readback size exceeds safe integer limits.`,
+      );
+    }
+    group.entries.push({
+      index: i,
+      gpuBuffer,
+      srcOffset,
+      dstOffset: group.totalSize,
+      copySize,
+      numElements,
+      arrayConstructor,
+    });
+    group.totalSize += copySize;
+  }
+
+  for (const [device, group] of byDevice.entries()) {
+    if (group.totalSize > device.limits.maxBufferSize) {
+      throw new Error(
+        `readAll: total batched readback size (${group.totalSize} bytes) exceeds WebGPU maxBufferSize (${device.limits.maxBufferSize}).`,
+      );
+    }
+    let stagingBuffer: GPUBuffer;
+    let releaseStaging: () => void;
+
+    const cached = readAllStagingByDevice.get(device);
+    if (cached && !cached.inUse && cached.size >= group.totalSize) {
+      cached.inUse = true;
+      stagingBuffer = cached.buffer;
+      releaseStaging = () => {
+        cached.inUse = false;
+      };
+    } else if (
+      (!cached || !cached.inUse) &&
+      group.totalSize <= MAX_CACHED_READ_ALL_STAGING_BYTES
+    ) {
+      const allocSize = Math.max(group.totalSize, 4096);
+      const buffer = device.createBuffer({
+        size: allocSize,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      });
+      cached?.buffer.destroy();
+      const newCache: ReadAllStagingCache = {
+        buffer,
+        size: allocSize,
+        inUse: true,
+      };
+      readAllStagingByDevice.set(device, newCache);
+      stagingBuffer = buffer;
+      releaseStaging = () => {
+        newCache.inUse = false;
+      };
+    } else {
+      const tempBuffer = device.createBuffer({
+        size: group.totalSize,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      });
+      stagingBuffer = tempBuffer;
+      releaseStaging = () => {
+        tempBuffer.destroy();
+      };
+    }
+
+    let isMapped = false;
+    try {
+      const commandEncoder = device.createCommandEncoder();
+      for (const entry of group.entries) {
+        commandEncoder.copyBufferToBuffer(
+          entry.gpuBuffer,
+          entry.srcOffset,
+          stagingBuffer,
+          entry.dstOffset,
+          entry.copySize,
+        );
+      }
+      device.queue.submit([commandEncoder.finish()]);
+
+      await stagingBuffer.mapAsync(GPUMapMode.READ, 0, group.totalSize);
+      isMapped = true;
+      const mapped = stagingBuffer.getMappedRange(0, group.totalSize);
+      for (const entry of group.entries) {
+        const byteLen =
+          entry.numElements * entry.arrayConstructor.BYTES_PER_ELEMENT;
+        const copyBytes = mapped.slice(
+          entry.dstOffset,
+          entry.dstOffset + byteLen,
+        );
+        results[entry.index] = new entry.arrayConstructor(
+          copyBytes,
+          0,
+          entry.numElements,
+        );
+      }
+    } finally {
+      try {
+        if (isMapped) {
+          stagingBuffer.unmap();
+        }
+      } finally {
+        releaseStaging();
+      }
+    }
+  }
+
+  return results;
+}
