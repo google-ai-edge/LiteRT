@@ -644,6 +644,85 @@ TEST_P(MoePluginTest, HostAllocFailureFallsBackToDevice) {
   }
 }
 
+// A hosted arena keeps its router and dense pieces in device memory: the
+// kernels are handed pointers into that copy, which holds the bytes of the
+// file, and the experts stay in host memory.
+TEST_P(MoePluginTest, BlockArenaHostedPinsRouterAndDense) {
+  setenv("LITERT_NVIDIA_MOE_PLACEMENT", "host", 1);
+  struct ScopedPinDense {
+    ~ScopedPinDense() { SetMoePinDenseOverrideForTest(-1); }
+  } restore;
+  for (const int pin : {1, 0}) {
+    SCOPED_TRACE(::testing::Message() << "pin " << pin);
+    SetMoePinDenseOverrideForTest(pin);
+    const std::vector<Layer> layers =
+        WriteModel(Path("pin_dense_" + std::to_string(pin)),
+                   {16, 256, 96, 64, 0}, 2, 46 + pin);
+    ASSERT_EQ(layers.size(), 2u);
+    size_t device_before = 0;
+    size_t host_before = 0;
+    MoeArenaBytes(&device_before, &host_before);
+    std::vector<std::unique_ptr<nvinfer1::IPluginV3>> plugins;
+    for (const Layer& layer : layers) {
+      plugins.push_back(Deserialize(layer));
+      ASSERT_NE(plugins.back(), nullptr);
+    }
+    for (const Layer& layer : layers) {
+      // The pieces hold the file's bytes wherever the kernels read them.
+      ExpectArena(layer, /*expect_device=*/false, ExpertMajor());
+      LiteRtNvidiaMoeArena arena{};
+      bool on_device = true;
+      ASSERT_TRUE(LoadMoeArena(layer.source, layer.shape.experts,
+                               layer.shape.model_dim, layer.shape.hidden_dim,
+                               &arena, &on_device));
+      MoeArenaOffloadInfo info;
+      ASSERT_TRUE(GetMoeArenaOffloadInfoForTest(layer.source, &info));
+      EXPECT_FALSE(info.on_device);
+      const auto* pinned = static_cast<const uint8_t*>(info.pinned_memory);
+      const auto in_pinned = [&](const void* pointer, size_t bytes) {
+        const auto* p = static_cast<const uint8_t*>(pointer);
+        return pinned != nullptr && p >= pinned &&
+               p + bytes <= pinned + info.pinned_bytes;
+      };
+      const std::pair<const void*, size_t> tail[] = {
+          {arena.router, layer.router.size()},
+          {arena.router_scales, layer.router_scales.size()},
+          {arena.dense_gate_up, layer.dense_gate_up.size()},
+          {arena.dense_gate_up_scales, layer.dense_gate_up_scales.size()},
+          {arena.dense_down, layer.dense_down.size()},
+          {arena.dense_down_scales, layer.dense_down_scales.size()},
+      };
+      size_t tail_bytes = 0;
+      for (const auto& piece : tail) {
+        ASSERT_NE(piece.first, nullptr);
+        EXPECT_EQ(in_pinned(piece.first, piece.second), pin != 0);
+        tail_bytes += piece.second;
+      }
+      // The experts are read in host memory either way.
+      EXPECT_FALSE(in_pinned(arena.gate, 1));
+      EXPECT_FALSE(in_pinned(arena.up, 1));
+      EXPECT_FALSE(in_pinned(arena.down, 1));
+      EXPECT_FALSE(in_pinned(arena.gate_scales, 1));
+      EXPECT_FALSE(in_pinned(arena.down_scale_max, 1));
+      if (pin != 0) {
+        ASSERT_NE(info.pinned_memory, nullptr);
+        // The pieces and the padding between them, and nothing of the experts.
+        EXPECT_GE(info.pinned_bytes, tail_bytes);
+        EXPECT_LT(info.pinned_bytes, tail_bytes + 8 * 256);
+      } else {
+        EXPECT_EQ(info.pinned_memory, nullptr);
+        EXPECT_EQ(info.pinned_bytes, 0u);
+      }
+    }
+    // The copy is not an arena: the accounting is that of two host arenas.
+    size_t device_after = 0;
+    size_t host_after = 0;
+    MoeArenaBytes(&device_after, &host_after);
+    EXPECT_EQ(device_after, device_before);
+    EXPECT_GT(host_after, host_before);
+  }
+}
+
 // Experts whose rows of one output channel are larger than the loader's
 // staging buffers (1,024 experts of 4,112-byte rows: 4.2 MB) are loaded all
 // the same, in the model's row order.

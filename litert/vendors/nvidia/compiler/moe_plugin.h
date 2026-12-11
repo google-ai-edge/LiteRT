@@ -226,6 +226,36 @@ bool GetMoeArenaOffloadForTest(const MoeExpertSource& source,
                                LiteRtNvidiaMoeStage* stage, size_t* stage_bytes,
                                size_t* prefetch_bytes) noexcept;
 
+// Overrides LITERT_NVIDIA_MOE_PIN_DENSE for tests: 0 leaves the router and
+// dense pieces of a hosted arena in host memory, > 0 keeps a copy of them in
+// device memory for the kernels to read, < 0 restores the environment setting
+// (default on).
+void SetMoePinDenseOverrideForTest(int32_t mode) noexcept;
+
+// Where a loaded arena is and the device memory it holds as a hosted arena.
+struct MoeArenaOffloadInfo {
+  bool on_device = false;
+  // Placed in host memory by a plan the first run may revise.
+  bool promotable = false;
+  // Its stage is the layer-block launch's, for the rows of a step together.
+  bool multi_row_stage = false;
+  void* stage_buffer = nullptr;
+  int32_t stage_slots = 0;
+  int32_t stage_sticky = 0;
+  size_t stage_bytes = 0;
+  // The shared prefill prefetch buffer's bytes when the arena uses it.
+  size_t prefetch_bytes = 0;
+  // The device copy of its router and dense pieces.
+  void* pinned_memory = nullptr;
+  size_t pinned_bytes = 0;
+};
+
+// GetMoeArenaOffloadForTest with all of the arena's offload state. Does not
+// close a pending promotion batch. Returns false if the arena is not loaded.
+// For tests.
+bool GetMoeArenaOffloadInfoForTest(const MoeExpertSource& source,
+                                   MoeArenaOffloadInfo* info) noexcept;
+
 // Overrides LITERT_NVIDIA_MOE_PREFILL_PREFETCH for tests: 0 disables
 // asynchronous prefill prefetch, > 0 enables it, < 0 restores the environment
 // setting (default on).
