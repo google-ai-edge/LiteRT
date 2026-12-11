@@ -62,6 +62,8 @@ typedef struct {
                                           LiteRtDelegateWrapper delegate,
                                           LiteRtMetrics metrics);
 
+  // Embedded by value; keep as the last field so appending fields to
+  // LiteRtCustomTensorBufferHandlersDef_V1 preserves earlier field offsets.
   LiteRtCustomTensorBufferHandlersDef buffer_handlers;
 } LiteRtAcceleratorDefV1;
 
@@ -71,7 +73,7 @@ typedef struct {
 // changes to this struct.
 #if defined(__cplusplus) && defined(__SIZEOF_POINTER__) && \
     __SIZEOF_POINTER__ == 8
-static_assert(sizeof(LiteRtAcceleratorDefV1) == 200,
+static_assert(sizeof(LiteRtAcceleratorDefV1) == 208,
               "LiteRtAcceleratorDefV1 size mismatch");
 static_assert(offsetof(LiteRtAcceleratorDefV1, abi_header) == 0,
               "LiteRtAcceleratorDefV1 abi_header offset mismatch");
