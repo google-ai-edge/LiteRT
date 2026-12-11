@@ -103,9 +103,11 @@ struct LiteRtNvidiaHcInjectNormBuffers {
 extern "C" bool LiteRtNvidiaHcInjectNormSupports(
     const LiteRtNvidiaHcInjectNormParams* params);
 
-// One launch of `rows * streams` blocks, each a stream of a row. No
-// workspace and no state: a launch may be captured into a CUDA graph and
-// replayed.
+// One launch of `rows * streams` blocks, each a stream of a row, or, for many
+// rows of four streams, of `rows` blocks, each a row (its sublayer's values
+// are then read once for its streams): a choice by the parameters and the
+// buffers' alignment alone, and the same bits either way. No workspace and no
+// state: a launch may be captured into a CUDA graph and replayed.
 extern "C" cudaError_t LiteRtNvidiaLaunchHcInjectNorm(
     const LiteRtNvidiaHcInjectNormParams* params,
     const LiteRtNvidiaHcInjectNormBuffers* buffers, cudaStream_t stream);
@@ -114,5 +116,13 @@ extern "C" cudaError_t LiteRtNvidiaLaunchHcInjectNorm(
 // other value). The sums' order does not depend on it, so neither do the
 // bits.
 extern "C" void LiteRtNvidiaSetHcInjectNormThreadsForTest(int32_t threads);
+
+// The blocks of a launch, for tests: 1, a block for each stream of a row; 2,
+// a block for each row wherever a launch has one (four streams of at most
+// 2048 values, a multiple of four, in buffers aligned to 8 bytes, and blocks
+// of 256 threads), whatever its rows; anything else (the default), the
+// launch's own choice by its rows. The sums' order does not depend on it, so
+// neither do the bits.
+extern "C" void LiteRtNvidiaSetHcInjectNormGeometryForTest(int32_t geometry);
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_HC_INJECT_NORM_H_

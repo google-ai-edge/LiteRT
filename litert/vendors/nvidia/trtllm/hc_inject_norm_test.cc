@@ -213,8 +213,10 @@ class Device {
   }
 
   // Enqueues the launch on `stream`; with `in_place` the new streams go over
-  // the streams.
-  cudaError_t Launch(cudaStream_t stream, bool in_place = false) const {
+  // the streams, and with `no_new_streams` (a launch with a norm) they are
+  // not written.
+  cudaError_t Launch(cudaStream_t stream, bool in_place = false,
+                     bool no_new_streams = false) const {
     const LiteRtNvidiaHcInjectNormParams p = MakeParams(c_);
     LiteRtNvidiaHcInjectNormBuffers b = {};
     b.streams = streams_.get();
@@ -223,11 +225,26 @@ class Device {
     b.gate_logit = gate_logit_.get();
     b.inject_logits = inject_logits_.get();
     b.scale = scale_.get();
-    if (inject_) {
+    if (inject_ && !no_new_streams) {
       b.streams_out = in_place ? streams_.get() : Guarded(streams_out_);
     }
     if (c_.norm != 0) b.normed_out = Guarded(normed_out_);
     return LiteRtNvidiaLaunchHcInjectNorm(&p, &b, stream);
+  }
+
+  // Checks that a launch without new streams, after Upload(d), wrote neither
+  // the streams nor the buffer of the new streams.
+  void ExpectNoNewStreams(const Data& d) const {
+    std::vector<uint16_t> streams(count_);
+    EXPECT_EQ(cudaMemcpy(streams.data(), streams_.get(),
+                         count_ * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_TRUE(streams == d.streams) << "streams written";
+    const std::vector<uint16_t> unwritten = DownloadGuarded(streams_out_);
+    EXPECT_EQ(static_cast<size_t>(
+                  std::count(unwritten.begin(), unwritten.end(), kGuardBits)),
+              count_)
+        << "new streams written";
   }
 
   // The outputs after the launches on the device have finished, having
@@ -324,6 +341,25 @@ void ExpectSameBits(const Outputs& got, const Outputs& expected) {
 struct RestoreThreads {
   ~RestoreThreads() { LiteRtNvidiaSetHcInjectNormThreadsForTest(0); }
 };
+
+// LiteRtNvidiaSetHcInjectNormGeometryForTest's values.
+constexpr int32_t kGeometryAuto = 0;
+constexpr int32_t kGeometryStream = 1;
+constexpr int32_t kGeometryRow = 2;
+
+// Restores the launch's own choice of its blocks at scope exit.
+struct RestoreGeometry {
+  ~RestoreGeometry() {
+    LiteRtNvidiaSetHcInjectNormGeometryForTest(kGeometryAuto);
+  }
+};
+
+// The nodes of a captured graph.
+size_t NodeCount(cudaGraph_t graph) {
+  size_t count = 0;
+  EXPECT_EQ(cudaGraphGetNodes(graph, nullptr, &count), cudaSuccess);
+  return count;
+}
 
 constexpr int32_t kNone = kLiteRtNvidiaHcInjectNone;
 constexpr int32_t kSub = kLiteRtNvidiaHcInjectSub;
@@ -497,6 +533,60 @@ TEST(HcInjectNormTest, CapturedLaunchesReplayBitExact) {
   EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
 
+// A launch of a block per row, like one of a block per stream of a row, is
+// one node of a graph captured under either mode, and every replay gives the
+// bits of the same launch enqueued on the stream and of the host reference
+// for the inputs the buffers hold at that replay. Runs before any other
+// launch of a block per row, so the first launch of each of those kernels is
+// one a stream captures under cudaStreamCaptureModeThreadLocal.
+TEST(HcInjectNormTest, CapturedLaunchesOfEitherGeometryReplayBitExact) {
+  const RestoreGeometry restore;
+  const std::vector<Case> cases = {
+      {64, 4, 2048, kMoe, 1, 3, 1}, {16, 4, 1000, kSub, 1, 0, 0},
+      {5, 4, 2048, kNone, 1, 0, 0}, {9, 4, 96, kSub, 0, 1, 0},
+      {3, 4, 1540, kMoe, 0, 0, 0},
+  };
+  constexpr int kReplays = 3;
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  for (const int32_t geometry : {kGeometryRow, kGeometryStream}) {
+    LiteRtNvidiaSetHcInjectNormGeometryForTest(geometry);
+    for (const cudaStreamCaptureMode mode :
+         {cudaStreamCaptureModeThreadLocal, cudaStreamCaptureModeGlobal}) {
+      for (const Case& c : cases) {
+        SCOPED_TRACE(Describe(c) + " geometry=" + std::to_string(geometry) +
+                     " mode=" + std::to_string(static_cast<int>(mode)));
+        Device device(c);
+        ASSERT_EQ(cudaStreamBeginCapture(stream, mode), cudaSuccess);
+        const cudaError_t launch_status = device.Launch(stream);
+        cudaGraph_t graph = nullptr;
+        ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+        ASSERT_EQ(launch_status, cudaSuccess);
+        EXPECT_EQ(NodeCount(graph), 1u);
+        cudaGraphExec_t exec = nullptr;
+        ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+        for (int replay = 0; replay < kReplays; ++replay) {
+          SCOPED_TRACE(testing::Message() << "replay=" << replay);
+          const Data d(c, 500 + 11 * replay + c.width);
+          device.Upload(d);
+          ASSERT_EQ(device.Launch(stream), cudaSuccess);
+          ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+          const Outputs enqueued = device.Download();
+          device.Upload(d);
+          ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+          ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+          const Outputs replayed = device.Download();
+          ExpectSameBits(replayed, enqueued);
+          ExpectSameBits(replayed, RunReference(c, d));
+        }
+        EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+        EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+      }
+    }
+  }
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
 // One row, a decode step's and a prefill chunk's; 1, 2, 4 and 8 streams;
 // widths under a lane each, a multiple of the lanes, not one, odd, and the
 // widest; no injection, a sublayer's, a mixture of experts'; with and without
@@ -561,6 +651,55 @@ TEST(HcInjectNormTest, BlockOf128ThreadsGivesTheSameBits) {
     const Outputs wide = RunOnDevice(c, d);
     ExpectSameBits(narrow, wide);
     ExpectSameBits(narrow, RunReference(c, d));
+  }
+}
+
+// Nor is it a function of the blocks of the launch: a block for each row
+// gives the bits of a block for each stream of a row, of the launch's own
+// choice and of the host reference, with the new streams in a buffer of
+// their own, over the streams, and not written. Every case, also those a
+// launch has no block per row for (they keep a block per stream), and more of
+// four streams: the fewest rows a launch chooses a block per row for, a
+// prefill chunk's, rows and widths that are no multiple of a warp's or the
+// lanes', one group of four values, and a second load of only some lanes.
+TEST(HcInjectNormTest, RowGeometryGivesTheSameBits) {
+  const RestoreGeometry restore;
+  std::vector<Case> cases = Cases();
+  const std::vector<Case> more = {
+      {64, 4, 2048, kMoe, 1, 0, 1},    {1024, 4, 1024, kSub, 1, 0, 0},
+      {1024, 4, 2048, kNone, 1, 0, 0}, {130, 4, 516, kMoe, 1, 2, 0},
+      {67, 4, 1540, kSub, 1, 1, 0},    {5, 4, 1028, kMoe, 0, 0, 1},
+      {3, 4, 4, kMoe, 1, 0, 0},        {70, 4, 2048, kSub, 0, 3, 0},
+      {2, 4, 1280, kNone, 1, 0, 0},
+  };
+  cases.insert(cases.end(), more.begin(), more.end());
+  uint32_t seed = 400;
+  for (const Case& c : cases) {
+    SCOPED_TRACE(Describe(c));
+    const Data d(c, seed++);
+    const Outputs expected = RunReference(c, d);
+    LiteRtNvidiaSetHcInjectNormGeometryForTest(kGeometryStream);
+    const Outputs per_stream = RunOnDevice(c, d);
+    LiteRtNvidiaSetHcInjectNormGeometryForTest(kGeometryAuto);
+    const Outputs chosen = RunOnDevice(c, d);
+    LiteRtNvidiaSetHcInjectNormGeometryForTest(kGeometryRow);
+    const Outputs per_row = RunOnDevice(c, d);
+    ExpectSameBits(per_row, per_stream);
+    ExpectSameBits(per_row, chosen);
+    ExpectSameBits(per_row, expected);
+    if (c.inject == kNone) continue;
+    ExpectSameBits(RunOnDevice(c, d, /*in_place=*/true), expected);
+    if (c.norm == 0) continue;
+    Device device(c);
+    device.Upload(d);
+    ASSERT_EQ(device.Launch(/*stream=*/nullptr, /*in_place=*/false,
+                            /*no_new_streams=*/true),
+              cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    device.ExpectNoNewStreams(d);
+    EXPECT_EQ(
+        FirstDifference(device.Download().normed_out, expected.normed_out), -1)
+        << "normed streams without new streams";
   }
 }
 
@@ -721,15 +860,18 @@ bool IsNanBf16(uint16_t bits) {
 }
 
 // A gate's sigmoid is the double precision one rounded once for every BF16
-// value there is, whichever precision the kernel computes it in: 65,536 rows
-// of one stream, row r's logit the BF16 value of bits r. For the injection's
-// gate, with streams of 0 and a sublayer of 1, the new streams are
-// 2 * fl16(sigmoid(logit)); for the shared expert's, with experts of 0, a
-// shared expert of 1 and an inject logit of 0 (a gate of 1), they are
-// fl16(sigmoid(logit)), from a BF16 gate logit and from an FP32 one. A width
-// of 4 takes the vectorized kernel and one of 3 the scalar one. A NaN's bits
-// are not compared (the reference is of finite values); the infinities' are.
+// value there is, whichever precision the kernel computes it in: 65,536 rows,
+// the logit of row r and stream c the BF16 value of bits r + c * 2^14 (every
+// stream takes all of them). For the injection's gate, with streams of 0 and
+// a sublayer of 1, the new streams are 2 * fl16(sigmoid(logit)); for the
+// shared expert's, with experts of 0, a shared expert of 1 and inject logits
+// of 0 (gates of 1), they are fl16(sigmoid(logit)) of the row's gate logit, a
+// BF16 one and an FP32 one. One stream of a width of 4 takes the vectorized
+// kernel of a block per stream, one of a width of 3 the scalar kernel, and
+// four streams the kernel of a block per row. A NaN's bits are not compared
+// (the reference is of finite values); the infinities' are.
 TEST(HcInjectNormTest, SigmoidGatesMatchDoublePrecisionForEveryBf16Input) {
+  const RestoreGeometry restore;
   constexpr int32_t kRows = 1 << 16;
   struct Gate {
     const char* label;
@@ -741,26 +883,52 @@ TEST(HcInjectNormTest, SigmoidGatesMatchDoublePrecisionForEveryBf16Input) {
       {"moe, a BF16 gate logit", kMoe, 0},
       {"moe, an FP32 gate logit", kMoe, 1},
   };
+  struct Blocks {
+    int32_t streams;
+    int32_t width;
+    int32_t geometry;
+  };
+  const Blocks blocks[] = {
+      {1, 4, kGeometryStream},
+      {1, 3, kGeometryStream},
+      {4, 4, kGeometryRow},
+  };
   const uint16_t zero = ref::FloatToBf16Bits(0.0f);
   const uint16_t one = ref::FloatToBf16Bits(1.0f);
   for (const Gate& gate : gates) {
-    for (const int32_t width : {4, 3}) {
-      SCOPED_TRACE(testing::Message() << gate.label << ", width=" << width);
+    for (const Blocks& b : blocks) {
+      SCOPED_TRACE(testing::Message()
+                   << gate.label << ", streams=" << b.streams
+                   << " width=" << b.width << " geometry=" << b.geometry);
+      LiteRtNvidiaSetHcInjectNormGeometryForTest(b.geometry);
       const bool moe = gate.inject == kMoe;
-      const Case c = {kRows, 1, width, gate.inject, 0, 0, gate.gate_logit_fp32};
+      const Case c = {kRows,
+                      b.streams,
+                      b.width,
+                      gate.inject,
+                      /*norm=*/0,
+                      /*logits_extra=*/0,
+                      gate.gate_logit_fp32};
+      // The bits of the logit whose gate stream `s` of row `r` shows.
+      const auto logit_bits = [moe](int32_t r, int32_t s) {
+        return static_cast<uint16_t>(moe ? r : r + s * (1 << 14));
+      };
       Data d(c, 300);
       std::fill(d.streams.begin(), d.streams.end(), zero);
       std::fill(d.sub.begin(), d.sub.end(), moe ? zero : one);
       std::fill(d.shared.begin(), d.shared.end(), one);
       for (int32_t r = 0; r < kRows; ++r) {
         const auto bits = static_cast<uint16_t>(r);
-        d.inject_logits[r] = moe ? zero : bits;
+        for (int32_t s = 0; s < b.streams; ++s) {
+          d.inject_logits[static_cast<size_t>(r) * b.streams + s] =
+              moe ? zero : logit_bits(r, s);
+        }
         d.gate_logit_bf16[r] = bits;
         d.gate_logit[r] = ref::Bf16BitsToFloat(bits);
       }
       const Outputs expected = RunReference(c, d);
       const Outputs got = RunOnDevice(c, d);
-      const size_t count = static_cast<size_t>(kRows) * width;
+      const size_t count = static_cast<size_t>(kRows) * b.streams * b.width;
       ASSERT_EQ(expected.streams_out.size(), count);
       ASSERT_EQ(got.streams_out.size(), count);
       size_t compared = 0;
@@ -768,26 +936,30 @@ TEST(HcInjectNormTest, SigmoidGatesMatchDoublePrecisionForEveryBf16Input) {
       size_t not_the_gate = 0;
       int32_t first_differing = -1;
       for (int32_t r = 0; r < kRows; ++r) {
-        const auto bits = static_cast<uint16_t>(r);
-        if (IsNanBf16(bits)) continue;
-        ++compared;
-        // The value the new streams hold is the gate itself.
-        const float sigmoid = ref::SigmoidBf16(ref::Bf16BitsToFloat(bits));
-        const uint16_t gate_bits =
-            ref::FloatToBf16Bits(moe ? sigmoid : 2.0f * sigmoid);
-        bool same = true;
-        for (int32_t j = 0; j < width; ++j) {
-          const size_t index = static_cast<size_t>(r) * width + j;
-          not_the_gate += expected.streams_out[index] != gate_bits;
-          same = same && got.streams_out[index] == expected.streams_out[index];
-        }
-        if (!same) {
-          ++differing;
-          if (first_differing < 0) first_differing = r;
+        for (int32_t s = 0; s < b.streams; ++s) {
+          const uint16_t bits = logit_bits(r, s);
+          if (IsNanBf16(bits)) continue;
+          ++compared;
+          // The value the new streams hold is the gate itself.
+          const float sigmoid = ref::SigmoidBf16(ref::Bf16BitsToFloat(bits));
+          const uint16_t gate_bits =
+              ref::FloatToBf16Bits(moe ? sigmoid : 2.0f * sigmoid);
+          bool same = true;
+          for (int32_t j = 0; j < b.width; ++j) {
+            const size_t index =
+                (static_cast<size_t>(r) * b.streams + s) * b.width + j;
+            not_the_gate += expected.streams_out[index] != gate_bits;
+            same =
+                same && got.streams_out[index] == expected.streams_out[index];
+          }
+          if (!same) {
+            ++differing;
+            if (first_differing < 0) first_differing = bits;
+          }
         }
       }
-      // Every BF16 value but the NaNs: 2 * 127 of the 2^16.
-      EXPECT_EQ(compared, 65536u - 254u);
+      // Every BF16 value but the NaNs, 2 * 127 of the 2^16, in every stream.
+      EXPECT_EQ(compared, static_cast<size_t>(b.streams) * (65536u - 254u));
       EXPECT_EQ(not_the_gate, 0u);
       EXPECT_EQ(differing, 0u)
           << "first differing logit bits: " << first_differing;
@@ -857,9 +1029,21 @@ TEST(HcInjectNormTest, NormIsWithinOneUlpOfDoublePrecision) {
 // Microseconds per launch, enqueued back to back on a stream and replayed
 // from a CUDA graph, for a decode step's row and a prefill chunk's rows of
 // four streams. HC_INJECT_NORM_BENCH_SHAPE=rows,streams,width adds a shape.
+// HC_INJECT_NORM_BENCH_GEOMETRY=stream|row times a block per stream of a row,
+// or a block per row wherever a launch has one, rather than the launch's own
+// choice.
 TEST(HcInjectNormTest, TimesLaunches) {
   if (std::getenv("HC_INJECT_NORM_TIMING") == nullptr) {
     GTEST_SKIP() << "Set HC_INJECT_NORM_TIMING=1.";
+  }
+  const RestoreGeometry restore;
+  std::string geometry = "auto";
+  if (const char* text = std::getenv("HC_INJECT_NORM_BENCH_GEOMETRY")) {
+    geometry = text;
+    ASSERT_TRUE(geometry == "stream" || geometry == "row")
+        << "HC_INJECT_NORM_BENCH_GEOMETRY=stream|row";
+    LiteRtNvidiaSetHcInjectNormGeometryForTest(
+        geometry == "row" ? kGeometryRow : kGeometryStream);
   }
   struct Shape {
     int32_t rows;
@@ -896,6 +1080,7 @@ TEST(HcInjectNormTest, TimesLaunches) {
   std::printf("hc_inject_norm device: %s, sm_%d%d, %d multiprocessors\n",
               properties.name, properties.major, properties.minor,
               properties.multiProcessorCount);
+  std::printf("hc_inject_norm geometry: %s\n", geometry.c_str());
   cudaStream_t stream = nullptr;
   ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
   cudaEvent_t start;

@@ -196,6 +196,170 @@ __global__ void __launch_bounds__(kThreads)
   }
 }
 
+// The streams of a row that a block of HcInjectNormRowKernel takes: the one
+// count it is instantiated for.
+constexpr int kHcRowStreams = 4;
+// The fewest rows whose launch is of a block for each row. Fewer rows have
+// more of the device at work on them with a block for each of their streams.
+constexpr int kHcRowMinRows = 64;
+
+// HcInjectNormVecKernel with one block per row, which takes the row's
+// kStreams streams: each of its kHcLanes threads is a virtual lane of every
+// stream, as in a block of that many threads of one stream, so a stream's sum
+// has the same order and the launch the same bits. A row's sublayer values
+// are loaded, and a mixture of experts' put together, once for all of its
+// streams rather than once in each stream's block, and the block has two
+// barriers (the gates' and the sums') whatever its streams. A thread loads
+// all it reads of `streams` before its first write and no other thread reads
+// those values, so the new streams may go over the streams.
+template <int kInject, bool kNorm, int kSteps, int kStreams>
+__global__ void __launch_bounds__(kHcLanes, 3)
+    HcInjectNormRowKernel(LiteRtNvidiaHcInjectNormParams p,
+                          const uint2* streams, const uint2* __restrict__ sub,
+                          const uint2* __restrict__ shared,
+                          const void* __restrict__ gate_logit,
+                          const uint16_t* __restrict__ inject_logits,
+                          const uint2* __restrict__ scale, uint2* streams_out,
+                          uint2* __restrict__ normed_out) {
+  static_assert(kStreams < kHcGroups, "a warp computes a gate");
+  constexpr bool kInjects = kInject != kLiteRtNvidiaHcInjectNone;
+  constexpr bool kMoe = kInject == kLiteRtNvidiaHcInjectMoe;
+  __shared__ float group_sums[kNorm ? kStreams * kHcGroups : 1];
+  // Each stream's injection gate, then the row's shared-expert gate.
+  __shared__ float gates[kInjects ? kStreams + 1 : 1];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const size_t row = blockIdx.x;
+  const int total4 = p.width >> 2;
+  const size_t row_base4 = row * static_cast<size_t>(total4);
+  const size_t streams_base4 = row_base4 * kStreams;
+
+  uint2 s_vec[kStreams][kSteps];
+  uint2 sub_vec[kInjects ? kSteps : 1];
+  uint2 sh_vec[kMoe ? kSteps : 1];
+#pragma unroll
+  for (int s = 0; s < kSteps; ++s) {
+    const int idx4 = tid + s * kHcLanes;
+    if (idx4 < total4) {
+#pragma unroll
+      for (int c = 0; c < kStreams; ++c) {
+        const size_t at =
+            streams_base4 + static_cast<size_t>(c) * total4 + idx4;
+        if constexpr (kInjects) {
+          s_vec[c][s] = streams[at];
+        } else {
+          s_vec[c][s] = __ldg(streams + at);
+        }
+      }
+      if constexpr (kInjects) {
+        sub_vec[s] = __ldg(sub + row_base4 + idx4);
+      }
+      if constexpr (kMoe) {
+        sh_vec[s] = __ldg(shared + row_base4 + idx4);
+      }
+    }
+  }
+
+  float inject_gates[kInjects ? kStreams : 1] = {};
+  float moe_gate = 0.0f;
+  if constexpr (kInjects) {
+    // The first thread of warp c computes stream c's gate and that of the
+    // next warp the shared expert's: the sigmoids run side by side, also
+    // those that take double precision.
+    if (tid % kHcWarp == 0) {
+      const int warp = tid / kHcWarp;
+      if (warp < kStreams) {
+        gates[warp] = HcInjectGate(HcBf16ToFloat(
+            __ldg(inject_logits + row * static_cast<size_t>(p.logits_stride) +
+                  p.logits_offset + warp)));
+      }
+      if constexpr (kMoe) {
+        if (warp == kStreams) {
+          const float logit =
+              p.gate_logit_fp32 != 0
+                  ? HcRound(__ldg(static_cast<const float*>(gate_logit) + row))
+                  : HcBf16ToFloat(
+                        __ldg(static_cast<const uint16_t*>(gate_logit) + row));
+          gates[kStreams] = HcSigmoid(logit);
+        }
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int c = 0; c < kStreams; ++c) {
+      inject_gates[c] = gates[c];
+    }
+    if constexpr (kMoe) {
+      moe_gate = gates[kStreams];
+    }
+  }
+
+  float lane_sums[kStreams] = {};
+#pragma unroll
+  for (int s = 0; s < kSteps; ++s) {
+    const int idx4 = tid + s * kHcLanes;
+    if (idx4 < total4) {
+      float4 sv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      if constexpr (kInjects) {
+        sv = HcUnpackBf16x4(sub_vec[s]);
+        if constexpr (kMoe) {
+          const float4 shv = HcUnpackBf16x4(sh_vec[s]);
+          sv.x = HcMoeSub(sv.x, shv.x, moe_gate);
+          sv.y = HcMoeSub(sv.y, shv.y, moe_gate);
+          sv.z = HcMoeSub(sv.z, shv.z, moe_gate);
+          sv.w = HcMoeSub(sv.w, shv.w, moe_gate);
+        }
+      }
+#pragma unroll
+      for (int c = 0; c < kStreams; ++c) {
+        float4 v = HcUnpackBf16x4(s_vec[c][s]);
+        if constexpr (kInjects) {
+          const float gate = inject_gates[c];
+          v.x = HcInject(v.x, sv.x, gate);
+          v.y = HcInject(v.y, sv.y, gate);
+          v.z = HcInject(v.z, sv.z, gate);
+          v.w = HcInject(v.w, sv.w, gate);
+          const uint2 out_s = HcPackRoundedBf16x4(v.x, v.y, v.z, v.w);
+          s_vec[c][s] = out_s;
+          if (streams_out != nullptr) {
+            streams_out[streams_base4 + static_cast<size_t>(c) * total4 +
+                        idx4] = out_s;
+          }
+        }
+        if constexpr (kNorm) {
+          lane_sums[c] = HcAddSquares4(lane_sums[c], v);
+        }
+      }
+    }
+  }
+
+  if constexpr (kNorm) {
+    float totals[kStreams];
+    HcSumLanesMulti<kStreams>(lane_sums, group_sums, totals);
+    float factors[kStreams];
+#pragma unroll
+    for (int c = 0; c < kStreams; ++c) {
+      factors[c] = HcNormFactor(totals[c], p.width, p.eps);
+    }
+#pragma unroll
+    for (int s = 0; s < kSteps; ++s) {
+      const int idx4 = tid + s * kHcLanes;
+      if (idx4 < total4) {
+#pragma unroll
+        for (int c = 0; c < kStreams; ++c) {
+          const size_t in_row = static_cast<size_t>(c) * total4 + idx4;
+          const float4 v = HcUnpackBf16x4(s_vec[c][s]);
+          const float4 sc = HcUnpackBf16x4(__ldg(scale + in_row));
+          const float factor = factors[c];
+          normed_out[streams_base4 + in_row] = HcPackBits4(
+              HcNormed(v.x, factor, sc.x), HcNormed(v.y, factor, sc.y),
+              HcNormed(v.z, factor, sc.z), HcNormed(v.w, factor, sc.w));
+        }
+      }
+    }
+  }
+}
+
 // Scalar fallback for non-multiple-of-4 widths, unaligned buffers, or shapes
 // above the register-staged vectorized path. Preserves the exact same 4-wide
 // virtual-lane sum order (chunk q -> lane q mod 256) bit for bit.
@@ -287,6 +451,11 @@ __global__ void __launch_bounds__(kThreads)
 // LiteRtNvidiaSetHcInjectNormThreadsForTest: 128, or anything else for 256.
 std::atomic<int32_t> g_threads_for_test{0};
 
+// LiteRtNvidiaSetHcInjectNormGeometryForTest: 1 for a block per stream of a
+// row, 2 for a block per row wherever a launch has one, or anything else for
+// the launch's own choice.
+std::atomic<int32_t> g_geometry_for_test{0};
+
 bool AlignedTo8(const void* ptr) {
   return reinterpret_cast<uintptr_t>(ptr) % sizeof(uint2) == 0;
 }
@@ -344,12 +513,67 @@ cudaError_t DispatchVecMode(const LiteRtNvidiaHcInjectNormParams& p,
                               kSteps>(p, b, blocks, stream);
 }
 
+template <int kInject, bool kNorm, int kSteps>
+cudaError_t LaunchRowInst(const LiteRtNvidiaHcInjectNormParams& p,
+                          const LiteRtNvidiaHcInjectNormBuffers& b,
+                          cudaStream_t stream) {
+  HcInjectNormRowKernel<kInject, kNorm, kSteps, kHcRowStreams>
+      <<<static_cast<unsigned>(p.rows), kHcLanes, 0, stream>>>(
+          p, static_cast<const uint2*>(b.streams),
+          static_cast<const uint2*>(b.sub),
+          static_cast<const uint2*>(b.shared), b.gate_logit,
+          static_cast<const uint16_t*>(b.inject_logits),
+          static_cast<const uint2*>(b.scale),
+          static_cast<uint2*>(b.streams_out),
+          static_cast<uint2*>(b.normed_out));
+  return cudaPeekAtLastError();
+}
+
+template <int kSteps>
+cudaError_t DispatchRowMode(const LiteRtNvidiaHcInjectNormParams& p,
+                            const LiteRtNvidiaHcInjectNormBuffers& b,
+                            cudaStream_t stream) {
+  const bool norm = p.norm != 0;
+  if (p.inject == kLiteRtNvidiaHcInjectNone) {
+    return LaunchRowInst<kLiteRtNvidiaHcInjectNone, true, kSteps>(p, b, stream);
+  }
+  if (p.inject == kLiteRtNvidiaHcInjectSub) {
+    return norm ? LaunchRowInst<kLiteRtNvidiaHcInjectSub, true, kSteps>(p, b,
+                                                                        stream)
+                : LaunchRowInst<kLiteRtNvidiaHcInjectSub, false, kSteps>(
+                      p, b, stream);
+  }
+  return norm ? LaunchRowInst<kLiteRtNvidiaHcInjectMoe, true, kSteps>(p, b,
+                                                                      stream)
+              : LaunchRowInst<kLiteRtNvidiaHcInjectMoe, false, kSteps>(p, b,
+                                                                       stream);
+}
+
+// Whether a launch that the vectorized kernels take is of a block per row:
+// one of kHcRowStreams streams no wider than two loads of every lane, of rows
+// enough (or as a test has set). A function of the parameters alone.
+bool TakesRowBlocks(const LiteRtNvidiaHcInjectNormParams& p) {
+  if (p.streams != kHcRowStreams || p.width > 2 * kHcLanes * kHcLaneVec) {
+    return false;
+  }
+  const int32_t geometry = g_geometry_for_test.load(std::memory_order_relaxed);
+  if (geometry == 1) return false;
+  return geometry == 2 || p.rows >= kHcRowMinRows;
+}
+
 template <int kThreads>
 cudaError_t Launch(const LiteRtNvidiaHcInjectNormParams& p,
                    const LiteRtNvidiaHcInjectNormBuffers& b,
                    cudaStream_t stream) {
   const auto blocks = static_cast<unsigned>(p.rows) * p.streams;
   if ((p.width & 3) == 0 && BuffersAlignedForVec(p, b)) {
+    if constexpr (kThreads == kHcLanes) {
+      if (TakesRowBlocks(p)) {
+        return p.width <= kHcLanes * kHcLaneVec
+                   ? DispatchRowMode<1>(p, b, stream)
+                   : DispatchRowMode<2>(p, b, stream);
+      }
+    }
     if (p.width <= 1 * kHcLanes * kHcLaneVec) {
       return DispatchVecMode<kThreads, 1>(p, b, blocks, stream);
     }
@@ -451,4 +675,9 @@ extern "C" cudaError_t LiteRtNvidiaLaunchHcInjectNorm(
 extern "C" void LiteRtNvidiaSetHcInjectNormThreadsForTest(int32_t threads) {
   litert::nvidia::hc_inject_norm::g_threads_for_test.store(
       threads, std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaSetHcInjectNormGeometryForTest(int32_t geometry) {
+  litert::nvidia::hc_inject_norm::g_geometry_for_test.store(
+      geometry, std::memory_order_relaxed);
 }

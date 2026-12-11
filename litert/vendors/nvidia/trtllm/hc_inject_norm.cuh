@@ -182,6 +182,39 @@ __device__ __forceinline__ float HcSumLanes(
   return total;
 }
 
+// HcSumLanes of kStreams streams at once, in every thread of a block of
+// kHcLanes threads (all of them calling), each a lane of every stream:
+// totals[c] is the sum of the lane sums of stream c, lane_sums[c] in the
+// thread of that lane, in the order of HcSumLanes, and the streams share one
+// barrier. `group_sums` is kStreams * kHcGroups floats of shared memory, which
+// the block must not write again before a barrier of its own.
+template <int kStreams>
+__device__ __forceinline__ void HcSumLanesMulti(
+    const float (&lane_sums)[kStreams], float* group_sums,
+    float (&totals)[kStreams]) {
+  const int lane = static_cast<int>(threadIdx.x) % kHcWarp;
+  const int warp = static_cast<int>(threadIdx.x) / kHcWarp;
+#pragma unroll
+  for (int c = 0; c < kStreams; ++c) {
+    float sum = lane_sums[c];
+#pragma unroll
+    for (int offset = kHcWarp / 2; offset > 0; offset >>= 1) {
+      sum = __fadd_rn(sum, __shfl_down_sync(0xffffffffu, sum, offset));
+    }
+    if (lane == 0) group_sums[c * kHcGroups + warp] = sum;
+  }
+  __syncthreads();
+#pragma unroll
+  for (int c = 0; c < kStreams; ++c) {
+    float total = 0.0f;
+#pragma unroll
+    for (int group = 0; group < kHcGroups; ++group) {
+      total = __fadd_rn(total, group_sums[c * kHcGroups + group]);
+    }
+    totals[c] = total;
+  }
+}
+
 }  // namespace litert::nvidia::hc_inject_norm
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_HC_INJECT_NORM_CUH_
