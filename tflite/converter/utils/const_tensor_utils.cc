@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "tflite/converter/utils/const_tensor_utils.h"
 
-#include <algorithm>
 #include <cassert>
 #include <climits>
 #include <cstddef>
@@ -29,6 +28,7 @@ limitations under the License.
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "Eigen/Core"  // from @eigen_archive
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/SmallVector.h"
