@@ -1166,6 +1166,22 @@ cc_test(
     ],
 )
 
+# The most auxiliary streams an engine may use, chosen per engine: the engine
+# kinds, the variables and their precedence, and the table of defaults.
+cc_library(
+    name = "aux_stream_policy",
+    hdrs = ["aux_stream_policy.h"],
+)
+
+cc_test(
+    name = "aux_stream_policy_test",
+    srcs = ["aux_stream_policy_test.cc"],
+    deps = [
+        ":aux_stream_policy",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 # The model of the partition call in progress, through which a predicate over
 # a composite reads its decomposition.
 cc_library(
