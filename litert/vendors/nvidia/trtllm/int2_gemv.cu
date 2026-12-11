@@ -160,6 +160,19 @@ __device__ __forceinline__ float ClampInt8(float value) {
   return fminf(fmaxf(value, -128.0f), 127.0f);
 }
 
+// Loads FP32 activation data. With kCoherent the data may have been written
+// by another CTA of the same launch, so it is read from the L2 (__ldcg):
+// __ldg promises data that is read-only for the life of the kernel, and a
+// multiprocessor's L1 may hold a stale line of it.
+template <bool kCoherent, typename T>
+__device__ __forceinline__ T LoadFp32Activation(const T* pointer) {
+  if constexpr (kCoherent) {
+    return __ldcg(pointer);
+  } else {
+    return __ldg(pointer);
+  }
+}
+
 // Shared device body computing OutputsPerBlock output channels of a
 // per-channel subbyte GEMV. Used by both Bf16SubbytePerChannelGemvKernel and
 // Bf16SubbyteGroupGemvKernel so the product arithmetic exists once.
@@ -171,9 +184,11 @@ __device__ __forceinline__ float ClampInt8(float value) {
 //   0 = never (unrotated BF16 activation scan)
 //   1 = always (rotated FP32 with padded tile_ranges, zero barriers on Rows==1)
 //   2 = runtime check on num_tiles > 0 (fallback when mixed or num_tiles == 0)
+// kCoherent (FP32 activations only): the activation was written by other CTAs
+// of this launch and is loaded with __ldcg instead of __ldg.
 template <int BitWidth, int Rows, int BlockSize, bool kNormed,
           int OutputsPerBlock, int SmemOutputs, bool kDynamicInt8 = false,
-          bool kIsFp32 = false, int kUseTileRanges = 0>
+          bool kIsFp32 = false, int kUseTileRanges = 0, bool kCoherent = false>
 __device__ __forceinline__ void Bf16SubbytePerChannelGemvBody(
     const void* __restrict__ activation, const float* __restrict__ tile_ranges,
     int num_tiles, const uint8_t* __restrict__ packed_weights,
@@ -187,6 +202,8 @@ __device__ __forceinline__ void Bf16SubbytePerChannelGemvBody(
     float (*warp_max)[BlockSize / kWarpSize],
     float (*warp_row_sums)[BlockSize / kWarpSize], float* row_scale_shared,
     float* row_inv_shared, float* row_zp_shared) {
+  static_assert(!kCoherent || (kDynamicInt8 && kIsFp32),
+                "kCoherent covers the FP32 dynamic-INT8 activation loads");
   const int lane = threadIdx.x % kWarpSize;
   const int warp = threadIdx.x / kWarpSize;
   if (first_output_channel >= output_size) {
@@ -319,14 +336,15 @@ __device__ __forceinline__ void Bf16SubbytePerChannelGemvBody(
 #pragma unroll
               for (int pair_index = 0; pair_index < kWeightsPerWord / 2;
                    ++pair_index) {
-                const float2 v = __ldg(pairs + pair_index);
+                const float2 v =
+                    LoadFp32Activation<kCoherent>(pairs + pair_index);
                 t_min[r] = fminf(t_min[r], fminf(v.x, v.y));
                 t_max[r] = fmaxf(t_max[r], fmaxf(v.x, v.y));
               }
             } else {
 #pragma unroll
               for (int k = 0; k < kWeightsPerWord; ++k) {
-                const float v = __ldg(ptr + k);
+                const float v = LoadFp32Activation<kCoherent>(ptr + k);
                 t_min[r] = fminf(t_min[r], v);
                 t_max[r] = fmaxf(t_max[r], v);
               }
@@ -461,10 +479,12 @@ __device__ __forceinline__ void Bf16SubbytePerChannelGemvBody(
             const float* ptr =
                 static_cast<const float*>(activation) + elem_offset;
             if (fp32_aligned8) {
-              raw = __ldg(reinterpret_cast<const float2*>(ptr) + pair_index);
+              raw = LoadFp32Activation<kCoherent>(
+                  reinterpret_cast<const float2*>(ptr) + pair_index);
             } else {
               const float* p = ptr + 2 * pair_index;
-              raw = make_float2(__ldg(p), __ldg(p + 1));
+              raw = make_float2(LoadFp32Activation<kCoherent>(p),
+                                LoadFp32Activation<kCoherent>(p + 1));
             }
           } else {
             const auto* pairs = reinterpret_cast<const __nv_bfloat162*>(

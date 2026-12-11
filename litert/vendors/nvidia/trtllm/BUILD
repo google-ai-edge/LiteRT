@@ -77,6 +77,8 @@ cuda_library(
         "quant_gemm.h",
         "quant_linear.h",
         "rotated_linear_prologue.h",
+        "rotated_linear_rotation.cuh",
+        "rotated_linear_rotation_tile.inc",
         "subbyte_gemm.h",
         "tiled_attention.h",
     ],
