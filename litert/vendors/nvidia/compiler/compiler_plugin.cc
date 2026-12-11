@@ -90,7 +90,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 44;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 45;
 
 enum class PartitionPolicy {
   kDefault,
@@ -767,6 +767,8 @@ std::string BuildCompilerSdkVersion() {
       // =0: keep small-batch odml.rotated_linear ops on separate prologue and
       // per-member GEMV plugins instead of LiteRtNvidiaRotatedLinearGroup.
       "LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_GROUPS",
+      // =0: keep LM-head (and router) logits in BF16 instead of FP32.
+      "LITERT_NVIDIA_TENSORRT_FP32_LOGITS",
       // =0: leave to the CPU the "moe" ops with INT2 experts, with hidden
       // rotation inputs, with INT8 experts (moe_ext_op.h).
       "LITERT_NVIDIA_TENSORRT_MOE_CINT2",

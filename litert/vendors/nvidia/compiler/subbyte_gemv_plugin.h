@@ -77,12 +77,18 @@ namespace litert::nvidia {
 // `int8_blockwise` (gemm with blockwise scales) runs the product on the int8
 // tensor cores like the per-channel ones; LITERT_NVIDIA_GEMM_INT8_BLOCKWISE=0
 // or =1 overrides the choice at run time.
+//
+// `output_fp32` and `scales_fp32` (per-channel GEMV only: !gemm and
+// scale_block == 0): store FP32 output without BF16 rounding and/or read FP32
+// per-channel scales instead of BF16 scales. Each field is serialized only
+// when set so default engines serialize unchanged.
 nvinfer1::IPluginV3* CreateSubbyteGemvPlugin(
     int32_t bit_width, int32_t rows, int32_t columns, int32_t gate = 0,
     bool gemm = false, int64_t weight_offset = 0, int64_t holder_granule = 0,
     int32_t scale_block = 0, int64_t scale_offset = -1, float norm_eps = -1.0f,
     float norm_multiplier = 1.0f, bool row_positions = false,
-    bool int8_blockwise = false, bool slot_rows = false) noexcept;
+    bool int8_blockwise = false, bool slot_rows = false,
+    bool output_fp32 = false, bool scales_fp32 = false) noexcept;
 
 // The plugin a batched decode engine's merged projection runs for a GEMV
 // plugin of this file, over the rows of every slot with each row's bits the
@@ -130,13 +136,17 @@ struct RotatedLinearGroupMemberSpec {
 //   1 .. num_inputs - 2   : FP32 rotation matrices [d, d] / [m, m] and
 //                           member weights (INT8 constants or INT64 holders)
 //   num_inputs - 1        : FP32 concatenated per-channel weight scales
-// Outputs are output_widths.size() BF16 tensors [..., output_widths[o]].
+// Outputs are output_widths.size() tensors [..., output_widths[o]], BF16 by
+// default or FP32 where output_fp32[o] is true (empty output_fp32 means all
+// BF16; the output_fp32 field is serialized only when at least one output is
+// FP32).
 struct RotatedLinearGroupSpec {
   int32_t columns = 0;
   int32_t num_inputs = 0;
   std::vector<RotatedLinearGroupKeySpec> keys;
   std::vector<RotatedLinearGroupMemberSpec> members;
   std::vector<int32_t> output_widths;
+  std::vector<bool> output_fp32;
 };
 
 nvinfer1::IPluginV3* CreateRotatedLinearGroupPlugin(

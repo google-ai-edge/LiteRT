@@ -178,9 +178,9 @@ __device__ __forceinline__ void Bf16SubbytePerChannelGemvBody(
     const void* __restrict__ activation, const float* __restrict__ tile_ranges,
     int num_tiles, const uint8_t* __restrict__ packed_weights,
     const void* __restrict__ scales, const float* __restrict__ norm_scale,
-    float norm_eps, float norm_multiplier, __nv_bfloat16* __restrict__ output,
+    float norm_eps, float norm_multiplier, void* __restrict__ output,
     int input_size, int output_size, int output_stride, int output_offset,
-    int first_output_channel, int centered,
+    int first_output_channel, int centered, int output_fp32, int scales_fp32,
     float (*warp_sums)[SmemOutputs][BlockSize / kWarpSize],
     float (*warp_squares)[BlockSize / kWarpSize],
     float (*warp_min)[BlockSize / kWarpSize],
@@ -614,17 +614,32 @@ __device__ __forceinline__ void Bf16SubbytePerChannelGemvBody(
             }
             value = fmaf(__fmul_rn(0.5f, s), total_row_sum, value);
           }
-          output[static_cast<int64_t>(r) * output_stride + output_offset +
-                 output_channel] = __float2bfloat16_rn(value);
+          const int64_t out_index = static_cast<int64_t>(r) * output_stride +
+                                    output_offset + output_channel;
+          if (output_fp32 != 0) {
+            static_cast<float*>(output)[out_index] = value;
+          } else {
+            static_cast<__nv_bfloat16*>(output)[out_index] =
+                __float2bfloat16_rn(value);
+          }
         }
       } else {
-        const auto* bf16_scales = static_cast<const __nv_bfloat16*>(scales);
+        float scale = 0.0f;
+        if (scales_fp32 != 0) {
+          const auto* fp32_scales = static_cast<const float*>(scales);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        const float scale =
-            __bfloat162float(__ldg(bf16_scales + output_channel));
+          scale = __ldg(fp32_scales + output_channel);
 #else
-        const float scale = __bfloat162float(bf16_scales[output_channel]);
+          scale = fp32_scales[output_channel];
 #endif
+        } else {
+          const auto* bf16_scales = static_cast<const __nv_bfloat16*>(scales);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+          scale = __bfloat162float(__ldg(bf16_scales + output_channel));
+#else
+          scale = __bfloat162float(bf16_scales[output_channel]);
+#endif
+        }
 #pragma unroll
         for (int r = 0; r < Rows; ++r) {
           float accumulator = 0.0f;
@@ -645,8 +660,14 @@ __device__ __forceinline__ void Bf16SubbytePerChannelGemvBody(
                             norm_eps) *
                      norm_multiplier;
           }
-          output[static_cast<int64_t>(r) * output_stride + output_offset +
-                 output_channel] = __float2bfloat16_rn(value);
+          const int64_t out_index = static_cast<int64_t>(r) * output_stride +
+                                    output_offset + output_channel;
+          if (output_fp32 != 0) {
+            static_cast<float*>(output)[out_index] = value;
+          } else {
+            static_cast<__nv_bfloat16*>(output)[out_index] =
+                __float2bfloat16_rn(value);
+          }
         }
       }
     }
@@ -670,9 +691,9 @@ template <int BitWidth, int Rows, int BlockSize, bool kNormed,
 __global__ void Bf16SubbytePerChannelGemvKernel(
     const __nv_bfloat16* __restrict__ activation,
     const uint8_t* __restrict__ packed_weights,
-    const __nv_bfloat16* __restrict__ scales,
-    const float* __restrict__ norm_scale, float norm_eps, float norm_multiplier,
-    __nv_bfloat16* __restrict__ output, int input_size, int output_size) {
+    const void* __restrict__ scales, const float* __restrict__ norm_scale,
+    float norm_eps, float norm_multiplier, void* __restrict__ output,
+    int input_size, int output_size, int output_fp32, int scales_fp32) {
   constexpr int kWarpsPerBlock = BlockSize / kWarpSize;
   __shared__ float warp_sums[Rows][OutputsPerBlock][kWarpsPerBlock];
   __shared__ float warp_squares[Rows][kWarpsPerBlock];
@@ -682,8 +703,8 @@ __global__ void Bf16SubbytePerChannelGemvKernel(
       scales, norm_scale, norm_eps, norm_multiplier, output, input_size,
       output_size, /*output_stride=*/output_size, /*output_offset=*/0,
       /*first_output_channel=*/static_cast<int>(blockIdx.x) * OutputsPerBlock,
-      /*centered=*/0, warp_sums, warp_squares, nullptr, nullptr, nullptr,
-      nullptr, nullptr, nullptr);
+      /*centered=*/0, output_fp32, scales_fp32, warp_sums, warp_squares,
+      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
 }
 
 struct GroupMemberDesc {
@@ -695,6 +716,7 @@ struct GroupMemberDesc {
   int32_t num_tiles;
   int32_t is_fp32;
   int32_t centered;
+  int32_t output_fp32;
   int32_t bit_width;
   int32_t output_size;
   int32_t output_stride;
@@ -720,47 +742,51 @@ __device__ __forceinline__ void DispatchGroupMemberBitsTyped(
     float (*warp_max)[BlockSize / kWarpSize],
     float (*warp_row_sums)[BlockSize / kWarpSize], float* row_scale_shared,
     float* row_inv_shared, float* row_zp_shared) {
-  auto* output = static_cast<__nv_bfloat16*>(member.output);
+  constexpr int kScalesFp32 = kDynamicInt8 ? 1 : 0;
   if constexpr (kUniformBits != 0) {
     Bf16SubbytePerChannelGemvBody<kUniformBits, Rows, BlockSize, false,
                                   OutputsPerBlock, SmemOutputs, kDynamicInt8,
                                   kIsFp32, kUseTileRanges>(
         member.activation, member.tile_ranges, member.num_tiles,
-        member.packed_weights, member.scales, nullptr, 0.0f, 1.0f, output,
-        input_size, member.output_size, member.output_stride,
-        member.output_offset, first_output_channel, member.centered, warp_sums,
-        nullptr, warp_min, warp_max, warp_row_sums, row_scale_shared,
-        row_inv_shared, row_zp_shared);
+        member.packed_weights, member.scales, nullptr, 0.0f, 1.0f,
+        member.output, input_size, member.output_size, member.output_stride,
+        member.output_offset, first_output_channel, member.centered,
+        member.output_fp32, kScalesFp32, warp_sums, nullptr, warp_min,
+        warp_max, warp_row_sums, row_scale_shared, row_inv_shared,
+        row_zp_shared);
   } else if (member.bit_width == 2) {
     Bf16SubbytePerChannelGemvBody<2, Rows, BlockSize, false, OutputsPerBlock,
                                   SmemOutputs, kDynamicInt8, kIsFp32,
                                   kUseTileRanges>(
         member.activation, member.tile_ranges, member.num_tiles,
-        member.packed_weights, member.scales, nullptr, 0.0f, 1.0f, output,
-        input_size, member.output_size, member.output_stride,
-        member.output_offset, first_output_channel, member.centered, warp_sums,
-        nullptr, warp_min, warp_max, warp_row_sums, row_scale_shared,
-        row_inv_shared, row_zp_shared);
+        member.packed_weights, member.scales, nullptr, 0.0f, 1.0f,
+        member.output, input_size, member.output_size, member.output_stride,
+        member.output_offset, first_output_channel, member.centered,
+        member.output_fp32, kScalesFp32, warp_sums, nullptr, warp_min,
+        warp_max, warp_row_sums, row_scale_shared, row_inv_shared,
+        row_zp_shared);
   } else if (member.bit_width == 4) {
     Bf16SubbytePerChannelGemvBody<4, Rows, BlockSize, false, OutputsPerBlock,
                                   SmemOutputs, kDynamicInt8, kIsFp32,
                                   kUseTileRanges>(
         member.activation, member.tile_ranges, member.num_tiles,
-        member.packed_weights, member.scales, nullptr, 0.0f, 1.0f, output,
-        input_size, member.output_size, member.output_stride,
-        member.output_offset, first_output_channel, member.centered, warp_sums,
-        nullptr, warp_min, warp_max, warp_row_sums, row_scale_shared,
-        row_inv_shared, row_zp_shared);
+        member.packed_weights, member.scales, nullptr, 0.0f, 1.0f,
+        member.output, input_size, member.output_size, member.output_stride,
+        member.output_offset, first_output_channel, member.centered,
+        member.output_fp32, kScalesFp32, warp_sums, nullptr, warp_min,
+        warp_max, warp_row_sums, row_scale_shared, row_inv_shared,
+        row_zp_shared);
   } else {
     Bf16SubbytePerChannelGemvBody<8, Rows, BlockSize, false, OutputsPerBlock,
                                   SmemOutputs, kDynamicInt8, kIsFp32,
                                   kUseTileRanges>(
         member.activation, member.tile_ranges, member.num_tiles,
-        member.packed_weights, member.scales, nullptr, 0.0f, 1.0f, output,
-        input_size, member.output_size, member.output_stride,
-        member.output_offset, first_output_channel, member.centered, warp_sums,
-        nullptr, warp_min, warp_max, warp_row_sums, row_scale_shared,
-        row_inv_shared, row_zp_shared);
+        member.packed_weights, member.scales, nullptr, 0.0f, 1.0f,
+        member.output, input_size, member.output_size, member.output_stride,
+        member.output_offset, first_output_channel, member.centered,
+        member.output_fp32, kScalesFp32, warp_sums, nullptr, warp_min,
+        warp_max, warp_row_sums, row_scale_shared, row_inv_shared,
+        row_zp_shared);
   }
 }
 
@@ -889,49 +915,51 @@ struct Norm {
 template <int BitWidth, int Rows, int BlockSize, bool kNormed,
           int OutputsPerBlock = kOutputsPerBlock>
 cudaError_t Launch(const __nv_bfloat16* activation,
-                   const uint8_t* packed_weights, const __nv_bfloat16* scales,
-                   const Norm& norm, __nv_bfloat16* output, int input_size,
-                   int output_size, cudaStream_t stream) {
+                   const uint8_t* packed_weights, const void* scales,
+                   const Norm& norm, void* output, int input_size,
+                   int output_size, int output_fp32, int scales_fp32,
+                   cudaStream_t stream) {
   const int blocks = (output_size + OutputsPerBlock - 1) / OutputsPerBlock;
   Bf16SubbytePerChannelGemvKernel<BitWidth, Rows, BlockSize, kNormed,
                                   OutputsPerBlock>
       <<<blocks, BlockSize, 0, stream>>>(activation, packed_weights, scales,
                                          norm.scale, norm.eps, norm.multiplier,
-                                         output, input_size, output_size);
+                                         output, input_size, output_size,
+                                         output_fp32, scales_fp32);
   return cudaPeekAtLastError();
 }
 
 template <int BitWidth, int BlockSize, bool kNormed>
 cudaError_t LaunchRows(const __nv_bfloat16* activation,
-                       const uint8_t* packed_weights,
-                       const __nv_bfloat16* scales, const Norm& norm,
-                       __nv_bfloat16* output, int rows, int input_size,
-                       int output_size, cudaStream_t stream) {
+                       const uint8_t* packed_weights, const void* scales,
+                       const Norm& norm, void* output, int rows, int input_size,
+                       int output_size, int output_fp32, int scales_fp32,
+                       cudaStream_t stream) {
   switch (rows) {
     case 1:
       switch (SelectOutputsPerBlock(rows, output_size)) {
         case 1:
           return Launch<BitWidth, 1, BlockSize, kNormed, 1>(
               activation, packed_weights, scales, norm, output, input_size,
-              output_size, stream);
+              output_size, output_fp32, scales_fp32, stream);
         case 2:
           return Launch<BitWidth, 1, BlockSize, kNormed, 2>(
               activation, packed_weights, scales, norm, output, input_size,
-              output_size, stream);
+              output_size, output_fp32, scales_fp32, stream);
         case 4:
           return Launch<BitWidth, 1, BlockSize, kNormed, 4>(
               activation, packed_weights, scales, norm, output, input_size,
-              output_size, stream);
+              output_size, output_fp32, scales_fp32, stream);
         default:
           return Launch<BitWidth, 1, BlockSize, kNormed, kOutputsPerBlock>(
               activation, packed_weights, scales, norm, output, input_size,
-              output_size, stream);
+              output_size, output_fp32, scales_fp32, stream);
       }
-#define LITERT_NVIDIA_GEMV_ROWS_CASE(n)                               \
-  case n:                                                             \
-    return Launch<BitWidth, n, BlockSize, kNormed>(                   \
-        activation, packed_weights, scales, norm, output, input_size, \
-        output_size, stream);
+#define LITERT_NVIDIA_GEMV_ROWS_CASE(n)                                       \
+  case n:                                                                     \
+    return Launch<BitWidth, n, BlockSize, kNormed>(                           \
+        activation, packed_weights, scales, norm, output, input_size,         \
+        output_size, output_fp32, scales_fp32, stream);
       LITERT_NVIDIA_GEMV_ROWS_CASE(2)
       LITERT_NVIDIA_GEMV_ROWS_CASE(3)
       LITERT_NVIDIA_GEMV_ROWS_CASE(4)
@@ -1098,6 +1126,9 @@ bool ValidateGroupMember(const LiteRtNvidiaSubbyteGemvGroupMember& m) {
   if (m.bit_width != 2 && m.bit_width != 4 && m.bit_width != 8) {
     return false;
   }
+  if (m.output_fp32 != 0 && m.output_fp32 != 1) {
+    return false;
+  }
   if (m.output_size <= 0 || m.output_offset < 0 ||
       static_cast<int64_t>(m.output_stride) <
           static_cast<int64_t>(m.output_offset) + m.output_size) {
@@ -1146,46 +1177,10 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16SubbytePerChannelGemvRows(
     const void* activation, const uint8_t* packed_weights, const void* scales,
     void* output, int bit_width, int rows, int input_size, int output_size,
     cudaStream_t stream) {
-  // uint32_t weight loads require a 16-value row stride. Gemma4 E2B decode
-  // fully-connected dimensions satisfy this alignment.
-  if (InvalidArguments(activation, packed_weights, scales, output, bit_width,
-                       rows, input_size, output_size)) {
-    return cudaErrorInvalidValue;
-  }
-  const auto* typed_activation = static_cast<const __nv_bfloat16*>(activation);
-  const auto* typed_scales = static_cast<const __nv_bfloat16*>(scales);
-  auto* typed_output = static_cast<__nv_bfloat16*>(output);
-  const Norm norm;
-  if (input_size >= kLongInputThreshold) {
-    switch (bit_width) {
-      case 2:
-        return LaunchRows<2, 256, false>(typed_activation, packed_weights,
-                                         typed_scales, norm, typed_output, rows,
-                                         input_size, output_size, stream);
-      case 4:
-        return LaunchRows<4, 256, false>(typed_activation, packed_weights,
-                                         typed_scales, norm, typed_output, rows,
-                                         input_size, output_size, stream);
-      default:
-        return LaunchRows<8, 256, false>(typed_activation, packed_weights,
-                                         typed_scales, norm, typed_output, rows,
-                                         input_size, output_size, stream);
-    }
-  }
-  switch (bit_width) {
-    case 2:
-      return LaunchRows<2, 128, false>(typed_activation, packed_weights,
-                                       typed_scales, norm, typed_output, rows,
-                                       input_size, output_size, stream);
-    case 4:
-      return LaunchRows<4, 128, false>(typed_activation, packed_weights,
-                                       typed_scales, norm, typed_output, rows,
-                                       input_size, output_size, stream);
-    default:
-      return LaunchRows<8, 128, false>(typed_activation, packed_weights,
-                                       typed_scales, norm, typed_output, rows,
-                                       input_size, output_size, stream);
-  }
+  return LiteRtNvidiaLaunchBf16SubbytePerChannelGemvRowsEx(
+      activation, packed_weights, scales, /*norm_scale=*/nullptr,
+      /*norm_eps=*/0.0f, /*norm_multiplier=*/1.0f, output, bit_width, rows,
+      input_size, output_size, /*output_fp32=*/0, /*scales_fp32=*/0, stream);
 }
 
 extern "C" cudaError_t LiteRtNvidiaLaunchBf16SubbytePerChannelGemvRowsNormed(
@@ -1193,30 +1188,75 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16SubbytePerChannelGemvRowsNormed(
     const float* norm_scale, float norm_eps, float norm_multiplier,
     void* output, int bit_width, int rows, int input_size, int output_size,
     cudaStream_t stream) {
-  if (norm_scale == nullptr) {
-    return LiteRtNvidiaLaunchBf16SubbytePerChannelGemvRows(
-        activation, packed_weights, scales, output, bit_width, rows,
-        input_size, output_size, stream);
-  }
-  // The fused norm is instantiated for the INT4 weights the models' norms
-  // feed.
+  return LiteRtNvidiaLaunchBf16SubbytePerChannelGemvRowsEx(
+      activation, packed_weights, scales, norm_scale, norm_eps, norm_multiplier,
+      output, bit_width, rows, input_size, output_size, /*output_fp32=*/0,
+      /*scales_fp32=*/0, stream);
+}
+
+extern "C" cudaError_t LiteRtNvidiaLaunchBf16SubbytePerChannelGemvRowsEx(
+    const void* activation, const uint8_t* packed_weights, const void* scales,
+    const float* norm_scale, float norm_eps, float norm_multiplier,
+    void* output, int bit_width, int rows, int input_size, int output_size,
+    int output_fp32, int scales_fp32, cudaStream_t stream) {
+  // uint32_t weight loads require a 16-value row stride.
   if (InvalidArguments(activation, packed_weights, scales, output, bit_width,
                        rows, input_size, output_size) ||
-      bit_width != 4 || norm_eps < 0.0f) {
+      (output_fp32 != 0 && output_fp32 != 1) ||
+      (scales_fp32 != 0 && scales_fp32 != 1)) {
     return cudaErrorInvalidValue;
   }
   const auto* typed_activation = static_cast<const __nv_bfloat16*>(activation);
-  const auto* typed_scales = static_cast<const __nv_bfloat16*>(scales);
-  auto* typed_output = static_cast<__nv_bfloat16*>(output);
-  const Norm norm{norm_scale, norm_eps, norm_multiplier};
-  if (input_size >= kLongInputThreshold) {
-    return LaunchRows<4, 256, true>(typed_activation, packed_weights,
-                                    typed_scales, norm, typed_output, rows,
-                                    input_size, output_size, stream);
+  if (norm_scale != nullptr) {
+    // The fused norm is instantiated for INT4 weights.
+    if (bit_width != 4 || norm_eps < 0.0f) {
+      return cudaErrorInvalidValue;
+    }
+    const Norm norm{norm_scale, norm_eps, norm_multiplier};
+    if (input_size >= kLongInputThreshold) {
+      return LaunchRows<4, 256, true>(typed_activation, packed_weights, scales,
+                                      norm, output, rows, input_size,
+                                      output_size, output_fp32, scales_fp32,
+                                      stream);
+    }
+    return LaunchRows<4, 128, true>(typed_activation, packed_weights, scales,
+                                    norm, output, rows, input_size, output_size,
+                                    output_fp32, scales_fp32, stream);
   }
-  return LaunchRows<4, 128, true>(typed_activation, packed_weights,
-                                  typed_scales, norm, typed_output, rows,
-                                  input_size, output_size, stream);
+  const Norm norm;
+  if (input_size >= kLongInputThreshold) {
+    switch (bit_width) {
+      case 2:
+        return LaunchRows<2, 256, false>(
+            typed_activation, packed_weights, scales, norm, output, rows,
+            input_size, output_size, output_fp32, scales_fp32, stream);
+      case 4:
+        return LaunchRows<4, 256, false>(
+            typed_activation, packed_weights, scales, norm, output, rows,
+            input_size, output_size, output_fp32, scales_fp32, stream);
+      default:
+        return LaunchRows<8, 256, false>(
+            typed_activation, packed_weights, scales, norm, output, rows,
+            input_size, output_size, output_fp32, scales_fp32, stream);
+    }
+  }
+  switch (bit_width) {
+    case 2:
+      return LaunchRows<2, 128, false>(typed_activation, packed_weights, scales,
+                                       norm, output, rows, input_size,
+                                       output_size, output_fp32, scales_fp32,
+                                       stream);
+    case 4:
+      return LaunchRows<4, 128, false>(typed_activation, packed_weights, scales,
+                                       norm, output, rows, input_size,
+                                       output_size, output_fp32, scales_fp32,
+                                       stream);
+    default:
+      return LaunchRows<8, 128, false>(typed_activation, packed_weights, scales,
+                                       norm, output, rows, input_size,
+                                       output_size, output_fp32, scales_fp32,
+                                       stream);
+  }
 }
 
 extern "C" void LiteRtNvidiaSetSubbyteGemvAdaptiveTiles(int32_t enabled) {
@@ -1297,6 +1337,7 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16SubbyteGemvGroup(
       dst.is_fp32 =
           src.act_mode == kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8 ? 1 : 0;
       dst.centered = src.centered;
+      dst.output_fp32 = src.output_fp32;
       dst.bit_width = src.bit_width;
       dst.output_size = src.output_size;
       dst.output_stride = src.output_stride;

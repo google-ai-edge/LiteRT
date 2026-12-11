@@ -2367,5 +2367,420 @@ TEST(RotatedLinearGraphTest, UnrotatedSiblingLowersAsSeparateParallelGroup) {
   }
 }
 
+// Verifies D7 FP32 logits on a rotated-linear LM-head with soft-cap tail
+// (div -> tanh -> mul -> decode_logits): with
+// LITERT_NVIDIA_TENSORRT_FP32_LOGITS enabled (default), the group plugin emits
+// FP32 and the soft-cap tail runs in FP32, matching the FP32 reference without
+// BF16 logit grid quantization (0.125 in [16, 32)) and replaying identically
+// under CUDA graph capture. With =0 the logits fall back to BF16 rounding.
+TEST(RotatedLinearGraphTest, Fp32LogitsHeadRotatedLinearWithSoftCap) {
+  if (Declined()) GTEST_SKIP() << "the composite is switched off";
+  if (!RotatedLinearPrologueEnabled() || !ProcessUsesCudaInt2Gemm() ||
+      ProcessForm() != reference::Form::kSpec) {
+    GTEST_SKIP() << "grouped lowering requires prologue + CUDA GEMV + spec";
+  }
+
+  constexpr int kInDim = 128;
+  constexpr int kD = 16;
+  constexpr int kM = kInDim / kD;
+  constexpr int kVocab = 64;
+  constexpr float kSoftCap = 30.0f;
+
+  for (const int rows : {1, 4}) {
+    SCOPED_TRACE(::testing::Message() << "rows=" << rows);
+    uint32_t rng_state = 20260701u + static_cast<uint32_t>(rows) * 19u;
+    auto next_int = [&](int lo, int hi) {
+      rng_state = rng_state * 1664525u + 1013904223u;
+      const uint32_t span = static_cast<uint32_t>(hi - lo + 1);
+      return lo + static_cast<int>((rng_state >> 16) % span);
+    };
+
+    std::vector<float> rd_deq;
+    std::vector<float> rm_deq;
+    const Factor rd = QuantizePerRowInt8Factor(
+        MakeNonSymmetricOrthogonal(kD, 9701u), kD, kD, &rd_deq);
+    const Factor rm = QuantizePerRowInt8Factor(
+        MakeNonSymmetricOrthogonal(kM, 9702u), kM, kM, &rm_deq);
+
+    // Centered INT2 weights scaled to produce pre-cap logits in ~[-28, 28].
+    Factor w_head = Int2PerRow();
+    w_head.scale = 0.51371f;
+    w_head.bytes.assign(static_cast<size_t>(kVocab) * kInDim / 4, 0);
+    for (size_t i = 0; i < static_cast<size_t>(kVocab) * kInDim; ++i) {
+      w_head.bytes[i / 4] |=
+          static_cast<uint8_t>((next_int(-2, 1) & 0x3) << ((i & 3) * 2));
+    }
+
+    std::vector<float> x(static_cast<size_t>(rows) * kInDim);
+    for (size_t i = 0; i < x.size(); ++i) {
+      x[i] = RoundToBf16(1.25f + static_cast<float>(next_int(-80, 80)) / 32.0f);
+    }
+
+    artifact::Builder b;
+    const int32_t main_graph = b.NewSubgraph("main");
+    const int32_t dummy_body = b.NewSubgraph("dummy_body");
+    b.Select(dummy_body);
+    b.Output(
+        b.Input(b.Tensor("bx", tflite::TensorType_FLOAT32, {1, rows, kInDim})));
+
+    b.Select(main_graph);
+    const int32_t x_t =
+        b.Input(b.Tensor("x", tflite::TensorType_FLOAT32, {1, rows, kInDim}));
+    const int32_t rd_t =
+        rotated_linear_test::internal::AddFactor(b, "rd", rd, kD, kD);
+    const int32_t rm_t =
+        rotated_linear_test::internal::AddFactor(b, "rm", rm, kM, kM);
+    const int32_t wh_t = rotated_linear_test::internal::AddFactor(
+        b, "w_head", w_head, kVocab, kInDim);
+    const int32_t raw_logits =
+        b.Tensor("raw_logits", tflite::TensorType_FLOAT32, {1, rows, kVocab});
+    b.Composite("odml.rotated_linear", dummy_body,
+                [](flexbuffers::Builder* f) {
+                  f->String("act_quant", "dynamic_int8");
+                  f->Int("rot_d_idx", 2);
+                  f->Int("rot_m_idx", 3);
+                },
+                {x_t, wh_t, rd_t, rm_t}, {raw_logits});
+    const int32_t cap_t = b.ScalarF32("soft_cap", kSoftCap);
+    const int32_t scaled_t =
+        b.Binary(tflite::BuiltinOperator_DIV, raw_logits, cap_t,
+                 tflite::TensorType_FLOAT32, {1, rows, kVocab});
+    const int32_t tanhed_t =
+        b.Unary(tflite::BuiltinOperator_TANH, scaled_t,
+                tflite::TensorType_FLOAT32, {1, rows, kVocab});
+    const int32_t logits_t = b.MulF(tanhed_t, cap_t, {1, rows, kVocab});
+    b.graph().tensors[logits_t]->name = "decode_logits";
+    b.Output(logits_t);
+
+    Model model;
+    model.bytes = b.Pack();
+    auto loaded = litert::internal::LoadModelFromBuffer(
+        litert::BufferRef<uint8_t>(model.bytes.data(), model.bytes.size()));
+    ASSERT_TRUE(loaded.HasValue());
+    model.model = std::move(*loaded);
+
+    std::vector<float> fp32_out;
+    std::string fp32_layers;
+    {
+      ScopedEnvVar grp("LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_GROUPS", "1");
+      ScopedEnvVar on("LITERT_NVIDIA_TENSORRT_FP32_LOGITS", "1");
+      RunEngineWithStoreAndCapture(model, x, /*verify_capture=*/true, &fp32_out,
+                                   &fp32_layers);
+    }
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    EXPECT_EQ(CountSubstring(fp32_layers, "LiteRtNvidiaRotatedLinearGroup"), 1u)
+        << fp32_layers;
+
+    std::vector<float> bf16_out;
+    std::string bf16_layers;
+    {
+      ScopedEnvVar grp("LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_GROUPS", "1");
+      ScopedEnvVar off("LITERT_NVIDIA_TENSORRT_FP32_LOGITS", "0");
+      RunEngineWithStoreAndCapture(model, x, /*verify_capture=*/false,
+                                   &bf16_out, &bf16_layers);
+    }
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    EXPECT_EQ(CountSubstring(bf16_layers, "LiteRtNvidiaRotatedLinearGroup"), 1u)
+        << bf16_layers;
+
+    reference::Linear lin;
+    lin.in_features = kInDim;
+    lin.out_features = kVocab;
+    lin.act_quant = reference::ActQuant::kDynamicInt8;
+    lin.centered = true;
+    lin.weight = reference::UnpackCodes(
+        w_head.bytes.data(), static_cast<size_t>(kVocab) * kInDim, 2);
+    lin.scales.resize(kVocab);
+    for (int r = 0; r < kVocab; ++r) {
+      lin.scales[r] = rotated_linear_test::RowScale(w_head, r);
+    }
+    lin.d = kD;
+    lin.rot_d = rd_deq;
+    lin.rot_m = rm_deq;
+    const std::vector<float> ref_raw =
+        reference::Evaluate(lin, x, rows, reference::Form::kSpec);
+    ASSERT_EQ(fp32_out.size(), ref_raw.size());
+    ASSERT_EQ(bf16_out.size(), ref_raw.size());
+
+    float fp32_max_err = 0.0f;
+    float bf16_max_err = 0.0f;
+    bool saw_non_bf16_output = false;
+    for (size_t i = 0; i < ref_raw.size(); ++i) {
+      const float expected = kSoftCap * std::tanh(ref_raw[i] / kSoftCap);
+      fp32_max_err = std::max(fp32_max_err, std::fabs(fp32_out[i] - expected));
+      bf16_max_err = std::max(bf16_max_err, std::fabs(bf16_out[i] - expected));
+      if (fp32_out[i] != RoundToBf16(fp32_out[i])) {
+        saw_non_bf16_output = true;
+      }
+    }
+    EXPECT_TRUE(saw_non_bf16_output);
+    EXPECT_LT(fp32_max_err, 5e-3f) << "bf16_max_err=" << bf16_max_err;
+    EXPECT_LT(fp32_max_err * 4.0f, bf16_max_err)
+        << "fp32_max_err=" << fp32_max_err << " bf16_max_err=" << bf16_max_err;
+  }
+}
+
+// Verifies D7 FP32 logits on plain FULLY_CONNECTED heads:
+//   1. Named output ("decode_logits_output") with soft-cap + reshape tail uses
+//      FP32 scales and FP32 output (strictly tighter than =0 BF16 rounding).
+//   2. Unnamed structural fallback (input "decode_embeddings" [1, 1, K] and
+//      one-row output [1, 1, V] behind a [V, K] head) engages FP32 logits.
+//   3. Grouped sibling head, unsupported tail op (ADD), and multi-consumer tail
+//      all keep BF16 cleanly (no regrouping, no broken graph).
+TEST(RotatedLinearGraphTest, Fp32LogitsHeadPlainFcAndFallbacks) {
+  if (!ProcessUsesCudaInt2Gemm()) {
+    GTEST_SKIP() << "requires CUDA subbyte GEMV predequantization";
+  }
+
+  constexpr int kInDim = 64;
+  constexpr int kVocab = 32;
+  constexpr float kSoftCap = 30.0f;
+
+  auto make_int4_fc_weights = [&](artifact::Builder& b, const std::string& name,
+                                  int out_ch, std::vector<int8_t>* codes_out,
+                                  std::vector<float>* scales_out,
+                                  uint32_t seed) -> int32_t {
+    uint32_t s = seed;
+    auto next = [&]() {
+      s = s * 1664525u + 1013904223u;
+      return s;
+    };
+    codes_out->resize(static_cast<size_t>(out_ch) * kInDim);
+    std::vector<uint8_t> packed(static_cast<size_t>(out_ch) * kInDim / 2, 0);
+    for (size_t i = 0; i < codes_out->size(); ++i) {
+      const int8_t v = static_cast<int8_t>((next() >> 24) % 15) - 7;
+      (*codes_out)[i] = v;
+      packed[i / 2] |= static_cast<uint8_t>((v & 0xf) << ((i & 1) * 4));
+    }
+    scales_out->resize(out_ch);
+    for (int o = 0; o < out_ch; ++o) {
+      // Non-BF16-exact scales producing logits in ~[-28, 28].
+      (*scales_out)[o] = 0.27371f + 0.00719f * static_cast<float>(o % 9);
+    }
+    const int32_t t =
+        b.Constant(name, tflite::TensorType_INT4, {out_ch, kInDim}, packed);
+    auto q = std::make_unique<tflite::QuantizationParametersT>();
+    q->scale = *scales_out;
+    q->zero_point.assign(out_ch, 0);
+    q->quantized_dimension = 0;
+    b.graph().tensors[t]->quantization = std::move(q);
+    return t;
+  };
+  auto add_fc = [](artifact::Builder& b, int32_t in_t, int32_t w_t,
+                   const std::string& out_name,
+                   const artifact::Shape& out_shape) -> int32_t {
+    const int32_t out_t = b.F32(out_name, out_shape);
+    auto& op =
+        b.Op(tflite::BuiltinOperator_FULLY_CONNECTED, {in_t, w_t}, {out_t});
+    tflite::FullyConnectedOptionsT opts;
+    opts.keep_num_dims = true;
+    op.builtin_options.Set(opts);
+    return out_t;
+  };
+
+  std::vector<float> x_row(kInDim);
+  for (int k = 0; k < kInDim; ++k) {
+    x_row[k] = RoundToBf16(1.75f + 0.125f * static_cast<float>((k % 15) - 7));
+  }
+
+  // Case 1: Named plain FC head with soft-cap + reshape tail (rows = 2).
+  {
+    constexpr int kRows = 2;
+    std::vector<float> x2(static_cast<size_t>(kRows) * kInDim);
+    for (int r = 0; r < kRows; ++r) {
+      for (int k = 0; k < kInDim; ++k) {
+        x2[static_cast<size_t>(r) * kInDim + k] =
+            RoundToBf16(x_row[k] * (r == 0 ? 1.0f : -0.875f));
+      }
+    }
+    artifact::Builder b;
+    b.Select(b.NewSubgraph("main"));
+    const int32_t x_t = b.Input(b.F32("x", {1, kRows, kInDim}));
+    std::vector<int8_t> codes;
+    std::vector<float> scales;
+    const int32_t w_t =
+        make_int4_fc_weights(b, "head_w", kVocab, &codes, &scales, 7101u);
+    const int32_t fc_out = add_fc(b, x_t, w_t, "fc_out", {1, kRows, kVocab});
+    const int32_t cap_t = b.ScalarF32("cap", kSoftCap);
+    const int32_t div_t =
+        b.Binary(tflite::BuiltinOperator_DIV, fc_out, cap_t,
+                 tflite::TensorType_FLOAT32, {1, kRows, kVocab});
+    const int32_t tanh_t =
+        b.Unary(tflite::BuiltinOperator_TANH, div_t, tflite::TensorType_FLOAT32,
+                {1, kRows, kVocab});
+    const int32_t mul_t = b.MulF(tanh_t, cap_t, {1, kRows, kVocab});
+    const int32_t out_t = b.Reshape(mul_t, {kRows, kVocab});
+    b.graph().tensors[out_t]->name = "decode_logits_output";
+    b.Output(out_t);
+
+    Model model;
+    model.bytes = b.Pack();
+    auto loaded = litert::internal::LoadModelFromBuffer(
+        litert::BufferRef<uint8_t>(model.bytes.data(), model.bytes.size()));
+    ASSERT_TRUE(loaded.HasValue());
+    model.model = std::move(*loaded);
+
+    std::vector<float> fp32_out;
+    std::vector<float> bf16_out;
+    std::string fp32_layers;
+    std::string bf16_layers;
+    {
+      ScopedEnvVar on("LITERT_NVIDIA_TENSORRT_FP32_LOGITS", "1");
+      RunEngineWithStoreAndCapture(model, x2, /*verify_capture=*/true,
+                                   &fp32_out, &fp32_layers);
+    }
+    {
+      ScopedEnvVar off("LITERT_NVIDIA_TENSORRT_FP32_LOGITS", "0");
+      RunEngineWithStoreAndCapture(model, x2, /*verify_capture=*/false,
+                                   &bf16_out, &bf16_layers);
+    }
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    EXPECT_NE(fp32_layers.find("cuda_subbyte_gemv_"), std::string::npos)
+        << fp32_layers;
+
+    float fp32_max_err = 0.0f;
+    float bf16_max_err = 0.0f;
+    bool saw_non_bf16 = false;
+    for (int r = 0; r < kRows; ++r) {
+      for (int o = 0; o < kVocab; ++o) {
+        double acc = 0.0;
+        for (int k = 0; k < kInDim; ++k) {
+          acc +=
+              static_cast<double>(x2[static_cast<size_t>(r) * kInDim + k]) *
+              static_cast<double>(codes[static_cast<size_t>(o) * kInDim + k]);
+        }
+        const float raw = static_cast<float>(acc * scales[o]);
+        const float exp = kSoftCap * std::tanh(raw / kSoftCap);
+        const size_t idx = static_cast<size_t>(r) * kVocab + o;
+        fp32_max_err = std::max(fp32_max_err, std::fabs(fp32_out[idx] - exp));
+        bf16_max_err = std::max(bf16_max_err, std::fabs(bf16_out[idx] - exp));
+        if (fp32_out[idx] != RoundToBf16(fp32_out[idx])) {
+          saw_non_bf16 = true;
+        }
+      }
+    }
+    EXPECT_TRUE(saw_non_bf16);
+    EXPECT_LT(fp32_max_err, 5e-4f) << "bf16_max_err=" << bf16_max_err;
+    EXPECT_LT(fp32_max_err * 10.0f, bf16_max_err)
+        << "fp32_max_err=" << fp32_max_err << " bf16_max_err=" << bf16_max_err;
+  }
+
+  // Case 2: Unnamed structural fallback ("decode_embeddings" -> unnamed
+  // output).
+  {
+    artifact::Builder b;
+    b.Select(b.NewSubgraph("main"));
+    const int32_t x_t = b.Input(b.F32("decode_embeddings", {1, 1, kInDim}));
+    std::vector<int8_t> codes;
+    std::vector<float> scales;
+    const int32_t w_t =
+        make_int4_fc_weights(b, "head_w", kVocab, &codes, &scales, 7201u);
+    const int32_t out_t =
+        add_fc(b, x_t, w_t, "StatefulPartitionedCall:0", {1, 1, kVocab});
+    b.Output(out_t);
+
+    Model model;
+    model.bytes = b.Pack();
+    auto loaded = litert::internal::LoadModelFromBuffer(
+        litert::BufferRef<uint8_t>(model.bytes.data(), model.bytes.size()));
+    ASSERT_TRUE(loaded.HasValue());
+    model.model = std::move(*loaded);
+
+    std::vector<float> fp32_out;
+    std::string layers;
+    {
+      ScopedEnvVar on("LITERT_NVIDIA_TENSORRT_FP32_LOGITS", "1");
+      RunEngineWithStoreAndCapture(model, x_row, /*verify_capture=*/false,
+                                   &fp32_out, &layers);
+    }
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    float max_err = 0.0f;
+    bool saw_non_bf16 = false;
+    for (int o = 0; o < kVocab; ++o) {
+      double acc = 0.0;
+      for (int k = 0; k < kInDim; ++k) {
+        acc += static_cast<double>(x_row[k]) *
+               static_cast<double>(codes[static_cast<size_t>(o) * kInDim + k]);
+      }
+      const float exp = static_cast<float>(acc * scales[o]);
+      max_err = std::max(max_err, std::fabs(fp32_out[o] - exp));
+      if (fp32_out[o] != RoundToBf16(fp32_out[o])) {
+        saw_non_bf16 = true;
+      }
+    }
+    EXPECT_TRUE(saw_non_bf16);
+    EXPECT_LT(max_err, 5e-4f);
+  }
+
+  // Case 3: Grouped sibling FC head keeps BF16 and does not break GEMV
+  // grouping.
+  {
+    artifact::Builder b;
+    b.Select(b.NewSubgraph("main"));
+    const int32_t x_t = b.Input(b.F32("x", {1, 1, kInDim}));
+    std::vector<int8_t> c0, c1;
+    std::vector<float> s0, s1;
+    const int32_t w0 = make_int4_fc_weights(b, "w0", kVocab, &c0, &s0, 7301u);
+    const int32_t w1 = make_int4_fc_weights(b, "w1", kVocab, &c1, &s1, 7302u);
+    const int32_t y0 = add_fc(b, x_t, w0, "logits", {1, 1, kVocab});
+    const int32_t y1 = add_fc(b, x_t, w1, "aux", {1, 1, kVocab});
+    b.Output(y0);
+    b.Output(y1);
+
+    Model model;
+    model.bytes = b.Pack();
+    auto loaded = litert::internal::LoadModelFromBuffer(
+        litert::BufferRef<uint8_t>(model.bytes.data(), model.bytes.size()));
+    ASSERT_TRUE(loaded.HasValue());
+    model.model = std::move(*loaded);
+
+    std::string layers;
+    {
+      ScopedEnvVar on("LITERT_NVIDIA_TENSORRT_FP32_LOGITS", "1");
+      const auto outs = RunEngine(model, x_row, &layers);
+      ASSERT_EQ(outs.size(), 2u);
+      // Grouped head must stay BF16.
+      for (float v : outs[0]) {
+        EXPECT_EQ(v, RoundToBf16(v));
+      }
+    }
+    EXPECT_NE(layers.find("cuda_subbyte_gemv_group_"), std::string::npos)
+        << layers;
+  }
+
+  // Case 4: Unsupported tail op (ADD) keeps BF16.
+  {
+    artifact::Builder b;
+    b.Select(b.NewSubgraph("main"));
+    const int32_t x_t = b.Input(b.F32("x", {1, 1, kInDim}));
+    std::vector<int8_t> codes;
+    std::vector<float> scales;
+    const int32_t w_t =
+        make_int4_fc_weights(b, "head_w", kVocab, &codes, &scales, 7401u);
+    const int32_t fc_out = add_fc(b, x_t, w_t, "fc_out", {1, 1, kVocab});
+    const int32_t one = b.ScalarF32("one", 0.125f);
+    const int32_t out_t = b.AddF(fc_out, one, {1, 1, kVocab});
+    b.graph().tensors[out_t]->name = "logits";
+    b.Output(out_t);
+
+    Model model;
+    model.bytes = b.Pack();
+    auto loaded = litert::internal::LoadModelFromBuffer(
+        litert::BufferRef<uint8_t>(model.bytes.data(), model.bytes.size()));
+    ASSERT_TRUE(loaded.HasValue());
+    model.model = std::move(*loaded);
+
+    std::string layers;
+    {
+      ScopedEnvVar on("LITERT_NVIDIA_TENSORRT_FP32_LOGITS", "1");
+      const auto outs = RunEngine(model, x_row, &layers);
+      ASSERT_EQ(outs.size(), 1u);
+      for (float v : outs[0]) {
+        EXPECT_EQ(v, RoundToBf16(v));
+      }
+    }
+  }
+}
+
 }  // namespace
 }  // namespace litert::nvidia

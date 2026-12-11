@@ -77,7 +77,11 @@ constexpr char kInt8BlockwiseField[] = "int8_blockwise";
 // as before: a plugin of a batched decode engine (several sequence slots),
 // whose rows are separate sequences, each to get the bits it gets alone.
 constexpr char kSlotRowsField[] = "slot_rows";
-constexpr int kFields = 14;
+// Written only when set (per-channel GEMV only): emit FP32 outputs and/or read
+// FP32 per-channel scales.
+constexpr char kOutputFp32Field[] = "output_fp32";
+constexpr char kScalesFp32Field[] = "scales_fp32";
+constexpr int kFields = 16;
 
 // The activation rows [..., columns] of a descriptor, or 0.
 int64_t ActivationRows(const nvinfer1::Dims& dims, int32_t columns) {
@@ -105,7 +109,8 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
                     int64_t holder_granule, int32_t scale_block,
                     int64_t scale_offset, float norm_eps, float norm_multiplier,
                     int32_t row_positions, int32_t int8_blockwise,
-                    int32_t slot_rows = 0) noexcept
+                    int32_t slot_rows = 0, int32_t output_fp32 = 0,
+                    int32_t scales_fp32 = 0) noexcept
       : bit_width_(bit_width),
         rows_(rows),
         columns_(columns),
@@ -120,34 +125,48 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
         row_positions_(row_positions),
         int8_blockwise_(int8_blockwise),
         slot_rows_(slot_rows),
-        fields_{
-            {{kBitWidthField, &bit_width_, nvinfer1::PluginFieldType::kINT32,
-              1},
-             {kRowsField, &rows_, nvinfer1::PluginFieldType::kINT32, 1},
-             {kColumnsField, &columns_, nvinfer1::PluginFieldType::kINT32, 1},
-             {kGateField, &gate_, nvinfer1::PluginFieldType::kINT32, 1},
-             {kGemmField, &gemm_, nvinfer1::PluginFieldType::kINT32, 1},
-             {kWeightOffsetField, &weight_offset_,
-              nvinfer1::PluginFieldType::kINT64, 1},
-             {kHolderGranuleField, &holder_granule_,
-              nvinfer1::PluginFieldType::kINT64, 1},
-             {kScaleBlockField, &scale_block_,
-              nvinfer1::PluginFieldType::kINT32, 1},
-             {kScaleOffsetField, &scale_offset_,
-              nvinfer1::PluginFieldType::kINT64, 1},
-             {kNormEpsField, &norm_eps_, nvinfer1::PluginFieldType::kFLOAT32,
-              1},
-             {kNormMultiplierField, &norm_multiplier_,
-              nvinfer1::PluginFieldType::kFLOAT32, 1},
-             {kRowPositionsField, &row_positions_,
-              nvinfer1::PluginFieldType::kINT32, 1},
-             {kInt8BlockwiseField, &int8_blockwise_,
-              nvinfer1::PluginFieldType::kINT32, 1},
-             {kSlotRowsField, &slot_rows_, nvinfer1::PluginFieldType::kINT32,
-              1}}},
-        field_collection_{
-            static_cast<int32_t>(fields_.size()) - (slot_rows != 0 ? 0 : 1),
-            fields_.data()} {}
+        output_fp32_(output_fp32),
+        scales_fp32_(scales_fp32),
+        fields_{},
+        field_collection_{0, fields_.data()} {
+    int32_t n = 0;
+    fields_[n++] = {kBitWidthField, &bit_width_,
+                    nvinfer1::PluginFieldType::kINT32, 1};
+    fields_[n++] = {kRowsField, &rows_, nvinfer1::PluginFieldType::kINT32, 1};
+    fields_[n++] = {kColumnsField, &columns_, nvinfer1::PluginFieldType::kINT32,
+                    1};
+    fields_[n++] = {kGateField, &gate_, nvinfer1::PluginFieldType::kINT32, 1};
+    fields_[n++] = {kGemmField, &gemm_, nvinfer1::PluginFieldType::kINT32, 1};
+    fields_[n++] = {kWeightOffsetField, &weight_offset_,
+                    nvinfer1::PluginFieldType::kINT64, 1};
+    fields_[n++] = {kHolderGranuleField, &holder_granule_,
+                    nvinfer1::PluginFieldType::kINT64, 1};
+    fields_[n++] = {kScaleBlockField, &scale_block_,
+                    nvinfer1::PluginFieldType::kINT32, 1};
+    fields_[n++] = {kScaleOffsetField, &scale_offset_,
+                    nvinfer1::PluginFieldType::kINT64, 1};
+    fields_[n++] = {kNormEpsField, &norm_eps_,
+                    nvinfer1::PluginFieldType::kFLOAT32, 1};
+    fields_[n++] = {kNormMultiplierField, &norm_multiplier_,
+                    nvinfer1::PluginFieldType::kFLOAT32, 1};
+    fields_[n++] = {kRowPositionsField, &row_positions_,
+                    nvinfer1::PluginFieldType::kINT32, 1};
+    fields_[n++] = {kInt8BlockwiseField, &int8_blockwise_,
+                    nvinfer1::PluginFieldType::kINT32, 1};
+    if (slot_rows_ != 0) {
+      fields_[n++] = {kSlotRowsField, &slot_rows_,
+                      nvinfer1::PluginFieldType::kINT32, 1};
+    }
+    if (output_fp32_ != 0) {
+      fields_[n++] = {kOutputFp32Field, &output_fp32_,
+                      nvinfer1::PluginFieldType::kINT32, 1};
+    }
+    if (scales_fp32_ != 0) {
+      fields_[n++] = {kScalesFp32Field, &scales_fp32_,
+                      nvinfer1::PluginFieldType::kINT32, 1};
+    }
+    field_collection_ = {n, fields_.data()};
+  }
 
   nvinfer1::IPluginCapability* getCapabilityInterface(
       nvinfer1::PluginCapabilityType type) noexcept override {
@@ -172,19 +191,22 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
       return new (std::nothrow) SubbyteGemvPlugin(
           bit_width_, rows_, columns_, gate_, gemm_, weight_offset_,
           holder_granule_, scale_block_, scale_offset_, norm_eps_,
-          norm_multiplier_, row_positions_, int8_blockwise_, slot_rows_);
+          norm_multiplier_, row_positions_, int8_blockwise_, slot_rows_,
+          output_fp32_, scales_fp32_);
     }
     return new (std::nothrow) SubbyteGemvPlugin(
         bit_width_, rows_, columns_, gate_, gemm_, weight_offset_,
         holder_granule_, scale_block_, scale_offset_, norm_eps_,
-        norm_multiplier_, row_positions_, int8_blockwise_, /*slot_rows=*/1);
+        norm_multiplier_, row_positions_, int8_blockwise_, /*slot_rows=*/1,
+        output_fp32_, scales_fp32_);
   }
 
   nvinfer1::IPluginV3* clone() noexcept override {
     return new (std::nothrow) SubbyteGemvPlugin(
         bit_width_, rows_, columns_, gate_, gemm_, weight_offset_,
         holder_granule_, scale_block_, scale_offset_, norm_eps_,
-        norm_multiplier_, row_positions_, int8_blockwise_, slot_rows_);
+        norm_multiplier_, row_positions_, int8_blockwise_, slot_rows_,
+        output_fp32_, scales_fp32_);
   }
 
   const char* getPluginName() const noexcept override { return kPluginName; }
@@ -208,7 +230,7 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
     for (int32_t i = 0; i < num_inputs; ++i) {
       if (input_types[i] != InputType(i)) return 1;
     }
-    output_types[0] = nvinfer1::DataType::kBF16;
+    output_types[0] = OutputType();
     return 0;
   }
 
@@ -220,7 +242,7 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
       return false;
     }
     const nvinfer1::DataType type =
-        position < num_inputs ? InputType(position) : nvinfer1::DataType::kBF16;
+        position < num_inputs ? InputType(position) : OutputType();
     return in_out[position].desc.type == type &&
            in_out[position].desc.format == nvinfer1::TensorFormat::kLINEAR;
   }
@@ -321,6 +343,11 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
             inputs[0], weights, scales, norm_scale, norm_eps_, norm_multiplier_,
             outputs[0], static_cast<int>(rows), columns_, OutputChannels(),
             gate_, stream);
+      } else if (output_fp32_ != 0 || scales_fp32_ != 0) {
+        status = LiteRtNvidiaLaunchBf16SubbytePerChannelGemvRowsEx(
+            inputs[0], weights, scales, norm_scale, norm_eps_, norm_multiplier_,
+            outputs[0], bit_width_, static_cast<int>(rows), columns_, rows_,
+            output_fp32_, scales_fp32_, stream);
       } else if (norm_scale != nullptr) {
         status = LiteRtNvidiaLaunchBf16SubbytePerChannelGemvRowsNormed(
             inputs[0], weights, scales, norm_scale, norm_eps_, norm_multiplier_,
@@ -462,11 +489,17 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
     }
   }
 
-  // Per-channel scales are a BF16 input, blockwise scales an FP16 input or
-  // the holder.
+  nvinfer1::DataType OutputType() const noexcept {
+    return output_fp32_ != 0 ? nvinfer1::DataType::kFLOAT
+                             : nvinfer1::DataType::kBF16;
+  }
+
+  // Per-channel scales are a BF16 or FP32 input, blockwise scales an FP16
+  // input or the holder.
   nvinfer1::DataType ScalesType() const noexcept {
     if (scale_block_ == 0) {
-      return nvinfer1::DataType::kBF16;
+      return scales_fp32_ != 0 ? nvinfer1::DataType::kFLOAT
+                               : nvinfer1::DataType::kBF16;
     }
     return scale_offset_ >= 0 ? nvinfer1::DataType::kINT64
                               : nvinfer1::DataType::kHALF;
@@ -477,11 +510,13 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
     return static_cast<size_t>(rows_) * columns_ * bit_width_ / 8;
   }
 
-  // The bytes of the scales: BF16 per channel or FP16 per block.
+  // The bytes of the scales: BF16/FP32 per channel or FP16 per block.
   size_t ScaleBytes() const noexcept {
-    return scale_block_ == 0 ? static_cast<size_t>(rows_) * sizeof(uint16_t)
-                             : static_cast<size_t>(rows_) *
-                                   (columns_ / scale_block_) * sizeof(uint16_t);
+    return scale_block_ == 0
+               ? static_cast<size_t>(rows_) *
+                     (scales_fp32_ != 0 ? sizeof(float) : sizeof(uint16_t))
+               : static_cast<size_t>(rows_) * (columns_ / scale_block_) *
+                     sizeof(uint16_t);
   }
 
   // The segment a holder input of `dims` at `input` stands for, if `bytes`
@@ -546,6 +581,8 @@ class SubbyteGemvPlugin final : public nvinfer1::IPluginV3,
   int32_t row_positions_;  // 1: the rows' positions are the last input
   int32_t int8_blockwise_;  // 1: blockwise products take the int8 kernel
   int32_t slot_rows_;       // 1: each row is its own sequence (kSlotRowsField)
+  int32_t output_fp32_;     // 1: FP32 output (kOutputFp32Field)
+  int32_t scales_fp32_;     // 1: FP32 per-channel scales (kScalesFp32Field)
   std::array<nvinfer1::PluginField, kFields> fields_;
   nvinfer1::PluginFieldCollection field_collection_;
 };
@@ -572,7 +609,10 @@ class SubbyteGemvPluginCreator final : public nvinfer1::IPluginCreatorV3One {
               1},
              {kInt8BlockwiseField, nullptr, nvinfer1::PluginFieldType::kINT32,
               1},
-             {kSlotRowsField, nullptr, nvinfer1::PluginFieldType::kINT32, 1}}},
+             {kSlotRowsField, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
+             {kOutputFp32Field, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
+             {kScalesFp32Field, nullptr, nvinfer1::PluginFieldType::kINT32,
+              1}}},
         field_collection_{static_cast<int32_t>(fields_.size()),
                           fields_.data()} {}
 
@@ -598,6 +638,8 @@ class SubbyteGemvPluginCreator final : public nvinfer1::IPluginCreatorV3One {
     int32_t row_positions = 0;
     int32_t int8_blockwise = 0;
     int32_t slot_rows = 0;
+    int32_t output_fp32 = 0;
+    int32_t scales_fp32 = 0;
     for (int32_t i = 0; i < fields->nbFields; ++i) {
       const auto& field = fields->fields[i];
       if (field.name == nullptr || field.data == nullptr ||
@@ -646,18 +688,25 @@ class SubbyteGemvPluginCreator final : public nvinfer1::IPluginCreatorV3One {
         int8_blockwise = value;
       } else if (std::strcmp(field.name, kSlotRowsField) == 0) {
         slot_rows = value;
+      } else if (std::strcmp(field.name, kOutputFp32Field) == 0) {
+        output_fp32 = value;
+      } else if (std::strcmp(field.name, kScalesFp32Field) == 0) {
+        scales_fp32 = value;
       }
     }
     if ((gemm != 0 && gemm != 1) ||
         (row_positions != 0 && row_positions != 1) ||
         (int8_blockwise != 0 && int8_blockwise != 1) ||
-        (slot_rows != 0 && slot_rows != 1)) {
+        (slot_rows != 0 && slot_rows != 1) ||
+        (output_fp32 != 0 && output_fp32 != 1) ||
+        (scales_fp32 != 0 && scales_fp32 != 1)) {
       return nullptr;
     }
     return CreateSubbyteGemvPlugin(
         bit_width, rows, columns, gate, gemm != 0, weight_offset,
         holder_granule, scale_block, scale_offset, norm_eps, norm_multiplier,
-        row_positions != 0, int8_blockwise != 0, slot_rows != 0);
+        row_positions != 0, int8_blockwise != 0, slot_rows != 0,
+        output_fp32 != 0, scales_fp32 != 0);
   }
 
   const nvinfer1::PluginFieldCollection* getFieldNames() noexcept override {
@@ -704,7 +753,10 @@ constexpr char kGroupMemberScaleOffsetField[] = "member_scale_offset";
 constexpr char kGroupMemberOutputIndexField[] = "member_output_index";
 constexpr char kGroupMemberOutputOffsetField[] = "member_output_offset";
 constexpr char kGroupOutputWidthsField[] = "output_widths";
-constexpr int32_t kGroupFields = 21;
+// Written only when at least one output is FP32, so default BF16 groups
+// serialize unchanged.
+constexpr char kGroupOutputFp32Field[] = "output_fp32";
+constexpr int32_t kGroupFields = 22;
 constexpr int32_t kMaxGroupKeys = 32;
 constexpr int32_t kMaxGroupMembers = 64;
 constexpr int32_t kMaxGroupInputs = 256;
@@ -818,6 +870,10 @@ bool ValidateRotatedLinearGroupSpec(const RotatedLinearGroupSpec& spec,
       spec.output_widths.size() > spec.members.size()) {
     return false;
   }
+  if (!spec.output_fp32.empty() &&
+      spec.output_fp32.size() != spec.output_widths.size()) {
+    return false;
+  }
   if (spec.num_inputs < 3 || spec.num_inputs > kMaxGroupInputs) {
     return false;
   }
@@ -832,6 +888,18 @@ bool ValidateRotatedLinearGroupSpec(const RotatedLinearGroupSpec& spec,
   roles[static_cast<size_t>(spec.num_inputs - 1)] = 5;
 
   RotatedLinearGroupSpec resolved = spec;
+  if (!resolved.output_fp32.empty()) {
+    bool any_fp32 = false;
+    for (bool f : resolved.output_fp32) {
+      if (f) {
+        any_fp32 = true;
+        break;
+      }
+    }
+    if (!any_fp32) {
+      resolved.output_fp32.clear();
+    }
+  }
   int32_t num_rotated_keys = 0;
   for (auto& key : resolved.keys) {
     if (key.d == 0) {
@@ -1017,7 +1085,15 @@ class RotatedLinearGroupPlugin final : public nvinfer1::IPluginV3,
         member_weight_bytes_(std::move(config.member_weight_bytes)),
         required_scales_(config.required_scales),
         num_rotated_keys_(config.num_rotated_keys),
-        output_widths_(spec_.output_widths) {
+        output_widths_(spec_.output_widths),
+        output_fp32_(spec_.output_widths.size(), 0),
+        any_output_fp32_(false) {
+    if (!spec_.output_fp32.empty()) {
+      for (size_t o = 0; o < spec_.output_fp32.size(); ++o) {
+        output_fp32_[o] = spec_.output_fp32[o] ? 1 : 0;
+        any_output_fp32_ = any_output_fp32_ || spec_.output_fp32[o];
+      }
+    }
     key_d_.reserve(spec_.keys.size());
     key_two_stage_.reserve(spec_.keys.size());
     key_rot_d_input_.reserve(spec_.keys.size());
@@ -1093,8 +1169,12 @@ class RotatedLinearGroupPlugin final : public nvinfer1::IPluginV3,
          nvinfer1::PluginFieldType::kINT32, num_members_},
         {kGroupOutputWidthsField, output_widths_.data(),
          nvinfer1::PluginFieldType::kINT32, num_outputs_},
+        {kGroupOutputFp32Field, output_fp32_.data(),
+         nvinfer1::PluginFieldType::kINT32, num_outputs_},
     }};
-    field_collection_ = {static_cast<int32_t>(fields_.size()), fields_.data()};
+    field_collection_ = {
+        static_cast<int32_t>(fields_.size()) - (any_output_fp32_ ? 0 : 1),
+        fields_.data()};
   }
 
   RotatedLinearGroupPlugin(const RotatedLinearGroupPlugin&) = delete;
@@ -1143,7 +1223,7 @@ class RotatedLinearGroupPlugin final : public nvinfer1::IPluginV3,
       }
     }
     for (int32_t o = 0; o < num_outputs_; ++o) {
-      output_types[o] = nvinfer1::DataType::kBF16;
+      output_types[o] = OutputType(o);
     }
     return 0;
   }
@@ -1158,7 +1238,7 @@ class RotatedLinearGroupPlugin final : public nvinfer1::IPluginV3,
     }
     const nvinfer1::DataType expected =
         position < num_inputs_ ? input_types_[static_cast<size_t>(position)]
-                               : nvinfer1::DataType::kBF16;
+                               : OutputType(position - num_inputs_);
     return in_out[position].desc.type == expected &&
            in_out[position].desc.format == nvinfer1::TensorFormat::kLINEAR;
   }
@@ -1216,7 +1296,7 @@ class RotatedLinearGroupPlugin final : public nvinfer1::IPluginV3,
     if (x_last >= 0 && x_last != columns_) return 1;
 
     for (int32_t o = 0; o < num_outputs_; ++o) {
-      if (outputs[o].desc.type != nvinfer1::DataType::kBF16 ||
+      if (outputs[o].desc.type != OutputType(o) ||
           outputs[o].desc.format != nvinfer1::TensorFormat::kLINEAR ||
           outputs[o].desc.dims.nbDims != x_dims.nbDims) {
         return 1;
@@ -1405,11 +1485,13 @@ class RotatedLinearGroupPlugin final : public nvinfer1::IPluginV3,
     for (int32_t o = 0; o < num_outputs_; ++o) {
       const size_t out_bytes =
           static_cast<size_t>(rows) *
-          static_cast<size_t>(output_widths_[static_cast<size_t>(o)]) * 2u;
+          static_cast<size_t>(output_widths_[static_cast<size_t>(o)]) *
+          OutputElementBytes(o);
       for (int32_t p = 0; p < o; ++p) {
         const size_t prev_bytes =
             static_cast<size_t>(rows) *
-            static_cast<size_t>(output_widths_[static_cast<size_t>(p)]) * 2u;
+            static_cast<size_t>(output_widths_[static_cast<size_t>(p)]) *
+            OutputElementBytes(p);
         if (BufferRangesOverlap(outputs[o], out_bytes, outputs[p],
                                 prev_bytes)) {
           std::fprintf(
@@ -1507,6 +1589,8 @@ class RotatedLinearGroupPlugin final : public nvinfer1::IPluginV3,
           output_widths_[static_cast<size_t>(member_output_index_[idx])];
       gm.output_offset = member_output_offset_[idx];
       gm.centered = member_centered_[idx];
+      gm.output_fp32 =
+          output_fp32_[static_cast<size_t>(member_output_index_[idx])];
     }
 
     const cudaError_t gemv_status = LiteRtNvidiaLaunchBf16SubbyteGemvGroup(
@@ -1534,6 +1618,16 @@ class RotatedLinearGroupPlugin final : public nvinfer1::IPluginV3,
   }
 
  private:
+  nvinfer1::DataType OutputType(int32_t o) const noexcept {
+    return output_fp32_[static_cast<size_t>(o)] != 0
+               ? nvinfer1::DataType::kFLOAT
+               : nvinfer1::DataType::kBF16;
+  }
+
+  size_t OutputElementBytes(int32_t o) const noexcept {
+    return output_fp32_[static_cast<size_t>(o)] != 0 ? 4u : 2u;
+  }
+
   static size_t InputElementBytes(nvinfer1::DataType type) noexcept {
     switch (type) {
       case nvinfer1::DataType::kINT8:
@@ -1564,7 +1658,7 @@ class RotatedLinearGroupPlugin final : public nvinfer1::IPluginV3,
     }
     const nvinfer1::Dims& x_dims = inputs[0].dims;
     for (int32_t o = 0; o < num_outputs_; ++o) {
-      if (outputs[o].type != nvinfer1::DataType::kBF16 ||
+      if (outputs[o].type != OutputType(o) ||
           outputs[o].format != nvinfer1::TensorFormat::kLINEAR ||
           outputs[o].dims.nbDims != x_dims.nbDims) {
         return false;
@@ -1640,6 +1734,8 @@ class RotatedLinearGroupPlugin final : public nvinfer1::IPluginV3,
   std::vector<int32_t> member_output_index_;
   std::vector<int32_t> member_output_offset_;
   std::vector<int32_t> output_widths_;
+  std::vector<int32_t> output_fp32_;
+  bool any_output_fp32_;
   std::array<nvinfer1::PluginField, kGroupFields> fields_;
   nvinfer1::PluginFieldCollection field_collection_;
 };
@@ -1689,7 +1785,9 @@ class RotatedLinearGroupPluginCreator final
              {kGroupMemberOutputOffsetField, nullptr,
               nvinfer1::PluginFieldType::kINT32, 1},
              {kGroupOutputWidthsField, nullptr,
-              nvinfer1::PluginFieldType::kINT32, 1}}},
+              nvinfer1::PluginFieldType::kINT32, 1},
+             {kGroupOutputFp32Field, nullptr, nvinfer1::PluginFieldType::kINT32,
+              1}}},
         field_collection_{static_cast<int32_t>(fields_.size()),
                           fields_.data()} {}
 
@@ -1729,6 +1827,7 @@ class RotatedLinearGroupPluginCreator final
       std::vector<int32_t> member_output_index;
       std::vector<int32_t> member_output_offset;
       std::vector<int32_t> output_widths;
+      std::vector<int32_t> output_fp32;
 
       const auto read_scalar_i32 = [](const nvinfer1::PluginField& f,
                                       int32_t* dst, bool* seen) -> bool {
@@ -1812,6 +1911,8 @@ class RotatedLinearGroupPluginCreator final
           if (!read_array_i32(f, &member_output_offset)) return nullptr;
         } else if (std::strcmp(f.name, kGroupOutputWidthsField) == 0) {
           if (!read_array_i32(f, &output_widths)) return nullptr;
+        } else if (std::strcmp(f.name, kGroupOutputFp32Field) == 0) {
+          if (!read_array_i32(f, &output_fp32)) return nullptr;
         }
       }
 
@@ -1871,6 +1972,14 @@ class RotatedLinearGroupPluginCreator final
         spec.members[m].output_offset = member_output_offset[m];
       }
       spec.output_widths = std::move(output_widths);
+      if (!output_fp32.empty()) {
+        if (output_fp32.size() != noutputs) return nullptr;
+        spec.output_fp32.resize(noutputs);
+        for (size_t o = 0; o < noutputs; ++o) {
+          if (output_fp32[o] != 0 && output_fp32[o] != 1) return nullptr;
+          spec.output_fp32[o] = output_fp32[o] != 0;
+        }
+      }
       return CreateRotatedLinearGroupPlugin(spec);
     } catch (...) {
       return nullptr;
@@ -1914,9 +2023,14 @@ nvinfer1::IPluginV3* CreateSubbyteGemvPlugin(
     int32_t bit_width, int32_t rows, int32_t columns, int32_t gate, bool gemm,
     int64_t weight_offset, int64_t holder_granule, int32_t scale_block,
     int64_t scale_offset, float norm_eps, float norm_multiplier,
-    bool row_positions, bool int8_blockwise, bool slot_rows) noexcept {
+    bool row_positions, bool int8_blockwise, bool slot_rows, bool output_fp32,
+    bool scales_fp32) noexcept {
   // Slot rows run the blockwise GEMV only (each row's own bits).
   if (slot_rows && (gemm || scale_block == 0)) {
+    return nullptr;
+  }
+  // FP32 output and FP32 per-channel scales run the per-channel GEMV only.
+  if ((output_fp32 || scales_fp32) && (gemm || scale_block != 0)) {
     return nullptr;
   }
   if ((bit_width != 2 && bit_width != 4 && bit_width != 8) || rows <= 0 ||
@@ -1977,7 +2091,7 @@ nvinfer1::IPluginV3* CreateSubbyteGemvPlugin(
       bit_width, rows, columns, gate, gemm ? 1 : 0, weight_offset,
       holder_granule, scale_block, scale_offset, norm_eps, norm_multiplier,
       row_positions ? 1 : 0, int8_blockwise && gemm && scale_block != 0 ? 1 : 0,
-      slot_rows ? 1 : 0);
+      slot_rows ? 1 : 0, output_fp32 ? 1 : 0, scales_fp32 ? 1 : 0);
 }
 
 nvinfer1::IPluginV3* CreateRotatedLinearGroupPlugin(

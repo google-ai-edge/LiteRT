@@ -1454,8 +1454,37 @@ Expected<void> LowerRotatedLinearGroup(const Op& leader_op,
   plugin_inputs.push_back(scales_tensor);
 
   spec.output_widths.reserve(plan.outputs.size());
-  for (const auto& o : plan.outputs) {
-    spec.output_widths.push_back(o.width);
+  std::vector<Fp32LogitsPlan*> output_fp32_plans(plan.outputs.size(), nullptr);
+  bool any_output_fp32 = false;
+  for (size_t o = 0; o < plan.outputs.size(); ++o) {
+    spec.output_widths.push_back(plan.outputs[o].width);
+    if (plan.outputs[o].elided_concat != nullptr) {
+      for (const auto& member : plan.members) {
+        if (member.output_index == static_cast<int32_t>(o)) {
+          if (auto plan_it = fp32_logits_plans_.find(member.op);
+              plan_it != fp32_logits_plans_.end()) {
+            LogFp32LogitsKeptBf16(plan_it->second, "elided concat output");
+          }
+        }
+      }
+      continue;
+    }
+    for (const auto& member : plan.members) {
+      if (member.output_index == static_cast<int32_t>(o)) {
+        if (auto plan_it = fp32_logits_plans_.find(member.op);
+            plan_it != fp32_logits_plans_.end()) {
+          output_fp32_plans[o] = &plan_it->second;
+          any_output_fp32 = true;
+        }
+        break;
+      }
+    }
+  }
+  if (any_output_fp32) {
+    spec.output_fp32.resize(plan.outputs.size(), false);
+    for (size_t o = 0; o < plan.outputs.size(); ++o) {
+      spec.output_fp32[o] = (output_fp32_plans[o] != nullptr);
+    }
   }
   spec.num_inputs = static_cast<int32_t>(plugin_inputs.size());
 
@@ -1496,7 +1525,12 @@ Expected<void> LowerRotatedLinearGroup(const Op& leader_op,
     if (!dims_equal(out->getDimensions(), out_dims)) {
       LITERT_ASSIGN_OR_RETURN(out, ReshapeTensor(out, out_dims));
     }
-    LITERT_RETURN_IF_ERROR(SetOutputTensor(out_litert, out));
+    if (output_fp32_plans[o] != nullptr) {
+      LITERT_RETURN_IF_ERROR(FinishFp32LogitsPlan(ctx, *output_fp32_plans[o],
+                                                  out, "rotated_linear_group"));
+    } else {
+      LITERT_RETURN_IF_ERROR(SetOutputTensor(out_litert, out));
+    }
   }
 
   // Mark non-leader members and elided concats as lowered now (after all
@@ -1538,6 +1572,13 @@ Expected<void> LowerCompositeRotatedLinear(const Op& op) {
     return Error(
         kLiteRtStatusErrorUnsupported,
         std::string("Unsupported odml.rotated_linear composite: ") + reason);
+  }
+  if (auto plan_it = fp32_logits_plans_.find(op.Get());
+      plan_it != fp32_logits_plans_.end()) {
+    LogFp32LogitsKeptBf16(plan_it->second,
+                          parsed.rows > kLiteRtNvidiaSubbyteGemvMaxRows
+                              ? "rows > 8"
+                              : "not lowered as rotated_linear group");
   }
   if (parsed.rows > std::numeric_limits<int32_t>::max()) {
     return Error(kLiteRtStatusErrorUnsupported,

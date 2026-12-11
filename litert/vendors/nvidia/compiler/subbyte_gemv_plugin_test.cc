@@ -1792,5 +1792,272 @@ TEST(SubbyteGemvPluginTest,
   check_slice(plain_out1, kOut1, 0, ref3, kRows, kCh3, "m3_int2_plain");
 }
 
+TEST(SubbyteGemvPluginTest, Fp32OutputAndScalesFieldsAndNumerics) {
+  // Default per-channel GEMV still serializes exactly 13 fields (default
+  // engines unchanged). Setting output_fp32 / scales_fp32 adds only the set
+  // optional fields and round-trips through creator, clone, and SlotRowsTwin.
+  auto* creator = static_cast<nvinfer1::IPluginCreatorV3One*>(
+      getPluginRegistry()->getCreator("LiteRtNvidiaSubbyteGemv", "1", ""));
+  ASSERT_NE(creator, nullptr);
+  auto runtime_of = [](nvinfer1::IPluginV3* p) {
+    return static_cast<nvinfer1::IPluginV3OneRuntime*>(
+        p->getCapabilityInterface(nvinfer1::PluginCapabilityType::kRUNTIME));
+  };
+  auto build_of = [](nvinfer1::IPluginV3* p) {
+    return static_cast<nvinfer1::IPluginV3OneBuild*>(
+        p->getCapabilityInterface(nvinfer1::PluginCapabilityType::kBUILD));
+  };
+
+  {
+    std::unique_ptr<nvinfer1::IPluginV3> def(
+        CreateSubbyteGemvPlugin(/*bit_width=*/4, /*rows=*/16, /*columns=*/64));
+    ASSERT_NE(def, nullptr);
+    EXPECT_EQ(runtime_of(def.get())->getFieldsToSerialize()->nbFields, 13);
+
+    std::unique_ptr<nvinfer1::IPluginV3> both(CreateSubbyteGemvPlugin(
+        /*bit_width=*/4, /*rows=*/16, /*columns=*/64, /*gate=*/0,
+        /*gemm=*/false, /*weight_offset=*/0, /*holder_granule=*/0,
+        /*scale_block=*/0, /*scale_offset=*/-1, /*norm_eps=*/-1.0f,
+        /*norm_multiplier=*/1.0f, /*row_positions=*/false,
+        /*int8_blockwise=*/false, /*slot_rows=*/false, /*output_fp32=*/true,
+        /*scales_fp32=*/true));
+    ASSERT_NE(both, nullptr);
+    const auto* fields = runtime_of(both.get())->getFieldsToSerialize();
+    ASSERT_NE(fields, nullptr);
+    EXPECT_EQ(fields->nbFields, 15);
+
+    std::unique_ptr<nvinfer1::IPluginV3> restored(creator->createPlugin(
+        "restored", fields, nvinfer1::TensorRTPhase::kRUNTIME));
+    ASSERT_NE(restored, nullptr);
+    EXPECT_EQ(runtime_of(restored.get())->getFieldsToSerialize()->nbFields, 15);
+    const nvinfer1::DataType in_types[3] = {nvinfer1::DataType::kBF16,
+                                            nvinfer1::DataType::kINT8,
+                                            nvinfer1::DataType::kFLOAT};
+    nvinfer1::DataType out_type = nvinfer1::DataType::kBF16;
+    ASSERT_EQ(
+        build_of(restored.get())->getOutputDataTypes(&out_type, 1, in_types, 3),
+        0);
+    EXPECT_EQ(out_type, nvinfer1::DataType::kFLOAT);
+
+    std::unique_ptr<nvinfer1::IPluginV3> twin(
+        SubbyteGemvSlotRowsPlugin(*restored));
+    ASSERT_NE(twin, nullptr);
+    EXPECT_EQ(runtime_of(twin.get())->getFieldsToSerialize()->nbFields, 15);
+
+    // Reject FP32 output/scales on GEMM or blockwise plugins.
+    EXPECT_EQ(CreateSubbyteGemvPlugin(
+                  /*bit_width=*/4, /*rows=*/16, /*columns=*/64, /*gate=*/0,
+                  /*gemm=*/true, 0, 0, 0, -1, -1.0f, 1.0f, false, false, false,
+                  /*output_fp32=*/true, /*scales_fp32=*/false),
+              nullptr);
+    EXPECT_EQ(CreateSubbyteGemvPlugin(
+                  /*bit_width=*/4, /*rows=*/16, /*columns=*/64, /*gate=*/0,
+                  /*gemm=*/false, 0, 0, /*scale_block=*/32, -1, -1.0f, 1.0f,
+                  false, false, false, /*output_fp32=*/false,
+                  /*scales_fp32=*/true),
+              nullptr);
+  }
+
+  // Build and execute an engine with FP32 output and FP32 scales and verify
+  // bitwise match against direct kernel output (no BF16 logit rounding).
+  constexpr int32_t kRows = 2;
+  constexpr int32_t kColumns = 64;
+  constexpr int32_t kChannels = 19;
+  std::vector<uint16_t> act(static_cast<size_t>(kRows) * kColumns);
+  for (size_t i = 0; i < act.size(); ++i) {
+    act[i] = FloatToBf16Bits(1.5f + 0.125f * static_cast<int>(i % 15 - 7));
+  }
+  std::vector<uint8_t> packed(static_cast<size_t>(kChannels) * kColumns / 2);
+  for (size_t i = 0; i < packed.size(); ++i) {
+    packed[i] = static_cast<uint8_t>((i * 47 + 9) & 0xffu);
+  }
+  std::vector<float> scales(kChannels);
+  for (int32_t c = 0; c < kChannels; ++c) {
+    scales[c] = 0.031719f + 0.002113f * static_cast<float>(c % 7);
+  }
+
+  TestLogger logger;
+  std::unique_ptr<nvinfer1::IBuilder> builder(
+      nvinfer1::createInferBuilder(logger));
+  ASSERT_NE(builder, nullptr);
+  std::unique_ptr<nvinfer1::INetworkDefinition> network(
+      builder->createNetworkV2(/*flags=*/0));
+  ASSERT_NE(network, nullptr);
+  auto* act_in = network->addInput("x", nvinfer1::DataType::kBF16,
+                                   nvinfer1::Dims{3, {1, kRows, kColumns}});
+  auto* w_layer = network->addConstant(
+      nvinfer1::Dims{1, {static_cast<int32_t>(packed.size())}},
+      nvinfer1::Weights{nvinfer1::DataType::kINT8, packed.data(),
+                        static_cast<int64_t>(packed.size())});
+  auto* s_layer = network->addConstant(
+      nvinfer1::Dims{1, {kChannels}},
+      nvinfer1::Weights{nvinfer1::DataType::kFLOAT, scales.data(), kChannels});
+  ASSERT_NE(act_in, nullptr);
+  ASSERT_NE(w_layer, nullptr);
+  ASSERT_NE(s_layer, nullptr);
+
+  std::unique_ptr<nvinfer1::IPluginV3> plugin(CreateSubbyteGemvPlugin(
+      /*bit_width=*/4, kChannels, kColumns, /*gate=*/0, /*gemm=*/false, 0, 0, 0,
+      -1, -1.0f, 1.0f, false, false, false, /*output_fp32=*/true,
+      /*scales_fp32=*/true));
+  ASSERT_NE(plugin, nullptr);
+  nvinfer1::ITensor* inputs[] = {act_in, w_layer->getOutput(0),
+                                 s_layer->getOutput(0)};
+  auto* layer =
+      tensorrt_rtx_1_5_0_99::AddPluginV3(*network, inputs, 3, *plugin);
+  ASSERT_NE(layer, nullptr);
+  auto* out = layer->getOutput(0);
+  ASSERT_NE(out, nullptr);
+  EXPECT_EQ(out->getType(), nvinfer1::DataType::kFLOAT);
+  out->setName("y");
+  network->markOutput(*out);
+
+  std::unique_ptr<nvinfer1::IBuilderConfig> config(
+      builder->createBuilderConfig());
+  std::unique_ptr<nvinfer1::IHostMemory> serialized(
+      builder->buildSerializedNetwork(*network, *config));
+  ASSERT_NE(serialized, nullptr);
+  network.reset();
+  plugin.reset();
+
+  std::unique_ptr<nvinfer1::IRuntime> runtime(
+      nvinfer1::createInferRuntime(logger));
+  std::unique_ptr<nvinfer1::ICudaEngine> engine(
+      runtime->deserializeCudaEngine(serialized->data(), serialized->size()));
+  ASSERT_NE(engine, nullptr);
+  std::unique_ptr<nvinfer1::IExecutionContext> context(
+      engine->createExecutionContext());
+  ASSERT_NE(context, nullptr);
+
+  void* d_x = nullptr;
+  void* d_w = nullptr;
+  void* d_s = nullptr;
+  void* d_y = nullptr;
+  void* d_ref = nullptr;
+  const size_t y_elems = static_cast<size_t>(kRows) * kChannels;
+  ASSERT_EQ(cudaMalloc(&d_x, act.size() * sizeof(uint16_t)), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&d_w, packed.size()), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&d_s, scales.size() * sizeof(float)), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&d_y, y_elems * sizeof(float)), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&d_ref, y_elems * sizeof(float)), cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(d_x, act.data(), act.size() * sizeof(uint16_t),
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+  ASSERT_EQ(
+      cudaMemcpy(d_w, packed.data(), packed.size(), cudaMemcpyHostToDevice),
+      cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(d_s, scales.data(), scales.size() * sizeof(float),
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+  ASSERT_TRUE(context->setTensorAddress("x", d_x));
+  ASSERT_TRUE(context->setTensorAddress("y", d_y));
+
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  ASSERT_TRUE(context->enqueueV3(stream));
+  ASSERT_EQ(LiteRtNvidiaLaunchBf16SubbytePerChannelGemvRowsEx(
+                d_x, static_cast<const uint8_t*>(d_w), d_s, nullptr, 0.0f, 1.0f,
+                d_ref, /*bit_width=*/4, kRows, kColumns, kChannels,
+                /*output_fp32=*/1, /*scales_fp32=*/1, stream),
+            cudaSuccess);
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+  std::vector<uint32_t> got_bits(y_elems);
+  std::vector<uint32_t> ref_bits(y_elems);
+  ASSERT_EQ(cudaMemcpy(got_bits.data(), d_y, y_elems * sizeof(uint32_t),
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(ref_bits.data(), d_ref, y_elems * sizeof(uint32_t),
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  EXPECT_EQ(got_bits, ref_bits);
+
+  cudaStreamDestroy(stream);
+  cudaFree(d_x);
+  cudaFree(d_w);
+  cudaFree(d_s);
+  cudaFree(d_y);
+  cudaFree(d_ref);
+}
+
+TEST(RotatedLinearGroupPluginTest, OutputFp32FieldRoundTripAndValidation) {
+  auto* creator = static_cast<nvinfer1::IPluginCreatorV3One*>(
+      getPluginRegistry()->getCreator("LiteRtNvidiaRotatedLinearGroup", "1",
+                                      ""));
+  ASSERT_NE(creator, nullptr);
+  auto runtime_of = [](nvinfer1::IPluginV3* p) {
+    return static_cast<nvinfer1::IPluginV3OneRuntime*>(
+        p->getCapabilityInterface(nvinfer1::PluginCapabilityType::kRUNTIME));
+  };
+  auto build_of = [](nvinfer1::IPluginV3* p) {
+    return static_cast<nvinfer1::IPluginV3OneBuild*>(
+        p->getCapabilityInterface(nvinfer1::PluginCapabilityType::kBUILD));
+  };
+
+  RotatedLinearGroupSpec spec;
+  spec.columns = 64;
+  spec.num_inputs = 4;  // x, w0, w1, scales
+  spec.keys = {{/*d=*/0, /*two_stage=*/false, -1, -1, 0}};
+  spec.members = {
+      {/*key=*/0, /*bit_width=*/2, /*channels=*/16, /*centered=*/true,
+       /*weight_input=*/1, 0, 0, /*scale_offset=*/0, /*output_index=*/0,
+       /*output_offset=*/0},
+      {/*key=*/0, /*bit_width=*/4, /*channels=*/12, /*centered=*/false,
+       /*weight_input=*/2, 0, 0, /*scale_offset=*/16, /*output_index=*/1,
+       /*output_offset=*/0},
+  };
+  spec.output_widths = {16, 12};
+
+  // All-false output_fp32 canonicalizes to 21 fields (unchanged default).
+  spec.output_fp32 = {false, false};
+  std::unique_ptr<nvinfer1::IPluginV3> all_bf16(
+      CreateRotatedLinearGroupPlugin(spec));
+  ASSERT_NE(all_bf16, nullptr);
+  EXPECT_EQ(runtime_of(all_bf16.get())->getFieldsToSerialize()->nbFields, 21);
+
+  // Mixed FP32 + BF16 outputs serialize 22 fields and round-trip cleanly.
+  spec.output_fp32 = {true, false};
+  std::unique_ptr<nvinfer1::IPluginV3> mixed(
+      CreateRotatedLinearGroupPlugin(spec));
+  ASSERT_NE(mixed, nullptr);
+  const auto* fields = runtime_of(mixed.get())->getFieldsToSerialize();
+  ASSERT_NE(fields, nullptr);
+  EXPECT_EQ(fields->nbFields, 22);
+
+  std::unique_ptr<nvinfer1::IPluginV3> restored(creator->createPlugin(
+      "restored", fields, nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_NE(restored, nullptr);
+  EXPECT_EQ(runtime_of(restored.get())->getFieldsToSerialize()->nbFields, 22);
+  const nvinfer1::DataType in_types[4] = {
+      nvinfer1::DataType::kBF16, nvinfer1::DataType::kINT8,
+      nvinfer1::DataType::kINT8, nvinfer1::DataType::kFLOAT};
+  nvinfer1::DataType out_types[2] = {};
+  ASSERT_EQ(
+      build_of(restored.get())->getOutputDataTypes(out_types, 2, in_types, 4),
+      0);
+  EXPECT_EQ(out_types[0], nvinfer1::DataType::kFLOAT);
+  EXPECT_EQ(out_types[1], nvinfer1::DataType::kBF16);
+
+  // Mismatched output_fp32 length rejected.
+  RotatedLinearGroupSpec bad = spec;
+  bad.output_fp32 = {true};
+  EXPECT_EQ(CreateRotatedLinearGroupPlugin(bad), nullptr);
+
+  // Creator rejects invalid value in output_fp32 field.
+  std::vector<nvinfer1::PluginField> bad_fields(
+      fields->fields, fields->fields + fields->nbFields);
+  const int32_t bad_flags[2] = {2, 0};
+  for (auto& f : bad_fields) {
+    if (std::strcmp(f.name, "output_fp32") == 0) {
+      f.data = bad_flags;
+    }
+  }
+  const nvinfer1::PluginFieldCollection bad_fc{
+      static_cast<int32_t>(bad_fields.size()), bad_fields.data()};
+  EXPECT_EQ(
+      creator->createPlugin("bad", &bad_fc, nvinfer1::TensorRTPhase::kRUNTIME),
+      nullptr);
+}
+
 }  // namespace
 }  // namespace litert::nvidia
