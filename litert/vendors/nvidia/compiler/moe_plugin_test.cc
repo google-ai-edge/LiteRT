@@ -1418,6 +1418,102 @@ TEST_P(MoePluginTest, PostAllocHintFieldSerializationRoundTrip) {
   EXPECT_EQ(find_field(after_clear.get(), "post_alloc_bytes"), nullptr);
 }
 
+TEST_P(MoePluginTest, PostAllocDeviceHintSerializationRoundTrip) {
+  ScopedC4TestOverrides guard;
+  const std::vector<Layer> layers =
+      WriteModel(Path("post_alloc_device_rt"), {16, 256, 96, 64, 1}, 1, 702,
+                 /*odd_rows=*/false);
+  ASSERT_EQ(layers.size(), 1u);
+
+  const auto runtime_of = [](nvinfer1::IPluginV3* p) {
+    return static_cast<nvinfer1::IPluginV3OneRuntime*>(
+        p->getCapabilityInterface(nvinfer1::PluginCapabilityType::kRUNTIME));
+  };
+  const auto find_field =
+      [&](nvinfer1::IPluginV3* p,
+          const char* name) -> const nvinfer1::PluginField* {
+    const auto* f = runtime_of(p)->getFieldsToSerialize();
+    for (int32_t i = 0; i < f->nbFields; ++i) {
+      if (std::strcmp(f->fields[i].name, name) == 0) {
+        return &f->fields[i];
+      }
+    }
+    return nullptr;
+  };
+  // A plugin of `count` fields whose hint is `hint` bytes on the device.
+  const auto expect_device_hint = [&](nvinfer1::IPluginV3* p, int32_t count,
+                                      uint64_t hint) {
+    ASSERT_NE(p, nullptr);
+    EXPECT_EQ(runtime_of(p)->getFieldsToSerialize()->nbFields, count);
+    const auto* bytes = find_field(p, "post_alloc_bytes");
+    ASSERT_NE(bytes, nullptr);
+    EXPECT_EQ(*static_cast<const int64_t*>(bytes->data),
+              static_cast<int64_t>(hint));
+    const auto* device = find_field(p, "post_alloc_device");
+    ASSERT_NE(device, nullptr);
+    EXPECT_EQ(device->type, nvinfer1::PluginFieldType::kINT32);
+    EXPECT_EQ(device->length, 1);
+    EXPECT_EQ(*static_cast<const int32_t*>(device->data), 1);
+  };
+  auto* creator = static_cast<nvinfer1::IPluginCreatorV3One*>(
+      getPluginRegistry()->getCreator("LiteRtNvidiaMoe", "1", ""));
+  ASSERT_NE(creator, nullptr);
+  // No announcement of the arenas of plugins that are only serialized.
+  ScopedArenaLoading no_load(false);
+
+  // A hint in device bytes adds the mark after the bytes: 22 fields for a
+  // block plugin, kept by clone, kRUNTIME deserialization and the slot-rows
+  // form.
+  constexpr uint64_t kHint = uint64_t{384} << 20;
+  SetMoePostArenaDeviceBytesForBuild(kHint);
+  EXPECT_EQ(MoePostArenaHintForBuild(), kHint);
+  {
+    const auto block_hint = MakePlugin(layers[0]);
+    expect_device_hint(block_hint.get(), 22, kHint);
+    const std::unique_ptr<nvinfer1::IPluginV3> cloned(block_hint->clone());
+    expect_device_hint(cloned.get(), 22, kHint);
+    const std::unique_ptr<nvinfer1::IPluginV3> restored(creator->createPlugin(
+        "moe", runtime_of(block_hint.get())->getFieldsToSerialize(),
+        nvinfer1::TensorRTPhase::kRUNTIME));
+    expect_device_hint(restored.get(), 22, kHint);
+    const std::unique_ptr<nvinfer1::IPluginV3> slot_form(
+        MoeSlotRowsPlugin(*block_hint));
+    expect_device_hint(slot_form.get(), 23, kHint);
+  }
+
+  // A hint in the model's bytes carries no mark, and setting one clears the
+  // mark of the hint before it: 21 fields, as before the mark existed.
+  SetMoePostArenaHintForBuild(kHint);
+  {
+    const auto model_hint = MakePlugin(layers[0]);
+    ASSERT_NE(model_hint, nullptr);
+    EXPECT_EQ(runtime_of(model_hint.get())->getFieldsToSerialize()->nbFields,
+              21);
+    EXPECT_NE(find_field(model_hint.get(), "post_alloc_bytes"), nullptr);
+    EXPECT_EQ(find_field(model_hint.get(), "post_alloc_device"), nullptr);
+  }
+
+  // No hint, no fields: a device hint of 0 is no hint, and clearing the hint
+  // clears the mark.
+  SetMoePostArenaDeviceBytesForBuild(0);
+  EXPECT_EQ(MoePostArenaHintForBuild(), 0u);
+  {
+    const auto no_hint = MakePlugin(layers[0]);
+    ASSERT_NE(no_hint, nullptr);
+    EXPECT_EQ(runtime_of(no_hint.get())->getFieldsToSerialize()->nbFields, 20);
+    EXPECT_EQ(find_field(no_hint.get(), "post_alloc_bytes"), nullptr);
+    EXPECT_EQ(find_field(no_hint.get(), "post_alloc_device"), nullptr);
+  }
+  SetMoePostArenaDeviceBytesForBuild(kHint);
+  SetMoePostArenaHintForBuild(0);
+  {
+    const auto cleared = MakePlugin(layers[0]);
+    ASSERT_NE(cleared, nullptr);
+    EXPECT_EQ(runtime_of(cleared.get())->getFieldsToSerialize()->nbFields, 20);
+    EXPECT_EQ(find_field(cleared.get(), "post_alloc_device"), nullptr);
+  }
+}
+
 TEST_P(MoePluginTest, PlacementAndPromotionWithInjectedFreeMemory) {
   ScopedC4TestOverrides guard;
   setenv("LITERT_NVIDIA_MOE_PLACEMENT", "", 1);

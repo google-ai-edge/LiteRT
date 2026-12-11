@@ -152,6 +152,16 @@ void SetMoeFailDeviceAllocForTest(bool fail) noexcept;
 void SetMoePostArenaHintForBuild(uint64_t bytes) noexcept;
 uint64_t MoePostArenaHintForBuild() noexcept;
 
+// SetMoePostArenaHintForBuild for a hint that counts the static inputs' bytes
+// as the engine holds them on the device (an FP32 cache held as FP16 counts
+// half) instead of as the model declares them. The plugins created with it
+// serialize the optional `post_alloc_device` field after `post_alloc_bytes`,
+// and their arenas are placed with the estimate for device bytes
+// (LITERT_NVIDIA_MOE_POST_ALLOC_EXTRA_MB more than the other's, 768 MiB by
+// default, for what the static inputs do not show). SetMoePostArenaHintForBuild
+// clears it.
+void SetMoePostArenaDeviceBytesForBuild(uint64_t bytes) noexcept;
+
 // Overrides cudaMemGetInfo free bytes seen by placement and first-run
 // promotion for tests. Negative values restore real cudaMemGetInfo queries.
 void SetMoeDeviceFreeBytesForTest(int64_t free_bytes) noexcept;
