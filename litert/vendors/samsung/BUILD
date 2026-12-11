@@ -25,6 +25,9 @@ litert_cc_lib_with_litecore(
     name = "ai_litecore_api",
     srcs = ["ai_litecore_manager.cc"],
     hdrs = ["ai_litecore_manager.h"],
+    # Temporarily excluded from OSS bulk builds while the external Exynos AI
+    # LiteCore download URL returns HTTP 403 Forbidden (b/595988330).
+    tags = ["no_oss"],
     ungrte = True,
     deps = [
         "//litert/c:litert_common",

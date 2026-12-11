@@ -196,21 +196,25 @@ litert_bin(
     }) + select({
         "//litert:windows": [],
         "//conditions:default": [
+            "@neuro_pilot//:v7_libneuron_adapter_so",
+            "@neuro_pilot//:v8_libneuron_adapter_so",
+            "@neuro_pilot//:v9_libneuron_adapter_so",
             "//litert/vendors/examples:example_plugin_so_data",
             "//litert/vendors/google_tensor/compiler:google_tensor_compiler_plugin_so",
             "//litert/vendors/mediatek/compiler:compiler_plugin_so",
             "//litert/vendors/qualcomm/compiler:qnn_compiler_plugin_so",
-            "//litert/vendors/samsung/compiler:compiler_plugin_so",
-            "@exynos_ai_litecore//:lib/x86_64-linux/libgraph_wrapper.so",
-            "@exynos_ai_litecore//:lib/x86_64-linux/libgraphgen.so",
-            "@exynos_ai_litecore//:lib/x86_64-linux/libgraphgen_api.so",
-            "@neuro_pilot//:v7_libneuron_adapter_so",
-            "@neuro_pilot//:v8_libneuron_adapter_so",
-            "@neuro_pilot//:v9_libneuron_adapter_so",
             "@qairt//:libQnnHtp.so",
             "@qairt//:libQnnIr.so",
             "@qairt//:libQnnSaver.so",
             "@qairt//:libQnnSystem.so",
+            # copybara:uncomment_begin(google-only)
+            # # Temporarily excluded from OSS while the external Exynos AI
+            # # LiteCore download URL returns HTTP 403 Forbidden (b/595988330).
+            # "@exynos_ai_litecore//:lib/x86_64-linux/libgraph_wrapper.so",
+            # "@exynos_ai_litecore//:lib/x86_64-linux/libgraphgen.so",
+            # "@exynos_ai_litecore//:lib/x86_64-linux/libgraphgen_api.so",
+            # "//litert/vendors/samsung/compiler:compiler_plugin_so",
+            # copybara:uncomment_end
         ],
     }) + select({
         "//litert:linux_x86_64": [
