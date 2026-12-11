@@ -15,8 +15,13 @@
 
 """Model Modifier class that produce the final quantized TFlite model."""
 
+from collections.abc import Sequence
 import logging
+import math
 import mmap
+import os
+import pathlib
+import tempfile
 from typing import TypeVar
 
 from flatbuffers import flexbuffers
@@ -27,6 +32,8 @@ from ai_edge_litert.tools import mmap_utils
 from litert_quantizer import qtyping
 from litert_quantizer import transformation_instruction_generator
 from litert_quantizer import transformation_performer
+from litert_quantizer.algorithms.uniform_quantize import uniform_quantize_tensor
+from litert_quantizer.transformations import transformation_utils
 from litert_quantizer.utils import progress_utils
 from litert_quantizer.utils import tfl_flatbuffer_utils
 
@@ -40,19 +47,162 @@ def _round_up_16(offset: int) -> int:
   return (offset + 15) & ~15
 
 
+def _compute_packed_size(
+    tensor_shape: Sequence[int] | None, num_bits: int
+) -> int:
+  """Calculates the packed byte size for a quantized tensor.
+
+  Args:
+    tensor_shape: Shape of the tensor, or `None` for a scalar.
+    num_bits: Quantization bitwidth.
+
+  Returns:
+    Packed byte size required to store the quantized tensor.
+
+  Raises:
+    ValueError: If `num_bits` is not a supported quantization bitwidth.
+  """
+  total_elements = (
+      math.prod(int(dim) for dim in tensor_shape)
+      if tensor_shape is not None
+      else 1
+  )
+  if num_bits in (2, 4):
+    values_per_byte = 8 // num_bits
+    return (total_elements + values_per_byte - 1) // values_per_byte
+  elif 1 < num_bits <= 8:
+    return total_elements
+  elif 8 < num_bits <= 16:
+    return total_elements * 2
+  elif 16 < num_bits <= 32:
+    return total_elements * 4
+  elif 32 < num_bits <= 64:
+    return total_elements * 8
+  else:
+    raise ValueError(f"Unsupported bitwidth {num_bits}.")
+
+
+def _quantize_and_pack_single_buffer(
+    record: qtyping.DeferredQuantBuffer,
+) -> np.ndarray:
+  """Quantizes and packs a single deferred buffer.
+
+  Args:
+    record: Deferred quantization record containing source bytes, shape/dtype,
+      and quantization parameters.
+
+  Returns:
+    Packed quantized buffer bytes as a 1-D uint8 NumPy array.
+
+  Raises:
+    ValueError: If quantization or packing fails with a `ValueError`.
+    RuntimeError: If quantization or packing fails with any other error.
+  """
+  tensor = record.tensor
+  tensor_name = tfl_flatbuffer_utils.get_tensor_name(tensor)
+  quant_params = record.quant_params
+  source_data = record.source_data
+  source_type = record.source_type
+
+  try:
+    raw_tensor = tfl_flatbuffer_utils.decode_tensor_data(
+        source_data, source_type, tensor.shape
+    )
+
+    is_blockwise = bool(quant_params.block_size)
+    quantized_tensor = uniform_quantize_tensor.uniform_quantize(
+        raw_tensor, quant_params, is_blockwise_quant=is_blockwise
+    )
+    packed_bytes = transformation_utils.pack_data(
+        quant_params.num_bits,
+        np.ravel(np.asarray(quantized_tensor)).view(np.uint8),
+    )
+    return packed_bytes
+  except ValueError as e:
+    raise ValueError(
+        f"Failed to quantize deferred buffer for tensor '{tensor_name}'"
+        f" (buffer {tensor.buffer}): {e}"
+    ) from e
+  except Exception as e:
+    raise RuntimeError(
+        f"Failed to quantize deferred buffer for tensor '{tensor_name}'"
+        f" (buffer {tensor.buffer}): {e}"
+    ) from e
+
+
+def _create_sibling_temp_path(
+    serialize_to_path: qtyping.Path,
+) -> pathlib.Path | None:
+  """Creates a temporary file next to `serialize_to_path` for atomic writes.
+
+  Args:
+    serialize_to_path: Final target output path.
+
+  Returns:
+    Path to the newly created sibling temp file, or `None` if a local sibling
+    temp file cannot be created (for example, for non-local/gfile paths).
+  """
+  output_path = pathlib.Path(serialize_to_path)
+  try:
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{output_path.name}.tmp_",
+        dir=output_path.parent,
+    )
+    os.close(fd)
+    return pathlib.Path(tmp_name)
+  except OSError as e:
+    logging.info(
+        'Failed to create temp file next to "%s": %s',
+        serialize_to_path,
+        e,
+    )
+    return None
+
+
+def _write_file_atomically(
+    serialize_to_path: qtyping.Path, data: qtyping.BufferType
+) -> None:
+  """Writes `data` to `serialize_to_path` atomically when local."""
+  temp_path = _create_sibling_temp_path(serialize_to_path)
+  if temp_path is None:
+    mmap_utils.set_file_contents(serialize_to_path, data)
+    return
+  try:
+    mmap_utils.set_file_contents(temp_path, data)
+    temp_path.replace(pathlib.Path(serialize_to_path))
+  except Exception:
+    temp_path.unlink(missing_ok=True)
+    raise
+
+
 class _PackedBufferData:
   """Holds a `ModelT`'s buffer data for packing."""
 
   data_size: int
   packed_size: int
   data_for_buffer_id: dict[int, memoryview]
+  deferred_buffers: dict[int, qtyping.DeferredQuantBuffer]
 
   def __init__(self, model: qtyping.ModelT, min_size_bytes: int = 1024):
     self.data_for_buffer_id = {}
+    self.deferred_buffers = {}
     self.data_size = 0
     self.packed_size = 0
+    deferred_quant_buffers = getattr(model, "deferred_quant_buffers", {})
+
     for buffer_id, buffer in enumerate(model.buffers):
-      if buffer.data is not None and min_size_bytes <= len(buffer.data):
+      if buffer_id in deferred_quant_buffers:
+        record = deferred_quant_buffers[buffer_id]
+        packed_bytes_size = _compute_packed_size(
+            record.tensor.shape, record.quant_params.num_bits
+        )
+        if packed_bytes_size >= min_size_bytes:
+          self.deferred_buffers[buffer_id] = record
+          self.data_size += packed_bytes_size
+          self.packed_size = _round_up_16(self.packed_size + packed_bytes_size)
+        else:
+          buffer.data = _quantize_and_pack_single_buffer(record)
+      elif buffer.data is not None and min_size_bytes <= len(buffer.data):
         # Convert the buffer data to a `memoryview` of its bytes.
         buffer_data = buffer.data
         if not isinstance(buffer_data, np.ndarray):
@@ -64,9 +214,10 @@ class _PackedBufferData:
         self.data_size += len(buffer_data)
         self.packed_size = _round_up_16(self.packed_size + len(buffer_data))
     logging.debug(
-        "Created _PackedBufferData with %d buffers, data_size=%d,"
-        " packed_size=%d.",
+        "Created _PackedBufferData with %d eager buffers, %d deferred buffers,"
+        " data_size=%d, packed_size=%d.",
         len(self.data_for_buffer_id),
+        len(self.deferred_buffers),
         self.data_size,
         self.packed_size,
     )
@@ -228,11 +379,13 @@ class ModelModifier:
     logging.info("Serializing model...")
     packed_buffer_data = _PackedBufferData(quantized_model)
     if packed_buffer_data.packed_size < 256 * 1024:
+      for buffer_id, record in packed_buffer_data.deferred_buffers.items():
+        quantized_model.buffers[buffer_id].data = (
+            _quantize_and_pack_single_buffer(record)
+        )
       serialized_quantized_model = self._serialize_small_model(quantized_model)
       if serialize_to_path:
-        mmap_utils.set_file_contents(
-            serialize_to_path, serialized_quantized_model
-        )
+        _write_file_atomically(serialize_to_path, serialized_quantized_model)
     else:
       serialized_quantized_model = self._serialize_model(
           quantized_model,
@@ -416,11 +569,18 @@ class ModelModifier:
 
     Returns:
       a `bytearray` that represents the serialized tflite model
+
+    Raises:
+      ValueError: If a deferred buffer's quantized byte length does not match
+        its precomputed packed size.
     """
     # Clear the buffer data and set the offset and size to a non-zero value so
     # that they are still packed into the flatbuffer.
     for buffer_id, buffer in enumerate(quantized_model.buffers):
-      if buffer_id in packed_buffer_data.data_for_buffer_id:
+      if (
+          buffer_id in packed_buffer_data.data_for_buffer_id
+          or buffer_id in packed_buffer_data.deferred_buffers
+      ):
         buffer.data = None
         buffer.offset = 1
         buffer.size = 1
@@ -433,69 +593,118 @@ class ModelModifier:
     # instructions.
     buffer_data_offset = _round_up_16(len(model_buffer))
 
+    # Write to a sibling temporary file and atomically rename on success so
+    # serialize_to_path is never truncated on mid-write error and an input
+    # file mapped as source_data is never overwritten in place.
+    temp_path = (
+        _create_sibling_temp_path(serialize_to_path)
+        if serialize_to_path
+        else None
+    )
+    target_mmap_path = temp_path if temp_path is not None else serialize_to_path
+
     # Resize the model_buffer to accommodate for the buffer data. Note that we
     # do it this way since `bytearray.resize` is only available as of
     # Python 3.14.
-    if (
-        serialize_to_path
-        and (
-            combined_buffer := mmap_utils.get_mapped_buffer_or_none(
-                serialize_to_path,
-                buffer_data_offset + packed_buffer_data.packed_size,
-            )
-        )
-        is not None
-    ):
-      mmap_utils.advise_sequential(combined_buffer)
-    else:
+    combined_buffer = None
+    if target_mmap_path:
+      combined_buffer = mmap_utils.get_mapped_buffer_or_none(
+          target_mmap_path,
+          buffer_data_offset + packed_buffer_data.packed_size,
+      )
+    if combined_buffer is None:
+      if temp_path is not None:
+        temp_path.unlink(missing_ok=True)
+        temp_path = None
       combined_buffer = bytearray(
           buffer_data_offset + packed_buffer_data.packed_size
       )
-    combined_buffer[: len(model_buffer)] = model_buffer
-    model_buffer = combined_buffer
 
-    # Get the model's serialized representation.
-    model_packed = qtyping.Model.GetRootAs(model_buffer)
+    model_packed = None
+    mmap_closed = False
+    try:
+      if isinstance(combined_buffer, mmap.mmap):
+        mmap_utils.advise_sequential(combined_buffer)
+      combined_buffer[: len(model_buffer)] = model_buffer
+      model_buffer = combined_buffer
 
-    # Pack the buffer contents at the end of the model_buffer, setting the
-    # correct sizes and offsets in the original quantized_model.
-    with progress_utils.ProgressBar(
-        total_steps=len(packed_buffer_data.data_for_buffer_id),
-        description="Serializing model buffers:",
-        enable=enable_progress_bar,
-    ) as progress_bar:
-      for (
-          buffer_id,
-          buffer_data,
-      ) in packed_buffer_data.data_for_buffer_id.items():
-        # Update the packed buffer with the correct size and offset.
-        buffer = quantized_model.buffers[buffer_id]
-        buffer.offset = buffer_data_offset
-        buffer.size = len(buffer_data)
-        flatbuffer_utils.update_packed_buffer(
-            model_packed.Buffers(buffer_id),
-            offset=buffer.offset,
-            size=buffer.size,
-        )
+      # Get the model's serialized representation.
+      model_packed = qtyping.Model.GetRootAs(model_buffer)
 
-        # Pack the buffer at the end of the model_buffer.
-        model_buffer[
-            buffer_data_offset : buffer_data_offset + len(buffer_data)
-        ] = memoryview(buffer_data)
+      # Pack the buffer contents at the end of the model_buffer, setting the
+      # correct sizes and offsets in the original quantized_model.
+      all_buffer_ids = sorted(
+          set(packed_buffer_data.data_for_buffer_id.keys())
+          | set(packed_buffer_data.deferred_buffers.keys())
+      )
+      with progress_utils.ProgressBar(
+          total_steps=len(all_buffer_ids),
+          description="Serializing model buffers:",
+          enable=enable_progress_bar,
+      ) as progress_bar:
+        for buffer_id in all_buffer_ids:
+          packed_bytes = None
+          if buffer_id in packed_buffer_data.deferred_buffers:
+            record = packed_buffer_data.deferred_buffers[buffer_id]
+            packed_bytes = _quantize_and_pack_single_buffer(record)
+            data_to_pack = memoryview(packed_bytes)
+            expected_len = _compute_packed_size(
+                record.tensor.shape, record.quant_params.num_bits
+            )
+            if len(data_to_pack) != expected_len:
+              tensor_name = tfl_flatbuffer_utils.get_tensor_name(record.tensor)
+              raise ValueError(
+                  f"Deferred buffer size mismatch for tensor '{tensor_name}'"
+                  f" (buffer {buffer_id}): expected {expected_len} bytes, got"
+                  f" {len(data_to_pack)}."
+              )
+            source_to_release = record.source_data
+          else:
+            data_to_pack = memoryview(
+                packed_buffer_data.data_for_buffer_id[buffer_id]
+            )
+            source_to_release = data_to_pack
 
-        # Increment the offset by the amount of data that we added, plus
-        # padding.
-        buffer_data_offset = _round_up_16(buffer_data_offset + len(buffer_data))
-        mmap_utils.advise_dont_need(buffer_data)
-        if isinstance(model_buffer, mmap.mmap):
-          mmap_utils.advise_dont_need(model_buffer, 0, buffer_data_offset)
-        progress_bar.update_single_step()
+          buffer_len = len(data_to_pack)
+          buffer = quantized_model.buffers[buffer_id]
+          buffer.offset = buffer_data_offset
+          buffer.size = buffer_len
+          flatbuffer_utils.update_packed_buffer(
+              model_packed.Buffers(buffer_id),
+              offset=buffer.offset,
+              size=buffer.size,
+          )
+          model_buffer[
+              buffer_data_offset : buffer_data_offset + buffer_len
+          ] = data_to_pack
+          buffer_data_offset = _round_up_16(buffer_data_offset + buffer_len)
+          if source_to_release is not None:
+            mmap_utils.advise_dont_need(source_to_release)
+          if isinstance(model_buffer, mmap.mmap):
+            mmap_utils.advise_dont_need(model_buffer, 0, buffer_data_offset)
+          del packed_bytes, data_to_pack
+          progress_bar.update_single_step()
 
-    # Clean up and write the buffer to a file if requested/needed.
-    if isinstance(model_buffer, mmap.mmap):
-      model_buffer.flush()
-    elif serialize_to_path:
-      mmap_utils.set_file_contents(serialize_to_path, model_buffer)
+      # Clean up and write the buffer to a file if requested/needed.
+      del model_packed
+      model_packed = None
+      if isinstance(model_buffer, mmap.mmap):
+        model_buffer.flush()
+        if temp_path is not None and serialize_to_path is not None:
+          model_buffer.close()
+          mmap_closed = True
+          temp_path.replace(pathlib.Path(serialize_to_path))
+          return mmap_utils.get_file_contents(serialize_to_path)
+    except Exception:
+      del model_packed
+      if isinstance(combined_buffer, mmap.mmap) and not mmap_closed:
+        combined_buffer.close()
+      if temp_path is not None:
+        temp_path.unlink(missing_ok=True)
+      raise
+
+    if not isinstance(model_buffer, mmap.mmap) and serialize_to_path:
+      _write_file_atomically(serialize_to_path, model_buffer)
 
     return model_buffer
 

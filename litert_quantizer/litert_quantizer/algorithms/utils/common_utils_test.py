@@ -777,6 +777,73 @@ class CommonUtilsTest(parameterized.TestCase):
         expected,
     )
 
+  def test_materialize_tensors_resets_deferred_quantization_flag(self):
+    input_quant_params = qtyping.UniformQuantParams(
+        num_bits=8,
+        quantized_dimension=None,
+        scale=np.array(0.5, dtype=np.float32),
+        zero_point=np.array(0, dtype=np.int32),
+        deferred_quantization=True,
+    )
+    act_tensor = qtyping.TensorT()
+    act_tensor.name = b"output_act"
+    act_tensor.buffer = 0
+    act_tensor.type = qtyping.TensorType.FLOAT32
+
+    const_tensor = qtyping.TensorT()
+    const_tensor.name = b"const_out"
+    const_tensor.buffer = 1
+    const_tensor.type = qtyping.TensorType.FLOAT32
+    const_tensor.shape = [2]
+
+    empty_buf = qtyping.BufferT()
+    const_buf = qtyping.BufferT()
+    const_buf.data = np.frombuffer(
+        np.array([1.0, -2.0], dtype=np.float32).tobytes(), dtype=np.uint8
+    )
+
+    op = qtyping.OperatorT()
+    op.inputs = []
+    op.outputs = [0, 1]
+    op_info = qtyping.OpInfo(
+        op=op,
+        op_name=_TFLOpName.RESHAPE,
+        subgraph_op_index=0,
+        op_quant_config=_OpQuantConfig(
+            activation_tensor_config=_TensorQuantConfig(num_bits=8),
+            compute_precision=_ComputePrecision.INTEGER,
+        ),
+        stream_weights=True,
+    )
+    graph_info = qtyping.GraphInfo(
+        subgraph_tensors=[act_tensor, const_tensor],
+        buffers=[empty_buf, const_buf],
+    )
+    op_tensor_params = []
+    common_utils._materialize_tensors_with_quantized_data_update(
+        op_tensor_params,
+        [act_tensor, const_tensor],
+        input_quant_params,
+        is_inbounding_tensor=False,
+        op_info=op_info,
+        graph_info=graph_info,
+        tensor_name_to_qsv={},
+        get_tensor_quant_params_fn=lambda *args: None,  # pyrefly: ignore[bad-argument-type]
+        tensor_quant_params_cache=common_utils.TensorQuantParamsCache(),
+    )
+    self.assertLen(op_tensor_params, 2)
+    act_params = op_tensor_params[0].producer.parameters
+    self.assertIsInstance(act_params, qtyping.UniformQuantParams)
+    self.assertFalse(act_params.deferred_quantization)
+    self.assertIsNone(act_params.quantized_data)
+
+    const_params = op_tensor_params[1].producer.parameters
+    self.assertIsInstance(const_params, qtyping.UniformQuantParams)
+    self.assertFalse(const_params.deferred_quantization)
+    np.testing.assert_array_equal(
+        const_params.quantized_data, np.array([2, -4], dtype=np.int8)
+    )
+
 
 if __name__ == "__main__":
   absltest.main()

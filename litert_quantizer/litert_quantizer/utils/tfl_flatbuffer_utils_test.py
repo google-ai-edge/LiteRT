@@ -141,6 +141,24 @@ class FlatbufferUtilsTest(absltest.TestCase):
     weight_tensor_name = tfl_flatbuffer_utils.get_tensor_name(weight_tensor)
     self.assertEqual(weight_tensor_name, "sequential/conv2d/Conv2D")
 
+  def test_get_tensor_name_handles_str(self):
+    tensor = qtyping.TensorT()
+    tensor.name = "duplicated_weight"
+    self.assertEqual(
+        tfl_flatbuffer_utils.get_tensor_name(tensor), "duplicated_weight"
+    )
+
+  def test_decode_tensor_data(self):
+    raw_bytes = np.array([1.5, -2.25, 3.0, 4.5], dtype=np.float32).tobytes()
+    decoded = tfl_flatbuffer_utils.decode_tensor_data(
+        list(raw_bytes),
+        qtyping.TensorType.FLOAT32,
+        [2, 2],
+    )
+    np.testing.assert_array_equal(
+        decoded, np.array([[1.5, -2.25], [3.0, 4.5]], dtype=np.float32)
+    )
+
   def test_get_custom_code_decodes_bytes(self):
     op_code = qtyping.OperatorCodeT()
     op_code.customCode = b"moe"

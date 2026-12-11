@@ -460,8 +460,13 @@ def _materialize_tensors_with_quantized_data_update(
       `UniformQuantParams|NonLinearQuantParams` objects keyed on a tuple of the
       buffer ID and the `TensorQuantizationConfig` used to compute it.
   """
-  if quant_params is not None and quant_params.quantized_data is not None:
-    quant_params = dataclasses.replace(quant_params, quantized_data=None)
+  if quant_params is not None and (
+      quant_params.quantized_data is not None
+      or quant_params.deferred_quantization
+  ):
+    quant_params = dataclasses.replace(
+        quant_params, quantized_data=None, deferred_quantization=False
+    )
 
   for tensor in tensors:
     tensor_data = tfl_flatbuffer_utils.get_tensor_data(

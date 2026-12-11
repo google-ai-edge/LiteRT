@@ -228,6 +228,8 @@ class UniformQuantParams:
       quantization, e.g. `(0, 1)` for per-expert, per-channel MoE weights.
       Used instead of `quantized_dimension`. For blockwise quantization, blocks
       run along the last dimension.
+    deferred_quantization: Whether weight quantization and packing are deferred
+      until serialization instead of being stored in `quantized_data`.
   """
 
   class HadamardRotationParams:
@@ -281,6 +283,7 @@ class UniformQuantParams:
   custom_algorithm_param: Optional[dict[str, Any]] = None
   signed: bool = True
   quantized_dimensions: Sequence[int] | None = None
+  deferred_quantization: bool = False
 
   def __post_init__(self):
     # Store a tuple so that `__eq__` doesn't depend on list vs. tuple.
@@ -336,6 +339,7 @@ class UniformQuantParams:
             self.custom_algorithm_param, other.custom_algorithm_param
         )
         and self.signed == other.signed
+        and self.deferred_quantization == other.deferred_quantization
     )
 
 
@@ -609,12 +613,15 @@ class OpInfo:
     op_name: The name of the op.
     subgraph_op_index: The position of the op in the subgraph.
     op_quant_config: The quantization configuration for the op.
+    stream_weights: Whether to stream/defer weight quantization to minimize
+      memory.
   """
 
   op: OperatorT
   op_name: TFLOperationName
   subgraph_op_index: int  # Position of the op in the subgraph.
   op_quant_config: OpQuantizationConfig
+  stream_weights: bool = False
 
 
 # Data classes used by model modifier.
@@ -668,6 +675,23 @@ class TransformationInfo:
   op_id: int
   num_ops_added: int
   output_tensor_id: int
+
+
+@dataclasses.dataclass(frozen=True)
+class DeferredQuantBuffer:
+  """Deferred quantization buffer record for streaming serialization.
+
+  Attributes:
+    tensor: The tensor whose buffer is being quantized.
+    quant_params: The quantization parameters for the tensor.
+    source_data: The unquantized source buffer data.
+    source_type: The original TFLite tensor data type code.
+  """
+
+  tensor: TensorT
+  quant_params: UniformQuantParams
+  source_data: BufferType | np.ndarray | Sequence[int]
+  source_type: int
 
 
 # Policy is represented as a dict to check the op quantization config.

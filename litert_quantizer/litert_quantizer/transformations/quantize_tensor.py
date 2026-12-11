@@ -258,25 +258,51 @@ def quantize_tensor(
       op_id: The producer index for tensor.
       num_ops_added: The total number of ops inserted by this operation, which
         is 0.
+
+  Raises:
+    ValueError: If both `deferred_quantization=True` and `quantized_data` are
+      set, if a shared buffer is quantized both eagerly and via deferred
+      quantization, if a deferred buffer is reused with mismatched parameters,
+      shape, or source dtype, or if a deferred buffer has no source data.
   """
   tensor: qtyping.TensorT = transformation_input.subgraph.tensors[
       transformation_input.tensor_id
   ]
+  tensor_name = (
+      tensor.name.decode()
+      if isinstance(tensor.name, bytes)
+      else str(tensor.name)
+  )
   buffer_id = tensor.buffer
-  # TODO: b/336385820 - Suppport quantize buffer directly when quantized_data
-  # is not provided.
-  if (
-      buffer_id
-      and (quant_params := transformation_input.quant_params).quantized_data
-      is not None
-  ):
+  quant_params = transformation_input.quant_params
+  deferred_buffers = getattr(
+      transformation_input.model, "deferred_quant_buffers", None
+  )
+  is_deferred = (
+      isinstance(quant_params, qtyping.UniformQuantParams)
+      and quant_params.deferred_quantization
+  )
+  if is_deferred and quant_params.quantized_data is not None:
+    raise ValueError(
+        f"Tensor '{tensor_name}' (buffer {buffer_id}) cannot set both"
+        " deferred_quantization=True and quantized_data."
+    )
+
+  # Support quantizing buffer directly via streaming when deferred_quantization
+  # is explicitly requested.
+  if buffer_id and quant_params.quantized_data is not None:
+    if deferred_buffers is not None and buffer_id in deferred_buffers:
+      raise ValueError(
+          f"Buffer {buffer_id} for tensor '{tensor_name}' was already scheduled"
+          " for deferred quantization and cannot also be quantized eagerly."
+      )
     if (
         origin := transformation_input.buffer_origin.get(buffer_id)
     ) and origin is quant_params:
       logging.debug(
           "Quantized data for tensor %s (%s bytes) has already been packed to"
           " buffer %s, skipping packing",
-          tensor.name.decode(),
+          tensor_name,
           quant_params.quantized_data.size,  # pyrefly: ignore[missing-attribute]
           buffer_id,
       )
@@ -285,7 +311,7 @@ def quantize_tensor(
         logging.warning(
             "Quantized data for tensor %s is overriding other previously"
             " quantized data in buffer %s.",
-            tensor.name.decode(),
+            tensor_name,
             buffer_id,
         )
       transformation_input.buffer_origin[buffer_id] = quant_params
@@ -295,6 +321,56 @@ def quantize_tensor(
               np.ravel(np.asarray(quant_params.quantized_data)).view(np.uint8),
           )
       )
+  elif buffer_id and is_deferred:
+    assert isinstance(quant_params, qtyping.UniformQuantParams)
+    buffer = transformation_input.model.buffers[buffer_id]
+    origin = transformation_input.buffer_origin.get(buffer_id)
+    if origin is not None and (
+        deferred_buffers is None or buffer_id not in deferred_buffers
+    ):
+      raise ValueError(
+          f"Buffer {buffer_id} for tensor '{tensor_name}' was already quantized"
+          " eagerly and cannot also be scheduled for deferred quantization."
+      )
+    if deferred_buffers is not None and buffer_id in deferred_buffers:
+      existing = deferred_buffers[buffer_id]
+      if origin is not quant_params and existing.quant_params != quant_params:
+        raise ValueError(
+            f"Deferred buffer {buffer_id} for tensor '{tensor_name}' has"
+            " conflicting quantization parameters."
+        )
+      existing_shape = (
+          list(existing.tensor.shape)
+          if existing.tensor.shape is not None
+          else None
+      )
+      tensor_shape = list(tensor.shape) if tensor.shape is not None else None
+      if existing_shape != tensor_shape or (
+          existing.tensor is not tensor and existing.source_type != tensor.type
+      ):
+        raise ValueError(
+            f"Deferred buffer {buffer_id} for tensor '{tensor_name}' has"
+            f" shape/type ({tensor_shape}, {tensor.type}) that conflicts with"
+            f" existing deferred shape/type ({existing_shape},"
+            f" {existing.source_type})."
+        )
+    else:
+      if buffer.data is None:
+        raise ValueError(
+            f"Cannot defer quantization for tensor '{tensor_name}' (buffer"
+            f" {buffer_id}): buffer has no data."
+        )
+      if deferred_buffers is None:
+        deferred_buffers = {}
+        transformation_input.model.deferred_quant_buffers = deferred_buffers
+      deferred_buffers[buffer_id] = qtyping.DeferredQuantBuffer(
+          tensor=tensor,
+          quant_params=quant_params,
+          source_data=buffer.data,
+          source_type=tensor.type,
+      )
+      transformation_input.buffer_origin[buffer_id] = quant_params
+      buffer.data = None
 
   if isinstance(transformation_input.quant_params, qtyping.UniformQuantParams):
     if transformation_input.quant_params.quantized_dimensions is not None:

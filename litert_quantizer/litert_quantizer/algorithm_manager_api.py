@@ -179,6 +179,25 @@ class AlgorithmManagerApi:
     self._config_check_policy_registry: dict[
         str, qtyping.ConfigCheckPolicyDict | None
     ] = dict()
+    # Algorithms that explicitly opt in to deferred (streaming) weight
+    # quantization at model serialization time.
+    self._weight_streaming_algorithms: set[str] = set()
+
+  def register_weight_streaming(self, algorithm_key: str) -> None:
+    """Marks an algorithm as supporting deferred weight quantization.
+
+    Only algorithms that compute `(scale, zero_point)` on the unmodified
+    weight tensor — so that `uniform_quantize` at write time reproduces the
+    exact same quantized values as eager quantization — may opt in.
+
+    Args:
+      algorithm_key: Quantization algorithm key.
+    """
+    self._weight_streaming_algorithms.add(algorithm_key)
+
+  def supports_weight_streaming(self, algorithm_key: str) -> bool:
+    """Returns whether `algorithm_key` supports deferred weight quantization."""
+    return algorithm_key in self._weight_streaming_algorithms
 
   def register_op_quant_config_validation_func(
       self,

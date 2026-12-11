@@ -276,6 +276,12 @@ class AlgorithmManagerApiTest(parameterized.TestCase):
     )
     self.assertEqual(update_qsv_func, _sample_update_qsv_func)
 
+  def test_register_and_query_weight_streaming(self):
+    self.assertFalse(self._alg_manager.supports_weight_streaming("ptq"))
+    self._alg_manager.register_weight_streaming("ptq")
+    self.assertTrue(self._alg_manager.supports_weight_streaming("ptq"))
+    self.assertFalse(self._alg_manager.supports_weight_streaming("other"))
+
 
 if __name__ == "__main__":
   absltest.main()

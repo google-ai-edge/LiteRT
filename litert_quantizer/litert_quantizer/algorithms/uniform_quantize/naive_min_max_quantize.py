@@ -242,6 +242,9 @@ def get_tensor_quant_params(
   if tensor_content is None:
     return quant_params
 
+  if op_info.stream_weights:
+    return dataclasses.replace(quant_params, deferred_quantization=True)
+
   quantized_vars = uniform_quantize_tensor.uniform_quantize(
       tensor_content,
       quant_params,

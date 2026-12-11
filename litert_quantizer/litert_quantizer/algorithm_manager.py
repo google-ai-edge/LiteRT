@@ -54,6 +54,8 @@ register_config_check_policy_func = (
     _alg_manager_instance.register_config_check_policy
 )
 register_quantized_op = _alg_manager_instance.register_quantized_op
+register_weight_streaming = _alg_manager_instance.register_weight_streaming
+supports_weight_streaming = _alg_manager_instance.supports_weight_streaming
 is_op_registered = _alg_manager_instance.is_op_registered
 is_algorithm_registered = _alg_manager_instance.is_algorithm_registered
 check_op_quantization_config = (
@@ -88,6 +90,7 @@ register_config_check_policy_func(
     AlgorithmName.MIN_MAX_UNIFORM_QUANT,
     default_policy.DEFAULT_CONFIG_CHECK_POLICY,
 )
+register_weight_streaming(AlgorithmName.MIN_MAX_UNIFORM_QUANT)
 
 MIN_MAX_OP_NAME_MATERIALIZE_FUNC_DICT = {
     _TFLOpName.INPUT: common_quantize.materialize_input,
@@ -251,6 +254,7 @@ register_config_check_policy_func(
     AlgorithmName.OCTAV,
     default_policy.DEFAULT_CONFIG_CHECK_POLICY,
 )
+register_weight_streaming(AlgorithmName.OCTAV)
 
 _OCTAV_OP_NAME_MATERIALIZE_FUNC_DICT = immutabledict({
     _TFLOpName.INPUT: common_quantize.materialize_input,
