@@ -316,6 +316,78 @@ TEST(StepFeedKernelTest, RowCopiesMoveStridedRowsLikeMemcpy2D) {
             cudaErrorInvalidValue);
 }
 
+// Rows whose offsets pass 4 GiB though the pitch and the row index each fit
+// 32 bits (a cache of a long context): five runs a GiB apart, the last one
+// starting at 4 GiB, spread from a packed buffer and gathered back, as whole
+// vectors and byte by byte.
+TEST(StepFeedKernelTest, RowCopiesReachRowsPastFourGigabytes) {
+  constexpr uint32_t kPitch = uint32_t{1} << 30;
+  constexpr uint32_t kRows = 5;
+  constexpr uint32_t kWidth = 64;
+  const size_t far_bytes = static_cast<size_t>(kRows - 1) * kPitch + kWidth;
+  void* far_pointer = nullptr;
+  if (cudaMalloc(&far_pointer, far_bytes) != cudaSuccess) {
+    cudaGetLastError();  // Clears the error for the tests that follow.
+    GTEST_SKIP() << "The device cannot allocate " << far_bytes << " bytes.";
+  }
+  const CudaAllocation far(far_pointer);
+  char* far_rows = static_cast<char*>(far.get());
+  std::vector<uint8_t> packed_host(kRows * kWidth);
+  uint32_t state = 2468u;
+  for (auto& byte : packed_host) {
+    state = state * 1664525u + 1013904223u;
+    byte = static_cast<uint8_t>(state >> 24);
+  }
+  auto packed = AllocateCuda(packed_host.size());
+  auto gathered = AllocateCuda(packed_host.size());
+  ASSERT_EQ(cudaMemcpy(packed.get(), packed_host.data(), packed_host.size(),
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+  for (const uint32_t width : {kWidth, kWidth - 1}) {
+    SCOPED_TRACE(testing::Message() << "width=" << width);
+    for (uint32_t r = 0; r < kRows; ++r) {
+      ASSERT_EQ(
+          cudaMemset(far_rows + static_cast<size_t>(r) * kPitch, 0xee, kWidth),
+          cudaSuccess);
+    }
+    ASSERT_EQ(cudaMemset(gathered.get(), 0xdd, packed_host.size()),
+              cudaSuccess);
+    const LiteRtNvidiaRowCopy spread = {packed.get(), far_rows, kWidth,
+                                        kPitch,       width,    kRows};
+    ASSERT_EQ(LiteRtNvidiaLaunchRowCopies(&spread, 1, nullptr), cudaSuccess);
+    const LiteRtNvidiaRowCopy gather = {far_rows, gathered.get(), kPitch,
+                                        kWidth,   width,          kRows};
+    ASSERT_EQ(LiteRtNvidiaLaunchRowCopies(&gather, 1, nullptr), cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    std::vector<uint8_t> gathered_host(packed_host.size());
+    ASSERT_EQ(cudaMemcpy(gathered_host.data(), gathered.get(),
+                         gathered_host.size(), cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    for (uint32_t r = 0; r < kRows; ++r) {
+      SCOPED_TRACE(testing::Message() << "row " << r);
+      const std::vector<uint8_t> expected(
+          packed_host.begin() + r * kWidth,
+          packed_host.begin() + r * kWidth + width);
+      std::vector<uint8_t> far_row(kWidth);
+      ASSERT_EQ(
+          cudaMemcpy(far_row.data(), far_rows + static_cast<size_t>(r) * kPitch,
+                     kWidth, cudaMemcpyDeviceToHost),
+          cudaSuccess);
+      EXPECT_EQ(std::vector<uint8_t>(far_row.begin(), far_row.begin() + width),
+                expected);
+      EXPECT_EQ(
+          std::vector<uint8_t>(gathered_host.begin() + r * kWidth,
+                               gathered_host.begin() + r * kWidth + width),
+          expected);
+      if (width < kWidth) {
+        // The byte past a run is not the copy's.
+        EXPECT_EQ(far_row[width], 0xee);
+        EXPECT_EQ(gathered_host[r * kWidth + width], 0xdd);
+      }
+    }
+  }
+}
+
 TEST(StepFeedKernelTest, CenteredTableTakesItsZeroPointBeforeTheScale) {
   // A table of centered INT2 weights (a head tied to the embedder): the
   // blockwise lookup's scale * (q - zero_point), then the multiplier.
