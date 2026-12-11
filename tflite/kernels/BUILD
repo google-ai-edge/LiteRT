@@ -1680,17 +1680,12 @@ cc_test(
     size = "small",
     srcs = ["dequantize_blockwise_test.cc"],
     deps = [
-        ":kernel_util",
-        ":test_delegate_providers_lib",
         ":test_main",
         ":test_util",
-        "//tflite/core:framework_stable",
         "//tflite/core/c:common",
-        "//tflite/core/kernels:builtin_ops",
         "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest",
         "@eigen_archive//:eigen3",
-        "@flatbuffers",
     ],
 )
 
