@@ -18,6 +18,7 @@ limitations under the License.
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <string>
@@ -2636,6 +2637,387 @@ TEST_F(MlDriftConversionTest,
                              local_ctx.graph_tensor_to_handle[w.GetRaw()].id},
                             {map.at(out.GetRaw()).id}, &model));
     EXPECT_THAT(model.const_tensors, SizeIs(2));
+  }
+}
+
+TEST_F(MlDriftConversionTest, AppleInlineQuantizedMppForNarrowPrefillFc) {
+  ml_drift::GpuInfo m5_gpu = env_.device().GetInfo();
+  ml_drift::GetGpuInfoFromDeviceDescription("Apple M5 Max",
+                                            ml_drift::GpuApi::kMetal, &m5_gpu);
+  m5_gpu.apple_info.SetComputeUnits(40);
+  m5_gpu.supported_wave_sizes = {32};
+  m5_gpu.metal_info.language_version =
+      ml_drift::MetalLanguageVersion::kMetal4_0;
+  m5_gpu.metal_info.max_work_group_size_x = 1024;
+  m5_gpu.metal_info.max_work_group_size_y = 1024;
+  m5_gpu.metal_info.max_work_group_size_z = 1024;
+  m5_gpu.metal_info.buffer_max_size = uint64_t{1} << 32;
+  m5_gpu.metal_info.supports_mpp_cooperative_tensor_inputs = true;
+  m5_gpu.metal_info.has_bugs_with_mpp = false;
+  ASSERT_TRUE(m5_gpu.SupportsAppleWaveMatrix16x16x16());
+
+  auto build_blockwise_int4_fc =
+      [&](int num_tokens, int out_channels, int in_channels, int block_size,
+          bool with_zp = false, bool with_bias = false,
+          float scale_val = 0.25f) -> absl::StatusOr<ml_drift::GpuModel> {
+    MlDriftBuildContext local_ctx;
+    ml_drift::GpuModelBuilder builder(m5_gpu, {},
+                                      ml_drift::CalculationsPrecision::kF16,
+                                      ml_drift::TensorStorageType::kBuffer);
+    local_ctx.gpu_model_builder = &builder;
+    local_ctx.default_float_type = ml_drift::DataType::kFloat16;
+
+    const int num_blocks = out_channels * (in_channels / block_size);
+    TensorMLD x({.type = Type::kFP32, .shape = {1, num_tokens, in_channels}});
+    TensorMLD w(
+        {.name = absl::StrCat("narrow_int4_", out_channels, "_b", block_size,
+                              ".weight"),
+         .type = Type::kI4,
+         .shape = {out_channels, in_channels},
+         .buffer = std::vector<int4_t>(
+             static_cast<size_t>(out_channels) * (in_channels / 2), int4_t{0}),
+         .quantization = std::make_shared<BlockwiseQuantization>(
+             std::vector<float>(num_blocks, scale_val),
+             /*zero_points=*/
+                 with_zp ? std::vector<int64_t>(num_blocks, 2)
+                         : std::vector<int64_t>{},
+             block_size, /*quantized_dimension=*/0)});
+    const auto w_handle = builder.AddTensor(
+        ml_drift::BHWC(1, 1, 1, out_channels * in_channels / 2),
+        ml_drift::DataType::kUint8);
+    local_ctx.graph_tensor_to_handle[w.GetRaw()] = w_handle;
+
+    TensorMLD out = [&]() {
+      if (with_bias) {
+        TensorMLD bias({.type = Type::kFP32,
+                        .shape = {out_channels},
+                        .buffer = std::vector<float>(out_channels, 0.5f)});
+        return FullyConnected(x, w, bias);
+      }
+      return FullyConnected(x, w);
+    }();
+    LRT_TENSOR_ASSIGN_OR_RETURN(auto map,
+                                AppendGpuModelBuilder(local_ctx, {out}));
+    ml_drift::GpuModel model;
+    LRT_TENSOR_RETURN_IF_ERROR(
+        builder.GetGpuModel({map.at(x.GetRaw()).id, w_handle.id},
+                            {map.at(out.GetRaw()).id}, &model));
+    return model;
+  };
+
+  const auto has_weights_conv =
+      Contains(Field(&ml_drift::GpuNode::name, HasSubstr("weights_conv")));
+  const auto has_inline_mpp =
+      Contains(Field(&ml_drift::GpuNode::name,
+                     HasSubstr("convolution_wave_matrix_apple_inline")));
+
+  // Narrow GDN `ba` shape (N=64, K=256) at M=1024 and M=2048 uses
+  // single-dispatch inline-INT4 ConvWaveMatrixApple with zero
+  // WeightsConversion overhead.
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      const ml_drift::GpuModel gdn_ba_1024,
+      build_blockwise_int4_fc(/*num_tokens=*/1024, /*out_channels=*/64,
+                              /*in_channels=*/256, /*block_size=*/32));
+  EXPECT_THAT(gdn_ba_1024.nodes, has_inline_mpp);
+  EXPECT_THAT(gdn_ba_1024.nodes, Not(has_weights_conv));
+  EXPECT_EQ(gdn_ba_1024.nodes.size(), 1);
+
+  // Coarse-block k256 narrow shared-expert shape (N=512, K=512) at M=2048 also
+  // lowers directly to inline ConvWaveMatrixApple.
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      const ml_drift::GpuModel shared_k256_2048,
+      build_blockwise_int4_fc(/*num_tokens=*/2048, /*out_channels=*/512,
+                              /*in_channels=*/512, /*block_size=*/256));
+  EXPECT_THAT(shared_k256_2048.nodes, has_inline_mpp);
+  EXPECT_THAT(shared_k256_2048.nodes, Not(has_weights_conv));
+  EXPECT_EQ(shared_k256_2048.nodes.size(), 1);
+
+  // Affine non-zero zero-point + bias on unaligned N=260 also lowers inline.
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      const ml_drift::GpuModel zp_bias_260,
+      build_blockwise_int4_fc(/*num_tokens=*/1024, /*out_channels=*/260,
+                              /*in_channels=*/256, /*block_size=*/32,
+                              /*with_zp=*/true, /*with_bias=*/true));
+  EXPECT_THAT(zp_bias_260.nodes, has_inline_mpp);
+  EXPECT_THAT(zp_bias_260.nodes, Not(has_weights_conv));
+  EXPECT_EQ(zp_bias_260.nodes.size(), 1);
+
+  // Small spatial (M=16) stays on FullyConnected
+  // (`IsFullyConnectedRecommended`).
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      const ml_drift::GpuModel small_m_16,
+      build_blockwise_int4_fc(/*num_tokens=*/16, /*out_channels=*/64,
+                              /*in_channels=*/256, /*block_size=*/32));
+  EXPECT_THAT(small_m_16.nodes, Not(has_inline_mpp));
+
+  // Wide dense projection (N=2048 > default max_n=512) stays on standard
+  // GpuModelBuilder cost model at M=1024.
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      const ml_drift::GpuModel wide_1024,
+      build_blockwise_int4_fc(/*num_tokens=*/1024, /*out_channels=*/2048,
+                              /*in_channels=*/256, /*block_size=*/32));
+  EXPECT_THAT(wide_1024.nodes, Not(has_inline_mpp));
+  EXPECT_GT(wide_1024.nodes.size(), 1);
+
+#ifndef _WIN32
+  // Explicit opt-out (`LRT_APPLE_INLINE_MPP_MAX_N=0`) restores standard path.
+  const char* prev_env = std::getenv("LRT_APPLE_INLINE_MPP_MAX_N");
+  const std::string saved_env = prev_env != nullptr ? prev_env : "";
+  const bool had_env = prev_env != nullptr;
+  ASSERT_EQ(setenv("LRT_APPLE_INLINE_MPP_MAX_N", "0", 1), 0);
+  auto opt_out_or =
+      build_blockwise_int4_fc(/*num_tokens=*/1024, /*out_channels=*/64,
+                              /*in_channels=*/256, /*block_size=*/32);
+  if (had_env) {
+    setenv("LRT_APPLE_INLINE_MPP_MAX_N", saved_env.c_str(), 1);
+  } else {
+    unsetenv("LRT_APPLE_INLINE_MPP_MAX_N");
+  }
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const ml_drift::GpuModel opt_out,
+                                  std::move(opt_out_or));
+  EXPECT_THAT(opt_out.nodes, Not(has_inline_mpp));
+  EXPECT_GT(opt_out.nodes.size(), 1);
+#endif
+}
+
+TEST_F(MlDriftConversionTest, AppleInlineInt8MppForNarrowPerChannelPrefillFc) {
+  ml_drift::GpuInfo m5_gpu = env_.device().GetInfo();
+  ml_drift::GetGpuInfoFromDeviceDescription("Apple M5 Max",
+                                            ml_drift::GpuApi::kMetal, &m5_gpu);
+  m5_gpu.apple_info.SetComputeUnits(40);
+  m5_gpu.supported_wave_sizes = {32};
+  m5_gpu.metal_info.language_version =
+      ml_drift::MetalLanguageVersion::kMetal4_0;
+  m5_gpu.metal_info.max_work_group_size_x = 1024;
+  m5_gpu.metal_info.max_work_group_size_y = 1024;
+  m5_gpu.metal_info.max_work_group_size_z = 1024;
+  m5_gpu.metal_info.buffer_max_size = uint64_t{1} << 32;
+  m5_gpu.metal_info.supports_mpp_cooperative_tensor_inputs = true;
+  m5_gpu.metal_info.has_bugs_with_mpp = false;
+  ASSERT_TRUE(m5_gpu.SupportsAppleWaveMatrix16x16x16());
+
+  auto build_per_channel_fc =
+      [&](Type w_type, int num_tokens, int out_channels,
+          int in_channels) -> absl::StatusOr<ml_drift::GpuModel> {
+    MlDriftBuildContext local_ctx;
+    ml_drift::GpuModelBuilder builder(m5_gpu, {},
+                                      ml_drift::CalculationsPrecision::kF16,
+                                      ml_drift::TensorStorageType::kBuffer);
+    local_ctx.gpu_model_builder = &builder;
+    local_ctx.default_float_type = ml_drift::DataType::kFloat16;
+    local_ctx.allow_8bit_convs = true;
+
+    TensorMLD x({.type = Type::kFP32, .shape = {1, num_tokens, in_channels}});
+    TensorMLD w({.name = absl::StrCat("pc_narrow_", out_channels, ".weight"),
+                 .type = w_type,
+                 .shape = {out_channels, in_channels},
+                 .quantization = std::make_shared<PerChannelAffineQuantization>(
+                     std::vector<float>(out_channels, 0.25f),
+                     std::vector<int64_t>(out_channels, 0),
+                     /*quantized_dimension=*/0)});
+    const int weight_bytes = w_type == Type::kI4
+                                 ? out_channels * in_channels / 2
+                                 : out_channels * in_channels;
+    const auto w_handle = builder.AddTensor(
+        ml_drift::BHWC(1, 1, 1, weight_bytes), ml_drift::DataType::kUint8);
+    const auto sum_i_handle = builder.AddTensor(
+        ml_drift::BHWC(1, 1, 1, out_channels), ml_drift::DataType::kInt32);
+    local_ctx.graph_tensor_to_handle[w.GetRaw()] = w_handle;
+    local_ctx.weight_sum_i[w.GetRaw()] = sum_i_handle;
+
+    TensorMLD out = FullyConnected(x, w);
+    LRT_TENSOR_ASSIGN_OR_RETURN(auto map,
+                                AppendGpuModelBuilder(local_ctx, {out}));
+    ml_drift::GpuModel model;
+    LRT_TENSOR_RETURN_IF_ERROR(builder.GetGpuModel(
+        {map.at(x.GetRaw()).id, w_handle.id, sum_i_handle.id},
+        {map.at(out.GetRaw()).id}, &model));
+    return model;
+  };
+
+  const auto has_inline_i8 =
+      Contains(Field(&ml_drift::GpuNode::name,
+                     HasSubstr("convolution_int8_wave_matrix_apple_inline")));
+
+  // Narrow per-channel INT8 (N=64) and INT4 (N=256) at M=1024 lower to
+  // `quantize` + inline `convolution_int8_wave_matrix_apple_inline` (2 nodes,
+  // zero WeightsConversion).
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      const ml_drift::GpuModel i8_narrow,
+      build_per_channel_fc(Type::kI8, /*num_tokens=*/1024, /*out_channels=*/64,
+                           /*in_channels=*/256));
+  EXPECT_THAT(i8_narrow.nodes, has_inline_i8);
+  EXPECT_EQ(i8_narrow.nodes.size(), 2);
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      const ml_drift::GpuModel i4_narrow,
+      build_per_channel_fc(Type::kI4, /*num_tokens=*/1024, /*out_channels=*/256,
+                           /*in_channels=*/256));
+  EXPECT_THAT(i4_narrow.nodes, has_inline_i8);
+  EXPECT_EQ(i4_narrow.nodes.size(), 2);
+
+  // Wide per-channel INT8 (N=2048 > default max_n=512) stays on standard path.
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      const ml_drift::GpuModel i8_wide,
+      build_per_channel_fc(Type::kI8, /*num_tokens=*/1024,
+                           /*out_channels=*/2048, /*in_channels=*/256));
+  EXPECT_THAT(i8_wide.nodes, Not(has_inline_i8));
+  EXPECT_GT(i8_wide.nodes.size(), 2);
+
+  // Unaligned narrow N=260 lowers to inline INT8 MPP.
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      const ml_drift::GpuModel i8_260,
+      build_per_channel_fc(Type::kI8, /*num_tokens=*/1024, /*out_channels=*/260,
+                           /*in_channels=*/256));
+  EXPECT_THAT(i8_260.nodes, has_inline_i8);
+  EXPECT_EQ(i8_260.nodes.size(), 2);
+
+#ifndef _WIN32
+  // Explicit opt-out (`LRT_APPLE_INLINE_MPP_MAX_N=0`) disables inline INT8 MPP.
+  const char* prev_env = std::getenv("LRT_APPLE_INLINE_MPP_MAX_N");
+  const std::string saved_env = prev_env != nullptr ? prev_env : "";
+  const bool had_env = prev_env != nullptr;
+  ASSERT_EQ(setenv("LRT_APPLE_INLINE_MPP_MAX_N", "0", 1), 0);
+  auto i8_opt_out_or =
+      build_per_channel_fc(Type::kI8, /*num_tokens=*/1024, /*out_channels=*/64,
+                           /*in_channels=*/256);
+  if (had_env) {
+    setenv("LRT_APPLE_INLINE_MPP_MAX_N", saved_env.c_str(), 1);
+  } else {
+    unsetenv("LRT_APPLE_INLINE_MPP_MAX_N");
+  }
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const ml_drift::GpuModel i8_opt_out,
+                                  std::move(i8_opt_out_or));
+  EXPECT_THAT(i8_opt_out.nodes, Not(has_inline_i8));
+#endif
+}
+
+TEST_F(MlDriftConversionTest, BroadcastMulAndResidualAddLinkIntoProducer) {
+  // Models gated shared-expert MoE epilogue: `routed + Mul(shared_down, gate)`
+  // where `gate` (`[1, 1, 1]`) and `routed` (`[1, 1, 64]`) are ready before
+  // `shared_down` (`[1, 1, 64]`). Both broadcast `Mul` and residual `Add` must
+  // fuse into the producer kernel (`1` total node).
+  TensorMLD routed({.type = Type::kFP32, .shape = {1, 1, 64}});
+  TensorMLD gate({.type = Type::kFP32, .shape = {1, 1, 1}});
+  TensorMLD x({.type = Type::kFP32, .shape = {1, 1, 32}});
+  TensorMLD w(
+      {.name = "shared_down.weight", .type = Type::kFP32, .shape = {64, 32}});
+  context_.graph_tensor_to_handle[w.GetRaw()] =
+      model_builder_->AddConstantTensor(
+          CreateDummyFCWeight(*model_builder_, w, context_.default_float_type));
+  TensorMLD shared_down = FullyConnected(x, w);
+  TensorMLD scaled = Mul(shared_down, gate);
+  TensorMLD out = Add(routed, scaled);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(auto map,
+                                  AppendGpuModelBuilder(context_, {out}));
+
+  ml_drift::GpuModel model;
+  ASSERT_OK(context_.gpu_model_builder->GetGpuModel(
+      {map.at(routed.GetRaw()).id, map.at(gate.GetRaw()).id,
+       map.at(x.GetRaw()).id},
+      {map.at(out.GetRaw()).id}, &model));
+  ASSERT_EQ(model.nodes.size(), 1);
+  EXPECT_THAT(model.nodes[0].name, HasSubstr("mul"));
+  EXPECT_THAT(model.nodes[0].name, HasSubstr("add"));
+
+  // Swapped broadcast operand order `Mul(gate, shared_down)` also links.
+  {
+    MlDriftBuildContext ctx;
+    ml_drift::GpuModelBuilder builder(env_.device().GetInfo(), {},
+                                      ml_drift::CalculationsPrecision::kF32,
+                                      ml_drift::TensorStorageType::kBuffer);
+    ctx.gpu_model_builder = &builder;
+    ctx.default_float_type = ml_drift::DataType::kFloat32;
+    TensorMLD g({.type = Type::kFP32, .shape = {1, 1, 1}});
+    TensorMLD inp({.type = Type::kFP32, .shape = {1, 1, 32}});
+    TensorMLD wt(
+        {.name = "swap.weight", .type = Type::kFP32, .shape = {64, 32}});
+    ctx.graph_tensor_to_handle[wt.GetRaw()] = builder.AddConstantTensor(
+        CreateDummyFCWeight(builder, wt, ctx.default_float_type));
+    TensorMLD prod = Mul(g, FullyConnected(inp, wt));
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(auto m, AppendGpuModelBuilder(ctx, {prod}));
+    ml_drift::GpuModel gm;
+    ASSERT_OK(builder.GetGpuModel({m.at(g.GetRaw()).id, m.at(inp.GetRaw()).id},
+                                  {m.at(prod.GetRaw()).id}, &gm));
+    EXPECT_EQ(gm.nodes.size(), 1);
+  }
+
+  // Non-commutative `Sub(shared_down, gate)` links into FC (1 node), while
+  // `Sub(gate, shared_down)` does NOT swap operands and stays on the broadcast
+  // fallback (2 nodes), preserving operand order.
+  for (bool gate_first : {false, true}) {
+    MlDriftBuildContext ctx;
+    ml_drift::GpuModelBuilder builder(env_.device().GetInfo(), {},
+                                      ml_drift::CalculationsPrecision::kF32,
+                                      ml_drift::TensorStorageType::kBuffer);
+    ctx.gpu_model_builder = &builder;
+    ctx.default_float_type = ml_drift::DataType::kFloat32;
+    TensorMLD g({.type = Type::kFP32, .shape = {1, 1, 1}});
+    TensorMLD inp({.type = Type::kFP32, .shape = {1, 1, 32}});
+    TensorMLD wt(
+        {.name = "sub.weight", .type = Type::kFP32, .shape = {64, 32}});
+    ctx.graph_tensor_to_handle[wt.GetRaw()] = builder.AddConstantTensor(
+        CreateDummyFCWeight(builder, wt, ctx.default_float_type));
+    TensorMLD fc = FullyConnected(inp, wt);
+    TensorMLD diff = gate_first ? Sub(g, fc) : Sub(fc, g);
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(auto m, AppendGpuModelBuilder(ctx, {diff}));
+    ml_drift::GpuModel gm;
+    ASSERT_OK(builder.GetGpuModel({m.at(g.GetRaw()).id, m.at(inp.GetRaw()).id},
+                                  {m.at(diff.GetRaw()).id}, &gm));
+    if (gate_first) {
+      EXPECT_EQ(gm.nodes.size(), 2);
+    } else {
+      ASSERT_EQ(gm.nodes.size(), 1);
+      EXPECT_THAT(gm.nodes[0].name, HasSubstr("sub"));
+    }
+  }
+
+  // Multi-consumer fan-out on `scaled` prevents `Add` from merging into FC.
+  {
+    MlDriftBuildContext ctx;
+    ml_drift::GpuModelBuilder builder(env_.device().GetInfo(), {},
+                                      ml_drift::CalculationsPrecision::kF32,
+                                      ml_drift::TensorStorageType::kBuffer);
+    ctx.gpu_model_builder = &builder;
+    ctx.default_float_type = ml_drift::DataType::kFloat32;
+    TensorMLD r({.type = Type::kFP32, .shape = {1, 1, 64}});
+    TensorMLD g({.type = Type::kFP32, .shape = {1, 1, 1}});
+    TensorMLD inp({.type = Type::kFP32, .shape = {1, 1, 32}});
+    TensorMLD wt(
+        {.name = "fanout.weight", .type = Type::kFP32, .shape = {64, 32}});
+    ctx.graph_tensor_to_handle[wt.GetRaw()] = builder.AddConstantTensor(
+        CreateDummyFCWeight(builder, wt, ctx.default_float_type));
+    TensorMLD sc = Mul(FullyConnected(inp, wt), g);
+    TensorMLD sum = Add(r, sc);
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(auto m,
+                                    AppendGpuModelBuilder(ctx, {sc, sum}));
+    ml_drift::GpuModel gm;
+    ASSERT_OK(builder.GetGpuModel(
+        {m.at(r.GetRaw()).id, m.at(g.GetRaw()).id, m.at(inp.GetRaw()).id},
+        {m.at(sc.GetRaw()).id, m.at(sum.GetRaw()).id}, &gm));
+    EXPECT_GT(gm.nodes.size(), 1);
+  }
+
+  // Two-sided broadcast (`[1, 4, 1]` with `[1, 1, 64]`) stays on fallback.
+  {
+    MlDriftBuildContext ctx;
+    ml_drift::GpuModelBuilder builder(env_.device().GetInfo(), {},
+                                      ml_drift::CalculationsPrecision::kF32,
+                                      ml_drift::TensorStorageType::kBuffer);
+    ctx.gpu_model_builder = &builder;
+    ctx.default_float_type = ml_drift::DataType::kFloat32;
+    TensorMLD a({.type = Type::kFP32, .shape = {1, 4, 1}});
+    TensorMLD inp({.type = Type::kFP32, .shape = {1, 1, 32}});
+    TensorMLD wt(
+        {.name = "twoside.weight", .type = Type::kFP32, .shape = {64, 32}});
+    ctx.graph_tensor_to_handle[wt.GetRaw()] = builder.AddConstantTensor(
+        CreateDummyFCWeight(builder, wt, ctx.default_float_type));
+    TensorMLD prod = Mul(FullyConnected(inp, wt), a);
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(auto m, AppendGpuModelBuilder(ctx, {prod}));
+    ml_drift::GpuModel gm;
+    ASSERT_OK(builder.GetGpuModel({m.at(a.GetRaw()).id, m.at(inp.GetRaw()).id},
+                                  {m.at(prod.GetRaw()).id}, &gm));
+    EXPECT_GT(gm.nodes.size(), 1);
   }
 }
 
