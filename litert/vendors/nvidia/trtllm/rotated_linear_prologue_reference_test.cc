@@ -599,5 +599,238 @@ TEST(RotatedLinearPrologueReferenceTest,
   }
 }
 
+// An orthogonal matrix [n, n]: random rows made orthonormal one after the
+// other, in double.
+std::vector<float> MakeOrthogonalMatrix(int32_t n, uint32_t seed) {
+  DeterministicRng rng(seed);
+  std::vector<double> a(static_cast<size_t>(n) * n);
+  for (double& value : a) {
+    // A sum of uniforms: near enough a normal for the rows to have no
+    // preferred direction.
+    value = rng.NextSigned() + rng.NextSigned() + rng.NextSigned();
+  }
+  for (int32_t r = 0; r < n; ++r) {
+    double* row = a.data() + static_cast<size_t>(r) * n;
+    for (int pass = 0; pass < 2; ++pass) {
+      for (int32_t p = 0; p < r; ++p) {
+        const double* other = a.data() + static_cast<size_t>(p) * n;
+        double dot = 0.0;
+        for (int32_t c = 0; c < n; ++c) dot += row[c] * other[c];
+        for (int32_t c = 0; c < n; ++c) row[c] -= dot * other[c];
+      }
+    }
+    double norm = 0.0;
+    for (int32_t c = 0; c < n; ++c) norm += row[c] * row[c];
+    norm = std::sqrt(norm);
+    for (int32_t c = 0; c < n; ++c) row[c] /= norm;
+  }
+  std::vector<float> out(a.size());
+  for (size_t i = 0; i < a.size(); ++i) out[i] = static_cast<float>(a[i]);
+  return out;
+}
+
+// The worst of the model's rows against the FP32 reference's, over the three
+// shapes of the tensor-core kernel a model has.
+struct ModelDeviation {
+  double rms = 0.0;
+  double max = 0.0;
+  double scale = 0.0;
+  double row_sum = 0.0;
+  int32_t zero_point = 0;
+  int64_t codes_differ = 0;
+  int64_t codes_far = 0;
+  int64_t elements = 0;
+  bool zero_rows_kept = true;
+};
+
+ModelDeviation MeasureTf32Model(bool split, bool toward_zero) {
+  struct Dims {
+    int32_t m;
+    int32_t d;
+    int32_t rows;
+  };
+  const Dims dims[] = {{64, 128, 12}, {64, 64, 24}, {32, 64, 48}};
+  ModelDeviation worst;
+  for (const Dims& dim : dims) {
+    const int32_t n = dim.m * dim.d;
+    const std::vector<float> rot_d = MakeOrthogonalMatrix(dim.d, 9700u + dim.d);
+    const std::vector<float> rot_m = MakeOrthogonalMatrix(dim.m, 9800u + dim.m);
+    const Shape shape = {1, n, dim.d, 1, kQuantMain, kEmitInteger};
+    DeterministicRng rng(9900u + n);
+    std::vector<uint16_t> x(static_cast<size_t>(n));
+    for (int32_t r = 0; r < dim.rows; ++r) {
+      const float amplitude = r % 3 == 0 ? 3.0f : 1.0f;
+      for (int32_t k = 0; k < n; ++k) {
+        float value = (rng.NextSigned() + rng.NextSigned() + rng.NextSigned()) *
+                      amplitude;
+        if (r % 2 == 0 && k % 173 == 0) value *= 24.0f;  // outliers
+        if (r % 12 == 5) value = 0.0f;                   // a row of zeros
+        x[static_cast<size_t>(k)] = FloatToBf16Bits(value);
+      }
+      const std::vector<float> reference =
+          RotateRowInKernelOrder(x.data(), rot_d.data(), rot_m.data(), shape);
+      const std::vector<float> model = RotateRowTf32Model(
+          x.data(), rot_d.data(), rot_m.data(), shape, split, toward_zero);
+      const RowDeviation row =
+          DeviationOfRow(model.data(), reference.data(), n);
+      worst.rms = std::fmax(worst.rms, row.rms);
+      worst.max = std::fmax(worst.max, row.max);
+      worst.scale = std::fmax(worst.scale, row.scale);
+      worst.row_sum = std::fmax(worst.row_sum, row.row_sum);
+      worst.zero_point =
+          row.zero_point > worst.zero_point ? row.zero_point : worst.zero_point;
+      worst.codes_differ += row.codes_differ;
+      worst.codes_far += row.codes_far;
+      worst.elements += n;
+      worst.zero_rows_kept = worst.zero_rows_kept && row.zero_row_kept;
+    }
+  }
+  return worst;
+}
+
+TEST(RotatedLinearPrologueReferenceTest, Tf32HalvesSplitAnOperand) {
+  // hi keeps 11 significant bits, rounding half away from zero; the halves
+  // give the operand back to 2^-22 of it, exactly when it has no more than
+  // 22 significant bits.
+  EXPECT_EQ(Tf32Hi(1.0f), 1.0f);
+  EXPECT_EQ(Tf32Lo(1.0f), 0.0f);
+  EXPECT_EQ(Tf32Hi(-0.125f), -0.125f);
+  EXPECT_EQ(Tf32Hi(0.0f), 0.0f);
+  EXPECT_EQ(Tf32Hi(1.0f + 1.0f / 1024.0f), 1.0f + 1.0f / 1024.0f);
+  EXPECT_EQ(Tf32Hi(1.0f + 1.0f / 2048.0f), 1.0f + 1.0f / 1024.0f);
+  EXPECT_EQ(Tf32Hi(-1.0f - 1.0f / 2048.0f), -1.0f - 1.0f / 1024.0f);
+  EXPECT_EQ(Tf32Hi(1.0f + 1.0f / 4096.0f), 1.0f);
+  EXPECT_EQ(FloatBits(Tf32Hi(-0.0f)), 0x80000000u);
+  // Non-finite values keep their class (A6): 0x7FFFFFFF must remain NaN rather
+  // than overflowing into -0.0.
+  auto bits_to_float = [](uint32_t b) {
+    float v = 0.0f;
+    std::memcpy(&v, &b, sizeof(v));
+    return v;
+  };
+  EXPECT_TRUE(std::isnan(Tf32Hi(bits_to_float(0x7FC00000u))));
+  EXPECT_TRUE(std::isnan(Tf32Hi(bits_to_float(0x7FFFFFFFu))));
+  EXPECT_TRUE(std::isnan(Tf32Hi(bits_to_float(0x7F800001u))));
+  EXPECT_TRUE(std::isnan(Tf32Hi(bits_to_float(0xFFFFFFFFu))));
+  EXPECT_EQ(FloatBits(Tf32Hi(bits_to_float(0x7F800000u))), 0x7F800000u);
+  EXPECT_EQ(FloatBits(Tf32Hi(bits_to_float(0xFF800000u))), 0xFF800000u);
+  // Max normal rounds up to +inf/-inf under half-away.
+  EXPECT_EQ(FloatBits(Tf32Hi(bits_to_float(0x7F7FFFFFu))), 0x7F800000u);
+  EXPECT_EQ(FloatBits(Tf32Hi(bits_to_float(0xFF7FFFFFu))), 0xFF800000u);
+  // BF16 values have 8 significant bits: hi is the value.
+  DeterministicRng rng(9600u);
+  for (int i = 0; i < 1000; ++i) {
+    const float bf16 =
+        Bf16BitsToFloat(FloatToBf16Bits(rng.NextSigned() * 100.0f));
+    EXPECT_EQ(Tf32Hi(bf16), bf16);
+    EXPECT_EQ(Tf32Lo(bf16), 0.0f);
+    const float value = rng.NextSigned() * 3.0f + rng.NextSigned() * 1e-3f;
+    const float hi = Tf32Hi(value);
+    const float lo = Tf32Lo(value);
+    EXPECT_EQ(FloatBits(hi) & 0x1FFFu, 0u);
+    EXPECT_EQ(FloatBits(lo) & 0x1FFFu, 0u);
+    EXPECT_LE(std::fabs(value - hi), std::fabs(value) / 2048.0f);
+    EXPECT_LE(std::fabs(static_cast<double>(value) - hi - lo),
+              std::fabs(static_cast<double>(value)) / 4194304.0);
+    // 22 significant bits: the halves are the value.
+    const float short_value = Tf32Hi(value) + Tf32Lo(value);
+    EXPECT_EQ(Tf32Hi(short_value) + Tf32Lo(short_value), short_value);
+  }
+}
+
+TEST(RotatedLinearPrologueReferenceTest, Tf32SplitModelMeetsBounds) {
+  // The bounds the tensor-core rotation is held to on a device leave the
+  // model of its arithmetic a factor of five, whether a step's sum is
+  // rounded to nearest or toward zero.
+  constexpr double kMargin = 5.0;
+  for (const bool toward_zero : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "toward_zero=" << toward_zero);
+    const ModelDeviation worst = MeasureTf32Model(/*split=*/true, toward_zero);
+    EXPECT_LE(worst.rms * kMargin, kTcMaxRowRms);
+    EXPECT_LE(worst.max * kMargin, kTcMaxRowMax);
+    EXPECT_LE(worst.scale * kMargin, kTcMaxScale);
+    EXPECT_LE(worst.row_sum * kMargin, kTcMaxRowSum);
+    EXPECT_LE(worst.zero_point, 1);
+    EXPECT_EQ(worst.codes_far, 0);
+    EXPECT_LE(static_cast<double>(worst.codes_differ) * kMargin,
+              kTcMaxCodesDiffer * static_cast<double>(worst.elements));
+    EXPECT_TRUE(worst.zero_rows_kept);
+    EXPECT_GE(worst.elements, 250000);
+  }
+}
+
+TEST(RotatedLinearPrologueReferenceTest, SinglePassTf32ModelViolatesBounds) {
+  // Without the lo products (operands rounded to TF32 once) the rows are past
+  // the bound by more than a factor of ten: why the kernel multiplies them.
+  for (const bool toward_zero : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "toward_zero=" << toward_zero);
+    const ModelDeviation worst = MeasureTf32Model(/*split=*/false, toward_zero);
+    EXPECT_GE(worst.rms, 10.0 * kTcMaxRowRms);
+    EXPECT_GE(static_cast<double>(worst.codes_differ),
+              10.0 * kTcMaxCodesDiffer * static_cast<double>(worst.elements));
+  }
+}
+
+TEST(RotatedLinearPrologueReferenceTest, Tf32ModelIsExactWhereItsSumsAre) {
+  // Signed permutations: every sum is one value of x, with its sign. Entries
+  // of +-1/8 and +-1/1024 over small integers: every partial sum is exact in
+  // FP32 in any order. The model then gives the FP32 chains' values, as the
+  // kernel must.
+  constexpr int32_t kD = 32;
+  constexpr int32_t kM = 16;
+  constexpr int32_t kInput = kD * kM;
+  DeterministicRng rng(9950u);
+  std::vector<float> perm_d(static_cast<size_t>(kD) * kD, 0.0f);
+  std::vector<float> perm_m(static_cast<size_t>(kM) * kM, 0.0f);
+  for (int32_t r = 0; r < kD; ++r) {
+    perm_d[static_cast<size_t>(r) * kD + (r * 7 + 3) % kD] =
+        rng.NextSigned() < 0.0f ? -1.0f : 1.0f;
+  }
+  for (int32_t r = 0; r < kM; ++r) {
+    perm_m[static_cast<size_t>(r) * kM + (r * 5 + 1) % kM] =
+        rng.NextSigned() < 0.0f ? -1.0f : 1.0f;
+  }
+  std::vector<float> dyadic_d(perm_d.size());
+  std::vector<float> dyadic_m(perm_m.size());
+  for (float& value : dyadic_d) {
+    const float magnitude = rng.NextSigned() < 0.0f ? 0.125f : 1.0f / 1024.0f;
+    value = rng.NextSigned() < 0.0f ? -magnitude : magnitude;
+  }
+  for (float& value : dyadic_m) {
+    value = rng.NextSigned() < 0.0f ? -0.125f : 0.125f;
+  }
+  std::vector<uint16_t> x(static_cast<size_t>(kInput));
+  std::vector<uint16_t> integers(static_cast<size_t>(kInput));
+  for (int32_t k = 0; k < kInput; ++k) {
+    x[static_cast<size_t>(k)] = FloatToBf16Bits(rng.NextSigned() * 5.0f);
+    integers[static_cast<size_t>(k)] =
+        FloatToBf16Bits(std::round(rng.NextSigned() * 15.0f));
+  }
+  const Shape shape = {1, kInput, kD, 1, kQuantMain, kEmitInteger};
+  for (const bool toward_zero : {false, true}) {
+    const std::vector<float> permuted = RotateRowTf32Model(
+        x.data(), perm_d.data(), perm_m.data(), shape, true, toward_zero);
+    const std::vector<float> permuted_ref =
+        RotateRowInKernelOrder(x.data(), perm_d.data(), perm_m.data(), shape);
+    const std::vector<float> dyadic =
+        RotateRowTf32Model(integers.data(), dyadic_d.data(), dyadic_m.data(),
+                           shape, true, toward_zero);
+    const std::vector<float> dyadic_ref = RotateRowInKernelOrder(
+        integers.data(), dyadic_d.data(), dyadic_m.data(), shape);
+    size_t lo_used = 0;
+    for (int32_t k = 0; k < kInput; ++k) {
+      EXPECT_EQ(permuted[k], permuted_ref[k]) << "k=" << k;
+      EXPECT_EQ(dyadic[k], dyadic_ref[k]) << "k=" << k;
+    }
+    // The dyadic rows need the lo half of stage d's results: some of them
+    // have more than TF32's 11 bits.
+    const Shape one_stage = {1, kInput, kD, 0, kQuantMain, kEmitInteger};
+    const std::vector<float> y = RotateRowInKernelOrder(
+        integers.data(), dyadic_d.data(), nullptr, one_stage);
+    for (const float value : y) lo_used += Tf32Lo(value) != 0.0f ? 1 : 0;
+    EXPECT_GT(lo_used, 0u);
+  }
+}
+
 }  // namespace
 }  // namespace litert::nvidia::rotated_linear_prologue_reference

@@ -556,6 +556,184 @@ inline CodesOutput RunUnrotatedCodes(int32_t rows, int32_t input_size,
   return out;
 }
 
+// The arithmetic of the tensor-core rotation of
+// LiteRtNvidiaLaunchRotatedLinearPrologueCodes (rotated_linear_prologue.h),
+// modeled: what its results are up to how a tensor core rounds a step.
+
+// The TF32 halves of an FP32 operand: v rounded to 11 significant bits, half
+// away from zero, and what is left of it rounded the same way. Non-finite
+// values (exponent all ones) keep their value, matching cvt.rna.tf32.f32.
+inline float Tf32Hi(float v) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &v, sizeof(bits));
+  if ((bits & 0x7F800000u) == 0x7F800000u) return v;
+  bits = (bits + 0x1000u) & 0xFFFFE000u;
+  std::memcpy(&v, &bits, sizeof(bits));
+  return v;
+}
+inline float Tf32Lo(float v) { return Tf32Hi(v - Tf32Hi(v)); }
+
+// One tensor-core step in the model: the accumulator plus eight products,
+// each exact, rounded once to FP32, to nearest or toward zero. The hardware's
+// rounding of a step is not specified; these are two it may be near.
+inline float Tf32ModelStep(double sum, bool toward_zero) {
+  float rounded = static_cast<float>(sum);
+  if (toward_zero && std::fabs(static_cast<double>(rounded)) > std::fabs(sum)) {
+    rounded = std::nextafter(rounded, 0.0f);
+  }
+  return rounded;
+}
+
+// The model's rotated row of one BF16 input row (shape.d > 0; shape.quant is
+// not read). Stage d adds, for each 8 input dims in turn, the products of x
+// with hi(rot_d) and then with lo(rot_d); stage m adds, for each 8 rows in
+// turn, hi(rot_m) hi(y), then hi(rot_m) lo(y), then lo(rot_m) hi(y). Without
+// `split` only the hi products are there: single-pass TF32.
+inline std::vector<float> RotateRowTf32Model(const uint16_t* x_row_bf16,
+                                             const float* rot_d,
+                                             const float* rot_m,
+                                             const Shape& shape, bool split,
+                                             bool toward_zero) {
+  const int32_t n = shape.input_size;
+  const int32_t d = shape.d;
+  const int32_t m = n / d;
+  std::vector<float> x(static_cast<size_t>(n));
+  for (int32_t k = 0; k < n; ++k) {
+    x[static_cast<size_t>(k)] = Bf16BitsToFloat(x_row_bf16[k]);
+  }
+  std::vector<float> y(static_cast<size_t>(n));
+  for (int32_t b = 0; b < m; ++b) {
+    const float* in = x.data() + static_cast<size_t>(b) * d;
+    for (int32_t o = 0; o < d; ++o) {
+      const float* rot_row = rot_d + static_cast<size_t>(o) * d;
+      float acc = 0.0f;
+      for (int32_t step = 0; step < d; step += 8) {
+        double sum = acc;
+        for (int32_t i = step; i < step + 8; ++i) {
+          sum += static_cast<double>(in[i]) *
+                 static_cast<double>(Tf32Hi(rot_row[i]));
+        }
+        acc = Tf32ModelStep(sum, toward_zero);
+        if (split) {
+          sum = acc;
+          for (int32_t i = step; i < step + 8; ++i) {
+            sum += static_cast<double>(in[i]) *
+                   static_cast<double>(Tf32Lo(rot_row[i]));
+          }
+          acc = Tf32ModelStep(sum, toward_zero);
+        }
+      }
+      y[static_cast<size_t>(b) * d + o] = acc;
+    }
+  }
+  if (shape.two_stage == 0) {
+    return y;
+  }
+  std::vector<float> z(static_cast<size_t>(n));
+  for (int32_t p = 0; p < m; ++p) {
+    const float* rot_row = rot_m + static_cast<size_t>(p) * m;
+    for (int32_t j = 0; j < d; ++j) {
+      float acc = 0.0f;
+      for (int32_t step = 0; step < m; step += 8) {
+        double sum = acc;
+        for (int32_t k = step; k < step + 8; ++k) {
+          sum += static_cast<double>(Tf32Hi(rot_row[k])) *
+                 static_cast<double>(Tf32Hi(y[static_cast<size_t>(k) * d + j]));
+        }
+        acc = Tf32ModelStep(sum, toward_zero);
+        if (split) {
+          sum = acc;
+          for (int32_t k = step; k < step + 8; ++k) {
+            sum +=
+                static_cast<double>(Tf32Hi(rot_row[k])) *
+                static_cast<double>(Tf32Lo(y[static_cast<size_t>(k) * d + j]));
+          }
+          acc = Tf32ModelStep(sum, toward_zero);
+          sum = acc;
+          for (int32_t k = step; k < step + 8; ++k) {
+            sum +=
+                static_cast<double>(Tf32Lo(rot_row[k])) *
+                static_cast<double>(Tf32Hi(y[static_cast<size_t>(k) * d + j]));
+          }
+          acc = Tf32ModelStep(sum, toward_zero);
+        }
+      }
+      z[static_cast<size_t>(p) * d + j] = acc;
+    }
+  }
+  return z;
+}
+
+// How far a rotated row and what is quantized from it are from a reference
+// row's, in the terms the tensor-core rotation is held to.
+struct RowDeviation {
+  double rms = 0.0;           // rms(z - ref) / rms(ref)
+  double max = 0.0;           // max |z - ref| / max |ref|
+  double max_abs = 0.0;       // max |z - ref|
+  double cosine = 1.0;        // of z and ref
+  double scale = 0.0;         // |scale - ref scale| / ref scale
+  double row_sum = 0.0;       // |row_sum - ref row_sum| / sum |ref|
+  int32_t zero_point = 0;     // |zp - ref zp|
+  int32_t codes_differ = 0;   // elements whose q - zp differ
+  int32_t codes_far = 0;      // by more than one
+  bool zero_row_kept = true;  // a zero reference row is exactly zero
+};
+
+inline RowDeviation DeviationOfRow(const float* z, const float* ref,
+                                   int32_t count) {
+  RowDeviation out;
+  double error2 = 0.0;
+  double ref2 = 0.0;
+  double z2 = 0.0;
+  double dot = 0.0;
+  double ref_max = 0.0;
+  double ref_abs_sum = 0.0;
+  bool z_zero = true;
+  for (int32_t i = 0; i < count; ++i) {
+    const double e = static_cast<double>(z[i]) - static_cast<double>(ref[i]);
+    error2 += e * e;
+    ref2 += static_cast<double>(ref[i]) * ref[i];
+    z2 += static_cast<double>(z[i]) * z[i];
+    dot += static_cast<double>(z[i]) * ref[i];
+    out.max_abs = std::fmax(out.max_abs, std::fabs(e));
+    ref_max = std::fmax(ref_max, std::fabs(static_cast<double>(ref[i])));
+    ref_abs_sum += std::fabs(static_cast<double>(ref[i]));
+    z_zero = z_zero && z[i] == 0.0f;
+  }
+  if (ref_max == 0.0) {
+    out.zero_row_kept = z_zero;
+    return out;
+  }
+  out.rms = std::sqrt(error2 / ref2);
+  out.max = out.max_abs / ref_max;
+  out.cosine = dot / std::sqrt(z2 * ref2);
+  const DynamicInt8 q = QuantizeDynamicInt8(z, count);
+  const DynamicInt8 q_ref = QuantizeDynamicInt8(ref, count);
+  out.scale = std::fabs(static_cast<double>(q.scale) - q_ref.scale) /
+              static_cast<double>(q_ref.scale);
+  out.zero_point =
+      static_cast<int32_t>(std::fabs(q.zero_point - q_ref.zero_point));
+  for (int32_t i = 0; i < count; ++i) {
+    const float diff = std::fabs(q.integers[static_cast<size_t>(i)] -
+                                 q_ref.integers[static_cast<size_t>(i)]);
+    out.codes_differ += diff != 0.0f ? 1 : 0;
+    out.codes_far += diff > 1.0f ? 1 : 0;
+  }
+  out.row_sum = std::fabs(static_cast<double>(RowSumInKernelOrder(z, count)) -
+                          RowSumInKernelOrder(ref, count)) /
+                ref_abs_sum;
+  return out;
+}
+
+// What the tensor-core rotation's rows must stay within, against the FP32
+// rows (DeviationOfRow's terms).
+inline constexpr double kTcMaxRowRms = 1e-5;
+inline constexpr double kTcMaxRowMax = 5e-5;
+inline constexpr double kTcMaxScale = 2e-5;
+inline constexpr double kTcMaxRowSum = 1e-5;
+inline constexpr double kTcMaxCodesDiffer = 5e-4;    // of the elements
+inline constexpr double kTcMaxZeroPointRows = 0.02;  // of the rows
+
 }  // namespace litert::nvidia::rotated_linear_prologue_reference
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_ROTATED_LINEAR_PROLOGUE_REFERENCE_H_

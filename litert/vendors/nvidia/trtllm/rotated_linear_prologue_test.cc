@@ -2061,5 +2061,1069 @@ TEST(RotatedLinearPrologueTest, PrologueCodesGraphCaptureFirstLaunch) {
   ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
 }
 
+// The rotation of LiteRtNvidiaLaunchRotatedLinearPrologueCodes on the tensor
+// cores.
+
+// Sets LiteRtNvidiaSetRotatedLinearPrologueTensorCoresForTest for a scope.
+class ScopedTensorCores {
+ public:
+  explicit ScopedTensorCores(int32_t enabled) {
+    LiteRtNvidiaSetRotatedLinearPrologueTensorCoresForTest(enabled);
+  }
+  ~ScopedTensorCores() {
+    LiteRtNvidiaSetRotatedLinearPrologueTensorCoresForTest(-1);
+  }
+  ScopedTensorCores(const ScopedTensorCores&) = delete;
+  ScopedTensorCores& operator=(const ScopedTensorCores&) = delete;
+};
+
+// Sets LiteRtNvidiaSetRotatedLinearPrologueTensorCoreBlocksForTest for a
+// scope.
+class ScopedTensorCoreBlocks {
+ public:
+  explicit ScopedTensorCoreBlocks(int32_t blocks) {
+    LiteRtNvidiaSetRotatedLinearPrologueTensorCoreBlocksForTest(blocks);
+  }
+  ~ScopedTensorCoreBlocks() {
+    LiteRtNvidiaSetRotatedLinearPrologueTensorCoreBlocksForTest(0);
+  }
+  ScopedTensorCoreBlocks(const ScopedTensorCoreBlocks&) = delete;
+  ScopedTensorCoreBlocks& operator=(const ScopedTensorCoreBlocks&) = delete;
+};
+
+// The shapes the tensor-core kernel takes: the three two-stage shapes a
+// model's prefill groups have.
+struct TcDims {
+  int32_t input_size;
+  int32_t d;
+  int32_t two_stage;
+};
+constexpr TcDims kTcDims[] = {{8192, 128, 1}, {4096, 64, 1}, {2048, 64, 1}};
+
+LiteRtNvidiaRotatedLinearPrologueShape TcShape(const TcDims& dims,
+                                               int32_t rows) {
+  return {rows,
+          dims.input_size,
+          dims.d,
+          dims.two_stage,
+          kLiteRtNvidiaRotatedLinearQuantMain,
+          kLiteRtNvidiaRotatedLinearEmitInteger};
+}
+
+// Whether the device runs the tensor-core kernel on every shape of kTcDims.
+bool HaveTensorCores() {
+  if (!HaveGpu()) return false;
+  const ScopedTensorCores on(1);
+  for (const TcDims& dims : kTcDims) {
+    const LiteRtNvidiaRotatedLinearPrologueShape shape = TcShape(dims, 128);
+    if (!LiteRtNvidiaRotatedLinearPrologueUsesTensorCores(&shape)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+#define SKIP_WITHOUT_TENSOR_CORES()                                          \
+  if (!HaveTensorCores()) {                                                  \
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer and 99 KB of " \
+                    "shared memory per block.";                              \
+  }
+
+// Uniform integers from a seed, for the tests' matrices.
+class IntRng {
+ public:
+  explicit IntRng(uint32_t seed) : state_(seed * 2654435761u + 0x9e3779b9u) {
+    if (state_ == 0) state_ = 1;
+  }
+  uint32_t Next() {
+    state_ ^= state_ << 13;
+    state_ ^= state_ >> 17;
+    state_ ^= state_ << 5;
+    return state_;
+  }
+  // Uniform in [0, bound).
+  int32_t Below(int32_t bound) {
+    return static_cast<int32_t>(Next() % static_cast<uint32_t>(bound));
+  }
+  float Sign() { return (Next() & 0x100u) != 0 ? -1.0f : 1.0f; }
+
+ private:
+  uint32_t state_;
+};
+
+// A permutation matrix [n, n] with signs: one entry of +-1 in every row and
+// column.
+std::vector<float> MakeSignedPermutation(int32_t n, uint32_t seed) {
+  IntRng rng(seed);
+  std::vector<int32_t> columns(static_cast<size_t>(n));
+  for (int32_t i = 0; i < n; ++i) columns[i] = i;
+  for (int32_t i = n - 1; i > 0; --i) {
+    std::swap(columns[i], columns[rng.Below(i + 1)]);
+  }
+  std::vector<float> mat(static_cast<size_t>(n) * n, 0.0f);
+  for (int32_t r = 0; r < n; ++r) {
+    mat[static_cast<size_t>(r) * n + columns[r]] = rng.Sign();
+  }
+  return mat;
+}
+
+// A dense matrix [n, n] of entries +-2^-3, or with `fine` of +-2^-3 and
+// +-2^-10 in equal parts.
+std::vector<float> MakeDyadicMatrix(int32_t n, bool fine, uint32_t seed) {
+  IntRng rng(seed);
+  std::vector<float> mat(static_cast<size_t>(n) * n);
+  for (float& value : mat) {
+    const float magnitude = fine && rng.Below(2) == 0 ? 1.0f / 1024.0f : 0.125f;
+    value = rng.Sign() * magnitude;
+  }
+  return mat;
+}
+
+// A dense matrix [n, n] of entries uniform in +-1/sqrt(n).
+std::vector<float> MakeUniformMatrix(int32_t n, uint32_t seed) {
+  DeterministicRng rng(seed);
+  std::vector<float> mat(static_cast<size_t>(n) * n);
+  const float spread = 1.0f / std::sqrt(static_cast<float>(n));
+  for (float& value : mat) value = rng.NextSigned() * spread;
+  return mat;
+}
+
+std::vector<float> MakeIdentityMatrix(int32_t n) {
+  std::vector<float> mat(static_cast<size_t>(n) * n, 0.0f);
+  for (int32_t r = 0; r < n; ++r) mat[static_cast<size_t>(r) * n + r] = 1.0f;
+  return mat;
+}
+
+// Rows of integers in [-limit, limit], as BF16.
+std::vector<uint16_t> MakeIntegerRows(int32_t rows, int32_t input_size,
+                                      int32_t limit, uint32_t seed) {
+  IntRng rng(seed);
+  std::vector<uint16_t> x(static_cast<size_t>(rows) * input_size);
+  for (int32_t r = 0; r < rows; ++r) {
+    for (int32_t k = 0; k < input_size; ++k) {
+      const int32_t value = r % 12 == 1 ? 0 : rng.Below(2 * limit + 1) - limit;
+      x[static_cast<size_t>(r) * input_size + k] =
+          ref::FloatToBf16Bits(static_cast<float>(value));
+    }
+  }
+  return x;
+}
+
+// The codes, offsets, scales and sums a launch stored against those the host
+// quantizer gives for the rotated rows the launch itself reported.
+void ExpectQuantizerExactOnOwnRows(const CodesRun& got, int32_t rows,
+                                   int32_t input_size) {
+  ASSERT_EQ(got.rotated.size(), static_cast<size_t>(rows) * input_size);
+  ASSERT_FALSE(got.row_sum.empty());
+  const ref::CodesOutput own =
+      ref::CodesOfRows(got.rotated.data(), rows, input_size);
+  CodesRun without_rows = got;
+  without_rows.rotated.clear();
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectCodesEqual(own, without_rows, rows, input_size));
+}
+
+// The tensor-core rows `got` (codes, offsets, scales, sums and rotated rows
+// of a launch) against the FP32 rows `fp32` of the same launch otherwise,
+// within the bounds the tensor-core rotation is held to.
+void ExpectWithinTcBounds(const CodesRun& got, const CodesRun& fp32,
+                          int32_t rows, int32_t input_size,
+                          bool expect_some_difference) {
+  ASSERT_EQ(got.rotated.size(), static_cast<size_t>(rows) * input_size);
+  ASSERT_EQ(fp32.rotated.size(), got.rotated.size());
+  int64_t codes_differ = 0;
+  int64_t rows_zero_point_differs = 0;
+  size_t rows_bits_differ = 0;
+  ref::RowDeviation worst;
+  for (int32_t r = 0; r < rows; ++r) {
+    const float* z = got.rotated.data() + static_cast<size_t>(r) * input_size;
+    const float* reference =
+        fp32.rotated.data() + static_cast<size_t>(r) * input_size;
+    const ref::RowDeviation row = ref::DeviationOfRow(z, reference, input_size);
+    ASSERT_TRUE(row.zero_row_kept) << "row " << r;
+    ASSERT_LE(row.rms, ref::kTcMaxRowRms) << "row " << r;
+    ASSERT_LE(row.max, ref::kTcMaxRowMax) << "row " << r;
+    ASSERT_EQ(row.codes_far, 0) << "row " << r;
+    ASSERT_LE(row.zero_point, 1) << "row " << r;
+    ASSERT_LE(row.scale, ref::kTcMaxScale) << "row " << r;
+    ASSERT_LE(row.row_sum, ref::kTcMaxRowSum) << "row " << r;
+    // On rows of values of the order of one, the absolute floor too.
+    double largest = 0.0;
+    for (int32_t k = 0; k < input_size; ++k) {
+      largest =
+          std::fmax(largest, std::fabs(static_cast<double>(reference[k])));
+    }
+    if (largest > 0.0 && largest <= 20.0) {
+      ASSERT_LE(row.max_abs, 1e-3) << "row " << r;
+      ASSERT_GE(row.cosine, 0.99999) << "row " << r;
+    }
+    codes_differ += row.codes_differ;
+    rows_zero_point_differs += row.zero_point != 0 ? 1 : 0;
+    worst.rms = std::fmax(worst.rms, row.rms);
+    worst.max = std::fmax(worst.max, row.max);
+    worst.scale = std::fmax(worst.scale, row.scale);
+    worst.row_sum = std::fmax(worst.row_sum, row.row_sum);
+    rows_bits_differ +=
+        std::memcmp(z, reference, static_cast<size_t>(input_size) * 4) != 0 ? 1
+                                                                            : 0;
+    // What the launch stored is what the quantizer gives for these rows.
+    ASSERT_EQ(
+        std::fabs(static_cast<double>(got.row_offset[r]) - fp32.row_offset[r]),
+        static_cast<double>(row.zero_point))
+        << "row " << r;
+  }
+  // Exact bit fingerprint of rotated_fp32 (two independent 64-bit hashes over
+  // raw float bits) for step-by-step bit-identity checks across P0/P1/P2/P3.
+  uint64_t h1 = 14695981039346656037ull;
+  uint64_t h2 = 0x9E3779B97F4A7C15ull;
+  for (const float v : got.rotated) {
+    const uint32_t b = FloatBits(v);
+    h1 ^= b;
+    h1 *= 1099511628211ull;
+    h2 ^= b + 0x9E3779B97F4A7C15ull + (h2 << 6) + (h2 >> 2);
+  }
+  const double elements = static_cast<double>(rows) * input_size;
+  // What was measured, for the record: the bounds are several times these.
+  std::printf(
+      "[tensor cores vs FP32] rows=%d I=%d: worst row rms %.2e (bound %.0e), "
+      "max %.2e (%.0e), scale %.2e (%.0e), row sum %.2e (%.0e); codes "
+      "differing %.2e of the elements (%.0e), zero points in %d of the "
+      "rows; fp32_hash=%08x%08x%08x%08x\n",
+      rows, input_size, worst.rms, ref::kTcMaxRowRms, worst.max,
+      ref::kTcMaxRowMax, worst.scale, ref::kTcMaxScale, worst.row_sum,
+      ref::kTcMaxRowSum, static_cast<double>(codes_differ) / elements,
+      ref::kTcMaxCodesDiffer, static_cast<int>(rows_zero_point_differs),
+      static_cast<uint32_t>(h1 >> 32), static_cast<uint32_t>(h1),
+      static_cast<uint32_t>(h2 >> 32), static_cast<uint32_t>(h2));
+  EXPECT_LE(static_cast<double>(codes_differ),
+            ref::kTcMaxCodesDiffer * elements);
+  EXPECT_LE(static_cast<double>(rows_zero_point_differs),
+            ref::kTcMaxZeroPointRows * rows);
+  if (expect_some_difference) {
+    // Dense rotations do not come out of two arithmetics with the same
+    // bits: were the rows the FP32 kernel's, the tensor cores did not run.
+    EXPECT_GT(rows_bits_differ, 0u);
+  }
+}
+
+// A codes launch with math == Auto, the tensor cores on.
+void RunCodesOnTensorCores(const LiteRtNvidiaRotatedLinearPrologueShape& shape,
+                           const CodesDevice& device, bool want_sum,
+                           bool want_rotated, CodesRun* run) {
+  const ScopedTensorCores on(1);
+  ASSERT_TRUE(LiteRtNvidiaRotatedLinearPrologueUsesTensorCores(&shape));
+  ASSERT_NO_FATAL_FAILURE(RunCodes(shape, device, want_sum, want_rotated,
+                                   kLiteRtNvidiaRotatedLinearCodesMathAuto,
+                                   run));
+}
+
+TEST(RotatedLinearPrologueTest, TcSwitchAndShapesContract) {
+  const LiteRtNvidiaRotatedLinearPrologueShape wide = TcShape(kTcDims[0], 128);
+  {
+    // Off whatever the device: nothing of it is asked.
+    const ScopedTensorCores off(0);
+    EXPECT_FALSE(LiteRtNvidiaRotatedLinearPrologueUsesTensorCores(&wide));
+    EXPECT_FALSE(LiteRtNvidiaRotatedLinearPrologueUsesTensorCores(nullptr));
+  }
+  if (!HaveTensorCores()) return;
+  const ScopedTensorCores on(1);
+  for (const TcDims& dims : kTcDims) {
+    const LiteRtNvidiaRotatedLinearPrologueShape shape = TcShape(dims, 1024);
+    EXPECT_TRUE(LiteRtNvidiaRotatedLinearPrologueUsesTensorCores(&shape))
+        << "I=" << dims.input_size << " d=" << dims.d;
+  }
+  struct Other {
+    const char* what;
+    TcDims dims;
+    int32_t rows;
+  };
+  const Other others[] = {
+      {"input below 2048", {1024, 32, 1}, 128},
+      {"d = 16", {2048, 16, 1}, 128},
+      {"d = 256", {8192, 256, 1}, 128},
+      {"m % 16 != 0", {2560, 64, 1}, 128},
+      {"m not a power of two", {3072, 64, 1}, 128},
+      {"two stages of m > 64", {8192, 64, 1}, 128},
+      {"unlisted two-stage (4096, 128)", {4096, 128, 1}, 128},
+      {"unlisted two-stage (2048, 32)", {2048, 32, 1}, 128},
+      {"one-stage (8192, 128)", {8192, 128, 0}, 128},
+      {"one-stage (2048, 64)", {2048, 64, 0}, 128},
+      {"rows not a multiple of 128", {2048, 64, 1}, 64},
+      {"unrotated", {2048, 0, 0}, 128},
+  };
+  for (const Other& other : others) {
+    const LiteRtNvidiaRotatedLinearPrologueShape shape =
+        TcShape(other.dims, other.rows);
+    EXPECT_FALSE(LiteRtNvidiaRotatedLinearPrologueUsesTensorCores(&shape))
+        << other.what;
+  }
+}
+
+TEST(RotatedLinearPrologueTest, TcSignedPermutationRotationsBitExact) {
+  SKIP_WITHOUT_TENSOR_CORES();
+  // Every sum of a signed permutation is one value of x with its sign, so
+  // the tensor-core kernel's rows are the FP32 chains', bit for bit: which
+  // lane holds which element of a product, the staging of rot_d, the stages
+  // in place and the emit are all there is to get wrong.
+  for (const TcDims& dims : kTcDims) {
+    const int32_t m = dims.input_size / dims.d;
+    const std::vector<float> rot_d =
+        MakeSignedPermutation(dims.d, 7100u + dims.d);
+    const std::vector<float> rot_m = dims.two_stage != 0
+                                         ? MakeSignedPermutation(m, 7200u + m)
+                                         : std::vector<float>{};
+    const std::vector<uint16_t> base =
+        MakeCodesRows(kCodesRowPeriod, dims.input_size, 7300u + dims.d);
+    const ref::Shape base_shape = {kCodesRowPeriod, dims.input_size,
+                                   dims.d,          dims.two_stage,
+                                   ref::kQuantMain, ref::kEmitInteger};
+    const ref::CodesOutput base_expected =
+        ref::RunPrologueCodes(base_shape, base.data(), rot_d.data(),
+                              dims.two_stage != 0 ? rot_m.data() : nullptr);
+    const ref::CodesOutput base_unrotated =
+        ref::RunUnrotatedCodes(kCodesRowPeriod, dims.input_size, base.data());
+    for (const int32_t rows : {128, 1024, 1152}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "rows=" << rows << " I=" << dims.input_size
+                   << " d=" << dims.d << " two_stage=" << dims.two_stage);
+      const std::vector<uint16_t> x =
+          RepeatRows(base, kCodesRowPeriod, rows, dims.input_size);
+      const ref::CodesOutput expected =
+          RepeatCodes(base_expected, kCodesRowPeriod, rows, dims.input_size);
+      CodesDevice device;
+      ASSERT_NO_FATAL_FAILURE(
+          UploadCodesOperands(rows, dims.input_size, x, rot_d, rot_m, &device));
+      const LiteRtNvidiaRotatedLinearPrologueShape shape = TcShape(dims, rows);
+      for (const bool want_sum : {true, false}) {
+        CodesRun got;
+        ASSERT_NO_FATAL_FAILURE(RunCodesOnTensorCores(
+            shape, device, want_sum, /*want_rotated=*/false, &got));
+        ASSERT_NO_FATAL_FAILURE(
+            ExpectCodesEqual(expected, got, rows, dims.input_size));
+      }
+      // With the unrotated key, which is exact whatever the rotation.
+      {
+        const ScopedTensorCores on(1);
+        const ref::CodesOutput expected_unrotated =
+            RepeatCodes(base_unrotated, kCodesRowPeriod, rows, dims.input_size);
+        UnrotatedDevice unrotated;
+        ASSERT_NO_FATAL_FAILURE(AllocateUnrotated(device, &unrotated));
+        CodesRun got_rotated;
+        CodesRun got_unrotated;
+        ASSERT_NO_FATAL_FAILURE(
+            RunCodesWithUnrotated(shape, device, unrotated, /*want_sum=*/true,
+                                  /*want_unrotated_sum=*/true,
+                                  kLiteRtNvidiaRotatedLinearCodesMathAuto,
+                                  &got_rotated, &got_unrotated));
+        ASSERT_NO_FATAL_FAILURE(
+            ExpectCodesEqual(expected, got_rotated, rows, dims.input_size));
+        ASSERT_NO_FATAL_FAILURE(ExpectCodesEqual(
+            expected_unrotated, got_unrotated, rows, dims.input_size));
+      }
+    }
+  }
+}
+
+TEST(RotatedLinearPrologueTest, TcEveryShapeItTakesIsBitExactOnPermutations) {
+  SKIP_WITHOUT_TENSOR_CORES();
+  // The warps' shares of the rows and columns differ from shape to shape:
+  // every shape the kernel takes, by its own account, over signed
+  // permutations.
+  int shapes_run = 0;
+  for (const int32_t input_size : {2048, 4096, 8192}) {
+    for (const int32_t d : {32, 64, 128}) {
+      for (const int32_t two_stage : {0, 1}) {
+        const TcDims dims = {input_size, d, two_stage};
+        constexpr int32_t kRows = 128;
+        const LiteRtNvidiaRotatedLinearPrologueShape shape =
+            TcShape(dims, kRows);
+        {
+          const ScopedTensorCores on(1);
+          if (!LiteRtNvidiaRotatedLinearPrologueUsesTensorCores(&shape)) {
+            continue;
+          }
+        }
+        SCOPED_TRACE(::testing::Message() << "I=" << input_size << " d=" << d
+                                          << " two_stage=" << two_stage);
+        ++shapes_run;
+        const int32_t m = input_size / d;
+        const std::vector<float> rot_d = MakeSignedPermutation(d, 7150u + d);
+        const std::vector<float> rot_m =
+            two_stage != 0 ? MakeSignedPermutation(m, 7250u + m)
+                           : std::vector<float>{};
+        const std::vector<uint16_t> base =
+            MakeCodesRows(kCodesRowPeriod, input_size, 7350u + d + m);
+        const ref::Shape base_shape = {
+            kCodesRowPeriod, input_size,      d,
+            two_stage,       ref::kQuantMain, ref::kEmitInteger};
+        const ref::CodesOutput expected = RepeatCodes(
+            ref::RunPrologueCodes(base_shape, base.data(), rot_d.data(),
+                                  two_stage != 0 ? rot_m.data() : nullptr),
+            kCodesRowPeriod, kRows, input_size);
+        CodesDevice device;
+        ASSERT_NO_FATAL_FAILURE(UploadCodesOperands(
+            kRows, input_size,
+            RepeatRows(base, kCodesRowPeriod, kRows, input_size), rot_d, rot_m,
+            &device));
+        CodesRun got;
+        ASSERT_NO_FATAL_FAILURE(RunCodesOnTensorCores(
+            shape, device, /*want_sum=*/true, /*want_rotated=*/true, &got));
+        ASSERT_NO_FATAL_FAILURE(
+            ExpectCodesEqual(expected, got, kRows, input_size));
+      }
+    }
+  }
+  // The compile-time list of eligible two-stage shapes: (64, 128), (64, 64),
+  // (32, 64).
+  EXPECT_EQ(shapes_run, 3);
+}
+
+TEST(RotatedLinearPrologueTest, TcDyadicRotationsIntegerInputsBitExact) {
+  SKIP_WITHOUT_TENSOR_CORES();
+  // Entries of +-2^-3 over integers of at most 31: every partial sum of
+  // either stage is an exact FP32 value in any order, so the rows are the
+  // FP32 chains' although every product of the kernel takes part. With
+  // entries of +-2^-10 among rot_d's (and integers of at most 15, which keeps
+  // the sums within 24 bits), stage d's results have more bits than TF32
+  // holds: their lo halves take part too.
+  for (const bool fine : {false, true}) {
+    for (const TcDims& dims : kTcDims) {
+      const int32_t m = dims.input_size / dims.d;
+      SCOPED_TRACE(::testing::Message()
+                   << "fine=" << fine << " I=" << dims.input_size
+                   << " d=" << dims.d << " two_stage=" << dims.two_stage);
+      const std::vector<float> rot_d =
+          MakeDyadicMatrix(dims.d, fine, 7400u + dims.d);
+      const std::vector<float> rot_m =
+          dims.two_stage != 0 ? MakeDyadicMatrix(m, false, 7500u + m)
+                              : std::vector<float>{};
+      constexpr int32_t kRows = 128;
+      const std::vector<uint16_t> base = MakeIntegerRows(
+          kCodesRowPeriod, dims.input_size, fine ? 15 : 31, 7600u + dims.d);
+      const ref::Shape base_shape = {kCodesRowPeriod, dims.input_size,
+                                     dims.d,          dims.two_stage,
+                                     ref::kQuantMain, ref::kEmitInteger};
+      const ref::CodesOutput base_expected =
+          ref::RunPrologueCodes(base_shape, base.data(), rot_d.data(),
+                                dims.two_stage != 0 ? rot_m.data() : nullptr);
+      if (fine && dims.two_stage != 0) {
+        // The host's stage d results that do not fit TF32.
+        const ref::Shape stage_d = {1, dims.input_size, dims.d,
+                                    0, ref::kQuantMain, ref::kEmitInteger};
+        const std::vector<float> y = ref::RotateRowInKernelOrder(
+            base.data(), rot_d.data(), nullptr, stage_d);
+        size_t split = 0;
+        for (const float value : y) split += ref::Tf32Lo(value) != 0.0f ? 1 : 0;
+        EXPECT_GT(split, y.size() / 4);
+      }
+      const std::vector<uint16_t> x =
+          RepeatRows(base, kCodesRowPeriod, kRows, dims.input_size);
+      const ref::CodesOutput expected =
+          RepeatCodes(base_expected, kCodesRowPeriod, kRows, dims.input_size);
+      CodesDevice device;
+      ASSERT_NO_FATAL_FAILURE(UploadCodesOperands(kRows, dims.input_size, x,
+                                                  rot_d, rot_m, &device));
+      CodesRun got;
+      ASSERT_NO_FATAL_FAILURE(
+          RunCodesOnTensorCores(TcShape(dims, kRows), device, /*want_sum=*/true,
+                                /*want_rotated=*/true, &got));
+      // The rotated rows by value (a zero has no sign to compare), the rest
+      // by bits.
+      ASSERT_EQ(got.rotated.size(), expected.rotated.size());
+      for (size_t i = 0; i < expected.rotated.size(); ++i) {
+        ASSERT_EQ(got.rotated[i], expected.rotated[i])
+            << "row " << i / dims.input_size << " k " << i % dims.input_size;
+      }
+      got.rotated.clear();
+      ASSERT_NO_FATAL_FAILURE(
+          ExpectCodesEqual(expected, got, kRows, dims.input_size));
+    }
+  }
+}
+
+TEST(RotatedLinearPrologueTest, TcQuantizerIsExactOnItsOwnRows) {
+  SKIP_WITHOUT_TENSOR_CORES();
+  // Whatever the tensor cores made of a row, its range, scale, zero point,
+  // codes and sum are the host quantizer's on that row.
+  for (const TcDims& dims : kTcDims) {
+    const int32_t m = dims.input_size / dims.d;
+    const std::vector<float> rot_d =
+        MakeNonSymmetricMatrix(dims.d, 7700u + dims.d);
+    const std::vector<float> rot_m = dims.two_stage != 0
+                                         ? MakeUniformMatrix(m, 7800u + m)
+                                         : std::vector<float>{};
+    for (const int32_t rows : {128, 1024}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "rows=" << rows << " I=" << dims.input_size
+                   << " d=" << dims.d << " two_stage=" << dims.two_stage);
+      const std::vector<uint16_t> x =
+          MakeCodesRows(rows, dims.input_size, 7900u + dims.d + rows);
+      CodesDevice device;
+      ASSERT_NO_FATAL_FAILURE(
+          UploadCodesOperands(rows, dims.input_size, x, rot_d, rot_m, &device));
+      CodesRun got;
+      ASSERT_NO_FATAL_FAILURE(
+          RunCodesOnTensorCores(TcShape(dims, rows), device, /*want_sum=*/true,
+                                /*want_rotated=*/true, &got));
+      ASSERT_NO_FATAL_FAILURE(
+          ExpectQuantizerExactOnOwnRows(got, rows, dims.input_size));
+    }
+  }
+}
+
+TEST(RotatedLinearPrologueTest, TcRotationWithinBoundsOfFp32) {
+  SKIP_WITHOUT_TENSOR_CORES();
+  // Dense rotations: the tensor-core rows against the FP32 kernel's of the
+  // same launch otherwise (which PrologueCodesFp32MatchesReferenceBitForBit
+  // holds to the host reference), over at least four million elements a
+  // shape, and against the host's own FP32 rows on the first of them.
+  for (const TcDims& dims : kTcDims) {
+    const int32_t m = dims.input_size / dims.d;
+    const int32_t rows =
+        dims.input_size >= 8192 ? 512 : (dims.input_size >= 4096 ? 1024 : 2048);
+    for (const int kind : {0, 1}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "rows=" << rows << " I=" << dims.input_size
+                   << " d=" << dims.d << " two_stage=" << dims.two_stage
+                   << " kind=" << kind);
+      const std::vector<float> rot_d =
+          kind == 0 ? MakeUniformMatrix(dims.d, 8000u + dims.d)
+                    : MakeNonSymmetricMatrix(dims.d, 8100u + dims.d);
+      const std::vector<float> rot_m =
+          dims.two_stage == 0
+              ? std::vector<float>{}
+              : (kind == 0 ? MakeUniformMatrix(m, 8200u + m)
+                           : MakeNonSymmetricMatrix(m, 8300u + m));
+      const std::vector<uint16_t> x =
+          MakeCodesRows(rows, dims.input_size, 8400u + dims.d + kind);
+      CodesDevice device;
+      ASSERT_NO_FATAL_FAILURE(
+          UploadCodesOperands(rows, dims.input_size, x, rot_d, rot_m, &device));
+      const LiteRtNvidiaRotatedLinearPrologueShape shape = TcShape(dims, rows);
+      CodesRun fp32;
+      ASSERT_NO_FATAL_FAILURE(
+          RunCodes(shape, device, /*want_sum=*/true, /*want_rotated=*/true,
+                   kLiteRtNvidiaRotatedLinearCodesMathFp32, &fp32));
+      CodesRun got;
+      ASSERT_NO_FATAL_FAILURE(RunCodesOnTensorCores(
+          shape, device, /*want_sum=*/true, /*want_rotated=*/true, &got));
+      ASSERT_NO_FATAL_FAILURE(ExpectWithinTcBounds(
+          got, fp32, rows, dims.input_size, /*expect_some_difference=*/true));
+      ASSERT_NO_FATAL_FAILURE(
+          ExpectQuantizerExactOnOwnRows(got, rows, dims.input_size));
+      // The host's FP32 rows of the first rows: the FP32 kernel's, bit for
+      // bit.
+      constexpr int32_t kHostRows = 8;
+      const ref::Shape host_shape = {1,
+                                     dims.input_size,
+                                     dims.d,
+                                     dims.two_stage,
+                                     ref::kQuantMain,
+                                     ref::kEmitInteger};
+      for (int32_t r = 0; r < kHostRows; ++r) {
+        const std::vector<float> host = ref::RotateRowInKernelOrder(
+            x.data() + static_cast<size_t>(r) * dims.input_size, rot_d.data(),
+            dims.two_stage != 0 ? rot_m.data() : nullptr, host_shape);
+        ASSERT_EQ(std::memcmp(host.data(),
+                              fp32.rotated.data() +
+                                  static_cast<size_t>(r) * dims.input_size,
+                              host.size() * sizeof(float)),
+                  0)
+            << "row " << r;
+      }
+    }
+  }
+}
+
+TEST(RotatedLinearPrologueTest, TcStageIsolation) {
+  SKIP_WITHOUT_TENSOR_CORES();
+  // Each stage on its own, the other an identity: the bounds hold of either.
+  constexpr int32_t kRows = 256;
+  for (const TcDims& dims : kTcDims) {
+    if (dims.two_stage == 0) continue;
+    const int32_t m = dims.input_size / dims.d;
+    for (const int stage : {1, 2}) {
+      SCOPED_TRACE(::testing::Message() << "I=" << dims.input_size << " d="
+                                        << dims.d << " stage=" << stage);
+      const std::vector<float> rot_d =
+          stage == 1 ? MakeUniformMatrix(dims.d, 8500u + dims.d)
+                     : MakeIdentityMatrix(dims.d);
+      const std::vector<float> rot_m =
+          stage == 2 ? MakeUniformMatrix(m, 8600u + m) : MakeIdentityMatrix(m);
+      const std::vector<uint16_t> x =
+          MakeCodesRows(kRows, dims.input_size, 8700u + dims.d + stage);
+      CodesDevice device;
+      ASSERT_NO_FATAL_FAILURE(UploadCodesOperands(kRows, dims.input_size, x,
+                                                  rot_d, rot_m, &device));
+      const LiteRtNvidiaRotatedLinearPrologueShape shape = TcShape(dims, kRows);
+      CodesRun fp32;
+      ASSERT_NO_FATAL_FAILURE(
+          RunCodes(shape, device, /*want_sum=*/true, /*want_rotated=*/true,
+                   kLiteRtNvidiaRotatedLinearCodesMathFp32, &fp32));
+      CodesRun got;
+      ASSERT_NO_FATAL_FAILURE(RunCodesOnTensorCores(
+          shape, device, /*want_sum=*/true, /*want_rotated=*/true, &got));
+      ASSERT_NO_FATAL_FAILURE(ExpectWithinTcBounds(
+          got, fp32, kRows, dims.input_size, /*expect_some_difference=*/true));
+    }
+  }
+}
+
+TEST(RotatedLinearPrologueTest, TcIsDeterministicAndLayoutIndependent) {
+  SKIP_WITHOUT_TENSOR_CORES();
+  // A row's results depend on the row alone: not on the launch, on the rows
+  // beside it, or on how many blocks share the rows out.
+  constexpr int32_t kRows = 1024;
+  for (const TcDims& dims : kTcDims) {
+    SCOPED_TRACE(::testing::Message()
+                 << "I=" << dims.input_size << " d=" << dims.d
+                 << " two_stage=" << dims.two_stage);
+    const int32_t m = dims.input_size / dims.d;
+    const std::vector<float> rot_d = MakeUniformMatrix(dims.d, 8800u + dims.d);
+    const std::vector<float> rot_m = dims.two_stage != 0
+                                         ? MakeUniformMatrix(m, 8900u + m)
+                                         : std::vector<float>{};
+    const std::vector<uint16_t> x =
+        MakeCodesRows(kRows, dims.input_size, 9000u + dims.d);
+    CodesDevice device;
+    ASSERT_NO_FATAL_FAILURE(
+        UploadCodesOperands(kRows, dims.input_size, x, rot_d, rot_m, &device));
+    const LiteRtNvidiaRotatedLinearPrologueShape shape = TcShape(dims, kRows);
+    CodesRun first;
+    ASSERT_NO_FATAL_FAILURE(RunCodesOnTensorCores(
+        shape, device, /*want_sum=*/true, /*want_rotated=*/true, &first));
+    const auto expect_same = [&](const CodesRun& other, int32_t rows) {
+      ASSERT_EQ(std::memcmp(other.row_offset.data(), first.row_offset.data(),
+                            static_cast<size_t>(rows) * sizeof(int32_t)),
+                0);
+      ASSERT_EQ(std::memcmp(other.row_scale.data(), first.row_scale.data(),
+                            static_cast<size_t>(rows) * sizeof(float)),
+                0);
+      ASSERT_EQ(std::memcmp(other.row_sum.data(), first.row_sum.data(),
+                            static_cast<size_t>(rows) * sizeof(float)),
+                0);
+      ASSERT_EQ(std::memcmp(other.rotated.data(), first.rotated.data(),
+                            static_cast<size_t>(rows) * dims.input_size *
+                                sizeof(float)),
+                0);
+      // The codes of whole tiles of rows are at the same places.
+      ASSERT_EQ(std::memcmp(other.codes.data(), first.codes.data(),
+                            static_cast<size_t>(rows) * dims.input_size),
+                0);
+    };
+    CodesRun again;
+    ASSERT_NO_FATAL_FAILURE(RunCodesOnTensorCores(
+        shape, device, /*want_sum=*/true, /*want_rotated=*/true, &again));
+    ASSERT_NO_FATAL_FAILURE(expect_same(again, kRows));
+    for (const int32_t blocks : {1, 7, kRows}) {
+      SCOPED_TRACE(::testing::Message() << "blocks=" << blocks);
+      const ScopedTensorCoreBlocks forced(blocks);
+      CodesRun shared_out;
+      ASSERT_NO_FATAL_FAILURE(
+          RunCodesOnTensorCores(shape, device, /*want_sum=*/true,
+                                /*want_rotated=*/true, &shared_out));
+      ASSERT_NO_FATAL_FAILURE(expect_same(shared_out, kRows));
+    }
+    // The first 128 rows launched alone.
+    CodesDevice alone;
+    ASSERT_NO_FATAL_FAILURE(UploadCodesOperands(
+        128, dims.input_size,
+        std::vector<uint16_t>(
+            x.begin(), x.begin() + static_cast<size_t>(128) * dims.input_size),
+        rot_d, rot_m, &alone));
+    CodesRun few;
+    ASSERT_NO_FATAL_FAILURE(RunCodesOnTensorCores(TcShape(dims, 128), alone,
+                                                  /*want_sum=*/true,
+                                                  /*want_rotated=*/true, &few));
+    ASSERT_NO_FATAL_FAILURE(expect_same(few, 128));
+  }
+}
+
+TEST(RotatedLinearPrologueTest, TcFallsBackWhenNotEligible) {
+  SKIP_WITHOUT_TENSOR_CORES();
+  // Shapes the tensor-core kernel does not take, and any shape with the
+  // switch off, give the FP32 kernel's bits.
+  struct Fallback {
+    const char* what;
+    TcDims dims;
+    int32_t tensor_cores;  // the switch
+  };
+  const Fallback fallbacks[] = {
+      {"input below 2048", {1024, 32, 1}, 1},
+      {"d = 16", {2048, 16, 1}, 1},
+      {"d = 256", {8192, 256, 1}, 1},
+      {"m % 16 != 0", {2560, 64, 1}, 1},
+      {"m not a power of two", {3072, 64, 1}, 1},
+      {"two stages of m > 64", {8192, 64, 1}, 1},
+      {"unlisted two-stage (4096, 128)", {4096, 128, 1}, 1},
+      {"one-stage (8192, 128)", {8192, 128, 0}, 1},
+      {"one-stage (2048, 64)", {2048, 64, 0}, 1},
+      {"switch off", {8192, 128, 1}, 0},
+      {"switch off", {4096, 64, 1}, 0},
+      {"switch off", {2048, 64, 1}, 0},
+  };
+  constexpr int32_t kRows = 128;
+  for (const Fallback& fallback : fallbacks) {
+    SCOPED_TRACE(fallback.what);
+    const TcDims& dims = fallback.dims;
+    const int32_t m = dims.input_size / dims.d;
+    const std::vector<float> rot_d = MakeUniformMatrix(dims.d, 9100u + dims.d);
+    const std::vector<float> rot_m = dims.two_stage != 0
+                                         ? MakeUniformMatrix(m, 9200u + m)
+                                         : std::vector<float>{};
+    const std::vector<uint16_t> x =
+        MakeCodesRows(kRows, dims.input_size, 9300u + dims.d);
+    CodesDevice device;
+    ASSERT_NO_FATAL_FAILURE(
+        UploadCodesOperands(kRows, dims.input_size, x, rot_d, rot_m, &device));
+    const LiteRtNvidiaRotatedLinearPrologueShape shape = TcShape(dims, kRows);
+    CodesRun fp32;
+    ASSERT_NO_FATAL_FAILURE(
+        RunCodes(shape, device, /*want_sum=*/true, /*want_rotated=*/true,
+                 kLiteRtNvidiaRotatedLinearCodesMathFp32, &fp32));
+    const ScopedTensorCores scoped(fallback.tensor_cores);
+    EXPECT_FALSE(LiteRtNvidiaRotatedLinearPrologueUsesTensorCores(&shape));
+    CodesRun automatic;
+    ASSERT_NO_FATAL_FAILURE(
+        RunCodes(shape, device, /*want_sum=*/true, /*want_rotated=*/true,
+                 kLiteRtNvidiaRotatedLinearCodesMathAuto, &automatic));
+    ASSERT_EQ(automatic.codes, fp32.codes);
+    ASSERT_EQ(automatic.row_offset, fp32.row_offset);
+    ASSERT_EQ(std::memcmp(automatic.row_scale.data(), fp32.row_scale.data(),
+                          kRows * sizeof(float)),
+              0);
+    ASSERT_EQ(std::memcmp(automatic.row_sum.data(), fp32.row_sum.data(),
+                          kRows * sizeof(float)),
+              0);
+    ASSERT_EQ(std::memcmp(automatic.rotated.data(), fp32.rotated.data(),
+                          fp32.rotated.size() * sizeof(float)),
+              0);
+  }
+
+  // math == Fp32 is the FP32 kernel whatever the switch, and operands
+  // neither kernel takes are declined with it on as with it off.
+  const TcDims& dims = kTcDims[2];
+  const int32_t m = dims.input_size / dims.d;
+  const std::vector<float> rot_d = MakeUniformMatrix(dims.d, 9100u + dims.d);
+  const std::vector<float> rot_m = MakeUniformMatrix(m, 9200u + m);
+  const std::vector<uint16_t> x =
+      MakeCodesRows(kRows + 1, dims.input_size, 9300u + dims.d);
+  std::vector<float> shifted_rot_d(rot_d.size() + 4, 0.0f);
+  std::copy(rot_d.begin(), rot_d.end(), shifted_rot_d.begin() + 1);
+  CodesDevice device;
+  ASSERT_NO_FATAL_FAILURE(UploadCodesOperands(kRows + 1, dims.input_size, x,
+                                              shifted_rot_d, rot_m, &device));
+  const LiteRtNvidiaRotatedLinearPrologueShape shape = TcShape(dims, kRows);
+  const LiteRtNvidiaRotatedLinearCodesOutput output =
+      CodesOutputOf(device, /*want_sum=*/true, /*want_rotated=*/false);
+  const ScopedTensorCores on(1);
+  ScopedStream stream;
+  ASSERT_TRUE(stream.Create());
+  ASSERT_EQ(
+      cudaStreamBeginCapture(stream.stream, cudaStreamCaptureModeThreadLocal),
+      cudaSuccess);
+  // rot_d aligned to 4 bytes.
+  EXPECT_EQ(
+      LiteRtNvidiaLaunchRotatedLinearPrologueCodes(
+          &shape, device.x.ptr, static_cast<const float*>(device.rot_d.ptr) + 1,
+          static_cast<const float*>(device.rot_m.ptr), &output, nullptr,
+          kLiteRtNvidiaRotatedLinearCodesMathAuto, stream.stream),
+      cudaErrorNotSupported);
+  // x aligned to 2 bytes.
+  EXPECT_EQ(LiteRtNvidiaLaunchRotatedLinearPrologueCodes(
+                &shape, static_cast<const uint16_t*>(device.x.ptr) + 1,
+                static_cast<const float*>(device.rot_d.ptr) + 4,
+                static_cast<const float*>(device.rot_m.ptr), &output, nullptr,
+                kLiteRtNvidiaRotatedLinearCodesMathAuto, stream.stream),
+            cudaErrorNotSupported);
+  cudaGraph_t graph = nullptr;
+  ASSERT_EQ(cudaStreamEndCapture(stream.stream, &graph), cudaSuccess);
+  size_t num_nodes = 0;
+  ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &num_nodes), cudaSuccess);
+  EXPECT_EQ(num_nodes, 0u);
+  ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+}
+
+TEST(RotatedLinearPrologueTest, TcFirstLaunchUnderThreadLocalGraphCapture) {
+  SKIP_WITHOUT_TENSOR_CORES();
+  // The widest row needs most of a block's shared memory opted in, which the
+  // first launch of the kernel does: run alone (--gtest_filter), that launch
+  // is the one captured here, in the capture mode TensorRT uses. Replayed
+  // over other rows, the graph gives what a launch outside a capture gives
+  // for them, and the quantizer is exact on the rows it reports.
+  constexpr int32_t kRows = 256;
+  const TcDims& dims = kTcDims[0];
+  const int32_t m = dims.input_size / dims.d;
+  const std::vector<float> rot_d = MakeUniformMatrix(dims.d, 9500u);
+  const std::vector<float> rot_m = MakeUniformMatrix(m, 9600u);
+  std::vector<uint16_t> x = MakeCodesRows(kRows, dims.input_size, 9700u);
+  CodesDevice device;
+  ASSERT_NO_FATAL_FAILURE(
+      UploadCodesOperands(kRows, dims.input_size, x, rot_d, rot_m, &device));
+  ASSERT_NO_FATAL_FAILURE(ResetCodesOutputs(device));
+  const LiteRtNvidiaRotatedLinearPrologueShape shape = TcShape(dims, kRows);
+  const LiteRtNvidiaRotatedLinearCodesOutput output =
+      CodesOutputOf(device, /*want_sum=*/true, /*want_rotated=*/true);
+  const ScopedTensorCores on(1);
+  ASSERT_TRUE(LiteRtNvidiaRotatedLinearPrologueUsesTensorCores(&shape));
+
+  ScopedStream stream;
+  ASSERT_TRUE(stream.Create());
+  ASSERT_EQ(
+      cudaStreamBeginCapture(stream.stream, cudaStreamCaptureModeThreadLocal),
+      cudaSuccess);
+  const cudaError_t launched = LiteRtNvidiaLaunchRotatedLinearPrologueCodes(
+      &shape, device.x.ptr, static_cast<const float*>(device.rot_d.ptr),
+      static_cast<const float*>(device.rot_m.ptr), &output, nullptr,
+      kLiteRtNvidiaRotatedLinearCodesMathAuto, stream.stream);
+  cudaGraph_t graph = nullptr;
+  ASSERT_EQ(cudaStreamEndCapture(stream.stream, &graph), cudaSuccess);
+  ASSERT_EQ(launched, cudaSuccess);
+  size_t num_nodes = 0;
+  ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &num_nodes), cudaSuccess);
+  EXPECT_EQ(num_nodes, 1u);
+  cudaGraphExec_t exec = nullptr;
+  ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+  for (int replay = 0; replay < 3; ++replay) {
+    SCOPED_TRACE(::testing::Message() << "replay=" << replay);
+    if (replay > 0) {
+      x = MakeCodesRows(kRows, dims.input_size, 9700u + replay);
+      ASSERT_EQ(cudaMemcpy(device.x.ptr, x.data(), x.size() * sizeof(uint16_t),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+    }
+    ASSERT_NO_FATAL_FAILURE(ResetCodesOutputs(device));
+    ASSERT_EQ(cudaGraphLaunch(exec, stream.stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream.stream), cudaSuccess);
+    CodesRun replayed;
+    ASSERT_NO_FATAL_FAILURE(DownloadCodes(device, /*want_sum=*/true,
+                                          /*want_rotated=*/true, &replayed));
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectQuantizerExactOnOwnRows(replayed, kRows, dims.input_size));
+    CodesRun direct;
+    ASSERT_NO_FATAL_FAILURE(
+        RunCodes(shape, device, /*want_sum=*/true, /*want_rotated=*/true,
+                 kLiteRtNvidiaRotatedLinearCodesMathAuto, &direct));
+    ASSERT_EQ(replayed.codes, direct.codes);
+    ASSERT_EQ(replayed.row_offset, direct.row_offset);
+    ASSERT_EQ(std::memcmp(replayed.row_scale.data(), direct.row_scale.data(),
+                          kRows * sizeof(float)),
+              0);
+    ASSERT_EQ(std::memcmp(replayed.row_sum.data(), direct.row_sum.data(),
+                          kRows * sizeof(float)),
+              0);
+    ASSERT_EQ(std::memcmp(replayed.rotated.data(), direct.rotated.data(),
+                          direct.rotated.size() * sizeof(float)),
+              0);
+    // And the rows are a rotation of this replay's x, not of another's.
+    CodesRun fp32;
+    ASSERT_NO_FATAL_FAILURE(
+        RunCodes(shape, device, /*want_sum=*/true, /*want_rotated=*/true,
+                 kLiteRtNvidiaRotatedLinearCodesMathFp32, &fp32));
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectWithinTcBounds(replayed, fp32, kRows, dims.input_size,
+                             /*expect_some_difference=*/true));
+  }
+  ASSERT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+  ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+}
+
+TEST(RotatedLinearPrologueTest, TcNonFiniteRowsMatchContract) {
+  SKIP_WITHOUT_TENSOR_CORES();
+  // A6: a row of x containing NaN gives the FP32 path's result (every code
+  // -128, zero point -128, scale 0.0f, row_sum NaN) and leaves every other
+  // row's bits alone; rows with +/-inf leave other rows unaffected, even when
+  // one persistent CTA processes finite rows before and after non-finite ones.
+  constexpr int32_t kRows = 256;
+  for (const TcDims& dims : kTcDims) {
+    const int32_t m = dims.input_size / dims.d;
+    const std::vector<float> rot_d = MakeUniformMatrix(dims.d, 9800u + dims.d);
+    const std::vector<float> rot_m = dims.two_stage != 0
+                                         ? MakeUniformMatrix(m, 9900u + m)
+                                         : std::vector<float>{};
+    const std::vector<uint16_t> clean_x =
+        MakeCodesRows(kRows, dims.input_size, 9950u + dims.d);
+    std::vector<uint16_t> bad_x = clean_x;
+    // Inject quiet NaN (0x7FC0), max-payload NaN (0x7FFF), +inf (0x7F80), and
+    // -inf (0xFF80) across two tiles of rows.
+    const int32_t kNanRow0 = 3;
+    const int32_t kNanRow1 = 131;
+    const int32_t kPosInfRow = 5;
+    const int32_t kNegInfRow = 133;
+    bad_x[static_cast<size_t>(kNanRow0) * dims.input_size + 17] = 0x7FC0u;
+    bad_x[static_cast<size_t>(kNanRow1) * dims.input_size + 1025] = 0x7FFFu;
+    bad_x[static_cast<size_t>(kPosInfRow) * dims.input_size + 33] = 0x7F80u;
+    bad_x[static_cast<size_t>(kNegInfRow) * dims.input_size + 511] = 0xFF80u;
+
+    CodesDevice clean_dev;
+    CodesDevice bad_dev;
+    ASSERT_NO_FATAL_FAILURE(UploadCodesOperands(kRows, dims.input_size, clean_x,
+                                                rot_d, rot_m, &clean_dev));
+    ASSERT_NO_FATAL_FAILURE(UploadCodesOperands(kRows, dims.input_size, bad_x,
+                                                rot_d, rot_m, &bad_dev));
+    const LiteRtNvidiaRotatedLinearPrologueShape shape = TcShape(dims, kRows);
+
+    CodesRun clean_tc;
+    ASSERT_NO_FATAL_FAILURE(RunCodesOnTensorCores(
+        shape, clean_dev, /*want_sum=*/true, /*want_rotated=*/true, &clean_tc));
+    CodesRun bad_fp32;
+    ASSERT_NO_FATAL_FAILURE(
+        RunCodes(shape, bad_dev, /*want_sum=*/true, /*want_rotated=*/false,
+                 kLiteRtNvidiaRotatedLinearCodesMathFp32, &bad_fp32));
+
+    for (const int32_t blocks : {0, 1}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "I=" << dims.input_size << " d=" << dims.d
+                   << " two_stage=" << dims.two_stage << " blocks=" << blocks);
+      const ScopedTensorCoreBlocks forced(blocks);
+      CodesRun bad_tc;
+      ASSERT_NO_FATAL_FAILURE(RunCodesOnTensorCores(
+          shape, bad_dev, /*want_sum=*/true, /*want_rotated=*/true, &bad_tc));
+      for (int32_t r = 0; r < kRows; ++r) {
+        if (r == kNanRow0 || r == kNanRow1) {
+          ASSERT_EQ(bad_fp32.row_offset[r], -128) << "row " << r;
+          ASSERT_EQ(FloatBits(bad_fp32.row_scale[r]), 0u) << "row " << r;
+          ASSERT_TRUE(std::isnan(bad_fp32.row_sum[r])) << "row " << r;
+          EXPECT_EQ(bad_tc.row_offset[r], -128) << "row " << r;
+          EXPECT_EQ(FloatBits(bad_tc.row_scale[r]), 0u) << "row " << r;
+          EXPECT_TRUE(std::isnan(bad_tc.row_sum[r])) << "row " << r;
+          for (int32_t k = 0; k < dims.input_size; ++k) {
+            const size_t at = ref::CodesOffset(r, k, dims.input_size);
+            ASSERT_EQ(static_cast<int>(bad_tc.codes[at]), -128)
+                << "row " << r << " k " << k;
+          }
+          continue;
+        }
+        if (r == kPosInfRow || r == kNegInfRow) {
+          continue;
+        }
+        ASSERT_EQ(bad_tc.row_offset[r], clean_tc.row_offset[r]) << "row " << r;
+        ASSERT_EQ(FloatBits(bad_tc.row_scale[r]),
+                  FloatBits(clean_tc.row_scale[r]))
+            << "row " << r;
+        ASSERT_EQ(FloatBits(bad_tc.row_sum[r]), FloatBits(clean_tc.row_sum[r]))
+            << "row " << r;
+        ASSERT_EQ(
+            std::memcmp(bad_tc.rotated.data() +
+                            static_cast<size_t>(r) * dims.input_size,
+                        clean_tc.rotated.data() +
+                            static_cast<size_t>(r) * dims.input_size,
+                        static_cast<size_t>(dims.input_size) * sizeof(float)),
+            0)
+            << "row " << r;
+        for (int32_t k = 0; k < dims.input_size; ++k) {
+          const size_t at = ref::CodesOffset(r, k, dims.input_size);
+          ASSERT_EQ(bad_tc.codes[at], clean_tc.codes[at])
+              << "row " << r << " k " << k;
+        }
+      }
+    }
+  }
+}
+
+TEST(RotatedLinearPrologueTest, TcTf32SplitEdgeCasesOnDevice) {
+  SKIP_WITHOUT_TENSOR_CORES();
+  // Probes the TF32 split on device across ordinary values, exact ties
+  // (verifying half-away vs half-to-even), subnormals, +/-0.0, and stage-m
+  // NaN preservation on y.
+  auto bits_to_float = [](uint32_t b) {
+    float v = 0.0f;
+    std::memcpy(&v, &b, sizeof(v));
+    return v;
+  };
+  constexpr int32_t kRows = 128;
+  constexpr int32_t kD = 64;
+  constexpr int32_t kM = 32;
+  constexpr int32_t kInput = kD * kM;
+  constexpr int32_t kProbes = 26;
+  const uint32_t probe_bits[kProbes] = {
+      0x00000000u,  // +0.0
+      0x80000000u,  // -0.0
+      0x3F800000u,  // +1.0
+      0xBF800000u,  // -1.0
+      0x3F801000u,  // +1.0 + 2^-11 (exact tie at even)
+      0xBF801000u,  // -1.0 - 2^-11 (exact tie at even)
+      0x3F803000u,  // +1.0 + 3*2^-11 (exact tie at odd)
+      0xBF803000u,  // -1.0 - 3*2^-11 (exact tie at odd)
+      0x3F801001u,  // just above tie
+      0x3F800FFFu,  // just below tie
+      0x3F800001u,  // 1.0 + 2^-23
+      0x3FA921FBu,  // ~1.32135 (general 23-bit mantissa)
+      0xBFA921FBu,  // negative general
+      0x00800000u,  // smallest normal 2^-126
+      0x80800000u,  // -2^-126
+      0x00801000u,  // smallest normal + tie
+      0x00800001u,  // smallest normal + subnormal residual
+      0x00000001u,  // smallest subnormal 2^-149
+      0x80000001u,  // -2^-149
+      0x00400000u,  // 2^-127 (subnormal)
+      0x80400000u,  // -2^-127 (subnormal)
+      0x007FEFFFu,  // subnormal below tie-to-normal
+      0x007FF000u,  // subnormal at tie-to-normal
+      0x007FFFFFu,  // largest subnormal
+      0x807FFFFFu,  // -largest subnormal
+      0x7F7FE000u,  // largest finite TF32
+  };
+  // Two-stage with rot_m = I and x[0][0] = 1.0f, rest 0, rot_d[o][0] =
+  // probe[o]: stage d computes y[0][o] = hi(probe[o]) + lo(probe[o]) and
+  // stage m passes y through Tf32HiSafeBits + Tf32LoBits with rot_m = I.
+  std::vector<float> rot_d(static_cast<size_t>(kD) * kD, 0.0f);
+  for (int32_t o = 0; o < kProbes; ++o) {
+    rot_d[static_cast<size_t>(o) * kD] = bits_to_float(probe_bits[o]);
+  }
+  const std::vector<float> rot_m = MakeIdentityMatrix(kM);
+  std::vector<uint16_t> x(static_cast<size_t>(kRows) * kInput, 0u);
+  x[0] = ref::FloatToBf16Bits(1.0f);
+  // Row 1 tests NaN in x propagating through stage d (producing canonical NaN
+  // 0x7FFFFFFF in y) and surviving stage m's Tf32HiSafeBits(y).
+  x[static_cast<size_t>(kInput)] = 0x7FFFu;
+  CodesDevice dev;
+  ASSERT_NO_FATAL_FAILURE(
+      UploadCodesOperands(kRows, kInput, x, rot_d, rot_m, &dev));
+  CodesRun got;
+  const TcDims two_stage = {kInput, kD, 1};
+  ASSERT_NO_FATAL_FAILURE(RunCodesOnTensorCores(TcShape(two_stage, kRows), dev,
+                                                /*want_sum=*/true,
+                                                /*want_rotated=*/true, &got));
+  for (int32_t o = 0; o < kProbes; ++o) {
+    const float v = bits_to_float(probe_bits[o]);
+    const float y_expected = ref::Tf32Hi(v) + ref::Tf32Lo(v);
+    const float z_expected = ref::Tf32Hi(y_expected) + ref::Tf32Lo(y_expected);
+    const float actual = got.rotated[o];
+    if (z_expected == 0.0f) {
+      EXPECT_EQ(actual, 0.0f) << "o=" << o;
+    } else {
+      EXPECT_EQ(FloatBits(actual), FloatBits(z_expected))
+          << "o=" << o << " in=0x" << std::hex << probe_bits[o];
+    }
+  }
+  // Row 1 col 2 (rot_d[2][0] = 1.0f, rot_m = I): NaN from x must survive both
+  // stage d and stage m.
+  EXPECT_TRUE(std::isnan(got.rotated[static_cast<size_t>(kInput) + 2]));
+
+  // Distinguish round-half-away (rna) from round-half-even (rne) via stage m:
+  // w = 1 + 2^-11 (tie at even), y = 1 + 3*2^-11 (tie at odd).
+  // Under rna: lo(w) = -2^-11, lo(y) = -2^-11 -> z = w*y - 2^-22.
+  // Under rne: lo(w) = +2^-11, lo(y) = -2^-11 -> z = w*y + 2^-22 (4 ULP apart).
+  std::fill(rot_d.begin(), rot_d.end(), 0.0f);
+  rot_d[0] = bits_to_float(0x3F803000u);  // y[0][0] = 1 + 3*2^-11
+  std::vector<float> rot_m_tie(static_cast<size_t>(kM) * kM, 0.0f);
+  rot_m_tie[0] = bits_to_float(0x3F801000u);  // w = 1 + 2^-11
+  x[static_cast<size_t>(kInput)] = 0u;
+  CodesDevice dev_tie;
+  ASSERT_NO_FATAL_FAILURE(
+      UploadCodesOperands(kRows, kInput, x, rot_d, rot_m_tie, &dev_tie));
+  CodesRun got_tie;
+  ASSERT_NO_FATAL_FAILURE(RunCodesOnTensorCores(
+      TcShape(two_stage, kRows), dev_tie, /*want_sum=*/false,
+      /*want_rotated=*/true, &got_tie));
+  const float w = bits_to_float(0x3F801000u);
+  const float y = bits_to_float(0x3F803000u);
+  const float rna_expected = ref::Tf32Hi(w) * ref::Tf32Hi(y) +
+                             ref::Tf32Hi(w) * ref::Tf32Lo(y) +
+                             ref::Tf32Lo(w) * ref::Tf32Hi(y);
+  EXPECT_EQ(FloatBits(got_tie.rotated[0]), FloatBits(rna_expected));
+}
+
 }  // namespace
 }  // namespace litert::nvidia

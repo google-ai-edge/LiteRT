@@ -1772,6 +1772,19 @@ TEST(RotatedLinearGemmTest, TimesModelShapes) {
 // (LiteRtNvidiaLaunchRotatedLinearPrologueCodes) against the path it
 // replaces, a prologue storing BF16 integers and the prep kernel.
 
+// Sets LiteRtNvidiaSetRotatedLinearPrologueTensorCoresForTest for a scope.
+class ScopedTensorCores {
+ public:
+  explicit ScopedTensorCores(int32_t enabled) {
+    LiteRtNvidiaSetRotatedLinearPrologueTensorCoresForTest(enabled);
+  }
+  ~ScopedTensorCores() {
+    LiteRtNvidiaSetRotatedLinearPrologueTensorCoresForTest(-1);
+  }
+  ScopedTensorCores(const ScopedTensorCores&) = delete;
+  ScopedTensorCores& operator=(const ScopedTensorCores&) = delete;
+};
+
 // Sets LiteRtNvidiaSetRotatedLinearPrefillCodesForTest (a
 // LiteRtNvidiaRotatedLinearPrefillCodes) for a scope.
 class ScopedPrefillCodes {
@@ -2180,10 +2193,11 @@ TEST(RotatedLinearGemmTest, TimesPrefillPrologueShapes) {
   }
   // A prefill chunk's rows through a rotated key's part of the pipeline
   // ahead of the GEMM: the prologue of BF16 integers and the prep kernel
-  // (legacy), against the prologue that stores the codes. The prep kernel
-  // has no launch of its own, so the group is timed both ways with one
-  // centered INT2 member of one channel, whose GEMM launch (the group with
-  // the codes path less the codes prologue alone) comes off both.
+  // (legacy), against the prologue that stores the codes, in FP32 and on the
+  // tensor cores. The prep kernel has no launch of its own, so the group is
+  // timed both ways with one centered INT2 member of one channel, whose GEMM
+  // launch (the group with the FP32 codes path less the FP32 codes prologue
+  // alone) comes off both.
   struct Bench {
     int input_size;
     int d;
@@ -2242,6 +2256,14 @@ TEST(RotatedLinearGemmTest, TimesPrefillPrologueShapes) {
     const auto group = [&]() -> cudaError_t {
       return LaunchPipeline(pc, device, nullptr);
     };
+    // The codes prologue with the launch choosing its arithmetic: the tensor
+    // cores where the switch is on and they take the shape.
+    const auto auto_prologue = [&]() -> cudaError_t {
+      return LiteRtNvidiaLaunchRotatedLinearPrologueCodes(
+          &shape, device.x.get(), device.keys[0].rot_d, device.keys[0].rot_m,
+          &codes_output, nullptr, kLiteRtNvidiaRotatedLinearCodesMathAuto,
+          nullptr);
+    };
     float legacy_alone = 0.0f;
     float codes_alone = 0.0f;
     float legacy_group = 0.0f;
@@ -2256,25 +2278,42 @@ TEST(RotatedLinearGemmTest, TimesPrefillPrologueShapes) {
     }
     {
       const ScopedPrefillCodes scoped(kCodesOn);
+      const ScopedTensorCores fp32(0);
       ASSERT_NO_FATAL_FAILURE(TimeLaunches(group, kIterations, &codes_group));
     }
     const float gemm = codes_group - codes_alone;
     const float legacy = legacy_group - gemm;
     std::printf(
         "I=%4d d=%3d m=%2d  legacy %7.1f (prologue %7.1f + prep %6.1f)  "
-        "codes FP32 %7.1f  %.2fx   [groups: legacy %7.1f, codes %7.1f, "
-        "GEMM of 1 channel %5.1f]\n",
+        "codes FP32 %7.1f  %.2fx",
         bench.input_size, bench.d, bench.input_size / bench.d, legacy,
-        legacy_alone, legacy - legacy_alone, codes_alone, codes_alone / legacy,
-        legacy_group, codes_group, gemm);
+        legacy_alone, legacy - legacy_alone, codes_alone, codes_alone / legacy);
+    float tc_group = 0.0f;
+    {
+      const ScopedPrefillCodes scoped(kCodesOn);
+      const ScopedTensorCores on(1);
+      if (LiteRtNvidiaRotatedLinearPrologueUsesTensorCores(&shape)) {
+        float tc_alone = 0.0f;
+        ASSERT_NO_FATAL_FAILURE(
+            TimeLaunches(auto_prologue, kIterations, &tc_alone));
+        ASSERT_NO_FATAL_FAILURE(TimeLaunches(group, kIterations, &tc_group));
+        std::printf("  codes TC %7.1f  %.2fx", tc_alone, tc_alone / legacy);
+      } else {
+        std::printf("  codes TC       -      ");
+      }
+    }
+    std::printf(
+        "   [groups: legacy %7.1f, codes FP32 %7.1f, codes TC %7.1f, GEMM of "
+        "1 channel %5.1f]\n",
+        legacy_group, codes_group, tc_group, gemm);
   }
 
   // A group of one rotated and one unrotated key, each with one centered INT2
-  // member of one channel: the launches that store its two keys, three ways.
-  // Legacy is a prologue and a prep launch of both keys; with the rotated
-  // key's codes from its prologue the prep launch has the unrotated key
-  // alone; with the unrotated key in the prologue too there is no prep
-  // launch. Whole groups, the same GEMM launch in each.
+  // member of one channel: the launches that store its two keys, in FP32 and
+  // on the tensor cores. Legacy is a prologue and a prep launch of both keys;
+  // with the rotated key's codes from its prologue the prep launch has the
+  // unrotated key alone; with the unrotated key in the prologue too there is
+  // no prep launch. Whole groups, the same GEMM launch in each.
   std::printf(
       "\n[RotatedLinearPrefillPrologue] 1 rotated + 1 unrotated key, rows=%d, "
       "us per group (%d launches):\n",
@@ -2301,18 +2340,273 @@ TEST(RotatedLinearGemmTest, TimesPrefillPrologueShapes) {
     };
     float microseconds[3] = {};
     const int32_t modes[3] = {kCodesOff, kCodesRotatedOnly, kCodesOn};
-    for (int which = 0; which < 3; ++which) {
-      const ScopedPrefillCodes scoped(modes[which]);
-      ASSERT_NO_FATAL_FAILURE(
-          TimeLaunches(group, kIterations, &microseconds[which]));
+    {
+      const ScopedTensorCores fp32(0);
+      for (int which = 0; which < 3; ++which) {
+        const ScopedPrefillCodes scoped(modes[which]);
+        ASSERT_NO_FATAL_FAILURE(
+            TimeLaunches(group, kIterations, &microseconds[which]));
+      }
     }
     std::printf(
         "I=%4d d=%3d m=%2d  legacy (prologue, prep of 2 keys, GEMM) %7.1f  "
-        "codes + prep of the unrotated key %7.1f  %.2fx  codes with the "
-        "unrotated key %7.1f  %.2fx\n",
+        "FP32 + prep %7.1f  %.2fx  FP32 + piggyback %7.1f  %.2fx",
         bench.input_size, bench.d, bench.input_size / bench.d, microseconds[0],
         microseconds[1], microseconds[1] / microseconds[0], microseconds[2],
         microseconds[2] / microseconds[0]);
+    const LiteRtNvidiaRotatedLinearPrologueShape shape = {
+        kRows,
+        bench.input_size,
+        bench.d,
+        1,
+        kLiteRtNvidiaRotatedLinearQuantMain,
+        kLiteRtNvidiaRotatedLinearEmitInteger};
+    {
+      const ScopedTensorCores on(1);
+      if (LiteRtNvidiaRotatedLinearPrologueUsesTensorCores(&shape)) {
+        float tc_us[2] = {};
+        for (int which = 0; which < 2; ++which) {
+          const ScopedPrefillCodes scoped(modes[which + 1]);
+          ASSERT_NO_FATAL_FAILURE(
+              TimeLaunches(group, kIterations, &tc_us[which]));
+        }
+        std::printf("  TC + prep %7.1f  %.2fx  TC + piggyback %7.1f  %.2fx",
+                    tc_us[0], tc_us[0] / microseconds[0], tc_us[1],
+                    tc_us[1] / microseconds[0]);
+      }
+    }
+    std::printf("\n");
+  }
+}
+
+// A key as the host GEMM reference takes it, from what a codes launch stored
+// for it on the device: the integers q - zp, the scales, the sums.
+void DownloadKey(const void* d_codes, const void* d_offsets,
+                 const void* d_scale, const void* d_sum, int rows,
+                 int input_size, HostKey* key) {
+  const size_t total = static_cast<size_t>(rows) * input_size;
+  std::vector<int8_t> codes(total);
+  std::vector<int32_t> offsets(rows);
+  key->row_scale.resize(rows);
+  key->row_sum.resize(rows);
+  ASSERT_EQ(cudaMemcpy(codes.data(), d_codes, total, cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(offsets.data(), d_offsets, rows * sizeof(int32_t),
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(key->row_scale.data(), d_scale, rows * sizeof(float),
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(key->row_sum.data(), d_sum, rows * sizeof(float),
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  key->integers.resize(total);
+  key->bits.clear();
+  for (int r = 0; r < rows; ++r) {
+    for (int k = 0; k < input_size; ++k) {
+      key->integers[static_cast<size_t>(r) * input_size + k] =
+          static_cast<int32_t>(
+              codes[LiteRtNvidiaRotatedLinearCodesOffset(r, k, input_size)]) -
+          offsets[r];
+    }
+  }
+}
+
+TEST(RotatedLinearGemmTest, TcPipelineOutputs) {
+  SKIP_WITHOUT_DEVICE();
+  // The prefill group with its rotated keys on the tensor cores. Given the
+  // codes, offsets, scales and sums the tensor-core launch stores for a key,
+  // the group's outputs are the host GEMM reference's on them, byte for
+  // byte: only the rotation is not the FP32 chains'. Against the group with
+  // the FP32 rotation every member's outputs are close: to 1e-3 (FP32) or
+  // 1.5e-3 (BF16) of their rms, cosine at least 0.999998.
+  struct Dims {
+    int input_size;
+    int d;
+  };
+  const Dims dims[] = {{2048, 64}, {4096, 64}, {8192, 128}};
+  constexpr int kRows = 256;
+  for (const Dims& dim : dims) {
+    SCOPED_TRACE(::testing::Message()
+                 << "input_size=" << dim.input_size << " d=" << dim.d);
+    const LiteRtNvidiaRotatedLinearPrologueShape two_stage = {
+        kRows,
+        dim.input_size,
+        dim.d,
+        1,
+        kLiteRtNvidiaRotatedLinearQuantMain,
+        kLiteRtNvidiaRotatedLinearEmitInteger};
+    {
+      const ScopedTensorCores on(1);
+      if (!LiteRtNvidiaRotatedLinearPrologueUsesTensorCores(&two_stage)) {
+        GTEST_SKIP() << "The device does not run the tensor-core prologue.";
+      }
+    }
+    Rng rng(4100 + dim.input_size);
+    PipelineCase pc;
+    pc.group.rows = kRows;
+    pc.group.input_size = dim.input_size;
+    pc.x = MakeInput(kRows, dim.input_size, &rng);
+    // An unrotated key first (the first rotated key's launch stores it), a
+    // two-stage key (TC + piggyback), and a second two-stage key (TC alone).
+    pc.rotations.push_back(MakeRotation(dim.input_size, 0, 0, &rng));
+    pc.rotations.push_back(MakeRotation(dim.input_size, dim.d, 1, &rng));
+    pc.rotations.push_back(MakeRotation(dim.input_size, dim.d, 1, &rng));
+    // Per key a BF16 output (INT2 centered and plain) and an FP32 output
+    // (INT4 and INT8).
+    for (int k = 0; k < 3; ++k) {
+      pc.group.members.push_back(
+          MakeMember(k, 2, 96, dim.input_size, true, 2 * k, 0, &rng));
+      pc.group.members.push_back(
+          MakeMember(k, 2, 64, dim.input_size, false, 2 * k, 96, &rng));
+      pc.group.members.push_back(
+          MakeMember(k, 4, 130, dim.input_size, false, 2 * k + 1, 0, &rng));
+      pc.group.members.push_back(
+          MakeMember(k, 8, 7, dim.input_size, false, 2 * k + 1, 130, &rng));
+      pc.group.outputs.push_back({160, false});
+      pc.group.outputs.push_back({137, true});
+    }
+    DevicePipeline device;
+    ASSERT_NO_FATAL_FAILURE(UploadPipeline(pc, &device));
+
+    // The keys as the tensor-core launches store them (the unrotated key
+    // beside the first rotated key's, as the group has it).
+    const size_t total = static_cast<size_t>(kRows) * dim.input_size;
+    pc.group.keys.assign(3, HostKey());
+    {
+      const ScopedTensorCores on(1);
+      std::vector<CudaAllocation> buffers;
+      LiteRtNvidiaRotatedLinearCodesOutput outputs[3] = {};
+      for (int k = 0; k < 3; ++k) {
+        buffers.push_back(AllocateCuda(total));
+        outputs[k].codes = static_cast<int8_t*>(buffers.back().get());
+        buffers.push_back(AllocateCuda(kRows * sizeof(int32_t)));
+        outputs[k].row_offset = static_cast<int32_t*>(buffers.back().get());
+        buffers.push_back(AllocateCuda(kRows * sizeof(float)));
+        outputs[k].row_scale = static_cast<float*>(buffers.back().get());
+        buffers.push_back(AllocateCuda(kRows * sizeof(float)));
+        outputs[k].row_sum = static_cast<float*>(buffers.back().get());
+      }
+      for (int k = 1; k < 3; ++k) {
+        LiteRtNvidiaRotatedLinearPrologueShape shape = two_stage;
+        shape.two_stage = device.keys[k].two_stage;
+        ASSERT_TRUE(LiteRtNvidiaRotatedLinearPrologueUsesTensorCores(&shape));
+        ASSERT_EQ(LiteRtNvidiaLaunchRotatedLinearPrologueCodes(
+                      &shape, device.x.get(), device.keys[k].rot_d,
+                      device.keys[k].rot_m, &outputs[k],
+                      k == 1 ? &outputs[0] : nullptr,
+                      kLiteRtNvidiaRotatedLinearCodesMathAuto, nullptr),
+                  cudaSuccess);
+      }
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      for (int k = 0; k < 3; ++k) {
+        ASSERT_NO_FATAL_FAILURE(DownloadKey(
+            outputs[k].codes, outputs[k].row_offset, outputs[k].row_scale,
+            outputs[k].row_sum, kRows, dim.input_size, &pc.group.keys[k]));
+      }
+    }
+    // The unrotated key does not depend on the rotation: it is the host's.
+    for (int r = 0; r < kRows; r += 37) {
+      const prologue_reference::DynamicInt8 q = [&] {
+        std::vector<float> row(dim.input_size);
+        for (int k = 0; k < dim.input_size; ++k) {
+          row[k] = gemm_reference::Bf16BitsToFloat(
+              pc.x[static_cast<size_t>(r) * dim.input_size + k]);
+        }
+        return prologue_reference::QuantizeDynamicInt8(row.data(),
+                                                       dim.input_size);
+      }();
+      ASSERT_EQ(pc.group.keys[0].row_scale[r], q.scale) << "row " << r;
+      ASSERT_EQ(pc.group.keys[0].row_sum[r],
+                UnrotatedPrepRowSum(
+                    pc.x.data() + static_cast<size_t>(r) * dim.input_size,
+                    dim.input_size))
+          << "row " << r;
+      for (int k = 0; k < dim.input_size; ++k) {
+        ASSERT_EQ(
+            static_cast<float>(
+                pc.group.keys[0]
+                    .integers[static_cast<size_t>(r) * dim.input_size + k]),
+            q.integers[k])
+            << "row " << r << " k " << k;
+      }
+    }
+
+    Buffers tensor_cores;
+    {
+      const ScopedTensorCores on(1);
+      ASSERT_NO_FATAL_FAILURE(
+          RunPipeline(pc, device, device.x.get(), kCodesOn, &tensor_cores));
+    }
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectSameBuffers(pc.group, ExpectedOutputs(pc.group), tensor_cores));
+
+    Buffers fp32;
+    {
+      const ScopedTensorCores off(0);
+      ASSERT_NO_FATAL_FAILURE(
+          RunPipeline(pc, device, device.x.get(), kCodesOn, &fp32));
+    }
+    for (const HostMember& member : pc.group.members) {
+      const OutputSpec& output = pc.group.outputs[member.output];
+      SCOPED_TRACE(::testing::Message()
+                   << "key=" << member.key << " bit_width=" << member.bit_width
+                   << " fp32=" << output.fp32);
+      const size_t element_bytes = ElementBytes(output);
+      double error2 = 0.0;
+      double reference2 = 0.0;
+      double value2 = 0.0;
+      double dot = 0.0;
+      size_t differ = 0;
+      for (int r = 0; r < kRows; ++r) {
+        for (int n = 0; n < member.output_size; ++n) {
+          const size_t at =
+              (static_cast<size_t>(r) * output.stride + member.offset + n) *
+              element_bytes;
+          differ +=
+              std::memcmp(tensor_cores[member.output].data() + at,
+                          fp32[member.output].data() + at, element_bytes) != 0
+                  ? 1
+                  : 0;
+          float value = 0.0f;
+          float reference = 0.0f;
+          if (output.fp32) {
+            std::memcpy(&value, tensor_cores[member.output].data() + at, 4);
+            std::memcpy(&reference, fp32[member.output].data() + at, 4);
+          } else {
+            uint16_t value_bits = 0;
+            uint16_t reference_bits = 0;
+            std::memcpy(&value_bits, tensor_cores[member.output].data() + at,
+                        2);
+            std::memcpy(&reference_bits, fp32[member.output].data() + at, 2);
+            value = gemm_reference::Bf16BitsToFloat(value_bits);
+            reference = gemm_reference::Bf16BitsToFloat(reference_bits);
+          }
+          ASSERT_TRUE(std::isfinite(value) && std::isfinite(reference));
+          const double e = static_cast<double>(value) - reference;
+          error2 += e * e;
+          reference2 += static_cast<double>(reference) * reference;
+          value2 += static_cast<double>(value) * value;
+          dot += static_cast<double>(value) * reference;
+        }
+      }
+      ASSERT_GT(reference2, 0.0);
+      const double relative_rms = std::sqrt(error2 / reference2);
+      const double cosine = dot / std::sqrt(value2 * reference2);
+      std::printf(
+          "[TcPipelineOutputs] I=%d key=%d INT%d %s: %zu of %d outputs "
+          "differ, relative rms %.3e, 1 - cosine %.3e\n",
+          dim.input_size, member.key, member.bit_width,
+          output.fp32 ? "FP32" : "BF16", differ, kRows * member.output_size,
+          relative_rms, 1.0 - cosine);
+      if (member.key == 0) {
+        // The unrotated key's members are the same bytes.
+        EXPECT_EQ(differ, 0u);
+      } else {
+        EXPECT_LE(relative_rms, output.fp32 ? 1e-3 : 1.5e-3);
+        EXPECT_GE(cosine, 0.999998);
+      }
+    }
   }
 }
 
