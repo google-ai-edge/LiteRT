@@ -72,6 +72,11 @@ struct ConverterV2Options {
   // the signature and the source scopes. Existing runtimes and tools look
   // tensors up by these names.
   bool tf_tensor_names = false;
+
+  // If true, fuse int8-input, float32/float16-output FULLY_CONNECTED and
+  // BATCH_MATMUL ops (Q->DQ->FC/BMM with no QuantizeOp users). The resulting
+  // ops require runtime support (FC v18 / BMM v6).
+  bool enable_int8_input_float_output = false;
 };
 
 }  // namespace litert_compiler

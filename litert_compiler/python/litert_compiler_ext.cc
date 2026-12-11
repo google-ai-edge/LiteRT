@@ -51,7 +51,8 @@ void Convert(const std::string& model_dir, const std::string& output_file_path,
              const std::string& print_ir_after, bool print_ir_module_scope,
              std::optional<int64_t> elide_elementsattrs_if_larger,
              bool log_rss, std::optional<nb::dict> metadata,
-             bool inline_buffers, bool tf_tensor_names) {
+             bool inline_buffers, bool tf_tensor_names,
+             bool enable_int8_input_float_output) {
   if (model_dir.empty()) throw nb::value_error("model_dir is empty.");
   if (output_file_path.empty()) {
     throw nb::value_error("output_file_path is empty.");
@@ -93,6 +94,7 @@ void Convert(const std::string& model_dir, const std::string& output_file_path,
   }
   parsed.inline_buffers = inline_buffers;
   parsed.tf_tensor_names = tf_tensor_names;
+  parsed.enable_int8_input_float_output = enable_int8_input_float_output;
   absl::Status status;
   {
     // Other Python threads may run during the conversion, but conversions
@@ -187,6 +189,8 @@ NB_MODULE(_litert_compiler, m) {
       nb::arg("metadata") = nb::none(),
       nb::arg("inline_buffers") = defaults.inline_buffers,
       nb::arg("tf_tensor_names") = defaults.tf_tensor_names,
+      nb::arg("enable_int8_input_float_output") =
+          defaults.enable_int8_input_float_output,
       "Converts the slim model in `model_dir` to a TFLite flatbuffer at "
       "`output_file_path`.");
   m.def("flatbuffer_to_mlir", &FlatbufferToMlirPy, nb::arg("flatbuffer"),
