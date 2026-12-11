@@ -70,8 +70,13 @@ bool TakesRowsKernels(int32_t tokens) {
 }
 
 struct Workspace {
-  size_t q, k, v, beta, g, o, valid, total;
+  size_t q, k, v, beta, g, o, valid, update, total;
 };
+
+LiteRtNvidiaGatedDeltaParams UpdateParams(
+    const LiteRtNvidiaGatedDeltaBlockParams& p) {
+  return {p.value_heads, p.key_heads, p.tokens, p.key_dim, p.value_dim};
+}
 
 Workspace Layout(const LiteRtNvidiaGatedDeltaBlockParams& p) {
   const auto align = [](size_t bytes) { return (bytes + 255) / 256 * 256; };
@@ -87,8 +92,17 @@ Workspace Layout(const LiteRtNvidiaGatedDeltaBlockParams& p) {
   w.g = align(w.beta + gates);
   w.o = align(w.g + gates);
   w.valid = align(w.o + values);
-  w.total = align(w.valid + sizeof(int32_t));
+  // The update's own workspace, where it takes one.
+  w.update = align(w.valid + sizeof(int32_t));
+  const LiteRtNvidiaGatedDeltaParams update = UpdateParams(p);
+  w.total =
+      align(w.update + LiteRtNvidiaGatedDeltaUpdateWorkspaceBytes(&update));
   return w;
+}
+
+// The update's workspace within a launch's, or null where it takes none.
+void* UpdateWorkspace(const Workspace& w, char* base) {
+  return w.total > w.update ? base + w.update : nullptr;
 }
 
 // The sum of `x` over a warp's lanes, the same value in every lane.
@@ -758,10 +772,10 @@ extern "C" cudaError_t LiteRtNvidiaLaunchGatedDeltaBlock(
     ValidLengthKernel<<<1, kValidThreads, 0, stream>>>(mask, p.tokens, valid);
     valid_len = valid;
   }
-  const LiteRtNvidiaGatedDeltaParams update = {
-      p.value_heads, p.key_heads, p.tokens, p.key_dim, p.value_dim};
-  const cudaError_t status = LiteRtNvidiaLaunchGatedDeltaUpdate(
-      &update, q, k, v, beta, g, state, valid_len, o, new_state, stream);
+  const LiteRtNvidiaGatedDeltaParams update = UpdateParams(p);
+  const cudaError_t status = LiteRtNvidiaLaunchGatedDeltaUpdateWithWorkspace(
+      &update, q, k, v, beta, g, state, valid_len, o, new_state,
+      UpdateWorkspace(w, base), stream);
   if (status != cudaSuccess) return status;
   EpilogueKernel<<<dim3(p.tokens, p.value_heads), kThreads, 0, stream>>>(
       o, zba, norm_weight, mask, p, out);
@@ -860,10 +874,10 @@ extern "C" cudaError_t LiteRtNvidiaLaunchFusedGatedDeltaBlockSplit(
   }
   cudaError_t status = cudaPeekAtLastError();
   if (status != cudaSuccess) return status;
-  const LiteRtNvidiaGatedDeltaParams update = {
-      bp.value_heads, bp.key_heads, bp.tokens, bp.key_dim, bp.value_dim};
-  status = LiteRtNvidiaLaunchGatedDeltaUpdate(&update, q, k, v, beta, g, state,
-                                              valid_out, o, new_state, stream);
+  const LiteRtNvidiaGatedDeltaParams update = UpdateParams(bp);
+  status = LiteRtNvidiaLaunchGatedDeltaUpdateWithWorkspace(
+      &update, q, k, v, beta, g, state, valid_out, o, new_state,
+      UpdateWorkspace(w, base), stream);
   if (status != cudaSuccess) return status;
   const dim3 epilogue_grid(bp.tokens, bp.value_heads);
   if (bp.tokens == 1) {

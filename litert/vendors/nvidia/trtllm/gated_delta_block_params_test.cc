@@ -111,19 +111,25 @@ TEST(GatedDeltaBlockParamsTest, RefusesEpsilonsThatAreNotNonNegative) {
   EXPECT_TRUE(LiteRtNvidiaGatedDeltaBlockSupports(&p));
 }
 
-// The workspace holds the update's operands and output in its layout, and
-// the valid length of a masked chunk: the rows' floats, an int32, and less
-// than a kilobyte of alignment per part.
+// The workspace holds the update's operands and output in its layout, the
+// valid length of a masked chunk, and the update's own workspace: the rows'
+// floats, an int32, what the update asks for, and less than a kilobyte of
+// alignment per part.
 TEST(GatedDeltaBlockParamsTest, WorkspaceHoldsTheUpdatesOperands) {
   for (const int32_t tokens : {1, 7, 1024}) {
     LiteRtNvidiaGatedDeltaBlockParams p = DecodeParams();
     p.tokens = tokens;
     const size_t bytes = LiteRtNvidiaGatedDeltaBlockWorkspaceBytes(&p);
+    const LiteRtNvidiaGatedDeltaParams update = {
+        p.value_heads, p.key_heads, p.tokens, p.key_dim, p.value_dim};
+    const size_t update_bytes =
+        LiteRtNvidiaGatedDeltaUpdateWorkspaceBytes(&update);
+    EXPECT_EQ(update_bytes > 0, tokens >= 16) << tokens;
     const size_t needed =
         static_cast<size_t>(tokens) * RowFloats(p) * sizeof(float) +
-        sizeof(int32_t);
+        sizeof(int32_t) + update_bytes;
     EXPECT_GE(bytes, needed) << tokens;
-    EXPECT_LT(bytes, needed + 7 * 256) << tokens;
+    EXPECT_LT(bytes, needed + 8 * 256) << tokens;
     EXPECT_EQ(bytes % 256, 0u) << tokens;
   }
   LiteRtNvidiaGatedDeltaBlockParams p = DecodeParams();

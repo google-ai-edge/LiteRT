@@ -886,11 +886,12 @@ TEST(FusedGatedDeltaBlockTest, PrefillInPlaceConvStateAndMasksAtWyShapes) {
   }
 }
 
-// Capturing a masked multi-row fused launch produces exactly 3 kernel nodes
-// (prologue+valid, update, epilogue+conv_state) and replays bit-identically on
-// changed inputs, valid_len, and masks.
+// Capturing a masked multi-row fused launch produces exactly 4 kernel nodes
+// (prologue+valid, the update's chunks' key products, update,
+// epilogue+conv_state) and replays bit-identically on changed inputs,
+// valid_len, and masks.
 TEST(FusedGatedDeltaBlockTest,
-     PrefillGraphCaptureLaunchesThreeKernelsAndReplays) {
+     PrefillGraphCaptureLaunchesFourKernelsAndReplays) {
   const auto sp = MakeSplitParams(
       /*tokens=*/32, /*kh=*/2, /*vh=*/4, /*dk=*/128, /*dv=*/128, /*taps=*/4,
       /*silu=*/1, /*channels_last=*/1, /*sigmoid_gate=*/0,
@@ -946,7 +947,7 @@ TEST(FusedGatedDeltaBlockTest,
   ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
   size_t num_nodes = 0;
   ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &num_nodes), cudaSuccess);
-  EXPECT_EQ(num_nodes, 3u);
+  EXPECT_EQ(num_nodes, 4u);
 
   cudaGraphExec_t exec = nullptr;
   ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
@@ -1352,11 +1353,12 @@ TEST(FusedGatedDeltaBlockTest, RowsKernelsMatchPerRowKernelsBitForBit) {
   }
 }
 
-// With either kind of kernels a masked chunk's launch is three nodes of a
-// graph captured under either mode, and every replay gives the bits of the
+// With either kind of kernels a masked chunk's launch is four nodes of a
+// graph captured under either mode (its update is two: the chunks' key
+// products go ahead of it), and every replay gives the bits of the
 // same launch enqueued on a stream, for the inputs, valid length and mask
 // that the buffers hold at that replay.
-TEST(FusedGatedDeltaBlockTest, RowsKernelsCaptureAsThreeNodesAndReplay) {
+TEST(FusedGatedDeltaBlockTest, RowsKernelsCaptureAsFourNodesAndReplay) {
   const RestoreRowsKernels restore;
   // Several segments of rows.
   const auto sp = MakeSplitParams(
@@ -1393,7 +1395,7 @@ TEST(FusedGatedDeltaBlockTest, RowsKernelsCaptureAsThreeNodesAndReplay) {
       ASSERT_EQ(launch_status, cudaSuccess);
       size_t num_nodes = 0;
       ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &num_nodes), cudaSuccess);
-      EXPECT_EQ(num_nodes, 3u);
+      EXPECT_EQ(num_nodes, 4u);
       cudaGraphExec_t exec = nullptr;
       ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
       for (const Replay& r : replays) {
