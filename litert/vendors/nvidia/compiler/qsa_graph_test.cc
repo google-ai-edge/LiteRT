@@ -1146,4 +1146,49 @@ TEST(QsaGraphTest, Int8TiledPrefillAndBitIdenticalDecode) {
   }
 }
 
+TEST(QsaGraphTest, MaskIntervalsMatchesDirectMaskBitForBit) {
+  for (const int tokens : {1, 16}) {
+    BlockGraph block(tokens, /*int8=*/true);
+    Session on_session, off_session;
+    {
+      ScopedEnvVar intervals("LITERT_NVIDIA_QSA_MASK_INTERVALS", "1");
+      ASSERT_NO_FATAL_FAILURE(
+          on_session.Build(&block, tokens, /*in_place=*/true));
+    }
+    {
+      ScopedEnvVar intervals("LITERT_NVIDIA_QSA_MASK_INTERVALS", nullptr);
+      ASSERT_NO_FATAL_FAILURE(
+          off_session.Build(&block, tokens, /*in_place=*/true));
+    }
+    CheckLowered(on_session, /*int8_caches=*/true,
+                 /*int8_value_columns=*/false);
+    CheckLowered(off_session, /*int8_caches=*/true,
+                 /*int8_value_columns=*/false);
+    // One memoized mask-rows summary shared by indexer and attention when on,
+    // none when off.
+    EXPECT_TRUE(on_session.LayersMention("cuda_qsa_mask_rows_0"));
+    EXPECT_FALSE(on_session.LayersMention("cuda_qsa_mask_rows_1"));
+    EXPECT_FALSE(off_session.LayersMention("cuda_qsa_mask_rows_"));
+
+    State on_state = RandomState(88 + tokens);
+    std::fill(on_state.ring.begin(), on_state.ring.end(), 0.0f);
+    State off_state = on_state;
+    const std::vector<std::pair<int, int>> chunks =
+        tokens == 1 ? std::vector<std::pair<int, int>>{{0, 1}, {1, 1}, {3, 1}}
+                    : std::vector<std::pair<int, int>>{{0, 16}, {16, 13}};
+    uint32_t seed = 900 + tokens;
+    for (const auto& [start, valid] : chunks) {
+      ++seed;
+      ASSERT_NO_FATAL_FAILURE(
+          Step(on_session, block, on_state, tokens, start, valid, seed));
+      ASSERT_NO_FATAL_FAILURE(
+          Step(off_session, block, off_state, tokens, start, valid, seed));
+      for (int out = 0; out < 6; ++out) {
+        EXPECT_EQ(on_session.Output(out), off_session.Output(out))
+            << "tokens=" << tokens << " start=" << start << " out=" << out;
+      }
+    }
+  }
+}
+
 }  // namespace

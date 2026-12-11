@@ -780,6 +780,9 @@ std::string BuildCompilerSdkVersion() {
       // =0: lower top-level Kronecker rotation chains ahead of "moe" ops as
       // separate TensorRT ops instead of the CUDA Kronecker rotation plugin.
       "LITERT_NVIDIA_TENSORRT_MOE_INPUT_ROTATION",
+      // =1: summarize QSA bool masks via LiteRtNvidiaQsaMaskRows into per-row
+      // [lo, hi) intervals for indexer and sparse attention.
+      "LITERT_NVIDIA_QSA_MASK_INTERVALS",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {

@@ -19670,6 +19670,43 @@ class TensorRtGraphBuilder {
     return GetQsaFp32Operand(mask, "qsa_mask_");
   }
 
+  // Optional [1, S, 4] INT32 interval summary for BOOL QSA masks, memoized
+  // once per distinct mask tensor (enabled by LITERT_NVIDIA_QSA_MASK_INTERVALS
+  // == "1", default off until device-validated).
+  static bool QsaMaskIntervalsEnabled() {
+    const char* value = std::getenv("LITERT_NVIDIA_QSA_MASK_INTERVALS");
+    return value != nullptr && std::strcmp(value, "1") == 0;
+  }
+
+  Expected<nvinfer1::ITensor*> GetQsaMaskRows(nvinfer1::ITensor* mask) {
+    if (!QsaMaskIntervalsEnabled() || mask == nullptr ||
+        mask->getType() != nvinfer1::DataType::kBOOL) {
+      return nullptr;
+    }
+    if (const auto it = qsa_mask_rows_.find(mask); it != qsa_mask_rows_.end()) {
+      return it->second;
+    }
+    TrtPtr<nvinfer1::IPluginV3> plugin(CreateQsaMaskRowsPlugin());
+    if (!plugin) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to create the QSA mask rows plugin");
+    }
+    nvinfer1::ITensor* inputs[] = {mask};
+    auto* layer =
+        tensorrt_rtx_1_5_0_99::AddPluginV3(*network_, inputs, 1, *plugin);
+    if (layer == nullptr || layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add the QSA mask rows plugin layer");
+    }
+    const std::string name =
+        "cuda_qsa_mask_rows_" + std::to_string(qsa_mask_rows_.size());
+    layer->setName(KeepName(UniqueName(name)));
+    layer->getOutput(0)->setName(KeepName(UniqueName(name)));
+    owned_plugins_.push_back(std::move(plugin));
+    qsa_mask_rows_[mask] = layer->getOutput(0);
+    return layer->getOutput(0);
+  }
+
   // odml.qsa_indexer_update as the QSA indexer plugin (ParseQsaIndexerUpdate):
   // the ring and the pool enter and leave the network in the model's type.
   Expected<void> LowerCompositeQsaIndexer(const Op& op) {
@@ -19700,16 +19737,18 @@ class TensorRtGraphBuilder {
     LITERT_ASSIGN_OR_RETURN(auto* sin, GetQsaFp32Operand(in[6], "qsa_sin_"));
     LITERT_ASSIGN_OR_RETURN(auto* start_pos, GetTensor(in[7]));
     LITERT_ASSIGN_OR_RETURN(auto* mask, GetQsaMask(in[8]));
-    TrtPtr<nvinfer1::IPluginV3> plugin(
-        CreateQsaIndexerPlugin(p.block_topk, p.rms_norm_eps, p.scale));
+    LITERT_ASSIGN_OR_RETURN(auto* mask_rows, GetQsaMaskRows(mask));
+    const bool has_mask_rows = mask_rows != nullptr;
+    TrtPtr<nvinfer1::IPluginV3> plugin(CreateQsaIndexerPlugin(
+        p.block_topk, p.rms_norm_eps, p.scale, has_mask_rows));
     if (!plugin) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to create the QSA indexer plugin");
     }
     nvinfer1::ITensor* inputs[] = {q,   k_new, states[0], states[1], norm,
-                                   cos, sin,   start_pos, mask};
+                                   cos, sin,   start_pos, mask,      mask_rows};
     auto* layer = tensorrt_rtx_1_5_0_99::AddPluginV3(
-        *network_, inputs, std::size(inputs), *plugin);
+        *network_, inputs, has_mask_rows ? 10 : 9, *plugin);
     if (layer == nullptr || layer->getOutput(0) == nullptr ||
         layer->getOutput(1) == nullptr || layer->getOutput(2) == nullptr) {
       return Error(kLiteRtStatusErrorCompilation,
@@ -19803,17 +19842,21 @@ class TensorRtGraphBuilder {
     }
     LITERT_ASSIGN_OR_RETURN(auto* topk, GetTensor(in[3]));
     LITERT_ASSIGN_OR_RETURN(auto* mask, GetQsaMask(in[4]));
+    LITERT_ASSIGN_OR_RETURN(auto* mask_rows, GetQsaMaskRows(mask));
+    const bool has_mask_rows = mask_rows != nullptr;
     const int32_t int8_tiled =
         (parsed->int8_caches && rows) ? QsaInt8TiledMode() : 0;
-    TrtPtr<nvinfer1::IPluginV3> plugin(CreateQsaAttentionPlugin(
-        p.scale, /*value_columns=*/!rows, p.k_scale, p.v_scale, int8_tiled));
+    TrtPtr<nvinfer1::IPluginV3> plugin(
+        CreateQsaAttentionPlugin(p.scale, /*value_columns=*/!rows, p.k_scale,
+                                 p.v_scale, int8_tiled, has_mask_rows));
     if (!plugin) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to create the QSA attention plugin");
     }
-    nvinfer1::ITensor* inputs[] = {q, caches[0], caches[1], topk, mask};
+    nvinfer1::ITensor* inputs[] = {q,    caches[0], caches[1],
+                                   topk, mask,      mask_rows};
     auto* layer = tensorrt_rtx_1_5_0_99::AddPluginV3(
-        *network_, inputs, std::size(inputs), *plugin);
+        *network_, inputs, has_mask_rows ? 6 : 5, *plugin);
     if (layer == nullptr || layer->getOutput(0) == nullptr) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to add the QSA attention plugin layer");
@@ -20281,6 +20324,8 @@ class TensorRtGraphBuilder {
   // Value cache inputs and their updated outputs held as [B, H, S, D],
   // including read-only inputs explicitly shared from another compiled model.
   std::unordered_set<LiteRtTensor> transposed_caches_;
+  // Memoized [1, S, 4] INT32 interval summaries for distinct BOOL QSA masks.
+  std::unordered_map<nvinfer1::ITensor*, nvinfer1::ITensor*> qsa_mask_rows_;
   // Attention blocks fused into the CUDA plugin, by member op, and the mask
   // tilings that only fed them.
   std::vector<DecodeAttentionBlock> attention_blocks_;

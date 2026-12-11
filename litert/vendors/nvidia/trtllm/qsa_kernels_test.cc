@@ -2211,6 +2211,247 @@ TEST(QsaIndexerTest, ScoreResidentMatchesLegacyScoreWorkspaceBitForBit) {
   }
 }
 
+TEST(QsaIndexerTest, MaskRowsIntervalSummaryMatchesDirectMaskBitForBit) {
+  // 1) Direct QsaMaskRowsKernel summary verification across BOOL (aligned,
+  //    unaligned rows, non-16-multiple length, arbitrary nonzero bytes, empty,
+  //    full, causal, windowed, holes, disjoint) and FLOAT (standard, hole,
+  //    ambiguous -0.5f disagreeing with DiagonalVisible > -1.0f).
+  {
+    constexpr int kRows = 8;
+    constexpr int kLen = 103;  // non-multiple of 16 -> unaligned odd rows
+    std::vector<uint8_t> bools(kRows * kLen, 0);
+    // Row 0: empty [0, 0)
+    // Row 1: full [0, 103) with arbitrary nonzero byte 0x7F
+    for (int c = 0; c < kLen; ++c) bools[1 * kLen + c] = 0x7Fu;
+    // Row 2: causal [0, 53)
+    for (int c = 0; c < 53; ++c) bools[2 * kLen + c] = 1;
+    // Row 3: sliding window [19, 86) (unaligned row + non-4-multiple edges)
+    for (int c = 19; c < 86; ++c) bools[3 * kLen + c] = (c & 1) ? 1 : 0x42u;
+    // Row 4: single column [102, 103)
+    bools[4 * kLen + 102] = 1;
+    // Row 5: non-interval with 1 hole inside [10, 70)
+    for (int c = 10; c < 70; ++c) bools[5 * kLen + c] = 1;
+    bools[5 * kLen + 41] = 0;
+    // Row 6: non-interval two disjoint spans [0, 16) U [32, 48)
+    for (int c = 0; c < 16; ++c) bools[6 * kLen + c] = 1;
+    for (int c = 32; c < 48; ++c) bools[6 * kLen + c] = 1;
+    // Row 7: interval spanning across 16-byte tail [80, 103)
+    for (int c = 80; c < 103; ++c) bools[7 * kLen + c] = 1;
+
+    Device mask_d = Upload(bools);
+    Device out_d = Allocate(kRows * 4 * sizeof(int32_t));
+    ASSERT_EQ(LiteRtNvidiaLaunchQsaMaskRows(
+                  kRows, kLen, kLiteRtNvidiaQsaMaskBool, mask_d.get(),
+                  static_cast<int32_t*>(out_d.get()), nullptr),
+              cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto got = Download<int32_t>(out_d, kRows * 4);
+    const int32_t want[kRows][4] = {
+        {0, 0, 1, 0},     {0, 103, 1, 0}, {0, 53, 1, 0}, {19, 86, 1, 0},
+        {102, 103, 1, 0}, {10, 70, 0, 0}, {0, 48, 0, 0}, {80, 103, 1, 0},
+    };
+    for (int r = 0; r < kRows; ++r) {
+      for (int j = 0; j < 4; ++j) {
+        EXPECT_EQ(got[r * 4 + j], want[r][j]) << "bool row=" << r << " j=" << j;
+      }
+    }
+  }
+  {
+    constexpr int kRows = 4;
+    constexpr int kLen = 65;
+    std::vector<float> floats(kRows * kLen, -1e9f);
+    // Row 0: interval [5, 42)
+    for (int c = 5; c < 42; ++c) floats[0 * kLen + c] = 0.0f;
+    // Row 1: empty
+    // Row 2: hole at col 20 -> non-interval
+    for (int c = 0; c < 40; ++c) floats[2 * kLen + c] = 0.0f;
+    floats[2 * kLen + 20] = -1e9f;
+    // Row 3: ambiguous entry -0.5f (> -1.0f, != 0.0f) -> must NOT be interval
+    for (int c = 0; c < 30; ++c) floats[3 * kLen + c] = 0.0f;
+    floats[3 * kLen + 35] = -0.5f;
+
+    Device mask_d = Upload(floats);
+    Device out_d = Allocate(kRows * 4 * sizeof(int32_t));
+    ASSERT_EQ(LiteRtNvidiaLaunchQsaMaskRows(
+                  kRows, kLen, kLiteRtNvidiaQsaMaskFloat, mask_d.get(),
+                  static_cast<int32_t*>(out_d.get()), nullptr),
+              cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto got = Download<int32_t>(out_d, kRows * 4);
+    EXPECT_EQ(got[0], 5);
+    EXPECT_EQ(got[1], 42);
+    EXPECT_EQ(got[2], 1);
+    EXPECT_EQ(got[4], 0);
+    EXPECT_EQ(got[5], 0);
+    EXPECT_EQ(got[6], 1);
+    EXPECT_EQ(got[10], 0);
+    EXPECT_EQ(got[14], 0);
+  }
+
+  // 2) Full indexer A/B bit-exact parity (topk, ring, pool, and scores)
+  //    comparing direct mask vs QsaMaskRows + WithMaskRows, including a
+  //    poisoned-mask non-vacuity check on all-interval batches.
+  const auto compare_indexer = [&](IndexerCase c, bool poison_mask,
+                                   const std::string& label) {
+    SCOPED_TRACE(label);
+    HoldInTypes(c);
+    const int32_t state_type =
+        c.shape.fp16_state ? kLiteRtNvidiaQsaFloat16 : kLiteRtNvidiaQsaFloat32;
+    const Typed q = AsType(c.q, c.q_type);
+    const Typed k_new = AsType(c.k_new, c.q_type);
+    const Typed ring = AsType(c.ring, state_type);
+    const Typed pool = AsType(c.pool, state_type);
+    Device q_d = Upload(q.bytes), k_d = Upload(k_new.bytes);
+    Device norm_d = Upload(c.norm), cos_d = Upload(c.cos),
+           sin_d = Upload(c.sin);
+    Device pos_d = Upload(std::vector<int32_t>{c.start_pos});
+    Device mask_d = c.bool_mask ? Upload(c.mask.bools) : Upload(c.mask.floats);
+
+    LiteRtNvidiaQsaIndexerParams params = {};
+    params.rows = c.shape.rows;
+    params.index_heads = c.shape.index_heads;
+    params.index_dim = c.shape.index_dim;
+    params.rotary_dim = c.shape.rotary_dim;
+    params.max_blocks = c.shape.max_blocks;
+    params.block_topk = c.shape.block_topk;
+    params.mask_len = c.shape.mask_len;
+    params.q_type = c.q_type;
+    params.state_type = state_type;
+    params.mask_type =
+        c.bool_mask ? kLiteRtNvidiaQsaMaskBool : kLiteRtNvidiaQsaMaskFloat;
+    params.rms_norm_eps = c.shape.eps;
+    params.scale = c.shape.scale;
+    ASSERT_TRUE(LiteRtNvidiaQsaIndexerSupports(&params)) << label;
+
+    const size_t ws_bytes = LiteRtNvidiaQsaIndexerWorkspaceBytes(&params);
+    const size_t topk_bytes =
+        static_cast<size_t>(params.rows) * params.block_topk * sizeof(int32_t);
+    Device mr_d =
+        Allocate(static_cast<size_t>(params.rows) * 4 * sizeof(int32_t));
+    ASSERT_EQ(LiteRtNvidiaLaunchQsaMaskRows(
+                  params.rows, params.mask_len, params.mask_type, mask_d.get(),
+                  static_cast<int32_t*>(mr_d.get()), nullptr),
+              cudaSuccess);
+
+    // Direct mask baseline.
+    Device ring0 = Upload(ring.bytes), pool0 = Upload(pool.bytes);
+    Device topk0 = Allocate(topk_bytes), ws0 = Allocate(ws_bytes);
+    ASSERT_EQ(cudaMemset(ws0.get(), 0xA5, ws_bytes), cudaSuccess);
+    ASSERT_EQ(LiteRtNvidiaLaunchQsaIndexerUpdate(
+                  &params, q_d.get(), k_d.get(), ring0.get(), pool0.get(),
+                  static_cast<const float*>(norm_d.get()),
+                  static_cast<const float*>(cos_d.get()),
+                  static_cast<const float*>(sin_d.get()),
+                  static_cast<const int32_t*>(pos_d.get()), mask_d.get(),
+                  static_cast<int32_t*>(topk0.get()), ws0.get(), nullptr),
+              cudaSuccess);
+
+    // Optionally overwrite the dense mask buffer with inverted/garbage bytes
+    // AFTER QsaMaskRowsKernel ran, proving interval rows never read `mask`.
+    Device mask_for_mr =
+        c.bool_mask ? Upload(c.mask.bools) : Upload(c.mask.floats);
+    if (poison_mask) {
+      const size_t mask_bytes = static_cast<size_t>(params.rows) *
+                                params.mask_len *
+                                (c.bool_mask ? sizeof(uint8_t) : sizeof(float));
+      ASSERT_EQ(cudaMemset(mask_for_mr.get(), 0xFF, mask_bytes), cudaSuccess);
+    }
+
+    Device ring1 = Upload(ring.bytes), pool1 = Upload(pool.bytes);
+    Device topk1 = Allocate(topk_bytes), ws1 = Allocate(ws_bytes);
+    ASSERT_EQ(cudaMemset(ws1.get(), 0xA5, ws_bytes), cudaSuccess);
+    ASSERT_EQ(LiteRtNvidiaLaunchQsaIndexerUpdateWithMaskRows(
+                  &params, q_d.get(), k_d.get(), ring1.get(), pool1.get(),
+                  static_cast<const float*>(norm_d.get()),
+                  static_cast<const float*>(cos_d.get()),
+                  static_cast<const float*>(sin_d.get()),
+                  static_cast<const int32_t*>(pos_d.get()), mask_for_mr.get(),
+                  static_cast<const int32_t*>(mr_d.get()),
+                  static_cast<int32_t*>(topk1.get()), ws1.get(), nullptr),
+              cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto got_topk0 = Download<uint8_t>(topk0, topk_bytes);
+    const auto got_topk1 = Download<uint8_t>(topk1, topk_bytes);
+    EXPECT_EQ(std::memcmp(got_topk0.data(), got_topk1.data(), topk_bytes), 0)
+        << label << " topk";
+    const auto got_ring0 = Download<uint8_t>(ring0, ring.bytes.size());
+    const auto got_ring1 = Download<uint8_t>(ring1, ring.bytes.size());
+    EXPECT_EQ(
+        std::memcmp(got_ring0.data(), got_ring1.data(), ring.bytes.size()), 0)
+        << label << " ring";
+    const auto got_pool0 = Download<uint8_t>(pool0, pool.bytes.size());
+    const auto got_pool1 = Download<uint8_t>(pool1, pool.bytes.size());
+    EXPECT_EQ(
+        std::memcmp(got_pool0.data(), got_pool1.data(), pool.bytes.size()), 0)
+        << label << " pool";
+  };
+
+  // Single-row decode (QsaRowScoreKernel + QsaSelectGroupsKernel): causal
+  // (poisoned), windowed (poisoned), empty (poisoned), and non-interval.
+  for (const int mode : {0, 1, 2, 3}) {
+    ref::IndexerShape s;
+    s.rows = 1;
+    s.index_heads = 8;
+    s.index_dim = 128;
+    s.rotary_dim = 64;
+    s.max_blocks = 2048;
+    s.block_topk = 256;
+    s.mask_len = 4 * s.max_blocks;
+    s.scale = 1.0f / std::sqrt(128.0f);
+    s.fp16_state = (mode % 2 == 0);
+    IndexerCase c = MakeIndexerCase(s, 4 * 1500 + 2, 310 + mode);
+    c.q_type = kLiteRtNvidiaQsaBFloat16;
+    if (mode == 1) {
+      c.mask.Causal(c.start_pos, 1, /*window=*/1234);
+    } else if (mode == 2) {
+      c.mask.Causal(c.start_pos, /*valid=*/0);
+    } else if (mode == 3) {
+      c.mask.Set(0, 500, false);
+      c.mask.Set(0, 1235, false);
+    }
+    compare_indexer(c, /*poison_mask=*/mode != 3,
+                    "decode_mode=" + std::to_string(mode));
+  }
+
+  // Prefill (rows = 64): all-interval (causal + right-padded + windowed,
+  // poisoned mask!) and mixed interval + deliberately non-interval rows.
+  for (const bool bool_mask : {true, false}) {
+    ref::IndexerShape s;
+    s.rows = 64;
+    s.index_heads = 8;
+    s.index_dim = 128;
+    s.rotary_dim = 64;
+    s.max_blocks = 1200;
+    s.block_topk = 256;
+    s.mask_len = 4 * s.max_blocks;
+    s.scale = 1.0f / std::sqrt(128.0f);
+    s.fp16_state = bool_mask;
+
+    // All-interval with causal + windowed + right-padded trailing empty rows.
+    IndexerCase c_int = MakeIndexerCase(s, 4 * 900 + 1, 330 + bool_mask);
+    c_int.q_type = kLiteRtNvidiaQsaBFloat16;
+    c_int.bool_mask = bool_mask;
+    c_int.mask.Causal(c_int.start_pos, /*valid=*/48, /*window=*/1777);
+    compare_indexer(c_int, /*poison_mask=*/true,
+                    std::string("prefill_all_interval_poisoned_bool=") +
+                        std::to_string(bool_mask));
+
+    // Mixed batch: most rows interval, rows 3/17/45 have holes/disjoint spans,
+    // and for float mask row 50 has an ambiguous -0.5f diagonal entry.
+    IndexerCase c_mix = c_int;
+    c_mix.mask.Set(3, 4 * 600 + 2, false);
+    c_mix.mask.Set(17, 4 * 700 + 0, false);
+    c_mix.mask.Set(45, 4 * 800 + 3, false);
+    if (!bool_mask) {
+      c_mix.mask.floats[50 * s.mask_len + c_mix.start_pos + 50] = -0.5f;
+    }
+    compare_indexer(c_mix, /*poison_mask=*/false,
+                    std::string("prefill_mixed_fallback_bool=") +
+                        std::to_string(bool_mask));
+  }
+}
+
 TEST(QsaIndexerTest, TimesTwoStageSelectShapes) {
   if (std::getenv("QSA_INDEXER_TIMING") == nullptr) {
     GTEST_SKIP() << "Set QSA_INDEXER_TIMING=1 on a GPU.";
@@ -4140,6 +4381,191 @@ TEST(QsaAttentionTest, Int8DecodeRowMatchesReferenceAndFitsLegacyWorkspace) {
     }
     const float tol = q_type == kLiteRtNvidiaQsaFloat32 ? 2e-5f : 1e-2f;
     ExpectClose(got_rm, want_rm, tol, "int8 row model");
+  }
+}
+
+TEST(QsaAttentionTest, MaskRowsIntervalMatchesDirectMaskBitForBit) {
+  const auto compare_attention = [&](AttentionCase c, bool poison_mask,
+                                     const std::string& label) {
+    SCOPED_TRACE(label);
+    const Typed q = AsType(c.q, c.q_type);
+    const Typed k = AsCache(c.k, c.cache_type, c.k_scale);
+    const Typed v = AsCache(c.v, c.cache_type, c.v_scale);
+    Device q_d = Upload(q.bytes), k_d = Upload(k.bytes), v_d = Upload(v.bytes);
+    Device topk_d = Upload(c.topk);
+    Device mask_d = c.bool_mask ? Upload(c.mask.bools) : Upload(c.mask.floats);
+
+    LiteRtNvidiaQsaAttentionParams p = {};
+    p.rows = c.shape.rows;
+    p.q_heads = c.shape.q_heads;
+    p.kv_heads = c.shape.kv_heads;
+    p.head_dim = c.shape.head_dim;
+    p.cache_len = c.shape.cache_len;
+    p.block_topk = c.shape.block_topk;
+    p.q_type = c.q_type;
+    p.cache_type = c.cache_type;
+    p.value_columns = c.shape.value_columns ? 1 : 0;
+    p.mask_type =
+        c.bool_mask ? kLiteRtNvidiaQsaMaskBool : kLiteRtNvidiaQsaMaskFloat;
+    p.scale = c.shape.scale;
+    p.k_scale = c.k_scale;
+    p.v_scale = c.v_scale;
+    p.int8_tiled = c.int8_tiled;
+    ASSERT_TRUE(LiteRtNvidiaQsaAttentionSupports(&p)) << label;
+
+    const size_t ws_bytes = LiteRtNvidiaQsaAttentionWorkspaceBytes(&p);
+    const size_t out_bytes = q.bytes.size();
+    Device mr_d = Allocate(static_cast<size_t>(p.rows) * 4 * sizeof(int32_t));
+    ASSERT_EQ(LiteRtNvidiaLaunchQsaMaskRows(
+                  p.rows, p.cache_len, p.mask_type, mask_d.get(),
+                  static_cast<int32_t*>(mr_d.get()), nullptr),
+              cudaSuccess);
+
+    Device out0 = Allocate(out_bytes), ws0 = Allocate(ws_bytes);
+    ASSERT_EQ(cudaMemset(out0.get(), 0xA5, out_bytes), cudaSuccess);
+    ASSERT_EQ(LiteRtNvidiaLaunchQsaAttention(
+                  &p, q_d.get(), k_d.get(), v_d.get(),
+                  static_cast<const int32_t*>(topk_d.get()), mask_d.get(),
+                  nullptr, out0.get(), ws0.get(), nullptr),
+              cudaSuccess);
+
+    Device mask_for_mr =
+        c.bool_mask ? Upload(c.mask.bools) : Upload(c.mask.floats);
+    if (poison_mask) {
+      const size_t mask_bytes = static_cast<size_t>(p.rows) * p.cache_len *
+                                (c.bool_mask ? sizeof(uint8_t) : sizeof(float));
+      ASSERT_EQ(cudaMemset(mask_for_mr.get(), 0xFF, mask_bytes), cudaSuccess);
+    }
+
+    Device out1 = Allocate(out_bytes), ws1 = Allocate(ws_bytes);
+    ASSERT_EQ(cudaMemset(out1.get(), 0xA5, out_bytes), cudaSuccess);
+    ASSERT_EQ(LiteRtNvidiaLaunchQsaAttentionWithMaskRows(
+                  &p, q_d.get(), k_d.get(), v_d.get(),
+                  static_cast<const int32_t*>(topk_d.get()), mask_for_mr.get(),
+                  static_cast<const int32_t*>(mr_d.get()), nullptr, out1.get(),
+                  ws1.get(), nullptr),
+              cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto got0 = Download<uint8_t>(out0, out_bytes);
+    const auto got1 = Download<uint8_t>(out1, out_bytes);
+    EXPECT_EQ(std::memcmp(got0.data(), got1.data(), out_bytes), 0) << label;
+  };
+
+  // 1) Tiled prefill (QsaRowBitmapKernel multi-slice + QsaTileListKernel +
+  //    QsaAttendTileKernel) for both FP16 cache and INT8 high-precision tiled
+  //    cache, across multi-slice cache_len=20000 (2 slices of 4096 blocks) and
+  //    short trailing block cache_len=515.
+  for (const bool int8_cache : {false, true}) {
+    for (const int cache_len : {515, 20000}) {
+      ref::AttentionShape s;
+      s.rows = 32;
+      s.q_heads = 8;
+      s.kv_heads = 2;
+      s.head_dim = 128;
+      s.cache_len = cache_len;
+      s.block_topk = 64;
+      s.scale = 1.0f / std::sqrt(128.0f);
+      s.value_columns = false;
+
+      // All-interval batch (causal + windowed + right-padded) with poisoned
+      // dense mask verifying zero reads of the byte mask.
+      AttentionCase c = MakeAttentionCase(s, 1700 + cache_len + int8_cache);
+      c.q_type = kLiteRtNvidiaQsaBFloat16;
+      c.cache_type =
+          int8_cache ? kLiteRtNvidiaQsaCacheInt8 : kLiteRtNvidiaQsaFloat16;
+      if (int8_cache) {
+        c.k_scale = 0.008f;
+        c.v_scale = 0.012f;
+        c.int8_tiled = 2;
+      }
+      const int pos0 = cache_len - 25;
+      c.mask.Causal(pos0, /*valid=*/25,
+                    /*window=*/cache_len > 1000 ? 15003 : 301);
+      SelectRandomBlocks(c, pos0 + 24, 1710 + cache_len);
+      // Include one boundary block in topk to exercise partly-seen exclusion.
+      if (c.topk.size() >= 2) c.topk[0] = (pos0 - 1) / 4;
+      compare_attention(c, /*poison_mask=*/true,
+                        std::string("tiled_interval_poisoned_int8=") +
+                            std::to_string(int8_cache) +
+                            "_L=" + std::to_string(cache_len));
+
+      // Mixed batch: rows 2, 11, 20 have holes -> per-row fallback to mask.
+      AttentionCase c_mix = c;
+      c_mix.mask.Set(2, pos0 - 50, false);
+      c_mix.mask.Set(11, pos0 - 101, false);
+      c_mix.mask.Set(20, pos0 - 17, false);
+      compare_attention(c_mix, /*poison_mask=*/false,
+                        std::string("tiled_mixed_fallback_int8=") +
+                            std::to_string(int8_cache) +
+                            "_L=" + std::to_string(cache_len));
+    }
+  }
+
+  // 2) Single-row decode (QsaAttendRowKernel): causal, sliding-window (both
+  //    boundary blocks in one split), empty, and non-interval across FP16 &
+  //    INT8 caches.
+  for (const bool int8_cache : {false, true}) {
+    for (const int mode : {0, 1, 2, 3}) {
+      ref::AttentionShape s;
+      s.rows = 1;
+      s.q_heads = 8;
+      s.kv_heads = 2;
+      s.head_dim = 128;
+      s.cache_len = 4099;
+      s.block_topk = 64;
+      s.scale = 1.0f / std::sqrt(128.0f);
+      s.value_columns = false;
+      AttentionCase c = MakeAttentionCase(s, 1800 + int8_cache * 10 + mode);
+      c.q_type = kLiteRtNvidiaQsaBFloat16;
+      c.cache_type =
+          int8_cache ? kLiteRtNvidiaQsaCacheInt8 : kLiteRtNvidiaQsaFloat16;
+      if (int8_cache) {
+        c.k_scale = 0.007f;
+        c.v_scale = 0.011f;
+        c.int8_tiled = 2;
+      }
+      const int pos0 = 4098;
+      if (mode == 0) {
+        c.mask.Causal(pos0, 1);
+      } else if (mode == 1) {
+        // Window with both lo%4!=0 and hi%4!=0 in the same split.
+        c.mask.Causal(pos0, 1, /*window=*/522);
+      } else if (mode == 2) {
+        c.mask.Causal(pos0, /*valid=*/0);
+      } else {
+        c.mask.Causal(pos0, 1);
+        c.mask.Set(0, 1003, false);
+      }
+      SelectRandomBlocks(c, pos0, 1820 + mode);
+      compare_attention(c, /*poison_mask=*/mode != 3,
+                        std::string("decode_row_int8=") +
+                            std::to_string(int8_cache) +
+                            "_mode=" + std::to_string(mode));
+    }
+  }
+
+  // 3) CUDA-core QsaListKernel + QsaAttendKernel (FP32 cache, rows=1 and 8).
+  for (const int rows : {1, 8}) {
+    ref::AttentionShape s;
+    s.rows = rows;
+    s.q_heads = 4;
+    s.kv_heads = 2;
+    s.head_dim = 64;
+    s.cache_len = 515;
+    s.block_topk = 32;
+    s.scale = 0.125f;
+    s.value_columns = false;
+    AttentionCase c = MakeAttentionCase(s, 1900 + rows);
+    c.q_type = kLiteRtNvidiaQsaFloat32;
+    c.cache_type = kLiteRtNvidiaQsaFloat32;
+    c.mask.Causal(450, rows > 1 ? 6 : 1, /*window=*/173);
+    SelectRandomBlocks(c, 450, 1910 + rows);
+    compare_attention(c, /*poison_mask=*/true,
+                      "list_fp32_poisoned_rows=" + std::to_string(rows));
+    c.mask.Set(0, 400, false);
+    compare_attention(c, /*poison_mask=*/false,
+                      "list_fp32_mixed_rows=" + std::to_string(rows));
   }
 }
 

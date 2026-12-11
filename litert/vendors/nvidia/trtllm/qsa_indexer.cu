@@ -90,15 +90,153 @@ __device__ __forceinline__ bool BlockComplete(const void* mask, int32_t type,
   return m[0] == 0.0f && m[1] == 0.0f && m[2] == 0.0f && m[3] == 0.0f;
 }
 
+// The diagonal entry of a mask row: whether the step's row t holds a real
+// token (right padding hides its own key). Uses precomputed [rows, 4] interval
+// bounds when available for the row, falling back to `mask` otherwise.
+__device__ __forceinline__ bool DiagonalVisibleRow(
+    const void* mask, int32_t type, int32_t mask_len,
+    const int32_t* mask_rows, int32_t row, int64_t column) {
+  if (mask_rows != nullptr) {
+    const int32_t* mr = mask_rows + int64_t{row} * 4;
+    if (mr[2] != 0) {
+      return column >= mr[0] && column < mr[1];
+    }
+  }
+  return DiagonalVisible(mask, type, int64_t{row} * mask_len + column);
+}
+
+// Whether all four keys of block `block` are visible to row `row`. Uses
+// precomputed [rows, 4] interval bounds when available for the row, falling
+// back to `mask` otherwise.
+__device__ __forceinline__ bool BlockCompleteRow(
+    const void* mask, int32_t type, int32_t mask_len,
+    const int32_t* mask_rows, int32_t row, int32_t block) {
+  if (mask_rows != nullptr) {
+    const int32_t* mr = mask_rows + int64_t{row} * 4;
+    if (mr[2] != 0) {
+      const int32_t base = 4 * block;
+      return base >= mr[0] && base + 4 <= mr[1];
+    }
+  }
+  return BlockComplete(mask, type, int64_t{row} * mask_len, block);
+}
+
+// Summarizes each row of `mask` [rows, mask_len] into [rows, 4] int32 entries
+// {lo, hi, is_interval, 0} once per chunk so downstream QSA kernels skip
+// repeated full-mask reads on interval rows.
+__global__ void __launch_bounds__(kBlock) QsaMaskRowsKernel(
+    int32_t rows, int32_t mask_len, int32_t mask_type,
+    const void* __restrict__ mask, int32_t* __restrict__ mask_rows) {
+  constexpr int kWarps = kBlock / 32;
+  __shared__ int32_t s_count[kWarps];
+  __shared__ int32_t s_lo[kWarps];
+  __shared__ int32_t s_hi[kWarps];
+  __shared__ int32_t s_ambig[kWarps];
+
+  const int32_t row = static_cast<int32_t>(blockIdx.x);
+  if (row >= rows) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid % 32;
+  const int warp = tid / 32;
+
+  int32_t count = 0;
+  int32_t lo = mask_len;
+  int32_t hi = 0;
+  int32_t ambig = 0;
+
+  if (mask_type == kLiteRtNvidiaQsaMaskBool) {
+    const uint8_t* m =
+        static_cast<const uint8_t*>(mask) + int64_t{row} * mask_len;
+    const bool aligned16 = (reinterpret_cast<uintptr_t>(m) & 15u) == 0u;
+    const int32_t vec_end = aligned16 ? (mask_len & ~15) : 0;
+    for (int32_t c = tid * 16; c < vec_end; c += kBlock * 16) {
+      const uint4 raw = *reinterpret_cast<const uint4*>(m + c);
+      if ((raw.x | raw.y | raw.z | raw.w) == 0u) continue;
+      const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+      for (int wi = 0; wi < 4; ++wi) {
+        const uint32_t w = words[wi];
+        const int32_t col = c + wi * 4;
+        if (w == 0u) continue;
+        if (w == 0x01010101u) {
+          count += 4;
+          lo = min(lo, col);
+          hi = max(hi, col + 4);
+        } else {
+#pragma unroll
+          for (int b = 0; b < 4; ++b) {
+            if (((w >> (8 * b)) & 0xFFu) != 0u) {
+              ++count;
+              lo = min(lo, col + b);
+              hi = max(hi, col + b + 1);
+            }
+          }
+        }
+      }
+    }
+    for (int32_t c = vec_end + tid; c < mask_len; c += kBlock) {
+      if (m[c] != 0) {
+        ++count;
+        lo = min(lo, c);
+        hi = max(hi, c + 1);
+      }
+    }
+  } else {
+    const float* m = static_cast<const float*>(mask) + int64_t{row} * mask_len;
+    for (int32_t c = tid; c < mask_len; c += kBlock) {
+      const float v = m[c];
+      const bool vis = v == 0.0f;
+      if (vis) {
+        ++count;
+        lo = min(lo, c);
+        hi = max(hi, c + 1);
+      }
+      if ((v > -1.0f) != vis) ambig = 1;
+    }
+  }
+
+  count = __reduce_add_sync(0xffffffffu, count);
+  lo = __reduce_min_sync(0xffffffffu, lo);
+  hi = __reduce_max_sync(0xffffffffu, hi);
+  ambig = __reduce_or_sync(0xffffffffu, ambig);
+  if (lane == 0) {
+    s_count[warp] = count;
+    s_lo[warp] = lo;
+    s_hi[warp] = hi;
+    s_ambig[warp] = ambig;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    const bool has_w = lane < kWarps;
+    const int32_t total =
+        __reduce_add_sync(0xffffffffu, has_w ? s_count[lane] : 0);
+    const int32_t min_lo =
+        __reduce_min_sync(0xffffffffu, has_w ? s_lo[lane] : mask_len);
+    const int32_t max_hi =
+        __reduce_max_sync(0xffffffffu, has_w ? s_hi[lane] : 0);
+    const int32_t any_ambig =
+        __reduce_or_sync(0xffffffffu, has_w ? s_ambig[lane] : 0);
+    if (lane == 0) {
+      int32_t* out = mask_rows + int64_t{row} * 4;
+      out[0] = total > 0 ? min_lo : 0;
+      out[1] = total > 0 ? max_hi : 0;
+      out[2] =
+          (any_ambig == 0 && (total == 0 || max_hi - min_lo == total)) ? 1 : 0;
+      out[3] = 0;
+    }
+  }
+}
+
 // The step's tokens up to the last one whose own key the mask shows.
 __device__ int32_t ValidRows(const LiteRtNvidiaQsaIndexerParams& p,
-                             const void* mask, int32_t pos0, float* scratch) {
+                             const void* mask, const int32_t* mask_rows,
+                             int32_t pos0, float* scratch) {
   int32_t valid = 0;
   for (int32_t t = threadIdx.x; t < p.rows; t += blockDim.x) {
     const int64_t column = int64_t{pos0} + t;
     if (column < p.mask_len &&
-        DiagonalVisible(mask, p.mask_type,
-                        int64_t{t} * p.mask_len + column)) {
+        DiagonalVisibleRow(mask, p.mask_type, p.mask_len, mask_rows, t,
+                           column)) {
       valid = t + 1;
     }
   }
@@ -130,9 +268,10 @@ __device__ void UpdateRingAndPool(
     State* ring, State* pool, const float* __restrict__ norm_weight,
     const float* __restrict__ cos, const float* __restrict__ sin,
     const int32_t* __restrict__ start_pos, const void* __restrict__ mask,
-    const LiteRtNvidiaQsaRows& model, int64_t ring_stride,
-    int64_t pool_stride, int32_t candidate, int32_t first_row,
-    float (*old_ring)[kMaxIndexDim], float* pooled, float* scratch) {
+    const int32_t* __restrict__ mask_rows, const LiteRtNvidiaQsaRows& model,
+    int64_t ring_stride, int64_t pool_stride, int32_t candidate,
+    int32_t first_row, float (*old_ring)[kMaxIndexDim], float* pooled,
+    float* scratch) {
   const int32_t dim = p.index_dim;
   const bool row_model = model.context_len != nullptr;
   if (row_model && !FirstOfSlot(model, first_row)) return;
@@ -162,7 +301,7 @@ __device__ void UpdateRingAndPool(
     }
     __syncthreads();
   } else {
-    valid = ValidRows(p, mask, pos0, scratch);  // synchronizes
+    valid = ValidRows(p, mask, mask_rows, pos0, scratch);  // synchronizes
   }
   const int32_t end_pos = pos0 + valid;
   const int32_t end_blk = end_pos / kLiteRtNvidiaQsaBlockTokens;
@@ -231,12 +370,13 @@ __global__ void __launch_bounds__(kBlock) QsaPoolUpdateKernel(
     State* ring, State* pool, const float* __restrict__ norm_weight,
     const float* __restrict__ cos, const float* __restrict__ sin,
     const int32_t* __restrict__ start_pos, const void* __restrict__ mask,
-    LiteRtNvidiaQsaRows model, int64_t ring_stride, int64_t pool_stride) {
+    const int32_t* __restrict__ mask_rows, LiteRtNvidiaQsaRows model,
+    int64_t ring_stride, int64_t pool_stride) {
   __shared__ float old_ring[kLiteRtNvidiaQsaBlockTokens][kMaxIndexDim];
   __shared__ float pooled[kMaxIndexDim];
   __shared__ float scratch[32];
   UpdateRingAndPool(p, k_new, ring, pool, norm_weight, cos, sin, start_pos,
-                    mask, model, ring_stride, pool_stride,
+                    mask, mask_rows, model, ring_stride, pool_stride,
                     static_cast<int32_t>(blockIdx.x),
                     static_cast<int32_t>(blockIdx.y), old_ring, pooled,
                     scratch);
@@ -611,7 +751,8 @@ __global__ void __launch_bounds__(kBlock) QsaScoreKernel(
     LiteRtNvidiaQsaIndexerParams p, int32_t row0, int32_t chunk_rows,
     int32_t group_rows, const void* __restrict__ q,
     const State* __restrict__ pool, const int32_t* __restrict__ start_pos,
-    const void* __restrict__ mask, float* __restrict__ scores) {
+    const void* __restrict__ mask, const int32_t* __restrict__ mask_rows,
+    float* __restrict__ scores) {
   // The staged operands, then the relu'd products [vector][block].
   __shared__ __align__(32) float shared[kTensorCores ? kScoreShared
                                                      : 2 * kTileDims *
@@ -721,7 +862,8 @@ __global__ void __launch_bounds__(kBlock) QsaScoreKernel(
     if (block >= bound) continue;
     const int32_t row = first + r;
     float score = kHiddenScore;
-    if (BlockComplete(mask, p.mask_type, int64_t{row} * p.mask_len, block)) {
+    if (BlockCompleteRow(mask, p.mask_type, p.mask_len, mask_rows, row,
+                         block)) {
       float sum = 0.0f;
       if (!dense) {
         for (int32_t h = 0; h < heads; ++h) sum += products[r * heads + h][b];
@@ -744,7 +886,7 @@ __global__ void __launch_bounds__(kBlock) QsaScoreResidentBf16Kernel(
     LiteRtNvidiaQsaIndexerParams p, int32_t row0, int32_t chunk_rows,
     const void* __restrict__ q, const State* __restrict__ pool,
     const int32_t* __restrict__ start_pos, const void* __restrict__ mask,
-    float* __restrict__ scores) {
+    const int32_t* __restrict__ mask_rows, float* __restrict__ scores) {
   constexpr bool kFp16State = sizeof(State) == 2;
   constexpr int kPoolParts = kFp16State ? 2 : 3;
   constexpr int kColFrags = kPoolBlocks / 32;
@@ -906,7 +1048,8 @@ __global__ void __launch_bounds__(kBlock) QsaScoreResidentBf16Kernel(
     if (block >= bound) continue;
     const int32_t row = first + r;
     float score = kHiddenScore;
-    if (BlockComplete(mask, p.mask_type, int64_t{row} * p.mask_len, block)) {
+    if (BlockCompleteRow(mask, p.mask_type, p.mask_len, mask_rows, row,
+                         block)) {
       score = (dense ? 0.0f : totals[r * kPoolBlocks + b]) * p.scale;
     }
     scores[int64_t{row - row0} * p.max_blocks + block] = score;
@@ -921,7 +1064,7 @@ __global__ void __launch_bounds__(kBlock) QsaScoreResidentHalfKernel(
     LiteRtNvidiaQsaIndexerParams p, int32_t row0, int32_t chunk_rows,
     const void* __restrict__ q, const State* __restrict__ pool,
     const int32_t* __restrict__ start_pos, const void* __restrict__ mask,
-    float* __restrict__ scores) {
+    const int32_t* __restrict__ mask_rows, float* __restrict__ scores) {
   namespace wmma = nvcuda::wmma;
   constexpr bool kFp16State = sizeof(State) == 2;
   constexpr int kPoolBlocks = 64;
@@ -1075,7 +1218,8 @@ __global__ void __launch_bounds__(kBlock) QsaScoreResidentHalfKernel(
     if (block >= bound) continue;
     const int32_t row = first + r;
     float score = kHiddenScore;
-    if (BlockComplete(mask, p.mask_type, int64_t{row} * p.mask_len, block)) {
+    if (BlockCompleteRow(mask, p.mask_type, p.mask_len, mask_rows, row,
+                         block)) {
       score = (dense ? 0.0f : totals[r * kPoolBlocks + b]) * p.scale;
     }
     scores[int64_t{row - row0} * p.max_blocks + block] = score;
@@ -1194,8 +1338,8 @@ __global__ void __launch_bounds__(kBlock) QsaRowScoreKernel(
     const void* __restrict__ k_new, State* ring, State* pool,
     const float* __restrict__ norm_weight, const float* __restrict__ cos,
     const float* __restrict__ sin, const int32_t* __restrict__ start_pos,
-    const void* __restrict__ mask, uint32_t* __restrict__ keys,
-    uint8_t* __restrict__ order) {
+    const void* __restrict__ mask, const int32_t* __restrict__ mask_rows,
+    uint32_t* __restrict__ keys, uint8_t* __restrict__ order) {
   // Elements of a 16-byte copy; a row's stride keeps the lanes' reads of
   // their rows on different banks.
   constexpr int kChunk = 16 / sizeof(State);
@@ -1245,6 +1389,10 @@ __global__ void __launch_bounds__(kBlock) QsaRowScoreKernel(
     const int32_t s = at_round * kRowScoreRows + row;
     return (s % slots) * kGroups + s / slots;
   };
+  const bool row0_interval = mask_rows != nullptr && mask_rows[2] != 0;
+  const int32_t row0_lo = row0_interval ? mask_rows[0] : 0;
+  const int32_t row0_hi = row0_interval ? mask_rows[1] : 0;
+
   // Starts the copies of a round's rows and of their mask entries.
   const auto fetch = [&](int32_t at_round, int buffer) {
     const int row = tid / kThreadsPerRow;
@@ -1258,7 +1406,7 @@ __global__ void __launch_bounds__(kBlock) QsaRowScoreKernel(
           CopyAsync16(to + c, from + c);
         }
       }
-      if (part == 0) {
+      if (part == 0 && !row0_interval) {
         if (p.mask_type == kLiteRtNvidiaQsaMaskBool) {
           CopyAsync4(&mask_s[buffer][row * 4],
                      static_cast<const uint8_t*>(mask) + int64_t{4} * block);
@@ -1283,8 +1431,8 @@ __global__ void __launch_bounds__(kBlock) QsaRowScoreKernel(
       completing_round % static_cast<int32_t>(gridDim.x) == round;
   const auto update = [&]() {
     UpdateRingAndPool(p, k_new, ring, pool, norm_weight, cos, sin, start_pos,
-                      mask, LiteRtNvidiaQsaRows{}, 0, 0, 0, 0, old_ring, pooled,
-                      scratch);
+                      mask, mask_rows, LiteRtNvidiaQsaRows{}, 0, 0, 0, 0,
+                      old_ring, pooled, scratch);
     __syncthreads();
   };
   if (updates && completing_round == round) update();
@@ -1336,7 +1484,10 @@ __global__ void __launch_bounds__(kBlock) QsaRowScoreKernel(
         const uint32_t* m = &mask_s[buffer][lane * 4];
         bool complete = false;
         if (block < bound) {
-          if (p.mask_type == kLiteRtNvidiaQsaMaskBool) {
+          if (row0_interval) {
+            const int32_t base = 4 * block;
+            complete = base >= row0_lo && base + 4 <= row0_hi;
+          } else if (p.mask_type == kLiteRtNvidiaQsaMaskBool) {
             const uint32_t bytes = m[0];
             complete = (bytes & 0xFFu) != 0 && (bytes & 0xFF00u) != 0 &&
                        (bytes & 0xFF0000u) != 0 && (bytes & 0xFF000000u) != 0;
@@ -3222,8 +3373,9 @@ template <typename State>
 cudaError_t Launch(const LiteRtNvidiaQsaIndexerParams& p, const void* q,
                    const void* k_new, State* ring, State* pool,
                    const float* norm_weight, const float* cos, const float* sin,
-                   const int32_t* start_pos, const void* mask, int32_t* topk,
-                   float* scores, int32_t* list, cudaStream_t stream) {
+                   const int32_t* start_pos, const void* mask,
+                   const int32_t* mask_rows, int32_t* topk, float* scores,
+                   int32_t* list, cudaStream_t stream) {
   if (const GroupPlan plan = PlanGroups<State>(p, ExtendedGroupsEnabled());
       plan.slots != 0) {
     // One row: the update and the groups' sorted keys, then the selection
@@ -3236,13 +3388,13 @@ cudaError_t Launch(const LiteRtNvidiaQsaIndexerParams& p, const void* q,
     if (plan.groups == kBaseGroups) {
       QsaRowScoreKernel<State, kBaseGroups><<<ctas, kBlock, 0, stream>>>(
           p, plan.slots, q, k_new, ring, pool, norm_weight, cos, sin, start_pos,
-          mask, keys, order);
+          mask, mask_rows, keys, order);
       QsaSelectGroupsKernel<1><<<1, kSelectThreads, 0, stream>>>(
           p, plan.slots, keys, order, topk);
     } else {
       QsaRowScoreKernel<State, kExtendedGroups><<<ctas, kBlock, 0, stream>>>(
           p, plan.slots, q, k_new, ring, pool, norm_weight, cos, sin, start_pos,
-          mask, keys, order);
+          mask, mask_rows, keys, order);
       QsaSelectGroupsKernel<2><<<1, kSelectThreads, 0, stream>>>(
           p, plan.slots, keys, order, topk);
     }
@@ -3251,7 +3403,7 @@ cudaError_t Launch(const LiteRtNvidiaQsaIndexerParams& p, const void* q,
   const int32_t candidates = std::max(
       1, std::min(p.max_blocks, p.rows / kLiteRtNvidiaQsaBlockTokens + 2));
   QsaPoolUpdateKernel<State><<<candidates, kBlock, 0, stream>>>(
-      p, k_new, ring, pool, norm_weight, cos, sin, start_pos, mask,
+      p, k_new, ring, pool, norm_weight, cos, sin, start_pos, mask, mask_rows,
       LiteRtNvidiaQsaRows{}, 0, 0);
   const int32_t chunk = ChunkRows(p);
   const int32_t group = GroupRows(p);
@@ -3269,21 +3421,21 @@ cudaError_t Launch(const LiteRtNvidiaQsaIndexerParams& p, const void* q,
             (p.max_blocks + kPoolBlocks - 1) / kPoolBlocks;
         QsaScoreResidentBf16Kernel<State, kPoolBlocks>
             <<<dim3(res_tiles, row_tiles), kBlock, 0, stream>>>(
-                p, row0, rows, q, pool, start_pos, mask, scores);
+                p, row0, rows, q, pool, start_pos, mask, mask_rows, scores);
       } else {
         const int32_t res_tiles = (p.max_blocks + 64 - 1) / 64;
         QsaScoreResidentHalfKernel<State>
             <<<dim3(res_tiles, row_tiles), kBlock, 0, stream>>>(
-                p, row0, rows, q, pool, start_pos, mask, scores);
+                p, row0, rows, q, pool, start_pos, mask, mask_rows, scores);
       }
     } else if (p.rows >= kTensorScoreRows && p.index_dim % 16 == 0) {
       const dim3 grid(tiles, (rows + group - 1) / group);
       QsaScoreKernel<State, true><<<grid, kBlock, 0, stream>>>(
-          p, row0, rows, group, q, pool, start_pos, mask, scores);
+          p, row0, rows, group, q, pool, start_pos, mask, mask_rows, scores);
     } else {
       const dim3 grid(tiles, (rows + group - 1) / group);
       QsaScoreKernel<State, false><<<grid, kBlock, 0, stream>>>(
-          p, row0, rows, group, q, pool, start_pos, mask, scores);
+          p, row0, rows, group, q, pool, start_pos, mask, mask_rows, scores);
     }
     LaunchSelect(p, row0, rows, start_pos, nullptr, scores, list, topk,
                  stream);
@@ -3319,8 +3471,8 @@ cudaError_t LaunchRows(const LiteRtNvidiaQsaIndexerParams& p,
     const int32_t candidates = std::max(
         1, std::min(p.max_blocks, p.rows / kLiteRtNvidiaQsaBlockTokens + 2));
     QsaPoolUpdateKernel<State><<<dim3(candidates, p.rows), kBlock, 0, stream>>>(
-        p, k_new, ring, pool, norm_weight, cos, sin, nullptr, nullptr, model,
-        ring_stride, pool_stride);
+        p, k_new, ring, pool, norm_weight, cos, sin, nullptr, nullptr, nullptr,
+        model, ring_stride, pool_stride);
   }
   return cudaPeekAtLastError();
 }
@@ -3369,11 +3521,31 @@ extern "C" size_t LiteRtNvidiaQsaIndexerWorkspaceBytes(
                           SelectCandidates(*params) * sizeof(int32_t));
 }
 
-extern "C" cudaError_t LiteRtNvidiaLaunchQsaIndexerUpdate(
+extern "C" bool LiteRtNvidiaQsaMaskRowsSupports(int32_t rows, int32_t mask_len,
+                                                int32_t mask_type) {
+  return rows >= 1 && mask_len >= 1 &&
+         (mask_type == kLiteRtNvidiaQsaMaskBool ||
+          mask_type == kLiteRtNvidiaQsaMaskFloat);
+}
+
+extern "C" cudaError_t LiteRtNvidiaLaunchQsaMaskRows(
+    int32_t rows, int32_t mask_len, int32_t mask_type, const void* mask,
+    int32_t* mask_rows, cudaStream_t stream) {
+  if (!LiteRtNvidiaQsaMaskRowsSupports(rows, mask_len, mask_type) ||
+      mask == nullptr || mask_rows == nullptr) {
+    return cudaErrorInvalidValue;
+  }
+  QsaMaskRowsKernel<<<rows, kBlock, 0, stream>>>(rows, mask_len, mask_type,
+                                                 mask, mask_rows);
+  return cudaPeekAtLastError();
+}
+
+extern "C" cudaError_t LiteRtNvidiaLaunchQsaIndexerUpdateWithMaskRows(
     const LiteRtNvidiaQsaIndexerParams* params, const void* q,
     const void* k_new, void* ring, void* pool, const float* norm_weight,
     const float* cos, const float* sin, const int32_t* start_pos,
-    const void* mask, int32_t* topk, void* workspace, cudaStream_t stream) {
+    const void* mask, const int32_t* mask_rows, int32_t* topk, void* workspace,
+    cudaStream_t stream) {
   if (!LiteRtNvidiaQsaIndexerSupports(params) || q == nullptr ||
       k_new == nullptr || ring == nullptr || pool == nullptr ||
       norm_weight == nullptr || cos == nullptr || sin == nullptr ||
@@ -3388,11 +3560,21 @@ extern "C" cudaError_t LiteRtNvidiaLaunchQsaIndexerUpdate(
   if (params->state_type == kLiteRtNvidiaQsaFloat16) {
     return Launch(*params, q, k_new, static_cast<__half*>(ring),
                   static_cast<__half*>(pool), norm_weight, cos, sin, start_pos,
-                  mask, topk, scores, list, stream);
+                  mask, mask_rows, topk, scores, list, stream);
   }
   return Launch(*params, q, k_new, static_cast<float*>(ring),
                 static_cast<float*>(pool), norm_weight, cos, sin, start_pos,
-                mask, topk, scores, list, stream);
+                mask, mask_rows, topk, scores, list, stream);
+}
+
+extern "C" cudaError_t LiteRtNvidiaLaunchQsaIndexerUpdate(
+    const LiteRtNvidiaQsaIndexerParams* params, const void* q,
+    const void* k_new, void* ring, void* pool, const float* norm_weight,
+    const float* cos, const float* sin, const int32_t* start_pos,
+    const void* mask, int32_t* topk, void* workspace, cudaStream_t stream) {
+  return LiteRtNvidiaLaunchQsaIndexerUpdateWithMaskRows(
+      params, q, k_new, ring, pool, norm_weight, cos, sin, start_pos, mask,
+      /*mask_rows=*/nullptr, topk, workspace, stream);
 }
 
 extern "C" bool LiteRtNvidiaQsaIndexerRowsSupports(
