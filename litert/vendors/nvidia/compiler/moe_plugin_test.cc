@@ -592,6 +592,58 @@ TEST_P(MoePluginTest, FailedDeviceAllocationFallsBackToHost) {
   }
 }
 
+// A failed cudaHostAlloc loads the arena into device memory, where the device
+// has room for it, instead of dropping the layer.
+TEST_P(MoePluginTest, HostAllocFailureFallsBackToDevice) {
+  setenv("LITERT_NVIDIA_MOE_PLACEMENT", "host", 1);
+  struct ScopedFailHostAlloc {
+    ScopedFailHostAlloc() { SetMoeFailHostAllocForTest(true); }
+    ~ScopedFailHostAlloc() {
+      SetMoeFailHostAllocForTest(false);
+      SetMoeDeviceFreeBytesForTest(-1);
+    }
+  } fail_alloc;
+  {
+    const std::vector<Layer> layers =
+        WriteModel(Path("host_alloc_fallback"), {16, 256, 96, 64, 0}, 2, 44);
+    ASSERT_EQ(layers.size(), 2u);
+    size_t device_before = 0;
+    size_t host_before = 0;
+    MoeArenaBytes(&device_before, &host_before);
+    std::vector<std::unique_ptr<nvinfer1::IPluginV3>> plugins;
+    for (const Layer& layer : layers) {
+      plugins.push_back(Deserialize(layer));
+      ASSERT_NE(plugins.back(), nullptr);
+    }
+    for (const Layer& layer : layers) {
+      ExpectArena(layer, /*expect_device=*/true, ExpertMajor());
+    }
+    size_t device_after = 0;
+    size_t host_after = 0;
+    MoeArenaBytes(&device_after, &host_after);
+    EXPECT_EQ(host_after, host_before);
+    EXPECT_GT(device_after, device_before);
+  }
+  {
+    // Without the arena's bytes free over the 512 MiB headroom the layer
+    // fails to load, as it did.
+    const std::vector<Layer> layers =
+        WriteModel(Path("host_alloc_no_room"), {16, 256, 96, 64, 0}, 1, 45);
+    ASSERT_EQ(layers.size(), 1u);
+    SetMoeDeviceFreeBytesForTest(int64_t{513} << 20);
+    const std::unique_ptr<nvinfer1::IPluginV3> plugin = Deserialize(layers[0]);
+    ASSERT_NE(plugin, nullptr);
+    LiteRtNvidiaMoeArena arena{};
+    bool on_device = false;
+    EXPECT_FALSE(LoadMoeArena(layers[0].source, layers[0].shape.experts,
+                              layers[0].shape.model_dim,
+                              layers[0].shape.hidden_dim, &arena, &on_device));
+    // With them free it loads into device memory.
+    SetMoeDeviceFreeBytesForTest(int64_t{514} << 20);
+    ExpectArena(layers[0], /*expect_device=*/true, ExpertMajor());
+  }
+}
+
 // Experts whose rows of one output channel are larger than the loader's
 // staging buffers (1,024 experts of 4,112-byte rows: 4.2 MB) are loaded all
 // the same, in the model's row order.

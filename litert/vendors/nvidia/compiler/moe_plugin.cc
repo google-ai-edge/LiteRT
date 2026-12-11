@@ -159,6 +159,8 @@ std::atomic<int32_t> g_stage_slots_override{-1};
 std::atomic<int32_t> g_stage_sticky_override{-1};
 std::atomic<int32_t> g_prefill_prefetch_override{-1};
 std::atomic<int32_t> g_safe_promote_override{-1};
+std::atomic<bool> g_fail_host_alloc_for_test{false};
+std::atomic<int64_t> g_host_pinned_budget_for_test{-1};
 std::atomic<int64_t> g_promote_headroom_mb_override{-1};
 thread_local uint64_t g_post_arena_hint_for_build = 0;
 thread_local bool g_post_arena_hint_device_for_build = false;
@@ -381,6 +383,46 @@ bool MoePrefillPrefetchEnabled() {
   static const bool from_env = [] {
     const char* value = std::getenv("LITERT_NVIDIA_MOE_PREFILL_PREFETCH");
     return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
+  }();
+  return from_env;
+}
+
+// Whether an arena whose page-locked host allocation fails is loaded into
+// device memory instead, where the device has room for it, rather than
+// dropped with its layer. LITERT_NVIDIA_MOE_HOST_ALLOC_FALLBACK=0 drops it,
+// as before.
+bool MoeHostAllocFallbackEnabled() {
+  static const bool from_env = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_MOE_HOST_ALLOC_FALLBACK");
+    return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
+  }();
+  return from_env;
+}
+
+// The page-locked host bytes the arenas may take in all; 0: unlimited.
+// LITERT_NVIDIA_MOE_HOST_PINNED_MAX_MB, or by default on Windows, where the
+// driver stops page-locking at a fraction of the physical memory and the
+// arenas must leave some of that to the rest of the process, what
+// MoeHostPinnedAutoBudgetBytes makes of the physical memory. Unlimited
+// elsewhere.
+uint64_t MoeHostPinnedBudgetBytes() {
+  const int64_t forced =
+      g_host_pinned_budget_for_test.load(std::memory_order_relaxed);
+  if (forced >= 0) return static_cast<uint64_t>(forced);
+  static const uint64_t from_env = []() -> uint64_t {
+    int64_t megabytes = 0;
+    if (ParseEnvInt64("LITERT_NVIDIA_MOE_HOST_PINNED_MAX_MB", &megabytes)) {
+      return MoePlacementMbToBytes(megabytes);
+    }
+#ifdef _WIN32
+    MEMORYSTATUSEX status;
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status)) {
+      return MoeHostPinnedAutoBudgetBytes(
+          static_cast<uint64_t>(status.ullTotalPhys));
+    }
+#endif
+    return 0;
   }();
   return from_env;
 }
@@ -962,6 +1004,12 @@ bool AllocateArena(Arena* arena, std::string* error) {
       g_fail_device_alloc_for_test.load(std::memory_order_relaxed)) {
     arena->memory = nullptr;
     *error = "cudaMalloc failed: simulated out of memory";
+    return false;
+  }
+  if (!arena->on_device &&
+      g_fail_host_alloc_for_test.load(std::memory_order_relaxed)) {
+    arena->memory = nullptr;
+    *error = "cudaHostAlloc failed: simulated out of memory";
     return false;
   }
   const cudaError_t status =
@@ -2183,6 +2231,66 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
   const std::vector<float> half_floats = HalfFloats();
   int device = 0;
   const bool device_known = cudaGetDevice(&device) == cudaSuccess;
+  // A host arena whose page-locked allocation fails (the driver gives out a
+  // part of the physical memory only) is loaded into device memory instead,
+  // where the device has its bytes free over the headroom: the load-time plan
+  // reserves the device for what is allocated after the arenas, which a layer
+  // that is not loaded would not need. One arena at a time, so that each
+  // sees the free memory the one before left.
+  const bool host_alloc_fallback = MoeHostAllocFallbackEnabled();
+  const uint64_t fallback_headroom = MoePlacementMbToBytes(reserve_mb);
+  const uint64_t host_budget = MoeHostPinnedBudgetBytes();
+  const uint64_t host_bytes_before = registry->host_bytes;
+  std::atomic<uint64_t> host_bytes_loaded{0};
+  std::mutex fallback_mutex;
+  const auto fall_back_to_device = [&](ArenaLoad& load) {
+    Arena* arena = load.arena.get();
+    std::lock_guard<std::mutex> lock(fallback_mutex);
+    size_t free_now = 0;
+    size_t total_now = 0;
+    if (QueryDeviceMemInfo(&free_now, &total_now) != cudaSuccess) {
+      static_cast<void>(cudaGetLastError());
+      return false;
+    }
+    if (!MoeArenaFitsOnDevice(
+            static_cast<uint64_t>(free_now),
+            MoePlacementRoundUp(static_cast<uint64_t>(arena->bytes),
+                                kMoeDeviceGranuleBytes),
+            fallback_headroom, /*need_after_bytes=*/0)) {
+      return false;
+    }
+    // A device arena has no device buffers of a hosted one, and is final.
+    if (arena->stage_memory != nullptr) {
+      cudaFree(arena->stage_memory);
+      arena->stage_memory = nullptr;
+      arena->stage_bytes = 0;
+      arena->stage_slots = 0;
+    }
+    arena->use_prefetch_buffer = false;
+    arena->prefetch_buffer = nullptr;
+    arena->prefetch_buffer_bytes = 0;
+    arena->promotable = false;
+    arena->on_device = true;
+    std::string device_error;
+    if (!AllocateArena(arena, &device_error)) {
+      static_cast<void>(cudaGetLastError());
+      arena->on_device = false;
+      return false;
+    }
+    std::fprintf(stderr,
+                 "[LiteRtNvidiaMoe] WARNING: experts at offset %llu: %s; "
+                 "loading the arena (%.1f MiB) into device memory instead "
+                 "(%.1f MiB of the device free before it; %.1f MiB of arenas "
+                 "in pinned host memory, budget %.1f MiB)\n",
+                 static_cast<unsigned long long>(load.source.offsets[0]),
+                 load.error.c_str(), arena->bytes / 1048576.0,
+                 free_now / 1048576.0,
+                 (host_bytes_before +
+                  host_bytes_loaded.load(std::memory_order_relaxed)) /
+                     1048576.0,
+                 host_budget / 1048576.0);
+    return true;
+  };
   std::atomic<size_t> next{0};
   const auto work = [&](bool helper) {
     // A new thread would otherwise use device 0.
@@ -2195,8 +2303,23 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
       ArenaLoad& load = loads[i];
       if (load.arena == nullptr) continue;
       const auto start = std::chrono::steady_clock::now();
-      if ((!load.arena->on_device &&
-           !AllocateArena(load.arena.get(), &load.error)) ||
+      bool allocated = load.arena->on_device;
+      if (!allocated) {
+        if (AllocateArena(load.arena.get(), &load.error)) {
+          allocated = true;
+          host_bytes_loaded.fetch_add(load.arena->bytes,
+                                      std::memory_order_relaxed);
+        } else if (host_alloc_fallback) {
+          static_cast<void>(cudaGetLastError());
+          if (fall_back_to_device(load)) {
+            allocated = true;
+            load.error.clear();
+          } else {
+            load.error += " (pinned host memory exhausted; no device room)";
+          }
+        }
+      }
+      if (!allocated ||
           !FillArena(load.source, load.layout, load.experts, load.model_dim,
                      load.hidden_dim, &context, load.arena.get(),
                      &load.error) ||
@@ -3758,6 +3881,14 @@ void SetMoePromoteOverrideForTest(int32_t mode) noexcept {
 void SetMoeFinalFreeMbOverrideForTest(bool enabled, int64_t mb) noexcept {
   g_final_free_override_mb.store(mb, std::memory_order_relaxed);
   g_final_free_override_enabled.store(enabled, std::memory_order_release);
+}
+
+void SetMoeFailHostAllocForTest(bool fail) noexcept {
+  g_fail_host_alloc_for_test.store(fail, std::memory_order_relaxed);
+}
+
+void SetMoeHostPinnedBudgetBytesForTest(int64_t bytes) noexcept {
+  g_host_pinned_budget_for_test.store(bytes, std::memory_order_relaxed);
 }
 
 void SetMoeSafePromoteOverrideForTest(int32_t mode) noexcept {

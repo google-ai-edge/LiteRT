@@ -145,6 +145,19 @@ bool LoadMoeArena(const MoeExpertSource& source, int32_t experts,
 // fallback without exhausting the GPU. For tests.
 void SetMoeFailDeviceAllocForTest(bool fail) noexcept;
 
+// Makes the page-locked host allocation of the arenas fail so tests can
+// exercise the device fallback (LITERT_NVIDIA_MOE_HOST_ALLOC_FALLBACK, on by
+// default: the arena is loaded into device memory where the device has its
+// bytes free over the reserve headroom) without exhausting the host's
+// page-locked memory. For tests.
+void SetMoeFailHostAllocForTest(bool fail) noexcept;
+
+// Overrides the page-locked host bytes the arenas may take in all
+// (LITERT_NVIDIA_MOE_HOST_PINNED_MAX_MB; by default a quarter of the physical
+// memory less 1 GiB on Windows and unlimited elsewhere) for tests: 0 is
+// unlimited, negative values restore the environment setting.
+void SetMoeHostPinnedBudgetBytesForTest(int64_t bytes) noexcept;
+
 // Thread-local build-time hint recording estimated device bytes allocated
 // after MoE expert arenas (e.g., static subgraph inputs / KV cache). Read by
 // CreateMoePlugin and serialized into the optional `post_alloc_bytes` field
