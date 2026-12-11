@@ -17,6 +17,7 @@
 
 #include "litert/vendors/nvidia/trtllm/int2_gemv.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -29,6 +30,7 @@
 #include <gtest/gtest.h>
 #include "cuda_runtime_api.h"
 #include "driver_types.h"
+#include "litert/vendors/nvidia/trtllm/rotated_linear_prologue.h"
 
 namespace {
 
@@ -479,6 +481,173 @@ TEST(Int2GemvTest, TimesSubbyteGemvShapes) {
       ASSERT_NO_FATAL_FAILURE(benchmark_variant(label));
     }
   }
+
+  // Group dynamic-INT8 GEMV benchmark (OutputsPerBlock 1/2/4/8, rows 1 and 8)
+  // against separate prologue + single GEMV launches.
+  for (const int rows : {1, 8}) {
+    constexpr int kIn = 2048;
+    constexpr int kOut0 = 1024;
+    constexpr int kOut1 = 512;
+    constexpr int kOut2 = 256;
+    constexpr int kTotalOut = kOut0 + kOut1 + kOut2;
+    constexpr int kTiles = 8;
+    constexpr int kPaddedTiles =
+        (kTiles + kLiteRtNvidiaSubbyteGemvTileRangePad - 1) &
+        ~(kLiteRtNvidiaSubbyteGemvTileRangePad - 1);
+    auto d_x_bf16 = AllocateCuda(static_cast<size_t>(rows) * kIn * 2);
+    auto d_x_fp32 = AllocateCuda(static_cast<size_t>(rows) * kIn * 4);
+    auto d_ranges = AllocateCuda(static_cast<size_t>(rows) * kPaddedTiles * 8);
+    auto d_pro_act = AllocateCuda(static_cast<size_t>(rows) * kIn * 2);
+    auto d_w0 = AllocateCuda(static_cast<size_t>(kOut0) * kIn * 2 / 8);
+    auto d_w1 = AllocateCuda(static_cast<size_t>(kOut1) * kIn * 4 / 8);
+    auto d_w2 = AllocateCuda(static_cast<size_t>(kOut2) * kIn * 8 / 8);
+    auto d_s_f32 = AllocateCuda(static_cast<size_t>(kTotalOut) * 4);
+    auto d_s_bf16 = AllocateCuda(static_cast<size_t>(kTotalOut) * 2);
+    auto d_out = AllocateCuda(static_cast<size_t>(rows) * kTotalOut * 2);
+    ASSERT_EQ(
+        cudaMemset(d_x_bf16.get(), 0x3c, static_cast<size_t>(rows) * kIn * 2),
+        cudaSuccess);
+    ASSERT_EQ(
+        cudaMemset(d_x_fp32.get(), 0, static_cast<size_t>(rows) * kIn * 4),
+        cudaSuccess);
+    ASSERT_EQ(cudaMemset(d_ranges.get(), 0,
+                         static_cast<size_t>(rows) * kPaddedTiles * 8),
+              cudaSuccess);
+    ASSERT_EQ(
+        cudaMemset(d_w0.get(), 0x55, static_cast<size_t>(kOut0) * kIn * 2 / 8),
+        cudaSuccess);
+    ASSERT_EQ(
+        cudaMemset(d_w1.get(), 0x33, static_cast<size_t>(kOut1) * kIn * 4 / 8),
+        cudaSuccess);
+    ASSERT_EQ(
+        cudaMemset(d_w2.get(), 0x11, static_cast<size_t>(kOut2) * kIn * 8 / 8),
+        cudaSuccess);
+    ASSERT_EQ(cudaMemset(d_s_f32.get(), 0, static_cast<size_t>(kTotalOut) * 4),
+              cudaSuccess);
+    ASSERT_EQ(
+        cudaMemset(d_s_bf16.get(), 0x3c, static_cast<size_t>(kTotalOut) * 2),
+        cudaSuccess);
+
+    LiteRtNvidiaSubbyteGemvGroupMember members[3] = {};
+    members[0].activation = d_x_fp32.get();
+    members[0].tile_ranges = static_cast<const float*>(d_ranges.get());
+    members[0].num_tiles = kTiles;
+    members[0].act_mode = kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8;
+    members[0].packed_weights = static_cast<const uint8_t*>(d_w0.get());
+    members[0].scales = d_s_f32.get();
+    members[0].output = d_out.get();
+    members[0].bit_width = 2;
+    members[0].output_size = kOut0;
+    members[0].output_stride = kTotalOut;
+    members[0].output_offset = 0;
+    members[0].centered = 1;
+
+    members[1].activation = d_x_fp32.get();
+    members[1].tile_ranges = static_cast<const float*>(d_ranges.get());
+    members[1].num_tiles = kTiles;
+    members[1].act_mode = kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8;
+    members[1].packed_weights = static_cast<const uint8_t*>(d_w1.get());
+    members[1].scales = static_cast<const float*>(d_s_f32.get()) + kOut0;
+    members[1].output = d_out.get();
+    members[1].bit_width = 4;
+    members[1].output_size = kOut1;
+    members[1].output_stride = kTotalOut;
+    members[1].output_offset = kOut0;
+    members[1].centered = 0;
+
+    members[2].activation = d_x_bf16.get();
+    members[2].tile_ranges = nullptr;
+    members[2].num_tiles = 0;
+    members[2].act_mode = kLiteRtNvidiaSubbyteGemvActBf16DynamicInt8;
+    members[2].packed_weights = static_cast<const uint8_t*>(d_w2.get());
+    members[2].scales =
+        static_cast<const float*>(d_s_f32.get()) + kOut0 + kOut1;
+    members[2].output = d_out.get();
+    members[2].bit_width = 8;
+    members[2].output_size = kOut2;
+    members[2].output_stride = kTotalOut;
+    members[2].output_offset = kOut0 + kOut1;
+    members[2].centered = 0;
+
+    auto time_fn = [&](const char* label, auto&& fn) {
+      for (int w = 0; w < 5; ++w) ASSERT_EQ(fn(), cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      cudaEvent_t start, stop;
+      ASSERT_EQ(cudaEventCreate(&start), cudaSuccess);
+      ASSERT_EQ(cudaEventCreate(&stop), cudaSuccess);
+      constexpr int kIters = 100;
+      ASSERT_EQ(cudaEventRecord(start), cudaSuccess);
+      for (int i = 0; i < kIters; ++i) ASSERT_EQ(fn(), cudaSuccess);
+      ASSERT_EQ(cudaEventRecord(stop), cudaSuccess);
+      ASSERT_EQ(cudaEventSynchronize(stop), cudaSuccess);
+      float ms = 0.0f;
+      ASSERT_EQ(cudaEventElapsedTime(&ms, start, stop), cudaSuccess);
+      std::printf("group_dyn rows=%d %-14s %7.2f us\n", rows, label,
+                  ms * 1000.0f / kIters);
+      cudaEventDestroy(start);
+      cudaEventDestroy(stop);
+    };
+
+    const LiteRtNvidiaRotatedLinearPrologueShape pro_shape = {
+        rows,
+        kIn,
+        0,
+        0,
+        kLiteRtNvidiaRotatedLinearQuantMain,
+        kLiteRtNvidiaRotatedLinearEmitDequantized};
+    time_fn("pro+3x_single", [&]() -> cudaError_t {
+      cudaError_t s = LiteRtNvidiaLaunchRotatedLinearPrologue(
+          &pro_shape, d_x_bf16.get(), nullptr, nullptr, d_pro_act.get(),
+          nullptr, nullptr, nullptr);
+      if (s != cudaSuccess) return s;
+      s = LiteRtNvidiaLaunchBf16SubbytePerChannelGemvRows(
+          d_pro_act.get(), static_cast<const uint8_t*>(d_w0.get()),
+          d_s_bf16.get(), d_out.get(), 2, rows, kIn, kOut0, nullptr);
+      if (s != cudaSuccess) return s;
+      s = LiteRtNvidiaLaunchBf16SubbytePerChannelGemvRows(
+          d_pro_act.get(), static_cast<const uint8_t*>(d_w1.get()),
+          d_s_bf16.get(), d_out.get(), 4, rows, kIn, kOut1, nullptr);
+      if (s != cudaSuccess) return s;
+      return LiteRtNvidiaLaunchBf16SubbytePerChannelGemvRows(
+          d_pro_act.get(), static_cast<const uint8_t*>(d_w2.get()),
+          d_s_bf16.get(), d_out.get(), 8, rows, kIn, kOut2, nullptr);
+    });
+    time_fn("dyn_mixed_def", [&]() {
+      return LiteRtNvidiaLaunchBf16SubbyteGemvGroup(members, 3, rows, kIn,
+                                                    nullptr);
+    });
+    // Also time realistic rotated-only (kActKind=1) and uniform-bit groups.
+    LiteRtNvidiaSubbyteGemvGroupMember rot_members[3] = {members[0], members[1],
+                                                         members[2]};
+    rot_members[2].activation = d_x_fp32.get();
+    rot_members[2].tile_ranges = static_cast<const float*>(d_ranges.get());
+    rot_members[2].num_tiles = kTiles;
+    rot_members[2].act_mode = kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8;
+    time_fn("dyn_rot_def", [&]() {
+      return LiteRtNvidiaLaunchBf16SubbyteGemvGroup(rot_members, 3, rows, kIn,
+                                                    nullptr);
+    });
+    for (const int opb : {1, 2, 4, 8}) {
+      char label[24];
+      std::snprintf(label, sizeof(label), "dyn_rot_opb=%d", opb);
+      ScopedOutputsPerBlock guard(opb);
+      time_fn(label, [&]() {
+        return LiteRtNvidiaLaunchBf16SubbyteGemvGroup(rot_members, 3, rows, kIn,
+                                                      nullptr);
+      });
+    }
+    LiteRtNvidiaSubbyteGemvGroupMember unif_rot = rot_members[1];
+    unif_rot.output_offset = 0;
+    time_fn("single_w4_512", [&]() {
+      return LiteRtNvidiaLaunchBf16SubbytePerChannelGemvRows(
+          d_pro_act.get(), static_cast<const uint8_t*>(d_w1.get()),
+          d_s_bf16.get(), d_out.get(), 4, rows, kIn, kOut1, nullptr);
+    });
+    time_fn("dyn_rot_w4_512", [&]() {
+      return LiteRtNvidiaLaunchBf16SubbyteGemvGroup(&unif_rot, 1, rows, kIn,
+                                                    nullptr);
+    });
+  }
 }
 
 TEST(Int2GemvTest, GroupGemvPlainMatchesSingleLaunchesBitForBit) {
@@ -830,7 +999,846 @@ TEST(Int2GemvTest, GroupGemvRejectsInvalidArguments) {
   bad.centered = 1;
   EXPECT_EQ(LiteRtNvidiaLaunchBf16SubbyteGemvGroup(&bad, 1, 1, 64, nullptr),
             cudaErrorInvalidValue);
+
+  // DynamicInt8 validation rules.
+  auto d_ranges = AllocateCuda(1024);
+  ASSERT_EQ(cudaMemset(d_ranges.get(), 0, 1024), cudaSuccess);
+  LiteRtNvidiaSubbyteGemvGroupMember dyn = valid;
+  dyn.act_mode = kLiteRtNvidiaSubbyteGemvActBf16DynamicInt8;
+  dyn.centered = 1;
+  EXPECT_EQ(LiteRtNvidiaLaunchBf16SubbyteGemvGroup(&dyn, 1, 1, 64, nullptr),
+            cudaSuccess);
+  dyn.centered = 2;
+  EXPECT_EQ(LiteRtNvidiaLaunchBf16SubbyteGemvGroup(&dyn, 1, 1, 64, nullptr),
+            cudaErrorInvalidValue);
+  dyn.centered = 0;
+  dyn.tile_ranges = static_cast<const float*>(d_ranges.get());
+  dyn.num_tiles = 2;  // tile_ranges only valid for Fp32DynamicInt8
+  EXPECT_EQ(LiteRtNvidiaLaunchBf16SubbyteGemvGroup(&dyn, 1, 1, 64, nullptr),
+            cudaErrorInvalidValue);
+
+  dyn.act_mode = kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8;
+  dyn.tile_ranges = nullptr;
+  dyn.num_tiles = 0;
+  EXPECT_EQ(LiteRtNvidiaLaunchBf16SubbyteGemvGroup(&dyn, 1, 1, 64, nullptr),
+            cudaSuccess);
+  dyn.num_tiles = 2;  // non-zero num_tiles requires non-null tile_ranges
+  EXPECT_EQ(LiteRtNvidiaLaunchBf16SubbyteGemvGroup(&dyn, 1, 1, 64, nullptr),
+            cudaErrorInvalidValue);
+  dyn.tile_ranges = static_cast<const float*>(d_ranges.get());
+  dyn.num_tiles = 0;  // zero num_tiles requires null tile_ranges
+  EXPECT_EQ(LiteRtNvidiaLaunchBf16SubbyteGemvGroup(&dyn, 1, 1, 64, nullptr),
+            cudaErrorInvalidValue);
+  dyn.num_tiles = -1;
+  EXPECT_EQ(LiteRtNvidiaLaunchBf16SubbyteGemvGroup(&dyn, 1, 1, 64, nullptr),
+            cudaErrorInvalidValue);
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+}
+
+int DecodeSubbyte(const std::vector<uint8_t>& packed, size_t index, int bits) {
+  const int per_byte = 8 / bits;
+  const int mask = (1 << bits) - 1;
+  const int sign = 1 << (bits - 1);
+  const int raw =
+      (packed[index / per_byte] >> ((index % per_byte) * bits)) & mask;
+  return (raw ^ sign) - sign;
+}
+
+float RoundHalfToEvenHost(float value) {
+  const float floor_val = std::floor(value);
+  const float rest = value - floor_val;
+  float rounded = floor_val;
+  if (rest > 0.5f) {
+    rounded = floor_val + 1.0f;
+  } else if (rest == 0.5f) {
+    rounded = std::fmod(floor_val, 2.0f) == 0.0f ? floor_val : floor_val + 1.0f;
+  }
+  return rounded == 0.0f ? 0.0f : rounded;
+}
+
+float ClampInt8Host(float value) {
+  return std::fmin(std::fmax(value, -128.0f), 127.0f);
+}
+
+// Reproduces the exact thread stride, warp shuffle tree, ascending warp sum,
+// dynamic INT8 quantization, and FP32 epilogue of Bf16SubbyteGroupGemvKernel.
+std::vector<uint16_t> EvalGroupGemvDynamicInt8Host(
+    const std::vector<float>& act_fp32, const std::vector<uint8_t>& packed,
+    const std::vector<float>& scales, int bit_width, int rows, int input_size,
+    int output_size, bool centered) {
+  const int block_size = input_size >= 4096 ? 256 : 128;
+  const int warps = block_size / 32;
+  const int weights_per_word = 32 / bit_width;
+  const int words_per_row = input_size / weights_per_word;
+  std::vector<uint16_t> out(static_cast<size_t>(rows) * output_size);
+
+  for (int r = 0; r < rows; ++r) {
+    const float* row = act_fp32.data() + static_cast<size_t>(r) * input_size;
+    float rmin = 0.0f;
+    float rmax = 0.0f;
+    for (int k = 0; k < input_size; ++k) {
+      rmin = std::fmin(rmin, row[k]);
+      rmax = std::fmax(rmax, row[k]);
+    }
+    const float range = rmax - rmin;
+    const float row_scale = range / 255.0f;
+    const float row_inv = 255.0f / std::fmax(range, 1e-30f);
+    const float row_zp =
+        ClampInt8Host(RoundHalfToEvenHost(std::fma(-rmin, row_inv, -128.0f)));
+
+    // Compute row_sum in exact kernel reduction order (independent of channel).
+    float total_row_sum = 0.0f;
+    if (centered) {
+      std::vector<float> thread_rsum(block_size, 0.0f);
+      for (int tid = 0; tid < block_size; ++tid) {
+        float acc = 0.0f;
+        for (int pw = tid; pw < words_per_row; pw += block_size) {
+          const int base = pw * weights_per_word;
+          for (int k = 0; k < weights_per_word; ++k) {
+            acc += row[base + k];
+          }
+        }
+        thread_rsum[tid] = acc;
+      }
+      for (int w = 0; w < warps; ++w) {
+        float lanes[32];
+        for (int l = 0; l < 32; ++l) lanes[l] = thread_rsum[w * 32 + l];
+        for (int offset = 16; offset > 0; offset /= 2) {
+          for (int l = 0; l < offset; ++l) lanes[l] += lanes[l + offset];
+        }
+        total_row_sum += lanes[0];
+      }
+    }
+
+    for (int o = 0; o < output_size; ++o) {
+      std::vector<float> thread_acc(block_size, 0.0f);
+      for (int tid = 0; tid < block_size; ++tid) {
+        float acc = 0.0f;
+        for (int pw = tid; pw < words_per_row; pw += block_size) {
+          const int base = pw * weights_per_word;
+          for (int k = 0; k < weights_per_word; ++k) {
+            const float v = row[base + k];
+            const float a = ClampInt8Host(RoundHalfToEvenHost(
+                                std::fma(v, row_inv, row_zp))) -
+                            row_zp;
+            const float wval = static_cast<float>(DecodeSubbyte(
+                packed, static_cast<size_t>(o) * input_size + base + k,
+                bit_width));
+            acc = std::fma(a, wval, acc);
+          }
+        }
+        thread_acc[tid] = acc;
+      }
+      float total_acc = 0.0f;
+      for (int w = 0; w < warps; ++w) {
+        float lanes[32];
+        for (int l = 0; l < 32; ++l) lanes[l] = thread_acc[w * 32 + l];
+        for (int offset = 16; offset > 0; offset /= 2) {
+          for (int l = 0; l < offset; ++l) lanes[l] += lanes[l + offset];
+        }
+        total_acc += lanes[0];
+      }
+      const float s = scales[o];
+      float t = (total_acc * row_scale) * s;
+      if (centered) {
+        t = std::fma(0.5f * s, total_row_sum, t);
+      }
+      out[static_cast<size_t>(r) * output_size + o] = FloatToBf16Bits(t);
+    }
+  }
+  return out;
+}
+
+// Double-precision reference matching compiler/rotated_linear_reference.h.
+std::vector<double> EvalRotatedLinearDoubleReference(
+    const std::vector<float>& act_fp32, const std::vector<uint8_t>& packed,
+    const std::vector<float>& scales, int bit_width, int rows, int input_size,
+    int output_size, bool centered) {
+  std::vector<double> out(static_cast<size_t>(rows) * output_size);
+  std::vector<float> a_int(input_size);
+  for (int r = 0; r < rows; ++r) {
+    const float* row = act_fp32.data() + static_cast<size_t>(r) * input_size;
+    float rmin = 0.0f;
+    float rmax = 0.0f;
+    double row_sum = 0.0;
+    for (int k = 0; k < input_size; ++k) {
+      rmin = std::fmin(rmin, row[k]);
+      rmax = std::fmax(rmax, row[k]);
+      row_sum += static_cast<double>(row[k]);
+    }
+    const float range = rmax - rmin;
+    const float row_scale = range / 255.0f;
+    const float row_inv = 255.0f / std::fmax(range, 1e-30f);
+    const float row_zp =
+        ClampInt8Host(RoundHalfToEvenHost(std::fma(-rmin, row_inv, -128.0f)));
+    for (int k = 0; k < input_size; ++k) {
+      a_int[k] = ClampInt8Host(
+                     RoundHalfToEvenHost(std::fma(row[k], row_inv, row_zp))) -
+                 row_zp;
+    }
+    for (int o = 0; o < output_size; ++o) {
+      double sum = 0.0;
+      for (int k = 0; k < input_size; ++k) {
+        sum +=
+            static_cast<double>(a_int[k]) *
+            static_cast<double>(DecodeSubbyte(
+                packed, static_cast<size_t>(o) * input_size + k, bit_width)) *
+            static_cast<double>(scales[o]);
+      }
+      double val = sum * static_cast<double>(row_scale);
+      if (centered) {
+        val += 0.5 * static_cast<double>(scales[o]) * row_sum;
+      }
+      out[static_cast<size_t>(r) * output_size + o] = val;
+    }
+  }
+  return out;
+}
+
+int Bf16UlpDistance(uint16_t a, uint16_t b) {
+  auto to_ordered = [](uint16_t bits) -> int32_t {
+    if ((bits & 0x7fffu) == 0u) return 0;  // +0 and -0 equal
+    if ((bits & 0x8000u) != 0u) return -static_cast<int32_t>(bits & 0x7fffu);
+    return static_cast<int32_t>(bits & 0x7fffu);
+  };
+  const int32_t diff = to_ordered(a) - to_ordered(b);
+  return diff < 0 ? -diff : diff;
+}
+
+TEST(Int2GemvTest, GroupGemvDynamicInt8IntegersMatchPrologueBitForBit) {
+  // Use an INT8 identity weight matrix [I, I] with scales = 1.0f so output[r,
+  // k] equals bf16(a[r, k] * row_scale[r]), directly verifying that the
+  // quantized integers `a = q - zp` match
+  // LiteRtNvidiaLaunchRotatedLinearPrologue's emit=Integer output bit-for-bit
+  // across all edge rows (with range=255 on positive, negative, tie-to-even,
+  // and random rows so row_scale == 1.0f and BF16 separates every adjacent
+  // integer, plus zero, constant, sub-1e-30, and extreme-magnitude rows).
+  constexpr int kRows = 8;
+  constexpr int kInput = 64;
+
+  std::vector<uint16_t> h_x_bf16(static_cast<size_t>(kRows) * kInput, 0);
+  // Row 0: all zeros (with -0.0).
+  h_x_bf16[1] = 0x8000u;
+  // Row 1: all positive, range = 255 (row_scale == 1.0f).
+  h_x_bf16[1 * kInput + 0] = FloatToBf16Bits(255.0f);
+  for (int k = 1; k < kInput; ++k) {
+    h_x_bf16[1 * kInput + k] =
+        FloatToBf16Bits(0.5f + 2.0f * static_cast<float>(k % 63));
+  }
+  // Row 2: all negative, range = 255 (row_scale == 1.0f).
+  h_x_bf16[2 * kInput + 0] = FloatToBf16Bits(-255.0f);
+  for (int k = 1; k < kInput; ++k) {
+    h_x_bf16[2 * kInput + k] =
+        FloatToBf16Bits(-0.5f - 2.0f * static_cast<float>(k % 63));
+  }
+  // Row 3: exact tie-to-even values on range [-128, 127] (scale = 1, zp = 0).
+  h_x_bf16[3 * kInput + 0] = FloatToBf16Bits(-128.0f);
+  h_x_bf16[3 * kInput + 1] = FloatToBf16Bits(127.0f);
+  const float ties[6] = {-2.5f, -1.5f, -0.5f, 0.5f, 1.5f, 2.5f};
+  for (int k = 2; k < kInput; ++k) {
+    h_x_bf16[3 * kInput + k] = FloatToBf16Bits(ties[k % 6]);
+  }
+  // Row 4: constant non-zero row.
+  for (int k = 0; k < kInput; ++k) {
+    h_x_bf16[4 * kInput + k] = FloatToBf16Bits(5.0f);
+  }
+  // Row 5: sub-1e-30 values (exercises fmaxf(range, 1e-30f) clamp).
+  for (int k = 0; k < kInput; ++k) {
+    h_x_bf16[5 * kInput + k] = FloatToBf16Bits((k & 1) == 0 ? 1e-35f : -1e-35f);
+  }
+  // Row 6: extreme range (rmax - rmin overflows to +inf in FP32).
+  h_x_bf16[6 * kInput + 0] = FloatToBf16Bits(-2.0e38f);
+  h_x_bf16[6 * kInput + 1] = FloatToBf16Bits(2.0e38f);
+  for (int k = 2; k < kInput; ++k) {
+    h_x_bf16[6 * kInput + k] = FloatToBf16Bits(static_cast<float>(k - 32));
+  }
+  // Row 7: general random values anchored to exact range 255 ([-100, 155]).
+  Random rng{55123u};
+  h_x_bf16[7 * kInput + 0] = FloatToBf16Bits(-100.0f);
+  h_x_bf16[7 * kInput + 1] = FloatToBf16Bits(155.0f);
+  for (int k = 2; k < kInput; ++k) {
+    h_x_bf16[7 * kInput + k] = FloatToBf16Bits(rng.Next() * 90.0f + 20.0f);
+  }
+
+  std::vector<float> h_x_fp32(h_x_bf16.size());
+  for (size_t i = 0; i < h_x_bf16.size(); ++i) {
+    h_x_fp32[i] = Bf16BitsToFloat(h_x_bf16[i]);
+  }
+  // Build 4-tile per-tile (min, max) ranges padded to 16 pairs per row.
+  constexpr int kTiles = 4;
+  constexpr int kPaddedTiles =
+      (kTiles + kLiteRtNvidiaSubbyteGemvTileRangePad - 1) &
+      ~(kLiteRtNvidiaSubbyteGemvTileRangePad - 1);
+  std::vector<float> h_tile_ranges(
+      static_cast<size_t>(kRows) * kPaddedTiles * 2, 0.0f);
+  for (int r = 0; r < kRows; ++r) {
+    for (int t = 0; t < kTiles; ++t) {
+      float tmin = 0.0f;
+      float tmax = 0.0f;
+      for (int k = t * (kInput / kTiles); k < (t + 1) * (kInput / kTiles);
+           ++k) {
+        const float v = h_x_fp32[static_cast<size_t>(r) * kInput + k];
+        tmin = std::fmin(tmin, v);
+        tmax = std::fmax(tmax, v);
+      }
+      h_tile_ranges[(static_cast<size_t>(r) * kPaddedTiles + t) * 2 + 0] = tmin;
+      h_tile_ranges[(static_cast<size_t>(r) * kPaddedTiles + t) * 2 + 1] = tmax;
+    }
+  }
+
+  std::vector<uint8_t> h_id(static_cast<size_t>(kInput) * kInput, 0);
+  for (int i = 0; i < kInput; ++i) {
+    h_id[static_cast<size_t>(i) * kInput + i] = 1u;
+  }
+  std::vector<float> h_scales(kInput, 1.0f);
+
+  auto d_x_bf16 = AllocateCuda(h_x_bf16.size() * sizeof(uint16_t));
+  auto d_x_fp32 = AllocateCuda(h_x_fp32.size() * sizeof(float));
+  auto d_tiles = AllocateCuda(h_tile_ranges.size() * sizeof(float));
+  auto d_w = AllocateCuda(h_id.size());
+  auto d_scales = AllocateCuda(h_scales.size() * sizeof(float));
+  auto d_pro_int = AllocateCuda(h_x_bf16.size() * sizeof(uint16_t));
+  auto d_pro_scale = AllocateCuda(static_cast<size_t>(kRows) * sizeof(float));
+  auto d_out_bf16 = AllocateCuda(h_x_bf16.size() * sizeof(uint16_t));
+  auto d_out_fp32 = AllocateCuda(h_x_bf16.size() * sizeof(uint16_t));
+
+  ASSERT_EQ(
+      cudaMemcpy(d_x_bf16.get(), h_x_bf16.data(),
+                 h_x_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice),
+      cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(d_x_fp32.get(), h_x_fp32.data(),
+                       h_x_fp32.size() * sizeof(float), cudaMemcpyHostToDevice),
+            cudaSuccess);
+  ASSERT_EQ(
+      cudaMemcpy(d_tiles.get(), h_tile_ranges.data(),
+                 h_tile_ranges.size() * sizeof(float), cudaMemcpyHostToDevice),
+      cudaSuccess);
+  ASSERT_EQ(
+      cudaMemcpy(d_w.get(), h_id.data(), h_id.size(), cudaMemcpyHostToDevice),
+      cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(d_scales.get(), h_scales.data(),
+                       h_scales.size() * sizeof(float), cudaMemcpyHostToDevice),
+            cudaSuccess);
+
+  const LiteRtNvidiaRotatedLinearPrologueShape pro_shape = {
+      kRows,
+      kInput,
+      /*d=*/0,
+      /*two_stage=*/0,
+      kLiteRtNvidiaRotatedLinearQuantMain,
+      kLiteRtNvidiaRotatedLinearEmitInteger};
+  ASSERT_EQ(LiteRtNvidiaLaunchRotatedLinearPrologue(
+                &pro_shape, d_x_bf16.get(), nullptr, nullptr, d_pro_int.get(),
+                static_cast<float*>(d_pro_scale.get()), nullptr, nullptr),
+            cudaSuccess);
+
+  LiteRtNvidiaSubbyteGemvGroupMember members[2] = {};
+  members[0].activation = d_x_bf16.get();
+  members[0].act_mode = kLiteRtNvidiaSubbyteGemvActBf16DynamicInt8;
+  members[0].packed_weights = static_cast<const uint8_t*>(d_w.get());
+  members[0].scales = d_scales.get();
+  members[0].output = d_out_bf16.get();
+  members[0].bit_width = 8;
+  members[0].output_size = kInput;
+  members[0].output_stride = kInput;
+  members[0].output_offset = 0;
+
+  members[1] = members[0];
+  members[1].activation = d_x_fp32.get();
+  members[1].tile_ranges = static_cast<const float*>(d_tiles.get());
+  members[1].num_tiles = kTiles;
+  members[1].act_mode = kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8;
+  members[1].output = d_out_fp32.get();
+
+  ASSERT_EQ(LiteRtNvidiaLaunchBf16SubbyteGemvGroup(members, 2, kRows, kInput,
+                                                   nullptr),
+            cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+  std::vector<uint16_t> h_pro_int(h_x_bf16.size());
+  std::vector<float> h_pro_scale(kRows);
+  std::vector<uint16_t> h_out_bf16(h_x_bf16.size());
+  std::vector<uint16_t> h_out_fp32(h_x_bf16.size());
+  ASSERT_EQ(
+      cudaMemcpy(h_pro_int.data(), d_pro_int.get(),
+                 h_pro_int.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+      cudaSuccess);
+  ASSERT_EQ(
+      cudaMemcpy(h_pro_scale.data(), d_pro_scale.get(),
+                 h_pro_scale.size() * sizeof(float), cudaMemcpyDeviceToHost),
+      cudaSuccess);
+  ASSERT_EQ(
+      cudaMemcpy(h_out_bf16.data(), d_out_bf16.get(),
+                 h_out_bf16.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+      cudaSuccess);
+  ASSERT_EQ(
+      cudaMemcpy(h_out_fp32.data(), d_out_fp32.get(),
+                 h_out_fp32.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+      cudaSuccess);
+
+  for (int r = 0; r < kRows; ++r) {
+    for (int k = 0; k < kInput; ++k) {
+      const size_t idx = static_cast<size_t>(r) * kInput + k;
+      const float expected_f = Bf16BitsToFloat(h_pro_int[idx]) * h_pro_scale[r];
+      if (std::isnan(expected_f)) {
+        EXPECT_TRUE(std::isnan(Bf16BitsToFloat(h_out_bf16[idx])))
+            << "bf16 nan row=" << r << " k=" << k;
+        EXPECT_TRUE(std::isnan(Bf16BitsToFloat(h_out_fp32[idx])))
+            << "fp32 nan row=" << r << " k=" << k;
+      } else {
+        const uint16_t expected = FloatToBf16Bits(expected_f);
+        EXPECT_EQ(h_out_bf16[idx], expected) << "bf16 row=" << r << " k=" << k;
+        EXPECT_EQ(h_out_fp32[idx], expected) << "fp32 row=" << r << " k=" << k;
+      }
+      if (r == 1 || r == 2 || r == 3 || r == 7) {
+        EXPECT_EQ(h_out_bf16[idx], h_pro_int[idx])
+            << "exact-scale-1 row=" << r << " k=" << k;
+        EXPECT_EQ(h_out_fp32[idx], h_pro_int[idx])
+            << "exact-scale-1 fp32 row=" << r << " k=" << k;
+      }
+    }
+  }
+}
+
+TEST(Int2GemvTest, GroupGemvDynamicInt8MatchesHostBitForBitAndReference) {
+  struct DynMemberSpec {
+    int act_mode;
+    int num_tiles;
+    int bit_width;
+    int output_size;
+    int centered;
+    int out_buf;
+  };
+  struct DynCase {
+    const char* name;
+    int rows;
+    int input_size;
+    std::vector<DynMemberSpec> members;
+  };
+
+  const std::vector<DynCase> cases = {
+      {"rows1_i512_mixed",
+       1,
+       512,
+       {{kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8, 8, 2, 7, 1, 0},
+        {kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8, 8, 4, 13, 0, 0},
+        {kLiteRtNvidiaSubbyteGemvActBf16DynamicInt8, 0, 8, 5, 0, 1},
+        {kLiteRtNvidiaSubbyteGemvActBf16DynamicInt8, 0, 2, 9, 1, 1}}},
+      {"rows4_i1088_mixed",
+       4,
+       1088,
+       {{kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8, 0, 2, 11, 1, 0},
+        {kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8, 4, 4, 6, 0, 0},
+        {kLiteRtNvidiaSubbyteGemvActBf16DynamicInt8, 0, 8, 17, 0, 1}}},
+      {"rows2_i4096_256threads",
+       2,
+       4096,
+       {{kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8, 16, 2, 9, 1, 0},
+        {kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8, 16, 4, 15, 0, 0},
+        {kLiteRtNvidiaSubbyteGemvActBf16DynamicInt8, 0, 8, 12, 0, 1}}},
+      {"rows3_i512_odd",
+       3,
+       512,
+       {{kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8, 4, 2, 7, 1, 0},
+        {kLiteRtNvidiaSubbyteGemvActBf16DynamicInt8, 0, 4, 9, 0, 0}}},
+      {"rows5_i1088_odd",
+       5,
+       1088,
+       {{kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8, 8, 4, 6, 0, 0},
+        {kLiteRtNvidiaSubbyteGemvActBf16DynamicInt8, 0, 2, 11, 1, 1}}},
+      {"rows7_i4096_odd",
+       7,
+       4096,
+       {{kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8, 16, 8, 5, 0, 0},
+        {kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8, 16, 2, 8, 1, 0}}},
+      {"rows1_i4096_tiles20_rot_only",
+       1,
+       4096,
+       {{kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8, 20, 2, 13, 1, 0},
+        {kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8, 20, 2, 9, 0, 0}}},
+      {"rows1_i512_bf16_uniform_w4",
+       1,
+       512,
+       {{kLiteRtNvidiaSubbyteGemvActBf16DynamicInt8, 0, 4, 15, 0, 0},
+        {kLiteRtNvidiaSubbyteGemvActBf16DynamicInt8, 0, 4, 11, 0, 0}}},
+      {"rows8_i2048_tiles24_rot_only",
+       8,
+       2048,
+       {{kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8, 24, 2, 7, 1, 0},
+        {kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8, 24, 4, 9, 0, 0},
+        {kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8, 24, 8, 5, 0, 1}}},
+      {"rows8_i8192_256threads",
+       8,
+       8192,
+       {{kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8, 32, 2, 5, 1, 0},
+        {kLiteRtNvidiaSubbyteGemvActBf16DynamicInt8, 0, 4, 10, 0, 1},
+        {kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8, 1, 8, 7, 0, 1}}},
+  };
+
+  for (size_t ci = 0; ci < cases.size(); ++ci) {
+    const DynCase& c = cases[ci];
+    SCOPED_TRACE(c.name);
+    Random rng{910001u + static_cast<uint32_t>(ci * 97 + c.input_size)};
+
+    // Prepare one BF16 activation and one FP32 activation (non-BF16-exact).
+    std::vector<uint16_t> h_act_bf16(static_cast<size_t>(c.rows) *
+                                     c.input_size);
+    std::vector<float> h_act_bf16_as_f32(h_act_bf16.size());
+    std::vector<float> h_act_fp32(static_cast<size_t>(c.rows) * c.input_size);
+    for (int r = 0; r < c.rows; ++r) {
+      const float dc = (r & 1) ? 0.6f : -0.4f;
+      for (int k = 0; k < c.input_size; ++k) {
+        const size_t idx = static_cast<size_t>(r) * c.input_size + k;
+        h_act_bf16[idx] = FloatToBf16Bits(dc + rng.Next() * 1.8f);
+        h_act_bf16_as_f32[idx] = Bf16BitsToFloat(h_act_bf16[idx]);
+        h_act_fp32[idx] = dc + rng.Next() * 1.8f + 0.00137f;
+      }
+    }
+    auto d_act_bf16 = AllocateCuda(h_act_bf16.size() * sizeof(uint16_t));
+    auto d_act_fp32 = AllocateCuda(h_act_fp32.size() * sizeof(float));
+    ASSERT_EQ(cudaMemcpy(d_act_bf16.get(), h_act_bf16.data(),
+                         h_act_bf16.size() * sizeof(uint16_t),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(d_act_fp32.get(), h_act_fp32.data(),
+                   h_act_fp32.size() * sizeof(float), cudaMemcpyHostToDevice),
+        cudaSuccess);
+
+    int num_out_bufs = 0;
+    for (const DynMemberSpec& ms : c.members) {
+      if (ms.out_buf + 1 > num_out_bufs) num_out_bufs = ms.out_buf + 1;
+    }
+    constexpr int kPad = 2;
+    std::vector<int> buf_stride(num_out_bufs, kPad);
+    std::vector<int> member_offsets(c.members.size(), 0);
+    for (size_t i = 0; i < c.members.size(); ++i) {
+      member_offsets[i] = buf_stride[c.members[i].out_buf];
+      buf_stride[c.members[i].out_buf] += c.members[i].output_size;
+    }
+    for (int b = 0; b < num_out_bufs; ++b) buf_stride[b] += kPad;
+
+    constexpr uint16_t kSentinel = 0xa55au;
+    std::vector<CudaAllocation> d_outs;
+    for (int b = 0; b < num_out_bufs; ++b) {
+      const size_t elems = static_cast<size_t>(c.rows) * buf_stride[b];
+      std::vector<uint16_t> init(elems, kSentinel);
+      d_outs.push_back(AllocateCuda(elems * sizeof(uint16_t)));
+      ASSERT_EQ(cudaMemcpy(d_outs[b].get(), init.data(),
+                           elems * sizeof(uint16_t), cudaMemcpyHostToDevice),
+                cudaSuccess);
+    }
+
+    std::vector<std::vector<uint8_t>> h_weights(c.members.size());
+    std::vector<std::vector<float>> h_scales(c.members.size());
+    std::vector<CudaAllocation> d_weights;
+    std::vector<CudaAllocation> d_scales;
+    std::vector<CudaAllocation> d_tile_ranges;
+    std::vector<LiteRtNvidiaSubbyteGemvGroupMember> group_members(
+        c.members.size());
+
+    for (size_t i = 0; i < c.members.size(); ++i) {
+      const DynMemberSpec& ms = c.members[i];
+      const size_t w_bytes =
+          static_cast<size_t>(ms.output_size) * c.input_size * ms.bit_width / 8;
+      h_weights[i].resize(w_bytes);
+      for (uint8_t& byte : h_weights[i]) {
+        byte = static_cast<uint8_t>(rng.state >> 24);
+        rng.Next();
+      }
+      h_scales[i].resize(ms.output_size);
+      for (int o = 0; o < ms.output_size; ++o) {
+        // Non-BF16-exact FP32 scales.
+        h_scales[i][o] = 0.00317f + 0.00211f * std::fabs(rng.Next());
+      }
+      d_weights.push_back(AllocateCuda(w_bytes));
+      d_scales.push_back(AllocateCuda(h_scales[i].size() * sizeof(float)));
+      ASSERT_EQ(cudaMemcpy(d_weights[i].get(), h_weights[i].data(), w_bytes,
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(d_scales[i].get(), h_scales[i].data(),
+                           h_scales[i].size() * sizeof(float),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+
+      const float* tile_ptr = nullptr;
+      if (ms.act_mode == kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8 &&
+          ms.num_tiles > 0) {
+        const int padded_tiles =
+            (ms.num_tiles + kLiteRtNvidiaSubbyteGemvTileRangePad - 1) &
+            ~(kLiteRtNvidiaSubbyteGemvTileRangePad - 1);
+        std::vector<float> tr(static_cast<size_t>(c.rows) * padded_tiles * 2,
+                              0.0f);
+        for (int r = 0; r < c.rows; ++r) {
+          for (int t = 0; t < ms.num_tiles; ++t) {
+            const int begin = t * c.input_size / ms.num_tiles;
+            const int end = (t + 1) * c.input_size / ms.num_tiles;
+            float tmin = 0.0f;
+            float tmax = 0.0f;
+            for (int k = begin; k < end; ++k) {
+              const float v =
+                  h_act_fp32[static_cast<size_t>(r) * c.input_size + k];
+              tmin = std::fmin(tmin, v);
+              tmax = std::fmax(tmax, v);
+            }
+            tr[(static_cast<size_t>(r) * padded_tiles + t) * 2 + 0] = tmin;
+            tr[(static_cast<size_t>(r) * padded_tiles + t) * 2 + 1] = tmax;
+          }
+        }
+        d_tile_ranges.push_back(AllocateCuda(tr.size() * sizeof(float)));
+        ASSERT_EQ(cudaMemcpy(d_tile_ranges.back().get(), tr.data(),
+                             tr.size() * sizeof(float), cudaMemcpyHostToDevice),
+                  cudaSuccess);
+        tile_ptr = static_cast<const float*>(d_tile_ranges.back().get());
+      }
+
+      LiteRtNvidiaSubbyteGemvGroupMember& gm = group_members[i];
+      gm.activation = ms.act_mode == kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8
+                          ? d_act_fp32.get()
+                          : d_act_bf16.get();
+      gm.tile_ranges = tile_ptr;
+      gm.num_tiles = ms.num_tiles;
+      gm.act_mode = ms.act_mode;
+      gm.packed_weights = static_cast<const uint8_t*>(d_weights[i].get());
+      gm.scales = d_scales[i].get();
+      gm.output = d_outs[ms.out_buf].get();
+      gm.bit_width = ms.bit_width;
+      gm.output_size = ms.output_size;
+      gm.output_stride = buf_stride[ms.out_buf];
+      gm.output_offset = member_offsets[i];
+      gm.centered = ms.centered;
+    }
+
+    ASSERT_EQ(LiteRtNvidiaLaunchBf16SubbyteGemvGroup(
+                  group_members.data(), static_cast<int>(group_members.size()),
+                  c.rows, c.input_size, nullptr),
+              cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    std::vector<std::vector<uint16_t>> h_outs(num_out_bufs);
+    for (int b = 0; b < num_out_bufs; ++b) {
+      h_outs[b].resize(static_cast<size_t>(c.rows) * buf_stride[b]);
+      ASSERT_EQ(cudaMemcpy(h_outs[b].data(), d_outs[b].get(),
+                           h_outs[b].size() * sizeof(uint16_t),
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      for (int r = 0; r < c.rows; ++r) {
+        const size_t rb = static_cast<size_t>(r) * buf_stride[b];
+        for (int p = 0; p < kPad; ++p) {
+          EXPECT_EQ(h_outs[b][rb + p], kSentinel);
+          EXPECT_EQ(h_outs[b][rb + buf_stride[b] - 1 - p], kSentinel);
+        }
+      }
+    }
+
+    for (size_t i = 0; i < c.members.size(); ++i) {
+      const DynMemberSpec& ms = c.members[i];
+      const std::vector<float>& act =
+          ms.act_mode == kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8
+              ? h_act_fp32
+              : h_act_bf16_as_f32;
+      const std::vector<uint16_t> host_exact = EvalGroupGemvDynamicInt8Host(
+          act, h_weights[i], h_scales[i], ms.bit_width, c.rows, c.input_size,
+          ms.output_size, ms.centered != 0);
+      const std::vector<double> double_ref = EvalRotatedLinearDoubleReference(
+          act, h_weights[i], h_scales[i], ms.bit_width, c.rows, c.input_size,
+          ms.output_size, ms.centered != 0);
+
+      for (int r = 0; r < c.rows; ++r) {
+        const uint16_t* got_row =
+            h_outs[ms.out_buf].data() +
+            static_cast<size_t>(r) * buf_stride[ms.out_buf] + member_offsets[i];
+        const uint16_t* exp_row =
+            host_exact.data() + static_cast<size_t>(r) * ms.output_size;
+        ASSERT_EQ(
+            std::memcmp(got_row, exp_row,
+                        static_cast<size_t>(ms.output_size) * sizeof(uint16_t)),
+            0)
+            << "host bit-exact mismatch member=" << i << " row=" << r;
+        for (int o = 0; o < ms.output_size; ++o) {
+          const uint16_t ref_bf16 = FloatToBf16Bits(static_cast<float>(
+              double_ref[static_cast<size_t>(r) * ms.output_size + o]));
+          EXPECT_LE(Bf16UlpDistance(got_row[o], ref_bf16), 1)
+              << "member=" << i << " row=" << r << " o=" << o
+              << " got=" << Bf16BitsToFloat(got_row[o]) << " ref="
+              << double_ref[static_cast<size_t>(r) * ms.output_size + o];
+        }
+      }
+    }
+  }
+}
+
+TEST(Int2GemvTest, GroupGemvDynamicInt8ErrorNoLargerThanHeadOnDcInputs) {
+  // Compare D2's exact-integer + FP32-epilogue group GEMV against HEAD's GPU
+  // path (prologue emit=Dequantized -> BF16 GEMV with BF16 scales -> FP32
+  // centered epilogue) on inputs with mean/std in {0, 0.35, 1.0}, both
+  // centered INT2 and non-centered INT4/INT8.
+  constexpr int kRows = 4;
+  constexpr int kInput = 1024;
+  constexpr int kOut = 64;
+  struct ModeCase {
+    int bit_width;
+    bool centered;
+  };
+  const ModeCase mode_cases[] = {{2, true}, {4, false}, {8, false}};
+
+  for (const ModeCase& mc : mode_cases) {
+    for (const float dc_ratio : {0.0f, 0.35f, 1.0f}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "bits=" << mc.bit_width << " centered=" << mc.centered
+                   << " dc_ratio=" << dc_ratio);
+      Random rng{330001u +
+                 static_cast<uint32_t>(mc.bit_width * 97 +
+                                       static_cast<int>(dc_ratio * 100))};
+      std::vector<uint16_t> h_x_bf16(static_cast<size_t>(kRows) * kInput);
+      std::vector<float> h_x_fp32(h_x_bf16.size());
+      for (size_t i = 0; i < h_x_bf16.size(); ++i) {
+        // Uniform in [-sqrt(3), sqrt(3)] has std ~1.0, shifted by dc_ratio.
+        const float v = dc_ratio + rng.Next() * 1.7320508f;
+        h_x_bf16[i] = FloatToBf16Bits(v);
+        h_x_fp32[i] = Bf16BitsToFloat(h_x_bf16[i]);
+      }
+
+      const size_t w_bytes =
+          static_cast<size_t>(kOut) * kInput * mc.bit_width / 8;
+      std::vector<uint8_t> h_w(w_bytes);
+      for (uint8_t& byte : h_w) {
+        byte = static_cast<uint8_t>(rng.state >> 24);
+        rng.Next();
+      }
+      std::vector<float> h_scales_f32(kOut);
+      std::vector<uint16_t> h_scales_bf16(kOut);
+      for (int o = 0; o < kOut; ++o) {
+        h_scales_f32[o] = 0.0113f + 0.0017f * static_cast<float>(o % 7);
+        h_scales_bf16[o] = FloatToBf16Bits(h_scales_f32[o]);
+      }
+
+      auto d_x = AllocateCuda(h_x_bf16.size() * sizeof(uint16_t));
+      auto d_w = AllocateCuda(w_bytes);
+      auto d_scales_f32 = AllocateCuda(h_scales_f32.size() * sizeof(float));
+      auto d_scales_bf16 =
+          AllocateCuda(h_scales_bf16.size() * sizeof(uint16_t));
+      auto d_head_act = AllocateCuda(h_x_bf16.size() * sizeof(uint16_t));
+      auto d_head_rsum =
+          AllocateCuda(static_cast<size_t>(kRows) * sizeof(float));
+      auto d_head_out =
+          AllocateCuda(static_cast<size_t>(kRows) * kOut * sizeof(uint16_t));
+      auto d_d2_out =
+          AllocateCuda(static_cast<size_t>(kRows) * kOut * sizeof(uint16_t));
+
+      ASSERT_EQ(cudaMemcpy(d_x.get(), h_x_bf16.data(),
+                           h_x_bf16.size() * sizeof(uint16_t),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(
+          cudaMemcpy(d_w.get(), h_w.data(), w_bytes, cudaMemcpyHostToDevice),
+          cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(d_scales_f32.get(), h_scales_f32.data(),
+                           h_scales_f32.size() * sizeof(float),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(d_scales_bf16.get(), h_scales_bf16.data(),
+                           h_scales_bf16.size() * sizeof(uint16_t),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+
+      // HEAD path: prologue emit=Dequantized -> plain GEMV -> FP32 centered
+      // add.
+      const LiteRtNvidiaRotatedLinearPrologueShape pro_shape = {
+          kRows,
+          kInput,
+          /*d=*/0,
+          /*two_stage=*/0,
+          kLiteRtNvidiaRotatedLinearQuantMain,
+          kLiteRtNvidiaRotatedLinearEmitDequantized};
+      ASSERT_EQ(
+          LiteRtNvidiaLaunchRotatedLinearPrologue(
+              &pro_shape, d_x.get(), nullptr, nullptr, d_head_act.get(),
+              nullptr,
+              mc.centered ? static_cast<float*>(d_head_rsum.get()) : nullptr,
+              nullptr),
+          cudaSuccess);
+      ASSERT_EQ(LiteRtNvidiaLaunchBf16SubbytePerChannelGemvRows(
+                    d_head_act.get(), static_cast<const uint8_t*>(d_w.get()),
+                    d_scales_bf16.get(), d_head_out.get(), mc.bit_width, kRows,
+                    kInput, kOut, nullptr),
+                cudaSuccess);
+
+      // D2 path: quantizing group GEMV with exact FP32 epilogue.
+      LiteRtNvidiaSubbyteGemvGroupMember member = {};
+      member.activation = d_x.get();
+      member.act_mode = kLiteRtNvidiaSubbyteGemvActBf16DynamicInt8;
+      member.packed_weights = static_cast<const uint8_t*>(d_w.get());
+      member.scales = d_scales_f32.get();
+      member.output = d_d2_out.get();
+      member.bit_width = mc.bit_width;
+      member.output_size = kOut;
+      member.output_stride = kOut;
+      member.output_offset = 0;
+      member.centered = mc.centered ? 1 : 0;
+      ASSERT_EQ(LiteRtNvidiaLaunchBf16SubbyteGemvGroup(&member, 1, kRows,
+                                                       kInput, nullptr),
+                cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+      std::vector<uint16_t> h_head_out(static_cast<size_t>(kRows) * kOut);
+      std::vector<float> h_head_rsum(kRows, 0.0f);
+      std::vector<uint16_t> h_d2_out(static_cast<size_t>(kRows) * kOut);
+      ASSERT_EQ(cudaMemcpy(h_head_out.data(), d_head_out.get(),
+                           h_head_out.size() * sizeof(uint16_t),
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      if (mc.centered) {
+        ASSERT_EQ(cudaMemcpy(h_head_rsum.data(), d_head_rsum.get(),
+                             h_head_rsum.size() * sizeof(float),
+                             cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+      }
+      ASSERT_EQ(cudaMemcpy(h_d2_out.data(), d_d2_out.get(),
+                           h_d2_out.size() * sizeof(uint16_t),
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+
+      const std::vector<double> ref = EvalRotatedLinearDoubleReference(
+          h_x_fp32, h_w, h_scales_f32, mc.bit_width, kRows, kInput, kOut,
+          mc.centered);
+
+      double head_sq = 0.0;
+      double d2_sq = 0.0;
+      double head_max = 0.0;
+      double d2_max = 0.0;
+      for (int r = 0; r < kRows; ++r) {
+        for (int o = 0; o < kOut; ++o) {
+          const size_t idx = static_cast<size_t>(r) * kOut + o;
+          float head_val = Bf16BitsToFloat(h_head_out[idx]);
+          if (mc.centered) {
+            head_val = Bf16BitsToFloat(FloatToBf16Bits(
+                head_val + 0.5f * h_scales_f32[o] * h_head_rsum[r]));
+          }
+          const float d2_val = Bf16BitsToFloat(h_d2_out[idx]);
+          const double e_head =
+              std::fabs(static_cast<double>(head_val) - ref[idx]);
+          const double e_d2 = std::fabs(static_cast<double>(d2_val) - ref[idx]);
+          head_sq += e_head * e_head;
+          d2_sq += e_d2 * e_d2;
+          head_max = std::max(head_max, e_head);
+          d2_max = std::max(d2_max, e_d2);
+          EXPECT_LE(
+              Bf16UlpDistance(h_d2_out[idx],
+                              FloatToBf16Bits(static_cast<float>(ref[idx]))),
+              1)
+              << "r=" << r << " o=" << o;
+        }
+      }
+      const double head_rms =
+          std::sqrt(head_sq / static_cast<double>(ref.size()));
+      const double d2_rms = std::sqrt(d2_sq / static_cast<double>(ref.size()));
+      EXPECT_LE(d2_rms, head_rms)
+          << "d2_rms=" << d2_rms << " head_rms=" << head_rms;
+      EXPECT_LE(d2_max, head_max)
+          << "d2_max=" << d2_max << " head_max=" << head_max;
+    }
+  }
 }
 
 }  // namespace
