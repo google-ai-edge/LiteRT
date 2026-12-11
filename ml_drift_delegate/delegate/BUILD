@@ -749,10 +749,45 @@ cc_test(
 )
 
 cc_library(
+    name = "deduplicate_gpu_quantize",
+    srcs = ["deduplicate_gpu_quantize.cc"],
+    hdrs = ["deduplicate_gpu_quantize.h"],
+    deps = [
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/strings",
+        "@ml_drift//ml_drift/common:gpu_model",
+        "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common/task:arguments",
+        "@ml_drift//ml_drift/common/task:gpu_operation",
+        "@ml_drift//ml_drift/common/task:tensor_desc",
+    ],
+)
+
+cc_test(
+    name = "deduplicate_gpu_quantize_test",
+    srcs = ["deduplicate_gpu_quantize_test.cc"],
+    deps = [
+        ":deduplicate_gpu_quantize",
+        "@com_google_googletest//:gtest_main",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:gpu_info",
+        "@ml_drift//ml_drift/common:gpu_model",
+        "@ml_drift//ml_drift/common:gpu_model_builder",
+        "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common:precision",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common/task:gpu_operation",
+        "@ml_drift//ml_drift/common/task:tensor_desc",
+    ],
+)
+
+cc_library(
     name = "delegate_kernel",
     srcs = ["delegate_kernel.cc"],
     hdrs = ["delegate_kernel.h"],
     deps = [
+        ":deduplicate_gpu_quantize",
         ":delegate_data",
         ":delegate_options",
         ":delegate_utils",
@@ -789,6 +824,8 @@ cc_library(
         "@ml_drift//ml_drift/common/task:gpu_tensor",
         "@ml_drift//ml_drift/common/task:profiling_info",
         "@ml_drift//ml_drift/common/task:tensor_desc",
+        "//litert/c:litert_common",
+        "//litert/c/internal:litert_runtime_context_header",
         "//ml_drift_delegate/delegate/composite:custom_parsers",
         "//ml_drift_delegate/delegate/composite:custom_transformations",
         "//ml_drift_delegate/delegate/composite:gated_delta_update_parser",
