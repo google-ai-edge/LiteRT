@@ -115,16 +115,30 @@ absl::StatusOr<tflite::Padding> ToTflite(const Padding padding) {
   }
 }
 
-absl::StatusOr<tflite::TensorType> ToTfLiteArgMaxOutputTensorType(Type type) {
+absl::StatusOr<tflite::MirrorPadMode> ToTfLiteMirrorPadMode(
+    MirrorPadMode mode) {
+  switch (mode) {
+    case MirrorPadMode::kReflect:
+      return tflite::MirrorPadMode_REFLECT;
+    case MirrorPadMode::kSymmetric:
+      return tflite::MirrorPadMode_SYMMETRIC;
+    default:
+      return absl::InvalidArgumentError("Unsupported MirrorPad mode.");
+  }
+}
+
+absl::StatusOr<tflite::TensorType> ToTfLiteArgMinMaxOutputTensorType(
+    Type type, absl::string_view op_name) {
   switch (type) {
     case Type::kI32:
       return tflite::TensorType_INT32;
     case Type::kI64:
       return tflite::TensorType_INT64;
     default:
-      return absl::InvalidArgumentError(
-          "Unsupported output type for ArgMax. Only kI32 and kI64 are "
-          "supported by TFLite.");
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "Unsupported output type for %s. Only kI32 and kI64 are "
+          "supported by TFLite.",
+          op_name));
   }
 }
 
@@ -732,6 +746,16 @@ OpMixin<PadV2Operation, TfLiteMixinTag>::ToTfLite(
   return TfLiteOpBuildInfo(::tflite::BuiltinOperator_PADV2);
 }
 
+absl::StatusOr<TfLiteOpBuildInfo>
+OpMixin<MirrorPadOperation, TfLiteMixinTag>::ToTfLite(
+    const graph::Operation& op) const {
+  LRT_TENSOR_ASSIGN_OR_RETURN(const MirrorPadOperation& data,
+                              op.As<MirrorPadOperation>());
+  tflite::MirrorPadOptionsT options;
+  LRT_TENSOR_ASSIGN_OR_RETURN(options.mode, ToTfLiteMirrorPadMode(data.mode));
+  return TfLiteOpBuildInfo(::tflite::BuiltinOperator_MIRROR_PAD, options);
+}
+
 absl::StatusOr<TfLiteOpBuildInfo> OpMixin<
     SumOperation, TfLiteMixinTag>::ToTfLite(const graph::Operation& op) const {
   LRT_TENSOR_ASSIGN_OR_RETURN(const SumOperation& data, op.As<SumOperation>());
@@ -926,9 +950,22 @@ OpMixin<ArgMaxOperation, TfLiteMixinTag>::ToTfLite(
   LRT_TENSOR_ASSIGN_OR_RETURN(const ArgMaxOperation& data,
                               op.As<ArgMaxOperation>());
   tflite::ArgMaxOptionsT options;
-  LRT_TENSOR_ASSIGN_OR_RETURN(options.output_type,
-                              ToTfLiteArgMaxOutputTensorType(data.output_type));
+  LRT_TENSOR_ASSIGN_OR_RETURN(
+      options.output_type,
+      ToTfLiteArgMinMaxOutputTensorType(data.output_type, "ArgMax"));
   return TfLiteOpBuildInfo(tflite::BuiltinOperator_ARG_MAX, options);
+}
+
+absl::StatusOr<TfLiteOpBuildInfo>
+OpMixin<ArgMinOperation, TfLiteMixinTag>::ToTfLite(
+    const graph::Operation& op) const {
+  LRT_TENSOR_ASSIGN_OR_RETURN(const ArgMinOperation& data,
+                              op.As<ArgMinOperation>());
+  tflite::ArgMinOptionsT options;
+  LRT_TENSOR_ASSIGN_OR_RETURN(
+      options.output_type,
+      ToTfLiteArgMinMaxOutputTensorType(data.output_type, "ArgMin"));
+  return TfLiteOpBuildInfo(tflite::BuiltinOperator_ARG_MIN, options);
 }
 
 }  // namespace litert::tensor::graph

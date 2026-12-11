@@ -539,6 +539,11 @@ export declare interface LiteRtWasm extends WasmModule {
     size: number[],
   ): LiteRtTensorHandle;
   pad(input: LiteRtTensorHandle, paddings: LiteRtTensorHandle): LiteRtTensorHandle;
+  mirrorPad(
+    input: LiteRtTensorHandle,
+    paddings: number[],
+    mode?: string,
+  ): WasmResult<LiteRtTensorHandle>;
   mean(
     a: LiteRtTensorHandle,
     axes: number[],
@@ -603,6 +608,11 @@ export declare interface LiteRtWasm extends WasmModule {
     axis: number,
     outputType?: string,
   ): LiteRtTensorHandle;
+  argMin(
+    a: LiteRtTensorHandle,
+    axis: number,
+    outputType?: string,
+  ): WasmResult<LiteRtTensorHandle>;
   cast(
     a: LiteRtTensorHandle,
     dtype: EmscriptenEnumElement<ElementType>,

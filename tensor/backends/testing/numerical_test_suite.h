@@ -2215,6 +2215,34 @@ TYPED_TEST_P(NumericalTestSuite, ArgMaxOp) {
   EXPECT_EQ(actual_output, expected_output);
 }
 
+TYPED_TEST_P(NumericalTestSuite, ArgMinOp) {
+  using Tag = typename TypeParam::Tag;
+  Tensor<Tag> input({.type = Type::kFP32, .shape = {1, 2, 3, 4}});
+  std::vector<int32_t> axis_data = {2};
+  Tensor<Tag> axis({.type = Type::kI32, .shape = {1}, .buffer = axis_data});
+  Tensor<Tag> output = ArgMin(input, axis, Type::kI32);
+
+  auto status = this->bridge_->BuildGraph({input}, {output});
+  if (status.code() == absl::StatusCode::kUnimplemented) {
+    GTEST_SKIP() << "ArgMin op is unimplemented on this backend.";
+  }
+  ASSERT_OK(status);
+
+  std::vector<float> input_data = {
+      8,  1,  10, 3,  4,  5,  2,  7,  0,  9,  6,  11,
+      12, 13, 14, 15, 16, 17, 18, 19, 24, 10, 22, 5,
+  };
+  ASSERT_OK(this->bridge_->SetInput(input, AsBytes(input_data)));
+
+  ASSERT_OK(this->bridge_->Execute());
+
+  std::vector<int32_t> actual_output(8);
+  ASSERT_OK(this->bridge_->GetOutput(output, AsBytes(actual_output)));
+
+  std::vector<int32_t> expected_output = {2, 0, 1, 0, 0, 2, 0, 2};
+  EXPECT_EQ(actual_output, expected_output);
+}
+
 TYPED_TEST_P(NumericalTestSuite, CastOp) {
   using Tag = typename TypeParam::Tag;
   Tensor<Tag> input({.type = Type::kFP32, .shape = {1, 2, 2, 1}});
@@ -3558,6 +3586,59 @@ TYPED_TEST_P(NumericalTestSuite, PadV2Op) {
   EXPECT_THAT(actual_output, Pointwise(FloatNear(1e-5), expected_output));
 }
 
+TYPED_TEST_P(NumericalTestSuite, MirrorPadOp) {
+  using Tag = typename TypeParam::Tag;
+  struct TestCase {
+    MirrorPadMode mode;
+    std::vector<int32_t> paddings;
+    std::vector<float> expected;
+  };
+  std::vector<TestCase> test_cases = {
+      {.mode = MirrorPadMode::kReflect,
+       .paddings = {0, 0, 1, 1, 1, 2, 0, 0},
+       .expected = {
+           5.0f, 4.0f, 5.0f, 6.0f, 5.0f, 4.0f,  //
+           2.0f, 1.0f, 2.0f, 3.0f, 2.0f, 1.0f,  //
+           5.0f, 4.0f, 5.0f, 6.0f, 5.0f, 4.0f,  //
+           2.0f, 1.0f, 2.0f, 3.0f, 2.0f, 1.0f,  //
+       }},
+      {.mode = MirrorPadMode::kSymmetric,
+       .paddings = {0, 0, 2, 1, 1, 3, 0, 0},
+       .expected = {
+           4.0f, 4.0f, 5.0f, 6.0f, 6.0f, 5.0f, 4.0f,  //
+           1.0f, 1.0f, 2.0f, 3.0f, 3.0f, 2.0f, 1.0f,  //
+           1.0f, 1.0f, 2.0f, 3.0f, 3.0f, 2.0f, 1.0f,  //
+           4.0f, 4.0f, 5.0f, 6.0f, 6.0f, 5.0f, 4.0f,  //
+           4.0f, 4.0f, 5.0f, 6.0f, 6.0f, 5.0f, 4.0f,  //
+       }},
+  };
+
+  std::vector<float> input_data = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+  for (const auto& tc : test_cases) {
+    auto bridge = TypeParam::CreateBridge();
+    ASSERT_OK(bridge->Initialize());
+
+    Tensor<Tag> input({.type = Type::kFP32, .shape = {1, 2, 3, 1}});
+    Tensor<Tag> paddings(
+        {.type = Type::kI32, .shape = {4, 2}, .buffer = tc.paddings});
+    Tensor<Tag> output = MirrorPad(input, paddings, tc.mode);
+
+    auto status = bridge->BuildGraph({input}, {output});
+    if (status.code() == absl::StatusCode::kUnimplemented) {
+      GTEST_SKIP() << "MirrorPad op is unimplemented on this backend.";
+    }
+    ASSERT_OK(status);
+
+    ASSERT_OK(bridge->SetInput(input, AsBytes(input_data)));
+    ASSERT_OK(bridge->Execute());
+
+    std::vector<float> actual_output(tc.expected.size());
+    ASSERT_OK(bridge->GetOutput(output, AsBytes(actual_output)));
+
+    EXPECT_THAT(actual_output, Pointwise(FloatNear(1e-5), tc.expected));
+  }
+}
+
 TYPED_TEST_P(NumericalTestSuite, GatherNdOp) {
   using Tag = typename TypeParam::Tag;
   struct TestCase {
@@ -4654,14 +4735,14 @@ REGISTER_TYPED_TEST_SUITE_P(
     SinOp, CosOp, CeilOp, FloorOp, SignOp, RoundOp, SquareOp, NegOp, AbsOp,
     ExpOp, LogOp, SelectOp, SelectV2Op, EqualOp, GreaterEqualOp, NotEqualOp,
     LessOp, LogicalAndOp, LogicalNotOp, SqueezeWithDimsOp, DepthToSpaceOp,
-    GatherOp, OneHotOp, CumsumOp, ReverseOp, TileOp, ArgMaxOp, CastOp,
+    GatherOp, OneHotOp, CumsumOp, ReverseOp, TileOp, ArgMaxOp, ArgMinOp, CastOp,
     EmbeddingLookupOp, BatchMatmulOp, PReluOp, L2NormalizationOp, LstmOp,
     Conv2DOp, TransposeConvOp, TransposeConv2DOp, MaximumOp, MinimumOp,
     FloorModOp, FloorDivOp, SumOp, ReduceMaxOp, MeanOp, AveragePool2DOp,
     MaxPool2DOp, SplitOp, PackOp, UnpackOp, ResizeNearestNeighborOp,
     LogSoftmaxOp, Relu0To1Op, ReluN1To1Op, ZerosLikeOp, GreaterOp, LogicalOrOp,
     SpaceToDepthOp, BitwiseXorOp, RightShiftOp, ProbeOp, IdentityOp, PadOp,
-    PadV2Op,
+    PadV2Op, MirrorPadOp,
     GatherNdOp, DynamicUpdateSliceOp, QuantizeOp, DequantizeOp,
     DequantizePerChannelOp, RopeOp, TopKOp, NonMaxSuppressionV5Op,
     StableHLOCompositeOp, FullyConnectedQuantizedWeightsOp,

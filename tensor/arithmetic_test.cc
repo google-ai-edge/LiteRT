@@ -463,6 +463,102 @@ TEST(ArithmeticTest, PadV2Works) {
   EXPECT_THAT(b_info.shape, ElementsAre(1, 4, 7, 1));
 }
 
+TEST(ArithmeticTest, MirrorPadWorks) {
+  Tensor a({.type = Type::kFP32, .shape = {1, 2, 3, 1}});
+  const std::vector<int32_t> p_reflect = {0, 0, 1, 1, 2, 1, 0, 0};
+  Tensor b = MirrorPad(a, p_reflect, MirrorPadMode::kReflect);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const auto& b_info, GetInfo(b));
+  EXPECT_THAT(b_info.shape, ElementsAre(1, 4, 6, 1));
+  EXPECT_EQ(b_info.type, Type::kFP32);
+
+  // Symmetric mode allows pad == dim, including int64 paddings tensor.
+  Tensor p_sym(
+      {.type = Type::kI64,
+       .shape = {4, 2},
+       .buffer = OwningCpuBuffer::Copy<Type::kI64>({1, 1, 2, 0, 3, 3, 0, 1})});
+  Tensor c = MirrorPad(a, p_sym, MirrorPadMode::kSymmetric);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const auto& c_info, GetInfo(c));
+  EXPECT_THAT(c_info.shape, ElementsAre(3, 4, 9, 2));
+  EXPECT_EQ(c_info.type, Type::kFP32);
+
+  // Zero paddings and unknown/dynamic dimension passthrough.
+  Tensor dyn({.type = Type::kI32, .shape = {-1, 3}});
+  Tensor d = MirrorPad(dyn, {2, 2, 0, 0}, MirrorPadMode::kReflect);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const auto& d_info, GetInfo(d));
+  EXPECT_THAT(d_info.shape, ElementsAre(-1, 3));
+  EXPECT_EQ(d_info.type, Type::kI32);
+
+  // Zero-size dimension with zero padding is allowed in both modes.
+  Tensor zero_dim({.type = Type::kFP32, .shape = {0, 2}});
+  Tensor z = MirrorPad(zero_dim, {0, 0, 1, 1}, MirrorPadMode::kReflect);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const auto& z_info, GetInfo(z));
+  EXPECT_THAT(z_info.shape, ElementsAre(0, 4));
+}
+
+TEST(ArithmeticTest, MirrorPadRejectsInvalidInputs) {
+  Tensor a({.type = Type::kFP32, .shape = {2, 3}});
+  // Negative padding.
+  EXPECT_EQ(MirrorPad(a, {-1, 0, 0, 0}).GetStatus().code(),
+            absl::StatusCode::kInvalidArgument);
+  // Reflect mode requires pad <= dim - 1.
+  EXPECT_EQ(
+      MirrorPad(a, {2, 0, 0, 0}, MirrorPadMode::kReflect).GetStatus().code(),
+      absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(
+      MirrorPad(a, {0, 0, 0, 3}, MirrorPadMode::kReflect).GetStatus().code(),
+      absl::StatusCode::kInvalidArgument);
+  // Symmetric mode requires pad <= dim.
+  EXPECT_EQ(
+      MirrorPad(a, {3, 0, 0, 0}, MirrorPadMode::kSymmetric).GetStatus().code(),
+      absl::StatusCode::kInvalidArgument);
+  // Zero-size dimension rejects non-zero padding in both modes.
+  Tensor zero_dim({.type = Type::kFP32, .shape = {0}});
+  EXPECT_EQ(
+      MirrorPad(zero_dim, {1, 0}, MirrorPadMode::kReflect).GetStatus().code(),
+      absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(
+      MirrorPad(zero_dim, {1, 0}, MirrorPadMode::kSymmetric).GetStatus().code(),
+      absl::StatusCode::kInvalidArgument);
+  // Wrong paddings shape / odd vector length.
+  EXPECT_EQ(MirrorPad(a, {1, 0, 0}).GetStatus().code(),
+            absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(MirrorPad(a, {0, 0}).GetStatus().code(),
+            absl::StatusCode::kInvalidArgument);
+  Tensor bad_shape({.type = Type::kI32,
+                    .shape = {4},
+                    .buffer = std::vector<int32_t>{0, 0, 0, 0}});
+  EXPECT_EQ(MirrorPad(a, bad_shape).GetStatus().code(),
+            absl::StatusCode::kInvalidArgument);
+  // Non-constant paddings tensor.
+  Tensor non_const({.type = Type::kI32, .shape = {2, 2}});
+  EXPECT_EQ(MirrorPad(a, non_const).GetStatus().code(),
+            absl::StatusCode::kInvalidArgument);
+  // Unsupported paddings dtype.
+  Tensor float_pads(
+      {.type = Type::kFP32,
+       .shape = {2, 2},
+       .buffer = OwningCpuBuffer::Copy<Type::kFP32>({0.0f, 0.0f, 0.0f, 0.0f})});
+  EXPECT_EQ(MirrorPad(a, float_pads).GetStatus().code(),
+            absl::StatusCode::kInvalidArgument);
+  // Invalid mode enum value.
+  EXPECT_EQ(
+      MirrorPad(a, {0, 0, 0, 0}, static_cast<MirrorPadMode>(99))
+          .GetStatus()
+          .code(),
+      absl::StatusCode::kInvalidArgument);
+  // Output dimension overflow past INT32_MAX.
+  Tensor huge({.type = Type::kFP32, .shape = {1000000000}});
+  EXPECT_EQ(
+      MirrorPad(huge, {1000000000, 1000000000}, MirrorPadMode::kSymmetric)
+          .GetStatus()
+          .code(),
+      absl::StatusCode::kInvalidArgument);
+  // Propagates input tensor error status.
+  Tensor err(absl::FailedPreconditionError("bad input"));
+  EXPECT_EQ(MirrorPad(err, {0, 0}).GetStatus().code(),
+            absl::StatusCode::kFailedPrecondition);
+}
+
 TEST(ArithmeticTest, SumKeepDimsWorks) {
   Tensor a({.type = Type::kFP32, .shape = {1, 2, 3, 1}});
   const std::vector<int32_t> p_data = {1, 2};
@@ -874,6 +970,69 @@ TEST(ArithmeticTest, ArgMaxNegativeAxisWorks) {
   LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const auto& b_info, GetInfo(b));
   EXPECT_THAT(b_info.shape, ElementsAre(2, 3));
   EXPECT_EQ(b_info.type, Type::kI64);
+}
+
+TEST(ArithmeticTest, ArgMinWorks) {
+  Tensor a({.type = Type::kFP32, .shape = {2, 3, 4}});
+  Tensor b = ArgMin(a, 1);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const auto& b_info, GetInfo(b));
+  EXPECT_THAT(b_info.shape, ElementsAre(2, 4));
+  EXPECT_EQ(b_info.type, Type::kI64);
+
+  Tensor c = ArgMin(a, 0, Type::kI32);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const auto& c_info, GetInfo(c));
+  EXPECT_THAT(c_info.shape, ElementsAre(3, 4));
+  EXPECT_EQ(c_info.type, Type::kI32);
+}
+
+TEST(ArithmeticTest, ArgMinNegativeAxisAndI64AxisWorks) {
+  Tensor a({.type = Type::kFP32, .shape = {2, 3, 4}});
+  Tensor b = ArgMin(a, -1);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const auto& b_info, GetInfo(b));
+  EXPECT_THAT(b_info.shape, ElementsAre(2, 3));
+  EXPECT_EQ(b_info.type, Type::kI64);
+
+  Tensor axis_i64({.type = Type::kI64,
+                   .shape = {1},
+                   .buffer = OwningCpuBuffer::Copy<Type::kI64>({-2})});
+  Tensor c = ArgMin(a, axis_i64, Type::kI32);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const auto& c_info, GetInfo(c));
+  EXPECT_THAT(c_info.shape, ElementsAre(2, 4));
+  EXPECT_EQ(c_info.type, Type::kI32);
+}
+
+TEST(ArithmeticTest, ArgMinRejectsInvalidInputs) {
+  Tensor a({.type = Type::kFP32, .shape = {2, 3, 4}});
+  EXPECT_EQ(ArgMin(a, 3).GetStatus().code(),
+            absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(ArgMin(a, -4).GetStatus().code(),
+            absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(ArgMin(a, 0, Type::kFP32).GetStatus().code(),
+            absl::StatusCode::kInvalidArgument);
+
+  Tensor scalar({.type = Type::kFP32, .shape = {}});
+  EXPECT_EQ(ArgMin(scalar, 0).GetStatus().code(),
+            absl::StatusCode::kInvalidArgument);
+
+  Tensor non_const_axis({.type = Type::kI32, .shape = {1}});
+  EXPECT_EQ(ArgMin(a, non_const_axis).GetStatus().code(),
+            absl::StatusCode::kInvalidArgument);
+
+  Tensor float_axis({.type = Type::kFP32,
+                     .shape = {1},
+                     .buffer = OwningCpuBuffer::Copy<Type::kFP32>({1.0f})});
+  EXPECT_EQ(ArgMin(a, float_axis).GetStatus().code(),
+            absl::StatusCode::kInvalidArgument);
+
+  Tensor multi_axis({.type = Type::kI32,
+                     .shape = {2},
+                     .buffer = OwningCpuBuffer::Copy<Type::kI32>({0, 1})});
+  EXPECT_EQ(ArgMin(a, multi_axis).GetStatus().code(),
+            absl::StatusCode::kInvalidArgument);
+
+  Tensor err(absl::FailedPreconditionError("bad input"));
+  EXPECT_EQ(ArgMin(err, 0).GetStatus().code(),
+            absl::StatusCode::kFailedPrecondition);
 }
 
 TEST(ArithmeticTest, SpaceToDepthWorks) {
@@ -1294,6 +1453,11 @@ TEST(OperationCastTest, ArgMax) {
   VerifyOperationRTTI<graph::ArgMaxOperation>(ArgMax(a_unpack, 1));
 }
 
+TEST(OperationCastTest, ArgMin) {
+  Tensor a_unpack({.type = Type::kFP32, .shape = {2, 3, 4}});
+  VerifyOperationRTTI<graph::ArgMinOperation>(ArgMin(a_unpack, 1));
+}
+
 TEST(OperationCastTest, Gather) {
   Tensor a({.type = Type::kFP32, .shape = {2, 4}});
   Tensor indices_gather({.type = Type::kI32, .shape = {2}});
@@ -1429,6 +1593,12 @@ TEST(OperationCastTest, PadV2) {
   Tensor c(
       {.type = Type::kFP32, .shape = {}, .buffer = std::vector<float>{0.0f}});
   VerifyOperationRTTI<graph::PadV2Operation>(PadV2(a, b, c));
+}
+
+TEST(OperationCastTest, MirrorPad) {
+  Tensor a({.type = Type::kFP32, .shape = {2, 4}});
+  VerifyOperationRTTI<graph::MirrorPadOperation>(
+      MirrorPad(a, {1, 0, 0, 2}, MirrorPadMode::kReflect));
 }
 
 TEST(OperationCastTest, Sqrt) {

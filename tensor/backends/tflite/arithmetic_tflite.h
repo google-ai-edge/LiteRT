@@ -591,6 +591,13 @@ class OpMixin<PadV2Operation, TfLiteMixinTag> : public TfLiteOperation {
 };
 
 template <>
+class OpMixin<MirrorPadOperation, TfLiteMixinTag> : public TfLiteOperation {
+ public:
+  absl::StatusOr<TfLiteOpBuildInfo> ToTfLite(
+      const graph::Operation& op) const override;
+};
+
+template <>
 class OpMixin<SumOperation, TfLiteMixinTag> : public TfLiteOperation {
  public:
   absl::StatusOr<TfLiteOpBuildInfo> ToTfLite(
@@ -743,6 +750,13 @@ class OpMixin<LstmOperation, TfLiteMixinTag> : public TfLiteOperation {
 
 template <>
 class OpMixin<ArgMaxOperation, TfLiteMixinTag> : public TfLiteOperation {
+ public:
+  absl::StatusOr<TfLiteOpBuildInfo> ToTfLite(
+      const graph::Operation& op) const override;
+};
+
+template <>
+class OpMixin<ArgMinOperation, TfLiteMixinTag> : public TfLiteOperation {
  public:
   absl::StatusOr<TfLiteOpBuildInfo> ToTfLite(
       const graph::Operation& op) const override;
