@@ -43,6 +43,7 @@
 #include "driver_types.h"
 #include "litert/vendors/nvidia/compiler/kronecker_rotation_plugin.h"
 #include "litert/vendors/nvidia/compiler/moe_ext_encoding.h"
+#include "litert/vendors/nvidia/compiler/moe_placement.h"
 #include "litert/vendors/nvidia/compiler/moe_scale_blocks.h"
 #include "NvInferRuntime.h"
 #include "litert/vendors/nvidia/trtllm/int4_block_gemv.h"
@@ -137,6 +138,7 @@ constexpr size_t kStagingBytes = 4u << 20;
 constexpr size_t kScaleChunkBytes = 1u << 20;
 
 std::atomic<bool> g_loading_enabled{false};
+std::atomic<bool> g_fail_device_alloc_for_test{false};
 
 // Round-to-nearest-even FP32 -> FP16.
 float HalfBitsToFloat(uint16_t bits) {
@@ -716,6 +718,12 @@ struct LoadContext {
 // Allocates the arena: device memory, or page-locked host memory the device
 // maps.
 bool AllocateArena(Arena* arena, std::string* error) {
+  if (arena->on_device &&
+      g_fail_device_alloc_for_test.load(std::memory_order_relaxed)) {
+    arena->memory = nullptr;
+    *error = "cudaMalloc failed: simulated out of memory";
+    return false;
+  }
   const cudaError_t status =
       arena->on_device
           ? cudaMalloc(&arena->memory, arena->bytes)
@@ -1093,22 +1101,24 @@ int LoadArenas(std::vector<ArenaLoad>& loads) {
   // only keeps the last layers off a nearly full device;
   // LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB raises it for cards where the model
   // cannot fit whole, LITERT_NVIDIA_MOE_PLACEMENT=host|device forces a side.
-  const uint64_t reserve = static_cast<uint64_t>(EnvInt64(
-                               "LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB", 512))
-                           << 20;
-  const char* placement = std::getenv("LITERT_NVIDIA_MOE_PLACEMENT");
-  const bool to_host =
-      placement != nullptr && std::strcmp(placement, "host") == 0;
-  const bool to_device =
-      placement != nullptr && std::strcmp(placement, "device") == 0;
+  const int64_t reserve_mb = EnvInt64("LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB",
+                                      kMoeDefaultDeviceReserveMb);
+  const MoePlacementForce force =
+      ParseMoePlacementForce(std::getenv("LITERT_NVIDIA_MOE_PLACEMENT"));
   const bool expert_major = ExpertMajorArenas();
   const bool group_rows = GroupRows();
   const bool native_int2_enabled = NativeInt2Arenas();
-  // Placement: device while a reserve stays free, pinned host otherwise.
-  // Decided for one arena after the other, in the order given, each seeing
-  // the device memory the ones before it took, before anything is loaded.
-  size_t placed = 0;
-  for (ArenaLoad& load : loads) {
+  // Lay out every arena first so PlanMoePlacement can decide placement over the
+  // batch with one initial cudaMemGetInfo query; a per-arena cudaMemGetInfo
+  // guard still checks fresh free memory before each device allocation, and a
+  // failed device cudaMalloc falls back to host memory instead of dropping the
+  // layer.
+  std::vector<size_t> valid_indices;
+  std::vector<uint64_t> arena_bytes;
+  valid_indices.reserve(loads.size());
+  arena_bytes.reserve(loads.size());
+  for (size_t i = 0; i < loads.size(); ++i) {
+    ArenaLoad& load = loads[i];
     // The experts' block scales are stored compact for INT4/INT2: a byte per
     // block as the fraction of the row's FP16 maximum, half the bytes of FP16
     // scales (the 26B: 1.43 GB to 0.72, reproduced to 0.3% at the 99th
@@ -1119,7 +1129,7 @@ int LoadArenas(std::vector<ArenaLoad>& loads) {
     const bool routed = load.source.router_scale_type >= 0;
     const bool dense = load.source.dense_scale_type >= 0;
     const bool try_native_int2 =
-        !to_host && !routed && !dense &&
+        force != MoePlacementForce::kHost && !routed && !dense &&
         MoeNativeInt2Arena(load.source.weight_encoding, load.model_dim,
                            load.hidden_dim, /*on_device=*/true,
                            native_int2_enabled);
@@ -1129,15 +1139,74 @@ int LoadArenas(std::vector<ArenaLoad>& loads) {
       load.error = "the expert pieces do not match the layer's shape";
       continue;
     }
-    bool on_device = !to_host;
-    if (!to_host && !to_device) {
-      size_t free_bytes = 0;
-      size_t total_bytes = 0;
-      if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+    valid_indices.push_back(i);
+    arena_bytes.push_back(static_cast<uint64_t>(load.layout.total));
+  }
+
+  size_t initial_free = 0;
+  size_t initial_total = 0;
+  if (!valid_indices.empty() &&
+      cudaMemGetInfo(&initial_free, &initial_total) != cudaSuccess) {
+    cudaGetLastError();
+    if (force == MoePlacementForce::kNone) {
+      for (const size_t i : valid_indices) {
+        loads[i].error = "cudaMemGetInfo failed";
+      }
+      valid_indices.clear();
+      arena_bytes.clear();
+    }
+  }
+
+  const MoePlacementBudget budget{
+      static_cast<uint64_t>(initial_free),
+      static_cast<uint64_t>(initial_total),
+      MoePlacementMbToBytes(reserve_mb),
+      /*need_after_bytes=*/0,
+  };
+  uint64_t planned_free_after = budget.free_bytes;
+  const std::vector<uint8_t> planned_on_device =
+      PlanMoePlacement(budget, force, arena_bytes, &planned_free_after);
+
+  size_t placed = 0;
+  size_t device_arenas = 0;
+  size_t host_arenas = 0;
+  uint64_t device_bytes = 0;
+  uint64_t host_bytes = 0;
+  for (size_t idx = 0; idx < valid_indices.size(); ++idx) {
+    ArenaLoad& load = loads[valid_indices[idx]];
+    const bool is_int8 = load.source.weight_encoding == kMoeWeightsInt8;
+    bool on_device = planned_on_device[idx] != 0;
+    if (force == MoePlacementForce::kNone && on_device) {
+      size_t cur_free = 0;
+      size_t cur_total = 0;
+      if (cudaMemGetInfo(&cur_free, &cur_total) != cudaSuccess) {
+        cudaGetLastError();
         load.error = "cudaMemGetInfo failed";
         continue;
       }
-      on_device = free_bytes >= load.layout.total + reserve;
+      if (!MoeArenaFitsOnDevice(static_cast<uint64_t>(cur_free),
+                                static_cast<uint64_t>(load.layout.total),
+                                budget.headroom_bytes,
+                                budget.need_after_bytes)) {
+        on_device = false;
+      }
+    }
+    auto arena = std::make_shared<Arena>();
+    if (on_device) {
+      arena->bytes = load.layout.total;
+      arena->on_device = true;
+      std::string alloc_error;
+      if (!AllocateArena(arena.get(), &alloc_error)) {
+        cudaGetLastError();
+        std::fprintf(stderr,
+                     "[LiteRtNvidiaMoe] experts at offset %llu: device "
+                     "allocation (%.1f MB) failed (%s); falling back to host "
+                     "memory\n",
+                     static_cast<unsigned long long>(load.source.offsets[0]),
+                     arena->bytes / 1048576.0, alloc_error.c_str());
+        on_device = false;
+        arena->on_device = false;
+      }
     }
     if (!on_device && load.layout.native_int2) {
       if (!LayoutArena(load.source, load.experts, load.model_dim,
@@ -1167,16 +1236,52 @@ int LoadArenas(std::vector<ArenaLoad>& loads) {
                      channel_bytes / 1048576.0);
       }
     }
-    auto arena = std::make_shared<Arena>();
-    arena->bytes = load.layout.total;
-    arena->on_device = on_device;
     // A host arena is allocated by the thread that fills it: page-locking it
     // takes time, and the placement of the arenas after it does not depend
     // on it (where host memory is the device's, the arenas after a host
     // arena are host arenas with or without it).
-    if (on_device && !AllocateArena(arena.get(), &load.error)) continue;
+    arena->bytes = load.layout.total;
+    arena->on_device = on_device;
+    if (on_device) {
+      ++device_arenas;
+      device_bytes =
+          MoePlacementSatAdd(device_bytes, static_cast<uint64_t>(arena->bytes));
+    } else {
+      ++host_arenas;
+      host_bytes =
+          MoePlacementSatAdd(host_bytes, static_cast<uint64_t>(arena->bytes));
+    }
     load.arena = std::move(arena);
     ++placed;
+  }
+  if (!valid_indices.empty()) {
+    size_t after_free = 0;
+    size_t after_total = 0;
+    uint64_t free_after = planned_free_after;
+    if (cudaMemGetInfo(&after_free, &after_total) == cudaSuccess) {
+      free_after = static_cast<uint64_t>(after_free);
+    } else {
+      cudaGetLastError();
+    }
+    const uint64_t total_placed_bytes =
+        MoePlacementSatAdd(device_bytes, host_bytes);
+    const uint64_t reserve_bytes = MoePlacementReserveBytes(budget);
+    const char* force_note =
+        force == MoePlacementForce::kHost
+            ? " [forced host]"
+            : (force == MoePlacementForce::kDevice ? " [forced device]" : "");
+    std::fprintf(
+        stderr,
+        "[LiteRtNvidiaMoe] placement%s: device total %.1f MiB, free %.1f MiB; "
+        "reserve %.1f MiB (headroom %.1f + after-arena need %.1f); "
+        "%zu arenas, %.1f MiB: %zu on the device (%.1f MiB), "
+        "%zu in host memory (%.1f MiB); %.1f MiB free after\n",
+        force_note, budget.total_bytes / 1048576.0,
+        budget.free_bytes / 1048576.0, reserve_bytes / 1048576.0,
+        budget.headroom_bytes / 1048576.0, budget.need_after_bytes / 1048576.0,
+        device_arenas + host_arenas, total_placed_bytes / 1048576.0,
+        device_arenas, device_bytes / 1048576.0, host_arenas,
+        host_bytes / 1048576.0, free_after / 1048576.0);
   }
   const int threads = static_cast<int>(
       std::min<size_t>(LoadThreads(), std::max<size_t>(placed, 1)));
@@ -2192,6 +2297,10 @@ bool LoadMoeArena(const MoeExpertSource& source, int32_t experts,
   if (pieces != nullptr) *pieces = arena->pointers;
   if (on_device != nullptr) *on_device = arena->on_device;
   return true;
+}
+
+void SetMoeFailDeviceAllocForTest(bool fail) noexcept {
+  g_fail_device_alloc_for_test.store(fail, std::memory_order_relaxed);
 }
 
 void MoeArenaBytes(size_t* device_bytes, size_t* host_bytes) noexcept {

@@ -449,13 +449,17 @@ class MoePluginTest : public testing::TestWithParam<const char*> {
  protected:
   void SetUp() override {
     SetMoeArenaLoadingEnabled(true);
+    SetMoeFailDeviceAllocForTest(false);
     // Empty: the defaults.
     setenv("LITERT_NVIDIA_MOE_PLACEMENT", "", 1);
     setenv("LITERT_NVIDIA_MOE_LOAD_THREADS", "", 1);
     setenv("LITERT_NVIDIA_MOE_EXPERT_MAJOR", GetParam(), 1);
+    unsetenv("LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB");
     unsetenv("LITERT_NVIDIA_MOE_PREFILL_UNIQUE_ROWS");
   }
   void TearDown() override {
+    SetMoeFailDeviceAllocForTest(false);
+    unsetenv("LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB");
     for (const std::string& path : paths_) std::remove(path.c_str());
   }
   // A file of this test and layout alone: arenas are kept by file.
@@ -528,6 +532,63 @@ TEST_P(MoePluginTest, LoadsHostArenas) {
     for (const Layer& layer : layers) {
       ExpectArena(layer, /*expect_device=*/false, ExpertMajor());
     }
+  }
+}
+
+// Automatic placement respects LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB: a huge
+// reserve moves every arena to pinned host memory, while zero keeps them on
+// the device.
+TEST_P(MoePluginTest, AutomaticReservePlacesOnHostAndDevice) {
+  setenv("LITERT_NVIDIA_MOE_PLACEMENT", "", 1);
+  {
+    setenv("LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB", "1048576", 1);
+    const std::vector<Layer> layers =
+        WriteModel(Path("auto_reserve_host"), {16, 256, 96, 64, 0}, 3, 41);
+    ASSERT_EQ(layers.size(), 3u);
+    std::vector<std::unique_ptr<nvinfer1::IPluginV3>> plugins;
+    for (const Layer& layer : layers) {
+      plugins.push_back(Deserialize(layer));
+      ASSERT_NE(plugins.back(), nullptr);
+    }
+    for (const Layer& layer : layers) {
+      ExpectArena(layer, /*expect_device=*/false, ExpertMajor());
+    }
+  }
+  {
+    setenv("LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB", "0", 1);
+    const std::vector<Layer> layers =
+        WriteModel(Path("auto_reserve_device"), {16, 256, 96, 64, 0}, 2, 42);
+    ASSERT_EQ(layers.size(), 2u);
+    std::vector<std::unique_ptr<nvinfer1::IPluginV3>> plugins;
+    for (const Layer& layer : layers) {
+      plugins.push_back(Deserialize(layer));
+      ASSERT_NE(plugins.back(), nullptr);
+    }
+    for (const Layer& layer : layers) {
+      ExpectArena(layer, /*expect_device=*/true, ExpertMajor());
+    }
+  }
+}
+
+// A failed device cudaMalloc falls back to pinned host memory instead of
+// dropping the layer.
+TEST_P(MoePluginTest, FailedDeviceAllocationFallsBackToHost) {
+  setenv("LITERT_NVIDIA_MOE_PLACEMENT", "", 1);
+  setenv("LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB", "0", 1);
+  struct ScopedFailDeviceAlloc {
+    ScopedFailDeviceAlloc() { SetMoeFailDeviceAllocForTest(true); }
+    ~ScopedFailDeviceAlloc() { SetMoeFailDeviceAllocForTest(false); }
+  } fail_alloc;
+  const std::vector<Layer> layers =
+      WriteModel(Path("device_alloc_fallback"), {16, 256, 96, 64, 0}, 2, 43);
+  ASSERT_EQ(layers.size(), 2u);
+  std::vector<std::unique_ptr<nvinfer1::IPluginV3>> plugins;
+  for (const Layer& layer : layers) {
+    plugins.push_back(Deserialize(layer));
+    ASSERT_NE(plugins.back(), nullptr);
+  }
+  for (const Layer& layer : layers) {
+    ExpectArena(layer, /*expect_device=*/false, ExpertMajor());
   }
 }
 

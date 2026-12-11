@@ -19,8 +19,9 @@
 //     1 BF16 ulp from row_sum order).
 //   - Per-x key merging across rotated and unrotated keys, elided last-axis
 //     concat, and whole-graph CUDA capture replay byte equality.
-//   - Default OFF and LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_GEMM_GROUPS=0 keep
-//     the R1 prefill graph layer-for-layer identical.
+//   - Default ON matches explicit
+//   LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_GEMM_GROUPS=1,
+//     while =0 reverts to the R1 prefill graph layer-for-layer.
 //   - Native INT2 weight-store sharing between decode and prefill engines (no
 //     private widened-INT4 copies).
 //   - Coexistence with fused gated-delta block lowering.
@@ -869,7 +870,7 @@ TEST(RotatedLinearGemmGroupGraphTest,
 }
 
 TEST(RotatedLinearGemmGroupGraphTest,
-     SwitchOffMatchesDefaultEngineLayerForLayer) {
+     DefaultOnMatchesExplicitOneAndSwitchOffReverts) {
   if (!LiteRtNvidiaRotatedLinearGemmAvailable()) {
     GTEST_SKIP() << "Requires compute capability 8.0 or newer and 86 KB of "
                     "shared memory per block.";
@@ -909,7 +910,7 @@ TEST(RotatedLinearGemmGroupGraphTest,
   const std::string off_layers = build_layers("0");
   const std::string on_layers = build_layers("1");
   ASSERT_FALSE(unset_layers.empty());
-  EXPECT_EQ(unset_layers, off_layers);
+  EXPECT_EQ(unset_layers, on_layers);
   EXPECT_EQ(CountSubstring(off_layers, "LiteRtNvidiaRotatedLinearGemmGroup"),
             0u)
       << off_layers;

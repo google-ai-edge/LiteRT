@@ -152,6 +152,12 @@ struct RotatedLinearGroupSpec {
 nvinfer1::IPluginV3* CreateRotatedLinearGroupPlugin(
     const RotatedLinearGroupSpec& spec) noexcept;
 
+// Overrides the plugin-level opt-in for
+// LITERT_NVIDIA_ROTATED_GROUP_FUSED_LAUNCH in tests: 0 disables, > 0 enables, <
+// 0 restores the environment variable (default off; opt in with
+// LITERT_NVIDIA_ROTATED_GROUP_FUSED_LAUNCH=1).
+void SetRotatedGroupPluginFusedForTest(int32_t enabled) noexcept;
+
 // Referenced by the dispatch library so the creator's registration object is
 // retained when linking the shared library used for engine deserialization.
 void EnsureSubbyteGemvPluginRegistered() noexcept;
