@@ -16,6 +16,7 @@
 #define THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_SUBBYTE_GEMV_PLUGIN_H_
 
 #include <cstdint>
+#include <vector>
 
 #include "NvInferRuntime.h"
 
@@ -90,6 +91,56 @@ nvinfer1::IPluginV3* CreateSubbyteGemvPlugin(
 // a GEMM or any other plugin.
 nvinfer1::IPluginV3* SubbyteGemvSlotRowsPlugin(
     nvinfer1::IPluginV3& plugin) noexcept;
+
+// One rotation key of a LiteRtNvidiaRotatedLinearGroup plugin.
+// An unrotated key has d == 0, two_stage == false, rot_d_input == -1,
+// rot_m_input == -1, and tiles == 0. A 1-stage rotated key has d >= 1,
+// two_stage == false, rot_d_input >= 1, and rot_m_input == -1. A 2-stage
+// rotated key adds rot_m_input >= 1 (with m = columns / d). For rotated keys,
+// tiles == 0 selects LiteRtNvidiaRotatedLinearRotationTiles at plugin creation
+// time and > 0 freezes an explicit tile count in [1, max_tiles] serialized into
+// the engine so workspace sizing and enqueue always agree.
+struct RotatedLinearGroupKeySpec {
+  int32_t d = 0;
+  bool two_stage = false;
+  int32_t rot_d_input = -1;
+  int32_t rot_m_input = -1;
+  int32_t tiles = 0;
+};
+
+// One member projection of a LiteRtNvidiaRotatedLinearGroup plugin.
+struct RotatedLinearGroupMemberSpec {
+  int32_t key = 0;             // index in RotatedLinearGroupSpec::keys
+  int32_t bit_width = 0;       // 2, 4, or 8
+  int32_t channels = 0;        // output channels > 0
+  bool centered = false;       // INT2 only (requires bit_width == 2)
+  int32_t weight_input = -1;   // input index >= 1 (INT8 or INT64 holder)
+  int64_t weight_offset = 0;   // byte offset in holder (0 when granule == 0)
+  int64_t holder_granule = 0;  // 0 for INT8 constant; power-of-two >= 16 holder
+  int32_t scale_offset = 0;    // element offset in the FP32 scales input
+  int32_t output_index = 0;    // index in [0, output_widths.size())
+  int32_t output_offset = 0;   // column offset in outputs[output_index]
+};
+
+// Configuration for LiteRtNvidiaRotatedLinearGroup: one activation x BF16
+// [..., columns] (1..8 rows at runtime) feeding one or more per-channel
+// dynamic-INT8 projections sharing rotation keys and/or concatenated outputs.
+// Inputs are:
+//   0                     : x BF16 [..., columns]
+//   1 .. num_inputs - 2   : FP32 rotation matrices [d, d] / [m, m] and
+//                           member weights (INT8 constants or INT64 holders)
+//   num_inputs - 1        : FP32 concatenated per-channel weight scales
+// Outputs are output_widths.size() BF16 tensors [..., output_widths[o]].
+struct RotatedLinearGroupSpec {
+  int32_t columns = 0;
+  int32_t num_inputs = 0;
+  std::vector<RotatedLinearGroupKeySpec> keys;
+  std::vector<RotatedLinearGroupMemberSpec> members;
+  std::vector<int32_t> output_widths;
+};
+
+nvinfer1::IPluginV3* CreateRotatedLinearGroupPlugin(
+    const RotatedLinearGroupSpec& spec) noexcept;
 
 // Referenced by the dispatch library so the creator's registration object is
 // retained when linking the shared library used for engine deserialization.
