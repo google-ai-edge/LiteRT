@@ -1456,7 +1456,7 @@ inline void LaunchRouteGroupKernel(
 // With kNorm the rows are the prologue's split ones (norm_hi, norm_lo and
 // factors, MoeRouteGroupKernel); the hidden values go out as the high and
 // low parts the down projection multiplies (hidden_hi, hidden_lo).
-template <bool kNorm>
+template <bool kNorm, int kBits = 4>
 __global__ void __launch_bounds__(kMmaThreads)
     MoeHiddenGroupedKernel(const __nv_bfloat16* __restrict__ activation,
                            const MoeGroup* __restrict__ groups,
@@ -1481,11 +1481,12 @@ __global__ void __launch_bounds__(kMmaThreads)
   const WeightTile tiles[2] = {
       ExpertTile(arena.gate, arena.gate_scales, arena.gate_scale_max,
                  arena.compact_scales, arena.expert_major, shape.experts,
-                 group.expert, o0, shape.hidden_dim, shape.model_dim, kMmaTile),
+                 group.expert, o0, shape.hidden_dim, shape.model_dim, kMmaTile,
+                 kBits),
       ExpertTile(arena.up, arena.up_scales, arena.up_scale_max,
                  arena.compact_scales, arena.expert_major, shape.experts,
-                 group.expert, o0, shape.hidden_dim, shape.model_dim,
-                 kMmaTile)};
+                 group.expert, o0, shape.hidden_dim, shape.model_dim, kMmaTile,
+                 kBits)};
   float acc[2][4] = {};
   const int warp = threadIdx.x / kWarpSize;
   if constexpr (kNorm) {
@@ -1498,9 +1499,10 @@ __global__ void __launch_bounds__(kMmaThreads)
   } else {
     const ActivationRows<__nv_bfloat16> act{
         activation, static_cast<size_t>(shape.model_dim), rows_s};
-    AccumulateMma<__nv_bfloat16, 2, /*kCompact=*/true, /*kNorm=*/false>(
+    AccumulateMma<__nv_bfloat16, 2, /*kCompact=*/true, /*kNorm=*/false,
+                  /*kPreSplit=*/false, kBits>(
         tiles, act, group.count, shape.model_dim, warp, kMmaWarps, stages[warp],
-        acc, nullptr, nullptr);
+        acc, nullptr, nullptr, arena.centered);
   }
   StoreWarpSums<2>(acc, 0.0f, false, sums, nullptr);
   __syncthreads();
@@ -1527,6 +1529,7 @@ __global__ void __launch_bounds__(kMmaThreads)
 // partial[pair][o] = w_pair * (hidden[pair] . down_e[o]) for the pairs of a
 // group, on the tensor cores, from the hidden rows as the hidden kernel split
 // them. Grid (model_dim / kMmaTile, rows * top_k): block (tile, group slot).
+template <int kBits = 4>
 __global__ void __launch_bounds__(kMmaThreads)
     MoeDownGroupedKernel(const __nv_bfloat16* __restrict__ hidden_hi,
                          const __nv_bfloat16* __restrict__ hidden_lo,
@@ -1557,15 +1560,15 @@ __global__ void __launch_bounds__(kMmaThreads)
   const WeightTile tiles[1] = {ExpertTile(
       arena.down, arena.down_scales, arena.down_scale_max, arena.compact_scales,
       arena.expert_major, shape.experts, group.expert, o0, shape.model_dim,
-      shape.hidden_dim, kMmaTile)};
+      shape.hidden_dim, kMmaTile, kBits)};
   const ActivationRows<__nv_bfloat16> act{
       hidden_hi, static_cast<size_t>(shape.hidden_dim), pairs_s, hidden_lo};
   float acc[1][4] = {};
   const int warp = threadIdx.x / kWarpSize;
   AccumulateMma<__nv_bfloat16, 1, /*kCompact=*/true, /*kNorm=*/false,
-                /*kPreSplit=*/true>(tiles, act, group.count, shape.hidden_dim,
-                                    warp, kMmaWarps, stages[warp], acc, nullptr,
-                                    nullptr);
+                /*kPreSplit=*/true, kBits>(
+      tiles, act, group.count, shape.hidden_dim, warp, kMmaWarps, stages[warp],
+      acc, nullptr, nullptr, arena.centered);
   StoreWarpSums<1>(acc, 0.0f, false, sums, nullptr);
   __syncthreads();
   const int channel = threadIdx.x / kMmaRows;
@@ -2210,16 +2213,15 @@ bool Int4Experts(const LiteRtNvidiaMoeArena& arena) {
 }
 
 // Whether a launch takes the arena's weight codes: INT4, or INT2 crumbs with
-// compact scales in device memory, for a few rows that are not grouped by
-// expert, with neither a fused norm (`normed`) nor a layer block (`block`).
+// compact scales in device memory, for decode or verify rows, with neither a
+// fused norm (`normed`) nor a layer block (`block`).
 bool WeightCodesValid(const LiteRtNvidiaMoeShape& shape,
                       const LiteRtNvidiaMoeArena& arena, bool normed,
                       bool block) {
   if (arena.weight_bits != 2) return Int4Experts(arena);
   return (arena.centered == 0 || arena.centered == 1) &&
          arena.compact_scales != 0 && arena.host_memory == 0 && !normed &&
-         !block && shape.rows <= kLiteRtNvidiaInt4BlockGemvMaxRows &&
-         !GroupsRows(shape, arena);
+         !block && shape.rows <= kLiteRtNvidiaInt4BlockGemvMaxRows;
 }
 
 template <int Threads>
@@ -2275,20 +2277,30 @@ cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
                                  pairs);
       const dim3 down_mma_grid((shape.model_dim + kMmaTile - 1) / kMmaTile,
                                pairs);
-      if (norm_scale != nullptr) {
-        MoeHiddenGroupedKernel<true>
-            <<<hidden_mma_grid, kMmaThreads, 0, stream>>>(
-                activation, groups, norm_hi, norm_lo, factors, arena, shape,
-                hidden_hi, hidden_lo);
-      } else {
-        MoeHiddenGroupedKernel<false>
+      if (arena.weight_bits == 2) {
+        MoeHiddenGroupedKernel<false, 2>
             <<<hidden_mma_grid, kMmaThreads, 0, stream>>>(
                 activation, groups, nullptr, nullptr, nullptr, arena, shape,
                 hidden_hi, hidden_lo);
+        MoeDownGroupedKernel<2><<<down_mma_grid, kMmaThreads, 0, stream>>>(
+            hidden_hi, hidden_lo, groups, top_weights, per_expert_scale, arena,
+            shape, partial);
+      } else {
+        if (norm_scale != nullptr) {
+          MoeHiddenGroupedKernel<true>
+              <<<hidden_mma_grid, kMmaThreads, 0, stream>>>(
+                  activation, groups, norm_hi, norm_lo, factors, arena, shape,
+                  hidden_hi, hidden_lo);
+        } else {
+          MoeHiddenGroupedKernel<false>
+              <<<hidden_mma_grid, kMmaThreads, 0, stream>>>(
+                  activation, groups, nullptr, nullptr, nullptr, arena, shape,
+                  hidden_hi, hidden_lo);
+        }
+        MoeDownGroupedKernel<4><<<down_mma_grid, kMmaThreads, 0, stream>>>(
+            hidden_hi, hidden_lo, groups, top_weights, per_expert_scale, arena,
+            shape, partial);
       }
-      MoeDownGroupedKernel<<<down_mma_grid, kMmaThreads, 0, stream>>>(
-          hidden_hi, hidden_lo, groups, top_weights, per_expert_scale, arena,
-          shape, partial);
       status = cudaPeekAtLastError();
       if (status != cudaSuccess) return status;
     } else {

@@ -98,6 +98,11 @@ struct Projection {
     for (uint8_t& f : fractions) f = static_cast<uint8_t>(byte(rng));
     maxima.resize(rows);
     for (uint16_t& m : maxima) m = ref::FloatToHalfBits(maximum(rng));
+    // Always exercise zero-scale masking: an all-zero row and a zero block
+    // fraction in a non-zero row.
+    if (!maxima.empty()) maxima[0] = 0;
+    const size_t blocks = static_cast<size_t>(cols) / 32;
+    if (rows > 1 && blocks > 1) fractions[blocks + 1] = 0;
     d_int2 = UploadCuda(int2);
     d_int4 = UploadCuda(int4);
     d_fractions = UploadCuda(fractions);
@@ -308,6 +313,14 @@ struct MoeData {
     return cudaSuccess;
   }
 
+  // Replaces the case's routing indices on host and device (for tests that
+  // control how many rows land on one expert).
+  void SetIndices(const std::vector<int32_t>& custom_indices) {
+    ASSERT_EQ(custom_indices.size(), indices.size());
+    indices = custom_indices;
+    d_indices = UploadCuda(indices);
+  }
+
   // The output bits of a launch that must succeed.
   std::vector<uint16_t> Run(const LiteRtNvidiaMoeArena& arena) const {
     std::vector<uint16_t> output;
@@ -474,6 +487,96 @@ TEST(MoeInt2Test, ArenaMatchesHostReference) {
   }
 }
 
+// A verify step's rows (2, 4, 8) grouped by expert on the tensor cores
+// (group_rows = 1, no hidden rotation): INT2 gives the bits of widened INT4,
+// over routings that put 1, 2 and 8 rows on one expert, both row orders, both
+// mappings, partial 4-block unroll groups (96, 160), and logits routing.
+TEST(MoeInt2Test, GroupedVerifyRowsMatchWidenedInt4BitForBit) {
+  const RestoreDecodeOpt restore;
+  struct GroupedCase {
+    MoeInt2Case base;
+    // 0: 1 row per expert (all distinct); 1: 2 rows per expert;
+    // 2: all rows to the same top_k experts (up to 8 rows on one expert);
+    // 3: use base.routing (logits).
+    int pattern;
+  };
+  const std::vector<GroupedCase> cases = {
+      // 2 rows, distinct (1 row/expert) and shared (2 rows/expert), partial
+      // 4-block unroll (model_dim=96 -> 3 blocks, hidden_dim=160 -> 5 blocks).
+      {{2, 2, 16, 96, 160, 1, 1, 1, 0, 0, 0}, 0},
+      {{2, 2, 16, 96, 160, 2, 0, 0, 0, 0, 0}, 1},
+      // 4 rows, 2 rows/expert and 4 rows/expert, wider dims.
+      {{4, 4, 32, 1088, 128, 3, 1, 1, 0, 0, 0}, 1},
+      {{4, 2, 16, 128, 704, 1, 0, 1, 0, 0, 0}, 2},
+      // 8 rows: 1 row/expert, 2 rows/expert, and all 8 rows on one expert.
+      {{8, 2, 24, 128, 64, 1, 1, 0, 0, 0, 0}, 0},
+      {{8, 4, 32, 256, 128, 3, 0, 1, 0, 0, 0}, 1},
+      {{8, 8, 64, 512, 128, 1, 1, 1, 0, 0, 0}, 2},
+      // Logits-routed (plain and BF16 probabilities), grouped.
+      {{4, 4, 32, 256, 128, 3, 1, 1, 0, 0, 1}, 3},
+      {{8, 2, 16, 128, 64, 1, 0, 0, 0, 0, 2}, 3},
+  };
+  size_t ungrouped_diff_cases = 0;
+  for (const GroupedCase& gc : cases) {
+    // Ensure GroupsRows workspace check passes (sizeof(MoeGroup) == 12).
+    const size_t group_bytes =
+        static_cast<size_t>(gc.base.rows) * gc.base.top_k * 12;
+    const size_t logits_bytes =
+        ((static_cast<size_t>(gc.base.rows) * gc.base.experts * 2 + 255) /
+         256) *
+        256;
+    ASSERT_LE(group_bytes, logits_bytes) << Describe(gc.base);
+    MoeData data(gc.base);
+    if (gc.pattern != 3) {
+      std::vector<int32_t> custom(data.indices.size());
+      for (int r = 0; r < gc.base.rows; ++r) {
+        for (int j = 0; j < gc.base.top_k; ++j) {
+          int32_t e = 0;
+          if (gc.pattern == 0) {
+            e = (r * gc.base.top_k + j) % gc.base.experts;
+          } else if (gc.pattern == 1) {
+            e = ((r / 2) * gc.base.top_k + j) % gc.base.experts;
+          } else {
+            e = (j * 3) % gc.base.experts;
+          }
+          custom[static_cast<size_t>(r) * gc.base.top_k + j] = e;
+        }
+      }
+      data.SetIndices(custom);
+    }
+    for (int32_t decode_opt : {1, 0}) {
+      SCOPED_TRACE(Describe(gc.base) +
+                   " pattern=" + std::to_string(gc.pattern) +
+                   " decode_opt=" + std::to_string(decode_opt));
+      LiteRtNvidiaSetMoeDecodeOptOverrideForTest(decode_opt);
+      LiteRtNvidiaMoeArena widened = data.Arena(4);
+      LiteRtNvidiaMoeArena native = data.Arena(2);
+      widened.group_rows = 1;
+      native.group_rows = 1;
+      const std::vector<uint16_t> out_w = data.Run(widened);
+      const std::vector<uint16_t> out_n = data.Run(native);
+      ExpectWritten(out_w);
+      ExpectWritten(out_n);
+      ExpectSameBits(out_n, out_w);
+
+      // Control: the other mapping gives another output.
+      LiteRtNvidiaMoeArena other = native;
+      other.centered ^= 1;
+      EXPECT_NE(data.Run(other), out_n);
+
+      // Track how many cases differ from ungrouped CUDA-core arithmetic,
+      // confirming the grouped tensor-core path executed (individual small
+      // BF16 outputs can occasionally match despite FP32 rounding order).
+      if (decode_opt == 1) {
+        LiteRtNvidiaMoeArena ungrouped = data.Arena(2);
+        ungrouped.group_rows = 0;
+        if (data.Run(ungrouped) != out_n) ++ungrouped_diff_cases;
+      }
+    }
+  }
+  EXPECT_GT(ungrouped_diff_cases, 0u);
+}
+
 // What an INT2 arena is refused for, each next to the launch that differs in
 // that one thing and is taken.
 TEST(MoeInt2Test, RefusesWhatHasNoInt2Kernel) {
@@ -530,15 +633,6 @@ TEST(MoeInt2Test, RefusesWhatHasNoInt2Kernel) {
     arena.down = widened.down;
     arena.weight_bits = 4;
     arena.centered = 0;
-    EXPECT_EQ(data.Launch(arena, &output), cudaSuccess);
-  }
-  // A verify step's rows grouped by expert: no INT2 kernel yet.
-  {
-    LiteRtNvidiaMoeArena arena = native;
-    arena.group_rows = 1;
-    EXPECT_EQ(data.Launch(arena, &output), cudaErrorInvalidValue);
-    arena = widened;
-    arena.group_rows = 1;
     EXPECT_EQ(data.Launch(arena, &output), cudaSuccess);
   }
   // The same refusals through the logits launch.

@@ -510,6 +510,27 @@ __device__ __forceinline__ void NibblePairs(uint32_t word, uint32_t pairs[4]) {
   }
 }
 
+// Eight INT2 crumbs in half `half` (0: bytes 0..1, 1: bytes 2..3) of `word` as
+// BF16 pairs of exact integers, pair j holding crumbs j (low half) and j + 4:
+// two's-complement q, or with `centered` 2q + 1. The per-launch constants are
+// mask = 0x00030003u << centered, flip = centered ? 0x43054305u : 0x43024302u,
+// and bias = BF16 pair of (centered ? 132.0f : 130.0f).
+__device__ __forceinline__ void CrumbPairs(uint32_t word, int half,
+                                           int centered, uint32_t mask,
+                                           uint32_t flip, __nv_bfloat162 bias,
+                                           uint32_t pairs[4]) {
+  // Bytes {b0, 0, b1, 0} of the half: crumb j at bits 2j, j + 4 at 16 + 2j.
+  const uint32_t wide =
+      __byte_perm(word, 0u, half != 0 ? 0x4342u : 0x4140u) << centered;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const uint32_t bits = ((wide >> (2 * j)) & mask) ^ flip;
+    const __nv_bfloat162 value =
+        __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&bits), bias);
+    pairs[j] = *reinterpret_cast<const uint32_t*>(&value);
+  }
+}
+
 // FP32 values as BF16 pairs: the high parts (rounded to nearest) and the
 // remainders' (lo).
 __device__ __forceinline__ void SplitPair(float a, float b, uint32_t& hi,
@@ -588,6 +609,40 @@ __device__ __forceinline__ int SwizzledBlock(int row, int block) {
   return block ^ ((row >> 1) & 3);
 }
 
+// Lane (g, c)'s block of a group starting at b0: its weights and scale. With
+// kBits == 2, the block's 8 bytes (uint2 v) stage as (v.x, v.x, v.y, v.y) so
+// lane (g, c) receives its 8 columns in half (c & 1) of the word ldmatrix
+// delivers.
+template <int kTiles, bool kCompact, int kBits>
+__device__ __forceinline__ void LoadMmaChunk(
+    const WeightTile (&tiles)[kTiles], const float (&row_max)[kTiles][2],
+    int blocks, int b0, int g, int c, uint4 (&chunk)[kTiles][2],
+    float (&scale)[kTiles][2]) {
+  const int b = b0 + c;
+#pragma unroll
+  for (int t = 0; t < kTiles; ++t) {
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int r = g + 8 * h;
+      chunk[t][h] = make_uint4(0, 0, 0, 0);
+      scale[t][h] = 0.0f;
+      if (b < blocks && r < tiles[t].valid_rows) {
+        if constexpr (kBits == 2) {
+          const uint2 v = __ldg(reinterpret_cast<const uint2*>(
+              tiles[t].weights + r * tiles[t].weight_stride +
+              b * (kBlock / 4)));
+          chunk[t][h] = make_uint4(v.x, v.x, v.y, v.y);
+        } else {
+          chunk[t][h] = __ldg(reinterpret_cast<const uint4*>(
+              tiles[t].weights + r * tiles[t].weight_stride +
+              b * (kBlock / 2)));
+        }
+        scale[t][h] = RowScale<kCompact>(tiles[t], r, b, row_max[t][h]);
+      }
+    }
+  }
+}
+
 // Accumulates, for activation rows 0 to count - 1 of `act` and kTiles weight
 // tiles of kMmaTile rows, the sums over the input blocks of the groups of
 // kMmaUnroll consecutive blocks first, first + step, ...: lane (g, c) adds to
@@ -600,9 +655,11 @@ __device__ __forceinline__ int SwizzledBlock(int row, int block) {
 // multiplied by norm_scale on the way in and the lane's sum of squares of its
 // raw values of row g goes to *squares (each of a row's values is one lane's
 // of one block). With kPreSplit the rows are split already (act.lo): the
-// same fragments as SplitFragment's, read instead of computed.
+// same fragments as SplitFragment's, read instead of computed. With kBits 2
+// the tiles hold INT2 crumbs (8 bytes per block and row, compact scales, no
+// fused norm), decoded to the exact BF16 integers of the widened nibbles.
 template <typename T, int kTiles, bool kCompact, bool kNorm,
-          bool kPreSplit = false>
+          bool kPreSplit = false, int kBits = 4>
 __device__ __forceinline__ void AccumulateMma(const WeightTile (&tiles)[kTiles],
                                               const ActivationRows<T>& act,
                                               int count, int input_size,
@@ -610,9 +667,12 @@ __device__ __forceinline__ void AccumulateMma(const WeightTile (&tiles)[kTiles],
                                               MmaStage<kTiles>& stage,
                                               float acc[kTiles][4],
                                               const float* norm_scale,
-                                              float* squares) {
+                                              float* squares,
+                                              int centered = 0) {
   static_assert(!kPreSplit || (std::is_same_v<T, __nv_bfloat16> && !kNorm),
                 "split rows are BF16 high and low parts, normed already");
+  static_assert(kBits == 4 || (kBits == 2 && kCompact && !kNorm),
+                "INT2 MMA tiles carry compact scales without a fused norm");
   constexpr bool kSplit = kSplitActivations<T, kNorm> || kPreSplit;
   const int lane = threadIdx.x % kWarpSize;
   const int g = lane / 4;
@@ -636,29 +696,18 @@ __device__ __forceinline__ void AccumulateMma(const WeightTile (&tiles)[kTiles],
       }
     }
   }
-  // Lane (g, c)'s block of a group starting at b0: its weights and scale.
-  const auto load = [&](int b0, uint4 (&chunk)[kTiles][2],
-                        float (&scale)[kTiles][2]) {
-    const int b = b0 + c;
-#pragma unroll
-    for (int t = 0; t < kTiles; ++t) {
-#pragma unroll
-      for (int h = 0; h < 2; ++h) {
-        const int r = g + 8 * h;
-        chunk[t][h] = make_uint4(0, 0, 0, 0);
-        scale[t][h] = 0.0f;
-        if (b < blocks && r < tiles[t].valid_rows) {
-          chunk[t][h] = __ldg(reinterpret_cast<const uint4*>(
-              tiles[t].weights + r * tiles[t].weight_stride + b * (kBlock / 2)));
-          scale[t][h] = RowScale<kCompact>(tiles[t], r, b, row_max[t][h]);
-        }
-      }
-    }
-  };
+  const uint32_t crumb_mask = 0x00030003u << centered;
+  const uint32_t crumb_flip = centered != 0 ? 0x43054305u : 0x43024302u;
+  const __nv_bfloat162 crumb_bias =
+      centered != 0 ? __floats2bfloat162_rn(132.0f, 132.0f)
+                    : __floats2bfloat162_rn(130.0f, 130.0f);
   int b0 = first * kMmaUnroll;
   uint4 chunk[kTiles][2];
   float scale[kTiles][2];
-  if (b0 < blocks) load(b0, chunk, scale);
+  if (b0 < blocks) {
+    LoadMmaChunk<kTiles, kCompact, kBits>(tiles, row_max, blocks, b0, g, c,
+                                          chunk, scale);
+  }
   for (; b0 < blocks; b0 += step * kMmaUnroll) {
 #pragma unroll
     for (int t = 0; t < kTiles; ++t) {
@@ -682,7 +731,10 @@ __device__ __forceinline__ void AccumulateMma(const WeightTile (&tiles)[kTiles],
       }
     }
     const int next = b0 + step * kMmaUnroll;
-    if (next < blocks) load(next, chunk, scale);
+    if (next < blocks) {
+      LoadMmaChunk<kTiles, kCompact, kBits>(tiles, row_max, blocks, next, g, c,
+                                            chunk, scale);
+    }
     __syncwarp();
     uint32_t words[kTiles][2][kMmaUnroll];
 #pragma unroll
@@ -737,8 +789,15 @@ __device__ __forceinline__ void AccumulateMma(const WeightTile (&tiles)[kTiles],
       for (int t = 0; t < kTiles; ++t) {
         uint32_t lo[4];
         uint32_t hi[4];
-        NibblePairs(words[t][0][u], lo);
-        NibblePairs(words[t][1][u], hi);
+        if constexpr (kBits == 2) {
+          CrumbPairs(words[t][0][u], c & 1, centered, crumb_mask, crumb_flip,
+                     crumb_bias, lo);
+          CrumbPairs(words[t][1][u], c & 1, centered, crumb_mask, crumb_flip,
+                     crumb_bias, hi);
+        } else {
+          NibblePairs(words[t][0][u], lo);
+          NibblePairs(words[t][1][u], hi);
+        }
         const uint32_t a0[4] = {lo[0], hi[0], lo[1], hi[1]};
         const uint32_t a1[4] = {lo[2], hi[2], lo[3], hi[3]};
         float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
