@@ -1180,6 +1180,32 @@ class RotatedLinearGroupPlugin final : public nvinfer1::IPluginV3,
   RotatedLinearGroupPlugin(const RotatedLinearGroupPlugin&) = delete;
   RotatedLinearGroupPlugin& operator=(const RotatedLinearGroupPlugin&) = delete;
 
+  ~RotatedLinearGroupPlugin() noexcept override {
+    if (fused_state_ != nullptr) {
+      static const bool log_stats = [] {
+        const char* value =
+            std::getenv("LITERT_NVIDIA_ROTATED_GROUP_FUSED_STATS");
+        return value != nullptr && std::strcmp(value, "0") != 0;
+      }();
+      if (log_stats) {
+        uint32_t words[4] = {};
+        const size_t bytes = LiteRtNvidiaRotatedGroupFusedStateBytes();
+        if (bytes <= sizeof(words) &&
+            cudaMemcpy(words, fused_state_, bytes, cudaMemcpyDeviceToHost) ==
+                cudaSuccess) {
+          std::fprintf(stderr,
+                       "[LiteRtNvidiaRotatedLinearGroup] fused stats: "
+                       "columns=%d keys=%d members=%d helped=%u\n",
+                       columns_, num_keys_, num_members_, words[2]);
+        }
+        static_cast<void>(cudaGetLastError());
+      }
+      cudaFree(fused_state_);
+      fused_state_ = nullptr;
+      static_cast<void>(cudaGetLastError());
+    }
+  }
+
   nvinfer1::IPluginCapability* getCapabilityInterface(
       nvinfer1::PluginCapabilityType type) noexcept override {
     switch (type) {
@@ -1521,36 +1547,8 @@ class RotatedLinearGroupPlugin final : public nvinfer1::IPluginV3,
       }
     }
 
-    // Launch A: column-tiled Kronecker rotation into workspace for each
-    // rotated key.
-    for (int32_t k = 0; k < num_keys_; ++k) {
-      const int32_t d = key_d_[static_cast<size_t>(k)];
-      if (d == 0) continue;
-      const LiteRtNvidiaRotatedLinearRotationShape rot_shape = {
-          rows, columns_, d, key_two_stage_[static_cast<size_t>(k)],
-          kLiteRtNvidiaRotatedLinearRotationOutFp32};
-      const float* rot_d = static_cast<const float*>(
-          inputs[key_rot_d_input_[static_cast<size_t>(k)]]);
-      const float* rot_m =
-          key_two_stage_[static_cast<size_t>(k)] != 0
-              ? static_cast<const float*>(
-                    inputs[key_rot_m_input_[static_cast<size_t>(k)]])
-              : nullptr;
-      const cudaError_t rot_status = LiteRtNvidiaLaunchRotatedLinearRotation(
-          &rot_shape, inputs[0], rot_d, rot_m, key_rot_buf[k], key_range_buf[k],
-          key_tiles_[static_cast<size_t>(k)], stream);
-      if (rot_status != cudaSuccess) {
-        std::fprintf(
-            stderr,
-            "[LiteRtNvidiaRotatedLinearGroup] Rotation launch failed for key "
-            "%d: %s (%d): %s\n",
-            k, cudaGetErrorName(rot_status), static_cast<int>(rot_status),
-            cudaGetErrorString(rot_status));
-        return 1;
-      }
-    }
-
-    // Launch B: dynamic-INT8 group GEMV across all members.
+    // Build and validate all group GEMV member descriptors before launching any
+    // kernel so invalid weight inputs never leave partial workspace writes.
     const float* all_scales =
         static_cast<const float*>(inputs[num_inputs_ - 1]);
     LiteRtNvidiaSubbyteGemvGroupMember gemv_members[kMaxGroupMembers];
@@ -1593,6 +1591,74 @@ class RotatedLinearGroupPlugin final : public nvinfer1::IPluginV3,
           output_fp32_[static_cast<size_t>(member_output_index_[idx])];
     }
 
+    // Single-launch decode fast path: fuse all rotated keys + dynamic-INT8
+    // group GEMV when every key is rotated and per-context state is ready.
+    // On cudaErrorNotSupported (switch off or unsupported key geometry),
+    // nothing was launched and we fall through to Launch A + Launch B.
+    if (rows == 1 && fused_state_ != nullptr && num_rotated_keys_ > 0 &&
+        num_rotated_keys_ == num_keys_) {
+      LiteRtNvidiaRotatedGroupKey fused_keys[kMaxGroupKeys];
+      for (int32_t k = 0; k < num_keys_; ++k) {
+        const size_t kidx = static_cast<size_t>(k);
+        fused_keys[k].rot_d =
+            static_cast<const float*>(inputs[key_rot_d_input_[kidx]]);
+        fused_keys[k].rot_m =
+            key_two_stage_[kidx] != 0
+                ? static_cast<const float*>(inputs[key_rot_m_input_[kidx]])
+                : nullptr;
+        fused_keys[k].rotated = key_rot_buf[k];
+        fused_keys[k].tile_ranges = key_range_buf[k];
+        fused_keys[k].d = key_d_[kidx];
+        fused_keys[k].two_stage = key_two_stage_[kidx];
+        fused_keys[k].tiles = key_tiles_[kidx];
+      }
+      const cudaError_t fused_status = LiteRtNvidiaLaunchRotatedGroupFused(
+          inputs[0], fused_keys, num_keys_, gemv_members, num_members_, rows,
+          columns_, fused_state_, stream);
+      if (fused_status == cudaSuccess) {
+        return 0;
+      }
+      if (fused_status != cudaErrorNotSupported) {
+        std::fprintf(stderr,
+                     "[LiteRtNvidiaRotatedLinearGroup] Fused launch failed: "
+                     "%s (%d): %s\n",
+                     cudaGetErrorName(fused_status),
+                     static_cast<int>(fused_status),
+                     cudaGetErrorString(fused_status));
+        return 1;
+      }
+    }
+
+    // Launch A: column-tiled Kronecker rotation into workspace for each
+    // rotated key.
+    for (int32_t k = 0; k < num_keys_; ++k) {
+      const int32_t d = key_d_[static_cast<size_t>(k)];
+      if (d == 0) continue;
+      const LiteRtNvidiaRotatedLinearRotationShape rot_shape = {
+          rows, columns_, d, key_two_stage_[static_cast<size_t>(k)],
+          kLiteRtNvidiaRotatedLinearRotationOutFp32};
+      const float* rot_d = static_cast<const float*>(
+          inputs[key_rot_d_input_[static_cast<size_t>(k)]]);
+      const float* rot_m =
+          key_two_stage_[static_cast<size_t>(k)] != 0
+              ? static_cast<const float*>(
+                    inputs[key_rot_m_input_[static_cast<size_t>(k)]])
+              : nullptr;
+      const cudaError_t rot_status = LiteRtNvidiaLaunchRotatedLinearRotation(
+          &rot_shape, inputs[0], rot_d, rot_m, key_rot_buf[k], key_range_buf[k],
+          key_tiles_[static_cast<size_t>(k)], stream);
+      if (rot_status != cudaSuccess) {
+        std::fprintf(
+            stderr,
+            "[LiteRtNvidiaRotatedLinearGroup] Rotation launch failed for key "
+            "%d: %s (%d): %s\n",
+            k, cudaGetErrorName(rot_status), static_cast<int>(rot_status),
+            cudaGetErrorString(rot_status));
+        return 1;
+      }
+    }
+
+    // Launch B: dynamic-INT8 group GEMV across all members.
     const cudaError_t gemv_status = LiteRtNvidiaLaunchBf16SubbyteGemvGroup(
         gemv_members, num_members_, rows, columns_, stream);
     if (gemv_status != cudaSuccess) {
@@ -1609,7 +1675,13 @@ class RotatedLinearGroupPlugin final : public nvinfer1::IPluginV3,
   nvinfer1::IPluginV3* attachToContext(
       nvinfer1::IPluginResourceContext* context) noexcept override {
     static_cast<void>(context);
-    return clone();
+    auto* attached = static_cast<RotatedLinearGroupPlugin*>(
+        CreateRotatedLinearGroupPlugin(spec_));
+    if (attached != nullptr && num_rotated_keys_ > 0 &&
+        num_rotated_keys_ == num_keys_) {
+      attached->AllocateFusedState();
+    }
+    return attached;
   }
 
   const nvinfer1::PluginFieldCollection* getFieldsToSerialize() noexcept
@@ -1708,6 +1780,28 @@ class RotatedLinearGroupPlugin final : public nvinfer1::IPluginV3,
     return true;
   }
 
+  // Allocates and zeroes the fused-launch state for this layer instance in one
+  // execution context on a dedicated non-blocking stream (so it never touches
+  // the default stream while another stream is capturing). If allocation fails
+  // (e.g. no active CUDA context), fused_state_ stays null and enqueue falls
+  // back to the two-launch path.
+  void AllocateFusedState() noexcept {
+    void* state = nullptr;
+    cudaStream_t stream = nullptr;
+    const size_t bytes = LiteRtNvidiaRotatedGroupFusedStateBytes();
+    if (cudaMalloc(&state, bytes) == cudaSuccess &&
+        cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) ==
+            cudaSuccess &&
+        cudaMemsetAsync(state, 0, bytes, stream) == cudaSuccess &&
+        cudaStreamSynchronize(stream) == cudaSuccess) {
+      fused_state_ = state;
+    } else {
+      if (state != nullptr) cudaFree(state);
+      static_cast<void>(cudaGetLastError());
+    }
+    if (stream != nullptr) cudaStreamDestroy(stream);
+  }
+
   RotatedLinearGroupSpec spec_;
   int32_t columns_;
   int32_t num_inputs_;
@@ -1738,6 +1832,7 @@ class RotatedLinearGroupPlugin final : public nvinfer1::IPluginV3,
   bool any_output_fp32_;
   std::array<nvinfer1::PluginField, kGroupFields> fields_;
   nvinfer1::PluginFieldCollection field_collection_;
+  void* fused_state_ = nullptr;
 };
 
 class RotatedLinearGroupPluginCreator final
@@ -2002,6 +2097,7 @@ class RotatedLinearGroupPluginCreator final
  private:
   std::array<nvinfer1::PluginField, kGroupFields> fields_;
   nvinfer1::PluginFieldCollection field_collection_;
+  void* fused_state_ = nullptr;
 };
 
 }  // namespace
