@@ -3032,6 +3032,293 @@ TEST(QsaIndexerTest, HeadResidentScoresMatchResidentScoresBitForBit) {
   }
 }
 
+TEST(QsaIndexerTest, HeadResidentMaskPreloadMatchesLegacyBitForBit) {
+  constexpr size_t kScoreBytesLimit = size_t{32} << 20;
+  const auto compare_case = [&](IndexerCase c, bool use_mask_rows,
+                                bool poison_mask, const std::string& label) {
+    SCOPED_TRACE(label);
+    c.shape.fp16_state = true;
+    c.q_type = kLiteRtNvidiaQsaFloat16;
+    HoldInTypes(c);
+    const Typed q = AsType(c.q, kLiteRtNvidiaQsaFloat16);
+    const Typed k_new = AsType(c.k_new, kLiteRtNvidiaQsaFloat16);
+    const Typed ring = AsType(c.ring, kLiteRtNvidiaQsaFloat16);
+    const Typed pool = AsType(c.pool, kLiteRtNvidiaQsaFloat16);
+    Device q_d = Upload(q.bytes), k_d = Upload(k_new.bytes);
+    Device norm_d = Upload(c.norm), cos_d = Upload(c.cos),
+           sin_d = Upload(c.sin);
+    Device pos_d = Upload(std::vector<int32_t>{c.start_pos});
+    Device mask_d = c.bool_mask ? Upload(c.mask.bools) : Upload(c.mask.floats);
+
+    LiteRtNvidiaQsaIndexerParams params = {};
+    params.rows = c.shape.rows;
+    params.index_heads = c.shape.index_heads;
+    params.index_dim = c.shape.index_dim;
+    params.rotary_dim = c.shape.rotary_dim;
+    params.max_blocks = c.shape.max_blocks;
+    params.block_topk = c.shape.block_topk;
+    params.mask_len = c.shape.mask_len;
+    params.q_type = kLiteRtNvidiaQsaFloat16;
+    params.state_type = kLiteRtNvidiaQsaFloat16;
+    params.mask_type =
+        c.bool_mask ? kLiteRtNvidiaQsaMaskBool : kLiteRtNvidiaQsaMaskFloat;
+    params.rms_norm_eps = c.shape.eps;
+    params.scale = c.shape.scale;
+    ASSERT_TRUE(LiteRtNvidiaQsaIndexerSupports(&params)) << label;
+
+    Device mr_d;
+    Device launch_mask_d =
+        c.bool_mask ? Upload(c.mask.bools) : Upload(c.mask.floats);
+    if (use_mask_rows) {
+      mr_d = Allocate(static_cast<size_t>(params.rows) * 4 * sizeof(int32_t));
+      ASSERT_EQ(LiteRtNvidiaLaunchQsaMaskRows(
+                    params.rows, params.mask_len, params.mask_type,
+                    mask_d.get(), static_cast<int32_t*>(mr_d.get()), nullptr),
+                cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      if (poison_mask) {
+        const size_t mask_bytes =
+            static_cast<size_t>(params.rows) * params.mask_len *
+            (c.bool_mask ? sizeof(uint8_t) : sizeof(float));
+        ASSERT_EQ(cudaMemset(launch_mask_d.get(), 0xFF, mask_bytes),
+                  cudaSuccess);
+      }
+    }
+
+    const size_t ws_bytes = LiteRtNvidiaQsaIndexerWorkspaceBytes(&params);
+    const size_t row_bytes =
+        static_cast<size_t>(params.max_blocks) * sizeof(float);
+    const size_t chunk_rows =
+        std::min<size_t>(std::max<size_t>(1, kScoreBytesLimit / row_bytes),
+                         static_cast<size_t>(params.rows));
+    const size_t score_bytes = (chunk_rows * row_bytes + 255) / 256 * 256;
+
+    struct RunOut {
+      std::vector<uint8_t> scores;
+      std::vector<int32_t> topk;
+    };
+    const auto run_mode = [&](int32_t head_resident, bool pass_mr,
+                              const Device& use_mask) {
+      ScopedQsaIndexerScoreResident res_guard(1);
+      ScopedQsaScoreHeadResident hr_guard(head_resident);
+      Device ring_d = Upload(ring.bytes), pool_d = Upload(pool.bytes);
+      Device topk_d = Allocate(static_cast<size_t>(params.rows) *
+                               params.block_topk * sizeof(int32_t));
+      Device work_d = Allocate(ws_bytes);
+      EXPECT_EQ(cudaMemset(work_d.get(), 0xA5, ws_bytes), cudaSuccess);
+      EXPECT_EQ(LiteRtNvidiaLaunchQsaIndexerUpdateWithMaskRows(
+                    &params, q_d.get(), k_d.get(), ring_d.get(), pool_d.get(),
+                    static_cast<const float*>(norm_d.get()),
+                    static_cast<const float*>(cos_d.get()),
+                    static_cast<const float*>(sin_d.get()),
+                    static_cast<const int32_t*>(pos_d.get()), use_mask.get(),
+                    pass_mr ? static_cast<const int32_t*>(mr_d.get()) : nullptr,
+                    static_cast<int32_t*>(topk_d.get()), work_d.get(), nullptr),
+                cudaSuccess);
+      EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      RunOut out;
+      out.scores.resize(score_bytes);
+      EXPECT_EQ(cudaMemcpy(out.scores.data(), work_d.get(), score_bytes,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      out.topk = Download<int32_t>(
+          topk_d, static_cast<size_t>(params.rows) * params.block_topk);
+      return out;
+    };
+
+    // Baseline: legacy QsaScoreResidentHalfKernel reading the unpoisoned mask.
+    const RunOut ref_out = run_mode(0, /*pass_mr=*/false, mask_d);
+    const RunOut got_out = run_mode(1, use_mask_rows, launch_mask_d);
+    ASSERT_EQ(got_out.scores.size(), ref_out.scores.size());
+    if (std::memcmp(got_out.scores.data(), ref_out.scores.data(),
+                    score_bytes) != 0) {
+      const float* a = reinterpret_cast<const float*>(got_out.scores.data());
+      const float* b = reinterpret_cast<const float*>(ref_out.scores.data());
+      const size_t n = score_bytes / sizeof(float);
+      for (size_t i = 0; i < n; ++i) {
+        uint32_t ba = 0, bb = 0;
+        std::memcpy(&ba, a + i, sizeof(uint32_t));
+        std::memcpy(&bb, b + i, sizeof(uint32_t));
+        if (ba != bb) {
+          ADD_FAILURE() << label << " first score diff at row="
+                        << (i / params.max_blocks)
+                        << " block=" << (i % params.max_blocks)
+                        << " got=" << a[i] << " (0x" << std::hex << ba
+                        << ") ref=" << b[i] << " (0x" << bb << ")" << std::dec;
+          break;
+        }
+      }
+    }
+    EXPECT_EQ(std::memcmp(got_out.topk.data(), ref_out.topk.data(),
+                          got_out.topk.size() * sizeof(int32_t)),
+              0)
+        << label << " topk";
+
+    // Non-vacuity: verify both visible scores and hidden sentinels exist.
+    const float* sc = reinterpret_cast<const float*>(got_out.scores.data());
+    bool any_visible = false, any_hidden = false;
+    for (size_t i = 0; i < chunk_rows * params.max_blocks; ++i) {
+      if (sc[i] == -1.0e4f) {
+        any_hidden = true;
+      } else if (sc[i] > -9999.0f) {
+        any_visible = true;
+      }
+    }
+    EXPECT_TRUE(any_visible) << label;
+    EXPECT_TRUE(any_hidden) << label;
+  };
+
+  // 1) Bool mask with arbitrary nonzero bytes (0x01, 0x02, 0x7F, 0x80, 0xFF)
+  //    and single-key holes across all 4 positions and all 64 block bit slots,
+  //    for both 16-byte aligned and unaligned (+3) mask_len.
+  for (const int extra_len : {0, 3}) {
+    ref::IndexerShape s;
+    s.rows = 129;
+    s.index_heads = 4;
+    s.index_dim = 64;
+    s.rotary_dim = 32;
+    s.max_blocks = 16384;
+    s.block_topk = 512;
+    s.mask_len = 4 * s.max_blocks + extra_len;
+    s.scale = 0.125f;
+    s.fp16_state = true;
+    IndexerCase c = MakeIndexerCase(s, 4 * 16005 + 2, 601 + extra_len);
+    c.bool_mask = true;
+    const uint8_t nonzero_vals[] = {0x01u, 0x02u, 0x7Fu, 0x80u, 0xFFu};
+    for (int r = 0; r < s.rows; ++r) {
+      for (int col = 0; col < s.mask_len; ++col) {
+        const size_t idx = static_cast<size_t>(r) * s.mask_len + col;
+        if (c.mask.bools[idx] != 0) {
+          c.mask.bools[idx] = nonzero_vals[(r + col) % 5];
+        }
+      }
+      // Punch single-key holes in every block bit position (0, 31, 32, 63,
+      // etc.) on odd rows and keep even rows as varied intervals (windowed,
+      // empty).
+      if (r % 2 == 1) {
+        for (int tile = 0; tile < 5; ++tile) {
+          const int b_base = tile * 64;
+          c.mask.Set(r, 4 * (b_base + 0) + (r & 3), false);
+          c.mask.Set(r, 4 * (b_base + 31) + ((r + 1) & 3), false);
+          c.mask.Set(r, 4 * (b_base + 32) + ((r + 2) & 3), false);
+          c.mask.Set(r, 4 * (b_base + 63) + ((r + 3) & 3), false);
+          c.mask.Set(r, 4 * (b_base + (r % 64)) + (tile & 3), false);
+        }
+        // Partial last pool tile holes.
+        c.mask.Set(r, 4 * 16000 + (r & 3), false);
+        c.mask.Set(r, 4 * 16035 + ((r + 1) & 3), false);
+      } else if (r % 6 == 0) {
+        // Empty row.
+        for (int col = 0; col < s.mask_len; ++col) {
+          c.mask.bools[static_cast<size_t>(r) * s.mask_len + col] = 0;
+        }
+      } else if (r % 6 == 2) {
+        // Sliding window with non-4-aligned edges.
+        for (int col = 0; col < 257; ++col) {
+          c.mask.bools[static_cast<size_t>(r) * s.mask_len + col] = 0;
+        }
+      }
+    }
+    compare_case(c, /*use_mask_rows=*/false, /*poison_mask=*/false,
+                 "bool_holes_no_mr_extra=" + std::to_string(extra_len));
+    compare_case(c, /*use_mask_rows=*/true, /*poison_mask=*/false,
+                 "bool_mixed_mr_extra=" + std::to_string(extra_len));
+  }
+
+  // 2) Float mask with holes, -0.0f (visible), -0.5f (hidden + non-interval),
+  //    NaN (hidden), for both aligned and unaligned (+3) mask_len.
+  for (const int extra_len : {0, 3}) {
+    ref::IndexerShape s;
+    s.rows = 129;
+    s.index_heads = 4;
+    s.index_dim = 64;
+    s.rotary_dim = 32;
+    s.max_blocks = 16384;
+    s.block_topk = 512;
+    s.mask_len = 4 * s.max_blocks + extra_len;
+    s.scale = 0.125f;
+    s.fp16_state = true;
+    IndexerCase c = MakeIndexerCase(s, 4 * 16005 + 1, 611 + extra_len);
+    c.bool_mask = false;
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    for (int r = 0; r < s.rows; ++r) {
+      if (r % 2 == 1) {
+        // -0.0f must still count as visible (== 0.0f).
+        c.mask.floats[static_cast<size_t>(r) * s.mask_len + 4 * 10 + 1] = -0.0f;
+        // Single-key holes via -1e9f, -0.5f, and NaN across block bit slots.
+        c.mask.floats[static_cast<size_t>(r) * s.mask_len + 4 * 0 + (r & 3)] =
+            -1e9f;
+        c.mask.floats[static_cast<size_t>(r) * s.mask_len + 4 * 15 +
+                      ((r + 1) & 3)] = -0.5f;
+        c.mask.floats[static_cast<size_t>(r) * s.mask_len + 4 * 16 +
+                      ((r + 2) & 3)] = qnan;
+        c.mask.floats[static_cast<size_t>(r) * s.mask_len + 4 * 31 + 3] = -1e9f;
+        c.mask.floats[static_cast<size_t>(r) * s.mask_len + 4 * 32 + 0] = -0.5f;
+        c.mask.floats[static_cast<size_t>(r) * s.mask_len + 4 * 63 + 2] = qnan;
+        c.mask.floats[static_cast<size_t>(r) * s.mask_len + 4 * 16035 + 1] =
+            -1e9f;
+      } else if (r % 4 == 0) {
+        // Non-4-aligned sliding window interval [19, 1003).
+        for (int col = 0; col < s.mask_len; ++col) {
+          c.mask.floats[static_cast<size_t>(r) * s.mask_len + col] =
+              (col >= 19 && col < 1003) ? 0.0f : -1e9f;
+        }
+      }
+    }
+    compare_case(c, /*use_mask_rows=*/false, /*poison_mask=*/false,
+                 "float_holes_no_mr_extra=" + std::to_string(extra_len));
+    compare_case(c, /*use_mask_rows=*/true, /*poison_mask=*/false,
+                 "float_mixed_mr_extra=" + std::to_string(extra_len));
+  }
+
+  // 3) All-interval poisoned mask (bool & float) with non-4-aligned sliding
+  //    window boundaries proving interval rows never read `mask`.
+  for (const bool bool_mask : {true, false}) {
+    ref::IndexerShape s;
+    s.rows = 128;
+    s.index_heads = 4;
+    s.index_dim = 64;
+    s.rotary_dim = 32;
+    s.max_blocks = 16384;
+    s.block_topk = 512;
+    s.mask_len = 4 * s.max_blocks;
+    s.scale = 0.125f;
+    s.fp16_state = true;
+    IndexerCase c = MakeIndexerCase(s, 4 * 16000 + 3, 621 + bool_mask);
+    c.bool_mask = bool_mask;
+    c.mask.Causal(c.start_pos, /*valid=*/97, /*window=*/7777);
+    compare_case(
+        c, /*use_mask_rows=*/true, /*poison_mask=*/true,
+        std::string("all_interval_poisoned_bool=") + std::to_string(bool_mask));
+  }
+
+  // 4) Dense path (bound <= block_topk) with multi-tile CTAs (rows=130 -> 3
+  //    row tiles per CTA with row_splits=1) and holes for both bool and float.
+  for (const bool bool_mask : {true, false}) {
+    ref::IndexerShape s;
+    s.rows = 130;
+    s.index_heads = 4;
+    s.index_dim = 64;
+    s.rotary_dim = 32;
+    s.max_blocks = 16384;
+    s.block_topk = 512;
+    s.mask_len = 4 * s.max_blocks;
+    s.scale = 0.125f;
+    s.fp16_state = true;
+    IndexerCase c = MakeIndexerCase(s, 4 * 150 + 3, 631 + bool_mask);
+    c.bool_mask = bool_mask;
+    for (int r = 0; r < s.rows; r += 2) {
+      c.mask.Set(r, 4 * (r % 140) + (r & 3), false);
+    }
+    compare_case(
+        c, /*use_mask_rows=*/false, /*poison_mask=*/false,
+        std::string("dense_multitile_holes_bool=") + std::to_string(bool_mask));
+    compare_case(
+        c, /*use_mask_rows=*/true, /*poison_mask=*/false,
+        std::string("dense_multitile_mr_bool=") + std::to_string(bool_mask));
+  }
+}
+
 TEST(QsaIndexerTest, MaskRowsIntervalSummaryMatchesDirectMaskBitForBit) {
   // 1) Direct QsaMaskRowsKernel summary verification across BOOL (aligned,
   //    unaligned rows, non-16-multiple length, arbitrary nonzero bytes, empty,
