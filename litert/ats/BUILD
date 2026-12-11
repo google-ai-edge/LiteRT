@@ -817,6 +817,10 @@ litert_define_ats(
 #     "tfl[.]arg_min.*_(i8|i16)<",
 #     # TODO(b/593862701): Re-enable once preinstalled Pixel 11 compiler succeeds at runtime on Gather (axis=0) with 2D constant indices.
 #     "tfl[.]gather[{]axis=0,batch_dims=0[}][(](1d_i32|3d_i8),2d_i32_cst[)]",
+#     # TODO(b/595589778): Re-enable once preinstalled Pixel 11 compiler/firmware fixes 3D INT8 Gather (axis=1) with 1D constant indices (all-zero output / Tachyon VII firmware error code 10).
+#     "tfl[.]gather[{]axis=1,batch_dims=0[}][(]3d_i8,1d_i32_cst[)]",
+#     # TODO(b/595589176): Re-enable once preinstalled Pixel 11 compiler fixes 2D FP32 Pad with unit dim0 padded to >1.
+#     "tfl[.]pad[{][}][(]2d_f32<1x[^>]+>.*->[(]2d_f32<(?!1x)",
 #     # TODO(b/593862576): Re-enable once preinstalled Pixel 11 compiler fixes 2D-4D quantized (i8/i16) Padv2 mismatches.
 #     "tfl[.]pad_v2.*[(][234]d_(i8|i16)<",
 #     "tfl[.]mean.*4d_f(16|32)",  # Preinstalled on-device compiler 4D Mean reduction precision divergence
