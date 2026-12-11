@@ -69,6 +69,30 @@ constexpr int kMaxTokensPerWg = 8;
 constexpr int kMaxAppleMmaSmemBytes = 16384;
 constexpr int kMaxAppleMmaTilesPerWarp = 16;
 
+// Minimum token and channel counts for the 2-pass coalesced Apple Metal MMA
+// prefill path on `kDCHWBC4` / `kXisWBDC4YisHC` layouts (where consecutive
+// tokens within the same channel slice are contiguous in memory). Below these
+// thresholds the single-dispatch fused kernel stays faster because per-token
+// working sets fit in cache and avoid an extra dispatch.
+constexpr int kMinAppleMmaCoalescedPrefillTokens = 64;
+constexpr int kMinAppleMmaCoalescedPrefillChannels = 2048;
+
+constexpr char kAppleMmaHelperCode[] = R"(#include <metal_simdgroup_matrix>
+
+inline float2 mma_f16_f32_8x8(half2 A, half2 B, float2 C) {
+  metal::simdgroup_matrix<float, 8, 8> D_mat;
+  metal::simdgroup_matrix<half, 8, 8> A_mat;
+  metal::simdgroup_matrix<half, 8, 8> B_mat;
+  metal::simdgroup_matrix<float, 8, 8> C_mat;
+  reinterpret_cast<thread half2&>(A_mat.thread_elements()) = A;
+  reinterpret_cast<thread half2&>(B_mat.thread_elements()) = B;
+  reinterpret_cast<thread float2&>(C_mat.thread_elements()) = C;
+  metal::simdgroup_multiply_accumulate(D_mat, A_mat, B_mat, C_mat);
+  return reinterpret_cast<thread float2&>(D_mat.thread_elements());
+}
+
+)";
+
 // Apple `simdgroup_matrix<T, 8, 8>` lane-to-(row, col) fragment mapping.
 inline void AppleMma8x8Coords(int lane_id, int* sm, int* sn) {
   const int qid = lane_id >> 2;
@@ -418,22 +442,7 @@ class KroneckerRotationAppleMmaOp : public GPUOperation {
     const std::string coord_args = TokenCoordArgs(0, shape);
     const std::string batch_suffix = TokenBatchSuffix(0, has_batch);
 
-    std::string c = R"(#include <metal_simdgroup_matrix>
-
-inline float2 mma_f16_f32_8x8(half2 A, half2 B, float2 C) {
-  metal::simdgroup_matrix<float, 8, 8> D_mat;
-  metal::simdgroup_matrix<half, 8, 8> A_mat;
-  metal::simdgroup_matrix<half, 8, 8> B_mat;
-  metal::simdgroup_matrix<float, 8, 8> C_mat;
-  reinterpret_cast<thread half2&>(A_mat.thread_elements()) = A;
-  reinterpret_cast<thread half2&>(B_mat.thread_elements()) = B;
-  reinterpret_cast<thread float2&>(C_mat.thread_elements()) = C;
-  metal::simdgroup_multiply_accumulate(D_mat, A_mat, B_mat, C_mat);
-  return reinterpret_cast<thread float2&>(D_mat.thread_elements());
-}
-
-MAIN_FUNCTION($0) {
-)";
+    std::string c = absl::StrCat(kAppleMmaHelperCode, "MAIN_FUNCTION($0) {\n");
     absl::StrAppend(&c, "  __local half T_smem[", smem_elems, "];\n");
     c += "  int tid = ucl::GetLocalId<0>();\n";
     c += "  int sg_id = tid >> 5;\n";
@@ -608,6 +617,516 @@ MAIN_FUNCTION($0) {
   }
 
   AppleMmaKernelConfig cfg_;
+};
+
+struct AppleMmaPrefillConfig {
+  bool supported = false;
+  int total_tokens = 0;
+  // Pass 1 (inner rotation): T_TILE = 32 contiguous tokens, 4 warps = 128
+  // threads.
+  int inner_d_tile = 0;
+  int inner_warp_t = 0;
+  int inner_warp_n = 0;
+  int inner_num_d_tiles = 0;
+  int inner_num_t_tiles = 0;
+  // Pass 2 (outer rotation): T_TILE = 16 contiguous tokens x 1 slice (64 cols).
+  int outer_m_tile = 0;
+  int outer_m_per_warp = 0;
+  int outer_num_warps = 0;
+  int outer_num_m_tiles = 0;
+  int outer_num_t_tiles = 0;
+};
+
+AppleMmaPrefillConfig ChooseAppleMmaPrefillConfig(
+    const TensorDescriptor& src_desc, const BHWC& shape, int inner_size,
+    int outer_size, const GpuInfo& gpu_info) {
+  AppleMmaPrefillConfig cfg;
+  if (!gpu_info.IsApple() || !gpu_info.IsApiMetal() ||
+      !gpu_info.apple_info.IsSIMDMatMulSupported() ||
+      !gpu_info.metal_info.IsSIMDMatMulSupported()) {
+    return cfg;
+  }
+  // Only beneficial when consecutive tokens within a slice are contiguous in
+  // memory (`kDCHWBC4` / `kXisWBDC4YisHC`); on `CC4` layouts single-token MMA
+  // is already coalesced along channels.
+  if (src_desc.IsCC4Layout() || shape.b != 1 || shape.h != 1 ||
+      shape.w < kMinAppleMmaCoalescedPrefillTokens) {
+    return cfg;
+  }
+  if (inner_size < 16 || inner_size % 16 != 0 || outer_size < 16 ||
+      outer_size % 16 != 0 ||
+      static_cast<int64_t>(inner_size) * outer_size <
+          kMinAppleMmaCoalescedPrefillChannels) {
+    return cfg;
+  }
+
+  const int max_wg_x = SafeLimit(gpu_info.GetMaxWorkGroupSizeForX(), 256);
+  const int max_wg_total = SafeLimit(gpu_info.GetMaxWorkGroupTotalSize(), 256);
+  const uint32_t max_groups_x =
+      SafeGroupLimit(gpu_info.GetMaxWorkGroupsCountForX(), 65535u);
+  const uint32_t max_groups_y =
+      SafeGroupLimit(gpu_info.GetMaxWorkGroupsCountForY(), 65535u);
+  const uint32_t max_groups_z =
+      SafeGroupLimit(gpu_info.GetMaxWorkGroupsCountForZ(), 65535u);
+  const int max_warps = std::min(max_wg_x, max_wg_total) / 32;
+  if (max_warps < 4) {
+    return cfg;
+  }
+
+  // Pass 1 tiling: prefer `inner_d_tile == inner_size` (up to 128) so every
+  // element of `src` is read once.
+  int inner_d_tile = 0;
+  for (int cand : {128, 64, 32, 16}) {
+    if (inner_size % cand == 0) {
+      inner_d_tile = cand;
+      break;
+    }
+  }
+  if (inner_d_tile == 0) {
+    return cfg;
+  }
+  const int inner_warp_t = (inner_d_tile >= 32) ? 2 : 4;
+  const int inner_warp_n = (inner_d_tile >= 32) ? 2 : 1;
+  const int inner_num_d_tiles = inner_size / inner_d_tile;
+  const int64_t inner_num_t_tiles = (static_cast<int64_t>(shape.w) + 31) / 32;
+  if (inner_num_t_tiles > max_groups_x ||
+      inner_num_t_tiles * 128 > std::numeric_limits<int>::max() ||
+      static_cast<uint32_t>(outer_size) > max_groups_y ||
+      static_cast<uint32_t>(inner_num_d_tiles) > max_groups_z) {
+    return cfg;
+  }
+
+  // Pass 2 tiling: prefer `outer_m_tile == outer_size` (up to 128) so every
+  // intermediate element is read once.
+  const int outer_m_per_warp = (outer_size <= 32) ? 8 : 16;
+  const int outer_max_warps = std::min(8, max_warps);
+  int outer_m_tile = 0;
+  if (outer_size % outer_m_per_warp == 0 &&
+      outer_size / outer_m_per_warp <= outer_max_warps) {
+    outer_m_tile = outer_size;
+  } else {
+    for (int cand : {128, 64, 32, 16}) {
+      if (outer_size % cand == 0 && cand % outer_m_per_warp == 0 &&
+          cand / outer_m_per_warp <= outer_max_warps) {
+        outer_m_tile = cand;
+        break;
+      }
+    }
+  }
+  if (outer_m_tile == 0) {
+    return cfg;
+  }
+  const int outer_num_warps = outer_m_tile / outer_m_per_warp;
+  const int outer_num_m_tiles = outer_size / outer_m_tile;
+  const int64_t outer_num_t_tiles = (static_cast<int64_t>(shape.w) + 15) / 16;
+  const int block_slices = inner_size / 4;
+  const int outer_smem_elems = std::max(2 * 16 * 72, outer_num_warps * 8 * 72);
+  if (outer_smem_elems * 2 > kMaxAppleMmaSmemBytes ||
+      outer_num_t_tiles > max_groups_x ||
+      outer_num_t_tiles * 32 * outer_num_warps >
+          std::numeric_limits<int>::max() ||
+      static_cast<uint32_t>(block_slices) > max_groups_y ||
+      static_cast<uint32_t>(outer_num_m_tiles) > max_groups_z) {
+    return cfg;
+  }
+
+  cfg.supported = true;
+  cfg.total_tokens = shape.w;
+  cfg.inner_d_tile = inner_d_tile;
+  cfg.inner_warp_t = inner_warp_t;
+  cfg.inner_warp_n = inner_warp_n;
+  cfg.inner_num_d_tiles = inner_num_d_tiles;
+  cfg.inner_num_t_tiles = static_cast<int>(inner_num_t_tiles);
+  cfg.outer_m_tile = outer_m_tile;
+  cfg.outer_m_per_warp = outer_m_per_warp;
+  cfg.outer_num_warps = outer_num_warps;
+  cfg.outer_num_m_tiles = outer_num_m_tiles;
+  cfg.outer_num_t_tiles = static_cast<int>(outer_num_t_tiles);
+  return cfg;
+}
+
+// Pass 1 of the coalesced Apple Metal MMA prefill rotation (`T = X @ R_in^T`).
+// Each 128-thread workgroup processes `32` contiguous tokens (`x`) for one
+// outer block `r` and `inner_d_tile` output columns:
+//   - All 4 warps load `[32 tokens, 16 channels]` (`4` slices x `32` tokens)
+//     as 100%-coalesced 256-byte transactions into double-buffered
+//     bank-conflict-free `X_smem[2][32 * 24]` (3 KiB total, 1 barrier per
+//     `kp` step).
+//   - Each warp multiplies its `(32 / warp_t) x (d_tile / warp_n)` tile with
+//     `simdgroup_matrix<half, 8, 8>` (FP32 accumulation) reusing
+//     `MakeAppleMmaInnerWeights`.
+//   - Outputs are staged per-warp through `X_smem` (only `SubGroup` barriers)
+//     and written back as 100%-coalesced 128-byte stores along `x`.
+class KroneckerRotationAppleMmaInnerPrefillOp : public GPUOperation {
+ public:
+  KroneckerRotationAppleMmaInnerPrefillOp(int inner_size, int outer_size,
+                                          const AppleMmaPrefillConfig& cfg,
+                                          bool has_batch)
+      : outer_size_(outer_size), cfg_(cfg) {
+    tensor_to_grid_ = ::ml_drift::TensorToGrid::kCustom;
+    work_group_size_ = int3(128, 1, 1);
+    args_.AddInt("total_tokens", cfg.total_tokens);
+    code_ = GenerateCode(inner_size, cfg, has_batch);
+  }
+
+  int3 GetGridSize() const override {
+    return int3(128 * cfg_.inner_num_t_tiles, outer_size_,
+                cfg_.inner_num_d_tiles);
+  }
+
+  std::vector<int3> GetPossibleKernelWorkGroups(
+      TuningType, const GpuInfo&,
+      const KernelInfo& kernel_info) const override {
+    return FixedWorkGroupIfSupported(work_group_size_, kernel_info);
+  }
+
+ private:
+  static std::string GenerateCode(int inner_size,
+                                  const AppleMmaPrefillConfig& cfg,
+                                  bool has_batch) {
+    constexpr int kLdx = 24;
+    constexpr int kBufElems = 32 * kLdx;
+    constexpr int kSmemElems = 2 * kBufElems;
+    const int block_slices = inner_size / 4;
+    const int k_pairs = inner_size / 16;
+    const int mt_per_warp = (32 / cfg.inner_warp_t) / 8;
+    const int nt_per_warp = (cfg.inner_d_tile / cfg.inner_warp_n) / 8;
+    const int warp_out_elems = mt_per_warp * 8 * kLdx;
+    const std::string batch_suffix = has_batch ? ", 0" : "";
+
+    std::string c = absl::StrCat(kAppleMmaHelperCode, "MAIN_FUNCTION($0) {\n");
+    absl::StrAppend(&c, "  __local half X_smem[", kSmemElems, "];\n");
+    c += "  int tid = ucl::GetLocalId<0>();\n";
+    c += "  int sg_id = tid >> 5;\n";
+    c += "  int lane_id = tid & 31;\n";
+    c += "  int qid = lane_id >> 2;\n";
+    c += "  int sm = (qid & 4) + ((lane_id >> 1) & 3);\n";
+    c += "  int sn = ((qid & 2) << 1) + ((lane_id & 1) << 1);\n";
+    c += "  int t_base = ucl::GetGroupId<0>() * 32;\n";
+    c += "  int r = ucl::GetGroupId<1>();\n";
+    absl::StrAppend(&c, "  int row_slice = r * ", block_slices, ";\n");
+    c += "  int x_load = min(t_base + lane_id, args.total_tokens - 1);\n";
+    if (cfg.inner_warp_n == 2) {
+      c += "  int wt = sg_id >> 1;\n";
+      c += "  int wn = sg_id & 1;\n";
+    } else {
+      c += "  int wt = sg_id;\n";
+      c += "  int wn = 0;\n";
+    }
+    absl::StrAppend(&c, "  int t_warp = wt * ", mt_per_warp * 8, ";\n");
+    if (cfg.inner_num_d_tiles > 1) {
+      absl::StrAppend(&c, "  int n_tile_base = ucl::GetGroupId<2>() * ",
+                      cfg.inner_d_tile / 8, " + wn * ", nt_per_warp, ";\n");
+    } else {
+      absl::StrAppend(&c, "  int n_tile_base = wn * ", nt_per_warp, ";\n");
+    }
+
+    for (int mi = 0; mi < mt_per_warp; ++mi) {
+      for (int ni = 0; ni < nt_per_warp; ++ni) {
+        absl::StrAppend(&c, "  float2 acc_", mi, "_", ni, " = float2(0.0f);\n");
+      }
+    }
+    if (k_pairs <= 8) {
+      c += "  #pragma unroll\n";
+    }
+    absl::StrAppend(&c, "  for (int kp = 0; kp < ", k_pairs, "; ++kp) {\n");
+    absl::StrAppend(&c, "    int buf_off = (kp & 1) * ", kBufElems, ";\n");
+    c += "    int s_load = row_slice + kp * 4 + sg_id;\n";
+    absl::StrAppend(
+        &c,
+        "    *reinterpret_cast<__local half4*>(&X_smem[buf_off + lane_id * ",
+        kLdx, " + sg_id * 4]) = ucl::Convert<half4>(args.src_tensor.Read(",
+        "x_load, 0, s_load", batch_suffix, "));\n");
+    c += "    ucl::SyncThreads<WorkGroup, Local>();\n";
+    c += "    int bx = kp * 32 + lane_id;\n";
+    for (int mi = 0; mi < mt_per_warp; ++mi) {
+      absl::StrAppend(&c, "    int a_off", mi, " = buf_off + (t_warp + ",
+                      mi * 8, " + sm) * ", kLdx, " + sn;\n");
+      absl::StrAppend(&c, "    half2 a", mi,
+                      "_k0 = *reinterpret_cast<const __local half2*>"
+                      "(&X_smem[a_off",
+                      mi, "]);\n");
+      absl::StrAppend(&c, "    half2 a", mi,
+                      "_k1 = *reinterpret_cast<const __local half2*>"
+                      "(&X_smem[a_off",
+                      mi, " + 8]);\n");
+    }
+    for (int ni = 0; ni < nt_per_warp; ++ni) {
+      c += "    {\n";
+      absl::StrAppend(&c,
+                      "      half4 b01 = ucl::Convert<half4>("
+                      "args.inner_weights.Read(bx, n_tile_base + ",
+                      ni, ", 0));\n");
+      for (int mi = 0; mi < mt_per_warp; ++mi) {
+        absl::StrAppend(&c, "      acc_", mi, "_", ni, " = mma_f16_f32_8x8(a",
+                        mi, "_k0, b01.xy, acc_", mi, "_", ni, ");\n");
+        absl::StrAppend(&c, "      acc_", mi, "_", ni, " = mma_f16_f32_8x8(a",
+                        mi, "_k1, b01.zw, acc_", mi, "_", ni, ");\n");
+      }
+      c += "    }\n";
+    }
+    c += "  }\n";
+
+    // Reuse `X_smem` as disjoint per-warp staging buffers for coalesced writes.
+    c += "  ucl::SyncThreads<WorkGroup, Local>();\n";
+    absl::StrAppend(&c, "  __local half* out_smem = &X_smem[sg_id * ",
+                    warp_out_elems, "];\n");
+    c += "  int out_slice_base = row_slice + n_tile_base * 2;\n";
+    if (mt_per_warp == 2) {
+      c += "  int t_out_local = lane_id & 15;\n";
+      c += "  int s_half = lane_id >> 4;\n";
+      c += "  int x_out = t_base + t_warp + t_out_local;\n";
+      for (int np = 0; np < nt_per_warp / 2; ++np) {
+        for (int mi = 0; mi < 2; ++mi) {
+          absl::StrAppend(&c,
+                          "  *reinterpret_cast<__local half2*>"
+                          "(&out_smem[(",
+                          mi * 8, " + sm) * ", kLdx, " + sn]) = half2(acc_", mi,
+                          "_", 2 * np, ");\n");
+          absl::StrAppend(&c,
+                          "  *reinterpret_cast<__local half2*>"
+                          "(&out_smem[(",
+                          mi * 8, " + sm) * ", kLdx, " + 8 + sn]) = half2(acc_",
+                          mi, "_", 2 * np + 1, ");\n");
+        }
+        c += "  ucl::SyncThreads<SubGroup, Local>();\n";
+        for (int p = 0; p < 2; ++p) {
+          absl::StrAppend(&c, "  {\n    int s_local = ", p * 2, " + s_half;\n");
+          absl::StrAppend(&c,
+                          "    half4 out_v = *reinterpret_cast<const __local "
+                          "half4*>(&out_smem[t_out_local * ",
+                          kLdx, " + s_local * 4]);\n");
+          c += "    if (x_out < args.total_tokens) {\n";
+          // `Write` takes a plain identifier: a linked elementwise operation
+          // derives the name of its output variable from this argument.
+          c += "      args.dst_tensor::type res = "
+               "ucl::Convert<args.dst_tensor::type>(out_v);\n";
+          absl::StrAppend(&c,
+                          "      args.dst_tensor.Write(res, x_out, 0, "
+                          "out_slice_base + ",
+                          np * 4, " + s_local", batch_suffix, ");\n");
+          c += "    }\n  }\n";
+        }
+        if (np + 1 < nt_per_warp / 2) {
+          c += "  ucl::SyncThreads<SubGroup, Local>();\n";
+        }
+      }
+    } else {
+      c += "  int t_out_local = lane_id & 7;\n";
+      c += "  int s_local = lane_id >> 3;\n";
+      c += "  int x_out = t_base + t_warp + t_out_local;\n";
+      absl::StrAppend(&c,
+                      "  *reinterpret_cast<__local half2*>"
+                      "(&out_smem[sm * ",
+                      kLdx, " + sn]) = half2(acc_0_0);\n");
+      absl::StrAppend(&c,
+                      "  *reinterpret_cast<__local half2*>"
+                      "(&out_smem[sm * ",
+                      kLdx, " + 8 + sn]) = half2(acc_0_1);\n");
+      c += "  ucl::SyncThreads<SubGroup, Local>();\n";
+      absl::StrAppend(&c,
+                      "  half4 out_v = *reinterpret_cast<const __local half4*>"
+                      "(&out_smem[t_out_local * ",
+                      kLdx, " + s_local * 4]);\n");
+      c += "  if (x_out < args.total_tokens) {\n";
+      c += "    args.dst_tensor::type res = "
+           "ucl::Convert<args.dst_tensor::type>(out_v);\n";
+      absl::StrAppend(&c,
+                      "    args.dst_tensor.Write(res, x_out, 0, "
+                      "out_slice_base + s_local",
+                      batch_suffix, ");\n");
+      c += "  }\n";
+    }
+    c += "}\n";
+    return c;
+  }
+
+  int outer_size_;
+  AppleMmaPrefillConfig cfg_;
+};
+
+// Pass 2 of the coalesced Apple Metal MMA prefill rotation (`Y = R_out @ T`).
+// Each workgroup processes `16` contiguous tokens (`x`) x `1` channel slice
+// (`4` channels = `64` independent columns = `8` MMA N-tiles) across
+// `outer_m_tile` outer rows:
+//   - Half-warps load `16` contiguous `half4`s per outer row (`128`-byte
+//     coalesced cache-line reads) directly into double-buffered
+//     bank-conflict-free `T_smem[2][16 * 72]` with zero layout transpose.
+//   - Each warp multiplies its `outer_m_per_warp` rows with
+//     `simdgroup_matrix<half, 8, 8>` (FP32 accumulation) reusing
+//     `MakeAppleMmaOuterWeights`.
+//   - Outputs are staged 8 rows at a time per warp through `T_smem` (only
+//     `SubGroup` barriers) and written back as 100%-coalesced 128-byte stores
+//     along `x`.
+class KroneckerRotationAppleMmaOuterPrefillOp : public GPUOperation {
+ public:
+  KroneckerRotationAppleMmaOuterPrefillOp(int inner_size, int outer_size,
+                                          const AppleMmaPrefillConfig& cfg,
+                                          bool has_batch)
+      : block_slices_(inner_size / 4), cfg_(cfg) {
+    tensor_to_grid_ = ::ml_drift::TensorToGrid::kCustom;
+    work_group_size_ = int3(32 * cfg.outer_num_warps, 1, 1);
+    args_.AddInt("total_tokens", cfg.total_tokens);
+    code_ = GenerateCode(inner_size, outer_size, cfg, has_batch);
+  }
+
+  int3 GetGridSize() const override {
+    return int3(32 * cfg_.outer_num_warps * cfg_.outer_num_t_tiles,
+                block_slices_, cfg_.outer_num_m_tiles);
+  }
+
+  std::vector<int3> GetPossibleKernelWorkGroups(
+      TuningType, const GpuInfo&,
+      const KernelInfo& kernel_info) const override {
+    return FixedWorkGroupIfSupported(work_group_size_, kernel_info);
+  }
+
+ private:
+  static std::string GenerateCode(int inner_size, int outer_size,
+                                  const AppleMmaPrefillConfig& cfg,
+                                  bool has_batch) {
+    constexpr int kLdt = 72;
+    constexpr int kBufElems = 16 * kLdt;
+    constexpr int kWarpOutElems = 8 * kLdt;
+    const int smem_elems =
+        std::max(2 * kBufElems, cfg.outer_num_warps * kWarpOutElems);
+    const int block_slices = inner_size / 4;
+    const int j_pairs = outer_size / 16;
+    const int mt_per_warp = cfg.outer_m_per_warp / 8;
+    const int rows_per_step = cfg.outer_num_warps * 2;
+    const int load_steps = (16 + rows_per_step - 1) / rows_per_step;
+    const bool need_row_guard = (16 % rows_per_step != 0);
+    const std::string batch_suffix = has_batch ? ", 0" : "";
+    const std::string wg_sync = (cfg.outer_num_warps == 1)
+                                    ? "ucl::SyncThreads<SubGroup, Local>();\n"
+                                    : "ucl::SyncThreads<WorkGroup, Local>();\n";
+
+    std::string c = absl::StrCat(kAppleMmaHelperCode, "MAIN_FUNCTION($0) {\n");
+    absl::StrAppend(&c, "  __local half T_smem[", smem_elems, "];\n");
+    c += "  int tid = ucl::GetLocalId<0>();\n";
+    c += "  int sg_id = tid >> 5;\n";
+    c += "  int lane_id = tid & 31;\n";
+    c += "  int qid = lane_id >> 2;\n";
+    c += "  int sm = (qid & 4) + ((lane_id >> 1) & 3);\n";
+    c += "  int sn = ((qid & 2) << 1) + ((lane_id & 1) << 1);\n";
+    c += "  int t_local = lane_id & 15;\n";
+    c += "  int r_sub = lane_id >> 4;\n";
+    c += "  int t_base = ucl::GetGroupId<0>() * 16;\n";
+    c += "  int s_col = ucl::GetGroupId<1>();\n";
+    c += "  int x_load = min(t_base + t_local, args.total_tokens - 1);\n";
+    if (cfg.outer_num_m_tiles > 1) {
+      absl::StrAppend(&c, "  int m_tile_base = ucl::GetGroupId<2>() * ",
+                      cfg.outer_m_tile / 8, " + sg_id * ", mt_per_warp, ";\n");
+    } else {
+      absl::StrAppend(&c, "  int m_tile_base = sg_id * ", mt_per_warp, ";\n");
+    }
+
+    for (int mi = 0; mi < mt_per_warp; ++mi) {
+      for (int ni = 0; ni < 8; ++ni) {
+        absl::StrAppend(&c, "  float2 acc_", mi, "_", ni, " = float2(0.0f);\n");
+      }
+    }
+    if (j_pairs <= 8) {
+      c += "  #pragma unroll\n";
+    }
+    absl::StrAppend(&c, "  for (int jp = 0; jp < ", j_pairs, "; ++jp) {\n");
+    absl::StrAppend(&c, "    int buf_off = (jp & 1) * ", kBufElems, ";\n");
+    for (int step = 0; step < load_steps; ++step) {
+      c += "    {\n";
+      absl::StrAppend(&c, "      int r_in_jp = ", step * rows_per_step,
+                      " + sg_id * 2 + r_sub;\n");
+      if (need_row_guard) {
+        c += "      if (r_in_jp < 16) {\n";
+      }
+      const std::string ind = need_row_guard ? "        " : "      ";
+      absl::StrAppend(&c, ind, "int s_load = (jp * 16 + r_in_jp) * ",
+                      block_slices, " + s_col;\n");
+      absl::StrAppend(
+          &c, ind, "*reinterpret_cast<__local half4*>(&T_smem[buf_off + ",
+          "r_in_jp * ", kLdt,
+          " + t_local * 4]) = ucl::Convert<half4>(args.src_tensor.Read(",
+          "x_load, 0, s_load", batch_suffix, "));\n");
+      if (need_row_guard) {
+        c += "      }\n";
+      }
+      c += "    }\n";
+    }
+    absl::StrAppend(&c, "    ", wg_sync);
+    c += "    int ax = jp * 32 + lane_id;\n";
+    for (int mi = 0; mi < mt_per_warp; ++mi) {
+      absl::StrAppend(&c, "    half4 a2_", mi,
+                      " = ucl::Convert<half4>(args.outer_weights.Read(ax, "
+                      "m_tile_base + ",
+                      mi, ", 0));\n");
+    }
+    absl::StrAppend(&c, "    int t0_off = buf_off + sm * ", kLdt, " + sn;\n");
+    absl::StrAppend(&c, "    int t1_off = buf_off + (8 + sm) * ", kLdt,
+                    " + sn;\n");
+    for (int ni = 0; ni < 8; ++ni) {
+      c += "    {\n";
+      absl::StrAppend(&c,
+                      "      half2 t0 = *reinterpret_cast<const __local "
+                      "half2*>(&T_smem[t0_off + ",
+                      ni * 8, "]);\n");
+      absl::StrAppend(&c,
+                      "      half2 t1 = *reinterpret_cast<const __local "
+                      "half2*>(&T_smem[t1_off + ",
+                      ni * 8, "]);\n");
+      for (int mi = 0; mi < mt_per_warp; ++mi) {
+        absl::StrAppend(&c, "      acc_", mi, "_", ni, " = mma_f16_f32_8x8(a2_",
+                        mi, ".xy, t0, acc_", mi, "_", ni, ");\n");
+        absl::StrAppend(&c, "      acc_", mi, "_", ni, " = mma_f16_f32_8x8(a2_",
+                        mi, ".zw, t1, acc_", mi, "_", ni, ");\n");
+      }
+      c += "    }\n";
+    }
+    c += "  }\n";
+
+    // Reuse `T_smem` as disjoint per-warp staging buffers for coalesced writes.
+    absl::StrAppend(&c, "  ", wg_sync);
+    absl::StrAppend(&c, "  __local half* out_smem = &T_smem[sg_id * ",
+                    kWarpOutElems, "];\n");
+    c += "  int x_out = t_base + t_local;\n";
+    for (int mi = 0; mi < mt_per_warp; ++mi) {
+      for (int ni = 0; ni < 8; ++ni) {
+        absl::StrAppend(&c,
+                        "  *reinterpret_cast<__local half2*>"
+                        "(&out_smem[sm * ",
+                        kLdt, " + ", ni * 8, " + sn]) = half2(acc_", mi, "_",
+                        ni, ");\n");
+      }
+      c += "  ucl::SyncThreads<SubGroup, Local>();\n";
+      absl::StrAppend(&c, "  {\n    int out_row_base = (m_tile_base + ", mi,
+                      ") * 8;\n");
+      for (int step = 0; step < 4; ++step) {
+        absl::StrAppend(&c, "    {\n      int r_local = ", step * 2,
+                        " + r_sub;\n");
+        absl::StrAppend(&c,
+                        "      half4 out_v = *reinterpret_cast<const __local "
+                        "half4*>(&out_smem[r_local * ",
+                        kLdt, " + t_local * 4]);\n");
+        c += "      if (x_out < args.total_tokens) {\n";
+        // `Write` takes a plain identifier: a linked elementwise operation
+        // derives the name of its output variable from this argument.
+        c += "        args.dst_tensor::type res = "
+             "ucl::Convert<args.dst_tensor::type>(out_v);\n";
+        absl::StrAppend(&c,
+                        "        args.dst_tensor.Write(res, x_out, 0, "
+                        "(out_row_base + r_local) * ",
+                        block_slices, " + s_col", batch_suffix, ");\n");
+        c += "      }\n    }\n";
+      }
+      c += "  }\n";
+      if (mi + 1 < mt_per_warp) {
+        c += "  ucl::SyncThreads<SubGroup, Local>();\n";
+      }
+    }
+    c += "}\n";
+    return c;
+  }
+
+  int block_slices_;
+  AppleMmaPrefillConfig cfg_;
 };
 
 struct FusedKernelConfig {
@@ -1132,6 +1651,43 @@ absl::StatusOr<GpuModelBuilder::TensorHandle> AddKroneckerRotation(
 
   if (has_outer &&
       src.tensor_desc.GetDataType() == ::ml_drift::DataType::kFloat16) {
+    const AppleMmaPrefillConfig prefill_cfg = ChooseAppleMmaPrefillConfig(
+        src.tensor_desc, shape, attr.inner_size, attr.outer_size, gpu_info);
+    if (prefill_cfg.supported) {
+      const GpuModelBuilder::TensorHandle inner_weights =
+          model_builder->AddConstantTensor(
+              MakeAppleMmaInnerWeights(attr.inner_size, attr.inner_weights),
+              src.tensor_desc.GetDataType());
+      const GpuModelBuilder::TensorHandle outer_weights =
+          model_builder->AddConstantTensor(
+              MakeAppleMmaOuterWeights(attr.outer_size, attr.outer_weights),
+              src.tensor_desc.GetDataType());
+      const GpuModelBuilder::TensorHandle inner_dst =
+          model_builder->AddTensor(dst_desc);
+      auto inner_op = std::make_unique<KroneckerRotationAppleMmaInnerPrefillOp>(
+          attr.inner_size, attr.outer_size, prefill_cfg, has_batch);
+      inner_op->AddSrcTensor("src_tensor", src.tensor_desc);
+      inner_op->AddSrcTensor("inner_weights", inner_weights.tensor_desc);
+      inner_op->AddDstTensor("dst_tensor", inner_dst.tensor_desc);
+      inner_op->flops_ = static_cast<uint64_t>(shape.DimensionsProduct()) * 2 *
+                         attr.inner_size;
+      model_builder->AddGpuOperation(
+          {src, inner_weights}, {inner_dst}, std::move(inner_op),
+          "kronecker_rotation_inner_apple_mma_prefill");
+
+      auto outer_op = std::make_unique<KroneckerRotationAppleMmaOuterPrefillOp>(
+          attr.inner_size, attr.outer_size, prefill_cfg, has_batch);
+      outer_op->AddSrcTensor("src_tensor", inner_dst.tensor_desc);
+      outer_op->AddSrcTensor("outer_weights", outer_weights.tensor_desc);
+      outer_op->AddDstTensor("dst_tensor", dst_desc);
+      outer_op->flops_ = static_cast<uint64_t>(shape.DimensionsProduct()) * 2 *
+                         attr.outer_size;
+      model_builder->AddGpuOperation(
+          {inner_dst, outer_weights}, {dst}, std::move(outer_op),
+          "kronecker_rotation_outer_apple_mma_prefill");
+      return dst;
+    }
+
     const AppleMmaKernelConfig mma_cfg =
         ChooseAppleMmaConfig(shape, attr.inner_size, attr.outer_size, gpu_info);
     if (mma_cfg.supported) {
