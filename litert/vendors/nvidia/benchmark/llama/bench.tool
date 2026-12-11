@@ -21,6 +21,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import signal
 import subprocess
 import sys
@@ -129,12 +130,27 @@ def main():
   ubatch = int(os.environ.get('LLAMA_UBATCH', 512 if profile == '26b' else 1024))
   load_mode = os.environ.get('LLAMA_LOAD_MODE', 'none' if profile == '26b' else 'mmap')
   threads = str(llama.get('threads', 20))
-  model_args = ['-fa', 'on', '-ngl', '99', '-t', threads, '-b', '2048', '-ub', str(ubatch)]
+  # LLAMA_PLACEMENT: 'gpu' (default) puts every layer on the GPU (-ngl 99, and the flags below);
+  # 'fit' passes no placement flag at all (no -ngl, -ncmoe or -ngld), so llama.cpp's own --fit,
+  # which only adjusts arguments the user left unset, decides what stays on the GPU: on a device
+  # the model and its context do not fit, it keeps the dense weights there and moves the MoE
+  # experts of as many layers as needed to host memory. llama-server only: llama-bench does not
+  # fit by default, so a 'fit' run takes --prompt-file.
+  placement = os.environ.get('LLAMA_PLACEMENT', 'gpu')
+  if placement not in ('gpu', 'fit'):
+    raise SystemExit('LLAMA_PLACEMENT is gpu or fit')
+  if placement == 'fit' and not args.prompt_file and args.metric != 'cold':
+    raise SystemExit('LLAMA_PLACEMENT=fit needs --prompt-file (llama-server fits; llama-bench does not)')
+  model_args = ['-fa', 'on', '-t', threads, '-b', '2048', '-ub', str(ubatch)]
   # LLAMA_NCMOE: the layers whose MoE expert weights stay in host memory (-ncmoe); 'auto' passes no
   # flag, so llama.cpp places the experts itself (its --fit keeps them on the GPU while they fit).
   ncmoe = os.environ.get('LLAMA_NCMOE', '0')
-  if profile == '26b' and ncmoe != 'auto':
-    model_args += ['-ncmoe', ncmoe]
+  if placement == 'fit':
+    ncmoe = 'fit'
+  else:
+    model_args[2:2] = ['-ngl', '99']
+    if profile == '26b' and ncmoe != 'auto':
+      model_args += ['-ncmoe', ncmoe]
   state = pathlib.Path(config['state_root'])
   env = dict(os.environ)
   env['PATH'] = os.pathsep.join([str(binary), *config.get('sdk_bin_dirs', []), env.get('PATH', '')])
@@ -177,11 +193,40 @@ def main():
     command = [str(binary / 'llama-server.exe'), '-m', str(model), *model_args, '-lm', load_mode, '-c', str(context),
                '-np', '1', '--port', str(args.port), '--no-warmup']
     if args.mtp:
-      command += ['--spec-type', 'draft-mtp', '-md', str(draft), '--spec-draft-n-max', '3', '-ngld', '99']
+      command += ['--spec-type', 'draft-mtp', '-md', str(draft), '--spec-draft-n-max', '3']
+      if placement != 'fit':
+        command += ['-ngld', '99']
     return command + args.arg
+
+  fits = {}
+
+  def record_fit(state_name):
+    """What --fit decides for this server command, by llama.cpp's own llama-fit-params (the same
+    fitting code, run just before the server on the same free device memory): its log in
+    STATE/fit.log, and the fitted arguments (the layers on the GPU, the layers whose experts
+    overflow to host memory) in the run's meta. The server logs none of this by default."""
+    tool = binary / 'llama-fit-params.exe'
+    if placement != 'fit' or not tool.exists():
+      return
+    command = [str(tool)] + [a for a in server_command()[1:]]
+    for flag, takes_value in (('-np', True), ('--port', True), ('--no-warmup', False)):
+      if flag in command:
+        i = command.index(flag)
+        del command[i:i + (2 if takes_value else 1)]
+    (run / state_name).mkdir(parents=True, exist_ok=True)
+    log = run / state_name / 'fit.log'
+    common.run_process(command, log, env, str(binary), timeout=300)
+    text = log.read_text(encoding='utf-8', errors='replace')
+    fitted = [line for line in text.splitlines() if line.startswith('-') and ('-ngl' in line or '-c ' in line)]
+    line = fitted[-1] if fitted else ''
+    layers = re.search(r'-ngl (\d+)', line)
+    fits[state_name] = {'gpu_layers': int(layers.group(1)) if layers else None,
+                        'host_expert_layers': len(set(re.findall(r'blk\\+\.(\d+)\\+\.ffn', line))),
+                        'summary': [l.split(': ', 1)[-1] for l in text.splitlines() if 'llama_params_fit' in l or 'fit_impl' in l][-6:]}
 
   def serve(state_name, n_completions, sample):
     nonlocal rc
+    record_fit(state_name)
     server = Server(server_command(), run / state_name, env, str(binary), args.port, sample)
     commands.append(' '.join(server_command()))
     try:
@@ -218,7 +263,7 @@ def main():
           'workload': args.workload, 'metric': args.metric, 'mtp': args.mtp, 'prompt_file': str(prompt_file) if prompt_file else None,
           'input_tokens': inputs, 'output_tokens': output, 'context': context, 'iterations': iterations, 'warmups': warmups,
           'build_id': (llama.get('commit') or '?')[:9], 'release_tag': llama.get('release_tag'), 'load_mode': load_mode,
-          'physical_batch_tokens': ubatch, 'moe_cpu_layers': ncmoe if profile == '26b' else None, 'sampling': sampling, 'commands': commands, 'exit_code': rc, 'start': start, 'end': end,
+          'physical_batch_tokens': ubatch, 'moe_cpu_layers': ncmoe if profile == '26b' else None, 'placement': placement, 'fit': fits or None, 'sampling': sampling, 'commands': commands, 'exit_code': rc, 'start': start, 'end': end,
           'gpu_baseline_mib': baseline, 'host_mode': os.environ.get('CI_HOST_MODE', config.get('host_mode', 'unspecified')),
           'platform': config.get('platform'), 'host': host, 'cooldown': cooldown, 'runner': 'llama/bench.tool',
           'binaries': {name: common.sha256(binary / name) for name in ('llama-bench.exe', 'llama-server.exe') if (binary / name).exists()}}
