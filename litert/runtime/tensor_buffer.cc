@@ -1298,3 +1298,115 @@ Expected<void> LiteRtTensorBufferT::Clear() {
     }
   }
 }
+
+Expected<void> LiteRtTensorBufferT::CopyFrom(LiteRtTensorBufferT& src) {
+  LITERT_RETURN_IF_ERROR(!is_locked_ && !src.is_locked_,
+                         Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                                    "Cannot copy a locked tensor buffer."));
+  if (this == &src) {
+    return {};
+  }
+  if (tensor_type_.element_type != src.tensor_type_.element_type ||
+      dimensions_ != src.dimensions_) {
+    return Unexpected(kLiteRtStatusErrorInvalidArgument,
+                      "TensorBuffer element type or dimensions mismatch.");
+  }
+  if (buffer_type() != src.buffer_type()) {
+    return Unexpected(kLiteRtStatusErrorUnsupported,
+                      "Cross-device copy is not supported directly.");
+  }
+  if (tensor_type_.layout.has_strides != src.tensor_type_.layout.has_strides ||
+      strides_ != src.strides_) {
+    return Unexpected(kLiteRtStatusErrorInvalidArgument,
+                      "TensorBuffer strides mismatch.");
+  }
+  if (packed_buffer_size() != src.packed_buffer_size()) {
+    return Unexpected(kLiteRtStatusErrorInvalidArgument,
+                      "TensorBuffer packed byte sizes do not match.");
+  }
+
+  if (src.event_ != nullptr) {
+    LITERT_RETURN_IF_ERROR(src.event_->Wait(/*timeout_in_ms=*/-1));
+  }
+  if (event_ != nullptr) {
+    LITERT_RETURN_IF_ERROR(event_->Wait(/*timeout_in_ms=*/-1));
+  }
+
+  switch (buffer_type()) {
+    case kLiteRtTensorBufferTypeOpenClBuffer:
+    case kLiteRtTensorBufferTypeOpenClBufferFp16:
+    case kLiteRtTensorBufferTypeOpenClTexture:
+    case kLiteRtTensorBufferTypeOpenClTextureFp16:
+    case kLiteRtTensorBufferTypeOpenClImageBuffer:
+    case kLiteRtTensorBufferTypeOpenClImageBufferFp16:
+    case kLiteRtTensorBufferTypeOpenClBufferPacked:
+    case kLiteRtTensorBufferTypeWebGpuBuffer:
+    case kLiteRtTensorBufferTypeWebGpuBufferFp16:
+    case kLiteRtTensorBufferTypeWebGpuTexture:
+    case kLiteRtTensorBufferTypeWebGpuTextureFp16:
+    case kLiteRtTensorBufferTypeWebGpuImageBuffer:
+    case kLiteRtTensorBufferTypeWebGpuImageBufferFp16:
+    case kLiteRtTensorBufferTypeWebGpuBufferPacked:
+    case kLiteRtTensorBufferTypeMetalBuffer:
+    case kLiteRtTensorBufferTypeMetalBufferFp16:
+    case kLiteRtTensorBufferTypeMetalBufferPacked:
+    case kLiteRtTensorBufferTypeMetalTexture:
+    case kLiteRtTensorBufferTypeMetalTextureFp16:
+    case kLiteRtTensorBufferTypeVulkanBuffer:
+    case kLiteRtTensorBufferTypeVulkanBufferFp16:
+    case kLiteRtTensorBufferTypeVulkanTexture:
+    case kLiteRtTensorBufferTypeVulkanTextureFp16:
+    case kLiteRtTensorBufferTypeVulkanImageBuffer:
+    case kLiteRtTensorBufferTypeVulkanImageBufferFp16:
+    case kLiteRtTensorBufferTypeVulkanBufferPacked:
+    case kLiteRtTensorBufferTypeOpenVINOTensorBuffer: {
+      LITERT_ASSIGN_OR_RETURN(auto* dst_custom, GetCustomBuffer());
+      LITERT_ASSIGN_OR_RETURN(auto* src_custom, src.GetCustomBuffer());
+      return dst_custom->CopyFrom(*src_custom);
+    }
+    case kLiteRtTensorBufferTypeGlBuffer: {
+#if LITERT_HAS_OPENGL_SUPPORT
+      if (tensor_type_.layout.has_strides) {
+        return Unexpected(kLiteRtStatusErrorUnsupported,
+                          "Direct copy of strided GL buffer is unsupported.");
+      }
+      LITERT_ASSIGN_OR_RETURN(auto* dst_gl, GetGlBuffer());
+      LITERT_ASSIGN_OR_RETURN(auto* src_gl, src.GetGlBuffer());
+      return dst_gl->CopyFrom(*src_gl, packed_buffer_size());
+#else
+      return Unexpected(kLiteRtStatusErrorUnsupported,
+                        "OpenGL buffers are not supported.");
+#endif  // LITERT_HAS_OPENGL_SUPPORT
+    }
+    case kLiteRtTensorBufferTypeHostMemory: {
+      if (tensor_type_.layout.has_strides) {
+        return Unexpected(kLiteRtStatusErrorUnsupported,
+                          "Direct copy of strided host buffer is unsupported.");
+      }
+      if (packed_buffer_size() == 0) {
+        return {};
+      }
+      LITERT_ASSIGN_OR_RETURN(void* dst_addr, GetHostBuffer());
+      LITERT_ASSIGN_OR_RETURN(void* src_addr, src.GetHostBuffer());
+      if (dst_addr != src_addr) {
+        std::memmove(dst_addr, src_addr, packed_buffer_size());
+      }
+      return {};
+    }
+    case kLiteRtTensorBufferTypeAhwb:
+    case kLiteRtTensorBufferTypeIon:
+    case kLiteRtTensorBufferTypeDmaBuf:
+    case kLiteRtTensorBufferTypeFastRpc:
+    case kLiteRtTensorBufferTypeGlTexture:
+    case kLiteRtTensorBufferTypeUnknown:
+    default: {
+      if (IsUserCustomBuffer(buffer_type())) {
+        LITERT_ASSIGN_OR_RETURN(auto* dst_custom, GetCustomBuffer());
+        LITERT_ASSIGN_OR_RETURN(auto* src_custom, src.GetCustomBuffer());
+        return dst_custom->CopyFrom(*src_custom);
+      }
+      return Unexpected(kLiteRtStatusErrorUnsupported,
+                        "Buffer type does not support direct copy.");
+    }
+  }
+}
