@@ -304,6 +304,24 @@ bool MoePrefillFusedRouteEnabled() {
   return enabled;
 }
 
+// The prefill's hidden rotation and the down GEMM's scaling of the rotated
+// rows in one launch (LiteRtNvidiaLaunchMoeHiddenRotationScaled) where that
+// launch takes the rows (default ON; LITERT_NVIDIA_MOE_ROTATION_SCALE_FUSED=0
+// keeps the rotation and the scaling as two launches). Read once at init
+// unless overridden for tests.
+std::atomic<int32_t> g_moe_rotation_scale_fused_override{-1};
+
+bool MoeRotationScaleFusedEnabled() {
+  const int32_t override_value =
+      g_moe_rotation_scale_fused_override.load(std::memory_order_relaxed);
+  if (override_value >= 0) return override_value != 0;
+  static const bool enabled = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_MOE_ROTATION_SCALE_FUSED");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+  }();
+  return enabled;
+}
+
 // The prefill's gather-combine eight columns a thread
 // (MoeGatherCombineVecKernel) where its buffers are aligned for it (default
 // ON; LITERT_NVIDIA_MOE_COMBINE_VECTOR=0 keeps the kernel of a column a
@@ -3214,24 +3232,45 @@ cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
   status = LiteRtNvidiaLaunchBf16Int4GroupedGemm(
       &gate_shape, &gate_up, scaled_x, row_scale, gemm_hidden, stream);
   if (status != cudaSuccess) return status;
-  if (arena.hidden_rot_q2 != nullptr) {
-    status = LiteRtNvidiaLaunchMoeHiddenRotation(
-        gemm_hidden, kLiteRtNvidiaMoeHiddenBf16, unique_rows ? pairs : padded,
-        shape.hidden_dim, arena.hidden_rot_d, arena.hidden_rot_q2,
-        arena.hidden_rot_q1, stream);
+  // The pairs' rows rotated through both stages and scaled for the down GEMM
+  // by one launch, which leaves in row_scale and scaled_hidden the bits of
+  // the rotation in place followed by the scaling below, and gemm_hidden as
+  // it was (nothing else reads it). It declines (cudaErrorNotSupported, with
+  // nothing launched) the shapes, alignments and switches it does not take:
+  // the two launches then run.
+  bool hidden_scaled = false;
+  if (unique_rows && arena.hidden_rot_q2 != nullptr &&
+      arena.hidden_rot_q1 != nullptr && MoeRotationScaleFusedEnabled()) {
+    status = LiteRtNvidiaLaunchMoeHiddenRotationScaled(
+        gemm_hidden, pairs, shape.hidden_dim, arena.hidden_rot_d,
+        arena.hidden_rot_q2, arena.hidden_rot_q1, row_scale, scaled_hidden,
+        stream);
+    if (status == cudaSuccess) {
+      hidden_scaled = true;
+    } else if (status != cudaErrorNotSupported) {
+      return status;
+    }
+  }
+  if (!hidden_scaled) {
+    if (arena.hidden_rot_q2 != nullptr) {
+      status = LiteRtNvidiaLaunchMoeHiddenRotation(
+          gemm_hidden, kLiteRtNvidiaMoeHiddenBf16,
+          unique_rows ? pairs : padded, shape.hidden_dim, arena.hidden_rot_d,
+          arena.hidden_rot_q2, arena.hidden_rot_q1, stream);
+      if (status != cudaSuccess) return status;
+    }
+    // The down projection over the hidden rows (zero rows stay zero): the
+    // pairs' rows, each scaled where the GEMM gathers it by its pair (a pair
+    // without an expert has no hidden row: what its place holds is scaled
+    // and never gathered), or the padded rows.
+    status = unique_rows ? LiteRtNvidiaLaunchGemmScaleSourceRowsNormed(
+                               gemm_hidden, pairs, shape.hidden_dim, nullptr,
+                               0.0f, 1.0f, row_scale, scaled_hidden, stream)
+                         : LiteRtNvidiaLaunchGemmScaleRows(
+                               gemm_hidden, row_self, padded, shape.hidden_dim,
+                               row_scale, scaled_hidden, stream);
     if (status != cudaSuccess) return status;
   }
-  // The down projection over the hidden rows (zero rows stay zero): the
-  // pairs' rows, each scaled where the GEMM gathers it by its pair (a pair
-  // without an expert has no hidden row: what its place holds is scaled and
-  // never gathered), or the padded rows.
-  status = unique_rows ? LiteRtNvidiaLaunchGemmScaleSourceRowsNormed(
-                             gemm_hidden, pairs, shape.hidden_dim, nullptr,
-                             0.0f, 1.0f, row_scale, scaled_hidden, stream)
-                       : LiteRtNvidiaLaunchGemmScaleRows(
-                             gemm_hidden, row_self, padded, shape.hidden_dim,
-                             row_scale, scaled_hidden, stream);
-  if (status != cudaSuccess) return status;
   const uint64_t hidden_row_bytes =
       static_cast<uint64_t>(shape.hidden_dim) * weight_bits / 8;
   const uint64_t hidden_scales =
@@ -4416,6 +4455,12 @@ extern "C" void LiteRtNvidiaSetMoeDualSubTilesOverrideForTest(
 extern "C" void LiteRtNvidiaSetMoePrefillFusedRouteOverrideForTest(
     int32_t mode) {
   litert::nvidia::int4_block::g_moe_prefill_fused_route_override.store(
+      mode, std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaSetMoeRotationScaleFusedOverrideForTest(
+    int32_t mode) {
+  litert::nvidia::int4_block::g_moe_rotation_scale_fused_override.store(
       mode, std::memory_order_relaxed);
 }
 

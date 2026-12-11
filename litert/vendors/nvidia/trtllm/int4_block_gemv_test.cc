@@ -28,6 +28,7 @@
 #include <gtest/gtest.h>
 #include "cuda_runtime_api.h"
 #include "litert/vendors/nvidia/trtllm/int2_gemv.h"
+#include "litert/vendors/nvidia/trtllm/moe_hidden_rotation.h"
 
 extern "C" void LiteRtNvidiaSetMoeDecodeOptOverrideForTest(int32_t mode);
 extern "C" void LiteRtNvidiaSetGemvAdaptiveTilesOverrideForTest(int32_t mode);
@@ -6200,6 +6201,299 @@ TEST(Int4BlockGemvTest, MoeStagedRejectsWhatItDoesNotTake) {
                 stride, 1, 0, scale, workspace, output, nullptr),
             cudaErrorInvalidValue);
   EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+}
+
+// --- Prefill: the hidden rotation with the down GEMM's row scaling ----------
+
+// Restores the environment's choice of the rotation launches at scope exit.
+struct RestoreMoeRotationScaleFused {
+  ~RestoreMoeRotationScaleFused() {
+    LiteRtNvidiaSetMoeRotationScaleFusedOverrideForTest(-1);
+    LiteRtNvidiaSetMoeHiddenRotationFusedForTest(-1);
+    LiteRtNvidiaSetMoeHiddenRotationStagedForTest(-1);
+  }
+};
+
+// The nodes of the CUDA graph a launch of the inputs is captured into
+// (cudaStreamCaptureModeThreadLocal). The capture runs nothing.
+size_t CapturedNodes(const DualInputs& in, const LiteRtNvidiaMoeShape& shape,
+                     const LiteRtNvidiaMoeArena& arena, int routing,
+                     int renormalize, int select_bf16_prob,
+                     cudaStream_t stream) {
+  size_t nodes = 0;
+  EXPECT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+            cudaSuccess);
+  const cudaError_t launched =
+      in.Launch(shape, arena, routing, renormalize, select_bf16_prob,
+                in.d_workspace.get(), in.d_output.get(), stream);
+  cudaGraph_t graph = nullptr;
+  EXPECT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+  EXPECT_EQ(launched, cudaSuccess);
+  if (graph != nullptr) {
+    EXPECT_EQ(cudaGraphGetNodes(graph, nullptr, &nodes), cudaSuccess);
+    EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  }
+  return nodes;
+}
+
+// A prefill whose rows are gathered on the fly rotates its hidden rows and
+// scales them for the down GEMM in one launch where the scaled rotation
+// takes them, with the bits of the two launches: INT4 experts with compact
+// and with FP16 scales, INT2 experts of both mappings, the routing given
+// (pairs of no expert among them) and from BF16 and FP32 logits, tiles of 64
+// and of 128 rows. That the one launch ran shows in the nodes of the launch's
+// graph, which are fewer than the two launches'. Where it does not take the
+// rows (a shape of the rotation's other kernel, one stage, rows gathered
+// ahead, a rotation matrix that is not aligned, the rotation's own two stages
+// as two launches) the nodes are the same, and so are the bits.
+TEST(Int4BlockGemvTest, MoePrefillRotationScaleFusedMatchesUnfusedBitForBit) {
+  const RestoreMoePrefillKernels restore_prefill;
+  const RestoreMoeRotationScaleFused restore;
+  constexpr int kExperts = 12;
+  // The shapes the tests below hold the scaled rotation to take, and not.
+  ASSERT_TRUE(LiteRtNvidiaMoeHiddenRotationScaledSupports(512, 32));
+  ASSERT_TRUE(LiteRtNvidiaMoeHiddenRotationScaledSupports(128, 32));
+  ASSERT_FALSE(LiteRtNvidiaMoeHiddenRotationScaledSupports(704, 32));
+  struct Case {
+    int rows;
+    int top_k;
+    int model_dim;
+    int hidden_dim;
+    int rot_d;
+    int gate;
+    int kind;  // DualExperts::Arena's
+    int unique_rows;
+    int stages;
+    int routing;
+    int host_memory;
+    int misaligned_q2;   // q2 four bytes past an address aligned to 16
+    int rotation_fused;  // 0: the rotation's two stages as two launches
+    bool taken;          // by the scaled rotation, in a default environment
+  };
+  const Case cases[] = {
+      {130, 8, 128, 512, 32, 1, 0, 1, 2, 0, 0, 0, 1, true},
+      {9, 1, 64, 128, 32, 2, 1, 1, 2, 1, 0, 0, 1, true},
+      {1000, 4, 64, 128, 32, 3, 2, 1, 2, 2, 0, 0, 1, true},
+      {64, 8, 256, 512, 32, 1, 3, 1, 2, 1, 0, 0, 1, true},
+      {200, 2, 64, 128, 32, 2, 0, 1, 2, 0, 1, 0, 1, true},
+      {129, 3, 64, 512, 32, 3, 3, 1, 2, 2, 0, 0, 1, true},
+      // A shape of the rotation's other kernel.
+      {130, 4, 64, 704, 32, 1, 0, 1, 2, 0, 0, 0, 1, false},
+      // One stage.
+      {130, 4, 64, 512, 32, 2, 2, 1, 1, 1, 0, 0, 1, false},
+      // Rows gathered ahead of the GEMMs.
+      {130, 4, 64, 512, 32, 3, 1, 0, 2, 0, 0, 0, 1, false},
+      // A q2 that is not aligned to 16 bytes.
+      {130, 4, 64, 512, 32, 1, 3, 1, 2, 2, 0, 1, 1, false},
+      // The rotation's own stages as two launches, which round differently.
+      {130, 4, 64, 512, 32, 2, 0, 1, 2, 1, 0, 0, 0, false},
+  };
+  const bool default_environment =
+      std::getenv("LITERT_NVIDIA_MOE_ROTATION_SCALE_FUSED") == nullptr &&
+      std::getenv("LITERT_NVIDIA_MOE_ROTATION_FUSED") == nullptr &&
+      std::getenv("LITERT_NVIDIA_MOE_ROTATION_STAGED") == nullptr;
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  uint64_t seed = 13000;
+  int taken = 0;
+  int declined = 0;
+  for (const Case& c : cases) {
+    SCOPED_TRACE(::testing::Message()
+                 << "rows=" << c.rows << " top_k=" << c.top_k
+                 << " model_dim=" << c.model_dim
+                 << " hidden_dim=" << c.hidden_dim << " kind=" << c.kind
+                 << " unique_rows=" << c.unique_rows << " stages=" << c.stages
+                 << " routing=" << c.routing << " host_memory=" << c.host_memory
+                 << " misaligned_q2=" << c.misaligned_q2
+                 << " rotation_fused=" << c.rotation_fused);
+    const LiteRtNvidiaMoeShape shape = {c.rows,       c.top_k,      kExperts,
+                                        c.model_dim,  c.hidden_dim, c.gate,
+                                        c.unique_rows};
+    ASSERT_TRUE(LiteRtNvidiaMoeSupports(&shape));
+    const DualExperts experts(kExperts, c.model_dim, c.hidden_dim, ++seed);
+    const DualInputs inputs(shape, c.rot_d, ++seed);
+    LiteRtNvidiaMoeArena arena =
+        inputs.Rotated(experts.Arena(c.kind, /*expert_major=*/1), c.stages);
+    arena.host_memory = c.host_memory;
+    const size_t q2_bytes =
+        static_cast<size_t>(c.rot_d) * c.rot_d * sizeof(float);
+    auto shifted_q2 = AllocateCuda(q2_bytes + 16);
+    ASSERT_TRUE(shifted_q2);
+    if (c.misaligned_q2 != 0) {
+      float* const q2 = reinterpret_cast<float*>(
+          static_cast<char*>(shifted_q2.get()) + sizeof(float));
+      ASSERT_EQ(cudaMemcpy(q2, arena.hidden_rot_q2, q2_bytes,
+                           cudaMemcpyDeviceToDevice),
+                cudaSuccess);
+      arena.hidden_rot_q2 = q2;
+    }
+    LiteRtNvidiaSetMoeHiddenRotationFusedForTest(c.rotation_fused != 0 ? -1
+                                                                       : 0);
+    LiteRtNvidiaSetMoeRotationScaleFusedOverrideForTest(0);
+    const size_t nodes_two = CapturedNodes(inputs, shape, arena, c.routing,
+                                           /*renormalize=*/1, 0, stream);
+    const DualResult two =
+        inputs.Run(shape, arena, c.routing, /*renormalize=*/1, 0);
+    LiteRtNvidiaSetMoeRotationScaleFusedOverrideForTest(1);
+    const size_t nodes_one = CapturedNodes(inputs, shape, arena, c.routing,
+                                           /*renormalize=*/1, 0, stream);
+    const DualResult one =
+        inputs.Run(shape, arena, c.routing, /*renormalize=*/1, 0);
+    ASSERT_GT(nodes_two, 0u);
+    ExpectSameOutputBits(one.output, two.output);
+    if (nodes_one < nodes_two) {
+      ++taken;
+    } else {
+      ++declined;
+      EXPECT_EQ(nodes_one, nodes_two);
+    }
+    if (default_environment) {
+      EXPECT_EQ(nodes_one < nodes_two, c.taken);
+      // On by default.
+      LiteRtNvidiaSetMoeRotationScaleFusedOverrideForTest(-1);
+      EXPECT_EQ(CapturedNodes(inputs, shape, arena, c.routing,
+                              /*renormalize=*/1, 0, stream),
+                nodes_one);
+    }
+    LiteRtNvidiaSetMoeHiddenRotationFusedForTest(-1);
+  }
+  if (default_environment) {
+    EXPECT_GT(taken, 0);
+    EXPECT_GT(declined, 0);
+  }
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+// The prefill launch with one routing kernel, the scaled rotation and the
+// vectorized combine captured into a CUDA graph
+// (cudaStreamCaptureModeThreadLocal) and replayed three times while the
+// activations and the routing (logits, or indices and weights) are rewritten
+// in place: every replay gives the bits of an eager launch over the same
+// inputs, and of an eager launch with the three switches off. A prefill that
+// takes none of them replays likewise.
+TEST(Int4BlockGemvTest, MoePrefillCapturedReplayBitExact) {
+  const RestoreMoePrefillKernels restore_prefill;
+  const RestoreMoeRotationScaleFused restore;
+  constexpr int kExperts = 12;
+  constexpr int kRotD = 32;
+  struct Case {
+    int rows;
+    int top_k;
+    int model_dim;
+    int hidden_dim;
+    int gate;
+    int kind;  // DualExperts::Arena's
+    int unique_rows;
+    int stages;
+    int routing;
+    int renormalize;
+    int select_bf16_prob;
+    bool fused;  // the pipeline of the three switches
+  };
+  const Case cases[] = {
+      // INT4 experts routed from BF16 logits.
+      {130, 8, 128, 512, 1, 0, 1, 2, 1, 1, 0, true},
+      // Centered INT2 experts routed from FP32 logits, a chunk's rows.
+      {1024, 4, 64, 128, 3, 3, 1, 2, 2, 1, 1, true},
+      {64, 8, 256, 512, 2, 2, 1, 2, 1, 0, 0, true},
+      // Rows gathered ahead, one stage, the routing given: the launches
+      // before the switches.
+      {200, 4, 64, 512, 1, 1, 0, 1, 0, 1, 0, false},
+  };
+  const bool rotation_default =
+      std::getenv("LITERT_NVIDIA_MOE_ROTATION_FUSED") == nullptr &&
+      std::getenv("LITERT_NVIDIA_MOE_ROTATION_STAGED") == nullptr;
+  const auto set_switches = [](int32_t mode) {
+    LiteRtNvidiaSetMoePrefillFusedRouteOverrideForTest(mode);
+    LiteRtNvidiaSetMoeCombineVectorOverrideForTest(mode);
+    LiteRtNvidiaSetMoeRotationScaleFusedOverrideForTest(mode);
+  };
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  uint64_t seed = 15000;
+  for (const Case& c : cases) {
+    SCOPED_TRACE(::testing::Message()
+                 << "rows=" << c.rows << " top_k=" << c.top_k << " model_dim="
+                 << c.model_dim << " hidden_dim=" << c.hidden_dim
+                 << " kind=" << c.kind << " unique_rows=" << c.unique_rows
+                 << " stages=" << c.stages << " routing=" << c.routing);
+    const LiteRtNvidiaMoeShape shape = {c.rows,       c.top_k,      kExperts,
+                                        c.model_dim,  c.hidden_dim, c.gate,
+                                        c.unique_rows};
+    ASSERT_TRUE(LiteRtNvidiaMoeSupports(&shape));
+    const DualExperts experts(kExperts, c.model_dim, c.hidden_dim, ++seed);
+    DualInputs inputs(shape, kRotD, ++seed);
+    const LiteRtNvidiaMoeArena arena =
+        inputs.Rotated(experts.Arena(c.kind, /*expert_major=*/1), c.stages);
+    const int32_t mode = c.fused ? 1 : 0;
+    // The graph's own workspace and output; the eager launches take the
+    // inputs'.
+    auto graph_workspace =
+        AllocateCuda(inputs.workspace_bytes + DualInputs::kGuard);
+    auto graph_output = AllocateCuda(inputs.OutputBytes());
+    ASSERT_TRUE(graph_workspace && graph_output);
+    set_switches(mode);
+    LiteRtNvidiaMoePrefillPlan plan = {};
+    ASSERT_TRUE(LiteRtNvidiaMoePrefillPlanForTest(
+        &shape, &arena, graph_workspace.get(), graph_output.get(), &plan));
+    EXPECT_EQ(plan.fused_route, mode);
+    EXPECT_EQ(plan.vector_combine, mode);
+    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+              cudaSuccess);
+    const cudaError_t launched = inputs.Launch(
+        shape, arena, c.routing, c.renormalize, c.select_bf16_prob,
+        graph_workspace.get(), graph_output.get(), stream);
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+    ASSERT_EQ(launched, cudaSuccess);
+    ASSERT_NE(graph, nullptr);
+    size_t nodes = 0;
+    ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &nodes), cudaSuccess);
+    if (c.fused) {
+      // The graph holds the one rotation launch (a node less than with the
+      // rotation and the scaling apart) and the one routing kernel (five
+      // nodes less than with the memset and the five kernels).
+      LiteRtNvidiaSetMoeRotationScaleFusedOverrideForTest(0);
+      const size_t nodes_two_launches =
+          CapturedNodes(inputs, shape, arena, c.routing, c.renormalize,
+                        c.select_bf16_prob, stream);
+      LiteRtNvidiaSetMoeRotationScaleFusedOverrideForTest(1);
+      if (rotation_default) EXPECT_LT(nodes, nodes_two_launches);
+      LiteRtNvidiaSetMoePrefillFusedRouteOverrideForTest(0);
+      const size_t nodes_five_kernels =
+          CapturedNodes(inputs, shape, arena, c.routing, c.renormalize,
+                        c.select_bf16_prob, stream);
+      LiteRtNvidiaSetMoePrefillFusedRouteOverrideForTest(1);
+      EXPECT_EQ(nodes + 5, nodes_five_kernels);
+    }
+    cudaGraphExec_t exec = nullptr;
+    ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+    std::vector<uint16_t> previous;
+    for (int replay = 0; replay < 3; ++replay) {
+      SCOPED_TRACE(::testing::Message() << "replay=" << replay);
+      // The second replay changes the routing alone.
+      inputs.Rewrite(++seed, /*activations=*/replay != 1, /*routing=*/true);
+      const DualResult eager = inputs.Run(shape, arena, c.routing,
+                                          c.renormalize, c.select_bf16_prob);
+      set_switches(0);
+      const DualResult legacy = inputs.Run(shape, arena, c.routing,
+                                           c.renormalize, c.select_bf16_prob);
+      set_switches(mode);
+      DualResult replayed;
+      inputs.Prepare(graph_workspace.get(), graph_output.get());
+      ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      inputs.Read(graph_workspace.get(), graph_output.get(), &replayed);
+      ExpectSameOutputBits(replayed.output, eager.output);
+      ExpectSameOutputBits(replayed.output, legacy.output);
+      // The graph read what was rewritten.
+      EXPECT_TRUE(replayed.output != previous);
+      previous = replayed.output;
+    }
+    EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+    EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  }
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
 
 }  // namespace

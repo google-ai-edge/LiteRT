@@ -421,6 +421,15 @@ extern "C" void LiteRtNvidiaSetMoePrefillFusedRouteOverrideForTest(
 // setting (default on). The output bits do not depend on it.
 extern "C" void LiteRtNvidiaSetMoeCombineVectorOverrideForTest(int32_t mode);
 
+// Test-only override for the prefill's hidden rotation with the down GEMM's
+// row scaling in one launch (LITERT_NVIDIA_MOE_ROTATION_SCALE_FUSED), which a
+// launch with unique_rows and both rotation matrices takes where
+// LiteRtNvidiaLaunchMoeHiddenRotationScaled takes its rows: 0 forces the
+// rotation and the scaling as two launches, >0 allows the one, <0 restores
+// the environment setting (default on). The output bits do not depend on it.
+extern "C" void LiteRtNvidiaSetMoeRotationScaleFusedOverrideForTest(
+    int32_t mode);
+
 // Test-only: how a prefill launch (rows above
 // kLiteRtNvidiaInt4BlockGemvMaxRows) routes and combines, and where its
 // workspace holds the routing tables its GEMMs and its combine read.
