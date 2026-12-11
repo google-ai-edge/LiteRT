@@ -2247,8 +2247,8 @@ TEST(MoeExtPluginTest, CostAwarePlacementAndFirstRunPromotionBitExact) {
     EXPECT_EQ(ref_arena.host_memory, 1);
   }
 
-  // Cost-aware V2 batch: hint 64 MiB -> post_alloc = 64 + 8 + 256 = 328 MiB
-  // (above default 128 MiB headroom); injected free = 332 MiB -> capacity =
+  // Cost-aware V2 batch: hint 512 MiB -> post_alloc = 512 + 64 + 256 = 832 MiB
+  // (above default 512 MiB headroom); injected free = 836 MiB -> capacity =
   // 4 MiB. Leave LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB unset so promotion stays
   // enabled per Amendment A1.2.
   ScopedEnv env_place("LITERT_NVIDIA_MOE_PLACEMENT", "");
@@ -2261,7 +2261,7 @@ TEST(MoeExtPluginTest, CostAwarePlacementAndFirstRunPromotionBitExact) {
         p->getCapabilityInterface(nvinfer1::PluginCapabilityType::kRUNTIME));
   };
 
-  constexpr uint64_t kHint = uint64_t{64} << 20;
+  constexpr uint64_t kHint = uint64_t{512} << 20;
   SetMoePostArenaHintForBuild(kHint);
   std::unique_ptr<nvinfer1::IPluginV3> b_i4(CreateMoePlugin(
       e4.experts, e4.top_k, e4.model_dim, e4.hidden_dim, e4.gate, src_i4));
@@ -2292,7 +2292,7 @@ TEST(MoeExtPluginTest, CostAwarePlacementAndFirstRunPromotionBitExact) {
 
   size_t dev_before_load = 0, host_before_load = 0;
   MoeArenaBytes(&dev_before_load, &host_before_load);
-  SetMoeDeviceFreeBytesForTest(int64_t{332} << 20);
+  SetMoeDeviceFreeBytesForTest(int64_t{836} << 20);
   std::unique_ptr<nvinfer1::IPluginV3> attached_i4(
       runtime_of(rt_i4.get())->attachToContext(nullptr));
   ASSERT_NE(attached_i4, nullptr);
@@ -3533,15 +3533,15 @@ TEST(MoeExtPluginTest, NativeInt2StaysNativeOnHostWhenStaged) {
 
   // Case A: Automatic hint-biased placement with staging budget keeps hosted
   // INT2 arenas native (6.91 MiB -> 8 MiB granule; stage ~0.23 MiB -> 2 MiB
-  // granule; prefetch 8 MiB). With reserve unset (default 128 MiB headroom),
-  // post_alloc = 256 MiB, and injected free = 276 MiB -> capacity = 20 MiB:
+  // granule; prefetch 8 MiB). With reserve unset (default 512 MiB headroom),
+  // post_alloc = 600 MiB, and injected free = 620 MiB -> capacity = 20 MiB:
   //   3 dev = 24 MiB (infeasible), 2 dev + 1 host = 26 MiB (infeasible),
   //   1 dev + 2 host = 8 + 4 + 8 = 20 MiB (exact fit!).
   {
     ScopedEnv env_place("LITERT_NVIDIA_MOE_PLACEMENT", "");
     ScopedEnv env_reserve("LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB", nullptr);
     ScopedEnv env_em("LITERT_NVIDIA_MOE_EXPERT_MAJOR", "1");
-    SetMoePostAllocMbOverrideForTest(256);
+    SetMoePostAllocMbOverrideForTest(600);
     SetMoeHostStagingOverrideForTest(1);
     SetMoeStageSlotsOverrideForTest(0);
     SetMoeStageStickyOverrideForTest(1);
@@ -3586,7 +3586,7 @@ TEST(MoeExtPluginTest, NativeInt2StaysNativeOnHostWhenStaged) {
 
     size_t dev_before = 0, host_before = 0;
     MoeArenaBytes(&dev_before, &host_before);
-    SetMoeDeviceFreeBytesForTest(int64_t{276} << 20);
+    SetMoeDeviceFreeBytesForTest(int64_t{620} << 20);
     std::unique_ptr<nvinfer1::IPluginV3> a0(
         runtime_of(r0.get())->attachToContext(nullptr));
     std::unique_ptr<nvinfer1::IPluginV3> a1(
