@@ -51,10 +51,11 @@ namespace litert::nvidia {
 // attends over `window` keys of the full caches and mask from there.
 // With `row_tokens` != 0 (FP16 caches of depth 512) the rows are row_tokens
 // tokens of rows / row_tokens query heads per KV head (row = head *
-// row_tokens + token) and the mask has row_tokens rows or 1: the 16-row
-// launches of the tensor-core kernel a few tokens of several heads take,
-// with their results, at one read of the caches per two of them
-// (LiteRtNvidiaLaunchGlobalAttentionTokens in trtllm/global_attention.h).
+// row_tokens + token; 1, 2, 4, 8 or 16 query heads, any number of tokens)
+// and the mask has row_tokens rows or 1: one launch of the tensor-core
+// kernel for the KV heads, which reads each cache once
+// (LiteRtNvidiaLaunchGlobalAttentionHeads in trtllm/global_attention.h). Its
+// workspace is that of the 16-row launches such tokens used to take.
 nvinfer1::IPluginV3* CreateDecodeAttentionPlugin(
     float fill, bool new_keys = false,
     const LiteRtNvidiaInt8CacheParams* int8_cache = nullptr, int32_t window = 0,

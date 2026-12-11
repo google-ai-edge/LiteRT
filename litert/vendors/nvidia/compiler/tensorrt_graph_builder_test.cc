@@ -4560,11 +4560,13 @@ TEST(TensorRtGraphBuilderTest, SdpaTransposedRowsOfAFewTokens) {
   // an odml.cache_update writes in place (Gemma 4 26B's global layers: 16
   // query heads on 2 KV heads of depth 512). Up to 16 rows per KV head are one
   // launch of the CUDA attention plugin. More rows of a few tokens (the verify
-  // step's five) run in chunks of 16 rows: the full chunks as one launch that
-  // reads the caches once for two of them, a last partial chunk as a launch of
-  // its own. The result matches an FP32 host reference. The same without a
-  // mask: ML Drift's form with the params tensor alone and is_causal, whose
-  // mask the lowering builds from the params (MaskFromSdpaParams). In a ring
+  // step's five) are one launch too, which reads each cache once for all of
+  // them. With LITERT_NVIDIA_TENSORRT_FUSE_ATTENTION_TOKENS=0 they run in
+  // chunks of 16 rows as before: the full chunks as one launch, a last partial
+  // chunk as a launch of its own. The result matches an FP32 host reference
+  // either way. The same without a mask: ML Drift's form with the params
+  // tensor alone and is_causal, whose mask the lowering builds from the
+  // params (MaskFromSdpaParams). In a ring
   // buffer (is_ring_buffer, the sliding-window layers) the rows start two
   // slots before the end of the ring, so three tokens and more wrap around to
   // its first slots: the write must wrap too, which the native linear cache
@@ -4576,15 +4578,25 @@ TEST(TensorRtGraphBuilderTest, SdpaTransposedRowsOfAFewTokens) {
   struct Case {
     int tokens;
     int launches;
+    int chunked_launches;  // with the tokens in chunks of 16 rows
   };
   // How often the engine's layer list names one launch (the first case's).
   int names_per_launch = 0;
   // The params tensor's causal mask takes linear positions, not a ring's.
-  const std::pair<bool, bool> forms[] = {
-      {false, false}, {true, false}, {false, true}};
-  for (const auto& [from_params, ring] : forms)
-    for (const Case test_case :
-         {Case{1, 1}, Case{2, 1}, Case{3, 2}, Case{4, 1}, Case{5, 2}}) {
+  struct Form {
+    bool from_params;
+    bool ring;
+    bool fuse_tokens;
+  };
+  const Form forms[] = {{false, false, true}, {true, false, true},
+                        {false, true, true},  {false, false, false},
+                        {true, false, false}, {false, true, false}};
+  for (const auto& [from_params, ring, fuse_tokens] : forms)
+    for (const Case test_case : {Case{1, 1, 1}, Case{2, 1, 1}, Case{3, 1, 2},
+                                 Case{4, 1, 1}, Case{5, 1, 2}}) {
+      const ScopedTestEnv fuse_tokens_env(
+          "LITERT_NVIDIA_TENSORRT_FUSE_ATTENTION_TOKENS",
+          fuse_tokens ? nullptr : "0");
       const int tokens = test_case.tokens;
       // The tokens' keys cross a 64-key tile of the tensor-core kernel; in a
       // ring they cross its end.
@@ -4593,7 +4605,7 @@ TEST(TensorRtGraphBuilderTest, SdpaTransposedRowsOfAFewTokens) {
       const auto slot = [&](int t) { return (position + t) % kSeq; };
       SCOPED_TRACE(::testing::Message()
                    << "tokens=" << tokens << " from_params=" << from_params
-                   << " ring=" << ring);
+                   << " ring=" << ring << " fuse_tokens=" << fuse_tokens);
       uint32_t state = 4711u + tokens;
       const auto next = [&]() -> float {
         state = state * 1664525u + 1013904223u;
@@ -4802,7 +4814,10 @@ TEST(TensorRtGraphBuilderTest, SdpaTransposedRowsOfAFewTokens) {
         names_per_launch = names;
       }
       ASSERT_GT(names_per_launch, 0) << layers;
-      EXPECT_EQ(names, test_case.launches * names_per_launch) << layers;
+      EXPECT_EQ(names, (fuse_tokens ? test_case.launches
+                                    : test_case.chunked_launches) *
+                           names_per_launch)
+          << layers;
       ASSERT_EQ(built->input_names.size(), from_params ? 8u : 9u);
       ASSERT_EQ(built->output_names.size(), 3u);
       std::unique_ptr<nvinfer1::IExecutionContext> context(

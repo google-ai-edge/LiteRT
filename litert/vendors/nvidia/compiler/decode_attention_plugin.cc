@@ -65,8 +65,9 @@ constexpr char kKeyZeroField[] = "k_zero_point";
 constexpr char kValueScaleField[] = "v_scale";
 constexpr char kValueZeroField[] = "v_zero_point";
 constexpr char kWindowField[] = "window";
-// Not 0: the rows are this many tokens of rows / row_tokens query heads, run
-// 16 rows at a time on the tensor-core kernel with shared cache reads.
+// Not 0: the rows are this many tokens of rows / row_tokens query heads per
+// KV head, run on the tensor-core kernel as one launch for the KV heads that
+// reads each cache once (LiteRtNvidiaLaunchGlobalAttentionHeads).
 constexpr char kRowTokensField[] = "row_tokens";
 constexpr int kNumFields = 9;
 constexpr int32_t kMaxRows = 16;
@@ -213,9 +214,10 @@ bool ValidDescriptors(const nvinfer1::PluginTensorDesc* inputs,
   }
   if (row_tokens != 0) {
     return mask.d[3] == k.d[2] &&
-           LiteRtNvidiaGlobalAttentionTokensSupports(
-               static_cast<int32_t>(q.d[2]), row_tokens,
-               static_cast<int32_t>(mask.d[2]), static_cast<int32_t>(q.d[3]));
+           LiteRtNvidiaGlobalAttentionHeadsSupports(
+               static_cast<int32_t>(q.d[1]), static_cast<int32_t>(q.d[2]),
+               row_tokens, static_cast<int32_t>(mask.d[2]),
+               static_cast<int32_t>(q.d[3]));
   }
   if (int8_cache != 0) {
     // INT8 caches run on the decode kernel, or many rows on the tiled one.
@@ -421,9 +423,9 @@ class DecodeAttentionPlugin final : public nvinfer1::IPluginV3,
       return LiteRtNvidiaTiledAttentionWorkspaceBytes(&shape);
     }
     if (row_tokens_ != 0) {
-      return LiteRtNvidiaGlobalAttentionTokensWorkspaceBytes(
-          static_cast<int32_t>(q.d[2]), row_tokens_,
-          static_cast<int32_t>(inputs[3].max.d[2]),
+      return LiteRtNvidiaGlobalAttentionHeadsWorkspaceBytes(
+          static_cast<int32_t>(q.d[1]), static_cast<int32_t>(q.d[2]),
+          row_tokens_, static_cast<int32_t>(inputs[3].max.d[2]),
           static_cast<int32_t>(k.d[2]), static_cast<int32_t>(q.d[3]));
     }
     if (int8_cache_ == 0 && !UsesGlobalKernel(q, inputs[3].max) &&
@@ -495,6 +497,13 @@ class DecodeAttentionPlugin final : public nvinfer1::IPluginV3,
           window_ != 0 ? window_ : seq,
           window_ != 0 ? static_cast<const int32_t*>(inputs[4]) : nullptr,
           depth, fill_, outputs[0], workspace, stream);
+    } else if (row_tokens_ != 0) {
+      // The tokens of every KV head in one launch, whatever the rows: 40 or
+      // 8 rows of a head are no multiple of 16 for the kernels below.
+      status = LiteRtNvidiaLaunchGlobalAttentionHeads(
+          inputs[0], q_bf16, inputs[1], inputs[2],
+          static_cast<const bool*>(inputs[3]), mask_rows, row_tokens_, heads,
+          rows, seq, depth, fill_, outputs[0], workspace, stream);
     } else {
       if (!UsesGlobalKernel(q, mask) && UsesTiledCacheKernel(q, k, mask)) {
         const LiteRtNvidiaAttentionShape shape = CacheOnlyShape(q, k, mask);
@@ -516,17 +525,10 @@ class DecodeAttentionPlugin final : public nvinfer1::IPluginV3,
           const void* head_v =
               static_cast<const char*>(inputs[2]) + head * kv_head;
           void* head_out = static_cast<char*>(outputs[0]) + head * q_head;
-          status =
-              row_tokens_ != 0
-                  ? LiteRtNvidiaLaunchGlobalAttentionTokens(
-                        head_q, q_bf16, head_k, head_v,
-                        static_cast<const bool*>(inputs[3]), mask_rows,
-                        row_tokens_, rows, seq, depth, fill_, head_out,
-                        workspace, stream)
-                  : LiteRtNvidiaLaunchGlobalAttention(
-                        head_q, q_bf16, head_k, head_v,
-                        static_cast<const bool*>(inputs[3]), mask_rows, rows,
-                        seq, depth, fill_, head_out, workspace, stream);
+          status = LiteRtNvidiaLaunchGlobalAttention(
+              head_q, q_bf16, head_k, head_v,
+              static_cast<const bool*>(inputs[3]), mask_rows, rows, seq, depth,
+              fill_, head_out, workspace, stream);
         }
       } else {
         status = LiteRtNvidiaLaunchDecodeAttention(

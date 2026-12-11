@@ -11246,6 +11246,13 @@ class TensorRtGraphBuilder {
   // its own launch did and reads the caches once per two of them
   // (LiteRtNvidiaLaunchGlobalAttentionTokens); a last partial chunk keeps
   // its launch of the decode kernel.
+  //
+  // A last partial chunk on the decode kernel is one more read of the caches
+  // (the verify step's fifth token). Where the tensor-core kernel takes the
+  // block's tokens whatever their count, all of them, of every KV head, are
+  // one launch that reads each cache once
+  // (LiteRtNvidiaLaunchGlobalAttentionHeads).
+  // LITERT_NVIDIA_TENSORRT_FUSE_ATTENTION_TOKENS=0 keeps the plan above.
   struct AttentionRowPlan {
     int32_t chunk_tokens = 0;   // decode kernel per chunk of this many tokens
     int32_t padded_tokens = 0;  // tensor-core kernel with the tokens padded
@@ -11265,6 +11272,12 @@ class TensorRtGraphBuilder {
     }
     if (tokens <= 16) {
       AttentionRowPlan plan{std::max<int32_t>(1, 16 / group), tokens};
+      if (EnvEnabled("LITERT_NVIDIA_TENSORRT_FUSE_ATTENTION_TOKENS", true) &&
+          LiteRtNvidiaGlobalAttentionHeadsSupports(heads, rows, tokens,
+                                                   mask_rows, depth)) {
+        plan.shared_tokens = tokens;
+        return plan;
+      }
       const int32_t full = tokens / plan.chunk_tokens * plan.chunk_tokens;
       if (full > plan.chunk_tokens &&
           LiteRtNvidiaGlobalAttentionTokensSupports(
