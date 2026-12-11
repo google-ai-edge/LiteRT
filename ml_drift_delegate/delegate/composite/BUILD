@@ -784,6 +784,37 @@ cc_test(
 )
 
 cc_library(
+    name = "deduplicate_kronecker_rotations",
+    srcs = ["deduplicate_kronecker_rotations.cc"],
+    hdrs = ["deduplicate_kronecker_rotations.h"],
+    deps = [
+        ":graph_transform_utils",
+        ":kronecker_rotation_kernel",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@ml_drift//ml_drift/common:ir_model",
+        "@ml_drift//ml_drift/common:model",
+    ],
+)
+
+cc_test(
+    name = "deduplicate_kronecker_rotations_test",
+    srcs = ["deduplicate_kronecker_rotations_test.cc"],
+    deps = [
+        ":deduplicate_kronecker_rotations",
+        ":kronecker_rotation_kernel",
+        "@com_google_googletest//:gtest_main",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:ir_model",
+        "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common:operations",
+        "@ml_drift//ml_drift/common:shape",
+    ],
+)
+
+cc_library(
     name = "fuse_sdpa_transposed_reshape",
     srcs = ["fuse_sdpa_transposed_reshape.cc"],
     hdrs = ["fuse_sdpa_transposed_reshape.h"],
@@ -1050,6 +1081,7 @@ cc_library(
     srcs = ["custom_transformations.cc"],
     hdrs = ["custom_transformations.h"],
     deps = [
+        ":deduplicate_kronecker_rotations",
         ":fuse_fp32_sin_cos",
         ":fuse_qkv_norm_rope",
         ":fuse_sdpa_transposed_reshape",

@@ -19,6 +19,7 @@
 #include "ml_drift/common/gpu_info.h"  // from @ml_drift
 #include "ml_drift/common/ir_model.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
+#include "ml_drift_delegate/delegate/composite/deduplicate_kronecker_rotations.h"
 #include "ml_drift_delegate/delegate/composite/fuse_fp32_sin_cos.h"
 #include "ml_drift_delegate/delegate/composite/fuse_qkv_norm_rope.h"
 #include "ml_drift_delegate/delegate/composite/fuse_sdpa_transposed_reshape.h"
@@ -58,6 +59,7 @@ absl::Status ApplyCustomTransformations(
     ABSL_RETURN_IF_ERROR(
         FuseSplitSdpaCacheUpdate(graph, context.is_buffer_storage_tensor));
   }
+  ABSL_RETURN_IF_ERROR(DeduplicateKroneckerRotations(graph));
   return absl::OkStatus();
 }
 
@@ -73,6 +75,7 @@ absl::Status ApplyCustomTransformations(
     ABSL_RETURN_IF_ERROR(ir::FuseSplitSdpaCacheUpdate(
         ir_model, context.is_buffer_storage_tensor));
   }
+  ABSL_RETURN_IF_ERROR(ir::DeduplicateKroneckerRotations(ir_model));
   return absl::OkStatus();
 }
 
