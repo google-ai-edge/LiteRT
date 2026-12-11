@@ -5104,6 +5104,7 @@ class TensorRtGraphBuilder {
     }
     LITERT_RETURN_IF_ERROR(AddUnjoinedQuantCacheUpdates());
     LITERT_RETURN_IF_ERROR(MarkOutputs(subgraph, trtllm_head));
+    LogExactFp32PathEnds();
     LogRotatedLinearSummary();
     LogMoeExtSummary();
     LITERT_RETURN_IF_ERROR(MarkDebugTensors(subgraph));
@@ -5920,6 +5921,17 @@ class TensorRtGraphBuilder {
         }
         if (packed_int4_caches_.count(output.Get()) != 0) {
           boundary_type = nvinfer1::DataType::kINT8;
+        }
+        // A float that leaves as FP32 and has an FP32 view (exact_fp32_map_)
+        // leaves as that view, not as the activation type's rounding of it
+        // widened back.
+        if (boundary_type == nvinfer1::DataType::kFLOAT &&
+            out->getType() != nvinfer1::DataType::kFLOAT) {
+          if (const auto exact = exact_fp32_map_.find(output.Get());
+              exact != exact_fp32_map_.end() && exact->second != nullptr &&
+              exact->second->getType() == nvinfer1::DataType::kFLOAT) {
+            out = exact->second;
+          }
         }
         if (out->getType() != boundary_type) {
           LITERT_ASSIGN_OR_RETURN(
@@ -8118,9 +8130,10 @@ class TensorRtGraphBuilder {
     LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
     // Rotary angles reach whole radians at long positions; take them in FP32.
     // The result is in [-1, 1] and SetOutputTensor narrows it as usual.
-    if ((op.Code() == kLiteRtOpCodeTflSin ||
-         op.Code() == kLiteRtOpCodeTflCos) &&
-        HasExactFp32Value(op.Inputs()[0])) {
+    const bool exact_trig = (op.Code() == kLiteRtOpCodeTflSin ||
+                             op.Code() == kLiteRtOpCodeTflCos) &&
+                            HasExactFp32Value(op.Inputs()[0]);
+    if (exact_trig) {
       LITERT_ASSIGN_OR_RETURN(input, GetExactFp32Tensor(op.Inputs()[0]));
     }
     if (op.Code() == kLiteRtOpCodeTflTanh ||
@@ -8177,6 +8190,10 @@ class TensorRtGraphBuilder {
                      "Failed to add TensorRT reciprocal layer");
       }
       out = recip->getOutput(0);
+    }
+    if (exact_trig && Fp16ActivationsEnabled() && !lowering_exact_fp32_ &&
+        out->getType() == nvinfer1::DataType::kFLOAT) {
+      exact_fp32_map_[op.Outputs()[0].Get()] = out;
     }
     return SetOutputTensor(op.Outputs()[0], out);
   }
@@ -12155,7 +12172,30 @@ class TensorRtGraphBuilder {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to add TensorRT gather layer");
     }
-    return SetOutputTensor(op.Outputs()[0], layer->getOutput(0));
+    LITERT_RETURN_IF_ERROR(
+        SetOutputTensor(op.Outputs()[0], layer->getOutput(0)));
+    // The rows of a position table (qsa_position_preamble.h) also keep an
+    // FP32 view, read from the table's FP32 bytes: the rotary factors are
+    // products and sums of such rows, and formed in the activation type they
+    // lose most of their bits from the first position that has two nonzero
+    // digits on (see exact_fp32_map_). No other table has a second copy.
+    if (Fp16ActivationsEnabled() && !lowering_exact_fp32_ &&
+        IsPositionTableLookup(op, graph_outputs_)) {
+      LITERT_ASSIGN_OR_RETURN(auto* table, GetExactFp32Tensor(op.Inputs()[0]));
+      if (table != nullptr) {
+        auto* exact = network_->addGather(*table, *indices, axis);
+        if (exact == nullptr || exact->getOutput(0) == nullptr) {
+          return Error(kLiteRtStatusErrorCompilation,
+                       "Failed to add TensorRT FP32 gather layer");
+        }
+        nvinfer1::ITensor* rows = exact->getOutput(0);
+        rows->setName(KeepName(
+            UniqueName("exact_fp32_tensor_" +
+                       std::to_string(op.Outputs()[0].TensorIndex()))));
+        exact_fp32_map_[op.Outputs()[0].Get()] = rows;
+      }
+    }
+    return {};
   }
 
   Expected<void> LowerFloorMod(const Op& op) {
@@ -18981,7 +19021,8 @@ class TensorRtGraphBuilder {
 
   // A float operand of the QSA plugins in FP32: a constant from its bytes
   // (not through GetTensor, which rounds constants to the activation type),
-  // or a runtime tensor cast.
+  // a runtime tensor's FP32 form where it has one (an FP32 input, or the
+  // FP32 view of a value on the position path), or the runtime tensor cast.
   Expected<nvinfer1::ITensor*> GetQsaFp32Operand(const Tensor& tensor,
                                                  const std::string& name) {
     if (tensor.HasWeights()) {
@@ -19015,6 +19056,13 @@ class TensorRtGraphBuilder {
         raw != raw_input_map_.end() && raw->second != nullptr &&
         raw->second->getType() == nvinfer1::DataType::kFLOAT) {
       return raw->second;
+    }
+    // The rotary factors of a position preamble computed in the engine: their
+    // FP32 view, not the activation type's rounding of it widened back.
+    if (const auto exact = exact_fp32_map_.find(tensor.Get());
+        exact != exact_fp32_map_.end() && exact->second != nullptr &&
+        exact->second->getType() == nvinfer1::DataType::kFLOAT) {
+      return exact->second;
     }
     LITERT_ASSIGN_OR_RETURN(auto* value, GetTensor(tensor));
     return AddCastTensor(value, nvinfer1::DataType::kFLOAT);
@@ -19259,7 +19307,56 @@ class TensorRtGraphBuilder {
     if (Fp16ActivationsEnabled() && IsExactFp32PathOp(op)) {
       return LowerExactFp32(op);
     }
+    if (Fp16ActivationsEnabled()) {
+      NoteExactFp32PathEnd(op);
+    }
     return {};
+  }
+
+  // Counts `op` when the position path ends at it without a reader of the
+  // FP32 views: an op that is not lowered a second time (IsExactFp32PathOp)
+  // and computes a float from a value with an FP32 view, in the activation
+  // type. LogExactFp32PathEnds reports them, so that an export whose preamble
+  // uses another op between its lookups and their readers shows at compile
+  // time.
+  void NoteExactFp32PathEnd(const Op& op) {
+    switch (op.Code()) {
+      // The readers of the views (see exact_fp32_map_).
+      case kLiteRtOpCodeTflCast:
+      case kLiteRtOpCodeTflCos:
+      case kLiteRtOpCodeTflSin:
+      case kLiteRtOpCodeShloComposite:
+        return;
+      default:
+        break;
+    }
+    bool gives_float = false;
+    for (const auto& output : op.Outputs()) {
+      gives_float |= IsFloatLike(output.ElementType());
+    }
+    if (!gives_float) {
+      return;
+    }
+    for (const auto& input : op.Inputs()) {
+      if (IsFloatLike(input.ElementType()) && HasExactFp32Value(input)) {
+        if (exact_fp32_path_ends_++ == 0) {
+          first_exact_fp32_path_end_ = op.Code();
+        }
+        return;
+      }
+    }
+  }
+
+  void LogExactFp32PathEnds() const {
+    if (exact_fp32_path_ends_ == 0) {
+      return;
+    }
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX: %zu ops compute floats from position "
+               "path values in the activation type, not from their FP32 "
+               "views (first op code %d)",
+               exact_fp32_path_ends_,
+               static_cast<int>(first_exact_fp32_path_end_));
   }
 
   // Arithmetic and data movement on values derived from positions (see
@@ -19288,9 +19385,12 @@ class TensorRtGraphBuilder {
   }
 
   // Lowers `op` a second time on the FP32 views of its float inputs and
-  // records its result in exact_fp32_map_; tensor_map_ keeps the
-  // activation-type result. Skipped unless every float input has an FP32 view
-  // (an exact value or an FP32 constant).
+  // records its result in exact_fp32_map_. When this call produces a new FP32
+  // view, narrows it once into tensor_map_ (matching the first lowering's
+  // narrow float type) so downstream activation ops see round-once(FP32)
+  // instead of arithmetic in the narrow type, without changing constant
+  // creation order or leaking FP32 into activation ops. Skipped unless every
+  // float input has an FP32 view (an exact value or an FP32 constant).
   Expected<void> LowerExactFp32(const Op& op) {
     struct Swap {
       LiteRtTensor tensor;
@@ -19310,6 +19410,12 @@ class TensorRtGraphBuilder {
       swaps.push_back(
           {input.Get(), exact, it == tensor_map_.end() ? nullptr : it->second});
     }
+    const auto outputs = op.Outputs();
+    std::vector<bool> had_exact(outputs.size(), false);
+    for (size_t i = 0; i < outputs.size(); ++i) {
+      had_exact[i] =
+          exact_fp32_map_.find(outputs[i].Get()) != exact_fp32_map_.end();
+    }
     for (const auto& swap : swaps) {
       tensor_map_[swap.tensor] = swap.exact;
     }
@@ -19323,7 +19429,35 @@ class TensorRtGraphBuilder {
         tensor_map_.erase(swap.tensor);
       }
     }
-    return lowered;
+    if (!lowered.HasValue()) {
+      return lowered;
+    }
+    for (size_t i = 0; i < outputs.size(); ++i) {
+      if (had_exact[i] || raw_output_map_.count(outputs[i].Get()) != 0) {
+        continue;
+      }
+      const auto exact_it = exact_fp32_map_.find(outputs[i].Get());
+      if (exact_it == exact_fp32_map_.end() || exact_it->second == nullptr ||
+          exact_it->second->getType() != nvinfer1::DataType::kFLOAT) {
+        continue;
+      }
+      const auto narrow_it = tensor_map_.find(outputs[i].Get());
+      if (narrow_it == tensor_map_.end() || narrow_it->second == nullptr ||
+          plugin_backed_tensors_.count(narrow_it->second) != 0) {
+        continue;
+      }
+      const nvinfer1::DataType target_type = narrow_it->second->getType();
+      if (target_type != nvinfer1::DataType::kHALF &&
+          target_type != nvinfer1::DataType::kBF16) {
+        continue;
+      }
+      LITERT_ASSIGN_OR_RETURN(auto* narrowed,
+                              AddCastTensor(exact_it->second, target_type));
+      narrowed->setName(KeepName(
+          UniqueName("tensor_" + std::to_string(outputs[i].TensorIndex()))));
+      tensor_map_[outputs[i].Get()] = narrowed;
+    }
+    return {};
   }
 
   Expected<void> LowerOpByCode(const Op& op) {
@@ -19472,11 +19606,18 @@ class TensorRtGraphBuilder {
   // sin/cos (rotary angles) or a cast back to integers (cache update offsets).
   // Narrowing them would round the positions (BF16 keeps 8 significant bits,
   // so above 256 they are off by up to 2, above 512 by up to 4), moving cache
-  // writes and rotating by angles off by whole radians. Only sin/cos and
-  // integer casts read these views; every other consumer sees tensor_map_.
+  // writes and rotating by angles off by whole radians. The rows a position
+  // preamble looks up of its tables (LowerGather) have such views too, and so
+  // the rotary factors that are their products and sums. Only sin/cos,
+  // integer casts, the float operands of the QSA plugins and FP32 outputs of
+  // the network read these views; every other consumer sees tensor_map_.
   std::unordered_map<LiteRtTensor, nvinfer1::ITensor*> exact_fp32_map_;
-  // FP32 copies of float constants used on that path (inverse frequencies).
+  // FP32 copies of float constants used on that path (inverse frequencies,
+  // position tables).
   std::unordered_map<LiteRtTensor, nvinfer1::ITensor*> exact_fp32_constants_;
+  // The ops NoteExactFp32PathEnd counted, and the code of the first.
+  size_t exact_fp32_path_ends_ = 0;
+  LiteRtOpCode first_exact_fp32_path_end_ = kLiteRtOpCodeTflAdd;
   // Set while LowerExactFp32 re-lowers an op; SetOutputTensor then records the
   // FP32 result in exact_fp32_map_ instead of narrowing it into tensor_map_.
   bool lowering_exact_fp32_ = false;
