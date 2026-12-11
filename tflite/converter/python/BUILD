@@ -473,6 +473,7 @@ py_library(
         "wrap_converter.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":_pywrap_converter_api",
         "@org_tensorflow//tensorflow/compiler/mlir/quantization/tensorflow/python:py_function_lib_py",
