@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "third_party/odml/litert/tensor/runners/ml_drift/compiled_ml_drift_metal_model_runner.h"
+#include "tensor/runners/ml_drift/compiled_ml_drift_metal_model_runner.h"
 
 #include <cstdint>
 #include <memory>
@@ -25,9 +25,9 @@ limitations under the License.
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "ml_drift/common/precision.h"  // from @ml_drift
-#include "third_party/odml/litert/tensor/runners/ml_drift/compiled_ml_drift_model_runner.h"
-#include "third_party/odml/litert/tensor/runners/ml_drift/ml_drift_metal_model_runner.h"
-#include "third_party/odml/litert/tensor/tensor.h"
+#include "tensor/runners/ml_drift/compiled_ml_drift_model_runner.h"
+#include "tensor/runners/ml_drift/ml_drift_metal_model_runner.h"
+#include "tensor/tensor.h"
 
 namespace litert::tensor {
 
