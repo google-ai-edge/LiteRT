@@ -833,6 +833,302 @@ TEST(GatedDeltaUpdateLiteRtCustomOpTest,
   EXPECT_TRUE(RegisterGatedDeltaNetCustomOps(options));
 }
 
+// ---------------------------------------------------------------------------
+// Cross-tensor element-count regression cases.
+//
+// ComputeGatedDeltaUpdateRecurrent walks every operand with strides built from
+// the scalar geometry (B, H, H_k, N, D_k, D_v) taken from q and v. Each operand
+// must therefore hold exactly the element count those strides produce, and the
+// kernel does not check that. These cases pin the wrapper-level checks.
+// ---------------------------------------------------------------------------
+
+
+// ---------------------------------------------------------------------------
+// Cross-tensor element-count regression cases.
+//
+// ComputeGatedDeltaUpdateRecurrent walks every operand with strides built from
+// the scalar geometry (B, H, H_k, N, D_k, D_v) taken from q and v. Each operand
+// must therefore hold exactly the element count those strides produce, and the
+// kernel itself does not check that. These cases pin the wrapper-level checks.
+// ---------------------------------------------------------------------------
+
+namespace oob {
+
+struct Buffers {
+  TensorBuffer q, k, v, beta, g, rec, out, new_rec;
+};
+
+inline size_t Product(const Dimensions& dims) {
+  size_t n = 1;
+  for (int d : dims) n *= static_cast<size_t>(d);
+  return n;
+}
+
+// Each operand is given its own dims, so a case can declare an extent that
+// disagrees with the strides the kernel derives from q and v.
+inline Expected<Buffers> MakeBuffers(Environment& env, const Dimensions& q,
+                                     const Dimensions& k, const Dimensions& v,
+                                     const Dimensions& beta,
+                                     const Dimensions& g,
+                                     const Dimensions& rec,
+                                     const Dimensions& out,
+                                     const Dimensions& new_rec) {
+  auto make = [&env](const Dimensions& dims) -> Expected<TensorBuffer> {
+    RankedTensorType type = MakeRankedTensorType<float>(dims);
+    return TensorBuffer::CreateManaged(env, TensorBufferType::kHostMemory, type,
+                                       sizeof(float) * Product(dims));
+  };
+
+  Buffers b;
+  LITERT_ASSIGN_OR_RETURN(b.q, make(q));
+  LITERT_ASSIGN_OR_RETURN(b.k, make(k));
+  LITERT_ASSIGN_OR_RETURN(b.v, make(v));
+  LITERT_ASSIGN_OR_RETURN(b.beta, make(beta));
+  LITERT_ASSIGN_OR_RETURN(b.g, make(g));
+  LITERT_ASSIGN_OR_RETURN(b.rec, make(rec));
+  LITERT_ASSIGN_OR_RETURN(b.out, make(out));
+  LITERT_ASSIGN_OR_RETURN(b.new_rec, make(new_rec));
+  return b;
+}
+
+// Real on-device geometry for the recurrent path: one token, 16 heads, head
+// dims 128, so the rec state extent is 16 * 128 * 128 = 262144 floats.
+struct Geo {
+  int B, H, H_k, N, D_k, D_v;
+};
+
+inline void Fill(TensorBuffer& buf, size_t n) {
+  std::vector<float> data(n);
+  for (size_t i = 0; i < n; ++i) data[i] = 0.5f + 0.001f * i;
+  LITERT_ASSERT_OK(buf.Write<float>(absl::MakeConstSpan(data)));
+}
+
+}  // namespace oob
+
+// rec_state holds fewer than B * H * D_k * D_v floats. Device fault family:
+// truncated rec_state (d3/d8/d32/d64/d127 in the on-device run).
+TEST(GatedDeltaUpdateLiteRtCustomOpTest, TruncatedRecStateRejected) {
+  LITERT_ASSERT_OK_AND_ASSIGN(Environment env, litert::Environment::Create({}));
+  GatedDeltaUpdateCustomOpKernel kernel;
+  const oob::Geo g{1, 16, 16, 1, 128, 128};
+  const Dimensions qk{g.B, g.H_k, g.N, g.D_k};
+  const Dimensions vd{g.B, g.H, g.N, g.D_v};
+  const Dimensions sd{g.B, g.H, g.N};
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto b, oob::MakeBuffers(env, qk, qk, vd, sd, sd,
+                               /*rec=*/{g.B, g.H, g.D_k, 3},
+                               /*out=*/vd,
+                               /*new_rec=*/{g.B, g.H, g.D_k, g.D_v}));
+  std::vector<TensorBuffer> inputs;
+  inputs.push_back(std::move(b.q));
+  inputs.push_back(std::move(b.k));
+  inputs.push_back(std::move(b.v));
+  inputs.push_back(std::move(b.beta));
+  inputs.push_back(std::move(b.g));
+  inputs.push_back(std::move(b.rec));
+  std::vector<TensorBuffer> outputs;
+  outputs.push_back(std::move(b.out));
+  outputs.push_back(std::move(b.new_rec));
+  EXPECT_FALSE(kernel.Run(inputs, outputs));
+}
+
+// new_rec is the output mirror of rec_state and is written with the same
+// scalar-derived stride, so it is checked the same way.
+TEST(GatedDeltaUpdateLiteRtCustomOpTest, TruncatedNewRecRejected) {
+  LITERT_ASSERT_OK_AND_ASSIGN(Environment env, litert::Environment::Create({}));
+  GatedDeltaUpdateCustomOpKernel kernel;
+  const oob::Geo g{1, 16, 16, 1, 128, 128};
+  const Dimensions qk{g.B, g.H_k, g.N, g.D_k};
+  const Dimensions vd{g.B, g.H, g.N, g.D_v};
+  const Dimensions sd{g.B, g.H, g.N};
+  const Dimensions rd{g.B, g.H, g.D_k, g.D_v};
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto b,
+                              oob::MakeBuffers(env, qk, qk, vd, sd, sd, rd, vd,
+                                               /*new_rec=*/{g.B, g.H, g.D_k, 3}));
+  std::vector<TensorBuffer> inputs;
+  inputs.push_back(std::move(b.q));
+  inputs.push_back(std::move(b.k));
+  inputs.push_back(std::move(b.v));
+  inputs.push_back(std::move(b.beta));
+  inputs.push_back(std::move(b.g));
+  inputs.push_back(std::move(b.rec));
+  std::vector<TensorBuffer> outputs;
+  outputs.push_back(std::move(b.out));
+  outputs.push_back(std::move(b.new_rec));
+  EXPECT_FALSE(kernel.Run(inputs, outputs));
+}
+
+// k_t holds half the elements the q/k stride walks (gdn-kt).
+TEST(GatedDeltaUpdateLiteRtCustomOpTest, TruncatedKRejected) {
+  LITERT_ASSERT_OK_AND_ASSIGN(Environment env, litert::Environment::Create({}));
+  GatedDeltaUpdateCustomOpKernel kernel;
+  const oob::Geo g{2, 2, 2, 8, 4, 4};
+  const Dimensions qk{g.B, g.H_k, g.N, g.D_k};
+  const Dimensions vd{g.B, g.H, g.N, g.D_v};
+  const Dimensions sd{g.B, g.H, g.N};
+  const Dimensions rd{g.B, g.H, g.D_k, g.D_v};
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto b, oob::MakeBuffers(env, qk, /*k=*/{g.B, g.H_k, g.N, 2}, vd, sd, sd,
+                               rd, vd, rd));
+  std::vector<TensorBuffer> inputs;
+  inputs.push_back(std::move(b.q));
+  inputs.push_back(std::move(b.k));
+  inputs.push_back(std::move(b.v));
+  inputs.push_back(std::move(b.beta));
+  inputs.push_back(std::move(b.g));
+  inputs.push_back(std::move(b.rec));
+  std::vector<TensorBuffer> outputs;
+  outputs.push_back(std::move(b.out));
+  outputs.push_back(std::move(b.new_rec));
+  EXPECT_FALSE(kernel.Run(inputs, outputs));
+}
+
+// beta_t holds one element where B * H * N are walked (gdn-beta).
+TEST(GatedDeltaUpdateLiteRtCustomOpTest, TruncatedBetaRejected) {
+  LITERT_ASSERT_OK_AND_ASSIGN(Environment env, litert::Environment::Create({}));
+  GatedDeltaUpdateCustomOpKernel kernel;
+  const oob::Geo g{2, 2, 2, 8, 4, 4};
+  const Dimensions qk{g.B, g.H_k, g.N, g.D_k};
+  const Dimensions vd{g.B, g.H, g.N, g.D_v};
+  const Dimensions sd{g.B, g.H, g.N};
+  const Dimensions rd{g.B, g.H, g.D_k, g.D_v};
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto b, oob::MakeBuffers(
+                                          env, qk, qk, vd,
+                                          /*beta=*/{g.B, g.H, 1}, sd, rd, vd,
+                                          rd));
+  std::vector<TensorBuffer> inputs;
+  inputs.push_back(std::move(b.q));
+  inputs.push_back(std::move(b.k));
+  inputs.push_back(std::move(b.v));
+  inputs.push_back(std::move(b.beta));
+  inputs.push_back(std::move(b.g));
+  inputs.push_back(std::move(b.rec));
+  std::vector<TensorBuffer> outputs;
+  outputs.push_back(std::move(b.out));
+  outputs.push_back(std::move(b.new_rec));
+  EXPECT_FALSE(kernel.Run(inputs, outputs));
+}
+
+// g_t holds one element where B * H * N are walked (gdn-beta sibling).
+TEST(GatedDeltaUpdateLiteRtCustomOpTest, TruncatedGRejected) {
+  LITERT_ASSERT_OK_AND_ASSIGN(Environment env, litert::Environment::Create({}));
+  GatedDeltaUpdateCustomOpKernel kernel;
+  const oob::Geo g{2, 2, 2, 8, 4, 4};
+  const Dimensions qk{g.B, g.H_k, g.N, g.D_k};
+  const Dimensions vd{g.B, g.H, g.N, g.D_v};
+  const Dimensions sd{g.B, g.H, g.N};
+  const Dimensions rd{g.B, g.H, g.D_k, g.D_v};
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto b, oob::MakeBuffers(
+                                          env, qk, qk, vd, sd,
+                                          /*g=*/{g.B, g.H, 1}, rd, vd, rd));
+  std::vector<TensorBuffer> inputs;
+  inputs.push_back(std::move(b.q));
+  inputs.push_back(std::move(b.k));
+  inputs.push_back(std::move(b.v));
+  inputs.push_back(std::move(b.beta));
+  inputs.push_back(std::move(b.g));
+  inputs.push_back(std::move(b.rec));
+  std::vector<TensorBuffer> outputs;
+  outputs.push_back(std::move(b.out));
+  outputs.push_back(std::move(b.new_rec));
+  EXPECT_FALSE(kernel.Run(inputs, outputs));
+}
+
+// N disagrees between v and the q/k/beta/g operands (gdn-n): the strides come
+// from v, so the other operands walk past their own extents.
+TEST(GatedDeltaUpdateLiteRtCustomOpTest, NMismatchRejected) {
+  LITERT_ASSERT_OK_AND_ASSIGN(Environment env, litert::Environment::Create({}));
+  GatedDeltaUpdateCustomOpKernel kernel;
+  const oob::Geo g{1, 2, 2, 4, 4, 4};
+  const Dimensions qk{g.B, g.H_k, g.N, g.D_k};
+  const Dimensions sd{g.B, g.H, g.N};
+  const Dimensions rd{g.B, g.H, g.D_k, g.D_v};
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto b, oob::MakeBuffers(
+                                          env, qk, qk,
+                                          /*v=*/{g.B, g.H, 1, g.D_v}, sd, sd,
+                                          rd, /*out=*/{g.B, g.H, 1, g.D_v}, rd));
+  std::vector<TensorBuffer> inputs;
+  inputs.push_back(std::move(b.q));
+  inputs.push_back(std::move(b.k));
+  inputs.push_back(std::move(b.v));
+  inputs.push_back(std::move(b.beta));
+  inputs.push_back(std::move(b.g));
+  inputs.push_back(std::move(b.rec));
+  std::vector<TensorBuffer> outputs;
+  outputs.push_back(std::move(b.out));
+  outputs.push_back(std::move(b.new_rec));
+  EXPECT_FALSE(kernel.Run(inputs, outputs));
+}
+
+// H is not a multiple of H_k (gdn-gqa, H = 6 / H_k = 4). The kernel computes
+// gqa_ratio = H / H_k truncated and indexes the q/k head table with
+// bh_k = b * H_k + h / gqa_ratio, which leaves that table when H_k does not
+// divide H. The composite ml_drift parser already rejects this; the direct
+// LiteRt path must too.
+TEST(GatedDeltaUpdateLiteRtCustomOpTest, NonDividingHkRejected) {
+  LITERT_ASSERT_OK_AND_ASSIGN(Environment env, litert::Environment::Create({}));
+  GatedDeltaUpdateCustomOpKernel kernel;
+  const oob::Geo g{1, 6, 4, 2, 4, 4};
+  const Dimensions qk{g.B, g.H_k, g.N, g.D_k};
+  const Dimensions vd{g.B, g.H, g.N, g.D_v};
+  const Dimensions sd{g.B, g.H, g.N};
+  const Dimensions rd{g.B, g.H, g.D_k, g.D_v};
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto b,
+                              oob::MakeBuffers(env, qk, qk, vd, sd, sd, rd, vd,
+                                               rd));
+  std::vector<TensorBuffer> inputs;
+  inputs.push_back(std::move(b.q));
+  inputs.push_back(std::move(b.k));
+  inputs.push_back(std::move(b.v));
+  inputs.push_back(std::move(b.beta));
+  inputs.push_back(std::move(b.g));
+  inputs.push_back(std::move(b.rec));
+  std::vector<TensorBuffer> outputs;
+  outputs.push_back(std::move(b.out));
+  outputs.push_back(std::move(b.new_rec));
+  EXPECT_FALSE(kernel.Run(inputs, outputs));
+}
+
+// Negative control: identical geometry with H divisible by H_k and every
+// extent consistent runs clean.
+TEST(GatedDeltaUpdateLiteRtCustomOpTest, ConsistentExtentsStillPass) {
+  LITERT_ASSERT_OK_AND_ASSIGN(Environment env, litert::Environment::Create({}));
+  GatedDeltaUpdateCustomOpKernel kernel;
+  const oob::Geo g{1, 16, 16, 1, 128, 128};
+  const Dimensions qk{g.B, g.H_k, g.N, g.D_k};
+  const Dimensions vd{g.B, g.H, g.N, g.D_v};
+  const Dimensions sd{g.B, g.H, g.N};
+  const Dimensions rd{g.B, g.H, g.D_k, g.D_v};
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto b, oob::MakeBuffers(env, qk, qk, vd, sd, sd,
+                                                       rd, vd, rd));
+  oob::Fill(b.q, oob::Product(qk));
+  oob::Fill(b.k, oob::Product(qk));
+  oob::Fill(b.v, oob::Product(vd));
+  oob::Fill(b.beta, oob::Product(sd));
+  oob::Fill(b.g, oob::Product(sd));
+  oob::Fill(b.rec, oob::Product(rd));
+
+  std::vector<TensorBuffer> inputs;
+  inputs.push_back(std::move(b.q));
+  inputs.push_back(std::move(b.k));
+  inputs.push_back(std::move(b.v));
+  inputs.push_back(std::move(b.beta));
+  inputs.push_back(std::move(b.g));
+  inputs.push_back(std::move(b.rec));
+  std::vector<TensorBuffer> outputs;
+  outputs.push_back(std::move(b.out));
+  outputs.push_back(std::move(b.new_rec));
+  EXPECT_TRUE(kernel.Run(inputs, outputs));
+
+}
 }  // namespace
 }  // namespace gated_delta_net
 }  // namespace litert
