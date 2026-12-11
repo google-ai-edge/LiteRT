@@ -148,13 +148,12 @@ class GpuAccelerator {
 // This object is used by the LiteRT environment constructor and the
 // object name is looked up by dlsym().
 extern "C" const LiteRtAcceleratorDef LiteRtAcceleratorImpl = {
-    .abi_header =
-        {
-            .struct_size = sizeof(LiteRtAcceleratorDefV1),
-            .major_version = 1,
-            .minor_version = 0,
-            .reserved = 0,
-        },
+    .abi_header = {
+        .struct_size = sizeof(LiteRtAcceleratorDefV1),
+        .major_version = 1,
+        .minor_version = 1,
+        .reserved = 0,
+    },
     .get_name = GpuAccelerator::GetName,
     .get_version = GpuAccelerator::GetVersion,
     .get_hardware_support = GpuAccelerator::GetHardwareSupport,
@@ -163,28 +162,33 @@ extern "C" const LiteRtAcceleratorDef LiteRtAcceleratorImpl = {
     .create_delegate = GpuAccelerator::CreateDelegate,
     .start_metrics_collection = litert::ml_drift::StartMetricsCollection,
     .stop_metrics_collection = litert::ml_drift::StopMetricsCollection,
-    .buffer_handlers =
-        {
-            .create_func = LiteRtCreateOpenClMemory,
-            .destroy_func = LiteRtDestroyOpenClMemory,
-            .lock_func = LiteRtLockOpenClMemory,
-            .unlock_func = LiteRtUnlockOpenClMemory,
-            .clear_func = LiteRtClearOpenClMemory,
-            .import_func = LiteRtImportOpenClMemory,
-            .device_tag = kLiteRtEnvOptionTagOpenClContext,
-            .queue_tag = kLiteRtEnvOptionTagOpenClCommandQueue,
-            .num_supported_buffer_types = 7,
-            .supported_buffer_types =
-                {
-                    kLiteRtTensorBufferTypeOpenClBuffer,
-                    kLiteRtTensorBufferTypeOpenClBufferFp16,
-                    kLiteRtTensorBufferTypeOpenClTexture,
-                    kLiteRtTensorBufferTypeOpenClTextureFp16,
-                    kLiteRtTensorBufferTypeOpenClBufferPacked,
-                    kLiteRtTensorBufferTypeOpenClImageBuffer,
-                    kLiteRtTensorBufferTypeOpenClImageBufferFp16,
-                },
+    .buffer_handlers = {
+        .abi_header = {
+            .struct_size = sizeof(LiteRtAcceleratorDefV1::buffer_handlers),
+            .major_version = 1,
+            .minor_version = 1,
+            .reserved = 0,
         },
+        .create_func = LiteRtCreateOpenClMemory,
+        .destroy_func = LiteRtDestroyOpenClMemory,
+        .lock_func = LiteRtLockOpenClMemory,
+        .unlock_func = LiteRtUnlockOpenClMemory,
+        .clear_func = LiteRtClearOpenClMemory,
+        .import_func = LiteRtImportOpenClMemory,
+        .device_tag = kLiteRtEnvOptionTagOpenClContext,
+        .queue_tag = kLiteRtEnvOptionTagOpenClCommandQueue,
+        .num_supported_buffer_types = 7,
+        .supported_buffer_types = {
+            kLiteRtTensorBufferTypeOpenClBuffer,
+            kLiteRtTensorBufferTypeOpenClBufferFp16,
+            kLiteRtTensorBufferTypeOpenClTexture,
+            kLiteRtTensorBufferTypeOpenClTextureFp16,
+            kLiteRtTensorBufferTypeOpenClBufferPacked,
+            kLiteRtTensorBufferTypeOpenClImageBuffer,
+            kLiteRtTensorBufferTypeOpenClImageBufferFp16,
+        },
+        .copy_func = LiteRtCopyOpenClMemory,
+    },
 };
 
 #if defined(LITERT_USE_STATIC_LINKED_GPU_ACCELERATOR)
