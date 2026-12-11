@@ -72,6 +72,11 @@ def main():
           if model != '26b':  # the 26B already runs without mmap
             bench('--model', model, '--workload', workload, '--metric', 'memory', '--label', f'{model}_{workload}_plain_memory_none',
                   env={'LLAMA_LOAD_MODE': 'none'})
+        # The long-context workloads are real text only: their memory is one sampled completion.
+        for workload in spec['long_context'] if common.long_context_mtp(config) else []:
+          prompt = prompts / (workloads['text']['prompts'].get(workload, 'prompt_' + workload) + '.txt')
+          bench('--model', model, '--workload', workload, '--metric', 'memory', '--prompt-file', str(prompt),
+                env={'LLAMA_NCMOE': 'auto'})
       elif group == 'mtp':
         # Where the platform's memory holds them (platforms.json), the long-context workloads too.
         for workload in spec['workloads'] + (spec['long_context'] if common.long_context_mtp(config) else []):
