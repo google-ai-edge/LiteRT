@@ -304,6 +304,7 @@ cc_test(
 # py_test(
 #     name = "litert_compiler_test",
 #     srcs = ["litert_compiler_test.py"],
+#     # copybara:uncomment type_checking = False,
 #     deps = [
 #         ":_litert_compiler",
 #         "@absl_py//absl/testing:absltest",
