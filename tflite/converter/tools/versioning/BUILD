@@ -62,6 +62,7 @@ tf_cc_test(
         "//tflite/converter/schema:schema_fbs",
         "//tflite/converter/schema:schema_fbs_with_mutable",
         "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
     ],
 )
 
