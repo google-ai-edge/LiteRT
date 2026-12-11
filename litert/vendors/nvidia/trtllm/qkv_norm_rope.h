@@ -51,4 +51,41 @@ extern "C" cudaError_t LiteRtNvidiaLaunchQkvNormRope(
     const int32_t* positions, const float* q_scale, const float* k_scale,
     void* q, void* k, void* v, cudaStream_t stream);
 
+// Where LiteRtNvidiaLaunchQkvNormRopeKvWrite stores the key and value heads:
+// the rows of the KV caches that the odml.cache_update behind the composite
+// would write them to, so that the two are one launch. Both caches are FP16
+// [kv_heads, cache_rows, depth] (the value cache held as rows). The row of
+// token t, by the update's two forms:
+//   linear (ring 0): clamp(start, 0, cache_rows - tokens) + t, with start =
+//     start_k[2] for the keys and start_v[3] for the values: a write of all
+//     the tokens at the update's start indices, clamped as a slice update
+//     clamps them.
+//   ring (ring 1): (params[0] % cache_rows + t) % cache_rows for the tokens
+//     t < params[3]; no key or value is written when params[0] < 0 or
+//     params[3] is outside [1, tokens]. params[0] is the write position and
+//     params[3] the count of valid tokens.
+// params (7 int32), start_k and start_v (4 int32 each) are device memory,
+// read by the kernel and never by the launch: a launch captured in a CUDA
+// graph follows their values at each replay. The form not in use may be null.
+struct LiteRtNvidiaQkvKvWrite {
+  void* cache_k;
+  void* cache_v;
+  int32_t cache_rows;
+  int32_t ring;
+  const int32_t* params;
+  const int32_t* start_k;
+  const int32_t* start_v;
+};
+
+// LiteRtNvidiaLaunchQkvNormRope with the key and value heads stored into the
+// caches of `write` instead of into outputs: q as there, bit for bit, and in
+// the caches the bits its FP16 k and v outputs would have (params->kv_fp16
+// must be 1). Needs tokens <= cache_rows, so that no two tokens share a row.
+// Returns cudaErrorInvalidValue, launching nothing, for anything else.
+extern "C" cudaError_t LiteRtNvidiaLaunchQkvNormRopeKvWrite(
+    const LiteRtNvidiaQkvNormRopeParams* params,
+    const LiteRtNvidiaQkvKvWrite* write, const void* qkv,
+    const int32_t* positions, const float* q_scale, const float* k_scale,
+    void* q, cudaStream_t stream);
+
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_QKV_NORM_ROPE_H_

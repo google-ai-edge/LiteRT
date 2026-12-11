@@ -47,19 +47,48 @@ Expected<void> FindMoeInputRotations(const Subgraph& subgraph) {
   // Estimate post-arena static allocations (e.g., KV cache and static subgraph
   // inputs; tensors with dynamic dims skipped) so MoE plugins created while
   // lowering this partition serialize the hint for load-time V2 placement.
+  // The engine holds an in-place or shared FP32 cache as FP16
+  // (fp16_stored_caches_, filled by AddInputs before this runs), and the
+  // device buffer is allocated at that size: such an input counts half, and
+  // the hint is then the bytes on the device.
+  // LITERT_NVIDIA_MOE_POST_ARENA_HINT_NARROW=0 emits the bytes as the model
+  // declares them instead, as every engine did before.
+  static const bool narrow_hint = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_MOE_POST_ARENA_HINT_NARROW");
+    return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
+  }();
+  const auto saturating_add = [](uint64_t a, uint64_t b) {
+    return a > std::numeric_limits<uint64_t>::max() - b
+               ? std::numeric_limits<uint64_t>::max()
+               : a + b;
+  };
   uint64_t post_arena_hint_bytes = 0;
+  uint64_t post_arena_device_bytes = 0;
+  int fp16_stored = 0;
   for (const auto& input : subgraph.Inputs()) {
     auto is_static = IsStaticRankedTensor(input);
     if (!is_static.HasValue() || !*is_static) continue;
     auto bytes = StaticTensorByteSize(input);
     if (!bytes.HasValue()) continue;
     const uint64_t add = static_cast<uint64_t>(*bytes);
-    post_arena_hint_bytes =
-        post_arena_hint_bytes > std::numeric_limits<uint64_t>::max() - add
-            ? std::numeric_limits<uint64_t>::max()
-            : post_arena_hint_bytes + add;
+    post_arena_hint_bytes = saturating_add(post_arena_hint_bytes, add);
+    const bool stored_as_half = fp16_stored_caches_.count(input.Get()) != 0;
+    if (stored_as_half) ++fp16_stored;
+    post_arena_device_bytes =
+        saturating_add(post_arena_device_bytes, stored_as_half ? add / 2 : add);
   }
-  SetMoePostArenaHintForBuild(post_arena_hint_bytes);
+  if (narrow_hint) {
+    SetMoePostArenaDeviceBytesForBuild(post_arena_device_bytes);
+    if (post_arena_device_bytes > 0) {
+      LITERT_LOG(LITERT_INFO,
+                 "moe post-arena hint: %.1f MiB on the device (%.1f MiB as "
+                 "declared, %d FP16-stored caches)",
+                 post_arena_device_bytes / 1048576.0,
+                 post_arena_hint_bytes / 1048576.0, fp16_stored);
+    }
+  } else {
+    SetMoePostArenaHintForBuild(post_arena_hint_bytes);
+  }
   moe_post_arena_hint_reset_.active = true;
 
   int chains = 0;
