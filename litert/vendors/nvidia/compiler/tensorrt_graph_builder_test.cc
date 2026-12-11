@@ -7294,6 +7294,10 @@ TEST(TensorRtGraphBuilderTest,
     ScopedEnv fp16_env("LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS", "1");
     ScopedEnv fast_write_env("LITERT_NVIDIA_TENSORRT_LOCAL_KV_FAST_WRITE",
                              fast_write ? nullptr : "0");
+    // This test is about the cache update as a layer of its own, native or
+    // the in-place plugin. With the fused KV write, on by default, the update
+    // has no layer (FusedKvWriteMatchesSeparateCacheUpdate).
+    ScopedEnv fuse_kv_write_env("LITERT_NVIDIA_TENSORRT_FUSE_KV_WRITE", "0");
 
     LiteRtModelT model;
     auto& graph = model.EmplaceSubgraph();
@@ -7646,6 +7650,569 @@ TEST(TensorRtGraphBuilderTest,
     EXPECT_EQ(dual_on.v_steps[s], dual_off.v_steps[s]);
     EXPECT_EQ(dual_on.ctx_steps[s], dual_off.ctx_steps[s]);
     EXPECT_EQ(dual_on.tap_steps[s], dual_off.tap_steps[s]);
+  }
+}
+
+// A decode or verify step's attention layer in the form Gemma 4 has it:
+// odml.qkv_norm_rope over the fused projection, odml.cache_update of its keys
+// and values into FP16 caches that are inputs and outputs of the graph, and
+// odml.sdpa_transposed over the updated caches.
+struct QkvCacheUpdateStep {
+  // The first token's position, for the rotary embedding.
+  int32_t position = 0;
+  // The update's parameters and its start indices of the keys and values.
+  std::array<int32_t, 7> params = {0, 0, 0, 0, 0, 0, 0};
+  int32_t start_k = 0;
+  int32_t start_v = 0;
+  // The cache row of the step's first key, for the mask: token t sees the
+  // rows before row + t in a linear cache, and every row of a ring but those
+  // of the step's later tokens.
+  int32_t row = 0;
+};
+
+struct QkvCacheUpdateGraph {
+  int tokens = 1;
+  // The update's is_ring_buffer attribute.
+  bool ring = true;
+  // An ADD of the keys and the values beside the update: a second reader.
+  bool second_kv_reader = false;
+  std::vector<QkvCacheUpdateStep> steps;
+};
+
+struct QkvCacheUpdateRun {
+  bool ran = false;
+  std::string layers;
+  std::string k_out_name;
+  std::string v_out_name;
+  // The inputs that TensorRT aliases the cache outputs to (a native cache
+  // update), or empty.
+  std::string aliased_k;
+  std::string aliased_v;
+  int k_cache_input = -1;
+  int v_cache_input = -1;
+  // After each step: both caches (bound in place), the attention's result,
+  // and the second reader's.
+  std::vector<std::vector<uint16_t>> k_steps;
+  std::vector<std::vector<uint16_t>> v_steps;
+  std::vector<std::vector<uint16_t>> context_steps;
+  std::vector<std::vector<float>> tap_steps;
+};
+
+constexpr int kQkvCacheUpdateSeq = 1024;
+
+// Builds the graph under the environment of the caller and runs its steps
+// one after the other on one pair of caches.
+QkvCacheUpdateRun RunQkvCacheUpdateGraph(const QkvCacheUpdateGraph& test) {
+  constexpr int kHeads = 16;
+  constexpr int kKvHeads = 8;
+  constexpr int kDepth = 256;
+  constexpr int kSeq = kQkvCacheUpdateSeq;
+  constexpr int kWidth = (kHeads + 2 * kKvHeads) * kDepth;
+  const int tokens = test.tokens;
+  QkvCacheUpdateRun out;
+  // The activation mode of LocalKvFastWriteFusesFp16KvAndInPlaceRingUpdate,
+  // whose graph this is.
+  ScopedTestEnv fp16_env("LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS", "1");
+
+  LiteRtModelT model;
+  auto& graph = model.EmplaceSubgraph();
+  const auto make_tensor = [&](const char* name, LiteRtElementType type,
+                               std::vector<int32_t> dims) -> LiteRtTensorT& {
+    auto& tensor = graph.EmplaceTensor();
+    tensor.SetType(MakeRankedTensorType(type, std::move(dims)));
+    tensor.SetName(name);
+    return tensor;
+  };
+  const auto add_input = [&](const char* name, LiteRtElementType type,
+                             std::vector<int32_t> dims) -> LiteRtTensorT& {
+    auto& tensor = make_tensor(name, type, std::move(dims));
+    graph.Inputs().push_back(&tensor);
+    return tensor;
+  };
+  const auto add_output = [&](const char* name, LiteRtElementType type,
+                              std::vector<int32_t> dims) -> LiteRtTensorT& {
+    auto& tensor = make_tensor(name, type, std::move(dims));
+    graph.Outputs().push_back(&tensor);
+    return tensor;
+  };
+  const auto add_composite =
+      [&](const char* name, flexbuffers::Builder* attributes) -> LiteRtOpT& {
+    auto& op = graph.EmplaceOp();
+    op.SetOpCode(kLiteRtOpCodeShloComposite);
+    tflite::StableHLOCompositeOptionsT composite;
+    composite.name = name;
+    if (attributes != nullptr) {
+      composite.composite_attributes = attributes->GetBuffer();
+    }
+    tflite::BuiltinOptions2Union options;
+    options.Set(std::move(composite));
+    litert::internal::SetTflOptions2(op, std::move(options));
+    return op;
+  };
+
+  // Inputs 0 to 7, in this order.
+  auto& x = add_input("x", kLiteRtElementTypeBFloat16, {1, tokens, kWidth});
+  auto& position = add_input("position", kLiteRtElementTypeInt32, {tokens});
+  std::vector<float> q_scale_values(kDepth), k_scale_values(kDepth);
+  for (int d = 0; d < kDepth; ++d) {
+    q_scale_values[d] = 0.9f + 0.01f * static_cast<float>(d % 13);
+    k_scale_values[d] = 1.1f + 0.02f * static_cast<float>(d % 11);
+  }
+  auto& q_scale = make_tensor("q_scale", kLiteRtElementTypeFloat32, {kDepth});
+  SetWeightsFromUnownedBuffer(
+      q_scale.Weights(),
+      litert::BufferRef<uint8_t>(
+          reinterpret_cast<const uint8_t*>(q_scale_values.data()),
+          q_scale_values.size() * sizeof(float)));
+  auto& k_scale = make_tensor("k_scale", kLiteRtElementTypeFloat32, {kDepth});
+  SetWeightsFromUnownedBuffer(
+      k_scale.Weights(),
+      litert::BufferRef<uint8_t>(
+          reinterpret_cast<const uint8_t*>(k_scale_values.data()),
+          k_scale_values.size() * sizeof(float)));
+  out.k_cache_input = static_cast<int>(graph.Inputs().size());
+  auto& k_cache = add_input("k_cache", kLiteRtElementTypeFloat16,
+                            {1, kKvHeads, kSeq, kDepth});
+  out.v_cache_input = static_cast<int>(graph.Inputs().size());
+  auto& v_cache = add_input("v_cache", kLiteRtElementTypeFloat16,
+                            {1, kKvHeads, kDepth, kSeq});
+  auto& k_start = add_input("k_start", kLiteRtElementTypeInt32, {4});
+  auto& v_start = add_input("v_start", kLiteRtElementTypeInt32, {4});
+  auto& mask = add_input("mask", kLiteRtElementTypeBool, {1, 1, tokens, kSeq});
+  auto& params = add_input("params", kLiteRtElementTypeInt32, {1, 1, 1, 7});
+
+  auto& q =
+      make_tensor("q", kLiteRtElementTypeBFloat16, {1, kHeads, tokens, kDepth});
+  auto& k = make_tensor("k", kLiteRtElementTypeBFloat16,
+                        {1, kKvHeads, tokens, kDepth});
+  auto& v = make_tensor("v", kLiteRtElementTypeBFloat16,
+                        {1, kKvHeads, tokens, kDepth});
+  flexbuffers::Builder rope_attributes;
+  const auto rope_map = rope_attributes.StartMap();
+  rope_attributes.Int("num_heads", kHeads);
+  rope_attributes.Int("num_kv_heads", kKvHeads);
+  rope_attributes.Int("head_dim", kDepth);
+  rope_attributes.Bool("has_v_norm", true);
+  rope_attributes.Float("epsilon", 1e-6f);
+  rope_attributes.Float("min_timescale", 1.0f);
+  rope_attributes.Float("max_timescale", 10000.0f);
+  rope_attributes.Float("proportion", 1.0f);
+  rope_attributes.EndMap(rope_map);
+  rope_attributes.Finish();
+  auto& rope = add_composite("odml.qkv_norm_rope", &rope_attributes);
+  for (LiteRtTensorT* tensor : {&x, &position, &q_scale, &k_scale}) {
+    litert::internal::AttachInput(tensor, rope);
+  }
+  for (LiteRtTensorT* tensor : {&q, &k, &v}) {
+    litert::internal::AttachOutput(tensor, rope);
+  }
+
+  // Outputs 0 to 2, then the second reader's.
+  auto& k_out = add_output("k_out", kLiteRtElementTypeFloat16,
+                           {1, kKvHeads, kSeq, kDepth});
+  auto& v_out = add_output("v_out", kLiteRtElementTypeFloat16,
+                           {1, kKvHeads, kDepth, kSeq});
+  auto& context_out = add_output("context", kLiteRtElementTypeFloat16,
+                                 {1, kHeads, tokens, kDepth});
+  flexbuffers::Builder cache_attributes;
+  const auto cache_map = cache_attributes.StartMap();
+  cache_attributes.Bool("is_ring_buffer", test.ring);
+  cache_attributes.Int("cache_size", kSeq);
+  cache_attributes.Int("head_size", kDepth);
+  cache_attributes.EndMap(cache_map);
+  cache_attributes.Finish();
+  auto& update = add_composite("odml.cache_update", &cache_attributes);
+  for (LiteRtTensorT* tensor :
+       {&k, &v, &params, &k_cache, &v_cache, &k_start, &v_start}) {
+    litert::internal::AttachInput(tensor, update);
+  }
+  litert::internal::AttachOutput(&k_out, update);
+  litert::internal::AttachOutput(&v_out, update);
+
+  auto& sdpa = add_composite("odml.sdpa_transposed", nullptr);
+  for (LiteRtTensorT* tensor : {&q, &k_out, &v_out, &mask, &params}) {
+    litert::internal::AttachInput(tensor, sdpa);
+  }
+  litert::internal::AttachOutput(&context_out, sdpa);
+
+  if (test.second_kv_reader) {
+    auto& tap = add_output("kv_tap", kLiteRtElementTypeFloat32,
+                           {1, kKvHeads, tokens, kDepth});
+    auto& add = graph.EmplaceOp();
+    add.SetOpCode(kLiteRtOpCodeTflAdd);
+    tflite::BuiltinOptionsUnion add_options;
+    add_options.Set(tflite::AddOptionsT{});
+    litert::internal::SetTflOptions(add, std::move(add_options));
+    litert::internal::AttachInput(&k, add);
+    litert::internal::AttachInput(&v, add);
+    litert::internal::AttachOutput(&tap, add);
+  }
+
+  auto built = litert::nvidia::BuildTensorRtEngine(
+      litert::compiler::Subgraph(LrtGetCompilerContext(), &graph));
+  EXPECT_TRUE(built.HasValue()) << built.Error().Message();
+  if (!built.HasValue()) return out;
+  const size_t num_inputs = 8;
+  const size_t num_outputs = test.second_kv_reader ? 4 : 3;
+  EXPECT_EQ(built->input_names.size(), num_inputs);
+  EXPECT_EQ(built->output_names.size(), num_outputs);
+  if (built->input_names.size() != num_inputs ||
+      built->output_names.size() != num_outputs) {
+    return out;
+  }
+
+  litert::nvidia::TensorRtLogger logger;
+  std::unique_ptr<nvinfer1::IRuntime> runtime(
+      nvinfer1::createInferRuntime(logger));
+  EXPECT_NE(runtime, nullptr);
+  if (!runtime) return out;
+  std::unique_ptr<nvinfer1::ICudaEngine> engine(runtime->deserializeCudaEngine(
+      built->engine.data(), built->engine.size()));
+  EXPECT_NE(engine, nullptr);
+  if (!engine) return out;
+  std::unique_ptr<nvinfer1::IEngineInspector> inspector(
+      engine->createEngineInspector());
+  EXPECT_NE(inspector, nullptr);
+  if (!inspector) return out;
+  out.layers =
+      inspector->getEngineInformation(nvinfer1::LayerInformationFormat::kJSON);
+  out.k_out_name = built->output_names[0];
+  out.v_out_name = built->output_names[1];
+  if (const char* aliased =
+          engine->getAliasedInputTensor(out.k_out_name.c_str())) {
+    out.aliased_k = aliased;
+  }
+  if (const char* aliased =
+          engine->getAliasedInputTensor(out.v_out_name.c_str())) {
+    out.aliased_v = aliased;
+  }
+  std::unique_ptr<nvinfer1::IExecutionContext> context(
+      engine->createExecutionContext());
+  EXPECT_NE(context, nullptr);
+  if (!context) return out;
+
+  const size_t x_count = static_cast<size_t>(tokens) * kWidth;
+  const size_t cache_count = static_cast<size_t>(kKvHeads) * kSeq * kDepth;
+  const size_t context_count = static_cast<size_t>(kHeads) * tokens * kDepth;
+  const size_t tap_count = static_cast<size_t>(kKvHeads) * tokens * kDepth;
+  const size_t mask_count = static_cast<size_t>(tokens) * kSeq;
+  std::vector<uint16_t> k_cache_host(cache_count), v_cache_host(cache_count);
+  for (size_t i = 0; i < cache_count; ++i) {
+    k_cache_host[i] = Fp16Bits(static_cast<float>((i % 97) - 48) * 0.02f);
+    v_cache_host[i] = Fp16Bits(static_cast<float>(((i * 5) % 89) - 44) * 0.02f);
+  }
+  // In the order of the inputs, then the context and the second reader's
+  // output; the cache outputs are bound to the cache inputs' buffers.
+  const size_t device_bytes[] = {
+      x_count * 2,         tokens * sizeof(int32_t),
+      cache_count * 2,     cache_count * 2,
+      4 * sizeof(int32_t), 4 * sizeof(int32_t),
+      mask_count,          7 * sizeof(int32_t),
+      context_count * 2,   tap_count * sizeof(float)};
+  std::vector<void*> device(std::size(device_bytes), nullptr);
+  bool allocated = true;
+  for (size_t i = 0; i < device.size(); ++i) {
+    allocated &= cudaMalloc(&device[i], device_bytes[i]) == cudaSuccess;
+  }
+  EXPECT_TRUE(allocated);
+  bool bound = allocated;
+  for (size_t i = 0; bound && i < num_inputs; ++i) {
+    bound &=
+        context->setTensorAddress(built->input_names[i].c_str(), device[i]);
+  }
+  bound = bound &&
+          context->setTensorAddress(out.k_out_name.c_str(),
+                                    device[out.k_cache_input]) &&
+          context->setTensorAddress(out.v_out_name.c_str(),
+                                    device[out.v_cache_input]) &&
+          context->setTensorAddress(built->output_names[2].c_str(), device[8]);
+  if (test.second_kv_reader) {
+    bound = bound && context->setTensorAddress(built->output_names[3].c_str(),
+                                               device[9]);
+  }
+  EXPECT_TRUE(bound);
+  cudaStream_t stream = nullptr;
+  EXPECT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  bool ok =
+      bound && stream != nullptr &&
+      cudaMemcpy(device[out.k_cache_input], k_cache_host.data(),
+                 cache_count * 2, cudaMemcpyHostToDevice) == cudaSuccess &&
+      cudaMemcpy(device[out.v_cache_input], v_cache_host.data(),
+                 cache_count * 2, cudaMemcpyHostToDevice) == cudaSuccess;
+  EXPECT_TRUE(ok);
+  uint32_t step_index = 0;
+  for (const QkvCacheUpdateStep& step : test.steps) {
+    if (!ok) break;
+    // New activations at every step.
+    std::vector<uint16_t> x_host(x_count);
+    for (size_t i = 0; i < x_count; ++i) {
+      x_host[i] = FloatToBf16(
+          static_cast<float>((i * 29 + 7 + 31 * step_index) % 199) / 47.0f -
+          2.1f);
+    }
+    ++step_index;
+    std::vector<int32_t> position_host(tokens);
+    for (int t = 0; t < tokens; ++t) position_host[t] = step.position + t;
+    const std::array<int32_t, 4> k_start_host = {0, 0, step.start_k, 0};
+    const std::array<int32_t, 4> v_start_host = {0, 0, 0, step.start_v};
+    std::vector<uint8_t> mask_host(mask_count, 1);
+    for (int t = 0; t < tokens; ++t) {
+      if (test.ring) {
+        for (int later = t + 1; later < tokens; ++later) {
+          mask_host[static_cast<size_t>(t) * kSeq +
+                    ((step.row + later) % kSeq)] = 0;
+        }
+      } else {
+        for (int j = step.row + t + 1; j < kSeq; ++j) {
+          mask_host[static_cast<size_t>(t) * kSeq + j] = 0;
+        }
+      }
+    }
+    ok = cudaMemcpy(device[0], x_host.data(), x_count * 2,
+                    cudaMemcpyHostToDevice) == cudaSuccess &&
+         cudaMemcpy(device[1], position_host.data(), tokens * sizeof(int32_t),
+                    cudaMemcpyHostToDevice) == cudaSuccess &&
+         cudaMemcpy(device[4], k_start_host.data(), sizeof(k_start_host),
+                    cudaMemcpyHostToDevice) == cudaSuccess &&
+         cudaMemcpy(device[5], v_start_host.data(), sizeof(v_start_host),
+                    cudaMemcpyHostToDevice) == cudaSuccess &&
+         cudaMemcpy(device[6], mask_host.data(), mask_count,
+                    cudaMemcpyHostToDevice) == cudaSuccess &&
+         cudaMemcpy(device[7], step.params.data(), sizeof(step.params),
+                    cudaMemcpyHostToDevice) == cudaSuccess &&
+         context->enqueueV3(stream) &&
+         cudaStreamSynchronize(stream) == cudaSuccess;
+    EXPECT_TRUE(ok);
+    if (!ok) break;
+    std::vector<uint16_t> k_got(cache_count), v_got(cache_count),
+        context_got(context_count);
+    std::vector<float> tap_got(test.second_kv_reader ? tap_count : 0);
+    ok = cudaMemcpy(k_got.data(), device[out.k_cache_input], cache_count * 2,
+                    cudaMemcpyDeviceToHost) == cudaSuccess &&
+         cudaMemcpy(v_got.data(), device[out.v_cache_input], cache_count * 2,
+                    cudaMemcpyDeviceToHost) == cudaSuccess &&
+         cudaMemcpy(context_got.data(), device[8], context_count * 2,
+                    cudaMemcpyDeviceToHost) == cudaSuccess &&
+         (!test.second_kv_reader ||
+          cudaMemcpy(tap_got.data(), device[9], tap_count * sizeof(float),
+                     cudaMemcpyDeviceToHost) == cudaSuccess);
+    EXPECT_TRUE(ok);
+    out.k_steps.push_back(std::move(k_got));
+    out.v_steps.push_back(std::move(v_got));
+    out.context_steps.push_back(std::move(context_got));
+    out.tap_steps.push_back(std::move(tap_got));
+  }
+  if (stream != nullptr) EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+  for (void* pointer : device) {
+    if (pointer != nullptr) EXPECT_EQ(cudaFree(pointer), cudaSuccess);
+  }
+  out.ran = ok && out.k_steps.size() == test.steps.size();
+  return out;
+}
+
+// A step of a ring: `position` is the first token's, `valid` the tokens the
+// update writes. The graph of the model reduces the start indices to the
+// ring's slot and passes the position in the parameters.
+QkvCacheUpdateStep RingStep(int32_t position, int32_t valid) {
+  QkvCacheUpdateStep step;
+  step.position = position;
+  step.row = position % kQkvCacheUpdateSeq;
+  step.start_k = step.start_v = step.row;
+  step.params = {position, kQkvCacheUpdateSeq, kQkvCacheUpdateSeq, valid, 0, 0,
+                 0};
+  return step;
+}
+
+// A step of a linear cache of `tokens` tokens whose start indices are
+// `start_k` and `start_v`, as given (the write clamps them); `row` is where
+// the keys land.
+QkvCacheUpdateStep LinearStep(int tokens, int32_t start_k, int32_t start_v,
+                              int32_t row) {
+  QkvCacheUpdateStep step;
+  step.position = row;
+  step.row = row;
+  step.start_k = start_k;
+  step.start_v = start_v;
+  step.params = {row, row + tokens, row + tokens, 0, 0, 0, 0};
+  return step;
+}
+
+// Whether the two runs left the same bytes after every step.
+void ExpectSameSteps(const QkvCacheUpdateRun& a, const QkvCacheUpdateRun& b) {
+  ASSERT_TRUE(a.ran);
+  ASSERT_TRUE(b.ran);
+  ASSERT_EQ(a.k_steps.size(), b.k_steps.size());
+  for (size_t s = 0; s < a.k_steps.size(); ++s) {
+    SCOPED_TRACE(::testing::Message() << "step " << s);
+    EXPECT_TRUE(a.k_steps[s] == b.k_steps[s]) << "key cache";
+    EXPECT_TRUE(a.v_steps[s] == b.v_steps[s]) << "value cache";
+    EXPECT_TRUE(a.context_steps[s] == b.context_steps[s]) << "attention";
+    EXPECT_TRUE(a.tap_steps[s] == b.tap_steps[s]) << "second reader";
+  }
+}
+
+// Whether the step's cache update is a layer of the engine: the in-place
+// plugin, or a native update, whose output TensorRT aliases to its input.
+bool HasCacheUpdateLayer(const QkvCacheUpdateRun& run) {
+  return run.layers.find("cache_update_in_place") != std::string::npos ||
+         !run.aliased_k.empty() || !run.aliased_v.empty();
+}
+
+// The graphs of the fused KV write's tests: a decode step into a ring and
+// into a linear cache, a verify step into a ring (without a wrap, across it,
+// with fewer valid tokens than tokens, and an update that writes nothing) and
+// into a linear cache.
+std::vector<std::pair<const char*, QkvCacheUpdateGraph>> FusedKvWriteGraphs() {
+  constexpr int kSeq = kQkvCacheUpdateSeq;
+  std::vector<std::pair<const char*, QkvCacheUpdateGraph>> graphs;
+  {
+    QkvCacheUpdateGraph graph;
+    graph.tokens = 1;
+    graph.ring = true;
+    graph.steps = {RingStep(12, 1), RingStep(400, 1), RingStep(kSeq - 1, 1),
+                   RingStep(kSeq + 6, 1)};
+    graphs.emplace_back("decode, ring", graph);
+  }
+  {
+    QkvCacheUpdateGraph graph;
+    graph.tokens = 1;
+    graph.ring = false;
+    graph.steps = {
+        LinearStep(1, 12, 12, 12),
+        // The values a few rows before the keys.
+        LinearStep(1, 400, 397, 400),
+        // Past the end and before the start: clamped into the cache.
+        LinearStep(1, kSeq + 5, kSeq + 9, kSeq - 1),
+        LinearStep(1, -4, -1, 0),
+    };
+    graphs.emplace_back("decode, linear", graph);
+  }
+  {
+    QkvCacheUpdateGraph graph;
+    graph.tokens = 5;
+    graph.ring = true;
+    graph.steps = {
+        RingStep(12, 5),
+        // Rows 1021, 1022, 1023, 0, 1.
+        RingStep(2 * kSeq - 3, 5),
+        RingStep(300, 2),
+        // No valid token: the update writes nothing.
+        RingStep(700, 0),
+        RingStep(kSeq - 1, 3),
+    };
+    graphs.emplace_back("verify, ring", graph);
+  }
+  {
+    QkvCacheUpdateGraph graph;
+    graph.tokens = 5;
+    graph.ring = false;
+    graph.steps = {
+        LinearStep(5, 12, 12, 12),
+        LinearStep(5, 700, 650, 700),
+        // The last start that fits is kSeq - 5: two rows past it is clamped.
+        LinearStep(5, kSeq - 3, kSeq - 3, kSeq - 5),
+    };
+    graphs.emplace_back("verify, linear", graph);
+  }
+  return graphs;
+}
+
+TEST(TensorRtGraphBuilderTest, FusedKvWriteMatchesSeparateCacheUpdate) {
+  // The plugin of odml.qkv_norm_rope writes the keys and values into the
+  // caches itself (LITERT_NVIDIA_TENSORRT_FUSE_KV_WRITE, on by default): the
+  // caches and what the attention reads from them are, at every step and
+  // byte for byte, what the engine with the update as a layer of its own
+  // (=0) leaves.
+  for (const auto& [name, graph] : FusedKvWriteGraphs()) {
+    SCOPED_TRACE(name);
+    QkvCacheUpdateRun fused;
+    QkvCacheUpdateRun separate;
+    {
+      ScopedTestEnv env("LITERT_NVIDIA_TENSORRT_FUSE_KV_WRITE", nullptr);
+      fused = RunQkvCacheUpdateGraph(graph);
+    }
+    {
+      ScopedTestEnv env("LITERT_NVIDIA_TENSORRT_FUSE_KV_WRITE", "0");
+      separate = RunQkvCacheUpdateGraph(graph);
+    }
+    ExpectSameSteps(fused, separate);
+    // The two engines do differ: only one has a layer for the update.
+    EXPECT_FALSE(HasCacheUpdateLayer(fused)) << fused.layers;
+    EXPECT_TRUE(HasCacheUpdateLayer(separate)) << separate.layers;
+    // And the steps did write: the caches changed.
+    if (fused.ran && fused.k_steps.size() >= 2) {
+      EXPECT_FALSE(fused.k_steps.front() == fused.k_steps.back());
+      EXPECT_FALSE(fused.v_steps.front() == fused.v_steps.back());
+    }
+  }
+}
+
+TEST(TensorRtGraphBuilderTest, FusedKvWriteLeavesTheUpdateWithoutALayer) {
+  ScopedTestEnv fuse_env("LITERT_NVIDIA_TENSORRT_FUSE_KV_WRITE", nullptr);
+  ScopedTestEnv slots_env("LITERT_NVIDIA_DISPATCH_SLOTS", nullptr);
+  const auto graphs = FusedKvWriteGraphs();
+  // Fused: the engine has neither the in-place cache update plugin nor a
+  // native update (no output aliased by TensorRT), and both cache outputs
+  // are states the QkvNormRope plugin updates in place of the cache inputs,
+  // the value cache held as rows.
+  for (const auto& [name, graph] : graphs) {
+    SCOPED_TRACE(name);
+    const QkvCacheUpdateRun run = RunQkvCacheUpdateGraph(graph);
+    ASSERT_TRUE(run.ran);
+    EXPECT_NE(run.layers.find("cuda_qkv_norm_rope"), std::string::npos)
+        << run.layers;
+    EXPECT_EQ(run.layers.find("cache_update_in_place"), std::string::npos)
+        << run.layers;
+    EXPECT_TRUE(run.aliased_k.empty()) << run.aliased_k;
+    EXPECT_TRUE(run.aliased_v.empty()) << run.aliased_v;
+    EXPECT_EQ(litert::nvidia::InPlaceStateInput(run.k_out_name),
+              run.k_cache_input)
+        << run.k_out_name;
+    EXPECT_EQ(litert::nvidia::InPlaceStateInput(run.v_out_name),
+              run.v_cache_input)
+        << run.v_out_name;
+    EXPECT_TRUE(litert::nvidia::IsTransposedValueCacheTensor(run.v_out_name))
+        << run.v_out_name;
+  }
+
+  // Declined: the engine is the one built with the fusion off, the update a
+  // layer of its own, and leaves the same bytes.
+  const auto expect_declined = [](const QkvCacheUpdateGraph& graph) {
+    const QkvCacheUpdateRun on = RunQkvCacheUpdateGraph(graph);
+    QkvCacheUpdateRun off;
+    {
+      ScopedTestEnv env("LITERT_NVIDIA_TENSORRT_FUSE_KV_WRITE", "0");
+      off = RunQkvCacheUpdateGraph(graph);
+    }
+    ExpectSameSteps(on, off);
+    EXPECT_TRUE(HasCacheUpdateLayer(on)) << on.layers;
+    EXPECT_TRUE(HasCacheUpdateLayer(off)) << off.layers;
+    EXPECT_EQ(on.layers.find("cache_update_in_place") != std::string::npos,
+              off.layers.find("cache_update_in_place") != std::string::npos);
+    EXPECT_EQ(on.aliased_k, off.aliased_k);
+    EXPECT_EQ(on.aliased_v, off.aliased_v);
+    EXPECT_EQ(on.k_out_name, off.k_out_name);
+    EXPECT_EQ(on.v_out_name, off.v_out_name);
+  };
+  {
+    // Batched slot engines are requested: their twins are of the plugin
+    // without the caches and of the native update.
+    ScopedTestEnv env("LITERT_NVIDIA_DISPATCH_SLOTS", "2");
+    for (const auto& [name, graph] : graphs) {
+      SCOPED_TRACE(::testing::Message() << "slots, " << name);
+      expect_declined(graph);
+    }
+  }
+  {
+    // The keys and values have a second reader, so they must exist as
+    // tensors.
+    SCOPED_TRACE("second reader of the keys and values");
+    QkvCacheUpdateGraph graph;
+    graph.tokens = 5;
+    graph.ring = true;
+    graph.second_kv_reader = true;
+    graph.steps = {RingStep(12, 5), RingStep(2 * kQkvCacheUpdateSeq - 3, 2)};
+    expect_declined(graph);
   }
 }
 
