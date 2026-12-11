@@ -36,6 +36,7 @@ py_test(
     name = "flatbuffer_utils_test",
     srcs = ["flatbuffer_utils_test.py"],
     tags = ["no_oss"],
+    # copybara:uncomment type_checking = False,
     deps = [
         ":flatbuffer_utils",
         "@absl_py//absl/testing:absltest",
@@ -60,6 +61,7 @@ py_test(
         "//litert:windows": ["@platforms//:incompatible"],
         "//conditions:default": [],
     }),
+    # copybara:uncomment type_checking = False,
     deps = [
         ":mmap_utils",
         # Dependency placeholder: gfile,
@@ -82,6 +84,7 @@ py_library(
 py_test(
     name = "benchmark_litert_model_test",
     srcs = ["benchmark_litert_model_test.py"],
+    # copybara:uncomment type_checking = False,
     deps = [
         ":benchmark_litert_model",
         "//litert/python/litert_wrapper/compiled_model_wrapper:options",

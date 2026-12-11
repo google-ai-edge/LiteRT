@@ -114,6 +114,7 @@ py_library(
         "qualcomm_options.py",
     ],
     # copybara:uncomment strict_deps = False,
+    # copybara:uncomment type_checking = False,
     visibility = ["//visibility:public"],
 )
 
@@ -132,6 +133,7 @@ py_library(
         "qualcomm_options.py",
     ],
     # copybara:uncomment strict_deps = False,
+    # copybara:uncomment type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":_pywrap_litert_compiled_model_wrapper",
@@ -176,6 +178,7 @@ cc_test(
 #     name = "apple_coreai_options_test",
 #     srcs = ["apple_coreai_options_test.py"],
 #     data = ["//litert/test:testdata/add_simple.tflite"],
+#     # copybara:uncomment type_checking = False,
 #     deps = [
 #         ":_pywrap_litert_compiled_model_wrapper",
 #         ":compiled_model",
@@ -191,6 +194,7 @@ cc_test(
 #     tags = [
 #         "no_oss",  # TODO(b/190842754): Enable test in OSS.
 #     ],
+#     # copybara:uncomment type_checking = False,
 #     deps = [
 #         ":_pywrap_litert_compiled_model_wrapper",
 #         ":compiled_model",
