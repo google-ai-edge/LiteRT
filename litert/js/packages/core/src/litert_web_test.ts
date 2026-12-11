@@ -14,9 +14,10 @@
  * limitations under the License.
  */
 
-import {abs, add, argMax, author, AuthoredModel, avgPool2d, batchMatMul, cast, ceil, CompiledModel, concat, conv2d, cos, cumsum, depthToSpace, depthwiseConv2d, div, elu, embeddingLookup, Environment, equal, exp, expandDims, floor, floorDiv, floorMod, fullyConnected, gather, gatherNd, gelu, greater, greaterEqual, hardSwish, identity, initFromWasmModule, leakyRelu, less, lessEqual, LiteRt, loadAndCompile, loadLiteRt, type LoadLiteRtOptions, loadModelAndWeights, log, logicalAnd, logicalNot, logicalOr, logistic, logSoftmax, maximum, maxPool2d, mean, minimum, mul, neg, nonMaxSuppression, notEqual, oneHot, pack, pad, pow, reduceMax, relu, relu6, reshape, resizeBilinear, resizeNearestNeighbor, reverse, round, rsqrt, select, sin, slice, softmax, spaceToDepth, split, sqrt, squeeze, sub, sum, supportsFeature, tanh, Tensor, TensorBufferType, tile, topK, transpose, transposeConv2d, type TypedArray, unloadLiteRt, unpack} from '@litertjs/core';
+import {abs, add, argMax, author, AuthoredModel, avgPool2d, batchMatMul, cast, ceil, CompiledModel, concat, conv2d, cos, cumsum, depthToSpace, depthwiseConv2d, div, elu, embeddingLookup, Environment, equal, exp, expandDims, floor, floorDiv, floorMod, fromPixels, fullyConnected, gather, gatherNd, gelu, greater, greaterEqual, hardSwish, identity, imageToTensor, initFromWasmModule, leakyRelu, less, lessEqual, LiteRt, loadAndCompile, loadLiteRt, type LoadLiteRtOptions, loadModelAndWeights, log, logicalAnd, logicalNot, logicalOr, logistic, logSoftmax, maximum, maxPool2d, mean, minimum, mul, neg, nonMaxSuppression, notEqual, oneHot, pack, pad, pow, readAll, reduceMax, relu, relu6, renderTensorToCanvas, reshape, resizeBilinear, resizeNearestNeighbor, reverse, round, rsqrt, select, sin, slice, softmax, spaceToDepth, split, sqrt, squeeze, sub, sum, supportsFeature, tanh, Tensor, TensorBufferType, tile, topK, transpose, transposeConv2d, type TypedArray, unloadLiteRt, unpack} from '@litertjs/core';
 // Placeholder for internal dependency on trusted resource url
 import {type BigIntTypedArray, type NumberTypedArray} from './datatypes';
+import {alignTo4} from './image_utils';
 import {unwrapWasmResult} from './wasm_binding_types';
 
 declare global {
@@ -4641,6 +4642,764 @@ describe('LiteRt', () => {
       });
     });
   });
+
+  describe('fromPixels / imageToTensor and tensorToImageData', () => {
+      beforeAll(async () => {
+        await resetLiteRt(true, {threads: false});
+      });
+
+      function createTestImageData(width: number, height: number): ImageData {
+        const rgba = new Uint8ClampedArray(width * height * 4);
+        for (let y = 0; y < height; ++y) {
+          for (let x = 0; x < width; ++x) {
+            const idx = (y * width + x) * 4;
+            rgba[idx] = (x * 53 + y * 19 + 10) & 0xff;
+            rgba[idx + 1] = (x * 31 + y * 71 + 40) & 0xff;
+            rgba[idx + 2] = (x * 97 + y * 13 + 80) & 0xff;
+            rgba[idx + 3] = 255;
+          }
+        }
+        return new ImageData(rgba, width, height);
+      }
+
+      function createTestCanvas(
+        imageData: ImageData,
+      ): HTMLCanvasElement {
+        const canvas = document.createElement('canvas');
+        canvas.width = imageData.width;
+        canvas.height = imageData.height;
+        const ctx = canvas.getContext('2d')!;
+        ctx.putImageData(imageData, 0, 0);
+        return canvas;
+      }
+
+      for (const accelerator of ['wasm', 'webgpu'] as const) {
+        it(`ingests ImageData, HTMLCanvasElement, OffscreenCanvas, and ImageBitmap into uint8 RGB/RGBA on ${accelerator}`, async () => {
+          // Use 3x3 so 3x3x3 = 27 bytes (non-multiple of 4) tests uint8 3-ch packing.
+          const imgData = createTestImageData(3, 3);
+          const canvas = createTestCanvas(imgData);
+          const offscreen = new OffscreenCanvas(3, 3);
+          offscreen.getContext('2d')!.putImageData(imgData, 0, 0);
+          const bitmap = await createImageBitmap(imgData);
+
+          const expectedRgb: number[] = [];
+          const expectedRgba: number[] = [];
+          for (let i = 0; i < 9; ++i) {
+            expectedRgb.push(
+              imgData.data[i * 4],
+              imgData.data[i * 4 + 1],
+              imgData.data[i * 4 + 2],
+            );
+            expectedRgba.push(
+              imgData.data[i * 4],
+              imgData.data[i * 4 + 1],
+              imgData.data[i * 4 + 2],
+              imgData.data[i * 4 + 3],
+            );
+          }
+
+          for (const src of [imgData, canvas, offscreen, bitmap]) {
+            const rgbTensor = fromPixels(src, {
+              accelerator,
+              numChannels: 3,
+              dtype: 'uint8',
+            });
+            expect(rgbTensor.accelerator).toBe(accelerator);
+            expect(rgbTensor.dtype).toBe('uint8');
+            expect(rgbTensor.shape).toEqual([3, 3, 3]);
+            expect(Array.from(await rgbTensor.data())).toEqual(expectedRgb);
+            rgbTensor.delete();
+
+            const rgbaTensor = Tensor.fromPixels(src, {
+              accelerator,
+              channels: 'rgba',
+              dtype: 'uint8',
+            });
+            expect(rgbaTensor.accelerator).toBe(accelerator);
+            expect(rgbaTensor.dtype).toBe('uint8');
+            expect(rgbaTensor.shape).toEqual([3, 3, 4]);
+            expect(Array.from(await rgbaTensor.data())).toEqual(expectedRgba);
+            rgbaTensor.delete();
+          }
+          bitmap.close();
+        });
+
+        it(`supports float32 (0..255 and normalized 0..1), expandBatch, and flipY on ${accelerator}`, async () => {
+          const imgData = createTestImageData(2, 3);
+          const canvas = createTestCanvas(imgData);
+
+          const f32Tensor = imageToTensor(canvas, {
+            accelerator,
+            dtype: 'float32',
+            numChannels: 3,
+            expandBatch: true,
+            flipY: true,
+          });
+          expect(f32Tensor.accelerator).toBe(accelerator);
+          expect(f32Tensor.dtype).toBe('float32');
+          expect(f32Tensor.shape).toEqual([1, 3, 2, 3]);
+
+          const expectedFlipped: number[] = [];
+          for (let y = 2; y >= 0; --y) {
+            for (let x = 0; x < 2; ++x) {
+              const base = (y * 2 + x) * 4;
+              expectedFlipped.push(
+                imgData.data[base],
+                imgData.data[base + 1],
+                imgData.data[base + 2],
+              );
+            }
+          }
+          const actual = Array.from(await f32Tensor.data());
+          expect(actual).toEqual(expectedFlipped);
+          f32Tensor.delete();
+
+          const normTensor = fromPixels(canvas, {
+            accelerator,
+            dtype: 'float32',
+            normalize: true,
+            numChannels: 3,
+          });
+          const normData = Array.from(await normTensor.data());
+          for (let i = 0; i < 6; ++i) {
+            for (let c = 0; c < 3; ++c) {
+              expect(normData[i * 3 + c]).toBeCloseTo(
+                imgData.data[i * 4 + c] / 255.0,
+                5,
+              );
+            }
+          }
+          normTensor.delete();
+        });
+
+        it(`supports resizeTo with nearest and bilinear interpolation on ${accelerator}`, async () => {
+          const imgData = createTestImageData(4, 4);
+          const canvas = createTestCanvas(imgData);
+
+          const nearestGpuOrWasm = fromPixels(canvas, {
+            accelerator,
+            dtype: 'float32',
+            resizeTo: [2, 2],
+            interpolation: 'nearest',
+          });
+          const nearestRef = fromPixels(imgData, {
+            accelerator: 'wasm',
+            dtype: 'float32',
+            resizeTo: [2, 2],
+            interpolation: 'nearest',
+          });
+          expect(nearestGpuOrWasm.shape).toEqual([2, 2, 3]);
+          expect(Array.from(await nearestGpuOrWasm.data())).toEqual(
+            Array.from(await nearestRef.data()),
+          );
+          nearestGpuOrWasm.delete();
+          nearestRef.delete();
+
+          const bilinearOut = fromPixels(canvas, {
+            accelerator,
+            dtype: 'float32',
+            resizeTo: {height: 3, width: 3},
+            interpolation: 'bilinear',
+          });
+          const bilinearRef = fromPixels(imgData, {
+            accelerator: 'wasm',
+            dtype: 'float32',
+            resizeTo: {height: 3, width: 3},
+            interpolation: 'bilinear',
+          });
+          expect(bilinearOut.shape).toEqual([3, 3, 3]);
+          const actualBilinear = Array.from(await bilinearOut.data()).map(
+            Number,
+          );
+          const expectedBilinear = Array.from(await bilinearRef.data()).map(
+            Number,
+          );
+          for (let i = 0; i < actualBilinear.length; ++i) {
+            expect(actualBilinear[i]).toBeCloseTo(expectedBilinear[i], 3);
+          }
+          bilinearOut.delete();
+          bilinearRef.delete();
+        });
+
+        it(`feeds ingested Tensor directly into an AuthoredModel and converts back via tensorToImageData / renderTensorToCanvas on ${accelerator}`, async () => {
+          const imgData = createTestImageData(4, 4);
+          const canvas = createTestCanvas(imgData);
+
+          const gpuOrWasmInput = fromPixels(canvas, {
+            accelerator,
+            dtype: 'float32',
+            numChannels: 3,
+            expandBatch: true,
+          });
+          expect(gpuOrWasmInput.accelerator).toBe(accelerator);
+
+          const identityModel = author(
+            (x: Tensor) => x.identity(),
+            {accelerator},
+          );
+          const warped = await identityModel.run(gpuOrWasmInput);
+          expect(warped.accelerator).toBe(accelerator);
+          expect(warped.shape).toEqual([1, 4, 4, 3]);
+
+          const outImageData = await warped.toImageData({scale255: false});
+          expect(outImageData.width).toBe(4);
+          expect(outImageData.height).toBe(4);
+          expect(Array.from(outImageData.data)).toEqual(
+            Array.from(imgData.data),
+          );
+
+          const dstCanvas = document.createElement('canvas');
+          await renderTensorToCanvas(warped, dstCanvas, {scale255: false});
+          expect(dstCanvas.width).toBe(4);
+          expect(dstCanvas.height).toBe(4);
+          const readBack = dstCanvas
+            .getContext('2d')!
+            .getImageData(0, 0, 4, 4);
+          expect(Array.from(readBack.data)).toEqual(Array.from(imgData.data));
+
+          gpuOrWasmInput.delete();
+          warped.delete();
+          identityModel.delete();
+        });
+
+        it(`supports in-place tensor.updateData and batched readAll on ${accelerator}`, async () => {
+          const base = Tensor.fromTypedArray(
+            new Float32Array([1, 2, 3, 4]),
+            [2, 2],
+          );
+          const t =
+            accelerator === 'webgpu' ? await base.moveTo('webgpu') : base;
+
+          const model = author(
+            (x: Tensor) => [x.add(10), x.mul(2), x.cast('int32')],
+            {accelerator},
+          );
+
+          const [outAdd1, outMul1, outInt1] = await model.run(t);
+          const [arrAdd1, arrMul1, arrInt1] = await readAll([
+            outAdd1,
+            outMul1,
+            outInt1,
+          ]);
+          expect(Array.from(arrAdd1)).toEqual([11, 12, 13, 14]);
+          expect(Array.from(arrMul1)).toEqual([2, 4, 6, 8]);
+          expect(Array.from(arrInt1)).toEqual([1, 2, 3, 4]);
+          outAdd1.delete();
+          outMul1.delete();
+          outInt1.delete();
+
+          // Update t in-place without reallocating GPUBuffer / LiteRtTensorHandle.
+          t.updateData(new Float32Array([5, 6, 7, 8]));
+          const [outAdd2, outMul2, outInt2] = await model.run(t);
+          const [arrAdd2, arrMul2, arrInt2] = await Tensor.readAll([
+            outAdd2,
+            outMul2,
+            outInt2,
+          ]);
+          expect(Array.from(arrAdd2)).toEqual([15, 16, 17, 18]);
+          expect(Array.from(arrMul2)).toEqual([10, 12, 14, 16]);
+          expect(Array.from(arrInt2)).toEqual([5, 6, 7, 8]);
+          outAdd2.delete();
+          outMul2.delete();
+          outInt2.delete();
+
+          if (accelerator === 'webgpu') {
+            // If command encoding throws synchronously, readAll must still
+            // release the cached staging buffer so subsequent calls reuse it.
+            const device = t.environment!.webGpuDevice!;
+            const encoderSpy = spyOn(
+              device,
+              'createCommandEncoder',
+            ).and.throwError('simulated encoder error');
+            await expectAsync(readAll([t])).toBeRejectedWithError(
+              /simulated encoder error/,
+            );
+            encoderSpy.and.callThrough();
+
+            const createBufferSpy = spyOn(device, 'createBuffer').and.callThrough();
+            const [arrRecovered] = await readAll([t]);
+            expect(Array.from(arrRecovered)).toEqual([5, 6, 7, 8]);
+            expect(createBufferSpy).not.toHaveBeenCalled();
+          }
+
+          t.delete();
+          model.delete();
+        });
+
+        it(`validates dtype compatibility in updateData on ${accelerator}`, async () => {
+          const baseF32 = Tensor.fromTypedArray(
+            new Float32Array([1, 2, 3, 4]),
+            [2, 2],
+          );
+          const f32 =
+            accelerator === 'webgpu' ? await baseF32.moveTo('webgpu') : baseF32;
+          expect(() => f32.updateData(new Int32Array([1, 2, 3, 4]))).toThrowError(
+            /not compatible with tensor dtype 'float32'/,
+          );
+          f32.delete();
+
+          const baseU8 = Tensor.fromTypedArray(
+            new Uint8Array([1, 2, 3, 4]),
+            [2, 2],
+          );
+          const u8 =
+            accelerator === 'webgpu' ? await baseU8.moveTo('webgpu') : baseU8;
+          u8.updateData(new Uint8ClampedArray([10, 20, 30, 40]));
+          expect(Array.from(await u8.data())).toEqual([10, 20, 30, 40]);
+          expect(() => u8.updateData(new Int8Array([1, 2, 3, 4]))).toThrowError(
+            /not compatible with tensor dtype 'uint8'/,
+          );
+          u8.delete();
+        });
+
+        it(`validates raw pixel channel count and buffer length in fromPixels on ${accelerator}`, () => {
+          expect(() =>
+            fromPixels(
+              {
+                data: new Uint8Array(2 * 2 * 2),
+                width: 2,
+                height: 2,
+                channels: 2 as unknown as 3 | 4,
+              },
+              {accelerator},
+            ),
+          ).toThrowError(/raw input channels must be 3 or 4/);
+
+          expect(() =>
+            fromPixels(
+              {
+                data: new Uint8Array(2 * 2 * 4 - 1),
+                width: 2,
+                height: 2,
+                channels: 4,
+              },
+              {accelerator},
+            ),
+          ).toThrowError(/smaller than 2x2x4/);
+
+          expect(() =>
+            fromPixels(
+              {
+                data: new Uint8Array(2 * 2 * 3 - 1),
+                width: 2,
+                height: 2,
+                channels: 3,
+              },
+              {accelerator},
+            ),
+          ).toThrowError(/smaller than 2x2x3/);
+        });
+
+        it(`supports updateData on non-4-byte-aligned and 0-element tensors and readAll on 0-element tensors on ${accelerator}`, async () => {
+          // 3x3x3 uint8 = 27 bytes (not a multiple of 4; WebGPU buffer is 28 bytes).
+          const imgData = createTestImageData(3, 3);
+          const unaligned = fromPixels(imgData, {
+            accelerator,
+            numChannels: 3,
+            dtype: 'uint8',
+          });
+          const updatedBytes = new Uint8Array(27);
+          for (let i = 0; i < 27; ++i) {
+            updatedBytes[i] = (i * 7 + 3) & 0xff;
+          }
+          unaligned.updateData(updatedBytes);
+          expect(Array.from(await unaligned.data())).toEqual(
+            Array.from(updatedBytes),
+          );
+          const [batchedUnaligned] = await readAll([unaligned]);
+          expect(Array.from(batchedUnaligned)).toEqual(
+            Array.from(updatedBytes),
+          );
+          unaligned.delete();
+
+          // 0-element tensor: updateData and readAll short-circuit cleanly.
+          const baseEmpty = Tensor.fromTypedArray(new Float32Array(0), [0]);
+          const empty =
+            accelerator === 'webgpu'
+              ? await baseEmpty.moveTo('webgpu')
+              : baseEmpty;
+          empty.updateData(new Float32Array(0));
+          const [emptyRead] = await readAll([empty]);
+          expect(emptyRead instanceof Float32Array).toBeTrue();
+          expect(emptyRead.length).toBe(0);
+          empty.delete();
+        });
+
+        it(`supports Float32Array and 3-channel RawPixelData in fromPixels on ${accelerator}`, async () => {
+          const rgbU8 = new Uint8Array([
+            10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120,
+          ]);
+          const u8FromRgb3 = fromPixels(
+            {data: rgbU8, width: 2, height: 2, channels: 3},
+            {accelerator, numChannels: 3, dtype: 'uint8'},
+          );
+          expect(u8FromRgb3.shape).toEqual([2, 2, 3]);
+          expect(Array.from(await u8FromRgb3.data())).toEqual(
+            Array.from(rgbU8),
+          );
+          u8FromRgb3.delete();
+
+          const rgbaFromRgb3 = fromPixels(
+            {data: rgbU8, width: 2, height: 2, channels: 3},
+            {accelerator, numChannels: 4, dtype: 'uint8'},
+          );
+          expect(rgbaFromRgb3.shape).toEqual([2, 2, 4]);
+          expect(Array.from(await rgbaFromRgb3.data())).toEqual([
+            10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120,
+            255,
+          ]);
+          rgbaFromRgb3.delete();
+
+          const rgbF32 = new Float32Array([
+            12.5, 25.5, 50.0, 100.25, 150.75, 200.0, 255.0, 0.0, 64.5, 128.0,
+            192.5, 240.0,
+          ]);
+          const f32FromRaw = fromPixels(
+            {data: rgbF32, width: 2, height: 2, channels: 3},
+            {accelerator, numChannels: 3, dtype: 'float32'},
+          );
+          expect(f32FromRaw.accelerator).toBe(accelerator);
+          expect(f32FromRaw.shape).toEqual([2, 2, 3]);
+          expect(Array.from(await f32FromRaw.data())).toEqual(
+            Array.from(rgbF32),
+          );
+          f32FromRaw.delete();
+
+          const u8FromRawF32 = fromPixels(
+            {data: rgbF32, width: 2, height: 2, channels: 3},
+            {accelerator, numChannels: 3, dtype: 'uint8'},
+          );
+          expect(u8FromRawF32.accelerator).toBe(accelerator);
+          expect(Array.from(await u8FromRawF32.data())).toEqual(
+            Array.from(rgbF32).map((v) =>
+              Math.min(255, Math.max(0, Math.floor(v + 0.5))),
+            ),
+          );
+          u8FromRawF32.delete();
+        });
+
+        it(`supports resizeTo with uint8 and flipY on ${accelerator}`, async () => {
+          const imgData = createTestImageData(4, 4);
+          const canvas = createTestCanvas(imgData);
+
+          for (const interpolation of ['nearest', 'bilinear'] as const) {
+            const out = fromPixels(canvas, {
+              accelerator,
+              dtype: 'uint8',
+              numChannels: 3,
+              resizeTo: [3, 3],
+              interpolation,
+              flipY: true,
+            });
+            const ref = fromPixels(imgData, {
+              accelerator: 'wasm',
+              dtype: 'uint8',
+              numChannels: 3,
+              resizeTo: [3, 3],
+              interpolation,
+              flipY: true,
+            });
+            expect(out.shape).toEqual([3, 3, 3]);
+            expect(out.dtype).toBe('uint8');
+            const actual = Array.from(await out.data()).map(Number);
+            const expected = Array.from(await ref.data()).map(Number);
+            for (let i = 0; i < actual.length; ++i) {
+              if (interpolation === 'nearest') {
+                expect(actual[i]).toBe(expected[i]);
+              } else {
+                expect(Math.abs(actual[i] - expected[i])).toBeLessThanOrEqual(
+                  1,
+                );
+              }
+            }
+            out.delete();
+            ref.delete();
+          }
+        });
+
+        it(`supports concurrent readAll calls on ${accelerator}`, async () => {
+          const baseA = Tensor.fromTypedArray(
+            new Float32Array([1, 2, 3, 4]),
+            [4],
+          );
+          const baseB = Tensor.fromTypedArray(
+            new Float32Array([10, 20, 30, 40, 50, 60]),
+            [6],
+          );
+          const tA =
+            accelerator === 'webgpu' ? await baseA.moveTo('webgpu') : baseA;
+          const tB =
+            accelerator === 'webgpu' ? await baseB.moveTo('webgpu') : baseB;
+
+          const [[resA], [resB]] = await Promise.all([
+            readAll([tA]),
+            readAll([tB]),
+          ]);
+          expect(Array.from(resA)).toEqual([1, 2, 3, 4]);
+          expect(Array.from(resB)).toEqual([10, 20, 30, 40, 50, 60]);
+          tA.delete();
+          tB.delete();
+        });
+
+        it(`validates safe-integer dimensions, accelerator, and tensorToImageData shape on ${accelerator}`, async () => {
+          expect(() =>
+            fromPixels(
+              {
+                data: new Uint8Array(16),
+                width: 1e10,
+                height: 1e-10,
+                channels: 4,
+              },
+              {accelerator},
+            ),
+          ).toThrowError(/positive safe integers/);
+
+          expect(() =>
+            fromPixels(
+              {
+                data: new Uint8Array(16),
+                width: 2.5,
+                height: 2,
+                channels: 4,
+              },
+              {accelerator},
+            ),
+          ).toThrowError(/positive safe integers/);
+
+          const imgData = createTestImageData(2, 2);
+          expect(() =>
+            fromPixels(imgData, {
+              accelerator,
+              resizeTo: [1.5, 2],
+            }),
+          ).toThrowError(/positive safe integers/);
+
+          expect(() =>
+            fromPixels(imgData, {
+              accelerator,
+              resizeTo: [1e9, 1e9],
+            }),
+          ).toThrowError(/exceeds safe integer limits/);
+
+          expect(() =>
+            fromPixels(imgData, {
+              accelerator: 'webgl' as unknown as 'wasm',
+            }),
+          ).toThrowError(/accelerator must be 'webgpu' or 'wasm'/);
+
+          // tensorToImageData must validate shape/channels before reading back.
+          const baseInvalid = Tensor.fromTypedArray(
+            new Float32Array([1, 2, 3, 4]),
+            [2, 2],
+          );
+          const invalid =
+            accelerator === 'webgpu'
+              ? await baseInvalid.moveTo('webgpu')
+              : baseInvalid;
+          const dataSpy = spyOn(invalid, 'data').and.callThrough();
+          await expectAsync(invalid.toImageData()).toBeRejectedWithError(
+            /expected tensor of shape \[H, W, C\] or \[1, H, W, C\]/,
+          );
+          expect(dataSpy).not.toHaveBeenCalled();
+          invalid.delete();
+        });
+      }
+
+      it('alignTo4 uses safe integer math above 2 GiB', () => {
+        expect(alignTo4(0)).toBe(4);
+        expect(alignTo4(1)).toBe(4);
+        expect(alignTo4(27)).toBe(28);
+        expect(alignTo4(0x80000001)).toBe(0x80000004);
+        expect(() => alignTo4(-1)).toThrowError(/non-negative safe integer/);
+        expect(() => alignTo4(1.5)).toThrowError(/non-negative safe integer/);
+      });
+
+      it('validates WebGPU buffer usage in updateData/readAll, preserves cache on createBuffer error, and checks device.limits before GPU allocation', async () => {
+        const env = liteRt.getDefaultEnvironment();
+        const device = env.webGpuDevice!;
+
+        // Missing COPY_DST on updateData.
+        const noCopyDstBuf = device.createBuffer({
+          size: 16,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+        });
+        const noCopyDstTensor = new Tensor(
+          noCopyDstBuf,
+          [4],
+          'float32',
+          env,
+          () => {
+            noCopyDstBuf.destroy();
+          },
+        );
+        expect(() =>
+          noCopyDstTensor.updateData(new Float32Array([1, 2, 3, 4])),
+        ).toThrowError(/COPY_DST/);
+        noCopyDstTensor.delete();
+
+        // Missing COPY_SRC on readAll.
+        const noCopySrcBuf = device.createBuffer({
+          size: 16,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        });
+        const noCopySrcTensor = new Tensor(
+          noCopySrcBuf,
+          [4],
+          'float32',
+          env,
+          () => {
+            noCopySrcBuf.destroy();
+          },
+        );
+        await expectAsync(readAll([noCopySrcTensor])).toBeRejectedWithError(
+          /COPY_SRC/,
+        );
+        noCopySrcTensor.delete();
+
+        // Growing staging buffer failure must not destroy the previously cached buffer.
+        const small = await Tensor.fromTypedArray(
+          new Float32Array([1, 2, 3, 4]),
+          [4],
+        ).moveTo('webgpu');
+        expect(Array.from((await readAll([small]))[0])).toEqual([1, 2, 3, 4]);
+
+        const big = await Tensor.fromTypedArray(
+          new Float32Array(2048),
+          [2048],
+        ).moveTo('webgpu');
+        const createBufSpy = spyOn(device, 'createBuffer').and.throwError(
+          'simulated alloc failure',
+        );
+        await expectAsync(readAll([big])).toBeRejectedWithError(
+          /simulated alloc failure/,
+        );
+        expect(createBufSpy).toHaveBeenCalled();
+        createBufSpy.calls.reset();
+        createBufSpy.and.callThrough();
+        // Subsequent small readAll still reuses the intact cached buffer.
+        expect(Array.from((await readAll([small]))[0])).toEqual([1, 2, 3, 4]);
+        expect(createBufSpy).not.toHaveBeenCalled();
+
+        // If stagingBuffer.unmap() throws in finally, releaseStaging must still
+        // run so subsequent readAll calls reuse the cached staging buffer.
+        let throwUnmapOnce = true;
+        const origUnmap = GPUBuffer.prototype.unmap;
+        spyOn(GPUBuffer.prototype, 'unmap').and.callFake(function (
+          this: GPUBuffer,
+        ) {
+          if (throwUnmapOnce) {
+            throwUnmapOnce = false;
+            origUnmap.call(this);
+            throw new Error('simulated unmap error');
+          }
+          return origUnmap.call(this);
+        });
+        await expectAsync(readAll([small])).toBeRejectedWithError(
+          /simulated unmap error/,
+        );
+        createBufSpy.calls.reset();
+        expect(Array.from((await readAll([small]))[0])).toEqual([1, 2, 3, 4]);
+        expect(createBufSpy).not.toHaveBeenCalled();
+
+        // cpuTensorToGpuTensor destroys the allocated buffer if writeBuffer throws.
+        const cpuT = Tensor.fromTypedArray(new Float32Array([1, 2, 3, 4]), [4]);
+        const destroySpy = spyOn(GPUBuffer.prototype, 'destroy').and.callThrough();
+        const writeBufSpy = spyOn(device.queue, 'writeBuffer').and.throwError(
+          'simulated writeBuffer error',
+        );
+        await expectAsync(cpuT.copyTo('webgpu')).toBeRejectedWithError(
+          /simulated writeBuffer error/,
+        );
+        expect(destroySpy).toHaveBeenCalled();
+        writeBufSpy.and.callThrough();
+        cpuT.delete();
+
+        small.delete();
+        big.delete();
+
+        // device.limits validation before allocating GPU resources.
+        const createTexSpy = spyOn(device, 'createTexture').and.callThrough();
+        const overMaxTex = device.limits.maxTextureDimension2D + 1;
+        expect(() =>
+          fromPixels(
+            {
+              data: new Uint8Array(overMaxTex * 4),
+              width: overMaxTex,
+              height: 1,
+              channels: 4,
+            },
+            {accelerator: 'webgpu'},
+          ),
+        ).toThrowError(/maxTextureDimension2D/);
+        expect(createTexSpy).not.toHaveBeenCalled();
+
+        const tinyImg = createTestImageData(2, 2);
+        const overDim = Math.ceil(
+          Math.sqrt(device.limits.maxStorageBufferBindingSize / 12) + 1,
+        );
+        expect(() =>
+          fromPixels(tinyImg, {
+            accelerator: 'webgpu',
+            dtype: 'float32',
+            numChannels: 3,
+            resizeTo: [overDim, overDim],
+          }),
+        ).toThrowError(/maxStorageBufferBindingSize|maxBufferSize|u32/);
+        expect(createTexSpy).not.toHaveBeenCalled();
+      });
+
+      it('resets cached CPU 2D canvas after a draw/getImageData SecurityError', async () => {
+        const imgData = createTestImageData(2, 2);
+        const canvas = createTestCanvas(imgData);
+
+        const proto =
+          typeof OffscreenCanvasRenderingContext2D !== 'undefined'
+            ? OffscreenCanvasRenderingContext2D.prototype
+            : CanvasRenderingContext2D.prototype;
+        const seenCanvases: Array<OffscreenCanvas | HTMLCanvasElement> = [];
+        let callCount = 0;
+        const origGetImageData = proto.getImageData;
+        spyOn(proto, 'getImageData').and.callFake(function (
+          this: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D,
+          sx: number,
+          sy: number,
+          sw: number,
+          sh: number,
+        ) {
+          seenCanvases.push(this.canvas);
+          callCount++;
+          if (callCount === 2) {
+            throw new DOMException(
+              'The canvas has been tainted by cross-origin data.',
+              'SecurityError',
+            );
+          }
+          return origGetImageData.call(this, sx, sy, sw, sh);
+        });
+
+        // Prime cached CPU canvas.
+        const initial = fromPixels(canvas, {accelerator: 'wasm'});
+        initial.delete();
+
+        expect(() => fromPixels(canvas, {accelerator: 'wasm'})).toThrowError(
+          /tainted/,
+        );
+
+        // Subsequent call must recover with a brand-new canvas and match pixels.
+        const recovered = fromPixels(canvas, {
+          accelerator: 'wasm',
+          numChannels: 4,
+          dtype: 'uint8',
+        });
+        expect(seenCanvases.length).toBe(3);
+        expect(seenCanvases[0]).toBe(seenCanvases[1]);
+        expect(seenCanvases[2]).not.toBe(seenCanvases[0]);
+        expect(Array.from(await recovered.data())).toEqual(
+          Array.from(imgData.data),
+        );
+        recovered.delete();
+      });
+    });
 });
 
 async function addTensors(a: Tensor, b: Tensor): Promise<Float32Array> {

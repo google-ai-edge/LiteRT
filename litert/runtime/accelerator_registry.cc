@@ -48,8 +48,8 @@ LITERT_NO_CFI_CHECK void AcceleratorRegistry::DestroyAccelerator(
   delete accelerator;
 }
 
-LITERT_NO_CFI_CHECK Expected<LiteRtAcceleratorT*>
-AcceleratorRegistry::RegisterAccelerator(Ptr accelerator) {
+Expected<LiteRtAcceleratorT*> AcceleratorRegistry::RegisterAccelerator(
+    Ptr accelerator) {
   LITERT_LOG(LITERT_INFO, "RegisterAccelerator: ptr=%p, name=%s",
              accelerator.get(), GetAcceleratorName(accelerator.get()));
   if (!accelerator) {
