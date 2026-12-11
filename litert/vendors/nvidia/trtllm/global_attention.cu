@@ -57,11 +57,33 @@ constexpr int kMinTiledRows = 128;
 // chunk - 1 of each of its 16 / chunk heads, in the order a launch over
 // those tokens alone holds them.
 struct RowTiles {
+  static constexpr bool kPadded = false;
   int tokens;
   int chunk_shift;
   __host__ __device__ int Row(int tile, int r) const {
     return (r >> chunk_shift) * tokens + (tile << chunk_shift) +
            (r & ((1 << chunk_shift) - 1));
+  }
+  __host__ __device__ bool Valid(int, int) const { return true; }
+};
+
+// The row tiles of any number of tokens per query head: the last tile's
+// tokens past `tokens` are pad rows, each a copy of its head's last token
+// (same query row, same mask row), so that a pad row reads nothing a real row
+// does not and changes no real row's result. Pad rows are never written.
+struct PaddedRowTiles {
+  static constexpr bool kPadded = true;
+  int tokens;
+  int chunk_shift;
+  __host__ __device__ int Token(int tile, int r) const {
+    return (tile << chunk_shift) + (r & ((1 << chunk_shift) - 1));
+  }
+  __host__ __device__ bool Valid(int tile, int r) const {
+    return Token(tile, r) < tokens;
+  }
+  __host__ __device__ int Row(int tile, int r) const {
+    const int token = Token(tile, r);
+    return (r >> chunk_shift) * tokens + (token < tokens ? token : tokens - 1);
   }
 };
 
@@ -187,6 +209,51 @@ __device__ __forceinline__ void InitializeRow(
   sum_s[tid] = 0.0f;
 }
 
+// InitializeRow for the 16 rows of a row tile by all the threads of a block:
+// the 16 threads of row tid / 16, whose mask row is `mask_row`, share the
+// segments of its summary, each loads its own up front and the half warp
+// reduces them, where InitializeRow's 16 threads each walk every segment in
+// turn while the block waits.
+__device__ __forceinline__ void InitializeRows(
+    int tid, int mask_row, const bool* mask, const int* summary, int segments,
+    int seq, int* first_s, int* end_s, float* max_s, float* sum_s) {
+  static_assert(kMaxSegments <= 64, "four segments per thread cover a row");
+  int first_masked = seq;
+  int visible_end = mask == nullptr ? seq : 0;
+  if (mask != nullptr) {
+    const int* entry =
+        summary + static_cast<size_t>(mask_row) * segments * 2;
+    int first[kMaxSegments / 16];
+    int end[kMaxSegments / 16];
+#pragma unroll
+    for (int n = 0; n < kMaxSegments / 16; ++n) {
+      // A segment past the last is the last again: the same minimum.
+      const int s = min((tid & 15) + 16 * n, segments - 1);
+      first[n] = entry[2 * s];
+      end[n] = entry[2 * s + 1];
+    }
+#pragma unroll
+    for (int n = 0; n < kMaxSegments / 16; ++n) {
+      first_masked = min(first_masked, first[n]);
+      visible_end = max(visible_end, end[n]);
+    }
+  }
+#pragma unroll
+  for (int offset = 8; offset > 0; offset >>= 1) {
+    first_masked =
+        min(first_masked, __shfl_xor_sync(0xffffffffu, first_masked, offset));
+    visible_end =
+        max(visible_end, __shfl_xor_sync(0xffffffffu, visible_end, offset));
+  }
+  if ((tid & 15) == 0) {
+    const int row = tid >> 4;
+    first_s[row] = first_masked;
+    end_s[row] = visible_end;
+    max_s[row] = -INFINITY;
+    sum_s[row] = 0.0f;
+  }
+}
+
 // Tiles [0, full_end) are visible to every row of the block; tiles from
 // tile_end on are visible to none. A row that sees no key takes the softmax
 // over the whole sequence (every score is `fill`), like the unfused graph.
@@ -222,9 +289,16 @@ __device__ __forceinline__ void TileRange(const int* first_s, const int* end_s,
 // four lanes of a group read 64 contiguous bytes per load), in the value
 // product the lanes of group g read dims 8g .. 8g + 7 of the warp's 64.
 //
+// With a `Layout` of PaddedRowTiles (StreamingAttentionKernelWide) the last
+// row tile may hold pad rows, which the block computes and does not write to
+// `out`, and the block's prologue has no loop a thread walks alone: the rows'
+// mask summaries are reduced by all threads and the query rows are staged by
+// loads issued together. The key tiles' operations are RowTiles' ones.
+//
 // The block's shared arrays are its kernel's (StreamingAttentionKernel,
-// StreamingAttentionKernel3), per row tile: `scratch` aliases the FP32 scores
-// and the overlaid dual-half probabilities on 16-byte boundaries, and
+// StreamingAttentionKernel3, StreamingAttentionKernelWide), per row tile:
+// `scratch` aliases the FP32 scores and the overlaid dual-half probabilities
+// on 16-byte boundaries, and
 // query_s[tile][(slice * 4 + i) * 32 + lane], operand word i of `slice` for
 // the lane, so every load reads 32 consecutive words.
 constexpr int kQueryWords = kSlices * 4 * 32;
@@ -237,12 +311,12 @@ union ScoreProbTile {
   uint2 pairs[kTiles][kStreamRows][kStreamTile / 2];
 };
 
-template <typename T, int kTiles, bool kHighPrecision>
+template <typename T, int kTiles, bool kHighPrecision, typename Layout>
 __device__ __forceinline__ void StreamingAttentionBlock(
     const T* __restrict__ q, const __half* __restrict__ k,
     const __half* __restrict__ v, const bool* __restrict__ mask,
     const int* __restrict__ summary, int mask_rows, int segments, int seq,
-    float fill, RowTiles layout, int row_tiles, float* __restrict__ ws_acc,
+    float fill, Layout layout, int row_tiles, float* __restrict__ ws_acc,
     float* __restrict__ ws_m, float* __restrict__ ws_l, T* __restrict__ out,
     ScoreProbTile<kTiles>* scratch, float (*max_s)[kStreamRows],
     float (*sum_s)[kStreamRows], float (*scale_s)[kStreamRows],
@@ -276,9 +350,16 @@ __device__ __forceinline__ void StreamingAttentionBlock(
     if (!owns[i]) {
       continue;
     }
-    if (tid < kStreamRows) {
-      InitializeRow(tid, layout.Row(tile0 + i, tid) % mask_rows, mask, summary,
-                    segments, seq, first_s[i], end_s[i], max_s[i], sum_s[i]);
+    if constexpr (Layout::kPadded) {
+      InitializeRows(tid, layout.Row(tile0 + i, tid >> 4) % mask_rows, mask,
+                     summary, segments, seq, first_s[i], end_s[i], max_s[i],
+                     sum_s[i]);
+    } else {
+      if (tid < kStreamRows) {
+        InitializeRow(tid, layout.Row(tile0 + i, tid) % mask_rows, mask,
+                      summary, segments, seq, first_s[i], end_s[i], max_s[i],
+                      sum_s[i]);
+      }
     }
     if (mask != nullptr) {
       mask_row[i] =
@@ -286,18 +367,46 @@ __device__ __forceinline__ void StreamingAttentionBlock(
           static_cast<size_t>(layout.Row(tile0 + i, tid >> 4) % mask_rows) *
               seq;
     }
-    for (int j = tid; j < kStreamRows * kVectorsPerRow; j += kStreamThreads) {
-      const int row = j / kVectorsPerRow;
-      const int vector = j % kVectorsPerRow;
-      const int4 loaded = LoadQueryVector(
-          q + static_cast<size_t>(layout.Row(tile0 + i, row)) * kDepth, vector);
-      const int owner = (row & 7) * 4 + (vector & 3);
-      const int slice = 2 * (vector >> 2);
-      const int high = row >> 3;
-      query_s[i][(slice * 4 + high) * 32 + owner] = loaded.x;
-      query_s[i][(slice * 4 + 2 + high) * 32 + owner] = loaded.y;
-      query_s[i][((slice + 1) * 4 + high) * 32 + owner] = loaded.z;
-      query_s[i][((slice + 1) * 4 + 2 + high) * 32 + owner] = loaded.w;
+    if constexpr (Layout::kPadded) {
+      constexpr int kLoads = kStreamRows * kVectorsPerRow / kStreamThreads;
+      int4 loaded[kLoads];
+#pragma unroll
+      for (int n = 0; n < kLoads; ++n) {
+        const int j = tid + n * kStreamThreads;
+        loaded[n] = LoadQueryVector(
+            q + static_cast<size_t>(layout.Row(tile0 + i, j / kVectorsPerRow)) *
+                    kDepth,
+            j % kVectorsPerRow);
+      }
+#pragma unroll
+      for (int n = 0; n < kLoads; ++n) {
+        const int j = tid + n * kStreamThreads;
+        const int row = j / kVectorsPerRow;
+        const int vector = j % kVectorsPerRow;
+        const int owner = (row & 7) * 4 + (vector & 3);
+        const int slice = 2 * (vector >> 2);
+        const int high = row >> 3;
+        query_s[i][(slice * 4 + high) * 32 + owner] = loaded[n].x;
+        query_s[i][(slice * 4 + 2 + high) * 32 + owner] = loaded[n].y;
+        query_s[i][((slice + 1) * 4 + high) * 32 + owner] = loaded[n].z;
+        query_s[i][((slice + 1) * 4 + 2 + high) * 32 + owner] = loaded[n].w;
+      }
+    } else {
+      for (int j = tid; j < kStreamRows * kVectorsPerRow;
+           j += kStreamThreads) {
+        const int row = j / kVectorsPerRow;
+        const int vector = j % kVectorsPerRow;
+        const int4 loaded = LoadQueryVector(
+            q + static_cast<size_t>(layout.Row(tile0 + i, row)) * kDepth,
+            vector);
+        const int owner = (row & 7) * 4 + (vector & 3);
+        const int slice = 2 * (vector >> 2);
+        const int high = row >> 3;
+        query_s[i][(slice * 4 + high) * 32 + owner] = loaded.x;
+        query_s[i][(slice * 4 + 2 + high) * 32 + owner] = loaded.y;
+        query_s[i][((slice + 1) * 4 + high) * 32 + owner] = loaded.z;
+        query_s[i][((slice + 1) * 4 + 2 + high) * 32 + owner] = loaded.w;
+      }
     }
   }
   __syncthreads();
@@ -553,16 +662,23 @@ __device__ __forceinline__ void StreamingAttentionBlock(
       T* out_hi = out +
                   static_cast<size_t>(layout.Row(tile0 + i, g + 8)) * kDepth +
                   column;
+      // A pad row has no row of `out`.
+      const bool write_lo = layout.Valid(tile0 + i, g);
+      const bool write_hi = layout.Valid(tile0 + i, g + 8);
 #pragma unroll
       for (int ns = 0; ns < kNSlices; ns += 2) {
-        *reinterpret_cast<uint32_t*>(out_lo + ns) = PackOutput<T>(
-            acc[i][ns][0] * inv_lo, acc[i][ns + 1][0] * inv_lo);
-        *reinterpret_cast<uint32_t*>(out_lo + 8 + ns) = PackOutput<T>(
-            acc[i][ns][1] * inv_lo, acc[i][ns + 1][1] * inv_lo);
-        *reinterpret_cast<uint32_t*>(out_hi + ns) = PackOutput<T>(
-            acc[i][ns][2] * inv_hi, acc[i][ns + 1][2] * inv_hi);
-        *reinterpret_cast<uint32_t*>(out_hi + 8 + ns) = PackOutput<T>(
-            acc[i][ns][3] * inv_hi, acc[i][ns + 1][3] * inv_hi);
+        if (write_lo) {
+          *reinterpret_cast<uint32_t*>(out_lo + ns) = PackOutput<T>(
+              acc[i][ns][0] * inv_lo, acc[i][ns + 1][0] * inv_lo);
+          *reinterpret_cast<uint32_t*>(out_lo + 8 + ns) = PackOutput<T>(
+              acc[i][ns][1] * inv_lo, acc[i][ns + 1][1] * inv_lo);
+        }
+        if (write_hi) {
+          *reinterpret_cast<uint32_t*>(out_hi + ns) = PackOutput<T>(
+              acc[i][ns][2] * inv_hi, acc[i][ns + 1][2] * inv_hi);
+          *reinterpret_cast<uint32_t*>(out_hi + 8 + ns) = PackOutput<T>(
+              acc[i][ns][3] * inv_hi, acc[i][ns + 1][3] * inv_hi);
+        }
       }
       continue;
     }
@@ -650,6 +766,46 @@ __global__ void __launch_bounds__(kStreamThreads, 1)
       shared->sum, shared->scale, shared->first, shared->end, shared->query);
 }
 
+// Blocks of three row tiles of several KV heads and of any number of tokens:
+// grid (splits, blocks of three row tiles, KV heads). Block (split, y, head)
+// is StreamingAttentionKernel3's block (split, y) over the head's queries
+// (q and out [heads][rows][depth], rows = 16 / chunk * tokens), keys and
+// values (k and v [heads][seq][depth]) and partial sums (the workspace's
+// arrays hold [heads][row tiles][splits][16] parts), with the mask and its
+// summary shared by the heads. One block takes a multiprocessor: its 230 or
+// so registers a thread let the compiler issue a key tile's sixteen loads
+// before the products that consume them, where the blocks of one and two row
+// tiles, at their register limits, load a row at a time between products.
+template <typename T, bool kHighPrecision>
+__global__ void __launch_bounds__(kStreamThreads, 1)
+    StreamingAttentionKernelWide(const T* __restrict__ q,
+                                 const __half* __restrict__ k,
+                                 const __half* __restrict__ v,
+                                 const bool* __restrict__ mask,
+                                 const int* __restrict__ summary,
+                                 int mask_rows, int segments, int seq,
+                                 float fill, PaddedRowTiles layout,
+                                 int row_tiles, float* __restrict__ ws_acc,
+                                 float* __restrict__ ws_m,
+                                 float* __restrict__ ws_l,
+                                 T* __restrict__ out) {
+  extern __shared__ __align__(16) unsigned char shared_s[];
+  ThreeTileShared* shared = reinterpret_cast<ThreeTileShared*>(shared_s);
+  const size_t head = blockIdx.z;
+  const size_t q_head =
+      head * (static_cast<size_t>(layout.tokens) *
+              (kStreamRows >> layout.chunk_shift) * kDepth);
+  const size_t kv_head = head * (static_cast<size_t>(seq) * kDepth);
+  const size_t part_rows =
+      head * (static_cast<size_t>(row_tiles) * gridDim.x * kStreamRows);
+  StreamingAttentionBlock<T, kThreeTiles, kHighPrecision>(
+      q + q_head, k + kv_head, v + kv_head, mask, summary, mask_rows, segments,
+      seq, fill, layout, row_tiles, ws_acc + part_rows * kDepth,
+      ws_m + part_rows, ws_l + part_rows, out + q_head, &shared->scratch,
+      shared->max, shared->sum, shared->scale, shared->first, shared->end,
+      shared->query);
+}
+
 // One block per query row: merges the partial sums of the splits.
 constexpr int kCombineThreads = 256;
 constexpr int kCombineWarps = kCombineThreads / 32;
@@ -707,6 +863,87 @@ __global__ void __launch_bounds__(kCombineThreads)
   *reinterpret_cast<uint32_t*>(
       out + static_cast<size_t>(layout.Row(row / kStreamRows, r)) * kDepth +
       tid * kElems) = PackOutput<T>(acc[0] * inv, acc[1] * inv);
+}
+
+// CombineKernel for StreamingAttentionKernelWide's parts: grid (16 * row
+// tiles, KV heads), one block per query row of a head; a pad row's block
+// writes nothing. The same sums in the same order (the bits of CombineKernel
+// over the same parts), with the parts of kCombineBatch splits loaded before
+// they are folded: a row's merge waits for splits / kCombineBatch loads in
+// turn rather than for one per split.
+constexpr int kCombineBatch = 8;
+
+template <typename T, bool kHighPrecision>
+__global__ void __launch_bounds__(kCombineThreads)
+    CombineWideKernel(const float* __restrict__ ws_acc,
+                      const float* __restrict__ ws_m,
+                      const float* __restrict__ ws_l, int splits,
+                      PaddedRowTiles layout, int row_tiles,
+                      T* __restrict__ out) {
+  constexpr int kElems = kDepth / kCombineThreads;  // dims per thread
+  static_assert(kElems == 2, "one packed word per thread");
+  __shared__ float max_s[kCombineWarps];
+  const int tile = blockIdx.x / kStreamRows;
+  const int r = blockIdx.x % kStreamRows;
+  if (!layout.Valid(tile, r)) {
+    return;
+  }
+  const size_t head = blockIdx.y;
+  const int tid = threadIdx.x;
+  const size_t base = (head * row_tiles + tile) * splits;
+  float m = -INFINITY;
+  for (int s = tid; s < splits; s += kCombineThreads) {
+    m = fmaxf(m, ws_m[(base + s) * kStreamRows + r]);
+  }
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, offset));
+  }
+  if ((tid & 31) == 0) {
+    max_s[tid >> 5] = m;
+  }
+  __syncthreads();
+  m = max_s[0];
+#pragma unroll
+  for (int w = 1; w < kCombineWarps; ++w) {
+    m = fmaxf(m, max_s[w]);
+  }
+  float l = 0.0f;
+  float acc[kElems] = {0.0f, 0.0f};
+  for (int s0 = 0; s0 < splits; s0 += kCombineBatch) {
+    float ms[kCombineBatch];
+    float ls[kCombineBatch];
+    float part[kCombineBatch][kElems];
+#pragma unroll
+    for (int b = 0; b < kCombineBatch; ++b) {
+      // A split past the last is the last again, loaded and not folded.
+      const size_t idx =
+          (base + min(s0 + b, splits - 1)) * kStreamRows + r;
+      ms[b] = ws_m[idx];
+      ls[b] = ws_l[idx];
+      part[b][0] = ws_acc[idx * kDepth + tid * kElems];
+      part[b][1] = ws_acc[idx * kDepth + tid * kElems + 1];
+    }
+#pragma unroll
+    for (int b = 0; b < kCombineBatch; ++b) {
+      if (s0 + b < splits) {
+        const float w =
+            ms[b] > -INFINITY
+                ? (kHighPrecision ? expf(ms[b] - m) : __expf(ms[b] - m))
+                : 0.0f;
+        l = fmaf(w, ls[b], l);
+        acc[0] = fmaf(w, part[b][0], acc[0]);
+        acc[1] = fmaf(w, part[b][1], acc[1]);
+      }
+    }
+  }
+  const float inv = l > 0.0f ? 1.0f / l : 0.0f;
+  const size_t row =
+      head * (static_cast<size_t>(layout.tokens) *
+              (kStreamRows >> layout.chunk_shift)) +
+      layout.Row(tile, r);
+  *reinterpret_cast<uint32_t*>(out + row * kDepth + tid * kElems) =
+      PackOutput<T>(acc[0] * inv, acc[1] * inv);
 }
 
 // The split count bounds the workspace, which is sized from the shapes alone
@@ -948,6 +1185,284 @@ cudaError_t Launch(const T* q, const __half* k, const __half* v,
                               split_rows, out, workspace, stream);
 }
 
+// The launch of several KV heads' tokens
+// (LiteRtNvidiaLaunchGlobalAttentionHeads) and its switches. -1 asks the
+// environment once; any other value of a variable than "0" leaves the switch
+// on.
+bool EnvironmentEnabled(const char* name) {
+  const char* value = std::getenv(name);
+  return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
+}
+
+// A decimal number of at most six digits, 0 for anything else.
+int EnvironmentDecimal(const char* name) {
+  const char* value = std::getenv(name);
+  if (value == nullptr || value[0] == '\0') {
+    return 0;
+  }
+  int number = 0;
+  for (int i = 0; value[i] != '\0'; ++i) {
+    if (i >= 6 || value[i] < '0' || value[i] > '9') {
+      return 0;
+    }
+    number = number * 10 + (value[i] - '0');
+  }
+  return number;
+}
+
+// Whether the token counts the blocks of two and three row tiles take run on
+// the wide blocks (LITERT_NVIDIA_GLOBAL_ATTENTION_WIDE=0 says no).
+std::atomic<int> wide_override{-1};
+
+bool WideEnabled() {
+  const int forced = wide_override.load(std::memory_order_relaxed);
+  if (forced >= 0) {
+    return forced != 0;
+  }
+  static const bool from_environment =
+      EnvironmentEnabled("LITERT_NVIDIA_GLOBAL_ATTENTION_WIDE");
+  return from_environment;
+}
+
+// Whether the KV heads share the wide launch
+// (LITERT_NVIDIA_GLOBAL_ATTENTION_HEAD_BATCH=0: a launch per head).
+std::atomic<int> head_batch_override{-1};
+
+bool HeadBatchEnabled() {
+  const int forced = head_batch_override.load(std::memory_order_relaxed);
+  if (forced >= 0) {
+    return forced != 0;
+  }
+  static const bool from_environment =
+      EnvironmentEnabled("LITERT_NVIDIA_GLOBAL_ATTENTION_HEAD_BATCH");
+  return from_environment;
+}
+
+// The split count the wide launch is asked for, within its bound: 0 leaves
+// it to the launch, -1 asks LITERT_NVIDIA_GLOBAL_ATTENTION_SPLITS (which
+// leaves it to the launch unless it is a positive number).
+std::atomic<int> splits_override{-1};
+
+int PinnedSplits() {
+  const int forced = splits_override.load(std::memory_order_relaxed);
+  if (forced >= 0) {
+    return forced;
+  }
+  static const int from_environment =
+      EnvironmentDecimal("LITERT_NVIDIA_GLOBAL_ATTENTION_SPLITS");
+  return from_environment;
+}
+
+// What each device answered when asked for the wide blocks' shared memory,
+// as three_row_tiles_granted.
+std::atomic<int> wide_blocks_granted[2][2][kMaxDevices];
+
+void ResetWideBlocksGranted() {
+  for (auto& precision : wide_blocks_granted) {
+    for (auto& type : precision) {
+      for (std::atomic<int>& granted : type) {
+        granted.store(0, std::memory_order_release);
+      }
+    }
+  }
+}
+
+// AskThreeRowTiles for StreamingAttentionKernelWide, whose blocks take the
+// same shared memory: 1 granted, -1 the device has no such blocks, 0 it could
+// not be asked now. Setting the kernel's limit is not a launch, and the
+// thread's capture mode is relaxed around it, so a stream capture under way
+// (the first launch may be the one an engine's step records) comes through.
+template <typename T, bool kHighPrecision>
+int AskWideBlocks(int device) {
+  cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+  const bool relaxed =
+      cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess;
+  int granted_bytes = 0;
+  cudaError_t status = cudaDeviceGetAttribute(
+      &granted_bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+  int result = 0;
+  if (status == cudaSuccess &&
+      granted_bytes < static_cast<int>(kThreeTileSharedBytes)) {
+    result = -1;
+  } else if (status == cudaSuccess) {
+    status = cudaFuncSetAttribute(
+        StreamingAttentionKernelWide<T, kHighPrecision>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(kThreeTileSharedBytes));
+    if (status == cudaSuccess) {
+      result = 1;
+    }
+  }
+  if (relaxed) {
+    static_cast<void>(cudaThreadExchangeStreamCaptureMode(&mode));
+  }
+  if (result == 0 && status != cudaSuccess) {
+    // Not a launch's error: the launches that follow read the last one.
+    static_cast<void>(cudaGetLastError());
+  }
+  return result;
+}
+
+template <typename T, bool kHighPrecision>
+bool WideBlocksAvailable(int device) {
+  if (device < 0 || device >= kMaxDevices) {
+    return AskWideBlocks<T, kHighPrecision>(device) > 0;
+  }
+  std::atomic<int>& granted =
+      wide_blocks_granted[kHighPrecision ? 1 : 0][IsBf16<T>::kValue ? 1 : 0]
+                         [device];
+  int answer = granted.load(std::memory_order_acquire);
+  if (answer == 0) {
+    answer = AskWideBlocks<T, kHighPrecision>(device);
+    if (answer != 0) {
+      granted.store(answer, std::memory_order_release);
+    }
+  }
+  return answer > 0;
+}
+
+// The row tiles of `tokens` tokens of 16 >> chunk_shift query heads, the
+// last one padded.
+int PaddedRowTileCount(int tokens, int chunk_shift) {
+  return (tokens + (1 << chunk_shift) - 1) >> chunk_shift;
+}
+
+// The wide launch's blocks along the row tiles, three row tiles each.
+int WideGroups(int row_tiles) {
+  return (row_tiles + kThreeTiles - 1) / kThreeTiles;
+}
+
+// The splits of a wide launch over `kv_heads` heads on a device of
+// `multiprocessors`: one block per multiprocessor, a full wave of the blocks
+// that each take one. The bound keeps the parts of all the heads within the
+// workspace, which is sized from the shapes for one head's row tiles and
+// kMaxStreamSplits splits (the workspace of a plan built before the heads
+// shared a launch): heads * splits never exceeds MaxSplits(16, seq).
+int WideSplits(int kv_heads, int row_tiles, int seq, int multiprocessors) {
+  const int64_t blocks =
+      static_cast<int64_t>(kv_heads) * WideGroups(row_tiles);
+  const int64_t bound = MaxSplits(kStreamRows, seq) / blocks;
+  const int pinned = PinnedSplits();
+  int64_t splits = pinned > 0 ? pinned : multiprocessors / blocks;
+  splits = splits < bound ? splits : bound;
+  return splits < 1 ? 1 : static_cast<int>(splits);
+}
+
+// One launch of the summary of the mask, which the heads share, then the
+// heads' blocks in one launch (or a launch per head, with the same splits
+// and so the same bits), and the launch that merges the splits' parts.
+template <typename T, bool kHighPrecision>
+cudaError_t LaunchWide(const T* q, const __half* k, const __half* v,
+                       const bool* mask, int mask_rows,
+                       PaddedRowTiles layout, int kv_heads, int seq,
+                       float fill, T* out, void* workspace,
+                       int multiprocessors, cudaStream_t stream) {
+  const int rows = layout.tokens * (kStreamRows >> layout.chunk_shift);
+  const int row_tiles = PaddedRowTileCount(layout.tokens, layout.chunk_shift);
+  const int groups = WideGroups(row_tiles);
+  const int splits = WideSplits(kv_heads, row_tiles, seq, multiprocessors);
+  const int batch = HeadBatchEnabled() ? kv_heads : 1;
+  const int segments = SegmentCount(mask_rows);
+  int* summary = static_cast<int*>(workspace);
+  float* ws_acc = reinterpret_cast<float*>(static_cast<char*>(workspace) +
+                                           SummaryBytes(mask_rows));
+  const size_t part_rows =
+      static_cast<size_t>(batch) * row_tiles * splits * kStreamRows;
+  float* ws_m = ws_acc + part_rows * kDepth;
+  float* ws_l = ws_m + part_rows;
+  cudaError_t status = cudaSuccess;
+  if (mask != nullptr) {
+    MaskSummaryKernel<<<dim3(segments, mask_rows), kStreamThreads, 0, stream>>>(
+        mask, seq, segments, summary);
+    status = cudaGetLastError();
+    if (status != cudaSuccess) return status;
+  }
+  const size_t q_head = static_cast<size_t>(rows) * kDepth;
+  const size_t kv_head = static_cast<size_t>(seq) * kDepth;
+  for (int head = 0; head < kv_heads; head += batch) {
+    StreamingAttentionKernelWide<T, kHighPrecision>
+        <<<dim3(splits, groups, batch), kStreamThreads, kThreeTileSharedBytes,
+           stream>>>(q + head * q_head, k + head * kv_head, v + head * kv_head,
+                     mask, summary, mask_rows, segments, seq, fill, layout,
+                     row_tiles, ws_acc, ws_m, ws_l, out + head * q_head);
+    status = cudaGetLastError();
+    if (status != cudaSuccess) return status;
+    if (splits == 1) continue;
+    CombineWideKernel<T, kHighPrecision>
+        <<<dim3(row_tiles * kStreamRows, batch), kCombineThreads, 0, stream>>>(
+            ws_acc, ws_m, ws_l, splits, layout, row_tiles,
+            out + head * q_head);
+    status = cudaGetLastError();
+    if (status != cudaSuccess) return status;
+  }
+  return cudaSuccess;
+}
+
+// The query heads' rows fill a row tile with 1 << chunk_shift tokens.
+int ChunkShift(int query_heads) {
+  int chunk_shift = 0;
+  while (query_heads << chunk_shift < kStreamRows) {
+    ++chunk_shift;
+  }
+  return chunk_shift;
+}
+
+// Whether the launch of the heads runs on the wide blocks: 1 yes, 0 the
+// launches of LiteRtNvidiaLaunchGlobalAttentionTokens take the tokens, one
+// per head (the switch is off, or the device has no wide blocks), -1 neither
+// (the device has no wide blocks and the tokens leave a row tile partly
+// filled).
+template <typename T>
+int UsesWideBlocks(int tokens, int chunk_shift, int device) {
+  const bool whole_tiles = (tokens & ((1 << chunk_shift) - 1)) == 0;
+  if (whole_tiles && !WideEnabled()) {
+    return 0;
+  }
+  const bool available = HighPrecisionEnabled()
+                             ? WideBlocksAvailable<T, true>(device)
+                             : WideBlocksAvailable<T, false>(device);
+  return available ? 1 : (whole_tiles ? 0 : -1);
+}
+
+template <typename T>
+cudaError_t LaunchHeads(const T* q, const __half* k, const __half* v,
+                        const bool* mask, int mask_rows, int tokens,
+                        int kv_heads, int rows, int seq, float fill, T* out,
+                        void* workspace, cudaStream_t stream) {
+  int device = 0;
+  int multiprocessors = 0;
+  cudaError_t status = cudaGetDevice(&device);
+  if (status != cudaSuccess) return status;
+  status = cudaDeviceGetAttribute(&multiprocessors,
+                                  cudaDevAttrMultiProcessorCount, device);
+  if (status != cudaSuccess) return status;
+  const int chunk_shift = ChunkShift(rows / tokens);
+  const int wide = UsesWideBlocks<T>(tokens, chunk_shift, device);
+  if (wide < 0) {
+    return cudaErrorNotSupported;
+  }
+  if (wide == 0) {
+    // One launch per head, in order on the stream: they share the workspace.
+    const size_t q_head = static_cast<size_t>(rows) * kDepth;
+    const size_t kv_head = static_cast<size_t>(seq) * kDepth;
+    for (int head = 0; head < kv_heads; ++head) {
+      status = LiteRtNvidiaLaunchGlobalAttentionTokens(
+          q + head * q_head, IsBf16<T>::kValue, k + head * kv_head,
+          v + head * kv_head, mask, mask_rows, tokens, rows, seq, kDepth, fill,
+          out + head * q_head, workspace, stream);
+      if (status != cudaSuccess) return status;
+    }
+    return cudaSuccess;
+  }
+  const PaddedRowTiles layout = {tokens, chunk_shift};
+  if (HighPrecisionEnabled()) {
+    return LaunchWide<T, true>(q, k, v, mask, mask_rows, layout, kv_heads, seq,
+                               fill, out, workspace, multiprocessors, stream);
+  }
+  return LaunchWide<T, false>(q, k, v, mask, mask_rows, layout, kv_heads, seq,
+                              fill, out, workspace, multiprocessors, stream);
+}
+
 }  // namespace
 
 extern "C" bool LiteRtNvidiaGlobalAttentionSupports(int32_t rows,
@@ -1096,4 +1611,105 @@ extern "C" void LiteRtNvidiaSetGlobalAttentionHighPrecision(int32_t enabled) {
   high_precision_override.store(enabled < 0 ? -1 : (enabled != 0 ? 1 : 0),
                                 std::memory_order_relaxed);
   ResetThreeRowTilesGranted();
+}
+
+extern "C" bool LiteRtNvidiaGlobalAttentionHeadsSupports(int32_t kv_heads,
+                                                         int32_t rows,
+                                                         int32_t tokens,
+                                                         int32_t mask_rows,
+                                                         int32_t depth) {
+  if (depth != kDepth || kv_heads <= 0 || rows <= 0 || tokens <= 0 ||
+      rows % tokens != 0) {
+    return false;
+  }
+  const int32_t heads = rows / tokens;
+  return heads <= kStreamRows && (heads & (heads - 1)) == 0 &&
+         (mask_rows == 1 || mask_rows == tokens);
+}
+
+extern "C" size_t LiteRtNvidiaGlobalAttentionHeadsWorkspaceBytes(
+    int32_t kv_heads, int32_t rows, int32_t tokens, int32_t mask_rows,
+    int32_t seq, int32_t depth) {
+  if (!LiteRtNvidiaGlobalAttentionHeadsSupports(kv_heads, rows, tokens,
+                                                mask_rows, depth) ||
+      seq <= 0) {
+    return 0;
+  }
+  // The token launch's workspace for one head's row tiles, the last one
+  // padded: the heads' parts fit it (WideSplits).
+  const int row_tiles = PaddedRowTileCount(tokens, ChunkShift(rows / tokens));
+  return StreamingWorkspaceBytes(row_tiles * kStreamRows, kStreamRows,
+                                 mask_rows, seq);
+}
+
+extern "C" cudaError_t LiteRtNvidiaLaunchGlobalAttentionHeads(
+    const void* q, bool q_bf16, const void* k, const void* v, const bool* mask,
+    int32_t mask_rows, int32_t tokens, int32_t kv_heads, int32_t rows,
+    int32_t seq, int32_t depth, float fill, void* out, void* workspace,
+    cudaStream_t stream) {
+  if (mask == nullptr) {
+    mask_rows = 1;
+  }
+  if (q == nullptr || k == nullptr || v == nullptr || out == nullptr ||
+      workspace == nullptr || seq <= 0 ||
+      !LiteRtNvidiaGlobalAttentionHeadsSupports(kv_heads, rows, tokens,
+                                                mask_rows, depth)) {
+    return cudaErrorInvalidValue;
+  }
+  if (q_bf16) {
+    return LaunchHeads(static_cast<const __nv_bfloat16*>(q),
+                       static_cast<const __half*>(k),
+                       static_cast<const __half*>(v), mask, mask_rows, tokens,
+                       kv_heads, rows, seq, fill,
+                       static_cast<__nv_bfloat16*>(out), workspace, stream);
+  }
+  return LaunchHeads(static_cast<const __half*>(q),
+                     static_cast<const __half*>(k),
+                     static_cast<const __half*>(v), mask, mask_rows, tokens,
+                     kv_heads, rows, seq, fill, static_cast<__half*>(out),
+                     workspace, stream);
+}
+
+extern "C" int32_t LiteRtNvidiaGlobalAttentionHeadsSplits(int32_t kv_heads,
+                                                          int32_t rows,
+                                                          int32_t tokens,
+                                                          int32_t seq,
+                                                          bool q_bf16) {
+  if (!LiteRtNvidiaGlobalAttentionHeadsSupports(kv_heads, rows, tokens,
+                                                /*mask_rows=*/1, kDepth) ||
+      seq <= 0) {
+    return 0;
+  }
+  int device = 0;
+  int multiprocessors = 0;
+  if (cudaGetDevice(&device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount,
+                             device) != cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    return 0;
+  }
+  const int chunk_shift = ChunkShift(rows / tokens);
+  const int wide =
+      q_bf16 ? UsesWideBlocks<__nv_bfloat16>(tokens, chunk_shift, device)
+             : UsesWideBlocks<__half>(tokens, chunk_shift, device);
+  if (wide <= 0) {
+    return 0;
+  }
+  return WideSplits(kv_heads, PaddedRowTileCount(tokens, chunk_shift), seq,
+                    multiprocessors);
+}
+
+extern "C" void LiteRtNvidiaSetGlobalAttentionWide(int32_t enabled) {
+  wide_override.store(enabled < 0 ? -1 : (enabled != 0 ? 1 : 0),
+                      std::memory_order_relaxed);
+  ResetWideBlocksGranted();
+}
+
+extern "C" void LiteRtNvidiaSetGlobalAttentionHeadBatch(int32_t enabled) {
+  head_batch_override.store(enabled < 0 ? -1 : (enabled != 0 ? 1 : 0),
+                            std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaSetGlobalAttentionSplits(int32_t splits) {
+  splits_override.store(splits < 0 ? -1 : splits, std::memory_order_relaxed);
 }

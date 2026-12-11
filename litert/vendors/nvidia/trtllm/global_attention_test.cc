@@ -15,12 +15,18 @@
 #include "litert/vendors/nvidia/trtllm/global_attention.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <memory>
+#include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -1374,6 +1380,1475 @@ TEST(GlobalAttentionTest, TiledPathDriftVsStreamingAndDecode) {
     EXPECT_EQ(tiled_s.non_finite, 0);
     EXPECT_LE(tiled_s.rel_rms, std::max(lp_s.rel_rms * 1.05, 2.0e-3));
   }
+}
+
+// -----------------------------------------------------------------------------
+// LiteRtNvidiaLaunchGlobalAttentionHeads: the tokens of several KV heads in one
+// launch, any number of tokens.
+// -----------------------------------------------------------------------------
+
+// The switches of the launch for a scope; the environment's word again after
+// it. Entering a ScopedWide also has the next launch ask the device for the
+// wide blocks anew (LiteRtNvidiaSetGlobalAttentionWide).
+class ScopedWide {
+ public:
+  explicit ScopedWide(int enabled) {
+    LiteRtNvidiaSetGlobalAttentionWide(enabled);
+  }
+  ~ScopedWide() { LiteRtNvidiaSetGlobalAttentionWide(-1); }
+  ScopedWide(const ScopedWide&) = delete;
+  ScopedWide& operator=(const ScopedWide&) = delete;
+};
+
+class ScopedHeadBatch {
+ public:
+  explicit ScopedHeadBatch(int enabled) {
+    LiteRtNvidiaSetGlobalAttentionHeadBatch(enabled);
+  }
+  ~ScopedHeadBatch() { LiteRtNvidiaSetGlobalAttentionHeadBatch(-1); }
+  ScopedHeadBatch(const ScopedHeadBatch&) = delete;
+  ScopedHeadBatch& operator=(const ScopedHeadBatch&) = delete;
+};
+
+class ScopedSplits {
+ public:
+  explicit ScopedSplits(int splits) {
+    LiteRtNvidiaSetGlobalAttentionSplits(splits);
+  }
+  ~ScopedSplits() { LiteRtNvidiaSetGlobalAttentionSplits(-1); }
+  ScopedSplits(const ScopedSplits&) = delete;
+  ScopedSplits& operator=(const ScopedSplits&) = delete;
+};
+
+// The value of every FP16 bit pattern.
+const std::vector<float>& HalfValues() {
+  static const std::vector<float>* const values = [] {
+    auto* table = new std::vector<float>(65536);
+    for (int bits = 0; bits < 65536; ++bits) {
+      (*table)[bits] = HalfBitsToFloat(static_cast<uint16_t>(bits));
+    }
+    return table;
+  }();
+  return *values;
+}
+
+// FP16 values scale * n / 32768 with n uniform in [-32768, 32768).
+void FillRandomHalf(uint32_t seed, float scale, std::vector<uint16_t>* bits) {
+  std::vector<uint16_t> table(65536);
+  for (int n = 0; n < 65536; ++n) {
+    table[n] = FloatToHalfBits(
+        scale * static_cast<float>(static_cast<int16_t>(n)) / 32768.0f);
+  }
+  uint32_t state = seed | 1u;
+  const size_t size = bits->size();
+  for (size_t i = 0; i < size; i += 2) {
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    (*bits)[i] = table[state & 0xffff];
+    if (i + 1 < size) {
+      (*bits)[i + 1] = table[state >> 16];
+    }
+  }
+}
+
+enum class MaskKind { kPerToken, kShared, kNone };
+
+struct HeadsCase {
+  int kv_heads;
+  int query_heads;  // per KV head
+  int tokens;
+  int seq;
+  // Mask row t sees keys [0, position + t] except every `hole`-th one (0: no
+  // holes); `hidden_token`'s row sees nothing (-1: every token sees its
+  // keys). A shared mask is row 0 alone; kNone launches without a mask.
+  int position;
+  int hole;
+  int hidden_token;
+  MaskKind mask_kind;
+  float fill;
+  bool bf16;
+};
+
+std::string Describe(const HeadsCase& test_case) {
+  char text[256];
+  std::snprintf(
+      text, sizeof(text),
+      "kv_heads=%d query_heads=%d tokens=%d seq=%d position=%d hole=%d "
+      "hidden=%d mask=%s fill=%g bf16=%d",
+      test_case.kv_heads, test_case.query_heads, test_case.tokens,
+      test_case.seq, test_case.position, test_case.hole, test_case.hidden_token,
+      test_case.mask_kind == MaskKind::kPerToken ? "per_token"
+      : test_case.mask_kind == MaskKind::kShared ? "shared"
+                                                 : "none",
+      static_cast<double>(test_case.fill), test_case.bf16 ? 1 : 0);
+  return text;
+}
+
+struct HeadsData {
+  // [kv_heads][query_heads * tokens][kDepth], row = query head * tokens +
+  // token, FP16 or BF16 bits.
+  std::vector<uint16_t> q;
+  // [kv_heads][seq][kDepth] FP16 bits.
+  std::vector<uint16_t> k;
+  std::vector<uint16_t> v;
+  // [mask_rows][seq]; empty without a mask.
+  std::vector<uint8_t> mask;
+  int mask_rows = 1;
+};
+
+void MakeHeadsQueries(const HeadsCase& test_case, uint32_t seed,
+                      HeadsData* data) {
+  uint32_t state = seed | 1u;
+  const auto next = [&]() -> float {
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    return static_cast<float>(state >> 8) / 8388608.0f - 1.0f;  // [-1, 1)
+  };
+  data->q.resize(static_cast<size_t>(test_case.kv_heads) *
+                 test_case.query_heads * test_case.tokens * kDepth);
+  for (uint16_t& bits : data->q) {
+    bits = test_case.bf16 ? FloatToBf16Bits(next()) : FloatToHalfBits(next());
+  }
+}
+
+void MakeHeadsMask(const HeadsCase& test_case, HeadsData* data) {
+  const int seq = test_case.seq;
+  data->mask.clear();
+  data->mask_rows = 1;
+  if (test_case.mask_kind == MaskKind::kNone) {
+    return;
+  }
+  data->mask_rows =
+      test_case.mask_kind == MaskKind::kShared ? 1 : test_case.tokens;
+  data->mask.assign(static_cast<size_t>(data->mask_rows) * seq, 0);
+  for (int t = 0; t < data->mask_rows; ++t) {
+    if (t == test_case.hidden_token) continue;
+    for (int j = 0; j <= std::min(test_case.position + t, seq - 1); ++j) {
+      data->mask[static_cast<size_t>(t) * seq + j] =
+          test_case.hole == 0 || j % test_case.hole != test_case.hole - 1;
+    }
+  }
+}
+
+HeadsData MakeHeadsData(const HeadsCase& test_case) {
+  HeadsData data;
+  const uint32_t seed = 2463534242u +
+                        7919u * static_cast<uint32_t>(test_case.kv_heads) +
+                        104729u * static_cast<uint32_t>(test_case.query_heads) +
+                        1299709u * static_cast<uint32_t>(test_case.tokens) +
+                        static_cast<uint32_t>(test_case.seq);
+  MakeHeadsQueries(test_case, seed, &data);
+  const size_t cache =
+      static_cast<size_t>(test_case.kv_heads) * test_case.seq * kDepth;
+  data.k.resize(cache);
+  data.v.resize(cache);
+  FillRandomHalf(seed * 31u + 1u, 0.5f, &data.k);
+  FillRandomHalf(seed * 131u + 7u, 4.0f, &data.v);
+  MakeHeadsMask(test_case, &data);
+  return data;
+}
+
+struct HeadsDevice {
+  CudaAllocation q;
+  CudaAllocation k;
+  CudaAllocation v;
+  CudaAllocation mask;  // null without a mask
+};
+
+HeadsDevice UploadHeads(const HeadsData& data) {
+  HeadsDevice device;
+  device.q = Upload(data.q);
+  device.k = Upload(data.k);
+  device.v = Upload(data.v);
+  if (!data.mask.empty()) {
+    device.mask = Upload(data.mask);
+  }
+  return device;
+}
+
+// One launch's arguments on the device.
+struct HeadsLaunch {
+  const void* q;
+  const void* k;
+  const void* v;
+  const void* mask;  // null: no mask
+  int mask_rows;
+  int tokens;
+  int kv_heads;
+  int rows;  // per KV head
+  int seq;
+  float fill;
+  bool bf16;
+};
+
+HeadsLaunch LaunchOf(const HeadsCase& test_case, const HeadsData& data,
+                     const HeadsDevice& device) {
+  return {device.q.get(),     device.k.get(),
+          device.v.get(),     device.mask.get(),
+          data.mask_rows,     test_case.tokens,
+          test_case.kv_heads, test_case.query_heads * test_case.tokens,
+          test_case.seq,      test_case.fill,
+          test_case.bf16};
+}
+
+cudaError_t LaunchHeads(const HeadsLaunch& launch, void* out, void* workspace,
+                        cudaStream_t stream) {
+  return LiteRtNvidiaLaunchGlobalAttentionHeads(
+      launch.q, launch.bf16, launch.k, launch.v,
+      static_cast<const bool*>(launch.mask), launch.mask_rows, launch.tokens,
+      launch.kv_heads, launch.rows, launch.seq, kDepth, launch.fill, out,
+      workspace, stream);
+}
+
+// Launches into an output of 0xffff words and a workspace of exactly
+// LiteRtNvidiaGlobalAttentionHeadsWorkspaceBytes(), each followed by guard
+// bytes the launch must leave alone, and returns the output's bits.
+void RunHeads(const HeadsLaunch& launch, std::vector<uint16_t>* out) {
+  constexpr size_t kGuardBytes = 4096;
+  out->clear();
+  const size_t out_bytes = static_cast<size_t>(launch.kv_heads) * launch.rows *
+                           kDepth * sizeof(uint16_t);
+  const size_t workspace_bytes = LiteRtNvidiaGlobalAttentionHeadsWorkspaceBytes(
+      launch.kv_heads, launch.rows, launch.tokens, launch.mask_rows, launch.seq,
+      kDepth);
+  ASSERT_GT(workspace_bytes, 0u);
+  auto out_device = AllocateCuda(out_bytes + kGuardBytes);
+  auto workspace = AllocateCuda(workspace_bytes + kGuardBytes);
+  ASSERT_NE(out_device, nullptr);
+  ASSERT_NE(workspace, nullptr);
+  ASSERT_EQ(cudaMemset(out_device.get(), 0xff, out_bytes + kGuardBytes),
+            cudaSuccess);
+  ASSERT_EQ(cudaMemset(static_cast<char*>(workspace.get()) + workspace_bytes,
+                       0xa5, kGuardBytes),
+            cudaSuccess);
+  ASSERT_EQ(LaunchHeads(launch, out_device.get(), workspace.get(),
+                        /*stream=*/nullptr),
+            cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  std::vector<uint16_t> bits((out_bytes + kGuardBytes) / sizeof(uint16_t));
+  ASSERT_EQ(cudaMemcpy(bits.data(), out_device.get(), out_bytes + kGuardBytes,
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  std::vector<uint8_t> guard(kGuardBytes);
+  ASSERT_EQ(cudaMemcpy(guard.data(),
+                       static_cast<char*>(workspace.get()) + workspace_bytes,
+                       kGuardBytes, cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  EXPECT_EQ(std::count(bits.begin() + out_bytes / sizeof(uint16_t), bits.end(),
+                       static_cast<uint16_t>(0xffff)),
+            static_cast<ptrdiff_t>(kGuardBytes / sizeof(uint16_t)))
+      << "the launch wrote past the output";
+  EXPECT_EQ(std::count(guard.begin(), guard.end(), static_cast<uint8_t>(0xa5)),
+            static_cast<ptrdiff_t>(kGuardBytes))
+      << "the launch wrote past its workspace";
+  bits.resize(out_bytes / sizeof(uint16_t));
+  *out = std::move(bits);
+}
+
+// Runs fn(i) for every i in [0, count) on a few threads.
+template <typename Fn>
+void ParallelFor(int count, const Fn& fn) {
+  const unsigned hardware = std::thread::hardware_concurrency();
+  const int threads = std::max(
+      1, std::min({count, 8, hardware == 0 ? 1 : static_cast<int>(hardware)}));
+  std::atomic<int> next{0};
+  std::vector<std::thread> pool;
+  for (int t = 0; t < threads; ++t) {
+    pool.emplace_back([&] {
+      for (int i = next.fetch_add(1); i < count; i = next.fetch_add(1)) {
+        fn(i);
+      }
+    });
+  }
+  for (std::thread& thread : pool) {
+    thread.join();
+  }
+}
+
+// softmax_j(visible_j ? q . k_j : fill) . v over the whole sequence in FP64
+// for query row `row` of KV head `head`: the row's token is row % tokens and
+// its mask row that token's (or the shared one).
+std::vector<double> HeadsReference(const HeadsCase& test_case,
+                                   const HeadsData& data, int head, int row) {
+  const std::vector<float>& half = HalfValues();
+  const int seq = test_case.seq;
+  const int rows = test_case.query_heads * test_case.tokens;
+  const uint16_t* q_bits =
+      &data.q[(static_cast<size_t>(head) * rows + row) * kDepth];
+  std::vector<double> q(kDepth);
+  for (int d = 0; d < kDepth; ++d) {
+    // The kernel multiplies queries as FP16.
+    q[d] = test_case.bf16 ? half[FloatToHalfBits(Bf16BitsToFloat(q_bits[d]))]
+                          : half[q_bits[d]];
+  }
+  const uint8_t* mask_row =
+      data.mask.empty()
+          ? nullptr
+          : &data.mask[static_cast<size_t>((row % test_case.tokens) %
+                                           data.mask_rows) *
+                       seq];
+  const uint16_t* k = &data.k[static_cast<size_t>(head) * seq * kDepth];
+  const uint16_t* v = &data.v[static_cast<size_t>(head) * seq * kDepth];
+  std::vector<double> scores(seq);
+  double max_score = -INFINITY;
+  for (int j = 0; j < seq; ++j) {
+    double score = test_case.fill;
+    if (mask_row == nullptr || mask_row[j]) {
+      const uint16_t* key = k + static_cast<size_t>(j) * kDepth;
+      double sums[4] = {0.0, 0.0, 0.0, 0.0};
+      for (int d = 0; d < kDepth; d += 4) {
+        sums[0] += q[d] * half[key[d]];
+        sums[1] += q[d + 1] * half[key[d + 1]];
+        sums[2] += q[d + 2] * half[key[d + 2]];
+        sums[3] += q[d + 3] * half[key[d + 3]];
+      }
+      score = (sums[0] + sums[1]) + (sums[2] + sums[3]);
+    }
+    scores[j] = score;
+    max_score = std::max(max_score, score);
+  }
+  std::vector<double> out(kDepth, 0.0);
+  double sum = 0.0;
+  for (int j = 0; j < seq; ++j) {
+    const double p =
+        std::isinf(max_score) ? 0.0 : std::exp(scores[j] - max_score);
+    if (p == 0.0) continue;  // adds nothing to either sum
+    sum += p;
+    const uint16_t* value = v + static_cast<size_t>(j) * kDepth;
+    for (int d = 0; d < kDepth; ++d) {
+      out[d] += p * half[value[d]];
+    }
+  }
+  for (double& value : out) {
+    value = sum > 0.0 ? value / sum : 0.0;
+  }
+  return out;
+}
+
+// The spacing of the output type's values at `value`.
+double OutputUlp(double value, bool bf16) {
+  const double magnitude = std::fabs(value);
+  const int floor_exponent = bf16 ? -126 : -14;  // smallest normal
+  const int exponent = magnitude > 0.0
+                           ? std::max(std::ilogb(magnitude), floor_exponent)
+                           : floor_exponent;
+  return std::ldexp(1.0, exponent - (bf16 ? 7 : 10));
+}
+
+// A query row: KV head and row within the head.
+struct HeadRow {
+  int head;
+  int row;
+};
+
+// The rows of a case that are compared with the reference: every row of a
+// small case; of a large one, all the tokens of the first, the middle and
+// the last query head of the first, the middle and the last KV head.
+std::vector<HeadRow> SampledRows(const HeadsCase& test_case) {
+  const auto sample = [](int count) {
+    std::vector<int> picked;
+    for (int i = 0; i < count; ++i) {
+      if (count <= 2 || i == 0 || i == count / 2 || i == count - 1) {
+        picked.push_back(i);
+      }
+    }
+    return picked;
+  };
+  std::vector<HeadRow> rows;
+  for (const int head : sample(test_case.kv_heads)) {
+    for (const int query_head : sample(test_case.query_heads)) {
+      for (int token = 0; token < test_case.tokens; ++token) {
+        rows.push_back({head, query_head * test_case.tokens + token});
+      }
+    }
+  }
+  return rows;
+}
+
+// Six rows per KV head of a long cache: the first and the last token of the
+// first, a middle and the last query head (the six heads around them when
+// there is one token).
+std::vector<HeadRow> LongCacheRows(const HeadsCase& test_case) {
+  std::vector<HeadRow> rows;
+  for (int head = 0; head < test_case.kv_heads; ++head) {
+    if (test_case.tokens == 1) {
+      for (const int query_head : {0, 1, 3, 4, 6, 7}) {
+        rows.push_back({head, query_head % test_case.query_heads});
+      }
+      continue;
+    }
+    for (const int query_head :
+         {0, test_case.query_heads / 2 - 1, test_case.query_heads - 1}) {
+      for (const int token : {0, test_case.tokens - 1}) {
+        rows.push_back({head, query_head * test_case.tokens + token});
+      }
+    }
+  }
+  return rows;
+}
+
+// How `out` compares with the FP64 reference on `rows`. With the dual-half
+// probabilities and exact expf of the default mode (`high_precision`) an
+// output value may be off by half a unit of the output type (the rounding of
+// the result) plus 1e-4 times the larger of 1 and the row's largest reference
+// value. The single-half probabilities of the other mode are held to what
+// RunCase holds the kernel to: 1.5e-3 (FP16) or 1e-2 (BF16) times that scale.
+// Returns the largest error as a fraction of what is allowed.
+double ExpectRowsMatchReference(const HeadsCase& test_case,
+                                const HeadsData& data,
+                                const std::vector<uint16_t>& out,
+                                const std::vector<HeadRow>& rows,
+                                bool high_precision) {
+  struct RowResult {
+    bool finite = true;
+    int failures = 0;
+    int worst_dim = 0;
+    double worst_error = 0.0;
+    double worst_allowed = 0.0;
+    double worst_fraction = 0.0;
+  };
+  const int head_rows = test_case.query_heads * test_case.tokens;
+  std::vector<RowResult> results(rows.size());
+  ParallelFor(static_cast<int>(rows.size()), [&](int i) {
+    const std::vector<double> expected =
+        HeadsReference(test_case, data, rows[i].head, rows[i].row);
+    double scale = 1.0;
+    for (const double value : expected) {
+      scale = std::max(scale, std::fabs(value));
+    }
+    RowResult& result = results[i];
+    const uint16_t* bits =
+        &out[(static_cast<size_t>(rows[i].head) * head_rows + rows[i].row) *
+             kDepth];
+    for (int d = 0; d < kDepth; ++d) {
+      const double value =
+          test_case.bf16 ? Bf16BitsToFloat(bits[d]) : HalfBitsToFloat(bits[d]);
+      if (!std::isfinite(value)) {
+        result.finite = false;
+        continue;
+      }
+      const double error = std::fabs(value - expected[d]);
+      const double allowed =
+          high_precision
+              ? 0.5 * OutputUlp(expected[d], test_case.bf16) + 1.0e-4 * scale
+              : (test_case.bf16 ? 1.0e-2 : 1.5e-3) * scale;
+      if (error > allowed) {
+        ++result.failures;
+      }
+      if (error / allowed > result.worst_fraction) {
+        result.worst_fraction = error / allowed;
+        result.worst_error = error;
+        result.worst_allowed = allowed;
+        result.worst_dim = d;
+      }
+    }
+  });
+  double worst_fraction = 0.0;
+  for (size_t i = 0; i < rows.size(); ++i) {
+    const RowResult& result = results[i];
+    EXPECT_TRUE(result.finite)
+        << "head=" << rows[i].head << " row=" << rows[i].row;
+    EXPECT_EQ(result.failures, 0)
+        << "head=" << rows[i].head << " row=" << rows[i].row
+        << " worst dim=" << result.worst_dim << " error=" << result.worst_error
+        << " allowed=" << result.worst_allowed;
+    worst_fraction = std::max(worst_fraction, result.worst_fraction);
+  }
+  return worst_fraction;
+}
+
+void PrintReferenceError(const HeadsCase& test_case, bool high_precision,
+                         double worst_fraction) {
+  std::printf(
+      "[heads reference] high_precision=%d %s: worst error %.3f of "
+      "the allowed\n",
+      high_precision ? 1 : 0, Describe(test_case).c_str(), worst_fraction);
+}
+
+// Launches the case in a precision mode and compares the sampled rows with
+// the reference.
+void RunHeadsReferenceCase(const HeadsCase& test_case, bool high_precision) {
+  const ScopedHighPrecision precision(high_precision ? 1 : 0);
+  SCOPED_TRACE(::testing::Message() << "high_precision=" << high_precision
+                                    << " " << Describe(test_case));
+  ASSERT_TRUE(LiteRtNvidiaGlobalAttentionHeadsSupports(
+      test_case.kv_heads, test_case.query_heads * test_case.tokens,
+      test_case.tokens,
+      test_case.mask_kind == MaskKind::kPerToken ? test_case.tokens : 1,
+      kDepth));
+  const HeadsData data = MakeHeadsData(test_case);
+  const HeadsDevice device = UploadHeads(data);
+  std::vector<uint16_t> out;
+  RunHeads(LaunchOf(test_case, data, device), &out);
+  if (::testing::Test::HasFatalFailure()) return;
+  PrintReferenceError(
+      test_case, high_precision,
+      ExpectRowsMatchReference(test_case, data, out, SampledRows(test_case),
+                               high_precision));
+}
+
+TEST(GlobalAttentionTest, HeadsRejectsInvalidArguments) {
+  // Two KV heads of eight query heads: one to seven tokens, a mask row per
+  // token or one for all; other head counts; one KV head.
+  for (int tokens = 1; tokens <= 7; ++tokens) {
+    EXPECT_TRUE(LiteRtNvidiaGlobalAttentionHeadsSupports(2, 8 * tokens, tokens,
+                                                         tokens, 512));
+    EXPECT_TRUE(LiteRtNvidiaGlobalAttentionHeadsSupports(2, 8 * tokens, tokens,
+                                                         1, 512));
+  }
+  EXPECT_TRUE(LiteRtNvidiaGlobalAttentionHeadsSupports(1, 8, 1, 1, 512));
+  EXPECT_TRUE(LiteRtNvidiaGlobalAttentionHeadsSupports(8, 112, 7, 7, 512));
+  EXPECT_TRUE(LiteRtNvidiaGlobalAttentionHeadsSupports(4, 3, 3, 3, 512));
+  EXPECT_TRUE(LiteRtNvidiaGlobalAttentionHeadsSupports(1, 16, 16, 16, 512));
+  EXPECT_TRUE(LiteRtNvidiaGlobalAttentionHeadsSupports(1, 80, 5, 5, 512));
+  // Depth, counts that are not positive, rows that are not whole tokens,
+  // query heads that are not a power of two up to 16, other mask rows.
+  EXPECT_FALSE(LiteRtNvidiaGlobalAttentionHeadsSupports(2, 40, 5, 5, 256));
+  EXPECT_FALSE(LiteRtNvidiaGlobalAttentionHeadsSupports(0, 40, 5, 5, 512));
+  EXPECT_FALSE(LiteRtNvidiaGlobalAttentionHeadsSupports(-1, 40, 5, 5, 512));
+  EXPECT_FALSE(LiteRtNvidiaGlobalAttentionHeadsSupports(2, 0, 5, 5, 512));
+  EXPECT_FALSE(LiteRtNvidiaGlobalAttentionHeadsSupports(2, 40, 0, 1, 512));
+  EXPECT_FALSE(LiteRtNvidiaGlobalAttentionHeadsSupports(2, 40, 6, 6, 512));
+  EXPECT_FALSE(LiteRtNvidiaGlobalAttentionHeadsSupports(2, 30, 5, 5, 512));
+  EXPECT_FALSE(LiteRtNvidiaGlobalAttentionHeadsSupports(2, 160, 5, 5, 512));
+  EXPECT_FALSE(LiteRtNvidiaGlobalAttentionHeadsSupports(2, 40, 5, 2, 512));
+  EXPECT_FALSE(LiteRtNvidiaGlobalAttentionHeadsSupports(2, 40, 5, 40, 512));
+  EXPECT_FALSE(LiteRtNvidiaGlobalAttentionHeadsSupports(2, 40, 5, 0, 512));
+
+  // The workspace: none for shapes the launch does not take; the token
+  // launch's for tokens that fill their row tiles (a plan built for that
+  // launch runs this one in its workspace) and for the padded tiles of those
+  // that do not; the same for any number of KV heads.
+  EXPECT_EQ(LiteRtNvidiaGlobalAttentionHeadsWorkspaceBytes(2, 40, 5, 5, 0, 512),
+            0u);
+  EXPECT_EQ(
+      LiteRtNvidiaGlobalAttentionHeadsWorkspaceBytes(2, 40, 6, 6, 1024, 512),
+      0u);
+  EXPECT_EQ(
+      LiteRtNvidiaGlobalAttentionHeadsWorkspaceBytes(2, 40, 5, 5, 1024, 256),
+      0u);
+  for (const int seq : {60, 1000, 32768, 262144}) {
+    for (const int mask_rows : {1, 4}) {
+      EXPECT_EQ(LiteRtNvidiaGlobalAttentionHeadsWorkspaceBytes(
+                    2, 32, 4, mask_rows, seq, 512),
+                LiteRtNvidiaGlobalAttentionTokensWorkspaceBytes(
+                    32, 4, mask_rows, seq, 512))
+          << "seq=" << seq << " mask_rows=" << mask_rows;
+    }
+    EXPECT_EQ(
+        LiteRtNvidiaGlobalAttentionHeadsWorkspaceBytes(2, 40, 5, 1, seq, 512),
+        LiteRtNvidiaGlobalAttentionTokensWorkspaceBytes(48, 6, 1, seq, 512))
+        << "seq=" << seq;
+    EXPECT_EQ(
+        LiteRtNvidiaGlobalAttentionHeadsWorkspaceBytes(2, 8, 1, 1, seq, 512),
+        LiteRtNvidiaGlobalAttentionTokensWorkspaceBytes(16, 2, 1, seq, 512))
+        << "seq=" << seq;
+    EXPECT_EQ(
+        LiteRtNvidiaGlobalAttentionHeadsWorkspaceBytes(8, 40, 5, 5, seq, 512),
+        LiteRtNvidiaGlobalAttentionHeadsWorkspaceBytes(1, 40, 5, 5, seq, 512))
+        << "seq=" << seq;
+  }
+
+  uint16_t sentinel = 0;
+  bool mask = true;
+  const auto launch = [&](const void* q, const void* k, const void* v,
+                          const void* out, const void* workspace, int mask_rows,
+                          int tokens, int kv_heads, int rows, int seq,
+                          int depth) {
+    return LiteRtNvidiaLaunchGlobalAttentionHeads(
+        q, /*q_bf16=*/false, k, v, &mask, mask_rows, tokens, kv_heads, rows,
+        seq, depth, -1.0e4f, const_cast<void*>(out),
+        const_cast<void*>(workspace), /*stream=*/nullptr);
+  };
+  const void* buffer = &sentinel;
+  EXPECT_NE(
+      launch(nullptr, buffer, buffer, buffer, buffer, 5, 5, 2, 40, 64, 512),
+      cudaSuccess);
+  EXPECT_NE(
+      launch(buffer, nullptr, buffer, buffer, buffer, 5, 5, 2, 40, 64, 512),
+      cudaSuccess);
+  EXPECT_NE(
+      launch(buffer, buffer, nullptr, buffer, buffer, 5, 5, 2, 40, 64, 512),
+      cudaSuccess);
+  EXPECT_NE(
+      launch(buffer, buffer, buffer, nullptr, buffer, 5, 5, 2, 40, 64, 512),
+      cudaSuccess);
+  EXPECT_NE(
+      launch(buffer, buffer, buffer, buffer, nullptr, 5, 5, 2, 40, 64, 512),
+      cudaSuccess);
+  EXPECT_NE(
+      launch(buffer, buffer, buffer, buffer, buffer, 5, 5, 2, 41, 64, 512),
+      cudaSuccess);
+  EXPECT_NE(
+      launch(buffer, buffer, buffer, buffer, buffer, 2, 5, 2, 40, 64, 512),
+      cudaSuccess);
+  EXPECT_NE(
+      launch(buffer, buffer, buffer, buffer, buffer, 5, 5, 0, 40, 64, 512),
+      cudaSuccess);
+  EXPECT_NE(launch(buffer, buffer, buffer, buffer, buffer, 5, 5, 2, 40, 0, 512),
+            cudaSuccess);
+  EXPECT_NE(
+      launch(buffer, buffer, buffer, buffer, buffer, 5, 5, 2, 40, 64, 256),
+      cudaSuccess);
+}
+
+TEST(GlobalAttentionTest, HeadsTokensMatchReference) {
+  if (!HasComputeCapability80()) {
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer.";
+  }
+  // One to seven tokens of 1, 2, 4, 8 and 16 query heads, each pair once,
+  // over 1, 2, 4 and 8 KV heads and caches of whole and partial key tiles,
+  // with FP16 and BF16 queries in both precision modes. The masks in turn: a
+  // causal row per token at the end of the cache, holes, a token that sees
+  // nothing, a short visible prefix (the rest of the cache masked), one row
+  // for all the tokens, and none.
+  constexpr int kKvHeads[] = {1, 2, 4, 8};
+  constexpr int kSeqs[] = {1024, 1000, 4096, 4100};
+  constexpr float kFills[] = {-1.0e4f, -45824.0f, -INFINITY};
+  int index = 0;
+  for (const int query_heads : {1, 2, 4, 8, 16}) {
+    for (int tokens = 1; tokens <= 7; ++tokens, ++index) {
+      const int kv_heads = kKvHeads[index % 4];
+      const int seq = kSeqs[(index / 4 + index) % 4];
+      const float fill = kFills[(index / 6 + index) % 3];
+      const bool bf16 = (index / 2) % 2 == 0;
+      HeadsCase test_case = {kv_heads, query_heads,         tokens, seq, 0, 0,
+                             -1,       MaskKind::kPerToken, fill,   bf16};
+      switch (index % 6) {
+        case 0:  // causal, at the end of the cache
+          test_case.position = seq - tokens - 3;
+          break;
+        case 1:  // holes
+          test_case.position = seq / 2 + 17;
+          test_case.hole = 7;
+          break;
+        case 2:  // a token that sees nothing
+          test_case.position = seq / 3;
+          test_case.hidden_token = (index / 6) % tokens;
+          break;
+        case 3:  // a short visible prefix
+          test_case.position = seq / 16;
+          break;
+        case 4:  // one mask row for every token
+          test_case.position = seq - 70;
+          test_case.hole = 5;
+          test_case.mask_kind = MaskKind::kShared;
+          break;
+        default:  // no mask
+          test_case.mask_kind = MaskKind::kNone;
+          break;
+      }
+      RunHeadsReferenceCase(test_case,
+                            /*high_precision=*/(index / 3) % 2 == 0);
+      if (::testing::Test::HasFatalFailure()) return;
+    }
+  }
+  // The verify step and the decode step of two KV heads of eight query heads
+  // over 64k keys: five tokens and one, at the end of the cache and with a
+  // short visible prefix, in both precision modes.
+  for (const int tokens : {5, 1}) {
+    for (const int high_precision : {1, 0}) {
+      const ScopedHighPrecision precision(high_precision);
+      SCOPED_TRACE(::testing::Message() << "high_precision=" << high_precision);
+      const HeadsCase test_case = {
+          2,
+          8,
+          tokens,
+          65536,
+          high_precision != 0 ? 65536 - tokens - 3 : 65536 / 16,
+          high_precision != 0 ? 0 : 9,
+          -1,
+          MaskKind::kPerToken,
+          -45824.0f,
+          /*bf16=*/high_precision != 0};
+      SCOPED_TRACE(Describe(test_case));
+      const HeadsData data = MakeHeadsData(test_case);
+      const HeadsDevice device = UploadHeads(data);
+      std::vector<uint16_t> out;
+      RunHeads(LaunchOf(test_case, data, device), &out);
+      if (::testing::Test::HasFatalFailure()) return;
+      PrintReferenceError(test_case, high_precision != 0,
+                          ExpectRowsMatchReference(test_case, data, out,
+                                                   LongCacheRows(test_case),
+                                                   high_precision != 0));
+    }
+  }
+}
+
+TEST(GlobalAttentionTest, HeadsTokensLongCache262144) {
+  if (!HasComputeCapability80()) {
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer.";
+  }
+  // Two KV heads of eight query heads over 256k keys (1 GiB of keys and
+  // values): the five tokens of a verify step and the one of a decode step,
+  // at the end of the cache and with a short visible prefix. Six rows of
+  // each head are compared with the reference.
+  constexpr int kSeq = 262144;
+  HeadsCase test_case = {2,         8,
+                         5,         kSeq,
+                         kSeq - 8,  0,
+                         -1,        MaskKind::kPerToken,
+                         -45824.0f, /*bf16=*/true};
+  HeadsData data = MakeHeadsData(test_case);
+  HeadsDevice device = UploadHeads(data);
+  if (::testing::Test::HasFailure()) return;
+  for (const int tokens : {5, 1}) {
+    for (const bool masked_tail : {false, true}) {
+      test_case.tokens = tokens;
+      test_case.position = masked_tail ? kSeq / 16 : kSeq - tokens - 3;
+      SCOPED_TRACE(Describe(test_case));
+      // The same caches under other queries and another mask.
+      MakeHeadsQueries(test_case, 97u * tokens + (masked_tail ? 5u : 3u),
+                       &data);
+      MakeHeadsMask(test_case, &data);
+      device.q = Upload(data.q);
+      device.mask = Upload(data.mask);
+      std::vector<uint16_t> out;
+      RunHeads(LaunchOf(test_case, data, device), &out);
+      if (::testing::Test::HasFatalFailure()) return;
+      PrintReferenceError(test_case, /*high_precision=*/true,
+                          ExpectRowsMatchReference(test_case, data, out,
+                                                   LongCacheRows(test_case),
+                                                   /*high_precision=*/true));
+    }
+  }
+}
+
+TEST(GlobalAttentionTest, HeadBatchMatchesPerHeadLaunchesBitForBit) {
+  if (!HasComputeCapability80()) {
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer.";
+  }
+  // The KV heads in one launch and in a launch each, which take the same
+  // splits: the same bits, with one split (a short cache) and with several,
+  // for tokens that fill their row tiles and tokens that do not.
+  const HeadsCase cases[] = {
+      {2, 8, 5, 60, 40, 0, -1, MaskKind::kPerToken, -1.0e4f, true},
+      {2, 8, 5, 3000, 1500, 7, -1, MaskKind::kPerToken, -1.0e4f, true},
+      {2, 8, 5, 40000, 39990, 0, -1, MaskKind::kPerToken, -45824.0f, true},
+      {2, 8, 1, 40000, 39990, 0, -1, MaskKind::kPerToken, -45824.0f, true},
+      {2, 8, 4, 9216, 8126, 0, -1, MaskKind::kPerToken, -1.0e4f, false},
+      {4, 8, 7, 9216, 8121, 5, 3, MaskKind::kPerToken, -1.0e4f, true},
+      {8, 4, 3, 3000, 2900, 0, -1, MaskKind::kShared, -INFINITY, false},
+      {3, 16, 2, 20000, 0, 0, -1, MaskKind::kNone, -1.0e4f, true},
+  };
+  for (const int high_precision : {1, 0}) {
+    const ScopedHighPrecision precision(high_precision);
+    for (const HeadsCase& test_case : cases) {
+      SCOPED_TRACE(::testing::Message() << "high_precision=" << high_precision
+                                        << " " << Describe(test_case));
+      const HeadsData data = MakeHeadsData(test_case);
+      const HeadsDevice device = UploadHeads(data);
+      std::vector<uint16_t> batched;
+      std::vector<uint16_t> per_head;
+      {
+        const ScopedHeadBatch batch(1);
+        RunHeads(LaunchOf(test_case, data, device), &batched);
+      }
+      {
+        const ScopedHeadBatch batch(0);
+        RunHeads(LaunchOf(test_case, data, device), &per_head);
+      }
+      if (::testing::Test::HasFatalFailure()) return;
+      EXPECT_EQ(std::count(batched.begin(), batched.end(),
+                           static_cast<uint16_t>(0xffff)),
+                0)
+          << "a row was not written";
+      EXPECT_TRUE(batched == per_head);
+    }
+  }
+}
+
+TEST(GlobalAttentionTest, OddTokenTilesMatchTheirOwnLaunchesBitForBit) {
+  if (!HasComputeCapability80()) {
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer.";
+  }
+  // Tokens that leave the last row tile partly filled: every row tile of a
+  // KV head has the bits of a launch of its tokens alone (one KV head, the
+  // tile's tokens of every query head and their mask rows), when both take
+  // the same splits. The pad rows of a launch leave the real ones alone.
+  struct OddCase {
+    int kv_heads;
+    int query_heads;
+    int seq;
+    int position;
+    int hole;
+    int hidden_token;
+    MaskKind mask_kind;
+    float fill;
+    bool bf16;
+    int splits;
+  };
+  const OddCase cases[] = {
+      {1, 8, 3000, 1500, 0, -1, MaskKind::kPerToken, -1.0e4f, true, 1},
+      {2, 8, 3000, 2990, 7, -1, MaskKind::kPerToken, -1.0e4f, true, 4},
+      {2, 8, 9216, 8125, 0, -1, MaskKind::kPerToken, -45824.0f, true, 9},
+      {2, 8, 40000, 39990, 0, 0, MaskKind::kPerToken, -1.0e4f, false, 20},
+      {1, 4, 3000, 250, 9, -1, MaskKind::kShared, -INFINITY, false, 5},
+      {3, 2, 3000, 2970, 0, -1, MaskKind::kNone, -1.0e4f, true, 3},
+  };
+  for (const OddCase& odd : cases) {
+    for (const int tokens : {1, 3, 5, 7}) {
+      for (const int high_precision : {1, 0}) {
+        const ScopedHighPrecision precision(high_precision);
+        const ScopedSplits splits(odd.splits);
+        const HeadsCase test_case = {
+            odd.kv_heads, odd.query_heads, tokens,           odd.seq,
+            odd.position, odd.hole,        odd.hidden_token, odd.mask_kind,
+            odd.fill,     odd.bf16};
+        SCOPED_TRACE(::testing::Message()
+                     << "high_precision=" << high_precision
+                     << " splits=" << odd.splits << " " << Describe(test_case));
+        const int rows = odd.query_heads * tokens;
+        const int chunk = 16 / odd.query_heads;
+        const HeadsData data = MakeHeadsData(test_case);
+        const HeadsDevice device = UploadHeads(data);
+        // Both launches take the splits asked for.
+        ASSERT_EQ(LiteRtNvidiaGlobalAttentionHeadsSplits(
+                      odd.kv_heads, rows, tokens, odd.seq, odd.bf16),
+                  odd.splits);
+        std::vector<uint16_t> out;
+        RunHeads(LaunchOf(test_case, data, device), &out);
+        if (::testing::Test::HasFatalFailure()) return;
+        EXPECT_EQ(
+            std::count(out.begin(), out.end(), static_cast<uint16_t>(0xffff)),
+            0)
+            << "a row was not written";
+        for (int head = 0; head < odd.kv_heads; ++head) {
+          for (int first = 0; first < tokens; first += chunk) {
+            const int tile_tokens = std::min(chunk, tokens - first);
+            const int tile_rows = odd.query_heads * tile_tokens;
+            ASSERT_EQ(LiteRtNvidiaGlobalAttentionHeadsSplits(
+                          1, tile_rows, tile_tokens, odd.seq, odd.bf16),
+                      odd.splits);
+            // The tile's rows of this KV head, and where they are in `out`.
+            std::vector<uint16_t> tile_q(static_cast<size_t>(tile_rows) *
+                                         kDepth);
+            std::vector<size_t> source(tile_rows);
+            for (int r = 0; r < tile_rows; ++r) {
+              source[r] = static_cast<size_t>(head) * rows +
+                          (r / tile_tokens) * tokens + first + r % tile_tokens;
+              std::copy_n(data.q.begin() + source[r] * kDepth, kDepth,
+                          tile_q.begin() + static_cast<size_t>(r) * kDepth);
+            }
+            const bool per_token = odd.mask_kind == MaskKind::kPerToken;
+            auto tile_q_device = Upload(tile_q);
+            const size_t cache_bytes =
+                static_cast<size_t>(head) * odd.seq * kDepth * sizeof(uint16_t);
+            const HeadsLaunch tile_launch = {
+                tile_q_device.get(),
+                static_cast<const char*>(device.k.get()) + cache_bytes,
+                static_cast<const char*>(device.v.get()) + cache_bytes,
+                device.mask == nullptr
+                    ? nullptr
+                    : static_cast<const char*>(device.mask.get()) +
+                          (per_token ? static_cast<size_t>(first) * odd.seq
+                                     : 0),
+                per_token ? tile_tokens : 1,
+                tile_tokens,
+                /*kv_heads=*/1,
+                tile_rows,
+                odd.seq,
+                odd.fill,
+                odd.bf16};
+            std::vector<uint16_t> tile_out;
+            RunHeads(tile_launch, &tile_out);
+            if (::testing::Test::HasFatalFailure()) return;
+            for (int r = 0; r < tile_rows; ++r) {
+              EXPECT_EQ(std::memcmp(&out[source[r] * kDepth],
+                                    &tile_out[static_cast<size_t>(r) * kDepth],
+                                    kDepth * sizeof(uint16_t)),
+                        0)
+                  << "head=" << head << " first token=" << first
+                  << " row=" << r;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(GlobalAttentionTest, WideOffMatchesLegacyTokensLaunchBitForBit) {
+  if (!HasComputeCapability80()) {
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer.";
+  }
+  // With the wide blocks off, tokens that fill their row tiles run as the
+  // token launch of each KV head, in the token launch's workspace.
+  for (const int head_batch : {0, 1}) {
+    const ScopedWide wide(0);
+    const ScopedHeadBatch batch(head_batch);
+    for (const int tokens : {2, 4, 6}) {
+      for (const int seq : {60, 3000, 40000}) {
+        for (const bool bf16 : {true, false}) {
+          const HeadsCase test_case = {
+              2,
+              8,
+              tokens,
+              seq,
+              seq - tokens - 3,
+              seq == 3000 ? 7 : 0,
+              tokens == 4 && seq == 3000 ? 1 : -1,
+              seq == 60 ? MaskKind::kShared : MaskKind::kPerToken,
+              -1.0e4f,
+              bf16};
+          SCOPED_TRACE(::testing::Message() << "head_batch=" << head_batch
+                                            << " " << Describe(test_case));
+          const int rows = 8 * tokens;
+          EXPECT_EQ(LiteRtNvidiaGlobalAttentionHeadsSplits(2, rows, tokens, seq,
+                                                           bf16),
+                    0);
+          const HeadsData data = MakeHeadsData(test_case);
+          const HeadsDevice device = UploadHeads(data);
+          std::vector<uint16_t> out;
+          RunHeads(LaunchOf(test_case, data, device), &out);
+          if (::testing::Test::HasFatalFailure()) return;
+          const size_t head_bytes =
+              static_cast<size_t>(rows) * kDepth * sizeof(uint16_t);
+          const size_t cache_bytes =
+              static_cast<size_t>(seq) * kDepth * sizeof(uint16_t);
+          auto out_device = AllocateCuda(head_bytes);
+          auto workspace =
+              AllocateCuda(LiteRtNvidiaGlobalAttentionTokensWorkspaceBytes(
+                  rows, tokens, data.mask_rows, seq, kDepth));
+          ASSERT_NE(out_device, nullptr);
+          ASSERT_NE(workspace, nullptr);
+          for (int head = 0; head < 2; ++head) {
+            ASSERT_EQ(cudaMemset(out_device.get(), 0xff, head_bytes),
+                      cudaSuccess);
+            ASSERT_EQ(
+                LiteRtNvidiaLaunchGlobalAttentionTokens(
+                    static_cast<const char*>(device.q.get()) +
+                        head * head_bytes,
+                    bf16,
+                    static_cast<const char*>(device.k.get()) +
+                        head * cache_bytes,
+                    static_cast<const char*>(device.v.get()) +
+                        head * cache_bytes,
+                    static_cast<const bool*>(device.mask.get()), data.mask_rows,
+                    tokens, rows, seq, kDepth, test_case.fill, out_device.get(),
+                    workspace.get(), /*stream=*/nullptr),
+                cudaSuccess);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            std::vector<uint16_t> legacy(head_bytes / sizeof(uint16_t));
+            ASSERT_EQ(cudaMemcpy(legacy.data(), out_device.get(), head_bytes,
+                                 cudaMemcpyDeviceToHost),
+                      cudaSuccess);
+            EXPECT_EQ(
+                std::memcmp(&out[static_cast<size_t>(head) * rows * kDepth],
+                            legacy.data(), head_bytes),
+                0)
+                << "head=" << head;
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(GlobalAttentionTest, WideMatchesLegacyBitForBitAtEqualSplits) {
+  if (!HasComputeCapability80()) {
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer.";
+  }
+  // The wide blocks do the token launch's sums: asked for the splits that
+  // launch takes on this device (two blocks per multiprocessor, at most 336
+  // and at most a key tile each), the launch of one KV head has its bits, in
+  // both precision modes. The short cache has fewer key tiles than the
+  // device has such blocks (a split per key tile), the long one more.
+  int device_id = 0;
+  int multiprocessors = 0;
+  ASSERT_EQ(cudaGetDevice(&device_id), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&multiprocessors,
+                                   cudaDevAttrMultiProcessorCount, device_id),
+            cudaSuccess);
+  for (const int high_precision : {1, 0}) {
+    const ScopedHighPrecision precision(high_precision);
+    for (const int tokens : {2, 4, 6}) {
+      for (const int seq : {1000, 65536}) {
+        for (const bool bf16 : {true, false}) {
+          const HeadsCase test_case = {
+              1,
+              8,
+              tokens,
+              seq,
+              seq - tokens - 3,
+              seq == 1000 ? 7 : 0,
+              -1,
+              tokens == 4 ? MaskKind::kShared : MaskKind::kPerToken,
+              -1.0e4f,
+              bf16};
+          SCOPED_TRACE(::testing::Message()
+                       << "high_precision=" << high_precision << " "
+                       << Describe(test_case));
+          const int rows = 8 * tokens;
+          const int tiles = (seq + 63) / 64;
+          const int legacy_splits = std::min({2 * multiprocessors, 336, tiles});
+          if (seq == 1000) {
+            ASSERT_EQ(legacy_splits, tiles);
+          } else {
+            ASSERT_LT(legacy_splits, tiles);
+          }
+          const HeadsData data = MakeHeadsData(test_case);
+          const HeadsDevice device = UploadHeads(data);
+          std::vector<uint16_t> wide_out;
+          {
+            const ScopedWide wide(1);
+            const ScopedSplits splits(legacy_splits);
+            ASSERT_EQ(LiteRtNvidiaGlobalAttentionHeadsSplits(1, rows, tokens,
+                                                             seq, bf16),
+                      legacy_splits);
+            RunHeads(LaunchOf(test_case, data, device), &wide_out);
+          }
+          if (::testing::Test::HasFatalFailure()) return;
+          const size_t out_bytes = data.q.size() * sizeof(uint16_t);
+          auto out_device = AllocateCuda(out_bytes);
+          auto workspace =
+              AllocateCuda(LiteRtNvidiaGlobalAttentionTokensWorkspaceBytes(
+                  rows, tokens, data.mask_rows, seq, kDepth));
+          ASSERT_NE(out_device, nullptr);
+          ASSERT_NE(workspace, nullptr);
+          ASSERT_EQ(cudaMemset(out_device.get(), 0xff, out_bytes), cudaSuccess);
+          ASSERT_EQ(LiteRtNvidiaLaunchGlobalAttentionTokens(
+                        device.q.get(), bf16, device.k.get(), device.v.get(),
+                        static_cast<const bool*>(device.mask.get()),
+                        data.mask_rows, tokens, rows, seq, kDepth,
+                        test_case.fill, out_device.get(), workspace.get(),
+                        /*stream=*/nullptr),
+                    cudaSuccess);
+          ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+          std::vector<uint16_t> legacy_out(data.q.size());
+          ASSERT_EQ(cudaMemcpy(legacy_out.data(), out_device.get(), out_bytes,
+                               cudaMemcpyDeviceToHost),
+                    cudaSuccess);
+          ASSERT_EQ(wide_out.size(), legacy_out.size());
+          for (size_t i = 0; i < wide_out.size(); ++i) {
+            if (wide_out[i] != legacy_out[i]) {
+              ADD_FAILURE()
+                  << "splits=" << legacy_splits << ": row " << i / kDepth
+                  << " dim " << i % kDepth << " is " << wide_out[i]
+                  << ", the token launch's " << legacy_out[i];
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// The kernel launches a capture of the launch records, and of those the ones
+// with the wide blocks' shared memory and their grids' KV heads.
+struct CapturedLaunches {
+  int kernels = 0;
+  int wide = 0;
+  unsigned int wide_heads = 0;
+};
+
+void CountLaunches(cudaGraph_t graph, CapturedLaunches* launches) {
+  size_t node_count = 0;
+  ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &node_count), cudaSuccess);
+  std::vector<cudaGraphNode_t> nodes(node_count);
+  ASSERT_EQ(cudaGraphGetNodes(graph, nodes.data(), &node_count), cudaSuccess);
+  for (const cudaGraphNode_t node : nodes) {
+    cudaGraphNodeType type;
+    ASSERT_EQ(cudaGraphNodeGetType(node, &type), cudaSuccess);
+    if (type != cudaGraphNodeTypeKernel) continue;
+    cudaKernelNodeParams params;
+    ASSERT_EQ(cudaGraphKernelNodeGetParams(node, &params), cudaSuccess);
+    ++launches->kernels;
+    if (params.sharedMemBytes ==
+        static_cast<unsigned int>(kThreeTileSharedBytes)) {
+      ++launches->wide;
+      launches->wide_heads += params.gridDim.z;
+    }
+  }
+}
+
+TEST(GlobalAttentionTest, HeadsTokensGraphCaptureReplay) {
+  if (!HasComputeCapability80()) {
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer.";
+  }
+  // An engine's step is recorded into a CUDA graph, and the launch recorded
+  // may be the first to ask the device for the wide blocks. The capture must
+  // come through and hold one launch of the wide blocks for the KV heads,
+  // and the graph's replays must give the bits of a launch outside any
+  // capture over what the buffers hold then: the keys, the values and the
+  // mask are rewritten in place between the replays, as a model's caches and
+  // mask are between steps.
+  for (const int tokens : {5, 1}) {
+    for (const bool bf16 : {true, false}) {
+      const int high_precision = bf16 ? 1 : 0;
+      const ScopedHighPrecision precision(high_precision);
+      HeadsCase test_case = {
+          2, 8, tokens, 3000, 2500, 9, -1, MaskKind::kPerToken, -1.0e4f, bf16};
+      SCOPED_TRACE(::testing::Message() << "high_precision=" << high_precision
+                                        << " " << Describe(test_case));
+      const HeadsData first = MakeHeadsData(test_case);
+      // Other keys and values, and a mask that ends at another key tile.
+      HeadsData second = first;
+      FillRandomHalf(12345u, 0.5f, &second.k);
+      FillRandomHalf(54321u, 4.0f, &second.v);
+      test_case.position = 1203;
+      test_case.hole = 0;
+      MakeHeadsMask(test_case, &second);
+      const HeadsDevice device = UploadHeads(first);
+      const HeadsLaunch launch = LaunchOf(test_case, first, device);
+      const size_t out_bytes = first.q.size() * sizeof(uint16_t);
+      auto out_device = AllocateCuda(out_bytes);
+      auto workspace =
+          AllocateCuda(LiteRtNvidiaGlobalAttentionHeadsWorkspaceBytes(
+              launch.kv_heads, launch.rows, launch.tokens, launch.mask_rows,
+              launch.seq, kDepth));
+      ASSERT_NE(out_device, nullptr);
+      ASSERT_NE(workspace, nullptr);
+      const auto write = [&](const HeadsData& data) {
+        ASSERT_EQ(cudaMemcpy(device.k.get(), data.k.data(),
+                             data.k.size() * sizeof(uint16_t),
+                             cudaMemcpyHostToDevice),
+                  cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(device.v.get(), data.v.data(),
+                             data.v.size() * sizeof(uint16_t),
+                             cudaMemcpyHostToDevice),
+                  cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(device.mask.get(), data.mask.data(),
+                             data.mask.size(), cudaMemcpyHostToDevice),
+                  cudaSuccess);
+      };
+      const auto read = [&](std::vector<uint16_t>* out) {
+        out->resize(first.q.size());
+        ASSERT_EQ(cudaMemcpy(out->data(), out_device.get(), out_bytes,
+                             cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        ASSERT_EQ(cudaMemset(out_device.get(), 0xff, out_bytes), cudaSuccess);
+      };
+
+      // The scope has the launch inside the capture ask the device.
+      const ScopedWide wide(1);
+      cudaStream_t stream = nullptr;
+      ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+      ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal),
+                cudaSuccess);
+      const cudaError_t captured_launch =
+          LaunchHeads(launch, out_device.get(), workspace.get(), stream);
+      cudaGraph_t graph = nullptr;
+      ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+      ASSERT_EQ(captured_launch, cudaSuccess);
+      ASSERT_NE(graph, nullptr);
+      CapturedLaunches launches;
+      CountLaunches(graph, &launches);
+      if (::testing::Test::HasFatalFailure()) return;
+      EXPECT_EQ(launches.wide, 1);
+      EXPECT_EQ(launches.wide_heads, 2u);
+      // The mask's summary, the blocks, and the merge of their splits.
+      EXPECT_EQ(launches.kernels, 3);
+      cudaGraphExec_t exec = nullptr;
+      ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+      ASSERT_EQ(cudaMemset(out_device.get(), 0xff, out_bytes), cudaSuccess);
+      std::vector<uint16_t> replayed[2];
+      std::vector<uint16_t> direct[2];
+      for (int step = 0; step < 2; ++step) {
+        write(step == 0 ? first : second);
+        if (::testing::Test::HasFatalFailure()) return;
+        ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        read(&replayed[step]);
+        if (::testing::Test::HasFatalFailure()) return;
+        ASSERT_EQ(
+            LaunchHeads(launch, out_device.get(), workspace.get(), stream),
+            cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        read(&direct[step]);
+        if (::testing::Test::HasFatalFailure()) return;
+        EXPECT_EQ(std::count(replayed[step].begin(), replayed[step].end(),
+                             static_cast<uint16_t>(0xffff)),
+                  0)
+            << "step=" << step << ": a row was not written";
+        EXPECT_TRUE(replayed[step] == direct[step]) << "step=" << step;
+      }
+      EXPECT_FALSE(replayed[0] == replayed[1]);
+      // The replay over the second step's buffers is the reference's.
+      PrintReferenceError(test_case, high_precision != 0,
+                          ExpectRowsMatchReference(
+                              test_case, second, replayed[1],
+                              SampledRows(test_case), high_precision != 0));
+      EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+      EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+      EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+    }
+  }
+}
+
+TEST(GlobalAttentionTest, SwitchesRestoreEnvironmentDefault) {
+  if (!HasComputeCapability80()) {
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer.";
+  }
+  // Every switch is on unless the environment says otherwise (the tests run
+  // without the variables): an override stands until -1 restores that.
+  constexpr int kSeq = 9216;  // 144 key tiles
+  const auto splits = [&](int tokens) {
+    return LiteRtNvidiaGlobalAttentionHeadsSplits(2, 8 * tokens, tokens, kSeq,
+                                                  /*q_bf16=*/true);
+  };
+  // The wide blocks: off for tokens the token launch takes, never for others.
+  const int automatic = splits(4);
+  EXPECT_GT(automatic, 0);
+  EXPECT_LE(2 * automatic, 144);
+  EXPECT_GT(splits(5), 0);
+  LiteRtNvidiaSetGlobalAttentionWide(0);
+  EXPECT_EQ(splits(4), 0);
+  EXPECT_GT(splits(5), 0);
+  LiteRtNvidiaSetGlobalAttentionWide(1);
+  EXPECT_EQ(splits(4), automatic);
+  LiteRtNvidiaSetGlobalAttentionWide(0);
+  LiteRtNvidiaSetGlobalAttentionWide(-1);
+  EXPECT_EQ(splits(4), automatic);
+
+  // The split count: what is asked for within what the workspace holds for
+  // the two heads (144 key tiles: 72 splits each), the launch's own again
+  // with 0 and with -1.
+  LiteRtNvidiaSetGlobalAttentionSplits(3);
+  EXPECT_EQ(splits(4), 3);
+  EXPECT_EQ(splits(5), 3);
+  LiteRtNvidiaSetGlobalAttentionSplits(100000);
+  EXPECT_EQ(splits(4), 72);
+  // Seven tokens are four row tiles, two blocks of three: 36 splits each.
+  EXPECT_EQ(splits(7), 36);
+  LiteRtNvidiaSetGlobalAttentionSplits(0);
+  EXPECT_EQ(splits(4), automatic);
+  LiteRtNvidiaSetGlobalAttentionSplits(3);
+  LiteRtNvidiaSetGlobalAttentionSplits(-1);
+  EXPECT_EQ(splits(4), automatic);
+
+  // The heads' launch: one launch of the wide blocks for the two heads, or
+  // one each, as a capture records them.
+  const HeadsCase test_case = {
+      2, 8, 5, kSeq, 9000, 0, -1, MaskKind::kPerToken, -1.0e4f, true};
+  const HeadsData data = MakeHeadsData(test_case);
+  const HeadsDevice device = UploadHeads(data);
+  const HeadsLaunch launch = LaunchOf(test_case, data, device);
+  auto out_device = AllocateCuda(data.q.size() * sizeof(uint16_t));
+  auto workspace = AllocateCuda(LiteRtNvidiaGlobalAttentionHeadsWorkspaceBytes(
+      launch.kv_heads, launch.rows, launch.tokens, launch.mask_rows, launch.seq,
+      kDepth));
+  ASSERT_NE(out_device, nullptr);
+  ASSERT_NE(workspace, nullptr);
+  const auto capture = [&](CapturedLaunches* launches) {
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal),
+              cudaSuccess);
+    const cudaError_t status =
+        LaunchHeads(launch, out_device.get(), workspace.get(), stream);
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+    ASSERT_EQ(status, cudaSuccess);
+    ASSERT_NE(graph, nullptr);
+    CountLaunches(graph, launches);
+    EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+    EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+  };
+  for (const int head_batch : {-1, 0, 1, 0, -1}) {
+    SCOPED_TRACE(::testing::Message() << "head_batch=" << head_batch);
+    LiteRtNvidiaSetGlobalAttentionHeadBatch(head_batch);
+    CapturedLaunches launches;
+    capture(&launches);
+    if (::testing::Test::HasFatalFailure()) break;
+    // The mask's summary once; the blocks and the merge once, or per head.
+    EXPECT_EQ(launches.wide, head_batch == 0 ? 2 : 1);
+    EXPECT_EQ(launches.wide_heads, 2u);
+    EXPECT_EQ(launches.kernels, head_batch == 0 ? 5 : 3);
+  }
+  LiteRtNvidiaSetGlobalAttentionHeadBatch(-1);
+}
+
+// Prints what a verify step's and a decode step's attention over the global
+// caches of two KV heads cost, as a stream's launches and as the replays of
+// a CUDA graph: the launch of this file for five tokens, for four and for
+// one, with its switches on and off, against the launches they replace (the
+// token launch of four tokens per KV head and the decode kernel for the
+// fifth; the decode kernel for one). Run it by name with the disabled tests
+// included: --gunit_also_run_disabled_tests
+// --gunit_filter='*BenchmarkVerifyTokens*' (--gtest_... with open-source
+// GoogleTest).
+TEST(GlobalAttentionTest, DISABLED_BenchmarkVerifyTokens) {
+  if (!HasComputeCapability80()) {
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer.";
+  }
+  constexpr int kKvHeads = 2;
+  constexpr int kQueryHeads = 8;
+  constexpr int kTokens = 5;
+  constexpr float kFill = -45824.0f;
+  int device_id = 0;
+  int multiprocessors = 0;
+  ASSERT_EQ(cudaGetDevice(&device_id), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&multiprocessors,
+                                   cudaDevAttrMultiProcessorCount, device_id),
+            cudaSuccess);
+  std::printf(
+      "[benchmark] %d multiprocessors; %d KV heads x %d query heads, "
+      "depth %d, BF16 queries\n",
+      multiprocessors, kKvHeads, kQueryHeads, kDepth);
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  for (const int seq : {4096, 65536, 131072, 262144}) {
+    const int iterations = seq <= 4096 ? 200 : seq <= 65536 ? 60 : 30;
+    // Five tokens at the end of the cache, a mask row each.
+    const HeadsCase five = {
+        kKvHeads, kQueryHeads,         kTokens, seq, seq - kTokens, 0,
+        -1,       MaskKind::kPerToken, kFill,   true};
+    const HeadsData data = MakeHeadsData(five);
+    const HeadsDevice device = UploadHeads(data);
+    // The rows of the first four tokens, of the fifth and of the first, as
+    // launches of those tokens take them.
+    const auto rows_of = [&](int first, int count) {
+      std::vector<uint16_t> q(static_cast<size_t>(kKvHeads) * kQueryHeads *
+                              count * kDepth);
+      for (int head = 0; head < kKvHeads; ++head) {
+        for (int query_head = 0; query_head < kQueryHeads; ++query_head) {
+          for (int token = 0; token < count; ++token) {
+            std::copy_n(
+                data.q.begin() +
+                    ((static_cast<size_t>(head) * kQueryHeads + query_head) *
+                         kTokens +
+                     first + token) *
+                        kDepth,
+                kDepth,
+                q.begin() +
+                    ((static_cast<size_t>(head) * kQueryHeads + query_head) *
+                         count +
+                     token) *
+                        kDepth);
+          }
+        }
+      }
+      return Upload(q);
+    };
+    auto q_four = rows_of(0, 4);
+    auto q_fifth = rows_of(4, 1);
+    auto q_first = rows_of(0, 1);
+    const size_t out_bytes = data.q.size() * sizeof(uint16_t);
+    auto out_device = AllocateCuda(out_bytes);
+    auto workspace = AllocateCuda(std::max(
+        {LiteRtNvidiaGlobalAttentionHeadsWorkspaceBytes(
+             kKvHeads, kQueryHeads * kTokens, kTokens, kTokens, seq, kDepth),
+         LiteRtNvidiaGlobalAttentionTokensWorkspaceBytes(kQueryHeads * 4, 4, 4,
+                                                         seq, kDepth),
+         LiteRtNvidiaDecodeAttentionWorkspaceBytes(kKvHeads, kQueryHeads, seq,
+                                                   kDepth)}));
+    ASSERT_NE(out_device, nullptr);
+    ASSERT_NE(workspace, nullptr);
+    const bool* mask = static_cast<const bool*>(device.mask.get());
+    const size_t cache_bytes =
+        static_cast<size_t>(seq) * kDepth * sizeof(uint16_t);
+
+    const auto heads = [&](const void* q, int tokens, cudaStream_t s) {
+      return LiteRtNvidiaLaunchGlobalAttentionHeads(
+          q, /*q_bf16=*/true, device.k.get(), device.v.get(), mask, tokens,
+          tokens, kKvHeads, kQueryHeads * tokens, seq, kDepth, kFill,
+          out_device.get(), workspace.get(), s);
+    };
+    // The launches of the plan before this one: the first four tokens of
+    // each KV head as a token launch and the fifth on the decode kernel.
+    const auto before_five = [&](cudaStream_t s) {
+      const size_t head_bytes =
+          static_cast<size_t>(kQueryHeads) * 4 * kDepth * sizeof(uint16_t);
+      for (int head = 0; head < kKvHeads; ++head) {
+        const cudaError_t status = LiteRtNvidiaLaunchGlobalAttentionTokens(
+            static_cast<const char*>(q_four.get()) + head * head_bytes,
+            /*q_bf16=*/true,
+            static_cast<const char*>(device.k.get()) + head * cache_bytes,
+            static_cast<const char*>(device.v.get()) + head * cache_bytes, mask,
+            4, 4, kQueryHeads * 4, seq, kDepth, kFill,
+            static_cast<char*>(out_device.get()) + head * head_bytes,
+            workspace.get(), s);
+        if (status != cudaSuccess) return status;
+      }
+      return LiteRtNvidiaLaunchDecodeAttention(
+          q_fifth.get(), /*q_bf16=*/true, device.k.get(), device.v.get(),
+          mask + static_cast<size_t>(4) * seq, /*mask_rows=*/1, kKvHeads,
+          kQueryHeads, seq, kDepth, kFill, out_device.get(), workspace.get(),
+          s);
+    };
+    const auto before_one = [&](cudaStream_t s) {
+      return LiteRtNvidiaLaunchDecodeAttention(
+          q_first.get(), /*q_bf16=*/true, device.k.get(), device.v.get(), mask,
+          /*mask_rows=*/1, kKvHeads, kQueryHeads, seq, kDepth, kFill,
+          out_device.get(), workspace.get(), s);
+    };
+
+    struct Variant {
+      const char* name;
+      int wide;
+      int head_batch;
+      std::function<cudaError_t(cudaStream_t)> launch;
+    };
+    const Variant variants[] = {
+        {"T=5 heads launch", 1, 1,
+         [&](cudaStream_t s) { return heads(device.q.get(), 5, s); }},
+        {"T=5 heads launch, HEAD_BATCH=0", 1, 0,
+         [&](cudaStream_t s) { return heads(device.q.get(), 5, s); }},
+        {"T=5 before (4 tokens/head + decode)", 1, 1, before_five},
+        {"T=4 heads launch", 1, 1,
+         [&](cudaStream_t s) { return heads(q_four.get(), 4, s); }},
+        {"T=4 heads launch, HEAD_BATCH=0", 1, 0,
+         [&](cudaStream_t s) { return heads(q_four.get(), 4, s); }},
+        {"T=4 heads launch, WIDE=0", 0, 1,
+         [&](cudaStream_t s) { return heads(q_four.get(), 4, s); }},
+        {"T=1 heads launch", 1, 1,
+         [&](cudaStream_t s) { return heads(q_first.get(), 1, s); }},
+        {"T=1 heads launch, HEAD_BATCH=0", 1, 0,
+         [&](cudaStream_t s) { return heads(q_first.get(), 1, s); }},
+        {"T=1 before (decode kernel)", 1, 1, before_one},
+    };
+    const double cache_gigabytes =
+        2.0 * kKvHeads * static_cast<double>(cache_bytes) / 1.0e9;
+    for (const Variant& variant : variants) {
+      const ScopedWide wide(variant.wide);
+      const ScopedHeadBatch batch(variant.head_batch);
+      const auto microseconds = [&](const std::function<cudaError_t()>& run) {
+        for (int i = 0; i < 3; ++i) {
+          EXPECT_EQ(run(), cudaSuccess);
+        }
+        EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < iterations; ++i) {
+          EXPECT_EQ(run(), cudaSuccess);
+        }
+        EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        const std::chrono::duration<double, std::micro> elapsed =
+            std::chrono::steady_clock::now() - start;
+        return elapsed.count() / iterations;
+      };
+      const double stream_us =
+          microseconds([&] { return variant.launch(stream); });
+      ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal),
+                cudaSuccess);
+      const cudaError_t captured = variant.launch(stream);
+      cudaGraph_t graph = nullptr;
+      ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+      ASSERT_EQ(captured, cudaSuccess);
+      cudaGraphExec_t exec = nullptr;
+      ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+      const double graph_us =
+          microseconds([&] { return cudaGraphLaunch(exec, stream); });
+      EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+      EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+      std::printf(
+          "[benchmark] seq=%-6d %-36s stream %9.1f us  graph %9.1f us  "
+          "(%.2f GB of keys and values: %.0f GB/s per read)\n",
+          seq, variant.name, stream_us, graph_us, cache_gigabytes,
+          cache_gigabytes / (graph_us * 1.0e-6));
+    }
+    std::printf("[benchmark] seq=%-6d splits: T=5 %d, T=4 %d, T=1 %d\n", seq,
+                LiteRtNvidiaGlobalAttentionHeadsSplits(
+                    kKvHeads, kQueryHeads * 5, 5, seq, true),
+                LiteRtNvidiaGlobalAttentionHeadsSplits(
+                    kKvHeads, kQueryHeads * 4, 4, seq, true),
+                LiteRtNvidiaGlobalAttentionHeadsSplits(kKvHeads, kQueryHeads, 1,
+                                                       seq, true));
+  }
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
 
 }  // namespace

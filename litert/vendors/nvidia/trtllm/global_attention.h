@@ -116,4 +116,79 @@ extern "C" int32_t LiteRtNvidiaGlobalAttentionTokensBlockTiles(int32_t rows,
                                                                int32_t tokens,
                                                                bool q_bf16);
 
+// The token attention for the KV heads of a block in one launch, and for any
+// number of tokens (Gemma 4 26B's verify step: five tokens of eight query
+// heads over each of two KV heads): q and out are [kv_heads, rows, depth]
+// with row = query head * tokens + token, k and v are [kv_heads, seq, depth],
+// and the mask, shared by the heads, has `tokens` rows or 1. The tokens that
+// do not fill 16 rows are padded with copies of the last one, computed and
+// not written.
+//
+// A block owns three row tiles of a KV head and one multiprocessor, and
+// reads each key and value once for its rows: one read of every cache per
+// launch, whatever the tokens. The heads' blocks share the launch, so the
+// launches of the mask summary and of the merge are one each, and the splits
+// are a full wave of the device's multiprocessors over all the heads. The
+// softmax and the two products are those of
+// LiteRtNvidiaLaunchGlobalAttentionTokens (FP32 online softmax and sums,
+// LITERT_NVIDIA_GLOBAL_ATTENTION_HIGH_PRECISION); the results differ from
+// that launch's only by the order in which the splits' partial sums are
+// added, that is, by the split count.
+//
+// Switches, read from the environment of the process when a launch first
+// asks, all on unless the variable is "0":
+//  - LITERT_NVIDIA_GLOBAL_ATTENTION_WIDE=0: token counts that
+//    LiteRtNvidiaGlobalAttentionTokensSupports takes run as one
+//    LiteRtNvidiaLaunchGlobalAttentionTokens launch per KV head, with its
+//    bits. Other token counts have no other kernel and are not affected.
+//  - LITERT_NVIDIA_GLOBAL_ATTENTION_HEAD_BATCH=0: one launch per KV head with
+//    the same split count, and so the same bits.
+//  - LITERT_NVIDIA_GLOBAL_ATTENTION_SPLITS=<n>: asks for n splits (for
+//    measurements; the launch takes at most what its workspace holds).
+//
+// Supports depth 512, rows / tokens query heads in {1, 2, 4, 8, 16}, any
+// tokens, and mask_rows 1 or tokens. `workspace` needs
+// LiteRtNvidiaGlobalAttentionHeadsWorkspaceBytes() bytes, which depends only
+// on the shapes and not on kv_heads: for tokens that fill their row tiles it
+// is LiteRtNvidiaGlobalAttentionTokensWorkspaceBytes(), so a workspace sized
+// for one head's token launch serves the launch of all the heads. Requires
+// compute capability 8.0 or newer and 62 KB of shared memory per block; a
+// device without them returns cudaErrorNotSupported for token counts that
+// LiteRtNvidiaGlobalAttentionTokensSupports does not take.
+extern "C" bool LiteRtNvidiaGlobalAttentionHeadsSupports(int32_t kv_heads,
+                                                         int32_t rows,
+                                                         int32_t tokens,
+                                                         int32_t mask_rows,
+                                                         int32_t depth);
+
+extern "C" size_t LiteRtNvidiaGlobalAttentionHeadsWorkspaceBytes(
+    int32_t kv_heads, int32_t rows, int32_t tokens, int32_t mask_rows,
+    int32_t seq, int32_t depth);
+
+extern "C" cudaError_t LiteRtNvidiaLaunchGlobalAttentionHeads(
+    const void* q, bool q_bf16, const void* k, const void* v, const bool* mask,
+    int32_t mask_rows, int32_t tokens, int32_t kv_heads, int32_t rows,
+    int32_t seq, int32_t depth, float fill, void* out, void* workspace,
+    cudaStream_t stream);
+
+// The split count of a LiteRtNvidiaLaunchGlobalAttentionHeads launch of
+// these shapes on the current device: every block walks one key tile in that
+// many. 0 for shapes the launch does not take and for launches that run as
+// LiteRtNvidiaLaunchGlobalAttentionTokens ones. For tests and measurements.
+extern "C" int32_t LiteRtNvidiaGlobalAttentionHeadsSplits(
+    int32_t kv_heads, int32_t rows, int32_t tokens, int32_t seq, bool q_bf16);
+
+// Overrides of the switches above, for tests and measurements: 1 on, 0 off,
+// -1 (the initial state) what the environment said when the first launch
+// asked. LiteRtNvidiaSetGlobalAttentionWide also forgets what the devices
+// answered when asked for the blocks' shared memory: the next launch on a
+// device asks it again.
+extern "C" void LiteRtNvidiaSetGlobalAttentionWide(int32_t enabled);
+extern "C" void LiteRtNvidiaSetGlobalAttentionHeadBatch(int32_t enabled);
+
+// The split count LiteRtNvidiaLaunchGlobalAttentionHeads is asked for: a
+// positive count, 0 for the launch's own, -1 (the initial state) what
+// LITERT_NVIDIA_GLOBAL_ATTENTION_SPLITS said when the first launch asked.
+extern "C" void LiteRtNvidiaSetGlobalAttentionSplits(int32_t splits);
+
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_GLOBAL_ATTENTION_H_
