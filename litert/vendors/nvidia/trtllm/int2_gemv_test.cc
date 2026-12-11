@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -258,6 +259,13 @@ struct ScopedOutputsPerBlock {
   ~ScopedOutputsPerBlock() { LiteRtNvidiaSetSubbyteGemvOutputsPerBlock(0); }
 };
 
+struct ScopedSubbyteGemvFlat {
+  explicit ScopedSubbyteGemvFlat(int32_t enabled) {
+    LiteRtNvidiaSetSubbyteGemvFlatForTest(enabled);
+  }
+  ~ScopedSubbyteGemvFlat() { LiteRtNvidiaSetSubbyteGemvFlatForTest(-1); }
+};
+
 TEST(Int2GemvTest, AdaptiveTilesMatchDefaultBitForBit) {
   struct ParityCase {
     int bit_width;
@@ -419,6 +427,23 @@ struct ScopedRotatedGroupFusedDebug {
     LiteRtNvidiaSetRotatedGroupFusedDebugForTest(-1, 0);
   }
 };
+
+struct ScopedRotatedGroupInline {
+  explicit ScopedRotatedGroupInline(int32_t enabled) {
+    LiteRtNvidiaSetRotatedGroupInlineForTest(enabled);
+  }
+  ~ScopedRotatedGroupInline() { LiteRtNvidiaSetRotatedGroupInlineForTest(-1); }
+};
+
+bool DeviceBytesEqual(const void* a, const void* b, size_t bytes) {
+  std::vector<uint8_t> ha(bytes);
+  std::vector<uint8_t> hb(bytes);
+  EXPECT_EQ(cudaMemcpy(ha.data(), a, bytes, cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  EXPECT_EQ(cudaMemcpy(hb.data(), b, bytes, cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  return std::memcmp(ha.data(), hb.data(), bytes) == 0;
+}
 
 struct FusedKeySpec {
   int d;
@@ -1170,6 +1195,444 @@ TEST(Int2GemvTest, TimesSubbyteGemvShapes) {
   }
 
   ASSERT_NO_FATAL_FAILURE(TimeFusedGroups());
+
+  // Flat vs looped dynamic-INT8 group GEMV timing (warm and 256 MiB L2-evicted
+  // cold) for the tiny decode shapes targeted by the flat body.
+  {
+    struct FlatBenchCase {
+      const char* name;
+      int input_size;
+      int output_size;
+      int bit_width;
+      int act_mode;
+      int num_tiles;
+    };
+    const FlatBenchCase flat_cases[] = {
+        {"[8192->4] int8 bf16_dyn", 8192, 4, 8,
+         kLiteRtNvidiaSubbyteGemvActBf16DynamicInt8, 0},
+        {"[8192->256] int4 fp32_tiled", 8192, 256, 4,
+         kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8, 32},
+        {"[2048->256] int8 bf16_dyn", 2048, 256, 8,
+         kLiteRtNvidiaSubbyteGemvActBf16DynamicInt8, 0},
+    };
+
+    constexpr size_t kEvictBytes = size_t{256} * 1024 * 1024;
+    CudaAllocation d_evict = AllocateCuda(kEvictBytes);
+    ASSERT_EQ(cudaMemset(d_evict.get(), 0, kEvictBytes), cudaSuccess);
+
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+
+    constexpr int kWarmIters = 200;
+    constexpr int kColdIters = 50;
+    cudaEvent_t warm_start = nullptr;
+    cudaEvent_t warm_stop = nullptr;
+    ASSERT_EQ(cudaEventCreate(&warm_start), cudaSuccess);
+    ASSERT_EQ(cudaEventCreate(&warm_stop), cudaSuccess);
+    std::vector<cudaEvent_t> cold_starts(kColdIters, nullptr);
+    std::vector<cudaEvent_t> cold_stops(kColdIters, nullptr);
+    for (int i = 0; i < kColdIters; ++i) {
+      ASSERT_EQ(cudaEventCreate(&cold_starts[i]), cudaSuccess);
+      ASSERT_EQ(cudaEventCreate(&cold_stops[i]), cudaSuccess);
+    }
+
+    auto measure_warm = [&](const auto& launch) -> float {
+      for (int w = 0; w < 20; ++w) {
+        EXPECT_EQ(launch(stream), cudaSuccess);
+      }
+      EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      EXPECT_EQ(cudaEventRecord(warm_start, stream), cudaSuccess);
+      for (int i = 0; i < kWarmIters; ++i) {
+        EXPECT_EQ(launch(stream), cudaSuccess);
+      }
+      EXPECT_EQ(cudaEventRecord(warm_stop, stream), cudaSuccess);
+      EXPECT_EQ(cudaEventSynchronize(warm_stop), cudaSuccess);
+      float ms = 0.0f;
+      EXPECT_EQ(cudaEventElapsedTime(&ms, warm_start, warm_stop), cudaSuccess);
+      return ms * 1000.0f / static_cast<float>(kWarmIters);
+    };
+
+    auto measure_cold = [&](const auto& launch) -> float {
+      for (int w = 0; w < 5; ++w) {
+        EXPECT_EQ(cudaMemsetAsync(d_evict.get(), w & 0xff, kEvictBytes, stream),
+                  cudaSuccess);
+        EXPECT_EQ(launch(stream), cudaSuccess);
+      }
+      EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      for (int i = 0; i < kColdIters; ++i) {
+        EXPECT_EQ(
+            cudaMemsetAsync(d_evict.get(), (i + 1) & 0xff, kEvictBytes, stream),
+            cudaSuccess);
+        EXPECT_EQ(cudaEventRecord(cold_starts[i], stream), cudaSuccess);
+        EXPECT_EQ(launch(stream), cudaSuccess);
+        EXPECT_EQ(cudaEventRecord(cold_stops[i], stream), cudaSuccess);
+      }
+      EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      std::vector<float> samples(kColdIters, 0.0f);
+      for (int i = 0; i < kColdIters; ++i) {
+        float ms = 0.0f;
+        EXPECT_EQ(cudaEventElapsedTime(&ms, cold_starts[i], cold_stops[i]),
+                  cudaSuccess);
+        samples[i] = ms * 1000.0f;
+      }
+      std::sort(samples.begin(), samples.end());
+      return samples[kColdIters / 2];
+    };
+
+    int device = 0;
+    int sm_count = 0;
+    cudaDeviceProp props = {};
+    if (cudaGetDevice(&device) == cudaSuccess) {
+      cudaGetDeviceProperties(&props, device);
+      sm_count = props.multiProcessorCount;
+    }
+    std::printf(
+        "flat dynamic-INT8 group GEMV [%s, %d SMs] (us, warm=mean/%d, "
+        "cold=median/%d with 256 MiB L2 evict):\n",
+        props.name, sm_count, kWarmIters, kColdIters);
+    Random rng{135792468u};
+    for (const FlatBenchCase& fc : flat_cases) {
+      const bool is_fp32 =
+          fc.act_mode == kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8;
+      CudaAllocation d_act;
+      CudaAllocation d_ranges;
+      if (is_fp32) {
+        std::vector<float> h_act(fc.input_size);
+        for (float& v : h_act) {
+          v = 0.25f + rng.Next() * 1.5f;
+        }
+        d_act = AllocateCuda(h_act.size() * sizeof(float));
+        ASSERT_EQ(
+            cudaMemcpy(d_act.get(), h_act.data(), h_act.size() * sizeof(float),
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+        const int padded_tiles =
+            (fc.num_tiles + kLiteRtNvidiaSubbyteGemvTileRangePad - 1) &
+            ~(kLiteRtNvidiaSubbyteGemvTileRangePad - 1);
+        std::vector<float> h_ranges(static_cast<size_t>(padded_tiles) * 2,
+                                    0.0f);
+        for (int t = 0; t < fc.num_tiles; ++t) {
+          const int begin = t * fc.input_size / fc.num_tiles;
+          const int end = (t + 1) * fc.input_size / fc.num_tiles;
+          float mn = 0.0f;
+          float mx = 0.0f;
+          for (int k = begin; k < end; ++k) {
+            mn = std::fmin(mn, h_act[k]);
+            mx = std::fmax(mx, h_act[k]);
+          }
+          h_ranges[static_cast<size_t>(t) * 2 + 0] = mn;
+          h_ranges[static_cast<size_t>(t) * 2 + 1] = mx;
+        }
+        d_ranges = AllocateCuda(h_ranges.size() * sizeof(float));
+        ASSERT_EQ(
+            cudaMemcpy(d_ranges.get(), h_ranges.data(),
+                       h_ranges.size() * sizeof(float), cudaMemcpyHostToDevice),
+            cudaSuccess);
+      } else {
+        std::vector<uint16_t> h_act(fc.input_size);
+        for (uint16_t& v : h_act) {
+          v = FloatToBf16Bits(0.25f + rng.Next() * 1.5f);
+        }
+        d_act = AllocateCuda(h_act.size() * sizeof(uint16_t));
+        ASSERT_EQ(
+            cudaMemcpy(d_act.get(), h_act.data(),
+                       h_act.size() * sizeof(uint16_t), cudaMemcpyHostToDevice),
+            cudaSuccess);
+      }
+
+      const size_t w_bytes = static_cast<size_t>(fc.output_size) *
+                             fc.input_size * fc.bit_width / 8;
+      std::vector<uint8_t> h_w(w_bytes);
+      for (uint8_t& byte : h_w) {
+        byte = static_cast<uint8_t>(rng.state >> 24);
+        rng.Next();
+      }
+      std::vector<float> h_scales(fc.output_size);
+      for (float& s : h_scales) {
+        s = 0.004f + 0.003f * std::fabs(rng.Next());
+      }
+      CudaAllocation d_w = AllocateCuda(w_bytes);
+      CudaAllocation d_scales = AllocateCuda(h_scales.size() * sizeof(float));
+      const size_t out_bytes =
+          static_cast<size_t>(fc.output_size) * sizeof(uint16_t);
+      CudaAllocation d_out_looped = AllocateCuda(out_bytes);
+      CudaAllocation d_out_flat = AllocateCuda(out_bytes);
+      ASSERT_EQ(
+          cudaMemcpy(d_w.get(), h_w.data(), w_bytes, cudaMemcpyHostToDevice),
+          cudaSuccess);
+      ASSERT_EQ(
+          cudaMemcpy(d_scales.get(), h_scales.data(),
+                     h_scales.size() * sizeof(float), cudaMemcpyHostToDevice),
+          cudaSuccess);
+
+      LiteRtNvidiaSubbyteGemvGroupMember member = {};
+      member.activation = d_act.get();
+      member.tile_ranges =
+          is_fp32 ? static_cast<const float*>(d_ranges.get()) : nullptr;
+      member.num_tiles = fc.num_tiles;
+      member.act_mode = fc.act_mode;
+      member.packed_weights = static_cast<const uint8_t*>(d_w.get());
+      member.scales = d_scales.get();
+      member.bit_width = fc.bit_width;
+      member.output_size = fc.output_size;
+      member.output_stride = fc.output_size;
+      member.output_offset = 0;
+      member.centered = 0;
+      member.output_fp32 = 0;
+
+      auto launch_into = [&](void* dst) {
+        return [&, dst](cudaStream_t s) {
+          LiteRtNvidiaSubbyteGemvGroupMember m = member;
+          m.output = dst;
+          return LiteRtNvidiaLaunchBf16SubbyteGemvGroup(&m, 1, 1, fc.input_size,
+                                                        s);
+        };
+      };
+
+      const auto run_bench = [&](const char* suffix, int forced_opb) {
+        ScopedOutputsPerBlock opb_guard(forced_opb);
+        float warm_looped = 0.0f;
+        float warm_flat = 0.0f;
+        float cold_looped = 0.0f;
+        float cold_flat = 0.0f;
+        {
+          ScopedSubbyteGemvFlat off(0);
+          warm_looped = measure_warm(launch_into(d_out_looped.get()));
+          cold_looped = measure_cold(launch_into(d_out_looped.get()));
+        }
+        {
+          ScopedSubbyteGemvFlat on(1);
+          warm_flat = measure_warm(launch_into(d_out_flat.get()));
+          cold_flat = measure_cold(launch_into(d_out_flat.get()));
+        }
+        std::vector<uint8_t> h_looped(out_bytes);
+        std::vector<uint8_t> h_flat(out_bytes);
+        ASSERT_EQ(cudaMemcpy(h_looped.data(), d_out_looped.get(), out_bytes,
+                             cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(h_flat.data(), d_out_flat.get(), out_bytes,
+                             cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        EXPECT_EQ(std::memcmp(h_flat.data(), h_looped.data(), out_bytes), 0)
+            << fc.name << suffix;
+        std::printf(
+            "flat_dyn_gemv %-28s%-10s warm: looped=%6.2f flat=%6.2f (%.2fx)  "
+            "cold: looped=%6.2f flat=%6.2f (%.2fx)\n",
+            fc.name, suffix, warm_looped, warm_flat, warm_flat / warm_looped,
+            cold_looped, cold_flat, cold_flat / cold_looped);
+      };
+
+      const int auto_opb =
+          (sm_count > 0 && fc.output_size >= sm_count * 8)
+              ? 8
+              : ((sm_count > 0 && fc.output_size >= sm_count * 4)
+                     ? 4
+                     : ((sm_count > 0 && fc.output_size >= sm_count * 2) ? 2
+                                                                         : 1));
+      char opb_label[16];
+      std::snprintf(opb_label, sizeof(opb_label), " opb=%d", auto_opb);
+      ASSERT_NO_FATAL_FAILURE(run_bench(opb_label, 0));
+      if (auto_opb > 2) {
+        ASSERT_NO_FATAL_FAILURE(run_bench(" (opb=2)", 2));
+      }
+    }
+
+    // Forced-OPB sweep (1, 2 flat when eligible; 4, 8 looped) for wide-I FP32
+    // tiled INT4 shapes, warm and 256 MiB L2-evicted cold.
+    const FlatBenchCase opb_cases[] = {
+        {"[8192->256] int4 fp32_tiled", 8192, 256, 4,
+         kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8, 32},
+        {"[8192->2048] int4 fp32_tiled", 8192, 2048, 4,
+         kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8, 32},
+    };
+    std::printf(
+        "opb dynamic-INT8 group GEMV [%s, %d SMs] (us, warm=mean/%d, "
+        "cold=median/%d with 256 MiB L2 evict):\n",
+        props.name, sm_count, kWarmIters, kColdIters);
+    for (const FlatBenchCase& oc : opb_cases) {
+      std::vector<float> h_act(oc.input_size);
+      for (float& v : h_act) {
+        v = 0.25f + rng.Next() * 1.5f;
+      }
+      CudaAllocation d_act = AllocateCuda(h_act.size() * sizeof(float));
+      ASSERT_EQ(
+          cudaMemcpy(d_act.get(), h_act.data(), h_act.size() * sizeof(float),
+                     cudaMemcpyHostToDevice),
+          cudaSuccess);
+      const int padded_tiles =
+          (oc.num_tiles + kLiteRtNvidiaSubbyteGemvTileRangePad - 1) &
+          ~(kLiteRtNvidiaSubbyteGemvTileRangePad - 1);
+      std::vector<float> h_ranges(static_cast<size_t>(padded_tiles) * 2, 0.0f);
+      for (int t = 0; t < oc.num_tiles; ++t) {
+        const int begin = t * oc.input_size / oc.num_tiles;
+        const int end = (t + 1) * oc.input_size / oc.num_tiles;
+        float mn = 0.0f;
+        float mx = 0.0f;
+        for (int k = begin; k < end; ++k) {
+          mn = std::fmin(mn, h_act[k]);
+          mx = std::fmax(mx, h_act[k]);
+        }
+        h_ranges[static_cast<size_t>(t) * 2 + 0] = mn;
+        h_ranges[static_cast<size_t>(t) * 2 + 1] = mx;
+      }
+      CudaAllocation d_ranges = AllocateCuda(h_ranges.size() * sizeof(float));
+      ASSERT_EQ(
+          cudaMemcpy(d_ranges.get(), h_ranges.data(),
+                     h_ranges.size() * sizeof(float), cudaMemcpyHostToDevice),
+          cudaSuccess);
+
+      const size_t w_bytes = static_cast<size_t>(oc.output_size) *
+                             oc.input_size * oc.bit_width / 8;
+      std::vector<uint8_t> h_w(w_bytes);
+      for (uint8_t& byte : h_w) {
+        byte = static_cast<uint8_t>(rng.state >> 24);
+        rng.Next();
+      }
+      std::vector<float> h_scales(oc.output_size);
+      for (float& s : h_scales) {
+        s = 0.004f + 0.003f * std::fabs(rng.Next());
+      }
+      CudaAllocation d_w = AllocateCuda(w_bytes);
+      CudaAllocation d_scales = AllocateCuda(h_scales.size() * sizeof(float));
+      const size_t out_bytes =
+          static_cast<size_t>(oc.output_size) * sizeof(uint16_t);
+      CudaAllocation d_out = AllocateCuda(out_bytes);
+      ASSERT_EQ(
+          cudaMemcpy(d_w.get(), h_w.data(), w_bytes, cudaMemcpyHostToDevice),
+          cudaSuccess);
+      ASSERT_EQ(
+          cudaMemcpy(d_scales.get(), h_scales.data(),
+                     h_scales.size() * sizeof(float), cudaMemcpyHostToDevice),
+          cudaSuccess);
+
+      LiteRtNvidiaSubbyteGemvGroupMember member = {};
+      member.activation = d_act.get();
+      member.tile_ranges = static_cast<const float*>(d_ranges.get());
+      member.num_tiles = oc.num_tiles;
+      member.act_mode = oc.act_mode;
+      member.packed_weights = static_cast<const uint8_t*>(d_w.get());
+      member.scales = d_scales.get();
+      member.output = d_out.get();
+      member.bit_width = oc.bit_width;
+      member.output_size = oc.output_size;
+      member.output_stride = oc.output_size;
+      member.output_offset = 0;
+      member.centered = 0;
+      member.output_fp32 = 0;
+
+      const auto launch = [&](cudaStream_t s) {
+        return LiteRtNvidiaLaunchBf16SubbyteGemvGroup(&member, 1, 1,
+                                                      oc.input_size, s);
+      };
+
+      std::vector<uint8_t> ref_out;
+      for (const int forced_opb : {1, 2, 4, 8}) {
+        const int blocks = (oc.output_size + forced_opb - 1) / forced_opb;
+        const bool want_flat = forced_opb <= 2 && blocks <= 256;
+        ScopedOutputsPerBlock opb_guard(forced_opb);
+        ScopedSubbyteGemvFlat flat_guard(want_flat ? 1 : 0);
+        const float warm_us = measure_warm(launch);
+        const float cold_us = measure_cold(launch);
+        std::vector<uint8_t> got(out_bytes);
+        ASSERT_EQ(cudaMemcpy(got.data(), d_out.get(), out_bytes,
+                             cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        if (ref_out.empty()) {
+          ref_out = std::move(got);
+        } else {
+          EXPECT_EQ(std::memcmp(got.data(), ref_out.data(), out_bytes), 0)
+              << oc.name << " opb=" << forced_opb;
+        }
+        std::printf(
+            "opb_dyn_gemv  %-28s opb=%d (%-6s, %4d blks)  warm=%6.2f us  "
+            "cold=%6.2f us\n",
+            oc.name, forced_opb, want_flat ? "flat" : "looped", blocks, warm_us,
+            cold_us);
+      }
+    }
+
+    // Inline rotation-in-GEMV vs two-launch path (Launch A + Launch B) for
+    // I <= 512 decode groups, warm and 256 MiB L2-evicted cold.
+    {
+      struct InlineBenchCase {
+        const char* name;
+        int input_size;
+        int d;
+        int two_stage;
+        int bit_width;
+        int output_size;
+        int centered;
+        int second_bit_width;
+        int second_output_size;
+      };
+      const InlineBenchCase inline_cases[] = {
+          {"[512->2048] d=32 2s int4", 512, 32, 1, 4, 2048, 0, 0, 0},
+          {"[512->256] d=32 2s int4", 512, 32, 1, 4, 256, 0, 0, 0},
+          {"[512->2048] d=16 2s int4", 512, 16, 1, 4, 2048, 0, 0, 0},
+          {"[256->2048] d=16 2s int4", 256, 16, 1, 4, 2048, 0, 0, 0},
+          {"[512->256] d=32 2s int2c", 512, 32, 1, 2, 256, 1, 0, 0},
+          {"[512->512+512] d=32 2s 4+8", 512, 32, 1, 4, 512, 0, 8, 512},
+      };
+      std::printf(
+          "inline_rot_gemv [%s, %d SMs] (us, warm=mean/%d, cold=median/%d with "
+          "256 MiB L2 evict):\n",
+          props.name, sm_count, kWarmIters, kColdIters);
+      ScopedRotatedGroupInline inline_on(1);
+      for (const InlineBenchCase& ic : inline_cases) {
+        std::vector<FusedMemberSpec> mspecs = {
+            {0, ic.bit_width, ic.output_size, ic.centered, 0}};
+        if (ic.second_output_size > 0) {
+          mspecs.push_back(
+              {0, ic.second_bit_width, ic.second_output_size, 0, 0});
+        }
+        FusedGroup grp(ic.input_size, {{ic.d, ic.two_stage, 0}}, mspecs,
+                       24680u + static_cast<uint32_t>(ic.output_size + ic.d));
+        const LiteRtNvidiaRotatedGroupKey* fk = grp.fused_keys();
+        LiteRtNvidiaRotatedGroupInlineKey ik = {};
+        ik.rot_d = fk[0].rot_d;
+        ik.rot_m = fk[0].rot_m;
+        ik.d = fk[0].d;
+        ik.two_stage = fk[0].two_stage;
+        std::vector<int32_t> mkeys(grp.num_members(), 0);
+        std::vector<LiteRtNvidiaSubbyteGemvGroupMember> imembers(
+            grp.fused_members(), grp.fused_members() + grp.num_members());
+        for (auto& m : imembers) {
+          m.activation = nullptr;
+          m.tile_ranges = nullptr;
+          m.num_tiles = 0;
+        }
+        const auto run_two = [&](cudaStream_t s) { return grp.LaunchTwo(s); };
+        const auto run_inline = [&](cudaStream_t s) {
+          return LiteRtNvidiaLaunchRotatedGroupInline(
+              grp.x_fused(), &ik, 1, imembers.data(), mkeys.data(),
+              grp.num_members(), 1, ic.input_size, s);
+        };
+        const float warm_two = measure_warm(run_two);
+        const float cold_two = measure_cold(run_two);
+        const float warm_in = measure_warm(run_inline);
+        const float cold_in = measure_cold(run_inline);
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        for (int m = 0; m < grp.num_members(); ++m) {
+          EXPECT_TRUE(DeviceBytesEqual(grp.out_two(m), grp.out_fused(m),
+                                       grp.out_bytes(m)))
+              << ic.name << " member=" << m;
+        }
+        std::printf(
+            "inline_rot_gemv %-28s warm: two=%6.2f in=%6.2f (%.2fx)  "
+            "cold: two=%6.2f in=%6.2f (%.2fx)\n",
+            ic.name, warm_two, warm_in, warm_in / warm_two, cold_two, cold_in,
+            cold_in / cold_two);
+      }
+    }
+
+    for (int i = 0; i < kColdIters; ++i) {
+      EXPECT_EQ(cudaEventDestroy(cold_starts[i]), cudaSuccess);
+      EXPECT_EQ(cudaEventDestroy(cold_stops[i]), cudaSuccess);
+    }
+    EXPECT_EQ(cudaEventDestroy(warm_start), cudaSuccess);
+    EXPECT_EQ(cudaEventDestroy(warm_stop), cudaSuccess);
+    EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+  }
 }
 
 TEST(Int2GemvTest, GroupGemvPlainMatchesSingleLaunchesBitForBit) {
@@ -3330,6 +3793,1335 @@ TEST(Int2GemvTest, RotatedGroupFusedDeclinesWithoutLaunching) {
 
   // And with nothing in the way it launches.
   ASSERT_NO_FATAL_FAILURE(CheckFusedGroup(group, nullptr));
+}
+
+// Helper to compute padded per-tile (min, max) pairs for FP32 dynamic-INT8.
+std::vector<float> BuildTileRangesHost(const std::vector<float>& act_fp32,
+                                       int rows, int input_size,
+                                       int num_tiles) {
+  const int padded_tiles =
+      (num_tiles + kLiteRtNvidiaSubbyteGemvTileRangePad - 1) &
+      ~(kLiteRtNvidiaSubbyteGemvTileRangePad - 1);
+  std::vector<float> tr(static_cast<size_t>(rows) * padded_tiles * 2, 0.0f);
+  for (int r = 0; r < rows; ++r) {
+    for (int t = 0; t < num_tiles; ++t) {
+      const int begin = t * input_size / num_tiles;
+      const int end = (t + 1) * input_size / num_tiles;
+      float tmin = 0.0f;
+      float tmax = 0.0f;
+      for (int k = begin; k < end; ++k) {
+        const float v = act_fp32[static_cast<size_t>(r) * input_size + k];
+        tmin = std::fmin(tmin, v);
+        tmax = std::fmax(tmax, v);
+      }
+      tr[(static_cast<size_t>(r) * padded_tiles + t) * 2 + 0] = tmin;
+      tr[(static_cast<size_t>(r) * padded_tiles + t) * 2 + 1] = tmax;
+    }
+  }
+  return tr;
+}
+
+TEST(Int2GemvTest, FlatGroupGemvMatchesLoopedBitForBit) {
+  // Part 1: exhaustive single-member sweep across bits {2,4,8}, act {BF16 dyn,
+  // FP32 tiled}, I {256, 1024, 2048, 4080, 4096, 8176, 8192} (incl. 4080/8176
+  // for partial trailing steps across all 24 flat instantiations), O {1, 2, 3,
+  // 4, 8, 16, 17, 256}, centered {0,1}, output_fp32 {0,1}, and OPB {1,2}.
+  constexpr int kMaxInput = 8208;
+  constexpr int kMaxOut = 512;
+  constexpr int kPad = 3;
+  constexpr uint8_t kSentinel = 0xa5;
+
+  Random rng{20261210u};
+  std::vector<uint8_t> h_weights(static_cast<size_t>(kMaxOut) * kMaxInput);
+  for (uint8_t& byte : h_weights) {
+    byte = static_cast<uint8_t>(rng.state >> 24);
+    rng.Next();
+  }
+  std::vector<float> h_scales(kMaxOut);
+  for (int o = 0; o < kMaxOut; ++o) {
+    h_scales[o] = 0.00313f + 0.00271f * std::fabs(rng.Next());
+  }
+
+  CudaAllocation d_weights = AllocateCuda(h_weights.size());
+  CudaAllocation d_scales = AllocateCuda(h_scales.size() * sizeof(float));
+  CudaAllocation d_act_bf16 =
+      AllocateCuda(static_cast<size_t>(kMaxInput) * sizeof(uint16_t) + 16);
+  CudaAllocation d_act_fp32 =
+      AllocateCuda(static_cast<size_t>(kMaxInput) * sizeof(float) + 16);
+  constexpr int kMaxPaddedTiles = 32;
+  CudaAllocation d_ranges = AllocateCuda(
+      static_cast<size_t>(kMaxPaddedTiles) * 2 * sizeof(float) + 16);
+  const size_t max_out_bytes =
+      static_cast<size_t>(kMaxOut + 2 * kPad) * sizeof(float);
+  CudaAllocation d_out_looped = AllocateCuda(max_out_bytes);
+  CudaAllocation d_out_flat = AllocateCuda(max_out_bytes);
+
+  ASSERT_EQ(cudaMemcpy(d_weights.get(), h_weights.data(), h_weights.size(),
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(d_scales.get(), h_scales.data(),
+                       h_scales.size() * sizeof(float), cudaMemcpyHostToDevice),
+            cudaSuccess);
+
+  std::vector<uint8_t> h_looped;
+  std::vector<uint8_t> h_flat;
+
+  const auto run_and_compare = [&](LiteRtNvidiaSubbyteGemvGroupMember member,
+                                   int input_size) {
+    const size_t elem_bytes =
+        member.output_fp32 != 0 ? sizeof(float) : sizeof(uint16_t);
+    const size_t total_bytes =
+        static_cast<size_t>(member.output_stride) * elem_bytes;
+    ASSERT_EQ(cudaMemset(d_out_looped.get(), kSentinel, total_bytes),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemset(d_out_flat.get(), kSentinel, total_bytes),
+              cudaSuccess);
+
+    member.output = d_out_looped.get();
+    {
+      ScopedSubbyteGemvFlat off(0);
+      ASSERT_EQ(LiteRtNvidiaLaunchBf16SubbyteGemvGroup(&member, 1, 1,
+                                                       input_size, nullptr),
+                cudaSuccess);
+    }
+    member.output = d_out_flat.get();
+    {
+      ScopedSubbyteGemvFlat on(1);
+      ASSERT_EQ(LiteRtNvidiaLaunchBf16SubbyteGemvGroup(&member, 1, 1,
+                                                       input_size, nullptr),
+                cudaSuccess);
+    }
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    h_looped.resize(total_bytes);
+    h_flat.resize(total_bytes);
+    ASSERT_EQ(cudaMemcpy(h_looped.data(), d_out_looped.get(), total_bytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(h_flat.data(), d_out_flat.get(), total_bytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(std::memcmp(h_flat.data(), h_looped.data(), total_bytes), 0);
+
+    const size_t lead_bytes =
+        static_cast<size_t>(member.output_offset) * elem_bytes;
+    const size_t tail_begin =
+        static_cast<size_t>(member.output_offset + member.output_size) *
+        elem_bytes;
+    for (size_t b = 0; b < lead_bytes; ++b) {
+      EXPECT_EQ(h_flat[b], kSentinel);
+    }
+    for (size_t b = tail_begin; b < total_bytes; ++b) {
+      EXPECT_EQ(h_flat[b], kSentinel);
+    }
+  };
+
+  for (const int input_size :
+       {48, 256, 1024, 2048, 4080, 4096, 8176, 8192, 8208}) {
+    std::vector<uint16_t> h_bf16(input_size);
+    std::vector<float> h_fp32(input_size);
+    for (int k = 0; k < input_size; ++k) {
+      h_bf16[k] = FloatToBf16Bits(0.45f + 1.9f * rng.Next());
+      h_fp32[k] = -0.35f + 1.9f * rng.Next() + 0.00117f;
+    }
+    const int num_tiles = input_size >= 4096 ? 32 : (input_size >= 256 ? 8 : 3);
+    const std::vector<float> h_tr =
+        BuildTileRangesHost(h_fp32, 1, input_size, num_tiles);
+    ASSERT_EQ(
+        cudaMemcpy(d_act_bf16.get(), h_bf16.data(),
+                   h_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice),
+        cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_act_fp32.get(), h_fp32.data(),
+                         h_fp32.size() * sizeof(float), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_ranges.get(), h_tr.data(),
+                         h_tr.size() * sizeof(float), cudaMemcpyHostToDevice),
+              cudaSuccess);
+
+    const std::vector<int> output_sizes =
+        (input_size == 48 || input_size == 8208)
+            ? std::vector<int>{1, 17, 256}
+            : std::vector<int>{1, 2, 3, 4, 8, 16, 17, 256};
+
+    for (const int bit_width : {2, 4, 8}) {
+      for (const int act_mode : {kLiteRtNvidiaSubbyteGemvActBf16DynamicInt8,
+                                 kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8}) {
+        const bool is_fp32 =
+            act_mode == kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8;
+        for (const int opb : {1, 2}) {
+          ScopedOutputsPerBlock opb_guard(opb);
+          for (const int output_size : output_sizes) {
+            for (const int centered : {0, 1}) {
+              for (const int output_fp32 : {0, 1}) {
+                SCOPED_TRACE(::testing::Message()
+                             << "I=" << input_size << " bits=" << bit_width
+                             << " fp32_act=" << is_fp32 << " opb=" << opb
+                             << " O=" << output_size << " centered=" << centered
+                             << " out_fp32=" << output_fp32);
+                LiteRtNvidiaSubbyteGemvGroupMember m = {};
+                m.activation = is_fp32 ? d_act_fp32.get() : d_act_bf16.get();
+                m.tile_ranges = is_fp32
+                                    ? static_cast<const float*>(d_ranges.get())
+                                    : nullptr;
+                m.num_tiles = is_fp32 ? num_tiles : 0;
+                m.act_mode = act_mode;
+                m.packed_weights = static_cast<const uint8_t*>(d_weights.get());
+                m.scales = d_scales.get();
+                m.bit_width = bit_width;
+                m.output_size = output_size;
+                m.output_stride = output_size + 2 * kPad;
+                m.output_offset = kPad;
+                m.centered = centered;
+                m.output_fp32 = output_fp32;
+                ASSERT_NO_FATAL_FAILURE(run_and_compare(m, input_size));
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Eligibility boundary on total_blocks: 256 (eligible at opb=2, O=512) and
+    // 257 (ineligible at opb=1, O=257 -> looped fallback).
+    if (input_size == 2048 || input_size == 8192) {
+      for (const int act_mode : {kLiteRtNvidiaSubbyteGemvActBf16DynamicInt8,
+                                 kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8}) {
+        const bool is_fp32 =
+            act_mode == kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8;
+        LiteRtNvidiaSubbyteGemvGroupMember m = {};
+        m.activation = is_fp32 ? d_act_fp32.get() : d_act_bf16.get();
+        m.tile_ranges =
+            is_fp32 ? static_cast<const float*>(d_ranges.get()) : nullptr;
+        m.num_tiles = is_fp32 ? num_tiles : 0;
+        m.act_mode = act_mode;
+        m.packed_weights = static_cast<const uint8_t*>(d_weights.get());
+        m.scales = d_scales.get();
+        m.bit_width = 4;
+        m.centered = 1;
+        m.output_fp32 = 0;
+        {
+          ScopedOutputsPerBlock opb_guard(2);
+          m.output_size = 512;
+          m.output_stride = 512 + 2 * kPad;
+          m.output_offset = kPad;
+          ASSERT_NO_FATAL_FAILURE(run_and_compare(m, input_size));
+        }
+        {
+          ScopedOutputsPerBlock opb_guard(1);
+          m.output_size = 257;
+          m.output_stride = 257 + 2 * kPad;
+          m.output_offset = kPad;
+          ASSERT_NO_FATAL_FAILURE(run_and_compare(m, input_size));
+        }
+      }
+    }
+  }
+
+  // Part 2: 1..8 members (uniform bits, all-BF16 and all-FP32-tiled) sharing
+  // strided output buffers, across auto/1/2 OPB, plus 10 members (> chunk max).
+  for (const int input_size : {256, 2048, 8192}) {
+    std::vector<uint16_t> h_bf16(input_size);
+    std::vector<float> h_fp32(input_size);
+    for (int k = 0; k < input_size; ++k) {
+      h_bf16[k] = FloatToBf16Bits(-0.25f + 2.1f * rng.Next());
+      h_fp32[k] = 0.55f + 1.7f * rng.Next();
+    }
+    const int num_tiles = input_size >= 4096 ? 32 : 8;
+    const std::vector<float> h_tr =
+        BuildTileRangesHost(h_fp32, 1, input_size, num_tiles);
+    ASSERT_EQ(
+        cudaMemcpy(d_act_bf16.get(), h_bf16.data(),
+                   h_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice),
+        cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_act_fp32.get(), h_fp32.data(),
+                         h_fp32.size() * sizeof(float), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_ranges.get(), h_tr.data(),
+                         h_tr.size() * sizeof(float), cudaMemcpyHostToDevice),
+              cudaSuccess);
+
+    const int member_outputs[10] = {1, 2, 3, 4, 8, 16, 17, 31, 5, 9};
+    for (const int num_members : {1, 2, 3, 4, 5, 6, 7, 8, 10}) {
+      for (const int bit_width : {2, 4, 8}) {
+        for (const int act_mode :
+             {kLiteRtNvidiaSubbyteGemvActBf16DynamicInt8,
+              kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8}) {
+          const bool is_fp32 =
+              act_mode == kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8;
+          SCOPED_TRACE(::testing::Message()
+                       << "multi I=" << input_size << " M=" << num_members
+                       << " bits=" << bit_width << " fp32_act=" << is_fp32);
+          int bf16_stride = kPad;
+          int fp32_stride = kPad;
+          std::vector<int> offsets(num_members, 0);
+          for (int i = 0; i < num_members; ++i) {
+            const bool out_f32 = (i & 1) != 0;
+            if (out_f32) {
+              offsets[i] = fp32_stride;
+              fp32_stride += member_outputs[i];
+            } else {
+              offsets[i] = bf16_stride;
+              bf16_stride += member_outputs[i];
+            }
+          }
+          bf16_stride += kPad;
+          fp32_stride += kPad;
+
+          const size_t bf16_bytes =
+              static_cast<size_t>(bf16_stride) * sizeof(uint16_t);
+          const size_t fp32_bytes =
+              static_cast<size_t>(fp32_stride) * sizeof(float);
+          CudaAllocation d_bf16_looped = AllocateCuda(bf16_bytes);
+          CudaAllocation d_bf16_flat = AllocateCuda(bf16_bytes);
+          CudaAllocation d_fp32_looped = AllocateCuda(fp32_bytes);
+          CudaAllocation d_fp32_flat = AllocateCuda(fp32_bytes);
+          ASSERT_EQ(cudaMemset(d_bf16_looped.get(), kSentinel, bf16_bytes),
+                    cudaSuccess);
+          ASSERT_EQ(cudaMemset(d_bf16_flat.get(), kSentinel, bf16_bytes),
+                    cudaSuccess);
+          ASSERT_EQ(cudaMemset(d_fp32_looped.get(), kSentinel, fp32_bytes),
+                    cudaSuccess);
+          ASSERT_EQ(cudaMemset(d_fp32_flat.get(), kSentinel, fp32_bytes),
+                    cudaSuccess);
+
+          std::vector<LiteRtNvidiaSubbyteGemvGroupMember> looped_members(
+              num_members);
+          std::vector<LiteRtNvidiaSubbyteGemvGroupMember> flat_members(
+              num_members);
+          int scale_offset = 0;
+          for (int i = 0; i < num_members; ++i) {
+            const bool out_f32 = (i & 1) != 0;
+            LiteRtNvidiaSubbyteGemvGroupMember m = {};
+            m.activation = is_fp32 ? d_act_fp32.get() : d_act_bf16.get();
+            m.tile_ranges =
+                is_fp32 ? static_cast<const float*>(d_ranges.get()) : nullptr;
+            m.num_tiles = is_fp32 ? num_tiles : 0;
+            m.act_mode = act_mode;
+            m.packed_weights =
+                static_cast<const uint8_t*>(d_weights.get()) +
+                static_cast<size_t>(scale_offset) * input_size * bit_width / 8;
+            m.scales = static_cast<const float*>(d_scales.get()) + scale_offset;
+            m.bit_width = bit_width;
+            m.output_size = member_outputs[i];
+            m.output_stride = out_f32 ? fp32_stride : bf16_stride;
+            m.output_offset = offsets[i];
+            m.centered = (i % 3 == 0) ? 1 : 0;
+            m.output_fp32 = out_f32 ? 1 : 0;
+            m.output = out_f32 ? d_fp32_looped.get() : d_bf16_looped.get();
+            looped_members[i] = m;
+            m.output = out_f32 ? d_fp32_flat.get() : d_bf16_flat.get();
+            flat_members[i] = m;
+            scale_offset += member_outputs[i];
+          }
+
+          {
+            ScopedSubbyteGemvFlat off(0);
+            ASSERT_EQ(
+                LiteRtNvidiaLaunchBf16SubbyteGemvGroup(
+                    looped_members.data(), num_members, 1, input_size, nullptr),
+                cudaSuccess);
+          }
+          {
+            ScopedSubbyteGemvFlat on(1);
+            ASSERT_EQ(
+                LiteRtNvidiaLaunchBf16SubbyteGemvGroup(
+                    flat_members.data(), num_members, 1, input_size, nullptr),
+                cudaSuccess);
+          }
+          ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+          std::vector<uint8_t> hb_looped(bf16_bytes), hb_flat(bf16_bytes);
+          std::vector<uint8_t> hf_looped(fp32_bytes), hf_flat(fp32_bytes);
+          ASSERT_EQ(cudaMemcpy(hb_looped.data(), d_bf16_looped.get(),
+                               bf16_bytes, cudaMemcpyDeviceToHost),
+                    cudaSuccess);
+          ASSERT_EQ(cudaMemcpy(hb_flat.data(), d_bf16_flat.get(), bf16_bytes,
+                               cudaMemcpyDeviceToHost),
+                    cudaSuccess);
+          ASSERT_EQ(cudaMemcpy(hf_looped.data(), d_fp32_looped.get(),
+                               fp32_bytes, cudaMemcpyDeviceToHost),
+                    cudaSuccess);
+          ASSERT_EQ(cudaMemcpy(hf_flat.data(), d_fp32_flat.get(), fp32_bytes,
+                               cudaMemcpyDeviceToHost),
+                    cudaSuccess);
+          EXPECT_EQ(std::memcmp(hb_flat.data(), hb_looped.data(), bf16_bytes),
+                    0);
+          EXPECT_EQ(std::memcmp(hf_flat.data(), hf_looped.data(), fp32_bytes),
+                    0);
+        }
+      }
+    }
+  }
+
+  // Part 3: alignment fallback paths (4-byte aligned BF16/FP32 activations,
+  // 8-byte aligned FP32 activations and tile_ranges) and edge activation rows.
+  for (const int input_size : {2048, 8192}) {
+    const int num_tiles = input_size >= 4096 ? 32 : 8;
+    const auto run_edge_row = [&](const char* label,
+                                  const std::vector<uint16_t>& h_bf16,
+                                  const std::vector<float>& h_fp32) {
+      const std::vector<float> h_tr =
+          BuildTileRangesHost(h_fp32, 1, input_size, num_tiles);
+      for (const size_t byte_off : {size_t{0}, size_t{4}, size_t{8}}) {
+        ASSERT_EQ(cudaMemcpy(static_cast<uint8_t*>(d_act_bf16.get()) + byte_off,
+                             h_bf16.data(), h_bf16.size() * sizeof(uint16_t),
+                             cudaMemcpyHostToDevice),
+                  cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(static_cast<uint8_t*>(d_act_fp32.get()) + byte_off,
+                             h_fp32.data(), h_fp32.size() * sizeof(float),
+                             cudaMemcpyHostToDevice),
+                  cudaSuccess);
+        const size_t tr_off = byte_off == 8 ? 8 : 0;
+        ASSERT_EQ(cudaMemcpy(static_cast<uint8_t*>(d_ranges.get()) + tr_off,
+                             h_tr.data(), h_tr.size() * sizeof(float),
+                             cudaMemcpyHostToDevice),
+                  cudaSuccess);
+        for (const int bit_width : {2, 4, 8}) {
+          for (const int act_mode :
+               {kLiteRtNvidiaSubbyteGemvActBf16DynamicInt8,
+                kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8}) {
+            const bool is_fp32 =
+                act_mode == kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8;
+            for (const int opb : {1, 2}) {
+              ScopedOutputsPerBlock opb_guard(opb);
+              SCOPED_TRACE(::testing::Message()
+                           << label << " I=" << input_size
+                           << " off=" << byte_off << " bits=" << bit_width
+                           << " fp32=" << is_fp32 << " opb=" << opb);
+              LiteRtNvidiaSubbyteGemvGroupMember m = {};
+              m.activation =
+                  static_cast<const uint8_t*>(is_fp32 ? d_act_fp32.get()
+                                                      : d_act_bf16.get()) +
+                  byte_off;
+              m.tile_ranges =
+                  is_fp32 ? reinterpret_cast<const float*>(
+                                static_cast<const uint8_t*>(d_ranges.get()) +
+                                tr_off)
+                          : nullptr;
+              m.num_tiles = is_fp32 ? num_tiles : 0;
+              m.act_mode = act_mode;
+              m.packed_weights = static_cast<const uint8_t*>(d_weights.get());
+              m.scales = d_scales.get();
+              m.bit_width = bit_width;
+              m.output_size = 17;
+              m.output_stride = 17 + 2 * kPad;
+              m.output_offset = kPad;
+              m.centered = bit_width == 2 ? 1 : 0;
+              m.output_fp32 = bit_width == 4 ? 1 : 0;
+              ASSERT_NO_FATAL_FAILURE(run_and_compare(m, input_size));
+            }
+          }
+        }
+      }
+    };
+
+    // All zeros with -0.0.
+    {
+      std::vector<uint16_t> bf(input_size, 0);
+      std::vector<float> fp(input_size, 0.0f);
+      for (int k = 1; k < input_size; k += 5) {
+        bf[k] = 0x8000u;
+        fp[k] = -0.0f;
+      }
+      ASSERT_NO_FATAL_FAILURE(run_edge_row("zeros", bf, fp));
+    }
+    // Single-sign negative + outlier.
+    {
+      std::vector<uint16_t> bf(input_size);
+      std::vector<float> fp(input_size);
+      for (int k = 0; k < input_size; ++k) {
+        const float v = -0.1f - 2.0f * std::fabs(rng.Next());
+        bf[k] = FloatToBf16Bits(v);
+        fp[k] = v;
+      }
+      bf[input_size / 3] = FloatToBf16Bits(-193.0f);
+      fp[input_size / 3] = -193.0f;
+      ASSERT_NO_FATAL_FAILURE(run_edge_row("neg_outlier", bf, fp));
+    }
+    // Non-finite values (+inf and qNaN).
+    {
+      std::vector<uint16_t> bf(input_size);
+      std::vector<float> fp(input_size);
+      for (int k = 0; k < input_size; ++k) {
+        const float v = rng.Next();
+        bf[k] = FloatToBf16Bits(v);
+        fp[k] = v;
+      }
+      bf[7] = 0x7f80u;
+      bf[1029] = 0x7fc0u;
+      fp[7] = std::numeric_limits<float>::infinity();
+      fp[1029] = std::numeric_limits<float>::quiet_NaN();
+      ASSERT_NO_FATAL_FAILURE(run_edge_row("nonfinite", bf, fp));
+    }
+  }
+
+  // Part 4: rows 2..8 take the unchanged looped path and match bit-for-bit
+  // with the flat switch on vs off.
+  for (const int rows : {2, 3, 4, 5, 6, 7, 8}) {
+    for (const int input_size : {256, 4096}) {
+      std::vector<uint16_t> h_bf16(static_cast<size_t>(rows) * input_size);
+      std::vector<float> h_fp32(static_cast<size_t>(rows) * input_size);
+      for (size_t i = 0; i < h_bf16.size(); ++i) {
+        const float v = 0.2f + 1.5f * rng.Next();
+        h_bf16[i] = FloatToBf16Bits(v);
+        h_fp32[i] = v + 0.0013f;
+      }
+      const int num_tiles = input_size >= 4096 ? 16 : 8;
+      const std::vector<float> h_tr =
+          BuildTileRangesHost(h_fp32, rows, input_size, num_tiles);
+      CudaAllocation d_r_bf16 = AllocateCuda(h_bf16.size() * sizeof(uint16_t));
+      CudaAllocation d_r_fp32 = AllocateCuda(h_fp32.size() * sizeof(float));
+      CudaAllocation d_r_tr = AllocateCuda(h_tr.size() * sizeof(float));
+      ASSERT_EQ(
+          cudaMemcpy(d_r_bf16.get(), h_bf16.data(),
+                     h_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice),
+          cudaSuccess);
+      ASSERT_EQ(
+          cudaMemcpy(d_r_fp32.get(), h_fp32.data(),
+                     h_fp32.size() * sizeof(float), cudaMemcpyHostToDevice),
+          cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(d_r_tr.get(), h_tr.data(),
+                           h_tr.size() * sizeof(float), cudaMemcpyHostToDevice),
+                cudaSuccess);
+
+      constexpr int kOut = 17;
+      const int stride = kOut + 2 * kPad;
+      for (const int bit_width : {2, 4, 8}) {
+        for (const int act_mode :
+             {kLiteRtNvidiaSubbyteGemvActBf16DynamicInt8,
+              kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8}) {
+          const bool is_fp32 =
+              act_mode == kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8;
+          const int output_fp32 = (rows + bit_width) & 1;
+          const size_t out_bytes =
+              static_cast<size_t>(rows) * stride *
+              (output_fp32 != 0 ? sizeof(float) : sizeof(uint16_t));
+          CudaAllocation d_ro_looped = AllocateCuda(out_bytes);
+          CudaAllocation d_ro_flat = AllocateCuda(out_bytes);
+          ASSERT_EQ(cudaMemset(d_ro_looped.get(), kSentinel, out_bytes),
+                    cudaSuccess);
+          ASSERT_EQ(cudaMemset(d_ro_flat.get(), kSentinel, out_bytes),
+                    cudaSuccess);
+
+          LiteRtNvidiaSubbyteGemvGroupMember m = {};
+          m.activation = is_fp32 ? d_r_fp32.get() : d_r_bf16.get();
+          m.tile_ranges =
+              is_fp32 ? static_cast<const float*>(d_r_tr.get()) : nullptr;
+          m.num_tiles = is_fp32 ? num_tiles : 0;
+          m.act_mode = act_mode;
+          m.packed_weights = static_cast<const uint8_t*>(d_weights.get());
+          m.scales = d_scales.get();
+          m.bit_width = bit_width;
+          m.output_size = kOut;
+          m.output_stride = stride;
+          m.output_offset = kPad;
+          m.centered = bit_width == 2 ? 1 : 0;
+          m.output_fp32 = output_fp32;
+
+          m.output = d_ro_looped.get();
+          {
+            ScopedSubbyteGemvFlat off(0);
+            ASSERT_EQ(LiteRtNvidiaLaunchBf16SubbyteGemvGroup(
+                          &m, 1, rows, input_size, nullptr),
+                      cudaSuccess);
+          }
+          m.output = d_ro_flat.get();
+          {
+            ScopedSubbyteGemvFlat on(1);
+            ASSERT_EQ(LiteRtNvidiaLaunchBf16SubbyteGemvGroup(
+                          &m, 1, rows, input_size, nullptr),
+                      cudaSuccess);
+          }
+          ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+          std::vector<uint8_t> hr_looped(out_bytes), hr_flat(out_bytes);
+          ASSERT_EQ(cudaMemcpy(hr_looped.data(), d_ro_looped.get(), out_bytes,
+                               cudaMemcpyDeviceToHost),
+                    cudaSuccess);
+          ASSERT_EQ(cudaMemcpy(hr_flat.data(), d_ro_flat.get(), out_bytes,
+                               cudaMemcpyDeviceToHost),
+                    cudaSuccess);
+          EXPECT_EQ(std::memcmp(hr_flat.data(), hr_looped.data(), out_bytes), 0)
+              << "rows=" << rows << " I=" << input_size << " bits=" << bit_width
+              << " fp32=" << is_fp32;
+        }
+      }
+    }
+  }
+}
+
+TEST(Int2GemvTest, FlatGroupGemvGraphCaptureReplay) {
+  // Captures flat-eligible dynamic-INT8 group launches (both BF16 dynamic and
+  // FP32 dynamic tiled) using cudaStreamCaptureModeThreadLocal and replays 3x
+  // over freshly uploaded inputs, verifying bit-for-bit equality against
+  // uncaptured looped launches on every replay.
+  constexpr int kInput = 8192;
+  constexpr int kOutBf16 = 4;
+  constexpr int kOutFp32 = 256;
+  constexpr int kTiles = 32;
+
+  Random rng{88442211u};
+  std::vector<uint8_t> h_w_bf16(static_cast<size_t>(kOutBf16) * kInput);
+  for (uint8_t& b : h_w_bf16) {
+    b = static_cast<uint8_t>(rng.state >> 24);
+    rng.Next();
+  }
+  std::vector<uint8_t> h_w_fp32(static_cast<size_t>(kOutFp32) * kInput / 2);
+  for (uint8_t& b : h_w_fp32) {
+    b = static_cast<uint8_t>(rng.state >> 24);
+    rng.Next();
+  }
+  std::vector<float> h_s_bf16(kOutBf16);
+  for (float& s : h_s_bf16) s = 0.005f + 0.003f * std::fabs(rng.Next());
+  std::vector<float> h_s_fp32(kOutFp32);
+  for (float& s : h_s_fp32) s = 0.004f + 0.002f * std::fabs(rng.Next());
+
+  CudaAllocation d_x_bf16 =
+      AllocateCuda(static_cast<size_t>(kInput) * sizeof(uint16_t));
+  CudaAllocation d_x_fp32 =
+      AllocateCuda(static_cast<size_t>(kInput) * sizeof(float));
+  const int padded_tiles = (kTiles + kLiteRtNvidiaSubbyteGemvTileRangePad - 1) &
+                           ~(kLiteRtNvidiaSubbyteGemvTileRangePad - 1);
+  CudaAllocation d_ranges =
+      AllocateCuda(static_cast<size_t>(padded_tiles) * 2 * sizeof(float));
+  CudaAllocation d_w_bf16 = AllocateCuda(h_w_bf16.size());
+  CudaAllocation d_w_fp32 = AllocateCuda(h_w_fp32.size());
+  CudaAllocation d_s_bf16 = AllocateCuda(h_s_bf16.size() * sizeof(float));
+  CudaAllocation d_s_fp32 = AllocateCuda(h_s_fp32.size() * sizeof(float));
+
+  const size_t out_bf16_bytes =
+      static_cast<size_t>(kOutBf16) * sizeof(uint16_t);
+  const size_t out_fp32_bytes = static_cast<size_t>(kOutFp32) * sizeof(float);
+  CudaAllocation d_out_bf16_cap = AllocateCuda(out_bf16_bytes);
+  CudaAllocation d_out_bf16_ref = AllocateCuda(out_bf16_bytes);
+  CudaAllocation d_out_fp32_cap = AllocateCuda(out_fp32_bytes);
+  CudaAllocation d_out_fp32_ref = AllocateCuda(out_fp32_bytes);
+
+  ASSERT_EQ(cudaMemcpy(d_w_bf16.get(), h_w_bf16.data(), h_w_bf16.size(),
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(d_w_fp32.get(), h_w_fp32.data(), h_w_fp32.size(),
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(d_s_bf16.get(), h_s_bf16.data(),
+                       h_s_bf16.size() * sizeof(float), cudaMemcpyHostToDevice),
+            cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(d_s_fp32.get(), h_s_fp32.data(),
+                       h_s_fp32.size() * sizeof(float), cudaMemcpyHostToDevice),
+            cudaSuccess);
+
+  LiteRtNvidiaSubbyteGemvGroupMember m_bf16 = {};
+  m_bf16.activation = d_x_bf16.get();
+  m_bf16.act_mode = kLiteRtNvidiaSubbyteGemvActBf16DynamicInt8;
+  m_bf16.packed_weights = static_cast<const uint8_t*>(d_w_bf16.get());
+  m_bf16.scales = d_s_bf16.get();
+  m_bf16.output = d_out_bf16_cap.get();
+  m_bf16.bit_width = 8;
+  m_bf16.output_size = kOutBf16;
+  m_bf16.output_stride = kOutBf16;
+  m_bf16.output_offset = 0;
+  m_bf16.centered = 0;
+  m_bf16.output_fp32 = 0;
+
+  LiteRtNvidiaSubbyteGemvGroupMember m_fp32 = {};
+  m_fp32.activation = d_x_fp32.get();
+  m_fp32.tile_ranges = static_cast<const float*>(d_ranges.get());
+  m_fp32.num_tiles = kTiles;
+  m_fp32.act_mode = kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8;
+  m_fp32.packed_weights = static_cast<const uint8_t*>(d_w_fp32.get());
+  m_fp32.scales = d_s_fp32.get();
+  m_fp32.output = d_out_fp32_cap.get();
+  m_fp32.bit_width = 4;
+  m_fp32.output_size = kOutFp32;
+  m_fp32.output_stride = kOutFp32;
+  m_fp32.output_offset = 0;
+  m_fp32.centered = 1;
+  m_fp32.output_fp32 = 1;
+
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  cudaGraph_t graph = nullptr;
+  cudaError_t cap_bf16 = cudaSuccess;
+  cudaError_t cap_fp32 = cudaSuccess;
+  {
+    ScopedSubbyteGemvFlat flat_on(1);
+    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+              cudaSuccess);
+    cap_bf16 =
+        LiteRtNvidiaLaunchBf16SubbyteGemvGroup(&m_bf16, 1, 1, kInput, stream);
+    {
+      ScopedOutputsPerBlock opb2(2);
+      cap_fp32 =
+          LiteRtNvidiaLaunchBf16SubbyteGemvGroup(&m_fp32, 1, 1, kInput, stream);
+    }
+    ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+  }
+  ASSERT_EQ(cap_bf16, cudaSuccess);
+  ASSERT_EQ(cap_fp32, cudaSuccess);
+
+  size_t num_nodes = 0;
+  ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &num_nodes), cudaSuccess);
+  EXPECT_EQ(num_nodes, 2u);
+
+  cudaGraphExec_t exec = nullptr;
+  ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+
+  std::vector<uint8_t> prev_bf16;
+  std::vector<uint8_t> prev_fp32;
+  for (int replay = 0; replay < 3; ++replay) {
+    SCOPED_TRACE(::testing::Message() << "replay=" << replay);
+    std::vector<uint16_t> h_x_bf16(kInput);
+    std::vector<float> h_x_fp32(kInput);
+    const float bias = static_cast<float>(replay - 1) * 0.7f;
+    for (int k = 0; k < kInput; ++k) {
+      h_x_bf16[k] = FloatToBf16Bits(bias + 1.8f * rng.Next());
+      h_x_fp32[k] = bias + 1.8f * rng.Next();
+    }
+    const std::vector<float> h_tr =
+        BuildTileRangesHost(h_x_fp32, 1, kInput, kTiles);
+    ASSERT_EQ(
+        cudaMemcpy(d_x_bf16.get(), h_x_bf16.data(),
+                   h_x_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice),
+        cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(d_x_fp32.get(), h_x_fp32.data(),
+                   h_x_fp32.size() * sizeof(float), cudaMemcpyHostToDevice),
+        cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_ranges.get(), h_tr.data(),
+                         h_tr.size() * sizeof(float), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemset(d_out_bf16_cap.get(), 0xa5, out_bf16_bytes),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemset(d_out_fp32_cap.get(), 0xa5, out_fp32_bytes),
+              cudaSuccess);
+
+    ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+    // Uncaptured looped references on the exact same inputs.
+    {
+      ScopedSubbyteGemvFlat flat_off(0);
+      LiteRtNvidiaSubbyteGemvGroupMember ref_bf16 = m_bf16;
+      ref_bf16.output = d_out_bf16_ref.get();
+      ASSERT_EQ(LiteRtNvidiaLaunchBf16SubbyteGemvGroup(&ref_bf16, 1, 1, kInput,
+                                                       stream),
+                cudaSuccess);
+      LiteRtNvidiaSubbyteGemvGroupMember ref_fp32 = m_fp32;
+      ref_fp32.output = d_out_fp32_ref.get();
+      ASSERT_EQ(LiteRtNvidiaLaunchBf16SubbyteGemvGroup(&ref_fp32, 1, 1, kInput,
+                                                       stream),
+                cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    }
+
+    std::vector<uint8_t> got_bf16(out_bf16_bytes), ref_bf16(out_bf16_bytes);
+    std::vector<uint8_t> got_fp32(out_fp32_bytes), ref_fp32(out_fp32_bytes);
+    ASSERT_EQ(cudaMemcpy(got_bf16.data(), d_out_bf16_cap.get(), out_bf16_bytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(ref_bf16.data(), d_out_bf16_ref.get(), out_bf16_bytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(got_fp32.data(), d_out_fp32_cap.get(), out_fp32_bytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(ref_fp32.data(), d_out_fp32_ref.get(), out_fp32_bytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_EQ(std::memcmp(got_bf16.data(), ref_bf16.data(), out_bf16_bytes), 0);
+    EXPECT_EQ(std::memcmp(got_fp32.data(), ref_fp32.data(), out_fp32_bytes), 0);
+    if (replay > 0) {
+      EXPECT_NE(got_bf16, prev_bf16);
+      EXPECT_NE(got_fp32, prev_fp32);
+    }
+    prev_bf16 = std::move(got_bf16);
+    prev_fp32 = std::move(got_fp32);
+  }
+
+  EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+  EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+// Builds inline key/member arrays referencing `group`'s buffers with null
+// workspace activation/tile_ranges pointers (proving inline never reads them).
+void BuildInlineDescriptors(
+    const FusedGroup& group, const std::vector<int32_t>& member_keys,
+    std::vector<LiteRtNvidiaRotatedGroupInlineKey>* inline_keys,
+    std::vector<LiteRtNvidiaSubbyteGemvGroupMember>* inline_members) {
+  inline_keys->resize(group.num_keys());
+  const LiteRtNvidiaRotatedGroupKey* fk = group.fused_keys();
+  for (int k = 0; k < group.num_keys(); ++k) {
+    (*inline_keys)[k] = {fk[k].rot_d, fk[k].rot_m, fk[k].d, fk[k].two_stage};
+  }
+  inline_members->assign(group.fused_members(),
+                         group.fused_members() + group.num_members());
+  for (auto& m : *inline_members) {
+    m.activation = nullptr;
+    m.tile_ranges = nullptr;
+    m.num_tiles = 0;
+  }
+  ASSERT_EQ(static_cast<int>(member_keys.size()), group.num_members());
+}
+
+TEST(Int2GemvTest, InlineGroupMatchesTwoLaunchesBitForBit) {
+  ScopedRotatedGroupInline enabled(1);
+
+  // Part 1: sweep I {64, 128, 256, 512} x d {16, 32} x two_stage {0, 1} x
+  // O {1, 8, 250, 2048} across widths {2, 4, 8}, centered, and FP32 outputs.
+  uint32_t seed = 314159u;
+  const int outputs[] = {1, 8, 250, 2048};
+  int combo_idx = 0;
+  for (const int input_size : {64, 128, 256, 512}) {
+    for (const int d : {16, 32}) {
+      for (const int two_stage : {0, 1}) {
+        const int m = input_size / d;
+        const bool plan_eligible = (two_stage == 0) || ((m & 3) == 0);
+        for (const int out_size : outputs) {
+          const int bit_width =
+              (combo_idx % 3 == 0) ? 2 : ((combo_idx % 3 == 1) ? 4 : 8);
+          const int centered = (combo_idx & 1);
+          const int output_fp32 = ((combo_idx >> 1) & 1);
+          ++combo_idx;
+          SCOPED_TRACE(::testing::Message()
+                       << "I=" << input_size << " d=" << d
+                       << " two_stage=" << two_stage << " O=" << out_size
+                       << " bits=" << bit_width << " centered=" << centered
+                       << " fp32=" << output_fp32);
+          FusedGroup group(input_size, {{d, two_stage, 0}},
+                           {{0, bit_width, out_size, centered, output_fp32}},
+                           seed++);
+          ASSERT_NO_FATAL_FAILURE(group.Poison());
+          std::vector<int32_t> mkeys = {0};
+          std::vector<LiteRtNvidiaRotatedGroupInlineKey> ikeys;
+          std::vector<LiteRtNvidiaSubbyteGemvGroupMember> imembers;
+          ASSERT_NO_FATAL_FAILURE(
+              BuildInlineDescriptors(group, mkeys, &ikeys, &imembers));
+
+          const cudaError_t status = LiteRtNvidiaLaunchRotatedGroupInline(
+              group.x_fused(), ikeys.data(), group.num_keys(), imembers.data(),
+              mkeys.data(), group.num_members(), 1, input_size, nullptr);
+          if (!plan_eligible) {
+            EXPECT_EQ(status, cudaErrorNotSupported);
+            continue;
+          }
+          ASSERT_EQ(status, cudaSuccess);
+          ASSERT_EQ(group.LaunchTwo(nullptr), cudaSuccess);
+          ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+          EXPECT_TRUE(DeviceBytesEqual(group.out_two(0), group.out_fused(0),
+                                       group.out_bytes(0)));
+        }
+      }
+    }
+  }
+
+  // Part 2: all 4 forced OPB instantiations {1, 2, 4, 8} across uniform widths
+  // {2, 4, 8}, mixed widths, 1-stage, 2-stage, mixed stages, and d={16, 32}
+  // (including padded-stride swizzle for d=16 and mixed d=16 + d=32).
+  for (const int opb : {1, 2, 4, 8}) {
+    ScopedOutputsPerBlock opb_guard(opb);
+    for (const int d : {16, 32}) {
+      for (const int two_stage : {0, 1}) {
+        for (const int bit_width : {2, 4, 8}) {
+          SCOPED_TRACE(::testing::Message()
+                       << "opb=" << opb << " d=" << d
+                       << " two_stage=" << two_stage << " bits=" << bit_width);
+          FusedGroup group(512, {{d, two_stage, 0}},
+                           {{0, bit_width, 67, bit_width == 2 ? 1 : 0, 0}},
+                           seed++);
+          ASSERT_NO_FATAL_FAILURE(group.Poison());
+          std::vector<int32_t> mkeys = {0};
+          std::vector<LiteRtNvidiaRotatedGroupInlineKey> ikeys;
+          std::vector<LiteRtNvidiaSubbyteGemvGroupMember> imembers;
+          ASSERT_NO_FATAL_FAILURE(
+              BuildInlineDescriptors(group, mkeys, &ikeys, &imembers));
+          ASSERT_EQ(LiteRtNvidiaLaunchRotatedGroupInline(
+                        group.x_fused(), ikeys.data(), 1, imembers.data(),
+                        mkeys.data(), 1, 1, 512, nullptr),
+                    cudaSuccess);
+          ASSERT_EQ(group.LaunchTwo(nullptr), cudaSuccess);
+          ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+          EXPECT_TRUE(DeviceBytesEqual(group.out_two(0), group.out_fused(0),
+                                       group.out_bytes(0)));
+        }
+      }
+    }
+
+    // Multi-key (4 keys: mixed 1-stage + 2-stage, mixed d=16 + d=32), mixed
+    // bit widths, centered + plain, BF16 + FP32 outputs, 1..17 members
+    // exercising multi-chunk launches.
+    for (const int num_members : {1, 4, 8, 9, 17}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "opb=" << opb << " num_members=" << num_members);
+      const std::vector<FusedKeySpec> kspecs = {
+          {32, 0, 0}, {32, 1, 0}, {16, 0, 0}, {16, 1, 0}};
+      std::vector<FusedMemberSpec> mspecs;
+      std::vector<int32_t> mkeys;
+      const int kWidths[3] = {2, 4, 8};
+      for (int m = 0; m < num_members; ++m) {
+        const int key = m % 4;
+        const int bits = kWidths[m % 3];
+        const int out = 13 + (m * 7) % 35;
+        mspecs.push_back({key, bits, out, m & 1, (m >> 1) & 1});
+        mkeys.push_back(key);
+      }
+      FusedGroup group(512, kspecs, mspecs, seed++);
+      ASSERT_NO_FATAL_FAILURE(group.Poison());
+      std::vector<LiteRtNvidiaRotatedGroupInlineKey> ikeys;
+      std::vector<LiteRtNvidiaSubbyteGemvGroupMember> imembers;
+      ASSERT_NO_FATAL_FAILURE(
+          BuildInlineDescriptors(group, mkeys, &ikeys, &imembers));
+      ASSERT_EQ(
+          LiteRtNvidiaLaunchRotatedGroupInline(
+              group.x_fused(), ikeys.data(), group.num_keys(), imembers.data(),
+              mkeys.data(), num_members, 1, 512, nullptr),
+          cudaSuccess);
+      ASSERT_EQ(group.LaunchTwo(nullptr), cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      for (int m = 0; m < num_members; ++m) {
+        EXPECT_TRUE(DeviceBytesEqual(group.out_two(m), group.out_fused(m),
+                                     group.out_bytes(m)))
+            << "member=" << m;
+      }
+    }
+  }
+
+  // Part 3: shared concatenated output buffer (non-zero output_offset and
+  // output_stride > output_size) plus edge activation rows (all zeros,
+  // all negative, all positive, single outlier).
+  {
+    constexpr int kIn = 512;
+    const int widths[3] = {19, 37, 24};
+    const int total_out = widths[0] + widths[1] + widths[2];
+    FusedGroup group(kIn, {{32, 1, 0}, {16, 1, 0}},
+                     {{0, 2, widths[0], 1, 0},
+                      {1, 4, widths[1], 0, 0},
+                      {0, 8, widths[2], 1, 0}},
+                     seed++);
+    CudaAllocation d_cat_two = AllocateCuda(static_cast<size_t>(total_out) * 2);
+    CudaAllocation d_cat_in = AllocateCuda(static_cast<size_t>(total_out) * 2);
+    std::vector<int32_t> mkeys = {0, 1, 0};
+    std::vector<LiteRtNvidiaRotatedGroupInlineKey> ikeys;
+    std::vector<LiteRtNvidiaSubbyteGemvGroupMember> imembers;
+    ASSERT_NO_FATAL_FAILURE(
+        BuildInlineDescriptors(group, mkeys, &ikeys, &imembers));
+    std::vector<LiteRtNvidiaSubbyteGemvGroupMember> two_members(
+        group.fused_members(), group.fused_members() + 3);
+    int offset = 0;
+    for (int m = 0; m < 3; ++m) {
+      two_members[m].activation = group.fused_keys()[mkeys[m]].rotated;
+      two_members[m].tile_ranges = group.fused_keys()[mkeys[m]].tile_ranges;
+      two_members[m].output = d_cat_two.get();
+      two_members[m].output_stride = total_out;
+      two_members[m].output_offset = offset;
+      imembers[m].output = d_cat_in.get();
+      imembers[m].output_stride = total_out;
+      imembers[m].output_offset = offset;
+      offset += widths[m];
+    }
+
+    std::vector<std::vector<uint16_t>> edge_rows(4, std::vector<uint16_t>(kIn));
+    // Row 0: all zeros.
+    for (int k = 0; k < kIn; ++k) {
+      edge_rows[0][k] = FloatToBf16Bits(0.0f);
+      edge_rows[1][k] =
+          FloatToBf16Bits(-0.5f - 0.01f * static_cast<float>(k % 17));
+      edge_rows[2][k] =
+          FloatToBf16Bits(0.5f + 0.01f * static_cast<float>(k % 17));
+      edge_rows[3][k] = FloatToBf16Bits(k == 137 ? 128.0f : -0.125f);
+    }
+    for (size_t e = 0; e < edge_rows.size(); ++e) {
+      SCOPED_TRACE(::testing::Message() << "edge_row=" << e);
+      group.SetInputBits(edge_rows[e]);
+      ASSERT_EQ(
+          cudaMemset(d_cat_two.get(), 0xaa, static_cast<size_t>(total_out) * 2),
+          cudaSuccess);
+      ASSERT_EQ(
+          cudaMemset(d_cat_in.get(), 0xff, static_cast<size_t>(total_out) * 2),
+          cudaSuccess);
+      for (int k = 0; k < 2; ++k) {
+        const LiteRtNvidiaRotatedGroupKey& fk = group.fused_keys()[k];
+        const LiteRtNvidiaRotatedLinearRotationShape rshape = {
+            1, kIn, fk.d, fk.two_stage,
+            kLiteRtNvidiaRotatedLinearRotationOutFp32};
+        ASSERT_EQ(LiteRtNvidiaLaunchRotatedLinearRotation(
+                      &rshape, group.x_fused(), fk.rot_d, fk.rot_m, fk.rotated,
+                      fk.tile_ranges, fk.tiles, nullptr),
+                  cudaSuccess);
+      }
+      ASSERT_EQ(LiteRtNvidiaLaunchBf16SubbyteGemvGroup(two_members.data(), 3, 1,
+                                                       kIn, nullptr),
+                cudaSuccess);
+      ASSERT_EQ(LiteRtNvidiaLaunchRotatedGroupInline(
+                    group.x_fused(), ikeys.data(), 2, imembers.data(),
+                    mkeys.data(), 3, 1, kIn, nullptr),
+                cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      EXPECT_TRUE(DeviceBytesEqual(d_cat_two.get(), d_cat_in.get(),
+                                   static_cast<size_t>(total_out) * 2));
+    }
+  }
+}
+
+TEST(Int2GemvTest, InlineGroupDeclinesWithoutLaunching) {
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+
+  // Helper that captures `fn(stream)` and verifies expected status and 0
+  // captured CUDA graph nodes.
+  auto expect_decline_no_launch = [&](const char* label,
+                                      cudaError_t expected_status,
+                                      const auto& fn) {
+    SCOPED_TRACE(label);
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+              cudaSuccess);
+    const cudaError_t status = fn(stream);
+    ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+    EXPECT_EQ(status, expected_status);
+    ASSERT_NE(graph, nullptr);
+    size_t num_nodes = 999;
+    ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &num_nodes), cudaSuccess);
+    EXPECT_EQ(num_nodes, 0u);
+    ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  };
+
+  auto expect_poisoned = [](const FusedGroup& group) {
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    for (int m = 0; m < group.num_members(); ++m) {
+      std::vector<uint8_t> out(group.out_bytes(m));
+      ASSERT_EQ(cudaMemcpy(out.data(), group.out_fused(m), out.size(),
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      EXPECT_EQ(std::count(out.begin(), out.end(), 0xff),
+                static_cast<std::ptrdiff_t>(out.size()));
+    }
+  };
+
+  FusedGroup base(512, {{32, 1, 0}}, {{0, 4, 64, 0, 0}}, 9101u);
+  ASSERT_NO_FATAL_FAILURE(base.Poison());
+  std::vector<int32_t> mkeys = {0};
+  std::vector<LiteRtNvidiaRotatedGroupInlineKey> ikeys;
+  std::vector<LiteRtNvidiaSubbyteGemvGroupMember> imembers;
+  ASSERT_NO_FATAL_FAILURE(
+      BuildInlineDescriptors(base, mkeys, &ikeys, &imembers));
+
+  // 1. Switch off (explicit 0 and default when env unset).
+  {
+    ScopedRotatedGroupInline disabled(0);
+    expect_decline_no_launch("switch_off", cudaErrorNotSupported,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   base.x_fused(), ikeys.data(), 1,
+                                   imembers.data(), mkeys.data(), 1, 1, 512, s);
+                             });
+  }
+  if (std::getenv("LITERT_NVIDIA_ROTATED_GROUP_INLINE") == nullptr) {
+    ScopedRotatedGroupInline restore(-1);
+    expect_decline_no_launch("default_off", cudaErrorNotSupported,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   base.x_fused(), ikeys.data(), 1,
+                                   imembers.data(), mkeys.data(), 1, 1, 512, s);
+                             });
+  }
+
+  ScopedRotatedGroupInline enabled(1);
+
+  // 2. rows != 1.
+  for (int rows = 2; rows <= kLiteRtNvidiaSubbyteGemvMaxRows; ++rows) {
+    expect_decline_no_launch(
+        "rows_gt_1", cudaErrorNotSupported, [&](cudaStream_t s) {
+          return LiteRtNvidiaLaunchRotatedGroupInline(
+              base.x_fused(), ikeys.data(), 1, imembers.data(), mkeys.data(), 1,
+              rows, 512, s);
+        });
+  }
+
+  // 3. input_size > 512.
+  {
+    FusedGroup wide(1024, {{32, 1, 0}}, {{0, 4, 64, 0, 0}}, 9102u);
+    ASSERT_NO_FATAL_FAILURE(wide.Poison());
+    std::vector<LiteRtNvidiaRotatedGroupInlineKey> wkeys;
+    std::vector<LiteRtNvidiaSubbyteGemvGroupMember> wmembers;
+    ASSERT_NO_FATAL_FAILURE(
+        BuildInlineDescriptors(wide, mkeys, &wkeys, &wmembers));
+    expect_decline_no_launch(
+        "input_gt_512", cudaErrorNotSupported, [&](cudaStream_t s) {
+          return LiteRtNvidiaLaunchRotatedGroupInline(
+              wide.x_fused(), wkeys.data(), 1, wmembers.data(), mkeys.data(), 1,
+              1, 1024, s);
+        });
+    ASSERT_NO_FATAL_FAILURE(expect_poisoned(wide));
+  }
+
+  // 4. Unrotated key (d == 0) and non-FP32-dynamic-INT8 member.
+  {
+    LiteRtNvidiaRotatedGroupInlineKey unrot = ikeys[0];
+    unrot.d = 0;
+    expect_decline_no_launch("unrotated_key", cudaErrorNotSupported,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   base.x_fused(), &unrot, 1, imembers.data(),
+                                   mkeys.data(), 1, 1, 512, s);
+                             });
+    LiteRtNvidiaSubbyteGemvGroupMember bf16_m = imembers[0];
+    bf16_m.act_mode = kLiteRtNvidiaSubbyteGemvActBf16DynamicInt8;
+    expect_decline_no_launch("bf16_member", cudaErrorNotSupported,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   base.x_fused(), ikeys.data(), 1, &bf16_m,
+                                   mkeys.data(), 1, 1, 512, s);
+                             });
+    LiteRtNvidiaSubbyteGemvGroupMember plain_m = imembers[0];
+    plain_m.act_mode = kLiteRtNvidiaSubbyteGemvActBf16Plain;
+    plain_m.centered = 0;
+    expect_decline_no_launch("plain_member", cudaErrorNotSupported,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   base.x_fused(), ikeys.data(), 1, &plain_m,
+                                   mkeys.data(), 1, 1, 512, s);
+                             });
+  }
+
+  // 5. Key rejected by LiteRtNvidiaPlanRotatedLinearRotation (misaligned x,
+  // misaligned rot_d/rot_m, m % 4 != 0 on two-stage, d % 4 != 0).
+  {
+    const void* misaligned_x = static_cast<const uint16_t*>(base.x_fused()) + 1;
+    expect_decline_no_launch("misaligned_x", cudaErrorNotSupported,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   misaligned_x, ikeys.data(), 1,
+                                   imembers.data(), mkeys.data(), 1, 1, 512, s);
+                             });
+    LiteRtNvidiaRotatedGroupInlineKey bad_rd = ikeys[0];
+    bad_rd.rot_d = ikeys[0].rot_d + 1;
+    expect_decline_no_launch("misaligned_rot_d", cudaErrorNotSupported,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   base.x_fused(), &bad_rd, 1, imembers.data(),
+                                   mkeys.data(), 1, 1, 512, s);
+                             });
+    LiteRtNvidiaRotatedGroupInlineKey bad_rm = ikeys[0];
+    bad_rm.rot_m = ikeys[0].rot_m + 1;
+    expect_decline_no_launch("misaligned_rot_m", cudaErrorNotSupported,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   base.x_fused(), &bad_rm, 1, imembers.data(),
+                                   mkeys.data(), 1, 1, 512, s);
+                             });
+    LiteRtNvidiaRotatedGroupInlineKey odd_d = ikeys[0];
+    odd_d.d = 2;
+    odd_d.two_stage = 0;
+    odd_d.rot_m = nullptr;
+    expect_decline_no_launch("d_not_mult_of_4", cudaErrorNotSupported,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   base.x_fused(), &odd_d, 1, imembers.data(),
+                                   mkeys.data(), 1, 1, 64, s);
+                             });
+    LiteRtNvidiaRotatedGroupInlineKey odd_m = ikeys[0];
+    odd_m.d = 32;
+    odd_m.two_stage = 1;
+    expect_decline_no_launch("m_not_mult_of_4", cudaErrorNotSupported,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   base.x_fused(), &odd_m, 1, imembers.data(),
+                                   mkeys.data(), 1, 1, 64, s);
+                             });
+  }
+
+  // 6. More than 4 keys (5 keys).
+  {
+    std::vector<LiteRtNvidiaRotatedGroupInlineKey> five_keys(5, ikeys[0]);
+    expect_decline_no_launch("five_keys", cudaErrorNotSupported,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   base.x_fused(), five_keys.data(), 5,
+                                   imembers.data(), mkeys.data(), 1, 1, 512, s);
+                             });
+  }
+
+  // 7. More than 2,048 blocks (single member 2049 blocks AND multi-chunk
+  // 10 members x 256 blocks = 2560 where chunk 0 alone is 2048).
+  {
+    ScopedOutputsPerBlock opb1(1);
+    FusedGroup too_many(512, {{32, 1, 0}}, {{0, 4, 2049, 0, 0}}, 9103u);
+    ASSERT_NO_FATAL_FAILURE(too_many.Poison());
+    std::vector<LiteRtNvidiaRotatedGroupInlineKey> tkeys;
+    std::vector<LiteRtNvidiaSubbyteGemvGroupMember> tmembers;
+    ASSERT_NO_FATAL_FAILURE(
+        BuildInlineDescriptors(too_many, mkeys, &tkeys, &tmembers));
+    expect_decline_no_launch("blocks_2049", cudaErrorNotSupported,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   too_many.x_fused(), tkeys.data(), 1,
+                                   tmembers.data(), mkeys.data(), 1, 1, 512, s);
+                             });
+    ASSERT_NO_FATAL_FAILURE(expect_poisoned(too_many));
+
+    std::vector<FusedMemberSpec> ten_specs(10, {0, 4, 256, 0, 0});
+    std::vector<int32_t> ten_mkeys(10, 0);
+    FusedGroup multi_chunk_over(512, {{32, 1, 0}}, ten_specs, 9104u);
+    ASSERT_NO_FATAL_FAILURE(multi_chunk_over.Poison());
+    std::vector<LiteRtNvidiaRotatedGroupInlineKey> mckeys;
+    std::vector<LiteRtNvidiaSubbyteGemvGroupMember> mcmembers;
+    ASSERT_NO_FATAL_FAILURE(BuildInlineDescriptors(multi_chunk_over, ten_mkeys,
+                                                   &mckeys, &mcmembers));
+    expect_decline_no_launch(
+        "multi_chunk_over_2048", cudaErrorNotSupported, [&](cudaStream_t s) {
+          return LiteRtNvidiaLaunchRotatedGroupInline(
+              multi_chunk_over.x_fused(), mckeys.data(), 1, mcmembers.data(),
+              ten_mkeys.data(), 10, 1, 512, s);
+        });
+    ASSERT_NO_FATAL_FAILURE(expect_poisoned(multi_chunk_over));
+  }
+
+  // 8. Invalid arguments return cudaErrorInvalidValue with 0 nodes launched.
+  {
+    expect_decline_no_launch("null_x", cudaErrorInvalidValue,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   nullptr, ikeys.data(), 1, imembers.data(),
+                                   mkeys.data(), 1, 1, 512, s);
+                             });
+    expect_decline_no_launch("null_keys", cudaErrorInvalidValue,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   base.x_fused(), nullptr, 1, imembers.data(),
+                                   mkeys.data(), 1, 1, 512, s);
+                             });
+    expect_decline_no_launch("null_member_keys", cudaErrorInvalidValue,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   base.x_fused(), ikeys.data(), 1,
+                                   imembers.data(), nullptr, 1, 1, 512, s);
+                             });
+    int32_t oob_key = 1;
+    expect_decline_no_launch("oob_member_key", cudaErrorInvalidValue,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   base.x_fused(), ikeys.data(), 1,
+                                   imembers.data(), &oob_key, 1, 1, 512, s);
+                             });
+    LiteRtNvidiaSubbyteGemvGroupMember bad_bits = imembers[0];
+    bad_bits.bit_width = 3;
+    expect_decline_no_launch("bad_bits", cudaErrorInvalidValue,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   base.x_fused(), ikeys.data(), 1, &bad_bits,
+                                   mkeys.data(), 1, 1, 512, s);
+                             });
+  }
+  ASSERT_NO_FATAL_FAILURE(expect_poisoned(base));
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+TEST(Int2GemvTest, InlineGroupGraphCaptureReplay) {
+  ScopedRotatedGroupInline enabled(1);
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+
+  // Case 1: <= 8 members (2 keys: 1-stage d=32 and 2-stage d=16; 3 members
+  // covering INT2 centered, INT4, INT8 + FP32 output) -> exactly 1 graph node.
+  {
+    FusedGroup group(512, {{32, 0, 0}, {16, 1, 0}},
+                     {{0, 2, 64, 1, 0}, {1, 4, 96, 0, 0}, {1, 8, 32, 0, 1}},
+                     9201u);
+    std::vector<int32_t> mkeys = {0, 1, 1};
+    std::vector<LiteRtNvidiaRotatedGroupInlineKey> ikeys;
+    std::vector<LiteRtNvidiaSubbyteGemvGroupMember> imembers;
+    ASSERT_NO_FATAL_FAILURE(
+        BuildInlineDescriptors(group, mkeys, &ikeys, &imembers));
+
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+              cudaSuccess);
+    const cudaError_t cap_status = LiteRtNvidiaLaunchRotatedGroupInline(
+        group.x_fused(), ikeys.data(), group.num_keys(), imembers.data(),
+        mkeys.data(), group.num_members(), 1, 512, stream);
+    ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+    ASSERT_EQ(cap_status, cudaSuccess);
+
+    size_t num_nodes = 0;
+    ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &num_nodes), cudaSuccess);
+    EXPECT_EQ(num_nodes, 1u);
+
+    cudaGraphExec_t exec = nullptr;
+    ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+
+    std::vector<uint8_t> prev_out0;
+    for (int replay = 0; replay < 3; ++replay) {
+      SCOPED_TRACE(::testing::Message() << "single_chunk replay=" << replay);
+      group.SetInput(9300u + static_cast<uint32_t>(replay) * 37u);
+      ASSERT_NO_FATAL_FAILURE(group.Poison());
+      ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+      ASSERT_EQ(group.LaunchTwo(stream), cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      for (int m = 0; m < group.num_members(); ++m) {
+        EXPECT_TRUE(DeviceBytesEqual(group.out_two(m), group.out_fused(m),
+                                     group.out_bytes(m)))
+            << "member=" << m;
+      }
+      const std::vector<uint8_t> cur0 = group.OutTwoBytes(0);
+      if (replay > 0) {
+        EXPECT_NE(cur0, prev_out0);
+      }
+      prev_out0 = cur0;
+    }
+    EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+    EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  }
+
+  // Case 2: 10 members (> 8) -> exactly 2 captured graph nodes, 3 replays.
+  {
+    std::vector<FusedMemberSpec> mspecs;
+    std::vector<int32_t> mkeys;
+    for (int m = 0; m < 10; ++m) {
+      mspecs.push_back({m & 1, (m % 3 == 0) ? 2 : ((m % 3 == 1) ? 4 : 8),
+                        24 + m * 4, m & 1, (m == 9) ? 1 : 0});
+      mkeys.push_back(m & 1);
+    }
+    FusedGroup group(256, {{32, 1, 0}, {16, 1, 0}}, mspecs, 9202u);
+    std::vector<LiteRtNvidiaRotatedGroupInlineKey> ikeys;
+    std::vector<LiteRtNvidiaSubbyteGemvGroupMember> imembers;
+    ASSERT_NO_FATAL_FAILURE(
+        BuildInlineDescriptors(group, mkeys, &ikeys, &imembers));
+
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+              cudaSuccess);
+    const cudaError_t cap_status = LiteRtNvidiaLaunchRotatedGroupInline(
+        group.x_fused(), ikeys.data(), group.num_keys(), imembers.data(),
+        mkeys.data(), group.num_members(), 1, 256, stream);
+    ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+    ASSERT_EQ(cap_status, cudaSuccess);
+
+    size_t num_nodes = 0;
+    ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &num_nodes), cudaSuccess);
+    EXPECT_EQ(num_nodes, 2u);
+
+    cudaGraphExec_t exec = nullptr;
+    ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+
+    for (int replay = 0; replay < 3; ++replay) {
+      SCOPED_TRACE(::testing::Message() << "multi_chunk replay=" << replay);
+      group.SetInput(9400u + static_cast<uint32_t>(replay) * 41u);
+      ASSERT_NO_FATAL_FAILURE(group.Poison());
+      ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+      ASSERT_EQ(group.LaunchTwo(stream), cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      for (int m = 0; m < group.num_members(); ++m) {
+        EXPECT_TRUE(DeviceBytesEqual(group.out_two(m), group.out_fused(m),
+                                     group.out_bytes(m)))
+            << "member=" << m;
+      }
+    }
+    EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+    EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  }
+
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
 
 }  // namespace

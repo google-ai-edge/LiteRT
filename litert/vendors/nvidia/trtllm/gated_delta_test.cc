@@ -16,8 +16,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -366,7 +368,9 @@ TEST(GatedDeltaTest, ChunkedPrefillMisalignedPointersMatchReference) {
   }
 }
 
-TEST(GatedDeltaTest, ChunkedPrefillStreamCaptureAndTiming) {
+// Captures and times a prefill chunk's update, with the update's workspace
+// (the chunks' key products ahead of the update) or without one.
+void CaptureAndTimeChunkedPrefill(bool with_workspace) {
   const LiteRtNvidiaGatedDeltaParams p = {32, 16, 1024, 128, 128};
   const size_t n = p.tokens;
   const float key_scale = 1.0f / std::sqrt(static_cast<float>(p.key_dim));
@@ -383,10 +387,19 @@ TEST(GatedDeltaTest, ChunkedPrefillStreamCaptureAndTiming) {
   auto d_out = Upload(
       std::vector<float>(static_cast<size_t>(p.heads) * n * p.value_dim, 0.0f));
 
+  CudaAllocation d_workspace;
+  if (with_workspace) {
+    const size_t bytes = LiteRtNvidiaGatedDeltaUpdateWorkspaceBytes(&p);
+    ASSERT_GT(bytes, 0u);
+    void* pointer = nullptr;
+    ASSERT_EQ(cudaMalloc(&pointer, bytes), cudaSuccess);
+    d_workspace.reset(pointer);
+  }
+
   cudaStream_t stream = nullptr;
   ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
   auto launch = [&]() {
-    return LiteRtNvidiaLaunchGatedDeltaUpdate(
+    return LiteRtNvidiaLaunchGatedDeltaUpdateWithWorkspace(
         &p, static_cast<const float*>(d_q.get()),
         static_cast<const float*>(d_k.get()),
         static_cast<const float*>(d_v.get()),
@@ -394,7 +407,7 @@ TEST(GatedDeltaTest, ChunkedPrefillStreamCaptureAndTiming) {
         static_cast<const float*>(d_g.get()),
         static_cast<const float*>(d_state.get()), nullptr,
         static_cast<float*>(d_out.get()), static_cast<float*>(d_state.get()),
-        stream);
+        d_workspace.get(), stream);
   };
   // Capture first (even before any uncaptured launch in a fresh process) to
   // verify device capability caching is stream-capture safe.
@@ -433,7 +446,8 @@ TEST(GatedDeltaTest, ChunkedPrefillStreamCaptureAndTiming) {
   ASSERT_EQ(cudaEventSynchronize(stop), cudaSuccess);
   float graph_ms = 0.0f;
   ASSERT_EQ(cudaEventElapsedTime(&graph_ms, start, stop), cudaSuccess);
-  std::printf("GatedDeltaUpdate 1024x32x128: stream=%.2f us graph=%.2f us\n",
+  std::printf("GatedDeltaUpdate 1024x32x128%s: stream=%.2f us graph=%.2f us\n",
+              with_workspace ? " with a workspace" : "",
               stream_ms * 1000.0f / kIters, graph_ms * 1000.0f / kIters);
 
   ASSERT_EQ(cudaEventDestroy(start), cudaSuccess);
@@ -441,6 +455,399 @@ TEST(GatedDeltaTest, ChunkedPrefillStreamCaptureAndTiming) {
   ASSERT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
   ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
   ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+TEST(GatedDeltaTest, ChunkedPrefillStreamCaptureAndTiming) {
+  CaptureAndTimeChunkedPrefill(/*with_workspace=*/false);
+}
+
+TEST(GatedDeltaTest, ChunkedPrefillWithWorkspaceStreamCaptureAndTiming) {
+  CaptureAndTimeChunkedPrefill(/*with_workspace=*/true);
+}
+
+// LiteRtNvidiaSetGatedDeltaWyPrepForTest's values.
+constexpr int32_t kWyPrepAuto = 0;
+constexpr int32_t kWyPrepOff = 1;
+
+// Restores a launch's use of its workspace at scope exit.
+struct RestoreWyPrep {
+  ~RestoreWyPrep() { LiteRtNvidiaSetGatedDeltaWyPrepForTest(kWyPrepAuto); }
+};
+
+// The bytes of a chunk's key products in the update's workspace.
+constexpr size_t kPrepChunkBytes = 2048;
+constexpr int kChunkTokens = 16;
+
+// The host operands of an update.
+struct UpdateData {
+  std::vector<float> q, k, v, beta, g, state;
+  std::optional<int32_t> valid;
+};
+
+UpdateData RandomUpdateData(const LiteRtNvidiaGatedDeltaParams& p,
+                            uint32_t seed) {
+  const size_t n = p.tokens;
+  const float key_scale = 1.0f / std::sqrt(static_cast<float>(p.key_dim));
+  UpdateData d;
+  d.q = Fill(p.key_heads * n * p.key_dim, seed, -key_scale, key_scale);
+  d.k = Fill(p.key_heads * n * p.key_dim, seed + 1, -key_scale, key_scale);
+  d.v = Fill(p.heads * n * p.value_dim, seed + 2, -1.0f, 1.0f);
+  d.beta = Fill(p.heads * n, seed + 3, 0.05f, 1.0f);
+  d.g = Fill(p.heads * n, seed + 4, -2.0f, 0.0f);
+  d.state = Fill(static_cast<size_t>(p.heads) * p.key_dim * p.value_dim,
+                 seed + 5, -0.5f, 0.5f);
+  // Right-padding sentinels, a decay to nothing, and a rate of nothing, in
+  // the first head and across the first chunks' boundaries.
+  if (n > 15) {
+    d.g[1] = 0.5f;
+    d.beta[2] = -1.0f;
+    d.beta[15] = 0.0f;
+  }
+  if (n > 17) {
+    d.g[16] = -std::numeric_limits<float>::infinity();
+    d.beta[17] = -2.0f;
+  }
+  return d;
+}
+
+struct UpdateResults {
+  std::vector<float> out, state;
+};
+
+void ExpectSameBits(const std::vector<float>& got,
+                    const std::vector<float>& want, const char* what) {
+  ASSERT_EQ(got.size(), want.size()) << what;
+  for (size_t i = 0; i < got.size(); ++i) {
+    uint32_t got_bits = 0;
+    uint32_t want_bits = 0;
+    std::memcpy(&got_bits, &got[i], sizeof(got_bits));
+    std::memcpy(&want_bits, &want[i], sizeof(want_bits));
+    ASSERT_EQ(got_bits, want_bits)
+        << what << " index " << i << " got=" << got[i] << " want=" << want[i];
+  }
+}
+
+void ExpectSameBits(const UpdateResults& got, const UpdateResults& want) {
+  ASSERT_NO_FATAL_FAILURE(ExpectSameBits(got.out, want.out, "out"));
+  ASSERT_NO_FATAL_FAILURE(ExpectSameBits(got.state, want.state, "state"));
+}
+
+// The device buffers of an update with a workspace. Every float operand lies
+// `shift` floats into a buffer of its own (1: aligned to neither 8 nor 16
+// bytes) and the workspace `workspace_shift` bytes into its buffer. They may
+// be filled anew between launches: a captured launch keeps their addresses.
+class UpdateDevice {
+ public:
+  UpdateDevice(const LiteRtNvidiaGatedDeltaParams& p, const UpdateData& d,
+               bool in_place, size_t shift = 0, size_t workspace_shift = 0)
+      : p_(p),
+        in_place_(in_place),
+        shift_(shift),
+        workspace_shift_(workspace_shift),
+        out_count_(static_cast<size_t>(p.heads) * p.tokens * p.value_dim),
+        state_count_(d.state.size()),
+        workspace_bytes_(LiteRtNvidiaGatedDeltaUpdateWorkspaceBytes(&p)) {
+    q_ = Allocate(d.q.size());
+    k_ = Allocate(d.k.size());
+    v_ = Allocate(d.v.size());
+    beta_ = Allocate(d.beta.size());
+    g_ = Allocate(d.g.size());
+    state_ = Allocate(state_count_);
+    out_ = Allocate(out_count_);
+    if (!in_place) new_state_ = Allocate(state_count_);
+    if (d.valid.has_value()) valid_ = AllocateBytes(sizeof(int32_t));
+    workspace_ =
+        AllocateBytes(std::max<size_t>(workspace_bytes_, 1) + workspace_shift_);
+  }
+
+  // Copies the operands of `d`, and fills the outputs and the workspace with
+  // values no launch writes.
+  void Upload(const UpdateData& d) {
+    Copy(q_, d.q);
+    Copy(k_, d.k);
+    Copy(v_, d.v);
+    Copy(beta_, d.beta);
+    Copy(g_, d.g);
+    Copy(state_, d.state);
+    Copy(out_, std::vector<float>(out_count_, 7.0f));
+    if (!in_place_) Copy(new_state_, std::vector<float>(state_count_, 5.0f));
+    if (valid_ != nullptr) {
+      EXPECT_EQ(cudaMemcpy(valid_.get(), &d.valid.value(), sizeof(int32_t),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+    }
+    EXPECT_EQ(
+        cudaMemset(workspace_.get(), kUnwritten,
+                   std::max<size_t>(workspace_bytes_, 1) + workspace_shift_),
+        cudaSuccess);
+  }
+
+  // Enqueues the update, with its workspace unless `no_workspace`.
+  cudaError_t Launch(cudaStream_t stream, bool no_workspace = false) const {
+    return LiteRtNvidiaLaunchGatedDeltaUpdateWithWorkspace(
+        &p_, Floats(q_), Floats(k_), Floats(v_), Floats(beta_), Floats(g_),
+        Floats(state_), static_cast<const int32_t*>(valid_.get()), Floats(out_),
+        Floats(in_place_ ? state_ : new_state_),
+        no_workspace ? nullptr : Workspace(), stream);
+  }
+
+  // What the launches on the device have written, once they have finished.
+  UpdateResults Download() const {
+    UpdateResults results;
+    results.out = ::Download(Floats(out_), out_count_);
+    results.state =
+        ::Download(Floats(in_place_ ? state_ : new_state_), state_count_);
+    return results;
+  }
+
+  // The workspace's bytes that are not as Upload left them.
+  size_t WorkspaceBytesWritten() const {
+    if (workspace_bytes_ == 0) return 0;
+    std::vector<uint8_t> bytes(workspace_bytes_);
+    EXPECT_EQ(cudaMemcpy(bytes.data(), Workspace(), workspace_bytes_,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    return bytes.size() -
+           static_cast<size_t>(std::count(bytes.begin(), bytes.end(),
+                                          static_cast<uint8_t>(kUnwritten)));
+  }
+
+  size_t workspace_bytes() const { return workspace_bytes_; }
+
+ private:
+  // No byte of a chunk's key products is all of this value: its products
+  // hold zeros above their diagonals.
+  static constexpr int kUnwritten = 0xa5;
+
+  static CudaAllocation AllocateBytes(size_t bytes) {
+    void* pointer = nullptr;
+    EXPECT_EQ(cudaMalloc(&pointer, std::max<size_t>(bytes, 1)), cudaSuccess);
+    return CudaAllocation(pointer);
+  }
+  CudaAllocation Allocate(size_t floats) const {
+    return AllocateBytes((floats + shift_) * sizeof(float));
+  }
+  float* Floats(const CudaAllocation& buffer) const {
+    return static_cast<float*>(buffer.get()) + shift_;
+  }
+  void Copy(const CudaAllocation& target,
+            const std::vector<float>& host) const {
+    EXPECT_EQ(cudaMemcpy(Floats(target), host.data(),
+                         host.size() * sizeof(float), cudaMemcpyHostToDevice),
+              cudaSuccess);
+  }
+  void* Workspace() const {
+    return static_cast<char*>(workspace_.get()) + workspace_shift_;
+  }
+
+  const LiteRtNvidiaGatedDeltaParams p_;
+  const bool in_place_;
+  const size_t shift_;
+  const size_t workspace_shift_;
+  const size_t out_count_;
+  const size_t state_count_;
+  const size_t workspace_bytes_;
+  CudaAllocation q_, k_, v_, beta_, g_, state_, out_, new_state_, valid_;
+  CudaAllocation workspace_;
+};
+
+// The results of one launch on buffers of its own, and the bytes of the
+// workspace it wrote.
+UpdateResults RunUpdate(const LiteRtNvidiaGatedDeltaParams& p,
+                        const UpdateData& d, bool in_place, size_t shift,
+                        int32_t prep_mode, bool no_workspace,
+                        size_t* workspace_written, size_t workspace_shift = 0) {
+  LiteRtNvidiaSetGatedDeltaWyPrepForTest(prep_mode);
+  UpdateDevice device(p, d, in_place, shift, workspace_shift);
+  device.Upload(d);
+  EXPECT_EQ(device.Launch(/*stream=*/nullptr, no_workspace), cudaSuccess);
+  EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  *workspace_written = device.WorkspaceBytesWritten();
+  return device.Download();
+}
+
+// The update takes a workspace for a prefill chunk of key_dim 128 alone: the
+// key products of each 16 rows of each value head.
+TEST(GatedDeltaTest, UpdateWorkspaceHoldsTheChunksKeyProducts) {
+  LiteRtNvidiaGatedDeltaParams p = {6, 2, 16, 128, 64};
+  EXPECT_EQ(LiteRtNvidiaGatedDeltaUpdateWorkspaceBytes(&p),
+            6 * 1 * kPrepChunkBytes);
+  p.tokens = 17;
+  EXPECT_EQ(LiteRtNvidiaGatedDeltaUpdateWorkspaceBytes(&p),
+            6 * 2 * kPrepChunkBytes);
+  p.tokens = 1024;
+  EXPECT_EQ(LiteRtNvidiaGatedDeltaUpdateWorkspaceBytes(&p),
+            6 * 64 * kPrepChunkBytes);
+  p.tokens = 15;
+  EXPECT_EQ(LiteRtNvidiaGatedDeltaUpdateWorkspaceBytes(&p), 0u);
+  p.tokens = 1;
+  EXPECT_EQ(LiteRtNvidiaGatedDeltaUpdateWorkspaceBytes(&p), 0u);
+  p = {6, 2, 64, 64, 64};
+  EXPECT_EQ(LiteRtNvidiaGatedDeltaUpdateWorkspaceBytes(&p), 0u);
+  p = {6, 2, 64, 256, 64};
+  EXPECT_EQ(LiteRtNvidiaGatedDeltaUpdateWorkspaceBytes(&p), 0u);
+  p = {6, 2, 64, 128, 48};  // unsupported
+  EXPECT_EQ(LiteRtNvidiaGatedDeltaUpdateWorkspaceBytes(&p), 0u);
+  EXPECT_EQ(LiteRtNvidiaGatedDeltaUpdateWorkspaceBytes(nullptr), 0u);
+}
+
+// An update that takes no workspace is the same launch with one or without.
+TEST(GatedDeltaTest, UpdatesWithoutAWorkspaceIgnoreIt) {
+  const RestoreWyPrep restore;
+  for (const LiteRtNvidiaGatedDeltaParams& p :
+       {LiteRtNvidiaGatedDeltaParams{6, 2, 1, 128, 64},
+        LiteRtNvidiaGatedDeltaParams{6, 2, 15, 128, 64},
+        LiteRtNvidiaGatedDeltaParams{4, 4, 40, 64, 32},
+        LiteRtNvidiaGatedDeltaParams{2, 1, 40, 256, 32}}) {
+    SCOPED_TRACE(::testing::Message()
+                 << "tokens=" << p.tokens << " dk=" << p.key_dim);
+    UpdateData d = RandomUpdateData(p, 700 + p.tokens);
+    if (p.tokens > 16) d.valid = p.tokens - 3;
+    size_t written = 0;
+    const UpdateResults with =
+        RunUpdate(p, d, /*in_place=*/true, /*shift=*/0, kWyPrepAuto,
+                  /*no_workspace=*/false, &written);
+    EXPECT_EQ(written, 0u);
+    const UpdateResults without =
+        RunUpdate(p, d, /*in_place=*/true, /*shift=*/0, kWyPrepAuto,
+                  /*no_workspace=*/true, &written);
+    ASSERT_NO_FATAL_FAILURE(ExpectSameBits(with, without));
+    std::vector<float> want_out, want_state;
+    ReferenceGatedDelta(p, d.q, d.k, d.v, d.beta, d.g, d.state, d.valid,
+                        want_out, want_state);
+    ExpectNear(with.out, want_out, 2e-4f, "out");
+    ExpectNear(with.state, want_state, 2e-4f, "state");
+  }
+}
+
+// With the chunks' key products computed ahead of the update into its
+// workspace, the update's bits are those of the update that computes them
+// between its updates of the state: one chunk, a chunk and a row, a row short
+// of two chunks, two chunks, chunks with a part of one, and a prefill
+// chunk's rows; value columns of one block and of several; a head of keys for
+// one value head and for several; no valid length and those around a chunk's
+// rows; operands aligned to 16 bytes and to 4; the new state in place and
+// not. The workspace is written wherever a chunk has a valid row, and not at
+// all by a launch told not to use it, given none, or given one that is not
+// aligned to 8 bytes.
+TEST(GatedDeltaTest, WyPrepMatchesInlineWyBitForBit) {
+  const RestoreWyPrep restore;
+  constexpr int kValueDims[] = {32, 64, 96, 128, 160};
+  constexpr int kHeads[][2] = {{6, 2}, {4, 4}, {8, 2}, {2, 1}};
+  int variant = 0;
+  for (const int tokens : {16, 17, 31, 32, 250, 1024}) {
+    std::vector<std::optional<int32_t>> valids = {std::nullopt, 0,  1,     15,
+                                                  16,           17, tokens};
+    for (const std::optional<int32_t>& valid : valids) {
+      const int heads = kHeads[variant % 4][0];
+      const int key_heads = kHeads[variant % 4][1];
+      const LiteRtNvidiaGatedDeltaParams p = {heads, key_heads, tokens, 128,
+                                              kValueDims[variant % 5]};
+      const bool in_place = variant % 2 == 0;
+      const size_t shift = (variant / 2) % 2;
+      SCOPED_TRACE(::testing::Message()
+                   << "heads=" << heads << " key_heads=" << key_heads
+                   << " tokens=" << tokens << " dv=" << p.value_dim
+                   << " valid=" << (valid ? *valid : -1)
+                   << " in_place=" << in_place << " shift=" << shift);
+      ASSERT_TRUE(LiteRtNvidiaGatedDeltaSupports(&p));
+      UpdateData d = RandomUpdateData(p, 800 + 10 * variant);
+      d.valid = valid;
+      ++variant;
+      size_t prep_written = 0;
+      size_t written = 0;
+      const UpdateResults prep =
+          RunUpdate(p, d, in_place, shift, kWyPrepAuto,
+                    /*no_workspace=*/false, &prep_written);
+      const UpdateResults told_not_to = RunUpdate(
+          p, d, in_place, shift, kWyPrepOff, /*no_workspace=*/false, &written);
+      EXPECT_EQ(written, 0u);
+      const UpdateResults without = RunUpdate(
+          p, d, in_place, shift, kWyPrepAuto, /*no_workspace=*/true, &written);
+      EXPECT_EQ(written, 0u);
+      const UpdateResults unaligned =
+          RunUpdate(p, d, in_place, shift, kWyPrepAuto, /*no_workspace=*/false,
+                    &written, /*workspace_shift=*/4);
+      EXPECT_EQ(written, 0u);
+      ASSERT_NO_FATAL_FAILURE(ExpectSameBits(prep, told_not_to));
+      ASSERT_NO_FATAL_FAILURE(ExpectSameBits(prep, without));
+      ASSERT_NO_FATAL_FAILURE(ExpectSameBits(prep, unaligned));
+      // The chunks with a valid row, of every head: all of their bytes but
+      // the few that happen to be the value they held.
+      const int active = valid ? std::min(*valid, tokens) : tokens;
+      const size_t chunks = (active + kChunkTokens - 1) / kChunkTokens;
+      const size_t expected = heads * chunks * kPrepChunkBytes;
+      EXPECT_LE(prep_written, expected);
+      EXPECT_GE(prep_written, expected - expected / 16);
+      std::vector<float> want_out, want_state;
+      ReferenceGatedDelta(p, d.q, d.k, d.v, d.beta, d.g, d.state, d.valid,
+                          want_out, want_state);
+      ExpectNear(prep.out, want_out, 2e-4f, "out");
+      ExpectNear(prep.state, want_state, 2e-4f, "state");
+    }
+  }
+}
+
+// An update with a workspace is two nodes of a graph captured under either
+// mode (one where it is told not to use the workspace), and every replay
+// gives the bits of the same launch enqueued on a stream, and of the update
+// without a workspace, for the operands and valid length the buffers hold at
+// that replay.
+TEST(GatedDeltaTest, WyPrepCapturesAsTwoNodesAndReplays) {
+  const RestoreWyPrep restore;
+  const LiteRtNvidiaGatedDeltaParams p = {8, 4, 72, 128, 96};
+  struct Replay {
+    uint32_t seed;
+    int32_t valid;
+  };
+  const Replay replays[] = {{901, 72}, {911, 37}, {921, 0}, {931, 64}};
+  const auto make_data = [&p](const Replay& r) {
+    UpdateData d = RandomUpdateData(p, r.seed);
+    d.valid = r.valid;
+    return d;
+  };
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  for (const int32_t prep_mode : {kWyPrepAuto, kWyPrepOff}) {
+    for (const cudaStreamCaptureMode capture_mode :
+         {cudaStreamCaptureModeThreadLocal, cudaStreamCaptureModeGlobal}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "prep_mode=" << prep_mode
+                   << " capture_mode=" << static_cast<int>(capture_mode));
+      LiteRtNvidiaSetGatedDeltaWyPrepForTest(prep_mode);
+      UpdateDevice device(p, make_data(replays[0]), /*in_place=*/true);
+      ASSERT_EQ(cudaStreamBeginCapture(stream, capture_mode), cudaSuccess);
+      const cudaError_t launch_status = device.Launch(stream);
+      cudaGraph_t graph = nullptr;
+      ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+      ASSERT_EQ(launch_status, cudaSuccess);
+      size_t num_nodes = 0;
+      ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &num_nodes), cudaSuccess);
+      EXPECT_EQ(num_nodes, prep_mode == kWyPrepAuto ? 2u : 1u);
+      cudaGraphExec_t exec = nullptr;
+      ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+      for (const Replay& r : replays) {
+        SCOPED_TRACE(::testing::Message() << "seed=" << r.seed);
+        const UpdateData d = make_data(r);
+        device.Upload(d);
+        ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        const UpdateResults replayed = device.Download();
+        size_t written = 0;
+        const UpdateResults enqueued =
+            RunUpdate(p, d, /*in_place=*/true, /*shift=*/0, prep_mode,
+                      /*no_workspace=*/false, &written);
+        const UpdateResults without =
+            RunUpdate(p, d, /*in_place=*/true, /*shift=*/0, prep_mode,
+                      /*no_workspace=*/true, &written);
+        ASSERT_NO_FATAL_FAILURE(ExpectSameBits(replayed, enqueued));
+        ASSERT_NO_FATAL_FAILURE(ExpectSameBits(replayed, without));
+      }
+      EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+      EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+    }
+  }
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
 
 void RunShortConv(LiteRtNvidiaShortConvParams p,

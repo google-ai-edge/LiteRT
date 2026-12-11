@@ -150,9 +150,17 @@ extern "C" size_t LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytesForKeys(
     const LiteRtNvidiaRotatedLinearPrefillKey* keys, int32_t num_keys);
 
 // The whole prefill group over the shared input x (BF16 [rows, input_size]):
-// rotated keys (d > 0) run LiteRtNvidiaLaunchRotatedLinearPrologue into the
-// workspace while unrotated keys (d == 0) quantize x directly inside the prep
-// kernel (no prologue launch), followed by one GEMM launch per 8 members.
+// a rotated key (d > 0) runs LiteRtNvidiaLaunchRotatedLinearPrologueCodes,
+// which stores the key's GEMM codes itself, or, for a shape or operands that
+// launch does not take, LiteRtNvidiaLaunchRotatedLinearPrologue into the
+// workspace and the prep kernel. By default (mode 1), the first unrotated key
+// (d == 0) is quantized by the first rotated key's codes launch when
+// input_size <= 4096 (256-thread kernels); at wider inputs, without such a
+// launch, and for further unrotated keys, the prep kernel quantizes x (no
+// prologue launch). One GEMM launch per 8 members follows. Every output has
+// the same bits whichever launch stored a key.
+// LiteRtNvidiaSetRotatedLinearPrefillCodesForTest has the switch between
+// these launches.
 // `members[i].key` indexes `keys`, `workspace` must be 16-byte aligned and at
 // least LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytesForKeys bytes, and
 // no output may alias x. All arguments are validated before any kernel launch.
@@ -161,5 +169,103 @@ extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearPrefillGroup(
     int32_t num_keys, const LiteRtNvidiaRotatedLinearGemmMember* members,
     int32_t num_members, int32_t rows, int32_t input_size, void* workspace,
     cudaStream_t stream);
+
+// The launches of LiteRtNvidiaLaunchRotatedLinearPrefillGroup's keys.
+enum LiteRtNvidiaRotatedLinearPrefillCodes : int32_t {
+  // Every rotated key takes LiteRtNvidiaLaunchRotatedLinearPrologue and the
+  // prep kernel; every unrotated key the prep kernel.
+  kLiteRtNvidiaRotatedLinearPrefillCodesOff = 0,
+  // A rotated key's prologue stores the key's GEMM codes, and the first of
+  // them stores the first unrotated key's too when input_size <= 4096 or when
+  // that rotated key runs on the tensor cores; at wider FP32 inputs unrotated
+  // keys take the prep kernel. The default.
+  kLiteRtNvidiaRotatedLinearPrefillCodesOn = 1,
+  // A rotated key's prologue stores the key's GEMM codes; every unrotated key
+  // takes the prep kernel.
+  kLiteRtNvidiaRotatedLinearPrefillCodesRotatedOnly = 2,
+  // A rotated key's prologue stores the key's GEMM codes, and the first of
+  // them stores the first unrotated key's at every input_size and math path.
+  kLiteRtNvidiaRotatedLinearPrefillCodesAlwaysCarry = 3,
+};
+
+// Which of them LiteRtNvidiaLaunchRotatedLinearPrefillGroup runs: On unless
+// the environment has LITERT_NVIDIA_ROTATED_LINEAR_PREFILL_CODES=0 (Off),
+// =2 (RotatedOnly), or =3 (AlwaysCarry), read once per process. For tests: a
+// value of the enum whatever the environment says, a negative value goes back
+// to the environment's choice. Every output has the same bits in all four.
+extern "C" void LiteRtNvidiaSetRotatedLinearPrefillCodesForTest(int32_t mode);
+
+// The kernel geometry of the prefill GEMM launches. Every geometry computes
+// exact int32 products through the same FP32 epilogue and produces the same
+// output bits.
+enum LiteRtNvidiaRotatedLinearGemmGeometry : int32_t {
+  // Legacy combined kernel (all bit widths in one kernel).
+  kLiteRtNvidiaRotatedLinearGemmGeometryLegacy = 0,
+  // Per-width kernels for uniform batches (with 2-CTA/SM for large pure-INT2
+  // grids) and a single combined launch for non-split-K mixed-width batches.
+  // The default.
+  kLiteRtNvidiaRotatedLinearGemmGeometryUniform = 1,
+  // Per-width 2-CTA/SM stage geometry (INT4 64x3, INT2 128x2, INT8 64x2);
+  // falls back to Uniform if device occupancy is < 2 active blocks per SM.
+  kLiteRtNvidiaRotatedLinearGemmGeometryTwoBlocksPerSm = 2,
+};
+
+// Which geometry the GEMM launches run: Uniform (1) unless the environment has
+// LITERT_NVIDIA_ROTATED_LINEAR_GEMM_GEOMETRY set to a value of the enum (e.g.
+// =0 for Legacy), read once per process. For tests: a value of the enum
+// whatever the environment says; a negative value goes back to the
+// environment's choice.
+extern "C" void LiteRtNvidiaSetRotatedLinearGemmGeometryForTest(int32_t mode);
+
+// Overrides the device multiprocessor count used by split-K selection in tests:
+// > 0 forces `sm_count`; <= 0 restores the device count.
+extern "C" void LiteRtNvidiaSetRotatedLinearGemmSmCountForTest(
+    int32_t sm_count);
+
+// Overrides the active-blocks-per-SM occupancy queried for 2-CTA/SM GEMM
+// kernels in tests: > 0 forces `blocks`; <= 0 restores the device query.
+extern "C" void LiteRtNvidiaSetRotatedLinearGemmMaxBlocksPerSmForTest(
+    int32_t blocks);
+
+// Stage-copy variant of the prefill GEMM's uniform and split-K kernels. Every
+// variant produces the same output bits as Off (0).
+enum LiteRtNvidiaRotatedLinearGemmStages : int32_t {
+  // Legacy stage copies (geometry controlled by
+  // LITERT_NVIDIA_ROTATED_LINEAR_GEMM_GEOMETRY).
+  kLiteRtNvidiaRotatedLinearGemmStagesOff = 0,
+  // Lean stages (a): skip weight copies past a member's channels (zeroing
+  // those shared-memory rows once) and run INT8 at 128-dim x 2 stages
+  // (73,728 B). The default.
+  kLiteRtNvidiaRotatedLinearGemmStagesLean = 1,
+  // Lean stages (a + b): also load INT4/INT2 weights in 2-stage rings of
+  // 128 bytes per row (256 dims INT4 / 512 dims INT2, 92,160 B), copying only
+  // valid row bytes on the last weight stage.
+  kLiteRtNvidiaRotatedLinearGemmStagesWholeLine = 2,
+};
+
+// Which stage variant the GEMM launches run: Lean (1) unless the environment
+// has LITERT_NVIDIA_ROTATED_LINEAR_GEMM_STAGES set to a value of the enum (e.g.
+// =0 for Off), read once per process. For tests: a value of the enum whatever
+// the environment says; a negative value goes back to the environment's choice.
+extern "C" void LiteRtNvidiaSetRotatedLinearGemmStagesForTest(int32_t mode);
+
+// Split-K mode for small-grid prefill GEMM launches (input_size >= 2048) inside
+// LiteRtNvidiaLaunchRotatedLinearPrefillGroup. Reuses the rotated keys' dead
+// BF16 staging slots as scratch (no workspace-size change). Exact int32
+// partial reduction produces the same output bits as Off (0).
+//   0: off
+//   1: automatic when blocks <= SMs / 2 and scratch fits (default)
+//   2..8: forced split factor for tests (declines if scratch/input/stages do
+//         not support it)
+enum LiteRtNvidiaRotatedLinearGemmSplitK : int32_t {
+  kLiteRtNvidiaRotatedLinearGemmSplitKOff = 0,
+  kLiteRtNvidiaRotatedLinearGemmSplitKAuto = 1,
+};
+
+// Which split-K mode runs: Auto (1) unless the environment has
+// LITERT_NVIDIA_ROTATED_LINEAR_GEMM_SPLIT_K set to 0 (Off), 1 (Auto), or 2..8
+// (forced), read once per process. For tests: 0, 1, or 2..8 whatever the
+// environment says; a negative value goes back to the environment's choice.
+extern "C" void LiteRtNvidiaSetRotatedLinearGemmSplitKForTest(int32_t mode);
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_ROTATED_LINEAR_GEMM_H_

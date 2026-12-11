@@ -1608,6 +1608,42 @@ class RotatedLinearGroupPlugin final : public nvinfer1::IPluginV3,
           output_fp32_[static_cast<size_t>(member_output_index_[idx])];
     }
 
+    // Single-launch inline rotation+GEMV fast path for small input widths
+    // (I <= 512): each GEMV block computes its key's rotation in shared memory
+    // with no global workspace or cross-CTA synchronization. On
+    // cudaErrorNotSupported (switch off, I > 512, or unsupported key geometry),
+    // nothing was launched and we fall through to the existing path.
+    if (rows == 1 && columns_ <= 512 && num_rotated_keys_ > 0 &&
+        num_rotated_keys_ == num_keys_) {
+      LiteRtNvidiaRotatedGroupInlineKey inline_keys[kMaxGroupKeys];
+      for (int32_t k = 0; k < num_keys_; ++k) {
+        const size_t kidx = static_cast<size_t>(k);
+        inline_keys[k].rot_d =
+            static_cast<const float*>(inputs[key_rot_d_input_[kidx]]);
+        inline_keys[k].rot_m =
+            key_two_stage_[kidx] != 0
+                ? static_cast<const float*>(inputs[key_rot_m_input_[kidx]])
+                : nullptr;
+        inline_keys[k].d = key_d_[kidx];
+        inline_keys[k].two_stage = key_two_stage_[kidx];
+      }
+      const cudaError_t inline_status = LiteRtNvidiaLaunchRotatedGroupInline(
+          inputs[0], inline_keys, num_keys_, gemv_members, member_key_.data(),
+          num_members_, rows, columns_, stream);
+      if (inline_status == cudaSuccess) {
+        return 0;
+      }
+      if (inline_status != cudaErrorNotSupported) {
+        std::fprintf(stderr,
+                     "[LiteRtNvidiaRotatedLinearGroup] Inline launch failed: "
+                     "%s (%d): %s\n",
+                     cudaGetErrorName(inline_status),
+                     static_cast<int>(inline_status),
+                     cudaGetErrorString(inline_status));
+        return 1;
+      }
+    }
+
     // Single-launch decode fast path: fuse all rotated keys + dynamic-INT8
     // group GEMV when every key is rotated and per-context state is ready.
     // On cudaErrorNotSupported (switch off or unsupported key geometry),

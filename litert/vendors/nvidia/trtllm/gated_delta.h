@@ -51,6 +51,30 @@ extern "C" cudaError_t LiteRtNvidiaLaunchGatedDeltaUpdate(
     const int32_t* valid_len, float* out, float* new_state,
     cudaStream_t stream);
 
+// The update with a workspace of LiteRtNvidiaGatedDeltaUpdateWorkspaceBytes
+// bytes (0 for parameters whose update takes none, and for unsupported
+// ones). A prefill chunk's update of key_dim 128 goes over its rows 16 at a
+// time; with a workspace, a first launch computes the part of every 16 rows'
+// work that depends on their keys, queries and gates alone (into the
+// workspace) and the update then reads it, instead of computing it between
+// two updates of the state in every block of a head's value columns. The
+// outputs' bits are the same. One more launch where that applies, none
+// otherwise; with a null workspace (or one not aligned to 8 bytes) the
+// launch is LiteRtNvidiaLaunchGatedDeltaUpdate's. The workspace holds
+// nothing between launches.
+extern "C" size_t LiteRtNvidiaGatedDeltaUpdateWorkspaceBytes(
+    const LiteRtNvidiaGatedDeltaParams* params);
+
+extern "C" cudaError_t LiteRtNvidiaLaunchGatedDeltaUpdateWithWorkspace(
+    const LiteRtNvidiaGatedDeltaParams* params, const float* q, const float* k,
+    const float* v, const float* beta, const float* g, const float* state,
+    const int32_t* valid_len, float* out, float* new_state, void* workspace,
+    cudaStream_t stream);
+
+// For tests: 1, a launch with a workspace does not use it; anything else
+// (the default), it does.
+extern "C" void LiteRtNvidiaSetGatedDeltaWyPrepForTest(int32_t mode);
+
 // odml.short_conv_step: the causal depthwise convolution in front of a
 // Gated DeltaNet layer. x [1, tokens, channels], state [1, channels,
 // taps - 1], weight [channels, 1, taps] and an optional int32 valid length

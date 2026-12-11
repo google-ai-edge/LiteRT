@@ -2290,5 +2290,249 @@ TEST(RotatedLinearGroupPluginTest,
   cudaFree(d_out1);
 }
 
+TEST(RotatedLinearGroupPluginTest,
+     InlineSingleLaunchMatchesTwoLaunchesAndGraphCapture) {
+  struct ScopedInlineToggle {
+    explicit ScopedInlineToggle(int32_t enabled) {
+      LiteRtNvidiaSetRotatedGroupInlineForTest(enabled);
+    }
+    ~ScopedInlineToggle() { LiteRtNvidiaSetRotatedGroupInlineForTest(-1); }
+  };
+
+  constexpr int32_t kRows = 1;
+  constexpr int32_t kColumns = 512;
+  constexpr int32_t kD = 32;
+  constexpr int32_t kM = kColumns / kD;
+  constexpr int32_t kCh0 = 64;
+  constexpr int32_t kCh1 = 96;
+  constexpr int32_t kTotalScales = kCh0 + kCh1;
+
+  uint32_t seed = 0x62b8e42au;
+  auto next = [&]() -> uint32_t {
+    seed = seed * 1664525u + 1013904223u;
+    return seed >> 16;
+  };
+
+  std::vector<uint8_t> w0(static_cast<size_t>(kCh0) * kColumns * 2 / 8);
+  std::vector<uint8_t> w1(static_cast<size_t>(kCh1) * kColumns * 4 / 8);
+  for (uint8_t& b : w0) b = static_cast<uint8_t>(next() & 0xffu);
+  for (uint8_t& b : w1) b = static_cast<uint8_t>(next() & 0xffu);
+
+  std::vector<float> rot_d(static_cast<size_t>(kD) * kD);
+  std::vector<float> rot_m(static_cast<size_t>(kM) * kM);
+  for (float& v : rot_d) {
+    v = (static_cast<float>(next() % 1024) / 512.0f - 1.0f) * 0.25f;
+  }
+  for (float& v : rot_m) {
+    v = (static_cast<float>(next() % 1024) / 512.0f - 1.0f) * 0.25f;
+  }
+  std::vector<float> scales(kTotalScales);
+  for (float& s : scales) {
+    s = 0.005f + static_cast<float>(next() % 64) / 2048.0f;
+  }
+
+  RotatedLinearGroupSpec spec;
+  spec.columns = kColumns;
+  spec.num_inputs = 6;  // x, rot_d, rot_m, w0, w1, scales
+  spec.keys = {
+      {/*d=*/kD, /*two_stage=*/true, /*rot_d_input=*/1, /*rot_m_input=*/2,
+       /*tiles=*/2},
+  };
+  spec.members = {
+      {/*key=*/0, /*bit_width=*/2, /*channels=*/kCh0, /*centered=*/true,
+       /*weight_input=*/3, /*weight_offset=*/0, /*holder_granule=*/0,
+       /*scale_offset=*/0, /*output_index=*/0, /*output_offset=*/0},
+      {/*key=*/0, /*bit_width=*/4, /*channels=*/kCh1, /*centered=*/false,
+       /*weight_input=*/4, /*weight_offset=*/0, /*holder_granule=*/0,
+       /*scale_offset=*/kCh0, /*output_index=*/1, /*output_offset=*/0},
+  };
+  spec.output_widths = {kCh0, kCh1};
+
+  TestLogger logger;
+  std::unique_ptr<nvinfer1::IBuilder> builder(
+      nvinfer1::createInferBuilder(logger));
+  ASSERT_NE(builder, nullptr);
+  std::unique_ptr<nvinfer1::INetworkDefinition> network(
+      builder->createNetworkV2(/*flags=*/0));
+  ASSERT_NE(network, nullptr);
+
+  auto* x_in = network->addInput("x", nvinfer1::DataType::kBF16,
+                                 nvinfer1::Dims{3, {1, kRows, kColumns}});
+  auto* rd_layer = network->addConstant(
+      nvinfer1::Dims{2, {kD, kD}},
+      nvinfer1::Weights{nvinfer1::DataType::kFLOAT, rot_d.data(),
+                        static_cast<int64_t>(rot_d.size())});
+  auto* rm_layer = network->addConstant(
+      nvinfer1::Dims{2, {kM, kM}},
+      nvinfer1::Weights{nvinfer1::DataType::kFLOAT, rot_m.data(),
+                        static_cast<int64_t>(rot_m.size())});
+  auto* w0_layer = network->addConstant(
+      nvinfer1::Dims{1, {static_cast<int64_t>(w0.size())}},
+      nvinfer1::Weights{nvinfer1::DataType::kINT8, w0.data(),
+                        static_cast<int64_t>(w0.size())});
+  auto* w1_layer = network->addConstant(
+      nvinfer1::Dims{1, {static_cast<int64_t>(w1.size())}},
+      nvinfer1::Weights{nvinfer1::DataType::kINT8, w1.data(),
+                        static_cast<int64_t>(w1.size())});
+  auto* sc_layer =
+      network->addConstant(nvinfer1::Dims{1, {kTotalScales}},
+                           nvinfer1::Weights{nvinfer1::DataType::kFLOAT,
+                                             scales.data(), kTotalScales});
+  ASSERT_NE(x_in, nullptr);
+  ASSERT_NE(rd_layer, nullptr);
+  ASSERT_NE(rm_layer, nullptr);
+  ASSERT_NE(w0_layer, nullptr);
+  ASSERT_NE(w1_layer, nullptr);
+  ASSERT_NE(sc_layer, nullptr);
+
+  std::unique_ptr<nvinfer1::IPluginV3> plugin(
+      CreateRotatedLinearGroupPlugin(spec));
+  ASSERT_NE(plugin, nullptr);
+  nvinfer1::ITensor* inputs[] = {
+      x_in,
+      rd_layer->getOutput(0),
+      rm_layer->getOutput(0),
+      w0_layer->getOutput(0),
+      w1_layer->getOutput(0),
+      sc_layer->getOutput(0),
+  };
+  auto* layer = tensorrt_rtx_1_5_0_99::AddPluginV3(*network, inputs,
+                                                   std::size(inputs), *plugin);
+  ASSERT_NE(layer, nullptr);
+  layer->getOutput(0)->setName("out0");
+  layer->getOutput(1)->setName("out1");
+  network->markOutput(*layer->getOutput(0));
+  network->markOutput(*layer->getOutput(1));
+
+  std::unique_ptr<nvinfer1::IBuilderConfig> config(
+      builder->createBuilderConfig());
+  ASSERT_NE(config, nullptr);
+  std::unique_ptr<nvinfer1::IHostMemory> serialized(
+      builder->buildSerializedNetwork(*network, *config));
+  ASSERT_NE(serialized, nullptr);
+  network.reset();
+  plugin.reset();
+
+  std::unique_ptr<nvinfer1::IRuntime> runtime(
+      nvinfer1::createInferRuntime(logger));
+  ASSERT_NE(runtime, nullptr);
+  std::unique_ptr<nvinfer1::ICudaEngine> engine(
+      runtime->deserializeCudaEngine(serialized->data(), serialized->size()));
+  ASSERT_NE(engine, nullptr);
+  std::unique_ptr<nvinfer1::IExecutionContext> context(
+      engine->createExecutionContext());
+  ASSERT_NE(context, nullptr);
+
+  uint16_t* d_x = nullptr;
+  uint16_t* d_out0 = nullptr;
+  uint16_t* d_out1 = nullptr;
+  ASSERT_EQ(
+      cudaMalloc(reinterpret_cast<void**>(&d_x), kColumns * sizeof(uint16_t)),
+      cudaSuccess);
+  ASSERT_EQ(
+      cudaMalloc(reinterpret_cast<void**>(&d_out0), kCh0 * sizeof(uint16_t)),
+      cudaSuccess);
+  ASSERT_EQ(
+      cudaMalloc(reinterpret_cast<void**>(&d_out1), kCh1 * sizeof(uint16_t)),
+      cudaSuccess);
+  ASSERT_TRUE(context->setTensorAddress("x", d_x));
+  ASSERT_TRUE(context->setTensorAddress("out0", d_out0));
+  ASSERT_TRUE(context->setTensorAddress("out1", d_out1));
+
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+
+  // Capture both inline-on and inline-off graphs on the same deserialized
+  // engine and verify inline saves one kernel launch node.
+  cudaGraph_t inline_graph = nullptr;
+  cudaGraphExec_t inline_exec = nullptr;
+  size_t inline_nodes = 0;
+  {
+    ScopedInlineToggle inline_on(1);
+    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+              cudaSuccess);
+    const bool enqueued = context->enqueueV3(stream);
+    ASSERT_EQ(cudaStreamEndCapture(stream, &inline_graph), cudaSuccess);
+    ASSERT_TRUE(enqueued);
+    ASSERT_NE(inline_graph, nullptr);
+    ASSERT_EQ(cudaGraphGetNodes(inline_graph, nullptr, &inline_nodes),
+              cudaSuccess);
+    ASSERT_EQ(cudaGraphInstantiate(&inline_exec, inline_graph, /*flags=*/0),
+              cudaSuccess);
+  }
+  size_t two_nodes = 0;
+  {
+    ScopedInlineToggle inline_off(0);
+    cudaGraph_t two_graph = nullptr;
+    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+              cudaSuccess);
+    const bool enqueued = context->enqueueV3(stream);
+    ASSERT_EQ(cudaStreamEndCapture(stream, &two_graph), cudaSuccess);
+    ASSERT_TRUE(enqueued);
+    ASSERT_NE(two_graph, nullptr);
+    ASSERT_EQ(cudaGraphGetNodes(two_graph, nullptr, &two_nodes), cudaSuccess);
+    ASSERT_EQ(cudaGraphDestroy(two_graph), cudaSuccess);
+  }
+  EXPECT_EQ(inline_nodes + 1u, two_nodes);
+
+  for (int replay = 0; replay < 3; ++replay) {
+    std::vector<uint16_t> x_bf16(kColumns);
+    const float dc = 0.25f * static_cast<float>(replay + 1);
+    for (int32_t c = 0; c < kColumns; ++c) {
+      const float v = dc + static_cast<float>(next() % 1024) / 512.0f - 1.0f;
+      x_bf16[c] = FloatToBf16Bits(v);
+    }
+    ASSERT_EQ(cudaMemcpy(d_x, x_bf16.data(), kColumns * sizeof(uint16_t),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+
+    std::vector<uint16_t> inline_out0(kCh0);
+    std::vector<uint16_t> inline_out1(kCh1);
+    {
+      ScopedInlineToggle inline_on(1);
+      ASSERT_EQ(cudaMemsetAsync(d_out0, 0, kCh0 * sizeof(uint16_t), stream),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemsetAsync(d_out1, 0, kCh1 * sizeof(uint16_t), stream),
+                cudaSuccess);
+      ASSERT_EQ(cudaGraphLaunch(inline_exec, stream), cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(inline_out0.data(), d_out0, kCh0 * sizeof(uint16_t),
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(inline_out1.data(), d_out1, kCh1 * sizeof(uint16_t),
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+    }
+
+    std::vector<uint16_t> two_out0(kCh0);
+    std::vector<uint16_t> two_out1(kCh1);
+    {
+      ScopedInlineToggle inline_off(0);
+      ASSERT_EQ(cudaMemsetAsync(d_out0, 0, kCh0 * sizeof(uint16_t), stream),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemsetAsync(d_out1, 0, kCh1 * sizeof(uint16_t), stream),
+                cudaSuccess);
+      ASSERT_TRUE(context->enqueueV3(stream));
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(two_out0.data(), d_out0, kCh0 * sizeof(uint16_t),
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(two_out1.data(), d_out1, kCh1 * sizeof(uint16_t),
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+    }
+
+    EXPECT_EQ(inline_out0, two_out0) << "replay=" << replay;
+    EXPECT_EQ(inline_out1, two_out1) << "replay=" << replay;
+  }
+
+  cudaGraphExecDestroy(inline_exec);
+  cudaGraphDestroy(inline_graph);
+  cudaStreamDestroy(stream);
+  cudaFree(d_x);
+  cudaFree(d_out0);
+  cudaFree(d_out1);
+}
+
 }  // namespace
 }  // namespace litert::nvidia
