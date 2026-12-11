@@ -15,8 +15,10 @@
 #include "litert/vendors/nvidia/trtllm/qkv_norm_rope.h"
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <vector>
 
@@ -345,6 +347,513 @@ TEST(QkvNormRopeTest, KvFp16MatchesBf16OutputCastToFp16BitExact) {
     }
     EXPECT_EQ(k_fp16, expected_k);
     EXPECT_EQ(v_fp16, expected_v);
+  }
+}
+
+// The fused KV write (LiteRtNvidiaLaunchQkvNormRopeKvWrite). Its reference is
+// the base kernel's FP16 k and v, written on the host into a copy of the
+// caches at the rows the header gives for the update's two forms.
+
+struct KvWriteInputs {
+  std::vector<uint16_t> qkv;
+  std::vector<int32_t> positions;
+  std::vector<float> q_scale;
+  std::vector<float> k_scale;
+};
+
+KvWriteInputs MakeKvWriteInputs(const LiteRtNvidiaQkvNormRopeParams& p,
+                                uint32_t seed) {
+  KvWriteInputs in;
+  const int total = p.heads + 2 * p.kv_heads;
+  in.qkv.resize(static_cast<size_t>(p.tokens) * total * p.depth);
+  uint32_t state = seed * 2654435761u + 12345u;
+  for (uint16_t& value : in.qkv) {
+    state = state * 1664525u + 1013904223u;
+    value = FloatToBf16Bits(
+        static_cast<float>(static_cast<int>(state >> 8) % 4001 - 2000) /
+        317.0f);
+  }
+  in.positions.resize(p.tokens);
+  for (int t = 0; t < p.tokens; ++t) {
+    in.positions[t] = static_cast<int32_t>(seed % 5000) + 3 * t;
+  }
+  in.q_scale.resize(p.depth);
+  in.k_scale.resize(p.depth);
+  for (int i = 0; i < p.depth; ++i) {
+    in.q_scale[i] = 0.5f + 0.01f * static_cast<float>((i + seed) % 17);
+    in.k_scale[i] = 1.5f - 0.02f * static_cast<float>((i + seed) % 13);
+  }
+  return in;
+}
+
+// Bytes no kernel output looks like: what a cache holds before a write.
+std::vector<uint16_t> CacheNoise(size_t count, uint32_t seed) {
+  std::vector<uint16_t> noise(count);
+  uint32_t state = seed * 747796405u + 2891336453u;
+  for (uint16_t& value : noise) {
+    state = state * 1664525u + 1013904223u;
+    value = static_cast<uint16_t>(state >> 13);
+  }
+  return noise;
+}
+
+std::vector<uint16_t> Download(const void* device, size_t count) {
+  std::vector<uint16_t> host(count);
+  EXPECT_EQ(cudaMemcpy(host.data(), device, count * sizeof(uint16_t),
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  return host;
+}
+
+// q, k and v of the base kernel with FP16 keys and values.
+struct BaseOutputs {
+  std::vector<uint16_t> q;
+  std::vector<uint16_t> k;
+  std::vector<uint16_t> v;
+};
+
+BaseOutputs RunBaseFp16(LiteRtNvidiaQkvNormRopeParams p,
+                        const KvWriteInputs& in) {
+  p.kv_fp16 = 1;
+  const size_t q_count = static_cast<size_t>(p.heads) * p.tokens * p.depth;
+  const size_t kv_count = static_cast<size_t>(p.kv_heads) * p.tokens * p.depth;
+  auto d_qkv = Upload(in.qkv.data(), in.qkv.size() * 2);
+  auto d_pos = Upload(in.positions.data(), in.positions.size() * 4);
+  auto d_qs = Upload(in.q_scale.data(), in.q_scale.size() * 4);
+  auto d_ks = Upload(in.k_scale.data(), in.k_scale.size() * 4);
+  auto d_q = Upload(nullptr, q_count * 2);
+  auto d_k = Upload(nullptr, kv_count * 2);
+  auto d_v = Upload(nullptr, kv_count * 2);
+  EXPECT_EQ(LiteRtNvidiaLaunchQkvNormRope(
+                &p, d_qkv.get(), static_cast<const int32_t*>(d_pos.get()),
+                static_cast<const float*>(d_qs.get()),
+                static_cast<const float*>(d_ks.get()), d_q.get(), d_k.get(),
+                d_v.get(), nullptr),
+            cudaSuccess);
+  EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  return {Download(d_q.get(), q_count), Download(d_k.get(), kv_count),
+          Download(d_v.get(), kv_count)};
+}
+
+// What the update writes: `ring` and the device arrays of its form.
+struct KvWriteSpec {
+  int cache_rows = 0;
+  bool ring = false;
+  int32_t params[7] = {0, 0, 0, 0, 0, 0, 0};
+  int32_t start_k[4] = {0, 0, 0, 0};
+  int32_t start_v[4] = {0, 0, 0, 0};
+};
+
+// The rows `update` [kv_heads, tokens, depth] of the base kernel go to in
+// `cache` [kv_heads, cache_rows, depth], written on the host; `start` is the
+// linear form's start index of this cache.
+void ApplyReferenceWrite(const LiteRtNvidiaQkvNormRopeParams& p,
+                         const KvWriteSpec& spec, int32_t start,
+                         const std::vector<uint16_t>& update,
+                         std::vector<uint16_t>& cache) {
+  const int rows = spec.cache_rows;
+  for (int t = 0; t < p.tokens; ++t) {
+    int row = -1;
+    if (spec.ring) {
+      const int32_t write = spec.params[0];
+      const int32_t valid = spec.params[3];
+      if (write < 0 || valid <= 0 || valid > p.tokens || t >= valid) continue;
+      row = (write % rows + t) % rows;
+    } else {
+      const int last = rows - p.tokens;
+      row = (start < 0 ? 0 : (start > last ? last : start)) + t;
+    }
+    for (int h = 0; h < p.kv_heads; ++h) {
+      std::memcpy(&cache[(static_cast<size_t>(h) * rows + row) * p.depth],
+                  &update[(static_cast<size_t>(h) * p.tokens + t) * p.depth],
+                  static_cast<size_t>(p.depth) * sizeof(uint16_t));
+    }
+  }
+}
+
+// One fused launch against the reference: q equal to the base kernel's, both
+// caches equal, byte for byte, to the noise with the base kernel's rows
+// written where the update writes them.
+void RunKvWriteCase(LiteRtNvidiaQkvNormRopeParams p, const KvWriteSpec& spec,
+                    uint32_t seed) {
+  p.kv_fp16 = 1;
+  SCOPED_TRACE(::testing::Message()
+               << "tokens=" << p.tokens << " heads=" << p.heads
+               << " kv=" << p.kv_heads << " depth=" << p.depth
+               << " rows=" << spec.cache_rows << " ring=" << spec.ring
+               << " write=" << spec.params[0] << " valid=" << spec.params[3]
+               << " start_k=" << spec.start_k[2]
+               << " start_v=" << spec.start_v[3]);
+  ASSERT_TRUE(LiteRtNvidiaQkvNormRopeSupports(&p));
+  const KvWriteInputs in = MakeKvWriteInputs(p, seed);
+  const BaseOutputs base = RunBaseFp16(p, in);
+  const size_t cache_count =
+      static_cast<size_t>(p.kv_heads) * spec.cache_rows * p.depth;
+  const std::vector<uint16_t> noise_k = CacheNoise(cache_count, seed + 1);
+  const std::vector<uint16_t> noise_v = CacheNoise(cache_count, seed + 2);
+  std::vector<uint16_t> want_k = noise_k;
+  std::vector<uint16_t> want_v = noise_v;
+  ApplyReferenceWrite(p, spec, spec.start_k[2], base.k, want_k);
+  ApplyReferenceWrite(p, spec, spec.start_v[3], base.v, want_v);
+
+  auto d_qkv = Upload(in.qkv.data(), in.qkv.size() * 2);
+  auto d_pos = Upload(in.positions.data(), in.positions.size() * 4);
+  auto d_qs = Upload(in.q_scale.data(), in.q_scale.size() * 4);
+  auto d_ks = Upload(in.k_scale.data(), in.k_scale.size() * 4);
+  auto d_q = Upload(nullptr, base.q.size() * 2);
+  auto d_cache_k = Upload(noise_k.data(), cache_count * 2);
+  auto d_cache_v = Upload(noise_v.data(), cache_count * 2);
+  auto d_params = Upload(spec.params, sizeof(spec.params));
+  auto d_start_k = Upload(spec.start_k, sizeof(spec.start_k));
+  auto d_start_v = Upload(spec.start_v, sizeof(spec.start_v));
+  // Only the arrays of the update's form are given.
+  const LiteRtNvidiaQkvKvWrite write = {
+      d_cache_k.get(),
+      d_cache_v.get(),
+      spec.cache_rows,
+      spec.ring ? 1 : 0,
+      spec.ring ? static_cast<const int32_t*>(d_params.get()) : nullptr,
+      spec.ring ? nullptr : static_cast<const int32_t*>(d_start_k.get()),
+      spec.ring ? nullptr : static_cast<const int32_t*>(d_start_v.get())};
+  ASSERT_EQ(
+      LiteRtNvidiaLaunchQkvNormRopeKvWrite(
+          &p, &write, d_qkv.get(), static_cast<const int32_t*>(d_pos.get()),
+          static_cast<const float*>(d_qs.get()),
+          static_cast<const float*>(d_ks.get()), d_q.get(), nullptr),
+      cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  const std::vector<uint16_t> q = Download(d_q.get(), base.q.size());
+  const std::vector<uint16_t> got_k = Download(d_cache_k.get(), cache_count);
+  const std::vector<uint16_t> got_v = Download(d_cache_v.get(), cache_count);
+  EXPECT_EQ(std::memcmp(q.data(), base.q.data(), q.size() * 2), 0) << "q";
+  EXPECT_EQ(std::memcmp(got_k.data(), want_k.data(), cache_count * 2), 0)
+      << "key cache";
+  EXPECT_EQ(std::memcmp(got_v.data(), want_v.data(), cache_count * 2), 0)
+      << "value cache";
+}
+
+// Gemma 4 26B-A4B's layers (16 query heads, 8 KV heads of depth 256, full
+// rotation, value norm), a proportional RoPE of depth 512 without a value
+// norm, and a small shape.
+std::vector<LiteRtNvidiaQkvNormRopeParams> KvWriteShapes(int tokens) {
+  return {
+      {tokens, 16, 8, 256, 256, 1, 1e-6f, 1.0f, 10000.0f, 1},
+      {tokens, 4, 1, 512, 128, 0, 1e-6f, 1.0f, 1000000.0f, 1},
+      {tokens, 2, 1, 64, 64, 1, 1e-5f, 1.0f, 500.0f, 1},
+  };
+}
+
+// Values of the arrays' unused elements: a kernel that read one of them as a
+// position would write a wrong row or outside the cache.
+constexpr int32_t kUnusedLarge = 0x3fffffff;
+constexpr int32_t kUnusedNegative = -77777;
+
+TEST(QkvNormRopeKvWriteTest, LinearWriteMatchesTheBaseKernelAndTheUpdate) {
+  uint32_t seed = 1;
+  for (int tokens : {1, 2, 5, 8}) {
+    for (const LiteRtNvidiaQkvNormRopeParams& p : KvWriteShapes(tokens)) {
+      for (int rows : {tokens, 64, 1024}) {
+        // In range, the last start that fits, past it and negative (both
+        // clamped as the slice update clamps them).
+        const int32_t starts[] = {0, 5, rows - tokens, rows - tokens + 3, -4};
+        const int count = static_cast<int>(std::size(starts));
+        for (int i = 0; i < count; ++i) {
+          KvWriteSpec spec;
+          spec.cache_rows = rows;
+          spec.ring = false;
+          // The keys and the values start at different rows; the ring's
+          // parameters are not read.
+          const int32_t start_k = starts[i];
+          const int32_t start_v = starts[(i + 2) % count];
+          const int32_t k_indices[4] = {kUnusedLarge, kUnusedNegative, start_k,
+                                        kUnusedLarge};
+          const int32_t v_indices[4] = {kUnusedNegative, kUnusedLarge,
+                                        kUnusedLarge, start_v};
+          std::memcpy(spec.start_k, k_indices, sizeof(k_indices));
+          std::memcpy(spec.start_v, v_indices, sizeof(v_indices));
+          for (int32_t& value : spec.params) value = kUnusedNegative;
+          RunKvWriteCase(p, spec, seed++);
+        }
+      }
+    }
+  }
+}
+
+TEST(QkvNormRopeKvWriteTest, RingWriteMatchesTheBaseKernelAndTheUpdate) {
+  uint32_t seed = 1000;
+  for (int tokens : {1, 2, 5, 8}) {
+    for (const LiteRtNvidiaQkvNormRopeParams& p : KvWriteShapes(tokens)) {
+      for (int rows : {tokens, 64, 1024}) {
+        // At the start, across the end of the ring, and positions beyond it.
+        for (int32_t write : {0, rows - 2, rows + 7, 3 * rows - 1}) {
+          if (write < 0) continue;
+          for (int32_t valid : {tokens, tokens - 1, 1}) {
+            KvWriteSpec spec;
+            spec.cache_rows = rows;
+            spec.ring = true;
+            const int32_t params[7] = {
+                write,        kUnusedLarge,    kUnusedNegative, valid,
+                kUnusedLarge, kUnusedNegative, kUnusedLarge};
+            std::memcpy(spec.params, params, sizeof(params));
+            // The linear form's start indices are not read.
+            for (int32_t& value : spec.start_k) value = kUnusedNegative;
+            for (int32_t& value : spec.start_v) value = kUnusedLarge;
+            RunKvWriteCase(p, spec, seed++);
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(QkvNormRopeKvWriteTest, AnInvalidRingUpdateWritesNoRow) {
+  uint32_t seed = 5000;
+  for (int tokens : {1, 5, 8}) {
+    const LiteRtNvidiaQkvNormRopeParams p = {tokens, 16,    8,    256,      256,
+                                             1,      1e-6f, 1.0f, 10000.0f, 1};
+    const int rows = 64;
+    // A negative position, no valid token, more valid tokens than tokens.
+    const int32_t cases[][2] = {
+        {-1, tokens}, {5, 0}, {5, -3}, {5, tokens + 1}, {-9, 0}};
+    for (const auto& c : cases) {
+      KvWriteSpec spec;
+      spec.cache_rows = rows;
+      spec.ring = true;
+      spec.params[0] = c[0];
+      spec.params[3] = c[1];
+      // The reference leaves both caches as they were; q is still computed.
+      RunKvWriteCase(p, spec, seed++);
+    }
+  }
+}
+
+TEST(QkvNormRopeKvWriteTest, RejectsInvalidArguments) {
+  LiteRtNvidiaQkvNormRopeParams p = {2, 16,    8,    256,      256,
+                                     1, 1e-6f, 1.0f, 10000.0f, 1};
+  const KvWriteInputs in = MakeKvWriteInputs(p, 7);
+  const int rows = 16;
+  const size_t cache_count = static_cast<size_t>(p.kv_heads) * rows * p.depth;
+  const std::vector<uint16_t> noise = CacheNoise(cache_count, 9);
+  auto d_qkv = Upload(in.qkv.data(), in.qkv.size() * 2);
+  auto d_pos = Upload(in.positions.data(), in.positions.size() * 4);
+  auto d_qs = Upload(in.q_scale.data(), in.q_scale.size() * 4);
+  auto d_ks = Upload(in.k_scale.data(), in.k_scale.size() * 4);
+  const size_t q_count = static_cast<size_t>(p.heads) * p.tokens * p.depth;
+  const std::vector<uint16_t> q_noise = CacheNoise(q_count, 10);
+  auto d_q = Upload(q_noise.data(), q_count * 2);
+  auto d_cache_k = Upload(noise.data(), cache_count * 2);
+  auto d_cache_v = Upload(noise.data(), cache_count * 2);
+  const int32_t values[7] = {1, 0, 0, 2, 0, 0, 0};
+  auto d_params = Upload(values, sizeof(values));
+  auto d_start_k = Upload(values, 4 * sizeof(int32_t));
+  auto d_start_v = Upload(values, 4 * sizeof(int32_t));
+  const auto* positions = static_cast<const int32_t*>(d_pos.get());
+  const auto* q_scale = static_cast<const float*>(d_qs.get());
+  const auto* k_scale = static_cast<const float*>(d_ks.get());
+  const LiteRtNvidiaQkvKvWrite linear = {
+      d_cache_k.get(),
+      d_cache_v.get(),
+      rows,
+      0,
+      nullptr,
+      static_cast<const int32_t*>(d_start_k.get()),
+      static_cast<const int32_t*>(d_start_v.get())};
+  const LiteRtNvidiaQkvKvWrite ring = {
+      d_cache_k.get(),
+      d_cache_v.get(),
+      rows,
+      1,
+      static_cast<const int32_t*>(d_params.get()),
+      nullptr,
+      nullptr};
+  const auto launch = [&](const LiteRtNvidiaQkvNormRopeParams* params,
+                          const LiteRtNvidiaQkvKvWrite* write, const void* qkv,
+                          const int32_t* pos, const float* qs, const float* ks,
+                          void* q) {
+    return LiteRtNvidiaLaunchQkvNormRopeKvWrite(params, write, qkv, pos, qs, ks,
+                                                q, nullptr);
+  };
+  // Missing arguments.
+  EXPECT_EQ(launch(nullptr, &linear, d_qkv.get(), positions, q_scale, k_scale,
+                   d_q.get()),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(
+      launch(&p, nullptr, d_qkv.get(), positions, q_scale, k_scale, d_q.get()),
+      cudaErrorInvalidValue);
+  EXPECT_EQ(
+      launch(&p, &linear, nullptr, positions, q_scale, k_scale, d_q.get()),
+      cudaErrorInvalidValue);
+  EXPECT_EQ(
+      launch(&p, &linear, d_qkv.get(), nullptr, q_scale, k_scale, d_q.get()),
+      cudaErrorInvalidValue);
+  EXPECT_EQ(
+      launch(&p, &linear, d_qkv.get(), positions, nullptr, k_scale, d_q.get()),
+      cudaErrorInvalidValue);
+  EXPECT_EQ(
+      launch(&p, &linear, d_qkv.get(), positions, q_scale, nullptr, d_q.get()),
+      cudaErrorInvalidValue);
+  EXPECT_EQ(
+      launch(&p, &linear, d_qkv.get(), positions, q_scale, k_scale, nullptr),
+      cudaErrorInvalidValue);
+  // BF16 keys and values are not what the caches hold.
+  LiteRtNvidiaQkvNormRopeParams bf16 = p;
+  bf16.kv_fp16 = 0;
+  EXPECT_EQ(launch(&bf16, &linear, d_qkv.get(), positions, q_scale, k_scale,
+                   d_q.get()),
+            cudaErrorInvalidValue);
+  // Parameters the base kernel rejects.
+  LiteRtNvidiaQkvNormRopeParams odd = p;
+  odd.rotary = 258;
+  EXPECT_EQ(launch(&odd, &linear, d_qkv.get(), positions, q_scale, k_scale,
+                   d_q.get()),
+            cudaErrorInvalidValue);
+  // The caches and their form.
+  const auto with = [](LiteRtNvidiaQkvKvWrite write, auto change) {
+    change(write);
+    return write;
+  };
+  const LiteRtNvidiaQkvKvWrite invalid[] = {
+      with(linear, [](LiteRtNvidiaQkvKvWrite& w) { w.cache_k = nullptr; }),
+      with(linear, [](LiteRtNvidiaQkvKvWrite& w) { w.cache_v = nullptr; }),
+      // Fewer rows than tokens: two tokens would share a row.
+      with(linear, [](LiteRtNvidiaQkvKvWrite& w) { w.cache_rows = 1; }),
+      with(linear, [](LiteRtNvidiaQkvKvWrite& w) { w.cache_rows = 0; }),
+      with(linear, [](LiteRtNvidiaQkvKvWrite& w) { w.cache_rows = -4; }),
+      with(linear, [](LiteRtNvidiaQkvKvWrite& w) { w.ring = 2; }),
+      with(linear, [](LiteRtNvidiaQkvKvWrite& w) { w.ring = -1; }),
+      with(linear, [](LiteRtNvidiaQkvKvWrite& w) { w.start_k = nullptr; }),
+      with(linear, [](LiteRtNvidiaQkvKvWrite& w) { w.start_v = nullptr; }),
+      with(ring, [](LiteRtNvidiaQkvKvWrite& w) { w.params = nullptr; }),
+      with(ring, [](LiteRtNvidiaQkvKvWrite& w) { w.cache_rows = 1; }),
+  };
+  for (size_t i = 0; i < std::size(invalid); ++i) {
+    EXPECT_EQ(launch(&p, &invalid[i], d_qkv.get(), positions, q_scale, k_scale,
+                     d_q.get()),
+              cudaErrorInvalidValue)
+        << "case " << i;
+  }
+  // None of them launched anything: q and the caches are untouched.
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  EXPECT_EQ(Download(d_q.get(), q_count), q_noise);
+  EXPECT_EQ(Download(d_cache_k.get(), cache_count), noise);
+  EXPECT_EQ(Download(d_cache_v.get(), cache_count), noise);
+  // And the two forms themselves are accepted, the unused arrays being null.
+  EXPECT_EQ(
+      launch(&p, &linear, d_qkv.get(), positions, q_scale, k_scale, d_q.get()),
+      cudaSuccess);
+  EXPECT_EQ(
+      launch(&p, &ring, d_qkv.get(), positions, q_scale, k_scale, d_q.get()),
+      cudaSuccess);
+  EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+}
+
+// A launch captured in a CUDA graph reads its positions from the device at
+// each replay: the dispatch captures a step once and replays it for every
+// later step, with new start indices (or ring parameters) and new inputs in
+// the same buffers.
+TEST(QkvNormRopeKvWriteTest, ACapturedLaunchFollowsTheDevicePositions) {
+  for (bool ring : {false, true}) {
+    SCOPED_TRACE(ring ? "ring" : "linear");
+    const int tokens = ring ? 5 : 1;
+    const int rows = 64;
+    LiteRtNvidiaQkvNormRopeParams p = {tokens, 16,    8,    256,      256,
+                                       1,      1e-6f, 1.0f, 10000.0f, 1};
+    const size_t cache_count = static_cast<size_t>(p.kv_heads) * rows * p.depth;
+    const size_t q_count = static_cast<size_t>(p.heads) * p.tokens * p.depth;
+    const KvWriteInputs captured = MakeKvWriteInputs(p, 21);
+    // The buffers the graph is captured over; every step rewrites them.
+    auto d_qkv = Upload(captured.qkv.data(), captured.qkv.size() * 2);
+    auto d_pos =
+        Upload(captured.positions.data(), captured.positions.size() * 4);
+    auto d_qs = Upload(captured.q_scale.data(), captured.q_scale.size() * 4);
+    auto d_ks = Upload(captured.k_scale.data(), captured.k_scale.size() * 4);
+    auto d_q = Upload(nullptr, q_count * 2);
+    std::vector<uint16_t> want_k = CacheNoise(cache_count, 31);
+    std::vector<uint16_t> want_v = CacheNoise(cache_count, 32);
+    auto d_cache_k = Upload(want_k.data(), cache_count * 2);
+    auto d_cache_v = Upload(want_v.data(), cache_count * 2);
+    KvWriteSpec spec;
+    spec.cache_rows = rows;
+    spec.ring = ring;
+    spec.params[0] = 3;
+    spec.params[3] = tokens;
+    spec.start_k[2] = 3;
+    spec.start_v[3] = 3;
+    auto d_params = Upload(spec.params, sizeof(spec.params));
+    auto d_start_k = Upload(spec.start_k, sizeof(spec.start_k));
+    auto d_start_v = Upload(spec.start_v, sizeof(spec.start_v));
+    const LiteRtNvidiaQkvKvWrite write = {
+        d_cache_k.get(),
+        d_cache_v.get(),
+        rows,
+        ring ? 1 : 0,
+        ring ? static_cast<const int32_t*>(d_params.get()) : nullptr,
+        ring ? nullptr : static_cast<const int32_t*>(d_start_k.get()),
+        ring ? nullptr : static_cast<const int32_t*>(d_start_v.get())};
+
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal),
+              cudaSuccess);
+    ASSERT_EQ(
+        LiteRtNvidiaLaunchQkvNormRopeKvWrite(
+            &p, &write, d_qkv.get(), static_cast<const int32_t*>(d_pos.get()),
+            static_cast<const float*>(d_qs.get()),
+            static_cast<const float*>(d_ks.get()), d_q.get(), stream),
+        cudaSuccess);
+    ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+    ASSERT_EQ(cudaGraphInstantiate(&exec, graph, /*flags=*/0), cudaSuccess);
+    // The capture ran nothing.
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    EXPECT_EQ(Download(d_cache_k.get(), cache_count), want_k);
+    EXPECT_EQ(Download(d_cache_v.get(), cache_count), want_v);
+
+    // Two replays, each a later step: new inputs and positions, and a write
+    // position that for the ring crosses its end. The caches accumulate.
+    const int32_t steps[2] = {40, rows - 2};
+    for (int replay = 0; replay < 2; ++replay) {
+      SCOPED_TRACE(::testing::Message() << "replay " << replay);
+      const KvWriteInputs in = MakeKvWriteInputs(p, 50 + replay);
+      const BaseOutputs base = RunBaseFp16(p, in);
+      spec.params[0] = steps[replay] + (ring ? rows : 0);
+      spec.params[3] = tokens - replay;
+      spec.start_k[2] = steps[replay] - 7 * replay;
+      spec.start_v[3] = steps[replay] - 9;
+      ApplyReferenceWrite(p, spec, spec.start_k[2], base.k, want_k);
+      ApplyReferenceWrite(p, spec, spec.start_v[3], base.v, want_v);
+      ASSERT_EQ(cudaMemcpy(d_qkv.get(), in.qkv.data(), in.qkv.size() * 2,
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(d_pos.get(), in.positions.data(),
+                           in.positions.size() * 4, cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(d_qs.get(), in.q_scale.data(), in.q_scale.size() * 4,
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(d_ks.get(), in.k_scale.data(), in.k_scale.size() * 4,
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(d_params.get(), spec.params, sizeof(spec.params),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(d_start_k.get(), spec.start_k, sizeof(spec.start_k),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(d_start_v.get(), spec.start_v, sizeof(spec.start_v),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      const std::vector<uint16_t> q = Download(d_q.get(), q_count);
+      EXPECT_EQ(std::memcmp(q.data(), base.q.data(), q_count * 2), 0) << "q";
+      EXPECT_EQ(Download(d_cache_k.get(), cache_count), want_k);
+      EXPECT_EQ(Download(d_cache_v.get(), cache_count), want_v);
+    }
+    EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+    EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+    EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
   }
 }
 
