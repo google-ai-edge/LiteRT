@@ -15,6 +15,7 @@
 #ifndef ODML_LITERT_LITERT_CC_LITERT_TENSOR_BUFFER_H_
 #define ODML_LITERT_LITERT_CC_LITERT_TENSOR_BUFFER_H_
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 #include <string>
@@ -803,6 +804,56 @@ class TensorBuffer : public internal::BaseHandle<LiteRtTensorBuffer> {
     auto unlock = internal::MakeCleanup([this] { Unlock(); });
     LITERT_ASSIGN_OR_RETURN(size_t size, PackedSize());
     std::memset(host_mem_addr, 0, size);
+    return {};
+  }
+
+  /// @brief Copies data from `src` into this tensor buffer.
+  ///
+  /// Performs a direct device-to-device copy when `src` has the same buffer
+  /// type and the backend supports it; otherwise falls back to a synchronous
+  /// host-staged copy via `Lock()` and `Unlock()` for unstrided tensors with
+  /// matching `RankedTensorType`.
+  Expected<void> CopyFrom(const TensorBuffer& src) {
+    if (Get() == src.Get()) {
+      return {};
+    }
+    LiteRtStatus status = env_.runtime->CopyTensorBuffer(Get(), src.Get());
+    if (status == kLiteRtStatusOk) {
+      return {};
+    }
+    if (status != kLiteRtStatusErrorUnsupported) {
+      return Unexpected(status, "Failed to copy tensor buffer");
+    }
+
+    // Fall back to synchronous host-staged copy for unstrided buffers.
+    LITERT_ASSIGN_OR_RETURN(RankedTensorType dst_type, TensorType());
+    LITERT_ASSIGN_OR_RETURN(RankedTensorType src_type, src.TensorType());
+    const auto dst_dims = dst_type.Layout().Dimensions();
+    const auto src_dims = src_type.Layout().Dimensions();
+    if (dst_type.ElementType() != src_type.ElementType() ||
+        dst_dims.size() != src_dims.size() ||
+        !std::equal(dst_dims.begin(), dst_dims.end(), src_dims.begin())) {
+      return Unexpected(
+          Status::kErrorInvalidArgument,
+          "Cannot copy TensorBuffer with mismatched tensor types");
+    }
+    if (dst_type.Layout().HasStrides() || src_type.Layout().HasStrides()) {
+      return Unexpected(
+          Status::kErrorUnsupported,
+          "Host-staged CopyFrom fallback does not support strided layouts");
+    }
+    LITERT_ASSIGN_OR_RETURN(size_t size, PackedSize());
+    if (size == 0) {
+      return {};
+    }
+    void* src_addr = nullptr;
+    LITERT_RETURN_IF_ERROR(src.env_.runtime->LockTensorBuffer(
+        src.Get(), &src_addr, ToLiteRtLockMode(LockMode::kRead)));
+    auto unlock_src = internal::MakeCleanup(
+        [&src] { src.env_.runtime->UnlockTensorBuffer(src.Get()); });
+    LITERT_ASSIGN_OR_RETURN(void* dst_addr, Lock(LockMode::kWrite));
+    auto unlock_dst = internal::MakeCleanup([this] { Unlock(); });
+    std::memcpy(dst_addr, src_addr, size);
     return {};
   }
 
