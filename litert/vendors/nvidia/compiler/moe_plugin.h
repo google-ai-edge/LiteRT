@@ -189,6 +189,11 @@ bool GetMoeArenaOffloadForTest(const MoeExpertSource& source,
                                LiteRtNvidiaMoeStage* stage, size_t* stage_bytes,
                                size_t* prefetch_bytes) noexcept;
 
+// Overrides LITERT_NVIDIA_MOE_PREFILL_PREFETCH for tests: 0 disables
+// asynchronous prefill prefetch, > 0 enables it, < 0 restores the environment
+// setting (default off).
+void SetMoePrefillPrefetchOverrideForTest(int32_t mode) noexcept;
+
 }  // namespace litert::nvidia
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_MOE_PLUGIN_H_

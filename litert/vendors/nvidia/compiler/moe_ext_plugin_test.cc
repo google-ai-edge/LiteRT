@@ -3715,5 +3715,706 @@ TEST(MoeExtPluginTest, NativeInt2StaysNativeOnHostWhenStaged) {
   check_widens("forced_host", "host", "1", /*host_staging=*/1, false);
 }
 
+struct ScopedC9ExtOverrides {
+  ScopedC9ExtOverrides() { Reset(); }
+  ~ScopedC9ExtOverrides() { Reset(); }
+  static void Reset() {
+    ScopedC8ExtOverrides::Reset();
+    SetMoePrefillPrefetchOverrideForTest(-1);
+  }
+};
+
+nvinfer1::IPluginResourceContext* FakeResourceContext(uintptr_t tag) {
+  return reinterpret_cast<nvinfer1::IPluginResourceContext*>(tag << 4);
+}
+
+struct GraphPrefetchTopology {
+  size_t total_memcpy_nodes = 0;
+  size_t side_stream_memcpy_nodes = 0;
+};
+
+GraphPrefetchTopology InspectGraphPrefetchTopology(cudaGraph_t graph) {
+  GraphPrefetchTopology topo;
+  size_t count = 0;
+  EXPECT_EQ(cudaGraphGetNodes(graph, nullptr, &count), cudaSuccess);
+  if (count == 0) return topo;
+  std::vector<cudaGraphNode_t> nodes(count, nullptr);
+  EXPECT_EQ(cudaGraphGetNodes(graph, nodes.data(), &count), cudaSuccess);
+
+#if CUDART_VERSION >= 13000
+  constexpr auto get_dependencies = cudaGraphNodeGetDependencies;
+  constexpr auto get_dependents = cudaGraphNodeGetDependentNodes;
+#else
+  constexpr auto get_dependencies = cudaGraphNodeGetDependencies_v2;
+  constexpr auto get_dependents = cudaGraphNodeGetDependentNodes_v2;
+#endif
+
+  auto out_degree = [&](cudaGraphNode_t n) -> size_t {
+    size_t deg = 0;
+    EXPECT_EQ(get_dependents(n, nullptr, nullptr, &deg), cudaSuccess);
+    return deg;
+  };
+  auto in_degree = [&](cudaGraphNode_t n) -> size_t {
+    size_t deg = 0;
+    EXPECT_EQ(get_dependencies(n, nullptr, nullptr, &deg), cudaSuccess);
+    return deg;
+  };
+
+  for (cudaGraphNode_t n : nodes) {
+    cudaGraphNodeType type = cudaGraphNodeTypeEmpty;
+    EXPECT_EQ(cudaGraphNodeGetType(n, &type), cudaSuccess);
+    if (type != cudaGraphNodeTypeMemcpy) continue;
+    ++topo.total_memcpy_nodes;
+    size_t deps_n = 0;
+    EXPECT_EQ(get_dependencies(n, nullptr, nullptr, &deps_n), cudaSuccess);
+    std::vector<cudaGraphNode_t> deps(deps_n, nullptr);
+    std::vector<cudaGraphEdgeData> dep_edges(deps_n);
+    if (deps_n > 0) {
+      EXPECT_EQ(get_dependencies(n, deps.data(), dep_edges.data(), &deps_n),
+                cudaSuccess);
+    }
+    size_t next_n = 0;
+    EXPECT_EQ(get_dependents(n, nullptr, nullptr, &next_n), cudaSuccess);
+    std::vector<cudaGraphNode_t> next(next_n, nullptr);
+    std::vector<cudaGraphEdgeData> next_edges(next_n);
+    if (next_n > 0) {
+      EXPECT_EQ(get_dependents(n, next.data(), next_edges.data(), &next_n),
+                cudaSuccess);
+    }
+    bool forked = false;
+    for (cudaGraphNode_t d : deps) {
+      if (out_degree(d) >= 2) forked = true;
+    }
+    bool joined = false;
+    for (cudaGraphNode_t nx : next) {
+      if (in_degree(nx) >= 2) joined = true;
+    }
+    if (forked || joined) {
+      ++topo.side_stream_memcpy_nodes;
+    }
+  }
+  return topo;
+}
+
+// Five-layer mixed INT4 / native-INT2 prefill test fixture with 3 hosted layers
+// (indices 0, 2, 4) interleaved with 2 device layers (indices 1, 3), plus an
+// all-device reference copy of every layer.
+struct PrefillPrefetchHarness {
+  static constexpr int32_t kLayers = 5;
+  static constexpr int32_t kExperts = 8;
+  static constexpr int32_t kTopK = 2;
+  static constexpr int32_t kDim = 128;
+  static constexpr int32_t kHidden = 128;
+  static constexpr int32_t kGate = 3;
+  static constexpr int32_t kRows = 128;
+
+  std::string tag;
+  std::vector<std::string> temp_paths;
+  std::vector<MoeExpertSource> mixed_sources;
+  std::vector<MoeExpertSource> dev_sources;
+  std::vector<std::unique_ptr<nvinfer1::IPluginV3>> mixed_templates;
+  std::vector<std::unique_ptr<nvinfer1::IPluginV3>> dev_attached;
+
+  std::vector<float> pes;
+  DeviceBytes d_pes;
+  DeviceBytes d_ws;
+  std::vector<DeviceBytes> d_x;
+  std::vector<DeviceBytes> d_w;
+  std::vector<DeviceBytes> d_i;
+  std::vector<DeviceBytes> d_out;
+  std::vector<DeviceBytes> d_ref_out;
+  nvinfer1::PluginTensorDesc descs[4]{};
+  nvinfer1::PluginTensorDesc out_desc{};
+  size_t x_bytes = 0;
+
+  explicit PrefillPrefetchHarness(std::string prefix)
+      : tag(std::move(prefix)) {}
+
+  ~PrefillPrefetchHarness() {
+    for (const std::string& p : temp_paths) {
+      std::remove(p.c_str());
+    }
+  }
+
+  static nvinfer1::IPluginV3OneRuntime* RuntimeOf(nvinfer1::IPluginV3* p) {
+    return static_cast<nvinfer1::IPluginV3OneRuntime*>(
+        p->getCapabilityInterface(nvinfer1::PluginCapabilityType::kRUNTIME));
+  }
+
+  void Init(uint32_t seed_base) {
+    // Layers 0, 2, 4 hosted (INT4, centered INT2, INT4); layers 1, 3 device
+    // (INT4, centered INT2).
+    const bool is_hosted[kLayers] = {true, false, true, false, true};
+    const bool is_int2[kLayers] = {false, false, true, true, false};
+
+    pes.resize(kExperts);
+    for (int i = 0; i < kExperts; ++i) pes[i] = 0.75f + 0.04f * i;
+    d_pes = ToDevice(pes.data(), pes.size() * sizeof(float));
+    ASSERT_TRUE(d_pes);
+
+    for (int32_t l = 0; l < kLayers; ++l) {
+      const SyntheticExperts e =
+          MakeExpertsWithCount(seed_base + l, kExperts, kDim, kHidden);
+      const std::string p_mix = ::testing::TempDir() + "/moe_ext_c9_" + tag +
+                                "_mix_" + std::to_string(l) + ".bin";
+      const std::string p_dev = ::testing::TempDir() + "/moe_ext_c9_" + tag +
+                                "_dev_" + std::to_string(l) + ".bin";
+      temp_paths.push_back(p_mix);
+      temp_paths.push_back(p_dev);
+      MoeExpertSource s_mix;
+      MoeExpertSource s_dev;
+      if (is_int2[l]) {
+        s_mix = WriteExpertFile(p_mix, e.gate_w2, e.up_w2, e.down_w2, e.gate_s,
+                                e.up_s, e.down_s, kMoeWeightsCenteredInt2);
+        s_dev = WriteExpertFile(p_dev, e.gate_w2, e.up_w2, e.down_w2, e.gate_s,
+                                e.up_s, e.down_s, kMoeWeightsCenteredInt2);
+      } else {
+        const std::vector<uint8_t> g4 =
+            ref::ReencodeInt2ToInt4(e.gate_w2.data(), e.gate_w2.size(), true);
+        const std::vector<uint8_t> u4 =
+            ref::ReencodeInt2ToInt4(e.up_w2.data(), e.up_w2.size(), true);
+        const std::vector<uint8_t> d4 =
+            ref::ReencodeInt2ToInt4(e.down_w2.data(), e.down_w2.size(), true);
+        std::vector<float> gs = e.gate_s;
+        std::vector<float> us = e.up_s;
+        std::vector<float> ds = e.down_s;
+        MoeHalveScales(gs.data(), gs.size());
+        MoeHalveScales(us.data(), us.size());
+        MoeHalveScales(ds.data(), ds.size());
+        s_mix = WriteExpertFile(p_mix, g4, u4, d4, gs, us, ds, kMoeWeightsInt4);
+        s_dev = WriteExpertFile(p_dev, g4, u4, d4, gs, us, ds, kMoeWeightsInt4);
+      }
+      mixed_sources.push_back(s_mix);
+      dev_sources.push_back(s_dev);
+
+      // Load each arena immediately via a temporary attach under the desired
+      // placement so templates share those loaded arenas regardless of which
+      // execution context attaches later.
+      {
+        ScopedEnv env_place("LITERT_NVIDIA_MOE_PLACEMENT",
+                            is_hosted[l] ? "host_staged" : "device");
+        std::unique_ptr<nvinfer1::IPluginV3> p(
+            CreateMoePlugin(kExperts, kTopK, kDim, kHidden, kGate, s_mix));
+        ASSERT_NE(p, nullptr);
+        std::unique_ptr<nvinfer1::IPluginV3> init_attached(
+            RuntimeOf(p.get())->attachToContext(nullptr));
+        ASSERT_NE(init_attached, nullptr);
+        mixed_templates.push_back(std::move(p));
+      }
+      {
+        ScopedEnv env_place("LITERT_NVIDIA_MOE_PLACEMENT", "device");
+        std::unique_ptr<nvinfer1::IPluginV3> p(
+            CreateMoePlugin(kExperts, kTopK, kDim, kHidden, kGate, s_dev));
+        ASSERT_NE(p, nullptr);
+        std::unique_ptr<nvinfer1::IPluginV3> attached(
+            RuntimeOf(p.get())->attachToContext(nullptr));
+        ASSERT_NE(attached, nullptr);
+        dev_attached.push_back(std::move(attached));
+      }
+
+      LiteRtNvidiaMoeArena info{};
+      bool on_dev = false;
+      ASSERT_TRUE(LoadMoeArena(s_mix, kExperts, kDim, kHidden, &info, &on_dev));
+      EXPECT_EQ(on_dev, !is_hosted[l]) << "layer=" << l;
+      EXPECT_EQ(info.weight_bits, is_int2[l] ? 2 : 4) << "layer=" << l;
+    }
+
+    nvinfer1::DynamicPluginTensorDesc dyn_in[4] = {};
+    dyn_in[0].desc.dims = nvinfer1::Dims3{1, kRows, kDim};
+    dyn_in[0].desc.type = nvinfer1::DataType::kBF16;
+    dyn_in[0].max = dyn_in[0].desc.dims;
+    dyn_in[1].desc.dims = nvinfer1::Dims3{1, kRows, kTopK};
+    dyn_in[1].desc.type = nvinfer1::DataType::kFLOAT;
+    dyn_in[1].max = dyn_in[1].desc.dims;
+    dyn_in[2].desc.dims = nvinfer1::Dims3{1, kRows, kTopK};
+    dyn_in[2].desc.type = nvinfer1::DataType::kINT32;
+    dyn_in[2].max = dyn_in[2].desc.dims;
+    dyn_in[3].desc.dims = nvinfer1::Dims{1, {kExperts}};
+    dyn_in[3].desc.type = nvinfer1::DataType::kFLOAT;
+    dyn_in[3].max = dyn_in[3].desc.dims;
+    nvinfer1::DynamicPluginTensorDesc dyn_out = dyn_in[0];
+    for (int i = 0; i < 4; ++i) descs[i] = dyn_in[i].desc;
+    out_desc = dyn_out.desc;
+
+    auto* build = static_cast<nvinfer1::IPluginV3OneBuild*>(
+        dev_attached[0]->getCapabilityInterface(
+            nvinfer1::PluginCapabilityType::kBUILD));
+    const size_t ws_bytes = build->getWorkspaceSize(dyn_in, 4, &dyn_out, 1);
+    ASSERT_GT(ws_bytes, 0u);
+    d_ws = ToDevice(nullptr, ws_bytes);
+    ASSERT_TRUE(d_ws);
+
+    x_bytes = static_cast<size_t>(kRows) * kDim * sizeof(uint16_t);
+    for (int32_t l = 0; l < kLayers; ++l) {
+      EXPECT_EQ(RuntimeOf(dev_attached[l].get())
+                    ->onShapeChange(descs, 4, &out_desc, 1),
+                0);
+      d_x.push_back(ToDevice(nullptr, x_bytes));
+      d_w.push_back(ToDevice(
+          nullptr, static_cast<size_t>(kRows) * kTopK * sizeof(float)));
+      d_i.push_back(ToDevice(
+          nullptr, static_cast<size_t>(kRows) * kTopK * sizeof(int32_t)));
+      d_out.push_back(ToDevice(nullptr, x_bytes));
+      d_ref_out.push_back(ToDevice(nullptr, x_bytes));
+      ASSERT_TRUE(d_x.back() && d_w.back() && d_i.back() && d_out.back() &&
+                  d_ref_out.back());
+    }
+    FillInputs(seed_base + 100);
+  }
+
+  std::vector<std::unique_ptr<nvinfer1::IPluginV3>> AttachGroup(
+      nvinfer1::IPluginResourceContext* ctx) {
+    std::vector<std::unique_ptr<nvinfer1::IPluginV3>> group;
+    group.reserve(kLayers);
+    for (int32_t l = 0; l < kLayers; ++l) {
+      std::unique_ptr<nvinfer1::IPluginV3> attached(
+          RuntimeOf(mixed_templates[l].get())->attachToContext(ctx));
+      EXPECT_NE(attached, nullptr);
+      if (attached != nullptr) {
+        EXPECT_EQ(
+            RuntimeOf(attached.get())->onShapeChange(descs, 4, &out_desc, 1),
+            0);
+      }
+      group.push_back(std::move(attached));
+    }
+    return group;
+  }
+
+  void FillInputs(uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(-0.45f, 0.45f);
+    std::vector<uint16_t> x(static_cast<size_t>(kRows) * kDim);
+    std::vector<float> w(static_cast<size_t>(kRows) * kTopK);
+    std::vector<int32_t> idx(static_cast<size_t>(kRows) * kTopK);
+    for (int32_t l = 0; l < kLayers; ++l) {
+      for (uint16_t& v : x) v = ref::FloatToBf16Bits(dist(rng));
+      for (int32_t r = 0; r < kRows; ++r) {
+        idx[r * kTopK + 0] = (r + l) % kExperts;
+        idx[r * kTopK + 1] = (r * 3 + l + 1) % kExperts;
+        if (idx[r * kTopK + 1] == idx[r * kTopK + 0]) {
+          idx[r * kTopK + 1] = (idx[r * kTopK + 0] + 1) % kExperts;
+        }
+        w[r * kTopK + 0] = 0.6f;
+        w[r * kTopK + 1] = 0.4f;
+      }
+      ASSERT_EQ(
+          cudaMemcpy(d_x[l].get(), x.data(), x_bytes, cudaMemcpyHostToDevice),
+          cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(d_w[l].get(), w.data(), w.size() * sizeof(float),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(
+          cudaMemcpy(d_i[l].get(), idx.data(), idx.size() * sizeof(int32_t),
+                     cudaMemcpyHostToDevice),
+          cudaSuccess);
+    }
+  }
+
+  void EnqueueLayers(
+      const std::vector<std::unique_ptr<nvinfer1::IPluginV3>>& plugins,
+      const std::vector<int32_t>& order, bool to_ref_out, cudaStream_t stream) {
+    for (int32_t l : order) {
+      const void* in_ptrs[4] = {d_x[l].get(), d_w[l].get(), d_i[l].get(),
+                                d_pes.get()};
+      void* out_ptrs[1] = {to_ref_out ? d_ref_out[l].get() : d_out[l].get()};
+      EXPECT_EQ(RuntimeOf(plugins[l].get())
+                    ->enqueue(descs, &out_desc, in_ptrs, out_ptrs, d_ws.get(),
+                              stream),
+                0)
+          << "layer=" << l;
+    }
+  }
+
+  void ClearOutputs(const std::vector<int32_t>& order, uint8_t pattern,
+                    cudaStream_t stream) {
+    for (int32_t l : order) {
+      ASSERT_EQ(cudaMemsetAsync(d_out[l].get(), pattern, x_bytes, stream),
+                cudaSuccess);
+    }
+  }
+
+  void VerifyMatchesDevice(const std::vector<int32_t>& order,
+                           cudaStream_t stream) {
+    EnqueueLayers(dev_attached, order, /*to_ref_out=*/true, stream);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    std::vector<uint16_t> got(static_cast<size_t>(kRows) * kDim);
+    std::vector<uint16_t> ref_out(static_cast<size_t>(kRows) * kDim);
+    for (int32_t l : order) {
+      ASSERT_EQ(cudaMemcpy(got.data(), d_out[l].get(), x_bytes,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(ref_out.data(), d_ref_out[l].get(), x_bytes,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      EXPECT_EQ(got, ref_out) << "layer=" << l;
+    }
+  }
+};
+
+TEST(MoeExtPluginTest, PrefillPrefetchCapturedPassMatchesDevice) {
+  SetMoeArenaLoadingEnabled(true);
+  EnsureMoePluginRegistered();
+  ScopedC9ExtOverrides overrides;
+  ScopedEnv env_native("LITERT_NVIDIA_MOE_NATIVE_INT2", "1");
+  ScopedEnv env_em("LITERT_NVIDIA_MOE_EXPERT_MAJOR", "1");
+  SetMoeHostStagingOverrideForTest(1);
+  SetMoePrefillPrefetchOverrideForTest(1);
+
+  PrefillPrefetchHarness h("cap_match");
+  h.Init(2401);
+  if (::testing::Test::HasFatalFailure()) return;
+
+  const std::vector<int32_t> kFullOrder = {0, 1, 2, 3, 4};
+  auto group = h.AttachGroup(FakeResourceContext(101));
+
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+            cudaSuccess);
+
+  // Pass 1 (direct): learns pass order, copies inline.
+  h.ClearOutputs(kFullOrder, 0xaa, stream);
+  h.EnqueueLayers(group, kFullOrder, /*to_ref_out=*/false, stream);
+  h.VerifyMatchesDevice(kFullOrder, stream);
+
+  // Pass 2 (captured): forks side-stream copies for hosted layers 2 and 4 in
+  // parallel with device layers 1 and 3, joins before each consumer.
+  ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+            cudaSuccess);
+  h.EnqueueLayers(group, kFullOrder, /*to_ref_out=*/false, stream);
+  cudaGraph_t graph = nullptr;
+  ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+  ASSERT_NE(graph, nullptr);
+
+  const GraphPrefetchTopology topo = InspectGraphPrefetchTopology(graph);
+  EXPECT_EQ(topo.total_memcpy_nodes, 3u);
+  EXPECT_EQ(topo.side_stream_memcpy_nodes, 2u);
+
+  cudaGraphExec_t exec = nullptr;
+  ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+  for (int rep = 0; rep < 3; ++rep) {
+    SCOPED_TRACE(::testing::Message() << "rep=" << rep);
+    h.FillInputs(2450 + rep);
+    h.ClearOutputs(kFullOrder, static_cast<uint8_t>(0x30 + rep), stream);
+    ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+    h.VerifyMatchesDevice(kFullOrder, stream);
+  }
+
+  cudaGraphExecDestroy(exec);
+  cudaGraphDestroy(graph);
+  cudaStreamDestroy(stream);
+}
+
+TEST(MoeExtPluginTest, PrefillPrefetchTwoContextsOnOneStream) {
+  SetMoeArenaLoadingEnabled(true);
+  EnsureMoePluginRegistered();
+  ScopedC9ExtOverrides overrides;
+  ScopedEnv env_native("LITERT_NVIDIA_MOE_NATIVE_INT2", "1");
+  ScopedEnv env_em("LITERT_NVIDIA_MOE_EXPERT_MAJOR", "1");
+  SetMoeHostStagingOverrideForTest(1);
+  SetMoePrefillPrefetchOverrideForTest(1);
+
+  PrefillPrefetchHarness h("two_ctx");
+  h.Init(2501);
+  if (::testing::Test::HasFatalFailure()) return;
+
+  const std::vector<int32_t> kFullOrder = {0, 1, 2, 3, 4};
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+            cudaSuccess);
+
+  auto capture_and_verify =
+      [&](const std::vector<std::unique_ptr<nvinfer1::IPluginV3>>& g,
+          uint32_t seed) {
+        ASSERT_EQ(
+            cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+            cudaSuccess);
+        h.EnqueueLayers(g, kFullOrder, /*to_ref_out=*/false, stream);
+        cudaGraph_t graph = nullptr;
+        ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+        ASSERT_NE(graph, nullptr);
+        const GraphPrefetchTopology topo = InspectGraphPrefetchTopology(graph);
+        EXPECT_EQ(topo.total_memcpy_nodes, 3u);
+        EXPECT_EQ(topo.side_stream_memcpy_nodes, 2u);
+        cudaGraphExec_t exec = nullptr;
+        ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+        h.FillInputs(seed);
+        h.ClearOutputs(kFullOrder, 0x77, stream);
+        ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+        h.VerifyMatchesDevice(kFullOrder, stream);
+        cudaGraphExecDestroy(exec);
+        cudaGraphDestroy(graph);
+      };
+
+  // Order 1: direct A, direct B, capture A, capture B.
+  {
+    SCOPED_TRACE("directA_directB_capA_capB");
+    auto ctx_a = h.AttachGroup(FakeResourceContext(201));
+    auto ctx_b = h.AttachGroup(FakeResourceContext(202));
+    h.EnqueueLayers(ctx_a, kFullOrder, false, stream);
+    h.VerifyMatchesDevice(kFullOrder, stream);
+    h.FillInputs(2520);
+    h.EnqueueLayers(ctx_b, kFullOrder, false, stream);
+    h.VerifyMatchesDevice(kFullOrder, stream);
+    capture_and_verify(ctx_a, 2521);
+    capture_and_verify(ctx_b, 2522);
+  }
+
+  // Order 2: direct A, capture A, direct B, capture B.
+  {
+    SCOPED_TRACE("directA_capA_directB_capB");
+    auto ctx_a = h.AttachGroup(FakeResourceContext(203));
+    auto ctx_b = h.AttachGroup(FakeResourceContext(204));
+    h.FillInputs(2530);
+    h.EnqueueLayers(ctx_a, kFullOrder, false, stream);
+    h.VerifyMatchesDevice(kFullOrder, stream);
+    capture_and_verify(ctx_a, 2531);
+    h.FillInputs(2532);
+    h.EnqueueLayers(ctx_b, kFullOrder, false, stream);
+    h.VerifyMatchesDevice(kFullOrder, stream);
+    capture_and_verify(ctx_b, 2533);
+  }
+
+  cudaStreamDestroy(stream);
+}
+
+TEST(MoeExtPluginTest, PrefillPrefetchMergedContextsStayInline) {
+  SetMoeArenaLoadingEnabled(true);
+  EnsureMoePluginRegistered();
+  ScopedC9ExtOverrides overrides;
+  ScopedEnv env_native("LITERT_NVIDIA_MOE_NATIVE_INT2", "1");
+  ScopedEnv env_em("LITERT_NVIDIA_MOE_EXPERT_MAJOR", "1");
+  SetMoeHostStagingOverrideForTest(1);
+  SetMoePrefillPrefetchOverrideForTest(1);
+
+  PrefillPrefetchHarness h("merged_ctx");
+  h.Init(2601);
+  if (::testing::Test::HasFatalFailure()) return;
+
+  const std::vector<int32_t> kFullOrder = {0, 1, 2, 3, 4};
+  // Two contexts attached under the same key share arenas -> prefetch disabled.
+  auto* shared_ctx = FakeResourceContext(301);
+  auto ctx_1 = h.AttachGroup(shared_ctx);
+  auto ctx_2 = h.AttachGroup(shared_ctx);
+
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+            cudaSuccess);
+
+  h.EnqueueLayers(ctx_1, kFullOrder, false, stream);
+  h.VerifyMatchesDevice(kFullOrder, stream);
+
+  for (int which = 0; which < 2; ++which) {
+    SCOPED_TRACE(::testing::Message() << "ctx=" << which);
+    const auto& grp = which == 0 ? ctx_1 : ctx_2;
+    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+              cudaSuccess);
+    h.EnqueueLayers(grp, kFullOrder, false, stream);
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+    ASSERT_NE(graph, nullptr);
+    const GraphPrefetchTopology topo = InspectGraphPrefetchTopology(graph);
+    EXPECT_EQ(topo.total_memcpy_nodes, 3u);
+    EXPECT_EQ(topo.side_stream_memcpy_nodes, 0u);
+    cudaGraphExec_t exec = nullptr;
+    ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+    h.FillInputs(2620 + which);
+    h.ClearOutputs(kFullOrder, static_cast<uint8_t>(0x41 + which), stream);
+    ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+    h.VerifyMatchesDevice(kFullOrder, stream);
+    cudaGraphExecDestroy(exec);
+    cudaGraphDestroy(graph);
+  }
+
+  cudaStreamDestroy(stream);
+}
+
+TEST(MoeExtPluginTest, PrefillPrefetchOrderViolationStaysCorrect) {
+  SetMoeArenaLoadingEnabled(true);
+  EnsureMoePluginRegistered();
+  ScopedC9ExtOverrides overrides;
+  ScopedEnv env_native("LITERT_NVIDIA_MOE_NATIVE_INT2", "1");
+  ScopedEnv env_em("LITERT_NVIDIA_MOE_EXPERT_MAJOR", "1");
+  SetMoeHostStagingOverrideForTest(1);
+  SetMoePrefillPrefetchOverrideForTest(1);
+
+  PrefillPrefetchHarness h("order_viol");
+  h.Init(2701);
+  if (::testing::Test::HasFatalFailure()) return;
+
+  const std::vector<int32_t> kFullOrder = {0, 1, 2, 3, 4};
+  const std::vector<int32_t> kViolatedOrder = {0, 1, 4, 2, 3};
+  auto group = h.AttachGroup(FakeResourceContext(401));
+
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+            cudaSuccess);
+
+  // Pass 1 (direct): learns [0, 1, 2, 3, 4].
+  h.EnqueueLayers(group, kFullOrder, false, stream);
+  h.VerifyMatchesDevice(kFullOrder, stream);
+
+  // Pass 2 (captured, out of order): layer 0 forks layer 2, layer 1 runs, then
+  // layer 4 arrives out of order, joins the stale layer 2 copy, and runs
+  // inline.
+  ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+            cudaSuccess);
+  h.EnqueueLayers(group, kViolatedOrder, false, stream);
+  cudaGraph_t graph = nullptr;
+  ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+  ASSERT_NE(graph, nullptr);
+
+  cudaGraphExec_t exec = nullptr;
+  ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+  h.FillInputs(2720);
+  h.ClearOutputs(kFullOrder, 0x55, stream);
+  ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+  h.VerifyMatchesDevice(kFullOrder, stream);
+  cudaGraphExecDestroy(exec);
+  cudaGraphDestroy(graph);
+
+  // Recovery: subsequent full direct + captured passes stay bit-exact.
+  h.FillInputs(2730);
+  h.ClearOutputs(kFullOrder, 0x66, stream);
+  h.EnqueueLayers(group, kFullOrder, false, stream);
+  h.VerifyMatchesDevice(kFullOrder, stream);
+
+  ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+            cudaSuccess);
+  h.EnqueueLayers(group, kFullOrder, false, stream);
+  cudaGraph_t rec_graph = nullptr;
+  ASSERT_EQ(cudaStreamEndCapture(stream, &rec_graph), cudaSuccess);
+  ASSERT_NE(rec_graph, nullptr);
+  const GraphPrefetchTopology rec_topo =
+      InspectGraphPrefetchTopology(rec_graph);
+  EXPECT_EQ(rec_topo.total_memcpy_nodes, 3u);
+  EXPECT_EQ(rec_topo.side_stream_memcpy_nodes, 2u);
+  cudaGraphExec_t rec_exec = nullptr;
+  ASSERT_EQ(cudaGraphInstantiate(&rec_exec, rec_graph, 0), cudaSuccess);
+  h.FillInputs(2740);
+  h.ClearOutputs(kFullOrder, 0x77, stream);
+  ASSERT_EQ(cudaGraphLaunch(rec_exec, stream), cudaSuccess);
+  h.VerifyMatchesDevice(kFullOrder, stream);
+
+  cudaGraphExecDestroy(rec_exec);
+  cudaGraphDestroy(rec_graph);
+  cudaStreamDestroy(stream);
+}
+
+TEST(MoeExtPluginTest, PrefillPrefetchCaptureStartingMidPassTurnsOff) {
+  SetMoeArenaLoadingEnabled(true);
+  EnsureMoePluginRegistered();
+  ScopedC9ExtOverrides overrides;
+  ScopedEnv env_native("LITERT_NVIDIA_MOE_NATIVE_INT2", "1");
+  ScopedEnv env_em("LITERT_NVIDIA_MOE_EXPERT_MAJOR", "1");
+  SetMoeHostStagingOverrideForTest(1);
+  SetMoePrefillPrefetchOverrideForTest(1);
+
+  PrefillPrefetchHarness h("mid_cap");
+  h.Init(2801);
+  if (::testing::Test::HasFatalFailure()) return;
+
+  const std::vector<int32_t> kFullOrder = {0, 1, 2, 3, 4};
+  const std::vector<int32_t> kFirstHalf = {0, 1};
+  const std::vector<int32_t> kSecondHalf = {2, 3, 4};
+  auto group = h.AttachGroup(FakeResourceContext(501));
+
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+            cudaSuccess);
+
+  // Pass 1 (direct): anchors on layer 0.
+  h.EnqueueLayers(group, kFullOrder, false, stream);
+  h.VerifyMatchesDevice(kFullOrder, stream);
+
+  // Pass 2: direct layers 0..1, then capture starts mid-pass at layer 2
+  // (not the anchor) -> permanently disables async prefetch for this group.
+  h.FillInputs(2820);
+  h.ClearOutputs(kFullOrder, 0x11, stream);
+  h.EnqueueLayers(group, kFirstHalf, false, stream);
+  ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+            cudaSuccess);
+  h.EnqueueLayers(group, kSecondHalf, false, stream);
+  cudaGraph_t mid_graph = nullptr;
+  ASSERT_EQ(cudaStreamEndCapture(stream, &mid_graph), cudaSuccess);
+  ASSERT_NE(mid_graph, nullptr);
+  const GraphPrefetchTopology mid_topo =
+      InspectGraphPrefetchTopology(mid_graph);
+  EXPECT_EQ(mid_topo.side_stream_memcpy_nodes, 0u);
+  cudaGraphExec_t mid_exec = nullptr;
+  ASSERT_EQ(cudaGraphInstantiate(&mid_exec, mid_graph, 0), cudaSuccess);
+  ASSERT_EQ(cudaGraphLaunch(mid_exec, stream), cudaSuccess);
+  h.VerifyMatchesDevice(kFullOrder, stream);
+  cudaGraphExecDestroy(mid_exec);
+  cudaGraphDestroy(mid_graph);
+
+  // Pass 3: full captured pass stays permanently inline (0 side-stream copies)
+  // and replays bit-equal to device.
+  ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+            cudaSuccess);
+  h.EnqueueLayers(group, kFullOrder, false, stream);
+  cudaGraph_t full_graph = nullptr;
+  ASSERT_EQ(cudaStreamEndCapture(stream, &full_graph), cudaSuccess);
+  ASSERT_NE(full_graph, nullptr);
+  const GraphPrefetchTopology full_topo =
+      InspectGraphPrefetchTopology(full_graph);
+  EXPECT_EQ(full_topo.total_memcpy_nodes, 3u);
+  EXPECT_EQ(full_topo.side_stream_memcpy_nodes, 0u);
+  cudaGraphExec_t full_exec = nullptr;
+  ASSERT_EQ(cudaGraphInstantiate(&full_exec, full_graph, 0), cudaSuccess);
+  h.FillInputs(2830);
+  h.ClearOutputs(kFullOrder, 0x22, stream);
+  ASSERT_EQ(cudaGraphLaunch(full_exec, stream), cudaSuccess);
+  h.VerifyMatchesDevice(kFullOrder, stream);
+
+  cudaGraphExecDestroy(full_exec);
+  cudaGraphDestroy(full_graph);
+  cudaStreamDestroy(stream);
+}
+
+TEST(MoeExtPluginTest, PrefillPrefetchNullContextCopiesInline) {
+  SetMoeArenaLoadingEnabled(true);
+  EnsureMoePluginRegistered();
+  ScopedC9ExtOverrides overrides;
+  ScopedEnv env_native("LITERT_NVIDIA_MOE_NATIVE_INT2", "1");
+  ScopedEnv env_em("LITERT_NVIDIA_MOE_EXPERT_MAJOR", "1");
+  SetMoeHostStagingOverrideForTest(1);
+  SetMoePrefillPrefetchOverrideForTest(1);
+
+  PrefillPrefetchHarness h("null_ctx");
+  h.Init(2901);
+  if (::testing::Test::HasFatalFailure()) return;
+
+  const std::vector<int32_t> kFullOrder = {0, 1, 2, 3, 4};
+  auto group = h.AttachGroup(nullptr);
+
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+            cudaSuccess);
+
+  h.EnqueueLayers(group, kFullOrder, false, stream);
+  h.VerifyMatchesDevice(kFullOrder, stream);
+
+  ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+            cudaSuccess);
+  h.EnqueueLayers(group, kFullOrder, false, stream);
+  cudaGraph_t graph = nullptr;
+  ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+  ASSERT_NE(graph, nullptr);
+  const GraphPrefetchTopology topo = InspectGraphPrefetchTopology(graph);
+  EXPECT_EQ(topo.total_memcpy_nodes, 3u);
+  EXPECT_EQ(topo.side_stream_memcpy_nodes, 0u);
+
+  cudaGraphExec_t exec = nullptr;
+  ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+  h.FillInputs(2920);
+  h.ClearOutputs(kFullOrder, 0x88, stream);
+  ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+  h.VerifyMatchesDevice(kFullOrder, stream);
+
+  cudaGraphExecDestroy(exec);
+  cudaGraphDestroy(graph);
+  cudaStreamDestroy(stream);
+}
+
 }  // namespace
 }  // namespace litert::nvidia
