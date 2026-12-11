@@ -359,6 +359,8 @@ class ObjectReader {
     return absl::MakeConstSpan(context_->tensors, context_->tensors_size);
   }
 
+  inline const TfLiteContext* GetContext() const { return context_; }
+
   ::ml_drift::Value* AddConstInput(int index, const SizedLayout& layout);
 
   // Adds a float16 constant input as a float32 graph tensor, converting the

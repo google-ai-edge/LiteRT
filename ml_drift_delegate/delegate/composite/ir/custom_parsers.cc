@@ -26,6 +26,7 @@
 #include "ml_drift_delegate/delegate/composite/ir/qkv_norm_rope_parser.h"
 #include "ml_drift_delegate/delegate/composite/ir/qsa_indexer_update_parser.h"
 #include "ml_drift_delegate/delegate/composite/ir/rope_parser.h"
+#include "ml_drift_delegate/delegate/composite/ir/rotated_linear_parser.h"
 #include "ml_drift_delegate/delegate/composite/ir/runtime_batched_matmul_parser.h"
 #include "ml_drift_delegate/delegate/composite/ir/sdpa_transposed_parser.h"
 #include "ml_drift_delegate/delegate/composite/ir/short_conv_step_parser.h"
@@ -53,6 +54,7 @@ CustomIrOpMap GetCustomParsers() {
   parsers["odml.gated_delta_block"] = GetGatedDeltaBlockParser();
   parsers["odml.qsa_indexer_update"] = GetQsaIndexerUpdateParser();
   parsers["odml.sparse_sdpa_transposed"] = GetSparseSdpaTransposedParser();
+  parsers["odml.rotated_linear"] = GetRotatedLinearParser();
 
   return parsers;
 }
