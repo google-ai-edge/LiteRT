@@ -691,70 +691,76 @@ TEST(RotatedLinearGemmTileTest, GeometryGraphCaptureFirstLaunch) {
       ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
     }
   }
-  // Lean stages (G1.5a) first launch under thread-local CUDA graph capture.
-  for (const int32_t bits : {2, 4, 8}) {
-    SCOPED_TRACE(::testing::Message() << "stages=1 bits=" << bits);
-    Rng rng(1500u + static_cast<uint32_t>(bits));
-    GroupCase g;
-    g.rows = kRows;
-    g.input_size = kInput;
-    g.keys.push_back(MakeKey(kRows, kInput, &rng));
-    g.members.push_back(
-        MakeMember(0, bits, 130, kInput, bits == 2, 0, 1, &rng));
-    g.members.push_back(MakeMember(0, bits, 4, kInput, false, 1, 2, &rng));
-    g.outputs.push_back({133, false});
-    g.outputs.push_back({9, true});
-    DeviceGroup dev;
-    ASSERT_NO_FATAL_FAILURE(UploadGroup(g, &dev));
-    ASSERT_NO_FATAL_FAILURE(ResetOutputs(dev));
-
-    const ScopedStages scoped(kLiteRtNvidiaRotatedLinearGemmStagesLean);
-    cudaStream_t stream = nullptr;
-    ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
-              cudaSuccess);
-    cudaGraph_t graph = nullptr;
-    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
-              cudaSuccess);
-    const cudaError_t status = LiteRtNvidiaLaunchRotatedLinearGemmGroup(
-        dev.keys.data(), static_cast<int32_t>(dev.keys.size()),
-        dev.members.data(), static_cast<int32_t>(dev.members.size()), g.rows,
-        g.input_size, dev.workspace.get(), stream);
-    ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
-    ASSERT_EQ(status, cudaSuccess);
-    size_t num_nodes = 0;
-    ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &num_nodes), cudaSuccess);
-    EXPECT_EQ(num_nodes, 2u);
-    cudaGraphExec_t exec = nullptr;
-    ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
-    for (int replay = 0; replay < 3; ++replay) {
-      if (replay > 0) {
-        g.keys[0] = MakeKey(kRows, kInput, &rng);
-        ASSERT_EQ(cudaMemcpy(const_cast<void*>(dev.keys[0].integers),
-                             g.keys[0].bits.data(),
-                             g.keys[0].bits.size() * sizeof(uint16_t),
-                             cudaMemcpyHostToDevice),
-                  cudaSuccess);
-        ASSERT_EQ(cudaMemcpy(const_cast<float*>(dev.keys[0].row_scale),
-                             g.keys[0].row_scale.data(),
-                             g.keys[0].row_scale.size() * sizeof(float),
-                             cudaMemcpyHostToDevice),
-                  cudaSuccess);
-        ASSERT_EQ(cudaMemcpy(const_cast<float*>(dev.keys[0].row_sum),
-                             g.keys[0].row_sum.data(),
-                             g.keys[0].row_sum.size() * sizeof(float),
-                             cudaMemcpyHostToDevice),
-                  cudaSuccess);
-      }
+  // Lean stages (G1.5a / G1.5b) first launch under thread-local capture.
+  for (const int32_t stages_mode :
+       {kLiteRtNvidiaRotatedLinearGemmStagesLean,
+        kLiteRtNvidiaRotatedLinearGemmStagesWholeLine}) {
+    for (const int32_t bits : {2, 4, 8}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "stages=" << stages_mode << " bits=" << bits);
+      Rng rng(1500u + static_cast<uint32_t>(stages_mode * 31 + bits));
+      GroupCase g;
+      g.rows = kRows;
+      g.input_size = kInput;
+      g.keys.push_back(MakeKey(kRows, kInput, &rng));
+      g.members.push_back(
+          MakeMember(0, bits, 130, kInput, bits == 2, 0, 1, &rng));
+      g.members.push_back(MakeMember(0, bits, 4, kInput, false, 1, 2, &rng));
+      g.outputs.push_back({133, false});
+      g.outputs.push_back({9, true});
+      DeviceGroup dev;
+      ASSERT_NO_FATAL_FAILURE(UploadGroup(g, &dev));
       ASSERT_NO_FATAL_FAILURE(ResetOutputs(dev));
-      ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
-      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
-      Buffers actual;
-      ASSERT_NO_FATAL_FAILURE(DownloadOutputs(dev, &actual));
-      ASSERT_NO_FATAL_FAILURE(ExpectSameBuffers(ExpectedOutputs(g), actual));
+
+      const ScopedStages scoped(stages_mode);
+      cudaStream_t stream = nullptr;
+      ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+                cudaSuccess);
+      cudaGraph_t graph = nullptr;
+      ASSERT_EQ(
+          cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+          cudaSuccess);
+      const cudaError_t status = LiteRtNvidiaLaunchRotatedLinearGemmGroup(
+          dev.keys.data(), static_cast<int32_t>(dev.keys.size()),
+          dev.members.data(), static_cast<int32_t>(dev.members.size()), g.rows,
+          g.input_size, dev.workspace.get(), stream);
+      ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+      ASSERT_EQ(status, cudaSuccess);
+      size_t num_nodes = 0;
+      ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &num_nodes), cudaSuccess);
+      EXPECT_EQ(num_nodes, 2u);
+      cudaGraphExec_t exec = nullptr;
+      ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+      for (int replay = 0; replay < 3; ++replay) {
+        if (replay > 0) {
+          g.keys[0] = MakeKey(kRows, kInput, &rng);
+          ASSERT_EQ(cudaMemcpy(const_cast<void*>(dev.keys[0].integers),
+                               g.keys[0].bits.data(),
+                               g.keys[0].bits.size() * sizeof(uint16_t),
+                               cudaMemcpyHostToDevice),
+                    cudaSuccess);
+          ASSERT_EQ(cudaMemcpy(const_cast<float*>(dev.keys[0].row_scale),
+                               g.keys[0].row_scale.data(),
+                               g.keys[0].row_scale.size() * sizeof(float),
+                               cudaMemcpyHostToDevice),
+                    cudaSuccess);
+          ASSERT_EQ(cudaMemcpy(const_cast<float*>(dev.keys[0].row_sum),
+                               g.keys[0].row_sum.data(),
+                               g.keys[0].row_sum.size() * sizeof(float),
+                               cudaMemcpyHostToDevice),
+                    cudaSuccess);
+        }
+        ASSERT_NO_FATAL_FAILURE(ResetOutputs(dev));
+        ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        Buffers actual;
+        ASSERT_NO_FATAL_FAILURE(DownloadOutputs(dev, &actual));
+        ASSERT_NO_FATAL_FAILURE(ExpectSameBuffers(ExpectedOutputs(g), actual));
+      }
+      ASSERT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+      ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+      ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
     }
-    ASSERT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
-    ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
-    ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
   }
 }
 
@@ -765,8 +771,10 @@ TEST(RotatedLinearGemmTileTest, SplitKGraphCaptureFirstLaunch) {
   // replayed three times on fresh data against unsplit output.
   constexpr int32_t kRows = 128;
   constexpr int32_t kInput = 2048;
-  for (const int32_t stages_mode : {kLiteRtNvidiaRotatedLinearGemmStagesOff,
-                                    kLiteRtNvidiaRotatedLinearGemmStagesLean}) {
+  for (const int32_t stages_mode :
+       {kLiteRtNvidiaRotatedLinearGemmStagesOff,
+        kLiteRtNvidiaRotatedLinearGemmStagesLean,
+        kLiteRtNvidiaRotatedLinearGemmStagesWholeLine}) {
     SCOPED_TRACE(::testing::Message() << "stages=" << stages_mode);
     Rng rng(1900u + static_cast<uint32_t>(stages_mode * 17));
     PrefillCase pc;
@@ -1079,13 +1087,16 @@ TEST(RotatedLinearGemmTileTest, LeanStagesMatchLegacyBitForBit) {
       ASSERT_NO_FATAL_FAILURE(RunGroup(
           g, dev, kLiteRtNvidiaRotatedLinearGemmGeometryLegacy, &legacy));
     }
-    Buffers lean;
-    {
-      const ScopedStages stages_lean(kLiteRtNvidiaRotatedLinearGemmStagesLean);
-      ASSERT_NO_FATAL_FAILURE(RunGroup(
-          g, dev, kLiteRtNvidiaRotatedLinearGemmGeometryLegacy, &lean));
+    for (const int32_t stages_mode :
+         {kLiteRtNvidiaRotatedLinearGemmStagesLean,
+          kLiteRtNvidiaRotatedLinearGemmStagesWholeLine}) {
+      SCOPED_TRACE(::testing::Message() << "stages=" << stages_mode);
+      Buffers got;
+      const ScopedStages scoped_stages(stages_mode);
+      ASSERT_NO_FATAL_FAILURE(
+          RunGroup(g, dev, kLiteRtNvidiaRotatedLinearGemmGeometryLegacy, &got));
+      ASSERT_NO_FATAL_FAILURE(ExpectSameBuffers(legacy, got));
     }
-    ASSERT_NO_FATAL_FAILURE(ExpectSameBuffers(legacy, lean));
   }
 
   // Multi-member (1..9) mixed-width batches (including small-grid {8,3}-like
@@ -1131,11 +1142,14 @@ TEST(RotatedLinearGemmTileTest, LeanStagesMatchLegacyBitForBit) {
       ASSERT_NO_FATAL_FAILURE(RunGroup(
           g, dev, kLiteRtNvidiaRotatedLinearGemmGeometryLegacy, &legacy));
     }
-    Buffers lean;
-    {
-      const ScopedStages stages_lean(kLiteRtNvidiaRotatedLinearGemmStagesLean);
-      ASSERT_NO_FATAL_FAILURE(RunGroup(
-          g, dev, kLiteRtNvidiaRotatedLinearGemmGeometryLegacy, &lean));
+    for (const int32_t stages_mode :
+         {kLiteRtNvidiaRotatedLinearGemmStagesLean,
+          kLiteRtNvidiaRotatedLinearGemmStagesWholeLine}) {
+      SCOPED_TRACE(::testing::Message() << "stages=" << stages_mode);
+      Buffers got;
+      const ScopedStages scoped_stages(stages_mode);
+      ASSERT_NO_FATAL_FAILURE(
+          RunGroup(g, dev, kLiteRtNvidiaRotatedLinearGemmGeometryLegacy, &got));
       if (num_members == 2) {
         // Mixed INT4 + INT8 small grid still launches 2 uniform lean kernels.
         std::vector<void*> funcs;
@@ -1143,8 +1157,8 @@ TEST(RotatedLinearGemmTileTest, LeanStagesMatchLegacyBitForBit) {
             g, dev, kLiteRtNvidiaRotatedLinearGemmGeometryLegacy, &funcs));
         EXPECT_EQ(funcs.size(), 2u);
       }
+      ASSERT_NO_FATAL_FAILURE(ExpectSameBuffers(legacy, got));
     }
-    ASSERT_NO_FATAL_FAILURE(ExpectSameBuffers(legacy, lean));
   }
 }
 
@@ -1152,8 +1166,8 @@ TEST(RotatedLinearGemmTileTest, SplitKMatchesUnsplitBitForBit) {
   SKIP_WITHOUT_DEVICE();
   // §5.5: forced s in {2, 3, 4, 5, 8} and automatic against off; I in
   // {2048, 2176, 4096, 8192}; uniform and mixed widths; O in
-  // {1, 4, 127, 256, 384}; 1..9 members; both stages=0 and stages=1; extreme
-  // sums; garbage in scratch before every call.
+  // {1, 4, 127, 256, 384}; 1..9 members; stages 0, 1, and 2 (whole-line);
+  // extreme sums; garbage in scratch before every call.
   struct SplitCase {
     int32_t rows;
     int32_t input_size;
@@ -1167,6 +1181,8 @@ TEST(RotatedLinearGemmTileTest, SplitKMatchesUnsplitBitForBit) {
       {128, 2048, 64, 1, {2}, {127}, true},
       {128, 2048, 64, 1, {4}, {256}, true},
       {128, 2048, 64, 1, {8}, {1}, true},
+      {128, 2176, 128, 0, {2}, {127}, true},
+      {128, 2176, 128, 0, {4}, {127}, true},
       {128, 2176, 128, 0, {4, 8}, {127, 4}, true},
       {128, 4096, 64, 1, {2, 4, 8}, {1, 127, 4}, true},
       {256, 8192, 128, 1, {4, 8}, {256, 4}, true},
@@ -1208,7 +1224,8 @@ TEST(RotatedLinearGemmTileTest, SplitKMatchesUnsplitBitForBit) {
                    kLiteRtNvidiaRotatedLinearGemmSplitKOff, &baseline));
     for (const int32_t stages_mode :
          {kLiteRtNvidiaRotatedLinearGemmStagesOff,
-          kLiteRtNvidiaRotatedLinearGemmStagesLean}) {
+          kLiteRtNvidiaRotatedLinearGemmStagesLean,
+          kLiteRtNvidiaRotatedLinearGemmStagesWholeLine}) {
       for (const int32_t s : {2, 3, 4, 5, 8}) {
         SCOPED_TRACE(::testing::Message()
                      << "stages=" << stages_mode << " s=" << s);
@@ -1257,7 +1274,8 @@ TEST(RotatedLinearGemmTileTest, SplitKMatchesUnsplitBitForBit) {
                    kLiteRtNvidiaRotatedLinearGemmSplitKOff, &baseline));
     for (const int32_t stages_mode :
          {kLiteRtNvidiaRotatedLinearGemmStagesOff,
-          kLiteRtNvidiaRotatedLinearGemmStagesLean}) {
+          kLiteRtNvidiaRotatedLinearGemmStagesLean,
+          kLiteRtNvidiaRotatedLinearGemmStagesWholeLine}) {
       Buffers got;
       ASSERT_NO_FATAL_FAILURE(RunPrefill(pc, dev, stages_mode, 3, &got));
       ASSERT_NO_FATAL_FAILURE(ExpectSameBuffers(baseline, got));
@@ -1305,7 +1323,8 @@ TEST(RotatedLinearGemmTileTest, SplitKMatchesUnsplitBitForBit) {
                    kLiteRtNvidiaRotatedLinearGemmSplitKOff, &baseline));
     for (const int32_t stages_mode :
          {kLiteRtNvidiaRotatedLinearGemmStagesOff,
-          kLiteRtNvidiaRotatedLinearGemmStagesLean}) {
+          kLiteRtNvidiaRotatedLinearGemmStagesLean,
+          kLiteRtNvidiaRotatedLinearGemmStagesWholeLine}) {
       for (const int32_t s : {2, 5, 8}) {
         Buffers got;
         ASSERT_NO_FATAL_FAILURE(RunPrefill(pc, dev, stages_mode, s, &got));
@@ -1678,6 +1697,7 @@ TEST(RotatedLinearGemmTileTest, TimesGemmShapes) {
     float us_uniform = 0.0f;
     float us_two_cta = 0.0f;
     float us_stages1 = 0.0f;
+    float us_stages2 = 0.0f;
     ASSERT_NO_FATAL_FAILURE(TimeGemmOnly(
         g, dev, kLiteRtNvidiaRotatedLinearGemmGeometryLegacy,
         kLiteRtNvidiaRotatedLinearGemmStagesOff, kIterations, &us_legacy));
@@ -1690,14 +1710,19 @@ TEST(RotatedLinearGemmTileTest, TimesGemmShapes) {
     ASSERT_NO_FATAL_FAILURE(TimeGemmOnly(
         g, dev, kLiteRtNvidiaRotatedLinearGemmGeometryLegacy,
         kLiteRtNvidiaRotatedLinearGemmStagesLean, kIterations, &us_stages1));
+    ASSERT_NO_FATAL_FAILURE(
+        TimeGemmOnly(g, dev, kLiteRtNvidiaRotatedLinearGemmGeometryLegacy,
+                     kLiteRtNvidiaRotatedLinearGemmStagesWholeLine, kIterations,
+                     &us_stages2));
     std::printf(
-        "%-40s  leg=%6.1f  uni=%6.1f (%.2fx)  2cta=%6.1f (%.2fx)  "
-        "stg1=%6.1f (%.2fx)\n",
+        "%-40s  leg=%6.1f  uni=%6.1f(%.2f)  2cta=%6.1f(%.2f)  "
+        "stg1=%6.1f(%.2f)  stg2=%6.1f(%.2f)\n",
         b.name, us_legacy, us_uniform, us_uniform / us_legacy, us_two_cta,
-        us_two_cta / us_legacy, us_stages1, us_stages1 / us_legacy);
+        us_two_cta / us_legacy, us_stages1, us_stages1 / us_legacy, us_stages2,
+        us_stages2 / us_legacy);
   }
 
-  // PrefillGroup GEMM-only timing for §5.5 classes under STAGES 0/1 x
+  // PrefillGroup GEMM-only timing for §5.5 classes under STAGES 0/1/2 x
   // SPLIT_K 0/1 (native device SM count).
   std::printf(
       "\n[RotatedLinearGemmTile] PrefillGroup GEMM-only (STAGES x SPLIT_K), "
@@ -1727,20 +1752,25 @@ TEST(RotatedLinearGemmTileTest, TimesGemmShapes) {
     pc.outputs.push_back({total_out, false});
     DevicePrefill dev;
     ASSERT_NO_FATAL_FAILURE(UploadPrefill(pc, &dev));
-    float s0_k0 = 0.0f, s0_k1 = 0.0f, s1_k0 = 0.0f, s1_k1 = 0.0f;
+    float s0k0 = 0.0f, s0k1 = 0.0f, s1k0 = 0.0f, s1k1 = 0.0f;
+    float s2k0 = 0.0f, s2k1 = 0.0f;
     ASSERT_NO_FATAL_FAILURE(
-        TimePrefillGemmOnly(pc, dev, 0, 0, kIterations, &s0_k0));
+        TimePrefillGemmOnly(pc, dev, 0, 0, kIterations, &s0k0));
     ASSERT_NO_FATAL_FAILURE(
-        TimePrefillGemmOnly(pc, dev, 0, 1, kIterations, &s0_k1));
+        TimePrefillGemmOnly(pc, dev, 0, 1, kIterations, &s0k1));
     ASSERT_NO_FATAL_FAILURE(
-        TimePrefillGemmOnly(pc, dev, 1, 0, kIterations, &s1_k0));
+        TimePrefillGemmOnly(pc, dev, 1, 0, kIterations, &s1k0));
     ASSERT_NO_FATAL_FAILURE(
-        TimePrefillGemmOnly(pc, dev, 1, 1, kIterations, &s1_k1));
+        TimePrefillGemmOnly(pc, dev, 1, 1, kIterations, &s1k1));
+    ASSERT_NO_FATAL_FAILURE(
+        TimePrefillGemmOnly(pc, dev, 2, 0, kIterations, &s2k0));
+    ASSERT_NO_FATAL_FAILURE(
+        TimePrefillGemmOnly(pc, dev, 2, 1, kIterations, &s2k1));
     std::printf(
-        "%-40s  s0k0=%6.1f  s0k1=%6.1f (%.2fx)  s1k0=%6.1f (%.2fx)  "
-        "s1k1=%6.1f (%.2fx)\n",
-        b.name, s0_k0, s0_k1, s0_k1 / s0_k0, s1_k0, s1_k0 / s0_k0, s1_k1,
-        s1_k1 / s0_k0);
+        "%-40s  s0k0=%6.1f  s0k1=%6.1f(%.2f)  s1k0=%6.1f(%.2f)  "
+        "s1k1=%6.1f(%.2f)  s2k0=%6.1f(%.2f)  s2k1=%6.1f(%.2f)\n",
+        b.name, s0k0, s0k1, s0k1 / s0k0, s1k0, s1k0 / s0k0, s1k1, s1k1 / s0k0,
+        s2k0, s2k0 / s0k0, s2k1, s2k1 / s0k0);
   }
 }
 

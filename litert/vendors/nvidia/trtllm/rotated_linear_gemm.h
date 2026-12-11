@@ -238,6 +238,10 @@ enum LiteRtNvidiaRotatedLinearGemmStages : int32_t {
   // those shared-memory rows once) and run INT8 at 128-dim x 2 stages
   // (73,728 B).
   kLiteRtNvidiaRotatedLinearGemmStagesLean = 1,
+  // Lean stages (a + b): also load INT4/INT2 weights in 2-stage rings of
+  // 128 bytes per row (256 dims INT4 / 512 dims INT2, 92,160 B), copying only
+  // valid row bytes on the last weight stage.
+  kLiteRtNvidiaRotatedLinearGemmStagesWholeLine = 2,
 };
 
 // Which stage variant the GEMM launches run: Off (0) unless the environment

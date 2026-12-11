@@ -110,6 +110,24 @@ static_assert(LeanGeometry<4>::kSharedBytes == 86016,
               "INT4 lean geometry must be 86,016 B");
 static_assert(LeanGeometry<8>::kSharedBytes == 73728,
               "INT8 lean geometry must be 73,728 B");
+
+// Whole-line weight ring geometry (G1.5b, INT2 and INT4): 3 activation stages
+// of 128 dims (55,296 B) plus 2 weight stages of 128 bytes/row (36,864 B) =
+// 92,160 B for both widths.
+constexpr int kWholeLineActStages = 3;
+constexpr int kWholeLineWeightStages = 2;
+constexpr int kWholeLineActDims = 128;
+constexpr int kWholeLineActRowBytes = kWholeLineActDims + 16;
+constexpr int kWholeLineActStageBytes = kBlockRows * kWholeLineActRowBytes;
+constexpr int kWholeLineWeightBytes = 128;
+constexpr int kWholeLineWeightRowBytes = kWholeLineWeightBytes + 16;
+constexpr int kWholeLineWeightStageBytes =
+    kBlockCols * kWholeLineWeightRowBytes;
+constexpr int kWholeLineSharedBytes =
+    kWholeLineActStages * kWholeLineActStageBytes +
+    kWholeLineWeightStages * kWholeLineWeightStageBytes;
+static_assert(kWholeLineSharedBytes == 92160,
+              "G1.5b whole-line geometry must be 92,160 B");
 // INT2 72 KB, INT4 84 KB, INT8 60 KB: below the 99 KB a block can opt in to.
 constexpr int kMaxSharedBytes =
     Geometry<4>::kSharedBytes > Geometry<2>::kSharedBytes
@@ -862,6 +880,336 @@ __global__ void __launch_bounds__(kThreads, 2)
       member, args.input_size, tile, smem);
 }
 
+// Whole-line weight ring block (G1.5b, INT2 and INT4): 3-stage 128-dim
+// activation ring + 2-stage 128-byte/row weight ring (92,160 B), skipping OOB
+// weight rows and partial trailing bytes on the last weight stage.
+template <int kBits, bool kSplitK = false>
+__device__ __forceinline__ void GemmBlockWholeLine(
+    const GemmMemberArgs& member, int input_size, int tile, unsigned char* smem,
+    int32_t* scratch = nullptr, int rows = 0, int total_tiles = 0,
+    int splits = 1) {
+  static_assert(kBits == 2 || kBits == 4,
+                "GemmBlockWholeLine is for INT2 and INT4");
+  constexpr int kSlices = kWholeLineActDims / 32;  // 4
+  constexpr int kPackedPerActStage = kWholeLineActDims * kBits / 8;  // 32 / 64
+  constexpr int kWeightGroup = kWholeLineWeightBytes / kPackedPerActStage;
+  unsigned char* activation_s = smem;
+  unsigned char* packed_s =
+      smem + kWholeLineActStages * kWholeLineActStageBytes;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int m0 = blockIdx.x * kBlockRows;
+  const int n0 = tile * kBlockCols;
+  const int output_size = member.output_size;
+  const int total_stages = input_size / kWholeLineActDims;
+  const int stage_begin =
+      kSplitK ? (static_cast<int>(blockIdx.z) * total_stages) / splits : 0;
+  const int stage_end =
+      kSplitK ? ((static_cast<int>(blockIdx.z) + 1) * total_stages) / splits
+              : total_stages;
+  const int stages = stage_end - stage_begin;
+  const int num_w_stages = (stages + kWeightGroup - 1) / kWeightGroup;
+  const int warp_row = (warp / 4) * 64;
+  const int warp_col = (warp % 4) * 32;
+  const int channels_left = output_size - n0 - warp_col;
+  const int active_groups =
+      channels_left <= 0 ? 0 : min((channels_left + 7) / 8, kWarpColGroups);
+
+  constexpr int kActVectors = kWholeLineActDims / 16;  // 8
+  constexpr int kActCopies = kBlockRows * kActVectors / kThreads;  // 4
+  constexpr int kActRowStep = kThreads / kActVectors;  // 32
+  constexpr int kWeightVectors = kWholeLineWeightBytes / 16;  // 8
+  constexpr int kWeightCopies = kBlockCols * kWeightVectors / kThreads;  // 4
+  constexpr int kWeightRowStep = kThreads / kWeightVectors;  // 32
+  const int a_vector = tid % kActVectors;
+  const int a_row = tid / kActVectors;
+  const int8_t* activation_tile =
+      member.codes +
+      static_cast<size_t>(blockIdx.x) * kBlockRows * input_size;
+  const int w_vector = tid % kWeightVectors;
+  const int w_row = tid / kWeightVectors;
+  const uint64_t channel_bytes = static_cast<uint64_t>(input_size) * kBits / 8;
+  const uint64_t slice_weight_offset =
+      static_cast<uint64_t>(stage_begin) * kPackedPerActStage;
+  const uint64_t part_weight_bytes =
+      static_cast<uint64_t>(stages) * kPackedPerActStage;
+  const uint8_t* weight_base =
+      member.weights + slice_weight_offset + w_vector * 16;
+
+#pragma unroll
+  for (int r = 0; r < kWeightCopies; ++r) {
+    const int row = w_row + r * kWeightRowStep;
+    if (n0 + row >= output_size) {
+#pragma unroll
+      for (int s = 0; s < kWholeLineWeightStages; ++s) {
+        *reinterpret_cast<uint4*>(packed_s + s * kWholeLineWeightStageBytes +
+                                  row * kWholeLineWeightRowBytes +
+                                  w_vector * 16) = make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+  }
+
+  auto copy_act = [&](int local_index, int a_buf) {
+    const int global_index = stage_begin + local_index;
+    unsigned char* a = activation_s + a_buf * kWholeLineActStageBytes;
+    const int8_t* source =
+        activation_tile +
+        static_cast<size_t>(global_index) * (kBlockRows * kLayoutChunk);
+#pragma unroll
+    for (int r = 0; r < kActCopies; ++r) {
+      const int row = a_row + r * kActRowStep;
+      CopyAsync16(a + row * kWholeLineActRowBytes + a_vector * 16,
+                  source + row * kLayoutChunk + a_vector * 16);
+    }
+  };
+
+  auto copy_weight = [&](int w_idx, int w_buf) {
+    const uint64_t w_byte_off =
+        static_cast<uint64_t>(w_idx) * kWholeLineWeightBytes;
+    if (w_byte_off + static_cast<uint64_t>(w_vector * 16) >=
+        part_weight_bytes) {
+      return;
+    }
+    unsigned char* p = packed_s + w_buf * kWholeLineWeightStageBytes;
+#pragma unroll
+    for (int r = 0; r < kWeightCopies; ++r) {
+      const int row = w_row + r * kWeightRowStep;
+      if (n0 + row < output_size) {
+        CopyAsync16(
+            p + row * kWholeLineWeightRowBytes + w_vector * 16,
+            weight_base + static_cast<uint64_t>(n0 + row) * channel_bytes +
+                w_byte_off);
+      }
+    }
+  };
+
+  int32_t sums[kWarpRowGroups][kWarpColGroups][4];
+#pragma unroll
+  for (int rg = 0; rg < kWarpRowGroups; ++rg) {
+#pragma unroll
+    for (int cg = 0; cg < kWarpColGroups; ++cg) {
+      sums[rg][cg][0] = sums[rg][cg][1] = sums[rg][cg][2] = sums[rg][cg][3] =
+          0;
+    }
+  }
+
+  const int a_lane_row = warp_row + (lane & 7) + ((lane >> 3) & 1) * 8;
+  const int a_lane_k = (lane >> 4) * 16;
+  const int b_row = warp_col + g;
+
+  copy_act(0, 0);
+  copy_weight(0, 0);
+  CommitAsync();
+  if (stages > 1) copy_act(1, 1);
+  CommitAsync();
+  WaitAsyncButOne();
+  __syncthreads();
+
+  int a_buf = 0;
+  int w_idx = 0;
+  int w_buf = 0;
+  int sub = 0;
+  for (int index = 0; index < stages; ++index) {
+    const int next_a = a_buf + 1 == kWholeLineActStages ? 0 : a_buf + 1;
+    const int after_a = next_a + 1 == kWholeLineActStages ? 0 : next_a + 1;
+    if (index + 2 < stages) copy_act(index + 2, after_a);
+    if (sub == 0 && w_idx + 1 < num_w_stages) {
+      copy_weight(w_idx + 1, 1 - w_buf);
+    }
+    CommitAsync();
+    if (active_groups > 0) {
+      const unsigned char* a_stage =
+          activation_s + a_buf * kWholeLineActStageBytes;
+      const unsigned char* p_stage =
+          packed_s + w_buf * kWholeLineWeightStageBytes +
+          sub * kPackedPerActStage;
+#pragma unroll
+      for (int slice = 0; slice < kSlices; ++slice) {
+        uint32_t a[kWarpRowGroups][4];
+#pragma unroll
+        for (int rg = 0; rg < kWarpRowGroups; ++rg) {
+          LoadMatrixX4(a[rg][0], a[rg][1], a[rg][2], a[rg][3],
+                       a_stage +
+                           (a_lane_row + rg * 16) * kWholeLineActRowBytes +
+                           slice * 32 + a_lane_k);
+        }
+#pragma unroll
+        for (int cg = 0; cg < kWarpColGroups; ++cg) {
+          if (cg < active_groups) {
+            const unsigned char* row =
+                p_stage + (b_row + cg * 8) * kWholeLineWeightRowBytes;
+            uint32_t b0;
+            uint32_t b1;
+            if constexpr (kBits == 2) {
+              b0 = WidenCrumbs(row[slice * 8 + t]);
+              b1 = WidenCrumbs(row[slice * 8 + 4 + t]);
+            } else {
+              b0 = WidenNibbles(*reinterpret_cast<const uint16_t*>(
+                  row + slice * 16 + 2 * t));
+              b1 = WidenNibbles(*reinterpret_cast<const uint16_t*>(
+                  row + slice * 16 + 8 + 2 * t));
+            }
+#pragma unroll
+            for (int rg = 0; rg < kWarpRowGroups; ++rg) {
+              MmaS8(sums[rg][cg][0], sums[rg][cg][1], sums[rg][cg][2],
+                    sums[rg][cg][3], a[rg][0], a[rg][1], a[rg][2], a[rg][3], b0,
+                    b1);
+            }
+          }
+        }
+      }
+    }
+    WaitAsyncButOne();
+    __syncthreads();
+    a_buf = next_a;
+    if (++sub == kWeightGroup) {
+      sub = 0;
+      ++w_idx;
+      w_buf ^= 1;
+    }
+  }
+
+  if (active_groups == 0) return;
+  if constexpr (kSplitK) {
+    const int global_tile = member.scratch_first_tile + tile;
+    const size_t split_base =
+        (static_cast<size_t>(blockIdx.z) * total_tiles + global_tile) * rows +
+        m0;
+#pragma unroll
+    for (int rg = 0; rg < kWarpRowGroups; ++rg) {
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int row = warp_row + rg * 16 + g + h * 8;
+        int32_t* dst_row = scratch + (split_base + row) * kBlockCols;
+#pragma unroll
+        for (int cg = 0; cg < kWarpColGroups; ++cg) {
+          if (cg >= active_groups) continue;
+          const int c = warp_col + cg * 8 + 2 * t;
+          const int n = n0 + c;
+          if (n >= output_size) continue;
+          const int32_t v0 = sums[rg][cg][2 * h];
+          const int32_t v1 = sums[rg][cg][2 * h + 1];
+          if (n + 1 < output_size) {
+            *reinterpret_cast<int2*>(dst_row + c) = make_int2(v0, v1);
+          } else {
+            dst_row[c] = v0;
+          }
+        }
+      }
+    }
+    return;
+  }
+  const int32_t* row_offsets = member.row_offset + m0;
+  const float* row_scales = member.row_scale + m0;
+  const float* row_sums = member.row_sum;
+  const bool centered = member.centered != 0;
+  const bool output_fp32 = member.output_fp32 != 0;
+  float scale[kWarpColGroups][2];
+  int32_t weight_sum[kWarpColGroups][2];
+#pragma unroll
+  for (int cg = 0; cg < kWarpColGroups; ++cg) {
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+      const int n = n0 + warp_col + cg * 8 + 2 * t + e;
+      const bool stored = n < output_size;
+      scale[cg][e] = stored ? member.scales[n] : 0.0f;
+      weight_sum[cg][e] =
+          stored ? __float2int_rn(member.weight_sums[n]) : 0;
+    }
+  }
+#pragma unroll
+  for (int rg = 0; rg < kWarpRowGroups; ++rg) {
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int row = warp_row + rg * 16 + g + h * 8;
+      const int32_t row_offset = row_offsets[row];
+      const float row_scale = row_scales[row];
+      const float row_sum = centered ? row_sums[m0 + row] : 0.0f;
+      const int64_t row_index =
+          static_cast<int64_t>(m0 + row) * member.output_stride +
+          member.output_offset;
+#pragma unroll
+      for (int cg = 0; cg < kWarpColGroups; ++cg) {
+        if (cg >= active_groups) continue;
+        const int n = n0 + warp_col + cg * 8 + 2 * t;
+        float value[2];
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          int32_t sum = sums[rg][cg][2 * h + e];
+          if constexpr (kBits == 4) sum >>= 4;
+          const int32_t acc = sum - row_offset * weight_sum[cg][e];
+          float product = __fmul_rn(
+              __fmul_rn(__int2float_rn(acc), row_scale), scale[cg][e]);
+          if (centered) {
+            product = fmaf(__fmul_rn(0.5f, scale[cg][e]), row_sum, product);
+          }
+          value[e] = product;
+        }
+        if (n >= output_size) continue;
+        const int64_t index = row_index + n;
+        if (output_fp32) {
+          float* out = static_cast<float*>(member.output) + index;
+          out[0] = value[0];
+          if (n + 1 < output_size) out[1] = value[1];
+        } else {
+          __nv_bfloat16* out =
+              static_cast<__nv_bfloat16*>(member.output) + index;
+          __nv_bfloat162 pair;
+          pair.x = __float2bfloat16_rn(value[0]);
+          pair.y = __float2bfloat16_rn(value[1]);
+          if (n + 1 < output_size &&
+              (reinterpret_cast<uintptr_t>(out) & 3u) == 0u) {
+            *reinterpret_cast<__nv_bfloat162*>(out) = pair;
+          } else {
+            out[0] = pair.x;
+            if (n + 1 < output_size) out[1] = pair.y;
+          }
+        }
+      }
+    }
+  }
+}
+
+template <int kBits>
+__global__ void __launch_bounds__(kThreads, 2)
+    RotatedLinearGemmWholeLineKernel(GemmArgs args) {
+  extern __shared__ __align__(16) unsigned char smem[];
+  int index = 0;
+#pragma unroll
+  for (int i = 1; i < kMaxMembers; ++i) {
+    if (i < args.num_members &&
+        static_cast<int>(blockIdx.y) >= args.members[i].first_tile) {
+      index = i;
+    }
+  }
+  const GemmMemberArgs member = args.members[index];
+  const int tile = static_cast<int>(blockIdx.y) - member.first_tile;
+  GemmBlockWholeLine<kBits, /*kSplitK=*/false>(member, args.input_size, tile,
+                                               smem);
+}
+
+template <int kBits>
+__global__ void __launch_bounds__(kThreads, 2)
+    RotatedLinearGemmSplitKWholeLinePartsKernel(GemmSplitKArgs args) {
+  extern __shared__ __align__(16) unsigned char smem[];
+  int index = 0;
+#pragma unroll
+  for (int i = 1; i < kMaxMembers; ++i) {
+    if (i < args.gemm.num_members &&
+        static_cast<int>(blockIdx.y) >= args.gemm.members[i].first_tile) {
+      index = i;
+    }
+  }
+  const GemmMemberArgs member = args.gemm.members[index];
+  const int tile = static_cast<int>(blockIdx.y) - member.first_tile;
+  GemmBlockWholeLine<kBits, /*kSplitK=*/true>(
+      member, args.gemm.input_size, tile, smem, args.scratch, args.rows,
+      args.total_tiles, args.splits);
+}
+
 // Split-K parts kernel (G1.6): grid (rows / 128, tiles, splits). Each block z
 // multiplies its share of input stages and stores raw int32 sums to scratch.
 template <int kBits, typename G, bool kSkipOobWeights>
@@ -963,6 +1311,10 @@ constexpr int kGemmSlotSplitKLegacy8 = 12;
 constexpr int kGemmSlotSplitKLean2 = 13;
 constexpr int kGemmSlotSplitKLean4 = 14;
 constexpr int kGemmSlotSplitKLean8 = 15;
+constexpr int kGemmSlotWholeLine2 = 16;
+constexpr int kGemmSlotWholeLine4 = 17;
+constexpr int kGemmSlotSplitKWholeLine2 = 18;
+constexpr int kGemmSlotSplitKWholeLine4 = 19;
 
 // Opts in to dynamic shared memory once per (kernel slot, device), outside a
 // stream capture's reach.
@@ -1025,6 +1377,10 @@ int32_t GemmStagesMode() {
     const char* value = std::getenv("LITERT_NVIDIA_ROTATED_LINEAR_GEMM_STAGES");
     if (value != nullptr && std::strcmp(value, "1") == 0) {
       return static_cast<int32_t>(kLiteRtNvidiaRotatedLinearGemmStagesLean);
+    }
+    if (value != nullptr && std::strcmp(value, "2") == 0) {
+      return static_cast<int32_t>(
+          kLiteRtNvidiaRotatedLinearGemmStagesWholeLine);
     }
     return static_cast<int32_t>(kLiteRtNvidiaRotatedLinearGemmStagesOff);
   }();
@@ -1184,9 +1540,37 @@ cudaError_t LaunchLeanGemmKernel(int slot, const GemmArgs& args, int32_t rows,
   return cudaGetLastError();
 }
 
+template <int kBits>
+cudaError_t LaunchWholeLineGemmKernel(int slot, const GemmArgs& args,
+                                      int32_t rows, int32_t tiles,
+                                      cudaStream_t stream) {
+  const void* func =
+      reinterpret_cast<const void*>(RotatedLinearGemmWholeLineKernel<kBits>);
+  const cudaError_t attr_status =
+      EnsureGemmKernelAttributes(slot, func, kWholeLineSharedBytes);
+  if (attr_status != cudaSuccess) return attr_status;
+  RotatedLinearGemmWholeLineKernel<kBits>
+      <<<dim3(rows / kBlockRows, tiles), kThreads,
+         static_cast<size_t>(kWholeLineSharedBytes), stream>>>(args);
+  return cudaGetLastError();
+}
+
 cudaError_t LaunchUniformGemm(int32_t geometry_mode, int32_t stages_mode,
                               int bit_width, const GemmArgs& args, int32_t rows,
                               int32_t tiles, cudaStream_t stream) {
+  if (stages_mode >= kLiteRtNvidiaRotatedLinearGemmStagesWholeLine) {
+    switch (bit_width) {
+      case 2:
+        return LaunchWholeLineGemmKernel<2>(kGemmSlotWholeLine2, args, rows,
+                                            tiles, stream);
+      case 4:
+        return LaunchWholeLineGemmKernel<4>(kGemmSlotWholeLine4, args, rows,
+                                            tiles, stream);
+      default:
+        return LaunchLeanGemmKernel<8>(kGemmSlotLean8, args, rows, tiles,
+                                       stream);
+    }
+  }
   if (stages_mode >= kLiteRtNvidiaRotatedLinearGemmStagesLean) {
     switch (bit_width) {
       case 2:
@@ -1228,9 +1612,38 @@ cudaError_t LaunchSplitKPartsKernel(int slot, const GemmSplitKArgs& args,
   return cudaGetLastError();
 }
 
+template <int kBits>
+cudaError_t LaunchSplitKWholeLinePartsKernel(int slot,
+                                             const GemmSplitKArgs& args,
+                                             int32_t tiles,
+                                             cudaStream_t stream) {
+  const void* func = reinterpret_cast<const void*>(
+      RotatedLinearGemmSplitKWholeLinePartsKernel<kBits>);
+  const cudaError_t attr_status =
+      EnsureGemmKernelAttributes(slot, func, kWholeLineSharedBytes);
+  if (attr_status != cudaSuccess) return attr_status;
+  RotatedLinearGemmSplitKWholeLinePartsKernel<kBits>
+      <<<dim3(args.rows / kBlockRows, tiles, args.splits), kThreads,
+         static_cast<size_t>(kWholeLineSharedBytes), stream>>>(args);
+  return cudaGetLastError();
+}
+
 cudaError_t LaunchSplitKParts(int32_t stages_mode, int bit_width,
                               const GemmSplitKArgs& args, int32_t tiles,
                               cudaStream_t stream) {
+  if (stages_mode >= kLiteRtNvidiaRotatedLinearGemmStagesWholeLine) {
+    switch (bit_width) {
+      case 2:
+        return LaunchSplitKWholeLinePartsKernel<2>(
+            kGemmSlotSplitKWholeLine2, args, tiles, stream);
+      case 4:
+        return LaunchSplitKWholeLinePartsKernel<4>(
+            kGemmSlotSplitKWholeLine4, args, tiles, stream);
+      default:
+        return LaunchSplitKPartsKernel<8, LeanGeometry<8>, true>(
+            kGemmSlotSplitKLean8, args, tiles, stream);
+    }
+  }
   if (stages_mode >= kLiteRtNvidiaRotatedLinearGemmStagesLean) {
     switch (bit_width) {
       case 2:
@@ -1573,7 +1986,8 @@ extern "C" void LiteRtNvidiaSetRotatedLinearGemmStagesForTest(int32_t mode) {
   int32_t stored = kLiteRtNvidiaRotatedLinearGemmStagesOff;
   if (mode < 0) {
     stored = -1;
-  } else if (mode == kLiteRtNvidiaRotatedLinearGemmStagesLean) {
+  } else if (mode == kLiteRtNvidiaRotatedLinearGemmStagesLean ||
+             mode == kLiteRtNvidiaRotatedLinearGemmStagesWholeLine) {
     stored = mode;
   }
   litert::nvidia::rotated_linear_gemm::gemm_stages_override.store(
