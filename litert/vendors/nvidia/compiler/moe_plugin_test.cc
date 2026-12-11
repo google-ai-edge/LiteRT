@@ -1421,7 +1421,7 @@ TEST_P(MoePluginTest, PostAllocHintFieldSerializationRoundTrip) {
 TEST_P(MoePluginTest, PlacementAndPromotionWithInjectedFreeMemory) {
   ScopedC4TestOverrides guard;
   setenv("LITERT_NVIDIA_MOE_PLACEMENT", "", 1);
-  setenv("LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB", "0", 1);
+  unsetenv("LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB");
 
   constexpr int32_t kExperts = 16;
   constexpr int32_t kTopK = 2;
@@ -1431,8 +1431,8 @@ TEST_P(MoePluginTest, PlacementAndPromotionWithInjectedFreeMemory) {
   constexpr int32_t kRows = 1;
   // Each plain arena is ~0.81 MiB, which rounds to 2 MiB on the 2 MiB granule.
   // Hint 512 MiB biases post_alloc to 512 + 64 + 256 = 832 MiB; injecting
-  // 834 MiB leaves capacity 2 MiB, placing layer 0 on device and layer 1 on
-  // host.
+  // 834 MiB leaves capacity 2 MiB (above default 128 MiB headroom), placing
+  // layer 0 on device and layer 1 on host.
   constexpr uint64_t kHintBytes = uint64_t{512} << 20;
   constexpr int64_t kLoadFreeBytes = int64_t{834} << 20;
 
@@ -1516,6 +1516,8 @@ TEST_P(MoePluginTest, PlacementAndPromotionWithInjectedFreeMemory) {
     ASSERT_EQ(layers.size(), 2u);
     const MoeExpertSource s0 = PlainSourceFromLayer(layers[0]);
     const MoeExpertSource s1 = PlainSourceFromLayer(layers[1]);
+    size_t dev_before = 0, host_before = 0;
+    MoeArenaBytes(&dev_before, &host_before);
     SetMoeDeviceFreeBytesForTest(kLoadFreeBytes);
     auto p0 = deserialize_plain(s0, kHintBytes);
     auto p1 = deserialize_plain(s1, kHintBytes);
@@ -1526,28 +1528,31 @@ TEST_P(MoePluginTest, PlacementAndPromotionWithInjectedFreeMemory) {
     ASSERT_NE(a0, nullptr);
     ASSERT_NE(a1, nullptr);
 
-    LiteRtNvidiaMoeArena info0{}, info1{};
-    bool dev0 = false, dev1 = false;
-    ASSERT_TRUE(LoadMoeArena(s0, kExperts, kDim, kHidden, &info0, &dev0));
-    ASSERT_TRUE(LoadMoeArena(s1, kExperts, kDim, kHidden, &info1, &dev1));
-    EXPECT_TRUE(dev0);
-    EXPECT_EQ(info0.host_memory, 0);
-    EXPECT_FALSE(dev1);
-    EXPECT_EQ(info1.host_memory, 1);
+    size_t dev_loaded = 0, host_loaded = 0;
+    MoeArenaBytes(&dev_loaded, &host_loaded);
+    EXPECT_GT(dev_loaded, dev_before);
+    EXPECT_GT(host_loaded, host_before);
+    EXPECT_EQ(dev_loaded - dev_before, host_loaded - host_before);
 
     SetMoePromoteOverrideForTest(0);
     SetMoeDeviceFreeBytesForTest(int64_t{256} << 20);
     run_enqueue(a1.get(), nullptr, &y_host_disabled);
     if (::testing::Test::HasFatalFailure()) return;
 
+    LiteRtNvidiaMoeArena info0{}, info1{};
+    bool dev0 = false, dev1 = true;
+    ASSERT_TRUE(LoadMoeArena(s0, kExperts, kDim, kHidden, &info0, &dev0));
     ASSERT_TRUE(LoadMoeArena(s1, kExperts, kDim, kHidden, &info1, &dev1));
+    EXPECT_TRUE(dev0);
+    EXPECT_EQ(info0.host_memory, 0);
     EXPECT_FALSE(dev1);
     EXPECT_EQ(info1.host_memory, 1);
   }
 
-  // Batch 2 (same seed 777 -> identical weights): graph capture does NOT
-  // promote, then first uncaptured enqueue promotes layer 1 to device with
-  // bit-identical output and updated MoeArenaBytes accounting.
+  // Batch 2 (same seed 777 -> identical weights): first uncaptured enqueue
+  // promotes layer 1 to device with bit-identical output and updated
+  // MoeArenaBytes accounting, and a subsequent captured graph replays
+  // bit-identical output.
   {
     const std::vector<Layer> layers =
         WriteModel(Path("promo_on"), {kExperts, kDim, kHidden, kDense, 1}, 2,
@@ -1555,6 +1560,8 @@ TEST_P(MoePluginTest, PlacementAndPromotionWithInjectedFreeMemory) {
     ASSERT_EQ(layers.size(), 2u);
     const MoeExpertSource s0 = PlainSourceFromLayer(layers[0]);
     const MoeExpertSource s1 = PlainSourceFromLayer(layers[1]);
+    size_t dev_initial = 0, host_initial = 0;
+    MoeArenaBytes(&dev_initial, &host_initial);
     SetMoeDeviceFreeBytesForTest(kLoadFreeBytes);
     auto p0 = deserialize_plain(s0, kHintBytes);
     auto p1 = deserialize_plain(s1, kHintBytes);
@@ -1565,18 +1572,37 @@ TEST_P(MoePluginTest, PlacementAndPromotionWithInjectedFreeMemory) {
     ASSERT_NE(a0, nullptr);
     ASSERT_NE(a1, nullptr);
 
+    size_t dev_before = 0, host_before = 0;
+    MoeArenaBytes(&dev_before, &host_before);
+    EXPECT_GT(dev_before, dev_initial);
+    EXPECT_GT(host_before, host_initial);
+    EXPECT_EQ(dev_before - dev_initial, host_before - host_initial);
+
+    // First uncaptured enqueue promotes layer 1 to device.
+    SetMoePromoteOverrideForTest(1);
+    SetMoeFinalFreeMbOverrideForTest(true, 64);
+    SetMoeDeviceFreeBytesForTest(int64_t{256} << 20);
+    std::vector<uint16_t> y_promoted;
+    run_enqueue(a1.get(), nullptr, &y_promoted);
+    if (::testing::Test::HasFatalFailure()) return;
+
+    size_t dev_after = 0, host_after = 0;
+    MoeArenaBytes(&dev_after, &host_after);
     LiteRtNvidiaMoeArena info0{}, info1{};
     bool dev0 = false, dev1 = false;
     ASSERT_TRUE(LoadMoeArena(s0, kExperts, kDim, kHidden, &info0, &dev0));
     ASSERT_TRUE(LoadMoeArena(s1, kExperts, kDim, kHidden, &info1, &dev1));
     EXPECT_TRUE(dev0);
-    EXPECT_FALSE(dev1);
-    EXPECT_EQ(info1.host_memory, 1);
+    EXPECT_EQ(info0.host_memory, 0);
+    EXPECT_TRUE(dev1);
+    EXPECT_EQ(info1.host_memory, 0);
+    EXPECT_GT(dev_after, dev_before);
+    EXPECT_LT(host_after, host_before);
+    EXPECT_EQ(dev_after - dev_before, host_before - host_after);
+    EXPECT_EQ(host_after, host_initial);
+    EXPECT_EQ(y_promoted, y_host_disabled);
 
-    // Capturing stream: promotion must be skipped without breaking capture.
-    SetMoePromoteOverrideForTest(1);
-    SetMoeFinalFreeMbOverrideForTest(true, 64);
-    SetMoeDeviceFreeBytesForTest(int64_t{256} << 20);
+    // Capturing after promotion replays bit-equal output.
     cudaStream_t cap_stream = nullptr;
     ASSERT_EQ(cudaStreamCreateWithFlags(&cap_stream, cudaStreamNonBlocking),
               cudaSuccess);
@@ -1603,41 +1629,19 @@ TEST_P(MoePluginTest, PlacementAndPromotionWithInjectedFreeMemory) {
     ASSERT_NE(graph, nullptr);
     cudaGraphExec_t exec = nullptr;
     ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+    ASSERT_EQ(cudaMemsetAsync(d_y.get(), 0xff, y_bytes, cap_stream),
+              cudaSuccess);
     ASSERT_EQ(cudaGraphLaunch(exec, cap_stream), cudaSuccess);
     ASSERT_EQ(cudaStreamSynchronize(cap_stream), cudaSuccess);
-    std::vector<uint16_t> y_captured_host(x.size());
-    ASSERT_EQ(cudaMemcpy(y_captured_host.data(), d_y.get(), y_bytes,
+    std::vector<uint16_t> y_captured(x.size());
+    ASSERT_EQ(cudaMemcpy(y_captured.data(), d_y.get(), y_bytes,
                          cudaMemcpyDeviceToHost),
               cudaSuccess);
     cudaGraphExecDestroy(exec);
     cudaGraphDestroy(graph);
     cudaStreamDestroy(cap_stream);
 
-    ASSERT_TRUE(LoadMoeArena(s1, kExperts, kDim, kHidden, &info1, &dev1));
-    EXPECT_FALSE(dev1);
-    EXPECT_EQ(info1.host_memory, 1);
-    EXPECT_EQ(y_captured_host, y_host_disabled);
-
-    // First uncaptured enqueue promotes layer 1 to device.
-    size_t dev_before = 0, host_before = 0;
-    MoeArenaBytes(&dev_before, &host_before);
-    std::vector<uint16_t> y_promoted;
-    run_enqueue(a1.get(), nullptr, &y_promoted);
-    if (::testing::Test::HasFatalFailure()) return;
-
-    size_t dev_after = 0, host_after = 0;
-    MoeArenaBytes(&dev_after, &host_after);
-    ASSERT_TRUE(LoadMoeArena(s0, kExperts, kDim, kHidden, &info0, &dev0));
-    ASSERT_TRUE(LoadMoeArena(s1, kExperts, kDim, kHidden, &info1, &dev1));
-    EXPECT_TRUE(dev0);
-    EXPECT_EQ(info0.host_memory, 0);
-    EXPECT_TRUE(dev1);
-    EXPECT_EQ(info1.host_memory, 0);
-    EXPECT_GT(dev_after, dev_before);
-    EXPECT_LT(host_after, host_before);
-    EXPECT_EQ(dev_after - dev_before, host_before - host_after);
-    EXPECT_EQ(y_promoted, y_host_disabled);
-    EXPECT_EQ(y_promoted, y_captured_host);
+    EXPECT_EQ(y_captured, y_promoted);
     int finite = 0, changed = 0;
     for (size_t i = 0; i < y_promoted.size(); ++i) {
       finite += (y_promoted[i] & 0x7f80) != 0x7f80;

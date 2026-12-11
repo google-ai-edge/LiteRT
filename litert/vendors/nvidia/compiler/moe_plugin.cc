@@ -221,13 +221,43 @@ size_t RoundUp(size_t bytes, size_t alignment) {
   return (bytes + alignment - 1) / alignment * alignment;
 }
 
-int64_t EnvInt64(const char* name, int64_t default_value) {
+bool ParseEnvInt64(const char* name, int64_t* value_out) {
   const char* value = std::getenv(name);
-  if (value == nullptr || value[0] == '\0') return default_value;
+  if (value == nullptr || value[0] == '\0') return false;
   char* end = nullptr;
+  errno = 0;
   const long long parsed = std::strtoll(value, &end, 10);
-  return end != nullptr && *end == '\0' ? parsed : default_value;
+  if (errno != 0 || end == value || end == nullptr || *end != '\0') {
+    return false;
+  }
+  *value_out = static_cast<int64_t>(parsed);
+  return true;
 }
+
+int64_t EnvInt64(const char* name, int64_t default_value) {
+  int64_t parsed = default_value;
+  return ParseEnvInt64(name, &parsed) ? parsed : default_value;
+}
+
+class RelaxedCaptureScope {
+ public:
+  RelaxedCaptureScope() noexcept
+      : mode_(cudaStreamCaptureModeRelaxed),
+        active_(cudaThreadExchangeStreamCaptureMode(&mode_) == cudaSuccess) {
+    if (!active_) static_cast<void>(cudaGetLastError());
+  }
+  ~RelaxedCaptureScope() {
+    if (active_) {
+      static_cast<void>(cudaThreadExchangeStreamCaptureMode(&mode_));
+    }
+  }
+  RelaxedCaptureScope(const RelaxedCaptureScope&) = delete;
+  RelaxedCaptureScope& operator=(const RelaxedCaptureScope&) = delete;
+
+ private:
+  cudaStreamCaptureMode mode_;
+  bool active_;
+};
 
 bool MoePromoteEnabled() {
   const int32_t forced =
@@ -1185,22 +1215,31 @@ struct LoadArenasSummary {
   int threads = 0;
   uint64_t planned_free_after = 0;
   MoePlacementForce force = MoePlacementForce::kNone;
+  bool manual_mode = false;
+  bool has_hint = false;
 };
 
 // Loads the arenas of `loads`, several at a time, and returns loading metadata.
 LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
                              uint64_t post_alloc_hint) {
   // The arenas load before the engines' activations and the KV caches, so
-  // "free" here overstates what stays free. When the compiler serialized a
-  // post-arena allocation hint (or LITERT_NVIDIA_MOE_POST_ALLOC_MB overrides
-  // it), we plan conservatively with PlanMoePlacementV2 and a 2 MiB granule,
-  // then promote hosted arenas that fit on the first uncaptured enqueue.
-  // LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB sets the reserve floor, and
-  // LITERT_NVIDIA_MOE_PLACEMENT=host|device forces a side.
-  const int64_t reserve_mb = EnvInt64("LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB",
-                                      kMoeDefaultDeviceReserveMb);
+  // "free" here overstates what stays free. When placement is automatic with
+  // no explicit reserve and a post-arena hint exists (serialized field or
+  // LITERT_NVIDIA_MOE_POST_ALLOC_MB), we plan conservatively with
+  // PlanMoePlacementV2 and a 2 MiB granule, then promote planner-hosted arenas
+  // that fit on the first uncaptured enqueue. Setting
+  // LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB explicitly selects manual reserve mode
+  // (ignoring the hint, result final), and LITERT_NVIDIA_MOE_PLACEMENT=host|
+  // device forces a side.
+  int64_t parsed_reserve_mb = kMoeDefaultDeviceReserveMb;
+  const bool explicit_reserve =
+      ParseEnvInt64("LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB", &parsed_reserve_mb);
+  const int64_t reserve_mb =
+      explicit_reserve ? parsed_reserve_mb : kMoeDefaultDeviceReserveMb;
   const MoePlacementForce force =
       ParseMoePlacementForce(std::getenv("LITERT_NVIDIA_MOE_PLACEMENT"));
+  const bool manual_mode =
+      force != MoePlacementForce::kNone || explicit_reserve;
   const bool expert_major = ExpertMajorArenas();
   const bool group_rows = GroupRows();
   const bool native_int2_enabled = NativeInt2Arenas();
@@ -1268,7 +1307,12 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
     }
   }
 
-  const uint64_t post_alloc_bytes = ComputePostAllocBytes(post_alloc_hint);
+  const uint64_t raw_post_alloc_bytes = ComputePostAllocBytes(post_alloc_hint);
+  const bool has_hint = raw_post_alloc_bytes > 0;
+  // Explicit LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB is manual mode: ignore the
+  // hint and treat the load-time plan as final.
+  const uint64_t post_alloc_bytes = explicit_reserve ? 0 : raw_post_alloc_bytes;
+  const bool batch_promotable = !manual_mode && has_hint;
   const MoePlacementBudgetV2 budget{
       static_cast<uint64_t>(initial_free),
       MoePlacementMbToBytes(reserve_mb),
@@ -1289,7 +1333,8 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
   for (size_t idx = 0; idx < valid_indices.size(); ++idx) {
     ArenaLoad& load = loads[valid_indices[idx]];
     const bool is_int8 = load.source.weight_encoding == kMoeWeightsInt8;
-    bool on_device = plan.on_device[idx] != 0;
+    const bool planned_on_device = plan.on_device[idx] != 0;
+    bool on_device = planned_on_device;
     if (force == MoePlacementForce::kNone && on_device && !injected_free) {
       size_t cur_free = 0;
       size_t cur_total = 0;
@@ -1356,7 +1401,10 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
     // arena are host arenas with or without it).
     arena->bytes = load.layout.total;
     arena->on_device = on_device;
-    arena->promotable = (force == MoePlacementForce::kNone);
+    // Only arenas the planner itself placed on host under automatic hint-biased
+    // spill are eligible for first-run promotion; fallen-back arenas are never
+    // promoted.
+    arena->promotable = batch_promotable && !planned_on_device;
     arena->source = load.source;
     arena->layout = load.layout;
     arena->group_rows = group_rows;
@@ -1387,7 +1435,9 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
     const char* force_note =
         force == MoePlacementForce::kHost
             ? " [forced host]"
-            : (force == MoePlacementForce::kDevice ? " [forced device]" : "");
+            : (force == MoePlacementForce::kDevice
+                   ? " [forced device]"
+                   : (explicit_reserve ? " [manual reserve]" : ""));
     std::fprintf(
         stderr,
         "[LiteRtNvidiaMoe] placement%s: device total %.1f MiB, free %.1f MiB; "
@@ -1440,13 +1490,16 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
   for (int t = 1; t < threads; ++t) helpers.emplace_back(work, true);
   work(false);
   for (std::thread& helper : helpers) helper.join();
-  return LoadArenasSummary{threads, plan.free_after, force};
+  return LoadArenasSummary{threads, plan.free_after, force, manual_mode,
+                           has_hint};
 }
 
 struct PendingPromotionBatch {
   std::vector<std::shared_ptr<Arena>> arenas;
   uint64_t planned_free_after = 0;
   uint64_t post_alloc_hint = 0;
+  bool manual_mode = false;
+  bool has_hint = false;
 };
 
 struct Registry {
@@ -1487,10 +1540,31 @@ void AnnounceArena(const MoeExpertSource& source, int32_t experts,
       std::move(key), ArenaLoad{source, experts, model_dim, hidden_dim});
 }
 
-// First-run promotion on the first uncaptured MoE enqueue after a batch loaded.
-// Runs under the registry mutex and keeps `promotion_pending` true until all
+// Closes a pending promotion batch without promoting any arena. Requires
+// `registry->mutex` to be held.
+void CloseBatchUnpromotedLocked(Registry* registry, Arena* arena) {
+  if (arena == nullptr ||
+      !arena->promotion_pending.load(std::memory_order_relaxed)) {
+    return;
+  }
+  const auto batch_it = registry->pending_batches.find(arena->batch_id);
+  if (batch_it != registry->pending_batches.end()) {
+    PendingPromotionBatch batch = std::move(batch_it->second);
+    registry->pending_batches.erase(batch_it);
+    for (const std::shared_ptr<Arena>& a : batch.arenas) {
+      a->promotion_pending.store(false, std::memory_order_release);
+    }
+  } else {
+    arena->promotion_pending.store(false, std::memory_order_release);
+  }
+}
+
+// Closes the batch on the first MoE enqueue after it loaded, optionally
+// promoting hint-spilled host arenas when the stream is not capturing. Runs
+// under the registry mutex and keeps `promotion_pending` true until all
 // pointer swaps complete so concurrent enqueues wait on the mutex and never
-// observe half-swapped pointers.
+// observe half-swapped pointers. Once closed, `Arena::memory`, `on_device`,
+// and `pointers` never change for the life of the arena.
 void MaybePromoteBatch(Arena* trigger_arena, cudaStream_t stream) {
   if (trigger_arena == nullptr) return;
   Registry& registry = GetRegistry();
@@ -1499,11 +1573,17 @@ void MaybePromoteBatch(Arena* trigger_arena, cudaStream_t stream) {
     return;
   }
   cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-  if (cudaStreamIsCapturing(stream, &cap_status) != cudaSuccess) {
+  const cudaError_t cap_err = cudaStreamIsCapturing(stream, &cap_status);
+  if (cap_err != cudaSuccess) {
     static_cast<void>(cudaGetLastError());
     cap_status = cudaStreamCaptureStatusActive;
   }
   if (cap_status != cudaStreamCaptureStatusNone) {
+    std::fprintf(stderr,
+                 "[LiteRtNvidiaMoe] first run: closing batch unpromoted (%s)\n",
+                 cap_err != cudaSuccess ? "cudaStreamIsCapturing failed"
+                                        : "stream is capturing");
+    CloseBatchUnpromotedLocked(&registry, trigger_arena);
     return;
   }
 
@@ -1516,6 +1596,10 @@ void MaybePromoteBatch(Arena* trigger_arena, cudaStream_t stream) {
 
   PendingPromotionBatch batch = std::move(batch_it->second);
   registry.pending_batches.erase(batch_it);
+
+  // Another thread may be capturing globally; keep promotion's CUDA calls in
+  // relaxed capture mode for the duration of this scope.
+  RelaxedCaptureScope relaxed_capture;
 
   size_t cur_free_sz = 0;
   size_t cur_total_sz = 0;
@@ -1533,19 +1617,23 @@ void MaybePromoteBatch(Arena* trigger_arena, cudaStream_t stream) {
                  cur_free / 1048576.0, batch.planned_free_after / 1048576.0,
                  batch.post_alloc_hint / 1048576.0);
 #ifdef _WIN32
-    if (cur_free < (uint64_t{64} << 20) && batch.post_alloc_hint == 0) {
+    if (cur_free < (uint64_t{64} << 20) &&
+        (batch.manual_mode || !batch.has_hint)) {
       std::fprintf(
           stderr,
           "[LiteRtNvidiaMoe] WARNING: device free memory %.1f MiB (< 64 MiB) "
-          "at first run with no post-allocation hint; rebuild the engine or "
-          "set LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB to avoid WDDM "
+          "at first run (%s); rebuild the engine or adjust "
+          "LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB to avoid WDDM "
           "oversubscription\n",
-          cur_free / 1048576.0);
+          cur_free / 1048576.0,
+          batch.manual_mode ? "manual placement/reserve"
+                            : "no post-allocation hint");
     }
 #endif
   }
 
-  if (mem_ok && MoePromoteEnabled() && !batch.arenas.empty()) {
+  if (mem_ok && MoePromoteEnabled() && !batch.manual_mode && batch.has_hint &&
+      !batch.arenas.empty()) {
     std::vector<uint8_t> current_on_device(batch.arenas.size(), 1);
     std::vector<MoeArenaCost> costs(batch.arenas.size());
     bool any_host_promotable = false;
@@ -1682,6 +1770,8 @@ std::shared_ptr<Arena> AcquireArena(const MoeExpertSource& source,
   PendingPromotionBatch pending_batch;
   pending_batch.planned_free_after = summary.planned_free_after;
   pending_batch.post_alloc_hint = batch_hint;
+  pending_batch.manual_mode = summary.manual_mode;
+  pending_batch.has_hint = summary.has_hint;
   size_t loaded_bytes = 0;
   for (size_t i = 0; i < loads.size(); ++i) {
     const ArenaLoad& load = loads[i];
@@ -2631,6 +2721,7 @@ bool LoadMoeArena(const MoeExpertSource& source, int32_t experts,
   if (arena == nullptr) return false;
   Registry& registry = GetRegistry();
   std::lock_guard<std::mutex> lock(registry.mutex);
+  CloseBatchUnpromotedLocked(&registry, arena.get());
   if (pieces != nullptr) *pieces = arena->pointers;
   if (on_device != nullptr) *on_device = arena->on_device;
   return true;
