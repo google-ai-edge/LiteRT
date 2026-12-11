@@ -366,6 +366,62 @@ extern "C" cudaError_t LiteRtNvidiaLaunchMoeInt4BlockLogitsStaged(
 extern "C" cudaError_t LiteRtNvidiaMoeStageCounters(
     const LiteRtNvidiaMoeStage* stage, uint64_t* hits, uint64_t* copies);
 
+// Waves of a staged layer-block launch over `shape` and `arena` with `slots`
+// slots (`slot_rows` nonzero: the slot-rows launch, which does not group its
+// rows). 0 for arguments no launch takes (rows outside 1..8, top_k < 1,
+// slots < top_k, slots > min(experts, kLiteRtNvidiaMoeStageMaxSlots)). Pure
+// host function.
+extern "C" int32_t LiteRtNvidiaMoeBlockStageWaves(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
+    int32_t slots, int32_t slot_rows);
+
+// Whether LiteRtNvidiaLaunchMoeLayerBlockStaged takes the shape, the arena
+// and the stage: rows 1 to kLiteRtNvidiaInt4BlockGemvMaxRows, INT4 experts,
+// router and dense pieces present, a stage LiteRtNvidiaMoeStageBytes() takes,
+// and no hidden rotation.
+extern "C" bool LiteRtNvidiaMoeBlockStagedSupports(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
+    const LiteRtNvidiaMoeStage* stage);
+
+// LiteRtNvidiaLaunchMoeLayerBlock (slot_rows 0) or
+// LiteRtNvidiaLaunchMoeLayerBlockSlotRows (nonzero) with the experts read
+// through `stage`: the arena's gate, up and down weights, scales and maxima
+// may be mapped host memory, while the router and dense pieces are read as
+// they are. `workspace` is the one of the unstaged launch
+// (LiteRtNvidiaMoeBlockWorkspaceBytes). cudaErrorInvalidValue, with nothing
+// launched, where LiteRtNvidiaMoeBlockStagedSupports is false or an argument
+// is invalid.
+extern "C" cudaError_t LiteRtNvidiaLaunchMoeLayerBlockStaged(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
+    const LiteRtNvidiaMoeStage* stage, const void* activation,
+    const float* per_expert_scale, const float* router_norm_scale,
+    float router_multiplier, const float* expert_norm_scale, float norm_eps,
+    int renormalize, const LiteRtNvidiaMoeBlockParams* block, int slot_rows,
+    void* workspace, void* output, cudaStream_t stream);
+
+// The stage plan policy on the host (the plan kernels' specification; pure
+// host function).
+struct LiteRtNvidiaMoeStagePlanState {
+  uint64_t epoch;
+  uint64_t hits;
+  uint64_t copies;
+  uint64_t copy_mask;
+  uint64_t age[kLiteRtNvidiaMoeStageMaxSlots];
+  int32_t tag[kLiteRtNvidiaMoeStageMaxSlots];
+};
+
+extern "C" void LiteRtNvidiaMoeStagePlanReference(
+    LiteRtNvidiaMoeStagePlanState* state, const int32_t* experts_in,
+    int32_t count, int32_t experts, int32_t slots, int32_t sticky,
+    int32_t* slots_out);
+
+// Test-only: one device plan step over `count` (<= 256) expert ids on the
+// stage, then writes the assigned slots and resulting state. Synchronizes.
+extern "C" cudaError_t LiteRtNvidiaMoeStagePlanForTest(
+    const LiteRtNvidiaMoeStage* stage, const int32_t* experts_in, int32_t count,
+    int32_t experts, int32_t* slots_out,
+    LiteRtNvidiaMoeStagePlanState* state_out);
+
 // Test-only override for the 64-thread (two-warp) decode hidden tier for
 // 33..64 input blocks: 0 forces the 96-thread tier, >0 forces 64 threads,
 // <0 restores the default (enabled).
@@ -457,5 +513,28 @@ extern "C" bool LiteRtNvidiaMoePrefillPlanForTest(
     const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
     const void* workspace, const void* output,
     LiteRtNvidiaMoePrefillPlan* plan);
+
+// Test-only override for the narrow ungated GEMV (128..256 outputs, tiers up
+// to 96 threads) tile rows (LITERT_NVIDIA_GEMV_NARROW_TILE_ROWS): 1, 2 or 4
+// forces that many rows a block for every row count; <0 restores the
+// environment setting (default 4 for rows <= 5, 2 for rows 6..8).
+extern "C" void LiteRtNvidiaSetGemvNarrowTileRowsOverrideForTest(
+    int32_t tile_rows);
+
+// Test-only override for the one-row dense feed-forward branch inside
+// LiteRtNvidiaLaunchMoeLayerBlock* (LITERT_NVIDIA_MOE_BLOCK_DENSE_TILE_ROWS):
+// 0 uses the tier rules (Drop 1), 2/4/8 forces that many rows a block, <0
+// restores the environment setting (default 4).
+extern "C" void LiteRtNvidiaSetMoeBlockDenseTileRowsOverrideForTest(
+    int32_t tile_rows);
+
+// Test-only override for enqueuing the router GEMV before the side-stream fork
+// in LiteRtNvidiaLaunchMoeLayerBlock* (LITERT_NVIDIA_MOE_BLOCK_ROUTER_FIRST=N,
+// 0..8): enqueues the router before the fork for launches of up to `max_rows`
+// rows (never for prefill rows). 0 uses Drop 1's fork-first order for every
+// launch; 1..8 sets the max row count (clamped to 8); <0 restores the
+// environment setting (default 1).
+extern "C" void LiteRtNvidiaSetMoeBlockRouterFirstOverrideForTest(
+    int32_t max_rows);
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_INT4_BLOCK_GEMV_H_
