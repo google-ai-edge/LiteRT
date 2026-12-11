@@ -148,4 +148,10 @@ extern "C" cudaError_t LiteRtNvidiaLaunchFusedGatedDeltaBlockSplit(
 // own choice by the row count.
 extern "C" void LiteRtNvidiaSetGatedDeltaBlockRowsKernelsForTest(int32_t mode);
 
+// The rows a warp of the rows kernels takes one after another (a segment),
+// for tests and timing: anything under 1 is the default. The bits do not
+// depend on it.
+extern "C" void LiteRtNvidiaSetGatedDeltaBlockRowsSegmentForTest(
+    int32_t tokens);
+
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_GATED_DELTA_BLOCK_H_

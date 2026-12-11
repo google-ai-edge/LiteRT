@@ -1057,6 +1057,7 @@ constexpr int32_t kRowsOn = 2;
 struct RestoreRowsKernels {
   ~RestoreRowsKernels() {
     LiteRtNvidiaSetGatedDeltaBlockRowsKernelsForTest(kRowsAuto);
+    LiteRtNvidiaSetGatedDeltaBlockRowsSegmentForTest(0);
   }
 };
 
@@ -1337,6 +1338,15 @@ TEST(FusedGatedDeltaBlockTest, RowsKernelsMatchPerRowKernelsBitForBit) {
     const FusedResults chosen = RunFused(sp, c, in_place, kRowsAuto);
     ASSERT_NO_FATAL_FAILURE(ExpectSameFusedResults(rows, per_row));
     ASSERT_NO_FATAL_FAILURE(ExpectSameFusedResults(chosen, per_row));
+    // Nor do the bits depend on the rows a warp takes: one, a count that
+    // divides no chunk here, and more than the default.
+    for (const int32_t segment : {1, 5, 32}) {
+      SCOPED_TRACE(::testing::Message() << "segment=" << segment);
+      LiteRtNvidiaSetGatedDeltaBlockRowsSegmentForTest(segment);
+      const FusedResults segmented = RunFused(sp, c, in_place, kRowsOn);
+      LiteRtNvidiaSetGatedDeltaBlockRowsSegmentForTest(0);
+      ASSERT_NO_FATAL_FAILURE(ExpectSameFusedResults(segmented, per_row));
+    }
     // A launch that computes something: not the values Upload left.
     EXPECT_NE(per_row.out, std::vector<uint16_t>(per_row.out.size(), 0x3c00u));
   }
@@ -1348,7 +1358,7 @@ TEST(FusedGatedDeltaBlockTest, RowsKernelsMatchPerRowKernelsBitForBit) {
 // that the buffers hold at that replay.
 TEST(FusedGatedDeltaBlockTest, RowsKernelsCaptureAsThreeNodesAndReplay) {
   const RestoreRowsKernels restore;
-  // A segment of rows and half of one.
+  // Several segments of rows.
   const auto sp = MakeSplitParams(
       /*tokens=*/48, /*kh=*/2, /*vh=*/4, /*dk=*/128, /*dv=*/128, /*taps=*/4,
       /*silu=*/1, /*channels_last=*/1, /*sigmoid_gate=*/0,
@@ -1408,12 +1418,18 @@ TEST(FusedGatedDeltaBlockTest, RowsKernelsCaptureAsThreeNodesAndReplay) {
 // enqueued back to back on a stream and replayed from a CUDA graph, with the
 // kernels of a block per row and with the rows kernels.
 // GATED_DELTA_BLOCK_BENCH_SHAPE=tokens,key_heads,value_heads,key_dim,
-// value_dim,taps sets the shape.
+// value_dim,taps sets the shape, and GATED_DELTA_BLOCK_BENCH_SEGMENT the rows
+// a warp of the rows kernels takes (0, the default, in the output).
 TEST(FusedGatedDeltaBlockTest, TimesPrefillLaunches) {
   if (std::getenv("GATED_DELTA_BLOCK_TIMING") == nullptr) {
     GTEST_SKIP() << "Set GATED_DELTA_BLOCK_TIMING=1.";
   }
   const RestoreRowsKernels restore;
+  int segment = 0;
+  if (const char* text = std::getenv("GATED_DELTA_BLOCK_BENCH_SEGMENT")) {
+    segment = std::atoi(text);
+    LiteRtNvidiaSetGatedDeltaBlockRowsSegmentForTest(segment);
+  }
   int tokens = 1024, key_heads = 8, value_heads = 16;
   int key_dim = 128, value_dim = 128, taps = 4;
   if (const char* text = std::getenv("GATED_DELTA_BLOCK_BENCH_SHAPE")) {
@@ -1483,11 +1499,11 @@ TEST(FusedGatedDeltaBlockTest, TimesPrefillLaunches) {
     EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
     std::printf(
         "gated_delta_block tokens=%d key_heads=%d value_heads=%d key_dim=%d "
-        "value_dim=%d taps=%d rows_kernels=%s: %.2f us per launch, %.2f us in "
-        "a graph\n",
+        "value_dim=%d taps=%d rows_kernels=%s segment=%d: %.2f us per launch, "
+        "%.2f us in a graph\n",
         tokens, key_heads, value_heads, key_dim, value_dim, taps,
-        rows_mode == kRowsOn ? "on" : "off", 1000.0f * direct_ms / kLaunches,
-        1000.0f * graph_ms / kLaunches);
+        rows_mode == kRowsOn ? "on" : "off", segment,
+        1000.0f * direct_ms / kLaunches, 1000.0f * graph_ms / kLaunches);
   }
   EXPECT_EQ(cudaEventDestroy(start), cudaSuccess);
   EXPECT_EQ(cudaEventDestroy(stop), cudaSuccess);
