@@ -158,18 +158,26 @@ int SelectKUnroll(const ml_drift::GpuInfo& gpu_info,
 // `128` on `cu < 16`). On desktop Apple M-series GPUs (`cu >= 16`), balances
 // full 128B cache-line coalescing (`wg_x = 16` on wide projections) against
 // saturating all compute units (`>= NextPowerOfTwo(cu_count)` workgroups on
-// medium/narrow projections), and sizes wide `lm_head` to `(64|128, 1, 1)`.
+// medium/narrow projections), narrows `wg_x` down to `1` with zero-barrier
+// Wave32 `simd_shuffle_xor` reduction when needed, and sizes wide `lm_head` to
+// `(64|128, 1, 1)`.
 ml_drift::int3 SelectWorkGroupSize(const ml_drift::GpuInfo& gpu_info,
                                    ml_drift::DataType storage_type,
                                    int dst_slices, int x_tasks, int max_y_size,
-                                   int outs_per_thread) {
+                                   int outs_per_thread, int num_tokens,
+                                   bool use_wave32_red) {
   const int cu_count = std::max(1, gpu_info.GetComputeUnitsCount());
   const int max_wg_threads =
       outs_per_thread >= 4 ? 128 : (cu_count >= 16 ? 256 : 128);
   // Allow `wg_y` up to `NextPowerOfTwo(max_y_size)` so e.g. `src_groups = 48`
   // completes in 1 iteration (`wg_y = 64`) instead of 2 imbalanced iterations.
+  // When single-token Wave32 shuffle reduction is active, `wg_y = 256` with
+  // `wg_x = 1` still needs only 1 barrier and 8 `shared_red` elements.
+  const int max_y_cap =
+      (num_tokens == 1 && use_wave32_red) ? max_wg_threads : 128;
   const int max_y_pow2 = NextPowerOfTwo(std::max(1, max_y_size));
-  const int y_limit = std::max(1, std::min({max_y_pow2, 128, max_wg_threads}));
+  const int y_limit =
+      std::max(1, std::min({max_y_pow2, max_y_cap, max_wg_threads}));
 
   const int env_x = GetEnvInt("LRT_METAL_DECODE_FC_WG_X");
   const int env_y = GetEnvInt("LRT_METAL_DECODE_FC_WG_Y");
@@ -207,16 +215,15 @@ ml_drift::int3 SelectWorkGroupSize(const ml_drift::GpuInfo& gpu_info,
       while (candidate > 4 && x_tasks < candidate * target_wgs) {
         candidate /= 2;
       }
-      if (x_tasks >= 64) {
-        wg_x = candidate;
-      } else {
-        wg_x = candidate;
-        while (wg_x > 1 && wg_x > x_tasks) {
-          wg_x /= 2;
-        }
+      wg_x = candidate;
+      while (wg_x > 1 && (wg_x > x_tasks ||
+                          ml_drift::DivideRoundUp(x_tasks, wg_x) < cu_count)) {
+        wg_x /= 2;
       }
     }
-    const int desktop_y_cap = std::min(y_limit, 64);
+    const bool allow_tall_y =
+        ml_drift::DivideRoundUp(x_tasks, std::max(wg_x, 4)) < cu_count;
+    const int desktop_y_cap = allow_tall_y ? y_limit : std::min(y_limit, 64);
     int wg_y = std::min(desktop_y_cap, max_wg_threads / wg_x);
     while (wg_x * wg_y < 32 && wg_x * 2 <= x_tasks &&
            wg_x * 2 * wg_y <= max_wg_threads) {
@@ -260,13 +267,87 @@ ml_drift::int3 SelectWorkGroupSize(const ml_drift::GpuInfo& gpu_info,
       wg_x *= 2;
     }
   }
-  while (
-      (wg_x > x_tasks || (x_tasks / wg_x < cu_count && wg_y * 2 <= y_limit)) &&
-      wg_x > 1 && wg_y * 2 <= max_wg_threads) {
-    wg_x /= 2;
-    wg_y *= 2;
+  while (wg_x > 1 && (wg_x > x_tasks ||
+                      ml_drift::DivideRoundUp(x_tasks, wg_x) < cu_count)) {
+    if (wg_y * 2 <= y_limit && wg_y * 2 <= max_wg_threads) {
+      wg_x /= 2;
+      wg_y *= 2;
+    } else if (wg_x / 2 * wg_y >= 32) {
+      // Narrow-N fallback when `wg_y` is already at `y_limit`: cut `wg_x` so
+      // more compute units receive workgroups while keeping >= 1 full wave.
+      wg_x /= 2;
+    } else {
+      break;
+    }
   }
   return ml_drift::int3(wg_x, wg_y, 1);
+}
+
+// Selects intra-group split-K factor (`1`, `2`, or `4`) for blockwise weights
+// whose group count (`src_groups`) is too small to fill a 256-thread workgroup
+// or saturate all compute units (e.g. `Shared_down` `[2048, 512]` with
+// `src_groups = 16`, `HC_mix_up` `[8192, 256]` with `src_groups = 8`, or
+// coarse `k256` weights). Each sub-split processes `src_group_size /`
+// `sub_splits` consecutive slices inside the same quantization group, reusing
+// L1-cached group scales with zero extra DRAM traffic.
+int SelectBlockwiseSubSplits(const ml_drift::GpuInfo& gpu_info,
+                             ml_drift::DataType storage_type, int dst_slices,
+                             int x_tasks, bool is_blockwise, int src_groups,
+                             int src_group_size, int outs_per_thread,
+                             int num_tokens, bool use_wave32_red) {
+  if (!is_blockwise || src_group_size < 4) return 1;
+  const int env_sub = GetEnvInt("LRT_METAL_DECODE_FC_SUBSPLITS");
+  if (env_sub == 1 || env_sub == 2 || env_sub == 4) {
+    if (src_group_size % env_sub == 0 && src_group_size / env_sub >= 2) {
+      return env_sub;
+    }
+    return 1;
+  }
+  const int cu_count = std::max(1, gpu_info.GetComputeUnitsCount());
+  if (cu_count < 16 || dst_slices >= 1024 * 16 || num_tokens > 1) return 1;
+  const int max_wg_threads = outs_per_thread >= 4 ? 128 : 256;
+  const ml_drift::int3 base_wg = SelectWorkGroupSize(
+      gpu_info, storage_type, dst_slices, x_tasks, src_groups, outs_per_thread,
+      num_tokens, use_wave32_red);
+  const bool underfilled_wg = base_wg.x * base_wg.y < max_wg_threads;
+  const bool underfilled_cu =
+      ml_drift::DivideRoundUp(x_tasks, base_wg.x) < cu_count;
+  // For INT4 (`uint2` = 8B/thread), `wg_x = 16` already spans a full 128B cache
+  // line; inflating `wg_x` beyond 16 solely because `src_groups` is tiny (e.g.
+  // `HC_mix_up` `src_groups = 8`) halves workgroup count across CUs.
+  const bool overwide_int4_x =
+      storage_type == ml_drift::DataType::kUint4 && base_wg.x > 16;
+  if (!underfilled_wg && !underfilled_cu && !overwide_int4_x) return 1;
+  for (int sub : {2, 4}) {
+    if (src_group_size % sub != 0 || src_group_size / sub < 2) continue;
+    const ml_drift::int3 cand = SelectWorkGroupSize(
+        gpu_info, storage_type, dst_slices, x_tasks, src_groups * sub,
+        outs_per_thread, num_tokens, use_wave32_red);
+    if (cand.x * cand.y >= max_wg_threads &&
+        ml_drift::DivideRoundUp(x_tasks, cand.x) >=
+            std::min(cu_count, x_tasks) &&
+        (!overwide_int4_x || cand.x <= 16)) {
+      return sub;
+    }
+  }
+  int best_sub = 1;
+  int best_threads = base_wg.x * base_wg.y;
+  int best_wgs = ml_drift::DivideRoundUp(x_tasks, base_wg.x);
+  for (int sub : {2, 4}) {
+    if (src_group_size % sub != 0 || src_group_size / sub < 2) continue;
+    const ml_drift::int3 cand = SelectWorkGroupSize(
+        gpu_info, storage_type, dst_slices, x_tasks, src_groups * sub,
+        outs_per_thread, num_tokens, use_wave32_red);
+    const int cand_threads = cand.x * cand.y;
+    const int cand_wgs = ml_drift::DivideRoundUp(x_tasks, cand.x);
+    if (cand_threads > best_threads ||
+        (cand_threads == best_threads && cand_wgs > best_wgs)) {
+      best_sub = sub;
+      best_threads = cand_threads;
+      best_wgs = cand_wgs;
+    }
+  }
+  return best_sub;
 }
 
 // INT2 unpack mode:
@@ -773,12 +854,22 @@ class MetalDecodeQuantizedFc : public ml_drift::GPUOperation {
          (storage_type == ml_drift::DataType::kUint8 && seq_len <= 4))
             ? SelectOutsPerThread(gpu_info, storage_type, dst_slices, cu_count)
             : 1;
+    const bool use_wave32_red_cand =
+        !gpu_info.metal_info.is_simulator &&
+        SupportsAppleMetalSimdGroup(gpu_info) &&
+        GetEnvInt("LRT_METAL_DECODE_FC_NO_WAVE_RED") == 0;
     const int x_tasks_init = dst_slices / outs_per_thread;
-    const int max_y_size = is_blockwise ? weights.scale_zp_shape.i : src_slices;
+    const int blockwise_sub_splits = SelectBlockwiseSubSplits(
+        gpu_info, storage_type, dst_slices, x_tasks_init, is_blockwise,
+        weights.scale_zp_shape.i, src_group_size, outs_per_thread, seq_len,
+        use_wave32_red_cand);
+    const int max_y_size = is_blockwise
+                               ? weights.scale_zp_shape.i * blockwise_sub_splits
+                               : src_slices;
 
-    ml_drift::int3 wg =
-        SelectWorkGroupSize(gpu_info, storage_type, dst_slices, x_tasks_init,
-                            max_y_size, outs_per_thread);
+    ml_drift::int3 wg = SelectWorkGroupSize(
+        gpu_info, storage_type, dst_slices, x_tasks_init, max_y_size,
+        outs_per_thread, seq_len, use_wave32_red_cand);
     // `kUint8` dual-output uses unit-stride `base_dst_s` and
     // `base_dst_s + WG_SIZE_X` within each workgroup, requiring
     // `dst_slices % (2 * wg.x) == 0`; fall back to `outs = 1` otherwise.
@@ -786,7 +877,8 @@ class MetalDecodeQuantizedFc : public ml_drift::GPUOperation {
         dst_slices % (outs_per_thread * wg.x) != 0) {
       outs_per_thread = 1;
       wg = SelectWorkGroupSize(gpu_info, storage_type, dst_slices, dst_slices,
-                               max_y_size, outs_per_thread);
+                               max_y_size, outs_per_thread, seq_len,
+                               use_wave32_red_cand);
     }
     const int x_tasks = dst_slices / outs_per_thread;
     const bool split_group_outs =
@@ -874,8 +966,8 @@ class MetalDecodeQuantizedFc : public ml_drift::GPUOperation {
     op->code_ = GenerateCode(
         src.GetDataType(), storage_type, UseInt2BitmaskUnpack(), acc_r_in_fp32,
         outs_per_thread, seq_len, split_group_outs, k_unroll, exact_x_grid,
-        is_blockwise, src_group_size, has_zero_point, has_bias, wide_sync_mode,
-        use_wave32_red, op->work_group_size_);
+        is_blockwise, src_group_size, blockwise_sub_splits, has_zero_point,
+        has_bias, wide_sync_mode, use_wave32_red, op->work_group_size_);
     op->flops_ = static_cast<uint64_t>(seq_len) * weights.shape.o *
                  weights.shape.i * 2ULL;
     return op;
@@ -915,8 +1007,9 @@ class MetalDecodeQuantizedFc : public ml_drift::GPUOperation {
       ml_drift::DataType src_dtype, ml_drift::DataType storage_type,
       bool int2_bitmask, bool acc_r_in_fp32, int outs_per_thread, int seq_len,
       bool split_group_outs, int k_unroll, bool exact_x_grid, bool is_blockwise,
-      int src_group_size, bool has_zero_point, bool has_bias,
-      int wide_sync_mode, bool use_wave32_red, const ml_drift::int3& wg) {
+      int src_group_size, int blockwise_sub_splits, bool has_zero_point,
+      bool has_bias, int wide_sync_mode, bool use_wave32_red,
+      const ml_drift::int3& wg) {
     const int num_accs = seq_len * outs_per_thread;
     const bool wg_reduction = wg.y > 1;
     const bool split_even_odd = storage_type == ml_drift::DataType::kUint4;
@@ -979,17 +1072,32 @@ class MetalDecodeQuantizedFc : public ml_drift::GPUOperation {
     const std::string y_start = wg_reduction ? "tid_y" : "0";
     const std::string y_step = wg_reduction ? "WG_SIZE_Y" : "1";
     if (is_blockwise) {
+      const int sub_slices = src_group_size / blockwise_sub_splits;
       const int eff_unroll =
-          (src_group_size % k_unroll == 0 &&
-           (src_group_size <= chunk_slices || chunk_slices % k_unroll == 0))
+          (sub_slices % k_unroll == 0 &&
+           (sub_slices <= chunk_slices || chunk_slices % k_unroll == 0))
               ? k_unroll
               : 1;
-      absl::StrAppend(&c, "  for (int g = ", y_start,
-                      "; g < args.src_groups; g += ", y_step, ") {\n");
-      absl::StrAppend(&c, "    int base_src_s = g * ", src_group_size, ";\n");
+      if (blockwise_sub_splits > 1) {
+        absl::StrAppend(&c, "  int total_y_tasks = args.src_groups * ",
+                        blockwise_sub_splits, ";\n");
+        absl::StrAppend(&c, "  for (int y_task = ", y_start,
+                        "; y_task < total_y_tasks; y_task += ", y_step,
+                        ") {\n");
+        absl::StrAppend(&c, "    int g = y_task / ", blockwise_sub_splits,
+                        ";\n");
+        absl::StrAppend(&c, "    int sub = y_task % ", blockwise_sub_splits,
+                        ";\n");
+        absl::StrAppend(&c, "    int base_src_s = g * ", src_group_size,
+                        " + sub * ", sub_slices, ";\n");
+      } else {
+        absl::StrAppend(&c, "  for (int g = ", y_start,
+                        "; g < args.src_groups; g += ", y_step, ") {\n");
+        absl::StrAppend(&c, "    int base_src_s = g * ", src_group_size, ";\n");
+      }
       absl::StrAppend(&c, "    int linear_idx = base_src_s * ", row_stride_expr,
                       " + ", col_base_expr, ";\n");
-      if (src_group_size <= chunk_slices) {
+      if (sub_slices <= chunk_slices) {
         AppendAccumulatorDecls(num_accs, split_even_odd, zero_val, "    ",
                                "bacc", &c);
         if (track_x_sum) {
@@ -998,7 +1106,7 @@ class MetalDecodeQuantizedFc : public ml_drift::GPUOperation {
                             " = ", zero_val, ";\n");
           }
         }
-        absl::StrAppend(&c, "    for (int k = 0; k < ", src_group_size,
+        absl::StrAppend(&c, "    for (int k = 0; k < ", sub_slices,
                         "; k += ", eff_unroll, ") {\n");
         c += "      int src_s = base_src_s + k;\n";
         AppendWeightSteps(step_cfg, eff_unroll, "bacc", "bx_sum", "src_s", "1",
@@ -1020,7 +1128,7 @@ class MetalDecodeQuantizedFc : public ml_drift::GPUOperation {
           c += "    ucl::SyncThreads<WorkGroup, None>();\n";
         }
       } else {
-        absl::StrAppend(&c, "    for (int k0 = 0; k0 < ", src_group_size,
+        absl::StrAppend(&c, "    for (int k0 = 0; k0 < ", sub_slices,
                         "; k0 += ", chunk_slices, ") {\n");
         AppendAccumulatorDecls(num_accs, split_even_odd, zero_val, "      ",
                                "bacc", &c);
@@ -1031,7 +1139,7 @@ class MetalDecodeQuantizedFc : public ml_drift::GPUOperation {
           }
         }
         absl::StrAppend(&c, "      int k_end = min(k0 + ", chunk_slices, ", ",
-                        src_group_size, ");\n");
+                        sub_slices, ");\n");
         absl::StrAppend(
             &c, "      for (int k = k0; k < k_end; k += ", eff_unroll, ") {\n");
         c += "        int src_s = base_src_s + k;\n";

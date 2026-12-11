@@ -905,6 +905,124 @@ cc_test(
 )
 
 cc_library(
+    name = "router_topk",
+    srcs = ["router_topk.cc"],
+    hdrs = ["router_topk.h"],
+    deps = [
+        ":moe_experts_parser",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:gpu_info",
+        "@ml_drift//ml_drift/common:gpu_model_builder",
+        "@ml_drift//ml_drift/common:kernel_info",
+        "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common:operations",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common:types",
+        "@ml_drift//ml_drift/common/task:gpu_operation",
+        "@ml_drift//ml_drift/common/task:tuning_type",
+    ],
+)
+
+cc_library(
+    name = "router_topk_test_graph",
+    testonly = True,
+    hdrs = ["router_topk_test_graph.h"],
+    deps = [
+        ":litert_op_selector",
+        ":moe_experts_parser",
+        ":router_topk",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:gpu_info",
+        "@ml_drift//ml_drift/common:gpu_model",
+        "@ml_drift//ml_drift/common:gpu_model_util",
+        "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common:operations",
+        "@ml_drift//ml_drift/common:shape",
+    ],
+)
+
+cc_test(
+    name = "router_topk_test",
+    srcs = ["router_topk_test.cc"],
+    deps = [
+        ":custom_transformations",
+        ":router_topk",
+        ":router_topk_test_graph",
+        "//ml_drift_delegate/delegate:delegate_options",
+        "//ml_drift_delegate/tflite:model_builder",
+        "//ml_drift_delegate/tflite:object_reader",
+        "//ml_drift_delegate/tflite:stub_tflite_context",
+        "//tflite:builtin_ops",
+        "//tflite/c:common",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_googletest//:gtest_main",
+        "@ml_drift//ml_drift/common:gpu_info",
+        "@ml_drift//ml_drift/common:gpu_model",
+        "@ml_drift//ml_drift/common:kernel_info",
+        "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common:operations",
+        "@ml_drift//ml_drift/common:precision",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common/task:gpu_operation",
+        "@ml_drift//ml_drift/common/task:tensor_desc",
+        "@ml_drift//ml_drift/common/task:tuning_type",
+        "@ml_drift//ml_drift/common/transformations:model_transformations",
+    ],
+)
+
+objc_library(
+    name = "router_topk_metal_test_lib",
+    testonly = True,
+    srcs = ["router_topk_metal_test.mm"],
+    sdk_frameworks = ["Metal"],  # copybara:comment
+    tags = [
+        "manual",
+        "nobuilder",
+        "notap",
+    ],
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [
+        ":router_topk_test_graph",
+        "@com_google_googletest//:gtest",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        # Dependency placeholder: apple_frameworks Metal,
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:model_hints",
+        "@ml_drift//ml_drift/common:precision",
+        "@ml_drift//ml_drift/common:tensor",
+        "@ml_drift//ml_drift/common/task:tensor_desc",
+        "@ml_drift//ml_drift/metal:environment",
+        "@ml_drift//ml_drift/metal:inference_context",
+        "@ml_drift//ml_drift/metal:inference_context_cc_fbs",
+        "@ml_drift//ml_drift/metal:metal_spatial_tensor",
+    ],
+    alwayslink = True,
+)
+
+cc_test(
+    name = "router_topk_metal_test",
+    tags = [
+        "mac",
+        "manual",
+        "nobuilder",
+        "notap",
+        "nozapfhahn",
+    ],
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [
+        ":router_topk_metal_test_lib",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "fp32_sin_cos_kernel",
     srcs = ["fp32_sin_cos_kernel.cc"],
     hdrs = ["fp32_sin_cos_kernel.h"],
@@ -1050,17 +1168,115 @@ cc_library(
     srcs = ["custom_transformations.cc"],
     hdrs = ["custom_transformations.h"],
     deps = [
+        ":decode_reshapes",
         ":fuse_fp32_sin_cos",
         ":fuse_qkv_norm_rope",
         ":fuse_sdpa_transposed_reshape",
         ":fuse_short_conv_step",
         ":fuse_split_sdpa_cache_update",
+        ":router_topk",
         "//ml_drift_delegate/delegate:delegate_options",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@ml_drift//ml_drift/common:gpu_info",
         "@ml_drift//ml_drift/common:ir_model",
         "@ml_drift//ml_drift/common:model",
+    ],
+)
+
+cc_library(
+    name = "decode_reshapes",
+    srcs = ["decode_reshapes.cc"],
+    hdrs = ["decode_reshapes.h"],
+    deps = [
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:gpu_info",
+        "@ml_drift//ml_drift/common:gpu_model_builder",
+        "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common:operations",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common/kernels:top_k",
+        "@ml_drift//ml_drift/common/task:gpu_operation",
+        "@ml_drift//ml_drift/common/task:tensor_desc",
+    ],
+)
+
+cc_library(
+    name = "decode_reshapes_test_graph",
+    testonly = True,
+    hdrs = ["decode_reshapes_test_graph.h"],
+    deps = [
+        ":custom_transformations",
+        ":litert_op_selector",
+        "//ml_drift_delegate/delegate:delegate_options",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:gpu_info",
+        "@ml_drift//ml_drift/common:gpu_model",
+        "@ml_drift//ml_drift/common:gpu_model_util",
+        "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common:operations",
+        "@ml_drift//ml_drift/common:shape",
+    ],
+)
+
+cc_test(
+    name = "decode_reshapes_test",
+    srcs = ["decode_reshapes_test.cc"],
+    deps = [
+        ":decode_reshapes",
+        ":decode_reshapes_test_graph",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_googletest//:gtest_main",
+        "@ml_drift//ml_drift/common:gpu_info",
+        "@ml_drift//ml_drift/common:gpu_model",
+        "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common:operations",
+        "@ml_drift//ml_drift/common:precision",
+        "@ml_drift//ml_drift/common/task:tensor_desc",
+    ],
+)
+
+objc_library(
+    name = "decode_reshapes_metal_test_lib",
+    testonly = True,
+    srcs = ["decode_reshapes_metal_test.mm"],
+    sdk_frameworks = ["Metal"],  # copybara:comment
+    tags = [
+        "manual",
+        "nobuilder",
+        "notap",
+    ],
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [
+        ":decode_reshapes_test_graph",
+        "@com_google_googletest//:gtest",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        # Dependency placeholder: apple_frameworks Metal,
+        "@ml_drift//ml_drift/common:tensor",
+        "@ml_drift//ml_drift/metal:environment",
+        "@ml_drift//ml_drift/metal:inference_context",
+    ],
+    alwayslink = True,
+)
+
+cc_test(
+    name = "decode_reshapes_metal_test",
+    tags = [
+        "mac",
+        "manual",
+        "nobuilder",
+        "notap",
+        "nozapfhahn",
+    ],
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [
+        ":decode_reshapes_metal_test_lib",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 
@@ -2105,6 +2321,7 @@ cc_library(
         ":add_values_to_cache_parser",
         ":block_ffw_kernel",
         ":block_ffw_parser",
+        ":decode_reshapes",
         ":fp32_sin_cos_kernel",
         ":fused_sdpa_cache_update_kernel",
         ":fused_sdpa_cache_update_parser",
@@ -2121,6 +2338,7 @@ cc_library(
         ":qkv_norm_rope_parser",
         ":qsa_indexer_update_kernel",
         ":qsa_indexer_update_parser",
+        ":router_topk",
         ":runtime_batched_matmul_kernel",
         ":runtime_batched_matmul_parser",
         ":sdpa_kernel",

@@ -52,6 +52,7 @@ limitations under the License.
 #include "ml_drift/common/task/weights_layout.h"  // from @ml_drift
 #include "ml_drift/common/tensor.h"  // from @ml_drift
 #include "ml_drift/common/types.h"  // from @ml_drift
+#include "ml_drift/common/util.h"  // from @ml_drift
 #include "tensor/arithmetic.h"
 #include "tensor/backends/ml_drift/arithmetic_ml_drift.h"
 #include "tensor/backends/ml_drift/metal_decode_quantized_fc.h"
@@ -2136,6 +2137,276 @@ TEST(MetalDecodeQuantizedFcNumericalTest,
     EXPECT_EQ(wg.y & (wg.y - 1), 0) << "wg.y=" << wg.y;
     EXPECT_THAT(model.nodes[0].gpu_operation->code_,
                 testing::HasSubstr("simd_shuffle_xor"));
+  }
+}
+
+TEST(MetalDecodeQuantizedFcNumericalTest,
+     AppleM5MaxNarrowShapesOccupancyAndSubSplitsLowering) {
+  ml_drift::GpuInfo m5_max;
+  m5_max.gpu_api = ml_drift::GpuApi::kMetal;
+  m5_max.vendor = ml_drift::GpuVendor::kApple;
+  m5_max.apple_info = ml_drift::AppleInfo("apple m5 max");
+  m5_max.metal_info.language_version =
+      ml_drift::MetalLanguageVersion::kMetal4_0;
+  m5_max.metal_info.is_simulator = false;
+  ASSERT_GE(m5_max.GetComputeUnitsCount(), 32);
+
+  auto inspect_shape =
+      [&](int out_ch, int in_ch, int block_size, int num_tokens,
+          const ml_drift::GpuInfo* custom_gpu =
+              nullptr) -> std::pair<ml_drift::int3, std::string> {
+    ml_drift::GpuModelBuilder builder(
+        custom_gpu != nullptr ? *custom_gpu : m5_max, ml_drift::ModelHints(),
+        ml_drift::CalculationsPrecision::kF16,
+        ml_drift::TensorStorageType::kBuffer);
+    auto src = builder.AddTensor(ml_drift::BHWC(1, 1, num_tokens, in_ch),
+                                 ml_drift::DataType::kFloat16);
+    const int dst_slices = ml_drift::DivideRoundUp(out_ch, 4);
+    const int src_groups = in_ch / block_size;
+    ml_drift::TensorDescriptor w_td(ml_drift::DataType::kUint4,
+                                    ml_drift::TensorStorageType::kBuffer,
+                                    ml_drift::Layout::kLinear);
+    w_td.SetBHWDCShape(ml_drift::BHWDC(1, 1, 1, 1, dst_slices * 4 * in_ch / 2));
+    auto w_handle = builder.AddConstantTensor(std::move(w_td));
+    ml_drift::TensorDescriptor s_td(ml_drift::DataType::kFloat16,
+                                    ml_drift::TensorStorageType::kBuffer,
+                                    ml_drift::Layout::kHWC);
+    s_td.SetBHWCShape(ml_drift::BHWC(1, 1, src_groups, out_ch));
+    auto s_handle = builder.AddConstantTensor(std::move(s_td));
+    ml_drift::GpuModelBuilder::Weights weights;
+    weights.weights = w_handle;
+    weights.desc.type = ml_drift::DataType::kUint4;
+    weights.desc.layout = ml_drift::WeightsLayout::kOSpatialIOGroupI4O4;
+    weights.desc.output_group_size = dst_slices;
+    weights.shape = ml_drift::OHWI(out_ch, 1, 1, in_ch);
+    weights.scale_zp_shape = ml_drift::OHWI(out_ch, 1, 1, src_groups);
+    weights.scale = s_handle;
+    auto out = TryAddMetalDecodeQuantizedFullyConnected(&builder, src, weights,
+                                                        nullptr, "narrow_fc");
+    EXPECT_TRUE(out.has_value());
+    if (!out.has_value()) return {ml_drift::int3(0, 0, 0), ""};
+    ml_drift::GpuModel model;
+    EXPECT_THAT(builder.GetGpuModel({src.id}, {out->id}, &model), IsOk());
+    EXPECT_EQ(model.nodes.size(), 1);
+    if (model.nodes.empty() || model.nodes[0].gpu_operation == nullptr) {
+      return {ml_drift::int3(0, 0, 0), ""};
+    }
+    return {model.nodes[0].gpu_operation->work_group_size_,
+            model.nodes[0].gpu_operation->code_};
+  };
+
+  // Shared_down [2048, 512] b32 (`x_tasks=512, src_groups=16`): intra-group
+  // sub-splitting fills all 256 threads/WG (`wg_y = 32`).
+  {
+    auto [wg, code] = inspect_shape(2048, 512, 32, /*num_tokens=*/1);
+    EXPECT_EQ(wg.x * wg.y, 256);
+    EXPECT_GE(wg.y, 32);
+    EXPECT_THAT(code, testing::HasSubstr("total_y_tasks"));
+  }
+  // HC_mix_up [8192, 256] b32 (`x_tasks=2048, src_groups=8`): intra-group
+  // sub-splitting doubles occupancy to 256 threads/WG (`wg = 16x16`).
+  {
+    auto [wg, code] = inspect_shape(8192, 256, 32, /*num_tokens=*/1);
+    EXPECT_EQ(wg.x, 16);
+    EXPECT_EQ(wg.y, 16);
+    EXPECT_THAT(code, testing::HasSubstr("total_y_tasks"));
+  }
+  // HC_down [260, 8192] b32 (`x_tasks=65, src_groups=256`): narrows `wg_x` to
+  // 1 so all 40 CUs are saturated (65 WGs instead of 17-33) with Wave32.
+  {
+    auto [wg, code] = inspect_shape(260, 8192, 32, /*num_tokens=*/1);
+    EXPECT_EQ(wg.x, 1);
+    EXPECT_EQ(wg.y, 256);
+    EXPECT_THAT(code, testing::HasSubstr("simd_shuffle_xor"));
+  }
+  // Unstacked Shared_gate_up [512, 2048] b32 (`x_tasks=128, src_groups=64`):
+  // sub-splits to saturate >= 40 CUs (`wg_x <= 2`, `>= 64` WGs).
+  {
+    auto [wg, code] = inspect_shape(512, 2048, 32, /*num_tokens=*/1);
+    EXPECT_LE(wg.x, 2);
+    EXPECT_EQ(wg.x * wg.y, 256);
+    EXPECT_GE(ml_drift::DivideRoundUp(128, wg.x), 64);
+  }
+  // DFlash 2 W=5 batched verify lowers directly into MetalDecodeQuantizedFc
+  // with `wg.y <= 128`.
+  {
+    auto [wg, code] = inspect_shape(2048, 512, 32, /*num_tokens=*/5);
+    EXPECT_GT(wg.x * wg.y, 0);
+    EXPECT_LE(wg.y, 128);
+    EXPECT_THAT(code, testing::HasSubstr("_t4"));
+  }
+  // Mobile Apple GPU (`cu < 16`) narrow-N case exercises `wg_x` halving.
+  {
+    ml_drift::GpuInfo mobile_apple = m5_max;
+    mobile_apple.apple_info.SetComputeUnits(6);
+    auto [wg, code] =
+        inspect_shape(32, 2048, 32, /*num_tokens=*/1, &mobile_apple);
+    EXPECT_LE(wg.x, 4);
+    EXPECT_GT(wg.y, 0);
+  }
+  // iOS Simulator disables Wave32 shuffle reduction.
+  {
+    ml_drift::GpuInfo apple_sim = m5_max;
+    apple_sim.metal_info.is_simulator = true;
+    auto [wg, code] =
+        inspect_shape(260, 8192, 32, /*num_tokens=*/1, &apple_sim);
+    EXPECT_GT(wg.x * wg.y, 0);
+    EXPECT_THAT(code, testing::Not(testing::HasSubstr("simd_shuffle_xor")));
+  }
+}
+
+TEST(MetalDecodeQuantizedFcNumericalTest,
+     SubSplitsNarrowW5AndBroadcastMulAddEpilogueMatchReference) {
+  ScopedEnvOverride force_on("LRT_METAL_DECODE_FC", "1");
+
+  struct ShapeCase {
+    int num_tokens;
+    int out_ch;
+    int in_ch;
+    int block_size;
+    const char* sub_splits;
+    const char* wg_x;
+    const char* wg_y;
+    bool fuse_gate_and_residual;
+    bool with_zp;
+  };
+  const ShapeCase kCases[] = {
+      // Shared_down-style blockwise INT4 with sub_splits=2 + fused broadcast
+      // Mul(gate) + residual Add(routed).
+      {1, 128, 128, 32, "2", "4", "8", /*fuse_gate_and_residual=*/true,
+       /*with_zp=*/false},
+      // HC_mix_up-style short-K blockwise INT4 with sub_splits=4.
+      {1, 128, 64, 32, "4", "4", "8", /*fuse_gate_and_residual=*/false,
+       /*with_zp=*/false},
+      // HC_down-style narrow N (`x_tasks=17`, `wg_x=1`).
+      {1, 68, 256, 32, "1", "1", "8", /*fuse_gate_and_residual=*/false,
+       /*with_zp=*/false},
+      // DFlash 2 W=5 batched verify (`seq_len=5`) with fused epilogue.
+      {5, 64, 128, 32, "1", "4", "4", /*fuse_gate_and_residual=*/true,
+       /*with_zp=*/false},
+      // Coarse block (`block_size=128`, `sub_slices > chunk_slices`) with
+      // `sub_splits=2` and non-zero affine zero-points.
+      {1, 64, 256, 128, "2", "4", "4", /*fuse_gate_and_residual=*/false,
+       /*with_zp=*/true},
+  };
+
+  for (const ShapeCase& c : kCases) {
+    SCOPED_TRACE(absl::StrCat("T=", c.num_tokens, " N=", c.out_ch,
+                              " K=", c.in_ch, " sub=", c.sub_splits,
+                              " fused=", c.fuse_gate_and_residual));
+    ScopedEnvOverride env_sub("LRT_METAL_DECODE_FC_SUBSPLITS", c.sub_splits);
+    ScopedEnvOverride env_wgx("LRT_METAL_DECODE_FC_WG_X", c.wg_x);
+    ScopedEnvOverride env_wgy("LRT_METAL_DECODE_FC_WG_Y", c.wg_y);
+
+    MlDriftTestBackendBridge bridge(ml_drift::CalculationsPrecision::kF16);
+    ASSERT_THAT(bridge.Initialize(), IsOk());
+
+    std::vector<float> x_vals(c.num_tokens * c.in_ch);
+    for (int i = 0; i < static_cast<int>(x_vals.size()); ++i) {
+      x_vals[i] = 0.25f * std::sin(0.17f * static_cast<float>(i + 1));
+    }
+    const int num_blocks = c.in_ch / c.block_size;
+    std::vector<float> scales(c.out_ch * num_blocks);
+    for (int i = 0; i < static_cast<int>(scales.size()); ++i) {
+      scales[i] = 0.02f + 0.01f * static_cast<float>(i % 7);
+    }
+    std::vector<int8_t> q_signed(c.out_ch * c.in_ch);
+    for (int i = 0; i < static_cast<int>(q_signed.size()); ++i) {
+      q_signed[i] = static_cast<int8_t>((i * 11 + 3) % 15 - 7);
+    }
+    std::vector<int4_t> packed(c.out_ch * c.in_ch / 2);
+    for (size_t i = 0; i < packed.size(); ++i) {
+      packed[i] = int4_t{q_signed[2 * i], q_signed[2 * i + 1]};
+    }
+    std::vector<int64_t> zps;
+    if (c.with_zp) {
+      zps.resize(c.out_ch * num_blocks);
+      for (int i = 0; i < static_cast<int>(zps.size()); ++i) {
+        zps[i] = (i % 5) - 2;
+      }
+    }
+    auto quant = std::make_shared<BlockwiseQuantization>(
+        scales, c.with_zp ? ZeroPoints(zps) : ZeroPoints{}, c.block_size,
+        /*quantized_dimension=*/0);
+    TensorMLD x({.name = "x",
+                 .type = Type::kFP32,
+                 .shape = {1, c.num_tokens, c.in_ch}});
+    TensorMLD w({.name = "w_i4",
+                 .type = Type::kI4,
+                 .shape = {c.out_ch, c.in_ch},
+                 .buffer = packed,
+                 .quantization = quant});
+    TensorMLD routed({.name = "routed",
+                      .type = Type::kFP32,
+                      .shape = {1, c.num_tokens, c.out_ch}});
+    TensorMLD gate(
+        {.name = "gate", .type = Type::kFP32, .shape = {1, c.num_tokens, 1}});
+    TensorMLD y = FullyConnected(x, w);
+    std::vector<TensorHandle> inputs = {TensorHandle(x)};
+    std::vector<float> routed_vals(c.num_tokens * c.out_ch);
+    std::vector<float> gate_vals(c.num_tokens);
+    if (c.fuse_gate_and_residual) {
+      for (int i = 0; i < static_cast<int>(routed_vals.size()); ++i) {
+        routed_vals[i] = 0.5f * std::cos(0.13f * static_cast<float>(i + 1));
+      }
+      for (int t = 0; t < c.num_tokens; ++t) {
+        gate_vals[t] = 0.35f + 0.1f * static_cast<float>(t);
+      }
+      y = Add(routed, Mul(y, gate));
+      inputs = {TensorHandle(routed), TensorHandle(gate), TensorHandle(x)};
+    }
+    ASSERT_THAT(bridge.BuildGraph(inputs, {TensorHandle(y)}), IsOk());
+    EXPECT_THAT(bridge.node_names(),
+                testing::Contains(testing::HasSubstr("_metal_decode")));
+    if (c.fuse_gate_and_residual) {
+      EXPECT_EQ(bridge.node_names().size(), 1);
+    }
+    ASSERT_THAT(
+        bridge.SetInput(TensorHandle(x),
+                        absl::MakeConstSpan(
+                            reinterpret_cast<const std::byte*>(x_vals.data()),
+                            x_vals.size() * sizeof(float))),
+        IsOk());
+    if (c.fuse_gate_and_residual) {
+      ASSERT_THAT(bridge.SetInput(
+                      TensorHandle(routed),
+                      absl::MakeConstSpan(reinterpret_cast<const std::byte*>(
+                                              routed_vals.data()),
+                                          routed_vals.size() * sizeof(float))),
+                  IsOk());
+      ASSERT_THAT(bridge.SetInput(
+                      TensorHandle(gate),
+                      absl::MakeConstSpan(
+                          reinterpret_cast<const std::byte*>(gate_vals.data()),
+                          gate_vals.size() * sizeof(float))),
+                  IsOk());
+    }
+    ASSERT_THAT(bridge.Execute(), IsOk());
+    std::vector<float> got(c.num_tokens * c.out_ch);
+    ASSERT_THAT(bridge.GetOutput(
+                    TensorHandle(y),
+                    absl::MakeSpan(reinterpret_cast<std::byte*>(got.data()),
+                                   got.size() * sizeof(float))),
+                IsOk());
+    for (int t = 0; t < c.num_tokens; ++t) {
+      for (int o = 0; o < c.out_ch; ++o) {
+        double ref = 0.0;
+        for (int k = 0; k < c.in_ch; ++k) {
+          const int b = k / c.block_size;
+          const int zp =
+              c.with_zp ? static_cast<int>(zps[o * num_blocks + b]) : 0;
+          ref += static_cast<double>(x_vals[t * c.in_ch + k]) *
+                 static_cast<double>(q_signed[o * c.in_ch + k] - zp) *
+                 static_cast<double>(scales[o * num_blocks + b]);
+        }
+        if (c.fuse_gate_and_residual) {
+          ref = ref * static_cast<double>(gate_vals[t]) +
+                static_cast<double>(routed_vals[t * c.out_ch + o]);
+        }
+        EXPECT_NEAR(got[t * c.out_ch + o], static_cast<float>(ref), 2e-2f)
+            << "t=" << t << " o=" << o;
+      }
+    }
   }
 }
 
