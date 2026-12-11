@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -323,6 +324,110 @@ std::vector<T> RotateOnDevice(const std::vector<T>& input, T guard,
   EXPECT_EQ(touched_guards, 0u);
   return std::vector<T>(got.begin() + hidden_dim,
                         got.begin() + hidden_dim + input.size());
+}
+
+// Runs before any other launch, so a fresh process takes its first launch of
+// a rotation kernel while a stream captures under cudaStreamCaptureModeGlobal:
+// a launch that needed a host-side step the capture forbids would fail here.
+// The captured graph copies a source into the hidden rows and rotates them in
+// place, and every replay gives the bits of the host reference for what the
+// source holds at that replay, so nothing of one replay reaches the next.
+TEST(MoeHiddenRotationTest, CapturedLaunchesReplayBitExact) {
+  const RestoreRotationKernels restore;
+  // A decode step's rows, an odd shape, and a row too wide for one launch.
+  const std::vector<ShapeCase> cases = {
+      {8, 32, 16},
+      {3, 8, 12},
+      {2, 32, kLiteRtNvidiaMoeHiddenRotationFusedMaxDim / 32 + 1},
+  };
+  constexpr int kReplays = 3;
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  for (const ShapeCase& c : cases) {
+    const int32_t hidden_dim = c.d * c.m;
+    const size_t count = static_cast<size_t>(c.rows) * hidden_dim;
+    const std::vector<float> q2 =
+        MakeRandomFloats(static_cast<size_t>(c.d) * c.d, 610 + c.d + c.m);
+    const std::vector<float> q1 =
+        MakeRandomFloats(static_cast<size_t>(c.m) * c.m, 650 + c.d + c.m);
+    auto d_q2 = UploadCuda(q2);
+    auto d_q1 = UploadCuda(q1);
+    for (int32_t type :
+         {kLiteRtNvidiaMoeHiddenFp32, kLiteRtNvidiaMoeHiddenBf16}) {
+      const bool fp32 = type == kLiteRtNvidiaMoeHiddenFp32;
+      const size_t bytes = count * (fp32 ? sizeof(float) : sizeof(uint16_t));
+      for (int32_t mode : {1, 0}) {
+        SCOPED_TRACE(testing::Message()
+                     << "rows=" << c.rows << " d=" << c.d << " m=" << c.m
+                     << " fp32=" << fp32 << " mode=" << mode);
+        LiteRtNvidiaSetMoeHiddenRotationFusedForTest(mode);
+        auto d_source = AllocateCuda(bytes);
+        auto d_hidden = AllocateCuda(bytes);
+        ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal),
+                  cudaSuccess);
+        const cudaError_t copy_status =
+            cudaMemcpyAsync(d_hidden.get(), d_source.get(), bytes,
+                            cudaMemcpyDeviceToDevice, stream);
+        const cudaError_t launch_status = LiteRtNvidiaLaunchMoeHiddenRotation(
+            d_hidden.get(), type, c.rows, hidden_dim, c.d,
+            static_cast<const float*>(d_q2.get()),
+            static_cast<const float*>(d_q1.get()), stream);
+        cudaGraph_t graph = nullptr;
+        ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+        ASSERT_EQ(copy_status, cudaSuccess);
+        ASSERT_EQ(launch_status, cudaSuccess);
+        cudaGraphExec_t exec = nullptr;
+        ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+        for (int replay = 0; replay < kReplays; ++replay) {
+          const std::vector<float> values =
+              MakeRandomFloats(count, 690 + c.rows + c.d + 7 * replay);
+          if (fp32) {
+            ASSERT_EQ(cudaMemcpy(d_source.get(), values.data(), bytes,
+                                 cudaMemcpyHostToDevice),
+                      cudaSuccess);
+            ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+            ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+            std::vector<float> got(count);
+            ASSERT_EQ(cudaMemcpy(got.data(), d_hidden.get(), bytes,
+                                 cudaMemcpyDeviceToHost),
+                      cudaSuccess);
+            std::vector<float> expected = values;
+            ref::RotateHiddenFp32(expected.data(), c.rows, hidden_dim, c.d,
+                                  q2.data(), q1.data());
+            for (size_t i = 0; i < count; ++i) {
+              ASSERT_EQ(FloatBits(got[i]), FloatBits(expected[i]))
+                  << "replay=" << replay << " idx=" << i;
+            }
+          } else {
+            std::vector<uint16_t> input(count);
+            for (size_t i = 0; i < count; ++i) {
+              input[i] = ref::FloatToBf16Bits(values[i]);
+            }
+            ASSERT_EQ(cudaMemcpy(d_source.get(), input.data(), bytes,
+                                 cudaMemcpyHostToDevice),
+                      cudaSuccess);
+            ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+            ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+            std::vector<uint16_t> got(count);
+            ASSERT_EQ(cudaMemcpy(got.data(), d_hidden.get(), bytes,
+                                 cudaMemcpyDeviceToHost),
+                      cudaSuccess);
+            std::vector<uint16_t> expected = input;
+            ref::RotateHiddenBf16AsLaunched(expected.data(), c.rows, hidden_dim,
+                                            c.d, q2.data(), q1.data(),
+                                            mode != 0);
+            for (size_t i = 0; i < count; ++i) {
+              ASSERT_EQ(got[i], expected[i])
+                  << "replay=" << replay << " idx=" << i;
+            }
+          }
+        }
+        EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+        EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+      }
+    }
+  }
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
 
 // One launch and one launch per stage both give an FP32 row the bits of the
@@ -997,6 +1102,141 @@ TEST(MoeHiddenRotationTest, Int4MoeHooksDecodeVerifyAndPrefill) {
     }
     EXPECT_GT(max_diff_unrot, tol);
   }
+}
+
+// The rows a rotation benchmark rotates: a decode step's routed pairs (FP32)
+// or a prefill chunk's (BF16).
+struct TimingCase {
+  const char* label;
+  int32_t type;
+  ShapeCase shape;
+};
+
+// Enqueues `launches` in-place rotations of `hidden` on `stream`.
+cudaError_t EnqueueRotations(void* hidden, const TimingCase& t,
+                             const float* d_q2, const float* d_q1, int launches,
+                             cudaStream_t stream) {
+  for (int i = 0; i < launches; ++i) {
+    const cudaError_t status = LiteRtNvidiaLaunchMoeHiddenRotation(
+        hidden, t.type, t.shape.rows, t.shape.d * t.shape.m, t.shape.d, d_q2,
+        d_q1, stream);
+    if (status != cudaSuccess) return status;
+  }
+  return cudaSuccess;
+}
+
+// Microseconds per rotation launch (both stages), enqueued back to back on a
+// stream and replayed from a CUDA graph, for a decode step's rows (FP32) and
+// a prefill chunk's (BF16), with the stages in one launch and in a launch
+// each. The matrices are orthogonal, so the rows stay bounded over the
+// launches. MOE_HIDDEN_ROTATION_BENCH_SHAPE=rows,d,m adds a case of each type.
+TEST(MoeHiddenRotationTest, TimesRotationLaunches) {
+  if (std::getenv("MOE_HIDDEN_ROTATION_TIMING") == nullptr) {
+    GTEST_SKIP() << "Set MOE_HIDDEN_ROTATION_TIMING=1.";
+  }
+  const RestoreRotationKernels restore;
+  std::vector<TimingCase> cases = {
+      {"decode", kLiteRtNvidiaMoeHiddenFp32, {1, 32, 16}},
+      {"decode", kLiteRtNvidiaMoeHiddenFp32, {8, 32, 16}},
+      {"decode", kLiteRtNvidiaMoeHiddenFp32, {8, 64, 8}},
+      {"decode", kLiteRtNvidiaMoeHiddenFp32, {8, 16, 32}},
+      {"decode", kLiteRtNvidiaMoeHiddenFp32, {8, 64, 32}},
+      {"prefill", kLiteRtNvidiaMoeHiddenBf16, {1024, 32, 16}},
+      {"prefill", kLiteRtNvidiaMoeHiddenBf16, {8192, 32, 16}},
+      {"prefill", kLiteRtNvidiaMoeHiddenBf16, {8192, 64, 8}},
+      {"prefill", kLiteRtNvidiaMoeHiddenBf16, {8192, 16, 32}},
+  };
+  if (const char* text = std::getenv("MOE_HIDDEN_ROTATION_BENCH_SHAPE")) {
+    ShapeCase custom = {};
+    ASSERT_EQ(std::sscanf(text, "%d,%d,%d", &custom.rows, &custom.d, &custom.m),
+              3)
+        << "MOE_HIDDEN_ROTATION_BENCH_SHAPE=rows,d,m";
+    ASSERT_GT(custom.rows, 0);
+    ASSERT_GT(custom.m, 0);
+    ASSERT_TRUE(
+        LiteRtNvidiaMoeHiddenRotationSupports(custom.d * custom.m, custom.d));
+    cases.push_back({"custom", kLiteRtNvidiaMoeHiddenFp32, custom});
+    cases.push_back({"custom", kLiteRtNvidiaMoeHiddenBf16, custom});
+  }
+  constexpr int kPasses = 3;
+  constexpr int kGraphLaunches = 10;
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  cudaEvent_t start;
+  cudaEvent_t stop;
+  ASSERT_EQ(cudaEventCreate(&start), cudaSuccess);
+  ASSERT_EQ(cudaEventCreate(&stop), cudaSuccess);
+  for (const TimingCase& t : cases) {
+    const ShapeCase& c = t.shape;
+    const bool fp32 = t.type == kLiteRtNvidiaMoeHiddenFp32;
+    const size_t count = static_cast<size_t>(c.rows) * c.d * c.m;
+    auto d_q2 = UploadCuda(MakeOrthogonal(c.d, 710 + c.d));
+    auto d_q1 = UploadCuda(MakeOrthogonal(c.m, 750 + c.m));
+    const auto* q2 = static_cast<const float*>(d_q2.get());
+    const auto* q1 = static_cast<const float*>(d_q1.get());
+    const std::vector<float> values = MakeRandomFloats(count, 790 + c.rows);
+    CudaPtr d_hidden;
+    if (fp32) {
+      d_hidden = UploadCuda(values);
+    } else {
+      std::vector<uint16_t> bits(count);
+      for (size_t i = 0; i < count; ++i) {
+        bits[i] = ref::FloatToBf16Bits(values[i]);
+      }
+      d_hidden = UploadCuda(bits);
+    }
+    // Fewer launches of a prefill chunk's rows, a multiple of a graph's.
+    const int launches = c.rows >= 1024 ? 20 : 200;
+    const int replays = launches / kGraphLaunches;
+    for (int32_t mode : {1, 0}) {
+      LiteRtNvidiaSetMoeHiddenRotationFusedForTest(mode);
+      float direct_ms = 0.0f;
+      for (int pass = 0; pass < kPasses; ++pass) {
+        ASSERT_EQ(cudaEventRecord(start, stream), cudaSuccess);
+        ASSERT_EQ(EnqueueRotations(d_hidden.get(), t, q2, q1, launches, stream),
+                  cudaSuccess);
+        ASSERT_EQ(cudaEventRecord(stop, stream), cudaSuccess);
+        ASSERT_EQ(cudaEventSynchronize(stop), cudaSuccess);
+        float ms = 0.0f;
+        ASSERT_EQ(cudaEventElapsedTime(&ms, start, stop), cudaSuccess);
+        if (pass == 0 || ms < direct_ms) direct_ms = ms;
+      }
+      ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal),
+                cudaSuccess);
+      const cudaError_t capture_status =
+          EnqueueRotations(d_hidden.get(), t, q2, q1, kGraphLaunches, stream);
+      cudaGraph_t graph = nullptr;
+      ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+      ASSERT_EQ(capture_status, cudaSuccess);
+      cudaGraphExec_t exec = nullptr;
+      ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+      ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);  // warm-up
+      float graph_ms = 0.0f;
+      for (int pass = 0; pass < kPasses; ++pass) {
+        ASSERT_EQ(cudaEventRecord(start, stream), cudaSuccess);
+        for (int i = 0; i < replays; ++i) {
+          ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+        }
+        ASSERT_EQ(cudaEventRecord(stop, stream), cudaSuccess);
+        ASSERT_EQ(cudaEventSynchronize(stop), cudaSuccess);
+        float ms = 0.0f;
+        ASSERT_EQ(cudaEventElapsedTime(&ms, start, stop), cudaSuccess);
+        if (pass == 0 || ms < graph_ms) graph_ms = ms;
+      }
+      EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+      EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+      std::printf(
+          "moe_hidden_rotation %s %s rows=%d d=%d m=%d %s: %.2f us per launch, "
+          "%.2f us in a graph\n",
+          t.label, fp32 ? "fp32" : "bf16", c.rows, c.d, c.m,
+          mode != 0 ? "one_launch" : "per_stage",
+          1000.0f * direct_ms / launches,
+          1000.0f * graph_ms / (replays * kGraphLaunches));
+    }
+  }
+  EXPECT_EQ(cudaEventDestroy(start), cudaSuccess);
+  EXPECT_EQ(cudaEventDestroy(stop), cudaSuccess);
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
 
 }  // namespace
