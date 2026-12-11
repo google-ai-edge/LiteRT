@@ -859,8 +859,13 @@ TEST(MoeExtGraphCaptureTest, MoeInputKroneckerChainWholeGraphCapture) {
                                       two_stage ? q_m.decoded.data() : nullptr,
                                       RotationFusedFromEnvironment());
       ASSERT_EQ(got.size(), exp_bf16.size());
+      // Up to this width every way the plugin rotates a row rounds it as
+      // the reference does; a wider row's rounding depends on the kernel
+      // that takes its shape.
+      const bool bitwise =
+          fused_expected && dim <= ref::kHiddenRotationFusedMaxDim;
       for (size_t i = 0; i < got.size(); ++i) {
-        if (fused_expected) {
+        if (bitwise) {
           EXPECT_EQ(ref::FloatToBf16Bits(got[i]), exp_bf16[i]) << "idx=" << i;
         } else {
           EXPECT_NEAR(got[i], ref::Bf16BitsToFloat(exp_bf16[i]), 0.05f)

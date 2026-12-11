@@ -26,6 +26,7 @@
 #include "driver_types.h"
 #include "NvInferRuntime.h"
 #include "litert/vendors/nvidia/trtllm/moe_hidden_rotation.h"
+#include "litert/vendors/nvidia/trtllm/rotated_linear_prologue.h"
 
 namespace litert::nvidia {
 namespace {
@@ -233,19 +234,42 @@ class KroneckerRotationPlugin final : public nvinfer1::IPluginV3,
         outputs[0] == nullptr) {
       return 1;
     }
-    const size_t bytes =
-        static_cast<size_t>(rows) * static_cast<size_t>(dim) * sizeof(uint16_t);
+    const auto* q2 = static_cast<const float*>(inputs[1]);
+    const float* q1 =
+        two_stage_ != 0 ? static_cast<const float*>(inputs[2]) : nullptr;
+    // From an input to another buffer the rotated-linear prologue kernel,
+    // without its quantizer, is the rotation in one launch and no copy: FP32
+    // between the stages and one rounding, the bits of
+    // LiteRtNvidiaLaunchMoeHiddenRotation's single launch (of either way of
+    // launching one stage). In place, for the shapes that kernel does not
+    // take, and with the single launch switched off
+    // (LiteRtNvidiaMoeHiddenRotationFused), the row is copied and rotated
+    // where it is.
+    const LiteRtNvidiaRotatedLinearPrologueShape shape = {
+        rows,
+        dim,
+        d_,
+        two_stage_ != 0 ? 1 : 0,
+        kLiteRtNvidiaRotatedLinearQuantNone,
+        kLiteRtNvidiaRotatedLinearEmitDequantized};
     cudaError_t status = cudaSuccess;
-    if (outputs[0] != inputs[0]) {
-      status = cudaMemcpyAsync(outputs[0], inputs[0], bytes,
-                               cudaMemcpyDeviceToDevice, stream);
-    }
-    if (status == cudaSuccess) {
-      status = LiteRtNvidiaLaunchMoeHiddenRotation(
-          outputs[0], kLiteRtNvidiaMoeHiddenBf16, rows, dim, d_,
-          static_cast<const float*>(inputs[1]),
-          two_stage_ != 0 ? static_cast<const float*>(inputs[2]) : nullptr,
-          stream);
+    if (outputs[0] != inputs[0] && LiteRtNvidiaMoeHiddenRotationFused() &&
+        LiteRtNvidiaRotatedLinearPrologueSupports(&shape)) {
+      status = LiteRtNvidiaLaunchRotatedLinearPrologue(
+          &shape, inputs[0], q2, q1, outputs[0], /*row_scale=*/nullptr,
+          /*row_sum=*/nullptr, stream);
+    } else {
+      if (outputs[0] != inputs[0]) {
+        const size_t bytes = static_cast<size_t>(rows) *
+                             static_cast<size_t>(dim) * sizeof(uint16_t);
+        status = cudaMemcpyAsync(outputs[0], inputs[0], bytes,
+                                 cudaMemcpyDeviceToDevice, stream);
+      }
+      if (status == cudaSuccess) {
+        status = LiteRtNvidiaLaunchMoeHiddenRotation(
+            outputs[0], kLiteRtNvidiaMoeHiddenBf16, rows, dim, d_, q2, q1,
+            stream);
+      }
     }
     if (status != cudaSuccess) {
       std::fprintf(stderr,

@@ -30,6 +30,7 @@
 #include "cuda_runtime_api.h"
 #include "litert/vendors/nvidia/trtllm/int4_block_gemv.h"
 #include "litert/vendors/nvidia/trtllm/moe_ext_reference.h"
+#include "litert/vendors/nvidia/trtllm/rotated_linear_prologue.h"
 
 namespace {
 
@@ -520,6 +521,93 @@ TEST(MoeHiddenRotationTest, RotatesInOneLaunchByDefault) {
                            c, static_cast<const float*>(d_q2.get()),
                            static_cast<const float*>(d_q1.get())),
             expected);
+}
+
+// The rotated-linear prologue kernel without quantization is the rotation out
+// of place in one launch, which the input-rotation plugin uses: its BF16
+// output has the bits of RotateHiddenBf16Fused (FP32 between the stages, one
+// rounding), for one stage and for two, and it leaves its input as it was.
+TEST(MoeHiddenRotationTest, PrologueKernelRotatesOutOfPlaceWithOneRounding) {
+  const std::vector<ShapeCase> cases = {
+      {1, 32, 4},   {4, 32, 4},   {130, 32, 4}, {1, 16, 8},   {4, 16, 32},
+      {4, 64, 1},   {3, 8, 12},   {2, 7, 5},    {2, 1, 24},   {2, 33, 3},
+      {2, 256, 32}, {2, 32, 256}, {2, 32, 176}, {2, 32, 177},
+  };
+  constexpr uint16_t kGuardBits = 0x5a3cu;
+  for (const ShapeCase& c : cases) {
+    const int32_t dim = c.d * c.m;
+    const std::vector<float> q2 =
+        MakeRandomFloats(static_cast<size_t>(c.d) * c.d, 410 + c.d + c.m);
+    const std::vector<float> q1 =
+        MakeRandomFloats(static_cast<size_t>(c.m) * c.m, 450 + c.d + c.m);
+    const std::vector<float> input_f =
+        MakeRandomFloats(static_cast<size_t>(c.rows) * dim, 490 + c.rows + c.d);
+    std::vector<uint16_t> input(input_f.size());
+    for (size_t i = 0; i < input_f.size(); ++i) {
+      input[i] = ref::FloatToBf16Bits(input_f[i]);
+    }
+    auto d_q2 = UploadCuda(q2);
+    auto d_q1 = UploadCuda(q1);
+    auto d_in = UploadCuda(input);
+    for (bool two_stage : {false, true}) {
+      SCOPED_TRACE(testing::Message()
+                   << "rows=" << c.rows << " d=" << c.d << " m=" << c.m
+                   << " two_stage=" << two_stage);
+      const LiteRtNvidiaRotatedLinearPrologueShape shape = {
+          c.rows,
+          dim,
+          c.d,
+          two_stage ? 1 : 0,
+          kLiteRtNvidiaRotatedLinearQuantNone,
+          kLiteRtNvidiaRotatedLinearEmitDequantized};
+      ASSERT_TRUE(LiteRtNvidiaRotatedLinearPrologueSupports(&shape));
+      // The output starts at an allocation, as a plugin's does, with a guard
+      // row after it.
+      const size_t total = static_cast<size_t>(c.rows + 1) * dim;
+      auto d_out = UploadCuda(std::vector<uint16_t>(total, kGuardBits));
+      ASSERT_EQ(LiteRtNvidiaLaunchRotatedLinearPrologue(
+                    &shape, d_in.get(), static_cast<const float*>(d_q2.get()),
+                    two_stage ? static_cast<const float*>(d_q1.get()) : nullptr,
+                    d_out.get(), /*row_scale=*/nullptr, /*row_sum=*/nullptr,
+                    /*stream=*/nullptr),
+                cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      std::vector<uint16_t> got(total);
+      ASSERT_EQ(cudaMemcpy(got.data(), d_out.get(), total * sizeof(uint16_t),
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      std::vector<uint16_t> source(input.size());
+      ASSERT_EQ(
+          cudaMemcpy(source.data(), d_in.get(),
+                     source.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+          cudaSuccess);
+      EXPECT_EQ(source, input);
+
+      std::vector<uint16_t> expected = input;
+      ref::RotateHiddenBf16Fused(expected.data(), c.rows, dim, c.d, q2.data(),
+                                 two_stage ? q1.data() : nullptr);
+      if (two_stage) {
+        // A rounding between the stages would show.
+        std::vector<uint16_t> per_stage = input;
+        ref::RotateHiddenBf16(per_stage.data(), c.rows, dim, c.d, q2.data(),
+                              q1.data());
+        EXPECT_NE(expected, per_stage);
+      }
+      size_t mismatches = 0;
+      size_t first = 0;
+      for (size_t i = 0; i < expected.size(); ++i) {
+        if (got[i] != expected[i] && mismatches++ == 0) first = i;
+      }
+      EXPECT_EQ(mismatches, 0u)
+          << "of " << expected.size() << ", first at " << first;
+      size_t touched_guards = 0;
+      for (int32_t i = 0; i < dim; ++i) {
+        touched_guards +=
+            got[static_cast<size_t>(c.rows) * dim + i] != kGuardBits;
+      }
+      EXPECT_EQ(touched_guards, 0u);
+    }
+  }
 }
 
 TEST(MoeHiddenRotationTest, Int4MoeHooksDecodeVerifyAndPrefill) {
