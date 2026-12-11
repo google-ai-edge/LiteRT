@@ -412,6 +412,7 @@ LiteRtPushOp
 LiteRtRegisterAccelerator
 LiteRtRegisterNpuAccelerator
 LiteRtRegisterTensorBufferHandlers
+LiteRtRegisterTensorBufferHandlersWithCopy
 LiteRtResetProfiler
 LiteRtRunCompiledModel
 LiteRtRunCompiledModelAsync
