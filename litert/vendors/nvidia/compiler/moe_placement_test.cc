@@ -1024,14 +1024,24 @@ TEST(MoePlacementTest, PrefillPassTrackerInvariants) {
       EXPECT_EQ(bad.prefetch_next, -1);
       EXPECT_FALSE(tracker.HasPending());
 
-      // Now in learning mode anchored at the pass start [0(false), 3(true)]:
-      // arena 4 completes the pass [0, 3, 4] without prefetch, and starting the
-      // next pass at 0 closes [0, 3, 4] and resumes prefetching cleanly.
-      const MoePrefillStep learn4 = tracker.OnEnqueue(4, true);
-      EXPECT_FALSE(learn4.join_stale);
-      EXPECT_EQ(learn4.arena_action, MoePrefetchAction::kCopyInline);
-      EXPECT_EQ(learn4.prefetch_next, -1);
+      // After a mid-pass deviation, prefetching and learning stay disabled for
+      // the rest of the irregular pass until the pass-start anchor (0) arrives
+      // again; one complete clean pass [0, 3, 4] then relearns the new order,
+      // and the following pass resumes prefetching cleanly.
+      const MoePrefillStep tail4 = tracker.OnEnqueue(4, true);
+      EXPECT_FALSE(tail4.join_stale);
+      EXPECT_EQ(tail4.arena_action, MoePrefetchAction::kCopyInline);
+      EXPECT_EQ(tail4.prefetch_next, -1);
 
+      // Clean relearn pass [0, 3, 4]: no prefetches issued yet.
+      EXPECT_EQ(tracker.OnEnqueue(0, false).prefetch_next, -1);
+      EXPECT_EQ(tracker.OnEnqueue(3, true).arena_action,
+                MoePrefetchAction::kCopyInline);
+      EXPECT_EQ(tracker.OnEnqueue(4, true).arena_action,
+                MoePrefetchAction::kCopyInline);
+      EXPECT_FALSE(tracker.HasPending());
+
+      // Next pass [0, 3, 4] closes learning and resumes prefetching cleanly.
       const MoePrefillStep next0 = tracker.OnEnqueue(0, false);
       EXPECT_FALSE(next0.join_stale);
       EXPECT_EQ(next0.arena_action, MoePrefetchAction::kNone);
@@ -1237,6 +1247,228 @@ TEST(MoePlacementTest, PrefillPassTrackerInvariants) {
       EXPECT_EQ(shadow_pending, -1);
     }
   }
+
+  // 5. Explicit regression tests for repeats (in pass 1 and after learning),
+  //    late starts, skipped first arena, and anchor repeats: must never learn
+  //    a rotated cycle or leave a pending prefetch at the end of a regular
+  //    pass.
+  {
+    const std::vector<std::pair<int32_t, bool>> kPass = {
+        {0, false}, {1, true}, {2, false}, {3, true}};
+
+    auto check_recovery = [&](const char* label, int warmup_passes,
+                              const std::vector<std::pair<int32_t, bool>>& bad,
+                              int trailing_passes) {
+      SCOPED_TRACE(label);
+      MoePrefillPassTracker tracker;
+      int32_t shadow_pending = -1;
+      int32_t pending_pass = -1;
+      int32_t cur_pass = 0;
+
+      auto run_step = [&](int32_t id, bool on_host, MoePrefillStep* out) {
+        const MoePrefillStep s = tracker.OnEnqueue(id, on_host);
+        EXPECT_FALSE(s.join_stale &&
+                     s.arena_action == MoePrefetchAction::kJoinPrefetched);
+        if (s.join_stale) {
+          ASSERT_GE(shadow_pending, 0);
+          shadow_pending = -1;
+          pending_pass = -1;
+        }
+        if (s.arena_action == MoePrefetchAction::kJoinPrefetched) {
+          ASSERT_TRUE(on_host);
+          ASSERT_EQ(shadow_pending, id);
+          EXPECT_EQ(pending_pass, cur_pass)
+              << "cross-pass join in pass " << cur_pass;
+          shadow_pending = -1;
+          pending_pass = -1;
+        } else if (on_host) {
+          EXPECT_EQ(s.arena_action, MoePrefetchAction::kCopyInline);
+        } else {
+          EXPECT_EQ(s.arena_action, MoePrefetchAction::kNone);
+        }
+        if (s.prefetch_next >= 0) {
+          ASSERT_EQ(shadow_pending, -1);
+          shadow_pending = s.prefetch_next;
+          pending_pass = cur_pass;
+        }
+        EXPECT_EQ(tracker.HasPending(), shadow_pending >= 0);
+        if (out != nullptr) *out = s;
+      };
+
+      for (int p = 0; p < warmup_passes; ++p) {
+        ++cur_pass;
+        for (const auto& [id, h] : kPass) run_step(id, h, nullptr);
+        EXPECT_FALSE(tracker.HasPending());
+      }
+      ++cur_pass;
+      for (const auto& [id, h] : bad) run_step(id, h, nullptr);
+
+      int joined_on_last = 0;
+      for (int p = 0; p < trailing_passes; ++p) {
+        ++cur_pass;
+        int joins_in_pass = 0;
+        for (const auto& [id, h] : kPass) {
+          MoePrefillStep s;
+          run_step(id, h, &s);
+          if (s.arena_action == MoePrefetchAction::kJoinPrefetched) {
+            ++joins_in_pass;
+          }
+        }
+        EXPECT_FALSE(tracker.HasPending()) << "pass=" << p;
+        EXPECT_EQ(shadow_pending, -1) << "pass=" << p;
+        if (p + 1 == trailing_passes) joined_on_last = joins_in_pass;
+      }
+      // By the final regular pass, prefetching must have recovered cleanly.
+      EXPECT_EQ(joined_on_last, 2);
+    };
+
+    check_recovery("repeat_after_learning", 2,
+                   {{0, false}, {1, true}, {1, true}, {2, false}, {3, true}},
+                   6);
+    check_recovery("repeat_first_pass", 0,
+                   {{0, false}, {1, true}, {1, true}, {2, false}, {3, true}},
+                   6);
+    check_recovery("late_start_after_learning", 2, {{2, false}, {3, true}}, 6);
+    check_recovery("first_skipped_after_learning", 2,
+                   {{1, true}, {2, false}, {3, true}}, 6);
+    check_recovery("repeat_anchor_mid_pass", 2,
+                   {{0, false}, {1, true}, {0, false}, {2, false}, {3, true}},
+                   6);
+    check_recovery("repeat_anchor_first_pass", 0,
+                   {{0, false}, {0, false}, {1, true}, {2, false}, {3, true}},
+                   6);
+  }
+
+  // 6. 3,000-trial recovery fuzz across all irregularity kinds (repeat, late
+  //    start, skipped first arena, swapped neighbors, truncated pass, placement
+  //    flip) followed by 7 regular passes: zero rotated cycles, zero cross-pass
+  //    joins, nothing pending at the end of any trailing regular pass.
+  std::mt19937 recovery_rng(20261210);
+  for (int trial = 0; trial < 3000; ++trial) {
+    const int n = 3 + static_cast<int>(recovery_rng() % 8);
+    std::vector<std::pair<int32_t, bool>> pass(n);
+    bool any_host = false;
+    for (int i = 0; i < n; ++i) {
+      const bool h = (recovery_rng() % 2) != 0;
+      pass[i] = {i, h};
+      any_host = any_host || h;
+    }
+    if (!any_host) pass[n - 1].second = true;
+
+    const int kind = trial % 6;
+    // Kinds 0 (repeat), 3 (swap), 4 (truncation) can also occur in pass 1;
+    // late start (1), first-skipped (2), and placement-flip (5) follow at least
+    // one regular pass so the pass-start anchor is established.
+    const int warmup = (kind == 1 || kind == 2 || kind == 5)
+                           ? (1 + static_cast<int>(recovery_rng() % 2))
+                           : static_cast<int>(recovery_rng() % 3);
+
+    std::vector<std::pair<int32_t, bool>> irregular = pass;
+    if (kind == 0) {
+      // Repeat an arena (index 0..n-1).
+      const int pos = static_cast<int>(recovery_rng() % n);
+      irregular.insert(irregular.begin() + pos, pass[pos]);
+    } else if (kind == 1) {
+      // Late start: drop first 1..n-1 entries.
+      const int drop = 1 + static_cast<int>(recovery_rng() % (n - 1));
+      irregular.assign(pass.begin() + drop, pass.end());
+    } else if (kind == 2) {
+      // First arena skipped.
+      irregular.assign(pass.begin() + 1, pass.end());
+    } else if (kind == 3) {
+      // Swap two neighbors (preserving index 0 if warmup == 0).
+      const int min_pos = warmup == 0 ? 1 : 0;
+      const int pos =
+          min_pos + static_cast<int>(recovery_rng() % (n - 1 - min_pos));
+      std::swap(irregular[pos], irregular[pos + 1]);
+    } else if (kind == 4) {
+      // Truncated pass (keep prefix 1..n-1).
+      const int keep = 1 + static_cast<int>(recovery_rng() % (n - 1));
+      irregular.resize(keep);
+    } else {
+      // Placement flip on one random arena in the pass.
+      const int pos = static_cast<int>(recovery_rng() % n);
+      irregular[pos].second = !irregular[pos].second;
+    }
+
+    MoePrefillPassTracker tracker;
+    int32_t shadow_pending = -1;
+    int32_t pending_pass = -1;
+    int32_t cur_pass = 0;
+
+    auto step_checked = [&](int32_t id, bool on_host) {
+      const MoePrefillStep s = tracker.OnEnqueue(id, on_host);
+      ASSERT_FALSE(s.join_stale &&
+                   s.arena_action == MoePrefetchAction::kJoinPrefetched)
+          << "trial=" << trial << " kind=" << kind;
+      if (s.join_stale) {
+        ASSERT_GE(shadow_pending, 0) << "trial=" << trial << " kind=" << kind;
+        shadow_pending = -1;
+        pending_pass = -1;
+      }
+      if (s.arena_action == MoePrefetchAction::kJoinPrefetched) {
+        ASSERT_TRUE(on_host);
+        ASSERT_EQ(shadow_pending, id) << "trial=" << trial << " kind=" << kind;
+        ASSERT_EQ(pending_pass, cur_pass)
+            << "cross-pass join trial=" << trial << " kind=" << kind;
+        shadow_pending = -1;
+        pending_pass = -1;
+      } else if (on_host) {
+        ASSERT_EQ(s.arena_action, MoePrefetchAction::kCopyInline);
+      } else {
+        ASSERT_EQ(s.arena_action, MoePrefetchAction::kNone);
+      }
+      if (s.prefetch_next >= 0) {
+        ASSERT_EQ(shadow_pending, -1) << "trial=" << trial << " kind=" << kind;
+        shadow_pending = s.prefetch_next;
+        pending_pass = cur_pass;
+      }
+      ASSERT_EQ(tracker.HasPending(), shadow_pending >= 0);
+    };
+
+    for (int p = 0; p < warmup; ++p) {
+      ++cur_pass;
+      for (const auto& [id, h] : pass) {
+        ASSERT_NO_FATAL_FAILURE(step_checked(id, h));
+      }
+      ASSERT_FALSE(tracker.HasPending());
+    }
+    ++cur_pass;
+    for (const auto& [id, h] : irregular) {
+      ASSERT_NO_FATAL_FAILURE(step_checked(id, h));
+    }
+    for (int p = 0; p < 7; ++p) {
+      ++cur_pass;
+      for (const auto& [id, h] : pass) {
+        ASSERT_NO_FATAL_FAILURE(step_checked(id, h));
+      }
+      ASSERT_FALSE(tracker.HasPending())
+          << "trial=" << trial << " kind=" << kind << " pass=" << p;
+      ASSERT_EQ(shadow_pending, -1);
+    }
+  }
+}
+
+TEST(MoePlacementTest, V2GreedyFindsFeasiblePlanWhenAllHostedInfeasible) {
+  // 10 distinct classes (> 6 -> forces greedy fallback) where all-on-device
+  // (180 MiB) and all-hosted (180 MiB) both exceed capacity (140 MiB), but
+  // hosting the two large low-stage arenas and keeping the eight small
+  // high-stage arenas on device fits exactly (80 + 10 + 50 = 140 MiB).
+  const auto mib = [](int64_t mb) { return MoePlacementMbToBytes(mb); };
+  std::vector<MoeArenaCost> arenas;
+  for (int i = 0; i < 8; ++i) {
+    arenas.push_back(MoeArenaCost{mib(10), mib(10 + i), mib(15), mib(10 + i),
+                                  /*pinned_device=*/0});
+  }
+  arenas.push_back(MoeArenaCost{mib(50), mib(50), mib(5), mib(50), 0});
+  arenas.push_back(MoeArenaCost{mib(50), mib(51), mib(5), mib(49), 0});
+
+  const MoePlacementBudgetV2 budget = {mib(140), 0, 0, 0, 0};
+  const MoePlacementResult res =
+      PlanMoePlacementV2(budget, MoePlacementForce::kNone, arenas);
+  EXPECT_FALSE(res.exact);
+  EXPECT_LE(res.device_bytes + res.stage_bytes, mib(140));
+  EXPECT_LT(res.host_cost, mib(160));
 }
 
 }  // namespace

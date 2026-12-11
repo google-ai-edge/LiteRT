@@ -599,6 +599,68 @@ inline MoePlacementResult PlanMoePlacementV2(
       }
     }
   }
+  if (!best_found) {
+    // When all-hosted itself exceeds capacity (e.g., sum(stage) + max(prefetch)
+    // > capacity), also search feasibility-first demotions from all-on-device:
+    // (a) by descending net VRAM freed when hosted (dev - stage), and
+    // (b) by ascending prefetch size (keeping large-prefetch arenas on device).
+    auto try_demotion_order = [&](const std::vector<size_t>& demote_order) {
+      std::vector<uint8_t> cand(n, 1);
+      for (const size_t idx : demote_order) {
+        cand[idx] = 0;
+        if (consider(cand)) {
+          // Once feasible, try re-promoting hosted arenas in value order.
+          std::vector<uint8_t> refined = cand;
+          for (const size_t promote_idx : unpinned_indices) {
+            if (refined[promote_idx] != 0) continue;
+            refined[promote_idx] = 1;
+            const detail::EvalSummary rs =
+                detail::EvaluatePlacement(rounded, refined);
+            if (capacity < detail::U128::Add(rs.dev_bytes, rs.stage_bytes)) {
+              refined[promote_idx] = 0;
+            } else {
+              consider(refined);
+            }
+          }
+        }
+      }
+    };
+    std::vector<size_t> by_net_freed = unpinned_indices;
+    std::sort(by_net_freed.begin(), by_net_freed.end(),
+              [&](size_t a, size_t b) {
+                const bool a_pos = rounded[a].stage <= rounded[a].dev;
+                const bool b_pos = rounded[b].stage <= rounded[b].dev;
+                if (a_pos != b_pos) return a_pos;
+                if (a_pos) {
+                  const detail::U128 da =
+                      detail::U128::Sub(rounded[a].dev, rounded[a].stage);
+                  const detail::U128 db =
+                      detail::U128::Sub(rounded[b].dev, rounded[b].stage);
+                  if (!(da == db)) return db < da;
+                } else {
+                  const detail::U128 da =
+                      detail::U128::Sub(rounded[a].stage, rounded[a].dev);
+                  const detail::U128 db =
+                      detail::U128::Sub(rounded[b].stage, rounded[b].dev);
+                  if (!(da == db)) return da < db;
+                }
+                return a > b;
+              });
+    try_demotion_order(by_net_freed);
+
+    std::vector<size_t> by_small_prefetch = unpinned_indices;
+    std::sort(by_small_prefetch.begin(), by_small_prefetch.end(),
+              [&](size_t a, size_t b) {
+                if (!(rounded[a].prefetch == rounded[b].prefetch)) {
+                  return rounded[a].prefetch < rounded[b].prefetch;
+                }
+                if (!(rounded[a].dev == rounded[b].dev)) {
+                  return rounded[b].dev < rounded[a].dev;
+                }
+                return a > b;
+              });
+    try_demotion_order(by_small_prefetch);
+  }
 
   return detail::FinalizeResult(budget, rounded, std::move(best_vec),
                                 /*exact=*/false);
@@ -691,12 +753,41 @@ class MoePrefillPassTracker {
  public:
   MoePrefillStep OnEnqueue(int32_t arena_id, bool on_host) {
     MoePrefillStep step;
-    if (learned_order_.empty()) {
-      if (!learning_order_.empty() && learning_order_[0].arena_id == arena_id &&
-          learning_order_[0].on_host == on_host) {
-        learned_order_ = std::move(learning_order_);
+    if (!has_anchor_) {
+      has_anchor_ = true;
+      anchor_arena_id_ = arena_id;
+      waiting_for_anchor_ = false;
+      learning_order_.push_back(Entry{arena_id, on_host});
+      step.arena_action =
+          on_host ? MoePrefetchAction::kCopyInline : MoePrefetchAction::kNone;
+      return step;
+    }
+
+    if (waiting_for_anchor_) {
+      if (arena_id == anchor_arena_id_) {
+        waiting_for_anchor_ = false;
         learning_order_.clear();
-        cursor_ = 0;
+        learning_order_.push_back(Entry{arena_id, on_host});
+      }
+      step.arena_action =
+          on_host ? MoePrefetchAction::kCopyInline : MoePrefetchAction::kNone;
+      return step;
+    }
+
+    if (learned_order_.empty()) {
+      if (!learning_order_.empty() && learning_order_[0].arena_id == arena_id) {
+        if (learning_order_[0].on_host == on_host) {
+          learned_order_ = std::move(learning_order_);
+          learning_order_.clear();
+          cursor_ = 0;
+        } else {
+          // Placement flipped on the anchor arena: restart learning from it.
+          learning_order_.clear();
+          learning_order_.push_back(Entry{arena_id, on_host});
+          step.arena_action = on_host ? MoePrefetchAction::kCopyInline
+                                      : MoePrefetchAction::kNone;
+          return step;
+        }
       } else {
         bool duplicate = false;
         for (const Entry& e : learning_order_) {
@@ -706,9 +797,13 @@ class MoePrefillPassTracker {
           }
         }
         if (duplicate) {
+          // Mid-pass duplicate while learning: abandon this irregular pass and
+          // wait for the pass-start anchor so we never learn a rotated cycle.
           learning_order_.clear();
+          waiting_for_anchor_ = true;
+        } else {
+          learning_order_.push_back(Entry{arena_id, on_host});
         }
-        learning_order_.push_back(Entry{arena_id, on_host});
         step.arena_action =
             on_host ? MoePrefetchAction::kCopyInline : MoePrefetchAction::kNone;
         return step;
@@ -722,27 +817,37 @@ class MoePrefillPassTracker {
         has_pending_ = false;
         pending_arena_ = -1;
       }
-      // Preserve the matched pass prefix when deviating on an unseen arena_id
-      // (including cursor_ == 0 after completing a truncated learned cycle, or
-      // mid-pass after a placement flip) so relearning stays anchored to the
-      // pass start instead of learning a rotated cycle.
-      const size_t prefix_len = cursor_ == 0 ? learned_order_.size() : cursor_;
-      bool in_prefix = false;
-      for (size_t i = 0; i < prefix_len; ++i) {
-        if (learned_order_[i].arena_id == arena_id) {
-          in_prefix = true;
-          break;
-        }
-      }
-      const bool matches_pass_start =
-          !learned_order_.empty() && learned_order_[0].arena_id == arena_id;
+      // Keep the pass start anchored on `anchor_arena_id_`. Only start a new
+      // cycle immediately on the anchor, on a mid-pass placement flip of the
+      // expected arena, or when extending a previously truncated cycle past
+      // its end with an unseen arena; otherwise wait for `anchor_arena_id_`.
       learning_order_.clear();
-      if (!in_prefix) {
+      if (arena_id == anchor_arena_id_) {
+        learning_order_.push_back(Entry{arena_id, on_host});
+        waiting_for_anchor_ = false;
+      } else if (expected.arena_id == arena_id && expected.on_host != on_host) {
         learning_order_.insert(learning_order_.end(), learned_order_.begin(),
-                               learned_order_.begin() + prefix_len);
+                               learned_order_.begin() + cursor_);
         learning_order_.push_back(Entry{arena_id, on_host});
-      } else if (matches_pass_start) {
-        learning_order_.push_back(Entry{arena_id, on_host});
+        waiting_for_anchor_ = false;
+      } else if (cursor_ == 0) {
+        bool in_learned = false;
+        for (const Entry& e : learned_order_) {
+          if (e.arena_id == arena_id) {
+            in_learned = true;
+            break;
+          }
+        }
+        if (!in_learned) {
+          learning_order_.insert(learning_order_.end(), learned_order_.begin(),
+                                 learned_order_.end());
+          learning_order_.push_back(Entry{arena_id, on_host});
+          waiting_for_anchor_ = false;
+        } else {
+          waiting_for_anchor_ = true;
+        }
+      } else {
+        waiting_for_anchor_ = true;
       }
       learned_order_.clear();
       cursor_ = 0;
@@ -781,6 +886,9 @@ class MoePrefillPassTracker {
   bool HasPending() const { return has_pending_; }
 
   void Reset() {
+    has_anchor_ = false;
+    anchor_arena_id_ = -1;
+    waiting_for_anchor_ = false;
     learning_order_.clear();
     learned_order_.clear();
     cursor_ = 0;
@@ -794,6 +902,9 @@ class MoePrefillPassTracker {
     bool on_host = false;
   };
 
+  bool has_anchor_ = false;
+  int32_t anchor_arena_id_ = -1;
+  bool waiting_for_anchor_ = false;
   std::vector<Entry> learning_order_;
   std::vector<Entry> learned_order_;
   size_t cursor_ = 0;
