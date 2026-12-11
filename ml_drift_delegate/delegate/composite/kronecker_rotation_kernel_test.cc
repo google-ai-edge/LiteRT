@@ -648,6 +648,284 @@ TEST(KroneckerRotationSupportTest, RequiresBlocksAlignedToSlices) {
                                             /*has_outer_stage=*/true));
 }
 
+::ml_drift::GpuInfo MakeAppleMetalGpuInfo(
+    const std::string& apple_gpu_name = "apple m5 max",
+    ::ml_drift::MetalLanguageVersion msl_version =
+        ::ml_drift::MetalLanguageVersion::kMetal3_2) {
+  ::ml_drift::GpuInfo gpu_info;
+  gpu_info.gpu_api = ::ml_drift::GpuApi::kMetal;
+  gpu_info.vendor = ::ml_drift::GpuVendor::kApple;
+  gpu_info.apple_info = ::ml_drift::AppleInfo(apple_gpu_name);
+  gpu_info.supported_wave_sizes = {32};
+  gpu_info.metal_info.language_version = msl_version;
+  gpu_info.metal_info.max_work_group_size_x = 1024;
+  gpu_info.metal_info.max_work_group_size_y = 1024;
+  gpu_info.metal_info.max_work_group_size_z = 1024;
+  gpu_info.metal_info.buffer_max_size = 1024ULL * 1024 * 1024;
+  return gpu_info;
+}
+
+TEST(KroneckerRotationAppleMmaTest, SelectsAppleMmaForEligibleMetalShapes) {
+  const ::ml_drift::GpuInfo m5 = MakeAppleMetalGpuInfo("apple m5 max");
+  auto build_model = [](const ::ml_drift::GpuInfo& gpu_info,
+                        CalculationsPrecision precision, const BHWC& shape,
+                        int inner_size, int outer_size, bool has_outer = true) {
+    GpuModelBuilder builder(gpu_info, {}, precision,
+                            TensorStorageType::kBuffer);
+    const auto dtype = ::ml_drift::DeduceDataTypeFromPrecision(precision);
+    auto src = builder.AddTensor(shape, dtype);
+    std::vector<float> iw(static_cast<size_t>(inner_size) * inner_size, 0.1f);
+    std::vector<float> ow =
+        has_outer ? std::vector<float>(
+                        static_cast<size_t>(outer_size) * outer_size, 0.1f)
+                  : std::vector<float>();
+    auto dst = AddKroneckerRotation(&builder, src,
+                                    MakeAttr(inner_size, outer_size, iw, ow));
+    EXPECT_OK(dst);
+    GpuModel model;
+    if (dst.ok()) {
+      EXPECT_OK(builder.GetGpuModel({src.id}, {dst->id}, &model));
+    }
+    return model;
+  };
+
+  // All 5 Qwen4 shapes in both decode (T=1) and prefill (T=32) select Apple
+  // MMA on FP16 Metal.
+  for (int tokens : {1, 32}) {
+    for (auto [inner, outer] : std::vector<std::pair<int, int>>{
+             {16, 16}, {32, 16}, {64, 32}, {64, 64}, {128, 64}}) {
+      GpuModel model =
+          build_model(m5, CalculationsPrecision::kF16,
+                      BHWC(1, 1, tokens, inner * outer), inner, outer);
+      ASSERT_EQ(model.nodes.size(), 1u)
+          << "tokens=" << tokens << " " << inner << "x" << outer;
+      EXPECT_EQ(model.nodes[0].name, "kronecker_rotation_apple_mma");
+      const std::string& code = model.nodes[0].gpu_operation->code_;
+      EXPECT_TRUE(absl::StrContains(code, "simdgroup_multiply_accumulate"));
+      EXPECT_TRUE(absl::StrContains(code, "simd_shuffle_xor"));
+    }
+  }
+
+  // FP32 stays on the FP32-accumulated fused kernel.
+  {
+    GpuModel f32 = build_model(m5, CalculationsPrecision::kF32,
+                               BHWC(1, 1, 1, 64 * 32), 64, 32);
+    ASSERT_EQ(f32.nodes.size(), 1u);
+    EXPECT_EQ(f32.nodes[0].name, "kronecker_rotation_fused");
+  }
+  // Non-multiple-of-16 dimensions fall back to the generic fused kernel.
+  {
+    GpuModel small = build_model(m5, CalculationsPrecision::kF16,
+                                 BHWC(1, 1, 1, 8 * 8), 8, 8);
+    ASSERT_EQ(small.nodes.size(), 1u);
+    EXPECT_EQ(small.nodes[0].name, "kronecker_rotation_fused");
+  }
+  // Older Apple GPU without simdgroup_matrix support falls back cleanly.
+  {
+    const ::ml_drift::GpuInfo a13 = MakeAppleMetalGpuInfo("apple a13");
+    GpuModel model = build_model(a13, CalculationsPrecision::kF16,
+                                 BHWC(1, 1, 1, 64 * 32), 64, 32);
+    ASSERT_EQ(model.nodes.size(), 1u);
+    EXPECT_EQ(model.nodes[0].name, "kronecker_rotation_fused");
+  }
+  // Metal < 2.3 falls back cleanly.
+  {
+    const ::ml_drift::GpuInfo old_msl = MakeAppleMetalGpuInfo(
+        "apple m5 max", ::ml_drift::MetalLanguageVersion::kMetal2_2);
+    GpuModel model = build_model(old_msl, CalculationsPrecision::kF16,
+                                 BHWC(1, 1, 1, 64 * 32), 64, 32);
+    ASSERT_EQ(model.nodes.size(), 1u);
+    EXPECT_EQ(model.nodes[0].name, "kronecker_rotation_fused");
+  }
+}
+
+// Checks that `op`, whose code is generated for one exact work group size,
+// offers that work group when the compiled kernel supports it or reports no
+// limit (0), and no dispatch when the kernel supports fewer threads.
+void ExpectOnlyFixedWorkGroupDispatch(const GpuInfo& gpu_info,
+                                      GPUOperation* op) {
+  const auto work_group = op->work_group_size_;
+  const int launch_size = work_group.x * work_group.y * work_group.z;
+  EXPECT_THAT(GetDispatches(gpu_info, launch_size - 1, op),
+              ::testing::IsEmpty());
+  for (const int max_work_group_size : {launch_size, launch_size + 1, 0}) {
+    const auto dispatches = GetDispatches(gpu_info, max_work_group_size, op);
+    ASSERT_EQ(dispatches.size(), 1u) << max_work_group_size;
+    EXPECT_EQ(dispatches[0].work_group_size.x, work_group.x);
+    EXPECT_EQ(dispatches[0].work_group_size.y, work_group.y);
+    EXPECT_EQ(dispatches[0].work_group_size.z, work_group.z);
+  }
+}
+
+TEST(KroneckerRotationAppleMmaTest, NeedsItsExactWorkGroup) {
+  const GpuInfo m5 = MakeAppleMetalGpuInfo("apple m5 max");
+  for (int tokens : {1, 32}) {
+    GpuModelBuilder builder(m5, {}, CalculationsPrecision::kF16,
+                            TensorStorageType::kBuffer);
+    auto src =
+        builder.AddTensor(BHWC(1, 1, tokens, 64 * 32), DataType::kFloat16);
+    auto dst = AddKroneckerRotation(
+        &builder, src,
+        MakeConstantAttr(/*inner_size=*/64, /*outer_size=*/32,
+                         /*with_outer_stage=*/true));
+    ASSERT_OK(dst);
+    GpuModel model;
+    ASSERT_OK(builder.GetGpuModel({src.id}, {dst->id}, &model));
+    ASSERT_EQ(model.nodes.size(), 1u);
+    ASSERT_EQ(model.nodes[0].name, "kronecker_rotation_apple_mma");
+    ExpectOnlyFixedWorkGroupDispatch(m5, model.nodes[0].gpu_operation.get());
+  }
+}
+
+TEST(KroneckerRotationAppleMmaTest,
+     PackedWeightsAndLaneMappingMatchCpuReference) {
+  // Simulates Apple's 8x8 simdgroup_matrix lane mapping directly on the packed
+  // constant tensors emitted by `AddKroneckerRotation` so weight packing and
+  // fragment indexing are verified even on non-Apple test hosts.
+  const ::ml_drift::GpuInfo m5 = MakeAppleMetalGpuInfo("apple m5 max");
+  for (auto [tokens, inner, outer] : std::vector<std::tuple<int, int, int>>{
+           {1, 16, 16}, {1, 128, 64}, {6, 64, 32}}) {
+    const BHWC shape(1, 1, tokens, inner * outer);
+    const std::vector<float> iw =
+        FillSin(static_cast<size_t>(inner) * inner, 0.25f, 0.37f);
+    const std::vector<float> ow =
+        FillSin(static_cast<size_t>(outer) * outer, 0.25f, 0.53f);
+
+    GpuModelBuilder builder(m5, {}, CalculationsPrecision::kF16,
+                            TensorStorageType::kBuffer);
+    auto src = builder.AddTensor(shape, ::ml_drift::DataType::kFloat16);
+    ASSERT_OK_AND_ASSIGN(
+        auto dst,
+        AddKroneckerRotation(&builder, src, MakeAttr(inner, outer, iw, ow)));
+    GpuModel model;
+    ASSERT_OK(builder.GetGpuModel({src.id}, {dst.id}, &model));
+    ASSERT_EQ(model.nodes.size(), 1u);
+    ASSERT_EQ(model.nodes[0].name, "kronecker_rotation_apple_mma");
+    ASSERT_EQ(model.nodes[0].inputs.size(), 3u);
+
+    TensorFloat32 b1_packed;
+    TensorFloat32 a2_packed;
+    model.const_tensors.at(model.nodes[0].inputs[1]).DownloadData(&b1_packed);
+    model.const_tensors.at(model.nodes[0].inputs[2]).DownloadData(&a2_packed);
+    ASSERT_EQ(b1_packed.shape, BHWC(1, inner / 8, (inner / 16) * 32, 4));
+    ASSERT_EQ(a2_packed.shape, BHWC(1, outer / 8, (outer / 16) * 32, 4));
+
+    auto mma8x8 = [](const float a[8][8], const float b[8][8], float c[8][8]) {
+      for (int i = 0; i < 8; ++i) {
+        for (int j = 0; j < 8; ++j) {
+          float acc = c[i][j];
+          for (int k = 0; k < 8; ++k) {
+            acc += a[i][k] * b[k][j];
+          }
+          c[i][j] = acc;
+        }
+      }
+    };
+    auto lane_coords = [](int lane, int& sm, int& sn) {
+      const int qid = lane >> 2;
+      sm = (qid & 4) + ((lane >> 1) & 3);
+      sn = ((qid & 2) << 1) + ((lane & 1) << 1);
+    };
+
+    const std::vector<float> x_in =
+        FillSin(shape.DimensionsProduct(), 0.5f, 0.13f);
+    std::vector<float> sim_out(x_in.size(), 0.0f);
+    for (int t = 0; t < tokens; ++t) {
+      std::vector<float> t_mat(static_cast<size_t>(outer) * inner, 0.0f);
+      // Stage 1 using packed B1.
+      for (int mt = 0; mt < outer / 8; ++mt) {
+        for (int nt = 0; nt < inner / 8; ++nt) {
+          float acc[8][8] = {};
+          for (int kp = 0; kp < inner / 16; ++kp) {
+            float a0[8][8] = {};
+            float a1[8][8] = {};
+            float b0[8][8] = {};
+            float b1[8][8] = {};
+            for (int lane = 0; lane < 32; ++lane) {
+              int sm = 0;
+              int sn = 0;
+              lane_coords(lane, sm, sn);
+              const size_t x_row =
+                  (static_cast<size_t>(t) * outer + mt * 8 + sm) * inner;
+              a0[sm][sn + 0] = x_in[x_row + kp * 16 + sn + 0];
+              a0[sm][sn + 1] = x_in[x_row + kp * 16 + sn + 1];
+              a1[sm][sn + 0] = x_in[x_row + kp * 16 + 8 + sn + 0];
+              a1[sm][sn + 1] = x_in[x_row + kp * 16 + 8 + sn + 1];
+              const size_t b_idx =
+                  (static_cast<size_t>(nt) * b1_packed.shape.w + kp * 32 +
+                   lane) *
+                  4;
+              b0[sm][sn + 0] = b1_packed.data[b_idx + 0];
+              b0[sm][sn + 1] = b1_packed.data[b_idx + 1];
+              b1[sm][sn + 0] = b1_packed.data[b_idx + 2];
+              b1[sm][sn + 1] = b1_packed.data[b_idx + 3];
+            }
+            mma8x8(a0, b0, acc);
+            mma8x8(a1, b1, acc);
+          }
+          for (int i = 0; i < 8; ++i) {
+            for (int j = 0; j < 8; ++j) {
+              t_mat[static_cast<size_t>(mt * 8 + i) * inner + nt * 8 + j] =
+                  acc[i][j];
+            }
+          }
+        }
+      }
+      // Stage 2 using packed A2.
+      for (int mt = 0; mt < outer / 8; ++mt) {
+        for (int nt = 0; nt < inner / 8; ++nt) {
+          float acc[8][8] = {};
+          for (int jp = 0; jp < outer / 16; ++jp) {
+            float a0[8][8] = {};
+            float a1[8][8] = {};
+            float b0[8][8] = {};
+            float b1[8][8] = {};
+            for (int lane = 0; lane < 32; ++lane) {
+              int sm = 0;
+              int sn = 0;
+              lane_coords(lane, sm, sn);
+              const size_t a_idx =
+                  (static_cast<size_t>(mt) * a2_packed.shape.w + jp * 32 +
+                   lane) *
+                  4;
+              a0[sm][sn + 0] = a2_packed.data[a_idx + 0];
+              a0[sm][sn + 1] = a2_packed.data[a_idx + 1];
+              a1[sm][sn + 0] = a2_packed.data[a_idx + 2];
+              a1[sm][sn + 1] = a2_packed.data[a_idx + 3];
+              b0[sm][sn + 0] = t_mat[static_cast<size_t>(jp * 16 + sm) * inner +
+                                     nt * 8 + sn + 0];
+              b0[sm][sn + 1] = t_mat[static_cast<size_t>(jp * 16 + sm) * inner +
+                                     nt * 8 + sn + 1];
+              b1[sm][sn + 0] =
+                  t_mat[static_cast<size_t>(jp * 16 + 8 + sm) * inner + nt * 8 +
+                        sn + 0];
+              b1[sm][sn + 1] =
+                  t_mat[static_cast<size_t>(jp * 16 + 8 + sm) * inner + nt * 8 +
+                        sn + 1];
+            }
+            mma8x8(a0, b0, acc);
+            mma8x8(a1, b1, acc);
+          }
+          for (int i = 0; i < 8; ++i) {
+            for (int j = 0; j < 8; ++j) {
+              sim_out[(static_cast<size_t>(t) * outer + mt * 8 + i) * inner +
+                      nt * 8 + j] = acc[i][j];
+            }
+          }
+        }
+      }
+    }
+
+    std::vector<float> expected =
+        ReferenceOuter(ReferenceInner(x_in, tokens, outer, inner, iw), tokens,
+                       outer, inner, ow);
+    EXPECT_THAT(sim_out,
+                ::testing::Pointwise(
+                    FloatNearWithRelativeTolerance(2e-2f, 2e-2f), expected))
+        << "tokens=" << tokens << " " << inner << "x" << outer;
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(
     KroneckerRotationKernelTestSuite, KroneckerRotationKernelTest,
     Combine(

@@ -62,6 +62,97 @@ constexpr int kMaxFusedSmemBytes = 8192;
 constexpr int kMaxFusedOuterSize = 256;
 constexpr int kMaxTokensPerWg = 8;
 
+// Cap per-workgroup threadgroup memory for the Apple Metal `simdgroup_matrix`
+// kernel at 16 KiB so at least 2 workgroups fit concurrently on each 32 KiB
+// Apple GPU core, and cap per-warp 8x8 accumulator tiles at 16 (32 FP32
+// registers per thread) to avoid register spills.
+constexpr int kMaxAppleMmaSmemBytes = 16384;
+constexpr int kMaxAppleMmaTilesPerWarp = 16;
+
+// Apple `simdgroup_matrix<T, 8, 8>` lane-to-(row, col) fragment mapping.
+inline void AppleMma8x8Coords(int lane_id, int* sm, int* sn) {
+  const int qid = lane_id >> 2;
+  *sm = (qid & 4) + ((lane_id >> 1) & 3);
+  *sn = ((qid & 2) << 1) + ((lane_id & 1) << 1);
+}
+
+// Packs `B1 = R_inner^T` (`B1[k, n] = weights[n * inner_size + k]`) into
+// `BHWC(1, inner_size / 8, (inner_size / 16) * 32, 4)` so `lane_id` at
+// `(x = k_pair * 32 + lane_id, y = n_tile)` loads a single coalesced `half4`
+// holding two 8x8 MMA B-fragments (`.xy` for `k_pair * 16 + 0..7` and `.zw`
+// for `k_pair * 16 + 8..15`).
+TensorFloat32 MakeAppleMmaInnerWeights(int inner_size,
+                                       const std::vector<float>& weights) {
+  const int n_tiles = inner_size / 8;
+  const int k_pairs = inner_size / 16;
+  const int width = k_pairs * 32;
+  TensorFloat32 tensor;
+  tensor.shape = BHWC(1, n_tiles, width, 4);
+  tensor.data.resize(tensor.shape.DimensionsProduct());
+  for (int nt = 0; nt < n_tiles; ++nt) {
+    for (int kp = 0; kp < k_pairs; ++kp) {
+      for (int lane = 0; lane < 32; ++lane) {
+        int sm = 0;
+        int sn = 0;
+        AppleMma8x8Coords(lane, &sm, &sn);
+        const size_t dst =
+            (static_cast<size_t>(nt) * width + kp * 32 + lane) * 4;
+        const int n0 = nt * 8 + sn;
+        const int n1 = n0 + 1;
+        const int k0 = kp * 16 + sm;
+        const int k1 = k0 + 8;
+        tensor.data[dst + 0] =
+            weights[static_cast<size_t>(n0) * inner_size + k0];
+        tensor.data[dst + 1] =
+            weights[static_cast<size_t>(n1) * inner_size + k0];
+        tensor.data[dst + 2] =
+            weights[static_cast<size_t>(n0) * inner_size + k1];
+        tensor.data[dst + 3] =
+            weights[static_cast<size_t>(n1) * inner_size + k1];
+      }
+    }
+  }
+  return tensor;
+}
+
+// Packs `A2 = R_outer` (`A2[r, j] = weights[r * outer_size + j]`) into
+// `BHWC(1, outer_size / 8, (outer_size / 16) * 32, 4)` so `lane_id` at
+// `(x = j_pair * 32 + lane_id, y = m_tile)` loads a single coalesced `half4`
+// holding two 8x8 MMA A-fragments (`.xy` for `j_pair * 16 + 0..7` and `.zw`
+// for `j_pair * 16 + 8..15`).
+TensorFloat32 MakeAppleMmaOuterWeights(int outer_size,
+                                       const std::vector<float>& weights) {
+  const int m_tiles = outer_size / 8;
+  const int j_pairs = outer_size / 16;
+  const int width = j_pairs * 32;
+  TensorFloat32 tensor;
+  tensor.shape = BHWC(1, m_tiles, width, 4);
+  tensor.data.resize(tensor.shape.DimensionsProduct());
+  for (int mt = 0; mt < m_tiles; ++mt) {
+    for (int jp = 0; jp < j_pairs; ++jp) {
+      for (int lane = 0; lane < 32; ++lane) {
+        int sm = 0;
+        int sn = 0;
+        AppleMma8x8Coords(lane, &sm, &sn);
+        const size_t dst =
+            (static_cast<size_t>(mt) * width + jp * 32 + lane) * 4;
+        const int r = mt * 8 + sm;
+        const int j0 = jp * 16 + sn;
+        const int j1 = j0 + 8;
+        tensor.data[dst + 0] =
+            weights[static_cast<size_t>(r) * outer_size + j0];
+        tensor.data[dst + 1] =
+            weights[static_cast<size_t>(r) * outer_size + j0 + 1];
+        tensor.data[dst + 2] =
+            weights[static_cast<size_t>(r) * outer_size + j1];
+        tensor.data[dst + 3] =
+            weights[static_cast<size_t>(r) * outer_size + j1 + 1];
+      }
+    }
+  }
+  return tensor;
+}
+
 // Lays out the `[inner_size, inner_size]` matrix of the inner stage as
 // `BHWC(1, inner_size / 4, inner_size, 4)`: the texel at
 // `(x = input channel, y = output slice)` holds the weights of that input
@@ -162,6 +253,362 @@ std::string TokenCoordArgs(int k, const BHWC& shape) {
 std::string TokenBatchSuffix(int k, bool has_batch) {
   return has_batch ? absl::StrCat(", B", k) : "";
 }
+
+struct AppleMmaKernelConfig {
+  bool supported = false;
+  int d_tile = 0;
+  int m_per_warp = 0;
+  int num_warps = 0;
+  int ldt = 0;
+  int num_d_tiles = 0;
+  int total_tokens = 0;
+};
+
+int AppleMmaSmemStride(int d_tile) {
+  // Choose `ldt / 2 = 4 * odd` (`half2` = 4 B = 1 bank) so all 8 rows x 4
+  // column-pairs of an 8x8 MMA tile hit 32 distinct threadgroup memory banks.
+  return (d_tile % 16 == 0) ? (d_tile + 8) : d_tile;
+}
+
+AppleMmaKernelConfig ChooseAppleMmaConfig(const BHWC& shape, int inner_size,
+                                          int outer_size,
+                                          const GpuInfo& gpu_info) {
+  AppleMmaKernelConfig cfg;
+  if (!gpu_info.IsApple() || !gpu_info.IsApiMetal() ||
+      !gpu_info.apple_info.IsSIMDMatMulSupported() ||
+      !gpu_info.metal_info.IsSIMDMatMulSupported()) {
+    return cfg;
+  }
+  if (inner_size < 16 || inner_size % 16 != 0 || outer_size < 16 ||
+      outer_size % 16 != 0) {
+    return cfg;
+  }
+  const int64_t total_tokens_64 =
+      static_cast<int64_t>(shape.b) * shape.h * shape.w;
+  if (total_tokens_64 <= 0 ||
+      total_tokens_64 > std::numeric_limits<int>::max()) {
+    return cfg;
+  }
+  const int total_tokens = static_cast<int>(total_tokens_64);
+  const int max_wg_x = SafeLimit(gpu_info.GetMaxWorkGroupSizeForX(), 256);
+  const int max_wg_total = SafeLimit(gpu_info.GetMaxWorkGroupTotalSize(), 256);
+  const uint32_t max_groups_x =
+      SafeGroupLimit(gpu_info.GetMaxWorkGroupsCountForX(), 65535u);
+  const uint32_t max_groups_y =
+      SafeGroupLimit(gpu_info.GetMaxWorkGroupsCountForY(), 65535u);
+  if (static_cast<uint32_t>(total_tokens) > max_groups_y) {
+    return cfg;
+  }
+  const int max_warps = std::min(max_wg_x, max_wg_total) / 32;
+  if (max_warps < 1) {
+    return cfg;
+  }
+
+  int m_per_warp = 0;
+  int d_tile = 0;
+  if (total_tokens <= 4) {
+    // Decode / tiny batch: maximize workgroup parallelism across Apple GPU
+    // cores while minimizing per-warp MMA depth.
+    if (outer_size == 16) {
+      m_per_warp = 16;  // Single warp eliminates the workgroup barrier.
+    } else if (outer_size / 8 <= std::min(8, max_warps)) {
+      m_per_warp = 8;
+    } else if (outer_size / 16 <= std::min(16, max_warps)) {
+      m_per_warp = 16;
+    } else {
+      return cfg;
+    }
+    const int candidate = inner_size >= 32 ? 8 : 16;
+    const int ldt = AppleMmaSmemStride(candidate);
+    if (outer_size * ldt * 2 > kMaxAppleMmaSmemBytes ||
+        (m_per_warp / 8) * (candidate / 8) > kMaxAppleMmaTilesPerWarp) {
+      return cfg;
+    }
+    d_tile = candidate;
+  } else {
+    // Prefill: maximize input reuse and per-warp MMA tile density while
+    // staying within 16 KiB threadgroup memory and 32 FP32 accumulator regs.
+    if (outer_size / 16 <= std::min(16, max_warps)) {
+      m_per_warp = 16;
+    } else {
+      return cfg;
+    }
+    const int m_tiles = m_per_warp / 8;
+    for (int candidate : {64, 32, 16}) {
+      if (inner_size % candidate != 0) continue;
+      const int n_tiles = candidate / 8;
+      const int ldt = AppleMmaSmemStride(candidate);
+      if (m_tiles * n_tiles <= kMaxAppleMmaTilesPerWarp &&
+          outer_size * ldt * 2 <= kMaxAppleMmaSmemBytes) {
+        d_tile = candidate;
+        break;
+      }
+    }
+    if (d_tile == 0) {
+      return cfg;
+    }
+  }
+
+  const int num_warps = outer_size / m_per_warp;
+  const int num_d_tiles = inner_size / d_tile;
+  if (num_warps <= 0 || num_warps > max_warps ||
+      static_cast<uint32_t>(num_d_tiles) > max_groups_x) {
+    return cfg;
+  }
+  cfg.supported = true;
+  cfg.d_tile = d_tile;
+  cfg.m_per_warp = m_per_warp;
+  cfg.num_warps = num_warps;
+  cfg.ldt = AppleMmaSmemStride(d_tile);
+  cfg.num_d_tiles = num_d_tiles;
+  cfg.total_tokens = total_tokens;
+  return cfg;
+}
+
+// Apple Metal FP16 `simdgroup_matrix<half, 8, 8>` fused 2-stage Kronecker
+// rotation: `Y = rot_outer @ (X @ rot_inner^T)` with FP32 MMA accumulation.
+//
+// Each workgroup processes 1 token and a `d_tile`-column strip across all
+// `outer_size` rows using `num_warps` SIMD groups (`m_per_warp` rows/warp):
+//   - Stage 1 reads `X` directly from global/texture memory into `half2` MMA
+//     fragments via 100%-utilized `half4` loads + 1-cycle `simd_shuffle_xor`
+//     (no `X_smem` or pre-Stage-1 barrier), multiplies by pre-packed `B1 =
+//     rot_inner^T`, and stages `T` into bank-conflict-free `T_smem`.
+//   - Stage 2 multiplies pre-packed `A2 = rot_outer` by `T_smem` (reusing the
+//     same FP32 accumulator registers) and packs `Y` back into `half4` slices
+//     via `simd_shuffle_xor` for direct `dst_tensor.Write` (no `Y_smem` or
+//     post-Stage-2 barrier).
+class KroneckerRotationAppleMmaOp : public GPUOperation {
+ public:
+  KroneckerRotationAppleMmaOp(const BHWC& shape, int inner_size, int outer_size,
+                              const AppleMmaKernelConfig& cfg, bool has_batch)
+      : cfg_(cfg) {
+    tensor_to_grid_ = ::ml_drift::TensorToGrid::kCustom;
+    work_group_size_ = int3(32 * cfg.num_warps, 1, 1);
+    if (!(shape.b == 1 && shape.h == 1)) {
+      args_.AddInt("src_w", shape.w);
+    }
+    if (shape.b > 1) {
+      args_.AddInt("src_b", shape.b);
+    }
+    code_ = GenerateCode(shape, inner_size, outer_size, cfg, has_batch);
+  }
+
+  int3 GetGridSize() const override {
+    return int3(32 * cfg_.num_warps * cfg_.num_d_tiles, cfg_.total_tokens, 1);
+  }
+
+  std::vector<int3> GetPossibleKernelWorkGroups(
+      TuningType, const GpuInfo&,
+      const KernelInfo& kernel_info) const override {
+    return FixedWorkGroupIfSupported(work_group_size_, kernel_info);
+  }
+
+ private:
+  static std::string GenerateCode(const BHWC& shape, int inner_size,
+                                  int outer_size,
+                                  const AppleMmaKernelConfig& cfg,
+                                  bool has_batch) {
+    const int block_slices = inner_size / 4;
+    const int m_tiles = cfg.m_per_warp / 8;
+    const int n_tiles = cfg.d_tile / 8;
+    const int k_pairs = inner_size / 16;
+    const int j_pairs = outer_size / 16;
+    const int smem_elems = outer_size * cfg.ldt;
+    const std::string coord_args = TokenCoordArgs(0, shape);
+    const std::string batch_suffix = TokenBatchSuffix(0, has_batch);
+
+    std::string c = R"(#include <metal_simdgroup_matrix>
+
+inline float2 mma_f16_f32_8x8(half2 A, half2 B, float2 C) {
+  metal::simdgroup_matrix<float, 8, 8> D_mat;
+  metal::simdgroup_matrix<half, 8, 8> A_mat;
+  metal::simdgroup_matrix<half, 8, 8> B_mat;
+  metal::simdgroup_matrix<float, 8, 8> C_mat;
+  reinterpret_cast<thread half2&>(A_mat.thread_elements()) = A;
+  reinterpret_cast<thread half2&>(B_mat.thread_elements()) = B;
+  reinterpret_cast<thread float2&>(C_mat.thread_elements()) = C;
+  metal::simdgroup_multiply_accumulate(D_mat, A_mat, B_mat, C_mat);
+  return reinterpret_cast<thread float2&>(D_mat.thread_elements());
+}
+
+MAIN_FUNCTION($0) {
+)";
+    absl::StrAppend(&c, "  __local half T_smem[", smem_elems, "];\n");
+    c += "  int tid = ucl::GetLocalId<0>();\n";
+    c += "  int sg_id = tid >> 5;\n";
+    c += "  int lane_id = tid & 31;\n";
+    c += "  int qid = lane_id >> 2;\n";
+    c += "  int sm = (qid & 4) + ((lane_id >> 1) & 3);\n";
+    c += "  int sn = ((qid & 2) << 1) + ((lane_id & 1) << 1);\n";
+    c += "  int s_sub = (qid >> 1) & 1;\n";
+    c += "  int is_odd = lane_id & 1;\n";
+    c += "  int d_tile_idx = ucl::GetGroupId<0>();\n";
+    c += "  int tok = ucl::GetGroupId<1>();\n";
+    AppendTokenCoords(&c, 0, "tok", shape, has_batch);
+    absl::StrAppend(&c, "  int d_tile_base = d_tile_idx * ", n_tiles, ";\n");
+    absl::StrAppend(&c, "  int d_slice_base = d_tile_idx * ", cfg.d_tile / 4,
+                    ";\n");
+    absl::StrAppend(&c, "  int m_tile_base = sg_id * ", m_tiles, ";\n");
+
+    for (int mi = 0; mi < m_tiles; ++mi) {
+      absl::StrAppend(&c, "  int row", mi, " = (m_tile_base + ", mi,
+                      ") * 8 + sm;\n");
+      absl::StrAppend(&c, "  int row_slice", mi, " = row", mi, " * ",
+                      block_slices, ";\n");
+    }
+
+    // Stage 1: T = X @ R_inner^T.
+    for (int mi = 0; mi < m_tiles; ++mi) {
+      for (int ni = 0; ni < n_tiles; ++ni) {
+        absl::StrAppend(&c, "  float2 acc_", mi, "_", ni, " = float2(0.0f);\n");
+      }
+    }
+    if (k_pairs <= 8) {
+      c += "  #pragma unroll\n";
+    }
+    absl::StrAppend(&c, "  for (int kp = 0; kp < ", k_pairs, "; ++kp) {\n");
+    c += "    int k_s = kp * 4 + s_sub + (is_odd << 1);\n";
+    c += "    int bx = kp * 32 + lane_id;\n";
+    for (int mi = 0; mi < m_tiles; ++mi) {
+      absl::StrAppend(&c, "    half4 vx", mi,
+                      " = ucl::Convert<half4>(args.src_tensor.Read(",
+                      coord_args, ", row_slice", mi, " + k_s", batch_suffix,
+                      "));\n");
+      absl::StrAppend(&c, "    half2 ph", mi,
+                      " = as_type<half2>(simd_shuffle_xor("
+                      "as_type<uint>(vx",
+                      mi, ".zw), ushort(1)));\n");
+      absl::StrAppend(&c, "    half2 pl", mi,
+                      " = as_type<half2>(simd_shuffle_xor("
+                      "as_type<uint>(vx",
+                      mi, ".xy), ushort(1)));\n");
+      absl::StrAppend(&c, "    half2 a", mi, "_k0 = (is_odd == 0) ? vx", mi,
+                      ".xy : ph", mi, ";\n");
+      absl::StrAppend(&c, "    half2 a", mi, "_k1 = (is_odd == 0) ? pl", mi,
+                      " : vx", mi, ".zw;\n");
+    }
+    for (int ni = 0; ni < n_tiles; ++ni) {
+      absl::StrAppend(&c, "    {\n");
+      absl::StrAppend(&c,
+                      "      half4 b01 = ucl::Convert<half4>("
+                      "args.inner_weights.Read(bx, d_tile_base + ",
+                      ni, ", 0));\n");
+      for (int mi = 0; mi < m_tiles; ++mi) {
+        absl::StrAppend(&c, "      acc_", mi, "_", ni, " = mma_f16_f32_8x8(a",
+                        mi, "_k0, b01.xy, acc_", mi, "_", ni, ");\n");
+        absl::StrAppend(&c, "      acc_", mi, "_", ni, " = mma_f16_f32_8x8(a",
+                        mi, "_k1, b01.zw, acc_", mi, "_", ni, ");\n");
+      }
+      c += "    }\n";
+    }
+    c += "  }\n";
+
+    // Stage T into bank-conflict-free threadgroup memory.
+    for (int mi = 0; mi < m_tiles; ++mi) {
+      absl::StrAppend(&c, "  {\n    int t_base = row", mi, " * ", cfg.ldt,
+                      " + sn;\n");
+      for (int ni = 0; ni < n_tiles; ++ni) {
+        absl::StrAppend(&c,
+                        "    *reinterpret_cast<__local half2*>(&T_smem[t_base "
+                        "+ ",
+                        ni * 8, "]) = half2(acc_", mi, "_", ni, ");\n");
+      }
+      c += "  }\n";
+    }
+    if (cfg.num_warps == 1) {
+      c += "  ucl::SyncThreads<SubGroup, Local>();\n";
+    } else {
+      c += "  ucl::SyncThreads<WorkGroup, Local>();\n";
+    }
+
+    // Stage 2: Y = R_outer @ T, reusing the same accumulator registers.
+    for (int mi = 0; mi < m_tiles; ++mi) {
+      for (int ni = 0; ni < n_tiles; ++ni) {
+        absl::StrAppend(&c, "  acc_", mi, "_", ni, " = float2(0.0f);\n");
+      }
+    }
+    if (j_pairs <= 8) {
+      c += "  #pragma unroll\n";
+    }
+    absl::StrAppend(&c, "  for (int jp = 0; jp < ", j_pairs, "; ++jp) {\n");
+    c += "    int ax = jp * 32 + lane_id;\n";
+    for (int mi = 0; mi < m_tiles; ++mi) {
+      absl::StrAppend(&c, "    half4 a2_", mi,
+                      " = ucl::Convert<half4>(args.outer_weights.Read(ax, "
+                      "m_tile_base + ",
+                      mi, ", 0));\n");
+    }
+    absl::StrAppend(&c, "    int t0_row = (jp * 16 + sm) * ", cfg.ldt,
+                    " + sn;\n");
+    absl::StrAppend(&c, "    int t1_row = (jp * 16 + 8 + sm) * ", cfg.ldt,
+                    " + sn;\n");
+    for (int ni = 0; ni < n_tiles; ++ni) {
+      absl::StrAppend(&c, "    {\n");
+      absl::StrAppend(&c,
+                      "      half2 t0 = *reinterpret_cast<const __local "
+                      "half2*>(&T_smem[t0_row + ",
+                      ni * 8, "]);\n");
+      absl::StrAppend(&c,
+                      "      half2 t1 = *reinterpret_cast<const __local "
+                      "half2*>(&T_smem[t1_row + ",
+                      ni * 8, "]);\n");
+      for (int mi = 0; mi < m_tiles; ++mi) {
+        absl::StrAppend(&c, "      acc_", mi, "_", ni, " = mma_f16_f32_8x8(a2_",
+                        mi, ".xy, t0, acc_", mi, "_", ni, ");\n");
+        absl::StrAppend(&c, "      acc_", mi, "_", ni, " = mma_f16_f32_8x8(a2_",
+                        mi, ".zw, t1, acc_", mi, "_", ni, ");\n");
+      }
+      c += "    }\n";
+    }
+    c += "  }\n";
+
+    // Pack MMA fragments back into `half4` slices via `simd_shuffle_xor` and
+    // write directly to `dst_tensor`.
+    for (int mi = 0; mi < m_tiles; ++mi) {
+      absl::StrAppend(&c, "  {\n    int dst_base = row_slice", mi,
+                      " + d_slice_base;\n");
+      if (n_tiles == 1) {
+        absl::StrAppend(&c, "    half2 y0_h = half2(acc_", mi, "_0);\n");
+        c += "    half2 y0_p = as_type<half2>(simd_shuffle_xor("
+             "as_type<uint>(y0_h), ushort(1)));\n";
+        c += "    if (is_odd == 0) {\n";
+        // `Write` takes a plain identifier: a linked elementwise operation
+        // derives the name of its output variable from this argument.
+        c += "      args.dst_tensor::type res = "
+             "ucl::Convert<args.dst_tensor::type>(half4(y0_h, y0_p));\n";
+        absl::StrAppend(&c, "      args.dst_tensor.Write(res, ", coord_args,
+                        ", dst_base + s_sub", batch_suffix, ");\n");
+        c += "    }\n";
+      } else {
+        for (int np = 0; np < n_tiles / 2; ++np) {
+          absl::StrAppend(&c, "    {\n");
+          absl::StrAppend(&c, "      half2 y0_h = half2(acc_", mi, "_", 2 * np,
+                          ");\n");
+          absl::StrAppend(&c, "      half2 y1_h = half2(acc_", mi, "_",
+                          2 * np + 1, ");\n");
+          c += "      half2 y0_p = as_type<half2>(simd_shuffle_xor("
+               "as_type<uint>(y0_h), ushort(1)));\n";
+          c += "      half2 y1_p = as_type<half2>(simd_shuffle_xor("
+               "as_type<uint>(y1_h), ushort(1)));\n";
+          c += "      half4 out_v = (is_odd == 0) ? half4(y0_h, y0_p) : "
+               "half4(y1_p, y1_h);\n";
+          c += "      args.dst_tensor::type res = "
+               "ucl::Convert<args.dst_tensor::type>(out_v);\n";
+          absl::StrAppend(&c, "      args.dst_tensor.Write(res, ", coord_args,
+                          ", dst_base + ", np * 4,
+                          " + s_sub + (is_odd << 1)", batch_suffix, ");\n");
+          c += "    }\n";
+        }
+      }
+      c += "  }\n";
+    }
+    c += "}\n";
+    return c;
+  }
+
+  AppleMmaKernelConfig cfg_;
+};
 
 struct FusedKernelConfig {
   bool supported = false;
@@ -679,14 +1126,42 @@ absl::StatusOr<GpuModelBuilder::TensorHandle> AddKroneckerRotation(
   const bool has_batch = src.tensor_desc.HasAxis(Axis::kBatch);
   const GpuInfo& gpu_info = model_builder->gpu_info();
 
+  TensorDescriptor dst_desc;
+  src.tensor_desc.CopyWithoutData(&dst_desc);
+  const GpuModelBuilder::TensorHandle dst = model_builder->AddTensor(dst_desc);
+
+  if (has_outer &&
+      src.tensor_desc.GetDataType() == ::ml_drift::DataType::kFloat16) {
+    const AppleMmaKernelConfig mma_cfg =
+        ChooseAppleMmaConfig(shape, attr.inner_size, attr.outer_size, gpu_info);
+    if (mma_cfg.supported) {
+      const GpuModelBuilder::TensorHandle inner_weights =
+          model_builder->AddConstantTensor(
+              MakeAppleMmaInnerWeights(attr.inner_size, attr.inner_weights),
+              src.tensor_desc.GetDataType());
+      const GpuModelBuilder::TensorHandle outer_weights =
+          model_builder->AddConstantTensor(
+              MakeAppleMmaOuterWeights(attr.outer_size, attr.outer_weights),
+              src.tensor_desc.GetDataType());
+      auto op = std::make_unique<KroneckerRotationAppleMmaOp>(
+          shape, attr.inner_size, attr.outer_size, mma_cfg, has_batch);
+      op->AddSrcTensor("src_tensor", src.tensor_desc);
+      op->AddSrcTensor("inner_weights", inner_weights.tensor_desc);
+      op->AddSrcTensor("outer_weights", outer_weights.tensor_desc);
+      op->AddDstTensor("dst_tensor", dst_desc);
+      op->flops_ = static_cast<uint64_t>(shape.DimensionsProduct()) * 2 *
+                   (attr.inner_size + attr.outer_size);
+      model_builder->AddGpuOperation({src, inner_weights, outer_weights}, {dst},
+                                     std::move(op),
+                                     "kronecker_rotation_apple_mma");
+      return dst;
+    }
+  }
+
   const GpuModelBuilder::TensorHandle inner_weights =
       model_builder->AddConstantTensor(
           MakeInnerStageWeights(attr.inner_size, attr.inner_weights),
           src.tensor_desc.GetDataType());
-
-  TensorDescriptor dst_desc;
-  src.tensor_desc.CopyWithoutData(&dst_desc);
-  const GpuModelBuilder::TensorHandle dst = model_builder->AddTensor(dst_desc);
 
   if (has_outer) {
     const FusedKernelConfig cfg = ChooseFusedKernelConfig(
