@@ -18,6 +18,8 @@
 #define INCLUDE_GOOGLE_TENSOR_COMPILE_FLAGS
 #define INCLUDE_SAMSUNG_COMPILE_FLAGS
 
+#include <chrono>  // NOLINT
+#include <filesystem>  // NOLINT
 #include <memory>
 #include <string>
 #include <utility>
@@ -36,6 +38,7 @@
 #include "litert/cc/options/litert_qualcomm_options.h"
 #include "litert/cc/options/litert_samsung_options.h"
 #include "litert/tools/apply_plugin.h"
+#include "litert/tools/convert_quant_to_float.h"
 #include "litert/tools/flags/apply_plugin_flags.h"
 #include "litert/tools/flags/common_flags.h"
 #include "litert/tools/flags/flag_types.h"
@@ -182,5 +185,28 @@ int main(int argc, char* argv[]) {
 
   run->options = std::move(*opts);
 
-  return ApplyPlugin(std::move(run));
+  if (!absl::GetFlag(FLAGS_strip_quant)) {
+    return ApplyPlugin(std::move(run));
+  }
+  std::error_code ec;
+  const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto float_model = std::filesystem::temp_directory_path(ec) /
+                           absl::StrFormat("strip_quant_%d.tflite", now);
+  auto stats = litert::tools::ConvertQuantToFloatFile(
+      absl::GetFlag(FLAGS_model), float_model.string());
+  int status = 1;
+  if (stats) {
+    run->dump_out.Get().get() << absl::StreamFormat(
+        "strip_quant: %d tensors -> FLOAT32, %d constants dequantized, %d "
+        "Q/DQ ops -> Cast\n",
+        stats->tensors_dequantized, stats->constants_dequantized,
+        stats->qdq_ops_replaced);
+    run->model = float_model.string();
+    status = ApplyPlugin(std::move(run));
+  } else {
+    run->dump_out.Get().get()
+        << "--strip_quant failed: " << stats.Error().Message() << "\n";
+  }
+  std::filesystem::remove(float_model, ec);
+  return status;
 }
