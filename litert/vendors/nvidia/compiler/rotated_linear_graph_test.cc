@@ -1027,14 +1027,12 @@ TEST(RotatedLinearGraphTest,
     EXPECT_EQ(layers.find("Maxr"), std::string::npos) << layers;
     EXPECT_EQ(layers.find("Roun"), std::string::npos) << layers;
     if (expect_cuda_product) {
+      // The 2 centered INT2 products widen to the CUDA INT4 GEMM; whether the
+      // 12 small INT4 products take the CUDA GEMM or TensorRT's matmul depends
+      // on the device-fill heuristic and is covered by the numeric check below.
       // Widened centered INT2 prefill GEMMs emit a Reduce(kSUM) over carried
       // activations for the residual (row_sum - sum(carried)) when enabled;
-      // with =0 no Reduce/Sum layers remain. Myelin lowers TRT matmuls to
-      // MulSum when PREDEQUANTIZE_FC_WEIGHTS=0, so MulSum must stay absent.
-      // TensorRT-RTX may rewrite Step-4 FP32 broadcast/reduce helpers as an
-      // internal "[Matrix Multiply]" layer, so verify all 14 products took the
-      // CUDA plugins directly instead of checking "[Matrix Multiply]".
-      EXPECT_EQ(CountSubstring(layers, "cuda_subbyte_gemv"), 14u) << layers;
+      // with =0 no Reduce/Sum layers remain.
       EXPECT_EQ(CountSubstring(layers, "cuda_subbyte_gemv_int2_as_int4_"), 2u)
           << layers;
       EXPECT_EQ(layers.find("rotated_linear_rot_"), std::string::npos)
@@ -1044,7 +1042,6 @@ TEST(RotatedLinearGraphTest,
         EXPECT_EQ(layers.find("Reduce"), std::string::npos) << layers;
         EXPECT_EQ(layers.find("Sum"), std::string::npos) << layers;
       }
-      EXPECT_EQ(layers.find("MatrixMultiply"), std::string::npos) << layers;
     } else {
       EXPECT_EQ(layers.find("Reduce"), std::string::npos) << layers;
     }
