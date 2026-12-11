@@ -57,7 +57,10 @@ __device__ __forceinline__ void ComputeGates(
 // owns kPerThread virtual lanes (1 for 256 threads, 2 for 128 threads) and
 // stages its stream chunks in registers across the norm reduction. All stream
 // loads issue before the gate barrier so in-place writes to `streams_out`
-// never stall or race with reads of `streams`.
+// never stall or race with reads of `streams`. The norm's scale is loaded
+// with them where a thread's registers hold it (as the sublayer's values are),
+// so its values are there when the sum of squares is and no load waits behind
+// the sum's barrier.
 template <int kThreads, int kInject, bool kNorm, int kSteps>
 __global__ void __launch_bounds__(kThreads)
     HcInjectNormVecKernel(LiteRtNvidiaHcInjectNormParams p,
@@ -74,6 +77,7 @@ __global__ void __launch_bounds__(kThreads)
       kInject != kLiteRtNvidiaHcInjectNone && (kPerThread * kSteps) <= 4;
   constexpr bool kPrefetchShared =
       kInject == kLiteRtNvidiaHcInjectMoe && (kPerThread * kSteps) <= 4;
+  constexpr bool kPrefetchScale = kNorm && (kPerThread * kSteps) <= 4;
   __shared__ float group_sums[kNorm ? kHcGroups : 1];
   __shared__ float gates[kInject != kLiteRtNvidiaHcInjectNone ? 2 : 1];
 
@@ -88,6 +92,8 @@ __global__ void __launch_bounds__(kThreads)
   uint2 s_vec[kPerThread][kSteps];
   uint2 sub_vec[kPrefetchSub ? kPerThread : 1][kPrefetchSub ? kSteps : 1];
   uint2 sh_vec[kPrefetchShared ? kPerThread : 1][kPrefetchShared ? kSteps : 1];
+  uint2 sc_vec[kPrefetchScale ? kPerThread : 1][kPrefetchScale ? kSteps : 1];
+  const size_t scale_base4 = static_cast<size_t>(stream) * total4;
 
 #pragma unroll
   for (int i = 0; i < kPerThread; ++i) {
@@ -106,6 +112,9 @@ __global__ void __launch_bounds__(kThreads)
         }
         if constexpr (kPrefetchShared) {
           sh_vec[i][s] = __ldg(shared + row_base4 + idx4);
+        }
+        if constexpr (kPrefetchScale) {
+          sc_vec[i][s] = __ldg(scale + scale_base4 + idx4);
         }
       }
     }
@@ -167,7 +176,6 @@ __global__ void __launch_bounds__(kThreads)
   if constexpr (!kNorm) return;
   const float factor =
       HcNormFactor(HcSumLanes<kThreads>(lane_sums, group_sums), p.width, p.eps);
-  const size_t scale_base4 = static_cast<size_t>(stream) * total4;
 #pragma unroll
   for (int i = 0; i < kPerThread; ++i) {
     const int lane_id = tid + i * kThreads;
@@ -176,7 +184,10 @@ __global__ void __launch_bounds__(kThreads)
       const int idx4 = lane_id + s * kHcLanes;
       if (idx4 < total4) {
         const float4 v = HcUnpackBf16x4(s_vec[i][s]);
-        const float4 sc = HcUnpackBf16x4(__ldg(scale + scale_base4 + idx4));
+        const uint2 raw_scale = kPrefetchScale
+                                    ? sc_vec[i][s]
+                                    : __ldg(scale + scale_base4 + idx4);
+        const float4 sc = HcUnpackBf16x4(raw_scale);
         normed_out[stream_base4 + idx4] = HcPackBits4(
             HcNormed(v.x, factor, sc.x), HcNormed(v.y, factor, sc.y),
             HcNormed(v.z, factor, sc.z), HcNormed(v.w, factor, sc.w));
