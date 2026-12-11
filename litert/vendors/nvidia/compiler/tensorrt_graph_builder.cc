@@ -11612,6 +11612,7 @@ class TensorRtGraphBuilder {
           launch(padded_q, padded_mask, padded_tokens, /*shared=*/false));
       LITERT_ASSIGN_OR_RETURN(out, SliceTensorAxis(padded_out, 2, 0, tokens));
     } else if (plain_block && block.group > 1 && block.group * tokens < 16 &&
+               DecodeSlotsRequested() == 0 &&
                EnvEnabled("LITERT_NVIDIA_TENSORRT_GLOBAL_DECODE_TOKENS",
                           true) &&
                LiteRtNvidiaGlobalAttentionHeadsSupports(
@@ -11627,6 +11628,10 @@ class TensorRtGraphBuilder {
       // (LiteRtNvidiaLaunchGlobalAttentionHeads). 16 rows keep the launch
       // below, the tensor-core kernel a KV head at a time.
       // LITERT_NVIDIA_TENSORRT_GLOBAL_DECODE_TOKENS=0 keeps it for all.
+      // So does a build with batched decode slots
+      // (LITERT_NVIDIA_DISPATCH_SLOTS): only the launch below has a twin that
+      // runs the slots of a batched step in one launch, and a launch of
+      // tokens would run once per slot.
       LITERT_ASSIGN_OR_RETURN(out, launch(q, mask_in, tokens, /*shared=*/true));
     } else {
       LITERT_ASSIGN_OR_RETURN(out,
