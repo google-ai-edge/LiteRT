@@ -342,6 +342,20 @@ cc_test(
     ],
 )
 
+cc_library(
+    name = "moe_placement",
+    hdrs = ["moe_placement.h"],
+)
+
+cc_test(
+    name = "moe_placement_test",
+    srcs = ["moe_placement_test.cc"],
+    deps = [
+        ":moe_placement",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 # Pure C++ MoE weight encoding IDs and INT2->INT4 re-encoding tables (shared by
 # moe_ext_op and moe_plugin without pulling FlatBuffers into dispatch_api_so).
 cc_library(
@@ -759,6 +773,7 @@ cc_library(
     deps = [
         ":kronecker_rotation_plugin",
         ":moe_ext_encoding",
+        ":moe_placement",
         ":moe_scale_blocks",
         "//litert/vendors/nvidia:windows_compat",
         "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
