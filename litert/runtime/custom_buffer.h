@@ -58,6 +58,9 @@ class CustomBuffer {
   // Clears the Custom buffer.
   Expected<void> Clear();
 
+  // Copies data from `src` into this custom buffer on device.
+  Expected<void> CopyFrom(CustomBuffer& src);
+
   // Creates a custom buffer.
   static Expected<CustomBuffer> Alloc(LiteRtEnvironment env,
                                       const LiteRtRankedTensorType& tensor_type,
