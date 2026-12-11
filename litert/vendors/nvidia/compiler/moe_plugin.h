@@ -22,6 +22,7 @@
 #include "NvInferRuntime.h"
 
 struct LiteRtNvidiaMoeArena;  // trtllm/int4_block_gemv.h
+struct LiteRtNvidiaMoeStage;  // trtllm/int4_block_gemv.h
 
 namespace litert::nvidia {
 
@@ -166,6 +167,27 @@ void SetMoeFinalFreeMbOverrideForTest(bool enabled, int64_t mb) noexcept;
 // Overrides LITERT_NVIDIA_MOE_POST_ALLOC_MB for tests: >= 0 forces the
 // post-allocation estimate to `mb` MiB, < 0 restores the environment/hint.
 void SetMoePostAllocMbOverrideForTest(int64_t mb) noexcept;
+
+// Overrides LITERT_NVIDIA_MOE_HOST_STAGING for tests: 0 disables decode
+// staging and prefill prefetch buffers, > 0 enables them, < 0 restores the
+// environment setting (default on).
+void SetMoeHostStagingOverrideForTest(int32_t mode) noexcept;
+
+// Overrides LITERT_NVIDIA_MOE_STAGE_SLOTS for tests: 0 selects automatically,
+// > 0 forces that slot count (clamped to [top_k, min(experts, 64)]), < 0
+// restores the environment setting (default 0 / auto).
+void SetMoeStageSlotsOverrideForTest(int32_t slots) noexcept;
+
+// Overrides LITERT_NVIDIA_MOE_STAGE_STICKY for tests: 0 disables sticky slot
+// reuse, > 0 enables it, < 0 restores the environment setting (default on).
+void SetMoeStageStickyOverrideForTest(int32_t mode) noexcept;
+
+// Inspects a loaded arena's host-offload staging and shared prefetch buffer
+// state without closing any pending promotion batch. Returns false if the
+// arena is not loaded. For tests.
+bool GetMoeArenaOffloadForTest(const MoeExpertSource& source,
+                               LiteRtNvidiaMoeStage* stage, size_t* stage_bytes,
+                               size_t* prefetch_bytes) noexcept;
 
 }  // namespace litert::nvidia
 
