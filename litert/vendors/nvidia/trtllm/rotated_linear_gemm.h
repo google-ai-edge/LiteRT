@@ -226,4 +226,24 @@ extern "C" void LiteRtNvidiaSetRotatedLinearGemmSmCountForTest(
 extern "C" void LiteRtNvidiaSetRotatedLinearGemmMaxBlocksPerSmForTest(
     int32_t blocks);
 
+// Stage-copy variant of the prefill GEMM's uniform kernels. Every variant
+// produces the same output bits as Off (0). When non-zero, mixed-width batches
+// launch one uniform kernel per width and this takes precedence over
+// LITERT_NVIDIA_ROTATED_LINEAR_GEMM_GEOMETRY.
+enum LiteRtNvidiaRotatedLinearGemmStages : int32_t {
+  // Legacy stage copies (geometry controlled by
+  // LITERT_NVIDIA_ROTATED_LINEAR_GEMM_GEOMETRY). The default.
+  kLiteRtNvidiaRotatedLinearGemmStagesOff = 0,
+  // Lean stages (a): skip weight copies past a member's channels (zeroing
+  // those shared-memory rows once) and run INT8 at 128-dim x 2 stages
+  // (73,728 B).
+  kLiteRtNvidiaRotatedLinearGemmStagesLean = 1,
+};
+
+// Which stage variant the GEMM launches run: Off (0) unless the environment
+// has LITERT_NVIDIA_ROTATED_LINEAR_GEMM_STAGES set to a value of the enum,
+// read once per process. For tests: a value of the enum whatever the
+// environment says; a negative value goes back to the environment's choice.
+extern "C" void LiteRtNvidiaSetRotatedLinearGemmStagesForTest(int32_t mode);
+
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_ROTATED_LINEAR_GEMM_H_
