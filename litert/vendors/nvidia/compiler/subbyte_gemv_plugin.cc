@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -55,6 +56,22 @@ bool SkipPluginFamily(const char* family) {
     at = end + 1;
   }
   return false;
+}
+
+std::atomic<int> g_rotated_group_plugin_fused_for_test{-1};
+
+// Single-launch fused rotation+GEMV is opt-in (default off) because inside a
+// captured CUDA graph the two-launch path runs faster on both RTX 4090 and
+// RTX 5090 Laptop. Set LITERT_NVIDIA_ROTATED_GROUP_FUSED_LAUNCH=1 to opt in.
+bool RotatedGroupPluginFusedEnabled() {
+  const int forced =
+      g_rotated_group_plugin_fused_for_test.load(std::memory_order_relaxed);
+  if (forced >= 0) return forced != 0;
+  static const bool from_env = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_ROTATED_GROUP_FUSED_LAUNCH");
+    return value != nullptr && std::strcmp(value, "1") == 0;
+  }();
+  return from_env;
 }
 
 constexpr char kPluginName[] = "LiteRtNvidiaSubbyteGemv";
@@ -1596,7 +1613,7 @@ class RotatedLinearGroupPlugin final : public nvinfer1::IPluginV3,
     // On cudaErrorNotSupported (switch off or unsupported key geometry),
     // nothing was launched and we fall through to Launch A + Launch B.
     if (rows == 1 && fused_state_ != nullptr && num_rotated_keys_ > 0 &&
-        num_rotated_keys_ == num_keys_) {
+        num_rotated_keys_ == num_keys_ && RotatedGroupPluginFusedEnabled()) {
       LiteRtNvidiaRotatedGroupKey fused_keys[kMaxGroupKeys];
       for (int32_t k = 0; k < num_keys_; ++k) {
         const size_t kidx = static_cast<size_t>(k);
@@ -2201,6 +2218,11 @@ nvinfer1::IPluginV3* CreateRotatedLinearGroupPlugin(
   } catch (...) {
     return nullptr;
   }
+}
+
+void SetRotatedGroupPluginFusedForTest(int32_t enabled) noexcept {
+  g_rotated_group_plugin_fused_for_test.store(enabled,
+                                              std::memory_order_relaxed);
 }
 
 void EnsureSubbyteGemvPluginRegistered() noexcept {

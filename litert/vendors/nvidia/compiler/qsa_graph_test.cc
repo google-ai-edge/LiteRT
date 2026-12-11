@@ -1156,7 +1156,7 @@ TEST(QsaGraphTest, MaskIntervalsMatchesDirectMaskBitForBit) {
           on_session.Build(&block, tokens, /*in_place=*/true));
     }
     {
-      ScopedEnvVar intervals("LITERT_NVIDIA_QSA_MASK_INTERVALS", nullptr);
+      ScopedEnvVar intervals("LITERT_NVIDIA_QSA_MASK_INTERVALS", "0");
       ASSERT_NO_FATAL_FAILURE(
           off_session.Build(&block, tokens, /*in_place=*/true));
     }

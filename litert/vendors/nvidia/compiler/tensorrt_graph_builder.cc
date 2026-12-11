@@ -19714,11 +19714,11 @@ class TensorRtGraphBuilder {
   }
 
   // Optional [1, S, 4] INT32 interval summary for BOOL QSA masks, memoized
-  // once per distinct mask tensor (enabled by LITERT_NVIDIA_QSA_MASK_INTERVALS
-  // == "1", default off until device-validated).
+  // once per distinct mask tensor (enabled by default; set
+  // LITERT_NVIDIA_QSA_MASK_INTERVALS=0 to disable).
   static bool QsaMaskIntervalsEnabled() {
     const char* value = std::getenv("LITERT_NVIDIA_QSA_MASK_INTERVALS");
-    return value != nullptr && std::strcmp(value, "1") == 0;
+    return value == nullptr || std::strcmp(value, "0") != 0;
   }
 
   Expected<nvinfer1::ITensor*> GetQsaMaskRows(nvinfer1::ITensor* mask) {
