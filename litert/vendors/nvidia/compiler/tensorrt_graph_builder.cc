@@ -5082,6 +5082,7 @@ class TensorRtGraphBuilder {
     LITERT_RETURN_IF_ERROR(FindQuantRegions(subgraph));
     LITERT_RETURN_IF_ERROR(FindMoeInputRotations(subgraph));
     FindFp32LogitsHead(subgraph, trtllm_head);
+    FindFp32RouterLogits(subgraph);
     if (megakernel_body_) {
       LITERT_RETURN_IF_ERROR(LowerMegakernel(subgraph));
     }
@@ -5508,10 +5509,10 @@ class TensorRtGraphBuilder {
     return std::optional<TensorRtStepFeedBuildData>(std::move(feed));
   }
 
-  // An LM-head producer and its single-consumer elementwise tail (RESHAPE,
-  // CAST, soft-cap DIV/TANH/MUL by scalar) up to an FP32 logits graph output,
-  // lowered end-to-end in FP32 when the producer takes an eligible rows 1..8
-  // GEMV path.
+  // An LM-head or MoE-router producer and its single-consumer elementwise tail
+  // (RESHAPE, CAST, soft-cap DIV/TANH/MUL by scalar) up to an FP32 logits
+  // tensor, lowered end-to-end in FP32 when the producer takes an eligible
+  // rows 1..8 GEMV path.
   struct Fp32LogitsTailOp {
     LiteRtOp op = nullptr;
     LiteRtOpCode code = kLiteRtOpCodeTflCustom;
@@ -5522,47 +5523,90 @@ class TensorRtGraphBuilder {
   struct Fp32LogitsPlan {
     LiteRtOp producer = nullptr;
     LiteRtTensor producer_output = nullptr;
-    LiteRtTensor graph_output = nullptr;
+    LiteRtTensor target_tensor = nullptr;
     std::string output_name;
     std::vector<Fp32LogitsTailOp> tail_ops;
+    bool is_router = false;
     bool engaged = false;
     bool logged = false;
   };
 
-  // Whether LM-head (and router) logits stay in FP32 across the head GEMV and
-  // its elementwise tail. On unless =0; read per build for bisection.
+  // Whether LM-head and MoE router logits stay in FP32 across their producer
+  // GEMV and elementwise tail. On unless =0; read per build for bisection.
   static bool Fp32LogitsEnabled() {
     return EnvEnabled("LITERT_NVIDIA_TENSORRT_FP32_LOGITS",
                       /*default_value=*/true);
   }
 
-  // Walks backwards from a candidate Float32 graph output through allowed
+  const char* Fp32LogitsGlobalBlockReason() const {
+    if (!Fp32LogitsEnabled()) {
+      return "LITERT_NVIDIA_TENSORRT_FP32_LOGITS=0";
+    }
+    if (!Fp16ActivationsEnabled() ||
+        ModeFloatType() != nvinfer1::DataType::kBF16) {
+      return "BF16 activations inactive";
+    }
+    if (PredequantizeFcWeightsMode() != PredequantMode::kCudaGemv) {
+      return "CUDA GEMV predequantization inactive";
+    }
+    if (DecodeSlotsRequested() >= 2) {
+      return "batched decode slot engines requested";
+    }
+    if (megakernel_body_) {
+      return "megakernel body";
+    }
+    return nullptr;
+  }
+
+  // Walks backwards from a candidate Float32 logits tensor (graph output when
+  // `!is_router`, or absorbed-softmax input when `is_router`) through allowed
   // single-consumer tail ops (RESHAPE, CAST, TANH, scalar DIV/MUL) to an
-  // eligible head producer (FULLY_CONNECTED or odml.rotated_linear).
-  bool FindLogitsProducerBehind(const Tensor& output, Fp32LogitsPlan* plan,
-                                std::string* reject_reason) const {
-    if (output.ElementType() != litert::ElementType::Float32 ||
-        output.QTypeId() != kLiteRtQuantizationNone) {
-      *reject_reason = "output is not unquantized float32";
+  // eligible producer (FULLY_CONNECTED or odml.rotated_linear).
+  bool FindLogitsProducerBehind(
+      const Tensor& target, bool is_router,
+      const std::unordered_set<LiteRtTensor>& subgraph_outputs,
+      LiteRtOp expected_sole_user, Fp32LogitsPlan* plan,
+      std::string* reject_reason) const {
+    if (target.ElementType() != litert::ElementType::Float32 ||
+        target.QTypeId() != kLiteRtQuantizationNone) {
+      *reject_reason = is_router ? "router logits is not unquantized float32"
+                                 : "output is not unquantized float32";
       return false;
     }
-    if (byte_caches_.count(output.Get()) != 0 ||
-        packed_int4_caches_.count(output.Get()) != 0 ||
-        in_place_outputs_.count(output.Get()) != 0 ||
-        transposed_caches_.count(output.Get()) != 0) {
-      *reject_reason = "output is a cache tensor";
+    if (byte_caches_.count(target.Get()) != 0 ||
+        packed_int4_caches_.count(target.Get()) != 0 ||
+        in_place_outputs_.count(target.Get()) != 0 ||
+        transposed_caches_.count(target.Get()) != 0) {
+      *reject_reason = is_router ? "router logits is a cache tensor"
+                                 : "output is a cache tensor";
       return false;
     }
-    if (!output.Uses().empty()) {
+    if (is_router) {
+      if (subgraph_outputs.count(target.Get()) != 0) {
+        *reject_reason = "router logits is a graph output";
+        return false;
+      }
+      const auto uses = target.Uses();
+      if (uses.size() != 1 || uses[0].user.Get() != expected_sole_user) {
+        *reject_reason = "router logits has multiple consumers";
+        return false;
+      }
+    } else if (!target.Uses().empty()) {
       *reject_reason = "output tensor has internal consumers";
       return false;
     }
+    const auto sole_user_order_it =
+        is_router ? op_order_.find(expected_sole_user) : op_order_.end();
+    if (is_router && sole_user_order_it == op_order_.end()) {
+      *reject_reason = "absorbed softmax not in op order";
+      return false;
+    }
 
-    Tensor cur = output;
+    Tensor cur = target;
     std::vector<Fp32LogitsTailOp> reversed_tail;
     for (int hops = 0; hops < 12; ++hops) {
       if (hops > 0) {
-        if (cur.Uses().size() != 1 || graph_outputs_.count(cur.Get()) != 0) {
+        if (cur.Uses().size() != 1 || subgraph_outputs.count(cur.Get()) != 0) {
           *reject_reason =
               "tail tensor has multiple consumers or is a graph output";
           return false;
@@ -5573,9 +5617,12 @@ class TensorRtGraphBuilder {
         *reject_reason = "no defining op";
         return false;
       }
-      if (op_order_.count(def->Get()) == 0 ||
+      const auto def_order_it = op_order_.find(def->Get());
+      if (def_order_it == op_order_.end() ||
+          (is_router && def_order_it->second >= sole_user_order_it->second) ||
           unlowered_ops_.count(def->Get()) != 0 ||
-          quant_regions_.count(def->Get()) != 0) {
+          quant_regions_.count(def->Get()) != 0 ||
+          hc_mix_projections_.count(def->Get()) != 0) {
         *reject_reason = "producer or tail op is already claimed";
         return false;
       }
@@ -5594,9 +5641,10 @@ class TensorRtGraphBuilder {
         }
         plan->producer = def->Get();
         plan->producer_output = cur.Get();
-        plan->graph_output = output.Get();
-        plan->output_name = std::string(output.Name());
+        plan->target_tensor = target.Get();
+        plan->output_name = std::string(target.Name());
         plan->tail_ops.assign(reversed_tail.rbegin(), reversed_tail.rend());
+        plan->is_router = is_router;
         plan->engaged = false;
         plan->logged = false;
         return true;
@@ -5671,7 +5719,8 @@ class TensorRtGraphBuilder {
     if (!plan.logged) {
       plan.logged = true;
       LITERT_LOG(LITERT_INFO,
-                 "NVIDIA TensorRT-RTX FP32 logits: output %s kept BF16 (%s)",
+                 "NVIDIA TensorRT-RTX FP32 logits: %s %s kept BF16 (%s)",
+                 plan.is_router ? "router logits" : "output",
                  plan.output_name.c_str(), reason);
     }
   }
@@ -5685,6 +5734,10 @@ class TensorRtGraphBuilder {
       const std::optional<TensorRtLlmHeadBuildData>& trtllm_head) {
     const auto outputs = subgraph.Outputs();
     const auto inputs = subgraph.Inputs();
+    std::unordered_set<LiteRtTensor> subgraph_outputs;
+    for (const auto& output : outputs) {
+      subgraph_outputs.insert(output.Get());
+    }
 
     int32_t embeddings_dim = 0;
     for (size_t i = 0; i < inputs.size(); ++i) {
@@ -5737,7 +5790,9 @@ class TensorRtGraphBuilder {
         if (!one_row) continue;
         Fp32LogitsPlan probe;
         std::string ignored_reason;
-        if (!FindLogitsProducerBehind(outputs[i], &probe, &ignored_reason)) {
+        if (!FindLogitsProducerBehind(
+                outputs[i], /*is_router=*/false, subgraph_outputs,
+                /*expected_sole_user=*/nullptr, &probe, &ignored_reason)) {
           continue;
         }
         const Op producer_op(outputs[i].ctx(), probe.producer);
@@ -5755,19 +5810,7 @@ class TensorRtGraphBuilder {
 
     if (candidate_ports.empty()) return;
 
-    const char* global_block_reason = nullptr;
-    if (!Fp32LogitsEnabled()) {
-      global_block_reason = "LITERT_NVIDIA_TENSORRT_FP32_LOGITS=0";
-    } else if (!Fp16ActivationsEnabled() ||
-               ModeFloatType() != nvinfer1::DataType::kBF16) {
-      global_block_reason = "BF16 activations inactive";
-    } else if (PredequantizeFcWeightsMode() != PredequantMode::kCudaGemv) {
-      global_block_reason = "CUDA GEMV predequantization inactive";
-    } else if (DecodeSlotsRequested() >= 2) {
-      global_block_reason = "batched decode slot engines requested";
-    } else if (megakernel_body_) {
-      global_block_reason = "megakernel body";
-    }
+    const char* global_block_reason = Fp32LogitsGlobalBlockReason();
 
     for (size_t port : candidate_ports) {
       const Tensor& output = outputs[port];
@@ -5780,10 +5823,66 @@ class TensorRtGraphBuilder {
       }
       Fp32LogitsPlan plan;
       std::string reject_reason;
-      if (!FindLogitsProducerBehind(output, &plan, &reject_reason)) {
+      if (!FindLogitsProducerBehind(
+              output, /*is_router=*/false, subgraph_outputs,
+              /*expected_sole_user=*/nullptr, &plan, &reject_reason)) {
         LITERT_LOG(LITERT_INFO,
                    "NVIDIA TensorRT-RTX FP32 logits: output %s kept BF16 (%s)",
                    out_name.c_str(), reject_reason.c_str());
+        continue;
+      }
+      fp32_logits_plans_[plan.producer] = std::move(plan);
+    }
+  }
+
+  // Finds MoE router logits tensors (from FindMoeBlocks' logits_routing plans)
+  // that have only the absorbed softmax as consumer, are not graph outputs, and
+  // are produced by an eligible projection (FULLY_CONNECTED or
+  // odml.rotated_linear).
+  void FindFp32RouterLogits(const Subgraph& subgraph) {
+    if (moe_plans_.empty()) return;
+    std::unordered_set<LiteRtTensor> subgraph_outputs;
+    for (const auto& output : subgraph.Outputs()) {
+      subgraph_outputs.insert(output.Get());
+    }
+    const char* global_block_reason = Fp32LogitsGlobalBlockReason();
+    for (const auto& op : subgraph.Ops()) {
+      const auto it = moe_plans_.find(op.Get());
+      if (it == moe_plans_.end() || !it->second.logits_routing.has_value()) {
+        continue;
+      }
+      const MoeLogitsRouting& routing = *it->second.logits_routing;
+      const Tensor& logits = routing.logits;
+      const std::string logits_name =
+          logits.Name().empty()
+              ? ("tensor_" + std::to_string(logits.TensorIndex()))
+              : std::string(logits.Name());
+      if (global_block_reason != nullptr) {
+        LITERT_LOG(
+            LITERT_INFO,
+            "NVIDIA TensorRT-RTX FP32 logits: router logits %s kept BF16 (%s)",
+            logits_name.c_str(), global_block_reason);
+        continue;
+      }
+      Fp32LogitsPlan plan;
+      std::string reject_reason;
+      if (!FindLogitsProducerBehind(logits, /*is_router=*/true,
+                                    subgraph_outputs, routing.softmax_op, &plan,
+                                    &reject_reason)) {
+        LITERT_LOG(
+            LITERT_INFO,
+            "NVIDIA TensorRT-RTX FP32 logits: router logits %s kept BF16 (%s)",
+            logits_name.c_str(), reject_reason.c_str());
+        continue;
+      }
+      if (plan.output_name.empty()) {
+        plan.output_name = logits_name;
+      }
+      if (fp32_logits_plans_.count(plan.producer) != 0) {
+        LITERT_LOG(LITERT_INFO,
+                   "NVIDIA TensorRT-RTX FP32 logits: router logits %s kept "
+                   "BF16 (producer already planned)",
+                   plan.output_name.c_str());
         continue;
       }
       fp32_logits_plans_[plan.producer] = std::move(plan);
@@ -5866,12 +5965,17 @@ class TensorRtGraphBuilder {
     }
     LITERT_ASSIGN_OR_RETURN(auto* final_fp32,
                             LowerFp32LogitsTail(ctx, producer_fp32, plan));
-    const Tensor out_tensor(ctx, plan.graph_output);
+    const Tensor out_tensor(ctx, plan.target_tensor);
     final_fp32->setName(KeepName(
-        UniqueName("fp32_logits_" + std::to_string(out_tensor.TensorIndex()))));
-    raw_output_map_[plan.graph_output] = final_fp32;
-    tensor_map_[plan.graph_output] = final_fp32;
-    if (plan.producer_output != plan.graph_output) {
+        UniqueName((plan.is_router ? "fp32_router_logits_" : "fp32_logits_") +
+                   std::to_string(out_tensor.TensorIndex()))));
+    if (plan.is_router) {
+      fp32_router_logits_.insert(plan.target_tensor);
+    } else {
+      raw_output_map_[plan.target_tensor] = final_fp32;
+    }
+    tensor_map_[plan.target_tensor] = final_fp32;
+    if (plan.producer_output != plan.target_tensor) {
       tensor_map_[plan.producer_output] = producer_fp32;
     }
     for (const auto& step : plan.tail_ops) {
@@ -5880,8 +5984,9 @@ class TensorRtGraphBuilder {
     plan.engaged = true;
     plan.logged = true;
     LITERT_LOG(LITERT_INFO,
-               "NVIDIA TensorRT-RTX FP32 logits: output %s lowered in FP32 "
+               "NVIDIA TensorRT-RTX FP32 logits: %s %s lowered in FP32 "
                "(%s, tail_ops=%zu)",
+               plan.is_router ? "router logits" : "output",
                plan.output_name.c_str(), producer_kind, plan.tail_ops.size());
     return {};
   }
@@ -14332,6 +14437,7 @@ class TensorRtGraphBuilder {
   struct MoeLogitsRouting {
     Tensor logits;
     LiteRtOp producer_fc = nullptr;
+    LiteRtOp softmax_op = nullptr;
     bool renormalize = true;
     bool select_bf16_prob = false;
     std::vector<LiteRtOp> absorbed;
@@ -14507,6 +14613,7 @@ class TensorRtGraphBuilder {
       return std::nullopt;
     }
     absorbed.push_back(softmax->Get());
+    routing.softmax_op = softmax->Get();
 
     // 4. Router logits feeding softmax.
     const Tensor logits = softmax->Inputs()[0];
@@ -17314,6 +17421,7 @@ class TensorRtGraphBuilder {
     }
     std::vector<nvinfer1::ITensor*> inputs;
     TrtPtr<nvinfer1::IPluginV3> plugin;
+    bool logits_fp32 = false;
     if (routing.has_value()) {
       LITERT_ASSIGN_OR_RETURN(auto* x, GetTensor(routing->residual));
       LITERT_ASSIGN_OR_RETURN(x, AddCastTensor(x, nvinfer1::DataType::kBF16));
@@ -17348,7 +17456,15 @@ class TensorRtGraphBuilder {
       LITERT_ASSIGN_OR_RETURN(x, AddCastTensor(x, nvinfer1::DataType::kBF16));
       nvinfer1::ITensor* logits = nullptr;
       int32_t logits_offset = 0;
-      if (logits_routing->producer_fc != nullptr) {
+      if (fp32_router_logits_.count(logits_routing->logits.Get()) != 0) {
+        LITERT_ASSIGN_OR_RETURN(logits, GetTensor(logits_routing->logits));
+        if (logits->getType() == nvinfer1::DataType::kFLOAT) {
+          logits_fp32 = true;
+        } else {
+          logits = nullptr;
+        }
+      }
+      if (logits == nullptr && logits_routing->producer_fc != nullptr) {
         if (const auto it =
                 gemv_group_slices_.find(logits_routing->producer_fc);
             it != gemv_group_slices_.end() && it->second.fused != nullptr &&
@@ -17371,7 +17487,7 @@ class TensorRtGraphBuilder {
           /*router_multiplier=*/1.0f, /*block=*/false, /*dense_gate=*/0,
           /*residual_multiplier=*/1.0f, /*slot_rows=*/false,
           /*logits_routed=*/true, logits_offset, logits_routing->renormalize,
-          logits_routing->select_bf16_prob));
+          logits_routing->select_bf16_prob, logits_fp32));
       inputs = {x, logits, expert_scale};
       LITERT_RETURN_IF_ERROR(AddMoeHiddenRotationConstants(op, *moe, &inputs));
     } else {
@@ -17423,10 +17539,11 @@ class TensorRtGraphBuilder {
         "top_k=%d model_dim=%d hidden_dim=%d rows=%d weights at %llu%s%s",
         moe->experts, moe->top_k, moe->model_dim, moe->hidden_dim, moe->rows,
         static_cast<unsigned long long>(source.offsets[0]),
-        block.has_value()            ? " (the layer's whole block)"
-        : routing.has_value()        ? " (router fused)"
-        : logits_routing.has_value() ? " (logits routed)"
-                                     : "",
+        block.has_value()     ? " (the layer's whole block)"
+        : routing.has_value() ? " (router fused)"
+        : logits_routing.has_value()
+            ? (logits_fp32 ? " (logits routed, fp32)" : " (logits routed)")
+            : "",
         ext_suffix.c_str());
     RecordMoeExtLowered(*moe, block.has_value(), routing.has_value(),
                         logits_routing.has_value());
@@ -20176,9 +20293,11 @@ class TensorRtGraphBuilder {
   // Each member of a fused GEMV group: the group's output and the member's
   // columns in it (see AddCudaSubbyteGemvGroup).
   std::unordered_map<LiteRtOp, GemvGroupSlice> gemv_group_slices_;
-  // LM-head producers and their single-consumer elementwise tails kept in FP32
-  // up to the Float32 logits graph output (FindFp32LogitsHead).
+  // LM-head and MoE-router producers and their single-consumer elementwise
+  // tails kept in FP32 (FindFp32LogitsHead, FindFp32RouterLogits).
   std::unordered_map<LiteRtOp, Fp32LogitsPlan> fp32_logits_plans_;
+  // MoE router logits tensors whose FP32 plan engaged during lowering.
+  std::unordered_set<LiteRtTensor> fp32_router_logits_;
   // Fused gated DeltaNet layers by the op that emits them
   // (FindGatedDeltaNetBlocks).
   std::vector<GatedDeltaNetBlock> gdn_blocks_;
