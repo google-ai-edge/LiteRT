@@ -940,10 +940,473 @@ __global__ void __launch_bounds__(kReduceThreads)
   }
 }
 
+// One key's outputs of RotatedLinearPrologueCodesKernel.
+struct CodesKeyArgs {
+  uint32_t* codes;  // the key's int8 codes, four to a word
+  int32_t* row_offset;
+  float* row_scale;
+  float* row_sum;
+};
+
+struct CodesKernelArgs {
+  const uint2* x;
+  const float4* rot_d4;
+  const float4* rot_m4;
+  CodesKeyArgs rotated;
+  float4* rotated_fp32;
+  int32_t input_size;
+  int32_t d;
+  int32_t stride4;
+  int32_t reserved;
+};
+
+__device__ __forceinline__ uint32_t PackInt8x4(int q0, int q1, int q2,
+                                               int q3) {
+  return (static_cast<uint32_t>(q0) & 0xFFu) |
+         ((static_cast<uint32_t>(q1) & 0xFFu) << 8) |
+         ((static_cast<uint32_t>(q2) & 0xFFu) << 16) |
+         ((static_cast<uint32_t>(q3) & 0xFFu) << 24);
+}
+
+// The dynamic INT8 code q of `value`: no zero point comes off it.
+__device__ __forceinline__ int QuantizeCode(float value, float inv, float zp) {
+  return static_cast<int>(ClampInt8(RoundHalfToEven(fmaf(value, inv, zp))));
+}
+
+// The word of a key's codes that holds quad `idx4` (input dims 4 * idx4 to
+// 4 * idx4 + 3) of row `row`: LiteRtNvidiaRotatedLinearCodesOffset over four.
+__device__ __forceinline__ uint32_t* CodesRowBase(uint32_t* codes, size_t row,
+                                                  int32_t input_size) {
+  constexpr size_t kTileRows = kLiteRtNvidiaRotatedLinearCodesTileRows;
+  constexpr size_t kChunkWords = kLiteRtNvidiaRotatedLinearCodesChunk / 4;
+  return codes + (row / kTileRows) * kTileRows *
+                     static_cast<size_t>(input_size >> 2) +
+         (row % kTileRows) * kChunkWords;
+}
+__device__ __forceinline__ size_t CodesQuadIndex(int idx4) {
+  constexpr int kChunkWords = kLiteRtNvidiaRotatedLinearCodesChunk / 4;
+  constexpr size_t kTileWords =
+      static_cast<size_t>(kLiteRtNvidiaRotatedLinearCodesTileRows) *
+      kChunkWords;
+  const uint32_t u = static_cast<uint32_t>(idx4);
+  return static_cast<size_t>(u / kChunkWords) * kTileWords + (u % kChunkWords);
+}
+
+// RotatedLinearPrologueFastKernel for the prefill GEMM
+// (LiteRtNvidiaLaunchRotatedLinearPrologueCodes): the same rotation, row
+// range and row sum, element for element and in the same order, and then the
+// row's dynamic INT8 codes q stored as the GEMM reads them, with the row's
+// zero point as its offset, in place of BF16 q - zp that the GEMM's prep
+// would read back and re-pack.
+//
+// Steps 1 to 3 are RotatedLinearPrologueFastKernel's statements, repeated
+// here rather than shared with it: that kernel's instantiations are left as
+// they were compiled (see rotated_linear_rotation.cuh on what a shared body
+// did to another kernel's).
+template <bool kSwizzle, bool kTwoStage, int kBlockThreads>
+__global__ void __launch_bounds__(kBlockThreads)
+    RotatedLinearPrologueCodesKernel(CodesKernelArgs args) {
+  const uint2* __restrict__ x = args.x;
+  const float4* __restrict__ rot_d4 = args.rot_d4;
+  const float4* __restrict__ rot_m4 = args.rot_m4;
+  const int32_t input_size = args.input_size;
+  const int32_t d = args.d;
+  const int32_t stride4 = args.stride4;
+  constexpr int kBlockWarps = kBlockThreads / kWarpSize;
+  extern __shared__ float4 smem4[];
+  __shared__ float warp_min[kBlockWarps];
+  __shared__ float warp_max[kBlockWarps];
+  __shared__ float warp_sum[kReduceWarps];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int d4 = d >> 2;
+  const int m = input_size / d;
+  const int total4 = input_size >> 2;
+  const size_t row = static_cast<size_t>(blockIdx.x);
+  const size_t row_offset4 = row * static_cast<size_t>(total4);
+
+  float4* buf_a4 = smem4;
+  float4* buf_b4 = smem4 + static_cast<size_t>(m) * stride4;
+
+  // Step 1: Load BF16 row as coalesced uint2 chunks into swizzled/padded smem.
+  const uint2* x_row = x + row_offset4;
+  const int step_r4 = kBlockThreads / d4;
+  const int step_c4 = kBlockThreads - step_r4 * d4;
+  {
+    int r = tid / d4;
+    int c4 = tid - r * d4;
+    for (int idx4 = tid; idx4 < total4; idx4 += kBlockThreads) {
+      buf_a4[SmemIdx4<kSwizzle>(r, c4, stride4)] =
+          UnpackBf16x4(__ldg(x_row + idx4));
+      r += step_r4;
+      c4 += step_c4;
+      if (c4 >= d4) {
+        c4 -= d4;
+        ++r;
+      }
+    }
+  }
+  __syncthreads();
+
+  // Step 2: Stage d -- y[b][o] = sum_{i=0..d-1} buf_a[b][i] * rot_d[o*d + i].
+  // Register-blocked over (blocks x outputs) with double-buffered float4 rot_d
+  // loads so every SM stays FP32-FMA-bound with zero shared bank conflicts.
+  if ((d & 7) == 0 && (m & 15) == 0 && (m >> 1) * (d >> 3) >= kBlockThreads) {
+    // 2 blocks x 8 outputs per thread (64 FMAs per i4 step).
+    const int m_half = m >> 1;
+    const int o_tiles8 = d >> 3;
+    const int total_tiles = m_half * o_tiles8;
+    for (int idx = tid; idx < total_tiles; idx += kBlockThreads) {
+      const int o_tile8 = idx / m_half;
+      const int lb = idx - o_tile8 * m_half;
+      const int b0 = lb;
+      const int b1 = lb + m_half;
+      const int b0_base = b0 * stride4;
+      const int b1_base = b1 * stride4;
+      const int b_xor = b0 & 7;  // m_half % 8 == 0 => (b1 & 7) == (b0 & 7).
+      const int o0 = o_tile8 << 3;
+      const float4* r_base = rot_d4 + static_cast<size_t>(o0) * d4;
+
+      float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+      float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+      float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+      float c4 = 0.0f, c5 = 0.0f, c6 = 0.0f, c7 = 0.0f;
+
+      for (int i4 = 0; i4 < d4; ++i4) {
+        const int col = kSwizzle ? (i4 ^ b_xor) : i4;
+        const float4 x0 = buf_a4[b0_base + col];
+        const float4 x1 = buf_a4[b1_base + col];
+        const float4* r_cur = r_base + i4;
+        float4 w0 = __ldg(r_cur);
+        float4 w1 = __ldg(r_cur + d4);
+        r_cur += 2 * d4;
+        Dot4Accum(a0, x0, w0);
+        Dot4Accum(c0, x1, w0);
+        w0 = __ldg(r_cur);
+        Dot4Accum(a1, x0, w1);
+        Dot4Accum(c1, x1, w1);
+        w1 = __ldg(r_cur + d4);
+        r_cur += 2 * d4;
+        Dot4Accum(a2, x0, w0);
+        Dot4Accum(c2, x1, w0);
+        w0 = __ldg(r_cur);
+        Dot4Accum(a3, x0, w1);
+        Dot4Accum(c3, x1, w1);
+        w1 = __ldg(r_cur + d4);
+        r_cur += 2 * d4;
+        Dot4Accum(a4, x0, w0);
+        Dot4Accum(c4, x1, w0);
+        w0 = __ldg(r_cur);
+        Dot4Accum(a5, x0, w1);
+        Dot4Accum(c5, x1, w1);
+        w1 = __ldg(r_cur + d4);
+        Dot4Accum(a6, x0, w0);
+        Dot4Accum(c6, x1, w0);
+        Dot4Accum(a7, x0, w1);
+        Dot4Accum(c7, x1, w1);
+      }
+      const int out_c0 = o_tile8 << 1;
+      const int out_c1 = out_c0 + 1;
+      const int col_o0 = kSwizzle ? (out_c0 ^ b_xor) : out_c0;
+      const int col_o1 = kSwizzle ? (out_c1 ^ b_xor) : out_c1;
+      buf_b4[b0_base + col_o0] = make_float4(a0, a1, a2, a3);
+      buf_b4[b0_base + col_o1] = make_float4(a4, a5, a6, a7);
+      buf_b4[b1_base + col_o0] = make_float4(c0, c1, c2, c3);
+      buf_b4[b1_base + col_o1] = make_float4(c4, c5, c6, c7);
+    }
+  } else if ((m & 15) == 0 && (m >> 1) * d4 >= kBlockThreads) {
+    // 2 blocks x 4 outputs per thread (32 FMAs per i4 step).
+    const int m_half = m >> 1;
+    const int total_tiles = m_half * d4;
+    for (int idx = tid; idx < total_tiles; idx += kBlockThreads) {
+      const int o_tile4 = idx / m_half;
+      const int lb = idx - o_tile4 * m_half;
+      const int b0 = lb;
+      const int b1 = lb + m_half;
+      const int b0_base = b0 * stride4;
+      const int b1_base = b1 * stride4;
+      const int b_xor = b0 & 7;
+      const int o0 = o_tile4 << 2;
+      const float4* r_base = rot_d4 + static_cast<size_t>(o0) * d4;
+
+      float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+      float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+
+      for (int i4 = 0; i4 < d4; ++i4) {
+        const int col = kSwizzle ? (i4 ^ b_xor) : i4;
+        const float4 x0 = buf_a4[b0_base + col];
+        const float4 x1 = buf_a4[b1_base + col];
+        const float4* r_cur = r_base + i4;
+        float4 w0 = __ldg(r_cur);
+        float4 w1 = __ldg(r_cur + d4);
+        r_cur += 2 * d4;
+        Dot4Accum(a0, x0, w0);
+        Dot4Accum(c0, x1, w0);
+        w0 = __ldg(r_cur);
+        Dot4Accum(a1, x0, w1);
+        Dot4Accum(c1, x1, w1);
+        w1 = __ldg(r_cur + d4);
+        Dot4Accum(a2, x0, w0);
+        Dot4Accum(c2, x1, w0);
+        Dot4Accum(a3, x0, w1);
+        Dot4Accum(c3, x1, w1);
+      }
+      const int col_o = kSwizzle ? (o_tile4 ^ b_xor) : o_tile4;
+      buf_b4[b0_base + col_o] = make_float4(a0, a1, a2, a3);
+      buf_b4[b1_base + col_o] = make_float4(c0, c1, c2, c3);
+    }
+  } else {
+    // 1 block x 4 outputs per thread (small or non-multiple-of-16 m).
+    const int total_tiles = m * d4;
+    for (int idx = tid; idx < total_tiles; idx += kBlockThreads) {
+      const int o_tile4 = idx / m;
+      const int b = idx - o_tile4 * m;
+      const int b_base = b * stride4;
+      const int b_xor = b & 7;
+      const int o0 = o_tile4 << 2;
+      const float4* r_base = rot_d4 + static_cast<size_t>(o0) * d4;
+
+      float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+      for (int i4 = 0; i4 < d4; ++i4) {
+        const int col = kSwizzle ? (i4 ^ b_xor) : i4;
+        const float4 x0 = buf_a4[b_base + col];
+        const float4* r_cur = r_base + i4;
+        float4 w0 = __ldg(r_cur);
+        float4 w1 = __ldg(r_cur + d4);
+        r_cur += 2 * d4;
+        Dot4Accum(a0, x0, w0);
+        w0 = __ldg(r_cur);
+        Dot4Accum(a1, x0, w1);
+        w1 = __ldg(r_cur + d4);
+        Dot4Accum(a2, x0, w0);
+        Dot4Accum(a3, x0, w1);
+      }
+      const int col_o = kSwizzle ? (o_tile4 ^ b_xor) : o_tile4;
+      buf_b4[b_base + col_o] = make_float4(a0, a1, a2, a3);
+    }
+  }
+  __syncthreads();
+
+  // Step 3: Stage m -- z[p][j] = sum_{k=0..m-1} rot_m[p*m + k] * buf_b[k][j].
+  if constexpr (kTwoStage) {
+    const int m4 = m >> 2;
+    if (d4 * m4 >= kBlockThreads) {
+      // 4 columns (1 float4) x 4 output rows per thread (64 FMAs per k4 step).
+      const int total_tiles = d4 * m4;
+      for (int idx = tid; idx < total_tiles; idx += kBlockThreads) {
+        const int p_tile4 = idx / d4;
+        const int j4 = idx - p_tile4 * d4;
+        const int p0 = p_tile4 << 2;
+        const float4* rm_base = rot_m4 + static_cast<size_t>(p0) * m4;
+
+        float4 acc0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 acc1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 acc2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 acc3 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+        for (int k4 = 0; k4 < m4; ++k4) {
+          const int k0 = k4 << 2;
+          const float4 x0 = buf_b4[SmemIdx4<kSwizzle>(k0 + 0, j4, stride4)];
+          const float4 x1 = buf_b4[SmemIdx4<kSwizzle>(k0 + 1, j4, stride4)];
+          const float4 x2 = buf_b4[SmemIdx4<kSwizzle>(k0 + 2, j4, stride4)];
+          const float4 x3 = buf_b4[SmemIdx4<kSwizzle>(k0 + 3, j4, stride4)];
+          const float4* rm_cur = rm_base + k4;
+          float4 w0 = __ldg(rm_cur);
+          float4 w1 = __ldg(rm_cur + m4);
+          rm_cur += 2 * m4;
+          Scale4Accum(acc0, w0, x0, x1, x2, x3);
+          w0 = __ldg(rm_cur);
+          Scale4Accum(acc1, w1, x0, x1, x2, x3);
+          w1 = __ldg(rm_cur + m4);
+          Scale4Accum(acc2, w0, x0, x1, x2, x3);
+          Scale4Accum(acc3, w1, x0, x1, x2, x3);
+        }
+        buf_a4[SmemIdx4<kSwizzle>(p0 + 0, j4, stride4)] = acc0;
+        buf_a4[SmemIdx4<kSwizzle>(p0 + 1, j4, stride4)] = acc1;
+        buf_a4[SmemIdx4<kSwizzle>(p0 + 2, j4, stride4)] = acc2;
+        buf_a4[SmemIdx4<kSwizzle>(p0 + 3, j4, stride4)] = acc3;
+      }
+    } else if (d4 * (m >> 1) >= kBlockThreads) {
+      // 4 columns x 2 output rows per thread (32 FMAs per k4 step).
+      const int m_half = m >> 1;
+      const int total_tiles = d4 * m_half;
+      for (int idx = tid; idx < total_tiles; idx += kBlockThreads) {
+        const int p_tile2 = idx / d4;
+        const int j4 = idx - p_tile2 * d4;
+        const int p0 = p_tile2 << 1;
+        const float4* rm_base = rot_m4 + static_cast<size_t>(p0) * m4;
+
+        float4 acc0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 acc1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+        for (int k4 = 0; k4 < m4; ++k4) {
+          const int k0 = k4 << 2;
+          const float4 x0 = buf_b4[SmemIdx4<kSwizzle>(k0 + 0, j4, stride4)];
+          const float4 x1 = buf_b4[SmemIdx4<kSwizzle>(k0 + 1, j4, stride4)];
+          const float4 x2 = buf_b4[SmemIdx4<kSwizzle>(k0 + 2, j4, stride4)];
+          const float4 x3 = buf_b4[SmemIdx4<kSwizzle>(k0 + 3, j4, stride4)];
+          const float4* rm_cur = rm_base + k4;
+          const float4 w0 = __ldg(rm_cur);
+          const float4 w1 = __ldg(rm_cur + m4);
+          Scale4Accum(acc0, w0, x0, x1, x2, x3);
+          Scale4Accum(acc1, w1, x0, x1, x2, x3);
+        }
+        buf_a4[SmemIdx4<kSwizzle>(p0 + 0, j4, stride4)] = acc0;
+        buf_a4[SmemIdx4<kSwizzle>(p0 + 1, j4, stride4)] = acc1;
+      }
+    } else {
+      // 4 columns x 1 output row per thread (small I < 2048).
+      const int total_tiles = d4 * m;
+      for (int idx = tid; idx < total_tiles; idx += kBlockThreads) {
+        const int p = idx / d4;
+        const int j4 = idx - p * d4;
+        const float4* rm_base = rot_m4 + static_cast<size_t>(p) * m4;
+
+        float4 acc0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int k4 = 0; k4 < m4; ++k4) {
+          const int k0 = k4 << 2;
+          const float4 x0 = buf_b4[SmemIdx4<kSwizzle>(k0 + 0, j4, stride4)];
+          const float4 x1 = buf_b4[SmemIdx4<kSwizzle>(k0 + 1, j4, stride4)];
+          const float4 x2 = buf_b4[SmemIdx4<kSwizzle>(k0 + 2, j4, stride4)];
+          const float4 x3 = buf_b4[SmemIdx4<kSwizzle>(k0 + 3, j4, stride4)];
+          Scale4Accum(acc0, __ldg(rm_base + k4), x0, x1, x2, x3);
+        }
+        buf_a4[SmemIdx4<kSwizzle>(p, j4, stride4)] = acc0;
+      }
+    }
+    __syncthreads();
+  }
+
+  const float4* final_buf4 = kTwoStage ? buf_a4 : buf_b4;
+  const bool need_sum = (args.rotated.row_sum != nullptr);
+
+  // Step 4: CTA reduction for rmin/rmax (and exact 256-thread row_sum when
+  // row_sum != nullptr), as RotatedLinearPrologueFastKernel's.
+  float rmin = 0.0f;
+  float rmax = 0.0f;
+  if (need_sum) {
+    if (tid < kReduceThreads) {
+      const float* final_buf = reinterpret_cast<const float*>(final_buf4);
+      const int step_r = kReduceThreads / d;
+      const int step_c = kReduceThreads - step_r * d;
+      int r = tid / d;
+      int c = tid - r * d;
+      float t_min = 0.0f;
+      float t_max = 0.0f;
+      float t_sum = 0.0f;
+      for (int k = tid; k < input_size; k += kReduceThreads) {
+        const int idx4 = SmemIdx4<kSwizzle>(r, c >> 2, stride4);
+        const float val = final_buf[(idx4 << 2) + (c & 3)];
+        t_min = fminf(t_min, val);
+        t_max = fmaxf(t_max, val);
+        t_sum += val;
+        r += step_r;
+        c += step_c;
+        if (c >= d) {
+          c -= d;
+          ++r;
+        }
+      }
+#pragma unroll
+      for (int offset = kWarpSize / 2; offset > 0; offset >>= 1) {
+        t_min = fminf(t_min, __shfl_down_sync(kFullWarpMask, t_min, offset));
+        t_max = fmaxf(t_max, __shfl_down_sync(kFullWarpMask, t_max, offset));
+        t_sum += __shfl_down_sync(kFullWarpMask, t_sum, offset);
+      }
+      if (lane == 0) {
+        warp_min[warp] = t_min;
+        warp_max[warp] = t_max;
+        warp_sum[warp] = t_sum;
+      }
+    }
+    __syncthreads();
+    if (tid == 0) {
+      float total_sum = 0.0f;
+#pragma unroll
+      for (int w = 0; w < kReduceWarps; ++w) {
+        total_sum += warp_sum[w];
+      }
+      args.rotated.row_sum[row] = total_sum;
+    }
+#pragma unroll
+    for (int w = 0; w < kReduceWarps; ++w) {
+      rmin = fminf(rmin, warp_min[w]);
+      rmax = fmaxf(rmax, warp_max[w]);
+    }
+  } else {
+    float t_min = 0.0f;
+    float t_max = 0.0f;
+    int r = tid / d4;
+    int c4 = tid - r * d4;
+    for (int idx4 = tid; idx4 < total4; idx4 += kBlockThreads) {
+      const float4 v = final_buf4[SmemIdx4<kSwizzle>(r, c4, stride4)];
+      t_min = fminf(t_min, fminf(fminf(v.x, v.y), fminf(v.z, v.w)));
+      t_max = fmaxf(t_max, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
+      r += step_r4;
+      c4 += step_c4;
+      if (c4 >= d4) {
+        c4 -= d4;
+        ++r;
+      }
+    }
+#pragma unroll
+    for (int offset = kWarpSize / 2; offset > 0; offset >>= 1) {
+      t_min = fminf(t_min, __shfl_down_sync(kFullWarpMask, t_min, offset));
+      t_max = fmaxf(t_max, __shfl_down_sync(kFullWarpMask, t_max, offset));
+    }
+    if (lane == 0) {
+      warp_min[warp] = t_min;
+      warp_max[warp] = t_max;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int w = 0; w < kBlockWarps; ++w) {
+      rmin = fminf(rmin, warp_min[w]);
+      rmax = fmaxf(rmax, warp_max[w]);
+    }
+  }
+
+  // Step 5: the row's codes q = clamp(round(v * inv + zp)), four to a word
+  // where the GEMM's blocks read them, and the zero point as the row's
+  // offset.
+  const float range = rmax - rmin;
+  const float scale = __fdiv_rn(range, 255.0f);
+  const float inv = __fdiv_rn(255.0f, fmaxf(range, 1e-30f));
+  const float zp = ClampInt8(RoundHalfToEven(fmaf(-rmin, inv, -128.0f)));
+  if (tid == 0) {
+    args.rotated.row_scale[row] = scale;
+    args.rotated.row_offset[row] = static_cast<int32_t>(zp);
+  }
+  uint32_t* codes_row = CodesRowBase(args.rotated.codes, row, input_size);
+  float4* rotated_row = args.rotated_fp32 == nullptr
+                            ? nullptr
+                            : args.rotated_fp32 + row_offset4;
+  int r = tid / d4;
+  int c4 = tid - r * d4;
+  for (int idx4 = tid; idx4 < total4; idx4 += kBlockThreads) {
+    const float4 v = final_buf4[SmemIdx4<kSwizzle>(r, c4, stride4)];
+    codes_row[CodesQuadIndex(idx4)] =
+        PackInt8x4(QuantizeCode(v.x, inv, zp), QuantizeCode(v.y, inv, zp),
+                   QuantizeCode(v.z, inv, zp), QuantizeCode(v.w, inv, zp));
+    if (rotated_row != nullptr) {
+      rotated_row[idx4] = v;
+    }
+    r += step_r4;
+    c4 += step_c4;
+    if (c4 >= d4) {
+      c4 -= d4;
+      ++r;
+    }
+  }
+}
+
 // Opts in to extended dynamic shared memory once per (kernel slot, device)
 // when needed, using relaxed capture mode so first-time launch during CUDA
 // graph capture remains capture-safe (matching subbyte_gemm.cu).
-constexpr int kMaxKernelSlots = 24;
+constexpr int kMaxKernelSlots = 32;
 
 std::atomic<int32_t> rotation_forced_tiles{0};
 
@@ -1337,6 +1800,110 @@ extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearPrologue(
       shape->input_size, d, stride, shape->two_stage, shape->quant,
       shape->emit);
   return cudaPeekAtLastError();
+}
+
+namespace litert::nvidia::rotated_linear_prologue {
+namespace {
+
+// Launches a codes kernel, or returns cudaErrorNotSupported having launched
+// nothing when its shared memory cannot be had.
+template <bool kSwizzle, bool kTwoStage, int kBlockThreads>
+cudaError_t LaunchCodesFp32(int slot, unsigned grid_x, size_t smem_bytes,
+                            const CodesKernelArgs& args, cudaStream_t stream) {
+  if (EnsureDynamicSharedMemory(
+          slot,
+          reinterpret_cast<const void*>(
+              RotatedLinearPrologueCodesKernel<kSwizzle, kTwoStage,
+                                               kBlockThreads>),
+          smem_bytes) != cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    return cudaErrorNotSupported;
+  }
+  RotatedLinearPrologueCodesKernel<kSwizzle, kTwoStage, kBlockThreads>
+      <<<grid_x, kBlockThreads, smem_bytes, stream>>>(args);
+  return cudaPeekAtLastError();
+}
+
+bool CodesOutputValid(const LiteRtNvidiaRotatedLinearCodesOutput* output) {
+  return output != nullptr && output->codes != nullptr &&
+         output->row_offset != nullptr && output->row_scale != nullptr;
+}
+
+}  // namespace
+}  // namespace litert::nvidia::rotated_linear_prologue
+
+extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearPrologueCodes(
+    const LiteRtNvidiaRotatedLinearPrologueShape* shape, const void* x,
+    const float* rot_d, const float* rot_m,
+    const LiteRtNvidiaRotatedLinearCodesOutput* rotated,
+    const LiteRtNvidiaRotatedLinearCodesOutput* unrotated, int32_t math,
+    cudaStream_t stream) {
+  using namespace litert::nvidia::rotated_linear_prologue;
+  if (!LiteRtNvidiaRotatedLinearPrologueSupports(shape) || x == nullptr ||
+      !CodesOutputValid(rotated) || (shape->d > 0 && rot_d == nullptr) ||
+      (shape->two_stage != 0 && rot_m == nullptr) ||
+      (unrotated != nullptr &&
+       (!CodesOutputValid(unrotated) || unrotated->rotated_fp32 != nullptr)) ||
+      (math != kLiteRtNvidiaRotatedLinearCodesMathAuto &&
+       math != kLiteRtNvidiaRotatedLinearCodesMathFp32)) {
+    return cudaErrorInvalidValue;
+  }
+  // What the kernel takes: RotatedLinearPrologueFastKernel's shapes and
+  // operands, whole tiles of the GEMM's layout, and word stores of the codes.
+  const int32_t d = shape->d;
+  if (d == 0 || shape->quant != kLiteRtNvidiaRotatedLinearQuantMain ||
+      shape->rows % kLiteRtNvidiaRotatedLinearCodesTileRows != 0 ||
+      shape->input_size % kLiteRtNvidiaRotatedLinearCodesChunk != 0 ||
+      unrotated != nullptr) {
+    return cudaErrorNotSupported;
+  }
+  const int32_t m = shape->input_size / d;
+  if ((d & 3) != 0 || (shape->two_stage != 0 && (m & 3) != 0) ||
+      !IsAligned(x, alignof(uint2)) || !IsAligned(rot_d, alignof(float4)) ||
+      (shape->two_stage != 0 && !IsAligned(rot_m, alignof(float4))) ||
+      !IsAligned(rotated->codes, alignof(uint32_t)) ||
+      !IsAligned(rotated->rotated_fp32, alignof(float4))) {
+    return cudaErrorNotSupported;
+  }
+  const int32_t d4 = d >> 2;
+  const bool swizzle = (d & 31) == 0;
+  const int32_t stride4 = swizzle ? d4 : ((d4 & 1) == 0 ? (d4 + 1) : d4);
+  const size_t smem_bytes = 2 * static_cast<size_t>(m) *
+                            static_cast<size_t>(stride4) * sizeof(float4);
+  if (smem_bytes > kMaxDynamicSmem) {
+    return cudaErrorNotSupported;
+  }
+  CodesKernelArgs args = {};
+  args.x = static_cast<const uint2*>(x);
+  args.rot_d4 = reinterpret_cast<const float4*>(rot_d);
+  args.rot_m4 = reinterpret_cast<const float4*>(rot_m);
+  args.rotated.codes = reinterpret_cast<uint32_t*>(rotated->codes);
+  args.rotated.row_offset = rotated->row_offset;
+  args.rotated.row_scale = rotated->row_scale;
+  args.rotated.row_sum = rotated->row_sum;
+  args.rotated_fp32 = reinterpret_cast<float4*>(rotated->rotated_fp32);
+  args.input_size = shape->input_size;
+  args.d = d;
+  args.stride4 = stride4;
+  const unsigned grid_x = static_cast<unsigned>(shape->rows);
+  const bool two_stage = shape->two_stage != 0;
+  // The block sizes of LiteRtNvidiaLaunchRotatedLinearPrologue's fast path.
+  if (swizzle && shape->input_size > 4096) {
+    return two_stage ? LaunchCodesFp32<true, true, 512>(23, grid_x, smem_bytes,
+                                                        args, stream)
+                     : LaunchCodesFp32<true, false, 512>(
+                           24, grid_x, smem_bytes, args, stream);
+  }
+  if (swizzle) {
+    return two_stage ? LaunchCodesFp32<true, true, 256>(25, grid_x, smem_bytes,
+                                                        args, stream)
+                     : LaunchCodesFp32<true, false, 256>(
+                           26, grid_x, smem_bytes, args, stream);
+  }
+  return two_stage ? LaunchCodesFp32<false, true, 256>(27, grid_x, smem_bytes,
+                                                       args, stream)
+                   : LaunchCodesFp32<false, false, 256>(28, grid_x, smem_bytes,
+                                                        args, stream);
 }
 
 extern "C" bool LiteRtNvidiaRotatedLinearRotationSupports(

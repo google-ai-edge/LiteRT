@@ -150,9 +150,12 @@ extern "C" size_t LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytesForKeys(
     const LiteRtNvidiaRotatedLinearPrefillKey* keys, int32_t num_keys);
 
 // The whole prefill group over the shared input x (BF16 [rows, input_size]):
-// rotated keys (d > 0) run LiteRtNvidiaLaunchRotatedLinearPrologue into the
-// workspace while unrotated keys (d == 0) quantize x directly inside the prep
-// kernel (no prologue launch), followed by one GEMM launch per 8 members.
+// a rotated key (d > 0) runs LiteRtNvidiaLaunchRotatedLinearPrologueCodes,
+// which stores the key's GEMM codes itself, or, for a shape or operands that
+// launch does not take, LiteRtNvidiaLaunchRotatedLinearPrologue into the
+// workspace and the prep kernel; unrotated keys (d == 0) quantize x directly
+// inside the prep kernel (no prologue launch). One GEMM launch per 8 members
+// follows. Every output has the same bits on either path of a rotated key.
 // `members[i].key` indexes `keys`, `workspace` must be 16-byte aligned and at
 // least LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytesForKeys bytes, and
 // no output may alias x. All arguments are validated before any kernel launch.
@@ -161,5 +164,14 @@ extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearPrefillGroup(
     int32_t num_keys, const LiteRtNvidiaRotatedLinearGemmMember* members,
     int32_t num_members, int32_t rows, int32_t input_size, void* workspace,
     cudaStream_t stream);
+
+// Whether LiteRtNvidiaLaunchRotatedLinearPrefillGroup has the prologue store a
+// rotated key's GEMM codes (on unless the environment has
+// LITERT_NVIDIA_ROTATED_LINEAR_PREFILL_CODES=0, read once per process). For
+// tests: 1 turns it on and 0 off whatever the environment says, a negative
+// value goes back to the environment's choice. Off, every rotated key takes
+// LiteRtNvidiaLaunchRotatedLinearPrologue and the prep kernel.
+extern "C" void LiteRtNvidiaSetRotatedLinearPrefillCodesForTest(
+    int32_t enabled);
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_ROTATED_LINEAR_GEMM_H_

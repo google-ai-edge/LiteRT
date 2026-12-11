@@ -424,5 +424,132 @@ TEST(RotatedLinearPrologueReferenceTest, RotationSupportsTilesAndRanges) {
   }
 }
 
+TEST(RotatedLinearPrologueReferenceTest,
+     CodesOffsetIsABijectionOfTheGemmTileLayout) {
+  for (const int32_t rows : {128, 384, 1024}) {
+    for (const int32_t input_size : {128, 384, 8192}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "rows=" << rows << " input_size=" << input_size);
+      const size_t total = static_cast<size_t>(rows) * input_size;
+      std::vector<uint8_t> seen(total, 0);
+      size_t mismatches = 0;
+      size_t repeats = 0;
+      for (int32_t row = 0; row < rows; ++row) {
+        for (int32_t k = 0; k < input_size; ++k) {
+          const size_t offset = CodesOffset(row, k, input_size);
+          ASSERT_LT(offset, total) << "row=" << row << " k=" << k;
+          repeats += seen[offset];
+          seen[offset] = 1;
+          // The GEMM prep kernel's index of the code: the row's tile, the
+          // chunk of 128 input dims, the row of the tile, the dim of the
+          // chunk.
+          const size_t tile = static_cast<size_t>(row) / 128;
+          const size_t prep = tile * 128 * input_size +
+                              static_cast<size_t>(k / 128) * 16384 +
+                              static_cast<size_t>(row % 128) * 128 + k % 128;
+          mismatches += offset != prep ? 1 : 0;
+        }
+      }
+      EXPECT_EQ(repeats, 0u);
+      EXPECT_EQ(mismatches, 0u);
+    }
+  }
+  // A tile's chunk holds its 128 rows' 128 dims side by side.
+  EXPECT_EQ(CodesOffset(0, 0, 256), 0u);
+  EXPECT_EQ(CodesOffset(0, 127, 256), 127u);
+  EXPECT_EQ(CodesOffset(1, 0, 256), 128u);
+  EXPECT_EQ(CodesOffset(0, 128, 256), 16384u);
+  EXPECT_EQ(CodesOffset(128, 0, 256), 32768u);
+  EXPECT_EQ(CodesOffset(129, 130, 256), 32768u + 16384u + 128u + 2u);
+}
+
+TEST(RotatedLinearPrologueReferenceTest,
+     FusedCodesReferenceEqualsLegacyReference) {
+  // The codes path stores q with the zero point as the row's offset; the
+  // path it replaces stores a = q - zp in BF16 and the GEMM's prep turns it
+  // into a + c with c = -128 - min(0, min a). For any weights w the GEMM's
+  // integer is the same: sum q w - zp W == sum (a + c) w - c W == sum a w.
+  struct Case {
+    int32_t input_size;
+    int32_t d;
+    int32_t two_stage;
+  };
+  const Case cases[] = {{128, 8, 1}, {128, 16, 0}, {256, 16, 1}, {384, 128, 0}};
+  constexpr int32_t kRows = 128;
+  for (const Case& c : cases) {
+    SCOPED_TRACE(::testing::Message() << "I=" << c.input_size << " d=" << c.d
+                                      << " two_stage=" << c.two_stage);
+    const int32_t m = c.input_size / c.d;
+    DeterministicRng rng(9000u + c.input_size + c.d);
+    std::vector<uint16_t> x(static_cast<size_t>(kRows) * c.input_size);
+    for (size_t i = 0; i < x.size(); ++i) {
+      const int32_t row = static_cast<int32_t>(i / c.input_size);
+      float value = rng.NextSigned() * 3.0f;
+      if (i % 61 == 0) value *= 20.0f;              // outliers
+      if (row % 8 == 1) value = 0.0f;               // a row of zeros
+      if (row % 8 == 2) value = std::fabs(value);   // nothing below zero
+      if (row % 8 == 3) value = -std::fabs(value);  // nothing above zero
+      x[i] = FloatToBf16Bits(value);
+    }
+    x[static_cast<size_t>(c.input_size) + 3] = 0x8000u;  // -0.0 in a zero row
+    const std::vector<float> rot_d = MakeNonSymmetricMatrix(c.d, 31u + c.d);
+    const std::vector<float> rot_m = c.two_stage != 0
+                                         ? MakeNonSymmetricMatrix(m, 47u + m)
+                                         : std::vector<float>{};
+    const Shape shape = {kRows,       c.input_size, c.d,
+                         c.two_stage, kQuantMain,   kEmitInteger};
+    const float* rot_m_ptr = c.two_stage != 0 ? rot_m.data() : nullptr;
+    const Output legacy = RunPrologue(shape, x.data(), rot_d.data(), rot_m_ptr);
+    const CodesOutput fused =
+        RunPrologueCodes(shape, x.data(), rot_d.data(), rot_m_ptr);
+    ASSERT_EQ(fused.codes.size(), x.size());
+    for (int32_t r = 0; r < kRows; ++r) {
+      SCOPED_TRACE(::testing::Message() << "row=" << r);
+      const size_t row_at = static_cast<size_t>(r) * c.input_size;
+      EXPECT_EQ(FloatBits(fused.row_scale[r]), FloatBits(legacy.row_scale[r]));
+      EXPECT_EQ(FloatBits(fused.row_sum[r]), FloatBits(legacy.row_sum[r]));
+      const int32_t zp = fused.row_offset[r];
+      EXPECT_GE(zp, -128);
+      EXPECT_LE(zp, 127);
+      // The prep kernel's offset of the legacy integers.
+      int32_t lowest = 0;
+      for (int32_t k = 0; k < c.input_size; ++k) {
+        const int32_t a = static_cast<int32_t>(
+            std::lrint(Bf16BitsToFloat(legacy.activation_bf16[row_at + k])));
+        lowest = a < lowest ? a : lowest;
+      }
+      const int32_t prep_offset = -128 - lowest;
+      int64_t weight_sum = 0;
+      int64_t fused_sum = 0;
+      int64_t legacy_sum = 0;
+      int64_t plain_sum = 0;
+      size_t wrong = 0;
+      for (int32_t k = 0; k < c.input_size; ++k) {
+        const int32_t a = static_cast<int32_t>(
+            std::lrint(Bf16BitsToFloat(legacy.activation_bf16[row_at + k])));
+        const int32_t q = fused.codes[CodesOffset(r, k, c.input_size)];
+        wrong += (q - zp != a) ? 1 : 0;
+        const int32_t prep_code = a + prep_offset;
+        wrong += (prep_code < -128 || prep_code > 127) ? 1 : 0;
+        const int32_t w = static_cast<int32_t>(rng.NextSigned() * 127.0f);
+        weight_sum += w;
+        fused_sum += static_cast<int64_t>(q) * w;
+        legacy_sum += static_cast<int64_t>(prep_code) * w;
+        plain_sum += static_cast<int64_t>(a) * w;
+      }
+      EXPECT_EQ(wrong, 0u);
+      EXPECT_EQ(fused_sum - static_cast<int64_t>(zp) * weight_sum, plain_sum);
+      EXPECT_EQ(legacy_sum - static_cast<int64_t>(prep_offset) * weight_sum,
+                plain_sum);
+      if (r % 8 == 1) {
+        // A row of zeros: range 0, scale 0, every code the zero point -128.
+        EXPECT_EQ(FloatBits(fused.row_scale[r]), 0u);
+        EXPECT_EQ(zp, -128);
+        EXPECT_EQ(plain_sum, 0);
+      }
+    }
+  }
+}
+
 }  // namespace
 }  // namespace litert::nvidia::rotated_linear_prologue_reference

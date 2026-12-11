@@ -415,6 +415,94 @@ inline RotationOutput RunRotation(const RotationShape& shape,
   return out;
 }
 
+// What LiteRtNvidiaLaunchRotatedLinearPrologueCodes stores for the prefill
+// GEMM: a key's dynamic INT8 codes q in the GEMM's layout, with the rows' zero
+// points as their offsets.
+
+inline constexpr int32_t kCodesTileRows = 128;
+inline constexpr int32_t kCodesChunk = 128;
+
+// Byte offset of the code of (row, k) in a key's codes: by tile of 128 rows,
+// by chunk of 128 input dims, by row of the tile.
+inline size_t CodesOffset(int32_t row, int32_t k, int32_t input_size) {
+  return static_cast<size_t>(row / kCodesTileRows) * kCodesTileRows *
+             static_cast<size_t>(input_size) +
+         static_cast<size_t>(k / kCodesChunk) * kCodesTileRows * kCodesChunk +
+         static_cast<size_t>(row % kCodesTileRows) * kCodesChunk +
+         static_cast<size_t>(k % kCodesChunk);
+}
+
+struct CodesOutput {
+  // q at CodesOffset: [rows * input_size] for whole tiles of rows; rows that
+  // are not a multiple of 128 leave the rest of their last tile zero.
+  std::vector<int8_t> codes;
+  std::vector<int32_t> row_offset;  // [rows]: zero point
+  std::vector<float> row_scale;     // [rows]
+  std::vector<float> row_sum;       // [rows]
+  std::vector<float> rotated;       // [rows, input_size]: what was quantized
+};
+
+// The dynamic INT8 codes q of `values` (QuantizeDynamicInt8's integers are
+// q - zero_point), written `stride` bytes apart.
+inline void QuantizeDynamicInt8Codes(const float* values, int32_t count,
+                                     float* scale, int32_t* zero_point,
+                                     int8_t* codes, size_t stride = 1) {
+  const DynamicInt8 q = QuantizeDynamicInt8(values, count);
+  *scale = q.scale;
+  *zero_point = static_cast<int32_t>(q.zero_point);
+  for (int32_t i = 0; i < count; ++i) {
+    codes[static_cast<size_t>(i) * stride] =
+        static_cast<int8_t>(q.integers[static_cast<size_t>(i)] + q.zero_point);
+  }
+}
+
+// The codes, offsets, scales and sums of FP32 rows [rows, input_size], the
+// row sums in the prologue's order (RowSumInKernelOrder).
+inline CodesOutput CodesOfRows(const float* rows_fp32, int32_t rows,
+                               int32_t input_size) {
+  CodesOutput out;
+  const size_t tiles =
+      (static_cast<size_t>(rows) + kCodesTileRows - 1) / kCodesTileRows;
+  out.codes.assign(tiles * kCodesTileRows * static_cast<size_t>(input_size), 0);
+  out.row_offset.resize(static_cast<size_t>(rows));
+  out.row_scale.resize(static_cast<size_t>(rows));
+  out.row_sum.resize(static_cast<size_t>(rows));
+  out.rotated.assign(rows_fp32,
+                     rows_fp32 + static_cast<size_t>(rows) * input_size);
+  std::vector<int8_t> row_codes(static_cast<size_t>(input_size));
+  for (int32_t r = 0; r < rows; ++r) {
+    const float* row = rows_fp32 + static_cast<size_t>(r) * input_size;
+    out.row_sum[static_cast<size_t>(r)] = RowSumInKernelOrder(row, input_size);
+    QuantizeDynamicInt8Codes(
+        row, input_size, &out.row_scale[static_cast<size_t>(r)],
+        &out.row_offset[static_cast<size_t>(r)], row_codes.data());
+    for (int32_t k = 0; k < input_size; ++k) {
+      out.codes[CodesOffset(r, k, input_size)] =
+          row_codes[static_cast<size_t>(k)];
+    }
+  }
+  return out;
+}
+
+// Host reference of LiteRtNvidiaLaunchRotatedLinearPrologueCodes's rotated
+// key with math == Fp32, bit for bit (shape.quant and shape.emit are not
+// read: the row is quantized once, after the rotation).
+inline CodesOutput RunPrologueCodes(const Shape& shape, const uint16_t* x_bf16,
+                                    const float* rot_d, const float* rot_m) {
+  const Shape rotation = {shape.rows,      shape.input_size, shape.d,
+                          shape.two_stage, kQuantMain,       kEmitInteger};
+  std::vector<float> rotated(static_cast<size_t>(shape.rows) *
+                             shape.input_size);
+  for (int32_t r = 0; r < shape.rows; ++r) {
+    const size_t row_offset = static_cast<size_t>(r) * shape.input_size;
+    const std::vector<float> row =
+        RotateRowInKernelOrder(x_bf16 + row_offset, rot_d, rot_m, rotation);
+    std::memcpy(rotated.data() + row_offset, row.data(),
+                row.size() * sizeof(float));
+  }
+  return CodesOfRows(rotated.data(), shape.rows, shape.input_size);
+}
+
 }  // namespace litert::nvidia::rotated_linear_prologue_reference
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_ROTATED_LINEAR_PROLOGUE_REFERENCE_H_

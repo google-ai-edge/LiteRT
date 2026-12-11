@@ -34,6 +34,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -48,6 +50,12 @@ constexpr int kBlockRows = kLiteRtNvidiaRotatedLinearGemmTileRows;
 constexpr int kBlockCols = 128;  // weight rows (channels) of a block
 // The codes' layout: [row tile][chunk of kLayoutChunk dims][row of the tile].
 constexpr int kLayoutChunk = 128;
+// The prologue stores a rotated key's codes in this layout itself
+// (LiteRtNvidiaLaunchRotatedLinearPrologueCodes).
+static_assert(kBlockRows == kLiteRtNvidiaRotatedLinearCodesTileRows,
+              "the prologue's codes tiles are the GEMM's row tiles");
+static_assert(kLayoutChunk == kLiteRtNvidiaRotatedLinearCodesChunk,
+              "the prologue's codes chunks are the GEMM's");
 constexpr int kStages = 3;
 constexpr int kWarpRowGroups = 4;  // 16 rows each: a warp owns 64 rows
 constexpr int kWarpColGroups = 4;  // 8 channels each: 32 channels
@@ -823,8 +831,29 @@ cudaError_t LaunchGemmBatches(
   return cudaSuccess;
 }
 
+// LiteRtNvidiaSetRotatedLinearPrefillCodesForTest's value; negative: the
+// environment's choice.
+std::atomic<int32_t> prefill_codes_override{-1};
+
+bool PrefillCodesEnabled() {
+  const int32_t forced = prefill_codes_override.load(std::memory_order_relaxed);
+  if (forced >= 0) return forced != 0;
+  static const bool enabled = [] {
+    const char* value =
+        std::getenv("LITERT_NVIDIA_ROTATED_LINEAR_PREFILL_CODES");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+  }();
+  return enabled;
+}
+
 }  // namespace
 }  // namespace litert::nvidia::rotated_linear_gemm
+
+extern "C" void LiteRtNvidiaSetRotatedLinearPrefillCodesForTest(
+    int32_t enabled) {
+  litert::nvidia::rotated_linear_gemm::prefill_codes_override.store(
+      enabled < 0 ? -1 : (enabled != 0 ? 1 : 0), std::memory_order_relaxed);
+}
 
 extern "C" bool LiteRtNvidiaRotatedLinearGemmSupports(int32_t rows,
                                                       int32_t input_size,
@@ -987,9 +1016,26 @@ extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearPrefillGroup(
   char* base = static_cast<char*>(workspace);
   char* group_base = base + layout.group_offset;
 
+  const auto codes_of = [&](int32_t key) {
+    return reinterpret_cast<int8_t*>(group_base + group_layout.key_bytes * key);
+  };
+  const auto offsets_of = [&](int32_t key) {
+    return reinterpret_cast<int32_t*>(
+        group_base + group_layout.key_bytes * key + group_layout.offsets);
+  };
+
+  // A rotated key's prologue stores the key's codes and row offsets where the
+  // GEMM reads them. A key whose shape or operands that launch does not take
+  // gets the prologue's BF16 integers in its staging slot, and the prep
+  // kernel after it; so do unrotated keys, from x. (The staging slot of a key
+  // whose prologue stored the codes stays unused: the workspace's layout is
+  // the same either way.)
+  const bool codes_enabled = PrefillCodesEnabled();
   LiteRtNvidiaRotatedLinearGemmKey group_keys[kMaxPipelineKeys];
   float* key_scales[kMaxPipelineKeys];
   float* key_sums[kMaxPipelineKeys];
+  int32_t prep_keys[kMaxPipelineKeys];
+  int32_t num_prep_keys = 0;
   int32_t rot_slot = 0;
   for (int32_t k = 0; k < num_keys; ++k) {
     float* row_scale =
@@ -1001,41 +1047,45 @@ extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearPrefillGroup(
             : nullptr;
     key_scales[k] = row_scale;
     key_sums[k] = row_sum;
-    if (keys[k].d > 0) {
-      char* integers =
-          base + layout.integers_offset + layout.integers_stride * rot_slot++;
-      const LiteRtNvidiaRotatedLinearPrologueShape shape = {
-          rows,
-          input_size,
-          keys[k].d,
-          keys[k].two_stage,
-          kLiteRtNvidiaRotatedLinearQuantMain,
-          kLiteRtNvidiaRotatedLinearEmitInteger};
-      status = LiteRtNvidiaLaunchRotatedLinearPrologue(
-          &shape, x, keys[k].rot_d, keys[k].rot_m, integers, row_scale, row_sum,
-          stream);
-      if (status != cudaSuccess) return status;
-      group_keys[k].integers = integers;
-    } else {
-      // Unrotated key: RotatedLinearGemmPrepKernel quantizes BF16 x directly.
-      group_keys[k].integers = x;
-    }
     group_keys[k].row_scale = row_scale;
     group_keys[k].row_sum = row_sum;
+    if (keys[k].d == 0) {
+      // Unrotated key: RotatedLinearGemmPrepKernel quantizes BF16 x directly.
+      group_keys[k].integers = x;
+      prep_keys[num_prep_keys++] = k;
+      continue;
+    }
+    char* integers =
+        base + layout.integers_offset + layout.integers_stride * rot_slot++;
+    group_keys[k].integers = integers;
+    const LiteRtNvidiaRotatedLinearPrologueShape shape = {
+        rows,
+        input_size,
+        keys[k].d,
+        keys[k].two_stage,
+        kLiteRtNvidiaRotatedLinearQuantMain,
+        kLiteRtNvidiaRotatedLinearEmitInteger};
+    if (codes_enabled) {
+      const LiteRtNvidiaRotatedLinearCodesOutput codes = {
+          codes_of(k), offsets_of(k), row_scale, row_sum, nullptr};
+      status = LiteRtNvidiaLaunchRotatedLinearPrologueCodes(
+          &shape, x, keys[k].rot_d, keys[k].rot_m, &codes, nullptr,
+          kLiteRtNvidiaRotatedLinearCodesMathAuto, stream);
+      if (status == cudaSuccess) continue;
+      if (status != cudaErrorNotSupported) return status;
+    }
+    status = LiteRtNvidiaLaunchRotatedLinearPrologue(
+        &shape, x, keys[k].rot_d, keys[k].rot_m, integers, row_scale, row_sum,
+        stream);
+    if (status != cudaSuccess) return status;
+    prep_keys[num_prep_keys++] = k;
   }
 
-  const auto codes_of = [&](int32_t key) {
-    return reinterpret_cast<int8_t*>(group_base + group_layout.key_bytes * key);
-  };
-  const auto offsets_of = [&](int32_t key) {
-    return reinterpret_cast<int32_t*>(
-        group_base + group_layout.key_bytes * key + group_layout.offsets);
-  };
-  for (int32_t first = 0; first < num_keys; first += kMaxKeys) {
-    const int32_t count = std::min<int32_t>(kMaxKeys, num_keys - first);
+  for (int32_t first = 0; first < num_prep_keys; first += kMaxKeys) {
+    const int32_t count = std::min<int32_t>(kMaxKeys, num_prep_keys - first);
     PrepArgs args{};
     for (int32_t k = 0; k < count; ++k) {
-      const int32_t key_idx = first + k;
+      const int32_t key_idx = prep_keys[first + k];
       args.source[k] =
           static_cast<const __nv_bfloat16*>(group_keys[key_idx].integers);
       args.codes[k] = codes_of(key_idx);
