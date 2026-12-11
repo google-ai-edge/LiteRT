@@ -715,6 +715,86 @@ TEST(HcInjectNormTest, InjectNormAllowsNullStreamsOut) {
   }
 }
 
+// Whether BF16 bits are a NaN's.
+bool IsNanBf16(uint16_t bits) {
+  return (bits & 0x7f80) == 0x7f80 && (bits & 0x007f) != 0;
+}
+
+// A gate's sigmoid is the double precision one rounded once for every BF16
+// value there is, whichever precision the kernel computes it in: 65,536 rows
+// of one stream, row r's logit the BF16 value of bits r. For the injection's
+// gate, with streams of 0 and a sublayer of 1, the new streams are
+// 2 * fl16(sigmoid(logit)); for the shared expert's, with experts of 0, a
+// shared expert of 1 and an inject logit of 0 (a gate of 1), they are
+// fl16(sigmoid(logit)), from a BF16 gate logit and from an FP32 one. A width
+// of 4 takes the vectorized kernel and one of 3 the scalar one. A NaN's bits
+// are not compared (the reference is of finite values); the infinities' are.
+TEST(HcInjectNormTest, SigmoidGatesMatchDoublePrecisionForEveryBf16Input) {
+  constexpr int32_t kRows = 1 << 16;
+  struct Gate {
+    const char* label;
+    int32_t inject;
+    int32_t gate_logit_fp32;
+  };
+  const Gate gates[] = {
+      {"inject", kSub, 0},
+      {"moe, a BF16 gate logit", kMoe, 0},
+      {"moe, an FP32 gate logit", kMoe, 1},
+  };
+  const uint16_t zero = ref::FloatToBf16Bits(0.0f);
+  const uint16_t one = ref::FloatToBf16Bits(1.0f);
+  for (const Gate& gate : gates) {
+    for (const int32_t width : {4, 3}) {
+      SCOPED_TRACE(testing::Message() << gate.label << ", width=" << width);
+      const bool moe = gate.inject == kMoe;
+      const Case c = {kRows, 1, width, gate.inject, 0, 0, gate.gate_logit_fp32};
+      Data d(c, 300);
+      std::fill(d.streams.begin(), d.streams.end(), zero);
+      std::fill(d.sub.begin(), d.sub.end(), moe ? zero : one);
+      std::fill(d.shared.begin(), d.shared.end(), one);
+      for (int32_t r = 0; r < kRows; ++r) {
+        const auto bits = static_cast<uint16_t>(r);
+        d.inject_logits[r] = moe ? zero : bits;
+        d.gate_logit_bf16[r] = bits;
+        d.gate_logit[r] = ref::Bf16BitsToFloat(bits);
+      }
+      const Outputs expected = RunReference(c, d);
+      const Outputs got = RunOnDevice(c, d);
+      const size_t count = static_cast<size_t>(kRows) * width;
+      ASSERT_EQ(expected.streams_out.size(), count);
+      ASSERT_EQ(got.streams_out.size(), count);
+      size_t compared = 0;
+      size_t differing = 0;
+      size_t not_the_gate = 0;
+      int32_t first_differing = -1;
+      for (int32_t r = 0; r < kRows; ++r) {
+        const auto bits = static_cast<uint16_t>(r);
+        if (IsNanBf16(bits)) continue;
+        ++compared;
+        // The value the new streams hold is the gate itself.
+        const float sigmoid = ref::SigmoidBf16(ref::Bf16BitsToFloat(bits));
+        const uint16_t gate_bits =
+            ref::FloatToBf16Bits(moe ? sigmoid : 2.0f * sigmoid);
+        bool same = true;
+        for (int32_t j = 0; j < width; ++j) {
+          const size_t index = static_cast<size_t>(r) * width + j;
+          not_the_gate += expected.streams_out[index] != gate_bits;
+          same = same && got.streams_out[index] == expected.streams_out[index];
+        }
+        if (!same) {
+          ++differing;
+          if (first_differing < 0) first_differing = r;
+        }
+      }
+      // Every BF16 value but the NaNs: 2 * 127 of the 2^16.
+      EXPECT_EQ(compared, 65536u - 254u);
+      EXPECT_EQ(not_the_gate, 0u);
+      EXPECT_EQ(differing, 0u)
+          << "first differing logit bits: " << first_differing;
+    }
+  }
+}
+
 // A BF16 value as an integer that orders the values: the distance of two is
 // their difference in units in the last place.
 int32_t Bf16Order(uint16_t bits) {
