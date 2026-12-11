@@ -346,6 +346,7 @@ litert_dispatch_api(
     name = "dispatch_api",
     srcs = ["dispatch_api.cc"],
     hdrs = [
+        "draft_chain.h",
         "fused_topk_registry.h",
         "in_place_state.h",
         "logits_snapshot.h",
@@ -478,6 +479,18 @@ cc_test(
     srcs = [
         "logits_snapshot.h",
         "logits_snapshot_test.cc",
+    ],
+    deps = [
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# Round-deep MTP draft chain bookkeeping state machine: needs no GPU.
+cc_test(
+    name = "draft_chain_test",
+    srcs = [
+        "draft_chain.h",
+        "draft_chain_test.cc",
     ],
     deps = [
         "@com_google_googletest//:gtest_main",
