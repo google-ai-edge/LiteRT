@@ -1256,5 +1256,414 @@ TEST_P(MoePluginTest, LogitsRoutedSerializationAndEnqueueParity) {
   }
 }
 
+struct ScopedC4TestOverrides {
+  ScopedC4TestOverrides() {
+    SetMoePostArenaHintForBuild(0);
+    SetMoeDeviceFreeBytesForTest(-1);
+    SetMoePromoteOverrideForTest(-1);
+    SetMoeFinalFreeMbOverrideForTest(false, 0);
+    SetMoePostAllocMbOverrideForTest(-1);
+    SetMoeFailDeviceAllocForTest(false);
+  }
+  ~ScopedC4TestOverrides() {
+    SetMoePostArenaHintForBuild(0);
+    SetMoeDeviceFreeBytesForTest(-1);
+    SetMoePromoteOverrideForTest(-1);
+    SetMoeFinalFreeMbOverrideForTest(false, 0);
+    SetMoePostAllocMbOverrideForTest(-1);
+    SetMoeFailDeviceAllocForTest(false);
+  }
+};
+
+struct ScopedArenaLoading {
+  explicit ScopedArenaLoading(bool enabled) : prev_(MoeArenaLoadingEnabled()) {
+    SetMoeArenaLoadingEnabled(enabled);
+  }
+  ~ScopedArenaLoading() { SetMoeArenaLoadingEnabled(prev_); }
+  bool prev_;
+};
+
+MoeExpertSource PlainSourceFromLayer(const Layer& layer) {
+  MoeExpertSource source = layer.source;
+  source.router_scale_type = -1;
+  source.dense_scale_type = -1;
+  source.dense_hidden = 0;
+  for (int i = 6; i < 14; ++i) {
+    source.offsets[i] = 0;
+    source.sizes[i] = 0;
+  }
+  return source;
+}
+
+TEST_P(MoePluginTest, PostAllocHintFieldSerializationRoundTrip) {
+  ScopedC4TestOverrides guard;
+  const std::vector<Layer> layers =
+      WriteModel(Path("post_alloc_hint_rt"), {16, 256, 96, 64, 1}, 1, 701,
+                 /*odd_rows=*/false);
+  ASSERT_EQ(layers.size(), 1u);
+  const MoeExpertSource plain_src = PlainSourceFromLayer(layers[0]);
+
+  const auto runtime_of = [](nvinfer1::IPluginV3* p) {
+    return static_cast<nvinfer1::IPluginV3OneRuntime*>(
+        p->getCapabilityInterface(nvinfer1::PluginCapabilityType::kRUNTIME));
+  };
+  const auto find_field =
+      [&](nvinfer1::IPluginV3* p,
+          const char* name) -> const nvinfer1::PluginField* {
+    const auto* f = runtime_of(p)->getFieldsToSerialize();
+    for (int32_t i = 0; i < f->nbFields; ++i) {
+      if (std::strcmp(f->fields[i].name, name) == 0) {
+        return &f->fields[i];
+      }
+    }
+    return nullptr;
+  };
+  auto* creator = static_cast<nvinfer1::IPluginCreatorV3One*>(
+      getPluginRegistry()->getCreator("LiteRtNvidiaMoe", "1", ""));
+  ASSERT_NE(creator, nullptr);
+
+  // When the hint is 0, no post_alloc_bytes field is serialized (exact 20 /
+  // 24).
+  SetMoePostArenaHintForBuild(0);
+  EXPECT_EQ(MoePostArenaHintForBuild(), 0u);
+  {
+    const auto block_zero = MakePlugin(layers[0]);
+    ASSERT_NE(block_zero, nullptr);
+    EXPECT_EQ(runtime_of(block_zero.get())->getFieldsToSerialize()->nbFields,
+              20);
+    EXPECT_EQ(find_field(block_zero.get(), "post_alloc_bytes"), nullptr);
+
+    const std::unique_ptr<nvinfer1::IPluginV3> logits_zero(CreateMoePlugin(
+        16, 2, 256, 96, 1, plain_src, /*routed=*/false, -1.0f, 1.0f,
+        /*block=*/false, 0, 1.0f, /*slot_rows=*/false, /*logits_routed=*/true));
+    ASSERT_NE(logits_zero, nullptr);
+    EXPECT_EQ(runtime_of(logits_zero.get())->getFieldsToSerialize()->nbFields,
+              24);
+    EXPECT_EQ(find_field(logits_zero.get(), "post_alloc_bytes"), nullptr);
+  }
+
+  // When the hint is nonzero, exactly one INT64 field is added and survives
+  // clone, kRUNTIME deserialization, and MoeSlotRowsPlugin.
+  constexpr uint64_t kHint = uint64_t{512} << 20;
+  SetMoePostArenaHintForBuild(kHint);
+  EXPECT_EQ(MoePostArenaHintForBuild(), kHint);
+  {
+    // Disable arena announcements during pure serialization round-trips so no
+    // unattached plugin lingers in the registry's announced queue.
+    ScopedArenaLoading no_load(false);
+
+    const auto block_hint = MakePlugin(layers[0]);
+    ASSERT_NE(block_hint, nullptr);
+    const auto* fields = runtime_of(block_hint.get())->getFieldsToSerialize();
+    ASSERT_EQ(fields->nbFields, 21);
+    const auto* f = find_field(block_hint.get(), "post_alloc_bytes");
+    ASSERT_NE(f, nullptr);
+    EXPECT_EQ(f->type, nvinfer1::PluginFieldType::kINT64);
+    EXPECT_EQ(f->length, 1);
+    EXPECT_EQ(*static_cast<const int64_t*>(f->data),
+              static_cast<int64_t>(kHint));
+
+    const std::unique_ptr<nvinfer1::IPluginV3> cloned(block_hint->clone());
+    ASSERT_NE(cloned, nullptr);
+    EXPECT_EQ(runtime_of(cloned.get())->getFieldsToSerialize()->nbFields, 21);
+    const auto* cf = find_field(cloned.get(), "post_alloc_bytes");
+    ASSERT_NE(cf, nullptr);
+    EXPECT_EQ(*static_cast<const int64_t*>(cf->data),
+              static_cast<int64_t>(kHint));
+
+    const std::unique_ptr<nvinfer1::IPluginV3> restored(creator->createPlugin(
+        "moe", fields, nvinfer1::TensorRTPhase::kRUNTIME));
+    ASSERT_NE(restored, nullptr);
+    EXPECT_EQ(runtime_of(restored.get())->getFieldsToSerialize()->nbFields, 21);
+    const auto* rf = find_field(restored.get(), "post_alloc_bytes");
+    ASSERT_NE(rf, nullptr);
+    EXPECT_EQ(*static_cast<const int64_t*>(rf->data),
+              static_cast<int64_t>(kHint));
+
+    const std::unique_ptr<nvinfer1::IPluginV3> slot_form(
+        MoeSlotRowsPlugin(*block_hint));
+    ASSERT_NE(slot_form, nullptr);
+    EXPECT_EQ(runtime_of(slot_form.get())->getFieldsToSerialize()->nbFields,
+              22);
+    const auto* sf = find_field(slot_form.get(), "post_alloc_bytes");
+    ASSERT_NE(sf, nullptr);
+    EXPECT_EQ(*static_cast<const int64_t*>(sf->data),
+              static_cast<int64_t>(kHint));
+
+    const std::unique_ptr<nvinfer1::IPluginV3> logits_hint(CreateMoePlugin(
+        16, 2, 256, 96, 1, plain_src, /*routed=*/false, -1.0f, 1.0f,
+        /*block=*/false, 0, 1.0f, /*slot_rows=*/false, /*logits_routed=*/true));
+    ASSERT_NE(logits_hint, nullptr);
+    const auto* lfields = runtime_of(logits_hint.get())->getFieldsToSerialize();
+    ASSERT_EQ(lfields->nbFields, 25);
+    const std::unique_ptr<nvinfer1::IPluginV3> logits_restored(
+        creator->createPlugin("moe", lfields,
+                              nvinfer1::TensorRTPhase::kRUNTIME));
+    ASSERT_NE(logits_restored, nullptr);
+    EXPECT_EQ(
+        runtime_of(logits_restored.get())->getFieldsToSerialize()->nbFields,
+        25);
+    const auto* lrf = find_field(logits_restored.get(), "post_alloc_bytes");
+    ASSERT_NE(lrf, nullptr);
+    EXPECT_EQ(*static_cast<const int64_t*>(lrf->data),
+              static_cast<int64_t>(kHint));
+  }
+
+  // Clearing the hint returns to the exact 20-field baseline.
+  SetMoePostArenaHintForBuild(0);
+  const auto after_clear = MakePlugin(layers[0]);
+  ASSERT_NE(after_clear, nullptr);
+  EXPECT_EQ(runtime_of(after_clear.get())->getFieldsToSerialize()->nbFields,
+            20);
+  EXPECT_EQ(find_field(after_clear.get(), "post_alloc_bytes"), nullptr);
+}
+
+TEST_P(MoePluginTest, PlacementAndPromotionWithInjectedFreeMemory) {
+  ScopedC4TestOverrides guard;
+  setenv("LITERT_NVIDIA_MOE_PLACEMENT", "", 1);
+  setenv("LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB", "0", 1);
+
+  constexpr int32_t kExperts = 16;
+  constexpr int32_t kTopK = 2;
+  constexpr int32_t kDim = 256;
+  constexpr int32_t kHidden = 128;
+  constexpr int32_t kDense = 64;
+  constexpr int32_t kRows = 1;
+  // Each plain arena is ~0.81 MiB, which rounds to 2 MiB on the 2 MiB granule.
+  // Hint 512 MiB biases post_alloc to 512 + 64 + 256 = 832 MiB; injecting
+  // 834 MiB leaves capacity 2 MiB, placing layer 0 on device and layer 1 on
+  // host.
+  constexpr uint64_t kHintBytes = uint64_t{512} << 20;
+  constexpr int64_t kLoadFreeBytes = int64_t{834} << 20;
+
+  const auto runtime_of = [](nvinfer1::IPluginV3* p) {
+    return static_cast<nvinfer1::IPluginV3OneRuntime*>(
+        p->getCapabilityInterface(nvinfer1::PluginCapabilityType::kRUNTIME));
+  };
+  auto* creator = static_cast<nvinfer1::IPluginCreatorV3One*>(
+      getPluginRegistry()->getCreator("LiteRtNvidiaMoe", "1", ""));
+  ASSERT_NE(creator, nullptr);
+
+  auto deserialize_plain = [&](const MoeExpertSource& src, uint64_t hint) {
+    SetMoePostArenaHintForBuild(hint);
+    std::unique_ptr<nvinfer1::IPluginV3> built(
+        CreateMoePlugin(kExperts, kTopK, kDim, kHidden, /*gate=*/1, src));
+    SetMoePostArenaHintForBuild(0);
+    EXPECT_NE(built, nullptr);
+    return std::unique_ptr<nvinfer1::IPluginV3>(creator->createPlugin(
+        "moe", runtime_of(built.get())->getFieldsToSerialize(),
+        nvinfer1::TensorRTPhase::kRUNTIME));
+  };
+
+  // Shared inputs for bit-exact comparison before and after promotion.
+  std::vector<uint16_t> x(kRows * kDim);
+  for (int i = 0; i < kRows * kDim; ++i) {
+    const float v = static_cast<float>((i * 29 + 13) % 97 - 48) / 32.0f;
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, 4);
+    x[i] = static_cast<uint16_t>(bits >> 16);
+  }
+  const std::vector<int32_t> top_idx = {3, 11};
+  const std::vector<float> top_w = {0.625f, 0.375f};
+  std::vector<float> expert_scale(kExperts);
+  for (int e = 0; e < kExperts; ++e) expert_scale[e] = 0.85f + 0.01f * e;
+
+  const size_t y_bytes = static_cast<size_t>(kRows) * kDim * sizeof(uint16_t);
+  const DeviceBytes d_x = ToDevice(x.data(), y_bytes);
+  const DeviceBytes d_w = ToDevice(top_w.data(), top_w.size() * sizeof(float));
+  const DeviceBytes d_idx =
+      ToDevice(top_idx.data(), top_idx.size() * sizeof(int32_t));
+  const DeviceBytes d_scale =
+      ToDevice(expert_scale.data(), expert_scale.size() * sizeof(float));
+  const DeviceBytes d_y = ToDevice(nullptr, y_bytes);
+  const LiteRtNvidiaMoeShape shape = {kRows, kTopK, kExperts, kDim, kHidden, 1};
+  const size_t ws_bytes = LiteRtNvidiaMoeWorkspaceBytes(&shape);
+  ASSERT_GT(ws_bytes, 0u);
+  const DeviceBytes d_ws = ToDevice(nullptr, ws_bytes);
+  ASSERT_TRUE(d_x && d_w && d_idx && d_scale && d_y && d_ws);
+
+  auto run_enqueue = [&](nvinfer1::IPluginV3* attached, cudaStream_t stream,
+                         std::vector<uint16_t>* out) {
+    nvinfer1::PluginTensorDesc descs[4] = {};
+    descs[0].dims = nvinfer1::Dims3{1, kRows, kDim};
+    descs[0].type = nvinfer1::DataType::kBF16;
+    descs[1].dims = nvinfer1::Dims3{1, kRows, kTopK};
+    descs[1].type = nvinfer1::DataType::kFLOAT;
+    descs[2].dims = nvinfer1::Dims3{1, kRows, kTopK};
+    descs[2].type = nvinfer1::DataType::kINT32;
+    descs[3].dims = nvinfer1::Dims{1, {kExperts}};
+    descs[3].type = nvinfer1::DataType::kFLOAT;
+    nvinfer1::PluginTensorDesc out_desc = descs[0];
+    const void* in_ptrs[4] = {d_x.get(), d_w.get(), d_idx.get(), d_scale.get()};
+    void* out_ptrs[1] = {d_y.get()};
+    ASSERT_EQ(runtime_of(attached)->enqueue(descs, &out_desc, in_ptrs, out_ptrs,
+                                            d_ws.get(), stream),
+              0);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    out->resize(x.size());
+    ASSERT_EQ(
+        cudaMemcpy(out->data(), d_y.get(), y_bytes, cudaMemcpyDeviceToHost),
+        cudaSuccess);
+  };
+
+  // Batch 1 (seed 777): LITERT_NVIDIA_MOE_PROMOTE=0 keeps layer 1 on host even
+  // when plenty of device memory is free on first run.
+  std::vector<uint16_t> y_host_disabled;
+  {
+    const std::vector<Layer> layers =
+        WriteModel(Path("promo_off"), {kExperts, kDim, kHidden, kDense, 1}, 2,
+                   777, /*odd_rows=*/false);
+    ASSERT_EQ(layers.size(), 2u);
+    const MoeExpertSource s0 = PlainSourceFromLayer(layers[0]);
+    const MoeExpertSource s1 = PlainSourceFromLayer(layers[1]);
+    SetMoeDeviceFreeBytesForTest(kLoadFreeBytes);
+    auto p0 = deserialize_plain(s0, kHintBytes);
+    auto p1 = deserialize_plain(s1, kHintBytes);
+    ASSERT_NE(p0, nullptr);
+    ASSERT_NE(p1, nullptr);
+    auto a0 = Attach(p0.get());
+    auto a1 = Attach(p1.get());
+    ASSERT_NE(a0, nullptr);
+    ASSERT_NE(a1, nullptr);
+
+    LiteRtNvidiaMoeArena info0{}, info1{};
+    bool dev0 = false, dev1 = false;
+    ASSERT_TRUE(LoadMoeArena(s0, kExperts, kDim, kHidden, &info0, &dev0));
+    ASSERT_TRUE(LoadMoeArena(s1, kExperts, kDim, kHidden, &info1, &dev1));
+    EXPECT_TRUE(dev0);
+    EXPECT_EQ(info0.host_memory, 0);
+    EXPECT_FALSE(dev1);
+    EXPECT_EQ(info1.host_memory, 1);
+
+    SetMoePromoteOverrideForTest(0);
+    SetMoeDeviceFreeBytesForTest(int64_t{256} << 20);
+    run_enqueue(a1.get(), nullptr, &y_host_disabled);
+    if (::testing::Test::HasFatalFailure()) return;
+
+    ASSERT_TRUE(LoadMoeArena(s1, kExperts, kDim, kHidden, &info1, &dev1));
+    EXPECT_FALSE(dev1);
+    EXPECT_EQ(info1.host_memory, 1);
+  }
+
+  // Batch 2 (same seed 777 -> identical weights): graph capture does NOT
+  // promote, then first uncaptured enqueue promotes layer 1 to device with
+  // bit-identical output and updated MoeArenaBytes accounting.
+  {
+    const std::vector<Layer> layers =
+        WriteModel(Path("promo_on"), {kExperts, kDim, kHidden, kDense, 1}, 2,
+                   777, /*odd_rows=*/false);
+    ASSERT_EQ(layers.size(), 2u);
+    const MoeExpertSource s0 = PlainSourceFromLayer(layers[0]);
+    const MoeExpertSource s1 = PlainSourceFromLayer(layers[1]);
+    SetMoeDeviceFreeBytesForTest(kLoadFreeBytes);
+    auto p0 = deserialize_plain(s0, kHintBytes);
+    auto p1 = deserialize_plain(s1, kHintBytes);
+    ASSERT_NE(p0, nullptr);
+    ASSERT_NE(p1, nullptr);
+    auto a0 = Attach(p0.get());
+    auto a1 = Attach(p1.get());
+    ASSERT_NE(a0, nullptr);
+    ASSERT_NE(a1, nullptr);
+
+    LiteRtNvidiaMoeArena info0{}, info1{};
+    bool dev0 = false, dev1 = false;
+    ASSERT_TRUE(LoadMoeArena(s0, kExperts, kDim, kHidden, &info0, &dev0));
+    ASSERT_TRUE(LoadMoeArena(s1, kExperts, kDim, kHidden, &info1, &dev1));
+    EXPECT_TRUE(dev0);
+    EXPECT_FALSE(dev1);
+    EXPECT_EQ(info1.host_memory, 1);
+
+    // Capturing stream: promotion must be skipped without breaking capture.
+    SetMoePromoteOverrideForTest(1);
+    SetMoeFinalFreeMbOverrideForTest(true, 64);
+    SetMoeDeviceFreeBytesForTest(int64_t{256} << 20);
+    cudaStream_t cap_stream = nullptr;
+    ASSERT_EQ(cudaStreamCreateWithFlags(&cap_stream, cudaStreamNonBlocking),
+              cudaSuccess);
+    ASSERT_EQ(
+        cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeThreadLocal),
+        cudaSuccess);
+    nvinfer1::PluginTensorDesc descs[4] = {};
+    descs[0].dims = nvinfer1::Dims3{1, kRows, kDim};
+    descs[0].type = nvinfer1::DataType::kBF16;
+    descs[1].dims = nvinfer1::Dims3{1, kRows, kTopK};
+    descs[1].type = nvinfer1::DataType::kFLOAT;
+    descs[2].dims = nvinfer1::Dims3{1, kRows, kTopK};
+    descs[2].type = nvinfer1::DataType::kINT32;
+    descs[3].dims = nvinfer1::Dims{1, {kExperts}};
+    descs[3].type = nvinfer1::DataType::kFLOAT;
+    nvinfer1::PluginTensorDesc out_desc = descs[0];
+    const void* in_ptrs[4] = {d_x.get(), d_w.get(), d_idx.get(), d_scale.get()};
+    void* out_ptrs[1] = {d_y.get()};
+    EXPECT_EQ(runtime_of(a1.get())->enqueue(descs, &out_desc, in_ptrs, out_ptrs,
+                                            d_ws.get(), cap_stream),
+              0);
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaStreamEndCapture(cap_stream, &graph), cudaSuccess);
+    ASSERT_NE(graph, nullptr);
+    cudaGraphExec_t exec = nullptr;
+    ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+    ASSERT_EQ(cudaGraphLaunch(exec, cap_stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(cap_stream), cudaSuccess);
+    std::vector<uint16_t> y_captured_host(x.size());
+    ASSERT_EQ(cudaMemcpy(y_captured_host.data(), d_y.get(), y_bytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    cudaGraphExecDestroy(exec);
+    cudaGraphDestroy(graph);
+    cudaStreamDestroy(cap_stream);
+
+    ASSERT_TRUE(LoadMoeArena(s1, kExperts, kDim, kHidden, &info1, &dev1));
+    EXPECT_FALSE(dev1);
+    EXPECT_EQ(info1.host_memory, 1);
+    EXPECT_EQ(y_captured_host, y_host_disabled);
+
+    // First uncaptured enqueue promotes layer 1 to device.
+    size_t dev_before = 0, host_before = 0;
+    MoeArenaBytes(&dev_before, &host_before);
+    std::vector<uint16_t> y_promoted;
+    run_enqueue(a1.get(), nullptr, &y_promoted);
+    if (::testing::Test::HasFatalFailure()) return;
+
+    size_t dev_after = 0, host_after = 0;
+    MoeArenaBytes(&dev_after, &host_after);
+    ASSERT_TRUE(LoadMoeArena(s0, kExperts, kDim, kHidden, &info0, &dev0));
+    ASSERT_TRUE(LoadMoeArena(s1, kExperts, kDim, kHidden, &info1, &dev1));
+    EXPECT_TRUE(dev0);
+    EXPECT_EQ(info0.host_memory, 0);
+    EXPECT_TRUE(dev1);
+    EXPECT_EQ(info1.host_memory, 0);
+    EXPECT_GT(dev_after, dev_before);
+    EXPECT_LT(host_after, host_before);
+    EXPECT_EQ(dev_after - dev_before, host_before - host_after);
+    EXPECT_EQ(y_promoted, y_host_disabled);
+    EXPECT_EQ(y_promoted, y_captured_host);
+    int finite = 0, changed = 0;
+    for (size_t i = 0; i < y_promoted.size(); ++i) {
+      finite += (y_promoted[i] & 0x7f80) != 0x7f80;
+      changed += y_promoted[i] != x[i];
+    }
+    EXPECT_EQ(finite, static_cast<int>(y_promoted.size()));
+    EXPECT_GT(changed, static_cast<int>(y_promoted.size() / 2));
+  }
+
+  // Batch 3: LITERT_NVIDIA_MOE_POST_ALLOC_MB override + 2 MiB granule check
+  // (free 513 MiB - post_alloc 512 MiB = 1 MiB < 2 MiB granule -> hosted).
+  {
+    const std::vector<Layer> layers = WriteModel(
+        Path("granule_override"), {kExperts, kDim, kHidden, kDense, 1}, 1, 779,
+        /*odd_rows=*/false);
+    ASSERT_EQ(layers.size(), 1u);
+    const MoeExpertSource s0 = PlainSourceFromLayer(layers[0]);
+    SetMoePostAllocMbOverrideForTest(512);
+    SetMoeDeviceFreeBytesForTest(int64_t{513} << 20);
+    LiteRtNvidiaMoeArena info{};
+    bool on_device = true;
+    ASSERT_TRUE(LoadMoeArena(s0, kExperts, kDim, kHidden, &info, &on_device));
+    EXPECT_FALSE(on_device);
+    EXPECT_EQ(info.host_memory, 1);
+  }
+}
+
 }  // namespace
 }  // namespace litert::nvidia

@@ -144,6 +144,29 @@ bool LoadMoeArena(const MoeExpertSource& source, int32_t experts,
 // fallback without exhausting the GPU. For tests.
 void SetMoeFailDeviceAllocForTest(bool fail) noexcept;
 
+// Thread-local build-time hint recording estimated device bytes allocated
+// after MoE expert arenas (e.g., static subgraph inputs / KV cache). Read by
+// CreateMoePlugin and serialized into the optional `post_alloc_bytes` field
+// only when nonzero. Pass 0 to clear.
+void SetMoePostArenaHintForBuild(uint64_t bytes) noexcept;
+uint64_t MoePostArenaHintForBuild() noexcept;
+
+// Overrides cudaMemGetInfo free bytes seen by placement and first-run
+// promotion for tests. Negative values restore real cudaMemGetInfo queries.
+void SetMoeDeviceFreeBytesForTest(int64_t free_bytes) noexcept;
+
+// Overrides LITERT_NVIDIA_MOE_PROMOTE for tests: 0 disables first-run
+// promotion, > 0 enables it, < 0 restores the environment setting (default on).
+void SetMoePromoteOverrideForTest(int32_t mode) noexcept;
+
+// Overrides LITERT_NVIDIA_MOE_FINAL_FREE_MB for tests (`enabled == false`
+// restores the environment setting, default -128 on Windows and +64 elsewhere).
+void SetMoeFinalFreeMbOverrideForTest(bool enabled, int64_t mb) noexcept;
+
+// Overrides LITERT_NVIDIA_MOE_POST_ALLOC_MB for tests: >= 0 forces the
+// post-allocation estimate to `mb` MiB, < 0 restores the environment/hint.
+void SetMoePostAllocMbOverrideForTest(int64_t mb) noexcept;
+
 }  // namespace litert::nvidia
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_COMPILER_MOE_PLUGIN_H_

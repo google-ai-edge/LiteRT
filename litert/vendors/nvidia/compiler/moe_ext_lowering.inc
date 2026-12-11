@@ -33,11 +33,35 @@ struct MoeExtSummary {
 };
 
 MoeExtSummary moe_ext_summary_;
+struct MoePostArenaHintReset {
+  mutable bool active = false;
+  ~MoePostArenaHintReset() {
+    if (active) SetMoePostArenaHintForBuild(0);
+  }
+} moe_post_arena_hint_reset_;
 std::unordered_map<LiteRtTensor, nvinfer1::ITensor*> moe_rot_constants_;
 std::unordered_map<LiteRtOp, KroneckerRotationChain> moe_input_rot_anchors_;
 std::unordered_map<LiteRtTensor, nvinfer1::ITensor*> moe_input_rot_constants_;
 
 Expected<void> FindMoeInputRotations(const Subgraph& subgraph) {
+  // Estimate post-arena static allocations (e.g., KV cache and static subgraph
+  // inputs; tensors with dynamic dims skipped) so MoE plugins created while
+  // lowering this partition serialize the hint for load-time V2 placement.
+  uint64_t post_arena_hint_bytes = 0;
+  for (const auto& input : subgraph.Inputs()) {
+    auto is_static = IsStaticRankedTensor(input);
+    if (!is_static.HasValue() || !*is_static) continue;
+    auto bytes = StaticTensorByteSize(input);
+    if (!bytes.HasValue()) continue;
+    const uint64_t add = static_cast<uint64_t>(*bytes);
+    post_arena_hint_bytes =
+        post_arena_hint_bytes > std::numeric_limits<uint64_t>::max() - add
+            ? std::numeric_limits<uint64_t>::max()
+            : post_arena_hint_bytes + add;
+  }
+  SetMoePostArenaHintForBuild(post_arena_hint_bytes);
+  moe_post_arena_hint_reset_.active = true;
+
   int chains = 0;
   int two_stage = 0;
   if (MoeExtEnvSwitches().input_rotation && Fp16ActivationsEnabled() &&
@@ -235,6 +259,8 @@ void RecordMoeExtLowered(const MoeCustomOp& moe, bool has_block,
 // Logs, once per partition that lowered a "moe" op or input rotation chain,
 // how many of each form it lowered.
 void LogMoeExtSummary() const {
+  SetMoePostArenaHintForBuild(0);
+  moe_post_arena_hint_reset_.active = false;
   if (moe_ext_summary_.ops == 0 && moe_ext_summary_.input_rotation == 0) return;
   LITERT_LOG(LITERT_INFO,
              "NVIDIA TensorRT-RTX moe summary: ops=%d int4=%d int2=%d cint2=%d "
