@@ -360,6 +360,104 @@ int32_t DenseTileRowsOverride() {
   return g_dense_tile_rows_override.load(std::memory_order_relaxed);
 }
 
+// Rows per CTA for narrow ungated projections (128..256 outputs, tiers up to
+// 96 threads, e.g. MoE router logits): LITERT_NVIDIA_GEMV_NARROW_TILE_ROWS
+// 1, 2 or 4; default 4 for rows <= 5 and 2 for rows 6..8 (`1` reverts to
+// Drop 1). Read once at init unless overridden for tests.
+std::atomic<int32_t> g_gemv_narrow_tile_rows_override{-1};
+
+int32_t NarrowTileRows(int rows) {
+  const int32_t override_value =
+      g_gemv_narrow_tile_rows_override.load(std::memory_order_relaxed);
+  if (override_value >= 0) {
+    if (override_value == 1 || override_value == 2 || override_value == 4) {
+      return override_value;
+    }
+    return rows <= 5 ? 4 : 2;
+  }
+  static const int32_t setting = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_GEMV_NARROW_TILE_ROWS");
+    if (value == nullptr) return 0;
+    if (std::strcmp(value, "1") == 0) return 1;
+    if (std::strcmp(value, "2") == 0) return 2;
+    if (std::strcmp(value, "4") == 0) return 4;
+    return 0;
+  }();
+  if (setting == 1 || setting == 2 || setting == 4) return setting;
+  return rows <= 5 ? 4 : 2;
+}
+
+// Preferred tile rows for the one-row dense branch inside
+// LaunchMoeLayerBlockImpl (LITERT_NVIDIA_MOE_BLOCK_DENSE_TILE_ROWS: 0, 2, 4,
+// 8; default 4; 0 restores tier rules). Scoped via a thread-local guard so
+// standalone GEMV launches keep their own tile rules.
+std::atomic<int32_t> g_moe_block_dense_tile_rows_override{-1};
+thread_local int32_t t_block_dense_tile_rows = 0;
+
+int32_t MoeBlockDenseTileRowsSetting() {
+  const int32_t override_value =
+      g_moe_block_dense_tile_rows_override.load(std::memory_order_relaxed);
+  if (override_value >= 0) {
+    if (override_value == 0 || override_value == 2 || override_value == 4 ||
+        override_value == kTileRows) {
+      return override_value;
+    }
+    return 4;
+  }
+  static const int32_t setting = [] {
+    const char* value =
+        std::getenv("LITERT_NVIDIA_MOE_BLOCK_DENSE_TILE_ROWS");
+    if (value == nullptr) return 4;
+    if (std::strcmp(value, "0") == 0) return 0;
+    if (std::strcmp(value, "2") == 0) return 2;
+    if (std::strcmp(value, "4") == 0) return 4;
+    if (std::strcmp(value, "8") == 0) return kTileRows;
+    return 4;
+  }();
+  return setting;
+}
+
+class ScopedBlockDenseTileRows {
+ public:
+  explicit ScopedBlockDenseTileRows(int32_t tile_rows)
+      : previous_(t_block_dense_tile_rows) {
+    t_block_dense_tile_rows = tile_rows;
+  }
+  ~ScopedBlockDenseTileRows() { t_block_dense_tile_rows = previous_; }
+  ScopedBlockDenseTileRows(const ScopedBlockDenseTileRows&) = delete;
+  ScopedBlockDenseTileRows& operator=(const ScopedBlockDenseTileRows&) = delete;
+
+ private:
+  int32_t previous_;
+};
+
+// Launch order for LaunchMoeLayerBlockImpl
+// (rows <= kLiteRtNvidiaInt4BlockGemvMaxRows):
+// LITERT_NVIDIA_MOE_BLOCK_ROUTER_FIRST=N (0..8, default 1) enqueues
+// LaunchFusedRouting before recording block->fork in launches of up to N rows
+// so the dense side stream waits for the router (`0` restores Drop 1's
+// fork-first order for every launch). Never applies to prefill rows. Read once
+// at init unless overridden for tests.
+std::atomic<int32_t> g_moe_block_router_first_override{-1};
+
+int32_t MoeBlockRouterFirstMaxRows() {
+  const int32_t override_value =
+      g_moe_block_router_first_override.load(std::memory_order_relaxed);
+  if (override_value >= 0) {
+    return std::min(override_value, kLiteRtNvidiaInt4BlockGemvMaxRows);
+  }
+  static const int32_t setting = []() -> int32_t {
+    const char* value = std::getenv("LITERT_NVIDIA_MOE_BLOCK_ROUTER_FIRST");
+    if (value == nullptr || value[0] < '0' ||
+        value[0] > '0' + kLiteRtNvidiaInt4BlockGemvMaxRows ||
+        value[1] != '\0') {
+      return 1;
+    }
+    return value[0] - '0';
+  }();
+  return setting;
+}
+
 int QueryDeviceMultiProcessors() {
   static constexpr int kMaxDevices = 64;
   static std::atomic<int> device_sm_count[kMaxDevices]{};
@@ -434,6 +532,14 @@ cudaError_t LaunchDense(const __nv_bfloat16* activation, const uint8_t* weights,
   if (forced_tile == kTileRows) {
     return launch(std::integral_constant<int, kTileRows>());
   }
+  if constexpr (Rows == 1) {
+    const int32_t block_tile = t_block_dense_tile_rows;
+    if (block_tile == 2) return launch(std::integral_constant<int, 2>());
+    if (block_tile == 4) return launch(std::integral_constant<int, 4>());
+    if (block_tile == kTileRows) {
+      return launch(std::integral_constant<int, kTileRows>());
+    }
+  }
   if constexpr (Threads == 32) {
     // Short rows into many outputs (Qwen 4's hyper-connection up projection,
     // [10240 x 320], 10 blocks a row): eight rows a CTA left a warp a third
@@ -466,10 +572,13 @@ cudaError_t LaunchDense(const __nv_bfloat16* activation, const uint8_t* weights,
     if constexpr (Rows <= kLiteRtNvidiaInt4BlockGemvMaxRows && Threads <= 96 &&
                   !kGated) {
       // Narrow decode/verify projections (e.g. [128..256] MoE router logits):
-      // 1 row/CTA doubles CTA count to saturate multi-SM GPUs without
-      // changing sums.
+      // default 4 rows/CTA for rows <= 5 (2 for rows 6..8) cuts redundant
+      // per-block norm work without changing sums.
       if (output_size >= 128 && output_size <= 256 && MoeDecodeOptEnabled()) {
-        return launch(std::integral_constant<int, 1>());
+        const int32_t tile_rows = NarrowTileRows(Rows);
+        if (tile_rows == 1) return launch(std::integral_constant<int, 1>());
+        if (tile_rows == 2) return launch(std::integral_constant<int, 2>());
+        return launch(std::integral_constant<int, 4>());
       }
     }
     // Single-wave 2-warp decode (e.g. [12352|9216 x 2048]): four rows per CTA
@@ -4999,61 +5108,78 @@ cudaError_t LaunchMoeLayerBlockImpl(
   auto* bytes = static_cast<char*>(workspace);
   auto* dense_hidden = reinterpret_cast<__nv_bfloat16*>(bytes + w.dense_hidden);
   auto* dense_out = reinterpret_cast<__nv_bfloat16*>(bytes + w.dense_out);
+  const int32_t router_first_max = MoeBlockRouterFirstMaxRows();
+  const bool router_first =
+      shape->rows <= kLiteRtNvidiaInt4BlockGemvMaxRows &&
+      shape->rows <= router_first_max;
+  cudaError_t status = cudaSuccess;
+  if (router_first) {
+    status = LaunchFusedRouting(shape, arena, activation, router_norm_scale,
+                                router_multiplier, norm_eps, renormalize,
+                                workspace, stream);
+    if (status != cudaSuccess) return status;
+  }
   // The dense feed-forward on the side stream, from the fork.
-  cudaError_t status = cudaEventRecord(block->fork, stream);
+  status = cudaEventRecord(block->fork, stream);
   if (status != cudaSuccess) return status;
   status = cudaStreamWaitEvent(block->side_stream, block->fork, 0);
   if (status != cudaSuccess) return status;
-  if (slot_rows != 0) {
-    status = LiteRtNvidiaLaunchBf16Int4BlockGemvSlotRowsNormed(
-        activation, arena->dense_gate_up, arena->dense_gate_up_scales,
-        block->dense_norm_scale, norm_eps, 1.0f, dense_hidden, shape->rows,
-        shape->model_dim, block->dense_hidden, block->dense_gate,
-        block->side_stream);
-    if (status == cudaSuccess) {
+  {
+    const ScopedBlockDenseTileRows dense_tile_guard(
+        shape->rows == 1 ? MoeBlockDenseTileRowsSetting() : 0);
+    if (slot_rows != 0) {
       status = LiteRtNvidiaLaunchBf16Int4BlockGemvSlotRowsNormed(
-          dense_hidden, arena->dense_down, arena->dense_down_scales, nullptr,
-          0.0f, 1.0f, dense_out, shape->rows, block->dense_hidden,
-          shape->model_dim, 0, block->side_stream);
-    }
-  } else if (shape->rows <= kLiteRtNvidiaInt4BlockGemvMaxRows) {
-    status = LiteRtNvidiaLaunchBf16Int4BlockGemvRowsNormed(
-        activation, arena->dense_gate_up, arena->dense_gate_up_scales,
-        block->dense_norm_scale, norm_eps, 1.0f, dense_hidden, shape->rows,
-        shape->model_dim, block->dense_hidden, block->dense_gate,
-        block->side_stream);
-    if (status == cudaSuccess) {
-      status = LiteRtNvidiaLaunchBf16Int4BlockGemvRows(
-          dense_hidden, arena->dense_down, arena->dense_down_scales, dense_out,
-          shape->rows, block->dense_hidden, shape->model_dim, 0,
+          activation, arena->dense_gate_up, arena->dense_gate_up_scales,
+          block->dense_norm_scale, norm_eps, 1.0f, dense_hidden, shape->rows,
+          shape->model_dim, block->dense_hidden, block->dense_gate,
           block->side_stream);
-    }
-  } else {
-    const LiteRtNvidiaGemmShape gate_shape = {shape->rows, shape->model_dim,
-                                              block->dense_hidden,
-                                              block->dense_gate, 32};
-    const LiteRtNvidiaGemmShape down_shape = {shape->rows, block->dense_hidden,
-                                              shape->model_dim,
-                                              kLiteRtNvidiaGemmGateNone, 32};
-    status = LiteRtNvidiaLaunchBf16Int4GemmNormed(
-        &gate_shape, activation, block->dense_norm_scale, norm_eps, 1.0f,
-        arena->dense_gate_up, arena->dense_gate_up_scales, dense_hidden,
-        bytes + w.dense_gemm, block->side_stream);
-    if (status == cudaSuccess) {
-      status = LiteRtNvidiaLaunchBf16Int4Gemm(
-          &down_shape, dense_hidden, arena->dense_down,
-          arena->dense_down_scales, dense_out, bytes + w.dense_gemm,
+      if (status == cudaSuccess) {
+        status = LiteRtNvidiaLaunchBf16Int4BlockGemvSlotRowsNormed(
+            dense_hidden, arena->dense_down, arena->dense_down_scales, nullptr,
+            0.0f, 1.0f, dense_out, shape->rows, block->dense_hidden,
+            shape->model_dim, 0, block->side_stream);
+      }
+    } else if (shape->rows <= kLiteRtNvidiaInt4BlockGemvMaxRows) {
+      status = LiteRtNvidiaLaunchBf16Int4BlockGemvRowsNormed(
+          activation, arena->dense_gate_up, arena->dense_gate_up_scales,
+          block->dense_norm_scale, norm_eps, 1.0f, dense_hidden, shape->rows,
+          shape->model_dim, block->dense_hidden, block->dense_gate,
           block->side_stream);
+      if (status == cudaSuccess) {
+        status = LiteRtNvidiaLaunchBf16Int4BlockGemvRows(
+            dense_hidden, arena->dense_down, arena->dense_down_scales,
+            dense_out, shape->rows, block->dense_hidden, shape->model_dim, 0,
+            block->side_stream);
+      }
+    } else {
+      const LiteRtNvidiaGemmShape gate_shape = {shape->rows, shape->model_dim,
+                                                block->dense_hidden,
+                                                block->dense_gate, 32};
+      const LiteRtNvidiaGemmShape down_shape = {shape->rows, block->dense_hidden,
+                                                shape->model_dim,
+                                                kLiteRtNvidiaGemmGateNone, 32};
+      status = LiteRtNvidiaLaunchBf16Int4GemmNormed(
+          &gate_shape, activation, block->dense_norm_scale, norm_eps, 1.0f,
+          arena->dense_gate_up, arena->dense_gate_up_scales, dense_hidden,
+          bytes + w.dense_gemm, block->side_stream);
+      if (status == cudaSuccess) {
+        status = LiteRtNvidiaLaunchBf16Int4Gemm(
+            &down_shape, dense_hidden, arena->dense_down,
+            arena->dense_down_scales, dense_out, bytes + w.dense_gemm,
+            block->side_stream);
+      }
     }
   }
   if (status != cudaSuccess) return status;
   status = cudaEventRecord(block->join, block->side_stream);
   if (status != cudaSuccess) return status;
   // The routing and the experts here; the epilogue waits for the join.
-  status = LaunchFusedRouting(shape, arena, activation, router_norm_scale,
-                              router_multiplier, norm_eps, renormalize,
-                              workspace, stream);
-  if (status != cudaSuccess) return status;
+  if (!router_first) {
+    status = LaunchFusedRouting(shape, arena, activation, router_norm_scale,
+                                router_multiplier, norm_eps, renormalize,
+                                workspace, stream);
+    if (status != cudaSuccess) return status;
+  }
   const BlockEpilogue epilogue{block,
                                static_cast<const __nv_bfloat16*>(activation),
                                dense_out, norm_eps};
@@ -5323,6 +5449,24 @@ extern "C" void LiteRtNvidiaSetGemvAdaptiveTilesOverrideForTest(int32_t mode) {
 extern "C" void LiteRtNvidiaSetDenseTileRowsOverrideForTest(int32_t tile_rows) {
   litert::nvidia::int4_block::g_dense_tile_rows_override.store(
       tile_rows, std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaSetGemvNarrowTileRowsOverrideForTest(
+    int32_t tile_rows) {
+  litert::nvidia::int4_block::g_gemv_narrow_tile_rows_override.store(
+      tile_rows, std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaSetMoeBlockDenseTileRowsOverrideForTest(
+    int32_t tile_rows) {
+  litert::nvidia::int4_block::g_moe_block_dense_tile_rows_override.store(
+      tile_rows, std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaSetMoeBlockRouterFirstOverrideForTest(
+    int32_t max_rows) {
+  litert::nvidia::int4_block::g_moe_block_router_first_override.store(
+      max_rows, std::memory_order_relaxed);
 }
 
 // Test-only MMA variant launcher for evaluating kWarps in {2, 4} and

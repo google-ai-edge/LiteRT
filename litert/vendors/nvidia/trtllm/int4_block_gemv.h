@@ -514,4 +514,27 @@ extern "C" bool LiteRtNvidiaMoePrefillPlanForTest(
     const void* workspace, const void* output,
     LiteRtNvidiaMoePrefillPlan* plan);
 
+// Test-only override for the narrow ungated GEMV (128..256 outputs, tiers up
+// to 96 threads) tile rows (LITERT_NVIDIA_GEMV_NARROW_TILE_ROWS): 1, 2 or 4
+// forces that many rows a block for every row count; <0 restores the
+// environment setting (default 4 for rows <= 5, 2 for rows 6..8).
+extern "C" void LiteRtNvidiaSetGemvNarrowTileRowsOverrideForTest(
+    int32_t tile_rows);
+
+// Test-only override for the one-row dense feed-forward branch inside
+// LiteRtNvidiaLaunchMoeLayerBlock* (LITERT_NVIDIA_MOE_BLOCK_DENSE_TILE_ROWS):
+// 0 uses the tier rules (Drop 1), 2/4/8 forces that many rows a block, <0
+// restores the environment setting (default 4).
+extern "C" void LiteRtNvidiaSetMoeBlockDenseTileRowsOverrideForTest(
+    int32_t tile_rows);
+
+// Test-only override for enqueuing the router GEMV before the side-stream fork
+// in LiteRtNvidiaLaunchMoeLayerBlock* (LITERT_NVIDIA_MOE_BLOCK_ROUTER_FIRST=N,
+// 0..8): enqueues the router before the fork for launches of up to `max_rows`
+// rows (never for prefill rows). 0 uses Drop 1's fork-first order for every
+// launch; 1..8 sets the max row count (clamped to 8); <0 restores the
+// environment setting (default 1).
+extern "C" void LiteRtNvidiaSetMoeBlockRouterFirstOverrideForTest(
+    int32_t max_rows);
+
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_INT4_BLOCK_GEMV_H_
