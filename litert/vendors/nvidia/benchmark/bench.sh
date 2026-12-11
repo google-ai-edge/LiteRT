@@ -83,12 +83,12 @@ fi
 # Workload presets: prefill tokens, decode tokens, context, iterations, warm-ups, prefill batch.
 case "$workload" in
   short) input=1024 output=256 context=2048 default_iterations=8 warmups=2 prefill=1024 ;;
-  8k) input=8192 output=256 context=9216 default_iterations=4 warmups=1 prefill=1024 ;;
-  16k) input=16384 output=256 context=17408 default_iterations=4 warmups=1 prefill=1024 ;;
+  8k) input=7168 output=256 context=8192 default_iterations=4 warmups=1 prefill=1024 ;;
+  16k) input=15360 output=256 context=16384 default_iterations=4 warmups=1 prefill=1024 ;;
   30k) input=30720 output=256 context=31744 default_iterations=4 warmups=1 prefill=1024 ;;
-  32k) input=32768 output=256 context=33792 default_iterations=4 warmups=1 prefill=1024 ;;
-  128k) input=128001 output=128 context=130048 default_iterations=4 warmups=1 prefill=1024 ;;
-  256k) input=256001 output=128 context=262144 default_iterations=4 warmups=1 prefill=1024 ;;
+  32k) input=31744 output=256 context=32768 default_iterations=4 warmups=1 prefill=1024 ;;
+  128k) input=130048 output=256 context=131072 default_iterations=4 warmups=1 prefill=1024 ;;
+  256k) input=261120 output=256 context=262144 default_iterations=4 warmups=1 prefill=1024 ;;
 esac
 if [[ -n $context_override ]]; then
   [[ $context_override =~ ^[1-9][0-9]*$ ]] || nb_die "--context must be a positive integer"

@@ -25,9 +25,9 @@ groups=${BENCH_GROUPS:-context mtp init verify}
 mkdir -p "$out"
 "$BENCH/build.sh"
 bench() { "$BENCH/bench.sh" --out "$out" "$@"; }
-prompt_of() { case "$1" in short) echo prompt_1024 ;; 8k) echo prompt_8k ;; 16k) echo prompt_16k ;; 30k) echo prompt_30k ;; 128k) echo prompt_128k ;; esac; }
+prompt_of() { case "$1" in short) echo prompt_1k ;; 8k) echo prompt_7k ;; 16k) echo prompt_15k ;; 32k) echo prompt_31k ;; 128k) echo prompt_127k ;; esac; }
 for model in "${models[@]}"; do
-  workloads=(short 8k 16k 30k); [[ $model != 12b ]] || workloads=(short 8k 16k 30k 128k)
+  workloads=(short 8k 16k 32k); [[ $model != 12b ]] || workloads=(short 8k 16k 32k 128k)
   # The model file into the page cache before its group: the CLI's embedder reads it per token,
   # and a file another model's group evicted costs the 26B a third of its decode speed.
   cat "$(nb_model_file "$model")" > /dev/null
