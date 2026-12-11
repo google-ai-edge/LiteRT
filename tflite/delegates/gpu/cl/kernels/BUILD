@@ -390,6 +390,22 @@ cc_test(
 )
 
 cc_test(
+    name = "batched_matmul_test",
+    srcs = ["batched_matmul_test.cc"],
+    tags = [
+        "noasan",
+        "nomsan",
+        "notsan",
+        "requires-gpu-sm90",
+    ],
+    deps = [
+        ":cl_test",
+        "//tflite/delegates/gpu/common:status",
+        "//tflite/delegates/gpu/common/tasks:batched_matmul_test_util",
+    ] + gtest_main_no_heapcheck_deps(),
+)
+
+cc_test(
     name = "lstm_test",
     srcs = ["lstm_test.cc"],
     tags = [
@@ -819,6 +835,7 @@ test_suite(
         "elementwise_test",
         "fully_connected_test",
         "gather_test",
+        "batched_matmul_test",
         "lstm_test",
         "max_unpooling_test",
         "mean_stddev_normalization_test",
