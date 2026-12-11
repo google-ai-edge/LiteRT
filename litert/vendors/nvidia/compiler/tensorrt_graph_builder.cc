@@ -13871,7 +13871,7 @@ class TensorRtGraphBuilder {
     Tensor logits;
     LiteRtOp producer_fc = nullptr;
     bool renormalize = true;
-    bool select_bf16_prob = true;
+    bool select_bf16_prob = false;
     std::vector<LiteRtOp> absorbed;
   };
 
@@ -14073,7 +14073,10 @@ class TensorRtGraphBuilder {
       }
     }
     routing.logits = logits;
-    routing.select_bf16_prob = true;
+    // Select top-k experts and renormalize weights in FP32 to match CPU
+    // SOFTMAX -> TOPK_V2 -> DIV routing instead of rounding probabilities to
+    // BF16 before selection.
+    routing.select_bf16_prob = false;
     return routing;
   }
 

@@ -7157,13 +7157,16 @@ TEST(TensorRtGraphBuilderTest, MoeLogitsRoutedMatchesTensorRtTopKTieOrder) {
     EXPECT_EQ(cudaFree(d_in), cudaSuccess);
   }
 
-  // 2. Compare logits-routed MoE plugin vs standalone TensorRT routing on the
-  //    same BF16-tie logits with strongly distinct scales on experts 10 vs 20.
+  // 2. Compare logits-routed MoE plugin vs standalone TensorRT routing on
+  //    exact equal-logit ties (experts 30..39 all 2.0f -> 30..37 in ascending
+  //    index order), with strongly distinct scales on selected vs unselected.
   std::vector<float> input_x(kD);
   for (int i = 0; i < kD; ++i) input_x[i] = 0.2f * ((i % 7) - 3);
-  std::vector<float> expert_scales(kExperts, 1.0f);
-  expert_scales[10] = 6.0f;
-  expert_scales[20] = -6.0f;
+  std::vector<float> exact_ties(kExperts, -10.0f);
+  for (int e = 30; e < 40; ++e) exact_ties[e] = 2.0f;
+  std::vector<float> tie_scales(kExperts, 1.0f);
+  for (int e = 30; e < 38; ++e) tie_scales[e] = 4.0f;
+  for (int e = 38; e < 40; ++e) tie_scales[e] = -4.0f;
 
   LogitsMoeTestOptions on_opts;
   on_opts.rows = 1;
@@ -7172,10 +7175,10 @@ TEST(TensorRtGraphBuilderTest, MoeLogitsRoutedMatchesTensorRtTopKTieOrder) {
   off_opts.disable_logits_switch = true;
 
   LogitsMoeRunResult on_res, off_res;
-  ASSERT_NO_FATAL_FAILURE(RunLogitsRoutedMoeGraph(on_opts, input_x, tied_logits,
-                                                  expert_scales, &on_res));
-  ASSERT_NO_FATAL_FAILURE(RunLogitsRoutedMoeGraph(
-      off_opts, input_x, tied_logits, expert_scales, &off_res));
+  ASSERT_NO_FATAL_FAILURE(RunLogitsRoutedMoeGraph(on_opts, input_x, exact_ties,
+                                                  tie_scales, &on_res));
+  ASSERT_NO_FATAL_FAILURE(RunLogitsRoutedMoeGraph(off_opts, input_x, exact_ties,
+                                                  tie_scales, &off_res));
   EXPECT_EQ(on_res.layers.find("Topk"), std::string::npos) << on_res.layers;
   ASSERT_EQ(on_res.moe_out.size(), off_res.moe_out.size());
   double energy = 0.0;
@@ -7188,6 +7191,28 @@ TEST(TensorRtGraphBuilderTest, MoeLogitsRoutedMatchesTensorRtTopKTieOrder) {
   }
   EXPECT_GT(energy, 1e-2);
   EXPECT_LT(energy, 1e6);
+
+  // 3. On the BF16-softmax-colliding near-tie (expert 10 = 0x3d88 < expert 20
+  //    = 0x3d89), FP32 routing selects the higher logit (expert 20) instead of
+  //    colliding in BF16 to expert 10: flipping expert 10's scale leaves the
+  //    output bit-identical, while flipping expert 20's scale changes it.
+  std::vector<float> scales_a(kExperts, 1.0f);
+  scales_a[10] = 6.0f;
+  scales_a[20] = -6.0f;
+  std::vector<float> scales_flip_10 = scales_a;
+  scales_flip_10[10] = -6.0f;
+  std::vector<float> scales_flip_20 = scales_a;
+  scales_flip_20[20] = 6.0f;
+
+  LogitsMoeRunResult res_a, res_flip_10, res_flip_20;
+  ASSERT_NO_FATAL_FAILURE(
+      RunLogitsRoutedMoeGraph(on_opts, input_x, tied_logits, scales_a, &res_a));
+  ASSERT_NO_FATAL_FAILURE(RunLogitsRoutedMoeGraph(
+      on_opts, input_x, tied_logits, scales_flip_10, &res_flip_10));
+  ASSERT_NO_FATAL_FAILURE(RunLogitsRoutedMoeGraph(
+      on_opts, input_x, tied_logits, scales_flip_20, &res_flip_20));
+  EXPECT_EQ(res_a.moe_out, res_flip_10.moe_out);
+  EXPECT_NE(res_a.moe_out, res_flip_20.moe_out);
 }
 
 TEST(TensorRtGraphBuilderTest,
