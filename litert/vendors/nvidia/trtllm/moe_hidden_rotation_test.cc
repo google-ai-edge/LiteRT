@@ -32,6 +32,7 @@
 #include "litert/vendors/nvidia/trtllm/int4_block_gemv.h"
 #include "litert/vendors/nvidia/trtllm/moe_ext_reference.h"
 #include "litert/vendors/nvidia/trtllm/rotated_linear_prologue.h"
+#include "litert/vendors/nvidia/trtllm/subbyte_gemm.h"
 
 namespace {
 
@@ -1498,6 +1499,704 @@ TEST(MoeHiddenRotationTest, TimesRotationLaunches) {
   EXPECT_EQ(cudaEventDestroy(start), cudaSuccess);
   EXPECT_EQ(cudaEventDestroy(stop), cudaSuccess);
   EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+// Verifies LiteRtNvidiaLaunchMoeHiddenRotationScaled against unfused
+// LiteRtNvidiaLaunchMoeHiddenRotation(BF16) +
+// LiteRtNvidiaLaunchGemmScaleSourceRowsNormed bit for bit, leaving `hidden`,
+// guard elements, and unwritten tail rows past `rows` untouched.
+void ExpectScaledMatchesUnfusedBitForBit(
+    const std::vector<uint16_t>& input_bf16, int32_t rows, int32_t hidden_dim,
+    int32_t d, const std::vector<float>& q2, const std::vector<float>& q1) {
+  constexpr size_t kRowScaleGuard = 16;
+  constexpr size_t kScaledGuardElems = 128;  // 256 bytes (16-byte aligned).
+  const float kRowScaleGuardVal = BitsToFloat(0x3f812345u);
+  constexpr uint16_t kScaledGuardBits = 0x5a3cu;
+  constexpr int32_t kTileRows = 128;
+
+  const size_t padded_rows =
+      static_cast<size_t>((rows + kTileRows - 1) / kTileRows) * kTileRows;
+  const size_t scaled_elems = padded_rows * static_cast<size_t>(hidden_dim);
+
+  auto d_q2 = UploadCuda(q2);
+  auto d_q1 = UploadCuda(q1);
+  auto d_hidden = UploadCuda(input_bf16);
+  auto d_hidden_ref = UploadCuda(input_bf16);
+
+  std::vector<float> row_scale_init(
+      static_cast<size_t>(rows) + 2 * kRowScaleGuard, kRowScaleGuardVal);
+  std::vector<uint16_t> scaled_init(scaled_elems + 2 * kScaledGuardElems,
+                                    kScaledGuardBits);
+  auto d_row_scale = UploadCuda(row_scale_init);
+  auto d_scaled = UploadCuda(scaled_init);
+  auto d_ref_row_scale =
+      UploadCuda(std::vector<float>(rows, kRowScaleGuardVal));
+  auto d_ref_scaled =
+      UploadCuda(std::vector<uint16_t>(scaled_elems, kScaledGuardBits));
+
+  float* row_scale_ptr =
+      static_cast<float*>(d_row_scale.get()) + kRowScaleGuard;
+  uint16_t* scaled_ptr =
+      static_cast<uint16_t*>(d_scaled.get()) + kScaledGuardElems;
+
+  ASSERT_EQ(LiteRtNvidiaLaunchMoeHiddenRotationScaled(
+                d_hidden.get(), rows, hidden_dim, d,
+                static_cast<const float*>(d_q2.get()),
+                static_cast<const float*>(d_q1.get()), row_scale_ptr,
+                scaled_ptr, /*stream=*/nullptr),
+            cudaSuccess);
+  ASSERT_EQ(LiteRtNvidiaLaunchMoeHiddenRotation(
+                d_hidden_ref.get(), kLiteRtNvidiaMoeHiddenBf16, rows,
+                hidden_dim, d, static_cast<const float*>(d_q2.get()),
+                static_cast<const float*>(d_q1.get()), /*stream=*/nullptr),
+            cudaSuccess);
+  ASSERT_EQ(LiteRtNvidiaLaunchGemmScaleSourceRowsNormed(
+                d_hidden_ref.get(), rows, hidden_dim, /*norm_scale=*/nullptr,
+                /*norm_eps=*/0.0f, /*norm_multiplier=*/1.0f,
+                static_cast<float*>(d_ref_row_scale.get()), d_ref_scaled.get(),
+                /*stream=*/nullptr),
+            cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+  // Input must remain unchanged.
+  std::vector<uint16_t> hidden_after(input_bf16.size());
+  ASSERT_EQ(cudaMemcpy(hidden_after.data(), d_hidden.get(),
+                       hidden_after.size() * sizeof(uint16_t),
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  EXPECT_EQ(hidden_after, input_bf16);
+
+  // Download results and check guards.
+  std::vector<float> got_row_scale_buf(row_scale_init.size());
+  std::vector<float> ref_row_scale(rows);
+  std::vector<uint16_t> got_scaled_buf(scaled_init.size());
+  std::vector<uint16_t> ref_scaled(scaled_elems);
+  ASSERT_EQ(cudaMemcpy(got_row_scale_buf.data(), d_row_scale.get(),
+                       got_row_scale_buf.size() * sizeof(float),
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  ASSERT_EQ(
+      cudaMemcpy(ref_row_scale.data(), d_ref_row_scale.get(),
+                 ref_row_scale.size() * sizeof(float), cudaMemcpyDeviceToHost),
+      cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(got_scaled_buf.data(), d_scaled.get(),
+                       got_scaled_buf.size() * sizeof(uint16_t),
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  ASSERT_EQ(
+      cudaMemcpy(ref_scaled.data(), d_ref_scaled.get(),
+                 ref_scaled.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+      cudaSuccess);
+
+  size_t touched_scale_guards = 0;
+  for (size_t i = 0; i < kRowScaleGuard; ++i) {
+    touched_scale_guards +=
+        FloatBits(got_row_scale_buf[i]) != FloatBits(kRowScaleGuardVal);
+    touched_scale_guards +=
+        FloatBits(got_row_scale_buf[kRowScaleGuard + rows + i]) !=
+        FloatBits(kRowScaleGuardVal);
+  }
+  EXPECT_EQ(touched_scale_guards, 0u);
+
+  size_t touched_scaled_guards = 0;
+  for (size_t i = 0; i < kScaledGuardElems; ++i) {
+    touched_scaled_guards += got_scaled_buf[i] != kScaledGuardBits;
+    touched_scaled_guards +=
+        got_scaled_buf[kScaledGuardElems + scaled_elems + i] !=
+        kScaledGuardBits;
+  }
+  EXPECT_EQ(touched_scaled_guards, 0u);
+
+  // Rows past `rows` in the last 128-row tile must stay unwritten.
+  size_t touched_tail = 0;
+  for (int32_t r = rows; r < static_cast<int32_t>(padded_rows); ++r) {
+    const size_t tile = static_cast<size_t>(r) / kTileRows;
+    const size_t tile_row = static_cast<size_t>(r) % kTileRows;
+    for (int32_t col = 0; col < hidden_dim; ++col) {
+      const size_t idx = tile * kTileRows * static_cast<size_t>(hidden_dim) +
+                         static_cast<size_t>(col / 64) * (kTileRows * 64) +
+                         tile_row * 64 + static_cast<size_t>(col % 64);
+      touched_tail +=
+          got_scaled_buf[kScaledGuardElems + idx] != kScaledGuardBits;
+    }
+  }
+  EXPECT_EQ(touched_tail, 0u);
+
+  // Bit-exact comparison of row_scale and scaled.
+  for (int32_t r = 0; r < rows; ++r) {
+    ASSERT_EQ(FloatBits(got_row_scale_buf[kRowScaleGuard + r]),
+              FloatBits(ref_row_scale[r]))
+        << "row_scale mismatch at row=" << r;
+  }
+  for (size_t i = 0; i < scaled_elems; ++i) {
+    ASSERT_EQ(got_scaled_buf[kScaledGuardElems + i], ref_scaled[i])
+        << "scaled mismatch at elem=" << i;
+  }
+}
+
+TEST(MoeHiddenRotationTest, ScaledMatchesRotateThenScaleRowsBitForBit) {
+  const RestoreRotationKernels restore;
+  LiteRtNvidiaSetMoeHiddenRotationFusedForTest(1);
+  LiteRtNvidiaSetMoeHiddenRotationStagedForTest(1);
+
+  struct ScaledShape {
+    int32_t hidden_dim;
+    int32_t d;
+    std::vector<int32_t> row_counts;
+  };
+  const std::vector<ScaledShape> shapes = {
+      {512, 32, {1, 5, 127, 128, 129, 2049, 8192}},
+      {128, 32, {1, 5, 127, 128, 129, 2049, 8192}},
+      {2048, 64, {1, 5, 127, 128, 129, 2049}},
+      // q2 staged, q1 read from global memory (m = 128).
+      {2048, 16, {1, 129}},
+      // Neither q2 nor q1 staged (64x64).
+      {4096, 64, {1, 129}},
+  };
+
+  for (const ScaledShape& s : shapes) {
+    ASSERT_TRUE(LiteRtNvidiaMoeHiddenRotationScaledSupports(s.hidden_dim, s.d))
+        << "hidden_dim=" << s.hidden_dim << " d=" << s.d;
+    const int32_t m = s.hidden_dim / s.d;
+    const std::vector<float> q2 =
+        MakeRandomFloats(static_cast<size_t>(s.d) * s.d, 1010 + s.d + m);
+    const std::vector<float> q1 =
+        MakeRandomFloats(static_cast<size_t>(m) * m, 1050 + s.d + m);
+    for (int32_t rows : s.row_counts) {
+      SCOPED_TRACE(testing::Message() << "hidden_dim=" << s.hidden_dim
+                                      << " d=" << s.d << " rows=" << rows);
+      const size_t count = static_cast<size_t>(rows) * s.hidden_dim;
+      const std::vector<float> input_f =
+          MakeRandomFloats(count, 1100 + rows + s.hidden_dim);
+      std::vector<uint16_t> input_bf16(count);
+      for (size_t i = 0; i < count; ++i) {
+        input_bf16[i] = ref::FloatToBf16Bits(input_f[i]);
+      }
+      ExpectScaledMatchesUnfusedBitForBit(input_bf16, rows, s.hidden_dim, s.d,
+                                          q2, q1);
+    }
+  }
+
+  // Special-value rows: +0, -0, +Inf, -Inf, single NaN, all NaN, subnormals,
+  // tiny normals, near-max finites, mixed Inf+NaN, across two 128-row tiles.
+  {
+    constexpr int32_t kRows = 130;
+    constexpr int32_t kHiddenDim = 512;
+    constexpr int32_t kD = 32;
+    constexpr int32_t kM = kHiddenDim / kD;
+    const std::vector<float> base_f =
+        MakeRandomFloats(static_cast<size_t>(kRows) * kHiddenDim, 1234);
+    std::vector<uint16_t> special(base_f.size());
+    for (size_t i = 0; i < base_f.size(); ++i) {
+      special[i] = ref::FloatToBf16Bits(base_f[i]);
+    }
+    auto fill_row = [&](int32_t r, uint16_t bits) {
+      std::fill(special.begin() + static_cast<size_t>(r) * kHiddenDim,
+                special.begin() + static_cast<size_t>(r + 1) * kHiddenDim,
+                bits);
+    };
+    fill_row(0, 0x0000u);                     // +0.0
+    fill_row(1, 0x8000u);                     // -0.0
+    special[2 * kHiddenDim + 17] = 0x7f80u;   // finite + +Inf
+    special[3 * kHiddenDim + 93] = 0xff80u;   // finite + -Inf
+    special[4 * kHiddenDim + 211] = 0x7fc0u;  // finite + qNaN
+    fill_row(5, 0x7fc0u);                     // all qNaN
+    for (int32_t c = 0; c < kHiddenDim; ++c) {
+      const uint16_t sub = static_cast<uint16_t>(
+          ((c & 1) ? 0x8000u : 0x0000u) | static_cast<uint16_t>((c % 127) + 1));
+      special[6 * kHiddenDim + c] = sub;  // BF16 subnormals
+    }
+    fill_row(7, 0x0080u);                   // smallest positive normal BF16
+    special[8 * kHiddenDim + 5] = 0x7f7fu;  // max finite BF16
+    special[9 * kHiddenDim + 0] = 0x7f80u;
+    special[9 * kHiddenDim + 1] = 0x7fc0u;
+    special[9 * kHiddenDim + 2] = 0x8000u;
+    fill_row(128, 0x0000u);
+    fill_row(129, 0x0001u);  // smallest positive BF16 subnormal
+
+    {
+      SCOPED_TRACE("special_values_identity");
+      ExpectScaledMatchesUnfusedBitForBit(special, kRows, kHiddenDim, kD,
+                                          MakeIdentity(kD), MakeIdentity(kM));
+    }
+    {
+      SCOPED_TRACE("special_values_random");
+      ExpectScaledMatchesUnfusedBitForBit(
+          special, kRows, kHiddenDim, kD,
+          MakeRandomFloats(static_cast<size_t>(kD) * kD, 1255),
+          MakeRandomFloats(static_cast<size_t>(kM) * kM, 1256));
+    }
+  }
+
+  // Captured replay under ThreadLocal capture mode: rewrite input in place
+  // across three replays and compare bit for bit to eager launch.
+  {
+    constexpr int32_t kRows = 129;
+    constexpr int32_t kHiddenDim = 512;
+    constexpr int32_t kD = 32;
+    constexpr int32_t kM = kHiddenDim / kD;
+    constexpr size_t kPaddedRows = 256;
+    const size_t count = static_cast<size_t>(kRows) * kHiddenDim;
+    const size_t scaled_elems = kPaddedRows * kHiddenDim;
+    const std::vector<float> q2 = MakeRandomFloats(kD * kD, 1301);
+    const std::vector<float> q1 = MakeRandomFloats(kM * kM, 1302);
+    auto d_q2 = UploadCuda(q2);
+    auto d_q1 = UploadCuda(q1);
+    auto d_hidden = AllocateCuda(count * sizeof(uint16_t));
+    auto d_row_scale = AllocateCuda(kRows * sizeof(float));
+    auto d_scaled = AllocateCuda(scaled_elems * sizeof(uint16_t));
+    auto d_eager_row_scale = AllocateCuda(kRows * sizeof(float));
+    auto d_eager_scaled = AllocateCuda(scaled_elems * sizeof(uint16_t));
+
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+              cudaSuccess);
+    const cudaError_t capture_status =
+        LiteRtNvidiaLaunchMoeHiddenRotationScaled(
+            d_hidden.get(), kRows, kHiddenDim, kD,
+            static_cast<const float*>(d_q2.get()),
+            static_cast<const float*>(d_q1.get()),
+            static_cast<float*>(d_row_scale.get()), d_scaled.get(), stream);
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+    ASSERT_EQ(capture_status, cudaSuccess);
+    cudaGraphExec_t exec = nullptr;
+    ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+
+    for (int replay = 0; replay < 3; ++replay) {
+      const std::vector<float> vals =
+          MakeRandomFloats(count, 1310 + 17 * replay);
+      std::vector<uint16_t> in_bf16(count);
+      for (size_t i = 0; i < count; ++i) {
+        in_bf16[i] = ref::FloatToBf16Bits(vals[i]);
+      }
+      ASSERT_EQ(cudaMemcpy(d_hidden.get(), in_bf16.data(),
+                           count * sizeof(uint16_t), cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(
+          cudaMemset(d_scaled.get(), 0x5a, scaled_elems * sizeof(uint16_t)),
+          cudaSuccess);
+      ASSERT_EQ(cudaMemset(d_eager_scaled.get(), 0x5a,
+                           scaled_elems * sizeof(uint16_t)),
+                cudaSuccess);
+      ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      ASSERT_EQ(LiteRtNvidiaLaunchMoeHiddenRotationScaled(
+                    d_hidden.get(), kRows, kHiddenDim, kD,
+                    static_cast<const float*>(d_q2.get()),
+                    static_cast<const float*>(d_q1.get()),
+                    static_cast<float*>(d_eager_row_scale.get()),
+                    d_eager_scaled.get(), stream),
+                cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+      std::vector<float> got_rs(kRows), eager_rs(kRows);
+      std::vector<uint16_t> got_sc(scaled_elems), eager_sc(scaled_elems);
+      ASSERT_EQ(cudaMemcpy(got_rs.data(), d_row_scale.get(),
+                           kRows * sizeof(float), cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(eager_rs.data(), d_eager_row_scale.get(),
+                           kRows * sizeof(float), cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      ASSERT_EQ(
+          cudaMemcpy(got_sc.data(), d_scaled.get(),
+                     scaled_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+          cudaSuccess);
+      ASSERT_EQ(
+          cudaMemcpy(eager_sc.data(), d_eager_scaled.get(),
+                     scaled_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+          cudaSuccess);
+      EXPECT_TRUE(SameBits(got_rs, eager_rs)) << "replay=" << replay;
+      EXPECT_EQ(got_sc, eager_sc) << "replay=" << replay;
+    }
+
+    EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+    EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+    EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+  }
+}
+
+TEST(MoeHiddenRotationTest, ScaledRejectsShapesAndAlignment) {
+  const RestoreRotationKernels restore;
+  LiteRtNvidiaSetMoeHiddenRotationFusedForTest(1);
+  LiteRtNvidiaSetMoeHiddenRotationStagedForTest(1);
+
+  EXPECT_TRUE(LiteRtNvidiaMoeHiddenRotationScaledSupports(512, 32));
+  EXPECT_TRUE(LiteRtNvidiaMoeHiddenRotationScaledSupports(128, 32));
+  EXPECT_TRUE(LiteRtNvidiaMoeHiddenRotationScaledSupports(2048, 64));
+  EXPECT_TRUE(LiteRtNvidiaMoeHiddenRotationScaledSupports(64, 16));
+  EXPECT_TRUE(LiteRtNvidiaMoeHiddenRotationScaledSupports(2048, 16));
+  EXPECT_TRUE(LiteRtNvidiaMoeHiddenRotationScaledSupports(4096, 64));
+
+  EXPECT_FALSE(LiteRtNvidiaMoeHiddenRotationScaledSupports(704, 32));
+  EXPECT_FALSE(LiteRtNvidiaMoeHiddenRotationScaledSupports(96, 8));
+  EXPECT_FALSE(LiteRtNvidiaMoeHiddenRotationScaledSupports(5120, 32));
+  EXPECT_FALSE(LiteRtNvidiaMoeHiddenRotationScaledSupports(
+      kLiteRtNvidiaMoeHiddenRotationFusedMaxDim, 32));
+  EXPECT_FALSE(LiteRtNvidiaMoeHiddenRotationScaledSupports(512, 2));
+  EXPECT_FALSE(LiteRtNvidiaMoeHiddenRotationScaledSupports(512, 256));
+  EXPECT_FALSE(LiteRtNvidiaMoeHiddenRotationScaledSupports(0, 32));
+  EXPECT_FALSE(LiteRtNvidiaMoeHiddenRotationScaledSupports(512, 0));
+  EXPECT_FALSE(LiteRtNvidiaMoeHiddenRotationScaledSupports(-512, 32));
+  EXPECT_FALSE(LiteRtNvidiaMoeHiddenRotationScaledSupports(512, 7));
+
+  constexpr int32_t kRows = 4;
+  constexpr int32_t kHiddenDim = 512;
+  constexpr int32_t kD = 32;
+  constexpr int32_t kM = kHiddenDim / kD;
+  constexpr uint16_t kSentinel = 0x5a3cu;
+
+  auto d_hidden = AllocateCuda((kRows * 5120 + 16) * sizeof(uint16_t));
+  auto d_q2 = AllocateCuda((32 * 32 + 16) * sizeof(float));
+  auto d_q1 = AllocateCuda((160 * 160 + 16) * sizeof(float));
+  auto d_row_scale =
+      UploadCuda(std::vector<float>(kRows, BitsToFloat(0x3f812345u)));
+  auto d_scaled = UploadCuda(std::vector<uint16_t>(128 * 5120 + 16, kSentinel));
+
+  const auto* q2_ptr = static_cast<const float*>(d_q2.get());
+  const auto* q1_ptr = static_cast<const float*>(d_q1.get());
+  auto* rs_ptr = static_cast<float*>(d_row_scale.get());
+  auto* sc_ptr = static_cast<uint16_t*>(d_scaled.get());
+
+  // Unsupported shapes (must return cudaErrorNotSupported, launching nothing).
+  EXPECT_EQ(LiteRtNvidiaLaunchMoeHiddenRotationScaled(
+                d_hidden.get(), kRows, /*hidden_dim=*/704, /*d=*/32, q2_ptr,
+                q1_ptr, rs_ptr, sc_ptr, nullptr),
+            cudaErrorNotSupported);
+  EXPECT_EQ(LiteRtNvidiaLaunchMoeHiddenRotationScaled(
+                d_hidden.get(), kRows, /*hidden_dim=*/96, /*d=*/8, q2_ptr,
+                q1_ptr, rs_ptr, sc_ptr, nullptr),
+            cudaErrorNotSupported);
+  EXPECT_EQ(LiteRtNvidiaLaunchMoeHiddenRotationScaled(
+                d_hidden.get(), kRows, /*hidden_dim=*/5120, /*d=*/32, q2_ptr,
+                q1_ptr, rs_ptr, sc_ptr, nullptr),
+            cudaErrorNotSupported);
+
+  // Null q1.
+  EXPECT_EQ(LiteRtNvidiaLaunchMoeHiddenRotationScaled(
+                d_hidden.get(), kRows, kHiddenDim, kD, q2_ptr, nullptr, rs_ptr,
+                sc_ptr, nullptr),
+            cudaErrorNotSupported);
+
+  // Misaligned buffers: hidden < 8B, q2/q1/scaled < 16B.
+  const auto* hidden_u16 = static_cast<const uint16_t*>(d_hidden.get());
+  EXPECT_EQ(LiteRtNvidiaLaunchMoeHiddenRotationScaled(
+                hidden_u16 + 1, kRows, kHiddenDim, kD, q2_ptr, q1_ptr, rs_ptr,
+                sc_ptr, nullptr),
+            cudaErrorNotSupported);
+  EXPECT_EQ(LiteRtNvidiaLaunchMoeHiddenRotationScaled(
+                hidden_u16 + 2, kRows, kHiddenDim, kD, q2_ptr, q1_ptr, rs_ptr,
+                sc_ptr, nullptr),
+            cudaErrorNotSupported);
+  EXPECT_EQ(LiteRtNvidiaLaunchMoeHiddenRotationScaled(
+                hidden_u16 + 3, kRows, kHiddenDim, kD, q2_ptr, q1_ptr, rs_ptr,
+                sc_ptr, nullptr),
+            cudaErrorNotSupported);
+  EXPECT_EQ(LiteRtNvidiaLaunchMoeHiddenRotationScaled(
+                d_hidden.get(), kRows, kHiddenDim, kD, q2_ptr + 1, q1_ptr,
+                rs_ptr, sc_ptr, nullptr),
+            cudaErrorNotSupported);
+  EXPECT_EQ(LiteRtNvidiaLaunchMoeHiddenRotationScaled(
+                d_hidden.get(), kRows, kHiddenDim, kD, q2_ptr, q1_ptr + 1,
+                rs_ptr, sc_ptr, nullptr),
+            cudaErrorNotSupported);
+  EXPECT_EQ(LiteRtNvidiaLaunchMoeHiddenRotationScaled(
+                d_hidden.get(), kRows, kHiddenDim, kD, q2_ptr, q1_ptr, rs_ptr,
+                sc_ptr + 1, nullptr),
+            cudaErrorNotSupported);
+  EXPECT_EQ(LiteRtNvidiaLaunchMoeHiddenRotationScaled(
+                d_hidden.get(), kRows, kHiddenDim, kD, q2_ptr, q1_ptr, rs_ptr,
+                sc_ptr + 4, nullptr),
+            cudaErrorNotSupported);
+
+  // Switches off.
+  LiteRtNvidiaSetMoeHiddenRotationFusedForTest(0);
+  EXPECT_EQ(LiteRtNvidiaLaunchMoeHiddenRotationScaled(
+                d_hidden.get(), kRows, kHiddenDim, kD, q2_ptr, q1_ptr, rs_ptr,
+                sc_ptr, nullptr),
+            cudaErrorNotSupported);
+  LiteRtNvidiaSetMoeHiddenRotationFusedForTest(1);
+  LiteRtNvidiaSetMoeHiddenRotationStagedForTest(0);
+  EXPECT_EQ(LiteRtNvidiaLaunchMoeHiddenRotationScaled(
+                d_hidden.get(), kRows, kHiddenDim, kD, q2_ptr, q1_ptr, rs_ptr,
+                sc_ptr, nullptr),
+            cudaErrorNotSupported);
+  LiteRtNvidiaSetMoeHiddenRotationStagedForTest(1);
+
+  // Invalid mandatory arguments.
+  EXPECT_EQ(LiteRtNvidiaLaunchMoeHiddenRotationScaled(
+                nullptr, kRows, kHiddenDim, kD, q2_ptr, q1_ptr, rs_ptr, sc_ptr,
+                nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaLaunchMoeHiddenRotationScaled(
+                d_hidden.get(), kRows, kHiddenDim, kD, nullptr, q1_ptr, rs_ptr,
+                sc_ptr, nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaLaunchMoeHiddenRotationScaled(
+                d_hidden.get(), kRows, kHiddenDim, kD, q2_ptr, q1_ptr, nullptr,
+                sc_ptr, nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaLaunchMoeHiddenRotationScaled(
+                d_hidden.get(), kRows, kHiddenDim, kD, q2_ptr, q1_ptr, rs_ptr,
+                nullptr, nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaLaunchMoeHiddenRotationScaled(
+                d_hidden.get(), /*rows=*/0, kHiddenDim, kD, q2_ptr, q1_ptr,
+                rs_ptr, sc_ptr, nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaLaunchMoeHiddenRotationScaled(
+                d_hidden.get(), kRows, /*hidden_dim=*/96, /*d=*/7, q2_ptr,
+                q1_ptr, rs_ptr, sc_ptr, nullptr),
+            cudaErrorInvalidValue);
+
+  // Nothing was launched: CUDA error state is clean and outputs still hold
+  // their sentinel bytes.
+  EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  std::vector<float> got_rs(kRows);
+  std::vector<uint16_t> got_sc(128 * kHiddenDim);
+  ASSERT_EQ(cudaMemcpy(got_rs.data(), rs_ptr, got_rs.size() * sizeof(float),
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(got_sc.data(), sc_ptr, got_sc.size() * sizeof(uint16_t),
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  for (float v : got_rs) {
+    EXPECT_EQ(FloatBits(v), 0x3f812345u);
+  }
+  for (uint16_t v : got_sc) {
+    EXPECT_EQ(v, kSentinel);
+  }
+
+  // An 8-byte aligned (not 16-byte aligned) `hidden` with 16-byte aligned
+  // q2, q1, scaled must succeed.
+  auto d_q2_ok = UploadCuda(MakeIdentity(kD));
+  auto d_q1_ok = UploadCuda(MakeIdentity(kM));
+  EXPECT_EQ(
+      LiteRtNvidiaLaunchMoeHiddenRotationScaled(
+          hidden_u16 + 4, kRows, kHiddenDim, kD,
+          static_cast<const float*>(d_q2_ok.get()),
+          static_cast<const float*>(d_q1_ok.get()), rs_ptr, sc_ptr, nullptr),
+      cudaSuccess);
+  EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+}
+
+// End-to-end check of device-resident INT4 and centered INT2 MoE launches with
+// two-stage non-symmetric orthogonal hidden rotation against EvalMoeOp across
+// decode (rows 1, 4) and prefill (rows 128, 1024), with q2^T and q1^T controls
+// that must fail by more than the tolerance.
+TEST(MoeHiddenRotationTest, Int4AndCenteredInt2RotatedMatchReference) {
+  constexpr int32_t kExperts = 4;
+  constexpr int32_t kTopK = 2;
+  constexpr int32_t kModelDim = 64;
+  constexpr int32_t kHiddenDim = 128;
+  constexpr int32_t kD = 32;
+  constexpr int32_t kM = kHiddenDim / kD;
+  constexpr int32_t kModelBlocks = kModelDim / 32;
+  constexpr int32_t kHiddenBlocks = kHiddenDim / 32;
+
+  const std::vector<float> rot_q2 = MakeOrthogonal(kD, 1401);
+  const std::vector<float> rot_q1 = MakeOrthogonal(kM, 1402);
+  ExpectNonSymmetric(rot_q2, kD);
+  ExpectNonSymmetric(rot_q1, kM);
+  const std::vector<float> rot_q2_t = TransposeMatrix(rot_q2, kD);
+  const std::vector<float> rot_q1_t = TransposeMatrix(rot_q1, kM);
+  auto d_rot_q2 = UploadCuda(rot_q2);
+  auto d_rot_q1 = UploadCuda(rot_q1);
+
+  const std::vector<float> per_expert_scale = {1.0f, 0.85f, 1.15f, 0.7f};
+  auto d_pes = UploadCuda(per_expert_scale);
+
+  struct CompactProj {
+    std::vector<uint8_t> weights;
+    std::vector<uint8_t> fracs;
+    std::vector<uint16_t> maxima;
+    std::vector<float> ref_scales;
+    CudaPtr d_weights;
+    CudaPtr d_fracs;
+    CudaPtr d_maxima;
+  };
+  auto build_proj = [](int32_t rows_p, int32_t cols_p, bool centered_int2,
+                       uint32_t seed) {
+    CompactProj p;
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    std::uniform_real_distribution<float> max_dist(0.03f, 0.14f);
+    const size_t weight_bytes = static_cast<size_t>(rows_p) *
+                                static_cast<size_t>(cols_p) /
+                                (centered_int2 ? 4u : 2u);
+    p.weights.resize(weight_bytes);
+    for (uint8_t& b : p.weights) b = static_cast<uint8_t>(byte_dist(rng));
+    const int32_t blocks = cols_p / 32;
+    p.fracs.resize(static_cast<size_t>(rows_p) * blocks);
+    for (uint8_t& f : p.fracs) {
+      f = static_cast<uint8_t>(32 + (byte_dist(rng) % 224));
+    }
+    p.maxima.resize(rows_p);
+    for (uint16_t& m : p.maxima) m = ref::FloatToHalfBits(max_dist(rng));
+    p.ref_scales.resize(p.fracs.size());
+    const float ref_factor = centered_int2 ? 2.0f : 1.0f;
+    for (int32_t r = 0; r < rows_p; ++r) {
+      const float row_max = ref::HalfBitsToFloat(p.maxima[r]);
+      for (int32_t b = 0; b < blocks; ++b) {
+        const size_t idx = static_cast<size_t>(r) * blocks + b;
+        p.ref_scales[idx] = row_max * (1.0f / 255.0f) *
+                            static_cast<float>(p.fracs[idx]) * ref_factor;
+      }
+    }
+    p.d_weights = UploadCuda(p.weights);
+    p.d_fracs = UploadCuda(p.fracs);
+    p.d_maxima = UploadCuda(p.maxima);
+    return p;
+  };
+
+  struct RunSpec {
+    int32_t rows;
+    int32_t unique_rows;
+    float tol_factor;
+  };
+  const std::vector<RunSpec> runs = {
+      {1, 0, 0.02f},   {4, 0, 0.02f},    {128, 0, 0.05f},
+      {128, 1, 0.05f}, {1024, 1, 0.05f},
+  };
+
+  for (bool centered_int2 : {false, true}) {
+    const uint32_t seed_base = centered_int2 ? 1500u : 1450u;
+    CompactProj gate = build_proj(kExperts * kHiddenDim, kModelDim,
+                                  centered_int2, seed_base + 1);
+    CompactProj up = build_proj(kExperts * kHiddenDim, kModelDim, centered_int2,
+                                seed_base + 2);
+    CompactProj down = build_proj(kExperts * kModelDim, kHiddenDim,
+                                  centered_int2, seed_base + 3);
+
+    LiteRtNvidiaMoeArena arena = {};
+    arena.gate = static_cast<const uint8_t*>(gate.d_weights.get());
+    arena.up = static_cast<const uint8_t*>(up.d_weights.get());
+    arena.down = static_cast<const uint8_t*>(down.d_weights.get());
+    arena.gate_scales = gate.d_fracs.get();
+    arena.up_scales = up.d_fracs.get();
+    arena.down_scales = down.d_fracs.get();
+    arena.gate_scale_max = gate.d_maxima.get();
+    arena.up_scale_max = up.d_maxima.get();
+    arena.down_scale_max = down.d_maxima.get();
+    arena.compact_scales = 1;
+    arena.expert_major = 1;
+    arena.hidden_rot_q2 = static_cast<const float*>(d_rot_q2.get());
+    arena.hidden_rot_q1 = static_cast<const float*>(d_rot_q1.get());
+    arena.hidden_rot_d = kD;
+    arena.weight_bits = centered_int2 ? 2 : 4;
+    arena.centered = centered_int2 ? 1 : 0;
+
+    for (const RunSpec& run : runs) {
+      SCOPED_TRACE(testing::Message()
+                   << "encoding=" << (centered_int2 ? "centered_int2" : "int4")
+                   << " rows=" << run.rows
+                   << " unique_rows=" << run.unique_rows);
+      const LiteRtNvidiaMoeShape shape = {
+          run.rows,   kTopK,      kExperts,       kModelDim,
+          kHiddenDim, /*gate=*/1, run.unique_rows};
+      ASSERT_TRUE(LiteRtNvidiaMoeSupports(&shape));
+
+      const std::vector<float> act_f =
+          MakeRandomFloats(static_cast<size_t>(run.rows) * kModelDim,
+                           seed_base + 20 + run.rows, -0.6f, 0.6f);
+      std::vector<uint16_t> act_bf16(act_f.size());
+      std::vector<float> act_rounded(act_f.size());
+      for (size_t i = 0; i < act_f.size(); ++i) {
+        act_bf16[i] = ref::FloatToBf16Bits(act_f[i]);
+        act_rounded[i] = ref::Bf16BitsToFloat(act_bf16[i]);
+      }
+      std::vector<int32_t> top_idx(static_cast<size_t>(run.rows) * kTopK);
+      std::vector<float> top_w(static_cast<size_t>(run.rows) * kTopK);
+      for (int32_t r = 0; r < run.rows; ++r) {
+        top_idx[static_cast<size_t>(r) * kTopK + 0] = r % kExperts;
+        top_idx[static_cast<size_t>(r) * kTopK + 1] = (r + 1) % kExperts;
+        top_w[static_cast<size_t>(r) * kTopK + 0] = 0.6f;
+        top_w[static_cast<size_t>(r) * kTopK + 1] = 0.4f;
+      }
+
+      auto d_act = UploadCuda(act_bf16);
+      auto d_idx = UploadCuda(top_idx);
+      auto d_w = UploadCuda(top_w);
+      auto d_ws = AllocateCuda(LiteRtNvidiaMoeWorkspaceBytes(&shape));
+      auto d_out = AllocateCuda(static_cast<size_t>(run.rows) * kModelDim *
+                                sizeof(uint16_t));
+
+      ASSERT_EQ(LiteRtNvidiaLaunchMoeInt4Block(
+                    &shape, &arena, d_act.get(),
+                    static_cast<const int32_t*>(d_idx.get()),
+                    static_cast<const float*>(d_w.get()),
+                    static_cast<const float*>(d_pes.get()), d_ws.get(),
+                    d_out.get(), /*stream=*/nullptr),
+                cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+      std::vector<uint16_t> got_bf16(static_cast<size_t>(run.rows) * kModelDim);
+      ASSERT_EQ(cudaMemcpy(got_bf16.data(), d_out.get(),
+                           got_bf16.size() * sizeof(uint16_t),
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+
+      ref::MoeRefParams rp;
+      rp.rows = run.rows;
+      rp.top_k = kTopK;
+      rp.experts = kExperts;
+      rp.model_dim = kModelDim;
+      rp.hidden_dim = kHiddenDim;
+      rp.gate_mode = 1;
+      rp.weight_encoding = centered_int2 ? ref::WeightEncoding::kCenteredInt2
+                                         : ref::WeightEncoding::kInt4;
+      rp.gate_scale_cols = kModelBlocks;
+      rp.up_scale_cols = kModelBlocks;
+      rp.down_scale_cols = kHiddenBlocks;
+      rp.hidden_rot_d = kD;
+      rp.hidden_rot_q2 = rot_q2.data();
+      rp.hidden_rot_q1 = rot_q1.data();
+      rp.expert_major = true;
+
+      const std::vector<float> expected = ref::EvalMoeOp(
+          rp, act_rounded, top_idx, top_w, gate.weights.data(),
+          gate.ref_scales.data(), up.weights.data(), up.ref_scales.data(),
+          down.weights.data(), down.ref_scales.data(), per_expert_scale.data());
+      float max_abs = 0.0f;
+      for (float v : expected) max_abs = std::max(max_abs, std::fabs(v));
+      const float tol = std::max(run.tol_factor, run.tol_factor * max_abs);
+      for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_NEAR(ref::Bf16BitsToFloat(got_bf16[i]), expected[i], tol)
+            << "idx=" << i;
+      }
+
+      // Transpose controls: q2^T and q1^T must each fail by more than tol.
+      ref::MoeRefParams rp_q2_t = rp;
+      rp_q2_t.hidden_rot_q2 = rot_q2_t.data();
+      const std::vector<float> expected_q2_t = ref::EvalMoeOp(
+          rp_q2_t, act_rounded, top_idx, top_w, gate.weights.data(),
+          gate.ref_scales.data(), up.weights.data(), up.ref_scales.data(),
+          down.weights.data(), down.ref_scales.data(), per_expert_scale.data());
+      float max_diff_q2 = 0.0f;
+      for (size_t i = 0; i < expected.size(); ++i) {
+        max_diff_q2 = std::max(
+            max_diff_q2,
+            std::fabs(ref::Bf16BitsToFloat(got_bf16[i]) - expected_q2_t[i]));
+      }
+      EXPECT_GT(max_diff_q2, tol);
+
+      ref::MoeRefParams rp_q1_t = rp;
+      rp_q1_t.hidden_rot_q1 = rot_q1_t.data();
+      const std::vector<float> expected_q1_t = ref::EvalMoeOp(
+          rp_q1_t, act_rounded, top_idx, top_w, gate.weights.data(),
+          gate.ref_scales.data(), up.weights.data(), up.ref_scales.data(),
+          down.weights.data(), down.ref_scales.data(), per_expert_scale.data());
+      float max_diff_q1 = 0.0f;
+      for (size_t i = 0; i < expected.size(); ++i) {
+        max_diff_q1 = std::max(
+            max_diff_q1,
+            std::fabs(ref::Bf16BitsToFloat(got_bf16[i]) - expected_q1_t[i]));
+      }
+      EXPECT_GT(max_diff_q1, tol);
+    }
+  }
 }
 
 }  // namespace

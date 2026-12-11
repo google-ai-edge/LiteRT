@@ -108,4 +108,26 @@ enum LiteRtNvidiaMoeHiddenRotationStagedBits : int32_t {
 extern "C" int32_t LiteRtNvidiaMoeHiddenRotationStagedPlan(int32_t hidden_dim,
                                                            int32_t d);
 
+// Whether LiteRtNvidiaLaunchMoeHiddenRotationScaled takes the shape: the
+// staged kernel's (d and hidden_dim / d multiples of 4, the row within its
+// shared memory) and hidden_dim a multiple of 64.
+extern "C" bool LiteRtNvidiaMoeHiddenRotationScaledSupports(int32_t hidden_dim,
+                                                            int32_t d);
+
+// Both stages over `rows` BF16 rows of `hidden`, which is not written, each
+// rotated row then scaled as the grouped GEMM's pre-pass scales a row: the
+// bits LiteRtNvidiaLaunchMoeHiddenRotation(kLiteRtNvidiaMoeHiddenBf16) and
+// LiteRtNvidiaLaunchGemmScaleSourceRowsNormed(hidden, rows, hidden_dim,
+// nullptr, 0, 1, row_scale, scaled) leave in `row_scale` (rows floats) and
+// `scaled` (rows rounded up to 128, times hidden_dim, FP16; rows past `rows`
+// are not written). cudaErrorNotSupported, with nothing launched, for a shape
+// it does not take, a null q1, hidden not aligned to 8 bytes, q2 / q1 /
+// scaled not aligned to 16, or with LITERT_NVIDIA_MOE_ROTATION_FUSED or
+// LITERT_NVIDIA_MOE_ROTATION_STAGED off (the two launches then round
+// differently, and the caller runs them).
+extern "C" cudaError_t LiteRtNvidiaLaunchMoeHiddenRotationScaled(
+    const void* hidden, int32_t rows, int32_t hidden_dim, int32_t d,
+    const float* q2, const float* q1, float* row_scale, void* scaled,
+    cudaStream_t stream);
+
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_MOE_HIDDEN_ROTATION_H_

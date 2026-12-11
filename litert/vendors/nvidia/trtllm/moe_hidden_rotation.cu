@@ -16,12 +16,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 namespace litert::nvidia::moe_hidden_rotation {
@@ -36,11 +39,20 @@ constexpr int32_t kStage2PreferredChunk = 64;
 constexpr size_t kMaxDynamicSmem =
     2 * static_cast<size_t>(kLiteRtNvidiaMoeHiddenRotationFusedMaxDim) *
     sizeof(float);
-// The most blocks of a staged launch: with more rows than that a block
-// rotates several, having staged the matrices once. A constant rather than
-// the device's count, so that a launch asks the device nothing while a
-// stream captures.
-constexpr int32_t kStagedMaxBlocks = 2048;
+// Fallback block cap for a staged launch when the device SM count is unknown.
+// On a known device the launch uses min(rows, SMs * 8) blocks so each block
+// rotates more rows after staging q2 / q1 once.
+constexpr int32_t kStagedMaxBlocksFallback = 2048;
+
+// Layout constants of ScaleRowsFastKernel (subbyte_gemm.cu:282): scaled FP16
+// outputs are tiled in 128-row tiles, then 64-value chunks, then rows within
+// the tile.
+constexpr int32_t kScaledTileRows = 128;
+constexpr int32_t kScaledChunkCols = 64;
+
+__device__ __forceinline__ float RoundToBf16Float(float v) {
+  return __bfloat162float(__float2bfloat16_rn(v));
+}
 
 template <typename T>
 struct HiddenTraits;
@@ -283,14 +295,18 @@ struct StagedSteps {
   int32_t remainder_m;
 };
 
-template <typename T, bool kStageQ2, bool kStageQ1>
+template <typename T, bool kStageQ2, bool kStageQ1, bool kScaled>
 __global__ void __launch_bounds__(kMaxThreads)
     MoeHiddenRotateStagedKernel(T* __restrict__ hidden,
                                 const float4* __restrict__ q2,
                                 const float4* __restrict__ q1, int32_t rows,
                                 int32_t hidden_dim, int32_t m, int32_t d,
-                                StagedSteps step) {
+                                StagedSteps step, float* __restrict__ row_scale,
+                                __half* __restrict__ scaled) {
+  static_assert(!kScaled || std::is_same<T, __nv_bfloat16>::value,
+                "kScaled requires BF16 hidden input");
   extern __shared__ float4 smem4[];
+  __shared__ float max_s[kMaxThreads / 32];
   const int tid = static_cast<int>(threadIdx.x);
   const int threads = static_cast<int>(blockDim.x);
   const int d4 = d >> 2;
@@ -379,6 +395,7 @@ __global__ void __launch_bounds__(kMaxThreads)
     // Stage 2: columns 4 * j4 .. 4 * j4 + 3 of output block p.
     int p = first_block;
     int j4 = first_column4;
+    float largest = 0.0f;
     for (int idx = tid; idx < total4; idx += threads) {
       const float4* y = mid4 + j4;
       float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -397,13 +414,72 @@ __global__ void __launch_bounds__(kMaxThreads)
                       yk[2 * row_stride4], yk[3 * row_stride4]);
         }
       }
-      HiddenTraits<T>::Store4(row_ptr, idx, acc);
+      if constexpr (kScaled) {
+        // Round to BF16 and widen back to match what an unfused ScaleRows
+        // launch would reload, staging in `in4` (dead after stage 1).
+        const float4 rounded = make_float4(
+            RoundToBf16Float(acc.x), RoundToBf16Float(acc.y),
+            RoundToBf16Float(acc.z), RoundToBf16Float(acc.w));
+        in4[idx] = rounded;
+        largest = fmaxf(
+            largest,
+            fmaxf(fmaxf(fabsf(rounded.x), fabsf(rounded.y)),
+                  fmaxf(fabsf(rounded.z), fabsf(rounded.w))));
+      } else {
+        HiddenTraits<T>::Store4(row_ptr, idx, acc);
+      }
       p += step.quotient_d4;
       j4 += step.remainder_d4;
       if (j4 >= d4) {
         j4 -= d4;
         ++p;
       }
+    }
+    if constexpr (kScaled) {
+#pragma unroll
+      for (int offset = 16; offset > 0; offset >>= 1) {
+        largest = fmaxf(largest, __shfl_xor_sync(0xffffffffu, largest, offset));
+      }
+      const int warps = threads >> 5;
+      if ((tid & 31) == 0) {
+        max_s[tid >> 5] = largest;
+      }
+      __syncthreads();
+      largest = 0.0f;
+      for (int w = 0; w < warps; ++w) {
+        largest = fmaxf(largest, max_s[w]);
+      }
+      int exponent = 0;
+      if (largest > 0.0f && largest < INFINITY) {
+        frexpf(largest, &exponent);
+      }
+      const float scale = ldexpf(1.0f, -exponent);
+      if (tid == 0) {
+        row_scale[row] = scale;
+      }
+      const size_t scaled_tile = row / kScaledTileRows;
+      const size_t scaled_tile_row = row % kScaledTileRows;
+      __half2* out2 = reinterpret_cast<__half2*>(
+          scaled +
+          scaled_tile * kScaledTileRows * static_cast<size_t>(hidden_dim) +
+          scaled_tile_row * kScaledChunkCols);
+      constexpr int kChunkGroups4 = kScaledChunkCols / 4;
+      constexpr size_t kChunkStride2 =
+          static_cast<size_t>(kScaledTileRows) * kScaledChunkCols / 2;
+      for (int idx = tid; idx < total4; idx += threads) {
+        const float4 v = in4[idx];
+        const size_t chunk = static_cast<size_t>(idx / kChunkGroups4);
+        const size_t pair_in_chunk =
+            static_cast<size_t>(idx % kChunkGroups4) * 2;
+        const size_t base2 = chunk * kChunkStride2 + pair_in_chunk;
+        out2[base2] = __floats2half2_rn(v.x * scale, v.y * scale);
+        out2[base2 + 1] = __floats2half2_rn(v.z * scale, v.w * scale);
+      }
+      // Wait for all reads of `in4` and `max_s` before the next row reuses
+      // them.
+      __syncthreads();
+    } else {
+      static_cast<void>(largest);
     }
   }
 }
@@ -477,10 +553,50 @@ bool AlignedTo(const void* ptr, size_t bytes) {
   return reinterpret_cast<uintptr_t>(ptr) % bytes == 0;
 }
 
+int QueryDeviceMultiProcessors() {
+  static constexpr int kMaxDevices = 64;
+  static std::atomic<int> device_sm_count[kMaxDevices]{};
+  int device = -1;
+  if (cudaGetDevice(&device) == cudaSuccess && device >= 0 &&
+      device < kMaxDevices) {
+    const int cached = device_sm_count[device].load(std::memory_order_acquire);
+    if (cached > 0) return cached;
+  }
+  cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+  const bool relaxed =
+      cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess;
+  int sms = 0;
+  cudaError_t status = device >= 0 ? cudaSuccess : cudaGetDevice(&device);
+  if (status == cudaSuccess && device >= 0) {
+    int count = 0;
+    status =
+        cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device);
+    if (status == cudaSuccess && count > 0) {
+      if (device < kMaxDevices) {
+        device_sm_count[device].store(count, std::memory_order_release);
+      }
+      sms = count;
+    }
+  }
+  if (relaxed) {
+    static_cast<void>(cudaThreadExchangeStreamCaptureMode(&mode));
+  }
+  if (sms <= 0 && status != cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+  }
+  return sms;
+}
+
+int32_t StagedMaxBlocks() {
+  const int sms = QueryDeviceMultiProcessors();
+  return sms > 0 ? sms * 8 : kStagedMaxBlocksFallback;
+}
+
 // Launches MoeHiddenRotateStagedKernel as `plan` (nonzero) stages it.
-template <typename T>
+template <typename T, bool kScaled>
 cudaError_t LaunchStaged(T* hidden, int32_t rows, int32_t hidden_dim, int32_t d,
                          const float* q2, const float* q1, int32_t plan,
+                         float* row_scale, __half* scaled,
                          cudaStream_t stream) {
   const int32_t m = hidden_dim / d;
   const bool stage_q2 = (plan & kLiteRtNvidiaMoeHiddenRotationStagedQ2) != 0;
@@ -489,7 +605,7 @@ cudaError_t LaunchStaged(T* hidden, int32_t rows, int32_t hidden_dim, int32_t d,
                        (stage_q2 ? static_cast<size_t>(StagedQ2Size4(d)) : 0) +
                        (stage_q1 ? static_cast<size_t>(m) * ((m >> 2) | 1) : 0);
   const size_t smem = smem4 * sizeof(float4);
-  const auto grid = static_cast<unsigned>(std::min(rows, kStagedMaxBlocks));
+  const auto grid = static_cast<unsigned>(std::min(rows, StagedMaxBlocks()));
   // A thread a float4 of the row, in both stages.
   const int threads = SelectThreads(hidden_dim / 4);
   const int32_t d4 = d / 4;
@@ -498,17 +614,17 @@ cudaError_t LaunchStaged(T* hidden, int32_t rows, int32_t hidden_dim, int32_t d,
   const auto* q2_4 = reinterpret_cast<const float4*>(q2);
   const auto* q1_4 = reinterpret_cast<const float4*>(q1);
   if (stage_q1) {
-    MoeHiddenRotateStagedKernel<T, true, true>
+    MoeHiddenRotateStagedKernel<T, true, true, kScaled>
         <<<grid, threads, smem, stream>>>(hidden, q2_4, q1_4, rows, hidden_dim,
-                                          m, d, step);
+                                          m, d, step, row_scale, scaled);
   } else if (stage_q2) {
-    MoeHiddenRotateStagedKernel<T, true, false>
+    MoeHiddenRotateStagedKernel<T, true, false, kScaled>
         <<<grid, threads, smem, stream>>>(hidden, q2_4, q1_4, rows, hidden_dim,
-                                          m, d, step);
+                                          m, d, step, row_scale, scaled);
   } else {
-    MoeHiddenRotateStagedKernel<T, false, false>
+    MoeHiddenRotateStagedKernel<T, false, false, kScaled>
         <<<grid, threads, smem, stream>>>(hidden, q2_4, q1_4, rows, hidden_dim,
-                                          m, d, step);
+                                          m, d, step, row_scale, scaled);
   }
   return cudaPeekAtLastError();
 }
@@ -527,8 +643,9 @@ cudaError_t LaunchTyped(T* hidden, int32_t rows, int32_t hidden_dim, int32_t d,
       const int32_t plan = StagedPlan(hidden_dim, d);
       if (plan != 0 && AlignedTo(hidden, 4 * sizeof(T)) &&
           AlignedTo(q2, sizeof(float4)) && AlignedTo(q1, sizeof(float4))) {
-        return LaunchStaged<T>(hidden, rows, hidden_dim, d, q2, q1, plan,
-                               stream);
+        return LaunchStaged<T, false>(hidden, rows, hidden_dim, d, q2, q1, plan,
+                                      /*row_scale=*/nullptr, /*scaled=*/nullptr,
+                                      stream);
       }
     }
     const size_t fused_smem =
@@ -615,4 +732,37 @@ extern "C" void LiteRtNvidiaSetMoeHiddenRotationStagedForTest(int32_t mode) {
 extern "C" int32_t LiteRtNvidiaMoeHiddenRotationStagedPlan(int32_t hidden_dim,
                                                            int32_t d) {
   return litert::nvidia::moe_hidden_rotation::StagedPlan(hidden_dim, d);
+}
+
+extern "C" bool LiteRtNvidiaMoeHiddenRotationScaledSupports(int32_t hidden_dim,
+                                                            int32_t d) {
+  using namespace litert::nvidia::moe_hidden_rotation;
+  return StagedPlan(hidden_dim, d) != 0 &&
+         (hidden_dim % kScaledChunkCols) == 0;
+}
+
+extern "C" cudaError_t LiteRtNvidiaLaunchMoeHiddenRotationScaled(
+    const void* hidden, int32_t rows, int32_t hidden_dim, int32_t d,
+    const float* q2, const float* q1, float* row_scale, void* scaled,
+    cudaStream_t stream) {
+  using namespace litert::nvidia::moe_hidden_rotation;
+  if (hidden == nullptr || q2 == nullptr || row_scale == nullptr ||
+      scaled == nullptr || rows <= 0 ||
+      !LiteRtNvidiaMoeHiddenRotationSupports(hidden_dim, d)) {
+    return cudaErrorInvalidValue;
+  }
+  if (q1 == nullptr || !FusedEnabled() || !StagedEnabled()) {
+    return cudaErrorNotSupported;
+  }
+  const int32_t plan = StagedPlan(hidden_dim, d);
+  if (plan == 0 || (hidden_dim % kScaledChunkCols) != 0 ||
+      !AlignedTo(hidden, 4 * sizeof(__nv_bfloat16)) ||
+      !AlignedTo(q2, sizeof(float4)) || !AlignedTo(q1, sizeof(float4)) ||
+      !AlignedTo(scaled, 16)) {
+    return cudaErrorNotSupported;
+  }
+  return LaunchStaged<__nv_bfloat16, true>(
+      const_cast<__nv_bfloat16*>(static_cast<const __nv_bfloat16*>(hidden)),
+      rows, hidden_dim, d, q2, q1, plan, row_scale,
+      static_cast<__half*>(scaled), stream);
 }
