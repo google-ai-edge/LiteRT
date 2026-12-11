@@ -204,14 +204,23 @@ struct GemmMemberArgs {
   int32_t bit_width;
   int32_t centered;
   int32_t output_fp32;
-  int32_t first_tile;  // the member's first column tile of the grid
-  int32_t reserved;
+  int32_t first_tile;          // member's first column tile of the launch
+  int32_t scratch_first_tile;  // batch-wide first column tile in scratch
 };
 
 struct GemmArgs {
   GemmMemberArgs members[kMaxMembers];
   int32_t num_members;
   int32_t input_size;
+};
+
+struct GemmSplitKArgs {
+  GemmArgs gemm;
+  int32_t* scratch;
+  int32_t rows;
+  int32_t total_tiles;
+  int32_t splits;
+  int32_t reserved;
 };
 
 struct PrepArgs {
@@ -440,12 +449,16 @@ cudaError_t LaunchPrepBatch(const PrepArgs& args, int32_t rows, int32_t count,
 
 // The block of one member's column tile `tile` and row tile blockIdx.x: 128
 // activation rows by the 128 channels [128 * tile, 128 * tile + 128) of the
-// member. Warp w: rows 64 (w / 4), channels 32 (w % 4).
-template <int kBits, typename G = Geometry<kBits>,
-          bool kSkipOobWeights = false>
+// member. Warp w: rows 64 (w / 4), channels 32 (w % 4). When kSplitK is true,
+// multiplies the split's slice of stages and writes raw int32 sums to scratch.
+template <int kBits, typename G = Geometry<kBits>, bool kSkipOobWeights = false,
+          bool kSplitK = false>
 __device__ __forceinline__ void GemmBlock(const GemmMemberArgs& member,
                                           int input_size, int tile,
-                                          unsigned char* smem) {
+                                          unsigned char* smem,
+                                          int32_t* scratch = nullptr,
+                                          int rows = 0, int total_tiles = 0,
+                                          int splits = 1) {
   static_assert(G::kStages == 2 || G::kStages == 3,
                 "GemmBlock supports 2-stage and 3-stage pipelines");
   unsigned char* activation_s = smem;
@@ -458,7 +471,13 @@ __device__ __forceinline__ void GemmBlock(const GemmMemberArgs& member,
   const int m0 = blockIdx.x * kBlockRows;
   const int n0 = tile * kBlockCols;
   const int output_size = member.output_size;
-  const int stages = input_size / G::kStageDims;
+  const int total_stages = input_size / G::kStageDims;
+  const int stage_begin =
+      kSplitK ? (static_cast<int>(blockIdx.z) * total_stages) / splits : 0;
+  const int stage_end =
+      kSplitK ? ((static_cast<int>(blockIdx.z) + 1) * total_stages) / splits
+              : total_stages;
+  const int stages = stage_end - stage_begin;
   const int warp_row = (warp / 4) * 64;
   const int warp_col = (warp % 4) * 32;
   // The warp's column groups (8 channels each) that hold a channel of the
@@ -510,9 +529,10 @@ __device__ __forceinline__ void GemmBlock(const GemmMemberArgs& member,
           weight_base + static_cast<uint64_t>(channel) * channel_bytes;
     }
   }
-  auto copy_stage = [&](int index, int stage) {
+  auto copy_stage = [&](int local_index, int stage) {
+    const int global_index = stage_begin + local_index;
     unsigned char* a = activation_s + stage * G::kActivationStageBytes;
-    const int dim = index * G::kStageDims;
+    const int dim = global_index * G::kStageDims;
     const int8_t* source =
         activation_tile +
         static_cast<size_t>(dim / kLayoutChunk) * (kBlockRows * kLayoutChunk) +
@@ -532,12 +552,12 @@ __device__ __forceinline__ void GemmBlock(const GemmMemberArgs& member,
           CopyAsync16(
               p + row * G::kPackedRowBytes + w_vector * 16,
               weight_base + static_cast<uint64_t>(n0 + row) * channel_bytes +
-                  static_cast<uint64_t>(index) * G::kPackedBytes);
+                  static_cast<uint64_t>(global_index) * G::kPackedBytes);
         }
       } else {
         CopyAsync16(p + row * G::kPackedRowBytes + w_vector * 16,
                     weight_rows[r] +
-                        static_cast<uint64_t>(index) * G::kPackedBytes);
+                        static_cast<uint64_t>(global_index) * G::kPackedBytes);
       }
     }
   };
@@ -655,6 +675,35 @@ __device__ __forceinline__ void GemmBlock(const GemmMemberArgs& member,
   // holds rows g and g + 8 of each row group and channels 2t and 2t + 1 of
   // each column group.
   if (active_groups == 0) return;
+  if constexpr (kSplitK) {
+    const int global_tile = member.scratch_first_tile + tile;
+    const size_t split_base =
+        (static_cast<size_t>(blockIdx.z) * total_tiles + global_tile) * rows +
+        m0;
+#pragma unroll
+    for (int rg = 0; rg < kWarpRowGroups; ++rg) {
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int row = warp_row + rg * 16 + g + h * 8;
+        int32_t* dst_row = scratch + (split_base + row) * kBlockCols;
+#pragma unroll
+        for (int cg = 0; cg < kWarpColGroups; ++cg) {
+          if (cg >= active_groups) continue;
+          const int c = warp_col + cg * 8 + 2 * t;
+          const int n = n0 + c;
+          if (n >= output_size) continue;
+          const int32_t v0 = sums[rg][cg][2 * h];
+          const int32_t v1 = sums[rg][cg][2 * h + 1];
+          if (n + 1 < output_size) {
+            *reinterpret_cast<int2*>(dst_row + c) = make_int2(v0, v1);
+          } else {
+            dst_row[c] = v0;
+          }
+        }
+      }
+    }
+    return;
+  }
   const int32_t* row_offsets = member.row_offset + m0;
   const float* row_scales = member.row_scale + m0;
   const float* row_sums = member.row_sum;
@@ -813,6 +862,90 @@ __global__ void __launch_bounds__(kThreads, 2)
       member, args.input_size, tile, smem);
 }
 
+// Split-K parts kernel (G1.6): grid (rows / 128, tiles, splits). Each block z
+// multiplies its share of input stages and stores raw int32 sums to scratch.
+template <int kBits, typename G, bool kSkipOobWeights>
+__global__ void __launch_bounds__(kThreads, 2)
+    RotatedLinearGemmSplitKPartsKernel(GemmSplitKArgs args) {
+  extern __shared__ __align__(16) unsigned char smem[];
+  int index = 0;
+#pragma unroll
+  for (int i = 1; i < kMaxMembers; ++i) {
+    if (i < args.gemm.num_members &&
+        static_cast<int>(blockIdx.y) >= args.gemm.members[i].first_tile) {
+      index = i;
+    }
+  }
+  const GemmMemberArgs member = args.gemm.members[index];
+  const int tile = static_cast<int>(blockIdx.y) - member.first_tile;
+  GemmBlock<kBits, G, kSkipOobWeights, /*kSplitK=*/true>(
+      member, args.gemm.input_size, tile, smem, args.scratch, args.rows,
+      args.total_tiles, args.splits);
+}
+
+constexpr int kSplitKFinishRows = 16;
+constexpr int kSplitKFinishThreads = kBlockCols;
+
+// Split-K finish kernel (G1.6): grid (rows / 16, total_tiles), 128 threads.
+// Sums the `splits` raw int32 partials exactly and applies the standard FP32
+// epilogue (bit-identical to the unsplit GEMM kernel).
+__global__ void __launch_bounds__(kSplitKFinishThreads)
+    RotatedLinearGemmSplitKFinishKernel(GemmSplitKArgs args) {
+  int index = 0;
+#pragma unroll
+  for (int i = 1; i < kMaxMembers; ++i) {
+    if (i < args.gemm.num_members &&
+        static_cast<int>(blockIdx.y) >= args.gemm.members[i].first_tile) {
+      index = i;
+    }
+  }
+  const GemmMemberArgs member = args.gemm.members[index];
+  const int global_tile = static_cast<int>(blockIdx.y);
+  const int tile = global_tile - member.first_tile;
+  const int c = static_cast<int>(threadIdx.x);
+  const int n = tile * kBlockCols + c;
+  if (n >= member.output_size) return;
+
+  const int row0 = static_cast<int>(blockIdx.x) * kSplitKFinishRows;
+  const int rows = args.rows;
+  const int splits = args.splits;
+  const bool is_int4 = member.bit_width == 4;
+  const bool centered = member.centered != 0;
+  const bool output_fp32 = member.output_fp32 != 0;
+  const float scale = member.scales[n];
+  const int32_t weight_sum = __float2int_rn(member.weight_sums[n]);
+  const size_t split_stride =
+      static_cast<size_t>(args.total_tiles) * rows * kBlockCols;
+  const int32_t* base_col =
+      args.scratch +
+      (static_cast<size_t>(global_tile) * rows + row0) * kBlockCols + c;
+
+  for (int dr = 0; dr < kSplitKFinishRows; ++dr) {
+    int32_t sum = 0;
+    const int32_t* p = base_col + static_cast<size_t>(dr) * kBlockCols;
+    for (int z = 0; z < splits; ++z) {
+      sum += p[static_cast<size_t>(z) * split_stride];
+    }
+    if (is_int4) sum >>= 4;
+    const int row = row0 + dr;
+    const int32_t acc = sum - member.row_offset[row] * weight_sum;
+    float product = __fmul_rn(
+        __fmul_rn(__int2float_rn(acc), member.row_scale[row]), scale);
+    if (centered) {
+      product = fmaf(__fmul_rn(0.5f, scale), member.row_sum[row], product);
+    }
+    const int64_t out_index =
+        static_cast<int64_t>(row) * member.output_stride +
+        member.output_offset + n;
+    if (output_fp32) {
+      static_cast<float*>(member.output)[out_index] = product;
+    } else {
+      static_cast<__nv_bfloat16*>(member.output)[out_index] =
+          __float2bfloat16_rn(product);
+    }
+  }
+}
+
 constexpr int kMaxGemmKernelSlots = 24;
 constexpr int kGemmSlotCombined = 0;
 constexpr int kGemmSlotUniform2 = 1;
@@ -824,6 +957,12 @@ constexpr int kGemmSlotTwoBlock8 = 6;
 constexpr int kGemmSlotLean2 = 7;
 constexpr int kGemmSlotLean4 = 8;
 constexpr int kGemmSlotLean8 = 9;
+constexpr int kGemmSlotSplitKLegacy2 = 10;
+constexpr int kGemmSlotSplitKLegacy4 = 11;
+constexpr int kGemmSlotSplitKLegacy8 = 12;
+constexpr int kGemmSlotSplitKLean2 = 13;
+constexpr int kGemmSlotSplitKLean4 = 14;
+constexpr int kGemmSlotSplitKLean8 = 15;
 
 // Opts in to dynamic shared memory once per (kernel slot, device), outside a
 // stream capture's reach.
@@ -859,8 +998,25 @@ cudaError_t EnsureGemmKernelAttributes(int slot, const void* func,
 
 std::atomic<int32_t> gemm_geometry_override{-1};
 std::atomic<int32_t> gemm_stages_override{-1};
+std::atomic<int32_t> gemm_split_k_override{-1};
 std::atomic<int32_t> gemm_sm_count_override{0};
 std::atomic<int32_t> gemm_max_blocks_override{0};
+
+int32_t GemmSplitKMode() {
+  const int32_t forced = gemm_split_k_override.load(std::memory_order_relaxed);
+  if (forced >= 0) return forced;
+  static const int32_t from_environment = [] {
+    const char* value =
+        std::getenv("LITERT_NVIDIA_ROTATED_LINEAR_GEMM_SPLIT_K");
+    if (value == nullptr || value[0] == '\0' || value[1] != '\0') {
+      return static_cast<int32_t>(kLiteRtNvidiaRotatedLinearGemmSplitKOff);
+    }
+    const int parsed = value[0] - '0';
+    if (parsed >= 1 && parsed <= 8) return static_cast<int32_t>(parsed);
+    return static_cast<int32_t>(kLiteRtNvidiaRotatedLinearGemmSplitKOff);
+  }();
+  return from_environment;
+}
 
 int32_t GemmStagesMode() {
   const int32_t forced = gemm_stages_override.load(std::memory_order_relaxed);
@@ -1057,6 +1213,85 @@ cudaError_t LaunchUniformGemm(int32_t geometry_mode, int32_t stages_mode,
   }
 }
 
+template <int kBits, typename G, bool kSkipOobWeights>
+cudaError_t LaunchSplitKPartsKernel(int slot, const GemmSplitKArgs& args,
+                                    int32_t tiles, cudaStream_t stream) {
+  constexpr int kSharedBytes = G::kSharedBytes;
+  const void* func = reinterpret_cast<const void*>(
+      RotatedLinearGemmSplitKPartsKernel<kBits, G, kSkipOobWeights>);
+  const cudaError_t attr_status =
+      EnsureGemmKernelAttributes(slot, func, kSharedBytes);
+  if (attr_status != cudaSuccess) return attr_status;
+  RotatedLinearGemmSplitKPartsKernel<kBits, G, kSkipOobWeights>
+      <<<dim3(args.rows / kBlockRows, tiles, args.splits), kThreads,
+         static_cast<size_t>(kSharedBytes), stream>>>(args);
+  return cudaGetLastError();
+}
+
+cudaError_t LaunchSplitKParts(int32_t stages_mode, int bit_width,
+                              const GemmSplitKArgs& args, int32_t tiles,
+                              cudaStream_t stream) {
+  if (stages_mode >= kLiteRtNvidiaRotatedLinearGemmStagesLean) {
+    switch (bit_width) {
+      case 2:
+        return LaunchSplitKPartsKernel<2, LeanGeometry<2>, true>(
+            kGemmSlotSplitKLean2, args, tiles, stream);
+      case 4:
+        return LaunchSplitKPartsKernel<4, LeanGeometry<4>, true>(
+            kGemmSlotSplitKLean4, args, tiles, stream);
+      default:
+        return LaunchSplitKPartsKernel<8, LeanGeometry<8>, true>(
+            kGemmSlotSplitKLean8, args, tiles, stream);
+    }
+  }
+  switch (bit_width) {
+    case 2:
+      return LaunchSplitKPartsKernel<2, Geometry<2>, false>(
+          kGemmSlotSplitKLegacy2, args, tiles, stream);
+    case 4:
+      return LaunchSplitKPartsKernel<4, Geometry<4>, false>(
+          kGemmSlotSplitKLegacy4, args, tiles, stream);
+    default:
+      return LaunchSplitKPartsKernel<8, Geometry<8>, false>(
+          kGemmSlotSplitKLegacy8, args, tiles, stream);
+  }
+}
+
+int32_t ChooseSplitK(int32_t split_k_mode, int32_t stages_mode,
+                     const GemmArgs& args, int32_t rows, int32_t tiles,
+                     int32_t input_size, const int32_t* scratch,
+                     size_t scratch_bytes) {
+  if (split_k_mode == kLiteRtNvidiaRotatedLinearGemmSplitKOff ||
+      scratch == nullptr || scratch_bytes == 0 || input_size < 2048) {
+    return 1;
+  }
+  int32_t min_stages = input_size;
+  for (int32_t i = 0; i < args.num_members; ++i) {
+    const int bw = args.members[i].bit_width;
+    const int stage_dims =
+        stages_mode >= kLiteRtNvidiaRotatedLinearGemmStagesLean
+            ? 128
+            : (bw == 8 ? 64 : 128);
+    min_stages = std::min<int32_t>(min_stages, input_size / stage_dims);
+  }
+  const int64_t blocks = static_cast<int64_t>(rows / kBlockRows) * tiles;
+  int32_t splits = 1;
+  if (split_k_mode == kLiteRtNvidiaRotatedLinearGemmSplitKAuto) {
+    const int32_t sms = GemmDeviceSmCount();
+    if (blocks * 2 > sms) return 1;
+    const int32_t by_sms = static_cast<int32_t>(sms / blocks);
+    splits = std::min<int32_t>(std::min<int32_t>(by_sms, 8), min_stages / 4);
+    if (splits < 2) return 1;
+  } else {
+    splits = split_k_mode;
+    if (splits < 2 || splits > min_stages) return 1;
+  }
+  const size_t need = static_cast<size_t>(splits) * static_cast<size_t>(rows) *
+                      static_cast<size_t>(tiles) * kBlockCols * sizeof(int32_t);
+  if (need > scratch_bytes) return 1;
+  return splits;
+}
+
 size_t Align(size_t bytes) { return (bytes + 255) / 256 * 256; }
 
 // The group launch's workspace: per key the int8 codes [rows * input_size]
@@ -1137,7 +1372,8 @@ cudaError_t LaunchGemmBatches(
     const LiteRtNvidiaRotatedLinearGemmKey* keys,
     const LiteRtNvidiaRotatedLinearGemmMember* members, int32_t num_members,
     int32_t rows, int32_t input_size, char* group_base,
-    const GroupWorkspace& group_layout, cudaStream_t stream) {
+    const GroupWorkspace& group_layout, cudaStream_t stream,
+    int32_t* split_k_scratch = nullptr, size_t split_k_scratch_bytes = 0) {
   const auto codes_of = [&](int32_t key) {
     return reinterpret_cast<int8_t*>(group_base + group_layout.key_bytes * key);
   };
@@ -1147,6 +1383,7 @@ cudaError_t LaunchGemmBatches(
   };
   const int32_t geometry_mode = GemmGeometryMode();
   const int32_t stages_mode = GemmStagesMode();
+  const int32_t split_k_mode = GemmSplitKMode();
   const bool lean_stages =
       stages_mode >= kLiteRtNvidiaRotatedLinearGemmStagesLean;
   for (int32_t first = 0; first < num_members; first += kMaxMembers) {
@@ -1174,12 +1411,56 @@ cudaError_t LaunchGemmBatches(
       m.centered = member.centered;
       m.output_fp32 = member.output_fp32;
       m.first_tile = tiles;
+      m.scratch_first_tile = tiles;
       tiles += (member.output_size + kBlockCols - 1) / kBlockCols;
       shared_bytes = std::max(shared_bytes, SharedBytes(member.bit_width));
       if (member.bit_width != uniform_bits) uniform_bits = 0;
     }
     args.num_members = count;
     args.input_size = input_size;
+    const int32_t splits =
+        ChooseSplitK(split_k_mode, stages_mode, args, rows, tiles, input_size,
+                     split_k_scratch, split_k_scratch_bytes);
+    if (splits >= 2) {
+      GemmSplitKArgs finish_args{};
+      finish_args.gemm = args;
+      finish_args.scratch = split_k_scratch;
+      finish_args.rows = rows;
+      finish_args.total_tiles = tiles;
+      finish_args.splits = splits;
+      if (uniform_bits != 0) {
+        const cudaError_t status = LaunchSplitKParts(
+            stages_mode, uniform_bits, finish_args, tiles, stream);
+        if (status != cudaSuccess) return status;
+      } else {
+        for (const int bits : {2, 4, 8}) {
+          GemmSplitKArgs sub_args{};
+          sub_args.scratch = split_k_scratch;
+          sub_args.rows = rows;
+          sub_args.total_tiles = tiles;
+          sub_args.splits = splits;
+          int32_t sub_tiles = 0;
+          for (int32_t i = 0; i < count; ++i) {
+            if (args.members[i].bit_width != bits) continue;
+            GemmMemberArgs m = args.members[i];
+            m.first_tile = sub_tiles;
+            sub_args.gemm.members[sub_args.gemm.num_members++] = m;
+            sub_tiles += (m.output_size + kBlockCols - 1) / kBlockCols;
+          }
+          if (sub_args.gemm.num_members == 0) continue;
+          sub_args.gemm.input_size = input_size;
+          const cudaError_t status = LaunchSplitKParts(
+              stages_mode, bits, sub_args, sub_tiles, stream);
+          if (status != cudaSuccess) return status;
+        }
+      }
+      RotatedLinearGemmSplitKFinishKernel<<<
+          dim3(rows / kSplitKFinishRows, tiles), kSplitKFinishThreads, 0,
+          stream>>>(finish_args);
+      const cudaError_t finish_status = cudaGetLastError();
+      if (finish_status != cudaSuccess) return finish_status;
+      continue;
+    }
     if (!lean_stages &&
         geometry_mode == kLiteRtNvidiaRotatedLinearGemmGeometryLegacy) {
       const cudaError_t status =
@@ -1296,6 +1577,17 @@ extern "C" void LiteRtNvidiaSetRotatedLinearGemmStagesForTest(int32_t mode) {
     stored = mode;
   }
   litert::nvidia::rotated_linear_gemm::gemm_stages_override.store(
+      stored, std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaSetRotatedLinearGemmSplitKForTest(int32_t mode) {
+  int32_t stored = kLiteRtNvidiaRotatedLinearGemmSplitKOff;
+  if (mode < 0) {
+    stored = -1;
+  } else if (mode >= 1 && mode <= 8) {
+    stored = mode;
+  }
+  litert::nvidia::rotated_linear_gemm::gemm_split_k_override.store(
       stored, std::memory_order_relaxed);
 }
 
@@ -1572,6 +1864,13 @@ extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearPrefillGroup(
     status = LaunchPrepBatch(args, rows, count, stream);
     if (status != cudaSuccess) return status;
   }
+  int32_t* split_k_scratch =
+      num_rotated > 0
+          ? reinterpret_cast<int32_t*>(base + layout.integers_offset)
+          : nullptr;
+  const size_t split_k_scratch_bytes =
+      layout.integers_stride * static_cast<size_t>(num_rotated);
   return LaunchGemmBatches(group_keys, members, num_members, rows, input_size,
-                           group_base, group_layout, stream);
+                           group_base, group_layout, stream, split_k_scratch,
+                           split_k_scratch_bytes);
 }

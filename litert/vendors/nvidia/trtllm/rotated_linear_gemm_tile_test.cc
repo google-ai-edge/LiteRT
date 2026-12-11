@@ -111,6 +111,16 @@ class ScopedStages {
   ScopedStages& operator=(const ScopedStages&) = delete;
 };
 
+class ScopedSplitK {
+ public:
+  explicit ScopedSplitK(int32_t mode) {
+    LiteRtNvidiaSetRotatedLinearGemmSplitKForTest(mode);
+  }
+  ~ScopedSplitK() { LiteRtNvidiaSetRotatedLinearGemmSplitKForTest(-1); }
+  ScopedSplitK(const ScopedSplitK&) = delete;
+  ScopedSplitK& operator=(const ScopedSplitK&) = delete;
+};
+
 class Rng {
  public:
   explicit Rng(uint32_t seed) : state_(seed * 2654435761u + 0x9e3779b9u) {
@@ -411,6 +421,192 @@ void CaptureGemmKernelFuncs(const GroupCase& g, const DeviceGroup& dev,
   ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
 
+struct HostPrefillKey {
+  int32_t d = 0;
+  int32_t two_stage = 0;
+  std::vector<float> rot_d;
+  std::vector<float> rot_m;
+};
+
+struct PrefillCase {
+  int32_t rows = 0;
+  int32_t input_size = 0;
+  std::vector<uint16_t> x;
+  std::vector<HostPrefillKey> keys;
+  std::vector<HostMember> members;
+  std::vector<OutputSpec> outputs;
+};
+
+struct DevicePrefill {
+  std::vector<CudaAlloc> keep;
+  CudaAlloc x;
+  std::vector<LiteRtNvidiaRotatedLinearPrefillKey> keys;
+  std::vector<LiteRtNvidiaRotatedLinearGemmMember> members;
+  std::vector<void*> outputs;
+  std::vector<size_t> output_bytes;
+  CudaAlloc workspace;
+  size_t workspace_bytes = 0;
+};
+
+std::vector<uint16_t> MakeBf16Input(int32_t rows, int32_t input_size,
+                                    Rng* rng) {
+  std::vector<uint16_t> x(static_cast<size_t>(rows) * input_size);
+  for (size_t i = 0; i < x.size(); ++i) {
+    const float v = (rng->Unit() - 0.5f) * 4.0f;
+    x[i] = gemm_ref::FloatToBf16Bits(v);
+  }
+  return x;
+}
+
+HostPrefillKey MakePrefillKey(int32_t input_size, int32_t d, int32_t two_stage,
+                              bool identity, Rng* rng) {
+  HostPrefillKey k;
+  k.d = d;
+  k.two_stage = two_stage;
+  if (d > 0) {
+    k.rot_d.assign(static_cast<size_t>(d) * d, 0.0f);
+    if (identity) {
+      for (int32_t i = 0; i < d; ++i) {
+        k.rot_d[static_cast<size_t>(i) * d + i] = 1.0f;
+      }
+    } else {
+      const float inv = 1.0f / std::sqrt(static_cast<float>(d));
+      for (float& v : k.rot_d) v = (rng->Unit() - 0.5f) * 2.0f * inv;
+    }
+    if (two_stage != 0) {
+      const int32_t m = input_size / d;
+      k.rot_m.assign(static_cast<size_t>(m) * m, 0.0f);
+      if (identity) {
+        for (int32_t i = 0; i < m; ++i) {
+          k.rot_m[static_cast<size_t>(i) * m + i] = 1.0f;
+        }
+      } else {
+        const float inv = 1.0f / std::sqrt(static_cast<float>(m));
+        for (float& v : k.rot_m) v = (rng->Unit() - 0.5f) * 2.0f * inv;
+      }
+    }
+  }
+  return k;
+}
+
+void UploadPrefill(const PrefillCase& pc, DevicePrefill* dev) {
+  dev->keep.clear();
+  dev->keys.clear();
+  dev->members.clear();
+  dev->outputs.clear();
+  dev->output_bytes.clear();
+  dev->x = Upload(pc.x);
+  for (const OutputSpec& out : pc.outputs) {
+    const size_t elem = out.fp32 ? sizeof(float) : sizeof(uint16_t);
+    const size_t bytes =
+        static_cast<size_t>(pc.rows) * static_cast<size_t>(out.stride) * elem;
+    dev->keep.push_back(AllocCuda(bytes));
+    dev->outputs.push_back(dev->keep.back().get());
+    dev->output_bytes.push_back(bytes);
+  }
+  for (const HostPrefillKey& k : pc.keys) {
+    LiteRtNvidiaRotatedLinearPrefillKey dk = {};
+    dk.d = k.d;
+    dk.two_stage = k.two_stage;
+    if (!k.rot_d.empty()) {
+      dev->keep.push_back(Upload(k.rot_d));
+      dk.rot_d = static_cast<const float*>(dev->keep.back().get());
+    }
+    if (!k.rot_m.empty()) {
+      dev->keep.push_back(Upload(k.rot_m));
+      dk.rot_m = static_cast<const float*>(dev->keep.back().get());
+    }
+    dev->keys.push_back(dk);
+  }
+  for (const HostMember& m : pc.members) {
+    LiteRtNvidiaRotatedLinearGemmMember dm = {};
+    dm.key = m.key;
+    dm.bit_width = m.bit_width;
+    dev->keep.push_back(Upload(m.packed));
+    dm.packed_weights = static_cast<const uint8_t*>(dev->keep.back().get());
+    dev->keep.push_back(Upload(m.scales));
+    dm.scales = static_cast<const float*>(dev->keep.back().get());
+    dev->keep.push_back(Upload(m.weight_sums));
+    dm.weight_sums = static_cast<const float*>(dev->keep.back().get());
+    dm.output = dev->outputs[static_cast<size_t>(m.output)];
+    dm.output_size = m.output_size;
+    dm.output_stride = pc.outputs[static_cast<size_t>(m.output)].stride;
+    dm.output_offset = m.offset;
+    dm.centered = m.centered ? 1 : 0;
+    dm.output_fp32 = pc.outputs[static_cast<size_t>(m.output)].fp32 ? 1 : 0;
+    dev->members.push_back(dm);
+  }
+  dev->workspace_bytes =
+      LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytesForKeys(
+          pc.rows, pc.input_size, dev->keys.data(),
+          static_cast<int32_t>(dev->keys.size()));
+  ASSERT_GT(dev->workspace_bytes, 0u);
+  dev->workspace = AllocCuda(dev->workspace_bytes);
+}
+
+void ResetPrefillOutputs(const DevicePrefill& dev) {
+  for (size_t i = 0; i < dev.outputs.size(); ++i) {
+    ASSERT_EQ(cudaMemset(dev.outputs[i], kCanary, dev.output_bytes[i]),
+              cudaSuccess);
+  }
+  // Fill the entire workspace (including the split-K scratch region) with
+  // non-zero garbage before every call.
+  ASSERT_EQ(cudaMemset(dev.workspace.get(), kCanary, dev.workspace_bytes),
+            cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+}
+
+void DownloadPrefillOutputs(const DevicePrefill& dev, Buffers* out) {
+  out->resize(dev.outputs.size());
+  for (size_t i = 0; i < dev.outputs.size(); ++i) {
+    (*out)[i].resize(dev.output_bytes[i]);
+    ASSERT_EQ(cudaMemcpy((*out)[i].data(), dev.outputs[i], dev.output_bytes[i],
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+  }
+}
+
+void RunPrefill(const PrefillCase& pc, const DevicePrefill& dev,
+                int32_t stages_mode, int32_t split_k_mode, Buffers* out) {
+  const ScopedGeometry scoped_geom(
+      kLiteRtNvidiaRotatedLinearGemmGeometryLegacy);
+  const ScopedStages scoped_stages(stages_mode);
+  const ScopedSplitK scoped_split(split_k_mode);
+  ASSERT_NO_FATAL_FAILURE(ResetPrefillOutputs(dev));
+  ASSERT_EQ(
+      LiteRtNvidiaLaunchRotatedLinearPrefillGroup(
+          dev.x.get(), dev.keys.data(), static_cast<int32_t>(dev.keys.size()),
+          dev.members.data(), static_cast<int32_t>(dev.members.size()), pc.rows,
+          pc.input_size, dev.workspace.get(), /*stream=*/nullptr),
+      cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  ASSERT_NO_FATAL_FAILURE(DownloadPrefillOutputs(dev, out));
+}
+
+void CountPrefillNodes(const PrefillCase& pc, const DevicePrefill& dev,
+                       int32_t stages_mode, int32_t split_k_mode,
+                       size_t* num_nodes) {
+  const ScopedGeometry scoped_geom(
+      kLiteRtNvidiaRotatedLinearGemmGeometryLegacy);
+  const ScopedStages scoped_stages(stages_mode);
+  const ScopedSplitK scoped_split(split_k_mode);
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+            cudaSuccess);
+  cudaGraph_t graph = nullptr;
+  ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+            cudaSuccess);
+  const cudaError_t status = LiteRtNvidiaLaunchRotatedLinearPrefillGroup(
+      dev.x.get(), dev.keys.data(), static_cast<int32_t>(dev.keys.size()),
+      dev.members.data(), static_cast<int32_t>(dev.members.size()), pc.rows,
+      pc.input_size, dev.workspace.get(), stream);
+  ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+  ASSERT_EQ(status, cudaSuccess);
+  ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, num_nodes), cudaSuccess);
+  ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
 constexpr int32_t kGeometries[] = {
     kLiteRtNvidiaRotatedLinearGemmGeometryLegacy,
     kLiteRtNvidiaRotatedLinearGemmGeometryUniform,
@@ -555,6 +751,85 @@ TEST(RotatedLinearGemmTileTest, GeometryGraphCaptureFirstLaunch) {
       Buffers actual;
       ASSERT_NO_FATAL_FAILURE(DownloadOutputs(dev, &actual));
       ASSERT_NO_FATAL_FAILURE(ExpectSameBuffers(ExpectedOutputs(g), actual));
+    }
+    ASSERT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+    ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+    ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+  }
+}
+
+TEST(RotatedLinearGemmTileTest, SplitKGraphCaptureFirstLaunch) {
+  SKIP_WITHOUT_DEVICE();
+  // First launch of split-K parts + finish kernels (under both legacy stages=0
+  // and lean stages=1, mixed-width) under thread-local CUDA graph capture,
+  // replayed three times on fresh data against unsplit output.
+  constexpr int32_t kRows = 128;
+  constexpr int32_t kInput = 2048;
+  for (const int32_t stages_mode : {kLiteRtNvidiaRotatedLinearGemmStagesOff,
+                                    kLiteRtNvidiaRotatedLinearGemmStagesLean}) {
+    SCOPED_TRACE(::testing::Message() << "stages=" << stages_mode);
+    Rng rng(1900u + static_cast<uint32_t>(stages_mode * 17));
+    PrefillCase pc;
+    pc.rows = kRows;
+    pc.input_size = kInput;
+    pc.x = MakeBf16Input(kRows, kInput, &rng);
+    pc.keys.push_back(MakePrefillKey(kInput, 64, 1, false, &rng));
+    pc.keys.push_back(MakePrefillKey(kInput, 0, 0, false, &rng));
+    pc.members.push_back(MakeMember(0, 4, 130, kInput, false, 0, 1, &rng));
+    pc.members.push_back(MakeMember(1, 8, 4, kInput, false, 1, 2, &rng));
+    pc.members.push_back(MakeMember(0, 2, 17, kInput, true, 1, 8, &rng));
+    pc.outputs.push_back({135, false});
+    pc.outputs.push_back({30, true});
+    DevicePrefill dev;
+    ASSERT_NO_FATAL_FAILURE(UploadPrefill(pc, &dev));
+
+    size_t unsplit_nodes = 0;
+    ASSERT_NO_FATAL_FAILURE(CountPrefillNodes(
+        pc, dev, kLiteRtNvidiaRotatedLinearGemmStagesOff,
+        kLiteRtNvidiaRotatedLinearGemmSplitKOff, &unsplit_nodes));
+
+    const ScopedGeometry scoped_geom(
+        kLiteRtNvidiaRotatedLinearGemmGeometryLegacy);
+    const ScopedStages scoped_stages(stages_mode);
+    const ScopedSplitK scoped_split(2);
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+              cudaSuccess);
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+              cudaSuccess);
+    const cudaError_t status = LiteRtNvidiaLaunchRotatedLinearPrefillGroup(
+        dev.x.get(), dev.keys.data(), static_cast<int32_t>(dev.keys.size()),
+        dev.members.data(), static_cast<int32_t>(dev.members.size()), pc.rows,
+        pc.input_size, dev.workspace.get(), stream);
+    ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+    ASSERT_EQ(status, cudaSuccess);
+    size_t split_nodes = 0;
+    ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &split_nodes), cudaSuccess);
+    // 3 widths -> 3 parts launches + 1 shared finish = +3 GEMM nodes vs 1.
+    EXPECT_EQ(split_nodes, unsplit_nodes + 3u);
+    cudaGraphExec_t exec = nullptr;
+    ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+
+    for (int replay = 0; replay < 3; ++replay) {
+      SCOPED_TRACE(::testing::Message() << "replay=" << replay);
+      if (replay > 0) {
+        pc.x = MakeBf16Input(kRows, kInput, &rng);
+        ASSERT_EQ(
+            cudaMemcpy(dev.x.get(), pc.x.data(), pc.x.size() * sizeof(uint16_t),
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+      }
+      Buffers expected;
+      ASSERT_NO_FATAL_FAILURE(
+          RunPrefill(pc, dev, kLiteRtNvidiaRotatedLinearGemmStagesOff,
+                     kLiteRtNvidiaRotatedLinearGemmSplitKOff, &expected));
+      ASSERT_NO_FATAL_FAILURE(ResetPrefillOutputs(dev));
+      ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      Buffers actual;
+      ASSERT_NO_FATAL_FAILURE(DownloadPrefillOutputs(dev, &actual));
+      ASSERT_NO_FATAL_FAILURE(ExpectSameBuffers(expected, actual));
     }
     ASSERT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
     ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
@@ -873,6 +1148,296 @@ TEST(RotatedLinearGemmTileTest, LeanStagesMatchLegacyBitForBit) {
   }
 }
 
+TEST(RotatedLinearGemmTileTest, SplitKMatchesUnsplitBitForBit) {
+  SKIP_WITHOUT_DEVICE();
+  // §5.5: forced s in {2, 3, 4, 5, 8} and automatic against off; I in
+  // {2048, 2176, 4096, 8192}; uniform and mixed widths; O in
+  // {1, 4, 127, 256, 384}; 1..9 members; both stages=0 and stages=1; extreme
+  // sums; garbage in scratch before every call.
+  struct SplitCase {
+    int32_t rows;
+    int32_t input_size;
+    int32_t d;
+    int32_t two_stage;
+    std::vector<int32_t> widths;
+    std::vector<int32_t> outs;
+    bool check_auto;
+  };
+  const SplitCase cases[] = {
+      {128, 2048, 64, 1, {2}, {127}, true},
+      {128, 2048, 64, 1, {4}, {256}, true},
+      {128, 2048, 64, 1, {8}, {1}, true},
+      {128, 2176, 128, 0, {4, 8}, {127, 4}, true},
+      {128, 4096, 64, 1, {2, 4, 8}, {1, 127, 4}, true},
+      {256, 8192, 128, 1, {4, 8}, {256, 4}, true},
+      {128, 4096, 64, 1, {4}, {384}, false},
+  };
+  uint32_t seed = 6100u;
+  for (const SplitCase& sc : cases) {
+    SCOPED_TRACE(::testing::Message()
+                 << "rows=" << sc.rows << " I=" << sc.input_size
+                 << " n_members=" << sc.widths.size());
+    Rng rng(++seed);
+    PrefillCase pc;
+    pc.rows = sc.rows;
+    pc.input_size = sc.input_size;
+    pc.x = MakeBf16Input(sc.rows, sc.input_size, &rng);
+    pc.keys.push_back(
+        MakePrefillKey(sc.input_size, sc.d, sc.two_stage, false, &rng));
+    if (sc.widths.size() > 1) {
+      pc.keys.push_back(MakePrefillKey(sc.input_size, 0, 0, false, &rng));
+    }
+    int32_t cols[2] = {1, 2};
+    for (size_t i = 0; i < sc.widths.size(); ++i) {
+      const int32_t out_idx = (i % 2 == 1) ? 1 : 0;
+      const int32_t bw = sc.widths[i];
+      const int32_t o = sc.outs[i];
+      const int32_t key_idx = static_cast<int32_t>(i % pc.keys.size());
+      pc.members.push_back(MakeMember(key_idx, bw, o, sc.input_size, bw == 2,
+                                      out_idx, cols[out_idx], &rng));
+      cols[out_idx] += o;
+    }
+    pc.outputs.push_back({cols[0] + 3, false});
+    pc.outputs.push_back({cols[1] + 5, true});
+    DevicePrefill dev;
+    ASSERT_NO_FATAL_FAILURE(UploadPrefill(pc, &dev));
+
+    Buffers baseline;
+    ASSERT_NO_FATAL_FAILURE(
+        RunPrefill(pc, dev, kLiteRtNvidiaRotatedLinearGemmStagesOff,
+                   kLiteRtNvidiaRotatedLinearGemmSplitKOff, &baseline));
+    for (const int32_t stages_mode :
+         {kLiteRtNvidiaRotatedLinearGemmStagesOff,
+          kLiteRtNvidiaRotatedLinearGemmStagesLean}) {
+      for (const int32_t s : {2, 3, 4, 5, 8}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "stages=" << stages_mode << " s=" << s);
+        Buffers got;
+        ASSERT_NO_FATAL_FAILURE(RunPrefill(pc, dev, stages_mode, s, &got));
+        ASSERT_NO_FATAL_FAILURE(ExpectSameBuffers(baseline, got));
+      }
+      if (sc.check_auto) {
+        const ScopedSmCount sms(128);
+        Buffers got;
+        ASSERT_NO_FATAL_FAILURE(
+            RunPrefill(pc, dev, stages_mode,
+                       kLiteRtNvidiaRotatedLinearGemmSplitKAuto, &got));
+        ASSERT_NO_FATAL_FAILURE(ExpectSameBuffers(baseline, got));
+      }
+    }
+  }
+
+  // Multi-member batch (9 members spanning 2 GEMM batches).
+  {
+    Rng rng(++seed);
+    constexpr int32_t kRows = 128;
+    constexpr int32_t kInput = 4096;
+    PrefillCase pc;
+    pc.rows = kRows;
+    pc.input_size = kInput;
+    pc.x = MakeBf16Input(kRows, kInput, &rng);
+    pc.keys.push_back(MakePrefillKey(kInput, 64, 1, false, &rng));
+    pc.keys.push_back(MakePrefillKey(kInput, 0, 0, false, &rng));
+    const int32_t widths[3] = {2, 4, 8};
+    const int32_t outs[5] = {1, 4, 127, 64, 32};
+    int32_t col = 1;
+    for (int i = 0; i < 9; ++i) {
+      const int32_t bw = widths[i % 3];
+      const int32_t o = outs[i % 5];
+      pc.members.push_back(
+          MakeMember(i % 2, bw, o, kInput, bw == 2, 0, col, &rng));
+      col += o;
+    }
+    pc.outputs.push_back({col + 3, false});
+    DevicePrefill dev;
+    ASSERT_NO_FATAL_FAILURE(UploadPrefill(pc, &dev));
+    Buffers baseline;
+    ASSERT_NO_FATAL_FAILURE(
+        RunPrefill(pc, dev, kLiteRtNvidiaRotatedLinearGemmStagesOff,
+                   kLiteRtNvidiaRotatedLinearGemmSplitKOff, &baseline));
+    for (const int32_t stages_mode :
+         {kLiteRtNvidiaRotatedLinearGemmStagesOff,
+          kLiteRtNvidiaRotatedLinearGemmStagesLean}) {
+      Buffers got;
+      ASSERT_NO_FATAL_FAILURE(RunPrefill(pc, dev, stages_mode, 3, &got));
+      ASSERT_NO_FATAL_FAILURE(ExpectSameBuffers(baseline, got));
+    }
+  }
+
+  // Extreme-sum inputs at I = 8192 (raw INT4 sums up to +-2^27 across splits).
+  {
+    Rng rng(++seed);
+    constexpr int32_t kRows = 128;
+    constexpr int32_t kInput = 8192;
+    PrefillCase pc;
+    pc.rows = kRows;
+    pc.input_size = kInput;
+    pc.x.resize(static_cast<size_t>(kRows) * kInput);
+    for (int32_t r = 0; r < kRows; ++r) {
+      const float lo = (r % 3 == 0) ? -2.0f : ((r % 3 == 1) ? 0.0f : -1.0f);
+      const float hi = (r % 3 == 0) ? 0.0f : ((r % 3 == 1) ? 2.0f : 1.0f);
+      const uint16_t b_lo = gemm_ref::FloatToBf16Bits(lo);
+      const uint16_t b_hi = gemm_ref::FloatToBf16Bits(hi);
+      for (int32_t k = 0; k < kInput; ++k) {
+        const size_t at = static_cast<size_t>(r) * kInput + k;
+        const uint16_t rest = (r % 2 == 0) ? b_lo : b_hi;
+        pc.x[at] = (k == 0) ? b_lo : ((k == 1) ? b_hi : rest);
+      }
+    }
+    pc.keys.push_back(MakePrefillKey(kInput, 128, 1, /*identity=*/true, &rng));
+    const uint8_t extreme_byte[3] = {0xAA, 0x88, 0x80};
+    const int32_t widths[3] = {2, 4, 8};
+    int32_t col = 0;
+    for (int w = 0; w < 3; ++w) {
+      HostMember m = MakeMember(0, widths[w], 16, kInput, w == 0, 0, col, &rng);
+      std::fill(m.packed.begin(), m.packed.end(), extreme_byte[w]);
+      gemm_ref::RotatedLinearGemmWeightSums(m.packed.data(), widths[w], 16,
+                                            kInput, m.weight_sums.data());
+      pc.members.push_back(std::move(m));
+      col += 16;
+    }
+    pc.outputs.push_back({col, true});
+    DevicePrefill dev;
+    ASSERT_NO_FATAL_FAILURE(UploadPrefill(pc, &dev));
+    Buffers baseline;
+    ASSERT_NO_FATAL_FAILURE(
+        RunPrefill(pc, dev, kLiteRtNvidiaRotatedLinearGemmStagesOff,
+                   kLiteRtNvidiaRotatedLinearGemmSplitKOff, &baseline));
+    for (const int32_t stages_mode :
+         {kLiteRtNvidiaRotatedLinearGemmStagesOff,
+          kLiteRtNvidiaRotatedLinearGemmStagesLean}) {
+      for (const int32_t s : {2, 5, 8}) {
+        Buffers got;
+        ASSERT_NO_FATAL_FAILURE(RunPrefill(pc, dev, stages_mode, s, &got));
+        ASSERT_NO_FATAL_FAILURE(ExpectSameBuffers(baseline, got));
+      }
+    }
+  }
+}
+
+TEST(RotatedLinearGemmTileTest, SplitKDeclines) {
+  SKIP_WITHOUT_DEVICE();
+  Rng rng(7100u);
+
+  // 1. No rotated key -> scratch_bytes == 0 -> declines (node count unchanged).
+  {
+    PrefillCase pc;
+    pc.rows = 128;
+    pc.input_size = 2048;
+    pc.x = MakeBf16Input(pc.rows, pc.input_size, &rng);
+    pc.keys.push_back(MakePrefillKey(pc.input_size, 0, 0, false, &rng));
+    pc.members.push_back(
+        MakeMember(0, 4, 128, pc.input_size, false, 0, 0, &rng));
+    pc.outputs.push_back({128, false});
+    DevicePrefill dev;
+    ASSERT_NO_FATAL_FAILURE(UploadPrefill(pc, &dev));
+    const ScopedSmCount sms(128);
+    size_t n_off = 0, n_auto = 0, n_forced = 0;
+    ASSERT_NO_FATAL_FAILURE(CountPrefillNodes(
+        pc, dev, 0, kLiteRtNvidiaRotatedLinearGemmSplitKOff, &n_off));
+    ASSERT_NO_FATAL_FAILURE(CountPrefillNodes(
+        pc, dev, 0, kLiteRtNvidiaRotatedLinearGemmSplitKAuto, &n_auto));
+    ASSERT_NO_FATAL_FAILURE(CountPrefillNodes(pc, dev, 0, 4, &n_forced));
+    EXPECT_EQ(n_auto, n_off);
+    EXPECT_EQ(n_forced, n_off);
+  }
+
+  // 2. Scratch too small (1 rotated key at I=2048 -> 524,288 B; 5 tiles x 128
+  // rows x 128 cols x 4 B = 327,680 B/split -> s=2 needs 655,360 B > 524,288).
+  {
+    PrefillCase pc;
+    pc.rows = 128;
+    pc.input_size = 2048;
+    pc.x = MakeBf16Input(pc.rows, pc.input_size, &rng);
+    pc.keys.push_back(MakePrefillKey(pc.input_size, 64, 1, false, &rng));
+    pc.members.push_back(
+        MakeMember(0, 4, 640, pc.input_size, false, 0, 0, &rng));
+    pc.outputs.push_back({640, false});
+    DevicePrefill dev;
+    ASSERT_NO_FATAL_FAILURE(UploadPrefill(pc, &dev));
+    const ScopedSmCount sms(128);
+    size_t n_off = 0, n_auto = 0, n_forced = 0;
+    ASSERT_NO_FATAL_FAILURE(CountPrefillNodes(
+        pc, dev, 0, kLiteRtNvidiaRotatedLinearGemmSplitKOff, &n_off));
+    ASSERT_NO_FATAL_FAILURE(CountPrefillNodes(
+        pc, dev, 0, kLiteRtNvidiaRotatedLinearGemmSplitKAuto, &n_auto));
+    ASSERT_NO_FATAL_FAILURE(CountPrefillNodes(pc, dev, 0, 2, &n_forced));
+    EXPECT_EQ(n_auto, n_off);
+    EXPECT_EQ(n_forced, n_off);
+  }
+
+  // 3. B > SMs / 2 declines in Auto mode, while B == SMs / 2 splits (+1 node).
+  {
+    PrefillCase pc;
+    pc.rows = 256;  // 2 row tiles
+    pc.input_size = 2048;
+    pc.x = MakeBf16Input(pc.rows, pc.input_size, &rng);
+    pc.keys.push_back(MakePrefillKey(pc.input_size, 64, 1, false, &rng));
+    pc.members.push_back(
+        MakeMember(0, 4, 256, pc.input_size, false, 0, 0, &rng));
+    pc.outputs.push_back({256, false});  // 2 col tiles -> B = 4 blocks
+    DevicePrefill dev;
+    ASSERT_NO_FATAL_FAILURE(UploadPrefill(pc, &dev));
+    size_t n_off = 0, n_decline = 0, n_split = 0;
+    ASSERT_NO_FATAL_FAILURE(CountPrefillNodes(
+        pc, dev, 0, kLiteRtNvidiaRotatedLinearGemmSplitKOff, &n_off));
+    {
+      const ScopedSmCount sms(7);  // B = 4 > 7 / 2
+      ASSERT_NO_FATAL_FAILURE(CountPrefillNodes(
+          pc, dev, 0, kLiteRtNvidiaRotatedLinearGemmSplitKAuto, &n_decline));
+    }
+    {
+      const ScopedSmCount sms(8);  // B = 4 <= 8 / 2 -> s = 2
+      ASSERT_NO_FATAL_FAILURE(CountPrefillNodes(
+          pc, dev, 0, kLiteRtNvidiaRotatedLinearGemmSplitKAuto, &n_split));
+    }
+    EXPECT_EQ(n_decline, n_off);
+    EXPECT_EQ(n_split, n_off + 1u);
+  }
+
+  // 4. I < 2048 declines in both Auto and forced modes.
+  {
+    PrefillCase pc;
+    pc.rows = 128;
+    pc.input_size = 1024;
+    pc.x = MakeBf16Input(pc.rows, pc.input_size, &rng);
+    pc.keys.push_back(MakePrefillKey(pc.input_size, 32, 1, false, &rng));
+    pc.members.push_back(
+        MakeMember(0, 4, 128, pc.input_size, false, 0, 0, &rng));
+    pc.outputs.push_back({128, false});
+    DevicePrefill dev;
+    ASSERT_NO_FATAL_FAILURE(UploadPrefill(pc, &dev));
+    const ScopedSmCount sms(128);
+    size_t n_off = 0, n_auto = 0, n_forced = 0;
+    ASSERT_NO_FATAL_FAILURE(CountPrefillNodes(
+        pc, dev, 0, kLiteRtNvidiaRotatedLinearGemmSplitKOff, &n_off));
+    ASSERT_NO_FATAL_FAILURE(CountPrefillNodes(
+        pc, dev, 0, kLiteRtNvidiaRotatedLinearGemmSplitKAuto, &n_auto));
+    ASSERT_NO_FATAL_FAILURE(CountPrefillNodes(pc, dev, 0, 2, &n_forced));
+    EXPECT_EQ(n_auto, n_off);
+    EXPECT_EQ(n_forced, n_off);
+  }
+
+  // 5. LiteRtNvidiaLaunchRotatedLinearGemmGroup never splits (no staging).
+  {
+    GroupCase g;
+    g.rows = 128;
+    g.input_size = 2048;
+    g.keys.push_back(MakeKey(g.rows, g.input_size, &rng));
+    g.members.push_back(MakeMember(0, 4, 128, g.input_size, false, 0, 0, &rng));
+    g.outputs.push_back({128, false});
+    DeviceGroup dev;
+    ASSERT_NO_FATAL_FAILURE(UploadGroup(g, &dev));
+    const ScopedSmCount sms(128);
+    const ScopedStages stages_off(kLiteRtNvidiaRotatedLinearGemmStagesOff);
+    const ScopedSplitK split_on(4);
+    std::vector<void*> funcs;
+    ASSERT_NO_FATAL_FAILURE(CaptureGemmKernelFuncs(
+        g, dev, kLiteRtNvidiaRotatedLinearGemmGeometryLegacy, &funcs));
+    EXPECT_EQ(funcs.size(), 1u);
+  }
+}
+
 // Extracts only the GEMM kernel node(s) of a group launch into a standalone
 // CUDA graph (codes prepared once ahead of timing) and reports average us per
 // launch over `iterations` replays.
@@ -925,6 +1490,91 @@ void TimeGemmOnly(const GroupCase& g, const DeviceGroup& dev, int32_t geometry,
   ASSERT_EQ(cudaGraphInstantiate(&exec, gemm_graph, 0), cudaSuccess);
 
   // Warmup.
+  for (int i = 0; i < 5; ++i) {
+    ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+  }
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+  cudaEvent_t start = nullptr;
+  cudaEvent_t stop = nullptr;
+  ASSERT_EQ(cudaEventCreate(&start), cudaSuccess);
+  ASSERT_EQ(cudaEventCreate(&stop), cudaSuccess);
+  ASSERT_EQ(cudaEventRecord(start, stream), cudaSuccess);
+  for (int i = 0; i < iterations; ++i) {
+    ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+  }
+  ASSERT_EQ(cudaEventRecord(stop, stream), cudaSuccess);
+  ASSERT_EQ(cudaEventSynchronize(stop), cudaSuccess);
+  float ms = 0.0f;
+  ASSERT_EQ(cudaEventElapsedTime(&ms, start, stop), cudaSuccess);
+  *microseconds = ms * 1000.0f / static_cast<float>(iterations);
+
+  ASSERT_EQ(cudaEventDestroy(start), cudaSuccess);
+  ASSERT_EQ(cudaEventDestroy(stop), cudaSuccess);
+  ASSERT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+  ASSERT_EQ(cudaGraphDestroy(gemm_graph), cudaSuccess);
+  ASSERT_EQ(cudaGraphDestroy(full_graph), cudaSuccess);
+  ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+void TimePrefillGemmOnly(const PrefillCase& pc, const DevicePrefill& dev,
+                         int32_t stages_mode, int32_t split_k_mode,
+                         int iterations, float* microseconds) {
+  const size_t base_batches = (pc.members.size() + 7) / 8;
+  size_t base_nodes = 0;
+  ASSERT_NO_FATAL_FAILURE(
+      CountPrefillNodes(pc, dev, kLiteRtNvidiaRotatedLinearGemmStagesOff,
+                        kLiteRtNvidiaRotatedLinearGemmSplitKOff, &base_nodes));
+  ASSERT_GT(base_nodes, base_batches);
+  const size_t prefix_nodes = base_nodes - base_batches;
+
+  const ScopedGeometry scoped_geom(
+      kLiteRtNvidiaRotatedLinearGemmGeometryLegacy);
+  const ScopedStages scoped_stages(stages_mode);
+  const ScopedSplitK scoped_split(split_k_mode);
+  // Populate codes/scales/offsets once.
+  ASSERT_EQ(
+      LiteRtNvidiaLaunchRotatedLinearPrefillGroup(
+          dev.x.get(), dev.keys.data(), static_cast<int32_t>(dev.keys.size()),
+          dev.members.data(), static_cast<int32_t>(dev.members.size()), pc.rows,
+          pc.input_size, dev.workspace.get(), /*stream=*/nullptr),
+      cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+            cudaSuccess);
+  cudaGraph_t full_graph = nullptr;
+  ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+            cudaSuccess);
+  const cudaError_t status = LiteRtNvidiaLaunchRotatedLinearPrefillGroup(
+      dev.x.get(), dev.keys.data(), static_cast<int32_t>(dev.keys.size()),
+      dev.members.data(), static_cast<int32_t>(dev.members.size()), pc.rows,
+      pc.input_size, dev.workspace.get(), stream);
+  ASSERT_EQ(cudaStreamEndCapture(stream, &full_graph), cudaSuccess);
+  ASSERT_EQ(status, cudaSuccess);
+
+  size_t n = 0;
+  ASSERT_EQ(cudaGraphGetNodes(full_graph, nullptr, &n), cudaSuccess);
+  std::vector<cudaGraphNode_t> nodes(n);
+  ASSERT_EQ(cudaGraphGetNodes(full_graph, nodes.data(), &n), cudaSuccess);
+  ASSERT_GT(n, prefix_nodes);
+
+  cudaGraph_t gemm_graph = nullptr;
+  ASSERT_EQ(cudaGraphCreate(&gemm_graph, 0), cudaSuccess);
+  cudaGraphNode_t prev = nullptr;
+  for (size_t i = prefix_nodes; i < n; ++i) {
+    cudaKernelNodeParams params = {};
+    ASSERT_EQ(cudaGraphKernelNodeGetParams(nodes[i], &params), cudaSuccess);
+    cudaGraphNode_t added = nullptr;
+    ASSERT_EQ(cudaGraphAddKernelNode(&added, gemm_graph,
+                                     prev == nullptr ? nullptr : &prev,
+                                     prev == nullptr ? 0 : 1, &params),
+              cudaSuccess);
+    prev = added;
+  }
+  cudaGraphExec_t exec = nullptr;
+  ASSERT_EQ(cudaGraphInstantiate(&exec, gemm_graph, 0), cudaSuccess);
   for (int i = 0; i < 5; ++i) {
     ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
   }
@@ -1045,6 +1695,52 @@ TEST(RotatedLinearGemmTileTest, TimesGemmShapes) {
         "stg1=%6.1f (%.2fx)\n",
         b.name, us_legacy, us_uniform, us_uniform / us_legacy, us_two_cta,
         us_two_cta / us_legacy, us_stages1, us_stages1 / us_legacy);
+  }
+
+  // PrefillGroup GEMM-only timing for §5.5 classes under STAGES 0/1 x
+  // SPLIT_K 0/1 (native device SM count).
+  std::printf(
+      "\n[RotatedLinearGemmTile] PrefillGroup GEMM-only (STAGES x SPLIT_K), "
+      "rows=%d, us per launch (%d launches):\n",
+      kRows, kIterations);
+  for (size_t bi = 0; bi < 5; ++bi) {
+    const BenchCase& b = benches[bi];
+    Rng rng(++seed);
+    PrefillCase pc;
+    pc.rows = kRows;
+    pc.input_size = b.input_size;
+    pc.x = MakeBf16Input(kRows, b.input_size, &rng);
+    const int32_t d =
+        b.input_size == 8192 ? 128 : (b.input_size >= 2048 ? 64 : 32);
+    const int32_t two_stage = b.input_size >= 2048 ? 1 : 0;
+    pc.keys.push_back(MakePrefillKey(b.input_size, d, two_stage, false, &rng));
+    for (int32_t k = 1; k < b.num_keys; ++k) {
+      pc.keys.push_back(MakePrefillKey(b.input_size, 0, 0, false, &rng));
+    }
+    int32_t total_out = 0;
+    for (const MemberSpec& ms : b.members) {
+      pc.members.push_back(MakeMember(ms.key, ms.bits, ms.output_size,
+                                      b.input_size, ms.bits == 2, 0, total_out,
+                                      &rng));
+      total_out += ms.output_size;
+    }
+    pc.outputs.push_back({total_out, false});
+    DevicePrefill dev;
+    ASSERT_NO_FATAL_FAILURE(UploadPrefill(pc, &dev));
+    float s0_k0 = 0.0f, s0_k1 = 0.0f, s1_k0 = 0.0f, s1_k1 = 0.0f;
+    ASSERT_NO_FATAL_FAILURE(
+        TimePrefillGemmOnly(pc, dev, 0, 0, kIterations, &s0_k0));
+    ASSERT_NO_FATAL_FAILURE(
+        TimePrefillGemmOnly(pc, dev, 0, 1, kIterations, &s0_k1));
+    ASSERT_NO_FATAL_FAILURE(
+        TimePrefillGemmOnly(pc, dev, 1, 0, kIterations, &s1_k0));
+    ASSERT_NO_FATAL_FAILURE(
+        TimePrefillGemmOnly(pc, dev, 1, 1, kIterations, &s1_k1));
+    std::printf(
+        "%-40s  s0k0=%6.1f  s0k1=%6.1f (%.2fx)  s1k0=%6.1f (%.2fx)  "
+        "s1k1=%6.1f (%.2fx)\n",
+        b.name, s0_k0, s0_k1, s0_k1 / s0_k0, s1_k0, s1_k0 / s0_k0, s1_k1,
+        s1_k1 / s0_k0);
   }
 }
 

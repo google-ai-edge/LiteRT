@@ -246,4 +246,23 @@ enum LiteRtNvidiaRotatedLinearGemmStages : int32_t {
 // environment says; a negative value goes back to the environment's choice.
 extern "C" void LiteRtNvidiaSetRotatedLinearGemmStagesForTest(int32_t mode);
 
+// Split-K mode for small-grid prefill GEMM launches (input_size >= 2048) inside
+// LiteRtNvidiaLaunchRotatedLinearPrefillGroup. Reuses the rotated keys' dead
+// BF16 staging slots as scratch (no workspace-size change). Exact int32
+// partial reduction produces the same output bits as Off (0).
+//   0: off (default)
+//   1: automatic when blocks <= SMs / 2 and scratch fits
+//   2..8: forced split factor for tests (declines if scratch/input/stages do
+//         not support it)
+enum LiteRtNvidiaRotatedLinearGemmSplitK : int32_t {
+  kLiteRtNvidiaRotatedLinearGemmSplitKOff = 0,
+  kLiteRtNvidiaRotatedLinearGemmSplitKAuto = 1,
+};
+
+// Which split-K mode runs: Off (0) unless the environment has
+// LITERT_NVIDIA_ROTATED_LINEAR_GEMM_SPLIT_K set to 1 (Auto) or 2..8 (forced),
+// read once per process. For tests: 0, 1, or 2..8 whatever the environment
+// says; a negative value goes back to the environment's choice.
+extern "C" void LiteRtNvidiaSetRotatedLinearGemmSplitKForTest(int32_t mode);
+
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_ROTATED_LINEAR_GEMM_H_
