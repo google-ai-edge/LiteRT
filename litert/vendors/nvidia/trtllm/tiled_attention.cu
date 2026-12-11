@@ -429,14 +429,14 @@ __device__ __forceinline__ void DequantizeNibbles(int lo, int hi, float scale,
 // INT8 sources (Int8Sources) stay quantized in the registers, half the bytes
 // of an FP16 tile, and are dequantized to FP16 on their way to shared memory;
 // so do the INT8 and INT4 caches and the INT8 new keys of QuantSources.
-template <typename T, int kD, typename Src>
+template <typename QueryT, typename OutT, int kD, typename Src>
 __global__ void __launch_bounds__(kThreads, 1)
-    TiledAttentionKernel(const T* __restrict__ q, Src src,
+    TiledAttentionKernel(const QueryT* __restrict__ q, Src src,
                          const bool* __restrict__ mask,
                          const uint32_t* __restrict__ block_bits,
                          int mask_rows, int rows, float fill,
                          float* __restrict__ ws_acc, float* __restrict__ ws_m,
-                         float* __restrict__ ws_l, T* __restrict__ out) {
+                         float* __restrict__ ws_l, OutT* __restrict__ out) {
   using G = Geometry<kD>;
   extern __shared__ __align__(16) unsigned char smem[];
   unsigned char* query_s = smem + G::kQuery;
@@ -466,7 +466,7 @@ __global__ void __launch_bounds__(kThreads, 1)
   const int row_group = warp / G::kGroupWarps;
   const int part = warp % G::kGroupWarps;
 
-  const T* q_head = q + static_cast<size_t>(head) * rows * kD;
+  const QueryT* q_head = q + static_cast<size_t>(head) * rows * kD;
   // The caches of a head hold cache_len * kD elements in either layout.
   const auto* k_head = src.k + static_cast<size_t>(head) * src.cache_len * kD;
   const auto* v_head = src.v + static_cast<size_t>(head) * src.cache_len * kD;
@@ -941,7 +941,7 @@ __global__ void __launch_bounds__(kThreads, 1)
     const float sum_hi = sum_s[row_lo + 8];
     const float inv_lo = sum_lo > 0.0f ? 1.0f / sum_lo : 0.0f;
     const float inv_hi = sum_hi > 0.0f ? 1.0f / sum_hi : 0.0f;
-    T* out_head = out + static_cast<size_t>(head) * rows * kD;
+    OutT* out_head = out + static_cast<size_t>(head) * rows * kD;
     uint32_t* out_lo = reinterpret_cast<uint32_t*>(
         out_head + static_cast<size_t>(r0 + row_lo) * kD + column);
     uint32_t* out_hi = reinterpret_cast<uint32_t*>(
@@ -949,9 +949,9 @@ __global__ void __launch_bounds__(kThreads, 1)
 #pragma unroll
     for (int ns = 0; ns < G::kNSlices; ++ns) {
       out_lo[ns * 4] =
-          PackOutput<T>(acc[ns][0] * inv_lo, acc[ns][1] * inv_lo);
+          PackOutput<OutT>(acc[ns][0] * inv_lo, acc[ns][1] * inv_lo);
       out_hi[ns * 4] =
-          PackOutput<T>(acc[ns][2] * inv_hi, acc[ns][3] * inv_hi);
+          PackOutput<OutT>(acc[ns][2] * inv_hi, acc[ns][3] * inv_hi);
     }
     return;
   }
@@ -1196,11 +1196,11 @@ cudaError_t GetDeviceLimits(DeviceLimits* limits, int* out_device = nullptr) {
                                 device);
 }
 
-template <typename T, int kD, typename Src>
+template <typename QueryT, typename OutT, int kD, typename Src>
 cudaError_t LaunchBlocks(const LiteRtNvidiaAttentionShape& shape, int device,
-                         const T* q, const Src& src, const bool* mask,
+                         const QueryT* q, const Src& src, const bool* mask,
                          const uint32_t* block_bits, float fill, int splits,
-                         float* ws_acc, float* ws_m, float* ws_l, T* out,
+                         float* ws_acc, float* ws_m, float* ws_l, OutT* out,
                          cudaStream_t stream) {
   using G = Geometry<kD>;
   static std::atomic<int> attribute_set[kMaxDevices]{};  // per instantiation
@@ -1211,7 +1211,7 @@ cudaError_t LaunchBlocks(const LiteRtNvidiaAttentionShape& shape, int device,
     const bool swapped =
         cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess;
     const cudaError_t status = cudaFuncSetAttribute(
-        TiledAttentionKernel<T, kD, Src>,
+        TiledAttentionKernel<QueryT, OutT, kD, Src>,
         cudaFuncAttributeMaxDynamicSharedMemorySize,
         static_cast<int>(G::kBytes));
     if (swapped) {
@@ -1223,13 +1223,13 @@ cudaError_t LaunchBlocks(const LiteRtNvidiaAttentionShape& shape, int device,
     }
   }
   const int blocks = shape.heads * (shape.rows / G::kRows);
-  TiledAttentionKernel<T, kD, Src>
+  TiledAttentionKernel<QueryT, OutT, kD, Src>
       <<<dim3(splits, blocks), kThreads, G::kBytes, stream>>>(
           q, src, mask, block_bits, shape.mask_rows, shape.rows, fill, ws_acc,
           ws_m, ws_l, out);
   const cudaError_t status = cudaGetLastError();
   if (status != cudaSuccess || splits == 1) return status;
-  CombineKernel<T, kD><<<shape.heads * shape.rows, kD / 2, 0, stream>>>(
+  CombineKernel<OutT, kD><<<shape.heads * shape.rows, kD / 2, 0, stream>>>(
       ws_acc, ws_m, ws_l, splits, out);
   return cudaGetLastError();
 }
@@ -1279,11 +1279,12 @@ cudaError_t Launch(const LiteRtNvidiaAttentionShape& shape, const T* q,
     block_bits = nullptr;
   }
   if (shape.depth == 512) {
-    return LaunchBlocks<T, 512>(shape, device, q, src, mask, block_bits, fill,
-                                splits, ws_acc, ws_m, ws_l, out, stream);
+    return LaunchBlocks<T, T, 512>(shape, device, q, src, mask, block_bits,
+                                   fill, splits, ws_acc, ws_m, ws_l, out,
+                                   stream);
   }
-  return LaunchBlocks<T, 256>(shape, device, q, src, mask, block_bits, fill,
-                              splits, ws_acc, ws_m, ws_l, out, stream);
+  return LaunchBlocks<T, T, 256>(shape, device, q, src, mask, block_bits, fill,
+                                 splits, ws_acc, ws_m, ws_l, out, stream);
 }
 
 // The INT8 shapes of a whole prompt chunk fill the device with one split, and
@@ -1354,8 +1355,8 @@ cudaError_t LaunchInt8(const LiteRtNvidiaAttentionShape& shape, const T* q,
     status = cudaGetLastError();
     if (status != cudaSuccess) return status;
   }
-  status = LaunchBlocks<T, kD>(shape, device, q, src, mask, block_bits, fill,
-                               splits, ws_acc, ws_m, ws_l, out, stream);
+  status = LaunchBlocks<T, T, kD>(shape, device, q, src, mask, block_bits, fill,
+                                  splits, ws_acc, ws_m, ws_l, out, stream);
   if (status != cudaSuccess) return status;
   BlindRowsKernel<T, kD><<<shape.heads * (shape.rows / block_rows), kD / 2, 0,
                            stream>>>(blind_bits, average ? mean : nullptr,
@@ -1366,10 +1367,10 @@ cudaError_t LaunchInt8(const LiteRtNvidiaAttentionShape& shape, const T* q,
 // Quantized sources: the workspace holds the bitmaps and the rows that see no
 // key, as LaunchInt8 lays them out, then the partial sums. A row that sees no
 // key gets zero.
-template <int kBits>
+template <typename OutT, int kBits>
 cudaError_t LaunchQuant(const LiteRtNvidiaAttentionShape& shape,
                         const __half* q, const QuantSources<kBits>& src,
-                        const bool* mask, float fill, __half* out,
+                        const bool* mask, float fill, OutT* out,
                         void* workspace, cudaStream_t stream) {
   constexpr int kD = 256;
   DeviceLimits limits;
@@ -1403,12 +1404,12 @@ cudaError_t LaunchQuant(const LiteRtNvidiaAttentionShape& shape,
       row_bits, block_rows, words, Tiles(shape), block_bits, blind_bits);
   status = cudaGetLastError();
   if (status != cudaSuccess) return status;
-  status = LaunchBlocks<__half, kD>(shape, device, q, src, mask, block_bits,
-                                    fill, splits, ws_acc, ws_m, ws_l, out,
-                                    stream);
+  status = LaunchBlocks<__half, OutT, kD>(shape, device, q, src, mask,
+                                          block_bits, fill, splits, ws_acc,
+                                          ws_m, ws_l, out, stream);
   if (status != cudaSuccess) return status;
-  BlindRowsKernel<__half, kD><<<shape.heads * (shape.rows / block_rows),
-                                kD / 2, 0, stream>>>(
+  BlindRowsKernel<OutT, kD><<<shape.heads * (shape.rows / block_rows), kD / 2,
+                              0, stream>>>(
       blind_bits, /*mean=*/nullptr, shape.mask_rows, shape.rows, out);
   return cudaGetLastError();
 }
@@ -1543,7 +1544,7 @@ extern "C" cudaError_t LiteRtNvidiaLaunchTiledQuantAttention(
     const LiteRtNvidiaAttentionShape* shape,
     const LiteRtNvidiaQuantAttentionParams* params, const void* q,
     const void* k, const void* v, const void* k_new, const void* v_new,
-    const bool* mask, float fill, void* out, void* workspace,
+    const bool* mask, float fill, void* out, bool out_bf16, void* workspace,
     cudaStream_t stream) {
   if (params == nullptr ||
       !LiteRtNvidiaTiledQuantAttentionSupports(shape, params->cache_bits) ||
@@ -1562,6 +1563,10 @@ extern "C" cudaError_t LiteRtNvidiaLaunchTiledQuantAttention(
                                  shape->new_len,
                                  params->k_scale,
                                  params->v_scale};
+    if (out_bf16) {
+      return LaunchQuant(*shape, static_cast<const __half*>(q), src, mask, fill,
+                         static_cast<__nv_bfloat16*>(out), workspace, stream);
+    }
     return LaunchQuant(*shape, static_cast<const __half*>(q), src, mask, fill,
                        static_cast<__half*>(out), workspace, stream);
   }
@@ -1573,6 +1578,10 @@ extern "C" cudaError_t LiteRtNvidiaLaunchTiledQuantAttention(
                                shape->new_len,
                                params->k_scale,
                                params->v_scale};
+  if (out_bf16) {
+    return LaunchQuant(*shape, static_cast<const __half*>(q), src, mask, fill,
+                       static_cast<__nv_bfloat16*>(out), workspace, stream);
+  }
   return LaunchQuant(*shape, static_cast<const __half*>(q), src, mask, fill,
                      static_cast<__half*>(out), workspace, stream);
 }
