@@ -26,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/attributes.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
 
 namespace litert::profiling::internal {
@@ -77,6 +78,13 @@ struct Nvml {
   bool available() const { return get_count != nullptr; }
 };
 
+// Invokes an NVML entry point resolved via dlsym without CFI checks, since host
+// libnvidia-ml.so lacks Clang kCFI type hashes.
+template <typename Fn, typename... Args>
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI decltype(auto) CallNvml(Fn fn, Args&&... args) {
+  return fn(std::forward<Args>(args)...);
+}
+
 Nvml LoadNvml() {
   Nvml nvml;
   void* lib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
@@ -113,7 +121,7 @@ Nvml LoadNvml() {
            "entry points; NVIDIA GPU memory will not be reported.";
     return nvml;
   }
-  if (const nvmlReturn_t status = init(); status != kNvmlSuccess) {
+  if (const nvmlReturn_t status = CallNvml(init); status != kNvmlSuccess) {
     // Typically a driver / library version mismatch.
     ABSL_LOG(WARNING) << "nvmlInit_v2 failed with status " << status
                       << "; NVIDIA GPU memory will not be reported.";
@@ -142,14 +150,14 @@ std::vector<NvmlProcessEntry> ReadProcessList(GetProcessesFn get_processes,
   // Query the count first, then with some headroom in case processes start in
   // between.
   unsigned int count = 0;
-  nvmlReturn_t status = get_processes(device, &count, nullptr);
+  nvmlReturn_t status = CallNvml(get_processes, device, &count, nullptr);
   if (status != kNvmlSuccess && status != kNvmlErrorInsufficientSize) {
     return entries;
   }
   if (count == 0) return entries;
   std::vector<nvmlProcessInfo_t> infos(count + 8);
   count = infos.size();
-  if (get_processes(device, &count, infos.data()) != kNvmlSuccess) {
+  if (CallNvml(get_processes, device, &count, infos.data()) != kNvmlSuccess) {
     return entries;
   }
   for (unsigned int i = 0; i < count && i < infos.size(); ++i) {
@@ -214,21 +222,23 @@ std::optional<std::vector<NvmlDeviceMemory>> ReadNvmlProcessMemory() {
   if (!nvml.available()) return std::nullopt;
 
   unsigned int device_count = 0;
-  if (nvml.get_count(&device_count) != kNvmlSuccess) return std::nullopt;
+  if (CallNvml(nvml.get_count, &device_count) != kNvmlSuccess) {
+    return std::nullopt;
+  }
   const unsigned int pid = getpid();
   std::vector<NvmlDeviceMemory> devices;
   devices.reserve(device_count);
   for (unsigned int i = 0; i < device_count; ++i) {
     nvmlDevice_t device = nullptr;
-    if (nvml.get_handle(i, &device) != kNvmlSuccess) continue;
+    if (CallNvml(nvml.get_handle, i, &device) != kNvmlSuccess) continue;
     NvmlDeviceMemory memory;
     memory.index = i;
     char name[kNvmlDeviceNameBufferSize] = {};
-    if (nvml.get_name(device, name, sizeof(name)) == kNvmlSuccess) {
+    if (CallNvml(nvml.get_name, device, name, sizeof(name)) == kNvmlSuccess) {
       memory.name = name;
     }
     nvmlMemory_t info = {};
-    if (nvml.get_memory_info(device, &info) == kNvmlSuccess) {
+    if (CallNvml(nvml.get_memory_info, device, &info) == kNvmlSuccess) {
       memory.device_used_bytes = info.used;
     }
     const std::vector<NvmlProcessEntry> compute =
