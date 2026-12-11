@@ -4908,4 +4908,422 @@ TEST(Int4BlockGemvTest, MoeDualDecodeCapturedReplayBitExact) {
   EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
 
+// --- Prefill routing and combine (MoeRouteTileKernel, MoeGatherCombineVec) --
+
+// Restores the environment's choice of the prefill kernels at scope exit.
+struct RestoreMoePrefillKernels {
+  ~RestoreMoePrefillKernels() {
+    LiteRtNvidiaSetMoePrefillFusedRouteOverrideForTest(-1);
+    LiteRtNvidiaSetMoeCombineVectorOverrideForTest(-1);
+  }
+};
+
+struct PrefillCase {
+  int rows;
+  int top_k;
+  int experts;
+  int model_dim;
+  int hidden_dim;
+  int routing;      // RunMoeCase's: 0 mixed, 1 the first top_k experts, 2 even
+  int invalid;      // nonzero: some pairs of no expert (-1 and `experts`)
+  int unique_rows;  // LiteRtNvidiaMoeShape's
+  int host_memory;  // LiteRtNvidiaMoeArena's: tiles of 128 rows
+  int kind;         // DualExperts::Arena's
+};
+
+// What a prefill launch left: its output's BF16 words and the routing tables
+// its GEMMs and its combine read from the workspace.
+struct PrefillResult {
+  LiteRtNvidiaMoePrefillPlan plan = {};
+  std::vector<uint16_t> output;
+  std::vector<int32_t> tile_experts;  // [max_tiles]
+  std::vector<int32_t> row_source;    // [max_tiles * tile_rows]
+  std::vector<int32_t> row_self;      // [max_tiles * tile_rows]
+  std::vector<int32_t> pair_row;      // [rows * top_k]
+};
+
+// A prefill launch's inputs on the device, a workspace with a guard after
+// it and an output with guards around it.
+struct PrefillInputs {
+  static constexpr size_t kGuard = 4096;
+  static constexpr size_t kOutputGuard = 64;
+  PrefillCase c;
+  LiteRtNvidiaMoeShape shape;
+  std::vector<int32_t> indices;  // [rows, top_k]
+  size_t workspace_bytes = 0;
+  CudaAllocation d_activation;
+  CudaAllocation d_indices;
+  CudaAllocation d_weights;
+  CudaAllocation d_expert_scale;
+  CudaAllocation d_workspace;
+  CudaAllocation d_output;
+
+  PrefillInputs(const PrefillCase& c, uint64_t seed)
+      : c(c), shape{c.rows,       c.top_k, c.experts,    c.model_dim,
+                    c.hidden_dim, 1,       c.unique_rows} {
+    EXPECT_TRUE(LiteRtNvidiaMoeSupports(&shape));
+    workspace_bytes = LiteRtNvidiaMoeWorkspaceBytes(&shape);
+    EXPECT_GT(workspace_bytes, 0u);
+    TestRandom random(seed);
+    std::vector<uint16_t> activation(static_cast<size_t>(c.rows) * c.model_dim);
+    for (uint16_t& a : activation) {
+      a = FloatToBf16Bits(random.Uniform(-1.0f, 1.0f));
+    }
+    indices.resize(static_cast<size_t>(c.rows) * c.top_k);
+    std::vector<float> weights(indices.size());
+    for (int r = 0; r < c.rows; ++r) {
+      for (int j = 0; j < c.top_k; ++j) {
+        const size_t pair = static_cast<size_t>(r) * c.top_k + j;
+        indices[pair] =
+            c.routing == 1 ? j
+            : c.routing == 2
+                ? (r * c.top_k + j) % c.experts
+                : (r % 3 == 0 ? j : (r * 5 + j * 3 + r / 7)) % c.experts;
+        if (c.invalid != 0 && pair % 11 == 3) indices[pair] = -1;
+        if (c.invalid != 0 && pair % 13 == 5) indices[pair] = c.experts;
+        weights[pair] = random.Uniform(0.05f, 0.6f);
+      }
+    }
+    if (c.invalid != 0 && c.rows > 2) {
+      // A token without an expert.
+      for (int j = 0; j < c.top_k; ++j) {
+        indices[static_cast<size_t>(2) * c.top_k + j] =
+            j % 2 == 0 ? -1 : c.experts;
+      }
+    }
+    std::vector<float> expert_scale(c.experts);
+    for (float& s : expert_scale) s = random.Uniform(0.9f, 1.1f);
+    d_activation = UploadVector(activation);
+    d_indices = UploadVector(indices);
+    d_weights = UploadVector(weights);
+    d_expert_scale = UploadVector(expert_scale);
+    d_workspace = AllocateCuda(workspace_bytes + kGuard);
+    d_output = AllocateCuda(OutputBytes() + 2 * kOutputGuard);
+  }
+
+  size_t OutputBytes() const {
+    return static_cast<size_t>(c.rows) * c.model_dim * sizeof(uint16_t);
+  }
+
+  // The launch over `arena` with its output `misalign` bytes (below
+  // kOutputGuard / 2) past an address aligned to 16 bytes.
+  PrefillResult Run(LiteRtNvidiaMoeArena arena, size_t misalign = 0) const {
+    PrefillResult result;
+    arena.host_memory = c.host_memory;
+    char* const workspace = static_cast<char*>(d_workspace.get());
+    char* const output_buffer = static_cast<char*>(d_output.get());
+    char* const output = output_buffer + kOutputGuard / 2 + misalign;
+    EXPECT_EQ(cudaMemset(workspace, 0x5a, workspace_bytes), cudaSuccess);
+    EXPECT_EQ(cudaMemset(workspace + workspace_bytes, 0xa5, kGuard),
+              cudaSuccess);
+    EXPECT_EQ(cudaMemset(output_buffer, 0xa5, OutputBytes() + 2 * kOutputGuard),
+              cudaSuccess);
+    EXPECT_EQ(cudaMemset(output, 0xff, OutputBytes()), cudaSuccess);
+    EXPECT_TRUE(LiteRtNvidiaMoePrefillPlanForTest(&shape, &arena, workspace,
+                                                  output, &result.plan));
+    EXPECT_EQ(LiteRtNvidiaLaunchMoeInt4Block(
+                  &shape, &arena, d_activation.get(),
+                  static_cast<const int32_t*>(d_indices.get()),
+                  static_cast<const float*>(d_weights.get()),
+                  static_cast<const float*>(d_expert_scale.get()), workspace,
+                  output, /*stream=*/nullptr),
+              cudaSuccess);
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    std::vector<uint8_t> guard(kGuard);
+    EXPECT_EQ(cudaMemcpy(guard.data(), workspace + workspace_bytes, kGuard,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_EQ(std::count(guard.begin(), guard.end(), 0xa5),
+              static_cast<std::ptrdiff_t>(kGuard))
+        << "the launch wrote past its workspace";
+    std::vector<uint8_t> buffer(OutputBytes() + 2 * kOutputGuard);
+    EXPECT_EQ(cudaMemcpy(buffer.data(), output_buffer, buffer.size(),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    const size_t before = kOutputGuard / 2 + misalign;
+    EXPECT_EQ(std::count(buffer.begin(), buffer.begin() + before, 0xa5),
+              static_cast<std::ptrdiff_t>(before))
+        << "the launch wrote before its output";
+    EXPECT_EQ(
+        std::count(buffer.begin() + before + OutputBytes(), buffer.end(), 0xa5),
+        static_cast<std::ptrdiff_t>(buffer.size() - before - OutputBytes()))
+        << "the launch wrote past its output";
+    result.output.resize(OutputBytes() / sizeof(uint16_t));
+    std::memcpy(result.output.data(), buffer.data() + before, OutputBytes());
+    const size_t padded =
+        static_cast<size_t>(result.plan.max_tiles) * result.plan.tile_rows;
+    const auto table = [workspace](size_t offset, size_t count,
+                                   std::vector<int32_t>* values) {
+      values->resize(count);
+      EXPECT_EQ(cudaMemcpy(values->data(), workspace + offset,
+                           count * sizeof(int32_t), cudaMemcpyDeviceToHost),
+                cudaSuccess);
+    };
+    table(result.plan.tile_experts, result.plan.max_tiles,
+          &result.tile_experts);
+    table(result.plan.row_source, padded, &result.row_source);
+    table(result.plan.row_self, padded, &result.row_self);
+    table(result.plan.pair_row, indices.size(), &result.pair_row);
+    return result;
+  }
+};
+
+void ExpectSameOutputBits(const std::vector<uint16_t>& got,
+                          const std::vector<uint16_t>& want) {
+  ASSERT_FALSE(got.empty());
+  ASSERT_EQ(got.size(), want.size());
+  size_t unwritten = 0;
+  size_t mismatches = 0;
+  size_t first = 0;
+  for (size_t i = 0; i < got.size(); ++i) {
+    unwritten += std::isfinite(Bf16BitsToFloat(got[i])) ? 0 : 1;
+    if (got[i] != want[i] && mismatches++ == 0) first = i;
+  }
+  EXPECT_EQ(unwritten, 0u) << "of " << got.size();
+  EXPECT_EQ(mismatches, 0u)
+      << "output words of " << got.size() << ", first at " << first;
+}
+
+// The routing tables of a prefill launch against the routing itself: an
+// expert's tiles follow those of the experts before it, its pairs' rows
+// first (in any order: the kernels place them as their atomics fall), then
+// zero rows up to the end of the last block of 64 rows that holds a pair,
+// then unused rows; tiles past the last expert's are unused.
+void ExpectPrefillTables(const PrefillInputs& in, const PrefillResult& r) {
+  const int tile_rows = r.plan.tile_rows;
+  const int top_k = in.c.top_k;
+  const bool compact = in.c.unique_rows != 0;
+  const int32_t pairs = static_cast<int32_t>(in.indices.size());
+  ASSERT_TRUE(tile_rows == 64 || tile_rows == 128);
+  ASSERT_EQ(tile_rows, in.c.host_memory != 0 ? 128 : r.plan.tile_rows);
+  std::vector<std::vector<int32_t>> expert_pairs(in.c.experts);
+  for (int32_t pair = 0; pair < pairs; ++pair) {
+    const int32_t e = in.indices[pair];
+    if (e >= 0 && e < in.c.experts) expert_pairs[e].push_back(pair);
+  }
+  size_t errors = 0;
+  const auto expect = [&errors](bool ok, const char* what, int64_t e,
+                                int64_t at, int64_t got) {
+    if (ok) return;
+    if (errors++ < 8) {
+      ADD_FAILURE() << what << ": expert " << e << " at " << at << " got "
+                    << got;
+    }
+  };
+  int tile = 0;
+  for (int e = 0; e < in.c.experts; ++e) {
+    const std::vector<int32_t>& mine = expert_pairs[e];
+    const int count = static_cast<int>(mine.size());
+    const int tiles = (count + tile_rows - 1) / tile_rows;
+    ASSERT_LE(tile + tiles, r.plan.max_tiles);
+    const int first_row = tile * tile_rows;
+    for (int t = 0; t < tiles; ++t) {
+      expect(r.tile_experts[tile + t] == e, "tile_experts", e, tile + t,
+             r.tile_experts[tile + t]);
+    }
+    // The tokens (or with unique_rows the pairs) the expert's rows hold.
+    std::vector<int32_t> held;
+    std::vector<int32_t> want;
+    for (int i = 0; i < count; ++i) {
+      const int row = first_row + i;
+      if (compact) {
+        const int32_t pair = r.row_self[row];
+        const bool valid = pair >= 0 && pair < pairs;
+        expect(valid && r.row_source[row] == pair / top_k, "row_source", e, row,
+               r.row_source[row]);
+        held.push_back(pair);
+        want.push_back(mine[i]);
+      } else {
+        expect(r.row_self[row] == row, "row_self", e, row, r.row_self[row]);
+        held.push_back(r.row_source[row]);
+        want.push_back(mine[i] / top_k);
+      }
+    }
+    std::sort(held.begin(), held.end());
+    std::sort(want.begin(), want.end());
+    expect(held == want, "the expert's rows", e, first_row, count);
+    std::vector<uint8_t> taken(count, 0);
+    for (const int32_t pair : mine) {
+      const int32_t row = r.pair_row[pair];
+      if (compact) {
+        expect(row == pair, "pair_row", e, pair, row);
+        continue;
+      }
+      const bool inside = row >= first_row && row < first_row + count;
+      expect(inside && r.row_source[row] == pair / top_k &&
+                 taken[row - first_row] == 0,
+             "pair_row", e, pair, row);
+      if (inside) taken[row - first_row] = 1;
+    }
+    for (int i = count; i < tiles * tile_rows; ++i) {
+      const int row = first_row + i;
+      const bool zero_row = i / 64 * 64 < count;
+      const int32_t source = zero_row ? -1 : -2;
+      const int32_t self = !zero_row ? -2 : compact ? -1 : row;
+      expect(r.row_source[row] == source, "padding row_source", e, row,
+             r.row_source[row]);
+      expect(r.row_self[row] == self, "padding row_self", e, row,
+             r.row_self[row]);
+    }
+    tile += tiles;
+  }
+  for (int t = tile; t < r.plan.max_tiles; ++t) {
+    expect(r.tile_experts[t] == -1, "unused tile_experts", -1, t,
+           r.tile_experts[t]);
+    for (int i = 0; i < tile_rows; ++i) {
+      const int row = t * tile_rows + i;
+      expect(r.row_source[row] == -2 && r.row_self[row] == -2, "unused row", -1,
+             row, r.row_source[row]);
+    }
+  }
+  EXPECT_EQ(errors, 0u);
+}
+
+// One routing and tiling kernel gives the tables of the five kernels it
+// replaces (to the order of an expert's pairs within its rows, which neither
+// fixes) and the launch the same output bits: experts 7, 128, 256 and 1024
+// (every thread an expert), rows 9, 64, 130, 1000 and 1024, the three
+// routings (an expert with every row and experts with none among them),
+// pairs of no expert, rows gathered ahead and on the fly (unique_rows), tiles
+// of 64 and of 128 rows (host_memory), INT4 and INT2 experts; up to 65536
+// pairs, above which the launch keeps the five kernels.
+TEST(Int4BlockGemvTest, MoePrefillFusedRouteMatchesLegacyBitForBit) {
+  const RestoreMoePrefillKernels restore;
+  struct Experts {
+    int experts;
+    int model_dim;
+    int hidden_dim;
+  };
+  const Experts expert_sets[] = {
+      {7, 128, 64}, {128, 64, 128}, {256, 64, 64}, {1024, 64, 64}};
+  int covered_invalid[2] = {};
+  int covered_kind[DualExperts::kKinds] = {};
+  uint64_t variant = 0;
+  for (const Experts& set : expert_sets) {
+    const DualExperts experts(set.experts, set.model_dim, set.hidden_dim,
+                              set.experts);
+    for (const int rows : {9, 64, 130, 1000, 1024}) {
+      for (const int routing : {0, 1, 2}) {
+        for (const int unique_rows : {0, 1}) {
+          for (const int host_memory : {0, 1}) {
+            TestRandom pick(++variant);
+            const int top_ks[3] = {1, 4, std::min(8, set.experts)};
+            const int top_k = top_ks[pick.Below(3)];
+            const int invalid = static_cast<int>(pick.Below(2));
+            // INT2 experts are device memory's.
+            const int kind = static_cast<int>(
+                pick.Below(host_memory != 0 ? 2 : DualExperts::kKinds));
+            const PrefillCase c = {
+                rows,    top_k,   set.experts, set.model_dim, set.hidden_dim,
+                routing, invalid, unique_rows, host_memory,   kind};
+            SCOPED_TRACE(::testing::Message()
+                         << "rows=" << rows << " top_k=" << top_k
+                         << " experts=" << set.experts << " routing=" << routing
+                         << " invalid=" << invalid
+                         << " unique_rows=" << unique_rows
+                         << " host_memory=" << host_memory << " kind=" << kind);
+            ++covered_invalid[invalid];
+            ++covered_kind[kind];
+            const PrefillInputs inputs(c, 100 + variant);
+            const LiteRtNvidiaMoeArena arena =
+                experts.Arena(kind, /*expert_major=*/1);
+            LiteRtNvidiaSetMoePrefillFusedRouteOverrideForTest(0);
+            const PrefillResult legacy = inputs.Run(arena);
+            ASSERT_EQ(legacy.plan.fused_route, 0);
+            ExpectPrefillTables(inputs, legacy);
+            LiteRtNvidiaSetMoePrefillFusedRouteOverrideForTest(1);
+            const PrefillResult fused = inputs.Run(arena);
+            ASSERT_EQ(fused.plan.fused_route, 1);
+            ASSERT_EQ(fused.plan.tile_rows, legacy.plan.tile_rows);
+            ASSERT_EQ(fused.plan.max_tiles, legacy.plan.max_tiles);
+            ExpectPrefillTables(inputs, fused);
+            EXPECT_TRUE(fused.tile_experts == legacy.tile_experts);
+            ExpectSameOutputBits(fused.output, legacy.output);
+          }
+        }
+      }
+    }
+  }
+  EXPECT_GT(covered_invalid[0], 0);
+  EXPECT_GT(covered_invalid[1], 0);
+  for (int kind = 0; kind < DualExperts::kKinds; ++kind) {
+    EXPECT_GT(covered_kind[kind], 0) << kind;
+  }
+  // 65536 pairs are the most the one kernel takes; one more token keeps the
+  // five kernels. On by default.
+  const DualExperts experts(64, 64, 64, 77);
+  for (const int rows : {2048, 2049}) {
+    SCOPED_TRACE(::testing::Message() << "rows=" << rows);
+    const PrefillCase c = {rows, 32, 64, 64, 64, 0, 1, 1, 0, 0};
+    const PrefillInputs inputs(c, 200 + rows);
+    const LiteRtNvidiaMoeArena arena = experts.Arena(0, /*expert_major=*/1);
+    LiteRtNvidiaSetMoePrefillFusedRouteOverrideForTest(0);
+    const PrefillResult legacy = inputs.Run(arena);
+    EXPECT_EQ(legacy.plan.fused_route, 0);
+    ExpectPrefillTables(inputs, legacy);
+    LiteRtNvidiaSetMoePrefillFusedRouteOverrideForTest(1);
+    const PrefillResult fused = inputs.Run(arena);
+    EXPECT_EQ(fused.plan.fused_route, rows * 32 <= 65536 ? 1 : 0);
+    ExpectPrefillTables(inputs, fused);
+    ExpectSameOutputBits(fused.output, legacy.output);
+    LiteRtNvidiaSetMoePrefillFusedRouteOverrideForTest(-1);
+    if (std::getenv("LITERT_NVIDIA_MOE_PREFILL_FUSED_ROUTE") == nullptr) {
+      EXPECT_EQ(inputs.Run(arena).plan.fused_route, rows * 32 <= 65536 ? 1 : 0);
+    }
+  }
+}
+
+// The gather-combine of eight columns a thread gives the bits of the one of
+// a column a thread: top_k 1 to 32, pairs and whole tokens of no expert,
+// model dims of 8 to 512 words of eight columns (512: two a thread), rows
+// gathered ahead and on the fly, both routing kernels. An output that is not
+// aligned to 16 bytes takes the scalar kernel, with the same bits; nothing
+// is written outside the output either way.
+TEST(Int4BlockGemvTest, MoeGatherCombineVectorMatchesScalarBitForBit) {
+  const RestoreMoePrefillKernels restore;
+  const PrefillCase cases[] = {
+      {9, 1, 7, 64, 64, 0, 1, 1, 0, 0},
+      {64, 4, 16, 320, 64, 2, 0, 0, 0, 1},
+      {130, 8, 32, 2048, 64, 0, 1, 1, 0, 2},
+      {33, 32, 40, 128, 128, 2, 1, 1, 0, 0},
+      {17, 2, 4, 4096, 64, 1, 0, 0, 1, 0},
+      {200, 8, 256, 256, 64, 0, 1, 1, 0, 3},
+      {1024, 8, 64, 192, 64, 2, 1, 0, 0, 1},
+  };
+  uint64_t seed = 300;
+  for (const PrefillCase& c : cases) {
+    const DualExperts experts(c.experts, c.model_dim, c.hidden_dim, ++seed);
+    const PrefillInputs inputs(c, ++seed);
+    const LiteRtNvidiaMoeArena arena =
+        experts.Arena(c.kind, /*expert_major=*/1);
+    for (const int32_t fused_route : {1, 0}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "rows=" << c.rows << " top_k=" << c.top_k
+                   << " experts=" << c.experts << " model_dim=" << c.model_dim
+                   << " routing=" << c.routing << " invalid=" << c.invalid
+                   << " unique_rows=" << c.unique_rows << " kind=" << c.kind
+                   << " fused_route=" << fused_route);
+      LiteRtNvidiaSetMoePrefillFusedRouteOverrideForTest(fused_route);
+      LiteRtNvidiaSetMoeCombineVectorOverrideForTest(0);
+      const PrefillResult scalar = inputs.Run(arena);
+      ASSERT_EQ(scalar.plan.vector_combine, 0);
+      LiteRtNvidiaSetMoeCombineVectorOverrideForTest(1);
+      const PrefillResult vector = inputs.Run(arena);
+      ASSERT_EQ(vector.plan.vector_combine, 1);
+      ExpectSameOutputBits(vector.output, scalar.output);
+      for (const size_t misalign : {2, 8, 14}) {
+        SCOPED_TRACE(::testing::Message() << "misalign=" << misalign);
+        const PrefillResult misaligned = inputs.Run(arena, misalign);
+        ASSERT_EQ(misaligned.plan.vector_combine, 0);
+        ExpectSameOutputBits(misaligned.output, scalar.output);
+      }
+      LiteRtNvidiaSetMoeCombineVectorOverrideForTest(-1);
+      if (std::getenv("LITERT_NVIDIA_MOE_COMBINE_VECTOR") == nullptr) {
+        // On by default.
+        EXPECT_EQ(inputs.Run(arena).plan.vector_combine, 1);
+      }
+    }
+  }
+}
+
 }  // namespace

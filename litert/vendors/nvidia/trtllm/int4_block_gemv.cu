@@ -287,6 +287,40 @@ int32_t MoeDualSubTilesSetting() {
 // DualBlocksPerMultiProcessor holds from an epoch before is asked for again.
 std::atomic<uint32_t> g_moe_dual_occupancy_epoch{0};
 
+// One routing and tiling kernel for a prefill (MoeRouteTileKernel) in place
+// of a memset and five kernels (default ON;
+// LITERT_NVIDIA_MOE_PREFILL_FUSED_ROUTE=0 keeps them). Read once at init
+// unless overridden for tests.
+std::atomic<int32_t> g_moe_prefill_fused_route_override{-1};
+
+bool MoePrefillFusedRouteEnabled() {
+  const int32_t override_value =
+      g_moe_prefill_fused_route_override.load(std::memory_order_relaxed);
+  if (override_value >= 0) return override_value != 0;
+  static const bool enabled = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_MOE_PREFILL_FUSED_ROUTE");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+  }();
+  return enabled;
+}
+
+// The prefill's gather-combine eight columns a thread
+// (MoeGatherCombineVecKernel) where its buffers are aligned for it (default
+// ON; LITERT_NVIDIA_MOE_COMBINE_VECTOR=0 keeps the kernel of a column a
+// thread). Read once at init unless overridden for tests.
+std::atomic<int32_t> g_moe_combine_vector_override{-1};
+
+bool MoeCombineVectorEnabled() {
+  const int32_t override_value =
+      g_moe_combine_vector_override.load(std::memory_order_relaxed);
+  if (override_value >= 0) return override_value != 0;
+  static const bool enabled = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_MOE_COMBINE_VECTOR");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+  }();
+  return enabled;
+}
+
 // Adaptive CTA TileRows for single-row decode projections (default ON;
 // LITERT_NVIDIA_GEMV_ADAPTIVE_TILES=0 reverts to baseline TileRows). Read once
 // at init.
@@ -2394,6 +2428,112 @@ __global__ void MoeTileFillKernel(
   }
 }
 
+// The most routed pairs MoeRouteTileKernel takes: its one block walks them,
+// 64 a thread.
+constexpr int kFusedRouteMaxPairs = 65536;
+
+// The prefill's routing tables from one block of kMaxExperts threads, in
+// place of a memset and MoeCountKernel, MoeScanKernel, MoeFillKernel,
+// MoeTileScanKernel and MoeTileFillKernel: tile_experts, row_source, row_self
+// and pair_row as MoeTileFillKernel documents them and as those kernels
+// leave them, to the order of an expert's pairs within its rows, which is the
+// order of atomic increments there as here and which no output depends on
+// (a row of a GEMM is its own accumulation). counts, offsets, cursors,
+// grouped and tile_offsets keep their places in the workspace, unwritten.
+//
+// Thread e is expert e. (1) The experts' pair counts, by atomic increments in
+// shared memory. (2) The inclusive scan of the experts' tiles: by shuffles
+// within a warp, then the totals of the warps before. (3) Every pair to the
+// next row of its expert. (4) Every other row of the tiling to its mark: a
+// row finds its tile's expert by a binary search of the scan and is a zero
+// row (up to the end of the last block of
+// kLiteRtNvidiaGroupedGemmBlockRows rows that holds a pair) or unused, as
+// are the rows of the tiles past the last expert's; a tile's first row writes
+// the tile's expert. (3) and (4) write disjoint rows.
+__global__ void __launch_bounds__(kMaxExperts)
+    MoeRouteTileKernel(const int32_t* __restrict__ top_indices, int pairs,
+                       int experts, int top_k, int max_tiles, int tile_shift,
+                       int compact, int32_t* __restrict__ tile_experts,
+                       int32_t* __restrict__ row_source,
+                       int32_t* __restrict__ row_self,
+                       int32_t* __restrict__ pair_row) {
+  static_assert(kMaxExperts == kWarpSize * kWarpSize,
+                "a warp of warp totals; the search halves 1024 entries");
+  __shared__ int count_s[kMaxExperts];
+  __shared__ int tile_end_s[kMaxExperts];
+  __shared__ int cursor_s[kMaxExperts];
+  __shared__ int warp_total_s[kWarpSize];
+  const int thread = threadIdx.x;
+  const int lane = thread % kWarpSize;
+  const int warp = thread / kWarpSize;
+  // (1)
+  count_s[thread] = 0;
+  __syncthreads();
+  for (int pair = thread; pair < pairs; pair += kMaxExperts) {
+    const int expert = top_indices[pair];
+    if (expert >= 0 && expert < experts) atomicAdd(&count_s[expert], 1);
+  }
+  __syncthreads();
+  // (2)
+  const int tiles = thread < experts ? TilesOf(count_s[thread], tile_shift) : 0;
+  int tile_end = tiles;
+#pragma unroll
+  for (int offset = 1; offset < kWarpSize; offset *= 2) {
+    const int before = __shfl_up_sync(kFullWarpMask, tile_end, offset);
+    if (lane >= offset) tile_end += before;
+  }
+  if (lane == kWarpSize - 1) warp_total_s[warp] = tile_end;
+  __syncthreads();
+  for (int w = 0; w < warp; ++w) tile_end += warp_total_s[w];
+  tile_end_s[thread] = tile_end;
+  cursor_s[thread] = (tile_end - tiles) << tile_shift;
+  __syncthreads();
+  const int used = tile_end_s[kMaxExperts - 1];
+  // (3)
+  for (int pair = thread; pair < pairs; pair += kMaxExperts) {
+    const int expert = top_indices[pair];
+    if (expert < 0 || expert >= experts) continue;
+    const int row = atomicAdd(&cursor_s[expert], 1);
+    row_source[row] = pair / top_k;
+    row_self[row] = compact != 0 ? pair : row;
+    pair_row[pair] = compact != 0 ? pair : row;
+  }
+  // (4)
+  const int tile_rows = 1 << tile_shift;
+  const int padded = max_tiles << tile_shift;
+  for (int row = thread; row < padded; row += kMaxExperts) {
+    const int tile = row >> tile_shift;
+    const bool first_of_tile = (row & (tile_rows - 1)) == 0;
+    if (tile >= used) {
+      row_source[row] = -2;
+      row_self[row] = -2;
+      if (first_of_tile) tile_experts[tile] = -1;
+      continue;
+    }
+    // The first expert whose tiles end past the tile: the experts before it
+    // end at or before it (tile < used, so there is one).
+    int expert = 0;
+#pragma unroll
+    for (int step = kMaxExperts / 2; step > 0; step /= 2) {
+      if (tile_end_s[expert + step - 1] <= tile) expert += step;
+    }
+    const int count = count_s[expert];
+    const int i =
+        row - ((tile_end_s[expert] - TilesOf(count, tile_shift)) << tile_shift);
+    if (first_of_tile) tile_experts[tile] = expert;
+    if (i < count) continue;  // a pair's row
+    if (i / kLiteRtNvidiaGroupedGemmBlockRows *
+            kLiteRtNvidiaGroupedGemmBlockRows <
+        count) {
+      row_source[row] = -1;
+      row_self[row] = compact != 0 ? -1 : row;
+    } else {
+      row_source[row] = -2;
+      row_self[row] = -2;
+    }
+  }
+}
+
 // out[r][o] = sum_j top_weights[r][j] * per_expert_scale[e_j] *
 // down[pair_row[r * top_k + j]][o], as BF16.
 __global__ void MoeGatherCombineKernel(
@@ -2420,12 +2560,109 @@ __global__ void MoeGatherCombineKernel(
   output[static_cast<size_t>(row) * model_dim + o] = __float2bfloat16_rn(sum);
 }
 
+// MoeGatherCombineKernel a token a block (grid (rows)) and eight columns a
+// thread. The block's first top_k threads stage the token's slots once: the
+// slot's weight times its expert's scale, rounded as that kernel's product,
+// and its row of `down`, or -1 for a pair of no expert. A thread then takes
+// eight columns of each slot's row in one 16-byte load and stores its eight
+// sums in one: each sum starts at 0.0f and takes the slots in ascending order
+// by fmaf, so the bits are that kernel's from an eighth of the blocks and
+// loads. `down` and `output` are aligned to 16 bytes, which the launch
+// checks; their rows then are (model_dim is a multiple of 32).
+constexpr int kCombineVecThreads = 256;
+
+__global__ void __launch_bounds__(kCombineVecThreads)
+    MoeGatherCombineVecKernel(const __nv_bfloat16* __restrict__ down,
+                              const int32_t* __restrict__ pair_row,
+                              const int32_t* __restrict__ top_indices,
+                              const float* __restrict__ top_weights,
+                              const float* __restrict__ per_expert_scale,
+                              int top_k, int experts, int model_dim,
+                              __nv_bfloat16* __restrict__ output) {
+  __shared__ float weight_s[kMaxTopK];
+  __shared__ int32_t row_s[kMaxTopK];
+  const int row = blockIdx.x;
+  if (threadIdx.x < top_k) {
+    const int pair = row * top_k + threadIdx.x;
+    const int expert = top_indices[pair];
+    const bool routed = expert >= 0 && expert < experts;
+    weight_s[threadIdx.x] =
+        routed ? __fmul_rn(top_weights[pair], per_expert_scale[expert]) : 0.0f;
+    row_s[threadIdx.x] = routed ? pair_row[pair] : -1;
+  }
+  __syncthreads();
+  __nv_bfloat16* out = output + static_cast<size_t>(row) * model_dim;
+  for (int o = 8 * threadIdx.x; o < model_dim; o += 8 * kCombineVecThreads) {
+    float sums[8] = {};
+    for (int j = 0; j < top_k; ++j) {
+      const int source = row_s[j];
+      if (source < 0) continue;
+      const float weight = weight_s[j];
+      float2 pairs[4];
+      LoadPairs<__nv_bfloat16>(
+          down + static_cast<size_t>(source) * model_dim + o, pairs);
+#pragma unroll
+      for (int n = 0; n < 4; ++n) {
+        sums[2 * n] = fmaf(weight, pairs[n].x, sums[2 * n]);
+        sums[2 * n + 1] = fmaf(weight, pairs[n].y, sums[2 * n + 1]);
+      }
+    }
+    uint32_t words[4];
+#pragma unroll
+    for (int n = 0; n < 4; ++n) {
+      const uint32_t low =
+          __bfloat16_as_ushort(__float2bfloat16_rn(sums[2 * n]));
+      const uint32_t high =
+          __bfloat16_as_ushort(__float2bfloat16_rn(sums[2 * n + 1]));
+      words[n] = low | (high << 16);
+    }
+    *reinterpret_cast<uint4*>(out + o) =
+        make_uint4(words[0], words[1], words[2], words[3]);
+  }
+}
+
 // The most padded rows a tiling can take: every pair plus up to kGemmTile - 1
 // padding rows per expert, in whole tiles.
 int MaxPaddedRows(const LiteRtNvidiaMoeShape& shape) {
   const int64_t pairs = static_cast<int64_t>(shape.rows) * shape.top_k;
   const int64_t tiles = (pairs + kGemmTile - 1) / kGemmTile + shape.experts;
   return static_cast<int>(tiles * kGemmTile);
+}
+
+// A prefill launch's tiling of the routed pairs, and how it routes them.
+struct PrefillPlan {
+  // log2 of the rows of an expert's tile: 6 for device-resident weights with
+  // row gating, 7 otherwise (kGemmTile).
+  int tile_shift = 7;
+  // The tiles the launches cover: the largest tiling.
+  int max_tiles = 0;
+  // MoeRouteTileKernel instead of the memset and the five routing kernels.
+  bool fused_route = false;
+};
+
+PrefillPlan PlanPrefill(const LiteRtNvidiaMoeShape& shape,
+                        const LiteRtNvidiaMoeArena& arena) {
+  PrefillPlan plan;
+  const int pairs = shape.rows * shape.top_k;
+  const bool tile_64 = arena.host_memory == 0 && PrefillRowGatingEnabled();
+  const int tile_rows = tile_64 ? kLiteRtNvidiaGroupedGemmBlockRows : kGemmTile;
+  int raw_tiles = (pairs + tile_rows - 1) / tile_rows + shape.experts;
+  if (tile_64 && (raw_tiles & 1)) {
+    ++raw_tiles;  // keeps padded a multiple of kGemmTile (128) for Supports()
+  }
+  plan.tile_shift = tile_64 ? 6 : 7;
+  plan.max_tiles = raw_tiles;
+  plan.fused_route =
+      MoePrefillFusedRouteEnabled() && pairs <= kFusedRouteMaxPairs;
+  return plan;
+}
+
+// Whether the prefill's combine takes MoeGatherCombineVecKernel: its 16-byte
+// loads of `down` and stores to `output` are aligned.
+bool VectorCombines(const void* down, const void* output) {
+  const uintptr_t addresses = reinterpret_cast<uintptr_t>(down) |
+                              reinterpret_cast<uintptr_t>(output);
+  return MoeCombineVectorEnabled() && addresses % 16 == 0;
 }
 
 size_t RoundUp256(size_t bytes) { return (bytes + 255) / 256 * 256; }
@@ -2867,13 +3104,10 @@ cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
     return cudaPeekAtLastError();
   }
   const int pairs = shape.rows * shape.top_k;
-  const bool tile_64 = arena.host_memory == 0 && PrefillRowGatingEnabled();
-  const int tile_rows = tile_64 ? kLiteRtNvidiaGroupedGemmBlockRows : kGemmTile;
-  int raw_tiles = (pairs + tile_rows - 1) / tile_rows + shape.experts;
-  if (tile_64 && (raw_tiles & 1)) {
-    ++raw_tiles;  // keeps padded a multiple of kGemmTile (128) for Supports()
-  }
-  const int max_tiles = raw_tiles;
+  const PrefillPlan prefill = PlanPrefill(shape, arena);
+  const int tile_shift = prefill.tile_shift;
+  const int tile_rows = 1 << tile_shift;
+  const int max_tiles = prefill.max_tiles;
   const int padded = max_tiles * tile_rows;
   int32_t* counts = reinterpret_cast<int32_t*>(workspace + w.counts);
   int32_t* offsets = reinterpret_cast<int32_t*>(workspace + w.offsets);
@@ -2892,17 +3126,6 @@ cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
       reinterpret_cast<__nv_bfloat16*>(workspace + w.gemm_hidden);
   void* scaled_hidden = workspace + w.scaled_hidden;
   auto* down = reinterpret_cast<__nv_bfloat16*>(scaled_x);  // after GEMM 1
-  cudaError_t status =
-      cudaMemsetAsync(counts, 0, shape.experts * sizeof(int32_t), stream);
-  if (status != cudaSuccess) return status;
-  constexpr int kRouteThreads = 256;
-  const int route_blocks = (pairs + kRouteThreads - 1) / kRouteThreads;
-  MoeCountKernel<<<route_blocks, kRouteThreads, 0, stream>>>(
-      top_indices, pairs, shape.experts, counts);
-  MoeScanKernel<<<1, kMaxExperts, 0, stream>>>(counts, shape.experts, offsets,
-                                               cursors);
-  MoeFillKernel<<<route_blocks, kRouteThreads, 0, stream>>>(
-      top_indices, pairs, shape.experts, cursors, grouped);
   // With shape.unique_rows nothing is held by padded row but the routing
   // tables: each token's row is normed and scaled once and the gate and up
   // GEMM gathers it for each expert the token routes to; that GEMM's output,
@@ -2916,13 +3139,31 @@ cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
   // reach the same products either way, so the output is the same bit for
   // bit.
   const bool unique_rows = shape.unique_rows != 0;
-  const int tile_shift = tile_64 ? 6 : 7;
-  MoeTileScanKernel<<<1, kMaxExperts, 0, stream>>>(counts, shape.experts,
-                                                   tile_shift, tile_offsets);
-  MoeTileFillKernel<<<shape.experts + 1, tile_rows, 0, stream>>>(
-      counts, offsets, grouped, tile_offsets, shape.experts, shape.top_k,
-      max_tiles, tile_shift, unique_rows ? 1 : 0, tile_experts, row_source,
-      row_self, pair_row);
+  cudaError_t status = cudaSuccess;
+  if (prefill.fused_route) {
+    // The routing tables from one kernel.
+    MoeRouteTileKernel<<<1, kMaxExperts, 0, stream>>>(
+        top_indices, pairs, shape.experts, shape.top_k, max_tiles, tile_shift,
+        unique_rows ? 1 : 0, tile_experts, row_source, row_self, pair_row);
+  } else {
+    status =
+        cudaMemsetAsync(counts, 0, shape.experts * sizeof(int32_t), stream);
+    if (status != cudaSuccess) return status;
+    constexpr int kRouteThreads = 256;
+    const int route_blocks = (pairs + kRouteThreads - 1) / kRouteThreads;
+    MoeCountKernel<<<route_blocks, kRouteThreads, 0, stream>>>(
+        top_indices, pairs, shape.experts, counts);
+    MoeScanKernel<<<1, kMaxExperts, 0, stream>>>(counts, shape.experts,
+                                                 offsets, cursors);
+    MoeFillKernel<<<route_blocks, kRouteThreads, 0, stream>>>(
+        top_indices, pairs, shape.experts, cursors, grouped);
+    MoeTileScanKernel<<<1, kMaxExperts, 0, stream>>>(counts, shape.experts,
+                                                     tile_shift, tile_offsets);
+    MoeTileFillKernel<<<shape.experts + 1, tile_rows, 0, stream>>>(
+        counts, offsets, grouped, tile_offsets, shape.experts, shape.top_k,
+        max_tiles, tile_shift, unique_rows ? 1 : 0, tile_experts, row_source,
+        row_self, pair_row);
+  }
   status = cudaPeekAtLastError();
   if (status != cudaSuccess) return status;
   // Gate and up as one gated GEMM over the gathered, scaled (and normed)
@@ -3026,6 +3267,12 @@ cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
     return LaunchBlockEpilogue<true>(shape, *block, nullptr, down, pair_row,
                                      top_indices, top_weights, per_expert_scale,
                                      output, stream);
+  }
+  if (VectorCombines(down, output)) {
+    MoeGatherCombineVecKernel<<<shape.rows, kCombineVecThreads, 0, stream>>>(
+        down, pair_row, top_indices, top_weights, per_expert_scale,
+        shape.top_k, shape.experts, shape.model_dim, output);
+    return cudaPeekAtLastError();
   }
   constexpr int kCombineThreads = 256;
   MoeGatherCombineKernel<<<dim3((shape.model_dim + kCombineThreads - 1) /
@@ -3662,6 +3909,43 @@ extern "C" void LiteRtNvidiaSetMoeDualSubTilesOverrideForTest(
     int32_t sub_tiles) {
   litert::nvidia::int4_block::g_moe_dual_sub_tiles_override.store(
       sub_tiles, std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaSetMoePrefillFusedRouteOverrideForTest(
+    int32_t mode) {
+  litert::nvidia::int4_block::g_moe_prefill_fused_route_override.store(
+      mode, std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaSetMoeCombineVectorOverrideForTest(int32_t mode) {
+  litert::nvidia::int4_block::g_moe_combine_vector_override.store(
+      mode, std::memory_order_relaxed);
+}
+
+extern "C" bool LiteRtNvidiaMoePrefillPlanForTest(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
+    const void* workspace, const void* output,
+    LiteRtNvidiaMoePrefillPlan* plan) {
+  using namespace litert::nvidia::int4_block;
+  if (!LiteRtNvidiaMoeSupports(shape) || arena == nullptr ||
+      workspace == nullptr || output == nullptr || plan == nullptr ||
+      shape->rows <= kLiteRtNvidiaInt4BlockGemvMaxRows) {
+    return false;
+  }
+  const MoeWorkspace w = LayoutWorkspace(*shape);
+  const PrefillPlan prefill = PlanPrefill(*shape, *arena);
+  plan->fused_route = prefill.fused_route ? 1 : 0;
+  plan->vector_combine =
+      VectorCombines(static_cast<const char*>(workspace) + w.scaled_x, output)
+          ? 1
+          : 0;
+  plan->tile_rows = 1 << prefill.tile_shift;
+  plan->max_tiles = prefill.max_tiles;
+  plan->tile_experts = w.tile_experts;
+  plan->row_source = w.row_source;
+  plan->row_self = w.row_self;
+  plan->pair_row = w.pair_row;
+  return true;
 }
 
 extern "C" void LiteRtNvidiaResetMoeDualOccupancyForTest(void) {

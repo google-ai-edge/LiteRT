@@ -15,6 +15,7 @@
 #ifndef THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_INT4_BLOCK_GEMV_H_
 #define THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_INT4_BLOCK_GEMV_H_
 
+#include <cstddef>
 #include <cstdint>
 
 #include "cuda_runtime_api.h"
@@ -328,5 +329,48 @@ extern "C" void LiteRtNvidiaResetMoeDualOccupancyForTest(void);
 extern "C" int32_t LiteRtNvidiaMoeDualHiddenSubTilesForTest(
     const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
     int32_t normed);
+
+// Test-only override for the prefill's one routing and tiling kernel
+// (LITERT_NVIDIA_MOE_PREFILL_FUSED_ROUTE; up to 65536 routed pairs): 0 forces
+// the memset and the five kernels it replaces, >0 forces the one kernel, <0
+// restores the environment setting (default on). The output bits do not
+// depend on it.
+extern "C" void LiteRtNvidiaSetMoePrefillFusedRouteOverrideForTest(
+    int32_t mode);
+
+// Test-only override for the prefill's gather-combine of eight columns a
+// thread (LITERT_NVIDIA_MOE_COMBINE_VECTOR), which a launch takes where the
+// workspace and the output are aligned to 16 bytes: 0 forces the kernel of a
+// column a thread, >0 allows the vectorized one, <0 restores the environment
+// setting (default on). The output bits do not depend on it.
+extern "C" void LiteRtNvidiaSetMoeCombineVectorOverrideForTest(int32_t mode);
+
+// Test-only: how a prefill launch (rows above
+// kLiteRtNvidiaInt4BlockGemvMaxRows) routes and combines, and where its
+// workspace holds the routing tables its GEMMs and its combine read.
+struct LiteRtNvidiaMoePrefillPlan {
+  int32_t fused_route;     // nonzero: the one routing and tiling kernel
+  int32_t vector_combine;  // nonzero: the vectorized gather-combine
+  int32_t tile_rows;       // the rows of an expert's tile: 64 or 128
+  int32_t max_tiles;       // the tiles the tables cover
+  // Byte offsets in the workspace of the int32_t tables.
+  size_t tile_experts;  // [max_tiles] a tile's expert, -1 unused
+  size_t row_source;    // [max_tiles * tile_rows] a row's token; -1 a zero
+                        // row, -2 unused
+  size_t row_self;      // [max_tiles * tile_rows] the row (with unique_rows
+                        // its pair); -1 a zero row's with unique_rows, -2
+                        // unused
+  size_t pair_row;      // [rows * top_k] a routed pair's row (with
+                        // unique_rows the pair)
+};
+
+// Test-only: fills `plan` for a launch of `shape` over `arena` with that
+// workspace and output (LiteRtNvidiaLaunchMoeInt4Block and the logits
+// launches). False for a shape that is not a prefill's or that no launch
+// takes.
+extern "C" bool LiteRtNvidiaMoePrefillPlanForTest(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
+    const void* workspace, const void* output,
+    LiteRtNvidiaMoePrefillPlan* plan);
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_INT4_BLOCK_GEMV_H_
