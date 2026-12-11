@@ -140,12 +140,14 @@ extern "C" cudaError_t LiteRtNvidiaLaunchFusedGatedDeltaBlockSplit(
     const float* mask, void* out, float* new_conv_state, float* new_state,
     void* workspace, cudaStream_t stream);
 
-// A fused launch of a chunk of several rows computes the rows around the
-// update either a block per row of a head or, with the rows kernels, a warp
-// per segment of a head's rows: the same bits, and the same launches of a
-// captured graph. For tests: 1, never the rows kernels; 2, the rows kernels
-// for every chunk of several rows; anything else (the default), the launch's
-// own choice by the row count.
+// A fused launch of a chunk of several rows computes its prologue either a
+// block per row of a head or, with the rows kernel, a warp per segment of a
+// head's rows, and its epilogue a block per row (or, when forced for tests,
+// with the epilogue rows kernel): the same bits, and the same launches of a
+// captured graph. For tests: 1, never the rows kernels; 2, the prologue rows
+// kernel for every chunk of several rows; 3, both prologue and epilogue rows
+// kernels for every chunk of several rows; anything else (the default), the
+// launch's own choice (prologue rows kernel by row count, per-row epilogue).
 extern "C" void LiteRtNvidiaSetGatedDeltaBlockRowsKernelsForTest(int32_t mode);
 
 // The rows a warp of the rows kernels takes one after another (a segment),

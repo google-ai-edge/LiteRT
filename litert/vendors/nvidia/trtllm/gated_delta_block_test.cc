@@ -1053,6 +1053,7 @@ TEST(FusedGatedDeltaBlockTest,
 constexpr int32_t kRowsAuto = 0;
 constexpr int32_t kRowsOff = 1;
 constexpr int32_t kRowsOn = 2;
+constexpr int32_t kRowsAll = 3;
 
 // Restores the launch's own choice of its kernels at scope exit.
 struct RestoreRowsKernels {
@@ -1336,15 +1337,17 @@ TEST(FusedGatedDeltaBlockTest, RowsKernelsMatchPerRowKernelsBitForBit) {
     ASSERT_TRUE(LiteRtNvidiaFusedGatedDeltaBlockSplitSupports(&sp));
     const FusedResults per_row = RunFused(sp, c, in_place, kRowsOff);
     const FusedResults rows = RunFused(sp, c, in_place, kRowsOn);
+    const FusedResults all_rows = RunFused(sp, c, in_place, kRowsAll);
     const FusedResults chosen = RunFused(sp, c, in_place, kRowsAuto);
     ASSERT_NO_FATAL_FAILURE(ExpectSameFusedResults(rows, per_row));
+    ASSERT_NO_FATAL_FAILURE(ExpectSameFusedResults(all_rows, per_row));
     ASSERT_NO_FATAL_FAILURE(ExpectSameFusedResults(chosen, per_row));
     // Nor do the bits depend on the rows a warp takes: one, a count that
     // divides no chunk here, and more than the default.
     for (const int32_t segment : {1, 5, 32}) {
       SCOPED_TRACE(::testing::Message() << "segment=" << segment);
       LiteRtNvidiaSetGatedDeltaBlockRowsSegmentForTest(segment);
-      const FusedResults segmented = RunFused(sp, c, in_place, kRowsOn);
+      const FusedResults segmented = RunFused(sp, c, in_place, kRowsAll);
       LiteRtNvidiaSetGatedDeltaBlockRowsSegmentForTest(0);
       ASSERT_NO_FATAL_FAILURE(ExpectSameFusedResults(segmented, per_row));
     }
@@ -1380,7 +1383,7 @@ TEST(FusedGatedDeltaBlockTest, RowsKernelsCaptureAsFourNodesAndReplay) {
   cudaStream_t stream = nullptr;
   ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
             cudaSuccess);
-  for (const int32_t rows_mode : {kRowsOn, kRowsOff}) {
+  for (const int32_t rows_mode : {kRowsAuto, kRowsOn, kRowsAll, kRowsOff}) {
     for (const cudaStreamCaptureMode capture_mode :
          {cudaStreamCaptureModeThreadLocal, cudaStreamCaptureModeGlobal}) {
       SCOPED_TRACE(::testing::Message()

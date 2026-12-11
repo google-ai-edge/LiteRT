@@ -47,8 +47,10 @@ constexpr int kMaxKeyElemsPerLane = 8;
 // The fewest rows of a chunk that takes the rows kernels.
 constexpr int kRowsKernelMinTokens = 16;
 
-// LiteRtNvidiaSetGatedDeltaBlockRowsKernelsForTest: 1 never, 2 for every chunk
-// of several rows, anything else by kRowsKernelMinTokens.
+// LiteRtNvidiaSetGatedDeltaBlockRowsKernelsForTest: 1 never, 2 prologue rows
+// kernel for every chunk of several rows, 3 both prologue and epilogue rows
+// kernels for every chunk of several rows, anything else (the default) prologue
+// rows kernel by kRowsKernelMinTokens with the per-row epilogue.
 std::atomic<int32_t> g_rows_kernels_for_test{0};
 
 // LiteRtNvidiaSetGatedDeltaBlockRowsSegmentForTest: the rows of a segment of
@@ -61,12 +63,20 @@ int32_t RowsSegmentTokens() {
   return tokens >= 1 ? tokens : kSegmentTokens;
 }
 
-// Whether a fused launch of `tokens` rows takes the rows kernels: a function
-// of the row count alone.
-bool TakesRowsKernels(int32_t tokens) {
+// Whether a fused launch of `tokens` rows takes the prologue rows kernel: a
+// function of the row count alone.
+bool TakesPrologueRowsKernel(int32_t tokens) {
   const int32_t mode = g_rows_kernels_for_test.load(std::memory_order_relaxed);
   if (mode == 1) return false;
-  return tokens >= (mode == 2 ? 2 : kRowsKernelMinTokens);
+  return tokens >= (mode == 2 || mode == 3 ? 2 : kRowsKernelMinTokens);
+}
+
+// The epilogue streams o, z and out with little arithmetic; a block per row
+// keeps more warps in flight and spreads the conv_state tail across four times
+// as many threads, so the epilogue rows kernel is kept for test parity only.
+bool TakesEpilogueRowsKernel(int32_t tokens) {
+  return g_rows_kernels_for_test.load(std::memory_order_relaxed) == 3 &&
+         tokens >= 2;
 }
 
 struct Workspace {
@@ -840,7 +850,8 @@ extern "C" cudaError_t LiteRtNvidiaLaunchFusedGatedDeltaBlockSplit(
   const auto* typed_conv_proj = static_cast<const __nv_bfloat16*>(conv_proj);
   const auto* typed_zba_proj = static_cast<const __nv_bfloat16*>(zba_proj);
   const dim3 prologue_grid(bp.tokens, 2 * bp.key_heads + bp.value_heads);
-  const bool rows_kernels = TakesRowsKernels(bp.tokens);
+  const bool prologue_rows = TakesPrologueRowsKernel(bp.tokens);
+  const bool epilogue_rows = TakesEpilogueRowsKernel(bp.tokens);
   const int32_t segment_tokens = RowsSegmentTokens();
   const int32_t segments = (bp.tokens + segment_tokens - 1) / segment_tokens;
   const int32_t* valid_out = nullptr;
@@ -860,7 +871,7 @@ extern "C" cudaError_t LiteRtNvidiaLaunchFusedGatedDeltaBlockSplit(
   } else {
     int32_t* valid =
         mask != nullptr ? reinterpret_cast<int32_t*>(base + w.valid) : nullptr;
-    if (rows_kernels) {
+    if (prologue_rows) {
       const dim3 rows_grid(segments, 2 * bp.key_heads + bp.value_heads);
       FusedPrologueRowsKernel<<<rows_grid, kRowsThreads, 0, stream>>>(
           typed_conv_proj, typed_zba_proj, conv_state, conv_weight, a_log,
@@ -884,7 +895,7 @@ extern "C" cudaError_t LiteRtNvidiaLaunchFusedGatedDeltaBlockSplit(
     FusedEpilogueKernel<false, 1><<<epilogue_grid, kThreads, 0, stream>>>(
         o, typed_conv_proj, typed_zba_proj, conv_state, norm_weight, valid_len,
         mask, p, static_cast<__nv_bfloat16*>(out), new_conv_state);
-  } else if (rows_kernels) {
+  } else if (epilogue_rows) {
     const dim3 rows_grid(segments, bp.value_heads);
     if (p.taps <= 8) {
       FusedEpilogueRowsKernel<8><<<rows_grid, kRowsThreads, 0, stream>>>(
