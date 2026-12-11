@@ -32,6 +32,7 @@ limitations under the License.
 #include <variant>
 #include <vector>
 
+#include "absl/algorithm/container.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
@@ -513,9 +514,18 @@ absl::Status ModelFactory::Build() {
                 DebugInfo(tensor)));
           }
           // Block quantization scales and zero points are passed as tensors.
-          std::vector<fp16_t> scales_f16(bwq->scales.begin(),
-                                         bwq->scales.end());
-          auto scale_buffer = OwningCpuBuffer::Copy<Type::kFP16>(scales_f16);
+          // Deduplicate scale buffers across subgraphs sharing the same
+          // quantized weight tensor. Key by Quantization::id() (monotonic,
+          // never reused) so released graphs cannot collide without retaining
+          // Quantization instances in ModelFactory.
+          std::shared_ptr<Buffer>& scale_buffer =
+              blockwise_scale_buffers_[tensor_info.quantization->id()];
+          if (!scale_buffer) {
+            auto allocated =
+                OwningCpuBuffer::Allocate<Type::kFP16>(bwq->scales.size());
+            absl::c_copy(bwq->scales, allocated->Span<fp16_t>().begin());
+            scale_buffer = std::move(allocated);
+          }
           auto [it, inserted] =
               buffers_.insert({scale_buffer, BufferSerializationInfo{}});
           if (inserted) {
