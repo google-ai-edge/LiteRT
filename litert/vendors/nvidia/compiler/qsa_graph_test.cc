@@ -1205,21 +1205,30 @@ class ScopedQsaFoldQueryCast {
 // odml.sparse_sdpa_transposed is folded into QsaAttentionPlugin, eliminating
 // the Cast layer while matching the unfolded graph's output bit for bit.
 TEST(QsaGraphTest, FoldsBf16QueryCastIntoQsaAttentionBitForBit) {
+  enum class QueryChain {
+    kSingleCast,       // qkv_norm_rope -> CAST(cast_target)
+    kCastThenReshape,  // qkv_norm_rope -> CAST(cast_target) -> RESHAPE
+  };
   struct Scenario {
     const char* name;
     int tokens;
     bool int8_caches;
     LiteRtElementType cast_target;
     const char* fp16_activations_env;
+    QueryChain chain;
+    nvinfer1::DataType expected_out_dt;
   };
   const std::vector<Scenario> scenarios = {
-      {"decode_bf16_to_fp16_int8", 1, true, kLiteRtElementTypeFloat16, "bf16"},
-      {"prefill_bf16_to_fp16_int8", 16, true, kLiteRtElementTypeFloat16,
-       "bf16"},
+      {"decode_bf16_to_fp16_int8", 1, true, kLiteRtElementTypeFloat16, "bf16",
+       QueryChain::kSingleCast, nvinfer1::DataType::kHALF},
+      {"prefill_bf16_to_fp16_int8", 16, true, kLiteRtElementTypeFloat16, "bf16",
+       QueryChain::kSingleCast, nvinfer1::DataType::kHALF},
       {"decode_bf16_to_fp32_fp16cache", 1, false, kLiteRtElementTypeFloat32,
-       "0"},
+       "0", QueryChain::kSingleCast, nvinfer1::DataType::kFLOAT},
       {"prefill_bf16_to_fp32_fp16cache", 16, false, kLiteRtElementTypeFloat32,
-       "0"},
+       "0", QueryChain::kSingleCast, nvinfer1::DataType::kFLOAT},
+      {"prefill_bf16_cast_reshape_int8", 16, true, kLiteRtElementTypeFloat16,
+       "bf16", QueryChain::kCastThenReshape, nvinfer1::DataType::kHALF},
   };
 
   for (const Scenario& sc : scenarios) {
@@ -1286,9 +1295,28 @@ TEST(QsaGraphTest, FoldsBf16QueryCastIntoQsaAttentionBitForBit) {
                     {&x, &positions, &q_scale_t, &k_scale_t},
                     {&q_rope, &k_rope, &v_rope});
 
-    auto& q_cast = graph.Tensor("q_cast", sc.cast_target,
-                                {1, kQueryHeads, sc.tokens, kDepth});
-    graph.Op(kLiteRtOpCodeTflCast, {&q_rope}, {&q_cast});
+    LiteRtTensorT* q_for_sdpa = nullptr;
+    if (sc.chain == QueryChain::kSingleCast) {
+      auto& q_cast = graph.Tensor("q_cast", sc.cast_target,
+                                  {1, kQueryHeads, sc.tokens, kDepth});
+      graph.Op(kLiteRtOpCodeTflCast, {&q_rope}, {&q_cast});
+      q_for_sdpa = &q_cast;
+    } else {
+      auto& q_cast = graph.Tensor("q_cast", sc.cast_target,
+                                  {1, kQueryHeads, sc.tokens, kDepth});
+      graph.Op(kLiteRtOpCodeTflCast, {&q_rope}, {&q_cast});
+      const std::array<int32_t, 4> shape_vals = {1, kQueryHeads, sc.tokens,
+                                                 kDepth};
+      auto& shape_t = graph.Tensor("q_shape", i32, {4});
+      SetWeightsFromUnownedBuffer(
+          shape_t.Weights(),
+          litert::BufferRef<uint8_t>(shape_vals.data(),
+                                     shape_vals.size() * sizeof(int32_t)));
+      auto& q_reshaped = graph.Tensor("q_reshaped", sc.cast_target,
+                                      {1, kQueryHeads, sc.tokens, kDepth});
+      graph.Op(kLiteRtOpCodeTflReshape, {&q_cast, &shape_t}, {&q_reshaped});
+      q_for_sdpa = &q_reshaped;
+    }
 
     auto& attention = graph.Tensor("attention", sc.cast_target,
                                    {1, sc.tokens, kQueryHeads, kDepth});
@@ -1300,7 +1328,8 @@ TEST(QsaGraphTest, FoldsBf16QueryCastIntoQsaAttentionBitForBit) {
                       attributes->Float("scale", kAttentionScale);
                       attributes->Int("v_ts_idx", 3);
                     },
-                    {&q_cast, &k_cache, &v_cache, &topk, &mask}, {&attention});
+                    {q_for_sdpa, &k_cache, &v_cache, &topk, &mask},
+                    {&attention});
     graph.Output(attention);
 
     const litert::compiler::Subgraph subgraph(LrtGetCompilerContext(),
@@ -1333,12 +1362,8 @@ TEST(QsaGraphTest, FoldsBf16QueryCastIntoQsaAttentionBitForBit) {
           runtime->deserializeCudaEngine(res.engine.data(), res.engine.size()));
       EXPECT_NE(engine, nullptr);
       *nb_layers_out = engine->getNbLayers();
-      const nvinfer1::DataType expected_out_dt =
-          sc.cast_target == kLiteRtElementTypeFloat16
-              ? nvinfer1::DataType::kHALF
-              : nvinfer1::DataType::kFLOAT;
       EXPECT_EQ(engine->getTensorDataType(res.output_names[0].c_str()),
-                expected_out_dt);
+                sc.expected_out_dt);
       std::unique_ptr<nvinfer1::IEngineInspector> inspector(
           engine->createEngineInspector());
       *layers_out = inspector->getEngineInformation(
@@ -1402,7 +1427,7 @@ TEST(QsaGraphTest, FoldsBf16QueryCastIntoQsaAttentionBitForBit) {
         EXPECT_TRUE(ctx->setTensorAddress(res.input_names[i].c_str(), d_in[i]));
       }
       const size_t elem_bytes =
-          sc.cast_target == kLiteRtElementTypeFloat16 ? 2 : 4;
+          sc.expected_out_dt == nvinfer1::DataType::kFLOAT ? 4 : 2;
       const size_t out_bytes =
           static_cast<size_t>(sc.tokens) * kQueryHeads * kDepth * elem_bytes;
       void* d_out = nullptr;
