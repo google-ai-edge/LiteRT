@@ -1420,6 +1420,120 @@ TEST(Int2GemvTest, TimesSubbyteGemvShapes) {
       }
     }
 
+    // Forced-OPB sweep (1, 2 flat when eligible; 4, 8 looped) for wide-I FP32
+    // tiled INT4 shapes, warm and 256 MiB L2-evicted cold.
+    const FlatBenchCase opb_cases[] = {
+        {"[8192->256] int4 fp32_tiled", 8192, 256, 4,
+         kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8, 32},
+        {"[8192->2048] int4 fp32_tiled", 8192, 2048, 4,
+         kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8, 32},
+    };
+    std::printf(
+        "opb dynamic-INT8 group GEMV [%s, %d SMs] (us, warm=mean/%d, "
+        "cold=median/%d with 256 MiB L2 evict):\n",
+        props.name, sm_count, kWarmIters, kColdIters);
+    for (const FlatBenchCase& oc : opb_cases) {
+      std::vector<float> h_act(oc.input_size);
+      for (float& v : h_act) {
+        v = 0.25f + rng.Next() * 1.5f;
+      }
+      CudaAllocation d_act = AllocateCuda(h_act.size() * sizeof(float));
+      ASSERT_EQ(
+          cudaMemcpy(d_act.get(), h_act.data(), h_act.size() * sizeof(float),
+                     cudaMemcpyHostToDevice),
+          cudaSuccess);
+      const int padded_tiles =
+          (oc.num_tiles + kLiteRtNvidiaSubbyteGemvTileRangePad - 1) &
+          ~(kLiteRtNvidiaSubbyteGemvTileRangePad - 1);
+      std::vector<float> h_ranges(static_cast<size_t>(padded_tiles) * 2, 0.0f);
+      for (int t = 0; t < oc.num_tiles; ++t) {
+        const int begin = t * oc.input_size / oc.num_tiles;
+        const int end = (t + 1) * oc.input_size / oc.num_tiles;
+        float mn = 0.0f;
+        float mx = 0.0f;
+        for (int k = begin; k < end; ++k) {
+          mn = std::fmin(mn, h_act[k]);
+          mx = std::fmax(mx, h_act[k]);
+        }
+        h_ranges[static_cast<size_t>(t) * 2 + 0] = mn;
+        h_ranges[static_cast<size_t>(t) * 2 + 1] = mx;
+      }
+      CudaAllocation d_ranges = AllocateCuda(h_ranges.size() * sizeof(float));
+      ASSERT_EQ(
+          cudaMemcpy(d_ranges.get(), h_ranges.data(),
+                     h_ranges.size() * sizeof(float), cudaMemcpyHostToDevice),
+          cudaSuccess);
+
+      const size_t w_bytes = static_cast<size_t>(oc.output_size) *
+                             oc.input_size * oc.bit_width / 8;
+      std::vector<uint8_t> h_w(w_bytes);
+      for (uint8_t& byte : h_w) {
+        byte = static_cast<uint8_t>(rng.state >> 24);
+        rng.Next();
+      }
+      std::vector<float> h_scales(oc.output_size);
+      for (float& s : h_scales) {
+        s = 0.004f + 0.003f * std::fabs(rng.Next());
+      }
+      CudaAllocation d_w = AllocateCuda(w_bytes);
+      CudaAllocation d_scales = AllocateCuda(h_scales.size() * sizeof(float));
+      const size_t out_bytes =
+          static_cast<size_t>(oc.output_size) * sizeof(uint16_t);
+      CudaAllocation d_out = AllocateCuda(out_bytes);
+      ASSERT_EQ(
+          cudaMemcpy(d_w.get(), h_w.data(), w_bytes, cudaMemcpyHostToDevice),
+          cudaSuccess);
+      ASSERT_EQ(
+          cudaMemcpy(d_scales.get(), h_scales.data(),
+                     h_scales.size() * sizeof(float), cudaMemcpyHostToDevice),
+          cudaSuccess);
+
+      LiteRtNvidiaSubbyteGemvGroupMember member = {};
+      member.activation = d_act.get();
+      member.tile_ranges = static_cast<const float*>(d_ranges.get());
+      member.num_tiles = oc.num_tiles;
+      member.act_mode = oc.act_mode;
+      member.packed_weights = static_cast<const uint8_t*>(d_w.get());
+      member.scales = d_scales.get();
+      member.output = d_out.get();
+      member.bit_width = oc.bit_width;
+      member.output_size = oc.output_size;
+      member.output_stride = oc.output_size;
+      member.output_offset = 0;
+      member.centered = 0;
+      member.output_fp32 = 0;
+
+      const auto launch = [&](cudaStream_t s) {
+        return LiteRtNvidiaLaunchBf16SubbyteGemvGroup(&member, 1, 1,
+                                                      oc.input_size, s);
+      };
+
+      std::vector<uint8_t> ref_out;
+      for (const int forced_opb : {1, 2, 4, 8}) {
+        const int blocks = (oc.output_size + forced_opb - 1) / forced_opb;
+        const bool want_flat = forced_opb <= 2 && blocks <= 256;
+        ScopedOutputsPerBlock opb_guard(forced_opb);
+        ScopedSubbyteGemvFlat flat_guard(want_flat ? 1 : 0);
+        const float warm_us = measure_warm(launch);
+        const float cold_us = measure_cold(launch);
+        std::vector<uint8_t> got(out_bytes);
+        ASSERT_EQ(cudaMemcpy(got.data(), d_out.get(), out_bytes,
+                             cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        if (ref_out.empty()) {
+          ref_out = std::move(got);
+        } else {
+          EXPECT_EQ(std::memcmp(got.data(), ref_out.data(), out_bytes), 0)
+              << oc.name << " opb=" << forced_opb;
+        }
+        std::printf(
+            "opb_dyn_gemv  %-28s opb=%d (%-6s, %4d blks)  warm=%6.2f us  "
+            "cold=%6.2f us\n",
+            oc.name, forced_opb, want_flat ? "flat" : "looped", blocks, warm_us,
+            cold_us);
+      }
+    }
+
     for (int i = 0; i < kColdIters; ++i) {
       EXPECT_EQ(cudaEventDestroy(cold_starts[i]), cudaSuccess);
       EXPECT_EQ(cudaEventDestroy(cold_stops[i]), cudaSuccess);
