@@ -479,5 +479,55 @@ TEST_F(TopKCandidatesCApiTest, TiledSwitchMatchesSingleBlockSelection) {
   LiteRtDispatchNvidiaTopKCandidatesDestroy(single_selector);
 }
 
+TEST_F(TopKCandidatesCApiTest, FusedTopKSwitchMatchesDirectAcrossShapes) {
+  std::mt19937 gen(20261212);
+  LiteRtDispatchNvidiaTopKCandidates direct_selector = nullptr;
+  LiteRtDispatchNvidiaTopKCandidates fused_selector = nullptr;
+  {
+    ScopedEnvVar off("LITERT_NVIDIA_DISPATCH_FUSED_TOPK", "0");
+    ASSERT_EQ(LiteRtDispatchNvidiaTopKCandidatesCreate(&direct_selector),
+              kLiteRtStatusOk);
+  }
+  {
+    ScopedEnvVar on("LITERT_NVIDIA_DISPATCH_FUSED_TOPK", "1");
+    ASSERT_EQ(LiteRtDispatchNvidiaTopKCandidatesCreate(&fused_selector),
+              kLiteRtStatusOk);
+  }
+
+  for (bool fp16 : {false, true}) {
+    for (int rows : {1, 5}) {
+      constexpr int kCount = 4096;
+      const std::vector<float> values =
+          RandomLogits(static_cast<size_t>(rows) * kCount, gen);
+      SetLogits(values, rows, fp16);
+      ASSERT_FALSE(HasFatalFailure());
+      for (int k : {1, 8, 64}) {
+        const size_t slots = static_cast<size_t>(rows) * k;
+        std::vector<int32_t> direct_ids(slots), fused_ids(slots);
+        std::vector<float> direct_vals(slots), fused_vals(slots);
+        std::vector<int32_t> direct_flags(rows), fused_flags(rows);
+        ASSERT_EQ(
+            LiteRtDispatchNvidiaTopKCandidatesSelect(
+                direct_selector, logits_.handle(), rows, kCount, k,
+                direct_ids.data(), direct_vals.data(), direct_flags.data()),
+            kLiteRtStatusOk);
+        ASSERT_EQ(LiteRtDispatchNvidiaTopKCandidatesSelect(
+                      fused_selector, logits_.handle(), rows, kCount, k,
+                      fused_ids.data(), fused_vals.data(), fused_flags.data()),
+                  kLiteRtStatusOk);
+        EXPECT_EQ(direct_ids, fused_ids)
+            << "fp16=" << fp16 << " rows=" << rows << " k=" << k;
+        EXPECT_EQ(direct_vals, fused_vals)
+            << "fp16=" << fp16 << " rows=" << rows << " k=" << k;
+        EXPECT_EQ(direct_flags, fused_flags)
+            << "fp16=" << fp16 << " rows=" << rows << " k=" << k;
+      }
+    }
+  }
+
+  LiteRtDispatchNvidiaTopKCandidatesDestroy(fused_selector);
+  LiteRtDispatchNvidiaTopKCandidatesDestroy(direct_selector);
+}
+
 }  // namespace
 }  // namespace litert::nvidia

@@ -91,6 +91,7 @@
 #include "litert/vendors/nvidia/decode_slots.h"
 #include "litert/vendors/nvidia/dispatch/aot_artifact.h"
 #include "litert/vendors/nvidia/dispatch/dispatch_profiler.h"
+#include "litert/vendors/nvidia/dispatch/fused_topk_registry.h"
 #include "litert/vendors/nvidia/dispatch/greedy_sampler_c_api.h"
 #include "litert/vendors/nvidia/dispatch/greedy_sampler_kernel.h"
 #include "litert/vendors/nvidia/dispatch/in_place_state.h"
@@ -1307,6 +1308,19 @@ bool FusedSamplingEnabled() {
   return enabled;
 }
 
+// Multi-row top-k candidate selection fused into the invocation that writes
+// the logits (fused_topk_registry.h). Read per selector context so tests can
+// toggle it in-process. LITERT_NVIDIA_DISPATCH_FUSED_TOPK=0 turns it off.
+bool FusedTopKEnabled() {
+  const char* value = std::getenv("LITERT_NVIDIA_DISPATCH_FUSED_TOPK");
+  return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
+}
+
+litert::nvidia::FusedTopKRegistry& GlobalFusedTopKRegistry() {
+  static auto* registry = new litert::nvidia::FusedTopKRegistry;
+  return *registry;
+}
+
 struct FusedGreedyEntry {
   NvidiaGreedySamplerContext* context = nullptr;
   size_t rows = 0;
@@ -1656,6 +1670,7 @@ LiteRtStatus DestroyCudaTensorBuffer(HwMemoryInfoPtr hw_memory_info) {
     // A sampler that still reads another view of the allocation registers
     // again on its next call.
     FusedGreedyRegistry::Get().ForgetRange(info->memory_handle, info->bytes);
+    GlobalFusedTopKRegistry().ForgetRange(info->memory_handle, info->bytes);
     DraftFeedRegistry::Get().ForgetRange(info->memory_handle, info->bytes);
   }
   LiteRtStatus status = kLiteRtStatusOk;
@@ -1738,6 +1753,8 @@ LiteRtStatus UnlockCudaTensorBuffer(HwMemoryInfoPtr hw_memory_info) {
       // of them can be fresh (a deferred write says so through host_dirty).
       FusedGreedyRegistry::Get().ForgetRange(info->memory_handle,
                                              std::max(info->bytes, copy_bytes));
+      GlobalFusedTopKRegistry().ForgetRange(info->memory_handle,
+                                            std::max(info->bytes, copy_bytes));
       status = CudaStatus(cudaMemcpy(info->memory_handle, info->host_cache,
                                      copy_bytes, cudaMemcpyHostToDevice),
                           "cudaMemcpy CUDA tensor buffer H2D unlock");
@@ -1763,6 +1780,7 @@ LiteRtStatus ClearCudaTensorBuffer(HwMemoryInfoPtr hw_memory_info) {
   // The device contents change without an invocation: no fused argmax of them
   // can be fresh.
   FusedGreedyRegistry::Get().ForgetRange(info->memory_handle, info->bytes);
+  GlobalFusedTopKRegistry().ForgetRange(info->memory_handle, info->bytes);
   // A runtime clears its states when a conversation starts over, while a
   // step the previous one ran ahead may still be writing them on its own
   // (non-blocking) stream: the zeros go in after every such write, or a
@@ -2203,10 +2221,13 @@ struct NvidiaTopKCandidatesContext {
   void* workspace = nullptr;
   size_t workspace_bytes = 0;
   bool tiled = false;
+  bool fused = false;
   // Candidate slots (rows * k) and row slots the buffers hold.
   size_t slots = 0;
   size_t row_slots = 0;
   uint64_t calls = 0;
+  uint64_t fused_taken = 0;
+  uint64_t fused_fallbacks = 0;
 };
 
 void FreeNvidiaTopKCandidatesBuffers(NvidiaTopKCandidatesContext* context) {
@@ -2234,6 +2255,7 @@ void DestroyNvidiaTopKCandidatesResources(
   if (context == nullptr) {
     return;
   }
+  GlobalFusedTopKRegistry().ForgetContext(context);
   int previous_device = -1;
   const bool restore_device = context->device >= 0 &&
                               cudaGetDevice(&previous_device) == cudaSuccess &&
@@ -2254,8 +2276,11 @@ void DestroyNvidiaTopKCandidatesResources(
   }
   if (context->calls > 0) {
     LITERT_LOG(LITERT_INFO,
-               "NVIDIA CUDA top-k candidate selection completed %llu calls",
-               static_cast<unsigned long long>(context->calls));
+               "NVIDIA CUDA top-k candidate selection completed %llu calls "
+               "(fused top-k: %llu taken, %llu fallbacks)",
+               static_cast<unsigned long long>(context->calls),
+               static_cast<unsigned long long>(context->fused_taken),
+               static_cast<unsigned long long>(context->fused_fallbacks));
   }
 }
 
@@ -2333,6 +2358,60 @@ LiteRtStatus EnsureNvidiaTopKCandidatesResources(
   return kLiteRtStatusOk;
 }
 
+// If a selector context registered multi-row top-k candidates for `device_ptr`,
+// enqueues the candidate kernel and its three D2H copies on `stream` before
+// the invocation synchronizes. A resource failure leaves the entry stale so
+// the selector falls back cleanly; a launch/copy failure is an invocation
+// error.
+Expected<void> EnqueueFusedTopK(
+    void* device_ptr, size_t output_bytes, bool step_feed_logits_port,
+    cudaStream_t stream,
+    std::vector<std::pair<const void*, const void*>>* enqueued) {
+  litert::nvidia::FusedTopKEntry entry;
+  if (device_ptr == nullptr ||
+      !GlobalFusedTopKRegistry().BeginEnqueue(
+          device_ptr, output_bytes, step_feed_logits_port,
+          LiteRtNvidiaTopKCandidatesMaxK(), &entry)) {
+    return {};
+  }
+  auto* context = static_cast<NvidiaTopKCandidatesContext*>(entry.context);
+  if (context == nullptr || !context->fused || context->device < 0) {
+    return {};
+  }
+  int current_device = -1;
+  if (cudaGetDevice(&current_device) != cudaSuccess ||
+      current_device != context->device) {
+    return {};
+  }
+  if (EnsureNvidiaTopKCandidatesResources(
+          context, context->device, entry.rows, entry.count,
+          static_cast<size_t>(entry.k)) != kLiteRtStatusOk) {
+    return {};
+  }
+  const cudaError_t launch_status = LaunchTopKCandidateRows(
+      device_ptr, entry.fp16, entry.rows, entry.count, entry.k,
+      context->device_ids, context->device_values, context->device_flags,
+      context->workspace, context->workspace_bytes, context->tiled, stream);
+  LITERT_RETURN_IF_ERROR(
+      CudaOk(launch_status, "Launch fused top-k candidates"));
+  const size_t slots = entry.rows * static_cast<size_t>(entry.k);
+  LITERT_RETURN_IF_ERROR(CudaOk(
+      cudaMemcpyAsync(context->host_ids, context->device_ids,
+                      slots * sizeof(int32_t), cudaMemcpyDeviceToHost, stream),
+      "cudaMemcpyAsync fused top-k candidate ids"));
+  LITERT_RETURN_IF_ERROR(CudaOk(
+      cudaMemcpyAsync(context->host_values, context->device_values,
+                      slots * sizeof(float), cudaMemcpyDeviceToHost, stream),
+      "cudaMemcpyAsync fused top-k candidate values"));
+  LITERT_RETURN_IF_ERROR(
+      CudaOk(cudaMemcpyAsync(context->host_flags, context->device_flags,
+                             entry.rows * sizeof(int32_t),
+                             cudaMemcpyDeviceToHost, stream),
+             "cudaMemcpyAsync fused top-k candidate flags"));
+  enqueued->emplace_back(device_ptr, context);
+  return {};
+}
+
 LiteRtStatus SelectNvidiaTopKCandidates(NvidiaTopKCandidatesContext* context,
                                         LiteRtTensorBuffer logits, size_t rows,
                                         size_t count, int32_t k, int32_t* ids,
@@ -2372,6 +2451,46 @@ LiteRtStatus SelectNvidiaTopKCandidates(NvidiaTopKCandidatesContext* context,
     ++context->calls;
     return kLiteRtStatusOk;
   }
+  const bool host_newer =
+      CudaTensorBufferRegistry::Get().AnyHostNewer(resolved.handle);
+  if (context->fused && !fed) {
+    const size_t slots = rows * static_cast<size_t>(k);
+    bool inconsistent = context->host_ids == nullptr ||
+                        context->host_values == nullptr ||
+                        context->host_flags == nullptr ||
+                        context->slots < slots || context->row_slots < rows;
+    if (!inconsistent) {
+      for (size_t row = 0; row < rows; ++row) {
+        if ((context->host_flags[row] &
+             kLiteRtNvidiaTopKCandidatesInconsistent) != 0) {
+          inconsistent = true;
+          break;
+        }
+      }
+    }
+    const litert::nvidia::FusedTopKTakeResult take =
+        GlobalFusedTopKRegistry().TakeFresh(resolved.device_logits, context,
+                                            rows, count, k, resolved.fp16,
+                                            host_newer, inconsistent);
+    if (take == litert::nvidia::FusedTopKTakeResult::kTaken) {
+      // The invocation that wrote these logits ran top-k selection and the
+      // three downloads on its stream before synchronizing.
+      std::copy_n(context->host_ids, slots, ids);
+      std::copy_n(context->host_values, slots, values);
+      for (size_t row = 0; row < rows; ++row) {
+        row_flags[row] =
+            (context->host_flags[row] & kLiteRtNvidiaTopKCandidatesNaN)
+                ? LITERT_DISPATCH_NVIDIA_TOPK_CANDIDATES_NAN
+                : 0;
+      }
+      ++context->calls;
+      ++context->fused_taken;
+      return kLiteRtStatusOk;
+    }
+    if (take == litert::nvidia::FusedTopKTakeResult::kFallback) {
+      ++context->fused_fallbacks;
+    }
+  }
   int previous_device = -1;
   LITERT_RETURN_IF_ERROR(CudaStatus(cudaGetDevice(&previous_device),
                                     "cudaGetDevice top-k candidates"));
@@ -2380,10 +2499,12 @@ LiteRtStatus SelectNvidiaTopKCandidates(NvidiaTopKCandidatesContext* context,
     LITERT_RETURN_IF_ERROR(CudaStatus(cudaSetDevice(resolved.device),
                                       "cudaSetDevice top-k candidates"));
   }
+  // A direct call is about to reuse or reallocate this context's host result
+  // buffers: any fresh fused entry this context held for another logits buffer
+  // is no longer valid.
+  GlobalFusedTopKRegistry().InvalidateContext(context);
   LiteRtStatus status = EnsureNvidiaTopKCandidatesResources(
       context, resolved.device, rows, count, static_cast<size_t>(k));
-  const bool host_newer =
-      CudaTensorBufferRegistry::Get().AnyHostNewer(resolved.handle);
   if (status == kLiteRtStatusOk && fed) {
     // The steps ahead overwrite the logits buffer on their own stream: the
     // reader waits for the newest, then puts the host's copy of the step's
@@ -2410,6 +2531,8 @@ LiteRtStatus SelectNvidiaTopKCandidates(NvidiaTopKCandidatesContext* context,
     if (status == kLiteRtStatusOk && host_newer) {
       FusedGreedyRegistry::Get().ForgetRange(resolved.handle,
                                              resolved.allocation_size);
+      GlobalFusedTopKRegistry().ForgetRange(resolved.handle,
+                                            resolved.allocation_size);
     }
   }
   if (status == kLiteRtStatusOk) {
@@ -2474,6 +2597,16 @@ LiteRtStatus SelectNvidiaTopKCandidates(NvidiaTopKCandidatesContext* context,
               : 0;
     }
     ++context->calls;
+    if (litert::nvidia::ShouldRegisterFusedTopK(context->fused, rows, fed)) {
+      litert::nvidia::FusedTopKEntry entry;
+      entry.context = context;
+      entry.rows = rows;
+      entry.count = count;
+      entry.k = k;
+      entry.fp16 = resolved.fp16;
+      entry.fresh = false;
+      GlobalFusedTopKRegistry().Register(resolved.device_logits, entry);
+    }
   }
   if (restore_device) {
     const LiteRtStatus restore_status =
@@ -2542,6 +2675,7 @@ LiteRtStatus SampleNvidiaGreedy(NvidiaGreedySamplerContext* context,
   }
   LiteRtStatus status =
       EnsureNvidiaGreedySamplerResources(context, resolved.device, count, rows);
+  const bool host_newer = CudaTensorBufferRegistry::Get().AnyHostNewer(handle);
   if (status == kLiteRtStatusOk && fed) {
     // The steps ahead overwrite the logits buffer on their own stream: the
     // reader waits for the newest, then puts the host's copy of the step's
@@ -2562,6 +2696,11 @@ LiteRtStatus SampleNvidiaGreedy(NvidiaGreedySamplerContext* context,
     // invocation read them.
     status = CudaTensorBufferRegistry::Get().Upload(handle, context->stream,
                                                     nullptr);
+    if (status == kLiteRtStatusOk && host_newer) {
+      // Upload cleared host_dirty, which the fused top-k path checks to decline
+      // pre-write candidates: forget any fused top-k entry for this buffer.
+      GlobalFusedTopKRegistry().ForgetRange(handle, resolved.allocation_size);
+    }
   }
   if (status == kLiteRtStatusOk) {
     // Every row in one launch pair; only the small ID array is copied back.
@@ -4849,6 +4988,9 @@ class LiteRtDispatchInvocationContextT {
         // The invocation overwrites the buffer, host writes included.
         CudaTensorBufferRegistry::Get().Discard(record->cuda_handle);
       }
+      if (record->device_ptr != nullptr) {
+        GlobalFusedTopKRegistry().Invalidate(record->device_ptr);
+      }
       if (bytecode_.output_names[i].empty()) {
         // The external W2 vocabulary head writes this LiteRT output after the
         // TensorRT-RTX prefix, so it has no TensorRT engine binding.
@@ -5003,6 +5145,24 @@ class LiteRtDispatchInvocationContextT {
       }
     }
 
+    // Multi-row top-k candidates of the logits a selector reads, on this
+    // stream before synchronization (FusedTopKRegistry). Skipped on the step
+    // feed's logits port while the feed runs (StepHandoff serves single-row).
+    std::vector<std::pair<const void*, const void*>> fused_topk_logits;
+    const bool step_feed_active =
+        feed_.enabled && !feed_.stopped && bytecode_.step_feed.has_value();
+    const size_t step_feed_logits_port =
+        step_feed_active ? bytecode_.step_feed->logits_output_port
+                         : std::numeric_limits<size_t>::max();
+    for (int i = 0; i < static_cast<int>(output_handles_.size()); ++i) {
+      LITERT_ASSIGN_OR_RETURN(auto* record,
+                              device_context_->GetRecord(output_handles_[i]));
+      LITERT_RETURN_IF_ERROR(EnqueueFusedTopK(
+          record->device_ptr, record->size,
+          step_feed_active && static_cast<size_t>(i) == step_feed_logits_port,
+          stream_, &fused_topk_logits));
+    }
+
     LITERT_RETURN_IF_ERROR(EnqueueFeedToken(0, nullptr));
     // The prefetch of this step's logits lands in their pinned host copy,
     // which the steps ahead will need current: made before the prefetch,
@@ -5025,6 +5185,9 @@ class LiteRtDispatchInvocationContextT {
     if (slot_group_) slot_group_->Completed(this);
     for (const void* logits : fused_logits) {
       FusedGreedyRegistry::Get().SetFresh(logits, true);
+    }
+    for (const auto& [logits, context] : fused_topk_logits) {
+      GlobalFusedTopKRegistry().MarkFresh(logits, context);
     }
     MarkPrefetched();
     // The feed selected this step's token, or not: the handoff is published
@@ -9925,6 +10088,7 @@ extern "C" LiteRtStatus LiteRtDispatchNvidiaTopKCandidatesCreate(
   }
   context->runtime_context = static_runtime_context;
   context->tiled = TiledTopKEnabled();
+  context->fused = FusedTopKEnabled();
   *selector = context;
   return kLiteRtStatusOk;
 }
