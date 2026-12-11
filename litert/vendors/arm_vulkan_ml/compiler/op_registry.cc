@@ -344,6 +344,9 @@ const std::vector<OperationRegistration>& GetOperationRegistrations() {
                     "Compile-time mathematical TABLE; non-positive Log/Rsqrt "
                     "clamped; GELU exact/approximate"});
     }
+    extend(OP(Rsqrt), {i16, i16, R::kGeneral,
+                       "Symmetric INT16; matching shapes; interpolated TABLE "
+                       "with non-positive samples clamped"});
     extend(OP(Mean), {i8, i8, R::kDecomposed,
                       "Constant nonempty axes; keep_dims true/false; scalar "
                       "outputs; proven INT32 sum/rescale ranges"});
