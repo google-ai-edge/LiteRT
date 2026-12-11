@@ -64,7 +64,7 @@ void Tokenize(std::istream* input, TokenProcessor* processor) {
           issue_delim(*it);
         } else if (is_quote(*it)) {
           start_quoted_token();
-        } else if (!isspace(*it)) {
+        } else if (!isspace(static_cast<unsigned char>(*it))) {
           start_token(*it);
         }
         break;
@@ -75,7 +75,7 @@ void Tokenize(std::istream* input, TokenProcessor* processor) {
         } else if (is_quote(*it)) {
           issue_token();
           start_quoted_token();
-        } else if (isspace(*it)) {
+        } else if (isspace(static_cast<unsigned char>(*it))) {
           issue_token();
         } else {
           current_token += *it;

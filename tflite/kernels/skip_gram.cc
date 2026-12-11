@@ -99,8 +99,9 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   tflite::StringRef strref = tflite::GetString(input, 0);
   int prev_idx = 0;
   for (size_t i = 1; i < strref.len; i++) {
-    if (isspace(*(strref.str + i))) {
-      if (i > prev_idx && !isspace(*(strref.str + prev_idx))) {
+    if (isspace(static_cast<unsigned char>(*(strref.str + i)))) {
+      if (i > prev_idx &&
+          !isspace(static_cast<unsigned char>(*(strref.str + prev_idx)))) {
         words.push_back({strref.str + prev_idx, i - prev_idx});
       }
       prev_idx = i + 1;

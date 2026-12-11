@@ -203,7 +203,8 @@ std::string RecoverOriginalNameFromMangledTensorName(
     // This allows "Layer2" and "Layer21" to be recognized as the same
     // operation.
     absl::string_view stem = original;
-    while (!stem.empty() && std::isdigit(stem.back())) {
+    while (!stem.empty() &&
+           std::isdigit(static_cast<unsigned char>(stem.back()))) {
       stem.remove_suffix(1);
     }
     if (!stem.empty() && (stem.back() == '.' || stem.back() == '_')) {
