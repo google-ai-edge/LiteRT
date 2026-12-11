@@ -39,11 +39,9 @@
 // the tiles none of its rows can see. Keys no row can see must therefore not
 // matter to the result, which holds when exp(fill - max score) underflows (any
 // customary mask fill does); a row that sees no key at all still gets the
-// softmax over all keys. The value products accumulate in FP16 over at most
-// eight tiles, with weights relative to the largest score of their row so
-// far, and in FP32 beyond. The scores of FP16 queries accumulate in FP32;
-// those of BF16 queries, which are only precise to 8 bits, accumulate in FP16
-// over at most 128 dims and in FP32 beyond.
+// softmax over all keys. Both score and value products accumulate in FP32;
+// probabilities are stored in FP16 scaled by 2^14 so small weights retain
+// dynamic range.
 struct LiteRtNvidiaAttentionShape {
   int32_t heads;
   int32_t rows;  // per head

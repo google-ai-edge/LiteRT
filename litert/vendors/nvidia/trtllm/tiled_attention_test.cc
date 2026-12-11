@@ -933,6 +933,162 @@ TEST(TiledAttentionTest, RowBitmapFastMatchesSwitchOffBitForBit) {
   }
 }
 
+// Verifies kProbScale = 2^14 softmax dynamic range (including single-split
+// chunks where a single CTA spans the anchor and all tail keys) and FP32
+// Q@K^T + P@V accumulation across both depth=256 and depth=512.
+TEST(TiledAttentionTest, HighDynamicRangeSoftmaxAndFp32Accumulation) {
+  if (!LiteRtNvidiaTiledAttentionAvailable()) {
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer and 100 KB of "
+                    "shared memory per block.";
+  }
+
+  // Case 1: Single-split (splits=1) subnormal-tail preservation for D=512
+  // (256 blocks -> ChooseSplits picks splits=1 on every GPU) and multi-split
+  // D=256. Anchor key 0 has score 0 (V=0); remaining keys have score -12.5
+  // (< -11.78, which previously flushed 100% of tail weights to 0).
+  struct TailConfig {
+    LiteRtNvidiaAttentionShape shape;
+    bool bf16;
+  };
+  const TailConfig tail_configs[] = {
+      {{2, 8192, 1024, 512, 4096, 0}, false},
+      {{2, 8192, 1024, 512, 4096, 0}, true},
+      {{1, 128, 128, 256, 8192, 0}, false},
+      {{1, 128, 128, 256, 8192, 0}, true},
+  };
+  for (const TailConfig& cfg : tail_configs) {
+    const auto& s = cfg.shape;
+    SCOPED_TRACE(::testing::Message()
+                 << "tail heads=" << s.heads << " rows=" << s.rows << " depth="
+                 << s.depth << " seq=" << s.cache_len << " bf16=" << cfg.bf16);
+    const size_t q_elems = static_cast<size_t>(s.heads) * s.rows * s.depth;
+    const size_t kv_elems =
+        static_cast<size_t>(s.heads) * s.cache_len * s.depth;
+    std::vector<uint16_t> q_bits(q_elems, 0);
+    for (int h = 0; h < s.heads; ++h) {
+      for (int r = 0; r < s.rows; ++r) {
+        q_bits[(static_cast<size_t>(h) * s.rows + r) * s.depth] =
+            cfg.bf16 ? FloatToBf16Bits(1.0f) : FloatToHalfBits(1.0f);
+      }
+    }
+    std::vector<uint16_t> k_bits(kv_elems, 0);
+    std::vector<uint16_t> v_bits(kv_elems, 0);
+    const uint16_t bg_h = FloatToHalfBits(-12.5f);
+    for (int h = 0; h < s.heads; ++h) {
+      for (int j = 1; j < s.cache_len; ++j) {
+        const size_t base =
+            (static_cast<size_t>(h) * s.cache_len + j) * s.depth;
+        k_bits[base] = bg_h;
+        for (int d = 0; d < s.depth; ++d) {
+          v_bits[base + d] =
+              FloatToHalfBits(4.0f + 0.125f * static_cast<float>(d % 8));
+        }
+      }
+    }
+    const std::vector<uint8_t> mask(
+        static_cast<size_t>(s.mask_rows) * s.cache_len, 1);
+    auto d_q = Upload(q_bits);
+    auto d_k = Upload(k_bits);
+    auto d_v = Upload(v_bits);
+    auto d_mask = Upload(mask);
+    auto d_out = AllocateCuda(q_elems * sizeof(uint16_t));
+    auto d_ws = AllocateCuda(LiteRtNvidiaTiledAttentionWorkspaceBytes(&s));
+    ASSERT_EQ(cudaMemset(d_out.get(), 0xff, q_elems * sizeof(uint16_t)),
+              cudaSuccess);
+    ASSERT_EQ(LiteRtNvidiaLaunchTiledAttention(
+                  &s, d_q.get(), cfg.bf16, d_k.get(), d_v.get(), nullptr,
+                  nullptr, static_cast<const bool*>(d_mask.get()), -1.0e4f,
+                  d_out.get(), d_ws.get(), nullptr),
+              cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    std::vector<uint16_t> out_bits(q_elems);
+    ASSERT_EQ(cudaMemcpy(out_bits.data(), d_out.get(),
+                         q_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    const double bg_mass =
+        static_cast<double>(s.cache_len - 1) * std::exp(-12.5);
+    const double frac = bg_mass / (1.0 + bg_mass);
+    const double tol = cfg.bf16 ? 1.5e-2 : 2.0e-3;
+    for (const int h : {0, s.heads - 1}) {
+      for (const int r : {0, s.rows - 1}) {
+        for (int d = 0; d < s.depth; ++d) {
+          const uint16_t bits =
+              out_bits[(static_cast<size_t>(h) * s.rows + r) * s.depth + d];
+          const double got =
+              cfg.bf16 ? Bf16BitsToFloat(bits) : HalfBitsToFloat(bits);
+          const double expected =
+              frac * (4.0 + 0.125 * static_cast<double>(d % 8));
+          ASSERT_TRUE(std::isfinite(got));
+          EXPECT_LE(std::fabs(got - expected), tol * std::max(expected, 1e-6))
+              << "h=" << h << " r=" << r << " d=" << d;
+        }
+      }
+    }
+  }
+
+  // Case 2: BF16 D=256 FP32 score accumulation (partial sums +/-65536 cancel to
+  // 0 instead of overflowing FP16 to NaN, and +/-16128 preserves +/-1.5).
+  {
+    const LiteRtNvidiaAttentionShape s = {1, 128, 128, 256, 64, 0};
+    const size_t q_elems = static_cast<size_t>(s.rows) * s.depth;
+    const size_t kv_elems = static_cast<size_t>(s.cache_len) * s.depth;
+    std::vector<uint16_t> q_bits(q_elems, 0);
+    std::vector<uint16_t> k_bits(kv_elems, 0);
+    std::vector<uint16_t> v_bits(kv_elems, 0);
+    for (int r = 0; r < s.rows; ++r) {
+      const size_t base = static_cast<size_t>(r) * s.depth;
+      q_bits[base + 128] = FloatToBf16Bits(1.0f);
+      for (int d = 0; d < 128; ++d) {
+        q_bits[base + d] = FloatToBf16Bits(32.0f);
+      }
+    }
+    for (int j = 0; j < s.cache_len; ++j) {
+      const size_t base = static_cast<size_t>(j) * s.depth;
+      const bool pos = (j % 2) == 0;
+      k_bits[base + 128] = FloatToHalfBits(pos ? 1.5f : -1.5f);
+      for (int d = 0; d < 64; ++d) {
+        k_bits[base + d] = FloatToHalfBits(32.0f);
+      }
+      for (int d = 64; d < 128; ++d) {
+        k_bits[base + d] = FloatToHalfBits(-32.0f);
+      }
+      const uint16_t vh = FloatToHalfBits(pos ? 4.0f : -4.0f);
+      for (int d = 0; d < s.depth; ++d) {
+        v_bits[base + d] = vh;
+      }
+    }
+    const std::vector<uint8_t> mask(
+        static_cast<size_t>(s.mask_rows) * s.cache_len, 1);
+    auto d_q = Upload(q_bits);
+    auto d_k = Upload(k_bits);
+    auto d_v = Upload(v_bits);
+    auto d_mask = Upload(mask);
+    auto d_out = AllocateCuda(q_elems * sizeof(uint16_t));
+    auto d_ws = AllocateCuda(LiteRtNvidiaTiledAttentionWorkspaceBytes(&s));
+    ASSERT_EQ(LiteRtNvidiaLaunchTiledAttention(
+                  &s, d_q.get(), /*q_bf16=*/true, d_k.get(), d_v.get(), nullptr,
+                  nullptr, static_cast<const bool*>(d_mask.get()), -1.0e4f,
+                  d_out.get(), d_ws.get(), nullptr),
+              cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    std::vector<uint16_t> out_bits(q_elems);
+    ASSERT_EQ(cudaMemcpy(out_bits.data(), d_out.get(),
+                         q_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    const double w_pos = std::exp(1.5) / (std::exp(1.5) + std::exp(-1.5));
+    const double expected = 4.0 * w_pos - 4.0 * (1.0 - w_pos);
+    for (int r = 0; r < s.rows; ++r) {
+      for (int d = 0; d < s.depth; ++d) {
+        const double got =
+            Bf16BitsToFloat(out_bits[static_cast<size_t>(r) * s.depth + d]);
+        ASSERT_TRUE(std::isfinite(got)) << "r=" << r << " d=" << d;
+        EXPECT_LE(std::fabs(got - expected), 1.5e-2 * std::fabs(expected))
+            << "r=" << r << " d=" << d;
+      }
+    }
+  }
+}
+
 TEST(TiledAttentionTest, TimesPrefillShapes) {
   if (std::getenv("TILED_ATTENTION_TIMING") == nullptr ||
       !LiteRtNvidiaTiledAttentionAvailable()) {

@@ -47,6 +47,10 @@ constexpr int kMaxBitmapWords = 512;   // 16384 tiles
 constexpr int kMaxSplits = 8;
 constexpr size_t kMaxPartialBytes = size_t{144} << 20;
 constexpr int kMaxDevices = 64;
+// Probabilities are stored in FP16 scaled by 2^14 (matching global_attention)
+// so small weights keep precision and dynamic range; the row sums use the
+// same rounded values, and the factor cancels in the final normalization.
+constexpr float kProbScale = 16384.0f;
 
 __device__ __forceinline__ void Mma(float& d0, float& d1, float& d2, float& d3,
                                     uint32_t a0, uint32_t a1, uint32_t a2,
@@ -58,34 +62,9 @@ __device__ __forceinline__ void Mma(float& d0, float& d1, float& d2, float& d3,
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-// m16n8k16 accumulating in fp16: twice the throughput of fp32 accumulation.
-__device__ __forceinline__ void MmaHalf(uint32_t& d0, uint32_t& d1,
-                                        uint32_t a0, uint32_t a1, uint32_t a2,
-                                        uint32_t a3, uint32_t b0,
-                                        uint32_t b1) {
-  asm volatile(
-      "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
-      "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
-      : "+r"(d0), "+r"(d1)
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
-
 // ldmatrix.x4: lanes 0-7 pass the addresses of the rows of matrix 0 (eight
 // 16-bit elements each), lanes 8-15 those of matrix 1, and so on. Every lane
 // receives its operand fragment of each matrix.
-// The same without an addend: d = a . b.
-__device__ __forceinline__ void MmaHalfProduct(uint32_t& d0, uint32_t& d1,
-                                               uint32_t a0, uint32_t a1,
-                                               uint32_t a2, uint32_t a3,
-                                               uint32_t b0, uint32_t b1) {
-  const uint32_t zero = 0;
-  asm volatile(
-      "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
-      "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%8,%8};\n"
-      : "=r"(d0), "=r"(d1)
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(zero));
-}
-
 __device__ __forceinline__ void LoadMatrixX4(uint32_t& r0, uint32_t& r1,
                                              uint32_t& r2, uint32_t& r3,
                                              const void* shared_pointer) {
@@ -116,10 +95,6 @@ __device__ __forceinline__ uint32_t PackHalves(float lo, float hi) {
 __device__ __forceinline__ uint32_t PackBf16(float lo, float hi) {
   const __nv_bfloat162 packed = __floats2bfloat162_rn(lo, hi);
   return *reinterpret_cast<const uint32_t*>(&packed);
-}
-
-__device__ __forceinline__ float2 UnpackHalves(uint32_t word) {
-  return __half22float2(*reinterpret_cast<const __half2*>(&word));
 }
 
 // Two BF16 values in one word -> two FP16 values in one word.
@@ -157,28 +132,18 @@ __device__ __forceinline__ uint32_t PackOutput(float lo, float hi) {
 
 // A block of eight warps owns kRows query rows in kRowGroups groups of 16.
 // kGroupWarps warps share a row group: each computes the scores over
-// kWarpSlices k-slices (16 dims each) and the values of kWarpDims dims.
-//
-// BF16 queries carry a relative rounding error of 2^-9 into every score, more
-// than fp16 accumulation over chains of kChain k-slices adds, so their scores
-// accumulate in fp16 (twice the tensor-core throughput) and the chains are
-// added up in fp32. The scores of FP16 queries accumulate in fp32.
-template <int kD, bool kHalfScores>
+// kWarpSlices k-slices (16 dims each) and the values of kWarpDims dims, both
+// accumulating in fp32.
+template <int kD>
 struct Geometry {
   static constexpr int kRows = kBlockElements / kD;          // 64 | 128
   static constexpr int kRowGroups = kRows / 16;              // 4 | 8
   static constexpr int kGroupWarps = kWarps / kRowGroups;    // 2 | 1
   static constexpr int kSlices = kD / 16;                    // 32 | 16
   static constexpr int kWarpSlices = kSlices / kGroupWarps;  // 16
-  static constexpr int kChain = 8;
-  static constexpr int kWarpChains = kWarpSlices / kChain;   // 2
-  // Tiles whose value products accumulate in fp16 before they are added to
-  // the fp32 sums.
-  static constexpr int kValueChain = 8;
-  // Partial sums per score in shared memory: fp16 chains or fp32 sums.
-  static constexpr int kPartials =
-      kHalfScores ? kGroupWarps * kWarpChains : kGroupWarps;
-  static constexpr int kPartialBytes = kHalfScores ? 2 : 4;
+  // FP32 partial sums per score in shared memory (one per warp sharing a row
+  // group).
+  static constexpr int kPartials = kGroupWarps;
   static constexpr int kWarpDims = kD / kGroupWarps;         // 256
   static constexpr int kNSlices = kWarpDims / 8;             // 32
   static constexpr int kVectorsPerRow = kD / 8;  // 16-byte vectors per row
@@ -197,7 +162,7 @@ struct Geometry {
   static constexpr size_t kScores =
       kCache + static_cast<size_t>(kTile) * kRowBytes;
   static constexpr size_t kProbs =
-      kScores + static_cast<size_t>(kPartials) * kRows * kTile * kPartialBytes;
+      kScores + static_cast<size_t>(kPartials) * kRows * kTile * sizeof(float);
   static constexpr size_t kState =
       kProbs + static_cast<size_t>(kRows) * kProbRowBytes;
   // Row maximum, sum and scale, then a flag per softmax warp.
@@ -209,12 +174,12 @@ struct Geometry {
 };
 
 constexpr size_t kSharedBytes =
-    Geometry<256, false>::kBytes > Geometry<512, false>::kBytes
-        ? Geometry<256, false>::kBytes
-        : Geometry<512, false>::kBytes;
-static_assert(Geometry<256, true>::kBytes == Geometry<256, false>::kBytes &&
-                  Geometry<512, true>::kBytes == Geometry<512, false>::kBytes,
-              "both score precisions take the same shared memory");
+    Geometry<256>::kBytes > Geometry<512>::kBytes
+        ? Geometry<256>::kBytes
+        : Geometry<512>::kBytes;
+static_assert(Geometry<256>::kBytes <= 99 * 1024 &&
+                  Geometry<512>::kBytes <= 99 * 1024,
+              "tiled attention shared memory must fit within SM89 99 KiB");
 
 __device__ __forceinline__ bool HasZeroByte(uint32_t word) {
   return (((word - 0x01010101u) & ~word & 0x80808080u) != 0u);
@@ -457,10 +422,9 @@ __device__ __forceinline__ void DequantizeNibbles(int lo, int hi, float scale,
 // Each thread loads the next tile into registers while its warp computes and
 // stores it to shared memory once the block is done with the tile it
 // replaces. The softmax weights of a row are relative to its largest score so
-// far and divided by the keys of kValueChain tiles: the value products of up
-// to that many tiles accumulate in fp16, which cannot overflow, before they
-// are added to the fp32 sums of the row, and the sums so far are rescaled
-// when a larger score turns up.
+// far and scaled by kProbScale (2^14) in FP16; value products accumulate
+// directly in FP32, and the running sums are rescaled when a larger score
+// turns up.
 //
 // INT8 sources (Int8Sources) stay quantized in the registers, half the bytes
 // of an FP16 tile, and are dequantized to FP16 on their way to shared memory;
@@ -473,13 +437,11 @@ __global__ void __launch_bounds__(kThreads, 1)
                          int mask_rows, int rows, float fill,
                          float* __restrict__ ws_acc, float* __restrict__ ws_m,
                          float* __restrict__ ws_l, T* __restrict__ out) {
-  constexpr bool kHalfScores = IsBf16<T>::kValue;
-  using G = Geometry<kD, kHalfScores>;
+  using G = Geometry<kD>;
   extern __shared__ __align__(16) unsigned char smem[];
   unsigned char* query_s = smem + G::kQuery;
   unsigned char* cache_s = smem + G::kCache;
   float* scores_s = reinterpret_cast<float*>(smem + G::kScores);
-  uint32_t* chains_s = reinterpret_cast<uint32_t*>(smem + G::kScores);
   unsigned char* probs_s = smem + G::kProbs;
   float* max_s = reinterpret_cast<float*>(smem + G::kState);
   float* sum_s = max_s + G::kRows;
@@ -536,12 +498,9 @@ __global__ void __launch_bounds__(kThreads, 1)
         LoadQueryVector(q_head + static_cast<size_t>(r0 + row) * kD, vector);
   }
   float acc[G::kNSlices][4];
-  uint32_t chain_v[G::kNSlices][2];
-  int chained = 0;
 #pragma unroll
   for (int ns = 0; ns < G::kNSlices; ++ns) {
     acc[ns][0] = acc[ns][1] = acc[ns][2] = acc[ns][3] = 0.0f;
-    chain_v[ns][0] = chain_v[ns][1] = 0;
   }
   __syncthreads();
 
@@ -734,107 +693,49 @@ __global__ void __launch_bounds__(kThreads, 1)
   // the warp's k-slices, of the key tile in shared memory. They stay in
   // registers until the softmax of the tile before is done with the scores
   // in shared memory.
-  uint32_t scores[8];
+  float scores[2][4];
   auto compute_scores = [&]() {
-    if (kHalfScores) {
-      uint32_t chain[G::kWarpChains][2][2];
-      // The operands of a k-slice are in registers a k-slice before their
-      // multiplications, which then never wait for shared memory.
-      uint32_t a[4], b[4];
-      LoadMatrixX4(a[0], a[1], a[2], a[3], query_lane);
-      LoadMatrixX4(b[0], b[1], b[2], b[3], key_lane);
 #pragma unroll
-      for (int s = 0; s < G::kWarpSlices; ++s) {
-        uint32_t na[4], nb[4];
-        if (s + 1 < G::kWarpSlices) {
-          LoadMatrixX4(na[0], na[1], na[2], na[3], query_lane + (s + 1) * 32);
-          LoadMatrixX4(nb[0], nb[1], nb[2], nb[3], key_lane + (s + 1) * 32);
-        }
-        uint32_t* sums = chain[s / G::kChain][0];
-        if (s % G::kChain == 0) {
-          MmaHalfProduct(sums[0], sums[1], a[0], a[1], a[2], a[3], b[0], b[1]);
-          MmaHalfProduct(sums[2], sums[3], a[0], a[1], a[2], a[3], b[2], b[3]);
-        } else {
-          MmaHalf(sums[0], sums[1], a[0], a[1], a[2], a[3], b[0], b[1]);
-          MmaHalf(sums[2], sums[3], a[0], a[1], a[2], a[3], b[2], b[3]);
-        }
-        if (s + 1 < G::kWarpSlices) {
+    for (int kg = 0; kg < 2; ++kg) {
+      scores[kg][0] = scores[kg][1] = scores[kg][2] = scores[kg][3] = 0.0f;
+    }
+    // The operands of a k-slice are in registers a k-slice before their
+    // multiplications, which then never wait for shared memory.
+    uint32_t a[4], b[4];
+    LoadMatrixX4(a[0], a[1], a[2], a[3], query_lane);
+    LoadMatrixX4(b[0], b[1], b[2], b[3], key_lane);
 #pragma unroll
-          for (int i = 0; i < 4; ++i) {
-            a[i] = na[i];
-            b[i] = nb[i];
-          }
-        }
+    for (int s = 0; s < G::kWarpSlices; ++s) {
+      uint32_t na[4], nb[4];
+      if (s + 1 < G::kWarpSlices) {
+        LoadMatrixX4(na[0], na[1], na[2], na[3], query_lane + (s + 1) * 32);
+        LoadMatrixX4(nb[0], nb[1], nb[2], nb[3], key_lane + (s + 1) * 32);
       }
+      Mma(scores[0][0], scores[0][1], scores[0][2], scores[0][3], a[0], a[1],
+          a[2], a[3], b[0], b[1]);
+      Mma(scores[1][0], scores[1][1], scores[1][2], scores[1][3], a[0], a[1],
+          a[2], a[3], b[2], b[3]);
+      if (s + 1 < G::kWarpSlices) {
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        scores[i] = chain[i / 4][(i / 2) % 2][i % 2];
-      }
-    } else {
-      float sc[2][4];
-#pragma unroll
-      for (int kg = 0; kg < 2; ++kg) {
-        sc[kg][0] = sc[kg][1] = sc[kg][2] = sc[kg][3] = 0.0f;
-      }
-      uint32_t a[4], b[4];
-      LoadMatrixX4(a[0], a[1], a[2], a[3], query_lane);
-      LoadMatrixX4(b[0], b[1], b[2], b[3], key_lane);
-#pragma unroll
-      for (int s = 0; s < G::kWarpSlices; ++s) {
-        uint32_t na[4], nb[4];
-        if (s + 1 < G::kWarpSlices) {
-          LoadMatrixX4(na[0], na[1], na[2], na[3], query_lane + (s + 1) * 32);
-          LoadMatrixX4(nb[0], nb[1], nb[2], nb[3], key_lane + (s + 1) * 32);
+        for (int i = 0; i < 4; ++i) {
+          a[i] = na[i];
+          b[i] = nb[i];
         }
-        Mma(sc[0][0], sc[0][1], sc[0][2], sc[0][3], a[0], a[1], a[2], a[3],
-            b[0], b[1]);
-        Mma(sc[1][0], sc[1][1], sc[1][2], sc[1][3], a[0], a[1], a[2], a[3],
-            b[2], b[3]);
-        if (s + 1 < G::kWarpSlices) {
-#pragma unroll
-          for (int i = 0; i < 4; ++i) {
-            a[i] = na[i];
-            b[i] = nb[i];
-          }
-        }
-      }
-#pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        scores[i] = __float_as_uint(sc[i / 4][i % 4]);
       }
     }
   };
   auto store_scores = [&]() {
-    if (kHalfScores) {
+    float* lo = scores_s +
+                (static_cast<size_t>(part) * G::kRows + row_group * 16 + g) *
+                    kTile +
+                2 * t;
+    float* hi = lo + 8 * kTile;
 #pragma unroll
-      for (int ch = 0; ch < G::kWarpChains; ++ch) {
-        uint32_t* lo = chains_s +
-                       ((static_cast<size_t>(part) * G::kWarpChains + ch) *
-                            G::kRows +
-                        row_group * 16 + g) *
-                           (kTile / 2) +
-                       t;
-        uint32_t* hi = lo + 8 * (kTile / 2);
-        lo[0] = scores[ch * 4];
-        lo[4] = scores[ch * 4 + 2];
-        hi[0] = scores[ch * 4 + 1];
-        hi[4] = scores[ch * 4 + 3];
-      }
-    } else {
-      float* lo = scores_s +
-                  (static_cast<size_t>(part) * G::kRows + row_group * 16 + g) *
-                      kTile +
-                  2 * t;
-      float* hi = lo + 8 * kTile;
-#pragma unroll
-      for (int kg = 0; kg < 2; ++kg) {
-        *reinterpret_cast<float2*>(lo + 8 * kg) =
-            make_float2(__uint_as_float(scores[kg * 4]),
-                        __uint_as_float(scores[kg * 4 + 1]));
-        *reinterpret_cast<float2*>(hi + 8 * kg) =
-            make_float2(__uint_as_float(scores[kg * 4 + 2]),
-                        __uint_as_float(scores[kg * 4 + 3]));
-      }
+    for (int kg = 0; kg < 2; ++kg) {
+      *reinterpret_cast<float2*>(lo + 8 * kg) =
+          make_float2(scores[kg][0], scores[kg][1]);
+      *reinterpret_cast<float2*>(hi + 8 * kg) =
+          make_float2(scores[kg][2], scores[kg][3]);
     }
   };
 
@@ -854,9 +755,7 @@ __global__ void __launch_bounds__(kThreads, 1)
                                 (kTile / 2) +
                             (kq + e) / 2;
         const float2 partial =
-            kHalfScores
-                ? UnpackHalves(chains_s[pair])
-                : *reinterpret_cast<const float2*>(scores_s + 2 * pair);
+            *reinterpret_cast<const float2*>(scores_s + 2 * pair);
         sum.x += partial.x;
         sum.y += partial.y;
       }
@@ -897,21 +796,19 @@ __global__ void __launch_bounds__(kThreads, 1)
       tile_max =
           fmaxf(tile_max, __shfl_xor_sync(0xffffffffu, tile_max, offset));
     }
-    // Weights are relative to the largest score of the row so far, and
-    // divided by the keys of a chain of tiles: the fp16 sum of a chain of
-    // value products cannot overflow.
+    // Weights are relative to the largest score of the row so far and scaled
+    // by kProbScale (2^14) so small weights stay in the normal FP16 range.
     const float old_max = max_s[row];
     const float new_max = fmaxf(old_max, tile_max);
     const bool finite = new_max > -INFINITY;
-    constexpr float kUnit = 1.0f / (kTile * G::kValueChain);
     float tile_sum = 0.0f;
     uint32_t* prob_words = reinterpret_cast<uint32_t*>(
         probs_s + row * G::kProbRowBytes + kq * 2);
 #pragma unroll
     for (int e = 0; e < G::kThreadKeys; e += 2) {
       const __half2 packed = __floats2half2_rn(
-          finite ? __expf(sc[e] - new_max) * kUnit : 0.0f,
-          finite ? __expf(sc[e + 1] - new_max) * kUnit : 0.0f);
+          finite ? expf(sc[e] - new_max) * kProbScale : 0.0f,
+          finite ? expf(sc[e + 1] - new_max) * kProbScale : 0.0f);
       // The row sums use the rounded weights the value product sees.
       const float2 rounded = __half22float2(packed);
       tile_sum += rounded.x + rounded.y;
@@ -923,7 +820,10 @@ __global__ void __launch_bounds__(kThreads, 1)
     }
     // The rows of a warp are those of one row group; the running sums of a
     // row group are only rescaled when the maximum of one of its rows grew.
-    const float scale = old_max >= new_max ? 1.0f : __expf(old_max - new_max);
+    const float scale =
+        old_max >= new_max
+            ? 1.0f
+            : (old_max == -INFINITY ? 0.0f : expf(old_max - new_max));
     if (tid % G::kRowThreads == 0) {
       max_s[row] = new_max;
       sum_s[row] = sum_s[row] * scale + tile_sum;
@@ -986,8 +886,8 @@ __global__ void __launch_bounds__(kThreads, 1)
       }
     }
     __syncthreads();
-    // Values: rows of the row group x the warp's dims. The fp16 sums of up
-    // to kValueChain tiles are added to the fp32 sums at once.
+    // Values: rows of the row group x the warp's dims, accumulated directly in
+    // fp32.
     {
       bool rescaled = false;
 #pragma unroll
@@ -998,24 +898,17 @@ __global__ void __launch_bounds__(kThreads, 1)
       LoadMatrixX4(a0, a1, a2, a3, probs_lane);
       uint32_t b[4];
       LoadMatrixX4Trans(b[0], b[1], b[2], b[3], value_lane);
-      if (rescaled || chained == G::kValueChain) {
-        // The chain so far and the sums are relative to the previous
-        // maximum of their row.
+      if (rescaled) {
         const float scale_lo = scale_s[row_group * 16 + g];
         const float scale_hi = scale_s[row_group * 16 + g + 8];
 #pragma unroll
         for (int ns = 0; ns < G::kNSlices; ++ns) {
-          const float2 lo = UnpackHalves(chain_v[ns][0]);
-          const float2 hi = UnpackHalves(chain_v[ns][1]);
-          acc[ns][0] = (acc[ns][0] + lo.x) * scale_lo;
-          acc[ns][1] = (acc[ns][1] + lo.y) * scale_lo;
-          acc[ns][2] = (acc[ns][2] + hi.x) * scale_hi;
-          acc[ns][3] = (acc[ns][3] + hi.y) * scale_hi;
-          chain_v[ns][0] = chain_v[ns][1] = 0;
+          acc[ns][0] *= scale_lo;
+          acc[ns][1] *= scale_lo;
+          acc[ns][2] *= scale_hi;
+          acc[ns][3] *= scale_hi;
         }
-        chained = 0;
       }
-      ++chained;
 #pragma unroll
       for (int ns = 0; ns < G::kNSlices; ns += 2) {
         uint32_t nb[4];
@@ -1023,9 +916,10 @@ __global__ void __launch_bounds__(kThreads, 1)
           LoadMatrixX4Trans(nb[0], nb[1], nb[2], nb[3],
                             value_lane + (ns + 2) * 16);
         }
-        MmaHalf(chain_v[ns][0], chain_v[ns][1], a0, a1, a2, a3, b[0], b[1]);
-        MmaHalf(chain_v[ns + 1][0], chain_v[ns + 1][1], a0, a1, a2, a3, b[2],
-                b[3]);
+        Mma(acc[ns][0], acc[ns][1], acc[ns][2], acc[ns][3], a0, a1, a2, a3,
+            b[0], b[1]);
+        Mma(acc[ns + 1][0], acc[ns + 1][1], acc[ns + 1][2], acc[ns + 1][3], a0,
+            a1, a2, a3, b[2], b[3]);
         if (ns + 2 < G::kNSlices) {
 #pragma unroll
           for (int i = 0; i < 4; ++i) {
@@ -1039,15 +933,6 @@ __global__ void __launch_bounds__(kThreads, 1)
     next = after;
   }
 
-#pragma unroll
-  for (int ns = 0; ns < G::kNSlices; ++ns) {
-    const float2 lo = UnpackHalves(chain_v[ns][0]);
-    const float2 hi = UnpackHalves(chain_v[ns][1]);
-    acc[ns][0] += lo.x;
-    acc[ns][1] += lo.y;
-    acc[ns][2] += hi.x;
-    acc[ns][3] += hi.y;
-  }
   // acc[ns][{0, 1}] are row g, dims 8 * ns + 2t + {0, 1} of the warp's range.
   const int row_lo = row_group * 16 + g;
   const size_t column = static_cast<size_t>(part) * G::kWarpDims + 2 * t;
@@ -1125,7 +1010,7 @@ __global__ void __launch_bounds__(kD / 2)
   for (int s = 0; s < splits; ++s) {
     const size_t idx = (base + s) * kBlockRows + r;
     const float ms = ws_m[idx];
-    const float w = ms > -INFINITY ? __expf(ms - m) : 0.0f;
+    const float w = ms > -INFINITY ? expf(ms - m) : 0.0f;
     l = fmaf(w, ws_l[idx], l);
     const float2 partial =
         *reinterpret_cast<const float2*>(ws_acc + idx * kD + tid * 2);
@@ -1317,7 +1202,7 @@ cudaError_t LaunchBlocks(const LiteRtNvidiaAttentionShape& shape, int device,
                          const uint32_t* block_bits, float fill, int splits,
                          float* ws_acc, float* ws_m, float* ws_l, T* out,
                          cudaStream_t stream) {
-  using G = Geometry<kD, IsBf16<T>::kValue>;
+  using G = Geometry<kD>;
   static std::atomic<int> attribute_set[kMaxDevices]{};  // per instantiation
   const bool cacheable = device >= 0 && device < kMaxDevices;
   if (!cacheable ||
