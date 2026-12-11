@@ -40,7 +40,10 @@
 //   centered: t = fmaf(__fmul_rn(0.5f, s[n]), row_sum[r], t);
 //   y = __float2bfloat16_rn(t)   (or t itself with output_fp32).
 // A prefill row therefore gets what the same row gets in a decode step, up to
-// the order in which the two reduce row_sum.
+// the order in which the two reduce row_sum (unconditionally for INT2 and INT4
+// weights, where sum|a*code| < 2^24; for INT8 weights while decode's FP32
+// partial sums stay below 2^24, past which prefill's int32 sum stays exact and
+// can differ from decode in the last FP32 bit).
 
 // The activation rows of a block of the GEMM: rows are a multiple of it.
 inline constexpr int32_t kLiteRtNvidiaRotatedLinearGemmTileRows = 128;
@@ -48,6 +51,8 @@ inline constexpr int32_t kLiteRtNvidiaRotatedLinearGemmTileRows = 128;
 // call with more splits into several launches.
 inline constexpr int32_t kLiteRtNvidiaRotatedLinearGemmMaxMembers = 8;
 inline constexpr int32_t kLiteRtNvidiaRotatedLinearGemmMaxKeys = 8;
+// The most keys one LiteRtNvidiaLaunchRotatedLinearPrefillGroup call takes.
+inline constexpr int32_t kLiteRtNvidiaRotatedLinearPrefillMaxKeys = 64;
 // The widest input (LiteRtNvidiaLaunchRotatedLinearPrologue's).
 inline constexpr int32_t kLiteRtNvidiaRotatedLinearGemmMaxInputSize = 8192;
 
@@ -105,8 +110,10 @@ extern "C" size_t LiteRtNvidiaRotatedLinearGemmWorkspaceBytes(
 
 // One prep launch per 8 keys (the rows' offsets and int8 codes) and one GEMM
 // launch per 8 members. Members may share keys and output buffers (disjoint
-// columns). No host state outlives the call and nothing is read back: the
-// launches can be captured in a CUDA graph.
+// columns). `workspace` must be 16-byte aligned and at least
+// LiteRtNvidiaRotatedLinearGemmWorkspaceBytes bytes. No host state outlives
+// the call and nothing is read back: the launches can be captured in a CUDA
+// graph.
 extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearGemmGroup(
     const LiteRtNvidiaRotatedLinearGemmKey* keys, int32_t num_keys,
     const LiteRtNvidiaRotatedLinearGemmMember* members, int32_t num_members,
@@ -122,22 +129,33 @@ struct LiteRtNvidiaRotatedLinearPrefillKey {
 };
 
 // Whether LiteRtNvidiaLaunchRotatedLinearPrefillGroup takes the keys (their
-// pointers are not read) for rows of input_size values.
+// pointers are not read) for rows of input_size values
+// (1 <= num_keys <= kLiteRtNvidiaRotatedLinearPrefillMaxKeys).
 extern "C" bool LiteRtNvidiaRotatedLinearPrefillGroupSupports(
     int32_t rows, int32_t input_size,
     const LiteRtNvidiaRotatedLinearPrefillKey* keys, int32_t num_keys);
 
-// The bytes of LiteRtNvidiaLaunchRotatedLinearPrefillGroup's workspace: the
-// keys' integers, scales and sums, then the group launch's own.
+// Conservative upper-bound workspace bytes of
+// LiteRtNvidiaLaunchRotatedLinearPrefillGroup assuming every key is rotated
+// (0 for an unsupported shape or num_keys outside
+// [1, kLiteRtNvidiaRotatedLinearPrefillMaxKeys]).
 extern "C" size_t LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytes(
     int32_t rows, int32_t input_size, int32_t num_keys);
 
+// Exact workspace bytes of LiteRtNvidiaLaunchRotatedLinearPrefillGroup for the
+// given keys (their pointers are not read): unrotated keys (d == 0) quantize
+// directly from x in the prep kernel and need no BF16 integer staging buffer.
+extern "C" size_t LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytesForKeys(
+    int32_t rows, int32_t input_size,
+    const LiteRtNvidiaRotatedLinearPrefillKey* keys, int32_t num_keys);
+
 // The whole prefill group over the shared input x (BF16 [rows, input_size]):
-// per key one LiteRtNvidiaLaunchRotatedLinearPrologue (dynamic INT8
-// quantization of the rotated rows, emitting integers, the rows' scales and,
-// where a centered member reads the key, their sums) into the workspace, then
-// LiteRtNvidiaLaunchRotatedLinearGemmGroup. `members[i].key` indexes `keys`.
-// No output may alias x.
+// rotated keys (d > 0) run LiteRtNvidiaLaunchRotatedLinearPrologue into the
+// workspace while unrotated keys (d == 0) quantize x directly inside the prep
+// kernel (no prologue launch), followed by one GEMM launch per 8 members.
+// `members[i].key` indexes `keys`, `workspace` must be 16-byte aligned and at
+// least LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytesForKeys bytes, and
+// no output may alias x. All arguments are validated before any kernel launch.
 extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearPrefillGroup(
     const void* x, const LiteRtNvidiaRotatedLinearPrefillKey* keys,
     int32_t num_keys, const LiteRtNvidiaRotatedLinearGemmMember* members,

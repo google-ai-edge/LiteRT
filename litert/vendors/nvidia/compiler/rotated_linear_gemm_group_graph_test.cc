@@ -49,12 +49,12 @@
 #include "flatbuffers/flexbuffers.h"  // from @flatbuffers
 #include "cuda_runtime_api.h"
 #include "litert/c/internal/litert_compiler_context.h"
+#include "litert/cc/litert_buffer_ref.h"
 #include "litert/compiler/cc/litert_model.h"
 #include "litert/core/model/model.h"
 #include "litert/core/model/model_load.h"
 #include "litert/vendors/nvidia/compiler/rotated_linear_gemm_group_plugin.h"
 #include "litert/vendors/nvidia/compiler/rotated_linear_graph_cases.h"
-#include "litert/vendors/nvidia/compiler/rotated_linear_prologue_plugin.h"
 #include "litert/vendors/nvidia/compiler/rotated_linear_reference.h"
 #include "litert/vendors/nvidia/compiler/rotated_linear_test_model.h"
 #include "litert/vendors/nvidia/compiler/tensorrt_graph_builder.h"

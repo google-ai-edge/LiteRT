@@ -445,12 +445,13 @@ bool CanUseRotatedLinearPrologue(
 }
 
 // Pre-scans `subgraph` for:
-//  1. Small-batch dynamic_int8 odml.rotated_linear ops eligible for
-//     LiteRtNvidiaRotatedLinearGroup, bucketed by source x (along with any
-//     elidable last-axis TFL_CONCATENATION ops over group members). Neither
-//     non-leader members nor elided concats are inserted into `unlowered_ops_`
-//     here so FindFusedGatedDeltaBlocks can match them cleanly; they are
-//     marked when the group leader is lowered.
+//  1. Dynamic_int8 odml.rotated_linear ops eligible for
+//     LiteRtNvidiaRotatedLinearGroup (decode) or
+//     LiteRtNvidiaRotatedLinearGemmGroup (prefill), bucketed by source x (along
+//     with any elidable last-axis TFL_CONCATENATION ops over group members).
+//     Neither non-leader members nor elided concats are inserted into
+//     `unlowered_ops_` here so FindFusedGatedDeltaBlocks can match them
+//     cleanly; they are marked when the group leader is lowered.
 //  2. Remaining centered-INT2 ops eligible for the prologue plugin so that any
 //     earlier sibling sharing the same activation key declares `row_sum`, while
 //     non-centered prologues emit only `activation`.
@@ -1426,7 +1427,7 @@ Expected<void> LowerRotatedLinearGroup(const Op& leader_op,
           static_cast<size_t>(member.parsed.out_features) *
           static_cast<size_t>(member.parsed.in_features) *
           static_cast<size_t>(member.parsed.weight_bits) / 8;
-      if (weight_bytes.size() < expected_weight_bytes) {
+      if (weight_bytes.size() != expected_weight_bytes) {
         return Error(kLiteRtStatusErrorCompilation,
                      "Unexpected weight byte count for rotated_linear GEMM "
                      "group");

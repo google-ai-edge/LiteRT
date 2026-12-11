@@ -1308,7 +1308,6 @@ cc_test(
     deps = [
         ":rotated_linear_gemm_group_plugin",
         ":rotated_linear_graph_cases",
-        ":rotated_linear_prologue_plugin",
         ":rotated_linear_reference",
         ":rotated_linear_test_model",
         ":tensorrt_graph_builder",

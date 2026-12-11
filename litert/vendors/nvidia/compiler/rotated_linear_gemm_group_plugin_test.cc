@@ -176,8 +176,15 @@ TEST(RotatedLinearGemmGroupPluginTest, FieldRoundTripAndCreatorRejects) {
       nvinfer1::DataType::kINT8,  nvinfer1::DataType::kFLOAT};
   EXPECT_NE(build->getOutputDataTypes(out_types, 2, bad_in_types, 6), 0);
 
-  // Workspace size matches LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytes.
+  // Workspace size matches
+  // LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytesForKeys (only rotated
+  // keys reserve BF16 integer staging) and rounds dynamic max rows down to a
+  // multiple of 128 so smaller valid runtime shapes fit.
   EXPECT_EQ(build->getWorkspaceSize(nullptr, 0, nullptr, 0), 0u);
+  const LiteRtNvidiaRotatedLinearPrefillKey mixed_keys[2] = {
+      {16, 1, nullptr, nullptr},
+      {0, 0, nullptr, nullptr},
+  };
   const nvinfer1::Dims x_dims{3, {1, 256, 128}};
   const nvinfer1::DynamicPluginTensorDesc dyn_in[6] = {
       MakeDynamicDesc(nvinfer1::DataType::kBF16, x_dims, x_dims),
@@ -200,10 +207,23 @@ TEST(RotatedLinearGemmGroupPluginTest, FieldRoundTripAndCreatorRejects) {
                       nvinfer1::Dims{3, {1, 256, 20}},
                       nvinfer1::Dims{3, {1, 256, 20}}),
   };
-  EXPECT_EQ(build->getWorkspaceSize(dyn_in, 6, dyn_out, 2),
+  const size_t expected_mixed_ws =
+      LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytesForKeys(256, 128,
+                                                                 mixed_keys, 2);
+  EXPECT_EQ(build->getWorkspaceSize(dyn_in, 6, dyn_out, 2), expected_mixed_ws);
+  EXPECT_LT(expected_mixed_ws,
             LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytes(256, 128, 2));
+  {
+    nvinfer1::DynamicPluginTensorDesc non_tile_max[6];
+    std::copy(std::begin(dyn_in), std::end(dyn_in), std::begin(non_tile_max));
+    non_tile_max[0] = MakeDynamicDesc(nvinfer1::DataType::kBF16,
+                                      nvinfer1::Dims{3, {1, -1, 128}},
+                                      nvinfer1::Dims{3, {1, 300, 128}});
+    EXPECT_EQ(build->getWorkspaceSize(non_tile_max, 6, dyn_out, 2),
+              expected_mixed_ws);
+  }
 
-  // Unrotated-only group still requires workspace for prologue integers + prep.
+  // Unrotated-only group skips BF16 integer staging and uses smaller workspace.
   RotatedLinearGroupSpec unrot;
   unrot.columns = 128;
   unrot.num_inputs = 3;
@@ -228,7 +248,14 @@ TEST(RotatedLinearGemmGroupPluginTest, FieldRoundTripAndCreatorRejects) {
       MakeDynamicDesc(nvinfer1::DataType::kBF16, nvinfer1::Dims{2, {128, 32}},
                       nvinfer1::Dims{2, {128, 32}}),
   };
+  const LiteRtNvidiaRotatedLinearPrefillKey unrot_key = {0, 0, nullptr,
+                                                         nullptr};
+  const size_t expected_unrot_ws =
+      LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytesForKeys(128, 128,
+                                                                 &unrot_key, 1);
   EXPECT_EQ(unrot_build->getWorkspaceSize(unrot_in, 3, unrot_out, 1),
+            expected_unrot_ws);
+  EXPECT_LT(expected_unrot_ws,
             LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytes(128, 128, 1));
 
   // Creator rejects: null, missing field, duplicate field, wrong type, wrong
