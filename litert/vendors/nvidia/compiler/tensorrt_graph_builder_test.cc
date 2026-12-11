@@ -8128,3 +8128,159 @@ TEST(TensorRtGraphBuilderTest,
   }
 #endif
 }
+
+// Standalone odml.rms_norm computes variance, epsilon, rsqrt, and the weight
+// multiply in FP32 before narrowing once: rows spanning 1e-3..1e3 (including
+// |x| >= 256 where FP16 x^2 overflows and small eps where FP16 flushes to
+// zero) match an FP64 reference within 1 ULP of the mode float type.
+TEST(TensorRtGraphBuilderTest, RmsNormComputesVarianceAndWeightInFp32) {
+  constexpr int32_t kRows = 6;
+  constexpr int32_t kDim = 256;
+  const float row_scales[kRows] = {1e-3f, 1e-1f, 1.0f, 10.0f, 512.0f, 1e3f};
+  std::vector<float> raw_x(static_cast<size_t>(kRows) * kDim);
+  for (int32_t r = 0; r < kRows; ++r) {
+    for (int32_t d = 0; d < kDim; ++d) {
+      const float base =
+          static_cast<float>(std::sin(0.17 * static_cast<double>(r * 31 + d)) +
+                             0.35 * std::cos(0.07 * static_cast<double>(d)));
+      raw_x[static_cast<size_t>(r) * kDim + d] = row_scales[r] * base;
+    }
+  }
+  // Full-mantissa FP32 weights that lose precision if rounded to BF16 first.
+  std::vector<float> weights(kDim);
+  for (int32_t d = 0; d < kDim; ++d) {
+    weights[d] = 0.75f + 0.00391f * static_cast<float>(d % 97) - 0.123456f;
+  }
+
+  for (const bool fp16_mode : {false, true}) {
+    for (const bool with_weight : {true, false}) {
+      const float eps = with_weight ? 1e-6f : 1e-6f / 128.0f;
+      SCOPED_TRACE(::testing::Message()
+                   << "fp16_mode=" << fp16_mode
+                   << " with_weight=" << with_weight << " eps=" << eps);
+      ScopedTestEnv mode_env("LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS",
+                             fp16_mode ? "1" : "bf16");
+      ScopedTestEnv shared_env("LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS", "0");
+
+      LiteRtModelT model;
+      auto& graph = model.EmplaceSubgraph();
+      auto make_tensor = [&](const char* name,
+                             std::vector<int32_t> dims) -> LiteRtTensorT& {
+        auto& t = graph.EmplaceTensor();
+        t.SetName(name);
+        t.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, dims));
+        return t;
+      };
+      auto& input = make_tensor("x", {1, kRows, kDim});
+      graph.Inputs().push_back(&input);
+      auto& output = make_tensor("y", {1, kRows, kDim});
+      graph.Outputs().push_back(&output);
+
+      auto& norm = graph.EmplaceOp();
+      norm.SetOpCode(kLiteRtOpCodeShloComposite);
+      tflite::StableHLOCompositeOptionsT composite;
+      composite.name = "odml.rms_norm";
+      flexbuffers::Builder attributes;
+      const auto map = attributes.StartMap();
+      attributes.Float("epsilon", eps);
+      attributes.EndMap(map);
+      attributes.Finish();
+      composite.composite_attributes = attributes.GetBuffer();
+      tflite::BuiltinOptions2Union norm_options;
+      norm_options.Set(std::move(composite));
+      litert::internal::SetTflOptions2(norm, std::move(norm_options));
+      litert::internal::AttachInput(&input, norm);
+      if (with_weight) {
+        auto& gain = make_tensor("gain", {kDim});
+        SetWeightsFromUnownedBuffer(
+            gain.Weights(),
+            litert::BufferRef<uint8_t>(
+                reinterpret_cast<const uint8_t*>(weights.data()),
+                weights.size() * sizeof(float)));
+        litert::internal::AttachInput(&gain, norm);
+      }
+      litert::internal::AttachOutput(&output, norm);
+
+      auto built = litert::nvidia::BuildTensorRtEngine(
+          litert::compiler::Subgraph(LrtGetCompilerContext(), &graph));
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+
+      litert::nvidia::TensorRtLogger logger;
+      std::unique_ptr<nvinfer1::IRuntime> runtime(
+          nvinfer1::createInferRuntime(logger));
+      ASSERT_NE(runtime, nullptr);
+      std::unique_ptr<nvinfer1::ICudaEngine> engine(
+          runtime->deserializeCudaEngine(built->engine.data(),
+                                         built->engine.size()));
+      ASSERT_NE(engine, nullptr);
+      std::unique_ptr<nvinfer1::IExecutionContext> context(
+          engine->createExecutionContext());
+      ASSERT_NE(context, nullptr);
+
+      // Quantize host input to the graph's entry activation type so the
+      // reference compares norm arithmetic alone against FP64.
+      std::vector<float> x_in(raw_x.size());
+      for (size_t i = 0; i < raw_x.size(); ++i) {
+        x_in[i] = fp16_mode ? Fp16ToFloat(Fp16Bits(raw_x[i]))
+                            : Bf16ToFloat(FloatToBf16(raw_x[i]));
+      }
+      void *d_in = nullptr, *d_out = nullptr;
+      const size_t bytes = x_in.size() * sizeof(float);
+      ASSERT_EQ(cudaMalloc(&d_in, bytes), cudaSuccess);
+      ASSERT_EQ(cudaMalloc(&d_out, bytes), cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(d_in, x_in.data(), bytes, cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_TRUE(
+          context->setTensorAddress(built->input_names[0].c_str(), d_in));
+      ASSERT_TRUE(
+          context->setTensorAddress(built->output_names[0].c_str(), d_out));
+      ASSERT_TRUE(context->enqueueV3(nullptr));
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      std::vector<float> got(x_in.size());
+      ASSERT_EQ(cudaMemcpy(got.data(), d_out, bytes, cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      EXPECT_EQ(cudaFree(d_out), cudaSuccess);
+      EXPECT_EQ(cudaFree(d_in), cudaSuccess);
+
+      // Mode 1-ULP check (via ordered IEEE bits when |expected| > 1e-4).
+      for (int32_t r = 0; r < kRows; ++r) {
+        double mean_sq = 0.0;
+        for (int32_t d = 0; d < kDim; ++d) {
+          const double v =
+              static_cast<double>(x_in[static_cast<size_t>(r) * kDim + d]);
+          mean_sq += v * v;
+        }
+        mean_sq /= static_cast<double>(kDim);
+        const double inv_rms =
+            1.0 / std::sqrt(mean_sq + static_cast<double>(eps));
+        for (int32_t d = 0; d < kDim; ++d) {
+          const size_t idx = static_cast<size_t>(r) * kDim + d;
+          double expected = static_cast<double>(x_in[idx]) * inv_rms;
+          if (with_weight) {
+            expected *= static_cast<double>(weights[d]);
+          }
+          ASSERT_TRUE(std::isfinite(got[idx])) << "row=" << r << " dim=" << d;
+          if (std::fabs(expected) <= 1e-4) {
+            EXPECT_NEAR(static_cast<double>(got[idx]), expected, 1e-5)
+                << "row=" << r << " dim=" << d;
+          } else {
+            const float exp_f = static_cast<float>(expected);
+            const uint16_t got_bits =
+                fp16_mode ? Fp16Bits(got[idx]) : FloatToBf16(got[idx]);
+            const uint16_t exp_bits =
+                fp16_mode ? Fp16Bits(exp_f) : FloatToBf16(exp_f);
+            ASSERT_EQ(got_bits & 0x8000u, exp_bits & 0x8000u)
+                << "row=" << r << " dim=" << d << " got=" << got[idx]
+                << " expected=" << expected;
+            const int32_t ulp_diff =
+                std::abs(static_cast<int32_t>(got_bits & 0x7fffu) -
+                         static_cast<int32_t>(exp_bits & 0x7fffu));
+            EXPECT_LE(ulp_diff, 1)
+                << "row=" << r << " dim=" << d << " got=" << got[idx]
+                << " expected=" << expected;
+          }
+        }
+      }
+    }
+  }
+}

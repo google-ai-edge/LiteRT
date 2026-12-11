@@ -12406,8 +12406,12 @@ class TensorRtGraphBuilder {
   // odml.rms_norm(x[, w]) = x * rsqrt(mean(x^2, last_axis) + eps) [* w].
   // eps is the composite's attribute: 1e-6 for Gemma 4, while Qwen 3.5 states
   // its linear-attention q/k L2 norms as RMS norms with eps 1e-6 / 128.
+  // Computed in FP32 and narrowed once by SetOutputTensor: in BF16, variance
+  // and weight rounding add a coherent per-row gain error (~0.3-0.7%), and in
+  // FP16 x^2 overflows for |x| >= 256 while small eps flushes to zero.
   Expected<void> LowerCompositeRmsNorm(const Op& op) {
     LITERT_ASSIGN_OR_RETURN(auto* x, GetTensor(op.Inputs()[0]));
+    LITERT_ASSIGN_OR_RETURN(x, AddCastTensor(x, nvinfer1::DataType::kFLOAT));
     const int rank = x->getDimensions().nbDims;
     auto* sq_layer =
         network_->addElementWise(*x, *x, nvinfer1::ElementWiseOperation::kPROD);
@@ -12435,8 +12439,9 @@ class TensorRtGraphBuilder {
       eps_value = options.attributes_map.value()["epsilon"].AsFloat();
     }
     LITERT_ASSIGN_OR_RETURN(
-        auto* eps, AddFloatConstant(absl::MakeConstSpan(&eps_value, 1),
-                                    one_dims, "rms_norm_eps", x->getType()));
+        auto* eps,
+        AddFloatConstant(absl::MakeConstSpan(&eps_value, 1), one_dims,
+                         "rms_norm_eps", nvinfer1::DataType::kFLOAT));
     auto* add_layer = network_->addElementWise(
         *mean_layer->getOutput(0), *eps, nvinfer1::ElementWiseOperation::kSUM);
     if (add_layer == nullptr || add_layer->getOutput(0) == nullptr) {
@@ -12463,8 +12468,12 @@ class TensorRtGraphBuilder {
     }
     nvinfer1::ITensor* out = norm_layer->getOutput(0);
     if (op.Inputs().size() == 2) {
-      LITERT_ASSIGN_OR_RETURN(auto* w, GetTensor(op.Inputs()[1]));
-      LITERT_ASSIGN_OR_RETURN(w, AddCastTensor(w, out->getType()));
+      LITERT_ASSIGN_OR_RETURN(auto* w, GetExactFp32Tensor(op.Inputs()[1]));
+      if (w == nullptr) {
+        LITERT_ASSIGN_OR_RETURN(w, GetTensor(op.Inputs()[1]));
+        LITERT_ASSIGN_OR_RETURN(w,
+                                AddCastTensor(w, nvinfer1::DataType::kFLOAT));
+      }
       LITERT_RETURN_IF_ERROR(MatchElementwiseRanks(out, w));
       auto* w_layer = network_->addElementWise(
           *out, *w, nvinfer1::ElementWiseOperation::kPROD);
