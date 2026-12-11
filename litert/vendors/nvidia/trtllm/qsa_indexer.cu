@@ -1479,6 +1479,12 @@ bool QsaScoreHeadResidentEnabled() {
   return qsa_score_head_resident.load(std::memory_order_relaxed) != 0;
 }
 
+std::atomic<int> qsa_select_prefetch{1};
+
+bool QsaSelectPrefetchEnabled() {
+  return qsa_select_prefetch.load(std::memory_order_relaxed) != 0;
+}
+
 // Bytes of a group's slot record: 16-byte loads read it.
 __host__ __device__ constexpr int32_t GroupOrderStride(int32_t slots) {
   return slots < 16 ? 16 : slots;
@@ -2675,6 +2681,66 @@ __global__ void __launch_bounds__(kSelectThreads) QsaSelectRowKernel(
 //     overflow, find exact threshold via 32-bit counting passes over memory.
 //  4. Emit ascending block indices via the shared above/equal bitmaps and
 //     exclusive scan, padded with -1.
+// Loads four consecutive scores at `b0`, using one 16-byte load when aligned
+// and in bounds and padding past `bound` with `kHiddenScore`.
+__device__ __forceinline__ float4 LoadFourScoresRaw(const float* __restrict__ s,
+                                                    int32_t bound,
+                                                    bool aligned4, int32_t b0) {
+  if (aligned4 && b0 + 3 < bound) {
+    return *reinterpret_cast<const float4*>(s + b0);
+  }
+  return make_float4(b0 < bound ? s[b0] : kHiddenScore,
+                     b0 + 1 < bound ? s[b0 + 1] : kHiddenScore,
+                     b0 + 2 < bound ? s[b0 + 2] : kHiddenScore,
+                     b0 + 3 < bound ? s[b0 + 3] : kHiddenScore);
+}
+
+__device__ __forceinline__ void DecodeFourScoreKeys(const float4& v,
+                                                    uint32_t (&keys)[4]) {
+  const float vals[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+  for (int e = 0; e < 4; ++e) {
+    keys[e] = vals[e] > kHiddenBelow ? ScoreKey(vals[e]) : 0u;
+  }
+}
+
+// Walks [0, bound) in kStreamGroups strides in ascending order. When kPrefetch
+// is true, keeps the next two strides' score loads in flight in registers
+// (issuing stride i + 2 before processing stride i).
+template <bool kPrefetch, typename Body>
+__device__ __forceinline__ void StreamScoreStrides(const float* __restrict__ s,
+                                                   int32_t bound, bool aligned4,
+                                                   int tid, Body&& body) {
+  if constexpr (!kPrefetch) {
+    for (int32_t base = 0; base < bound; base += kStreamGroups) {
+      uint32_t keys[4];
+      DecodeFourScoreKeys(
+          LoadFourScoresRaw(s, bound, aligned4, base + 4 * tid), keys);
+      body(base, keys);
+    }
+  } else {
+    constexpr int32_t kStep = kStreamGroups;
+    const float4 kEmpty =
+        make_float4(kHiddenScore, kHiddenScore, kHiddenScore, kHiddenScore);
+    float4 v0 = LoadFourScoresRaw(s, bound, aligned4, 4 * tid);
+    float4 v1 = kStep < bound
+                    ? LoadFourScoresRaw(s, bound, aligned4, kStep + 4 * tid)
+                    : kEmpty;
+    for (int32_t base = 0; base < bound; base += kStep) {
+      const float4 v2 =
+          (base + 2 * kStep < bound)
+              ? LoadFourScoresRaw(s, bound, aligned4, base + 2 * kStep + 4 * tid)
+              : kEmpty;
+      uint32_t keys[4];
+      DecodeFourScoreKeys(v0, keys);
+      body(base, keys);
+      v0 = v1;
+      v1 = v2;
+    }
+  }
+}
+
+template <bool kPrefetch>
 __global__ void __launch_bounds__(kStreamThreads) QsaSelectStreamKernel(
     LiteRtNvidiaQsaIndexerParams p, int32_t row0,
     const int32_t* __restrict__ start_pos, const int32_t* __restrict__ bounds,
@@ -2718,26 +2784,6 @@ __global__ void __launch_bounds__(kStreamThreads) QsaSelectStreamKernel(
   const int32_t words = (bound + 31) / 32;
   uint32_t* above_map = surv_key;
 
-  const auto load_four_keys = [&](int32_t b0, uint32_t (&keys)[4]) {
-    float vals[4];
-    if (aligned4 && b0 + 3 < bound) {
-      const float4 v = *reinterpret_cast<const float4*>(s + b0);
-      vals[0] = v.x;
-      vals[1] = v.y;
-      vals[2] = v.z;
-      vals[3] = v.w;
-    } else {
-      vals[0] = b0 < bound ? s[b0] : kHiddenScore;
-      vals[1] = b0 + 1 < bound ? s[b0 + 1] : kHiddenScore;
-      vals[2] = b0 + 2 < bound ? s[b0 + 2] : kHiddenScore;
-      vals[3] = b0 + 3 < bound ? s[b0 + 3] : kHiddenScore;
-    }
-#pragma unroll
-    for (int e = 0; e < 4; ++e) {
-      keys[e] = vals[e] > kHiddenBelow ? ScoreKey(vals[e]) : 0u;
-    }
-  };
-
   // Packs 4 block bits per lane (128 consecutive blocks per warp) into 4
   // bitmap words without atomics.
   const auto store_warp_bits = [&](uint32_t* map, int32_t base,
@@ -2756,19 +2802,18 @@ __global__ void __launch_bounds__(kStreamThreads) QsaSelectStreamKernel(
   uint32_t gmax[kPerThread] = {0u, 0u, 0u, 0u};
   uint32_t least_local = 0xFFFFFFFFu;
   int32_t valid_local = 0;
-  for (int32_t base = 0; base < bound; base += kStreamGroups) {
-    uint32_t keys[4];
-    load_four_keys(base + 4 * tid, keys);
+  StreamScoreStrides<kPrefetch>(
+      s, bound, aligned4, tid, [&](int32_t /*base*/, const uint32_t (&keys)[4]) {
 #pragma unroll
-    for (int e = 0; e < 4; ++e) {
-      const uint32_t k = keys[e];
-      if (k != 0u) {
-        gmax[e] = max(gmax[e], k);
-        least_local = min(least_local, k);
-        ++valid_local;
-      }
-    }
-  }
+        for (int e = 0; e < 4; ++e) {
+          const uint32_t k = keys[e];
+          if (k != 0u) {
+            gmax[e] = max(gmax[e], k);
+            least_local = min(least_local, k);
+            ++valid_local;
+          }
+        }
+      });
   uint32_t high_local = max(max(gmax[0], gmax[1]), max(gmax[2], gmax[3]));
   int32_t nonempty_local = (gmax[0] != 0u ? 1 : 0) + (gmax[1] != 0u ? 1 : 0) +
                            (gmax[2] != 0u ? 1 : 0) + (gmax[3] != 0u ? 1 : 0);
@@ -2802,15 +2847,14 @@ __global__ void __launch_bounds__(kStreamThreads) QsaSelectStreamKernel(
 
   if (valid <= p.block_topk) {
     // Every valid block is taken.
-    for (int32_t base = 0; base < bound; base += kStreamGroups) {
-      uint32_t keys[4];
-      load_four_keys(base + 4 * tid, keys);
-      const uint32_t bits4 =
-          (keys[0] != 0u ? 1u : 0u) | (keys[1] != 0u ? 2u : 0u) |
-          (keys[2] != 0u ? 4u : 0u) | (keys[3] != 0u ? 8u : 0u);
-      store_warp_bits(above_map, base, bits4);
-      store_warp_bits(equal_map, base, 0u);
-    }
+    StreamScoreStrides<kPrefetch>(
+        s, bound, aligned4, tid, [&](int32_t base, const uint32_t (&keys)[4]) {
+          const uint32_t bits4 =
+              (keys[0] != 0u ? 1u : 0u) | (keys[1] != 0u ? 2u : 0u) |
+              (keys[2] != 0u ? 4u : 0u) | (keys[3] != 0u ? 8u : 0u);
+          store_warp_bits(above_map, base, bits4);
+          store_warp_bits(equal_map, base, 0u);
+        });
     __syncthreads();
   } else {
     // Pass 1b: exact target-th largest of the 2,048 group maxima (lower bound
@@ -2851,49 +2895,49 @@ __global__ void __launch_bounds__(kStreamThreads) QsaSelectStreamKernel(
     // record keys equal to `low` in equal_map.
     if (tid == 0) surv_count_s = 0;
     __syncthreads();
-    for (int32_t base = 0; base < bound; base += kStreamGroups) {
-      const int32_t b0 = base + 4 * tid;
-      uint32_t keys[4];
-      load_four_keys(b0, keys);
-      uint32_t eq4 = 0u;
-      uint32_t ab4 = 0u;
+    StreamScoreStrides<kPrefetch>(
+        s, bound, aligned4, tid, [&](int32_t base, const uint32_t (&keys)[4]) {
+          const int32_t b0 = base + 4 * tid;
+          uint32_t eq4 = 0u;
+          uint32_t ab4 = 0u;
 #pragma unroll
-      for (int e = 0; e < 4; ++e) {
-        if (keys[e] > low) {
-          ++ab4;
-        } else if (low != 0u && keys[e] == low) {
-          eq4 |= (1u << e);
-        }
-      }
-      store_warp_bits(equal_map, base, eq4);
-
-      uint32_t warp_inc = ab4;
-#pragma unroll
-      for (int offset = 1; offset < 32; offset <<= 1) {
-        const uint32_t other = __shfl_up_sync(0xffffffffu, warp_inc, offset);
-        if (lane >= offset) warp_inc += other;
-      }
-      const uint32_t warp_total = __shfl_sync(0xffffffffu, warp_inc, 31);
-      if (warp_total != 0u) {
-        int32_t warp_base = 0;
-        if (lane == 31) {
-          warp_base =
-              atomicAdd(&surv_count_s, static_cast<int32_t>(warp_total));
-        }
-        warp_base = __shfl_sync(0xffffffffu, warp_base, 31);
-        int32_t pos = warp_base + static_cast<int32_t>(warp_inc - ab4);
-#pragma unroll
-        for (int e = 0; e < 4; ++e) {
-          if (keys[e] > low) {
-            if (pos < kStreamBuf) {
-              surv_key[pos] = keys[e];
-              surv_blk[pos] = b0 + e;
+          for (int e = 0; e < 4; ++e) {
+            if (keys[e] > low) {
+              ++ab4;
+            } else if (low != 0u && keys[e] == low) {
+              eq4 |= (1u << e);
             }
-            ++pos;
           }
-        }
-      }
-    }
+          store_warp_bits(equal_map, base, eq4);
+
+          uint32_t warp_inc = ab4;
+#pragma unroll
+          for (int offset = 1; offset < 32; offset <<= 1) {
+            const uint32_t other =
+                __shfl_up_sync(0xffffffffu, warp_inc, offset);
+            if (lane >= offset) warp_inc += other;
+          }
+          const uint32_t warp_total = __shfl_sync(0xffffffffu, warp_inc, 31);
+          if (warp_total != 0u) {
+            int32_t warp_base = 0;
+            if (lane == 31) {
+              warp_base =
+                  atomicAdd(&surv_count_s, static_cast<int32_t>(warp_total));
+            }
+            warp_base = __shfl_sync(0xffffffffu, warp_base, 31);
+            int32_t pos = warp_base + static_cast<int32_t>(warp_inc - ab4);
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+              if (keys[e] > low) {
+                if (pos < kStreamBuf) {
+                  surv_key[pos] = keys[e];
+                  surv_blk[pos] = b0 + e;
+                }
+                ++pos;
+              }
+            }
+          }
+        });
     __syncthreads();
 
     const int32_t count_above = surv_count_s;
@@ -2994,16 +3038,16 @@ __global__ void __launch_bounds__(kStreamThreads) QsaSelectStreamKernel(
           int32_t n1 = 0;
           int32_t n2 = 0;
           int32_t n3 = 0;
-          for (int32_t base = 0; base < bound; base += kStreamGroups) {
-            uint32_t keys[4];
-            load_four_keys(base + 4 * tid, keys);
+          StreamScoreStrides<kPrefetch>(
+              s, bound, aligned4, tid,
+              [&](int32_t /*base*/, const uint32_t (&keys)[4]) {
 #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-              n1 += keys[e] >= c1 ? 1 : 0;
-              n2 += keys[e] >= c2 ? 1 : 0;
-              n3 += keys[e] >= c3 ? 1 : 0;
-            }
-          }
+                for (int e = 0; e < 4; ++e) {
+                  n1 += keys[e] >= c1 ? 1 : 0;
+                  n2 += keys[e] >= c2 ? 1 : 0;
+                  n3 += keys[e] >= c3 ? 1 : 0;
+                }
+              });
           BlockSumThree32(&n1, &n2, &n3, sums, parity);
           parity ^= 1;
           int32_t reached = -1;
@@ -3020,22 +3064,22 @@ __global__ void __launch_bounds__(kStreamThreads) QsaSelectStreamKernel(
           if (reached == target) break;
         }
       }
-      for (int32_t base = 0; base < bound; base += kStreamGroups) {
-        uint32_t keys[4];
-        load_four_keys(base + 4 * tid, keys);
-        uint32_t ab4 = 0u;
-        uint32_t eq4 = 0u;
+      StreamScoreStrides<kPrefetch>(
+          s, bound, aligned4, tid,
+          [&](int32_t base, const uint32_t (&keys)[4]) {
+            uint32_t ab4 = 0u;
+            uint32_t eq4 = 0u;
 #pragma unroll
-        for (int e = 0; e < 4; ++e) {
-          if (keys[e] > threshold) {
-            ab4 |= (1u << e);
-          } else if (keys[e] == threshold && keys[e] != 0u) {
-            eq4 |= (1u << e);
-          }
-        }
-        store_warp_bits(above_map, base, ab4);
-        store_warp_bits(equal_map, base, eq4);
-      }
+            for (int e = 0; e < 4; ++e) {
+              if (keys[e] > threshold) {
+                ab4 |= (1u << e);
+              } else if (keys[e] == threshold && keys[e] != 0u) {
+                eq4 |= (1u << e);
+              }
+            }
+            store_warp_bits(above_map, base, ab4);
+            store_warp_bits(equal_map, base, eq4);
+          });
       __syncthreads();
     }
   }
@@ -3469,8 +3513,13 @@ void LaunchSelect(const LiteRtNvidiaQsaIndexerParams& p, int32_t row0,
                   int32_t* topk, cudaStream_t stream) {
   if (QsaSelectStreamEnabled() &&
       SelectsByStream(p.max_blocks, p.block_topk)) {
-    QsaSelectStreamKernel<<<rows, kStreamThreads, 0, stream>>>(
-        p, row0, start_pos, bounds, scores, topk);
+    if (QsaSelectPrefetchEnabled()) {
+      QsaSelectStreamKernel<true><<<rows, kStreamThreads, 0, stream>>>(
+          p, row0, start_pos, bounds, scores, topk);
+    } else {
+      QsaSelectStreamKernel<false><<<rows, kStreamThreads, 0, stream>>>(
+          p, row0, start_pos, bounds, scores, topk);
+    }
     return;
   }
   if (SelectsByRow(p)) {
@@ -3829,4 +3878,8 @@ extern "C" void LiteRtNvidiaSetQsaIndexerScoreResident(int32_t enabled) {
 
 extern "C" void LiteRtNvidiaSetQsaScoreHeadResidentForTest(int32_t enabled) {
   qsa_score_head_resident.store(enabled, std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaSetQsaSelectPrefetchForTest(int32_t enabled) {
+  qsa_select_prefetch.store(enabled, std::memory_order_relaxed);
 }

@@ -1450,6 +1450,13 @@ struct ScopedQsaScoreHeadResident {
   }
 };
 
+struct ScopedQsaSelectPrefetch {
+  explicit ScopedQsaSelectPrefetch(int32_t enabled) {
+    LiteRtNvidiaSetQsaSelectPrefetchForTest(enabled);
+  }
+  ~ScopedQsaSelectPrefetch() { LiteRtNvidiaSetQsaSelectPrefetchForTest(1); }
+};
+
 TEST(QsaIndexerTest, SelectInRegistersFastMatchesLegacyBitForBit) {
   ScopedQsaIndexerSelectStream disable_stream(0);
   const auto compare_update = [&](const IndexerCase& c,
@@ -1997,6 +2004,338 @@ TEST(QsaIndexerTest, SelectStreamMatchesLegacyBitForBit) {
                           on_run.topk.size() * sizeof(int32_t)),
               0)
         << "stream row_model rows=" << rows;
+  }
+}
+
+TEST(QsaIndexerTest, SelectStreamPrefetchMatchesLegacyBitForBit) {
+  const auto compare_prefetch = [&](const IndexerCase& c,
+                                    const std::string& label,
+                                    const std::vector<int32_t>* exact_want) {
+    SCOPED_TRACE(label);
+    IndexerRun legacy_run, no_prefetch_run, prefetch_run;
+    {
+      ScopedQsaIndexerSelectStream stream_off(0);
+      legacy_run = RunIndexer(c);
+    }
+    {
+      ScopedQsaIndexerSelectStream stream_on(1);
+      ScopedQsaSelectPrefetch pref_off(0);
+      no_prefetch_run = RunIndexer(c);
+    }
+    {
+      ScopedQsaIndexerSelectStream stream_on(1);
+      ScopedQsaSelectPrefetch pref_on(1);
+      prefetch_run = RunIndexer(c);
+    }
+    ASSERT_EQ(prefetch_run.topk.size(), no_prefetch_run.topk.size());
+    ASSERT_EQ(prefetch_run.topk.size(), legacy_run.topk.size());
+    const size_t bytes = prefetch_run.topk.size() * sizeof(int32_t);
+    EXPECT_EQ(std::memcmp(prefetch_run.topk.data(), no_prefetch_run.topk.data(),
+                          bytes),
+              0)
+        << label << " vs no-prefetch stream";
+    EXPECT_EQ(
+        std::memcmp(prefetch_run.topk.data(), legacy_run.topk.data(), bytes), 0)
+        << label << " vs legacy select";
+    if (exact_want != nullptr) {
+      for (int r = 0; r < c.shape.rows; ++r) {
+        const std::vector<int32_t> got(
+            prefetch_run.topk.begin() + r * c.shape.block_topk,
+            prefetch_run.topk.begin() + (r + 1) * c.shape.block_topk);
+        EXPECT_EQ(got, *exact_want) << label << " row=" << r;
+      }
+    }
+  };
+
+  // Exact stride boundaries: bound in {1, 2047, 2048, 2049, 4095, 4096, 4097,
+  // 6145, 65536} with max_blocks = 65536 (aligned4 == true), plus unaligned
+  // max_blocks = 4097 (odd rows aligned4 == false).
+  for (const int bound : {1, 2047, 2048, 2049, 4095, 4096, 4097, 6145, 65536}) {
+    for (const int topk :
+         (bound == 1 ? std::vector<int>{1, 512} : std::vector<int>{512})) {
+      ref::IndexerShape shape;
+      shape.rows = 2;
+      shape.index_heads = 2;
+      shape.index_dim = 16;
+      shape.rotary_dim = 8;
+      shape.max_blocks = 65536;
+      shape.block_topk = topk;
+      shape.mask_len = 4 * shape.max_blocks;
+      shape.scale = 0.25f;
+      shape.fp16_state = (bound % 2 == 1);
+      // (start_pos + rows) / 4 == bound; when bound == max_blocks, clamp hits.
+      const int start_pos =
+          bound == shape.max_blocks ? (4 * bound - 1) : (4 * bound - 2);
+      IndexerCase c = MakeIndexerCase(shape, start_pos, 900 + bound + topk);
+      c.q_type = kLiteRtNvidiaQsaFloat16;
+      c.bool_mask = true;
+      compare_prefetch(c,
+                       "aligned bound=" + std::to_string(bound) +
+                           " topk=" + std::to_string(topk),
+                       nullptr);
+    }
+  }
+  for (const int bound : {1, 2047, 2048, 2049, 4097}) {
+    ref::IndexerShape shape;
+    shape.rows = 3;
+    shape.index_heads = 2;
+    shape.index_dim = 16;
+    shape.rotary_dim = 8;
+    shape.max_blocks = 4097;
+    shape.block_topk = 256;
+    shape.mask_len = 4 * shape.max_blocks;
+    shape.scale = 0.25f;
+    shape.fp16_state = true;
+    const int start_pos =
+        bound == shape.max_blocks ? (4 * bound - 1) : (4 * bound - 3);
+    IndexerCase c = MakeIndexerCase(shape, start_pos, 950 + bound);
+    c.q_type = kLiteRtNvidiaQsaFloat16;
+    c.bool_mask = true;
+    compare_prefetch(c, "unaligned4097 bound=" + std::to_string(bound),
+                     nullptr);
+  }
+
+  // Ties, fewer valid blocks than block_topk, all hidden, and survivor-buffer
+  // overflow (Case B2) exercising every pipelined loop inside
+  // QsaSelectStreamKernel.
+  {
+    const auto value = [](int m) { return static_cast<float>(m) / 4096.0f; };
+    constexpr int kBlocks = 65536;
+    constexpr int kTopk = 512;
+
+    // Fewer valid blocks than block_topk across full 65,536-block span.
+    {
+      IndexerCase c = ScoredBlocks(std::vector<float>(kBlocks - 1, value(10)),
+                                   kTopk, 2, kBlocks);
+      std::vector<int32_t> want;
+      for (int b = 0; b < kBlocks - 1; ++b) {
+        if (b % 500 == 11) {
+          want.push_back(b);
+        } else {
+          for (int r = 0; r < 2; ++r) c.mask.Set(r, 4 * b + 1, false);
+        }
+      }
+      ASSERT_LT(static_cast<int>(want.size()), kTopk);
+      ASSERT_GT(want.size(), 100u);
+      want.resize(kTopk, -1);
+      compare_prefetch(c, "prefetch sparse valid<K", &want);
+    }
+    // All hidden (valid == 0).
+    {
+      IndexerCase c =
+          ScoredBlocks(std::vector<float>(3000, value(7)), kTopk, 2, kBlocks);
+      c.mask.Causal(0, /*valid=*/0);
+      const std::vector<int32_t> want(kTopk, -1);
+      compare_prefetch(c, "prefetch all hidden", &want);
+    }
+    // All tied at 0.0f across 65,535 blocks.
+    {
+      IndexerCase c = ScoredBlocks(std::vector<float>(kBlocks - 1, 0.0f), kTopk,
+                                   2, kBlocks);
+      std::fill(c.q.begin(), c.q.end(), 0.0f);
+      std::vector<int32_t> want(kTopk);
+      for (int i = 0; i < kTopk; ++i) want[i] = i;
+      compare_prefetch(c, "prefetch all zero ties", &want);
+    }
+    // Dense ties at L (Case A) and above L (Case B1).
+    {
+      std::vector<float> values(kBlocks - 1, value(50));
+      for (int i = 0; i < 20000; ++i) {
+        values[(i * 3 + 1) % values.size()] = value(150);
+      }
+      for (int i = 0; i < 100; ++i) {
+        values[values.size() - 1 - i * 19] = value(300 + i);
+      }
+      const auto want = BestBlocks(values, kTopk);
+      compare_prefetch(ScoredBlocks(values, kTopk, 2, kBlocks),
+                       "prefetch ties Case A", &want);
+    }
+    // Survivor-buffer overflow (Case B2): >2048 blocks strictly above L with
+    // ties at the true threshold.
+    {
+      std::vector<float> values(kBlocks - 1, value(100));
+      int high_idx = 0;
+      for (int b = 0; b < static_cast<int>(values.size()); ++b) {
+        if ((b % 2048) < 128) {
+          if (high_idx < 300) {
+            values[b] = value(500 + high_idx);
+          } else if (high_idx < 1500) {
+            values[b] = value(400);
+          } else {
+            values[b] = value(200 + (high_idx % 150));
+          }
+          ++high_idx;
+        }
+      }
+      ASSERT_GT(high_idx, 2048);
+      const auto want = BestBlocks(values, kTopk);
+      compare_prefetch(ScoredBlocks(values, kTopk, 2, kBlocks),
+                       "prefetch overflow Case B2", &want);
+    }
+    // Survivor-buffer overflow with L == 0 (few nonempty groups).
+    {
+      std::vector<float> values(kBlocks - 1, value(10));
+      int valid_idx = 0;
+      for (int b = 0; b < static_cast<int>(values.size()); ++b) {
+        if ((b % 2048) < 200) {
+          values[b] = value(100 + ((valid_idx * 73) % 400));
+          ++valid_idx;
+        }
+      }
+      ASSERT_GT(valid_idx, 2048);
+      IndexerCase c = ScoredBlocks(values, kTopk, 2, kBlocks);
+      std::vector<float> masked_scores(values.size(), -1e9f);
+      for (int b = 0; b < static_cast<int>(values.size()); ++b) {
+        if ((b % 2048) < 200) {
+          masked_scores[b] = values[b];
+        } else {
+          for (int r = 0; r < 2; ++r) c.mask.Set(r, 4 * b, false);
+        }
+      }
+      const auto want = BestBlocks(masked_scores, kTopk);
+      compare_prefetch(c, "prefetch overflow L=0 Case B2", &want);
+    }
+  }
+
+  // CUDA graph capture (Global + ThreadLocal) + mutated in-place replay.
+  {
+    ref::IndexerShape s;
+    s.rows = 64;
+    s.index_heads = 4;
+    s.index_dim = 64;
+    s.rotary_dim = 32;
+    s.max_blocks = 16384;
+    s.block_topk = 512;
+    s.mask_len = 4 * s.max_blocks;
+    s.scale = 0.125f;
+    s.fp16_state = true;
+    IndexerCase c1 = MakeIndexerCase(s, 4 * 16001 + 2, 971);
+    c1.q_type = kLiteRtNvidiaQsaFloat16;
+    c1.bool_mask = true;
+    HoldInTypes(c1);
+    IndexerCase c2 = MakeIndexerCase(s, 4 * 14003 + 1, 973);
+    c2.q_type = kLiteRtNvidiaQsaFloat16;
+    c2.bool_mask = true;
+    HoldInTypes(c2);
+
+    const Typed q1 = AsType(c1.q, kLiteRtNvidiaQsaFloat16);
+    const Typed q2 = AsType(c2.q, kLiteRtNvidiaQsaFloat16);
+    const Typed k1 = AsType(c1.k_new, kLiteRtNvidiaQsaFloat16);
+    const Typed ring1 = AsType(c1.ring, kLiteRtNvidiaQsaFloat16);
+    const Typed pool1 = AsType(c1.pool, kLiteRtNvidiaQsaFloat16);
+
+    LiteRtNvidiaQsaIndexerParams params = {};
+    params.rows = s.rows;
+    params.index_heads = s.index_heads;
+    params.index_dim = s.index_dim;
+    params.rotary_dim = s.rotary_dim;
+    params.max_blocks = s.max_blocks;
+    params.block_topk = s.block_topk;
+    params.mask_len = s.mask_len;
+    params.q_type = kLiteRtNvidiaQsaFloat16;
+    params.state_type = kLiteRtNvidiaQsaFloat16;
+    params.mask_type = kLiteRtNvidiaQsaMaskBool;
+    params.rms_norm_eps = s.eps;
+    params.scale = s.scale;
+    const size_t ws_bytes = LiteRtNvidiaQsaIndexerWorkspaceBytes(&params);
+    const size_t topk_elems =
+        static_cast<size_t>(params.rows) * params.block_topk;
+
+    Device q_d = Upload(q1.bytes), k_d = Upload(k1.bytes);
+    Device norm_d = Upload(c1.norm), cos_d = Upload(c1.cos),
+           sin_d = Upload(c1.sin);
+    Device pos_d = Upload(std::vector<int32_t>{c1.start_pos});
+    Device mask_d = Upload(c1.mask.bools);
+    Device ring_d = Upload(ring1.bytes), pool_d = Upload(pool1.bytes);
+    Device topk_d = Allocate(topk_elems * sizeof(int32_t));
+    Device work_d = Allocate(ws_bytes);
+
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+
+    const auto capture_and_replay = [&](cudaStreamCaptureMode cap_mode,
+                                        int32_t prefetch, size_t* num_nodes_out,
+                                        std::vector<int32_t>* replay1_out,
+                                        std::vector<int32_t>* replay2_out) {
+      ScopedQsaIndexerSelectStream stream_on(1);
+      ScopedQsaSelectPrefetch pref_guard(prefetch);
+      ASSERT_EQ(cudaMemcpy(q_d.get(), q1.bytes.data(), q1.bytes.size(),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(pos_d.get(), &c1.start_pos, sizeof(int32_t),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(mask_d.get(), c1.mask.bools.data(),
+                           c1.mask.bools.size(), cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(ring_d.get(), ring1.bytes.data(), ring1.bytes.size(),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(pool_d.get(), pool1.bytes.data(), pool1.bytes.size(),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+
+      cudaGraph_t graph = nullptr;
+      ASSERT_EQ(cudaStreamBeginCapture(stream, cap_mode), cudaSuccess);
+      ASSERT_EQ(LiteRtNvidiaLaunchQsaIndexerUpdate(
+                    &params, q_d.get(), k_d.get(), ring_d.get(), pool_d.get(),
+                    static_cast<const float*>(norm_d.get()),
+                    static_cast<const float*>(cos_d.get()),
+                    static_cast<const float*>(sin_d.get()),
+                    static_cast<const int32_t*>(pos_d.get()), mask_d.get(),
+                    static_cast<int32_t*>(topk_d.get()), work_d.get(), stream),
+                cudaSuccess);
+      ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+      ASSERT_NE(graph, nullptr);
+      ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, num_nodes_out), cudaSuccess);
+      cudaGraphExec_t exec = nullptr;
+      ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+      ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      *replay1_out = Download<int32_t>(topk_d, topk_elems);
+
+      ASSERT_EQ(cudaMemcpy(q_d.get(), q2.bytes.data(), q2.bytes.size(),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(pos_d.get(), &c2.start_pos, sizeof(int32_t),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(mask_d.get(), c2.mask.bools.data(),
+                           c2.mask.bools.size(), cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(ring_d.get(), ring1.bytes.data(), ring1.bytes.size(),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(pool_d.get(), pool1.bytes.data(), pool1.bytes.size(),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      *replay2_out = Download<int32_t>(topk_d, topk_elems);
+
+      cudaGraphExecDestroy(exec);
+      cudaGraphDestroy(graph);
+    };
+
+    for (const cudaStreamCaptureMode cap_mode :
+         {cudaStreamCaptureModeGlobal, cudaStreamCaptureModeThreadLocal}) {
+      size_t nodes_off = 0, nodes_on = 0;
+      std::vector<int32_t> off1, off2, on1, on2;
+      capture_and_replay(cap_mode, 0, &nodes_off, &off1, &off2);
+      capture_and_replay(cap_mode, 1, &nodes_on, &on1, &on2);
+      ASSERT_EQ(on1.size(), topk_elems);
+      ASSERT_EQ(on2.size(), topk_elems);
+      EXPECT_LE(nodes_on, nodes_off);
+      EXPECT_EQ(
+          std::memcmp(on1.data(), off1.data(), topk_elems * sizeof(int32_t)),
+          0);
+      EXPECT_EQ(
+          std::memcmp(on2.data(), off2.data(), topk_elems * sizeof(int32_t)),
+          0);
+      EXPECT_NE(
+          std::memcmp(on1.data(), on2.data(), topk_elems * sizeof(int32_t)), 0);
+    }
+    cudaStreamDestroy(stream);
   }
 }
 
