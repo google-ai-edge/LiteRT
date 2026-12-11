@@ -195,4 +195,27 @@ enum LiteRtNvidiaRotatedLinearPrefillCodes : int32_t {
 // to the environment's choice. Every output has the same bits in all four.
 extern "C" void LiteRtNvidiaSetRotatedLinearPrefillCodesForTest(int32_t mode);
 
+// The kernel geometry of the prefill GEMM launches. Every geometry computes
+// exact int32 products through the same FP32 epilogue and produces the same
+// output bits.
+enum LiteRtNvidiaRotatedLinearGemmGeometry : int32_t {
+  // Legacy combined kernel (all bit widths in one kernel). The default.
+  kLiteRtNvidiaRotatedLinearGemmGeometryLegacy = 0,
+  // Per-width kernels with the legacy 3-stage geometry; small mixed-width
+  // batches ((rows / 128) * tiles <= SM count) stay on the combined kernel,
+  // larger mixed-width batches split into one uniform launch per width.
+  kLiteRtNvidiaRotatedLinearGemmGeometryUniform = 1,
+};
+
+// Which geometry the GEMM launches run: Legacy (0) unless the environment has
+// LITERT_NVIDIA_ROTATED_LINEAR_GEMM_GEOMETRY set to a value of the enum, read
+// once per process. For tests: a value of the enum whatever the environment
+// says; a negative value goes back to the environment's choice.
+extern "C" void LiteRtNvidiaSetRotatedLinearGemmGeometryForTest(int32_t mode);
+
+// Overrides the device multiprocessor count used by the mixed-width batch
+// split rule in tests: > 0 forces `sm_count`; <= 0 restores the device count.
+extern "C" void LiteRtNvidiaSetRotatedLinearGemmSmCountForTest(
+    int32_t sm_count);
+
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_ROTATED_LINEAR_GEMM_H_

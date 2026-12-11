@@ -674,17 +674,44 @@ __global__ void __launch_bounds__(kThreads, 1)
   }
 }
 
-// The kernel's opt-in shared memory, once per device; outside a stream
-// capture's reach.
-cudaError_t EnsureKernelAttributes() {
+// Uniform-width GEMM kernel: one weight bit width per kernel so ptxas stays
+// within 128 registers/thread with zero stack frame.
+template <int kBits>
+__global__ void __launch_bounds__(kThreads, 2)
+    RotatedLinearGemmUniformKernel(GemmArgs args) {
+  extern __shared__ __align__(16) unsigned char smem[];
+  int index = 0;
+#pragma unroll
+  for (int i = 1; i < kMaxMembers; ++i) {
+    if (i < args.num_members &&
+        static_cast<int>(blockIdx.y) >= args.members[i].first_tile) {
+      index = i;
+    }
+  }
+  const GemmMemberArgs member = args.members[index];
+  const int tile = static_cast<int>(blockIdx.y) - member.first_tile;
+  GemmBlock<kBits>(member, args.input_size, tile, smem);
+}
+
+constexpr int kMaxGemmKernelSlots = 8;
+constexpr int kGemmSlotCombined = 0;
+constexpr int kGemmSlotUniform2 = 1;
+constexpr int kGemmSlotUniform4 = 2;
+constexpr int kGemmSlotUniform8 = 3;
+
+// Opts in to dynamic shared memory once per (kernel slot, device), outside a
+// stream capture's reach.
+cudaError_t EnsureGemmKernelAttributes(int slot, const void* func,
+                                       int max_shared_bytes) {
   static constexpr int kMaxDevices = 64;
-  static std::atomic<int> configured[kMaxDevices]{};
+  static std::atomic<int> configured[kMaxGemmKernelSlots][kMaxDevices]{};
   int device = -1;
   const bool cacheable = cudaGetDevice(&device) == cudaSuccess &&
-                         device >= 0 && device < kMaxDevices;
+                         device >= 0 && device < kMaxDevices && slot >= 0 &&
+                         slot < kMaxGemmKernelSlots;
   if (!cacheable) {
     static_cast<void>(cudaGetLastError());
-  } else if (configured[device].load(std::memory_order_acquire) != 0) {
+  } else if (configured[slot][device].load(std::memory_order_acquire) != 0) {
     return cudaSuccess;
   }
   cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
@@ -694,15 +721,103 @@ cudaError_t EnsureKernelAttributes() {
     static_cast<void>(cudaGetLastError());
   }
   const cudaError_t status = cudaFuncSetAttribute(
-      RotatedLinearGemmKernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-      kMaxSharedBytes);
+      func, cudaFuncAttributeMaxDynamicSharedMemorySize, max_shared_bytes);
   if (swapped) {
     static_cast<void>(cudaThreadExchangeStreamCaptureMode(&mode));
   }
   if (status == cudaSuccess && cacheable) {
-    configured[device].store(1, std::memory_order_release);
+    configured[slot][device].store(1, std::memory_order_release);
   }
   return status;
+}
+
+std::atomic<int32_t> gemm_geometry_override{-1};
+std::atomic<int32_t> gemm_sm_count_override{0};
+
+int32_t GemmGeometryMode() {
+  const int32_t forced = gemm_geometry_override.load(std::memory_order_relaxed);
+  if (forced >= 0) return forced;
+  static const int32_t from_environment = [] {
+    const char* value =
+        std::getenv("LITERT_NVIDIA_ROTATED_LINEAR_GEMM_GEOMETRY");
+    if (value != nullptr && std::strcmp(value, "1") == 0) {
+      return static_cast<int32_t>(
+          kLiteRtNvidiaRotatedLinearGemmGeometryUniform);
+    }
+    return static_cast<int32_t>(kLiteRtNvidiaRotatedLinearGemmGeometryLegacy);
+  }();
+  return from_environment;
+}
+
+int32_t GemmDeviceSmCount() {
+  const int32_t forced = gemm_sm_count_override.load(std::memory_order_relaxed);
+  if (forced > 0) return forced;
+  static constexpr int kMaxDevices = 64;
+  static std::atomic<int32_t> cached_sms[kMaxDevices]{};
+  int device = -1;
+  if (cudaGetDevice(&device) != cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    return 1;
+  }
+  const bool cacheable = device >= 0 && device < kMaxDevices;
+  if (cacheable) {
+    const int32_t sms = cached_sms[device].load(std::memory_order_acquire);
+    if (sms > 0) return sms;
+  }
+  int sms = 0;
+  if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) !=
+          cudaSuccess ||
+      sms < 1) {
+    static_cast<void>(cudaGetLastError());
+    return 1;
+  }
+  if (cacheable) {
+    cached_sms[device].store(sms, std::memory_order_release);
+  }
+  return sms;
+}
+
+cudaError_t LaunchCombinedGemm(const GemmArgs& args, int32_t rows,
+                               int32_t tiles, int shared_bytes,
+                               cudaStream_t stream) {
+  const cudaError_t attr_status = EnsureGemmKernelAttributes(
+      kGemmSlotCombined, reinterpret_cast<const void*>(RotatedLinearGemmKernel),
+      kMaxSharedBytes);
+  if (attr_status != cudaSuccess) return attr_status;
+  RotatedLinearGemmKernel<<<dim3(rows / kBlockRows, tiles), kThreads,
+                            static_cast<size_t>(shared_bytes), stream>>>(args);
+  return cudaGetLastError();
+}
+
+template <int kBits>
+cudaError_t LaunchUniformGemmKernel(int slot, const GemmArgs& args,
+                                    int32_t rows, int32_t tiles,
+                                    cudaStream_t stream) {
+  constexpr int kSharedBytes = Geometry<kBits>::kSharedBytes;
+  const void* func =
+      reinterpret_cast<const void*>(RotatedLinearGemmUniformKernel<kBits>);
+  const cudaError_t attr_status =
+      EnsureGemmKernelAttributes(slot, func, kSharedBytes);
+  if (attr_status != cudaSuccess) return attr_status;
+  RotatedLinearGemmUniformKernel<kBits>
+      <<<dim3(rows / kBlockRows, tiles), kThreads,
+         static_cast<size_t>(kSharedBytes), stream>>>(args);
+  return cudaGetLastError();
+}
+
+cudaError_t LaunchUniformGemm(int bit_width, const GemmArgs& args, int32_t rows,
+                              int32_t tiles, cudaStream_t stream) {
+  switch (bit_width) {
+    case 2:
+      return LaunchUniformGemmKernel<2>(kGemmSlotUniform2, args, rows, tiles,
+                                        stream);
+    case 4:
+      return LaunchUniformGemmKernel<4>(kGemmSlotUniform4, args, rows, tiles,
+                                        stream);
+    default:
+      return LaunchUniformGemmKernel<8>(kGemmSlotUniform8, args, rows, tiles,
+                                        stream);
+  }
 }
 
 size_t Align(size_t bytes) { return (bytes + 255) / 256 * 256; }
@@ -793,11 +908,13 @@ cudaError_t LaunchGemmBatches(
     return reinterpret_cast<int32_t*>(
         group_base + group_layout.key_bytes * key + group_layout.offsets);
   };
+  const int32_t geometry_mode = GemmGeometryMode();
   for (int32_t first = 0; first < num_members; first += kMaxMembers) {
     const int32_t count = std::min<int32_t>(kMaxMembers, num_members - first);
     GemmArgs args{};
     int32_t tiles = 0;
     int shared_bytes = 0;
+    int32_t uniform_bits = members[first].bit_width;
     for (int32_t i = 0; i < count; ++i) {
       const LiteRtNvidiaRotatedLinearGemmMember& member = members[first + i];
       const LiteRtNvidiaRotatedLinearGemmKey& key = keys[member.key];
@@ -819,14 +936,46 @@ cudaError_t LaunchGemmBatches(
       m.first_tile = tiles;
       tiles += (member.output_size + kBlockCols - 1) / kBlockCols;
       shared_bytes = std::max(shared_bytes, SharedBytes(member.bit_width));
+      if (member.bit_width != uniform_bits) uniform_bits = 0;
     }
     args.num_members = count;
     args.input_size = input_size;
-    RotatedLinearGemmKernel<<<dim3(rows / kBlockRows, tiles), kThreads,
-                              static_cast<size_t>(shared_bytes), stream>>>(
-        args);
-    const cudaError_t status = cudaGetLastError();
-    if (status != cudaSuccess) return status;
+    if (geometry_mode == kLiteRtNvidiaRotatedLinearGemmGeometryLegacy) {
+      const cudaError_t status =
+          LaunchCombinedGemm(args, rows, tiles, shared_bytes, stream);
+      if (status != cudaSuccess) return status;
+      continue;
+    }
+    if (uniform_bits != 0) {
+      const cudaError_t status =
+          LaunchUniformGemm(uniform_bits, args, rows, tiles, stream);
+      if (status != cudaSuccess) return status;
+      continue;
+    }
+    const int64_t total_blocks =
+        static_cast<int64_t>(rows / kBlockRows) * tiles;
+    if (total_blocks <= GemmDeviceSmCount()) {
+      const cudaError_t status =
+          LaunchCombinedGemm(args, rows, tiles, shared_bytes, stream);
+      if (status != cudaSuccess) return status;
+      continue;
+    }
+    for (const int bits : {2, 4, 8}) {
+      GemmArgs sub{};
+      int32_t sub_tiles = 0;
+      for (int32_t i = 0; i < count; ++i) {
+        if (args.members[i].bit_width != bits) continue;
+        GemmMemberArgs m = args.members[i];
+        m.first_tile = sub_tiles;
+        sub.members[sub.num_members++] = m;
+        sub_tiles += (m.output_size + kBlockCols - 1) / kBlockCols;
+      }
+      if (sub.num_members == 0) continue;
+      sub.input_size = input_size;
+      const cudaError_t status =
+          LaunchUniformGemm(bits, sub, rows, sub_tiles, stream);
+      if (status != cudaSuccess) return status;
+    }
   }
   return cudaSuccess;
 }
@@ -872,6 +1021,23 @@ extern "C" void LiteRtNvidiaSetRotatedLinearPrefillCodesForTest(int32_t mode) {
   }
   litert::nvidia::rotated_linear_gemm::prefill_codes_override.store(
       stored, std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaSetRotatedLinearGemmGeometryForTest(int32_t mode) {
+  int32_t stored = kLiteRtNvidiaRotatedLinearGemmGeometryLegacy;
+  if (mode < 0) {
+    stored = -1;
+  } else if (mode == kLiteRtNvidiaRotatedLinearGemmGeometryUniform) {
+    stored = mode;
+  }
+  litert::nvidia::rotated_linear_gemm::gemm_geometry_override.store(
+      stored, std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaSetRotatedLinearGemmSmCountForTest(
+    int32_t sm_count) {
+  litert::nvidia::rotated_linear_gemm::gemm_sm_count_override.store(
+      sm_count > 0 ? sm_count : 0, std::memory_order_relaxed);
 }
 
 extern "C" bool LiteRtNvidiaRotatedLinearGemmSupports(int32_t rows,
@@ -926,8 +1092,7 @@ extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearGemmGroup(
       return cudaErrorInvalidValue;
     }
   }
-  cudaError_t status = EnsureKernelAttributes();
-  if (status != cudaSuccess) return status;
+  cudaError_t status = cudaSuccess;
   const GroupWorkspace layout = GroupLayout(rows, input_size, num_keys);
   char* base = static_cast<char*>(workspace);
   const auto codes_of = [&](int32_t key) {
@@ -1025,8 +1190,7 @@ extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearPrefillGroup(
     }
     if (members[i].centered != 0) centered_key[members[i].key] = true;
   }
-  cudaError_t status = EnsureKernelAttributes();
-  if (status != cudaSuccess) return status;
+  cudaError_t status = cudaSuccess;
 
   const int32_t num_rotated = CountRotatedKeys(keys, num_keys);
   const PipelineWorkspace layout =
