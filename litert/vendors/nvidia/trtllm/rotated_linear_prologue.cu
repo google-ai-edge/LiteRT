@@ -1012,7 +1012,565 @@ __global__ void __launch_bounds__(kReduceThreads)
 // Opts in to extended dynamic shared memory once per (kernel slot, device)
 // when needed, using relaxed capture mode so first-time launch during CUDA
 // graph capture remains capture-safe (matching subbyte_gemm.cu).
-constexpr int kMaxKernelSlots = 8;
+constexpr int kMaxKernelSlots = 24;
+
+std::atomic<int32_t> rotation_forced_tiles{0};
+
+__device__ __forceinline__ void StoreRotatedFloat4(void* output, size_t idx4,
+                                                   float4 v, bool out_bf16) {
+  if (out_bf16) {
+    static_cast<uint2*>(output)[idx4] = PackBf16x4(v.x, v.y, v.z, v.w);
+  } else {
+    static_cast<float4*>(output)[idx4] = v;
+  }
+}
+
+__device__ __forceinline__ void StoreRotatedScalar(void* output, size_t idx,
+                                                   float v, bool out_bf16) {
+  if (out_bf16) {
+    static_cast<__nv_bfloat16*>(output)[idx] = __float2bfloat16_rn(v);
+  } else {
+    static_cast<float*>(output)[idx] = v;
+  }
+}
+
+// Column-tiled vectorized rotation kernel: grid = (rows, tiles).
+// Each CTA loads the full BF16 input row into buf_x4, runs stage d for its
+// column tile [c4_begin, c4_end), runs stage m (when kTwoStage) over those
+// exact columns, writes FP32 or BF16 directly to global `output`, and (when
+// !kOutBf16 && tile_ranges != nullptr) writes its tile's (min, max) pair.
+template <bool kSwizzle, bool kTwoStage, bool kOutBf16, int kBlockThreads>
+__global__ void __launch_bounds__(kBlockThreads)
+    RotatedLinearRotationTiledFastKernel(
+        const uint2* __restrict__ x, const float4* __restrict__ rot_d4,
+        const float4* __restrict__ rot_m4, void* __restrict__ output,
+        float* __restrict__ tile_ranges, int32_t input_size, int32_t d,
+        int32_t x_stride4, int32_t tile_stride4, int32_t rd_stride4,
+        int32_t rm_stride4) {
+  constexpr int kBlockWarps = kBlockThreads / kWarpSize;
+  extern __shared__ float4 smem4[];
+  __shared__ float warp_min[kOutBf16 ? 1 : kBlockWarps];
+  __shared__ float warp_max[kOutBf16 ? 1 : kBlockWarps];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int d4 = d >> 2;
+  const int m = input_size / d;
+  const int m4 = m >> 2;
+  const int total4 = input_size >> 2;
+  const size_t row = static_cast<size_t>(blockIdx.x);
+  const int tile = static_cast<int>(blockIdx.y);
+  const int tiles = static_cast<int>(gridDim.y);
+  const int c4_begin = (tile * d4) / tiles;
+  const int c4_end = ((tile + 1) * d4) / tiles;
+  const int tile_d4 = c4_end - c4_begin;
+  const int tile_w = tile_d4 << 2;
+  const int col_begin = c4_begin << 2;
+  const size_t row_offset4 = row * static_cast<size_t>(total4);
+  const size_t row_offset = row * static_cast<size_t>(input_size);
+
+  float4* buf_x4 = smem4;
+  float4* buf_y4 = buf_x4 + static_cast<size_t>(m) * x_stride4;
+  float4* buf_rd4 =
+      buf_y4 + (kTwoStage ? static_cast<size_t>(m) * tile_stride4 : 0);
+  float4* buf_rm4 =
+      buf_rd4 + (rd_stride4 > 0 ? static_cast<size_t>(tile_w) * rd_stride4 : 0);
+  float* buf_y = reinterpret_cast<float*>(buf_y4);
+  const int tile_stride = tile_stride4 << 2;
+
+  // Step 1: Load BF16 row plus this tile's rot_d rows and rot_m (when they fit
+  // in shared memory) in one burst of global loads before the single barrier.
+  const uint2* x_row = x + row_offset4;
+  const int step_r4 = kBlockThreads / d4;
+  const int step_c4 = kBlockThreads - step_r4 * d4;
+  {
+    int r = tid / d4;
+    int c4 = tid - r * d4;
+    for (int idx4 = tid; idx4 < total4; idx4 += kBlockThreads) {
+      buf_x4[SmemIdx4<kSwizzle>(r, c4, x_stride4)] =
+          UnpackBf16x4(__ldg(x_row + idx4));
+      r += step_r4;
+      c4 += step_c4;
+      if (c4 >= d4) {
+        c4 -= d4;
+        ++r;
+      }
+    }
+  }
+  if (rd_stride4 > 0) {
+    const int rd_total4 = tile_w * d4;
+    const float4* rd_src = rot_d4 + static_cast<size_t>(col_begin) * d4;
+    int r = tid / d4;
+    int c4 = tid - r * d4;
+    for (int idx4 = tid; idx4 < rd_total4; idx4 += kBlockThreads) {
+      buf_rd4[r * rd_stride4 + c4] = __ldg(rd_src + idx4);
+      r += step_r4;
+      c4 += step_c4;
+      if (c4 >= d4) {
+        c4 -= d4;
+        ++r;
+      }
+    }
+  }
+  if constexpr (kTwoStage) {
+    if (rm_stride4 > 0) {
+      const int rm_total4 = m * m4;
+      const int rm_step_r = kBlockThreads / m4;
+      const int rm_step_c = kBlockThreads - rm_step_r * m4;
+      int r = tid / m4;
+      int c4 = tid - r * m4;
+      for (int idx4 = tid; idx4 < rm_total4; idx4 += kBlockThreads) {
+        buf_rm4[r * rm_stride4 + c4] = __ldg(rot_m4 + idx4);
+        r += rm_step_r;
+        c4 += rm_step_c;
+        if (c4 >= m4) {
+          c4 -= m4;
+          ++r;
+        }
+      }
+    }
+  }
+  __syncthreads();
+
+  float t_min = 0.0f;
+  float t_max = 0.0f;
+
+  // Step 2: Stage d for columns [c4_begin, c4_end).
+  if (m * tile_d4 >= kBlockThreads) {
+    const int total_tiles = m * tile_d4;
+    for (int idx = tid; idx < total_tiles; idx += kBlockThreads) {
+      const int lc4 = idx / m;
+      const int b = idx - lc4 * m;
+      const int b_base = b * x_stride4;
+      const int b_xor = b & 7;
+      const int c4 = c4_begin + lc4;
+      const int o0 = c4 << 2;
+
+      float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+      if (rd_stride4 > 0) {
+        const float4* s_base = buf_rd4 + static_cast<size_t>(lc4 << 2) * rd_stride4;
+        for (int i4 = 0; i4 < d4; ++i4) {
+          const int col = kSwizzle ? (i4 ^ b_xor) : i4;
+          const float4 xv = buf_x4[b_base + col];
+          const float4* r_cur = s_base + i4;
+          const float4 w0 = r_cur[0];
+          const float4 w1 = r_cur[rd_stride4];
+          const float4 w2 = r_cur[2 * rd_stride4];
+          const float4 w3 = r_cur[3 * rd_stride4];
+          Dot4Accum(a0, xv, w0);
+          Dot4Accum(a1, xv, w1);
+          Dot4Accum(a2, xv, w2);
+          Dot4Accum(a3, xv, w3);
+        }
+      } else {
+        const float4* r_base = rot_d4 + static_cast<size_t>(o0) * d4;
+        for (int i4 = 0; i4 < d4; ++i4) {
+          const int col = kSwizzle ? (i4 ^ b_xor) : i4;
+          const float4 xv = buf_x4[b_base + col];
+          const float4* r_cur = r_base + i4;
+          float4 w0 = __ldg(r_cur);
+          float4 w1 = __ldg(r_cur + d4);
+          r_cur += 2 * d4;
+          Dot4Accum(a0, xv, w0);
+          w0 = __ldg(r_cur);
+          Dot4Accum(a1, xv, w1);
+          w1 = __ldg(r_cur + d4);
+          Dot4Accum(a2, xv, w0);
+          Dot4Accum(a3, xv, w1);
+        }
+      }
+      const float4 out_v = make_float4(a0, a1, a2, a3);
+      if constexpr (kTwoStage) {
+        buf_y4[b * tile_stride4 + lc4] = out_v;
+      } else {
+        const size_t out_idx4 =
+            row_offset4 + static_cast<size_t>(b) * d4 + c4;
+        StoreRotatedFloat4(output, out_idx4, out_v, kOutBf16);
+        if constexpr (!kOutBf16) {
+          t_min = fminf(t_min, fminf(fminf(a0, a1), fminf(a2, a3)));
+          t_max = fmaxf(t_max, fmaxf(fmaxf(a0, a1), fmaxf(a2, a3)));
+        }
+      }
+    }
+  } else {
+    const int total_elems = m * tile_w;
+    for (int idx = tid; idx < total_elems; idx += kBlockThreads) {
+      const int b = idx / tile_w;
+      const int lc = idx - b * tile_w;
+      const int o = col_begin + lc;
+      const int b_base = b * x_stride4;
+      const int b_xor = b & 7;
+
+      float acc = 0.0f;
+      if (rd_stride4 > 0) {
+        const float4* s_row = buf_rd4 + static_cast<size_t>(lc) * rd_stride4;
+        for (int i4 = 0; i4 < d4; ++i4) {
+          const int col = kSwizzle ? (i4 ^ b_xor) : i4;
+          Dot4Accum(acc, buf_x4[b_base + col], s_row[i4]);
+        }
+      } else {
+        const float4* r_row = rot_d4 + static_cast<size_t>(o) * d4;
+        for (int i4 = 0; i4 < d4; ++i4) {
+          const int col = kSwizzle ? (i4 ^ b_xor) : i4;
+          Dot4Accum(acc, buf_x4[b_base + col], __ldg(r_row + i4));
+        }
+      }
+      if constexpr (kTwoStage) {
+        buf_y[b * tile_stride + lc] = acc;
+      } else {
+        const size_t out_idx = row_offset + static_cast<size_t>(b) * d + o;
+        StoreRotatedScalar(output, out_idx, acc, kOutBf16);
+        if constexpr (!kOutBf16) {
+          t_min = fminf(t_min, acc);
+          t_max = fmaxf(t_max, acc);
+        }
+      }
+    }
+  }
+
+  // Step 3: Stage m for columns [c4_begin, c4_end) (when kTwoStage).
+  if constexpr (kTwoStage) {
+    __syncthreads();
+    if (tile_d4 * m4 >= kBlockThreads) {
+      const int total_tiles = tile_d4 * m4;
+      for (int idx = tid; idx < total_tiles; idx += kBlockThreads) {
+        const int p_tile4 = idx / tile_d4;
+        const int lc4 = idx - p_tile4 * tile_d4;
+        const int c4 = c4_begin + lc4;
+        const int p0 = p_tile4 << 2;
+
+        float4 acc0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 acc1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 acc2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 acc3 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (rm_stride4 > 0) {
+          const float4* s_base = buf_rm4 + static_cast<size_t>(p0) * rm_stride4;
+          for (int k4 = 0; k4 < m4; ++k4) {
+            const int k0 = k4 << 2;
+            const float4 x0 = buf_y4[(k0 + 0) * tile_stride4 + lc4];
+            const float4 x1 = buf_y4[(k0 + 1) * tile_stride4 + lc4];
+            const float4 x2 = buf_y4[(k0 + 2) * tile_stride4 + lc4];
+            const float4 x3 = buf_y4[(k0 + 3) * tile_stride4 + lc4];
+            const float4* rm_cur = s_base + k4;
+            Scale4Accum(acc0, rm_cur[0], x0, x1, x2, x3);
+            Scale4Accum(acc1, rm_cur[rm_stride4], x0, x1, x2, x3);
+            Scale4Accum(acc2, rm_cur[2 * rm_stride4], x0, x1, x2, x3);
+            Scale4Accum(acc3, rm_cur[3 * rm_stride4], x0, x1, x2, x3);
+          }
+        } else {
+          const float4* rm_base = rot_m4 + static_cast<size_t>(p0) * m4;
+          for (int k4 = 0; k4 < m4; ++k4) {
+            const int k0 = k4 << 2;
+            const float4 x0 = buf_y4[(k0 + 0) * tile_stride4 + lc4];
+            const float4 x1 = buf_y4[(k0 + 1) * tile_stride4 + lc4];
+            const float4 x2 = buf_y4[(k0 + 2) * tile_stride4 + lc4];
+            const float4 x3 = buf_y4[(k0 + 3) * tile_stride4 + lc4];
+            const float4* rm_cur = rm_base + k4;
+            float4 w0 = __ldg(rm_cur);
+            float4 w1 = __ldg(rm_cur + m4);
+            rm_cur += 2 * m4;
+            Scale4Accum(acc0, w0, x0, x1, x2, x3);
+            w0 = __ldg(rm_cur);
+            Scale4Accum(acc1, w1, x0, x1, x2, x3);
+            w1 = __ldg(rm_cur + m4);
+            Scale4Accum(acc2, w0, x0, x1, x2, x3);
+            Scale4Accum(acc3, w1, x0, x1, x2, x3);
+          }
+        }
+        StoreRotatedFloat4(
+            output, row_offset4 + static_cast<size_t>(p0 + 0) * d4 + c4, acc0,
+            kOutBf16);
+        StoreRotatedFloat4(
+            output, row_offset4 + static_cast<size_t>(p0 + 1) * d4 + c4, acc1,
+            kOutBf16);
+        StoreRotatedFloat4(
+            output, row_offset4 + static_cast<size_t>(p0 + 2) * d4 + c4, acc2,
+            kOutBf16);
+        StoreRotatedFloat4(
+            output, row_offset4 + static_cast<size_t>(p0 + 3) * d4 + c4, acc3,
+            kOutBf16);
+        if constexpr (!kOutBf16) {
+          const float4 mn01 = make_float4(
+              fminf(acc0.x, acc1.x), fminf(acc0.y, acc1.y),
+              fminf(acc0.z, acc1.z), fminf(acc0.w, acc1.w));
+          const float4 mn23 = make_float4(
+              fminf(acc2.x, acc3.x), fminf(acc2.y, acc3.y),
+              fminf(acc2.z, acc3.z), fminf(acc2.w, acc3.w));
+          t_min = fminf(
+              t_min, fminf(fminf(fminf(mn01.x, mn01.y), fminf(mn01.z, mn01.w)),
+                           fminf(fminf(mn23.x, mn23.y), fminf(mn23.z, mn23.w))));
+          const float4 mx01 = make_float4(
+              fmaxf(acc0.x, acc1.x), fmaxf(acc0.y, acc1.y),
+              fmaxf(acc0.z, acc1.z), fmaxf(acc0.w, acc1.w));
+          const float4 mx23 = make_float4(
+              fmaxf(acc2.x, acc3.x), fmaxf(acc2.y, acc3.y),
+              fmaxf(acc2.z, acc3.z), fmaxf(acc2.w, acc3.w));
+          t_max = fmaxf(
+              t_max, fmaxf(fmaxf(fmaxf(mx01.x, mx01.y), fmaxf(mx01.z, mx01.w)),
+                           fmaxf(fmaxf(mx23.x, mx23.y), fmaxf(mx23.z, mx23.w))));
+        }
+      }
+    } else if (tile_d4 * m >= kBlockThreads) {
+      const int total_tiles = tile_d4 * m;
+      for (int idx = tid; idx < total_tiles; idx += kBlockThreads) {
+        const int p = idx / tile_d4;
+        const int lc4 = idx - p * tile_d4;
+        const int c4 = c4_begin + lc4;
+
+        float4 acc0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (rm_stride4 > 0) {
+          const float4* s_base = buf_rm4 + static_cast<size_t>(p) * rm_stride4;
+          for (int k4 = 0; k4 < m4; ++k4) {
+            const int k0 = k4 << 2;
+            const float4 x0 = buf_y4[(k0 + 0) * tile_stride4 + lc4];
+            const float4 x1 = buf_y4[(k0 + 1) * tile_stride4 + lc4];
+            const float4 x2 = buf_y4[(k0 + 2) * tile_stride4 + lc4];
+            const float4 x3 = buf_y4[(k0 + 3) * tile_stride4 + lc4];
+            Scale4Accum(acc0, s_base[k4], x0, x1, x2, x3);
+          }
+        } else {
+          const float4* rm_base = rot_m4 + static_cast<size_t>(p) * m4;
+          for (int k4 = 0; k4 < m4; ++k4) {
+            const int k0 = k4 << 2;
+            const float4 x0 = buf_y4[(k0 + 0) * tile_stride4 + lc4];
+            const float4 x1 = buf_y4[(k0 + 1) * tile_stride4 + lc4];
+            const float4 x2 = buf_y4[(k0 + 2) * tile_stride4 + lc4];
+            const float4 x3 = buf_y4[(k0 + 3) * tile_stride4 + lc4];
+            Scale4Accum(acc0, __ldg(rm_base + k4), x0, x1, x2, x3);
+          }
+        }
+        StoreRotatedFloat4(
+            output, row_offset4 + static_cast<size_t>(p) * d4 + c4, acc0,
+            kOutBf16);
+        if constexpr (!kOutBf16) {
+          t_min = fminf(t_min, fminf(fminf(acc0.x, acc0.y),
+                                     fminf(acc0.z, acc0.w)));
+          t_max = fmaxf(t_max, fmaxf(fmaxf(acc0.x, acc0.y),
+                                     fmaxf(acc0.z, acc0.w)));
+        }
+      }
+    } else {
+      const int total_elems = m * tile_w;
+      for (int idx = tid; idx < total_elems; idx += kBlockThreads) {
+        const int p = idx / tile_w;
+        const int lc = idx - p * tile_w;
+        const int j = col_begin + lc;
+
+        float acc = 0.0f;
+        if (rm_stride4 > 0) {
+          const float4* s_base = buf_rm4 + static_cast<size_t>(p) * rm_stride4;
+          for (int k4 = 0; k4 < m4; ++k4) {
+            const int k0 = k4 << 2;
+            const float4 w = s_base[k4];
+            acc = fmaf(w.x, buf_y[(k0 + 0) * tile_stride + lc], acc);
+            acc = fmaf(w.y, buf_y[(k0 + 1) * tile_stride + lc], acc);
+            acc = fmaf(w.z, buf_y[(k0 + 2) * tile_stride + lc], acc);
+            acc = fmaf(w.w, buf_y[(k0 + 3) * tile_stride + lc], acc);
+          }
+        } else {
+          const float4* rm_base = rot_m4 + static_cast<size_t>(p) * m4;
+          for (int k4 = 0; k4 < m4; ++k4) {
+            const int k0 = k4 << 2;
+            const float4 w = __ldg(rm_base + k4);
+            acc = fmaf(w.x, buf_y[(k0 + 0) * tile_stride + lc], acc);
+            acc = fmaf(w.y, buf_y[(k0 + 1) * tile_stride + lc], acc);
+            acc = fmaf(w.z, buf_y[(k0 + 2) * tile_stride + lc], acc);
+            acc = fmaf(w.w, buf_y[(k0 + 3) * tile_stride + lc], acc);
+          }
+        }
+        const size_t out_idx = row_offset + static_cast<size_t>(p) * d + j;
+        StoreRotatedScalar(output, out_idx, acc, kOutBf16);
+        if constexpr (!kOutBf16) {
+          t_min = fminf(t_min, acc);
+          t_max = fmaxf(t_max, acc);
+        }
+      }
+    }
+  }
+
+  // Step 4: Reduce per-tile (min, max) for FP32 mode when requested, padded to
+  // a multiple of 16 pairs per row (tile 0 zeros the padding slots).
+  if constexpr (!kOutBf16) {
+    if (tile_ranges != nullptr) {
+#pragma unroll
+      for (int offset = kWarpSize / 2; offset > 0; offset >>= 1) {
+        t_min = fminf(t_min, __shfl_down_sync(kFullWarpMask, t_min, offset));
+        t_max = fmaxf(t_max, __shfl_down_sync(kFullWarpMask, t_max, offset));
+      }
+      if (lane == 0) {
+        warp_min[warp] = t_min;
+        warp_max[warp] = t_max;
+      }
+      __syncthreads();
+      const int padded_tiles =
+          (tiles + kLiteRtNvidiaRotatedLinearTileRangePad - 1) &
+          ~(kLiteRtNvidiaRotatedLinearTileRangePad - 1);
+      if (tid == 0) {
+        float rmin = 0.0f;
+        float rmax = 0.0f;
+#pragma unroll
+        for (int w = 0; w < kBlockWarps; ++w) {
+          rmin = fminf(rmin, warp_min[w]);
+          rmax = fmaxf(rmax, warp_max[w]);
+        }
+        const size_t range_idx =
+            (row * static_cast<size_t>(padded_tiles) +
+             static_cast<size_t>(tile)) *
+            2;
+        tile_ranges[range_idx + 0] = rmin;
+        tile_ranges[range_idx + 1] = rmax;
+      }
+      if (tile == 0) {
+        const int pad_count = padded_tiles - tiles;
+        if (tid < pad_count) {
+          const size_t pad_idx =
+              (row * static_cast<size_t>(padded_tiles) +
+               static_cast<size_t>(tiles + tid)) *
+              2;
+          tile_ranges[pad_idx + 0] = 0.0f;
+          tile_ranges[pad_idx + 1] = 0.0f;
+        }
+      }
+    }
+  }
+}
+
+// General scalar column-tiled rotation kernel handling non-multiple-of-4 d or
+// m and unaligned pointers with exact ascending fmaf order.
+template <int kBlockThreads>
+__global__ void __launch_bounds__(kBlockThreads)
+    RotatedLinearRotationTiledGeneralKernel(
+        const uint16_t* __restrict__ x, const float* __restrict__ rot_d,
+        const float* __restrict__ rot_m, void* __restrict__ output,
+        float* __restrict__ tile_ranges, int32_t input_size, int32_t d,
+        int32_t x_stride, int32_t tile_stride, int32_t two_stage,
+        int32_t out_bf16) {
+  constexpr int kBlockWarps = kBlockThreads / kWarpSize;
+  extern __shared__ float smem[];
+  __shared__ float warp_min[kBlockWarps];
+  __shared__ float warp_max[kBlockWarps];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int m = input_size / d;
+  const size_t row = static_cast<size_t>(blockIdx.x);
+  const int tile = static_cast<int>(blockIdx.y);
+  const int tiles = static_cast<int>(gridDim.y);
+  int col_begin = 0;
+  int col_end = 0;
+  if ((d & 3) == 0) {
+    const int d4 = d >> 2;
+    col_begin = ((tile * d4) / tiles) << 2;
+    col_end = (((tile + 1) * d4) / tiles) << 2;
+  } else {
+    col_begin = (tile * d) / tiles;
+    col_end = ((tile + 1) * d) / tiles;
+  }
+  const int tile_w = col_end - col_begin;
+  const size_t row_offset = row * static_cast<size_t>(input_size);
+
+  float* buf_x = smem;
+  float* buf_y = smem + static_cast<size_t>(m) * x_stride;
+
+  const uint16_t* x_row = x + row_offset;
+  for (int k = tid; k < input_size; k += kBlockThreads) {
+    const int r = k / d;
+    const int c = k - r * d;
+    buf_x[r * x_stride + c] = Bf16BitsToFloat(__ldg(x_row + k));
+  }
+  __syncthreads();
+
+  float t_min = 0.0f;
+  float t_max = 0.0f;
+  const int total_elems = m * tile_w;
+  const bool emit_bf16 = (out_bf16 != 0);
+
+  for (int idx = tid; idx < total_elems; idx += kBlockThreads) {
+    const int b = idx / tile_w;
+    const int lc = idx - b * tile_w;
+    const int o = col_begin + lc;
+    const float* block_ptr = buf_x + b * x_stride;
+    const float* rot_row = rot_d + o * d;
+    float acc = 0.0f;
+    for (int i = 0; i < d; ++i) {
+      acc = fmaf(block_ptr[i], __ldg(rot_row + i), acc);
+    }
+    if (two_stage != 0) {
+      buf_y[b * tile_stride + lc] = acc;
+    } else {
+      const size_t out_idx = row_offset + static_cast<size_t>(b) * d + o;
+      StoreRotatedScalar(output, out_idx, acc, emit_bf16);
+      if (!emit_bf16) {
+        t_min = fminf(t_min, acc);
+        t_max = fmaxf(t_max, acc);
+      }
+    }
+  }
+
+  if (two_stage != 0) {
+    __syncthreads();
+    for (int idx = tid; idx < total_elems; idx += kBlockThreads) {
+      const int p = idx / tile_w;
+      const int lc = idx - p * tile_w;
+      const int j = col_begin + lc;
+      const float* rot_row = rot_m + p * m;
+      float acc = 0.0f;
+      for (int k = 0; k < m; ++k) {
+        acc = fmaf(__ldg(rot_row + k), buf_y[k * tile_stride + lc], acc);
+      }
+      const size_t out_idx = row_offset + static_cast<size_t>(p) * d + j;
+      StoreRotatedScalar(output, out_idx, acc, emit_bf16);
+      if (!emit_bf16) {
+        t_min = fminf(t_min, acc);
+        t_max = fmaxf(t_max, acc);
+      }
+    }
+  }
+
+  if (!emit_bf16 && tile_ranges != nullptr) {
+#pragma unroll
+    for (int offset = kWarpSize / 2; offset > 0; offset >>= 1) {
+      t_min = fminf(t_min, __shfl_down_sync(kFullWarpMask, t_min, offset));
+      t_max = fmaxf(t_max, __shfl_down_sync(kFullWarpMask, t_max, offset));
+    }
+    if (lane == 0) {
+      warp_min[warp] = t_min;
+      warp_max[warp] = t_max;
+    }
+    __syncthreads();
+    const int padded_tiles =
+        (tiles + kLiteRtNvidiaRotatedLinearTileRangePad - 1) &
+        ~(kLiteRtNvidiaRotatedLinearTileRangePad - 1);
+    if (tid == 0) {
+      float rmin = 0.0f;
+      float rmax = 0.0f;
+#pragma unroll
+      for (int w = 0; w < kBlockWarps; ++w) {
+        rmin = fminf(rmin, warp_min[w]);
+        rmax = fmaxf(rmax, warp_max[w]);
+      }
+      const size_t range_idx =
+          (row * static_cast<size_t>(padded_tiles) +
+           static_cast<size_t>(tile)) *
+          2;
+      tile_ranges[range_idx + 0] = rmin;
+      tile_ranges[range_idx + 1] = rmax;
+    }
+    if (tile == 0) {
+      const int pad_count = padded_tiles - tiles;
+      if (tid < pad_count) {
+        const size_t pad_idx =
+            (row * static_cast<size_t>(padded_tiles) +
+             static_cast<size_t>(tiles + tid)) *
+            2;
+        tile_ranges[pad_idx + 0] = 0.0f;
+        tile_ranges[pad_idx + 1] = 0.0f;
+      }
+    }
+  }
+}
 
 cudaError_t EnsureDynamicSharedMemory(int slot, const void* func,
                                       size_t smem_bytes) {
@@ -1241,5 +1799,254 @@ extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearPrologue(
       static_cast<__nv_bfloat16*>(activation), row_scale, row_sum,
       shape->input_size, d, stride, shape->two_stage, shape->quant,
       shape->emit);
+  return cudaPeekAtLastError();
+}
+
+extern "C" bool LiteRtNvidiaRotatedLinearRotationSupports(
+    const LiteRtNvidiaRotatedLinearRotationShape* shape) {
+  using namespace litert::nvidia::rotated_linear_prologue;
+  if (shape == nullptr || shape->rows < 1 || shape->input_size < 1 ||
+      shape->input_size > kMaxInputSize || shape->d < 1 ||
+      shape->d > kMaxFactor || shape->input_size % shape->d != 0 ||
+      (shape->two_stage != 0 && shape->two_stage != 1) ||
+      (shape->out_format != kLiteRtNvidiaRotatedLinearRotationOutFp32 &&
+       shape->out_format != kLiteRtNvidiaRotatedLinearRotationOutBf16)) {
+    return false;
+  }
+  const int32_t m = shape->input_size / shape->d;
+  if (shape->two_stage != 0 && m > kMaxFactor) {
+    return false;
+  }
+  return true;
+}
+
+extern "C" int32_t LiteRtNvidiaRotatedLinearRotationTiles(
+    const LiteRtNvidiaRotatedLinearRotationShape* shape) {
+  using namespace litert::nvidia::rotated_linear_prologue;
+  if (!LiteRtNvidiaRotatedLinearRotationSupports(shape)) {
+    return 0;
+  }
+  const int32_t forced =
+      rotation_forced_tiles.load(std::memory_order_relaxed);
+  if (forced > 0) {
+    const int32_t max_tiles = (shape->d & 3) == 0 ? (shape->d / 4) : shape->d;
+    return forced < max_tiles ? forced : max_tiles;
+  }
+  if (shape->rows > 8) {
+    return 1;
+  }
+  const int32_t m = shape->input_size / shape->d;
+  const int32_t max_auto_tiles = shape->d >= 4 ? (shape->d / 4) : 1;
+  const int64_t work =
+      static_cast<int64_t>(shape->input_size) * (shape->d + m);
+  const int64_t raw = (work + 19999) / 20000;
+  if (raw <= 1) return 1;
+  if (raw >= max_auto_tiles) return max_auto_tiles;
+  return static_cast<int32_t>(raw);
+}
+
+extern "C" void LiteRtNvidiaSetRotatedLinearRotationTilesForTest(
+    int32_t forced_tiles) {
+  litert::nvidia::rotated_linear_prologue::rotation_forced_tiles.store(
+      forced_tiles, std::memory_order_relaxed);
+}
+
+namespace litert::nvidia::rotated_linear_prologue {
+namespace {
+
+template <bool kSwizzle, bool kTwoStage, bool kOutBf16, int kBlockThreads>
+cudaError_t LaunchTiledFast(int slot, dim3 grid, size_t smem_bytes,
+                            const uint2* x2, const float4* rd4,
+                            const float4* rm4, void* output, float* tile_ranges,
+                            int32_t input_size, int32_t d, int32_t x_stride4,
+                            int32_t tile_stride4, int32_t rd_stride4,
+                            int32_t rm_stride4, cudaStream_t stream) {
+  const cudaError_t s = EnsureDynamicSharedMemory(
+      slot,
+      reinterpret_cast<const void*>(
+          RotatedLinearRotationTiledFastKernel<kSwizzle, kTwoStage, kOutBf16,
+                                               kBlockThreads>),
+      smem_bytes);
+  if (s != cudaSuccess) return s;
+  RotatedLinearRotationTiledFastKernel<kSwizzle, kTwoStage, kOutBf16,
+                                       kBlockThreads>
+      <<<grid, kBlockThreads, smem_bytes, stream>>>(
+          x2, rd4, rm4, output, tile_ranges, input_size, d, x_stride4,
+          tile_stride4, rd_stride4, rm_stride4);
+  return cudaPeekAtLastError();
+}
+
+}  // namespace
+}  // namespace litert::nvidia::rotated_linear_prologue
+
+extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearRotation(
+    const LiteRtNvidiaRotatedLinearRotationShape* shape, const void* x,
+    const float* rot_d, const float* rot_m, void* output, float* tile_ranges,
+    int32_t tiles, cudaStream_t stream) {
+  using namespace litert::nvidia::rotated_linear_prologue;
+  if (!LiteRtNvidiaRotatedLinearRotationSupports(shape) || x == nullptr ||
+      rot_d == nullptr || output == nullptr || output == x ||
+      (shape->two_stage != 0 && rot_m == nullptr) ||
+      (shape->out_format == kLiteRtNvidiaRotatedLinearRotationOutBf16 &&
+       tile_ranges != nullptr)) {
+    return cudaErrorInvalidValue;
+  }
+  const int32_t d = shape->d;
+  const int32_t m = shape->input_size / d;
+  const int32_t max_tiles = (d & 3) == 0 ? (d >> 2) : d;
+  const int32_t resolved_tiles =
+      tiles == 0 ? LiteRtNvidiaRotatedLinearRotationTiles(shape) : tiles;
+  if (resolved_tiles < 1 || resolved_tiles > max_tiles) {
+    return cudaErrorInvalidValue;
+  }
+  tiles = resolved_tiles;
+  const dim3 grid(static_cast<unsigned>(shape->rows),
+                  static_cast<unsigned>(tiles));
+  const bool out_bf16 =
+      shape->out_format == kLiteRtNvidiaRotatedLinearRotationOutBf16;
+
+  // Fast vectorized path when d, m (if two_stage) are multiples of 4 and
+  // operands satisfy vector alignment.
+  const bool fast_eligible =
+      (d & 3) == 0 && (shape->two_stage == 0 || (m & 3) == 0) &&
+      IsAligned(x, alignof(uint2)) && IsAligned(rot_d, alignof(float4)) &&
+      (shape->two_stage == 0 || IsAligned(rot_m, alignof(float4))) &&
+      IsAligned(output, out_bf16 ? alignof(uint2) : alignof(float4));
+  if (fast_eligible) {
+    const int32_t d4 = d >> 2;
+    const int32_t max_tile_d4 = (d4 + tiles - 1) / tiles;
+    const bool swizzle = (d & 31) == 0;
+    int32_t x_stride4 = swizzle ? d4 : ((d4 & 1) == 0 ? (d4 + 1) : d4);
+    int32_t tile_stride4 =
+        shape->two_stage != 0
+            ? ((max_tile_d4 & 1) == 0 ? (max_tile_d4 + 1) : max_tile_d4)
+            : 0;
+    size_t smem_bytes = static_cast<size_t>(m) *
+                        static_cast<size_t>(x_stride4 + tile_stride4) *
+                        sizeof(float4);
+    if (smem_bytes > kMaxDynamicSmem) {
+      x_stride4 = d4;
+      tile_stride4 = shape->two_stage != 0 ? max_tile_d4 : 0;
+      smem_bytes = static_cast<size_t>(m) *
+                   static_cast<size_t>(x_stride4 + tile_stride4) *
+                   sizeof(float4);
+    }
+    if (smem_bytes <= kMaxDynamicSmem) {
+      // Stage this tile's rot_d rows and rot_m into shared memory alongside x
+      // when they fit inside kMaxDynamicSmem (preferring odd float4 strides
+      // to avoid bank conflicts).
+      const int32_t max_tile_w = max_tile_d4 << 2;
+      const int32_t m4 = m >> 2;
+      const int32_t pad_rd = (d4 & 1) == 0 ? (d4 + 1) : d4;
+      const int32_t pad_rm = (m4 & 1) == 0 ? (m4 + 1) : m4;
+      int32_t rd_stride4 = 0;
+      int32_t rm_stride4 = 0;
+      const size_t base_bytes = smem_bytes;
+      auto try_stage = [&](int32_t try_rd, int32_t try_rm) -> bool {
+        const size_t extra =
+            (static_cast<size_t>(max_tile_w) * static_cast<size_t>(try_rd) +
+             (shape->two_stage != 0
+                  ? static_cast<size_t>(m) * static_cast<size_t>(try_rm)
+                  : 0u)) *
+            sizeof(float4);
+        if (base_bytes + extra <= kMaxDynamicSmem) {
+          rd_stride4 = try_rd;
+          rm_stride4 = shape->two_stage != 0 ? try_rm : 0;
+          smem_bytes = base_bytes + extra;
+          return true;
+        }
+        return false;
+      };
+      if (shape->two_stage != 0) {
+        if (!try_stage(pad_rd, pad_rm) && !try_stage(d4, m4) &&
+            !try_stage(pad_rd, 0)) {
+          try_stage(d4, 0);
+        }
+      } else {
+        if (!try_stage(pad_rd, 0)) {
+          try_stage(d4, 0);
+        }
+      }
+      const auto* x2 = static_cast<const uint2*>(x);
+      const auto* rd4 = reinterpret_cast<const float4*>(rot_d);
+      const auto* rm4 = reinterpret_cast<const float4*>(rot_m);
+      const bool small_cta =
+          static_cast<int64_t>(m) * (max_tile_d4 << 2) <= 256;
+      const int variant =
+          (swizzle ? 8 : 0) | (shape->two_stage != 0 ? 4 : 0) |
+          (out_bf16 ? 2 : 0) | (small_cta ? 1 : 0);
+      const int slot = 5 + variant;
+      switch (variant) {
+#define LITERT_ROT_FAST_CASE(SW, TS, BF, TH, IDX)                         \
+  case IDX:                                                               \
+    return LaunchTiledFast<SW, TS, BF, TH>(                               \
+        slot, grid, smem_bytes, x2, rd4, rm4, output, tile_ranges,        \
+        shape->input_size, d, x_stride4, tile_stride4, rd_stride4,        \
+        rm_stride4, stream);
+        LITERT_ROT_FAST_CASE(false, false, false, 256, 0)
+        LITERT_ROT_FAST_CASE(false, false, false, 128, 1)
+        LITERT_ROT_FAST_CASE(false, false, true, 256, 2)
+        LITERT_ROT_FAST_CASE(false, false, true, 128, 3)
+        LITERT_ROT_FAST_CASE(false, true, false, 256, 4)
+        LITERT_ROT_FAST_CASE(false, true, false, 128, 5)
+        LITERT_ROT_FAST_CASE(false, true, true, 256, 6)
+        LITERT_ROT_FAST_CASE(false, true, true, 128, 7)
+        LITERT_ROT_FAST_CASE(true, false, false, 256, 8)
+        LITERT_ROT_FAST_CASE(true, false, false, 128, 9)
+        LITERT_ROT_FAST_CASE(true, false, true, 256, 10)
+        LITERT_ROT_FAST_CASE(true, false, true, 128, 11)
+        LITERT_ROT_FAST_CASE(true, true, false, 256, 12)
+        LITERT_ROT_FAST_CASE(true, true, false, 128, 13)
+        LITERT_ROT_FAST_CASE(true, true, true, 256, 14)
+        LITERT_ROT_FAST_CASE(true, true, true, 128, 15)
+#undef LITERT_ROT_FAST_CASE
+      }
+    }
+  }
+
+  // General scalar column-tiled fallback.
+  const int32_t max_tile_w =
+      (d & 3) == 0 ? (((d >> 2) + tiles - 1) / tiles) << 2
+                   : (d + tiles - 1) / tiles;
+  int32_t x_stride = (d & 1) == 0 ? (d + 1) : d;
+  int32_t tile_stride =
+      shape->two_stage != 0
+          ? ((max_tile_w & 1) == 0 ? (max_tile_w + 1) : max_tile_w)
+          : 0;
+  size_t smem_bytes = static_cast<size_t>(m) *
+                      static_cast<size_t>(x_stride + tile_stride) *
+                      sizeof(float);
+  if (smem_bytes > kMaxDynamicSmem) {
+    x_stride = d;
+    tile_stride = shape->two_stage != 0 ? max_tile_w : 0;
+    smem_bytes = static_cast<size_t>(m) *
+                 static_cast<size_t>(x_stride + tile_stride) * sizeof(float);
+  }
+  const bool small_cta = static_cast<int64_t>(m) * max_tile_w <= 256;
+  if (small_cta) {
+    const cudaError_t s = EnsureDynamicSharedMemory(
+        /*slot=*/21,
+        reinterpret_cast<const void*>(
+            RotatedLinearRotationTiledGeneralKernel<128>),
+        smem_bytes);
+    if (s != cudaSuccess) return s;
+    RotatedLinearRotationTiledGeneralKernel<128>
+        <<<grid, 128, smem_bytes, stream>>>(
+            static_cast<const uint16_t*>(x), rot_d, rot_m, output, tile_ranges,
+            shape->input_size, d, x_stride, tile_stride, shape->two_stage,
+            out_bf16 ? 1 : 0);
+  } else {
+    const cudaError_t s = EnsureDynamicSharedMemory(
+        /*slot=*/22,
+        reinterpret_cast<const void*>(
+            RotatedLinearRotationTiledGeneralKernel<256>),
+        smem_bytes);
+    if (s != cudaSuccess) return s;
+    RotatedLinearRotationTiledGeneralKernel<256>
+        <<<grid, 256, smem_bytes, stream>>>(
+            static_cast<const uint16_t*>(x), rot_d, rot_m, output, tile_ranges,
+            shape->input_size, d, x_stride, tile_stride, shape->two_stage,
+            out_bf16 ? 1 : 0);
+  }
   return cudaPeekAtLastError();
 }
