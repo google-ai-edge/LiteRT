@@ -132,6 +132,8 @@ constexpr int32_t kCodesOff = kLiteRtNvidiaRotatedLinearPrefillCodesOff;
 constexpr int32_t kCodesOn = kLiteRtNvidiaRotatedLinearPrefillCodesOn;
 constexpr int32_t kCodesRotatedOnly =
     kLiteRtNvidiaRotatedLinearPrefillCodesRotatedOnly;
+constexpr int32_t kCodesAlwaysCarry =
+    kLiteRtNvidiaRotatedLinearPrefillCodesAlwaysCarry;
 
 // Rows of integers as the dynamic INT8 quantizer leaves them: random codes
 // and zero points, and the rows at the edges of what it can emit.
@@ -1920,7 +1922,8 @@ TEST(RotatedLinearGemmTest, PrefillWorkspaceBytesAreFrozen) {
                   golden.rows, golden.input_size, keys.data(), golden.keys),
               golden.prefill_for_keys);
     // Neither the codes path nor its switch is part of the sizes.
-    for (const int32_t codes : {kCodesOff, kCodesOn, kCodesRotatedOnly}) {
+    for (const int32_t codes :
+         {kCodesOff, kCodesOn, kCodesRotatedOnly, kCodesAlwaysCarry}) {
       const ScopedPrefillCodes scoped(codes);
       EXPECT_EQ(LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytesForKeys(
                     golden.rows, golden.input_size, keys.data(), golden.keys),
@@ -1939,7 +1942,8 @@ TEST(RotatedLinearGemmTest, PrefillCodesPathMatchesLegacyPathBitForBit) {
     DevicePipeline device;
     ASSERT_NO_FATAL_FAILURE(UploadPipeline(pc, &device));
     const Buffers expected = ExpectedOutputs(pc.group);
-    for (const int32_t codes : {kCodesOn, kCodesRotatedOnly, kCodesOff}) {
+    for (const int32_t codes :
+         {kCodesOn, kCodesRotatedOnly, kCodesAlwaysCarry, kCodesOff}) {
       SCOPED_TRACE(::testing::Message() << "codes=" << codes);
       Buffers actual;
       ASSERT_NO_FATAL_FAILURE(
@@ -1982,7 +1986,8 @@ TEST(RotatedLinearGemmTest, PrefillCodesPathMatchesLegacyPathBitForBit) {
       Buffers legacy;
       ASSERT_NO_FATAL_FAILURE(
           RunPipeline(pc, device, device.x.get(), kCodesOff, &legacy));
-      for (const int32_t codes : {kCodesOn, kCodesRotatedOnly}) {
+      for (const int32_t codes :
+           {kCodesOn, kCodesRotatedOnly, kCodesAlwaysCarry}) {
         SCOPED_TRACE(::testing::Message() << "codes=" << codes);
         Buffers fused;
         ASSERT_NO_FATAL_FAILURE(
@@ -2047,7 +2052,8 @@ TEST(RotatedLinearGemmTest, PrefillCodesPathFallsBackCleanly) {
       device.keys[0].rot_d = static_cast<const float*>(shifted.get()) + 1;
     }
     const Buffers expected = ExpectedOutputs(pc.group);
-    for (const int32_t codes : {kCodesOn, kCodesRotatedOnly, kCodesOff}) {
+    for (const int32_t codes :
+         {kCodesOn, kCodesRotatedOnly, kCodesAlwaysCarry, kCodesOff}) {
       SCOPED_TRACE(::testing::Message() << "codes=" << codes);
       Buffers actual;
       ASSERT_NO_FATAL_FAILURE(RunPipeline(pc, device, x, codes, &actual));
@@ -2084,7 +2090,8 @@ TEST(RotatedLinearGemmTest, PrefillCodesPathFallsBackCleanly) {
     DevicePipeline device;
     ASSERT_NO_FATAL_FAILURE(UploadPipeline(pc, &device));
     const Buffers expected = ExpectedOutputs(pc.group);
-    for (const int32_t codes : {kCodesOn, kCodesRotatedOnly, kCodesOff}) {
+    for (const int32_t codes :
+         {kCodesOn, kCodesRotatedOnly, kCodesAlwaysCarry, kCodesOff}) {
       SCOPED_TRACE(::testing::Message() << "mixed group, codes=" << codes);
       Buffers actual;
       ASSERT_NO_FATAL_FAILURE(
@@ -2151,16 +2158,104 @@ TEST(RotatedLinearGemmTest, PrefillGraphNodeCounts) {
     ASSERT_NO_FATAL_FAILURE(CountPipelineNodes(pc, device, device.x.get(),
                                                kCodesRotatedOnly, &num_nodes));
     EXPECT_EQ(num_nodes, group.rotated_only_nodes);
+    ASSERT_NO_FATAL_FAILURE(CountPipelineNodes(pc, device, device.x.get(),
+                                               kCodesAlwaysCarry, &num_nodes));
+    EXPECT_EQ(num_nodes, group.nodes);
     ASSERT_NO_FATAL_FAILURE(
         CountPipelineNodes(pc, device, device.x.get(), kCodesOff, &num_nodes));
     EXPECT_EQ(num_nodes, group.legacy_nodes);
     // The launches counted give the host reference's bytes.
     const Buffers expected = ExpectedOutputs(pc.group);
-    for (const int32_t codes : {kCodesOn, kCodesRotatedOnly, kCodesOff}) {
+    for (const int32_t codes :
+         {kCodesOn, kCodesRotatedOnly, kCodesAlwaysCarry, kCodesOff}) {
       Buffers actual;
       ASSERT_NO_FATAL_FAILURE(
           RunPipeline(pc, device, device.x.get(), codes, &actual));
       ASSERT_NO_FATAL_FAILURE(ExpectSameBuffers(pc.group, expected, actual));
+    }
+  }
+  // Above input_size 4096 on the FP32 path, default mode 1 leaves unrotated
+  // keys to the prep kernel (+1 node vs mode 3 AlwaysCarry), while mode 3
+  // still carries the first unrotated key inside the first rotated key's
+  // prologue launch. When the rotated key runs on the tensor cores, default
+  // mode 1 keeps carrying the first unrotated key even at I = 8192.
+  struct WideGroup {
+    const char* name;
+    int rotated;
+    int unrotated;
+    int members;
+    size_t fp32_on_nodes;       // mode 1 on FP32 (no carry at I > 4096)
+    size_t rotated_only_nodes;  // mode 2
+    size_t always_carry_nodes;  // mode 3 (and mode 1 on TC)
+    size_t legacy_nodes;        // mode 0
+  };
+  const WideGroup wide_groups[] = {
+      {"I=8192: 1 rotated key", 1, 0, 3, 2, 2, 2, 3},
+      {"I=8192: 1 rotated and 1 unrotated key", 1, 1, 8, 3, 3, 2, 3},
+      {"I=8192: 2 rotated and 1 unrotated key, 2 GEMMs", 2, 1, 12, 5, 5, 4, 5},
+  };
+  constexpr int kWideInput = 8192;
+  const LiteRtNvidiaRotatedLinearPrologueShape wide_tc_shape = {
+      kRows,
+      kWideInput,
+      128,
+      1,
+      kLiteRtNvidiaRotatedLinearQuantMain,
+      kLiteRtNvidiaRotatedLinearEmitInteger};
+  for (const WideGroup& group : wide_groups) {
+    SCOPED_TRACE(group.name);
+    Rng rng(3750 + group.members);
+    PipelineCase pc;
+    pc.group.rows = kRows;
+    pc.group.input_size = kWideInput;
+    pc.x = MakeInput(kRows, kWideInput, &rng);
+    const int num_keys = group.rotated + group.unrotated;
+    for (int k = 0; k < num_keys; ++k) {
+      const bool rotated = k < group.rotated;
+      pc.rotations.push_back(
+          MakeRotation(kWideInput, rotated ? 128 : 0, rotated ? 1 : 0, &rng));
+      pc.group.keys.emplace_back();
+    }
+    for (int i = 0; i < group.members; ++i) {
+      pc.group.members.push_back(MakeMember(i % num_keys, i % 2 == 0 ? 2 : 4,
+                                            16, kWideInput, i % 2 == 0, 0,
+                                            i * 16, &rng));
+    }
+    pc.group.outputs.push_back({group.members * 16, false});
+    DevicePipeline device;
+    ASSERT_NO_FATAL_FAILURE(UploadPipeline(pc, &device));
+    size_t num_nodes = 0;
+    {
+      const ScopedTensorCores fp32(0);
+      ASSERT_NO_FATAL_FAILURE(
+          CountPipelineNodes(pc, device, device.x.get(), kCodesOn, &num_nodes));
+      EXPECT_EQ(num_nodes, group.fp32_on_nodes);
+      ASSERT_NO_FATAL_FAILURE(CountPipelineNodes(
+          pc, device, device.x.get(), kCodesRotatedOnly, &num_nodes));
+      EXPECT_EQ(num_nodes, group.rotated_only_nodes);
+      ASSERT_NO_FATAL_FAILURE(CountPipelineNodes(
+          pc, device, device.x.get(), kCodesAlwaysCarry, &num_nodes));
+      EXPECT_EQ(num_nodes, group.always_carry_nodes);
+      ASSERT_NO_FATAL_FAILURE(CountPipelineNodes(pc, device, device.x.get(),
+                                                 kCodesOff, &num_nodes));
+      EXPECT_EQ(num_nodes, group.legacy_nodes);
+    }
+    {
+      const ScopedTensorCores tc(1);
+      if (LiteRtNvidiaRotatedLinearPrologueUsesTensorCores(&wide_tc_shape)) {
+        ASSERT_NO_FATAL_FAILURE(CountPipelineNodes(pc, device, device.x.get(),
+                                                   kCodesOn, &num_nodes));
+        EXPECT_EQ(num_nodes, group.always_carry_nodes);
+        ASSERT_NO_FATAL_FAILURE(CountPipelineNodes(
+            pc, device, device.x.get(), kCodesRotatedOnly, &num_nodes));
+        EXPECT_EQ(num_nodes, group.rotated_only_nodes);
+        ASSERT_NO_FATAL_FAILURE(CountPipelineNodes(
+            pc, device, device.x.get(), kCodesAlwaysCarry, &num_nodes));
+        EXPECT_EQ(num_nodes, group.always_carry_nodes);
+        ASSERT_NO_FATAL_FAILURE(CountPipelineNodes(pc, device, device.x.get(),
+                                                   kCodesOff, &num_nodes));
+        EXPECT_EQ(num_nodes, group.legacy_nodes);
+      }
     }
   }
 }
@@ -2339,7 +2434,7 @@ TEST(RotatedLinearGemmTest, TimesPrefillPrologueShapes) {
       return LaunchPipeline(pc, device, nullptr);
     };
     float microseconds[3] = {};
-    const int32_t modes[3] = {kCodesOff, kCodesRotatedOnly, kCodesOn};
+    const int32_t modes[3] = {kCodesOff, kCodesRotatedOnly, kCodesAlwaysCarry};
     {
       const ScopedTensorCores fp32(0);
       for (int which = 0; which < 3; ++which) {

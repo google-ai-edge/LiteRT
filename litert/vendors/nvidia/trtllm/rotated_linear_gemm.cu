@@ -849,6 +849,10 @@ int32_t PrefillCodesMode() {
       return static_cast<int32_t>(
           kLiteRtNvidiaRotatedLinearPrefillCodesRotatedOnly);
     }
+    if (value != nullptr && std::strcmp(value, "3") == 0) {
+      return static_cast<int32_t>(
+          kLiteRtNvidiaRotatedLinearPrefillCodesAlwaysCarry);
+    }
     return static_cast<int32_t>(kLiteRtNvidiaRotatedLinearPrefillCodesOn);
   }();
   return from_environment;
@@ -862,7 +866,8 @@ extern "C" void LiteRtNvidiaSetRotatedLinearPrefillCodesForTest(int32_t mode) {
   if (mode < 0) {
     stored = -1;
   } else if (mode == kLiteRtNvidiaRotatedLinearPrefillCodesOff ||
-             mode == kLiteRtNvidiaRotatedLinearPrefillCodesRotatedOnly) {
+             mode == kLiteRtNvidiaRotatedLinearPrefillCodesRotatedOnly ||
+             mode == kLiteRtNvidiaRotatedLinearPrefillCodesAlwaysCarry) {
     stored = mode;
   }
   litert::nvidia::rotated_linear_gemm::prefill_codes_override.store(
@@ -1046,11 +1051,10 @@ extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearPrefillGroup(
   // its staging slot, and the prep kernel after it; so do the other unrotated
   // keys, from x. (The staging slot of a key whose prologue stored the codes
   // stays unused: the workspace's layout is the same either way.)
+  constexpr int32_t kMaxFp32PiggybackInputSize = 4096;
   const int32_t codes_mode = PrefillCodesMode();
   const bool codes_enabled =
       codes_mode != kLiteRtNvidiaRotatedLinearPrefillCodesOff;
-  const bool carry_unrotated =
-      codes_mode == kLiteRtNvidiaRotatedLinearPrefillCodesOn;
   LiteRtNvidiaRotatedLinearGemmKey group_keys[kMaxPipelineKeys];
   float* key_scales[kMaxPipelineKeys];
   float* key_sums[kMaxPipelineKeys];
@@ -1087,8 +1091,13 @@ extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearPrefillGroup(
     if (codes_enabled) {
       const LiteRtNvidiaRotatedLinearCodesOutput codes = {
           codes_of(k), offsets_of(k), key_scales[k], key_sums[k], nullptr};
+      const bool carry_allowed =
+          codes_mode == kLiteRtNvidiaRotatedLinearPrefillCodesAlwaysCarry ||
+          (codes_mode == kLiteRtNvidiaRotatedLinearPrefillCodesOn &&
+           (input_size <= kMaxFp32PiggybackInputSize ||
+            LiteRtNvidiaRotatedLinearPrologueUsesTensorCores(&shape)));
       const bool carry =
-          carry_unrotated && first_unrotated >= 0 && !unrotated_carried;
+          carry_allowed && first_unrotated >= 0 && !unrotated_carried;
       LiteRtNvidiaRotatedLinearCodesOutput carried = {};
       if (carry) {
         carried.codes = codes_of(first_unrotated);
