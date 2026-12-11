@@ -1321,3 +1321,26 @@ cc_test(
         "@local_cuda//:cuda_runtime",
     ],
 )
+
+cc_test(
+    name = "rotated_linear_gemm_tile_test",
+    srcs = ["rotated_linear_gemm_tile_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":rotated_linear_gemm",
+        ":rotated_linear_gemm_reference",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)

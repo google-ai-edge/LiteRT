@@ -17,6 +17,7 @@
 #include <cuda_bf16.h>
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -290,14 +291,11 @@ struct WyMatrix {
 struct alignas(128) WyMmaShared {
   WyMatrix<kWyC, kWyD> q;
   WyMatrix<kWyC, kWyD> k;
+  // The key products of a chunk, which depend on its keys, queries and gates
+  // alone: p and inverse, one after the other, are what GatedDeltaWyPrepKernel
+  // hands the update.
   WyMatrix<kWyC, kWyC> p;
   WyMatrix<kWyC, kWyC> inverse;
-  WyMatrix<kWyC, kWyV> delta;
-
-  union {
-    WyMatrix<kWyD, kWyV> state;
-    WyMatrix<kWyC, kWyV> solved;
-  } scratch;
 
   float lower[kWyC * kWyC];
   float inv_diag[2u * 64u];
@@ -305,7 +303,34 @@ struct alignas(128) WyMmaShared {
   float beta[kWyC];
   float exp_prefix[kWyC];
   float tail_decay[kWyC];
+
+  // What only the update's block has: GatedDeltaWyPrepKernel's shared memory
+  // ends here.
+  WyMatrix<kWyC, kWyV> delta;
+
+  union {
+    WyMatrix<kWyD, kWyV> state;
+    WyMatrix<kWyC, kWyV> solved;
+  } scratch;
 };
+
+// The bytes of a chunk's key products in the update's workspace, both planes
+// of p and of inverse, and the 8-byte pieces a thread of either kernel copies
+// of them.
+constexpr size_t kWyPrepChunkBytes = 2u * sizeof(WyMatrix<kWyC, kWyC>);
+constexpr uint32_t kWyPrepPieces = kWyPrepChunkBytes / sizeof(uint2);
+constexpr uint32_t kWyPrepThreads = 4u * 32u;
+static_assert(offsetof(WyMmaShared, inverse) ==
+                  offsetof(WyMmaShared, p) + sizeof(WyMatrix<kWyC, kWyC>),
+              "p and inverse are copied as one");
+static_assert(offsetof(WyMmaShared, p) % sizeof(uint2) == 0u,
+              "p and inverse are copied in 8-byte pieces");
+static_assert(kWyPrepPieces == kWyThreads &&
+                  kWyPrepPieces == 2u * kWyPrepThreads,
+              "a thread copies one piece, or two");
+static_assert(offsetof(WyMmaShared, delta) % 128u == 0u &&
+                  offsetof(WyMmaShared, scratch) % 128u == 0u,
+              "tensor-core operands keep their alignment");
 
 static_assert(sizeof(WyMatrix<kWyC, kWyD>) ==
                   2u * WyMatrix<kWyC, kWyD>::kPlaneBytes,
@@ -639,6 +664,270 @@ __device__ __forceinline__ void WyLoadQkRow(
   }
 }
 
+// Warp 0 of a chunk's block, every lane of it: the chunk's decays and rates
+// from the g and beta of its rows (lane i holds row i's; rows from `valid` on
+// count for nothing), as the running sums and the factors its phases read.
+__device__ __forceinline__ void WyStageDecays(WyMmaShared& s, float cur_g,
+                                              float cur_beta, uint32_t lane,
+                                              uint32_t valid) {
+  float g_val = 0.0f;
+  float b_val = 0.0f;
+  if (lane < valid) {
+    // Right-padding sentinels (g > 0 -> no decay, beta <= 0 -> no update)
+    // and finite floor (-120 -> expf(-120) == 0.0f) so prefix diffs never
+    // evaluate -INFINITY - (-INFINITY).
+    g_val = (cur_g <= 0.0f) ? fmaxf(cur_g, -120.0f) : 0.0f;
+    b_val = (cur_beta > 0.0f) ? cur_beta : 0.0f;
+  }
+#pragma unroll
+  for (int off = 1; off < 16; off <<= 1) {
+    const float prev = __shfl_up_sync(0xffffffffu, g_val, off, 32);
+    if (lane >= static_cast<uint32_t>(off)) g_val += prev;
+  }
+  const float last_g =
+      __shfl_sync(0xffffffffu, g_val, static_cast<int>(valid - 1u), 32);
+  if (lane < kWyC) {
+    const bool is_valid = (lane < valid);
+    s.prefix[lane] = g_val;
+    s.beta[lane] = b_val;
+    s.exp_prefix[lane] = is_valid ? expf(g_val) : 0.0f;
+    s.tail_decay[lane] = is_valid ? expf(last_g - g_val) : 0.0f;
+  }
+}
+
+// Warps 0..3 of a chunk's block, with the chunk's Q, K and decays staged: the
+// chunk's key products, K*K^T (warps 0 and 1) and Q*K^T (warps 2 and 3)
+// under the decays between their rows, and (I + L)^-1, into s.p and
+// s.inverse. Three barriers of these 128 threads; none of it reads the state.
+__device__ __forceinline__ void WyKeyProducts(WyMmaShared& s, uint32_t warp,
+                                              uint32_t lane, uint32_t valid) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  const uint32_t lr0 = lane >> 2u;
+  const uint32_t lr1 = lr0 + 8u;
+  const uint32_t lc0 = (lane & 3u) * 2u;
+  const bool is_gram = (warp < 2u);
+  const uint32_t c_off = (warp & 1u) * 8u;
+  float acc_m[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  if (is_gram) {
+    WyProduct<kWyD, false, true>(acc_m, s.k, s.k, 0u, c_off, lane);
+  } else {
+    WyProduct<kWyD, false, true>(acc_m, s.q, s.k, 0u, c_off, lane);
+  }
+  const uint32_t cc0 = c_off + lc0;
+  const uint32_t cc1 = cc0 + 1u;
+  const float pr0 = s.prefix[lr0];
+  const float pr1 = s.prefix[lr1];
+  const float pc0 = s.prefix[cc0];
+  const float pc1 = s.prefix[cc1];
+  if (is_gram) {
+    const float br0 = s.beta[lr0];
+    const float br1 = s.beta[lr1];
+    if (cc0 < lr0) {
+      s.lower[lr0 * kWyC + cc0] =
+          (lr0 < valid) ? (acc_m[0] * expf(pr0 - pc0) * br0) : 0.0f;
+    }
+    if (cc1 < lr0) {
+      s.lower[lr0 * kWyC + cc1] =
+          (lr0 < valid) ? (acc_m[1] * expf(pr0 - pc1) * br0) : 0.0f;
+    }
+    if (cc0 < lr1) {
+      s.lower[lr1 * kWyC + cc0] =
+          (lr1 < valid) ? (acc_m[2] * expf(pr1 - pc0) * br1) : 0.0f;
+    }
+    if (cc1 < lr1) {
+      s.lower[lr1 * kWyC + cc1] =
+          (lr1 < valid) ? (acc_m[3] * expf(pr1 - pc1) * br1) : 0.0f;
+    }
+  } else {
+    const float p00 =
+        (lr0 >= valid || cc0 > lr0)
+            ? 0.0f
+            : (cc0 == lr0 ? acc_m[0] : acc_m[0] * expf(pr0 - pc0));
+    const float p01 =
+        (lr0 >= valid || cc1 > lr0)
+            ? 0.0f
+            : (cc1 == lr0 ? acc_m[1] : acc_m[1] * expf(pr0 - pc1));
+    const float p10 =
+        (lr1 >= valid || cc0 > lr1)
+            ? 0.0f
+            : (cc0 == lr1 ? acc_m[2] : acc_m[2] * expf(pr1 - pc0));
+    const float p11 =
+        (lr1 >= valid || cc1 > lr1)
+            ? 0.0f
+            : (cc1 == lr1 ? acc_m[3] : acc_m[3] * expf(pr1 - pc1));
+    const float pv[4] = {p00, p01, p10, p11};
+    WyStoreAcc(s.p, pv, 0u, c_off, lane);
+  }
+  asm volatile("bar.sync 1, 128;\n" ::: "memory");
+  WyInvertLower16(s, warp, lane);
+#else
+  static_cast<void>(s);
+  static_cast<void>(warp);
+  static_cast<void>(lane);
+  static_cast<void>(valid);
+#endif
+}
+
+// One of the two products of WyDualProductState, A * S for A the chunk's Q or
+// K: the same tensor-core operations into its accumulator, in the same order.
+__device__ __forceinline__ void WyProductState(
+    float as[4], const WyMatrix<kWyC, kWyD>& a_mat,
+    const WyMatrix<kWyD, kWyV>& st_mat, uint32_t col, uint32_t lane) {
+  uint32_t bh[2], bl[2], ah[4], al[4];
+  WyLoadBPair<false>(st_mat, col, 0u, lane, bh, bl);
+  WyLoadAPair<false>(a_mat, 0u, 0u, lane, ah, al);
+#pragma unroll
+  for (uint32_t k = 0u; k < kWyD; k += 16u) {
+    WyMmaBf16(as, al, bh);
+    if (k + 16u < kWyD) {
+      WyLoadASingle<false, true>(a_mat, 0u, k + 16u, lane, al);
+    }
+    WyMmaBf16(as, ah, bl);
+    uint32_t nbh[2];
+    if (k + 16u < kWyD) {
+      WyLoadBSingle<false, true>(st_mat, col, k + 16u, lane, bl);
+      WyLoadBSingle<false, false>(st_mat, col, k + 16u, lane, nbh);
+    }
+    WyMmaBf16(as, ah, bh);
+    if (k + 16u < kWyD) {
+      bh[0] = nbh[0];
+      bh[1] = nbh[1];
+      WyLoadASingle<false, false>(a_mat, 0u, k + 16u, lane, ah);
+    }
+  }
+}
+
+// A warp's two rows of the chunk's delta from its K * S and values, stored.
+__device__ __forceinline__ void WyStoreDelta(WyMmaShared& s, const float ks[4],
+                                             float2 vv0, float2 vv1,
+                                             uint32_t c_off, uint32_t lane,
+                                             uint32_t valid) {
+  const uint32_t lr0 = lane >> 2u;
+  const uint32_t lr1 = lr0 + 8u;
+  const float d0 = s.exp_prefix[lr0];
+  const float d1 = s.exp_prefix[lr1];
+  const float b0 = s.beta[lr0];
+  const float b1 = s.beta[lr1];
+  const bool v0_ok = (lr0 < valid);
+  const bool v1_ok = (lr1 < valid);
+  const float dv[4] = {
+      v0_ok ? b0 * __fmaf_rn(-d0, ks[0], vv0.x) : 0.0f,
+      v0_ok ? b0 * __fmaf_rn(-d0, ks[1], vv0.y) : 0.0f,
+      v1_ok ? b1 * __fmaf_rn(-d1, ks[2], vv1.x) : 0.0f,
+      v1_ok ? b1 * __fmaf_rn(-d1, ks[3], vv1.y) : 0.0f,
+  };
+  WyStoreAcc(s.delta, dv, 0u, c_off, lane);
+}
+
+// A warp's two rows of the chunk's output before the chunk's own updates,
+// from its Q * S.
+__device__ __forceinline__ void WyBaseOut(const WyMmaShared& s,
+                                          const float qs[4], uint32_t lane,
+                                          uint32_t valid, float base_out[4]) {
+  const uint32_t lr0 = lane >> 2u;
+  const uint32_t lr1 = lr0 + 8u;
+  const float d0 = s.exp_prefix[lr0];
+  const float d1 = s.exp_prefix[lr1];
+  const bool v0_ok = (lr0 < valid);
+  const bool v1_ok = (lr1 < valid);
+  base_out[0] = v0_ok ? (d0 * qs[0]) : 0.0f;
+  base_out[1] = v0_ok ? (d0 * qs[1]) : 0.0f;
+  base_out[2] = v1_ok ? (d1 * qs[2]) : 0.0f;
+  base_out[3] = v1_ok ? (d1 * qs[3]) : 0.0f;
+}
+
+// grid (heads, ceil(tokens / kWyC)), four warps a block: the key products of
+// one chunk of one value head, which GatedDeltaWyMmaKernel<true> reads from
+// `prep` instead of computing them between the chunks' updates of the state,
+// in every block of the head's columns. The chunk's Q, K and decays are
+// staged and its products computed by the functions that kernel's other
+// instance has for them, so the bits are the same. A chunk past the valid
+// length is left alone: no update reads it.
+__global__ void __launch_bounds__(kWyPrepThreads)
+    GatedDeltaWyPrepKernel(const float* __restrict__ q,
+                           const float* __restrict__ k,
+                           const float* __restrict__ beta,
+                           const float* __restrict__ g,
+                           const int32_t* __restrict__ valid_len,
+                           LiteRtNvidiaGatedDeltaParams p,
+                           uint2* __restrict__ prep) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  extern __shared__ __align__(128) uint8_t smem_bytes[];
+  WyMmaShared& s = *reinterpret_cast<WyMmaShared*>(smem_bytes);
+
+  const uint32_t tid = threadIdx.x;
+  const uint32_t warp = tid >> 5u;
+  const uint32_t lane = tid & 31u;
+  const uint32_t h = blockIdx.x;
+  const uint32_t chunk = blockIdx.y;
+  const uint32_t t0 = chunk * kWyC;
+  const uint32_t key_head =
+      h / (static_cast<uint32_t>(p.heads) / static_cast<uint32_t>(p.key_heads));
+  const uint32_t tokens = static_cast<uint32_t>(p.tokens);
+  const uint32_t active =
+      valid_len != nullptr
+          ? static_cast<uint32_t>(min(max(valid_len[0], 0), p.tokens))
+          : tokens;
+  if (t0 >= active) return;
+  const uint32_t rem = active - t0;
+  const uint32_t valid = (rem > kWyC) ? kWyC : rem;
+
+  {
+    const size_t qk_head_off = static_cast<size_t>(key_head) * tokens * kWyD;
+    const float* q_head = q + qk_head_off;
+    const float* k_head = k + qk_head_off;
+    const bool q_aligned16 = (reinterpret_cast<uintptr_t>(q_head) & 15u) == 0u;
+    const bool k_aligned16 = (reinterpret_cast<uintptr_t>(k_head) & 15u) == 0u;
+    const uint32_t d = 4u * lane;
+#pragma unroll
+    for (uint32_t i = 0u; i < kWyC / 4u; ++i) {
+      const uint32_t row = warp + 4u * i;
+      float4 qv, kv;
+      WyLoadQkRow(q_head, k_head, t0, row, rem, lane, q_aligned16, k_aligned16,
+                  qv, kv);
+      s.q.Store4(row, d, qv.x, qv.y, qv.z, qv.w);
+      s.k.Store4(row, d, kv.x, kv.y, kv.z, kv.w);
+    }
+  }
+  if (warp == 0u) {
+    float cur_g = 0.0f;
+    float cur_beta = 0.0f;
+    if (lane < valid) {
+      const size_t gb_off = static_cast<size_t>(h) * tokens + t0 + lane;
+      cur_g = __ldg(g + gb_off);
+      cur_beta = __ldg(beta + gb_off);
+    }
+    WyStageDecays(s, cur_g, cur_beta, lane, valid);
+  }
+  __syncthreads();
+
+  WyKeyProducts(s, warp, lane, valid);
+  __syncthreads();
+
+  const size_t chunks = (tokens + kWyC - 1u) / kWyC;
+  const uint2* products = reinterpret_cast<const uint2*>(s.p.hi);
+  uint2* chunk_prep =
+      prep + (static_cast<size_t>(h) * chunks + chunk) * kWyPrepPieces;
+  chunk_prep[tid] = products[tid];
+  chunk_prep[tid + kWyPrepThreads] = products[tid + kWyPrepThreads];
+#else
+  static_cast<void>(q);
+  static_cast<void>(k);
+  static_cast<void>(beta);
+  static_cast<void>(g);
+  static_cast<void>(valid_len);
+  static_cast<void>(p);
+  static_cast<void>(prep);
+#endif
+}
+
+// The chunks' updates of the state. With kPrep the key products of every
+// chunk come from `prep` (GatedDeltaWyPrepKernel's, launched before): a chunk
+// then has no product of its keys and no inversion between two updates of
+// the state, and its two state products go to four warps each instead of
+// both to warps 4..7. Each accumulator takes the same tensor-core operations
+// in the same order either way, and the bits are the same.
+template <bool kPrep>
 __global__ void __launch_bounds__(kWyThreads, 2)
     GatedDeltaWyMmaKernel(const float* __restrict__ q,
                           const float* __restrict__ k,
@@ -646,6 +935,7 @@ __global__ void __launch_bounds__(kWyThreads, 2)
                           const float* __restrict__ beta,
                           const float* __restrict__ g, const float* state,
                           const int32_t* __restrict__ valid_len,
+                          const uint2* __restrict__ prep,
                           LiteRtNvidiaGatedDeltaParams p,
                           float* __restrict__ out, float* new_state) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -732,12 +1022,23 @@ __global__ void __launch_bounds__(kWyThreads, 2)
       cur_g = __ldg(g + gb_off);
       cur_beta = __ldg(beta + gb_off);
     }
+    uint2 cur_prep = make_uint2(0u, 0u);
+    if constexpr (kPrep) {
+      const size_t chunks = (tokens + kWyC - 1u) / kWyC;
+      cur_prep = __ldg(prep +
+                       (static_cast<size_t>(h) * chunks + t0 / kWyC) *
+                           kWyPrepPieces +
+                       loop_tid);
+    }
 
 #pragma unroll
     for (uint32_t j = 0u; j < kWyPerWarp; ++j) {
       const uint32_t ti = loop_warp + j * kWyWarps;
       WyStoreAcc(s.scratch.state, st[j], (ti >> 2u) * 16u, (ti & 3u) * 8u,
                  loop_lane);
+    }
+    if constexpr (kPrep) {
+      reinterpret_cast<uint2*>(s.p.hi)[loop_tid] = cur_prep;
     }
 
     const uint32_t d = 4u * loop_lane;
@@ -747,130 +1048,59 @@ __global__ void __launch_bounds__(kWyThreads, 2)
     s.k.Store4(loop_warp + 8u, d, cur_k1.x, cur_k1.y, cur_k1.z, cur_k1.w);
 
     if (loop_warp == 0u) {
-      float g_val = 0.0f;
-      float b_val = 0.0f;
-      if (loop_lane < valid) {
-        // Right-padding sentinels (g > 0 -> no decay, beta <= 0 -> no update)
-        // and finite floor (-120 -> expf(-120) == 0.0f) so prefix diffs never
-        // evaluate -INFINITY - (-INFINITY).
-        g_val = (cur_g <= 0.0f) ? fmaxf(cur_g, -120.0f) : 0.0f;
-        b_val = (cur_beta > 0.0f) ? cur_beta : 0.0f;
-      }
-#pragma unroll
-      for (int off = 1; off < 16; off <<= 1) {
-        const float prev = __shfl_up_sync(0xffffffffu, g_val, off, 32);
-        if (loop_lane >= static_cast<uint32_t>(off)) g_val += prev;
-      }
-      const float last_g =
-          __shfl_sync(0xffffffffu, g_val, static_cast<int>(valid - 1u), 32);
-      if (loop_lane < kWyC) {
-        const bool is_valid = (loop_lane < valid);
-        s.prefix[loop_lane] = g_val;
-        s.beta[loop_lane] = b_val;
-        s.exp_prefix[loop_lane] = is_valid ? expf(g_val) : 0.0f;
-        s.tail_decay[loop_lane] = is_valid ? expf(last_g - g_val) : 0.0f;
-      }
+      WyStageDecays(s, cur_g, cur_beta, loop_lane, valid);
     }
     __syncthreads();
 
-    // Phase 1: warps 0..3 compute K*K^T, Q*K^T, and (I + L)^-1; warps 4..7
-    // load V and compute Q*S, K*S, delta, and base_out in parallel.
+    // Phase 1, the chunk's products with the state, its delta and the part
+    // of its output that does not depend on its own updates. Without kPrep
+    // warps 0..3 compute the key products meanwhile and warps 4..7 both state
+    // products; with it warps 0..3 compute K*S and the delta, and warps 4..7
+    // Q*S.
     float base_out[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    if (loop_warp < 4u) {
-      const bool is_gram = (loop_warp < 2u);
-      const uint32_t c_off = (loop_warp & 1u) * 8u;
-      float acc_m[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-      if (is_gram) {
-        WyProduct<kWyD, false, true>(acc_m, s.k, s.k, 0u, c_off, loop_lane);
-      } else {
-        WyProduct<kWyD, false, true>(acc_m, s.q, s.k, 0u, c_off, loop_lane);
-      }
-      const uint32_t cc0 = c_off + loop_lc0;
-      const uint32_t cc1 = cc0 + 1u;
-      const float pr0 = s.prefix[loop_lr0];
-      const float pr1 = s.prefix[loop_lr1];
-      const float pc0 = s.prefix[cc0];
-      const float pc1 = s.prefix[cc1];
-      if (is_gram) {
-        const float br0 = s.beta[loop_lr0];
-        const float br1 = s.beta[loop_lr1];
-        if (cc0 < loop_lr0) {
-          s.lower[loop_lr0 * kWyC + cc0] =
-              (loop_lr0 < valid) ? (acc_m[0] * expf(pr0 - pc0) * br0) : 0.0f;
-        }
-        if (cc1 < loop_lr0) {
-          s.lower[loop_lr0 * kWyC + cc1] =
-              (loop_lr0 < valid) ? (acc_m[1] * expf(pr0 - pc1) * br0) : 0.0f;
-        }
-        if (cc0 < loop_lr1) {
-          s.lower[loop_lr1 * kWyC + cc0] =
-              (loop_lr1 < valid) ? (acc_m[2] * expf(pr1 - pc0) * br1) : 0.0f;
-        }
-        if (cc1 < loop_lr1) {
-          s.lower[loop_lr1 * kWyC + cc1] =
-              (loop_lr1 < valid) ? (acc_m[3] * expf(pr1 - pc1) * br1) : 0.0f;
-        }
-      } else {
-        const float p00 = (loop_lr0 >= valid || cc0 > loop_lr0)
-                              ? 0.0f
-                              : (cc0 == loop_lr0 ? acc_m[0]
-                                                 : acc_m[0] * expf(pr0 - pc0));
-        const float p01 = (loop_lr0 >= valid || cc1 > loop_lr0)
-                              ? 0.0f
-                              : (cc1 == loop_lr0 ? acc_m[1]
-                                                 : acc_m[1] * expf(pr0 - pc1));
-        const float p10 = (loop_lr1 >= valid || cc0 > loop_lr1)
-                              ? 0.0f
-                              : (cc0 == loop_lr1 ? acc_m[2]
-                                                 : acc_m[2] * expf(pr1 - pc0));
-        const float p11 = (loop_lr1 >= valid || cc1 > loop_lr1)
-                              ? 0.0f
-                              : (cc1 == loop_lr1 ? acc_m[3]
-                                                 : acc_m[3] * expf(pr1 - pc1));
-        const float pv[4] = {p00, p01, p10, p11};
-        WyStoreAcc(s.p, pv, 0u, c_off, loop_lane);
-      }
-      asm volatile("bar.sync 1, 128;\n" ::: "memory");
-      WyInvertLower16(s, loop_warp, loop_lane);
-    } else {
-      const uint32_t c_off = (loop_warp - 4u) * 8u;
-      const uint32_t c_even = c_off + loop_lc0;
-      const float* v_head = v + static_cast<size_t>(h) * tokens * value_dim;
-      const bool v_aligned8 = (reinterpret_cast<uintptr_t>(v_head) & 7u) == 0u;
+    {
+      const uint32_t c_off = (loop_warp & 3u) * 8u;
+      const bool takes_delta = kPrep ? (loop_warp < 4u) : (loop_warp >= 4u);
       float2 vv0 = make_float2(0.0f, 0.0f);
       float2 vv1 = make_float2(0.0f, 0.0f);
-      if (loop_lr0 < valid) {
-        const size_t o0 =
-            (static_cast<size_t>(t0) + loop_lr0) * value_dim + v0 + c_even;
-        vv0 = WyLoadFloat2(v_head + o0, v_aligned8);
+      if (takes_delta) {
+        const uint32_t c_even = c_off + loop_lc0;
+        const float* v_head = v + static_cast<size_t>(h) * tokens * value_dim;
+        const bool v_aligned8 =
+            (reinterpret_cast<uintptr_t>(v_head) & 7u) == 0u;
+        if (loop_lr0 < valid) {
+          const size_t o0 =
+              (static_cast<size_t>(t0) + loop_lr0) * value_dim + v0 + c_even;
+          vv0 = WyLoadFloat2(v_head + o0, v_aligned8);
+        }
+        if (loop_lr1 < valid) {
+          const size_t o1 =
+              (static_cast<size_t>(t0) + loop_lr1) * value_dim + v0 + c_even;
+          vv1 = WyLoadFloat2(v_head + o1, v_aligned8);
+        }
       }
-      if (loop_lr1 < valid) {
-        const size_t o1 =
-            (static_cast<size_t>(t0) + loop_lr1) * value_dim + v0 + c_even;
-        vv1 = WyLoadFloat2(v_head + o1, v_aligned8);
+      if constexpr (kPrep) {
+        if (loop_warp < 4u) {
+          float ks[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+          WyProductState(ks, s.k, s.scratch.state, c_off, loop_lane);
+          WyStoreDelta(s, ks, vv0, vv1, c_off, loop_lane, valid);
+        } else {
+          float qs[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+          WyProductState(qs, s.q, s.scratch.state, c_off, loop_lane);
+          WyBaseOut(s, qs, loop_lane, valid, base_out);
+        }
+      } else {
+        if (loop_warp < 4u) {
+          WyKeyProducts(s, loop_warp, loop_lane, valid);
+        } else {
+          float qs[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+          float ks[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+          WyDualProductState(qs, ks, s.q, s.k, s.scratch.state, c_off,
+                             loop_lane);
+          WyStoreDelta(s, ks, vv0, vv1, c_off, loop_lane, valid);
+          WyBaseOut(s, qs, loop_lane, valid, base_out);
+        }
       }
-
-      float qs[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-      float ks[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-      WyDualProductState(qs, ks, s.q, s.k, s.scratch.state, c_off, loop_lane);
-
-      const float d0 = s.exp_prefix[loop_lr0];
-      const float d1 = s.exp_prefix[loop_lr1];
-      const float b0 = s.beta[loop_lr0];
-      const float b1 = s.beta[loop_lr1];
-      const bool v0_ok = (loop_lr0 < valid);
-      const bool v1_ok = (loop_lr1 < valid);
-      const float dv[4] = {
-          v0_ok ? b0 * __fmaf_rn(-d0, ks[0], vv0.x) : 0.0f,
-          v0_ok ? b0 * __fmaf_rn(-d0, ks[1], vv0.y) : 0.0f,
-          v1_ok ? b1 * __fmaf_rn(-d1, ks[2], vv1.x) : 0.0f,
-          v1_ok ? b1 * __fmaf_rn(-d1, ks[3], vv1.y) : 0.0f,
-      };
-      WyStoreAcc(s.delta, dv, 0u, c_off, loop_lane);
-      base_out[0] = v0_ok ? (d0 * qs[0]) : 0.0f;
-      base_out[1] = v0_ok ? (d0 * qs[1]) : 0.0f;
-      base_out[2] = v1_ok ? (d1 * qs[2]) : 0.0f;
-      base_out[3] = v1_ok ? (d1 * qs[3]) : 0.0f;
     }
     __syncthreads();
 
@@ -977,10 +1207,27 @@ __global__ void __launch_bounds__(kWyThreads, 2)
   static_cast<void>(g);
   static_cast<void>(state);
   static_cast<void>(valid_len);
+  static_cast<void>(prep);
   static_cast<void>(p);
   static_cast<void>(out);
   static_cast<void>(new_state);
 #endif
+}
+
+// LiteRtNvidiaSetGatedDeltaWyPrepForTest: 1, a launch with a workspace
+// computes the chunks' key products in the update's kernel all the same.
+std::atomic<int32_t> g_wy_prep_for_test{0};
+
+// The chunks whose key products a workspace holds.
+size_t WyPrepChunks(const LiteRtNvidiaGatedDeltaParams& p) {
+  return (static_cast<size_t>(p.tokens) + kWyC - 1u) / kWyC;
+}
+
+// Whether the parameters are those of the chunked update, device and
+// environment aside.
+bool WyShape(const LiteRtNvidiaGatedDeltaParams& p) {
+  return p.key_dim == static_cast<int32_t>(kWyD) &&
+         p.tokens >= static_cast<int32_t>(kWyC);
 }
 
 constexpr int kConvThreads = 256;
@@ -1054,10 +1301,27 @@ extern "C" bool LiteRtNvidiaGatedDeltaSupports(
          params->value_dim >= kColumns && params->value_dim % kColumns == 0;
 }
 
+extern "C" size_t LiteRtNvidiaGatedDeltaUpdateWorkspaceBytes(
+    const LiteRtNvidiaGatedDeltaParams* params) {
+  if (!LiteRtNvidiaGatedDeltaSupports(params) || !WyShape(*params)) return 0;
+  return static_cast<size_t>(params->heads) * WyPrepChunks(*params) *
+         kWyPrepChunkBytes;
+}
+
 extern "C" cudaError_t LiteRtNvidiaLaunchGatedDeltaUpdate(
     const LiteRtNvidiaGatedDeltaParams* params, const float* q, const float* k,
     const float* v, const float* beta, const float* g, const float* state,
     const int32_t* valid_len, float* out, float* new_state,
+    cudaStream_t stream) {
+  return LiteRtNvidiaLaunchGatedDeltaUpdateWithWorkspace(
+      params, q, k, v, beta, g, state, valid_len, out, new_state,
+      /*workspace=*/nullptr, stream);
+}
+
+extern "C" cudaError_t LiteRtNvidiaLaunchGatedDeltaUpdateWithWorkspace(
+    const LiteRtNvidiaGatedDeltaParams* params, const float* q, const float* k,
+    const float* v, const float* beta, const float* g, const float* state,
+    const int32_t* valid_len, float* out, float* new_state, void* workspace,
     cudaStream_t stream) {
   if (!LiteRtNvidiaGatedDeltaSupports(params) || q == nullptr ||
       k == nullptr || v == nullptr || beta == nullptr || g == nullptr ||
@@ -1071,12 +1335,31 @@ extern "C" cudaError_t LiteRtNvidiaLaunchGatedDeltaUpdate(
           q, k, v, beta, g, state, valid_len, *params, out, new_state);
       break;
     case 128:
-      if (ChunkedPrefillEnabled() &&
-          params->tokens >= static_cast<int32_t>(kWyC) &&
+      if (ChunkedPrefillEnabled() && WyShape(*params) &&
           DeviceSupportsTensorCoreWy()) {
-        GatedDeltaWyMmaKernel<<<grid, kWyThreads, sizeof(WyMmaShared),
-                                stream>>>(q, k, v, beta, g, state, valid_len,
-                                          *params, out, new_state);
+        // The chunks' key products ahead of the update, into a workspace
+        // whose 8-byte pieces the kernels can load and store.
+        const bool prep =
+            workspace != nullptr &&
+            reinterpret_cast<uintptr_t>(workspace) % sizeof(uint2) == 0 &&
+            g_wy_prep_for_test.load(std::memory_order_relaxed) != 1;
+        if (prep) {
+          uint2* products = static_cast<uint2*>(workspace);
+          const dim3 prep_grid(params->heads,
+                               static_cast<unsigned>(WyPrepChunks(*params)));
+          GatedDeltaWyPrepKernel<<<prep_grid, kWyPrepThreads,
+                                   offsetof(WyMmaShared, delta), stream>>>(
+              q, k, beta, g, valid_len, *params, products);
+          GatedDeltaWyMmaKernel<true><<<grid, kWyThreads, sizeof(WyMmaShared),
+                                        stream>>>(
+              q, k, v, beta, g, state, valid_len, products, *params, out,
+              new_state);
+        } else {
+          GatedDeltaWyMmaKernel<false><<<grid, kWyThreads, sizeof(WyMmaShared),
+                                         stream>>>(
+              q, k, v, beta, g, state, valid_len, /*prep=*/nullptr, *params,
+              out, new_state);
+        }
       } else {
         GatedDeltaUpdateKernel<128><<<grid, kThreads, 0, stream>>>(
             q, k, v, beta, g, state, valid_len, *params, out, new_state);
@@ -1117,4 +1400,8 @@ extern "C" cudaError_t LiteRtNvidiaLaunchShortConv(
         x, state, valid_len, *params, new_state);
   }
   return cudaPeekAtLastError();
+}
+
+extern "C" void LiteRtNvidiaSetGatedDeltaWyPrepForTest(int32_t mode) {
+  g_wy_prep_for_test.store(mode, std::memory_order_relaxed);
 }

@@ -1544,6 +1544,7 @@ cc_library(
 #         "@com_google_absl//absl/cleanup",
 #         "@com_google_absl//absl/log:absl_log",
 #         "@ml_drift//ml_drift/syrtis:buffer",
+#         "@ml_drift//ml_drift/syrtis:command_buffer",
 #         "@ml_drift//ml_drift/syrtis:environment",
 #         "@ml_drift//ml_drift/syrtis:memory",
 #         "@ml_drift//ml_drift/syrtis:vulkan_spatial_tensor",

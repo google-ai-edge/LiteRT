@@ -48,6 +48,22 @@ using plugin_fields::Volume;
 template <int kFields>
 using QsaPluginBase = plugin_fields::PluginBase<kFields>;
 
+bool ValidOptionalQsaType(int32_t encoded) noexcept {
+  return encoded >= kLiteRtNvidiaQsaTypeDefault &&
+         encoded <= kLiteRtNvidiaQsaTypeBFloat16;
+}
+
+nvinfer1::DataType TrtTypeFromEncoded(int32_t encoded) noexcept {
+  switch (encoded) {
+    case kLiteRtNvidiaQsaTypeFloat16:
+      return nvinfer1::DataType::kHALF;
+    case kLiteRtNvidiaQsaTypeBFloat16:
+      return nvinfer1::DataType::kBF16;
+    default:
+      return nvinfer1::DataType::kFLOAT;
+  }
+}
+
 int32_t QsaType(nvinfer1::DataType type) {
   switch (type) {
     case nvinfer1::DataType::kHALF:
@@ -486,9 +502,12 @@ constexpr char kAttentionName[] = "LiteRtNvidiaQsaAttention";
 // sized for (0 for older engines without the field, 1 for single-pass FP16
 // tiled, 2 for high-precision split-weight tiled). `has_mask_rows` selects the
 // optional trailing [1, S, 4] INT32 mask_rows input (0 for older engines).
-constexpr std::array<const char*, 6> kAttentionFields = {
-    "scale_bits",   "value_columns", "k_scale_bits",
-    "v_scale_bits", "int8_tiled",    "has_mask_rows"};
+// `out_type` and `q_round_type` (kLiteRtNvidiaQsaType*, 0 for older engines)
+// let the plugin read a producer's BF16 query directly while emitting the
+// folded cast's output type and matching its rounding bit for bit.
+constexpr std::array<const char*, 8> kAttentionFields = {
+    "scale_bits", "value_columns", "k_scale_bits", "v_scale_bits",
+    "int8_tiled", "has_mask_rows", "out_type",     "q_round_type"};
 
 enum AttentionInput {
   kAttendQ = 0,
@@ -500,10 +519,10 @@ enum AttentionInput {
   kAttendMaskRows = kAttendBaseInputs,
 };
 
-class QsaAttentionPlugin final : public QsaPluginBase<6> {
+class QsaAttentionPlugin final : public QsaPluginBase<8> {
  public:
-  explicit QsaAttentionPlugin(const IntFields<6>& fields) noexcept
-      : QsaPluginBase<6>(fields) {}
+  explicit QsaAttentionPlugin(const IntFields<8>& fields) noexcept
+      : QsaPluginBase<8>(fields) {}
 
   nvinfer1::IPluginV3* clone() noexcept override {
     return new (std::nothrow) QsaAttentionPlugin(fields_);
@@ -519,7 +538,8 @@ class QsaAttentionPlugin final : public QsaPluginBase<6> {
         num_inputs != NumInputs() || num_outputs != 1) {
       return 1;
     }
-    output_types[0] = input_types[kAttendQ];
+    output_types[0] = HasOutType() ? TrtTypeFromEncoded(OutTypeField())
+                                   : input_types[kAttendQ];
     return 0;
   }
 
@@ -532,10 +552,14 @@ class QsaAttentionPlugin final : public QsaPluginBase<6> {
       return false;
     }
     const nvinfer1::DataType type = in_out[position].desc.type;
-    if (position == num_inputs) return type == in_out[kAttendQ].desc.type;
+    if (position == num_inputs) {
+      return HasOutType() ? (type == TrtTypeFromEncoded(OutTypeField()))
+                          : (type == in_out[kAttendQ].desc.type);
+    }
     switch (position) {
       case kAttendQ:
-        return IsActivationType(type);
+        return HasQRoundType() ? (type == nvinfer1::DataType::kBF16)
+                               : IsActivationType(type);
       case kAttendKey:
         return Int8Caches() ? type == nvinfer1::DataType::kINT8
                             : IsStateType(type);
@@ -594,9 +618,15 @@ class QsaAttentionPlugin final : public QsaPluginBase<6> {
                   const nvinfer1::PluginTensorDesc* output_desc,
                   const void* const* inputs, void* const* outputs,
                   void* workspace, cudaStream_t stream) noexcept override {
-    static_cast<void>(output_desc);
     if (SkipPluginFamily("qsa_attention")) return 0;
-    if (input_desc == nullptr || inputs == nullptr || outputs == nullptr) {
+    if (input_desc == nullptr || output_desc == nullptr || inputs == nullptr ||
+        outputs == nullptr) {
+      return 1;
+    }
+    const nvinfer1::DataType expected_out =
+        HasOutType() ? TrtTypeFromEncoded(OutTypeField())
+                     : input_desc[kAttendQ].type;
+    if (output_desc[0].type != expected_out) {
       return 1;
     }
     LiteRtNvidiaQsaAttentionParams params;
@@ -630,6 +660,14 @@ class QsaAttentionPlugin final : public QsaPluginBase<6> {
 
  private:
   bool HasMaskRows() const noexcept { return fields_[5] != 0; }
+  int32_t OutTypeField() const noexcept { return fields_[6]; }
+  int32_t QRoundTypeField() const noexcept { return fields_[7]; }
+  bool HasOutType() const noexcept {
+    return OutTypeField() != kLiteRtNvidiaQsaTypeDefault;
+  }
+  bool HasQRoundType() const noexcept {
+    return QRoundTypeField() != kLiteRtNvidiaQsaTypeDefault;
+  }
 
   bool Params(const nvinfer1::Dims& q, const nvinfer1::Dims& k,
               const nvinfer1::Dims& topk, nvinfer1::DataType q_type,
@@ -657,6 +695,8 @@ class QsaAttentionPlugin final : public QsaPluginBase<6> {
     params->int8_tiled = (Int8Caches() && fields_[1] == 0 && fields_[4] != 0)
                              ? (fields_[4] == 1 ? 1 : 2)
                              : 0;
+    params->out_type = OutTypeField();
+    params->q_round_type = QRoundTypeField();
     return LiteRtNvidiaQsaAttentionSupports(params);
   }
 
@@ -674,9 +714,12 @@ class QsaAttentionPluginCreator final : public nvinfer1::IPluginCreatorV3One {
       nvinfer1::TensorRTPhase phase) noexcept override {
     static_cast<void>(name);
     static_cast<void>(phase);
-    IntFields<6> values(kAttentionFields);
+    IntFields<8> values(kAttentionFields);
     if (!values.Read(fields)) return nullptr;
     values[5] = values[5] != 0 ? 1 : 0;
+    if (!ValidOptionalQsaType(values[6]) || !ValidOptionalQsaType(values[7])) {
+      return nullptr;
+    }
     return new (std::nothrow) QsaAttentionPlugin(values);
   }
   const nvinfer1::PluginFieldCollection* getFieldNames() noexcept override {
@@ -691,7 +734,7 @@ class QsaAttentionPluginCreator final : public nvinfer1::IPluginCreatorV3One {
   }
 
  private:
-  IntFields<6> fields_;
+  IntFields<8> fields_;
 };
 
 }  // namespace
@@ -715,14 +758,19 @@ nvinfer1::IPluginV3* CreateQsaIndexerPlugin(int32_t block_topk,
 nvinfer1::IPluginV3* CreateQsaAttentionPlugin(float scale, bool value_columns,
                                               float k_scale, float v_scale,
                                               int32_t int8_tiled,
-                                              bool has_mask_rows) noexcept {
+                                              bool has_mask_rows,
+                                              int32_t out_type,
+                                              int32_t q_round_type) noexcept {
   // Float caches have no scales; INT8 caches two positive ones.
   const bool int8_caches = k_scale != 0.0f || v_scale != 0.0f;
   if (int8_caches && !(std::isfinite(k_scale) && std::isfinite(v_scale) &&
                        k_scale > 0.0f && v_scale > 0.0f)) {
     return nullptr;
   }
-  IntFields<6> fields(kAttentionFields);
+  if (!ValidOptionalQsaType(out_type) || !ValidOptionalQsaType(q_round_type)) {
+    return nullptr;
+  }
+  IntFields<8> fields(kAttentionFields);
   fields[0] = static_cast<int32_t>(FloatBits(scale));
   fields[1] = value_columns ? 1 : 0;
   fields[2] = int8_caches ? static_cast<int32_t>(FloatBits(k_scale)) : 0;
@@ -731,6 +779,8 @@ nvinfer1::IPluginV3* CreateQsaAttentionPlugin(float scale, bool value_columns,
                   ? (int8_tiled == 1 ? 1 : 2)
                   : 0;
   fields[5] = has_mask_rows ? 1 : 0;
+  fields[6] = out_type;
+  fields[7] = q_round_type;
   return new (std::nothrow) QsaAttentionPlugin(fields);
 }
 

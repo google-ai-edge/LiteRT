@@ -30,6 +30,17 @@ inline constexpr int32_t kLiteRtNvidiaQsaMaskRows = 2;
 // value v_scale times its (the caches of a model that quantizes them).
 inline constexpr int32_t kLiteRtNvidiaQsaCacheInt8 = 3;
 
+// Encoded optional activation type for LiteRtNvidiaQsaAttentionParams::out_type
+// and q_round_type: 0 keeps the legacy default (same as q_type / unrounded) so
+// zero-initialized parameter structs behave as before.
+inline constexpr int32_t kLiteRtNvidiaQsaTypeDefault = 0;
+inline constexpr int32_t kLiteRtNvidiaQsaTypeFloat32 =
+    kLiteRtNvidiaQsaFloat32 + 1;
+inline constexpr int32_t kLiteRtNvidiaQsaTypeFloat16 =
+    kLiteRtNvidiaQsaFloat16 + 1;
+inline constexpr int32_t kLiteRtNvidiaQsaTypeBFloat16 =
+    kLiteRtNvidiaQsaBFloat16 + 1;
+
 // odml.sparse_sdpa_transposed, Qwen 4's sparse attention: query row r attends
 // with softmax(scale * q . k) over the keys of its selected blocks (topk
 // [rows, block_topk]: block b holds keys 4b .. 4b + 3, entries outside
@@ -83,7 +94,7 @@ struct LiteRtNvidiaQsaAttentionParams {
   int32_t head_dim;  // 64, 128 or 256
   int32_t cache_len;
   int32_t block_topk;  // at most 4096
-  int32_t q_type;      // LiteRtNvidiaQsaType of q and out
+  int32_t q_type;      // LiteRtNvidiaQsaType of q (and out when out_type == 0)
   // Of k and v: float32, float16 or kLiteRtNvidiaQsaCacheInt8.
   int32_t cache_type;
   int32_t value_columns;
@@ -98,8 +109,17 @@ struct LiteRtNvidiaQsaAttentionParams {
   //   1: FP16 single-pass tensor-core tile path.
   //   >= 2 (or != 0 && != 1): high-precision split-weight tensor-core tile
   //       path (exact expf, exact chunk max, split weights, and native BF16
-  //       tensor cores when q_type == kLiteRtNvidiaQsaBFloat16).
+  //       tensor cores when q_type == kLiteRtNvidiaQsaBFloat16 and
+  //       q_round_type does not force another effective query type).
   int32_t int8_tiled;
+  // Optional output activation type (kLiteRtNvidiaQsaType*): 0 matches q_type;
+  // 1 = FP32, 2 = FP16, 3 = BF16.
+  int32_t out_type;
+  // Optional cast-equivalent query rounding (kLiteRtNvidiaQsaType*): 0 uses q
+  // as stored; 1 = match a folded cast to FP32 (keeps FP16 MMA on tiled INT8),
+  // 2 = match a folded cast to FP16 (rounds q through FP16 on load and keeps
+  // FP16 MMA on tiled INT8), 3 = match a folded cast to BF16.
+  int32_t q_round_type;
 };
 
 extern "C" bool LiteRtNvidiaQsaAttentionSupports(
@@ -133,5 +153,22 @@ extern "C" void LiteRtNvidiaSetQsaDecodeFast(int32_t enabled);
 // single-row INT8 cached attention kernel when int8_tiled != 0, > 0 enables it,
 // < 0 restores the environment variable (default on).
 extern "C" void LiteRtNvidiaSetQsaInt8DecodeRow(int32_t enabled);
+
+// Overrides the INT8 tiled fetch path for tests:
+//   0: default (4 helper warps, fast exact INT8->FP16 unpack, cp.async staging)
+//   1: legacy (2 helper warps, scalar INT8->FP16 unpack)
+//   2: 4 helper warps, fast exact INT8->FP16 unpack (ordinary global loads)
+//   3: 4 helper warps, fast exact INT8->FP16 unpack, cp.async raw INT8 staging
+extern "C" void LiteRtNvidiaSetQsaTileFetchForTest(int32_t mode);
+
+// Test-only override for folding a query float->float CAST into the QSA
+// attention plugin: 0 disables folding; non-zero (default) enables it.
+extern "C" void LiteRtNvidiaSetQsaFoldQueryCastForTest(int32_t enabled);
+extern "C" bool LiteRtNvidiaQsaFoldQueryCastEnabled();
+
+// Test-only override for skipping tile chunks that none of a compute warp's
+// vectors sees in QsaAttendTileKernel: 0 disables skipping; non-zero (default)
+// enables it.
+extern "C" void LiteRtNvidiaSetQsaTileSkipForTest(int32_t enabled);
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_QSA_SPARSE_ATTENTION_H_
