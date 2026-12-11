@@ -97,21 +97,105 @@ std::mutex& InitMutex() {  // NOLINT(build/c++11)
 
 LiteRtEnvironmentOptions TheEnvironmentOptions = nullptr;
 
-LiteRtOptions TheOptions = nullptr;
-
 char BuildId[256];
 
 // /////////////////////////////////////////////////////////////////////////////
 // Basic Execution API
 // /////////////////////////////////////////////////////////////////////////////
 
+litert::Expected<litert::qualcomm::QualcommOptions> ParseQualcommOptions(
+    const LiteRtRuntimeContext* runtime_context, LiteRtOptions options) {
+  if (!options) {
+    return litert::Error(kLiteRtStatusErrorNotFound, "Null Qualcomm options");
+  }
+  litert::internal::OptionsWrapper internal_options(
+      litert::internal::ContextWrapper(runtime_context), options);
+  auto opaque_options_result = internal_options.GetOpaqueOptions();
+  if (!opaque_options_result) {
+    return litert::Error(opaque_options_result.Error().Status(),
+                         opaque_options_result.Error().Message());
+  }
+  auto payload_data_result = opaque_options_result->FindOpaqueOptions(
+      LrtQualcommOptionsGetIdentifier());
+  if (!payload_data_result || payload_data_result.Value() == nullptr) {
+    return litert::Error(kLiteRtStatusErrorNotFound,
+                         "Failed to find Qualcomm options in LiteRtOptions");
+  }
+  LrtQualcommOptions options_handle = nullptr;
+  if (LrtCreateQualcommOptionsFromToml(
+          reinterpret_cast<const char*>(payload_data_result.Value()),
+          &options_handle) != kLiteRtStatusOk) {
+    return litert::Error(kLiteRtStatusErrorRuntimeFailure,
+                         "Failed to parse Qualcomm options from TOML payload");
+  }
+  return litert::qualcomm::QualcommOptions(options_handle);
+}
+
+litert::qnn::RuntimePerformanceOptions ExtractRuntimePerformanceOptions(
+    litert::qualcomm::QualcommOptions& qualcomm_options) {
+  litert::qnn::RuntimePerformanceOptions perf_options;
+  perf_options.htp_performance_mode = static_cast<::qnn::HtpPerformanceMode>(
+      qualcomm_options.GetHtpPerformanceMode());
+  perf_options.htp_perf_ctrl_mode = static_cast<::qnn::HtpPerfCtrlMode>(
+      qualcomm_options.GetHtpPerfCtrlMode());
+  perf_options.dsp_performance_mode = static_cast<::qnn::DspPerformanceMode>(
+      qualcomm_options.GetDspPerformanceMode());
+  perf_options.dsp_perf_ctrl_mode = static_cast<::qnn::DspPerfCtrlMode>(
+      qualcomm_options.GetDspPerfCtrlMode());
+  return perf_options;
+}
+
+bool HasActiveBackendPerfChange(
+    ::qnn::BackendType backend_type,
+    const litert::qnn::RuntimePerformanceOptions& before,
+    const litert::qnn::RuntimePerformanceOptions& after) {
+  switch (backend_type) {
+    case ::qnn::BackendType::kHtpBackend:
+      return before.htp_performance_mode != after.htp_performance_mode ||
+             before.htp_perf_ctrl_mode != after.htp_perf_ctrl_mode;
+    case ::qnn::BackendType::kDspBackend:
+      return before.dsp_performance_mode != after.dsp_performance_mode ||
+             before.dsp_perf_ctrl_mode != after.dsp_perf_ctrl_mode;
+    default:
+      return false;
+  }
+}
+
 LiteRtStatus Initialize(const LiteRtRuntimeContext* runtime_context,
                         LiteRtEnvironment environment, LiteRtOptions options) {
   std::lock_guard<std::mutex> lock(InitMutex());  // NOLINT(build/c++11)
+  auto qnn_opts = ParseQualcommOptions(runtime_context, options);
+
   if (QnnManagerStorage() != nullptr && QnnBackendStorage() != nullptr) {
-    LITERT_LOG(LITERT_WARNING,
-               "Qualcomm Dispatch API is already initialized; new options may "
-               "not be applied to QnnManager and QnnBackend.");
+    // Keep the process-wide QnnManager/QnnBackend alive for existing callers,
+    // but apply upgraded Qualcomm runtime performance options (such as
+    // HtpPerformanceMode::kBurst) when a later caller supplies explicit
+    // options. Callers passing lower-tier or default options do not downgrade
+    // an active higher-tier mode.
+    if (qnn_opts) {
+      const litert::qnn::RuntimePerformanceOptions current_perf_options =
+          Qnn().GetRuntimePerformanceOptions();
+      const litert::qnn::RuntimePerformanceOptions requested_perf_options =
+          ExtractRuntimePerformanceOptions(qnn_opts.Value());
+      const litert::qnn::RuntimePerformanceOptions merged_perf_options =
+          litert::qnn::MergeRuntimePerformanceOptions(current_perf_options,
+                                                      requested_perf_options);
+      if (!HasActiveBackendPerfChange(Qnn().GetOptions().GetBackendType(),
+                                      current_perf_options,
+                                      merged_perf_options)) {
+        return kLiteRtStatusOk;
+      }
+
+      ::qnn::Options updated_options;
+      litert::qnn::ApplyRuntimePerformanceOptions(merged_perf_options,
+                                                  updated_options);
+      if (QnnBackend().SetPerformanceMode(updated_options)) {
+        Qnn().SetRuntimePerformanceOptions(merged_perf_options);
+      } else {
+        LITERT_LOG(LITERT_WARNING,
+                   "Failed to update QNN performance mode on re-init.");
+      }
+    }
     return kLiteRtStatusOk;
   }
 
@@ -122,7 +206,6 @@ LiteRtStatus Initialize(const LiteRtRuntimeContext* runtime_context,
                                                        environment_options);
   }
   TheEnvironmentOptions = environment_options;
-  TheOptions = options;
 
   const char* dispatch_lib_dir = nullptr;
   if (environment_options) {
@@ -132,30 +215,6 @@ LiteRtStatus Initialize(const LiteRtRuntimeContext* runtime_context,
         &dispatch_lib_dir_any);
     if (status == kLiteRtStatusOk && dispatch_lib_dir_any.str_value) {
       dispatch_lib_dir = dispatch_lib_dir_any.str_value;
-    }
-  }
-
-  // TODO LUKE confirm where the lib dir is coming from, the
-  // "dispatch_library_dir" thing makes no sense Since this should be shared lib
-  // for libqnn.so.
-  litert::Expected<litert::qualcomm::QualcommOptions> qnn_opts =
-      litert::Error(kLiteRtStatusErrorNotFound, "Null Qualcomm options");
-
-  if (TheOptions) {
-    litert::internal::OptionsWrapper internal_options(
-        litert::internal::ContextWrapper(runtime_context), TheOptions);
-    auto opaque_options_result = internal_options.GetOpaqueOptions();
-    if (opaque_options_result) {
-      auto payload_data_result = opaque_options_result->FindOpaqueOptions(
-          LrtQualcommOptionsGetIdentifier());
-      if (payload_data_result && payload_data_result.Value() != nullptr) {
-        LrtQualcommOptions options_handle = nullptr;
-        if (LrtCreateQualcommOptionsFromToml(
-                reinterpret_cast<const char*>(payload_data_result.Value()),
-                &options_handle) == kLiteRtStatusOk) {
-          qnn_opts = litert::qualcomm::QualcommOptions(options_handle);
-        }
-      }
     }
   }
 
