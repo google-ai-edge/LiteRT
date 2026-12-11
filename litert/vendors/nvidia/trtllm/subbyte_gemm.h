@@ -273,4 +273,9 @@ extern "C" void LiteRtNvidiaSetInt8GemmFusedPrep(int32_t enabled);
 // variable (default on).
 extern "C" void LiteRtNvidiaSetGemmScaleRowsFast(int32_t enabled);
 
+// Overrides LITERT_NVIDIA_GROUPED_GEMM_WIDE for tests: 0 disables the
+// 256-thread wide grouped GEMM kernel, > 0 enables it, < 0 restores the
+// environment variable (default off).
+extern "C" void LiteRtNvidiaSetGroupedGemmWideOverrideForTest(int32_t enabled);
+
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_SUBBYTE_GEMM_H_

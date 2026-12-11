@@ -2168,4 +2168,506 @@ TEST(SubbyteGemmTest, AsyncPipelineMatchesSwitchOffBitForBit) {
   EXPECT_EQ(std::memcmp(grouped_on.data(), grouped_off.data(), out_bytes), 0);
 }
 
+struct ScopedGroupedGemmWide {
+  explicit ScopedGroupedGemmWide(int32_t enabled) {
+    LiteRtNvidiaSetGroupedGemmWideOverrideForTest(enabled);
+  }
+  ~ScopedGroupedGemmWide() {
+    LiteRtNvidiaSetGroupedGemmWideOverrideForTest(-1);
+  }
+};
+
+TEST(SubbyteGemmTest, GroupedGemmWideMatchesDefaultBitForBit) {
+  if (!LiteRtNvidiaSubbyteGemmAvailable()) {
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer and 81 KB of "
+                    "shared memory per block.";
+  }
+
+  struct WideCase {
+    int input_size;
+    int output_size;
+    int gate;
+    int scale_block;
+    int compact_scales;
+    int weight_bits;
+    int centered;
+    int tile_rows;
+    int gather;
+    bool with_target;
+  };
+  const WideCase cases[] = {
+      // Single column tile (entire second half out-of-bounds).
+      {64, 64, kLiteRtNvidiaGemmGateNone, 32, 0, 4, 0, 64, 1, true},
+      {64, 64, kLiteRtNvidiaGemmGateSilu, 32, 1, 4, 0, 64, 1, false},
+      {64, 64, kLiteRtNvidiaGemmGateGeluTanh, 32, 1, 2, 1, 64, 1, true},
+      // Odd/partial second column tile bounds (2 cols in partial tile, 3
+      // tiles).
+      {128, 130, kLiteRtNvidiaGemmGateNone, 32, 0, 4, 0, 64, 0, false},
+      {192, 130, kLiteRtNvidiaGemmGateGeluErf, 32, 1, 4, 0, 64, 1, true},
+      {192, 192, kLiteRtNvidiaGemmGateSilu, 32, 1, 2, 0, 64, 1, true},
+      {192, 192, kLiteRtNvidiaGemmGateGeluTanh, 32, 1, 2, 1, 128, 0, false},
+      // Partial 2nd / 4th / 3rd tiles with deep odd chunk count (13 chunks).
+      {832, 200, kLiteRtNvidiaGemmGateNone, 32, 1, 4, 0, 64, 1, true},
+      {832, 200, kLiteRtNvidiaGemmGateSilu, 32, 0, 4, 0, 128, 1, false},
+      {832, 320, kLiteRtNvidiaGemmGateNone, 32, 1, 2, 1, 64, 1, true},
+      {832, 320, kLiteRtNvidiaGemmGateNone, 32, 0, 2, 0, 64, 0, false},
+      // Per-channel scales (scale_block == 0), gate on and off, odd tiles.
+      {192, 130, kLiteRtNvidiaGemmGateNone, 0, 0, 4, 0, 64, 1, true},
+      {192, 192, kLiteRtNvidiaGemmGateGeluTanh, 0, 0, 4, 0, 128, 0, false},
+      // Production-like multi-tile shapes (8 / 4 column tiles).
+      {512, 512, kLiteRtNvidiaGemmGateSilu, 32, 1, 4, 0, 64, 1, true},
+      {512, 512, kLiteRtNvidiaGemmGateSilu, 32, 1, 2, 1, 64, 1, true},
+      {512, 512, kLiteRtNvidiaGemmGateNone, 32, 1, 2, 0, 64, 1, false},
+  };
+
+  constexpr int kSources = 96;
+  constexpr int kBlocks = 12;  // 11 active blocks + 1 unused trailing block
+  constexpr int kRows = kBlocks * kLiteRtNvidiaGroupedGemmBlockRows;  // 768
+  constexpr int kExperts = 4;
+
+  // Tail M rows covering valid_groups 1..4, non-contiguous -1 gap, target on
+  // zero row, odd active block count, and unused trailing padding block.
+  std::vector<int32_t> sources(kRows, -1);
+  const int prefix_counts[8] = {1, 16, 17, 32, 33, 48, 49, 64};
+  for (int b = 0; b < 8; ++b) {
+    for (int r = 0; r < prefix_counts[b]; ++r) {
+      sources[b * 64 + r] = (b * 17 + r * 5 + 1) % kSources;
+    }
+  }
+  sources[8 * 64 + 0] = 7;
+  sources[8 * 64 + 9] = 23;
+  sources[8 * 64 + 41] = 61;
+  for (int r = 0; r < 5; ++r) sources[9 * 64 + r] = 70 + r;
+  for (int r = 0; r < 11; ++r) sources[10 * 64 + r] = (r * 11 + 3) % kSources;
+  for (int r = 0; r < 64; ++r) sources[11 * 64 + r] = -2;
+
+  std::vector<int32_t> targets(kRows, -1);
+  int stored_rows = 0;
+  for (int m = 0; m < kRows; ++m) {
+    if (sources[m] >= 0 || m == 9 * 64 + 50) {
+      targets[m] = stored_rows++;
+    } else if (sources[m] == -2) {
+      targets[m] = -2;
+    }
+  }
+
+  auto d_sources = Upload(sources);
+  auto d_targets = Upload(targets);
+  auto d_exp_64 =
+      Upload(std::vector<int32_t>{0, 1, 2, 3, 1, 2, 3, 0, 2, 3, 1, -1});
+  auto d_exp_128 = Upload(std::vector<int32_t>{0, 1, 2, 3, 0, 1});
+
+  for (size_t idx = 0; idx < sizeof(cases) / sizeof(cases[0]); ++idx) {
+    const WideCase& c = cases[idx];
+    SCOPED_TRACE(::testing::Message()
+                 << "case=" << idx << " in=" << c.input_size
+                 << " out=" << c.output_size << " gate=" << c.gate
+                 << " sb=" << c.scale_block << " compact=" << c.compact_scales
+                 << " bits=" << c.weight_bits << " cen=" << c.centered
+                 << " tile_rows=" << c.tile_rows << " gather=" << c.gather
+                 << " target=" << c.with_target);
+
+    const int channels = c.gate != 0 ? 2 * c.output_size : c.output_size;
+    uint32_t state = 0x51a7c3u + static_cast<uint32_t>(idx) * 977u;
+    const auto next = [&state]() {
+      state = state * 1664525u + 1013904223u;
+      return state;
+    };
+
+    std::vector<uint16_t> activation(static_cast<size_t>(kSources) *
+                                     c.input_size);
+    for (uint16_t& v : activation) {
+      v = FloatToBf16Bits(
+          static_cast<float>((next() >> 8) & 0xffffu) / 16384.0f - 2.0f);
+    }
+    auto d_act = Upload(activation);
+
+    const size_t row_weight_bytes = c.weight_bits == 2
+                                        ? static_cast<size_t>(c.input_size) / 4
+                                        : static_cast<size_t>(c.input_size) / 2;
+    const size_t expert_weight_bytes =
+        static_cast<size_t>(channels) * row_weight_bytes;
+    std::vector<uint8_t> weights(kExperts * expert_weight_bytes);
+    for (uint8_t& b : weights) b = static_cast<uint8_t>(next() >> 24);
+    auto d_weights = Upload(weights);
+
+    CudaAllocation d_scales;
+    CudaAllocation d_scale_max;
+    uint64_t scale_channel_stride = 0;
+    uint64_t expert_scale_stride = 0;
+    uint64_t max_channel_stride = 0;
+    uint64_t max_expert_stride = 0;
+    const void* gate_scales_ptr = nullptr;
+    const void* up_scales_ptr = nullptr;
+    const void* gate_max_ptr = nullptr;
+    const void* up_max_ptr = nullptr;
+
+    if (c.scale_block == 32 && c.compact_scales != 0) {
+      const size_t blocks = static_cast<size_t>(c.input_size) / 32;
+      const size_t expert_fracs = static_cast<size_t>(channels) * blocks;
+      std::vector<uint8_t> fracs(kExperts * expert_fracs);
+      for (uint8_t& f : fracs)
+        f = static_cast<uint8_t>(16u + (next() >> 24) % 240u);
+      std::vector<uint16_t> maxima(static_cast<size_t>(kExperts) * channels);
+      for (uint16_t& m : maxima) {
+        m = FloatToHalfBits(
+            0.002f +
+            0.004f * static_cast<float>((next() >> 8) & 0xffffu) / 65535.0f);
+      }
+      d_scales = Upload(fracs);
+      d_scale_max = Upload(maxima);
+      scale_channel_stride = blocks;
+      expert_scale_stride = expert_fracs;
+      max_channel_stride = 1;
+      max_expert_stride = static_cast<uint64_t>(channels);
+      const auto* frac_base = static_cast<const uint8_t*>(d_scales.get());
+      const auto* max_base = static_cast<const uint16_t*>(d_scale_max.get());
+      gate_scales_ptr = frac_base;
+      up_scales_ptr = frac_base + static_cast<size_t>(c.output_size) * blocks;
+      gate_max_ptr = max_base;
+      up_max_ptr = max_base + c.output_size;
+    } else if (c.scale_block == 32) {
+      const size_t blocks = static_cast<size_t>(c.input_size) / 32;
+      const size_t expert_s = static_cast<size_t>(channels) * blocks;
+      std::vector<uint16_t> scales(kExperts * expert_s);
+      for (uint16_t& s : scales) {
+        s = FloatToHalfBits(
+            0.001f +
+            0.003f * static_cast<float>((next() >> 8) & 0xffffu) / 65535.0f);
+      }
+      d_scales = Upload(scales);
+      scale_channel_stride = blocks;
+      expert_scale_stride = expert_s;
+      const auto* s_base = static_cast<const uint16_t*>(d_scales.get());
+      gate_scales_ptr = s_base;
+      up_scales_ptr = s_base + static_cast<size_t>(c.output_size) * blocks;
+    } else {
+      std::vector<uint16_t> scales(static_cast<size_t>(channels));
+      for (uint16_t& s : scales) {
+        s = FloatToBf16Bits(
+            0.002f +
+            0.004f * static_cast<float>((next() >> 8) & 0xffffu) / 65535.0f);
+      }
+      d_scales = Upload(scales);
+      scale_channel_stride = 1;
+      expert_scale_stride = 0;
+      const auto* s_base = static_cast<const uint16_t*>(d_scales.get());
+      gate_scales_ptr = s_base;
+      up_scales_ptr = s_base + c.output_size;
+    }
+
+    CudaAllocation d_row_scale;
+    CudaAllocation d_scaled;
+    if (c.gather != 0) {
+      const int padded_src = (kSources + 127) / 128 * 128;
+      d_row_scale = AllocateCuda(static_cast<size_t>(kSources) * sizeof(float));
+      d_scaled = AllocateCuda(static_cast<size_t>(padded_src) * c.input_size *
+                              sizeof(uint16_t));
+      ASSERT_EQ(
+          LiteRtNvidiaLaunchGemmScaleSourceRowsNormed(
+              d_act.get(), kSources, c.input_size, nullptr, 0.0f, 1.0f,
+              static_cast<float*>(d_row_scale.get()), d_scaled.get(), nullptr),
+          cudaSuccess);
+    } else {
+      d_row_scale = AllocateCuda(static_cast<size_t>(kRows) * sizeof(float));
+      d_scaled = AllocateCuda(static_cast<size_t>(kRows) * c.input_size *
+                              sizeof(uint16_t));
+      ASSERT_EQ(LiteRtNvidiaLaunchGemmScaleRows(
+                    d_act.get(), static_cast<const int32_t*>(d_sources.get()),
+                    kRows, c.input_size, static_cast<float*>(d_row_scale.get()),
+                    d_scaled.get(), nullptr),
+                cudaSuccess);
+    }
+
+    const auto* w_base = static_cast<const uint8_t*>(d_weights.get());
+    const LiteRtNvidiaGemmShape shape = {kRows,  c.input_size,  c.output_size,
+                                         c.gate, c.scale_block, 4};
+    const LiteRtNvidiaGroupedGemmWeights gw = {
+        w_base,
+        w_base + static_cast<size_t>(c.output_size) * row_weight_bytes,
+        gate_scales_ptr,
+        up_scales_ptr,
+        row_weight_bytes,
+        scale_channel_stride,
+        expert_weight_bytes,
+        expert_scale_stride,
+        static_cast<const int32_t*>(c.tile_rows == 64 ? d_exp_64.get()
+                                                      : d_exp_128.get()),
+        gate_max_ptr,
+        up_max_ptr,
+        max_channel_stride,
+        max_expert_stride,
+        c.compact_scales,
+        static_cast<const int32_t*>(d_sources.get()),
+        /*host_memory=*/0,
+        c.gather,
+        c.with_target ? static_cast<const int32_t*>(d_targets.get()) : nullptr,
+        c.tile_rows,
+        c.weight_bits,
+        c.centered};
+
+    const size_t out_rows = c.with_target ? static_cast<size_t>(stored_rows + 1)
+                                          : static_cast<size_t>(kRows);
+    const size_t out_elems = out_rows * static_cast<size_t>(c.output_size);
+    const size_t out_bytes = out_elems * sizeof(uint16_t);
+    auto d_out = AllocateCuda(out_bytes);
+
+    auto run_mode = [&](int32_t mode, std::vector<uint16_t>* host_out) {
+      ScopedGroupedGemmWide guard(mode);
+      ASSERT_EQ(cudaMemset(d_out.get(), 0xff, out_bytes), cudaSuccess);
+      ASSERT_EQ(LiteRtNvidiaLaunchBf16Int4GroupedGemm(
+                    &shape, &gw, d_scaled.get(),
+                    static_cast<const float*>(d_row_scale.get()), d_out.get(),
+                    nullptr),
+                cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      host_out->resize(out_elems);
+      ASSERT_EQ(cudaMemcpy(host_out->data(), d_out.get(), out_bytes,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+    };
+
+    std::vector<uint16_t> out_default;
+    std::vector<uint16_t> out_wide;
+    ASSERT_NO_FATAL_FAILURE(run_mode(0, &out_default));
+    ASSERT_NO_FATAL_FAILURE(run_mode(1, &out_wide));
+    EXPECT_EQ(out_wide, out_default);
+
+    // Check untouched sentinels and non-trivial finite output.
+    if (c.with_target) {
+      for (int n = 0; n < c.output_size; ++n) {
+        EXPECT_EQ(
+            out_wide[static_cast<size_t>(stored_rows) * c.output_size + n],
+            0xffffu)
+            << "sentinel overwritten at n=" << n;
+      }
+    } else {
+      for (int n = 0; n < c.output_size; ++n) {
+        EXPECT_EQ(out_wide[static_cast<size_t>(11 * 64) * c.output_size + n],
+                  0xffffu)
+            << "unused block overwritten at n=" << n;
+      }
+    }
+    int nonzero_active = 0;
+    for (int n = 0; n < c.output_size; ++n) {
+      const uint16_t bits = out_wide[n];
+      EXPECT_NE(bits & 0x7f80u, 0x7f80u);
+      if ((bits & 0x7fffu) != 0) ++nonzero_active;
+    }
+    EXPECT_GT(nonzero_active, c.output_size / 4);
+  }
+}
+
+TEST(SubbyteGemmTest, GroupedGemmWideCapturedReplayBitExact) {
+  if (!LiteRtNvidiaSubbyteGemmAvailable()) {
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer and 81 KB of "
+                    "shared memory per block.";
+  }
+
+  struct CaptureCase {
+    const char* name;
+    int input_size;
+    int output_size;
+    int gate;
+    int weight_bits;
+    int centered;
+    bool with_target;
+  };
+  // Both cases have 3 column tiles (odd -> partial/OOB second half).
+  const CaptureCase cases[] = {
+      {"int4_gate_silu_odd3tiles", 256, 160, kLiteRtNvidiaGemmGateSilu, 4, 0,
+       true},
+      {"int2_centered_down_odd3tiles", 256, 300, kLiteRtNvidiaGemmGateNone, 2,
+       1, false},
+  };
+
+  constexpr int kSources = 64;
+  constexpr int kBlocks = 4;
+  constexpr int kRows = kBlocks * kLiteRtNvidiaGroupedGemmBlockRows;  // 256
+  constexpr int kExperts = 4;
+
+  for (const CaptureCase& c : cases) {
+    SCOPED_TRACE(c.name);
+    const int channels = c.gate != 0 ? 2 * c.output_size : c.output_size;
+    uint32_t state = 0x13579bu + static_cast<uint32_t>(c.output_size);
+    const auto next = [&state]() {
+      state = state * 1664525u + 1013904223u;
+      return state;
+    };
+
+    const size_t row_weight_bytes = c.weight_bits == 2
+                                        ? static_cast<size_t>(c.input_size) / 4
+                                        : static_cast<size_t>(c.input_size) / 2;
+    const size_t expert_weight_bytes =
+        static_cast<size_t>(channels) * row_weight_bytes;
+    std::vector<uint8_t> weights(kExperts * expert_weight_bytes);
+    for (uint8_t& b : weights) b = static_cast<uint8_t>(next() >> 24);
+    const size_t blocks = static_cast<size_t>(c.input_size) / 32;
+    const size_t expert_fracs = static_cast<size_t>(channels) * blocks;
+    std::vector<uint8_t> fracs(kExperts * expert_fracs);
+    for (uint8_t& f : fracs)
+      f = static_cast<uint8_t>(20u + (next() >> 24) % 230u);
+    std::vector<uint16_t> maxima(static_cast<size_t>(kExperts) * channels);
+    for (uint16_t& m : maxima) {
+      m = FloatToHalfBits(0.002f +
+                          0.004f * static_cast<float>((next() >> 8) & 0xffffu) /
+                              65535.0f);
+    }
+
+    auto d_weights = Upload(weights);
+    auto d_fracs = Upload(fracs);
+    auto d_maxima = Upload(maxima);
+    const int padded_src = (kSources + 127) / 128 * 128;
+    auto d_act = AllocateCuda(static_cast<size_t>(kSources) * c.input_size *
+                              sizeof(uint16_t));
+    auto d_row_scale =
+        AllocateCuda(static_cast<size_t>(kSources) * sizeof(float));
+    auto d_scaled = AllocateCuda(static_cast<size_t>(padded_src) *
+                                 c.input_size * sizeof(uint16_t));
+    auto d_sources = AllocateCuda(static_cast<size_t>(kRows) * sizeof(int32_t));
+    auto d_targets = AllocateCuda(static_cast<size_t>(kRows) * sizeof(int32_t));
+    auto d_experts =
+        AllocateCuda(static_cast<size_t>(kBlocks) * sizeof(int32_t));
+    const size_t out_bytes =
+        static_cast<size_t>(kRows) * c.output_size * sizeof(uint16_t);
+    auto d_out_graph = AllocateCuda(out_bytes);
+    auto d_out_eager = AllocateCuda(out_bytes);
+
+    auto populate_step = [&](int step) {
+      std::vector<uint16_t> act(static_cast<size_t>(kSources) * c.input_size);
+      for (uint16_t& v : act) {
+        v = FloatToBf16Bits(
+            static_cast<float>((next() >> 8) & 0xffffu) / 16384.0f - 2.0f);
+      }
+      std::vector<int32_t> src(kRows, -1);
+      std::vector<int32_t> tgt(kRows, -1);
+      const int counts[4] = {12 + step * 7, 25 + step * 5, 44 + step * 3, 64};
+      int t_idx = 0;
+      for (int b = 0; b < kBlocks; ++b) {
+        const int n = std::min(counts[b], 64);
+        for (int r = 0; r < n; ++r) {
+          src[b * 64 + r] = (b * 13 + r * 3 + step * 11) % kSources;
+          tgt[b * 64 + r] = t_idx++;
+        }
+      }
+      const std::vector<int32_t> exps = {
+          (step + 0) % kExperts, (step + 1) % kExperts, (step + 2) % kExperts,
+          (step + 3) % kExperts};
+      ASSERT_EQ(
+          cudaMemcpy(d_act.get(), act.data(), act.size() * sizeof(uint16_t),
+                     cudaMemcpyHostToDevice),
+          cudaSuccess);
+      ASSERT_EQ(
+          cudaMemcpy(d_sources.get(), src.data(), src.size() * sizeof(int32_t),
+                     cudaMemcpyHostToDevice),
+          cudaSuccess);
+      ASSERT_EQ(
+          cudaMemcpy(d_targets.get(), tgt.data(), tgt.size() * sizeof(int32_t),
+                     cudaMemcpyHostToDevice),
+          cudaSuccess);
+      ASSERT_EQ(
+          cudaMemcpy(d_experts.get(), exps.data(),
+                     exps.size() * sizeof(int32_t), cudaMemcpyHostToDevice),
+          cudaSuccess);
+      ASSERT_EQ(
+          LiteRtNvidiaLaunchGemmScaleSourceRowsNormed(
+              d_act.get(), kSources, c.input_size, nullptr, 0.0f, 1.0f,
+              static_cast<float*>(d_row_scale.get()), d_scaled.get(), nullptr),
+          cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    };
+
+    const auto* w_base = static_cast<const uint8_t*>(d_weights.get());
+    const auto* frac_base = static_cast<const uint8_t*>(d_fracs.get());
+    const auto* max_base = static_cast<const uint16_t*>(d_maxima.get());
+    const LiteRtNvidiaGemmShape shape = {kRows,  c.input_size, c.output_size,
+                                         c.gate, 32,           4};
+    const LiteRtNvidiaGroupedGemmWeights gw = {
+        w_base,
+        w_base + static_cast<size_t>(c.output_size) * row_weight_bytes,
+        frac_base,
+        frac_base + static_cast<size_t>(c.output_size) * blocks,
+        row_weight_bytes,
+        blocks,
+        expert_weight_bytes,
+        expert_fracs,
+        static_cast<const int32_t*>(d_experts.get()),
+        max_base,
+        max_base + c.output_size,
+        1,
+        static_cast<uint64_t>(channels),
+        /*compact_scales=*/1,
+        static_cast<const int32_t*>(d_sources.get()),
+        /*host_memory=*/0,
+        /*gather_rows=*/1,
+        c.with_target ? static_cast<const int32_t*>(d_targets.get()) : nullptr,
+        /*grouped_tile_rows=*/64,
+        c.weight_bits,
+        c.centered};
+
+    // Capture the wide grouped GEMM launch once on a non-blocking stream with
+    // ThreadLocal capture mode.
+    ASSERT_NO_FATAL_FAILURE(populate_step(0));
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+              cudaSuccess);
+    cudaGraph_t graph = nullptr;
+    {
+      ScopedGroupedGemmWide wide_on(1);
+      ASSERT_EQ(
+          cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+          cudaSuccess);
+      ASSERT_EQ(LiteRtNvidiaLaunchBf16Int4GroupedGemm(
+                    &shape, &gw, d_scaled.get(),
+                    static_cast<const float*>(d_row_scale.get()),
+                    d_out_graph.get(), stream),
+                cudaSuccess);
+      ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+    }
+    ASSERT_NE(graph, nullptr);
+    cudaGraphExec_t exec = nullptr;
+    ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+
+    // Replay 3 times while rewriting activations, routing, and experts in place
+    // between replays; compare each replay bit-for-bit to eager default.
+    std::vector<uint16_t> prev_replay;
+    for (int step = 0; step < 3; ++step) {
+      SCOPED_TRACE(::testing::Message() << "replay=" << step);
+      ASSERT_NO_FATAL_FAILURE(populate_step(step));
+      ASSERT_EQ(cudaMemset(d_out_graph.get(), 0xa5, out_bytes), cudaSuccess);
+      ASSERT_EQ(cudaMemset(d_out_eager.get(), 0xa5, out_bytes), cudaSuccess);
+
+      ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      {
+        ScopedGroupedGemmWide wide_off(0);
+        ASSERT_EQ(LiteRtNvidiaLaunchBf16Int4GroupedGemm(
+                      &shape, &gw, d_scaled.get(),
+                      static_cast<const float*>(d_row_scale.get()),
+                      d_out_eager.get(), nullptr),
+                  cudaSuccess);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      }
+
+      std::vector<uint16_t> got_graph(out_bytes / sizeof(uint16_t));
+      std::vector<uint16_t> got_eager(out_bytes / sizeof(uint16_t));
+      ASSERT_EQ(cudaMemcpy(got_graph.data(), d_out_graph.get(), out_bytes,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(got_eager.data(), d_out_eager.get(), out_bytes,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      EXPECT_EQ(got_graph, got_eager);
+      if (step > 0) {
+        EXPECT_NE(got_graph, prev_replay);
+      }
+      prev_replay = std::move(got_graph);
+    }
+
+    cudaGraphExecDestroy(exec);
+    cudaGraphDestroy(graph);
+    cudaStreamDestroy(stream);
+  }
+}
+
 }  // namespace
