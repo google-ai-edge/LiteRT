@@ -1278,6 +1278,10 @@ TEST(MoeHiddenRotationTest, StagedKernelMatchesOneOutputAThreadBitForBit) {
 // one-output-a-thread kernel, and the bits of the host reference.
 TEST(MoeHiddenRotationTest, UnalignedBuffersRotateWithoutTheStagedKernel) {
   const RestoreRotationKernels restore;
+  // One launch, of the staged kernel where the buffers allow, whatever the
+  // environment says: the expectation below is the one launch's.
+  LiteRtNvidiaSetMoeHiddenRotationFusedForTest(1);
+  LiteRtNvidiaSetMoeHiddenRotationStagedForTest(1);
   const ShapeCase c = {3, 32, 16};
   const int32_t hidden_dim = c.d * c.m;
   ASSERT_EQ(LiteRtNvidiaMoeHiddenRotationStagedPlan(hidden_dim, c.d),
