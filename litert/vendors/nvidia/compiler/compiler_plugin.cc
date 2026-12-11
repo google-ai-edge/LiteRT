@@ -90,7 +90,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 48;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 49;
 
 enum class PartitionPolicy {
   kDefault,
@@ -680,6 +680,9 @@ std::string BuildCompilerSdkVersion() {
       "LITERT_NVIDIA_TENSORRT_INT8_BLOCKWISE_GEMM",
       "LITERT_NVIDIA_TENSORRT_INT8_CUDA_GEMM",
       "LITERT_NVIDIA_TENSORRT_JIT_HANDLE",
+      // The most auxiliary streams an engine may use (2 when unset;
+      // tensorrt_graph_builder.cc).
+      "LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS",
       "LITERT_NVIDIA_TENSORRT_MAX_FC_WEIGHT_BYTES",
       "LITERT_NVIDIA_TENSORRT_MAX_FILL_BYTES",
       "LITERT_NVIDIA_TENSORRT_MAX_PARTITIONS",

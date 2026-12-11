@@ -150,6 +150,39 @@ bool EnvEnabled(const char* name, bool default_value) {
   return std::strcmp(value, "0") != 0;
 }
 
+// The most auxiliary streams TensorRT may run an engine's parallel branches on
+// (IBuilderConfig::setMaxAuxStreams), or nullopt to leave the number to
+// TensorRT's own heuristic. LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS: unset, 2;
+// an integer in [0, 8], that many (0 is single-stream inference); "auto" or
+// "-1", the heuristic, which is what engines were built with before the
+// variable. Any other value is ignored and logged. It is a maximum: an engine
+// uses fewer where it has less to run in parallel or TensorRT finds no gain,
+// and the dispatch provides as many streams as the engine reports. The value
+// changes the engine, so the variable is part of the AOT cache key
+// (kCompileEnvironmentVariables in compiler_plugin.cc).
+std::optional<int32_t> TensorRtMaxAuxStreams() {
+  constexpr int32_t kDefaultMaxAuxStreams = 2;
+  constexpr int32_t kLargestMaxAuxStreams = 8;
+  const char* value = std::getenv("LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS");
+  if (value == nullptr || value[0] == '\0') {
+    return kDefaultMaxAuxStreams;
+  }
+  if (std::strcmp(value, "auto") == 0 || std::strcmp(value, "-1") == 0) {
+    return std::nullopt;
+  }
+  char* end = nullptr;
+  const long long parsed = std::strtoll(value, &end, 10);
+  if (end == value || *end != '\0' || parsed < 0 ||
+      parsed > kLargestMaxAuxStreams) {
+    LITERT_LOG(LITERT_WARNING,
+               "Ignoring LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS=%s: expected "
+               "an integer in [0, %d], auto or -1",
+               value, kLargestMaxAuxStreams);
+    return kDefaultMaxAuxStreams;
+  }
+  return static_cast<int32_t>(parsed);
+}
+
 // The type of the activations inside an island
 // (LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS). BF16 by default ("bf16"), the
 // type the Gemma 4 and Qwen 3.5 exports are validated in; "0" keeps FP32
@@ -5004,6 +5037,14 @@ class TensorRtGraphBuilder {
       if (end != opt_level_env && *end == '\0' && parsed >= 0 && parsed <= 5) {
         config_->setBuilderOptimizationLevel(static_cast<int32_t>(parsed));
       }
+    }
+    if (const std::optional<int32_t> max_aux_streams = TensorRtMaxAuxStreams();
+        max_aux_streams.has_value() &&
+        !config_->setMaxAuxStreams(*max_aux_streams)) {
+      LITERT_LOG(LITERT_WARNING,
+                 "NVIDIA TensorRT-RTX declined %d auxiliary streams; the "
+                 "engine keeps TensorRT's own number",
+                 *max_aux_streams);
     }
     // TensorRT derives the tactic-DRAM budget from free device memory, which
     // is unreliable under WSL; allow pinning it explicitly.
