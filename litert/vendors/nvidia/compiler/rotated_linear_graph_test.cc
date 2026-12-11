@@ -595,36 +595,58 @@ TEST(RotatedLinearGraphTest, CenteredInt2GemmRowsUseCudaInt4Gemm) {
   }
 }
 
-// Verifies the fused LiteRtNvidiaRotatedLinearPrologue wiring via
-// IEngineInspector: shared across sibling composites, used for rotated and
-// unrotated dynamic_int8 (and rotated act_quant="none"), skipped for unrotated
-// float/none, static_int8, unsupported shapes (d > 256), and when
-// LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_PROLOGUE=0.
+bool RotatedLinearGroupsEnvEnabled() {
+  const char* value =
+      std::getenv("LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_GROUPS");
+  return value == nullptr || std::strcmp(value, "0") != 0;
+}
+
+bool ExpectRotatedLinearGroup(bool prologue_on, bool expect_cuda_product) {
+  const char* slots = std::getenv("LITERT_NVIDIA_DISPATCH_SLOTS");
+  const bool slots_on = slots != nullptr && std::atoi(slots) >= 2;
+  return prologue_on && expect_cuda_product &&
+         RotatedLinearGroupsEnvEnabled() && !slots_on &&
+         ProcessForm() == reference::Form::kSpec;
+}
+
+// Verifies the fused LiteRtNvidiaRotatedLinearGroup / Prologue wiring via
+// IEngineInspector: small-batch dynamic_int8 composites lower into one
+// LiteRtNvidiaRotatedLinearGroup plugin per source x (when enabled and CUDA
+// GEMV is active), while non-grouped forms keep
+// LiteRtNvidiaRotatedLinearPrologue (e.g. rotated act_quant="none", prefill
+// rows, GROUPS=0, or TRT product mode), and unrotated float/none, static_int8,
+// unsupported shapes (d > 256), and
+// LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_PROLOGUE=0 stay on TRT layers.
 TEST(RotatedLinearGraphTest, ProloguePluginReplacesRotationAndQuantizerLayers) {
   if (Declined()) GTEST_SKIP() << "the composite is switched off";
   const bool prologue_on = RotatedLinearPrologueEnabled();
   const bool expect_cuda_product = ProcessUsesCudaInt2Gemm();
+  const bool expect_group =
+      ExpectRotatedLinearGroup(prologue_on, expect_cuda_product);
 
-  // 1. Three sibling 2-stage rotated dynamic_int8 composites sharing one x:
-  // exactly one shared prologue layer and zero FP32 rotation matmul layers.
+  // 1. Three sibling 2-stage rotated dynamic_int8 composites sharing one x
+  // (rows = 8): one group plugin when grouped, else one shared prologue + 3
+  // GEMV plugins, with zero FP32 rotation matmul / quantizer layers.
   {
     const std::vector<Case> shared = rotated_linear_cases::SharedCases();
     std::string layers;
     RunAndCompare(shared[0], &layers);
     ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    EXPECT_EQ(CountSubstring(layers, "LiteRtNvidiaRotatedLinearGroup"),
+              expect_group ? 1u : 0u)
+        << layers;
     EXPECT_EQ(CountSubstring(layers, "LiteRtNvidiaRotatedLinearPrologue"),
-              prologue_on ? 1u : 0u)
+              (prologue_on && !expect_group) ? 1u : 0u)
         << layers;
     if (prologue_on) {
-      // IEngineInspector under default kLAYER_NAMES_ONLY reports layer names
-      // (not tensor names); verify the prologue replaced all TRT/Myelin
-      // rotation matmul, reduction, and rounding layers.
       EXPECT_EQ(layers.find("Reduce"), std::string::npos) << layers;
       EXPECT_EQ(layers.find("Minr"), std::string::npos) << layers;
       EXPECT_EQ(layers.find("Maxr"), std::string::npos) << layers;
       EXPECT_EQ(layers.find("Roun"), std::string::npos) << layers;
       if (expect_cuda_product) {
-        EXPECT_EQ(CountSubstring(layers, "cuda_subbyte_gemv"), 3u) << layers;
+        EXPECT_EQ(CountSubstring(layers, "cuda_subbyte_gemv"),
+                  expect_group ? 0u : 3u)
+            << layers;
         EXPECT_EQ(layers.find("MatrixMultiply"), std::string::npos) << layers;
         EXPECT_EQ(layers.find("[Matrix Multiply]"), std::string::npos)
             << layers;
@@ -632,17 +654,19 @@ TEST(RotatedLinearGraphTest, ProloguePluginReplacesRotationAndQuantizerLayers) {
     }
   }
 
-  // 2. Two sibling centered INT2 2-stage rotated composites sharing one x:
-  // one prologue layer feeds both activation and row_sum without emitting any
-  // TRT/Myelin Reduce/Sum/Minr/Maxr/Roun layers (1/2/3-output structural
-  // contracts are verified directly in rotated_linear_prologue_plugin_test).
+  // 2. Two sibling centered INT2 2-stage rotated composites sharing one x
+  // (rows = 1): one group plugin when grouped (in-kernel epilogue), else one
+  // shared prologue + 2 GEMV plugins, with zero Reduce/Sum/quantizer layers.
   {
     const std::vector<Case> shared = rotated_linear_cases::SharedCases();
     std::string layers;
     RunAndCompare(shared[1], &layers);
     ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    EXPECT_EQ(CountSubstring(layers, "LiteRtNvidiaRotatedLinearGroup"),
+              expect_group ? 1u : 0u)
+        << layers;
     EXPECT_EQ(CountSubstring(layers, "LiteRtNvidiaRotatedLinearPrologue"),
-              prologue_on ? 1u : 0u)
+              (prologue_on && !expect_group) ? 1u : 0u)
         << layers;
     if (prologue_on) {
       EXPECT_EQ(layers.find("Reduce"), std::string::npos) << layers;
@@ -652,7 +676,9 @@ TEST(RotatedLinearGraphTest, ProloguePluginReplacesRotationAndQuantizerLayers) {
       if (expect_cuda_product) {
         // Myelin lowers TRT matmuls to MulSum when PREDEQUANTIZE_FC_WEIGHTS=0.
         EXPECT_EQ(layers.find("Sum"), std::string::npos) << layers;
-        EXPECT_EQ(CountSubstring(layers, "cuda_subbyte_gemv"), 2u) << layers;
+        EXPECT_EQ(CountSubstring(layers, "cuda_subbyte_gemv"),
+                  expect_group ? 0u : 2u)
+            << layers;
         EXPECT_EQ(layers.find("MatrixMultiply"), std::string::npos) << layers;
         EXPECT_EQ(layers.find("[Matrix Multiply]"), std::string::npos)
             << layers;
@@ -660,35 +686,44 @@ TEST(RotatedLinearGraphTest, ProloguePluginReplacesRotationAndQuantizerLayers) {
     }
   }
 
-  // 3. Unrotated dynamic_int8: uses prologue (d=0, quant=kMain) in spec and
-  // reference forms; skipped in float form and when prologue is disabled.
+  // 3. Unrotated dynamic_int8 (rows = 1): uses group plugin when grouped
+  // (eliminating the standalone pure-quantizer prologue launch), else prologue
+  // in spec/reference forms, skipped in float form and when prologue is off.
   {
     const Case c = rotated_linear_cases::CaptureControlOneRow();
     std::string layers;
     RunAndCompare(c, &layers);
     ASSERT_FALSE(::testing::Test::HasFatalFailure());
-    const bool expect_prologue =
-        prologue_on && ProcessForm() != reference::Form::kFloat;
+    const bool expect_prologue = prologue_on && !expect_group &&
+                                 ProcessForm() != reference::Form::kFloat;
+    EXPECT_EQ(CountSubstring(layers, "LiteRtNvidiaRotatedLinearGroup"),
+              expect_group ? 1u : 0u)
+        << layers;
     EXPECT_EQ(CountSubstring(layers, "LiteRtNvidiaRotatedLinearPrologue"),
               expect_prologue ? 1u : 0u)
         << layers;
   }
 
-  // 4. Unrotated act_quant="none" never emits a prologue.
+  // 4. Unrotated act_quant="none" never emits a group or prologue.
   {
     const std::vector<Case> shared = rotated_linear_cases::SharedCases();
     std::string layers;
     RunAndCompare(shared[2], &layers);
     ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    EXPECT_EQ(CountSubstring(layers, "LiteRtNvidiaRotatedLinearGroup"), 0u)
+        << layers;
     EXPECT_EQ(CountSubstring(layers, "LiteRtNvidiaRotatedLinearPrologue"), 0u)
         << layers;
   }
 
-  // 5. Rotated act_quant="none" (1-stage) uses prologue (quant=kNone) when on.
+  // 5. Rotated act_quant="none" (1-stage) uses prologue (quant=kNone) when on,
+  // never a group (groups are dynamic_int8 only).
   {
     std::string layers;
     RunAndCompare(rotated_linear_cases::RotatedNoneOneRow(), &layers);
     ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    EXPECT_EQ(CountSubstring(layers, "LiteRtNvidiaRotatedLinearGroup"), 0u)
+        << layers;
     EXPECT_EQ(CountSubstring(layers, "LiteRtNvidiaRotatedLinearPrologue"),
               prologue_on ? 1u : 0u)
         << layers;
@@ -700,16 +735,20 @@ TEST(RotatedLinearGraphTest, ProloguePluginReplacesRotationAndQuantizerLayers) {
     std::string layers;
     RunAndCompare(shared[3], &layers);
     ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    EXPECT_EQ(CountSubstring(layers, "LiteRtNvidiaRotatedLinearGroup"), 0u)
+        << layers;
     EXPECT_EQ(CountSubstring(layers, "LiteRtNvidiaRotatedLinearPrologue"), 0u)
         << layers;
   }
 
-  // 7. Shape outside prologue Supports limits (d = 272 > 256) falls back
-  // cleanly to the TensorRT-layer path even when prologue is enabled.
+  // 7. Shape outside rotation/prologue Supports limits (d = 272 > 256) falls
+  // back cleanly to the TensorRT-layer path.
   {
     std::string layers;
     RunAndCompare(rotated_linear_cases::PrologueFallbackD272(), &layers);
     ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    EXPECT_EQ(CountSubstring(layers, "LiteRtNvidiaRotatedLinearGroup"), 0u)
+        << layers;
     EXPECT_EQ(CountSubstring(layers, "LiteRtNvidiaRotatedLinearPrologue"), 0u)
         << layers;
   }
@@ -1771,6 +1810,564 @@ TEST(RotatedLinearGraphTest, CenteredInt2PrefillReducesDcCancellationError) {
   EXPECT_LE(corpus_centered_max, corpus_legacy_max)
       << "corpus_centered_max=" << corpus_centered_max
       << " corpus_legacy_max=" << corpus_legacy_max;
+}
+
+// Verifies LiteRtNvidiaRotatedLinearGroup lowering across decode (rows=1) and
+// verify rows (2, 4, 8):
+//  - Mixed rotated (2-stage non-symmetric) + unrotated keys on one source x
+//  - Mixed {INT2 centered, INT4, INT8} bit widths
+//  - Last-axis 3-way TFL_CONCATENATION elided directly into the group's output
+//    (zero Concatenation / LiteRtNvidiaConcatLastAxis layers between the group
+//    and its consumer)
+//  - Whole-graph CUDA capture replay byte-for-byte parity
+//  - Transpose controls and A/B parity with GROUPS=0.
+TEST(RotatedLinearGraphTest, GroupedDecodeAndVerifyRowsWithElidedConcat) {
+  if (Declined()) GTEST_SKIP() << "the composite is switched off";
+  if (!RotatedLinearPrologueEnabled() || !ProcessUsesCudaInt2Gemm() ||
+      ProcessForm() != reference::Form::kSpec) {
+    GTEST_SKIP() << "grouped lowering requires prologue + CUDA GEMV + spec";
+  }
+
+  constexpr int kInDim = 128;
+  constexpr int kD = 16;
+  constexpr int kM = kInDim / kD;
+  constexpr int kOut0 = 24;  // INT2 centered, rotated
+  constexpr int kOut1 = 32;  // INT4, rotated
+  constexpr int kOut2 = 24;  // INT8, unrotated
+  constexpr int kCatOut = kOut0 + kOut1 + kOut2;
+
+  uint32_t rng_state = 20260412u;
+  auto next_int = [&](int lo, int hi) {
+    rng_state = rng_state * 1664525u + 1013904223u;
+    const uint32_t span = static_cast<uint32_t>(hi - lo + 1);
+    return lo + static_cast<int>((rng_state >> 16) % span);
+  };
+
+  std::vector<float> rd_deq;
+  std::vector<float> rm_deq;
+  const Factor rd = QuantizePerRowInt8Factor(
+      MakeNonSymmetricOrthogonal(kD, 9101u), kD, kD, &rd_deq);
+  const Factor rm = QuantizePerRowInt8Factor(
+      MakeNonSymmetricOrthogonal(kM, 9102u), kM, kM, &rm_deq);
+
+  Factor w0 = Int2PerRow();
+  w0.scale = 1.0f / 64.0f;
+  w0.bytes.assign(static_cast<size_t>(kOut0) * kInDim / 4, 0);
+  for (size_t i = 0; i < static_cast<size_t>(kOut0) * kInDim; ++i) {
+    const int code = next_int(-2, 1);
+    w0.bytes[i / 4] |= static_cast<uint8_t>((code & 0x3) << ((i & 3) * 2));
+  }
+  Factor w1 = Int4PerRow();
+  w1.scale = 1.0f / 128.0f;
+  w1.bytes.assign(static_cast<size_t>(kOut1) * kInDim / 2, 0);
+  for (size_t i = 0; i < static_cast<size_t>(kOut1) * kInDim; ++i) {
+    const int code = next_int(-7, 7);
+    w1.bytes[i / 2] |= static_cast<uint8_t>((code & 0xf) << ((i & 1) * 4));
+  }
+  Factor w2 = Int8PerRow();
+  w2.scale = 1.0f / 1024.0f;
+  w2.bytes.resize(static_cast<size_t>(kOut2) * kInDim);
+  for (size_t i = 0; i < w2.bytes.size(); ++i) {
+    w2.bytes[i] =
+        static_cast<uint8_t>(static_cast<int8_t>(next_int(-127, 127)));
+  }
+
+  auto make_linear = [&](const Factor& w, int bits, bool centered, int out_ch,
+                         bool rotated, const std::vector<float>& rd_vals,
+                         const std::vector<float>& rm_vals) {
+    reference::Linear lin;
+    lin.in_features = kInDim;
+    lin.out_features = out_ch;
+    lin.d = rotated ? kD : 0;
+    lin.act_quant = reference::ActQuant::kDynamicInt8;
+    lin.centered = centered;
+    lin.weight = reference::UnpackCodes(
+        w.bytes.data(), static_cast<size_t>(out_ch) * kInDim, bits);
+    lin.scales.resize(out_ch);
+    for (int r = 0; r < out_ch; ++r) {
+      lin.scales[r] = rotated_linear_test::RowScale(w, r);
+    }
+    if (rotated) {
+      lin.rot_d = rd_vals;
+      lin.rot_m = rm_vals;
+    }
+    return lin;
+  };
+
+  for (const int rows : {1, 2, 4, 8}) {
+    SCOPED_TRACE("rows=" + std::to_string(rows));
+    std::vector<float> x(static_cast<size_t>(rows) * kInDim);
+    for (int r = 0; r < rows; ++r) {
+      const float dc = 0.4f * static_cast<float>((r % 3) - 1) + 0.35f;
+      for (int c = 0; c < kInDim; ++c) {
+        x[static_cast<size_t>(r) * kInDim + c] =
+            RoundToBf16(dc + static_cast<float>(next_int(-64, 64)) / 64.0f);
+      }
+    }
+
+    artifact::Builder b;
+    const int32_t main_graph = b.NewSubgraph("main");
+    const int32_t dummy_body = b.NewSubgraph("dummy_body");
+    b.Select(dummy_body);
+    const int32_t dummy_x =
+        b.Input(b.Tensor("bx", tflite::TensorType_FLOAT32, {1, rows, kInDim}));
+    b.Output(dummy_x);
+
+    b.Select(main_graph);
+    const int32_t x_t =
+        b.Input(b.Tensor("x", tflite::TensorType_FLOAT32, {1, rows, kInDim}));
+    const int32_t rd_t =
+        rotated_linear_test::internal::AddFactor(b, "rd", rd, kD, kD);
+    const int32_t rm_t =
+        rotated_linear_test::internal::AddFactor(b, "rm", rm, kM, kM);
+    const int32_t w0_t =
+        rotated_linear_test::internal::AddFactor(b, "w0", w0, kOut0, kInDim);
+    const int32_t w1_t =
+        rotated_linear_test::internal::AddFactor(b, "w1", w1, kOut1, kInDim);
+    const int32_t w2_t =
+        rotated_linear_test::internal::AddFactor(b, "w2", w2, kOut2, kInDim);
+
+    const int32_t y0_t =
+        b.Tensor("y0", tflite::TensorType_FLOAT32, {1, rows, kOut0});
+    const int32_t y1_t =
+        b.Tensor("y1", tflite::TensorType_FLOAT32, {1, rows, kOut1});
+    const int32_t y2_t =
+        b.Tensor("y2", tflite::TensorType_FLOAT32, {1, rows, kOut2});
+    b.Composite("odml.rotated_linear", dummy_body,
+                [](flexbuffers::Builder* f) {
+                  f->String("act_quant", "dynamic_int8");
+                  f->Int("rot_d_idx", 2);
+                  f->Int("rot_m_idx", 3);
+                },
+                {x_t, w0_t, rd_t, rm_t}, {y0_t});
+    b.Composite("odml.rotated_linear", dummy_body,
+                [](flexbuffers::Builder* f) {
+                  f->String("act_quant", "dynamic_int8");
+                  f->Int("rot_d_idx", 2);
+                  f->Int("rot_m_idx", 3);
+                },
+                {x_t, w1_t, rd_t, rm_t}, {y1_t});
+    b.Composite(
+        "odml.rotated_linear", dummy_body,
+        [](flexbuffers::Builder* f) { f->String("act_quant", "dynamic_int8"); },
+        {x_t, w2_t}, {y2_t});
+    const int32_t cat_t =
+        b.Concat({y0_t, y1_t, y2_t}, /*axis=*/2, {1, rows, kCatOut});
+    b.Output(cat_t);
+
+    Model model;
+    model.bytes = b.Pack();
+    auto loaded = litert::internal::LoadModelFromBuffer(
+        litert::BufferRef<uint8_t>(model.bytes.data(), model.bytes.size()));
+    ASSERT_TRUE(loaded.HasValue());
+    model.model = std::move(*loaded);
+
+    std::vector<float> grouped_out;
+    std::string grouped_layers;
+    {
+      ScopedEnvVar on("LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_GROUPS", "1");
+      RunEngineWithStoreAndCapture(model, x, /*verify_capture=*/true,
+                                   &grouped_out, &grouped_layers);
+    }
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    EXPECT_EQ(CountSubstring(grouped_layers, "LiteRtNvidiaRotatedLinearGroup"),
+              1u)
+        << grouped_layers;
+    EXPECT_EQ(
+        CountSubstring(grouped_layers, "LiteRtNvidiaRotatedLinearPrologue"), 0u)
+        << grouped_layers;
+    EXPECT_EQ(CountSubstring(grouped_layers, "cuda_subbyte_gemv"), 0u)
+        << grouped_layers;
+    EXPECT_EQ(grouped_layers.find("LiteRtNvidiaConcatLastAxis"),
+              std::string::npos)
+        << grouped_layers;
+    EXPECT_EQ(grouped_layers.find("Concatenation"), std::string::npos)
+        << grouped_layers;
+    EXPECT_EQ(grouped_layers.find("Conc"), std::string::npos) << grouped_layers;
+
+    std::vector<float> ungrouped_out;
+    std::string ungrouped_layers;
+    {
+      ScopedEnvVar off("LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_GROUPS", "0");
+      RunEngineWithStoreAndCapture(model, x, /*verify_capture=*/false,
+                                   &ungrouped_out, &ungrouped_layers);
+    }
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    EXPECT_EQ(
+        CountSubstring(ungrouped_layers, "LiteRtNvidiaRotatedLinearGroup"), 0u)
+        << ungrouped_layers;
+    EXPECT_EQ(
+        CountSubstring(ungrouped_layers, "LiteRtNvidiaRotatedLinearPrologue"),
+        2u)
+        << ungrouped_layers;
+
+    auto eval_cat = [&](const std::vector<float>& rd_vals,
+                        const std::vector<float>& rm_vals) {
+      const std::vector<float> r0 =
+          reference::Evaluate(make_linear(w0, 2, /*centered=*/true, kOut0,
+                                          /*rotated=*/true, rd_vals, rm_vals),
+                              x, rows, reference::Form::kSpec);
+      const std::vector<float> r1 =
+          reference::Evaluate(make_linear(w1, 4, /*centered=*/false, kOut1,
+                                          /*rotated=*/true, rd_vals, rm_vals),
+                              x, rows, reference::Form::kSpec);
+      const std::vector<float> r2 =
+          reference::Evaluate(make_linear(w2, 8, /*centered=*/false, kOut2,
+                                          /*rotated=*/false, {}, {}),
+                              x, rows, reference::Form::kSpec);
+      std::vector<float> cat(static_cast<size_t>(rows) * kCatOut);
+      for (int r = 0; r < rows; ++r) {
+        float* dst = cat.data() + static_cast<size_t>(r) * kCatOut;
+        std::copy_n(r0.data() + static_cast<size_t>(r) * kOut0, kOut0, dst);
+        std::copy_n(r1.data() + static_cast<size_t>(r) * kOut1, kOut1,
+                    dst + kOut0);
+        std::copy_n(r2.data() + static_cast<size_t>(r) * kOut2, kOut2,
+                    dst + kOut0 + kOut1);
+      }
+      return cat;
+    };
+
+    const std::vector<float> ref = eval_cat(rd_deq, rm_deq);
+    ASSERT_EQ(grouped_out.size(), ref.size());
+    const float scale_mag = LargestMagnitude(ref);
+    ASSERT_GT(scale_mag, 0.25f);
+    const float tol = 0.02f * scale_mag;
+    for (size_t i = 0; i < ref.size(); ++i) {
+      ASSERT_NEAR(grouped_out[i], ref[i], tol) << "idx=" << i;
+    }
+    EXPECT_GT(LargestDifference(grouped_out,
+                                eval_cat(Transposed(rd_deq, kD), rm_deq)),
+              4.0f * tol);
+    EXPECT_GT(LargestDifference(grouped_out,
+                                eval_cat(rd_deq, Transposed(rm_deq, kM))),
+              4.0f * tol);
+  }
+}
+
+// Verifies that when decode (grouped) and prefill (ungrouped) engines share a
+// TensorRtWeightStoreBuilder backed by the mapped model file, weights enter the
+// store per member with the exact same total segment bytes as HEAD (GROUPS=0).
+TEST(RotatedLinearGraphTest, GroupedDecodeAndPrefillShareWeightStoreAsHead) {
+  if (Declined()) GTEST_SKIP() << "the composite is switched off";
+  if (!RotatedLinearPrologueEnabled() || !ProcessUsesCudaInt2Gemm() ||
+      ProcessForm() != reference::Form::kSpec) {
+    GTEST_SKIP() << "grouped lowering requires prologue + CUDA GEMV + spec";
+  }
+
+  constexpr int kInDim = 128;
+  constexpr int kD = 16;
+  constexpr int kM = kInDim / kD;
+  constexpr int kOut0 = 64;
+  constexpr int kOut1 = 64;
+
+  uint32_t rng_state = 20260413u;
+  auto next_int = [&](int lo, int hi) {
+    rng_state = rng_state * 1664525u + 1013904223u;
+    const uint32_t span = static_cast<uint32_t>(hi - lo + 1);
+    return lo + static_cast<int>((rng_state >> 16) % span);
+  };
+  std::vector<float> rd_deq;
+  std::vector<float> rm_deq;
+  const Factor rd = QuantizePerRowInt8Factor(
+      MakeNonSymmetricOrthogonal(kD, 9201u), kD, kD, &rd_deq);
+  const Factor rm = QuantizePerRowInt8Factor(
+      MakeNonSymmetricOrthogonal(kM, 9202u), kM, kM, &rm_deq);
+
+  Factor w0 = Int4PerRow();
+  w0.scale = 1.0f / 128.0f;
+  w0.bytes.assign(static_cast<size_t>(kOut0) * kInDim / 2, 0);
+  for (size_t i = 0; i < static_cast<size_t>(kOut0) * kInDim; ++i) {
+    w0.bytes[i / 2] |=
+        static_cast<uint8_t>((next_int(-7, 7) & 0xf) << ((i & 1) * 4));
+  }
+  Factor w1 = Int8PerRow();
+  w1.scale = 1.0f / 1024.0f;
+  w1.bytes.resize(static_cast<size_t>(kOut1) * kInDim);
+  for (auto& byte : w1.bytes) {
+    byte = static_cast<uint8_t>(static_cast<int8_t>(next_int(-127, 127)));
+  }
+
+  artifact::Builder b;
+  const int32_t decode_sg = b.NewSubgraph("decode");
+  const int32_t prefill_sg = b.NewSubgraph("prefill");
+  const int32_t dummy_body = b.NewSubgraph("dummy_body");
+  b.Select(dummy_body);
+  b.Output(b.Input(b.Tensor("bx", tflite::TensorType_FLOAT32, {1, 1, kInDim})));
+
+  uint32_t w0_buf = 0;
+  uint32_t w1_buf = 0;
+  auto populate_sg = [&](int32_t sg, int rows, bool reuse_buffers) {
+    b.Select(sg);
+    const int32_t x_t =
+        b.Input(b.Tensor("x", tflite::TensorType_FLOAT32, {1, rows, kInDim}));
+    const int32_t rd_t =
+        rotated_linear_test::internal::AddFactor(b, "rd", rd, kD, kD);
+    const int32_t rm_t =
+        rotated_linear_test::internal::AddFactor(b, "rm", rm, kM, kM);
+    const int32_t w0_t =
+        rotated_linear_test::internal::AddFactor(b, "w0", w0, kOut0, kInDim);
+    const int32_t w1_t =
+        rotated_linear_test::internal::AddFactor(b, "w1", w1, kOut1, kInDim);
+    if (!reuse_buffers) {
+      w0_buf = b.graph().tensors[w0_t]->buffer;
+      w1_buf = b.graph().tensors[w1_t]->buffer;
+    } else {
+      b.graph().tensors[w0_t]->buffer = w0_buf;
+      b.graph().tensors[w1_t]->buffer = w1_buf;
+    }
+    const int32_t y0_t =
+        b.Tensor("y0", tflite::TensorType_FLOAT32, {1, rows, kOut0});
+    const int32_t y1_t =
+        b.Tensor("y1", tflite::TensorType_FLOAT32, {1, rows, kOut1});
+    b.Composite("odml.rotated_linear", dummy_body,
+                [](flexbuffers::Builder* f) {
+                  f->String("act_quant", "dynamic_int8");
+                  f->Int("rot_d_idx", 2);
+                  f->Int("rot_m_idx", 3);
+                },
+                {x_t, w0_t, rd_t, rm_t}, {y0_t});
+    b.Composite("odml.rotated_linear", dummy_body,
+                [](flexbuffers::Builder* f) {
+                  f->String("act_quant", "dynamic_int8");
+                  f->Int("rot_d_idx", 2);
+                  f->Int("rot_m_idx", 3);
+                },
+                {x_t, w1_t, rd_t, rm_t}, {y1_t});
+    b.Output(b.Concat({y0_t, y1_t}, /*axis=*/2, {1, rows, kOut0 + kOut1}));
+  };
+  populate_sg(decode_sg, /*rows=*/1, /*reuse_buffers=*/false);
+  populate_sg(prefill_sg, /*rows=*/128, /*reuse_buffers=*/true);
+
+  const std::string flatbuffer = b.Pack();
+  std::string model_path =
+      ::testing::TempDir() + "/rotated_linear_group_store.XXXXXX";
+  const int fd = mkstemp(model_path.data());
+  ASSERT_GE(fd, 0);
+#ifdef _WIN32
+  const ssize_t wrote =
+      _write(fd, flatbuffer.data(), static_cast<unsigned>(flatbuffer.size()));
+#else
+  const ssize_t wrote = write(fd, flatbuffer.data(), flatbuffer.size());
+#endif
+  ASSERT_EQ(wrote, static_cast<ssize_t>(flatbuffer.size()));
+  void* mapped = mmap(nullptr, flatbuffer.size(), PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE, fd, 0);
+#ifdef _WIN32
+  _close(fd);
+#else
+  close(fd);
+#endif
+  ASSERT_NE(mapped, MAP_FAILED);
+  struct UnmapGuard {
+    void* ptr;
+    size_t sz;
+    std::string path;
+    ~UnmapGuard() {
+      if (ptr != nullptr) munmap(ptr, sz);
+      if (!path.empty()) {
+#ifdef _WIN32
+        NvidiaUnlink(path.c_str());
+#else
+        unlink(path.c_str());
+#endif
+      }
+    }
+  } guard{mapped, flatbuffer.size(), model_path};
+
+  auto loaded =
+      litert::internal::LoadModelFromBuffer(litert::BufferRef<uint8_t>(
+          static_cast<const uint8_t*>(mapped), flatbuffer.size()));
+  ASSERT_TRUE(loaded.HasValue());
+  const auto* ctx = LrtGetCompilerContext();
+  const litert::compiler::Subgraph decode_sub(ctx, &(*loaded)->Subgraph(0));
+  const litert::compiler::Subgraph prefill_sub(ctx, &(*loaded)->Subgraph(1));
+
+  auto build_pair = [&](const char* groups_flag, uint64_t* decode_bytes_out,
+                        uint64_t* total_bytes_out, size_t* decode_holders_out) {
+    ScopedEnvVar env("LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_GROUPS",
+                     groups_flag);
+    auto store = TensorRtWeightStoreBuilder::Create(
+        model_path, /*granule=*/4096, /*segment_bytes=*/1u << 20);
+    ASSERT_TRUE(store.HasValue()) << store.Error().Message();
+
+    auto dec_built = BuildTensorRtEngine(
+        decode_sub, /*read_only_value_cache_inputs=*/{}, store->get());
+    ASSERT_TRUE(dec_built.HasValue()) << dec_built.Error().Message();
+    *decode_holders_out = dec_built->weight_holders.size();
+    uint64_t dec_bytes = 0;
+    for (const auto& seg : (*store)->segments()) dec_bytes += seg.size;
+    *decode_bytes_out = dec_bytes;
+
+    auto pre_built = BuildTensorRtEngine(
+        prefill_sub, /*read_only_value_cache_inputs=*/{}, store->get());
+    ASSERT_TRUE(pre_built.HasValue()) << pre_built.Error().Message();
+    uint64_t tot_bytes = 0;
+    for (const auto& seg : (*store)->segments()) tot_bytes += seg.size;
+    *total_bytes_out = tot_bytes;
+  };
+
+  uint64_t grouped_dec_bytes = 0;
+  uint64_t grouped_tot_bytes = 0;
+  size_t grouped_dec_holders = 0;
+  build_pair("1", &grouped_dec_bytes, &grouped_tot_bytes, &grouped_dec_holders);
+  ASSERT_FALSE(::testing::Test::HasFatalFailure());
+
+  uint64_t head_dec_bytes = 0;
+  uint64_t head_tot_bytes = 0;
+  size_t head_dec_holders = 0;
+  build_pair("0", &head_dec_bytes, &head_tot_bytes, &head_dec_holders);
+  ASSERT_FALSE(::testing::Test::HasFatalFailure());
+
+  EXPECT_GT(grouped_dec_holders, 0u);
+  EXPECT_EQ(grouped_dec_holders, head_dec_holders);
+  EXPECT_EQ(grouped_dec_bytes, head_dec_bytes);
+  // Prefill reuses the exact same per-member store locations as grouped decode.
+  EXPECT_EQ(grouped_tot_bytes, grouped_dec_bytes);
+  EXPECT_EQ(grouped_tot_bytes, head_tot_bytes);
+}
+
+// Verifies D8a per-(x, key) bucketing: when one source x feeds rotated
+// projections and a separate unrotated projection (not joined by a concat),
+// they lower as two independent LiteRtNvidiaRotatedLinearGroup plugins so the
+// unrotated branch does not wait behind Launch A.
+TEST(RotatedLinearGraphTest, UnrotatedSiblingLowersAsSeparateParallelGroup) {
+  if (Declined()) GTEST_SKIP() << "the composite is switched off";
+  if (!RotatedLinearPrologueEnabled() || !ProcessUsesCudaInt2Gemm() ||
+      ProcessForm() != reference::Form::kSpec) {
+    GTEST_SKIP() << "grouped lowering requires prologue + CUDA GEMV + spec";
+  }
+
+  constexpr int kRows = 1;
+  constexpr int kInDim = 128;
+  constexpr int kD = 16;
+  constexpr int kM = kInDim / kD;
+  constexpr int kOut = 32;
+
+  uint32_t rng_state = 20260499u;
+  auto next_int = [&](int lo, int hi) {
+    rng_state = rng_state * 1664525u + 1013904223u;
+    const uint32_t span = static_cast<uint32_t>(hi - lo + 1);
+    return lo + static_cast<int>((rng_state >> 16) % span);
+  };
+  std::vector<float> rd_deq;
+  std::vector<float> rm_deq;
+  const Factor rd = QuantizePerRowInt8Factor(
+      MakeNonSymmetricOrthogonal(kD, 9301u), kD, kD, &rd_deq);
+  const Factor rm = QuantizePerRowInt8Factor(
+      MakeNonSymmetricOrthogonal(kM, 9302u), kM, kM, &rm_deq);
+
+  Factor w_rot = Int4PerRow();
+  w_rot.scale = 1.0f / 128.0f;
+  w_rot.bytes.assign(static_cast<size_t>(kOut) * kInDim / 2, 0);
+  for (size_t i = 0; i < static_cast<size_t>(kOut) * kInDim; ++i) {
+    w_rot.bytes[i / 2] |=
+        static_cast<uint8_t>((next_int(-7, 7) & 0xf) << ((i & 1) * 4));
+  }
+  Factor w_unrot = Int8PerRow();
+  w_unrot.scale = 1.0f / 512.0f;
+  w_unrot.bytes.resize(static_cast<size_t>(kOut) * kInDim);
+  for (auto& byte : w_unrot.bytes) {
+    byte = static_cast<uint8_t>(static_cast<int8_t>(next_int(-100, 100)));
+  }
+
+  std::vector<float> x(static_cast<size_t>(kRows) * kInDim);
+  for (size_t i = 0; i < x.size(); ++i) {
+    x[i] = RoundToBf16(0.4f + static_cast<float>(next_int(-64, 64)) / 96.0f);
+  }
+
+  artifact::Builder b;
+  const int32_t main_graph = b.NewSubgraph("main");
+  const int32_t dummy_body = b.NewSubgraph("dummy_body");
+  b.Select(dummy_body);
+  b.Output(
+      b.Input(b.Tensor("bx", tflite::TensorType_FLOAT32, {1, kRows, kInDim})));
+
+  b.Select(main_graph);
+  const int32_t x_t =
+      b.Input(b.Tensor("x", tflite::TensorType_FLOAT32, {1, kRows, kInDim}));
+  const int32_t rd_t =
+      rotated_linear_test::internal::AddFactor(b, "rd", rd, kD, kD);
+  const int32_t rm_t =
+      rotated_linear_test::internal::AddFactor(b, "rm", rm, kM, kM);
+  const int32_t wr_t =
+      rotated_linear_test::internal::AddFactor(b, "w_rot", w_rot, kOut, kInDim);
+  const int32_t wu_t = rotated_linear_test::internal::AddFactor(
+      b, "w_unrot", w_unrot, kOut, kInDim);
+  const int32_t yr_t =
+      b.Tensor("y_rot", tflite::TensorType_FLOAT32, {1, kRows, kOut});
+  const int32_t yu_t =
+      b.Tensor("y_unrot", tflite::TensorType_FLOAT32, {1, kRows, kOut});
+  b.Composite("odml.rotated_linear", dummy_body,
+              [](flexbuffers::Builder* f) {
+                f->String("act_quant", "dynamic_int8");
+                f->Int("rot_d_idx", 2);
+                f->Int("rot_m_idx", 3);
+              },
+              {x_t, wr_t, rd_t, rm_t}, {yr_t});
+  b.Composite(
+      "odml.rotated_linear", dummy_body,
+      [](flexbuffers::Builder* f) { f->String("act_quant", "dynamic_int8"); },
+      {x_t, wu_t}, {yu_t});
+  // Add the two independent outputs so the engine has one output without
+  // concatenating the two keys into a single group.
+  const int32_t sum_t = b.AddF(yr_t, yu_t, {1, kRows, kOut});
+  b.Output(sum_t);
+
+  Model model;
+  model.bytes = b.Pack();
+  auto loaded = litert::internal::LoadModelFromBuffer(
+      litert::BufferRef<uint8_t>(model.bytes.data(), model.bytes.size()));
+  ASSERT_TRUE(loaded.HasValue());
+  model.model = std::move(*loaded);
+
+  std::vector<float> got;
+  std::string layers;
+  {
+    ScopedEnvVar on("LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_GROUPS", "1");
+    RunEngineWithStoreAndCapture(model, x, /*verify_capture=*/true, &got,
+                                 &layers);
+  }
+  ASSERT_FALSE(::testing::Test::HasFatalFailure());
+  EXPECT_EQ(CountSubstring(layers, "LiteRtNvidiaRotatedLinearGroup"), 2u)
+      << layers;
+  EXPECT_EQ(CountSubstring(layers, "LiteRtNvidiaRotatedLinearPrologue"), 0u)
+      << layers;
+  EXPECT_EQ(CountSubstring(layers, "cuda_subbyte_gemv"), 0u) << layers;
+
+  auto make_lin = [&](const Factor& f, int bits, bool rotated) {
+    reference::Linear lin;
+    lin.in_features = kInDim;
+    lin.out_features = kOut;
+    lin.act_quant = reference::ActQuant::kDynamicInt8;
+    lin.centered = false;
+    lin.weight = reference::UnpackCodes(
+        f.bytes.data(), static_cast<size_t>(kOut) * kInDim, bits);
+    lin.scales.resize(kOut);
+    for (int r = 0; r < kOut; ++r) {
+      lin.scales[r] = rotated_linear_test::RowScale(f, r);
+    }
+    if (rotated) {
+      lin.d = kD;
+      lin.rot_d = rd_deq;
+      lin.rot_m = rm_deq;
+    }
+    return lin;
+  };
+  const std::vector<float> r_rot = reference::Evaluate(
+      make_lin(w_rot, 4, true), x, kRows, reference::Form::kSpec);
+  const std::vector<float> r_unrot = reference::Evaluate(
+      make_lin(w_unrot, 8, false), x, kRows, reference::Form::kSpec);
+  std::vector<float> expected(r_rot.size());
+  for (size_t i = 0; i < expected.size(); ++i) {
+    expected[i] = RoundToBf16(RoundToBf16(r_rot[i]) + RoundToBf16(r_unrot[i]));
+  }
+  ASSERT_EQ(got.size(), expected.size());
+  const float scale_mag = LargestMagnitude(expected);
+  ASSERT_GT(scale_mag, 0.25f);
+  const float tol = 0.02f * scale_mag;
+  for (size_t i = 0; i < expected.size(); ++i) {
+    ASSERT_NEAR(got[i], expected[i], tol) << "idx=" << i;
+  }
 }
 
 }  // namespace

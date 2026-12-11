@@ -330,12 +330,30 @@ void VerifyWholeGraphCapture(const Case& c, bool check_reference = true,
   }
 }
 
+bool CaptureExpectRotatedLinearGroup() {
+  const char* groups =
+      std::getenv("LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_GROUPS");
+  const bool groups_on = groups == nullptr || std::strcmp(groups, "0") != 0;
+  const char* slots = std::getenv("LITERT_NVIDIA_DISPATCH_SLOTS");
+  const bool slots_on = slots != nullptr && std::atoi(slots) >= 2;
+  const char* pre =
+      std::getenv("LITERT_NVIDIA_TENSORRT_PREDEQUANTIZE_FC_WEIGHTS");
+  const bool cuda_gemv = pre == nullptr || std::strcmp(pre, "0") != 0;
+  return RotatedLinearPrologueEnabled() && groups_on && !slots_on &&
+         cuda_gemv && ProcessForm() == reference::Form::kSpec;
+}
+
 TEST(RotatedLinearGraphCaptureTest, ControlInt4UnrotatedOneRow) {
   std::string layers;
   VerifyWholeGraphCapture(rotated_linear_cases::CaptureControlOneRow(),
                           /*check_reference=*/true, &layers);
+  const bool expect_group = CaptureExpectRotatedLinearGroup();
   const bool expect_prologue = RotatedLinearPrologueEnabled() &&
+                               !expect_group &&
                                ProcessForm() != reference::Form::kFloat;
+  EXPECT_EQ(layers.find("LiteRtNvidiaRotatedLinearGroup") != std::string::npos,
+            expect_group)
+      << layers;
   EXPECT_EQ(
       layers.find("LiteRtNvidiaRotatedLinearPrologue") != std::string::npos,
       expect_prologue)
@@ -386,9 +404,13 @@ TEST(RotatedLinearGraphCaptureTest, RotatedOneRow) {
   std::string layers;
   VerifyWholeGraphCapture(rotated_linear_cases::CaptureRotatedOneRow(),
                           /*check_reference=*/true, &layers);
+  const bool expect_group = CaptureExpectRotatedLinearGroup();
+  EXPECT_EQ(layers.find("LiteRtNvidiaRotatedLinearGroup") != std::string::npos,
+            expect_group)
+      << layers;
   EXPECT_EQ(
       layers.find("LiteRtNvidiaRotatedLinearPrologue") != std::string::npos,
-      RotatedLinearPrologueEnabled())
+      RotatedLinearPrologueEnabled() && !expect_group)
       << layers;
   if (RotatedLinearPrologueEnabled()) {
     EXPECT_EQ(layers.find("rotated_linear_rot_d"), std::string::npos) << layers;

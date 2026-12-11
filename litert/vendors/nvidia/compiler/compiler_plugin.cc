@@ -764,6 +764,9 @@ std::string BuildCompilerSdkVersion() {
       // =0: widen prefill centered INT2 weights with plain 2-bit codes instead
       // of centered 2q+1 codes with halved scales.
       "LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_CENTERED_GEMM",
+      // =0: keep small-batch odml.rotated_linear ops on separate prologue and
+      // per-member GEMV plugins instead of LiteRtNvidiaRotatedLinearGroup.
+      "LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_GROUPS",
       // =0: leave to the CPU the "moe" ops with INT2 experts, with hidden
       // rotation inputs, with INT8 experts (moe_ext_op.h).
       "LITERT_NVIDIA_TENSORRT_MOE_CINT2",
