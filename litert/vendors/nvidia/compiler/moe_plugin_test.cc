@@ -2012,10 +2012,15 @@ constexpr size_t kOffloadGranule = size_t{2} << 20;
 // Less than an arena, more than any other buffer of these tests.
 constexpr size_t kOffloadArenaAtLeast = size_t{8} << 20;
 
-// Restores what the offload tests override.
+// Restores what the offload tests override. Pins all-device completion off
+// during tests that exercise the 512 MiB tier ladder; restores the environment
+// default on destruction.
 struct ScopedOffloadOverrides {
   ScopedOffloadOverrides() { Reset(); }
-  ~ScopedOffloadOverrides() { Reset(); }
+  ~ScopedOffloadOverrides() {
+    Reset();
+    SetMoeAllDeviceFreeMbOverrideForTest(-1);
+  }
   static void Reset() {
     SetMoePostArenaHintForBuild(0);
     SetMoeDeviceFreeBytesForTest(-1);
@@ -2026,6 +2031,8 @@ struct ScopedOffloadOverrides {
     SetMoeFailHostAllocForTest(false);
     SetMoeSafePromoteOverrideForTest(-1);
     SetMoePromoteHeadroomMbOverrideForTest(-1);
+    SetMoeAllDeviceFreeMbOverrideForTest(0);
+    SetMoePrefetchMinHostedOverrideForTest(-1);
     SetMoePinDenseOverrideForTest(-1);
     SetMoeBlockStagingOverrideForTest(-1);
     SetMoeStageRowsOverrideForTest(-1);
@@ -2035,6 +2042,22 @@ struct ScopedOffloadOverrides {
     SetMoeStageSlotsOverrideForTest(-1);
     SetMoeHostStagingOverrideForTest(-1);
   }
+};
+
+struct ScopedStderrCapture {
+  ScopedStderrCapture() { ::testing::internal::CaptureStderr(); }
+  ~ScopedStderrCapture() {
+    if (!finished) {
+      std::fflush(stderr);
+      static_cast<void>(::testing::internal::GetCapturedStderr());
+    }
+  }
+  std::string Finish() {
+    finished = true;
+    std::fflush(stderr);
+    return ::testing::internal::GetCapturedStderr();
+  }
+  bool finished = false;
 };
 
 // A batch of layers of one shape (kOffloadShape unless given), as an
@@ -2355,8 +2378,9 @@ TEST_P(MoePluginTest, BlockArenaPrefillPrefetchMatchesDevice) {
 // The first run plans the hosted arenas of a batch of layer blocks again
 // from the free memory it measures, keeping the headroom free: it promotes
 // what fits with the buffers of the arenas that stay hosted, and gives those
-// a stage each, their router and dense pieces and, three or more of them,
-// the prefetch buffer. A promoted arena keeps no buffer.
+// a stage each, their router and dense pieces and (with the default
+// prefetch_min_hosted = 1; 3 restores the Drop 1.1 threshold) the prefetch
+// buffer. A promoted arena keeps no buffer.
 TEST_P(MoePluginTest, SafePromotionKeepsHeadroomAndAttachesBuffers) {
   ScopedOffloadOverrides overrides;
   HoldSharedPrefetchBuffer(Path("safe_promotion_hold"), 80);
@@ -2368,7 +2392,8 @@ TEST_P(MoePluginTest, SafePromotionKeepsHeadroomAndAttachesBuffers) {
   //   524 MiB free: 32 MiB to plan: two arenas promoted (20 MiB) and three
   //     hosted (12 MiB), which share the prefetch buffer;
   //   530 MiB free: 38 MiB to plan: three promoted (30 MiB) and two hosted
-  //     (8 MiB): too few for the prefetch buffer.
+  //     (8 MiB), which share the prefetch buffer by default (min_hosted = 1)
+  //     and drop it when LITERT_NVIDIA_MOE_PREFETCH_MIN_HOSTED=3.
   // The promoted arenas are spaced among the five.
   {
     // A load with nothing free over the reserve hosts every arena and gives
@@ -2393,17 +2418,20 @@ TEST_P(MoePluginTest, SafePromotionKeepsHeadroomAndAttachesBuffers) {
   struct Case {
     const char* name;
     int64_t first_run_free_mb;
+    int32_t prefetch_min_hosted;
     std::vector<int> on_device;
     bool prefetch;
   };
   const Case cases[] = {
-      {"three_hosted", 524, {0, 1, 3}, true},
-      {"two_hosted", 530, {0, 1, 2, 4}, false},
+      {"three_hosted", 524, -1, {0, 1, 3}, true},
+      {"two_hosted", 530, -1, {0, 1, 2, 4}, true},
+      {"two_hosted_min3", 530, 3, {0, 1, 2, 4}, false},
   };
   int seed = 81;
   for (const Case& c : cases) {
     SCOPED_TRACE(c.name);
     ScopedOffloadOverrides::Reset();
+    SetMoePrefetchMinHostedOverrideForTest(c.prefetch_min_hosted);
     size_t device_before = 0;
     size_t host_before = 0;
     MoeArenaBytes(&device_before, &host_before);
@@ -2630,6 +2658,179 @@ TEST_P(MoePluginTest, HostPinnedBudgetMovesArenasToDevice) {
     EXPECT_EQ((host_after - host_before) * 2, device_after - device_before);
     EXPECT_GT(host_after - host_before, 2 * kOffloadArenaAtLeast);
     EXPECT_LE(host_after - host_before, size_t{20} << 20);
+  }
+}
+
+// A device-bytes post-allocation hint sets the repair floor to its own
+// reserve: when the pinned host budget is too small to hold the hosted arenas,
+// the reserve is kept, the plan stays staged, and a WARNING is logged.
+TEST_P(MoePluginTest, DeviceHintReserveSurvivesSmallHostBudget) {
+  ScopedOffloadOverrides overrides;
+  HoldSharedPrefetchBuffer(Path("device_hint_budget_hold"), 110);
+  if (::testing::Test::HasFatalFailure()) return;
+
+  size_t device_before = 0;
+  size_t host_before = 0;
+  MoeArenaBytes(&device_before, &host_before);
+  setenv("LITERT_NVIDIA_MOE_PLACEMENT", "", 1);
+  unsetenv("LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB");
+  // 1024 MiB device hint -> 1024 + 128 + 256 + 768 = 2176 MiB reserve.
+  // 2208 MiB free leaves 32 MiB: 1 device arena (10 MiB) + 5 hosted (20 MiB).
+  // A 20 MiB pinned host budget allows only 2 hosted arenas, so the budget is
+  // unmet, but the device-hint floor keeps the 2176 MiB reserve intact.
+  SetMoePostArenaDeviceBytesForBuild(uint64_t{1024} << 20);
+  SetMoeDeviceFreeBytesForTest(int64_t{2208} << 20);
+  SetMoeHostPinnedBudgetBytesForTest(
+      static_cast<int64_t>(host_before + (size_t{20} << 20)));
+
+  OffloadBatch batch;
+  std::string log;
+  {
+    ScopedStderrCapture capture;
+    batch.Load(Path("device_hint_small_budget"), 6, 111);
+    log = capture.Finish();
+  }
+  SetMoePostArenaHintForBuild(0);
+  if (::testing::Test::HasFatalFailure()) return;
+
+  EXPECT_EQ(batch.OnDevice(), (std::vector<int>{0}));
+  for (size_t i = 1; i < batch.layers.size(); ++i) {
+    SCOPED_TRACE(::testing::Message() << "hosted layer " << i);
+    const MoeArenaOffloadInfo info = batch.Info(i);
+    EXPECT_FALSE(info.on_device);
+    EXPECT_NE(info.stage_buffer, nullptr);
+    EXPECT_GE(info.stage_slots, 2);
+    EXPECT_GE(info.prefetch_bytes, kOffloadArenaAtLeast);
+    EXPECT_NE(info.pinned_memory, nullptr);
+  }
+  size_t device_after = 0;
+  size_t host_after = 0;
+  MoeArenaBytes(&device_after, &host_after);
+  EXPECT_GT(host_after - host_before, size_t{20} << 20);
+  EXPECT_NE(log.find("reserve 2176.0 of 2176.0 MiB"), std::string::npos) << log;
+  EXPECT_NE(log.find("(over the budget)"), std::string::npos) << log;
+  EXPECT_NE(log.find("[LiteRtNvidiaMoe] WARNING: the hosted arenas ("),
+            std::string::npos)
+      << log;
+  EXPECT_NE(log.find("exceed the pinned host budget"), std::string::npos)
+      << log;
+  EXPECT_NE(log.find("the reserve of 2176.0 MiB is kept"), std::string::npos)
+      << log;
+
+  // The over-budget staged hosted arenas still execute cleanly.
+  SetMoePromoteOverrideForTest(0);
+  BlockRig rig(kOffloadShape, 1);
+  ASSERT_TRUE(rig.ok());
+  for (size_t i = 0; i < batch.layers.size(); ++i) {
+    EXPECT_EQ(rig.Enqueue(batch.attached[i].get(), 1, nullptr), 0) << i;
+  }
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+}
+
+// First-run all-device completion promotes every hosted arena and drops every
+// offload buffer when all movable arenas fit with at least
+// LITERT_NVIDIA_MOE_ALL_DEVICE_FREE_MB (default 96 MiB) free, while keeping
+// the 512 MiB headroom whenever the floor is not met or disabled.
+TEST_P(MoePluginTest, AllDeviceCompletionPromotesEverything) {
+  ScopedOffloadOverrides overrides;
+  HoldSharedPrefetchBuffer(Path("all_device_hold"), 115);
+  if (::testing::Test::HasFatalFailure()) return;
+  BlockRig rig(kOffloadShape, 1);
+  ASSERT_TRUE(rig.ok());
+
+  // 1. Default 96 MiB all-device floor: 150 MiB free + 20 MiB released - 50
+  // MiB (five 10 MiB arenas) = 120 MiB >= 96 MiB (well below 512 MiB) -> all
+  // arenas promote and drop their offload buffers.
+  {
+    ScopedOffloadOverrides::Reset();
+    SetMoeAllDeviceFreeMbOverrideForTest(-1);
+    size_t device_before = 0;
+    size_t host_before = 0;
+    MoeArenaBytes(&device_before, &host_before);
+    OffloadBatch batch;
+    LoadSpilledBatch(Path("all_device_default"), 116, &batch);
+    if (::testing::Test::HasFatalFailure()) return;
+    EXPECT_EQ(batch.OnDevice(), (std::vector<int>{0}));
+
+    SetMoeDeviceFreeBytesForTest(int64_t{150} << 20);
+    std::string log;
+    {
+      ScopedStderrCapture capture;
+      EXPECT_EQ(rig.Enqueue(batch.attached[0].get(), 1, nullptr), 0);
+      log = capture.Finish();
+    }
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    EXPECT_EQ(batch.OnDevice(), (std::vector<int>{0, 1, 2, 3, 4, 5}));
+    for (size_t i = 0; i < batch.layers.size(); ++i) {
+      SCOPED_TRACE(::testing::Message() << "all-device layer " << i);
+      const MoeArenaOffloadInfo info = batch.Info(i);
+      EXPECT_TRUE(info.on_device);
+      EXPECT_EQ(info.stage_buffer, nullptr);
+      EXPECT_EQ(info.stage_slots, 0);
+      EXPECT_EQ(info.prefetch_bytes, 0u);
+      EXPECT_EQ(info.pinned_memory, nullptr);
+    }
+    size_t device_after = 0;
+    size_t host_after = 0;
+    MoeArenaBytes(&device_after, &host_after);
+    EXPECT_EQ(host_after, host_before);
+    EXPECT_GT(device_after - device_before, 6 * kOffloadArenaAtLeast);
+    EXPECT_NE(log.find("[LiteRtNvidiaMoe] first run: all arenas promoted, "
+                       "120.0 MiB free after (all-device floor 96.0 MiB)"),
+              std::string::npos)
+        << log;
+    for (size_t i = 0; i < batch.layers.size(); ++i) {
+      EXPECT_EQ(rig.Enqueue(batch.attached[i].get(), 1, nullptr), 0) << i;
+    }
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  }
+
+  // 2. Floor above the all-device free margin (500 > 494 MiB at 524 MiB free)
+  // stays on the 512 MiB tier ladder: 2 promoted, 3 hosted with buffers.
+  {
+    ScopedOffloadOverrides::Reset();
+    SetMoeAllDeviceFreeMbOverrideForTest(500);
+    OffloadBatch batch;
+    LoadSpilledBatch(Path("all_device_high_floor"), 117, &batch);
+    if (::testing::Test::HasFatalFailure()) return;
+
+    SetMoeDeviceFreeBytesForTest(int64_t{524} << 20);
+    std::string log;
+    {
+      ScopedStderrCapture capture;
+      EXPECT_EQ(rig.Enqueue(batch.attached[0].get(), 1, nullptr), 0);
+      log = capture.Finish();
+    }
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    EXPECT_EQ(batch.OnDevice(), (std::vector<int>{0, 1, 3}));
+    for (const int i : {2, 4, 5}) {
+      const MoeArenaOffloadInfo info = batch.Info(i);
+      EXPECT_FALSE(info.on_device) << i;
+      EXPECT_NE(info.stage_buffer, nullptr) << i;
+      EXPECT_GE(info.prefetch_bytes, kOffloadArenaAtLeast) << i;
+      EXPECT_NE(info.pinned_memory, nullptr) << i;
+    }
+    EXPECT_EQ(log.find("all arenas promoted"), std::string::npos) << log;
+    EXPECT_NE(log.find("plan tier 3 with 512.0 MiB headroom"),
+              std::string::npos)
+        << log;
+  }
+
+  // 3. Floor 0 disables all-device completion: at 150 MiB free (< 512 MiB
+  // headroom), no hosted arena is promoted.
+  {
+    ScopedOffloadOverrides::Reset();
+    SetMoeAllDeviceFreeMbOverrideForTest(0);
+    OffloadBatch batch;
+    LoadSpilledBatch(Path("all_device_disabled"), 118, &batch);
+    if (::testing::Test::HasFatalFailure()) return;
+
+    SetMoeDeviceFreeBytesForTest(int64_t{150} << 20);
+    EXPECT_EQ(rig.Enqueue(batch.attached[0].get(), 1, nullptr), 0);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    EXPECT_EQ(batch.OnDevice(), (std::vector<int>{0}));
   }
 }
 

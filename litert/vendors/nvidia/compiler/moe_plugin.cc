@@ -168,6 +168,9 @@ std::atomic<int32_t> g_stage_rows_override{-1};
 std::atomic<int32_t> g_host_spread_override{-1};
 std::atomic<int64_t> g_host_pinned_budget_for_test{-1};
 std::atomic<int64_t> g_promote_headroom_mb_override{-1};
+std::atomic<int64_t> g_all_device_free_mb_override{-1};
+std::atomic<int32_t> g_prefetch_min_hosted_override{-1};
+constexpr int32_t kMoePrefetchMinHostedMax = 30;
 thread_local uint64_t g_post_arena_hint_for_build = 0;
 thread_local bool g_post_arena_hint_device_for_build = false;
 
@@ -311,6 +314,33 @@ int64_t MoePromoteHeadroomMb() {
       std::max<int64_t>(EnvInt64("LITERT_NVIDIA_MOE_PROMOTE_HEADROOM_MB",
                                  kMoeDefaultPromoteHeadroomMb),
                         0);
+  return from_env;
+}
+
+// The MiB the first run keeps free when promoting every hosted arena leaves
+// none hosted (LITERT_NVIDIA_MOE_ALL_DEVICE_FREE_MB, 96 by default; 0
+// disables all-device completion).
+int64_t MoeAllDeviceFreeMb() {
+  const int64_t forced =
+      g_all_device_free_mb_override.load(std::memory_order_relaxed);
+  if (forced >= 0) return forced;
+  static const int64_t from_env =
+      std::max<int64_t>(EnvInt64("LITERT_NVIDIA_MOE_ALL_DEVICE_FREE_MB",
+                                 kMoeDefaultAllDeviceFreeMb),
+                        0);
+  return from_env;
+}
+
+// The hosted prefetchable arenas it takes for the first run to give them the
+// shared prefill prefetch buffer (LITERT_NVIDIA_MOE_PREFETCH_MIN_HOSTED, 1 to
+// 30, default 1; 3 restores Drop 1.1's first run).
+int32_t MoePrefetchMinHosted() {
+  const int32_t forced =
+      g_prefetch_min_hosted_override.load(std::memory_order_relaxed);
+  if (forced > 0) return std::min(forced, kMoePrefetchMinHostedMax);
+  static const int32_t from_env = static_cast<int32_t>(std::clamp<int64_t>(
+      EnvInt64("LITERT_NVIDIA_MOE_PREFETCH_MIN_HOSTED", kMoePrefetchMinHosted),
+      1, kMoePrefetchMinHostedMax));
   return from_env;
 }
 
@@ -2146,11 +2176,19 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
       }
       arena.prefetch_bytes = arena_costs[idx].host_prefetch_bytes;
     }
+    uint64_t hint_floor = 0;
+    if (!manual_mode && MoePostAllocMbOverride() < 0 &&
+        (post_alloc_model_hint > 0 || post_alloc_device_hint > 0)) {
+      hint_floor = std::max(
+          ComputePostAllocBytes(post_alloc_device_hint, /*device_bytes=*/true),
+          ComputePostAllocBytes(post_alloc_model_hint / 2,
+                                /*device_bytes=*/true));
+    }
     MoeOffloadBudget offload_budget;
     offload_budget.free_bytes = budget.free_bytes;
     offload_budget.reserve_bytes = effective_reserve;
-    offload_budget.floor_reserve_bytes =
-        std::min(budget.headroom_bytes, effective_reserve);
+    offload_budget.floor_reserve_bytes = std::min(
+        effective_reserve, std::max(budget.headroom_bytes, hint_floor));
     offload_budget.granule_bytes = kMoeDeviceGranuleBytes;
     offload_budget.host_budget_bytes = host_budget_bytes;
     offload_budget.host_used_bytes = registry->host_bytes;
@@ -2602,6 +2640,15 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
           std::max(budget.headroom_bytes, budget.post_alloc_bytes) / 1048576.0,
           host_budget_bytes / 1048576.0, offload_plan.host_bytes / 1048576.0,
           offload_plan.host_budget_met ? "" : " (over the budget)");
+      if (!offload_plan.host_budget_met) {
+        std::fprintf(
+            stderr,
+            "[LiteRtNvidiaMoe] WARNING: the hosted arenas (%.1f MiB) exceed "
+            "the pinned host budget (%.1f MiB); the reserve of %.1f MiB is "
+            "kept\n",
+            offload_plan.host_bytes / 1048576.0, host_budget_bytes / 1048576.0,
+            offload_plan.reserve_used / 1048576.0);
+      }
     }
   }
   const int threads = static_cast<int>(
@@ -2865,21 +2912,30 @@ void ReplanBatchAtFirstRun(Registry* registry,
   budget.free_bytes = cur_free;
   budget.reserve_bytes = headroom_bytes;
   budget.floor_reserve_bytes = headroom_bytes;
+  budget.all_device_floor_bytes = MoePlacementMbToBytes(MoeAllDeviceFreeMb());
   budget.released_bytes = released;
   budget.granule_bytes = kMoeDeviceGranuleBytes;
   budget.prefetch_floor_bytes =
       others_use_prefetch ? registry->prefetch_buffer_bytes : 0;
-  budget.prefetch_min_hosted = kMoePrefetchMinHosted;
+  budget.prefetch_min_hosted = MoePrefetchMinHosted();
   budget.spread = MoeHostSpreadEnabled();
   const MoeOffloadPlan plan =
       PlanMoeOffload(budget, MoePlacementForce::kNone, plan_arenas);
+  const bool all_device_completion =
+      budget.all_device_floor_bytes > 0 &&
+      budget.all_device_floor_bytes <= headroom_bytes &&
+      plan.reserve_used == budget.all_device_floor_bytes &&
+      std::all_of(plan.on_device.begin(), plan.on_device.end(),
+                  [](uint8_t d) { return d != 0; });
+  const uint64_t promote_headroom =
+      all_device_completion ? budget.all_device_floor_bytes : headroom_bytes;
 
   // With real free memory, every allocation is checked against it first: the
   // plan is from one reading, and the device gives memory out in its own
   // units.
   const bool check_free =
       g_device_free_bytes_for_test.load(std::memory_order_relaxed) < 0;
-  const auto fits = [&](uint64_t bytes) {
+  const auto fits = [&](uint64_t bytes, uint64_t min_free) {
     if (!check_free) return true;
     size_t now_free = 0;
     size_t now_total = 0;
@@ -2888,7 +2944,7 @@ void ReplanBatchAtFirstRun(Registry* registry,
       return false;
     }
     return MoeArenaFitsOnDevice(static_cast<uint64_t>(now_free),
-                                round_up(bytes), headroom_bytes,
+                                round_up(bytes), min_free,
                                 /*need_after_bytes=*/0);
   };
 
@@ -2921,12 +2977,12 @@ void ReplanBatchAtFirstRun(Registry* registry,
   for (size_t i = 0; i < n && !stopped; ++i) {
     Arena* a = batch.arenas[i].get();
     if (plan_arenas[i].movable == 0 || plan.on_device[i] == 0) continue;
-    if (!fits(a->bytes)) {
+    if (!fits(a->bytes, promote_headroom)) {
       std::fprintf(stderr,
                    "[LiteRtNvidiaMoe] promotion stopped: an arena (%.1f MiB) "
                    "would leave less than %.1f MiB of the device free; keeping "
                    "remaining arenas on host\n",
-                   a->bytes / 1048576.0, headroom_bytes / 1048576.0);
+                   a->bytes / 1048576.0, promote_headroom / 1048576.0);
       stopped = true;
       break;
     }
@@ -2983,7 +3039,7 @@ void ReplanBatchAtFirstRun(Registry* registry,
   bool prefetch_ok = false;
   if (plan.prefetch_bytes > 0) {
     const size_t need = static_cast<size_t>(plan.prefetch_bytes);
-    if (registry->prefetch_buffer_bytes >= need || fits(need)) {
+    if (registry->prefetch_buffer_bytes >= need || fits(need, headroom_bytes)) {
       prefetch_ok = EnsurePrefetchBuffer(registry, need);
     }
   }
@@ -3007,7 +3063,7 @@ void ReplanBatchAtFirstRun(Registry* registry,
       if (slots <= 0) continue;
       const size_t bytes = static_cast<size_t>(planned.stage_bytes[slots]);
       void* stage_buf = nullptr;
-      if (bytes == 0 || !fits(bytes) ||
+      if (bytes == 0 || !fits(bytes, headroom_bytes) ||
           CudaMallocForArena(&stage_buf, bytes) != cudaSuccess) {
         static_cast<void>(cudaGetLastError());
         continue;
@@ -3038,22 +3094,34 @@ void ReplanBatchAtFirstRun(Registry* registry,
   size_t after_free = 0;
   size_t after_total = 0;
   uint64_t free_after = plan.free_after;
-  if (check_free && cudaMemGetInfo(&after_free, &after_total) == cudaSuccess) {
-    free_after = static_cast<uint64_t>(after_free);
+  if (check_free) {
+    if (cudaMemGetInfo(&after_free, &after_total) == cudaSuccess) {
+      free_after = static_cast<uint64_t>(after_free);
+    } else {
+      static_cast<void>(cudaGetLastError());
+    }
   }
-  std::fprintf(
-      stderr,
-      "[LiteRtNvidiaMoe] first run: plan tier %d with %.1f MiB headroom: "
-      "promoted %zu arenas (%.1f MiB) to device, %zu stay in host memory "
-      "(stages of %d to %d slots %.1f MiB, router and dense pieces %.1f MiB, "
-      "prefetch %.1f MiB) (arenas now %.2f GB device, %.2f GB host; %.1f MiB "
-      "free after)\n",
-      plan.tier, headroom_bytes / 1048576.0, promoted_count,
-      promoted_bytes / 1048576.0, hosted_count, slots_low, slots_high,
-      stage_total / 1048576.0, pinned_total / 1048576.0,
-      (prefetch_ok ? registry->prefetch_buffer_bytes : 0u) / 1048576.0,
-      registry->device_bytes / 1073741824.0,
-      registry->host_bytes / 1073741824.0, free_after / 1048576.0);
+  if (all_device_completion && hosted_count == 0) {
+    std::fprintf(
+        stderr,
+        "[LiteRtNvidiaMoe] first run: all arenas promoted, %.1f MiB free after "
+        "(all-device floor %.1f MiB)\n",
+        free_after / 1048576.0, budget.all_device_floor_bytes / 1048576.0);
+  } else {
+    std::fprintf(
+        stderr,
+        "[LiteRtNvidiaMoe] first run: plan tier %d with %.1f MiB headroom: "
+        "promoted %zu arenas (%.1f MiB) to device, %zu stay in host memory "
+        "(stages of %d to %d slots %.1f MiB, router and dense pieces %.1f MiB, "
+        "prefetch %.1f MiB) (arenas now %.2f GB device, %.2f GB host; %.1f MiB "
+        "free after)\n",
+        plan.tier, headroom_bytes / 1048576.0, promoted_count,
+        promoted_bytes / 1048576.0, hosted_count, slots_low, slots_high,
+        stage_total / 1048576.0, pinned_total / 1048576.0,
+        (prefetch_ok ? registry->prefetch_buffer_bytes : 0u) / 1048576.0,
+        registry->device_bytes / 1073741824.0,
+        registry->host_bytes / 1073741824.0, free_after / 1048576.0);
+  }
 }
 
 // Closes the batch on the first MoE enqueue after it loaded, optionally
@@ -4652,6 +4720,14 @@ void SetMoeSafePromoteOverrideForTest(int32_t mode) noexcept {
 
 void SetMoePromoteHeadroomMbOverrideForTest(int64_t mb) noexcept {
   g_promote_headroom_mb_override.store(mb, std::memory_order_relaxed);
+}
+
+void SetMoeAllDeviceFreeMbOverrideForTest(int64_t mb) noexcept {
+  g_all_device_free_mb_override.store(mb, std::memory_order_relaxed);
+}
+
+void SetMoePrefetchMinHostedOverrideForTest(int32_t count) noexcept {
+  g_prefetch_min_hosted_override.store(count, std::memory_order_relaxed);
 }
 
 void SetMoePostAllocMbOverrideForTest(int64_t mb) noexcept {

@@ -153,7 +153,7 @@ void SetMoeFailDeviceAllocForTest(bool fail) noexcept;
 void SetMoeFailHostAllocForTest(bool fail) noexcept;
 
 // Overrides the page-locked host bytes the arenas may take in all
-// (LITERT_NVIDIA_MOE_HOST_PINNED_MAX_MB; by default a quarter of the physical
+// (LITERT_NVIDIA_MOE_HOST_PINNED_MAX_MB; by default half of the physical
 // memory less 1 GiB on Windows and unlimited elsewhere) for tests: 0 is
 // unlimited, negative values restore the environment setting.
 void SetMoeHostPinnedBudgetBytesForTest(int64_t bytes) noexcept;
@@ -200,6 +200,18 @@ void SetMoeSafePromoteOverrideForTest(int32_t mode) noexcept;
 // first run keeps free when LITERT_NVIDIA_MOE_FINAL_FREE_MB is not set (512 by
 // default). Negative values restore the environment setting.
 void SetMoePromoteHeadroomMbOverrideForTest(int64_t mb) noexcept;
+
+// Overrides LITERT_NVIDIA_MOE_ALL_DEVICE_FREE_MB for tests: the MiB the first
+// run keeps free when promoting every hosted arena leaves none hosted (96 by
+// default; 0 disables all-device completion). Negative values restore the
+// environment setting.
+void SetMoeAllDeviceFreeMbOverrideForTest(int64_t mb) noexcept;
+
+// Overrides LITERT_NVIDIA_MOE_PREFETCH_MIN_HOSTED for tests: the hosted
+// prefetchable arenas it takes for the first run to give them the shared
+// prefill prefetch buffer, 1 to 30 (1 by default; 3 restores Drop 1.1's rule).
+// Zero or negative values restore the environment setting.
+void SetMoePrefetchMinHostedOverrideForTest(int32_t count) noexcept;
 
 // Overrides LITERT_NVIDIA_MOE_POST_ALLOC_MB for tests: >= 0 forces the
 // post-allocation estimate to `mb` MiB, < 0 restores the environment/hint.
