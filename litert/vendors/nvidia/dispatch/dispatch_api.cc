@@ -6902,13 +6902,16 @@ class LiteRtDispatchInvocationContextT {
       cudaEventSynchronize(last);
     }
     feed_.in_flight = 0;
-    device_context_->ClearStepAhead(this);
-    bool snapshot_restored = false;
     litert::nvidia::LogitsTransferStats logits_stats;
-    CudaTensorBufferRegistry::Get().RestoreAndClearDeviceSnapshotOwner(
-        this, stream_, &snapshot_restored, &logits_stats);
-    if (snapshot_restored && stream_ != nullptr) {
-      cudaStreamSynchronize(stream_);
+    if (feed_.enabled || feed_.speculated != 0 ||
+        feed_.snapshot_handle != nullptr) {
+      device_context_->ClearStepAhead(this);
+      bool snapshot_restored = false;
+      CudaTensorBufferRegistry::Get().RestoreAndClearDeviceSnapshotOwner(
+          this, stream_, &snapshot_restored, &logits_stats);
+      if (snapshot_restored && stream_ != nullptr) {
+        cudaStreamSynchronize(stream_);
+      }
     }
     logits_stats.prefetch_downloads = feed_.logits_prefetch_downloads;
     if (feed_.enabled || feed_.speculated != 0) {
@@ -8182,13 +8185,16 @@ class LiteRtDispatchInvocationContextT {
     if (cudaEvent_t last = LastDraftAheadEvent(); last != nullptr) {
       cudaEventSynchronize(last);
     }
-    device_context_->ClearStepAhead(this);
-    bool snapshot_restored = false;
     litert::nvidia::LogitsTransferStats logits_stats;
-    CudaTensorBufferRegistry::Get().RestoreAndClearDeviceSnapshotOwner(
-        this, stream_, &snapshot_restored, &logits_stats);
-    if (snapshot_restored && stream_ != nullptr) {
-      cudaStreamSynchronize(stream_);
+    if (draft_.enabled || draft_.chain.speculated() != 0 ||
+        draft_.snapshot_handle != nullptr) {
+      device_context_->ClearStepAhead(this);
+      bool snapshot_restored = false;
+      CudaTensorBufferRegistry::Get().RestoreAndClearDeviceSnapshotOwner(
+          this, stream_, &snapshot_restored, &logits_stats);
+      if (snapshot_restored && stream_ != nullptr) {
+        cudaStreamSynchronize(stream_);
+      }
     }
     if (draft_.logits != nullptr) {
       DraftFeedRegistry::Get().Clear(draft_.logits);
