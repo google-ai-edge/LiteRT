@@ -1193,6 +1193,13 @@ TEST_F(AotEngineResidencyTest,
   TestBuffer in_buf{in_info->memory_handle, logits_type, kLogitsBytes};
   TestBuffer out_buf{out_info->memory_handle, logits_type, kLogitsBytes};
 
+  runtime_.get_environment_options = [](LiteRtEnvironment,
+                                        LiteRtEnvironmentOptions*) {
+    return kLiteRtStatusErrorNotFound;
+  };
+  ASSERT_EQ(interface_->initialize(&runtime_, nullptr, nullptr),
+            kLiteRtStatusOk);
+  initialized_ = true;
   CreateDevice();
   ASSERT_FALSE(HasFatalFailure());
   LiteRtDispatchInvocationContext ctx = nullptr;
@@ -1360,6 +1367,356 @@ TEST_F(AotEngineResidencyTest,
   contexts_.clear();
   EXPECT_EQ(handlers->destroy_func(in_info), kLiteRtStatusOk);
   EXPECT_EQ(handlers->destroy_func(out_info), kLiteRtStatusOk);
+}
+
+// Lazy device-snapshot logits (LITERT_NVIDIA_DISPATCH_LAZY_LOGITS): skips per-
+// step D2H logits downloads when the host uses the NVIDIA sampler, serves the
+// held step's exact logits on host Read/ReadWrite locks and GPU fallback
+// selection even with 2 steps ahead in flight, lets host writes win over the
+// snapshot, and recovers cleanly from an embeddings miss.
+TEST_F(AotEngineResidencyTest,
+       LazyLogitsSnapshotsMatchLegacyPrefetchAndServeHostReads) {
+  ScopedEnvironment eager("LITERT_NVIDIA_DISPATCH_LAZY_AOT_ENGINES", "0");
+  ScopedEnvironment deferred("LITERT_NVIDIA_DISPATCH_DEFERRED_UPLOAD", "1");
+  ScopedEnvironment prefetch("LITERT_NVIDIA_DISPATCH_PREFETCH_OUTPUTS", "1");
+  ScopedEnvironment step_feed_on("LITERT_NVIDIA_DISPATCH_STEP_FEED", "1");
+  const auto* handlers = tensor_buffer_handlers_def_;
+  ASSERT_NE(handlers, nullptr);
+
+  constexpr int kDim = 64;
+  constexpr size_t kVecBytes = static_cast<size_t>(kDim) * sizeof(float);
+
+  // Build a tiny decode engine: logits[1, 1, 64] = embeddings[1, 1, 64] +
+  // float(positions[1]), so every step produces distinct logits whose argmax
+  // tracks the token table's peak column.
+  std::unique_ptr<nvinfer1::IBuilder> builder(
+      nvinfer1::createInferBuilder(logger_));
+  ASSERT_NE(builder, nullptr);
+  std::unique_ptr<nvinfer1::INetworkDefinition> network(
+      builder->createNetworkV2(0));
+  std::unique_ptr<nvinfer1::IBuilderConfig> config(
+      builder->createBuilderConfig());
+  ASSERT_NE(network, nullptr);
+  ASSERT_NE(config, nullptr);
+  auto* emb_in = network->addInput("embeddings", nvinfer1::DataType::kFLOAT,
+                                   nvinfer1::Dims{3, {1, 1, kDim}});
+  auto* pos_in = network->addInput("positions", nvinfer1::DataType::kINT32,
+                                   nvinfer1::Dims{1, {1}});
+  ASSERT_NE(emb_in, nullptr);
+  ASSERT_NE(pos_in, nullptr);
+  auto* pos_f32 = network->addCast(*pos_in, nvinfer1::DataType::kFLOAT);
+  ASSERT_NE(pos_f32, nullptr);
+  auto* pos_3d = network->addShuffle(*pos_f32->getOutput(0));
+  ASSERT_NE(pos_3d, nullptr);
+  pos_3d->setReshapeDimensions(nvinfer1::Dims{3, {1, 1, 1}});
+  auto* sum = network->addElementWise(*emb_in, *pos_3d->getOutput(0),
+                                      nvinfer1::ElementWiseOperation::kSUM);
+  ASSERT_NE(sum, nullptr);
+  sum->getOutput(0)->setName("logits");
+  network->markOutput(*sum->getOutput(0));
+  std::unique_ptr<nvinfer1::IHostMemory> serialized(
+      builder->buildSerializedNetwork(*network, *config));
+  ASSERT_NE(serialized, nullptr);
+
+  TensorRtStepFeed feed;
+  feed.embeddings_port = 0;
+  feed.positions_port = 1;
+  feed.logits_output_port = 0;
+  feed.vocab = kDim;
+  feed.dim = kDim;
+  feed.table_offset = kTensorRtStepFeedNoTable;
+  TensorRtBundleEntry entry{"decode_lazy",
+                            {"embeddings", "positions"},
+                            {"logits"},
+                            serialized->data(),
+                            serialized->size()};
+  entry.step_feed = &feed;
+  auto bytecode = PackTensorRtSharedWeightShard({}, entry);
+  ASSERT_TRUE(bytecode) << bytecode.Error().Message();
+
+  // INT4 token table [64, 64]: row t has 7 at column (t + 1) % 64, 0 elsewhere.
+  std::vector<uint8_t> table(static_cast<size_t>(kDim) * kDim / 2, 0);
+  for (int t = 0; t < kDim; ++t) {
+    const size_t idx =
+        static_cast<size_t>(t) * kDim + static_cast<size_t>((t + 1) % kDim);
+    table[idx / 2] |= static_cast<uint8_t>(7u << ((idx & 1u) * 4u));
+  }
+  const std::vector<float> scales(kDim, 1.0f);
+
+  runtime_.get_environment_options = [](LiteRtEnvironment,
+                                        LiteRtEnvironmentOptions*) {
+    return kLiteRtStatusErrorNotFound;
+  };
+  ASSERT_EQ(interface_->initialize(&runtime_, nullptr, nullptr),
+            kLiteRtStatusOk);
+  initialized_ = true;
+  CreateDevice();
+  ASSERT_FALSE(HasFatalFailure());
+
+  LiteRtRankedTensorType vec_type{};
+  vec_type.element_type = kLiteRtElementTypeFloat32;
+  vec_type.layout = LiteRtLayout{3, false, {1, 1, kDim}, {}};
+  LiteRtRankedTensorType pos_type{};
+  pos_type.element_type = kLiteRtElementTypeInt32;
+  pos_type.layout = LiteRtLayout{1, false, {1}, {}};
+
+  HwMemoryInfoPtr emb_info = nullptr;
+  HwMemoryInfoPtr pos_info = nullptr;
+  HwMemoryInfoPtr logits_info = nullptr;
+  ASSERT_EQ(handlers->create_func(nullptr, nullptr, &vec_type, kCudaBufferType,
+                                  kVecBytes, kVecBytes, &emb_info),
+            kLiteRtStatusOk);
+  ASSERT_EQ(handlers->create_func(nullptr, nullptr, &pos_type, kCudaBufferType,
+                                  sizeof(int32_t), sizeof(int32_t), &pos_info),
+            kLiteRtStatusOk);
+  ASSERT_EQ(handlers->create_func(nullptr, nullptr, &vec_type, kCudaBufferType,
+                                  kVecBytes, kVecBytes, &logits_info),
+            kLiteRtStatusOk);
+
+  TestBuffer emb_buf{emb_info->memory_handle, vec_type, kVecBytes};
+  TestBuffer pos_buf{pos_info->memory_handle, pos_type, sizeof(int32_t)};
+  TestBuffer logits_buf{logits_info->memory_handle, vec_type, kVecBytes};
+
+  LiteRtTensorBufferHandle emb_handle = 0;
+  LiteRtTensorBufferHandle pos_handle = 0;
+  LiteRtTensorBufferHandle logits_handle = 0;
+  ASSERT_EQ(interface_->register_tensor_buffer(device_, emb_buf.handle(),
+                                               &emb_handle),
+            kLiteRtStatusOk);
+  ASSERT_EQ(interface_->register_tensor_buffer(device_, pos_buf.handle(),
+                                               &pos_handle),
+            kLiteRtStatusOk);
+  ASSERT_EQ(interface_->register_tensor_buffer(device_, logits_buf.handle(),
+                                               &logits_handle),
+            kLiteRtStatusOk);
+
+  LiteRtDispatchNvidiaGreedySampler greedy = nullptr;
+  LiteRtDispatchNvidiaTopKCandidates topk = nullptr;
+  ASSERT_EQ(LiteRtDispatchNvidiaGreedySamplerCreate(&greedy), kLiteRtStatusOk);
+  ASSERT_EQ(LiteRtDispatchNvidiaTopKCandidatesCreate(&topk), kLiteRtStatusOk);
+
+  auto write_inputs = [&](int token, int32_t position) {
+    void* host = nullptr;
+    ASSERT_EQ(
+        handlers->lock_func(emb_info, kLiteRtTensorBufferLockModeWrite, &host),
+        kLiteRtStatusOk);
+    auto* emb = static_cast<float*>(host);
+    std::fill_n(emb, kDim, 0.0f);
+    emb[(token + 1) % kDim] = 7.0f;
+    ASSERT_EQ(handlers->unlock_func(emb_info), kLiteRtStatusOk);
+
+    ASSERT_EQ(
+        handlers->lock_func(pos_info, kLiteRtTensorBufferLockModeWrite, &host),
+        kLiteRtStatusOk);
+    *static_cast<int32_t*>(host) = position;
+    ASSERT_EQ(handlers->unlock_func(pos_info), kLiteRtStatusOk);
+  };
+
+  auto check_step_logits = [&](const float* host_logits, int expected_token,
+                               int32_t position) {
+    for (int c = 0; c < kDim; ++c) {
+      const float expected =
+          static_cast<float>(position) + (c == expected_token ? 7.0f : 0.0f);
+      EXPECT_FLOAT_EQ(host_logits[c], expected)
+          << "pos=" << position << " c=" << c;
+    }
+  };
+
+  bool table_registered = false;
+  auto run_scenario = [&](bool lazy_logits, bool exercise_host_locks,
+                          std::vector<std::vector<float>>* captured_logits,
+                          std::string* teardown_log) {
+    ScopedEnvironment lazy_env("LITERT_NVIDIA_DISPATCH_LAZY_LOGITS",
+                               lazy_logits ? "1" : "0");
+    testing::internal::CaptureStderr();
+    LiteRtDispatchInvocationContext ctx = nullptr;
+    ASSERT_EQ(CreateContext(*bytecode, "decode_lazy", &ctx, /*num_inputs=*/2),
+              kLiteRtStatusOk);
+    std::string init_log = testing::internal::GetCapturedStderr();
+    std::fputs(init_log.c_str(), stderr);
+    ASSERT_EQ(interface_->attach_input(ctx, 0, emb_handle), kLiteRtStatusOk);
+    ASSERT_EQ(interface_->attach_input(ctx, 1, pos_handle), kLiteRtStatusOk);
+    ASSERT_EQ(interface_->attach_output(ctx, 0, logits_handle),
+              kLiteRtStatusOk);
+    if (!table_registered) {
+      LiteRtDispatchNvidiaTokenTable record{};
+      record.vocab = kDim;
+      record.dim = kDim;
+      record.bits = 4;
+      record.table = table.data();
+      record.table_bytes = table.size();
+      record.table_fd = -1;
+      record.scales = scales.data();
+      record.scales_bytes = scales.size() * sizeof(float);
+      record.multiplier = 1.0f;
+      ASSERT_EQ(LiteRtDispatchNvidiaRegisterTokenTable(&record),
+                kLiteRtStatusOk);
+      table_registered = true;
+    }
+
+    bool ready = init_log.find("step feed ready") != std::string::npos;
+    int prev_token = 0;
+    int32_t pos = 0;
+    for (; pos < 120 && !ready; ++pos) {
+      write_inputs(prev_token, pos);
+      testing::internal::CaptureStderr();
+      ASSERT_EQ(interface_->invoke(ctx), kLiteRtStatusOk);
+      const std::string step_log = testing::internal::GetCapturedStderr();
+      std::fputs(step_log.c_str(), stderr);
+      int32_t sampled = -1;
+      ASSERT_EQ(LiteRtDispatchNvidiaGreedySamplerSampleBatched(
+                    greedy, logits_buf.handle(), 1, kDim, &sampled),
+                kLiteRtStatusOk);
+      ASSERT_EQ(sampled, (prev_token + 1) % kDim);
+      prev_token = sampled;
+      if (step_log.find("step feed ready") != std::string::npos) {
+        ready = true;
+      } else if (pos >= 32) {
+        usleep(5000);
+      }
+    }
+    ASSERT_TRUE(ready);
+
+    // Run 10 steady-state steps so steps ahead are in flight.
+    int miss_diag_expected_argmax = -1;
+    std::string miss_diag_log;
+    for (int s = 0; s < 10; ++s, ++pos) {
+      int input_token = prev_token;
+      if (exercise_host_locks && s == 9) {
+        // Deliberate mismatch without touching logits: exercises
+        // DiagnoseEmbeddingsMiss fetching the missed step's device snapshot.
+        input_token = (prev_token + 3) % kDim;
+      }
+      write_inputs(input_token, pos);
+      if (exercise_host_locks && s == 9) {
+        testing::internal::CaptureStderr();
+        ASSERT_EQ(interface_->invoke(ctx), kLiteRtStatusOk);
+        miss_diag_log = testing::internal::GetCapturedStderr();
+        std::fputs(miss_diag_log.c_str(), stderr);
+      } else {
+        ASSERT_EQ(interface_->invoke(ctx), kLiteRtStatusOk);
+      }
+      int32_t sampled = -1;
+      ASSERT_EQ(LiteRtDispatchNvidiaGreedySamplerSampleBatched(
+                    greedy, logits_buf.handle(), 1, kDim, &sampled),
+                kLiteRtStatusOk);
+      const int expected = (input_token + 1) % kDim;
+      ASSERT_EQ(sampled, expected);
+      if (exercise_host_locks && s == 8) {
+        miss_diag_expected_argmax = expected;
+      }
+
+      if (exercise_host_locks && s >= 3 && s < 6) {
+        // Host Read lock with 2 steps ahead in flight must see this step's
+        // logits, not a step ahead's overwritten live buffer.
+        void* host = nullptr;
+        ASSERT_EQ(handlers->lock_func(logits_info,
+                                      kLiteRtTensorBufferLockModeRead, &host),
+                  kLiteRtStatusOk);
+        const auto* vals = static_cast<const float*>(host);
+        check_step_logits(vals, expected, pos);
+        if (captured_logits != nullptr) {
+          captured_logits->emplace_back(vals, vals + kDim);
+        }
+        ASSERT_EQ(handlers->unlock_func(logits_info), kLiteRtStatusOk);
+      }
+
+      if (exercise_host_locks && s == 4) {
+        // Non-matching k forces UploadHostCopy D2D restore from snapshot.
+        std::array<int32_t, 4> ids{};
+        std::array<float, 4> vals{};
+        int32_t flag = 0;
+        ASSERT_EQ(LiteRtDispatchNvidiaTopKCandidatesSelect(
+                      topk, logits_buf.handle(), 1, kDim, 4, ids.data(),
+                      vals.data(), &flag),
+                  kLiteRtStatusOk);
+        EXPECT_EQ(ids[0], expected);
+        EXPECT_FLOAT_EQ(vals[0], static_cast<float>(pos) + 7.0f);
+        EXPECT_EQ(flag, 0);
+      }
+
+      if (exercise_host_locks && s == 6) {
+        // ReadWrite lock + host write wins over snapshot and handoff, and the
+        // resulting token change triggers an embeddings miss + recovery on the
+        // next step.
+        void* host = nullptr;
+        ASSERT_EQ(handlers->lock_func(
+                      logits_info, kLiteRtTensorBufferLockModeReadWrite, &host),
+                  kLiteRtStatusOk);
+        auto* vals = static_cast<float*>(host);
+        check_step_logits(vals, expected, pos);
+        const int override_token = (expected + 7) % kDim;
+        vals[override_token] = 999.0f;
+        ASSERT_EQ(handlers->unlock_func(logits_info), kLiteRtStatusOk);
+
+        int32_t overridden = -1;
+        ASSERT_EQ(LiteRtDispatchNvidiaGreedySamplerSampleBatched(
+                      greedy, logits_buf.handle(), 1, kDim, &overridden),
+                  kLiteRtStatusOk);
+        EXPECT_EQ(overridden, override_token);
+        prev_token = overridden;
+        continue;
+      }
+
+      prev_token = sampled;
+    }
+    if (exercise_host_locks) {
+      ASSERT_GE(miss_diag_expected_argmax, 0);
+      EXPECT_NE(miss_diag_log.find("has first-maximum argmax " +
+                                   std::to_string(miss_diag_expected_argmax)),
+                std::string::npos)
+          << miss_diag_log;
+    }
+
+    testing::internal::CaptureStderr();
+    ASSERT_EQ(interface_->invocation_context_destroy(ctx), kLiteRtStatusOk);
+    *teardown_log = testing::internal::GetCapturedStderr();
+    std::fputs(teardown_log->c_str(), stderr);
+    contexts_.erase(std::remove(contexts_.begin(), contexts_.end(), ctx),
+                    contexts_.end());
+  };
+
+  // 1. Steady-state NVIDIA sampler (no host lock of logits): 0 downloads.
+  std::string steady_log;
+  run_scenario(/*lazy_logits=*/true, /*exercise_host_locks=*/false, nullptr,
+               &steady_log);
+  ASSERT_FALSE(HasFatalFailure());
+  EXPECT_NE(steady_log.find(
+                "lazy logits on (0 logits downloads, 0 logits host reads)"),
+            std::string::npos)
+      << steady_log;
+
+  // 2. Host Read / ReadWrite locks + D2D restore + miss recovery: lazy matches
+  //    legacy prefetch (=0) bit-for-bit and downloads == host reads (4).
+  std::vector<std::vector<float>> lazy_reads;
+  std::vector<std::vector<float>> legacy_reads;
+  std::string lazy_log;
+  std::string legacy_log;
+  run_scenario(/*lazy_logits=*/true, /*exercise_host_locks=*/true, &lazy_reads,
+               &lazy_log);
+  ASSERT_FALSE(HasFatalFailure());
+  run_scenario(/*lazy_logits=*/false, /*exercise_host_locks=*/true,
+               &legacy_reads, &legacy_log);
+  ASSERT_FALSE(HasFatalFailure());
+  EXPECT_EQ(lazy_reads, legacy_reads);
+  EXPECT_NE(
+      lazy_log.find("lazy logits on (4 logits downloads, 4 logits host reads)"),
+      std::string::npos)
+      << lazy_log;
+  EXPECT_NE(legacy_log.find("lazy logits off ("), std::string::npos)
+      << legacy_log;
+
+  LiteRtDispatchNvidiaTopKCandidatesDestroy(topk);
+  LiteRtDispatchNvidiaGreedySamplerDestroy(greedy);
+  EXPECT_EQ(interface_->unregister_tensor_buffer(device_, emb_handle),
+            kLiteRtStatusOk);
+  EXPECT_EQ(interface_->unregister_tensor_buffer(device_, pos_handle),
+            kLiteRtStatusOk);
+  EXPECT_EQ(interface_->unregister_tensor_buffer(device_, logits_handle),
+            kLiteRtStatusOk);
+  EXPECT_EQ(handlers->destroy_func(emb_info), kLiteRtStatusOk);
+  EXPECT_EQ(handlers->destroy_func(pos_info), kLiteRtStatusOk);
+  EXPECT_EQ(handlers->destroy_func(logits_info), kLiteRtStatusOk);
 }
 
 }  // namespace

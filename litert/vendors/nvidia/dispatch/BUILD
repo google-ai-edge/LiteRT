@@ -348,6 +348,7 @@ litert_dispatch_api(
     hdrs = [
         "fused_topk_registry.h",
         "in_place_state.h",
+        "logits_snapshot.h",
         "tensor_buffer_layout.h",
         "tensor_buffer_view.h",
         "//litert/vendors/c:litert_dispatch.h",
@@ -465,6 +466,18 @@ cc_test(
     srcs = [
         "fused_topk_registry.h",
         "fused_topk_registry_test.cc",
+    ],
+    deps = [
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# Device logits snapshot buffer-coherence state machine: needs no GPU.
+cc_test(
+    name = "logits_snapshot_test",
+    srcs = [
+        "logits_snapshot.h",
+        "logits_snapshot_test.cc",
     ],
     deps = [
         "@com_google_googletest//:gtest_main",
