@@ -743,7 +743,8 @@ inline constexpr int32_t kMoeStageMaxSlots = 64;
 inline constexpr int32_t kMoeStageMaxRows = 8;
 inline constexpr int32_t kMoeDefaultStageRows = 5;
 inline constexpr int64_t kMoeDefaultPromoteHeadroomMb = 512;
-inline constexpr int32_t kMoePrefetchMinHosted = 3;
+inline constexpr int64_t kMoeDefaultAllDeviceFreeMb = 96;
+inline constexpr int32_t kMoePrefetchMinHosted = 1;
 inline constexpr int64_t kMoeDefaultPostAllocExtraMb = 768;
 inline constexpr uint64_t kMoeHostPinnedMarginBytes = uint64_t{1} << 30;
 inline constexpr uint64_t kMoePostAllocEstimateBiasBytes = uint64_t{256} << 20;
@@ -801,14 +802,13 @@ inline constexpr uint64_t MoePostAllocEstimateBytes(uint64_t hint_bytes,
 }
 
 // The pinned host bytes the arenas may take by default, from the physical
-// memory: a quarter of it less 1 GiB (an eighth where a quarter is 1 GiB or
-// less); 0 (unlimited) for 0.
+// memory: half of it less 1 GiB (a quarter where half is 1 GiB or less); 0
+// (unlimited) for 0.
 inline constexpr uint64_t MoeHostPinnedAutoBudgetBytes(
     uint64_t physical_ram_bytes) {
-  const uint64_t quarter = physical_ram_bytes / 4u;
-  return quarter > kMoeHostPinnedMarginBytes
-             ? quarter - kMoeHostPinnedMarginBytes
-             : physical_ram_bytes / 8u;
+  const uint64_t half = physical_ram_bytes / 2u;
+  return half > kMoeHostPinnedMarginBytes ? half - kMoeHostPinnedMarginBytes
+                                          : physical_ram_bytes / 4u;
 }
 
 // One arena of an offload plan (PlanMoeOffload).
@@ -834,6 +834,10 @@ struct MoeOffloadBudget {
   uint64_t reserve_bytes = 0;  // stays free after the plan
   // How far the host budget may lower the reserve (<= reserve_bytes).
   uint64_t floor_reserve_bytes = 0;
+  // First run: if every movable arena fits the device with at least this many
+  // bytes free and no arena of the batch stays hosted, promote all and drop
+  // every buffer (0: off; the load plan leaves it 0).
+  uint64_t all_device_floor_bytes = 0;
   // First run: the granule-rounded device bytes the movable arenas hold now
   // and the plan decides again (stages, pinned pieces, the shared prefetch
   // buffer if only they use it).
@@ -932,12 +936,16 @@ inline void SpreadOffload(const std::vector<MoeOffloadArena>& arenas,
 // of the highest tier that fits and keeps the hosted arenas within the host
 // budget. When none does at `reserve_bytes`, the reserve is lowered, a
 // granule at a time and no further than `floor_reserve_bytes`, to the highest
-// one at which tier 2, else tier 0, does; failing that the plan is tier 0 at
-// the floor with host_budget_met false. What the capacity has left is given
-// to the stages as slots, evenly.
+// one at which tier 2, else tier 0, does; failing that the plan is the first
+// valid of tiers 2, 1 and 0 at the floor with host_budget_met false. What the
+// capacity has left is given to the stages as slots, evenly.
 //
 // `force` skips the search: kHost hosts every movable arena with stages of
 // pref_slots and the prefetch buffer, kDevice places them all on the device.
+// Without `force`, if `all_device_floor_bytes` is nonzero (<= reserve_bytes),
+// every movable arena fits the device with at least that many bytes free, and
+// no arena stays hosted, all arenas are placed on the device with no buffers
+// and `reserve_used = all_device_floor_bytes`.
 inline MoeOffloadPlan PlanMoeOffload(
     const MoeOffloadBudget& budget, MoePlacementForce force,
     const std::vector<MoeOffloadArena>& arenas) {
@@ -1126,6 +1134,38 @@ inline MoeOffloadPlan PlanMoeOffload(
     return plan;
   }
 
+  if (budget.all_device_floor_bytes > 0 &&
+      budget.all_device_floor_bytes <= budget.reserve_bytes) {
+    bool any_movable = false;
+    bool stays_hosted = false;
+    detail::U128 all_device_128{0, 0};
+    for (size_t i = 0; i < n; ++i) {
+      if (movable(i)) {
+        any_movable = true;
+        all_device_128 = detail::U128::Add(
+            all_device_128,
+            detail::RoundUp128(arenas[i].device_bytes, budget.granule_bytes));
+      } else if (arenas[i].on_device == 0) {
+        stays_hosted = true;
+        break;
+      }
+    }
+    const detail::U128 avail_128 = detail::U128::AddU64(
+        detail::U128::FromU64(budget.free_bytes), budget.released_bytes);
+    const detail::U128 need_128 =
+        detail::U128::AddU64(all_device_128, budget.all_device_floor_bytes);
+    if (any_movable && !stays_hosted && need_128 <= avail_128) {
+      finish(std::vector<uint8_t>(n, uint8_t{1}), /*tier=*/3,
+             /*with_prefetch=*/false, budget.all_device_floor_bytes,
+             /*give_surplus=*/false);
+      plan.exact = true;
+      plan.pinned_ok = true;
+      plan.host_budget_met = budget.host_budget_bytes == 0 ||
+                             plan.host_bytes <= budget.host_budget_bytes;
+      return plan;
+    }
+  }
+
   const auto finish_candidate = [&](const Candidate& candidate, int32_t tier,
                                     uint64_t reserve) {
     finish(candidate.placement.on_device, tier, candidate.with_prefetch,
@@ -1179,8 +1219,14 @@ inline MoeOffloadPlan PlanMoeOffload(
   }
   const uint64_t floor_reserve =
       std::min(budget.floor_reserve_bytes, budget.reserve_bytes);
-  finish_candidate(plan_tier(0, floor_reserve), 0, floor_reserve);
-  plan.host_budget_met = false;
+  for (const int32_t tier : {2, 1, 0}) {
+    const Candidate candidate = plan_tier(tier, floor_reserve);
+    if (candidate.valid) {
+      finish_candidate(candidate, tier, floor_reserve);
+      plan.host_budget_met = false;
+      return plan;
+    }
+  }
   return plan;
 }
 

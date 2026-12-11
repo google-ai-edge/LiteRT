@@ -1625,7 +1625,157 @@ TEST(MoeOffloadPlanTest, Gemma26BLoadVectors) {
   }
 }
 
+TEST(MoeOffloadPlanTest, Gemma26B16GbRamVectors) {
+  const std::vector<MoeOffloadArena> arenas = VectorArenas(0, 30);
+  const uint64_t budget_16gb = 7205363712ull;
+  ASSERT_EQ(MoeHostPinnedAutoBudgetBytes(16558211072ull), budget_16gb);
+  const uint64_t old_budget = 3065810944ull;
+  const uint64_t extra = MoePlacementMbToBytes(kMoeDefaultPostAllocExtraMb);
+  const auto device_load_budget =
+      [extra](uint64_t free_mib, uint64_t device_hint_mib, uint64_t host_budget,
+              bool use_reserve_as_floor, uint64_t floor_mib = 512) {
+        MoeOffloadBudget budget;
+        budget.free_bytes = free_mib * kMiB;
+        budget.reserve_bytes = MoePostAllocEstimateBytes(
+            device_hint_mib * kMiB, /*device_bytes=*/true, extra);
+        budget.floor_reserve_bytes =
+            use_reserve_as_floor ? budget.reserve_bytes : floor_mib * kMiB;
+        budget.granule_bytes = kVectorGranule;
+        budget.host_budget_bytes = host_budget;
+        budget.prefetch_min_hosted = 1;
+        return budget;
+      };
+  {
+    // V-64k: free 14,019 MiB, device hint 1,557 MiB -> R = 2,775.625 MiB.
+    const MoeOffloadBudget budget =
+        device_load_budget(14019, 1557, budget_16gb, true);
+    ASSERT_EQ(budget.reserve_bytes, 2775 * kMiB + 5 * kMiB / 8);
+    const MoeOffloadPlan plan =
+        PlanMoeOffload(budget, MoePlacementForce::kNone, arenas);
+    EXPECT_EQ(plan.tier, 3);
+    EXPECT_EQ(CountOnDevice(plan), 25);
+    ExpectPrefixPlan(plan, 25, 55);
+    EXPECT_EQ(plan.prefetch_bytes, kVectorArenaBytes);
+    EXPECT_EQ(plan.free_after, 2781 * kMiB);
+    EXPECT_EQ(plan.reserve_used, budget.reserve_bytes);
+    EXPECT_TRUE(plan.host_budget_met);
+    EXPECT_TRUE(plan.pinned_ok);
+    EXPECT_TRUE(plan.exact);
+  }
+  {
+    // V-128k: free 14,019 MiB, device hint 2,901 MiB -> R = 4,287.625 MiB.
+    const MoeOffloadBudget budget =
+        device_load_budget(14019, 2901, budget_16gb, true);
+    ASSERT_EQ(budget.reserve_bytes, 4287 * kMiB + 5 * kMiB / 8);
+    const MoeOffloadPlan plan =
+        PlanMoeOffload(budget, MoePlacementForce::kNone, arenas);
+    EXPECT_EQ(plan.tier, 3);
+    EXPECT_EQ(CountOnDevice(plan), 20);
+    ExpectPrefixPlan(plan, 20, 41);
+    EXPECT_EQ(plan.prefetch_bytes, kVectorArenaBytes);
+    EXPECT_EQ(plan.host_bytes, 10 * kVectorArenaBytes);
+    EXPECT_EQ(plan.free_after, 4321 * kMiB);
+    EXPECT_EQ(plan.reserve_used, budget.reserve_bytes);
+    EXPECT_TRUE(plan.host_budget_met);
+  }
+  {
+    // V-256k: free 14,019 MiB, device hint 5,589 MiB -> R = 7,311.625 MiB.
+    const MoeOffloadBudget budget =
+        device_load_budget(14019, 5589, budget_16gb, true);
+    ASSERT_EQ(budget.reserve_bytes, 7311 * kMiB + 5 * kMiB / 8);
+    const MoeOffloadPlan plan =
+        PlanMoeOffload(budget, MoePlacementForce::kNone, arenas);
+    EXPECT_EQ(plan.tier, 2);
+    EXPECT_EQ(CountOnDevice(plan), 14);
+    ExpectPrefixPlan(plan, 14, 11);
+    EXPECT_EQ(plan.prefetch_bytes, kVectorArenaBytes);
+    EXPECT_EQ(plan.host_bytes, 16 * kVectorArenaBytes);
+    EXPECT_EQ(plan.free_after, 7345 * kMiB);
+    EXPECT_EQ(plan.reserve_used, budget.reserve_bytes);
+    EXPECT_TRUE(plan.host_budget_met);
+  }
+  {
+    // V-256k-small-budget: same reserve and floor with the old 2.9 GiB budget;
+    // the reserve is kept, the plan is staged (same as V-256k), not met.
+    const MoeOffloadBudget budget =
+        device_load_budget(14019, 5589, old_budget, true);
+    const MoeOffloadPlan plan =
+        PlanMoeOffload(budget, MoePlacementForce::kNone, arenas);
+    EXPECT_EQ(plan.tier, 2);
+    EXPECT_EQ(CountOnDevice(plan), 14);
+    ExpectPrefixPlan(plan, 14, 11);
+    EXPECT_EQ(plan.prefetch_bytes, kVectorArenaBytes);
+    EXPECT_EQ(plan.host_bytes, 16 * kVectorArenaBytes);
+    EXPECT_EQ(plan.free_after, 7345 * kMiB);
+    EXPECT_EQ(plan.reserve_used, budget.reserve_bytes);
+    EXPECT_FALSE(plan.host_budget_met);
+  }
+  {
+    // V-256k-drop-1.1: same old budget with the old 512 MiB floor reproduces
+    // the Drop 1.1 over-aggressive reserve lowering (the floor is what
+    // protects).
+    const MoeOffloadBudget budget =
+        device_load_budget(14019, 5589, old_budget, false, 512);
+    const MoeOffloadPlan plan =
+        PlanMoeOffload(budget, MoePlacementForce::kNone, arenas);
+    EXPECT_EQ(plan.tier, 2);
+    EXPECT_EQ(CountOnDevice(plan), 23);
+    ExpectPrefixPlan(plan, 23, 8);
+    EXPECT_EQ(plan.prefetch_bytes, kVectorArenaBytes);
+    EXPECT_EQ(plan.reserve_used, 4214 * kMiB);
+    EXPECT_EQ(plan.free_after, 4215 * kMiB);
+    EXPECT_TRUE(plan.host_budget_met);
+  }
+  {
+    // V1-256k: model-bytes hint 10,909 MiB at free 14,013 MiB, floor from
+    // half the hint as device bytes (7,160.3125 MiB).
+    MoeOffloadBudget budget = VectorLoadBudget(10909, budget_16gb);
+    const uint64_t model_floor = MoePostAllocEstimateBytes(
+        (10909 * kMiB) / 2, /*device_bytes=*/true, extra);
+    ASSERT_EQ(model_floor, 7160 * kMiB + 5 * kMiB / 16);
+    budget.floor_reserve_bytes = model_floor;
+    const MoeOffloadPlan plan =
+        PlanMoeOffload(budget, MoePlacementForce::kNone, arenas);
+    EXPECT_EQ(plan.tier, 2);
+    EXPECT_EQ(CountOnDevice(plan), 13);
+    ExpectPrefixPlan(plan, 13, 8);
+    EXPECT_EQ(plan.prefetch_bytes, kVectorArenaBytes);
+    EXPECT_EQ(plan.reserve_used, 7828 * kMiB + 5 * kMiB / 16);
+    EXPECT_EQ(plan.free_after, 7829 * kMiB);
+    EXPECT_TRUE(plan.host_budget_met);
+  }
+  {
+    // V1-256k-small-budget: same model-hint floor with the old 2.9 GiB budget
+    // stops at the floor in tier 2 instead of collapsing the reserve.
+    MoeOffloadBudget budget = VectorLoadBudget(10909, old_budget);
+    const uint64_t model_floor = MoePostAllocEstimateBytes(
+        (10909 * kMiB) / 2, /*device_bytes=*/true, extra);
+    budget.floor_reserve_bytes = model_floor;
+    const MoeOffloadPlan plan =
+        PlanMoeOffload(budget, MoePlacementForce::kNone, arenas);
+    EXPECT_EQ(plan.tier, 2);
+    EXPECT_EQ(CountOnDevice(plan), 14);
+    ExpectPrefixPlan(plan, 14, 14);
+    EXPECT_EQ(plan.prefetch_bytes, kVectorArenaBytes);
+    EXPECT_EQ(plan.reserve_used, model_floor);
+    EXPECT_EQ(plan.free_after, 7179 * kMiB);
+    EXPECT_FALSE(plan.host_budget_met);
+  }
+}
+
 TEST(MoeOffloadPlanTest, Gemma26BFirstRunVectors) {
+  const auto released_mib_for = [](int hosted, int32_t slots,
+                                   bool buffer_held) -> uint64_t {
+    const MoeOffloadArena a = VectorArena();
+    const uint64_t per_arena =
+        MoePlacementRoundUp(a.pinned_bytes, kVectorGranule) +
+        MoePlacementRoundUp(a.stage_bytes[slots], kVectorGranule);
+    const uint64_t total =
+        static_cast<uint64_t>(hosted) * per_arena +
+        (buffer_held ? MoePlacementRoundUp(a.prefetch_bytes, kVectorGranule)
+                     : uint64_t{0});
+    return total / kMiB;
+  };
   {
     // 128k context: 14 hosted arenas, 3330 MiB free, 1014 MiB held by their
     // stages, tails and the prefetch buffer.
@@ -1652,16 +1802,18 @@ TEST(MoeOffloadPlanTest, Gemma26BFirstRunVectors) {
     EXPECT_EQ(plan.free_after, 516 * kMiB);
   }
   {
-    // 64k context: 8 hosted arenas, of which 2 stay hosted: fewer than the
-    // prefetch buffer is worth, so they get none.
+    // F-64k: 8 hosted arenas @ 45 slots, buffer held, 1704 MiB free -> with
+    // prefetch_min_hosted = 1, 4 promoted and 4 stay hosted @ 60 slots with
+    // the prefetch buffer.
+    ASSERT_EQ(released_mib_for(8, 45, true), 1566u);
     const MoeOffloadPlan plan =
         PlanMoeOffload(VectorFirstRunBudget(1704, 1566),
                        MoePlacementForce::kNone, VectorArenas(22, 8));
     EXPECT_EQ(plan.tier, 3);
-    EXPECT_EQ(CountOnDevice(plan), 22 + 6);
-    ExpectPrefixPlan(plan, 22 + 6, 57);
-    EXPECT_EQ(plan.prefetch_bytes, 0u);
-    EXPECT_EQ(plan.free_after, 514 * kMiB);
+    EXPECT_EQ(CountOnDevice(plan), 22 + 4);
+    ExpectPrefixPlan(plan, 22 + 4, 60);
+    EXPECT_EQ(plan.prefetch_bytes, kVectorArenaBytes);
+    EXPECT_EQ(plan.free_after, 512 * kMiB);
   }
   {
     // 128k context with stages sized for one row.
@@ -1684,6 +1836,133 @@ TEST(MoeOffloadPlanTest, Gemma26BFirstRunVectors) {
     ExpectPrefixPlan(plan, 13, 11);
     EXPECT_EQ(plan.prefetch_bytes, 0u);
     EXPECT_EQ(plan.free_after, 562 * kMiB);
+  }
+  {
+    // D-64k: 5 movable @ 55 slots, buffer held, free 823 MiB.
+    const uint64_t released = released_mib_for(5, 55, true);
+    ASSERT_EQ(released, 1288u);
+    const MoeOffloadPlan plan =
+        PlanMoeOffload(VectorFirstRunBudget(823, released),
+                       MoePlacementForce::kNone, VectorArenas(25, 5));
+    EXPECT_EQ(plan.tier, 3);
+    EXPECT_EQ(CountOnDevice(plan), 25 + 2);
+    ExpectPrefixPlan(plan, 25 + 2, 41);
+    EXPECT_EQ(plan.prefetch_bytes, kVectorArenaBytes);
+    EXPECT_EQ(plan.free_after, 515 * kMiB);
+
+    // D-64k with prefetch_min_hosted = 3 restores the Drop 1.1 first run.
+    MoeOffloadBudget min3 = VectorFirstRunBudget(823, released);
+    min3.prefetch_min_hosted = 3;
+    const MoeOffloadPlan drop11 =
+        PlanMoeOffload(min3, MoePlacementForce::kNone, VectorArenas(25, 5));
+    EXPECT_EQ(drop11.tier, 3);
+    EXPECT_EQ(CountOnDevice(drop11), 25 + 3);
+    ExpectPrefixPlan(drop11, 25 + 3, 63);
+    EXPECT_EQ(drop11.prefetch_bytes, 0u);
+    EXPECT_EQ(drop11.free_after, 513 * kMiB);
+
+    // D-64k with all-device completion floor 96 MiB promotes all 5 movable
+    // arenas and drops every buffer (121 MiB free in 2 MiB planner units).
+    MoeOffloadBudget all_dev_96 = VectorFirstRunBudget(823, released);
+    all_dev_96.all_device_floor_bytes =
+        MoePlacementMbToBytes(kMoeDefaultAllDeviceFreeMb);
+    ASSERT_EQ(all_dev_96.all_device_floor_bytes, 96 * kMiB);
+    const MoeOffloadPlan complete = PlanMoeOffload(
+        all_dev_96, MoePlacementForce::kNone, VectorArenas(25, 5));
+    EXPECT_EQ(complete.tier, 3);
+    EXPECT_EQ(CountOnDevice(complete), 30);
+    ExpectPrefixPlan(complete, 30, 0);
+    EXPECT_EQ(complete.prefetch_bytes, 0u);
+    EXPECT_EQ(complete.buffer_bytes, 0u);
+    EXPECT_EQ(complete.device_bytes, 5 * 398 * kMiB);
+    EXPECT_EQ(complete.host_bytes, 0u);
+    EXPECT_EQ(complete.free_after, 121 * kMiB);
+    EXPECT_EQ(complete.reserve_used, 96 * kMiB);
+    EXPECT_TRUE(complete.host_budget_met);
+    EXPECT_TRUE(complete.pinned_ok);
+
+    // D-64k with all-device floor 128 MiB (> 121 MiB) stays on the 512 MiB
+    // ladder (2 promoted, 3 hosted @ 41, prefetch on, 515 MiB free).
+    MoeOffloadBudget all_dev_128 = VectorFirstRunBudget(823, released);
+    all_dev_128.all_device_floor_bytes = 128 * kMiB;
+    const MoeOffloadPlan ladder = PlanMoeOffload(
+        all_dev_128, MoePlacementForce::kNone, VectorArenas(25, 5));
+    EXPECT_EQ(ladder.tier, 3);
+    EXPECT_EQ(CountOnDevice(ladder), 25 + 2);
+    ExpectPrefixPlan(ladder, 25 + 2, 41);
+    EXPECT_EQ(ladder.prefetch_bytes, kVectorArenaBytes);
+    EXPECT_EQ(ladder.free_after, 515 * kMiB);
+    EXPECT_EQ(ladder.reserve_used, 512 * kMiB);
+
+    // An unmovable hosted arena disables all-device completion (512 MiB
+    // headroom holds whenever any arena stays hosted).
+    std::vector<MoeOffloadArena> with_unmovable = VectorArenas(25, 5);
+    with_unmovable.back().movable = 0;
+    const MoeOffloadPlan blocked =
+        PlanMoeOffload(all_dev_96, MoePlacementForce::kNone, with_unmovable);
+    EXPECT_EQ(blocked.reserve_used, 512 * kMiB);
+    EXPECT_EQ(blocked.on_device.back(), 0u);
+  }
+  {
+    // D-128k: 10 movable @ 41 slots, buffer held, free 1,017 MiB.
+    const uint64_t released = released_mib_for(10, 41, true);
+    ASSERT_EQ(released, 1738u);
+    const MoeOffloadPlan plan =
+        PlanMoeOffload(VectorFirstRunBudget(1017, released),
+                       MoePlacementForce::kNone, VectorArenas(20, 10));
+    EXPECT_EQ(plan.tier, 3);
+    EXPECT_EQ(CountOnDevice(plan), 20 + 1);
+    ExpectPrefixPlan(plan, 20 + 1, 49);
+    EXPECT_EQ(plan.prefetch_bytes, kVectorArenaBytes);
+    EXPECT_EQ(plan.free_after, 519 * kMiB);
+
+    // All-device floor 96 MiB does not change D-128k.
+    MoeOffloadBudget with_floor = VectorFirstRunBudget(1017, released);
+    with_floor.all_device_floor_bytes = 96 * kMiB;
+    const MoeOffloadPlan same = PlanMoeOffload(
+        with_floor, MoePlacementForce::kNone, VectorArenas(20, 10));
+    EXPECT_EQ(same.on_device, plan.on_device);
+    EXPECT_EQ(same.stage_slots, plan.stage_slots);
+    EXPECT_EQ(same.prefetch_bytes, plan.prefetch_bytes);
+    EXPECT_EQ(same.free_after, plan.free_after);
+    EXPECT_EQ(same.reserve_used, 512 * kMiB);
+  }
+  {
+    // D-128k-drop-1.1: 7 movable @ 23 slots, no buffer, free 1,001 MiB.
+    const uint64_t released = released_mib_for(7, 23, false);
+    ASSERT_EQ(released, 560u);
+    const MoeOffloadPlan plan =
+        PlanMoeOffload(VectorFirstRunBudget(1001, released),
+                       MoePlacementForce::kNone, VectorArenas(23, 7));
+    EXPECT_EQ(plan.tier, 2);
+    EXPECT_EQ(CountOnDevice(plan), 23 + 1);
+    ExpectPrefixPlan(plan, 23 + 1, 10);
+    EXPECT_EQ(plan.prefetch_bytes, kVectorArenaBytes);
+    EXPECT_EQ(plan.free_after, 513 * kMiB);
+  }
+  {
+    // D-256k: 16 movable @ 11 slots, buffer held, free 1,351 MiB.
+    const uint64_t released = released_mib_for(16, 11, true);
+    ASSERT_EQ(released, 1102u);
+    const MoeOffloadPlan plan =
+        PlanMoeOffload(VectorFirstRunBudget(1351, released),
+                       MoePlacementForce::kNone, VectorArenas(14, 16));
+    EXPECT_EQ(plan.tier, 2);
+    EXPECT_EQ(CountOnDevice(plan), 14 + 2);
+    ExpectPrefixPlan(plan, 14 + 2, 13);
+    EXPECT_EQ(plan.prefetch_bytes, kVectorArenaBytes);
+    EXPECT_EQ(plan.free_after, 559 * kMiB);
+
+    // All-device floor 96 MiB does not change D-256k.
+    MoeOffloadBudget with_floor = VectorFirstRunBudget(1351, released);
+    with_floor.all_device_floor_bytes = 96 * kMiB;
+    const MoeOffloadPlan same = PlanMoeOffload(
+        with_floor, MoePlacementForce::kNone, VectorArenas(14, 16));
+    EXPECT_EQ(same.on_device, plan.on_device);
+    EXPECT_EQ(same.stage_slots, plan.stage_slots);
+    EXPECT_EQ(same.prefetch_bytes, plan.prefetch_bytes);
+    EXPECT_EQ(same.free_after, plan.free_after);
+    EXPECT_EQ(same.reserve_used, 512 * kMiB);
   }
 }
 
@@ -1949,18 +2228,64 @@ TEST(MoeOffloadPlanTest, HostBudgetRepair) {
   }
   {
     // Host bytes outside the plan count: with 100 MiB of them no arena may
-    // be hosted, and four do not fit the device even at the floor.
+    // be hosted, and four do not fit the device even at the floor; the last
+    // resort picks the first valid of tiers 2, 1, 0 at the floor (tier 2).
     MoeOffloadBudget budget = SmallBudget(410, 200);
     budget.floor_reserve_bytes = 20 * kMiB;
     budget.host_budget_bytes = 150 * kMiB;
     budget.host_used_bytes = 100 * kMiB;
     const MoeOffloadPlan plan =
         PlanMoeOffload(budget, MoePlacementForce::kNone, arenas);
-    EXPECT_EQ(plan.tier, 0);
+    EXPECT_EQ(plan.tier, 2);
     EXPECT_FALSE(plan.host_budget_met);
     EXPECT_EQ(plan.reserve_used, 20 * kMiB);
-    EXPECT_EQ(plan.on_device, (std::vector<uint8_t>{1, 1, 1, 0}));
-    EXPECT_EQ(plan.host_bytes, 200 * kMiB);
+    EXPECT_EQ(plan.on_device, (std::vector<uint8_t>{1, 1, 0, 0}));
+    EXPECT_EQ(plan.stage_slots, (std::vector<int32_t>{0, 0, 16, 16}));
+    EXPECT_EQ(plan.prefetch_bytes, 100 * kMiB);
+    EXPECT_EQ(plan.host_bytes, 300 * kMiB);
+  }
+  {
+    // floor == reserve: no reserve lowering; last resort takes the first valid
+    // of tiers 2, 1, 0 at the floor with host_budget_met false.
+    {
+      MoeOffloadBudget budget = SmallBudget(250, 100);
+      budget.host_budget_bytes = 250 * kMiB;
+      const MoeOffloadPlan plan =
+          PlanMoeOffload(budget, MoePlacementForce::kNone, arenas);
+      EXPECT_EQ(plan.tier, 2);
+      EXPECT_FALSE(plan.host_budget_met);
+      EXPECT_EQ(plan.reserve_used, 100 * kMiB);
+      EXPECT_EQ(CountOnDevice(plan), 0);
+      EXPECT_EQ(plan.stage_slots, (std::vector<int32_t>{4, 4, 4, 4}));
+      EXPECT_EQ(plan.prefetch_bytes, 100 * kMiB);
+      EXPECT_EQ(plan.host_bytes, 400 * kMiB);
+      EXPECT_EQ(plan.free_after, 102 * kMiB);
+    }
+    {
+      MoeOffloadBudget budget = SmallBudget(200, 100);
+      budget.host_budget_bytes = 250 * kMiB;
+      const MoeOffloadPlan plan =
+          PlanMoeOffload(budget, MoePlacementForce::kNone, arenas);
+      EXPECT_EQ(plan.tier, 1);
+      EXPECT_FALSE(plan.host_budget_met);
+      EXPECT_EQ(plan.reserve_used, 100 * kMiB);
+      EXPECT_EQ(CountOnDevice(plan), 0);
+      EXPECT_EQ(plan.stage_slots, (std::vector<int32_t>{10, 10, 10, 10}));
+      EXPECT_EQ(plan.prefetch_bytes, 0u);
+      EXPECT_EQ(plan.host_bytes, 400 * kMiB);
+    }
+    {
+      MoeOffloadBudget budget = SmallBudget(120, 100);
+      budget.host_budget_bytes = 250 * kMiB;
+      const MoeOffloadPlan plan =
+          PlanMoeOffload(budget, MoePlacementForce::kNone, arenas);
+      EXPECT_EQ(plan.tier, 0);
+      EXPECT_FALSE(plan.host_budget_met);
+      EXPECT_EQ(plan.reserve_used, 100 * kMiB);
+      EXPECT_EQ(CountOnDevice(plan), 0);
+      EXPECT_EQ(plan.stage_slots, (std::vector<int32_t>{0, 0, 0, 0}));
+      EXPECT_TRUE(plan.pinned_ok);
+    }
   }
 }
 
@@ -2195,9 +2520,11 @@ TEST(MoeOffloadPlanTest, InvariantsRandomSweep) {
     const uint64_t used = device_bytes + buffer_bytes;
     EXPECT_EQ(plan.free_after, available > used ? available - used : 0);
 
-    // P1: the reserve stays free.
+    // P1: the reserve stays free and never falls below min(floor, reserve).
+    const uint64_t effective_floor =
+        std::min(budget.floor_reserve_bytes, budget.reserve_bytes);
     EXPECT_LE(plan.reserve_used, budget.reserve_bytes);
-    EXPECT_GE(plan.reserve_used, budget.floor_reserve_bytes);
+    EXPECT_GE(plan.reserve_used, effective_floor);
     // Nothing is placed past what the reserve leaves.
     if (plan.tier >= 1 || plan.pinned_ok) {
       EXPECT_GE(available, used);
@@ -2211,8 +2538,19 @@ TEST(MoeOffloadPlanTest, InvariantsRandomSweep) {
     }
     if (!plan.host_budget_met) {
       ++unmet;
-      EXPECT_EQ(plan.tier, 0);
-      EXPECT_EQ(plan.reserve_used, budget.floor_reserve_bytes);
+      EXPECT_EQ(plan.reserve_used, effective_floor);
+      // Not met implies the tier is the first valid of 2, 1, 0 at the floor.
+      MoeOffloadBudget at_floor = budget;
+      at_floor.reserve_bytes = effective_floor;
+      at_floor.floor_reserve_bytes = effective_floor;
+      at_floor.host_budget_bytes = 0;
+      const MoeOffloadPlan floor_plan =
+          PlanMoeOffload(at_floor, MoePlacementForce::kNone, arenas);
+      EXPECT_EQ(plan.tier, std::min<int32_t>(floor_plan.tier, 2));
+      if (plan.tier == floor_plan.tier) {
+        EXPECT_EQ(plan.on_device, floor_plan.on_device);
+        EXPECT_EQ(plan.stage_slots, floor_plan.stage_slots);
+      }
     }
     MoeOffloadBudget unlimited = budget;
     unlimited.host_budget_bytes = 0;
@@ -2245,6 +2583,55 @@ TEST(MoeOffloadPlanTest, InvariantsRandomSweep) {
       EXPECT_LE(more_plan.host_bytes, free_plan.host_bytes);
       if (class_count == 1) {
         EXPECT_GE(CountOnDevice(more_plan), CountOnDevice(free_plan));
+      }
+    }
+
+    // A floor above the reserve clamps to min(floor, reserve).
+    if (trial % 10 == 0 && budget.host_budget_bytes != 0) {
+      MoeOffloadBudget above = budget;
+      above.floor_reserve_bytes =
+          MoePlacementSatAdd(budget.reserve_bytes, 64 * kMiB);
+      const MoeOffloadPlan clamped =
+          PlanMoeOffload(above, MoePlacementForce::kNone, arenas);
+      EXPECT_EQ(clamped.reserve_used,
+                std::min(above.floor_reserve_bytes, above.reserve_bytes));
+      if (!clamped.host_budget_met) {
+        EXPECT_EQ(clamped.tier, std::min<int32_t>(free_plan.tier, 2));
+      }
+    }
+
+    // All-device completion invariant on first-run budgets.
+    if (first_run && trial % 4 == 0) {
+      MoeOffloadBudget all_dev = budget;
+      all_dev.all_device_floor_bytes = 96 * kMiB;
+      const MoeOffloadPlan completed =
+          PlanMoeOffload(all_dev, MoePlacementForce::kNone, arenas);
+      bool any_mov = false;
+      bool has_fixed_host = false;
+      uint64_t mov_dev_bytes = 0;
+      for (const MoeOffloadArena& a : arenas) {
+        if (a.movable != 0 && a.on_device == 0) {
+          any_mov = true;
+          mov_dev_bytes =
+              MoePlacementSatAdd(mov_dev_bytes, round_up(a.device_bytes));
+        } else if (a.on_device == 0) {
+          has_fixed_host = true;
+        }
+      }
+      const bool should_complete =
+          all_dev.all_device_floor_bytes <= all_dev.reserve_bytes && any_mov &&
+          !has_fixed_host && available >= mov_dev_bytes &&
+          available - mov_dev_bytes >= all_dev.all_device_floor_bytes;
+      if (should_complete) {
+        EXPECT_EQ(CountOnDevice(completed), static_cast<int>(arenas.size()));
+        EXPECT_EQ(completed.buffer_bytes, 0u);
+        EXPECT_EQ(completed.prefetch_bytes, 0u);
+        EXPECT_EQ(completed.reserve_used, all_dev.all_device_floor_bytes);
+        EXPECT_GE(completed.free_after, all_dev.all_device_floor_bytes);
+      } else {
+        EXPECT_EQ(completed.on_device, plan.on_device);
+        EXPECT_EQ(completed.stage_slots, plan.stage_slots);
+        EXPECT_EQ(completed.reserve_used, plan.reserve_used);
       }
     }
   }
@@ -2356,15 +2743,18 @@ TEST(MoePostAllocEstimateTest, ModelAndDeviceHints) {
 }
 
 TEST(MoeHostBudgetTest, AutoBudget) {
-  EXPECT_EQ(MoeHostPinnedAutoBudgetBytes(32 * kGiB), 7 * kGiB);
-  EXPECT_EQ(MoeHostPinnedAutoBudgetBytes(64 * kGiB), 15 * kGiB);
-  EXPECT_EQ(MoeHostPinnedAutoBudgetBytes(16 * kGiB), 3 * kGiB);
-  EXPECT_EQ(MoeHostPinnedAutoBudgetBytes(4 * kGiB), 512 * kMiB);
-  EXPECT_EQ(MoeHostPinnedAutoBudgetBytes(4 * kGiB + 4), 1u);
-  EXPECT_EQ(MoeHostPinnedAutoBudgetBytes(2 * kGiB), 256 * kMiB);
+  EXPECT_EQ(MoeHostPinnedAutoBudgetBytes(16558211072ull), 7205363712ull);
+  EXPECT_LE(17 * kVectorArenaBytes, 7205363712ull);
+  EXPECT_GT(18 * kVectorArenaBytes, 7205363712ull);
+  EXPECT_EQ(MoeHostPinnedAutoBudgetBytes(16 * kGiB), 7 * kGiB);
+  EXPECT_EQ(MoeHostPinnedAutoBudgetBytes(32 * kGiB), 15 * kGiB);
+  EXPECT_EQ(MoeHostPinnedAutoBudgetBytes(64 * kGiB), 31 * kGiB);
+  EXPECT_EQ(MoeHostPinnedAutoBudgetBytes(4 * kGiB), 1 * kGiB);
+  EXPECT_EQ(MoeHostPinnedAutoBudgetBytes(2 * kGiB), 512 * kMiB);
+  EXPECT_EQ(MoeHostPinnedAutoBudgetBytes(2 * kGiB + 2), 1u);
   EXPECT_EQ(MoeHostPinnedAutoBudgetBytes(0), 0u);
   EXPECT_EQ(MoeHostPinnedAutoBudgetBytes(kMaxU64),
-            kMaxU64 / 4 - kMoeHostPinnedMarginBytes);
+            kMaxU64 / 2 - kMoeHostPinnedMarginBytes);
 }
 
 }  // namespace
