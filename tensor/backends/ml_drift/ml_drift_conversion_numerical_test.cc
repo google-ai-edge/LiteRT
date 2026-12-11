@@ -1049,6 +1049,7 @@ TEST(MlDriftHoistedQuantizedFcTest, Int2Int4Int8AndSubnormalScalesMatchRef) {
     bool subnormal_scale;
     bool with_bias;
     bool with_softcap;
+    bool with_mul_add = false;
   };
   const Case kCases[] = {
       {"int8_subnormal_decode", Type::kI8, 1, 256, 1536, false, true, true,
@@ -1071,6 +1072,16 @@ TEST(MlDriftHoistedQuantizedFcTest, Int2Int4Int8AndSubnormalScalesMatchRef) {
        false, true},
       {"int2_block32_decode", Type::kI2, 1, 128, 128, true, false, false, false,
        false},
+      {"int4_block32_verify_stream", Type::kI4, 4, 128, 128, true, true, false,
+       false, false},
+      {"int8_block32_verify_xor", Type::kI8, 5, 128, 128, true, true, false,
+       false, false},
+      {"int2_block32_verify_affine_bias", Type::kI2, 4, 128, 128, true, false,
+       false, true, false},
+      {"int4_verify_batched_tree_wgy16", Type::kI4, 4, 64, 1024, true, true,
+       false, false, false},
+      {"int4_verify_linked_mul_add", Type::kI4, 4, 128, 128, true, true, false,
+       false, false, /*with_mul_add=*/true},
   };
 
   for (const Case& tc : kCases) {
@@ -1177,19 +1188,25 @@ TEST(MlDriftHoistedQuantizedFcTest, Int2Int4Int8AndSubnormalScalesMatchRef) {
     if (tc.with_softcap) {
       out = Mul(Tanh(Mul(out, 1.0f / 30.0f)), 30.0f);
     }
+    if (tc.with_mul_add) {
+      out = Add(Mul(out, 0.75f), 0.25f);
+    }
 
     ASSERT_THAT(bridge.BuildGraph({TensorHandle(x)}, {TensorHandle(out)}),
                 IsOk());
     ASSERT_FALSE(bridge.last_node_names().empty());
     if (precision == ml_drift::CalculationsPrecision::kF16) {
-      // Single-token decode routes to the hoisted kernel; multi-token
+      // Single-token decode and normal-scale small-batch verify (`seq_len <= 8`
+      // under `LRT_OPENCL_HOISTED_FC=1`) route to the hoisted kernel; larger
       // subnormal-scale prefills run ML Drift's FC / convolution kernels on
       // power-of-two rescaled FP16 scales instead.
       const bool any_hoisted =
           absl::c_any_of(bridge.last_node_names(), [](const std::string& name) {
             return absl::StrContains(name, "_hoisted");
           });
-      EXPECT_EQ(any_hoisted, tc.seq_len == 1)
+      const bool expect_hoisted =
+          tc.seq_len == 1 || (!tc.subnormal_scale && tc.seq_len <= 8);
+      EXPECT_EQ(any_hoisted, expect_hoisted)
           << "Got node: " << bridge.last_node_names().front();
     }
 
@@ -1224,6 +1241,9 @@ TEST(MlDriftHoistedQuantizedFcTest, Int2Int4Int8AndSubnormalScalesMatchRef) {
         }
         if (tc.with_softcap) {
           acc = std::tanh(acc / 30.0f) * 30.0f;
+        }
+        if (tc.with_mul_add) {
+          acc = acc * 0.75f + 0.25f;
         }
         expected[static_cast<size_t>(t) * tc.out_ch + o] = acc;
       }
