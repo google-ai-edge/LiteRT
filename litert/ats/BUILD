@@ -3138,6 +3138,7 @@ cc_test(
         "//litert/cc/internal:litert_rng",
         "//litert/cc/options:litert_apple_coreai_options",
         "//litert/cc/options:litert_gpu_options",
+        "//litert/cc/options:litert_samsung_options",
         "//litert/core:filesystem",
         "//litert/core/model",
         "//litert/core/model:model_load",

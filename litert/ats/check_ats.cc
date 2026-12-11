@@ -46,6 +46,7 @@
 #include "litert/cc/litert_options.h"
 #include "litert/cc/options/litert_apple_coreai_options.h"
 #include "litert/cc/options/litert_gpu_options.h"
+#include "litert/cc/options/litert_samsung_options.h"
 #include "litert/core/filesystem.h"
 #include "litert/core/model/model.h"
 #include "litert/core/model/model_load.h"
@@ -317,6 +318,23 @@ Expected<void> CheckAppleCoreAiOptions() {
   return {};
 }
 
+Expected<void> CheckSamsungSocModelDefault() {
+  absl::FlagSaver saver;
+  absl::SetFlag(&FLAGS_backend, "npu");
+  absl::SetFlag(&FLAGS_soc_model, "E9955");
+  LITERT_ASSIGN_OR_RETURN(auto conf, AtsConf::ParseFlagsAndDoSetup());
+  LITERT_ASSIGN_OR_RETURN(auto opts, conf.CreateTargetOptions());
+  LITERT_ASSIGN_OR_RETURN(auto& samsung_opts,
+                          opts.GetOptions<litert::samsung::SamsungOptions>());
+  LITERT_ASSIGN_OR_RETURN(auto soc_model, samsung_opts.GetSocModel());
+  LITERT_ENSURE(
+      absl::string_view(soc_model).empty(),
+      Error(kLiteRtStatusErrorRuntimeFailure),
+      "Expected unset --samsung_soc_model to leave SamsungOptions SoC model "
+      "empty so --soc_model takes effect.");
+  return {};
+}
+
 Expected<AtsConf> AotNpuInferenceOptions(absl::string_view aot_models_dir) {
   absl::FlagSaver saver;
   absl::SetFlag(&FLAGS_dispatch_dir, GetLiteRtPath("vendors/examples/"));
@@ -456,6 +474,7 @@ Expected<void> CheckAts() {
   LITERT_RETURN_IF_ERROR(CheckResolveRelativeDir());
   LITERT_RETURN_IF_ERROR(CheckNpuDispatchEnvAndDumpFlags());
   LITERT_RETURN_IF_ERROR(CheckAppleCoreAiOptions());
+  LITERT_RETURN_IF_ERROR(CheckSamsungSocModelDefault());
   LITERT_RETURN_IF_ERROR(CheckExtraModelBoundedInputs());
 
   absl::SetFlag(&FLAGS_extra_models, {GetLiteRtPath("test/testdata/")});

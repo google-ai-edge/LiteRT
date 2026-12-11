@@ -481,12 +481,7 @@ def _SamsungSpec():
                 },
             },
             host_libs = [
-                # copybara:uncomment_begin(google-only)
-                # "//third_party/odml/litert/opensource_only/third_party/exynos_ai_litecore:lib_x86_64_linux",
-                # copybara:uncomment_end(google-only)
-                # copybara:comment_begin(oss samsung)
                 "@exynos_ai_litecore//:lib_x86_64_linux",
-                # copybara:comment_end
             ],
         ),
     }
@@ -732,9 +727,9 @@ def split_dep_platform(
             host_platform = "//litert/integration_test:host"
 
             # copybara:uncomment_begin(google-only)
-            # # Prebuilt QAIRT host libraries require GLIBC >= 2.34 rather than GRTE v5 (glibc 2.27).
+            # # Prebuilt QAIRT and Samsung Exynos host libraries require GLIBC >= 2.29 rather than GRTE v5 (glibc 2.27).
             # host_platform = (
-            # "//litert/integration_test:host_cots_linux" if "qualcomm" in backend_id else select({
+            # "//litert/integration_test:host_cots_linux" if ("qualcomm" in backend_id or backend_id == "samsung") else select({
             # "//litert:linux_aarch64": "//litert/integration_test:host_arm64",
             # "//conditions:default": host_platform,
             # })

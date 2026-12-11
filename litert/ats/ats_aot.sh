@@ -39,6 +39,9 @@ function cleanup_ats_aot() {
   if [[ -n "${models_out_is_ephemeral}" && -n "${raw_models_dir}" && -d "${raw_models_dir}" ]]; then
     rm -rf "${raw_models_dir}"
   fi
+  if [[ -n "${exec_workdir}" && -d "${exec_workdir}" ]]; then
+    rm -rf "${exec_workdir}"
+  fi
   if type cleanup_remote_paths >/dev/null 2>&1; then
     cleanup_remote_paths
   fi
@@ -53,6 +56,7 @@ py_compiler=""
 py_soc_model=""
 py_backend_options=()
 raw_models_dir=""
+exec_workdir=""
 host_loader_bin=""
 compile_args=()
 upload_models_out=""
@@ -278,6 +282,88 @@ function is_provider_sharded() {
   [[ -z "${has_user_models}" && -f "${provider_sharded_marker}" ]]
 }
 
+# Resolves relative entries in a delimiter-separated path list against base_dir.
+function absolutize_delimited_paths() {
+  local delim="$1"
+  local base_dir="$2"
+  local value="$3"
+  if [[ -z "${value}" ]]; then
+    printf '%s\n' ""
+    return 0
+  fi
+  local parts=()
+  local i
+  IFS="${delim}" read -r -a parts <<< "${value}"
+  for i in "${!parts[@]}"; do
+    if [[ -n "${parts[i]}" && "${parts[i]}" != /* ]]; then
+      parts[i]="${base_dir}/${parts[i]}"
+    fi
+  done
+  local joined
+  joined="$(IFS="${delim}"; printf '%s' "${parts[*]}")"
+  printf '%s\n' "${joined}"
+}
+
+# TODO(b/595669216): Remove once Exynos ISAExporter::exportISA() stops writing
+# ./backend.isa to $PWD and prebuilt libgraphgen{,_api}.so clear PT_GNU_STACK
+# PF_X. Runs the Samsung host compiler from an isolated writable working
+# directory after absolutizing relative paths against $PWD, with
+# glibc.rtld.execstack=2 so glibc >= 2.41 permits dlopen() of the SDK libs.
+function run_samsung_compiler_in_workdir() {
+  local run_base="${PWD}"
+  local run_link_path
+  run_link_path="$(absolutize_delimited_paths ':' "${run_base}" "${link_path}")"
+
+  local abs_cmd=()
+  local item
+  local abs_val
+  for item in "$@"; do
+    case "${item}" in
+      --plugin_dir=*|--models_out=*|--csv=*)
+        abs_val="${item#*=}"
+        if [[ -n "${abs_val}" && "${abs_val}" != /* ]]; then
+          abs_val="${run_base}/${abs_val}"
+        fi
+        abs_cmd+=("${item%%=*}=${abs_val}")
+        ;;
+      --extra_models=*)
+        abs_val="$(absolutize_delimited_paths ',' "${run_base}" "${item#*=}")"
+        abs_cmd+=("--extra_models=${abs_val}")
+        ;;
+      *)
+        if [[ "${item}" != -* && -e "${item}" && "${item}" != /* ]]; then
+          abs_cmd+=("${run_base}/${item}")
+        else
+          abs_cmd+=("${item}")
+        fi
+        ;;
+    esac
+  done
+
+  local env_cmd=(env)
+  if is_provider_sharded; then
+    env_cmd+=(
+      -u TEST_SHARD_INDEX -u TEST_TOTAL_SHARDS -u TEST_SHARD_STATUS_FILE
+    )
+  fi
+  env_cmd+=(
+    "GLIBC_TUNABLES=${GLIBC_TUNABLES:+${GLIBC_TUNABLES}:}glibc.rtld.execstack=2"
+    "LD_LIBRARY_PATH=${run_link_path}"
+  )
+
+  print "Running: ${hightlight_color}\"${env_cmd[*]} ${abs_cmd[*]}\""
+  if [[ -n "${dry_run}" ]]; then
+    print "[dry run]"
+    return 0
+  fi
+
+  exec_workdir="$(mktemp -d "${TEST_TMPDIR:-/tmp}/litert_aot_workdir.XXXXXX")" || fatal "Failed to create temporary working directory."
+  (
+    cd "${exec_workdir}" || exit 1
+    exec "${env_cmd[@]}" "${abs_cmd[@]}"
+  )
+}
+
 # Runs the host compiler binary with the resolved library path, optional bundled
 # dynamic loader, and shard env isolation when inputs were pre-sharded.
 function run_host_compiler() {
@@ -313,29 +399,33 @@ function run_host_compiler() {
     return $?
   fi
 
-  local cmd_prefix=()
-  if is_provider_sharded; then
-    cmd_prefix=(
-      env -u TEST_SHARD_INDEX -u TEST_TOTAL_SHARDS -u TEST_SHARD_STATUS_FILE
-    )
-  fi
-
   local exec_cmd=("${compile_bin}" "${compile_args[@]}")
   if [[ -n "${host_loader_bin}" ]]; then
     exec_cmd=("${host_loader_bin}" "${exec_cmd[@]}")
   fi
 
-  print "Running: ${hightlight_color}\"${cmd_prefix[*]} LD_LIBRARY_PATH=${link_path} ${exec_cmd[*]}\""
+  # TODO(b/595669216): Remove Samsung-only workaround once Exynos SDK drops
+  # stop writing ./backend.isa to $PWD and clear PT_GNU_STACK PF_X.
+  if [[ "${plugin_dir}" == *"vendors/samsung"* ]]; then
+    run_samsung_compiler_in_workdir "${exec_cmd[@]}"
+    return $?
+  fi
+
+  local env_cmd=(env)
+  if is_provider_sharded; then
+    env_cmd+=(
+      -u TEST_SHARD_INDEX -u TEST_TOTAL_SHARDS -u TEST_SHARD_STATUS_FILE
+    )
+  fi
+  env_cmd+=("LD_LIBRARY_PATH=${link_path}")
+
+  print "Running: ${hightlight_color}\"${env_cmd[*]} ${exec_cmd[*]}\""
   if [[ -n "${dry_run}" ]]; then
     print "[dry run]"
     return 0
   fi
 
-  if (( ${#cmd_prefix[@]} > 0 )); then
-    "${cmd_prefix[@]}" LD_LIBRARY_PATH="${link_path}" "${exec_cmd[@]}"
-  else
-    LD_LIBRARY_PATH="${link_path}" "${exec_cmd[@]}"
-  fi
+  "${env_cmd[@]}" "${exec_cmd[@]}"
 }
 
 # Uploads any compiled .tflite outputs when --upload_models_out is set. Runs
