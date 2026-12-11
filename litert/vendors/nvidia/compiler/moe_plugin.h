@@ -171,8 +171,22 @@ void SetMoeDeviceFreeBytesForTest(int64_t free_bytes) noexcept;
 void SetMoePromoteOverrideForTest(int32_t mode) noexcept;
 
 // Overrides LITERT_NVIDIA_MOE_FINAL_FREE_MB for tests (`enabled == false`
-// restores the environment setting, default -128 on Windows and +64 elsewhere).
+// restores the environment setting; unset, the margin is
+// LITERT_NVIDIA_MOE_PROMOTE_HEADROOM_MB, or with
+// LITERT_NVIDIA_MOE_SAFE_PROMOTE=0 -128 on Windows and +64 elsewhere).
 void SetMoeFinalFreeMbOverrideForTest(bool enabled, int64_t mb) noexcept;
+
+// Overrides LITERT_NVIDIA_MOE_SAFE_PROMOTE for tests: 0 restores the first run
+// of before (the platform's default margin, -128 MiB on Windows and +64 MiB
+// elsewhere, and no look at the free memory before each promotion), > 0
+// enables the safe first run, < 0 restores the environment setting (default
+// on).
+void SetMoeSafePromoteOverrideForTest(int32_t mode) noexcept;
+
+// Overrides LITERT_NVIDIA_MOE_PROMOTE_HEADROOM_MB for tests: the MiB the safe
+// first run keeps free when LITERT_NVIDIA_MOE_FINAL_FREE_MB is not set (512 by
+// default). Negative values restore the environment setting.
+void SetMoePromoteHeadroomMbOverrideForTest(int64_t mb) noexcept;
 
 // Overrides LITERT_NVIDIA_MOE_POST_ALLOC_MB for tests: >= 0 forces the
 // post-allocation estimate to `mb` MiB, < 0 restores the environment/hint.

@@ -158,6 +158,8 @@ std::atomic<int32_t> g_host_staging_override{-1};
 std::atomic<int32_t> g_stage_slots_override{-1};
 std::atomic<int32_t> g_stage_sticky_override{-1};
 std::atomic<int32_t> g_prefill_prefetch_override{-1};
+std::atomic<int32_t> g_safe_promote_override{-1};
+std::atomic<int64_t> g_promote_headroom_mb_override{-1};
 thread_local uint64_t g_post_arena_hint_for_build = 0;
 thread_local bool g_post_arena_hint_device_for_build = false;
 
@@ -277,13 +279,51 @@ bool MoePromoteEnabled() {
   return from_env;
 }
 
+// Whether the first run keeps LITERT_NVIDIA_MOE_PROMOTE_HEADROOM_MB of the
+// device free: the default margin of its promotions, and a look at the free
+// memory before each of them. A device left without free memory pages (WDDM)
+// or fails its next allocation. LITERT_NVIDIA_MOE_SAFE_PROMOTE=0 restores the
+// first run of before: the margin kDefaultFinalFreeMb and no such look.
+bool MoeSafePromoteEnabled() {
+  const int32_t forced =
+      g_safe_promote_override.load(std::memory_order_relaxed);
+  if (forced >= 0) return forced != 0;
+  static const bool from_env = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_MOE_SAFE_PROMOTE");
+    return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
+  }();
+  return from_env;
+}
+
+int64_t MoePromoteHeadroomMb() {
+  const int64_t forced =
+      g_promote_headroom_mb_override.load(std::memory_order_relaxed);
+  if (forced >= 0) return forced;
+  static const int64_t from_env =
+      std::max<int64_t>(EnvInt64("LITERT_NVIDIA_MOE_PROMOTE_HEADROOM_MB",
+                                 kMoeDefaultPromoteHeadroomMb),
+                        0);
+  return from_env;
+}
+
+// The MiB the first run's promotions leave free. An explicit
+// LITERT_NVIDIA_MOE_FINAL_FREE_MB (or its test override) is taken as it is,
+// negative values included.
 int64_t MoeFinalFreeMb() {
   if (g_final_free_override_enabled.load(std::memory_order_acquire)) {
     return g_final_free_override_mb.load(std::memory_order_relaxed);
   }
-  static const int64_t from_env =
-      EnvInt64("LITERT_NVIDIA_MOE_FINAL_FREE_MB", kDefaultFinalFreeMb);
-  return from_env;
+  struct Explicit {
+    bool set = false;
+    int64_t mb = 0;
+  };
+  static const Explicit from_env = [] {
+    Explicit result;
+    result.set = ParseEnvInt64("LITERT_NVIDIA_MOE_FINAL_FREE_MB", &result.mb);
+    return result;
+  }();
+  if (from_env.set) return from_env.mb;
+  return MoeSafePromoteEnabled() ? MoePromoteHeadroomMb() : kDefaultFinalFreeMb;
 }
 
 int64_t MoeFinalFreeBytes() {
@@ -2378,6 +2418,12 @@ void MaybePromoteBatch(Arena* trigger_arena, cudaStream_t stream) {
           }
         }
 
+        // The plan is from the free memory at its start. With a margin to
+        // keep, look again before every arena: what the freed buffers gave
+        // back, or what another allocation took since, may differ from it.
+        const bool guard_promotions =
+            MoeSafePromoteEnabled() && final_free_bytes >= 0 &&
+            g_device_free_bytes_for_test.load(std::memory_order_relaxed) < 0;
         for (Arena* a : to_promote) {
           const size_t prev_stage_bytes = a->stage_bytes;
           const int32_t prev_stage_slots = a->stage_slots;
@@ -2387,14 +2433,40 @@ void MaybePromoteBatch(Arena* trigger_arena, cudaStream_t stream) {
             a->stage_bytes = 0;
             a->stage_slots = 0;
           }
+          bool fits = true;
+          if (guard_promotions) {
+            size_t now_free = 0;
+            size_t now_total = 0;
+            if (cudaMemGetInfo(&now_free, &now_total) != cudaSuccess) {
+              static_cast<void>(cudaGetLastError());
+              fits = false;
+            } else {
+              fits = MoeArenaFitsOnDevice(
+                  static_cast<uint64_t>(now_free),
+                  MoePlacementRoundUp(static_cast<uint64_t>(a->bytes),
+                                      kMoeDeviceGranuleBytes),
+                  static_cast<uint64_t>(final_free_bytes),
+                  /*need_after_bytes=*/0);
+            }
+          }
           void* dev_mem = nullptr;
-          const cudaError_t alloc_err = CudaMallocForArena(&dev_mem, a->bytes);
+          const cudaError_t alloc_err =
+              fits ? CudaMallocForArena(&dev_mem, a->bytes)
+                   : cudaErrorMemoryAllocation;
           if (alloc_err != cudaSuccess) {
-            static_cast<void>(cudaGetLastError());
-            std::fprintf(stderr,
-                         "[LiteRtNvidiaMoe] promotion cudaMalloc(%.1f MiB) "
-                         "failed (%s); keeping remaining arenas on host\n",
-                         a->bytes / 1048576.0, cudaGetErrorString(alloc_err));
+            if (fits) {
+              static_cast<void>(cudaGetLastError());
+              std::fprintf(stderr,
+                           "[LiteRtNvidiaMoe] promotion cudaMalloc(%.1f MiB) "
+                           "failed (%s); keeping remaining arenas on host\n",
+                           a->bytes / 1048576.0, cudaGetErrorString(alloc_err));
+            } else {
+              std::fprintf(stderr,
+                           "[LiteRtNvidiaMoe] promotion stopped: an arena "
+                           "(%.1f MiB) would leave less than %.1f MiB of the "
+                           "device free; keeping remaining arenas on host\n",
+                           a->bytes / 1048576.0, final_free_bytes / 1048576.0);
+            }
             if (prev_stage_bytes > 0) {
               void* restored_stage = nullptr;
               if (CudaMallocForArena(&restored_stage, prev_stage_bytes) ==
@@ -3686,6 +3758,14 @@ void SetMoePromoteOverrideForTest(int32_t mode) noexcept {
 void SetMoeFinalFreeMbOverrideForTest(bool enabled, int64_t mb) noexcept {
   g_final_free_override_mb.store(mb, std::memory_order_relaxed);
   g_final_free_override_enabled.store(enabled, std::memory_order_release);
+}
+
+void SetMoeSafePromoteOverrideForTest(int32_t mode) noexcept {
+  g_safe_promote_override.store(mode, std::memory_order_relaxed);
+}
+
+void SetMoePromoteHeadroomMbOverrideForTest(int64_t mb) noexcept {
+  g_promote_headroom_mb_override.store(mb, std::memory_order_relaxed);
 }
 
 void SetMoePostAllocMbOverrideForTest(int64_t mb) noexcept {
