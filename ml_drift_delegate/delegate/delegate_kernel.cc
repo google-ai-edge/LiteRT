@@ -22,8 +22,10 @@
 
 #include <algorithm>
 #include <any>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -56,6 +58,8 @@
 #include "ml_drift/common/task/profiling_info.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "ml_drift/common/tensor.h"  // from @ml_drift
+#include "litert/c/internal/litert_runtime_context.h"
+#include "litert/c/litert_common.h"
 #include "ml_drift_delegate/delegate/delegate_utils.h"
 #include "ml_drift_delegate/delegate/precision.h"
 // clang-format off
@@ -94,6 +98,61 @@
 
 namespace litert::ml_drift {
 namespace {
+
+// Builds a host-byte reader for constant TFLite tensors whose backing data
+// lives in `delegate_data->weight_loader` (`external_buffer != 0`) rather than
+// inline in the TFLite flatbuffer.
+std::function<absl::Span<const uint8_t>(int)> MakeReadExternalWeightBytes(
+    const TfLiteContext* context, const MlDriftDelegateData* delegate_data) {
+  if (context == nullptr || context->impl_ == nullptr ||
+      delegate_data == nullptr || delegate_data->weight_loader == nullptr ||
+      delegate_data->options == nullptr ||
+      delegate_data->options->runtime_context == nullptr) {
+    return nullptr;
+  }
+  const auto& external_buffer_id_map =
+      reinterpret_cast<const tflite::Subgraph*>(context->impl_)
+          ->GetExternalTensorBufferIdentifiers();
+  if (external_buffer_id_map.empty()) {
+    return nullptr;
+  }
+  const LiteRtRuntimeContext* runtime_context =
+      delegate_data->options->runtime_context;
+  weight_loader::WeightLoader* weight_loader = delegate_data->weight_loader;
+  return [runtime_context, weight_loader, &external_buffer_id_map](
+             int tflite_tensor_id) -> absl::Span<const uint8_t> {
+    if (tflite_tensor_id < 0) return {};
+    auto it =
+        external_buffer_id_map.find(static_cast<size_t>(tflite_tensor_id));
+    if (it == external_buffer_id_map.end() || it->second == 0) return {};
+    const uint32_t ext_id = static_cast<uint32_t>(it->second);
+    weight_loader::WeightAccessRequest request;
+    request.cpu = true;
+    if (weight_loader->PrepareAccessForBuffer(ext_id, request,
+                                              /*env=*/nullptr) !=
+        kLiteRtStatusOk) {
+      return {};
+    }
+    const auto* access = weight_loader->GetExternalWeightByBuffer(ext_id);
+    if (access == nullptr || access->GetHostBuffer() == nullptr) return {};
+    void* host_memory = nullptr;
+    size_t buffer_size = 0;
+    size_t buffer_offset = 0;
+    if (runtime_context->get_tensor_buffer_host_memory(
+            access->GetHostBuffer(), &host_memory) != kLiteRtStatusOk ||
+        host_memory == nullptr ||
+        runtime_context->get_tensor_buffer_size(
+            access->GetHostBuffer(), &buffer_size) != kLiteRtStatusOk ||
+        runtime_context->get_tensor_buffer_offset(
+            access->GetHostBuffer(), &buffer_offset) != kLiteRtStatusOk ||
+        buffer_offset > buffer_size) {
+      return {};
+    }
+    return absl::MakeConstSpan(
+        reinterpret_cast<const uint8_t*>(host_memory) + buffer_offset,
+        buffer_size - buffer_offset);
+  };
+}
 
 // When Perfetto tracing is enabled, it may be desirable to also force the
 // commands to complete (CPU sync) so the time taken by each command on the GPU
@@ -290,10 +349,13 @@ absl::Status DelegateKernel::InitializeGraphFloat32(
       &graph, *delegate_data_->options,
       CustomTransformationsContext{
           .gpu_info = &gpu_info,
-          .is_buffer_storage_tensor =
-              [this, context](int tflite_tensor_idx) {
-                return IsBufferStorageTensor(context, tflite_tensor_idx);
-              },
+          .is_buffer_storage_tensor = [this, context](int tflite_tensor_idx) {
+            return IsBufferStorageTensor(context, tflite_tensor_idx);
+          },
+          .tflite_context = context,
+          .shared_tensors = shared_tensors_ptr,
+          .read_external_weight_bytes =
+              MakeReadExternalWeightBytes(context, delegate_data_),
       }));
 
   const TfLiteIntArray* input_tensors = delegate_params->input_tensors;
@@ -1267,10 +1329,13 @@ absl::Status DelegateKernel::InitializeIrModel(
       ir_model.get(), *delegate_data_->options,
       CustomTransformationsContext{
           .gpu_info = &gpu_info,
-          .is_buffer_storage_tensor =
-              [this, context](int tflite_tensor_idx) {
-                return IsBufferStorageTensor(context, tflite_tensor_idx);
-              },
+          .is_buffer_storage_tensor = [this, context](int tflite_tensor_idx) {
+            return IsBufferStorageTensor(context, tflite_tensor_idx);
+          },
+          .tflite_context = context,
+          .shared_tensors = shared_tensors_ptr,
+          .read_external_weight_bytes =
+              MakeReadExternalWeightBytes(context, delegate_data_),
       }));
 
   input_indices_.reserve(input_tensors->size);

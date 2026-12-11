@@ -815,6 +815,50 @@ cc_test(
 )
 
 cc_library(
+    name = "fuse_generic_kronecker_rotations",
+    srcs = ["fuse_generic_kronecker_rotations.cc"],
+    hdrs = ["fuse_generic_kronecker_rotations.h"],
+    deps = [
+        ":graph_transform_utils",
+        ":kronecker_rotation_kernel",
+        "//ml_drift_delegate/tflite:shared_const_tensor_map",
+        "//tflite/c:common",
+        "//tflite/kernels:kernel_util",
+        "@FP16",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/types:span",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:ir_model",
+        "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common:operations",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common:tensor",
+    ],
+)
+
+cc_test(
+    name = "fuse_generic_kronecker_rotations_test",
+    srcs = ["fuse_generic_kronecker_rotations_test.cc"],
+    deps = [
+        ":deduplicate_kronecker_rotations",
+        ":fuse_generic_kronecker_rotations",
+        ":kronecker_rotation_kernel",
+        "//ml_drift_delegate/tflite:shared_const_tensor_map",
+        "//tflite/c:common",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:ir_model",
+        "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common:operations",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common:tensor",
+    ],
+)
+
+cc_library(
     name = "fuse_sdpa_transposed_reshape",
     srcs = ["fuse_sdpa_transposed_reshape.cc"],
     hdrs = ["fuse_sdpa_transposed_reshape.h"],
@@ -1083,13 +1127,17 @@ cc_library(
     deps = [
         ":deduplicate_kronecker_rotations",
         ":fuse_fp32_sin_cos",
+        ":fuse_generic_kronecker_rotations",
         ":fuse_qkv_norm_rope",
         ":fuse_sdpa_transposed_reshape",
         ":fuse_short_conv_step",
         ":fuse_split_sdpa_cache_update",
         "//ml_drift_delegate/delegate:delegate_options",
+        "//ml_drift_delegate/tflite:shared_const_tensor_map",
+        "//tflite/c:common",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/types:span",
         "@ml_drift//ml_drift/common:gpu_info",
         "@ml_drift//ml_drift/common:ir_model",
         "@ml_drift//ml_drift/common:model",
