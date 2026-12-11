@@ -72,6 +72,7 @@ std::atomic<int> subbyte_gemv_flat{-1};
 std::atomic<int> rotated_group_fused{-1};
 std::atomic<int32_t> rotated_group_fused_help_after{-1};
 std::atomic<uint32_t> rotated_group_fused_skip_tiles{0};
+std::atomic<int> rotated_group_inline{-1};
 
 bool RotatedGroupFusedEnabled() {
   const int forced = rotated_group_fused.load(std::memory_order_relaxed);
@@ -82,6 +83,18 @@ bool RotatedGroupFusedEnabled() {
     const char* value =
         std::getenv("LITERT_NVIDIA_ROTATED_GROUP_FUSED_LAUNCH");
     return value == nullptr || std::strcmp(value, "0") != 0;
+  }();
+  return from_environment;
+}
+
+bool RotatedGroupInlineEnabled() {
+  const int forced = rotated_group_inline.load(std::memory_order_relaxed);
+  if (forced >= 0) {
+    return forced != 0;
+  }
+  static const bool from_environment = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_ROTATED_GROUP_INLINE");
+    return value != nullptr && std::strcmp(value, "1") == 0;
   }();
   return from_environment;
 }
@@ -228,7 +241,8 @@ __device__ __forceinline__ T LoadFp32Activation(const T* pointer) {
 // of this launch and is loaded with __ldcg instead of __ldg.
 template <int BitWidth, int Rows, int BlockSize, bool kNormed,
           int OutputsPerBlock, int SmemOutputs, bool kDynamicInt8 = false,
-          bool kIsFp32 = false, int kUseTileRanges = 0, bool kCoherent = false>
+          bool kIsFp32 = false, int kUseTileRanges = 0, bool kCoherent = false,
+          bool kHasPreloadedWeights = false>
 __device__ __forceinline__ void Bf16SubbytePerChannelGemvBody(
     const void* __restrict__ activation, const float* __restrict__ tile_ranges,
     int num_tiles, const uint8_t* __restrict__ packed_weights,
@@ -241,7 +255,8 @@ __device__ __forceinline__ void Bf16SubbytePerChannelGemvBody(
     float (*warp_min)[BlockSize / kWarpSize],
     float (*warp_max)[BlockSize / kWarpSize],
     float (*warp_row_sums)[BlockSize / kWarpSize], float* row_scale_shared,
-    float* row_inv_shared, float* row_zp_shared) {
+    float* row_inv_shared, float* row_zp_shared,
+    const uint32_t* preloaded_weights = nullptr) {
   static_assert(!kCoherent || (kDynamicInt8 && kIsFp32),
                 "kCoherent covers the FP32 dynamic-INT8 activation loads");
   static_assert(kUseTileRanges != 3 || (kDynamicInt8 && kIsFp32 && Rows == 1),
@@ -262,10 +277,12 @@ __device__ __forceinline__ void Bf16SubbytePerChannelGemvBody(
 
   // Hoist iteration-0 weight loads above the quantizer in dynamic-INT8 mode so
   // DRAM weight latency overlaps range reduction and scale/zero-point setup.
-  // When kUseTileRanges == 3 the quantizer has already completed, so skip the
-  // hoisted buffer to avoid holding OutputsPerBlock extra registers.
-  uint32_t first_weights[kUseTileRanges == 3 ? 1 : OutputsPerBlock] = {};
-  if constexpr (kDynamicInt8 && kUseTileRanges != 3) {
+  // When kUseTileRanges == 3 or kHasPreloadedWeights is true, the caller either
+  // already ran the quantizer or already hoisted iteration-0 weights.
+  uint32_t first_weights[(kUseTileRanges == 3 || kHasPreloadedWeights)
+                             ? 1
+                             : OutputsPerBlock] = {};
+  if constexpr (kDynamicInt8 && kUseTileRanges != 3 && !kHasPreloadedWeights) {
     if (static_cast<int>(threadIdx.x) < packed_words_per_row) {
 #pragma unroll
       for (int row = 0; row < OutputsPerBlock; ++row) {
@@ -474,7 +491,13 @@ __device__ __forceinline__ void Bf16SubbytePerChannelGemvBody(
   for (int packed_word = threadIdx.x; packed_word < packed_words_per_row;
        packed_word += blockDim.x) {
     uint32_t weights[OutputsPerBlock] = {};
-    if constexpr (kDynamicInt8 && kUseTileRanges != 3) {
+    if constexpr (kHasPreloadedWeights) {
+      // Caller guarantees packed_words_per_row <= BlockSize (single step).
+#pragma unroll
+      for (int row = 0; row < OutputsPerBlock; ++row) {
+        weights[row] = preloaded_weights[row];
+      }
+    } else if constexpr (kDynamicInt8 && kUseTileRanges != 3) {
       if (packed_word == static_cast<int>(threadIdx.x)) {
 #pragma unroll
         for (int row = 0; row < OutputsPerBlock; ++row) {
@@ -615,6 +638,9 @@ __device__ __forceinline__ void Bf16SubbytePerChannelGemvBody(
           }
         }
       }
+    }
+    if constexpr (kHasPreloadedWeights) {
+      break;
     }
   }
 
@@ -809,7 +835,8 @@ struct GroupLaunchArgs {
 
 template <int Rows, int BlockSize, int OutputsPerBlock, int SmemOutputs,
           bool kDynamicInt8, bool kIsFp32, int kUseTileRanges,
-          int kUniformBits = 0, bool kCoherent = false>
+          int kUniformBits = 0, bool kCoherent = false,
+          bool kHasPreloadedWeights = false>
 __device__ __forceinline__ void DispatchGroupMemberBitsTyped(
     const GroupMemberDesc& member, int input_size, int first_output_channel,
     float (*warp_sums)[SmemOutputs][BlockSize / kWarpSize],
@@ -817,50 +844,55 @@ __device__ __forceinline__ void DispatchGroupMemberBitsTyped(
     float (*warp_max)[BlockSize / kWarpSize],
     float (*warp_row_sums)[BlockSize / kWarpSize], float* row_scale_shared,
     float* row_inv_shared, float* row_zp_shared,
-    const void* activation_override = nullptr) {
+    const void* activation_override = nullptr,
+    const uint32_t* preloaded_weights = nullptr) {
   constexpr int kScalesFp32 = kDynamicInt8 ? 1 : 0;
   const void* act =
       kUseTileRanges == 3 ? activation_override : member.activation;
   if constexpr (kUniformBits != 0) {
     Bf16SubbytePerChannelGemvBody<kUniformBits, Rows, BlockSize, false,
                                   OutputsPerBlock, SmemOutputs, kDynamicInt8,
-                                  kIsFp32, kUseTileRanges, kCoherent>(
+                                  kIsFp32, kUseTileRanges, kCoherent,
+                                  kHasPreloadedWeights>(
         act, member.tile_ranges, member.num_tiles, member.packed_weights,
         member.scales, nullptr, 0.0f, 1.0f, member.output, input_size,
         member.output_size, member.output_stride, member.output_offset,
         first_output_channel, member.centered, member.output_fp32, kScalesFp32,
         warp_sums, nullptr, warp_min, warp_max, warp_row_sums, row_scale_shared,
-        row_inv_shared, row_zp_shared);
+        row_inv_shared, row_zp_shared, preloaded_weights);
   } else if (member.bit_width == 2) {
     Bf16SubbytePerChannelGemvBody<2, Rows, BlockSize, false, OutputsPerBlock,
                                   SmemOutputs, kDynamicInt8, kIsFp32,
-                                  kUseTileRanges, kCoherent>(
+                                  kUseTileRanges, kCoherent,
+                                  kHasPreloadedWeights>(
         act, member.tile_ranges, member.num_tiles, member.packed_weights,
         member.scales, nullptr, 0.0f, 1.0f, member.output, input_size,
         member.output_size, member.output_stride, member.output_offset,
         first_output_channel, member.centered, member.output_fp32, kScalesFp32,
         warp_sums, nullptr, warp_min, warp_max, warp_row_sums, row_scale_shared,
-        row_inv_shared, row_zp_shared);
+        row_inv_shared, row_zp_shared, preloaded_weights);
   } else if (member.bit_width == 4) {
     Bf16SubbytePerChannelGemvBody<4, Rows, BlockSize, false, OutputsPerBlock,
                                   SmemOutputs, kDynamicInt8, kIsFp32,
-                                  kUseTileRanges, kCoherent>(
+                                  kUseTileRanges, kCoherent,
+                                  kHasPreloadedWeights>(
         act, member.tile_ranges, member.num_tiles, member.packed_weights,
         member.scales, nullptr, 0.0f, 1.0f, member.output, input_size,
         member.output_size, member.output_stride, member.output_offset,
         first_output_channel, member.centered, member.output_fp32, kScalesFp32,
         warp_sums, nullptr, warp_min, warp_max, warp_row_sums, row_scale_shared,
-        row_inv_shared, row_zp_shared);
+        row_inv_shared, row_zp_shared, preloaded_weights);
   } else {
     Bf16SubbytePerChannelGemvBody<8, Rows, BlockSize, false, OutputsPerBlock,
                                   SmemOutputs, kDynamicInt8, kIsFp32,
-                                  kUseTileRanges, kCoherent>(
+                                  kUseTileRanges, kCoherent,
+                                  kHasPreloadedWeights>(
         act, member.tile_ranges, member.num_tiles, member.packed_weights,
         member.scales, nullptr, 0.0f, 1.0f, member.output, input_size,
         member.output_size, member.output_stride, member.output_offset,
         first_output_channel, member.centered, member.output_fp32, kScalesFp32,
         warp_sums, nullptr, warp_min, warp_max, warp_row_sums, row_scale_shared,
-        row_inv_shared, row_zp_shared);
+        row_inv_shared, row_zp_shared, preloaded_weights);
   }
 }
 
@@ -1700,6 +1732,187 @@ __global__ void __launch_bounds__(BlockSize)
   }
 }
 
+// ---------------------------------------------------------------------------
+// Inline rotation inside the GEMV launch for small input widths (I <= 512):
+// each GEMV block hoists its first weight loads, computes its member's key
+// rotation in shared memory (tiles = 1, no global workspace, no cross-CTA
+// synchronization), folds the resulting (min, max) pair into (scale, inv, zp),
+// and runs the dynamic-INT8 body with kUseTileRanges = 3 over the staged row.
+
+constexpr int kInlineMaxInputSize = 512;
+constexpr int kInlineMaxKeys = 4;
+constexpr int kInlineMaxTotalBlocks = 2048;
+constexpr size_t kInlineMaxDynamicSmem = size_t{16} * 1024;
+constexpr int kInlineBlockSize = 128;
+
+struct InlineKeyDesc {
+  const uint2* x;
+  const float4* rot_d4;
+  const float4* rot_m4;
+  int32_t input_size;
+  int32_t d;
+  int32_t end_block;
+  int32_t two_stage;
+  int32_t x_stride4;
+  int32_t tile_stride4;
+  int32_t rd_stride4;
+  int32_t rm_stride4;
+  int32_t pad0;
+  int32_t pad1;
+};
+static_assert(sizeof(InlineKeyDesc) == 64,
+              "InlineKeyDesc stays a 64-byte power-of-2 stride");
+
+struct InlineArgs {
+  GroupLaunchArgs group;
+  InlineKeyDesc member_keys[kLiteRtNvidiaSubbyteGemvGroupMaxMembers];
+  int32_t num_members;
+};
+static_assert(sizeof(InlineArgs) <= 4096,
+              "InlineArgs must fit within the 4 KiB CUDA parameter budget");
+
+template <int BlockSize, int OutputsPerBlock, int kUniformBits, int kStageMode>
+__global__ void __launch_bounds__(BlockSize)
+    RotatedGroupInlineKernel(InlineArgs args) {
+  constexpr int kWarpsPerBlock = BlockSize / kWarpSize;
+  constexpr int kMaxInlineWords =
+      kUniformBits == 2 ? (kInlineMaxInputSize / 16)
+                        : (kUniformBits == 4 ? (kInlineMaxInputSize / 8)
+                                             : (kInlineMaxInputSize / 4));
+  static_assert(kMaxInlineWords <= BlockSize,
+                "Inline GEMV assumes at most one packed word per thread");
+  extern __shared__ float4 smem4[];
+  __shared__ float4 rotated_row[kInlineMaxInputSize / 4];
+  __shared__ uint32_t hoisted_weights[OutputsPerBlock][kMaxInlineWords];
+  __shared__ float inline_tile_ranges[kLiteRtNvidiaSubbyteGemvTileRangePad * 2];
+  __shared__ float warp_sums[1][OutputsPerBlock][kWarpsPerBlock];
+  __shared__ float warp_row_sums[1][kWarpsPerBlock];
+  __shared__ float warp_min[kWarpsPerBlock];
+  __shared__ float warp_max[kWarpsPerBlock];
+  __shared__ float row_scale_shared[1];
+  __shared__ float row_inv_shared[1];
+  __shared__ float row_zp_shared[1];
+  __shared__ int32_t block_member_index;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int32_t block = static_cast<int32_t>(blockIdx.x);
+
+  // Locate this block's member, record its index in shared memory (read after
+  // Phase 1's barriers so it is not live across the rotation), and hoist the
+  // single iteration's weight words into shared memory before Phase 1 so no
+  // GEMV registers stay live across Phase 1.
+  {
+    int32_t member_index = 0;
+    while (member_index + 1 < args.group.num_members &&
+           block >= args.group.members[member_index].first_block +
+                        args.group.members[member_index].num_blocks) {
+      ++member_index;
+    }
+    const GroupMemberDesc& member = args.group.members[member_index];
+    const int first_output_channel =
+        static_cast<int>(block - member.first_block) * OutputsPerBlock;
+    if (tid == 0) {
+      block_member_index = member_index;
+    }
+    const int bit_width = kUniformBits != 0 ? kUniformBits : member.bit_width;
+    const int packed_words_per_row = (args.group.input_size * bit_width) >> 5;
+    if (tid < packed_words_per_row) {
+      uint32_t w[OutputsPerBlock] = {};
+#pragma unroll
+      for (int row = 0; row < OutputsPerBlock; ++row) {
+        const int output_channel = first_output_channel + row;
+        if (output_channel < member.output_size) {
+          const auto* weight_words = reinterpret_cast<const uint32_t*>(
+              member.packed_weights +
+              static_cast<int64_t>(output_channel) * args.group.input_size *
+                  bit_width / 8);
+          w[row] = LoadWeightWord(weight_words + tid);
+        }
+      }
+#pragma unroll
+      for (int row = 0; row < OutputsPerBlock; ++row) {
+        hoisted_weights[row][tid] = w[row];
+      }
+    }
+  }
+
+  // Phase 1: inline Kronecker rotation for this block's key into `rotated_row`
+  // and `inline_tile_ranges` in shared memory (tiles = 1). Statements are
+  // lexically included rather than called through RotationTileFastBody to
+  // avoid ptxas stack frames on sm_120a (see rotated_linear_rotation.cuh).
+  {
+    using namespace litert::nvidia::rotated_linear_prologue;
+    int32_t k = 0;
+    while (k + 1 < args.num_members && block >= args.member_keys[k].end_block) {
+      ++k;
+    }
+    const InlineKeyDesc& key = args.member_keys[k];
+    const uint2* x = key.x;
+    const float4* rot_d4 = key.rot_d4;
+    const float4* rot_m4 = key.rot_m4;
+    void* output = rotated_row;
+    float* tile_ranges = inline_tile_ranges;
+    const int32_t input_size = key.input_size;
+    const int32_t d = key.d;
+    const int32_t x_stride4 = key.x_stride4;
+    const int32_t tile_stride4 = key.tile_stride4;
+    const int32_t rd_stride4 = key.rd_stride4;
+    const int32_t rm_stride4 = key.rm_stride4;
+    const size_t row = 0;
+    const int tile = 0;
+    const int tiles = 1;
+    constexpr bool kSwizzle = true;
+    constexpr bool kOutBf16 = false;
+    constexpr int kBlockThreads = BlockSize;
+    constexpr int kBlockWarps = kWarpsPerBlock;
+    if constexpr (kStageMode == 0) {
+      constexpr bool kTwoStage = false;
+#include "litert/vendors/nvidia/trtllm/rotated_linear_rotation_tile.inc"
+    } else if constexpr (kStageMode == 1) {
+      constexpr bool kTwoStage = true;
+#include "litert/vendors/nvidia/trtllm/rotated_linear_rotation_tile.inc"
+    } else if (key.two_stage != 0) {
+      constexpr bool kTwoStage = true;
+#include "litert/vendors/nvidia/trtllm/rotated_linear_rotation_tile.inc"
+    } else {
+      constexpr bool kTwoStage = false;
+#include "litert/vendors/nvidia/trtllm/rotated_linear_rotation_tile.inc"
+    }
+  }
+
+  // Fold this single tile's (min, max) written by tid == 0 into the row
+  // quantizer parameters, then synchronize once before the GEMV body reads
+  // `rotated_row` and the shared quantizer parameters.
+  if (tid == 0) {
+    const float rmin = inline_tile_ranges[0];
+    const float rmax = inline_tile_ranges[1];
+    const float range = __fsub_rn(rmax, rmin);
+    const float inv = __fdiv_rn(255.0f, fmaxf(range, 1e-30f));
+    row_scale_shared[0] = __fdiv_rn(range, 255.0f);
+    row_inv_shared[0] = inv;
+    row_zp_shared[0] = ClampInt8(RoundHalfToEven(fmaf(-rmin, inv, -128.0f)));
+  }
+  __syncthreads();
+
+  // Phase 2: dynamic-INT8 GEMV reading `rotated_row` from shared memory and
+  // consuming the hoisted weight words.
+  const GroupMemberDesc& member = args.group.members[block_member_index];
+  const int first_output_channel =
+      static_cast<int>(block - member.first_block) * OutputsPerBlock;
+  uint32_t thread_weights[OutputsPerBlock] = {};
+  if (tid < kMaxInlineWords) {
+#pragma unroll
+    for (int row = 0; row < OutputsPerBlock; ++row) {
+      thread_weights[row] = hoisted_weights[row][tid];
+    }
+  }
+  DispatchGroupMemberBitsTyped<1, BlockSize, OutputsPerBlock, OutputsPerBlock,
+                               true, true, 3, kUniformBits, false, true>(
+      member, args.group.input_size, first_output_channel, warp_sums, nullptr,
+      nullptr, warp_row_sums, row_scale_shared, row_inv_shared, row_zp_shared,
+      rotated_row, thread_weights);
+}
+
 // The fused norm's inputs: null norm_scale is the plain product.
 struct Norm {
   const float* scale = nullptr;
@@ -2068,6 +2281,105 @@ cudaError_t LaunchRotatedGroupFusedStage(const FusedArgs& args,
       return LaunchRotatedGroupFusedBlocks<BlockSize, 2>(
           args, smem_bytes, sm_count, opb, 0, stream);
   }
+}
+
+template <int OutputsPerBlock, int kStageMode>
+cudaError_t LaunchRotatedGroupInlineBits(const InlineArgs& args,
+                                         int total_blocks, size_t smem_bytes,
+                                         int uniform_bits,
+                                         cudaStream_t stream) {
+  if constexpr (kStageMode == 2) {
+    RotatedGroupInlineKernel<kInlineBlockSize, OutputsPerBlock, 0, 2>
+        <<<total_blocks, kInlineBlockSize, smem_bytes, stream>>>(args);
+    return cudaPeekAtLastError();
+  } else {
+    switch (uniform_bits) {
+      case 2:
+        RotatedGroupInlineKernel<kInlineBlockSize, OutputsPerBlock, 2,
+                                 kStageMode>
+            <<<total_blocks, kInlineBlockSize, smem_bytes, stream>>>(args);
+        return cudaPeekAtLastError();
+      case 4:
+        RotatedGroupInlineKernel<kInlineBlockSize, OutputsPerBlock, 4,
+                                 kStageMode>
+            <<<total_blocks, kInlineBlockSize, smem_bytes, stream>>>(args);
+        return cudaPeekAtLastError();
+      case 8:
+        RotatedGroupInlineKernel<kInlineBlockSize, OutputsPerBlock, 8,
+                                 kStageMode>
+            <<<total_blocks, kInlineBlockSize, smem_bytes, stream>>>(args);
+        return cudaPeekAtLastError();
+      default:
+        RotatedGroupInlineKernel<kInlineBlockSize, OutputsPerBlock, 0,
+                                 kStageMode>
+            <<<total_blocks, kInlineBlockSize, smem_bytes, stream>>>(args);
+        return cudaPeekAtLastError();
+    }
+  }
+}
+
+template <int kStageMode>
+cudaError_t LaunchRotatedGroupInlineBlocks(const InlineArgs& args,
+                                           int total_blocks, size_t smem_bytes,
+                                           int opb, int uniform_bits,
+                                           cudaStream_t stream) {
+  switch (opb) {
+    case 1:
+      return LaunchRotatedGroupInlineBits<1, kStageMode>(
+          args, total_blocks, smem_bytes, uniform_bits, stream);
+    case 2:
+      return LaunchRotatedGroupInlineBits<2, kStageMode>(
+          args, total_blocks, smem_bytes, uniform_bits, stream);
+    case 4:
+      return LaunchRotatedGroupInlineBits<4, kStageMode>(
+          args, total_blocks, smem_bytes, uniform_bits, stream);
+    default:
+      return LaunchRotatedGroupInlineBits<kOutputsPerBlock, kStageMode>(
+          args, total_blocks, smem_bytes, uniform_bits, stream);
+  }
+}
+
+cudaError_t LaunchRotatedGroupInlineStage(const InlineArgs& args,
+                                          int total_blocks, size_t smem_bytes,
+                                          int opb, int uniform_bits,
+                                          int stage_mode, cudaStream_t stream) {
+  switch (stage_mode) {
+    case 0:
+      return LaunchRotatedGroupInlineBlocks<0>(args, total_blocks, smem_bytes,
+                                               opb, uniform_bits, stream);
+    case 1:
+      return LaunchRotatedGroupInlineBlocks<1>(args, total_blocks, smem_bytes,
+                                               opb, uniform_bits, stream);
+    default:
+      return LaunchRotatedGroupInlineBlocks<2>(args, total_blocks, smem_bytes,
+                                               opb, 0, stream);
+  }
+}
+
+bool ValidateInlineGroupMember(const LiteRtNvidiaSubbyteGemvGroupMember& m) {
+  if (m.packed_weights == nullptr || m.scales == nullptr ||
+      m.output == nullptr) {
+    return false;
+  }
+  if (m.bit_width != 2 && m.bit_width != 4 && m.bit_width != 8) {
+    return false;
+  }
+  if (m.output_fp32 != 0 && m.output_fp32 != 1) {
+    return false;
+  }
+  if (m.output_size <= 0 || m.output_offset < 0 ||
+      static_cast<int64_t>(m.output_stride) <
+          static_cast<int64_t>(m.output_offset) + m.output_size) {
+    return false;
+  }
+  if (m.act_mode == kLiteRtNvidiaSubbyteGemvActBf16Plain) {
+    return m.centered == 0;
+  }
+  if (m.act_mode == kLiteRtNvidiaSubbyteGemvActBf16DynamicInt8 ||
+      m.act_mode == kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8) {
+    return m.centered == 0 || m.centered == 1;
+  }
+  return false;
 }
 
 bool ValidateGroupMember(const LiteRtNvidiaSubbyteGemvGroupMember& m) {
@@ -2513,4 +2825,206 @@ extern "C" cudaError_t LiteRtNvidiaLaunchRotatedGroupFused(
   return LiteRtNvidiaLaunchBf16SubbyteGemvGroup(
       members + fused_members, num_members - fused_members, rows, input_size,
       stream);
+}
+
+extern "C" void LiteRtNvidiaSetRotatedGroupInlineForTest(int32_t enabled) {
+  rotated_group_inline.store(enabled, std::memory_order_relaxed);
+}
+
+extern "C" cudaError_t LiteRtNvidiaLaunchRotatedGroupInline(
+    const void* x, const LiteRtNvidiaRotatedGroupInlineKey* keys, int num_keys,
+    const LiteRtNvidiaSubbyteGemvGroupMember* members,
+    const int32_t* member_keys, int num_members, int rows, int input_size,
+    cudaStream_t stream) {
+  if (x == nullptr || keys == nullptr || members == nullptr ||
+      member_keys == nullptr || num_keys <= 0 || num_members <= 0 ||
+      rows <= 0 || rows > kLiteRtNvidiaSubbyteGemvMaxRows || input_size <= 0 ||
+      input_size % 16 != 0) {
+    return cudaErrorInvalidValue;
+  }
+  for (int i = 0; i < num_members; ++i) {
+    if (member_keys[i] < 0 || member_keys[i] >= num_keys ||
+        !ValidateInlineGroupMember(members[i])) {
+      return cudaErrorInvalidValue;
+    }
+  }
+  // Everything below that does not apply leaves the group to the existing
+  // path; nothing has been launched.
+  if (!RotatedGroupInlineEnabled() || rows != 1 ||
+      input_size > kInlineMaxInputSize || num_keys > kInlineMaxKeys) {
+    return cudaErrorNotSupported;
+  }
+  for (int i = 0; i < num_members; ++i) {
+    if (members[i].act_mode != kLiteRtNvidiaSubbyteGemvActFp32DynamicInt8) {
+      return cudaErrorNotSupported;
+    }
+  }
+
+  InlineKeyDesc key_descs[kInlineMaxKeys] = {};
+  size_t key_smem_bytes[kInlineMaxKeys] = {};
+  alignas(16) float dummy_output = 0.0f;
+  for (int k = 0; k < num_keys; ++k) {
+    const LiteRtNvidiaRotatedGroupInlineKey& key = keys[k];
+    if (key.d <= 0 || key.rot_d == nullptr ||
+        (key.two_stage != 0 && key.two_stage != 1) ||
+        (key.two_stage != 0 && key.rot_m == nullptr)) {
+      return cudaErrorNotSupported;
+    }
+    const LiteRtNvidiaRotatedLinearRotationShape shape = {
+        1, input_size, key.d, key.two_stage,
+        kLiteRtNvidiaRotatedLinearRotationOutFp32};
+    LiteRtNvidiaRotatedLinearRotationPlan plan = {};
+    if (!LiteRtNvidiaPlanRotatedLinearRotation(
+            &shape, x, key.rot_d, key.rot_m, &dummy_output, /*tiles=*/1,
+            kInlineMaxDynamicSmem, &plan)) {
+      return cudaErrorNotSupported;
+    }
+    // Always use kSwizzle=true in the inline kernel: rounding x_stride4 up to a
+    // multiple of 8 keeps (c4 ^ (r & 7)) injective and in-bounds for every d
+    // (including d = 16) while halving kernel instantiations and matching
+    // RotatedGroupFusedKernel's register profile.
+    const int32_t d4 = key.d >> 2;
+    const int32_t m = input_size / key.d;
+    const int32_t x_stride4 = (d4 + 7) & ~7;
+    int32_t tile_stride4 = plan.tile_stride4;
+    int32_t rd_stride4 = plan.rd_stride4;
+    int32_t rm_stride4 = plan.rm_stride4;
+    size_t smem_bytes = plan.smem_bytes;
+    if (x_stride4 != plan.x_stride4) {
+      const size_t base_bytes =
+          static_cast<size_t>(m) *
+          static_cast<size_t>(x_stride4 + tile_stride4) * sizeof(float4);
+      if (base_bytes > kInlineMaxDynamicSmem) {
+        tile_stride4 = key.two_stage != 0 ? d4 : 0;
+      }
+      const size_t min_base =
+          static_cast<size_t>(m) *
+          static_cast<size_t>(x_stride4 + tile_stride4) * sizeof(float4);
+      if (min_base > kInlineMaxDynamicSmem) {
+        return cudaErrorNotSupported;
+      }
+      const int32_t m4 = m >> 2;
+      const int32_t pad_rd = (d4 & 1) == 0 ? (d4 + 1) : d4;
+      const int32_t pad_rm = (m4 & 1) == 0 ? (m4 + 1) : m4;
+      rd_stride4 = 0;
+      rm_stride4 = 0;
+      smem_bytes = min_base;
+      auto try_stage = [&](int32_t try_rd, int32_t try_rm) -> bool {
+        const size_t extra =
+            (static_cast<size_t>(key.d) * static_cast<size_t>(try_rd) +
+             (key.two_stage != 0
+                  ? static_cast<size_t>(m) * static_cast<size_t>(try_rm)
+                  : 0u)) *
+            sizeof(float4);
+        if (min_base + extra <= kInlineMaxDynamicSmem) {
+          rd_stride4 = try_rd;
+          rm_stride4 = key.two_stage != 0 ? try_rm : 0;
+          smem_bytes = min_base + extra;
+          return true;
+        }
+        return false;
+      };
+      if (key.two_stage != 0) {
+        if (!try_stage(pad_rd, pad_rm) && !try_stage(d4, m4) &&
+            !try_stage(pad_rd, 0)) {
+          try_stage(d4, 0);
+        }
+      } else {
+        if (!try_stage(pad_rd, 0)) {
+          try_stage(d4, 0);
+        }
+      }
+    }
+    key_descs[k].x = static_cast<const uint2*>(x);
+    key_descs[k].rot_d4 = reinterpret_cast<const float4*>(key.rot_d);
+    key_descs[k].rot_m4 = reinterpret_cast<const float4*>(key.rot_m);
+    key_descs[k].input_size = input_size;
+    key_descs[k].d = key.d;
+    key_descs[k].two_stage = key.two_stage;
+    key_descs[k].x_stride4 = x_stride4;
+    key_descs[k].tile_stride4 = tile_stride4;
+    key_descs[k].rd_stride4 = rd_stride4;
+    key_descs[k].rm_stride4 = rm_stride4;
+    key_smem_bytes[k] = smem_bytes;
+  }
+
+  // Validate total blocks across all chunks before launching any chunk.
+  int64_t grand_total_blocks = 0;
+  for (int base = 0; base < num_members;
+       base += kLiteRtNvidiaSubbyteGemvGroupMaxMembers) {
+    const int chunk =
+        (num_members - base) < kLiteRtNvidiaSubbyteGemvGroupMaxMembers
+            ? (num_members - base)
+            : kLiteRtNvidiaSubbyteGemvGroupMaxMembers;
+    int64_t chunk_total_outputs = 0;
+    for (int i = 0; i < chunk; ++i) {
+      chunk_total_outputs += members[base + i].output_size;
+    }
+    const int32_t opb =
+        SelectDynamicGroupOutputsPerBlock(rows, chunk_total_outputs);
+    for (int i = 0; i < chunk; ++i) {
+      const int32_t num_blocks = (members[base + i].output_size + opb - 1) / opb;
+      grand_total_blocks += num_blocks;
+      if (grand_total_blocks > kInlineMaxTotalBlocks) {
+        return cudaErrorNotSupported;
+      }
+    }
+  }
+  if (grand_total_blocks <= 0) {
+    return cudaErrorNotSupported;
+  }
+
+  for (int base = 0; base < num_members;
+       base += kLiteRtNvidiaSubbyteGemvGroupMaxMembers) {
+    const int chunk =
+        (num_members - base) < kLiteRtNvidiaSubbyteGemvGroupMaxMembers
+            ? (num_members - base)
+            : kLiteRtNvidiaSubbyteGemvGroupMaxMembers;
+    int64_t chunk_total_outputs = 0;
+    for (int i = 0; i < chunk; ++i) {
+      chunk_total_outputs += members[base + i].output_size;
+    }
+    const int32_t opb =
+        SelectDynamicGroupOutputsPerBlock(rows, chunk_total_outputs);
+
+    InlineArgs args = {};
+
+    int uniform_bits = members[base].bit_width;
+    int32_t chunk_blocks = 0;
+    bool all_one_stage = true;
+    bool all_two_stage = true;
+    size_t smem_bytes = 0;
+    for (int i = 0; i < chunk; ++i) {
+      const LiteRtNvidiaSubbyteGemvGroupMember& src = members[base + i];
+      const int32_t k = member_keys[base + i];
+      if (src.bit_width != uniform_bits) {
+        uniform_bits = 0;
+      }
+      if (keys[k].two_stage != 0) {
+        all_one_stage = false;
+      } else {
+        all_two_stage = false;
+      }
+      if (key_smem_bytes[k] > smem_bytes) {
+        smem_bytes = key_smem_bytes[k];
+      }
+      const int32_t num_blocks = (src.output_size + opb - 1) / opb;
+      args.group.members[i] =
+          MakeGroupMemberDesc(src, chunk_blocks, num_blocks, opb);
+      args.member_keys[i] = key_descs[k];
+      args.member_keys[i].end_block = chunk_blocks + num_blocks;
+      chunk_blocks += num_blocks;
+    }
+    args.group.num_members = chunk;
+    args.group.input_size = input_size;
+    args.num_members = chunk;
+
+    const int stage_mode = all_one_stage ? 0 : (all_two_stage ? 1 : 2);
+    const cudaError_t status = LaunchRotatedGroupInlineStage(
+        args, chunk_blocks, smem_bytes, opb, uniform_bits, stage_mode, stream);
+    if (status != cudaSuccess) {
+      return status;
+    }
+  }
+  return cudaSuccess;
 }

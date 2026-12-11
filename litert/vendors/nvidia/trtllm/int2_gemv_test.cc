@@ -428,6 +428,23 @@ struct ScopedRotatedGroupFusedDebug {
   }
 };
 
+struct ScopedRotatedGroupInline {
+  explicit ScopedRotatedGroupInline(int32_t enabled) {
+    LiteRtNvidiaSetRotatedGroupInlineForTest(enabled);
+  }
+  ~ScopedRotatedGroupInline() { LiteRtNvidiaSetRotatedGroupInlineForTest(-1); }
+};
+
+bool DeviceBytesEqual(const void* a, const void* b, size_t bytes) {
+  std::vector<uint8_t> ha(bytes);
+  std::vector<uint8_t> hb(bytes);
+  EXPECT_EQ(cudaMemcpy(ha.data(), a, bytes, cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  EXPECT_EQ(cudaMemcpy(hb.data(), b, bytes, cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  return std::memcmp(ha.data(), hb.data(), bytes) == 0;
+}
+
 struct FusedKeySpec {
   int d;
   int two_stage;
@@ -1531,6 +1548,80 @@ TEST(Int2GemvTest, TimesSubbyteGemvShapes) {
             "cold=%6.2f us\n",
             oc.name, forced_opb, want_flat ? "flat" : "looped", blocks, warm_us,
             cold_us);
+      }
+    }
+
+    // Inline rotation-in-GEMV vs two-launch path (Launch A + Launch B) for
+    // I <= 512 decode groups, warm and 256 MiB L2-evicted cold.
+    {
+      struct InlineBenchCase {
+        const char* name;
+        int input_size;
+        int d;
+        int two_stage;
+        int bit_width;
+        int output_size;
+        int centered;
+        int second_bit_width;
+        int second_output_size;
+      };
+      const InlineBenchCase inline_cases[] = {
+          {"[512->2048] d=32 2s int4", 512, 32, 1, 4, 2048, 0, 0, 0},
+          {"[512->256] d=32 2s int4", 512, 32, 1, 4, 256, 0, 0, 0},
+          {"[512->2048] d=16 2s int4", 512, 16, 1, 4, 2048, 0, 0, 0},
+          {"[256->2048] d=16 2s int4", 256, 16, 1, 4, 2048, 0, 0, 0},
+          {"[512->256] d=32 2s int2c", 512, 32, 1, 2, 256, 1, 0, 0},
+          {"[512->512+512] d=32 2s 4+8", 512, 32, 1, 4, 512, 0, 8, 512},
+      };
+      std::printf(
+          "inline_rot_gemv [%s, %d SMs] (us, warm=mean/%d, cold=median/%d with "
+          "256 MiB L2 evict):\n",
+          props.name, sm_count, kWarmIters, kColdIters);
+      ScopedRotatedGroupInline inline_on(1);
+      for (const InlineBenchCase& ic : inline_cases) {
+        std::vector<FusedMemberSpec> mspecs = {
+            {0, ic.bit_width, ic.output_size, ic.centered, 0}};
+        if (ic.second_output_size > 0) {
+          mspecs.push_back(
+              {0, ic.second_bit_width, ic.second_output_size, 0, 0});
+        }
+        FusedGroup grp(ic.input_size, {{ic.d, ic.two_stage, 0}}, mspecs,
+                       24680u + static_cast<uint32_t>(ic.output_size + ic.d));
+        const LiteRtNvidiaRotatedGroupKey* fk = grp.fused_keys();
+        LiteRtNvidiaRotatedGroupInlineKey ik = {};
+        ik.rot_d = fk[0].rot_d;
+        ik.rot_m = fk[0].rot_m;
+        ik.d = fk[0].d;
+        ik.two_stage = fk[0].two_stage;
+        std::vector<int32_t> mkeys(grp.num_members(), 0);
+        std::vector<LiteRtNvidiaSubbyteGemvGroupMember> imembers(
+            grp.fused_members(), grp.fused_members() + grp.num_members());
+        for (auto& m : imembers) {
+          m.activation = nullptr;
+          m.tile_ranges = nullptr;
+          m.num_tiles = 0;
+        }
+        const auto run_two = [&](cudaStream_t s) { return grp.LaunchTwo(s); };
+        const auto run_inline = [&](cudaStream_t s) {
+          return LiteRtNvidiaLaunchRotatedGroupInline(
+              grp.x_fused(), &ik, 1, imembers.data(), mkeys.data(),
+              grp.num_members(), 1, ic.input_size, s);
+        };
+        const float warm_two = measure_warm(run_two);
+        const float cold_two = measure_cold(run_two);
+        const float warm_in = measure_warm(run_inline);
+        const float cold_in = measure_cold(run_inline);
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        for (int m = 0; m < grp.num_members(); ++m) {
+          EXPECT_TRUE(DeviceBytesEqual(grp.out_two(m), grp.out_fused(m),
+                                       grp.out_bytes(m)))
+              << ic.name << " member=" << m;
+        }
+        std::printf(
+            "inline_rot_gemv %-28s warm: two=%6.2f in=%6.2f (%.2fx)  "
+            "cold: two=%6.2f in=%6.2f (%.2fx)\n",
+            ic.name, warm_two, warm_in, warm_in / warm_two, cold_two, cold_in,
+            cold_in / cold_two);
       }
     }
 
@@ -4449,6 +4540,587 @@ TEST(Int2GemvTest, FlatGroupGemvGraphCaptureReplay) {
 
   EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
   EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+// Builds inline key/member arrays referencing `group`'s buffers with null
+// workspace activation/tile_ranges pointers (proving inline never reads them).
+void BuildInlineDescriptors(
+    const FusedGroup& group, const std::vector<int32_t>& member_keys,
+    std::vector<LiteRtNvidiaRotatedGroupInlineKey>* inline_keys,
+    std::vector<LiteRtNvidiaSubbyteGemvGroupMember>* inline_members) {
+  inline_keys->resize(group.num_keys());
+  const LiteRtNvidiaRotatedGroupKey* fk = group.fused_keys();
+  for (int k = 0; k < group.num_keys(); ++k) {
+    (*inline_keys)[k] = {fk[k].rot_d, fk[k].rot_m, fk[k].d, fk[k].two_stage};
+  }
+  inline_members->assign(group.fused_members(),
+                         group.fused_members() + group.num_members());
+  for (auto& m : *inline_members) {
+    m.activation = nullptr;
+    m.tile_ranges = nullptr;
+    m.num_tiles = 0;
+  }
+  ASSERT_EQ(static_cast<int>(member_keys.size()), group.num_members());
+}
+
+TEST(Int2GemvTest, InlineGroupMatchesTwoLaunchesBitForBit) {
+  ScopedRotatedGroupInline enabled(1);
+
+  // Part 1: sweep I {64, 128, 256, 512} x d {16, 32} x two_stage {0, 1} x
+  // O {1, 8, 250, 2048} across widths {2, 4, 8}, centered, and FP32 outputs.
+  uint32_t seed = 314159u;
+  const int outputs[] = {1, 8, 250, 2048};
+  int combo_idx = 0;
+  for (const int input_size : {64, 128, 256, 512}) {
+    for (const int d : {16, 32}) {
+      for (const int two_stage : {0, 1}) {
+        const int m = input_size / d;
+        const bool plan_eligible = (two_stage == 0) || ((m & 3) == 0);
+        for (const int out_size : outputs) {
+          const int bit_width =
+              (combo_idx % 3 == 0) ? 2 : ((combo_idx % 3 == 1) ? 4 : 8);
+          const int centered = (combo_idx & 1);
+          const int output_fp32 = ((combo_idx >> 1) & 1);
+          ++combo_idx;
+          SCOPED_TRACE(::testing::Message()
+                       << "I=" << input_size << " d=" << d
+                       << " two_stage=" << two_stage << " O=" << out_size
+                       << " bits=" << bit_width << " centered=" << centered
+                       << " fp32=" << output_fp32);
+          FusedGroup group(input_size, {{d, two_stage, 0}},
+                           {{0, bit_width, out_size, centered, output_fp32}},
+                           seed++);
+          ASSERT_NO_FATAL_FAILURE(group.Poison());
+          std::vector<int32_t> mkeys = {0};
+          std::vector<LiteRtNvidiaRotatedGroupInlineKey> ikeys;
+          std::vector<LiteRtNvidiaSubbyteGemvGroupMember> imembers;
+          ASSERT_NO_FATAL_FAILURE(
+              BuildInlineDescriptors(group, mkeys, &ikeys, &imembers));
+
+          const cudaError_t status = LiteRtNvidiaLaunchRotatedGroupInline(
+              group.x_fused(), ikeys.data(), group.num_keys(), imembers.data(),
+              mkeys.data(), group.num_members(), 1, input_size, nullptr);
+          if (!plan_eligible) {
+            EXPECT_EQ(status, cudaErrorNotSupported);
+            continue;
+          }
+          ASSERT_EQ(status, cudaSuccess);
+          ASSERT_EQ(group.LaunchTwo(nullptr), cudaSuccess);
+          ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+          EXPECT_TRUE(DeviceBytesEqual(group.out_two(0), group.out_fused(0),
+                                       group.out_bytes(0)));
+        }
+      }
+    }
+  }
+
+  // Part 2: all 4 forced OPB instantiations {1, 2, 4, 8} across uniform widths
+  // {2, 4, 8}, mixed widths, 1-stage, 2-stage, mixed stages, and d={16, 32}
+  // (including padded-stride swizzle for d=16 and mixed d=16 + d=32).
+  for (const int opb : {1, 2, 4, 8}) {
+    ScopedOutputsPerBlock opb_guard(opb);
+    for (const int d : {16, 32}) {
+      for (const int two_stage : {0, 1}) {
+        for (const int bit_width : {2, 4, 8}) {
+          SCOPED_TRACE(::testing::Message()
+                       << "opb=" << opb << " d=" << d
+                       << " two_stage=" << two_stage << " bits=" << bit_width);
+          FusedGroup group(512, {{d, two_stage, 0}},
+                           {{0, bit_width, 67, bit_width == 2 ? 1 : 0, 0}},
+                           seed++);
+          ASSERT_NO_FATAL_FAILURE(group.Poison());
+          std::vector<int32_t> mkeys = {0};
+          std::vector<LiteRtNvidiaRotatedGroupInlineKey> ikeys;
+          std::vector<LiteRtNvidiaSubbyteGemvGroupMember> imembers;
+          ASSERT_NO_FATAL_FAILURE(
+              BuildInlineDescriptors(group, mkeys, &ikeys, &imembers));
+          ASSERT_EQ(LiteRtNvidiaLaunchRotatedGroupInline(
+                        group.x_fused(), ikeys.data(), 1, imembers.data(),
+                        mkeys.data(), 1, 1, 512, nullptr),
+                    cudaSuccess);
+          ASSERT_EQ(group.LaunchTwo(nullptr), cudaSuccess);
+          ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+          EXPECT_TRUE(DeviceBytesEqual(group.out_two(0), group.out_fused(0),
+                                       group.out_bytes(0)));
+        }
+      }
+    }
+
+    // Multi-key (4 keys: mixed 1-stage + 2-stage, mixed d=16 + d=32), mixed
+    // bit widths, centered + plain, BF16 + FP32 outputs, 1..17 members
+    // exercising multi-chunk launches.
+    for (const int num_members : {1, 4, 8, 9, 17}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "opb=" << opb << " num_members=" << num_members);
+      const std::vector<FusedKeySpec> kspecs = {
+          {32, 0, 0}, {32, 1, 0}, {16, 0, 0}, {16, 1, 0}};
+      std::vector<FusedMemberSpec> mspecs;
+      std::vector<int32_t> mkeys;
+      const int kWidths[3] = {2, 4, 8};
+      for (int m = 0; m < num_members; ++m) {
+        const int key = m % 4;
+        const int bits = kWidths[m % 3];
+        const int out = 13 + (m * 7) % 35;
+        mspecs.push_back({key, bits, out, m & 1, (m >> 1) & 1});
+        mkeys.push_back(key);
+      }
+      FusedGroup group(512, kspecs, mspecs, seed++);
+      ASSERT_NO_FATAL_FAILURE(group.Poison());
+      std::vector<LiteRtNvidiaRotatedGroupInlineKey> ikeys;
+      std::vector<LiteRtNvidiaSubbyteGemvGroupMember> imembers;
+      ASSERT_NO_FATAL_FAILURE(
+          BuildInlineDescriptors(group, mkeys, &ikeys, &imembers));
+      ASSERT_EQ(
+          LiteRtNvidiaLaunchRotatedGroupInline(
+              group.x_fused(), ikeys.data(), group.num_keys(), imembers.data(),
+              mkeys.data(), num_members, 1, 512, nullptr),
+          cudaSuccess);
+      ASSERT_EQ(group.LaunchTwo(nullptr), cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      for (int m = 0; m < num_members; ++m) {
+        EXPECT_TRUE(DeviceBytesEqual(group.out_two(m), group.out_fused(m),
+                                     group.out_bytes(m)))
+            << "member=" << m;
+      }
+    }
+  }
+
+  // Part 3: shared concatenated output buffer (non-zero output_offset and
+  // output_stride > output_size) plus edge activation rows (all zeros,
+  // all negative, all positive, single outlier).
+  {
+    constexpr int kIn = 512;
+    const int widths[3] = {19, 37, 24};
+    const int total_out = widths[0] + widths[1] + widths[2];
+    FusedGroup group(kIn, {{32, 1, 0}, {16, 1, 0}},
+                     {{0, 2, widths[0], 1, 0},
+                      {1, 4, widths[1], 0, 0},
+                      {0, 8, widths[2], 1, 0}},
+                     seed++);
+    CudaAllocation d_cat_two = AllocateCuda(static_cast<size_t>(total_out) * 2);
+    CudaAllocation d_cat_in = AllocateCuda(static_cast<size_t>(total_out) * 2);
+    std::vector<int32_t> mkeys = {0, 1, 0};
+    std::vector<LiteRtNvidiaRotatedGroupInlineKey> ikeys;
+    std::vector<LiteRtNvidiaSubbyteGemvGroupMember> imembers;
+    ASSERT_NO_FATAL_FAILURE(
+        BuildInlineDescriptors(group, mkeys, &ikeys, &imembers));
+    std::vector<LiteRtNvidiaSubbyteGemvGroupMember> two_members(
+        group.fused_members(), group.fused_members() + 3);
+    int offset = 0;
+    for (int m = 0; m < 3; ++m) {
+      two_members[m].activation = group.fused_keys()[mkeys[m]].rotated;
+      two_members[m].tile_ranges = group.fused_keys()[mkeys[m]].tile_ranges;
+      two_members[m].output = d_cat_two.get();
+      two_members[m].output_stride = total_out;
+      two_members[m].output_offset = offset;
+      imembers[m].output = d_cat_in.get();
+      imembers[m].output_stride = total_out;
+      imembers[m].output_offset = offset;
+      offset += widths[m];
+    }
+
+    std::vector<std::vector<uint16_t>> edge_rows(4, std::vector<uint16_t>(kIn));
+    // Row 0: all zeros.
+    for (int k = 0; k < kIn; ++k) {
+      edge_rows[0][k] = FloatToBf16Bits(0.0f);
+      edge_rows[1][k] =
+          FloatToBf16Bits(-0.5f - 0.01f * static_cast<float>(k % 17));
+      edge_rows[2][k] =
+          FloatToBf16Bits(0.5f + 0.01f * static_cast<float>(k % 17));
+      edge_rows[3][k] = FloatToBf16Bits(k == 137 ? 128.0f : -0.125f);
+    }
+    for (size_t e = 0; e < edge_rows.size(); ++e) {
+      SCOPED_TRACE(::testing::Message() << "edge_row=" << e);
+      group.SetInputBits(edge_rows[e]);
+      ASSERT_EQ(
+          cudaMemset(d_cat_two.get(), 0xaa, static_cast<size_t>(total_out) * 2),
+          cudaSuccess);
+      ASSERT_EQ(
+          cudaMemset(d_cat_in.get(), 0xff, static_cast<size_t>(total_out) * 2),
+          cudaSuccess);
+      for (int k = 0; k < 2; ++k) {
+        const LiteRtNvidiaRotatedGroupKey& fk = group.fused_keys()[k];
+        const LiteRtNvidiaRotatedLinearRotationShape rshape = {
+            1, kIn, fk.d, fk.two_stage,
+            kLiteRtNvidiaRotatedLinearRotationOutFp32};
+        ASSERT_EQ(LiteRtNvidiaLaunchRotatedLinearRotation(
+                      &rshape, group.x_fused(), fk.rot_d, fk.rot_m, fk.rotated,
+                      fk.tile_ranges, fk.tiles, nullptr),
+                  cudaSuccess);
+      }
+      ASSERT_EQ(LiteRtNvidiaLaunchBf16SubbyteGemvGroup(two_members.data(), 3, 1,
+                                                       kIn, nullptr),
+                cudaSuccess);
+      ASSERT_EQ(LiteRtNvidiaLaunchRotatedGroupInline(
+                    group.x_fused(), ikeys.data(), 2, imembers.data(),
+                    mkeys.data(), 3, 1, kIn, nullptr),
+                cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      EXPECT_TRUE(DeviceBytesEqual(d_cat_two.get(), d_cat_in.get(),
+                                   static_cast<size_t>(total_out) * 2));
+    }
+  }
+}
+
+TEST(Int2GemvTest, InlineGroupDeclinesWithoutLaunching) {
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+
+  // Helper that captures `fn(stream)` and verifies expected status and 0
+  // captured CUDA graph nodes.
+  auto expect_decline_no_launch = [&](const char* label,
+                                      cudaError_t expected_status,
+                                      const auto& fn) {
+    SCOPED_TRACE(label);
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+              cudaSuccess);
+    const cudaError_t status = fn(stream);
+    ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+    EXPECT_EQ(status, expected_status);
+    ASSERT_NE(graph, nullptr);
+    size_t num_nodes = 999;
+    ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &num_nodes), cudaSuccess);
+    EXPECT_EQ(num_nodes, 0u);
+    ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  };
+
+  auto expect_poisoned = [](const FusedGroup& group) {
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    for (int m = 0; m < group.num_members(); ++m) {
+      std::vector<uint8_t> out(group.out_bytes(m));
+      ASSERT_EQ(cudaMemcpy(out.data(), group.out_fused(m), out.size(),
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      EXPECT_EQ(std::count(out.begin(), out.end(), 0xff),
+                static_cast<std::ptrdiff_t>(out.size()));
+    }
+  };
+
+  FusedGroup base(512, {{32, 1, 0}}, {{0, 4, 64, 0, 0}}, 9101u);
+  ASSERT_NO_FATAL_FAILURE(base.Poison());
+  std::vector<int32_t> mkeys = {0};
+  std::vector<LiteRtNvidiaRotatedGroupInlineKey> ikeys;
+  std::vector<LiteRtNvidiaSubbyteGemvGroupMember> imembers;
+  ASSERT_NO_FATAL_FAILURE(
+      BuildInlineDescriptors(base, mkeys, &ikeys, &imembers));
+
+  // 1. Switch off (explicit 0 and default when env unset).
+  {
+    ScopedRotatedGroupInline disabled(0);
+    expect_decline_no_launch("switch_off", cudaErrorNotSupported,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   base.x_fused(), ikeys.data(), 1,
+                                   imembers.data(), mkeys.data(), 1, 1, 512, s);
+                             });
+  }
+  if (std::getenv("LITERT_NVIDIA_ROTATED_GROUP_INLINE") == nullptr) {
+    ScopedRotatedGroupInline restore(-1);
+    expect_decline_no_launch("default_off", cudaErrorNotSupported,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   base.x_fused(), ikeys.data(), 1,
+                                   imembers.data(), mkeys.data(), 1, 1, 512, s);
+                             });
+  }
+
+  ScopedRotatedGroupInline enabled(1);
+
+  // 2. rows != 1.
+  for (int rows = 2; rows <= kLiteRtNvidiaSubbyteGemvMaxRows; ++rows) {
+    expect_decline_no_launch(
+        "rows_gt_1", cudaErrorNotSupported, [&](cudaStream_t s) {
+          return LiteRtNvidiaLaunchRotatedGroupInline(
+              base.x_fused(), ikeys.data(), 1, imembers.data(), mkeys.data(), 1,
+              rows, 512, s);
+        });
+  }
+
+  // 3. input_size > 512.
+  {
+    FusedGroup wide(1024, {{32, 1, 0}}, {{0, 4, 64, 0, 0}}, 9102u);
+    ASSERT_NO_FATAL_FAILURE(wide.Poison());
+    std::vector<LiteRtNvidiaRotatedGroupInlineKey> wkeys;
+    std::vector<LiteRtNvidiaSubbyteGemvGroupMember> wmembers;
+    ASSERT_NO_FATAL_FAILURE(
+        BuildInlineDescriptors(wide, mkeys, &wkeys, &wmembers));
+    expect_decline_no_launch(
+        "input_gt_512", cudaErrorNotSupported, [&](cudaStream_t s) {
+          return LiteRtNvidiaLaunchRotatedGroupInline(
+              wide.x_fused(), wkeys.data(), 1, wmembers.data(), mkeys.data(), 1,
+              1, 1024, s);
+        });
+    ASSERT_NO_FATAL_FAILURE(expect_poisoned(wide));
+  }
+
+  // 4. Unrotated key (d == 0) and non-FP32-dynamic-INT8 member.
+  {
+    LiteRtNvidiaRotatedGroupInlineKey unrot = ikeys[0];
+    unrot.d = 0;
+    expect_decline_no_launch("unrotated_key", cudaErrorNotSupported,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   base.x_fused(), &unrot, 1, imembers.data(),
+                                   mkeys.data(), 1, 1, 512, s);
+                             });
+    LiteRtNvidiaSubbyteGemvGroupMember bf16_m = imembers[0];
+    bf16_m.act_mode = kLiteRtNvidiaSubbyteGemvActBf16DynamicInt8;
+    expect_decline_no_launch("bf16_member", cudaErrorNotSupported,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   base.x_fused(), ikeys.data(), 1, &bf16_m,
+                                   mkeys.data(), 1, 1, 512, s);
+                             });
+    LiteRtNvidiaSubbyteGemvGroupMember plain_m = imembers[0];
+    plain_m.act_mode = kLiteRtNvidiaSubbyteGemvActBf16Plain;
+    plain_m.centered = 0;
+    expect_decline_no_launch("plain_member", cudaErrorNotSupported,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   base.x_fused(), ikeys.data(), 1, &plain_m,
+                                   mkeys.data(), 1, 1, 512, s);
+                             });
+  }
+
+  // 5. Key rejected by LiteRtNvidiaPlanRotatedLinearRotation (misaligned x,
+  // misaligned rot_d/rot_m, m % 4 != 0 on two-stage, d % 4 != 0).
+  {
+    const void* misaligned_x = static_cast<const uint16_t*>(base.x_fused()) + 1;
+    expect_decline_no_launch("misaligned_x", cudaErrorNotSupported,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   misaligned_x, ikeys.data(), 1,
+                                   imembers.data(), mkeys.data(), 1, 1, 512, s);
+                             });
+    LiteRtNvidiaRotatedGroupInlineKey bad_rd = ikeys[0];
+    bad_rd.rot_d = ikeys[0].rot_d + 1;
+    expect_decline_no_launch("misaligned_rot_d", cudaErrorNotSupported,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   base.x_fused(), &bad_rd, 1, imembers.data(),
+                                   mkeys.data(), 1, 1, 512, s);
+                             });
+    LiteRtNvidiaRotatedGroupInlineKey bad_rm = ikeys[0];
+    bad_rm.rot_m = ikeys[0].rot_m + 1;
+    expect_decline_no_launch("misaligned_rot_m", cudaErrorNotSupported,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   base.x_fused(), &bad_rm, 1, imembers.data(),
+                                   mkeys.data(), 1, 1, 512, s);
+                             });
+    LiteRtNvidiaRotatedGroupInlineKey odd_d = ikeys[0];
+    odd_d.d = 2;
+    odd_d.two_stage = 0;
+    odd_d.rot_m = nullptr;
+    expect_decline_no_launch("d_not_mult_of_4", cudaErrorNotSupported,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   base.x_fused(), &odd_d, 1, imembers.data(),
+                                   mkeys.data(), 1, 1, 64, s);
+                             });
+    LiteRtNvidiaRotatedGroupInlineKey odd_m = ikeys[0];
+    odd_m.d = 32;
+    odd_m.two_stage = 1;
+    expect_decline_no_launch("m_not_mult_of_4", cudaErrorNotSupported,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   base.x_fused(), &odd_m, 1, imembers.data(),
+                                   mkeys.data(), 1, 1, 64, s);
+                             });
+  }
+
+  // 6. More than 4 keys (5 keys).
+  {
+    std::vector<LiteRtNvidiaRotatedGroupInlineKey> five_keys(5, ikeys[0]);
+    expect_decline_no_launch("five_keys", cudaErrorNotSupported,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   base.x_fused(), five_keys.data(), 5,
+                                   imembers.data(), mkeys.data(), 1, 1, 512, s);
+                             });
+  }
+
+  // 7. More than 2,048 blocks (single member 2049 blocks AND multi-chunk
+  // 10 members x 256 blocks = 2560 where chunk 0 alone is 2048).
+  {
+    ScopedOutputsPerBlock opb1(1);
+    FusedGroup too_many(512, {{32, 1, 0}}, {{0, 4, 2049, 0, 0}}, 9103u);
+    ASSERT_NO_FATAL_FAILURE(too_many.Poison());
+    std::vector<LiteRtNvidiaRotatedGroupInlineKey> tkeys;
+    std::vector<LiteRtNvidiaSubbyteGemvGroupMember> tmembers;
+    ASSERT_NO_FATAL_FAILURE(
+        BuildInlineDescriptors(too_many, mkeys, &tkeys, &tmembers));
+    expect_decline_no_launch("blocks_2049", cudaErrorNotSupported,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   too_many.x_fused(), tkeys.data(), 1,
+                                   tmembers.data(), mkeys.data(), 1, 1, 512, s);
+                             });
+    ASSERT_NO_FATAL_FAILURE(expect_poisoned(too_many));
+
+    std::vector<FusedMemberSpec> ten_specs(10, {0, 4, 256, 0, 0});
+    std::vector<int32_t> ten_mkeys(10, 0);
+    FusedGroup multi_chunk_over(512, {{32, 1, 0}}, ten_specs, 9104u);
+    ASSERT_NO_FATAL_FAILURE(multi_chunk_over.Poison());
+    std::vector<LiteRtNvidiaRotatedGroupInlineKey> mckeys;
+    std::vector<LiteRtNvidiaSubbyteGemvGroupMember> mcmembers;
+    ASSERT_NO_FATAL_FAILURE(BuildInlineDescriptors(multi_chunk_over, ten_mkeys,
+                                                   &mckeys, &mcmembers));
+    expect_decline_no_launch(
+        "multi_chunk_over_2048", cudaErrorNotSupported, [&](cudaStream_t s) {
+          return LiteRtNvidiaLaunchRotatedGroupInline(
+              multi_chunk_over.x_fused(), mckeys.data(), 1, mcmembers.data(),
+              ten_mkeys.data(), 10, 1, 512, s);
+        });
+    ASSERT_NO_FATAL_FAILURE(expect_poisoned(multi_chunk_over));
+  }
+
+  // 8. Invalid arguments return cudaErrorInvalidValue with 0 nodes launched.
+  {
+    expect_decline_no_launch("null_x", cudaErrorInvalidValue,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   nullptr, ikeys.data(), 1, imembers.data(),
+                                   mkeys.data(), 1, 1, 512, s);
+                             });
+    expect_decline_no_launch("null_keys", cudaErrorInvalidValue,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   base.x_fused(), nullptr, 1, imembers.data(),
+                                   mkeys.data(), 1, 1, 512, s);
+                             });
+    expect_decline_no_launch("null_member_keys", cudaErrorInvalidValue,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   base.x_fused(), ikeys.data(), 1,
+                                   imembers.data(), nullptr, 1, 1, 512, s);
+                             });
+    int32_t oob_key = 1;
+    expect_decline_no_launch("oob_member_key", cudaErrorInvalidValue,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   base.x_fused(), ikeys.data(), 1,
+                                   imembers.data(), &oob_key, 1, 1, 512, s);
+                             });
+    LiteRtNvidiaSubbyteGemvGroupMember bad_bits = imembers[0];
+    bad_bits.bit_width = 3;
+    expect_decline_no_launch("bad_bits", cudaErrorInvalidValue,
+                             [&](cudaStream_t s) {
+                               return LiteRtNvidiaLaunchRotatedGroupInline(
+                                   base.x_fused(), ikeys.data(), 1, &bad_bits,
+                                   mkeys.data(), 1, 1, 512, s);
+                             });
+  }
+  ASSERT_NO_FATAL_FAILURE(expect_poisoned(base));
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+TEST(Int2GemvTest, InlineGroupGraphCaptureReplay) {
+  ScopedRotatedGroupInline enabled(1);
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+
+  // Case 1: <= 8 members (2 keys: 1-stage d=32 and 2-stage d=16; 3 members
+  // covering INT2 centered, INT4, INT8 + FP32 output) -> exactly 1 graph node.
+  {
+    FusedGroup group(512, {{32, 0, 0}, {16, 1, 0}},
+                     {{0, 2, 64, 1, 0}, {1, 4, 96, 0, 0}, {1, 8, 32, 0, 1}},
+                     9201u);
+    std::vector<int32_t> mkeys = {0, 1, 1};
+    std::vector<LiteRtNvidiaRotatedGroupInlineKey> ikeys;
+    std::vector<LiteRtNvidiaSubbyteGemvGroupMember> imembers;
+    ASSERT_NO_FATAL_FAILURE(
+        BuildInlineDescriptors(group, mkeys, &ikeys, &imembers));
+
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+              cudaSuccess);
+    const cudaError_t cap_status = LiteRtNvidiaLaunchRotatedGroupInline(
+        group.x_fused(), ikeys.data(), group.num_keys(), imembers.data(),
+        mkeys.data(), group.num_members(), 1, 512, stream);
+    ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+    ASSERT_EQ(cap_status, cudaSuccess);
+
+    size_t num_nodes = 0;
+    ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &num_nodes), cudaSuccess);
+    EXPECT_EQ(num_nodes, 1u);
+
+    cudaGraphExec_t exec = nullptr;
+    ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+
+    std::vector<uint8_t> prev_out0;
+    for (int replay = 0; replay < 3; ++replay) {
+      SCOPED_TRACE(::testing::Message() << "single_chunk replay=" << replay);
+      group.SetInput(9300u + static_cast<uint32_t>(replay) * 37u);
+      ASSERT_NO_FATAL_FAILURE(group.Poison());
+      ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+      ASSERT_EQ(group.LaunchTwo(stream), cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      for (int m = 0; m < group.num_members(); ++m) {
+        EXPECT_TRUE(DeviceBytesEqual(group.out_two(m), group.out_fused(m),
+                                     group.out_bytes(m)))
+            << "member=" << m;
+      }
+      const std::vector<uint8_t> cur0 = group.OutTwoBytes(0);
+      if (replay > 0) {
+        EXPECT_NE(cur0, prev_out0);
+      }
+      prev_out0 = cur0;
+    }
+    EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+    EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  }
+
+  // Case 2: 10 members (> 8) -> exactly 2 captured graph nodes, 3 replays.
+  {
+    std::vector<FusedMemberSpec> mspecs;
+    std::vector<int32_t> mkeys;
+    for (int m = 0; m < 10; ++m) {
+      mspecs.push_back({m & 1, (m % 3 == 0) ? 2 : ((m % 3 == 1) ? 4 : 8),
+                        24 + m * 4, m & 1, (m == 9) ? 1 : 0});
+      mkeys.push_back(m & 1);
+    }
+    FusedGroup group(256, {{32, 1, 0}, {16, 1, 0}}, mspecs, 9202u);
+    std::vector<LiteRtNvidiaRotatedGroupInlineKey> ikeys;
+    std::vector<LiteRtNvidiaSubbyteGemvGroupMember> imembers;
+    ASSERT_NO_FATAL_FAILURE(
+        BuildInlineDescriptors(group, mkeys, &ikeys, &imembers));
+
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+              cudaSuccess);
+    const cudaError_t cap_status = LiteRtNvidiaLaunchRotatedGroupInline(
+        group.x_fused(), ikeys.data(), group.num_keys(), imembers.data(),
+        mkeys.data(), group.num_members(), 1, 256, stream);
+    ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+    ASSERT_EQ(cap_status, cudaSuccess);
+
+    size_t num_nodes = 0;
+    ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &num_nodes), cudaSuccess);
+    EXPECT_EQ(num_nodes, 2u);
+
+    cudaGraphExec_t exec = nullptr;
+    ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+
+    for (int replay = 0; replay < 3; ++replay) {
+      SCOPED_TRACE(::testing::Message() << "multi_chunk replay=" << replay);
+      group.SetInput(9400u + static_cast<uint32_t>(replay) * 41u);
+      ASSERT_NO_FATAL_FAILURE(group.Poison());
+      ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+      ASSERT_EQ(group.LaunchTwo(stream), cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      for (int m = 0; m < group.num_members(); ++m) {
+        EXPECT_TRUE(DeviceBytesEqual(group.out_two(m), group.out_fused(m),
+                                     group.out_bytes(m)))
+            << "member=" << m;
+      }
+    }
+    EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+    EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  }
+
   EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
 
