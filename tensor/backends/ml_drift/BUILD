@@ -67,6 +67,7 @@ cc_library(
         "@ml_drift//ml_drift/common:types",
         "@ml_drift//ml_drift/common:util",
         "@ml_drift//ml_drift/common/kernels:fully_connected_util",
+        "@ml_drift//ml_drift/common/task:compiler_options",
         "@ml_drift//ml_drift/common/task:gpu_operation",
         "@ml_drift//ml_drift/common/task:tensor_desc",
         "@ml_drift//ml_drift/common/task:tuning_type",
