@@ -27,13 +27,16 @@ enum class Int8CacheWriteSource : int32_t { kHalf = 0, kBf16 = 1, kFloat = 2 };
 
 // Writes `tokens` rows of `update` ([1, heads, tokens, depth], float type
 // `source`) into the INT8 cache `cache_out` at the row position `*position`
-// (clamped to [0, cache_len - tokens]), quantizing them as TensorRT's
-// per-tensor quantize layer would (clamp to the representable range, round
-// to nearest even, add the zero point). Key caches are [1, heads, cache_len,
-// depth]; with `value_columns` the cache is [1, heads, depth, cache_len] and
-// the rows become columns. The rest of the cache is left as it is when
-// `cache_out` is `cache_in` (the in-place binding LiteRT-LM uses); otherwise
-// `cache_bytes` are copied from `cache_in` first.
+// (clamped to [0, cache_len - tokens]), quantizing them as TFLite's
+// per-tensor affine INT8, real = (q - zero_point) * scale: the nearest step
+// (ties to even) plus the zero point, saturated at -128 and 127, so that the
+// cache holds every real from (-128 - zero_point) * scale to
+// (127 - zero_point) * scale. Key caches are [1, heads, cache_len, depth];
+// with `value_columns` the cache is [1, heads, depth, cache_len] and the rows
+// become columns. The rest of the cache is left as it is when `cache_out` is
+// `cache_in` (the in-place binding LiteRT-LM uses); otherwise `cache_bytes`
+// are copied from `cache_in` first. A scale that is not finite and positive
+// or a zero point that is not an INT8's is cudaErrorInvalidValue.
 cudaError_t LaunchInt8CacheWrite(
     void* cache_out, const void* cache_in, size_t cache_bytes,
     const void* update, Int8CacheWriteSource source, const int32_t* position,
