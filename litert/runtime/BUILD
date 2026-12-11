@@ -599,6 +599,7 @@ cc_library(
         ":tensor_identifier",
         ":tfl_utils",
         "//litert/c:litert_common",
+        "//litert/c:litert_custom_tensor_buffer",
         "//litert/c:litert_model_types",
         "//litert/c:litert_tensor_buffer_header",
         "//litert/c:litert_tensor_buffer_types",
@@ -619,6 +620,26 @@ cc_library(
             "//tflite/c:c_api_opaque",
         ],
     }),
+)
+
+cc_test(
+    name = "external_litert_buffer_context_test",
+    srcs = ["external_litert_buffer_context_test.cc"],
+    deps = [
+        ":external_litert_buffer_context",
+        ":tensor_buffer",
+        ":tensor_identifier",
+        "//litert/c:litert_common",
+        "//litert/c:litert_custom_tensor_buffer",
+        "//litert/c:litert_tensor_buffer_requirements",
+        "//litert/c:litert_tensor_buffer_types",
+        "//litert/c/internal:litert_tensor_buffer_registry",
+        "//litert/cc:litert_environment",
+        "//litert/cc:litert_macros",
+        "//litert/test:matchers",
+        "//tflite/c:common",
+        "@com_google_googletest//:gtest_main",
+    ],
 )
 
 cc_library(

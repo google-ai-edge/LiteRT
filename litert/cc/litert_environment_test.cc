@@ -460,6 +460,31 @@ TEST(EnvironmentTest, RuntimeProxyAbiVersion1_6_0) {
   LITERT_ASSERT_OK_AND_ASSIGN(
       int64_t duration, compiled_model.LastInferenceDurationNanoseconds());
   EXPECT_EQ(duration, -1);
+
+  // 1.8.0 API (CompiledModelCreateBufferForIoTensor) should return
+  // kErrorUnsupported on 1.6.0.
+  LiteRtTensorBuffer tensor_buffer = nullptr;
+  EXPECT_EQ(proxy.CompiledModelCreateBufferForIoTensor(
+                /*compiled_model=*/nullptr, /*signature_index=*/0,
+                /*tensor_name=*/"input", /*is_input=*/true, &tensor_buffer),
+            kLiteRtStatusErrorUnsupported);
+
+  // Buffer creation must keep working on a 1.6.0 runtime by falling back to
+  // the regular allocation path.
+  LITERT_ASSERT_OK_AND_ASSIGN(auto input_buffers,
+                              compiled_model.CreateInputBuffers());
+  EXPECT_FALSE(input_buffers.empty());
+}
+
+TEST(EnvironmentTest, RuntimeProxyAbiVersion1_8_0) {
+  internal::RuntimeProxy proxy(GetLiteRtRuntimeBuiltin(),
+                               internal::RuntimeAbiVersion(1, 8, 0));
+
+  LiteRtTensorBuffer tensor_buffer = nullptr;
+  EXPECT_EQ(proxy.CompiledModelCreateBufferForIoTensor(
+                /*compiled_model=*/nullptr, /*signature_index=*/0,
+                /*tensor_name=*/"input", /*is_input=*/true, &tensor_buffer),
+            kLiteRtStatusErrorInvalidArgument);
 }
 
 TEST(EnvironmentTest, CreateWithSystemGpuAcceleratorHandle) {

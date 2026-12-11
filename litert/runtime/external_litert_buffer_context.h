@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -26,6 +27,7 @@
 #include "absl/log/absl_check.h"  // from @com_google_absl
 #include "litert/c/internal/litert_scheduling_info.h"
 #include "litert/c/litert_common.h"
+#include "litert/c/litert_custom_tensor_buffer.h"
 #include "litert/c/litert_tensor_buffer.h"
 #include "litert/c/litert_tensor_buffer_requirements.h"
 #include "litert/cc/litert_expected.h"
@@ -157,6 +159,12 @@ class LiteRtExternalLiteRtBufferContextT : public TfLiteExternalContext {
     return CreateBufferForTensor(
         reinterpret_cast<const TfLiteOpaqueTensor*>(tensor));
   }
+
+  void RegisterDispatchCustomBufferEndpoint(
+      const TfLiteOpaqueTensor* tensor, void* invocation_context, int io_index,
+      LiteRtCustomTensorBufferIoType io_type);
+
+  void UnregisterDispatchCustomBufferEndpoints(void* invocation_context);
 
   // Sets the async execution mode. It's set by CompiledModel and used by
   // DelegateKernel to decide whether to use async execution mode.
@@ -345,6 +353,14 @@ class LiteRtExternalLiteRtBufferContextT : public TfLiteExternalContext {
                      litert::internal::TensorIdentifierHash,
                      litert::internal::TensorIdentifierEqual>
       tensor_buffers_;
+
+  std::mutex dispatch_buffer_endpoints_mutex_;
+  std::unordered_map<
+      litert::internal::TfLiteTensorIdentifier,
+      std::vector<LiteRtCustomTensorBufferEndpoint>,
+      litert::internal::TensorIdentifierHash,
+      litert::internal::TensorIdentifierEqual>
+      dispatch_buffer_endpoints_;
 
   LiteRtExternalLiteRtBufferContextT(
       const LiteRtExternalLiteRtBufferContextT&) = delete;

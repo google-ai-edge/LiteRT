@@ -323,6 +323,7 @@ typedef enum {
   kLiteRtInterfaceAsync = 1,
   kLiteRtInterfaceGraph = 2,
   kLiteRtInterfaceCustomTensorBufferHandlers = 3,
+  kLiteRtInterfaceCustomTensorBufferHandlersV2 = 4,
 } LiteRtDispatchInterfaceId;
 
 typedef LiteRtStatus (*LiteRtDispatchQueryInterfaceT)(

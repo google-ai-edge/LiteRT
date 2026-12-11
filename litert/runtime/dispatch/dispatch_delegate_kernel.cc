@@ -167,6 +167,10 @@ DispatchDelegateKernel::~DispatchDelegateKernel() {
 
   // Destroy all invocation contexts.
   for (auto invocation_context : node_invocation_contexts_) {
+    if (buffer_context_ != nullptr) {
+      buffer_context_->UnregisterDispatchCustomBufferEndpoints(
+          invocation_context);
+    }
     (void)LiteRtDispatchInvocationContextDestroy(invocation_context);
   }
 }
@@ -364,6 +368,31 @@ Expected<void> DispatchDelegateKernel::InitHelper(
   output_tensor_ids_.reserve(params.output_tensors->size);
   for (int i = 0; i < params.output_tensors->size; ++i) {
     output_tensor_ids_.push_back(params.output_tensors->data[i]);
+  }
+
+  for (size_t node_idx = 0; node_idx < node_invocation_contexts_.size();
+       ++node_idx) {
+    void* invocation_context = node_invocation_contexts_[node_idx];
+    const auto& node_inputs = node_input_tensor_indices_[node_idx];
+    for (size_t io_index = 0; io_index < node_inputs.size(); ++io_index) {
+      auto* tensor =
+          TfLiteOpaqueContextGetOpaqueTensor(context, node_inputs[io_index]);
+      if (tensor != nullptr) {
+        buffer_context_->RegisterDispatchCustomBufferEndpoint(
+            tensor, invocation_context, static_cast<int>(io_index),
+            kLiteRtCustomTensorBufferInput);
+      }
+    }
+    const auto& node_outputs = node_output_tensor_indices_[node_idx];
+    for (size_t io_index = 0; io_index < node_outputs.size(); ++io_index) {
+      auto* tensor =
+          TfLiteOpaqueContextGetOpaqueTensor(context, node_outputs[io_index]);
+      if (tensor != nullptr) {
+        buffer_context_->RegisterDispatchCustomBufferEndpoint(
+            tensor, invocation_context, static_cast<int>(io_index),
+            kLiteRtCustomTensorBufferOutput);
+      }
+    }
   }
 
   LITERT_ASSIGN_OR_RETURN(auto input_tensors,
@@ -1186,20 +1215,7 @@ Expected<void> DispatchDelegateKernel::AllocateTensorBuffersIfNeeded(
 
 Expected<LiteRtTensorBufferPtr> DispatchDelegateKernel::AllocateTensorBuffer(
     TfLiteOpaqueTensor* tfl_tensor) {
-  LITERT_ASSIGN_OR_RETURN(auto requirements_ptr,
-                          buffer_context_->GetBufferRequirements(tfl_tensor));
-  const auto& supported_types = requirements_ptr->SupportedBufferTypes();
-
-  LiteRtTensorBufferType buffer_type = supported_types[0];
-  LITERT_ASSIGN_OR_RETURN(LiteRtRankedTensorType litert_tensor_type,
-                          ConvertTensorType(tfl_tensor));
-  size_t buffer_size = requirements_ptr->BufferSize();
-
-  LiteRtTensorBufferT* tensor_buffer;
-  LITERT_RETURN_IF_ERROR(LiteRtCreateManagedTensorBuffer(
-      buffer_context_->GetEnvironment(), buffer_type, &litert_tensor_type,
-      buffer_size, &tensor_buffer));
-  return LiteRtTensorBufferPtr(tensor_buffer);
+  return buffer_context_->CreateBufferForTensor(tfl_tensor);
 }
 
 Expected<void> DispatchDelegateKernel::RegisterBufferWithDispatchApi(
