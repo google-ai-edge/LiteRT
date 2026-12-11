@@ -85,6 +85,7 @@
 #include "litert/vendors/nvidia/compiler/qsa_attention_plugin.h"
 #include "litert/vendors/nvidia/compiler/quant_attention_plugin.h"
 #include "litert/vendors/nvidia/compiler/quant_linear_plugin.h"
+#include "litert/vendors/nvidia/compiler/rotated_linear_gemm_group_plugin.h"
 #include "litert/vendors/nvidia/compiler/slot_plugins.h"
 #include "litert/vendors/nvidia/compiler/subbyte_gemv_plugin.h"
 #include "litert/vendors/nvidia/decode_slots.h"
@@ -5289,6 +5290,7 @@ class LiteRtDispatchInvocationContextT {
 
   Expected<void> DeserializeEngine() {
     litert::nvidia::EnsureSubbyteGemvPluginRegistered();
+    litert::nvidia::EnsureRotatedLinearGemmGroupPluginRegistered();
     // Experimental: only an engine compiled with LITERT_NVIDIA_MEGAKERNEL set
     // holds this plugin.
     litert::nvidia::EnsureMegakernelPluginRegistered();

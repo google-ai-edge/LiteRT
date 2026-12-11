@@ -1287,6 +1287,51 @@ cc_test(
     ]
 ]
 
+cc_test(
+    name = "rotated_linear_gemm_group_graph_test",
+    srcs = ["rotated_linear_gemm_group_graph_test.cc"],
+    env = {
+        "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+        "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+    },
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":rotated_linear_gemm_group_plugin",
+        ":rotated_linear_graph_cases",
+        ":rotated_linear_prologue_plugin",
+        ":rotated_linear_reference",
+        ":rotated_linear_test_model",
+        ":tensorrt_graph_builder",
+        ":weight_store_builder",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//litert/core/model:model_load",
+        "//litert/vendors/nvidia:tensorrt_logger",
+        "//litert/vendors/nvidia:windows_compat",
+        "//litert/vendors/nvidia/trtllm:rotated_linear_gemm",
+        "//tflite/schema:schema_fbs",
+        "@com_google_absl//absl/debugging:leak_check",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
 # Whole-graph CUDA graph capture tests for odml.rotated_linear, isolating each
 # lowered construct under TensorRT-RTX's kWHOLE_GRAPH_CAPTURE strategy.
 [
@@ -1381,6 +1426,7 @@ cc_library(
         ":quant_attention_plugin",
         ":quant_linear_plugin",
         ":rotated_linear_decomposition",
+        ":rotated_linear_gemm_group_plugin",
         ":rotated_linear_op",
         ":rotated_linear_prologue_plugin",
         ":slot_plugins",
@@ -1406,6 +1452,8 @@ cc_library(
         "//litert/vendors/nvidia/experimental/megakernel:megakernel_plugin",
         "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
         "//litert/vendors/nvidia/trtllm:qsa_kernels",
+        "//litert/vendors/nvidia/trtllm:rotated_linear_gemm",
+        "//litert/vendors/nvidia/trtllm:rotated_linear_gemm_reference",
         "@com_google_absl//absl/types:span",
         "@local_cuda//:cuda_headers",
         "@local_tensorrt_rtx//:tensorrt_rtx_headers",
