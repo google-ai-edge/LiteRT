@@ -84,6 +84,7 @@ selects.config_setting_group(
 # py_test(
 #     name = "externalize_tflite_flatbuffer_test",
 #     srcs = ["externalize_tflite_flatbuffer_test.py"],
+#     # copybara:uncomment type_checking = False,
 #     deps = [
 #         ":externalize_tflite_flatbuffer_lib",
 #         "@absl_py//absl/testing:absltest",
@@ -96,11 +97,13 @@ selects.config_setting_group(
 # py_library(
 #     name = "externalize_litertlm_sections_lib",
 #     srcs = ["externalize_litertlm_sections.py"],
+#     # copybara:uncomment type_checking = False,
 # )
 #
 # py_test(
 #     name = "externalize_litertlm_sections_test",
 #     srcs = ["externalize_litertlm_sections_test.py"],
+#     # copybara:uncomment type_checking = False,
 #     deps = [
 #         ":externalize_litertlm_sections_lib",
 #     ],

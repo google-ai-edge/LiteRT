@@ -20,6 +20,7 @@ py_library(
         ":metadata_parser_py",
     ],
     data = ["//litert/support_lib/metadata:metadata_schema.fbs"],
+    # copybara:uncomment type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//litert/support_lib/metadata:metadata_schema_py",
@@ -34,6 +35,7 @@ py_library(
 py_binary(
     name = "metadata_displayer",
     srcs = ["metadata_displayer.py"],
+    # copybara:uncomment type_checking = False,
     visibility = [
         "//visibility:public",
     ],

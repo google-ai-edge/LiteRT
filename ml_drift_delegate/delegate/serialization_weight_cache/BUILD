@@ -133,6 +133,7 @@ py_binary(
     srcs = ["generate_build_identifier.py"],
     main = "generate_build_identifier.py",
     tags = ["notap"],  # This should only be built as part of the related genrule.
+    # copybara:uncomment type_checking = False,
 )
 
 cc_library(

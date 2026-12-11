@@ -67,6 +67,7 @@ pybind_extension(
 
 py_library(
     name = "litert_pywrap_deps",
+    # copybara:uncomment type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":_pywrap_litert_converter",
@@ -149,6 +150,7 @@ py_test(
         "//litert:windows": ["@platforms//:incompatible"],
         "//conditions:default": [],
     }),
+    # copybara:uncomment type_checking = False,
     deps = [
         ":pywrap_litert",
         "//ci/tools/python/wheel:tflite_converter_protos",

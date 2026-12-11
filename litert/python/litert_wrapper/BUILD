@@ -32,6 +32,7 @@ package(
 #     tags = [
 #         "no_oss",  # TODO(b/190842754): Enable test in OSS.
 #     ],
+#     # copybara:uncomment type_checking = False,
 #     deps = [
 #         "//litert/python/litert_wrapper/compiled_model_wrapper:compiled_model",
 #         "//litert/python/litert_wrapper/environment_wrapper:environment",
