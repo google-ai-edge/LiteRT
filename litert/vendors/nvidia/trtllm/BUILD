@@ -1124,6 +1124,31 @@ cc_test(
     ],
 )
 
+# The tiled rotation into the quantizing group GEMV, held to its results not
+# depending on how a step is laid out on the device.
+cc_test(
+    name = "rotated_linear_group_parity_test",
+    srcs = ["rotated_linear_group_parity_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":gemma4_head_kernels",
+        ":rotated_linear_prologue_reference",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
 cc_test(
     name = "concat_last_axis_test",
     srcs = ["concat_last_axis_test.cc"],
