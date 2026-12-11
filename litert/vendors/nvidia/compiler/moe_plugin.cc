@@ -337,7 +337,7 @@ bool MoePrefillPrefetchEnabled() {
   if (forced >= 0) return forced != 0;
   static const bool from_env = [] {
     const char* value = std::getenv("LITERT_NVIDIA_MOE_PREFILL_PREFETCH");
-    return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+    return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
   }();
   return from_env;
 }

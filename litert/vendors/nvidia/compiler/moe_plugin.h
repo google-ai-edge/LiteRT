@@ -191,7 +191,7 @@ bool GetMoeArenaOffloadForTest(const MoeExpertSource& source,
 
 // Overrides LITERT_NVIDIA_MOE_PREFILL_PREFETCH for tests: 0 disables
 // asynchronous prefill prefetch, > 0 enables it, < 0 restores the environment
-// setting (default off).
+// setting (default on).
 void SetMoePrefillPrefetchOverrideForTest(int32_t mode) noexcept;
 
 }  // namespace litert::nvidia

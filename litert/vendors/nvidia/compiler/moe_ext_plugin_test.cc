@@ -4416,5 +4416,90 @@ TEST(MoeExtPluginTest, PrefillPrefetchNullContextCopiesInline) {
   cudaStreamDestroy(stream);
 }
 
+TEST(MoeExtPluginTest, PrefillPrefetchDefaultOnAndKillSwitch) {
+  SetMoeArenaLoadingEnabled(true);
+  EnsureMoePluginRegistered();
+  ScopedC9ExtOverrides overrides;
+  ScopedEnv env_native("LITERT_NVIDIA_MOE_NATIVE_INT2", "1");
+  ScopedEnv env_em("LITERT_NVIDIA_MOE_EXPERT_MAJOR", "1");
+  SetMoeHostStagingOverrideForTest(1);
+
+  PrefillPrefetchHarness h("default_on");
+  h.Init(2951);
+  if (::testing::Test::HasFatalFailure()) return;
+
+  const std::vector<int32_t> kFullOrder = {0, 1, 2, 3, 4};
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+            cudaSuccess);
+
+  // Default state (override -1, env unset): asynchronous prefill prefetch is ON
+  // and forks 2 side-stream copies in Pass 2.
+  {
+    SCOPED_TRACE("default_on");
+    SetMoePrefillPrefetchOverrideForTest(-1);
+    auto group = h.AttachGroup(FakeResourceContext(601));
+    h.ClearOutputs(kFullOrder, 0xaa, stream);
+    h.EnqueueLayers(group, kFullOrder, /*to_ref_out=*/false, stream);
+    h.VerifyMatchesDevice(kFullOrder, stream);
+
+    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+              cudaSuccess);
+    h.EnqueueLayers(group, kFullOrder, /*to_ref_out=*/false, stream);
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+    ASSERT_NE(graph, nullptr);
+
+    const GraphPrefetchTopology topo = InspectGraphPrefetchTopology(graph);
+    EXPECT_EQ(topo.total_memcpy_nodes, 3u);
+    if (std::getenv("LITERT_NVIDIA_MOE_PREFILL_PREFETCH") == nullptr) {
+      EXPECT_EQ(topo.side_stream_memcpy_nodes, 2u);
+    }
+
+    cudaGraphExec_t exec = nullptr;
+    ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+    h.FillInputs(2960);
+    h.ClearOutputs(kFullOrder, 0x33, stream);
+    ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+    h.VerifyMatchesDevice(kFullOrder, stream);
+    cudaGraphExecDestroy(exec);
+    cudaGraphDestroy(graph);
+  }
+
+  // Kill-switch (0): keeps all copies inline (0 side-stream copies) with
+  // bit-exact outputs.
+  {
+    SCOPED_TRACE("kill_switch_off");
+    SetMoePrefillPrefetchOverrideForTest(0);
+    auto group = h.AttachGroup(FakeResourceContext(602));
+    h.FillInputs(2970);
+    h.ClearOutputs(kFullOrder, 0xbb, stream);
+    h.EnqueueLayers(group, kFullOrder, /*to_ref_out=*/false, stream);
+    h.VerifyMatchesDevice(kFullOrder, stream);
+
+    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+              cudaSuccess);
+    h.EnqueueLayers(group, kFullOrder, /*to_ref_out=*/false, stream);
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+    ASSERT_NE(graph, nullptr);
+
+    const GraphPrefetchTopology topo = InspectGraphPrefetchTopology(graph);
+    EXPECT_EQ(topo.total_memcpy_nodes, 3u);
+    EXPECT_EQ(topo.side_stream_memcpy_nodes, 0u);
+
+    cudaGraphExec_t exec = nullptr;
+    ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+    h.FillInputs(2980);
+    h.ClearOutputs(kFullOrder, 0x44, stream);
+    ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+    h.VerifyMatchesDevice(kFullOrder, stream);
+    cudaGraphExecDestroy(exec);
+    cudaGraphDestroy(graph);
+  }
+
+  cudaStreamDestroy(stream);
+}
+
 }  // namespace
 }  // namespace litert::nvidia
