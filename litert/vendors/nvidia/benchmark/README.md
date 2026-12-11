@@ -207,7 +207,9 @@ no TQ2_0 kernels and would compute those tensors on the CPU); 12B and 26B are Un
 `UD-Q4_K_XL` GGUFs; Qwen 3.8 27B is `Q4_0`; each with its Q8_0 MTP drafter GGUF. A run of
 another file is not a cell: the E2B/E4B llama.cpp cells of `5080` and `5080_wsl` stay empty
 until those machines measure the mobile-QAT files (`rtx_spark`'s rows are them). Settings
-everywhere: `-fa on -ngl 99 -t 20 -b 2048`, `-ncmoe 0` for the 26B, `--spec-type draft-mtp
+everywhere: `-fa on -ngl 99 -t 20 -b 2048`, `-ncmoe 0` for the 26B (not passed at its 128k and
+256k on native Windows, where llama.cpp places the MoE experts itself; `LLAMA_NCMOE` sets it),
+`--spec-type draft-mtp
 --spec-draft-n-max 3 -ngld 99` under MTP. A GGUF and a LiteRT export are different files even at
 the same quantization recipe; speed ratios do not establish equal accuracy.
 

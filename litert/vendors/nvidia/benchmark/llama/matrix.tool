@@ -76,11 +76,15 @@ def main():
         # Where the platform's memory holds them (platforms.json), the long-context workloads too.
         for workload in spec['workloads'] + (spec['long_context'] if common.long_context_mtp(config) else []):
           prompt = prompts / (workloads['text']['prompts'].get(workload, 'prompt_' + workload) + '.txt')
+          # At the long-context workloads llama.cpp places the MoE experts itself (no -ncmoe flag).
+          env = {'LLAMA_NCMOE': 'auto'} if workload in spec['long_context'] else None
           bench('--model', model, '--workload', workload, '--metric', 'latency', '--prompt-file', str(prompt),
-                '--iterations', str(workloads['text']['plain_iterations'] + 1), '--label', f'{model}_{workload}_plain_text')
+                '--iterations', str(workloads['text']['plain_iterations'] + 1), '--label', f'{model}_{workload}_plain_text',
+                env=env)
           if spec.get('mtp') and config['llama']['models'][model].get('draft'):
             bench('--model', model, '--workload', workload, '--metric', 'latency', '--prompt-file', str(prompt),
-                  '--iterations', str(workloads['text']['plain_iterations'] + 1), '--mtp', '--label', f'{model}_{workload}_mtp_text')
+                  '--iterations', str(workloads['text']['plain_iterations'] + 1), '--mtp', '--label', f'{model}_{workload}_mtp_text',
+                  env=env)
   if failed:
     print('Failed runs:\n  ' + '\n  '.join(failed))
     sys.exit(1)

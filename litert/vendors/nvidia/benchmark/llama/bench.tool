@@ -129,8 +129,11 @@ def main():
   load_mode = os.environ.get('LLAMA_LOAD_MODE', 'none' if profile == '26b' else 'mmap')
   threads = str(llama.get('threads', 20))
   model_args = ['-fa', 'on', '-ngl', '99', '-t', threads, '-b', '2048', '-ub', str(ubatch)]
-  if profile == '26b':
-    model_args += ['-ncmoe', '0']
+  # LLAMA_NCMOE: the layers whose MoE expert weights stay in host memory (-ncmoe); 'auto' passes no
+  # flag, so llama.cpp places the experts itself (its --fit keeps them on the GPU while they fit).
+  ncmoe = os.environ.get('LLAMA_NCMOE', '0')
+  if profile == '26b' and ncmoe != 'auto':
+    model_args += ['-ncmoe', ncmoe]
   state = pathlib.Path(config['state_root'])
   env = dict(os.environ)
   env['PATH'] = os.pathsep.join([str(binary), *config.get('sdk_bin_dirs', []), env.get('PATH', '')])
@@ -214,7 +217,7 @@ def main():
           'workload': args.workload, 'metric': args.metric, 'mtp': args.mtp, 'prompt_file': str(prompt_file) if prompt_file else None,
           'input_tokens': inputs, 'output_tokens': output, 'context': context, 'iterations': iterations, 'warmups': warmups,
           'build_id': (llama.get('commit') or '?')[:9], 'release_tag': llama.get('release_tag'), 'load_mode': load_mode,
-          'physical_batch_tokens': ubatch, 'sampling': sampling, 'commands': commands, 'exit_code': rc, 'start': start, 'end': end,
+          'physical_batch_tokens': ubatch, 'moe_cpu_layers': ncmoe if profile == '26b' else None, 'sampling': sampling, 'commands': commands, 'exit_code': rc, 'start': start, 'end': end,
           'gpu_baseline_mib': baseline, 'host_mode': os.environ.get('CI_HOST_MODE', config.get('host_mode', 'unspecified')),
           'platform': config.get('platform'), 'host': host, 'cooldown': cooldown, 'runner': 'llama/bench.tool',
           'binaries': {name: common.sha256(binary / name) for name in ('llama-bench.exe', 'llama-server.exe') if (binary / name).exists()}}
