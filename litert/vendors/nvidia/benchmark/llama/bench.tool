@@ -218,7 +218,10 @@ def main():
     common.run_process(command, log, env, str(binary), timeout=300)
     text = log.read_text(encoding='utf-8', errors='replace')
     fitted = [line for line in text.splitlines() if line.startswith('-') and ('-ngl' in line or '-c ' in line)]
-    line = fitted[-1] if fitted else ''
+    if not fitted:  # llama-fit-params takes no drafter arguments: an MTP server's fitting is not reproduced
+      fits[state_name] = {'unavailable': (text.strip().splitlines() or ['no output'])[-1][:200]}
+      return
+    line = fitted[-1]
     layers = re.search(r'-ngl (\d+)', line)
     fits[state_name] = {'gpu_layers': int(layers.group(1)) if layers else None,
                         'host_expert_layers': len(set(re.findall(r'blk\\+\.(\d+)\\+\.ffn', line))),
