@@ -953,6 +953,7 @@ struct CodesKernelArgs {
   const float4* rot_d4;
   const float4* rot_m4;
   CodesKeyArgs rotated;
+  CodesKeyArgs unrotated;  // read by the kernels of an unrotated key
   float4* rotated_fp32;
   int32_t input_size;
   int32_t d;
@@ -997,13 +998,16 @@ __device__ __forceinline__ size_t CodesQuadIndex(int idx4) {
 // range and row sum, element for element and in the same order, and then the
 // row's dynamic INT8 codes q stored as the GEMM reads them, with the row's
 // zero point as its offset, in place of BF16 q - zp that the GEMM's prep
-// would read back and re-pack.
+// would read back and re-pack. With kUnrotated, the same for the row x
+// itself, as the GEMM's prep kernel quantizes it: a kernel of its own, so
+// that a launch without an unrotated key runs the kernel that has none of
+// it.
 //
 // Steps 1 to 3 are RotatedLinearPrologueFastKernel's statements, repeated
 // here rather than shared with it: that kernel's instantiations are left as
 // they were compiled (see rotated_linear_rotation.cuh on what a shared body
 // did to another kernel's).
-template <bool kSwizzle, bool kTwoStage, int kBlockThreads>
+template <bool kSwizzle, bool kTwoStage, int kBlockThreads, bool kUnrotated>
 __global__ void __launch_bounds__(kBlockThreads)
     RotatedLinearPrologueCodesKernel(CodesKernelArgs args) {
   const uint2* __restrict__ x = args.x;
@@ -1049,6 +1053,94 @@ __global__ void __launch_bounds__(kBlockThreads)
     }
   }
   __syncthreads();
+
+  // The unrotated key: the row x, which stage d only reads, quantized as
+  // RotatedLinearGemmPrepKernel quantizes it. Its row sum is in that kernel's
+  // order: 256 threads, each adding its quads tid, tid + 256, ... value by
+  // value, a shuffle-down reduction per warp, the warps in ascending order.
+  if constexpr (kUnrotated) {
+    const bool unrotated_sum = (args.unrotated.row_sum != nullptr);
+    if (tid < kReduceThreads) {
+      const int step_r = kReduceThreads / d4;
+      const int step_c = kReduceThreads - step_r * d4;
+      int r = tid / d4;
+      int c4 = tid - r * d4;
+      float t_min = 0.0f;
+      float t_max = 0.0f;
+      float t_sum = 0.0f;
+      for (int idx4 = tid; idx4 < total4; idx4 += kReduceThreads) {
+        const float4 v = buf_a4[SmemIdx4<kSwizzle>(r, c4, stride4)];
+        t_min = fminf(t_min, fminf(fminf(v.x, v.y), fminf(v.z, v.w)));
+        t_max = fmaxf(t_max, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
+        if (unrotated_sum) {
+          t_sum = __fadd_rn(
+              __fadd_rn(__fadd_rn(__fadd_rn(t_sum, v.x), v.y), v.z), v.w);
+        }
+        r += step_r;
+        c4 += step_c;
+        if (c4 >= d4) {
+          c4 -= d4;
+          ++r;
+        }
+      }
+#pragma unroll
+      for (int offset = kWarpSize / 2; offset > 0; offset >>= 1) {
+        t_min = fminf(t_min, __shfl_down_sync(kFullWarpMask, t_min, offset));
+        t_max = fmaxf(t_max, __shfl_down_sync(kFullWarpMask, t_max, offset));
+        if (unrotated_sum) {
+          t_sum =
+              __fadd_rn(t_sum, __shfl_down_sync(kFullWarpMask, t_sum, offset));
+        }
+      }
+      if (lane == 0) {
+        warp_min[warp] = t_min;
+        warp_max[warp] = t_max;
+        if (unrotated_sum) warp_sum[warp] = t_sum;
+      }
+    }
+    __syncthreads();
+    if (unrotated_sum && tid == 0) {
+      float total_sum = 0.0f;
+#pragma unroll
+      for (int w = 0; w < kReduceWarps; ++w) {
+        total_sum = __fadd_rn(total_sum, warp_sum[w]);
+      }
+      args.unrotated.row_sum[row] = total_sum;
+    }
+    float x_min = 0.0f;
+    float x_max = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kReduceWarps; ++w) {
+      x_min = fminf(x_min, warp_min[w]);
+      x_max = fmaxf(x_max, warp_max[w]);
+    }
+    const float x_range = __fsub_rn(x_max, x_min);
+    const float x_scale = __fdiv_rn(x_range, 255.0f);
+    const float x_inv = __fdiv_rn(255.0f, fmaxf(x_range, 1e-30f));
+    const float x_zp =
+        ClampInt8(RoundHalfToEven(fmaf(-x_min, x_inv, -128.0f)));
+    if (tid == 0) {
+      args.unrotated.row_scale[row] = x_scale;
+      args.unrotated.row_offset[row] = static_cast<int32_t>(x_zp);
+    }
+    uint32_t* x_codes_row = CodesRowBase(args.unrotated.codes, row, input_size);
+    int r = tid / d4;
+    int c4 = tid - r * d4;
+    for (int idx4 = tid; idx4 < total4; idx4 += kBlockThreads) {
+      const float4 v = buf_a4[SmemIdx4<kSwizzle>(r, c4, stride4)];
+      x_codes_row[CodesQuadIndex(idx4)] = PackInt8x4(
+          QuantizeCode(v.x, x_inv, x_zp), QuantizeCode(v.y, x_inv, x_zp),
+          QuantizeCode(v.z, x_inv, x_zp), QuantizeCode(v.w, x_inv, x_zp));
+      r += step_r4;
+      c4 += step_c4;
+      if (c4 >= d4) {
+        c4 -= d4;
+        ++r;
+      }
+    }
+    // The shared reductions are next written past stage d's barrier, which
+    // no thread reaches before it has read them here.
+  }
 
   // Step 2: Stage d -- y[b][o] = sum_{i=0..d-1} buf_a[b][i] * rot_d[o*d + i].
   // Register-blocked over (blocks x outputs) with double-buffered float4 rot_d
@@ -1406,7 +1498,7 @@ __global__ void __launch_bounds__(kBlockThreads)
 // Opts in to extended dynamic shared memory once per (kernel slot, device)
 // when needed, using relaxed capture mode so first-time launch during CUDA
 // graph capture remains capture-safe (matching subbyte_gemm.cu).
-constexpr int kMaxKernelSlots = 32;
+constexpr int kMaxKernelSlots = 40;
 
 std::atomic<int32_t> rotation_forced_tiles{0};
 
@@ -1805,23 +1897,56 @@ extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearPrologue(
 namespace litert::nvidia::rotated_linear_prologue {
 namespace {
 
+// The codes kernels' slots of EnsureDynamicSharedMemory: six without an
+// unrotated key, six with.
+constexpr int kCodesFirstSlot = 23;
+constexpr int kCodesShapes = 6;
+
 // Launches a codes kernel, or returns cudaErrorNotSupported having launched
 // nothing when its shared memory cannot be had.
-template <bool kSwizzle, bool kTwoStage, int kBlockThreads>
-cudaError_t LaunchCodesFp32(int slot, unsigned grid_x, size_t smem_bytes,
-                            const CodesKernelArgs& args, cudaStream_t stream) {
+template <bool kSwizzle, bool kTwoStage, int kBlockThreads, bool kUnrotated>
+cudaError_t LaunchCodesFp32(int shape_index, unsigned grid_x,
+                            size_t smem_bytes, const CodesKernelArgs& args,
+                            cudaStream_t stream) {
   if (EnsureDynamicSharedMemory(
-          slot,
+          kCodesFirstSlot + (kUnrotated ? kCodesShapes : 0) + shape_index,
           reinterpret_cast<const void*>(
               RotatedLinearPrologueCodesKernel<kSwizzle, kTwoStage,
-                                               kBlockThreads>),
+                                               kBlockThreads, kUnrotated>),
           smem_bytes) != cudaSuccess) {
     static_cast<void>(cudaGetLastError());
     return cudaErrorNotSupported;
   }
-  RotatedLinearPrologueCodesKernel<kSwizzle, kTwoStage, kBlockThreads>
+  RotatedLinearPrologueCodesKernel<kSwizzle, kTwoStage, kBlockThreads,
+                                   kUnrotated>
       <<<grid_x, kBlockThreads, smem_bytes, stream>>>(args);
   return cudaPeekAtLastError();
+}
+
+// The codes kernel of a shape, with or without an unrotated key: the block
+// sizes of LiteRtNvidiaLaunchRotatedLinearPrologue's fast path.
+template <bool kUnrotated>
+cudaError_t LaunchCodesFp32Shape(bool swizzle, bool two_stage,
+                                 int32_t input_size, unsigned grid_x,
+                                 size_t smem_bytes,
+                                 const CodesKernelArgs& args,
+                                 cudaStream_t stream) {
+  if (swizzle && input_size > 4096) {
+    return two_stage ? LaunchCodesFp32<true, true, 512, kUnrotated>(
+                           0, grid_x, smem_bytes, args, stream)
+                     : LaunchCodesFp32<true, false, 512, kUnrotated>(
+                           1, grid_x, smem_bytes, args, stream);
+  }
+  if (swizzle) {
+    return two_stage ? LaunchCodesFp32<true, true, 256, kUnrotated>(
+                           2, grid_x, smem_bytes, args, stream)
+                     : LaunchCodesFp32<true, false, 256, kUnrotated>(
+                           3, grid_x, smem_bytes, args, stream);
+  }
+  return two_stage ? LaunchCodesFp32<false, true, 256, kUnrotated>(
+                         4, grid_x, smem_bytes, args, stream)
+                   : LaunchCodesFp32<false, false, 256, kUnrotated>(
+                         5, grid_x, smem_bytes, args, stream);
 }
 
 bool CodesOutputValid(const LiteRtNvidiaRotatedLinearCodesOutput* output) {
@@ -1853,8 +1978,7 @@ extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearPrologueCodes(
   const int32_t d = shape->d;
   if (d == 0 || shape->quant != kLiteRtNvidiaRotatedLinearQuantMain ||
       shape->rows % kLiteRtNvidiaRotatedLinearCodesTileRows != 0 ||
-      shape->input_size % kLiteRtNvidiaRotatedLinearCodesChunk != 0 ||
-      unrotated != nullptr) {
+      shape->input_size % kLiteRtNvidiaRotatedLinearCodesChunk != 0) {
     return cudaErrorNotSupported;
   }
   const int32_t m = shape->input_size / d;
@@ -1862,7 +1986,9 @@ extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearPrologueCodes(
       !IsAligned(x, alignof(uint2)) || !IsAligned(rot_d, alignof(float4)) ||
       (shape->two_stage != 0 && !IsAligned(rot_m, alignof(float4))) ||
       !IsAligned(rotated->codes, alignof(uint32_t)) ||
-      !IsAligned(rotated->rotated_fp32, alignof(float4))) {
+      !IsAligned(rotated->rotated_fp32, alignof(float4)) ||
+      (unrotated != nullptr &&
+       !IsAligned(unrotated->codes, alignof(uint32_t)))) {
     return cudaErrorNotSupported;
   }
   const int32_t d4 = d >> 2;
@@ -1881,29 +2007,25 @@ extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearPrologueCodes(
   args.rotated.row_offset = rotated->row_offset;
   args.rotated.row_scale = rotated->row_scale;
   args.rotated.row_sum = rotated->row_sum;
+  if (unrotated != nullptr) {
+    args.unrotated.codes = reinterpret_cast<uint32_t*>(unrotated->codes);
+    args.unrotated.row_offset = unrotated->row_offset;
+    args.unrotated.row_scale = unrotated->row_scale;
+    args.unrotated.row_sum = unrotated->row_sum;
+  }
   args.rotated_fp32 = reinterpret_cast<float4*>(rotated->rotated_fp32);
   args.input_size = shape->input_size;
   args.d = d;
   args.stride4 = stride4;
   const unsigned grid_x = static_cast<unsigned>(shape->rows);
   const bool two_stage = shape->two_stage != 0;
-  // The block sizes of LiteRtNvidiaLaunchRotatedLinearPrologue's fast path.
-  if (swizzle && shape->input_size > 4096) {
-    return two_stage ? LaunchCodesFp32<true, true, 512>(23, grid_x, smem_bytes,
-                                                        args, stream)
-                     : LaunchCodesFp32<true, false, 512>(
-                           24, grid_x, smem_bytes, args, stream);
-  }
-  if (swizzle) {
-    return two_stage ? LaunchCodesFp32<true, true, 256>(25, grid_x, smem_bytes,
-                                                        args, stream)
-                     : LaunchCodesFp32<true, false, 256>(
-                           26, grid_x, smem_bytes, args, stream);
-  }
-  return two_stage ? LaunchCodesFp32<false, true, 256>(27, grid_x, smem_bytes,
-                                                       args, stream)
-                   : LaunchCodesFp32<false, false, 256>(28, grid_x, smem_bytes,
-                                                        args, stream);
+  return unrotated != nullptr
+             ? LaunchCodesFp32Shape<true>(swizzle, two_stage,
+                                          shape->input_size, grid_x,
+                                          smem_bytes, args, stream)
+             : LaunchCodesFp32Shape<false>(swizzle, two_stage,
+                                           shape->input_size, grid_x,
+                                           smem_bytes, args, stream);
 }
 
 extern "C" bool LiteRtNvidiaRotatedLinearRotationSupports(

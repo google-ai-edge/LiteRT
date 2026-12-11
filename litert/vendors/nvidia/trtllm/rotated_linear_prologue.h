@@ -211,7 +211,10 @@ struct LiteRtNvidiaRotatedLinearCodesOutput {
   int32_t* row_offset;  // [rows]: zp
   float* row_scale;     // [rows]: the row's dynamic INT8 scale
   // [rows] or nullptr: the sum of the row's float values, in the order of
-  // LiteRtNvidiaLaunchRotatedLinearPrologue for the rotated key.
+  // LiteRtNvidiaLaunchRotatedLinearPrologue for the rotated key and in the
+  // order of the prefill GEMM's prep kernel for the unrotated key (256
+  // threads, each adding the quads tid, tid + 256, ... of the row value by
+  // value; a shuffle-down reduction per warp; the warps in ascending order).
   float* row_sum;
   // FP32 [rows, input_size] row-major or nullptr: the rotated rows the
   // quantizer read, for tests; 16-byte aligned. Must be nullptr for the
@@ -235,13 +238,19 @@ enum LiteRtNvidiaRotatedLinearCodesMath : int32_t {
 // rows' offsets, scales and (optionally) sums. One launch, no workspace, no
 // host state: it can be captured in a CUDA graph.
 //
+// With `unrotated` != nullptr the launch also stores the same for the
+// unrotated key of the same x, the dynamic INT8 quantization of the rows of x
+// themselves (a row is in the block's shared memory for the rotation): what
+// the prefill GEMM's prep kernel stores for an unrotated key, bit for bit,
+// without its launch.
+//
 // Returns cudaErrorInvalidValue for arguments outside the contract, and
 // cudaErrorNotSupported, having launched nothing, for a shape or operands the
 // fused kernels do not take: rows or input_size not a multiple of 128, d or
 // (two-stage) m not a multiple of 4, x not 8-byte aligned, rot_d or rot_m not
-// 16-byte aligned, a row that does not fit the kernels' shared memory, or
-// `unrotated` != nullptr. The caller then runs
-// LiteRtNvidiaLaunchRotatedLinearPrologue and the GEMM's prep instead.
+// 16-byte aligned, or a row that does not fit the kernels' shared memory.
+// The caller then runs LiteRtNvidiaLaunchRotatedLinearPrologue and the GEMM's
+// prep instead.
 extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearPrologueCodes(
     const LiteRtNvidiaRotatedLinearPrologueShape* shape, const void* x,
     const float* rot_d, const float* rot_m,

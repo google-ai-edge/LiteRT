@@ -125,6 +125,14 @@ using Buffers = std::vector<std::vector<uint8_t>>;
 
 constexpr uint8_t kCanary = 0xA5;
 
+// The launches of a prefill group's keys
+// (LiteRtNvidiaSetRotatedLinearPrefillCodesForTest), by what the tests call
+// them.
+constexpr int32_t kCodesOff = kLiteRtNvidiaRotatedLinearPrefillCodesOff;
+constexpr int32_t kCodesOn = kLiteRtNvidiaRotatedLinearPrefillCodesOn;
+constexpr int32_t kCodesRotatedOnly =
+    kLiteRtNvidiaRotatedLinearPrefillCodesRotatedOnly;
+
 // Rows of integers as the dynamic INT8 quantizer leaves them: random codes
 // and zero points, and the rows at the edges of what it can emit.
 HostKey MakeKey(int rows, int input_size, Rng* rng) {
@@ -719,9 +727,10 @@ TEST(RotatedLinearGemmTest, GraphCaptureReplay) {
   ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
   size_t num_nodes = 0;
   ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &num_nodes), cudaSuccess);
-  // 2 rotated prologues + 1 prep (handling all 3 keys including unrotated) +
-  // 2 GEMM batches (12 members) = 5 nodes (unrotated key emits 0 prologue).
-  EXPECT_EQ(num_nodes, 5u);
+  // 2 rotated prologues, which store their keys' codes and the first of them
+  // the unrotated key's too (no prep launch is left) + 2 GEMM batches (12
+  // members) = 4 nodes.
+  EXPECT_EQ(num_nodes, 4u);
   cudaGraphExec_t exec = nullptr;
   ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
   for (int replay = 0; replay < 3; ++replay) {
@@ -1745,10 +1754,11 @@ TEST(RotatedLinearGemmTest, TimesModelShapes) {
     }
     const int rotated_keys = bench.d > 0 ? 1 : 0;
     const int chain_launches = bench.keys + (chain_w8 ? 2 : 5) * bench.members;
-    // The rotated key's prologue (it stores the key's codes), a prep launch
-    // for the unrotated keys, the GEMM.
+    // The rotated key's prologue (it stores the key's codes and the first
+    // unrotated key's), a prep launch for the unrotated keys that are left,
+    // the GEMM.
     const int group_launches =
-        rotated_keys + (bench.keys > rotated_keys ? 1 : 0) + 1;
+        rotated_keys + (bench.keys > 2 * rotated_keys ? 1 : 0) + 1;
     std::printf(
         "%-40s chain %7.1f us (%2d launches)  group %7.1f us (%2d launches: "
         "prologues %6.1f + prep and GEMM %6.1f)  %.2fx\n",
@@ -1762,11 +1772,12 @@ TEST(RotatedLinearGemmTest, TimesModelShapes) {
 // (LiteRtNvidiaLaunchRotatedLinearPrologueCodes) against the path it
 // replaces, a prologue storing BF16 integers and the prep kernel.
 
-// Sets LiteRtNvidiaSetRotatedLinearPrefillCodesForTest for a scope.
+// Sets LiteRtNvidiaSetRotatedLinearPrefillCodesForTest (a
+// LiteRtNvidiaRotatedLinearPrefillCodes) for a scope.
 class ScopedPrefillCodes {
  public:
-  explicit ScopedPrefillCodes(int32_t enabled) {
-    LiteRtNvidiaSetRotatedLinearPrefillCodesForTest(enabled);
+  explicit ScopedPrefillCodes(int32_t mode) {
+    LiteRtNvidiaSetRotatedLinearPrefillCodesForTest(mode);
   }
   ~ScopedPrefillCodes() { LiteRtNvidiaSetRotatedLinearPrefillCodesForTest(-1); }
   ScopedPrefillCodes(const ScopedPrefillCodes&) = delete;
@@ -1896,7 +1907,7 @@ TEST(RotatedLinearGemmTest, PrefillWorkspaceBytesAreFrozen) {
                   golden.rows, golden.input_size, keys.data(), golden.keys),
               golden.prefill_for_keys);
     // Neither the codes path nor its switch is part of the sizes.
-    for (const int32_t codes : {0, 1}) {
+    for (const int32_t codes : {kCodesOff, kCodesOn, kCodesRotatedOnly}) {
       const ScopedPrefillCodes scoped(codes);
       EXPECT_EQ(LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytesForKeys(
                     golden.rows, golden.input_size, keys.data(), golden.keys),
@@ -1915,7 +1926,8 @@ TEST(RotatedLinearGemmTest, PrefillCodesPathMatchesLegacyPathBitForBit) {
     DevicePipeline device;
     ASSERT_NO_FATAL_FAILURE(UploadPipeline(pc, &device));
     const Buffers expected = ExpectedOutputs(pc.group);
-    for (const int32_t codes : {1, 0}) {
+    for (const int32_t codes : {kCodesOn, kCodesRotatedOnly, kCodesOff}) {
+      SCOPED_TRACE(::testing::Message() << "codes=" << codes);
       Buffers actual;
       ASSERT_NO_FATAL_FAILURE(
           RunPipeline(pc, device, device.x.get(), codes, &actual));
@@ -1954,13 +1966,16 @@ TEST(RotatedLinearGemmTest, PrefillCodesPathMatchesLegacyPathBitForBit) {
           rows, dim.input_size, dim.d, count.keys, count.members, ++seed);
       DevicePipeline device;
       ASSERT_NO_FATAL_FAILURE(UploadPipeline(pc, &device));
-      Buffers fused;
-      ASSERT_NO_FATAL_FAILURE(
-          RunPipeline(pc, device, device.x.get(), /*codes=*/1, &fused));
       Buffers legacy;
       ASSERT_NO_FATAL_FAILURE(
-          RunPipeline(pc, device, device.x.get(), /*codes=*/0, &legacy));
-      ASSERT_NO_FATAL_FAILURE(ExpectSameBuffers(pc.group, legacy, fused));
+          RunPipeline(pc, device, device.x.get(), kCodesOff, &legacy));
+      for (const int32_t codes : {kCodesOn, kCodesRotatedOnly}) {
+        SCOPED_TRACE(::testing::Message() << "codes=" << codes);
+        Buffers fused;
+        ASSERT_NO_FATAL_FAILURE(
+            RunPipeline(pc, device, device.x.get(), codes, &fused));
+        ASSERT_NO_FATAL_FAILURE(ExpectSameBuffers(pc.group, legacy, fused));
+      }
     }
   }
 }
@@ -2019,7 +2034,7 @@ TEST(RotatedLinearGemmTest, PrefillCodesPathFallsBackCleanly) {
       device.keys[0].rot_d = static_cast<const float*>(shifted.get()) + 1;
     }
     const Buffers expected = ExpectedOutputs(pc.group);
-    for (const int32_t codes : {1, 0}) {
+    for (const int32_t codes : {kCodesOn, kCodesRotatedOnly, kCodesOff}) {
       SCOPED_TRACE(::testing::Message() << "codes=" << codes);
       Buffers actual;
       ASSERT_NO_FATAL_FAILURE(RunPipeline(pc, device, x, codes, &actual));
@@ -2031,25 +2046,66 @@ TEST(RotatedLinearGemmTest, PrefillCodesPathFallsBackCleanly) {
       EXPECT_EQ(num_nodes, 3u);
     }
   }
+  // A declined key beside an unrotated key and a key that is not declined:
+  // the declined key's prologue and the prep kernel after it (for the
+  // unrotated key too unless a prologue stores it), the other rotated key's
+  // prologue, one GEMM.
+  {
+    constexpr int kInput = 384;
+    Rng rng(3600);
+    PipelineCase pc;
+    pc.group.rows = kRows;
+    pc.group.input_size = kInput;
+    pc.x = MakeInput(kRows, kInput, &rng);
+    pc.rotations.push_back(MakeRotation(kInput, 0, 0, &rng));
+    pc.rotations.push_back(MakeRotation(kInput, 6, 1, &rng));   // declined
+    pc.rotations.push_back(MakeRotation(kInput, 16, 1, &rng));  // taken
+    QuantizeKeys(&pc);
+    for (int k = 0; k < 3; ++k) {
+      pc.group.members.push_back(
+          MakeMember(k, 2, 40, kInput, true, 0, 2 * k * 40, &rng));
+      pc.group.members.push_back(
+          MakeMember(k, 4, 40, kInput, false, 0, (2 * k + 1) * 40, &rng));
+    }
+    pc.group.outputs.push_back({240, false});
+    DevicePipeline device;
+    ASSERT_NO_FATAL_FAILURE(UploadPipeline(pc, &device));
+    const Buffers expected = ExpectedOutputs(pc.group);
+    for (const int32_t codes : {kCodesOn, kCodesRotatedOnly, kCodesOff}) {
+      SCOPED_TRACE(::testing::Message() << "mixed group, codes=" << codes);
+      Buffers actual;
+      ASSERT_NO_FATAL_FAILURE(
+          RunPipeline(pc, device, device.x.get(), codes, &actual));
+      ASSERT_NO_FATAL_FAILURE(ExpectSameBuffers(pc.group, expected, actual));
+      size_t num_nodes = 0;
+      ASSERT_NO_FATAL_FAILURE(
+          CountPipelineNodes(pc, device, device.x.get(), codes, &num_nodes));
+      EXPECT_EQ(num_nodes, 4u);
+    }
+  }
 }
 
 TEST(RotatedLinearGemmTest, PrefillGraphNodeCounts) {
   SKIP_WITHOUT_DEVICE();
   // The launches of a prefill group. A rotated key whose prologue stores its
-  // codes needs no prep launch; the unrotated keys share one.
+  // codes needs no prep launch, nor does the first unrotated key, which the
+  // first such prologue stores too; the other unrotated keys share one.
   struct Group {
     const char* name;
     int rotated;
     int unrotated;
     int members;
-    size_t nodes;         // the codes path on
-    size_t legacy_nodes;  // off
+    size_t nodes;               // the codes path on
+    size_t rotated_only_nodes;  // on for the rotated keys alone
+    size_t legacy_nodes;        // off
   };
   const Group groups[] = {
-      {"1 rotated key", 1, 0, 3, 2, 3},
-      {"1 rotated and 1 unrotated key", 1, 1, 8, 3, 3},
-      {"2 rotated and 1 unrotated key, 2 GEMM launches", 2, 1, 12, 5, 5},
-      {"1 unrotated key", 0, 1, 3, 2, 2},
+      {"1 rotated key", 1, 0, 3, 2, 2, 3},
+      {"1 rotated and 1 unrotated key", 1, 1, 8, 2, 3, 3},
+      {"2 rotated and 1 unrotated key, 2 GEMM launches", 2, 1, 12, 4, 5, 5},
+      {"1 rotated and 2 unrotated keys", 1, 2, 6, 3, 3, 3},
+      {"2 rotated and 2 unrotated keys", 2, 2, 8, 4, 4, 4},
+      {"1 unrotated key", 0, 1, 3, 2, 2, 2},
   };
   constexpr int kRows = 128;
   constexpr int kInput = 384;
@@ -2076,15 +2132,18 @@ TEST(RotatedLinearGemmTest, PrefillGraphNodeCounts) {
     DevicePipeline device;
     ASSERT_NO_FATAL_FAILURE(UploadPipeline(pc, &device));
     size_t num_nodes = 0;
-    ASSERT_NO_FATAL_FAILURE(CountPipelineNodes(pc, device, device.x.get(),
-                                               /*codes=*/1, &num_nodes));
+    ASSERT_NO_FATAL_FAILURE(
+        CountPipelineNodes(pc, device, device.x.get(), kCodesOn, &num_nodes));
     EXPECT_EQ(num_nodes, group.nodes);
     ASSERT_NO_FATAL_FAILURE(CountPipelineNodes(pc, device, device.x.get(),
-                                               /*codes=*/0, &num_nodes));
+                                               kCodesRotatedOnly, &num_nodes));
+    EXPECT_EQ(num_nodes, group.rotated_only_nodes);
+    ASSERT_NO_FATAL_FAILURE(
+        CountPipelineNodes(pc, device, device.x.get(), kCodesOff, &num_nodes));
     EXPECT_EQ(num_nodes, group.legacy_nodes);
     // The launches counted give the host reference's bytes.
     const Buffers expected = ExpectedOutputs(pc.group);
-    for (const int32_t codes : {1, 0}) {
+    for (const int32_t codes : {kCodesOn, kCodesRotatedOnly, kCodesOff}) {
       Buffers actual;
       ASSERT_NO_FATAL_FAILURE(
           RunPipeline(pc, device, device.x.get(), codes, &actual));
@@ -2192,11 +2251,11 @@ TEST(RotatedLinearGemmTest, TimesPrefillPrologueShapes) {
     ASSERT_NO_FATAL_FAILURE(
         TimeLaunches(codes_prologue, kIterations, &codes_alone));
     {
-      const ScopedPrefillCodes scoped(0);
+      const ScopedPrefillCodes scoped(kCodesOff);
       ASSERT_NO_FATAL_FAILURE(TimeLaunches(group, kIterations, &legacy_group));
     }
     {
-      const ScopedPrefillCodes scoped(1);
+      const ScopedPrefillCodes scoped(kCodesOn);
       ASSERT_NO_FATAL_FAILURE(TimeLaunches(group, kIterations, &codes_group));
     }
     const float gemm = codes_group - codes_alone;
@@ -2208,6 +2267,52 @@ TEST(RotatedLinearGemmTest, TimesPrefillPrologueShapes) {
         bench.input_size, bench.d, bench.input_size / bench.d, legacy,
         legacy_alone, legacy - legacy_alone, codes_alone, codes_alone / legacy,
         legacy_group, codes_group, gemm);
+  }
+
+  // A group of one rotated and one unrotated key, each with one centered INT2
+  // member of one channel: the launches that store its two keys, three ways.
+  // Legacy is a prologue and a prep launch of both keys; with the rotated
+  // key's codes from its prologue the prep launch has the unrotated key
+  // alone; with the unrotated key in the prologue too there is no prep
+  // launch. Whole groups, the same GEMM launch in each.
+  std::printf(
+      "\n[RotatedLinearPrefillPrologue] 1 rotated + 1 unrotated key, rows=%d, "
+      "us per group (%d launches):\n",
+      kRows, kIterations);
+  const Bench mixed[] = {{8192, 128}, {2048, 64}};
+  for (const Bench& bench : mixed) {
+    Rng rng(3950 + bench.input_size);
+    PipelineCase pc;
+    pc.group.rows = kRows;
+    pc.group.input_size = bench.input_size;
+    pc.x = MakeInput(kRows, bench.input_size, &rng);
+    pc.rotations.push_back(MakeRotation(bench.input_size, bench.d, 1, &rng));
+    pc.rotations.push_back(MakeRotation(bench.input_size, 0, 0, &rng));
+    for (int k = 0; k < 2; ++k) {
+      pc.group.keys.emplace_back();
+      pc.group.members.push_back(
+          MakeMember(k, 2, 1, bench.input_size, true, 0, k, &rng));
+    }
+    pc.group.outputs.push_back({2, false});
+    DevicePipeline device;
+    ASSERT_NO_FATAL_FAILURE(UploadPipeline(pc, &device));
+    const auto group = [&]() -> cudaError_t {
+      return LaunchPipeline(pc, device, nullptr);
+    };
+    float microseconds[3] = {};
+    const int32_t modes[3] = {kCodesOff, kCodesRotatedOnly, kCodesOn};
+    for (int which = 0; which < 3; ++which) {
+      const ScopedPrefillCodes scoped(modes[which]);
+      ASSERT_NO_FATAL_FAILURE(
+          TimeLaunches(group, kIterations, &microseconds[which]));
+    }
+    std::printf(
+        "I=%4d d=%3d m=%2d  legacy (prologue, prep of 2 keys, GEMM) %7.1f  "
+        "codes + prep of the unrotated key %7.1f  %.2fx  codes with the "
+        "unrotated key %7.1f  %.2fx\n",
+        bench.input_size, bench.d, bench.input_size / bench.d, microseconds[0],
+        microseconds[1], microseconds[1] / microseconds[0], microseconds[2],
+        microseconds[2] / microseconds[0]);
   }
 }
 

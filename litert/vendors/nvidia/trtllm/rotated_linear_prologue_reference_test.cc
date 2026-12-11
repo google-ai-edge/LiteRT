@@ -551,5 +551,53 @@ TEST(RotatedLinearPrologueReferenceTest,
   }
 }
 
+TEST(RotatedLinearPrologueReferenceTest,
+     UnrotatedCodesReferenceQuantizesTheRowsOfX) {
+  constexpr int32_t kRows = 128;
+  constexpr int32_t kInput = 384;
+  DeterministicRng rng(9400u);
+  std::vector<uint16_t> x(static_cast<size_t>(kRows) * kInput);
+  for (size_t i = 0; i < x.size(); ++i) {
+    const int32_t row = static_cast<int32_t>(i / kInput);
+    float value = rng.NextSigned() * 3.0f;
+    if (i % 61 == 0) value *= 20.0f;
+    if (row % 8 == 1) value = 0.0f;
+    if (row % 8 == 2) value = std::fabs(value);
+    if (row % 8 == 3) value = -std::fabs(value);
+    // Small integers: their sums are exact in any order.
+    if (row % 8 == 4) value = std::round(value * 4.0f);
+    x[i] = FloatToBf16Bits(value);
+  }
+  const Shape shape = {kRows, kInput, 0, 0, kQuantMain, kEmitInteger};
+  const Output legacy = RunPrologue(shape, x.data(), nullptr, nullptr);
+  const CodesOutput codes = RunUnrotatedCodes(kRows, kInput, x.data());
+  for (int32_t r = 0; r < kRows; ++r) {
+    SCOPED_TRACE(::testing::Message() << "row=" << r);
+    const size_t row_at = static_cast<size_t>(r) * kInput;
+    EXPECT_EQ(FloatBits(codes.row_scale[r]), FloatBits(legacy.row_scale[r]));
+    size_t wrong = 0;
+    double exact_sum = 0.0;
+    double abs_sum = 0.0;
+    for (int32_t k = 0; k < kInput; ++k) {
+      const int32_t a = static_cast<int32_t>(
+          std::lrint(Bf16BitsToFloat(legacy.activation_bf16[row_at + k])));
+      const int32_t q = codes.codes[CodesOffset(r, k, kInput)];
+      wrong += (q - codes.row_offset[r] != a) ? 1 : 0;
+      const double value = Bf16BitsToFloat(x[row_at + k]);
+      exact_sum += value;
+      abs_sum += std::fabs(value);
+    }
+    EXPECT_EQ(wrong, 0u);
+    // The two orders of the row sum agree to the rounding of their additions,
+    // and exactly where every partial sum is exact.
+    EXPECT_NEAR(codes.row_sum[r], exact_sum, 1e-6 * abs_sum + 1e-30);
+    EXPECT_NEAR(legacy.row_sum[r], exact_sum, 1e-6 * abs_sum + 1e-30);
+    if (r % 8 == 4 || r % 8 == 1) {
+      EXPECT_EQ(FloatBits(codes.row_sum[r]), FloatBits(legacy.row_sum[r]));
+      EXPECT_EQ(static_cast<double>(codes.row_sum[r]), exact_sum);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace litert::nvidia::rotated_linear_prologue_reference

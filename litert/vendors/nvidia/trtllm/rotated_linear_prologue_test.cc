@@ -1495,6 +1495,93 @@ void DownloadCodes(const CodesDevice& device, bool want_sum, bool want_rotated,
   }
 }
 
+// The unrotated key's buffers of a codes launch over a CodesDevice.
+struct UnrotatedDevice {
+  ScopedDeviceBuffer codes;
+  ScopedDeviceBuffer row_offset;
+  ScopedDeviceBuffer row_scale;
+  ScopedDeviceBuffer row_sum;
+};
+
+void AllocateUnrotated(const CodesDevice& device, UnrotatedDevice* unrotated) {
+  ASSERT_TRUE(unrotated->codes.Allocate(device.total));
+  ASSERT_TRUE(unrotated->row_offset.Allocate(device.rows * sizeof(int32_t)));
+  ASSERT_TRUE(unrotated->row_scale.Allocate(device.rows * sizeof(float)));
+  ASSERT_TRUE(unrotated->row_sum.Allocate(device.rows * sizeof(float)));
+}
+
+LiteRtNvidiaRotatedLinearCodesOutput UnrotatedOutputOf(
+    const UnrotatedDevice& unrotated, bool want_sum) {
+  LiteRtNvidiaRotatedLinearCodesOutput output = {};
+  output.codes = static_cast<int8_t*>(unrotated.codes.ptr);
+  output.row_offset = static_cast<int32_t*>(unrotated.row_offset.ptr);
+  output.row_scale = static_cast<float*>(unrotated.row_scale.ptr);
+  output.row_sum =
+      want_sum ? static_cast<float*>(unrotated.row_sum.ptr) : nullptr;
+  return output;
+}
+
+// One codes launch of the rotated key and of the unrotated key with it, and
+// what it stored for each.
+void RunCodesWithUnrotated(const LiteRtNvidiaRotatedLinearPrologueShape& shape,
+                           const CodesDevice& device,
+                           const UnrotatedDevice& unrotated, bool want_sum,
+                           bool want_unrotated_sum, int32_t math,
+                           CodesRun* rotated_run, CodesRun* unrotated_run) {
+  ASSERT_NO_FATAL_FAILURE(ResetCodesOutputs(device));
+  ASSERT_EQ(cudaMemset(unrotated.codes.ptr, kCodesCanary, device.total),
+            cudaSuccess);
+  ASSERT_EQ(cudaMemset(unrotated.row_offset.ptr, kCodesCanary,
+                       device.rows * sizeof(int32_t)),
+            cudaSuccess);
+  ASSERT_EQ(cudaMemset(unrotated.row_scale.ptr, kCodesCanary,
+                       device.rows * sizeof(float)),
+            cudaSuccess);
+  ASSERT_EQ(cudaMemset(unrotated.row_sum.ptr, kCodesCanary,
+                       device.rows * sizeof(float)),
+            cudaSuccess);
+  const LiteRtNvidiaRotatedLinearCodesOutput output =
+      CodesOutputOf(device, want_sum, /*want_rotated=*/false);
+  const LiteRtNvidiaRotatedLinearCodesOutput unrotated_output =
+      UnrotatedOutputOf(unrotated, want_unrotated_sum);
+  ASSERT_EQ(
+      LiteRtNvidiaLaunchRotatedLinearPrologueCodes(
+          &shape, device.x.ptr, static_cast<const float*>(device.rot_d.ptr),
+          shape.two_stage != 0 ? static_cast<const float*>(device.rot_m.ptr)
+                               : nullptr,
+          &output, &unrotated_output, math, /*stream=*/nullptr),
+      cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  ASSERT_NO_FATAL_FAILURE(
+      DownloadCodes(device, want_sum, /*want_rotated=*/false, rotated_run));
+  unrotated_run->codes.resize(device.total);
+  unrotated_run->row_offset.resize(device.rows);
+  unrotated_run->row_scale.resize(device.rows);
+  unrotated_run->rotated.clear();
+  ASSERT_EQ(cudaMemcpy(unrotated_run->codes.data(), unrotated.codes.ptr,
+                       device.total, cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  ASSERT_EQ(
+      cudaMemcpy(unrotated_run->row_offset.data(), unrotated.row_offset.ptr,
+                 device.rows * sizeof(int32_t), cudaMemcpyDeviceToHost),
+      cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(unrotated_run->row_scale.data(), unrotated.row_scale.ptr,
+                       device.rows * sizeof(float), cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  std::vector<uint8_t> sum_bytes(device.rows * sizeof(float));
+  ASSERT_EQ(cudaMemcpy(sum_bytes.data(), unrotated.row_sum.ptr,
+                       sum_bytes.size(), cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  if (want_unrotated_sum) {
+    unrotated_run->row_sum.resize(device.rows);
+    std::memcpy(unrotated_run->row_sum.data(), sum_bytes.data(),
+                sum_bytes.size());
+  } else {
+    unrotated_run->row_sum.clear();
+    EXPECT_EQ(sum_bytes, std::vector<uint8_t>(sum_bytes.size(), kCodesCanary));
+  }
+}
+
 // One codes launch of the rotated key and what it stored.
 void RunCodes(const LiteRtNvidiaRotatedLinearPrologueShape& shape,
               const CodesDevice& device, bool want_sum, bool want_rotated,
@@ -1662,14 +1749,21 @@ TEST(RotatedLinearPrologueTest, PrologueCodesFp32MatchesReferenceBitForBit) {
       const ref::CodesOutput base_expected =
           ref::RunPrologueCodes(base_shape, base.data(), rot_d.data(),
                                 two_stage != 0 ? rot_m.data() : nullptr);
+      // The unrotated key of the same x, which the launch can store too.
+      const ref::CodesOutput base_unrotated =
+          ref::RunUnrotatedCodes(kCodesRowPeriod, dc.input_size, base.data());
       for (const int32_t rows : {128, 256, 1024}) {
         const std::vector<uint16_t> x =
             RepeatRows(base, kCodesRowPeriod, rows, dc.input_size);
         const ref::CodesOutput expected =
             RepeatCodes(base_expected, kCodesRowPeriod, rows, dc.input_size);
+        const ref::CodesOutput expected_unrotated =
+            RepeatCodes(base_unrotated, kCodesRowPeriod, rows, dc.input_size);
         CodesDevice device;
         ASSERT_NO_FATAL_FAILURE(
             UploadCodesOperands(rows, dc.input_size, x, rot_d, rot_m, &device));
+        UnrotatedDevice unrotated;
+        ASSERT_NO_FATAL_FAILURE(AllocateUnrotated(device, &unrotated));
         const LiteRtNvidiaRotatedLinearPrologueShape shape = {
             rows,
             dc.input_size,
@@ -1699,6 +1793,23 @@ TEST(RotatedLinearPrologueTest, PrologueCodesFp32MatchesReferenceBitForBit) {
                          kLiteRtNvidiaRotatedLinearCodesMathAuto, &automatic));
             ASSERT_NO_FATAL_FAILURE(
                 ExpectCodesEqual(expected, automatic, rows, dc.input_size));
+          }
+          // With the unrotated key: its codes, offsets, scales and sums (in
+          // the prep kernel's order), and the rotated key's as without it.
+          // Each key's sums are asked for with and without the other's.
+          for (const bool want_unrotated_sum : {true, false}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "want_unrotated_sum=" << want_unrotated_sum);
+            CodesRun got_rotated;
+            CodesRun got_unrotated;
+            ASSERT_NO_FATAL_FAILURE(RunCodesWithUnrotated(
+                shape, device, unrotated, want_sum, want_unrotated_sum,
+                kLiteRtNvidiaRotatedLinearCodesMathFp32, &got_rotated,
+                &got_unrotated));
+            ASSERT_NO_FATAL_FAILURE(
+                ExpectCodesEqual(expected, got_rotated, rows, dc.input_size));
+            ASSERT_NO_FATAL_FAILURE(ExpectCodesEqual(
+                expected_unrotated, got_unrotated, rows, dc.input_size));
           }
         }
       }
@@ -1770,6 +1881,19 @@ TEST(RotatedLinearPrologueTest, PrologueCodesDeclinesWithoutLaunching) {
         cudaErrorInvalidValue)
         << "unrotated field=" << field;
   }
+  UnrotatedDevice unrotated;
+  ASSERT_NO_FATAL_FAILURE(AllocateUnrotated(device, &unrotated));
+  const LiteRtNvidiaRotatedLinearCodesOutput unrotated_output =
+      UnrotatedOutputOf(unrotated, /*want_sum=*/true);
+  {
+    // The unrotated key has no rotated rows to give.
+    LiteRtNvidiaRotatedLinearCodesOutput bad = unrotated_output;
+    bad.rotated_fp32 = static_cast<float*>(device.rotated.ptr);
+    EXPECT_EQ(
+        LiteRtNvidiaLaunchRotatedLinearPrologueCodes(
+            &valid, device.x.ptr, rot_d, rot_m, &output, &bad, fp32, nullptr),
+        cudaErrorInvalidValue);
+  }
   {
     LiteRtNvidiaRotatedLinearPrologueShape bad = valid;
     bad.d = 20;  // does not divide the input
@@ -1788,10 +1912,11 @@ TEST(RotatedLinearPrologueTest, PrologueCodesDeclinesWithoutLaunching) {
     const float* rot_d;
     const float* rot_m;
     LiteRtNvidiaRotatedLinearCodesOutput output;
+    LiteRtNvidiaRotatedLinearCodesOutput unrotated;  // codes null: none
   };
   std::vector<Decline> declines;
   const auto add = [&](const char* what) -> Decline& {
-    declines.push_back({what, valid, device.x.ptr, rot_d, rot_m, output});
+    declines.push_back({what, valid, device.x.ptr, rot_d, rot_m, output, {}});
     return declines.back();
   };
   add("unrotated key").shape.d = 0;
@@ -1809,6 +1934,11 @@ TEST(RotatedLinearPrologueTest, PrologueCodesDeclinesWithoutLaunching) {
   add("codes aligned to 1 byte").output.codes = output.codes + 1;
   add("rotated aligned to 4 bytes").output.rotated_fp32 =
       static_cast<float*>(device.rotated.ptr) + 1;
+  add("unrotated codes aligned to 1 byte").unrotated = unrotated_output;
+  declines.back().unrotated.codes = unrotated_output.codes + 1;
+  // An unrotated key does not make a declined shape acceptable.
+  add("d % 4 != 0 with an unrotated key").shape.d = 6;
+  declines.back().unrotated = unrotated_output;
   {
     // One stage of d = 16 over 8192 dims: 512 blocks of padded rows are
     // more shared memory than a block has.
@@ -1823,10 +1953,13 @@ TEST(RotatedLinearPrologueTest, PrologueCodesDeclinesWithoutLaunching) {
       cudaStreamBeginCapture(stream.stream, cudaStreamCaptureModeThreadLocal),
       cudaSuccess);
   for (const Decline& decline : declines) {
-    EXPECT_EQ(LiteRtNvidiaLaunchRotatedLinearPrologueCodes(
-                  &decline.shape, decline.x, decline.rot_d, decline.rot_m,
-                  &decline.output, nullptr, fp32, stream.stream),
-              cudaErrorNotSupported)
+    EXPECT_EQ(
+        LiteRtNvidiaLaunchRotatedLinearPrologueCodes(
+            &decline.shape, decline.x, decline.rot_d, decline.rot_m,
+            &decline.output,
+            decline.unrotated.codes != nullptr ? &decline.unrotated : nullptr,
+            fp32, stream.stream),
+        cudaErrorNotSupported)
         << decline.what;
   }
   cudaGraph_t graph = nullptr;
@@ -1836,7 +1969,8 @@ TEST(RotatedLinearPrologueTest, PrologueCodesDeclinesWithoutLaunching) {
   EXPECT_EQ(num_nodes, 0u);
   ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
 
-  // The shape they were variations of is one launch.
+  // The shape they were variations of is one launch, and one launch with
+  // the unrotated key.
   ASSERT_EQ(
       cudaStreamBeginCapture(stream.stream, cudaStreamCaptureModeThreadLocal),
       cudaSuccess);
@@ -1844,9 +1978,13 @@ TEST(RotatedLinearPrologueTest, PrologueCodesDeclinesWithoutLaunching) {
                 &valid, device.x.ptr, rot_d, rot_m, &output, nullptr, fp32,
                 stream.stream),
             cudaSuccess);
+  EXPECT_EQ(LiteRtNvidiaLaunchRotatedLinearPrologueCodes(
+                &valid, device.x.ptr, rot_d, rot_m, &output, &unrotated_output,
+                fp32, stream.stream),
+            cudaSuccess);
   ASSERT_EQ(cudaStreamEndCapture(stream.stream, &graph), cudaSuccess);
   ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &num_nodes), cudaSuccess);
-  EXPECT_EQ(num_nodes, 1u);
+  EXPECT_EQ(num_nodes, 2u);
   ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 }

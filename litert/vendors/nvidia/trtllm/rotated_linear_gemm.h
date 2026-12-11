@@ -153,9 +153,13 @@ extern "C" size_t LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytesForKeys(
 // a rotated key (d > 0) runs LiteRtNvidiaLaunchRotatedLinearPrologueCodes,
 // which stores the key's GEMM codes itself, or, for a shape or operands that
 // launch does not take, LiteRtNvidiaLaunchRotatedLinearPrologue into the
-// workspace and the prep kernel; unrotated keys (d == 0) quantize x directly
-// inside the prep kernel (no prologue launch). One GEMM launch per 8 members
-// follows. Every output has the same bits on either path of a rotated key.
+// workspace and the prep kernel. The first unrotated key (d == 0) is
+// quantized by the first rotated key's codes launch, from the rows of x that
+// launch holds; without such a launch, and for further unrotated keys, the
+// prep kernel quantizes x (no prologue launch). One GEMM launch per 8 members
+// follows. Every output has the same bits whichever launch stored a key.
+// LiteRtNvidiaSetRotatedLinearPrefillCodesForTest has the switch between
+// these launches.
 // `members[i].key` indexes `keys`, `workspace` must be 16-byte aligned and at
 // least LiteRtNvidiaRotatedLinearPrefillGroupWorkspaceBytesForKeys bytes, and
 // no output may alias x. All arguments are validated before any kernel launch.
@@ -165,13 +169,24 @@ extern "C" cudaError_t LiteRtNvidiaLaunchRotatedLinearPrefillGroup(
     int32_t num_members, int32_t rows, int32_t input_size, void* workspace,
     cudaStream_t stream);
 
-// Whether LiteRtNvidiaLaunchRotatedLinearPrefillGroup has the prologue store a
-// rotated key's GEMM codes (on unless the environment has
-// LITERT_NVIDIA_ROTATED_LINEAR_PREFILL_CODES=0, read once per process). For
-// tests: 1 turns it on and 0 off whatever the environment says, a negative
-// value goes back to the environment's choice. Off, every rotated key takes
-// LiteRtNvidiaLaunchRotatedLinearPrologue and the prep kernel.
-extern "C" void LiteRtNvidiaSetRotatedLinearPrefillCodesForTest(
-    int32_t enabled);
+// The launches of LiteRtNvidiaLaunchRotatedLinearPrefillGroup's keys.
+enum LiteRtNvidiaRotatedLinearPrefillCodes : int32_t {
+  // Every rotated key takes LiteRtNvidiaLaunchRotatedLinearPrologue and the
+  // prep kernel; every unrotated key the prep kernel.
+  kLiteRtNvidiaRotatedLinearPrefillCodesOff = 0,
+  // A rotated key's prologue stores the key's GEMM codes, and the first of
+  // them the first unrotated key's too. The default.
+  kLiteRtNvidiaRotatedLinearPrefillCodesOn = 1,
+  // A rotated key's prologue stores the key's GEMM codes; every unrotated key
+  // takes the prep kernel.
+  kLiteRtNvidiaRotatedLinearPrefillCodesRotatedOnly = 2,
+};
+
+// Which of them LiteRtNvidiaLaunchRotatedLinearPrefillGroup runs: On unless
+// the environment has LITERT_NVIDIA_ROTATED_LINEAR_PREFILL_CODES=0 (Off) or
+// =2 (RotatedOnly), read once per process. For tests: a value of the enum
+// whatever the environment says, a negative value goes back to the
+// environment's choice. Every output has the same bits in all three.
+extern "C" void LiteRtNvidiaSetRotatedLinearPrefillCodesForTest(int32_t mode);
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_ROTATED_LINEAR_GEMM_H_

@@ -503,6 +503,59 @@ inline CodesOutput RunPrologueCodes(const Shape& shape, const uint16_t* x_bf16,
   return CodesOfRows(rotated.data(), shape.rows, shape.input_size);
 }
 
+// The sum of a BF16 row in the order of the prefill GEMM's prep kernel, which
+// is the order of the unrotated key of
+// LiteRtNvidiaLaunchRotatedLinearPrologueCodes: 256 threads, each adding the
+// quads tid, tid + 256, ... of the row value by value; a shuffle-down
+// reduction per warp; the warps in ascending order. (RowSumInKernelOrder is
+// the rotated key's order: a thread adds every 256th value.)
+inline float UnrotatedRowSumInPrepOrder(const uint16_t* x_row,
+                                        int32_t input_size) {
+  const int32_t quads = input_size / 4;
+  float per_thread[kThreads];
+  for (int t = 0; t < kThreads; ++t) {
+    float acc = 0.0f;
+    for (int32_t quad = t; quad < quads; quad += kThreads) {
+      for (int32_t e = 0; e < 4; ++e) {
+        acc += Bf16BitsToFloat(x_row[4 * quad + e]);
+      }
+    }
+    per_thread[t] = acc;
+  }
+  float total = 0.0f;
+  for (int w = 0; w < kWarps; ++w) {
+    float lanes[kWarpSize];
+    for (int lane = 0; lane < kWarpSize; ++lane) {
+      lanes[lane] = per_thread[w * kWarpSize + lane];
+    }
+    for (int offset = kWarpSize / 2; offset > 0; offset /= 2) {
+      for (int lane = 0; lane < offset; ++lane) {
+        lanes[lane] += lanes[lane + offset];
+      }
+    }
+    total += lanes[0];
+  }
+  return total;
+}
+
+// Host reference of the unrotated key of
+// LiteRtNvidiaLaunchRotatedLinearPrologueCodes, bit for bit: the rows of x
+// (input_size a multiple of 4) quantized as they are.
+inline CodesOutput RunUnrotatedCodes(int32_t rows, int32_t input_size,
+                                     const uint16_t* x_bf16) {
+  const size_t total = static_cast<size_t>(rows) * input_size;
+  std::vector<float> values(total);
+  for (size_t i = 0; i < total; ++i) {
+    values[i] = Bf16BitsToFloat(x_bf16[i]);
+  }
+  CodesOutput out = CodesOfRows(values.data(), rows, input_size);
+  for (int32_t r = 0; r < rows; ++r) {
+    out.row_sum[static_cast<size_t>(r)] = UnrotatedRowSumInPrepOrder(
+        x_bf16 + static_cast<size_t>(r) * input_size, input_size);
+  }
+  return out;
+}
+
 }  // namespace litert::nvidia::rotated_linear_prologue_reference
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_ROTATED_LINEAR_PROLOGUE_REFERENCE_H_
