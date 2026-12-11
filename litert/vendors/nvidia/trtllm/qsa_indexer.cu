@@ -39,10 +39,16 @@ using litert::nvidia::qsa::kBlock;
 using litert::nvidia::qsa::kKeysPerThread;
 using litert::nvidia::qsa::kSelectThreads;
 using litert::nvidia::qsa::kStageKeys;
+using litert::nvidia::qsa::kStreamBuf;
+using litert::nvidia::qsa::kStreamGroups;
+using litert::nvidia::qsa::kStreamMaxBlocks;
+using litert::nvidia::qsa::kStreamMaxTopk;
+using litert::nvidia::qsa::kStreamThreads;
 using litert::nvidia::qsa::LoadAsFloat;
 using litert::nvidia::qsa::LoadEightAsFloat;
 using litert::nvidia::qsa::SelectListKeys;
 using litert::nvidia::qsa::SelectRun;
+using litert::nvidia::qsa::SelectsByStream;
 using litert::nvidia::qsa::SelectThreads;
 using litert::nvidia::qsa::StoreFromFloat;
 using litert::nvidia::qsa::ToFloat;
@@ -779,6 +785,20 @@ bool QsaDecodeFastEnabled() {
   return from_environment;
 }
 
+std::atomic<int> qsa_select_stream{-1};
+
+bool QsaSelectStreamEnabled() {
+  const int forced = qsa_select_stream.load(std::memory_order_relaxed);
+  if (forced >= 0) {
+    return forced != 0;
+  }
+  static const bool from_environment = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_QSA_SELECT_STREAM");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+  }();
+  return from_environment;
+}
+
 // Bytes of a group's slot record: 16-byte loads read it.
 __host__ __device__ constexpr int32_t GroupOrderStride(int32_t slots) {
   return slots < 16 ? 16 : slots;
@@ -1403,6 +1423,31 @@ __device__ __forceinline__ void BlockSumThreeAlternating(int32_t* a,
   *c = static_cast<int32_t>(__reduce_add_sync(0xffffffffu, c_lane));
 }
 
+// Sums three 32-bit counts over a CTA of at most 512 threads (16 warps),
+// behind one barrier; `sums` holds 128 ints (alternate halves of 64 ints
+// separate consecutive calls).
+__device__ __forceinline__ void BlockSumThree32(int32_t* a, int32_t* b,
+                                                int32_t* c, int32_t* sums,
+                                                int parity) {
+  const int lane = static_cast<int>(threadIdx.x) % 32;
+  const int warp = static_cast<int>(threadIdx.x) / 32;
+  const int warps = static_cast<int>(blockDim.x) / 32;
+  const int32_t sa = __reduce_add_sync(0xffffffffu, *a);
+  const int32_t sb = __reduce_add_sync(0xffffffffu, *b);
+  const int32_t sc = __reduce_add_sync(0xffffffffu, *c);
+  int32_t* half = sums + parity * 64;
+  if (lane == 0) {
+    half[warp] = sa;
+    half[16 + warp] = sb;
+    half[32 + warp] = sc;
+  }
+  __syncthreads();
+  const bool mine = lane < warps;
+  *a = __reduce_add_sync(0xffffffffu, mine ? half[lane] : 0);
+  *b = __reduce_add_sync(0xffffffffu, mine ? half[16 + lane] : 0);
+  *c = __reduce_add_sync(0xffffffffu, mine ? half[32 + lane] : 0);
+}
+
 // QsaSelectKernel for rows of at most kKeys blocks per thread, with the
 // row's scores held in registers: the k-th largest key two bits at a time
 // (16 counting passes over the registers behind one barrier each, no
@@ -1929,6 +1974,421 @@ __global__ void __launch_bounds__(kSelectThreads) QsaSelectRowKernel(
   }
 }
 
+// One-CTA streaming exact selection for long rows (4,096 < max_blocks <=
+// 65,536, block_topk <= 1,024). Replaces the two-stage pair and the 1,024-
+// thread QsaSelectRowKernel with a 512-thread CTA using ~25 KB of static
+// shared memory (multi-CTA per SM) whose loops stop at the device-side `bound`:
+//  1. Stream [0, bound) in 2,048-block strides (4 strided groups per thread)
+//     to record group maxima, valid count, global min/max, and find the exact
+//     target-th largest group maximum L (a lower bound of the true threshold).
+//  2. Stream [0, bound) against L, collecting keys > L into a 2,048-entry
+//     shared buffer and writing the key == L bitmap directly without atomics.
+//  3. If survivors <= target, threshold is L (no pass 3). If survivors fit in
+//     the buffer, find exact threshold in registers over the buffer. On buffer
+//     overflow, find exact threshold via 32-bit counting passes over memory.
+//  4. Emit ascending block indices via the shared above/equal bitmaps and
+//     exclusive scan, padded with -1.
+__global__ void __launch_bounds__(kStreamThreads) QsaSelectStreamKernel(
+    LiteRtNvidiaQsaIndexerParams p, int32_t row0,
+    const int32_t* __restrict__ start_pos, const int32_t* __restrict__ bounds,
+    const float* __restrict__ scores, int32_t* __restrict__ topk) {
+  constexpr int kWarps = kStreamThreads / 32;
+  constexpr int kPerThread = kStreamGroups / kStreamThreads;
+  constexpr int kWords = kStreamMaxBlocks / 32;
+  constexpr int kWordsPerThread = kWords / kStreamThreads;
+  static_assert(kPerThread == 4 && kStreamBuf == kStreamGroups,
+                "4 groups and 4 buffer slots per thread");
+  static_assert(kWarps == 16 && kWordsPerThread == 4,
+                "512 threads over 65,536 blocks");
+
+  __shared__ uint32_t surv_key[kStreamBuf];     // reused as above_map[kWords]
+  __shared__ int32_t surv_blk[kStreamBuf];
+  __shared__ uint32_t equal_map[kWords];
+  __shared__ int32_t sums[128];
+  __shared__ uint32_t warp_u32[32];
+  __shared__ int32_t surv_count_s;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid % 32;
+  const int warp = tid / 32;
+  const int32_t row = row0 + static_cast<int32_t>(blockIdx.x);
+  const int32_t bound =
+      bounds != nullptr
+          ? bounds[row]
+          : min(max((max(start_pos[0], 0) + p.rows) /
+                        kLiteRtNvidiaQsaBlockTokens,
+                    0),
+                p.max_blocks);
+  const float* s = scores + int64_t{blockIdx.x} * p.max_blocks;
+  int32_t* out = topk + int64_t{row} * p.block_topk;
+
+  if (bound <= 0) {
+    for (int32_t i = tid; i < p.block_topk; i += kStreamThreads) out[i] = -1;
+    return;
+  }
+
+  const bool aligned4 = (reinterpret_cast<uintptr_t>(s) & 15u) == 0u;
+  const int32_t words = (bound + 31) / 32;
+  uint32_t* above_map = surv_key;
+
+  const auto load_four_keys = [&](int32_t b0, uint32_t (&keys)[4]) {
+    float vals[4];
+    if (aligned4 && b0 + 3 < bound) {
+      const float4 v = *reinterpret_cast<const float4*>(s + b0);
+      vals[0] = v.x;
+      vals[1] = v.y;
+      vals[2] = v.z;
+      vals[3] = v.w;
+    } else {
+      vals[0] = b0 < bound ? s[b0] : kHiddenScore;
+      vals[1] = b0 + 1 < bound ? s[b0 + 1] : kHiddenScore;
+      vals[2] = b0 + 2 < bound ? s[b0 + 2] : kHiddenScore;
+      vals[3] = b0 + 3 < bound ? s[b0 + 3] : kHiddenScore;
+    }
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      keys[e] = vals[e] > kHiddenBelow ? ScoreKey(vals[e]) : 0u;
+    }
+  };
+
+  // Packs 4 block bits per lane (128 consecutive blocks per warp) into 4
+  // bitmap words without atomics.
+  const auto store_warp_bits = [&](uint32_t* map, int32_t base,
+                                   uint32_t bits4) {
+    uint32_t word = bits4 << (4 * (lane & 7));
+    word |= __shfl_xor_sync(0xffffffffu, word, 1);
+    word |= __shfl_xor_sync(0xffffffffu, word, 2);
+    word |= __shfl_xor_sync(0xffffffffu, word, 4);
+    if ((lane & 7) == 0) {
+      const int32_t widx = (base + warp * 128) / 32 + (lane >> 3);
+      if (widx < words) map[widx] = word;
+    }
+  };
+
+  // Pass 1: group maxima across 2,048 strided groups, valid count, min/max.
+  uint32_t gmax[kPerThread] = {0u, 0u, 0u, 0u};
+  uint32_t least_local = 0xFFFFFFFFu;
+  int32_t valid_local = 0;
+  for (int32_t base = 0; base < bound; base += kStreamGroups) {
+    uint32_t keys[4];
+    load_four_keys(base + 4 * tid, keys);
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      const uint32_t k = keys[e];
+      if (k != 0u) {
+        gmax[e] = max(gmax[e], k);
+        least_local = min(least_local, k);
+        ++valid_local;
+      }
+    }
+  }
+  uint32_t high_local = max(max(gmax[0], gmax[1]), max(gmax[2], gmax[3]));
+  int32_t nonempty_local = (gmax[0] != 0u ? 1 : 0) + (gmax[1] != 0u ? 1 : 0) +
+                           (gmax[2] != 0u ? 1 : 0) + (gmax[3] != 0u ? 1 : 0);
+
+  const int32_t w_valid = __reduce_add_sync(0xffffffffu, valid_local);
+  const int32_t w_nonempty = __reduce_add_sync(0xffffffffu, nonempty_local);
+  const uint32_t w_high = __reduce_max_sync(0xffffffffu, high_local);
+  const uint32_t w_least = __reduce_min_sync(0xffffffffu, least_local);
+  if (lane == 0) {
+    sums[warp] = w_valid;
+    sums[16 + warp] = w_nonempty;
+    warp_u32[warp] = w_high;
+    warp_u32[16 + warp] = w_least;
+  }
+  __syncthreads();
+  const bool has_warp = lane < kWarps;
+  const int32_t valid =
+      __reduce_add_sync(0xffffffffu, has_warp ? sums[lane] : 0);
+  const int32_t nonempty_groups =
+      __reduce_add_sync(0xffffffffu, has_warp ? sums[16 + lane] : 0);
+  const uint32_t high =
+      __reduce_max_sync(0xffffffffu, has_warp ? warp_u32[lane] : 0u);
+  const uint32_t least = __reduce_min_sync(
+      0xffffffffu, has_warp ? warp_u32[16 + lane] : 0xFFFFFFFFu);
+
+  const int32_t target = min(valid, p.block_topk);
+  if (target == 0) {
+    for (int32_t i = tid; i < p.block_topk; i += kStreamThreads) out[i] = -1;
+    return;
+  }
+
+  if (valid <= p.block_topk) {
+    // Every valid block is taken.
+    for (int32_t base = 0; base < bound; base += kStreamGroups) {
+      uint32_t keys[4];
+      load_four_keys(base + 4 * tid, keys);
+      const uint32_t bits4 =
+          (keys[0] != 0u ? 1u : 0u) | (keys[1] != 0u ? 2u : 0u) |
+          (keys[2] != 0u ? 4u : 0u) | (keys[3] != 0u ? 8u : 0u);
+      store_warp_bits(above_map, base, bits4);
+      store_warp_bits(equal_map, base, 0u);
+    }
+    __syncthreads();
+  } else {
+    // Pass 1b: exact target-th largest of the 2,048 group maxima (lower bound
+    // of the true threshold). Starts at parity = 1 because Pass 1 just read
+    // sums[0..31].
+    uint32_t low = 0u;
+    if (nonempty_groups >= target) {
+      low = high;
+      const uint32_t differ = least ^ high;
+      if (differ != 0u) {
+        int bit = (31 - __clz(static_cast<int>(differ))) & ~1;
+        low = bit == 30 ? 0u : (high & ~((uint32_t{4} << bit) - 1u));
+        int parity = 1;
+        for (; bit >= 0; bit -= 2) {
+          const uint32_t c1 = low | (1u << bit);
+          const uint32_t c2 = low | (2u << bit);
+          const uint32_t c3 = low | (3u << bit);
+          int32_t n1 = 0;
+          int32_t n2 = 0;
+          int32_t n3 = 0;
+#pragma unroll
+          for (int e = 0; e < kPerThread; ++e) {
+            n1 += gmax[e] >= c1 ? 1 : 0;
+            n2 += gmax[e] >= c2 ? 1 : 0;
+            n3 += gmax[e] >= c3 ? 1 : 0;
+          }
+          BlockSumThree32(&n1, &n2, &n3, sums, parity);
+          parity ^= 1;
+          low = n3 >= target   ? c3
+                : n2 >= target ? c2
+                : n1 >= target ? c1
+                               : low;
+        }
+      }
+    }
+
+    // Pass 2: collect keys strictly above `low` into (surv_key, surv_blk) and
+    // record keys equal to `low` in equal_map.
+    if (tid == 0) surv_count_s = 0;
+    __syncthreads();
+    for (int32_t base = 0; base < bound; base += kStreamGroups) {
+      const int32_t b0 = base + 4 * tid;
+      uint32_t keys[4];
+      load_four_keys(b0, keys);
+      uint32_t eq4 = 0u;
+      uint32_t ab4 = 0u;
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        if (keys[e] > low) {
+          ++ab4;
+        } else if (low != 0u && keys[e] == low) {
+          eq4 |= (1u << e);
+        }
+      }
+      store_warp_bits(equal_map, base, eq4);
+
+      uint32_t warp_inc = ab4;
+#pragma unroll
+      for (int offset = 1; offset < 32; offset <<= 1) {
+        const uint32_t other = __shfl_up_sync(0xffffffffu, warp_inc, offset);
+        if (lane >= offset) warp_inc += other;
+      }
+      const uint32_t warp_total = __shfl_sync(0xffffffffu, warp_inc, 31);
+      if (warp_total != 0u) {
+        int32_t warp_base = 0;
+        if (lane == 31) {
+          warp_base =
+              atomicAdd(&surv_count_s, static_cast<int32_t>(warp_total));
+        }
+        warp_base = __shfl_sync(0xffffffffu, warp_base, 31);
+        int32_t pos = warp_base + static_cast<int32_t>(warp_inc - ab4);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          if (keys[e] > low) {
+            if (pos < kStreamBuf) {
+              surv_key[pos] = keys[e];
+              surv_blk[pos] = b0 + e;
+            }
+            ++pos;
+          }
+        }
+      }
+    }
+    __syncthreads();
+
+    const int32_t count_above = surv_count_s;
+    if (count_above <= target) {
+      // Case A: threshold is `low`. All count_above survivors fit in surv_blk
+      // (target <= kStreamMaxTopk <= kStreamBuf); equal_map is already built.
+      for (int32_t w = tid; w < words; w += kStreamThreads) above_map[w] = 0u;
+      __syncthreads();
+      for (int32_t i = tid; i < count_above; i += kStreamThreads) {
+        const int32_t b = surv_blk[i];
+        atomicOr(&above_map[b >> 5], 1u << (b & 31));
+      }
+      __syncthreads();
+    } else if (count_above <= kStreamBuf) {
+      // Case B1: threshold > low and all survivors sit in shared memory.
+      uint32_t sk[kPerThread];
+      int32_t sb[kPerThread];
+#pragma unroll
+      for (int i = 0; i < kPerThread; ++i) {
+        const int32_t idx = i * kStreamThreads + tid;
+        if (idx < count_above) {
+          sk[i] = surv_key[idx];
+          sb[i] = surv_blk[idx];
+        } else {
+          sk[i] = 0u;
+          sb[i] = -1;
+        }
+      }
+      const uint32_t floor = max(low + 1u, least);
+      const uint32_t differ = floor ^ high;
+      uint32_t threshold = high;
+      if (differ != 0u) {
+        int bit = (31 - __clz(static_cast<int>(differ))) & ~1;
+        threshold = bit == 30 ? 0u : (high & ~((uint32_t{4} << bit) - 1u));
+        int parity = 0;
+        for (; bit >= 0; bit -= 2) {
+          const uint32_t c1 = threshold | (1u << bit);
+          const uint32_t c2 = threshold | (2u << bit);
+          const uint32_t c3 = threshold | (3u << bit);
+          int32_t n1 = 0;
+          int32_t n2 = 0;
+          int32_t n3 = 0;
+#pragma unroll
+          for (int i = 0; i < kPerThread; ++i) {
+            n1 += sk[i] >= c1 ? 1 : 0;
+            n2 += sk[i] >= c2 ? 1 : 0;
+            n3 += sk[i] >= c3 ? 1 : 0;
+          }
+          BlockSumThree32(&n1, &n2, &n3, sums, parity);
+          parity ^= 1;
+          int32_t reached = -1;
+          if (n3 >= target) {
+            threshold = c3;
+            reached = n3;
+          } else if (n2 >= target) {
+            threshold = c2;
+            reached = n2;
+          } else if (n1 >= target) {
+            threshold = c1;
+            reached = n1;
+          }
+          if (reached == target) break;
+        }
+      }
+      // Ensure every thread finished reading surv_key before aliasing it as
+      // above_map (required when differ == 0 ran no counting passes).
+      __syncthreads();
+      for (int32_t w = tid; w < words; w += kStreamThreads) {
+        above_map[w] = 0u;
+        equal_map[w] = 0u;
+      }
+      __syncthreads();
+#pragma unroll
+      for (int i = 0; i < kPerThread; ++i) {
+        if (sb[i] >= 0) {
+          if (sk[i] > threshold) {
+            atomicOr(&above_map[sb[i] >> 5], 1u << (sb[i] & 31));
+          } else if (sk[i] == threshold) {
+            atomicOr(&equal_map[sb[i] >> 5], 1u << (sb[i] & 31));
+          }
+        }
+      }
+      __syncthreads();
+    } else {
+      // Case B2: survivor buffer overflowed; exact 2-bit counting fallback
+      // directly over scores in memory, then one pass to build bitmaps.
+      const uint32_t floor = max(low + 1u, least);
+      const uint32_t differ = floor ^ high;
+      uint32_t threshold = high;
+      if (differ != 0u) {
+        int bit = (31 - __clz(static_cast<int>(differ))) & ~1;
+        threshold = bit == 30 ? 0u : (high & ~((uint32_t{4} << bit) - 1u));
+        int parity = 0;
+        for (; bit >= 0; bit -= 2) {
+          const uint32_t c1 = threshold | (1u << bit);
+          const uint32_t c2 = threshold | (2u << bit);
+          const uint32_t c3 = threshold | (3u << bit);
+          int32_t n1 = 0;
+          int32_t n2 = 0;
+          int32_t n3 = 0;
+          for (int32_t base = 0; base < bound; base += kStreamGroups) {
+            uint32_t keys[4];
+            load_four_keys(base + 4 * tid, keys);
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+              n1 += keys[e] >= c1 ? 1 : 0;
+              n2 += keys[e] >= c2 ? 1 : 0;
+              n3 += keys[e] >= c3 ? 1 : 0;
+            }
+          }
+          BlockSumThree32(&n1, &n2, &n3, sums, parity);
+          parity ^= 1;
+          int32_t reached = -1;
+          if (n3 >= target) {
+            threshold = c3;
+            reached = n3;
+          } else if (n2 >= target) {
+            threshold = c2;
+            reached = n2;
+          } else if (n1 >= target) {
+            threshold = c1;
+            reached = n1;
+          }
+          if (reached == target) break;
+        }
+      }
+      for (int32_t base = 0; base < bound; base += kStreamGroups) {
+        uint32_t keys[4];
+        load_four_keys(base + 4 * tid, keys);
+        uint32_t ab4 = 0u;
+        uint32_t eq4 = 0u;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          if (keys[e] > threshold) {
+            ab4 |= (1u << e);
+          } else if (keys[e] == threshold && keys[e] != 0u) {
+            eq4 |= (1u << e);
+          }
+        }
+        store_warp_bits(above_map, base, ab4);
+        store_warp_bits(equal_map, base, eq4);
+      }
+      __syncthreads();
+    }
+  }
+
+  // Unified bitmap scan and ascending block-order emission.
+  uint32_t above_bits[kWordsPerThread];
+  uint32_t equal_bits[kWordsPerThread];
+  uint32_t counts = 0u;  // above in low 16 bits, equal in high 16 bits
+#pragma unroll
+  for (int i = 0; i < kWordsPerThread; ++i) {
+    const int32_t w = tid * kWordsPerThread + i;
+    above_bits[i] = w < words ? above_map[w] : 0u;
+    equal_bits[i] = w < words ? equal_map[w] : 0u;
+    counts += static_cast<uint32_t>(__popc(above_bits[i])) +
+              (static_cast<uint32_t>(__popc(equal_bits[i])) << 16);
+  }
+  uint32_t totals = 0u;
+  const uint32_t before = BlockExclusiveScan(counts, warp_u32, &totals);
+  const int32_t remaining = target - static_cast<int32_t>(totals & 0xFFFFu);
+  const int32_t equal_before = static_cast<int32_t>(before >> 16);
+  int32_t offset =
+      static_cast<int32_t>(before & 0xFFFFu) + min(equal_before, remaining);
+  int32_t equal_left = max(remaining - equal_before, 0);
+#pragma unroll
+  for (int i = 0; i < kWordsPerThread; ++i) {
+    const int32_t w = tid * kWordsPerThread + i;
+    uint32_t bits = above_bits[i] | equal_bits[i];
+    while (bits != 0u) {
+      const int bit = __ffs(static_cast<int>(bits)) - 1;
+      bits &= bits - 1u;
+      if (((above_bits[i] >> bit) & 1u) != 0u || equal_left-- > 0) {
+        out[offset++] = w * 32 + bit;
+      }
+    }
+  }
+  for (int32_t i = target + tid; i < p.block_topk; i += kStreamThreads) {
+    out[i] = -1;
+  }
+}
+
 // The selection of a step of one row from its groups' sorted keys
 // (QsaRowScoreKernel), in one CTA of a thread per group. One multiprocessor
 // runs all of it, so what counts is the instructions a thread executes, and
@@ -2320,6 +2780,12 @@ void LaunchSelect(const LiteRtNvidiaQsaIndexerParams& p, int32_t row0,
                   int32_t rows, const int32_t* start_pos,
                   const int32_t* bounds, const float* scores, int32_t* list,
                   int32_t* topk, cudaStream_t stream) {
+  if (QsaSelectStreamEnabled() &&
+      SelectsByStream(p.max_blocks, p.block_topk)) {
+    QsaSelectStreamKernel<<<rows, kStreamThreads, 0, stream>>>(
+        p, row0, start_pos, bounds, scores, topk);
+    return;
+  }
   if (SelectsByRow(p)) {
     QsaSelectRowKernel<kRowSelectKeys><<<rows, kSelectThreads, 0, stream>>>(
         p, row0, start_pos, bounds, scores, topk);
@@ -2599,4 +3065,8 @@ extern "C" cudaError_t LiteRtNvidiaLaunchQsaIndexerRows(
 
 extern "C" void LiteRtNvidiaSetQsaIndexerDecodeFast(int32_t enabled) {
   qsa_decode_fast.store(enabled, std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaSetQsaIndexerSelectStream(int32_t enabled) {
+  qsa_select_stream.store(enabled, std::memory_order_relaxed);
 }

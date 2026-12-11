@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -1414,6 +1415,7 @@ TEST(QsaIndexerTest, RowModelTreeScoresEachPathThenCommitsOne) {
 // Defined in qsa_indexer.cu; declared here rather than qsa_indexer.h so
 // modifying the test hook does not recompile sibling CUDA translation units.
 extern "C" void LiteRtNvidiaSetQsaIndexerDecodeFast(int32_t enabled);
+extern "C" void LiteRtNvidiaSetQsaIndexerSelectStream(int32_t enabled);
 
 struct ScopedQsaIndexerDecodeFast {
   explicit ScopedQsaIndexerDecodeFast(int32_t enabled) {
@@ -1422,7 +1424,15 @@ struct ScopedQsaIndexerDecodeFast {
   ~ScopedQsaIndexerDecodeFast() { LiteRtNvidiaSetQsaIndexerDecodeFast(-1); }
 };
 
+struct ScopedQsaIndexerSelectStream {
+  explicit ScopedQsaIndexerSelectStream(int32_t enabled) {
+    LiteRtNvidiaSetQsaIndexerSelectStream(enabled);
+  }
+  ~ScopedQsaIndexerSelectStream() { LiteRtNvidiaSetQsaIndexerSelectStream(-1); }
+};
+
 TEST(QsaIndexerTest, SelectInRegistersFastMatchesLegacyBitForBit) {
+  ScopedQsaIndexerSelectStream disable_stream(0);
   const auto compare_update = [&](const IndexerCase& c,
                                   const std::string& label, bool check_ref) {
     SCOPED_TRACE(label);
@@ -1602,6 +1612,375 @@ TEST(QsaIndexerTest, SelectInRegistersFastMatchesLegacyBitForBit) {
   }
 }
 
+TEST(QsaIndexerTest, SelectStreamMatchesLegacyBitForBit) {
+  const auto compare_update = [&](const IndexerCase& c,
+                                  const std::string& label, bool check_ref) {
+    SCOPED_TRACE(label);
+    IndexerRun off_run, on_run;
+    {
+      ScopedQsaIndexerSelectStream guard(0);
+      off_run = RunIndexer(c);
+    }
+    {
+      ScopedQsaIndexerSelectStream guard(1);
+      on_run = RunIndexer(c);
+    }
+    ASSERT_EQ(on_run.topk.size(), off_run.topk.size());
+    EXPECT_EQ(std::memcmp(on_run.topk.data(), off_run.topk.data(),
+                          on_run.topk.size() * sizeof(int32_t)),
+              0)
+        << label;
+    if (check_ref) {
+      ScopedQsaIndexerSelectStream guard(1);
+      CheckIndexer(c, label);
+    }
+  };
+
+  // Workspace size must remain unchanged across toggle for cached engines.
+  for (int blocks : {4100, 16384, 32768, 65536}) {
+    for (int topk : {1, 256, 257, 512, 1024}) {
+      LiteRtNvidiaQsaIndexerParams p = {};
+      p.rows = 64;
+      p.index_heads = 8;
+      p.index_dim = 128;
+      p.rotary_dim = 64;
+      p.max_blocks = blocks;
+      p.block_topk = topk;
+      p.mask_len = 4 * blocks;
+      p.q_type = kLiteRtNvidiaQsaBFloat16;
+      p.state_type = kLiteRtNvidiaQsaFloat16;
+      p.mask_type = kLiteRtNvidiaQsaMaskBool;
+      p.rms_norm_eps = 1e-6f;
+      p.scale = 0.25f;
+      size_t ws_off = 0, ws_on = 0;
+      size_t rws_off = 0, rws_on = 0;
+      {
+        ScopedQsaIndexerSelectStream guard(0);
+        ws_off = LiteRtNvidiaQsaIndexerWorkspaceBytes(&p);
+        rws_off = LiteRtNvidiaQsaIndexerRowsWorkspaceBytes(&p);
+      }
+      {
+        ScopedQsaIndexerSelectStream guard(1);
+        ws_on = LiteRtNvidiaQsaIndexerWorkspaceBytes(&p);
+        rws_on = LiteRtNvidiaQsaIndexerRowsWorkspaceBytes(&p);
+      }
+      EXPECT_EQ(ws_on, ws_off);
+      EXPECT_EQ(rws_on, rws_off);
+    }
+  }
+
+  // Broad (max_blocks, block_topk) matrix across 4100..65536 including
+  // non-multiples of 4 (4101, 32767) and topk up to 1024.
+  const struct ShapeEntry {
+    int blocks;
+    int topk;
+    int rows;
+    bool fp16_state;
+    bool bool_mask;
+  } cases[] = {
+      {4100, 1, 2, false, true},     {4101, 256, 2, true, false},
+      {8192, 257, 2, false, true},   {16384, 512, 2, true, true},
+      {16448, 256, 2, false, false}, {32767, 512, 2, false, true},
+      {32768, 512, 2, true, true},   {32768, 1024, 2, false, true},
+      {40000, 257, 2, true, true},   {65536, 1, 2, false, true},
+      {65536, 256, 2, false, false}, {65536, 257, 2, true, true},
+      {65536, 512, 2, true, true},   {65536, 1024, 2, false, true},
+  };
+  for (size_t idx = 0; idx < sizeof(cases) / sizeof(cases[0]); ++idx) {
+    const auto& e = cases[idx];
+    ref::IndexerShape shape;
+    shape.rows = e.rows;
+    shape.index_heads = 2;
+    shape.index_dim = 16;
+    shape.rotary_dim = 8;
+    shape.max_blocks = e.blocks;
+    shape.block_topk = e.topk;
+    shape.mask_len = 4 * shape.max_blocks;
+    shape.scale = 0.25f;
+    shape.fp16_state = e.fp16_state;
+    IndexerCase c = MakeIndexerCase(shape, 4 * shape.max_blocks - 3,
+                                    500 + static_cast<uint32_t>(idx) * 13);
+    c.q_type = kLiteRtNvidiaQsaBFloat16;
+    c.bool_mask = e.bool_mask;
+    compare_update(
+        c, "B=" + std::to_string(e.blocks) + " K=" + std::to_string(e.topk),
+        e.blocks <= 16448 || e.topk == 512);
+  }
+
+  // Multi-row prefill chunk (64 rows) at 65,536 blocks.
+  {
+    ref::IndexerShape shape;
+    shape.rows = 64;
+    shape.index_heads = 2;
+    shape.index_dim = 16;
+    shape.rotary_dim = 8;
+    shape.max_blocks = 65536;
+    shape.block_topk = 512;
+    shape.mask_len = 4 * shape.max_blocks;
+    shape.scale = 0.25f;
+    shape.fp16_state = true;
+    IndexerCase c = MakeIndexerCase(shape, 4 * 65500 - 1, 701);
+    c.q_type = kLiteRtNvidiaQsaBFloat16;
+    compare_update(c, "prefill rows=64 B=65536 K=512", false);
+  }
+
+  // Edge cases at B=65536: all-tied, all-hidden, shorter-than-K, sparse
+  // visible < K, few-above-L, exact-K-above-L, dense ties at L (both Case A
+  // and Case B1), negative scores, all-NaN, mixed NaN+zero, and deterministic
+  // adversarial overflow rows exercising Case B2.
+  {
+    const auto value = [](int m) { return static_cast<float>(m) / 4096.0f; };
+    constexpr int kBlocks = 65536;
+    constexpr int kTopk = 512;
+    const auto check_edge = [&](const IndexerCase& c,
+                                const std::vector<int32_t>& want,
+                                const std::string& what) {
+      compare_update(c, what, false);
+      ScopedQsaIndexerSelectStream on(1);
+      const IndexerRun run = RunIndexer(c);
+      for (int r = 0; r < c.shape.rows; ++r) {
+        const std::vector<int32_t> got(
+            run.topk.begin() + r * c.shape.block_topk,
+            run.topk.begin() + (r + 1) * c.shape.block_topk);
+        EXPECT_EQ(got, want) << what << " row=" << r;
+      }
+    };
+
+    // Shorter than K (bound = 100 < 512).
+    check_edge(
+        ScoredBlocks(std::vector<float>(100, value(7)), kTopk, 2, kBlocks),
+        BestBlocks(std::vector<float>(100, value(7)), kTopk),
+        "stream short bound<K");
+
+    // Sparse visible blocks < K across full 65,535-block range (Path 1).
+    {
+      IndexerCase c = ScoredBlocks(std::vector<float>(kBlocks - 1, value(10)),
+                                   kTopk, 2, kBlocks);
+      std::vector<int32_t> want;
+      for (int b = 0; b < kBlocks - 1; ++b) {
+        if (b % 700 == 17) {
+          want.push_back(b);
+        } else {
+          for (int r = 0; r < 2; ++r) c.mask.Set(r, 4 * b + 2, false);
+        }
+      }
+      want.resize(kTopk, -1);
+      check_edge(c, want, "stream sparse valid<K");
+    }
+
+    // All hidden (valid = 0).
+    {
+      IndexerCase c =
+          ScoredBlocks(std::vector<float>(100, value(7)), kTopk, 2, kBlocks);
+      c.mask.Causal(0, /*valid=*/0);
+      check_edge(c, std::vector<int32_t>(kTopk, -1), "stream all hidden");
+    }
+
+    // All 65,535 complete blocks tied at 0.0f.
+    {
+      IndexerCase c = ScoredBlocks(std::vector<float>(kBlocks - 1, 0.0f), kTopk,
+                                   2, kBlocks);
+      std::fill(c.q.begin(), c.q.end(), 0.0f);
+      std::vector<int32_t> want(kTopk);
+      for (int i = 0; i < kTopk; ++i) want[i] = i;
+      check_edge(c, want, "stream all zero ties");
+    }
+
+    // Dense ties AT L (Case A): 100 strictly above L (including late indices),
+    // 20,000 scattered blocks tied at L, rest strictly below L. Lowest block
+    // ids among the 20,000 ties at L must win.
+    {
+      std::vector<float> values(kBlocks - 1, value(50));
+      for (int i = 0; i < 20000; ++i) {
+        values[(i * 3 + 1) % values.size()] = value(150);
+      }
+      for (int i = 0; i < 100; ++i) {
+        values[values.size() - 1 - i * 17] = value(300 + i);
+      }
+      check_edge(ScoredBlocks(values, kTopk, 2, kBlocks),
+                 BestBlocks(values, kTopk), "stream dense tie at L (Case A)");
+    }
+
+    // Exact K (= 512) blocks strictly above L plus 20,000 tied at L (Case A
+    // boundary: count_above == target, remaining == 0).
+    {
+      std::vector<float> values(kBlocks - 1, value(50));
+      for (int i = 0; i < 20000; ++i) {
+        values[(i * 3 + 2) % values.size()] = value(150);
+      }
+      // Put all 512 high blocks inside 64 groups (< 512) so L stays value(150).
+      int placed = 0;
+      for (int b = 0; b < static_cast<int>(values.size()) && placed < kTopk;
+           ++b) {
+        if ((b % 2048) < 64) {
+          values[b] = value(300 + (placed % 100));
+          ++placed;
+        }
+      }
+      ASSERT_EQ(placed, kTopk);
+      check_edge(ScoredBlocks(values, kTopk, 2, kBlocks),
+                 BestBlocks(values, kTopk),
+                 "stream exact K above L with ties at L");
+    }
+
+    // Dense ties AT L where count_above = 600 > K in 100 groups (Case B1):
+    // must discard all 20,000 ties at L and pick lowest 512 of the 600.
+    {
+      std::vector<float> values(kBlocks - 1, value(50));
+      for (int i = 0; i < 20000; ++i) {
+        values[(i * 3 + 1) % values.size()] = value(150);
+      }
+      int placed = 0;
+      for (int b = 0; b < static_cast<int>(values.size()) && placed < 600;
+           ++b) {
+        if ((b % 2048) < 100) {
+          values[b] = value(300);
+          ++placed;
+        }
+      }
+      ASSERT_EQ(placed, 600);
+      check_edge(ScoredBlocks(values, kTopk, 2, kBlocks),
+                 BestBlocks(values, kTopk), "stream dense tie at L (Case B1)");
+    }
+
+    // Negative scores (scale = -0.25f -> scores in (-1000, 0] > -9999.0f).
+    {
+      std::vector<float> values(kBlocks - 1);
+      for (size_t b = 0; b < values.size(); ++b) {
+        values[b] = value(10 + static_cast<int>((b * 40503u) % 2000u));
+      }
+      IndexerCase c = ScoredBlocks(values, kTopk, 2, kBlocks);
+      c.shape.scale = -0.25f;
+      std::vector<float> neg_scores(values.size());
+      for (size_t b = 0; b < values.size(); ++b) {
+        neg_scores[b] = -4.0f * values[b];
+      }
+      check_edge(c, BestBlocks(neg_scores, kTopk), "stream negative scores");
+    }
+
+    // All-NaN scores (scale = quiet_NaN) -> all -1.
+    {
+      IndexerCase c = ScoredBlocks(std::vector<float>(kBlocks - 1, value(10)),
+                                   kTopk, 2, kBlocks);
+      c.shape.scale = std::numeric_limits<float>::quiet_NaN();
+      check_edge(c, std::vector<int32_t>(kTopk, -1), "stream all NaN");
+    }
+
+    // Mixed NaN and 0.0f scores (scale = 0.0f, pool[even] = +Inf -> +Inf*0=NaN,
+    // pool[odd] = 1.0f -> 0.0f): skips NaN blocks, takes lowest 512 odd blocks.
+    {
+      std::vector<float> values(kBlocks - 1, 1.0f);
+      const float inf = std::numeric_limits<float>::infinity();
+      for (size_t b = 0; b < values.size(); b += 2) values[b] = inf;
+      IndexerCase c = ScoredBlocks(values, kTopk, 2, kBlocks);
+      c.shape.scale = 0.0f;
+      std::vector<int32_t> want(kTopk);
+      for (int i = 0; i < kTopk; ++i) want[i] = 2 * i + 1;
+      check_edge(c, want, "stream mixed NaN and zero");
+    }
+
+    // Deterministic adversarial overflow #1 (Case B2): 128 strided groups hold
+    // 4,096 blocks strictly above L = value(100), exceeding the 2,048-entry
+    // survivor buffer, with 300 distinct high + 1,200 tied at threshold.
+    {
+      std::vector<float> values(kBlocks - 1, value(100));
+      int high_idx = 0;
+      for (int b = 0; b < static_cast<int>(values.size()); ++b) {
+        if ((b % 2048) < 128) {
+          if (high_idx < 300) {
+            values[b] = value(500 + high_idx);
+          } else if (high_idx < 1500) {
+            values[b] = value(400);
+          } else {
+            values[b] = value(200 + (high_idx % 150));
+          }
+          ++high_idx;
+        }
+      }
+      ASSERT_GT(high_idx, 2048);
+      check_edge(ScoredBlocks(values, kTopk, 2, kBlocks),
+                 BestBlocks(values, kTopk), "stream overflow 4096 with ties");
+    }
+
+    // Deterministic adversarial overflow #2 (Case B2 with L == 0): only 200
+    // strided groups have valid blocks (6,400 valid blocks total, rest masked
+    // hidden) so nonempty_groups = 200 < K = 512 -> L = 0 -> count_above =
+    // 6,400 > 2,048.
+    {
+      std::vector<float> values(kBlocks - 1, value(10));
+      int valid_idx = 0;
+      for (int b = 0; b < static_cast<int>(values.size()); ++b) {
+        if ((b % 2048) < 200) {
+          values[b] = value(100 + ((valid_idx * 73) % 400));
+          ++valid_idx;
+        }
+      }
+      ASSERT_GT(valid_idx, 2048);
+      IndexerCase c = ScoredBlocks(values, kTopk, 2, kBlocks);
+      std::vector<float> masked_scores(values.size(), -1e9f);
+      for (int b = 0; b < static_cast<int>(values.size()); ++b) {
+        if ((b % 2048) < 200) {
+          masked_scores[b] = values[b];
+        } else {
+          for (int r = 0; r < 2; ++r) c.mask.Set(r, 4 * b, false);
+        }
+      }
+      check_edge(c, BestBlocks(masked_scores, kTopk),
+                 "stream overflow L=0 few nonempty groups");
+    }
+
+    // Deterministic adversarial overflow #3 (Case B2 at K=1024 near 32K
+    // survivors): 1,023 groups hold ~32,736 blocks > L, testing 32-bit counts.
+    {
+      constexpr int kBigTopk = 1024;
+      std::vector<float> values(kBlocks - 1, value(50));
+      int high_idx = 0;
+      for (int b = 0; b < static_cast<int>(values.size()); ++b) {
+        if ((b % 2048) < 1023) {
+          values[b] = value(100 + ((high_idx * 97) % 800));
+          ++high_idx;
+        }
+      }
+      ASSERT_GT(high_idx, 32000);
+      check_edge(ScoredBlocks(values, kBigTopk, 2, kBlocks),
+                 BestBlocks(values, kBigTopk),
+                 "stream overflow K=1024 32k survivors");
+    }
+  }
+
+  // Row-model batched decode / verify (rows = 1 and 4 at 65,536 blocks).
+  for (int rows : {1, 4}) {
+    ref::IndexerShape shape;
+    shape.rows = rows;
+    shape.index_heads = 8;
+    shape.index_dim = 128;
+    shape.rotary_dim = 64;
+    shape.max_blocks = 65536;
+    shape.block_topk = 512;
+    shape.mask_len = 4 * shape.max_blocks;
+    shape.scale = 1.0f / std::sqrt(128.0f);
+    std::vector<SlotState> slots;
+    const int ctx = 4 * 65534 + 1;
+    IndexerCase c = MakeRowsCase(shape, &slots, {ctx}, 810 + rows);
+    c.q_type = kLiteRtNvidiaQsaBFloat16;
+    const std::vector<int32_t> slot_of(rows, 0);
+    const std::vector<int32_t> ctx_len(rows, ctx);
+    RowsRun off_run, on_run;
+    {
+      ScopedQsaIndexerSelectStream guard(0);
+      off_run = RunIndexerRows(c, slots, slot_of, ctx_len, {}, true);
+    }
+    {
+      ScopedQsaIndexerSelectStream guard(1);
+      on_run = RunIndexerRows(c, slots, slot_of, ctx_len, {}, true);
+    }
+    EXPECT_EQ(std::memcmp(on_run.topk.data(), off_run.topk.data(),
+                          on_run.topk.size() * sizeof(int32_t)),
+              0)
+        << "stream row_model rows=" << rows;
+  }
+}
+
 TEST(QsaIndexerTest, TimesTwoStageSelectShapes) {
   if (std::getenv("QSA_INDEXER_TIMING") == nullptr) {
     GTEST_SKIP() << "Set QSA_INDEXER_TIMING=1 on a GPU.";
@@ -1644,16 +2023,91 @@ TEST(QsaIndexerTest, TimesTwoStageSelectShapes) {
     row_model.slot = static_cast<const int32_t*>(slot_d.get());
     Device topk_d = Allocate(static_cast<size_t>(rows) * 512 * sizeof(int32_t));
     Device work_d = Allocate(LiteRtNvidiaQsaIndexerRowsWorkspaceBytes(&params));
-    for (const int32_t mode : {0, 1}) {
-      ScopedQsaIndexerDecodeFast guard(mode);
+    for (const int32_t stream_mode : {0, 1}) {
+      ScopedQsaIndexerSelectStream stream_guard(stream_mode);
+      for (const int32_t mode : {0, 1}) {
+        if (stream_mode == 1 && mode == 0) continue;
+        ScopedQsaIndexerDecodeFast guard(mode);
+        const auto launch = [&]() {
+          return LiteRtNvidiaLaunchQsaIndexerRows(
+              &params, &row_model, 4 * shape.index_dim,
+              static_cast<int64_t>(shape.max_blocks) * shape.index_dim,
+              q_d.get(), k_d.get(), ring_d.get(), pool_d.get(),
+              static_cast<const float*>(norm_d.get()),
+              static_cast<const float*>(cos_d.get()),
+              static_cast<const float*>(sin_d.get()),
+              static_cast<int32_t*>(topk_d.get()), work_d.get(), nullptr);
+        };
+        ASSERT_EQ(launch(), cudaSuccess);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        cudaEvent_t start, stop;
+        cudaEventCreate(&start);
+        cudaEventCreate(&stop);
+        constexpr int kIters = 50;
+        cudaEventRecord(start);
+        for (int i = 0; i < kIters; ++i) ASSERT_EQ(launch(), cudaSuccess);
+        cudaEventRecord(stop);
+        ASSERT_EQ(cudaEventSynchronize(stop), cudaSuccess);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, start, stop);
+        std::printf("QsaRows 65536 rows=%d stream=%d fast=%d  %7.2f us\n", rows,
+                    stream_mode, mode, ms * 1000.0f / kIters);
+        cudaEventDestroy(start);
+        cudaEventDestroy(stop);
+      }
+    }
+  }
+
+  // Prefill indexer timing across 64k / 128k / 256k context capacities.
+  for (const int blocks : {16384, 32768, 65536}) {
+    ref::IndexerShape shape;
+    shape.rows = 1024;
+    shape.index_heads = 8;
+    shape.index_dim = 128;
+    shape.rotary_dim = 64;
+    shape.max_blocks = blocks;
+    shape.block_topk = 512;
+    shape.mask_len = 4 * blocks;
+    shape.scale = 1.0f / std::sqrt(128.0f);
+    shape.fp16_state = true;
+    IndexerCase c = MakeIndexerCase(shape, 4 * blocks - 1028, 999 + blocks);
+    c.q_type = kLiteRtNvidiaQsaBFloat16;
+    HoldInTypes(c);
+    const Typed q = AsType(c.q, kLiteRtNvidiaQsaBFloat16);
+    const Typed k_new = AsType(c.k_new, kLiteRtNvidiaQsaBFloat16);
+    const Typed ring = AsType(c.ring, kLiteRtNvidiaQsaFloat16);
+    const Typed pool = AsType(c.pool, kLiteRtNvidiaQsaFloat16);
+    Device q_d = Upload(q.bytes), k_d = Upload(k_new.bytes);
+    Device ring_d = Upload(ring.bytes), pool_d = Upload(pool.bytes);
+    Device norm_d = Upload(c.norm), cos_d = Upload(c.cos),
+           sin_d = Upload(c.sin);
+    Device pos_d = Upload(std::vector<int32_t>{c.start_pos});
+    Device mask_d = Upload(c.mask.bools);
+    LiteRtNvidiaQsaIndexerParams params = {};
+    params.rows = shape.rows;
+    params.index_heads = shape.index_heads;
+    params.index_dim = shape.index_dim;
+    params.rotary_dim = shape.rotary_dim;
+    params.max_blocks = shape.max_blocks;
+    params.block_topk = shape.block_topk;
+    params.mask_len = shape.mask_len;
+    params.q_type = kLiteRtNvidiaQsaBFloat16;
+    params.state_type = kLiteRtNvidiaQsaFloat16;
+    params.mask_type = kLiteRtNvidiaQsaMaskBool;
+    params.rms_norm_eps = shape.eps;
+    params.scale = shape.scale;
+    Device topk_d =
+        Allocate(static_cast<size_t>(shape.rows) * 512 * sizeof(int32_t));
+    Device work_d = Allocate(LiteRtNvidiaQsaIndexerWorkspaceBytes(&params));
+    for (const int32_t stream_mode : {0, 1}) {
+      ScopedQsaIndexerSelectStream guard(stream_mode);
       const auto launch = [&]() {
-        return LiteRtNvidiaLaunchQsaIndexerRows(
-            &params, &row_model, 4 * shape.index_dim,
-            static_cast<int64_t>(shape.max_blocks) * shape.index_dim, q_d.get(),
-            k_d.get(), ring_d.get(), pool_d.get(),
+        return LiteRtNvidiaLaunchQsaIndexerUpdate(
+            &params, q_d.get(), k_d.get(), ring_d.get(), pool_d.get(),
             static_cast<const float*>(norm_d.get()),
             static_cast<const float*>(cos_d.get()),
             static_cast<const float*>(sin_d.get()),
+            static_cast<const int32_t*>(pos_d.get()), mask_d.get(),
             static_cast<int32_t*>(topk_d.get()), work_d.get(), nullptr);
       };
       ASSERT_EQ(launch(), cudaSuccess);
@@ -1661,15 +2115,15 @@ TEST(QsaIndexerTest, TimesTwoStageSelectShapes) {
       cudaEvent_t start, stop;
       cudaEventCreate(&start);
       cudaEventCreate(&stop);
-      constexpr int kIters = 50;
+      constexpr int kIters = 10;
       cudaEventRecord(start);
       for (int i = 0; i < kIters; ++i) ASSERT_EQ(launch(), cudaSuccess);
       cudaEventRecord(stop);
       ASSERT_EQ(cudaEventSynchronize(stop), cudaSuccess);
       float ms = 0.0f;
       cudaEventElapsedTime(&ms, start, stop);
-      std::printf("QsaRows 65536 rows=%d fast=%d  %7.2f us\n", rows, mode,
-                  ms * 1000.0f / kIters);
+      std::printf("QsaPrefill B=%d rows=1024 stream=%d  %7.2f us\n", blocks,
+                  stream_mode, ms * 1000.0f / kIters);
       cudaEventDestroy(start);
       cudaEventDestroy(stop);
     }
