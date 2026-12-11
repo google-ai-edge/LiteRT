@@ -675,6 +675,12 @@ std::string BuildCompilerSdkVersion() {
       "LITERT_NVIDIA_TENSORRT_FUSE_MOE_ROUTER",
       "LITERT_NVIDIA_TENSORRT_FUSE_MOE_BLOCK",
       "LITERT_NVIDIA_TENSORRT_FUSE_GATED_DELTA_NET",
+      // =0: the cache updates of decode and verify steps as layers of their
+      // own, not written by the QkvNormRope plugin (tensorrt_graph_builder.cc,
+      // PlanFusedKvWrite). On by default, so it is here, always in the key,
+      // and not among the switches below: an engine built before the fusion
+      // must not be found under the default.
+      "LITERT_NVIDIA_TENSORRT_FUSE_KV_WRITE",
       "LITERT_NVIDIA_TENSORRT_FUSE_NORM_GEMV",
       "LITERT_NVIDIA_TENSORRT_FUSE_SWIGLU",
       "LITERT_NVIDIA_TENSORRT_GLOBAL_ATTENTION_PLUGIN",

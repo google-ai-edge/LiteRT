@@ -803,6 +803,36 @@ TEST_F(CompilerAotTest, TheLocalKvFastWriteSwitchIsPartOfTheCacheKey) {
   EXPECT_NE(unset, disabled);
 }
 
+TEST_F(CompilerAotTest, TheFuseKvWriteSwitchIsPartOfTheCacheKey) {
+  // LITERT_NVIDIA_TENSORRT_FUSE_KV_WRITE=0 keeps the cache updates of decode
+  // and verify engines as layers of their own: an engine compiled under one
+  // setting must not be found under the other.
+  const auto sdk_version = [&]() -> std::string {
+    LiteRtCompilerPlugin plugin = nullptr;
+    EXPECT_EQ(api_->create_compiler_plugin(LrtGetCompilerContext(), &plugin,
+                                           nullptr, nullptr),
+              kLiteRtStatusOk);
+    if (plugin == nullptr) return "";
+    const char* sdk = nullptr;
+    EXPECT_EQ(api_->get_compiler_plugin_sdk_version(plugin, &sdk),
+              kLiteRtStatusOk);
+    std::string version = sdk == nullptr ? "" : sdk;
+    api_->destroy_compiler_plugin(plugin);
+    return version;
+  };
+  const char* const name = "LITERT_NVIDIA_TENSORRT_FUSE_KV_WRITE";
+  ASSERT_EQ(unsetenv(name), 0);
+  const std::string unset = sdk_version();
+  ASSERT_EQ(setenv(name, "0", 1), 0);
+  const std::string disabled = sdk_version();
+  ASSERT_EQ(setenv(name, "1", 1), 0);
+  const std::string enabled = sdk_version();
+  ASSERT_EQ(unsetenv(name), 0);
+  EXPECT_FALSE(unset.empty());
+  EXPECT_NE(unset, disabled);
+  EXPECT_NE(enabled, disabled);
+}
+
 TEST_F(CompilerAotTest, ThePerEngineAuxStreamSwitchesArePartOfTheCacheKey) {
   // Each variable changes the engines of its kind (aux_stream_policy.h), by
   // its value: an engine compiled under one value must not be found under

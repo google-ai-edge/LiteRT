@@ -346,6 +346,18 @@ bool LocalKvFastWriteEnabled() {
                     /*default_value=*/true);
 }
 
+// The keys and values of an odml.qkv_norm_rope written into the KV caches by
+// its own plugin, in the place of the odml.cache_update behind it
+// (PlanFusedKvWrite): a decode or verify step then issues no launch and no
+// TensorRT layer for its cache updates. Set
+// LITERT_NVIDIA_TENSORRT_FUSE_KV_WRITE=0 to keep the two apart. Read at each
+// build; the engines differ, so the variable is part of the AOT cache key
+// (kCompileEnvironmentVariables in compiler_plugin.cc).
+bool FuseKvWriteEnabled() {
+  return EnvEnabled("LITERT_NVIDIA_TENSORRT_FUSE_KV_WRITE",
+                    /*default_value=*/true);
+}
+
 // Attention over a single-head cache of depth 512 (Gemma 4 global layers, in
 // decode and in prefill) runs on the tensor-core kernels of
 // trtllm/global_attention.h through the same plugin. Unlike the matmul /
@@ -5161,6 +5173,7 @@ class TensorRtGraphBuilder {
     for (const auto& op : prefill_cache_updates) {
       LITERT_RETURN_IF_ERROR(LowerOp(op));
     }
+    LITERT_RETURN_IF_ERROR(CheckFusedKvWrites());
     LITERT_RETURN_IF_ERROR(AddUnjoinedQuantCacheUpdates());
     for (auto& [producer_op, plan] : fp32_logits_plans_) {
       static_cast<void>(producer_op);
@@ -9343,6 +9356,15 @@ class TensorRtGraphBuilder {
     return {};
   }
 
+  // A plugin of an odml.qkv_norm_rope that writes the caches of an
+  // odml.cache_update not lowered yet (LowerCompositeQkvNormRope): its layer,
+  // and the cache inputs it reads.
+  struct PendingKvWrite {
+    nvinfer1::ILayer* layer = nullptr;
+    nvinfer1::ITensor* cache_k = nullptr;
+    nvinfer1::ITensor* cache_v = nullptr;
+  };
+
   struct InPlaceCache {
     LiteRtOp op = nullptr;
     int partial_axis = -1;
@@ -13369,6 +13391,13 @@ class TensorRtGraphBuilder {
   }
 
   Expected<void> LowerCompositeCacheUpdate(const Op& op) {
+    // The update whose rows its odml.qkv_norm_rope's plugin writes.
+    if (const auto pending = pending_kv_writes_.find(op.Get());
+        pending != pending_kv_writes_.end()) {
+      const PendingKvWrite write = pending->second;
+      pending_kv_writes_.erase(pending);
+      return FinishFusedKvWrite(op, write);
+    }
     std::optional<bool> ring = PrefillCacheUpdateRingMode(op);
     // An MTP verify pass writes W > 1 rows into a sliding-window ring at the
     // slot the graph reduced from the position. The native linear write
@@ -19693,7 +19722,188 @@ class TensorRtGraphBuilder {
            raw_v->second->getType() == nvinfer1::DataType::kHALF;
   }
 
-  // The fused qkv norm and rotary embedding as one plugin launch.
+  // What becomes of the odml.cache_update that an odml.qkv_norm_rope's keys
+  // and values go to.
+  struct FusedKvWritePlan {
+    // The update, when the keys go to a cache update whose results the graph
+    // reads (DecodeCacheUpdateMode): the updates this is about. A prefill's
+    // updates, which nothing reads, are not.
+    std::optional<Op> update;
+    // kQkvKvWriteLinear or kQkvKvWriteRing when the composite's plugin writes
+    // the caches itself, else kQkvKvWriteNone.
+    int32_t mode = kQkvKvWriteNone;
+    // With an update and no mode: why not.
+    const char* decline = nullptr;
+  };
+
+  // Whether LowerCompositeCacheUpdate is what lowers `update`: no fused block
+  // has claimed the op and it has none of the forms with a lowering of their
+  // own.
+  bool LowersAsCompositeCacheUpdate(const Op& update) const {
+    const LiteRtOp op = update.Get();
+    return update.Code() == kLiteRtOpCodeShloComposite &&
+           CompositeOpName(update) == "odml.cache_update" &&
+           fused_attention_ops_.count(op) == 0 &&
+           gdn_anchor_ops_.count(op) == 0 &&
+           fused_gdb_anchor_ops_.count(op) == 0 &&
+           hc_mix_anchor_ops_.count(op) == 0 &&
+           ple_tail_anchor_ops_.count(op) == 0 &&
+           quant_regions_.count(op) == 0 &&
+           moe_input_rot_anchors_.count(op) == 0 &&
+           hc_inject_norm_anchor_ops_.count(op) == 0 &&
+           unlowered_ops_.count(op) == 0 &&
+           !ParseQuantCacheUpdate(update).has_value() &&
+           !ParseGeneralCacheUpdate(update).has_value();
+  }
+
+  // Whether the parameters or the start indices of `update` may be computed
+  // from an output of `composite`: its plugin, which takes them as inputs,
+  // would then be on a cycle. Looks a bounded number of ops back and answers
+  // yes beyond it.
+  static bool UpdatePositionsMayDependOn(const Op& update,
+                                         const Op& composite) {
+    std::unordered_set<LiteRtOp> seen;
+    std::vector<Tensor> pending = {update.Inputs()[2], update.Inputs()[5],
+                                   update.Inputs()[6]};
+    int budget = 512;
+    while (!pending.empty()) {
+      const Tensor tensor = pending.back();
+      pending.pop_back();
+      if (tensor.IsSubgraphInput() || tensor.HasWeights()) continue;
+      const auto producer = tensor.GetDefiningOp();
+      if (!producer) continue;
+      if (producer->Get() == composite.Get()) return true;
+      if (!seen.insert(producer->Get()).second) continue;
+      if (--budget < 0) return true;
+      for (const auto& input : producer->Inputs()) pending.push_back(input);
+    }
+    return false;
+  }
+
+  // Whether the plugin of the odml.qkv_norm_rope `op` writes its keys and
+  // values into the KV caches itself, so that the odml.cache_update they go
+  // to emits nothing (LowerCompositeQkvNormRope, FinishFusedKvWrite), and in
+  // which of the update's two forms. It does when all of this holds:
+  //   1. LITERT_NVIDIA_TENSORRT_FUSE_KV_WRITE is not 0, and the engine is
+  //      neither a megakernel body nor built with batched slot engines, whose
+  //      twins are of the plugin without the caches and of the native update.
+  //   2. The keys and values are the FP16 rows that only the update reads, at
+  //      its arguments 0 and 1, and both caches are FP16 in-place caches that
+  //      the update owns (ShouldEmitFp16Kv).
+  //   3. LowerCompositeCacheUpdate lowers the update, as one whose results
+  //      the graph reads (DecodeCacheUpdateMode), over the composite's KV
+  //      heads, tokens and depth.
+  //   4. The value cache is held as rows [B, H, S, D], like the key cache.
+  //   5. Each cache is a subgraph input with no other reader, both updated
+  //      caches are graph outputs, and no prefill attention join passes
+  //      through the update: what makes the write a state updated in place
+  //      (NoteInPlaceState), with no reader of the rows before the write.
+  //   6. The update's parameters and start indices do not come from the
+  //      composite.
+  // The form is the ring's when the update writes several rows into a ring
+  // (the verify step's local layers, as in LowerCompositeCacheUpdate), else
+  // the linear one: all the rows at the start indices, clamped.
+  FusedKvWritePlan PlanFusedKvWrite(const Op& op,
+                                    const QkvNormRopeOp& parsed) const {
+    FusedKvWritePlan plan;
+    std::optional<DecodeCacheUpdateLayout> layout;
+    for (const auto& use : op.Outputs()[1].Uses()) {
+      if (use.user_arg_ind != 0 ||
+          use.user.Code() != kLiteRtOpCodeShloComposite ||
+          CompositeOpName(use.user) != "odml.cache_update") {
+        continue;
+      }
+      layout = DecodeCacheUpdateMode(use.user);
+      if (layout.has_value()) {
+        plan.update = use.user;
+        break;
+      }
+    }
+    if (!plan.update.has_value()) return plan;
+    const Op& update = *plan.update;
+    const auto& p = parsed.params;
+    if (!FuseKvWriteEnabled()) {
+      plan.decline = "LITERT_NVIDIA_TENSORRT_FUSE_KV_WRITE=0";
+    } else if (megakernel_body_) {
+      plan.decline = "megakernel body";
+    } else if (DecodeSlotsRequested() >= 2) {
+      plan.decline = "batched decode slot engines requested";
+    } else if (!ShouldEmitFp16Kv(op)) {
+      plan.decline =
+          "the keys and values are not the FP16 rows of one in-place cache "
+          "update";
+    } else if (!LowersAsCompositeCacheUpdate(update)) {
+      plan.decline = "the cache update has a lowering of its own";
+    } else if (layout->heads != p.kv_heads || layout->rows != p.tokens ||
+               layout->depth != p.depth) {
+      plan.decline = "the cache update has other heads, rows or depth";
+    } else if (const auto value_cache =
+                   in_place_caches_.find(update.Inputs()[4].Get());
+               value_cache == in_place_caches_.end() ||
+               !value_cache->second.transposed) {
+      plan.decline = "the value cache is not held as rows";
+    } else if (!update.Inputs()[3].IsSubgraphInput() ||
+               !update.Inputs()[4].IsSubgraphInput() ||
+               update.Inputs()[3].Uses().size() != 1 ||
+               update.Inputs()[4].Uses().size() != 1) {
+      plan.decline = "a cache has another reader";
+    } else if (graph_outputs_.count(update.Outputs()[0].Get()) == 0 ||
+               graph_outputs_.count(update.Outputs()[1].Get()) == 0) {
+      plan.decline = "an updated cache is not a graph output";
+    } else if (FindPrefillAttentionJoin(update).has_value()) {
+      plan.decline = "a prefill attention join passes through the update";
+    } else if (UpdatePositionsMayDependOn(update, op)) {
+      plan.decline = "the update's positions come from the composite";
+    } else {
+      plan.mode = layout->rows > 1 && layout->rows < layout->seq &&
+                          CompositeIsRingBuffer(update)
+                      ? kQkvKvWriteRing
+                      : kQkvKvWriteLinear;
+    }
+    return plan;
+  }
+
+  // INT32 zeros in the shape of an update's parameters ([1, 1, 1, 7]) or of
+  // its start indices ([4]): what a plugin that writes the caches takes for
+  // them until its update is lowered (FinishFusedKvWrite), whose own tensors
+  // may not exist yet when the composite is lowered. One constant per shape.
+  Expected<nvinfer1::ITensor*> ProvisionalKvWritePositions(bool params) {
+    nvinfer1::ITensor*& tensor =
+        params ? provisional_kv_write_params_ : provisional_kv_write_starts_;
+    if (tensor != nullptr) {
+      return tensor;
+    }
+    nvinfer1::Dims dims{};
+    int64_t count = 4;
+    if (params) {
+      count = 7;
+      dims.nbDims = 4;
+      dims.d[0] = dims.d[1] = dims.d[2] = 1;
+      dims.d[3] = count;
+    } else {
+      dims.nbDims = 1;
+      dims.d[0] = count;
+    }
+    owned_weights_.emplace_back(count * sizeof(int32_t), 0);
+    auto* layer = network_->addConstant(
+        dims, nvinfer1::Weights{nvinfer1::DataType::kINT32,
+                                owned_weights_.back().data(), count});
+    if (layer == nullptr || layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add the provisional KV write positions");
+    }
+    const char* const name =
+        params ? "kv_write_provisional_params" : "kv_write_provisional_start";
+    layer->getOutput(0)->setName(KeepName(UniqueName(name)));
+    tensor = layer->getOutput(0);
+    return tensor;
+  }
+
+  // The fused qkv norm and rotary embedding as one plugin launch. With a
+  // plan for it (PlanFusedKvWrite) the plugin also writes the keys and values
+  // into the caches: it takes the caches and, until the update is lowered,
+  // provisional positions, gives only the queries here, and the update takes
+  // the caches from it (FinishFusedKvWrite).
   Expected<void> LowerCompositeQkvNormRope(const Op& op) {
     const auto parsed = ParseQkvNormRope(op);
     if (!parsed.has_value()) {
@@ -19725,16 +19935,40 @@ class TensorRtGraphBuilder {
               nvinfer1::DataType::kFLOAT));
     }
     const bool kv_fp16 = ShouldEmitFp16Kv(op);
+    const FusedKvWritePlan fused = PlanFusedKvWrite(op, *parsed);
+    const bool kv_write = fused.mode != kQkvKvWriteNone;
+    if (fused.update.has_value()) {
+      ++kv_write_updates_;
+      if (fused.mode == kQkvKvWriteLinear) ++kv_write_linear_;
+      if (fused.mode == kQkvKvWriteRing) ++kv_write_ring_;
+      if (!kv_write) ++kv_write_declines_[fused.decline];
+    }
     TrtPtr<nvinfer1::IPluginV3> plugin(CreateQkvNormRopePlugin(
         p.heads, p.kv_heads, p.depth, p.rotary, p.has_v_norm != 0, p.epsilon,
-        p.min_timescale, p.max_timescale, kv_fp16));
+        p.min_timescale, p.max_timescale, kv_fp16, fused.mode));
     if (!plugin) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to create the qkv_norm_rope plugin");
     }
-    nvinfer1::ITensor* inputs[] = {x, positions, scales[0], scales[1]};
-    auto* layer = tensorrt_rtx_1_5_0_99::AddPluginV3(
-        *network_, inputs, std::size(inputs), *plugin);
+    std::vector<nvinfer1::ITensor*> inputs = {x, positions, scales[0],
+                                              scales[1]};
+    nvinfer1::ITensor* caches[2] = {nullptr, nullptr};
+    if (kv_write) {
+      for (int i = 0; i < 2; ++i) {
+        // Network inputs of FP16 [1, kv_heads, S, depth] (ShouldEmitFp16Kv).
+        caches[i] = raw_input_map_.at(fused.update->Inputs()[3 + i].Get());
+        inputs.push_back(caches[i]);
+      }
+      LITERT_ASSIGN_OR_RETURN(auto* update_params,
+                              ProvisionalKvWritePositions(/*params=*/true));
+      LITERT_ASSIGN_OR_RETURN(auto* start,
+                              ProvisionalKvWritePositions(/*params=*/false));
+      inputs.push_back(update_params);
+      inputs.push_back(start);
+      inputs.push_back(start);
+    }
+    auto* layer = tensorrt_rtx_1_5_0_99::AddPluginV3(*network_, inputs.data(),
+                                                     inputs.size(), *plugin);
     if (layer == nullptr || layer->getOutput(0) == nullptr ||
         layer->getOutput(1) == nullptr || layer->getOutput(2) == nullptr) {
       return Error(kLiteRtStatusErrorCompilation,
@@ -19747,8 +19981,71 @@ class TensorRtGraphBuilder {
     for (int o = 0; o < 3; ++o) {
       layer->getOutput(o)->setName(
           KeepName(UniqueName(name + "_" + std::to_string(o))));
+      // Outputs 1 and 2 of a plugin that writes the caches are the caches:
+      // the update's results, not this op's keys and values, which have no
+      // tensor (their only reader is the update).
+      if (o > 0 && kv_write) continue;
       LITERT_RETURN_IF_ERROR(
           SetOutputTensor(op.Outputs()[o], layer->getOutput(o)));
+    }
+    if (kv_write) {
+      pending_kv_writes_[fused.update->Get()] = {layer, caches[0], caches[1]};
+    }
+    return {};
+  }
+
+  // The odml.cache_update `op` whose rows the plugin of its odml.qkv_norm_rope
+  // writes (PlanFusedKvWrite): it adds no layer. The plugin gets the update's
+  // parameters and start indices in the place of its provisional ones, and
+  // its cache outputs are the update's results: states updated in place,
+  // exactly as the in-place plugin of LowerCompositeCacheUpdate leaves them.
+  Expected<void> FinishFusedKvWrite(const Op& op, const PendingKvWrite& write) {
+    const int position_inputs[3] = {2, 5, 6};
+    for (int i = 0; i < 3; ++i) {
+      LITERT_ASSIGN_OR_RETURN(auto* tensor,
+                              GetTensor(op.Inputs()[position_inputs[i]]));
+      if (tensor->getType() != nvinfer1::DataType::kINT32) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Fused KV write positions must be int32");
+      }
+      write.layer->setInput(6 + i, *tensor);
+    }
+    nvinfer1::ITensor* const caches[2] = {write.cache_k, write.cache_v};
+    for (int i = 0; i < 2; ++i) {
+      auto* output = write.layer->getOutput(1 + i);
+      if (output == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Fused KV write plugin has no cache output");
+      }
+      raw_output_map_[op.Outputs()[i].Get()] = output;
+      LITERT_RETURN_IF_ERROR(SetOutputTensor(op.Outputs()[i], output));
+      NoteInPlaceState(op.Inputs()[3 + i], caches[i], op.Outputs()[i], output);
+    }
+    return {};
+  }
+
+  // After the lowering loop: every plugin that writes the caches has been
+  // given its update's positions. One still on its provisional constants
+  // would write row 0 at every step, so that is an error, never an engine.
+  // Logs what became of the engine's cache updates.
+  Expected<void> CheckFusedKvWrites() {
+    if (!pending_kv_writes_.empty()) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "A fused KV write was left without its cache update");
+    }
+    if (kv_write_updates_ == 0) {
+      return {};
+    }
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX fused KV write: %d of %d cache updates "
+               "(linear %d, ring %d)",
+               kv_write_linear_ + kv_write_ring_, kv_write_updates_,
+               kv_write_linear_, kv_write_ring_);
+    for (const auto& [reason, count] : kv_write_declines_) {
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA TensorRT-RTX fused KV write declined for %d cache "
+                 "updates: %s",
+                 count, reason.c_str());
     }
     return {};
   }
@@ -20579,6 +20876,18 @@ class TensorRtGraphBuilder {
   // by cache input and by updated output.
   std::unordered_map<LiteRtTensor, InPlaceCache> in_place_caches_;
   std::unordered_map<LiteRtTensor, InPlaceCache> in_place_outputs_;
+  // The cache updates whose rows a qkv_norm_rope plugin writes, by update op,
+  // from the composite's lowering until the update's (FinishFusedKvWrite);
+  // the provisional positions of such plugins; and, for the log, the updates
+  // the composites of this engine feed: how many, how many in each form, and
+  // how many declined, by reason.
+  std::unordered_map<LiteRtOp, PendingKvWrite> pending_kv_writes_;
+  nvinfer1::ITensor* provisional_kv_write_params_ = nullptr;
+  nvinfer1::ITensor* provisional_kv_write_starts_ = nullptr;
+  int kv_write_updates_ = 0;
+  int kv_write_linear_ = 0;
+  int kv_write_ring_ = 0;
+  std::map<std::string, int> kv_write_declines_;
   std::unordered_set<LiteRtTensor> graph_outputs_;
   // Value cache inputs and their updated outputs held as [B, H, S, D],
   // including read-only inputs explicitly shared from another compiled model.
