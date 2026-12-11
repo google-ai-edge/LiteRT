@@ -32,7 +32,9 @@
 //      rotation product are quantized the same way first.
 //   3. the product with the weight's codes, [rows, O]: the CUDA GEMV or GEMM
 //      where LowerFullyConnected would use them, else TensorRT's layers
-//   4. in FP32: * p, + 0.5 * scale * sum(x_rot) for a centered weight,
+//   4. in FP32: * p, + 0.5 * scale * sum(x_rot) for a centered weight (or the
+//      residual 0.5 * scale * (sum(x_rot) - p * sum(carried)) when a widened
+//      INT2 prefill GEMM already accumulated centered 2q + 1 codes at s / 2),
 //      + bias, and the symmetric INT8 round trip of out_scale
 //
 // Quantized activations enter the product as integers of at most 255, which
@@ -64,6 +66,9 @@ struct RotatedLinearActivation {
   // FP32 [rows, 1]: the sum of each row of `rotated`, null until a centered
   // weight needs it.
   nvinfer1::ITensor* row_sum = nullptr;
+  // FP32 [rows, 1]: the sum of each row of `carried` (multiplied by `scale`
+  // when `scale` is set), null until a centered widened INT2 GEMM needs it.
+  nvinfer1::ITensor* carried_sum = nullptr;
 };
 // By x, the rotation constants (indexes into rotated_linear_rotations_, -1
 // without), act_quant and the bits of in_scale.
@@ -594,16 +599,55 @@ Expected<nvinfer1::ITensor*> RotatedLinearRowSum(
   return activation->row_sum;
 }
 
+// Whether widened INT2 prefill GEMMs use centered INT4 codes (2q + 1, scale
+// s / 2) so the +0.5 term accumulates inside the GEMM and step 4 adds only
+// the small quantization residual. On unless =0; read per build for bisection.
+static bool RotatedLinearCenteredGemmEnabled() {
+  const char* value =
+      std::getenv("LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_CENTERED_GEMM");
+  return value == nullptr || std::strcmp(value, "0") != 0;
+}
+
+// The sum of each row of the BF16 activations the CUDA product read
+// (`activation->carried`), multiplied by `activation->scale` when set,
+// FP32 [rows, 1].
+Expected<nvinfer1::ITensor*> RotatedLinearCarriedSum(
+    RotatedLinearActivation* activation) {
+  if (activation->carried_sum != nullptr) {
+    return activation->carried_sum;
+  }
+  LITERT_ASSIGN_OR_RETURN(
+      auto* carried_fp32,
+      AddCastTensor(activation->carried, nvinfer1::DataType::kFLOAT));
+  auto* reduce = network_->addReduce(*carried_fp32,
+                                     nvinfer1::ReduceOperation::kSUM, 1u << 1,
+                                     /*keepDimensions=*/true);
+  LITERT_ASSIGN_OR_RETURN(auto* sum, RotatedLinearCheck(reduce));
+  reduce->setName(KeepName(UniqueName("rotated_linear_carried_sum")));
+  sum->setName(KeepName(UniqueName("rotated_linear_carried_sum")));
+  if (activation->scale != nullptr) {
+    LITERT_ASSIGN_OR_RETURN(
+        sum, RotatedLinearBinary(sum, activation->scale,
+                                 nvinfer1::ElementWiseOperation::kPROD));
+  }
+  activation->carried_sum = sum;
+  return activation->carried_sum;
+}
+
 // Widens packed INT2 weights [out_features, in_features] (four signed 2-bit
 // codes per byte, low bits first) to signed 4-bit nibbles (two per byte, low
 // nibble first) in an engine-private constant buffer and emits the CUDA INT4
-// GEMM plugin (bit_width = 4, per-channel BF16 scales). The centered-INT2
-// +0.5 * scale * row_sum term remains in step 4. Returns an error without
-// adding anything to the network if the CUDA INT4 GEMM does not support the
-// shape.
+// GEMM plugin (bit_width = 4, per-channel BF16 scales). By default (when
+// LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_CENTERED_GEMM != "0"), widens q in
+// {-2, -1, 0, +1} to centered codes 2q + 1 in {-3, -1, +1, +3} with scales
+// halved (s / 2), setting `*centered_in_product = true` so step 4 adds only
+// the small residual 0.5 * s * (sum(x_rot) - scale_act * sum(carried)).
+// Returns an error without adding anything to the network if the CUDA INT4
+// GEMM does not support the shape.
 Expected<nvinfer1::ITensor*> AddRotatedLinearWidenedInt2Gemm(
     const Tensor& weight, const RotatedLinearOp& parsed,
-    nvinfer1::ITensor* activation) {
+    nvinfer1::ITensor* activation, bool* centered_in_product) {
+  *centered_in_product = false;
   if (!CudaGemmTakes(parsed.rows, parsed.in_features, /*bit_width=*/4,
                      /*scale_block=*/0)) {
     return Error(kLiteRtStatusErrorUnsupported,
@@ -641,25 +685,35 @@ Expected<nvinfer1::ITensor*> AddRotatedLinearWidenedInt2Gemm(
     return Error(kLiteRtStatusErrorUnsupported,
                  "Cannot read INT2 scales for CUDA INT4 GEMM");
   }
-  for (const float scale : scales) {
+  const bool centered = RotatedLinearCenteredGemmEnabled();
+  for (float& scale : scales) {
     if (!(scale > 0.0f)) {
       return Error(kLiteRtStatusErrorUnsupported,
                    "CUDA INT4 GEMM requires positive scales");
     }
+    if (centered) {
+      scale *= 0.5f;
+      if (!(scale > 0.0f)) {
+        return Error(kLiteRtStatusErrorUnsupported,
+                     "CUDA INT4 GEMM requires positive halved scales");
+      }
+    }
   }
 
-  // Signed 2-bit two's-complement codes {0, 1, -2, -1} -> signed 4-bit
-  // two's-complement nibbles {0x0, 0x1, 0xE, 0xF}.
-  constexpr uint8_t kInt2ToInt4[4] = {0x0u, 0x1u, 0xEu, 0xFu};
+  // Signed 2-bit two's-complement codes {0, 1, -2, -1}:
+  //   plain:    q      in {0, 1, -2, -1} -> nibbles {0x0, 0x1, 0xE, 0xF}
+  //   centered: 2q + 1 in {1, 3, -3, -1} -> nibbles {0x1, 0x3, 0xD, 0xF}
+  constexpr uint8_t kPlainInt2ToInt4[4] = {0x0u, 0x1u, 0xEu, 0xFu};
+  constexpr uint8_t kCenteredInt2ToInt4[4] = {0x1u, 0x3u, 0xDu, 0xFu};
+  const uint8_t* const lut = centered ? kCenteredInt2ToInt4 : kPlainInt2ToInt4;
   owned_weights_.emplace_back(widened_bytes);
   auto& widened = owned_weights_.back();
   for (size_t i = 0; i < src.size(); ++i) {
     const uint8_t byte = src[i];
-    widened[2 * i] = static_cast<uint8_t>(
-        kInt2ToInt4[byte & 0x3u] | (kInt2ToInt4[(byte >> 2) & 0x3u] << 4));
-    widened[2 * i + 1] =
-        static_cast<uint8_t>(kInt2ToInt4[(byte >> 4) & 0x3u] |
-                             (kInt2ToInt4[(byte >> 6) & 0x3u] << 4));
+    widened[2 * i] =
+        static_cast<uint8_t>(lut[byte & 0x3u] | (lut[(byte >> 2) & 0x3u] << 4));
+    widened[2 * i + 1] = static_cast<uint8_t>(lut[(byte >> 4) & 0x3u] |
+                                              (lut[(byte >> 6) & 0x3u] << 4));
   }
 
   const std::string suffix = "_" + std::to_string(weight.TensorIndex());
@@ -715,6 +769,7 @@ Expected<nvinfer1::ITensor*> AddRotatedLinearWidenedInt2Gemm(
   owned_plugins_.push_back(std::move(plugin));
   uses_cuda_subbyte_gemv_ = true;
   plugin_backed_tensors_.insert(layer->getOutput(0));
+  *centered_in_product = centered;
   return layer->getOutput(0);
 }
 
@@ -725,7 +780,8 @@ Expected<nvinfer1::ITensor*> AddRotatedLinearWidenedInt2Gemm(
 // product; nothing is added to the network then.
 Expected<nvinfer1::ITensor*> AddRotatedLinearCudaProduct(
     const Tensor& weight, const RotatedLinearOp& parsed,
-    nvinfer1::ITensor* activation) {
+    nvinfer1::ITensor* activation, bool* centered_in_product) {
+  *centered_in_product = false;
   const bool blocks =
       parsed.weight_quantization == RotatedLinearQuantization::kBlocksOf32;
   const bool widened_int2_gemm =
@@ -741,7 +797,8 @@ Expected<nvinfer1::ITensor*> AddRotatedLinearCudaProduct(
                  "The CUDA kernels do not take these rows");
   }
   if (widened_int2_gemm) {
-    return AddRotatedLinearWidenedInt2Gemm(weight, parsed, activation);
+    return AddRotatedLinearWidenedInt2Gemm(weight, parsed, activation,
+                                           centered_in_product);
   }
   if (parsed.weight_quantization != RotatedLinearQuantization::kPerTensor) {
     return AddCudaSubbyteGemv(weight, activation, nvinfer1::DataType::kBF16);
@@ -823,7 +880,8 @@ Expected<nvinfer1::ITensor*> AddRotatedLinearTensorRtProduct(
 // share `shared` share its cast to the type the CUDA kernels read.
 Expected<nvinfer1::ITensor*> AddRotatedLinearProduct(
     const Tensor& weight, const RotatedLinearOp& parsed,
-    RotatedLinearActivation* shared) {
+    RotatedLinearActivation* shared, bool* centered_in_product) {
+  *centered_in_product = false;
   nvinfer1::ITensor* activation = shared->product_input;
   if (parsed.weight_bits != 0 && Fp16ActivationsEnabled() &&
       ModeFloatType() == nvinfer1::DataType::kBF16 &&
@@ -834,12 +892,14 @@ Expected<nvinfer1::ITensor*> AddRotatedLinearProduct(
           AddCastTensor(activation, nvinfer1::DataType::kBF16));
     }
     nvinfer1::ITensor* carried = shared->carried;
-    auto product = AddRotatedLinearCudaProduct(weight, parsed, carried);
+    auto product = AddRotatedLinearCudaProduct(weight, parsed, carried,
+                                               centered_in_product);
     if (product.HasValue()) {
       ++(BatchedGemvTakes(parsed.rows) ? rotated_linear_counts_.product_gemv
                                        : rotated_linear_counts_.product_gemm);
       return *product;
     }
+    *centered_in_product = false;
     LITERT_LOG(LITERT_INFO,
                "NVIDIA TensorRT-RTX odml.rotated_linear: TensorRT product for "
                "tensor %u: %s",
@@ -885,19 +945,29 @@ Expected<void> LowerCompositeRotatedLinear(const Op& op) {
   const std::string suffix = "_" + std::to_string(weight.TensorIndex());
   LITERT_ASSIGN_OR_RETURN(auto* activation,
                           RotatedLinearActivationOf(op, parsed));
+  bool centered_in_product = false;
   LITERT_ASSIGN_OR_RETURN(auto* y,
-                          AddRotatedLinearProduct(weight, parsed, activation));
+                          AddRotatedLinearProduct(weight, parsed, activation,
+                                                  &centered_in_product));
+  const bool need_centered_term =
+      parsed.CenteredWeight() &&
+      (!centered_in_product || activation->row_sum != nullptr ||
+       activation->rotated != nullptr || activation->scale != nullptr ||
+       activation->carried != activation->product_input);
 
   // Step 4, in FP32, if there is any of it.
-  if (activation->scale != nullptr || parsed.CenteredWeight() ||
+  if (activation->scale != nullptr || need_centered_term ||
       parsed.bias_input >= 0 || parsed.out_scale > 0.0f) {
     LITERT_ASSIGN_OR_RETURN(y, AddCastTensor(y, nvinfer1::DataType::kFLOAT));
     if (activation->scale != nullptr) {
       LITERT_ASSIGN_OR_RETURN(
           y, RotatedLinearBinary(y, activation->scale, Binary::kPROD));
     }
-    if (parsed.CenteredWeight()) {
-      // (q + 0.5) * scale: the product read q * scale.
+    if (need_centered_term) {
+      // (q + 0.5) * scale: either the product read q * scale (add
+      // 0.5 * scale * sum(x_rot)), or the widened prefill GEMM already
+      // accumulated (2q + 1) * (0.5 * scale) over `carried` (add only the
+      // residual 0.5 * scale * (sum(x_rot) - scale_act * sum(carried))).
       std::vector<float> half;
       if (!RotatedLinearRowScales(weight, parsed.out_features, &half)) {
         return Error(kLiteRtStatusErrorCompilation,
@@ -910,8 +980,21 @@ Expected<void> LowerCompositeRotatedLinear(const Op& op) {
                               RotatedLinearRowConstant(
                                   half, "rotated_linear_half_scales" + suffix));
       LITERT_ASSIGN_OR_RETURN(auto* row_sum, RotatedLinearRowSum(activation));
-      LITERT_ASSIGN_OR_RETURN(
-          auto* term, RotatedLinearBinary(row_sum, half_scales, Binary::kPROD));
+      nvinfer1::ITensor* sum_for_term = row_sum;
+      if (centered_in_product) {
+        LITERT_ASSIGN_OR_RETURN(auto* carried_sum,
+                                RotatedLinearCarriedSum(activation));
+        LITERT_ASSIGN_OR_RETURN(
+            sum_for_term,
+            RotatedLinearBinary(row_sum, carried_sum, Binary::kSUB));
+      }
+      auto* term_layer =
+          network_->addElementWise(*sum_for_term, *half_scales, Binary::kPROD);
+      LITERT_ASSIGN_OR_RETURN(auto* term, RotatedLinearCheck(term_layer));
+      term_layer->setName(
+          KeepName(UniqueName("rotated_linear_centered_term" + suffix)));
+      term->setName(
+          KeepName(UniqueName("rotated_linear_centered_term" + suffix)));
       LITERT_ASSIGN_OR_RETURN(y, RotatedLinearBinary(y, term, Binary::kSUM));
     }
     if (parsed.bias_input >= 0) {

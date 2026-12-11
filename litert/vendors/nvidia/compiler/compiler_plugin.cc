@@ -90,7 +90,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 43;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 44;
 
 enum class PartitionPolicy {
   kDefault,
@@ -761,6 +761,9 @@ std::string BuildCompilerSdkVersion() {
       // =0: keep odml.rotated_linear's rotation and dynamic_int8 quantizer as
       // TensorRT layers instead of the fused CUDA prologue plugin.
       "LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_PROLOGUE",
+      // =0: widen prefill centered INT2 weights with plain 2-bit codes instead
+      // of centered 2q+1 codes with halved scales.
+      "LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_CENTERED_GEMM",
       // =0: leave to the CPU the "moe" ops with INT2 experts, with hidden
       // rotation inputs, with INT8 experts (moe_ext_op.h).
       "LITERT_NVIDIA_TENSORRT_MOE_CINT2",

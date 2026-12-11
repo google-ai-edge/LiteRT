@@ -980,13 +980,34 @@ TEST(RotatedLinearGraphTest,
             expected_prologues)
       << layers;
   if (prologue_on) {
-    EXPECT_EQ(layers.find("Reduce"), std::string::npos) << layers;
+    const char* centered_env =
+        std::getenv("LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_CENTERED_GEMM");
+    const bool centered_gemm_on =
+        centered_env == nullptr || std::strcmp(centered_env, "0") != 0;
     EXPECT_EQ(layers.find("Minr"), std::string::npos) << layers;
     EXPECT_EQ(layers.find("Maxr"), std::string::npos) << layers;
     EXPECT_EQ(layers.find("Roun"), std::string::npos) << layers;
     if (expect_cuda_product) {
-      // Myelin lowers TRT matmuls to MulSum when PREDEQUANTIZE_FC_WEIGHTS=0.
-      EXPECT_EQ(layers.find("Sum"), std::string::npos) << layers;
+      // Widened centered INT2 prefill GEMMs emit a Reduce(kSUM) over carried
+      // activations for the residual (row_sum - sum(carried)) when enabled;
+      // with =0 no Reduce/Sum layers remain. Myelin lowers TRT matmuls to
+      // MulSum when PREDEQUANTIZE_FC_WEIGHTS=0, so MulSum must stay absent.
+      // TensorRT-RTX may rewrite Step-4 FP32 broadcast/reduce helpers as an
+      // internal "[Matrix Multiply]" layer, so verify all 14 products took the
+      // CUDA plugins directly instead of checking "[Matrix Multiply]".
+      EXPECT_EQ(CountSubstring(layers, "cuda_subbyte_gemv"), 14u) << layers;
+      EXPECT_EQ(CountSubstring(layers, "cuda_subbyte_gemv_int2_as_int4_"), 2u)
+          << layers;
+      EXPECT_EQ(layers.find("rotated_linear_rot_"), std::string::npos)
+          << layers;
+      EXPECT_EQ(layers.find("MulSum"), std::string::npos) << layers;
+      if (!centered_gemm_on) {
+        EXPECT_EQ(layers.find("Reduce"), std::string::npos) << layers;
+        EXPECT_EQ(layers.find("Sum"), std::string::npos) << layers;
+      }
+      EXPECT_EQ(layers.find("MatrixMultiply"), std::string::npos) << layers;
+    } else {
+      EXPECT_EQ(layers.find("Reduce"), std::string::npos) << layers;
     }
   }
 
@@ -1511,6 +1532,245 @@ TEST(RotatedLinearGraphTest, TwoWayNonCenteredConcatPrefillAndSwiglu) {
                   got, eval_ref(with_swiglu, rd_deq, Transposed(rm_deq, kM))),
               4.0f * tolerance);
   }
+}
+
+struct ScopedEnvVar {
+  std::string name;
+  bool had_value = false;
+  std::string old_value;
+
+  ScopedEnvVar(const char* var_name, const char* new_value) : name(var_name) {
+    if (const char* existing = std::getenv(var_name); existing != nullptr) {
+      had_value = true;
+      old_value = existing;
+    }
+#ifdef _WIN32
+    _putenv_s(var_name, new_value);
+#else
+    setenv(var_name, new_value, /*overwrite=*/1);
+#endif
+  }
+  ~ScopedEnvVar() {
+    if (had_value) {
+#ifdef _WIN32
+      _putenv_s(name.c_str(), old_value.c_str());
+#else
+      setenv(name.c_str(), old_value.c_str(), /*overwrite=*/1);
+#endif
+    } else {
+#ifdef _WIN32
+      _putenv_s(name.c_str(), "");
+#else
+      unsetenv(name.c_str());
+#endif
+    }
+  }
+};
+
+// Centered widening (2q + 1, scale s / 2) in prefill INT2 GEMMs eliminates the
+// DC cancellation between BF16-scaled q*a and FP32-scaled 0.5*sum(x_rot):
+// across zero-mean and DC-biased inputs, both RMS and max error against the
+// double-precision reference stay at or below the legacy widening path.
+TEST(RotatedLinearGraphTest, CenteredInt2PrefillReducesDcCancellationError) {
+  if (Declined()) GTEST_SKIP() << "the composite is switched off";
+  if (!ProcessUsesCudaInt2Gemm()) {
+    GTEST_SKIP() << "CUDA widened INT2 GEMM is disabled";
+  }
+
+  constexpr int kRows = 128;
+  constexpr int kInDim = 128;
+  constexpr int kD = 16;
+  constexpr int kM = kInDim / kD;
+  constexpr int kOut = 32;
+
+  uint32_t rng_state = 20260601u;
+  auto next_int = [&](int lo, int hi) {
+    rng_state = rng_state * 1664525u + 1013904223u;
+    const uint32_t span = static_cast<uint32_t>(hi - lo + 1);
+    return lo + static_cast<int>((rng_state >> 16) % span);
+  };
+
+  std::vector<float> rd_deq;
+  std::vector<float> rm_deq;
+  const Factor rd = QuantizePerRowInt8Factor(
+      MakeNonSymmetricOrthogonal(kD, 8101u), kD, kD, &rd_deq);
+  const Factor rm = QuantizePerRowInt8Factor(
+      MakeNonSymmetricOrthogonal(kM, 8102u), kM, kM, &rm_deq);
+
+  Factor w = Int2PerRow();
+  w.scales.resize(kOut);
+  for (int o = 0; o < kOut; ++o) {
+    // Non-BF16-exact FP32 scales so split-scale cancellation is exercised.
+    w.scales[o] = 0.0113f + 0.0017f * static_cast<float>(o % 7);
+  }
+  w.bytes.assign(static_cast<size_t>(kOut) * kInDim / 4, 0);
+  for (size_t i = 0; i < static_cast<size_t>(kOut) * kInDim; ++i) {
+    const int code = next_int(-2, 1);
+    w.bytes[i / 4] |= static_cast<uint8_t>((code & 0x3) << ((i & 3) * 2));
+  }
+
+  artifact::Builder b;
+  const int32_t main_graph = b.NewSubgraph("main");
+  const int32_t dummy_body = b.NewSubgraph("dummy_body");
+  b.Select(dummy_body);
+  const int32_t dummy_x =
+      b.Input(b.Tensor("bx", tflite::TensorType_FLOAT32, {1, kRows, kInDim}));
+  b.Output(dummy_x);
+
+  b.Select(main_graph);
+  const int32_t x_t =
+      b.Input(b.Tensor("x", tflite::TensorType_FLOAT32, {1, kRows, kInDim}));
+  const int32_t rd_t =
+      rotated_linear_test::internal::AddFactor(b, "rd", rd, kD, kD);
+  const int32_t rm_t =
+      rotated_linear_test::internal::AddFactor(b, "rm", rm, kM, kM);
+  const int32_t w_t =
+      rotated_linear_test::internal::AddFactor(b, "w", w, kOut, kInDim);
+  const int32_t y_t =
+      b.Tensor("y", tflite::TensorType_FLOAT32, {1, kRows, kOut});
+  b.Composite("odml.rotated_linear", dummy_body,
+              [](flexbuffers::Builder* f) {
+                f->String("act_quant", "dynamic_int8");
+                f->Int("rot_d_idx", 2);
+                f->Int("rot_m_idx", 3);
+              },
+              {x_t, w_t, rd_t, rm_t}, {y_t});
+  b.Output(y_t);
+
+  Model model;
+  model.bytes = b.Pack();
+  auto loaded = litert::internal::LoadModelFromBuffer(
+      litert::BufferRef<uint8_t>(model.bytes.data(), model.bytes.size()));
+  ASSERT_TRUE(loaded.HasValue());
+  model.model = std::move(*loaded);
+
+  reference::Linear lin;
+  lin.in_features = kInDim;
+  lin.out_features = kOut;
+  lin.d = kD;
+  lin.m = kM;
+  lin.act_quant = reference::ActQuant::kDynamicInt8;
+  lin.centered = true;
+  lin.weight = reference::UnpackCodes(w.bytes.data(),
+                                      static_cast<size_t>(kOut) * kInDim, 2);
+  lin.scales = w.scales;
+  lin.rot_d = rd_deq;
+  lin.rot_m = rm_deq;
+
+  auto measure_errors = [](const std::vector<float>& got,
+                           const std::vector<float>& ref) {
+    double sum_sq = 0.0;
+    double max_err = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+      const double diff =
+          std::fabs(static_cast<double>(got[i]) - static_cast<double>(ref[i]));
+      sum_sq += diff * diff;
+      if (diff > max_err) max_err = diff;
+    }
+    return std::make_pair(std::sqrt(sum_sq / static_cast<double>(ref.size())),
+                          max_err);
+  };
+
+  double corpus_legacy_sq = 0.0;
+  double corpus_centered_sq = 0.0;
+  double corpus_legacy_max = 0.0;
+  double corpus_centered_max = 0.0;
+  size_t corpus_count = 0;
+
+  for (const float dc_ratio : {0.0f, 0.35f, 1.0f}) {
+    SCOPED_TRACE("dc_ratio=" + std::to_string(dc_ratio));
+    // Construct x_target in the rotated basis with mean/std ~= dc_ratio, then
+    // apply the inverse (transpose) Kronecker rotation so x_rot carries the
+    // intended DC component.
+    std::vector<float> x_target(static_cast<size_t>(kRows) * kInDim);
+    for (size_t i = 0; i < x_target.size(); ++i) {
+      const float centered_sample =
+          static_cast<float>(next_int(-100, 100)) / 58.0f;
+      x_target[i] = dc_ratio + centered_sample;
+    }
+    std::vector<float> x(static_cast<size_t>(kRows) * kInDim, 0.0f);
+    std::vector<float> tmp(static_cast<size_t>(kInDim), 0.0f);
+    for (int r = 0; r < kRows; ++r) {
+      const float* row_t = x_target.data() + static_cast<size_t>(r) * kInDim;
+      for (int k = 0; k < kM; ++k) {
+        for (int j = 0; j < kD; ++j) {
+          float acc = 0.0f;
+          for (int p = 0; p < kM; ++p) {
+            acc += rm_deq[static_cast<size_t>(p) * kM + k] *
+                   row_t[static_cast<size_t>(p) * kD + j];
+          }
+          tmp[static_cast<size_t>(k) * kD + j] = acc;
+        }
+      }
+      float* row_x = x.data() + static_cast<size_t>(r) * kInDim;
+      for (int k = 0; k < kM; ++k) {
+        for (int i = 0; i < kD; ++i) {
+          float acc = 0.0f;
+          for (int o = 0; o < kD; ++o) {
+            acc += rd_deq[static_cast<size_t>(o) * kD + i] *
+                   tmp[static_cast<size_t>(k) * kD + o];
+          }
+          row_x[static_cast<size_t>(k) * kD + i] = RoundToBf16(acc);
+        }
+      }
+    }
+    const std::vector<float> ref =
+        reference::Evaluate(lin, x, kRows, ProcessForm());
+
+    std::vector<float> legacy;
+    std::string legacy_layers;
+    {
+      ScopedEnvVar guard("LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_CENTERED_GEMM",
+                         "0");
+      const auto res = RunEngine(model, x, &legacy_layers);
+      ASSERT_EQ(res.size(), 1u);
+      legacy = res[0];
+    }
+    std::vector<float> centered;
+    std::string centered_layers;
+    {
+      ScopedEnvVar guard("LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_CENTERED_GEMM",
+                         "1");
+      const auto res = RunEngine(model, x, &centered_layers);
+      ASSERT_EQ(res.size(), 1u);
+      centered = res[0];
+    }
+    EXPECT_NE(centered_layers.find("cuda_subbyte_gemv_int2_as_int4_"),
+              std::string::npos)
+        << centered_layers;
+    ASSERT_EQ(legacy.size(), ref.size());
+    ASSERT_EQ(centered.size(), ref.size());
+
+    const auto [rms_legacy, max_legacy] = measure_errors(legacy, ref);
+    const auto [rms_centered, max_centered] = measure_errors(centered, ref);
+    corpus_legacy_sq +=
+        rms_legacy * rms_legacy * static_cast<double>(ref.size());
+    corpus_centered_sq +=
+        rms_centered * rms_centered * static_cast<double>(ref.size());
+    corpus_legacy_max = std::max(corpus_legacy_max, max_legacy);
+    corpus_centered_max = std::max(corpus_centered_max, max_centered);
+    corpus_count += ref.size();
+
+    const float scale_mag = LargestMagnitude(ref);
+    ASSERT_GT(scale_mag, 0.1f);
+    EXPECT_LE(max_centered, 0.05f * scale_mag);
+    if (dc_ratio > 0.0f) {
+      EXPECT_LE(rms_centered, rms_legacy)
+          << "rms_centered=" << rms_centered << " rms_legacy=" << rms_legacy;
+      EXPECT_LE(max_centered, max_legacy)
+          << "max_centered=" << max_centered << " max_legacy=" << max_legacy;
+    }
+  }
+  const double corpus_rms_legacy =
+      std::sqrt(corpus_legacy_sq / static_cast<double>(corpus_count));
+  const double corpus_rms_centered =
+      std::sqrt(corpus_centered_sq / static_cast<double>(corpus_count));
+  EXPECT_LE(corpus_rms_centered, corpus_rms_legacy)
+      << "corpus_rms_centered=" << corpus_rms_centered
+      << " corpus_rms_legacy=" << corpus_rms_legacy;
+  EXPECT_LE(corpus_centered_max, corpus_legacy_max)
+      << "corpus_centered_max=" << corpus_centered_max
+      << " corpus_legacy_max=" << corpus_legacy_max;
 }
 
 }  // namespace
