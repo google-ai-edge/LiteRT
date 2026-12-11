@@ -18,7 +18,7 @@ choose the flags of a workload, keep a run's files together and turn run directo
 | `matrix.sh` | the data points of the record: `matrix.sh OUT_DIR [MODEL...]`, `BENCH_GROUPS="context mtp init verify"` selects the groups |
 | `report.py` | tables from run directories: `python3 report.py [--json] RUN_DIR...` |
 | `teacher_forced.sh` | the decode logits against LiteRT-LM's CPU, fed the same tokens, and their pass bar (`tools/teacher_forced.py gate`): `reference --model M --set DIR` once for a set of prompts, then `run --model M --set DIR --out DIR [--env NAME=VALUE]` per build or setting |
-| `prompts/` | the real prompts: `prompt_1k`, `_7k`, `_15k`, `_31k` and `_127k` are a prefix of `prompt_128k`'s documentation (repeated where one copy is too short) and its question, cut to exactly 1,024, 7,168, 15,360, 31,744 and 130,048 tokens in the model's chat template (the 2k, 8k, 16k, 32k and 128k workloads' prefill); `prompt_1024`, `_8k`, `_16k`, `_30k` and `_128k` are the earlier, approximate ones |
+| `prompts/` | the real prompts: `prompt_1k`, `_3k`, `_7k`, `_15k`, `_31k`, `_63k` and `_127k` are a prefix of `prompt_128k`'s documentation (repeated where one copy is too short) and its question, cut to exactly 1,024, 3,072, 7,168, 15,360, 31,744, 64,512 and 130,048 tokens in the model's chat template (the 2k, 4k, 8k, 16k, 32k, 64k and 128k workloads' prefill); `prompt_1024`, `_8k`, `_16k`, `_30k` and `_128k` are the earlier, approximate ones |
 
 ## Setup
 

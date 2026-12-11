@@ -1212,10 +1212,12 @@ Expected<nvinfer1::ITensor*> AddRotatedLinearCudaProduct(
     return AddRotatedLinearWidenedInt2Gemm(weight, parsed, activation,
                                            centered_in_product);
   }
-  if (parsed.weight_quantization != RotatedLinearQuantization::kPerTensor) {
+  if (parsed.weight_quantization != RotatedLinearQuantization::kPerTensor &&
+      !parsed.weight_centered_record) {
     return AddCudaSubbyteGemv(weight, activation, nvinfer1::DataType::kBF16);
   }
-  // One scale for the tensor: the kernels read it as the scale of each row.
+  // Per-tensor scale or per-row centered INT2 blockwise scales: pass the row
+  // scales directly to AddSubbyteGemvPlugin.
   if (parsed.in_features % 16 != 0) {
     return Error(kLiteRtStatusErrorUnsupported,
                  "CUDA subbyte GEMV requires aligned rank-2 weights");
@@ -1226,8 +1228,11 @@ Expected<nvinfer1::ITensor*> AddRotatedLinearCudaProduct(
   info.columns = parsed.in_features;
   LITERT_RETURN_IF_ERROR(ValidateSubbyteGemvActivation(
       activation, nvinfer1::DataType::kBF16, info.columns, info.bit_width));
-  const std::vector<float> scales(parsed.out_features,
-                                  weight.PerTensorQuantization().scale);
+  std::vector<float> scales;
+  if (!RotatedLinearRowScales(weight, parsed.out_features, &scales)) {
+    return Error(kLiteRtStatusErrorUnsupported,
+                 "Cannot read scales for CUDA subbyte GEMV");
+  }
   const absl::Span<const uint8_t> members[] = {weight.Weights().Bytes()};
   const std::string suffix = "_" + std::to_string(weight.TensorIndex());
   return AddSubbyteGemvPlugin(activation, info, members,
@@ -1247,9 +1252,10 @@ Expected<nvinfer1::ITensor*> AddRotatedLinearTensorRtProduct(
           ? ModeFloatType()
           : (sub_byte ? nvinfer1::DataType::kHALF : nvinfer1::DataType::kFLOAT);
   nvinfer1::ITensor* weights = nullptr;
-  if (parsed.weight_quantization == RotatedLinearQuantization::kBlocksOf32) {
-    // TensorRT has no dequantization of these blocks: the values, computed
-    // on the host.
+  if (parsed.weight_quantization == RotatedLinearQuantization::kBlocksOf32 ||
+      parsed.weight_centered_record) {
+    // TensorRT has no dequantization of these blockwise records: the symmetric
+    // values (code * scale), computed on the host.
     std::vector<float> values;
     if (!RotatedLinearConstantValues(weight, parsed.out_features,
                                      parsed.in_features, &values)) {

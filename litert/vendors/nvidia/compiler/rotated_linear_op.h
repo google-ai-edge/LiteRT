@@ -171,12 +171,14 @@ struct RotatedLinearOp {
   RotatedLinearQuantization weight_quantization =
       RotatedLinearQuantization::kFloat;
 
-  // An INT2 weight stands for (q + 0.5) * scale: its codes are centered,
-  // and the composite's decomposition adds 0.5 * scale * sum(x_rot) to the
-  // product with the codes. The weight tensor does not say so (its zero
-  // points are 0): the plugin takes an INT2 weight only when the
-  // decomposition has that term (rotated_linear_decomposition.h), so every
-  // INT2 weight it lowers is centered.
+  // An INT2 weight stands for (q + 0.5) * scale: its codes are centered.
+  // Either the weight tensor declares zero_point = -0.5 directly in a per-row
+  // BlockwiseQuantization record (`weight_centered_record == true`), or it
+  // declares zero_points = 0 and the composite's decomposition adds
+  // 0.5 * scale * sum(x_rot) to the product (verified by
+  // rotated_linear_decomposition.h). Every INT2 weight the plugin lowers is
+  // centered.
+  bool weight_centered_record = false;
   bool CenteredWeight() const { return weight_bits == 2; }
 };
 
@@ -261,6 +263,36 @@ inline bool AffineRecord(const litert::compiler::Tensor& tensor, int32_t rows,
   return true;
 }
 
+// The value of the FLOAT16 bits `half`.
+inline float HalfBitsToFloat(uint16_t half) {
+  const int exponent = (half >> 10) & 0x1f;
+  const int mantissa = half & 0x3ff;
+  const float sign = (half & 0x8000) != 0 ? -1.0f : 1.0f;
+  if (exponent == 0) {
+    return sign * std::ldexp(static_cast<float>(mantissa), -24);
+  }
+  if (exponent == 31) {
+    return mantissa == 0 ? sign * std::numeric_limits<float>::infinity()
+                         : std::numeric_limits<float>::quiet_NaN();
+  }
+  return sign * std::ldexp(1.0f + static_cast<float>(mantissa) / 1024.0f,
+                           exponent - 15);
+}
+
+// The `count` float values in `bytes`, FLOAT32 or FLOAT16.
+inline void ReadFloats(const uint8_t* bytes, litert::ElementType type,
+                       size_t count, float* values) {
+  if (type == litert::ElementType::Float32) {
+    std::memcpy(values, bytes, count * sizeof(float));
+    return;
+  }
+  for (size_t i = 0; i < count; ++i) {
+    uint16_t half = 0;
+    std::memcpy(&half, bytes + i * sizeof(half), sizeof(half));
+    values[i] = HalfBitsToFloat(half);
+  }
+}
+
 // Whether the record of the INT4 codes `tensor` [rows, columns] is a
 // blockwise one without zero points whose scales, FLOAT16 or FLOAT32
 // constants, are one per row and block of 32 columns: the form the
@@ -299,6 +331,84 @@ inline bool BlocksOf32Record(const litert::compiler::Tensor& tensor,
   return count == static_cast<uint64_t>(rows) * (columns / 32) &&
          scales.Weights().Bytes().size() ==
              PackedBytes(scales.ElementType(), count);
+}
+
+// Whether the record of the INT2 codes `tensor` [rows, columns] is a per-row
+// centered blockwise record (BlockwiseQuantizationV2 with block_shape [1, I]):
+// block_size 0 or `columns`, FLOAT32/FLOAT16 scales of shape [rows, 1] (or
+// [rows] when block_size == columns), and a FLOAT32/FLOAT16 zero-point tensor
+// of shape [], [1], [1, 1], [rows], or [rows, 1]. Sets `*positive_scales` to
+// whether every scale is positive and finite, and `*centered_zero_point` to
+// whether every zero point is -0.5.
+inline bool CenteredInt2BlockwiseRecord(const litert::compiler::Tensor& tensor,
+                                        int32_t rows, int32_t columns,
+                                        bool* positive_scales,
+                                        bool* centered_zero_point) {
+  *positive_scales = true;
+  *centered_zero_point = true;
+  if (tensor.QTypeId() != kLiteRtQuantizationBlockWise) {
+    return false;
+  }
+  const auto q = tensor.BlockWiseQuantization();
+  if ((q.block_size != 0 && q.block_size != columns) || q.scales == nullptr ||
+      q.zero_points == nullptr) {
+    return false;
+  }
+  const litert::compiler::Tensor scales(tensor.Context(), q.scales);
+  if (!scales.HasWeights() || !IsFloatType(scales.ElementType())) {
+    return false;
+  }
+  const auto scales_type = scales.RankedTensorType();
+  if (!scales_type) {
+    return false;
+  }
+  const auto sdims = scales_type->Layout().Dimensions();
+  const bool valid_scale_shape =
+      (sdims.size() == 2 && sdims[0] == rows && sdims[1] == 1) ||
+      (q.block_size == columns && sdims.size() == 1 && sdims[0] == rows);
+  if (!valid_scale_shape ||
+      scales.Weights().Bytes().size() !=
+          PackedBytes(scales.ElementType(), static_cast<uint64_t>(rows))) {
+    return false;
+  }
+
+  const litert::compiler::Tensor zp(tensor.Context(), q.zero_points);
+  if (!zp.HasWeights() || !IsFloatType(zp.ElementType())) {
+    return false;
+  }
+  const auto zp_type = zp.RankedTensorType();
+  if (!zp_type) {
+    return false;
+  }
+  const auto zdims = zp_type->Layout().Dimensions();
+  size_t zp_count = 0;
+  if (zdims.empty() || (zdims.size() == 1 && zdims[0] == 1) ||
+      (zdims.size() == 2 && zdims[0] == 1 && zdims[1] == 1)) {
+    zp_count = 1;
+  } else if ((zdims.size() == 1 && zdims[0] == rows) ||
+             (zdims.size() == 2 && zdims[0] == rows && zdims[1] == 1)) {
+    zp_count = static_cast<size_t>(rows);
+  } else {
+    return false;
+  }
+  if (zp.Weights().Bytes().size() !=
+      PackedBytes(zp.ElementType(), static_cast<uint64_t>(zp_count))) {
+    return false;
+  }
+
+  std::vector<float> scale_values(static_cast<size_t>(rows));
+  ReadFloats(scales.Weights().Bytes().data(), scales.ElementType(),
+             scale_values.size(), scale_values.data());
+  for (const float v : scale_values) {
+    *positive_scales = *positive_scales && IsPositiveFinite(v);
+  }
+  std::vector<float> zp_values(zp_count);
+  ReadFloats(zp.Weights().Bytes().data(), zp.ElementType(), zp_values.size(),
+             zp_values.data());
+  for (const float v : zp_values) {
+    *centered_zero_point = *centered_zero_point && (v == -0.5f);
+  }
+  return true;
 }
 
 // A rotation factor: a square constant of FLOAT32 or FLOAT16 values without
@@ -579,6 +689,18 @@ inline const char* ParseRotatedLinear(
                detail::BlocksOf32Record(weight, parsed->out_features,
                                         parsed->in_features)) {
       parsed->weight_quantization = RotatedLinearQuantization::kBlocksOf32;
+    } else if (weight_type == ElementType::Int2 &&
+               detail::CenteredInt2BlockwiseRecord(weight, parsed->out_features,
+                                                   parsed->in_features,
+                                                   &positive_scales, &zero)) {
+      if (!positive_scales) {
+        return "weight_scale";
+      }
+      if (!zero) {
+        return "weight_zero_point";
+      }
+      parsed->weight_quantization = RotatedLinearQuantization::kPerRow;
+      parsed->weight_centered_record = true;
     } else {
       return "weight_quantization";
     }
@@ -645,36 +767,6 @@ inline const char* ParseRotatedLinear(
 
 namespace rotated_linear_internal {
 
-// The value of the FLOAT16 bits `half`.
-inline float HalfBitsToFloat(uint16_t half) {
-  const int exponent = (half >> 10) & 0x1f;
-  const int mantissa = half & 0x3ff;
-  const float sign = (half & 0x8000) != 0 ? -1.0f : 1.0f;
-  if (exponent == 0) {
-    return sign * std::ldexp(static_cast<float>(mantissa), -24);
-  }
-  if (exponent == 31) {
-    return mantissa == 0 ? sign * std::numeric_limits<float>::infinity()
-                         : std::numeric_limits<float>::quiet_NaN();
-  }
-  return sign * std::ldexp(1.0f + static_cast<float>(mantissa) / 1024.0f,
-                           exponent - 15);
-}
-
-// The `count` float values in `bytes`, FLOAT32 or FLOAT16.
-inline void ReadFloats(const uint8_t* bytes, litert::ElementType type,
-                       size_t count, float* values) {
-  if (type == litert::ElementType::Float32) {
-    std::memcpy(values, bytes, count * sizeof(float));
-    return;
-  }
-  for (size_t i = 0; i < count; ++i) {
-    uint16_t half = 0;
-    std::memcpy(&half, bytes + i * sizeof(half), sizeof(half));
-    values[i] = HalfBitsToFloat(half);
-  }
-}
-
 // The code `index` of `bits` bits (8, 4 or 2) in densely packed `bytes`:
 // two's complement, the first code in the low bits of the first byte.
 inline int PackedCode(const uint8_t* bytes, size_t index, int bits) {
@@ -713,21 +805,39 @@ inline bool RotatedLinearConstantValues(const litert::compiler::Tensor& tensor,
   const int bits =
       type == ElementType::Int8 ? 8 : (type == ElementType::Int4 ? 4 : 2);
   if (tensor.QTypeId() == kLiteRtQuantizationBlockWise) {
-    if (!detail::BlocksOf32Record(tensor, rows, columns)) {
-      return false;
+    if (detail::BlocksOf32Record(tensor, rows, columns)) {
+      const litert::compiler::Tensor scales(
+          tensor.Context(), tensor.BlockWiseQuantization().scales);
+      const int32_t blocks = columns / 32;
+      std::vector<float> block_scales(static_cast<size_t>(rows) * blocks);
+      detail::ReadFloats(scales.Weights().Bytes().data(), scales.ElementType(),
+                         block_scales.size(), block_scales.data());
+      for (size_t i = 0; i < count; ++i) {
+        (*values)[i] =
+            static_cast<float>(detail::PackedCode(bytes.data(), i, bits)) *
+            block_scales[(i / columns) * blocks + (i % columns) / 32];
+      }
+      return true;
     }
-    const litert::compiler::Tensor scales(
-        tensor.Context(), tensor.BlockWiseQuantization().scales);
-    const int32_t blocks = columns / 32;
-    std::vector<float> block_scales(static_cast<size_t>(rows) * blocks);
-    detail::ReadFloats(scales.Weights().Bytes().data(), scales.ElementType(),
-                       block_scales.size(), block_scales.data());
-    for (size_t i = 0; i < count; ++i) {
-      (*values)[i] =
-          static_cast<float>(detail::PackedCode(bytes.data(), i, bits)) *
-          block_scales[(i / columns) * blocks + (i % columns) / 32];
+    bool positive_scales = false;
+    bool centered_zp = false;
+    if (type == ElementType::Int2 &&
+        detail::CenteredInt2BlockwiseRecord(tensor, rows, columns,
+                                            &positive_scales, &centered_zp) &&
+        positive_scales && centered_zp) {
+      const litert::compiler::Tensor scales(
+          tensor.Context(), tensor.BlockWiseQuantization().scales);
+      std::vector<float> row_scales(static_cast<size_t>(rows));
+      detail::ReadFloats(scales.Weights().Bytes().data(), scales.ElementType(),
+                         row_scales.size(), row_scales.data());
+      for (size_t i = 0; i < count; ++i) {
+        (*values)[i] =
+            static_cast<float>(detail::PackedCode(bytes.data(), i, bits)) *
+            row_scales[i / columns];
+      }
+      return true;
     }
-    return true;
+    return false;
   }
   RotatedLinearQuantization quantization = RotatedLinearQuantization::kFloat;
   bool positive_scales = false;
@@ -755,12 +865,39 @@ inline bool RotatedLinearConstantValues(const litert::compiler::Tensor& tensor,
   return true;
 }
 
-// The scale of each row of a weight with a record per row or per tensor.
-// False for another weight.
+// The scale of each row of a weight with a record per row, per tensor, or a
+// per-row centered INT2 blockwise record. False for another weight.
 inline bool RotatedLinearRowScales(const litert::compiler::Tensor& weight,
                                    int32_t rows, std::vector<float>* scales) {
   if (weight.QTypeId() == kLiteRtQuantizationPerTensor) {
     scales->assign(rows, weight.PerTensorQuantization().scale);
+    return true;
+  }
+  if (weight.QTypeId() == kLiteRtQuantizationBlockWise) {
+    const auto q = weight.BlockWiseQuantization();
+    if (q.scales == nullptr || q.zero_points == nullptr) {
+      return false;
+    }
+    const litert::compiler::Tensor scale_tensor(weight.Context(), q.scales);
+    const auto scale_type = scale_tensor.RankedTensorType();
+    if (!scale_tensor.HasWeights() || !scale_type ||
+        !rotated_linear_internal::IsFloatType(scale_tensor.ElementType())) {
+      return false;
+    }
+    const auto sdims = scale_type->Layout().Dimensions();
+    const bool per_row_shape =
+        (sdims.size() == 2 && sdims[0] == rows && sdims[1] == 1) ||
+        (sdims.size() == 1 && sdims[0] == rows);
+    if (!per_row_shape ||
+        scale_tensor.Weights().Bytes().size() !=
+            rotated_linear_internal::PackedBytes(scale_tensor.ElementType(),
+                                                 static_cast<uint64_t>(rows))) {
+      return false;
+    }
+    scales->resize(static_cast<size_t>(rows));
+    rotated_linear_internal::ReadFloats(
+        scale_tensor.Weights().Bytes().data(), scale_tensor.ElementType(),
+        static_cast<size_t>(rows), scales->data());
     return true;
   }
   if (weight.QTypeId() != kLiteRtQuantizationPerChannel) {

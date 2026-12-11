@@ -154,11 +154,12 @@ cell.
 
 **Workloads** (`workloads.json`, bench.sh's presets) are named by their context capacity. Each
 prefills the capacity less 1,024 tokens and decodes 256: 2k (`short`) = 1,024 prefill tokens at
-2,048 capacity; 8k = 7,168 / 8,192; 16k = 15,360 / 16,384; 32k = 31,744 / 32,768; 128k =
-130,048 / 131,072; 256k = 261,120 / 262,144 (`30k`, 30,720 / 31,744, is the earlier top
-workload, kept for `ci.sh`). The 12B and Qwen 3.8 27B add 128k; the 26B's 128k and 256k are
-real-text runs with context expansion of the 32k export and a 5,120 / 10,240 MiB device reserve
-for the experts. Where a workload has a real-text run, the decode and prefill tables show it
+2,048 capacity; 4k = 3,072 / 4,096; 8k = 7,168 / 8,192; 16k = 15,360 / 16,384; 32k = 31,744 /
+32,768; 64k = 64,512 / 65,536; 128k = 130,048 / 131,072; 256k = 261,120 / 262,144 (`30k`,
+30,720 / 31,744, is the earlier top workload, kept for `ci.sh`). The 12B and Qwen 3.8 27B add
+128k; the 26B adds 4k and 64k (its litert-community export holds 64k as exported), and its 128k
+and 256k are real-text runs with context expansion of the export and a 5,120 / 10,240 MiB
+device reserve for the experts. Where a workload has a real-text run, the decode and prefill tables show it
 (both runtimes prefill the same tokens there: LiteRT-LM's synthetic prompt is one sentence
 padded with token 0, llama-bench's is its own, and a mixture-of-experts model routes the two
 differently); the synthetic run fills a workload without one. A run of another definition of
@@ -176,8 +177,8 @@ prefill, `-p 0 -n T -d N` for decode at that depth), without the warm-up repetit
 declares: llama-bench's first repetition is cold (on Windows a 12B 1k prefill reads 1,235 tokens/s
 against 5,865 after it). The speedup is TensorRT-RTX over llama.cpp.
 
-**MTP** rows use real text (the prompt files of LiteRT's benchmark: `prompt_1k`, `_7k`, `_15k`,
-`_31k`, `_127k` and `_255k`, a prefix of one body of documentation and then a question, cut so
+**MTP** rows use real text (the prompt files of LiteRT's benchmark: `prompt_1k`, `_3k`, `_7k`,
+`_15k`, `_31k`, `_63k`, `_127k` and `_255k`, a prefix of one body of documentation and then a question, cut so
 that the prompt in the model's chat template is exactly the workload's prefill) with stop tokens
 honored: three
 conversations with one discarded for plain decoding, four with two discarded under speculative

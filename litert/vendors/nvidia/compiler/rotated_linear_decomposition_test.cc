@@ -35,6 +35,7 @@ using rotated_linear_test::Builder;
 using rotated_linear_test::Factor;
 using rotated_linear_test::Float16;
 using rotated_linear_test::Float32;
+using rotated_linear_test::Int2CenteredBlockwise;
 using rotated_linear_test::Int2PerRow;
 using rotated_linear_test::Int4PerRow;
 using rotated_linear_test::Int8PerRow;
@@ -110,6 +111,40 @@ TEST(RotatedLinearDecompositionTest, TakesTheBodiesOfCenteredInt2Weights) {
       EXPECT_TRUE(decomposition.centered_tail);
     }
   }
+}
+
+TEST(RotatedLinearDecompositionTest, TakesRank4RotationAndSymmetricHybrid) {
+  // Rank-4 Kronecker rotation without intermediate rank-2 reshapes, with both
+  // asymmetric_quantize_inputs=false (symmetric hybrid) and true.
+  for (const Spec& rotation : Rotations()) {
+    for (const Factor& weight :
+         {Int4PerRow(), Int8PerRow(), Int2PerRow(), Int2CenteredBlockwise()}) {
+      for (const int asym : {0, 1}) {
+        Spec spec = rotation;
+        spec.weight = weight;
+        spec.body.rank4_rotation = true;
+        spec.body.asymmetric = asym;
+        RotatedLinearDecomposition decomposition;
+        EXPECT_EQ(Match(spec, &decomposition), "")
+            << spec.d << " " << spec.rot_m << " " << weight.type << " "
+            << static_cast<int>(weight.record) << " asym=" << asym;
+        EXPECT_EQ(decomposition.centered_tail,
+                  weight.record == Record::kPerRow &&
+                      weight.type == tflite::TensorType_INT2);
+      }
+    }
+  }
+}
+
+TEST(RotatedLinearDecompositionTest, CenteredBlockwiseInt2ForbidsExtraTail) {
+  Spec spec = Rotated();
+  spec.weight = Int2CenteredBlockwise();
+  spec.body.rank4_rotation = true;
+  EXPECT_EQ(Match(spec), "");
+
+  // An extra ADD/MUL/SUM centered tail would double-count the -0.5 zero point.
+  spec.body.tail = 1;
+  EXPECT_EQ(Match(spec), kTail);
 }
 
 TEST(RotatedLinearDecompositionTest, TakesTheTermHoweverItsOperandsAreOrdered) {
@@ -327,8 +362,6 @@ TEST(RotatedLinearDecompositionTest, TheBodyIsExactlyTheChain) {
                    [](Spec& s) { s.body.rot_d_from_constant = true; }, kForm},
                   {"a bias the composite does not have",
                    [](Spec& s) { s.body.stray_bias = true; }, kForm},
-                  {"products that do not quantize their input",
-                   [](Spec& s) { s.body.asymmetric = 0; }, kForm},
                   {"a product that flattens its input",
                    [](Spec& s) { s.body.keep_num_dims = false; }, kForm},
                   {"a fused activation on a product",
@@ -505,7 +538,8 @@ TEST(RotatedLinearDecompositionTest, WithoutABodyOnlyInt2IsDeclined) {
   EXPECT_EQ(Reason(int4), "");
 
   // A composite without a decomposition, in a partition call.
-  for (const Factor& weight : {Int2PerRow(), Int4PerRow(), Int8PerRow()}) {
+  for (const Factor& weight :
+       {Int2PerRow(), Int2CenteredBlockwise(), Int4PerRow(), Int8PerRow()}) {
     Spec spec = Rotated();
     spec.weight = weight;
     spec.body.present = false;
@@ -513,9 +547,10 @@ TEST(RotatedLinearDecompositionTest, WithoutABodyOnlyInt2IsDeclined) {
     ASSERT_TRUE(model.ok());
     const ScopedDecompositionSource source(model.Get());
     EXPECT_FALSE(CompositeDecomposition(model.Composite()).has_value());
-    EXPECT_EQ(Reason(model),
-              weight.type == tflite::TensorType_INT2 ? kUnavailable : "")
-        << weight.type;
+    const bool needs_body = weight.type == tflite::TensorType_INT2 &&
+                            weight.record != Record::kCenteredInt2Blockwise;
+    EXPECT_EQ(Reason(model), needs_body ? kUnavailable : "")
+        << weight.type << " " << static_cast<int>(weight.record);
   }
 }
 
