@@ -31,7 +31,12 @@ namespace litert::nvidia {
 // multiple of 16 (decode, and prefill with 16 rows per prompt token) and a
 // mask of rows / 16 or any other divisor of rows, whose row r % mask_rows
 // applies to query row r. Those shapes run on tensor-core kernels that only
-// read the keys some row can see (trtllm/global_attention.h).
+// read the keys some row can see (trtllm/global_attention.h). Several such
+// heads run a launch each. Where every head's launch runs the tiled kernel
+// (128 rows and more, trtllm/tiled_attention.h) and one launch of it for all
+// the heads fits the workspace of a launch per head, the heads share that
+// launch; LITERT_NVIDIA_TILED_ATTENTION_HEAD_BATCH=0 in the environment of
+// the process keeps a launch per head.
 //
 // With `new_keys` the plugin attends to a cache followed by the keys of the
 // chunk being prefilled, which are not in the cache yet:
@@ -60,6 +65,12 @@ nvinfer1::IPluginV3* CreateDecodeAttentionPlugin(
     float fill, bool new_keys = false,
     const LiteRtNvidiaInt8CacheParams* int8_cache = nullptr, int32_t window = 0,
     int32_t row_tokens = 0) noexcept;
+
+// Whether the KV heads of a block that runs the tiled kernel share one launch
+// where they can: 1 yes, 0 no, -1 (the initial state) what
+// LITERT_NVIDIA_TILED_ATTENTION_HEAD_BATCH said when the first launch asked
+// (default on). For tests and measurements.
+void SetDecodeAttentionTiledHeadBatch(int32_t enabled) noexcept;
 
 // Referenced by the dispatch library so the creator's registration object is
 // retained when linking the shared library used for engine deserialization.

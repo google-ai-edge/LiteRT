@@ -59,6 +59,15 @@ extern "C" cudaError_t LiteRtNvidiaLaunchGlobalAttention(
     int32_t mask_rows, int32_t rows, int32_t seq, int32_t depth, float fill,
     void* out, void* workspace, cudaStream_t stream);
 
+// Whether a LiteRtNvidiaLaunchGlobalAttention launch of these rows with a
+// mask runs on the kernels of tiled_attention.h on the current device (128
+// rows or more that those kernels take, on a device that runs them), where a
+// launch of LiteRtNvidiaLaunchTiledAttention over several such heads computes
+// what a launch per head does.
+extern "C" bool LiteRtNvidiaGlobalAttentionRunsTiled(int32_t rows,
+                                                     int32_t mask_rows,
+                                                     int32_t seq);
+
 // The same attention for a few tokens of several query heads whose rows
 // exceed 16 (Gemma 4 26B's verify step: 8 query heads per KV head): q and out
 // are [rows, depth] with row = head * tokens + token, and the mask has

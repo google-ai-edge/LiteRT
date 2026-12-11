@@ -1525,6 +1525,17 @@ extern "C" cudaError_t LiteRtNvidiaLaunchGlobalAttention(
                 stream);
 }
 
+// The condition on which the launch above hands its rows to the tiled kernel.
+extern "C" bool LiteRtNvidiaGlobalAttentionRunsTiled(int32_t rows,
+                                                     int32_t mask_rows,
+                                                     int32_t seq) {
+  LiteRtNvidiaAttentionShape shape;
+  return seq > 0 &&
+         LiteRtNvidiaGlobalAttentionSupports(rows, mask_rows, kDepth) &&
+         TiledShape(rows, mask_rows, seq, &shape) &&
+         LiteRtNvidiaTiledAttentionAvailable();
+}
+
 extern "C" bool LiteRtNvidiaGlobalAttentionTokensSupports(int32_t rows,
                                                           int32_t tokens,
                                                           int32_t mask_rows,

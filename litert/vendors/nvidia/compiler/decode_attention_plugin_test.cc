@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <vector>
@@ -27,6 +28,7 @@
 #include <gtest/gtest.h>
 #include "NvInferRuntime.h"
 #include "litert/vendors/nvidia/trtllm/global_attention.h"
+#include "litert/vendors/nvidia/trtllm/tiled_attention.h"
 
 namespace litert::nvidia {
 namespace {
@@ -430,6 +432,380 @@ TEST_F(DecodeAttentionPluginTest, RowTokensEnqueueMatchesReference) {
       EXPECT_EQ(failures, 0) << "head=" << head << " row=" << row
                              << " worst error past the rounding=" << worst
                              << " allowed=" << 1.0e-4 * norm;
+    }
+  }
+}
+
+// The value of every FP16 bit pattern.
+const std::vector<double>& HalfValueTable() {
+  static const std::vector<double>* const table = [] {
+    auto* values = new std::vector<double>(65536);
+    for (int bits = 0; bits < 65536; ++bits) {
+      (*values)[bits] = HalfValue(static_cast<uint16_t>(bits));
+    }
+    return values;
+  }();
+  return *table;
+}
+
+struct CudaFreeDeleter {
+  void operator()(void* pointer) const { cudaFree(pointer); }
+};
+using DeviceBuffer = std::unique_ptr<void, CudaFreeDeleter>;
+
+// Device memory of `bytes` bytes, holding `host`'s when it is not null; null
+// when the device has none.
+DeviceBuffer DeviceCopy(const void* host, size_t bytes) {
+  void* pointer = nullptr;
+  if (cudaMalloc(&pointer, bytes) != cudaSuccess) {
+    return nullptr;
+  }
+  DeviceBuffer buffer(pointer);
+  if (host != nullptr &&
+      cudaMemcpy(pointer, host, bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+    return nullptr;
+  }
+  return buffer;
+}
+
+// The kernel launches that a stream capture of `launch` records; -1 when the
+// capture or the launch (which returns 0 for success) fails.
+int CapturedKernelLaunches(const std::function<int(cudaStream_t)>& launch) {
+  cudaStream_t stream = nullptr;
+  if (cudaStreamCreate(&stream) != cudaSuccess) {
+    return -1;
+  }
+  int kernels = -1;
+  if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal) ==
+      cudaSuccess) {
+    const int status = launch(stream);
+    cudaGraph_t graph = nullptr;
+    size_t count = 0;
+    if (cudaStreamEndCapture(stream, &graph) == cudaSuccess &&
+        graph != nullptr && status == 0 &&
+        cudaGraphGetNodes(graph, nullptr, &count) == cudaSuccess) {
+      std::vector<cudaGraphNode_t> nodes(count);
+      if (count == 0 ||
+          cudaGraphGetNodes(graph, nodes.data(), &count) == cudaSuccess) {
+        kernels = 0;
+        for (const cudaGraphNode_t node : nodes) {
+          cudaGraphNodeType type;
+          if (cudaGraphNodeGetType(node, &type) == cudaSuccess &&
+              type == cudaGraphNodeTypeKernel) {
+            ++kernels;
+          }
+        }
+      }
+    }
+    if (graph != nullptr) {
+      cudaGraphDestroy(graph);
+    }
+  }
+  cudaStreamDestroy(stream);
+  return kernels;
+}
+
+// Many query rows of each of two KV heads of depth 512 over `seq` keys: row r
+// of a head is under mask row r % mask_rows.
+struct PrefillHeadsShape {
+  int rows;
+  int mask_rows;
+  int seq;
+  // Whether the heads share one launch of the tiled kernel when told to.
+  bool batched;
+};
+
+// One enqueue of the attention over the device buffers; 0 for success.
+using PrefillHeadsEnqueue = std::function<int(
+    const void* q, const void* k, const void* v, const void* mask, void* out,
+    void* workspace, cudaStream_t stream)>;
+
+// Runs the attention of `shape` with the heads told to share a launch and
+// told not to (`set_head_batch` with 1 and 0; -1 at the end), in a workspace
+// of `workspace_bytes` followed by guard bytes. A sample of the rows of both
+// results is compared with softmax(select(mask, q . k, fill)) . v over the
+// whole cache in FP64, within the bound the prefill tests of the kernels hold
+// them to (1.5e-3 for FP16 and 1e-2 for BF16 of the larger of 1 and the
+// row's largest value). A capture of each tells whether the heads shared a
+// launch: fewer kernel launches when they do, and the same launches and the
+// same bits when the shape keeps a launch per head.
+void CheckPrefillHeads(const PrefillHeadsShape& shape, bool bf16, float fill,
+                       size_t workspace_bytes,
+                       const std::function<void(int)>& set_head_batch,
+                       const PrefillHeadsEnqueue& enqueue) {
+  constexpr int kHeads = 2;
+  constexpr int kDepth = 512;
+  constexpr size_t kGuardBytes = 4096;
+  const int rows = shape.rows;
+  const int seq = shape.seq;
+  uint32_t state =
+      2463534242u + static_cast<uint32_t>(rows) * 7919u + (bf16 ? 104729u : 0u);
+  const auto next = [&]() -> uint32_t {
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    return state;
+  };
+  // Queries of magnitude in [1/16, 1) (BF16 ones that FP16, in which the
+  // kernel multiplies them, holds exactly), FP16 keys in [1/32, 1/2) and
+  // values in [1/4, 4), of either sign.
+  std::vector<uint16_t> q(static_cast<size_t>(kHeads) * rows * kDepth);
+  for (uint16_t& bits : q) {
+    const uint32_t r = next();
+    bits = bf16 ? static_cast<uint16_t>(((r & 1u) << 15) |
+                                        ((123u + ((r >> 1) & 3u)) << 7) |
+                                        ((r >> 8) & 0x7fu))
+                : static_cast<uint16_t>(((r & 1u) << 15) |
+                                        ((11u + ((r >> 1) & 3u)) << 10) |
+                                        ((r >> 8) & 0x3ffu));
+  }
+  std::vector<uint16_t> k(static_cast<size_t>(kHeads) * seq * kDepth);
+  std::vector<uint16_t> v(k.size());
+  for (size_t i = 0; i < k.size(); ++i) {
+    const uint32_t r = next();
+    k[i] = static_cast<uint16_t>(((r & 1u) << 15) |
+                                 ((10u + ((r >> 1) & 3u)) << 10) |
+                                 ((r >> 8) & 0x3ffu));
+    const uint32_t s = next();
+    v[i] = static_cast<uint16_t>(((s & 1u) << 15) |
+                                 ((13u + ((s >> 1) & 3u)) << 10) |
+                                 ((s >> 8) & 0x3ffu));
+  }
+  // The chunk's tokens are the cache's last keys: token t sees the keys up
+  // to its own.
+  const auto visible_keys = [&](int mask_row) {
+    return seq - shape.mask_rows + mask_row + 1;
+  };
+  std::vector<uint8_t> mask(static_cast<size_t>(shape.mask_rows) * seq, 0);
+  for (int t = 0; t < shape.mask_rows; ++t) {
+    std::fill_n(mask.begin() + static_cast<size_t>(t) * seq, visible_keys(t),
+                static_cast<uint8_t>(1));
+  }
+
+  const size_t out_bytes = q.size() * sizeof(uint16_t);
+  const DeviceBuffer q_device = DeviceCopy(q.data(), out_bytes);
+  const DeviceBuffer k_device =
+      DeviceCopy(k.data(), k.size() * sizeof(uint16_t));
+  const DeviceBuffer v_device =
+      DeviceCopy(v.data(), v.size() * sizeof(uint16_t));
+  const DeviceBuffer mask_device = DeviceCopy(mask.data(), mask.size());
+  const DeviceBuffer out_device = DeviceCopy(nullptr, out_bytes);
+  const DeviceBuffer workspace =
+      DeviceCopy(nullptr, workspace_bytes + kGuardBytes);
+  ASSERT_NE(q_device, nullptr);
+  ASSERT_NE(k_device, nullptr);
+  ASSERT_NE(v_device, nullptr);
+  ASSERT_NE(mask_device, nullptr);
+  ASSERT_NE(out_device, nullptr);
+  ASSERT_NE(workspace, nullptr);
+  char* const guard = static_cast<char*>(workspace.get()) + workspace_bytes;
+  ASSERT_EQ(cudaMemset(guard, 0xa5, kGuardBytes), cudaSuccess);
+  const auto launch = [&](cudaStream_t stream) {
+    return enqueue(q_device.get(), k_device.get(), v_device.get(),
+                   mask_device.get(), out_device.get(), workspace.get(),
+                   stream);
+  };
+  struct RestoreHeadBatch {
+    const std::function<void(int)>& set;
+    ~RestoreHeadBatch() { set(-1); }
+  };
+  const RestoreHeadBatch restore{set_head_batch};
+
+  // The results with the heads told to share a launch ([1]) and not ([0]).
+  std::vector<uint16_t> out[2];
+  for (const int head_batch : {1, 0}) {
+    SCOPED_TRACE(::testing::Message() << "head_batch=" << head_batch);
+    set_head_batch(head_batch);
+    ASSERT_EQ(cudaMemset(out_device.get(), 0xff, out_bytes), cudaSuccess);
+    ASSERT_EQ(launch(/*stream=*/nullptr), 0);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    out[head_batch].resize(q.size());
+    ASSERT_EQ(cudaMemcpy(out[head_batch].data(), out_device.get(), out_bytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    std::vector<uint8_t> guard_host(kGuardBytes);
+    ASSERT_EQ(cudaMemcpy(guard_host.data(), guard, kGuardBytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_EQ(std::count(guard_host.begin(), guard_host.end(),
+                         static_cast<uint8_t>(0xa5)),
+              static_cast<ptrdiff_t>(kGuardBytes))
+        << "the launch wrote past the plugin's workspace";
+  }
+
+  // The first and the last rows of the head, rows on both sides of a change
+  // of mask row and of a block of 64 rows, and rows in between.
+  std::vector<int> sampled = {0,
+                              1,
+                              63,
+                              64,
+                              shape.mask_rows - 1,
+                              shape.mask_rows % rows,
+                              rows / 2 - 1,
+                              rows / 2 + 37,
+                              rows - shape.mask_rows / 2 - 1,
+                              rows - 2,
+                              rows - 1};
+  std::sort(sampled.begin(), sampled.end());
+  sampled.erase(std::unique(sampled.begin(), sampled.end()), sampled.end());
+  const double bound = bf16 ? 1.0e-2 : 1.5e-3;
+  const std::vector<double>& half = HalfValueTable();
+  std::vector<double> scores(seq);
+  std::vector<double> expected(kDepth);
+  std::vector<double> q_row(kDepth);
+  for (int head = 0; head < kHeads; ++head) {
+    const uint16_t* keys = &k[static_cast<size_t>(head) * seq * kDepth];
+    const uint16_t* values = &v[static_cast<size_t>(head) * seq * kDepth];
+    for (const int row : sampled) {
+      const size_t at = (static_cast<size_t>(head) * rows + row) * kDepth;
+      for (int d = 0; d < kDepth; ++d) {
+        q_row[d] = bf16 ? Bf16Value(q[at + d]) : half[q[at + d]];
+      }
+      const int visible = visible_keys(row % shape.mask_rows);
+      double max_score = -INFINITY;
+      for (int j = 0; j < seq; ++j) {
+        double score = fill;
+        if (j < visible) {
+          const uint16_t* key = keys + static_cast<size_t>(j) * kDepth;
+          score = 0.0;
+          for (int d = 0; d < kDepth; ++d) {
+            score += q_row[d] * half[key[d]];
+          }
+        }
+        scores[j] = score;
+        max_score = std::max(max_score, score);
+      }
+      std::fill(expected.begin(), expected.end(), 0.0);
+      double sum = 0.0;
+      for (int j = 0; j < seq; ++j) {
+        const double p = std::exp(scores[j] - max_score);
+        if (p == 0.0) continue;  // adds nothing to either sum
+        sum += p;
+        const uint16_t* value = values + static_cast<size_t>(j) * kDepth;
+        for (int d = 0; d < kDepth; ++d) {
+          expected[d] += p * half[value[d]];
+        }
+      }
+      double scale = 1.0;
+      for (double& value : expected) {
+        value /= sum;
+        scale = std::max(scale, std::fabs(value));
+      }
+      for (const int head_batch : {1, 0}) {
+        double worst = 0.0;
+        bool finite = true;
+        for (int d = 0; d < kDepth; ++d) {
+          const uint16_t bits = out[head_batch][at + d];
+          const double value = bf16 ? Bf16Value(bits) : half[bits];
+          finite = finite && std::isfinite(value);
+          worst = std::max(worst, std::fabs(value - expected[d]));
+        }
+        EXPECT_TRUE(finite) << "head_batch=" << head_batch << " head=" << head
+                            << " row=" << row;
+        EXPECT_LE(worst, bound * scale) << "head_batch=" << head_batch
+                                        << " head=" << head << " row=" << row;
+      }
+    }
+  }
+
+  // The launches of each, as a capture records them.
+  int launches[2] = {0, 0};
+  for (const int head_batch : {1, 0}) {
+    set_head_batch(head_batch);
+    launches[head_batch] = CapturedKernelLaunches(launch);
+    EXPECT_GT(launches[head_batch], 0) << "head_batch=" << head_batch;
+  }
+  if (shape.batched) {
+    EXPECT_LT(launches[1], launches[0]) << "the heads did not share a launch";
+  } else {
+    EXPECT_EQ(launches[1], launches[0]);
+    EXPECT_TRUE(out[1] == out[0])
+        << "a launch per head either way must give the same bits";
+  }
+}
+
+TEST_F(DecodeAttentionPluginTest, PrefillHeadsEnqueueMatchesReference) {
+  // Prefill through global layers of two KV heads of depth 512: 128, 1024,
+  // 4096 and 8192 query rows a head (8192: a chunk of 1024 tokens of eight
+  // query heads) over 2048 keys, FP16 and BF16 queries, in the workspace the
+  // plugin asks an engine for, which is that of a launch per head. The heads
+  // share one launch of the tiled kernel where theirs fits that workspace
+  // (128 and 8192 rows) and keep a launch each where it does not (1024 and
+  // 4096 rows), where LITERT_NVIDIA_TILED_ATTENTION_HEAD_BATCH changes
+  // nothing.
+  int device = 0;
+  int major = 0;
+  if (cudaGetDevice(&device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
+                             device) != cudaSuccess ||
+      major < 8) {
+    GTEST_SKIP() << "Requires a GPU of compute capability 8.0 or newer.";
+  }
+  constexpr int kKvHeads = 2;
+  constexpr int kDepth = 512;
+  constexpr float kFill = -45824.0f;
+  const PrefillHeadsShape shapes[] = {{128, 64, 2048, true},
+                                      {1024, 128, 2048, false},
+                                      {4096, 512, 2048, false},
+                                      {8192, 1024, 2048, true}};
+  plugin_.reset(CreateDecodeAttentionPlugin(kFill));
+  ASSERT_NE(plugin_, nullptr);
+  runtime_ = static_cast<nvinfer1::IPluginV3OneRuntime*>(
+      plugin_->getCapabilityInterface(
+          nvinfer1::PluginCapabilityType::kRUNTIME));
+  ASSERT_NE(runtime_, nullptr);
+  auto* build = static_cast<nvinfer1::IPluginV3OneBuild*>(
+      plugin_->getCapabilityInterface(nvinfer1::PluginCapabilityType::kBUILD));
+  ASSERT_NE(build, nullptr);
+  for (PrefillHeadsShape shape : shapes) {
+    for (const bool bf16 : {true, false}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "rows=" << shape.rows << " mask_rows=" << shape.mask_rows
+                   << " seq=" << shape.seq << " bf16=" << bf16);
+      inputs_[0].dims = nvinfer1::Dims4{1, kKvHeads, shape.rows, kDepth};
+      inputs_[0].type =
+          bf16 ? nvinfer1::DataType::kBF16 : nvinfer1::DataType::kHALF;
+      inputs_[1].dims = nvinfer1::Dims4{1, kKvHeads, shape.seq, kDepth};
+      inputs_[2] = inputs_[1];
+      inputs_[3].dims = nvinfer1::Dims4{1, 1, shape.mask_rows, shape.seq};
+      output_ = inputs_[0];
+      ASSERT_EQ(ShapeStatus(), 0);
+      std::array<nvinfer1::DynamicPluginTensorDesc, 4> dynamic{};
+      for (int i = 0; i < 4; ++i) {
+        dynamic[i].desc = inputs_[i];
+        dynamic[i].min = dynamic[i].opt = dynamic[i].max = inputs_[i].dims;
+      }
+      nvinfer1::DynamicPluginTensorDesc dynamic_output{};
+      dynamic_output.desc = output_;
+      // The workspace of a launch per head, whether the heads share one or
+      // not: what an engine built before they did holds.
+      const size_t workspace_bytes =
+          build->getWorkspaceSize(dynamic.data(), 4, &dynamic_output, 1);
+      ASSERT_EQ(workspace_bytes,
+                LiteRtNvidiaGlobalAttentionWorkspaceBytes(
+                    shape.rows, shape.mask_rows, shape.seq, kDepth));
+      const LiteRtNvidiaAttentionShape heads_shape = {
+          kKvHeads, shape.rows, shape.mask_rows, kDepth, shape.seq, 0};
+      const size_t batched_bytes =
+          LiteRtNvidiaTiledAttentionWorkspaceBytes(&heads_shape);
+      ASSERT_GT(batched_bytes, 0u);
+      EXPECT_EQ(batched_bytes <= workspace_bytes, shape.batched);
+      // A device without the tiled kernel keeps a launch per head.
+      shape.batched = batched_bytes <= workspace_bytes &&
+                      LiteRtNvidiaGlobalAttentionRunsTiled(
+                          shape.rows, shape.mask_rows, shape.seq);
+      CheckPrefillHeads(
+          shape, bf16, kFill, workspace_bytes,
+          [](int enabled) { SetDecodeAttentionTiledHeadBatch(enabled); },
+          [&](const void* q, const void* k, const void* v, const void* mask,
+              void* out, void* workspace, cudaStream_t stream) {
+            const std::array<const void*, 4> input_buffers = {q, k, v, mask};
+            void* output_buffer = out;
+            return static_cast<int>(runtime_->enqueue(
+                inputs_.data(), &output_, input_buffers.data(), &output_buffer,
+                workspace, stream));
+          });
+      if (::testing::Test::HasFatalFailure()) return;
     }
   }
 }

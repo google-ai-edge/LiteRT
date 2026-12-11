@@ -15,6 +15,7 @@
 #include "litert/vendors/nvidia/compiler/decode_attention_plugin.h"
 
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -121,6 +122,45 @@ bool UsesTiledInt8Kernel(int32_t int8_cache, int32_t window,
   if (int8_cache != 2 || window != 0 || q.d[2] <= kMaxRows) return false;
   const LiteRtNvidiaAttentionShape shape = CacheOnlyShape(q, k, mask);
   return LiteRtNvidiaTiledAttentionInt8Supports(&shape);
+}
+
+// Whether the KV heads of a block that runs the tiled tensor-core kernel a
+// head at a time share one launch of it: -1 asks the environment once
+// (LITERT_NVIDIA_TILED_ATTENTION_HEAD_BATCH=0 says no).
+std::atomic<int> tiled_head_batch{-1};
+
+bool TiledHeadBatchEnabled() {
+  const int forced = tiled_head_batch.load(std::memory_order_relaxed);
+  if (forced >= 0) {
+    return forced != 0;
+  }
+  static const bool from_environment = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_TILED_ATTENTION_HEAD_BATCH");
+    return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
+  }();
+  return from_environment;
+}
+
+// Many query rows of several KV heads of depth 512 (Gemma 4 26B-A4B's prefill
+// through its global layers): every head's launch of the tensor-core kernel
+// runs the tiled kernel, which takes the heads in one launch, with one pass
+// over the mask for all of them and the heads' blocks sharing the device's
+// multiprocessors. The workspace is the per-head launches' (getWorkspaceSize,
+// which an engine built before the heads shared a launch was sized by), so
+// the heads share a launch only where theirs fits it.
+bool BatchesTiledHeads(const nvinfer1::Dims& q, const nvinfer1::Dims& k,
+                       const nvinfer1::Dims& mask) {
+  if (q.d[1] <= 1 || !TiledHeadBatchEnabled()) return false;
+  const LiteRtNvidiaAttentionShape shape = CacheOnlyShape(q, k, mask);
+  if (!LiteRtNvidiaTiledAttentionSupports(&shape) ||
+      !LiteRtNvidiaGlobalAttentionRunsTiled(shape.rows, shape.mask_rows,
+                                            shape.cache_len)) {
+    return false;
+  }
+  const size_t per_head = LiteRtNvidiaGlobalAttentionWorkspaceBytes(
+      shape.rows, shape.mask_rows, shape.cache_len, shape.depth);
+  const size_t batched = LiteRtNvidiaTiledAttentionWorkspaceBytes(&shape);
+  return batched != 0 && batched <= per_head;
 }
 
 bool ValidDimensions(const nvinfer1::Dims& dims) {
@@ -511,6 +551,12 @@ class DecodeAttentionPlugin final : public nvinfer1::IPluginV3,
             &shape, inputs[0], q_bf16, inputs[1], inputs[2], nullptr, nullptr,
             static_cast<const bool*>(inputs[3]), fill_, outputs[0], workspace,
             stream);
+      } else if (UsesGlobalKernel(q, mask) && BatchesTiledHeads(q, k, mask)) {
+        const LiteRtNvidiaAttentionShape shape = CacheOnlyShape(q, k, mask);
+        status = LiteRtNvidiaLaunchTiledAttention(
+            &shape, inputs[0], q_bf16, inputs[1], inputs[2], nullptr, nullptr,
+            static_cast<const bool*>(inputs[3]), fill_, outputs[0], workspace,
+            stream);
       } else if (UsesGlobalKernel(q, mask)) {
         // One launch per KV head over that head's rows, keys and values; the
         // mask is shared and the launches run in order on the stream, so
@@ -688,6 +734,11 @@ nvinfer1::IPluginV3* CreateDecodeAttentionPlugin(
   }
   return new (std::nothrow)
       DecodeAttentionPlugin(fill, new_keys, int8_cache, window, row_tokens);
+}
+
+void SetDecodeAttentionTiledHeadBatch(int32_t enabled) noexcept {
+  tiled_head_batch.store(enabled < 0 ? -1 : (enabled != 0 ? 1 : 0),
+                         std::memory_order_relaxed);
 }
 
 void EnsureDecodeAttentionPluginRegistered() noexcept {}
