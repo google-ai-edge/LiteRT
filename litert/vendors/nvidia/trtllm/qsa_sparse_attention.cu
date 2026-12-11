@@ -60,6 +60,7 @@ constexpr int kMaxDevices = 64;
 std::atomic<int> qsa_decode_fast{-1};
 std::atomic<int> qsa_int8_decode_row{-1};
 std::atomic<int32_t> qsa_tile_fetch_for_test{0};
+std::atomic<int32_t> qsa_tile_skip_for_test{1};
 std::atomic<int32_t> qsa_fold_query_cast_for_test{1};
 
 __host__ __device__ __forceinline__ int32_t EffectiveOutType(
@@ -1727,7 +1728,8 @@ __global__ void __launch_bounds__((kMaxTileVectors / 16 + kHelpers) * 32)
                         const int32_t* __restrict__ tile_lists,
                         const int32_t* __restrict__ tile_counts,
                         int32_t tile_capacity, Visibility visibility,
-                        void* __restrict__ out, float* __restrict__ partial) {
+                        bool skip_unseen, void* __restrict__ out,
+                        float* __restrict__ partial) {
   static_assert(sizeof(MmaType) == 2, "MmaType must be a 16-bit tensor type");
   constexpr bool kInt8 = std::is_same_v<Cache, int8_t>;
   static_assert(!kAsyncInt8 || kInt8, "kAsyncInt8 requires INT8 cache");
@@ -1873,6 +1875,7 @@ __global__ void __launch_bounds__((kMaxTileVectors / 16 + kHelpers) * 32)
       row_sees |= __shfl_xor_sync(0xffffffffu, row_sees, 2);
       if (j == 0) allowed_s[kv_buf][r] = static_cast<uint16_t>(row_sees);
       seen_by_some |= row_sees;
+      if (row_sees != 0u) seen_by_some |= (1u << (16 + r));
     }
 #pragma unroll
     for (int offset = 16; offset >= kChunkBlocks; offset >>= 1) {
@@ -2116,6 +2119,15 @@ __global__ void __launch_bounds__((kMaxTileVectors / 16 + kHelpers) * 32)
     reference[e] = -INFINITY;
     weight_sum[e] = 0.0f;
   }
+  static_assert(kMaxTileRows <= 16 && kChunkTokens <= 16,
+                "seen_s packs 16 key bits (low) and 16 active-row bits (high)");
+  uint32_t warp_rows_mask =
+      (real[0] ? (1u << (16 + row_of[0])) : 0u) |
+      (real[1] ? (1u << (16 + row_of[1])) : 0u);
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    warp_rows_mask |= __shfl_xor_sync(0xffffffffu, warp_rows_mask, offset);
+  }
   // The sums of 8 dims: [0] and [1] dims `column` and `column + 1` of vector
   // `first`, [2] and [3] of vector `first + 8`.
   float o[kDim / 8][4];
@@ -2136,7 +2148,8 @@ __global__ void __launch_bounds__((kMaxTileVectors / 16 + kHelpers) * 32)
     // The values of keys no row sees may hold anything, and nothing times
     // not-a-number is not nothing: they are zero here. (Nothing was copied
     // for the slots past the list either.)
-    const uint32_t hidden = ~seen_s[buffer] & ((1u << kChunkTokens) - 1u);
+    const uint32_t seen_packed = seen_s[buffer];
+    const uint32_t hidden = ~seen_packed & ((1u << kChunkTokens) - 1u);
     if constexpr (kInt8) {
       if (hidden != 0) {
         if (copier >= 0) {
@@ -2195,6 +2208,12 @@ __global__ void __launch_bounds__((kMaxTileVectors / 16 + kHelpers) * 32)
       }
       if (!computes) continue;
     }
+
+    // If none of this compute warp's rows sees any key in this chunk (checked
+    // via the high 16 active-row bits packed into seen_s[buffer]), all scores
+    // would be -infinity and weights 0, leaving o/reference/weight_sum
+    // bit-identical; skip the chunk's score MMAs, softmax, and value MMAs.
+    if (skip_unseen && (seen_packed & warp_rows_mask) == 0u) continue;
 
     // The scores of this warp's 16 vectors with the chunk's keys, the first
     // eight keys and the last: [0], [1] keys `column` and the next of
@@ -2766,13 +2785,16 @@ cudaError_t LaunchTileImpl(
   const cudaError_t attr_err =
       EnsureDynamicSharedMemory(kernel, shared, configured);
   if (attr_err != cudaSuccess) return attr_err;
+  const bool skip_unseen =
+      qsa_tile_skip_for_test.load(std::memory_order_relaxed) != 0;
   // The warps that compute and those that prepare.
   const int threads = (plan.m_pad / 16 + kHelpers) * 32;
   const dim3 grid(p.kv_heads, plan.tiles, plan.splits);
   kernel<<<grid, threads, shared, stream>>>(
       p, plan.tile_rows, tile_map, plan.m_pad, plan.splits, q,
       static_cast<const Cache*>(k), static_cast<const Cache*>(v), tile_members,
-      tile_lists, tile_counts, plan.tile_capacity, visibility, out, partial);
+      tile_lists, tile_counts, plan.tile_capacity, visibility, skip_unseen, out,
+      partial);
   return cudaSuccess;
 }
 
@@ -3170,4 +3192,8 @@ extern "C" void LiteRtNvidiaSetQsaFoldQueryCastForTest(int32_t enabled) {
 
 extern "C" bool LiteRtNvidiaQsaFoldQueryCastEnabled() {
   return qsa_fold_query_cast_for_test.load(std::memory_order_relaxed) != 0;
+}
+
+extern "C" void LiteRtNvidiaSetQsaTileSkipForTest(int32_t enabled) {
+  qsa_tile_skip_for_test.store(enabled != 0 ? 1 : 0, std::memory_order_relaxed);
 }
