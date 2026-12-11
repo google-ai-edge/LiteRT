@@ -39,6 +39,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "ml_drift/common/precision.h"  // from @ml_drift
+#include "ml_drift/webgpu/webgpu_headers.h"  // from @ml_drift
 #include "litert/cc/litert_element_type.h"
 #include "litert/cc/litert_environment.h"
 #include "tensor/arithmetic.h"
@@ -530,6 +531,18 @@ TEST(MlDriftWebGpuBackendTest, PersistsCompiledPipelines) {
       EXPECT_GT(env.pipeline_cache()->num_hits(), 0);
     }
   }
+}
+
+TEST(MlDriftWebGpuBackendTest, InitializesWithExplicitBackendType) {
+#ifdef __APPLE__
+  constexpr wgpu::BackendType kBackend = wgpu::BackendType::Metal;
+#elif defined(_WIN32)
+  constexpr wgpu::BackendType kBackend = wgpu::BackendType::D3D12;
+#else
+  constexpr wgpu::BackendType kBackend = wgpu::BackendType::Vulkan;
+#endif
+  MlDriftWebGpuEnvironment env(kBackend);
+  EXPECT_THAT(env.Init(), IsOk());
 }
 
 }  // namespace
