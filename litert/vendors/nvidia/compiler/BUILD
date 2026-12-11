@@ -289,6 +289,41 @@ cc_library(
     ],
 )
 
+# Pure host matcher for multi-stream residual injection and grouped RMS norm
+# subgraphs lowered to LiteRtNvidiaHcInjectNorm, without TensorRT or CUDA.
+cc_library(
+    name = "hc_inject_norm_match",
+    hdrs = ["hc_inject_norm_match.h"],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context_header",
+        "//litert/cc:litert_element_type",
+        "//litert/cc/internal:litert_tfl_types",
+        "//litert/compiler/cc:litert_model",
+        "//litert/compiler/cc:litert_op_options",
+        "@flatbuffers",
+    ],
+)
+
+cc_test(
+    name = "hc_inject_norm_match_test",
+    srcs = ["hc_inject_norm_match_test.cc"],
+    deps = [
+        ":hc_inject_norm_match",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+    ],
+)
+
 cc_library(
     name = "ple_tail_plugin",
     srcs = ["ple_tail_plugin.cc"],
