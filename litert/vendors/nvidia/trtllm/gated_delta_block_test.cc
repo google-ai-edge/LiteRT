@@ -18,6 +18,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -1043,6 +1045,440 @@ TEST(FusedGatedDeltaBlockTest,
 
   EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
   EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+// LiteRtNvidiaSetGatedDeltaBlockRowsKernelsForTest's values.
+constexpr int32_t kRowsAuto = 0;
+constexpr int32_t kRowsOff = 1;
+constexpr int32_t kRowsOn = 2;
+
+// Restores the launch's own choice of its kernels at scope exit.
+struct RestoreRowsKernels {
+  ~RestoreRowsKernels() {
+    LiteRtNvidiaSetGatedDeltaBlockRowsKernelsForTest(kRowsAuto);
+  }
+};
+
+// What a split fused launch reads, on the host.
+struct FusedCase {
+  FusedInputs in;
+  std::vector<uint16_t> conv_proj;
+  std::vector<uint16_t> zba_proj;
+  std::optional<int32_t> valid_len;
+  std::optional<std::vector<float>> mask;
+};
+
+FusedCase RandomFusedCase(const LiteRtNvidiaFusedGatedDeltaBlockSplitParams& sp,
+                          uint32_t seed) {
+  FusedCase c;
+  c.in = RandomNonProjInputs(sp, seed);
+  c.conv_proj = RandomBf16(
+      static_cast<size_t>(sp.block.tokens) * sp.conv_stride, seed + 7);
+  c.zba_proj = RandomBf16(static_cast<size_t>(sp.block.tokens) * sp.zba_stride,
+                          seed + 8);
+  return c;
+}
+
+// What it writes: its outputs, and its whole workspace (what the kernels of a
+// launch hand one another: the update's operands, valid length and output).
+struct FusedResults {
+  std::vector<uint16_t> out;
+  std::vector<float> conv_state;
+  std::vector<float> state;
+  std::vector<uint8_t> workspace;
+};
+
+void ExpectSameFusedResults(const FusedResults& got, const FusedResults& want) {
+  ASSERT_NO_FATAL_FAILURE(ExpectU16BitsEqual(got.out, want.out, "out"));
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectFloatBitsEqual(got.conv_state, want.conv_state, "conv_state"));
+  ASSERT_NO_FATAL_FAILURE(ExpectFloatBitsEqual(got.state, want.state, "state"));
+  ASSERT_EQ(got.workspace.size(), want.workspace.size());
+  const auto differing = std::mismatch(
+      got.workspace.begin(), got.workspace.end(), want.workspace.begin());
+  ASSERT_TRUE(differing.first == got.workspace.end())
+      << "workspace byte " << (differing.first - got.workspace.begin());
+}
+
+// The device buffers of a split fused launch. They may be filled anew between
+// launches: a captured launch keeps their addresses.
+class FusedDevice {
+ public:
+  // Buffers for cases of the sizes of `c`, with a valid length and a mask if
+  // it has them; the new states in the states' own buffers when `in_place`.
+  FusedDevice(const LiteRtNvidiaFusedGatedDeltaBlockSplitParams& sp,
+              const FusedCase& c, bool in_place)
+      : sp_(sp),
+        in_place_(in_place),
+        out_count_(static_cast<size_t>(sp.block.tokens) * sp.block.value_heads *
+                   sp.block.value_dim),
+        conv_state_count_(c.in.conv_state.size()),
+        state_count_(c.in.state.size()),
+        workspace_bytes_(
+            LiteRtNvidiaFusedGatedDeltaBlockSplitWorkspaceBytes(&sp)) {
+    EXPECT_GT(workspace_bytes_, 0u);
+    conv_proj_ = Allocate(c.conv_proj.size() * sizeof(uint16_t));
+    zba_proj_ = Allocate(c.zba_proj.size() * sizeof(uint16_t));
+    conv_state_ = Allocate(conv_state_count_ * sizeof(float));
+    conv_weight_ = Allocate(c.in.conv_weight.size() * sizeof(float));
+    a_log_ = Allocate(c.in.a_log.size() * sizeof(float));
+    dt_bias_ = Allocate(c.in.dt_bias.size() * sizeof(float));
+    norm_weight_ = Allocate(c.in.norm_weight.size() * sizeof(float));
+    state_ = Allocate(state_count_ * sizeof(float));
+    if (c.valid_len.has_value()) valid_len_ = Allocate(sizeof(int32_t));
+    if (c.mask.has_value()) mask_ = Allocate(c.mask->size() * sizeof(float));
+    out_ = Allocate(out_count_ * sizeof(uint16_t));
+    if (!in_place) {
+      new_conv_state_ = Allocate(conv_state_count_ * sizeof(float));
+      new_state_ = Allocate(state_count_ * sizeof(float));
+    }
+    workspace_ = Allocate(workspace_bytes_);
+  }
+
+  // Copies the inputs of `c`, fills the outputs with values no launch
+  // writes, and clears the workspace.
+  void Upload(const FusedCase& c) {
+    Copy(conv_proj_, c.conv_proj);
+    Copy(zba_proj_, c.zba_proj);
+    Copy(conv_state_, c.in.conv_state);
+    Copy(conv_weight_, c.in.conv_weight);
+    Copy(a_log_, c.in.a_log);
+    Copy(dt_bias_, c.in.dt_bias);
+    Copy(norm_weight_, c.in.norm_weight);
+    Copy(state_, c.in.state);
+    if (valid_len_ != nullptr) {
+      Copy(valid_len_, std::vector<int32_t>{c.valid_len.value()});
+    }
+    if (mask_ != nullptr) Copy(mask_, c.mask.value());
+    Copy(out_, std::vector<uint16_t>(out_count_, 0x3c00u));
+    if (!in_place_) {
+      Copy(new_conv_state_, std::vector<float>(conv_state_count_, 9.0f));
+      Copy(new_state_, std::vector<float>(state_count_, 9.0f));
+    }
+    EXPECT_EQ(cudaMemset(workspace_.get(), 0, workspace_bytes_), cudaSuccess);
+  }
+
+  cudaError_t Launch(cudaStream_t stream) const {
+    return LiteRtNvidiaLaunchFusedGatedDeltaBlockSplit(
+        &sp_, conv_proj_.get(), zba_proj_.get(),
+        static_cast<const float*>(conv_state_.get()),
+        static_cast<const float*>(conv_weight_.get()),
+        static_cast<const float*>(a_log_.get()),
+        static_cast<const float*>(dt_bias_.get()),
+        static_cast<const float*>(norm_weight_.get()),
+        static_cast<const float*>(state_.get()),
+        static_cast<const int32_t*>(valid_len_.get()),
+        static_cast<const float*>(mask_.get()), out_.get(), NewConvState(),
+        NewState(), workspace_.get(), stream);
+  }
+
+  // What the launches on the device have written, once they have finished.
+  FusedResults Download() const {
+    FusedResults results;
+    results.out = DownloadRaw<uint16_t>(out_.get(), out_count_);
+    results.conv_state = DownloadRaw<float>(NewConvState(), conv_state_count_);
+    results.state = DownloadRaw<float>(NewState(), state_count_);
+    results.workspace =
+        DownloadRaw<uint8_t>(workspace_.get(), workspace_bytes_);
+    return results;
+  }
+
+ private:
+  static CudaAllocation Allocate(size_t bytes) {
+    void* pointer = nullptr;
+    EXPECT_EQ(cudaMalloc(&pointer, bytes), cudaSuccess);
+    return CudaAllocation(pointer);
+  }
+
+  template <typename T>
+  static void Copy(const CudaAllocation& target, const std::vector<T>& host) {
+    EXPECT_EQ(cudaMemcpy(target.get(), host.data(), host.size() * sizeof(T),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+  }
+
+  float* NewConvState() const {
+    return static_cast<float*>(in_place_ ? conv_state_.get()
+                                         : new_conv_state_.get());
+  }
+  float* NewState() const {
+    return static_cast<float*>(in_place_ ? state_.get() : new_state_.get());
+  }
+
+  const LiteRtNvidiaFusedGatedDeltaBlockSplitParams sp_;
+  const bool in_place_;
+  const size_t out_count_;
+  const size_t conv_state_count_;
+  const size_t state_count_;
+  const size_t workspace_bytes_;
+  CudaAllocation conv_proj_;
+  CudaAllocation zba_proj_;
+  CudaAllocation conv_state_;
+  CudaAllocation conv_weight_;
+  CudaAllocation a_log_;
+  CudaAllocation dt_bias_;
+  CudaAllocation norm_weight_;
+  CudaAllocation state_;
+  CudaAllocation valid_len_;
+  CudaAllocation mask_;
+  CudaAllocation out_;
+  CudaAllocation new_conv_state_;
+  CudaAllocation new_state_;
+  CudaAllocation workspace_;
+};
+
+// The results of one launch of the case on buffers of its own, with the
+// kernels `rows_mode` picks.
+FusedResults RunFused(const LiteRtNvidiaFusedGatedDeltaBlockSplitParams& sp,
+                      const FusedCase& c, bool in_place, int32_t rows_mode) {
+  LiteRtNvidiaSetGatedDeltaBlockRowsKernelsForTest(rows_mode);
+  FusedDevice device(sp, c, in_place);
+  device.Upload(c);
+  EXPECT_EQ(device.Launch(/*stream=*/nullptr), cudaSuccess);
+  EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  return device.Download();
+}
+
+// The rows kernels give the bits of the kernels of a block per row, in the
+// outputs and in everything the kernels of a launch hand one another: chunks
+// of fewer rows than a segment, of a segment and a part of one, and of
+// several; every key_dim; value_dims under, of and over a block's threads;
+// 2 to 16 taps in either layout; tight and padded projections; no mask, a
+// right-padded one, one with holes, one that drops and one that keeps every
+// row, and a valid length with and without one; new states in place and not.
+TEST(FusedGatedDeltaBlockTest, RowsKernelsMatchPerRowKernelsBitForBit) {
+  const RestoreRowsKernels restore;
+  constexpr int kKeyDims[] = {64, 128, 256};
+  constexpr int kValueDims[] = {32, 96, 128, 160};
+  struct Shape {
+    int tokens, key_heads, value_heads, key_dim, value_dim, taps;
+    int channels_last;
+  };
+  std::vector<Shape> shapes;
+  for (const int tokens : {2, 17, 33, 64}) {
+    for (const int taps : {2, 4, 8, 16}) {
+      for (const int channels_last : {0, 1}) {
+        const int variant = static_cast<int>(shapes.size());
+        const int key_heads = 1 + variant % 2;
+        shapes.push_back({tokens, key_heads, key_heads * (1 + variant % 3),
+                          kKeyDims[variant % 3], kValueDims[variant % 4], taps,
+                          channels_last});
+      }
+    }
+  }
+  // A prefill chunk's rows.
+  shapes.push_back({1024, 1, 2, 64, 32, 4, 0});
+  shapes.push_back({1024, 2, 4, 128, 128, 4, 1});
+  shapes.push_back({1000, 1, 2, 256, 64, 3, 1});
+  const int shape_count = static_cast<int>(shapes.size());
+  for (int variant = 0; variant < shape_count; ++variant) {
+    const Shape& s = shapes[variant];
+    const bool padded = variant % 2 == 1;
+    const auto sp = MakeSplitParams(
+        s.tokens, s.key_heads, s.value_heads, s.key_dim, s.value_dim, s.taps,
+        /*silu=*/variant % 2 == 0 ? 1 : 0, s.channels_last,
+        /*sigmoid_gate=*/(variant / 2) % 2, /*conv_offset=*/padded ? 24 : 0,
+        /*conv_tail=*/padded ? 8 : 0, /*zba_offset=*/padded ? 40 : 0,
+        /*zba_tail=*/padded ? 12 : 0);
+    FusedCase c = RandomFusedCase(sp, 1000 + 10 * variant);
+    const int tokens = s.tokens;
+    switch (variant % 7) {
+      case 0:
+        break;
+      case 1:
+        c.valid_len = tokens / 2;
+        c.mask = RightPadded(tokens, tokens / 2);
+        break;
+      case 2:
+        c.valid_len = tokens - 1;
+        c.mask = RightPadded(tokens, tokens - 1);
+        (*c.mask)[0] = 0.0f;
+        (*c.mask)[tokens / 3] = 0.0f;
+        break;
+      case 3:
+        c.valid_len = 0;
+        c.mask = RightPadded(tokens, 0);
+        break;
+      case 4:
+        c.valid_len = tokens;
+        c.mask = RightPadded(tokens, tokens);
+        break;
+      case 5:
+        c.valid_len = 1;
+        c.mask = RightPadded(tokens, 1);
+        break;
+      default:
+        c.valid_len = tokens / 2;
+        break;
+    }
+    const bool in_place = (variant / 3) % 2 == 0;
+    SCOPED_TRACE(::testing::Message()
+                 << "tokens=" << tokens << " kh=" << s.key_heads
+                 << " vh=" << s.value_heads << " dk=" << s.key_dim
+                 << " dv=" << s.value_dim << " taps=" << s.taps
+                 << " cl=" << s.channels_last << " variant=" << variant
+                 << " in_place=" << in_place);
+    ASSERT_TRUE(LiteRtNvidiaFusedGatedDeltaBlockSplitSupports(&sp));
+    const FusedResults per_row = RunFused(sp, c, in_place, kRowsOff);
+    const FusedResults rows = RunFused(sp, c, in_place, kRowsOn);
+    const FusedResults chosen = RunFused(sp, c, in_place, kRowsAuto);
+    ASSERT_NO_FATAL_FAILURE(ExpectSameFusedResults(rows, per_row));
+    ASSERT_NO_FATAL_FAILURE(ExpectSameFusedResults(chosen, per_row));
+    // A launch that computes something: not the values Upload left.
+    EXPECT_NE(per_row.out, std::vector<uint16_t>(per_row.out.size(), 0x3c00u));
+  }
+}
+
+// With either kind of kernels a masked chunk's launch is three nodes of a
+// graph captured under either mode, and every replay gives the bits of the
+// same launch enqueued on a stream, for the inputs, valid length and mask
+// that the buffers hold at that replay.
+TEST(FusedGatedDeltaBlockTest, RowsKernelsCaptureAsThreeNodesAndReplay) {
+  const RestoreRowsKernels restore;
+  // A segment of rows and half of one.
+  const auto sp = MakeSplitParams(
+      /*tokens=*/48, /*kh=*/2, /*vh=*/4, /*dk=*/128, /*dv=*/128, /*taps=*/4,
+      /*silu=*/1, /*channels_last=*/1, /*sigmoid_gate=*/0,
+      /*conv_offset=*/16, /*conv_tail=*/8, /*zba_offset=*/8, /*zba_tail=*/12);
+  struct Replay {
+    uint32_t seed;
+    int32_t valid_len;
+    int32_t kept;
+  };
+  const Replay replays[] = {{1101, 19, 19}, {1111, 2, 0}, {1121, 48, 40}};
+  const auto make_case = [&sp](const Replay& r) {
+    FusedCase c = RandomFusedCase(sp, r.seed);
+    c.valid_len = r.valid_len;
+    c.mask = RightPadded(sp.block.tokens, r.kept);
+    return c;
+  };
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+            cudaSuccess);
+  for (const int32_t rows_mode : {kRowsOn, kRowsOff}) {
+    for (const cudaStreamCaptureMode capture_mode :
+         {cudaStreamCaptureModeThreadLocal, cudaStreamCaptureModeGlobal}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "rows_mode=" << rows_mode
+                   << " capture_mode=" << static_cast<int>(capture_mode));
+      LiteRtNvidiaSetGatedDeltaBlockRowsKernelsForTest(rows_mode);
+      FusedDevice device(sp, make_case(replays[0]), /*in_place=*/true);
+      ASSERT_EQ(cudaStreamBeginCapture(stream, capture_mode), cudaSuccess);
+      const cudaError_t launch_status = device.Launch(stream);
+      cudaGraph_t graph = nullptr;
+      ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+      ASSERT_EQ(launch_status, cudaSuccess);
+      size_t num_nodes = 0;
+      ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &num_nodes), cudaSuccess);
+      EXPECT_EQ(num_nodes, 3u);
+      cudaGraphExec_t exec = nullptr;
+      ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+      for (const Replay& r : replays) {
+        SCOPED_TRACE(::testing::Message() << "seed=" << r.seed);
+        const FusedCase c = make_case(r);
+        device.Upload(c);
+        ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        const FusedResults replayed = device.Download();
+        const FusedResults enqueued =
+            RunFused(sp, c, /*in_place=*/true, rows_mode);
+        ASSERT_NO_FATAL_FAILURE(ExpectSameFusedResults(replayed, enqueued));
+      }
+      EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+      EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+    }
+  }
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+// Microseconds per fused launch of a prefill chunk (all of its kernels),
+// enqueued back to back on a stream and replayed from a CUDA graph, with the
+// kernels of a block per row and with the rows kernels.
+// GATED_DELTA_BLOCK_BENCH_SHAPE=tokens,key_heads,value_heads,key_dim,
+// value_dim,taps sets the shape.
+TEST(FusedGatedDeltaBlockTest, TimesPrefillLaunches) {
+  if (std::getenv("GATED_DELTA_BLOCK_TIMING") == nullptr) {
+    GTEST_SKIP() << "Set GATED_DELTA_BLOCK_TIMING=1.";
+  }
+  const RestoreRowsKernels restore;
+  int tokens = 1024, key_heads = 8, value_heads = 16;
+  int key_dim = 128, value_dim = 128, taps = 4;
+  if (const char* text = std::getenv("GATED_DELTA_BLOCK_BENCH_SHAPE")) {
+    ASSERT_EQ(std::sscanf(text, "%d,%d,%d,%d,%d,%d", &tokens, &key_heads,
+                          &value_heads, &key_dim, &value_dim, &taps),
+              6)
+        << "GATED_DELTA_BLOCK_BENCH_SHAPE=tokens,key_heads,value_heads,"
+           "key_dim,value_dim,taps";
+  }
+  const auto sp = MakeSplitParams(
+      tokens, key_heads, value_heads, key_dim, value_dim, taps, /*silu=*/1,
+      /*channels_last=*/1, /*sigmoid_gate=*/0, /*conv_offset=*/0,
+      /*conv_tail=*/0, /*zba_offset=*/0, /*zba_tail=*/0);
+  ASSERT_TRUE(LiteRtNvidiaFusedGatedDeltaBlockSplitSupports(&sp));
+  const FusedCase c = RandomFusedCase(sp, 1201);
+  constexpr int kPasses = 3;
+  constexpr int kLaunches = 20;
+  constexpr int kGraphLaunches = 10;
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  cudaEvent_t start;
+  cudaEvent_t stop;
+  ASSERT_EQ(cudaEventCreate(&start), cudaSuccess);
+  ASSERT_EQ(cudaEventCreate(&stop), cudaSuccess);
+  for (const int32_t rows_mode : {kRowsOff, kRowsOn}) {
+    LiteRtNvidiaSetGatedDeltaBlockRowsKernelsForTest(rows_mode);
+    // The new states in buffers of their own: every launch does the same.
+    FusedDevice device(sp, c, /*in_place=*/false);
+    device.Upload(c);
+    float direct_ms = 0.0f;
+    for (int pass = 0; pass < kPasses; ++pass) {
+      ASSERT_EQ(cudaEventRecord(start, stream), cudaSuccess);
+      for (int i = 0; i < kLaunches; ++i) {
+        ASSERT_EQ(device.Launch(stream), cudaSuccess);
+      }
+      ASSERT_EQ(cudaEventRecord(stop, stream), cudaSuccess);
+      ASSERT_EQ(cudaEventSynchronize(stop), cudaSuccess);
+      float ms = 0.0f;
+      ASSERT_EQ(cudaEventElapsedTime(&ms, start, stop), cudaSuccess);
+      if (pass == 0 || ms < direct_ms) direct_ms = ms;
+    }
+    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal),
+              cudaSuccess);
+    cudaError_t capture_status = cudaSuccess;
+    for (int i = 0; i < kGraphLaunches && capture_status == cudaSuccess; ++i) {
+      capture_status = device.Launch(stream);
+    }
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+    ASSERT_EQ(capture_status, cudaSuccess);
+    cudaGraphExec_t exec = nullptr;
+    ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+    ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);  // warm-up
+    float graph_ms = 0.0f;
+    for (int pass = 0; pass < kPasses; ++pass) {
+      ASSERT_EQ(cudaEventRecord(start, stream), cudaSuccess);
+      for (int i = 0; i < kLaunches / kGraphLaunches; ++i) {
+        ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+      }
+      ASSERT_EQ(cudaEventRecord(stop, stream), cudaSuccess);
+      ASSERT_EQ(cudaEventSynchronize(stop), cudaSuccess);
+      float ms = 0.0f;
+      ASSERT_EQ(cudaEventElapsedTime(&ms, start, stop), cudaSuccess);
+      if (pass == 0 || ms < graph_ms) graph_ms = ms;
+    }
+    EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+    EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+    std::printf(
+        "gated_delta_block tokens=%d key_heads=%d value_heads=%d key_dim=%d "
+        "value_dim=%d taps=%d rows_kernels=%s: %.2f us per launch, %.2f us in "
+        "a graph\n",
+        tokens, key_heads, value_heads, key_dim, value_dim, taps,
+        rows_mode == kRowsOn ? "on" : "off", 1000.0f * direct_ms / kLaunches,
+        1000.0f * graph_ms / kLaunches);
+  }
+  EXPECT_EQ(cudaEventDestroy(start), cudaSuccess);
+  EXPECT_EQ(cudaEventDestroy(stop), cudaSuccess);
   EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
 
