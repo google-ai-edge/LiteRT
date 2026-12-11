@@ -1060,6 +1060,31 @@ cc_test(
     ],
 )
 
+# The kernels of INT2 mixture-of-experts weights against the INT4 kernels
+# over the same weights widened.
+cc_test(
+    name = "moe_int2_test",
+    srcs = ["moe_int2_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":gemma4_head_kernels",
+        ":moe_ext_reference",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
 # Host reference of the rotated_linear prologue kernel, zero CUDA dependency.
 cc_library(
     name = "rotated_linear_prologue_reference",

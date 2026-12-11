@@ -99,6 +99,93 @@ TEST(MoeExtReferenceTest, CenteredInt2GoldenVectorAndAllBytes) {
   }
 }
 
+// The weight the INT2 experts' kernels form from a code and its block's scale
+// has the bits of the widened nibble times that scale, for both mappings:
+// over the scales the compact format holds with a finite maximum (an FP16
+// maximum times a count of 255ths, as the kernels multiply them), zeros of
+// both signs, subnormals, negative scales and random FP32 ones. The centered
+// form doubles the scale, so it holds up to half the largest float, far past
+// any compact scale (at most the largest FP16 value).
+TEST(MoeExtReferenceTest, Int2WeightIsTheWidenedNibbleTimesTheScale) {
+  int nibble[2][4];
+  for (int centered = 0; centered < 2; ++centered) {
+    for (int code = 0; code < 4; ++code) {
+      const uint16_t widened =
+          ReencodeInt2ByteToInt4(static_cast<uint8_t>(code), centered != 0);
+      const uint8_t bytes[2] = {static_cast<uint8_t>(widened & 0xffu),
+                                static_cast<uint8_t>(widened >> 8)};
+      nibble[centered][code] = UnpackInt4(bytes, 0);
+    }
+  }
+  EXPECT_EQ(nibble[0][2], -2);
+  EXPECT_EQ(nibble[1][2], -3);
+  EXPECT_EQ(nibble[1][0], 1);
+
+  size_t checked = 0;
+  size_t mismatches = 0;
+  float first_scale = 0.0f;
+  const auto check = [&](float s) {
+    for (int centered = 0; centered < 2; ++centered) {
+      // Scales the identity is not about: not finite, or centered with a
+      // double that is not.
+      if (!std::isfinite(s) || (centered != 0 && !std::isfinite(s + s))) {
+        continue;
+      }
+      for (int code = 0; code < 4; ++code) {
+        const float got = Int2Weight(code, centered != 0, s);
+        const float want = static_cast<float>(nibble[centered][code]) * s;
+        ++checked;
+        if (FloatBits(got) != FloatBits(want) && mismatches++ == 0) {
+          first_scale = s;
+        }
+      }
+    }
+  };
+  const auto from_bits = [](uint32_t bits) {
+    float value = 0.0f;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+  };
+
+  // Compact scales: every FP16 maximum with the ends and the middle of the
+  // 255ths, and every count of 255ths for a spread of maxima.
+  float largest_compact = 0.0f;
+  for (uint32_t max_bits = 0; max_bits < 0x10000u; ++max_bits) {
+    const float row_max = HalfBitsToFloat(static_cast<uint16_t>(max_bits));
+    if (std::isfinite(row_max)) {
+      largest_compact = std::max(largest_compact, std::fabs(row_max));
+    }
+    const bool every_fraction = max_bits % 251 == 0;
+    for (int fraction = 0; fraction < 256; ++fraction) {
+      if (!every_fraction && fraction > 3 && fraction < 252 &&
+          fraction != 127 && fraction != 128) {
+        continue;
+      }
+      check(row_max * (1.0f / 255.0f) * static_cast<float>(fraction));
+    }
+  }
+  // Zeros, subnormals, the smallest and largest normal scales whose double
+  // is finite, of both signs.
+  for (uint32_t bits : {0x00000000u, 0x00000001u, 0x00000002u, 0x007fffffu,
+                        0x00800000u, 0x00800001u, 0x7effffffu, 0x7f000000u}) {
+    check(from_bits(bits));
+    check(from_bits(bits | 0x80000000u));
+  }
+  std::mt19937 rng(20261210);
+  for (int i = 0; i < 2000000; ++i) {
+    check(from_bits(static_cast<uint32_t>(rng())));
+  }
+  EXPECT_GT(checked, 10000000u);
+  EXPECT_EQ(mismatches, 0u) << "first at scale " << first_scale;
+
+  // Where the identity ends: the first float whose double is infinite, with
+  // the centered code whose nibble is 1.
+  const float past = from_bits(0x7f000001u);
+  EXPECT_NE(FloatBits(Int2Weight(0, /*centered=*/true, past)),
+            FloatBits(1.0f * past));
+  EXPECT_LT(largest_compact, 0.001f * past);
+}
+
 TEST(MoeExtReferenceTest, CenteredInt2WeightsEqualReencodedInt4BitForBit) {
   constexpr size_t kRows = 16;
   constexpr size_t kCols = 64;

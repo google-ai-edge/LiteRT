@@ -133,6 +133,15 @@ struct LiteRtNvidiaMoeArena {
   const float* hidden_rot_q2;
   const float* hidden_rot_q1;
   int32_t hidden_rot_d;
+  // The experts' weight codes: 0 or 4, INT4 nibbles (two per byte); 2, INT2
+  // crumbs (four per byte, least-significant first), the model file's bytes.
+  // INT2 experts take compact scales and device memory, and neither a fused
+  // norm nor a layer block.
+  int32_t weight_bits;
+  // INT2 only. The value of a crumb c is ((c ^ 2) << centered) - (2 +
+  // centered): 0, the two's-complement code q; 1, 2q + 1 (centered INT2,
+  // whose scales in the arena are half the model's).
+  int32_t centered;
 };
 
 // A loader's step from the model's order to an expert-major arena: copies
