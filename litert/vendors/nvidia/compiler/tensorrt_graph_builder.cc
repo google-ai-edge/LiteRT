@@ -5366,6 +5366,7 @@ class TensorRtGraphBuilder {
     LITERT_RETURN_IF_ERROR(FindQuantRegions(subgraph));
     LITERT_RETURN_IF_ERROR(FindMoeInputRotations(subgraph));
     LITERT_RETURN_IF_ERROR(FindHcInjectNormBlocks(subgraph));
+    CountSharedFcWeights(subgraph);
     FindFp32LogitsHead(subgraph, trtllm_head);
     FindFp32RouterLogits(subgraph);
     if (Fp16ActivationsEnabled() && Fp32RouterEnabled()) {
@@ -8178,7 +8179,7 @@ class TensorRtGraphBuilder {
   Expected<nvinfer1::ITensor*> AddCudaSubbyteGemvGroup(
       const Op& op, nvinfer1::ITensor* activation,
       nvinfer1::DataType compute_type, const NormFusion* norm = nullptr) {
-    if (!FuseGemvGroupsEnabled()) {
+    if (!FuseGemvGroupsEnabled() || HasExternalWeightReader(op.Inputs()[1])) {
       return AddCudaSubbyteGemvForSingleOp(op, activation, compute_type, norm);
     }
     LITERT_ASSIGN_OR_RETURN(auto first,
@@ -8214,7 +8215,8 @@ class TensorRtGraphBuilder {
           fused_gemv_outputs_.find(user.Get()) != fused_gemv_outputs_.end() ||
           gated.count(user.Get()) != 0 ||
           // A fused hyper-connection mix computes its own projections.
-          hc_mix_projections_.count(user.Get()) != 0) {
+          hc_mix_projections_.count(user.Get()) != 0 ||
+          HasExternalWeightReader(user.Inputs()[1])) {
         continue;
       }
       auto info = InspectSubbyteGemvWeights(user.Inputs()[1]);
@@ -20956,6 +20958,58 @@ class TensorRtGraphBuilder {
                  "Unsupported composite op during lowering");
   }
 
+  // Counts constant FC weight uses by buffer span across the partition so
+  // AddCudaSubbyteGemvGroup never fuses a weight that another op also reads
+  // (e.g. looped layers): the weight store keys launches by member tuple, so
+  // grouping a shared weight in one pass and running it alone in another would
+  // store the weight twice.
+  void CountSharedFcWeights(const Subgraph& subgraph) {
+    fc_weight_span_uses_.clear();
+    size_t shared_subbyte_tensors = 0;
+    std::unordered_set<LiteRtTensor> counted_tensors;
+    for (const auto& op : subgraph.Ops()) {
+      if (op.Code() != kLiteRtOpCodeTflFullyConnected ||
+          op_order_.count(op.Get()) == 0 || op.Inputs().size() < 2) {
+        continue;
+      }
+      const Tensor weights = op.Inputs()[1];
+      if (!weights.HasWeights()) continue;
+      const auto bytes = weights.Weights().Bytes();
+      if (!bytes.empty()) {
+        ++fc_weight_span_uses_[{bytes.data(), bytes.size()}];
+      }
+      const auto elem = weights.ElementType();
+      if ((elem == litert::ElementType::Int8 ||
+           elem == litert::ElementType::Int4 ||
+           elem == litert::ElementType::Int2) &&
+          weights.Uses().size() > 1 &&
+          counted_tensors.insert(weights.Get()).second) {
+        ++shared_subbyte_tensors;
+      }
+    }
+    if (shared_subbyte_tensors > 0) {
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA TensorRT-RTX shared subbyte FC weights: %zu tensors "
+                 "excluded from GEMV grouping",
+                 shared_subbyte_tensors);
+    }
+  }
+
+  bool HasExternalWeightReader(const Tensor& weights) const {
+    if (weights.Uses().size() > 1) {
+      return true;
+    }
+    if (!weights.HasWeights()) {
+      return false;
+    }
+    const auto bytes = weights.Weights().Bytes();
+    if (bytes.empty()) {
+      return false;
+    }
+    const auto it = fc_weight_span_uses_.find({bytes.data(), bytes.size()});
+    return it != fc_weight_span_uses_.end() && it->second > 1;
+  }
+
   // Matches sigmoid-routed MoE router chains:
   //   FC(x, FP32 const W) -> LOGISTIC -> [+ FP32 const bias] -> TOPK_V2
   //   -> GATHER(FP32 const bias) / SUB / SUM / MAXIMUM / DIV / MUL / RESHAPE
@@ -21473,6 +21527,9 @@ class TensorRtGraphBuilder {
   // awaiting their owning op (see AddCudaSubbyteGemvGroup).
   std::unordered_map<LiteRtOp, size_t> op_order_;
   std::unordered_map<LiteRtOp, nvinfer1::ITensor*> fused_gemv_outputs_;
+  // Constant FC weight use counts by (data, size) span (see
+  // CountSharedFcWeights / AddCudaSubbyteGemvGroup).
+  std::map<std::pair<const uint8_t*, size_t>, size_t> fc_weight_span_uses_;
   // Ops of the chains kept in FP32 (FindFp32RouterChains) and the chains'
   // FP32 values; tensor_map_ keeps the BF16 value for every other reader.
   std::unordered_set<LiteRtOp> fp32_chain_ops_;

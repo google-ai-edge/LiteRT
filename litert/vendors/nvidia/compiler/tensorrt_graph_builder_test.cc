@@ -10131,3 +10131,274 @@ TEST(TensorRtGraphBuilderTest, Fp32RouterChainPreservesTopKOrderAndWeights) {
         << "i=" << i;
   }
 }
+
+TEST(TensorRtGraphBuilderTest,
+     LoopedSharedWeightsSkipGemvGroupToAvoidWeightStoreDuplication) {
+  ScopedTestEnv gemv_env("LITERT_NVIDIA_TENSORRT_PREDEQUANTIZE_FC_WEIGHTS",
+                         "cuda_gemv");
+  ScopedTestEnv fuse_env("LITERT_NVIDIA_TENSORRT_FUSE_GEMV_GROUPS", "1");
+  constexpr int32_t kIn = 256;
+  constexpr int32_t kOut = 64;
+  constexpr size_t kWeightBytes = static_cast<size_t>(kOut) * kIn;
+
+  auto fill_int8 = [](size_t count, uint32_t seed) {
+    std::vector<int8_t> values(count);
+    uint32_t state = seed;
+    for (auto& v : values) {
+      state = state * 1664525u + 1013904223u;
+      v = static_cast<int8_t>(state >> 24);
+    }
+    return values;
+  };
+  auto fill_scales = [](int32_t count, float base) {
+    std::vector<float> scales(count);
+    for (int32_t i = 0; i < count; ++i) {
+      scales[i] = base * (1.0f + 0.125f * static_cast<float>(i % 7));
+    }
+    return scales;
+  };
+
+  const auto w_sa = fill_int8(kWeightBytes, 111u);
+  const auto w_sb = fill_int8(kWeightBytes, 222u);
+  const auto w_ua = fill_int8(kWeightBytes, 333u);
+  const auto w_ub = fill_int8(kWeightBytes, 444u);
+  const auto s_sa = fill_scales(kOut, 0.0009765625f);
+  const auto s_sb = fill_scales(kOut, 0.00146484375f);
+  const auto s_ua = fill_scales(kOut, 0.000732421875f);
+  const auto s_ub = fill_scales(kOut, 0.001220703125f);
+
+  auto build_looped_model = [&](const uint8_t* ptr_sa, const uint8_t* ptr_sb,
+                                const uint8_t* ptr_ua, const uint8_t* ptr_ub) {
+    LiteRtModelT model;
+    auto& sg = model.EmplaceSubgraph();
+    const auto add_tensor = [&](const char* name, LiteRtElementType type,
+                                std::vector<int32_t> dims) -> LiteRtTensorT& {
+      auto& t = sg.EmplaceTensor();
+      t.SetName(name);
+      t.SetType(MakeRankedTensorType(type, std::move(dims)));
+      return t;
+    };
+    const auto add_int8 =
+        [&](const char* name, const uint8_t* ptr,
+            const std::vector<float>& scales) -> LiteRtTensorT& {
+      auto& t = add_tensor(name, kLiteRtElementTypeInt8, {kOut, kIn});
+      SetWeightsFromUnownedBuffer(
+          t.Weights(), litert::BufferRef<uint8_t>(ptr, kWeightBytes));
+      t.SetQarams(MakePerChannelQuantization(
+          scales, std::vector<int64_t>(scales.size(), 0), /*quantized_dim=*/0,
+          t));
+      return t;
+    };
+    const auto add_fc = [&](LiteRtTensorT& in, LiteRtTensorT& w,
+                            const char* name) -> LiteRtTensorT& {
+      auto& out = add_tensor(name, kLiteRtElementTypeFloat32, {1, 1, kOut});
+      auto& op = sg.EmplaceOp();
+      op.SetOpCode(kLiteRtOpCodeTflFullyConnected);
+      tflite::FullyConnectedOptionsT fc_options;
+      fc_options.keep_num_dims = true;
+      fc_options.fused_activation_function =
+          tflite::ActivationFunctionType_NONE;
+      tflite::BuiltinOptionsUnion options;
+      options.Set(std::move(fc_options));
+      litert::internal::SetTflOptions(op, std::move(options));
+      litert::internal::AttachInput(&in, op);
+      litert::internal::AttachInput(&w, op);
+      litert::internal::AttachOutput(&out, op);
+      return out;
+    };
+    const auto add_sum = [&](LiteRtTensorT& a, LiteRtTensorT& b,
+                             const char* name) -> LiteRtTensorT& {
+      auto& out = add_tensor(name, kLiteRtElementTypeFloat32, {1, 1, kOut});
+      auto& op = sg.EmplaceOp();
+      op.SetOpCode(kLiteRtOpCodeTflAdd);
+      tflite::AddOptionsT add_opts;
+      add_opts.fused_activation_function = tflite::ActivationFunctionType_NONE;
+      tflite::BuiltinOptionsUnion u;
+      u.Set(std::move(add_opts));
+      litert::internal::SetTflOptions(op, std::move(u));
+      litert::internal::AttachInput(&a, op);
+      litert::internal::AttachInput(&b, op);
+      litert::internal::AttachOutput(&out, op);
+      return out;
+    };
+
+    auto& x0 = add_tensor("x0", kLiteRtElementTypeFloat32, {1, 1, kIn});
+    auto& x1 = add_tensor("x1", kLiteRtElementTypeFloat32, {1, 1, kIn});
+    auto& x2 = add_tensor("x2", kLiteRtElementTypeFloat32, {1, 1, kIn});
+    auto& x3 = add_tensor("x3", kLiteRtElementTypeFloat32, {1, 1, kIn});
+    sg.Inputs().push_back(&x0);
+    sg.Inputs().push_back(&x1);
+    sg.Inputs().push_back(&x2);
+    sg.Inputs().push_back(&x3);
+
+    auto& t_sa = add_int8("w_sa", ptr_sa, s_sa);
+    auto& t_sb = add_int8("w_sb", ptr_sb, s_sb);
+    auto& t_ua = add_int8("w_ua", ptr_ua, s_ua);
+    auto& t_ub = add_int8("w_ub", ptr_ub, s_ub);
+
+    // Pass 0: w_sa and w_sb share x0; Pass 1: same weights on x1 and x2.
+    auto& p0_a = add_fc(x0, t_sa, "p0_a");
+    auto& p0_b = add_fc(x0, t_sb, "p0_b");
+    auto& p1_a = add_fc(x1, t_sa, "p1_a");
+    auto& p1_b = add_fc(x2, t_sb, "p1_b");
+    // Single-use pair on x3 must still fuse into one GEMV group.
+    auto& u_a = add_fc(x3, t_ua, "u_a");
+    auto& u_b = add_fc(x3, t_ub, "u_b");
+
+    auto& out_a = add_sum(p0_a, p1_a, "out_a");
+    auto& out_b = add_sum(p0_b, p1_b, "out_b");
+    auto& out_u = add_sum(u_a, u_b, "out_u");
+    sg.Outputs().push_back(&out_a);
+    sg.Outputs().push_back(&out_b);
+    sg.Outputs().push_back(&out_u);
+    return model;
+  };
+
+  LiteRtModelT model =
+      build_looped_model(reinterpret_cast<const uint8_t*>(w_sa.data()),
+                         reinterpret_cast<const uint8_t*>(w_sb.data()),
+                         reinterpret_cast<const uint8_t*>(w_ua.data()),
+                         reinterpret_cast<const uint8_t*>(w_ub.data()));
+  auto built = litert::nvidia::BuildTensorRtEngine(
+      litert::compiler::Subgraph(LrtGetCompilerContext(), &model.Subgraph(0)));
+  ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+
+  // Exactly 1 grouped launch for the single-use (w_ua, w_ub) pair on x3, and
+  // 4 ungrouped launches for the 4 uses of shared weights (w_sa, w_sb).
+  const std::string layers = EngineLayers(*built);
+  const std::string kGemvPrefix = "cuda_subbyte_gemv_";
+  const std::string kGroupPrefix = "cuda_subbyte_gemv_group_";
+  const std::string kSlicePrefix = "cuda_subbyte_gemv_slice";
+  size_t group_layers = 0;
+  size_t single_layers = 0;
+  for (size_t at = layers.find(kGemvPrefix); at != std::string::npos;
+       at = layers.find(kGemvPrefix, at + 1)) {
+    if (layers.compare(at, kGroupPrefix.size(), kGroupPrefix) == 0) {
+      ++group_layers;
+    } else if (layers.compare(at, kSlicePrefix.size(), kSlicePrefix) != 0) {
+      ++single_layers;
+    }
+  }
+  EXPECT_EQ(group_layers, 1u) << layers;
+  EXPECT_EQ(single_layers, 4u) << layers;
+
+  // Execute and verify outputs against FP64 reference.
+  std::vector<float> x0_v(kIn), x1_v(kIn), x2_v(kIn), x3_v(kIn);
+  for (int i = 0; i < kIn; ++i) {
+    x0_v[i] = 0.0625f * static_cast<float>((i % 13) - 6);
+    x1_v[i] = 0.0625f * static_cast<float>(((i * 3) % 13) - 6);
+    x2_v[i] = 0.0625f * static_cast<float>(((i * 5) % 13) - 6);
+    x3_v[i] = 0.0625f * static_cast<float>(((i * 7) % 13) - 6);
+  }
+  litert::nvidia::TensorRtLogger logger;
+  std::unique_ptr<nvinfer1::IRuntime> runtime(
+      nvinfer1::createInferRuntime(logger));
+  std::unique_ptr<nvinfer1::ICudaEngine> engine(runtime->deserializeCudaEngine(
+      built->engine.data(), built->engine.size()));
+  ASSERT_NE(engine, nullptr);
+  std::unique_ptr<nvinfer1::IExecutionContext> ctx(
+      engine->createExecutionContext());
+  ASSERT_NE(ctx, nullptr);
+  auto upload = [](const std::vector<float>& v) {
+    void* p = nullptr;
+    EXPECT_EQ(cudaMalloc(&p, v.size() * sizeof(float)), cudaSuccess);
+    EXPECT_EQ(cudaMemcpy(p, v.data(), v.size() * sizeof(float),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    return p;
+  };
+  void* d_in[4] = {upload(x0_v), upload(x1_v), upload(x2_v), upload(x3_v)};
+  void* d_out[3] = {nullptr, nullptr, nullptr};
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_TRUE(ctx->setTensorAddress(built->input_names[i].c_str(), d_in[i]));
+  }
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_EQ(cudaMalloc(&d_out[i], kOut * sizeof(float)), cudaSuccess);
+    ASSERT_TRUE(
+        ctx->setTensorAddress(built->output_names[i].c_str(), d_out[i]));
+  }
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  ASSERT_TRUE(ctx->enqueueV3(stream));
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  std::vector<float> got[3];
+  for (int i = 0; i < 3; ++i) {
+    got[i].resize(kOut);
+    ASSERT_EQ(cudaMemcpy(got[i].data(), d_out[i], kOut * sizeof(float),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+  }
+  cudaStreamDestroy(stream);
+  for (void* p : d_in) cudaFree(p);
+  for (void* p : d_out) cudaFree(p);
+
+  auto dot_fc = [&](const std::vector<float>& x, const std::vector<int8_t>& w,
+                    const std::vector<float>& s, int32_t r) {
+    double acc = 0.0;
+    for (int32_t c = 0; c < kIn; ++c) {
+      acc += x[c] * w[static_cast<size_t>(r) * kIn + c];
+    }
+    return acc * s[r];
+  };
+  for (int32_t r = 0; r < kOut; ++r) {
+    const double exp_a =
+        dot_fc(x0_v, w_sa, s_sa, r) + dot_fc(x1_v, w_sa, s_sa, r);
+    const double exp_b =
+        dot_fc(x0_v, w_sb, s_sb, r) + dot_fc(x2_v, w_sb, s_sb, r);
+    const double exp_u =
+        dot_fc(x3_v, w_ua, s_ua, r) + dot_fc(x3_v, w_ub, s_ub, r);
+    EXPECT_NEAR(got[0][r], exp_a, 0.03 * std::fabs(exp_a) + 1e-2)
+        << "a r=" << r;
+    EXPECT_NEAR(got[1][r], exp_b, 0.03 * std::fabs(exp_b) + 1e-2)
+        << "b r=" << r;
+    EXPECT_NEAR(got[2][r], exp_u, 0.03 * std::fabs(exp_u) + 1e-2)
+        << "u r=" << r;
+  }
+
+#ifndef _WIN32
+  if (litert::nvidia::TensorRtWeightHoldersSupported()) {
+    constexpr uint64_t kGranule = 2u << 20;
+    constexpr uint64_t kOff0 = 4096;
+    const uint64_t off1 = kOff0 + kWeightBytes + 4096;
+    const uint64_t off2 = off1 + kWeightBytes + 4096;
+    const uint64_t off3 = off2 + kWeightBytes + 4096;
+    std::vector<uint8_t> file_bytes(off3 + kWeightBytes + 256, 0);
+    std::memcpy(file_bytes.data() + kOff0, w_sa.data(), kWeightBytes);
+    std::memcpy(file_bytes.data() + off1, w_sb.data(), kWeightBytes);
+    std::memcpy(file_bytes.data() + off2, w_ua.data(), kWeightBytes);
+    std::memcpy(file_bytes.data() + off3, w_ub.data(), kWeightBytes);
+
+    const std::string path =
+        testing::TempDir() + "/looped_shared_weights_store.bin";
+    const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(write(fd, file_bytes.data(), file_bytes.size()),
+              static_cast<ssize_t>(file_bytes.size()));
+    auto* mapping = static_cast<const uint8_t*>(mmap(nullptr, file_bytes.size(),
+                                                     PROT_READ | PROT_WRITE,
+                                                     MAP_PRIVATE, fd, 0));
+    close(fd);
+    ASSERT_NE(mapping, MAP_FAILED);
+
+    auto store = litert::nvidia::TensorRtWeightStoreBuilder::Create(
+        path, kGranule, /*segment_bytes=*/kGranule);
+    ASSERT_TRUE(store.HasValue()) << store.Error().Message();
+    LiteRtModelT store_model = build_looped_model(
+        mapping + kOff0, mapping + off1, mapping + off2, mapping + off3);
+    auto store_built = litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(),
+                                   &store_model.Subgraph(0)),
+        {}, store->get());
+    ASSERT_TRUE(store_built.HasValue()) << store_built.Error().Message();
+    (*store)->EndPartition();
+
+    ASSERT_EQ((*store)->segments().size(), 1u);
+    // Exactly 4 pieces (one per unique weight) instead of 6 (grouped + single).
+    EXPECT_EQ((*store)->segments()[0].pieces.size(), 4u);
+    EXPECT_LE((*store)->segments()[0].size, 4u * kWeightBytes + 4096u);
+
+    munmap(const_cast<uint8_t*>(mapping), file_bytes.size());
+    unlink(path.c_str());
+  }
+#endif
+}
