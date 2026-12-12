@@ -25,23 +25,13 @@
 #include "absl/types/span.h"  // from @com_google_absl
 #include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
+#include "ml_drift_delegate/tflite/ir_model_builder_helper.h"
 #include "ml_drift_delegate/tflite/support/support_aux.h"
 #include "tflite/c/common.h"
 #include "tflite/kernels/kernel_util.h"
 
 namespace litert::ml_drift::ir {
 namespace {
-
-// True if every dimension except the last is 1, i.e. the tensor holds one value
-// per channel and broadcasts across all spatial dimensions: [C], [1,C], [1,1,C]
-// or [1,1,1,C].
-bool IsPerChannelShape(const TfLiteIntArray& dims) {
-  if (dims.size == 0) return false;
-  for (int i = 0; i + 1 < dims.size; ++i) {
-    if (dims.data[i] != 1) return false;
-  }
-  return true;
-}
 
 std::string ShapeToString(const TfLiteIntArray& dims) {
   return absl::StrCat(
@@ -110,9 +100,11 @@ bool IsPReLUSupported(const TfLiteContext* absl_nonnull context,
     return false;
   }
 
-  // Check dimensions.
-  if (!CheckTensorDims(input, 1, 4, "inputs[0]", *error)) return false;
-  if (!CheckTensorDims(output, 1, 4, "outputs[0]", *error)) return false;
+  // Check dimensions. Rank 1 is excluded: ExtractTensorShape maps a 1-D
+  // tensor's length to the batch dimension, so ML Drift would see a single
+  // channel and the per-channel alpha would be applied incorrectly.
+  if (!CheckTensorDims(input, 2, 4, "inputs[0]", *error)) return false;
+  if (!CheckTensorDims(output, 2, 4, "outputs[0]", *error)) return false;
 
   // Input and output shapes must be equal.
   if (!::tflite::HaveSameShapes(&input, &output)) {
@@ -123,7 +115,9 @@ bool IsPReLUSupported(const TfLiteContext* absl_nonnull context,
   const int input_dims_size = input.dims->size;
   const int input_channels = input.dims->data[input_dims_size - 1];
 
-  if (IsPerChannelShape(*alpha.dims)) {
+  // Per-channel alpha: [C], [1,C], [1,1,C] or [1,1,1,C]. ConvertPrelu uses the
+  // same IsLinearConvertible() check to pick the Linear representation.
+  if (IsLinearConvertible(alpha.dims)) {
     const int alpha_channels = alpha.dims->data[alpha.dims->size - 1];
     if (alpha_channels != input_channels) {
       *error = absl::StrCat(
@@ -139,6 +133,12 @@ bool IsPReLUSupported(const TfLiteContext* absl_nonnull context,
       return false;
     }
   } else {
+    // A rank-4 alpha must have batch 1, as PopulateTensor(HWC) requires.
+    if (alpha.dims->size == 4 && alpha.dims->data[0] != 1) {
+      *error = absl::StrCat("Alpha batch must be 1, got alpha shape ",
+                            ShapeToString(*alpha.dims), ".");
+      return false;
+    }
     auto get_input_hwc = [](const TfLiteIntArray* dims) -> std::array<int, 3> {
       const int size = dims->size;
       if (size == 0) return {1, 1, 1};
