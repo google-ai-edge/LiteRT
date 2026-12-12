@@ -36,7 +36,7 @@ void ReadAccelerationConfig(
       curr_config_line.erase(
           curr_config_line.begin(),
           std::find_if_not(curr_config_line.begin(), curr_config_line.end(),
-                           [](int ch) { return std::isspace(ch); }));
+                           [](unsigned char ch) { return std::isspace(ch); }));
       // skipping comments and empty lines.
       if (curr_config_line.empty() || curr_config_line.at(0) == '#') {
         continue;
