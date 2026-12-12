@@ -2354,19 +2354,20 @@ std::optional<GatedDeltaUpdateOp> ParseGatedDeltaUpdate(const Op& op) {
   return result;
 }
 
-// odml.short_conv_step(x [1, n, C], state [1, C, L - 1], weight [C, 1, L][,
-// valid length int32]) -> (y [1, n, C], state'): the causal depthwise
-// convolution of a Gated DeltaNet layer, attributes conv_L_cache (L),
-// use_silu and is_gated (unsupported), see trtllm/gated_delta.h. The exporter
-// now lays state and weight out channels-last, [1, L - 1, C] and [1, L, C]
-// (params.channels_last): the weight's shape tells which.
+// odml.short_conv_step(x [1, n, C], state [1, C, L - 1], weight [C, 1, L]
+// [, dyn_weight [1, n, H * L]][, valid length int32]) -> (y [1, n, C], state'):
+// causal depthwise convolution, attributes conv_L_cache (L), use_silu,
+// is_gated (unsupported), channels_last, optional residual_scale (> 0), and
+// optional num_heads (> 0, divides C, enables lag-indexed dyn_weight); see
+// trtllm/gated_delta.h. With channels_last, state is [1, L - 1, C] and weight
+// is [1, L, C].
 struct ShortConvStepOp {
   LiteRtNvidiaShortConvParams params{};
   bool has_valid_len = false;
 };
 
 std::optional<ShortConvStepOp> ParseShortConvStep(const Op& op) {
-  if ((op.Inputs().size() != 3 && op.Inputs().size() != 4) ||
+  if (op.Inputs().size() < 3 || op.Inputs().size() > 5 ||
       op.Outputs().size() != 2) {
     return std::nullopt;
   }
@@ -2376,7 +2377,7 @@ std::optional<ShortConvStepOp> ParseShortConvStep(const Op& op) {
     return std::nullopt;
   }
   const auto& map = options.attributes_map.value();
-  if (map["conv_L_cache"].IsNull()) {
+  if (map["conv_L_cache"].IsNull() || !map["conv_L_cache"].IsIntOrUint()) {
     return std::nullopt;
   }
   const int32_t taps = map["conv_L_cache"].AsInt32();
@@ -2406,6 +2407,18 @@ std::optional<ShortConvStepOp> ParseShortConvStep(const Op& op) {
     }
     return std::nullopt;
   };
+  const auto keys = map.Keys();
+  for (size_t i = 0; i < keys.size(); ++i) {
+    const char* key = keys[i].AsKey();
+    if (std::strcmp(key, "conv_L_cache") != 0 &&
+        std::strcmp(key, "is_gated") != 0 &&
+        std::strcmp(key, "use_silu") != 0 &&
+        std::strcmp(key, "channels_last") != 0 &&
+        std::strcmp(key, "residual_scale") != 0 &&
+        std::strcmp(key, "num_heads") != 0) {
+      return refuse("it has an unrecognized attribute");
+    }
+  }
   // What an absent attribute says: a channels-last export follows the
   // exporter, which writes is_gated only when false and use_silu only when
   // true; the channels-first ones had the SiLU and no gate.
@@ -2419,6 +2432,34 @@ std::optional<ShortConvStepOp> ParseShortConvStep(const Op& op) {
   if (channels_last && !map["channels_last"].IsNull() &&
       !map["channels_last"].AsBool()) {
     return refuse("its attribute says channels-first");
+  }
+  float residual_scale = 0.0f;
+  const auto res_ref = map["residual_scale"];
+  if (!res_ref.IsNull()) {
+    if (!res_ref.IsNumeric()) {
+      return refuse("its residual_scale attribute is not numeric");
+    }
+    residual_scale = res_ref.AsFloat();
+    if (!std::isfinite(residual_scale) || residual_scale <= 0.0f) {
+      return refuse("its residual_scale attribute is not finite and positive");
+    }
+  }
+  int32_t num_heads = 0;
+  const auto heads_ref = map["num_heads"];
+  if (!heads_ref.IsNull()) {
+    if (!heads_ref.IsIntOrUint()) {
+      return refuse("its num_heads attribute is not an integer");
+    }
+    const int64_t h = heads_ref.AsInt64();
+    if (h <= 0 || h > channels || channels % h != 0) {
+      return refuse("its num_heads attribute does not divide channels");
+    }
+    num_heads = static_cast<int32_t>(h);
+  }
+  const size_t min_inputs = num_heads > 0 ? 4 : 3;
+  const size_t max_inputs = min_inputs + 1;
+  if (op.Inputs().size() < min_inputs || op.Inputs().size() > max_inputs) {
+    return refuse("its input count does not match its static/dynamic form");
   }
   if (channels_last
           ? !TensorHasShape(op.Inputs()[1], {1, taps - 1, channels})
@@ -2439,17 +2480,32 @@ std::optional<ShortConvStepOp> ParseShortConvStep(const Op& op) {
   if (!TensorHasShape(op.Outputs()[0], {1, tokens, channels})) {
     return refuse("its output is not shaped like its input");
   }
+  if (num_heads > 0) {
+    const int64_t dyn_width = static_cast<int64_t>(num_heads) * taps;
+    if (dyn_width > std::numeric_limits<int32_t>::max()) {
+      return refuse("its dynamic weight width overflows int32");
+    }
+    const Tensor dyn = op.Inputs()[3];
+    auto dyn_ok = IsStaticFloatTensor(dyn);
+    if (!dyn_ok || !*dyn_ok || dyn.HasWeights() ||
+        !TensorHasShape(dyn, {1, tokens, static_cast<int32_t>(dyn_width)})) {
+      return refuse("its dynamic weight is not [1, tokens, num_heads * taps]");
+    }
+  }
   ShortConvStepOp result;
-  result.params = {channels, tokens, taps, silu ? 1 : 0, channels_last ? 1 : 0};
-  if (op.Inputs().size() == 4) {
-    auto type = op.Inputs()[3].RankedTensorType();
+  result.params = {
+      channels,       tokens,   taps, silu ? 1 : 0, channels_last ? 1 : 0,
+      residual_scale, num_heads};
+  if (op.Inputs().size() == max_inputs) {
+    const Tensor valid_tensor = op.Inputs()[max_inputs - 1];
+    auto type = valid_tensor.RankedTensorType();
     int64_t count = 1;
     if (type) {
       for (int32_t d : type->Layout().Dimensions()) count *= d;
     }
     if (!type || count != 1 ||
-        op.Inputs()[3].ElementType() != litert::ElementType::Int32 ||
-        op.Inputs()[3].HasWeights()) {
+        valid_tensor.ElementType() != litert::ElementType::Int32 ||
+        valid_tensor.HasWeights()) {
       return refuse("its valid length is not one runtime INT32");
     }
     result.has_valid_len = true;
@@ -15683,6 +15739,8 @@ class TensorRtGraphBuilder {
     if (!conv || conv->Outputs()[0].Uses().size() != 3) return std::nullopt;
     const auto conv_parsed = ParseShortConvStep(*conv);
     if (!conv_parsed || conv_parsed->params.channels_last != 0 ||
+        conv_parsed->params.residual_scale != 0.0f ||
+        conv_parsed->params.num_heads != 0 ||
         conv_parsed->params.channels != channels ||
         conv_parsed->params.tokens != p.tokens) {
       return std::nullopt;
@@ -16801,7 +16859,9 @@ class TensorRtGraphBuilder {
                                            std::vector<LiteRtOp>& members,
                                            LiteRtOp& anchor) {
     const auto parsed = ParseShortConvStep(conv);
-    if (!parsed || parsed->has_valid_len || parsed->params.channels_last != 0) {
+    if (!parsed || parsed->has_valid_len || parsed->params.channels_last != 0 ||
+        parsed->params.residual_scale != 0.0f ||
+        parsed->params.num_heads != 0) {
       return std::nullopt;
     }
     PleTailBlock block;
@@ -17191,8 +17251,16 @@ class TensorRtGraphBuilder {
             "short_conv_weight_" + std::to_string(op.Inputs()[2].TensorIndex()),
             nvinfer1::DataType::kFLOAT));
     std::vector<nvinfer1::ITensor*> inputs = {x, state, weight};
+    if (p.num_heads > 0) {
+      LITERT_ASSIGN_OR_RETURN(auto* dyn_weight, GetTensor(op.Inputs()[3]));
+      LITERT_ASSIGN_OR_RETURN(
+          dyn_weight, AddCastTensor(dyn_weight, nvinfer1::DataType::kFLOAT));
+      inputs.push_back(dyn_weight);
+    }
     if (parsed->has_valid_len) {
-      LITERT_ASSIGN_OR_RETURN(auto* valid_len, GetTensor(op.Inputs()[3]));
+      const size_t valid_len_index = p.num_heads > 0 ? 4 : 3;
+      LITERT_ASSIGN_OR_RETURN(auto* valid_len,
+                              GetTensor(op.Inputs()[valid_len_index]));
       if (valid_len->getType() != nvinfer1::DataType::kINT32) {
         return Error(kLiteRtStatusErrorUnsupported,
                      "short_conv_step valid length must be int32");
@@ -17200,7 +17268,8 @@ class TensorRtGraphBuilder {
       inputs.push_back(valid_len);
     }
     TrtPtr<nvinfer1::IPluginV3> plugin(CreateShortConvPlugin(
-        p.channels, p.taps, p.silu != 0, parsed->has_valid_len, channels_last));
+        p.channels, p.taps, p.silu != 0, parsed->has_valid_len, channels_last,
+        p.residual_scale, p.num_heads));
     if (!plugin) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to create the short_conv_step plugin");
@@ -17219,9 +17288,11 @@ class TensorRtGraphBuilder {
     if (channels_last) {
       LITERT_LOG(LITERT_INFO,
                  "NVIDIA TensorRT-RTX short convolution: %d rows, %d channels, "
-                 "%d taps, channels-last state%s%s",
+                 "%d taps, channels-last state%s%s, residual_scale=%.6g, "
+                 "num_heads=%d",
                  p.tokens, p.channels, p.taps, p.silu != 0 ? ", SiLU" : "",
-                 parsed->has_valid_len ? ", valid length" : "");
+                 parsed->has_valid_len ? ", valid length" : "",
+                 p.residual_scale, p.num_heads);
     }
     return SetStatefulPluginOutputs(op, op.Inputs()[1], state, layer, name);
   }
@@ -17361,7 +17432,11 @@ class TensorRtGraphBuilder {
         continue;
       }
       const auto conv_parsed = ParseShortConvStep(*conv);
-      if (!conv_parsed.has_value()) continue;
+      if (!conv_parsed.has_value() ||
+          conv_parsed->params.residual_scale != 0.0f ||
+          conv_parsed->params.num_heads != 0) {
+        continue;
+      }
       const auto& bp = block_parsed->params;
       const auto& cp = conv_parsed->params;
       const int64_t expected_channels =

@@ -241,6 +241,66 @@ TEST(ShortConvPluginTest, AnEngineKeepsTheLayoutAndOneBuiltBeforeHasTheFirst) {
   EXPECT_EQ(Field(Fields(old.get()), 2), 1);
 }
 
+TEST(ShortConvPluginTest, SerializesResidualScaleAndDynamicHeadsCompatibly) {
+  auto* creator = Creator("LiteRtNvidiaShortConv");
+  ASSERT_NE(creator, nullptr);
+
+  // Static with residual_scale: 5 serialized fields, 3 or 4 inputs.
+  const std::unique_ptr<nvinfer1::IPluginV3> stat(CreateShortConvPlugin(
+      /*channels=*/1024, /*taps=*/4, /*silu=*/false, /*has_valid_len=*/false,
+      /*channels_last=*/true, /*residual_scale=*/0.4472136f, /*num_heads=*/0));
+  ASSERT_NE(stat, nullptr);
+  const nvinfer1::PluginFieldCollection* stat_fields = Fields(stat.get());
+  ASSERT_EQ(stat_fields->nbFields, 5);
+  EXPECT_STREQ(stat_fields->fields[4].name, "residual_scale_bits");
+  EXPECT_EQ(Field(stat_fields, 4), Bits(0.4472136f));
+  const std::unique_ptr<nvinfer1::IPluginV3> stat_copy(creator->createPlugin(
+      "stat_copy", stat_fields, nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_NE(stat_copy, nullptr);
+  ASSERT_EQ(Fields(stat_copy.get())->nbFields, 5);
+  EXPECT_EQ(Field(Fields(stat_copy.get()), 4), Bits(0.4472136f));
+
+  // Dynamic with residual_scale + num_heads + valid_len: 6 fields, 5 inputs.
+  const std::unique_ptr<nvinfer1::IPluginV3> dyn(CreateShortConvPlugin(
+      /*channels=*/1024, /*taps=*/4, /*silu=*/false, /*has_valid_len=*/true,
+      /*channels_last=*/true, /*residual_scale=*/0.3333333f, /*num_heads=*/8));
+  ASSERT_NE(dyn, nullptr);
+  const nvinfer1::PluginFieldCollection* dyn_fields = Fields(dyn.get());
+  ASSERT_EQ(dyn_fields->nbFields, 6);
+  EXPECT_STREQ(dyn_fields->fields[4].name, "residual_scale_bits");
+  EXPECT_STREQ(dyn_fields->fields[5].name, "num_heads");
+  EXPECT_EQ(Field(dyn_fields, 4), Bits(0.3333333f));
+  EXPECT_EQ(Field(dyn_fields, 5), 8);
+  const std::unique_ptr<nvinfer1::IPluginV3> dyn_copy(creator->createPlugin(
+      "dyn_copy", dyn_fields, nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_NE(dyn_copy, nullptr);
+  ASSERT_EQ(Fields(dyn_copy.get())->nbFields, 6);
+  EXPECT_EQ(Field(Fields(dyn_copy.get()), 4), Bits(0.3333333f));
+  EXPECT_EQ(Field(Fields(dyn_copy.get()), 5), 8);
+
+  // Input types: 4 floats + trailing int32 valid_len.
+  const std::array<nvinfer1::DataType, 5> types = {
+      nvinfer1::DataType::kFLOAT, nvinfer1::DataType::kFLOAT,
+      nvinfer1::DataType::kFLOAT, nvinfer1::DataType::kFLOAT,
+      nvinfer1::DataType::kINT32};
+  std::array<nvinfer1::DataType, 2> outputs = {nvinfer1::DataType::kINT8,
+                                               nvinfer1::DataType::kINT8};
+  EXPECT_EQ(
+      Build(dyn.get())->getOutputDataTypes(outputs.data(), 2, types.data(), 5),
+      0);
+  EXPECT_EQ(outputs[0], nvinfer1::DataType::kFLOAT);
+  EXPECT_EQ(outputs[1], nvinfer1::DataType::kFLOAT);
+  EXPECT_NE(
+      Build(dyn.get())->getOutputDataTypes(outputs.data(), 2, types.data(), 4),
+      0);
+
+  // Invalid residual_scale or non-dividing num_heads rejected.
+  EXPECT_EQ(CreateShortConvPlugin(1024, 4, false, false, true, -0.5f, 0),
+            nullptr);
+  EXPECT_EQ(CreateShortConvPlugin(1024, 4, false, false, true, 0.3333333f, 7),
+            nullptr);
+}
+
 LiteRtNvidiaFusedGatedDeltaBlockParams FusedBlockParams(int32_t tokens) {
   LiteRtNvidiaFusedGatedDeltaBlockParams p = {};
   p.block = BlockParams(tokens);

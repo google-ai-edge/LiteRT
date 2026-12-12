@@ -955,4 +955,71 @@ TEST(ShortConvTest, ChannelsLastDelaysByItsHistory) {
   ExpectNear(Download(d_state.get(), state.size()), kept, 0.0f, "state");
 }
 
+TEST(ShortConvTest, ResidualScaleAndDynamicLagIndexedWeightsMatchReference) {
+  auto run_case = [](LiteRtNvidiaShortConvParams p,
+                     std::optional<int32_t> valid_len, bool in_place) {
+    ASSERT_TRUE(LiteRtNvidiaShortConvSupports(&p));
+    auto x = Fill(static_cast<size_t>(p.tokens) * p.channels, 31, -2.0f, 2.0f);
+    auto state =
+        Fill(static_cast<size_t>(p.channels) * (p.taps - 1), 32, -2.0f, 2.0f);
+    auto weight =
+        Fill(static_cast<size_t>(p.channels) * p.taps, 33, -1.0f, 1.0f);
+    std::vector<float> dyn_weight;
+    if (p.num_heads > 0) {
+      // Strongly asymmetric across lags so a lag-vs-tap reversal fails.
+      dyn_weight.resize(static_cast<size_t>(p.tokens) * p.num_heads * p.taps);
+      for (int t = 0; t < p.tokens; ++t) {
+        for (int h = 0; h < p.num_heads; ++h) {
+          for (int lag = 0; lag < p.taps; ++lag) {
+            dyn_weight[(t * p.num_heads + h) * p.taps + lag] =
+                (lag == 0 ? 1.5f : -0.25f * static_cast<float>(lag)) +
+                0.05f * static_cast<float>((t + h) % 5);
+          }
+        }
+      }
+    }
+    std::vector<float> want_y, want_state;
+    litert::nvidia::gated_delta_reference::ShortConv(
+        p, x, state, weight, valid_len, want_y, want_state,
+        p.num_heads > 0 ? &dyn_weight : nullptr);
+    auto d_x = Upload(x), d_state = Upload(state), d_w = Upload(weight);
+    CudaAllocation d_dyn =
+        p.num_heads > 0 ? Upload(dyn_weight) : CudaAllocation();
+    auto d_y = Upload(std::vector<float>(want_y.size(), 7.0f));
+    CudaAllocation d_new =
+        in_place ? CudaAllocation() : Upload(std::vector<float>(state.size()));
+    CudaAllocation d_valid;
+    if (valid_len.has_value()) {
+      void* pointer = nullptr;
+      ASSERT_EQ(cudaMalloc(&pointer, sizeof(int32_t)), cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(pointer, &*valid_len, sizeof(int32_t),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      d_valid.reset(pointer);
+    }
+    float* new_state =
+        static_cast<float*>(in_place ? d_state.get() : d_new.get());
+    ASSERT_EQ(LiteRtNvidiaLaunchShortConvWithDynamic(
+                  &p, static_cast<const float*>(d_x.get()),
+                  static_cast<const float*>(d_state.get()),
+                  static_cast<const float*>(d_w.get()),
+                  static_cast<const float*>(d_dyn.get()),
+                  static_cast<const int32_t*>(d_valid.get()),
+                  static_cast<float*>(d_y.get()), new_state, nullptr),
+              cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    ExpectNear(Download(d_y.get(), want_y.size()), want_y, 1e-5f, "y");
+    ExpectNear(Download(new_state, want_state.size()), want_state, 0.0f,
+               "state");
+  };
+
+  // Static Inkling forms (2304 and 1024 channels, decode & prefill).
+  run_case({2304, 1, 4, 0, 1, 0.4472136f, 0}, std::nullopt, /*in_place=*/true);
+  run_case({1024, 33, 4, 0, 1, 0.4472136f, 0}, 19, /*in_place=*/true);
+  // Dynamic Inkling forms (1024 channels, 8 heads, decode & prefill).
+  run_case({1024, 1, 4, 0, 1, 0.3333333f, 8}, std::nullopt, /*in_place=*/true);
+  run_case({1024, 33, 4, 0, 1, 0.3333333f, 8}, 17, /*in_place=*/true);
+  run_case({1024, 33, 4, 0, 1, 0.3333333f, 8}, 0, /*in_place=*/false);
+}
+
 }  // namespace

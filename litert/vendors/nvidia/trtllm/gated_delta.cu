@@ -17,6 +17,7 @@
 #include <cuda_bf16.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -1258,15 +1259,37 @@ __device__ __forceinline__ float ConvWindow(
 __global__ void __launch_bounds__(kConvThreads)
     ShortConvOutputKernel(const float* __restrict__ x, const float* state,
                           const float* __restrict__ weight,
+                          const float* __restrict__ dyn_weight,
                           LiteRtNvidiaShortConvParams p,
                           float* __restrict__ y) {
   const int c = blockIdx.x * kConvThreads + threadIdx.x;
   const int t = blockIdx.y;
   if (c >= p.channels) return;
-  y[static_cast<size_t>(t) * p.channels + c] =
-      litert_nvidia_gated_delta_detail::EvalShortConv(
-          weight, p.channels_last, p.channels, p.taps, p.silu, c,
-          [&](int32_t j) { return ConvWindow(x, state, p, c, t + j); });
+  float acc;
+  if (p.num_heads > 0 && dyn_weight != nullptr) {
+    const int head = c / (p.channels / p.num_heads);
+    const size_t dw_base =
+        (static_cast<size_t>(t) * p.num_heads + head) * p.taps;
+    acc = 0.0f;
+    for (int j = 0; j < p.taps; ++j) {
+      // Dynamic weights are lag-indexed (0 = current token, taps - 1 = oldest),
+      // while static weights and window samples are tap-indexed (0 = oldest).
+      const float w =
+          weight[ConvIndex(p, p.taps, c, j)] +
+          dyn_weight[dw_base + static_cast<size_t>(p.taps - 1 - j)];
+      acc += w * ConvWindow(x, state, p, c, t + j);
+    }
+    if (p.silu != 0) acc = acc / (1.0f + expf(-acc));
+  } else {
+    acc = litert_nvidia_gated_delta_detail::EvalShortConv(
+        weight, p.channels_last, p.channels, p.taps, p.silu, c,
+        [&](int32_t j) { return ConvWindow(x, state, p, c, t + j); });
+  }
+  const size_t out_idx = static_cast<size_t>(t) * p.channels + c;
+  if (p.residual_scale > 0.0f) {
+    acc = (acc + x[out_idx]) * p.residual_scale;
+  }
+  y[out_idx] = acc;
 }
 
 // One thread per channel: the last taps - 1 valid inputs, read before the
@@ -1377,21 +1400,24 @@ extern "C" bool LiteRtNvidiaShortConvSupports(
     const LiteRtNvidiaShortConvParams* params) {
   return params != nullptr && params->channels >= 1 && params->tokens >= 1 &&
          params->tokens <= 65535 && params->taps >= 2 &&
-         params->taps <= kMaxTaps;
+         params->taps <= kMaxTaps && std::isfinite(params->residual_scale) &&
+         params->residual_scale >= 0.0f && params->num_heads >= 0 &&
+         (params->num_heads == 0 || params->channels % params->num_heads == 0);
 }
 
-extern "C" cudaError_t LiteRtNvidiaLaunchShortConv(
+extern "C" cudaError_t LiteRtNvidiaLaunchShortConvWithDynamic(
     const LiteRtNvidiaShortConvParams* params, const float* x,
-    const float* state, const float* weight, const int32_t* valid_len,
-    float* y, float* new_state, cudaStream_t stream) {
+    const float* state, const float* weight, const float* dyn_weight,
+    const int32_t* valid_len, float* y, float* new_state, cudaStream_t stream) {
   if (!LiteRtNvidiaShortConvSupports(params) || x == nullptr ||
       state == nullptr || weight == nullptr || y == nullptr ||
-      new_state == nullptr) {
+      new_state == nullptr ||
+      ((params->num_heads > 0) != (dyn_weight != nullptr))) {
     return cudaErrorInvalidValue;
   }
   const int blocks = (params->channels + kConvThreads - 1) / kConvThreads;
   ShortConvOutputKernel<<<dim3(blocks, params->tokens), kConvThreads, 0,
-                          stream>>>(x, state, weight, *params, y);
+                          stream>>>(x, state, weight, dyn_weight, *params, y);
   if (params->taps <= 8) {
     ShortConvStateKernel<8><<<blocks, kConvThreads, 0, stream>>>(
         x, state, valid_len, *params, new_state);
@@ -1404,4 +1430,13 @@ extern "C" cudaError_t LiteRtNvidiaLaunchShortConv(
 
 extern "C" void LiteRtNvidiaSetGatedDeltaWyPrepForTest(int32_t mode) {
   g_wy_prep_for_test.store(mode, std::memory_order_relaxed);
+}
+
+extern "C" cudaError_t LiteRtNvidiaLaunchShortConv(
+    const LiteRtNvidiaShortConvParams* params, const float* x,
+    const float* state, const float* weight, const int32_t* valid_len,
+    float* y, float* new_state, cudaStream_t stream) {
+  return LiteRtNvidiaLaunchShortConvWithDynamic(
+      params, x, state, weight, /*dyn_weight=*/nullptr, valid_len, y, new_state,
+      stream);
 }

@@ -9316,3 +9316,338 @@ TEST(TensorRtGraphBuilderTest,
       {1, 2, 8, 128}, std::vector<int32_t>{1, 2, 3, 4},
       [](flexbuffers::Builder* b) { b->Float("threshold", 8.0f); }));
 }
+
+TEST(TensorRtGraphBuilderTest,
+     ShortConvStepCompositeSupportsResidualScaleAndDynamicWeights) {
+  auto run_case = [](int32_t tokens, int32_t channels, int32_t taps,
+                     float residual_scale, int32_t num_heads,
+                     std::optional<int32_t> valid_len) {
+    const int32_t history = taps - 1;
+    std::vector<float> x_vals(static_cast<size_t>(tokens) * channels);
+    std::vector<float> state_vals(static_cast<size_t>(history) * channels);
+    std::vector<float> weight_vals(static_cast<size_t>(taps) * channels);
+    for (size_t i = 0; i < x_vals.size(); ++i) {
+      x_vals[i] = static_cast<float>(static_cast<int>(i % 19) - 9) * 0.25f;
+    }
+    for (size_t i = 0; i < state_vals.size(); ++i) {
+      state_vals[i] = static_cast<float>(static_cast<int>(i % 13) - 6) * 0.25f;
+    }
+    for (size_t i = 0; i < weight_vals.size(); ++i) {
+      weight_vals[i] =
+          static_cast<float>(static_cast<int>(i % 11) - 5) * 0.125f;
+    }
+    std::vector<float> dyn_vals;
+    if (num_heads > 0) {
+      dyn_vals.resize(static_cast<size_t>(tokens) * num_heads * taps);
+      for (int t = 0; t < tokens; ++t) {
+        for (int h = 0; h < num_heads; ++h) {
+          for (int lag = 0; lag < taps; ++lag) {
+            dyn_vals[(t * num_heads + h) * taps + lag] =
+                (lag == 0 ? 1.25f : -0.2f * static_cast<float>(lag)) +
+                0.05f * static_cast<float>((t + h) % 4);
+          }
+        }
+      }
+    }
+
+    LiteRtModelT model;
+    auto& subgraph = model.EmplaceSubgraph();
+    auto& x = subgraph.EmplaceTensor();
+    x.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, tokens, channels}));
+    x.SetName("x");
+    auto& state = subgraph.EmplaceTensor();
+    state.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                       {1, history, channels}));
+    state.SetName("state");
+    auto& weight = subgraph.EmplaceTensor();
+    weight.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, taps, channels}));
+    weight.SetName("weight");
+    SetWeightsFromUnownedBuffer(
+        weight.Weights(),
+        litert::BufferRef<uint8_t>(
+            reinterpret_cast<const uint8_t*>(weight_vals.data()),
+            weight_vals.size() * sizeof(float)));
+    auto& y = subgraph.EmplaceTensor();
+    y.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, tokens, channels}));
+    y.SetName("y");
+    auto& new_state = subgraph.EmplaceTensor();
+    new_state.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                           {1, history, channels}));
+    new_state.SetName("new_state");
+
+    auto& op = subgraph.EmplaceOp();
+    op.SetOpCode(kLiteRtOpCodeShloComposite);
+    tflite::StableHLOCompositeOptionsT composite;
+    composite.name = "odml.short_conv_step";
+    flexbuffers::Builder attrs;
+    const auto map = attrs.StartMap();
+    attrs.Int("conv_L_cache", taps);
+    attrs.Bool("is_gated", false);
+    attrs.Bool("use_silu", false);
+    if (residual_scale > 0.0f) {
+      attrs.Float("residual_scale", residual_scale);
+    }
+    if (num_heads > 0) {
+      attrs.Int("num_heads", num_heads);
+    }
+    attrs.EndMap(map);
+    attrs.Finish();
+    composite.composite_attributes = attrs.GetBuffer();
+    tflite::BuiltinOptions2Union opts;
+    opts.Set(std::move(composite));
+    litert::internal::SetTflOptions2(op, std::move(opts));
+
+    litert::internal::AttachInput(&x, op);
+    litert::internal::AttachInput(&state, op);
+    litert::internal::AttachInput(&weight, op);
+    subgraph.Inputs().push_back(&x);
+    subgraph.Inputs().push_back(&state);
+    if (num_heads > 0) {
+      auto& dyn = subgraph.EmplaceTensor();
+      dyn.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                       {1, tokens, num_heads * taps}));
+      dyn.SetName("dyn_weight");
+      litert::internal::AttachInput(&dyn, op);
+      subgraph.Inputs().push_back(&dyn);
+    }
+    if (valid_len.has_value()) {
+      auto& vlen = subgraph.EmplaceTensor();
+      vlen.SetType(MakeRankedTensorType(kLiteRtElementTypeInt32, {1}));
+      vlen.SetName("valid_len");
+      litert::internal::AttachInput(&vlen, op);
+      subgraph.Inputs().push_back(&vlen);
+    }
+    litert::internal::AttachOutput(&y, op);
+    litert::internal::AttachOutput(&new_state, op);
+    subgraph.Outputs().push_back(&y);
+    subgraph.Outputs().push_back(&new_state);
+
+    litert::compiler::Subgraph graph(LrtGetCompilerContext(), &subgraph);
+    ASSERT_TRUE(litert::nvidia::IsTensorRtOpSupported(graph.Ops()[0]));
+    ScopedTestEnv fp32_env("LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS", "0");
+    auto built = litert::nvidia::BuildTensorRtEngine(graph);
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    ASSERT_EQ(built->output_names.size(), 2u);
+    EXPECT_NE(built->output_names[1].find("__litert_in_place_of_1"),
+              std::string::npos)
+        << built->output_names[1];
+
+    litert::nvidia::TensorRtLogger logger;
+    std::unique_ptr<nvinfer1::IRuntime> runtime(
+        nvinfer1::createInferRuntime(logger));
+    ASSERT_NE(runtime, nullptr);
+    std::unique_ptr<nvinfer1::ICudaEngine> engine(
+        runtime->deserializeCudaEngine(built->engine.data(),
+                                       built->engine.size()));
+    ASSERT_NE(engine, nullptr);
+    std::unique_ptr<nvinfer1::IExecutionContext> context(
+        engine->createExecutionContext());
+    ASSERT_NE(context, nullptr);
+
+    void* d_x = nullptr;
+    void* d_state = nullptr;
+    void* d_dyn = nullptr;
+    void* d_valid = nullptr;
+    void* d_y = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_x, x_vals.size() * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_state, state_vals.size() * sizeof(float)),
+              cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_y, x_vals.size() * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_x, x_vals.data(), x_vals.size() * sizeof(float),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(d_state, state_vals.data(),
+                   state_vals.size() * sizeof(float), cudaMemcpyHostToDevice),
+        cudaSuccess);
+    size_t in_idx = 0;
+    ASSERT_TRUE(
+        context->setTensorAddress(built->input_names[in_idx++].c_str(), d_x));
+    ASSERT_TRUE(context->setTensorAddress(built->input_names[in_idx++].c_str(),
+                                          d_state));
+    if (num_heads > 0) {
+      ASSERT_EQ(cudaMalloc(&d_dyn, dyn_vals.size() * sizeof(float)),
+                cudaSuccess);
+      ASSERT_EQ(
+          cudaMemcpy(d_dyn, dyn_vals.data(), dyn_vals.size() * sizeof(float),
+                     cudaMemcpyHostToDevice),
+          cudaSuccess);
+      ASSERT_TRUE(context->setTensorAddress(
+          built->input_names[in_idx++].c_str(), d_dyn));
+    }
+    if (valid_len.has_value()) {
+      const int32_t v = *valid_len;
+      ASSERT_EQ(cudaMalloc(&d_valid, sizeof(int32_t)), cudaSuccess);
+      ASSERT_EQ(
+          cudaMemcpy(d_valid, &v, sizeof(int32_t), cudaMemcpyHostToDevice),
+          cudaSuccess);
+      ASSERT_TRUE(context->setTensorAddress(
+          built->input_names[in_idx++].c_str(), d_valid));
+    }
+    ASSERT_TRUE(context->setTensorAddress(built->output_names[0].c_str(), d_y));
+    // Bind state output in place to d_state.
+    ASSERT_TRUE(
+        context->setTensorAddress(built->output_names[1].c_str(), d_state));
+
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+    ASSERT_TRUE(context->enqueueV3(stream));
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+    std::vector<float> got_y(x_vals.size());
+    std::vector<float> got_state(state_vals.size());
+    ASSERT_EQ(cudaMemcpy(got_y.data(), d_y, got_y.size() * sizeof(float),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(got_state.data(), d_state, got_state.size() * sizeof(float),
+                   cudaMemcpyDeviceToHost),
+        cudaSuccess);
+
+    std::vector<float> window = state_vals;
+    window.insert(window.end(), x_vals.begin(), x_vals.end());
+    const int head_channels = num_heads > 0 ? channels / num_heads : channels;
+    for (int t = 0; t < tokens; ++t) {
+      for (int c = 0; c < channels; ++c) {
+        double acc = 0.0;
+        const int h = num_heads > 0 ? c / head_channels : 0;
+        for (int j = 0; j < taps; ++j) {
+          double w = weight_vals[static_cast<size_t>(j) * channels + c];
+          if (num_heads > 0) {
+            w += dyn_vals[(t * num_heads + h) * taps + (taps - 1 - j)];
+          }
+          acc += w * window[static_cast<size_t>(t + j) * channels + c];
+        }
+        if (residual_scale > 0.0f) {
+          acc = (acc + x_vals[static_cast<size_t>(t) * channels + c]) *
+                static_cast<double>(residual_scale);
+        }
+        EXPECT_NEAR(got_y[static_cast<size_t>(t) * channels + c], acc, 1e-4)
+            << "t=" << t << " c=" << c;
+      }
+    }
+    const int valid =
+        valid_len.has_value() ? std::clamp(*valid_len, 0, tokens) : tokens;
+    for (int j = 0; j < history; ++j) {
+      for (int c = 0; c < channels; ++c) {
+        EXPECT_FLOAT_EQ(got_state[static_cast<size_t>(j) * channels + c],
+                        window[static_cast<size_t>(valid + j) * channels + c]);
+      }
+    }
+
+    cudaStreamDestroy(stream);
+    cudaFree(d_x);
+    cudaFree(d_state);
+    if (d_dyn != nullptr) cudaFree(d_dyn);
+    if (d_valid != nullptr) cudaFree(d_valid);
+    cudaFree(d_y);
+  };
+
+  run_case(/*tokens=*/1, /*channels=*/64, /*taps=*/4, 0.4472136f, 0,
+           std::nullopt);
+  run_case(/*tokens=*/5, /*channels=*/64, /*taps=*/4, 0.4472136f, 0, 3);
+  run_case(/*tokens=*/1, /*channels=*/64, /*taps=*/4, 0.3333333f, 4,
+           std::nullopt);
+  run_case(/*tokens=*/5, /*channels=*/64, /*taps=*/4, 0.3333333f, 4, 3);
+}
+
+TEST(TensorRtGraphBuilderTest,
+     ShortConvStepCompositeRejectsUnknownAttrsAndBadArity) {
+  auto is_supported = [](bool with_dyn, std::vector<int32_t> dyn_shape,
+                         bool with_valid, auto fill_attrs) {
+    constexpr int32_t kTokens = 2, kChannels = 64, kTaps = 4;
+    std::vector<float> weight_vals(static_cast<size_t>(kTaps) * kChannels,
+                                   0.0f);
+    LiteRtModelT model;
+    auto& subgraph = model.EmplaceSubgraph();
+    auto& x = subgraph.EmplaceTensor();
+    x.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                   {1, kTokens, kChannels}));
+    auto& state = subgraph.EmplaceTensor();
+    state.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                       {1, kTaps - 1, kChannels}));
+    auto& weight = subgraph.EmplaceTensor();
+    weight.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, kTaps, kChannels}));
+    SetWeightsFromUnownedBuffer(
+        weight.Weights(),
+        litert::BufferRef<uint8_t>(
+            reinterpret_cast<const uint8_t*>(weight_vals.data()),
+            weight_vals.size() * sizeof(float)));
+    auto& y = subgraph.EmplaceTensor();
+    y.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                   {1, kTokens, kChannels}));
+    auto& new_state = subgraph.EmplaceTensor();
+    new_state.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                           {1, kTaps - 1, kChannels}));
+
+    auto& op = subgraph.EmplaceOp();
+    op.SetOpCode(kLiteRtOpCodeShloComposite);
+    tflite::StableHLOCompositeOptionsT composite;
+    composite.name = "odml.short_conv_step";
+    flexbuffers::Builder attrs;
+    const auto map = attrs.StartMap();
+    attrs.Int("conv_L_cache", kTaps);
+    attrs.Bool("is_gated", false);
+    attrs.Bool("use_silu", false);
+    fill_attrs(&attrs);
+    attrs.EndMap(map);
+    attrs.Finish();
+    composite.composite_attributes = attrs.GetBuffer();
+    tflite::BuiltinOptions2Union opts;
+    opts.Set(std::move(composite));
+    litert::internal::SetTflOptions2(op, std::move(opts));
+
+    litert::internal::AttachInput(&x, op);
+    litert::internal::AttachInput(&state, op);
+    litert::internal::AttachInput(&weight, op);
+    subgraph.Inputs().push_back(&x);
+    subgraph.Inputs().push_back(&state);
+    if (with_dyn) {
+      auto& dyn = subgraph.EmplaceTensor();
+      dyn.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, dyn_shape));
+      litert::internal::AttachInput(&dyn, op);
+      subgraph.Inputs().push_back(&dyn);
+    }
+    if (with_valid) {
+      auto& vlen = subgraph.EmplaceTensor();
+      vlen.SetType(MakeRankedTensorType(kLiteRtElementTypeInt32, {1}));
+      litert::internal::AttachInput(&vlen, op);
+      subgraph.Inputs().push_back(&vlen);
+    }
+    litert::internal::AttachOutput(&y, op);
+    litert::internal::AttachOutput(&new_state, op);
+    subgraph.Outputs().push_back(&y);
+    subgraph.Outputs().push_back(&new_state);
+
+    litert::compiler::Subgraph graph(LrtGetCompilerContext(), &subgraph);
+    return litert::nvidia::IsTensorRtOpSupported(graph.Ops()[0]);
+  };
+
+  // Unknown attribute rejected.
+  EXPECT_FALSE(is_supported(false, {}, false, [](flexbuffers::Builder* b) {
+    b->Int("unknown_attr", 1);
+  }));
+  // Non-positive residual_scale rejected.
+  EXPECT_FALSE(is_supported(false, {}, false, [](flexbuffers::Builder* b) {
+    b->Float("residual_scale", 0.0f);
+  }));
+  // num_heads not dividing channels rejected.
+  EXPECT_FALSE(
+      is_supported(true, {1, 2, 12}, false,
+                   [](flexbuffers::Builder* b) { b->Int("num_heads", 3); }));
+  // Dynamic num_heads without dyn_weight input (3 inputs) rejected.
+  EXPECT_FALSE(is_supported(false, {}, false, [](flexbuffers::Builder* b) {
+    b->Int("num_heads", 4);
+  }));
+  // Static form with 5 inputs rejected.
+  EXPECT_FALSE(
+      is_supported(true, {1, 2, 16}, true, [](flexbuffers::Builder*) {}));
+  // Wrong dyn_weight width rejected.
+  EXPECT_FALSE(
+      is_supported(true, {1, 2, 8}, false,
+                   [](flexbuffers::Builder* b) { b->Int("num_heads", 4); }));
+}

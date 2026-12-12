@@ -184,6 +184,43 @@ TEST(ShortConvParamsTest, TakesBothLayouts) {
             cudaErrorInvalidValue);
 }
 
+TEST(ShortConvParamsTest, ValidatesResidualScaleAndDynamicHeads) {
+  LiteRtNvidiaShortConvParams p = {1024, 1, 4, 0, 1, 0.4472136f, 0};
+  EXPECT_TRUE(LiteRtNvidiaShortConvSupports(&p));
+  p.residual_scale = 0.3333333f;
+  p.num_heads = 8;
+  EXPECT_TRUE(LiteRtNvidiaShortConvSupports(&p));
+
+  for (const float bad_scale : {-0.1f, std::numeric_limits<float>::quiet_NaN(),
+                                std::numeric_limits<float>::infinity()}) {
+    LiteRtNvidiaShortConvParams bad = p;
+    bad.residual_scale = bad_scale;
+    EXPECT_FALSE(LiteRtNvidiaShortConvSupports(&bad));
+  }
+  {
+    LiteRtNvidiaShortConvParams bad = p;
+    bad.num_heads = -1;
+    EXPECT_FALSE(LiteRtNvidiaShortConvSupports(&bad));
+  }
+  {
+    LiteRtNvidiaShortConvParams bad = p;
+    bad.num_heads = 7;  // does not divide 1024
+    EXPECT_FALSE(LiteRtNvidiaShortConvSupports(&bad));
+  }
+  // Launch enforces dyn_weight presence matches num_heads > 0.
+  float operand = 0.0f;
+  EXPECT_EQ(LiteRtNvidiaLaunchShortConvWithDynamic(
+                &p, &operand, &operand, &operand, /*dyn_weight=*/nullptr,
+                nullptr, &operand, &operand, nullptr),
+            cudaErrorInvalidValue);
+  LiteRtNvidiaShortConvParams static_p = p;
+  static_p.num_heads = 0;
+  EXPECT_EQ(LiteRtNvidiaLaunchShortConvWithDynamic(
+                &static_p, &operand, &operand, &operand,
+                /*dyn_weight=*/&operand, nullptr, &operand, &operand, nullptr),
+            cudaErrorInvalidValue);
+}
+
 LiteRtNvidiaFusedGatedDeltaBlockParams FusedDecodeParams() {
   LiteRtNvidiaFusedGatedDeltaBlockParams p = {};
   p.block = DecodeParams();

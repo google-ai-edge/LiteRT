@@ -91,7 +91,9 @@ struct LiteRtNvidiaShortConvParams {
   int32_t tokens;
   int32_t taps;  // 2 to 16
   int32_t silu;
-  int32_t channels_last;  // the layout of state and weight
+  int32_t channels_last;        // the layout of state and weight
+  float residual_scale = 0.0f;  // > 0: y = (conv + x) * residual_scale
+  int32_t num_heads = 0;  // > 0: dynamic lag-indexed taps [1, tokens, H * taps]
 };
 
 extern "C" bool LiteRtNvidiaShortConvSupports(
@@ -101,6 +103,14 @@ extern "C" cudaError_t LiteRtNvidiaLaunchShortConv(
     const LiteRtNvidiaShortConvParams* params, const float* x,
     const float* state, const float* weight, const int32_t* valid_len, float* y,
     float* new_state, cudaStream_t stream);
+
+// Same as LiteRtNvidiaLaunchShortConv, with optional per-token dynamic tap
+// deltas `dyn_weight` [1, tokens, num_heads * taps] indexed by lag (0 = current
+// token, taps - 1 = oldest). `dyn_weight` must be non-null iff num_heads > 0.
+extern "C" cudaError_t LiteRtNvidiaLaunchShortConvWithDynamic(
+    const LiteRtNvidiaShortConvParams* params, const float* x,
+    const float* state, const float* weight, const float* dyn_weight,
+    const int32_t* valid_len, float* y, float* new_state, cudaStream_t stream);
 
 #if defined(__CUDACC__)
 namespace litert_nvidia_gated_delta_detail {

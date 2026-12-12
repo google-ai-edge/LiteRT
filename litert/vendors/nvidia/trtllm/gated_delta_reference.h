@@ -39,7 +39,8 @@ inline void ShortConv(const LiteRtNvidiaShortConvParams& p,
                       const std::vector<float>& state,
                       const std::vector<float>& weight,
                       std::optional<int32_t> valid_len, std::vector<float>& y,
-                      std::vector<float>& new_state) {
+                      std::vector<float>& new_state,
+                      const std::vector<float>* dyn_weight = nullptr) {
   const int c_count = p.channels, n = p.tokens, history = p.taps - 1;
   auto at = [&](int per_channel, int c, int j) {
     return p.channels_last != 0 ? static_cast<size_t>(j) * c_count + c
@@ -50,14 +51,26 @@ inline void ShortConv(const LiteRtNvidiaShortConvParams& p,
                ? state[at(history, c, position)]
                : x[static_cast<size_t>(position - history) * c_count + c];
   };
+  const int head_channels = p.num_heads > 0 ? c_count / p.num_heads : c_count;
   y.assign(static_cast<size_t>(n) * c_count, 0.0f);
   for (int t = 0; t < n; ++t) {
     for (int c = 0; c < c_count; ++c) {
       double acc = 0.0;
+      const int head = p.num_heads > 0 ? c / head_channels : 0;
+      const size_t dw_base =
+          (static_cast<size_t>(t) * p.num_heads + head) * p.taps;
       for (int j = 0; j < p.taps; ++j) {
-        acc += weight[at(p.taps, c, j)] * window(c, t + j);
+        double w = weight[at(p.taps, c, j)];
+        if (p.num_heads > 0 && dyn_weight != nullptr) {
+          w += (*dyn_weight)[dw_base + static_cast<size_t>(p.taps - 1 - j)];
+        }
+        acc += w * window(c, t + j);
       }
       if (p.silu) acc = acc / (1.0 + std::exp(-acc));
+      if (p.residual_scale > 0.0f) {
+        acc = (acc + x[static_cast<size_t>(t) * c_count + c]) *
+              static_cast<double>(p.residual_scale);
+      }
       y[static_cast<size_t>(t) * c_count + c] = static_cast<float>(acc);
     }
   }

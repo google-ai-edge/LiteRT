@@ -74,6 +74,18 @@ void DebugLaunch(const char* plugin, int64_t tokens, const void* valid_len,
 constexpr char kPluginVersion[] = "1";
 constexpr char kPluginNamespace[] = "";
 
+int32_t FloatBits(float value) noexcept {
+  int32_t bits;
+  std::memcpy(&bits, &value, sizeof(bits));
+  return bits;
+}
+
+float BitsFloat(int32_t bits) noexcept {
+  float value;
+  std::memcpy(&value, &bits, sizeof(value));
+  return value;
+}
+
 // The int32 attributes of a plugin, serialized as its fields.
 template <int kCount>
 class IntFields {
@@ -354,8 +366,9 @@ class GatedDeltaUpdatePluginCreator final
 // ---------------------------------------------------------------------------
 
 constexpr char kShortConvName[] = "LiteRtNvidiaShortConv";
-constexpr std::array<const char*, 4> kShortConvFields = {
-    "channels", "taps", "silu", "has_valid_len"};
+constexpr std::array<const char*, 6> kShortConvFields = {
+    "channels", "taps", "silu", "has_valid_len", "residual_scale_bits",
+    "num_heads"};
 // The "silu" field: bit 0 the SiLU, bit 1 the channels-last layout of state
 // and weight (a channels-first convolution keeps its field).
 constexpr int32_t kShortConvSilu = 1;
@@ -364,17 +377,39 @@ constexpr int32_t kShortConvChannelsLast = 2;
 class ShortConvPlugin final : public StatefulPluginBase {
  public:
   ShortConvPlugin(int32_t channels, int32_t taps, int32_t flags,
-                  int32_t has_valid_len) noexcept
-      : fields_(kShortConvFields) {
-    fields_[0] = channels;
-    fields_[1] = taps;
-    fields_[2] = flags;
-    fields_[3] = has_valid_len;
+                  int32_t has_valid_len, float residual_scale,
+                  int32_t num_heads) noexcept
+      : channels_(channels),
+        taps_(taps),
+        flags_(flags),
+        has_valid_len_(has_valid_len),
+        residual_scale_bits_(residual_scale > 0.0f ? FloatBits(residual_scale)
+                                                   : 0),
+        num_heads_(num_heads),
+        residual_scale_(residual_scale > 0.0f ? residual_scale : 0.0f) {
+    int32_t count = 0;
+    serialized_fields_[count++] = {kShortConvFields[0], &channels_,
+                                   nvinfer1::PluginFieldType::kINT32, 1};
+    serialized_fields_[count++] = {kShortConvFields[1], &taps_,
+                                   nvinfer1::PluginFieldType::kINT32, 1};
+    serialized_fields_[count++] = {kShortConvFields[2], &flags_,
+                                   nvinfer1::PluginFieldType::kINT32, 1};
+    serialized_fields_[count++] = {kShortConvFields[3], &has_valid_len_,
+                                   nvinfer1::PluginFieldType::kINT32, 1};
+    if (residual_scale_bits_ != 0) {
+      serialized_fields_[count++] = {kShortConvFields[4], &residual_scale_bits_,
+                                     nvinfer1::PluginFieldType::kINT32, 1};
+    }
+    if (num_heads_ > 0) {
+      serialized_fields_[count++] = {kShortConvFields[5], &num_heads_,
+                                     nvinfer1::PluginFieldType::kINT32, 1};
+    }
+    field_collection_ = {count, serialized_fields_.data()};
   }
 
   nvinfer1::IPluginV3* clone() noexcept override {
-    return new (std::nothrow)
-        ShortConvPlugin(fields_[0], fields_[1], fields_[2], fields_[3]);
+    return new (std::nothrow) ShortConvPlugin(
+        channels_, taps_, flags_, has_valid_len_, residual_scale_, num_heads_);
   }
   const char* getPluginName() const noexcept override { return kShortConvName; }
 
@@ -394,40 +429,64 @@ class ShortConvPlugin final : public StatefulPluginBase {
     for (int i = 0; i + 1 < input_desc[0].dims.nbDims; ++i) {
       tokens *= input_desc[0].dims.d[i];
     }
+    const float* dyn_weight = nullptr;
+    if (num_heads_ > 0) {
+      int64_t dyn_elems = 1;
+      for (int i = 0; i < input_desc[3].dims.nbDims; ++i) {
+        dyn_elems *= input_desc[3].dims.d[i];
+      }
+      if (dyn_elems != tokens * num_heads_ * taps_) {
+        return 1;
+      }
+      dyn_weight = static_cast<const float*>(inputs[3]);
+    }
+    const int32_t* valid_len =
+        has_valid_len_ != 0
+            ? static_cast<const int32_t*>(inputs[NumInputs() - 1])
+            : nullptr;
     if (DebugLaunches()) {
-      DebugLaunch(kShortConvName, tokens, fields_[3] != 0 ? inputs[3] : nullptr,
-                  stream);
+      DebugLaunch(kShortConvName, tokens, valid_len, stream);
     }
     const LiteRtNvidiaShortConvParams params = {
-        fields_[0], static_cast<int32_t>(tokens), fields_[1],
-        (fields_[2] & kShortConvSilu) != 0 ? 1 : 0,
-        (fields_[2] & kShortConvChannelsLast) != 0 ? 1 : 0};
-    return Report(
-        kShortConvName,
-        LiteRtNvidiaLaunchShortConv(
-            &params, static_cast<const float*>(inputs[0]),
-            static_cast<const float*>(inputs[1]),
-            static_cast<const float*>(inputs[2]),
-            fields_[3] != 0 ? static_cast<const int32_t*>(inputs[3]) : nullptr,
-            static_cast<float*>(outputs[0]), static_cast<float*>(outputs[1]),
-            stream));
+        channels_,
+        static_cast<int32_t>(tokens),
+        taps_,
+        (flags_ & kShortConvSilu) != 0 ? 1 : 0,
+        (flags_ & kShortConvChannelsLast) != 0 ? 1 : 0,
+        residual_scale_,
+        num_heads_};
+    return Report(kShortConvName,
+                  LiteRtNvidiaLaunchShortConvWithDynamic(
+                      &params, static_cast<const float*>(inputs[0]),
+                      static_cast<const float*>(inputs[1]),
+                      static_cast<const float*>(inputs[2]), dyn_weight,
+                      valid_len, static_cast<float*>(outputs[0]),
+                      static_cast<float*>(outputs[1]), stream));
   }
 
   const nvinfer1::PluginFieldCollection* getFieldsToSerialize() noexcept
       override {
-    return fields_.Collection();
+    return &field_collection_;
   }
 
  protected:
   int32_t NumInputs() const noexcept override {
-    return fields_[3] != 0 ? 4 : 3;
+    return 3 + (num_heads_ > 0 ? 1 : 0) + (has_valid_len_ != 0 ? 1 : 0);
   }
-  bool HasValidLen() const noexcept override { return fields_[3] != 0; }
+  bool HasValidLen() const noexcept override { return has_valid_len_ != 0; }
   int32_t FirstShapeInput() const noexcept override { return 0; }   // x
   int32_t SecondShapeInput() const noexcept override { return 1; }  // state
 
  private:
-  IntFields<4> fields_;
+  int32_t channels_;
+  int32_t taps_;
+  int32_t flags_;
+  int32_t has_valid_len_;
+  int32_t residual_scale_bits_;
+  int32_t num_heads_;
+  float residual_scale_;
+  std::array<nvinfer1::PluginField, 6> serialized_fields_{};
+  nvinfer1::PluginFieldCollection field_collection_{};
 };
 
 class ShortConvPluginCreator final : public nvinfer1::IPluginCreatorV3One {
@@ -439,11 +498,12 @@ class ShortConvPluginCreator final : public nvinfer1::IPluginCreatorV3One {
       nvinfer1::TensorRTPhase phase) noexcept override {
     static_cast<void>(name);
     static_cast<void>(phase);
-    IntFields<4> values(kShortConvFields);
+    IntFields<6> values(kShortConvFields);
     if (!values.Read(fields)) return nullptr;
+    const float residual_scale = values[4] != 0 ? BitsFloat(values[4]) : 0.0f;
     return CreateShortConvPlugin(
         values[0], values[1], (values[2] & kShortConvSilu) != 0, values[3] != 0,
-        (values[2] & kShortConvChannelsLast) != 0);
+        (values[2] & kShortConvChannelsLast) != 0, residual_scale, values[5]);
   }
   const nvinfer1::PluginFieldCollection* getFieldNames() noexcept override {
     return fields_.Collection();
@@ -457,7 +517,7 @@ class ShortConvPluginCreator final : public nvinfer1::IPluginCreatorV3One {
   }
 
  private:
-  IntFields<4> fields_;
+  IntFields<6> fields_;
 };
 
 // ---------------------------------------------------------------------------
@@ -471,18 +531,6 @@ constexpr std::array<const char*, 14> kGatedDeltaNetFields = {
     "proj_stride", "qkv_offset",  "z_offset",     "a_offset",     "b_offset",
     "q_eps_bits",  "k_eps_bits",  "out_eps_bits", "has_valid_len"};
 using GatedDeltaNetFields = IntFields<14>;
-
-int32_t FloatBits(float value) noexcept {
-  int32_t bits;
-  std::memcpy(&bits, &value, sizeof(bits));
-  return bits;
-}
-
-float BitsFloat(int32_t bits) noexcept {
-  float value;
-  std::memcpy(&value, &bits, sizeof(value));
-  return value;
-}
 
 LiteRtNvidiaGatedDeltaNetParams GatedDeltaNetParams(
     const GatedDeltaNetFields& f, int64_t tokens) noexcept {
@@ -1302,15 +1350,18 @@ nvinfer1::IPluginV3* CreateGatedDeltaUpdatePlugin(int32_t heads,
 
 nvinfer1::IPluginV3* CreateShortConvPlugin(int32_t channels, int32_t taps,
                                            bool silu, bool has_valid_len,
-                                           bool channels_last) noexcept {
-  const LiteRtNvidiaShortConvParams params = {channels, 1, taps, silu ? 1 : 0,
-                                              channels_last ? 1 : 0};
+                                           bool channels_last,
+                                           float residual_scale,
+                                           int32_t num_heads) noexcept {
+  const LiteRtNvidiaShortConvParams params = {
+      channels,       1,        taps, silu ? 1 : 0, channels_last ? 1 : 0,
+      residual_scale, num_heads};
   if (!LiteRtNvidiaShortConvSupports(&params)) return nullptr;
   return new (std::nothrow)
       ShortConvPlugin(channels, taps,
                       (silu ? kShortConvSilu : 0) |
                           (channels_last ? kShortConvChannelsLast : 0),
-                      has_valid_len ? 1 : 0);
+                      has_valid_len ? 1 : 0, residual_scale, num_heads);
 }
 
 void EnsureGatedDeltaPluginsRegistered() noexcept {}
