@@ -82,6 +82,38 @@ extern "C" cudaError_t LiteRtNvidiaLaunchDecodeAttention(
     int32_t mask_rows, int32_t heads, int32_t rows, int32_t seq, int32_t depth,
     float fill, void* out, void* workspace, cudaStream_t stream);
 
+// Optional relative-position bias, attention sink logit, and device position
+// sliding window for FP16-cache decode attention:
+//  - `rel_bias`: [heads, rows, rel_len] in Q's type (FP16 or BF16), or null.
+//    When non-null (`rel_len > 0`, requires `pos != nullptr`), adds
+//    rel_bias[h, r, pos - j] to score[h, r, j] whenever 0 <= pos - j < rel_len
+//    and 0 otherwise.
+//  - `sink`: [heads, rows] in Q's type (FP16 or BF16), or null. When non-null,
+//    adds one extra softmax logit with a zero value vector into the final
+//    normalization.
+//  - `pos`: device int32 [1] holding the current decode position, or null.
+//    When `window > 0` and `pos != nullptr`, keys outside
+//    [max(0, pos - window + 1), min(seq, pos + 1)) are masked out and skipped
+//    before reading caches.
+struct LiteRtNvidiaDecodeAttentionBiasParams {
+  const void* rel_bias;
+  int32_t rel_len;
+  const void* sink;
+  const int32_t* pos;
+  int32_t window;
+};
+
+extern "C" cudaError_t LiteRtNvidiaLaunchDecodeAttentionWithBias(
+    const void* q, bool q_bf16, const void* k, const void* v, const bool* mask,
+    int32_t mask_rows, int32_t heads, int32_t rows, int32_t seq, int32_t depth,
+    float fill, const LiteRtNvidiaDecodeAttentionBiasParams* bias, void* out,
+    void* workspace, cudaStream_t stream);
+
+// Eagerly triggers lazy CUDA module loading for the bias-attention TU during
+// context initialization so the first decode/prefill step does not stall.
+// Safe no-op when no CUDA device is active.
+extern "C" void LiteRtNvidiaWarmupDecodeAttentionBias();
+
 // The quantization of an attention block whose query, keys and values are
 // all quantized (odml.sdpa_transposed and odml.fused_sdpa_cache_update over
 // quantized tensors): an INT8 query with q_scale and caches that hold INT8

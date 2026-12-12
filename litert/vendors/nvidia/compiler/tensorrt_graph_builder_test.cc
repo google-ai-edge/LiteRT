@@ -10402,3 +10402,594 @@ TEST(TensorRtGraphBuilderTest,
   }
 #endif
 }
+
+TEST(TensorRtGraphBuilderTest,
+     SinkRelPosDecodeAttentionFusesSlidingAndGlobalBlocks) {
+  constexpr int kHeads = 2;
+  constexpr int kRows = 3;
+  constexpr int kDepth = 128;
+  constexpr int kSeq = 256;
+  constexpr int kWindow = 64;
+  constexpr float kFill = -10000.0f;
+  constexpr float kThresh = -1.0f;
+
+  // Constant storage kept alive across graph construction & engine build.
+  std::vector<int32_t> arange(kSeq);
+  for (int j = 0; j < kSeq; ++j) arange[j] = j;
+  const int32_t kZeroI32 = 0;
+  const int32_t kWinI32 = kWindow;
+  const int32_t kWinMinus1I32 = kWindow - 1;
+  const float kFillF32 = kFill;
+  const float kThreshF32 = kThresh;
+  const float kZeroF32 = 0.0f;
+  const std::array<int32_t, 2> kShape1x1 = {1, 1};
+  const std::array<int32_t, 4> kShape1x1x1xS = {1, 1, 1, kSeq};
+  const std::array<int32_t, 1> kShapeS = {kSeq};
+  const std::array<int32_t, 4> kShapeBias4D = {1, kHeads, kRows, kSeq};
+  const std::array<int32_t, 4> kSliceBegin = {0, 0, 0, 0};
+  const std::array<int32_t, 4> kSliceSize = {1, kHeads, kRows, kSeq};
+
+  auto build_model = [&]() {
+    LiteRtModelT model;
+    auto& graph = model.EmplaceSubgraph();
+    auto make_const = [&](LiteRtElementType dtype, std::vector<int32_t> dims,
+                          const void* data, size_t bytes) -> LiteRtTensorT& {
+      auto& t = graph.EmplaceTensor();
+      t.SetType(MakeRankedTensorType(dtype, dims));
+      SetWeightsFromUnownedBuffer(
+          t.Weights(),
+          litert::BufferRef<uint8_t>(static_cast<const uint8_t*>(data), bytes));
+      return t;
+    };
+    auto make_input = [&](const char* name, LiteRtElementType dtype,
+                          std::vector<int32_t> dims) -> LiteRtTensorT& {
+      auto& t = graph.EmplaceTensor();
+      t.SetType(MakeRankedTensorType(dtype, dims));
+      t.SetName(name);
+      graph.Inputs().push_back(&t);
+      return t;
+    };
+
+    // Shared inputs.
+    auto& input_pos = make_input("input_pos", kLiteRtElementTypeInt32, {1});
+    auto& decode_mask =
+        make_input("decode_mask", kLiteRtElementTypeFloat32, {1, 1, 1, kSeq});
+    auto& params = make_input("params", kLiteRtElementTypeInt32, {1, 1, 1, 7});
+    auto& k_start = make_input("k_start", kLiteRtElementTypeInt32, {4});
+    auto& v_start = make_input("v_start", kLiteRtElementTypeInt32, {4});
+
+    // Shared constants.
+    auto& c_arange = make_const(kLiteRtElementTypeInt32, {1, kSeq},
+                                arange.data(), arange.size() * sizeof(int32_t));
+    auto& c_zero_i =
+        make_const(kLiteRtElementTypeInt32, {}, &kZeroI32, sizeof(int32_t));
+    auto& c_win_i =
+        make_const(kLiteRtElementTypeInt32, {}, &kWinI32, sizeof(int32_t));
+    auto& c_winm1_i = make_const(kLiteRtElementTypeInt32, {}, &kWinMinus1I32,
+                                 sizeof(int32_t));
+    auto& c_fill_f =
+        make_const(kLiteRtElementTypeFloat32, {}, &kFillF32, sizeof(float));
+    auto& c_thresh_f =
+        make_const(kLiteRtElementTypeFloat32, {}, &kThreshF32, sizeof(float));
+    auto& c_zero_f =
+        make_const(kLiteRtElementTypeFloat32, {}, &kZeroF32, sizeof(float));
+    auto& c_s1x1 = make_const(kLiteRtElementTypeInt32, {2}, kShape1x1.data(),
+                              sizeof(kShape1x1));
+    auto& c_s111s = make_const(kLiteRtElementTypeInt32, {4},
+                               kShape1x1x1xS.data(), sizeof(kShape1x1x1xS));
+    auto& c_ss = make_const(kLiteRtElementTypeInt32, {1}, kShapeS.data(),
+                            sizeof(kShapeS));
+    auto& c_sb4d = make_const(kLiteRtElementTypeInt32, {4}, kShapeBias4D.data(),
+                              sizeof(kShapeBias4D));
+    auto& c_begin = make_const(kLiteRtElementTypeInt32, {4}, kSliceBegin.data(),
+                               sizeof(kSliceBegin));
+    auto& c_size = make_const(kLiteRtElementTypeInt32, {4}, kSliceSize.data(),
+                              sizeof(kSliceSize));
+
+    auto add_reshape = [&](LiteRtTensorT& in, LiteRtTensorT& shape,
+                           LiteRtElementType dtype,
+                           std::vector<int32_t> dims) -> LiteRtTensorT& {
+      auto& out = graph.EmplaceTensor();
+      out.SetType(MakeRankedTensorType(dtype, dims));
+      auto& op = graph.EmplaceOp();
+      op.SetOpCode(kLiteRtOpCodeTflReshape);
+      litert::internal::AttachInput(&in, op);
+      litert::internal::AttachInput(&shape, op);
+      litert::internal::AttachOutput(&out, op);
+      return out;
+    };
+    auto add_binop = [&](LiteRtOpCode code, LiteRtTensorT& a, LiteRtTensorT& b,
+                         LiteRtElementType dtype,
+                         std::vector<int32_t> dims) -> LiteRtTensorT& {
+      auto& out = graph.EmplaceTensor();
+      out.SetType(MakeRankedTensorType(dtype, dims));
+      auto& op = graph.EmplaceOp();
+      op.SetOpCode(code);
+      if (code == kLiteRtOpCodeTflSub) {
+        tflite::BuiltinOptionsUnion opts;
+        opts.Set(tflite::SubOptionsT{});
+        litert::internal::SetTflOptions(op, std::move(opts));
+      } else if (code == kLiteRtOpCodeTflAdd) {
+        tflite::BuiltinOptionsUnion opts;
+        opts.Set(tflite::AddOptionsT{});
+        litert::internal::SetTflOptions(op, std::move(opts));
+      }
+      litert::internal::AttachInput(&a, op);
+      litert::internal::AttachInput(&b, op);
+      litert::internal::AttachOutput(&out, op);
+      return out;
+    };
+    auto add_select = [&](LiteRtTensorT& cond, LiteRtTensorT& t_val,
+                          LiteRtTensorT& f_val, LiteRtElementType dtype,
+                          std::vector<int32_t> dims) -> LiteRtTensorT& {
+      auto& out = graph.EmplaceTensor();
+      out.SetType(MakeRankedTensorType(dtype, dims));
+      auto& op = graph.EmplaceOp();
+      op.SetOpCode(kLiteRtOpCodeTflSelectV2);
+      litert::internal::AttachInput(&cond, op);
+      litert::internal::AttachInput(&t_val, op);
+      litert::internal::AttachInput(&f_val, op);
+      litert::internal::AttachOutput(&out, op);
+      return out;
+    };
+
+    // Shared preamble: dist = pos_2d - arange(0..S-1).
+    auto& pos_2d =
+        add_reshape(input_pos, c_s1x1, kLiteRtElementTypeInt32, {1, 1});
+    auto& dist = add_binop(kLiteRtOpCodeTflSub, pos_2d, c_arange,
+                           kLiteRtElementTypeInt32, {1, kSeq});
+    // Sliding mask: SELECT_V2(RESHAPE((dist < 0) || (dist >= W)), -10000, mask)
+    auto& lt0 = add_binop(kLiteRtOpCodeTflLess, dist, c_zero_i,
+                          kLiteRtElementTypeBool, {1, kSeq});
+    auto& gew = add_binop(kLiteRtOpCodeTflGreaterEqual, dist, c_win_i,
+                          kLiteRtElementTypeBool, {1, kSeq});
+    auto& oow_2d = add_binop(kLiteRtOpCodeTflLogicalOr, lt0, gew,
+                             kLiteRtElementTypeBool, {1, kSeq});
+    auto& oow =
+        add_reshape(oow_2d, c_s111s, kLiteRtElementTypeBool, {1, 1, 1, kSeq});
+    auto& sliding_mask = add_select(oow, c_fill_f, decode_mask,
+                                    kLiteRtElementTypeFloat32, {1, 1, 1, kSeq});
+    // Rel-pos indices: RESHAPE(MINIMUM(MAXIMUM(dist, 0), W - 1)) -> [S]
+    auto& cl_lo = add_binop(kLiteRtOpCodeTflMaximum, dist, c_zero_i,
+                            kLiteRtElementTypeInt32, {1, kSeq});
+    auto& cl_hi = add_binop(kLiteRtOpCodeTflMinimum, cl_lo, c_winm1_i,
+                            kLiteRtElementTypeInt32, {1, kSeq});
+    auto& rel_idx = add_reshape(cl_hi, c_ss, kLiteRtElementTypeInt32, {kSeq});
+    // Rel-pos valid: RESHAPE((dist >= 0) && (dist < W)) -> [1, 1, 1, S]
+    auto& ge0 = add_binop(kLiteRtOpCodeTflGreaterEqual, dist, c_zero_i,
+                          kLiteRtElementTypeBool, {1, kSeq});
+    auto& ltw = add_binop(kLiteRtOpCodeTflLess, dist, c_win_i,
+                          kLiteRtElementTypeBool, {1, kSeq});
+    auto& rv_2d = add_binop(kLiteRtOpCodeTflLogicalAnd, ge0, ltw,
+                            kLiteRtElementTypeBool, {1, kSeq});
+    auto& rel_valid =
+        add_reshape(rv_2d, c_s111s, kLiteRtElementTypeBool, {1, 1, 1, kSeq});
+
+    auto& sliding_bool_mask =
+        add_binop(kLiteRtOpCodeTflGreater, sliding_mask, c_thresh_f,
+                  kLiteRtElementTypeBool, {1, 1, 1, kSeq});
+    auto& global_bool_mask =
+        add_binop(kLiteRtOpCodeTflGreater, decode_mask, c_thresh_f,
+                  kLiteRtElementTypeBool, {1, 1, 1, kSeq});
+
+    auto add_runtime_bmm = [&](LiteRtTensorT& lhs, LiteRtTensorT& rhs,
+                               LiteRtElementType dtype,
+                               std::vector<int32_t> dims) -> LiteRtTensorT& {
+      auto& out = graph.EmplaceTensor();
+      out.SetType(MakeRankedTensorType(dtype, dims));
+      auto& op = graph.EmplaceOp();
+      op.SetOpCode(kLiteRtOpCodeShloComposite);
+      tflite::StableHLOCompositeOptionsT composite;
+      composite.name = "odml.runtime_bmm";
+      tflite::BuiltinOptions2Union opts;
+      opts.Set(std::move(composite));
+      litert::internal::SetTflOptions2(op, std::move(opts));
+      litert::internal::AttachInput(&lhs, op);
+      litert::internal::AttachInput(&rhs, op);
+      litert::internal::AttachInput(&params, op);
+      litert::internal::AttachOutput(&out, op);
+      return out;
+    };
+
+    auto add_block = [&](const char* prefix, LiteRtTensorT& bool_mask) {
+      const std::string p(prefix);
+      auto& k_cache =
+          make_input((p + "_k_cache").c_str(), kLiteRtElementTypeFloat16,
+                     {1, kHeads, kSeq, kDepth});
+      auto& v_cache =
+          make_input((p + "_v_cache").c_str(), kLiteRtElementTypeFloat16,
+                     {1, kHeads, kDepth, kSeq});
+      auto& k_upd =
+          make_input((p + "_k_upd").c_str(), kLiteRtElementTypeFloat16,
+                     {1, kHeads, 1, kDepth});
+      auto& v_upd =
+          make_input((p + "_v_upd").c_str(), kLiteRtElementTypeFloat16,
+                     {1, kHeads, 1, kDepth});
+      auto& q = make_input((p + "_q").c_str(), kLiteRtElementTypeFloat32,
+                           {1, kHeads, kRows, kDepth});
+      auto& rel_table =
+          make_input((p + "_rel").c_str(), kLiteRtElementTypeFloat32,
+                     {1, 1, kHeads * kRows, kWindow});
+      auto& sink = make_input((p + "_sink").c_str(), kLiteRtElementTypeFloat32,
+                              {1, kHeads, kRows, 1});
+
+      auto& k_out = graph.EmplaceTensor();
+      k_out.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat16,
+                                         {1, kHeads, kSeq, kDepth}));
+      k_out.SetName(p + "_k_out");
+      graph.Outputs().push_back(&k_out);
+      auto& v_out = graph.EmplaceTensor();
+      v_out.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat16,
+                                         {1, kHeads, kDepth, kSeq}));
+      v_out.SetName(p + "_v_out");
+      graph.Outputs().push_back(&v_out);
+
+      // odml.cache_update
+      {
+        auto& upd = graph.EmplaceOp();
+        upd.SetOpCode(kLiteRtOpCodeShloComposite);
+        tflite::StableHLOCompositeOptionsT composite;
+        composite.name = "odml.cache_update";
+        flexbuffers::Builder attrs;
+        const auto m = attrs.StartMap();
+        attrs.Bool("is_ring_buffer", false);
+        attrs.Int("cache_size", kSeq);
+        attrs.Int("head_size", kDepth);
+        attrs.EndMap(m);
+        attrs.Finish();
+        composite.composite_attributes = attrs.GetBuffer();
+        tflite::BuiltinOptions2Union opts;
+        opts.Set(std::move(composite));
+        litert::internal::SetTflOptions2(upd, std::move(opts));
+        for (LiteRtTensorT* in : {&k_upd, &v_upd, &params, &k_cache, &v_cache,
+                                  &k_start, &v_start}) {
+          litert::internal::AttachInput(in, upd);
+        }
+        litert::internal::AttachOutput(&k_out, upd);
+        litert::internal::AttachOutput(&v_out, upd);
+      }
+
+      // GATHER(rel_table, rel_idx, axis=3) -> SELECT_V2(rel_valid, g, 0) ->
+      // RESHAPE
+      auto& gathered = graph.EmplaceTensor();
+      gathered.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                            {1, 1, kHeads * kRows, kSeq}));
+      {
+        auto& g = graph.EmplaceOp();
+        g.SetOpCode(kLiteRtOpCodeTflGather);
+        tflite::GatherOptionsT g_opts;
+        g_opts.axis = 3;
+        g_opts.batch_dims = 0;
+        tflite::BuiltinOptionsUnion opts;
+        opts.Set(std::move(g_opts));
+        litert::internal::SetTflOptions(g, std::move(opts));
+        litert::internal::AttachInput(&rel_table, g);
+        litert::internal::AttachInput(&rel_idx, g);
+        litert::internal::AttachOutput(&gathered, g);
+      }
+      auto& rel_sel =
+          add_select(rel_valid, gathered, c_zero_f, kLiteRtElementTypeFloat32,
+                     {1, 1, kHeads * kRows, kSeq});
+      auto& rel_4d = add_reshape(rel_sel, c_sb4d, kLiteRtElementTypeFloat32,
+                                 {1, kHeads, kRows, kSeq});
+
+      auto& scores = add_runtime_bmm(q, k_out, kLiteRtElementTypeFloat32,
+                                     {1, kHeads, kRows, kSeq});
+      auto& biased =
+          add_binop(kLiteRtOpCodeTflAdd, scores, rel_4d,
+                    kLiteRtElementTypeFloat32, {1, kHeads, kRows, kSeq});
+      auto& masked =
+          add_select(bool_mask, biased, c_fill_f, kLiteRtElementTypeFloat32,
+                     {1, kHeads, kRows, kSeq});
+
+      auto& with_sink = graph.EmplaceTensor();
+      with_sink.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                             {1, kHeads, kRows, kSeq + 1}));
+      {
+        auto& cat = graph.EmplaceOp();
+        cat.SetOpCode(kLiteRtOpCodeTflConcatenation);
+        tflite::ConcatenationOptionsT c_opts;
+        c_opts.axis = 3;
+        tflite::BuiltinOptionsUnion opts;
+        opts.Set(std::move(c_opts));
+        litert::internal::SetTflOptions(cat, std::move(opts));
+        litert::internal::AttachInput(&masked, cat);
+        litert::internal::AttachInput(&sink, cat);
+        litert::internal::AttachOutput(&with_sink, cat);
+      }
+
+      auto& probs_sink = graph.EmplaceTensor();
+      probs_sink.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                              {1, kHeads, kRows, kSeq + 1}));
+      {
+        auto& sm = graph.EmplaceOp();
+        sm.SetOpCode(kLiteRtOpCodeTflSoftmax);
+        tflite::SoftmaxOptionsT sm_opts;
+        sm_opts.beta = 1.0f;
+        tflite::BuiltinOptionsUnion opts;
+        opts.Set(std::move(sm_opts));
+        litert::internal::SetTflOptions(sm, std::move(opts));
+        litert::internal::AttachInput(&with_sink, sm);
+        litert::internal::AttachOutput(&probs_sink, sm);
+      }
+
+      auto& probs = graph.EmplaceTensor();
+      probs.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32,
+                                         {1, kHeads, kRows, kSeq}));
+      {
+        auto& sl = graph.EmplaceOp();
+        sl.SetOpCode(kLiteRtOpCodeTflSlice);
+        litert::internal::AttachInput(&probs_sink, sl);
+        litert::internal::AttachInput(&c_begin, sl);
+        litert::internal::AttachInput(&c_size, sl);
+        litert::internal::AttachOutput(&probs, sl);
+      }
+
+      auto& ctx_out = add_runtime_bmm(probs, v_out, kLiteRtElementTypeFloat32,
+                                      {1, kHeads, kRows, kDepth});
+      ctx_out.SetName(p + "_out");
+      graph.Outputs().push_back(&ctx_out);
+    };
+
+    add_block("sliding", sliding_bool_mask);
+    add_block("global", global_bool_mask);
+    return model;
+  };
+
+  uint32_t state = 202604u;
+  const auto next = [&]() -> float {
+    state = state * 1664525u + 1013904223u;
+    return static_cast<float>((state >> 8) & 0xffffu) / 65535.0f * 2.0f - 1.0f;
+  };
+  const size_t kv_elems = static_cast<size_t>(kHeads) * kSeq * kDepth;
+  const size_t upd_elems = static_cast<size_t>(kHeads) * kDepth;
+  const size_t q_elems = static_cast<size_t>(kHeads) * kRows * kDepth;
+  const size_t rel_elems = static_cast<size_t>(kHeads) * kRows * kWindow;
+  const size_t sink_elems = static_cast<size_t>(kHeads) * kRows;
+
+  std::vector<uint16_t> k_init[2], v_init[2], k_upd_h[2], v_upd_h[2];
+  std::vector<float> q_h[2], rel_h[2], sink_h[2];
+  for (int b = 0; b < 2; ++b) {
+    k_init[b].resize(kv_elems);
+    v_init[b].resize(kv_elems);
+    k_upd_h[b].resize(upd_elems);
+    v_upd_h[b].resize(upd_elems);
+    q_h[b].resize(q_elems);
+    rel_h[b].resize(rel_elems);
+    sink_h[b].resize(sink_elems);
+    for (size_t i = 0; i < kv_elems; ++i) {
+      k_init[b][i] = Fp16Bits(next() * 0.4f);
+      v_init[b][i] = Fp16Bits(next() * 0.8f);
+    }
+    for (size_t i = 0; i < upd_elems; ++i) {
+      k_upd_h[b][i] = Fp16Bits(next() * 0.4f);
+      v_upd_h[b][i] = Fp16Bits(next() * 0.8f);
+    }
+    for (size_t i = 0; i < q_elems; ++i) q_h[b][i] = next() * 0.4f;
+    for (size_t i = 0; i < rel_elems; ++i) rel_h[b][i] = next() * 1.2f;
+    for (size_t i = 0; i < sink_elems; ++i) sink_h[b][i] = next() * 1.5f + 0.3f;
+  }
+
+  for (const bool fuse : {true, false}) {
+    SCOPED_TRACE(::testing::Message() << "fuse=" << fuse);
+    ScopedTestEnv fuse_env(
+        "LITERT_NVIDIA_TENSORRT_FUSE_SINK_REL_POS_DECODE_ATTENTION",
+        fuse ? "1" : "0");
+    ScopedTestEnv dec_env("LITERT_NVIDIA_TENSORRT_DECODE_ATTENTION_PLUGIN",
+                          "1");
+    ScopedTestEnv fp16_env("LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS", "1");
+
+    LiteRtModelT model = build_model();
+    auto built = litert::nvidia::BuildTensorRtEngine(litert::compiler::Subgraph(
+        LrtGetCompilerContext(), &model.Subgraph(0)));
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+
+    litert::nvidia::TensorRtLogger logger;
+    std::unique_ptr<nvinfer1::IRuntime> runtime(
+        nvinfer1::createInferRuntime(logger));
+    ASSERT_NE(runtime, nullptr);
+    std::unique_ptr<nvinfer1::ICudaEngine> engine(
+        runtime->deserializeCudaEngine(built->engine.data(),
+                                       built->engine.size()));
+    ASSERT_NE(engine, nullptr);
+    std::unique_ptr<nvinfer1::IEngineInspector> inspector(
+        engine->createEngineInspector());
+    ASSERT_NE(inspector, nullptr);
+    const std::string layers = inspector->getEngineInformation(
+        nvinfer1::LayerInformationFormat::kONELINE);
+    int attn_count = 0;
+    for (size_t at = layers.find("cuda_decode_attention");
+         at != std::string::npos;
+         at = layers.find("cuda_decode_attention", at + 1)) {
+      ++attn_count;
+    }
+    EXPECT_EQ(attn_count, fuse ? 2 : 0) << layers;
+    if (fuse) {
+      EXPECT_EQ(layers.find("Gather"), std::string::npos) << layers;
+      EXPECT_EQ(layers.find("Matrix Multiply"), std::string::npos) << layers;
+    }
+
+    std::unique_ptr<nvinfer1::IExecutionContext> ctx(
+        engine->createExecutionContext());
+    ASSERT_NE(ctx, nullptr);
+
+    void *d_pos = nullptr, *d_mask = nullptr, *d_params = nullptr,
+         *d_ks = nullptr, *d_vs = nullptr;
+    void *d_k[2] = {}, *d_v[2] = {}, *d_ku[2] = {}, *d_vu[2] = {}, *d_q[2] = {},
+         *d_rel[2] = {}, *d_sink[2] = {}, *d_out[2] = {};
+    ASSERT_EQ(cudaMalloc(&d_pos, sizeof(int32_t)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_mask, kSeq * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_params, 7 * sizeof(int32_t)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_ks, 4 * sizeof(int32_t)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_vs, 4 * sizeof(int32_t)), cudaSuccess);
+    for (int b = 0; b < 2; ++b) {
+      ASSERT_EQ(cudaMalloc(&d_k[b], kv_elems * sizeof(uint16_t)), cudaSuccess);
+      ASSERT_EQ(cudaMalloc(&d_v[b], kv_elems * sizeof(uint16_t)), cudaSuccess);
+      ASSERT_EQ(cudaMalloc(&d_ku[b], upd_elems * sizeof(uint16_t)),
+                cudaSuccess);
+      ASSERT_EQ(cudaMalloc(&d_vu[b], upd_elems * sizeof(uint16_t)),
+                cudaSuccess);
+      ASSERT_EQ(cudaMalloc(&d_q[b], q_elems * sizeof(float)), cudaSuccess);
+      ASSERT_EQ(cudaMalloc(&d_rel[b], rel_elems * sizeof(float)), cudaSuccess);
+      ASSERT_EQ(cudaMalloc(&d_sink[b], sink_elems * sizeof(float)),
+                cudaSuccess);
+      ASSERT_EQ(cudaMalloc(&d_out[b], q_elems * sizeof(float)), cudaSuccess);
+      ASSERT_EQ(
+          cudaMemcpy(d_ku[b], k_upd_h[b].data(), upd_elems * sizeof(uint16_t),
+                     cudaMemcpyHostToDevice),
+          cudaSuccess);
+      ASSERT_EQ(
+          cudaMemcpy(d_vu[b], v_upd_h[b].data(), upd_elems * sizeof(uint16_t),
+                     cudaMemcpyHostToDevice),
+          cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(d_q[b], q_h[b].data(), q_elems * sizeof(float),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(d_rel[b], rel_h[b].data(), rel_elems * sizeof(float),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(d_sink[b], sink_h[b].data(),
+                           sink_elems * sizeof(float), cudaMemcpyHostToDevice),
+                cudaSuccess);
+    }
+
+    const std::vector<void*> in_ptrs = {
+        d_pos,   d_mask,  d_params, d_ks,     d_vs,      d_k[0], d_v[0],
+        d_ku[0], d_vu[0], d_q[0],   d_rel[0], d_sink[0], d_k[1], d_v[1],
+        d_ku[1], d_vu[1], d_q[1],   d_rel[1], d_sink[1]};
+    ASSERT_EQ(built->input_names.size(), in_ptrs.size());
+    for (size_t i = 0; i < in_ptrs.size(); ++i) {
+      ASSERT_TRUE(
+          ctx->setTensorAddress(built->input_names[i].c_str(), in_ptrs[i]));
+    }
+    const std::vector<void*> out_ptrs = {d_k[0], d_v[0], d_out[0],
+                                         d_k[1], d_v[1], d_out[1]};
+    ASSERT_EQ(built->output_names.size(), out_ptrs.size());
+    for (size_t i = 0; i < out_ptrs.size(); ++i) {
+      ASSERT_TRUE(
+          ctx->setTensorAddress(built->output_names[i].c_str(), out_ptrs[i]));
+    }
+
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+    for (const int32_t pos : {0, 1, 63, 64, 200}) {
+      SCOPED_TRACE(::testing::Message() << "pos=" << pos);
+      std::vector<float> mask_f(kSeq, kFill);
+      for (int j = 0; j <= pos; ++j) mask_f[j] = 0.0f;
+      const std::array<int32_t, 7> params_h = {pos, pos + 1, pos + 1, 0,
+                                               0,   0,       0};
+      const std::array<int32_t, 4> ks_h = {0, 0, pos, 0};
+      const std::array<int32_t, 4> vs_h = {0, 0, 0, pos};
+      ASSERT_EQ(
+          cudaMemcpy(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice),
+          cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(d_mask, mask_f.data(), kSeq * sizeof(float),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(d_params, params_h.data(), sizeof(params_h),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(
+          cudaMemcpy(d_ks, ks_h.data(), sizeof(ks_h), cudaMemcpyHostToDevice),
+          cudaSuccess);
+      ASSERT_EQ(
+          cudaMemcpy(d_vs, vs_h.data(), sizeof(vs_h), cudaMemcpyHostToDevice),
+          cudaSuccess);
+      for (int b = 0; b < 2; ++b) {
+        ASSERT_EQ(
+            cudaMemcpy(d_k[b], k_init[b].data(), kv_elems * sizeof(uint16_t),
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+        ASSERT_EQ(
+            cudaMemcpy(d_v[b], v_init[b].data(), kv_elems * sizeof(uint16_t),
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+      }
+
+      ASSERT_TRUE(ctx->enqueueV3(stream));
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+      for (int b = 0; b < 2; ++b) {
+        const bool is_sliding = (b == 0);
+        std::vector<float> got(q_elems);
+        ASSERT_EQ(cudaMemcpy(got.data(), d_out[b], q_elems * sizeof(float),
+                             cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+
+        std::vector<double> k_ref(kv_elems), v_ref(kv_elems);
+        for (size_t i = 0; i < kv_elems; ++i) {
+          k_ref[i] = Fp16ToFloat(k_init[b][i]);
+          v_ref[i] = Fp16ToFloat(v_init[b][i]);
+        }
+        for (int h = 0; h < kHeads; ++h) {
+          for (int d = 0; d < kDepth; ++d) {
+            const size_t dst =
+                (static_cast<size_t>(h) * kSeq + pos) * kDepth + d;
+            const size_t src = static_cast<size_t>(h) * kDepth + d;
+            k_ref[dst] = Fp16ToFloat(k_upd_h[b][src]);
+            v_ref[dst] = Fp16ToFloat(v_upd_h[b][src]);
+          }
+        }
+        const int k_start = is_sliding ? std::max(0, pos - kWindow + 1) : 0;
+        for (int h = 0; h < kHeads; ++h) {
+          for (int r = 0; r < kRows; ++r) {
+            std::vector<double> scores;
+            std::vector<int> keys;
+            double max_s = sink_h[b][static_cast<size_t>(h) * kRows + r];
+            for (int j = k_start; j <= pos; ++j) {
+              double dot = 0.0;
+              for (int d = 0; d < kDepth; ++d) {
+                dot +=
+                    q_h[b][(static_cast<size_t>(h) * kRows + r) * kDepth + d] *
+                    k_ref[(static_cast<size_t>(h) * kSeq + j) * kDepth + d];
+              }
+              const int dist = pos - j;
+              if (dist >= 0 && dist < kWindow) {
+                dot += rel_h[b][(static_cast<size_t>(h) * kRows + r) * kWindow +
+                                dist];
+              }
+              scores.push_back(dot);
+              keys.push_back(j);
+              max_s = std::max(max_s, dot);
+            }
+            double denom =
+                std::exp(sink_h[b][static_cast<size_t>(h) * kRows + r] - max_s);
+            for (double& s : scores) {
+              s = std::exp(s - max_s);
+              denom += s;
+            }
+            for (int d = 0; d < kDepth; ++d) {
+              double acc = 0.0;
+              for (size_t idx = 0; idx < keys.size(); ++idx) {
+                acc +=
+                    (scores[idx] / denom) *
+                    v_ref[(static_cast<size_t>(h) * kSeq + keys[idx]) * kDepth +
+                          d];
+              }
+              const float actual =
+                  got[(static_cast<size_t>(h) * kRows + r) * kDepth + d];
+              EXPECT_NEAR(actual, acc, 2e-2 * std::fabs(acc) + 2e-2)
+                  << "block=" << b << " h=" << h << " r=" << r << " d=" << d;
+            }
+          }
+        }
+      }
+    }
+    cudaStreamDestroy(stream);
+    cudaFree(d_pos);
+    cudaFree(d_mask);
+    cudaFree(d_params);
+    cudaFree(d_ks);
+    cudaFree(d_vs);
+    for (int b = 0; b < 2; ++b) {
+      cudaFree(d_k[b]);
+      cudaFree(d_v[b]);
+      cudaFree(d_ku[b]);
+      cudaFree(d_vu[b]);
+      cudaFree(d_q[b]);
+      cudaFree(d_rel[b]);
+      cudaFree(d_sink[b]);
+      cudaFree(d_out[b]);
+    }
+  }
+}

@@ -34,6 +34,7 @@ exports_files(
 cuda_library(
     name = "gemma4_head_kernels_cuda",
     srcs = [
+        "bias_attention.cu",
         "concat_last_axis.cu",
         "decode_attention.cu",
         "gated_delta.cu",
