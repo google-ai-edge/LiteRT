@@ -3321,6 +3321,18 @@ size_t BytesOfDataType(nvinfer1::DataType type) {
   }
 }
 
+// Static byte size of an engine tensor, or 0 for dynamic/sub-byte/empty names.
+size_t EngineTensorStaticBytes(const nvinfer1::ICudaEngine& engine,
+                               const std::string& name) {
+  if (name.empty()) {
+    return 0;
+  }
+  const nvinfer1::Dims dims = engine.getTensorShape(name.c_str());
+  return litert::nvidia::EngineTensorMinBytes(
+      dims.d, dims.nbDims,
+      BytesOfDataType(engine.getTensorDataType(name.c_str())));
+}
+
 class LiteRtDispatchDeviceContextT {
  public:
   explicit LiteRtDispatchDeviceContextT(
@@ -4985,6 +4997,15 @@ class LiteRtDispatchInvocationContextT {
                    "Input tensor-buffer layout does not match NVIDIA engine: " +
                        bytecode_.input_names[index]);
     }
+    const size_t required_bytes =
+        ExpectedEngineTensorBytes(bytecode_.input_names[index]);
+    if (!litert::nvidia::TensorBufferRecordFitsEngineTensor(record->size,
+                                                            required_bytes)) {
+      return Error(kLiteRtStatusErrorInvalidArgument,
+                   litert::nvidia::FormatUndersizedTensorBufferError(
+                       "Input", bytecode_.input_names[index], record->size,
+                       required_bytes));
+    }
     input_handles_[index] = handle;
     return {};
   }
@@ -5006,6 +5027,15 @@ class LiteRtDispatchInvocationContextT {
           kLiteRtStatusErrorInvalidArgument,
           "Output tensor-buffer layout does not match NVIDIA engine: " +
               bytecode_.output_names[index]);
+    }
+    const size_t required_bytes =
+        ExpectedEngineTensorBytes(bytecode_.output_names[index]);
+    if (!litert::nvidia::TensorBufferRecordFitsEngineTensor(record->size,
+                                                            required_bytes)) {
+      return Error(kLiteRtStatusErrorInvalidArgument,
+                   litert::nvidia::FormatUndersizedTensorBufferError(
+                       "Output", bytecode_.output_names[index], record->size,
+                       required_bytes));
     }
     output_handles_[index] = handle;
     return {};
@@ -5640,12 +5670,14 @@ class LiteRtDispatchInvocationContextT {
     for (const auto& name : bytecode_.input_names) {
       tensor_locations_.emplace(name, engine_->getTensorLocation(name.c_str()));
       tensor_types_.emplace(name, engine_->getTensorDataType(name.c_str()));
+      tensor_bytes_.emplace(name, EngineTensorStaticBytes(*engine_, name));
     }
     for (const auto& name : bytecode_.output_names) {
       if (!name.empty()) {
         tensor_locations_.emplace(name,
                                   engine_->getTensorLocation(name.c_str()));
         tensor_types_.emplace(name, engine_->getTensorDataType(name.c_str()));
+        tensor_bytes_.emplace(name, EngineTensorStaticBytes(*engine_, name));
       }
     }
   }
@@ -9081,33 +9113,24 @@ class LiteRtDispatchInvocationContextT {
     StagedOutput& staged = staged_outputs_[index];
     staged.target = nullptr;
     bound_in_place_[index] = false;
-    const auto* begin = static_cast<const char*>(device_ptr);
-    bool shared = false;
-    for (const auto& [input_ptr, input_size] : input_ranges_) {
-      const auto* input_begin = static_cast<const char*>(input_ptr);
-      if (input_begin != nullptr && input_begin < begin + size &&
-          begin < input_begin + input_size) {
-        shared = true;
+    switch (litert::nvidia::ClassifySharedOutput(
+        input_ranges_, in_place_input_of_output_[index], device_ptr, size)) {
+      case litert::nvidia::SharedOutputDisposition::kNotShared:
+        return device_ptr;
+      case litert::nvidia::SharedOutputDisposition::kInPlace:
+        bound_in_place_[index] = true;
+        if (!staged.in_place_logged) {
+          staged.in_place_logged = true;
+          LITERT_LOG(LITERT_INFO,
+                     "NVIDIA dispatch %s: output %s is updated in place of "
+                     "input %d (%zu bytes that are not copied)",
+                     bytecode_.function_name.c_str(),
+                     bytecode_.output_names[index].c_str(),
+                     in_place_input_of_output_[index], size);
+        }
+        return device_ptr;
+      case litert::nvidia::SharedOutputDisposition::kStagedFallback:
         break;
-      }
-    }
-    if (!shared || size == 0) {
-      return device_ptr;
-    }
-    if (litert::nvidia::BoundInPlaceOfInput(input_ranges_,
-                                            in_place_input_of_output_[index],
-                                            device_ptr, size)) {
-      bound_in_place_[index] = true;
-      if (!staged.in_place_logged) {
-        staged.in_place_logged = true;
-        LITERT_LOG(LITERT_INFO,
-                   "NVIDIA dispatch %s: output %s is updated in place of "
-                   "input %d (%zu bytes that are not copied)",
-                   bytecode_.function_name.c_str(),
-                   bytecode_.output_names[index].c_str(),
-                   in_place_input_of_output_[index], size);
-      }
-      return device_ptr;
     }
     if (staged.capacity < size) {
       void* buffer = nullptr;
@@ -9115,12 +9138,9 @@ class LiteRtDispatchInvocationContextT {
           CudaOk(cudaMalloc(&buffer, size), "cudaMalloc staged output"));
       staged.device = std::shared_ptr<void>(buffer, cudaFree);
       staged.capacity = size;
-      LITERT_LOG(LITERT_INFO,
-                 "NVIDIA dispatch %s: output %s shares an input's memory "
-                 "without an engine alias; the engine writes it to a buffer "
-                 "of its own (%zu bytes) copied back after each step",
-                 bytecode_.function_name.c_str(),
-                 bytecode_.output_names[index].c_str(), size);
+      const std::string warning = litert::nvidia::FormatStagedStateWarning(
+          bytecode_.function_name, bytecode_.output_names[index], size);
+      LITERT_LOG(LITERT_WARNING, "%s", warning.c_str());
     }
     staged.target = device_ptr;
     staged.bytes = size;
@@ -10180,6 +10200,24 @@ class LiteRtDispatchInvocationContextT {
     return {};
   }
 
+  // Minimum static bytes the engine expects for `tensor_name`, or 0 when
+  // dynamic/empty/unavailable.
+  size_t ExpectedEngineTensorBytes(const std::string& tensor_name) const {
+    if (tensor_name.empty()) {
+      return 0;
+    }
+    if (engine_ != nullptr) {
+      return EngineTensorStaticBytes(*engine_, tensor_name);
+    }
+    if (aot_residency_) {
+      const auto it = tensor_bytes_.find(tensor_name);
+      if (it != tensor_bytes_.end()) {
+        return it->second;
+      }
+    }
+    return 0;
+  }
+
   // Whether the engine keeps a float32 boundary tensor as FP16 (a KV cache
   // the compiler declared half: Fp16CacheStorageEnabled), from the probed
   // metadata or the engine.
@@ -10278,6 +10316,7 @@ class LiteRtDispatchInvocationContextT {
   std::optional<litert::nvidia::TensorRtArtifactFingerprint> aot_fingerprint_;
   std::unordered_map<std::string, nvinfer1::TensorLocation> tensor_locations_;
   std::unordered_map<std::string, nvinfer1::DataType> tensor_types_;
+  std::unordered_map<std::string, size_t> tensor_bytes_;
   bool resident_has_run_ = false;
   litert::nvidia::TensorRtBytecode bytecode_;
   litert::nvidia::MemoryProfiler memory_profiler_;
