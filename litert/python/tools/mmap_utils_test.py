@@ -19,6 +19,7 @@ import mmap
 import os
 import sys
 import tempfile
+from unittest import mock
 
 import os # import gfile
 from absl.testing import absltest as googletest
@@ -149,6 +150,31 @@ class MmapUtilsTest(googletest.TestCase):
         self._test_data[10:20],
         mmap_utils.get_file_contents(self._mappable_path, offset=10, size=10),
     )
+
+  def test_get_file_contents_closes_fd_while_view_is_live(self):
+    fd = os.open(self._mappable_path, os.O_RDONLY)
+    with mock.patch.object(os, 'open', return_value=fd):
+      view = mmap_utils.get_file_contents(self._mappable_path, offset=10)
+    with self.assertRaises(OSError):
+      os.fstat(fd)
+    self.assertEqual(self._test_data[10:], view)
+
+  def test_mapping_errors_close_fd(self):
+    for read_only in (True, False):
+      with self.subTest(read_only=read_only):
+        mode = os.O_RDONLY if read_only else os.O_RDWR
+        fd = os.open(self._mappable_path, mode)
+        self._raise_on_next_event('mmap.__new__', ValueError())
+        with mock.patch.object(os, 'open', return_value=fd):
+          with self.assertRaises(ValueError):
+            if read_only:
+              mmap_utils.get_file_contents(self._mappable_path)
+            else:
+              mmap_utils.get_mapped_buffer(
+                  self._mappable_path, len(self._test_data)
+              )
+        with self.assertRaises(OSError):
+          os.fstat(fd)
 
   def test_get_file_contents_non_mappable_file(self):
     # Make the next call to `mmap.mmap` fails.
