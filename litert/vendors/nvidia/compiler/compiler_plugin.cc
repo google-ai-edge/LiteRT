@@ -91,7 +91,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 57;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 58;
 
 enum class PartitionPolicy {
   kDefault,
@@ -808,6 +808,8 @@ std::string BuildCompilerSdkVersion() {
       litert::nvidia::kAuxStreamsVerifyVariable,
       litert::nvidia::kAuxStreamsDrafterVariable,
       litert::nvidia::kAdaptiveAuxStreamsVariable,
+      // =0: keep BF16 MoE router chain instead of FP32.
+      "LITERT_NVIDIA_TENSORRT_FP32_ROUTER",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {

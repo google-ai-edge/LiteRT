@@ -265,6 +265,13 @@ bool FuseGemvGroupsEnabled() {
                     /*default_value=*/true);
 }
 
+// Keep sigmoid-routed MoE router chains (FC -> LOGISTIC -> [+bias] -> TOPK_V2
+// -> bias-sub/renorm -> moe top_weights) in FP32 (kill-switch for A/B).
+bool Fp32RouterEnabled() {
+  return EnvEnabled("LITERT_NVIDIA_TENSORRT_FP32_ROUTER",
+                    /*default_value=*/true);
+}
+
 // Whether the GEMMs over blockwise INT4 weights run on the int8 tensor cores
 // (trtllm/subbyte_gemm_int8.cu), as the per-channel ones do: in a graph with
 // Gated DeltaNet layers (Qwen 3.5's hybrid stack), whose greedy outputs it
@@ -5361,6 +5368,9 @@ class TensorRtGraphBuilder {
     LITERT_RETURN_IF_ERROR(FindHcInjectNormBlocks(subgraph));
     FindFp32LogitsHead(subgraph, trtllm_head);
     FindFp32RouterLogits(subgraph);
+    if (Fp16ActivationsEnabled() && Fp32RouterEnabled()) {
+      FindFp32RouterChains(subgraph);
+    }
     if (megakernel_body_) {
       LITERT_RETURN_IF_ERROR(LowerMegakernel(subgraph));
     }
@@ -8666,6 +8676,19 @@ class TensorRtGraphBuilder {
   }
 
   Expected<nvinfer1::ITensor*> GetTensor(const Tensor& tensor) {
+    if (lowering_fp32_chain_) {
+      // An op of an FP32 chain reads the chain's FP32 values and exact FP32
+      // constants; every other reader keeps the BF16 value of tensor_map_.
+      if (auto it = fp32_chain_values_.find(tensor.Get());
+          it != fp32_chain_values_.end()) {
+        return it->second;
+      }
+      if (tensor.HasWeights() &&
+          tensor.ElementType() == litert::ElementType::Float32 &&
+          tensor.QTypeId() == kLiteRtQuantizationNone) {
+        return GetExactFp32Tensor(tensor);
+      }
+    }
     if (auto it = tensor_map_.find(tensor.Get()); it != tensor_map_.end()) {
       return it->second;
     }
@@ -8887,6 +8910,18 @@ class TensorRtGraphBuilder {
                                        std::to_string(tensor.TensorIndex()))));
       exact_fp32_map_[tensor.Get()] = out;
       return {};
+    }
+    if (lowering_fp32_chain_ && out != nullptr &&
+        out->getType() == nvinfer1::DataType::kFLOAT) {
+      out->setName(KeepName(UniqueName("fp32_chain_tensor_" +
+                                       std::to_string(tensor.TensorIndex()))));
+      fp32_chain_values_[tensor.Get()] = out;
+      if (graph_outputs_.count(tensor.Get()) != 0 &&
+          tensor.ElementType() == litert::ElementType::Float32 &&
+          tensor.QTypeId() == kLiteRtQuantizationNone &&
+          raw_output_map_.find(tensor.Get()) == raw_output_map_.end()) {
+        raw_output_map_[tensor.Get()] = out;
+      }
     }
     // FP16-activation invariant: no FP32 value enters the tensor map, so
     // every float consumer sees a uniform type and Myelin fuses freely.
@@ -12884,6 +12919,9 @@ class TensorRtGraphBuilder {
     if (weights == nullptr) {
       LITERT_ASSIGN_OR_RETURN(weights, GetTensor(op.Inputs()[1]));
     }
+    if (Fp16ActivationsEnabled() && lowering_fp32_chain_) {
+      compute_type = nvinfer1::DataType::kFLOAT;
+    }
     if (Fp16ActivationsEnabled()) {
       if (weights->getType() == nvinfer1::DataType::kINT4) {
         int64_t rows = 1;
@@ -13091,7 +13129,7 @@ class TensorRtGraphBuilder {
                    "Failed to add TensorRT TopK layer");
     }
     nvinfer1::ITensor* values = layer->getOutput(0);
-    if (Fp16ActivationsEnabled()) {
+    if (Fp16ActivationsEnabled() && !lowering_fp32_chain_) {
       LITERT_ASSIGN_OR_RETURN(values, AddCastTensor(values, ModeFloatType()));
     }
     LITERT_RETURN_IF_ERROR(SetOutputTensor(op.Outputs()[0], values));
@@ -18077,7 +18115,13 @@ class TensorRtGraphBuilder {
     } else {
       LITERT_ASSIGN_OR_RETURN(auto* x, GetTensor(op.Inputs()[0]));
       LITERT_ASSIGN_OR_RETURN(x, AddCastTensor(x, nvinfer1::DataType::kBF16));
-      LITERT_ASSIGN_OR_RETURN(auto* top_weights, GetTensor(op.Inputs()[1]));
+      nvinfer1::ITensor* top_weights = nullptr;
+      if (auto it = fp32_chain_values_.find(op.Inputs()[1].Get());
+          it != fp32_chain_values_.end()) {
+        top_weights = it->second;
+      } else {
+        LITERT_ASSIGN_OR_RETURN(top_weights, GetTensor(op.Inputs()[1]));
+      }
       LITERT_ASSIGN_OR_RETURN(
           top_weights, AddCastTensor(top_weights, nvinfer1::DataType::kFLOAT));
       LITERT_ASSIGN_OR_RETURN(auto* top_indices, GetTensor(op.Inputs()[2]));
@@ -20912,8 +20956,144 @@ class TensorRtGraphBuilder {
                  "Unsupported composite op during lowering");
   }
 
+  // Matches sigmoid-routed MoE router chains:
+  //   FC(x, FP32 const W) -> LOGISTIC -> [+ FP32 const bias] -> TOPK_V2
+  //   -> GATHER(FP32 const bias) / SUB / SUM / MAXIMUM / DIV / MUL / RESHAPE
+  //   -> CUSTOM:moe (or graph output).
+  void FindFp32RouterChains(const Subgraph& subgraph) {
+    const auto is_f32_const = [](const Tensor& t) {
+      return t.HasWeights() &&
+             t.ElementType() == litert::ElementType::Float32 &&
+             t.QTypeId() == kLiteRtQuantizationNone;
+    };
+    size_t matched = 0;
+    for (const auto& op : subgraph.Ops()) {
+      if (op.Code() != kLiteRtOpCodeTflTopkV2 ||
+          op_order_.count(op.Get()) == 0 || op.Inputs().size() < 2 ||
+          op.Outputs().size() < 2) {
+        continue;
+      }
+      std::vector<LiteRtOp> upstream = {op.Get()};
+      auto cur_def = op.Inputs()[0].GetDefiningOp();
+      if (!cur_def || op_order_.count(cur_def->Get()) == 0) {
+        continue;
+      }
+      if (cur_def->Code() == kLiteRtOpCodeTflAdd &&
+          cur_def->Inputs().size() == 2 && HasNoFusedActivation(*cur_def)) {
+        const Tensor lhs = cur_def->Inputs()[0];
+        const Tensor rhs = cur_def->Inputs()[1];
+        if (!lhs.HasWeights() && is_f32_const(rhs)) {
+          upstream.push_back(cur_def->Get());
+          cur_def = lhs.GetDefiningOp();
+        } else if (is_f32_const(lhs) && !rhs.HasWeights()) {
+          upstream.push_back(cur_def->Get());
+          cur_def = rhs.GetDefiningOp();
+        } else {
+          continue;
+        }
+      }
+      if (!cur_def || op_order_.count(cur_def->Get()) == 0 ||
+          cur_def->Code() != kLiteRtOpCodeTflLogistic ||
+          cur_def->Inputs().empty()) {
+        continue;
+      }
+      upstream.push_back(cur_def->Get());
+      auto fc = cur_def->Inputs()[0].GetDefiningOp();
+      if (!fc || op_order_.count(fc->Get()) == 0 ||
+          fc->Code() != kLiteRtOpCodeTflFullyConnected ||
+          (fc->Inputs().size() != 2 && fc->Inputs().size() != 3) ||
+          !HasNoFusedActivation(*fc) || !is_f32_const(fc->Inputs()[1])) {
+        continue;
+      }
+      if (fc->Inputs().size() == 3 && fc->Inputs()[2].Get() != nullptr &&
+          !is_f32_const(fc->Inputs()[2])) {
+        continue;
+      }
+      upstream.push_back(fc->Get());
+
+      for (LiteRtOp u : upstream) {
+        fp32_chain_ops_.insert(u);
+      }
+      // Downstream BFS from TOPK_V2 values and bias-gather on indices.
+      std::vector<Tensor> worklist;
+      std::unordered_set<LiteRtTensor> visited_tensors;
+      auto push_tensor = [&](const Tensor& t) {
+        if (visited_tensors.insert(t.Get()).second) {
+          worklist.push_back(t);
+        }
+      };
+      push_tensor(op.Outputs()[0]);
+      // Follow indices into optional RESHAPE -> GATHER(const FP32, indices).
+      std::vector<Tensor> idx_worklist = {op.Outputs()[1]};
+      std::unordered_set<LiteRtTensor> visited_idx = {op.Outputs()[1].Get()};
+      while (!idx_worklist.empty()) {
+        Tensor idx_t = idx_worklist.back();
+        idx_worklist.pop_back();
+        for (const auto& use : idx_t.Uses()) {
+          const Op& user = use.user;
+          if (op_order_.count(user.Get()) == 0) continue;
+          if (user.Code() == kLiteRtOpCodeTflReshape && use.user_arg_ind == 0 &&
+              !user.Outputs().empty()) {
+            if (visited_idx.insert(user.Outputs()[0].Get()).second) {
+              idx_worklist.push_back(user.Outputs()[0]);
+            }
+          } else if (user.Code() == kLiteRtOpCodeTflGather &&
+                     use.user_arg_ind == 1 && user.Inputs().size() >= 2 &&
+                     is_f32_const(user.Inputs()[0]) &&
+                     !user.Outputs().empty()) {
+            fp32_chain_ops_.insert(user.Get());
+            push_tensor(user.Outputs()[0]);
+          }
+        }
+      }
+      while (!worklist.empty()) {
+        Tensor t = worklist.back();
+        worklist.pop_back();
+        for (const auto& use : t.Uses()) {
+          const Op& user = use.user;
+          if (op_order_.count(user.Get()) == 0 || user.Outputs().empty()) {
+            continue;
+          }
+          const auto code = user.Code();
+          bool take = false;
+          if (code == kLiteRtOpCodeTflReshape || code == kLiteRtOpCodeTflSum) {
+            take = use.user_arg_ind == 0;
+          } else if ((code == kLiteRtOpCodeTflAdd ||
+                      code == kLiteRtOpCodeTflSub ||
+                      code == kLiteRtOpCodeTflMul ||
+                      code == kLiteRtOpCodeTflDiv ||
+                      code == kLiteRtOpCodeTflMaximum) &&
+                     user.Inputs().size() == 2 && HasNoFusedActivation(user)) {
+            const Tensor other = user.Inputs()[1 - use.user_arg_ind];
+            auto other_def = other.GetDefiningOp();
+            take = is_f32_const(other) ||
+                   visited_tensors.count(other.Get()) != 0 ||
+                   (other_def.HasValue() &&
+                    fp32_chain_ops_.count(other_def->Get()) != 0);
+          }
+          if (take) {
+            fp32_chain_ops_.insert(user.Get());
+            push_tensor(user.Outputs()[0]);
+          }
+        }
+      }
+      ++matched;
+    }
+    if (matched > 0) {
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA TensorRT-RTX FP32 router chain matched: %zu blocks",
+                 matched);
+    }
+  }
+
   Expected<void> LowerOp(const Op& op) {
-    LITERT_RETURN_IF_ERROR(LowerOpByCode(op));
+    const bool prev_fp32_chain = lowering_fp32_chain_;
+    if (Fp16ActivationsEnabled() && fp32_chain_ops_.count(op.Get()) != 0) {
+      lowering_fp32_chain_ = true;
+    }
+    auto lowered = LowerOpByCode(op);
+    lowering_fp32_chain_ = prev_fp32_chain;
+    LITERT_RETURN_IF_ERROR(std::move(lowered));
     if (Fp16ActivationsEnabled() && IsExactFp32PathOp(op)) {
       return LowerExactFp32(op);
     }
@@ -21293,6 +21473,11 @@ class TensorRtGraphBuilder {
   // awaiting their owning op (see AddCudaSubbyteGemvGroup).
   std::unordered_map<LiteRtOp, size_t> op_order_;
   std::unordered_map<LiteRtOp, nvinfer1::ITensor*> fused_gemv_outputs_;
+  // Ops of the chains kept in FP32 (FindFp32RouterChains) and the chains'
+  // FP32 values; tensor_map_ keeps the BF16 value for every other reader.
+  std::unordered_set<LiteRtOp> fp32_chain_ops_;
+  std::unordered_map<LiteRtTensor, nvinfer1::ITensor*> fp32_chain_values_;
+  bool lowering_fp32_chain_ = false;
   // Subgraph-input caches updated in place (see FindInPlaceCacheUpdates),
   // by cache input and by updated output.
   std::unordered_map<LiteRtTensor, InPlaceCache> in_place_caches_;

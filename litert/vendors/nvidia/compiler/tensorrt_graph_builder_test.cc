@@ -9840,3 +9840,294 @@ TEST(TensorRtGraphBuilderTest, Fp32LogitsTailTakesConstantAddAndReshapesHead) {
     EXPECT_NEAR(got_fp32_tail[r], expected_tail, 1e-3) << "tail r=" << r;
   }
 }
+
+TEST(TensorRtGraphBuilderTest, Fp32RouterChainPreservesTopKOrderAndWeights) {
+  constexpr int32_t kDim = 16;
+  constexpr int32_t kExperts = 16;
+  constexpr int32_t kTopK = 4;
+  std::vector<float> w_vals(static_cast<size_t>(kExperts) * kDim, 0.0f);
+  std::vector<float> bias_vals(kExperts, 0.0f);
+  for (int e = 0; e < kExperts; ++e) {
+    // Distinct closely-spaced logits that would collide if truncated to BF16.
+    w_vals[static_cast<size_t>(e) * kDim + 0] =
+        0.5f + 0.004f * static_cast<float>(e);
+    w_vals[static_cast<size_t>(e) * kDim + 1] =
+        -0.01f * static_cast<float>(e % 5);
+    bias_vals[e] = 0.0123f * static_cast<float>((e % 7) - 3);
+  }
+  const int32_t k_val = kTopK;
+  const std::vector<int32_t> flat_shape = {kTopK};
+  const int32_t sum_axis = 2;
+  const float eps_floor = 1e-4f;
+  const float route_scale = 8.0f;
+
+  auto run_router = [&](const char* fp32_router_env,
+                        const std::vector<float>& host_in,
+                        std::vector<float>* out_weights,
+                        std::vector<int32_t>* out_indices) {
+    LiteRtModelT model;
+    auto& sg = model.EmplaceSubgraph();
+    auto& x = sg.EmplaceTensor();
+    x.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 1, kDim}));
+    auto& w = sg.EmplaceTensor();
+    w.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {kExperts, kDim}));
+    SetWeightsFromUnownedBuffer(
+        w.Weights(), litert::BufferRef<uint8_t>(
+                         reinterpret_cast<const uint8_t*>(w_vals.data()),
+                         w_vals.size() * sizeof(float)));
+    auto& logits = sg.EmplaceTensor();
+    logits.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 1, kExperts}));
+    auto& fc = sg.EmplaceOp();
+    fc.SetOpCode(kLiteRtOpCodeTflFullyConnected);
+    tflite::FullyConnectedOptionsT fc_opts;
+    fc_opts.fused_activation_function = tflite::ActivationFunctionType_NONE;
+    tflite::BuiltinOptionsUnion fc_u;
+    fc_u.Set(std::move(fc_opts));
+    litert::internal::SetTflOptions(fc, std::move(fc_u));
+    litert::internal::AttachInput(&x, fc);
+    litert::internal::AttachInput(&w, fc);
+    litert::internal::AttachOutput(&logits, fc);
+
+    auto& probs = sg.EmplaceTensor();
+    probs.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 1, kExperts}));
+    auto& sig = sg.EmplaceOp();
+    sig.SetOpCode(kLiteRtOpCodeTflLogistic);
+    litert::internal::AttachInput(&logits, sig);
+    litert::internal::AttachOutput(&probs, sig);
+
+    auto& bias3d = sg.EmplaceTensor();
+    bias3d.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 1, kExperts}));
+    SetWeightsFromUnownedBuffer(
+        bias3d.Weights(),
+        litert::BufferRef<uint8_t>(
+            reinterpret_cast<const uint8_t*>(bias_vals.data()),
+            bias_vals.size() * sizeof(float)));
+    auto& biased = sg.EmplaceTensor();
+    biased.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 1, kExperts}));
+    auto& add = sg.EmplaceOp();
+    add.SetOpCode(kLiteRtOpCodeTflAdd);
+    tflite::AddOptionsT add_opts;
+    add_opts.fused_activation_function = tflite::ActivationFunctionType_NONE;
+    tflite::BuiltinOptionsUnion add_u;
+    add_u.Set(std::move(add_opts));
+    litert::internal::SetTflOptions(add, std::move(add_u));
+    litert::internal::AttachInput(&probs, add);
+    litert::internal::AttachInput(&bias3d, add);
+    litert::internal::AttachOutput(&biased, add);
+
+    auto& k_t = sg.EmplaceTensor();
+    k_t.SetType(MakeRankedTensorType(kLiteRtElementTypeInt32, {}));
+    SetWeightsFromUnownedBuffer(
+        k_t.Weights(), litert::BufferRef<uint8_t>(&k_val, sizeof(k_val)));
+    auto& top_vals = sg.EmplaceTensor();
+    top_vals.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 1, kTopK}));
+    auto& top_idx = sg.EmplaceTensor();
+    top_idx.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeInt32, {1, 1, kTopK}));
+    auto& topk = sg.EmplaceOp();
+    topk.SetOpCode(kLiteRtOpCodeTflTopkV2);
+    litert::internal::AttachInput(&biased, topk);
+    litert::internal::AttachInput(&k_t, topk);
+    litert::internal::AttachOutput(&top_vals, topk);
+    litert::internal::AttachOutput(&top_idx, topk);
+
+    auto& shape_t = sg.EmplaceTensor();
+    shape_t.SetType(MakeRankedTensorType(kLiteRtElementTypeInt32, {1}));
+    SetWeightsFromUnownedBuffer(
+        shape_t.Weights(),
+        litert::BufferRef<uint8_t>(
+            reinterpret_cast<const uint8_t*>(flat_shape.data()),
+            flat_shape.size() * sizeof(int32_t)));
+    auto& flat_idx = sg.EmplaceTensor();
+    flat_idx.SetType(MakeRankedTensorType(kLiteRtElementTypeInt32, {kTopK}));
+    auto& rsh = sg.EmplaceOp();
+    rsh.SetOpCode(kLiteRtOpCodeTflReshape);
+    litert::internal::AttachInput(&top_idx, rsh);
+    litert::internal::AttachInput(&shape_t, rsh);
+    litert::internal::AttachOutput(&flat_idx, rsh);
+
+    auto& bias1d = sg.EmplaceTensor();
+    bias1d.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {kExperts}));
+    SetWeightsFromUnownedBuffer(
+        bias1d.Weights(),
+        litert::BufferRef<uint8_t>(
+            reinterpret_cast<const uint8_t*>(bias_vals.data()),
+            bias_vals.size() * sizeof(float)));
+    auto& gathered = sg.EmplaceTensor();
+    gathered.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {kTopK}));
+    auto& gather = sg.EmplaceOp();
+    gather.SetOpCode(kLiteRtOpCodeTflGather);
+    tflite::GatherOptionsT g_opts;
+    g_opts.axis = 0;
+    g_opts.batch_dims = 0;
+    tflite::BuiltinOptionsUnion g_u;
+    g_u.Set(std::move(g_opts));
+    litert::internal::SetTflOptions(gather, std::move(g_u));
+    litert::internal::AttachInput(&bias1d, gather);
+    litert::internal::AttachInput(&flat_idx, gather);
+    litert::internal::AttachOutput(&gathered, gather);
+
+    auto& unbiased = sg.EmplaceTensor();
+    unbiased.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 1, kTopK}));
+    auto& sub = sg.EmplaceOp();
+    sub.SetOpCode(kLiteRtOpCodeTflSub);
+    tflite::SubOptionsT sub_opts;
+    sub_opts.fused_activation_function = tflite::ActivationFunctionType_NONE;
+    tflite::BuiltinOptionsUnion sub_u;
+    sub_u.Set(std::move(sub_opts));
+    litert::internal::SetTflOptions(sub, std::move(sub_u));
+    litert::internal::AttachInput(&top_vals, sub);
+    litert::internal::AttachInput(&gathered, sub);
+    litert::internal::AttachOutput(&unbiased, sub);
+
+    auto& axis_t = sg.EmplaceTensor();
+    axis_t.SetType(MakeRankedTensorType(kLiteRtElementTypeInt32, {1}));
+    SetWeightsFromUnownedBuffer(
+        axis_t.Weights(),
+        litert::BufferRef<uint8_t>(&sum_axis, sizeof(sum_axis)));
+    auto& sum_t = sg.EmplaceTensor();
+    sum_t.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 1, 1}));
+    auto& sum_op = sg.EmplaceOp();
+    sum_op.SetOpCode(kLiteRtOpCodeTflSum);
+    tflite::ReducerOptionsT red_opts;
+    red_opts.keep_dims = true;
+    tflite::BuiltinOptionsUnion red_u;
+    red_u.Set(std::move(red_opts));
+    litert::internal::SetTflOptions(sum_op, std::move(red_u));
+    litert::internal::AttachInput(&unbiased, sum_op);
+    litert::internal::AttachInput(&axis_t, sum_op);
+    litert::internal::AttachOutput(&sum_t, sum_op);
+
+    auto& floor_t = sg.EmplaceTensor();
+    floor_t.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 1, 1}));
+    SetWeightsFromUnownedBuffer(
+        floor_t.Weights(),
+        litert::BufferRef<uint8_t>(&eps_floor, sizeof(eps_floor)));
+    auto& denom = sg.EmplaceTensor();
+    denom.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 1, 1}));
+    auto& max_op = sg.EmplaceOp();
+    max_op.SetOpCode(kLiteRtOpCodeTflMaximum);
+    litert::internal::AttachInput(&sum_t, max_op);
+    litert::internal::AttachInput(&floor_t, max_op);
+    litert::internal::AttachOutput(&denom, max_op);
+
+    auto& norm = sg.EmplaceTensor();
+    norm.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 1, kTopK}));
+    auto& div_op = sg.EmplaceOp();
+    div_op.SetOpCode(kLiteRtOpCodeTflDiv);
+    tflite::DivOptionsT div_opts;
+    div_opts.fused_activation_function = tflite::ActivationFunctionType_NONE;
+    tflite::BuiltinOptionsUnion div_u;
+    div_u.Set(std::move(div_opts));
+    litert::internal::SetTflOptions(div_op, std::move(div_u));
+    litert::internal::AttachInput(&unbiased, div_op);
+    litert::internal::AttachInput(&denom, div_op);
+    litert::internal::AttachOutput(&norm, div_op);
+
+    auto& scale_t = sg.EmplaceTensor();
+    scale_t.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {}));
+    SetWeightsFromUnownedBuffer(
+        scale_t.Weights(),
+        litert::BufferRef<uint8_t>(&route_scale, sizeof(route_scale)));
+    auto& out_w = sg.EmplaceTensor();
+    out_w.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 1, kTopK}));
+    auto& mul_op = sg.EmplaceOp();
+    mul_op.SetOpCode(kLiteRtOpCodeTflMul);
+    tflite::MulOptionsT mul_opts;
+    mul_opts.fused_activation_function = tflite::ActivationFunctionType_NONE;
+    tflite::BuiltinOptionsUnion mul_u;
+    mul_u.Set(std::move(mul_opts));
+    litert::internal::SetTflOptions(mul_op, std::move(mul_u));
+    litert::internal::AttachInput(&norm, mul_op);
+    litert::internal::AttachInput(&scale_t, mul_op);
+    litert::internal::AttachOutput(&out_w, mul_op);
+
+    sg.Inputs().push_back(&x);
+    sg.Outputs().push_back(&out_w);
+    sg.Outputs().push_back(&top_idx);
+
+    ScopedTestEnv env("LITERT_NVIDIA_TENSORRT_FP32_ROUTER", fp32_router_env);
+    litert::compiler::Subgraph graph(LrtGetCompilerContext(), &sg);
+    auto built = litert::nvidia::BuildTensorRtEngine(graph);
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+
+    litert::nvidia::TensorRtLogger logger;
+    std::unique_ptr<nvinfer1::IRuntime> runtime(
+        nvinfer1::createInferRuntime(logger));
+    std::unique_ptr<nvinfer1::ICudaEngine> engine(
+        runtime->deserializeCudaEngine(built->engine.data(),
+                                       built->engine.size()));
+    ASSERT_NE(engine, nullptr);
+    std::unique_ptr<nvinfer1::IExecutionContext> ctx(
+        engine->createExecutionContext());
+    ASSERT_NE(ctx, nullptr);
+
+    void* d_in = nullptr;
+    void* d_w = nullptr;
+    void* d_i = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_in, host_in.size() * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_w, kTopK * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_i, kTopK * sizeof(int32_t)), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_in, host_in.data(), host_in.size() * sizeof(float),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_TRUE(ctx->setTensorAddress(built->input_names[0].c_str(), d_in));
+    ASSERT_TRUE(ctx->setTensorAddress(built->output_names[0].c_str(), d_w));
+    ASSERT_TRUE(ctx->setTensorAddress(built->output_names[1].c_str(), d_i));
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+    ASSERT_TRUE(ctx->enqueueV3(stream));
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    out_weights->resize(kTopK);
+    out_indices->resize(kTopK);
+    ASSERT_EQ(cudaMemcpy(out_weights->data(), d_w, kTopK * sizeof(float),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(out_indices->data(), d_i, kTopK * sizeof(int32_t),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    cudaStreamDestroy(stream);
+    cudaFree(d_in);
+    cudaFree(d_w);
+    cudaFree(d_i);
+  };
+
+  std::vector<float> host_in(kDim, 0.0f);
+  host_in[0] = 1.0f;
+  host_in[1] = 0.5f;
+  std::vector<float> got_w, off_w;
+  std::vector<int32_t> got_i, off_i;
+  ASSERT_NO_FATAL_FAILURE(run_router("1", host_in, &got_w, &got_i));
+  ASSERT_NO_FATAL_FAILURE(run_router("0", host_in, &off_w, &off_i));
+
+  std::vector<std::pair<double, int32_t>> scored;
+  std::vector<double> probs(kExperts);
+  for (int e = 0; e < kExperts; ++e) {
+    double dot = 0.0;
+    for (int d = 0; d < kDim; ++d) {
+      dot += host_in[d] * w_vals[static_cast<size_t>(e) * kDim + d];
+    }
+    probs[e] = 1.0 / (1.0 + std::exp(-dot));
+    scored.push_back({probs[e] + bias_vals[e], e});
+  }
+  std::stable_sort(
+      scored.begin(), scored.end(),
+      [](const auto& a, const auto& b) { return a.first > b.first; });
+  double denom = 0.0;
+  for (int i = 0; i < kTopK; ++i) denom += probs[scored[i].second];
+  denom = std::max(denom, static_cast<double>(eps_floor));
+  for (int i = 0; i < kTopK; ++i) {
+    EXPECT_EQ(got_i[i], scored[i].second) << "i=" << i;
+    EXPECT_NEAR(got_w[i], probs[scored[i].second] / denom * route_scale, 1e-4)
+        << "i=" << i;
+  }
+}
