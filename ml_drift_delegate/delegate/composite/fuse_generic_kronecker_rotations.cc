@@ -63,11 +63,12 @@ using ::ml_drift::ir::IrTensor;
 using ::ml_drift::ir::IrTensorId;
 
 template <typename TensorType>
-auto GetTensorSpan(const TensorType& t) {
+absl::Span<const typename TensorType::TensorStorageType::value_type>
+GetTensorSpan(const TensorType& t) {
   if (!t.spanned_data.empty()) {
-    return absl::MakeConstSpan(t.spanned_data);
+    return absl::MakeConstSpan(t.spanned_data.data(), t.spanned_data.size());
   }
-  return absl::MakeConstSpan(t.data);
+  return absl::MakeConstSpan(t.data.data(), t.data.size());
 }
 
 bool IsSupportedRotationDataType(DataType type) {
