@@ -89,7 +89,7 @@ class DuplicateTensorTest(absltest.TestCase):
     original_tensor_name = tfl_flatbuffer_utils.get_tensor_name(original_tensor)
     duplicated_tensor = subgraph.tensors[weight_tensor_idx]
     self.assertEqual(
-        duplicated_tensor.name,
+        tfl_flatbuffer_utils.get_tensor_name(duplicated_tensor),
         f'{original_tensor_name}_duplicated_{weight_tensor_idx}',
     )
     self.assertEqual(duplicated_tensor.type, original_tensor.type)
