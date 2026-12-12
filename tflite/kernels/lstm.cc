@@ -82,6 +82,9 @@ enum HybridTemporaryTensor {
 };
 
 constexpr int kLedgersToAdd = 9;
+// Block width assumed by SparseMatrixBatchVectorMultiplyAccumulate for hybrid
+// sparse LSTM weights.
+constexpr int kSparseBlockSize = 16;
 constexpr int kInputToInputWeightsLedgerOffset = 0;
 constexpr int kInputToForgetWeightsLedgerOffset = 1;
 constexpr int kInputToCellWeightsLedgerOffset = 2;
@@ -136,6 +139,98 @@ TfLiteStatus copy_ledger(const TfLiteSparsity* sparsity, TfLiteTensor* ledger) {
       output_data_ptr++;
     }
   }
+  return kTfLiteOk;
+}
+
+// The hybrid sparse LSTM kernel reads each stored weight block as
+// kSparseBlockSize consecutive int8 values and each stored block index as
+// index * kSparseBlockSize bytes into the quantized input vector. Verify that
+// `weights` actually uses that three-level layout: dense rows, CSR block
+// columns, dense inner block of kSparseBlockSize. Returns kTfLiteOk for a
+// weight without sparsity.
+TfLiteStatus VerifyLstmWeightSparsity(TfLiteContext* context,
+                                      const TfLiteTensor* weights) {
+  if (weights == nullptr || weights->sparsity == nullptr) {
+    return kTfLiteOk;
+  }
+  const TfLiteSparsity* sparsity = weights->sparsity;
+  TF_LITE_ENSURE(context, weights->dims != nullptr);
+  TF_LITE_ENSURE_EQ(context, weights->dims->size, 2);
+  TF_LITE_ENSURE(context, sparsity->traversal_order != nullptr);
+  TF_LITE_ENSURE(context, sparsity->dim_metadata != nullptr);
+  TF_LITE_ENSURE_EQ(context, sparsity->traversal_order->size, 3);
+  TF_LITE_ENSURE_EQ(context, sparsity->dim_metadata_size, 3);
+  TF_LITE_ENSURE(context, sparsity->block_map != nullptr);
+  TF_LITE_ENSURE_EQ(context, sparsity->block_map->size, 1);
+  TF_LITE_ENSURE_EQ(context, sparsity->block_map->data[0], 1);
+  TF_LITE_ENSURE_EQ(context, sparsity->traversal_order->data[0], 0);
+  TF_LITE_ENSURE_EQ(context, sparsity->traversal_order->data[1], 1);
+  TF_LITE_ENSURE_EQ(context, sparsity->traversal_order->data[2], 2);
+  TF_LITE_ENSURE_EQ(context, sparsity->dim_metadata[0].format,
+                    kTfLiteDimDense);
+  TF_LITE_ENSURE_EQ(context, sparsity->dim_metadata[1].format,
+                    kTfLiteDimSparseCSR);
+  TF_LITE_ENSURE_EQ(context, sparsity->dim_metadata[2].format,
+                    kTfLiteDimDense);
+  TF_LITE_ENSURE_EQ(context, sparsity->dim_metadata[0].dense_size,
+                    weights->dims->data[0]);
+  TF_LITE_ENSURE_EQ(context, sparsity->dim_metadata[2].dense_size,
+                    kSparseBlockSize);
+  TF_LITE_ENSURE_EQ(context, weights->dims->data[1] % kSparseBlockSize, 0);
+  const TfLiteIntArray* segments =
+      sparsity->dim_metadata[1].array_segments;
+  const TfLiteIntArray* indices = sparsity->dim_metadata[1].array_indices;
+  TF_LITE_ENSURE(context, segments != nullptr);
+  TF_LITE_ENSURE(context, indices != nullptr);
+  TF_LITE_ENSURE_EQ(context, segments->size, weights->dims->data[0] + 1);
+  TF_LITE_ENSURE(context, segments->data[0] == 0);
+  TF_LITE_ENSURE_EQ(context, segments->data[segments->size - 1],
+                    indices->size);
+  const int block_columns = weights->dims->data[1] / kSparseBlockSize;
+  for (int i = 0; i < segments->size - 1; ++i) {
+    TF_LITE_ENSURE(context, segments->data[i] >= 0);
+    TF_LITE_ENSURE(context, segments->data[i] <= segments->data[i + 1]);
+    TF_LITE_ENSURE(context,
+                   segments->data[i + 1] - segments->data[i] <= UINT8_MAX);
+  }
+  for (int i = 0; i < indices->size; ++i) {
+    TF_LITE_ENSURE(context, indices->data[i] >= 0);
+    TF_LITE_ENSURE(context, indices->data[i] < block_columns);
+    TF_LITE_ENSURE(context, indices->data[i] <= UINT8_MAX);
+  }
+  TF_LITE_ENSURE(context,
+                 weights->bytes / kSparseBlockSize >=
+                     static_cast<size_t>(indices->size));
+  return kTfLiteOk;
+}
+
+// Verifies every sparse input weight of a full LSTM and requires the sparse
+// inputs to agree with the operator's single sparse decision, which is taken
+// from input_to_output_weights. A weight that is sparse while that decision is
+// dense would be read as a dense buffer by the kernel.
+TfLiteStatus VerifyLstmSparseWeights(TfLiteContext* context, TfLiteNode* node,
+                                     bool is_hybrid_op, bool is_sparse_op) {
+  const int weight_indices[] = {
+      kInputToInputWeightsTensor,     kInputToForgetWeightsTensor,
+      kInputToCellWeightsTensor,      kInputToOutputWeightsTensor,
+      kRecurrentToInputWeightsTensor, kRecurrentToForgetWeightsTensor,
+      kRecurrentToCellWeightsTensor,  kRecurrentToOutputWeightsTensor,
+      kProjectionWeightsTensor,
+  };
+  bool any_sparse = false;
+  for (int weight_index : weight_indices) {
+    const TfLiteTensor* weights =
+        GetOptionalInputTensor(context, node, weight_index);
+    if (weights == nullptr || weights->sparsity == nullptr) {
+      continue;
+    }
+    any_sparse = true;
+    TF_LITE_ENSURE_STATUS(VerifyLstmWeightSparsity(context, weights));
+  }
+  // Sparse LSTM weights are only supported by the hybrid (float input, int8
+  // weights) evaluation path.
+  TF_LITE_ENSURE(context, !any_sparse || is_hybrid_op);
+  TF_LITE_ENSURE_EQ(context, any_sparse, is_sparse_op);
   return kTfLiteOk;
 }
 
@@ -1374,6 +1469,8 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   const bool is_hybrid_op = IsHybridOp(input, input_to_output_weights);
 
   const bool is_sparse_op = (input_to_output_weights->sparsity != nullptr);
+  TF_LITE_ENSURE_STATUS(
+      VerifyLstmSparseWeights(context, node, is_hybrid_op, is_sparse_op));
 
   // The type of Integer LSTM.
   const int num_intermediate_tensors = node->intermediates->size;
@@ -1734,12 +1831,14 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
         node->temporaries->data[offset + kProjectionWeightsLedgerOffset] =
             op_data->ledger_index + kProjectionWeightsLedgerOffset;
         const TfLiteTensor* projection_weights =
-            GetInput(context, node, kProjectionWeightsTensor);
+            GetOptionalInputTensor(context, node, kProjectionWeightsTensor);
         TfLiteTensor* projection_weights_ledger =
             &context->tensors[op_data->ledger_index +
                               kProjectionWeightsLedgerOffset];
-        auto status = make_ledger(projection_weights->sparsity, context,
-                                  projection_weights_ledger);
+        auto status = make_ledger(projection_weights == nullptr
+                                      ? nullptr
+                                      : projection_weights->sparsity,
+                                  context, projection_weights_ledger);
         if (status != kTfLiteOk) return status;
       }
     }
@@ -1976,28 +2075,39 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
               &context->tensors[op_data->ledger_index +
                                 kProjectionWeightsLedgerOffset];
           if (!op_data->ledger_initialized) {
-            copy_ledger(input_to_input_weights == nullptr
-                            ? nullptr
-                            : input_to_input_weights->sparsity,
-                        input_to_input_weights_ledger);
-            copy_ledger(input_to_forget_weights->sparsity,
-                        input_to_forget_weights_ledger);
-            copy_ledger(input_to_cell_weights->sparsity,
-                        input_to_cell_weights_ledger);
-            copy_ledger(input_to_output_weights->sparsity,
-                        input_to_output_weights_ledger);
-            copy_ledger(recurrent_to_input_weights == nullptr
-                            ? nullptr
-                            : recurrent_to_input_weights->sparsity,
-                        recurrent_to_input_weights_ledger);
-            copy_ledger(recurrent_to_forget_weights->sparsity,
-                        recurrent_to_forget_weights_ledger);
-            copy_ledger(recurrent_to_cell_weights->sparsity,
-                        recurrent_to_cell_weights_ledger);
-            copy_ledger(recurrent_to_output_weights->sparsity,
-                        recurrent_to_output_weights_ledger);
-            copy_ledger(projection_weights->sparsity,
-                        projection_weights_ledger);
+            TF_LITE_ENSURE_STATUS(
+                copy_ledger(input_to_input_weights == nullptr
+                                ? nullptr
+                                : input_to_input_weights->sparsity,
+                            input_to_input_weights_ledger));
+            TF_LITE_ENSURE_STATUS(
+                copy_ledger(input_to_forget_weights->sparsity,
+                            input_to_forget_weights_ledger));
+            TF_LITE_ENSURE_STATUS(
+                copy_ledger(input_to_cell_weights->sparsity,
+                            input_to_cell_weights_ledger));
+            TF_LITE_ENSURE_STATUS(
+                copy_ledger(input_to_output_weights->sparsity,
+                            input_to_output_weights_ledger));
+            TF_LITE_ENSURE_STATUS(
+                copy_ledger(recurrent_to_input_weights == nullptr
+                                ? nullptr
+                                : recurrent_to_input_weights->sparsity,
+                            recurrent_to_input_weights_ledger));
+            TF_LITE_ENSURE_STATUS(
+                copy_ledger(recurrent_to_forget_weights->sparsity,
+                            recurrent_to_forget_weights_ledger));
+            TF_LITE_ENSURE_STATUS(
+                copy_ledger(recurrent_to_cell_weights->sparsity,
+                            recurrent_to_cell_weights_ledger));
+            TF_LITE_ENSURE_STATUS(
+                copy_ledger(recurrent_to_output_weights->sparsity,
+                            recurrent_to_output_weights_ledger));
+            TF_LITE_ENSURE_STATUS(
+                copy_ledger(projection_weights == nullptr
+                                ? nullptr
+                                : projection_weights->sparsity,
+                            projection_weights_ledger));
             op_data->ledger_initialized = true;
           }
           return lstm_eval::EvalHybrid(
@@ -2204,6 +2314,9 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE_EQ(context, weights->dims->size, 2);
   TF_LITE_ENSURE_EQ(context, weights->dims->data[0], 4 * activation_depth);
   TF_LITE_ENSURE_EQ(context, weights->dims->data[1], total_depth);
+  // The basic LSTM kernel reads the weights as a dense matrix. Sparse weights
+  // are only supported by the full hybrid kernel.
+  TF_LITE_ENSURE(context, weights->sparsity == nullptr);
 
   TF_LITE_ENSURE_EQ(context, bias->dims->size, 1);
   TF_LITE_ENSURE_EQ(context, bias->dims->data[0], 4 * activation_depth);
