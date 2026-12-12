@@ -28,6 +28,8 @@ package(
     default_visibility = ["//visibility:public"],
 )
 
+# copybara:uncomment(g3 only) exports_files(["selfie_multiclass_256x256.tflite"])
+
 cc_library(
     name = "image_utils",
     srcs = ["image_utils.cc"],
