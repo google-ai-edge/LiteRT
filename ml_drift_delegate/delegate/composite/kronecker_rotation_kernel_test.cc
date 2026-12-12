@@ -40,11 +40,13 @@
 #include "ml_drift/common/operations.h"  // from @ml_drift
 #include "ml_drift/common/precision.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
+#include "ml_drift/common/task/buffer_desc.h"  // from @ml_drift
 #include "ml_drift/common/task/gpu_operation.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "ml_drift/common/task/testing_util.h"  // from @ml_drift
 #include "ml_drift/common/task/tuning_type.h"  // from @ml_drift
 #include "ml_drift/common/tensor.h"  // from @ml_drift
+#include "ml_drift/common/types.h"  // from @ml_drift
 
 namespace litert::ml_drift {
 namespace {
@@ -972,12 +974,24 @@ TEST(KroneckerRotationAppleMmaTest,
     }
   }
 
-  // Small-C prefill (C < 2048) stays on the single-dispatch fused MMA kernel.
-  for (auto [inner, outer] :
-       std::vector<std::pair<int, int>>{{16, 16}, {32, 16}}) {
-    GpuModel model = build_model(BHWC(1, 1, 1024, inner * outer), inner, outer);
-    ASSERT_EQ(model.nodes.size(), 1u);
-    EXPECT_EQ(model.nodes[0].name, "kronecker_rotation_apple_mma");
+  // Large-batch MoE hidden projections (W >= 1024, C >= 512) also select the
+  // 2-pass coalesced Apple Metal MMA prefill kernels.
+  {
+    GpuModel moe = build_model(BHWC(1, 1, 1024, 32 * 16), 32, 16);
+    ASSERT_EQ(moe.nodes.size(), 2u);
+    EXPECT_EQ(moe.nodes[0].name, "kronecker_rotation_inner_apple_mma_prefill");
+    EXPECT_EQ(moe.nodes[1].name, "kronecker_rotation_outer_apple_mma_prefill");
+  }
+
+  // Below the channel/batch thresholds (C < 512 at W=1024, or C < 2048 at
+  // W < 1024), stay on the single-dispatch fused MMA kernel.
+  {
+    GpuModel tiny_c = build_model(BHWC(1, 1, 1024, 16 * 16), 16, 16);
+    ASSERT_EQ(tiny_c.nodes.size(), 1u);
+    EXPECT_EQ(tiny_c.nodes[0].name, "kronecker_rotation_apple_mma");
+    GpuModel small_w = build_model(BHWC(1, 1, 128, 32 * 16), 32, 16);
+    ASSERT_EQ(small_w.nodes.size(), 1u);
+    EXPECT_EQ(small_w.nodes[0].name, "kronecker_rotation_apple_mma");
   }
 
   // CC4 layouts stay on the single-dispatch fused MMA kernel (already coalesced
@@ -1338,6 +1352,354 @@ TEST(KroneckerRotationAppleMmaTest,
                               (out_row_base + r_l) * block_slices + s_col, c,
                               t_smem[out_off + r_l * 72 + t_l * 4 + c]);
                 }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    std::vector<float> expected =
+        ReferenceOuter(ReferenceInner(x_in, tokens, outer, inner, iw), tokens,
+                       outer, inner, ow);
+    EXPECT_THAT(y_out,
+                ::testing::Pointwise(
+                    FloatNearWithRelativeTolerance(2e-2f, 2e-2f), expected))
+        << "tokens=" << tokens << " " << inner << "x" << outer;
+  }
+}
+
+TEST(KroneckerRotationAppleMmaTest,
+     SelectsApple10NaxPrefillOnMetal4AndFallsBackCleanly) {
+  const ::ml_drift::GpuInfo m5_m4 = MakeAppleMetalGpuInfo(
+      "apple m5 max", ::ml_drift::MetalLanguageVersion::kMetal4_0);
+  auto build_model = [&](const ::ml_drift::GpuInfo& gpu_info, const BHWC& shape,
+                         int inner_size, int outer_size,
+                         bool cc4_layout = false) {
+    GpuModelBuilder builder(gpu_info, {}, CalculationsPrecision::kF16,
+                            TensorStorageType::kBuffer);
+    ::ml_drift::TensorDescriptor desc(
+        ::ml_drift::DataType::kFloat16, TensorStorageType::kBuffer,
+        shape.b > 1 ? ::ml_drift::Layout::kBHWC : ::ml_drift::Layout::kHWC,
+        cc4_layout ? ::ml_drift::TensorDescriptor::PhysicalLayout1D::kDHWBCC4
+                   : ::ml_drift::TensorDescriptor::PhysicalLayout1D::kDCHWBC4);
+    desc.SetBHWCShape(shape);
+    auto src = builder.AddTensor(desc);
+    std::vector<float> iw(static_cast<size_t>(inner_size) * inner_size, 0.1f);
+    std::vector<float> ow(static_cast<size_t>(outer_size) * outer_size, 0.1f);
+    auto dst = AddKroneckerRotation(&builder, src,
+                                    MakeAttr(inner_size, outer_size, iw, ow));
+    EXPECT_OK(dst);
+    GpuModel model;
+    if (dst.ok()) {
+      EXPECT_OK(builder.GetGpuModel({src.id}, {dst->id}, &model));
+    }
+    return model;
+  };
+
+  // Apple10 + Metal 4.0 selects 2-pass NAX prefill on all Qwen4 prefill shapes.
+  for (auto [tokens, inner, outer] :
+       std::vector<std::tuple<int, int, int>>{{128, 64, 32},
+                                              {128, 64, 64},
+                                              {128, 128, 64},
+                                              {1024, 64, 32},
+                                              {1024, 64, 64},
+                                              {1024, 128, 64},
+                                              {1024, 32, 16},
+                                              {8192, 32, 16}}) {
+    GpuModel model =
+        build_model(m5_m4, BHWC(1, 1, tokens, inner * outer), inner, outer);
+    ASSERT_EQ(model.nodes.size(), 2u)
+        << "tokens=" << tokens << " " << inner << "x" << outer;
+    EXPECT_EQ(model.nodes[0].name,
+              "kronecker_rotation_inner_apple_nax_prefill");
+    EXPECT_EQ(model.nodes[1].name,
+              "kronecker_rotation_outer_apple_nax_prefill");
+    EXPECT_TRUE(absl::StrContains(model.nodes[0].gpu_operation->code_,
+                                  "mpp::tensor_ops::matmul2d"));
+    EXPECT_TRUE(absl::StrContains(model.nodes[1].gpu_operation->code_,
+                                  "mpp::tensor_ops::matmul2d"));
+  }
+
+  // `has_bugs_with_mpp` falls back to coalesced Apple MMA prefill.
+  {
+    ::ml_drift::GpuInfo buggy = m5_m4;
+    buggy.metal_info.has_bugs_with_mpp = true;
+    GpuModel model = build_model(buggy, BHWC(1, 1, 1024, 128 * 64), 128, 64);
+    ASSERT_EQ(model.nodes.size(), 2u);
+    EXPECT_EQ(model.nodes[0].name,
+              "kronecker_rotation_inner_apple_mma_prefill");
+    EXPECT_EQ(model.nodes[1].name,
+              "kronecker_rotation_outer_apple_mma_prefill");
+  }
+  // Apple9 (M4) with Metal 4.0 falls back to coalesced Apple MMA prefill.
+  {
+    const ::ml_drift::GpuInfo m4_metal4 = MakeAppleMetalGpuInfo(
+        "apple m4 max", ::ml_drift::MetalLanguageVersion::kMetal4_0);
+    GpuModel model =
+        build_model(m4_metal4, BHWC(1, 1, 1024, 128 * 64), 128, 64);
+    ASSERT_EQ(model.nodes.size(), 2u);
+    EXPECT_EQ(model.nodes[0].name,
+              "kronecker_rotation_inner_apple_mma_prefill");
+    EXPECT_EQ(model.nodes[1].name,
+              "kronecker_rotation_outer_apple_mma_prefill");
+  }
+  // Decode (W=1) and CC4 prefill stay on single-dispatch Apple MMA even on
+  // Apple10 + Metal 4.0.
+  {
+    GpuModel decode = build_model(m5_m4, BHWC(1, 1, 1, 128 * 64), 128, 64);
+    ASSERT_EQ(decode.nodes.size(), 1u);
+    EXPECT_EQ(decode.nodes[0].name, "kronecker_rotation_apple_mma");
+    GpuModel cc4 = build_model(m5_m4, BHWC(1, 1, 1024, 128 * 64), 128, 64,
+                               /*cc4_layout=*/true);
+    ASSERT_EQ(cc4.nodes.size(), 1u);
+    EXPECT_EQ(cc4.nodes[0].name, "kronecker_rotation_apple_mma");
+  }
+  // Weight buffer exceeding `metal_info.buffer_max_size` is rejected by NAX
+  // (instead of silently creating an oversized `BufferDescriptor` when
+  // activations fit within `buffer_max_size`).
+  {
+    ::ml_drift::GpuInfo small_buf = m5_m4;
+    small_buf.metal_info.buffer_max_size = 6ULL * 1024 * 1024;
+    GpuModelBuilder builder(small_buf, {}, CalculationsPrecision::kF16,
+                            TensorStorageType::kBuffer);
+    ::ml_drift::TensorDescriptor desc(
+        ::ml_drift::DataType::kFloat16, TensorStorageType::kBuffer,
+        ::ml_drift::Layout::kHWC,
+        ::ml_drift::TensorDescriptor::PhysicalLayout1D::kDCHWBC4);
+    desc.SetBHWCShape(BHWC(1, 1, 64, 2048 * 16));
+    auto src = builder.AddTensor(desc);
+    auto dst = AddKroneckerRotation(
+        &builder, src,
+        MakeConstantAttr(/*inner_size=*/2048, /*outer_size=*/16,
+                         /*with_outer_stage=*/true));
+    ASSERT_OK(dst);
+    GpuModel model;
+    absl::Status status = builder.GetGpuModel({src.id}, {dst->id}, &model);
+    EXPECT_EQ(status.code(), absl::StatusCode::kResourceExhausted);
+  }
+  // Huge token counts whose NAX `GetGridSize().x` would overflow signed 32-bit
+  // `int` fall back cleanly without selecting NAX prefill.
+  for (int huge_w : {536870912, std::numeric_limits<int>::max()}) {
+    GpuModel huge = build_model(m5_m4, BHWC(1, 1, huge_w, 128 * 64), 128, 64);
+    ASSERT_FALSE(huge.nodes.empty());
+    for (const auto& node : huge.nodes) {
+      EXPECT_NE(node.name, "kronecker_rotation_inner_apple_nax_prefill");
+      EXPECT_NE(node.name, "kronecker_rotation_outer_apple_nax_prefill");
+    }
+  }
+}
+
+TEST(KroneckerRotationAppleMmaTest, Apple10NaxPrefillNeedsItsExactWorkGroups) {
+  const GpuInfo m5_m4 = MakeAppleMetalGpuInfo(
+      "apple m5 max", ::ml_drift::MetalLanguageVersion::kMetal4_0);
+  GpuModelBuilder builder(m5_m4, {}, CalculationsPrecision::kF16,
+                          TensorStorageType::kBuffer);
+  TensorDescriptor desc(DataType::kFloat16, TensorStorageType::kBuffer,
+                        ::ml_drift::Layout::kHWC,
+                        TensorDescriptor::PhysicalLayout1D::kDCHWBC4);
+  desc.SetBHWCShape(BHWC(1, 1, 1024, 128 * 64));
+  auto src = builder.AddTensor(desc);
+  auto dst = AddKroneckerRotation(
+      &builder, src,
+      MakeConstantAttr(/*inner_size=*/128, /*outer_size=*/64,
+                       /*with_outer_stage=*/true));
+  ASSERT_OK(dst);
+  GpuModel model;
+  ASSERT_OK(builder.GetGpuModel({src.id}, {dst->id}, &model));
+  ASSERT_EQ(model.nodes.size(), 2u);
+  ASSERT_EQ(model.nodes[0].name, "kronecker_rotation_inner_apple_nax_prefill");
+  ASSERT_EQ(model.nodes[1].name, "kronecker_rotation_outer_apple_nax_prefill");
+  for (const auto& node : model.nodes) {
+    ExpectOnlyFixedWorkGroupDispatch(m5_m4, node.gpu_operation.get());
+  }
+}
+
+TEST(KroneckerRotationAppleMmaTest,
+     Apple10NaxPrefillWeightsAndTilingSimulationMatchCpuReference) {
+  const ::ml_drift::GpuInfo m5_m4 = MakeAppleMetalGpuInfo(
+      "apple m5 max", ::ml_drift::MetalLanguageVersion::kMetal4_0);
+
+  auto read_fp16_weights = [](const ::ml_drift::GPUOperation& op) {
+    std::vector<float> out;
+    const auto& objs = op.args_.GetObjects();
+    const auto it = objs.find("weights");
+    EXPECT_NE(it, objs.end());
+    if (it == objs.end()) return out;
+    const auto* buf =
+        dynamic_cast<const ::ml_drift::BufferDescriptor*>(it->second.get());
+    EXPECT_NE(buf, nullptr);
+    if (buf == nullptr) return out;
+    EXPECT_EQ(buf->element_type, ::ml_drift::DataType::kFloat16);
+    EXPECT_EQ(buf->element_size, 1);
+    const size_t n = buf->data.size() / sizeof(::ml_drift::half);
+    out.resize(n);
+    const auto* ptr =
+        reinterpret_cast<const ::ml_drift::half*>(buf->data.data());
+    for (size_t i = 0; i < n; ++i) {
+      out[i] = static_cast<float>(ptr[i]);
+    }
+    return out;
+  };
+
+  for (auto [tokens, inner, outer] :
+       std::vector<std::tuple<int, int, int>>{{67, 64, 32},
+                                              {73, 128, 64},
+                                              {65, 16, 128},
+                                              {69, 64, 48},
+                                              {1025, 32, 16}}) {
+    const BHWC shape(1, 1, tokens, inner * outer);
+    const int block_slices = inner / 4;
+    const std::vector<float> iw =
+        FillSin(static_cast<size_t>(inner) * inner, 0.25f, 0.37f);
+    const std::vector<float> ow =
+        FillSin(static_cast<size_t>(outer) * outer, 0.25f, 0.53f);
+
+    GpuModelBuilder builder(m5_m4, {}, CalculationsPrecision::kF16,
+                            TensorStorageType::kBuffer);
+    auto src = builder.AddTensor(shape, ::ml_drift::DataType::kFloat16);
+    ASSERT_OK_AND_ASSIGN(
+        auto dst,
+        AddKroneckerRotation(&builder, src, MakeAttr(inner, outer, iw, ow)));
+    GpuModel model;
+    ASSERT_OK(builder.GetGpuModel({src.id}, {dst.id}, &model));
+    ASSERT_EQ(model.nodes.size(), 2u);
+    ASSERT_EQ(model.nodes[0].name,
+              "kronecker_rotation_inner_apple_nax_prefill");
+    ASSERT_EQ(model.nodes[1].name,
+              "kronecker_rotation_outer_apple_nax_prefill");
+
+    const std::vector<float> b1 =
+        read_fp16_weights(*model.nodes[0].gpu_operation);
+    const std::vector<float> a2 =
+        read_fp16_weights(*model.nodes[1].gpu_operation);
+    ASSERT_EQ(b1.size(), static_cast<size_t>(inner) * inner);
+    ASSERT_EQ(a2.size(), static_cast<size_t>(outer) * outer);
+
+    const std::vector<float> x_in =
+        FillSin(shape.DimensionsProduct(), 0.5f, 0.13f);
+    auto read_slice = [&](const std::vector<float>& buf, int x, int s, int c) {
+      return buf[static_cast<size_t>(x) * shape.c + s * 4 + c];
+    };
+    auto write_slice = [&](std::vector<float>& buf, int x, int s, int c,
+                           float v) {
+      buf[static_cast<size_t>(x) * shape.c + s * 4 + c] = v;
+    };
+
+    // Simulate Pass 1 NAX tiling and coalesced staging.
+    int n_tile = 0;
+    for (int cand : {128, 64, 32, 16}) {
+      if (inner % cand == 0) {
+        n_tile = cand;
+        break;
+      }
+    }
+    const int k_tile_p1 = (inner % 32 == 0) ? 32 : 16;
+    const int m_tile_p1 =
+        (n_tile == 128 || (tokens <= 128 && n_tile == 64)) ? 32 : 64;
+    const int num_t_tiles_p1 = (tokens + m_tile_p1 - 1) / m_tile_p1;
+    const int num_n_tiles_p1 = inner / n_tile;
+    std::vector<float> t_mid(x_in.size(), -999.0f);
+
+    for (int tg_n = 0; tg_n < num_n_tiles_p1; ++tg_n) {
+      const int n_base = tg_n * n_tile;
+      for (int r = 0; r < outer; ++r) {
+        const int row_slice = r * block_slices;
+        for (int tg_t = 0; tg_t < num_t_tiles_p1; ++tg_t) {
+          const int t_base = tg_t * m_tile_p1;
+          std::vector<float> c_tile(static_cast<size_t>(m_tile_p1) * n_tile,
+                                    0.0f);
+          for (int kp = 0; kp < inner / k_tile_p1; ++kp) {
+            std::vector<float> a_loc(static_cast<size_t>(m_tile_p1) * k_tile_p1,
+                                     0.0f);
+            for (int t_sub = 0; t_sub < m_tile_p1; ++t_sub) {
+              const int x_load = std::min(t_base + t_sub, tokens - 1);
+              for (int ks = 0; ks < k_tile_p1 / 4; ++ks) {
+                for (int c = 0; c < 4; ++c) {
+                  a_loc[t_sub * k_tile_p1 + ks * 4 + c] = read_slice(
+                      x_in, x_load, row_slice + kp * (k_tile_p1 / 4) + ks, c);
+                }
+              }
+            }
+            for (int m = 0; m < m_tile_p1; ++m) {
+              for (int n = 0; n < n_tile; ++n) {
+                float acc = c_tile[m * n_tile + n];
+                for (int k = 0; k < k_tile_p1; ++k) {
+                  acc += a_loc[m * k_tile_p1 + k] *
+                         b1[(kp * k_tile_p1 + k) * inner + n_base + n];
+                }
+                c_tile[m * n_tile + n] = acc;
+              }
+            }
+          }
+          for (int t_sub = 0; t_sub < m_tile_p1; ++t_sub) {
+            const int x_out = t_base + t_sub;
+            if (x_out >= tokens) continue;
+            for (int ns = 0; ns < n_tile / 4; ++ns) {
+              for (int c = 0; c < 4; ++c) {
+                write_slice(t_mid, x_out, row_slice + (n_base / 4) + ns, c,
+                            c_tile[t_sub * n_tile + ns * 4 + c]);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Simulate Pass 2 NAX tiling and zero-transpose coalesced staging.
+    int m_tile_p2 = 0;
+    for (int cand : {64, 32, 16}) {
+      if (outer % cand == 0) {
+        m_tile_p2 = cand;
+        break;
+      }
+    }
+    const int k_tile_p2 = (outer % 32 == 0) ? 32 : 16;
+    const int t_tile_p2 =
+        (m_tile_p2 == 64 || (tokens <= 128 && m_tile_p2 == 32)) ? 16 : 32;
+    const int n_tile_p2 = t_tile_p2 * 4;
+    const int num_t_tiles_p2 = (tokens + t_tile_p2 - 1) / t_tile_p2;
+    const int num_m_tiles_p2 = outer / m_tile_p2;
+    std::vector<float> y_out(x_in.size(), -999.0f);
+
+    for (int tg_m = 0; tg_m < num_m_tiles_p2; ++tg_m) {
+      const int m_base = tg_m * m_tile_p2;
+      for (int s_col = 0; s_col < block_slices; ++s_col) {
+        for (int tg_t = 0; tg_t < num_t_tiles_p2; ++tg_t) {
+          const int t_base = tg_t * t_tile_p2;
+          std::vector<float> c_tile(static_cast<size_t>(m_tile_p2) * n_tile_p2,
+                                    0.0f);
+          for (int kp = 0; kp < outer / k_tile_p2; ++kp) {
+            const int j_base = kp * k_tile_p2;
+            std::vector<float> b_loc(static_cast<size_t>(k_tile_p2) * n_tile_p2,
+                                     0.0f);
+            for (int jj = 0; jj < k_tile_p2; ++jj) {
+              for (int t_sub = 0; t_sub < t_tile_p2; ++t_sub) {
+                const int x_load = std::min(t_base + t_sub, tokens - 1);
+                for (int c = 0; c < 4; ++c) {
+                  b_loc[jj * n_tile_p2 + t_sub * 4 + c] = read_slice(
+                      t_mid, x_load, (j_base + jj) * block_slices + s_col, c);
+                }
+              }
+            }
+            for (int rr = 0; rr < m_tile_p2; ++rr) {
+              for (int n = 0; n < n_tile_p2; ++n) {
+                float acc = c_tile[rr * n_tile_p2 + n];
+                for (int jj = 0; jj < k_tile_p2; ++jj) {
+                  acc += a2[(m_base + rr) * outer + j_base + jj] *
+                         b_loc[jj * n_tile_p2 + n];
+                }
+                c_tile[rr * n_tile_p2 + n] = acc;
+              }
+            }
+          }
+          for (int rr = 0; rr < m_tile_p2; ++rr) {
+            for (int t_sub = 0; t_sub < t_tile_p2; ++t_sub) {
+              const int x_out = t_base + t_sub;
+              if (x_out >= tokens) continue;
+              for (int c = 0; c < 4; ++c) {
+                write_slice(y_out, x_out, (m_base + rr) * block_slices + s_col,
+                            c, c_tile[rr * n_tile_p2 + t_sub * 4 + c]);
               }
             }
           }

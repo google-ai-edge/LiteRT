@@ -35,6 +35,7 @@
 #include "ml_drift/common/kernel_info.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
+#include "ml_drift/common/task/buffer_desc.h"  // from @ml_drift
 #include "ml_drift/common/task/gpu_operation.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "ml_drift/common/task/tuning_type.h"  // from @ml_drift
@@ -69,13 +70,17 @@ constexpr int kMaxTokensPerWg = 8;
 constexpr int kMaxAppleMmaSmemBytes = 16384;
 constexpr int kMaxAppleMmaTilesPerWarp = 16;
 
-// Minimum token and channel counts for the 2-pass coalesced Apple Metal MMA
-// prefill path on `kDCHWBC4` / `kXisWBDC4YisHC` layouts (where consecutive
-// tokens within the same channel slice are contiguous in memory). Below these
-// thresholds the single-dispatch fused kernel stays faster because per-token
-// working sets fit in cache and avoid an extra dispatch.
+// Minimum token and channel counts for the 2-pass coalesced Apple Metal MMA /
+// Apple10 NAX prefill paths on `kDCHWBC4` / `kXisWBDC4YisHC` layouts (where
+// consecutive tokens within the same channel slice are contiguous in memory).
+// Below these thresholds the single-dispatch fused kernel stays faster because
+// per-token working sets fit in cache and avoid an extra dispatch. Large-batch
+// MoE hidden projections (e.g., `W >= 1024, C = 512`) also benefit from the
+// coalesced 2-pass layout.
 constexpr int kMinAppleMmaCoalescedPrefillTokens = 64;
 constexpr int kMinAppleMmaCoalescedPrefillChannels = 2048;
+constexpr int kMinAppleMmaLargeBatchPrefillTokens = 1024;
+constexpr int kMinAppleMmaLargeBatchPrefillChannels = 512;
 
 constexpr char kAppleMmaHelperCode[] = R"(#include <metal_simdgroup_matrix>
 
@@ -619,6 +624,482 @@ class KroneckerRotationAppleMmaOp : public GPUOperation {
   AppleMmaKernelConfig cfg_;
 };
 
+bool IsAppleCoalescedPrefillShapeEligible(const TensorDescriptor& src_desc,
+                                          const BHWC& shape, int inner_size,
+                                          int outer_size) {
+  // Only beneficial when consecutive tokens within a slice are contiguous in
+  // memory (`kDCHWBC4` / `kXisWBDC4YisHC`); on `CC4` layouts single-token MMA
+  // is already coalesced along channels.
+  if (src_desc.IsCC4Layout() || shape.b != 1 || shape.h != 1 ||
+      shape.w < kMinAppleMmaCoalescedPrefillTokens) {
+    return false;
+  }
+  if (inner_size < 16 || inner_size % 16 != 0 || outer_size < 16 ||
+      outer_size % 16 != 0) {
+    return false;
+  }
+  const int64_t channels = static_cast<int64_t>(inner_size) * outer_size;
+  return channels >= kMinAppleMmaCoalescedPrefillChannels ||
+         (shape.w >= kMinAppleMmaLargeBatchPrefillTokens &&
+          channels >= kMinAppleMmaLargeBatchPrefillChannels);
+}
+
+// Row-major FP16 `B1 = R_inner^T` (`B1[k, n] = weights[n * inner_size + k]`)
+// for Apple10 Metal 4.0 `mpp::tensor_ops::matmul2d`.
+std::unique_ptr<::ml_drift::BufferDescriptor> MakeAppleNaxInnerWeightsBuffer(
+    int inner_size, const std::vector<float>& weights) {
+  auto desc = std::make_unique<::ml_drift::BufferDescriptor>();
+  desc->element_type = ::ml_drift::DataType::kFloat16;
+  desc->element_size = 1;
+  const size_t count = static_cast<size_t>(inner_size) * inner_size;
+  const size_t byte_size = count * sizeof(::ml_drift::half);
+  desc->size = static_cast<int>(byte_size);
+  desc->data.resize(byte_size);
+  auto* dst = reinterpret_cast<::ml_drift::half*>(desc->data.data());
+  for (int k = 0; k < inner_size; ++k) {
+    for (int n = 0; n < inner_size; ++n) {
+      dst[static_cast<size_t>(k) * inner_size + n] =
+          ::ml_drift::half(weights[static_cast<size_t>(n) * inner_size + k]);
+    }
+  }
+  return desc;
+}
+
+// Row-major FP16 `A2 = R_outer` (`A2[r, j] = weights[r * outer_size + j]`)
+// for Apple10 Metal 4.0 `mpp::tensor_ops::matmul2d`.
+std::unique_ptr<::ml_drift::BufferDescriptor> MakeAppleNaxOuterWeightsBuffer(
+    int outer_size, const std::vector<float>& weights) {
+  auto desc = std::make_unique<::ml_drift::BufferDescriptor>();
+  desc->element_type = ::ml_drift::DataType::kFloat16;
+  desc->element_size = 1;
+  const size_t count = static_cast<size_t>(outer_size) * outer_size;
+  const size_t byte_size = count * sizeof(::ml_drift::half);
+  desc->size = static_cast<int>(byte_size);
+  desc->data.resize(byte_size);
+  auto* dst = reinterpret_cast<::ml_drift::half*>(desc->data.data());
+  for (size_t i = 0; i < count; ++i) {
+    dst[i] = ::ml_drift::half(weights[i]);
+  }
+  return desc;
+}
+
+struct AppleNaxPrefillConfig {
+  bool supported = false;
+  int total_tokens = 0;
+  // Pass 1 (inner rotation): `T[m, n] = X[m, k] @ B1[k, n]`, 4 SIMD groups.
+  int inner_m_tile = 0;
+  int inner_n_tile = 0;
+  int inner_k_tile = 0;
+  int inner_num_t_tiles = 0;
+  int inner_num_n_tiles = 0;
+  // Pass 2 (outer rotation): `Y[m, n] = A2[m, k] @ T[k, n]`, `n = t_tile * 4`,
+  // 4 SIMD groups.
+  int outer_m_tile = 0;
+  int outer_t_tile = 0;
+  int outer_n_tile = 0;
+  int outer_k_tile = 0;
+  int outer_num_t_tiles = 0;
+  int outer_num_m_tiles = 0;
+};
+
+AppleNaxPrefillConfig ChooseAppleNaxPrefillConfig(
+    const TensorDescriptor& src_desc, const BHWC& shape, int inner_size,
+    int outer_size, const GpuInfo& gpu_info) {
+  AppleNaxPrefillConfig cfg;
+  if (!gpu_info.IsApiMetal() || !gpu_info.IsApple() ||
+      gpu_info.apple_info.gpu_family <
+          ::ml_drift::AppleInfo::Family::kApple10 ||
+      !gpu_info.metal_info.IsMslVersionEqualOrHigher(4, 0) ||
+      gpu_info.metal_info.has_bugs_with_mpp) {
+    return cfg;
+  }
+  if (!IsAppleCoalescedPrefillShapeEligible(src_desc, shape, inner_size,
+                                            outer_size)) {
+    return cfg;
+  }
+  const uint64_t inner_weight_bytes =
+      static_cast<uint64_t>(inner_size) * inner_size * sizeof(::ml_drift::half);
+  const uint64_t outer_weight_bytes =
+      static_cast<uint64_t>(outer_size) * outer_size * sizeof(::ml_drift::half);
+  const uint64_t max_weight_bytes =
+      gpu_info.metal_info.buffer_max_size > 0
+          ? std::min<uint64_t>(gpu_info.metal_info.buffer_max_size,
+                               std::numeric_limits<int>::max())
+          : static_cast<uint64_t>(std::numeric_limits<int>::max());
+  if (inner_weight_bytes > max_weight_bytes ||
+      outer_weight_bytes > max_weight_bytes) {
+    return cfg;
+  }
+
+  const int max_wg_x = SafeLimit(gpu_info.GetMaxWorkGroupSizeForX(), 256);
+  const int max_wg_total = SafeLimit(gpu_info.GetMaxWorkGroupTotalSize(), 256);
+  const uint32_t max_groups_x =
+      SafeGroupLimit(gpu_info.GetMaxWorkGroupsCountForX(), 65535u);
+  const uint32_t max_groups_y =
+      SafeGroupLimit(gpu_info.GetMaxWorkGroupsCountForY(), 65535u);
+  const uint32_t max_groups_z =
+      SafeGroupLimit(gpu_info.GetMaxWorkGroupsCountForZ(), 65535u);
+  if (std::min(max_wg_x, max_wg_total) < 128) {
+    return cfg;
+  }
+
+  // Pass 1 tiling: keep `c_local` (`m * n * 4 B`) and double-buffered `a_loc`
+  // (`2 * m * k * 2 B`) within 16 KiB so multiple workgroups co-reside per
+  // core.
+  int inner_n_tile = 0;
+  for (int cand : {128, 64, 32, 16}) {
+    if (inner_size % cand == 0) {
+      inner_n_tile = cand;
+      break;
+    }
+  }
+  if (inner_n_tile == 0) {
+    return cfg;
+  }
+  const int inner_k_tile = (inner_size % 32 == 0) ? 32 : 16;
+  const int inner_m_tile =
+      (inner_n_tile == 128 || (shape.w <= 128 && inner_n_tile == 64)) ? 32 : 64;
+  const int64_t inner_num_t_tiles =
+      (static_cast<int64_t>(shape.w) + inner_m_tile - 1) / inner_m_tile;
+  const int inner_num_n_tiles = inner_size / inner_n_tile;
+  if (inner_num_t_tiles > max_groups_x ||
+      inner_num_t_tiles * 128 > std::numeric_limits<int>::max() ||
+      static_cast<uint32_t>(outer_size) > max_groups_y ||
+      static_cast<uint32_t>(inner_num_n_tiles) > max_groups_z) {
+    return cfg;
+  }
+
+  // Pass 2 tiling: `n_tile = t_tile * 4` packs 4 channels of `t_tile`
+  // contiguous tokens with zero transpose, keeping `c_local` (`m * n * 4 B`)
+  // and double-buffered `b_loc` (`2 * k * n * 2 B`) within 16 KiB.
+  int outer_m_tile = 0;
+  for (int cand : {64, 32, 16}) {
+    if (outer_size % cand == 0) {
+      outer_m_tile = cand;
+      break;
+    }
+  }
+  if (outer_m_tile == 0) {
+    return cfg;
+  }
+  const int outer_k_tile = (outer_size % 32 == 0) ? 32 : 16;
+  const int outer_t_tile =
+      (outer_m_tile == 64 || (shape.w <= 128 && outer_m_tile == 32)) ? 16 : 32;
+  const int outer_n_tile = outer_t_tile * 4;
+  const int64_t outer_num_t_tiles =
+      (static_cast<int64_t>(shape.w) + outer_t_tile - 1) / outer_t_tile;
+  const int outer_num_m_tiles = outer_size / outer_m_tile;
+  const int block_slices = inner_size / 4;
+  if (outer_num_t_tiles > max_groups_x ||
+      outer_num_t_tiles * 128 > std::numeric_limits<int>::max() ||
+      static_cast<uint32_t>(block_slices) > max_groups_y ||
+      static_cast<uint32_t>(outer_num_m_tiles) > max_groups_z) {
+    return cfg;
+  }
+
+  cfg.supported = true;
+  cfg.total_tokens = shape.w;
+  cfg.inner_m_tile = inner_m_tile;
+  cfg.inner_n_tile = inner_n_tile;
+  cfg.inner_k_tile = inner_k_tile;
+  cfg.inner_num_t_tiles = static_cast<int>(inner_num_t_tiles);
+  cfg.inner_num_n_tiles = inner_num_n_tiles;
+  cfg.outer_m_tile = outer_m_tile;
+  cfg.outer_t_tile = outer_t_tile;
+  cfg.outer_n_tile = outer_n_tile;
+  cfg.outer_k_tile = outer_k_tile;
+  cfg.outer_num_t_tiles = static_cast<int>(outer_num_t_tiles);
+  cfg.outer_num_m_tiles = outer_num_m_tiles;
+  return cfg;
+}
+
+// Pass 1 of the Apple10 Metal 4.0 NAX prefill rotation (`T = X @ R_in^T`).
+// Uses `mpp::tensor_ops::matmul2d` (`execution_simdgroups<4>`, FP32
+// cooperative accumulation) with coalesced 256-byte reads/writes along `x`,
+// double-buffered threadgroup staging (1 barrier per K tile), and a single
+// `<= 16 KiB` threadgroup scratch buffer shared between `a_loc` and `c_local`.
+class KroneckerRotationAppleNaxInnerPrefillOp : public GPUOperation {
+ public:
+  KroneckerRotationAppleNaxInnerPrefillOp(int inner_size, int outer_size,
+                                          const AppleNaxPrefillConfig& cfg,
+                                          bool has_batch)
+      : outer_size_(outer_size), cfg_(cfg) {
+    tensor_to_grid_ = ::ml_drift::TensorToGrid::kCustom;
+    work_group_size_ = int3(128, 1, 1);
+    args_.AddInt("total_tokens", cfg.total_tokens);
+    code_ = GenerateCode(inner_size, cfg, has_batch);
+  }
+
+  int3 GetGridSize() const override {
+    return int3(128 * cfg_.inner_num_t_tiles, outer_size_,
+                cfg_.inner_num_n_tiles);
+  }
+
+  std::vector<int3> GetPossibleKernelWorkGroups(
+      TuningType, const GpuInfo&,
+      const KernelInfo& kernel_info) const override {
+    return FixedWorkGroupIfSupported(work_group_size_, kernel_info);
+  }
+
+ private:
+  static std::string GenerateCode(int inner_size,
+                                  const AppleNaxPrefillConfig& cfg,
+                                  bool has_batch) {
+    const int m_tile = cfg.inner_m_tile;
+    const int n_tile = cfg.inner_n_tile;
+    const int k_tile = cfg.inner_k_tile;
+    const int k_slices = k_tile / 4;
+    const int n_slices = n_tile / 4;
+    const int block_slices = inner_size / 4;
+    const int k_steps = inner_size / k_tile;
+    const int slices_per_step = 128 / m_tile;
+    const int load_steps = k_slices / slices_per_step;
+    const int store_steps = n_slices / slices_per_step;
+    const int t_shift = (m_tile == 32) ? 5 : 6;
+    const int a_buf_elems = m_tile * k_tile;
+    const int a_buf_x4 = m_tile * k_slices;
+    const int smem_floats = m_tile * n_tile;
+    const std::string batch_suffix = has_batch ? ", 0" : "";
+
+    std::string c =
+        "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+        "MAIN_FUNCTION($0) {\n";
+    absl::StrAppend(&c, "  threadgroup float smem[", smem_floats,
+                    "] __attribute__((aligned(16)));\n");
+    c += "  threadgroup half* a_loc = reinterpret_cast<threadgroup "
+         "half*>(smem);\n";
+    c += "  threadgroup half4* a_loc4 = reinterpret_cast<threadgroup "
+         "half4*>(smem);\n";
+    c += "  int tid = ucl::GetLocalId<0>();\n";
+    absl::StrAppend(&c, "  int t_sub = tid & ", m_tile - 1, ";\n");
+    absl::StrAppend(&c, "  int s_sub = tid >> ", t_shift, ";\n");
+    absl::StrAppend(&c, "  int t_base = ucl::GetGroupId<0>() * ", m_tile,
+                    ";\n");
+    c += "  int r = ucl::GetGroupId<1>();\n";
+    absl::StrAppend(&c, "  int row_slice = r * ", block_slices, ";\n");
+    c += "  int x_out = t_base + t_sub;\n";
+    c += "  int x_load = min(x_out, args.total_tokens - 1);\n";
+    if (cfg.inner_num_n_tiles > 1) {
+      absl::StrAppend(&c, "  int n_base = ucl::GetGroupId<2>() * ", n_tile,
+                      ";\n");
+    } else {
+      c += "  int n_base = 0;\n";
+    }
+    c += "  device half* w_ptr = reinterpret_cast<device "
+         "half*>(args.weights.GetPtr());\n";
+    absl::StrAppend(&c, "  auto b_tensor = tensor(w_ptr, dextents<int, 2>(",
+                    inner_size, ", ", inner_size, "));\n");
+    c += "  auto b_tile = b_tensor.slice(n_base, 0);\n";
+    absl::StrAppend(&c, "  auto a_tile_init = tensor(a_loc, dextents<int, 2>(",
+                    k_tile, ", ", m_tile, "));\n");
+    absl::StrAppend(
+        &c,
+        "  constexpr auto matmul_desc = mpp::tensor_ops::matmul2d_descriptor(",
+        m_tile, ", ", n_tile, ", ", k_tile,
+        ", false, false, false, "
+        "mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);\n");
+    c += "  mpp::tensor_ops::matmul2d<matmul_desc, execution_simdgroups<4>> "
+         "matmul_op;\n";
+    c += "  auto c_tile = matmul_op.get_destination_cooperative_tensor<"
+         "decltype(a_tile_init), decltype(b_tile), float>();\n";
+    c += "  #pragma unroll_full\n";
+    c += "  for (uint16_t i = 0; i < c_tile.get_capacity(); ++i) {\n";
+    c += "    if (c_tile.is_valid_element(i)) c_tile[i] = 0.0f;\n";
+    c += "  }\n";
+    absl::StrAppend(&c, "  for (int kp = 0; kp < ", k_steps, "; ++kp) {\n");
+    absl::StrAppend(&c, "    int buf_off4 = (kp & 1) * ", a_buf_x4, ";\n");
+    absl::StrAppend(&c, "    int k_slice = kp * ", k_slices, ";\n");
+    for (int step = 0; step < load_steps; ++step) {
+      absl::StrAppend(&c, "    {\n      int ks = ", step * slices_per_step,
+                      " + s_sub;\n");
+      absl::StrAppend(&c, "      a_loc4[buf_off4 + t_sub * ", k_slices,
+                      " + ks] = ucl::Convert<half4>(args.src_tensor.Read("
+                      "x_load, 0, row_slice + k_slice + ks",
+                      batch_suffix, "));\n    }\n");
+    }
+    c += "    threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+    absl::StrAppend(&c, "    auto a_tile = tensor(a_loc + (kp & 1) * ",
+                    a_buf_elems, ", dextents<int, 2>(", k_tile, ", ", m_tile,
+                    "));\n");
+    absl::StrAppend(&c, "    b_tile = b_tensor.slice(n_base, kp * ", k_tile,
+                    ");\n");
+    c += "    matmul_op.run(a_tile, b_tile, c_tile);\n";
+    c += "  }\n";
+    c += "  threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+    absl::StrAppend(&c, "  auto c_local = tensor(smem, dextents<int, 2>(",
+                    n_tile, ", ", m_tile, "));\n");
+    c += "  c_tile.store(c_local);\n";
+    c += "  threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+    c += "  threadgroup float4* c_smem4 = reinterpret_cast<threadgroup "
+         "float4*>(smem);\n";
+    c += "  int out_slice_base = row_slice + (n_base >> 2);\n";
+    c += "  if (x_out < args.total_tokens) {\n";
+    for (int step = 0; step < store_steps; ++step) {
+      absl::StrAppend(&c, "    {\n      int ns = ", step * slices_per_step,
+                      " + s_sub;\n");
+      absl::StrAppend(&c, "      float4 fv = c_smem4[t_sub * ", n_slices,
+                      " + ns];\n");
+      // `Write` takes a plain identifier: a linked elementwise operation
+      // derives the name of its output variable from this argument.
+      c += "      args.dst_tensor::type res = "
+           "ucl::Convert<args.dst_tensor::type>(fv);\n";
+      absl::StrAppend(&c,
+                      "      args.dst_tensor.Write(res, x_out, 0, "
+                      "out_slice_base + ns",
+                      batch_suffix, ");\n    }\n");
+    }
+    c += "  }\n";
+    c += "}\n";
+    return c;
+  }
+
+  int outer_size_;
+  AppleNaxPrefillConfig cfg_;
+};
+
+// Pass 2 of the Apple10 Metal 4.0 NAX prefill rotation (`Y = R_out @ T`).
+// Each workgroup processes `outer_t_tile` contiguous tokens x `1` channel slice
+// (`outer_n_tile = outer_t_tile * 4` columns, zero layout transpose) across
+// `outer_m_tile` outer rows using `mpp::tensor_ops::matmul2d`
+// (`execution_simdgroups<4>`, FP32 cooperative accumulation) with coalesced
+// 128/256-byte reads/writes along `x` and a single `<= 16 KiB` scratch buffer.
+class KroneckerRotationAppleNaxOuterPrefillOp : public GPUOperation {
+ public:
+  KroneckerRotationAppleNaxOuterPrefillOp(int inner_size, int outer_size,
+                                          const AppleNaxPrefillConfig& cfg,
+                                          bool has_batch)
+      : block_slices_(inner_size / 4), cfg_(cfg) {
+    tensor_to_grid_ = ::ml_drift::TensorToGrid::kCustom;
+    work_group_size_ = int3(128, 1, 1);
+    args_.AddInt("total_tokens", cfg.total_tokens);
+    code_ = GenerateCode(inner_size, outer_size, cfg, has_batch);
+  }
+
+  int3 GetGridSize() const override {
+    return int3(128 * cfg_.outer_num_t_tiles, block_slices_,
+                cfg_.outer_num_m_tiles);
+  }
+
+  std::vector<int3> GetPossibleKernelWorkGroups(
+      TuningType, const GpuInfo&,
+      const KernelInfo& kernel_info) const override {
+    return FixedWorkGroupIfSupported(work_group_size_, kernel_info);
+  }
+
+ private:
+  static std::string GenerateCode(int inner_size, int outer_size,
+                                  const AppleNaxPrefillConfig& cfg,
+                                  bool has_batch) {
+    const int m_tile = cfg.outer_m_tile;
+    const int t_tile = cfg.outer_t_tile;
+    const int n_tile = cfg.outer_n_tile;
+    const int k_tile = cfg.outer_k_tile;
+    const int block_slices = inner_size / 4;
+    const int k_steps = outer_size / k_tile;
+    const int rows_per_step = 128 / t_tile;
+    const int load_steps = k_tile / rows_per_step;
+    const int store_steps = m_tile / rows_per_step;
+    const int t_shift = (t_tile == 16) ? 4 : 5;
+    const int b_buf_elems = k_tile * n_tile;
+    const int b_buf_x4 = k_tile * t_tile;
+    const int smem_floats = m_tile * n_tile;
+    const std::string batch_suffix = has_batch ? ", 0" : "";
+
+    std::string c =
+        "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+        "MAIN_FUNCTION($0) {\n";
+    absl::StrAppend(&c, "  threadgroup float smem[", smem_floats,
+                    "] __attribute__((aligned(16)));\n");
+    c += "  threadgroup half* b_loc = reinterpret_cast<threadgroup "
+         "half*>(smem);\n";
+    c += "  threadgroup half4* b_loc4 = reinterpret_cast<threadgroup "
+         "half4*>(smem);\n";
+    c += "  int tid = ucl::GetLocalId<0>();\n";
+    absl::StrAppend(&c, "  int t_sub = tid & ", t_tile - 1, ";\n");
+    absl::StrAppend(&c, "  int r_sub = tid >> ", t_shift, ";\n");
+    absl::StrAppend(&c, "  int t_base = ucl::GetGroupId<0>() * ", t_tile,
+                    ";\n");
+    c += "  int s_col = ucl::GetGroupId<1>();\n";
+    c += "  int x_out = t_base + t_sub;\n";
+    c += "  int x_load = min(x_out, args.total_tokens - 1);\n";
+    if (cfg.outer_num_m_tiles > 1) {
+      absl::StrAppend(&c, "  int m_base = ucl::GetGroupId<2>() * ", m_tile,
+                      ";\n");
+    } else {
+      c += "  int m_base = 0;\n";
+    }
+    c += "  device half* w_ptr = reinterpret_cast<device "
+         "half*>(args.weights.GetPtr());\n";
+    absl::StrAppend(&c, "  auto a_tensor = tensor(w_ptr, dextents<int, 2>(",
+                    outer_size, ", ", outer_size, "));\n");
+    c += "  auto a_tile = a_tensor.slice(0, m_base);\n";
+    absl::StrAppend(&c, "  auto b_tile_init = tensor(b_loc, dextents<int, 2>(",
+                    n_tile, ", ", k_tile, "));\n");
+    absl::StrAppend(
+        &c,
+        "  constexpr auto matmul_desc = mpp::tensor_ops::matmul2d_descriptor(",
+        m_tile, ", ", n_tile, ", ", k_tile,
+        ", false, false, false, "
+        "mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);\n");
+    c += "  mpp::tensor_ops::matmul2d<matmul_desc, execution_simdgroups<4>> "
+         "matmul_op;\n";
+    c += "  auto c_tile = matmul_op.get_destination_cooperative_tensor<"
+         "decltype(a_tile), decltype(b_tile_init), float>();\n";
+    c += "  #pragma unroll_full\n";
+    c += "  for (uint16_t i = 0; i < c_tile.get_capacity(); ++i) {\n";
+    c += "    if (c_tile.is_valid_element(i)) c_tile[i] = 0.0f;\n";
+    c += "  }\n";
+    absl::StrAppend(&c, "  for (int kp = 0; kp < ", k_steps, "; ++kp) {\n");
+    absl::StrAppend(&c, "    int buf_off4 = (kp & 1) * ", b_buf_x4, ";\n");
+    absl::StrAppend(&c, "    int j_base = kp * ", k_tile, ";\n");
+    for (int step = 0; step < load_steps; ++step) {
+      absl::StrAppend(&c, "    {\n      int jj = ", step * rows_per_step,
+                      " + r_sub;\n");
+      absl::StrAppend(&c, "      int s_load = (j_base + jj) * ", block_slices,
+                      " + s_col;\n");
+      absl::StrAppend(&c, "      b_loc4[buf_off4 + jj * ", t_tile,
+                      " + t_sub] = ucl::Convert<half4>(args.src_tensor.Read("
+                      "x_load, 0, s_load",
+                      batch_suffix, "));\n    }\n");
+    }
+    c += "    threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+    c += "    a_tile = a_tensor.slice(j_base, m_base);\n";
+    absl::StrAppend(&c, "    auto b_tile = tensor(b_loc + (kp & 1) * ",
+                    b_buf_elems, ", dextents<int, 2>(", n_tile, ", ", k_tile,
+                    "));\n");
+    c += "    matmul_op.run(a_tile, b_tile, c_tile);\n";
+    c += "  }\n";
+    c += "  threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+    absl::StrAppend(&c, "  auto c_local = tensor(smem, dextents<int, 2>(",
+                    n_tile, ", ", m_tile, "));\n");
+    c += "  c_tile.store(c_local);\n";
+    c += "  threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+    c += "  threadgroup float4* c_smem4 = reinterpret_cast<threadgroup "
+         "float4*>(smem);\n";
+    c += "  if (x_out < args.total_tokens) {\n";
+    for (int step = 0; step < store_steps; ++step) {
+      absl::StrAppend(&c, "    {\n      int rr = ", step * rows_per_step,
+                      " + r_sub;\n");
+      absl::StrAppend(&c, "      float4 fv = c_smem4[rr * ", t_tile,
+                      " + t_sub];\n");
+      // `Write` takes a plain identifier: a linked elementwise operation
+      // derives the name of its output variable from this argument.
+      c += "      args.dst_tensor::type res = "
+           "ucl::Convert<args.dst_tensor::type>(fv);\n";
+      absl::StrAppend(&c,
+                      "      args.dst_tensor.Write(res, x_out, 0, "
+                      "(m_base + rr) * ",
+                      block_slices, " + s_col", batch_suffix, ");\n    }\n");
+    }
+    c += "  }\n";
+    c += "}\n";
+    return c;
+  }
+
+  int block_slices_;
+  AppleNaxPrefillConfig cfg_;
+};
+
 struct AppleMmaPrefillConfig {
   bool supported = false;
   int total_tokens = 0;
@@ -646,17 +1127,21 @@ AppleMmaPrefillConfig ChooseAppleMmaPrefillConfig(
       !gpu_info.metal_info.IsSIMDMatMulSupported()) {
     return cfg;
   }
-  // Only beneficial when consecutive tokens within a slice are contiguous in
-  // memory (`kDCHWBC4` / `kXisWBDC4YisHC`); on `CC4` layouts single-token MMA
-  // is already coalesced along channels.
-  if (src_desc.IsCC4Layout() || shape.b != 1 || shape.h != 1 ||
-      shape.w < kMinAppleMmaCoalescedPrefillTokens) {
+  if (!IsAppleCoalescedPrefillShapeEligible(src_desc, shape, inner_size,
+                                            outer_size)) {
     return cfg;
   }
-  if (inner_size < 16 || inner_size % 16 != 0 || outer_size < 16 ||
-      outer_size % 16 != 0 ||
-      static_cast<int64_t>(inner_size) * outer_size <
-          kMinAppleMmaCoalescedPrefillChannels) {
+  const uint64_t inner_weight_bytes =
+      static_cast<uint64_t>(inner_size) * inner_size * sizeof(::ml_drift::half);
+  const uint64_t outer_weight_bytes =
+      static_cast<uint64_t>(outer_size) * outer_size * sizeof(::ml_drift::half);
+  const uint64_t max_weight_bytes =
+      gpu_info.metal_info.buffer_max_size > 0
+          ? std::min<uint64_t>(gpu_info.metal_info.buffer_max_size,
+                               std::numeric_limits<int>::max())
+          : static_cast<uint64_t>(std::numeric_limits<int>::max());
+  if (inner_weight_bytes > max_weight_bytes ||
+      outer_weight_bytes > max_weight_bytes) {
     return cfg;
   }
 
@@ -1651,6 +2136,39 @@ absl::StatusOr<GpuModelBuilder::TensorHandle> AddKroneckerRotation(
 
   if (has_outer &&
       src.tensor_desc.GetDataType() == ::ml_drift::DataType::kFloat16) {
+    const AppleNaxPrefillConfig nax_cfg = ChooseAppleNaxPrefillConfig(
+        src.tensor_desc, shape, attr.inner_size, attr.outer_size, gpu_info);
+    if (nax_cfg.supported) {
+      const GpuModelBuilder::TensorHandle inner_dst =
+          model_builder->AddTensor(dst_desc);
+      auto inner_op = std::make_unique<KroneckerRotationAppleNaxInnerPrefillOp>(
+          attr.inner_size, attr.outer_size, nax_cfg, has_batch);
+      inner_op->AddSrcTensor("src_tensor", src.tensor_desc);
+      inner_op->AddDstTensor("dst_tensor", inner_dst.tensor_desc);
+      inner_op->args_.AddObject(
+          "weights",
+          MakeAppleNaxInnerWeightsBuffer(attr.inner_size, attr.inner_weights));
+      inner_op->flops_ = static_cast<uint64_t>(shape.DimensionsProduct()) * 2 *
+                         attr.inner_size;
+      model_builder->AddGpuOperation(
+          {src}, {inner_dst}, std::move(inner_op),
+          "kronecker_rotation_inner_apple_nax_prefill");
+
+      auto outer_op = std::make_unique<KroneckerRotationAppleNaxOuterPrefillOp>(
+          attr.inner_size, attr.outer_size, nax_cfg, has_batch);
+      outer_op->AddSrcTensor("src_tensor", inner_dst.tensor_desc);
+      outer_op->AddDstTensor("dst_tensor", dst_desc);
+      outer_op->args_.AddObject(
+          "weights",
+          MakeAppleNaxOuterWeightsBuffer(attr.outer_size, attr.outer_weights));
+      outer_op->flops_ = static_cast<uint64_t>(shape.DimensionsProduct()) * 2 *
+                         attr.outer_size;
+      model_builder->AddGpuOperation(
+          {inner_dst}, {dst}, std::move(outer_op),
+          "kronecker_rotation_outer_apple_nax_prefill");
+      return dst;
+    }
+
     const AppleMmaPrefillConfig prefill_cfg = ChooseAppleMmaPrefillConfig(
         src.tensor_desc, shape, attr.inner_size, attr.outer_size, gpu_info);
     if (prefill_cfg.supported) {
