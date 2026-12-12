@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "NvInferRuntime.h"
 
@@ -135,6 +136,25 @@ void EnsureMoePluginRegistered() noexcept;
 // library sets it; the compiler never does).
 void SetMoeArenaLoadingEnabled(bool enabled) noexcept;
 bool MoeArenaLoadingEnabled() noexcept;
+
+// Metadata used to order MoE expert arenas before device vs pinned-host
+// placement: multi-visit arenas (e.g. looped core layers read multiple times
+// per token) take device memory ahead of single-visit arenas.
+struct MoeArenaPriorityEntry {
+  uint64_t file_offset = 0;
+  size_t use_count = 1;
+  size_t announce_order = 0;
+};
+
+// Returns indices `[0, entries.size())` sorted in descending device-placement
+// priority: higher `use_count` first, breaking ties deterministically by
+// ascending `announce_order` and then ascending `file_offset`.
+std::vector<size_t> OrderMoeArenaPlacement(
+    const std::vector<MoeArenaPriorityEntry>& entries);
+
+// Inspects or clears the pending announced-arena registry. For tests.
+std::vector<MoeArenaPriorityEntry> AnnouncedMoeArenasForTest();
+void ClearAnnouncedMoeArenasForTest() noexcept;
 
 // Bytes of expert arenas currently loaded, on the device and in pinned host
 // memory, for memory reports.

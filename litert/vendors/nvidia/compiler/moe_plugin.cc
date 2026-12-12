@@ -1483,6 +1483,10 @@ struct ArenaLoad {
   std::shared_ptr<Arena> arena;  // null once the load has failed
   std::string error;
   double seconds = 0.0;
+  // How many plugins announced the arena (a looped layer's arena is read
+  // several times a token) and its place in the order of the announcements.
+  size_t use_count = 1;
+  size_t announce_order = 0;
 };
 
 // The threads that load a batch of arenas, a layer each at a time:
@@ -1601,9 +1605,11 @@ struct PendingPromotionBatch {
 struct Registry {
   std::mutex mutex;
   std::map<std::string, std::shared_ptr<Arena>> arenas;
-  // The arenas the plugins of deserialized engines will ask for, in the
-  // order the plugins were created, until the first of them is asked for.
+  // The arenas the plugins of deserialized engines will ask for, with their
+  // cumulative use counts and announcement order, until the first of them is
+  // asked for.
   std::vector<std::pair<std::string, ArenaLoad>> announced;
+  size_t next_announce_order = 0;
   // The largest hints of the announced plugins: of those that count the
   // static inputs as the model declares them, and of those that count them
   // as the engine holds them on the device.
@@ -2779,7 +2785,9 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
 
 // A plugin of a deserialized engine will ask for the arena of `source` when
 // its execution context is created: the first arena that is asked for brings
-// the announced ones in with it, several at a time (AcquireArena).
+// the announced ones in with it, several at a time (AcquireArena). Repeated
+// announcements (shared or looped layers, several signatures) raise
+// `use_count`, so the arenas read most often take device memory first.
 void AnnounceArena(const MoeExpertSource& source, int32_t experts,
                    int32_t top_k, int32_t model_dim, int32_t hidden_dim,
                    uint64_t post_alloc_hint = 0,
@@ -2797,11 +2805,13 @@ void AnnounceArena(const MoeExpertSource& source, int32_t experts,
       if (top_k > announced.second.top_k) {
         announced.second.top_k = top_k;
       }
+      ++announced.second.use_count;
       return;
     }
   }
-  registry.announced.emplace_back(
-      std::move(key), ArenaLoad{source, experts, top_k, model_dim, hidden_dim});
+  ArenaLoad load{source, experts, top_k, model_dim, hidden_dim};
+  load.announce_order = registry.next_announce_order++;
+  registry.announced.emplace_back(std::move(key), std::move(load));
 }
 
 // Closes a pending promotion batch without promoting any arena. Requires
@@ -3478,22 +3488,45 @@ std::shared_ptr<Arena> AcquireArena(const MoeExpertSource& source,
       found != registry.arenas.end()) {
     return found->second;
   }
-  // This arena first, then the announced ones in their order: the order in
-  // which the device's memory is given out.
-  std::vector<std::string> keys = {key};
-  std::vector<ArenaLoad> loads;
-  loads.push_back({source, experts, top_k, model_dim, hidden_dim});
+  // The announced arenas and this one, the ones read most often first, and
+  // among equally used ones this arena, then the others as announced: the
+  // order in which the device's memory is given out.
+  std::vector<std::string> raw_keys;
+  std::vector<ArenaLoad> raw_loads;
+  raw_keys.reserve(registry.announced.size() + 1);
+  raw_loads.reserve(registry.announced.size() + 1);
+  bool has_requested = false;
   for (auto& announced : registry.announced) {
     if (announced.first == key) {
-      if (announced.second.top_k > loads[0].top_k) {
-        loads[0].top_k = announced.second.top_k;
+      has_requested = true;
+      if (top_k > announced.second.top_k) {
+        announced.second.top_k = top_k;
       }
-      continue;
     }
-    keys.push_back(std::move(announced.first));
-    loads.push_back(std::move(announced.second));
+    raw_keys.push_back(std::move(announced.first));
+    raw_loads.push_back(std::move(announced.second));
+  }
+  if (!has_requested) {
+    raw_keys.push_back(key);
+    raw_loads.push_back({source, experts, top_k, model_dim, hidden_dim});
   }
   registry.announced.clear();
+  registry.next_announce_order = 0;
+  std::vector<MoeArenaPriorityEntry> priorities;
+  priorities.reserve(raw_loads.size());
+  for (size_t i = 0; i < raw_loads.size(); ++i) {
+    const ArenaLoad& load = raw_loads[i];
+    priorities.push_back({load.source.offsets[0], load.use_count,
+                          raw_keys[i] == key ? 0 : load.announce_order + 1});
+  }
+  std::vector<std::string> keys;
+  std::vector<ArenaLoad> loads;
+  keys.reserve(raw_loads.size());
+  loads.reserve(raw_loads.size());
+  for (const size_t idx : OrderMoeArenaPlacement(priorities)) {
+    keys.push_back(std::move(raw_keys[idx]));
+    loads.push_back(std::move(raw_loads[idx]));
+  }
   const uint64_t batch_model_hint =
       std::max(post_alloc_device ? uint64_t{0} : post_alloc_hint,
                registry.announced_post_alloc_hint);
@@ -3538,10 +3571,11 @@ std::shared_ptr<Arena> AcquireArena(const MoeExpertSource& source,
             : (load.source.weight_encoding == kMoeWeightsInt8 ? " (INT8)" : "");
     std::fprintf(stderr,
                  "[LiteRtNvidiaMoe] experts at offset %llu: %.1f MB in %s "
-                 "memory, %.2f s (arenas now %.2f GB device, %.2f GB host)%s\n",
+                 "memory, %.2f s (uses=%zu, arenas now %.2f GB device, %.2f GB "
+                 "host)%s\n",
                  offset, arena.bytes / 1048576.0,
                  arena.on_device ? "device" : "host", load.seconds,
-                 registry.device_bytes / 1073741824.0,
+                 load.use_count, registry.device_bytes / 1073741824.0,
                  registry.host_bytes / 1073741824.0, encoding_note);
     if (ArenaChecksumEnabled()) {
       uint64_t checksum = 0;
@@ -3569,7 +3603,10 @@ std::shared_ptr<Arena> AcquireArena(const MoeExpertSource& source,
                  "%d threads\n",
                  loads.size(), loaded_bytes / 1073741824.0, seconds, threads);
   }
-  return loads[0].arena;
+  for (size_t i = 0; i < keys.size(); ++i) {
+    if (keys[i] == key) return loads[i].arena;
+  }
+  return nullptr;
 }
 
 int64_t ActivationRows(const nvinfer1::Dims& dims, int32_t model_dim) {
@@ -4677,6 +4714,49 @@ bool MoeArenaLoadingEnabled() noexcept {
   if (g_loading_enabled.load()) return true;
   const char* value = std::getenv("LITERT_NVIDIA_MOE_LOAD_EXPERTS");
   return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+}
+
+std::vector<size_t> OrderMoeArenaPlacement(
+    const std::vector<MoeArenaPriorityEntry>& entries) {
+  std::vector<size_t> order(entries.size());
+  for (size_t i = 0; i < entries.size(); ++i) {
+    order[i] = i;
+  }
+  std::sort(order.begin(), order.end(), [&entries](size_t a, size_t b) {
+    const MoeArenaPriorityEntry& lhs = entries[a];
+    const MoeArenaPriorityEntry& rhs = entries[b];
+    if (lhs.use_count != rhs.use_count) {
+      return lhs.use_count > rhs.use_count;
+    }
+    if (lhs.announce_order != rhs.announce_order) {
+      return lhs.announce_order < rhs.announce_order;
+    }
+    if (lhs.file_offset != rhs.file_offset) {
+      return lhs.file_offset < rhs.file_offset;
+    }
+    return a < b;
+  });
+  return order;
+}
+
+std::vector<MoeArenaPriorityEntry> AnnouncedMoeArenasForTest() {
+  Registry& registry = GetRegistry();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  std::vector<MoeArenaPriorityEntry> result;
+  result.reserve(registry.announced.size());
+  for (const auto& announced : registry.announced) {
+    result.push_back({announced.second.source.offsets[0],
+                      announced.second.use_count,
+                      announced.second.announce_order});
+  }
+  return result;
+}
+
+void ClearAnnouncedMoeArenasForTest() noexcept {
+  Registry& registry = GetRegistry();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  registry.announced.clear();
+  registry.next_announce_order = 0;
 }
 
 bool LoadMoeArena(const MoeExpertSource& source, int32_t experts,

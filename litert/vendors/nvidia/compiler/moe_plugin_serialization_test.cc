@@ -412,5 +412,122 @@ TEST(MoePluginSerializationTest, SerializationCompatibilityAndRoundTrip) {
   }
 }
 
+TEST(MoePluginSerializationTest,
+     OrderMoeArenaPlacementPrioritizesUseCountAndTieBreaksDeterministically) {
+  // Empty and single-entry edge cases.
+  EXPECT_TRUE(OrderMoeArenaPlacement({}).empty());
+  EXPECT_EQ(OrderMoeArenaPlacement({{1000, 1, 0}}), std::vector<size_t>{0});
+
+  // Looped model pattern with scrambled announcement order:
+  // prelude (use=3), coda (use=3), and looped core (use=9). All 3x core layers
+  // must precede single-visit layers, preserving announcement order within each
+  // tier.
+  const std::vector<MoeArenaPriorityEntry> entries = {
+      {/*file_offset=*/500, /*use_count=*/3, /*announce_order=*/0},   // prelude
+      {/*file_offset=*/9000, /*use_count=*/3, /*announce_order=*/1},  // coda
+      {/*file_offset=*/3000, /*use_count=*/9, /*announce_order=*/2},  // core A
+      {/*file_offset=*/1000, /*use_count=*/3, /*announce_order=*/3},  // prelude
+      {/*file_offset=*/6000, /*use_count=*/9, /*announce_order=*/4},  // core B
+      {/*file_offset=*/2000, /*use_count=*/9, /*announce_order=*/5},  // core C
+      {/*file_offset=*/8000, /*use_count=*/3, /*announce_order=*/6},  // coda
+  };
+  const std::vector<size_t> order = OrderMoeArenaPlacement(entries);
+  EXPECT_EQ(order, (std::vector<size_t>{2, 4, 5, 0, 1, 3, 6}));
+
+  // When both use_count and announce_order tie, smaller file_offset comes
+  // first deterministically.
+  const std::vector<MoeArenaPriorityEntry> tied = {
+      {/*file_offset=*/4096, /*use_count=*/3, /*announce_order=*/0},
+      {/*file_offset=*/1024, /*use_count=*/3, /*announce_order=*/0},
+      {/*file_offset=*/2048, /*use_count=*/3, /*announce_order=*/0},
+  };
+  EXPECT_EQ(OrderMoeArenaPlacement(tied), (std::vector<size_t>{1, 2, 0}));
+}
+
+TEST(MoePluginSerializationTest,
+     RuntimeDeserializationCountsArenaUsesAcrossSharedLayersAndEngines) {
+  constexpr int32_t kExperts = 16;
+  constexpr int32_t kTopK = 4;
+  constexpr int32_t kDim = 128;
+  constexpr int32_t kHidden = 64;
+
+  auto make_shifted_source = [&](uint64_t base_offset) {
+    MoeExpertSource s = MakeSource(kExperts, kDim, kHidden);
+    for (int i = 0; i < 14; ++i) {
+      s.offsets[i] += base_offset;
+    }
+    s.model_size += base_offset;
+    return s;
+  };
+  const uint64_t kPreludeOff = 0;
+  const uint64_t kCoreOff = 1000000;
+  const uint64_t kCodaOff = 2000000;
+  const MoeExpertSource prelude_src = make_shifted_source(kPreludeOff);
+  const MoeExpertSource core_src = make_shifted_source(kCoreOff);
+  const MoeExpertSource coda_src = make_shifted_source(kCodaOff);
+
+  const std::unique_ptr<nvinfer1::IPluginV3> prelude_p(
+      CreateMoePlugin(kExperts, kTopK, kDim, kHidden, /*gate=*/3, prelude_src));
+  const std::unique_ptr<nvinfer1::IPluginV3> core_p(
+      CreateMoePlugin(kExperts, kTopK, kDim, kHidden, /*gate=*/3, core_src));
+  const std::unique_ptr<nvinfer1::IPluginV3> coda_p(
+      CreateMoePlugin(kExperts, kTopK, kDim, kHidden, /*gate=*/3, coda_src));
+  ASSERT_NE(prelude_p, nullptr);
+  ASSERT_NE(core_p, nullptr);
+  ASSERT_NE(coda_p, nullptr);
+
+  EnsureMoePluginRegistered();
+  auto* creator = static_cast<nvinfer1::IPluginCreatorV3One*>(
+      getPluginRegistry()->getCreator("LiteRtNvidiaMoe", "1", ""));
+  ASSERT_NE(creator, nullptr);
+
+  struct ScopedAnnounceGuard {
+    bool prev_loading = MoeArenaLoadingEnabled();
+    ScopedAnnounceGuard() {
+      ClearAnnouncedMoeArenasForTest();
+      SetMoeArenaLoadingEnabled(true);
+    }
+    ~ScopedAnnounceGuard() {
+      ClearAnnouncedMoeArenasForTest();
+      SetMoeArenaLoadingEnabled(prev_loading);
+    }
+  } guard;
+
+  // Simulate 2 engines (e.g. decode + prefill) deserializing prelude (1x),
+  // coda (1x), and a looped core layer (3x) in scrambled order.
+  const auto deserialize = [&](nvinfer1::IPluginV3* proto) {
+    const auto* fields = RuntimeOf(proto)->getFieldsToSerialize();
+    std::unique_ptr<nvinfer1::IPluginV3> inst(creator->createPlugin(
+        "moe", fields, nvinfer1::TensorRTPhase::kRUNTIME));
+    ASSERT_NE(inst, nullptr);
+  };
+  for (int engine = 0; engine < 2; ++engine) {
+    deserialize(prelude_p.get());
+    deserialize(coda_p.get());
+    deserialize(core_p.get());
+    deserialize(core_p.get());
+    deserialize(core_p.get());
+  }
+
+  const std::vector<MoeArenaPriorityEntry> announced =
+      AnnouncedMoeArenasForTest();
+  ASSERT_EQ(announced.size(), 3u);
+  EXPECT_EQ(announced[0].file_offset, kPreludeOff);
+  EXPECT_EQ(announced[0].use_count, 2u);
+  EXPECT_EQ(announced[0].announce_order, 0u);
+  EXPECT_EQ(announced[1].file_offset, kCodaOff);
+  EXPECT_EQ(announced[1].use_count, 2u);
+  EXPECT_EQ(announced[1].announce_order, 1u);
+  EXPECT_EQ(announced[2].file_offset, kCoreOff);
+  EXPECT_EQ(announced[2].use_count, 6u);
+  EXPECT_EQ(announced[2].announce_order, 2u);
+
+  const std::vector<size_t> order = OrderMoeArenaPlacement(announced);
+  ASSERT_EQ(order.size(), 3u);
+  EXPECT_EQ(announced[order[0]].file_offset, kCoreOff);
+  EXPECT_EQ(announced[order[1]].file_offset, kPreludeOff);
+  EXPECT_EQ(announced[order[2]].file_offset, kCodaOff);
+}
+
 }  // namespace
 }  // namespace litert::nvidia
