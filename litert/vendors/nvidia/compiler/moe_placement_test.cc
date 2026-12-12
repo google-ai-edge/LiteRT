@@ -2644,6 +2644,111 @@ TEST(MoeOffloadPlanTest, InvariantsRandomSweep) {
   EXPECT_GT(unmet, 0);
 }
 
+TEST(MoeOffloadPlanTest, PrefetchMinHostedEnforcedAcrossClasses) {
+  // Without prefetch, hosting arenas 0 and 1 keeps arena 2 on device (2 hosted
+  // prefetchable >= prefetch_min_hosted = 2). Charging prefetch makes that
+  // infeasible, so the planner keeps arena 0 on device instead and hosts
+  // arenas 1 and 2. Arena 1 is then the only hosted prefetchable arena
+  // (1 < prefetch_min_hosted = 2), so no prefetch buffer should be allocated
+  // or charged.
+  MoeOffloadArena a0;
+  a0.device_bytes = 190 * kMiB;
+  a0.host_bytes = 190 * kMiB;
+  a0.prefetch_bytes = 200 * kMiB;
+  MoeOffloadArena a1;
+  a1.device_bytes = 20 * kMiB;
+  a1.host_bytes = 10 * kMiB;
+  a1.prefetch_bytes = 10 * kMiB;
+  MoeOffloadArena a2;
+  a2.device_bytes = 200 * kMiB;
+  a2.host_bytes = 205 * kMiB;
+  a2.prefetch_bytes = 0;
+
+  MoeOffloadBudget budget;
+  budget.free_bytes = 200 * kMiB;
+  budget.prefetch_min_hosted = 2;
+
+  const MoeOffloadPlan plan =
+      PlanMoeOffload(budget, MoePlacementForce::kNone, {a0, a1, a2});
+  EXPECT_EQ(plan.tier, 3);
+  EXPECT_EQ(plan.on_device, (std::vector<uint8_t>{1, 0, 0}));
+  EXPECT_EQ(plan.prefetch_bytes, 0u);
+  EXPECT_EQ(plan.buffer_bytes, 0u);
+  EXPECT_EQ(plan.host_bytes, 215 * kMiB);
+}
+
+TEST(MoeOffloadPlanTest, PrefetchMinHostedMonotoneWithFreeMemory) {
+  // With prefetch_min_hosted = 2, raising free_bytes from 200 MiB to 210 MiB
+  // makes placing non-prefetchable arenas {2, 3} on device feasible without
+  // prefetch (leaving {0, 1} hosted, count 2 >= 2), while charging prefetch
+  // makes {2, 3} infeasible. The planner must find {0, 2} on device
+  // (1 hosted prefetchable < 2, no prefetch buffer, host_bytes = 240 MiB)
+  // rather than regressing to {0, 1} on device (host_bytes = 290 MiB).
+  MoeOffloadArena pf;
+  pf.device_bytes = 100 * kMiB;
+  pf.host_bytes = 100 * kMiB;
+  pf.prefetch_bytes = 150 * kMiB;
+  MoeOffloadArena np2;
+  np2.device_bytes = 110 * kMiB;
+  np2.host_bytes = 150 * kMiB;
+  MoeOffloadArena np3;
+  np3.device_bytes = 100 * kMiB;
+  np3.host_bytes = 140 * kMiB;
+  const std::vector<MoeOffloadArena> arenas = {pf, pf, np2, np3};
+
+  MoeOffloadBudget smaller;
+  smaller.free_bytes = 200 * kMiB;
+  smaller.prefetch_min_hosted = 2;
+  const MoeOffloadPlan smaller_plan =
+      PlanMoeOffload(smaller, MoePlacementForce::kNone, arenas);
+
+  MoeOffloadBudget larger = smaller;
+  larger.free_bytes = 210 * kMiB;
+  const MoeOffloadPlan larger_plan =
+      PlanMoeOffload(larger, MoePlacementForce::kNone, arenas);
+
+  EXPECT_EQ(smaller_plan.tier, 3);
+  EXPECT_EQ(larger_plan.tier, 3);
+  EXPECT_EQ(smaller_plan.prefetch_bytes, 0u);
+  EXPECT_EQ(larger_plan.prefetch_bytes, 0u);
+  EXPECT_LE(larger_plan.host_bytes, smaller_plan.host_bytes);
+  EXPECT_EQ(larger_plan.host_bytes, 240 * kMiB);
+}
+
+TEST(MoeOffloadPlanTest, PrefetchFloorCountsTowardPrefetchMinHosted) {
+  // An arena with 0 < prefetch_bytes <= prefetch_floor_bytes adds zero extra
+  // prefetch device cost, yet still counts toward prefetch_min_hosted.
+  MoeOffloadArena small_pf;
+  small_pf.device_bytes = 100 * kMiB;
+  small_pf.host_bytes = 100 * kMiB;
+  small_pf.prefetch_bytes = 40 * kMiB;
+  MoeOffloadArena large_pf;
+  large_pf.device_bytes = 100 * kMiB;
+  large_pf.host_bytes = 100 * kMiB;
+  large_pf.prefetch_bytes = 120 * kMiB;
+  MoeOffloadArena np;
+  np.device_bytes = 100 * kMiB;
+  np.host_bytes = 150 * kMiB;
+
+  MoeOffloadBudget budget;
+  budget.free_bytes = 100 * kMiB;
+  budget.prefetch_floor_bytes = 50 * kMiB;
+  budget.prefetch_min_hosted = 2;
+
+  // Hosting both small_pf and large_pf (2 >= prefetch_min_hosted) would charge
+  // 120 MiB for large_pf, exceeding free_bytes = 100 MiB, so np cannot take the
+  // device slot. Putting small_pf (earliest load index) on device hosts
+  // large_pf and np: one hosted prefetchable arena (1 < 2), so 0 prefetch
+  // bytes, with host_bytes = 250 MiB.
+  const MoeOffloadPlan plan = PlanMoeOffload(
+      budget, MoePlacementForce::kNone, {small_pf, large_pf, np});
+  EXPECT_EQ(plan.tier, 3);
+  EXPECT_EQ(plan.on_device, (std::vector<uint8_t>{1, 0, 0}));
+  EXPECT_EQ(plan.prefetch_bytes, 0u);
+  EXPECT_EQ(plan.buffer_bytes, 0u);
+  EXPECT_EQ(plan.host_bytes, 250 * kMiB);
+}
+
 TEST(MoeStageMathTest, SingleWaveSlotsAndWaves) {
   EXPECT_EQ(MoeStageSingleWaveSlots(1, 8, 128), 8);
   EXPECT_EQ(MoeStageSingleWaveSlots(5, 8, 128), 40);
