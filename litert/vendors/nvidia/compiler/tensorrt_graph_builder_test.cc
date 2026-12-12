@@ -8903,3 +8903,171 @@ TEST(TensorRtGraphBuilderTest, RmsNormComputesVarianceAndWeightInFp32) {
     }
   }
 }
+
+TEST(TensorRtGraphBuilderTest, Int32SumReducesAlongConstantAxis) {
+  LiteRtModelT model;
+  auto& subgraph = model.EmplaceSubgraph();
+  constexpr int32_t kLen = 16;
+  auto& input = subgraph.EmplaceTensor();
+  input.SetType(MakeRankedTensorType(kLiteRtElementTypeInt32, {kLen}));
+  input.SetName("mask_i32");
+  auto& axis = subgraph.EmplaceTensor();
+  axis.SetType(MakeRankedTensorType(kLiteRtElementTypeInt32, {1}));
+  axis.SetName("axis");
+  const int32_t axis_val = 0;
+  SetWeightsFromUnownedBuffer(
+      axis.Weights(), litert::BufferRef<uint8_t>(&axis_val, sizeof(axis_val)));
+  auto& output = subgraph.EmplaceTensor();
+  output.SetType(MakeRankedTensorType(kLiteRtElementTypeInt32, {1}));
+  output.SetName("valid_count");
+
+  auto& op = subgraph.EmplaceOp();
+  op.SetOpCode(kLiteRtOpCodeTflSum);
+  litert::internal::AttachInput(&input, op);
+  litert::internal::AttachInput(&axis, op);
+  litert::internal::AttachOutput(&output, op);
+  tflite::ReducerOptionsT opts;
+  opts.keep_dims = true;
+  tflite::BuiltinOptionsUnion u;
+  u.Set(std::move(opts));
+  litert::internal::SetTflOptions(op, std::move(u));
+
+  subgraph.Inputs().push_back(&input);
+  subgraph.Outputs().push_back(&output);
+
+  litert::compiler::Subgraph graph(LrtGetCompilerContext(), &subgraph);
+  ASSERT_TRUE(litert::nvidia::IsTensorRtOpSupported(graph.Ops()[0]));
+  auto built = litert::nvidia::BuildTensorRtEngine(graph);
+  ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+
+  litert::nvidia::TensorRtLogger logger;
+  std::unique_ptr<nvinfer1::IRuntime> runtime(
+      nvinfer1::createInferRuntime(logger));
+  ASSERT_NE(runtime, nullptr);
+  std::unique_ptr<nvinfer1::ICudaEngine> engine(runtime->deserializeCudaEngine(
+      built->engine.data(), built->engine.size()));
+  ASSERT_NE(engine, nullptr);
+  EXPECT_EQ(engine->getTensorDataType(built->output_names[0].c_str()),
+            nvinfer1::DataType::kINT32);
+  std::unique_ptr<nvinfer1::IExecutionContext> context(
+      engine->createExecutionContext());
+  ASSERT_NE(context, nullptr);
+
+  std::vector<int32_t> host_in(kLen, 0);
+  for (int i = 0; i < 11; ++i) host_in[i] = 1;
+  int32_t host_out = -1;
+  void* d_in = nullptr;
+  void* d_out = nullptr;
+  ASSERT_EQ(cudaMalloc(&d_in, host_in.size() * sizeof(int32_t)), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&d_out, sizeof(int32_t)), cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(d_in, host_in.data(), host_in.size() * sizeof(int32_t),
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+  ASSERT_TRUE(context->setTensorAddress(built->input_names[0].c_str(), d_in));
+  ASSERT_TRUE(context->setTensorAddress(built->output_names[0].c_str(), d_out));
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  ASSERT_TRUE(context->enqueueV3(stream));
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  ASSERT_EQ(
+      cudaMemcpy(&host_out, d_out, sizeof(int32_t), cudaMemcpyDeviceToHost),
+      cudaSuccess);
+  EXPECT_EQ(host_out, 11);
+  cudaStreamDestroy(stream);
+  cudaFree(d_in);
+  cudaFree(d_out);
+}
+
+TEST(TensorRtGraphBuilderTest, Int8PerChannelEmbeddingLookupGathersRows) {
+  LiteRtModelT model;
+  auto& subgraph = model.EmplaceSubgraph();
+  constexpr int32_t kVocab = 12;
+  constexpr int32_t kDim = 16;
+  constexpr int32_t kCount = 4;
+
+  auto& ids = subgraph.EmplaceTensor();
+  ids.SetType(MakeRankedTensorType(kLiteRtElementTypeInt32, {kCount}));
+  ids.SetName("ids");
+
+  std::vector<int8_t> table_vals(static_cast<size_t>(kVocab) * kDim);
+  std::vector<float> scales(kVocab);
+  std::vector<int64_t> zps(kVocab, 0);
+  for (int r = 0; r < kVocab; ++r) {
+    scales[r] = (r == 3) ? 0.0f : (0.125f * (r + 1));
+    for (int c = 0; c < kDim; ++c) {
+      table_vals[static_cast<size_t>(r) * kDim + c] =
+          static_cast<int8_t>(((r * 19 + c * 7) % 255) - 127);
+    }
+  }
+  auto& table = subgraph.EmplaceTensor();
+  table.SetType(MakeRankedTensorType(kLiteRtElementTypeInt8, {kVocab, kDim}));
+  table.SetName("table");
+  SetWeightsFromUnownedBuffer(
+      table.Weights(),
+      litert::BufferRef<uint8_t>(table_vals.data(), table_vals.size()));
+  table.SetQarams(
+      MakePerChannelQuantization(scales, zps, /*quantized_dim=*/0, table));
+
+  auto& output = subgraph.EmplaceTensor();
+  output.SetType(
+      MakeRankedTensorType(kLiteRtElementTypeFloat32, {kCount, kDim}));
+  output.SetName("embeddings");
+
+  auto& op = subgraph.EmplaceOp();
+  op.SetOpCode(kLiteRtOpCodeTflEmbeddingLookup);
+  litert::internal::AttachInput(&ids, op);
+  litert::internal::AttachInput(&table, op);
+  litert::internal::AttachOutput(&output, op);
+
+  subgraph.Inputs().push_back(&ids);
+  subgraph.Outputs().push_back(&output);
+
+  litert::compiler::Subgraph graph(LrtGetCompilerContext(), &subgraph);
+  ASSERT_TRUE(litert::nvidia::IsTensorRtOpSupported(graph.Ops()[0]));
+  ScopedTestEnv fp32_env("LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS", "0");
+  auto built = litert::nvidia::BuildTensorRtEngine(graph);
+  ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+
+  litert::nvidia::TensorRtLogger logger;
+  std::unique_ptr<nvinfer1::IRuntime> runtime(
+      nvinfer1::createInferRuntime(logger));
+  ASSERT_NE(runtime, nullptr);
+  std::unique_ptr<nvinfer1::ICudaEngine> engine(runtime->deserializeCudaEngine(
+      built->engine.data(), built->engine.size()));
+  ASSERT_NE(engine, nullptr);
+  std::unique_ptr<nvinfer1::IExecutionContext> context(
+      engine->createExecutionContext());
+  ASSERT_NE(context, nullptr);
+
+  const std::vector<int32_t> host_ids = {0, 3, 11, 5};
+  std::vector<float> host_out(static_cast<size_t>(kCount) * kDim, -1.0f);
+  void* d_ids = nullptr;
+  void* d_out = nullptr;
+  ASSERT_EQ(cudaMalloc(&d_ids, host_ids.size() * sizeof(int32_t)), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&d_out, host_out.size() * sizeof(float)), cudaSuccess);
+  ASSERT_EQ(
+      cudaMemcpy(d_ids, host_ids.data(), host_ids.size() * sizeof(int32_t),
+                 cudaMemcpyHostToDevice),
+      cudaSuccess);
+  ASSERT_TRUE(context->setTensorAddress(built->input_names[0].c_str(), d_ids));
+  ASSERT_TRUE(context->setTensorAddress(built->output_names[0].c_str(), d_out));
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  ASSERT_TRUE(context->enqueueV3(stream));
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(host_out.data(), d_out, host_out.size() * sizeof(float),
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  for (int i = 0; i < kCount; ++i) {
+    const int r = host_ids[i];
+    for (int c = 0; c < kDim; ++c) {
+      const float expected =
+          static_cast<float>(table_vals[static_cast<size_t>(r) * kDim + c]) *
+          scales[r];
+      EXPECT_NEAR(host_out[static_cast<size_t>(i) * kDim + c], expected, 1e-5f);
+    }
+  }
+  cudaStreamDestroy(stream);
+  cudaFree(d_ids);
+  cudaFree(d_out);
+}

@@ -42,16 +42,17 @@ nvinfer1::IPluginV3* CreateLutLinearPlugin(
 int64_t LutLinearWeightBytes(int32_t rows, int32_t columns, int32_t code_bits,
                              int32_t block) noexcept;
 
-// EMBEDDING_LOOKUP of an FP32 table [rows, columns] (NemotronH's 1.4 GB token
-// table, kept once in the weight store rather than as a constant of every
-// plan):
-//   inputs  ids INT32 [...], the table: FP32 [rows, columns], or with
-//           `holder_granule` an INT64 holder of a weight store segment that
-//           holds it at `weight_offset`
+// EMBEDDING_LOOKUP of an FP32 or symmetric per-row INT8 table [rows, columns]
+// (kept once in the weight store rather than as a constant of every plan):
+//   inputs  ids INT32 [...], the table: FP32 [rows, columns] (or INT8 when
+//           `int8_table`), or with `holder_granule` an INT64 holder of a
+//           weight store segment that holds it at `weight_offset`; and when
+//           `int8_table`, FP32 per-row scales [rows]
 //   output  FP32 [..., columns]; an id outside the table gives zeros.
 nvinfer1::IPluginV3* CreateRowGatherPlugin(int32_t rows, int32_t columns,
                                            int64_t weight_offset = 0,
-                                           int64_t holder_granule = 0) noexcept;
+                                           int64_t holder_granule = 0,
+                                           bool int8_table = false) noexcept;
 
 // Referenced by the dispatch library so the creator's registration object is
 // retained when linking the shared library used for engine deserialization.

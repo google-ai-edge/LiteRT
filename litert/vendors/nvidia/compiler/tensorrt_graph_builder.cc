@@ -4104,8 +4104,9 @@ Expected<bool> IsDepthwiseConv2dSupported(const Op& op) {
 }
 
 // EMBEDDING_LOOKUP of INT32 ids in a constant FP32 table [rows, columns]
-// without quantization: the row gather plugin, the table read from the weight
-// store when there is one (LowerEmbeddingLookup).
+// EMBEDDING_LOOKUP of an unquantized FP32 table or a symmetric per-row INT8
+// table [rows, columns]: the row gather plugin, with the table read from the
+// weight store when there is one (LowerEmbeddingLookup).
 Expected<bool> IsEmbeddingLookupSupported(const Op& op) {
   if (op.Inputs().size() != 2 || op.Outputs().size() != 1) {
     return false;
@@ -4113,17 +4114,41 @@ Expected<bool> IsEmbeddingLookupSupported(const Op& op) {
   const Tensor ids = op.Inputs()[0];
   const Tensor table = op.Inputs()[1];
   if (ids.HasWeights() || ids.ElementType() != litert::ElementType::Int32 ||
-      !table.HasWeights() ||
-      table.ElementType() != litert::ElementType::Float32 ||
-      table.QTypeId() != kLiteRtQuantizationNone) {
+      !table.HasWeights()) {
     return false;
   }
   LITERT_ASSIGN_OR_RETURN(bool ids_ok, IsStaticTensorRtTensor(ids));
   LITERT_ASSIGN_OR_RETURN(bool out_ok, IsStaticFloatTensor(op.Outputs()[0]));
   LITERT_ASSIGN_OR_RETURN(auto table_type, table.RankedTensorType());
   const auto dims = table_type.Layout().Dimensions();
-  return ids_ok && out_ok && dims.size() == 2 && dims[0] > 0 &&
-         dims[1] > 0 && dims[1] % 4 == 0;
+  if (!ids_ok || !out_ok || dims.size() != 2 || dims[0] <= 0 || dims[1] <= 0 ||
+      dims[1] % 4 != 0) {
+    return false;
+  }
+  if (table.ElementType() == litert::ElementType::Float32 &&
+      table.QTypeId() == kLiteRtQuantizationNone) {
+    return table.Weights().Bytes().size() ==
+           static_cast<size_t>(dims[0]) * dims[1] * sizeof(float);
+  }
+  if (table.ElementType() == litert::ElementType::Int8 &&
+      table.QTypeId() == kLiteRtQuantizationPerChannel) {
+    const auto q = table.PerChannelQuantization();
+    if (q.quantized_dimension != 0 ||
+        q.num_channels != static_cast<uint64_t>(dims[0]) ||
+        q.scales == nullptr || q.zero_points == nullptr ||
+        table.Weights().Bytes().size() !=
+            static_cast<size_t>(dims[0]) * dims[1]) {
+      return false;
+    }
+    for (uint64_t i = 0; i < q.num_channels; ++i) {
+      if (!std::isfinite(q.scales[i]) || q.scales[i] < 0.0f ||
+          q.zero_points[i] != 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
 }
 
 // ONE_HOT(indices, depth, on 1, off 0) along a new last axis, a general one
@@ -4150,11 +4175,22 @@ Expected<bool> IsSumSupported(const Op& op) {
   if (op.Inputs().size() != 2 || op.Outputs().size() != 1) {
     return false;
   }
-  LITERT_ASSIGN_OR_RETURN(bool input_supported,
+  LITERT_ASSIGN_OR_RETURN(bool input_float,
                           IsStaticFloatTensor(op.Inputs()[0]));
-  LITERT_ASSIGN_OR_RETURN(bool output_supported,
+  LITERT_ASSIGN_OR_RETURN(bool output_float,
                           IsStaticFloatTensor(op.Outputs()[0]));
-  if (!input_supported || !output_supported) {
+  bool supported_types = input_float && output_float;
+  if (!supported_types) {
+    LITERT_ASSIGN_OR_RETURN(bool input_static,
+                            IsStaticTensorRtTensor(op.Inputs()[0]));
+    LITERT_ASSIGN_OR_RETURN(bool output_static,
+                            IsStaticTensorRtTensor(op.Outputs()[0]));
+    supported_types =
+        input_static && output_static &&
+        op.Inputs()[0].ElementType() == litert::ElementType::Int32 &&
+        op.Outputs()[0].ElementType() == litert::ElementType::Int32;
+  }
+  if (!supported_types) {
     return false;
   }
   auto axes = ReadInt32Constant(op.Inputs()[1]);
@@ -12020,6 +12056,7 @@ class TensorRtGraphBuilder {
     LITERT_ASSIGN_OR_RETURN(auto* ids, GetTensor(op.Inputs()[0]));
     LITERT_ASSIGN_OR_RETURN(ids, AddCastTensor(ids, nvinfer1::DataType::kINT32));
     const Tensor table = op.Inputs()[1];
+    const bool int8_table = table.ElementType() == litert::ElementType::Int8;
     LITERT_ASSIGN_OR_RETURN(auto table_type, table.RankedTensorType());
     const auto dims = table_type.Layout().Dimensions();
     const int32_t rows = dims[0];
@@ -12043,23 +12080,48 @@ class TensorRtGraphBuilder {
       }
     }
     if (table_input == nullptr) {
-      LITERT_ASSIGN_OR_RETURN(
-          table_input,
-          AddFloatConstant(
-              absl::MakeConstSpan(reinterpret_cast<const float*>(bytes.data()),
-                                  static_cast<size_t>(rows) * columns),
-              nvinfer1::Dims{1, {static_cast<int64_t>(rows) * columns}},
-              "embedding_table" + suffix));
+      const int64_t total_elements = static_cast<int64_t>(rows) * columns;
+      if (int8_table) {
+        owned_weights_.emplace_back(bytes.begin(), bytes.end());
+        nvinfer1::Weights weights{nvinfer1::DataType::kINT8,
+                                  owned_weights_.back().data(), total_elements};
+        auto* constant =
+            network_->addConstant(nvinfer1::Dims{1, {total_elements}}, weights);
+        if (constant == nullptr || constant->getOutput(0) == nullptr) {
+          return Error(kLiteRtStatusErrorCompilation,
+                       "Failed to add INT8 embedding table constant" + suffix);
+        }
+        constant->getOutput(0)->setName(
+            KeepName(UniqueName("embedding_table_i8" + suffix)));
+        table_input = constant->getOutput(0);
+      } else {
+        LITERT_ASSIGN_OR_RETURN(
+            table_input,
+            AddFloatConstant(absl::MakeConstSpan(
+                                 reinterpret_cast<const float*>(bytes.data()),
+                                 static_cast<size_t>(total_elements)),
+                             nvinfer1::Dims{1, {total_elements}},
+                             "embedding_table" + suffix));
+      }
     }
     TrtPtr<nvinfer1::IPluginV3> plugin(
-        CreateRowGatherPlugin(rows, columns, offset, granule));
+        CreateRowGatherPlugin(rows, columns, offset, granule, int8_table));
     if (!plugin) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to create the row gather plugin" + suffix);
     }
-    nvinfer1::ITensor* inputs[] = {ids, table_input};
-    auto* layer =
-        tensorrt_rtx_1_5_0_99::AddPluginV3(*network_, inputs, 2, *plugin);
+    std::vector<nvinfer1::ITensor*> inputs = {ids, table_input};
+    if (int8_table) {
+      const auto q = table.PerChannelQuantization();
+      LITERT_ASSIGN_OR_RETURN(
+          auto* scales, AddFloatConstant(absl::MakeConstSpan(q.scales, rows),
+                                         nvinfer1::Dims{1, {rows}},
+                                         "embedding_scales" + suffix,
+                                         nvinfer1::DataType::kFLOAT));
+      inputs.push_back(scales);
+    }
+    auto* layer = tensorrt_rtx_1_5_0_99::AddPluginV3(
+        *network_, inputs.data(), static_cast<int32_t>(inputs.size()), *plugin);
     if (layer == nullptr || layer->getOutput(0) == nullptr) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to add the row gather plugin layer" + suffix);
@@ -12071,8 +12133,10 @@ class TensorRtGraphBuilder {
     layer->setName(KeepName(UniqueName("row_gather" + suffix)));
     owned_plugins_.push_back(std::move(plugin));
     LITERT_LOG(LITERT_INFO,
-               "NVIDIA TensorRT-RTX embedding lookup: table=%u [%d, %d] store=%d",
-               table.TensorIndex(), rows, columns, location.has_value() ? 1 : 0);
+               "NVIDIA TensorRT-RTX embedding lookup: table=%u [%d, %d] "
+               "int8=%d store=%d",
+               table.TensorIndex(), rows, columns, int8_table ? 1 : 0,
+               location.has_value() ? 1 : 0);
     LITERT_ASSIGN_OR_RETURN(auto* out,
                             ReshapeToTensor(layer->getOutput(0), op.Outputs()[0]));
     return SetOutputTensor(op.Outputs()[0], out);
@@ -12719,10 +12783,12 @@ class TensorRtGraphBuilder {
   Expected<void> LowerSum(const Op& op) {
     LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
     LITERT_ASSIGN_OR_RETURN(auto axes, ReadInt32Constant(op.Inputs()[1]));
-    // FP16 reduction sums overflow half range (e.g. RMSNorm sums of squares
-    // across the hidden dim); accumulate in FP32 and convert back.
+    // FP16/BF16 reduction sums overflow half range (e.g. RMSNorm sums of
+    // squares across the hidden dim); accumulate in FP32 and convert back.
+    // Integer reductions (e.g. prefill valid-row counts) stay INT32.
     const bool widen = Fp16ActivationsEnabled() &&
-                       input->getType() != nvinfer1::DataType::kFLOAT;
+                       (input->getType() == nvinfer1::DataType::kHALF ||
+                        input->getType() == nvinfer1::DataType::kBF16);
     if (widen) {
       LITERT_ASSIGN_OR_RETURN(input,
                               AddCastTensor(input, nvinfer1::DataType::kFLOAT));

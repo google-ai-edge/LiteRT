@@ -91,7 +91,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 52;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 53;
 
 enum class PartitionPolicy {
   kDefault,
@@ -2176,8 +2176,17 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
   // LiteRT-LM binds in place, input and output one buffer) stays on the CPU:
   // the engine could write it while its other readers still read the input.
   bool has_hash = false;
+  bool has_l2_clip = false;
   for (const auto& op : graph.Ops()) {
     has_hash |= op.Code() == kLiteRtOpCodeTflBitwiseXor;
+    if (op.Code() == kLiteRtOpCodeShloComposite) {
+      const char* name = nullptr;
+      if (compiler_plugin->ctx->get_shlo_composite_op_name(op.Get(), &name) ==
+              kLiteRtStatusOk &&
+          name != nullptr && std::strcmp(name, "odml.l2_clip") == 0) {
+        has_l2_clip = true;
+      }
+    }
   }
   std::unordered_set<LiteRtTensor> graph_outputs;
   for (const auto& output : graph.Outputs()) graph_outputs.insert(output.Get());
@@ -2189,6 +2198,25 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
            IsHashOp(op) &&
            !(op.Code() == kLiteRtOpCodeTflGather &&
              graph_outputs.count(op.Outputs()[0].Get()) != 0);
+  };
+  // Subgraphs carrying odml.l2_clip (Inkling-2-Mini) use GATHER (relative
+  // position bias and MoE router bias), LOGICAL_OR (sliding mask and prefill
+  // valid-row mask) and EMBEDDING_LOOKUP (INT8 token table) inside the single
+  // transformer island. Gate them on odml.l2_clip so other models (e.g. Gemma
+  // 4 vision encoders holding GATHER and LOGICAL_OR) keep their partitions.
+  const auto l2_clip_graph_op = [&](const litert::compiler::Op& op) {
+    if (!has_l2_clip || policy != PartitionPolicy::kDefault ||
+        EnvEnableOpListIsSet()) {
+      return false;
+    }
+    switch (op.Code()) {
+      case kLiteRtOpCodeTflGather:
+      case kLiteRtOpCodeTflLogicalOr:
+      case kLiteRtOpCodeTflEmbeddingLookup:
+        return true;
+      default:
+        return false;
+    }
   };
   // The position preamble of a graph with QSA composites
   // (qsa_position_preamble.h): its table lookups and the SELECT and SIGN of
@@ -2209,7 +2237,8 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
   for (const auto& op : graph.Ops()) {
     ++total_ops;
     const bool supported = litert::nvidia::IsTensorRtOpSupported(op);
-    const bool listed = IsPolicyAllowedOp(op, policy) || engine_hash_op(op);
+    const bool listed = IsPolicyAllowedOp(op, policy) || engine_hash_op(op) ||
+                        l2_clip_graph_op(op);
     const bool policy_allowed =
         listed || position_preamble.count(op.Get()) != 0;
     const bool env_disabled = IsEnvDisabledOp(op);

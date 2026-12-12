@@ -395,4 +395,49 @@ INSTANTIATE_TEST_SUITE_P(Shapes, LutMoeTest,
                              MoeCase{40, 8, 6, 192, 128, 2},
                              MoeCase{5, 32, 4, 128, 256, 1}));
 
+TEST(RowGatherInt8Test, GathersAndDequantizesPerRowAndZeroesOutOfRange) {
+  if (!HaveGpu()) GTEST_SKIP() << "no CUDA device";
+  constexpr int32_t kRows = 17;
+  constexpr int32_t kCols = 2304;
+  std::vector<int8_t> table(static_cast<size_t>(kRows) * kCols);
+  std::vector<float> scales(kRows);
+  for (int r = 0; r < kRows; ++r) {
+    scales[r] = (r == 5) ? 0.0f : (0.0125f * (r + 1));
+    for (int c = 0; c < kCols; ++c) {
+      int v = ((r * 37 + c * 13) % 256) - 128;
+      table[static_cast<size_t>(r) * kCols + c] = static_cast<int8_t>(v);
+    }
+  }
+  const std::vector<int32_t> ids = {0, 5, 16, -1, 17, 3};
+  int8_t* d_table = Upload(table);
+  float* d_scales = Upload(scales);
+  int32_t* d_ids = Upload(ids);
+  float* d_out = nullptr;
+  ASSERT_EQ(cudaMalloc(reinterpret_cast<void**>(&d_out),
+                       ids.size() * kCols * sizeof(float)),
+            cudaSuccess);
+  ASSERT_EQ(LiteRtNvidiaLaunchRowGatherInt8(
+                d_table, d_scales, kRows, kCols, d_ids,
+                static_cast<int32_t>(ids.size()), d_out, nullptr),
+            cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  const auto got = Download(d_out, ids.size() * kCols);
+  for (size_t i = 0; i < ids.size(); ++i) {
+    const int32_t id = ids[i];
+    const bool valid = id >= 0 && id < kRows;
+    for (int c = 0; c < kCols; ++c) {
+      const float expected =
+          valid
+              ? static_cast<float>(table[static_cast<size_t>(id) * kCols + c]) *
+                    scales[id]
+              : 0.0f;
+      EXPECT_FLOAT_EQ(got[i * kCols + c], expected) << "i=" << i << " c=" << c;
+    }
+  }
+  cudaFree(d_table);
+  cudaFree(d_scales);
+  cudaFree(d_ids);
+  cudaFree(d_out);
+}
+
 }  // namespace

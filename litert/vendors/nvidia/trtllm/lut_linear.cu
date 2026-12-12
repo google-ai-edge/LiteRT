@@ -235,6 +235,36 @@ __global__ void RowGatherKernel(const float4* __restrict__ table,
   }
 }
 
+// One CTA per gathered row, 4 packed int8 values -> float4 per thread.
+__global__ void RowGatherInt8Kernel(const uint32_t* __restrict__ table,
+                                    const float* __restrict__ scales,
+                                    int table_rows, int columns4,
+                                    const int32_t* __restrict__ ids,
+                                    float4* __restrict__ output) {
+  const int i = blockIdx.x;
+  const int id = ids[i];
+  const bool valid = id >= 0 && id < table_rows;
+  const float scale = valid ? __ldg(scales + id) : 0.0f;
+  const size_t row_base = valid ? static_cast<size_t>(id) * columns4 : 0;
+  for (int c = threadIdx.x; c < columns4; c += blockDim.x) {
+    if (valid) {
+      const uint32_t packed = __ldg(table + row_base + c);
+      const float x = static_cast<float>(static_cast<int8_t>(packed & 0xFFu));
+      const float y =
+          static_cast<float>(static_cast<int8_t>((packed >> 8) & 0xFFu));
+      const float z =
+          static_cast<float>(static_cast<int8_t>((packed >> 16) & 0xFFu));
+      const float w =
+          static_cast<float>(static_cast<int8_t>((packed >> 24) & 0xFFu));
+      output[static_cast<size_t>(i) * columns4 + c] =
+          make_float4(x * scale, y * scale, z * scale, w * scale);
+    } else {
+      output[static_cast<size_t>(i) * columns4 + c] =
+          make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+  }
+}
+
 }  // namespace
 // LiteRtNvidiaLaunchCopies: CTA (x, y) copies 16-byte words (bytes when
 // the copy is not 16-byte aligned) x * 256 + thread, then every gridDim.x *
@@ -300,6 +330,22 @@ extern "C" cudaError_t LiteRtNvidiaLaunchRowGather(
   litert::nvidia::lut::RowGatherKernel<<<count, 256, 0, stream>>>(
       reinterpret_cast<const float4*>(table), table_rows, columns / 4, ids,
       reinterpret_cast<float4*>(output));
+  return cudaGetLastError();
+}
+
+extern "C" cudaError_t LiteRtNvidiaLaunchRowGatherInt8(
+    const int8_t* table, const float* scales, int32_t table_rows,
+    int32_t columns, const int32_t* ids, int32_t count, float* output,
+    cudaStream_t stream) {
+  if (table == nullptr || scales == nullptr || ids == nullptr ||
+      output == nullptr || table_rows <= 0 || columns <= 0 ||
+      columns % 4 != 0 || count < 0) {
+    return cudaErrorInvalidValue;
+  }
+  if (count == 0) return cudaSuccess;
+  litert::nvidia::lut::RowGatherInt8Kernel<<<count, 256, 0, stream>>>(
+      reinterpret_cast<const uint32_t*>(table), scales, table_rows, columns / 4,
+      ids, reinterpret_cast<float4*>(output));
   return cudaGetLastError();
 }
 

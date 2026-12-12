@@ -460,6 +460,91 @@ TEST_F(CompilerAotTest, DefaultPolicyTakesThePositionPreambleOfQsaGraphs) {
   }
 }
 
+// Subgraphs carrying odml.l2_clip admit GATHER, LOGICAL_OR, and
+// EMBEDDING_LOOKUP under the default policy; graphs without odml.l2_clip keep
+// leaving them on CPU so existing models' partitions do not change.
+TEST_F(CompilerAotTest, DefaultPolicyGatesL2ClipGraphOpsOnL2ClipComposite) {
+  using litert::nvidia::quant_test::Graph;
+  auto build = [](bool with_l2_clip) {
+    Graph graph;
+    constexpr int kRows = 16;
+    constexpr int kCols = 64;
+    constexpr int kSteps = 64;
+    const auto f32 = kLiteRtElementTypeFloat32;
+    const auto i32 = kLiteRtElementTypeInt32;
+    const auto b1 = kLiteRtElementTypeBool;
+    if (with_l2_clip) {
+      auto& x = graph.Input("l2_x", f32, {1, 1, 8, 128});
+      auto& y = graph.Tensor("l2_y", f32, {1, 1, 8, 128});
+      graph.Composite(
+          "odml.l2_clip",
+          [](flexbuffers::Builder* b) { b->Float("threshold", 8.0f); }, {&x},
+          {&y});
+      graph.Output(y);
+    }
+    auto& ids = graph.Input("ids", i32, {kSteps});
+    auto& emb_table =
+        graph.Zeros("emb_table", kLiteRtElementTypeInt8, {kRows, kCols},
+                    static_cast<size_t>(kRows) * kCols);
+    std::vector<float> scales(kRows, 0.25f);
+    std::vector<int64_t> zps(kRows, 0);
+    emb_table.SetQarams(MakePerChannelQuantization(
+        scales, zps, /*quantized_dim=*/0, emb_table));
+    auto& emb_out = graph.Tensor("emb_out", f32, {kSteps, kCols});
+    graph.Op(kLiteRtOpCodeTflEmbeddingLookup, {&ids, &emb_table}, {&emb_out});
+
+    auto& b_a = graph.Input("b_a", b1, {1, kSteps});
+    auto& b_b = graph.Input("b_b", b1, {1, kSteps});
+    auto& b_or = graph.Tensor("b_or", b1, {1, kSteps});
+    graph.Op(kLiteRtOpCodeTflLogicalOr, {&b_a, &b_b}, {&b_or});
+    graph.Output(b_or);
+
+    auto& g_table = graph.Zeros("g_table", f32, {kRows, kCols},
+                                static_cast<size_t>(kRows) * kCols * 4);
+    auto* cur = &graph.Tensor("g_out", f32, {kSteps, kCols});
+    auto& gather = graph.Op(kLiteRtOpCodeTflGather, {&g_table, &ids}, {cur});
+    tflite::GatherOptionsT g_opts;
+    g_opts.axis = 0;
+    g_opts.batch_dims = 0;
+    tflite::BuiltinOptionsUnion g_union;
+    g_union.Set(std::move(g_opts));
+    litert::internal::SetTflOptions(gather, std::move(g_union));
+
+    // Anchor with 8 EXPs (>= MinPartitionOps and >= MinPartitionOutputBytes).
+    auto& sum0 = graph.Tensor("sum0", f32, {kSteps, kCols});
+    auto& add = graph.Op(kLiteRtOpCodeTflAdd, {&emb_out, cur}, {&sum0});
+    tflite::AddOptionsT add_opts;
+    add_opts.fused_activation_function = tflite::ActivationFunctionType_NONE;
+    tflite::BuiltinOptionsUnion add_union;
+    add_union.Set(std::move(add_opts));
+    litert::internal::SetTflOptions(add, std::move(add_union));
+    cur = &sum0;
+    for (int i = 0; i < 8; ++i) {
+      auto& next = graph.Tensor("exp", f32, {kSteps, kCols});
+      auto& exp = graph.Op(kLiteRtOpCodeTflExp, {cur}, {&next});
+      tflite::BuiltinOptionsUnion exp_opts;
+      exp_opts.Set(tflite::ExpOptionsT{});
+      litert::internal::SetTflOptions(exp, std::move(exp_opts));
+      cur = &next;
+    }
+    graph.Output(*cur);
+    return graph;
+  };
+
+  Graph without_clip = build(/*with_l2_clip=*/false);
+  // Only ADD + 8 EXPs (9 ops); EMBEDDING_LOOKUP, LOGICAL_OR, GATHER stay out.
+  EXPECT_EQ(SelectedOps(without_clip.Get(), /*policy=*/nullptr), 9);
+
+  Graph with_clip = build(/*with_l2_clip=*/true);
+  // EMBEDDING_LOOKUP + LOGICAL_OR + GATHER + ADD + 8 EXPs = 12 ops
+  // (plus odml.l2_clip once supported).
+  const size_t with_clip_selected =
+      SelectedOps(with_clip.Get(), /*policy=*/nullptr);
+  EXPECT_GE(with_clip_selected, 12u);
+  // Named policies remain unaffected.
+  EXPECT_EQ(SelectedOps(with_clip.Get(), "qwen3_5"), 9);
+}
+
 TEST_F(CompilerAotTest, NonAotStillSharesOneWeightStoreAcrossEngines) {
   ScopedTestEnv aot_cache_dir("LITERT_NVIDIA_TENSORRT_AOT_CACHE_DIR", nullptr);
   ScopedTestEnv shared_weights("LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS", "1");
