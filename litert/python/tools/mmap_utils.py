@@ -49,10 +49,7 @@ def get_mapped_buffer(path: Path, size: int) -> mmap.mmap:
   try:
     os.truncate(fd, size)
     output_map = mmap.mmap(fd, 0, access=mmap.ACCESS_WRITE)
-  except OSError as e:
-    os.close(fd)
-    raise e
-  else:
+  finally:
     os.close(fd)
 
   return output_map
@@ -126,7 +123,8 @@ def get_file_contents(
           path,
           e,
       )
-    os.close(fd)
+    finally:
+      os.close(fd)
 
   # If mapping failed (path might refer to a special file that either `os.open`
   # or `mmap.mmap` can't handle, go at it conventionally.
