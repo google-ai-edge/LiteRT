@@ -374,6 +374,15 @@ bool LocalKvFastWriteEnabled() {
   return EnvEnabled("LITERT_NVIDIA_TENSORRT_LOCAL_KV_FAST_WRITE",
                     /*default_value=*/true);
 }
+// Rewrites large (>= 32 MiB) low-rank fan-out BATCH_MATMULs ([..., N, K] @
+// [..., K, D] with small K <= 4) whose sole consumers are static single-slice
+// SLICE ops along N into lazy K-term weighted sums emitted at each consumer,
+// avoiding holding the materialized fan-out tensor live across downstream
+// layers.
+bool LazySliceFanoutBmmEnabled() {
+  return EnvEnabled("LITERT_NVIDIA_TENSORRT_LAZY_SLICE_FANOUT_BMM",
+                    /*default_value=*/true);
+}
 
 // The keys and values of an odml.qkv_norm_rope written into the KV caches by
 // its own plugin, in the place of the odml.cache_update behind it
@@ -5390,6 +5399,7 @@ class TensorRtGraphBuilder {
     LITERT_RETURN_IF_ERROR(FindQuantRegions(subgraph));
     LITERT_RETURN_IF_ERROR(FindMoeInputRotations(subgraph));
     LITERT_RETURN_IF_ERROR(FindHcInjectNormBlocks(subgraph));
+    LITERT_RETURN_IF_ERROR(FindLazySliceFanoutBmmBlocks(subgraph));
     CountSharedFcWeights(subgraph);
     FindFp32LogitsHead(subgraph, trtllm_head);
     FindFp32RouterLogits(subgraph);
@@ -8724,6 +8734,10 @@ class TensorRtGraphBuilder {
       LITERT_ASSIGN_OR_RETURN(auto* view, QuantRealView(tensor, value->second));
       tensor_map_[tensor.Get()] = view;
       return view;
+    }
+    if (auto lazy = lazy_fanout_slices_.find(tensor.Get());
+        lazy != lazy_fanout_slices_.end()) {
+      return MaterializeLazyFanoutSlice(tensor, lazy->second);
     }
     if (!tensor.HasWeights()) {
       return Error(kLiteRtStatusErrorCompilation,
@@ -22574,6 +22588,550 @@ class TensorRtGraphBuilder {
     }
   }
 
+  struct LazyFanoutBmmGroup {
+    std::optional<Tensor> weights;  // [..., N, K]
+    std::optional<Tensor> basis;    // [..., K, D]
+    int64_t n = 0;
+    int64_t k = 0;
+    int64_t d = 0;
+    nvinfer1::DataType out_type = nvinfer1::DataType::kFLOAT;
+    // Shape of a single N-slice right before any post-BMM TRANSPOSE.
+    nvinfer1::Dims pre_transpose_slice_dims{};
+    bool has_transpose = false;
+    nvinfer1::Permutation transpose_perm{};
+  };
+
+  struct LazyFanoutSlice {
+    size_t group_index = 0;
+    int64_t slice_index = 0;
+    nvinfer1::Dims output_dims{};
+  };
+
+  bool IsOpClaimedByPriorPass(LiteRtOp op) const {
+    return unlowered_ops_.count(op) != 0 ||
+           fused_attention_ops_.count(op) != 0 ||
+           gdn_anchor_ops_.count(op) != 0 ||
+           fused_gdb_anchor_ops_.count(op) != 0 ||
+           hc_mix_anchor_ops_.count(op) != 0 ||
+           ple_tail_anchor_ops_.count(op) != 0 ||
+           quant_regions_.count(op) != 0 || moe_plans_.count(op) != 0 ||
+           gemv_group_slices_.count(op) != 0 ||
+           windowed_by_scores_.count(op) != 0 ||
+           windowed_by_select_.count(op) != 0 ||
+           windowed_by_values_.count(op) != 0;
+  }
+
+  // Matches large (>= 32 MiB) low-rank fan-out BATCH_MATMULs ([..., N, K] @
+  // [..., K, D] with 1 <= K <= 4, !adj_x, !adj_y) followed by optional
+  // single-consumer RESHAPE/TRANSPOSE ops and ONLY static single-slice SLICE
+  // consumers along N (each optionally followed by a single-consumer RESHAPE).
+  // Marks the BMM, intermediates, and slices unlowered so GetTensor emits each
+  // slice lazily at its actual downstream consumer as an FP32-accumulated
+  // K-term weighted sum.
+  Expected<void> FindLazySliceFanoutBmmBlocks(const Subgraph& subgraph) {
+    if (!LazySliceFanoutBmmEnabled()) {
+      return {};
+    }
+    constexpr int64_t kMaxFanoutK = 4;
+    constexpr int64_t kMinFanoutBytes = int64_t{32} << 20;
+
+    size_t matched_blocks = 0;
+    size_t matched_slices = 0;
+    for (const auto& op : subgraph.Ops()) {
+      if (op_order_.count(op.Get()) == 0 || IsOpClaimedByPriorPass(op.Get()) ||
+          op.Code() != kLiteRtOpCodeTflBatchMatmul || op.Inputs().size() != 2 ||
+          op.Outputs().size() != 1) {
+        continue;
+      }
+      if (IsOneHotTableLookupProduct(op)) {
+        continue;
+      }
+      bool adj_x = false;
+      bool adj_y = false;
+      LITERT_RETURN_IF_ERROR(
+          op.ctx()->get_batch_matmul_adj_x_option(op.Get(), &adj_x));
+      LITERT_RETURN_IF_ERROR(
+          op.ctx()->get_batch_matmul_adj_y_option(op.Get(), &adj_y));
+      if (adj_x || adj_y) {
+        continue;
+      }
+
+      const Tensor lhs = op.Inputs()[0];
+      const Tensor rhs = op.Inputs()[1];
+      const Tensor bmm_out = op.Outputs()[0];
+      if (transposed_caches_.count(lhs.Get()) != 0 ||
+          transposed_caches_.count(rhs.Get()) != 0 ||
+          quant_outputs_.count(lhs.Get()) != 0 ||
+          quant_outputs_.count(rhs.Get()) != 0 ||
+          graph_outputs_.count(bmm_out.Get()) != 0 ||
+          !IsFloatLike(lhs.ElementType()) || !IsFloatLike(rhs.ElementType()) ||
+          !IsFloatLike(bmm_out.ElementType()) ||
+          lhs.QTypeId() != kLiteRtQuantizationNone ||
+          rhs.QTypeId() != kLiteRtQuantizationNone ||
+          bmm_out.QTypeId() != kLiteRtQuantizationNone) {
+        continue;
+      }
+
+      auto lhs_type = lhs.RankedTensorType();
+      auto rhs_type = rhs.RankedTensorType();
+      auto out_type = bmm_out.RankedTensorType();
+      if (!lhs_type || !rhs_type || !out_type) {
+        continue;
+      }
+      const auto lhs_dims = lhs_type->Layout().Dimensions();
+      const auto rhs_dims = rhs_type->Layout().Dimensions();
+      const auto out_dims = out_type->Layout().Dimensions();
+      const int lhs_rank = static_cast<int>(lhs_dims.size());
+      const int rhs_rank = static_cast<int>(rhs_dims.size());
+      const int out_rank = static_cast<int>(out_dims.size());
+      if (lhs_rank < 2 || rhs_rank < 2 ||
+          out_rank != std::max(lhs_rank, rhs_rank) ||
+          out_rank > nvinfer1::Dims::MAX_DIMS) {
+        continue;
+      }
+      auto all_positive = [](absl::Span<const int32_t> dims) {
+        for (int32_t d : dims) {
+          if (d <= 0) return false;
+        }
+        return true;
+      };
+      if (!all_positive(lhs_dims) || !all_positive(rhs_dims) ||
+          !all_positive(out_dims)) {
+        continue;
+      }
+      const int64_t n = lhs_dims[lhs_rank - 2];
+      const int64_t k = lhs_dims[lhs_rank - 1];
+      const int64_t d = rhs_dims[rhs_rank - 1];
+      if (k < 1 || k > kMaxFanoutK || n < 2 || rhs_dims[rhs_rank - 2] != k ||
+          out_dims[out_rank - 2] != n || out_dims[out_rank - 1] != d) {
+        continue;
+      }
+      bool batch_ok = true;
+      int64_t batch_product = 1;
+      for (int b = 0; b < out_rank - 2; ++b) {
+        const int64_t lb =
+            b < out_rank - lhs_rank ? 1 : lhs_dims[b - (out_rank - lhs_rank)];
+        const int64_t rb =
+            b < out_rank - rhs_rank ? 1 : rhs_dims[b - (out_rank - rhs_rank)];
+        if ((lb != rb && lb != 1 && rb != 1) ||
+            std::max(lb, rb) != out_dims[b]) {
+          batch_ok = false;
+          break;
+        }
+        if (batch_product > std::numeric_limits<int64_t>::max() / out_dims[b]) {
+          batch_ok = false;
+          break;
+        }
+        batch_product *= out_dims[b];
+      }
+      if (!batch_ok) {
+        continue;
+      }
+
+      auto elem_bytes_or = ElementByteSize(bmm_out.ElementType());
+      auto trt_out_type = ConvertDataType(bmm_out.ElementType());
+      if (!elem_bytes_or || !trt_out_type) {
+        continue;
+      }
+      const int64_t active_elem_bytes =
+          Fp16ActivationsEnabled() ? 2 : static_cast<int64_t>(*elem_bytes_or);
+      const int64_t nd = n * d;
+      if (batch_product >
+              std::numeric_limits<int64_t>::max() / std::max<int64_t>(nd, 1) ||
+          batch_product * nd >
+              std::numeric_limits<int64_t>::max() / active_elem_bytes) {
+        continue;
+      }
+      const int64_t out_bytes = batch_product * nd * active_elem_bytes;
+      if (out_bytes < kMinFanoutBytes) {
+        continue;
+      }
+
+      // Walk optional single-consumer RESHAPE (before any TRANSPOSE) and
+      // TRANSPOSE ops on the fan-out tensor.
+      Tensor cur_tensor = bmm_out;
+      std::vector<int32_t> cur_dims(out_dims.begin(), out_dims.end());
+      int n_axis = out_rank - 2;
+      bool has_transpose = false;
+      nvinfer1::Permutation transpose_perm{};
+      nvinfer1::Dims pre_transpose_slice_dims{};
+      pre_transpose_slice_dims.nbDims = out_rank;
+      for (int a = 0; a < out_rank; ++a) {
+        pre_transpose_slice_dims.d[a] = (a == n_axis) ? 1 : cur_dims[a];
+      }
+      std::vector<LiteRtOp> ops_to_unlower = {op.Get()};
+      while (true) {
+        const auto uses = cur_tensor.Uses();
+        if (uses.size() != 1) {
+          break;
+        }
+        const Op next_op = uses[0].user;
+        if (uses[0].user_arg_ind != 0 || op_order_.count(next_op.Get()) == 0 ||
+            IsOpClaimedByPriorPass(next_op.Get()) ||
+            next_op.Outputs().size() != 1) {
+          break;
+        }
+        const Tensor next_out = next_op.Outputs()[0];
+        if (graph_outputs_.count(next_out.Get()) != 0) {
+          break;
+        }
+        auto next_type = next_out.RankedTensorType();
+        if (!next_type) {
+          break;
+        }
+        const auto next_dims = next_type->Layout().Dimensions();
+        const int next_rank = static_cast<int>(next_dims.size());
+        if (next_rank < 2 || next_rank > nvinfer1::Dims::MAX_DIMS ||
+            !all_positive(next_dims)) {
+          break;
+        }
+        if (next_op.Code() == kLiteRtOpCodeTflReshape && !has_transpose) {
+          if (next_dims[next_rank - 2] != n || next_dims[next_rank - 1] != d) {
+            break;
+          }
+          int64_t next_batch = 1;
+          bool overflow = false;
+          for (int b = 0; b < next_rank - 2; ++b) {
+            if (next_batch >
+                std::numeric_limits<int64_t>::max() / next_dims[b]) {
+              overflow = true;
+              break;
+            }
+            next_batch *= next_dims[b];
+          }
+          if (overflow || next_batch != batch_product) {
+            break;
+          }
+          cur_dims.assign(next_dims.begin(), next_dims.end());
+          n_axis = next_rank - 2;
+          pre_transpose_slice_dims.nbDims = next_rank;
+          for (int a = 0; a < next_rank; ++a) {
+            pre_transpose_slice_dims.d[a] = (a == n_axis) ? 1 : cur_dims[a];
+          }
+          ops_to_unlower.push_back(next_op.Get());
+          cur_tensor = next_out;
+          continue;
+        }
+        if (next_op.Code() == kLiteRtOpCodeTflTranspose &&
+            next_op.Inputs().size() == 2) {
+          auto perm = ReadInt32Constant(next_op.Inputs()[1]);
+          const int cur_rank = static_cast<int>(cur_dims.size());
+          if (!perm || static_cast<int>(perm->size()) != cur_rank ||
+              next_rank != cur_rank) {
+            break;
+          }
+          std::array<bool, nvinfer1::Dims::MAX_DIMS> seen{};
+          bool perm_ok = true;
+          int new_n_axis = -1;
+          for (int a = 0; a < cur_rank; ++a) {
+            const int p = (*perm)[a];
+            if (p < 0 || p >= cur_rank || seen[p] ||
+                next_dims[a] != cur_dims[p]) {
+              perm_ok = false;
+              break;
+            }
+            seen[p] = true;
+            if (p == n_axis) {
+              new_n_axis = a;
+            }
+          }
+          if (!perm_ok || new_n_axis < 0) {
+            break;
+          }
+          nvinfer1::Permutation composed{};
+          if (!has_transpose) {
+            for (int a = 0; a < cur_rank; ++a) {
+              composed.order[a] = (*perm)[a];
+            }
+          } else {
+            for (int a = 0; a < cur_rank; ++a) {
+              composed.order[a] = transpose_perm.order[(*perm)[a]];
+            }
+          }
+          transpose_perm = composed;
+          has_transpose = true;
+          cur_dims.assign(next_dims.begin(), next_dims.end());
+          n_axis = new_n_axis;
+          ops_to_unlower.push_back(next_op.Get());
+          cur_tensor = next_out;
+          continue;
+        }
+        break;
+      }
+
+      // Every consumer of `cur_tensor` must be a static single-slice SLICE
+      // along `n_axis`, with no graph-output or direct-tensor_map consumers.
+      const auto fanout_uses = cur_tensor.Uses();
+      if (fanout_uses.empty() || graph_outputs_.count(cur_tensor.Get()) != 0) {
+        continue;
+      }
+      struct PendingSlice {
+        LiteRtTensor target_tensor = nullptr;
+        int64_t slice_index = 0;
+        nvinfer1::Dims output_dims{};
+        std::vector<LiteRtOp> slice_ops;
+      };
+      std::vector<PendingSlice> pending_slices;
+      pending_slices.reserve(fanout_uses.size());
+      bool all_slices_ok = true;
+      const int cur_rank = static_cast<int>(cur_dims.size());
+      for (const auto& use : fanout_uses) {
+        const Op slice_op = use.user;
+        if (use.user_arg_ind != 0 || op_order_.count(slice_op.Get()) == 0 ||
+            IsOpClaimedByPriorPass(slice_op.Get()) ||
+            slice_op.Code() != kLiteRtOpCodeTflSlice ||
+            slice_op.Inputs().size() != 3 || slice_op.Outputs().size() != 1) {
+          all_slices_ok = false;
+          break;
+        }
+        auto begin = ReadInt32Constant(slice_op.Inputs()[1]);
+        auto size = ReadInt32Constant(slice_op.Inputs()[2]);
+        const Tensor slice_out = slice_op.Outputs()[0];
+        auto slice_out_type = slice_out.RankedTensorType();
+        if (!begin || static_cast<int>(begin->size()) != cur_rank || !size ||
+            static_cast<int>(size->size()) != cur_rank || !slice_out_type ||
+            graph_outputs_.count(slice_out.Get()) != 0) {
+          all_slices_ok = false;
+          break;
+        }
+        const auto slice_out_dims = slice_out_type->Layout().Dimensions();
+        if (static_cast<int>(slice_out_dims.size()) != cur_rank) {
+          all_slices_ok = false;
+          break;
+        }
+        bool slice_dims_ok = true;
+        for (int a = 0; a < cur_rank; ++a) {
+          if ((*begin)[a] < 0 || (*begin)[a] >= cur_dims[a]) {
+            slice_dims_ok = false;
+            break;
+          }
+          const int32_t resolved_size =
+              (*size)[a] == -1 ? cur_dims[a] - (*begin)[a] : (*size)[a];
+          if (resolved_size != slice_out_dims[a]) {
+            slice_dims_ok = false;
+            break;
+          }
+          if (a == n_axis) {
+            if ((*begin)[a] >= n || slice_out_dims[a] != 1) {
+              slice_dims_ok = false;
+              break;
+            }
+          } else {
+            if ((*begin)[a] != 0 || slice_out_dims[a] != cur_dims[a]) {
+              slice_dims_ok = false;
+              break;
+            }
+          }
+        }
+        if (!slice_dims_ok) {
+          all_slices_ok = false;
+          break;
+        }
+
+        // Fold an optional single-consumer post-slice RESHAPE (e.g.
+        // [1, T, 1, D] -> [1, T, D]) so lazy materialization happens at the
+        // actual downstream layer rather than immediately after SLICE.
+        Tensor target_tensor = slice_out;
+        auto target_dims_or = ConvertDims(*slice_out_type);
+        if (!target_dims_or) {
+          all_slices_ok = false;
+          break;
+        }
+        nvinfer1::Dims target_dims = *target_dims_or;
+        std::vector<LiteRtOp> slice_ops = {slice_op.Get()};
+        const auto slice_uses = slice_out.Uses();
+        if (slice_uses.size() == 1 && slice_uses[0].user_arg_ind == 0) {
+          const Op post_op = slice_uses[0].user;
+          if (post_op.Code() == kLiteRtOpCodeTflReshape &&
+              op_order_.count(post_op.Get()) != 0 &&
+              !IsOpClaimedByPriorPass(post_op.Get()) &&
+              post_op.Outputs().size() == 1 &&
+              graph_outputs_.count(post_op.Outputs()[0].Get()) == 0) {
+            auto post_type = post_op.Outputs()[0].RankedTensorType();
+            if (post_type && all_positive(post_type->Layout().Dimensions())) {
+              auto post_dims = ConvertDims(*post_type);
+              if (post_dims) {
+                target_tensor = post_op.Outputs()[0];
+                target_dims = *post_dims;
+                slice_ops.push_back(post_op.Get());
+              }
+            }
+          }
+        }
+        // Ensure no consumer reads `tensor_map_` directly (bypassing GetTensor)
+        // and the target tensor is not already registered or a graph output.
+        if (graph_outputs_.count(target_tensor.Get()) != 0 ||
+            lazy_fanout_slices_.count(target_tensor.Get()) != 0) {
+          all_slices_ok = false;
+          break;
+        }
+        for (const auto& consumer : target_tensor.Uses()) {
+          if (fused_attention_ops_.count(consumer.user.Get()) != 0 ||
+              gdn_anchor_ops_.count(consumer.user.Get()) != 0) {
+            all_slices_ok = false;
+            break;
+          }
+        }
+        if (!all_slices_ok) {
+          break;
+        }
+        pending_slices.push_back({target_tensor.Get(), (*begin)[n_axis],
+                                  target_dims, std::move(slice_ops)});
+      }
+      if (!all_slices_ok || pending_slices.empty()) {
+        continue;
+      }
+
+      const size_t group_index = lazy_fanout_bmm_groups_.size();
+      LazyFanoutBmmGroup group;
+      group.weights = lhs;
+      group.basis = rhs;
+      group.n = n;
+      group.k = k;
+      group.d = d;
+      group.out_type =
+          Fp16ActivationsEnabled() ? ModeFloatType() : *trt_out_type;
+      group.pre_transpose_slice_dims = pre_transpose_slice_dims;
+      group.has_transpose = has_transpose;
+      group.transpose_perm = transpose_perm;
+      lazy_fanout_bmm_groups_.push_back(std::move(group));
+
+      unlowered_ops_.insert(ops_to_unlower.begin(), ops_to_unlower.end());
+      for (const PendingSlice& s : pending_slices) {
+        unlowered_ops_.insert(s.slice_ops.begin(), s.slice_ops.end());
+        lazy_fanout_slices_.emplace(
+            s.target_tensor,
+            LazyFanoutSlice{group_index, s.slice_index, s.output_dims});
+      }
+      ++matched_blocks;
+      matched_slices += pending_slices.size();
+    }
+    if (matched_blocks > 0) {
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA TensorRT-RTX lazy-slice fan-out BATCH_MATMUL: "
+                 "deferred %zu blocks (%zu slices)",
+                 matched_blocks, matched_slices);
+    }
+    return {};
+  }
+
+  Expected<nvinfer1::ITensor*> MaterializeLazyFanoutSlice(
+      const Tensor& tensor, const LazyFanoutSlice& entry) {
+    const LazyFanoutBmmGroup& group =
+        lazy_fanout_bmm_groups_[entry.group_index];
+    LITERT_ASSIGN_OR_RETURN(auto* lhs, GetTensor(*group.weights));
+    LITERT_ASSIGN_OR_RETURN(auto* rhs, GetTensor(*group.basis));
+    const int target_rank =
+        std::max(lhs->getDimensions().nbDims, rhs->getDimensions().nbDims);
+    LITERT_ASSIGN_OR_RETURN(lhs, ExpandRankForElementwise(lhs, target_rank));
+    LITERT_ASSIGN_OR_RETURN(rhs, ExpandRankForElementwise(rhs, target_rank));
+
+    const nvinfer1::Dims lhs_dims = lhs->getDimensions();
+    const nvinfer1::Dims rhs_dims = rhs->getDimensions();
+    nvinfer1::Dims stride{};
+    stride.nbDims = target_rank;
+    for (int a = 0; a < target_rank; ++a) {
+      stride.d[a] = 1;
+    }
+
+    nvinfer1::ITensor* acc = nullptr;
+    for (int64_t k = 0; k < group.k; ++k) {
+      nvinfer1::Dims w_start{};
+      nvinfer1::Dims w_size{};
+      w_start.nbDims = target_rank;
+      w_size.nbDims = target_rank;
+      for (int a = 0; a < target_rank - 2; ++a) {
+        w_start.d[a] = 0;
+        w_size.d[a] = lhs_dims.d[a];
+      }
+      w_start.d[target_rank - 2] = entry.slice_index;
+      w_size.d[target_rank - 2] = 1;
+      w_start.d[target_rank - 1] = k;
+      w_size.d[target_rank - 1] = 1;
+
+      auto* w_slice = network_->addSlice(*lhs, w_start, w_size, stride);
+      if (w_slice == nullptr || w_slice->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add lazy fan-out weight slice layer");
+      }
+
+      nvinfer1::Dims b_start{};
+      nvinfer1::Dims b_size{};
+      b_start.nbDims = target_rank;
+      b_size.nbDims = target_rank;
+      for (int a = 0; a < target_rank - 2; ++a) {
+        b_start.d[a] = 0;
+        b_size.d[a] = rhs_dims.d[a];
+      }
+      b_start.d[target_rank - 2] = k;
+      b_size.d[target_rank - 2] = 1;
+      b_start.d[target_rank - 1] = 0;
+      b_size.d[target_rank - 1] = group.d;
+
+      auto* b_slice = network_->addSlice(*rhs, b_start, b_size, stride);
+      if (b_slice == nullptr || b_slice->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add lazy fan-out basis slice layer");
+      }
+
+      // Accumulate the K-term dot product in FP32 to match matrix-multiply
+      // accumulation precision; Myelin fuses the casts into one pointwise
+      // kernel with no FP32 activation buffer.
+      LITERT_ASSIGN_OR_RETURN(
+          auto* w_f32,
+          AddCastTensor(w_slice->getOutput(0), nvinfer1::DataType::kFLOAT));
+      LITERT_ASSIGN_OR_RETURN(
+          auto* b_f32,
+          AddCastTensor(b_slice->getOutput(0), nvinfer1::DataType::kFLOAT));
+      auto* prod = network_->addElementWise(
+          *w_f32, *b_f32, nvinfer1::ElementWiseOperation::kPROD);
+      if (prod == nullptr || prod->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add lazy fan-out product layer");
+      }
+      if (acc == nullptr) {
+        acc = prod->getOutput(0);
+      } else {
+        auto* sum = network_->addElementWise(
+            *acc, *prod->getOutput(0), nvinfer1::ElementWiseOperation::kSUM);
+        if (sum == nullptr || sum->getOutput(0) == nullptr) {
+          return Error(kLiteRtStatusErrorCompilation,
+                       "Failed to add lazy fan-out sum layer");
+        }
+        acc = sum->getOutput(0);
+      }
+    }
+
+    LITERT_ASSIGN_OR_RETURN(acc, AddCastTensor(acc, group.out_type));
+
+    auto dims_equal = [](const nvinfer1::Dims& a, const nvinfer1::Dims& b) {
+      if (a.nbDims != b.nbDims) return false;
+      for (int i = 0; i < a.nbDims; ++i) {
+        if (a.d[i] != b.d[i]) return false;
+      }
+      return true;
+    };
+    if (group.has_transpose) {
+      if (!dims_equal(acc->getDimensions(), group.pre_transpose_slice_dims)) {
+        LITERT_ASSIGN_OR_RETURN(
+            acc, ReshapeTensor(acc, group.pre_transpose_slice_dims));
+      }
+      auto* transpose = network_->addShuffle(*acc);
+      if (transpose == nullptr || transpose->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add lazy fan-out transpose layer");
+      }
+      transpose->setFirstTranspose(group.transpose_perm);
+      acc = transpose->getOutput(0);
+    }
+    if (!dims_equal(acc->getDimensions(), entry.output_dims)) {
+      LITERT_ASSIGN_OR_RETURN(acc, ReshapeTensor(acc, entry.output_dims));
+    }
+    LITERT_RETURN_IF_ERROR(SetOutputTensor(tensor, acc));
+    return lowering_exact_fp32_ ? exact_fp32_map_[tensor.Get()]
+                                : tensor_map_[tensor.Get()];
+  }
+
   Expected<void> LowerOp(const Op& op) {
     const bool prev_fp32_chain = lowering_fp32_chain_;
     if (Fp16ActivationsEnabled() && fp32_chain_ops_.count(op.Get()) != 0) {
@@ -23047,6 +23605,10 @@ class TensorRtGraphBuilder {
   std::vector<QuantGlue> quant_glues_;
   std::vector<QuantQkvRope> quant_qkv_ropes_;
   std::vector<QuantHead> quant_heads_;
+  // Large low-rank fan-out BATCH_MATMULs whose single-slice consumers are
+  // materialized lazily at each consumer (FindLazySliceFanoutBmmBlocks).
+  std::vector<LazyFanoutBmmGroup> lazy_fanout_bmm_groups_;
+  std::unordered_map<LiteRtTensor, LazyFanoutSlice> lazy_fanout_slices_;
 
   // Experimental, inert unless LITERT_NVIDIA_MEGAKERNEL is set: the decode
   // megakernel's lowering, as members of this builder.
