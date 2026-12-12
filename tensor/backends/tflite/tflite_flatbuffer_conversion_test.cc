@@ -3770,5 +3770,146 @@ TEST(SerializationTest, BlockwiseScaleDedupByQuantizationIdAcrossSubgraphs) {
   EXPECT_EQ(get_scale_buffer_idx(kNumSigs), get_scale_buffer_idx(kNumSigs + 1));
 }
 
+template <typename IndexRange>
+std::vector<std::string> TensorNames(const tflite::SubGraph& subgraph,
+                                     const IndexRange& indices) {
+  std::vector<std::string> names;
+  names.reserve(indices.size());
+  for (int32_t idx : indices) {
+    names.push_back(subgraph.tensors()->Get(idx)->name()->str());
+  }
+  return names;
+}
+
+TEST(SerializationTest, EmitsOutputsInCallerRequestedOrder) {
+  TensorTf x({.name = "x", .type = Type::kFP32, .shape = {2}});
+  TensorTf y({.name = "y", .type = Type::kFP32, .shape = {2}});
+  // `e` depends on `d`, so DFS visits and inserts `d` into `tensors_` before
+  // `e`. Requesting `{e, d}` proves outputs follow caller order rather than
+  // `tensors_` visitation order.
+  TensorTf d = Add(x, y);
+  d.SetName("d");
+  TensorTf e = Mul(d, x);
+  e.SetName("e");
+
+  ModelFactory model_builder;
+  ASSERT_THAT(model_builder.AddSignature({e, d}, "main"), IsOk());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::vector<char> model_data,
+                                  model_builder.CreateFlatbuffer());
+  std::unique_ptr<tflite::FlatBufferModel> model =
+      tflite::FlatBufferModel::BuildFromBuffer(model_data.data(),
+                                               model_data.size());
+  ASSERT_NE(model, nullptr);
+  const tflite::SubGraph* sg = model->GetModel()->subgraphs()->Get(0);
+  EXPECT_THAT(TensorNames(*sg, *sg->outputs()), ElementsAre("e", "d"));
+}
+
+TEST(SerializationTest, AppendsUnusedMultiOutputSinksAfterRequestedOutputs) {
+  TensorTf x({.name = "x", .type = Type::kFP32, .shape = {2, 4}});
+  std::vector<TensorTf> halves = Split(x, 1, 2);
+  halves[0].SetName("kept");
+  halves[1].SetName("unused_sink");
+
+  ModelFactory model_builder;
+  ASSERT_THAT(model_builder.AddSignature({halves[0]}, "main"), IsOk());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::vector<char> model_data,
+                                  model_builder.CreateFlatbuffer());
+  std::unique_ptr<tflite::FlatBufferModel> model =
+      tflite::FlatBufferModel::BuildFromBuffer(model_data.data(),
+                                               model_data.size());
+  ASSERT_NE(model, nullptr);
+  const tflite::SubGraph* sg = model->GetModel()->subgraphs()->Get(0);
+  EXPECT_THAT(TensorNames(*sg, *sg->outputs()),
+              ElementsAre("kept", "unused_sink"));
+}
+
+TEST(SerializationTest, PreservesPassThroughInputInRequestedOutputPosition) {
+  TensorTf x({.name = "x", .type = Type::kFP32, .shape = {2}});
+  TensorTf y({.name = "y", .type = Type::kFP32, .shape = {2}});
+  TensorTf sum = Add(x, y);
+  sum.SetName("sum");
+
+  // `x` is visited before `sum` as an input to Add; requesting `{sum, x}`
+  // verifies pass-through inputs keep their caller-requested output slot.
+  ModelFactory model_builder;
+  ASSERT_THAT(model_builder.AddSignature({sum, x}, "main"), IsOk());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::vector<char> model_data,
+                                  model_builder.CreateFlatbuffer());
+  std::unique_ptr<tflite::FlatBufferModel> model =
+      tflite::FlatBufferModel::BuildFromBuffer(model_data.data(),
+                                               model_data.size());
+  ASSERT_NE(model, nullptr);
+  const tflite::SubGraph* sg = model->GetModel()->subgraphs()->Get(0);
+  EXPECT_THAT(TensorNames(*sg, *sg->outputs()), ElementsAre("sum", "x"));
+}
+
+TEST(SerializationTest,
+     AddSubgraphPreservesPassThroughInputInRequestedOutputPosition) {
+  TensorTf x({.name = "x", .type = Type::kFP32, .shape = {2}});
+  TensorTf y({.name = "y", .type = Type::kFP32, .shape = {2}});
+  TensorTf z({.name = "z", .type = Type::kFP32, .shape = {2}});
+  TensorTf sum = Add(x, y);
+  sum.SetName("sum");
+
+  // Two-argument AddSubgraph appends explicit inputs as temporary exploration
+  // roots so unused inputs (`z`) are retained, then strips those appended
+  // roots without erasing pass-through inputs (`x`) from explicit output slots.
+  ModelFactory model_builder;
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      const int subgraph_idx, model_builder.AddSubgraph({x, y, z}, {sum, x}));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::vector<char> model_data,
+                                  model_builder.CreateFlatbuffer());
+  std::unique_ptr<tflite::FlatBufferModel> model =
+      tflite::FlatBufferModel::BuildFromBuffer(model_data.data(),
+                                               model_data.size());
+  ASSERT_NE(model, nullptr);
+  const tflite::SubGraph* sg =
+      model->GetModel()->subgraphs()->Get(subgraph_idx);
+  EXPECT_THAT(TensorNames(*sg, *sg->inputs()), ElementsAre("x", "y", "z"));
+  EXPECT_THAT(TensorNames(*sg, *sg->outputs()), ElementsAre("sum", "x"));
+}
+
+TEST(SerializationTest, AddSubgraphRestoresParentRequestedOutputs) {
+  class TestModelFactory : public ModelFactory {
+   public:
+    using ModelFactory::Build;
+    using ModelFactory::Explore;
+  };
+
+  TensorTf x({.name = "x", .type = Type::kFP32, .shape = {2}});
+  TensorTf y({.name = "y", .type = Type::kFP32, .shape = {2}});
+  TensorTf d = Add(x, y);
+  d.SetName("d");
+  TensorTf e = Mul(d, x);
+  e.SetName("e");
+
+  TensorTf nested_in({.name = "nested_in", .type = Type::kFP32, .shape = {2}});
+  TensorTf nested_out = Add(nested_in, nested_in);
+  nested_out.SetName("nested_out");
+
+  // Calling AddSubgraph between Explore and Build must save and restore the
+  // parent subgraph's requested output order.
+  TestModelFactory model_builder;
+  ASSERT_THAT(model_builder.Explore({e, d}), IsOk());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const int nested_idx,
+                                  model_builder.AddSubgraph({nested_out}));
+  ASSERT_EQ(nested_idx, 0);
+  ASSERT_THAT(model_builder.Build(), IsOk());
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::vector<char> model_data,
+                                  model_builder.CreateFlatbuffer());
+  std::unique_ptr<tflite::FlatBufferModel> model =
+      tflite::FlatBufferModel::BuildFromBuffer(model_data.data(),
+                                               model_data.size());
+  ASSERT_NE(model, nullptr);
+  ASSERT_THAT(model->GetModel()->subgraphs(), Pointee(SizeIs(2)));
+  const tflite::SubGraph* nested_sg = model->GetModel()->subgraphs()->Get(0);
+  const tflite::SubGraph* outer_sg = model->GetModel()->subgraphs()->Get(1);
+  EXPECT_THAT(TensorNames(*nested_sg, *nested_sg->outputs()),
+              ElementsAre("nested_out"));
+  EXPECT_THAT(TensorNames(*outer_sg, *outer_sg->outputs()),
+              ElementsAre("e", "d"));
+}
+
 }  // namespace
 }  // namespace litert::tensor

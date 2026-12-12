@@ -181,6 +181,7 @@ class ModelFactory {
   LinkedFlatHashMap<std::shared_ptr<graph::Operation>, OpSerializationInfo>
       operations_;
   std::vector<const graph::Operation*> execution_plan_;
+  std::vector<graph::Tensor> requested_outputs_;
   LinkedFlatHashMap<std::shared_ptr<Buffer>, BufferSerializationInfo> buffers_;
   std::deque<std::shared_ptr<Buffer>> buffer_list_;
   absl::flat_hash_map<uint64_t, std::shared_ptr<Buffer>>

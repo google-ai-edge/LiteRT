@@ -327,6 +327,7 @@ absl::Status ModelFactory::Explore(std::vector<TensorHandle> outputs) {
   tensors_.clear();
   operations_.clear();
   execution_plan_.clear();
+  requested_outputs_.clear();
 
   if (outputs.empty()) {
     return absl::FailedPreconditionError(
@@ -361,8 +362,10 @@ absl::Status ModelFactory::Explore(std::vector<TensorHandle> outputs) {
     tensors_.insert({tensor, TensorSerializationInfo{}});
   }
 
+  requested_outputs_.reserve(outputs.size());
   for (TensorHandle& o : outputs) {
     tensors_[o.GetRaw()].is_output = true;
+    requested_outputs_.push_back(o.GetRaw());
   }
 
   return absl::OkStatus();
@@ -414,6 +417,7 @@ absl::Status ModelFactory::Build() {
   // (tensor index, scales tensor name) of blockwise tensors whose scales are
   // an existing tensor of this subgraph.
   std::vector<std::pair<int, std::string>> named_scale_refs;
+  std::vector<graph::Tensor> implicit_outputs;
 
   for (auto& [tensor, build_info] : tensors_) {
     // The const cast is safe: we hash on the tensor group shared_ptr and index
@@ -431,12 +435,8 @@ absl::Status ModelFactory::Build() {
         tensor_info.name = absl::StrCat("unnamed_input_", unnamed_input_idx++);
       }
     }
-    if (build_info.is_output || tensor_info.consumers.empty()) {
-      subgraph.outputs.push_back(build_info.index);
-      if (tensor_info.name.empty()) {
-        tensor_info.name =
-            absl::StrCat("unnamed_output_", unnamed_output_idx++);
-      }
+    if (!build_info.is_output && tensor_info.consumers.empty()) {
+      implicit_outputs.push_back(tensor);
     }
     tflite::TensorT& t = *subgraph.tensors.back();
     t.shape = tensor_info.shape;
@@ -606,6 +606,33 @@ absl::Status ModelFactory::Build() {
           ->quantization->details.AsBlockwiseQuantization()
           ->scales = it->second;
     }
+  }
+
+  // Emit explicit outputs in exact caller order (required for positional
+  // binding of multi-output StableHLO composite decompositions), followed by
+  // any implicit sink outputs.
+  auto append_output = [&](graph::Tensor& out_tensor) -> absl::Status {
+    auto it = tensors_.find(out_tensor);
+    if (it == tensors_.end()) {
+      return absl::InternalError(absl::StrCat(
+          "Output tensor was not explored: ", DebugInfo(out_tensor)));
+    }
+    const int32_t out_idx = it->second.index;
+    subgraph.outputs.push_back(out_idx);
+    LRT_TENSOR_ASSIGN_OR_RETURN(graph::TensorInformation & tensor_info,
+                                GetInfo(out_tensor));
+    if (tensor_info.name.empty()) {
+      tensor_info.name = absl::StrCat("unnamed_output_", unnamed_output_idx++);
+      subgraph.tensors[out_idx]->name = tensor_info.name;
+    }
+    return absl::OkStatus();
+  };
+  subgraph.outputs.reserve(requested_outputs_.size() + implicit_outputs.size());
+  for (graph::Tensor& out_tensor : requested_outputs_) {
+    LRT_TENSOR_RETURN_IF_ERROR(append_output(out_tensor));
+  }
+  for (graph::Tensor& out_tensor : implicit_outputs) {
+    LRT_TENSOR_RETURN_IF_ERROR(append_output(out_tensor));
   }
 
   // Record scope boundary tensor references for this subgraph and assign
@@ -881,14 +908,17 @@ absl::StatusOr<int> ModelFactory::AddSubgraph(
   LinkedFlatHashMap<std::shared_ptr<graph::Operation>, OpSerializationInfo>
       parent_operations;
   std::vector<const graph::Operation*> parent_execution_plan;
+  std::vector<graph::Tensor> parent_requested_outputs;
   tensors_.swap(parent_tensors);
   operations_.swap(parent_operations);
   execution_plan_.swap(parent_execution_plan);
+  requested_outputs_.swap(parent_requested_outputs);
 
   const auto restore_parent_state = [&]() {
     tensors_.swap(parent_tensors);
     operations_.swap(parent_operations);
     execution_plan_.swap(parent_execution_plan);
+    requested_outputs_.swap(parent_requested_outputs);
   };
 
   absl::Status status = Explore(std::move(outputs));
@@ -917,6 +947,7 @@ absl::StatusOr<int> ModelFactory::AddSubgraph(
     input_names.emplace_back(input.GetName());
   }
 
+  const size_t num_explicit_outputs = outputs.size();
   outputs.insert(outputs.end(), inputs.begin(), inputs.end());
   LRT_TENSOR_ASSIGN_OR_RETURN(const int subgraph_index,
                               AddSubgraph(std::move(outputs)));
@@ -934,10 +965,12 @@ absl::StatusOr<int> ModelFactory::AddSubgraph(
           "Explicit subgraph input is not a graph input: ", input_name));
     }
     ordered_inputs.push_back(*input_it);
-    subgraph.outputs.erase(std::remove(subgraph.outputs.begin(),
-                                       subgraph.outputs.end(), *input_it),
-                           subgraph.outputs.end());
   }
+  // Remove only the inputs temporarily appended above for exploration, leaving
+  // any pass-through inputs that were requested in `outputs` intact.
+  subgraph.outputs.erase(
+      subgraph.outputs.begin() + num_explicit_outputs,
+      subgraph.outputs.begin() + num_explicit_outputs + input_names.size());
   subgraph.inputs = std::move(ordered_inputs);
   return subgraph_index;
 }
