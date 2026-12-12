@@ -2098,6 +2098,8 @@ struct MoeCustomOp {
   int32_t gate = 0;        // LiteRtNvidiaMoeShape::gate
   int32_t rows = 0;        // n
   int32_t scale_type = 0;  // 0 FP32, 1 FP16
+  float gate_softcap = 0.0f;
+  float up_softcap = 0.0f;
   int32_t weight_encoding = kMoeWeightsInt4;
   int32_t hidden_rot_q2_index = -1;
   int32_t hidden_rot_q1_index = -1;
@@ -2188,6 +2190,26 @@ std::optional<MoeCustomOp> ParseMoeCustomOp(
       moe.model_dim <= 0 || moe.hidden_dim <= 0) {
     return std::nullopt;
   }
+  const auto renormalized = map["renormalized_top_weights"];
+  if (!renormalized.IsNull() &&
+      (!renormalized.IsBool() || !renormalized.AsBool())) {
+    return std::nullopt;
+  }
+  const auto gate_softcap = map["gate_softcap"];
+  if (!gate_softcap.IsNull()) {
+    if (!gate_softcap.IsNumeric()) return std::nullopt;
+    moe.gate_softcap = gate_softcap.AsFloat();
+  }
+  const auto up_softcap = map["up_softcap"];
+  if (!up_softcap.IsNull()) {
+    if (!up_softcap.IsNumeric()) return std::nullopt;
+    moe.up_softcap = up_softcap.AsFloat();
+  }
+  if (!std::isfinite(moe.gate_softcap) || moe.gate_softcap < 0.0f ||
+      !std::isfinite(moe.up_softcap) || moe.up_softcap < 0.0f ||
+      ((moe.gate_softcap > 0.0f || moe.up_softcap > 0.0f) && moe.gate != 3)) {
+    return std::nullopt;
+  }
   // x, top_weights, top_indices and the output.
   auto x_type = op.Inputs()[0].RankedTensorType();
   auto w_type = op.Inputs()[1].RankedTensorType();
@@ -2262,9 +2284,10 @@ std::optional<MoeCustomOp> ParseMoeCustomOp(
           static_cast<size_t>(moe.experts) * sizeof(float)) {
     return std::nullopt;
   }
-  const LiteRtNvidiaMoeShape shape = {moe.rows,       moe.top_k,
-                                      moe.experts,    moe.model_dim,
-                                      moe.hidden_dim, moe.gate};
+  const LiteRtNvidiaMoeShape shape = {
+      moe.rows,          moe.top_k,        moe.experts,
+      moe.model_dim,     moe.hidden_dim,   moe.gate,
+      /*unique_rows=*/0, moe.gate_softcap, moe.up_softcap};
   if (!LiteRtNvidiaMoeSupports(&shape)) {
     return std::nullopt;
   }
@@ -17950,7 +17973,10 @@ class TensorRtGraphBuilder {
           moe->experts, moe->top_k, moe->model_dim, moe->hidden_dim, moe->gate,
           source, /*routed=*/true, routing->eps, routing->multiplier,
           block.has_value(), block.has_value() ? block->gate_mode : 0,
-          block.has_value() ? block->multiplier : 1.0f));
+          block.has_value() ? block->multiplier : 1.0f, /*slot_rows=*/false,
+          /*logits_routed=*/false, /*logits_offset=*/0,
+          /*logits_renormalize=*/true, /*select_bf16_prob=*/false,
+          /*logits_fp32=*/false, moe->gate_softcap, moe->up_softcap));
     } else if (logits_routing.has_value()) {
       LITERT_ASSIGN_OR_RETURN(auto* x, GetTensor(op.Inputs()[0]));
       LITERT_ASSIGN_OR_RETURN(x, AddCastTensor(x, nvinfer1::DataType::kBF16));
@@ -17987,7 +18013,8 @@ class TensorRtGraphBuilder {
           /*router_multiplier=*/1.0f, /*block=*/false, /*dense_gate=*/0,
           /*residual_multiplier=*/1.0f, /*slot_rows=*/false,
           /*logits_routed=*/true, logits_offset, logits_routing->renormalize,
-          logits_routing->select_bf16_prob, logits_fp32));
+          logits_routing->select_bf16_prob, logits_fp32, moe->gate_softcap,
+          moe->up_softcap));
       inputs = {x, logits, expert_scale};
       LITERT_RETURN_IF_ERROR(AddMoeHiddenRotationConstants(op, *moe, &inputs));
     } else {
@@ -18001,8 +18028,14 @@ class TensorRtGraphBuilder {
         return Error(kLiteRtStatusErrorUnsupported,
                      "The moe op's expert indices must be int32");
       }
-      plugin.reset(CreateMoePlugin(moe->experts, moe->top_k, moe->model_dim,
-                                   moe->hidden_dim, moe->gate, source));
+      plugin.reset(CreateMoePlugin(
+          moe->experts, moe->top_k, moe->model_dim, moe->hidden_dim, moe->gate,
+          source, /*routed=*/false, /*norm_eps=*/-1.0f,
+          /*router_multiplier=*/1.0f, /*block=*/false, /*dense_gate=*/0,
+          /*residual_multiplier=*/1.0f, /*slot_rows=*/false,
+          /*logits_routed=*/false, /*logits_offset=*/0,
+          /*logits_renormalize=*/true, /*select_bf16_prob=*/false,
+          /*logits_fp32=*/false, moe->gate_softcap, moe->up_softcap));
       inputs = {x, top_weights, top_indices, expert_scale};
       LITERT_RETURN_IF_ERROR(AddMoeHiddenRotationConstants(op, *moe, &inputs));
     }
