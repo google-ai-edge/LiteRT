@@ -224,6 +224,7 @@ struct RoundedArena {
   U128 stage;
   U128 prefetch;
   bool pinned = false;
+  bool prefetchable = false;
 };
 
 struct ArenaClass {
@@ -231,20 +232,23 @@ struct ArenaClass {
   uint64_t host_cost = 0;
   U128 stage;
   U128 prefetch;
+  bool prefetchable = false;
   std::vector<size_t> indices;  // ascending load order
 };
 
 struct EvalSummary {
   U128 dev_bytes;
-  U128 stage_bytes;  // sum ceil(stage) + ceil(max prefetch)
+  U128 stage_bytes;  // sum ceil(stage) + ceil(max prefetch) when charged
   U128 host_cost;
   size_t hosted_count = 0;
 };
 
 inline EvalSummary EvaluatePlacement(const std::vector<RoundedArena>& rounded,
-                                     const std::vector<uint8_t>& on_device) {
+                                     const std::vector<uint8_t>& on_device,
+                                     int32_t prefetch_min_hosted = 1) {
   EvalSummary s;
   U128 max_prefetch;
+  size_t hosted_prefetchable = 0;
   for (size_t i = 0; i < rounded.size(); ++i) {
     if (on_device[i] != 0) {
       if (!rounded[i].pinned) {
@@ -254,12 +258,20 @@ inline EvalSummary EvaluatePlacement(const std::vector<RoundedArena>& rounded,
       ++s.hosted_count;
       s.host_cost = U128::AddU64(s.host_cost, rounded[i].host_cost);
       s.stage_bytes = U128::Add(s.stage_bytes, rounded[i].stage);
+      if (rounded[i].prefetchable) {
+        ++hosted_prefetchable;
+      }
       if (max_prefetch < rounded[i].prefetch) {
         max_prefetch = rounded[i].prefetch;
       }
     }
   }
-  s.stage_bytes = U128::Add(s.stage_bytes, max_prefetch);
+  const size_t min_hosted = prefetch_min_hosted > 1
+                                ? static_cast<size_t>(prefetch_min_hosted)
+                                : size_t{1};
+  if (hosted_prefetchable >= min_hosted) {
+    s.stage_bytes = U128::Add(s.stage_bytes, max_prefetch);
+  }
   return s;
 }
 
@@ -275,8 +287,9 @@ inline bool DeviceOrderBetter(const std::vector<uint8_t>& a,
 inline MoePlacementResult FinalizeResult(
     const MoePlacementBudgetV2& budget,
     const std::vector<RoundedArena>& rounded, std::vector<uint8_t> on_device,
-    bool exact) {
-  const EvalSummary s = EvaluatePlacement(rounded, on_device);
+    bool exact, int32_t prefetch_min_hosted = 1) {
+  const EvalSummary s =
+      EvaluatePlacement(rounded, on_device, prefetch_min_hosted);
   const U128 avail =
       U128::AddU64(U128::FromU64(budget.free_bytes), budget.slack_bytes);
   const U128 used = U128::Add(s.dev_bytes, s.stage_bytes);
@@ -291,24 +304,15 @@ inline MoePlacementResult FinalizeResult(
   return out;
 }
 
-}  // namespace moe_placement_internal
-
-// Cost-aware, granule-aware MoE arena placement planner.
-//
-// Capacity C = free_bytes + slack_bytes - max(headroom_bytes,
-// post_alloc_bytes); if below zero, every unpinned arena is hosted. A device
-// set D (containing all `pinned_device` arenas, which are already allocated on
-// the device) is feasible when:
-//   sum_{D \ pinned} ceil(device) + sum_{not D} ceil(stage) +
-//       ceil(max_{not D} prefetch) <= C.
-// Lexicographic objective: minimize total `host_cost`, then fewest hosted
-// arenas, then earliest in load order stay on the device. Exact over up to 6
-// arena classes and 2^20 combinations; falls back to greedy by
-// `host_cost / device_bytes` with `exact = false` beyond that.
-inline MoePlacementResult PlanMoePlacementV2(
+// PlanMoePlacementV2 with a threshold on the shared prefetch buffer: the
+// largest `host_prefetch_bytes` among the hosted arenas is charged only when
+// at least `prefetch_min_hosted` (1 if lower) prefetchable arenas are hosted.
+// `is_prefetchable[i]` tells whether arena i counts toward that threshold; an
+// arena past the end of it counts when its `host_prefetch_bytes` is nonzero.
+inline MoePlacementResult PlanMoePlacementV2Impl(
     const MoePlacementBudgetV2& budget, MoePlacementForce force,
-    const std::vector<MoeArenaCost>& arenas) {
-  namespace detail = moe_placement_internal;
+    const std::vector<MoeArenaCost>& arenas, int32_t prefetch_min_hosted,
+    const std::vector<uint8_t>& is_prefetchable) {
   const size_t n = arenas.size();
   if (n == 0) {
     MoePlacementResult out;
@@ -317,27 +321,33 @@ inline MoePlacementResult PlanMoePlacementV2(
     return out;
   }
 
-  std::vector<detail::RoundedArena> rounded(n);
+  const int32_t min_prefetch_hosted =
+      prefetch_min_hosted > 1 ? prefetch_min_hosted : 1;
+
+  std::vector<RoundedArena> rounded(n);
   for (size_t i = 0; i < n; ++i) {
-    rounded[i].dev =
-        detail::RoundUp128(arenas[i].device_bytes, budget.granule_bytes);
+    rounded[i].dev = RoundUp128(arenas[i].device_bytes, budget.granule_bytes);
     rounded[i].host_cost = arenas[i].host_cost;
     rounded[i].stage =
-        detail::RoundUp128(arenas[i].host_stage_bytes, budget.granule_bytes);
+        RoundUp128(arenas[i].host_stage_bytes, budget.granule_bytes);
     rounded[i].prefetch =
-        detail::RoundUp128(arenas[i].host_prefetch_bytes, budget.granule_bytes);
+        RoundUp128(arenas[i].host_prefetch_bytes, budget.granule_bytes);
     rounded[i].pinned = arenas[i].pinned_device != 0;
+    rounded[i].prefetchable =
+        i < is_prefetchable.size()
+            ? is_prefetchable[i] != 0
+            : (rounded[i].prefetch.hi != 0 || rounded[i].prefetch.lo != 0);
   }
 
   if (force == MoePlacementForce::kHost) {
     // Forced host places every arena on host (ignoring pinned_device).
     for (size_t i = 0; i < n; ++i) rounded[i].pinned = false;
-    return detail::FinalizeResult(budget, rounded, std::vector<uint8_t>(n, 0),
-                                  /*exact=*/true);
+    return FinalizeResult(budget, rounded, std::vector<uint8_t>(n, 0),
+                          /*exact=*/true, min_prefetch_hosted);
   }
   if (force == MoePlacementForce::kDevice) {
-    return detail::FinalizeResult(budget, rounded, std::vector<uint8_t>(n, 1),
-                                  /*exact=*/true);
+    return FinalizeResult(budget, rounded, std::vector<uint8_t>(n, 1),
+                          /*exact=*/true, min_prefetch_hosted);
   }
 
   std::vector<uint8_t> pinned_only(n, 0);
@@ -352,52 +362,54 @@ inline MoePlacementResult PlanMoePlacementV2(
   }
 
   if (unpinned_indices.empty()) {
-    return detail::FinalizeResult(budget, rounded, std::move(pinned_only),
-                                  /*exact=*/true);
+    return FinalizeResult(budget, rounded, std::move(pinned_only),
+                          /*exact=*/true, min_prefetch_hosted);
   }
 
   const uint64_t reserve =
       std::max(budget.headroom_bytes, budget.post_alloc_bytes);
-  const detail::U128 avail = detail::U128::AddU64(
-      detail::U128::FromU64(budget.free_bytes), budget.slack_bytes);
-  const detail::U128 reserve128 = detail::U128::FromU64(reserve);
+  const U128 avail =
+      U128::AddU64(U128::FromU64(budget.free_bytes), budget.slack_bytes);
+  const U128 reserve128 = U128::FromU64(reserve);
   if (avail < reserve128) {
     // Capacity below zero: host every unpinned arena.
-    return detail::FinalizeResult(budget, rounded, std::move(pinned_only),
-                                  /*exact=*/true);
+    return FinalizeResult(budget, rounded, std::move(pinned_only),
+                          /*exact=*/true, min_prefetch_hosted);
   }
-  const detail::U128 capacity = detail::U128::Sub(avail, reserve128);
+  const U128 capacity = U128::Sub(avail, reserve128);
 
   // Partition unpinned arenas into identical rounded classes.
-  std::vector<detail::ArenaClass> classes;
+  std::vector<ArenaClass> classes;
   for (const size_t idx : unpinned_indices) {
-    const detail::RoundedArena& ra = rounded[idx];
+    const RoundedArena& ra = rounded[idx];
     bool matched = false;
-    for (detail::ArenaClass& cls : classes) {
+    for (ArenaClass& cls : classes) {
       if (cls.dev == ra.dev && cls.host_cost == ra.host_cost &&
-          cls.stage == ra.stage && cls.prefetch == ra.prefetch) {
+          cls.stage == ra.stage && cls.prefetch == ra.prefetch &&
+          cls.prefetchable == ra.prefetchable) {
         cls.indices.push_back(idx);
         matched = true;
         break;
       }
     }
     if (!matched) {
-      detail::ArenaClass cls;
+      ArenaClass cls;
       cls.dev = ra.dev;
       cls.host_cost = ra.host_cost;
       cls.stage = ra.stage;
       cls.prefetch = ra.prefetch;
+      cls.prefetchable = ra.prefetchable;
       cls.indices.push_back(idx);
       classes.push_back(std::move(cls));
     }
   }
 
-  bool use_exact = classes.size() <= detail::kMaxExactClasses;
+  bool use_exact = classes.size() <= kMaxExactClasses;
   if (use_exact) {
     uint64_t combos = 1;
-    for (const detail::ArenaClass& cls : classes) {
+    for (const ArenaClass& cls : classes) {
       const uint64_t choices = static_cast<uint64_t>(cls.indices.size()) + 1u;
-      if (combos > detail::kMaxExactCombinations / choices) {
+      if (combos > kMaxExactCombinations / choices) {
         use_exact = false;
         break;
       }
@@ -410,19 +422,20 @@ inline MoePlacementResult PlanMoePlacementV2(
     std::vector<size_t> cur_dev_counts(num_classes, 0);
     std::vector<size_t> best_dev_counts(num_classes, 0);
     bool found = false;
-    detail::U128 best_host_cost;
+    U128 best_host_cost;
     size_t best_hosted = n + 1;
     std::vector<uint8_t> best_vec;
     std::vector<uint8_t> tmp_vec(n, 0);
 
     // Recursive DFS over at most 6 classes.
     struct Searcher {
-      const std::vector<detail::ArenaClass>& classes;
-      detail::U128 capacity;
+      const std::vector<ArenaClass>& classes;
+      U128 capacity;
+      size_t prefetch_min_hosted;
       std::vector<size_t>& cur_counts;
       std::vector<size_t>& best_counts;
       bool& found;
-      detail::U128& best_host_cost;
+      U128& best_host_cost;
       size_t& best_hosted;
       std::vector<uint8_t>& best_vec;
       std::vector<uint8_t>& tmp_vec;
@@ -438,12 +451,15 @@ inline MoePlacementResult PlanMoePlacementV2(
         }
       }
 
-      void Dfs(size_t c, detail::U128 cur_dev, detail::U128 cur_stage,
-               detail::U128 cur_max_prefetch, detail::U128 cur_host_cost,
-               size_t cur_hosted) const {
+      void Dfs(size_t c, U128 cur_dev, U128 cur_stage, U128 cur_max_prefetch,
+               U128 cur_host_cost, size_t cur_hosted,
+               size_t cur_hosted_prefetchable) const {
         if (c == classes.size()) {
-          const detail::U128 total_mem = detail::U128::Add(
-              detail::U128::Add(cur_dev, cur_stage), cur_max_prefetch);
+          const U128 effective_prefetch =
+              cur_hosted_prefetchable >= prefetch_min_hosted ? cur_max_prefetch
+                                                             : U128{0, 0};
+          const U128 total_mem =
+              U128::Add(U128::Add(cur_dev, cur_stage), effective_prefetch);
           if (capacity < total_mem) return;
           if (!found || cur_host_cost < best_host_cost ||
               (cur_host_cost == best_host_cost && cur_hosted < best_hosted)) {
@@ -456,48 +472,49 @@ inline MoePlacementResult PlanMoePlacementV2(
                      cur_hosted == best_hosted) {
             if (best_vec.empty()) Materialize(best_counts, &best_vec);
             Materialize(cur_counts, &tmp_vec);
-            if (detail::DeviceOrderBetter(tmp_vec, best_vec)) {
+            if (DeviceOrderBetter(tmp_vec, best_vec)) {
               best_counts = cur_counts;
               best_vec = tmp_vec;
             }
           }
           return;
         }
-        const detail::ArenaClass& cls = classes[c];
+        const ArenaClass& cls = classes[c];
         const size_t count = cls.indices.size();
         // Enumerate from most on device down to 0 so best bounds tighten fast.
         for (size_t on_dev = count + 1; on_dev-- > 0;) {
           const size_t hosted = count - on_dev;
-          const detail::U128 add_dev = detail::U128::MulU64(on_dev, cls.dev.lo);
-          const detail::U128 next_dev =
+          const U128 add_dev = U128::MulU64(on_dev, cls.dev.lo);
+          const U128 next_dev =
               cls.dev.hi == 0
-                  ? detail::U128::Add(cur_dev, add_dev)
-                  : detail::U128::Add(
-                        cur_dev,
-                        detail::U128{
-                            cls.dev.hi * static_cast<uint64_t>(on_dev) +
-                                add_dev.hi,
-                            add_dev.lo});
-          const detail::U128 add_stage =
-              detail::U128::MulU64(hosted, cls.stage.lo);
-          const detail::U128 next_stage =
+                  ? U128::Add(cur_dev, add_dev)
+                  : U128::Add(cur_dev,
+                              U128{cls.dev.hi * static_cast<uint64_t>(on_dev) +
+                                       add_dev.hi,
+                                   add_dev.lo});
+          const U128 add_stage = U128::MulU64(hosted, cls.stage.lo);
+          const U128 next_stage =
               cls.stage.hi == 0
-                  ? detail::U128::Add(cur_stage, add_stage)
-                  : detail::U128::Add(
+                  ? U128::Add(cur_stage, add_stage)
+                  : U128::Add(
                         cur_stage,
-                        detail::U128{
-                            cls.stage.hi * static_cast<uint64_t>(hosted) +
-                                add_stage.hi,
-                            add_stage.lo});
-          const detail::U128 next_prefetch =
+                        U128{cls.stage.hi * static_cast<uint64_t>(hosted) +
+                                 add_stage.hi,
+                             add_stage.lo});
+          const size_t next_hosted_prefetchable =
+              cur_hosted_prefetchable + (cls.prefetchable ? hosted : 0);
+          const U128 next_prefetch =
               (hosted > 0 && cur_max_prefetch < cls.prefetch)
                   ? cls.prefetch
                   : cur_max_prefetch;
-          const detail::U128 lower_mem = detail::U128::Add(
-              detail::U128::Add(next_dev, next_stage), next_prefetch);
+          const U128 lower_prefetch =
+              next_hosted_prefetchable >= prefetch_min_hosted ? next_prefetch
+                                                              : U128{0, 0};
+          const U128 lower_mem =
+              U128::Add(U128::Add(next_dev, next_stage), lower_prefetch);
           if (capacity < lower_mem) continue;
-          const detail::U128 next_host_cost = detail::U128::Add(
-              cur_host_cost, detail::U128::MulU64(hosted, cls.host_cost));
+          const U128 next_host_cost =
+              U128::Add(cur_host_cost, U128::MulU64(hosted, cls.host_cost));
           const size_t next_hosted = cur_hosted + hosted;
           if (found && (best_host_cost < next_host_cost ||
                         (best_host_cost == next_host_cost &&
@@ -506,26 +523,32 @@ inline MoePlacementResult PlanMoePlacementV2(
           }
           cur_counts[c] = on_dev;
           Dfs(c + 1, next_dev, next_stage, next_prefetch, next_host_cost,
-              next_hosted);
+              next_hosted, next_hosted_prefetchable);
         }
       }
     };
 
-    const Searcher searcher{classes,         capacity, cur_dev_counts,
-                            best_dev_counts, found,    best_host_cost,
-                            best_hosted,     best_vec, tmp_vec,
+    const Searcher searcher{classes,
+                            capacity,
+                            static_cast<size_t>(min_prefetch_hosted),
+                            cur_dev_counts,
+                            best_dev_counts,
+                            found,
+                            best_host_cost,
+                            best_hosted,
+                            best_vec,
+                            tmp_vec,
                             pinned_only};
-    searcher.Dfs(0, detail::U128{0, 0}, detail::U128{0, 0}, detail::U128{0, 0},
-                 detail::U128{0, 0}, 0);
+    searcher.Dfs(0, U128{0, 0}, U128{0, 0}, U128{0, 0}, U128{0, 0}, 0, 0);
 
     if (!found) {
-      return detail::FinalizeResult(budget, rounded, std::move(pinned_only),
-                                    /*exact=*/true);
+      return FinalizeResult(budget, rounded, std::move(pinned_only),
+                            /*exact=*/true, min_prefetch_hosted);
     }
     std::vector<uint8_t> final_vec;
     searcher.Materialize(best_dev_counts, &final_vec);
-    return detail::FinalizeResult(budget, rounded, std::move(final_vec),
-                                  /*exact=*/true);
+    return FinalizeResult(budget, rounded, std::move(final_vec),
+                          /*exact=*/true, min_prefetch_hosted);
   }
 
   // Greedy fallback (> 6 classes or > 2^20 combinations): sort unpinned arenas
@@ -542,8 +565,8 @@ inline MoePlacementResult PlanMoePlacementV2(
               }
               if (a_dev == 0) return true;
               if (b_dev == 0) return false;
-              const detail::U128 lhs = detail::U128::MulU64(a_cost, b_dev);
-              const detail::U128 rhs = detail::U128::MulU64(b_cost, a_dev);
+              const U128 lhs = U128::MulU64(a_cost, b_dev);
+              const U128 rhs = U128::MulU64(b_cost, a_dev);
               if (!(lhs == rhs)) return rhs < lhs;
               if (a_cost != b_cost) return a_cost > b_cost;
               if (a_dev != b_dev) return a_dev < b_dev;
@@ -551,20 +574,20 @@ inline MoePlacementResult PlanMoePlacementV2(
             });
 
   bool best_found = false;
-  detail::EvalSummary best_summary;
+  EvalSummary best_summary;
   std::vector<uint8_t> best_vec = pinned_only;
 
   auto consider = [&](const std::vector<uint8_t>& cand) {
-    const detail::EvalSummary s = detail::EvaluatePlacement(rounded, cand);
-    const detail::U128 total_mem =
-        detail::U128::Add(s.dev_bytes, s.stage_bytes);
+    const EvalSummary s =
+        EvaluatePlacement(rounded, cand, min_prefetch_hosted);
+    const U128 total_mem = U128::Add(s.dev_bytes, s.stage_bytes);
     if (capacity < total_mem) return false;
     if (!best_found || s.host_cost < best_summary.host_cost ||
         (s.host_cost == best_summary.host_cost &&
          s.hosted_count < best_summary.hosted_count) ||
         (s.host_cost == best_summary.host_cost &&
          s.hosted_count == best_summary.hosted_count &&
-         detail::DeviceOrderBetter(cand, best_vec))) {
+         DeviceOrderBetter(cand, best_vec))) {
       best_found = true;
       best_summary = s;
       best_vec = cand;
@@ -578,8 +601,8 @@ inline MoePlacementResult PlanMoePlacementV2(
   {
     std::vector<uint8_t> prefix(n, 1);
     if (consider(prefix)) {
-      return detail::FinalizeResult(budget, rounded, std::move(best_vec),
-                                    /*exact=*/false);
+      return FinalizeResult(budget, rounded, std::move(best_vec),
+                            /*exact=*/false, min_prefetch_hosted);
     }
     for (size_t k = unpinned_indices.size(); k-- > 0;) {
       prefix[unpinned_indices[k]] = 0;
@@ -590,9 +613,9 @@ inline MoePlacementResult PlanMoePlacementV2(
     std::vector<uint8_t> greedy = pinned_only;
     for (const size_t idx : unpinned_indices) {
       greedy[idx] = 1;
-      const detail::EvalSummary s = detail::EvaluatePlacement(rounded, greedy);
-      const detail::U128 total_mem =
-          detail::U128::Add(s.dev_bytes, s.stage_bytes);
+      const EvalSummary s =
+          EvaluatePlacement(rounded, greedy, min_prefetch_hosted);
+      const U128 total_mem = U128::Add(s.dev_bytes, s.stage_bytes);
       if (capacity < total_mem) {
         greedy[idx] = 0;
       } else {
@@ -615,9 +638,9 @@ inline MoePlacementResult PlanMoePlacementV2(
           for (const size_t promote_idx : unpinned_indices) {
             if (refined[promote_idx] != 0) continue;
             refined[promote_idx] = 1;
-            const detail::EvalSummary rs =
-                detail::EvaluatePlacement(rounded, refined);
-            if (capacity < detail::U128::Add(rs.dev_bytes, rs.stage_bytes)) {
+            const EvalSummary rs =
+                EvaluatePlacement(rounded, refined, min_prefetch_hosted);
+            if (capacity < U128::Add(rs.dev_bytes, rs.stage_bytes)) {
               refined[promote_idx] = 0;
             } else {
               consider(refined);
@@ -633,16 +656,12 @@ inline MoePlacementResult PlanMoePlacementV2(
                 const bool b_pos = rounded[b].stage <= rounded[b].dev;
                 if (a_pos != b_pos) return a_pos;
                 if (a_pos) {
-                  const detail::U128 da =
-                      detail::U128::Sub(rounded[a].dev, rounded[a].stage);
-                  const detail::U128 db =
-                      detail::U128::Sub(rounded[b].dev, rounded[b].stage);
+                  const U128 da = U128::Sub(rounded[a].dev, rounded[a].stage);
+                  const U128 db = U128::Sub(rounded[b].dev, rounded[b].stage);
                   if (!(da == db)) return db < da;
                 } else {
-                  const detail::U128 da =
-                      detail::U128::Sub(rounded[a].stage, rounded[a].dev);
-                  const detail::U128 db =
-                      detail::U128::Sub(rounded[b].stage, rounded[b].dev);
+                  const U128 da = U128::Sub(rounded[a].stage, rounded[a].dev);
+                  const U128 db = U128::Sub(rounded[b].stage, rounded[b].dev);
                   if (!(da == db)) return da < db;
                 }
                 return a > b;
@@ -663,8 +682,30 @@ inline MoePlacementResult PlanMoePlacementV2(
     try_demotion_order(by_small_prefetch);
   }
 
-  return detail::FinalizeResult(budget, rounded, std::move(best_vec),
-                                /*exact=*/false);
+  return FinalizeResult(budget, rounded, std::move(best_vec),
+                        /*exact=*/false, min_prefetch_hosted);
+}
+
+}  // namespace moe_placement_internal
+
+// Cost-aware, granule-aware MoE arena placement planner.
+//
+// Capacity C = free_bytes + slack_bytes - max(headroom_bytes,
+// post_alloc_bytes); if below zero, every unpinned arena is hosted. A device
+// set D (containing all `pinned_device` arenas, which are already allocated on
+// the device) is feasible when:
+//   sum_{D \ pinned} ceil(device) + sum_{not D} ceil(stage) +
+//       ceil(max_{not D} prefetch) <= C.
+// Lexicographic objective: minimize total `host_cost`, then fewest hosted
+// arenas, then earliest in load order stay on the device. Exact over up to 6
+// arena classes and 2^20 combinations; falls back to greedy by
+// `host_cost / device_bytes` with `exact = false` beyond that.
+inline MoePlacementResult PlanMoePlacementV2(
+    const MoePlacementBudgetV2& budget, MoePlacementForce force,
+    const std::vector<MoeArenaCost>& arenas) {
+  return moe_placement_internal::PlanMoePlacementV2Impl(
+      budget, force, arenas, /*prefetch_min_hosted=*/1,
+      /*is_prefetchable=*/{});
 }
 
 // First-run promotion planner: keeps all currently-on-device arenas pinned
@@ -930,15 +971,15 @@ inline void SpreadOffload(const std::vector<MoeOffloadArena>& arenas,
 //   1: stages of min_slots;
 //   0: no stage (always a plan; pinned_ok tells whether the pinned pieces
 //      fit).
-// In tiers 2 and 3, when prefetch_min_hosted > 1 and the placement without
-// the prefetch buffer hosts fewer prefetchable arenas than that, that
-// placement is the plan and there is no prefetch buffer. The plan is the one
-// of the highest tier that fits and keeps the hosted arenas within the host
-// budget. When none does at `reserve_bytes`, the reserve is lowered, a
-// granule at a time and no further than `floor_reserve_bytes`, to the highest
-// one at which tier 2, else tier 0, does; failing that the plan is the first
-// valid of tiers 2, 1 and 0 at the floor with host_budget_met false. What the
-// capacity has left is given to the stages as slots, evenly.
+// In tiers 2 and 3, the shared prefetch buffer is allocated (and charged
+// against device capacity) only when at least `prefetch_min_hosted` movable
+// prefetchable arenas are hosted. The plan is the one of the highest tier
+// that fits and keeps the hosted arenas within the host budget. When none does
+// at `reserve_bytes`, the reserve is lowered, a granule at a time and no
+// further than `floor_reserve_bytes`, to the highest one at which tier 2, else
+// tier 0, does; failing that the plan is the first valid of tiers 2, 1 and 0
+// at the floor with host_budget_met false. What the capacity has left is given
+// to the stages as slots, evenly.
 //
 // `force` skips the search: kHost hosts every movable arena with stages of
 // pref_slots and the prefetch buffer, kDevice places them all on the device.
@@ -979,6 +1020,17 @@ inline MoeOffloadPlan PlanMoeOffload(
     return available > reserve ? available - reserve : uint64_t{0};
   };
 
+  const int32_t prefetch_min_hosted =
+      std::max<int32_t>(budget.prefetch_min_hosted, 1);
+  std::vector<uint8_t> is_prefetchable(n, 0);
+  for (size_t i = 0; i < n; ++i) {
+    is_prefetchable[i] = arenas[i].prefetch_bytes > 0 ? uint8_t{1} : uint8_t{0};
+  }
+  // Tiers 0 and 1 have no prefetch buffer. Leaving every arena unprefetchable
+  // there keeps arenas that differ only in prefetch_bytes in one placement
+  // class.
+  const std::vector<uint8_t> no_prefetchable;
+
   struct Candidate {
     MoePlacementResult placement;
     bool valid = false;
@@ -1002,8 +1054,10 @@ inline MoeOffloadPlan PlanMoeOffload(
     v2.slack_bytes = budget.released_bytes;
     v2.granule_bytes = budget.granule_bytes;
     Candidate candidate;
-    candidate.placement =
-        PlanMoePlacementV2(v2, MoePlacementForce::kNone, costs);
+    candidate.placement = detail::PlanMoePlacementV2Impl(
+        v2, MoePlacementForce::kNone, costs,
+        with_prefetch ? prefetch_min_hosted : 1,
+        with_prefetch ? is_prefetchable : no_prefetchable);
     candidate.with_prefetch = with_prefetch;
     candidate.feasible = MoePlacementSatAdd(candidate.placement.device_bytes,
                                             candidate.placement.stage_bytes) <=
@@ -1032,15 +1086,9 @@ inline MoeOffloadPlan PlanMoeOffload(
       candidate.valid = candidate.feasible;
       return candidate;
     }
-    if (budget.prefetch_min_hosted > 1) {
-      candidate = place(tier, /*with_prefetch=*/false, reserve);
-      if (candidate.feasible && hosted_prefetchable(candidate.placement) <
-                                    budget.prefetch_min_hosted) {
-        candidate.valid = true;
-        return candidate;
-      }
-    }
     candidate = place(tier, /*with_prefetch=*/true, reserve);
+    candidate.with_prefetch =
+        hosted_prefetchable(candidate.placement) >= prefetch_min_hosted;
     candidate.valid = candidate.feasible;
     return candidate;
   };
