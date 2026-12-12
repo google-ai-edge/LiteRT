@@ -39,7 +39,7 @@ class FastRpcMemLibrary {
   using Ptr = std::unique_ptr<FastRpcMemLibrary>;
 
   static Expected<Ptr> Create() {
-    DlHandle dl_handle(dlopen("libcdsprpc.so", RTLD_NOW | RTLD_LOCAL), dlclose);
+    DlHandle dl_handle(dlopen("libcdsprpc.so", RTLD_NOW | RTLD_LOCAL));
     if (!dl_handle) {
       return Unexpected(kLiteRtStatusErrorRuntimeFailure,
                         "libcdsprpc.so not found");
@@ -82,7 +82,11 @@ class FastRpcMemLibrary {
   static constexpr int kRpcmemHeapIdSystem = 25;
   static constexpr uint32_t kRpcmemDefaultFlags = 1;
 
-  using DlHandle = std::unique_ptr<void, int (*)(void*)>;
+  struct DlcloseDeleter {
+    void operator()(void* handle) const { ::dlclose(handle); }
+  };
+
+  using DlHandle = std::unique_ptr<void, DlcloseDeleter>;
   using RpcMemAlloc = void* (*)(int, uint32_t, int);
   using RpcMemFree = void (*)(void*);
   using RpcMemToFd = int (*)(void*);
