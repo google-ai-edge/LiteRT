@@ -125,8 +125,10 @@ constexpr char kPostAllocBytesField[] = "post_alloc_bytes";
 // Set (1) when `post_alloc_bytes` counts the static inputs as the engine
 // holds them on the device, and serialized only then.
 constexpr char kPostAllocDeviceField[] = "post_alloc_device";
-constexpr int kMaxExtraFields = 10;
-constexpr int kCreatorFields = kFields + 11;
+constexpr char kGateSoftcapField[] = "gate_softcap";
+constexpr char kUpSoftcapField[] = "up_softcap";
+constexpr int kMaxExtraFields = 12;
+constexpr int kCreatorFields = kFields + 13;
 constexpr int kPieces = 14;
 static_assert(kMoeHiddenRotationMaxDim == kLiteRtNvidiaMoeHiddenRotationMaxDim);
 static_assert(kMoeStageMaxSlots == kLiteRtNvidiaMoeStageMaxSlots);
@@ -1546,7 +1548,8 @@ nvinfer1::IPluginV3* NewMoePlugin(
     bool logits_routed = false, int32_t logits_offset = 0,
     bool logits_renormalize = true, bool select_bf16_prob = false,
     bool logits_fp32 = false, int64_t post_alloc_bytes = 0,
-    bool post_alloc_device = false) noexcept;
+    bool post_alloc_device = false, float gate_softcap = 0.0f,
+    float up_softcap = 0.0f) noexcept;
 
 // Per-execution-context group owning one MoePrefillPassTracker, one side
 // stream, and its fork/done events (Amendment A2). Keyed by the identity of
@@ -3596,7 +3599,8 @@ class MoePlugin final : public nvinfer1::IPluginV3,
             int32_t slot_rows, int32_t unique_rows, int32_t logits_routed,
             int32_t logits_offset, int32_t logits_renormalize,
             int32_t select_bf16_prob, int32_t logits_fp32,
-            int64_t post_alloc_bytes, int32_t post_alloc_device) noexcept
+            int64_t post_alloc_bytes, int32_t post_alloc_device,
+            float gate_softcap, float up_softcap) noexcept
       : experts_(experts),
         top_k_(top_k),
         model_dim_(model_dim),
@@ -3619,6 +3623,8 @@ class MoePlugin final : public nvinfer1::IPluginV3,
         post_alloc_bytes_(post_alloc_bytes),
         post_alloc_device_(post_alloc_bytes > 0 && post_alloc_device != 0 ? 1
                                                                           : 0),
+        gate_softcap_(gate_softcap),
+        up_softcap_(up_softcap),
         model_size_(static_cast<int64_t>(source_.model_size)) {
     for (int i = 0; i < kPieces; ++i) {
       offsets_[i] = static_cast<int64_t>(source_.offsets[i]);
@@ -3694,6 +3700,14 @@ class MoePlugin final : public nvinfer1::IPluginV3,
       fields_[field_count++] = {kPostAllocDeviceField, &post_alloc_device_,
                                 nvinfer1::PluginFieldType::kINT32, 1};
     }
+    if (gate_softcap_ > 0.0f) {
+      fields_[field_count++] = {kGateSoftcapField, &gate_softcap_,
+                                nvinfer1::PluginFieldType::kFLOAT32, 1};
+    }
+    if (up_softcap_ > 0.0f) {
+      fields_[field_count++] = {kUpSoftcapField, &up_softcap_,
+                                nvinfer1::PluginFieldType::kFLOAT32, 1};
+    }
     field_collection_ = {field_count, fields_.data()};
   }
 
@@ -3716,7 +3730,7 @@ class MoePlugin final : public nvinfer1::IPluginV3,
         norm_eps_, router_multiplier_, block_, dense_gate_,
         residual_multiplier_, slot_rows_, unique_rows_, logits_routed_,
         logits_offset_, logits_renormalize_, select_bf16_prob_, logits_fp32_,
-        post_alloc_bytes_, post_alloc_device_);
+        post_alloc_bytes_, post_alloc_device_, gate_softcap_, up_softcap_);
     if (copy != nullptr) {
       copy->arena_ = arena_;
     }
@@ -4255,7 +4269,9 @@ class MoePlugin final : public nvinfer1::IPluginV3,
             model_dim_,
             hidden_dim_,
             gate_,
-            unique_rows_};
+            unique_rows_,
+            gate_softcap_,
+            up_softcap_};
   }
 
   int32_t experts_;
@@ -4279,6 +4295,8 @@ class MoePlugin final : public nvinfer1::IPluginV3,
   int32_t logits_fp32_;
   int64_t post_alloc_bytes_;
   int32_t post_alloc_device_;
+  float gate_softcap_;
+  float up_softcap_;
   cudaStream_t side_stream_ = nullptr;
   cudaEvent_t fork_ = nullptr;
   cudaEvent_t join_ = nullptr;
@@ -4337,6 +4355,9 @@ class MoePluginCreator final : public nvinfer1::IPluginCreatorV3One {
              1},
             {kPostAllocDeviceField, nullptr, nvinfer1::PluginFieldType::kINT32,
              1},
+            {kGateSoftcapField, nullptr, nvinfer1::PluginFieldType::kFLOAT32,
+             1},
+            {kUpSoftcapField, nullptr, nvinfer1::PluginFieldType::kFLOAT32, 1},
         }},
         field_collection_{static_cast<int32_t>(fields_.size()),
                           fields_.data()} {}
@@ -4368,6 +4389,8 @@ class MoePluginCreator final : public nvinfer1::IPluginCreatorV3One {
     int32_t logits_fp32 = 0;
     int64_t post_alloc_bytes = 0;
     int32_t post_alloc_device = 0;
+    float gate_softcap = 0.0f;
+    float up_softcap = 0.0f;
     MoeExpertSource source;
     for (int32_t i = 0; i < fields->nbFields; ++i) {
       const auto& field = fields->fields[i];
@@ -4383,6 +4406,10 @@ class MoePluginCreator final : public nvinfer1::IPluginCreatorV3One {
           router_multiplier = value;
         } else if (std::strcmp(field.name, kResidualMultiplierField) == 0) {
           residual_multiplier = value;
+        } else if (std::strcmp(field.name, kGateSoftcapField) == 0) {
+          gate_softcap = value;
+        } else if (std::strcmp(field.name, kUpSoftcapField) == 0) {
+          up_softcap = value;
         }
         continue;
       }
@@ -4473,7 +4500,7 @@ class MoePluginCreator final : public nvinfer1::IPluginCreatorV3One {
         residual_multiplier, slot_rows != 0, unique_rows != 0,
         logits_routed != 0, logits_offset, logits_renormalize != 0,
         select_bf16_prob != 0, logits_fp32 != 0, post_alloc_bytes,
-        post_alloc_device != 0);
+        post_alloc_device != 0, gate_softcap, up_softcap);
     if (plugin != nullptr && phase == nvinfer1::TensorRTPhase::kRUNTIME &&
         MoeArenaLoadingEnabled()) {
       // An engine being deserialized: its layers' arenas are wanted together
@@ -4510,16 +4537,16 @@ nvinfer1::IPluginV3* CreateMoePlugin(
     float router_multiplier, bool block, int32_t dense_gate,
     float residual_multiplier, bool slot_rows, bool logits_routed,
     int32_t logits_offset, bool logits_renormalize, bool select_bf16_prob,
-    bool logits_fp32) noexcept {
+    bool logits_fp32, float gate_softcap, float up_softcap) noexcept {
   const uint64_t hint = MoePostArenaHintForBuild();
   const int64_t post_alloc_bytes = static_cast<int64_t>(std::min<uint64_t>(
       hint, static_cast<uint64_t>(std::numeric_limits<int64_t>::max())));
-  return NewMoePlugin(experts, top_k, model_dim, hidden_dim, gate, source,
-                      routed, norm_eps, router_multiplier, block, dense_gate,
-                      residual_multiplier, slot_rows, PrefillUniqueRows(),
-                      logits_routed, logits_offset, logits_renormalize,
-                      select_bf16_prob, logits_fp32, post_alloc_bytes,
-                      g_post_arena_hint_device_for_build);
+  return NewMoePlugin(
+      experts, top_k, model_dim, hidden_dim, gate, source, routed, norm_eps,
+      router_multiplier, block, dense_gate, residual_multiplier, slot_rows,
+      PrefillUniqueRows(), logits_routed, logits_offset, logits_renormalize,
+      select_bf16_prob, logits_fp32, post_alloc_bytes,
+      g_post_arena_hint_device_for_build, gate_softcap, up_softcap);
 }
 
 namespace {
@@ -4531,14 +4558,25 @@ nvinfer1::IPluginV3* NewMoePlugin(
     float residual_multiplier, bool slot_rows, bool unique_rows,
     bool logits_routed, int32_t logits_offset, bool logits_renormalize,
     bool select_bf16_prob, bool logits_fp32, int64_t post_alloc_bytes,
-    bool post_alloc_device) noexcept {
-  const LiteRtNvidiaMoeShape shape = {
-      1, top_k, experts, model_dim, hidden_dim, gate, unique_rows ? 1 : 0};
+    bool post_alloc_device, float gate_softcap, float up_softcap) noexcept {
+  if (gate_softcap == 0.0f) gate_softcap = 0.0f;
+  if (up_softcap == 0.0f) up_softcap = 0.0f;
+  const LiteRtNvidiaMoeShape shape = {1,
+                                      top_k,
+                                      experts,
+                                      model_dim,
+                                      hidden_dim,
+                                      gate,
+                                      unique_rows ? 1 : 0,
+                                      gate_softcap,
+                                      up_softcap};
   const bool is_int8 = source.weight_encoding == kMoeWeightsInt8;
   const bool shape_supported = is_int8 ? LiteRtNvidiaMoeInt8Supports(&shape)
                                        : LiteRtNvidiaMoeSupports(&shape);
   const bool has_extensions =
       source.weight_encoding != kMoeWeightsInt4 || source.hidden_rot_d != 0;
+  // The softcaps exist in the plain INT4 expert kernels only.
+  const bool has_softcaps = gate_softcap > 0.0f || up_softcap > 0.0f;
   if (!shape_supported || source.model_path.empty() || source.model_size == 0 ||
       (source.weight_encoding != kMoeWeightsInt4 &&
        source.weight_encoding != kMoeWeightsInt2 &&
@@ -4549,7 +4587,7 @@ nvinfer1::IPluginV3* NewMoePlugin(
                                                source.hidden_rot_d) ||
         (source.hidden_rot_q1 != 0 && source.hidden_rot_q1 != 1))) ||
       (source.hidden_rot_d == 0 && source.hidden_rot_q1 != 0) ||
-      (has_extensions && (routed || block || slot_rows)) ||
+      (has_extensions && (routed || block || slot_rows || has_softcaps)) ||
       (is_int8 && (logits_routed || source.scale_type != 0)) ||
       (source.scale_type != 0 && source.scale_type != 1) ||
       source.router_scale_type < -1 || source.router_scale_type > 1 ||
@@ -4586,7 +4624,8 @@ nvinfer1::IPluginV3* NewMoePlugin(
       residual_multiplier, slot_rows ? 1 : 0, unique_rows ? 1 : 0,
       logits_routed ? 1 : 0, logits_offset, logits_renormalize ? 1 : 0,
       select_bf16_prob ? 1 : 0, logits_fp32 ? 1 : 0,
-      post_alloc_bytes > 0 ? post_alloc_bytes : 0, post_alloc_device ? 1 : 0);
+      post_alloc_bytes > 0 ? post_alloc_bytes : 0, post_alloc_device ? 1 : 0,
+      gate_softcap, up_softcap);
 }
 
 }  // namespace

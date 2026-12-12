@@ -2875,5 +2875,215 @@ TEST_P(MoePluginTest, StageWavesMatchThePlanner) {
   EXPECT_GT(waved, 0);
 }
 
+TEST_P(MoePluginTest, SoftcapSerializationAndEnqueueMatchesReference) {
+  constexpr int kExperts = 16, kTopK = 4, kDim = 128, kHidden = 64;
+  const std::vector<Layer> layers = WriteModel(
+      Path("softcap_silu"), {kExperts, kDim, kHidden, /*dense_hidden=*/64, 0},
+      1, 83, /*odd_rows=*/false);
+  ASSERT_EQ(layers.size(), 1u);
+  MoeExpertSource source = layers[0].source;
+  source.router_scale_type = -1;
+  source.dense_scale_type = -1;
+  source.dense_hidden = 0;
+  for (int i = 6; i < 14; ++i) {
+    source.offsets[i] = 0;
+    source.sizes[i] = 0;
+  }
+
+  const auto runtime_of = [](nvinfer1::IPluginV3* p) {
+    return static_cast<nvinfer1::IPluginV3OneRuntime*>(
+        p->getCapabilityInterface(nvinfer1::PluginCapabilityType::kRUNTIME));
+  };
+  const auto build_of = [](nvinfer1::IPluginV3* p) {
+    return static_cast<nvinfer1::IPluginV3OneBuild*>(
+        p->getCapabilityInterface(nvinfer1::PluginCapabilityType::kBUILD));
+  };
+  auto* creator = static_cast<nvinfer1::IPluginCreatorV3One*>(
+      getPluginRegistry()->getCreator("LiteRtNvidiaMoe", "1", ""));
+  ASSERT_NE(creator, nullptr);
+
+  const auto to_bf16 = [](float v) -> uint16_t {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, 4);
+    bits += 0x7fffu + ((bits >> 16) & 1u);
+    return static_cast<uint16_t>(bits >> 16);
+  };
+  const auto from_bf16 = [](uint16_t h) -> float {
+    uint32_t bits = static_cast<uint32_t>(h) << 16;
+    float v = 0.0f;
+    std::memcpy(&v, &bits, 4);
+    return v;
+  };
+  const auto decode_int4 = [](const std::vector<uint8_t>& w, size_t idx) {
+    const int nibble = (w[idx / 2] >> (4 * (idx % 2))) & 0xf;
+    return nibble >= 8 ? nibble - 16 : nibble;
+  };
+  const auto dot_compact = [&](const std::vector<uint8_t>& w,
+                               const std::vector<uint8_t>& frac,
+                               const std::vector<uint16_t>& maxima, int row,
+                               int k, const std::vector<float>& x) {
+    const int blocks = k / 32;
+    const float row_max = HalfBitsToFloat(maxima[row]);
+    float total = 0.0f;
+    for (int b = 0; b < blocks; ++b) {
+      float partial = 0.0f;
+      for (int c = b * 32; c < (b + 1) * 32; ++c) {
+        partial = std::fma(x[c],
+                           static_cast<float>(decode_int4(
+                               w, static_cast<size_t>(row) * k + c)),
+                           partial);
+      }
+      const float scale =
+          row_max * (1.0f / 255.0f) *
+          static_cast<float>(frac[static_cast<size_t>(row) * blocks + b]);
+      total += partial * scale;
+    }
+    return total;
+  };
+
+  std::vector<float> expert_scale(kExperts);
+  for (int e = 0; e < kExperts; ++e) expert_scale[e] = 0.7f + 0.02f * e;
+  const DeviceBytes d_scale = ToDevice(expert_scale.data(), kExperts * 4);
+  ASSERT_TRUE(d_scale);
+
+  // Verify both capped (4.0, 25.0) and uncapped (0.0, 0.0) across decode (1),
+  // grouped verify (4), and prefill (32) in both device and host placements.
+  std::vector<uint16_t> capped_decode;
+  std::vector<uint16_t> uncapped_decode;
+  for (const auto [gate_cap, up_cap] :
+       {std::pair<float, float>{4.0f, 25.0f}, {0.0f, 0.0f}}) {
+    SCOPED_TRACE(::testing::Message()
+                 << "gate_softcap=" << gate_cap << " up_softcap=" << up_cap);
+    const std::unique_ptr<nvinfer1::IPluginV3> built(
+        CreateMoePlugin(kExperts, kTopK, kDim, kHidden, /*gate=*/3, source,
+                        false, -1.0f, 1.0f, false, 0, 1.0f, false, false, 0,
+                        true, false, /*logits_fp32=*/false, gate_cap, up_cap));
+    ASSERT_NE(built, nullptr);
+    const auto* fields = runtime_of(built.get())->getFieldsToSerialize();
+    ASSERT_EQ(fields->nbFields, gate_cap > 0.0f ? 22 : 20);
+    const std::unique_ptr<nvinfer1::IPluginV3> restored(creator->createPlugin(
+        "moe", fields, nvinfer1::TensorRTPhase::kRUNTIME));
+    ASSERT_NE(restored, nullptr);
+    const auto attached = Attach(restored.get());
+    ASSERT_NE(attached, nullptr);
+
+    for (const int rows : {1, 4, 32}) {
+      SCOPED_TRACE(::testing::Message() << "rows=" << rows);
+      std::vector<uint16_t> x(static_cast<size_t>(rows) * kDim);
+      for (size_t i = 0; i < x.size(); ++i) {
+        const int centered =
+            static_cast<int>((i * 19 + static_cast<size_t>(rows) * 11) % 89) -
+            44;
+        // Large scale so gate/up dots strongly exceed 4.0 and 25.0.
+        x[i] = to_bf16(static_cast<float>(centered) * 0.6f);
+      }
+      std::vector<int32_t> top_idx(static_cast<size_t>(rows) * kTopK);
+      std::vector<float> top_w(static_cast<size_t>(rows) * kTopK);
+      for (int r = 0; r < rows; ++r) {
+        for (int j = 0; j < kTopK; ++j) {
+          top_idx[static_cast<size_t>(r) * kTopK + j] =
+              (r * 3 + j * 5) % kExperts;
+          top_w[static_cast<size_t>(r) * kTopK + j] = 0.15f + 0.1f * j;
+        }
+      }
+      const size_t y_bytes = static_cast<size_t>(rows) * kDim * 2;
+      const DeviceBytes d_x = ToDevice(x.data(), y_bytes);
+      const DeviceBytes d_idx = ToDevice(top_idx.data(), top_idx.size() * 4);
+      const DeviceBytes d_w = ToDevice(top_w.data(), top_w.size() * 4);
+      const DeviceBytes d_y = ToDevice(nullptr, y_bytes);
+      ASSERT_TRUE(d_x && d_idx && d_w && d_y);
+
+      nvinfer1::DynamicPluginTensorDesc dyn_in[4] = {};
+      dyn_in[0].desc.dims = nvinfer1::Dims3{1, rows, kDim};
+      dyn_in[0].desc.type = nvinfer1::DataType::kBF16;
+      dyn_in[1].desc.dims = nvinfer1::Dims3{1, rows, kTopK};
+      dyn_in[1].desc.type = nvinfer1::DataType::kFLOAT;
+      dyn_in[2].desc.dims = nvinfer1::Dims3{1, rows, kTopK};
+      dyn_in[2].desc.type = nvinfer1::DataType::kINT32;
+      dyn_in[3].desc.dims = nvinfer1::Dims{1, {kExperts}};
+      dyn_in[3].desc.type = nvinfer1::DataType::kFLOAT;
+      for (auto& d : dyn_in) d.min = d.opt = d.max = d.desc.dims;
+      nvinfer1::DynamicPluginTensorDesc dyn_out = dyn_in[0];
+      const size_t ws_bytes =
+          build_of(restored.get())->getWorkspaceSize(dyn_in, 4, &dyn_out, 1);
+      ASSERT_GT(ws_bytes, 0u);
+      const DeviceBytes d_ws = ToDevice(nullptr, ws_bytes);
+      ASSERT_TRUE(d_ws);
+
+      nvinfer1::PluginTensorDesc descs[4] = {dyn_in[0].desc, dyn_in[1].desc,
+                                             dyn_in[2].desc, dyn_in[3].desc};
+      nvinfer1::PluginTensorDesc out_desc = descs[0];
+      const void* in[4] = {d_x.get(), d_w.get(), d_idx.get(), d_scale.get()};
+      void* out[1] = {d_y.get()};
+      ASSERT_EQ(runtime_of(attached.get())
+                    ->enqueue(descs, &out_desc, in, out, d_ws.get(), nullptr),
+                0);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+      std::vector<uint16_t> got(x.size());
+      ASSERT_EQ(
+          cudaMemcpy(got.data(), d_y.get(), y_bytes, cudaMemcpyDeviceToHost),
+          cudaSuccess);
+      if (rows == 1) {
+        if (gate_cap > 0.0f) {
+          capped_decode = got;
+        } else {
+          uncapped_decode = got;
+        }
+      }
+
+      // Compare against FP32 CPU reference using the same compact scales.
+      const Layer& layer = layers[0];
+      std::vector<float> xr(kDim);
+      std::vector<float> hidden(kHidden);
+      for (int r = 0; r < rows; ++r) {
+        for (int c = 0; c < kDim; ++c) {
+          xr[c] = from_bf16(x[static_cast<size_t>(r) * kDim + c]);
+        }
+        std::vector<float> expected(kDim, 0.0f);
+        std::vector<double> abs_sum(kDim, 0.0);
+        for (int j = 0; j < kTopK; ++j) {
+          const int e = top_idx[static_cast<size_t>(r) * kTopK + j];
+          const float w =
+              top_w[static_cast<size_t>(r) * kTopK + j] * expert_scale[e];
+          for (int o = 0; o < kHidden; ++o) {
+            const int row = o * kExperts + e;
+            const float g = dot_compact(layer.gate, layer.gate_fractions,
+                                        layer.gate_max, row, kDim, xr);
+            const float u = dot_compact(layer.up, layer.up_fractions,
+                                        layer.up_max, row, kDim, xr);
+            const float gc =
+                gate_cap > 0.0f ? gate_cap * std::tanh(g / gate_cap) : g;
+            const float uc = up_cap > 0.0f ? up_cap * std::tanh(u / up_cap) : u;
+            hidden[o] = (gc / (1.0f + std::exp(-g))) * uc;
+          }
+          for (int o = 0; o < kDim; ++o) {
+            const float delta =
+                w * dot_compact(layer.down, layer.down_fractions,
+                                layer.down_max, o * kExperts + e, kHidden,
+                                hidden);
+            expected[o] += delta;
+            abs_sum[o] += std::fabs(static_cast<double>(delta));
+          }
+        }
+        double err = 0.0;
+        double norm = 0.0;
+        for (int o = 0; o < kDim; ++o) {
+          const float actual =
+              from_bf16(got[static_cast<size_t>(r) * kDim + o]);
+          ASSERT_TRUE(std::isfinite(actual));
+          err += static_cast<double>(actual - expected[o]) *
+                 (actual - expected[o]);
+          norm += abs_sum[o] * abs_sum[o];
+        }
+        const double tol = rows > 8 ? 2.5e-2 : 1e-2;
+        EXPECT_LE(std::sqrt(err), tol * std::sqrt(norm) + 1e-3)
+            << "r=" << r << " rel=" << std::sqrt(err / std::max(norm, 1e-30));
+      }
+    }
+  }
+  EXPECT_NE(capped_decode, uncapped_decode);
+}
+
 }  // namespace
 }  // namespace litert::nvidia

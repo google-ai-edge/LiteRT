@@ -108,6 +108,11 @@ struct MoeExpertSource {
 // experts) per row), and per_expert_scale FP32 [experts]. The logits routing
 // fields are serialized only when `logits_routed` is set (`logits_fp32` only
 // when true).
+// `gate_softcap` and `up_softcap` (SiLU `gate == 3` only; `0.0f` disables):
+// optional softcaps applied to the expert gate and up projections before the
+// SiLU gate product (sigmoid uses the uncapped gate value). Each field is
+// serialized only when positive so engines without softcaps serialize
+// identically to before.
 nvinfer1::IPluginV3* CreateMoePlugin(
     int32_t experts, int32_t top_k, int32_t model_dim, int32_t hidden_dim,
     int32_t gate, const MoeExpertSource& source, bool routed = false,
@@ -115,7 +120,8 @@ nvinfer1::IPluginV3* CreateMoePlugin(
     int32_t dense_gate = 0, float residual_multiplier = 1.0f,
     bool slot_rows = false, bool logits_routed = false,
     int32_t logits_offset = 0, bool logits_renormalize = true,
-    bool select_bf16_prob = false, bool logits_fp32 = false) noexcept;
+    bool select_bf16_prob = false, bool logits_fp32 = false,
+    float gate_softcap = 0.0f, float up_softcap = 0.0f) noexcept;
 
 // The slot-rows form of `plugin`, a layer block of this file, sharing its
 // expert arena; null for any other plugin.

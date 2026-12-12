@@ -902,6 +902,26 @@ cc_test(
     ],
 )
 
+# Serialization, validation, and backward-compatibility tests for MoePlugin:
+# needs no GPU or TensorRT-RTX shared library.
+cc_test(
+    name = "moe_plugin_serialization_test",
+    srcs = ["moe_plugin_serialization_test.cc"],
+    tags = ["manual"],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":moe_plugin",
+        "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
+        "@com_google_googletest//:gtest_main",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
 cc_library(
     name = "quant_attention_plugin",
     srcs = ["quant_attention_plugin.cc"],

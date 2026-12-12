@@ -23,6 +23,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -101,6 +102,9 @@ float HalfBitsToFloat(uint16_t value) {
 }
 
 double Gelu(double x, int gate) {
+  if (gate == kLiteRtNvidiaGemmGateSilu) {
+    return x / (1.0 + std::exp(-x));
+  }
   if (gate == kLiteRtNvidiaGemmGateGeluTanh) {
     return 0.5 * x *
            (1.0 + std::tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)));
@@ -1113,6 +1117,219 @@ TEST(SubbyteGemmTest, GroupedGemmOverHostMemoryMatchesDeviceMemory) {
          ++i) {
       ASSERT_EQ(host_rows[i], 0xffff) << "index=" << i;
     }
+  }
+}
+
+TEST(SubbyteGemmTest, GroupedGemmSoftcapSiluHostMatchesDeviceAndReference) {
+  constexpr int kExperts = 2;
+  constexpr int kRows = 256;
+  constexpr int kInput = 256;
+  constexpr int kOutput = 64;
+  uint32_t state = 0x51a7b3c9u;
+  const auto next = [&]() {
+    state = state * 1664525u + 1013904223u;
+    return state;
+  };
+  // Large activations so gate and up projections exceed 4.0 and 25.0.
+  std::vector<uint16_t> activation(static_cast<size_t>(kRows) * kInput);
+  for (auto& a : activation) {
+    const float v =
+        (static_cast<float>(next() >> 8) / 8388608.0f - 1.0f) * 16.0f;
+    a = FloatToBf16Bits(v);
+  }
+  const size_t expert_bytes = static_cast<size_t>(2 * kOutput) * kInput / 2;
+  const size_t expert_scales = static_cast<size_t>(2 * kOutput) * kInput / 32;
+  std::vector<uint8_t> weights(kExperts * expert_bytes);
+  for (auto& byte : weights) byte = static_cast<uint8_t>(next() >> 24);
+  std::vector<uint16_t> scales(kExperts * expert_scales);
+  for (auto& scale : scales) {
+    scale = FloatToHalfBits(
+        0.005f +
+        0.015f * static_cast<float>((next() >> 8) & 0xffff) / 65535.0f);
+  }
+  std::vector<int32_t> sources(kRows);
+  for (int r = 0; r < kRows; ++r) {
+    sources[r] = r < 168 ? r : (r < 192 ? -1 : -2);
+  }
+  auto activation_device = Upload(activation);
+  auto row_source = Upload(sources);
+  auto tile_experts = Upload(std::vector<int32_t>{1, 0});
+  auto row_scale = AllocateCuda(kRows * sizeof(float));
+  auto scaled = AllocateCuda(static_cast<size_t>(kRows) * kInput * 2);
+  ASSERT_EQ(LiteRtNvidiaLaunchGemmScaleRows(
+                activation_device.get(),
+                static_cast<const int32_t*>(row_source.get()), kRows, kInput,
+                static_cast<float*>(row_scale.get()), scaled.get(), nullptr),
+            cudaSuccess);
+  auto weights_device = Upload(weights);
+  auto scales_device = Upload(scales);
+
+  void* host_weights = nullptr;
+  void* host_scales = nullptr;
+  ASSERT_EQ(cudaHostAlloc(&host_weights, weights.size(),
+                          cudaHostAllocMapped | cudaHostAllocPortable),
+            cudaSuccess);
+  std::unique_ptr<void, HostDeleter> weights_host(host_weights);
+  ASSERT_EQ(cudaHostAlloc(&host_scales, scales.size() * sizeof(uint16_t),
+                          cudaHostAllocMapped | cudaHostAllocPortable),
+            cudaSuccess);
+  std::unique_ptr<void, HostDeleter> scales_host(host_scales);
+  std::memcpy(host_weights, weights.data(), weights.size());
+  std::memcpy(host_scales, scales.data(), scales.size() * sizeof(uint16_t));
+  void* mapped_weights = nullptr;
+  void* mapped_scales = nullptr;
+  ASSERT_EQ(cudaHostGetDevicePointer(&mapped_weights, host_weights, 0),
+            cudaSuccess);
+  ASSERT_EQ(cudaHostGetDevicePointer(&mapped_scales, host_scales, 0),
+            cudaSuccess);
+
+  const size_t output_bytes =
+      static_cast<size_t>(kRows) * kOutput * sizeof(uint16_t);
+  auto output = AllocateCuda(output_bytes);
+  const auto make_weights = [&](const void* w_base, const void* s_base,
+                                int32_t host_memory, float gate_cap,
+                                float up_cap) {
+    const auto* bytes = static_cast<const uint8_t*>(w_base);
+    const auto* halves = static_cast<const uint16_t*>(s_base);
+    const size_t up_scales = static_cast<size_t>(kOutput) * kInput / 32;
+    return LiteRtNvidiaGroupedGemmWeights{
+        bytes,
+        bytes + static_cast<size_t>(kOutput) * kInput / 2,
+        s_base,
+        halves + up_scales,
+        kInput / 2,
+        kInput / 32,
+        expert_bytes,
+        expert_scales,
+        static_cast<const int32_t*>(tile_experts.get()),
+        nullptr,
+        nullptr,
+        0u,
+        0u,
+        0,
+        static_cast<const int32_t*>(row_source.get()),
+        host_memory,
+        0,
+        nullptr,
+        0,
+        /*weight_bits=*/0,
+        /*centered=*/0,
+        gate_cap,
+        up_cap};
+  };
+
+  // Reject invalid softcaps (negative, NaN, Inf, non-SiLU).
+  const LiteRtNvidiaGemmShape silu_shape = {kRows, kInput, kOutput,
+                                            kLiteRtNvidiaGemmGateSilu, 32};
+  const LiteRtNvidiaGemmShape gelu_shape = {kRows, kInput, kOutput,
+                                            kLiteRtNvidiaGemmGateGeluTanh, 32};
+  for (const auto [g_cap, u_cap] : {
+           std::pair<float, float>{-1.0f, 0.0f},
+           {0.0f, -2.0f},
+           {std::numeric_limits<float>::quiet_NaN(), 0.0f},
+           {0.0f, std::numeric_limits<float>::infinity()},
+       }) {
+    const auto bad = make_weights(weights_device.get(), scales_device.get(), 0,
+                                  g_cap, u_cap);
+    EXPECT_EQ(
+        LiteRtNvidiaLaunchBf16Int4GroupedGemm(
+            &silu_shape, &bad, scaled.get(),
+            static_cast<const float*>(row_scale.get()), output.get(), nullptr),
+        cudaErrorInvalidValue);
+  }
+  {
+    const auto non_silu =
+        make_weights(weights_device.get(), scales_device.get(), 0, 4.0f, 25.0f);
+    EXPECT_EQ(
+        LiteRtNvidiaLaunchBf16Int4GroupedGemm(
+            &gelu_shape, &non_silu, scaled.get(),
+            static_cast<const float*>(row_scale.get()), output.get(), nullptr),
+        cudaErrorInvalidValue);
+  }
+
+  // Verify host-spill and device-resident paths are bit-identical and match
+  // the FP32 CPU reference for both capped (4.0, 25.0) and uncapped (0.0, 0.0).
+  const auto decode_int4 = [](const uint8_t* ptr, size_t idx) -> double {
+    const int nibble = (ptr[idx / 2] >> (4 * (idx % 2))) & 0xf;
+    return static_cast<double>(nibble >= 8 ? nibble - 16 : nibble);
+  };
+  for (const auto [gate_cap, up_cap] :
+       {std::pair<float, float>{4.0f, 25.0f}, {0.0f, 0.0f}}) {
+    SCOPED_TRACE(::testing::Message()
+                 << "gate_softcap=" << gate_cap << " up_softcap=" << up_cap);
+    const auto w_dev = make_weights(weights_device.get(), scales_device.get(),
+                                    0, gate_cap, up_cap);
+    const auto w_host =
+        make_weights(mapped_weights, mapped_scales, 1, gate_cap, up_cap);
+    std::vector<uint16_t> dev_out(static_cast<size_t>(kRows) * kOutput);
+    std::vector<uint16_t> host_out(dev_out.size());
+    ASSERT_EQ(cudaMemset(output.get(), 0xff, output_bytes), cudaSuccess);
+    ASSERT_EQ(
+        LiteRtNvidiaLaunchBf16Int4GroupedGemm(
+            &silu_shape, &w_dev, scaled.get(),
+            static_cast<const float*>(row_scale.get()), output.get(), nullptr),
+        cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(dev_out.data(), output.get(), output_bytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+
+    ASSERT_EQ(cudaMemset(output.get(), 0xff, output_bytes), cudaSuccess);
+    ASSERT_EQ(
+        LiteRtNvidiaLaunchBf16Int4GroupedGemm(
+            &silu_shape, &w_host, scaled.get(),
+            static_cast<const float*>(row_scale.get()), output.get(), nullptr),
+        cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(host_out.data(), output.get(), output_bytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+
+    double sq_err = 0.0;
+    double sq_ref = 0.0;
+    for (int r = 0; r < 192; ++r) {
+      const int expert = r < 128 ? 1 : 0;
+      const uint8_t* exp_w = weights.data() + expert * expert_bytes;
+      const uint16_t* exp_s = scales.data() + expert * expert_scales;
+      for (int n = 0; n < kOutput; ++n) {
+        const size_t idx = static_cast<size_t>(r) * kOutput + n;
+        ASSERT_EQ(host_out[idx], dev_out[idx])
+            << "row=" << r << " channel=" << n;
+        double g = 0.0;
+        double u = 0.0;
+        if (sources[r] >= 0) {
+          const uint16_t* act =
+              activation.data() + static_cast<size_t>(sources[r]) * kInput;
+          const uint8_t* gw = exp_w + static_cast<size_t>(n) * (kInput / 2);
+          const uint8_t* uw =
+              exp_w + static_cast<size_t>(kOutput + n) * (kInput / 2);
+          const uint16_t* gs = exp_s + static_cast<size_t>(n) * (kInput / 32);
+          const uint16_t* us =
+              exp_s + static_cast<size_t>(kOutput + n) * (kInput / 32);
+          for (int b = 0; b < kInput / 32; ++b) {
+            double gp = 0.0;
+            double up = 0.0;
+            for (int c = b * 32; c < (b + 1) * 32; ++c) {
+              const double xv = Bf16BitsToFloat(act[c]);
+              gp += xv * decode_int4(gw, c);
+              up += xv * decode_int4(uw, c);
+            }
+            g += gp * HalfBitsToFloat(gs[b]);
+            u += up * HalfBitsToFloat(us[b]);
+          }
+        }
+        const double gc =
+            gate_cap > 0.0f ? gate_cap * std::tanh(g / gate_cap) : g;
+        const double uc = up_cap > 0.0f ? up_cap * std::tanh(u / up_cap) : u;
+        const double ref = (gc / (1.0 + std::exp(-g))) * uc;
+        const double got = Bf16BitsToFloat(dev_out[idx]);
+        ASSERT_TRUE(std::isfinite(got));
+        sq_err += (got - ref) * (got - ref);
+        sq_ref += ref * ref;
+      }
+    }
+    EXPECT_LE(std::sqrt(sq_err), 2e-2 * std::sqrt(sq_ref) + 1e-2)
+        << "rel=" << std::sqrt(sq_err / std::max(sq_ref, 1e-30));
   }
 }
 

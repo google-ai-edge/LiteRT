@@ -1300,7 +1300,11 @@ __global__ void __launch_bounds__(Threads)
 #pragma unroll
     for (int i = 0; i < kTileRows; ++i) {
       if (i < valid) {
-        out[i] = Gelu(gate[0][i] * factor, shape.gate) * up[0][i] * factor;
+        out[i] = (shape.gate_softcap == 0.0f && shape.up_softcap == 0.0f)
+                     ? Gelu(gate[0][i] * factor, shape.gate) * up[0][i] * factor
+                     : ActivateGateUp(gate[0][i] * factor, up[0][i] * factor,
+                                      shape.gate, shape.gate_softcap,
+                                      shape.up_softcap);
       }
     }
   }
@@ -1533,7 +1537,10 @@ __global__ void __launch_bounds__(Threads)
 #pragma unroll
       for (int i = 0; i < kDualTileRows; ++i) {
         if (i < valid) {
-          out[i] = Gelu(gate[0][i], shape.gate) * up[0][i];
+          out[i] = (shape.gate_softcap == 0.0f && shape.up_softcap == 0.0f)
+                       ? Gelu(gate[0][i], shape.gate) * up[0][i]
+                       : ActivateGateUp(gate[0][i], up[0][i], shape.gate,
+                                        shape.gate_softcap, shape.up_softcap);
         }
       }
     }
@@ -1707,7 +1714,11 @@ __global__ void __launch_bounds__(Threads)
 #pragma unroll
     for (int i = 0; i < kSinglePassTileRows; ++i) {
       if (i < valid) {
-        out[i] = Gelu(gate[0][i] * factor, shape.gate) * up[0][i] * factor;
+        out[i] = (shape.gate_softcap == 0.0f && shape.up_softcap == 0.0f)
+                     ? Gelu(gate[0][i] * factor, shape.gate) * up[0][i] * factor
+                     : ActivateGateUp(gate[0][i] * factor, up[0][i] * factor,
+                                      shape.gate, shape.gate_softcap,
+                                      shape.up_softcap);
       }
     }
   }
@@ -2043,7 +2054,11 @@ __global__ void __launch_bounds__(kMmaThreads)
   }
   const float factor = kNorm ? factors[rows_s[r]] : 1.0f;
   // Rounded before its low part is taken, as the FP32 value it was.
-  const float value = __fmul_rn(Gelu(gate * factor, shape.gate) * up, factor);
+  const float value =
+      (shape.gate_softcap == 0.0f && shape.up_softcap == 0.0f)
+          ? __fmul_rn(Gelu(gate * factor, shape.gate) * up, factor)
+          : ActivateGateUp(gate * factor, up * factor, shape.gate,
+                           shape.gate_softcap, shape.up_softcap);
   const __nv_bfloat16 high = __float2bfloat16_rn(value);
   const size_t at =
       static_cast<size_t>(group.pairs[r]) * shape.hidden_dim + o0 + channel;
@@ -2211,7 +2226,11 @@ __global__ void __launch_bounds__(kMmaThreads)
   }
   const float factor =
       rsqrtf(total_sq / static_cast<float>(shape.model_dim) + norm_eps);
-  const float value = __fmul_rn(Gelu(gate * factor, shape.gate) * up, factor);
+  const float value =
+      (shape.gate_softcap == 0.0f && shape.up_softcap == 0.0f)
+          ? __fmul_rn(Gelu(gate * factor, shape.gate) * up, factor)
+          : ActivateGateUp(gate * factor, up * factor, shape.gate,
+                           shape.gate_softcap, shape.up_softcap);
   const __nv_bfloat16 high = __float2bfloat16_rn(value);
   const size_t at =
       static_cast<size_t>(group.pairs[r]) * shape.hidden_dim + o0 + channel;
@@ -3503,7 +3522,9 @@ cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
       unique_rows ? row_self : nullptr,
       tile_rows,
       arena.weight_bits,
-      arena.centered};
+      arena.centered,
+      shape.gate_softcap,
+      shape.up_softcap};
   const LiteRtNvidiaGemmShape gate_shape = {padded, shape.model_dim,
                                             shape.hidden_dim, shape.gate, 32};
   status = LiteRtNvidiaLaunchBf16Int4GroupedGemm(
@@ -4119,6 +4140,10 @@ extern "C" bool LiteRtNvidiaMoeSupports(const LiteRtNvidiaMoeShape* shape) {
       shape->model_dim % kBlock != 0 || shape->hidden_dim < kBlock ||
       shape->hidden_dim % kBlock != 0 ||
       (shape->gate != 1 && shape->gate != 2 && shape->gate != 3) ||
+      !std::isfinite(shape->gate_softcap) || shape->gate_softcap < 0.0f ||
+      !std::isfinite(shape->up_softcap) || shape->up_softcap < 0.0f ||
+      ((shape->gate_softcap > 0.0f || shape->up_softcap > 0.0f) &&
+       shape->gate != 3) ||
       static_cast<int64_t>(shape->rows) * shape->top_k >
           std::numeric_limits<int32_t>::max() / 4) {
     return false;

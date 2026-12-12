@@ -182,10 +182,18 @@ struct LiteRtNvidiaMoeShape {
   // is smaller with unique_rows, so an engine carries the value it was built
   // with.
   int32_t unique_rows;
+  // Optional softcaps applied to the gate and up hidden projections before the
+  // SiLU gate product (gate == 3 only; 0 disables):
+  //   cap(x, c) = c > 0 ? c * tanh(x / c) : x
+  //   hidden = (cap(gate, gate_softcap) * sigmoid(gate)) * cap(up, up_softcap)
+  // Sigmoid is evaluated on the uncapped gate projection.
+  float gate_softcap;
+  float up_softcap;
 };
 
 // Whether the launch takes the shape: rows >= 1, top_k in [1, 32], experts
-// in [1, 1024], the dims multiples of 32.
+// in [1, 1024], the dims multiples of 32, and finite non-negative softcaps
+// (SiLU gate == 3 only when either softcap is > 0).
 extern "C" bool LiteRtNvidiaMoeSupports(const LiteRtNvidiaMoeShape* shape);
 
 // The scratch bytes a launch of the shape needs.

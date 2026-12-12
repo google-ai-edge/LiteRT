@@ -206,6 +206,23 @@ __device__ __forceinline__ float Gelu(float x, int gate) {
   return 0.5f * x * (1.0f + erff(x * 0.7071067811865476f));
 }
 
+__device__ __forceinline__ float Softcap(float x, float cap) {
+  return cap > 0.0f ? cap * tanhf(x / cap) : x;
+}
+
+__device__ __forceinline__ float ActivateGateUp(float gate_val, float up_val,
+                                                int gate, float gate_softcap,
+                                                float up_softcap) {
+  if (gate_softcap == 0.0f && up_softcap == 0.0f) {
+    return Gelu(gate_val, gate) * up_val;
+  }
+  const float g_cap = Softcap(gate_val, gate_softcap);
+  const float u_cap = Softcap(up_val, up_softcap);
+  const float g_act = gate_softcap > 0.0f ? g_cap / (1.0f + __expf(-gate_val))
+                                          : Gelu(gate_val, gate);
+  return g_act * u_cap;
+}
+
 // One block per activation row: row_scale[m] is the power of two that brings
 // the largest magnitude of the row into [0.5, 1). The rows times it, in FP16,
 // are laid out as scaled[row tile][chunk][row of the tile][kChunk], so that
@@ -494,6 +511,9 @@ struct WeightAddressing {
   int32_t weight_bits;
   // With weight_bits == 2: 0 = two's-complement q; 1 = centered 2q + 1.
   int32_t centered;
+  // Optional softcaps for gated SiLU prefill (0 disables).
+  float gate_softcap;
+  float up_softcap;
 };
 
 // The dense GEMM. Its grid is (rows / kBlockRows, column tiles): the blocks
@@ -1007,10 +1027,25 @@ __global__ void __launch_bounds__(kThreads, 1)
             gate_s + row * block_channels + column);
         const float2 gate_hi = *reinterpret_cast<const float2*>(
             gate_s + (row + 8) * block_channels + column);
-        lo.x *= Gelu(gate_lo.x * gate_scale.x * unscale_lo, gate);
-        lo.y *= Gelu(gate_lo.y * gate_scale.y * unscale_lo, gate);
-        hi.x *= Gelu(gate_hi.x * gate_scale.x * unscale_hi, gate);
-        hi.y *= Gelu(gate_hi.y * gate_scale.y * unscale_hi, gate);
+        if (addressing.gate_softcap == 0.0f && addressing.up_softcap == 0.0f) {
+          lo.x *= Gelu(gate_lo.x * gate_scale.x * unscale_lo, gate);
+          lo.y *= Gelu(gate_lo.y * gate_scale.y * unscale_lo, gate);
+          hi.x *= Gelu(gate_hi.x * gate_scale.x * unscale_hi, gate);
+          hi.y *= Gelu(gate_hi.y * gate_scale.y * unscale_hi, gate);
+        } else {
+          lo.x = ActivateGateUp(gate_lo.x * gate_scale.x * unscale_lo, lo.x,
+                                gate, addressing.gate_softcap,
+                                addressing.up_softcap);
+          lo.y = ActivateGateUp(gate_lo.y * gate_scale.y * unscale_lo, lo.y,
+                                gate, addressing.gate_softcap,
+                                addressing.up_softcap);
+          hi.x = ActivateGateUp(gate_hi.x * gate_scale.x * unscale_hi, hi.x,
+                                gate, addressing.gate_softcap,
+                                addressing.up_softcap);
+          hi.y = ActivateGateUp(gate_hi.y * gate_scale.y * unscale_hi, hi.y,
+                                gate, addressing.gate_softcap,
+                                addressing.up_softcap);
+        }
       }
       if constexpr (kGather) {
         if (target_lo >= 0) {
@@ -1650,10 +1685,25 @@ __global__ void __launch_bounds__(kGroupedThreads, 2)
             gate_s + row * block_channels + column);
         const float2 gate_hi = *reinterpret_cast<const float2*>(
             gate_s + (row + 8) * block_channels + column);
-        lo.x *= Gelu(gate_lo.x * gate_scale.x * unscale_lo, gate);
-        lo.y *= Gelu(gate_lo.y * gate_scale.y * unscale_lo, gate);
-        hi.x *= Gelu(gate_hi.x * gate_scale.x * unscale_hi, gate);
-        hi.y *= Gelu(gate_hi.y * gate_scale.y * unscale_hi, gate);
+        if (addressing.gate_softcap == 0.0f && addressing.up_softcap == 0.0f) {
+          lo.x *= Gelu(gate_lo.x * gate_scale.x * unscale_lo, gate);
+          lo.y *= Gelu(gate_lo.y * gate_scale.y * unscale_lo, gate);
+          hi.x *= Gelu(gate_hi.x * gate_scale.x * unscale_hi, gate);
+          hi.y *= Gelu(gate_hi.y * gate_scale.y * unscale_hi, gate);
+        } else {
+          lo.x = ActivateGateUp(gate_lo.x * gate_scale.x * unscale_lo, lo.x,
+                                gate, addressing.gate_softcap,
+                                addressing.up_softcap);
+          lo.y = ActivateGateUp(gate_lo.y * gate_scale.y * unscale_lo, lo.y,
+                                gate, addressing.gate_softcap,
+                                addressing.up_softcap);
+          hi.x = ActivateGateUp(gate_hi.x * gate_scale.x * unscale_hi, hi.x,
+                                gate, addressing.gate_softcap,
+                                addressing.up_softcap);
+          hi.y = ActivateGateUp(gate_hi.y * gate_scale.y * unscale_hi, hi.y,
+                                gate, addressing.gate_softcap,
+                                addressing.up_softcap);
+        }
       }
       if constexpr (kGather) {
         if (target_lo >= 0) {
@@ -2048,10 +2098,25 @@ __global__ void __launch_bounds__(kGroupedWideThreads, 1)
             gate_s + row * block_channels + column);
         const float2 gate_hi = *reinterpret_cast<const float2*>(
             gate_s + (row + 8) * block_channels + column);
-        lo.x *= Gelu(gate_lo.x * gate_scale.x * unscale_lo, gate);
-        lo.y *= Gelu(gate_lo.y * gate_scale.y * unscale_lo, gate);
-        hi.x *= Gelu(gate_hi.x * gate_scale.x * unscale_hi, gate);
-        hi.y *= Gelu(gate_hi.y * gate_scale.y * unscale_hi, gate);
+        if (addressing.gate_softcap == 0.0f && addressing.up_softcap == 0.0f) {
+          lo.x *= Gelu(gate_lo.x * gate_scale.x * unscale_lo, gate);
+          lo.y *= Gelu(gate_lo.y * gate_scale.y * unscale_lo, gate);
+          hi.x *= Gelu(gate_hi.x * gate_scale.x * unscale_hi, gate);
+          hi.y *= Gelu(gate_hi.y * gate_scale.y * unscale_hi, gate);
+        } else {
+          lo.x = ActivateGateUp(gate_lo.x * gate_scale.x * unscale_lo, lo.x,
+                                gate, addressing.gate_softcap,
+                                addressing.up_softcap);
+          lo.y = ActivateGateUp(gate_lo.y * gate_scale.y * unscale_lo, lo.y,
+                                gate, addressing.gate_softcap,
+                                addressing.up_softcap);
+          hi.x = ActivateGateUp(gate_hi.x * gate_scale.x * unscale_hi, hi.x,
+                                gate, addressing.gate_softcap,
+                                addressing.up_softcap);
+          hi.y = ActivateGateUp(gate_hi.y * gate_scale.y * unscale_hi, hi.y,
+                                gate, addressing.gate_softcap,
+                                addressing.up_softcap);
+        }
       }
       if constexpr (kGather) {
         if (target_lo >= 0) {
@@ -2402,6 +2467,10 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GroupedGemm(
        (weights->up == nullptr || weights->up_scales == nullptr)) ||
       (weights->gather_rows != 0 && weights->row_source == nullptr) ||
       (weights->row_target != nullptr && weights->gather_rows == 0) ||
+      !std::isfinite(weights->gate_softcap) || weights->gate_softcap < 0.0f ||
+      !std::isfinite(weights->up_softcap) || weights->up_softcap < 0.0f ||
+      ((weights->gate_softcap > 0.0f || weights->up_softcap > 0.0f) &&
+       shape->gate != kLiteRtNvidiaGemmGateSilu) ||
       scaled == nullptr || row_scale == nullptr || output == nullptr) {
     return cudaErrorInvalidValue;
   }
@@ -2437,7 +2506,8 @@ extern "C" cudaError_t LiteRtNvidiaLaunchBf16Int4GroupedGemm(
       weights->max_expert_stride, weights->compact_scales,
       weights->row_source,        weights->row_target,
       grouped_tile_rows,          row_gating,
-      weight_bits,                weights->centered};
+      weight_bits,                weights->centered,
+      weights->gate_softcap,      weights->up_softcap};
   const bool gather = weights->gather_rows != 0;
   if (weights->host_memory != 0) {
     // Whole tiles through the dense GEMM's kernel: the same products in the

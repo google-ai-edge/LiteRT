@@ -465,6 +465,27 @@ __device__ __forceinline__ float Gelu(float x, int gate) {
   return 0.5f * x * (1.0f + erff(x * 0.70710678118654752f));
 }
 
+// Softcap helper: c * tanh(x / c) when c > 0, identity when c == 0.
+__device__ __forceinline__ float Softcap(float x, float cap) {
+  return cap > 0.0f ? cap * tanhf(x / cap) : x;
+}
+
+// Gated activation with optional softcaps (SiLU, gate == 3, when active):
+//   cap(gate, gate_softcap) * sigmoid(gate) * cap(up, up_softcap)
+// Notice sigmoid is evaluated on the uncapped gate value.
+__device__ __forceinline__ float ActivateGateUp(float gate_val, float up_val,
+                                                int gate, float gate_softcap,
+                                                float up_softcap) {
+  if (gate_softcap == 0.0f && up_softcap == 0.0f) {
+    return Gelu(gate_val, gate) * up_val;
+  }
+  const float g_cap = Softcap(gate_val, gate_softcap);
+  const float u_cap = Softcap(up_val, up_softcap);
+  const float g_act = gate_softcap > 0.0f ? g_cap / (1.0f + __expf(-gate_val))
+                                          : Gelu(gate_val, gate);
+  return g_act * u_cap;
+}
+
 // --- A verify step's rows on the tensor cores --------------------------------
 //
 // Two or more activation rows (a verify step's) times tiles of kMmaTile

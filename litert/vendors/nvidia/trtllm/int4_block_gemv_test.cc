@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -236,6 +237,21 @@ float Gelu(float x, int gate) {
             std::tanh(0.7978845608028654f * (x + 0.044715f * x * x * x)));
   }
   return 0.5f * x * (1.0f + std::erf(x * 0.70710678118654752f));
+}
+
+float ActivateGateUp(float gate_val, float up_val, int gate, float gate_softcap,
+                     float up_softcap) {
+  if (gate_softcap == 0.0f && up_softcap == 0.0f) {
+    return Gelu(gate_val, gate) * up_val;
+  }
+  const float g_cap = gate_softcap > 0.0f
+                          ? gate_softcap * std::tanh(gate_val / gate_softcap)
+                          : gate_val;
+  const float u_cap =
+      up_softcap > 0.0f ? up_softcap * std::tanh(up_val / up_softcap) : up_val;
+  const float g_act = gate_softcap > 0.0f ? g_cap / (1.0f + std::exp(-gate_val))
+                                          : Gelu(gate_val, gate);
+  return g_act * u_cap;
 }
 
 // y[r][n] of the blockwise GEMV, summing each block first as the kernel's
@@ -753,6 +769,9 @@ struct MoeCase {
   // (LiteRtNvidiaMoeArena::host_memory): prefill's grouped GEMMs then take
   // whole tiles through the dense GEMM's kernel.
   int host_memory = 0;
+  float gate_softcap = 0.0f;
+  float up_softcap = 0.0f;
+  float activation_scale = 1.0f;
 };
 
 // The launch with each token's row scaled once (`unique_rows`,
@@ -768,10 +787,12 @@ void RunMoeCase(const MoeCase& c, bool unique_rows = false,
                << " experts=" << c.experts << " model_dim=" << c.model_dim
                << " hidden_dim=" << c.hidden_dim << " gate=" << c.gate
                << " routing=" << c.routing << " host_memory=" << c.host_memory
-               << " unique_rows=" << unique_rows);
+               << " unique_rows=" << unique_rows << " gate_softcap="
+               << c.gate_softcap << " up_softcap=" << c.up_softcap);
   const LiteRtNvidiaMoeShape shape = {
-      c.rows,       c.top_k, c.experts,          c.model_dim,
-      c.hidden_dim, c.gate,  unique_rows ? 1 : 0};
+      c.rows,       c.top_k, c.experts,           c.model_dim,
+      c.hidden_dim, c.gate,  unique_rows ? 1 : 0, c.gate_softcap,
+      c.up_softcap};
   ASSERT_TRUE(LiteRtNvidiaMoeSupports(&shape));
   const int gate_rows = c.hidden_dim * c.experts;
   const int down_rows = c.model_dim * c.experts;
@@ -787,7 +808,8 @@ void RunMoeCase(const MoeCase& c, bool unique_rows = false,
   for (int r = 0; r < c.rows; ++r) {
     for (int i = 0; i < c.model_dim; ++i) {
       activation[static_cast<size_t>(r) * c.model_dim + i] = FloatToBf16Bits(
-          static_cast<float>((i * 13 + r * 7) % 97 - 48) / 29.0f);
+          c.activation_scale * static_cast<float>((i * 13 + r * 7) % 97 - 48) /
+          29.0f);
     }
   }
   std::vector<int32_t> indices(static_cast<size_t>(c.rows) * c.top_k);
@@ -910,8 +932,9 @@ void RunMoeCase(const MoeCase& c, bool unique_rows = false,
       for (int o = 0; o < c.hidden_dim; ++o) {
         const int row = o * c.experts + e;
         hidden[o] =
-            Gelu(dot(gate_w, gate_s, row, c.model_dim, x, nullptr), c.gate) *
-            dot(up_w, up_s, row, c.model_dim, x, nullptr);
+            ActivateGateUp(dot(gate_w, gate_s, row, c.model_dim, x, nullptr),
+                           dot(up_w, up_s, row, c.model_dim, x, nullptr),
+                           c.gate, c.gate_softcap, c.up_softcap);
       }
       for (int o = 0; o < c.model_dim; ++o) {
         double down_abs_term = 0.0;
@@ -981,6 +1004,51 @@ TEST(Int4BlockGemvTest, MoePrefillMatchesCpuReference) {
   // The kernel of experts in host memory.
   RunMoeCase({130, 8, 16, 704, 128, 2, 0, 1});
   RunMoeCase({130, 8, 16, 704, 128, 2, 0, 1}, /*unique_rows=*/true);
+}
+
+TEST(Int4BlockGemvTest, MoeSoftcapSiluMatchesCpuReference) {
+  // Large activation_scale drives gate and up projections well beyond 4.0 and
+  // 25.0 so both softcaps saturate and sigmoid(uncapped_gate) is
+  // distinguishable from silu(cap(gate)). Decode (single row + verify rows),
+  // prefill device, and prefill host-spill.
+  const MoeCase ref_cases[] = {
+      {1, 8, 16, 256, 64, 3, 0, 0, 4.0f, 25.0f, 10.0f},
+      {4, 8, 16, 256, 64, 3, 0, 0, 4.0f, 25.0f, 10.0f},
+      {1, 8, 16, 256, 64, 3, 0, 0, 4.0f, 0.0f, 10.0f},
+      {1, 8, 16, 256, 64, 3, 0, 0, 0.0f, 25.0f, 10.0f},
+      {1, 8, 16, 256, 64, 3, 0, 0, 0.0f, 0.0f, 10.0f},
+      {32, 4, 16, 256, 64, 3, 0, 0, 4.0f, 25.0f, 10.0f},
+      {32, 4, 16, 256, 64, 3, 0, 1, 4.0f, 25.0f, 10.0f},
+      {32, 4, 16, 256, 64, 3, 0, 0, 4.0f, 0.0f, 10.0f},
+      {32, 4, 16, 256, 64, 3, 0, 1, 0.0f, 25.0f, 10.0f},
+      {32, 4, 16, 256, 64, 3, 0, 0, 0.0f, 0.0f, 10.0f},
+      {32, 4, 16, 256, 64, 3, 0, 1, 0.0f, 0.0f, 10.0f},
+  };
+  for (const MoeCase& c : ref_cases) {
+    RunMoeCase(c, /*unique_rows=*/false);
+    if (c.rows > kLiteRtNvidiaInt4BlockGemvMaxRows) {
+      RunMoeCase(c, /*unique_rows=*/true);
+    }
+  }
+  // Prefill bit-exact parity across device vs host-spill and unique_rows modes,
+  // and confirmation that softcaps materially alter the output vs uncapped.
+  const MoeCase capped = {40, 8, 16, 256, 64, 3, 0, 0, 4.0f, 25.0f, 10.0f};
+  MoeCase capped_host = capped;
+  capped_host.host_memory = 1;
+  MoeCase uncapped = capped;
+  uncapped.gate_softcap = 0.0f;
+  uncapped.up_softcap = 0.0f;
+  std::vector<uint16_t> dev_ahead, dev_unique, host_ahead, host_unique,
+      dev_uncapped;
+  RunMoeCase(capped, /*unique_rows=*/false, &dev_ahead);
+  RunMoeCase(capped, /*unique_rows=*/true, &dev_unique);
+  RunMoeCase(capped_host, /*unique_rows=*/false, &host_ahead);
+  RunMoeCase(capped_host, /*unique_rows=*/true, &host_unique);
+  RunMoeCase(uncapped, /*unique_rows=*/false, &dev_uncapped);
+  EXPECT_EQ(dev_unique, dev_ahead);
+  EXPECT_EQ(host_ahead, dev_ahead);
+  EXPECT_EQ(host_unique, dev_ahead);
+  EXPECT_NE(dev_ahead, dev_uncapped);
 }
 
 TEST(Int4BlockGemvTest, MoePrefillUniqueRowsMatchRowsGatheredAhead) {
@@ -1286,6 +1354,15 @@ TEST(Int4BlockGemvTest, MoeRejectsInvalidShapes) {
   EXPECT_FALSE(supports({64, 8, 16, 256, 96, 1}));
   EXPECT_FALSE(supports({1, 8, 128, 2816, 704, 0}));
   EXPECT_TRUE(supports({1, 8, 128, 2816, 704, 3}));
+  EXPECT_TRUE(supports({1, 8, 128, 2816, 704, 3, 0, 4.0f, 25.0f}));
+  EXPECT_FALSE(supports({1, 8, 128, 2816, 704, 1, 0, 4.0f, 0.0f}));
+  EXPECT_FALSE(supports({1, 8, 128, 2816, 704, 2, 0, 0.0f, 25.0f}));
+  EXPECT_FALSE(supports({1, 8, 128, 2816, 704, 3, 0, -1.0f, 0.0f}));
+  EXPECT_FALSE(supports({1, 8, 128, 2816, 704, 3, 0, 0.0f, -1.0f}));
+  EXPECT_FALSE(supports({1, 8, 128, 2816, 704, 3, 0,
+                         std::numeric_limits<float>::quiet_NaN(), 0.0f}));
+  EXPECT_FALSE(supports({1, 8, 128, 2816, 704, 3, 0, 0.0f,
+                         std::numeric_limits<float>::infinity()}));
   EXPECT_FALSE(supports({1, 8, 128, 2816, 704, 4}));
   EXPECT_FALSE(supports({1, 8, 2048, 2816, 704, 1}));
   EXPECT_FALSE(LiteRtNvidiaMoeSupports(nullptr));

@@ -161,6 +161,12 @@ struct LiteRtNvidiaGroupedGemmWeights {
   // 1 = centered odd values 2q + 1 ({-3, -1, 1, 3}) with halved scales. Must
   // be 0 for INT4.
   int32_t centered;
+  // Optional softcaps for gated SiLU prefill (gate == kLiteRtNvidiaGemmGateSilu
+  // only; 0 disables):
+  //   cap(x, c) = c > 0 ? c * tanh(x / c) : x
+  //   out = (cap(gate, gate_softcap) / (1 + exp(-gate))) * cap(up, up_softcap)
+  float gate_softcap;
+  float up_softcap;
 };
 
 // The rows of a block of the grouped GEMM: half a tile.
