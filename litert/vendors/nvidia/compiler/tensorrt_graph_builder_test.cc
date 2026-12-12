@@ -9651,3 +9651,192 @@ TEST(TensorRtGraphBuilderTest,
       is_supported(true, {1, 2, 8}, false,
                    [](flexbuffers::Builder* b) { b->Int("num_heads", 4); }));
 }
+
+// An LM head whose exporter kept the bias outside the projection: INT8
+// per-channel FULLY_CONNECTED -> ADD(constant) -> soft cap -> RESHAPE. The
+// whole tail stays in FP32, and the head keeps its declared output rank.
+TEST(TensorRtGraphBuilderTest, Fp32LogitsTailTakesConstantAddAndReshapesHead) {
+  constexpr int32_t kDim = 64;
+  constexpr int32_t kVocab = 128;
+  std::vector<int8_t> weights(static_cast<size_t>(kVocab) * kDim);
+  std::vector<float> scales(kVocab);
+  std::vector<int64_t> zps(kVocab, 0);
+  std::vector<float> bias(kVocab);
+  for (int r = 0; r < kVocab; ++r) {
+    scales[r] = 0.03125f + 1.111e-4f * static_cast<float>(r + 1);
+    bias[r] = 0.1357f * static_cast<float>((r % 17) - 8);
+    for (int c = 0; c < kDim; ++c) {
+      weights[static_cast<size_t>(r) * kDim + c] =
+          static_cast<int8_t>(((r * 29 + c * 11) % 255) - 127);
+    }
+  }
+  const float inv_cap = 1.0f / 30.0f;
+  const float cap = 30.0f;
+  const std::vector<int32_t> out_shape_val = {1, 1, kVocab};
+
+  auto run_tail = [&](bool with_softcap_tail, const char* fp32_tail_env,
+                      const std::vector<float>& host_in) {
+    LiteRtModelT model;
+    auto& subgraph = model.EmplaceSubgraph();
+    auto& x = subgraph.EmplaceTensor();
+    x.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 1, kDim}));
+    x.SetName("hidden");
+    auto& w = subgraph.EmplaceTensor();
+    w.SetType(MakeRankedTensorType(kLiteRtElementTypeInt8, {kVocab, kDim}));
+    w.SetName("lm_head_w");
+    SetWeightsFromUnownedBuffer(
+        w.Weights(),
+        litert::BufferRef<uint8_t>(weights.data(), weights.size()));
+    w.SetQarams(
+        MakePerChannelQuantization(scales, zps, /*quantized_dim=*/0, w));
+    // Declared rank-2 output [1, kVocab] for rank-3 input [1, 1, kDim].
+    auto& fc_out = subgraph.EmplaceTensor();
+    fc_out.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, kVocab}));
+    fc_out.SetName("fc_out");
+    auto& fc = subgraph.EmplaceOp();
+    fc.SetOpCode(kLiteRtOpCodeTflFullyConnected);
+    tflite::FullyConnectedOptionsT fc_opts;
+    fc_opts.fused_activation_function = tflite::ActivationFunctionType_NONE;
+    tflite::BuiltinOptionsUnion fc_u;
+    fc_u.Set(std::move(fc_opts));
+    litert::internal::SetTflOptions(fc, std::move(fc_u));
+    litert::internal::AttachInput(&x, fc);
+    litert::internal::AttachInput(&w, fc);
+    litert::internal::AttachOutput(&fc_out, fc);
+    subgraph.Inputs().push_back(&x);
+
+    LiteRtTensorT* final_out = &fc_out;
+    if (with_softcap_tail) {
+      auto& b = subgraph.EmplaceTensor();
+      b.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {kVocab}));
+      SetWeightsFromUnownedBuffer(
+          b.Weights(), litert::BufferRef<uint8_t>(
+                           reinterpret_cast<const uint8_t*>(bias.data()),
+                           bias.size() * sizeof(float)));
+      auto& added = subgraph.EmplaceTensor();
+      added.SetType(
+          MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, kVocab}));
+      auto& add_op = subgraph.EmplaceOp();
+      add_op.SetOpCode(kLiteRtOpCodeTflAdd);
+      tflite::AddOptionsT add_opts;
+      add_opts.fused_activation_function = tflite::ActivationFunctionType_NONE;
+      tflite::BuiltinOptionsUnion add_u;
+      add_u.Set(std::move(add_opts));
+      litert::internal::SetTflOptions(add_op, std::move(add_u));
+      litert::internal::AttachInput(&fc_out, add_op);
+      litert::internal::AttachInput(&b, add_op);
+      litert::internal::AttachOutput(&added, add_op);
+
+      auto& c_inv = subgraph.EmplaceTensor();
+      c_inv.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {}));
+      SetWeightsFromUnownedBuffer(
+          c_inv.Weights(),
+          litert::BufferRef<uint8_t>(&inv_cap, sizeof(inv_cap)));
+      auto& scaled = subgraph.EmplaceTensor();
+      scaled.SetType(
+          MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, kVocab}));
+      auto& mul1 = subgraph.EmplaceOp();
+      mul1.SetOpCode(kLiteRtOpCodeTflMul);
+      tflite::MulOptionsT mul1_opts;
+      mul1_opts.fused_activation_function = tflite::ActivationFunctionType_NONE;
+      tflite::BuiltinOptionsUnion mul1_u;
+      mul1_u.Set(std::move(mul1_opts));
+      litert::internal::SetTflOptions(mul1, std::move(mul1_u));
+      litert::internal::AttachInput(&added, mul1);
+      litert::internal::AttachInput(&c_inv, mul1);
+      litert::internal::AttachOutput(&scaled, mul1);
+
+      auto& th = subgraph.EmplaceTensor();
+      th.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, kVocab}));
+      auto& tanh_op = subgraph.EmplaceOp();
+      tanh_op.SetOpCode(kLiteRtOpCodeTflTanh);
+      litert::internal::AttachInput(&scaled, tanh_op);
+      litert::internal::AttachOutput(&th, tanh_op);
+
+      auto& c_cap = subgraph.EmplaceTensor();
+      c_cap.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {}));
+      SetWeightsFromUnownedBuffer(
+          c_cap.Weights(), litert::BufferRef<uint8_t>(&cap, sizeof(cap)));
+      auto& capped = subgraph.EmplaceTensor();
+      capped.SetType(
+          MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, kVocab}));
+      auto& mul2 = subgraph.EmplaceOp();
+      mul2.SetOpCode(kLiteRtOpCodeTflMul);
+      tflite::MulOptionsT mul2_opts;
+      mul2_opts.fused_activation_function = tflite::ActivationFunctionType_NONE;
+      tflite::BuiltinOptionsUnion mul2_u;
+      mul2_u.Set(std::move(mul2_opts));
+      litert::internal::SetTflOptions(mul2, std::move(mul2_u));
+      litert::internal::AttachInput(&th, mul2);
+      litert::internal::AttachInput(&c_cap, mul2);
+      litert::internal::AttachOutput(&capped, mul2);
+
+      auto& shape_t = subgraph.EmplaceTensor();
+      shape_t.SetType(MakeRankedTensorType(kLiteRtElementTypeInt32, {3}));
+      SetWeightsFromUnownedBuffer(
+          shape_t.Weights(),
+          litert::BufferRef<uint8_t>(
+              reinterpret_cast<const uint8_t*>(out_shape_val.data()),
+              out_shape_val.size() * sizeof(int32_t)));
+      auto& reshaped = subgraph.EmplaceTensor();
+      reshaped.SetType(
+          MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 1, kVocab}));
+      auto& reshape_op = subgraph.EmplaceOp();
+      reshape_op.SetOpCode(kLiteRtOpCodeTflReshape);
+      litert::internal::AttachInput(&capped, reshape_op);
+      litert::internal::AttachInput(&shape_t, reshape_op);
+      litert::internal::AttachOutput(&reshaped, reshape_op);
+      final_out = &reshaped;
+    }
+    final_out->SetName("logits");
+    subgraph.Outputs().push_back(final_out);
+
+    ScopedTestEnv gemv_env("LITERT_NVIDIA_TENSORRT_PREDEQUANTIZE_FC_WEIGHTS",
+                           "cuda_gemv");
+    ScopedTestEnv tail_env("LITERT_NVIDIA_TENSORRT_FP32_LOGITS", fp32_tail_env);
+    litert::compiler::Subgraph graph(LrtGetCompilerContext(), &subgraph);
+    auto built = litert::nvidia::BuildTensorRtEngine(graph);
+    EXPECT_TRUE(built.HasValue()) << built.Error().Message();
+    if (!built.HasValue()) return std::vector<float>{};
+
+    // The engine output has the declared rank: 2 for the bare head, 3 for the
+    // reshaped tail.
+    litert::nvidia::TensorRtLogger logger;
+    std::unique_ptr<nvinfer1::IRuntime> runtime(
+        nvinfer1::createInferRuntime(logger));
+    std::unique_ptr<nvinfer1::ICudaEngine> engine(
+        runtime->deserializeCudaEngine(built->engine.data(),
+                                       built->engine.size()));
+    EXPECT_NE(engine, nullptr);
+    if (engine != nullptr) {
+      const auto dims = engine->getTensorShape(built->output_names[0].c_str());
+      EXPECT_EQ(dims.nbDims, with_softcap_tail ? 3 : 2);
+    }
+    return RunEngineFloatOutputs(*built, host_in, {kVocab})[0];
+  };
+
+  std::vector<float> host_in(kDim);
+  for (int i = 0; i < kDim; ++i) {
+    // Exact BF16 inputs so only head/tail precision differs from FP32 ref.
+    host_in[i] = static_cast<float>((i % 9) - 4) * 0.5f;
+  }
+  const auto got_fp32_tail = run_tail(/*with_softcap_tail=*/true, "1", host_in);
+  ASSERT_EQ(got_fp32_tail.size(), static_cast<size_t>(kVocab));
+  // Bare head (no trailing RESHAPE) must still emit declared rank 2.
+  const auto got_bare_head =
+      run_tail(/*with_softcap_tail=*/false, "1", host_in);
+  ASSERT_EQ(got_bare_head.size(), static_cast<size_t>(kVocab));
+
+  for (int r = 0; r < kVocab; ++r) {
+    double sum = 0.0;
+    for (int c = 0; c < kDim; ++c) {
+      sum += static_cast<double>(host_in[c]) *
+             weights[static_cast<size_t>(r) * kDim + c];
+    }
+    const double head_val = sum * scales[r];
+    EXPECT_NEAR(got_bare_head[r], head_val, 1e-3) << "bare r=" << r;
+    const double expected_tail = std::tanh((head_val + bias[r]) / 30.0) * 30.0;
+    EXPECT_NEAR(got_fp32_tail[r], expected_tail, 1e-3) << "tail r=" << r;
+  }
+}

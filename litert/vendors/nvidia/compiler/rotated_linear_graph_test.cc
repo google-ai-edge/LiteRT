@@ -2792,7 +2792,8 @@ TEST(RotatedLinearGraphTest, Fp32LogitsHeadPlainFcAndFallbacks) {
         << layers;
   }
 
-  // Case 4: Unsupported tail op (ADD) keeps BF16.
+  // Case 4: Unsupported tail op (ADD of two activations; an ADD of a float32
+  // constant is part of the FP32 tail) keeps BF16.
   {
     artifact::Builder b;
     b.Select(b.NewSubgraph("main"));
@@ -2802,8 +2803,7 @@ TEST(RotatedLinearGraphTest, Fp32LogitsHeadPlainFcAndFallbacks) {
     const int32_t w_t =
         make_int4_fc_weights(b, "head_w", kVocab, &codes, &scales, 7401u);
     const int32_t fc_out = add_fc(b, x_t, w_t, "fc_out", {1, 1, kVocab});
-    const int32_t one = b.ScalarF32("one", 0.125f);
-    const int32_t out_t = b.AddF(fc_out, one, {1, 1, kVocab});
+    const int32_t out_t = b.AddF(fc_out, fc_out, {1, 1, kVocab});
     b.graph().tensors[out_t]->name = "logits";
     b.Output(out_t);
 

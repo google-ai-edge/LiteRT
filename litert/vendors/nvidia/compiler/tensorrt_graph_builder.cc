@@ -5838,14 +5838,18 @@ class TensorRtGraphBuilder {
   }
 
   // An LM-head or MoE-router producer and its single-consumer elementwise tail
-  // (RESHAPE, CAST, soft-cap DIV/TANH/MUL by scalar) up to an FP32 logits
+  // (RESHAPE, CAST, soft-cap DIV/TANH/MUL by scalar, ADD/SUB of a float32
+  // constant such as a bias kept outside the projection) up to an FP32 logits
   // tensor, lowered end-to-end in FP32 when the producer takes an eligible
   // rows 1..8 GEMV path.
   struct Fp32LogitsTailOp {
     LiteRtOp op = nullptr;
     LiteRtOpCode code = kLiteRtOpCodeTflCustom;
     float scalar = 0.0f;
+    // The scalar (DIV/MUL) or the constant (ADD/SUB) is the first operand.
     bool scalar_first = false;
+    // The float32 constant operand of an ADD/SUB.
+    LiteRtTensor constant = nullptr;
     LiteRtTensor output = nullptr;
   };
   struct Fp32LogitsPlan {
@@ -5888,8 +5892,8 @@ class TensorRtGraphBuilder {
 
   // Walks backwards from a candidate Float32 logits tensor (graph output when
   // `!is_router`, or absorbed-softmax input when `is_router`) through allowed
-  // single-consumer tail ops (RESHAPE, CAST, TANH, scalar DIV/MUL) to an
-  // eligible producer (FULLY_CONNECTED or odml.rotated_linear).
+  // single-consumer tail ops (RESHAPE, CAST, TANH, scalar DIV/MUL, constant
+  // ADD/SUB) to an eligible producer (FULLY_CONNECTED or odml.rotated_linear).
   bool FindLogitsProducerBehind(
       const Tensor& target, bool is_router,
       const std::unordered_set<LiteRtTensor>& subgraph_outputs,
@@ -6029,6 +6033,33 @@ class TensorRtGraphBuilder {
           if (!IsFloatLike(cur.ElementType()) ||
               cur.QTypeId() != kLiteRtQuantizationNone) {
             *reject_reason = "non-float div/mul input in logits tail";
+            return false;
+          }
+          break;
+        }
+        case kLiteRtOpCodeTflAdd:
+        case kLiteRtOpCodeTflSub: {
+          if (def->Inputs().size() != 2 || !HasNoFusedActivation(*def)) {
+            *reject_reason = "unsupported elementwise op in logits tail";
+            return false;
+          }
+          const auto is_f32_constant = [](const Tensor& t) {
+            return t.HasWeights() &&
+                   t.ElementType() == litert::ElementType::Float32 &&
+                   t.QTypeId() == kLiteRtQuantizationNone;
+          };
+          const bool c0 = is_f32_constant(def->Inputs()[0]);
+          const bool c1 = is_f32_constant(def->Inputs()[1]);
+          if (c0 == c1) {
+            *reject_reason = "non-constant add/sub in logits tail";
+            return false;
+          }
+          step.scalar_first = c0;
+          step.constant = def->Inputs()[c0 ? 0 : 1].Get();
+          cur = def->Inputs()[c0 ? 1 : 0];
+          if (!IsFloatLike(cur.ElementType()) ||
+              cur.QTypeId() != kLiteRtQuantizationNone) {
+            *reject_reason = "non-float add/sub input in logits tail";
             return false;
           }
           break;
@@ -6271,6 +6302,32 @@ class TensorRtGraphBuilder {
               (step.code == kLiteRtOpCodeTflDiv ? "fp32_logits_div_"
                                                 : "fp32_logits_mul_") +
               std::to_string(out_tensor.TensorIndex()))));
+          cur = layer->getOutput(0);
+          break;
+        }
+        case kLiteRtOpCodeTflAdd:
+        case kLiteRtOpCodeTflSub: {
+          LITERT_ASSIGN_OR_RETURN(
+              auto* constant, GetExactFp32Tensor(Tensor(ctx, step.constant)));
+          if (constant == nullptr) {
+            return Error(kLiteRtStatusErrorCompilation,
+                         "Failed to add FP32 logits constant");
+          }
+          nvinfer1::ITensor* lhs = step.scalar_first ? constant : cur;
+          nvinfer1::ITensor* rhs = step.scalar_first ? cur : constant;
+          LITERT_RETURN_IF_ERROR(MatchElementwiseRanks(lhs, rhs));
+          const bool is_add = step.code == kLiteRtOpCodeTflAdd;
+          auto* layer = network_->addElementWise(
+              *lhs, *rhs,
+              is_add ? nvinfer1::ElementWiseOperation::kSUM
+                     : nvinfer1::ElementWiseOperation::kSUB);
+          if (layer == nullptr || layer->getOutput(0) == nullptr) {
+            return Error(kLiteRtStatusErrorCompilation,
+                         "Failed to add FP32 logits elementwise layer");
+          }
+          layer->setName(KeepName(
+              UniqueName((is_add ? "fp32_logits_add_" : "fp32_logits_sub_") +
+                         std::to_string(out_tensor.TensorIndex()))));
           cur = layer->getOutput(0);
           break;
         }
