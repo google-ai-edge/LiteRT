@@ -341,6 +341,7 @@ tf_cc_test(
     deps = [
         ":quantize_model",
         "//tflite:framework",
+        "//tflite:version",
         "//tflite/converter/quantization/lite:test_util",
         "//tflite/core:framework",
         "//tflite/schema:schema_fbs",
