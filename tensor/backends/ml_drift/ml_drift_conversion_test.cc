@@ -45,6 +45,7 @@ limitations under the License.
 #include "ml_drift/common/precision.h"  // from @ml_drift
 #include "ml_drift/common/selectors/convolution_selector.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
+#include "ml_drift/common/task/quant_params_conversion.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "ml_drift/common/task/weights_conversion.h"  // from @ml_drift
 #include "ml_drift/common/tensor.h"  // from @ml_drift
