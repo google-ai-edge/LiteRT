@@ -536,12 +536,10 @@ TEST_F(CompilerAotTest, DefaultPolicyGatesL2ClipGraphOpsOnL2ClipComposite) {
   EXPECT_EQ(SelectedOps(without_clip.Get(), /*policy=*/nullptr), 9);
 
   Graph with_clip = build(/*with_l2_clip=*/true);
-  // EMBEDDING_LOOKUP + LOGICAL_OR + GATHER + ADD + 8 EXPs = 12 ops
-  // (plus odml.l2_clip once supported).
-  const size_t with_clip_selected =
-      SelectedOps(with_clip.Get(), /*policy=*/nullptr);
-  EXPECT_GE(with_clip_selected, 12u);
-  // Named policies remain unaffected.
+  // odml.l2_clip + EMBEDDING_LOOKUP + LOGICAL_OR + GATHER + ADD + 8 EXPs = 13.
+  EXPECT_EQ(SelectedOps(with_clip.Get(), /*policy=*/nullptr), 13u);
+  // Named policies remain unaffected (l2_clip alone is below the small-island
+  // threshold, leaving ADD + 8 EXPs = 9).
   EXPECT_EQ(SelectedOps(with_clip.Get(), "qwen3_5"), 9);
 }
 

@@ -2460,6 +2460,97 @@ std::optional<ShortConvStepOp> ParseShortConvStep(const Op& op) {
   return result;
 }
 
+// odml.l2_clip(x [B, T, H, D][, scale [1, 1, H, D] | [1, H, D]][, tau
+// [B, T, 1, 1]]) -> y [B, T, H, D]
+// Attribute: threshold (required finite > 0; unknown attributes rejected).
+// Computes in FP32 along the last axis D:
+//   v = scale ? (x * scale) : x
+//   y = v * (threshold / max(||v||_2, threshold)) [* tau]
+struct L2ClipOp {
+  float threshold = 0.0f;
+  int scale_input = -1;
+  int tau_input = -1;
+};
+
+std::optional<L2ClipOp> ParseL2Clip(const Op& op) {
+  if (op.Inputs().size() < 1 || op.Inputs().size() > 3 ||
+      op.Outputs().size() != 1) {
+    return std::nullopt;
+  }
+  CompositeOptions options;
+  if (options.InitFromOp(op.ctx(), op.Get()) != kLiteRtStatusOk ||
+      !options.attributes_map.has_value()) {
+    return std::nullopt;
+  }
+  const auto& map = options.attributes_map.value();
+  const auto keys = map.Keys();
+  for (size_t i = 0; i < keys.size(); ++i) {
+    if (std::strcmp(keys[i].AsKey(), "threshold") != 0) {
+      return std::nullopt;
+    }
+  }
+  const auto thr_ref = map["threshold"];
+  if (thr_ref.IsNull() || !thr_ref.IsNumeric()) {
+    return std::nullopt;
+  }
+  const float threshold = thr_ref.AsFloat();
+  if (!std::isfinite(threshold) || threshold <= 0.0f) {
+    return std::nullopt;
+  }
+
+  const Tensor x = op.Inputs()[0];
+  const Tensor out = op.Outputs()[0];
+  auto x_ok = IsStaticFloatTensor(x);
+  auto out_ok = IsStaticFloatTensor(out);
+  if (!x_ok || !*x_ok || !out_ok || !*out_ok || x.HasWeights()) {
+    return std::nullopt;
+  }
+  auto x_type = x.RankedTensorType();
+  auto out_type = out.RankedTensorType();
+  if (!x_type || !out_type || x_type->Layout().Rank() != 4 ||
+      out_type->Layout().Rank() != 4) {
+    return std::nullopt;
+  }
+  const auto xd = x_type->Layout().Dimensions();
+  const auto od = out_type->Layout().Dimensions();
+  for (int i = 0; i < 4; ++i) {
+    if (xd[i] <= 0 || od[i] != xd[i]) {
+      return std::nullopt;
+    }
+  }
+  const int32_t b = xd[0];
+  const int32_t t = xd[1];
+  const int32_t h = xd[2];
+  const int32_t d = xd[3];
+
+  L2ClipOp parsed;
+  parsed.threshold = threshold;
+  for (size_t i = 1; i < op.Inputs().size(); ++i) {
+    const Tensor extra = op.Inputs()[i];
+    auto extra_ok = IsStaticFloatTensor(extra);
+    if (!extra_ok || !*extra_ok) {
+      return std::nullopt;
+    }
+    const bool is_scale =
+        TensorHasShape(extra, {1, 1, h, d}) || TensorHasShape(extra, {1, h, d});
+    const bool is_tau = TensorHasShape(extra, {1, t, 1, 1}) ||
+                        (b > 1 && TensorHasShape(extra, {b, t, 1, 1}));
+    if (is_scale && is_tau) {
+      return std::nullopt;
+    }
+    if (is_scale) {
+      if (parsed.scale_input >= 0) return std::nullopt;
+      parsed.scale_input = static_cast<int>(i);
+    } else if (is_tau) {
+      if (parsed.tau_input >= 0) return std::nullopt;
+      parsed.tau_input = static_cast<int>(i);
+    } else {
+      return std::nullopt;
+    }
+  }
+  return parsed;
+}
+
 // The element count of a tensor of static shape, or -1.
 int64_t StaticElementCount(const Tensor& tensor) {
   auto type = tensor.RankedTensorType();
@@ -3429,6 +3520,9 @@ Expected<bool> IsCompositeSupported(const Op& op) {
     }
     LITERT_ASSIGN_OR_RETURN(auto x_type, op.Inputs()[0].RankedTensorType());
     return x_type.Layout().Rank() >= 1;
+  }
+  if (name == "odml.l2_clip") {
+    return ParseL2Clip(op).has_value();
   }
   if (name == "odml.cache_update") {
     if (PrefillCacheUpdateRingMode(op).has_value() ||
@@ -13284,6 +13378,99 @@ class TensorRtGraphBuilder {
     return SetOutputTensor(op.Outputs()[0], out);
   }
 
+  // odml.l2_clip(x[, scale][, tau]) = v * (thr / max(||v||_2, thr)) [* tau]
+  // where v = scale ? x * scale : x, computed in FP32 along the last axis so
+  // sum-of-squares never overflows 16-bit floats and zero vectors stay finite.
+  Expected<void> LowerCompositeL2Clip(const Op& op) {
+    const auto parsed = ParseL2Clip(op);
+    if (!parsed.has_value()) {
+      return Error(kLiteRtStatusErrorUnsupported,
+                   "Unsupported l2_clip composite");
+    }
+    auto get_fp32 = [&](const Tensor& tensor) -> Expected<nvinfer1::ITensor*> {
+      LITERT_ASSIGN_OR_RETURN(auto* exact, GetExactFp32Tensor(tensor));
+      if (exact != nullptr) return exact;
+      LITERT_ASSIGN_OR_RETURN(auto* t, GetTensor(tensor));
+      return AddCastTensor(t, nvinfer1::DataType::kFLOAT);
+    };
+
+    LITERT_ASSIGN_OR_RETURN(auto* v, get_fp32(op.Inputs()[0]));
+    if (parsed->scale_input >= 0) {
+      LITERT_ASSIGN_OR_RETURN(auto* scale,
+                              get_fp32(op.Inputs()[parsed->scale_input]));
+      LITERT_RETURN_IF_ERROR(MatchElementwiseRanks(v, scale));
+      auto* scaled = network_->addElementWise(
+          *v, *scale, nvinfer1::ElementWiseOperation::kPROD);
+      if (scaled == nullptr || scaled->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add l2_clip scale product");
+      }
+      v = scaled->getOutput(0);
+    }
+
+    const int rank = v->getDimensions().nbDims;
+    auto* sq_layer =
+        network_->addElementWise(*v, *v, nvinfer1::ElementWiseOperation::kPROD);
+    if (sq_layer == nullptr || sq_layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add l2_clip square");
+    }
+    auto* sum_layer = network_->addReduce(
+        *sq_layer->getOutput(0), nvinfer1::ReduceOperation::kSUM,
+        /*reduceAxes=*/1U << (rank - 1), /*keepDims=*/true);
+    if (sum_layer == nullptr || sum_layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add l2_clip sum of squares");
+    }
+    auto* norm_layer = network_->addUnary(*sum_layer->getOutput(0),
+                                          nvinfer1::UnaryOperation::kSQRT);
+    if (norm_layer == nullptr || norm_layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation, "Failed to add l2_clip sqrt");
+    }
+    nvinfer1::Dims one_dims{};
+    one_dims.nbDims = rank;
+    for (int i = 0; i < rank; ++i) {
+      one_dims.d[i] = 1;
+    }
+    const float threshold = parsed->threshold;
+    LITERT_ASSIGN_OR_RETURN(
+        auto* thr,
+        AddFloatConstant(absl::MakeConstSpan(&threshold, 1), one_dims,
+                         "l2_clip_threshold", nvinfer1::DataType::kFLOAT));
+    auto* denom_layer = network_->addElementWise(
+        *norm_layer->getOutput(0), *thr, nvinfer1::ElementWiseOperation::kMAX);
+    if (denom_layer == nullptr || denom_layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add l2_clip threshold max");
+    }
+    auto* factor_layer = network_->addElementWise(
+        *thr, *denom_layer->getOutput(0), nvinfer1::ElementWiseOperation::kDIV);
+    if (factor_layer == nullptr || factor_layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add l2_clip clip factor");
+    }
+    nvinfer1::ITensor* factor = factor_layer->getOutput(0);
+    if (parsed->tau_input >= 0) {
+      LITERT_ASSIGN_OR_RETURN(auto* tau,
+                              get_fp32(op.Inputs()[parsed->tau_input]));
+      LITERT_RETURN_IF_ERROR(MatchElementwiseRanks(factor, tau));
+      auto* tau_layer = network_->addElementWise(
+          *factor, *tau, nvinfer1::ElementWiseOperation::kPROD);
+      if (tau_layer == nullptr || tau_layer->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add l2_clip tau product");
+      }
+      factor = tau_layer->getOutput(0);
+    }
+    auto* out_layer = network_->addElementWise(
+        *v, *factor, nvinfer1::ElementWiseOperation::kPROD);
+    if (out_layer == nullptr || out_layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add l2_clip output product");
+    }
+    return SetOutputTensor(op.Outputs()[0], out_layer->getOutput(0));
+  }
+
   // odml.cache_update: quantize both updates and scatter them into their
   // The INT8 cache update as the cache write plugin: the step's rows
   // quantized and written into the cache's output buffer, which LiteRT-LM
@@ -20506,6 +20693,9 @@ class TensorRtGraphBuilder {
     }
     if (name == "odml.rms_norm") {
       return LowerCompositeRmsNorm(op);
+    }
+    if (name == "odml.l2_clip") {
+      return LowerCompositeL2Clip(op);
     }
     if (name == "odml.qkv_norm_rope") {
       return LowerCompositeQkvNormRope(op);

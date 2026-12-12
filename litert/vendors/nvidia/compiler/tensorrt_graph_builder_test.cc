@@ -9071,3 +9071,248 @@ TEST(TensorRtGraphBuilderTest, Int8PerChannelEmbeddingLookupGathersRows) {
   cudaFree(d_ids);
   cudaFree(d_out);
 }
+
+TEST(TensorRtGraphBuilderTest, L2ClipCompositeClipsAllThreeAritiesInFp32) {
+  auto run_case = [](int32_t t, int32_t h, int32_t d, float threshold,
+                     bool with_scale, bool with_tau,
+                     const std::vector<float>& x_vals,
+                     const std::vector<float>& scale_vals,
+                     const std::vector<float>& tau_vals, const char* fp16_mode,
+                     float tol) {
+    LiteRtModelT model;
+    auto& subgraph = model.EmplaceSubgraph();
+    auto& x = subgraph.EmplaceTensor();
+    x.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, t, h, d}));
+    x.SetName("x");
+    auto& y = subgraph.EmplaceTensor();
+    y.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, t, h, d}));
+    y.SetName("y");
+
+    auto& op = subgraph.EmplaceOp();
+    op.SetOpCode(kLiteRtOpCodeShloComposite);
+    tflite::StableHLOCompositeOptionsT composite;
+    composite.name = "odml.l2_clip";
+    flexbuffers::Builder attrs;
+    const auto map = attrs.StartMap();
+    attrs.Float("threshold", threshold);
+    attrs.EndMap(map);
+    attrs.Finish();
+    composite.composite_attributes = attrs.GetBuffer();
+    tflite::BuiltinOptions2Union opts;
+    opts.Set(std::move(composite));
+    litert::internal::SetTflOptions2(op, std::move(opts));
+
+    litert::internal::AttachInput(&x, op);
+    subgraph.Inputs().push_back(&x);
+    if (with_scale) {
+      auto& scale = subgraph.EmplaceTensor();
+      scale.SetType(
+          MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, 1, h, d}));
+      scale.SetName("scale");
+      SetWeightsFromUnownedBuffer(
+          scale.Weights(),
+          litert::BufferRef<uint8_t>(
+              reinterpret_cast<const uint8_t*>(scale_vals.data()),
+              scale_vals.size() * sizeof(float)));
+      litert::internal::AttachInput(&scale, op);
+    }
+    if (with_tau) {
+      auto& tau = subgraph.EmplaceTensor();
+      tau.SetType(
+          MakeRankedTensorType(kLiteRtElementTypeFloat32, {1, t, 1, 1}));
+      tau.SetName("tau");
+      litert::internal::AttachInput(&tau, op);
+      subgraph.Inputs().push_back(&tau);
+    }
+    litert::internal::AttachOutput(&y, op);
+    subgraph.Outputs().push_back(&y);
+
+    litert::compiler::Subgraph graph(LrtGetCompilerContext(), &subgraph);
+    ASSERT_TRUE(litert::nvidia::IsTensorRtOpSupported(graph.Ops()[0]));
+    ScopedTestEnv mode_env("LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS",
+                           fp16_mode);
+    auto built = litert::nvidia::BuildTensorRtEngine(graph);
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+
+    litert::nvidia::TensorRtLogger logger;
+    std::unique_ptr<nvinfer1::IRuntime> runtime(
+        nvinfer1::createInferRuntime(logger));
+    ASSERT_NE(runtime, nullptr);
+    std::unique_ptr<nvinfer1::ICudaEngine> engine(
+        runtime->deserializeCudaEngine(built->engine.data(),
+                                       built->engine.size()));
+    ASSERT_NE(engine, nullptr);
+    std::unique_ptr<nvinfer1::IExecutionContext> context(
+        engine->createExecutionContext());
+    ASSERT_NE(context, nullptr);
+
+    void* d_x = nullptr;
+    void* d_tau = nullptr;
+    void* d_y = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_x, x_vals.size() * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_x, x_vals.data(), x_vals.size() * sizeof(float),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_TRUE(context->setTensorAddress(built->input_names[0].c_str(), d_x));
+    if (with_tau) {
+      ASSERT_EQ(cudaMalloc(&d_tau, tau_vals.size() * sizeof(float)),
+                cudaSuccess);
+      ASSERT_EQ(
+          cudaMemcpy(d_tau, tau_vals.data(), tau_vals.size() * sizeof(float),
+                     cudaMemcpyHostToDevice),
+          cudaSuccess);
+      ASSERT_TRUE(
+          context->setTensorAddress(built->input_names[1].c_str(), d_tau));
+    }
+    ASSERT_EQ(cudaMalloc(&d_y, x_vals.size() * sizeof(float)), cudaSuccess);
+    ASSERT_TRUE(context->setTensorAddress(built->output_names[0].c_str(), d_y));
+
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+    ASSERT_TRUE(context->enqueueV3(stream));
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+    std::vector<float> got(x_vals.size(), -999.0f);
+    ASSERT_EQ(cudaMemcpy(got.data(), d_y, got.size() * sizeof(float),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+
+    for (int32_t ti = 0; ti < t; ++ti) {
+      const double tau_v = with_tau ? tau_vals[ti] : 1.0;
+      for (int32_t hi = 0; hi < h; ++hi) {
+        double sq = 0.0;
+        for (int32_t di = 0; di < d; ++di) {
+          const size_t idx = (static_cast<size_t>(ti) * h + hi) * d + di;
+          const double s =
+              with_scale ? scale_vals[static_cast<size_t>(hi) * d + di] : 1.0;
+          const double v = static_cast<double>(x_vals[idx]) * s;
+          sq += v * v;
+        }
+        const double norm = std::sqrt(sq);
+        const double factor =
+            (norm > threshold ? static_cast<double>(threshold) / norm : 1.0) *
+            tau_v;
+        for (int32_t di = 0; di < d; ++di) {
+          const size_t idx = (static_cast<size_t>(ti) * h + hi) * d + di;
+          const double s =
+              with_scale ? scale_vals[static_cast<size_t>(hi) * d + di] : 1.0;
+          const double expected = static_cast<double>(x_vals[idx]) * s * factor;
+          EXPECT_NEAR(got[idx], expected, tol)
+              << "t=" << ti << " h=" << hi << " d=" << di;
+        }
+      }
+    }
+
+    cudaStreamDestroy(stream);
+    cudaFree(d_x);
+    if (d_tau != nullptr) cudaFree(d_tau);
+    cudaFree(d_y);
+  };
+
+  // 1-input: zero row, below-threshold row, and large-magnitude row (> FP16
+  // sum-of-squares limit) under default BF16 mode.
+  {
+    constexpr int32_t kT = 3, kH = 2, kD = 16;
+    std::vector<float> x(kT * kH * kD, 0.0f);
+    for (int d = 0; d < kD; ++d) {
+      x[(0 * kH + 1) * kD + d] = 0.5f;    // norm = 2.0 <= 8.0
+      x[(1 * kH + 0) * kD + d] = 4.0f;    // norm = 16.0 -> clip by 0.5
+      x[(2 * kH + 1) * kD + d] = 200.0f;  // sq = 640000 > FP16 max
+    }
+    run_case(kT, kH, kD, 8.0f, /*with_scale=*/false, /*with_tau=*/false, x, {},
+             {}, "bf16", 0.05f);
+    run_case(kT, kH, kD, 8.0f, /*with_scale=*/false, /*with_tau=*/false, x, {},
+             {}, "0", 1e-4f);
+  }
+  // 2-input with constant scale [1, 1, H, D].
+  {
+    constexpr int32_t kT = 2, kH = 4, kD = 16;
+    std::vector<float> x(kT * kH * kD);
+    std::vector<float> scale(kH * kD);
+    for (size_t i = 0; i < x.size(); ++i) {
+      x[i] = static_cast<float>(static_cast<int>(i % 13) - 6) * 0.75f;
+    }
+    for (size_t i = 0; i < scale.size(); ++i) {
+      scale[i] = 0.5f + 0.1f * static_cast<float>(i % 7);
+    }
+    run_case(kT, kH, kD, 8.0f, /*with_scale=*/true, /*with_tau=*/false, x,
+             scale, {}, "0", 1e-4f);
+  }
+  // 3-input with constant scale [1, 1, H, D] and runtime tau [1, T, 1, 1].
+  {
+    constexpr int32_t kT = 3, kH = 4, kD = 16;
+    std::vector<float> x(kT * kH * kD);
+    std::vector<float> scale(kH * kD);
+    for (size_t i = 0; i < x.size(); ++i) {
+      x[i] = static_cast<float>(static_cast<int>(i % 17) - 8) * 1.5f;
+    }
+    for (size_t i = 0; i < scale.size(); ++i) {
+      scale[i] = 0.75f + 0.05f * static_cast<float>(i % 5);
+    }
+    const std::vector<float> tau = {1.0f, 1.25f, 0.75f};
+    run_case(kT, kH, kD, 22.6274166f, /*with_scale=*/true, /*with_tau=*/true, x,
+             scale, tau, "0", 1e-4f);
+  }
+}
+
+TEST(TensorRtGraphBuilderTest,
+     L2ClipCompositeRejectsUnknownAttrsAndAmbiguousShapes) {
+  auto is_supported = [](std::vector<int32_t> x_shape,
+                         std::optional<std::vector<int32_t>> extra_shape,
+                         auto fill_attrs) {
+    LiteRtModelT model;
+    auto& subgraph = model.EmplaceSubgraph();
+    auto& x = subgraph.EmplaceTensor();
+    x.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, x_shape));
+    auto& y = subgraph.EmplaceTensor();
+    y.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat32, x_shape));
+    auto& op = subgraph.EmplaceOp();
+    op.SetOpCode(kLiteRtOpCodeShloComposite);
+    tflite::StableHLOCompositeOptionsT composite;
+    composite.name = "odml.l2_clip";
+    flexbuffers::Builder attrs;
+    const auto map = attrs.StartMap();
+    fill_attrs(&attrs);
+    attrs.EndMap(map);
+    attrs.Finish();
+    composite.composite_attributes = attrs.GetBuffer();
+    tflite::BuiltinOptions2Union opts;
+    opts.Set(std::move(composite));
+    litert::internal::SetTflOptions2(op, std::move(opts));
+    litert::internal::AttachInput(&x, op);
+    subgraph.Inputs().push_back(&x);
+    if (extra_shape.has_value()) {
+      auto& extra = subgraph.EmplaceTensor();
+      extra.SetType(
+          MakeRankedTensorType(kLiteRtElementTypeFloat32, *extra_shape));
+      litert::internal::AttachInput(&extra, op);
+      subgraph.Inputs().push_back(&extra);
+    }
+    litert::internal::AttachOutput(&y, op);
+    subgraph.Outputs().push_back(&y);
+    litert::compiler::Subgraph graph(LrtGetCompilerContext(), &subgraph);
+    return litert::nvidia::IsTensorRtOpSupported(graph.Ops()[0]);
+  };
+
+  EXPECT_TRUE(is_supported(
+      {1, 2, 8, 128}, std::nullopt,
+      [](flexbuffers::Builder* b) { b->Float("threshold", 8.0f); }));
+  EXPECT_FALSE(
+      is_supported({1, 2, 8, 128}, std::nullopt, [](flexbuffers::Builder* b) {
+        b->Float("threshold", 8.0f);
+        b->Int("unknown_attr", 1);
+      }));
+  EXPECT_FALSE(is_supported(
+      {1, 2, 8, 128}, std::nullopt,
+      [](flexbuffers::Builder* b) { b->Float("threshold", 0.0f); }));
+  EXPECT_FALSE(
+      is_supported({1, 2, 8, 128}, std::nullopt, [](flexbuffers::Builder*) {}));
+  // [1, 1, 1, 1] extra matches both scale and tau when x is [1, 1, 1, 1].
+  EXPECT_FALSE(is_supported(
+      {1, 1, 1, 1}, std::vector<int32_t>{1, 1, 1, 1},
+      [](flexbuffers::Builder* b) { b->Float("threshold", 8.0f); }));
+  // Unrecognized extra shape.
+  EXPECT_FALSE(is_supported(
+      {1, 2, 8, 128}, std::vector<int32_t>{1, 2, 3, 4},
+      [](flexbuffers::Builder* b) { b->Float("threshold", 8.0f); }));
+}
