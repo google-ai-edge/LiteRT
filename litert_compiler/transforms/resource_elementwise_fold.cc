@@ -483,6 +483,19 @@ bool VisitUnaryFn(mlir::Operation* op, Visitor&& visitor) {
     visitor([](float x) { return std::tanh(x); });
   } else if (isa<LogisticOp>(op)) {
     visitor([](float x) { return 1.0f / (1.0f + std::exp(-x)); });
+  } else if (auto gelu = dyn_cast<GeluOp>(op)) {
+    if (gelu.getApproximate()) {
+      visitor([](float x) {
+        constexpr float kSqrt2OverPi = 0.7978845608028654f;
+        const float inner = kSqrt2OverPi * (x + 0.044715f * x * x * x);
+        return 0.5f * x * (1.0f + std::tanh(inner));
+      });
+    } else {
+      visitor([](float x) {
+        constexpr float kInvSqrt2 = 0.7071067811865475f;
+        return 0.5f * x * std::erfc(-x * kInvSqrt2);
+      });
+    }
   } else {
     return false;
   }
@@ -542,7 +555,7 @@ bool IsSupportedOp(mlir::Operation* op) {
   auto ignore = [](auto) {};
   return VisitUnaryFn(op, ignore) || VisitBinaryFn(op, ignore) ||
          VisitCompareFn(op, ignore) ||
-         isa<SelectOp, SelectV2Op, ConcatenationOp, CastOp>(op);
+         isa<SelectOp, SelectV2Op, ConcatenationOp, CastOp, SliceOp>(op);
 }
 
 template <typename Fn>
@@ -995,6 +1008,115 @@ std::optional<FoldPlan> PlanCast(CastOp /*op*/,
   return std::nullopt;
 }
 
+std::optional<FoldPlan> PlanSlice(SliceOp op,
+                                  llvm::ArrayRef<ConstantView> views,
+                                  mlir::ShapedType result_type) {
+  if (views.size() != 3) return std::nullopt;
+  const ConstantView& in = views[0];
+  const ConstantView& begin_view = views[1];
+  const ConstantView& size_view = views[2];
+
+  Type element_type = result_type.getElementType();
+  if (in.type.getElementType() != element_type ||
+      IsSubByteNonBool(element_type)) {
+    return std::nullopt;
+  }
+
+  llvm::ArrayRef<int64_t> in_shape = in.type.getShape();
+  llvm::ArrayRef<int64_t> out_shape = result_type.getShape();
+  const int64_t rank = in_shape.size();
+  if (static_cast<int64_t>(out_shape.size()) != rank) return std::nullopt;
+
+  auto is_index_tensor = [rank](const ConstantView& v) {
+    auto int_type = mlir::dyn_cast<IntegerType>(v.type.getElementType());
+    return v.type.getRank() == 1 && v.type.getNumElements() == rank &&
+           int_type && int_type.isSignless() &&
+           (int_type.getWidth() == 32 || int_type.getWidth() == 64);
+  };
+  if (!is_index_tensor(begin_view) || !is_index_tensor(size_view)) {
+    return std::nullopt;
+  }
+
+  SmallVector<int64_t> begins(rank);
+  for (int64_t d = 0; d < rank; ++d) {
+    const int64_t b = LoadSignedInt(begin_view, begin_view.splat ? 0 : d);
+    if (b < 0 || b > in_shape[d]) return std::nullopt;
+    int64_t s = LoadSignedInt(size_view, size_view.splat ? 0 : d);
+    if (s == -1) s = in_shape[d] - b;
+    if (s < 0 || s > in_shape[d] - b || s != out_shape[d]) {
+      return std::nullopt;
+    }
+    begins[d] = b;
+  }
+
+  const ConstantView* in_ptr = &in;
+  const int64_t element_bytes = in.element_bytes;
+  const int64_t out_elements = result_type.getNumElements();
+
+  FoldPlan plan;
+  plan.elementwise = false;
+  if (out_elements == 0) {
+    plan.compute = [](char*) {};
+    return plan;
+  }
+  if (in.splat) {
+    plan.compute = [=](char* out) {
+      for (int64_t i = 0; i < out_elements; ++i) {
+        std::memcpy(out + i * element_bytes, in_ptr->Data(), element_bytes);
+      }
+    };
+    return plan;
+  }
+  if (rank == 0) {
+    plan.compute = [=](char* out) {
+      std::memcpy(out, in_ptr->Data(), element_bytes);
+    };
+    return plan;
+  }
+
+  // Coalesce trailing dimensions that are copied in full (or the innermost
+  // slice dimension) into a single contiguous memcpy chunk.
+  int64_t split_dim = rank - 1;
+  while (split_dim > 0 && begins[split_dim] == 0 &&
+         out_shape[split_dim] == in_shape[split_dim]) {
+    --split_dim;
+  }
+  int64_t chunk_elems = 1;
+  for (int64_t d = split_dim; d < rank; ++d) chunk_elems *= out_shape[d];
+  const int64_t chunk_bytes = chunk_elems * element_bytes;
+
+  SmallVector<int64_t> in_strides(rank, 1);
+  for (int64_t d = rank - 2; d >= 0; --d) {
+    in_strides[d] = in_strides[d + 1] * in_shape[d + 1];
+  }
+  const int64_t inner_offset_elems = begins[split_dim] * in_strides[split_dim];
+  const int64_t outer_chunks = out_elements / chunk_elems;
+  SmallVector<int64_t> outer_shape(out_shape.begin(),
+                                   out_shape.begin() + split_dim);
+  SmallVector<int64_t> outer_begins(begins.begin(), begins.begin() + split_dim);
+  SmallVector<int64_t> outer_in_strides(in_strides.begin(),
+                                        in_strides.begin() + split_dim);
+
+  plan.compute = [=](char* out) {
+    const char* src = in_ptr->Data();
+    char* dst = out;
+    SmallVector<int64_t> coords(split_dim, 0);
+    for (int64_t c = 0; c < outer_chunks; ++c) {
+      int64_t src_elem = inner_offset_elems;
+      for (int64_t d = 0; d < split_dim; ++d) {
+        src_elem += (outer_begins[d] + coords[d]) * outer_in_strides[d];
+      }
+      std::memcpy(dst, src + src_elem * element_bytes, chunk_bytes);
+      dst += chunk_bytes;
+      for (int64_t d = split_dim - 1; d >= 0; --d) {
+        if (++coords[d] < outer_shape[d]) break;
+        coords[d] = 0;
+      }
+    }
+  };
+  return plan;
+}
+
 std::optional<FoldPlan> PlanFold(mlir::Operation* op,
                                  llvm::ArrayRef<ConstantView> views,
                                  mlir::ShapedType result_type) {
@@ -1020,6 +1142,9 @@ std::optional<FoldPlan> PlanFold(mlir::Operation* op,
   }
   if (auto cast_op = dyn_cast<CastOp>(op)) {
     return PlanCast(cast_op, views, result_type);
+  }
+  if (auto slice_op = dyn_cast<SliceOp>(op)) {
+    return PlanSlice(slice_op, views, result_type);
   }
   return std::nullopt;
 }
