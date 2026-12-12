@@ -84,9 +84,9 @@ def litert_workspace():
     # XNNPACK
     tf_http_archive(
         name = "XNNPACK",
-        sha256 = "ff6846e02e5074bd777f08ab8423e75d0e0377ced1f7bf676cb3747d666188b2",
-        strip_prefix = "XNNPACK-01764f044c3926d58dd61b51cbb6597539b689e6",
-        urls = tf_mirror_urls("https://github.com/google/XNNPACK/archive/01764f044c3926d58dd61b51cbb6597539b689e6.zip"),
+        sha256 = "0624bd9f4546f9cceb6aea8bb90079dcac0a00cad2610725a68847aa5d907cec",
+        strip_prefix = "XNNPACK-3d9b1d60035b59d6808abe82ca1ae5bfc05df5a0",
+        urls = tf_mirror_urls("https://github.com/google/XNNPACK/archive/3d9b1d60035b59d6808abe82ca1ae5bfc05df5a0.zip"),
     )
 
     # KleidiAI (XNNPACK dependency)
