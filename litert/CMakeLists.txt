@@ -96,6 +96,8 @@ option(LITERT_ENABLE_NPU "Enable NPU acceleration support" ON)
 option(LITERT_DISABLE_KLEIDIAI "Disable KleidiAI delegate when bundling host TFLite (default ON for Linux/macOS x86_64 hosts)" ${_litert_disable_kleidiai_default})
 option(LITERT_BUILD_SUPPORT_LIBS "Enable build for the support libraries" OFF)
 option(LITERT_ENABLE_UV_VENV "Enables uv virtual environment for the build" OFF)
+option(LITERT_USE_SYSTEM_PACKAGES "Prefer system-installed packages via find_package() before FetchContent" OFF)
+set(TFLITE_USE_SYSTEM_PACKAGES ${LITERT_USE_SYSTEM_PACKAGES} CACHE BOOL "Prefer system packages in TFLite" FORCE)
 
 set(LITERT_HOST_C_COMPILER "" CACHE FILEPATH "Host C compiler used for helper host-side tools (e.g. FlatBuffers flatc)")
 set(LITERT_HOST_CXX_COMPILER "" CACHE FILEPATH "Host C++ compiler used for helper host-side tools (e.g. FlatBuffers flatc)")
@@ -235,6 +237,9 @@ endif()
 # Add TFLite as a subdirectory
 if(EXISTS "${TFLITE_SOURCE_DIR}/CMakeLists.txt")
   add_subdirectory("${TFLITE_SOURCE_DIR}" "${TFLITE_BUILD_DIR}" EXCLUDE_FROM_ALL)
+  if(TFLITE_USE_SYSTEM_PACKAGES AND TFLITE_REGENERATE_FLATBUFFERS_SCHEMAS AND EXISTS "${CMAKE_BINARY_DIR}/generated_flatbuffers")
+    include_directories(BEFORE "${CMAKE_BINARY_DIR}/generated_flatbuffers")
+  endif()
   if(WIN32 AND TARGET tensorflow-lite)
     # simple_memory_arena_debug_dump.cc is the strong override of the
     # TFLITE_ATTRIBUTE_WEAK DumpArenaInfo() in simple_memory_arena.cc. PE/COFF
@@ -336,13 +341,27 @@ include_directories(${ml_drift_SOURCE_DIR})
 # qnn_flexbuffer_helpers) rather than transitively through tensorflow-lite.
 set(LITERT_FLATBUFFERS_DIR "${CMAKE_BINARY_DIR}/flatbuffers")
 set(LITERT_FLATBUFFERS_BUILD_DIR "${CMAKE_BINARY_DIR}/_deps/flatbuffers-build")
-find_package(flatbuffers QUIET
-    PATHS
-      ${LITERT_FLATBUFFERS_BUILD_DIR}
-      ${LITERT_FLATBUFFERS_DIR}/CMake
-      ${CMAKE_BINARY_DIR}/flatbuffers-flatc/lib/cmake/flatbuffers
-    NO_DEFAULT_PATH
-)
+if(NOT TARGET flatbuffers::flatbuffers AND LITERT_USE_SYSTEM_PACKAGES)
+  find_package(flatbuffers 24.3.25 CONFIG QUIET)
+  if(NOT flatbuffers_FOUND)
+    find_package(Flatbuffers 24.3.25 CONFIG QUIET)
+  endif()
+  if(NOT flatbuffers_FOUND AND NOT Flatbuffers_FOUND)
+    find_package(FlatBuffers 24.3.25 CONFIG QUIET)
+  endif()
+  if((flatbuffers_FOUND OR Flatbuffers_FOUND OR FlatBuffers_FOUND) AND TARGET flatbuffers::flatbuffers_shared AND NOT TARGET flatbuffers::flatbuffers)
+    add_library(flatbuffers::flatbuffers ALIAS flatbuffers::flatbuffers_shared)
+  endif()
+endif()
+if(NOT TARGET flatbuffers::flatbuffers)
+  find_package(flatbuffers QUIET
+      PATHS
+        ${LITERT_FLATBUFFERS_BUILD_DIR}
+        ${LITERT_FLATBUFFERS_DIR}/CMake
+        ${CMAKE_BINARY_DIR}/flatbuffers-flatc/lib/cmake/flatbuffers
+      NO_DEFAULT_PATH
+  )
+endif()
 
 if(NOT TARGET flatbuffers::flatbuffers)
   if(TARGET flatbuffers)
