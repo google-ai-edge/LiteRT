@@ -61,18 +61,19 @@ namespace litert::nvidia {
 // kernel for the KV heads, which reads each cache once
 // (LiteRtNvidiaLaunchGlobalAttentionHeads in trtllm/global_attention.h). Its
 // workspace is that of the 16-row launches such tokens used to take.
-// With `has_rel_bias`, `has_sink`, or `has_pos` (FP16 caches only, rows <= 16,
-// D in {128, 256, 512}, mutually exclusive with `new_keys`, `int8_cache`, and
-// `row_tokens`) the plugin accepts optional trailing inputs in fixed order
-// after `mask`:
-//   - `rel_bias` [1, H, rows, rel_len] in q's type (when `has_rel_bias`),
-//     indexed by `dist = pos[0] - j` when `0 <= dist < rel_len` (0 otherwise);
-//   - `sink` [1, H, rows, 1] in q's type (when `has_sink`), concatenated as a
-//     softmax sink logit before slicing off the sink probability;
-//   - `pos` [1] int32 (when `has_pos`), required when `has_rel_bias` or
-//     `window != 0` is set in this mode. With `window != 0` and `has_pos`,
-//     keys outside `[max(0, pos - window + 1), min(S, max(0, pos + 1)))` are
-//     skipped before reading the caches or bias table.
+// With `has_rel_bias`, `has_sink`, or `has_pos` (FP16 caches only, mutually
+// exclusive with `new_keys`, `int8_cache`, and `row_tokens`) the plugin
+// accepts optional trailing inputs in fixed order after `mask`:
+//   - Decode mode (`rows <= 16`, `D in {128, 256, 512}`, `pos` [1]):
+//     `rel_bias` [1, H, rows, rel_len], `sink` [1, H, rows, 1], `pos` [1].
+//   - Prefill tiled mode (`rows > 16` or `pos` [tokens] with `tokens > 1`,
+//     `D == 128`, `rows % tokens == 0`, 0 bytes workspace):
+//     `rel_bias` [1, tokens, H * (rows / tokens), rel_len],
+//     `sink` [1, H, rows, 1], `pos` [tokens] int32.
+//   In both modes `pos` is required when `has_rel_bias` or `window != 0` is
+//   set; with `window != 0`, keys outside
+//   `[max(0, pos[t] - window + 1), min(S, max(0, pos[t] + 1)))` are skipped
+//   before reading the caches or bias table.
 nvinfer1::IPluginV3* CreateDecodeAttentionPlugin(
     float fill, bool new_keys = false,
     const LiteRtNvidiaInt8CacheParams* int8_cache = nullptr, int32_t window = 0,

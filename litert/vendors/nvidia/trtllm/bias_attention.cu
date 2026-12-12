@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "litert/vendors/nvidia/trtllm/decode_attention.h"
+#include "litert/vendors/nvidia/trtllm/tiled_attention.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -806,6 +807,429 @@ cudaError_t LaunchBiasDepth(const T* q, const __half* k, const __half* v,
   }
 }
 
+__device__ __forceinline__ void Mma(float& d0, float& d1, float& d2, float& d3,
+                                    uint32_t a0, uint32_t a1, uint32_t a2,
+                                    uint32_t a3, uint32_t b0, uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+      : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void LoadMatrixX4(uint32_t& r0, uint32_t& r1,
+                                             uint32_t& r2, uint32_t& r3,
+                                             const void* shared_pointer) {
+  const uint32_t address =
+      static_cast<uint32_t>(__cvta_generic_to_shared(shared_pointer));
+  asm volatile(
+      "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+      : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+      : "r"(address));
+}
+
+__device__ __forceinline__ void LoadMatrixX4Trans(uint32_t& r0, uint32_t& r1,
+                                                  uint32_t& r2, uint32_t& r3,
+                                                  const void* shared_pointer) {
+  const uint32_t address =
+      static_cast<uint32_t>(__cvta_generic_to_shared(shared_pointer));
+  asm volatile(
+      "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+      : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+      : "r"(address));
+}
+
+__device__ __forceinline__ uint32_t PackHalves(float lo, float hi) {
+  const __half2 packed = __floats2half2_rn(lo, hi);
+  return *reinterpret_cast<const uint32_t*>(&packed);
+}
+
+__device__ __forceinline__ uint32_t PackBf16(float lo, float hi) {
+  const __nv_bfloat162 packed = __floats2bfloat162_rn(lo, hi);
+  return *reinterpret_cast<const uint32_t*>(&packed);
+}
+
+__device__ __forceinline__ uint32_t Bf16WordToHalfWord(uint32_t word) {
+  const float2 values =
+      __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&word));
+  return PackHalves(values.x, values.y);
+}
+
+template <typename T>
+struct IsBf16 {
+  static constexpr bool kValue = false;
+};
+template <>
+struct IsBf16<__nv_bfloat16> {
+  static constexpr bool kValue = true;
+};
+
+template <typename T>
+__device__ __forceinline__ int4 LoadQueryVector(const T* row, int vector) {
+  int4 loaded = reinterpret_cast<const int4*>(row)[vector];
+  if constexpr (IsBf16<T>::kValue) {
+    loaded.x = Bf16WordToHalfWord(loaded.x);
+    loaded.y = Bf16WordToHalfWord(loaded.y);
+    loaded.z = Bf16WordToHalfWord(loaded.z);
+    loaded.w = Bf16WordToHalfWord(loaded.w);
+  }
+  return loaded;
+}
+
+template <typename T>
+__device__ __forceinline__ uint32_t PackOutput(float lo, float hi) {
+  return IsBf16<T>::kValue ? PackBf16(lo, hi) : PackHalves(lo, hi);
+}
+
+constexpr int kPrefillD = 128;
+constexpr int kPrefillTile = 16;
+constexpr int kPrefillBlockRows = 64;
+constexpr int kPrefillThreads = 128;
+constexpr int kPrefillRowBytes = kPrefillD * 2 + 16;  // 272 B (17 x 16B)
+constexpr int kPrefillRowVecs = kPrefillRowBytes / 16;
+constexpr int kPrefillDataVecs = kPrefillD / 8;       // 16 x 16B
+
+// Single-pass FlashAttention-style tiled prefill kernel for depth 128 over
+// FP16 KV caches with optional relative-position bias, softmax sink logit,
+// per-token positions, and dynamic sliding window.
+// - 4 warps (128 threads), 1 warp per 16 query rows -> 64 query rows / CTA.
+// - Uses mma.sync.aligned.m16n8k16 with FP32 accumulation for both Q@K^T and
+//   P@V, in-register online softmax, static shared memory (~26.8 KiB), and
+//   0 bytes of workspace.
+template <typename T>
+__global__ void __launch_bounds__(kPrefillThreads, 2)
+    PrefillBiasAttention128Kernel(const T* __restrict__ q,
+                                  const __half* __restrict__ k,
+                                  const __half* __restrict__ v,
+                                  const bool* __restrict__ mask, int tokens,
+                                  int heads, int rows, int seq,
+                                  const T* __restrict__ rel_bias, int rel_len,
+                                  const T* __restrict__ sink,
+                                  const int32_t* __restrict__ pos_ptr,
+                                  int window, T* __restrict__ out) {
+  __shared__ uint4 q_s_vec[kPrefillBlockRows * kPrefillRowVecs];
+  __shared__ uint4 k_s_vec[kPrefillTile * kPrefillRowVecs];
+  __shared__ uint4 v_s_vec[kPrefillTile * kPrefillRowVecs];
+  __shared__ uint8_t mask_s[kPrefillBlockRows * kPrefillTile];
+  __shared__ int32_t pos_s[kPrefillBlockRows];
+
+  unsigned char* const q_s = reinterpret_cast<unsigned char*>(q_s_vec);
+  unsigned char* const k_s = reinterpret_cast<unsigned char*>(k_s_vec);
+  unsigned char* const v_s = reinterpret_cast<unsigned char*>(v_s_vec);
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g_lane = lane >> 2;
+  const int t_lane = lane & 3;
+
+  const int head = blockIdx.y;
+  const int r0 = blockIdx.x * kPrefillBlockRows;
+  const int group = rows / tokens;
+  const int num_q_heads = heads * group;
+
+  const T* const q_head =
+      q + static_cast<size_t>(head) * rows * kPrefillD;
+  const __half* const k_head =
+      k + static_cast<size_t>(head) * seq * kPrefillD;
+  const __half* const v_head =
+      v + static_cast<size_t>(head) * seq * kPrefillD;
+  T* const out_head =
+      out + static_cast<size_t>(head) * rows * kPrefillD;
+
+#pragma unroll
+  for (int i = 0; i < (kPrefillBlockRows * kPrefillDataVecs) / kPrefillThreads;
+       ++i) {
+    const int idx = tid + i * kPrefillThreads;
+    const int r_local = idx / kPrefillDataVecs;
+    const int v_idx = idx % kPrefillDataVecs;
+    const int row = r0 + r_local;
+    const int4 vec = row < rows
+                         ? LoadQueryVector<T>(
+                               q_head + static_cast<size_t>(row) * kPrefillD,
+                               v_idx)
+                         : make_int4(0, 0, 0, 0);
+    *reinterpret_cast<int4*>(q_s + r_local * kPrefillRowBytes + v_idx * 16) =
+        vec;
+  }
+
+  if (tid < kPrefillBlockRows) {
+    const int row = r0 + tid;
+    const int tok = row < rows ? (row % tokens) : 0;
+    pos_s[tid] = (pos_ptr != nullptr && row < rows) ? pos_ptr[tok] : 0;
+  }
+  __syncthreads();
+
+  int k_tile_begin = 0;
+  int k_tile_end = (seq + kPrefillTile - 1) / kPrefillTile;
+  if (pos_ptr != nullptr && window > 0) {
+    int lo = seq;
+    int hi = 0;
+    const int valid_rows = min(kPrefillBlockRows, rows - r0);
+    for (int r = 0; r < valid_rows; ++r) {
+      const int p = pos_s[r];
+      const int rs = max(0, p - window + 1);
+      const int re = min(seq, max(0, p + 1));
+      if (rs < re) {
+        lo = min(lo, rs);
+        hi = max(hi, re);
+      }
+    }
+    if (lo < hi) {
+      k_tile_begin = lo / kPrefillTile;
+      k_tile_end = (hi + kPrefillTile - 1) / kPrefillTile;
+    } else {
+      k_tile_begin = k_tile_end;
+    }
+  }
+
+  const int a_row = (lane & 7) + ((lane >> 3) & 1) * 8;
+  const int a_col = (lane >> 4) * 8;
+  const unsigned char* const query_lane =
+      q_s + (warp * 16 + a_row) * kPrefillRowBytes + a_col * 2;
+  const unsigned char* const key_lane =
+      k_s + ((lane & 7) + (lane >> 4) * 8) * kPrefillRowBytes +
+      (((lane >> 3) & 1) * 8) * 2;
+  const unsigned char* const value_lane =
+      v_s + ((lane & 7) + ((lane >> 3) & 1) * 8) * kPrefillRowBytes +
+      ((lane >> 4) * 8) * 2;
+
+  const int r_lo = warp * 16 + g_lane;
+  const int r_hi = r_lo + 8;
+  const int abs_r_lo = r0 + r_lo;
+  const int abs_r_hi = r0 + r_hi;
+  const int pos_lo = pos_s[r_lo];
+  const int pos_hi = pos_s[r_hi];
+  const T* const rb_lo =
+      (rel_bias != nullptr && abs_r_lo < rows)
+          ? rel_bias +
+                (static_cast<size_t>(abs_r_lo % tokens) * num_q_heads +
+                 (head * group + abs_r_lo / tokens)) *
+                    rel_len
+          : nullptr;
+  const T* const rb_hi =
+      (rel_bias != nullptr && abs_r_hi < rows)
+          ? rel_bias +
+                (static_cast<size_t>(abs_r_hi % tokens) * num_q_heads +
+                 (head * group + abs_r_hi / tokens)) *
+                    rel_len
+          : nullptr;
+
+  float acc[kPrefillD / 8][4];
+#pragma unroll
+  for (int ns = 0; ns < kPrefillD / 8; ++ns) {
+    acc[ns][0] = acc[ns][1] = acc[ns][2] = acc[ns][3] = 0.0f;
+  }
+  float m_lo = -INFINITY;
+  float m_hi = -INFINITY;
+  float l_lo = 0.0f;
+  float l_hi = 0.0f;
+
+  const int mask_r_local = tid >> 1;
+  const int mask_k_base = (tid & 1) * 8;
+  const int mask_abs_row = r0 + mask_r_local;
+  const int mask_tok = mask_abs_row < rows ? (mask_abs_row % tokens) : 0;
+  const int mask_pos = pos_s[mask_r_local];
+
+  for (int tile = k_tile_begin; tile < k_tile_end; ++tile) {
+    const int j0 = tile * kPrefillTile;
+
+    bool any_vis = false;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int kk = mask_k_base + e;
+      const int j = j0 + kk;
+      bool keep = (mask_abs_row < rows) && (j < seq);
+      if (keep && pos_ptr != nullptr && window > 0) {
+        const int dist = mask_pos - j;
+        if (dist < 0 || dist >= window) {
+          keep = false;
+        }
+      }
+      if (keep && mask != nullptr) {
+        keep = mask[static_cast<size_t>(mask_tok) * seq + j];
+      }
+      mask_s[mask_r_local * kPrefillTile + kk] = keep ? 1u : 0u;
+      any_vis |= keep;
+    }
+    if (!__syncthreads_or(any_vis ? 1 : 0)) {
+      continue;
+    }
+
+#pragma unroll
+    for (int i = 0; i < (kPrefillTile * kPrefillDataVecs) / kPrefillThreads;
+         ++i) {
+      const int idx = tid + i * kPrefillThreads;
+      const int kk = idx / kPrefillDataVecs;
+      const int v_idx = idx % kPrefillDataVecs;
+      const int key = j0 + kk;
+      const int4 kv = key < seq
+                          ? reinterpret_cast<const int4*>(
+                                k_head + static_cast<size_t>(key) * kPrefillD)
+                                [v_idx]
+                          : make_int4(0, 0, 0, 0);
+      const int4 vv = key < seq
+                          ? reinterpret_cast<const int4*>(
+                                v_head + static_cast<size_t>(key) * kPrefillD)
+                                [v_idx]
+                          : make_int4(0, 0, 0, 0);
+      *reinterpret_cast<int4*>(k_s + kk * kPrefillRowBytes + v_idx * 16) = kv;
+      *reinterpret_cast<int4*>(v_s + kk * kPrefillRowBytes + v_idx * 16) = vv;
+    }
+    __syncthreads();
+
+    float sc[2][4];
+    sc[0][0] = sc[0][1] = sc[0][2] = sc[0][3] = 0.0f;
+    sc[1][0] = sc[1][1] = sc[1][2] = sc[1][3] = 0.0f;
+#pragma unroll
+    for (int s = 0; s < kPrefillD / 16; ++s) {
+      uint32_t a[4], b[4];
+      LoadMatrixX4(a[0], a[1], a[2], a[3], query_lane + s * 32);
+      LoadMatrixX4(b[0], b[1], b[2], b[3], key_lane + s * 32);
+      Mma(sc[0][0], sc[0][1], sc[0][2], sc[0][3], a[0], a[1], a[2], a[3], b[0],
+          b[1]);
+      Mma(sc[1][0], sc[1][1], sc[1][2], sc[1][3], a[0], a[1], a[2], a[3], b[2],
+          b[3]);
+    }
+
+    const int k0 = 2 * t_lane;
+    const int k1 = k0 + 1;
+    const int k2 = 8 + k0;
+    const int k3 = k2 + 1;
+    auto mask_and_bias = [&](float val, int r_local, int kk, int p_val,
+                             const T* rb) -> float {
+      if (mask_s[r_local * kPrefillTile + kk] == 0u) {
+        return -INFINITY;
+      }
+      if (rb != nullptr && pos_ptr != nullptr) {
+        const int dist = p_val - (j0 + kk);
+        if (dist >= 0 && dist < rel_len) {
+          val += ToFloat(rb[dist]);
+        }
+      }
+      return val;
+    };
+
+    const float s_lo0 = mask_and_bias(sc[0][0], r_lo, k0, pos_lo, rb_lo);
+    const float s_lo1 = mask_and_bias(sc[0][1], r_lo, k1, pos_lo, rb_lo);
+    const float s_lo2 = mask_and_bias(sc[1][0], r_lo, k2, pos_lo, rb_lo);
+    const float s_lo3 = mask_and_bias(sc[1][1], r_lo, k3, pos_lo, rb_lo);
+
+    const float s_hi0 = mask_and_bias(sc[0][2], r_hi, k0, pos_hi, rb_hi);
+    const float s_hi1 = mask_and_bias(sc[0][3], r_hi, k1, pos_hi, rb_hi);
+    const float s_hi2 = mask_and_bias(sc[1][2], r_hi, k2, pos_hi, rb_hi);
+    const float s_hi3 = mask_and_bias(sc[1][3], r_hi, k3, pos_hi, rb_hi);
+
+    float tmax_lo = fmaxf(fmaxf(s_lo0, s_lo1), fmaxf(s_lo2, s_lo3));
+    tmax_lo = fmaxf(tmax_lo, __shfl_xor_sync(0xffffffffu, tmax_lo, 1));
+    tmax_lo = fmaxf(tmax_lo, __shfl_xor_sync(0xffffffffu, tmax_lo, 2));
+
+    float tmax_hi = fmaxf(fmaxf(s_hi0, s_hi1), fmaxf(s_hi2, s_hi3));
+    tmax_hi = fmaxf(tmax_hi, __shfl_xor_sync(0xffffffffu, tmax_hi, 1));
+    tmax_hi = fmaxf(tmax_hi, __shfl_xor_sync(0xffffffffu, tmax_hi, 2));
+
+    const float new_m_lo = fmaxf(m_lo, tmax_lo);
+    const float new_m_hi = fmaxf(m_hi, tmax_hi);
+    const float scale_lo =
+        (m_lo > -INFINITY && new_m_lo > m_lo) ? __expf(m_lo - new_m_lo) : 1.0f;
+    const float scale_hi =
+        (m_hi > -INFINITY && new_m_hi > m_hi) ? __expf(m_hi - new_m_hi) : 1.0f;
+
+    const float p_lo0 = s_lo0 > -INFINITY ? __expf(s_lo0 - new_m_lo) : 0.0f;
+    const float p_lo1 = s_lo1 > -INFINITY ? __expf(s_lo1 - new_m_lo) : 0.0f;
+    const float p_lo2 = s_lo2 > -INFINITY ? __expf(s_lo2 - new_m_lo) : 0.0f;
+    const float p_lo3 = s_lo3 > -INFINITY ? __expf(s_lo3 - new_m_lo) : 0.0f;
+
+    const float p_hi0 = s_hi0 > -INFINITY ? __expf(s_hi0 - new_m_hi) : 0.0f;
+    const float p_hi1 = s_hi1 > -INFINITY ? __expf(s_hi1 - new_m_hi) : 0.0f;
+    const float p_hi2 = s_hi2 > -INFINITY ? __expf(s_hi2 - new_m_hi) : 0.0f;
+    const float p_hi3 = s_hi3 > -INFINITY ? __expf(s_hi3 - new_m_hi) : 0.0f;
+
+    float tsum_lo = (p_lo0 + p_lo1) + (p_lo2 + p_lo3);
+    tsum_lo += __shfl_xor_sync(0xffffffffu, tsum_lo, 1);
+    tsum_lo += __shfl_xor_sync(0xffffffffu, tsum_lo, 2);
+
+    float tsum_hi = (p_hi0 + p_hi1) + (p_hi2 + p_hi3);
+    tsum_hi += __shfl_xor_sync(0xffffffffu, tsum_hi, 1);
+    tsum_hi += __shfl_xor_sync(0xffffffffu, tsum_hi, 2);
+
+    m_lo = new_m_lo;
+    m_hi = new_m_hi;
+    l_lo = l_lo * scale_lo + tsum_lo;
+    l_hi = l_hi * scale_hi + tsum_hi;
+
+    if (scale_lo != 1.0f) {
+#pragma unroll
+      for (int ns = 0; ns < kPrefillD / 8; ++ns) {
+        acc[ns][0] *= scale_lo;
+        acc[ns][1] *= scale_lo;
+      }
+    }
+    if (scale_hi != 1.0f) {
+#pragma unroll
+      for (int ns = 0; ns < kPrefillD / 8; ++ns) {
+        acc[ns][2] *= scale_hi;
+        acc[ns][3] *= scale_hi;
+      }
+    }
+
+    const uint32_t a0 = PackHalves(p_lo0, p_lo1);
+    const uint32_t a1 = PackHalves(p_hi0, p_hi1);
+    const uint32_t a2 = PackHalves(p_lo2, p_lo3);
+    const uint32_t a3 = PackHalves(p_hi2, p_hi3);
+#pragma unroll
+    for (int ns = 0; ns < kPrefillD / 8; ns += 2) {
+      uint32_t b[4];
+      LoadMatrixX4Trans(b[0], b[1], b[2], b[3], value_lane + ns * 16);
+      Mma(acc[ns][0], acc[ns][1], acc[ns][2], acc[ns][3], a0, a1, a2, a3, b[0],
+          b[1]);
+      Mma(acc[ns + 1][0], acc[ns + 1][1], acc[ns + 1][2], acc[ns + 1][3], a0,
+          a1, a2, a3, b[2], b[3]);
+    }
+    __syncthreads();
+  }
+
+  auto finalize = [&](float m, float l, int abs_r) -> float {
+    if (abs_r >= rows) {
+      return 0.0f;
+    }
+    float scale_acc = 1.0f;
+    if (sink != nullptr) {
+      const float sv = ToFloat(sink[static_cast<size_t>(head) * rows + abs_r]);
+      const float m_new = fmaxf(m, sv);
+      if (m_new > -INFINITY) {
+        scale_acc = (m > -INFINITY) ? __expf(m - m_new) : 0.0f;
+        l = l * scale_acc + __expf(sv - m_new);
+      }
+    }
+    return l > 0.0f ? (scale_acc / l) : 0.0f;
+  };
+
+  const float inv_lo = finalize(m_lo, l_lo, abs_r_lo);
+  const float inv_hi = finalize(m_hi, l_hi, abs_r_hi);
+
+  if (abs_r_lo < rows) {
+    uint32_t* const dst =
+        reinterpret_cast<uint32_t*>(out_head +
+                                    static_cast<size_t>(abs_r_lo) * kPrefillD) +
+        t_lane;
+#pragma unroll
+    for (int ns = 0; ns < kPrefillD / 8; ++ns) {
+      dst[ns * 4] = PackOutput<T>(acc[ns][0] * inv_lo, acc[ns][1] * inv_lo);
+    }
+  }
+  if (abs_r_hi < rows) {
+    uint32_t* const dst =
+        reinterpret_cast<uint32_t*>(out_head +
+                                    static_cast<size_t>(abs_r_hi) * kPrefillD) +
+        t_lane;
+#pragma unroll
+    for (int ns = 0; ns < kPrefillD / 8; ++ns) {
+      dst[ns * 4] = PackOutput<T>(acc[ns][2] * inv_hi, acc[ns][3] * inv_hi);
+    }
+  }
+}
+
 }  // namespace
 
 extern "C" void LiteRtNvidiaWarmupDecodeAttentionBias() {
@@ -819,6 +1243,8 @@ extern "C" void LiteRtNvidiaWarmupDecodeAttentionBias() {
   cudaFuncAttributes attrs{};
   static_cast<void>(cudaFuncGetAttributes(
       &attrs, DecodeAttentionBiasPartial<__nv_bfloat16, 128, 4>));
+  static_cast<void>(cudaFuncGetAttributes(
+      &attrs, PrefillBiasAttention128Kernel<__nv_bfloat16>));
   if (relaxed) {
     static_cast<void>(cudaThreadExchangeStreamCaptureMode(&mode));
   }
@@ -867,4 +1293,63 @@ extern "C" cudaError_t LiteRtNvidiaLaunchDecodeAttentionWithBias(
       fill, static_cast<const __half*>(rel_bias), rel_len,
       static_cast<const __half*>(sink), pos, window, static_cast<__half*>(out),
       workspace, stream);
+}
+
+extern "C" bool LiteRtNvidiaPrefillBiasAttentionSupports(
+    int32_t heads, int32_t rows, int32_t mask_rows, int32_t depth,
+    int32_t seq) {
+  return heads > 0 && rows > 0 && mask_rows > 0 && rows % mask_rows == 0 &&
+         depth == kPrefillD && seq > 0;
+}
+
+extern "C" cudaError_t LiteRtNvidiaLaunchPrefillBiasAttention(
+    const void* q, bool q_bf16, const void* k, const void* v,
+    const bool* mask, int32_t mask_rows, int32_t heads, int32_t rows,
+    int32_t seq, int32_t depth, float fill,
+    const LiteRtNvidiaPrefillBiasParams* bias, void* out,
+    cudaStream_t stream) {
+  static_cast<void>(fill);
+  if (!LiteRtNvidiaPrefillBiasAttentionSupports(heads, rows, mask_rows, depth,
+                                                seq) ||
+      q == nullptr || k == nullptr || v == nullptr || out == nullptr) {
+    return cudaErrorInvalidValue;
+  }
+  const void* rel_bias = nullptr;
+  int32_t rel_len = 0;
+  const void* sink = nullptr;
+  const int32_t* pos = nullptr;
+  int32_t window = 0;
+  if (bias != nullptr) {
+    rel_bias = bias->rel_bias;
+    rel_len = bias->rel_len;
+    sink = bias->sink;
+    pos = bias->pos;
+    window = bias->window;
+    if (rel_len < 0 || window < 0 ||
+        (rel_bias != nullptr && (rel_len <= 0 || pos == nullptr)) ||
+        (rel_bias == nullptr && rel_len != 0) ||
+        (window > 0 && pos == nullptr)) {
+      return cudaErrorInvalidValue;
+    }
+  }
+  const int num_blocks = (rows + kPrefillBlockRows - 1) / kPrefillBlockRows;
+  if (q_bf16) {
+    PrefillBiasAttention128Kernel<__nv_bfloat16>
+        <<<dim3(num_blocks, heads), kPrefillThreads, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(q),
+            static_cast<const __half*>(k), static_cast<const __half*>(v), mask,
+            mask_rows, heads, rows, seq,
+            static_cast<const __nv_bfloat16*>(rel_bias), rel_len,
+            static_cast<const __nv_bfloat16*>(sink), pos, window,
+            static_cast<__nv_bfloat16*>(out));
+    return cudaGetLastError();
+  }
+  PrefillBiasAttention128Kernel<__half>
+      <<<dim3(num_blocks, heads), kPrefillThreads, 0, stream>>>(
+          static_cast<const __half*>(q), static_cast<const __half*>(k),
+          static_cast<const __half*>(v), mask, mask_rows, heads, rows, seq,
+          static_cast<const __half*>(rel_bias), rel_len,
+          static_cast<const __half*>(sink), pos, window,
+          static_cast<__half*>(out));
+  return cudaGetLastError();
 }

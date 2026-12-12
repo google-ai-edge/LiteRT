@@ -81,6 +81,18 @@ bool BiasMode(bool has_rel_bias, bool has_sink, bool has_pos) {
   return has_rel_bias || has_sink || has_pos;
 }
 
+bool IsPrefillBiasMode(const nvinfer1::Dims& q, const nvinfer1::Dims& mask,
+                       const nvinfer1::Dims* pos_dims, bool has_rel_bias,
+                       bool has_sink, bool has_pos) {
+  if (!BiasMode(has_rel_bias, has_sink, has_pos)) return false;
+  if (q.d[2] > kMaxRows) return true;
+  if (has_pos && pos_dims != nullptr && pos_dims->nbDims == 1 &&
+      pos_dims->d[0] > 1) {
+    return true;
+  }
+  return mask.nbDims == 4 && mask.d[2] > 1 && mask.d[2] != q.d[2];
+}
+
 int32_t RelBiasInputIndex(bool has_rel_bias) { return has_rel_bias ? 4 : -1; }
 
 int32_t SinkInputIndex(bool has_rel_bias, bool has_sink) {
@@ -237,10 +249,12 @@ bool ValidDescriptors(const nvinfer1::PluginTensorDesc* inputs,
       return false;
     }
     if ((!bias_mode && window != 0 && i == 4) || (bias_mode && i == pos_idx)) {
-      // The window start (INT8 mode) or current decode position (bias mode):
-      // an int32 [1] device tensor.
+      // INT8 window start: int32 [1]. Bias mode pos: int32 [1] (decode) or
+      // int32 [tokens] (prefill); exact length validated below.
       if (inputs[i].type != nvinfer1::DataType::kINT32 ||
-          inputs[i].dims.nbDims != 1 || inputs[i].dims.d[0] != 1) {
+          inputs[i].dims.nbDims != 1 || inputs[i].dims.d[0] <= 0 ||
+          inputs[i].dims.d[0] > std::numeric_limits<int32_t>::max() ||
+          (!bias_mode && inputs[i].dims.d[0] != 1)) {
         return false;
       }
       continue;
@@ -284,8 +298,46 @@ bool ValidDescriptors(const nvinfer1::PluginTensorDesc* inputs,
     return false;
   }
   if (bias_mode) {
-    if (mask.d[3] != k.d[2] || q.d[2] > kMaxRows || !SupportedDepth(q.d[3]) ||
+    if (mask.d[3] != k.d[2]) {
+      return false;
+    }
+    const nvinfer1::Dims* pos_dims = has_pos ? &inputs[pos_idx].dims : nullptr;
+    const bool prefill_bias =
+        IsPrefillBiasMode(q, mask, pos_dims, has_rel_bias, has_sink, has_pos);
+    if (prefill_bias) {
+      if (!LiteRtNvidiaPrefillBiasAttentionSupports(
+              static_cast<int32_t>(q.d[1]), static_cast<int32_t>(q.d[2]),
+              static_cast<int32_t>(mask.d[2]), static_cast<int32_t>(q.d[3]),
+              static_cast<int32_t>(k.d[2]))) {
+        return false;
+      }
+      if (has_pos && inputs[pos_idx].dims.d[0] != mask.d[2]) {
+        return false;
+      }
+      if (has_rel_bias) {
+        const auto& rel = inputs[RelBiasInputIndex(has_rel_bias)];
+        const int64_t group = q.d[2] / mask.d[2];
+        if (rel.type != inputs[0].type || rel.dims.d[0] != 1 ||
+            rel.dims.d[1] != mask.d[2] || rel.dims.d[2] != q.d[1] * group ||
+            rel.dims.d[3] <= 0) {
+          return false;
+        }
+      }
+      if (has_sink) {
+        const auto& sink = inputs[SinkInputIndex(has_rel_bias, has_sink)];
+        if (sink.type != inputs[0].type || sink.dims.d[0] != 1 ||
+            sink.dims.d[1] != q.d[1] || sink.dims.d[2] != q.d[2] ||
+            sink.dims.d[3] != 1) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (q.d[2] > kMaxRows || !SupportedDepth(q.d[3]) ||
         (mask.d[2] != 1 && mask.d[2] != q.d[2])) {
+      return false;
+    }
+    if (has_pos && inputs[pos_idx].dims.d[0] != 1) {
       return false;
     }
     if (has_rel_bias) {
@@ -531,6 +583,14 @@ class DecodeAttentionPlugin final : public nvinfer1::IPluginV3,
     const auto& q = inputs[0].max;
     const auto& k = inputs[1].max;
     if (IsBiasMode()) {
+      const int32_t pos_idx =
+          PosInputIndex(has_rel_bias_ != 0, has_sink_ != 0, has_pos_ != 0);
+      const nvinfer1::Dims* pos_dims =
+          pos_idx >= 0 ? &inputs[pos_idx].max : nullptr;
+      if (IsPrefillBiasMode(q, inputs[3].max, pos_dims, has_rel_bias_ != 0,
+                            has_sink_ != 0, has_pos_ != 0)) {
+        return 0;
+      }
       return LiteRtNvidiaDecodeAttentionWorkspaceBytes(
           static_cast<int32_t>(q.d[1]), static_cast<int32_t>(q.d[2]),
           static_cast<int32_t>(k.d[2]), static_cast<int32_t>(q.d[3]));
@@ -579,8 +639,16 @@ class DecodeAttentionPlugin final : public nvinfer1::IPluginV3,
     if (!ValidDescriptors(input_desc, output_desc, new_keys_ != 0, int8_cache_,
                           window_, row_tokens_, has_rel_bias_ != 0,
                           has_sink_ != 0, has_pos_ != 0) ||
-        inputs == nullptr || outputs == nullptr || outputs[0] == nullptr ||
-        workspace == nullptr) {
+        inputs == nullptr || outputs == nullptr || outputs[0] == nullptr) {
+      return 1;
+    }
+    const int32_t pos_idx =
+        PosInputIndex(has_rel_bias_ != 0, has_sink_ != 0, has_pos_ != 0);
+    const bool prefill_bias =
+        IsPrefillBiasMode(input_desc[0].dims, input_desc[3].dims,
+                          pos_idx >= 0 ? &input_desc[pos_idx].dims : nullptr,
+                          has_rel_bias_ != 0, has_sink_ != 0, has_pos_ != 0);
+    if (!prefill_bias && workspace == nullptr) {
       return 1;
     }
     for (int i = 0; i < InputCount(); ++i) {
@@ -601,24 +669,41 @@ class DecodeAttentionPlugin final : public nvinfer1::IPluginV3,
       const int32_t rel_idx = RelBiasInputIndex(has_rel_bias_ != 0);
       const int32_t sink_idx =
           SinkInputIndex(has_rel_bias_ != 0, has_sink_ != 0);
-      const int32_t pos_idx =
-          PosInputIndex(has_rel_bias_ != 0, has_sink_ != 0, has_pos_ != 0);
-      LiteRtNvidiaDecodeAttentionBiasParams bias = {};
-      if (rel_idx >= 0) {
-        bias.rel_bias = inputs[rel_idx];
-        bias.rel_len = static_cast<int32_t>(input_desc[rel_idx].dims.d[3]);
+      if (prefill_bias) {
+        LiteRtNvidiaPrefillBiasParams bias = {};
+        if (rel_idx >= 0) {
+          bias.rel_bias = inputs[rel_idx];
+          bias.rel_len = static_cast<int32_t>(input_desc[rel_idx].dims.d[3]);
+        }
+        if (sink_idx >= 0) {
+          bias.sink = inputs[sink_idx];
+        }
+        if (pos_idx >= 0) {
+          bias.pos = static_cast<const int32_t*>(inputs[pos_idx]);
+        }
+        bias.window = window_;
+        status = LiteRtNvidiaLaunchPrefillBiasAttention(
+            inputs[0], q_bf16, inputs[1], inputs[2],
+            static_cast<const bool*>(inputs[3]), mask_rows, heads, rows, seq,
+            depth, fill_, &bias, outputs[0], stream);
+      } else {
+        LiteRtNvidiaDecodeAttentionBiasParams bias = {};
+        if (rel_idx >= 0) {
+          bias.rel_bias = inputs[rel_idx];
+          bias.rel_len = static_cast<int32_t>(input_desc[rel_idx].dims.d[3]);
+        }
+        if (sink_idx >= 0) {
+          bias.sink = inputs[sink_idx];
+        }
+        if (pos_idx >= 0) {
+          bias.pos = static_cast<const int32_t*>(inputs[pos_idx]);
+        }
+        bias.window = window_;
+        status = LiteRtNvidiaLaunchDecodeAttentionWithBias(
+            inputs[0], q_bf16, inputs[1], inputs[2],
+            static_cast<const bool*>(inputs[3]), mask_rows, heads, rows, seq,
+            depth, fill_, &bias, outputs[0], workspace, stream);
       }
-      if (sink_idx >= 0) {
-        bias.sink = inputs[sink_idx];
-      }
-      if (pos_idx >= 0) {
-        bias.pos = static_cast<const int32_t*>(inputs[pos_idx]);
-      }
-      bias.window = window_;
-      status = LiteRtNvidiaLaunchDecodeAttentionWithBias(
-          inputs[0], q_bf16, inputs[1], inputs[2],
-          static_cast<const bool*>(inputs[3]), mask_rows, heads, rows, seq,
-          depth, fill_, &bias, outputs[0], workspace, stream);
     } else if (new_keys_ != 0) {
       const LiteRtNvidiaAttentionShape shape =
           NewKeysShape(q, k, mask, input_desc[4].dims);
