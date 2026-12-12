@@ -17,6 +17,7 @@ limitations under the License.
 #include <initializer_list>
 #include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -31,6 +32,7 @@ namespace tflite {
 namespace {
 
 using ::testing::ElementsAre;
+using ::testing::ElementsAreArray;
 
 class ComparisonOpModel : public SingleOpModel {
  public:
@@ -648,6 +650,36 @@ TEST(ComparisonsTest, NotEqualInt16) {
 
   EXPECT_THAT(model.GetOutput(), ElementsAre(true, true, false, true));
   EXPECT_THAT(model.GetOutputShape(), ElementsAre(1, 1, 1, 4));
+}
+
+// 8-bit tensors without quantization parameters are compared as plain integers.
+template <typename T>
+class UnquantizedComparisonTest : public ::testing::Test {};
+
+using UnquantizedComparisonTestTypes = ::testing::Types<uint8_t, int8_t>;
+TYPED_TEST_SUITE(UnquantizedComparisonTest, UnquantizedComparisonTestTypes);
+
+TYPED_TEST(UnquantizedComparisonTest, AllOps) {
+  using T = TypeParam;
+  constexpr T kMin = std::numeric_limits<T>::min();
+  constexpr T kMax = std::numeric_limits<T>::max();
+  const std::pair<BuiltinOperator, std::vector<bool>> cases[] = {
+      {BuiltinOperator_EQUAL, {false, true, false, false}},
+      {BuiltinOperator_NOT_EQUAL, {true, false, true, true}},
+      {BuiltinOperator_LESS, {true, false, false, false}},
+      {BuiltinOperator_LESS_EQUAL, {true, true, false, false}},
+      {BuiltinOperator_GREATER, {false, false, true, true}},
+      {BuiltinOperator_GREATER_EQUAL, {false, true, true, true}},
+  };
+  for (const auto& [op, expected] : cases) {
+    SCOPED_TRACE(EnumNameBuiltinOperator(op));
+    ComparisonOpModel model({1, 1, 1, 4}, {1, 1, 1, 4}, GetTensorType<T>(), op);
+    model.template PopulateTensor<T>(model.input1(), {kMin, 2, 3, kMax});
+    model.template PopulateTensor<T>(model.input2(), {kMax, 2, 1, kMin});
+    ASSERT_EQ(model.Invoke(), kTfLiteOk);
+
+    EXPECT_THAT(model.GetOutput(), ElementsAreArray(expected));
+  }
 }
 
 TEST(QuantizedComparisonsTest, LessInt16QuantizedDifferentScales) {
