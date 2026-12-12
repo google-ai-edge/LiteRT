@@ -39,6 +39,10 @@ void DequantizeInput(
   const TfLiteTensor& dequantized_tflite_tensor = context->tensors[input_index];
   const TfLiteTensor& original_tflite_tensor =
       context->tensors[original_tensor_idx];
+  if (original_tflite_tensor.data.raw == nullptr ||
+      dequantized_tflite_tensor.data.raw == nullptr) {
+    return;
+  }
   tflite::DequantizationParams op_params;
   op_params.zero_point = original_tflite_tensor.params.zero_point;
   op_params.scale = original_tflite_tensor.params.scale;
@@ -67,6 +71,10 @@ void QuantizeOutput(TfLiteContext* context, int output_index,
       context->tensors[output_index];
   const TfLiteTensor& original_tflite_tensor =
       context->tensors[original_tensor_idx];
+  if (dequantized_tflite_tensor.data.raw == nullptr ||
+      original_tflite_tensor.data.raw == nullptr) {
+    return;
+  }
   tflite::QuantizationParams op_params;
   op_params.zero_point = original_tflite_tensor.params.zero_point;
   op_params.scale = original_tflite_tensor.params.scale;

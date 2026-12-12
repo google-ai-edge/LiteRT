@@ -172,7 +172,9 @@ constexpr bool kForceCompletion = false;
 bool IsDequantizedTensor(
     const TfLiteContext* context, int64_t tensor_idx,
     const absl::flat_hash_map<int, int>& quant_conversion_map) {
-  return quant_conversion_map.contains(static_cast<int>(tensor_idx)) &&
+  return tensor_idx >= 0 &&
+         static_cast<size_t>(tensor_idx) < context->tensors_size &&
+         quant_conversion_map.contains(static_cast<int>(tensor_idx)) &&
          context->tensors[tensor_idx].type == kTfLiteFloat32;
 }
 
@@ -374,15 +376,39 @@ absl::Status DelegateKernel::InitializeGraphFloat32(
     input_tensor_refs.push_back(input->tensor);
   }
   const TfLiteIntArray* output_tensors = delegate_params->output_tensors;
+  absl::flat_hash_set<int> delegate_output_tensors;
+  if (output_tensors != nullptr) {
+    delegate_output_tensors.insert(output_tensors->data,
+                                   output_tensors->data + output_tensors->size);
+  }
   const std::vector<::ml_drift::Value*> outputs =
       GetValuesUsed(graph, graph.outputs());
   const int output_size =
-      std::min(static_cast<int>(graph.outputs().size()), output_tensors->size);
+      output_tensors != nullptr
+          ? std::min(static_cast<int>(outputs.size()), output_tensors->size)
+          : 0;
   output_indices_.reserve(output_size);
   output_ids_.reserve(output_size);
   std::vector<::ml_drift::TensorRef<::ml_drift::BHWC>> output_tensor_refs;
-  output_tensor_refs.reserve(outputs.size());
+  output_tensor_refs.reserve(output_size);
   for (const ::ml_drift::Value* output : outputs) {
+    // Only track actual delegate outputs (or variable inputs updated in place).
+    // `graph.outputs()` also returns unconsumed intermediate values (e.g. from
+    // dead ops or unused outputs of multi-output ops) because they have no
+    // consumers, but TFLite does not allocate buffers for them in the arena
+    // planner.
+    if (output->tensor.ref < 0) {
+      continue;
+    }
+    int original_tensor_idx = static_cast<int>(output->tensor.ref);
+    if (IsDequantizedTensor(context, original_tensor_idx,
+                            quant_conversion_map_)) {
+      original_tensor_idx = quant_conversion_map_.at(original_tensor_idx);
+    }
+    if (!output->tensor.is_variable_input &&
+        !delegate_output_tensors.contains(original_tensor_idx)) {
+      continue;
+    }
     output_ids_.push_back(output->id);
     output_indices_.push_back(output->tensor.ref);
     output_tensor_refs.push_back(output->tensor);
