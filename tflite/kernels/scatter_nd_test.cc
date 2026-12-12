@@ -15,10 +15,12 @@ limitations under the License.
 #include <stdint.h>
 
 #include <initializer_list>
+#include <limits>
 #include <vector>
 
 #include <gtest/gtest.h>
 #include "flatbuffers/flatbuffers.h"  // from @flatbuffers
+#include "tflite/kernels/internal/reference/reference_ops.h"
 #include "tflite/kernels/test_util.h"
 #include "tflite/schema/schema_generated.h"
 
@@ -323,6 +325,216 @@ TEST(ScatterNdOpTest, QuantizedInt8OverlappedIndicesSummed) {
   EXPECT_THAT(m.GetOutput<int8_t>(), ElementsAreArray({/*0*/ -128, 127,
                                                        /*1*/ -128, -128,
                                                        /*2*/ -98, -108}));
+}
+
+class PrepareOnlyScatterNdOpModel : public SingleOpModel {
+ public:
+  PrepareOnlyScatterNdOpModel(const TensorData& indices,
+                              const TensorData& updates,
+                              const TensorData& shape) {
+    indices_ = AddInput(indices);
+    updates_ = AddInput(updates);
+    shape_ = AddInput(shape);
+    output_ = AddOutput(updates.type);
+    SetBuiltinOp(BuiltinOperator_SCATTER_ND, BuiltinOptions_ScatterNdOptions,
+                 CreateScatterNdOptions(builder_).Union());
+    BuildInterpreter({GetShape(indices_), GetShape(updates_), GetShape(shape_)},
+                     /*num_threads=*/1, /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/false,
+                     /*allocate_and_delegate=*/false);
+  }
+
+  struct ConstShapeTag {};
+
+  PrepareOnlyScatterNdOpModel(ConstShapeTag, const TensorData& indices,
+                              const TensorData& updates,
+                              const std::vector<int32_t>& const_shape_values) {
+    indices_ = AddInput(indices);
+    updates_ = AddInput(updates);
+    shape_ = AddConstInput(TensorType_INT32, const_shape_values,
+                           {static_cast<int>(const_shape_values.size())});
+    output_ = AddOutput(updates.type);
+    SetBuiltinOp(BuiltinOperator_SCATTER_ND, BuiltinOptions_ScatterNdOptions,
+                 CreateScatterNdOptions(builder_).Union());
+    BuildInterpreter({GetShape(indices_), GetShape(updates_), {}},
+                     /*num_threads=*/1, /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/false,
+                     /*allocate_and_delegate=*/false);
+  }
+
+  TfLiteStatus AllocateWithNullShapeData() {
+    TfLiteTensor* t = interpreter_->tensor(shape_);
+    char* saved_raw = t->data.raw;
+    t->data.raw = nullptr;
+    TfLiteStatus status = AllocateTensors();
+    t->data.raw = saved_raw;
+    return status;
+  }
+
+  TfLiteStatus InvokeWithNullShapeData() {
+    TfLiteTensor* t = interpreter_->tensor(shape_);
+    char* saved_raw = t->data.raw;
+    size_t saved_bytes = t->bytes;
+    t->data.raw = nullptr;
+    t->bytes = 0;
+    TfLiteStatus status = Invoke();
+    t->data.raw = saved_raw;
+    t->bytes = saved_bytes;
+    return status;
+  }
+
+ private:
+  int indices_;
+  int updates_;
+  int shape_;
+  int output_;
+};
+
+TEST(ScatterNdOpTest, RejectsDynamicShapeUnsupportedIndicesTypeAndScalarRank) {
+  PrepareOnlyScatterNdOpModel int64_indices({TensorType_INT64, {1, 1}},
+                                            {TensorType_INT32, {1}},
+                                            {TensorType_INT64, {1}});
+  EXPECT_EQ(int64_indices.AllocateTensors(), kTfLiteError);
+
+  PrepareOnlyScatterNdOpModel scalar_indices({TensorType_INT32, {}},
+                                             {TensorType_INT32, {1}},
+                                             {TensorType_INT32, {1}});
+  EXPECT_EQ(scalar_indices.AllocateTensors(), kTfLiteError);
+
+  PrepareOnlyScatterNdOpModel valid_dynamic({TensorType_INT32, {1, 1}},
+                                            {TensorType_INT32, {1}},
+                                            {TensorType_INT32, {1}});
+  EXPECT_EQ(valid_dynamic.AllocateTensors(), kTfLiteOk);
+}
+
+TEST(ScatterNdOpTest, RejectsOuterDimsExceedingUpdatesRank) {
+  ScatterNdOpModel m({TensorType_INT32, {1, 1, 1, 1, 1, 1, 2}},
+                     {TensorType_INT32, {1, 1, 1, 1, 1}},
+                     {TensorType_INT32, {2}});
+  m.SetIndices<int32_t>({0, 0});
+  m.SetUpdates<int32_t>({1});
+  m.SetShape<int32_t>({2, 2});
+  EXPECT_EQ(m.Invoke(), kTfLiteError);
+}
+
+TEST(ScatterNdReferenceTest, PreservesQuantizedZeroPointOnPartialUpdate) {
+  const RuntimeShape indices_shape({1, 1});
+  const RuntimeShape updates_shape({1, 2});
+  const RuntimeShape output_shape({2, 2});
+  const int32_t indices[1] = {1};
+  const int8_t updates[2] = {-64, 127};
+  int8_t output[4] = {0, 0, 0, 0};
+  EXPECT_EQ((reference_ops::ScatterNd<int32_t, int8_t>(
+                indices_shape, indices, updates_shape, updates, output_shape,
+                output, static_cast<int8_t>(-128))),
+            kTfLiteOk);
+  EXPECT_THAT(output, ElementsAreArray({-128, -128, -64, 127}));
+}
+
+TEST(ScatterNdReferenceTest, AcceptsEmptySlicesWithNullStorage) {
+  const RuntimeShape indices_shape({0, 1});
+  const RuntimeShape updates_shape({0});
+  const RuntimeShape output_shape({0});
+  EXPECT_EQ((reference_ops::ScatterNd<int32_t, int32_t>(
+                indices_shape, /*indices_data=*/nullptr, updates_shape,
+                /*updates_data=*/nullptr, output_shape,
+                /*output_data=*/nullptr)),
+            kTfLiteOk);
+}
+
+TEST(ScatterNdReferenceTest, RejectsCheckedSliceCountOverflow) {
+  constexpr int kDim = 1 << 30;
+  const RuntimeShape indices_shape({kDim, kDim, 16, 1});
+  const RuntimeShape updates_shape({kDim, kDim, 16});
+  const RuntimeShape output_shape({1});
+  int32_t output = 0;
+  EXPECT_EQ((reference_ops::ScatterNd<int32_t, int32_t>(
+                indices_shape, /*indices_data=*/nullptr, updates_shape,
+                /*updates_data=*/nullptr, output_shape, &output)),
+            kTfLiteError);
+}
+
+TEST(ScatterNdReferenceTest, RejectsOuterDimsExceedingUpdatesRank) {
+  const RuntimeShape indices_shape({1, 1, 1});
+  const RuntimeShape updates_shape({1});
+  const RuntimeShape output_shape({1});
+  const int32_t indices[1] = {0};
+  const int32_t updates[1] = {7};
+  int32_t output[1] = {0};
+  EXPECT_EQ((reference_ops::ScatterNd<int32_t, int32_t>(
+                indices_shape, indices, updates_shape, updates, output_shape,
+                output)),
+            kTfLiteError);
+}
+
+TEST(ScatterNdReferenceTest, RejectsScalarIndicesShape) {
+  const RuntimeShape indices_shape(0);
+  const RuntimeShape updates_shape({1});
+  const RuntimeShape output_shape({1});
+  int32_t updates = 1;
+  int32_t output = 0;
+  EXPECT_EQ((reference_ops::ScatterNd<int32_t, int32_t>(
+                indices_shape, /*indices_data=*/nullptr, updates_shape,
+                &updates, output_shape, &output)),
+            kTfLiteError);
+}
+
+TEST(ScatterNdReferenceTest, RejectsNullIndicesDataForNonEmptySlices) {
+  const RuntimeShape indices_shape({1, 1});
+  const RuntimeShape updates_shape({1});
+  const RuntimeShape output_shape({2});
+  const int32_t updates[1] = {7};
+  int32_t output[2] = {0, 0};
+  EXPECT_EQ((reference_ops::ScatterNd<int32_t, int32_t>(
+                indices_shape, /*indices_data=*/nullptr, updates_shape, updates,
+                output_shape, output)),
+            kTfLiteError);
+}
+
+TEST(ScatterNdReferenceTest, RejectsNullUpdatesDataForNonEmptySlices) {
+  const RuntimeShape indices_shape({1, 1});
+  const RuntimeShape updates_shape({1});
+  const RuntimeShape output_shape({2});
+  const int32_t indices[1] = {0};
+  int32_t output[2] = {0, 0};
+  EXPECT_EQ((reference_ops::ScatterNd<int32_t, int32_t>(
+                indices_shape, indices, updates_shape,
+                /*updates_data=*/nullptr, output_shape, output)),
+            kTfLiteError);
+}
+
+TEST(ScatterNdReferenceTest, RejectsNullOutputDataForNonEmptySlices) {
+  const RuntimeShape indices_shape({1, 1});
+  const RuntimeShape updates_shape({1});
+  const RuntimeShape output_shape({2});
+  const int32_t indices[1] = {0};
+  const int32_t updates[1] = {7};
+  EXPECT_EQ((reference_ops::ScatterNd<int32_t, int32_t>(
+                indices_shape, indices, updates_shape, updates, output_shape,
+                /*output_data=*/nullptr)),
+            kTfLiteError);
+
+  // Also cover the post-fill null output_data conjunct when output_flat_size is
+  // zero but slices and slice_size are non-empty.
+  const RuntimeShape zero_nd_indices_shape({1, 0});
+  const RuntimeShape zero_output_shape({0});
+  EXPECT_EQ((reference_ops::ScatterNd<int32_t, int32_t>(
+                zero_nd_indices_shape, /*indices_data=*/nullptr, updates_shape,
+                updates, zero_output_shape, /*output_data=*/nullptr)),
+            kTfLiteError);
+}
+
+TEST(ScatterNdOpTest, RejectsNullShapeData) {
+  PrepareOnlyScatterNdOpModel const_shape_model(
+      PrepareOnlyScatterNdOpModel::ConstShapeTag{}, {TensorType_INT32, {2, 1}},
+      {TensorType_INT32, {2, 3}}, {2, 3});
+  EXPECT_EQ(const_shape_model.AllocateWithNullShapeData(), kTfLiteError);
+
+  PrepareOnlyScatterNdOpModel dynamic_shape_model({TensorType_INT32, {2, 1}},
+                                                  {TensorType_INT32, {2, 3}},
+                                                  {TensorType_INT32, {2}});
+  ASSERT_EQ(dynamic_shape_model.AllocateTensors(), kTfLiteOk);
+  EXPECT_EQ(dynamic_shape_model.InvokeWithNullShapeData(), kTfLiteError);
 }
 
 TEST(ScatterNdOpTest, Int32IndicesInt32Updates) {

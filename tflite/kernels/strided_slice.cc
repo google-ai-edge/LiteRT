@@ -57,7 +57,9 @@ struct StridedSliceContext {
     end = GetInput(context, node, kEndTensor);
     strides = GetInput(context, node, kStridesTensor);
     output = GetOutput(context, node, kOutputTensor);
-    input_dims = NumDimensions(input);
+    input_dims = (input != nullptr && input->dims != nullptr)
+                     ? NumDimensions(input)
+                     : -1;
   }
   const TfLiteStridedSliceParams* params;
   const TfLiteTensor* input;
@@ -70,6 +72,92 @@ struct StridedSliceContext {
   RuntimeShape effective_input_shape;
   int input_dims;
 };
+
+TfLiteStatus ValidateStridedSliceIndices(
+    TfLiteContext* context, const StridedSliceContext& op_context) {
+  TF_LITE_ENSURE(context, op_context.params != nullptr);
+  TF_LITE_ENSURE(context, op_context.input != nullptr);
+  TF_LITE_ENSURE(context, op_context.input->dims != nullptr);
+  TF_LITE_ENSURE(context, op_context.begin != nullptr);
+  TF_LITE_ENSURE(context, op_context.begin->dims != nullptr);
+  TF_LITE_ENSURE(context, op_context.end != nullptr);
+  TF_LITE_ENSURE(context, op_context.end->dims != nullptr);
+  TF_LITE_ENSURE(context, op_context.strides != nullptr);
+  TF_LITE_ENSURE(context, op_context.strides->dims != nullptr);
+  TF_LITE_ENSURE(context, op_context.output != nullptr);
+  TF_LITE_ENSURE_EQ(context, NumDimensions(op_context.begin), 1);
+  TF_LITE_ENSURE_EQ(context, NumDimensions(op_context.end), 1);
+  TF_LITE_ENSURE_EQ(context, NumDimensions(op_context.strides), 1);
+  TF_LITE_ENSURE_EQ(context, NumElements(op_context.begin),
+                    NumElements(op_context.end));
+  TF_LITE_ENSURE_EQ(context, NumElements(op_context.begin),
+                    NumElements(op_context.strides));
+
+  // Only INT32 begin/end/strides are supported
+  // TODO(b/253465311): add support for INT64
+  TF_LITE_ENSURE_TYPES_EQ(context, op_context.begin->type, kTfLiteInt32);
+  TF_LITE_ENSURE_TYPES_EQ(context, op_context.end->type, kTfLiteInt32);
+  TF_LITE_ENSURE_TYPES_EQ(context, op_context.strides->type, kTfLiteInt32);
+  const int64_t begin_count = NumElements(op_context.begin);
+  TF_LITE_ENSURE_MSG(context, begin_count >= 0 && begin_count <= 31,
+                     "StridedSlice op only supports up to 31 indices.");
+  const uint32_t valid_mask =
+      begin_count == 0 ? 0u : ((uint32_t{1} << begin_count) - 1u);
+  const uint32_t ellipsis_mask =
+      static_cast<uint32_t>(op_context.params->ellipsis_mask);
+  const uint32_t new_axis_mask =
+      static_cast<uint32_t>(op_context.params->new_axis_mask);
+  TF_LITE_ENSURE_MSG(
+      context, (ellipsis_mask & ~valid_mask) == 0,
+      "StridedSlice op ellipsis_mask bits must be within begin index range.");
+  TF_LITE_ENSURE_MSG(
+      context, (ellipsis_mask & (ellipsis_mask - 1u)) == 0,
+      "StridedSlice op supports at most one ellipsis_mask bit.");
+  int num_add_axis = 0;
+  for (int i = 0; i < static_cast<int>(begin_count); ++i) {
+    if (!((uint32_t{1} << i) & ellipsis_mask) &&
+        ((uint32_t{1} << i) & new_axis_mask)) {
+      ++num_add_axis;
+    }
+  }
+  TF_LITE_ENSURE_MSG(
+      context,
+      op_context.input_dims >= 0 && op_context.input_dims <= 31 - num_add_axis,
+      "StridedSlice op only supports up to 31 effective dimensions.");
+  const int effective_dims = op_context.input_dims + num_add_axis;
+  int effective_new_axis_count = 0;
+  int expanded_ellipsis = 0;
+  for (int i = 0; i < effective_dims;) {
+    if ((uint32_t{1} << i) & ellipsis_mask) {
+      int ellipsis_end_idx = std::max(
+          i + 1,
+          std::min(i + 1 + effective_dims - static_cast<int>(begin_count),
+                   effective_dims));
+      expanded_ellipsis = ellipsis_end_idx - i - 1;
+      i = ellipsis_end_idx;
+      continue;
+    }
+    if ((uint32_t{1} << (i - expanded_ellipsis)) & new_axis_mask) {
+      ++effective_new_axis_count;
+    }
+    ++i;
+  }
+  TF_LITE_ENSURE_MSG(
+      context, effective_new_axis_count == num_add_axis,
+      "StridedSlice op new_axis_mask and ellipsis_mask exceed effective "
+      "dimensions.");
+  if (op_context.params->offset) {
+    TF_LITE_ENSURE_MSG(
+        context, ellipsis_mask == 0 && new_axis_mask == 0,
+        "StridedSlice op does not support offset mode with ellipsis_mask or "
+        "new_axis_mask.");
+    TF_LITE_ENSURE_MSG(
+        context, effective_dims <= begin_count,
+        "StridedSlice op offset mode requires at least as many end elements "
+        "as effective dimensions.");
+  }
+  return kTfLiteOk;
+}
 
 reference_ops::DynamicStridedSliceParams BuildStridedSliceParams(
     StridedSliceContext* op_context, bool start_and_end_indices) {
@@ -306,31 +394,28 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   StridedSliceContext op_context(context, node);
 
   // Ensure validity of input tensor and its dimension
-  TF_LITE_ENSURE_EQ(context, NumDimensions(op_context.begin), 1);
-  TF_LITE_ENSURE_EQ(context, NumDimensions(op_context.end), 1);
-  TF_LITE_ENSURE_EQ(context, NumDimensions(op_context.strides), 1);
-  TF_LITE_ENSURE_EQ(context, NumElements(op_context.begin),
-                    NumElements(op_context.end));
+  TF_LITE_ENSURE_OK(context, ValidateStridedSliceIndices(context, op_context));
   TF_LITE_ENSURE_EQ(context, op_context.input->type, op_context.output->type);
-
-  // Only INT32 begin/end/strides are supported
-  // TODO(b/253465311): add support for INT64
-  TF_LITE_ENSURE_TYPES_EQ(context, op_context.begin->type, kTfLiteInt32);
-  TF_LITE_ENSURE_TYPES_EQ(context, op_context.end->type, kTfLiteInt32);
-  TF_LITE_ENSURE_TYPES_EQ(context, op_context.strides->type, kTfLiteInt32);
-  TF_LITE_ENSURE_MSG(context, NumElements(op_context.begin) <= 31,
-                     "StridedSlice op only supports up to 31 indices.");
 
   // Postpone allocation of output if any of the indexing tensors is not
   // constant
   bool offset = op_context.params->offset;
-  bool output_shape_known = IsConstantOrPersistentTensor(op_context.strides);
-  output_shape_known &=
-      offset || (IsConstantOrPersistentTensor(op_context.begin) &&
-                 IsConstantOrPersistentTensor(op_context.end));
+  bool output_shape_known =
+      IsConstantOrPersistentTensor(op_context.strides) &&
+      IsConstantOrPersistentTensor(op_context.end) &&
+      (offset || IsConstantOrPersistentTensor(op_context.begin));
   if (!output_shape_known) {
     SetTensorToDynamic(op_context.output);
     return kTfLiteOk;
+  }
+  if (NumElements(op_context.begin) > 0) {
+    TF_LITE_ENSURE(context, GetTensorData<int32_t>(op_context.end) != nullptr);
+    TF_LITE_ENSURE(context,
+                   GetTensorData<int32_t>(op_context.strides) != nullptr);
+    if (!offset || IsConstantOrPersistentTensor(op_context.begin)) {
+      TF_LITE_ENSURE(context,
+                     GetTensorData<int32_t>(op_context.begin) != nullptr);
+    }
   }
   if (IsConstantOrPersistentTensor(op_context.input) &&
       IsConstantOrPersistentTensor(op_context.begin) &&
@@ -348,6 +433,16 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   OpData* op_data = reinterpret_cast<OpData*>(node->user_data);
   if (op_data->noop) {
     return kTfLiteOk;
+  }
+  TF_LITE_ENSURE_OK(context, ValidateStridedSliceIndices(context, op_context));
+  TF_LITE_ENSURE(context, IsDynamicTensor(op_context.output) ||
+                              op_context.output->dims != nullptr);
+  if (NumElements(op_context.begin) > 0) {
+    TF_LITE_ENSURE(context,
+                   GetTensorData<int32_t>(op_context.begin) != nullptr);
+    TF_LITE_ENSURE(context, GetTensorData<int32_t>(op_context.end) != nullptr);
+    TF_LITE_ENSURE(context,
+                   GetTensorData<int32_t>(op_context.strides) != nullptr);
   }
   return EvalImpl(context, node);
 }
