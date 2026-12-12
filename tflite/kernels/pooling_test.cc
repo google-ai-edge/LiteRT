@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 #include <stdint.h>
 
+#include <cmath>
 #include <initializer_list>
 #include <limits>
 #include <vector>
@@ -22,6 +23,9 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "flatbuffers/flatbuffers.h"  // from @flatbuffers
 #include "tflite/c/c_api_types.h"
+#include "tflite/kernels/internal/optimized/optimized_ops.h"
+#include "tflite/kernels/internal/reference/reference_ops.h"
+#include "tflite/kernels/internal/types.h"
 #include "tflite/kernels/test_util.h"
 #include "tflite/schema/schema_generated.h"
 
@@ -1200,6 +1204,66 @@ TEST(FloatPoolingOpTest, MaxPoolWithZeroStride) {
       "Cannot allocate tensors");
 }
 #endif
+
+// A NaN inside a pooling window must give NaN for that window. These call the
+// float kernels directly so the result does not depend on which delegate the
+// op test runs under.
+template <typename MaxPoolFn>
+std::vector<float> RunFloatMaxPool2x2(MaxPoolFn max_pool,
+                                      const std::vector<float>& input) {
+  PoolParams params;
+  params.stride_height = 2;
+  params.stride_width = 2;
+  params.filter_height = 2;
+  params.filter_width = 2;
+  params.padding_values.height = 0;
+  params.padding_values.width = 0;
+  params.float_activation_min = std::numeric_limits<float>::lowest();
+  params.float_activation_max = std::numeric_limits<float>::max();
+  const RuntimeShape input_shape({1, 2, 4, 1});
+  const RuntimeShape output_shape({1, 1, 2, 1});
+  std::vector<float> output(output_shape.FlatSize());
+  max_pool(params, input_shape, input.data(), output_shape, output.data());
+  return output;
+}
+
+void ExpectMaxPoolPropagatesNaN(
+    void (*max_pool)(const PoolParams&, const RuntimeShape&, const float*,
+                     const RuntimeShape&, float*)) {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  // NaN as the first and the last element visited in the left window, and
+  // NaN in the right window only.
+  for (const auto& input : std::vector<std::vector<float>>{
+           {nan, 6, 2, 4, 3, 2, 10, 7},
+           {0, 6, 2, 4, 3, nan, 10, 7},
+           {0, 6, 2, nan, 3, 2, 10, 7},
+       }) {
+    const std::vector<float> out = RunFloatMaxPool2x2(max_pool, input);
+    ASSERT_EQ(out.size(), 2);
+    const bool left_has_nan = std::isnan(input[0]) || std::isnan(input[1]) ||
+                              std::isnan(input[4]) || std::isnan(input[5]);
+    const bool right_has_nan = std::isnan(input[2]) || std::isnan(input[3]) ||
+                               std::isnan(input[6]) || std::isnan(input[7]);
+    if (left_has_nan) {
+      EXPECT_TRUE(std::isnan(out[0])) << out[0];
+    } else {
+      EXPECT_EQ(out[0], 6);
+    }
+    if (right_has_nan) {
+      EXPECT_TRUE(std::isnan(out[1])) << out[1];
+    } else {
+      EXPECT_EQ(out[1], 10);
+    }
+  }
+}
+
+TEST(FloatPoolingKernelTest, ReferenceMaxPoolPropagatesNaN) {
+  ExpectMaxPoolPropagatesNaN(&reference_ops::MaxPool);
+}
+
+TEST(FloatPoolingKernelTest, OptimizedMaxPoolPropagatesNaN) {
+  ExpectMaxPoolPropagatesNaN(&optimized_ops::MaxPool);
+}
 
 }  // namespace
 }  // namespace tflite
