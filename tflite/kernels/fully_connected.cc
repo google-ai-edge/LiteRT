@@ -209,6 +209,52 @@ TfLiteStatus PopulateLedgerData(const TfLiteSparsity* sparsity,
   return kTfLiteOk;
 }
 
+// The sparse hybrid kernels only implement the 1x16 block-CSR layout: each
+// ledger entry names one 16-wide block of the quantized input, and each block
+// consumes 16 consecutive bytes of the compressed filter. The ledger itself
+// only stores the block indices, so check here that those reads stay inside
+// the quantized input row and the compressed filter buffer.
+constexpr int kHybridSparseBlockSize = 16;
+
+TfLiteStatus VerifyHybridSparseLayout(TfLiteContext* context,
+                                      const TfLiteTensor* filter) {
+  const TfLiteSparsity* sparsity = filter->sparsity;
+  TF_LITE_ENSURE_EQ(context, sparsity->dim_metadata_size,
+                    kDimMetadataSizeBlockSparse);
+  // The ledger is built in storage order, which is only the weight order for
+  // the identity traversal order.
+  const TfLiteIntArray* traversal_order = sparsity->traversal_order;
+  TF_LITE_ENSURE(context, traversal_order != nullptr);
+  TF_LITE_ENSURE_EQ(context, traversal_order->size,
+                    kDimMetadataSizeBlockSparse);
+  for (int i = 0; i < kDimMetadataSizeBlockSparse; ++i) {
+    TF_LITE_ENSURE_EQ(context, traversal_order->data[i], i);
+  }
+  const TfLiteIntArray* block_map = sparsity->block_map;
+  TF_LITE_ENSURE(context, block_map != nullptr);
+  TF_LITE_ENSURE_EQ(context, block_map->size, 1);
+  TF_LITE_ENSURE_EQ(context, block_map->data[0], 1);
+  const TfLiteDimensionMetadata& block_dim = sparsity->dim_metadata[2];
+  TF_LITE_ENSURE_EQ(context, block_dim.format, kTfLiteDimDense);
+  TF_LITE_ENSURE_EQ(context, block_dim.dense_size, kHybridSparseBlockSize);
+
+  const int input_depth = filter->dims->data[1];
+  TF_LITE_ENSURE_EQ(context, input_depth % kHybridSparseBlockSize, 0);
+
+  const TfLiteIntArray* array_indices = sparsity->dim_metadata[1].array_indices;
+  for (int j = 0; j < array_indices->size; ++j) {
+    TF_LITE_ENSURE(context, array_indices->data[j] >= 0);
+    const int64_t block_end =
+        static_cast<int64_t>(array_indices->data[j]) * kHybridSparseBlockSize +
+        (kHybridSparseBlockSize - 1);
+    TF_LITE_ENSURE(context, block_end < input_depth);
+  }
+  TF_LITE_ENSURE(context, static_cast<int64_t>(array_indices->size) *
+                                  kHybridSparseBlockSize <=
+                              static_cast<int64_t>(filter->bytes));
+  return kTfLiteOk;
+}
+
 TfLiteStatus VerifyPerChannelQuantization(TfLiteContext* context,
                                           const TfLiteTensor* tensor) {
   TF_LITE_ENSURE_EQ(context, tensor->quantization.type,
@@ -2288,6 +2334,7 @@ TfLiteStatus EvalHybrid(TfLiteContext* context, TfLiteNode* node,
 
   TfLiteTensor* filter_ledger = &context->tensors[node->temporaries->data[5]];
   if (!data->ledger_initialized) {
+    TF_LITE_ENSURE_OK(context, VerifyHybridSparseLayout(context, filter));
     TF_LITE_ENSURE_OK(
         context, PopulateLedgerData(filter->sparsity, context,
                                     GetTensorData<uint8_t>(filter_ledger)));
@@ -2615,9 +2662,21 @@ void FullyConnectedPerChannelInt16(
 bool VerifySparsity(const RuntimeShape& weights_shape,
                     const RuntimeShape& input_shape,
                     const RuntimeShape& output_shape,
-                    const TfLiteSparsity* sparsity) {
+                    const TfLiteSparsity* sparsity,
+                    const uint64_t weights_elements) {
   if (sparsity == nullptr || !SupportedSparsityFormat(*sparsity)) {
     return false;
+  }
+  // The sparse kernels index dimensions by their position, and the reference
+  // FormatConverter maps traversal level i to storage position i. Any other
+  // traversal order would write outside the dense weight buffer, so require
+  // the identity order that both implementations assume.
+  // SupportedSparsityFormat has checked that traversal_order is present and
+  // has one entry per dimension.
+  for (int i = 0; i < sparsity->traversal_order->size; ++i) {
+    if (sparsity->traversal_order->data[i] != i) {
+      return false;
+    }
   }
   const int weights_dims_count = weights_shape.DimensionsCount();
   const int output_dims_count = output_shape.DimensionsCount();
@@ -2635,19 +2694,66 @@ bool VerifySparsity(const RuntimeShape& weights_shape,
   // Verify output size is enough.
   if (output_elements < max_output) return false;
 
-  // In the block sparse formats an index names a block of
-  // `dim_metadata[2].dense_size` consecutive input elements.
-  const int block_size =
-      sparsity->dim_metadata_size == kDimMetadataSizeBlockSparse
-          ? sparsity->dim_metadata[2].dense_size
-          : 1;
-  if (block_size < 1) return false;
+  // Block `i` holds `dim_metadata[2 + i].dense_size` consecutive elements along
+  // the weight dimension `block_map[i]`. Only a block along the input
+  // dimension widens the part of the input row that one index names, and the
+  // compressed filter holds one block of elements for every index.
+  const int block_rank =
+      sparsity->dim_metadata_size - kDimMetadataSizeRandomSparse;
+  if (block_rank == 0) {
+    // Without block dimensions there is nothing for a block map to describe.
+    if (sparsity->block_map != nullptr && sparsity->block_map->size != 0) {
+      return false;
+    }
+  } else if (sparsity->block_map == nullptr ||
+             sparsity->block_map->size != block_rank) {
+    return false;
+  }
+  int input_block_size = 1;
+  int output_block_size = 1;
+  uint64_t block_elements = 1;
+  // FormatConverter assigns blocks to weight dimensions in ascending order, so
+  // the block map must be strictly ascending. That also maps each dimension at
+  // most once.
+  int prev_mapped_dimension = -1;
+  for (int i = 0; i < block_rank; ++i) {
+    const TfLiteDimensionMetadata& block =
+        sparsity->dim_metadata[kDimMetadataSizeRandomSparse + i];
+    const int mapped_dimension = sparsity->block_map->data[i];
+    if (block.format != kTfLiteDimDense || block.dense_size <= 0) return false;
+    if (mapped_dimension <= prev_mapped_dimension) return false;
+    prev_mapped_dimension = mapped_dimension;
+    if (mapped_dimension == weights_dims_count - 1) {
+      input_block_size = block.dense_size;
+    } else if (mapped_dimension == weights_dims_count - 2) {
+      output_block_size = block.dense_size;
+    } else {
+      return false;
+    }
+    if (weights_shape.Dims(mapped_dimension) % block.dense_size != 0) {
+      return false;
+    }
+    block_elements *= static_cast<uint64_t>(block.dense_size);
+  }
 
-  // Verify index from sparse in input is valid.
-  for (int i = 0; i < sparsity->dim_metadata[1].array_indices->size; ++i) {
-    const int64_t index = sparsity->dim_metadata[1].array_indices->data[i];
-    if (index < 0 ||
-        input_elements < max_batch_depth + (index + 1) * block_size) {
+  // The kernels walk one CSR segment for every row of blocks, and there are
+  // output_depth / output_block_size of them.
+  if (w0_size != output_depth / output_block_size) return false;
+
+  // Verify the compressed filter holds every listed block.
+  const TfLiteIntArray* indices = sparsity->dim_metadata[1].array_indices;
+  if (static_cast<uint64_t>(indices->size) >
+      weights_elements / block_elements) {
+    return false;
+  }
+
+  // Verify index from sparse in input is valid. The block an index names must
+  // lie inside one row of the weights as well as inside the input, since the
+  // input may hold more elements than batches * accum_depth.
+  for (int i = 0; i < indices->size; ++i) {
+    const int64_t index = indices->data[i];
+    if (index < 0 || (index + 1) * input_block_size > accum_depth ||
+        input_elements < max_batch_depth + (index + 1) * input_block_size) {
       return false;
     }
   }
@@ -2744,7 +2850,7 @@ TfLiteStatus EvalQuantized(TfLiteContext* context, TfLiteNode* node,
           }
           if (!SupportedSparsityFormat(sparsity) ||
               !VerifySparsity(filter_shape, input_shape, output_shape,
-                              &sparsity)) {
+                              &sparsity, filter->bytes)) {
             TF_LITE_KERNEL_LOG(
                 context,
                 "Invalid quantized and sparse fully-connected format.");
@@ -2755,6 +2861,7 @@ TfLiteStatus EvalQuantized(TfLiteContext* context, TfLiteNode* node,
           TF_LITE_ENSURE(context, filter->type != kTfLiteInt4);
           TF_LITE_ENSURE(context, filter->type != kTfLiteInt2);
           if (sparsity.dim_metadata_size == kDimMetadataSizeBlockSparse &&
+              sparsity.block_map->data[0] == 1 &&
               sparsity.dim_metadata[2].dense_size == 16) {
             // Block sparse with block size of 1x16.
             optimized_ops::FullyConnectedSparseWeight1x16(
@@ -3058,13 +3165,21 @@ TfLiteStatus EvalFloat(TfLiteContext* context, TfLiteNode* node,
     op_params.float_activation_max = output_activation_max;
     if (filter->sparsity != nullptr) {
       const auto& sparsity = *filter->sparsity;
-      TF_LITE_ENSURE_OK(context,
-                        reference_ops::FullyConnectedSparseWeight(
-                            sparsity, op_params, GetTensorShape(input),
-                            GetTensorData<float>(input), GetTensorShape(filter),
-                            GetTensorData<float>(filter), GetTensorShape(bias),
-                            GetTensorData<float>(bias), GetTensorShape(output),
-                            GetTensorData<float>(output)));
+      const auto& input_shape = GetTensorShape(input);
+      const auto& filter_shape = GetTensorShape(filter);
+      const auto& output_shape = GetTensorShape(output);
+      const auto& bias_shape = GetTensorShape(bias);
+      if (!VerifySparsity(filter_shape, input_shape, output_shape, &sparsity,
+                          filter->bytes / sizeof(float))) {
+        TF_LITE_KERNEL_LOG(context, "Invalid sparse fully-connected format.");
+        return kTfLiteError;
+      }
+      TF_LITE_ENSURE_OK(context, reference_ops::FullyConnectedSparseWeight(
+                                     sparsity, op_params, input_shape,
+                                     GetTensorData<float>(input), filter_shape,
+                                     GetTensorData<float>(filter), bias_shape,
+                                     GetTensorData<float>(bias), output_shape,
+                                     GetTensorData<float>(output)));
     } else {
       reference_ops::FullyConnected(
           op_params, GetTensorShape(input), GetTensorData<float>(input),
@@ -3087,7 +3202,8 @@ TfLiteStatus EvalFloat(TfLiteContext* context, TfLiteNode* node,
       const auto& filter_shape = GetTensorShape(filter);
       const auto& output_shape = GetTensorShape(output);
       const auto& bias_shape = GetTensorShape(bias);
-      if (!VerifySparsity(filter_shape, input_shape, output_shape, &sparsity)) {
+      if (!VerifySparsity(filter_shape, input_shape, output_shape, &sparsity,
+                          filter->bytes / sizeof(float))) {
         TF_LITE_KERNEL_LOG(context, "Invalid sparse fully-connected format.");
         return kTfLiteError;
       }
@@ -3101,6 +3217,7 @@ TfLiteStatus EvalFloat(TfLiteContext* context, TfLiteNode* node,
             bias_shape, GetTensorData<float>(bias),      // Disable formatting
             output_shape, GetTensorData<float>(output));
       } else if (sparsity.dim_metadata_size == kDimMetadataSizeBlockSparse &&
+                 sparsity.block_map->data[0] == 1 &&
                  sparsity.dim_metadata[2].dense_size == 4) {
         // Block sparse with block size of 1x4.
         optimized_ops::FullyConnectedSparseWeight1x4(
