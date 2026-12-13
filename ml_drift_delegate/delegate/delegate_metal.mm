@@ -305,6 +305,7 @@ MlDriftDelegateOptionsPtr MlDriftMetalDelegateDefaultOptionsPtr() {
       .serialize_program_cache = true,
       .madvise_original_shared_tensors = true,
       .wait_type = kGpuDelegateWaitTypeActive,
+      .enable_moe_decode_fusion = true,
   });
 }
 
@@ -375,7 +376,8 @@ TfLiteDelegatePtr CreateMlDriftMetalDelegate(MlDriftDelegateOptionsPtr options,
     id<MTLCommandQueue> command_queue = (__bridge id<MTLCommandQueue>)(option_value.ptr_value);
     delegate_data->shared_backend = std::make_shared<GpuBackendMetalLitert>(
         *metal_device, delegate_data->options->wait_type, command_queue, runtime_context,
-        delegate_data->options->enable_metal_residency_set);
+        delegate_data->options->enable_metal_residency_set,
+        delegate_data->options->enable_moe_decode_fusion);
 
     switch (delegate_data->options->precision) {
       case kDefault:

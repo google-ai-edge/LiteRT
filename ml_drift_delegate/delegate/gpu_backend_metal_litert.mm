@@ -49,8 +49,10 @@ GpuBackendMetalLitert::GpuBackendMetalLitert(::ml_drift::metal::MetalDevice* dev
                                              GpuDelegateWaitType wait_type,
                                              id<MTLCommandQueue> command_queue,
                                              const LiteRtRuntimeContext* runtime_context,
-                                             bool enable_residency_set)
-    : GpuBackendMetal(device, wait_type, command_queue, enable_residency_set),
+                                             bool enable_residency_set,
+                                             bool enable_moe_decode_fusion)
+    : GpuBackendMetal(device, wait_type, command_queue, enable_residency_set,
+                      enable_moe_decode_fusion),
       runtime_context_(ABSL_DIE_IF_NULL(runtime_context)) {}
 
 GpuBackendMetalLitert::~GpuBackendMetalLitert() = default;
@@ -133,28 +135,9 @@ GpuBackendMetalLitert::GetGpuBufferRequirementsForNonExternalTensors() {
   };
 }
 
-absl::StatusOr<std::unique_ptr<GpuInferenceContext>> GpuBackendMetalLitert::CreateInferenceContext(
-    const ::ml_drift::CreateGpuModelInfo& create_info, ::ml_drift::GpuModel& gpu_model,
-    std::vector<uint8_t>* serialized_model, bool may_share_memory_manager) {
-  auto ctx = std::make_unique<GpuInferenceContextMetalLitert>(
-      this, may_share_memory_manager ? &memory_manager() : nullptr);
-  ABSL_RETURN_IF_ERROR(ctx->metal_ctx().InitFromGpuModel(
-      create_info, &gpu_model, metal_device()->device(), serialized_model));
-  if (@available(macOS 15.0, iOS 18.0, *)) {
-    PopulateResidencySet(create_info, ctx->metal_ctx());
-  }
-  return std::move(ctx);
-}
-
-absl::StatusOr<std::unique_ptr<GpuInferenceContext>> GpuBackendMetalLitert::RestoreInferenceContext(
-    const ::ml_drift::CreateGpuModelInfo& create_info, absl::Span<const uint8_t> serialized_model) {
-  auto ctx = std::make_unique<GpuInferenceContextMetalLitert>(this, &memory_manager());
-  ABSL_RETURN_IF_ERROR(ctx->metal_ctx().RestoreDeserialized(
-      serialized_model, metal_device()->device(), &create_info));
-  if (@available(macOS 15.0, iOS 18.0, *)) {
-    PopulateResidencySet(create_info, ctx->metal_ctx());
-  }
-  return std::move(ctx);
+std::unique_ptr<GpuInferenceContextMetal> GpuBackendMetalLitert::NewInferenceContext(
+    ::ml_drift::metal::MemoryManager* manager, bool selected_decode) {
+  return std::make_unique<GpuInferenceContextMetalLitert>(this, manager, selected_decode);
 }
 
 absl::StatusOr<std::unique_ptr<::ml_drift::SharedMemoryManager>>
@@ -183,8 +166,9 @@ absl::StatusOr<std::unique_ptr<GpuIOBuffer>> GpuBackendMetalLitert::CreateIOBuff
 }
 
 GpuInferenceContextMetalLitert::GpuInferenceContextMetalLitert(
-    GpuBackendMetal* backend, ::ml_drift::metal::MemoryManager* memory_manager)
-    : GpuInferenceContextMetal(backend, memory_manager) {}
+    GpuBackendMetal* backend, ::ml_drift::metal::MemoryManager* memory_manager,
+    bool selected_decode)
+    : GpuInferenceContextMetal(backend, memory_manager, selected_decode) {}
 
 GpuInferenceContextMetalLitert::~GpuInferenceContextMetalLitert() {
   if (post_dispatch_event_ != nullptr) {

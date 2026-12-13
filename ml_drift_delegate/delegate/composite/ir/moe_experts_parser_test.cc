@@ -424,9 +424,49 @@ TEST_F(ConvertMoeExpertsTest, Int4Basic) {
   EXPECT_EQ(attr->model_dim, 64);
   EXPECT_EQ(attr->hidden_dim, 128);
   EXPECT_EQ(attr->weight_type, MoeExpertsAttributes::WeightType::kInt4);
-  EXPECT_TRUE(attr->ff_gate_scale.has_value());
+  ASSERT_TRUE(attr->ff_gate_scale);
+  EXPECT_EQ(interpreter->tensor(attr->ff_gate_scale->id)->type, kTfLiteFloat32);
   EXPECT_TRUE(attr->ff1_scale.has_value());
   EXPECT_TRUE(attr->linear_scale.has_value());
+}
+
+TEST_F(ConvertMoeExpertsTest, PreservesFp16BlockScaleType) {
+  SingleOpInterpreterBuilder builder(kTfLiteBuiltinCustom);
+  builder.SetCustomName("moe");
+  builder.AddInput(kTfLiteFloat32, {1, 1, 1, 64});
+  builder.AddInput(kTfLiteFloat32, {1, 1, 1, 2});
+  builder.AddInput(kTfLiteInt32, {1, 1, 1, 2});
+  for (int p = 0; p < 3; ++p) {
+    const int in = p == 2 ? 128 : 64;
+    const int out = p == 2 ? 64 : 128;
+    builder.AddConstInput(kTfLiteInt4, {out, 4, 1, in},
+                          ZeroBytes(out * 4 * in / 2, 1));
+    builder.AddConstInput(kTfLiteFloat16, {out, 4, 1, in / 32},
+                          ZeroBytes(out * 4 * (in / 32), 2));
+  }
+  builder.AddConstInput(kTfLiteFloat32, {1, 1, 1, 4},
+                        ZeroBytes(4, sizeof(float)));
+  builder.AddOutput(kTfLiteFloat32, {1, 1, 1, 64});
+  const auto params =
+      CreateMoeExpertsParams(4, 2, 64, 128, "int4", "gelu_tanh");
+  builder.SetCustomData(params.data, params.bytes);
+  auto interpreter = builder.Build();
+  ASSERT_NE(interpreter, nullptr);
+  ASSERT_EQ(interpreter->ModifyGraphWithDelegate(delegate_), kTfLiteOk);
+  const auto* model = GetIrModel(delegate_);
+  ASSERT_NE(model, nullptr);
+  ASSERT_FALSE(model->ops().empty());
+  const auto* attr =
+      std::any_cast<MoeExpertsAttributes>(&model->ops()[0]->attr);
+  ASSERT_NE(attr, nullptr);
+  for (auto* scale :
+       {&attr->ff_gate_scale, &attr->ff1_scale, &attr->linear_scale}) {
+    ASSERT_TRUE(*scale);
+    ASSERT_GE((*scale)->id, 0);
+    EXPECT_EQ(interpreter->tensor((*scale)->id)->type, kTfLiteFloat16);
+  }
+  ASSERT_TRUE(attr->linear_scale.has_value());
+  EXPECT_EQ(attr->linear_scale->shape.i, 4);
 }
 
 TEST_F(ConvertMoeExpertsTest, InferAttributesFromTensors) {

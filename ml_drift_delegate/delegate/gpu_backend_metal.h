@@ -57,6 +57,8 @@
 
 namespace litert::ml_drift {
 
+class GpuInferenceContextMetal;
+
 // GpuBackend for Metal.
 class GpuBackendMetal : public GpuBackend {
  public:
@@ -66,8 +68,11 @@ class GpuBackendMetal : public GpuBackend {
   GpuBackendMetal(::ml_drift::metal::MetalDevice* device,
                   GpuDelegateWaitType wait_type,
                   id<MTLCommandQueue> command_queue,
-                  bool enable_residency_set = false);
+                  bool enable_residency_set = false,
+                  bool enable_moe_decode_fusion = true);
   ~GpuBackendMetal() override;
+
+  bool moe_decode_fusion_enabled() const { return enable_moe_decode_fusion_; }
 
   // Implementation of GpuBackend.
   absl::string_view GetBackendName() override;
@@ -91,6 +96,10 @@ class GpuBackendMetal : public GpuBackend {
       const ::ml_drift::CreateGpuModelInfo& create_info,
       ::ml_drift::GpuModel& gpu_model, std::vector<uint8_t>* serialized_model,
       bool may_share_memory_manager) override;
+  absl::StatusOr<std::unique_ptr<GpuInferenceContext>>
+  CreateMoeDecodeInferenceContext(
+      const ::ml_drift::CreateGpuModelInfo& create_info,
+      ::ml_drift::GpuModel& gpu_model) override;
   absl::StatusOr<std::unique_ptr<GpuInferenceContext>> RestoreInferenceContext(
       const ::ml_drift::CreateGpuModelInfo& create_info,
       absl::Span<const uint8_t> serialized_model) override;
@@ -194,12 +203,24 @@ class GpuBackendMetal : public GpuBackend {
   }
 
  protected:
+  virtual std::unique_ptr<GpuInferenceContextMetal> NewInferenceContext(
+      ::ml_drift::metal::MemoryManager* manager, bool selected_decode = false);
+  absl::Status InitMetalContext(
+      GpuInferenceContextMetal& ctx,
+      const ::ml_drift::CreateGpuModelInfo& create_info,
+      ::ml_drift::GpuModel& gpu_model, std::vector<uint8_t>* serialized_model);
+  void RegisterPrivateManager(
+      const std::shared_ptr<::ml_drift::metal::MemoryManager>& manager);
   void PopulateResidencySet(const ::ml_drift::CreateGpuModelInfo& create_info,
                             ::ml_drift::metal::InferenceContext& metal_ctx);
 
  private:
   friend class GpuBackendMetalResidencyTestPeer;
 
+  const bool enable_moe_decode_fusion_ = true;
+  mutable absl::Mutex managers_mutex_;
+  std::vector<std::weak_ptr<::ml_drift::metal::MemoryManager>> private_managers_
+      ABSL_GUARDED_BY(managers_mutex_);
   absl::Mutex residency_mutex_;
 
   void InitResidencySet();
@@ -266,7 +287,8 @@ class GpuInferenceContextMetal : public GpuInferenceContext {
  public:
   explicit GpuInferenceContextMetal(
       GpuBackendMetal* backend,
-      ::ml_drift::metal::MemoryManager* memory_manager = nullptr);
+      ::ml_drift::metal::MemoryManager* memory_manager = nullptr,
+      bool selected_decode = false);
   ~GpuInferenceContextMetal() override = default;
 
   // Implementation of GpuInferenceContext.
@@ -312,10 +334,16 @@ class GpuInferenceContextMetal : public GpuInferenceContext {
   ::ml_drift::metal::InferenceContext& metal_ctx() { return *ctx_; }
   const ::ml_drift::metal::InferenceContext& metal_ctx() const { return *ctx_; }
 
+  const std::shared_ptr<::ml_drift::metal::MemoryManager>& private_manager()
+      const {
+    return private_manager_;
+  }
+
   GpuBackendMetal* metal_backend() const { return backend_; }
 
  private:
   GpuBackendMetal* const backend_;
+  std::shared_ptr<::ml_drift::metal::MemoryManager> private_manager_;
   std::unique_ptr<::ml_drift::metal::InferenceContext> ctx_;
 };
 

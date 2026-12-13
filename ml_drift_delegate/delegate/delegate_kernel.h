@@ -164,6 +164,8 @@ class DelegateKernel {
   }
 
  private:
+  friend class DelegateKernelTestPeer;
+
   // Initializes the delegate kernel using the legacy GraphFloat32 pipeline
   // (the default, non-IrModel path). Called by Initialize().
   absl::Status InitializeGraphFloat32(
@@ -209,7 +211,8 @@ class DelegateKernel {
   absl::Status InitInferenceContextFromSerializedData(
       TfLiteContext* context, const TfLiteDelegateParams* delegate_params,
       const ::ml_drift::CreateGpuModelInfo& create_info,
-      ::ml_drift::GraphFloat32* graph, LiteRtOpSelector& op_selector);
+      ::ml_drift::GraphFloat32* graph, LiteRtOpSelector& op_selector,
+      ::ml_drift::GpuModel* lowered = nullptr);
 
   // Builds inference context from the graph.
   absl::Status InitInferenceContextFromGraph(
@@ -226,6 +229,12 @@ class DelegateKernel {
       const ::ml_drift::CreateGpuModelInfo& create_info,
       ::ml_drift::GraphFloat32* graph);
 
+  template <class Graph, class Selector>
+  absl::Status InitMetalMoePartition(
+      TfLiteContext* context, const TfLiteDelegateParams* delegate_params,
+      const ::ml_drift::CreateGpuModelInfo& create_info,
+      const ::ml_drift::GpuInfo& gpu, Graph& graph, Selector& selector);
+
   // ---- IrModel path (selected at runtime via options->use_ir_model). ----
   // These mirror the GraphFloat32 helpers above but operate on an IrModel and
   // the IrModel-specific op selector.
@@ -240,7 +249,8 @@ class DelegateKernel {
   absl::Status InitInferenceContextFromSerializedData(
       TfLiteContext* context, const TfLiteDelegateParams* delegate_params,
       const ::ml_drift::CreateGpuModelInfo& create_info,
-      ::ml_drift::ir::IrModel* model, ir::LiteRtOpSelector* op_selector);
+      ::ml_drift::ir::IrModel* model, ir::LiteRtOpSelector* op_selector,
+      ::ml_drift::GpuModel* lowered = nullptr);
 
   absl::Status InitInferenceContextFromGraph(
       TfLiteContext* context, const TfLiteDelegateParams* delegate_params,

@@ -41,7 +41,8 @@ class GpuBackendMetalLitert : public GpuBackendMetal {
                                  GpuDelegateWaitType wait_type,
                                  id<MTLCommandQueue> command_queue,
                                  const LiteRtRuntimeContext* runtime_context,
-                                 bool enable_residency_set = false);
+                                 bool enable_residency_set = false,
+                                 bool enable_moe_decode_fusion = true);
   ~GpuBackendMetalLitert() override;
 
   // Implementation of GpuBackend.
@@ -58,13 +59,6 @@ class GpuBackendMetalLitert : public GpuBackendMetal {
       ::ml_drift::DataType data_type) override;
   absl::StatusOr<GpuBufferRequirements>
   GetGpuBufferRequirementsForNonExternalTensors() override;
-  absl::StatusOr<std::unique_ptr<GpuInferenceContext>> CreateInferenceContext(
-      const ::ml_drift::CreateGpuModelInfo& create_info,
-      ::ml_drift::GpuModel& gpu_model, std::vector<uint8_t>* serialized_model,
-      bool may_share_memory_manager) override;
-  absl::StatusOr<std::unique_ptr<GpuInferenceContext>> RestoreInferenceContext(
-      const ::ml_drift::CreateGpuModelInfo& create_info,
-      absl::Span<const uint8_t> serialized_model) override;
   absl::StatusOr<std::unique_ptr<::ml_drift::SharedMemoryManager>>
   CreateSharedMemoryManager(
       const ::ml_drift::CreateGpuModelInfo& create_info,
@@ -75,6 +69,8 @@ class GpuBackendMetalLitert : public GpuBackendMetal {
       GpuMemoryHandle gpu_memory) override;
 
  private:
+  std::unique_ptr<GpuInferenceContextMetal> NewInferenceContext(
+      ::ml_drift::metal::MemoryManager* manager, bool selected_decode) override;
   const LiteRtRuntimeContext* const runtime_context_;
 };
 
@@ -82,7 +78,8 @@ class GpuInferenceContextMetalLitert : public GpuInferenceContextMetal {
  public:
   explicit GpuInferenceContextMetalLitert(
       GpuBackendMetal* backend,
-      ::ml_drift::metal::MemoryManager* memory_manager = nullptr);
+      ::ml_drift::metal::MemoryManager* memory_manager = nullptr,
+      bool selected_decode = false);
   ~GpuInferenceContextMetalLitert() override;
 
   absl::StatusOr<GpuEventHandle> GetPreDispatchEvent() override;
