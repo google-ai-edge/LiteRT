@@ -20,7 +20,8 @@
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_environment_options.h"
 
-LiteRtStatus LiteRtPropagateMinLoggerSeverityWithCompilerContext(
+LITERT_NO_CFI_CHECK LiteRtStatus
+LiteRtPropagateMinLoggerSeverityWithCompilerContext(
     const LiteRtCompilerContext* compiler_context,
     LiteRtEnvironmentOptions options) {
   LiteRtAny min_logger_severity;
