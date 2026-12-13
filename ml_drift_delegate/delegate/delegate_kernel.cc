@@ -666,25 +666,39 @@ absl::Status DelegateKernel::InitializeExternalSharedConstantTensors(
               // faulted in.
               const ::ml_drift::TensorDescriptor descriptor =
                   tensor->GetDescriptor();
-              absl::Status insert_status =
-                  shared_memory_serialization_cache->InsertWithWriter(
-                      global_id.value, !global_id.IsSourceId(), descriptor,
-                      descriptor.GetMemorySizeInBytes(),
-                      [&](absl::Span<uint8_t> staging) {
-                        return backend_->ReadSpatialTensorData(*tensor,
-                                                               staging);
-                      });
-              if (absl::IsUnimplemented(insert_status)) {
-                // The backend can't read this tensor directly. Nothing was
-                // inserted, so fall back to reading it into a descriptor
-                // first.
-                ::ml_drift::TensorDescriptor descriptor_with_data =
-                    tensor->GetDescriptor();
-                ABSL_RETURN_IF_ERROR(backend_->ReadSpatialTensorToDescriptor(
-                    *tensor, descriptor_with_data));
-                insert_status = shared_memory_serialization_cache->Insert(
-                    global_id.value, !global_id.IsSourceId(),
-                    descriptor_with_data);
+              absl::Status insert_status;
+              if (auto host_span = backend_->GetSpatialTensorHostSpan(*tensor);
+                  host_span.ok()) {
+                // On unified-memory shared buffers (e.g. Metal), write directly
+                // from the GPU buffer to the cache file without allocating or
+                // copying through a CPU staging buffer.
+                insert_status =
+                    shared_memory_serialization_cache->InsertFromSpan(
+                        global_id.value, !global_id.IsSourceId(), descriptor,
+                        *host_span);
+              } else if (absl::IsUnimplemented(host_span.status())) {
+                insert_status =
+                    shared_memory_serialization_cache->InsertWithWriter(
+                        global_id.value, !global_id.IsSourceId(), descriptor,
+                        descriptor.GetMemorySizeInBytes(),
+                        [&](absl::Span<uint8_t> staging) {
+                          return backend_->ReadSpatialTensorData(*tensor,
+                                                                 staging);
+                        });
+                if (absl::IsUnimplemented(insert_status)) {
+                  // The backend can't read this tensor directly. Nothing was
+                  // inserted, so fall back to reading it into a descriptor
+                  // first.
+                  ::ml_drift::TensorDescriptor descriptor_with_data =
+                      tensor->GetDescriptor();
+                  ABSL_RETURN_IF_ERROR(backend_->ReadSpatialTensorToDescriptor(
+                      *tensor, descriptor_with_data));
+                  insert_status = shared_memory_serialization_cache->Insert(
+                      global_id.value, !global_id.IsSourceId(),
+                      descriptor_with_data);
+                }
+              } else {
+                insert_status = host_span.status();
               }
               ABSL_RETURN_IF_ERROR(insert_status);
               // Release the tensor memory now that the cache holds a copy.

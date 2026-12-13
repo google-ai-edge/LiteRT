@@ -443,8 +443,54 @@ absl::StatusOr<std::unique_ptr<GpuTensorWrapper>> GpuBackendMetal::CreateTensorW
 
 absl::Status GpuBackendMetal::ReadSpatialTensorToDescriptor(::ml_drift::GpuSpatialTensor& tensor,
                                                             ::ml_drift::TensorDescriptor& desc) {
-  auto* metal_tensor = static_cast<::ml_drift::metal::MetalSpatialTensor*>(&tensor);
-  return metal_tensor->ToDescriptor(&desc, device_->device());
+  @autoreleasepool {
+    auto* metal_tensor = static_cast<::ml_drift::metal::MetalSpatialTensor*>(&tensor);
+    return metal_tensor->ToDescriptor(&desc, device_->device());
+  }
+}
+
+absl::StatusOr<absl::Span<const uint8_t>> GpuBackendMetal::GetSpatialTensorHostSpan(
+    ::ml_drift::GpuSpatialTensor& tensor) {
+  // Drain ARC-autoreleased MTLBuffer handles (e.g. from GetBufferHandle())
+  // locally so ReleaseSpatialTensorMemory() frees pre-remap GPU weight buffers
+  // immediately instead of keeping them pinned in DelegateKernel Init()'s outer
+  // autorelease pool.
+  @autoreleasepool {
+    auto* metal_tensor = static_cast<::ml_drift::metal::MetalSpatialTensor*>(&tensor);
+    const ::ml_drift::TensorStorageType storage_type = metal_tensor->GetStorageType();
+    id<MTLBuffer> buffer = metal_tensor->GetBufferHandle();
+    if ((storage_type != ::ml_drift::TensorStorageType::kBuffer &&
+         storage_type != ::ml_drift::TensorStorageType::kImageBuffer) ||
+        buffer == nil || buffer.storageMode != MTLStorageModeShared) {
+      return absl::UnimplementedError(
+          "GetSpatialTensorHostSpan only supports shared Metal buffer tensors.");
+    }
+    const uint64_t size = metal_tensor->GetMemorySizeInBytes();
+    if (size == 0) {
+      return absl::Span<const uint8_t>();
+    }
+    const void* base = [buffer contents];
+    if (base == nullptr) {
+      return absl::InternalError(
+          "Shared Metal buffer returned null from [buffer contents].");
+    }
+    const void* ptr = metal_tensor->GetBufferPointer();
+    const uintptr_t base_addr = reinterpret_cast<uintptr_t>(base);
+    const uintptr_t ptr_addr = reinterpret_cast<uintptr_t>(ptr);
+    const uint64_t buffer_len = static_cast<uint64_t>(buffer.length);
+    if (ptr_addr < base_addr) {
+      return absl::OutOfRangeError(
+          "Metal tensor buffer pointer precedes buffer start.");
+    }
+    const uint64_t offset = static_cast<uint64_t>(ptr_addr - base_addr);
+    if (offset > buffer_len || size > buffer_len - offset) {
+      return absl::OutOfRangeError(
+          absl::StrCat("Metal tensor span [offset=", offset, ", size=", size,
+                       "] exceeds MTLBuffer length ", buffer_len, "."));
+    }
+    return absl::MakeConstSpan(static_cast<const uint8_t*>(ptr),
+                               static_cast<size_t>(size));
+  }
 }
 
 absl::Status GpuBackendMetal::ReadSpatialTensorData(::ml_drift::GpuSpatialTensor& tensor,
@@ -454,16 +500,10 @@ absl::Status GpuBackendMetal::ReadSpatialTensorData(::ml_drift::GpuSpatialTensor
     return absl::InvalidArgumentError(
         "ReadSpatialTensorData: the destination size doesn't match the tensor size.");
   }
-  const ::ml_drift::TensorStorageType storage_type = metal_tensor->GetStorageType();
-  if ((storage_type != ::ml_drift::TensorStorageType::kBuffer &&
-       storage_type != ::ml_drift::TensorStorageType::kImageBuffer) ||
-      metal_tensor->GetBufferHandle() == nil) {
-    return absl::UnimplementedError("ReadSpatialTensorData only supports buffer tensors.");
-  }
-  // Buffers use shared storage, so the GPU data is directly CPU-accessible once the GPU work
-  // completed (like MetalSpatialTensor::ReadData): copy it straight into `dst`.
+  ABSL_ASSIGN_OR_RETURN(absl::Span<const uint8_t> host_span,
+                        GetSpatialTensorHostSpan(tensor));
   if (!dst.empty()) {
-    std::memcpy(dst.data(), metal_tensor->GetBufferPointer(), dst.size());
+    std::memcpy(dst.data(), host_span.data(), dst.size());
   }
   return absl::OkStatus();
 }

@@ -235,6 +235,21 @@ class GpuBackend {
       ::ml_drift::GpuSpatialTensor& tensor,
       ::ml_drift::TensorDescriptor& desc) = 0;
 
+  // Returns a non-owning CPU-readable view of
+  // `tensor.GetDescriptor().GetMemorySizeInBytes()` bytes backing `tensor`
+  // when the tensor resides in CPU-accessible unified/shared memory. The caller
+  // must already have synchronized any prior GPU work writing to `tensor`, and
+  // the returned span becomes invalid once `tensor` is released, updated, or
+  // modified by subsequent GPU work. Returns UnimplementedError if the backend
+  // or tensor storage type does not support direct CPU reads without copying
+  // (callers should only fall back on UnimplementedError and propagate other
+  // errors).
+  // [OPTIONAL] Only for LiteRT delegates.
+  virtual absl::StatusOr<absl::Span<const uint8_t>> GetSpatialTensorHostSpan(
+      ::ml_drift::GpuSpatialTensor& tensor) {
+    return absl::UnimplementedError("GetSpatialTensorHostSpan not supported.");
+  }
+
   // Reads the GPU data of the given spatial tensor into `dst`, which must be
   // exactly `tensor.GetDescriptor().GetMemorySizeInBytes()` bytes. Unlike
   // ReadSpatialTensorToDescriptor(), the caller provides the CPU memory, e.g. a
