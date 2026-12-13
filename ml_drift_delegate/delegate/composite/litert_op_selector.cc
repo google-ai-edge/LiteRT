@@ -49,6 +49,7 @@
 #include "ml_drift_delegate/delegate/composite/l2_clip_parser.h"
 #include "ml_drift_delegate/delegate/composite/moe_experts_kernel.h"
 #include "ml_drift_delegate/delegate/composite/moe_experts_parser.h"
+#include "ml_drift_delegate/delegate/composite/moe_shared_expert.h"
 #include "ml_drift_delegate/delegate/composite/qkv_norm_rope_kernel.h"
 #include "ml_drift_delegate/delegate/composite/qkv_norm_rope_parser.h"
 #include "ml_drift_delegate/delegate/composite/qsa_indexer_update_kernel.h"
@@ -63,6 +64,7 @@
 #include "ml_drift_delegate/delegate/composite/sparse_sdpa_transposed_kernel.h"
 #include "ml_drift_delegate/delegate/composite/sparse_sdpa_transposed_parser.h"
 #include "ml_drift_delegate/delegate/composite/symmetric_quantized_fully_connected.h"
+#include "tflite/c/common.h"
 
 namespace litert::ml_drift {
 
@@ -352,6 +354,67 @@ absl::Status LiteRtOpSelector::GPUSubgraphFromGraph(
   return ::ml_drift::GPUSubgraphFromGraph(create_info_.hints, gpu_info_, graph,
                                           first_node_id, consumed_nodes,
                                           new_consumed_nodes, model_builder);
+}
+
+MetalMoeOpSelector::MetalMoeOpSelector(
+    const ::ml_drift::CreateGpuModelInfo* info, const ::ml_drift::GpuInfo* gpu,
+    const TfLiteContext* context,
+    const std::set<::ml_drift::ValueId>* shared_ids,
+    const absl::flat_hash_map<int, int>* fc_weights,
+    MetalMoeSelection::FcFactory create_fc)
+    : LiteRtOpSelector(info, gpu),
+      context_(context),
+      selection_{create_fc},
+      shared_ids_(shared_ids),
+      fc_weights_(fc_weights) {}
+
+absl::Status MetalMoeOpSelector::GPUOperationFromNode(
+    const ::ml_drift::OperationDef& op_def,
+    const std::vector<::ml_drift::Value*>& inputs,
+    const std::vector<::ml_drift::Value*>& outputs,
+    const ::ml_drift::Node& node, ::ml_drift::GpuModelBuilder* model_builder) {
+  auto pending = shared_adds_.find(node.id);
+  if (pending != shared_adds_.end()) {
+    auto shared = std::move(pending->second);
+    shared_adds_.erase(pending);
+    return CreateMoeExpertsFromNode(
+        create_info_, shared.moe_inputs, outputs, *shared.moe, model_builder,
+        &shared, false, &*external_destinations_, &selection_, context_);
+  }
+  if (node.operation.type == kMoeExpertsType && !stock_nodes_.count(node.id)) {
+    return CreateMoeExpertsFromNode(
+        create_info_, inputs, outputs, node, model_builder, nullptr, false,
+        external_destinations_ ? &*external_destinations_ : nullptr,
+        &selection_, context_);
+  }
+  return LiteRtOpSelector::GPUOperationFromNode(op_def, inputs, outputs, node,
+                                                model_builder);
+}
+
+absl::Status MetalMoeOpSelector::GPUSubgraphFromGraph(
+    const ::ml_drift::GraphFloat32& graph, ::ml_drift::NodeId first_node_id,
+    const std::set<::ml_drift::NodeId>& consumed_nodes,
+    std::set<::ml_drift::NodeId>* new_consumed_nodes,
+    ::ml_drift::GpuModelBuilder* model_builder) {
+  if (!external_destinations_ && IsDecodeMetalDevice(gpu_info_, 1)) {
+    external_destinations_ = MoeExternalDestinations(graph, create_info_);
+  }
+  // Emit at the add so all external inputs have been produced.
+  if (shared_adds_.contains(first_node_id)) {
+    return absl::UnimplementedError("Emit shared experts at the add");
+  }
+  if (context_ && external_destinations_) {
+    if (auto shared = MatchSharedExpert(
+            graph, first_node_id, consumed_nodes, context_,
+            *external_destinations_, create_info_, model_builder, shared_ids_,
+            fc_weights_, &selection_, &stock_nodes_)) {
+      *new_consumed_nodes = shared->replaced;
+      shared_adds_.emplace(shared->add, std::move(*shared));
+      return absl::OkStatus();
+    }
+  }
+  return LiteRtOpSelector::GPUSubgraphFromGraph(
+      graph, first_node_id, consumed_nodes, new_consumed_nodes, model_builder);
 }
 
 }  // namespace litert::ml_drift

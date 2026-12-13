@@ -380,6 +380,9 @@ struct MlDriftDelegateOptions {
   // kernel is created. Use it on a host without a GPU (driver) to tell whether
   // a model can be fully delegated. The delegated graph can't be invoked.
   bool partition_only = false;
+
+  // Fuse eligible routed and shared decode kernels on M-series Metal.
+  bool enable_moe_decode_fusion = true;
 };
 
 namespace litert::ml_drift {
