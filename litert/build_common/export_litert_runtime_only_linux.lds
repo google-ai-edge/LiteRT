@@ -13,6 +13,14 @@ VERS_1.0 {
     LiteRt*;
     kLiteRtRuntimeBuiltin;
 
+    /* TFLite Opaque C APIs for custom ops registered via LiteRtSetOpResolverOption */
+    TfLiteFloatArray*;
+    TfLiteIntArray*;
+    TfLiteOpaque*;
+    TfLiteOperator*;
+    TfLiteQuantizationTypeGetName;
+    TfLiteTypeGetName;
+
   local:
 
     /* c/litert_layout.h */
