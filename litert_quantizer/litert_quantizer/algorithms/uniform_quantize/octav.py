@@ -129,6 +129,7 @@ def _guess_clipping_with_octav(
             axis=axis,
             where=guess_mask,
             keepdims=True,
+            dtype=np.result_type(x.dtype, guess.dtype),
         ),
         out=guess,
     )
