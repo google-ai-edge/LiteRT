@@ -175,6 +175,7 @@ class MlDriftWebGpuEnvironment
   };
 
   MlDriftWebGpuEnvironment();
+  explicit MlDriftWebGpuEnvironment(wgpu::BackendType preferred_backend_type);
   ~MlDriftWebGpuEnvironment() override;
 
   MlDriftWebGpuEnvironment(const MlDriftWebGpuEnvironment&) = delete;
