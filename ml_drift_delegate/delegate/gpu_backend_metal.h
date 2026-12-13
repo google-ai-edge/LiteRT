@@ -21,6 +21,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -146,7 +147,21 @@ class GpuBackendMetal : public GpuBackend {
   absl::StatusOr<uint64_t> GetSizeOfMemoryAllocatedForConstantTensors()
       const override;
 
+  // Enables or disables persistent Metal residency pinning (`requestResidency`
+  // + periodic heartbeat). Ignored if the working-set budget has already been
+  // exceeded. On macOS, disabling ends persistent residency while keeping a
+  // within-budget set attached to the command queue (matching the default
+  // `enable_residency_set=false` state); on other Apple platforms, disabling
+  // also detaches the set from the command queue.
   void SetResidencyRuntimeEnabled(bool enabled);
+
+  // Synchronously updates residency set membership when a bound tensor changes
+  // from `(old_buffer, old_texture)` to `(new_buffer, new_texture)`, committing
+  // and enforcing the working-set budget before pinning newly added resources.
+  void UpdateResidencyForBinding(id<MTLBuffer> old_buffer,
+                                 id<MTLBuffer> new_buffer,
+                                 id<MTLTexture> old_texture,
+                                 id<MTLTexture> new_texture);
 
   // Metal Delegate wait type options.
   GpuDelegateWaitType wait_type() const { return wait_type_; }
@@ -157,12 +172,6 @@ class GpuBackendMetal : public GpuBackend {
   // Underlying Metal command queue.
   id<MTLCommandQueue> command_queue() const { return command_queue_; }
   id<MTLResidencySet> residency_set() const { return residency_set_; }
-  // Updates reference counts in the Metal residency set when a tensor binding
-  // changes from `old_alloc` to `new_alloc`. Returns true if the residency set
-  // membership changed and needs to be committed.
-  API_AVAILABLE(macos(15.0), ios(18.0))
-  bool UpdateResidencyAllocation(id<MTLAllocation> old_alloc,
-                                 id<MTLAllocation> new_alloc);
   // Set up a new command queue to the underying Metal command queue.
   void set_command_queue(id<MTLCommandQueue> command_queue) {
     command_queue_ = command_queue;
@@ -187,12 +196,41 @@ class GpuBackendMetal : public GpuBackend {
                             ::ml_drift::metal::InferenceContext& metal_ctx);
 
  private:
+  friend class GpuBackendMetalResidencyTestPeer;
+
   absl::Mutex residency_mutex_;
 
   void InitResidencySet();
   void StartHeartbeat();
-  void StopHeartbeat();
+  // Stops the heartbeat thread. Unless `force` is true, keeps it running if
+  // residency is still enabled and active when `residency_mutex_` is acquired.
+  void StopHeartbeat(bool force);
   void ReleaseResidencyLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(residency_mutex_);
+  API_AVAILABLE(macos(15.0), ios(18.0))
+  void DisableResidencyForBudgetLocked()
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(residency_mutex_);
+  API_AVAILABLE(macos(15.0), ios(18.0))
+  void ActivateResidencyLocked(bool* start_heartbeat)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(residency_mutex_);
+  API_AVAILABLE(macos(15.0), ios(18.0))
+  bool UpdateResidencyAllocationLocked(id<MTLAllocation> old_alloc,
+                                       id<MTLAllocation> new_alloc,
+                                       uint64_t* added_bytes = nullptr,
+                                       uint64_t* removed_bytes = nullptr)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(residency_mutex_);
+  uint64_t GetRecommendedMaxWorkingSetSizeLocked() const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(residency_mutex_);
+  uint64_t GetCurrentAllocatedSizeLocked() const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(residency_mutex_);
+  // Checks `candidate_set_bytes` against 85% of `recommendedMaxWorkingSetSize`
+  // and total device `currentAllocatedSize` against
+  // `recommendedMaxWorkingSetSize`. If exceeded, calls
+  // `DisableResidencyForBudgetLocked()` and returns false (caller must call
+  // `StopHeartbeat()` after releasing `residency_mutex_`).
+  API_AVAILABLE(macos(15.0), ios(18.0))
+  bool CheckResidencyBudgetLocked(uint64_t candidate_set_bytes,
+                                  bool log_when_within_budget)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(residency_mutex_);
 
   std::unique_ptr<::ml_drift::metal::MetalDevice> device_owned_;
   ::ml_drift::metal::MetalDevice* const device_;
@@ -206,13 +244,20 @@ class GpuBackendMetal : public GpuBackend {
   id<MTLComputeCommandEncoder> compute_command_encoder_ = nullptr;
   ::ml_drift::metal::MemoryManager memory_manager_;
   id<MTLResidencySet> residency_set_ = nil;
-  absl::flat_hash_map<const void*, int> residency_allocation_ref_counts_;
+  absl::flat_hash_map<const void*, int> residency_allocation_ref_counts_
+      ABSL_GUARDED_BY(residency_mutex_);
   std::thread heartbeat_thread_ ABSL_GUARDED_BY(residency_mutex_);
   std::unique_ptr<absl::Notification> stop_heartbeat_
       ABSL_GUARDED_BY(residency_mutex_);
 
   bool residency_active_ ABSL_GUARDED_BY(residency_mutex_) = false;
+  bool residency_queue_attached_ ABSL_GUARDED_BY(residency_mutex_) = false;
   bool residency_runtime_enabled_ ABSL_GUARDED_BY(residency_mutex_) = false;
+  bool residency_budget_exceeded_ ABSL_GUARDED_BY(residency_mutex_) = false;
+  std::optional<uint64_t> residency_recommended_max_override_for_test_
+      ABSL_GUARDED_BY(residency_mutex_);
+  std::optional<uint64_t> residency_current_allocated_override_for_test_
+      ABSL_GUARDED_BY(residency_mutex_);
 };
 
 class GpuInferenceContextMetal : public GpuInferenceContext {

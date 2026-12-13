@@ -1830,6 +1830,34 @@ macos_unit_test(
     deps = [":buffer_handler_metal_test_lib"],
 )
 
+objc_library(
+    name = "gpu_backend_metal_residency_test_lib",
+    testonly = 1,
+    srcs = ["gpu_backend_metal_residency_test.mm"],
+    deps = [
+        ":delegate_options",
+        ":gpu_backend_metal",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/synchronization",
+        # Dependency placeholder: apple_frameworks Foundation,
+        # Dependency placeholder: apple_frameworks Metal,
+        # Dependency placeholder: apple_frameworks XCTest,
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:gpu_model_builder",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common/task:tensor_desc",
+        "@ml_drift//ml_drift/metal:inference_context",
+        "@ml_drift//ml_drift/metal:metal_device",
+        "@ml_drift//ml_drift/metal:metal_spatial_tensor",
+    ],
+)
+
+macos_unit_test(
+    name = "gpu_backend_metal_residency_test_macos",
+    minimum_os_version = "12.0",
+    deps = [":gpu_backend_metal_residency_test_lib"],
+)
+
 # For MLD Android package.
 exports_files(srcs = ["delegate_options.h"])
 
