@@ -380,6 +380,10 @@ struct MlDriftDelegateOptions {
   // kernel is created. Use it on a host without a GPU (driver) to tell whether
   // a model can be fully delegated. The delegated graph can't be invoked.
   bool partition_only = false;
+
+  // Fuse eligible single-token HC up/mean kernels on M-series Metal by default.
+  // Set false to keep the stock kernels.
+  bool enable_hc_up_mean_fusion = true;
 };
 
 namespace litert::ml_drift {

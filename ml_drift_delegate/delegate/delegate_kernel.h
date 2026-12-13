@@ -23,6 +23,7 @@
 
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
+#include "absl/functional/function_ref.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/synchronization/blocking_counter.h"  // from @com_google_absl
@@ -46,6 +47,8 @@
 namespace litert::ml_drift {
 
 class DelegateKernel {
+  friend class HcKernelTestPeer;
+
  public:
   virtual ~DelegateKernel();
 
@@ -209,14 +212,17 @@ class DelegateKernel {
   absl::Status InitInferenceContextFromSerializedData(
       TfLiteContext* context, const TfLiteDelegateParams* delegate_params,
       const ::ml_drift::CreateGpuModelInfo& create_info,
-      ::ml_drift::GraphFloat32* graph, LiteRtOpSelector& op_selector);
+      ::ml_drift::GraphFloat32* graph, LiteRtOpSelector& op_selector,
+      bool has_seeds,
+      absl::FunctionRef<bool(std::unique_ptr<::ml_drift::GpuModel>&)> try_hc);
 
   // Builds inference context from the graph.
   absl::Status InitInferenceContextFromGraph(
       TfLiteContext* context, const TfLiteDelegateParams* delegate_params,
       const ::ml_drift::CreateGpuModelInfo& create_info,
       ::ml_drift::GraphFloat32* graph, LiteRtOpSelector& op_selector,
-      std::vector<uint8_t>* serialized_model);
+      std::vector<uint8_t>* serialized_model,
+      ::ml_drift::GpuModel* stock = nullptr);
 
   // Initializes the inference context `ctx_`. If the model has been serialized,
   // restores the inference context from the serialized data. Otherwise,
@@ -224,7 +230,8 @@ class DelegateKernel {
   absl::Status InitInferenceContext(
       TfLiteContext* context, const TfLiteDelegateParams* delegate_params,
       const ::ml_drift::CreateGpuModelInfo& create_info,
-      ::ml_drift::GraphFloat32* graph);
+      ::ml_drift::GraphFloat32* graph,
+      absl::Span<const ::ml_drift::NodeId> seeds = {});
 
   // ---- IrModel path (selected at runtime via options->use_ir_model). ----
   // These mirror the GraphFloat32 helpers above but operate on an IrModel and

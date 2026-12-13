@@ -77,9 +77,16 @@ SerializationProgramCache::SerializationProgramCache(
 
 SerializationProgramCache::SerializationProgramCache(
     absl::string_view directory_path, absl::string_view model_token)
-    : SerializationProgramCache(
+    : SerializationProgramCache(directory_path, model_token, /*create=*/true) {}
+
+SerializationProgramCache::SerializationProgramCache(
+    absl::string_view directory_path, absl::string_view model_token,
+    bool create)
+    : fd_(FileDescriptor::Open(
           JoinPath(directory_path,
-                   absl::StrCat(model_token, "_mldrift_program_cache.bin"))) {}
+                   absl::StrCat(model_token, "_mldrift_program_cache.bin"))
+              .c_str(),
+          create ? (O_RDWR | O_CREAT) : O_RDWR, 0644)) {}
 
 absl::Status SerializationProgramCache::Insert(uint64_t key,
                                                absl::string_view value) {
