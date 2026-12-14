@@ -93,6 +93,7 @@
 #include "litert/vendors/nvidia/dispatch/aot_artifact.h"
 #include "litert/vendors/nvidia/dispatch/dispatch_profiler.h"
 #include "litert/vendors/nvidia/dispatch/draft_chain.h"
+#include "litert/vendors/nvidia/dispatch/dump_outputs_spec.h"
 #include "litert/vendors/nvidia/dispatch/fused_topk_registry.h"
 #include "litert/vendors/nvidia/dispatch/greedy_sampler_c_api.h"
 #include "litert/vendors/nvidia/dispatch/greedy_sampler_kernel.h"
@@ -9941,28 +9942,15 @@ class LiteRtDispatchInvocationContextT {
   }
 
   static std::string DumpOutputsDir() {
-    const char* spec = DumpOutputsSpec();
-    if (spec == nullptr) return "";
-    const char* colon = std::strchr(spec, ':');
-    return colon == nullptr ? std::string(spec) : std::string(spec, colon);
+    return litert::nvidia::ParseDumpOutputsSpec(DumpOutputsSpec()).dir;
   }
 
   static int DumpOutputsMaxSteps() {
-    const char* spec = DumpOutputsSpec();
-    const char* colon = spec == nullptr ? nullptr : std::strchr(spec, ':');
-    if (colon == nullptr) return 8;
-    const int steps = std::atoi(colon + 1);
-    return steps > 0 ? steps : 8;
+    return litert::nvidia::ParseDumpOutputsSpec(DumpOutputsSpec()).max_steps;
   }
 
   static size_t DumpOutputsMaxBytes() {
-    const char* spec = DumpOutputsSpec();
-    const char* colon = spec == nullptr ? nullptr : std::strchr(spec, ':');
-    const char* second =
-        colon == nullptr ? nullptr : std::strchr(colon + 1, ':');
-    if (second == nullptr) return size_t{16} << 20;
-    const long mb = std::atol(second + 1);
-    return (mb > 0 ? static_cast<size_t>(mb) : size_t{16}) << 20;
+    return litert::nvidia::ParseDumpOutputsSpec(DumpOutputsSpec()).max_bytes;
   }
 
   static uint64_t NextDumpOutputsSeq() {
