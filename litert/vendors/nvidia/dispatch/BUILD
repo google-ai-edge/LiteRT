@@ -524,6 +524,26 @@ cc_test(
     ],
 )
 
+# Pure-host validation and batch planning for LiteRtDispatchNvidiaCopyTensorBuffers.
+cc_test(
+    name = "tensor_buffer_copy_test",
+    srcs = [
+        "tensor_buffer_copy.h",
+        "tensor_buffer_copy_test.cc",
+        "tensor_buffer_layout.h",
+        "tensor_buffer_view.h",
+    ],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/c:litert_layout",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_tensor_buffer_types",
+        "//litert/cc:litert_expected",
+        "//litert/vendors/nvidia:cache_layout",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cc_test(
     name = "quant_cache_dispatch_test",
     srcs = ["quant_cache_dispatch_test.cc"],
