@@ -297,15 +297,19 @@ LiteRtOpT& Window(Graph& graph, LiteRtTensorT& state, LiteRtTensorT& x,
 LiteRtTensorT& WindowState(
     Graph& graph, LiteRtOpT& window, std::vector<int32_t> begin, int number,
     std::vector<int32_t> dims = {1, kTaps - 1, kChannels},
-    bool is_output = true, LiteRtElementType type = kF32) {
+    bool is_output = true, LiteRtElementType type = kF32,
+    LiteRtOpT** slice_op_out = nullptr) {
   auto& out =
       graph.Tensor(Numbered("kv_cache_vstep_c", number).c_str(), type, dims);
-  graph.Op(
+  auto& slice = graph.Op(
       kLiteRtOpCodeTflSlice,
       {window.Outputs().front(),
        &graph.Constant(Numbered("begin", number).c_str(), std::move(begin)),
        &graph.Constant(Numbered("size", number).c_str(), dims)},
       {&out});
+  if (slice_op_out != nullptr) {
+    *slice_op_out = &slice;
+  }
   if (is_output) {
     graph.Output(out);
   }
@@ -320,6 +324,7 @@ struct Windowed {
   LiteRtTensorT* state = nullptr;
   LiteRtOpT* conv = nullptr;
   LiteRtOpT* window = nullptr;
+  std::vector<LiteRtOpT*> slices;
 
   explicit Windowed(int rows, const WindowForm& form = {},
                     bool window_first = false) {
@@ -333,7 +338,10 @@ struct Windowed {
       window = &Window(graph, *state, *x, 0, form);
     }
     for (int row = 0; row + 1 < rows; ++row) {
-      WindowState(graph, *window, {0, row + 1, 0}, row);
+      LiteRtOpT* slice = nullptr;
+      WindowState(graph, *window, {0, row + 1, 0}, row,
+                  {1, kTaps - 1, kChannels}, /*is_output=*/true, kF32, &slice);
+      slices.push_back(slice);
     }
   }
 };
@@ -579,9 +587,35 @@ TEST(StateReadersTest, TheReadersOfAConvolutionsStateGoTogether) {
   Windowed windowed(4);
   LiteRtOp conv = windowed.conv;
   LiteRtOp window = windowed.window;
-  // In one island: not split, wherever the SLICEs of the window are (here,
-  // not selected).
-  EXPECT_THAT(Split(windowed.graph, {{conv, 0}, {window, 0}}), IsEmpty());
+  std::unordered_map<LiteRtOp, size_t> all_together = {
+      {conv, 0}, {window, 0}};
+  for (LiteRtOpT* slice : windowed.slices) {
+    all_together[slice] = 0;
+  }
+  // Convolution, window, and every SLICE of the window in one island: not
+  // split.
+  EXPECT_THAT(Split(windowed.graph, all_together), IsEmpty());
+  // Any SLICE of the window left outside the island would make the window a
+  // subgraph output (refused by IsStateWindow at compile): conv leaves.
+  auto missing_slices = Split(windowed.graph, {{conv, 0}, {window, 0}});
+  ASSERT_THAT(missing_slices, SizeIs(1));
+  EXPECT_EQ(missing_slices[0].state, windowed.state);
+  EXPECT_THAT(missing_slices[0].composites, ElementsAre(conv));
+
+  auto one_slice_unselected = all_together;
+  one_slice_unselected.erase(windowed.slices.back());
+  auto missing_one = Split(windowed.graph, one_slice_unselected);
+  ASSERT_THAT(missing_one, SizeIs(1));
+  EXPECT_EQ(missing_one[0].state, windowed.state);
+  EXPECT_THAT(missing_one[0].composites, ElementsAre(conv));
+
+  auto one_slice_other_island = all_together;
+  one_slice_other_island[windowed.slices.back()] = 1;
+  auto split_slice = Split(windowed.graph, one_slice_other_island);
+  ASSERT_THAT(split_slice, SizeIs(1));
+  EXPECT_EQ(split_slice[0].state, windowed.state);
+  EXPECT_THAT(split_slice[0].composites, ElementsAre(conv));
+
   // An op that is not selected between the two puts them in two islands.
   auto apart = Split(windowed.graph, {{conv, 0}, {window, 1}});
   ASSERT_THAT(apart, SizeIs(1));
@@ -644,6 +678,331 @@ TEST(StateReadersTest, AStateWithOneReaderIsNeverSplit) {
   Blocks other(2);
   Reader(other.graph, *other.state);
   EXPECT_THAT(Split(other.graph, {{other.blocks[0], 0}}), IsEmpty());
+}
+
+constexpr int kRingSlots = 4;
+constexpr int kRingDim = 8;
+constexpr int kPoolBlocks = 4;
+
+// Builds an odml.qsa_indexer_update reading `k_new` [1, rows, kRingDim],
+// `ring` [1, kRingSlots, kRingDim], and `pool` [1, kPoolBlocks, kRingDim].
+LiteRtOpT& QsaIndexer(Graph& graph, LiteRtTensorT& k_new, LiteRtTensorT& ring,
+                      LiteRtTensorT& pool, int rows, LiteRtElementType k_type,
+                      LiteRtElementType ring_type, int number = 0) {
+  auto& q = graph.Input(Numbered("q_idx", number).c_str(), k_type,
+                        {1, rows, 2, kRingDim});
+  auto& norm = graph.Zeros(Numbered("k_norm", number).c_str(), kF32, {kRingDim},
+                           kRingDim * sizeof(float));
+  auto& cos = graph.Zeros(Numbered("b_cos", number).c_str(), kF32,
+                          {1, kPoolBlocks, 4}, kPoolBlocks * 4 * sizeof(float));
+  auto& sin = graph.Zeros(Numbered("b_sin", number).c_str(), kF32,
+                          {1, kPoolBlocks, 4}, kPoolBlocks * 4 * sizeof(float));
+  auto& start_pos =
+      graph.Input(Numbered("start_pos", number).c_str(), kI32, {1});
+  auto& mask = graph.Input(Numbered("qsa_mask", number).c_str(),
+                           kLiteRtElementTypeBool, {1, 1, rows, 16});
+  auto& topk = graph.Tensor(Numbered("topk", number).c_str(), kI32,
+                            {1, rows, kPoolBlocks});
+  auto& ring_out = graph.Tensor(Numbered("ring_out", number).c_str(), ring_type,
+                                {1, kRingSlots, kRingDim});
+  auto& pool_out = graph.Tensor(Numbered("pool_out", number).c_str(), ring_type,
+                                {1, kPoolBlocks, kRingDim});
+  auto& op = graph.Composite(
+      "odml.qsa_indexer_update",
+      [](flexbuffers::Builder* attributes) {
+        attributes->Int("compress_ratio", kRingSlots);
+        attributes->Int("block_topk", kPoolBlocks);
+      },
+      {&q, &k_new, &ring, &pool, &norm, &cos, &sin, &start_pos, &mask},
+      {&topk, &ring_out, &pool_out});
+  graph.Output(topk);
+  graph.Output(ring_out);
+  graph.Output(pool_out);
+  return op;
+}
+
+LiteRtOpT& QsaRingStepOp(Graph& graph, LiteRtTensorT& prev_ring,
+                         LiteRtTensorT& k_source, int row,
+                         LiteRtElementType ring_type, int number,
+                         bool is_output = true,
+                         LiteRtElementType mask_type = kLiteRtElementTypeBool,
+                         bool swap_then_else = false,
+                         bool cast_after_slice = false,
+                         LiteRtOpT** slice_op_out = nullptr,
+                         LiteRtOpT** post_cast_op_out = nullptr) {
+  auto& mask = graph.Input(Numbered("slot_mask", number).c_str(), mask_type,
+                           {1, kRingSlots, 1});
+  const LiteRtElementType slice_type =
+      cast_after_slice ? kF32 : ring_type;
+  auto& sliced = graph.Tensor(Numbered("k_row", number).c_str(), slice_type,
+                              {1, 1, kRingDim});
+  auto& slice = graph.Op(
+      kLiteRtOpCodeTflSlice,
+      {&k_source,
+       &graph.Constant(Numbered("row_begin", number).c_str(), {0, row, 0}),
+       &graph.Constant(Numbered("row_size", number).c_str(), {1, 1, kRingDim})},
+      {&sliced});
+  if (slice_op_out != nullptr) {
+    *slice_op_out = &slice;
+  }
+  LiteRtTensorT* k_row = &sliced;
+  if (cast_after_slice) {
+    auto& cast_row = graph.Tensor(Numbered("k_row_cast", number).c_str(),
+                                  ring_type, {1, 1, kRingDim});
+    auto& cast = graph.Op(kLiteRtOpCodeTflCast, {&sliced}, {&cast_row});
+    if (post_cast_op_out != nullptr) {
+      *post_cast_op_out = &cast;
+    }
+    k_row = &cast_row;
+  }
+  auto& out = graph.Tensor(Numbered("kv_cache_vstep_ring", number).c_str(),
+                           ring_type, {1, kRingSlots, kRingDim});
+  std::vector<LiteRtTensorT*> inputs = {&mask, k_row, &prev_ring};
+  if (swap_then_else) {
+    std::swap(inputs[1], inputs[2]);
+  }
+  auto& select = graph.Op(kLiteRtOpCodeTflSelectV2, inputs, {&out});
+  if (is_output) {
+    graph.Output(out);
+  }
+  return select;
+}
+
+struct QsaRingGraph {
+  Graph graph;
+  LiteRtTensorT* k_new = nullptr;
+  LiteRtTensorT* ring = nullptr;
+  LiteRtTensorT* pool = nullptr;
+  LiteRtOpT* indexer = nullptr;
+  std::vector<LiteRtOpT*> steps;
+  std::vector<LiteRtOpT*> slices;
+
+  QsaRingGraph(int rows, LiteRtElementType ring_type = kF16,
+               bool indexer_first = false) {
+    k_new = &graph.Input("k_idx_new", ring_type, {1, rows, kRingDim});
+    ring = &graph.Input("kv_cache_idx_ring_k_0", ring_type,
+                        {1, kRingSlots, kRingDim});
+    pool = &graph.Input("kv_cache_idx_block_k_0", ring_type,
+                        {1, kPoolBlocks, kRingDim});
+    if (indexer_first) {
+      indexer = &QsaIndexer(graph, *k_new, *ring, *pool, rows, ring_type,
+                            ring_type);
+    }
+    LiteRtTensorT* cur = ring;
+    for (int t = 0; t + 1 < rows; ++t) {
+      LiteRtOpT* slice = nullptr;
+      auto& step = QsaRingStepOp(graph, *cur, *k_new, t, ring_type, t,
+                                 /*is_output=*/true, kLiteRtElementTypeBool,
+                                 /*swap_then_else=*/false,
+                                 /*cast_after_slice=*/false, &slice);
+      steps.push_back(&step);
+      slices.push_back(slice);
+      cur = step.Outputs().front();
+    }
+    if (!indexer_first) {
+      indexer = &QsaIndexer(graph, *k_new, *ring, *pool, rows, ring_type,
+                            ring_type);
+    }
+  }
+};
+
+TEST(StateReadersTest, QsaIndexerAndRingStepsShareTheRing) {
+  QsaRingGraph single(1, kF16);
+  EXPECT_EQ(Classify(*single.ring), StateReaders::kSole);
+  EXPECT_EQ(Classify(*single.pool), StateReaders::kSole);
+
+  for (int rows : {2, 3, 4}) {
+    for (LiteRtElementType ring_type : {kF16, kF32}) {
+      for (bool indexer_first : {false, true}) {
+        QsaRingGraph g(rows, ring_type, indexer_first);
+        std::vector<LiteRtOp> found;
+        EXPECT_EQ(Classify(*g.ring, &found), StateReaders::kQsaRingAndSteps)
+            << rows << " " << static_cast<int>(ring_type) << " "
+            << indexer_first;
+        std::vector<LiteRtOp> want(g.steps.begin(), g.steps.end());
+        EXPECT_EQ(found, want);
+        EXPECT_EQ(Classify(*g.pool), StateReaders::kSole);
+      }
+    }
+  }
+}
+
+TEST(StateReadersTest, QsaRingStepsAcceptRuntimeKeyRowWithoutProducerWalk) {
+  // Operand 1 directly as a runtime graph input (as when SLICE lives outside
+  // the extracted island).
+  {
+    Graph graph;
+    auto& k_new = graph.Input("k_idx_new", kF16, {1, 2, kRingDim});
+    auto& k_row = graph.Input("k_row_in", kF16, {1, 1, kRingDim});
+    auto& mask =
+        graph.Input("slot_mask", kLiteRtElementTypeBool, {1, kRingSlots, 1});
+    auto& ring = graph.Input("ring", kF16, {1, kRingSlots, kRingDim});
+    auto& pool = graph.Input("pool", kF16, {1, kPoolBlocks, kRingDim});
+    auto& out = graph.Tensor("vstep0", kF16, {1, kRingSlots, kRingDim});
+    auto& step0 =
+        graph.Op(kLiteRtOpCodeTflSelectV2, {&mask, &k_row, &ring}, {&out});
+    graph.Output(out);
+    QsaIndexer(graph, k_new, ring, pool, 2, kF16, kF16);
+    std::vector<LiteRtOp> found;
+    EXPECT_EQ(Classify(ring, &found), StateReaders::kQsaRingAndSteps);
+    EXPECT_THAT(found, ElementsAre(&step0));
+  }
+  // Cast k_new FP32 -> FP16 before SLICE.
+  {
+    Graph graph;
+    auto& k_new = graph.Input("k_idx_new", kF32, {1, 3, kRingDim});
+    auto& k_f16 = graph.Tensor("k_idx_f16", kF16, {1, 3, kRingDim});
+    graph.Op(kLiteRtOpCodeTflCast, {&k_new}, {&k_f16});
+    auto& ring = graph.Input("ring", kF16, {1, kRingSlots, kRingDim});
+    auto& pool = graph.Input("pool", kF16, {1, kPoolBlocks, kRingDim});
+    auto& step0 = QsaRingStepOp(graph, ring, k_f16, 0, kF16, 0);
+    auto& step1 =
+        QsaRingStepOp(graph, *step0.Outputs().front(), k_f16, 1, kF16, 1);
+    QsaIndexer(graph, k_new, ring, pool, 3, kF32, kF16);
+    std::vector<LiteRtOp> found;
+    EXPECT_EQ(Classify(ring, &found), StateReaders::kQsaRingAndSteps);
+    EXPECT_THAT(found, ElementsAre(&step0, &step1));
+  }
+  // Cast SLICE(k_new FP32) -> FP16 after SLICE.
+  {
+    Graph graph;
+    auto& k_new = graph.Input("k_idx_new", kF32, {1, 2, kRingDim});
+    auto& ring = graph.Input("ring", kF16, {1, kRingSlots, kRingDim});
+    auto& pool = graph.Input("pool", kF16, {1, kPoolBlocks, kRingDim});
+    auto& step0 = QsaRingStepOp(graph, ring, k_new, 0, kF16, 0,
+                                /*is_output=*/true, kLiteRtElementTypeBool,
+                                /*swap_then_else=*/false,
+                                /*cast_after_slice=*/true);
+    QsaIndexer(graph, k_new, ring, pool, 2, kF32, kF16);
+    std::vector<LiteRtOp> found;
+    EXPECT_EQ(Classify(ring, &found), StateReaders::kQsaRingAndSteps);
+    EXPECT_THAT(found, ElementsAre(&step0));
+  }
+}
+
+TEST(StateReadersTest, QsaRingWithOtherReadersOrBadStepsIsOther) {
+  {
+    // Stray non-step reader on ring.
+    QsaRingGraph g(3, kF16);
+    Reader(g.graph, *g.ring);
+    EXPECT_EQ(Classify(*g.ring), StateReaders::kOther);
+  }
+  {
+    // Stray non-step reader on intermediate step output.
+    QsaRingGraph g(3, kF16);
+    Reader(g.graph, *g.steps[0]->Outputs().front());
+    EXPECT_EQ(Classify(*g.ring), StateReaders::kOther);
+  }
+  {
+    // Leaf step is not a graph output.
+    Graph graph;
+    auto& k_new = graph.Input("k_new", kF16, {1, 2, kRingDim});
+    auto& ring = graph.Input("ring", kF16, {1, kRingSlots, kRingDim});
+    auto& pool = graph.Input("pool", kF16, {1, kPoolBlocks, kRingDim});
+    QsaRingStepOp(graph, ring, k_new, 0, kF16, 0, /*is_output=*/false);
+    QsaIndexer(graph, k_new, ring, pool, 2, kF16, kF16);
+    EXPECT_EQ(Classify(ring), StateReaders::kOther);
+  }
+  {
+    // Constant weight operand 1 (not a runtime tensor).
+    Graph graph;
+    auto& k_new = graph.Input("k_new", kF16, {1, 2, kRingDim});
+    auto& ring = graph.Input("ring", kF16, {1, kRingSlots, kRingDim});
+    auto& pool = graph.Input("pool", kF16, {1, kPoolBlocks, kRingDim});
+    auto& mask =
+        graph.Input("slot_mask", kLiteRtElementTypeBool, {1, kRingSlots, 1});
+    auto& const_row =
+        graph.Zeros("const_row", kF16, {1, 1, kRingDim}, kRingDim * 2);
+    auto& out = graph.Tensor("vstep0", kF16, {1, kRingSlots, kRingDim});
+    graph.Op(kLiteRtOpCodeTflSelectV2, {&mask, &const_row, &ring}, {&out});
+    graph.Output(out);
+    QsaIndexer(graph, k_new, ring, pool, 2, kF16, kF16);
+    EXPECT_EQ(Classify(ring), StateReaders::kOther);
+  }
+  {
+    // Wrong shape ([1, 2, D]) or wrong element type on operand 1.
+    Graph bad_shape;
+    auto& k_new = bad_shape.Input("k_new", kF16, {1, 2, kRingDim});
+    auto& ring = bad_shape.Input("ring", kF16, {1, kRingSlots, kRingDim});
+    auto& pool = bad_shape.Input("pool", kF16, {1, kPoolBlocks, kRingDim});
+    auto& mask = bad_shape.Input("slot_mask", kLiteRtElementTypeBool,
+                                 {1, kRingSlots, 1});
+    auto& out = bad_shape.Tensor("vstep0", kF16, {1, kRingSlots, kRingDim});
+    bad_shape.Op(kLiteRtOpCodeTflSelectV2, {&mask, &k_new, &ring}, {&out});
+    bad_shape.Output(out);
+    QsaIndexer(bad_shape, k_new, ring, pool, 2, kF16, kF16);
+    EXPECT_EQ(Classify(ring), StateReaders::kOther);
+
+    Graph bad_type;
+    auto& k2 = bad_type.Input("k_new", kF16, {1, 2, kRingDim});
+    auto& r2 = bad_type.Input("ring", kF16, {1, kRingSlots, kRingDim});
+    auto& p2 = bad_type.Input("pool", kF16, {1, kPoolBlocks, kRingDim});
+    auto& m2 =
+        bad_type.Input("slot_mask", kLiteRtElementTypeBool, {1, kRingSlots, 1});
+    auto& row_f32 = bad_type.Input("row_f32", kF32, {1, 1, kRingDim});
+    auto& out2 = bad_type.Tensor("vstep0", kF16, {1, kRingSlots, kRingDim});
+    bad_type.Op(kLiteRtOpCodeTflSelectV2, {&m2, &row_f32, &r2}, {&out2});
+    bad_type.Output(out2);
+    QsaIndexer(bad_type, k2, r2, p2, 2, kF16, kF16);
+    EXPECT_EQ(Classify(r2), StateReaders::kOther);
+  }
+  {
+    // Non-bool mask or ring at operand 1 instead of 2.
+    Graph graph;
+    auto& k_new = graph.Input("k_new", kF16, {1, 2, kRingDim});
+    auto& ring = graph.Input("ring", kF16, {1, kRingSlots, kRingDim});
+    auto& pool = graph.Input("pool", kF16, {1, kPoolBlocks, kRingDim});
+    QsaRingStepOp(graph, ring, k_new, 0, kF16, 0, /*is_output=*/true, kI32);
+    QsaIndexer(graph, k_new, ring, pool, 2, kF16, kF16);
+    EXPECT_EQ(Classify(ring), StateReaders::kOther);
+
+    Graph swapped;
+    auto& k2 = swapped.Input("k_new", kF16, {1, 2, kRingDim});
+    auto& r2 = swapped.Input("ring", kF16, {1, kRingSlots, kRingDim});
+    auto& p2 = swapped.Input("pool", kF16, {1, kPoolBlocks, kRingDim});
+    QsaRingStepOp(swapped, r2, k2, 0, kF16, 0, /*is_output=*/true,
+                  kLiteRtElementTypeBool, /*swap_then_else=*/true);
+    QsaIndexer(swapped, k2, r2, p2, 2, kF16, kF16);
+    EXPECT_EQ(Classify(r2), StateReaders::kOther);
+  }
+  {
+    // Two indexer composites on one ring, or ring output read downstream.
+    QsaRingGraph g(2, kF16);
+    QsaIndexer(g.graph, *g.k_new, *g.ring, *g.pool, 2, kF16, kF16, /*number=*/1);
+    EXPECT_EQ(Classify(*g.ring), StateReaders::kOther);
+
+    QsaRingGraph g2(2, kF16);
+    Reader(g2.graph, *g2.indexer->Outputs()[1]);
+    EXPECT_EQ(Classify(*g2.ring), StateReaders::kOther);
+  }
+  {
+    // Pool state (operand 3) with a second reader stays kOther.
+    QsaRingGraph g(2, kF16);
+    Reader(g.graph, *g.pool);
+    EXPECT_EQ(Classify(*g.pool), StateReaders::kOther);
+  }
+}
+
+TEST(StateReadersTest, TheReadersOfAQsaRingGoTogether) {
+  QsaRingGraph g(4, kF16);
+  LiteRtOp indexer = g.indexer;
+  LiteRtOp step0 = g.steps[0];
+  // Both direct readers in one island: not split even when step0's SLICE and
+  // downstream chained steps live outside the island (IsQsaRingKeyRow does not
+  // walk producers).
+  EXPECT_THAT(Split(g.graph, {{indexer, 0}, {step0, 0}}), IsEmpty());
+  // Direct readers in different islands: indexer leaves.
+  auto apart = Split(g.graph, {{indexer, 0}, {step0, 1}});
+  ASSERT_THAT(apart, SizeIs(1));
+  EXPECT_EQ(apart[0].state, g.ring);
+  EXPECT_THAT(apart[0].composites, ElementsAre(indexer));
+  // Step head unselected: indexer leaves.
+  auto alone = Split(g.graph, {{indexer, 2}});
+  ASSERT_THAT(alone, SizeIs(1));
+  EXPECT_EQ(alone[0].state, g.ring);
+  EXPECT_THAT(alone[0].composites, ElementsAre(indexer));
+  // Only step head selected: nothing to take out.
+  EXPECT_THAT(Split(g.graph, {{step0, 0}}), IsEmpty());
 }
 
 }  // namespace
