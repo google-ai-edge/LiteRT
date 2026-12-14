@@ -27,13 +27,16 @@
 #include <cstring>
 #include <vector>
 
+#include "litert/vendors/nvidia/trtllm/rotated_linear_prologue_limits.h"
+
 namespace litert::nvidia::rotated_linear_prologue_reference {
 
 inline constexpr int kWarpSize = 32;
 inline constexpr int kThreads = 256;
 inline constexpr int kWarps = kThreads / kWarpSize;
 inline constexpr int32_t kMaxInputSize = 8192;
-inline constexpr int32_t kMaxFactor = 256;
+inline constexpr int32_t kMaxFactor =
+    kLiteRtNvidiaRotatedLinearPrologueMaxFactor;
 
 inline constexpr int32_t kQuantNone = 0;
 inline constexpr int32_t kQuantMain = 1;

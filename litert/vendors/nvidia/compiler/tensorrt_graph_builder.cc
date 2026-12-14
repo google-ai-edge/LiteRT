@@ -53,12 +53,15 @@
 #include "litert/compiler/cc/litert_op_options.h"
 #include "litert/vendors/nvidia/bytecode.h"
 #include "litert/vendors/nvidia/cache_layout.h"
+#include "litert/vendors/nvidia/compiler/argmax_head.h"
+#include "litert/vendors/nvidia/compiler/argmax_plugin.h"
 #include "litert/vendors/nvidia/compiler/aux_stream_policy.h"
 #include "litert/vendors/nvidia/compiler/cache_update_plugin.h"
 #include "litert/vendors/nvidia/compiler/concat_last_axis_plugin.h"
 #include "litert/vendors/nvidia/compiler/decode_attention_plugin.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_plugin.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_rotated_join.h"
+#include "litert/vendors/nvidia/compiler/gated_delta_row_states.h"
 #include "litert/vendors/nvidia/compiler/general_attention_plugin.h"
 #include "litert/vendors/nvidia/compiler/hc_inject_norm_match.h"
 #include "litert/vendors/nvidia/compiler/hyper_connection_plugin.h"
@@ -80,6 +83,7 @@
 #include "litert/vendors/nvidia/compiler/rotated_linear_op.h"
 #include "litert/vendors/nvidia/compiler/rotated_linear_prologue_plugin.h"
 #include "litert/vendors/nvidia/compiler/slot_network.h"
+#include "litert/vendors/nvidia/compiler/state_readers.h"
 #include "litert/vendors/nvidia/compiler/subbyte_gemv_plugin.h"
 #include "litert/vendors/nvidia/compiler/tensorrt_rtx_plugin_compat.h"
 #include "litert/vendors/nvidia/compiler/weight_store_builder.h"
@@ -2334,12 +2338,16 @@ std::optional<MoeCustomOp> ParseMoeCustomOp(
 
 // A recurrent state of a linear-attention layer (Qwen 3.5's Gated DeltaNet
 // and its short convolution): an FP32 subgraph input whose updated value is
-// the op's output, read by nothing else in the graph. The runtime binds both
-// to one buffer and the plugins update it in place in FP32.
-bool IsInPlaceFp32State(const Tensor& input, const Tensor& output) {
+// the op's output, which nothing in the graph reads.
+bool IsFp32State(const Tensor& input, const Tensor& output) {
   return input.IsSubgraphInput() && IsUnquantizedFloat32(input) &&
-         IsUnquantizedFloat32(output) && output.Uses().empty() &&
-         input.Uses().size() == 1;
+         IsUnquantizedFloat32(output) && output.Uses().empty();
+}
+
+// Such a state that the op alone reads. The runtime binds both to one buffer
+// and the plugins update it in place in FP32.
+bool IsInPlaceFp32State(const Tensor& input, const Tensor& output) {
+  return IsFp32State(input, output) && input.Uses().size() == 1;
 }
 
 // Qwen 3.5's gated_delta_update custom op (q, k [1, Hk, n, Dk], v [1, H, n,
@@ -2425,6 +2433,10 @@ std::optional<GatedDeltaUpdateOp> ParseGatedDeltaUpdate(const Op& op) {
 struct ShortConvStepOp {
   LiteRtNvidiaShortConvParams params{};
   bool has_valid_len = false;
+  // Whether the state has other readers, the windows of the shift register
+  // (state_readers.h, kStateAndWindows): the plugin then updates it out of
+  // place, and no fused form takes the convolution.
+  bool shared_state = false;
 };
 
 std::optional<ShortConvStepOp> ParseShortConvStep(const Op& op) {
@@ -2528,10 +2540,16 @@ std::optional<ShortConvStepOp> ParseShortConvStep(const Op& op) {
              !TensorHasShape(op.Inputs()[2], {channels, 1, taps}))) {
     return refuse("its state is not [1, taps - 1, channels]");
   }
-  if (!IsInPlaceFp32State(op.Inputs()[1], op.Outputs()[1])) {
+  // The state is the convolution's alone, or, channels-last, also read by
+  // windows of its rows: a graph of several rows that gives the state after
+  // each of them.
+  const StateReaders readers = ClassifyStateReaders(op.Inputs()[1]);
+  if (!IsFp32State(op.Inputs()[1], op.Outputs()[1]) ||
+      (readers != StateReaders::kSole &&
+       (readers != StateReaders::kStateAndWindows || !channels_last))) {
     return refuse(
-        "its state is not an FP32 graph input that it alone reads "
-        "and updates");
+        "its state is not an FP32 graph input that it alone, or it and "
+        "windows of its rows, read");
   }
   if (!IsUnquantizedFloat32(op.Inputs()[2]) || !op.Inputs()[2].HasWeights() ||
       op.Inputs()[2].Weights().Bytes().size() !=
@@ -2554,6 +2572,7 @@ std::optional<ShortConvStepOp> ParseShortConvStep(const Op& op) {
     }
   }
   ShortConvStepOp result;
+  result.shared_state = readers != StateReaders::kSole;
   result.params = {
       channels,       tokens,   taps, silu ? 1 : 0, channels_last ? 1 : 0,
       residual_scale, num_heads};
@@ -2692,6 +2711,10 @@ struct GatedDeltaBlockOp {
   // Whether the plugin reads the mask. A constant mask of ones (a decode
   // graph's) changes nothing and is dropped.
   bool has_mask = false;
+  // Whether other blocks read the state (state_readers.h, kSharedBlocks):
+  // the plugin then updates it out of place, and no fused form takes the
+  // block.
+  bool shared_state = false;
 };
 
 bool IsGatedDeltaBlockOp(const Op& op) {
@@ -2765,11 +2788,18 @@ std::optional<GatedDeltaBlockOp> ParseGatedDeltaBlock(const Op& op) {
   p.value_heads = state[1];
   p.key_dim = state[2];
   p.value_dim = state[3];
-  if (!IsInPlaceFp32State(in[5], op.Outputs()[1])) {
+  // The state is the block's alone, or that of several blocks over the same
+  // rows: a graph of several rows that gives the state after each of them,
+  // one block under its own mask of the rows for each.
+  const StateReaders readers = ClassifyStateReaders(in[5]);
+  if (!IsFp32State(in[5], op.Outputs()[1]) ||
+      (readers != StateReaders::kSole &&
+       readers != StateReaders::kSharedBlocks)) {
     return refuse(
-        "its state is not an FP32 graph input that it alone reads "
-        "and updates");
+        "its state is not an FP32 graph input that it alone, or only "
+        "blocks like it, read");
   }
+  result.shared_state = readers != StateReaders::kSole;
   const auto constant = [](const Tensor& tensor, int64_t count) {
     return tensor.HasWeights() && IsUnquantizedFloat32(tensor) &&
            tensor.Weights().Bytes().size() == count * sizeof(float);
@@ -2856,10 +2886,13 @@ bool QsaCompressRatioIsFour(const flexbuffers::Map& map) {
 // k_norm_weight [D], block_cos and block_sin [1, B, R], start_pos (int32, one
 // value), mask [1, 1, S, L]) -> (topk_block_indices [1, S, block_topk] int32,
 // ring_k', block_k_pool'): trtllm/qsa_indexer.h. Attributes compress_ratio
-// (4), block_topk (512), rms_norm_eps (1e-6) and scale (1). The ring and the
-// pool are in-place states (IsInPlaceQsaState).
+// (4), block_topk (512), rms_norm_eps (1e-6) and scale (1). The pool is an
+// in-place state (IsInPlaceQsaState); the ring is either an in-place state or
+// shared with SELECT_V2 per-row step states (StateReaders::kQsaRingAndSteps),
+// in which case the ring is updated out of place.
 struct QsaIndexerOp {
   LiteRtNvidiaQsaIndexerParams params{};
+  bool shared_ring = false;
 };
 
 std::optional<QsaIndexerOp> ParseQsaIndexerUpdate(const Op& op) {
@@ -2898,6 +2931,13 @@ std::optional<QsaIndexerOp> ParseQsaIndexerUpdate(const Op& op) {
   const int32_t blocks = pool_type->Layout().Dimensions()[1];
   const int32_t rotary = cos_type->Layout().Dimensions()[2];
   const int32_t len = mask_type->Layout().Dimensions()[3];
+  const bool ring_io_ok =
+      in[2].IsSubgraphInput() && IsUnquantizedFloat32Or16(in[2]) &&
+      op.Outputs()[1].ElementType() == in[2].ElementType() &&
+      op.Outputs()[1].QTypeId() == kLiteRtQuantizationNone &&
+      op.Outputs()[1].Uses().empty();
+  const StateReaders ring_readers =
+      ring_io_ok ? ClassifyStateReaders(in[2]) : StateReaders::kOther;
   if (q[0] != 1 || in[0].HasWeights() || !IsFloatLike(in[0].ElementType()) ||
       in[0].QTypeId() != kLiteRtQuantizationNone ||
       in[1].ElementType() != in[0].ElementType() || in[1].HasWeights() ||
@@ -2905,7 +2945,8 @@ std::optional<QsaIndexerOp> ParseQsaIndexerUpdate(const Op& op) {
       !TensorHasShape(in[2], {1, 4, dim}) ||
       !TensorHasShape(in[3], {1, blocks, dim}) ||
       in[3].ElementType() != in[2].ElementType() ||
-      !IsInPlaceQsaState(in[2], op.Outputs()[1]) ||
+      (ring_readers != StateReaders::kSole &&
+       ring_readers != StateReaders::kQsaRingAndSteps) ||
       !IsInPlaceQsaState(in[3], op.Outputs()[2]) ||
       !TensorHasShape(op.Outputs()[1], {1, 4, dim}) ||
       !TensorHasShape(op.Outputs()[2], {1, blocks, dim}) ||
@@ -2919,6 +2960,7 @@ std::optional<QsaIndexerOp> ParseQsaIndexerUpdate(const Op& op) {
       !TensorHasShape(op.Outputs()[0], {1, rows, p.block_topk})) {
     return std::nullopt;
   }
+  result.shared_ring = ring_readers == StateReaders::kQsaRingAndSteps;
   p.rows = rows;
   p.index_heads = q[2];
   p.index_dim = dim;
@@ -4485,6 +4527,52 @@ Expected<bool> IsTopkV2Supported(const Op& op) {
          dims.size() >= 2 && dims.back() >= (*k)[0];
 }
 
+// ARG_MAX over the last axis of a static float tensor into INT32 or INT64
+// indices, lowered through the CUDA argmax plugin with lowest-index tie
+// breaking.
+Expected<bool> IsArgMaxSupported(const Op& op) {
+  if (op.Inputs().size() != 2 || op.Outputs().size() != 1) {
+    return false;
+  }
+  const Tensor logits = op.Inputs()[0];
+  const Tensor axis_tensor = op.Inputs()[1];
+  const Tensor indices = op.Outputs()[0];
+  if (logits.HasWeights() || !IsFloatLike(logits.ElementType()) ||
+      logits.QTypeId() != kLiteRtQuantizationNone ||
+      !IsPositionElementType(indices.ElementType()) ||
+      indices.QTypeId() != kLiteRtQuantizationNone) {
+    return false;
+  }
+  LITERT_ASSIGN_OR_RETURN(bool logits_static, IsStaticRankedTensor(logits));
+  LITERT_ASSIGN_OR_RETURN(bool indices_static, IsStaticRankedTensor(indices));
+  if (!logits_static || !indices_static) {
+    return false;
+  }
+  LITERT_ASSIGN_OR_RETURN(auto logits_type, logits.RankedTensorType());
+  LITERT_ASSIGN_OR_RETURN(auto out_type, indices.RankedTensorType());
+  const auto logits_dims = logits_type.Layout().Dimensions();
+  const auto out_dims = out_type.Layout().Dimensions();
+  if (logits_dims.empty() || out_dims.size() != logits_dims.size() - 1) {
+    return false;
+  }
+  const auto axis = argmax_head_internal::ReadIntScalarConstant(axis_tensor);
+  const int64_t rank = static_cast<int64_t>(logits_dims.size());
+  if (!axis.has_value() || (*axis != rank - 1 && *axis != -1)) {
+    return false;
+  }
+  constexpr int64_t kMaxArgMaxRows = 65535;
+  int64_t rows = 1;
+  for (size_t d = 0; d + 1 < logits_dims.size(); ++d) {
+    if (logits_dims[d] < 1 || out_dims[d] != logits_dims[d] ||
+        rows > kMaxArgMaxRows / logits_dims[d]) {
+      return false;
+    }
+    rows *= logits_dims[d];
+  }
+  const int64_t vocab = logits_dims.back();
+  return vocab >= 1 && vocab <= std::numeric_limits<int32_t>::max();
+}
+
 Expected<bool> IsReduceMaxSupported(const Op& op) {
   if (op.Inputs().size() != 2 || op.Outputs().size() != 1) {
     return false;
@@ -5396,6 +5484,8 @@ class TensorRtGraphBuilder {
     LITERT_RETURN_IF_ERROR(FindHcMixBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindFusedGatedDeltaBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindPleTailBlocks(subgraph));
+    FindShortConvRowStates(subgraph);
+    FindStateWindows(subgraph);
     LITERT_RETURN_IF_ERROR(FindQuantRegions(subgraph));
     LITERT_RETURN_IF_ERROR(FindMoeInputRotations(subgraph));
     LITERT_RETURN_IF_ERROR(FindHcInjectNormBlocks(subgraph));
@@ -5437,6 +5527,7 @@ class TensorRtGraphBuilder {
     }
     LITERT_RETURN_IF_ERROR(MarkOutputs(subgraph, trtllm_head));
     LogExactFp32PathEnds();
+    LogSharedStates();
     LogRotatedLinearSummary();
     LogMoeExtSummary();
     LITERT_RETURN_IF_ERROR(MarkDebugTensors(subgraph));
@@ -5968,14 +6059,22 @@ class TensorRtGraphBuilder {
         *reject_reason = "router logits has multiple consumers";
         return false;
       }
+    } else if (expected_sole_user != nullptr) {
+      const auto uses = target.Uses();
+      if (uses.size() != 1 || uses[0].user.Get() != expected_sole_user) {
+        *reject_reason = "logits tensor has unexpected consumers";
+        return false;
+      }
     } else if (!target.Uses().empty()) {
       *reject_reason = "output tensor has internal consumers";
       return false;
     }
+    const bool has_sole_user = expected_sole_user != nullptr;
     const auto sole_user_order_it =
-        is_router ? op_order_.find(expected_sole_user) : op_order_.end();
-    if (is_router && sole_user_order_it == op_order_.end()) {
-      *reject_reason = "absorbed softmax not in op order";
+        has_sole_user ? op_order_.find(expected_sole_user) : op_order_.end();
+    if (has_sole_user && sole_user_order_it == op_order_.end()) {
+      *reject_reason = is_router ? "absorbed softmax not in op order"
+                                 : "expected sole user not in op order";
       return false;
     }
 
@@ -5996,7 +6095,7 @@ class TensorRtGraphBuilder {
       }
       const auto def_order_it = op_order_.find(def->Get());
       if (def_order_it == op_order_.end() ||
-          (is_router && def_order_it->second >= sole_user_order_it->second) ||
+          (has_sole_user && def_order_it->second >= sole_user_order_it->second) ||
           unlowered_ops_.count(def->Get()) != 0 ||
           quant_regions_.count(def->Get()) != 0 ||
           hc_mix_projections_.count(def->Get()) != 0) {
@@ -6212,12 +6311,33 @@ class TensorRtGraphBuilder {
       }
     }
 
-    if (candidate_ports.empty()) return;
+    std::unordered_map<LiteRtTensor, LiteRtOp> argmax_by_logits;
+    std::vector<std::pair<Tensor, LiteRtOp>> argmax_targets;
+    LiteRtTensor trtllm_logits_tensor = nullptr;
+    if (trtllm_head.has_value() &&
+        trtllm_head->logits_output_port < outputs.size()) {
+      trtllm_logits_tensor = outputs[trtllm_head->logits_output_port].Get();
+    }
+    for (const auto& op : subgraph.Ops()) {
+      if (op.Code() != kLiteRtOpCodeTflArgMax) {
+        continue;
+      }
+      const auto match = MatchArgMaxHead(op, &subgraph_outputs);
+      if (!match.has_value() || match->logits == trtllm_logits_tensor) {
+        continue;
+      }
+      argmax_by_logits[match->logits] = op.Get();
+      argmax_targets.emplace_back(op.Inputs()[0], op.Get());
+    }
+
+    if (candidate_ports.empty() && argmax_targets.empty()) return;
 
     const char* global_block_reason = Fp32LogitsGlobalBlockReason();
+    std::unordered_set<LiteRtTensor> handled_targets;
 
     for (size_t port : candidate_ports) {
       const Tensor& output = outputs[port];
+      handled_targets.insert(output.Get());
       const std::string out_name(output.Name());
       if (global_block_reason != nullptr) {
         LITERT_LOG(LITERT_INFO,
@@ -6225,17 +6345,52 @@ class TensorRtGraphBuilder {
                    out_name.c_str(), global_block_reason);
         continue;
       }
+      const auto argmax_it = argmax_by_logits.find(output.Get());
+      LiteRtOp sole_user =
+          argmax_it != argmax_by_logits.end() ? argmax_it->second : nullptr;
       Fp32LogitsPlan plan;
       std::string reject_reason;
-      if (!FindLogitsProducerBehind(
-              output, /*is_router=*/false, subgraph_outputs,
-              /*expected_sole_user=*/nullptr, &plan, &reject_reason)) {
+      if (!FindLogitsProducerBehind(output, /*is_router=*/false,
+                                    subgraph_outputs, sole_user, &plan,
+                                    &reject_reason)) {
         LITERT_LOG(LITERT_INFO,
                    "NVIDIA TensorRT-RTX FP32 logits: output %s kept BF16 (%s)",
                    out_name.c_str(), reject_reason.c_str());
         continue;
       }
       fp32_logits_plans_[plan.producer] = std::move(plan);
+    }
+
+    for (const auto& [logits, argmax_op] : argmax_targets) {
+      if (!handled_targets.insert(logits.Get()).second) {
+        continue;
+      }
+      const std::string logits_name =
+          logits.Name().empty()
+              ? ("tensor_" + std::to_string(logits.TensorIndex()))
+              : std::string(logits.Name());
+      if (global_block_reason != nullptr) {
+        LITERT_LOG(LITERT_INFO,
+                   "NVIDIA TensorRT-RTX FP32 logits: output %s kept BF16 (%s)",
+                   logits_name.c_str(), global_block_reason);
+        continue;
+      }
+      Fp32LogitsPlan plan;
+      std::string reject_reason;
+      if (!FindLogitsProducerBehind(logits, /*is_router=*/false,
+                                    subgraph_outputs, argmax_op, &plan,
+                                    &reject_reason)) {
+        LITERT_LOG(LITERT_INFO,
+                   "NVIDIA TensorRT-RTX FP32 logits: output %s kept BF16 (%s)",
+                   logits_name.c_str(), reject_reason.c_str());
+        continue;
+      }
+      if (plan.output_name.empty()) {
+        plan.output_name = logits_name;
+      }
+      if (fp32_logits_plans_.count(plan.producer) == 0) {
+        fp32_logits_plans_[plan.producer] = std::move(plan);
+      }
     }
   }
 
@@ -6401,7 +6556,7 @@ class TensorRtGraphBuilder {
                    std::to_string(out_tensor.TensorIndex()))));
     if (plan.is_router) {
       fp32_router_logits_.insert(plan.target_tensor);
-    } else {
+    } else if (graph_outputs_.count(plan.target_tensor) != 0) {
       raw_output_map_[plan.target_tensor] = final_fp32;
     }
     tensor_map_[plan.target_tensor] = final_fp32;
@@ -6918,17 +7073,32 @@ class TensorRtGraphBuilder {
   // input `state` as the network input itself (`read`) and writes the updated
   // state `updated` as its output `written`, over the state when the runtime
   // binds both to one buffer. Noted only where that holds whatever TensorRT
-  // schedules around the plugin: no other op reads the input. MarkOutputs
-  // names such an output for dispatch (cache_layout.h, kInPlaceStateSuffix),
-  // which then leaves it in the input's buffer instead of giving it a buffer
-  // of its own.
+  // schedules around the plugin: no other op reads the input (when `owner` is
+  // provided, every other reader in the LiteRT graph must have been absorbed
+  // into `unlowered_ops_` by this plugin). MarkOutputs names such an output
+  // for dispatch (cache_layout.h, kInPlaceStateSuffix), which then leaves it
+  // in the input's buffer instead of giving it a buffer of its own.
   void NoteInPlaceState(const Tensor& state, const nvinfer1::ITensor* read,
-                        const Tensor& updated, nvinfer1::ITensor* written) {
+                        const Tensor& updated, nvinfer1::ITensor* written,
+                        LiteRtOp owner = nullptr) {
     const auto raw = raw_input_map_.find(state.Get());
-    if (!state.IsSubgraphInput() || state.Uses().size() != 1 ||
-        raw == raw_input_map_.end() || raw->second == nullptr ||
-        raw->second != read || written == nullptr) {
+    if (!state.IsSubgraphInput() || raw == raw_input_map_.end() ||
+        raw->second == nullptr || raw->second != read || written == nullptr) {
       return;
+    }
+    if (owner == nullptr) {
+      if (state.Uses().size() != 1) return;
+    } else {
+      if (graph_outputs_.count(state.Get()) != 0) return;
+      int owner_uses = 0;
+      for (const auto& use : state.Uses()) {
+        if (use.user.Get() == owner) {
+          ++owner_uses;
+        } else if (unlowered_ops_.count(use.user.Get()) == 0) {
+          return;
+        }
+      }
+      if (owner_uses != 1) return;
     }
     in_place_states_[updated.Get()] = {state.Get(), written};
   }
@@ -14586,6 +14756,77 @@ class TensorRtGraphBuilder {
     return SetOutputTensor(op.Outputs()[1], layer->getOutput(1));
   }
 
+  // Last-axis argmax over FP32 logits through the CUDA argmax plugin,
+  // preserving lowest-index tie breaking.
+  Expected<void> LowerArgMax(const Op& op) {
+    LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
+    if (input->getType() != nvinfer1::DataType::kFLOAT) {
+      LITERT_ASSIGN_OR_RETURN(input,
+                              AddCastTensor(input, nvinfer1::DataType::kFLOAT));
+    }
+    const auto in_dims = input->getDimensions();
+    if (in_dims.nbDims < 1) {
+      return Error(kLiteRtStatusErrorUnsupported,
+                   "ARG_MAX requires a non-scalar input tensor");
+    }
+    constexpr int64_t kMaxArgMaxRows = 65535;
+    const int64_t vocab = in_dims.d[in_dims.nbDims - 1];
+    int64_t rows = 1;
+    for (int i = 0; i + 1 < in_dims.nbDims; ++i) {
+      if (in_dims.d[i] < 1 || rows > kMaxArgMaxRows / in_dims.d[i]) {
+        return Error(kLiteRtStatusErrorUnsupported,
+                     "ARG_MAX input dimensions exceed supported range");
+      }
+      rows *= in_dims.d[i];
+    }
+    if (vocab < 1 || vocab > std::numeric_limits<int32_t>::max()) {
+      return Error(kLiteRtStatusErrorUnsupported,
+                   "ARG_MAX last axis exceeds supported range");
+    }
+    nvinfer1::ITensor* flat_input = input;
+    if (in_dims.nbDims != 2 || in_dims.d[0] != rows || in_dims.d[1] != vocab) {
+      nvinfer1::Dims dims_2d{};
+      dims_2d.nbDims = 2;
+      dims_2d.d[0] = static_cast<int32_t>(rows);
+      dims_2d.d[1] = static_cast<int32_t>(vocab);
+      LITERT_ASSIGN_OR_RETURN(flat_input, ReshapeTensor(input, dims_2d));
+    }
+    TrtPtr<nvinfer1::IPluginV3> plugin(CreateArgMaxPlugin());
+    if (!plugin) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to create CUDA argmax plugin");
+    }
+    nvinfer1::ITensor* plugin_inputs[] = {flat_input};
+    auto* layer = tensorrt_rtx_1_5_0_99::AddPluginV3(*network_, plugin_inputs,
+                                                     1, *plugin);
+    if (layer == nullptr || layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add CUDA argmax plugin layer");
+    }
+    const std::string suffix =
+        "_" + std::to_string(op.Outputs()[0].TensorIndex());
+    layer->setName(KeepName(UniqueName("cuda_argmax" + suffix)));
+    nvinfer1::ITensor* out = layer->getOutput(0);
+    out->setName(KeepName(UniqueName("cuda_argmax_out" + suffix)));
+    owned_plugins_.push_back(std::move(plugin));
+
+    LITERT_ASSIGN_OR_RETURN(auto out_type, op.Outputs()[0].RankedTensorType());
+    LITERT_ASSIGN_OR_RETURN(auto out_dims, ConvertDims(out_type));
+    const auto cur_dims = out->getDimensions();
+    bool same_dims = cur_dims.nbDims == out_dims.nbDims;
+    for (int d = 0; same_dims && d < out_dims.nbDims; ++d) {
+      same_dims = cur_dims.d[d] == out_dims.d[d];
+    }
+    if (!same_dims) {
+      LITERT_ASSIGN_OR_RETURN(out, ReshapeTensor(out, out_dims));
+    }
+    if (op.Outputs()[0].ElementType() == litert::ElementType::Int64) {
+      LITERT_ASSIGN_OR_RETURN(out,
+                              AddCastTensor(out, nvinfer1::DataType::kINT64));
+    }
+    return SetOutputTensor(op.Outputs()[0], out);
+  }
+
   Expected<void> LowerReduceMax(const Op& op) {
     LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
     LITERT_ASSIGN_OR_RETURN(auto axes, ReadInt32Constant(op.Inputs()[1]));
@@ -17306,7 +17547,8 @@ class TensorRtGraphBuilder {
     // reads the state and the taps channels-first.
     if (!conv || conv->Outputs()[0].Uses().size() != 3) return std::nullopt;
     const auto conv_parsed = ParseShortConvStep(*conv);
-    if (!conv_parsed || conv_parsed->params.channels_last != 0 ||
+    if (!conv_parsed || conv_parsed->shared_state ||
+        conv_parsed->params.channels_last != 0 ||
         conv_parsed->params.residual_scale != 0.0f ||
         conv_parsed->params.num_heads != 0 ||
         conv_parsed->params.channels != channels ||
@@ -18427,7 +18669,8 @@ class TensorRtGraphBuilder {
                                            std::vector<LiteRtOp>& members,
                                            LiteRtOp& anchor) {
     const auto parsed = ParseShortConvStep(conv);
-    if (!parsed || parsed->has_valid_len || parsed->params.channels_last != 0 ||
+    if (!parsed || parsed->shared_state || parsed->has_valid_len ||
+        parsed->params.channels_last != 0 ||
         parsed->params.residual_scale != 0.0f ||
         parsed->params.num_heads != 0) {
       return std::nullopt;
@@ -18790,6 +19033,57 @@ class TensorRtGraphBuilder {
     return SetOutputTensor(op.Outputs()[0], out->getOutput(0));
   }
 
+  // Matches standalone channels-last odml.short_conv_step ops whose state is
+  // shared with per-row CONCATENATION + SLICE windows (e.g. PLE conv layers on
+  // verify signatures) so LowerCompositeShortConvStep emits the per-row state
+  // snapshots from the same in-place plugin launch and drops the windows.
+  void FindShortConvRowStates(const Subgraph& subgraph) {
+    if (!EnvEnabled("LITERT_NVIDIA_TENSORRT_FUSE_SHORT_CONV_ROW_STATES",
+                    /*default_value=*/true)) {
+      return;
+    }
+    for (const auto& op : subgraph.Ops()) {
+      if (op.Code() != kLiteRtOpCodeShloComposite ||
+          unlowered_ops_.count(op.Get()) != 0 ||
+          op_order_.count(op.Get()) == 0 ||
+          CompositeOpName(op) != "odml.short_conv_step") {
+        continue;
+      }
+      const auto parsed = ParseShortConvStep(op);
+      if (!parsed.has_value() || !parsed->shared_state ||
+          parsed->params.channels_last == 0) {
+        continue;
+      }
+      auto matched = MatchShortConvRowStateTaps(
+          op, parsed->params.tokens, parsed->params.taps,
+          parsed->params.channels, kLiteRtNvidiaMaxRowStateOutputs);
+      if (!matched.has_value() || matched->taps.empty()) continue;
+      bool ops_ok = true;
+      for (const LiteRtOp win_op : matched->window_ops) {
+        if (op_order_.count(win_op) == 0 || unlowered_ops_.count(win_op) != 0) {
+          ops_ok = false;
+          break;
+        }
+      }
+      for (const auto& tap : matched->taps) {
+        if (op_order_.count(tap.slice_op) == 0 ||
+            unlowered_ops_.count(tap.slice_op) != 0 ||
+            graph_outputs_.count(tap.state_output) == 0) {
+          ops_ok = false;
+          break;
+        }
+      }
+      if (!ops_ok) continue;
+      for (const LiteRtOp win_op : matched->window_ops) {
+        unlowered_ops_.insert(win_op);
+      }
+      for (const auto& tap : matched->taps) {
+        unlowered_ops_.insert(tap.slice_op);
+      }
+      short_conv_row_states_[op.Get()] = std::move(matched->taps);
+    }
+  }
+
   // odml.short_conv_step as the LiteRtNvidiaShortConv plugin
   // (trtllm/gated_delta.h), which takes the state and the weight in the
   // composite's layout.
@@ -18801,6 +19095,12 @@ class TensorRtGraphBuilder {
     }
     const auto& p = parsed->params;
     const bool channels_last = p.channels_last != 0;
+    const auto rs_it = short_conv_row_states_.find(op.Get());
+    const bool has_row_states =
+        rs_it != short_conv_row_states_.end() && !rs_it->second.empty();
+    if (parsed->shared_state && !has_row_states) {
+      ++shared_conv_states_;
+    }
     LITERT_ASSIGN_OR_RETURN(auto* x, GetTensor(op.Inputs()[0]));
     LITERT_ASSIGN_OR_RETURN(x, AddCastTensor(x, nvinfer1::DataType::kFLOAT));
     LITERT_ASSIGN_OR_RETURN(auto* state, GetFp32StateInput(op.Inputs()[1]));
@@ -18835,34 +19135,80 @@ class TensorRtGraphBuilder {
       }
       inputs.push_back(valid_len);
     }
+    std::vector<int32_t> row_steps;
+    if (has_row_states) {
+      row_steps.reserve(rs_it->second.size());
+      for (const auto& tap : rs_it->second) {
+        row_steps.push_back(tap.step);
+      }
+    }
     TrtPtr<nvinfer1::IPluginV3> plugin(CreateShortConvPlugin(
         p.channels, p.taps, p.silu != 0, parsed->has_valid_len, channels_last,
-        p.residual_scale, p.num_heads));
+        p.residual_scale, p.num_heads,
+        row_steps.empty() ? nullptr : row_steps.data(),
+        static_cast<int32_t>(row_steps.size())));
     if (!plugin) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to create the short_conv_step plugin");
     }
     auto* layer = tensorrt_rtx_1_5_0_99::AddPluginV3(
         *network_, inputs.data(), static_cast<int32_t>(inputs.size()), *plugin);
-    if (layer == nullptr || layer->getOutput(0) == nullptr ||
-        layer->getOutput(1) == nullptr) {
+    const int32_t total_outputs = 2 + static_cast<int32_t>(row_steps.size());
+    if (layer == nullptr) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to add the short_conv_step plugin layer");
+    }
+    for (int32_t o = 0; o < total_outputs; ++o) {
+      if (layer->getOutput(o) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add the short_conv_step plugin layer");
+      }
     }
     const std::string name =
         "cuda_short_conv_" + std::to_string(op.Inputs()[1].TensorIndex());
     layer->setName(KeepName(UniqueName(name)));
     owned_plugins_.push_back(std::move(plugin));
     if (channels_last) {
-      LITERT_LOG(LITERT_INFO,
-                 "NVIDIA TensorRT-RTX short convolution: %d rows, %d channels, "
-                 "%d taps, channels-last state%s%s, residual_scale=%.6g, "
-                 "num_heads=%d",
-                 p.tokens, p.channels, p.taps, p.silu != 0 ? ", SiLU" : "",
-                 parsed->has_valid_len ? ", valid length" : "",
-                 p.residual_scale, p.num_heads);
+      if (!has_row_states) {
+        LITERT_LOG(LITERT_INFO,
+                   "NVIDIA TensorRT-RTX short convolution: %d rows, %d "
+                   "channels, %d taps, channels-last state%s%s, "
+                   "residual_scale=%.6g, num_heads=%d",
+                   p.tokens, p.channels, p.taps, p.silu != 0 ? ", SiLU" : "",
+                   parsed->has_valid_len ? ", valid length" : "",
+                   p.residual_scale, p.num_heads);
+      } else {
+        LITERT_LOG(LITERT_INFO,
+                   "NVIDIA TensorRT-RTX short convolution: %d rows, %d "
+                   "channels, %d taps, channels-last state%s%s, "
+                   "residual_scale=%.6g, num_heads=%d, %zu row states",
+                   p.tokens, p.channels, p.taps, p.silu != 0 ? ", SiLU" : "",
+                   parsed->has_valid_len ? ", valid length" : "",
+                   p.residual_scale, p.num_heads, row_steps.size());
+      }
     }
-    return SetStatefulPluginOutputs(op, op.Inputs()[1], state, layer, name);
+    if (!has_row_states) {
+      return SetStatefulPluginOutputs(op, op.Inputs()[1], state, layer, name);
+    }
+    for (int32_t o = 0; o < total_outputs; ++o) {
+      layer->getOutput(o)->setName(
+          KeepName(UniqueName(name + "_" + std::to_string(o))));
+    }
+    raw_output_map_[op.Outputs()[1].Get()] = layer->getOutput(1);
+    NoteInPlaceState(op.Inputs()[1], state, op.Outputs()[1],
+                     layer->getOutput(1), op.Get());
+    LITERT_RETURN_IF_ERROR(
+        SetOutputTensor(op.Outputs()[0], layer->getOutput(0)));
+    LITERT_RETURN_IF_ERROR(
+        SetOutputTensor(op.Outputs()[1], layer->getOutput(1)));
+    for (size_t i = 0; i < rs_it->second.size(); ++i) {
+      const auto& tap = rs_it->second[i];
+      const Tensor tap_out(op.ctx(), tap.state_output);
+      nvinfer1::ITensor* trt_out = layer->getOutput(static_cast<int32_t>(2 + i));
+      raw_output_map_[tap.state_output] = trt_out;
+      LITERT_RETURN_IF_ERROR(SetOutputTensor(tap_out, trt_out));
+    }
+    return {};
   }
 
   // odml.gated_delta_block as the LiteRtNvidiaGatedDeltaBlock plugin
@@ -18876,6 +19222,9 @@ class TensorRtGraphBuilder {
     }
     const auto& p = parsed->params;
     const auto& in = op.Inputs();
+    if (parsed->shared_state) {
+      shared_block_states_.insert(in[5].Get());
+    }
     std::vector<nvinfer1::ITensor*> inputs;
     for (int i : {0, 1}) {
       LITERT_ASSIGN_OR_RETURN(auto* tensor, GetTensor(in[i]));
@@ -18952,7 +19301,7 @@ class TensorRtGraphBuilder {
   // A matched odml.short_conv_step + odml.gated_delta_block pair whose inputs
   // come either from two projections of one fused GEMV group (join == false) or
   // from separate odml.rotated_linear projections passed as split BF16 inputs
-  // (join == true).
+  // (join == true), optionally absorbing shared per-row state taps.
   struct FusedGatedDeltaBlock {
     LiteRtOp conv_op = nullptr;
     ShortConvStepOp conv;
@@ -18960,13 +19309,18 @@ class TensorRtGraphBuilder {
     LiteRtOp conv_fc = nullptr;
     LiteRtOp zba_fc = nullptr;
     bool join = false;
+    std::vector<LiteRtOp> conv_window_ops;
+    std::vector<ShortConvRowStateTap> conv_taps;
+    std::vector<GatedDeltaRowStateTap> rec_taps;
   };
 
   // Records every odml.short_conv_step -> odml.gated_delta_block pair fed by
   // two projections of one fused GEMV group or by odml.rotated_linear
   // projections so LowerFusedGatedDeltaBlock can emit one BF16-in/BF16-out
-  // plugin (dropping the intermediate slice and cast kernels).
-  // LITERT_NVIDIA_TENSORRT_FUSE_GATED_DELTA_BLOCK=0 keeps the two FP32 plugins.
+  // plugin (dropping the intermediate slice and cast kernels). Also folds
+  // multi-row prefix-masked sibling blocks and short-conv state window slices
+  // into the same in-place plugin launch.
+  // LITERT_NVIDIA_TENSORRT_FUSE_GATED_DELTA_BLOCK=0 keeps the separate plugins.
   Expected<void> FindFusedGatedDeltaBlocks(const Subgraph& subgraph) {
     if (!EnvEnabled("LITERT_NVIDIA_TENSORRT_FUSE_GATED_DELTA_BLOCK",
                     /*default_value=*/true) ||
@@ -18983,9 +19337,34 @@ class TensorRtGraphBuilder {
       }
       const auto block_parsed = ParseGatedDeltaBlock(op);
       if (!block_parsed.has_value()) continue;
+      std::vector<GatedDeltaRowStateTap> rec_taps;
+      if (block_parsed->shared_state) {
+        const auto& bp = block_parsed->params;
+        auto matched = MatchGatedDeltaRowStateGroup(
+            op, bp.tokens, kLiteRtNvidiaMaxRowStateOutputs,
+            [&](const Op& other) {
+              if (op_order_.count(other.Get()) == 0 ||
+                  unlowered_ops_.count(other.Get()) != 0 ||
+                  graph_outputs_.count(other.Outputs()[1].Get()) == 0) {
+                return false;
+              }
+              const auto parsed = ParseGatedDeltaBlock(other);
+              if (!parsed.has_value()) return false;
+              const auto& op_p = parsed->params;
+              return op_p.tokens == bp.tokens &&
+                     op_p.key_heads == bp.key_heads &&
+                     op_p.value_heads == bp.value_heads &&
+                     op_p.key_dim == bp.key_dim &&
+                     op_p.value_dim == bp.value_dim && op_p.eps == bp.eps &&
+                     op_p.norm_eps == bp.norm_eps &&
+                     op_p.sigmoid_gate == bp.sigmoid_gate;
+            });
+        if (!matched.has_value()) continue;
+        rec_taps = std::move(*matched);
+      }
       ++candidates;
       const Tensor conv_out = op.Inputs()[0];
-      if (conv_out.Uses().size() != 1 ||
+      if ((!block_parsed->shared_state && conv_out.Uses().size() != 1) ||
           graph_outputs_.count(conv_out.Get()) != 0) {
         continue;
       }
@@ -19004,6 +19383,34 @@ class TensorRtGraphBuilder {
           conv_parsed->params.residual_scale != 0.0f ||
           conv_parsed->params.num_heads != 0) {
         continue;
+      }
+      std::vector<LiteRtOp> conv_window_ops;
+      std::vector<ShortConvRowStateTap> conv_taps;
+      if (conv_parsed->shared_state) {
+        if (conv_parsed->params.channels_last == 0) continue;
+        auto matched_conv = MatchShortConvRowStateTaps(
+            *conv, conv_parsed->params.tokens, conv_parsed->params.taps,
+            conv_parsed->params.channels, kLiteRtNvidiaMaxRowStateOutputs);
+        if (!matched_conv.has_value()) continue;
+        bool conv_ops_ok = true;
+        for (const LiteRtOp win_op : matched_conv->window_ops) {
+          if (op_order_.count(win_op) == 0 ||
+              unlowered_ops_.count(win_op) != 0) {
+            conv_ops_ok = false;
+            break;
+          }
+        }
+        for (const auto& tap : matched_conv->taps) {
+          if (op_order_.count(tap.slice_op) == 0 ||
+              unlowered_ops_.count(tap.slice_op) != 0 ||
+              graph_outputs_.count(tap.state_output) == 0) {
+            conv_ops_ok = false;
+            break;
+          }
+        }
+        if (!conv_ops_ok) continue;
+        conv_window_ops = std::move(matched_conv->window_ops);
+        conv_taps = std::move(matched_conv->taps);
       }
       const auto& bp = block_parsed->params;
       const auto& cp = conv_parsed->params;
@@ -19107,10 +19514,20 @@ class TensorRtGraphBuilder {
         join = true;
       }
       unlowered_ops_.insert(conv->Get());
+      for (const LiteRtOp win_op : conv_window_ops) {
+        unlowered_ops_.insert(win_op);
+      }
+      for (const auto& tap : conv_taps) {
+        unlowered_ops_.insert(tap.slice_op);
+      }
+      for (const auto& tap : rec_taps) {
+        unlowered_ops_.insert(tap.block_op);
+      }
       fused_gdb_anchor_ops_[op.Get()] = fused_gdb_blocks_.size();
-      fused_gdb_blocks_.push_back(
-          FusedGatedDeltaBlock{conv->Get(), *conv_parsed, *block_parsed,
-                               conv_fc->Get(), zba_fc->Get(), join});
+      fused_gdb_blocks_.push_back(FusedGatedDeltaBlock{
+          conv->Get(), *conv_parsed, *block_parsed, conv_fc->Get(),
+          zba_fc->Get(), join, std::move(conv_window_ops), std::move(conv_taps),
+          std::move(rec_taps)});
       ++found;
     }
     if (candidates != 0) {
@@ -19216,7 +19633,40 @@ class TensorRtGraphBuilder {
                            ? (conv_proj != nullptr && zba_proj != nullptr)
                            : (proj != nullptr);
     if (!ready) {
+      unlowered_ops_.erase(conv_op.Get());
+      const size_t anchor_order = op_order_[op.Get()];
+      std::vector<LiteRtOp> deferred_before;
+      for (const LiteRtOp win_op : entry.conv_window_ops) {
+        unlowered_ops_.erase(win_op);
+        if (Fp16ActivationsEnabled()) {
+          state_windows_.insert(
+              {win_op,
+               {conv_op.Inputs()[kShortConvStateOperand], conv_op.Inputs()[0]}});
+        }
+        if (op_order_[win_op] < anchor_order) {
+          deferred_before.push_back(win_op);
+        }
+      }
+      for (const auto& tap : entry.conv_taps) {
+        unlowered_ops_.erase(tap.slice_op);
+        if (op_order_[tap.slice_op] < anchor_order) {
+          deferred_before.push_back(tap.slice_op);
+        }
+      }
+      for (const auto& tap : entry.rec_taps) {
+        unlowered_ops_.erase(tap.block_op);
+        if (op_order_[tap.block_op] < anchor_order) {
+          deferred_before.push_back(tap.block_op);
+        }
+      }
+      std::sort(deferred_before.begin(), deferred_before.end(),
+                [&](LiteRtOp a, LiteRtOp b) {
+                  return op_order_[a] < op_order_[b];
+                });
       LITERT_RETURN_IF_ERROR(LowerCompositeShortConvStep(conv_op));
+      for (const LiteRtOp deferred : deferred_before) {
+        LITERT_RETURN_IF_ERROR(LowerOp(Op(op.ctx(), deferred)));
+      }
       return LowerCompositeGatedDeltaBlock(op);
     }
 
@@ -19293,22 +19743,44 @@ class TensorRtGraphBuilder {
       inputs.push_back(mask);
     }
 
+    std::vector<int32_t> conv_row_steps;
+    conv_row_steps.reserve(entry.conv_taps.size());
+    for (const auto& tap : entry.conv_taps) {
+      conv_row_steps.push_back(tap.step);
+    }
+    std::vector<int32_t> rec_row_steps;
+    rec_row_steps.reserve(entry.rec_taps.size());
+    for (const auto& tap : entry.rec_taps) {
+      rec_row_steps.push_back(tap.step);
+    }
     TrtPtr<nvinfer1::IPluginV3> plugin(CreateFusedGatedDeltaBlockPlugin(
-        p, entry.conv.has_valid_len, entry.block.has_mask, entry.join));
+        p, entry.conv.has_valid_len, entry.block.has_mask, entry.join,
+        conv_row_steps.empty() ? nullptr : conv_row_steps.data(),
+        static_cast<int32_t>(conv_row_steps.size()),
+        rec_row_steps.empty() ? nullptr : rec_row_steps.data(),
+        static_cast<int32_t>(rec_row_steps.size())));
     if (!plugin) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to create the fused gated_delta_block plugin");
     }
     auto* layer = tensorrt_rtx_1_5_0_99::AddPluginV3(
         *network_, inputs.data(), static_cast<int32_t>(inputs.size()), *plugin);
-    if (layer == nullptr || layer->getOutput(0) == nullptr ||
-        layer->getOutput(1) == nullptr || layer->getOutput(2) == nullptr) {
+    const int32_t total_outputs =
+        3 + static_cast<int32_t>(entry.conv_taps.size() +
+                                 entry.rec_taps.size());
+    if (layer == nullptr) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to add the fused gated_delta_block plugin layer");
     }
+    for (int32_t o = 0; o < total_outputs; ++o) {
+      if (layer->getOutput(o) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add the fused gated_delta_block plugin layer");
+      }
+    }
     const std::string name = "cuda_fused_gated_delta_block_" + suffix;
     layer->setName(KeepName(UniqueName(name)));
-    for (int o = 0; o < 3; ++o) {
+    for (int32_t o = 0; o < total_outputs; ++o) {
       layer->getOutput(o)->setName(
           KeepName(UniqueName(name + "_" + std::to_string(o))));
     }
@@ -19329,21 +19801,48 @@ class TensorRtGraphBuilder {
     raw_output_map_[conv_op.Outputs()[1].Get()] = layer->getOutput(1);
     raw_output_map_[op.Outputs()[1].Get()] = layer->getOutput(2);
     NoteInPlaceState(conv_op.Inputs()[1], conv_state, conv_op.Outputs()[1],
-                     layer->getOutput(1));
-    NoteInPlaceState(in[5], state, op.Outputs()[1], layer->getOutput(2));
+                     layer->getOutput(1), conv_op.Get());
+    NoteInPlaceState(in[5], state, op.Outputs()[1], layer->getOutput(2),
+                     op.Get());
     LITERT_RETURN_IF_ERROR(
         SetOutputTensor(conv_op.Outputs()[1], layer->getOutput(1)));
     LITERT_RETURN_IF_ERROR(
         SetOutputTensor(op.Outputs()[1], layer->getOutput(2)));
-    LITERT_LOG(LITERT_INFO,
-               "NVIDIA TensorRT-RTX fused gated delta block: state=%s %d rows, "
-               "%d value heads of %d on %d key heads of %d, %d taps, %s gate%s"
-               "%s",
-               suffix.c_str(), p.block.tokens, p.block.value_heads,
-               p.block.value_dim, p.block.key_heads, p.block.key_dim, p.taps,
-               p.block.sigmoid_gate != 0 ? "sigmoid" : "silu",
-               entry.conv.has_valid_len ? ", valid length" : "",
-               entry.block.has_mask ? ", masked" : "");
+    int32_t next_output = 3;
+    for (const auto& tap : entry.conv_taps) {
+      const Tensor tap_out(op.ctx(), tap.state_output);
+      nvinfer1::ITensor* trt_out = layer->getOutput(next_output++);
+      raw_output_map_[tap.state_output] = trt_out;
+      LITERT_RETURN_IF_ERROR(SetOutputTensor(tap_out, trt_out));
+    }
+    for (const auto& tap : entry.rec_taps) {
+      const Tensor tap_out(op.ctx(), tap.state_output);
+      nvinfer1::ITensor* trt_out = layer->getOutput(next_output++);
+      raw_output_map_[tap.state_output] = trt_out;
+      LITERT_RETURN_IF_ERROR(SetOutputTensor(tap_out, trt_out));
+    }
+    if (entry.conv_taps.empty() && entry.rec_taps.empty()) {
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA TensorRT-RTX fused gated delta block: state=%s %d "
+                 "rows, %d value heads of %d on %d key heads of %d, %d taps, "
+                 "%s gate%s%s",
+                 suffix.c_str(), p.block.tokens, p.block.value_heads,
+                 p.block.value_dim, p.block.key_heads, p.block.key_dim, p.taps,
+                 p.block.sigmoid_gate != 0 ? "sigmoid" : "silu",
+                 entry.conv.has_valid_len ? ", valid length" : "",
+                 entry.block.has_mask ? ", masked" : "");
+    } else {
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA TensorRT-RTX fused gated delta block: state=%s %d "
+                 "rows, %d value heads of %d on %d key heads of %d, %d taps, "
+                 "%s gate%s%s, %zu+%zu row states",
+                 suffix.c_str(), p.block.tokens, p.block.value_heads,
+                 p.block.value_dim, p.block.key_heads, p.block.key_dim, p.taps,
+                 p.block.sigmoid_gate != 0 ? "sigmoid" : "silu",
+                 entry.conv.has_valid_len ? ", valid length" : "",
+                 entry.block.has_mask ? ", masked" : "",
+                 entry.conv_taps.size(), entry.rec_taps.size());
+    }
     return SetOutputTensor(op.Outputs()[0], out);
   }
 
@@ -22116,7 +22615,11 @@ class TensorRtGraphBuilder {
                "blocks, top %d",
                p.rows, p.index_heads, p.index_dim, p.max_blocks, p.block_topk);
     // The states leave the network in the model's type, unrounded, and the
-    // plugin updates them in place.
+    // plugin updates each single-reader state in place (a ring shared with
+    // per-row step states stays out of place).
+    if (parsed->shared_ring) {
+      ++shared_ring_states_;
+    }
     for (int o = 1; o < 3; ++o) {
       raw_output_map_[op.Outputs()[o].Get()] = layer->getOutput(o);
       NoteInPlaceState(in[1 + o], states[o - 1], op.Outputs()[o],
@@ -23140,6 +23643,13 @@ class TensorRtGraphBuilder {
     auto lowered = LowerOpByCode(op);
     lowering_fp32_chain_ = prev_fp32_chain;
     LITERT_RETURN_IF_ERROR(std::move(lowered));
+    if (const auto window = state_windows_.find(op.Get());
+        window != state_windows_.end()) {
+      LITERT_RETURN_IF_ERROR(AddExactStateWindow(op, window->second));
+    }
+    if (ring_step_selects_.count(op.Get()) != 0) {
+      return AddExactRingStepSelect(op);
+    }
     if (Fp16ActivationsEnabled() && IsExactFp32PathOp(op)) {
       return LowerExactFp32(op);
     }
@@ -23147,6 +23657,150 @@ class TensorRtGraphBuilder {
       NoteExactFp32PathEnd(op);
     }
     return {};
+  }
+
+  // Records the windows of the shift registers that a convolution shares
+  // with them (state_readers.h): CONCATENATION(state, x), whose SLICEs are the
+  // state after each row of a graph of several rows. With FP16 or BF16
+  // activations a window computed like any other op would be of the state
+  // narrowed to the activation type, and a state that goes through one comes
+  // back rounded: AddExactStateWindow gives each an FP32 view. With FP32
+  // activations the window is exact as it is.
+  void FindStateWindows(const Subgraph& subgraph) {
+    if (!Fp16ActivationsEnabled()) {
+      return;
+    }
+    for (const auto& op : subgraph.Ops()) {
+      if (op.Code() != kLiteRtOpCodeShloComposite ||
+          unlowered_ops_.count(op.Get()) != 0) {
+        continue;
+      }
+      const std::string name = CompositeOpName(op);
+      if (name == "odml.short_conv_step" && op.Inputs().size() >= 2 &&
+          short_conv_row_states_.count(op.Get()) == 0) {
+        std::vector<LiteRtOp> windows;
+        if (ClassifyStateReaders(op.Inputs()[kShortConvStateOperand],
+                                 &windows) != StateReaders::kStateAndWindows) {
+          continue;
+        }
+        const auto parsed = ParseShortConvStep(op);
+        if (!parsed.has_value() || !parsed->shared_state) {
+          continue;
+        }
+        for (const LiteRtOp window : windows) {
+          state_windows_.insert(
+              {window, {op.Inputs()[kShortConvStateOperand], op.Inputs()[0]}});
+        }
+      } else if (name == "odml.qsa_indexer_update" &&
+                 op.Inputs().size() > kQsaIndexerRingOperand &&
+                 op.Inputs()[kQsaIndexerRingOperand].ElementType() ==
+                     litert::ElementType::Float32) {
+        std::vector<LiteRtOp> steps;
+        if (ClassifyStateReaders(op.Inputs()[kQsaIndexerRingOperand], &steps) !=
+            StateReaders::kQsaRingAndSteps) {
+          continue;
+        }
+        const auto parsed = ParseQsaIndexerUpdate(op);
+        if (!parsed.has_value() || !parsed->shared_ring) {
+          continue;
+        }
+        for (const LiteRtOp step : steps) {
+          ring_step_selects_.insert(step);
+        }
+      }
+    }
+  }
+
+  // The FP32 view of the window `op` of a convolution's shift register, once
+  // the op is lowered: the state as the runtime gives it, the network's FP32
+  // input, then the rows as the convolution's plugin reads them, widened from
+  // the activation type (LowerCompositeShortConvStep). The SLICEs that read
+  // it are then lowered on the view (IsExactFp32PathOp) and leave the network
+  // as FP32 that no narrower type has held (MarkOutputs): bit for bit the
+  // state the plugin computes after as many rows. Neither the state nor the
+  // rows get a view of their own: their other readers stay in the activation
+  // type.
+  struct StateWindow {
+    Tensor state;
+    Tensor rows;
+  };
+  Expected<void> AddExactStateWindow(const Op& op, const StateWindow& window) {
+    LITERT_ASSIGN_OR_RETURN(auto* state, GetFp32StateInput(window.state));
+    LITERT_ASSIGN_OR_RETURN(auto* rows, GetTensor(window.rows));
+    LITERT_ASSIGN_OR_RETURN(rows,
+                            AddCastTensor(rows, nvinfer1::DataType::kFLOAT));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* view, ConcatTensors({state, rows}, kShortConvRowAxis,
+                                  "a state and the rows of its convolution"));
+    view->setName(KeepName(UniqueName(
+        "exact_fp32_tensor_" + std::to_string(op.Outputs()[0].TensorIndex()))));
+    exact_fp32_map_[op.Outputs()[0].Get()] = view;
+    return {};
+  }
+
+  // Exact FP32 view of a SELECT_V2 per-row step on an FP32 QSA indexer ring
+  // state under FP16/BF16 activation mode, so unchanged ring slots keep their
+  // FP32 bits rather than rounding through the activation type.
+  Expected<void> AddExactRingStepSelect(const Op& op) {
+    LITERT_ASSIGN_OR_RETURN(auto* cond, GetTensor(op.Inputs()[0]));
+    LITERT_ASSIGN_OR_RETURN(auto* then_val, GetTensor(op.Inputs()[1]));
+    if (then_val->getType() != nvinfer1::DataType::kFLOAT) {
+      LITERT_ASSIGN_OR_RETURN(
+          then_val, AddCastTensor(then_val, nvinfer1::DataType::kFLOAT));
+    }
+    nvinfer1::ITensor* else_val = nullptr;
+    if (auto it = exact_fp32_map_.find(op.Inputs()[2].Get());
+        it != exact_fp32_map_.end() && it->second != nullptr) {
+      else_val = it->second;
+    } else {
+      LITERT_ASSIGN_OR_RETURN(else_val, GetFp32StateInput(op.Inputs()[2]));
+    }
+    const int target_rank = std::max({cond->getDimensions().nbDims,
+                                      then_val->getDimensions().nbDims,
+                                      else_val->getDimensions().nbDims});
+    LITERT_ASSIGN_OR_RETURN(cond, ExpandRankForElementwise(cond, target_rank));
+    LITERT_ASSIGN_OR_RETURN(then_val,
+                            ExpandRankForElementwise(then_val, target_rank));
+    LITERT_ASSIGN_OR_RETURN(else_val,
+                            ExpandRankForElementwise(else_val, target_rank));
+    auto* layer = network_->addSelect(*cond, *then_val, *else_val);
+    if (layer == nullptr || layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add exact FP32 QSA ring step select layer");
+    }
+    nvinfer1::ITensor* out = layer->getOutput(0);
+    out->setName(KeepName(UniqueName(
+        "exact_fp32_tensor_" + std::to_string(op.Outputs()[0].TensorIndex()))));
+    exact_fp32_map_[op.Outputs()[0].Get()] = out;
+    return {};
+  }
+
+  // What the log says of the states that have several readers: the plugins
+  // update them out of place, and the runtime copies the one it binds to its
+  // input's buffer.
+  void LogSharedStates() const {
+    if (shared_block_states_.empty() && shared_conv_states_ == 0 &&
+        shared_ring_states_ == 0) {
+      return;
+    }
+    if (shared_ring_states_ == 0) {
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA TensorRT-RTX: %zu linear-attention states have "
+                 "several readers (%zu of gated delta blocks, %zu of a short "
+                 "convolution and its windows) and are updated out of place",
+                 shared_block_states_.size() + shared_conv_states_,
+                 shared_block_states_.size(), shared_conv_states_);
+      return;
+    }
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX: %zu states have several readers (%zu of "
+               "gated delta blocks, %zu of a short convolution and its "
+               "windows, %zu of a QSA indexer ring and its step states) and "
+               "are updated out of place",
+               shared_block_states_.size() + shared_conv_states_ +
+                   shared_ring_states_,
+               shared_block_states_.size(), shared_conv_states_,
+               shared_ring_states_);
   }
 
   // Counts `op` when the position path ends at it without a reader of the
@@ -23414,6 +24068,8 @@ class TensorRtGraphBuilder {
         return LowerMean(op);
       case kLiteRtOpCodeTflTopkV2:
         return LowerTopkV2(op);
+      case kLiteRtOpCodeTflArgMax:
+        return LowerArgMax(op);
       case kLiteRtOpCodeTflReduceMax:
         return LowerReduceMax(op);
       case kLiteRtOpCodeTflFloorMod:
@@ -23455,6 +24111,18 @@ class TensorRtGraphBuilder {
   // FP32 copies of float constants used on that path (inverse frequencies,
   // position tables).
   std::unordered_map<LiteRtTensor, nvinfer1::ITensor*> exact_fp32_constants_;
+  // The windows of the shift registers of the convolutions that share their
+  // state with them (FindStateWindows), by the window's op.
+  std::unordered_map<LiteRtOp, StateWindow> state_windows_;
+  // SELECT_V2 per-row step ops on FP32 QSA indexer rings needing exact FP32
+  // views under FP16/BF16 activation mode (FindStateWindows).
+  std::unordered_set<LiteRtOp> ring_step_selects_;
+  // The states with several readers that the plugins update out of place
+  // (LogSharedStates): those of gated delta blocks, short convolutions, and
+  // QSA indexer rings.
+  std::unordered_set<LiteRtTensor> shared_block_states_;
+  size_t shared_conv_states_ = 0;
+  size_t shared_ring_states_ = 0;
   // The ops NoteExactFp32PathEnd counted, and the code of the first.
   size_t exact_fp32_path_ends_ = 0;
   LiteRtOpCode first_exact_fp32_path_end_ = kLiteRtOpCodeTflAdd;
@@ -23577,6 +24245,10 @@ class TensorRtGraphBuilder {
   // that emits them (FindFusedGatedDeltaBlocks).
   std::vector<FusedGatedDeltaBlock> fused_gdb_blocks_;
   std::unordered_map<LiteRtOp, size_t> fused_gdb_anchor_ops_;
+  // Standalone channels-last odml.short_conv_step ops folded with per-row
+  // state window slices (FindShortConvRowStates).
+  std::unordered_map<LiteRtOp, std::vector<ShortConvRowStateTap>>
+      short_conv_row_states_;
   // The hyper-connection mixes fused into one plugin each, by their last op
   // (FindHcMixBlocks), and their two projections.
   std::vector<HcMixBlock> hc_mix_blocks_;
@@ -23761,6 +24433,9 @@ bool IsTensorRtOpSupported(const Op& op) {
       break;
     case kLiteRtOpCodeTflTopkV2:
       result = IsTopkV2Supported(op);
+      break;
+    case kLiteRtOpCodeTflArgMax:
+      result = IsArgMaxSupported(op);
       break;
     case kLiteRtOpCodeTflReduceMax:
       result = IsReduceMaxSupported(op);

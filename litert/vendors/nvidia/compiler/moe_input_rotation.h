@@ -23,6 +23,7 @@
 // where each FC applies a square factor matrix without bias, fused activation,
 // or asymmetric input quantization on a split last dimension D = m * d.
 
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -40,6 +41,7 @@
 #include "litert/cc/litert_element_type.h"
 #include "litert/compiler/cc/litert_model.h"
 #include "litert/vendors/nvidia/compiler/moe_ext_encoding.h"
+#include "litert/vendors/nvidia/trtllm/rotated_linear_prologue_limits.h"
 
 namespace litert::nvidia {
 
@@ -181,6 +183,188 @@ inline bool IsValidReshape(const litert::compiler::Op& op) {
   return true;
 }
 
+struct KroneckerFactorReader {
+  int32_t n = 0;
+  litert::ElementType elem = litert::ElementType::None;
+  const uint8_t* data = nullptr;
+  size_t byte_size = 0;
+  bool per_tensor = false;
+  float tensor_scale = 0.0f;
+  int64_t tensor_zp = 0;
+  LiteRtQuantizationPerChannel pc{};
+
+  bool Init(const litert::compiler::Tensor& weight) {
+    if (!weight.HasWeights() || weight.DefiningOp().has_value()) {
+      return false;
+    }
+    const auto dims = PositiveStaticDims(weight);
+    if (!dims || dims->size() != 2 || (*dims)[0] != (*dims)[1] ||
+        (*dims)[0] < 1 || (*dims)[0] > kMoeHiddenRotationMaxDim) {
+      return false;
+    }
+    n = (*dims)[0];
+    const size_t count = static_cast<size_t>(n) * static_cast<size_t>(n);
+    const auto bytes = weight.Weights().Bytes();
+    data = bytes.data();
+    byte_size = bytes.size();
+    elem = weight.ElementType();
+
+    if (elem == litert::ElementType::Float32) {
+      return weight.QTypeId() == kLiteRtQuantizationNone &&
+             byte_size == count * sizeof(float);
+    }
+    if (elem == litert::ElementType::Float16) {
+      return weight.QTypeId() == kLiteRtQuantizationNone &&
+             byte_size == count * sizeof(uint16_t);
+    }
+    if (elem != litert::ElementType::Int8 &&
+        elem != litert::ElementType::Int4) {
+      return false;
+    }
+    const size_t expected_bytes =
+        elem == litert::ElementType::Int8 ? count : (count + 1) / 2;
+    if (byte_size != expected_bytes) {
+      return false;
+    }
+
+    const LiteRtQuantizationTypeId qtype = weight.QTypeId();
+    if (qtype == kLiteRtQuantizationPerTensor) {
+      const LiteRtQuantizationPerTensor pt = weight.PerTensorQuantization();
+      if (!std::isfinite(pt.scale) || pt.scale <= 0.0f) return false;
+      per_tensor = true;
+      tensor_scale = pt.scale;
+      tensor_zp = pt.zero_point;
+      return true;
+    }
+    if (qtype == kLiteRtQuantizationPerChannel) {
+      pc = weight.PerChannelQuantization();
+      if (pc.scales == nullptr || pc.zero_points == nullptr ||
+          pc.num_channels != static_cast<size_t>(n) ||
+          (pc.quantized_dimension != 0 && pc.quantized_dimension != 1)) {
+        return false;
+      }
+      for (size_t ch = 0; ch < pc.num_channels; ++ch) {
+        if (!std::isfinite(pc.scales[ch]) || pc.scales[ch] <= 0.0f) {
+          return false;
+        }
+      }
+      return true;
+    }
+    return false;
+  }
+
+  bool ReadRow(size_t r, float* row_out) const {
+    const size_t sn = static_cast<size_t>(n);
+    const size_t row_base = r * sn;
+    if (elem == litert::ElementType::Float32) {
+      std::memcpy(row_out, data + row_base * sizeof(float), sn * sizeof(float));
+      for (size_t c = 0; c < sn; ++c) {
+        if (!std::isfinite(row_out[c])) return false;
+      }
+      return true;
+    }
+    if (elem == litert::ElementType::Float16) {
+      for (size_t c = 0; c < sn; ++c) {
+        uint16_t bits = 0;
+        std::memcpy(&bits, data + (row_base + c) * sizeof(uint16_t),
+                    sizeof(bits));
+        const float v = MoeHalfBitsToFloat(bits);
+        if (!std::isfinite(v)) return false;
+        row_out[c] = v;
+      }
+      return true;
+    }
+    for (size_t c = 0; c < sn; ++c) {
+      const size_t idx = row_base + c;
+      int32_t q = 0;
+      if (elem == litert::ElementType::Int8) {
+        q = static_cast<int8_t>(data[idx]);
+      } else {
+        const uint8_t b = data[idx / 2];
+        const int nib = (b >> ((idx & 1u) * 4u)) & 0xf;
+        q = (nib & 0x8) ? (nib - 16) : nib;
+      }
+      double scale = 0.0;
+      double zp = 0.0;
+      if (per_tensor) {
+        scale = static_cast<double>(tensor_scale);
+        zp = static_cast<double>(tensor_zp);
+      } else {
+        const size_t ch = pc.quantized_dimension == 0 ? r : c;
+        scale = static_cast<double>(pc.scales[ch]);
+        zp = static_cast<double>(pc.zero_points[ch]);
+      }
+      const float v =
+          static_cast<float>((static_cast<double>(q) - zp) * scale);
+      if (!std::isfinite(v)) return false;
+      row_out[c] = v;
+    }
+    return true;
+  }
+};
+
+inline double DotDouble(const float* a, const float* b, size_t n) {
+  double acc = 0.0;
+  for (size_t i = 0; i < n; ++i) {
+    acc += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+  }
+  return acc;
+}
+
+// Checks whether a large square factor matrix (above the fused prologue's
+// factor limit) is orthogonal: for 8 evenly spaced rows i,
+// ||q_i|^2 - 1| <= 0.05 and |q_i . q_j| <= 0.05 for every other row j != i.
+// Dequantizes row-by-row so non-orthogonal linear projections fail on row 0
+// without allocating an n x n float buffer.
+inline bool IsKroneckerFactorOrthogonal(const KroneckerFactorReader& reader) {
+  constexpr int kSampleRows = 8;
+  constexpr double kTolerance = 0.05;
+  const int32_t n = reader.n;
+  if (n < kSampleRows) return false;
+  const size_t sn = static_cast<size_t>(n);
+
+  std::array<size_t, kSampleRows> sample_idx{};
+  for (int k = 0; k < kSampleRows; ++k) {
+    sample_idx[k] =
+        static_cast<size_t>((static_cast<int64_t>(k) * n) / kSampleRows);
+  }
+
+  std::vector<float> sample_rows(static_cast<size_t>(kSampleRows) * sn);
+  for (int k = 0; k < kSampleRows; ++k) {
+    float* row_k = sample_rows.data() + static_cast<size_t>(k) * sn;
+    if (!reader.ReadRow(sample_idx[k], row_k)) return false;
+    const double norm_sq = DotDouble(row_k, row_k, sn);
+    if (!std::isfinite(norm_sq) || std::fabs(norm_sq - 1.0) > kTolerance) {
+      return false;
+    }
+  }
+
+  for (int a = 0; a < kSampleRows; ++a) {
+    const float* row_a = sample_rows.data() + static_cast<size_t>(a) * sn;
+    for (int b = a + 1; b < kSampleRows; ++b) {
+      const float* row_b = sample_rows.data() + static_cast<size_t>(b) * sn;
+      const double dot = DotDouble(row_a, row_b, sn);
+      if (!std::isfinite(dot) || std::fabs(dot) > kTolerance) return false;
+    }
+  }
+
+  std::vector<float> row_j(sn);
+  int next_sample = 0;
+  for (size_t j = 0; j < sn; ++j) {
+    if (next_sample < kSampleRows && j == sample_idx[next_sample]) {
+      ++next_sample;
+      continue;
+    }
+    if (!reader.ReadRow(j, row_j.data())) return false;
+    for (int k = 0; k < kSampleRows; ++k) {
+      const float* row_k = sample_rows.data() + static_cast<size_t>(k) * sn;
+      const double dot = DotDouble(row_k, row_j.data(), sn);
+      if (!std::isfinite(dot) || std::fabs(dot) > kTolerance) return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace moe_input_rotation_internal
 
 // Validates and dequantizes a constant 2D square rotation factor weight [n, n]
@@ -189,122 +373,31 @@ inline bool IsValidReshape(const litert::compiler::Op& op) {
 inline bool ReadKroneckerFactorMatrix(const litert::compiler::Tensor& weight,
                                       int32_t* dim_out,
                                       std::vector<float>* values_out) {
-  if (!weight.HasWeights() || weight.DefiningOp().has_value()) {
+  moe_input_rotation_internal::KroneckerFactorReader reader;
+  if (!reader.Init(weight)) {
     return false;
   }
-  const auto dims = moe_input_rotation_internal::PositiveStaticDims(weight);
-  if (!dims || dims->size() != 2 || (*dims)[0] != (*dims)[1] ||
-      (*dims)[0] < 1 || (*dims)[0] > kMoeHiddenRotationMaxDim) {
-    return false;
-  }
-  const int32_t n = (*dims)[0];
-  const size_t count = static_cast<size_t>(n) * static_cast<size_t>(n);
-  const auto bytes = weight.Weights().Bytes();
-  const litert::ElementType elem = weight.ElementType();
-
-  if (elem == litert::ElementType::Float32) {
-    if (weight.QTypeId() != kLiteRtQuantizationNone ||
-        bytes.size() != count * sizeof(float)) {
-      return false;
-    }
-    if (values_out != nullptr) {
-      values_out->resize(count);
-      std::memcpy(values_out->data(), bytes.data(), count * sizeof(float));
-      for (float v : *values_out) {
-        if (!std::isfinite(v)) return false;
-      }
-    } else {
-      for (size_t i = 0; i < count; ++i) {
-        float v = 0.0f;
-        std::memcpy(&v, bytes.data() + i * sizeof(float), sizeof(v));
-        if (!std::isfinite(v)) return false;
-      }
-    }
-    if (dim_out != nullptr) *dim_out = n;
-    return true;
-  }
-
-  if (elem == litert::ElementType::Float16) {
-    if (weight.QTypeId() != kLiteRtQuantizationNone ||
-        bytes.size() != count * sizeof(uint16_t)) {
-      return false;
-    }
-    if (values_out != nullptr) values_out->resize(count);
-    for (size_t i = 0; i < count; ++i) {
-      uint16_t bits = 0;
-      std::memcpy(&bits, bytes.data() + i * sizeof(uint16_t), sizeof(bits));
-      const float v = MoeHalfBitsToFloat(bits);
-      if (!std::isfinite(v)) return false;
-      if (values_out != nullptr) (*values_out)[i] = v;
-    }
-    if (dim_out != nullptr) *dim_out = n;
-    return true;
-  }
-
-  if (elem != litert::ElementType::Int8 && elem != litert::ElementType::Int4) {
-    return false;
-  }
-  const size_t expected_bytes =
-      elem == litert::ElementType::Int8 ? count : (count + 1) / 2;
-  if (bytes.size() != expected_bytes) {
-    return false;
-  }
-
-  const LiteRtQuantizationTypeId qtype = weight.QTypeId();
-  bool per_tensor = false;
-  float tensor_scale = 0.0f;
-  int64_t tensor_zp = 0;
-  LiteRtQuantizationPerChannel pc{};
-  if (qtype == kLiteRtQuantizationPerTensor) {
-    const LiteRtQuantizationPerTensor pt = weight.PerTensorQuantization();
-    if (!std::isfinite(pt.scale) || pt.scale <= 0.0f) return false;
-    per_tensor = true;
-    tensor_scale = pt.scale;
-    tensor_zp = pt.zero_point;
-  } else if (qtype == kLiteRtQuantizationPerChannel) {
-    pc = weight.PerChannelQuantization();
-    if (pc.scales == nullptr || pc.zero_points == nullptr ||
-        pc.num_channels != static_cast<size_t>(n) ||
-        (pc.quantized_dimension != 0 && pc.quantized_dimension != 1)) {
-      return false;
-    }
-    for (size_t ch = 0; ch < pc.num_channels; ++ch) {
-      if (!std::isfinite(pc.scales[ch]) || pc.scales[ch] <= 0.0f) {
+  const int32_t n = reader.n;
+  const size_t sn = static_cast<size_t>(n);
+  const size_t count = sn * sn;
+  if (values_out != nullptr) {
+    values_out->resize(count);
+    for (size_t r = 0; r < sn; ++r) {
+      if (!reader.ReadRow(r, values_out->data() + r * sn)) {
         return false;
       }
     }
-  } else {
-    return false;
-  }
-
-  if (values_out != nullptr) {
-    values_out->resize(count);
-    for (size_t r = 0; r < static_cast<size_t>(n); ++r) {
-      for (size_t c = 0; c < static_cast<size_t>(n); ++c) {
-        const size_t idx = r * static_cast<size_t>(n) + c;
-        int32_t q = 0;
-        if (elem == litert::ElementType::Int8) {
-          q = static_cast<int8_t>(bytes[idx]);
-        } else {
-          const uint8_t b = bytes[idx / 2];
-          const int nib = (b >> ((idx & 1u) * 4u)) & 0xf;
-          q = (nib & 0x8) ? (nib - 16) : nib;
-        }
-        double scale = 0.0;
-        double zp = 0.0;
-        if (per_tensor) {
-          scale = static_cast<double>(tensor_scale);
-          zp = static_cast<double>(tensor_zp);
-        } else {
-          const size_t ch = pc.quantized_dimension == 0 ? r : c;
-          scale = static_cast<double>(pc.scales[ch]);
-          zp = static_cast<double>(pc.zero_points[ch]);
-        }
-        const float v =
-            static_cast<float>((static_cast<double>(q) - zp) * scale);
-        if (!std::isfinite(v)) return false;
-        (*values_out)[idx] = v;
-      }
+  } else if (reader.elem == litert::ElementType::Float32) {
+    for (size_t i = 0; i < count; ++i) {
+      float v = 0.0f;
+      std::memcpy(&v, reader.data + i * sizeof(float), sizeof(v));
+      if (!std::isfinite(v)) return false;
+    }
+  } else if (reader.elem == litert::ElementType::Float16) {
+    for (size_t i = 0; i < count; ++i) {
+      uint16_t bits = 0;
+      std::memcpy(&bits, reader.data + i * sizeof(uint16_t), sizeof(bits));
+      if (!std::isfinite(MoeHalfBitsToFloat(bits))) return false;
     }
   }
   if (dim_out != nullptr) *dim_out = n;
@@ -365,8 +458,16 @@ inline bool ValidateSquareFactorFc(const litert::compiler::Op& fc,
 
   int32_t n = 0;
   const litert::compiler::Tensor weight = fc.Inputs()[1];
-  if (!ReadKroneckerFactorMatrix(weight, &n, /*values_out=*/nullptr) ||
-      n != in_dims.back()) {
+  KroneckerFactorReader reader;
+  if (!reader.Init(weight) || reader.n != in_dims.back()) {
+    return false;
+  }
+  n = reader.n;
+  if (n > kLiteRtNvidiaRotatedLinearPrologueMaxFactor) {
+    if (!IsKroneckerFactorOrthogonal(reader)) {
+      return false;
+    }
+  } else if (!ReadKroneckerFactorMatrix(weight, &n, /*values_out=*/nullptr)) {
     return false;
   }
   *factor_dim_out = n;
