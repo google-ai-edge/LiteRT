@@ -18,7 +18,9 @@
 // activation), lowered by the graph builder and run step by step with every
 // state in place (as LiteRT-LM binds it), against the host references of
 // trtllm/gated_delta_reference.h: decode steps, the constant mask a decode
-// graph passes, and right-padded prefill chunks.
+// graph passes, and right-padded prefill chunks. Then the graph of a pass
+// that also gives the states as they were after each of its rows, whose
+// states have several readers, against the engines of the graphs above.
 
 #include <algorithm>
 #include <cmath>
@@ -241,8 +243,17 @@ enum OutputIndex {
 class Session {
  public:
   void Build(MixerGraph* mixer) {
+    // LiteRT-LM binds a state's input and output to one buffer.
+    Build(&mixer->graph, mixer->mask == Mask::kInput ? 8u : 6u, 6u,
+          {{kConvState, 2}, {kState, 3}, {kDelayState, 5}});
+  }
+
+  // The engine of `graph`, of `inputs` inputs and `outputs` outputs; each
+  // (output, input) of `in_place` in one buffer.
+  void Build(Graph* graph, size_t inputs, size_t outputs,
+             const std::vector<std::pair<int, int>>& in_place) {
     const litert::compiler::Subgraph subgraph(LrtGetCompilerContext(),
-                                              &mixer->graph.Get());
+                                              &graph->Get());
     for (const auto& op : subgraph.Ops()) {
       EXPECT_TRUE(litert::nvidia::IsTensorRtOpSupported(op))
           << "op code " << op.Code();
@@ -261,8 +272,8 @@ class Session {
         nvinfer1::LayerInformationFormat::kJSON);
     context_.reset(engine_->createExecutionContext());
     ASSERT_NE(context_, nullptr);
-    ASSERT_EQ(input_names_.size(), mixer->mask == Mask::kInput ? 8u : 6u);
-    ASSERT_EQ(output_names_.size(), 6u);
+    ASSERT_EQ(input_names_.size(), inputs);
+    ASSERT_EQ(output_names_.size(), outputs);
     inputs_.assign(input_names_.size(), nullptr);
     outputs_.assign(output_names_.size(), nullptr);
     for (size_t i = 0; i < inputs_.size(); ++i) {
@@ -272,10 +283,9 @@ class Session {
       ASSERT_TRUE(
           context_->setTensorAddress(input_names_[i].c_str(), inputs_[i]));
     }
-    // LiteRT-LM binds a state's input and output to one buffer.
-    outputs_[kConvState] = inputs_[2];
-    outputs_[kState] = inputs_[3];
-    outputs_[kDelayState] = inputs_[5];
+    for (const auto& [output, input] : in_place) {
+      outputs_[output] = inputs_[input];
+    }
     for (size_t i = 0; i < outputs_.size(); ++i) {
       output_bytes_.push_back(Bytes(output_names_[i]));
       ASSERT_GT(output_bytes_[i], 0u) << output_names_[i];
@@ -592,6 +602,154 @@ TEST(GatedDeltaBlockGraphTest, LeavesOtherFormsToTheCpu) {
     graph.Output(state_out);
     EXPECT_FALSE(supported(graph)) << "half_state=" << half_state;
   }
+}
+
+// A constant of floats that `values`, which outlives the graph, holds.
+LiteRtTensorT& FloatConstant(Graph& graph, const char* name,
+                             std::vector<int32_t> dims,
+                             const std::vector<float>& values) {
+  auto& tensor = graph.Tensor(name, kLiteRtElementTypeFloat32, std::move(dims));
+  SetWeightsFromUnownedBuffer(
+      tensor.Weights(),
+      litert::BufferRef<uint8_t>(values.data(), values.size() * 4));
+  return tensor;
+}
+
+// The mixer's graph for a pass of `rows` rows that also gives its states as
+// they were after each row but the last: the graph of a model that checks
+// drafted rows, whose caller keeps the rows it accepts and the states after
+// them. The recurrent state is read by a block per state: the block of all
+// rows, and for each earlier row a block under the mask of the rows up to it
+// (the mask of the rows times a constant), whose rows nothing reads. The
+// convolution's state is read by the convolution and by a window,
+// CONCATENATION(state, x), of which each state is a SLICE. Inputs, in order:
+// x, zba, the convolution's state, the recurrent state, the mask of the rows
+// and the count of valid rows. Outputs: the block's rows, the convolution's
+// rows, the two states (as kOut to kState), then the recurrent state after
+// each row but the last, then the convolution's.
+struct RowStatesGraph {
+  Graph graph;
+  // The weights of the mixer `like`, copied: the graph's constants point
+  // here.
+  std::vector<float> conv_weight, a_log, dt_bias, norm_weight;
+  std::deque<std::vector<float>> prefixes;
+
+  RowStatesGraph(const MixerGraph& like, int rows)
+      : conv_weight(like.conv_weight),
+        a_log(like.a_log),
+        dt_bias(like.dt_bias),
+        norm_weight(like.norm_weight) {
+    const auto f32 = kLiteRtElementTypeFloat32;
+    const std::vector<int32_t> conv_state_dims = {1, kTaps - 1, kChannels};
+    const std::vector<int32_t> state_dims = {1, kValueHeads, kKeyDim,
+                                             kValueDim};
+    auto& x = graph.Input("x", f32, {1, rows, kChannels});
+    auto& zba = graph.Input("zba", f32, {1, rows, kGates});
+    auto& conv_state = graph.Input("kv_cache_c_0", f32, conv_state_dims);
+    auto& state = graph.Input("kv_cache_r_0", f32, state_dims);
+    auto& mask = graph.Input("valid_mask", f32, {1, rows});
+    auto& valid = graph.Input("num_valid", kLiteRtElementTypeInt32, {1});
+
+    auto& conv_w =
+        FloatConstant(graph, "conv_weight", {1, kTaps, kChannels}, conv_weight);
+    auto& conv_out = graph.Tensor("conv_out", f32, {1, rows, kChannels});
+    auto& conv_state_out =
+        graph.Tensor("kv_cache_c_0_out", f32, conv_state_dims);
+    graph.Composite("odml.short_conv_step",
+                    [](flexbuffers::Builder* attributes) {
+                      attributes->Int("conv_L_cache", kTaps);
+                      attributes->Bool("is_gated", false);
+                      attributes->Bool("use_silu", true);
+                    },
+                    {&x, &conv_state, &conv_w, &valid},
+                    {&conv_out, &conv_state_out});
+
+    auto& a_log_t = FloatConstant(graph, "a_log", {kValueHeads}, a_log);
+    auto& dt_bias_t = FloatConstant(graph, "dt_bias", {kValueHeads}, dt_bias);
+    auto& norm_t =
+        FloatConstant(graph, "norm_weight", {kValueDim}, norm_weight);
+    const auto block = [&](LiteRtTensorT& row_mask, LiteRtTensorT& rows_out,
+                           LiteRtTensorT& state_out) {
+      graph.Composite(
+          "odml.gated_delta_block",
+          [](flexbuffers::Builder* attributes) {
+            attributes->Float("eps", kEps);
+            attributes->Int("mode", 0);
+            attributes->Float("norm_eps", kNormEps);
+          },
+          {&conv_out, &zba, &a_log_t, &dt_bias_t, &norm_t, &state, &row_mask},
+          {&rows_out, &state_out});
+    };
+    auto& out = graph.Tensor("out", f32, {1, rows, kValues});
+    auto& state_out = graph.Tensor("kv_cache_r_0_out", f32, state_dims);
+    block(mask, out, state_out);
+    std::vector<LiteRtTensorT*> outputs = {&out, &conv_out, &conv_state_out,
+                                           &state_out};
+    for (int row = 0; row + 1 < rows; ++row) {
+      const std::string suffix = std::to_string(row);
+      prefixes.emplace_back(rows, 0.0f);
+      std::fill(prefixes.back().begin(), prefixes.back().begin() + row + 1,
+                1.0f);
+      auto& prefix = FloatConstant(graph, ("prefix" + suffix).c_str(),
+                                   {1, rows}, prefixes.back());
+      auto& row_mask =
+          graph.Tensor(("row_mask" + suffix).c_str(), f32, {1, rows});
+      auto& multiply =
+          graph.Op(kLiteRtOpCodeTflMul, {&mask, &prefix}, {&row_mask});
+      tflite::BuiltinOptionsUnion multiply_options;
+      multiply_options.Set(tflite::MulOptionsT());
+      litert::internal::SetTflOptions(multiply, std::move(multiply_options));
+      auto& unread =
+          graph.Tensor(("row_out" + suffix).c_str(), f32, {1, rows, kValues});
+      auto& row_state = graph.Tensor(
+          ("kv_cache_vstep" + suffix + "_r_0").c_str(), f32, state_dims);
+      block(row_mask, unread, row_state);
+      outputs.push_back(&row_state);
+    }
+    auto& window =
+        graph.Tensor("conv_window", f32, {1, kTaps - 1 + rows, kChannels});
+    auto& concatenate =
+        graph.Op(kLiteRtOpCodeTflConcatenation, {&conv_state, &x}, {&window});
+    tflite::ConcatenationOptionsT concatenation;
+    concatenation.axis = 1;
+    tflite::BuiltinOptionsUnion concatenation_options;
+    concatenation_options.Set(std::move(concatenation));
+    litert::internal::SetTflOptions(concatenate,
+                                    std::move(concatenation_options));
+    for (int row = 0; row + 1 < rows; ++row) {
+      const std::string suffix = std::to_string(row);
+      auto& row_state = graph.Tensor(
+          ("kv_cache_vstep" + suffix + "_c_0").c_str(), f32, conv_state_dims);
+      graph.Op(kLiteRtOpCodeTflSlice,
+               {&window,
+                &graph.Constant(("begin" + suffix).c_str(), {0, row + 1, 0}),
+                &graph.Constant(("size" + suffix).c_str(), conv_state_dims)},
+               {&row_state});
+      outputs.push_back(&row_state);
+    }
+    for (auto* output : outputs) {
+      graph.Output(*output);
+    }
+  }
+};
+
+// Within `bound` of the largest magnitude of `want`.
+void ExpectClose(const std::vector<float>& got, const std::vector<float>& want,
+                 float bound, const std::string& what) {
+  ASSERT_EQ(got.size(), want.size()) << what;
+  float largest = 0.0f;
+  for (const float value : want) largest = std::max(largest, std::fabs(value));
+  for (size_t i = 0; i < got.size(); ++i) {
+    ASSERT_NEAR(got[i], want[i], bound * largest) << what << " " << i;
+  }
+}
+
+// The same bits.
+void ExpectSameBits(const std::vector<float>& got,
+                    const std::vector<float>& want, const std::string& what) {
+  ASSERT_EQ(got.size(), want.size()) << what;
+  ASSERT_EQ(std::memcmp(got.data(), want.data(), got.size() * sizeof(float)), 0)
+      << what;
 }
 
 class ScopedEnv {
@@ -1100,6 +1258,161 @@ TEST(GatedDeltaBlockGraphTest, UnmatchedFormsKeepTwoPlugins) {
   {
     PublishedMixerOptions opts;
     ASSERT_NO_FATAL_FAILURE(check_unfused(opts, /*disable_gemv_groups=*/true));
+  }
+}
+
+// A state with several readers goes to the plugins too: the op-by-op
+// lowering, which updates it out of place.
+TEST(GatedDeltaBlockGraphTest, TakesStatesWithSeveralReaders) {
+  const MixerGraph like(/*tokens=*/1, Mask::kNone);
+  for (const int rows : {2, 3, 4}) {
+    RowStatesGraph row_states(like, rows);
+    const litert::compiler::Subgraph subgraph(LrtGetCompilerContext(),
+                                              &row_states.graph.Get());
+    for (const auto& op : subgraph.Ops()) {
+      EXPECT_TRUE(litert::nvidia::IsTensorRtOpSupported(op))
+          << "rows " << rows << " op code " << op.Code();
+    }
+  }
+  // Another reader of either state leaves its composites to the CPU, as
+  // before: the block and the convolution of the state, not the others.
+  for (const bool of_conv : {false, true}) {
+    RowStatesGraph row_states(like, 2);
+    auto& graph = row_states.graph;
+    LiteRtTensorT* state = graph.Get().Inputs()[of_conv ? 2 : 3];
+    auto& read = graph.Tensor("read", kLiteRtElementTypeFloat32, {1});
+    graph.Op(kLiteRtOpCodeTflRelu, {state}, {&read});
+    const litert::compiler::Subgraph subgraph(LrtGetCompilerContext(),
+                                              &graph.Get());
+    int convolutions = 0, blocks = 0;
+    for (const auto& op : subgraph.Ops()) {
+      if (op.Code() != kLiteRtOpCodeShloComposite) continue;
+      const bool conv = op.Inputs().size() == 4;
+      (conv ? convolutions : blocks) += 1;
+      EXPECT_EQ(litert::nvidia::IsTensorRtOpSupported(op), conv != of_conv)
+          << "of_conv " << of_conv << " conv " << conv;
+    }
+    EXPECT_EQ(convolutions, 1);
+    EXPECT_EQ(blocks, 2);
+  }
+}
+
+// One pass of `rows` rows through the graph that gives the states after each
+// row, with the activations `activations` (LITERT_NVIDIA_TENSORRT_FP16_
+// ACTIVATIONS: "0" is FP32), against the engines of the mixer's own graphs.
+void CheckRowStates(int rows, const std::string& activations) {
+  SCOPED_TRACE(::testing::Message()
+               << "rows=" << rows << " activations=" << activations);
+  ScopedEnv mode("LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS", activations);
+  MixerGraph whole(rows, Mask::kInput);
+  MixerGraph single(/*tokens=*/1, Mask::kNone);
+  RowStatesGraph row_states(whole, rows);
+  const int row_outputs = 2 * (rows - 1);
+  Session session;
+  ASSERT_NO_FATAL_FAILURE(
+      session.Build(&row_states.graph, 6u, 4u + row_outputs, {}));
+  EXPECT_TRUE(session.LayersMention("cuda_short_conv"));
+  EXPECT_TRUE(session.LayersMention("cuda_gated_delta_block"));
+  // No state names an input: each is updated out of place, and the runtime
+  // copies the one that its caller binds to the input's buffer.
+  for (const auto& name : session.output_names()) {
+    EXPECT_EQ(litert::nvidia::InPlaceStateInput(name), -1) << name;
+  }
+
+  // States that 16 bits of float do not hold: 24 bits of mantissa, and
+  // values past what BF16 has digits for.
+  State state = RandomState(40 + rows);
+  for (size_t i = 0; i < state.conv.size(); i += 7) {
+    state.conv[i] = i % 2 == 0 ? 2047.0f : 1e-3f;
+  }
+  Random random(900 + rows);
+  const auto x = random.Values(static_cast<size_t>(rows) * kChannels);
+  const auto zba = random.Values(static_cast<size_t>(rows) * kGates, 4.0f);
+  const std::vector<float> every_row(rows, 1.0f);
+  session.SetInput(0, x);
+  session.SetInput(1, zba);
+  session.SetInput(2, state.conv);
+  session.SetInput(3, state.recurrent);
+  session.SetInput(4, every_row);
+  session.SetInput(5, std::vector<int32_t>{rows});
+  ASSERT_NO_FATAL_FAILURE(session.Run());
+
+  // The convolution's state after each row is a window of the state it was
+  // given, bit for bit, and of the rows as the engine holds them: x in the
+  // activation type (a cast that rounds to nearest even, as AsBf16).
+  std::vector<float> window = state.conv;
+  const std::vector<float> held = activations == "0" ? x : AsBf16(x);
+  window.insert(window.end(), held.begin(), held.end());
+  const size_t state_size = static_cast<size_t>(kTaps - 1) * kChannels;
+  for (int row = 0; row + 1 < rows; ++row) {
+    const auto begin =
+        window.begin() + static_cast<size_t>(row + 1) * kChannels;
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectSameBits(session.Output(4 + (rows - 1) + row),
+                       std::vector<float>(begin, begin + state_size),
+                       "conv state after row " + std::to_string(row)));
+  }
+  {
+    // And the state the plugin leaves is the window after the last row.
+    const auto begin = window.begin() + static_cast<size_t>(rows) * kChannels;
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectSameBits(session.Output(kConvState),
+                       std::vector<float>(begin, begin + state_size),
+                       "conv state after the pass"));
+  }
+
+  // The rows and the states after the pass are those of the graph whose
+  // states have one reader.
+  Session whole_session;
+  ASSERT_NO_FATAL_FAILURE(whole_session.Build(&whole));
+  whole_session.SetInput(0, x);
+  whole_session.SetInput(1, zba);
+  whole_session.SetInput(2, state.conv);
+  whole_session.SetInput(3, state.recurrent);
+  whole_session.SetInput(
+      4, std::vector<float>(static_cast<size_t>(rows) * kDelayChannels, 0.0f));
+  whole_session.SetInput(5, state.delay);
+  whole_session.SetInput(6, every_row);
+  whole_session.SetInput(7, std::vector<int32_t>{rows});
+  ASSERT_NO_FATAL_FAILURE(whole_session.Run());
+  for (const int output : {kOut, kConvOut, kConvState, kState}) {
+    ASSERT_NO_FATAL_FAILURE(ExpectClose(session.Output(output),
+                                        whole_session.Output(output), 1e-5f,
+                                        "output " + std::to_string(output)));
+  }
+
+  // The recurrent state after each row is the state after as many steps of
+  // one row.
+  Session step_session;
+  ASSERT_NO_FATAL_FAILURE(step_session.Build(&single));
+  std::vector<float> conv = state.conv, recurrent = state.recurrent;
+  for (int row = 0; row < rows; ++row) {
+    step_session.SetInput(
+        0, std::vector<float>(
+               x.begin() + static_cast<size_t>(row) * kChannels,
+               x.begin() + static_cast<size_t>(row + 1) * kChannels));
+    step_session.SetInput(
+        1, std::vector<float>(
+               zba.begin() + static_cast<size_t>(row) * kGates,
+               zba.begin() + static_cast<size_t>(row + 1) * kGates));
+    step_session.SetInput(2, conv);
+    step_session.SetInput(3, recurrent);
+    step_session.SetInput(4, std::vector<float>(kDelayChannels, 0.0f));
+    step_session.SetInput(5, state.delay);
+    ASSERT_NO_FATAL_FAILURE(step_session.Run());
+    conv = step_session.Output(kConvState);
+    recurrent = step_session.Output(kState);
+    ASSERT_NO_FATAL_FAILURE(ExpectClose(
+        session.Output(row + 1 < rows ? 4 + row : static_cast<int>(kState)),
+        recurrent, 1e-5f, "state after row " + std::to_string(row)));
+  }
+}
+
+TEST(GatedDeltaBlockGraphTest, GivesTheStatesAfterEachRow) {
+  for (const int rows : {2, 3, 4}) {
+    for (const char* activations : {"0", "bf16"}) {
+      ASSERT_NO_FATAL_FAILURE(CheckRowStates(rows, activations));
+    }
   }
 }
 

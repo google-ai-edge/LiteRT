@@ -18,6 +18,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -46,6 +48,11 @@
 //     state's shape, per state it gives.
 // Each of those readers takes the graph's input, and the updated states leave
 // through outputs of their own: such a state is updated out of place.
+//
+// The readers of such a state go to one engine or none of its composites
+// does (SplitSharedStates): an engine is compiled from its own ops alone, and
+// one that held a part of the readers would take the state for its own and
+// update it in place under the others.
 //
 // Plain predicates over the graph, without TensorRT, so that a host test
 // holds them.
@@ -177,8 +184,8 @@ inline bool IsStateWindow(const litert::compiler::Op& op,
   const auto state_dims = Rank3Dims(state);
   const auto x_dims = Rank3Dims(x);
   if (state_dims.empty() || x_dims.empty() || x_dims[0] != state_dims[0] ||
-      x_dims[2] != state_dims[2] || !IsUnquantizedFloat32(x) ||
-      !IsUnquantizedFloat32(window) ||
+      x_dims[2] != state_dims[2] || !IsUnquantizedFloat32(state) ||
+      !IsUnquantizedFloat32(x) || !IsUnquantizedFloat32(window) ||
       Rank3Dims(window) != std::vector<int32_t>{state_dims[0],
                                                 state_dims[1] + x_dims[1],
                                                 state_dims[2]} ||
@@ -186,7 +193,8 @@ inline bool IsStateWindow(const litert::compiler::Op& op,
     return false;
   }
   for (const auto& use : window.Uses()) {
-    if (!IsWindowState(use.user, window, state_dims, x_dims[1])) {
+    if (use.user_arg_ind != 0 ||
+        !IsWindowState(use.user, window, state_dims, x_dims[1])) {
       return false;
     }
   }
@@ -248,6 +256,77 @@ inline StateReaders ClassifyStateReaders(
     *windows = std::move(found);
   }
   return StateReaders::kStateAndWindows;
+}
+
+// A state with several readers that a selection of ops splits, and every
+// composite reading it (including any not in the selection, so dropping them
+// from candidates prevents a later filter pass from bringing one back).
+struct SplitSharedState {
+  LiteRtTensor state = nullptr;
+  std::vector<LiteRtOp> composites;
+};
+
+// The states of `graph` with several readers (kSharedBlocks,
+// kStateAndWindows) that have a composite in a selection of ops without
+// having every reader in that composite's island: a block, the convolution
+// or a window that is not selected, or that is in another island. `island_of`
+// has the island of each selected op. The SLICEs of a window read the window,
+// not the state, and may be anywhere. An engine is compiled from the ops of
+// its island alone: to one that held a part of the readers the state would
+// have fewer readers, or one, and a state with one reader is updated in
+// place. The composites of such a state are to leave the selection.
+inline std::vector<SplitSharedState> SplitSharedStates(
+    const litert::compiler::Subgraph& graph,
+    const std::unordered_map<LiteRtOp, size_t>& island_of) {
+  using state_readers_internal::IsComposite;
+  std::vector<SplitSharedState> split;
+  std::unordered_set<LiteRtTensor> seen;
+  for (const auto& op : graph.Ops()) {
+    LiteRtParamIndex operand = 0;
+    if (IsComposite(op, "odml.gated_delta_block")) {
+      operand = kGatedDeltaBlockStateOperand;
+    } else if (IsComposite(op, "odml.short_conv_step")) {
+      operand = kShortConvStateOperand;
+    } else {
+      continue;
+    }
+    if (op.Inputs().size() <= operand) {
+      continue;
+    }
+    const auto state = op.Inputs()[operand];
+    if (!seen.insert(state.Get()).second) {
+      continue;
+    }
+    const StateReaders readers = ClassifyStateReaders(state);
+    if (readers != StateReaders::kSharedBlocks &&
+        readers != StateReaders::kStateAndWindows) {
+      continue;
+    }
+    // Every reader of such a state is a composite or a window.
+    SplitSharedState found;
+    found.state = state.Get();
+    bool together = true;
+    bool any_selected_composite = false;
+    const size_t* island = nullptr;
+    for (const auto& use : state.Uses()) {
+      const bool composite = use.user.Code() == kLiteRtOpCodeShloComposite;
+      if (composite) {
+        found.composites.push_back(use.user.Get());
+      }
+      const auto selected = island_of.find(use.user.Get());
+      if (selected == island_of.end()) {
+        together = false;
+        continue;
+      }
+      together = together && (island == nullptr || *island == selected->second);
+      island = &selected->second;
+      any_selected_composite = any_selected_composite || composite;
+    }
+    if (!together && any_selected_composite) {
+      split.push_back(std::move(found));
+    }
+  }
+  return split;
 }
 
 }  // namespace litert::nvidia

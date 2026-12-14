@@ -32,6 +32,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -59,6 +60,7 @@
 #include "litert/vendors/nvidia/compiler/aux_stream_policy.h"
 #include "litert/vendors/nvidia/compiler/decomposition_source.h"
 #include "litert/vendors/nvidia/compiler/qsa_position_preamble.h"
+#include "litert/vendors/nvidia/compiler/state_readers.h"
 #include "litert/vendors/nvidia/compiler/tensorrt_graph_builder.h"
 #include "litert/vendors/nvidia/compiler/tracked_ops_log.h"
 #include "litert/vendors/nvidia/compiler/weight_holder_calibration.h"
@@ -91,7 +93,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 62;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 63;
 
 enum class PartitionPolicy {
   kDefault,
@@ -1813,6 +1815,53 @@ std::vector<OpWithPartitionIndex> FilterSmallPartitions(
   return filtered;
 }
 
+// Takes out of `candidate_ops` the composites of the linear-attention states
+// with several readers whose readers the selection does not hold in one
+// island (state_readers.h, SplitSharedStates), and returns the selection that
+// FilterSmallPartitions then makes of the candidates. An engine is compiled
+// from its island alone: one with a part of a state's readers would take the
+// state for its own and update it in place, under the readers left on the CPU
+// or in another engine. LiteRT inlines the composites that leave, and the
+// state then stays on the CPU. Repeated until no state is split: an island
+// that loses a composite may fall under the filter and split another. Like
+// the filter, this relies on the islands being the engines, which LiteRT's
+// default grouping makes them (GroupIslands).
+std::vector<OpWithPartitionIndex> KeepSharedStatesTogether(
+    const LiteRtCompilerContext* ctx, const litert::compiler::Subgraph& graph,
+    LiteRtSubgraph subgraph, PartitionPolicy policy,
+    std::vector<OpWithPartitionIndex>& candidate_ops) {
+  for (;;) {
+    auto selected = FilterSmallPartitions(ctx, candidate_ops, subgraph, policy);
+    std::unordered_map<LiteRtOp, size_t> island_of;
+    const auto islands = GroupIslands(selected, graph);
+    for (size_t i = 0; i < islands.size(); ++i) {
+      for (const LiteRtOp op : islands[i]) {
+        island_of[op] = i;
+      }
+    }
+    const auto split = litert::nvidia::SplitSharedStates(graph, island_of);
+    if (split.empty()) {
+      return selected;
+    }
+    std::unordered_set<LiteRtOp> leaving;
+    for (const auto& state : split) {
+      LITERT_LOG(LITERT_WARNING,
+                 "NVIDIA TensorRT-RTX: the %zu composites over the state at "
+                 "tensor %u stay on the CPU: the state has several readers, "
+                 "which are not all in one engine",
+                 state.composites.size(),
+                 litert::compiler::Tensor(ctx, state.state).TensorIndex());
+      leaving.insert(state.composites.begin(), state.composites.end());
+    }
+    candidate_ops.erase(
+        std::remove_if(candidate_ops.begin(), candidate_ops.end(),
+                       [&](const OpWithPartitionIndex& op) {
+                         return leaving.count(op.first) != 0;
+                       }),
+        candidate_ops.end());
+  }
+}
+
 // An op of a kind the compile log counts per signature (tracked_ops_log.h)
 // and why the partition function's scan left it out, null if it did not.
 struct TrackedOpFate {
@@ -2325,8 +2374,8 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
                std::string(litert::GetOpCodeStringView(code)).c_str(), count);
   }
   candidate_ops = KeepIntegerChainsOnCpu(graph, candidate_ops);
-  auto filtered_ops = FilterSmallPartitions(compiler_plugin->ctx, candidate_ops,
-                                            subgraph, policy);
+  auto filtered_ops = KeepSharedStatesTogether(compiler_plugin->ctx, graph,
+                                               subgraph, policy, candidate_ops);
   LogTrackedOps(graph,
                 ++compiler_plugin->partition_passes[std::string(graph.Name())],
                 tracked_ops, filtered_ops);

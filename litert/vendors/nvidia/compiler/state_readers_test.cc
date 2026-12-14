@@ -14,8 +14,10 @@
 
 #include "litert/vendors/nvidia/compiler/state_readers.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -36,7 +38,9 @@ namespace {
 
 using quant_test::Graph;
 using ::testing::ElementsAre;
+using ::testing::IsEmpty;
 using ::testing::SizeIs;
+using ::testing::UnorderedElementsAre;
 using ::testing::UnorderedElementsAreArray;
 
 constexpr auto kF32 = kLiteRtElementTypeFloat32;
@@ -452,6 +456,27 @@ TEST(StateReadersTest, AWindowWithAReaderThatGivesNoStateIsOther) {
     EXPECT_EQ(Classify(*windowed.state), StateReaders::kStateAndWindows);
   }
   {
+    // Standalone IsStateWindow rejects a non-FP32 state and a SLICE reading
+    // the window at another operand.
+    Graph graph;
+    auto& x = graph.Input("x", kF32, {1, 4, kChannels});
+    auto& state = ConvState(graph, 0, kF16);
+    auto& window = Window(graph, state, x);
+    EXPECT_FALSE(
+        IsStateWindow(litert::compiler::Op(LrtGetCompilerContext(), &window),
+                      View(state), View(x)));
+  }
+  {
+    Windowed windowed(4);
+    LiteRtTensorT* win = windowed.window->Outputs().front();
+    auto& out = windowed.graph.Tensor("bad_size", kF32, state);
+    windowed.graph.Op(
+        kLiteRtOpCodeTflSlice,
+        {win, &windowed.graph.Constant("bad_begin", {0, 1, 0}), win}, {&out});
+    windowed.graph.Output(out);
+    EXPECT_EQ(Classify(*windowed.state), StateReaders::kOther);
+  }
+  {
     // A SLICE whose begin the graph computes.
     Windowed windowed(4);
     auto& out = windowed.graph.Tensor("computed", kF32, state);
@@ -540,6 +565,85 @@ TEST(StateReadersTest, AWindowWithoutAStateToGiveIsStillOne) {
   std::vector<LiteRtOp> windows;
   EXPECT_EQ(Classify(state, &windows), StateReaders::kStateAndWindows);
   EXPECT_THAT(windows, SizeIs(1));
+}
+
+// The states of `graph` that the selection `island_of` splits.
+std::vector<SplitSharedState> Split(
+    Graph& graph, const std::unordered_map<LiteRtOp, size_t>& island_of) {
+  return SplitSharedStates(
+      litert::compiler::Subgraph(LrtGetCompilerContext(), &graph.Get()),
+      island_of);
+}
+
+TEST(StateReadersTest, TheReadersOfAConvolutionsStateGoTogether) {
+  Windowed windowed(4);
+  LiteRtOp conv = windowed.conv;
+  LiteRtOp window = windowed.window;
+  // In one island: not split, wherever the SLICEs of the window are (here,
+  // not selected).
+  EXPECT_THAT(Split(windowed.graph, {{conv, 0}, {window, 0}}), IsEmpty());
+  // An op that is not selected between the two puts them in two islands.
+  auto apart = Split(windowed.graph, {{conv, 0}, {window, 1}});
+  ASSERT_THAT(apart, SizeIs(1));
+  EXPECT_EQ(apart[0].state, windowed.state);
+  EXPECT_THAT(apart[0].composites, ElementsAre(conv));
+  // A window that is not selected.
+  auto alone = Split(windowed.graph, {{conv, 3}});
+  ASSERT_THAT(alone, SizeIs(1));
+  EXPECT_EQ(alone[0].state, windowed.state);
+  EXPECT_THAT(alone[0].composites, ElementsAre(conv));
+  // Without its convolution in the selection there is nothing to take out.
+  EXPECT_THAT(Split(windowed.graph, {{window, 0}}), IsEmpty());
+  EXPECT_THAT(Split(windowed.graph, {}), IsEmpty());
+}
+
+TEST(StateReadersTest, TheBlocksOfAStateGoTogether) {
+  Blocks blocks(3);
+  LiteRtOp first = blocks.blocks[0];
+  LiteRtOp second = blocks.blocks[1];
+  LiteRtOp third = blocks.blocks[2];
+  EXPECT_THAT(Split(blocks.graph, {{first, 2}, {second, 2}, {third, 2}}),
+              IsEmpty());
+  // One of them not selected: every composite on the state is reported so a
+  // later pass over candidates cannot bring it back.
+  auto missing = Split(blocks.graph, {{first, 0}, {third, 0}});
+  ASSERT_THAT(missing, SizeIs(1));
+  EXPECT_EQ(missing[0].state, blocks.state);
+  EXPECT_THAT(missing[0].composites,
+              UnorderedElementsAre(first, second, third));
+  // One of them in another island: all leave.
+  auto apart = Split(blocks.graph, {{first, 0}, {second, 0}, {third, 1}});
+  ASSERT_THAT(apart, SizeIs(1));
+  EXPECT_THAT(apart[0].composites, UnorderedElementsAre(first, second, third));
+  EXPECT_THAT(Split(blocks.graph, {}), IsEmpty());
+}
+
+TEST(StateReadersTest, OnlyTheSplitStateIsReported) {
+  // Two convolutions, each with a window of its state; the second window is
+  // in another island than its convolution.
+  Graph graph;
+  auto& x = graph.Input("x", kF32, {1, 4, kChannels});
+  auto& first_state = ConvState(graph, 0);
+  auto& second_state = ConvState(graph, 1);
+  LiteRtOp first = &Conv(graph, x, first_state, 0);
+  LiteRtOp second = &Conv(graph, x, second_state, 1);
+  LiteRtOp first_window = &Window(graph, first_state, x, 0);
+  LiteRtOp second_window = &Window(graph, second_state, x, 1);
+  auto split = Split(
+      graph, {{first, 0}, {second, 0}, {first_window, 0}, {second_window, 1}});
+  ASSERT_THAT(split, SizeIs(1));
+  EXPECT_EQ(split[0].state, &second_state);
+  EXPECT_THAT(split[0].composites, ElementsAre(second));
+}
+
+TEST(StateReadersTest, AStateWithOneReaderIsNeverSplit) {
+  // Nor one whose readers are of no shared form: the plugins do not take
+  // their composites.
+  Blocks one(1);
+  EXPECT_THAT(Split(one.graph, {{one.blocks[0], 0}}), IsEmpty());
+  Blocks other(2);
+  Reader(other.graph, *other.state);
+  EXPECT_THAT(Split(other.graph, {{other.blocks[0], 0}}), IsEmpty());
 }
 
 }  // namespace

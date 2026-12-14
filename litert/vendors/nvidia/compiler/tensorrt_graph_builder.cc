@@ -80,6 +80,7 @@
 #include "litert/vendors/nvidia/compiler/rotated_linear_op.h"
 #include "litert/vendors/nvidia/compiler/rotated_linear_prologue_plugin.h"
 #include "litert/vendors/nvidia/compiler/slot_network.h"
+#include "litert/vendors/nvidia/compiler/state_readers.h"
 #include "litert/vendors/nvidia/compiler/subbyte_gemv_plugin.h"
 #include "litert/vendors/nvidia/compiler/tensorrt_rtx_plugin_compat.h"
 #include "litert/vendors/nvidia/compiler/weight_store_builder.h"
@@ -2334,12 +2335,16 @@ std::optional<MoeCustomOp> ParseMoeCustomOp(
 
 // A recurrent state of a linear-attention layer (Qwen 3.5's Gated DeltaNet
 // and its short convolution): an FP32 subgraph input whose updated value is
-// the op's output, read by nothing else in the graph. The runtime binds both
-// to one buffer and the plugins update it in place in FP32.
-bool IsInPlaceFp32State(const Tensor& input, const Tensor& output) {
+// the op's output, which nothing in the graph reads.
+bool IsFp32State(const Tensor& input, const Tensor& output) {
   return input.IsSubgraphInput() && IsUnquantizedFloat32(input) &&
-         IsUnquantizedFloat32(output) && output.Uses().empty() &&
-         input.Uses().size() == 1;
+         IsUnquantizedFloat32(output) && output.Uses().empty();
+}
+
+// Such a state that the op alone reads. The runtime binds both to one buffer
+// and the plugins update it in place in FP32.
+bool IsInPlaceFp32State(const Tensor& input, const Tensor& output) {
+  return IsFp32State(input, output) && input.Uses().size() == 1;
 }
 
 // Qwen 3.5's gated_delta_update custom op (q, k [1, Hk, n, Dk], v [1, H, n,
@@ -2425,6 +2430,10 @@ std::optional<GatedDeltaUpdateOp> ParseGatedDeltaUpdate(const Op& op) {
 struct ShortConvStepOp {
   LiteRtNvidiaShortConvParams params{};
   bool has_valid_len = false;
+  // Whether the state has other readers, the windows of the shift register
+  // (state_readers.h, kStateAndWindows): the plugin then updates it out of
+  // place, and no fused form takes the convolution.
+  bool shared_state = false;
 };
 
 std::optional<ShortConvStepOp> ParseShortConvStep(const Op& op) {
@@ -2528,10 +2537,16 @@ std::optional<ShortConvStepOp> ParseShortConvStep(const Op& op) {
              !TensorHasShape(op.Inputs()[2], {channels, 1, taps}))) {
     return refuse("its state is not [1, taps - 1, channels]");
   }
-  if (!IsInPlaceFp32State(op.Inputs()[1], op.Outputs()[1])) {
+  // The state is the convolution's alone, or, channels-last, also read by
+  // windows of its rows: a graph of several rows that gives the state after
+  // each of them.
+  const StateReaders readers = ClassifyStateReaders(op.Inputs()[1]);
+  if (!IsFp32State(op.Inputs()[1], op.Outputs()[1]) ||
+      (readers != StateReaders::kSole &&
+       (readers != StateReaders::kStateAndWindows || !channels_last))) {
     return refuse(
-        "its state is not an FP32 graph input that it alone reads "
-        "and updates");
+        "its state is not an FP32 graph input that it alone, or it and "
+        "windows of its rows, read");
   }
   if (!IsUnquantizedFloat32(op.Inputs()[2]) || !op.Inputs()[2].HasWeights() ||
       op.Inputs()[2].Weights().Bytes().size() !=
@@ -2554,6 +2569,7 @@ std::optional<ShortConvStepOp> ParseShortConvStep(const Op& op) {
     }
   }
   ShortConvStepOp result;
+  result.shared_state = readers != StateReaders::kSole;
   result.params = {
       channels,       tokens,   taps, silu ? 1 : 0, channels_last ? 1 : 0,
       residual_scale, num_heads};
@@ -2692,6 +2708,10 @@ struct GatedDeltaBlockOp {
   // Whether the plugin reads the mask. A constant mask of ones (a decode
   // graph's) changes nothing and is dropped.
   bool has_mask = false;
+  // Whether other blocks read the state (state_readers.h, kSharedBlocks):
+  // the plugin then updates it out of place, and no fused form takes the
+  // block.
+  bool shared_state = false;
 };
 
 bool IsGatedDeltaBlockOp(const Op& op) {
@@ -2765,11 +2785,18 @@ std::optional<GatedDeltaBlockOp> ParseGatedDeltaBlock(const Op& op) {
   p.value_heads = state[1];
   p.key_dim = state[2];
   p.value_dim = state[3];
-  if (!IsInPlaceFp32State(in[5], op.Outputs()[1])) {
+  // The state is the block's alone, or that of several blocks over the same
+  // rows: a graph of several rows that gives the state after each of them,
+  // one block under its own mask of the rows for each.
+  const StateReaders readers = ClassifyStateReaders(in[5]);
+  if (!IsFp32State(in[5], op.Outputs()[1]) ||
+      (readers != StateReaders::kSole &&
+       readers != StateReaders::kSharedBlocks)) {
     return refuse(
-        "its state is not an FP32 graph input that it alone reads "
-        "and updates");
+        "its state is not an FP32 graph input that it alone, or only "
+        "blocks like it, read");
   }
+  result.shared_state = readers != StateReaders::kSole;
   const auto constant = [](const Tensor& tensor, int64_t count) {
     return tensor.HasWeights() && IsUnquantizedFloat32(tensor) &&
            tensor.Weights().Bytes().size() == count * sizeof(float);
@@ -5396,6 +5423,7 @@ class TensorRtGraphBuilder {
     LITERT_RETURN_IF_ERROR(FindHcMixBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindFusedGatedDeltaBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindPleTailBlocks(subgraph));
+    FindStateWindows(subgraph);
     LITERT_RETURN_IF_ERROR(FindQuantRegions(subgraph));
     LITERT_RETURN_IF_ERROR(FindMoeInputRotations(subgraph));
     LITERT_RETURN_IF_ERROR(FindHcInjectNormBlocks(subgraph));
@@ -5437,6 +5465,7 @@ class TensorRtGraphBuilder {
     }
     LITERT_RETURN_IF_ERROR(MarkOutputs(subgraph, trtllm_head));
     LogExactFp32PathEnds();
+    LogSharedStates();
     LogRotatedLinearSummary();
     LogMoeExtSummary();
     LITERT_RETURN_IF_ERROR(MarkDebugTensors(subgraph));
@@ -17306,7 +17335,8 @@ class TensorRtGraphBuilder {
     // reads the state and the taps channels-first.
     if (!conv || conv->Outputs()[0].Uses().size() != 3) return std::nullopt;
     const auto conv_parsed = ParseShortConvStep(*conv);
-    if (!conv_parsed || conv_parsed->params.channels_last != 0 ||
+    if (!conv_parsed || conv_parsed->shared_state ||
+        conv_parsed->params.channels_last != 0 ||
         conv_parsed->params.residual_scale != 0.0f ||
         conv_parsed->params.num_heads != 0 ||
         conv_parsed->params.channels != channels ||
@@ -18427,7 +18457,8 @@ class TensorRtGraphBuilder {
                                            std::vector<LiteRtOp>& members,
                                            LiteRtOp& anchor) {
     const auto parsed = ParseShortConvStep(conv);
-    if (!parsed || parsed->has_valid_len || parsed->params.channels_last != 0 ||
+    if (!parsed || parsed->shared_state || parsed->has_valid_len ||
+        parsed->params.channels_last != 0 ||
         parsed->params.residual_scale != 0.0f ||
         parsed->params.num_heads != 0) {
       return std::nullopt;
@@ -18801,6 +18832,9 @@ class TensorRtGraphBuilder {
     }
     const auto& p = parsed->params;
     const bool channels_last = p.channels_last != 0;
+    if (parsed->shared_state) {
+      ++shared_conv_states_;
+    }
     LITERT_ASSIGN_OR_RETURN(auto* x, GetTensor(op.Inputs()[0]));
     LITERT_ASSIGN_OR_RETURN(x, AddCastTensor(x, nvinfer1::DataType::kFLOAT));
     LITERT_ASSIGN_OR_RETURN(auto* state, GetFp32StateInput(op.Inputs()[1]));
@@ -18876,6 +18910,9 @@ class TensorRtGraphBuilder {
     }
     const auto& p = parsed->params;
     const auto& in = op.Inputs();
+    if (parsed->shared_state) {
+      shared_block_states_.insert(in[5].Get());
+    }
     std::vector<nvinfer1::ITensor*> inputs;
     for (int i : {0, 1}) {
       LITERT_ASSIGN_OR_RETURN(auto* tensor, GetTensor(in[i]));
@@ -18981,8 +19018,10 @@ class TensorRtGraphBuilder {
           op_order_.count(op.Get()) == 0) {
         continue;
       }
+      // A state with several readers is updated out of place, by the two
+      // plugins of the op-by-op lowering.
       const auto block_parsed = ParseGatedDeltaBlock(op);
-      if (!block_parsed.has_value()) continue;
+      if (!block_parsed.has_value() || block_parsed->shared_state) continue;
       ++candidates;
       const Tensor conv_out = op.Inputs()[0];
       if (conv_out.Uses().size() != 1 ||
@@ -19000,7 +19039,7 @@ class TensorRtGraphBuilder {
         continue;
       }
       const auto conv_parsed = ParseShortConvStep(*conv);
-      if (!conv_parsed.has_value() ||
+      if (!conv_parsed.has_value() || conv_parsed->shared_state ||
           conv_parsed->params.residual_scale != 0.0f ||
           conv_parsed->params.num_heads != 0) {
         continue;
@@ -23140,6 +23179,10 @@ class TensorRtGraphBuilder {
     auto lowered = LowerOpByCode(op);
     lowering_fp32_chain_ = prev_fp32_chain;
     LITERT_RETURN_IF_ERROR(std::move(lowered));
+    if (const auto window = state_windows_.find(op.Get());
+        window != state_windows_.end()) {
+      LITERT_RETURN_IF_ERROR(AddExactStateWindow(op, window->second));
+    }
     if (Fp16ActivationsEnabled() && IsExactFp32PathOp(op)) {
       return LowerExactFp32(op);
     }
@@ -23147,6 +23190,81 @@ class TensorRtGraphBuilder {
       NoteExactFp32PathEnd(op);
     }
     return {};
+  }
+
+  // Records the windows of the shift registers that a convolution shares
+  // with them (state_readers.h): CONCATENATION(state, x), whose SLICEs are the
+  // state after each row of a graph of several rows. With FP16 or BF16
+  // activations a window computed like any other op would be of the state
+  // narrowed to the activation type, and a state that goes through one comes
+  // back rounded: AddExactStateWindow gives each an FP32 view. With FP32
+  // activations the window is exact as it is.
+  void FindStateWindows(const Subgraph& subgraph) {
+    if (!Fp16ActivationsEnabled()) {
+      return;
+    }
+    for (const auto& op : subgraph.Ops()) {
+      if (op.Code() != kLiteRtOpCodeShloComposite ||
+          CompositeOpName(op) != "odml.short_conv_step" ||
+          unlowered_ops_.count(op.Get()) != 0 || op.Inputs().size() < 2) {
+        continue;
+      }
+      std::vector<LiteRtOp> windows;
+      if (ClassifyStateReaders(op.Inputs()[kShortConvStateOperand], &windows) !=
+          StateReaders::kStateAndWindows) {
+        continue;
+      }
+      const auto parsed = ParseShortConvStep(op);
+      if (!parsed.has_value() || !parsed->shared_state) {
+        continue;
+      }
+      for (const LiteRtOp window : windows) {
+        state_windows_.insert(
+            {window, {op.Inputs()[kShortConvStateOperand], op.Inputs()[0]}});
+      }
+    }
+  }
+
+  // The FP32 view of the window `op` of a convolution's shift register, once
+  // the op is lowered: the state as the runtime gives it, the network's FP32
+  // input, then the rows as the convolution's plugin reads them, widened from
+  // the activation type (LowerCompositeShortConvStep). The SLICEs that read
+  // it are then lowered on the view (IsExactFp32PathOp) and leave the network
+  // as FP32 that no narrower type has held (MarkOutputs): bit for bit the
+  // state the plugin computes after as many rows. Neither the state nor the
+  // rows get a view of their own: their other readers stay in the activation
+  // type.
+  struct StateWindow {
+    Tensor state;
+    Tensor rows;
+  };
+  Expected<void> AddExactStateWindow(const Op& op, const StateWindow& window) {
+    LITERT_ASSIGN_OR_RETURN(auto* state, GetFp32StateInput(window.state));
+    LITERT_ASSIGN_OR_RETURN(auto* rows, GetTensor(window.rows));
+    LITERT_ASSIGN_OR_RETURN(rows,
+                            AddCastTensor(rows, nvinfer1::DataType::kFLOAT));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* view, ConcatTensors({state, rows}, kShortConvRowAxis,
+                                  "a state and the rows of its convolution"));
+    view->setName(KeepName(UniqueName(
+        "exact_fp32_tensor_" + std::to_string(op.Outputs()[0].TensorIndex()))));
+    exact_fp32_map_[op.Outputs()[0].Get()] = view;
+    return {};
+  }
+
+  // What the log says of the states that have several readers: the plugins
+  // update them out of place, and the runtime copies the one it binds to its
+  // input's buffer.
+  void LogSharedStates() const {
+    if (shared_block_states_.empty() && shared_conv_states_ == 0) {
+      return;
+    }
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX: %zu linear-attention states have several "
+               "readers (%zu of gated delta blocks, %zu of a short convolution "
+               "and its windows) and are updated out of place",
+               shared_block_states_.size() + shared_conv_states_,
+               shared_block_states_.size(), shared_conv_states_);
   }
 
   // Counts `op` when the position path ends at it without a reader of the
@@ -23455,6 +23573,14 @@ class TensorRtGraphBuilder {
   // FP32 copies of float constants used on that path (inverse frequencies,
   // position tables).
   std::unordered_map<LiteRtTensor, nvinfer1::ITensor*> exact_fp32_constants_;
+  // The windows of the shift registers of the convolutions that share their
+  // state with them (FindStateWindows), by the window's op.
+  std::unordered_map<LiteRtOp, StateWindow> state_windows_;
+  // The states with several readers that the plugins update out of place
+  // (LogSharedStates): those of gated delta blocks, and how many of short
+  // convolutions.
+  std::unordered_set<LiteRtTensor> shared_block_states_;
+  size_t shared_conv_states_ = 0;
   // The ops NoteExactFp32PathEnd counted, and the code of the first.
   size_t exact_fp32_path_ends_ = 0;
   LiteRtOpCode first_exact_fp32_path_end_ = kLiteRtOpCodeTflAdd;

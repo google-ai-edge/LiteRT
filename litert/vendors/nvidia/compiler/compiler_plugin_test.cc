@@ -19,6 +19,7 @@
 #include <iterator>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -277,8 +278,118 @@ class CompilerAotTest : public testing::Test {
     graph.Output(*value);
   }
 
-  // The ops a partition of `graph` selects under `policy` (nullptr: unset).
-  size_t SelectedOps(LiteRtSubgraphT& graph, const char* policy) {
+  // Two convolutions whose states windows of their rows also read, as a graph
+  // that gives the state after each of its rows holds them. Returns the two
+  // convolution ops.
+  //   kTogether:   both convolutions and their windows in one island.
+  //   kSplitFirst: a policy-skipped SIGN separates the first convolution from
+  //                its window, while the second sits with its window.
+  //   kCascade:    the first convolution sits between the second convolution
+  //                and the second window, so dropping the first splits the
+  //                second on the next pass.
+  enum class RowStatesLayout { kTogether, kSplitFirst, kCascade };
+  std::pair<LiteRtOp, LiteRtOp> AddRowStates(
+      litert::nvidia::quant_test::Graph& graph, RowStatesLayout layout) {
+    constexpr int kRows = 16;
+    constexpr int kChannels = 384;
+    constexpr int kTaps = 4;
+    const auto f32 = kLiteRtElementTypeFloat32;
+    const std::vector<int32_t> rows_dims = {1, kRows, kChannels};
+    const std::vector<int32_t> state_dims = {1, kTaps - 1, kChannels};
+    const auto exps = [&](LiteRtTensorT* value, const std::string& tag) {
+      for (int i = 0; i < 8; ++i) {
+        auto& next = graph.Tensor(
+            ("exp_" + tag + "_" + std::to_string(i)).c_str(), f32, rows_dims);
+        auto& exp = graph.Op(kLiteRtOpCodeTflExp, {value}, {&next});
+        tflite::BuiltinOptionsUnion exp_options;
+        exp_options.Set(tflite::ExpOptionsT{});
+        litert::internal::SetTflOptions(exp, std::move(exp_options));
+        value = &next;
+      }
+      return value;
+    };
+    const auto add_conv = [&](LiteRtTensorT* rows, LiteRtTensorT& state,
+                              const std::string& tag,
+                              LiteRtTensorT** out_rows) -> LiteRtOp {
+      auto& taps =
+          graph.Zeros(("taps_" + tag).c_str(), f32, {1, kTaps, kChannels},
+                      kTaps * kChannels * sizeof(float));
+      auto& convolved =
+          graph.Tensor(("convolved_" + tag).c_str(), f32, rows_dims);
+      auto& state_out =
+          graph.Tensor(("kv_cache_c_" + tag + "_out").c_str(), f32, state_dims);
+      auto& op =
+          graph.Composite("odml.short_conv_step",
+                          [](flexbuffers::Builder* attributes) {
+                            attributes->Int("conv_L_cache", kTaps);
+                            attributes->Bool("is_gated", false);
+                          },
+                          {rows, &state, &taps}, {&convolved, &state_out});
+      graph.Output(state_out);
+      *out_rows = &convolved;
+      return &op;
+    };
+    const auto add_window = [&](LiteRtTensorT& state, LiteRtTensorT* rows,
+                                const std::string& tag) {
+      auto& window = graph.Tensor(("window_" + tag).c_str(), f32,
+                                  {1, kTaps - 1 + kRows, kChannels});
+      auto& concatenate =
+          graph.Op(kLiteRtOpCodeTflConcatenation, {&state, rows}, {&window});
+      tflite::ConcatenationOptionsT concatenation;
+      concatenation.axis = 1;
+      tflite::BuiltinOptionsUnion options;
+      options.Set(std::move(concatenation));
+      litert::internal::SetTflOptions(concatenate, std::move(options));
+      for (int row = 0; row < 2; ++row) {
+        const std::string suffix = tag + "_" + std::to_string(row);
+        auto& row_state =
+            graph.Tensor(("kv_cache_vstep" + suffix).c_str(), f32, state_dims);
+        graph.Op(kLiteRtOpCodeTflSlice,
+                 {&window,
+                  &graph.Constant(("begin_" + suffix).c_str(), {0, row + 1, 0}),
+                  &graph.Constant(("size_" + suffix).c_str(), state_dims)},
+                 {&row_state});
+        graph.Output(row_state);
+      }
+    };
+    const auto add_sign = [&]() {
+      const auto i32 = kLiteRtElementTypeInt32;
+      auto& positions = graph.Input("positions", i32, {1, kRows});
+      auto& signs = graph.Tensor("signs", i32, {1, kRows});
+      graph.Op(kLiteRtOpCodeTflSign, {&positions}, {&signs});
+      graph.Output(signs);
+    };
+
+    LiteRtTensorT* rows = exps(&graph.Input("x", f32, rows_dims), "in");
+    auto& state0 = graph.Input("kv_cache_c_0", f32, state_dims);
+    auto& state1 = graph.Input("kv_cache_c_1", f32, state_dims);
+    LiteRtTensorT* y0 = nullptr;
+    LiteRtTensorT* y1 = nullptr;
+    if (layout == RowStatesLayout::kCascade) {
+      LiteRtOp conv1 = add_conv(rows, state1, "1", &y1);
+      LiteRtOp conv0 = add_conv(rows, state0, "0", &y0);
+      add_window(state1, rows, "1");
+      graph.Output(*exps(y1, "mid"));
+      add_sign();
+      add_window(state0, rows, "0");
+      graph.Output(*exps(y0, "out"));
+      return {conv0, conv1};
+    }
+    LiteRtOp conv0 = add_conv(rows, state0, "0", &y0);
+    if (layout == RowStatesLayout::kSplitFirst) {
+      add_sign();
+    }
+    add_window(state0, rows, "0");
+    LiteRtOp conv1 = add_conv(y0, state1, "1", &y1);
+    add_window(state1, y0, "1");
+    graph.Output(*exps(y1, "out"));
+    return {conv0, conv1};
+  }
+
+  // The set of ops a partition of `graph` selects under `policy` (nullptr:
+  // unset).
+  std::unordered_set<LiteRtOp> SelectedOpSet(LiteRtSubgraphT& graph,
+                                             const char* policy) {
     if (policy == nullptr) {
       unsetenv("LITERT_NVIDIA_TENSORRT_PARTITION_POLICY");
     } else {
@@ -289,7 +400,16 @@ class CompilerAotTest : public testing::Test {
                                               &graph, &selected),
               kLiteRtStatusOk);
     unsetenv("LITERT_NVIDIA_TENSORRT_PARTITION_POLICY");
-    return selected.Values().size();
+    std::unordered_set<LiteRtOp> ops;
+    for (const auto& entry : selected.Values()) {
+      ops.insert(entry.first);
+    }
+    return ops;
+  }
+
+  // The ops a partition of `graph` selects under `policy` (nullptr: unset).
+  size_t SelectedOps(LiteRtSubgraphT& graph, const char* policy) {
+    return SelectedOpSet(graph, policy).size();
   }
 
   size_t CountFilesWithPrefix(const std::string& prefix) const {
@@ -457,6 +577,41 @@ TEST_F(CompilerAotTest, DefaultPolicyTakesThePositionPreambleOfQsaGraphs) {
     AddPositionPreamble(graph, composite);
     EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 8)
         << (composite != nullptr ? composite : "no composite");
+  }
+}
+
+// The readers of a linear-attention state with several readers go to one
+// engine, or its composite stays on the CPU: an engine with a part of them
+// would update the state in place under the others.
+TEST_F(CompilerAotTest, DefaultPolicyKeepsTheReadersOfASharedStateTogether) {
+  using litert::nvidia::quant_test::Graph;
+  {
+    // One island: both convolutions and their windows are taken.
+    Graph graph;
+    const auto [conv0, conv1] = AddRowStates(graph, RowStatesLayout::kTogether);
+    const auto selected = SelectedOpSet(graph.Get(), /*policy=*/nullptr);
+    EXPECT_EQ(selected.size(), 24);
+    EXPECT_EQ(selected.count(conv0), 1);
+    EXPECT_EQ(selected.count(conv1), 1);
+  }
+  {
+    // The SIGN separates conv0 from its window: conv0 leaves, conv1 stays.
+    Graph graph;
+    const auto [conv0, conv1] =
+        AddRowStates(graph, RowStatesLayout::kSplitFirst);
+    const auto selected = SelectedOpSet(graph.Get(), /*policy=*/nullptr);
+    EXPECT_EQ(selected.size(), 23);
+    EXPECT_EQ(selected.count(conv0), 0);
+    EXPECT_EQ(selected.count(conv1), 1);
+  }
+  {
+    // Dropping conv0 splits conv1 from its window on the next pass: both leave.
+    Graph graph;
+    const auto [conv0, conv1] = AddRowStates(graph, RowStatesLayout::kCascade);
+    const auto selected = SelectedOpSet(graph.Get(), /*policy=*/nullptr);
+    EXPECT_EQ(selected.size(), 30);
+    EXPECT_EQ(selected.count(conv0), 0);
+    EXPECT_EQ(selected.count(conv1), 0);
   }
 }
 
