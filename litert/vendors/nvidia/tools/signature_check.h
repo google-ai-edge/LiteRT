@@ -45,6 +45,20 @@
 //    it (each output `kv_cache_vstep<K-1>_<s>` copied over the state
 //    `kv_cache_<s>` through buffer locks; none for K = W), then two `decode`
 //    calls from the position after the kept rows.
+//  - `mtp:prime[:N[:R]]` and `mtp:steps[:N[:R]]`, of a drafter (signatures
+//    `mtp_prime` of several rows and `mtp_step` of one, with a ring of
+//    `cache_slot`s): N rows (by default as many as `mtp_prime` has) in one
+//    call of `mtp_prime` (padded, as a host pads it; `mtp_step` if N is 1) or
+//    in N calls of `mtp_step`, then R (2) calls of `mtp_step` chained as a
+//    host chains its drafts. A row is the streams `hidden` of its position
+//    (the row of `mtp_hidden` that the run in `hidden_from` wrote for it; a
+//    chained call: the last real row of `projected` of the call before) with
+//    the `embeddings` of the next position's token; its `cache_slot` is its
+//    position modulo the ring, and its `mask` row attends the slots that hold
+//    one of the last `ring` positions up to its own. A padding row has zeros,
+//    the last real row's position, the slot -1, and attends the first row's
+//    slot. The chained calls read the sequence's own tokens, not the drafts:
+//    the two backends of a comparison then read the same rows.
 //
 // The model is a .tflite file, or a LiteRT-LM container (.litertlm): then the
 // section of the model type `section`, or, by default, the first model
@@ -76,8 +90,11 @@ struct RunOptions {
   int steps = 8;
   int start = 0;
   uint32_t seed = 1;
-  // The token ids are below this; 0 takes the width of `decode`'s `logits`.
+  // The token ids are below this; 0 takes the width of `decode`'s `logits`,
+  // of this model or of the run in `hidden_from`.
   int vocab = 0;
+  // A `decode` run of the model whose `mtp_hidden` rows a drafter reads.
+  std::string hidden_from;
   int eos_token = 0;
   float masked_value = -45824.0f;  // LiteRT-LM's, finite in FP16
   bool ping_pong = false;
@@ -105,7 +122,12 @@ struct Verdict {
 // `tolerance`. Integers and bools: equal. A tensor whose name has
 // `idx_ring_k` ([batch, ring, width], the open block of an indexer): only the
 // slots below (the position after the call) % ring, the others are never
-// read. `json_path`, if not empty, gets one record per tensor.
+// read. For `logits` the report also has the rows whose largest value is at
+// another index in the test and the reference's smallest gap between its two
+// largest; and `draft_ids`, indices of the largest of the same call's
+// `logits`, may differ in a row if the logits compare, each index is its own
+// logits' largest, and that gap is within twice the row's error, which is
+// not zero. `json_path`, if not empty, gets one record per tensor.
 Expected<Verdict> Compare(const std::string& ref_dir,
                           const std::string& test_dir, double tolerance,
                           const std::string& json_path);

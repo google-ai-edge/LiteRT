@@ -14,6 +14,7 @@
 
 #include "litert/vendors/nvidia/tools/signature_check.h"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -188,14 +189,15 @@ TEST(SignatureCheckCompareTest, AMissingTensorOrRunFails) {
 std::string Line(int call, const std::string& signature,
                  const std::string& tensor, const std::string& state,
                  const std::string& shape, int pos, int width, int next_pos,
-                 bool stale, const std::string& file) {
+                 bool stale, const std::string& file,
+                 const std::string& dtype = "float32") {
   return absl::StrCat(
       "{\"call\":", call, ",\"signature\":\"", signature, "\",\"tensor\":\"",
       tensor, "\",\"kind\":\"", state.empty() ? "output" : "state",
-      "\",\"state\":\"", state, "\",\"dtype\":\"float32\",\"shape\":", shape,
-      ",\"pos\":", pos, ",\"rows\":", width, ",\"width\":", width,
-      ",\"next_pos\":", next_pos, ",\"stale\":", stale ? "true" : "false",
-      ",\"file\":\"", file, "\"}\n");
+      "\",\"state\":\"", state, "\",\"dtype\":\"", dtype,
+      "\",\"shape\":", shape, ",\"pos\":", pos, ",\"rows\":", width,
+      ",\"width\":", width, ",\"next_pos\":", next_pos,
+      ",\"stale\":", stale ? "true" : "false", ",\"file\":\"", file, "\"}\n");
 }
 
 TEST(SignatureCheckConsistencyTest, RowsAndStatesMatchByPosition) {
@@ -403,6 +405,137 @@ TEST(SignatureCheckCompareTest, TheRecordsAreJsonWhateverTheNames) {
             "{\"call\":0,\"signature\":\"decode\",\"tensor\":\"a\\\"b c\","
             "\"ok\":true,\"relative\":0,\"error\":0,\"largest\":2,"
             "\"equal_bits\":true}");
+}
+
+TEST(SignatureCheckCompareTest, LogitsReportTheirTopAndExcuseIdsAtNearTies) {
+  // Two rows of three logits and the index of each row's largest. The second
+  // row's two largest are 0.001 apart.
+  const auto run = [](const std::string& name, const std::vector<float>& logits,
+                      const std::vector<int32_t>& ids, bool with_logits) {
+    const std::string dir = ::testing::TempDir() + "/" + name;
+    std::filesystem::create_directories(dir);
+    WriteAll(dir + "/l", Floats(logits));
+    WriteAll(dir + "/i",
+             std::string(reinterpret_cast<const char*>(ids.data()), 8));
+    WriteAll(dir + "/index.jsonl",
+             (with_logits ? Line(0, "mtp_prime", "logits", "", "[1,2,3]", 0, 2,
+                                 2, false, "l")
+                          : std::string()) +
+                 Line(0, "mtp_prime", "draft_ids", "", "[1,2]", 0, 2, 2, false,
+                      "i", "int32"));
+    return dir;
+  };
+  const std::vector<float> logits = {1, 5, 2, 3, 3.001f, 0};
+  const std::string ref = run("k_ref", logits, {1, 1}, true);
+  auto same = Compare(ref, ref, 0.0, "");
+  ASSERT_TRUE(same);
+  EXPECT_TRUE(same->ok) << same->report;
+  EXPECT_THAT(same->report,
+              HasSubstr("equal bits; top-1 differs in 0 of 2 rows, smallest "
+                        "margin 0.00099"));
+  // The test's logits are off by 0.002 in one value: the other index wins.
+  const std::string json = ::testing::TempDir() + "/k.json";
+  auto tie =
+      Compare(ref, run("k_tie", {1, 5, 2, 3.002f, 3.001f, 0}, {1, 0}, true),
+              1e-3, json);
+  ASSERT_TRUE(tie);
+  EXPECT_TRUE(tie->ok) << tie->report;
+  EXPECT_THAT(tie->report, HasSubstr("top-1 differs in 1 of 2 rows"));
+  EXPECT_THAT(tie->report,
+              HasSubstr("draft_ids: 1 of 2 differ, at near ties of the "
+                        "logits\n"));
+  std::ifstream in(json);
+  const std::string records{std::istreambuf_iterator<char>(in), {}};
+  EXPECT_THAT(records,
+              HasSubstr("\"rows\":2,\"top1_differing\":1,\"margin\":"));
+  EXPECT_THAT(records, HasSubstr("\"differing\":1,\"near_ties\":true}"));
+  // Not excused: the same logits, so no error to blame; a row whose two
+  // largest are 3 apart; no logits to look at.
+  for (const std::string& test :
+       {run("k_exact", logits, {1, 0}, true),
+        run("k_clear", {1.002f, 5, 2, 3.002f, 3.001f, 0}, {0, 0}, true),
+        run("k_blind", logits, {1, 0}, false)}) {
+    auto verdict = Compare(ref, test, 1e-3, "");
+    ASSERT_TRUE(verdict);
+    EXPECT_FALSE(verdict->ok) << test << ": " << verdict->report;
+    EXPECT_THAT(verdict->report, HasSubstr("draft_ids: "));
+    EXPECT_THAT(verdict->report, HasSubstr(" differ (!)"));
+  }
+}
+
+TEST(SignatureCheckCompareTest, IdsThatAreNotTheirLogitsLargestAreNotTies) {
+  // A row of three logits and the index of its largest.
+  const auto run = [](const std::string& name, const std::vector<float>& logits,
+                      int32_t id) {
+    const std::string dir = ::testing::TempDir() + "/" + name;
+    std::filesystem::create_directories(dir);
+    WriteAll(dir + "/l", Floats(logits));
+    WriteAll(dir + "/i", std::string(reinterpret_cast<const char*>(&id), 4));
+    WriteAll(dir + "/index.jsonl",
+             Line(0, "mtp_step", "logits", "", "[1,1,3]", 0, 1, 1, false, "l") +
+                 Line(0, "mtp_step", "draft_ids", "", "[1,1]", 0, 1, 1, false,
+                      "i", "int32"));
+    return dir;
+  };
+  const auto ok = [](const std::string& ref, const std::string& test) {
+    const std::string json = test + "/compare.json";
+    auto verdict = Compare(ref, test, 1e-3, json);
+    EXPECT_TRUE(verdict);
+    std::ifstream in(json);
+    const std::string records{std::istreambuf_iterator<char>(in), {}};
+    EXPECT_EQ(records.find("\"near_ties\":true") != records.npos,
+              verdict && verdict->ok &&
+                  records.find("\"differing\":1") != records.npos)
+        << records;
+    return verdict && verdict->ok;
+  };
+  // Two equal largest, the same in both runs: the lowest index is the one,
+  // and no error excuses another.
+  const std::vector<float> tie = {3, 3, -100};
+  const std::string exact = run("y_exact", tie, 0);
+  EXPECT_TRUE(ok(exact, run("y_exact_same", tie, 0)));
+  EXPECT_FALSE(ok(exact, run("y_exact_second", tie, 1)));
+  EXPECT_FALSE(ok(exact, run("y_exact_third", tie, 2)));
+  // A near tie that the test's error turns: the test's index is excused if
+  // it is the largest of the test's logits, and no other.
+  const std::string near_run = run("y_near", {3, 3.001f, -100}, 1);
+  const std::vector<float> turned = {3.002f, 3.001f, -100};
+  EXPECT_TRUE(ok(near_run, run("y_turned", turned, 0)));
+  EXPECT_FALSE(ok(near_run, run("y_smallest", turned, 2)));
+  EXPECT_FALSE(ok(near_run, run("y_outside", turned, -999)));
+  // Nor is the reference's, if it is not its own logits' largest.
+  EXPECT_FALSE(ok(run("y_wrong_ref", {3, 3.001f, -100}, 0),
+                  run("y_turned_too", turned, 1)));
+  // Logits that do not compare excuse nothing.
+  EXPECT_FALSE(ok(near_run, run("y_far", {103.002f, 3.001f, -100}, 0)));
+  EXPECT_FALSE(ok(near_run, run("y_nan", {std::nanf(""), 3.001f, -100}, 0)));
+}
+
+TEST(SignatureCheckCompareTest, TheRecordsOfLogitsWithoutAMarginAreJson) {
+  // A row of one logit has no second largest; a NaN has no order.
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  int cases = 0;
+  for (const auto& [shape, values] :
+       std::vector<std::pair<std::string, std::vector<float>>>{
+           {"[1,1,1]", {1}},
+           {"[1,3,1]", {1, 2, 3}},
+           {"[1,1,3]", {nan, 1, 2}},
+           {"[1,1,3]", {nan, nan, nan}}}) {
+    const std::string dir =
+        absl::StrCat(::testing::TempDir(), "/z_margin", cases++);
+    std::filesystem::create_directories(dir);
+    WriteAll(dir + "/l", Floats(values));
+    WriteAll(dir + "/index.jsonl",
+             Line(0, "decode", "logits", "", shape, 0, 1, 1, false, "l"));
+    const std::string json = dir + "/compare.json";
+    ASSERT_TRUE(Compare(dir, dir, 1.0, json));
+    std::ifstream in(json);
+    const std::string records{std::istreambuf_iterator<char>(in), {}};
+    EXPECT_THAT(records, HasSubstr(",\"margin\":null}"));
+    for (const char* word : {"inf", "nan", "Inf", "NaN"}) {
+      EXPECT_THAT(records, Not(HasSubstr(word))) << shape;
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -689,6 +822,225 @@ TEST_F(SignatureCheckRunTest, TrajectoriesTheModelCannotRunAreErrors) {
   EXPECT_FALSE(signature_check::Run(missing));
   EXPECT_THAT(ReadAll(missing.out_dir + "/index.jsonl"),
               HasSubstr("\"signature\":\"the model\",\"error\":"));
+}
+
+// ---------------------------------------------------------------------------
+// A toy drafter over the toy model's activations: a row writes its `hidden`
+// into its slot of a ring, and its `projected` is twice its `hidden`, plus
+// the slots its mask row attends (after the call's writes), plus its
+// position / 8; `draft_ids` is the index of the largest of its embedding.
+// `mtp_step` has one row, `mtp_prime` four.
+// ---------------------------------------------------------------------------
+
+constexpr int kRing = 16;
+constexpr int kEmbedding = 4;
+
+void AddDrafterSignature(artifact::Builder& b, const std::string& key,
+                         int rows) {
+  const auto f32 = tflite::TensorType_FLOAT32;
+  const int32_t graph = b.NewSubgraph(key);
+  const int32_t embeddings =
+      b.Input(b.F32("embeddings", {1, rows, kEmbedding}));
+  const int32_t hidden = b.Input(b.F32("hidden", {1, rows, kWidth}));
+  const int32_t positions = b.Input(b.I32("input_pos", {rows}));
+  const int32_t slots = b.Input(b.I32("cache_slot", {rows}));
+  const int32_t mask = b.Input(b.F32("mask", {1, 1, rows, kRing}));
+  const int32_t ring = b.Input(b.F32("ring", {1, 1, kRing, kWidth}));
+  // Slot s takes row r where cache_slot[r] is s, and keeps its own otherwise.
+  const int32_t takes =
+      b.Cast(b.Compare(tflite::BuiltinOperator_EQUAL,
+                       b.Reshape(b.Iota("slot", kRing), {1, kRing, 1}),
+                       b.Reshape(slots, {1, 1, rows}), {1, kRing, rows}),
+             f32);
+  const int32_t keeps = b.Binary(
+      tflite::BuiltinOperator_SUB, b.ScalarF32("one", 1.0f),
+      b.Reduce(tflite::BuiltinOperator_SUM, takes, {2}, true, {1, kRing, 1}),
+      f32, {1, kRing, 1});
+  const int32_t next = b.AddF(
+      b.MulF(b.Reshape(ring, {1, kRing, kWidth}), keeps, {1, kRing, kWidth}),
+      b.BatchMatMul(takes, hidden, false, {1, kRing, kWidth}),
+      {1, kRing, kWidth});
+  // 1 for a slot the mask attends (0), 0 for one it hides (far below -1).
+  const int32_t attends =
+      b.AddF(b.Binary(tflite::BuiltinOperator_MAXIMUM,
+                      b.Reshape(mask, {1, rows, kRing}),
+                      b.ScalarF32("minus_one", -1.0f), f32, {1, rows, kRing}),
+             b.ScalarF32("one_more", 1.0f), {1, rows, kRing});
+  int32_t projected =
+      b.AddF(b.MulF(hidden, b.ScalarF32("two", 2.0f), {1, rows, kWidth}),
+             b.BatchMatMul(attends, next, false, {1, rows, kWidth}),
+             {1, rows, kWidth});
+  projected = b.AddF(projected,
+                     b.MulF(b.Reshape(b.Cast(positions, f32), {1, rows, 1}),
+                            b.ScalarF32("eighth", 0.125f), {1, rows, 1}),
+                     {1, rows, kWidth});
+  const int32_t ids = b.I32("ids", {1, rows});
+  tflite::ArgMaxOptionsT arg_max;
+  arg_max.output_type = tflite::TensorType_INT32;
+  b.Op(tflite::BuiltinOperator_ARG_MAX, {embeddings, b.ScalarI32("last", 2)},
+       {ids})
+      .builtin_options.Set(arg_max);
+  const std::vector<std::pair<std::string, int32_t>> outputs = {
+      {"draft_ids", ids},
+      {"projected", projected},
+      {"mtp_kv_k", b.Reshape(next, {1, 1, kRing, kWidth})}};
+  for (const auto& [name, tensor] : outputs) b.Output(tensor);
+  b.Signature(key, graph,
+              {{"embeddings", embeddings},
+               {"hidden", hidden},
+               {"input_pos", positions},
+               {"cache_slot", slots},
+               {"mask", mask},
+               {"mtp_kv_k", ring}},
+              outputs);
+}
+
+class SignatureCheckDrafterTest : public SignatureCheckRunTest {
+ protected:
+  void SetUp() override {
+    SignatureCheckRunTest::SetUp();
+    WriteModel(false);
+    decode_ = RunTo("decode", "decode");  // positions 3 to 8
+    artifact::Builder b;
+    AddDrafterSignature(b, "mtp_step", 1);
+    AddDrafterSignature(b, "mtp_prime", 4);
+    WriteAll(root_ + "/drafter.tflite", b.Pack());
+  }
+
+  RunOptions Drafter(const std::string& trajectory, const std::string& name) {
+    RunOptions options = Options(trajectory, name);
+    options.model = root_ + "/drafter.tflite";
+    options.hidden_from = decode_;
+    return options;
+  }
+
+  std::string RunDrafter(const std::string& trajectory,
+                         const std::string& name) {
+    const RunOptions options = Drafter(trajectory, name);
+    auto run = signature_check::Run(options);
+    EXPECT_TRUE(run) << trajectory << ": " << run.Error();
+    return options.out_dir;
+  }
+
+  static std::vector<float> Values(const std::string& path) {
+    const std::string bytes = ReadAll(path);
+    std::vector<float> values(bytes.size() / sizeof(float));
+    std::memcpy(values.data(), bytes.data(), values.size() * sizeof(float));
+    return values;
+  }
+
+  std::string decode_;
+};
+
+TEST_F(SignatureCheckDrafterTest, ARowReadsWhatAHostFeedsIt) {
+  const std::string prime = RunDrafter("mtp:prime", "prime");
+  // The streams of positions 3 to 6, the rows of the priming call.
+  std::vector<std::vector<float>> hidden;
+  for (int call = 0; call < 4; ++call) {
+    hidden.push_back(
+        Values(absl::StrCat(decode_, "/c00", call, ".mtp_hidden.raw")));
+    ASSERT_EQ(hidden.back().size(), kWidth);
+  }
+  // Row r: twice its streams, the slots of the rows up to it (the rows after
+  // it have written theirs, and its mask row hides them), its position / 8.
+  const std::vector<float> projected = Values(prime + "/c000.projected.raw");
+  ASSERT_EQ(projected.size(), 4 * kWidth);
+  std::vector<float> ring(kWidth, 0.0f);  // the sum of the slots
+  for (int r = 0; r < 4; ++r) {
+    for (int i = 0; i < kWidth; ++i) {
+      ring[i] += hidden[r][i];
+      EXPECT_NEAR(projected[r * kWidth + i],
+                  2 * hidden[r][i] + ring[i] + (3 + r) / 8.0f, 1e-5)
+          << r << " " << i;
+    }
+  }
+  // The two chained calls, at positions 7 and 8: the streams are the last
+  // row of `projected` of the call before, and they too go into the ring.
+  std::vector<float> streams(projected.end() - kWidth, projected.end());
+  for (int call = 1; call <= 2; ++call) {
+    const std::vector<float> next =
+        Values(absl::StrCat(prime, "/c00", call, ".projected.raw"));
+    ASSERT_EQ(next.size(), kWidth);
+    for (int i = 0; i < kWidth; ++i) {
+      ring[i] += streams[i];
+      EXPECT_NEAR(next[i], 2 * streams[i] + ring[i] + (6 + call) / 8.0f,
+                  1e-4 * (1 + std::abs(next[i])))
+          << call << " " << i;
+    }
+    streams = next;
+  }
+  // The ring after the priming call: slot p has the streams of position p.
+  const std::vector<float> slots = Values(prime + "/c000.mtp_kv_k.raw");
+  ASSERT_EQ(slots.size(), kRing * kWidth);
+  for (int slot = 0; slot < kRing; ++slot) {
+    for (int i = 0; i < kWidth; ++i) {
+      EXPECT_EQ(slots[slot * kWidth + i],
+                slot >= 3 && slot <= 6 ? hidden[slot - 3][i] : 0.0f)
+          << slot;
+    }
+  }
+}
+
+TEST_F(SignatureCheckDrafterTest, PrimingInOneCallIsPrimingRowByRow) {
+  // All four rows, and two with two rows of padding; one row is `mtp_step`.
+  for (const char* rows : {"", ":2", ":3:0", ":1:1"}) {
+    const std::string name =
+        absl::StrCat("rows", rows[0] ? rows + 1 : "").substr(0, 5);
+    const std::string prime =
+        RunDrafter(absl::StrCat("mtp:prime", rows), name + "_prime");
+    const std::string steps =
+        RunDrafter(absl::StrCat("mtp:steps", rows), name + "_steps");
+    auto verdict = Consistency(steps, prime, 1e-6);
+    ASSERT_TRUE(verdict);
+    EXPECT_TRUE(verdict->ok) << rows << ": " << verdict->report;
+    EXPECT_EQ(Lines(verdict->report, "(!)"), 0);
+  }
+  EXPECT_THAT(ReadAll(root_ + "/rows2_prime/index.jsonl"),
+              HasSubstr("\"signature\":\"mtp_prime\",\"tensor\":\"projected\","
+                        "\"kind\":\"output\",\"state\":\"\",\"dtype\":"
+                        "\"float32\",\"shape\":[1,4,8],\"pos\":3,\"rows\":2,"
+                        "\"width\":4,\"next_pos\":5,"));
+  EXPECT_THAT(ReadAll(root_ + "/rows1_prime/index.jsonl"),
+              Not(HasSubstr("mtp_prime")));
+  // Four real rows and two chained calls: the four rows of both outputs and
+  // the ring, then a row of each and the ring twice.
+  auto all = Consistency(root_ + "/rows_steps", root_ + "/rows_prime", 1e-6);
+  ASSERT_TRUE(all);
+  EXPECT_EQ(all->compared, 9 + 6) << all->report;
+  // A padding row writes no slot: the ring of two real rows has two.
+  const std::vector<float> slots =
+      Values(root_ + "/rows2_prime/c000.mtp_kv_k.raw");
+  for (int slot = 0; slot < kRing; ++slot) {
+    EXPECT_EQ(slots[slot * kWidth] != 0.0f, slot == 3 || slot == 4) << slot;
+  }
+}
+
+TEST_F(SignatureCheckDrafterTest, RowsThatAreNotThereAreErrors) {
+  // No run to take the streams from; one that stops before the rows; more
+  // rows than the signature has; trajectories that are none.
+  RunOptions blind = Drafter("mtp:prime", "blind");
+  blind.hidden_from = "";
+  EXPECT_FALSE(signature_check::Run(blind));
+  EXPECT_THAT(ReadAll(blind.out_dir + "/index.jsonl"),
+              HasSubstr("no mtp_hidden row for position 3 in --hidden_from "
+                        "(not given)"));
+  RunOptions late = Drafter("mtp:prime", "late");
+  late.start = 6;
+  EXPECT_FALSE(signature_check::Run(late));
+  EXPECT_THAT(ReadAll(late.out_dir + "/index.jsonl"),
+              HasSubstr("no mtp_hidden row for position 9 in --hidden_from"));
+  EXPECT_FALSE(signature_check::Run(Drafter("mtp:prime:5", "five")));
+  EXPECT_THAT(ReadAll(root_ + "/five/index.jsonl"),
+              HasSubstr("mtp_prime has 4 rows, not 5"));
+  for (const char* trajectory :
+       {"mtp", "mtp:prime:0", "mtp:prime:2:-1", "mtp:prime:x", "mtp:other",
+        "mtp:prime:1:1:1"}) {
+    EXPECT_FALSE(signature_check::Run(Drafter(trajectory, "none")))
+        << trajectory;
+  }
+  // The target model has no drafter, the drafter no `decode`.
+  EXPECT_FALSE(signature_check::Run(Options("mtp:prime", "target")));
+  EXPECT_FALSE(signature_check::Run(Drafter("decode", "drafter")));
 }
 
 // ---------------------------------------------------------------------------

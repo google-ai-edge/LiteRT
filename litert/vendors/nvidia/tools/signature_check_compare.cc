@@ -152,6 +152,97 @@ Difference Differ(const std::string& dtype, absl::string_view ref,
   return difference;
 }
 
+// The rows of a float32 tensor whose last dimension is `width`: the index of
+// each row's largest value (the lowest, of equal ones), the gap to its second
+// largest, and with `other` the largest difference to that tensor's row.
+struct Top {
+  std::vector<int> index;
+  std::vector<double> margin, error;
+};
+
+Top TopOf(absl::string_view bytes, absl::string_view other, int width) {
+  Top top;
+  const size_t rows = width > 0 ? bytes.size() / 4 / width : 0;
+  const auto value = [](absl::string_view from, size_t i) {
+    float x = 0.0f;
+    std::memcpy(&x, from.data() + i * 4, 4);
+    return static_cast<double>(x);
+  };
+  for (size_t r = 0; r < rows; ++r) {
+    int best = 0;
+    double first = value(bytes, r * width), second = -HUGE_VAL, error = 0.0;
+    for (int i = 0; i < width; ++i) {
+      const double x = value(bytes, r * width + i);
+      if (other.size() == bytes.size()) {
+        error = std::max(error, std::fabs(x - value(other, r * width + i)));
+      }
+      if (i == 0) continue;
+      if (x > first) {
+        second = first;
+        first = x;
+        best = i;
+      } else {
+        second = std::max(second, x);
+      }
+    }
+    top.index.push_back(best);
+    top.margin.push_back(first - second);
+    top.error.push_back(error);
+  }
+  return top;
+}
+
+// As Differ, and for the rows of `logits`, as wide as the vocabulary: in how
+// many the largest value is elsewhere in the test, and the smallest gap of
+// the reference between its two largest.
+Difference DifferRows(const Record& record, absl::string_view ref,
+                      absl::string_view test, const Region& region,
+                      double tolerance) {
+  Difference d = Differ(record.dtype, ref, test, region, tolerance);
+  if (record.tensor != "logits" || record.dtype != "float32" ||
+      record.shape.empty() || ref.size() != test.size()) {
+    return d;
+  }
+  const Top a = TopOf(ref, test, record.shape.back());
+  const Top b = TopOf(test, ref, record.shape.back());
+  int differing = 0;
+  double margin = HUGE_VAL;
+  for (size_t r = 0; r < a.index.size(); ++r) {
+    differing += a.index[r] != b.index[r];
+    margin = std::min(margin, a.margin[r]);
+  }
+  absl::StrAppend(&d.text, "; top-1 differs in ", differing, " of ",
+                  a.index.size(), " rows, smallest margin ", margin);
+  // A row of one value has no second largest, and a NaN no order: no number.
+  absl::StrAppend(
+      &d.json, ",\"rows\":", a.index.size(), ",\"top1_differing\":", differing,
+      ",\"margin\":", std::isfinite(margin) ? absl::StrCat(margin) : "null");
+  return d;
+}
+
+// Whether the int32 indices `ids` and `other_ids` of the largest of each row
+// of the logits `x` and `y` differ at near ties only: in a row where they
+// differ, each is its own logits' largest (the lowest index of equal ones),
+// the logits differ, and the two largest of `x` are no further apart than
+// twice the row's largest difference.
+bool AtNearTies(absl::string_view ids, absl::string_view other_ids,
+                absl::string_view x, absl::string_view y, int width) {
+  const Top top = TopOf(x, y, width), other = TopOf(y, x, width);
+  const size_t rows = ids.size() / 4;
+  if (ids.size() != other_ids.size() || top.index.size() != rows) return false;
+  for (size_t r = 0; r < rows; ++r) {
+    int32_t id = 0, other_id = 0;
+    std::memcpy(&id, ids.data() + r * 4, 4);
+    std::memcpy(&other_id, other_ids.data() + r * 4, 4);
+    if (id == other_id) continue;
+    if (id != top.index[r] || other_id != other.index[r] ||
+        !(top.error[r] > 0.0) || !(top.margin[r] <= 2.0 * top.error[r])) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void Add(Verdict* verdict, const std::string& label, const Difference& d) {
   verdict->ok &= d.ok;
   ++verdict->compared;
@@ -215,9 +306,12 @@ Expected<Verdict> Compare(const std::string& ref_dir,
   LITERT_ASSIGN_OR_RETURN(const auto ref, ReadIndex(ref_dir));
   LITERT_ASSIGN_OR_RETURN(const auto test, ReadIndex(test_dir));
   Files ref_files(ref_dir), test_files(test_dir);
-  std::map<std::pair<int, std::string>, const Record*> tested;
+  std::map<std::pair<int, std::string>, const Record*> tested, referred;
   Verdict verdict;
   std::string json;
+  for (const Record& record : ref) {
+    referred[{record.call, record.tensor}] = &record;
+  }
   for (const Record& record : test) {
     tested[{record.call, record.tensor}] = &record;
     if (!record.error.empty()) {
@@ -251,8 +345,26 @@ Expected<Verdict> Compare(const std::string& ref_dir,
            absl::StrCat(Label(record), ": ", (!a ? a : b).Error().Message()));
       continue;
     }
-    const Difference d =
-        Differ(record.dtype, **a, **b, RegionOf(record), tolerance);
+    Difference d = DifferRows(record, **a, **b, RegionOf(record), tolerance);
+    // The indices of the largest logits (`draft_ids`, int32, one per row of
+    // the call's `logits`) may differ at near ties, if the logits themselves
+    // compare: a backend whose logits are wrong has no ties to plead.
+    const auto logits = referred.find({record.call, "logits"});
+    const auto other_logits = tested.find({record.call, "logits"});
+    if (!d.ok && record.tensor == "draft_ids" && record.dtype == "int32" &&
+        logits != referred.end() && other_logits != tested.end() &&
+        logits->second->dtype == "float32" && !logits->second->shape.empty() &&
+        TypeOf(*logits->second) == TypeOf(*other_logits->second)) {
+      const auto x = ref_files.Get(*logits->second);
+      const auto y = test_files.Get(*other_logits->second);
+      if (x && y && Differ("float32", **x, **y, Region(), tolerance).ok &&
+          AtNearTies(**a, **b, **x, **y, logits->second->shape.back())) {
+        d.ok = true;
+        d.text = d.text.substr(0, d.text.find(" (!)")) +
+                 ", at near ties of the logits";
+        absl::StrAppend(&d.json, ",\"near_ties\":true");
+      }
+    }
     Add(&verdict, Label(record), d);
     absl::StrAppend(&json, "{\"call\":", record.call,
                     ",\"signature\":", Quoted(record.signature),
@@ -347,7 +459,7 @@ Expected<Verdict> Consistency(const std::string& dir, const std::string& with,
         x = x.substr(found->second.second * a_row, a_row);
         y = y.substr(r * b_row, b_row);
       }
-      Add(&verdict, label, Differ(record.dtype, x, y, Region(), tolerance));
+      Add(&verdict, label, DifferRows(record, x, y, Region(), tolerance));
     }
   }
   if (verdict.compared == 0) Fail(&verdict, "nothing to compare");

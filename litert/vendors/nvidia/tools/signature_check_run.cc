@@ -191,15 +191,39 @@ class Session {
     LITERT_ASSIGN_OR_RETURN(
         auto model, CompiledModel::Create(*env_, file_->model(), options));
     model_.emplace(std::move(model));
+    // The tokens are below the width of the logits: this model's `decode`,
+    // or the run's that the `hidden` rows come from.
     vocab_ = options_.vocab;
-    if (vocab_ == 0) {
-      vocab_ = 256;
-      if (auto logits = model_->GetOutputTensorType("decode", "logits")) {
-        const auto dims = logits->Layout().Dimensions();
-        if (!dims.empty()) vocab_ = static_cast<int>(dims[dims.size() - 1]);
+    if (auto logits = model_->GetOutputTensorType("decode", "logits");
+        vocab_ == 0 && logits) {
+      const auto dims = logits->Layout().Dimensions();
+      if (!dims.empty()) vocab_ = static_cast<int>(dims[dims.size() - 1]);
+    }
+    if (!options_.hidden_from.empty()) {
+      LITERT_ASSIGN_OR_RETURN(const auto records,
+                              ReadIndex(options_.hidden_from));
+      for (const Record& record : records) {
+        if (!record.error.empty() || record.kind != "output") continue;
+        if (record.tensor == "logits" && vocab_ == 0) {
+          vocab_ = record.shape.empty() ? 0 : record.shape.back();
+        }
+        if (record.tensor != "mtp_hidden" || record.dtype != "float32" ||
+            record.shape.size() != 3 || record.shape[1] != record.width) {
+          continue;
+        }
+        for (int row = 0; row < record.rows; ++row) {
+          hidden_.emplace(record.pos + row,
+                          HiddenRow{record.file, row, record.width});
+        }
       }
     }
+    if (vocab_ == 0) vocab_ = 256;
     return {};
+  }
+
+  // The rows of a signature of the model's file, 0 if it is not there.
+  int Rows(const std::string& signature) const {
+    return file_->Rows(signature);
   }
 
   // The signature whose key starts with `prefix` and that has `rows` rows.
@@ -213,10 +237,13 @@ class Session {
         absl::StrCat("No signature ", prefix, "* of ", rows, " rows"));
   }
 
-  // One call of `signature` over its rows from `position`. Its failure is a
-  // line of the index.
-  void Call(const std::string& signature, int position) {
-    if (auto done = TryCall(signature, position); !done) {
+  // One call of `signature` over its rows from `position`, the first `valid`
+  // of them real (0: all), the others padding as a host pads. `chained`: the
+  // `hidden` row is the last real row of `projected` of the call before.
+  // The call's failure is a line of the index.
+  void Call(const std::string& signature, int position, int valid = 0,
+            bool chained = false) {
+    if (auto done = TryCall(signature, position, valid, chained); !done) {
       Failed(signature, absl::StrCat(done.Error()));
     }
     ++call_;
@@ -324,9 +351,36 @@ class Session {
     return vocab_ > 2 ? 2 + static_cast<int>(draw % (vocab_ - 2)) : 0;
   }
 
-  // The input `name` of a call of `rows` rows from `position`.
+  // The row of `mtp_hidden` that the run in `hidden_from` has for `position`.
+  Expected<std::string> Hidden(int position) {
+    const auto row = hidden_.find(position);
+    if (row == hidden_.end()) {
+      return Invalid(absl::StrCat(
+          "no mtp_hidden row for position ", position, " in --hidden_from ",
+          options_.hidden_from.empty() ? "(not given)" : options_.hidden_from));
+    }
+    LITERT_ASSIGN_OR_RETURN(
+        const std::string bytes,
+        ReadFile(options_.hidden_from + "/" + row->second.file));
+    const size_t size = bytes.size() / row->second.width;
+    return bytes.substr(row->second.row * size, size);
+  }
+
+  // What a call's inputs are functions of.
+  struct CallRows {
+    int position = 0;  // of the first row
+    int width = 0;     // the signature's rows
+    int valid = 0;     // the real ones, the first
+    bool chained = false;
+    // A drafter's call (it has a `cache_slot` input): a row is the streams of
+    // its position with the embedding of the next position's token, and the
+    // mask is over the slots of a ring.
+    bool drafter = false;
+  };
+
+  // The input `name` of a call.
   Expected<void> Fill(const std::string& name, TensorBuffer& buffer,
-                      int position, int rows) {
+                      const CallRows& rows) {
     LITERT_ASSIGN_OR_RETURN(const auto type, buffer.TensorType());
     const auto dims = type.Layout().Dimensions();
     const ElementType element = type.ElementType();
@@ -334,17 +388,17 @@ class Session {
     for (const auto dim : dims) count *= static_cast<size_t>(dim);
     const Error unexpected = Invalid(absl::StrCat(
         "input ", name, " has a type or shape there is no rule for (",
-        TypeName(element), ", ", count, " elements, ", rows, " rows)"));
+        TypeName(element), ", ", count, " elements, ", rows.width, " rows)"));
+    const int position = rows.position;
+    const bool wide = dims.size() >= 3 && dims[0] == 1 && dims[1] == rows.width;
     if (name == "embeddings" || name == "per_layer_embeddings") {
-      if (element != ElementType::Float32 || dims.size() < 3 || dims[0] != 1 ||
-          dims[1] != rows) {
-        return unexpected;
-      }
-      const size_t per_row = count / rows;
+      if (element != ElementType::Float32 || !wide) return unexpected;
+      const size_t per_row = count / rows.width;
       const bool limbs = name != "embeddings" && dims[dims.size() - 1] == 4;
-      std::vector<float> values(count);
-      for (size_t i = 0; i < count; ++i) {
-        const int token = Token(position + static_cast<int>(i / per_row));
+      std::vector<float> values(count, 0.0f);
+      for (size_t i = 0; i < static_cast<size_t>(rows.valid) * per_row; ++i) {
+        const int token = Token(position + static_cast<int>(i / per_row) +
+                                (rows.drafter ? 1 : 0));
         const uint32_t column = static_cast<uint32_t>(i % per_row);
         if (!limbs) {
           values[i] =
@@ -365,27 +419,63 @@ class Session {
       }
       return Write(buffer, values.data(), count * sizeof(float));
     }
+    if (name == "hidden") {
+      if (element != ElementType::Float32 || !wide) return unexpected;
+      const size_t row_bytes = count / rows.width * sizeof(float);
+      std::string values(count * sizeof(float), '\0');
+      for (int r = 0; r < rows.valid; ++r) {
+        std::string row = carried_;
+        if (!rows.chained) {
+          LITERT_ASSIGN_OR_RETURN(row, Hidden(position + r));
+        }
+        if (row.size() != row_bytes) {
+          return Invalid(absl::StrCat("a row of hidden is ", row_bytes,
+                                      " bytes, its source has ", row.size()));
+        }
+        values.replace(r * row_bytes, row_bytes, row);
+      }
+      return Write(buffer, values.data(), values.size());
+    }
     const bool tokens =
         name == "tokens" || name == "token_ids" || name == "input_tokens";
-    if (tokens || name == "input_pos" || name == "positions") {
-      if (element != ElementType::Int32 || count != static_cast<size_t>(rows)) {
+    const bool slots = name == "cache_slot";
+    if (tokens || slots || name == "input_pos" || name == "positions") {
+      if (element != ElementType::Int32 ||
+          count != static_cast<size_t>(rows.width) ||
+          (slots && slot_position_.empty())) {
         return unexpected;
       }
+      // A padding row: no token, no slot, the last real row's position.
+      const int ring = static_cast<int>(slot_position_.size());
       std::vector<int32_t> values(count);
-      for (int r = 0; r < rows; ++r) {
-        values[r] = tokens ? Token(position + r) : position + r;
+      for (int r = 0; r < rows.width; ++r) {
+        const bool real = r < rows.valid;
+        values[r] = tokens  ? (real ? Token(position + r) : 0)
+                    : slots ? (real ? (position + r) % ring : -1)
+                            : position + std::min(r, rows.valid - 1);
       }
       return Write(buffer, values.data(), count * sizeof(int32_t));
     }
     if (name == "mask" || name == "attn_mask") {
-      if (dims.size() != 4 || dims[2] != rows ||
-          count != static_cast<size_t>(rows) * dims[3]) {
+      if (dims.size() != 4 || dims[2] != rows.width ||
+          count != static_cast<size_t>(rows.width) * dims[3]) {
         return unexpected;
       }
-      // Row r attends the positions up to its own.
       const size_t context = static_cast<size_t>(dims[3]);
+      if (rows.drafter && context != slot_position_.size()) return unexpected;
       const auto attends = [&](size_t i) {
-        return i % context <= static_cast<size_t>(position) + i / context;
+        const int row = static_cast<int>(i / context);
+        const int column = static_cast<int>(i % context);
+        // The target: the positions up to the row's own; a padding row none.
+        if (!rows.drafter) return row < rows.valid && column <= position + row;
+        // A drafter: the slots that hold a position of the last `ring` up to
+        // the row's own; a padding row the first row's slot, to attend one.
+        if (row >= rows.valid) {
+          return column == position % static_cast<int>(context);
+        }
+        const int held = slot_position_[column];
+        return held >= 0 && held <= position + row &&
+               held > position + row - static_cast<int>(context);
       };
       if (element == ElementType::Bool) {
         std::vector<uint8_t> values(count);
@@ -403,14 +493,41 @@ class Session {
       if (element != ElementType::Int32 || count < 3) return unexpected;
       std::vector<int32_t> values(count, 0);
       values[0] = position;
-      values[1] = values[2] = position + rows;
+      values[1] = values[2] = position + rows.valid;
       return Write(buffer, values.data(), count * sizeof(int32_t));
     }
     return Invalid("there is no rule to fill input " + name);
   }
 
-  Expected<void> TryCall(const std::string& signature, int position) {
+  Expected<void> TryCall(const std::string& signature, int position, int valid,
+                         bool chained) {
     LITERT_ASSIGN_OR_RETURN(Io * io, IoOf(signature));
+    CallRows rows;
+    rows.position = position;
+    rows.width = io->rows;
+    rows.valid = valid == 0 ? io->rows : valid;
+    rows.chained = chained;
+    rows.drafter = Has(io->input_names, "cache_slot");
+    if (rows.valid < 1 || rows.valid > rows.width) {
+      return Invalid(absl::StrCat(signature, " has ", rows.width, " rows, not ",
+                                  rows.valid));
+    }
+    if (rows.drafter) {
+      // The ring is as long as the mask is wide; the call's rows take their
+      // slots before the mask is made: it is the mask after the writes.
+      for (size_t i = 0; i < io->input_names.size(); ++i) {
+        if (io->input_names[i] != "mask" || !slot_position_.empty()) continue;
+        LITERT_ASSIGN_OR_RETURN(const auto type, io->inputs[i].TensorType());
+        const auto dims = type.Layout().Dimensions();
+        if (!dims.empty()) slot_position_.assign(dims[dims.size() - 1], -1);
+      }
+      if (slot_position_.empty()) {
+        return Invalid(signature + " has slots but no mask over them");
+      }
+      for (int r = 0; r < rows.valid; ++r) {
+        slot_position_[(position + r) % slot_position_.size()] = position + r;
+      }
+    }
     for (size_t i = 0; i < io->input_names.size(); ++i) {
       const std::string& name = io->input_names[i];
       if (const auto state = states_.find(name); state != states_.end()) {
@@ -418,7 +535,7 @@ class Session {
         LITERT_ASSIGN_OR_RETURN(io->inputs[i], s.banks[s.current].Duplicate());
         continue;
       }
-      LITERT_RETURN_IF_ERROR(Fill(name, io->inputs[i], position, io->rows));
+      LITERT_RETURN_IF_ERROR(Fill(name, io->inputs[i], rows));
     }
     std::vector<State*> written(io->output_names.size(), nullptr);
     for (size_t i = 0; i < io->output_names.size(); ++i) {
@@ -437,8 +554,9 @@ class Session {
       record.signature = signature;
       record.tensor = io->output_names[i];
       record.pos = position;
-      record.rows = record.width = io->rows;
-      record.next_pos = position + io->rows;
+      record.rows = rows.valid;
+      record.width = rows.width;
+      record.next_pos = position + rows.valid;
       int row = 0;
       if (written[i] != nullptr) {
         record.kind = "state";
@@ -456,12 +574,17 @@ class Session {
         record.shape.push_back(static_cast<int>(dim));
       }
       LITERT_ASSIGN_OR_RETURN(const size_t size, io->outputs[i].PackedSize());
-      if (size > static_cast<size_t>(options_.max_dump_mb) << 20) {
+      const bool carries = record.tensor == "projected";
+      if (!carries && size > static_cast<size_t>(options_.max_dump_mb) << 20) {
         ABSL_LOG(INFO) << Label(record) << ": " << size
                        << " bytes, not written";
         continue;
       }
       LITERT_ASSIGN_OR_RETURN(const std::string bytes, Bytes(io->outputs[i]));
+      if (carries) {
+        const size_t row_bytes = bytes.size() / rows.width;
+        carried_ = bytes.substr((rows.valid - 1) * row_bytes, row_bytes);
+      }
       std::string name = record.tensor;
       for (char& c : name) {
         if (!absl::ascii_isalnum(static_cast<unsigned char>(c)) && c != '_') {
@@ -476,7 +599,8 @@ class Session {
       index_ << ToJson(record) << "\n" << std::flush;
     }
     ABSL_LOG(INFO) << "call " << call_ << " " << signature << " from "
-                   << position << ", " << io->rows << " rows";
+                   << position << ", " << rows.valid << " of " << rows.width
+                   << " rows";
     return {};
   }
 
@@ -515,6 +639,17 @@ class Session {
   std::map<std::string, Io> ios_;
   std::set<std::string> restored_;
   bool rolled_back_ = false;
+  // The rows of `mtp_hidden` of the run in `hidden_from`, by position.
+  struct HiddenRow {
+    std::string file;
+    int row = 0;
+    int width = 1;
+  };
+  std::map<int, HiddenRow> hidden_;
+  // A drafter's ring: the position each slot holds, -1 for none; and the
+  // last real row of the last `projected`.
+  std::vector<int> slot_position_;
+  std::string carried_;
   std::ofstream index_;
   int vocab_ = 0;
   int call_ = 0;
@@ -537,11 +672,13 @@ Expected<void> Run(const RunOptions& options) {
     session.Failed("the model", absl::StrCat(error));
     return error;
   };
-  if (auto opened = session.Open("decode"); !opened) {
-    return failed(opened.Error());
-  }
   const std::vector<std::string> parts =
       absl::StrSplit(options.trajectory, ':');
+  const bool drafter = parts[0] == "mtp";
+  if (auto opened = session.Open(drafter ? "mtp_step" : "decode"); !opened) {
+    return failed(opened.Error());
+  }
+  const Error unknown = Invalid("Unknown trajectory " + options.trajectory);
   int width = 0, kept = 0;
   if (options.trajectory == "decode") {
     if (auto compiled = session.Compile({"decode"}); !compiled) {
@@ -565,8 +702,34 @@ Expected<void> Run(const RunOptions& options) {
     session.Rollback(verify, kept);
     session.Call("decode", options.start + 1 + kept);
     session.Call("decode", options.start + 2 + kept);
+  } else if (drafter && parts.size() >= 2 && parts.size() <= 4 &&
+             (parts[1] == "prime" || parts[1] == "steps")) {
+    // The rows that prime the drafter (by default as many as `mtp_prime`
+    // has), in one call or one by one, then the chained calls.
+    width = std::max(session.Rows("mtp_prime"), 1);
+    int rows = width, chained = 2;
+    if ((parts.size() > 2 && !absl::SimpleAtoi(parts[2], &rows)) ||
+        (parts.size() > 3 && !absl::SimpleAtoi(parts[3], &chained)) ||
+        rows < 1 || chained < 0) {
+      return unknown;
+    }
+    // As a host: one real row goes to the one-row signature.
+    const bool wide = parts[1] == "prime" && rows > 1;
+    std::vector<std::string> signatures;
+    if (wide) signatures.push_back("mtp_prime");
+    if (!wide || chained > 0) signatures.push_back("mtp_step");
+    if (auto compiled = session.Compile(signatures); !compiled) {
+      return failed(compiled.Error());
+    }
+    if (wide) session.Call("mtp_prime", options.start, rows);
+    for (int i = 0; !wide && i < rows; ++i) {
+      session.Call("mtp_step", options.start + i, 1);
+    }
+    for (int i = 0; i < chained; ++i) {
+      session.Call("mtp_step", options.start + rows + i, 1, true);
+    }
   } else {
-    return Invalid("Unknown trajectory " + options.trajectory);
+    return unknown;
   }
   return session.Finish();
 }

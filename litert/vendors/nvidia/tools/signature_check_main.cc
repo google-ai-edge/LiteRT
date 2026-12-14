@@ -20,8 +20,9 @@
 //   signature_check --model=FILE [--section=MODEL_TYPE] --describe
 //   signature_check --model=FILE [--section=MODEL_TYPE] --accelerator=cpu|npu
 //                   [--runtime_libs=DIR] --out_dir=DIR
-//                   --trajectory=decode|verify:W:K [--steps=N] [--start=P]
-//                   [--seed=S] [--state_binding=inplace|pingpong]
+//                   --trajectory=decode|verify:W:K|mtp:prime|mtp:steps
+//                   [--steps=N] [--start=P] [--seed=S] [--hidden_from=DIR]
+//                   [--state_binding=inplace|pingpong]
 //   signature_check --compare --ref_dir=DIR --test_dir=DIR [--tolerance=T]
 //                   [--json=FILE]
 //   signature_check --consistency --dir=DECODE_DIR --with=DIR [--tolerance=T]
@@ -54,7 +55,11 @@ ABSL_FLAG(std::string, accelerator, "cpu", "cpu or npu.");
 ABSL_FLAG(std::string, runtime_libs, "",
           "Directory of the dispatch library and the compiler plugin.");
 ABSL_FLAG(std::string, out_dir, "", "Where a run writes.");
-ABSL_FLAG(std::string, trajectory, "decode", "decode or verify:W:K.");
+ABSL_FLAG(std::string, trajectory, "decode",
+          "decode, verify:W:K, mtp:prime[:N[:R]] or mtp:steps[:N[:R]].");
+ABSL_FLAG(std::string, hidden_from, "",
+          "For mtp trajectories: the decode run of the target model whose "
+          "mtp_hidden rows the drafter reads.");
 ABSL_FLAG(int, steps, 8, "Calls of a decode trajectory.");
 ABSL_FLAG(int, start, 0, "The first position.");
 ABSL_FLAG(int, seed, 1, "Seed of the tokens and the embeddings.");
@@ -125,6 +130,7 @@ int main(int argc, char** argv) {
   options.start = absl::GetFlag(FLAGS_start);
   options.seed = static_cast<uint32_t>(absl::GetFlag(FLAGS_seed));
   options.vocab = absl::GetFlag(FLAGS_vocab);
+  options.hidden_from = absl::GetFlag(FLAGS_hidden_from);
   options.eos_token = absl::GetFlag(FLAGS_eos_token);
   options.masked_value = static_cast<float>(absl::GetFlag(FLAGS_masked_value));
   options.ping_pong = binding == "pingpong";
