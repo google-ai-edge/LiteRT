@@ -2249,9 +2249,17 @@ class FromSavedModelTest(lite_v2_test_util.ModelTest):
     content = converter.convert()
 
     interp = interpreter.Interpreter(model_content=content)
+    input_scale, _ = interp.get_input_details()[0]['quantization']
+    output_scale, _ = interp.get_output_details()[0]['quantization']
     runner = interp.get_signature_runner('serving_default')
-    y = runner(x=np.array([[1, 1, 1], [2, 2, 2], [3, 3, 3]]).astype(np.int16))
-    self.assertEqual([3, 6, 9], list(list(y.values())[0]))
+    x = np.array([[1, 1, 1], [2, 2, 2], [3, 3, 3]]) * 1000
+    y = runner(x=x.astype(np.int16))
+    # SUM has its own output scale, so compare the real values.
+    self.assertAllClose(
+        x.sum(axis=-1) * input_scale,
+        list(y.values())[0] * output_scale,
+        atol=2 * output_scale,
+    )
 
   @test_util.run_v2_only
   def testConstModel(self):
