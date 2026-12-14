@@ -580,6 +580,81 @@ TEST_F(CompilerAotTest, DefaultPolicyTakesThePositionPreambleOfQsaGraphs) {
   }
 }
 
+// A step graph without QSA composites (INT32 input_pos + float embeddings)
+// takes the position-cone SIGN, SELECT and GATHER ops into the engine, while
+// graphs lacking embeddings (or carrying only per_layer_embeddings) keep them
+// on the CPU.
+TEST_F(CompilerAotTest, DefaultPolicyTakesThePositionPreambleOfStepGraphs) {
+  using litert::nvidia::quant_test::Graph;
+  const auto build = [](Graph& graph, const char* emb_name) {
+    constexpr int kSteps = 4096;
+    constexpr int kRows = 64;
+    constexpr int kWidth = 8;
+    const auto f32 = kLiteRtElementTypeFloat32;
+    const auto i32 = kLiteRtElementTypeInt32;
+    if (emb_name != nullptr) {
+      graph.Input(emb_name, f32, {1, 1, kWidth});
+    }
+    auto& positions = graph.Input("mtp_step_input_pos", i32, {1, kSteps});
+    auto& signs = graph.Tensor("signs", i32, {1, kSteps});
+    graph.Op(kLiteRtOpCodeTflSign, {&positions}, {&signs});
+    auto& not_positive =
+        graph.Tensor("not_positive", kLiteRtElementTypeBool, {1, kSteps});
+    graph.Op(kLiteRtOpCodeTflNotEqual, {&signs, &graph.Constant("one", {1})},
+             {&not_positive});
+    auto& sub = graph.Tensor("sub", i32, {1, kSteps});
+    auto& sub_op = graph.Op(kLiteRtOpCodeTflSub,
+                            {&positions, &graph.Constant("sub1", {1})}, {&sub});
+    tflite::BuiltinOptionsUnion sub_options;
+    sub_options.Set(tflite::SubOptionsT{});
+    litert::internal::SetTflOptions(sub_op, std::move(sub_options));
+    auto& picked = graph.Tensor("picked", i32, {1, kSteps});
+    graph.Op(kLiteRtOpCodeTflSelect, {&not_positive, &sub, &positions},
+             {&picked});
+    auto& indices = graph.Tensor("indices", i32, {kSteps});
+    graph.Op(kLiteRtOpCodeTflReshape, {&picked}, {&indices});
+    auto& table = graph.Zeros("table", f32, {kRows, kWidth},
+                              kRows * kWidth * sizeof(float));
+    auto* value = &graph.Tensor("rows", f32, {kSteps, kWidth});
+    auto& gather =
+        graph.Op(kLiteRtOpCodeTflGather, {&table, &indices}, {value});
+    tflite::GatherOptionsT gather_options;
+    gather_options.axis = 0;
+    gather_options.batch_dims = 0;
+    tflite::BuiltinOptionsUnion options;
+    options.Set(std::move(gather_options));
+    litert::internal::SetTflOptions(gather, std::move(options));
+    for (int i = 0; i < 8; ++i) {
+      auto& next = graph.Tensor("exp", f32, {kSteps, kWidth});
+      auto& exp = graph.Op(kLiteRtOpCodeTflExp, {value}, {&next});
+      tflite::BuiltinOptionsUnion exp_options;
+      exp_options.Set(tflite::ExpOptionsT{});
+      litert::internal::SetTflOptions(exp, std::move(exp_options));
+      value = &next;
+    }
+    graph.Output(*value);
+  };
+  {
+    Graph graph;
+    build(graph, "mtp_step_embeddings");
+    // SIGN, NOT_EQUAL, SUB, SELECT, RESHAPE, GATHER and the eight EXPs.
+    EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 14);
+    EXPECT_EQ(SelectedOps(graph.Get(), "qwen3_5"), 8);
+    EXPECT_EQ(SelectedOps(graph.Get(), "gemma4"), 0);
+    ASSERT_EQ(setenv("LITERT_NVIDIA_TENSORRT_ENGINE_POSITION_PREAMBLE", "0", 1),
+              0);
+    EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 8);
+    ASSERT_EQ(unsetenv("LITERT_NVIDIA_TENSORRT_ENGINE_POSITION_PREAMBLE"), 0);
+  }
+  for (const char* emb_name :
+       {static_cast<const char*>(nullptr), "decode_per_layer_embeddings"}) {
+    Graph graph;
+    build(graph, emb_name);
+    EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 8)
+        << (emb_name != nullptr ? emb_name : "none");
+  }
+}
+
 // The readers of a linear-attention state with several readers go to one
 // engine, or its composite stays on the CPU: an engine with a part of them
 // would update the state in place under the others.

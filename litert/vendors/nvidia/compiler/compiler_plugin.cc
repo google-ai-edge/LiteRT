@@ -93,7 +93,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 63;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 64;
 
 enum class PartitionPolicy {
   kDefault,
@@ -2278,19 +2278,17 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
         return false;
     }
   };
-  // The position preamble of a graph with QSA composites
+  // The position preamble of a QSA graph or a step graph
   // (qsa_position_preamble.h): its table lookups and the SELECT and SIGN of
   // its integer divisions run in the engine, which then reads the rotary
-  // factors of every block of the context from its own tables instead of
-  // taking them from the CPU on every step (hundreds of megabytes per token
-  // at a context of a million tokens). No other graph's GATHER, SELECT or
-  // SIGN ops are taken.
+  // factors from its own tables instead of splitting the graph on the CPU.
+  // No other graph's GATHER, SELECT or SIGN ops are taken.
   // LITERT_NVIDIA_TENSORRT_ENGINE_POSITION_PREAMBLE=0 leaves them on the CPU.
   const std::unordered_set<LiteRtOp> position_preamble =
       policy == PartitionPolicy::kDefault && !EnvEnableOpListIsSet() &&
               EnvEnabled("LITERT_NVIDIA_TENSORRT_ENGINE_POSITION_PREAMBLE",
                          /*default_value=*/true)
-          ? litert::nvidia::QsaPositionPreambleOps(graph)
+          ? litert::nvidia::PositionPreambleOps(graph)
           : std::unordered_set<LiteRtOp>();
   int position_preamble_op_count = 0;
   std::vector<TrackedOpFate> tracked_ops;
@@ -2355,8 +2353,7 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
   if (!position_preamble.empty()) {
     LITERT_LOG(LITERT_INFO,
                "NVIDIA TensorRT-RTX position preamble: %d of the %zu table "
-               "lookup, integer SELECT and SIGN ops of a graph with QSA "
-               "composites run in the engine",
+               "lookup, integer SELECT and SIGN ops run in the engine",
                position_preamble_op_count, position_preamble.size());
   }
   for (const auto& [code, count] : unsupported_counts) {
