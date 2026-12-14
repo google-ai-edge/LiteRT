@@ -126,7 +126,13 @@ std::string BatchedMatMul::GetBatchedMatMulKernelCode(
       }
     }
     c += "  }\n";
-    c += "  args.dst_tensor.Write(TO_FLT4(acc), X, Y, S, B);\n";
+    // Write through a plain identifier: when an elementwise op is fused onto
+    // this node, the linking pass derives a variable name from the first
+    // Write argument, so a macro invocation here would produce invalid code.
+    // The name must not be "out_value", a placeholder token the linking pass
+    // rewrites.
+    c += "  FLT4 result = TO_FLT4(acc);\n";
+    c += "  args.dst_tensor.Write(result, X, Y, S, B);\n";
   } else {
     // X is a block of 4 output rows (channels of the first operand); every
     // work item accumulates a 4(row) x 4(column) tile of the output.
@@ -189,8 +195,10 @@ std::string BatchedMatMul::GetBatchedMatMulKernelCode(
     for (int r = 0; r < 4; ++r) {
       c += "  if (4 * X + " + std::to_string(r) +
            " < args.dst_tensor.Width()) {\n";
-      c += "  args.dst_tensor.Write(TO_FLT4(acc" + std::to_string(r) +
-           "), 4 * X + " + std::to_string(r) + ", Y, S, B);\n";
+      // Plain identifier as the Write value; see the single-accumulator path.
+      c += "  FLT4 result = TO_FLT4(acc" + std::to_string(r) + ");\n";
+      c += "  args.dst_tensor.Write(result, 4 * X + " + std::to_string(r) +
+           ", Y, S, B);\n";
       c += "  }\n";
     }
   }
