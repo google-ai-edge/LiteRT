@@ -16,6 +16,7 @@
 """flatbuffer utils for the Quantizer."""
 
 import collections
+from collections.abc import Sequence
 import logging
 import pathlib
 
@@ -232,12 +233,15 @@ def get_tensor_name(tensor: qtyping.TensorT) -> str:
   """Get the tensor name for a fb tensor.
 
   Args:
-    tensor: tensor in flatbuffer.
+    tensor: tensor in flatbuffer. Its name is bytes when read from a model and
+      may be str when constructed or duplicated in Python.
 
   Returns:
-    tensor_name: name of the buffer
+    tensor_name: name of the tensor.
   """
-  return tensor.name.decode("utf-8")
+  if isinstance(tensor.name, (bytes, bytearray)):
+    return tensor.name.decode("utf-8")
+  return tensor.name
 
 
 def get_custom_code(op_code: qtyping.OperatorCodeT) -> str | None:
@@ -256,6 +260,31 @@ def get_custom_code(op_code: qtyping.OperatorCodeT) -> str | None:
   return custom_code
 
 
+def decode_tensor_data(
+    buffer_data: qtyping.BufferType | np.ndarray | Sequence[int],
+    tensor_type: int,
+    tensor_shape: Sequence[int] | None,
+) -> np.ndarray:
+  """Decodes raw flatbuffer tensor bytes into a reshaped NumPy array.
+
+  Args:
+    buffer_data: Raw buffer bytes or sequence of uint8 values.
+    tensor_type: TFLite tensor data type code.
+    tensor_shape: Optional target tensor shape.
+
+  Returns:
+    Decoded tensor array reshaped to `tensor_shape` when provided.
+  """
+  if not isinstance(buffer_data, (bytes, bytearray, memoryview, np.ndarray)):
+    buffer_data = np.array(buffer_data, dtype=np.uint8)
+  data = np.frombuffer(
+      buffer_data, dtype=TENSOR_CODE_TO_TYPE[tensor_type].lower()
+  )
+  if tensor_shape is not None:
+    data = np.reshape(data, tensor_shape)
+  return data
+
+
 def get_tensor_data(
     tensor: qtyping.TensorT, buffers: list[qtyping.BufferT]
 ) -> np.ndarray | None:
@@ -272,12 +301,7 @@ def get_tensor_data(
   buffer_data = tensor_buffer.data
   if buffer_data is None:
     return None
-  data = np.frombuffer(
-      buffer_data, dtype=TENSOR_CODE_TO_TYPE[tensor.type].lower()
-  )
-  if tensor.shape is not None:
-    data = np.reshape(data, tensor.shape)
-  return data
+  return decode_tensor_data(buffer_data, tensor.type, tensor.shape)
 
 
 def has_same_quantization(

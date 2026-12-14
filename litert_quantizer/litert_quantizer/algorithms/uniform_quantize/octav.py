@@ -363,6 +363,8 @@ def get_tensor_quant_params(
         quant_params,
         is_blockwise_quant=is_blockwise_quant,
     )
+  elif op_info.stream_weights:
+    return dataclasses.replace(quant_params, deferred_quantization=True)
   else:
     quantized_vars = uniform_quantize_tensor.uniform_quantize(
         tensor_content,

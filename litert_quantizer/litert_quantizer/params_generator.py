@@ -71,6 +71,7 @@ class ParamsGenerator:
       model_recipe_manager: recipe_manager.RecipeManager,
       model_qsvs: Optional[dict[str, qtyping.QSV]] = None,
       enable_progress_bar: bool | None = None,
+      stream_weights: bool = False,
   ) -> dict[str, qtyping.TensorTransformationParams]:
     """Generate the quantization parameters for the model.
 
@@ -80,6 +81,8 @@ class ParamsGenerator:
         obtained through calibration process.
       enable_progress_bar: Whether to enable the progress bar. By default, it is
         disabled for smaller models and enabled for larger models.
+      stream_weights: Whether to defer weight quantization until serialization
+        for algorithms that opted in via `algorithm_manager`.
 
     Returns:
       model_quant_results: The quantization parameters for tensors in the model.
@@ -159,8 +162,16 @@ class ParamsGenerator:
             )
 
           else:
+            op_stream_weights = (
+                stream_weights
+                and algorithm_manager.supports_weight_streaming(algorithm_name)
+            )
             op_info = qtyping.OpInfo(
-                op, op_key, subgraph_op_id, op_quant_config
+                op,
+                op_key,
+                subgraph_op_id,
+                op_quant_config,
+                stream_weights=op_stream_weights,
             )
             # Step2: query algorithm_manager to get/call the related function.
             materialize_func = algorithm_manager.get_quantization_func(

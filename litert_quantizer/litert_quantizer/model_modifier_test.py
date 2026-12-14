@@ -17,12 +17,15 @@
 
 import gc
 import pathlib
+import re
 import tempfile
 import tracemalloc
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
 from flatbuffers import flexbuffers
+import numpy as np
 
 import os
 import io
@@ -294,6 +297,232 @@ class ModelModifierTestLargeModel(ModelModifierTestSmallModel):
           },
       },
   ]
+
+  def test_stream_weights_reduces_peak_memory_vs_eager(self):
+    recipe_manager_instance = recipe_manager.RecipeManager()
+    recipe_manager_instance.load_quantization_recipe(self._global_recipe)
+
+    def _run(stream_weights: bool, out_path: pathlib.Path) -> tuple[bytes, int]:
+      model = tfl_flatbuffer_utils.read_model(self._model_content)
+      gc.collect()
+      tracemalloc.start()
+      try:
+        tracemalloc.reset_peak()
+        params = params_generator.ParamsGenerator(
+            model
+        ).generate_quantization_parameters(
+            recipe_manager_instance, stream_weights=stream_weights
+        )
+        quantized = model_modifier.ModelModifier(model).modify_model(
+            params, serialize_to_path=out_path
+        )
+        _, peak = tracemalloc.get_traced_memory()
+      finally:
+        tracemalloc.stop()
+      return bytes(quantized), peak
+
+    tmp_dir = pathlib.Path(self.create_tempdir().full_path)
+    # Warm up imports/caches once.
+    _run(False, tmp_dir / 'warmup.tflite')
+    eager_bytes, eager_peak = _run(False, tmp_dir / 'eager.tflite')
+    stream_bytes, stream_peak = _run(True, tmp_dir / 'stream.tflite')
+
+    self.assertEqual(stream_bytes, eager_bytes)
+    self.assertLess(stream_peak, eager_peak)
+
+  def test_mid_write_deferred_error_reports_tensor_name_and_preserves_output(
+      self,
+  ):
+    recipe_manager_instance = recipe_manager.RecipeManager()
+    recipe_manager_instance.load_quantization_recipe(self._global_recipe)
+    model = tfl_flatbuffer_utils.read_model(self._model_content)
+    params = params_generator.ParamsGenerator(
+        model
+    ).generate_quantization_parameters(
+        recipe_manager_instance, stream_weights=True
+    )
+
+    # Inject a corrupted source buffer on the first deferred tensor so that
+    # quantization fails mid-write during `_serialize_model`.
+    output_dir = pathlib.Path(self.create_tempdir().full_path)
+    output_path = output_dir / 'existing_model.tflite'
+    sentinel = b'original_output_contents'
+    with open(str(output_path), 'wb') as f:
+      f.write(sentinel)
+
+    modifier = model_modifier.ModelModifier(model)
+    orig_serialize = modifier._serialize_model
+    corrupted_tensor_names = []
+
+    def _corrupt_and_serialize(
+        quantized_model,
+        packed_buffer_data,
+        serialize_to_path=None,
+        enable_progress_bar=None,
+    ):
+      bad_buffer_id = next(iter(packed_buffer_data.deferred_buffers))
+      bad_record = packed_buffer_data.deferred_buffers[bad_buffer_id]
+      corrupted_tensor_names.append(
+          tfl_flatbuffer_utils.get_tensor_name(bad_record.tensor)
+      )
+      packed_buffer_data.deferred_buffers[bad_buffer_id] = (
+          qtyping.DeferredQuantBuffer(
+              tensor=bad_record.tensor,
+              quant_params=bad_record.quant_params,
+              source_data=b'\x00',  # Too short to reshape into weight tensor.
+              source_type=bad_record.source_type,
+          )
+      )
+      return orig_serialize(
+          quantized_model,
+          packed_buffer_data,
+          serialize_to_path=serialize_to_path,
+          enable_progress_bar=enable_progress_bar,
+      )
+
+    modifier._serialize_model = _corrupt_and_serialize
+    with self.assertRaises(ValueError) as ctx:
+      modifier.modify_model(params, serialize_to_path=output_path)
+
+    self.assertLen(corrupted_tensor_names, 1)
+    self.assertNotEmpty(corrupted_tensor_names[0])
+    expected_pattern = (
+        r"Failed to quantize deferred buffer for tensor"
+        rf" '{re.escape(corrupted_tensor_names[0])}'"
+    )
+    self.assertRegex(str(ctx.exception), expected_pattern)
+
+    # Existing output file must remain intact and no temp files left behind.
+    with open(str(output_path), 'rb') as f:
+      self.assertEqual(f.read(), sentinel)
+    self.assertEqual(list(output_dir.iterdir()), [output_path])
+
+  def test_deferred_buffer_size_mismatch_raises_and_preserves_output(self):
+    recipe_manager_instance = recipe_manager.RecipeManager()
+    recipe_manager_instance.load_quantization_recipe(self._global_recipe)
+    model = tfl_flatbuffer_utils.read_model(self._model_content)
+    params = params_generator.ParamsGenerator(
+        model
+    ).generate_quantization_parameters(
+        recipe_manager_instance, stream_weights=True
+    )
+
+    output_dir = pathlib.Path(self.create_tempdir().full_path)
+    output_path = output_dir / 'existing_model.tflite'
+    sentinel = b'original_output_contents'
+    with open(str(output_path), 'wb') as f:
+      f.write(sentinel)
+
+    with mock.patch.object(
+        model_modifier,
+        '_quantize_and_pack_single_buffer',
+        return_value=np.zeros(1, dtype=np.uint8),
+        autospec=True,
+    ):
+      with self.assertRaisesRegex(
+          ValueError, r"Deferred buffer size mismatch for tensor '.+'"
+      ):
+        model_modifier.ModelModifier(model).modify_model(
+            params, serialize_to_path=output_path
+        )
+
+    with open(str(output_path), 'rb') as f:
+      self.assertEqual(f.read(), sentinel)
+    self.assertEqual(list(output_dir.iterdir()), [output_path])
+
+  def test_replace_failure_cleans_up_temp_file_and_preserves_output(self):
+    recipe_manager_instance = recipe_manager.RecipeManager()
+    recipe_manager_instance.load_quantization_recipe(self._global_recipe)
+    model = tfl_flatbuffer_utils.read_model(self._model_content)
+    params = params_generator.ParamsGenerator(
+        model
+    ).generate_quantization_parameters(
+        recipe_manager_instance, stream_weights=True
+    )
+
+    output_dir = pathlib.Path(self.create_tempdir().full_path)
+    output_path = output_dir / 'existing_model.tflite'
+    sentinel = b'original_output_contents'
+    with open(str(output_path), 'wb') as f:
+      f.write(sentinel)
+
+    with mock.patch.object(
+        pathlib.Path,
+        'replace',
+        side_effect=OSError('simulated replace failure'),
+        autospec=True,
+    ):
+      with self.assertRaisesRegex(OSError, 'simulated replace failure'):
+        model_modifier.ModelModifier(model).modify_model(
+            params, serialize_to_path=output_path
+        )
+
+    with open(str(output_path), 'rb') as f:
+      self.assertEqual(f.read(), sentinel)
+    self.assertEqual(list(output_dir.iterdir()), [output_path])
+
+  @parameterized.named_parameters(
+      dict(testcase_name='int2_even', shape=[2, 4], num_bits=2, expected=2),
+      dict(testcase_name='int2_odd', shape=[3, 3], num_bits=2, expected=3),
+      dict(testcase_name='int4_even', shape=[2, 4], num_bits=4, expected=4),
+      dict(testcase_name='int4_odd', shape=[3, 3], num_bits=4, expected=5),
+      dict(testcase_name='int8', shape=[2, 4], num_bits=8, expected=8),
+      dict(testcase_name='int16', shape=[2, 4], num_bits=16, expected=16),
+      dict(testcase_name='int32', shape=[2, 4], num_bits=32, expected=32),
+      dict(testcase_name='int64', shape=[2, 4], num_bits=64, expected=64),
+      dict(testcase_name='scalar_none', shape=None, num_bits=8, expected=1),
+      dict(
+          testcase_name='int32_array_no_overflow',
+          shape=np.array([65536, 65536], dtype=np.int32),
+          num_bits=8,
+          expected=4294967296,
+      ),
+  )
+  def test_compute_packed_size(self, shape, num_bits, expected):
+    self.assertEqual(
+        model_modifier._compute_packed_size(shape, num_bits), expected
+    )
+
+  @parameterized.parameters(1, 128)
+  def test_compute_packed_size_unsupported_bitwidth_raises(self, num_bits):
+    with self.assertRaisesRegex(ValueError, 'Unsupported bitwidth'):
+      model_modifier._compute_packed_size([4], num_bits)
+
+  def test_serialize_to_path_in_place_over_input_file_succeeds(self):
+    tmp_dir = pathlib.Path(self.create_tempdir().full_path)
+    in_place_path = tmp_dir / 'model.tflite'
+    with open(str(in_place_path), 'wb') as f:
+      f.write(self._model_content)
+
+    recipe_manager_instance = recipe_manager.RecipeManager()
+    recipe_manager_instance.load_quantization_recipe(self._global_recipe)
+
+    # Reference eager output.
+    eager_model = tfl_flatbuffer_utils.read_model(self._model_content)
+    eager_params = params_generator.ParamsGenerator(
+        eager_model
+    ).generate_quantization_parameters(recipe_manager_instance)
+    eager_bytes = bytes(
+        model_modifier.ModelModifier(eager_model).modify_model(eager_params)
+    )
+
+    # Stream directly onto the mmap'd input file path.
+    in_place_content = tfl_flatbuffer_utils.get_model_content(in_place_path)
+    stream_model = tfl_flatbuffer_utils.read_model(in_place_content)
+    stream_params = params_generator.ParamsGenerator(
+        stream_model
+    ).generate_quantization_parameters(
+        recipe_manager_instance, stream_weights=True
+    )
+    stream_bytes = bytes(
+        model_modifier.ModelModifier(stream_model).modify_model(
+            stream_params, serialize_to_path=in_place_path
+        )
+    )
+    self.assertEqual(stream_bytes, eager_bytes)
+    self.assertEqual(
+        bytes(mmap_utils.get_file_contents(in_place_path)), eager_bytes
+    )
 
 
 class ModelModifierTestWithSignature(BaseModelModifierTest):

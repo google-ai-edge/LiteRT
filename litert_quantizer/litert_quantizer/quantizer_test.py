@@ -25,6 +25,7 @@ import io
 from litert_quantizer import algorithm_manager
 from litert_quantizer import calibrator
 from litert_quantizer import default_policy
+from litert_quantizer import model_modifier
 from litert_quantizer import model_validator
 from litert_quantizer import qtyping
 from litert_quantizer import quantizer
@@ -1148,6 +1149,340 @@ class HistogramRangeMethodQsvTest(absltest.TestCase):
             for call in mock_log.call_args_list
         )
     )
+
+
+def _weight_recipe_entry(
+    operation: str = 'FULLY_CONNECTED',
+    num_bits: int = 8,
+    granularity: str = 'CHANNELWISE',
+    algorithm_key: str = _AlgorithmName.MIN_MAX_UNIFORM_QUANT,
+    regex: str = '.*',
+    weight_only: bool = False,
+    quantized_dimensions: list[int] | None = None,
+    algorithm_params: dict[str, object] | None = None,
+) -> dict[str, object]:
+  weight_config: dict[str, object] = {
+      'num_bits': num_bits,
+      'symmetric': True,
+      'granularity': granularity,
+      'dtype': 'INT',
+  }
+  if quantized_dimensions is not None:
+    weight_config['quantized_dimensions'] = quantized_dimensions
+  if algorithm_params is not None:
+    weight_config['algorithm_params'] = algorithm_params
+  return {
+      'regex': regex,
+      'operation': operation,
+      'algorithm_key': algorithm_key,
+      'op_config': {
+          'weight_tensor_config': weight_config,
+          'compute_precision': 'FLOAT' if weight_only else 'INTEGER',
+          'explicit_dequantize': weight_only,
+      },
+  }
+
+
+class QuantizerStreamWeightsTest(parameterized.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self._tmp_dir = pathlib.Path(self.create_tempdir().full_path)
+
+  def _model_path(self, filename: str) -> str:
+    return str(pathlib.Path(TEST_DATA_PREFIX_PATH) / 'tests/models' / filename)
+
+  def _assert_stream_equals_eager(
+      self,
+      model_path: str,
+      recipe: qtyping.ModelQuantizationRecipe,
+      calibration_result: dict[str, qtyping.QSV] | None = None,
+      expect_deferred: bool = True,
+  ) -> None:
+    with open(model_path, 'rb') as f:
+      orig_bytes = f.read()
+
+    stream_out = self._tmp_dir / 'stream.tflite'
+    stream_qt = quantizer.Quantizer(model_path, recipe)
+    with mock.patch.object(
+        model_modifier,
+        '_quantize_and_pack_single_buffer',
+        wraps=model_modifier._quantize_and_pack_single_buffer,
+        autospec=True,
+    ) as spy_deferred_pack:
+      res_stream = stream_qt.quantize(
+          calibration_result=calibration_result,
+          serialize_to_path=stream_out,
+          stream_weights=True,
+      )
+    if expect_deferred:
+      self.assertGreater(spy_deferred_pack.call_count, 0)
+    else:
+      self.assertEqual(spy_deferred_pack.call_count, 0)
+
+    eager_qt = quantizer.Quantizer(model_path, recipe)
+    res_eager = eager_qt.quantize(calibration_result=calibration_result)
+
+    stream_bytes = bytes(res_stream.quantized_model)
+    eager_bytes = bytes(res_eager.quantized_model)
+    self.assertNotEqual(stream_bytes, orig_bytes)
+    self.assertEqual(stream_bytes, eager_bytes)
+    self.assertTrue(os.path.exists(str(stream_out)))
+    with open(str(stream_out), 'rb') as f:
+      self.assertEqual(f.read(), eager_bytes)
+
+  def test_only_explicitly_registered_algorithms_support_weight_streaming(self):
+    self.assertTrue(
+        algorithm_manager.supports_weight_streaming(
+            _AlgorithmName.MIN_MAX_UNIFORM_QUANT
+        )
+    )
+    self.assertTrue(
+        algorithm_manager.supports_weight_streaming(_AlgorithmName.OCTAV)
+    )
+    for eager_only_algo in (
+        _AlgorithmName.HADAMARD_ROTATION,
+        _AlgorithmName.DECOMPOSED_HADAMARD_ROTATION,
+        _AlgorithmName.GPTQ,
+        _AlgorithmName.OSCAR,
+        _AlgorithmName.MSE,
+        _AlgorithmName.DEQUANTIZED_WEIGHT_RECOVERY,
+        _AlgorithmName.FLOAT_CASTING,
+    ):
+      self.assertFalse(
+          algorithm_manager.supports_weight_streaming(eager_only_algo),
+          f'{eager_only_algo} should not opt in to weight streaming',
+      )
+
+  def test_stream_weights_is_off_by_default_even_with_serialize_to_path(self):
+    model_path = self._model_path('single_fc.tflite')
+    recipe = recipe_utils.resolve_recipe('dynamic_wi8_afp32')
+    out_path = self._tmp_dir / 'default.tflite'
+    qt = quantizer.Quantizer(model_path, recipe)
+    with mock.patch.object(
+        qt,
+        '_get_quantization_params',
+        wraps=qt._get_quantization_params,
+        autospec=True,
+    ) as spy_get_params:
+      qt.quantize(serialize_to_path=out_path)
+    spy_get_params.assert_called_once()
+    self.assertFalse(spy_get_params.call_args.kwargs['stream_weights'])
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='int8_weight_only_large_model',
+          model_name='toy_model_with_kv_cache_multi_signature.tflite',
+          recipe_or_name='default_af32w8float',
+      ),
+      dict(
+          testcase_name='int8_drq_conv_fc',
+          model_name='conv_fc_mnist.tflite',
+          recipe_or_name='dynamic_wi8_afp32',
+      ),
+      dict(
+          testcase_name='int4_drq_large_model',
+          model_name='toy_model_with_kv_cache_multi_signature.tflite',
+          recipe_or_name='dynamic_wi4_afp32',
+      ),
+      dict(
+          testcase_name='int2_drq_single_fc',
+          model_name='single_fc.tflite',
+          recipe_or_name=[_weight_recipe_entry(num_bits=2)],
+      ),
+      dict(
+          testcase_name='int4_blockwise_32_min_max',
+          model_name='conv_fc_mnist.tflite',
+          recipe_or_name=[
+              _weight_recipe_entry(num_bits=4, granularity='BLOCKWISE_32')
+          ],
+      ),
+      dict(
+          testcase_name='int4_blockwise_32_octav',
+          model_name='conv_fc_mnist.tflite',
+          recipe_or_name=[
+              _weight_recipe_entry(
+                  num_bits=4,
+                  granularity='BLOCKWISE_32',
+                  algorithm_key=_AlgorithmName.OCTAV,
+              )
+          ],
+      ),
+      dict(
+          testcase_name='int8_channelwise_octav',
+          model_name='conv_fc_mnist.tflite',
+          recipe_or_name=[
+              _weight_recipe_entry(
+                  operation='*', algorithm_key=_AlgorithmName.OCTAV
+              )
+          ],
+      ),
+      dict(
+          testcase_name='octav_int2_in_int4_stays_eager',
+          model_name='single_fc.tflite',
+          recipe_or_name=[
+              _weight_recipe_entry(
+                  num_bits=4,
+                  algorithm_key=_AlgorithmName.OCTAV,
+                  algorithm_params={'int2_in_int4': True},
+              )
+          ],
+          expect_deferred=False,
+      ),
+      dict(
+          testcase_name='embedding_int8_channelwise',
+          model_name='embedding_lookup.tflite',
+          recipe_or_name=[_weight_recipe_entry(operation='EMBEDDING_LOOKUP')],
+      ),
+      dict(
+          testcase_name='embedding_int4_octav',
+          model_name='embedding_lookup.tflite',
+          recipe_or_name=[
+              _weight_recipe_entry(
+                  operation='EMBEDDING_LOOKUP',
+                  num_bits=4,
+                  algorithm_key=_AlgorithmName.OCTAV,
+              )
+          ],
+      ),
+      dict(
+          testcase_name='moe_int8_multiaxis',
+          model_name='single_moe_multiaxis.tflite',
+          recipe_or_name=[
+              _weight_recipe_entry(
+                  operation='CUSTOM_OP', quantized_dimensions=[0, 1]
+              )
+          ],
+      ),
+      dict(
+          testcase_name='moe_int4_blockwise_32_multiaxis',
+          model_name='single_moe_multiaxis.tflite',
+          recipe_or_name=[
+              _weight_recipe_entry(
+                  operation='CUSTOM_OP',
+                  num_bits=4,
+                  granularity='BLOCKWISE_32',
+                  quantized_dimensions=[0, 1],
+              )
+          ],
+      ),
+      dict(
+          testcase_name='shared_buffer_same_quant_params',
+          model_name='weight_sharing_fcs.tflite',
+          recipe_or_name='dynamic_wi8_afp32',
+      ),
+      dict(
+          testcase_name='shared_buffer_and_tensor_same_quant_params',
+          model_name=(
+              'constant_tensor_and_buffer_only_sharing_weight_fcs.tflite'
+          ),
+          recipe_or_name='dynamic_wi8_afp32',
+      ),
+      dict(
+          testcase_name='shared_buffer_different_quant_params_duplicate_buffer',
+          model_name='weight_sharing_fcs.tflite',
+          recipe_or_name=[
+              _weight_recipe_entry(num_bits=8),
+              _weight_recipe_entry(regex='.*dense_1.*', num_bits=4),
+          ],
+      ),
+      dict(
+          testcase_name='shared_tensor_different_quant_params_duplicate_tensor',
+          model_name=(
+              'constant_tensor_and_buffer_only_sharing_weight_fcs.tflite'
+          ),
+          recipe_or_name=[
+              _weight_recipe_entry(regex='BatchMatMulV3;', num_bits=8),
+              _weight_recipe_entry(regex='PartitionedCall:0;', num_bits=4),
+          ],
+      ),
+      dict(
+          testcase_name='shared_tensor_same_params_drq_and_weight_only',
+          model_name=(
+              'constant_tensor_and_buffer_only_sharing_weight_fcs.tflite'
+          ),
+          recipe_or_name=[
+              _weight_recipe_entry(regex='BatchMatMulV3;', num_bits=8),
+              _weight_recipe_entry(
+                  regex='PartitionedCall:0;', num_bits=8, weight_only=True
+              ),
+          ],
+      ),
+      dict(
+          testcase_name='hadamard_rotation_mse_grid_unregistered_stays_eager',
+          model_name='single_fc.tflite',
+          recipe_or_name=[
+              _weight_recipe_entry(
+                  num_bits=4,
+                  algorithm_key=_AlgorithmName.HADAMARD_ROTATION,
+                  algorithm_params={
+                      'max_hadamard_size': 4,
+                      'scale_refinement': 'mse_grid',
+                  },
+              )
+          ],
+          expect_deferred=False,
+      ),
+      dict(
+          testcase_name='mixed_recipe_streaming_octav_and_eager_hadamard',
+          model_name='conv_fc_mnist.tflite',
+          recipe_or_name=[
+              _weight_recipe_entry(
+                  operation='CONV_2D',
+                  algorithm_key=_AlgorithmName.OCTAV,
+                  weight_only=True,
+              ),
+              _weight_recipe_entry(
+                  num_bits=4,
+                  algorithm_key=_AlgorithmName.HADAMARD_ROTATION,
+                  algorithm_params={'max_hadamard_size': 4},
+              ),
+          ],
+      ),
+  )
+  def test_stream_weights_parity_recipes(
+      self, model_name, recipe_or_name, expect_deferred=True
+  ):
+    model_path = self._model_path(model_name)
+    recipe = (
+        recipe_utils.resolve_recipe(recipe_or_name)
+        if isinstance(recipe_or_name, str)
+        else recipe_or_name
+    )
+    self._assert_stream_equals_eager(
+        model_path, recipe, expect_deferred=expect_deferred
+    )
+
+  def test_stream_weights_srq_parity(self):
+    model_path = self._model_path('conv_fc_mnist.tflite')
+    recipe = recipe_utils.resolve_recipe('default_a8w8')
+    calib_data = tfl_interpreter_utils.create_random_normal_input_data(
+        model_path, num_samples=2, random_seed=0
+    )
+    calib_result = quantizer.Quantizer(model_path, recipe).calibrate(calib_data)
+    self._assert_stream_equals_eager(
+        model_path, recipe, calibration_result=calib_result
+    )
+
+  def test_stream_weights_in_place_serialize_to_path_succeeds(self):
+    src_path = self._model_path(
+        'toy_model_with_kv_cache_multi_signature.tflite'
+    )
+    in_place_path = self._tmp_dir / 'in_place.tflite'
+    with open(src_path, 'rb') as f_src:
+      with open(str(in_place_path), 'wb') as f_dst:
+        f_dst.write(f_src.read())
+
+    recipe = recipe_utils.resolve_recipe('default_af32w8float')
+    expected = bytes(
+        quantizer.Quantizer(src_path, recipe).quantize().quantized_model
+    )
+    res = quantizer.Quantizer(in_place_path, recipe).quantize(
+        serialize_to_path=in_place_path, stream_weights=True
+    )
+    self.assertEqual(bytes(res.quantized_model), expected)
+    with open(str(in_place_path), 'rb') as f:
+      self.assertEqual(f.read(), expected)
 
 
 if __name__ == '__main__':

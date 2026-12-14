@@ -106,6 +106,8 @@ class QtypingTest(parameterized.TestCase):
     self.assertNotEqual(quant_params, other)
     other = dataclasses.replace(quant_params, signed=False)
     self.assertNotEqual(quant_params, other)
+    other = dataclasses.replace(quant_params, deferred_quantization=True)
+    self.assertNotEqual(quant_params, other)
 
   def test_from_tfl_tensor_details_uint8(self):
     tensor_detail = {

@@ -508,6 +508,215 @@ class QuantizeTensorTest(parameterized.TestCase):
     np.testing.assert_array_equal(quant_param.zeroPoint, [1])
     self.assertEqual(quant_param.quantizedDimension, 0)
 
+  _WEIGHT_TENSOR_ID = 7
+
+  def _make_uniform_quant_params(
+      self,
+      scale_value: float = 1.0,
+      quantized_data: np.ndarray | None = None,
+      deferred_quantization: bool = False,
+  ) -> qtyping.UniformQuantParams:
+    return qtyping.UniformQuantParams(
+        num_bits=8,
+        quantized_dimension=0,
+        scale=np.array([scale_value], dtype=np.float32),
+        zero_point=np.zeros(1, dtype=np.int32),
+        quantized_data=quantized_data,
+        deferred_quantization=deferred_quantization,
+    )
+
+  def _run_quantize_tensor(
+      self,
+      quant_params: qtyping.UniformQuantParams,
+      tensor_id: int = _WEIGHT_TENSOR_ID,
+      buffer_origin: (
+          dict[int, qtyping.UniformQuantParams | qtyping.NonLinearQuantParams]
+          | None
+      ) = None,
+  ) -> qtyping.TransformationInfo:
+    return quantize_tensor.quantize_tensor(
+        transformation_utils.TransformationInput(
+            tensor_id=tensor_id,
+            model=self._model,
+            subgraph=self._model.subgraphs[0],
+            producer=-1,
+            consumers=[4],
+            quant_params=quant_params,
+            buffer_origin={} if buffer_origin is None else buffer_origin,
+        )
+    )
+
+  def _add_shared_tensor(
+      self,
+      name: bytes,
+      shape: list[int] | None = None,
+      tensor_type: int | None = None,
+  ) -> int:
+    subgraph = self._model.subgraphs[0]
+    first_tensor = subgraph.tensors[self._WEIGHT_TENSOR_ID]
+    shared_tensor = qtyping.TensorT()
+    shared_tensor.name = name
+    shared_tensor.buffer = first_tensor.buffer
+    shared_tensor.type = (
+        first_tensor.type if tensor_type is None else tensor_type
+    )
+    shared_tensor.shape = (
+        list(first_tensor.shape) if shape is None else shape
+    )
+    subgraph.tensors.append(shared_tensor)
+    return len(subgraph.tensors) - 1
+
+  def test_deferred_quantization_records_buffer_and_clears_data(self):
+    subgraph = self._model.subgraphs[0]
+    buffer_id = subgraph.tensors[self._WEIGHT_TENSOR_ID].buffer
+    orig_data = self._model.buffers[buffer_id].data
+    orig_type = subgraph.tensors[self._WEIGHT_TENSOR_ID].type
+    quant_params = self._make_uniform_quant_params(deferred_quantization=True)
+    buffer_origin = {}
+    self._run_quantize_tensor(quant_params, buffer_origin=buffer_origin)
+
+    self.assertIsNone(self._model.buffers[buffer_id].data)
+    deferred = getattr(self._model, "deferred_quant_buffers")
+    self.assertIn(buffer_id, deferred)
+    self.assertIs(deferred[buffer_id].source_data, orig_data)
+    self.assertEqual(deferred[buffer_id].source_type, orig_type)
+    self.assertIs(deferred[buffer_id].quant_params, quant_params)
+    self.assertIs(buffer_origin[buffer_id], quant_params)
+
+  def test_none_quantized_data_without_deferred_flag_does_not_defer(self):
+    subgraph = self._model.subgraphs[0]
+    buffer_id = subgraph.tensors[self._WEIGHT_TENSOR_ID].buffer
+    orig_data = self._model.buffers[buffer_id].data
+    self._run_quantize_tensor(self._make_uniform_quant_params())
+    self.assertIs(self._model.buffers[buffer_id].data, orig_data)
+    self.assertIsNone(getattr(self._model, "deferred_quant_buffers", None))
+
+  def test_deferred_quantization_with_quantized_data_raises(self):
+    quant_params = self._make_uniform_quant_params(
+        quantized_data=np.zeros(4, dtype=np.int8),
+        deferred_quantization=True,
+    )
+    with self.assertRaisesRegex(
+        ValueError, "cannot set both deferred_quantization=True"
+    ):
+      self._run_quantize_tensor(quant_params)
+
+  def test_deferred_quantization_with_missing_buffer_data_raises(self):
+    subgraph = self._model.subgraphs[0]
+    buffer_id = subgraph.tensors[self._WEIGHT_TENSOR_ID].buffer
+    self._model.buffers[buffer_id].data = None
+    with self.assertRaisesRegex(ValueError, "buffer has no data"):
+      self._run_quantize_tensor(
+          self._make_uniform_quant_params(deferred_quantization=True)
+      )
+
+  def test_buffer_quantized_deferred_then_eager_raises(self):
+    buffer_origin = {}
+    self._run_quantize_tensor(
+        self._make_uniform_quant_params(deferred_quantization=True),
+        buffer_origin=buffer_origin,
+    )
+    eager_params = self._make_uniform_quant_params(
+        quantized_data=np.zeros(4, dtype=np.int8)
+    )
+    with self.assertRaisesRegex(
+        ValueError, "already scheduled for deferred quantization"
+    ):
+      self._run_quantize_tensor(eager_params, buffer_origin=buffer_origin)
+
+  def test_buffer_quantized_eager_then_deferred_raises(self):
+    buffer_origin = {}
+    self._run_quantize_tensor(
+        self._make_uniform_quant_params(
+            quantized_data=np.zeros(4, dtype=np.int8)
+        ),
+        buffer_origin=buffer_origin,
+    )
+    with self.assertRaisesRegex(ValueError, "already quantized eagerly"):
+      self._run_quantize_tensor(
+          self._make_uniform_quant_params(deferred_quantization=True),
+          buffer_origin=buffer_origin,
+      )
+
+  def test_shared_deferred_buffer_with_matching_params_succeeds(self):
+    buffer_origin = {}
+    second_tensor_id = self._add_shared_tensor(b"shared_match")
+    deferred_params = self._make_uniform_quant_params(
+        deferred_quantization=True
+    )
+    self._run_quantize_tensor(deferred_params, buffer_origin=buffer_origin)
+    self._run_quantize_tensor(
+        deferred_params,
+        tensor_id=second_tensor_id,
+        buffer_origin=buffer_origin,
+    )
+    subgraph = self._model.subgraphs[0]
+    self.assertEqual(
+        subgraph.tensors[second_tensor_id].type, qtyping.TensorType.INT8
+    )
+
+  def test_repeated_deferred_call_on_same_tensor_succeeds(self):
+    buffer_origin = {}
+    deferred_params = self._make_uniform_quant_params(
+        deferred_quantization=True
+    )
+    self._run_quantize_tensor(deferred_params, buffer_origin=buffer_origin)
+    # Revisiting the same tensor after its type is mutated to INT8 must succeed.
+    self._run_quantize_tensor(
+        self._make_uniform_quant_params(deferred_quantization=True),
+        buffer_origin=buffer_origin,
+    )
+    subgraph = self._model.subgraphs[0]
+    self.assertEqual(
+        subgraph.tensors[self._WEIGHT_TENSOR_ID].type, qtyping.TensorType.INT8
+    )
+
+  def test_shared_deferred_buffer_with_conflicting_params_raises(self):
+    buffer_origin = {}
+    second_tensor_id = self._add_shared_tensor(b"shared_param_mismatch")
+    self._run_quantize_tensor(
+        self._make_uniform_quant_params(
+            scale_value=1.0, deferred_quantization=True
+        ),
+        buffer_origin=buffer_origin,
+    )
+    with self.assertRaisesRegex(
+        ValueError, "conflicting quantization parameters"
+    ):
+      self._run_quantize_tensor(
+          self._make_uniform_quant_params(
+              scale_value=2.0, deferred_quantization=True
+          ),
+          tensor_id=second_tensor_id,
+          buffer_origin=buffer_origin,
+      )
+
+  @parameterized.named_parameters(
+      dict(testcase_name="mismatched_shape", shape=[1], tensor_type=None),
+      dict(
+          testcase_name="mismatched_source_type",
+          shape=None,
+          tensor_type=qtyping.TensorType.FLOAT16,
+      ),
+  )
+  def test_shared_deferred_buffer_with_mismatched_metadata_raises(
+      self, shape, tensor_type
+  ):
+    buffer_origin = {}
+    second_tensor_id = self._add_shared_tensor(
+        b"shared_mismatch", shape=shape, tensor_type=tensor_type
+    )
+    deferred_params = self._make_uniform_quant_params(
+        deferred_quantization=True
+    )
+    self._run_quantize_tensor(deferred_params, buffer_origin=buffer_origin)
+    with self.assertRaisesRegex(ValueError, "conflicts with existing deferred"):
+      self._run_quantize_tensor(
+          deferred_params,
+          tensor_id=second_tensor_id,
+          buffer_origin=buffer_origin,
+      )
+
 
 if __name__ == "__main__":
   absltest.main()

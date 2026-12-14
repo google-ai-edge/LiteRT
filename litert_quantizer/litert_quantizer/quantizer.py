@@ -475,6 +475,7 @@ class Quantizer:
       serialize_to_path: qtyping.Path | None = None,
       enable_progress_bar: bool | None = None,
       enable_progress_report: bool = True,
+      stream_weights: bool = False,
   ) -> QuantizationResult:
     """Quantizes the float model.
 
@@ -494,6 +495,9 @@ class Quantizer:
       enable_progress_bar: Whether to enable the progress bar. By default, it is
         disabled for smaller models and enabled for larger models.
       enable_progress_report: Whether to generate a progress report.
+      stream_weights: Whether to defer weight quantization until serialization
+        for supported algorithms, avoiding holding all quantized weights in
+        memory simultaneously.
 
     Returns:
       Quantization result.
@@ -517,7 +521,7 @@ class Quantizer:
       progress_report = None
 
     quant_params = self._get_quantization_params(
-        calibration_result, enable_progress_bar
+        calibration_result, enable_progress_bar, stream_weights=stream_weights
     )
 
     quantized_model = self._get_quantized_model(
@@ -525,7 +529,8 @@ class Quantizer:
     )
 
     self._result = QuantizationResult(
-        self.get_quantization_recipe(), quantized_model  # pyrefly: ignore[bad-argument-type]
+        self.get_quantization_recipe(),
+        quantized_model,  # pyrefly: ignore[bad-argument-type]
     )
 
     if progress_report is not None:
@@ -613,6 +618,7 @@ class Quantizer:
       self,
       calibration_result: Optional[_CalibrationResult] = None,
       enable_progress_bar: bool | None = None,
+      stream_weights: bool = False,
   ) -> _TensorTransformationParams:
     """Gets the quantization parameters.
 
@@ -621,6 +627,8 @@ class Quantizer:
         needed, check with self.need_calibration).
       enable_progress_bar: Whether to enable the progress bar. By default, it is
         disabled for smaller models and enabled for larger models.
+      stream_weights: Whether to stream/defer weight quantization to minimize
+        memory.
 
     Returns:
       A dictionary containing the quantization parameters.
@@ -629,7 +637,10 @@ class Quantizer:
         self._float_model
     )
     return params_generator_instance.generate_quantization_parameters(
-        self._recipe_manager, calibration_result, enable_progress_bar
+        self._recipe_manager,
+        calibration_result,
+        enable_progress_bar,
+        stream_weights=stream_weights,
     )
 
   def _get_quantized_model(
