@@ -15,6 +15,7 @@
 
 """Uniform quantize in tensor level."""
 
+from collections.abc import Mapping
 import dataclasses
 from typing import Any, Optional, Sequence
 import ml_dtypes
@@ -609,6 +610,42 @@ def tensor_zp_scale_from_min_max(
   # qmin <= zp <= qmax from bound_min <= 0 <= bound_max.
   zp = assign_quantized_type(zp, qtype)
   return zp, scale
+
+
+def cast_multi_axis_scale(
+    scale: np.ndarray,
+    algorithm_params: Mapping[str, Any] | None = None,
+) -> np.ndarray:
+  """Casts a multi-axis scale to `algorithm_params['scale_dtype']`.
+
+  By default (`'float32'`) the scale is returned unchanged and is written as an
+  FP32 tensor. When `scale_dtype` is `'float16'`, clips positive scales into
+  the representable positive FP16 range before casting so all-zero rows do not
+  underflow to 0.0 and cause NaN during quantization. Callers must cast before
+  quantizing so the quantized values match the stored FP16 scales.
+
+  Args:
+    scale: The computed scale array.
+    algorithm_params: Optional `TensorQuantizationConfig.algorithm_params`.
+
+  Returns:
+    The scale array with the requested dtype.
+
+  Raises:
+    ValueError: If `scale_dtype` is not `'float32'` or `'float16'`.
+  """
+  scale_dtype = (algorithm_params or {}).get("scale_dtype", "float32")
+  if scale_dtype == "float32":
+    return scale
+  if scale_dtype == "float16":
+    f16_info = np.finfo(np.float16)
+    return np.clip(
+        scale, f16_info.smallest_subnormal, f16_info.max
+    ).astype(np.float16)
+  raise ValueError(
+      f"Unsupported scale_dtype {scale_dtype!r}. Expected 'float32' or"
+      " 'float16'."
+  )
 
 
 def _is_valid_quantization_params(

@@ -409,6 +409,10 @@ def get_tensor_quant_params(
       num_bits=tensor_quant_config.num_bits,
   )
   is_multi_axis = isinstance(quantized_dim, Sequence)
+  if is_multi_axis:
+    scale = uniform_quantize_tensor.cast_multi_axis_scale(
+        scale, tensor_quant_config.algorithm_params
+    )
   quant_params = qtyping.UniformQuantParams(
       scale=scale,
       zero_point=zp,

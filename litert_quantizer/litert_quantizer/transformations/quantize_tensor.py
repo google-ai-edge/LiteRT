@@ -207,7 +207,12 @@ def _perform_multi_axis_quantization(
   block_shape = _get_multi_axis_block_shape(
       tensor_shape, quant_params.quantized_dimensions, quant_params.block_size
   )
-  scale = quant_params.scale.astype(np.float32)
+  if quant_params.scale.dtype == np.float16:
+    scale = quant_params.scale
+    scale_tensor_type = qtyping.TensorType.FLOAT16
+  else:
+    scale = quant_params.scale.astype(np.float32)
+    scale_tensor_type = qtyping.TensorType.FLOAT32
   expected_scale_shape = tuple(
       (dim + block - 1) // block
       for dim, block in zip(tensor_shape, block_shape)
@@ -227,7 +232,7 @@ def _perform_multi_axis_quantization(
   blockwise_details.scales = transformation_utils.add_new_constant_tensor(
       tensor.name + b"_scales",
       scale,
-      qtyping.TensorType.FLOAT32,
+      scale_tensor_type,
       transformation_input.subgraph,
       transformation_input.model,
   )

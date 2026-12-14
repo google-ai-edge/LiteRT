@@ -436,6 +436,29 @@ class TensorUtilsTest(parameterized.TestCase):
         dequantized_tensor, np.array([[[1.0, 2.0, 4.0, 8.0]]], dtype=np.float32)
     )
 
+  def test_cast_multi_axis_scale_default_keeps_fp32(self):
+    scale = np.array([0.5, 1.25], dtype=np.float32)
+    result = uniform_quantize_tensor.cast_multi_axis_scale(scale, None)
+    self.assertEqual(result.dtype, np.float32)
+    np.testing.assert_array_equal(result, scale)
+
+  def test_cast_multi_axis_scale_float16_clips_extremes(self):
+    scale = np.array([1e-12, 0.5, 1e6], dtype=np.float32)
+    result = uniform_quantize_tensor.cast_multi_axis_scale(
+        scale, {"scale_dtype": "float16"}
+    )
+    self.assertEqual(result.dtype, np.float16)
+    self.assertTrue(np.all(np.isfinite(result)))
+    self.assertTrue(np.all(result > 0))
+    self.assertEqual(result[1], np.float16(0.5))
+    self.assertEqual(result[2], np.finfo(np.float16).max)
+
+  def test_cast_multi_axis_scale_invalid_dtype_raises(self):
+    with self.assertRaisesRegex(ValueError, "Unsupported scale_dtype"):
+      uniform_quantize_tensor.cast_multi_axis_scale(
+          np.array([1.0], dtype=np.float32), {"scale_dtype": "bfloat16"}
+      )
+
   @parameterized.parameters(
       (8, 8, True, True),
       (8, 4, False, True),
