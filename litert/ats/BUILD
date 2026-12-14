@@ -1554,6 +1554,8 @@ litert_define_ats(
 #     "FullyConnected.*i4_cst",  # SIGSEGV (exit 139) during macOS 27+ ANE inference with INT4 weights
 #     "Swiglu.*3d_f16",  # Apple CoreAI ANE FP16 SwiGLU numerical divergence
 #     "Transpose.*[(][2345]d_i16",  # Apple CoreAI ANE 2D-5D INT16 Transpose kExact mismatch
+#     # TODO(b/596091331): Re-enable once Apple CoreAI ANE handles INT32 GatherNd accurately.
+#     "tfl[.]gather_nd[{][}][(][1-8]d_i32",
 # ]
 #
 # APPLE_COREAI_SOC_MODELS = {
